@@ -1,0 +1,57 @@
+﻿{
+    "Experiment":  "EXP-20260827-128",
+    "CollectedUtc":  "2026-08-26T23:23:30.9171803Z",
+    "BootUtc":  "2026-08-26T23:21:42.5568770Z",
+    "LogicalProcessors":  8,
+    "PresentDeviceCount":  1,
+    "Device":  {
+                   "InstanceId":  "ACPI\\APPL0002\\0",
+                   "Present":  true,
+                   "Status":  "Error",
+                   "Class":  "Display",
+                   "FriendlyName":  "Apple AGX G13 render adapter (G2 development)",
+                   "Problem":  31
+               },
+    "Service":  {
+                    "Name":  "AppleAgx",
+                    "State":  "Stopped",
+                    "Status":  "OK",
+                    "StartMode":  "Manual",
+                    "PathName":  "C:\\Windows\\system32\\drivers\\AppleAgx.sys",
+                    "ExitCode":  1077
+                },
+    "Packages":  {
+                     "Driver":  "oem17.inf",
+                     "OriginalFileName":  "C:\\Windows\\System32\\DriverStore\\FileRepository\\appleagx.inf_arm64_cc89a2f29759a169\\appleagx.inf",
+                     "ProviderName":  "Windows on Apple Silicon Project",
+                     "ClassName":  "Display",
+                     "Version":  "23.11.19.637",
+                     "Date":  "\/Date(1787695200000)\/"
+                 },
+    "LoadedModuleCount":  0,
+    "AppleInputState":  "Running",
+    "NvmeState":  "Running",
+    "XhciState":  "Running",
+    "CriticalEventCountSinceBoot":  0,
+    "Nvme129CountSinceBoot":  0,
+    "DriverEntryEvidence":  {
+                                "DriverEntryStage":  null,
+                                "DxgkInitializeStatus":  null
+                            },
+    "LifecycleEvidence":  {
+                              "AddDeviceStage":  2,
+                              "AddDeviceStatus":  0,
+                              "StartDeviceStage":  7,
+                              "StartDeviceStatus":  3221225659
+                          },
+    "MmioEvidence":  {
+                         "MapStatus":  null,
+                         "SgxStartLow":  null,
+                         "SgxStartHigh":  null,
+                         "SgxLength":  null,
+                         "SubviewStatus":  null,
+                         "AscOffset":  null,
+                         "AscLength":  null,
+                         "UnmapStatus":  null
+                     }
+}
