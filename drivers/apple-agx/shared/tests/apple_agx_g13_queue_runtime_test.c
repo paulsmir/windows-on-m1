@@ -12,7 +12,7 @@ typedef struct _TEST_IO {
   unsigned int PointerWrites;
   unsigned int Sends;
   unsigned int Quiesces;
-  unsigned int SendOrder[2];
+  unsigned int SendOrder[8];
   unsigned int Published[2];
   unsigned int FailSendAt;
   unsigned int FailQuiesce;
@@ -180,6 +180,26 @@ static void TestEvent(unsigned char Message[APPLE_AGX_G13_EVENT_MESSAGE_SIZE],
   PutU64(Message + 12, firing[1]);
 }
 
+static void TestCompleteSubmission(
+    TEST_FIXTURE *Fixture,
+    const APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION *Submission) {
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+  unsigned char event[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
+
+  Fixture->D3Stamp = Submission->D3.ExpectedStamp;
+  Fixture->D3Done = Fixture->D3Write;
+  Fixture->TaStamp = Submission->Ta.ExpectedStamp;
+  Fixture->TaDone = Fixture->TaWrite;
+  TestEvent(event, 7u, 9u);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(
+             &Fixture->Runtime, event, sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeTakeCompletion(&Fixture->Runtime,
+                                               &completion));
+  assert(completion.Fence == Submission->Fence);
+  assert(completion.Status == AppleAgxG13QueueCompletionSuccess);
+}
+
 static void TestJoinedPublishAndExactCompletion(void) {
   TEST_FIXTURE fixture;
   APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
@@ -231,6 +251,143 @@ static void TestJoinedPublishAndExactCompletion(void) {
   assert(completion.Status == AppleAgxG13QueueCompletionSuccess);
   assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
                                                 &completion));
+}
+
+static void TestFirstAndLaterTaPublicationContract(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION first;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION later;
+
+  TestInitialize(&fixture);
+  first = TestSubmission(&fixture, 50u);
+  assert(!fixture.Runtime.BufferManagerInitialized);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &first) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.TaRing[0] == first.Ta.GpuAddresses[0]);
+  assert(fixture.TaRing[1] == first.Ta.GpuAddresses[1]);
+  assert(fixture.D3Ring[0] == first.D3.GpuAddresses[0]);
+  assert(fixture.D3Ring[1] == first.D3.GpuAddresses[1]);
+  assert(fixture.TaWrite == 2u && fixture.D3Write == 2u);
+  assert(fixture.Runtime.BufferManagerInitialized);
+  TestCompleteSubmission(&fixture, &first);
+  assert(fixture.Runtime.BufferManagerInitialized);
+
+  memset(&fixture.IoState, 0, sizeof(fixture.IoState));
+  later = TestSubmission(&fixture, 51u);
+  later.NowTicks = 1200ULL;
+  later.Ta.GpuAddresses[0] = first.Ta.GpuAddresses[1];
+  later.Ta.GpuAddresses[1] = 0ULL;
+  later.Ta.GpuAddressCount = 1u;
+  later.Ta.ExpectedStamp = 0x400u;
+  later.D3.GpuAddresses[0] = 0x1500210000ULL;
+  later.D3.GpuAddresses[1] = 0x1500218000ULL;
+  later.D3.ExpectedStamp = 0x500u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &later) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.TaRing[2] == first.Ta.GpuAddresses[1]);
+  assert(fixture.TaRing[3] == 0ULL);
+  assert(fixture.D3Ring[2] == later.D3.GpuAddresses[0]);
+  assert(fixture.D3Ring[3] == later.D3.GpuAddresses[1]);
+  assert(fixture.TaWrite == 3u && fixture.D3Write == 4u);
+  assert(fixture.Runtime.TaPending.ExpectedDonePointer == 3u);
+  assert(fixture.Runtime.D3Pending.ExpectedDonePointer == 4u);
+  assert(fixture.IoState.RingFlushes == 3u);
+}
+
+static void TestCountsAreBoundedAndQueueSpecific(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+
+  TestInitialize(&fixture);
+  submission = TestSubmission(&fixture, 52u);
+  submission.Ta.GpuAddressCount = 1u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultInvalidArgument);
+  submission = TestSubmission(&fixture, 52u);
+  submission.D3.GpuAddressCount = 1u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultInvalidArgument);
+  submission = TestSubmission(&fixture, 52u);
+  submission.Ta.GpuAddressCount = 0u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultInvalidArgument);
+
+  submission = TestSubmission(&fixture, 52u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  TestCompleteSubmission(&fixture, &submission);
+  submission = TestSubmission(&fixture, 53u);
+  submission.NowTicks = 1200ULL;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultInvalidArgument);
+}
+
+static void TestLaterSubmitWrapUsesActualCounts(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+
+  TestInitialize(&fixture);
+  fixture.Runtime.BufferManagerInitialized = APPLE_AGX_BACKEND_TRUE;
+  fixture.Runtime.TaFirstRun = APPLE_AGX_BACKEND_FALSE;
+  fixture.Runtime.D3FirstRun = APPLE_AGX_BACKEND_FALSE;
+  fixture.Runtime.Config.Ta.RingCapacity = 4u;
+  fixture.Runtime.Config.D3.RingCapacity = 4u;
+  fixture.TaWrite = 3u;
+  fixture.D3Write = 3u;
+  fixture.TaDone = 2u;
+  fixture.D3Done = 2u;
+  submission = TestSubmission(&fixture, 54u);
+  submission.Ta.GpuAddresses[0] = submission.Ta.GpuAddresses[1];
+  submission.Ta.GpuAddresses[1] = 0ULL;
+  submission.Ta.GpuAddressCount = 1u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.TaRing[3] == submission.Ta.GpuAddresses[0]);
+  assert(fixture.TaRing[0] == 0ULL);
+  assert(fixture.D3Ring[3] == submission.D3.GpuAddresses[0]);
+  assert(fixture.D3Ring[0] == submission.D3.GpuAddresses[1]);
+  assert(fixture.TaWrite == 0u && fixture.D3Write == 1u);
+
+  TestInitialize(&fixture);
+  fixture.Runtime.BufferManagerInitialized = APPLE_AGX_BACKEND_TRUE;
+  fixture.Runtime.TaFirstRun = APPLE_AGX_BACKEND_FALSE;
+  fixture.Runtime.D3FirstRun = APPLE_AGX_BACKEND_FALSE;
+  fixture.Runtime.Config.Ta.RingCapacity = 4u;
+  fixture.Runtime.Config.D3.RingCapacity = 4u;
+  fixture.TaWrite = 3u;
+  fixture.D3Write = 3u;
+  fixture.TaDone = 1u;
+  fixture.D3Done = 1u;
+  submission = TestSubmission(&fixture, 55u);
+  submission.Ta.GpuAddresses[0] = submission.Ta.GpuAddresses[1];
+  submission.Ta.GpuAddresses[1] = 0ULL;
+  submission.Ta.GpuAddressCount = 1u;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultBusy);
+  assert(fixture.TaRing[3] == 0ULL && fixture.D3Ring[3] == 0ULL);
+  assert(fixture.IoState.RingFlushes == 0u);
+}
+
+static void TestResetRequiresBufferManagerInitializationAgain(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+
+  TestInitialize(&fixture);
+  submission = TestSubmission(&fixture, 56u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  TestCompleteSubmission(&fixture, &submission);
+  assert(fixture.Runtime.BufferManagerInitialized);
+  assert(AppleAgxG13QueueRuntimeReset(&fixture.Runtime) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(!fixture.Runtime.BufferManagerInitialized);
+  assert(fixture.Runtime.TaFirstRun && fixture.Runtime.D3FirstRun);
+  submission = TestSubmission(&fixture, 57u);
+  submission.NowTicks = 1400ULL;
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.Runtime.TaPending.ExpectedDonePointer == 4u);
+  assert(fixture.Runtime.D3Pending.ExpectedDonePointer == 4u);
 }
 
 static void TestTwoEntryWrapAndFreeSpace(void) {
@@ -354,6 +511,10 @@ static void TestPartialTransportFailureFaultsWithoutFence(void) {
 
 int main(void) {
   TestJoinedPublishAndExactCompletion();
+  TestFirstAndLaterTaPublicationContract();
+  TestCountsAreBoundedAndQueueSpecific();
+  TestLaterSubmitWrapUsesActualCounts();
+  TestResetRequiresBufferManagerInitializationAgain();
   TestTwoEntryWrapAndFreeSpace();
   TestEventAloneCannotComplete();
   TestTimeoutAndCancelRequireQuiescence();

@@ -1,6 +1,7 @@
 #include "apple_agx_g13_queue_provider.h"
 
 #define APPLE_AGX_G13_PROVIDER_NULL ((void *)0)
+#define APPLE_AGX_G13_TA_WORK_ROOT_INDEX 1u
 
 static void AppleAgxG13ProviderZero(void *Address,
                                     APPLE_AGX_BACKEND_U32 Bytes) {
@@ -25,7 +26,8 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderExpectedDone(
   APPLE_AGX_BACKEND_U32 current;
   APPLE_AGX_BACKEND_U32 next;
   APPLE_AGX_BACKEND_U32 index;
-  if (AddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+  if (AddressCount == 0u ||
+      AddressCount > APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
       Expected >= Binding->RingCapacity)
     return APPLE_AGX_BACKEND_FALSE;
   current = Provider->RuntimeIo.ReadU32(Provider->RuntimeIo.Context,
@@ -72,13 +74,17 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13Provider3dValid(
 static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderTaValid(
     APPLE_AGX_G13_QUEUE_PROVIDER *Provider,
     const APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
+  APPLE_AGX_BACKEND_U32 publicationCount =
+      Provider->Runtime.BufferManagerInitialized
+          ? 1u
+          : APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
   return Job != APPLE_AGX_G13_PROVIDER_NULL &&
          AppleAgxG13ProviderAddressesValid(Job->TaWorkAddresses,
                                            Job->TaWorkAddressCount) &&
          Job->TaEvent == Provider->Config.Ta.EventNumber &&
          Job->TaExpectedStamp != 0u &&
          AppleAgxG13ProviderExpectedDone(
-             Provider, &Provider->Config.Ta, Job->TaWorkAddressCount,
+             Provider, &Provider->Config.Ta, publicationCount,
              Job->TaExpectedDonePointer);
 }
 
@@ -178,9 +184,16 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderRunTa(
         provider->Staged3d.WorkAddresses[index];
   submission.D3.GpuAddressCount = provider->Staged3d.WorkAddressCount;
   submission.D3.ExpectedStamp = provider->Staged3d.ExpectedStamp;
-  for (index = 0u; index < Job->TaWorkAddressCount; ++index)
-    submission.Ta.GpuAddresses[index] = Job->TaWorkAddresses[index];
-  submission.Ta.GpuAddressCount = Job->TaWorkAddressCount;
+  if (provider->Runtime.BufferManagerInitialized) {
+    /* The persistent InitBM root is queue-lifetime state, not per-job work. */
+    submission.Ta.GpuAddresses[0] =
+        Job->TaWorkAddresses[APPLE_AGX_G13_TA_WORK_ROOT_INDEX];
+    submission.Ta.GpuAddressCount = 1u;
+  } else {
+    for (index = 0u; index < Job->TaWorkAddressCount; ++index)
+      submission.Ta.GpuAddresses[index] = Job->TaWorkAddresses[index];
+    submission.Ta.GpuAddressCount = Job->TaWorkAddressCount;
+  }
   submission.Ta.ExpectedStamp = Job->TaExpectedStamp;
   result = AppleAgxG13QueueRuntimeSubmit(&provider->Runtime, &submission);
   if (result != AppleAgxG13QueueRuntimeResultOk) {

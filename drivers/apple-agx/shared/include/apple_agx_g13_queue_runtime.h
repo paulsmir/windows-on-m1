@@ -107,6 +107,12 @@ typedef struct _APPLE_AGX_G13_QUEUE_RUNTIME {
   APPLE_AGX_G13_QUEUE_RUNTIME_IO Io;
   APPLE_AGX_BACKEND_U32 PendingFence;
   APPLE_AGX_BACKEND_U64 DeadlineTicks;
+  /*
+   * InitBM is a queue-lifetime command.  It is published once after queue
+   * creation, remains initialized across successful jobs, and becomes false
+   * again only when the queue runtime is reset/recreated.
+   */
+  APPLE_AGX_BACKEND_BOOL BufferManagerInitialized;
   APPLE_AGX_BACKEND_BOOL TaFirstRun;
   APPLE_AGX_BACKEND_BOOL D3FirstRun;
   APPLE_AGX_BACKEND_BOOL CompletionAvailable;

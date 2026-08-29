@@ -52,10 +52,11 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13WorkValid(
       Work->Source == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
       Work->Destination == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
       Work->Bytes == 0u ||
-      Work->GpuAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Work->GpuAddressCount == 0u ||
+      Work->GpuAddressCount > APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
       Work->ExpectedStamp == 0u)
     return APPLE_AGX_BACKEND_FALSE;
-  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+  for (index = 0u; index < Work->GpuAddressCount; ++index) {
     if (Work->GpuAddresses[index] == 0ULL ||
         (Work->GpuAddresses[index] & 0x1fULL) != 0ULL)
       return APPLE_AGX_BACKEND_FALSE;
@@ -188,7 +189,11 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeSubmit(
       Submission == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
       Submission->Fence == 0u || Submission->NowTicks == 0ULL ||
       !AppleAgxG13WorkValid(&Submission->Ta) ||
-      !AppleAgxG13WorkValid(&Submission->D3))
+      !AppleAgxG13WorkValid(&Submission->D3) ||
+      Submission->D3.GpuAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Submission->Ta.GpuAddressCount !=
+          (Runtime->BufferManagerInitialized ? 1u
+                                             : APPLE_AGX_BACKEND_QUEUE_WORK_COUNT))
     return AppleAgxG13QueueRuntimeResultInvalidArgument;
   if (Runtime->Phase == AppleAgxG13QueueRuntimeSubmitted ||
       Runtime->Phase == AppleAgxG13QueueRuntimeCompletionPending)
@@ -222,17 +227,21 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeSubmit(
     return AppleAgxG13SubmitFailure(
         Runtime, AppleAgxG13QueueRuntimeResultMemoryFailed, visible);
 
-  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+  for (index = 0u; index < Submission->D3.GpuAddressCount; ++index) {
     Runtime->Config.D3.RingCpuAddress[d3_publication.RingIndices[index]] =
         Submission->D3.GpuAddresses[index];
-    Runtime->Config.Ta.RingCpuAddress[ta_publication.RingIndices[index]] =
-        Submission->Ta.GpuAddresses[index];
     if (!Runtime->Io.FlushForDevice(
             Runtime->Io.Context,
             &Runtime->Config.D3.RingCpuAddress[
                 d3_publication.RingIndices[index]],
-            APPLE_AGX_G13_RING_SLOT_SIZE) ||
-        !Runtime->Io.FlushForDevice(
+            APPLE_AGX_G13_RING_SLOT_SIZE))
+      return AppleAgxG13SubmitFailure(
+          Runtime, AppleAgxG13QueueRuntimeResultMemoryFailed, visible);
+  }
+  for (index = 0u; index < Submission->Ta.GpuAddressCount; ++index) {
+    Runtime->Config.Ta.RingCpuAddress[ta_publication.RingIndices[index]] =
+        Submission->Ta.GpuAddresses[index];
+    if (!Runtime->Io.FlushForDevice(
             Runtime->Io.Context,
             &Runtime->Config.Ta.RingCpuAddress[
                 ta_publication.RingIndices[index]],
@@ -273,6 +282,7 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeSubmit(
   Runtime->TaPending.ExpectedDonePointer = ta_publication.ExpectedDonePointer;
   Runtime->D3FirstRun = APPLE_AGX_BACKEND_FALSE;
   Runtime->TaFirstRun = APPLE_AGX_BACKEND_FALSE;
+  Runtime->BufferManagerInitialized = APPLE_AGX_BACKEND_TRUE;
   Runtime->Phase = AppleAgxG13QueueRuntimeSubmitted;
   return AppleAgxG13QueueRuntimeResultOk;
 }
@@ -405,6 +415,7 @@ AppleAgxG13QueueRuntimeReset(APPLE_AGX_G13_QUEUE_RUNTIME *Runtime) {
   AppleAgxG13ClearPending(Runtime);
   Runtime->TaFirstRun = APPLE_AGX_BACKEND_TRUE;
   Runtime->D3FirstRun = APPLE_AGX_BACKEND_TRUE;
+  Runtime->BufferManagerInitialized = APPLE_AGX_BACKEND_FALSE;
   Runtime->Phase = AppleAgxG13QueueRuntimeReady;
   return AppleAgxG13QueueRuntimeResultOk;
 }
