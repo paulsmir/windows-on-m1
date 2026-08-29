@@ -53,7 +53,88 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             "C_ASSERT(sizeof(DRIVER_INITIALIZATION_DATA) == 1296)",
             driver,
         )
-        self.assertIn('<ClCompile Include="src\\memory_windows.c" />', project)
+        self.assertIn('<ClCompile Include="src\\memory_windows.c"', project)
+
+    def test_vidmm_aperture_paging_is_real_and_advertised_only_when_ready(self):
+        project = self.read("AppleAgx.vcxproj")
+        header = self.read("include/apple_agx_driver.h")
+        paging_path = WINDOWS / "src" / "paging_windows.c"
+        fail_closed = self.read("src/fail_closed.c")
+        segment = self.read("src/segment_windows.c")
+
+        self.assertTrue(paging_path.exists())
+        paging = paging_path.read_text()
+        self.assertIn(
+            '<ClCompile Include="src\\paging_windows.c" '
+            'Condition="\'$(AppleAgxLifecycleQualification)\'!=\'true\'" />',
+            project,
+        )
+        self.assertIn("#ifdef APPLE_AGX_G2_LIFECYCLE_QUALIFICATION", fail_closed)
+        self.assertIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT", paging)
+        self.assertNotIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT2", paging)
+        self.assertIn("DXGK_OPERATION_UNMAP_APERTURE_SEGMENT", paging)
+        self.assertIn("AppleAgxCopyMdlPhysicalPages", paging)
+        self.assertIn("AppleAgxSoftwareApertureMap", paging)
+        self.assertIn("AppleAgxSoftwareApertureUnmap", paging)
+        self.assertNotIn("AppleAgxUatMapBatch", paging)
+        self.assertNotIn("AppleAgxUatReplaceBatch", paging)
+        self.assertIn("#define APPLE_AGX_GDI_APERTURE_SEGMENT_ID 1u", header)
+        self.assertIn("output->PagingBufferSegmentId =", segment)
+        self.assertIn("topology.PagingBufferSegmentId", segment)
+        self.assertIn("SupportKernelModeCommandBuffer = 0", self.read("src/adapter.c"))
+
+    def test_physical_engine_vidmm_contract_has_software_aperture_and_local_memory(self):
+        header = self.read("include/apple_agx_driver.h")
+        adapter = self.read("src/adapter.c")
+        segment = self.read("src/segment_windows.c")
+        gdi = self.read("src/gdi_windows.c")
+        paging = self.read("src/paging_windows.c")
+        memory = self.read("src/memory_windows.c")
+
+        # Segment 1 is a CPU-side 4-KiB PFN aperture.  Segment 2 is the
+        # physically linear 64-KiB local pool permanently mapped by AGX UAT.
+        self.assertIn("#define APPLE_AGX_GDI_SEGMENT_COUNT 2u", header)
+        self.assertIn("#define APPLE_AGX_GDI_APERTURE_SEGMENT_ID 1u", header)
+        self.assertIn("#define APPLE_AGX_GDI_LOCAL_SEGMENT_ID 2u", header)
+        self.assertIn("AppleAgxPhysicalTopologyDescribe", segment)
+        self.assertIn("Flags.PopulatedFromSystemMemory", segment)
+
+        # Logical ADLs and MapApertureSegment2 are a separate IOMMU contract.
+        # Until that contract exists, use the physical-MDL operation and keep
+        # the capability bit truthfully clear.
+        self.assertIn("MapAperture2Supported = 0", adapter)
+        self.assertIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT", paging)
+        self.assertNotIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT2", paging)
+        self.assertIn("AppleAgxCopyMdlPhysicalPages", paging)
+        self.assertIn("MmGetMdlPfnArray", paging)
+        self.assertNotIn("AppleAgxWindowsTranslateMdlPages", paging)
+
+        # Render allocations reside only in the fixed local segment; the
+        # aperture remains paging-only and eviction is implicit system memory.
+        self.assertIn(
+            "SupportedReadSegmentSet = APPLE_AGX_GDI_LOCAL_SEGMENT_SET",
+            gdi,
+        )
+        self.assertIn(
+            "SupportedWriteSegmentSet = APPLE_AGX_GDI_LOCAL_SEGMENT_SET",
+            gdi,
+        )
+        self.assertIn("EvictionSegmentSet = 0", gdi)
+
+    def test_vidmm_paging_owns_bounded_software_aperture(self):
+        header = self.read("include/apple_agx_driver.h")
+        segment = self.read("src/segment_windows.c")
+        paging = self.read("src/paging_windows.c")
+
+        self.assertIn("APPLE_AGX_SOFTWARE_APERTURE_PAGE_COUNT", header)
+        self.assertIn("*SoftwareApertureEntries", header)
+        self.assertIn("AppleAgxWindowsPagingInitialize(Adapter)", segment)
+        self.assertIn("AppleAgxWindowsPagingDestroy(Adapter)", segment)
+        self.assertIn("AppleAgxSoftwareApertureInitialize", paging)
+        self.assertIn("ExAllocatePool2", paging)
+        self.assertIn("UnmapApertureSegment.DummyPage", paging)
+        self.assertNotIn("ApertureDummyPage", paging)
+        self.assertIn("PagingReady = TRUE", paging)
 
     def test_driver_entry_is_declared_before_init_section_pragma(self):
         driver = self.read("src/driver.c")
@@ -190,16 +271,438 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             "DxgkDdiQueryEngineStatus", "DxgkDdiResetEngine",
             "DxgkDdiCancelCommand", "DxgkDdiSetPowerComponentFState",
             "DxgkDdiPowerRuntimeControlRequest", "DxgkDdiGetNodeMetadata",
-            "DxgkDdiSubmitCommandVirtual", "DxgkDdiCreateProcess",
+            "DxgkDdiCreateProcess",
             "DxgkDdiDestroyProcess", "DxgkDdiCalibrateGpuClock",
             "DxgkDdiSetStablePowerState",
         )
         for callback in required:
             self.assertRegex(driver, rf"initialization\.{callback}\s*=")
 
-        forbidden = ("DxgkDdiPresentDisplayOnly",)
+        forbidden = (
+            "DxgkDdiPresentDisplayOnly",
+            "DxgkDdiSubmitCommandVirtual",
+        )
         for callback in forbidden:
             self.assertNotRegex(driver, rf"initialization\.{callback}\s*=")
+
+    def test_device_and_context_lifecycle_is_real_and_hardware_inert(self):
+        project = self.read("AppleAgx.vcxproj")
+        lifecycle_path = WINDOWS / "src/device_context_windows.c"
+        self.assertTrue(lifecycle_path.exists())
+        lifecycle = lifecycle_path.read_text()
+        fail_closed = self.read("src/fail_closed.c")
+
+        self.assertIn('<ClCompile Include="src\\device_context_windows.c" />', project)
+        for callback in (
+            "AppleAgxDdiCreateDevice",
+            "AppleAgxDdiDestroyDevice",
+            "AppleAgxDdiCreateContext",
+            "AppleAgxDdiDestroyContext",
+        ):
+            self.assertIn(callback, lifecycle)
+            self.assertNotIn(callback, fail_closed)
+
+        self.assertIn("RuntimeDevice = CreateDevice->hDevice", lifecycle)
+        self.assertIn("RuntimeContext = CreateContext->hContext", lifecycle)
+        self.assertIn("AppleAgxSchedulerCreateContext", lifecycle)
+        self.assertIn("AppleAgxSchedulerDestroyContext", lifecycle)
+        self.assertIn("CreateDevice->hDevice = device", lifecycle)
+        self.assertIn("CreateContext->hContext = context", lifecycle)
+        self.assertIn("ContextInfo.DmaBufferSegmentSet = 0", lifecycle)
+        self.assertIn("CreateContext->Flags.GdiContext", lifecycle)
+        self.assertIn("APPLE_AGX_GDI_ALLOCATION_LIST_SIZE", lifecycle)
+        self.assertIn("APPLE_AGX_GDI_PATCH_LIST_SIZE", lifecycle)
+        for unsafe in (
+            "WRITE_REGISTER", "MmMapIoSpace", "DxgkCbMapMemory",
+            "DxgkCbNotifyInterrupt", "DxgkCbSynchronizeExecution",
+        ):
+            self.assertNotIn(unsafe, lifecycle)
+
+    def test_full_kmd_answers_the_pre_start_wddm_device_caps_query(self):
+        adapter = self.read("src/adapter.c")
+        diagnostics = self.read("src/driver_diagnostics.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+        self.assertIn("DXGKQAITYPE_WDDMDEVICECAPS", query)
+        self.assertIn("sizeof(DXGK_WDDMDEVICECAPS)", query)
+        self.assertIn("DXGKDDI_WDDMv3_0", query)
+        self.assertIn("AppleAgxRecordQueryAdapterInfoBoundary", query)
+        self.assertIn("Wom1QueryAdapterInfoType", diagnostics)
+        self.assertIn("Wom1QueryAdapterInfoStatus", diagnostics)
+        self.assertIn("AppleAgxRecordQueryAdapterInfoBoundary", header)
+
+        # EXP199 changes only the earlier pre-StartDevice gate.  StartDevice
+        # must remain fail-closed so the hardware run discriminates the two
+        # lifecycle boundaries without touching AGX hardware.
+        self.assertIn("AppleAgxStartFailClosed", adapter)
+        self.assertIn("return STATUS_NOT_SUPPORTED;", adapter)
+
+    def test_render_only_caps_advertise_truthful_dma_boundary_preemption(self):
+        adapter = self.read("src/adapter.c")
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+
+        self.assertIn("DXGKQAITYPE_DRIVERCAPS", query)
+        self.assertIn("sizeof(DXGK_DRIVERCAPS)", query)
+        self.assertIn("RtlZeroMemory(caps, sizeof(*caps));", query)
+        self.assertIn("caps->HighestAcceptableAddress.QuadPart = -1;", query)
+
+        driver_caps = query.index("DXGKQAITYPE_DRIVERCAPS")
+        next_case = query.index("DXGKQAITYPE_WDDMDEVICECAPS", driver_caps)
+        driver_caps_reply = query[driver_caps:next_case]
+        self.assertIn("caps->WDDMVersion = 0;", driver_caps_reply)
+        self.assertIn(
+            "caps->SchedulingCaps.PreemptionAware = 1;", driver_caps_reply
+        )
+        self.assertIn(
+            "caps->PreemptionCaps.GraphicsPreemptionGranularity =\n"
+            "          D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;",
+            driver_caps_reply,
+        )
+        self.assertIn(
+            "caps->PreemptionCaps.ComputePreemptionGranularity =\n"
+            "          D3DKMDT_COMPUTE_PREEMPTION_NONE;",
+            driver_caps_reply,
+        )
+        self.assertIn(
+            "caps->FlipCaps.FlipOnVSyncMmIo = TRUE;", driver_caps_reply
+        )
+
+    def test_render_only_mmio_flip_contract_has_a_truthful_present_ddi(self):
+        driver = self.read("src/driver.c")
+        fail_closed = self.read("src/fail_closed.c")
+
+        self.assertIn(
+            "initialization.DxgkDdiPresent = AppleAgxDdiPresent;", driver
+        )
+        self.assertNotIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiPresent", fail_closed
+        )
+        self.assertIn(
+            "Present->pDmaBuffer != NULL", fail_closed
+        )
+        self.assertIn("return STATUS_SUCCESS;", fail_closed)
+
+    def test_gdi_contract_core_is_compiled_but_not_advertised_early(self):
+        project = self.read("AppleAgx.vcxproj")
+        adapter = self.read("src/adapter.c")
+
+        self.assertIn(r"..\shared\src\apple_agx_gdi.c", project)
+        self.assertIn(r"..\shared\include\apple_agx_gdi.h", project)
+
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+        driver_caps = query.index("DXGKQAITYPE_DRIVERCAPS")
+        next_case = query.index("DXGKQAITYPE_WDDMDEVICECAPS", driver_caps)
+        caps = query[driver_caps:next_case]
+        self.assertIn("SupportKernelModeCommandBuffer = 0", caps)
+        self.assertIn(
+            "caps->MemoryManagementCaps.MapAperture2Supported = 0;",
+            caps,
+        )
+
+    def test_windows_memory_never_treats_guest_pfns_as_apple_physical_addresses(self):
+        project = self.read("AppleAgx.vcxproj")
+        memory = self.read("src/memory_windows.c")
+
+        self.assertIn(r"..\..\..\m1n1_windows\src", project)
+        self.assertIn("hv_guest_ipa_pa.h", memory)
+        self.assertIn("__hvc(HV_GUEST_IPA_PA_HVC_IMMEDIATE", memory)
+        self.assertIn("HV_GUEST_IPA_PA_STATUS_SUCCESS", memory)
+        self.assertNotIn("*DeviceBase = basePage * PAGE_SIZE;", memory)
+
+    def test_windows_adl_translation_handles_both_documented_layouts(self):
+        memory = self.read("src/memory_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn("AppleAgxWindowsBindTranslationScratch", header)
+        self.assertIn("AppleAgxWindowsTranslateAdlPages", header)
+        self.assertIn("Adl->Flags.Contiguous", memory)
+        self.assertIn("Adl->BasePageNumber", memory)
+        self.assertIn("Adl->Pages[AdlOffset + index + translated]", memory)
+        self.assertIn("HV_GUEST_IPA_PA_MAX_PAGES", memory)
+        self.assertIn("ExAcquireFastMutex", memory)
+        self.assertIn("ExReleaseFastMutex", memory)
+
+    def test_gdi_standard_allocation_is_real_but_capability_stays_clear(self):
+        project = self.read("AppleAgx.vcxproj")
+        gdi = self.read("src/gdi_windows.c")
+        fail_closed = self.read("src/fail_closed.c")
+        adapter = self.read("src/adapter.c")
+
+        self.assertIn(r"src\gdi_windows.c", project)
+        self.assertIn("D3DKMDT_STANDARDALLOCATION_GDISURFACE", gdi)
+        self.assertIn("D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE", gdi)
+        self.assertIn("D3DKMDT_GDISURFACE_EXISTINGSYSMEM", gdi)
+        self.assertIn("D3DDDIFMT_A8", gdi)
+        self.assertIn("AppleAgxGdiDescribeSurface", gdi)
+        self.assertIn("AllocationPrivateDriverDataSize", gdi)
+        self.assertNotIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiGetStandardAllocationDriverData",
+            fail_closed,
+        )
+
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+        driver_caps = query.index("DXGKQAITYPE_DRIVERCAPS")
+        next_case = query.index("DXGKQAITYPE_WDDMDEVICECAPS", driver_caps)
+        caps = query[driver_caps:next_case]
+        self.assertIn("SupportKernelModeCommandBuffer", caps)
+
+    def test_gdi_allocation_lifecycle_is_real_but_memory_gated(self):
+        project = self.read("AppleAgx.vcxproj")
+        header = self.read("include/apple_agx_driver.h")
+        gdi = self.read("src/gdi_windows.c")
+        fail_closed = self.read("src/fail_closed.c")
+        adapter = self.read("src/adapter.c")
+
+        self.assertIn(r"src\gdi_windows.c", project)
+        self.assertIn("APPLE_AGX_GDI_ALLOCATION", header)
+        self.assertIn("APPLE_AGX_GDI_ALLOCATION_MAGIC", header)
+        for entrypoint in (
+            "AppleAgxDdiCreateAllocation",
+            "AppleAgxDdiDestroyAllocation",
+            "AppleAgxDdiDescribeAllocation",
+        ):
+            self.assertIn(entrypoint, gdi)
+            self.assertNotIn(f"APPLE_AGX_FAIL_CLOSED_2({entrypoint}", fail_closed)
+
+        self.assertIn("PrivateDriverDataSize", gdi)
+        self.assertIn("APPLE_AGX_GDI_ALLOCATION_VERSION", gdi)
+        self.assertIn("ExAllocatePool2", gdi)
+        self.assertIn("ExFreePoolWithTag", gdi)
+        self.assertNotIn("AllocationInfo->FlagsWddm2.CpuVisible", gdi)
+        self.assertNotIn("AllocationInfo->FlagsWddm2.Cached", gdi)
+        self.assertIn("AllocationInfo->Size", gdi)
+        self.assertIn("AllocationInfo->PitchAlignedSize", gdi)
+        self.assertIn("AllocationInfo->PhysicalAdapterIndex = 0", gdi)
+        self.assertIn("adapter->GdiMemoryReady", gdi)
+        self.assertIn("GdiMemoryReady", header)
+        self.assertIn("DescribeAllocation->Width", gdi)
+        self.assertIn("DescribeAllocation->Height", gdi)
+        self.assertIn("DescribeAllocation->Format", gdi)
+        self.assertIn("DescribeAllocation->RefreshRate.Numerator = 0", gdi)
+        self.assertIn("DescribeAllocation->RefreshRate.Denominator = 1", gdi)
+
+        # Allocation ownership is advertised only with the implemented
+        # RenderKm/Patch/submission/fence-completion group.
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+        driver_caps = query.index("DXGKQAITYPE_DRIVERCAPS")
+        next_case = query.index("DXGKQAITYPE_WDDMDEVICECAPS", driver_caps)
+        caps = query[driver_caps:next_case]
+        self.assertIn("SupportKernelModeCommandBuffer", caps)
+
+    def test_gdi_allocation_has_truthful_wddm2_segment_contract(self):
+        gdi = self.read("src/gdi_windows.c")
+
+        self.assertIn("APPLE_AGX_GDI_LOCAL_SEGMENT_SET", gdi)
+        self.assertIn("APPLE_AGX_WDDM_PAGE_SIZE_64K", gdi)
+        self.assertIn("SupportedWriteSegmentSet", gdi)
+        self.assertIn("SupportedReadSegmentSet", gdi)
+        self.assertIn("EvictionSegmentSet", gdi)
+        self.assertIn("EvictionSegmentSet = 0", gdi)
+        self.assertIn("FlagsWddm2.AccessedPhysically = 1", gdi)
+        self.assertNotIn("FlagsWddm2.MapApertureCpuVisible = 1", gdi)
+        self.assertIn("AppleAgxAlignAllocation64K", gdi)
+        self.assertIn("*AlignedSize = 0;", gdi)
+
+    def test_renderkm_initial_patch_and_repatch_share_checked_translation(self):
+        gdi = self.read("src/gdi_windows.c")
+
+        self.assertIn("AppleAgxGdiApplyPatchLocation", gdi)
+        self.assertIn("allocation->SegmentId == 0u && AllowNonResident", gdi)
+        self.assertIn("AppleAgxLocalSegmentAddressToGpuVa", gdi)
+        self.assertIn("patches[patchesUsed + patchIndex]", gdi)
+        self.assertIn("dmaUsed + recordBytes, TRUE", gdi)
+        self.assertIn("Patch->DmaBufferSubmissionEndOffset, FALSE", gdi)
+
+    def test_open_allocation_owns_device_specific_handles(self):
+        project = self.read("AppleAgx.vcxproj")
+        header = self.read("include/apple_agx_driver.h")
+        device = self.read("src/device_context_windows.c")
+        fail_closed = self.read("src/fail_closed.c")
+
+        self.assertIn("APPLE_AGX_OPEN_ALLOCATION", header)
+        self.assertIn("AllocationCount", header)
+        self.assertIn("AppleAgxDdiOpenAllocation", device)
+        self.assertIn("AppleAgxDdiCloseAllocation", device)
+        self.assertIn("hDeviceSpecificAllocation", device)
+        self.assertIn("InterlockedIncrement", device)
+        self.assertIn("InterlockedDecrement", device)
+        self.assertNotIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiOpenAllocation", fail_closed
+        )
+        self.assertNotIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiCloseAllocation", fail_closed
+        )
+        self.assertIn(r'<ClCompile Include="src\device_context_windows.c" />', project)
+
+    def test_gdi_querysegment4_contract_is_complete_before_publication(self):
+        project = self.read("AppleAgx.vcxproj")
+        adapter = self.read("src/adapter.c")
+        segment = self.read("src/segment_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn(r"src\segment_windows.c", project)
+        self.assertIn("DXGKQAITYPE_QUERYSEGMENT4", adapter)
+        self.assertIn("AppleAgxDdiQuerySegment4", adapter)
+        self.assertIn("APPLE_AGX_VIDMM_MEMORY_STATE", header)
+        self.assertIn("APPLE_AGX_GDI_SEGMENT_COUNT 2u", header)
+
+        # WDDM 2.x asks for the count first, then supplies a strided array.
+        self.assertIn("output->NbSegment = APPLE_AGX_GDI_SEGMENT_COUNT", segment)
+        self.assertIn("output->pSegmentDescriptor == NULL", segment)
+        self.assertIn("output->SegmentDescriptorStride", segment)
+
+        # Nothing is advertised until memory, paging, and UAT form one contract.
+        self.assertIn("state->ApertureReady", segment)
+        self.assertIn("state->PagingReady", segment)
+        self.assertIn("state->UatReady", segment)
+
+        # The portable topology is the single source of truth for the
+        # 4-KiB software aperture and 64-KiB local-memory descriptors.
+        self.assertIn("AppleAgxPhysicalTopologyDescribe", segment)
+        self.assertIn("Descriptor->Flags.Aperture", segment)
+        self.assertIn("Descriptor->Flags.Use64KBPages", segment)
+        self.assertIn("Descriptor->Flags.PopulatedFromSystemMemory", segment)
+        self.assertIn("output->SegmentDescriptorStride", segment)
+
+        # The portable GDI pool is part of the admission build, so its memory
+        # lifecycle implementation must not be compiled out underneath it.
+        self.assertIn(r'<ClCompile Include="..\shared\src\apple_agx_memory.c" />',
+                      project)
+
+    def test_windows_gdi_pool_has_atomic_adapter_lifetime(self):
+        project = self.read("AppleAgx.vcxproj")
+        adapter = self.read("src/adapter.c")
+        segment = self.read("src/segment_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn(r'<ClCompile Include="src\memory_windows.c" />', project)
+        self.assertIn("APPLE_AGX_GDI_MEMORY_POOL GdiMemoryPool", header)
+        self.assertIn("APPLE_AGX_MEMORY_IO GdiMemoryIo", header)
+        self.assertIn("APPLE_AGX_RESIDENCY_CONTEXT RenderResidency", header)
+        self.assertIn("APPLE_AGX_RENDER_CONTEXT_ID 3u", header)
+        self.assertIn(r"..\shared\src\apple_agx_residency.c", project)
+        self.assertIn("AppleAgxWindowsGdiMemoryPoolCreate", segment)
+        self.assertIn("AppleAgxGdiMemoryPoolCreate", segment)
+        self.assertIn("AppleAgxResidencyContextCreate", segment)
+        self.assertIn("AppleAgxResidencyMap64K", segment)
+        self.assertIn("APPLE_AGX_RESIDENCY_GEM_VA_BASE", segment)
+        self.assertNotIn("MemoryGpuBase.QuadPart", segment)
+        self.assertNotIn("MemoryCpuBase.QuadPart", segment)
+        self.assertNotIn("MemorySegmentReady = TRUE", segment)
+        self.assertIn("UatReady = TRUE", segment)
+        self.assertIn("AppleAgxResidencyUnmap64K", segment)
+        self.assertIn("AppleAgxResidencyContextDestroy", segment)
+        self.assertIn("AppleAgxWindowsGdiMemoryPoolDestroy", segment)
+        self.assertIn("APPLE_AGX_GDI_POOL_SIZE", header)
+        self.assertRegex(
+            adapter,
+            r"AppleAgxWindowsGdiMemoryPoolCreate\(\s*"
+            r"adapter,\s*APPLE_AGX_GDI_POOL_SIZE\)",
+        )
+        create = adapter.index("AppleAgxWindowsGdiMemoryPoolCreate")
+        admitted = adapter.index("AppleAgxStartAdmitted", create)
+        self.assertLess(create, admitted)
+        self.assertGreaterEqual(
+            adapter.count("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"), 3
+        )
+        stop = adapter.index("AppleAgxDdiStopDevice")
+        remove = adapter.index("AppleAgxDdiRemoveDevice")
+        reset = adapter.index("AppleAgxDdiResetDevice")
+        self.assertIn(
+            "AppleAgxWindowsGdiMemoryPoolDestroy(adapter)",
+            adapter[stop:remove],
+        )
+        self.assertIn(
+            "AppleAgxWindowsGdiMemoryPoolDestroy(adapter)",
+            adapter[remove:reset],
+        )
+        self.assertIn(
+            "AppleAgxWindowsGdiMemoryPoolDestroy(adapter)",
+            adapter[reset:],
+        )
+
+    def test_aperture_translation_is_advertised_only_when_ready(self):
+        project = self.read("AppleAgx.vcxproj")
+        paging = self.read("src/paging_windows.c")
+        adapter = self.read("src/adapter.c")
+
+        self.assertIn(r"..\shared\src\apple_agx_aperture.c", project)
+        self.assertIn(r"..\shared\include\apple_agx_aperture.h", project)
+        self.assertIn("AppleAgxDdiBuildPagingBuffer", paging)
+        self.assertIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT", paging)
+        self.assertNotIn("DXGK_OPERATION_MAP_APERTURE_SEGMENT2", paging)
+        self.assertIn("DXGK_OPERATION_UNMAP_APERTURE_SEGMENT", paging)
+        self.assertIn("SupportKernelModeCommandBuffer = 0", adapter)
+
+    def test_fail_closed_scheduler_callbacks_leave_a_diagnostic_receipt(self):
+        fail_closed = self.read("src/fail_closed.c")
+        diagnostics = self.read("src/driver_diagnostics.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn("APPLE_AGX_FAIL_CLOSED_ADAPTER_2", fail_closed)
+        for callback_id in (7,):
+            self.assertIn(f", {callback_id},", fail_closed)
+        for callback_id in (1, 2, 3, 4, 5, 6):
+            self.assertNotIn(f", {callback_id},", fail_closed)
+        self.assertIn("Wom1FailClosedCallbackId", diagnostics)
+        self.assertIn("Wom1FailClosedStatus", diagnostics)
+        self.assertIn("AppleAgxRecordFailClosedAdapterBoundary", header)
+
+    def test_lifecycle_qualification_build_excludes_downstream_agx_modules(self):
+        project = self.read("AppleAgx.vcxproj")
+        hardware_sources = (
+            "src\\power.c",
+            "src\\mmio.c",
+            "src\\firmware_transport.c",
+            "src\\uat_publication_windows.c",
+            "..\\shared\\src\\apple_agx_rtkit.c",
+            "..\\shared\\src\\apple_agx_uat.c",
+            "..\\shared\\src\\apple_agx_initdata.c",
+        )
+        for source in hardware_sources:
+            self.assertRegex(
+                project,
+                rf'<ClCompile Include="{re.escape(source)}" '
+                r'Condition="\'\$\(AppleAgxLifecycleQualification\)\'!='
+                r"'true'\" />",
+            )
+
+        for admission_source in (
+            "src\\driver.c",
+            "src\\fail_closed.c",
+            "src\\adapter.c",
+            "src\\resources.c",
+            "src\\diagnostics.c",
+            "src\\driver_diagnostics.c",
+            "src\\memory_windows.c",
+            "..\\shared\\src\\apple_agx_state.c",
+        ):
+            self.assertIn(f'<ClCompile Include="{admission_source}" />', project)
+
+    def test_lifecycle_qualification_admits_start_without_hardware_access(self):
+        adapter = self.read("src/adapter.c")
+        header = self.read("include/apple_agx_driver.h")
+        validation = adapter.index("AppleAgxStartStateValidated")
+        lifecycle = adapter.index(
+            "#ifdef APPLE_AGX_G2_LIFECYCLE_QUALIFICATION", validation
+        )
+        admitted = adapter.index("AppleAgxStartAdmitted", lifecycle)
+        success = adapter.index("return STATUS_SUCCESS;", admitted)
+        fallback = adapter.index("AppleAgxStartFailClosed", success)
+
+        self.assertLess(validation, lifecycle)
+        self.assertLess(lifecycle, admitted)
+        self.assertLess(admitted, success)
+        self.assertLess(success, fallback)
+        self.assertIn("AppleAgxStartAdmitted", header)
+        self.assertNotIn("MmMapIoSpace", adapter[lifecycle:fallback])
+        self.assertNotIn("WRITE_REGISTER", adapter[lifecycle:fallback])
 
     def test_start_is_read_only_and_advertises_no_output_or_render_node(self):
         adapter = self.read("src/adapter.c")
@@ -266,9 +769,159 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         )
         for unsafe in (
             "WRITE_REGISTER", "MmMapIoSpace", "MmMapIoSpaceEx",
-            "DxgkCbMapMemory", "DxgkCbSynchronizeExecution",
+            "DxgkCbMapMemory",
         ):
             self.assertNotIn(unsafe, sources)
+
+        scheduler = self.read("src/scheduler_windows.c")
+        self.assertIn("DxgkCbSynchronizeExecution", scheduler)
+        self.assertIn("DxgkCbNotifyInterrupt", scheduler)
+        self.assertIn("DxgkCbQueueDpc", scheduler)
+        for unsafe in (
+            "WRITE_REGISTER", "MmMapIoSpace", "MmMapIoSpaceEx",
+            "DxgkCbMapMemory", "DxgkCbWriteDeviceSpace",
+        ):
+            self.assertNotIn(unsafe, scheduler)
+
+    def test_preempt_command_uses_dispatch_level_spinlock_contract(self):
+        scheduler = self.read("src/scheduler_windows.c")
+        start = scheduler.index("AppleAgxDdiPreemptCommand(")
+        end = scheduler.index("AppleAgxDdiQueryDependentEngineGroup(", start)
+        preempt = scheduler[start:end]
+
+        self.assertIn("KeAcquireSpinLockAtDpcLevel", preempt)
+        self.assertIn("KeReleaseSpinLockFromDpcLevel", preempt)
+        self.assertNotIn("KeAcquireSpinLock(", preempt)
+
+    def test_per_engine_tdr_contract_is_truthful_and_atomic(self):
+        adapter = self.read("src/adapter.c")
+        scheduler = self.read("src/scheduler_windows.c")
+        fail_closed = self.read("src/fail_closed.c")
+
+        start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
+        query = adapter[start:]
+        driver_caps = query.index("DXGKQAITYPE_DRIVERCAPS")
+        next_case = query.index("DXGKQAITYPE_WDDMDEVICECAPS", driver_caps)
+        caps = query[driver_caps:next_case]
+
+        self.assertIn("caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;", caps)
+        self.assertIn("caps->SupportPerEngineTDR = TRUE;", caps)
+        self.assertIn("DependentNodeOrdinalMask = 1ULL;", scheduler)
+        self.assertIn("AppleAgxDdiCollectDbgInfo(", scheduler)
+        self.assertIn("RtlZeroMemory(CollectDbgInfo->pBuffer", scheduler)
+        self.assertNotIn("AppleAgxDdiCollectDbgInfo", fail_closed)
+
+        for unsafe in (
+            "WRITE_REGISTER", "MmMapIoSpace", "MmMapIoSpaceEx",
+            "DxgkCbMapMemory", "DxgkCbWriteDeviceSpace",
+        ):
+            self.assertNotIn(unsafe, scheduler)
+
+    def test_render_only_scheduler_contract_completes_submitted_fences(self):
+        adapter = self.read("src/adapter.c")
+        scheduler = self.read("src/scheduler_windows.c")
+        fail_closed = self.read("src/fail_closed.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn("caps->SchedulingCaps.MultiEngineAware = 1;", adapter)
+        self.assertIn("SupportKernelModeCommandBuffer = 0", adapter)
+        self.assertIn("APPLE_AGX_SUBMISSION_QUEUE SubmissionQueue;", header)
+        self.assertIn("AppleAgxDdiSubmitCommand(", scheduler)
+        self.assertIn("DXGK_INTERRUPT_DMA_COMPLETED", scheduler)
+        self.assertIn("AppleAgxSubmissionQueueAccept", scheduler)
+        self.assertIn("AppleAgxSubmissionQueueComplete", scheduler)
+        self.assertIn("AppleAgxSchedulerCompleteFence", scheduler)
+        self.assertNotIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiSubmitCommand,", fail_closed
+        )
+
+    def test_submit_resources_are_preallocated_to_required_dma_queue_depth(self):
+        adapter = self.read("src/adapter.c")
+        scheduler = self.read("src/scheduler_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn(
+            "AppleAgxSubmissionResourcesInitialize(\n"
+            "      adapter, DxgkStartInfo->RequiredDmaQueueEntry)",
+            adapter,
+        )
+        self.assertIn("*SubmissionEntries;", header)
+        self.assertIn("SubmissionEntryCount;", header)
+        self.assertIn("ExAllocatePool2(POOL_FLAG_NON_PAGED", scheduler)
+        self.assertIn("AppleAgxSubmissionQueueInitialize", scheduler)
+        self.assertIn("AppleAgxSubmissionResourcesDestroy(adapter)", adapter)
+        self.assertIn("RequiredDmaQueueEntry == 0", scheduler)
+
+    def test_submit_path_uses_one_preallocated_passive_worker(self):
+        scheduler = self.read("src/scheduler_windows.c")
+        paging = self.read("src/paging_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        scheduler_submit = scheduler[
+            scheduler.index("AppleAgxDdiSubmitCommand("):
+            scheduler.index("AppleAgxDdiQueryCurrentFence(")
+        ]
+        paging_submit = paging[paging.index("AppleAgxSubmitPagingCommand("):]
+
+        self.assertIn("PIO_WORKITEM SubmissionWorkItem;", header)
+        self.assertIn("KEVENT SubmissionWorkerIdle;", header)
+        self.assertIn("IoAllocateWorkItem(Adapter->PhysicalDeviceObject)", scheduler)
+        self.assertIn("IoQueueWorkItem(Adapter->SubmissionWorkItem", scheduler)
+        self.assertNotIn("ExAllocatePool2", scheduler_submit)
+        self.assertNotIn("IoAllocateWorkItem", scheduler_submit)
+        self.assertNotIn("ExAllocatePool2", paging_submit)
+        self.assertNotIn("IoAllocateWorkItem", paging_submit)
+
+    def test_backend_runtime_keeps_windows_fifo_as_single_fence_owner(self):
+        adapter = self.read("src/adapter.c")
+        scheduler = self.read("src/scheduler_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn("APPLE_AGX_BACKEND_RUNTIME BackendRuntime;", header)
+        self.assertIn("AppleAgxBackendRuntimeInitialize(&adapter->BackendRuntime", adapter)
+        self.assertIn("AppleAgxBackendSubmissionFromEntry(", scheduler)
+        self.assertIn("AppleAgxBackendRuntimeSubmit(", scheduler)
+        self.assertIn("status = backendResult == AppleAgxBackendRuntimeResultOk", scheduler)
+        self.assertIn("? STATUS_PENDING", scheduler)
+        self.assertIn("AppleAgxBackendCompleteWindows(", scheduler)
+        completion = scheduler[scheduler.index("AppleAgxBackendCompleteWindows("):]
+        self.assertIn("AppleAgxCompleteSubmission(adapter, SubmissionFence", completion)
+        self.assertIn("AppleAgxScheduleSubmissionWorker(adapter)", completion)
+        self.assertNotIn("APPLE_AGX_BACKEND_SUBMISSION_QUEUE", header)
+
+    def test_backend_runtime_stops_before_windows_submission_resources(self):
+        adapter = self.read("src/adapter.c")
+        for callback, next_callback in (
+            ("AppleAgxDdiStopDevice(", "AppleAgxDdiRemoveDevice("),
+            ("AppleAgxDdiRemoveDevice(", "AppleAgxDdiDispatchIoRequest("),
+        ):
+            body = adapter[adapter.index(callback):adapter.index(next_callback)]
+            self.assertLess(
+                body.index("AppleAgxBackendRuntimeStop"),
+                body.index("AppleAgxSubmissionResourcesDestroy"),
+            )
+
+    def test_completion_commits_local_fence_before_notifying_dxgkrnl(self):
+        scheduler = self.read("src/scheduler_windows.c")
+        complete = scheduler[
+            scheduler.index("AppleAgxCompleteSubmission("):
+            scheduler.index("AppleAgxTranslateSubmitFlags(")
+        ]
+
+        local_commit = complete.index("AppleAgxSchedulerCompleteFence(")
+        queue_commit = complete.index("AppleAgxSubmissionQueueComplete(")
+        notify = complete.index("DxgkCbSynchronizeExecution(")
+        dpc = complete.index("DxgkCbQueueDpc(")
+        self.assertLess(local_commit, queue_commit)
+        self.assertLess(queue_commit, notify)
+        self.assertLess(notify, dpc)
+
+    def test_scheduler_only_software_completes_no_effect_work_and_notifies_dpc(self):
+        adapter = self.read("src/adapter.c")
+        scheduler = self.read("src/scheduler_windows.c")
+
+        self.assertIn("AppleAgxSubmissionMayCompleteInSoftware", scheduler)
+        self.assertIn("DxgkCbNotifyDpc", adapter)
 
     def test_memory_lifecycle_core_is_always_wdk_compiled_but_not_started(self):
         project = self.read("AppleAgx.vcxproj")
@@ -429,7 +1082,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxQualifyMmioMapping", adapter)
         self.assertIn("[switch]$MmioQualification", build)
         self.assertIn(
-            "/p:AppleAgxMmioQualification=$mmioQualification", build
+            "/p:AppleAgxMmioQualification=$mmioQualificationValue", build
         )
         self.assertIn("DxgkCbMapMemory", mmio)
         self.assertIn("DxgkCbUnmapMemory", mmio)
@@ -513,7 +1166,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("APPLE_AGX_G2_LIFECYCLE_QUALIFICATION=1", project)
         self.assertIn("[switch]$LifecycleQualification", build)
         self.assertIn(
-            "/p:AppleAgxLifecycleQualification=$lifecycleQualification",
+            "/p:AppleAgxLifecycleQualification=$lifecycleQualificationValue",
             build,
         )
         self.assertIn("name: lifecycle-qualification", workflow)
@@ -540,7 +1193,9 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxPowerQualification", project)
         self.assertIn("APPLE_AGX_G2_POWER_QUALIFICATION=1", project)
         self.assertIn("[switch]$PowerQualification", build)
-        self.assertIn("/p:AppleAgxPowerQualification=$qualification", build)
+        self.assertIn(
+            "/p:AppleAgxPowerQualification=$powerQualificationValue", build
+        )
 
         self.assertIn("DxgkCbMapMemory", power)
         self.assertIn("DxgkCbUnmapMemory", power)
@@ -588,6 +1243,20 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("apple_agx_state.c", project)
         self.assertIn("j313_agx_g2.generated.h", project)
 
+    def test_lifecycle_qualification_uses_fail_closed_paging_without_uat(self):
+        project = self.read("AppleAgx.vcxproj")
+        fail_closed = self.read("src/fail_closed.c")
+
+        self.assertIn(
+            '<ClCompile Include="src\\paging_windows.c" '
+            'Condition="\'$(AppleAgxLifecycleQualification)\'!=\'true\'" />',
+            project,
+        )
+        self.assertIn("#ifdef APPLE_AGX_G2_LIFECYCLE_QUALIFICATION", fail_closed)
+        self.assertIn(
+            "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiBuildPagingBuffer", fail_closed
+        )
+
     def test_project_compiles_firmware_core_without_reaching_it_from_ddi(self):
         project = self.read("AppleAgx.vcxproj")
         adapter = self.read("src/adapter.c")
@@ -633,7 +1302,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertNotIn("AppleAgxFirmwareStart", adapter)
         self.assertIn("[switch]$FirmwareQualification", build)
         self.assertIn(
-            "/p:AppleAgxFirmwareQualification=$firmwareQualification", build
+            "/p:AppleAgxFirmwareQualification=$firmwareQualificationValue", build
         )
         self.assertIn("name: firmware-qualification", workflow)
         self.assertIn("firmware_qualification: true", workflow)

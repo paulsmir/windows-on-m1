@@ -25,6 +25,10 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiAddDevice(
   RtlZeroMemory(adapter, sizeof(*adapter));
   adapter->PhysicalDeviceObject = PhysicalDeviceObject;
   AppleAgxStateInitialize(&adapter->State);
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
+  AppleAgxBackendRuntimeInitialize(&adapter->BackendRuntime,
+                                   APPLE_AGX_RENDER_CONTEXT_ID);
+  KeInitializeSpinLock(&adapter->SchedulerLock);
   *MiniportDeviceContext = adapter;
 #ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
   AppleAgxRecordAddDeviceBoundary(PhysicalDeviceObject, AppleAgxAddReturned,
@@ -62,6 +66,8 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
 #endif
     return status;
   }
+  adapter->DxgkInterface = *DxgkInterface;
+  adapter->DxgkInterfaceValid = TRUE;
 #ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
   AppleAgxRecordStartDeviceBoundary(adapter->PhysicalDeviceObject,
                                     AppleAgxStartDeviceInformation,
@@ -98,6 +104,18 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
                                     AppleAgxStartStateValidated,
                                     STATUS_SUCCESS);
 #endif
+
+#ifdef APPLE_AGX_G2_LIFECYCLE_QUALIFICATION
+  /*
+   * Clean full-WDDM admission gate.  The exact resources and ownership state
+   * have been validated, but no AGX register, firmware, address space, queue,
+   * or interrupt is touched.  A render-only adapter has no VidPn sources or
+   * children at this gate, so successful PnP admission is safe and reversible.
+   */
+  AppleAgxRecordStartDeviceBoundary(adapter->PhysicalDeviceObject,
+                                    AppleAgxStartAdmitted, STATUS_SUCCESS);
+  return STATUS_SUCCESS;
+#else
 
 #ifdef APPLE_AGX_G2_POWER_QUALIFICATION
   {
@@ -325,18 +343,48 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
   }
 #endif
 
+#if !defined(APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS)
+  /*
+   * The normal full-driver build owns the complete VidMm backing contract for
+   * the lifetime of the started adapter.  QuerySegment4 and MapAperture2 are
+   * not truthful until this succeeds, so admission is atomic with creation.
+   */
+  status = AppleAgxSubmissionResourcesInitialize(
+      adapter, DxgkStartInfo->RequiredDmaQueueEntry);
+  if (!NT_SUCCESS(status)) {
+    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+    adapter->DxgkInterfaceValid = FALSE;
+    AppleAgxStateInitialize(&adapter->State);
+    return status;
+  }
+  status = AppleAgxWindowsGdiMemoryPoolCreate(
+      adapter, APPLE_AGX_GDI_POOL_SIZE);
+  if (!NT_SUCCESS(status)) {
+    AppleAgxSubmissionResourcesDestroy(adapter);
+    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+    adapter->DxgkInterfaceValid = FALSE;
+    AppleAgxStateInitialize(&adapter->State);
+    return status;
+  }
+  AppleAgxRecordStartDeviceBoundary(adapter->PhysicalDeviceObject,
+                                    AppleAgxStartAdmitted, STATUS_SUCCESS);
+  return STATUS_SUCCESS;
+#else
+
   /*
    * This remains enumeration-only.  A qualification build may execute the
    * bounded ON/QUERY/OFF broker receipt above, but firmware, UAT, queues and
    * render callbacks remain unavailable.
    */
+  RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+  adapter->DxgkInterfaceValid = FALSE;
   AppleAgxStateInitialize(&adapter->State);
-#ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
   AppleAgxRecordStartDeviceBoundary(adapter->PhysicalDeviceObject,
                                     AppleAgxStartFailClosed,
                                     STATUS_NOT_SUPPORTED);
-#endif
   return STATUS_NOT_SUPPORTED;
+#endif
+#endif /* APPLE_AGX_G2_LIFECYCLE_QUALIFICATION */
 }
 
 _Use_decl_annotations_ NTSTATUS
@@ -345,6 +393,18 @@ AppleAgxDdiStopDevice(PVOID MiniportDeviceContext) {
   NTSTATUS status = STATUS_SUCCESS;
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
+  if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
+    APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
+        AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
+    if (backendResult != AppleAgxBackendRuntimeResultOk)
+      return STATUS_DEVICE_HARDWARE_ERROR;
+  }
+  AppleAgxSubmissionResourcesDestroy(adapter);
+  if (adapter->GdiMemoryPool.Active) {
+    status = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
     defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
@@ -358,7 +418,10 @@ AppleAgxDdiStopDevice(PVOID MiniportDeviceContext) {
     adapter->DxgkInterfaceValid = FALSE;
   }
 #endif
+  RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+  adapter->DxgkInterfaceValid = FALSE;
   AppleAgxStateInitialize(&adapter->State);
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
   return status;
 }
 
@@ -368,6 +431,18 @@ AppleAgxDdiRemoveDevice(PVOID MiniportDeviceContext) {
   NTSTATUS status = STATUS_SUCCESS;
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
+  if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
+    APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
+        AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
+    if (backendResult != AppleAgxBackendRuntimeResultOk)
+      return STATUS_DEVICE_HARDWARE_ERROR;
+  }
+  AppleAgxSubmissionResourcesDestroy(adapter);
+  if (adapter->GdiMemoryPool.Active) {
+    status = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
     defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
@@ -382,6 +457,7 @@ AppleAgxDdiRemoveDevice(PVOID MiniportDeviceContext) {
   }
 #endif
   AppleAgxStateInitialize(&adapter->State);
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
   ExFreePoolWithTag(adapter, APPLE_AGX_POOL_TAG);
   return status;
 }
@@ -403,7 +479,13 @@ AppleAgxDdiInterruptRoutine(PVOID MiniportDeviceContext, ULONG MessageNumber) {
 }
 
 _Use_decl_annotations_ VOID AppleAgxDdiDpcRoutine(PVOID MiniportDeviceContext) {
-  UNREFERENCED_PARAMETER(MiniportDeviceContext);
+  APPLE_AGX_ADAPTER *adapter =
+      (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
+  if (adapter == NULL || !adapter->DxgkInterfaceValid ||
+      adapter->DxgkInterface.DxgkCbNotifyDpc == NULL)
+    return;
+  adapter->DxgkInterface.DxgkCbNotifyDpc(
+      adapter->DxgkInterface.DeviceHandle);
 }
 
 _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryChildRelations(
@@ -447,6 +529,11 @@ _Use_decl_annotations_ VOID
 AppleAgxDdiResetDevice(PVOID MiniportDeviceContext) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
   if (adapter != NULL) {
+    if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped)
+      (void)AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
+    if (adapter->GdiMemoryPool.Active &&
+        !NT_SUCCESS(AppleAgxWindowsGdiMemoryPoolDestroy(adapter)))
+      return;
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
     defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
@@ -458,7 +545,10 @@ AppleAgxDdiResetDevice(PVOID MiniportDeviceContext) {
       adapter->DxgkInterfaceValid = FALSE;
     }
 #endif
+    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+    adapter->DxgkInterfaceValid = FALSE;
     AppleAgxStateInitialize(&adapter->State);
+    AppleAgxSchedulerInitialize(&adapter->Scheduler);
   }
 }
 
@@ -466,7 +556,79 @@ _Use_decl_annotations_ VOID AppleAgxDdiUnload(VOID) {}
 
 _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryAdapterInfo(
     HANDLE Adapter, const DXGKARG_QUERYADAPTERINFO *QueryAdapterInfo) {
-  UNREFERENCED_PARAMETER(Adapter);
-  UNREFERENCED_PARAMETER(QueryAdapterInfo);
-  return STATUS_NOT_SUPPORTED;
+  APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Adapter;
+  NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+  if (adapter == NULL || QueryAdapterInfo == NULL)
+    return STATUS_INVALID_PARAMETER;
+
+  if (QueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS) {
+    DXGK_DRIVERCAPS *caps;
+
+    if (QueryAdapterInfo->pOutputData == NULL ||
+        QueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    } else {
+      caps = (DXGK_DRIVERCAPS *)QueryAdapterInfo->pOutputData;
+      RtlZeroMemory(caps, sizeof(*caps));
+      /*
+       * The current render-only adapter exposes one independently resettable
+       * engine and a software-completing render queue.  Advertise the context,
+       * RenderKm and fence-completion group atomically.  The queue completes
+       * each DMA buffer synchronously and the preemption DDI prevents any
+       * later queued DMA buffer from starting, so DMA-buffer-boundary
+       * graphics preemption is the coarsest truthful capability.  Compute,
+       * cancellation, paging and virtual submission remain disabled.
+       */
+      caps->HighestAcceptableAddress.QuadPart = -1;
+      /* Reserved for interface versions Windows 7 and newer. */
+      caps->WDDMVersion = 0;
+      caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+      caps->MaxAllocationListSlotId = 5u;
+      caps->SchedulingCaps.MultiEngineAware = 1;
+      caps->SchedulingCaps.PreemptionAware = 1;
+      caps->PreemptionCaps.GraphicsPreemptionGranularity =
+          D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+      caps->PreemptionCaps.ComputePreemptionGranularity =
+          D3DKMDT_COMPUTE_PREEMPTION_NONE;
+      /*
+       * Render-only WDDM adapters must use the MMIO flip model.  The paired
+       * Present DDI validates that dxgkrnl supplied no DMA buffer and performs
+       * no hardware access; the adapter has no VidPn sources at this gate.
+       */
+      caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
+      /*
+       * A registered RenderKm/Patch/Submit group is not sufficient to claim
+       * kernel-mode command-buffer support.  The physical paging executor,
+       * immutable command arena and hardware completion path are not yet one
+       * coherent contract, so keep the capability truthfully disabled.
+       */
+      caps->PresentationCaps.SupportKernelModeCommandBuffer = 0;
+      caps->SupportPerEngineTDR = TRUE;
+      /* Logical ADL/IOMMU remapping is not implemented. */
+      caps->MemoryManagementCaps.MapAperture2Supported = 0;
+      status = STATUS_SUCCESS;
+    }
+  } else if (QueryAdapterInfo->Type == DXGKQAITYPE_QUERYSEGMENT4) {
+    status = AppleAgxDdiQuerySegment4(adapter, QueryAdapterInfo);
+  } else if (QueryAdapterInfo->Type == DXGKQAITYPE_WDDMDEVICECAPS) {
+    DXGK_WDDMDEVICECAPS *caps;
+
+    if (QueryAdapterInfo->pOutputData == NULL ||
+        QueryAdapterInfo->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    } else {
+      caps = (DXGK_WDDMDEVICECAPS *)QueryAdapterInfo->pOutputData;
+      RtlZeroMemory(caps, sizeof(*caps));
+      caps->WDDMVersion = DXGKDDI_WDDMv3_0;
+      status = STATUS_SUCCESS;
+    }
+  }
+
+#ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
+  AppleAgxRecordQueryAdapterInfoBoundary(
+      adapter->PhysicalDeviceObject, QueryAdapterInfo->Type,
+      QueryAdapterInfo->OutputDataSize, status);
+#endif
+  return status;
 }

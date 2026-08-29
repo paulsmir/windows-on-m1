@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=08/26/2026,0.1.0.0
+DriverVer=08/28/2026,0.1.205.0
 CatalogFile=AppleAgx.cat
 PnpLockdown=1
 
