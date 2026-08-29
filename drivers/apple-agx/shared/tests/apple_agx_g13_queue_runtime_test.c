@@ -1,0 +1,317 @@
+#include "apple_agx_g13_queue_runtime.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct _TEST_IO {
+  unsigned int Sequence;
+  unsigned int WorkFlushes;
+  unsigned int RingFlushes;
+  unsigned int Barriers;
+  unsigned int PointerWrites;
+  unsigned int Sends;
+  unsigned int Quiesces;
+  unsigned int SendOrder[2];
+  unsigned int Published[2];
+  unsigned int FailSendAt;
+  unsigned int FailQuiesce;
+} TEST_IO;
+
+static APPLE_AGX_BACKEND_BOOL TestFlush(void *Context, const void *Address,
+                                        APPLE_AGX_BACKEND_U32 Bytes) {
+  TEST_IO *io = (TEST_IO *)Context;
+  assert(Address != NULL);
+  assert(Bytes != 0u);
+  ++io->Sequence;
+  if (Bytes == APPLE_AGX_G13_RING_SLOT_SIZE)
+    ++io->RingFlushes;
+  else
+    ++io->WorkFlushes;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+static void TestBarrier(void *Context) {
+  TEST_IO *io = (TEST_IO *)Context;
+  ++io->Sequence;
+  ++io->Barriers;
+}
+
+static APPLE_AGX_BACKEND_BOOL
+TestPublishU32(void *Context, volatile APPLE_AGX_BACKEND_U32 *Address,
+               APPLE_AGX_BACKEND_U32 Value) {
+  TEST_IO *io = (TEST_IO *)Context;
+  ++io->Sequence;
+  ++io->PointerWrites;
+  *Address = Value;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+static APPLE_AGX_BACKEND_U32
+TestReadU32(void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address) {
+  (void)Context;
+  return *Address;
+}
+
+static APPLE_AGX_BACKEND_BOOL TestSend(
+    void *Context, APPLE_AGX_BACKEND_U32 QueueType,
+    const unsigned char Message[APPLE_AGX_G13_RUN_MESSAGE_SIZE]) {
+  TEST_IO *io = (TEST_IO *)Context;
+  ++io->Sequence;
+  ++io->Sends;
+  io->SendOrder[io->Sends - 1u] = QueueType;
+  assert(Message != NULL);
+  if (io->FailSendAt == io->Sends)
+    return APPLE_AGX_BACKEND_FALSE;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+static APPLE_AGX_BACKEND_BOOL TestQuiesce(void *Context,
+                                          APPLE_AGX_BACKEND_U32 Fence) {
+  TEST_IO *io = (TEST_IO *)Context;
+  assert(Fence != 0u);
+  ++io->Quiesces;
+  return io->FailQuiesce ? APPLE_AGX_BACKEND_FALSE
+                         : APPLE_AGX_BACKEND_TRUE;
+}
+
+typedef struct _TEST_FIXTURE {
+  TEST_IO IoState;
+  APPLE_AGX_G13_QUEUE_RUNTIME Runtime;
+  unsigned long long TaRing[APPLE_AGX_G13_RING_CAPACITY];
+  unsigned long long D3Ring[APPLE_AGX_G13_RING_CAPACITY];
+  volatile APPLE_AGX_BACKEND_U32 TaWrite;
+  volatile APPLE_AGX_BACKEND_U32 D3Write;
+  volatile APPLE_AGX_BACKEND_U32 TaDone;
+  volatile APPLE_AGX_BACKEND_U32 D3Done;
+  volatile APPLE_AGX_BACKEND_U32 TaStamp;
+  volatile APPLE_AGX_BACKEND_U32 D3Stamp;
+  unsigned char TaDestination[64];
+  unsigned char D3Destination[64];
+  unsigned char TaSource[64];
+  unsigned char D3Source[64];
+} TEST_FIXTURE;
+
+static void TestInitialize(TEST_FIXTURE *Fixture) {
+  APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG config;
+  APPLE_AGX_G13_QUEUE_RUNTIME_IO io;
+
+  memset(Fixture, 0, sizeof(*Fixture));
+  memset(&config, 0, sizeof(config));
+  memset(&io, 0, sizeof(io));
+  memset(Fixture->TaSource, 0xa5, sizeof(Fixture->TaSource));
+  memset(Fixture->D3Source, 0x5a, sizeof(Fixture->D3Source));
+
+  config.Ta.QueueType = (APPLE_AGX_BACKEND_U32)AppleAgxG13QueueTa;
+  config.Ta.QueueInfoGpuAddress = 0x1500010000ULL;
+  config.Ta.RingCpuAddress = Fixture->TaRing;
+  config.Ta.RingCapacity = APPLE_AGX_G13_RING_CAPACITY;
+  config.Ta.CpuWritePointer = &Fixture->TaWrite;
+  config.Ta.GpuDonePointer = &Fixture->TaDone;
+  config.Ta.Stamp = &Fixture->TaStamp;
+  config.Ta.EventNumber = 7u;
+  config.D3.QueueType = (APPLE_AGX_BACKEND_U32)AppleAgxG13Queue3d;
+  config.D3.QueueInfoGpuAddress = 0x1500020000ULL;
+  config.D3.RingCpuAddress = Fixture->D3Ring;
+  config.D3.RingCapacity = APPLE_AGX_G13_RING_CAPACITY;
+  config.D3.CpuWritePointer = &Fixture->D3Write;
+  config.D3.GpuDonePointer = &Fixture->D3Done;
+  config.D3.Stamp = &Fixture->D3Stamp;
+  config.D3.EventNumber = 9u;
+  config.TimeoutTicks = 100u;
+
+  io.Context = &Fixture->IoState;
+  io.FlushForDevice = TestFlush;
+  io.MemoryBarrier = TestBarrier;
+  io.PublishU32 = TestPublishU32;
+  io.ReadU32 = TestReadU32;
+  io.SendRunMessage = TestSend;
+  io.Quiesce = TestQuiesce;
+  assert(AppleAgxG13QueueRuntimeInitialize(&Fixture->Runtime, &config, &io) ==
+         AppleAgxG13QueueRuntimeResultOk);
+}
+
+static APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION
+TestSubmission(TEST_FIXTURE *Fixture, APPLE_AGX_BACKEND_U32 Fence) {
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  memset(&submission, 0, sizeof(submission));
+  submission.Fence = Fence;
+  submission.Timestamp = 0x1122334455667788ULL;
+  submission.NowTicks = 1000ULL;
+  submission.Ta.Source = Fixture->TaSource;
+  submission.Ta.Destination = Fixture->TaDestination;
+  submission.Ta.Bytes = sizeof(Fixture->TaSource);
+  submission.Ta.GpuAddress = 0x1500100000ULL;
+  submission.Ta.ExpectedStamp = 0x200u;
+  submission.D3.Source = Fixture->D3Source;
+  submission.D3.Destination = Fixture->D3Destination;
+  submission.D3.Bytes = sizeof(Fixture->D3Source);
+  submission.D3.GpuAddress = 0x1500200000ULL;
+  submission.D3.ExpectedStamp = 0x300u;
+  return submission;
+}
+
+static void PutU32(unsigned char *Destination, unsigned int Value) {
+  Destination[0] = (unsigned char)(Value & 0xffu);
+  Destination[1] = (unsigned char)((Value >> 8) & 0xffu);
+  Destination[2] = (unsigned char)((Value >> 16) & 0xffu);
+  Destination[3] = (unsigned char)((Value >> 24) & 0xffu);
+}
+
+static void PutU64(unsigned char *Destination, unsigned long long Value) {
+  PutU32(Destination, (unsigned int)Value);
+  PutU32(Destination + 4, (unsigned int)(Value >> 32));
+}
+
+static void TestEvent(unsigned char Message[APPLE_AGX_G13_EVENT_MESSAGE_SIZE],
+                      unsigned int FirstEvent,
+                      unsigned int SecondEvent) {
+  unsigned long long firing[2] = {0ULL, 0ULL};
+  memset(Message, 0, APPLE_AGX_G13_EVENT_MESSAGE_SIZE);
+  PutU32(Message, (unsigned int)AppleAgxG13EventFlag);
+  firing[FirstEvent / 64u] |= 1ULL << (FirstEvent % 64u);
+  if (SecondEvent < APPLE_AGX_G13_EVENT_COUNT)
+    firing[SecondEvent / 64u] |= 1ULL << (SecondEvent % 64u);
+  PutU64(Message + 4, firing[0]);
+  PutU64(Message + 12, firing[1]);
+}
+
+static void TestJoinedPublishAndExactCompletion(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+  unsigned char event[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
+
+  TestInitialize(&fixture);
+  submission = TestSubmission(&fixture, 42u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(memcmp(fixture.TaDestination, fixture.TaSource,
+                sizeof(fixture.TaSource)) == 0);
+  assert(memcmp(fixture.D3Destination, fixture.D3Source,
+                sizeof(fixture.D3Source)) == 0);
+  assert(fixture.D3Ring[0] == submission.D3.GpuAddress);
+  assert(fixture.TaRing[0] == submission.Ta.GpuAddress);
+  assert(fixture.D3Write == 1u && fixture.TaWrite == 1u);
+  assert(fixture.IoState.WorkFlushes == 2u);
+  assert(fixture.IoState.RingFlushes == 2u);
+  assert(fixture.IoState.PointerWrites == 2u);
+  assert(fixture.IoState.Sends == 2u);
+  assert(fixture.IoState.SendOrder[0] ==
+         (unsigned int)AppleAgxG13Queue3d);
+  assert(fixture.IoState.SendOrder[1] ==
+         (unsigned int)AppleAgxG13QueueTa);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+
+  fixture.D3Stamp = submission.D3.ExpectedStamp;
+  fixture.D3Done = 1u;
+  TestEvent(event, 9u, APPLE_AGX_G13_EVENT_COUNT);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(
+             &fixture.Runtime, event, sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+
+  fixture.TaStamp = submission.Ta.ExpectedStamp;
+  fixture.TaDone = 1u;
+  TestEvent(event, 7u, APPLE_AGX_G13_EVENT_COUNT);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(
+             &fixture.Runtime, event, sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                               &completion));
+  assert(completion.Fence == 42u);
+  assert(completion.Status == AppleAgxG13QueueCompletionSuccess);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+}
+
+static void TestEventAloneCannotComplete(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+  unsigned char event[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
+
+  TestInitialize(&fixture);
+  submission = TestSubmission(&fixture, 43u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  TestEvent(event, 7u, 9u);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(
+             &fixture.Runtime, event, sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+  fixture.TaStamp = submission.Ta.ExpectedStamp;
+  fixture.D3Stamp = submission.D3.ExpectedStamp;
+  fixture.TaDone = 1u;
+  fixture.D3Done = 1u;
+  TestEvent(event, 7u, 9u);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(
+             &fixture.Runtime, event, sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                               &completion));
+}
+
+static void TestTimeoutAndCancelRequireQuiescence(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+
+  TestInitialize(&fixture);
+  submission = TestSubmission(&fixture, 44u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeCheckTimeout(&fixture.Runtime, 1099ULL) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+  assert(AppleAgxG13QueueRuntimeCheckTimeout(&fixture.Runtime, 1100ULL) ==
+         AppleAgxG13QueueRuntimeResultTimedOut);
+  assert(fixture.IoState.Quiesces == 1u);
+  assert(AppleAgxG13QueueRuntimeReset(&fixture.Runtime) ==
+         AppleAgxG13QueueRuntimeResultInvalidState);
+  assert(AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                               &completion));
+  assert(completion.Fence == 44u);
+  assert(completion.Status == AppleAgxG13QueueCompletionTimedOut);
+
+  assert(AppleAgxG13QueueRuntimeReset(&fixture.Runtime) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  submission = TestSubmission(&fixture, 45u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeCancel(&fixture.Runtime, 45u) ==
+         AppleAgxG13QueueRuntimeResultCancelled);
+  assert(AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                               &completion));
+  assert(completion.Status == AppleAgxG13QueueCompletionCancelled);
+}
+
+static void TestPartialTransportFailureFaultsWithoutFence(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+
+  TestInitialize(&fixture);
+  fixture.IoState.FailSendAt = 2u;
+  submission = TestSubmission(&fixture, 46u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultTransportFailed);
+  assert(fixture.IoState.Quiesces == 1u);
+  assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime,
+                                                &completion));
+  assert(AppleAgxG13QueueRuntimeReset(&fixture.Runtime) ==
+         AppleAgxG13QueueRuntimeResultOk);
+}
+
+int main(void) {
+  TestJoinedPublishAndExactCompletion();
+  TestEventAloneCannotComplete();
+  TestTimeoutAndCancelRequireQuiescence();
+  TestPartialTransportFailureFaultsWithoutFence();
+  puts("apple_agx_g13_queue_runtime_test: ok");
+  return 0;
+}
