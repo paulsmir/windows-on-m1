@@ -140,6 +140,7 @@
     <ClInclude Include="..\shared\include\apple_agx_backend_runtime.h" />
     <ClInclude Include="..\shared\include\apple_agx_backend_memory_bridge.h" />
     <ClInclude Include="..\shared\include\apple_agx_exp208_adapter.h" />
+    <ClInclude Include="..\shared\include\apple_agx_exp208_relocation.h" />
     <ClInclude Include="..\shared\include\apple_agx_g13_codec.h" />
     <ClInclude Include="..\shared\include\apple_agx_dma_shadow.h" />
     <ClInclude Include="..\shared\include\apple_agx_render_template.h" />
