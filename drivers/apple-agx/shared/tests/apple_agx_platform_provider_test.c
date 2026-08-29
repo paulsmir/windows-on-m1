@@ -9,6 +9,7 @@ typedef struct _FAKE_TRANSPORT {
   unsigned int FlushCpuCalls;
   unsigned int BarrierCalls;
   unsigned int PublishCalls;
+  unsigned int FailPublishAt;
   unsigned int DoorbellCalls;
   unsigned int LastDoorbell;
 } FAKE_TRANSPORT;
@@ -149,7 +150,7 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformComposerPrepareEvent(
 
 APPLE_AGX_BACKEND_BOOL AppleAgxPlatformComposerApplyEvent(
     APPLE_AGX_PLATFORM_COMPOSER *Composer,
-    const APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH *Batch,
+    APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH *Batch,
     APPLE_AGX_BACKEND_U32 *CompletedFence) {
   assert(Composer != NULL && Composer->Initialized && Batch != NULL &&
          CompletedFence != NULL && g_transport != NULL);
@@ -158,7 +159,7 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformComposerApplyEvent(
    * must already be globally visible. */
   if (Batch->ObservationCount == 0u ||
       Batch->Observations[0].Status == AppleAgxBackendObservationComplete)
-    assert(g_transport->PublishCalls >= g_components->ApplyCalls);
+    assert(g_transport->PublishCalls != 0u);
   if (g_components->FailApplyAt == g_components->ApplyCalls)
     return APPLE_AGX_BACKEND_FALSE;
   *CompletedFence = Batch->CompletedFence;
@@ -189,7 +190,10 @@ static void barrier(void *Context) {
 static APPLE_AGX_BACKEND_BOOL publish_u32(
     void *Context, volatile APPLE_AGX_BACKEND_U32 *Address,
     APPLE_AGX_BACKEND_U32 Value) {
-  ++((FAKE_TRANSPORT *)Context)->PublishCalls;
+  FAKE_TRANSPORT *fake = (FAKE_TRANSPORT *)Context;
+  ++fake->PublishCalls;
+  if (fake->FailPublishAt == fake->PublishCalls)
+    return APPLE_AGX_BACKEND_FALSE;
   *Address = Value;
   return APPLE_AGX_BACKEND_TRUE;
 }
@@ -504,11 +508,30 @@ static void test_persistent_owner_and_bounded_event_drain(void) {
 
   *event_write = 4u;
   storage[27][0xa8u] = 10u;
+  transport.FailPublishAt = transport.PublishCalls + 1u;
+  assert(!AppleAgxPlatformProviderDrainEvents(
+      &provider, 2u, &drained, &completed));
+  assert(drained == 0u && completed == 0u && *event_read == 3u);
+  assert(components.PrepareCalls == 5u && components.ApplyCalls == 3u);
+  assert(provider.EventBatchPending && !provider.EventBatchAcknowledged);
+
+  transport.FailPublishAt = 0u;
   components.FailApplyAt = 4u;
   assert(!AppleAgxPlatformProviderDrainEvents(
       &provider, 2u, &drained, &completed));
   assert(drained == 1u && completed == 0u && *event_read == 4u);
   assert(components.PrepareCalls == 5u && components.ApplyCalls == 4u);
+  assert(provider.EventBatchPending && provider.EventBatchAcknowledged);
+  /* Retry the durably transferred batch: no re-decode and no duplicate ACK. */
+  {
+    unsigned int publish_calls = transport.PublishCalls;
+    assert(AppleAgxPlatformProviderDrainEvents(
+        &provider, 2u, &drained, &completed));
+    assert(drained == 0u && completed == 10u && *event_read == 4u);
+    assert(components.PrepareCalls == 5u && components.ApplyCalls == 5u);
+    assert(transport.PublishCalls == publish_calls);
+    assert(!provider.EventBatchPending);
+  }
   assert(AppleAgxPlatformProviderDestroy(&provider));
   assert(!provider.Initialized);
 

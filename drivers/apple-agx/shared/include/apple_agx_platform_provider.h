@@ -103,6 +103,15 @@ typedef struct _APPLE_AGX_PLATFORM_PROVIDER {
   APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *RenderSharedMemory;
   APPLE_AGX_BACKEND_IO CallerRenderIo;
   APPLE_AGX_BACKEND_IO QueueBackendIo;
+  /*
+   * The queue runtime consumes an AGX completion while decoding it.  Retain
+   * the resulting exact batch across ring acknowledgement and Windows-side
+   * application so neither a failed ACK nor a failed apply can lose it.
+   */
+  APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH PendingEventBatch;
+  APPLE_AGX_BACKEND_U32 PendingEventNextRead;
+  APPLE_AGX_BACKEND_BOOL EventBatchPending;
+  APPLE_AGX_BACKEND_BOOL EventBatchAcknowledged;
   APPLE_AGX_BACKEND_BOOL BindingReady;
   APPLE_AGX_BACKEND_BOOL Initialized;
 } APPLE_AGX_PLATFORM_PROVIDER;

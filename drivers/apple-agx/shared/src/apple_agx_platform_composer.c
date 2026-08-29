@@ -216,21 +216,23 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformComposerPrepareEvent(
 
 APPLE_AGX_BACKEND_BOOL AppleAgxPlatformComposerApplyEvent(
     APPLE_AGX_PLATFORM_COMPOSER *Composer,
-    const APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH *Batch,
+    APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH *Batch,
     APPLE_AGX_BACKEND_U32 *CompletedFence) {
-  APPLE_AGX_BACKEND_U32 index;
   if (CompletedFence != COMPOSER_NULL)
     *CompletedFence = 0u;
   if (Composer == COMPOSER_NULL || !Composer->Initialized ||
       Batch == COMPOSER_NULL || CompletedFence == COMPOSER_NULL ||
       Batch->ObservationCount >
-          APPLE_AGX_G13_QUEUE_PROVIDER_MAX_OBSERVATIONS)
+          APPLE_AGX_G13_QUEUE_PROVIDER_MAX_OBSERVATIONS ||
+      Batch->AppliedObservationCount > Batch->ObservationCount)
     return APPLE_AGX_BACKEND_FALSE;
-  for (index = 0u; index < Batch->ObservationCount; ++index) {
+  while (Batch->AppliedObservationCount < Batch->ObservationCount) {
     if (AppleAgxBackendRuntimeObserve(Composer->Runtime,
-                                      &Batch->Observations[index]) !=
+                                      &Batch->Observations[
+                                          Batch->AppliedObservationCount]) !=
         AppleAgxBackendRuntimeResultOk)
       return APPLE_AGX_BACKEND_FALSE;
+    ++Batch->AppliedObservationCount;
   }
   *CompletedFence = Batch->CompletedFence;
   return APPLE_AGX_BACKEND_TRUE;

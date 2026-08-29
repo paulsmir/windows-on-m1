@@ -69,6 +69,9 @@ typedef struct _APPLE_AGX_BACKEND_SUBMISSION {
   APPLE_AGX_U32 PrivateDataBytes;
   APPLE_AGX_U32 PrivateDataStart;
   APPLE_AGX_U32 PrivateDataEnd;
+  /* Original DMA interval used to select records from the immutable shadow. */
+  APPLE_AGX_U32 DmaSubmissionStart;
+  APPLE_AGX_U32 DmaSubmissionEnd;
 } APPLE_AGX_BACKEND_SUBMISSION;
 
 typedef struct _APPLE_AGX_BACKEND_JOB_IMAGE {
@@ -142,10 +145,15 @@ typedef struct _APPLE_AGX_BACKEND_IO {
     APPLE_AGX_BOOL (*Stop)(void *Context, APPLE_AGX_U32 Fence);
     APPLE_AGX_BOOL (*Reset)(void *Context, APPLE_AGX_U32 Fence);
   } Queues;
-  void (*Complete)(void *Context, APPLE_AGX_U32 SubmissionFence,
-                   APPLE_AGX_U32 NodeOrdinal,
-                   APPLE_AGX_U32 EngineOrdinal,
-                   APPLE_AGX_BACKEND_COMPLETION_STATUS Status);
+  /*
+   * TRUE is the ownership receipt: the exact fence has been accepted by the
+   * Windows-facing completion path.  FALSE is retryable and must not cause the
+   * runtime to discard or reorder the pending submission.
+   */
+  APPLE_AGX_BOOL (*Complete)(
+      void *Context, APPLE_AGX_U32 SubmissionFence,
+      APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal,
+      APPLE_AGX_BACKEND_COMPLETION_STATUS Status);
 } APPLE_AGX_BACKEND_IO;
 
 typedef struct _APPLE_AGX_BACKEND_RUNTIME {
@@ -164,6 +172,11 @@ typedef struct _APPLE_AGX_BACKEND_RUNTIME {
   APPLE_AGX_BOOL QueuesCreated;
   APPLE_AGX_BOOL TaComplete;
   APPLE_AGX_BOOL D3Complete;
+  APPLE_AGX_BOOL TerminalPending;
+  APPLE_AGX_BOOL TerminalCpuFlushed;
+  APPLE_AGX_BACKEND_COMPLETION_STATUS TerminalStatus;
+  APPLE_AGX_BACKEND_RUNTIME_PHASE TerminalNextPhase;
+  APPLE_AGX_BACKEND_RUNTIME_RESULT TerminalResult;
 } APPLE_AGX_BACKEND_RUNTIME;
 
 void AppleAgxBackendRuntimeInitialize(APPLE_AGX_BACKEND_RUNTIME *Runtime,
@@ -181,6 +194,8 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeSubmit(
 APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
     APPLE_AGX_BACKEND_RUNTIME *Runtime,
     const APPLE_AGX_BACKEND_OBSERVATION *Observation);
+APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeAcknowledgeCompletion(
+    APPLE_AGX_BACKEND_RUNTIME *Runtime);
 APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeStop(
     APPLE_AGX_BACKEND_RUNTIME *Runtime);
 

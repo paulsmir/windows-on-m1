@@ -603,39 +603,55 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderDrainEvents(
 
   drained = 0u;
   completed = 0u;
-  while (read != write && drained < MaxMessages) {
+  while ((Provider->EventBatchPending || read != write) &&
+         drained < MaxMessages) {
     unsigned char *message =
         binding->RingCpuAddress + read * APPLE_AGX_G13_EVENT_MESSAGE_SIZE;
-    APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH batch;
     APPLE_AGX_BACKEND_U32 message_fence = 0u;
-    if (!Provider->Transport.FlushForCpu(
-            Provider->Transport.Context, message,
-            APPLE_AGX_G13_EVENT_MESSAGE_SIZE))
-      return APPLE_AGX_BACKEND_FALSE;
-    Provider->Transport.MemoryBarrier(Provider->Transport.Context);
-    if (!AppleAgxPlatformComposerPrepareEvent(
-            &Provider->Composer, message, APPLE_AGX_G13_EVENT_MESSAGE_SIZE,
-            &batch)) {
-      *DrainedMessages = drained;
-      *CompletedFence = completed;
-      return APPLE_AGX_BACKEND_FALSE;
+    if (!Provider->EventBatchPending) {
+      if (!Provider->Transport.FlushForCpu(
+              Provider->Transport.Context, message,
+              APPLE_AGX_G13_EVENT_MESSAGE_SIZE))
+        return APPLE_AGX_BACKEND_FALSE;
+      Provider->Transport.MemoryBarrier(Provider->Transport.Context);
+      if (!AppleAgxPlatformComposerPrepareEvent(
+              &Provider->Composer, message, APPLE_AGX_G13_EVENT_MESSAGE_SIZE,
+              &Provider->PendingEventBatch)) {
+        *DrainedMessages = drained;
+        *CompletedFence = completed;
+        return APPLE_AGX_BACKEND_FALSE;
+      }
+      Provider->PendingEventNextRead =
+          (read + 1u) % APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT;
+      Provider->EventBatchPending = APPLE_AGX_BACKEND_TRUE;
+      Provider->EventBatchAcknowledged = APPLE_AGX_BACKEND_FALSE;
     }
-
-    read = (read + 1u) % APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT;
-    if (!Provider->Transport.PublishU32(Provider->Transport.Context,
-                                        read_pointer, read)) {
-      *DrainedMessages = drained;
-      *CompletedFence = completed;
-      return APPLE_AGX_BACKEND_FALSE;
+    if (!Provider->EventBatchAcknowledged) {
+      if (!Provider->Transport.PublishU32(
+              Provider->Transport.Context, read_pointer,
+              Provider->PendingEventNextRead)) {
+        *DrainedMessages = drained;
+        *CompletedFence = completed;
+        return APPLE_AGX_BACKEND_FALSE;
+      }
+      Provider->Transport.MemoryBarrier(Provider->Transport.Context);
+      Provider->EventBatchAcknowledged = APPLE_AGX_BACKEND_TRUE;
+      ++drained;
     }
-    Provider->Transport.MemoryBarrier(Provider->Transport.Context);
-    ++drained;
     if (!AppleAgxPlatformComposerApplyEvent(
-            &Provider->Composer, &batch, &message_fence)) {
+            &Provider->Composer, &Provider->PendingEventBatch,
+            &message_fence)) {
       *DrainedMessages = drained;
       *CompletedFence = completed;
       return APPLE_AGX_BACKEND_FALSE;
     }
+    read = Provider->PendingEventNextRead;
+    AppleAgxPlatformZero(
+        &Provider->PendingEventBatch,
+        (APPLE_AGX_BACKEND_U32)sizeof(Provider->PendingEventBatch));
+    Provider->PendingEventNextRead = 0u;
+    Provider->EventBatchPending = APPLE_AGX_BACKEND_FALSE;
+    Provider->EventBatchAcknowledged = APPLE_AGX_BACKEND_FALSE;
     if (message_fence != 0u)
       completed = message_fence;
   }

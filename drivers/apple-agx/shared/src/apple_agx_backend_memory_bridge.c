@@ -79,22 +79,28 @@ unsigned char AppleAgxBackendMemoryBridgeRelease(
 
 unsigned char AppleAgxBackendMemoryBridgeResolve(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *PrivateData,
-    unsigned int PrivateDataBytes, unsigned int SubmissionStart,
-    unsigned int SubmissionEnd, const unsigned char **Bytes,
+    unsigned int PrivateDataBytes, unsigned int PrivateDataStart,
+    unsigned int PrivateDataEnd, unsigned int DmaSubmissionStart,
+    unsigned int DmaSubmissionEnd, const unsigned char **Bytes,
     unsigned int *ByteCount) {
+  APPLE_AGX_DMA_SHADOW shadow;
   unsigned int copied = 0u;
   if (Bytes != 0)
     *Bytes = 0;
   if (ByteCount != 0)
     *ByteCount = 0u;
   if (Bridge == 0 || !Bridge->Borrowed || PrivateData == 0 || Bytes == 0 ||
-      ByteCount == 0 || SubmissionStart >= SubmissionEnd ||
-      SubmissionEnd > PrivateDataBytes ||
-      SubmissionEnd - SubmissionStart > sizeof(Bridge->DmaScratch) ||
+      ByteCount == 0 || PrivateDataStart > PrivateDataEnd ||
+      PrivateDataEnd > PrivateDataBytes ||
+      DmaSubmissionStart >= DmaSubmissionEnd ||
+      DmaSubmissionEnd - DmaSubmissionStart > sizeof(Bridge->DmaScratch) ||
+      !AppleAgxDmaShadowOpen(&shadow, (void *)PrivateData, PrivateDataBytes) ||
+      PrivateDataStart != 0u || PrivateDataEnd < shadow.BytesUsed ||
       !AppleAgxDmaShadowCopySubmission(
-          PrivateData, PrivateDataBytes, SubmissionStart, SubmissionEnd,
+          shadow.Storage, shadow.BytesUsed, DmaSubmissionStart,
+          DmaSubmissionEnd,
           Bridge->DmaScratch, sizeof(Bridge->DmaScratch), &copied) ||
-      copied != SubmissionEnd - SubmissionStart)
+      copied != DmaSubmissionEnd - DmaSubmissionStart)
     return 0u;
   *Bytes = Bridge->DmaScratch;
   *ByteCount = copied;

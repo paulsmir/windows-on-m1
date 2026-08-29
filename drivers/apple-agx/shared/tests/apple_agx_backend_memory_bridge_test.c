@@ -134,12 +134,19 @@ static void test_real_record_shadow_is_reconstructed_and_fence_is_exact(void) {
   assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
                                                &sync));
   assert(AppleAgxBackendMemoryBridgeBorrow(&bridge, &cpu, &gpu, &bytes));
+  /* Private-data and DMA intervals are independent WDDM address spaces. */
   assert(AppleAgxBackendMemoryBridgeResolve(
-      &bridge, storage, shadow.BytesUsed, 8u, 12u, &resolved,
-      &resolved_bytes));
+      &bridge, storage, sizeof(storage), 0u, shadow.BytesUsed, 8u, 12u,
+      &resolved, &resolved_bytes));
   assert(resolved_bytes == 4u);
   assert(resolved[0] == 0x11u && resolved[1] == 0x22u &&
          resolved[2] == 0x33u && resolved[3] == 0x44u);
+  assert(!AppleAgxBackendMemoryBridgeResolve(
+      &bridge, storage, sizeof(storage), 1u, shadow.BytesUsed, 8u, 12u,
+      &resolved, &resolved_bytes));
+  assert(!AppleAgxBackendMemoryBridgeResolve(
+      &bridge, storage, sizeof(storage), 0u, shadow.BytesUsed - 1u, 8u, 12u,
+      &resolved, &resolved_bytes));
   assert(AppleAgxBackendMemoryBridgeMarkSubmitted(&bridge, 17u));
   assert(!AppleAgxBackendMemoryBridgeMarkCompleted(&bridge, 16u));
   assert(AppleAgxBackendMemoryBridgeMarkAborted(&bridge, 17u));

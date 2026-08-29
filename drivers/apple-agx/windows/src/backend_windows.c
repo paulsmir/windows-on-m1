@@ -99,7 +99,9 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendResolve(
                  AppleAgxBackendMemoryBridgeResolve(
                      &adapter->BackendMemory, Submission->PrivateData,
                      Submission->PrivateDataBytes, Submission->PrivateDataStart,
-                     Submission->PrivateDataEnd, Bytes, ByteCount)
+                     Submission->PrivateDataEnd,
+                     Submission->DmaSubmissionStart,
+                     Submission->DmaSubmissionEnd, Bytes, ByteCount)
              ? APPLE_AGX_BACKEND_TRUE
              : APPLE_AGX_BACKEND_FALSE;
 }
@@ -236,17 +238,17 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendQueuesReset(
              : APPLE_AGX_BACKEND_FALSE;
 }
 
-static void AppleAgxWindowsBackendComplete(
+static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendComplete(
     void *Context, APPLE_AGX_BACKEND_U32 SubmissionFence,
     APPLE_AGX_BACKEND_U32 NodeOrdinal, APPLE_AGX_BACKEND_U32 EngineOrdinal,
     APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Context;
   if (adapter == NULL)
-    return;
-  if (Status != AppleAgxBackendCompletionSuccess ||
-      !AppleAgxBackendCompleteWindows(adapter, SubmissionFence, NodeOrdinal,
-                                      EngineOrdinal, Status))
-    return;
+    return APPLE_AGX_BACKEND_FALSE;
+  return AppleAgxBackendCompleteWindows(adapter, SubmissionFence, NodeOrdinal,
+                                        EngineOrdinal, Status)
+             ? APPLE_AGX_BACKEND_TRUE
+             : APPLE_AGX_BACKEND_FALSE;
 }
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendPlatformIoValid(

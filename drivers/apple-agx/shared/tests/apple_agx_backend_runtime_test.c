@@ -28,6 +28,10 @@ typedef struct _FAKE_BACKEND {
   unsigned int Operations[128];
   unsigned int OperationCount;
   unsigned int CompletionCount;
+  unsigned int CompletionAttempts;
+  unsigned int RejectedBridgeRetireAttempts;
+  unsigned int WindowsNotificationCount;
+  unsigned int WindowsNotifiedFence;
   unsigned int CompletionFence;
   unsigned int CompletionNode;
   unsigned int CompletionEngine;
@@ -132,8 +136,10 @@ static APPLE_AGX_BOOL Resolve(
     void *Context, const APPLE_AGX_BACKEND_SUBMISSION *Submission,
     const unsigned char **Bytes, APPLE_AGX_U32 *ByteCount) {
   FAKE_BACKEND *fake = (FAKE_BACKEND *)Context;
-  assert(Submission->PrivateDataStart == 8u);
+  assert(Submission->PrivateDataStart == 0u);
   assert(Submission->PrivateDataEnd == 24u);
+  assert(Submission->DmaSubmissionStart == 32u);
+  assert(Submission->DmaSubmissionEnd == 48u);
   *Bytes = fake->PrivateData + 8u;
   *ByteCount = 16u;
   return APPLE_AGX_TRUE;
@@ -242,21 +248,35 @@ static APPLE_AGX_BOOL ResetQueues(void *Context, APPLE_AGX_U32 Fence) {
   return Record((FAKE_BACKEND *)Context, OP_RESET_QUEUES);
 }
 
-static void Complete(void *Context, APPLE_AGX_U32 SubmissionFence,
-                     APPLE_AGX_U32 NodeOrdinal,
-                     APPLE_AGX_U32 EngineOrdinal,
-                     APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
+static APPLE_AGX_BOOL Complete(
+    void *Context, APPLE_AGX_U32 SubmissionFence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal,
+    APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
   FAKE_BACKEND *fake = (FAKE_BACKEND *)Context;
+  ++fake->CompletionAttempts;
+  if (fake->RejectedBridgeRetireAttempts != 0u) {
+    --fake->RejectedBridgeRetireAttempts;
+    return APPLE_AGX_FALSE;
+  }
+  if (Status == AppleAgxBackendCompletionSuccess &&
+      fake->WindowsNotifiedFence == 0u) {
+    fake->WindowsNotifiedFence = SubmissionFence;
+    ++fake->WindowsNotificationCount;
+    if (fake->WindowsQueue != NULL)
+      assert(AppleAgxSubmissionQueueComplete(fake->WindowsQueue,
+                                             SubmissionFence));
+  } else if (Status == AppleAgxBackendCompletionSuccess) {
+    assert(fake->WindowsNotifiedFence == SubmissionFence);
+  }
   (void)Record(fake, OP_COMPLETE);
   ++fake->CompletionCount;
   fake->CompletionFence = SubmissionFence;
   fake->CompletionNode = NodeOrdinal;
   fake->CompletionEngine = EngineOrdinal;
   fake->CompletionStatus = Status;
-  if (Status == AppleAgxBackendCompletionSuccess &&
-      fake->WindowsQueue != NULL)
-    assert(AppleAgxSubmissionQueueComplete(fake->WindowsQueue,
-                                           SubmissionFence));
+  if (Status == AppleAgxBackendCompletionSuccess)
+    fake->WindowsNotifiedFence = 0u;
+  return APPLE_AGX_TRUE;
 }
 
 static APPLE_AGX_BACKEND_IO BackendIo(FAKE_BACKEND *Fake) {
@@ -288,11 +308,14 @@ static APPLE_AGX_BACKEND_SUBMISSION Submission(FAKE_BACKEND *Fake) {
   memset(&submission, 0, sizeof(submission));
   submission.Submission.Kind = AppleAgxSubmissionGdi;
   submission.Submission.Fence = 77u;
+  submission.Submission.DmaBytes = 16u;
   submission.ContextIdentity = 3ULL;
   submission.PrivateData = Fake->PrivateData;
   submission.PrivateDataBytes = sizeof(Fake->PrivateData);
-  submission.PrivateDataStart = 8u;
+  submission.PrivateDataStart = 0u;
   submission.PrivateDataEnd = 24u;
+  submission.DmaSubmissionStart = 32u;
+  submission.DmaSubmissionEnd = 48u;
   return submission;
 }
 
@@ -343,18 +366,23 @@ static void TestCanonicalEntryBridge(void) {
   memset(&entry, 0, sizeof(entry));
   entry.Submission.Kind = AppleAgxSubmissionGdi;
   entry.Submission.Fence = 91u;
+  entry.Submission.DmaBytes = 16u;
   entry.PrivateDataToken =
       (APPLE_AGX_U64)(unsigned long long)fake.PrivateData;
   entry.PrivateDataBytes = sizeof(fake.PrivateData);
-  entry.PrivateDataStart = 4u;
+  entry.PrivateDataStart = 0u;
   entry.PrivateDataEnd = 20u;
+  entry.DmaSubmissionStart = 32u;
+  entry.DmaSubmissionEnd = 48u;
   assert(AppleAgxBackendSubmissionFromEntry(3ULL, &entry, fake.PrivateData,
                                             &submission));
   assert(submission.Submission.Fence == 91u);
   assert(submission.ContextIdentity == 3ULL);
   assert(submission.PrivateData == fake.PrivateData);
-  assert(submission.PrivateDataStart == 4u);
+  assert(submission.PrivateDataStart == 0u);
   assert(submission.PrivateDataEnd == 20u);
+  assert(submission.DmaSubmissionStart == 32u);
+  assert(submission.DmaSubmissionEnd == 48u);
 }
 
 static void TestResetCompletesExactFenceOnce(void) {
@@ -382,6 +410,72 @@ static void TestResetCompletesExactFenceOnce(void) {
   assert(fake.CompletionCount == 1u);
   assert(AppleAgxBackendRuntimeStop(&runtime) ==
          AppleAgxBackendRuntimeResultOk);
+}
+
+static void TestRejectedCompletionRetainsExactFenceForRetry(void) {
+  FAKE_BACKEND fake;
+  APPLE_AGX_BACKEND_RUNTIME runtime;
+  APPLE_AGX_BACKEND_IO io;
+  APPLE_AGX_BACKEND_SUBMISSION submission;
+  APPLE_AGX_BACKEND_OBSERVATION observation;
+  APPLE_AGX_SUBMISSION_ENTRY queueStorage[1];
+  APPLE_AGX_SUBMISSION_QUEUE queue;
+
+  memset(&fake, 0, sizeof(fake));
+  io = BackendIo(&fake);
+  submission = Submission(&fake);
+  assert(AppleAgxSubmissionQueueInitialize(&queue, queueStorage, 1u));
+  assert(AppleAgxSubmissionQueueAccept(
+      &queue, &submission.Submission,
+      (APPLE_AGX_U64)(unsigned long long)fake.PrivateData,
+      sizeof(fake.PrivateData), 0u, 24u, 32u, 48u));
+  fake.WindowsQueue = &queue;
+  fake.RejectedBridgeRetireAttempts = 1u;
+  AppleAgxBackendRuntimeInitialize(&runtime, 3ULL);
+  assert(AppleAgxBackendRuntimeStart(&runtime, &io) ==
+         AppleAgxBackendRuntimeResultOk);
+  assert(AppleAgxBackendRuntimeSubmit(&runtime, &submission) ==
+         AppleAgxBackendRuntimeResultOk);
+
+  memset(&observation, 0, sizeof(observation));
+  observation.Status = AppleAgxBackendObservationComplete;
+  observation.Queue = AppleAgxBackendQueueTa;
+  observation.Event = 5u;
+  observation.Stamp = 0x7a000100u;
+  observation.DonePointer = 2u;
+  assert(AppleAgxBackendRuntimeObserve(&runtime, &observation) ==
+         AppleAgxBackendRuntimeResultOk);
+  observation.Queue = AppleAgxBackendQueue3d;
+  observation.Event = 6u;
+  observation.Stamp = 0x3d000100u;
+  assert(AppleAgxBackendRuntimeObserve(&runtime, &observation) ==
+         AppleAgxBackendRuntimeResultBusy);
+
+  assert(runtime.Phase == AppleAgxBackendRuntimeSubmitted);
+  assert(runtime.TerminalPending);
+  assert(runtime.PendingSubmission.Submission.Fence == 77u);
+  assert(fake.CompletionAttempts == 1u);
+  assert(fake.CompletionCount == 0u);
+  assert(fake.WindowsNotificationCount == 0u);
+  assert(fake.WindowsNotifiedFence == 0u);
+  assert(queue.Count == 1u && queue.CompletedFence == 0u);
+  assert(AppleAgxBackendRuntimeSubmit(&runtime, &submission) ==
+         AppleAgxBackendRuntimeResultBusy);
+
+  assert(AppleAgxBackendRuntimeAcknowledgeCompletion(&runtime) ==
+         AppleAgxBackendRuntimeResultOk);
+  assert(runtime.Phase == AppleAgxBackendRuntimeReady);
+  assert(!runtime.TerminalPending);
+  assert(runtime.PendingSubmission.Submission.Fence == 0u);
+  assert(fake.CompletionAttempts == 2u);
+  assert(fake.CompletionCount == 1u);
+  assert(fake.CompletionFence == 77u);
+  assert(fake.WindowsNotificationCount == 1u);
+  assert(fake.WindowsNotifiedFence == 0u);
+  assert(queue.Count == 0u && queue.CompletedFence == 77u);
+  assert(AppleAgxBackendRuntimeAcknowledgeCompletion(&runtime) ==
+         AppleAgxBackendRuntimeResultInvalidState);
+  assert(fake.CompletionAttempts == 2u);
 }
 
 static void TestFailedQuiescePinsAllDmaOwnershipForRetry(void) {
@@ -468,14 +562,15 @@ static void TestCanonicalFifoCompletesTwoSubmissionsInOrder(void) {
   fake.WindowsQueue = &queue;
   first.Kind = AppleAgxSubmissionGdi;
   first.Fence = 77u;
+  first.DmaBytes = 16u;
   second = first;
   second.Fence = 78u;
   assert(AppleAgxSubmissionQueueAccept(
       &queue, &first, (APPLE_AGX_U64)(unsigned long long)fake.PrivateData,
-      sizeof(fake.PrivateData), 8u, 24u));
+      sizeof(fake.PrivateData), 0u, 24u, 32u, 48u));
   assert(AppleAgxSubmissionQueueAccept(
       &queue, &second, (APPLE_AGX_U64)(unsigned long long)fake.PrivateData,
-      sizeof(fake.PrivateData), 8u, 24u));
+      sizeof(fake.PrivateData), 0u, 24u, 32u, 48u));
 
   io = BackendIo(&fake);
   AppleAgxBackendRuntimeInitialize(&runtime, 3ULL);
@@ -532,6 +627,7 @@ int main(void) {
   TestCanonicalEntryBridge();
   TestJoinedCompletion();
   TestResetCompletesExactFenceOnce();
+  TestRejectedCompletionRetainsExactFenceForRetry();
   TestFailedQuiescePinsAllDmaOwnershipForRetry();
   TestFaultWithoutQuiesceDoesNotCompleteOrDropFence();
   TestCanonicalFifoCompletesTwoSubmissionsInOrder();

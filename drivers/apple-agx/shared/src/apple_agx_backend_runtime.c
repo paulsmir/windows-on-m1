@@ -43,6 +43,11 @@ static void AppleAgxBackendClearPending(APPLE_AGX_BACKEND_RUNTIME *Runtime) {
                       (APPLE_AGX_U32)sizeof(Runtime->PendingJob));
   Runtime->TaComplete = APPLE_AGX_FALSE;
   Runtime->D3Complete = APPLE_AGX_FALSE;
+  Runtime->TerminalPending = APPLE_AGX_FALSE;
+  Runtime->TerminalCpuFlushed = APPLE_AGX_FALSE;
+  Runtime->TerminalStatus = AppleAgxBackendCompletionSuccess;
+  Runtime->TerminalNextPhase = AppleAgxBackendRuntimeStopped;
+  Runtime->TerminalResult = AppleAgxBackendRuntimeResultInvalidState;
 }
 
 static APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendStartRollback(
@@ -102,8 +107,12 @@ APPLE_AGX_BOOL AppleAgxBackendSubmissionFromEntry(
       Entry->Submission.Kind != AppleAgxSubmissionGdi ||
       Entry->Submission.Fence == 0u || Entry->PrivateDataToken == 0ULL ||
       Entry->PrivateDataBytes == 0u ||
+      Entry->PrivateDataStart != 0u ||
       Entry->PrivateDataStart >= Entry->PrivateDataEnd ||
-      Entry->PrivateDataEnd > Entry->PrivateDataBytes)
+      Entry->PrivateDataEnd > Entry->PrivateDataBytes ||
+      Entry->DmaSubmissionStart >= Entry->DmaSubmissionEnd ||
+      Entry->DmaSubmissionEnd - Entry->DmaSubmissionStart !=
+          Entry->Submission.DmaBytes)
     return APPLE_AGX_FALSE;
   Submission->Submission = Entry->Submission;
   Submission->ContextIdentity = ContextIdentity;
@@ -111,6 +120,8 @@ APPLE_AGX_BOOL AppleAgxBackendSubmissionFromEntry(
   Submission->PrivateDataBytes = Entry->PrivateDataBytes;
   Submission->PrivateDataStart = Entry->PrivateDataStart;
   Submission->PrivateDataEnd = Entry->PrivateDataEnd;
+  Submission->DmaSubmissionStart = Entry->DmaSubmissionStart;
+  Submission->DmaSubmissionEnd = Entry->DmaSubmissionEnd;
   return APPLE_AGX_TRUE;
 }
 
@@ -173,8 +184,12 @@ static APPLE_AGX_BOOL AppleAgxBackendSubmissionValid(
          Submission->Submission.EngineOrdinal == 0u &&
          Submission->PrivateData != APPLE_AGX_BACKEND_NULL &&
          Submission->PrivateDataBytes != 0u &&
+         Submission->PrivateDataStart == 0u &&
          Submission->PrivateDataStart < Submission->PrivateDataEnd &&
-         Submission->PrivateDataEnd <= Submission->PrivateDataBytes;
+         Submission->PrivateDataEnd <= Submission->PrivateDataBytes &&
+         Submission->DmaSubmissionStart < Submission->DmaSubmissionEnd &&
+         Submission->DmaSubmissionEnd - Submission->DmaSubmissionStart ==
+             Submission->Submission.DmaBytes;
 }
 
 static APPLE_AGX_BOOL
@@ -211,7 +226,7 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeSubmit(
                                   &submissionByteCount) ||
       submissionBytes == APPLE_AGX_BACKEND_NULL ||
       submissionByteCount !=
-          Submission->PrivateDataEnd - Submission->PrivateDataStart)
+          Submission->DmaSubmissionEnd - Submission->DmaSubmissionStart)
     return AppleAgxBackendRuntimeResultMemoryFailed;
   if (!Runtime->Io.Image.Relocate(
           Runtime->Io.Context, Runtime->ArenaCpuAddress, Runtime->ArenaBytes,
@@ -249,21 +264,56 @@ static APPLE_AGX_BOOL AppleAgxBackendStampReached(APPLE_AGX_U32 Actual,
   return (APPLE_AGX_U32)(Actual - Expected) < 0x80000000u;
 }
 
-static void AppleAgxBackendTerminal(
+APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeAcknowledgeCompletion(
+    APPLE_AGX_BACKEND_RUNTIME *Runtime) {
+  APPLE_AGX_BACKEND_RUNTIME_RESULT result;
+  APPLE_AGX_BACKEND_RUNTIME_PHASE nextPhase;
+  APPLE_AGX_U32 fence;
+  APPLE_AGX_U32 node;
+  APPLE_AGX_U32 engine;
+
+  if (Runtime == APPLE_AGX_BACKEND_NULL)
+    return AppleAgxBackendRuntimeResultInvalidArgument;
+  if (!Runtime->TerminalPending ||
+      Runtime->PendingSubmission.Submission.Fence == 0u)
+    return AppleAgxBackendRuntimeResultInvalidState;
+
+  fence = Runtime->PendingSubmission.Submission.Fence;
+  node = Runtime->PendingSubmission.Submission.NodeOrdinal;
+  engine = Runtime->PendingSubmission.Submission.EngineOrdinal;
+  if (Runtime->TerminalStatus == AppleAgxBackendCompletionSuccess &&
+      !Runtime->TerminalCpuFlushed) {
+    if (!Runtime->Io.Memory.FlushForCpu(Runtime->Io.Context,
+                                        Runtime->ArenaCpuAddress,
+                                        Runtime->ArenaBytes))
+      return AppleAgxBackendRuntimeResultMemoryFailed;
+    Runtime->TerminalCpuFlushed = APPLE_AGX_TRUE;
+  }
+  if (!Runtime->Io.Complete(Runtime->Io.Context, fence, node, engine,
+                            Runtime->TerminalStatus))
+    return AppleAgxBackendRuntimeResultBusy;
+
+  result = Runtime->TerminalResult;
+  nextPhase = Runtime->TerminalNextPhase;
+  AppleAgxBackendClearPending(Runtime);
+  Runtime->Phase = nextPhase;
+  return result;
+}
+
+static APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendTerminal(
     APPLE_AGX_BACKEND_RUNTIME *Runtime,
     APPLE_AGX_BACKEND_COMPLETION_STATUS Status,
-    APPLE_AGX_BACKEND_RUNTIME_PHASE NextPhase) {
-  APPLE_AGX_U32 fence = Runtime->PendingSubmission.Submission.Fence;
-  APPLE_AGX_U32 node = Runtime->PendingSubmission.Submission.NodeOrdinal;
-  APPLE_AGX_U32 engine = Runtime->PendingSubmission.Submission.EngineOrdinal;
-
-  if (Status == AppleAgxBackendCompletionSuccess)
-    (void)Runtime->Io.Memory.FlushForCpu(Runtime->Io.Context,
-                                         Runtime->ArenaCpuAddress,
-                                         Runtime->ArenaBytes);
-  AppleAgxBackendClearPending(Runtime);
-  Runtime->Phase = NextPhase;
-  Runtime->Io.Complete(Runtime->Io.Context, fence, node, engine, Status);
+    APPLE_AGX_BACKEND_RUNTIME_PHASE NextPhase,
+    APPLE_AGX_BACKEND_RUNTIME_RESULT Result) {
+  if (Runtime->TerminalPending ||
+      Runtime->PendingSubmission.Submission.Fence == 0u)
+    return AppleAgxBackendRuntimeResultInvalidState;
+  Runtime->TerminalPending = APPLE_AGX_TRUE;
+  Runtime->TerminalCpuFlushed = APPLE_AGX_FALSE;
+  Runtime->TerminalStatus = Status;
+  Runtime->TerminalNextPhase = NextPhase;
+  Runtime->TerminalResult = Result;
+  return AppleAgxBackendRuntimeAcknowledgeCompletion(Runtime);
 }
 
 APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
@@ -277,6 +327,8 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
   if (Runtime == APPLE_AGX_BACKEND_NULL ||
       Observation == APPLE_AGX_BACKEND_NULL)
     return AppleAgxBackendRuntimeResultInvalidArgument;
+  if (Runtime->TerminalPending)
+    return AppleAgxBackendRuntimeAcknowledgeCompletion(Runtime);
   if (Runtime->Phase != AppleAgxBackendRuntimeSubmitted)
     return AppleAgxBackendRuntimeResultInvalidState;
   if (Observation->Status != AppleAgxBackendObservationComplete) {
@@ -301,9 +353,9 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
       Runtime->Phase = AppleAgxBackendRuntimeFailed;
       return AppleAgxBackendRuntimeResultCleanupFailed;
     }
-    AppleAgxBackendTerminal(Runtime, completionStatus,
-                            AppleAgxBackendRuntimeFailed);
-    return AppleAgxBackendRuntimeResultFaulted;
+    return AppleAgxBackendTerminal(Runtime, completionStatus,
+                                   AppleAgxBackendRuntimeFailed,
+                                   AppleAgxBackendRuntimeResultFaulted);
   }
 
   if (Observation->Queue == AppleAgxBackendQueueTa) {
@@ -325,8 +377,9 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
     return AppleAgxBackendRuntimeResultInvalidArgument;
   *complete = APPLE_AGX_TRUE;
   if (Runtime->TaComplete && Runtime->D3Complete)
-    AppleAgxBackendTerminal(Runtime, AppleAgxBackendCompletionSuccess,
-                            AppleAgxBackendRuntimeReady);
+    return AppleAgxBackendTerminal(Runtime, AppleAgxBackendCompletionSuccess,
+                                   AppleAgxBackendRuntimeReady,
+                                   AppleAgxBackendRuntimeResultOk);
   return AppleAgxBackendRuntimeResultOk;
 }
 
@@ -358,10 +411,16 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeStop(
       Runtime->Phase = AppleAgxBackendRuntimeFailed;
       return AppleAgxBackendRuntimeResultCleanupFailed;
     }
-    if (pendingFence != 0u)
-      AppleAgxBackendTerminal(Runtime,
-                              AppleAgxBackendCompletionCancelled,
-                              AppleAgxBackendRuntimeStopping);
+    if (pendingFence != 0u) {
+      /* Cancellation belongs to the existing stop lifecycle, not the
+       * successful hardware-completion acknowledgement boundary. */
+      (void)Runtime->Io.Complete(
+          Runtime->Io.Context, pendingFence,
+          Runtime->PendingSubmission.Submission.NodeOrdinal,
+          Runtime->PendingSubmission.Submission.EngineOrdinal,
+          AppleAgxBackendCompletionCancelled);
+      AppleAgxBackendClearPending(Runtime);
+    }
     if (!Runtime->Io.Queues.Destroy(Runtime->Io.Context))
       cleanupFailed = APPLE_AGX_TRUE;
     else

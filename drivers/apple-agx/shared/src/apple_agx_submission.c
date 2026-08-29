@@ -24,6 +24,8 @@ static void AppleAgxSubmissionEntryZero(APPLE_AGX_SUBMISSION_ENTRY *Entry) {
   Entry->PrivateDataBytes = 0u;
   Entry->PrivateDataStart = 0u;
   Entry->PrivateDataEnd = 0u;
+  Entry->DmaSubmissionStart = 0u;
+  Entry->DmaSubmissionEnd = 0u;
 }
 
 static APPLE_AGX_BOOL AppleAgxFenceAfter(APPLE_AGX_U32 Candidate,
@@ -129,7 +131,8 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
     APPLE_AGX_SUBMISSION_QUEUE *Queue,
     const APPLE_AGX_SUBMISSION *Submission, APPLE_AGX_U64 PrivateDataToken,
     APPLE_AGX_U32 PrivateDataBytes, APPLE_AGX_U32 PrivateDataStart,
-    APPLE_AGX_U32 PrivateDataEnd) {
+    APPLE_AGX_U32 PrivateDataEnd, APPLE_AGX_U32 DmaSubmissionStart,
+    APPLE_AGX_U32 DmaSubmissionEnd) {
   APPLE_AGX_U32 tail;
   APPLE_AGX_SUBMISSION_ENTRY *entry;
 
@@ -142,6 +145,11 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
       !AppleAgxFenceAfter(Submission->Fence, Queue->LastSubmittedFence) ||
       PrivateDataStart > PrivateDataEnd ||
       PrivateDataEnd > PrivateDataBytes ||
+      DmaSubmissionStart > DmaSubmissionEnd ||
+      DmaSubmissionEnd - DmaSubmissionStart != Submission->DmaBytes ||
+      (Submission->Kind == AppleAgxSubmissionGdi &&
+       (PrivateDataToken == 0ULL || PrivateDataBytes == 0u ||
+        PrivateDataStart != 0u || PrivateDataEnd == 0u)) ||
       ((PrivateDataToken == 0ULL) != (PrivateDataBytes == 0u)))
     return APPLE_AGX_FALSE;
   tail = (Queue->Head + Queue->Count) % Queue->Capacity;
@@ -152,6 +160,8 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
   entry->PrivateDataBytes = PrivateDataBytes;
   entry->PrivateDataStart = PrivateDataStart;
   entry->PrivateDataEnd = PrivateDataEnd;
+  entry->DmaSubmissionStart = DmaSubmissionStart;
+  entry->DmaSubmissionEnd = DmaSubmissionEnd;
   ++Queue->Count;
   Queue->LastSubmittedFence = Submission->Fence;
   return APPLE_AGX_TRUE;
@@ -240,5 +250,81 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(
   AppleAgxSubmissionEntryZero(entry);
   Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
   --Queue->Count;
+  return APPLE_AGX_TRUE;
+}
+
+void AppleAgxCompletionTransactionInitialize(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction) {
+  if (Transaction == APPLE_AGX_SUBMISSION_NULL)
+    return;
+  Transaction->Phase = AppleAgxCompletionIdle;
+  Transaction->Fence = 0u;
+  Transaction->NodeOrdinal = 0u;
+  Transaction->EngineOrdinal = 0u;
+}
+
+APPLE_AGX_BOOL AppleAgxCompletionTransactionBegin(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal) {
+  if (Transaction == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Transaction->Phase != AppleAgxCompletionIdle)
+    return APPLE_AGX_FALSE;
+  Transaction->Fence = Fence;
+  Transaction->NodeOrdinal = NodeOrdinal;
+  Transaction->EngineOrdinal = EngineOrdinal;
+  Transaction->Phase = AppleAgxCompletionClaimed;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxCompletionTransactionMatches(
+    const APPLE_AGX_COMPLETION_TRANSACTION *Transaction,
+    APPLE_AGX_U32 Fence, APPLE_AGX_U32 NodeOrdinal,
+    APPLE_AGX_U32 EngineOrdinal) {
+  return Transaction != APPLE_AGX_SUBMISSION_NULL && Fence != 0u &&
+                 Transaction->Phase != AppleAgxCompletionIdle &&
+                 Transaction->Fence == Fence &&
+                 Transaction->NodeOrdinal == NodeOrdinal &&
+                 Transaction->EngineOrdinal == EngineOrdinal
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+static APPLE_AGX_BOOL AppleAgxCompletionTransitionValid(
+    APPLE_AGX_COMPLETION_PHASE Expected,
+    APPLE_AGX_COMPLETION_PHASE Next) {
+  return (Expected == AppleAgxCompletionClaimed &&
+          Next == AppleAgxCompletionSchedulerCommitted) ||
+                 (Expected == AppleAgxCompletionSchedulerCommitted &&
+                  Next == AppleAgxCompletionLocalCommitted) ||
+                 (Expected == AppleAgxCompletionLocalCommitted &&
+                  Next == AppleAgxCompletionBackendRetired) ||
+                 (Expected == AppleAgxCompletionBackendRetired &&
+                  Next == AppleAgxCompletionReported)
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxCompletionTransactionAdvance(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal,
+    APPLE_AGX_COMPLETION_PHASE Expected,
+    APPLE_AGX_COMPLETION_PHASE Next) {
+  if (!AppleAgxCompletionTransitionValid(Expected, Next) ||
+      !AppleAgxCompletionTransactionMatches(Transaction, Fence, NodeOrdinal,
+                                            EngineOrdinal) ||
+      Transaction->Phase != Expected)
+    return APPLE_AGX_FALSE;
+  Transaction->Phase = Next;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxCompletionTransactionFinish(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal) {
+  if (!AppleAgxCompletionTransactionMatches(Transaction, Fence, NodeOrdinal,
+                                            EngineOrdinal) ||
+      Transaction->Phase != AppleAgxCompletionReported)
+    return APPLE_AGX_FALSE;
+  AppleAgxCompletionTransactionInitialize(Transaction);
   return APPLE_AGX_TRUE;
 }

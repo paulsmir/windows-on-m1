@@ -96,17 +96,19 @@ static void test_queue_owns_required_dma_depth_in_fifo_order(void) {
 
   assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 3u));
   assert(AppleAgxSubmissionQueueAccept(&queue, &first, 0x1000u, 8192u,
-                                       0u, 128u));
+                                       0u, 128u, 0u, 0x40u));
   assert(AppleAgxSubmissionQueueAccept(&queue, &second, 0x2000u, 8192u,
-                                       0u, 256u));
+                                       0u, 256u, 0u, 0x40u));
   assert(AppleAgxSubmissionQueueAccept(&queue, &third, 0x3000u, 8192u,
-                                       64u, 512u));
+                                       0u, 512u, 0u, 0x40u));
   assert(!AppleAgxSubmissionQueueAccept(&queue, &third, 0x4000u, 8192u,
-                                        0u, 128u));
+                                        0u, 128u, 0u, 0x40u));
   assert(AppleAgxSubmissionQueuePeek(&queue, &current));
   assert(current.Submission.Fence == 7u);
   assert(current.PrivateDataToken == 0x1000u);
   assert(current.PrivateDataEnd == 128u);
+  assert(current.DmaSubmissionStart == 0u);
+  assert(current.DmaSubmissionEnd == 0x40u);
   assert(!AppleAgxSubmissionQueueComplete(&queue, 6u));
   assert(AppleAgxSubmissionQueueComplete(&queue, 7u));
   assert(queue.CompletedFence == 7u);
@@ -128,13 +130,13 @@ static void test_fence_order_is_wrap_safe(void) {
   assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 2u));
   queue.CompletedFence = 0xfffffffeu;
   queue.LastSubmittedFence = queue.CompletedFence;
-  assert(AppleAgxSubmissionQueueAccept(&queue, &nearWrap, 0u, 0u, 0u,
-                                       0u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &nearWrap, 0x1000u, 128u,
+                                       0u, 128u, 0u, 0x40u));
   assert(AppleAgxSubmissionQueueComplete(&queue, 0xffffffffu));
-  assert(!AppleAgxSubmissionQueueAccept(&queue, &stale, 0u, 0u, 0u,
-                                        0u));
-  assert(AppleAgxSubmissionQueueAccept(&queue, &afterWrap, 0u, 0u, 0u,
-                                       0u));
+  assert(!AppleAgxSubmissionQueueAccept(&queue, &stale, 0x1000u, 128u,
+                                        0u, 128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &afterWrap, 0x1000u, 128u,
+                                       0u, 128u, 0u, 0x40u));
 }
 
 static void test_queue_rejects_invalid_private_range_without_ownership(void) {
@@ -144,12 +146,14 @@ static void test_queue_rejects_invalid_private_range_without_ownership(void) {
 
   assert(AppleAgxSubmissionQueueInitialize(&queue, &entry, 1u));
   assert(!AppleAgxSubmissionQueueAccept(&queue, &submission, 0x1000u,
-                                        32u, 24u, 40u));
+                                        32u, 24u, 40u, 0u, 0x40u));
   assert(!AppleAgxSubmissionQueueAccept(&queue, &submission, 0u, 32u,
-                                        0u, 16u));
+                                        0u, 16u, 0u, 0x40u));
+  assert(!AppleAgxSubmissionQueueAccept(&queue, &submission, 0x1000u,
+                                        32u, 0u, 16u, 4u, 0x40u));
   assert(queue.Count == 0u);
-  assert(AppleAgxSubmissionQueueAccept(&queue, &submission, 0u, 0u, 0u,
-                                       0u));
+  assert(!AppleAgxSubmissionQueueAccept(&queue, &submission, 0u, 0u, 0u,
+                                        0u, 0u, 0x40u));
 }
 
 static void test_completion_claim_preserves_fence_until_notification(void) {
@@ -160,8 +164,10 @@ static void test_completion_claim_preserves_fence_until_notification(void) {
   APPLE_AGX_SUBMISSION second = describe(22u, 0u, 0u, 0x40u);
 
   assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 2u));
-  assert(AppleAgxSubmissionQueueAccept(&queue, &first, 0u, 0u, 0u, 0u));
-  assert(AppleAgxSubmissionQueueAccept(&queue, &second, 0u, 0u, 0u, 0u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &first, 0x1000u, 128u, 0u,
+                                       128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &second, 0x1000u, 128u, 0u,
+                                       128u, 0u, 0x40u));
   assert(!AppleAgxSubmissionQueueClaimCompletion(&queue, 22u));
   assert(AppleAgxSubmissionQueueClaimCompletion(&queue, 21u));
   assert(!AppleAgxSubmissionQueueClaimCompletion(&queue, 21u));
@@ -181,6 +187,39 @@ static void test_completion_claim_preserves_fence_until_notification(void) {
   assert(current.Submission.Fence == 22u);
 }
 
+static void test_completion_transaction_retains_every_irreversible_receipt(void) {
+  APPLE_AGX_COMPLETION_TRANSACTION transaction;
+
+  AppleAgxCompletionTransactionInitialize(&transaction);
+  assert(transaction.Phase == AppleAgxCompletionIdle);
+  assert(AppleAgxCompletionTransactionBegin(&transaction, 31u, 0u, 0u));
+  assert(transaction.Phase == AppleAgxCompletionClaimed);
+  assert(AppleAgxCompletionTransactionMatches(&transaction, 31u, 0u, 0u));
+  assert(!AppleAgxCompletionTransactionMatches(&transaction, 32u, 0u, 0u));
+
+  /* Every fallible local step precedes the irreversible Windows report. */
+  assert(AppleAgxCompletionTransactionAdvance(
+      &transaction, 31u, 0u, 0u, AppleAgxCompletionClaimed,
+      AppleAgxCompletionSchedulerCommitted));
+  assert(AppleAgxCompletionTransactionAdvance(
+      &transaction, 31u, 0u, 0u, AppleAgxCompletionSchedulerCommitted,
+      AppleAgxCompletionLocalCommitted));
+  /* Failure after local commit retains LocalCommitted for bridge retry. */
+  assert(transaction.Phase == AppleAgxCompletionLocalCommitted);
+  assert(!AppleAgxCompletionTransactionBegin(&transaction, 32u, 0u, 0u));
+  assert(AppleAgxCompletionTransactionAdvance(
+      &transaction, 31u, 0u, 0u, AppleAgxCompletionLocalCommitted,
+      AppleAgxCompletionBackendRetired));
+  assert(transaction.Phase == AppleAgxCompletionBackendRetired);
+  assert(AppleAgxCompletionTransactionAdvance(
+      &transaction, 31u, 0u, 0u, AppleAgxCompletionBackendRetired,
+      AppleAgxCompletionReported));
+  assert(transaction.Phase == AppleAgxCompletionReported);
+  assert(AppleAgxCompletionTransactionFinish(&transaction, 31u, 0u, 0u));
+  assert(transaction.Phase == AppleAgxCompletionIdle);
+  assert(!AppleAgxCompletionTransactionFinish(&transaction, 31u, 0u, 0u));
+}
+
 int main(void) {
   test_gdi_interval_is_pointer_free_and_bounded();
   test_physical_engine_system_dma_interval_is_supported();
@@ -191,5 +230,6 @@ int main(void) {
   test_fence_order_is_wrap_safe();
   test_queue_rejects_invalid_private_range_without_ownership();
   test_completion_claim_preserves_fence_until_notification();
+  test_completion_transaction_retains_every_irreversible_receipt();
   return 0;
 }

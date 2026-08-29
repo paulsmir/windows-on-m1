@@ -55,6 +55,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxSubmissionResourcesInitialize(
     ExFreePoolWithTag(entries, APPLE_AGX_SUBMISSION_TAG);
     return STATUS_INVALID_DEVICE_STATE;
   }
+  AppleAgxCompletionTransactionInitialize(&Adapter->CompletionTransaction);
   Adapter->SubmissionWorkItem =
       IoAllocateWorkItem(Adapter->PhysicalDeviceObject);
   if (Adapter->SubmissionWorkItem == NULL) {
@@ -111,6 +112,7 @@ _Use_decl_annotations_ VOID AppleAgxSubmissionResourcesDestroy(
   entries = Adapter->SubmissionEntries;
   RtlZeroMemory(&Adapter->SubmissionQueue,
                 sizeof(Adapter->SubmissionQueue));
+  AppleAgxCompletionTransactionInitialize(&Adapter->CompletionTransaction);
   Adapter->SubmissionEntries = NULL;
   Adapter->SubmissionEntryCount = 0u;
   Adapter->SubmissionWorkerScheduled = 0;
@@ -122,7 +124,8 @@ _Use_decl_annotations_ VOID AppleAgxSubmissionResourcesDestroy(
 _Use_decl_annotations_ NTSTATUS AppleAgxQueueSubmission(
     APPLE_AGX_ADAPTER *Adapter, const APPLE_AGX_SUBMISSION *Submission,
     const VOID *PrivateData, ULONG PrivateDataBytes, ULONG PrivateDataStart,
-    ULONG PrivateDataEnd) {
+    ULONG PrivateDataEnd, ULONG DmaSubmissionStart,
+    ULONG DmaSubmissionEnd) {
   BOOLEAN accepted;
   BOOLEAN queueWorker = FALSE;
 
@@ -138,7 +141,8 @@ _Use_decl_annotations_ NTSTATUS AppleAgxQueueSubmission(
   accepted = AppleAgxSubmissionQueueAccept(
       &Adapter->SubmissionQueue, Submission,
       (APPLE_AGX_U64)(ULONG_PTR)PrivateData, PrivateDataBytes,
-      PrivateDataStart, PrivateDataEnd);
+      PrivateDataStart, PrivateDataEnd, DmaSubmissionStart,
+      DmaSubmissionEnd);
   if (accepted &&
       InterlockedCompareExchange(&Adapter->SubmissionWorkerScheduled, 1, 0) ==
           0) {
@@ -152,15 +156,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxQueueSubmission(
     IoQueueWorkItem(Adapter->SubmissionWorkItem, AppleAgxSubmissionWorker,
                     DelayedWorkQueue, Adapter);
   return STATUS_SUCCESS;
-}
-
-static VOID AppleAgxFaultSubmission(APPLE_AGX_ADAPTER *Adapter,
-                                    APPLE_AGX_U32 Fence) {
-  KIRQL oldIrql;
-
-  KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
-  AppleAgxSubmissionQueueFault(&Adapter->SubmissionQueue, Fence);
-  KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
 }
 
 static VOID AppleAgxSubmissionWorker(_In_ PDEVICE_OBJECT DeviceObject,
@@ -219,13 +214,26 @@ static VOID AppleAgxSubmissionWorker(_In_ PDEVICE_OBJECT DeviceObject,
       KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
       return;
     }
-    if (NT_SUCCESS(status)) {
-      (void)AppleAgxCompleteSubmission(
-          adapter, entry.Submission.Fence, entry.Submission.NodeOrdinal,
-          entry.Submission.EngineOrdinal);
-    } else {
-      AppleAgxFaultSubmission(adapter, entry.Submission.Fence);
-    }
+    if (NT_SUCCESS(status) &&
+        AppleAgxPrepareSubmissionCompletion(
+            adapter, entry.Submission.Fence, entry.Submission.NodeOrdinal,
+            entry.Submission.EngineOrdinal) &&
+        AppleAgxCompletionTransactionAdvance(
+            &adapter->CompletionTransaction, entry.Submission.Fence,
+            entry.Submission.NodeOrdinal, entry.Submission.EngineOrdinal,
+            AppleAgxCompletionLocalCommitted,
+            AppleAgxCompletionBackendRetired) &&
+        AppleAgxCompleteSubmission(
+            adapter, entry.Submission.Fence, entry.Submission.NodeOrdinal,
+            entry.Submission.EngineOrdinal))
+      continue;
+
+    /* A late passive failure cannot discard dxgkrnl's exact FIFO head. */
+    InterlockedExchange(&adapter->ResetRequested, 1);
+    KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+    AppleAgxSubmissionWorkerIdle(adapter);
+    KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+    return;
   }
 }
 
@@ -234,8 +242,6 @@ BOOLEAN AppleAgxBackendCompleteWindows(
     _In_ APPLE_AGX_U32 NodeOrdinal, _In_ APPLE_AGX_U32 EngineOrdinal,
     _In_ APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Context;
-  BOOLEAN completed;
-
   if (adapter == NULL)
     return FALSE;
   if (Status != AppleAgxBackendCompletionSuccess) {
@@ -247,15 +253,24 @@ BOOLEAN AppleAgxBackendCompleteWindows(
     InterlockedExchange(&adapter->ResetRequested, 1);
     return FALSE;
   }
-  completed = AppleAgxCompleteSubmission(adapter, SubmissionFence,
-                                          NodeOrdinal, EngineOrdinal);
-  if (!completed)
+  if (!AppleAgxPrepareSubmissionCompletion(
+          adapter, SubmissionFence, NodeOrdinal, EngineOrdinal))
     return FALSE;
-  if (!AppleAgxBackendMemoryBridgeMarkCompleted(
-          &adapter->BackendMemory, SubmissionFence)) {
-    InterlockedExchange(&adapter->ResetRequested, 1);
-    return FALSE;
+  if (adapter->CompletionTransaction.Phase ==
+      AppleAgxCompletionLocalCommitted) {
+    if (!AppleAgxBackendMemoryBridgeMarkCompleted(
+            &adapter->BackendMemory, SubmissionFence) ||
+        !AppleAgxCompletionTransactionAdvance(
+            &adapter->CompletionTransaction, SubmissionFence, NodeOrdinal,
+            EngineOrdinal, AppleAgxCompletionLocalCommitted,
+            AppleAgxCompletionBackendRetired))
+      return FALSE;
   }
+  if (adapter->CompletionTransaction.Phase !=
+          AppleAgxCompletionBackendRetired ||
+      !AppleAgxCompleteSubmission(adapter, SubmissionFence, NodeOrdinal,
+                                  EngineOrdinal))
+    return FALSE;
   AppleAgxScheduleSubmissionWorker(adapter);
   return TRUE;
 }
@@ -269,6 +284,7 @@ typedef struct _APPLE_AGX_PREEMPTION_NOTIFICATION {
 
 typedef struct _APPLE_AGX_COMPLETION_NOTIFICATION {
   APPLE_AGX_ADAPTER *Adapter;
+  APPLE_AGX_COMPLETION_TRANSACTION *Transaction;
   UINT SubmissionFenceId;
   UINT NodeOrdinal;
   UINT EngineOrdinal;
@@ -317,7 +333,9 @@ static BOOLEAN AppleAgxNotifyCompletionAtInterrupt(PVOID Context) {
   DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
 
   if (notification == NULL || notification->Adapter == NULL ||
-      !notification->Adapter->DxgkInterfaceValid)
+      notification->Transaction == NULL ||
+      !notification->Adapter->DxgkInterfaceValid ||
+      notification->Transaction->Phase != AppleAgxCompletionBackendRetired)
     return FALSE;
   RtlZeroMemory(&data, sizeof(data));
   data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
@@ -326,62 +344,118 @@ static BOOLEAN AppleAgxNotifyCompletionAtInterrupt(PVOID Context) {
   data.DmaCompleted.EngineOrdinal = notification->EngineOrdinal;
   notification->Adapter->DxgkInterface.DxgkCbNotifyInterrupt(
       notification->Adapter->DxgkInterface.DeviceHandle, &data);
+  if (!AppleAgxCompletionTransactionAdvance(
+          notification->Transaction, notification->SubmissionFenceId,
+          notification->NodeOrdinal, notification->EngineOrdinal,
+          AppleAgxCompletionBackendRetired, AppleAgxCompletionReported))
+    return FALSE;
+  /* QueueDpc may coalesce with an already queued DPC; it is not an error. */
+  notification->Adapter->DxgkInterface.DxgkCbQueueDpc(
+      notification->Adapter->DxgkInterface.DeviceHandle);
   return TRUE;
+}
+
+_Use_decl_annotations_ BOOLEAN AppleAgxPrepareSubmissionCompletion(
+    APPLE_AGX_ADAPTER *Adapter, UINT SubmissionFenceId,
+    UINT NodeOrdinal, UINT EngineOrdinal) {
+  APPLE_AGX_COMPLETION_TRANSACTION *transaction;
+  BOOLEAN claimed = FALSE;
+  APPLE_AGX_SUBMISSION_ENTRY entry;
+  KIRQL oldIrql;
+
+  if (Adapter == NULL || !Adapter->DxgkInterfaceValid)
+    return FALSE;
+  transaction = &Adapter->CompletionTransaction;
+  if (transaction->Phase != AppleAgxCompletionIdle &&
+      !AppleAgxCompletionTransactionMatches(
+          transaction, SubmissionFenceId, NodeOrdinal, EngineOrdinal))
+    return FALSE;
+  if (transaction->Phase == AppleAgxCompletionIdle) {
+    KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+    if (AppleAgxSubmissionQueuePeek(&Adapter->SubmissionQueue, &entry) &&
+        entry.Submission.Fence == SubmissionFenceId &&
+        entry.Submission.NodeOrdinal == NodeOrdinal &&
+        entry.Submission.EngineOrdinal == EngineOrdinal &&
+        AppleAgxSchedulerCanCompleteFence(&Adapter->Scheduler, NodeOrdinal,
+                                          EngineOrdinal, SubmissionFenceId))
+      claimed = AppleAgxSubmissionQueueClaimCompletion(
+          &Adapter->SubmissionQueue, SubmissionFenceId);
+    if (claimed && !AppleAgxCompletionTransactionBegin(
+                       transaction, SubmissionFenceId, NodeOrdinal,
+                       EngineOrdinal)) {
+      (void)AppleAgxSubmissionQueueReleaseCompletion(
+          &Adapter->SubmissionQueue, SubmissionFenceId);
+      claimed = FALSE;
+    }
+    KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+    if (!claimed)
+      return FALSE;
+  }
+
+  if (transaction->Phase == AppleAgxCompletionClaimed) {
+    KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+    if (AppleAgxSchedulerCompleteFence(&Adapter->Scheduler, NodeOrdinal,
+                                       EngineOrdinal, SubmissionFenceId))
+      claimed = AppleAgxCompletionTransactionAdvance(
+          transaction, SubmissionFenceId, NodeOrdinal, EngineOrdinal,
+          AppleAgxCompletionClaimed,
+          AppleAgxCompletionSchedulerCommitted);
+    KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+    if (!claimed)
+      return FALSE;
+  }
+  if (transaction->Phase == AppleAgxCompletionSchedulerCommitted) {
+    KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+    if (AppleAgxSubmissionQueueCommitCompletion(
+            &Adapter->SubmissionQueue, SubmissionFenceId))
+      claimed = AppleAgxCompletionTransactionAdvance(
+          transaction, SubmissionFenceId, NodeOrdinal, EngineOrdinal,
+          AppleAgxCompletionSchedulerCommitted,
+          AppleAgxCompletionLocalCommitted);
+    KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+    if (!claimed)
+      return FALSE;
+  }
+  return transaction->Phase == AppleAgxCompletionLocalCommitted ||
+                 transaction->Phase == AppleAgxCompletionBackendRetired
+             ? TRUE
+             : FALSE;
 }
 
 _Use_decl_annotations_ BOOLEAN AppleAgxCompleteSubmission(
     APPLE_AGX_ADAPTER *Adapter, UINT SubmissionFenceId,
     UINT NodeOrdinal, UINT EngineOrdinal) {
   APPLE_AGX_COMPLETION_NOTIFICATION notification;
-  BOOLEAN notified = FALSE;
-  BOOLEAN claimed = FALSE;
-  BOOLEAN completed = FALSE;
-  APPLE_AGX_SUBMISSION_ENTRY entry;
+  APPLE_AGX_COMPLETION_TRANSACTION *transaction;
+  BOOLEAN reported = FALSE;
   NTSTATUS status;
-  KIRQL oldIrql;
 
   if (Adapter == NULL || !Adapter->DxgkInterfaceValid)
     return FALSE;
-  RtlZeroMemory(&notification, sizeof(notification));
-  notification.Adapter = Adapter;
-  notification.SubmissionFenceId = SubmissionFenceId;
-  notification.NodeOrdinal = NodeOrdinal;
-  notification.EngineOrdinal = EngineOrdinal;
-
-  KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
-  if (AppleAgxSubmissionQueuePeek(&Adapter->SubmissionQueue, &entry) &&
-      entry.Submission.Fence == SubmissionFenceId &&
-      entry.Submission.NodeOrdinal == NodeOrdinal &&
-      entry.Submission.EngineOrdinal == EngineOrdinal &&
-      AppleAgxSchedulerCanCompleteFence(&Adapter->Scheduler, NodeOrdinal,
-                                        EngineOrdinal, SubmissionFenceId))
-    claimed = AppleAgxSubmissionQueueClaimCompletion(
-        &Adapter->SubmissionQueue, SubmissionFenceId);
-  KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
-  if (!claimed)
+  transaction = &Adapter->CompletionTransaction;
+  if (!AppleAgxCompletionTransactionMatches(
+          transaction, SubmissionFenceId, NodeOrdinal, EngineOrdinal) ||
+      (transaction->Phase != AppleAgxCompletionBackendRetired &&
+       transaction->Phase != AppleAgxCompletionReported))
     return FALSE;
-
-  status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
-      Adapter->DxgkInterface.DeviceHandle, AppleAgxNotifyCompletionAtInterrupt,
-      &notification, 0, &notified);
-  if (!NT_SUCCESS(status) || !notified) {
-    KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
-    (void)AppleAgxSubmissionQueueReleaseCompletion(
-        &Adapter->SubmissionQueue, SubmissionFenceId);
-    KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
-    return FALSE;
+  if (transaction->Phase == AppleAgxCompletionBackendRetired) {
+    RtlZeroMemory(&notification, sizeof(notification));
+    notification.Adapter = Adapter;
+    notification.Transaction = transaction;
+    notification.SubmissionFenceId = SubmissionFenceId;
+    notification.NodeOrdinal = NodeOrdinal;
+    notification.EngineOrdinal = EngineOrdinal;
+    status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+        Adapter->DxgkInterface.DeviceHandle,
+        AppleAgxNotifyCompletionAtInterrupt, &notification, 0, &reported);
+    if (!NT_SUCCESS(status) || !reported ||
+        transaction->Phase != AppleAgxCompletionReported)
+      return FALSE;
   }
-  KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
-  if (AppleAgxSchedulerCompleteFence(&Adapter->Scheduler, NodeOrdinal,
-                                     EngineOrdinal, SubmissionFenceId))
-    completed = AppleAgxSubmissionQueueCommitCompletion(
-        &Adapter->SubmissionQueue, SubmissionFenceId);
-  KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
-  if (!completed)
-    return FALSE;
-  Adapter->DxgkInterface.DxgkCbQueueDpc(
-      Adapter->DxgkInterface.DeviceHandle);
-  return TRUE;
+  return AppleAgxCompletionTransactionFinish(
+             transaction, SubmissionFenceId, NodeOrdinal, EngineOrdinal)
+             ? TRUE
+             : FALSE;
 }
 
 static UINT AppleAgxTranslateSubmitFlags(DXGK_SUBMITCOMMANDFLAGS Flags) {
@@ -452,7 +526,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiSubmitCommand(
       adapter, &submission, SubmitCommand->pDmaBufferPrivateData,
       SubmitCommand->DmaBufferPrivateDataSize,
       SubmitCommand->DmaBufferPrivateDataSubmissionStartOffset,
-      SubmitCommand->DmaBufferPrivateDataSubmissionEndOffset);
+      SubmitCommand->DmaBufferPrivateDataSubmissionEndOffset,
+      SubmitCommand->DmaBufferSubmissionStartOffset,
+      SubmitCommand->DmaBufferSubmissionEndOffset);
   return status;
 }
 

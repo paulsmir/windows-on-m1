@@ -383,6 +383,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxSubmitPagingCommand(
   const APPLE_AGX_PAGING_PRIVATE_RECORD *records;
   APPLE_AGX_SUBMISSION submission;
   SIZE_T recordBytes;
+  UINT dmaBytes;
   UINT count;
   UINT index;
 
@@ -404,6 +405,14 @@ _Use_decl_annotations_ NTSTATUS AppleAgxSubmitPagingCommand(
       recordBytes % sizeof(APPLE_AGX_PAGING_PRIVATE_RECORD) != 0)
     return STATUS_INVALID_PARAMETER;
   count = (UINT)(recordBytes / sizeof(APPLE_AGX_PAGING_PRIVATE_RECORD));
+  if (SubmitCommand->DmaBufferSubmissionStartOffset >
+          SubmitCommand->DmaBufferSubmissionEndOffset ||
+      count > MAXULONG / sizeof(APPLE_AGX_PAGING_DMA_MARKER))
+    return STATUS_INVALID_PARAMETER;
+  dmaBytes = SubmitCommand->DmaBufferSubmissionEndOffset -
+             SubmitCommand->DmaBufferSubmissionStartOffset;
+  if (dmaBytes != count * sizeof(APPLE_AGX_PAGING_DMA_MARKER))
+    return STATUS_INVALID_PARAMETER;
   records = (const APPLE_AGX_PAGING_PRIVATE_RECORD *)(
       (const UCHAR *)SubmitCommand->pDmaBufferPrivateData +
       SubmitCommand->DmaBufferPrivateDataSubmissionStartOffset);
@@ -427,7 +436,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxSubmitPagingCommand(
       Adapter, &submission, SubmitCommand->pDmaBufferPrivateData,
       SubmitCommand->DmaBufferPrivateDataSize,
       SubmitCommand->DmaBufferPrivateDataSubmissionStartOffset,
-      SubmitCommand->DmaBufferPrivateDataSubmissionEndOffset);
+      SubmitCommand->DmaBufferPrivateDataSubmissionEndOffset,
+      SubmitCommand->DmaBufferSubmissionStartOffset,
+      SubmitCommand->DmaBufferSubmissionEndOffset);
 }
 
 _Use_decl_annotations_ NTSTATUS AppleAgxExecutePagingSubmission(

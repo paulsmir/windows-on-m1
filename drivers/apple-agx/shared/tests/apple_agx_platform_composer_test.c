@@ -8,6 +8,7 @@ typedef struct _FAKE_COMPONENTS {
   unsigned int RenderCalls;
   unsigned int QueueCalls;
   unsigned int Observations;
+  unsigned int FailObservationAt;
 } FAKE_COMPONENTS;
 
 static APPLE_AGX_FW_U64 now_ms(void *Context) {
@@ -88,6 +89,8 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
   FAKE_COMPONENTS *fake = (FAKE_COMPONENTS *)Runtime;
   (void)Observation;
   ++fake->Observations;
+  if (fake->FailObservationAt == fake->Observations)
+    return AppleAgxBackendRuntimeResultBusy;
   return AppleAgxBackendRuntimeResultOk;
 }
 
@@ -123,6 +126,7 @@ int main(void) {
   APPLE_AGX_PLATFORM_COMPOSER_CONFIG config;
   APPLE_AGX_BACKEND_JOB_IMAGE job;
   APPLE_AGX_BACKEND_U32 completed = 0u;
+  APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH batch;
   unsigned char event[4] = {0};
 
   memset(&render, 0, sizeof(render));
@@ -158,9 +162,18 @@ int main(void) {
   assert(fake.FirmwareCalls == 2u);
   assert(fake.RenderCalls == 1u);
   assert(fake.QueueCalls == 2u);
-  assert(AppleAgxPlatformComposerIngestEvent(&composer_state, event,
-                                             sizeof(event), &completed));
+  memset(&batch, 0, sizeof(batch));
+  assert(AppleAgxPlatformComposerPrepareEvent(
+      &composer_state, event, sizeof(event), &batch));
+  fake.FailObservationAt = 2u;
+  assert(!AppleAgxPlatformComposerApplyEvent(
+      &composer_state, &batch, &completed));
+  assert(batch.AppliedObservationCount == 1u);
+  fake.FailObservationAt = 0u;
+  assert(AppleAgxPlatformComposerApplyEvent(
+      &composer_state, &batch, &completed));
   assert(completed == 7u);
-  assert(fake.Observations == 2u);
+  assert(fake.Observations == 3u);
+  assert(batch.AppliedObservationCount == 2u);
   return 0;
 }

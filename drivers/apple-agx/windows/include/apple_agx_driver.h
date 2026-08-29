@@ -330,6 +330,7 @@ typedef struct _APPLE_AGX_ADAPTER {
   LONG AscWakeDpcPending;
   LONG AscPassivePollPending;
   LONG DxgkNotifyDpcPending;
+  APPLE_AGX_COMPLETION_TRANSACTION CompletionTransaction;
   KSPIN_LOCK SchedulerLock;
   DXGKRNL_INTERFACE DxgkInterface;
   BOOLEAN DxgkInterfaceValid;
@@ -448,6 +449,9 @@ NTSTATUS AppleAgxSubmitPagingCommand(
 BOOLEAN AppleAgxCompleteSubmission(
     _Inout_ APPLE_AGX_ADAPTER *Adapter, _In_ UINT SubmissionFenceId,
     _In_ UINT NodeOrdinal, _In_ UINT EngineOrdinal);
+BOOLEAN AppleAgxPrepareSubmissionCompletion(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter, _In_ UINT SubmissionFenceId,
+    _In_ UINT NodeOrdinal, _In_ UINT EngineOrdinal);
 BOOLEAN AppleAgxBackendCompleteWindows(
     _In_ void *Context, _In_ APPLE_AGX_U32 SubmissionFence,
     _In_ APPLE_AGX_U32 NodeOrdinal, _In_ APPLE_AGX_U32 EngineOrdinal,
@@ -464,7 +468,8 @@ NTSTATUS AppleAgxQueueSubmission(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,
     _In_ const APPLE_AGX_SUBMISSION *Submission,
     _In_opt_ const VOID *PrivateData, _In_ ULONG PrivateDataBytes,
-    _In_ ULONG PrivateDataStart, _In_ ULONG PrivateDataEnd);
+    _In_ ULONG PrivateDataStart, _In_ ULONG PrivateDataEnd,
+    _In_ ULONG DmaSubmissionStart, _In_ ULONG DmaSubmissionEnd);
 NTSTATUS AppleAgxExecutePagingSubmission(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,
     _In_ const APPLE_AGX_SUBMISSION_ENTRY *Entry);

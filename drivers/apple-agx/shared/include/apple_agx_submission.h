@@ -52,6 +52,9 @@ typedef struct _APPLE_AGX_SUBMISSION_ENTRY {
   APPLE_AGX_U32 PrivateDataBytes;
   APPLE_AGX_U32 PrivateDataStart;
   APPLE_AGX_U32 PrivateDataEnd;
+  /* DMA offsets are a distinct WDDM address space from private-data offsets. */
+  APPLE_AGX_U32 DmaSubmissionStart;
+  APPLE_AGX_U32 DmaSubmissionEnd;
 } APPLE_AGX_SUBMISSION_ENTRY;
 
 typedef struct _APPLE_AGX_SUBMISSION_QUEUE {
@@ -63,6 +66,27 @@ typedef struct _APPLE_AGX_SUBMISSION_QUEUE {
   APPLE_AGX_U32 LastSubmittedFence;
   APPLE_AGX_U32 ClaimedCompletionFence;
 } APPLE_AGX_SUBMISSION_QUEUE;
+
+typedef enum _APPLE_AGX_COMPLETION_PHASE {
+  AppleAgxCompletionIdle = 0,
+  AppleAgxCompletionClaimed,
+  AppleAgxCompletionSchedulerCommitted,
+  AppleAgxCompletionLocalCommitted,
+  AppleAgxCompletionBackendRetired,
+  AppleAgxCompletionReported,
+} APPLE_AGX_COMPLETION_PHASE;
+
+/*
+ * Exact, monotonic receipt chain for the irreversible Windows completion
+ * boundary.  A retry resumes at the last accepted phase and can never notify,
+ * scheduler-commit, or FIFO-commit a different fence.
+ */
+typedef struct _APPLE_AGX_COMPLETION_TRANSACTION {
+  APPLE_AGX_COMPLETION_PHASE Phase;
+  APPLE_AGX_U32 Fence;
+  APPLE_AGX_U32 NodeOrdinal;
+  APPLE_AGX_U32 EngineOrdinal;
+} APPLE_AGX_COMPLETION_TRANSACTION;
 
 APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_SUBMISSION_ENTRY *Entries,
@@ -79,7 +103,8 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
     APPLE_AGX_SUBMISSION_QUEUE *Queue,
     const APPLE_AGX_SUBMISSION *Submission, APPLE_AGX_U64 PrivateDataToken,
     APPLE_AGX_U32 PrivateDataBytes, APPLE_AGX_U32 PrivateDataStart,
-    APPLE_AGX_U32 PrivateDataEnd);
+    APPLE_AGX_U32 PrivateDataEnd, APPLE_AGX_U32 DmaSubmissionStart,
+    APPLE_AGX_U32 DmaSubmissionEnd);
 APPLE_AGX_BOOL AppleAgxSubmissionQueuePeek(
     const APPLE_AGX_SUBMISSION_QUEUE *Queue,
     APPLE_AGX_SUBMISSION_ENTRY *Entry);
@@ -93,5 +118,22 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueComplete(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
+void AppleAgxCompletionTransactionInitialize(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction);
+APPLE_AGX_BOOL AppleAgxCompletionTransactionBegin(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal);
+APPLE_AGX_BOOL AppleAgxCompletionTransactionMatches(
+    const APPLE_AGX_COMPLETION_TRANSACTION *Transaction,
+    APPLE_AGX_U32 Fence, APPLE_AGX_U32 NodeOrdinal,
+    APPLE_AGX_U32 EngineOrdinal);
+APPLE_AGX_BOOL AppleAgxCompletionTransactionAdvance(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal,
+    APPLE_AGX_COMPLETION_PHASE Expected,
+    APPLE_AGX_COMPLETION_PHASE Next);
+APPLE_AGX_BOOL AppleAgxCompletionTransactionFinish(
+    APPLE_AGX_COMPLETION_TRANSACTION *Transaction, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineOrdinal);
 
 #endif /* APPLE_AGX_SUBMISSION_H */

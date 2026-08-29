@@ -45,8 +45,9 @@ unsigned char AppleAgxBackendMemoryBridgeRelease(
     unsigned int Bytes);
 unsigned char AppleAgxBackendMemoryBridgeResolve(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *PrivateData,
-    unsigned int PrivateDataBytes, unsigned int SubmissionStart,
-    unsigned int SubmissionEnd, const unsigned char **Bytes,
+    unsigned int PrivateDataBytes, unsigned int PrivateDataStart,
+    unsigned int PrivateDataEnd, unsigned int DmaSubmissionStart,
+    unsigned int DmaSubmissionEnd, const unsigned char **Bytes,
     unsigned int *ByteCount);
 unsigned char AppleAgxBackendMemoryBridgeFlushForDevice(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *Address,

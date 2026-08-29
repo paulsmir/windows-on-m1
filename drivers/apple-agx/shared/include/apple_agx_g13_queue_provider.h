@@ -25,6 +25,8 @@ typedef struct _APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH {
   APPLE_AGX_BACKEND_OBSERVATION
       Observations[APPLE_AGX_G13_QUEUE_PROVIDER_MAX_OBSERVATIONS];
   APPLE_AGX_BACKEND_U32 ObservationCount;
+  /* Durable apply cursor; retries never replay an accepted observation. */
+  APPLE_AGX_BACKEND_U32 AppliedObservationCount;
   APPLE_AGX_BACKEND_U32 CompletedFence;
 } APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH;
 
