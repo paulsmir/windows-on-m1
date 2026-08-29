@@ -197,7 +197,10 @@ typedef struct _APPLE_AGX_ADAPTER {
   APPLE_AGX_SCHEDULER Scheduler;
   APPLE_AGX_SUBMISSION_QUEUE SubmissionQueue;
   APPLE_AGX_BACKEND_RUNTIME BackendRuntime;
+  APPLE_AGX_BACKEND_IO BackendIo;
+  APPLE_AGX_BACKEND_IO BackendPlatformIo;
   APPLE_AGX_BACKEND_MEMORY_BRIDGE BackendMemory;
+  BOOLEAN BackendRuntimeStarted;
   APPLE_AGX_SUBMISSION_ENTRY *SubmissionEntries;
   ULONG SubmissionEntryCount;
   PIO_WORKITEM SubmissionWorkItem;
@@ -231,6 +234,26 @@ typedef struct _APPLE_AGX_ADAPTER {
   APPLE_AGX_MAPPING_STATE MappingState;
 
 } APPLE_AGX_ADAPTER;
+
+/*
+ * Production platform provider boundary.  Defining
+ * APPLE_AGX_WINDOWS_PRODUCTION_BACKEND without supplying this function is an
+ * intentional link-time failure: Windows must never admit a render adapter
+ * backed by placeholder firmware, queue, context, or completion callbacks.
+ * The provider fills only the AGX-facing callbacks.  backend_windows.c owns
+ * Context, Memory, prepared-image acquisition, queue/fence interposition, and
+ * the Windows completion callback.
+ */
+#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+NTSTATUS AppleAgxWindowsBackendPopulatePlatformIo(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _Inout_ APPLE_AGX_BACKEND_IO *Io);
+#endif
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsBackendStart(_Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsBackendStop(_Inout_ APPLE_AGX_ADAPTER *Adapter);
 
 struct _APPLE_AGX_DEVICE {
   ULONG Magic;

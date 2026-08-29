@@ -894,6 +894,66 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxScheduleSubmissionWorker(adapter)", completion)
         self.assertNotIn("APPLE_AGX_BACKEND_SUBMISSION_QUEUE", header)
 
+    def test_windows_backend_glue_is_fail_closed_until_platform_io_exists(self):
+        adapter = self.read("src/adapter.c")
+        backend = self.read("src/backend_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+        project = self.read("AppleAgx.vcxproj")
+
+        self.assertIn("APPLE_AGX_BACKEND_IO BackendIo;", header)
+        self.assertIn("APPLE_AGX_BACKEND_IO BackendPlatformIo;", header)
+        self.assertIn("BOOLEAN BackendRuntimeStarted;", header)
+        self.assertIn("AppleAgxWindowsBackendStart", header)
+        self.assertIn("AppleAgxWindowsBackendStop", header)
+        self.assertIn('src\\backend_windows.c', project)
+
+        start = adapter[
+            adapter.index("AppleAgxDdiStartDevice("):
+            adapter.index("AppleAgxDdiStopDevice(")
+        ]
+        bridge = start.index("AppleAgxBackendMemoryBridgeInitialize(")
+        runtime = start.index("AppleAgxWindowsBackendStart(adapter)")
+        admitted = start.index("AppleAgxStartAdmitted", runtime)
+        self.assertLess(bridge, runtime)
+        self.assertLess(runtime, admitted)
+        self.assertIn("if (!NT_SUCCESS(status))", start[runtime:admitted])
+
+        self.assertIn("#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)", backend)
+        self.assertIn("AppleAgxWindowsBackendPopulatePlatformIo", backend)
+        self.assertIn("return STATUS_NOT_SUPPORTED;", backend)
+        self.assertIn("AppleAgxBackendRuntimeStart", backend)
+        self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", backend)
+
+    def test_windows_backend_glue_uses_exact_memory_bridge_and_stop_order(self):
+        adapter = self.read("src/adapter.c")
+        backend = self.read("src/backend_windows.c")
+
+        for callback in (
+            "AppleAgxBackendMemoryBridgeBorrow",
+            "AppleAgxBackendMemoryBridgeRelease",
+            "AppleAgxBackendMemoryBridgeResolve",
+            "AppleAgxBackendMemoryBridgeFlushForDevice",
+            "AppleAgxBackendMemoryBridgeFlushForCpu",
+        ):
+            self.assertIn(callback, backend)
+
+        self.assertIn("AppleAgxBackendMemoryBridgeMarkSubmitted", backend)
+        self.assertIn("AppleAgxBackendMemoryBridgeMarkCompleted", backend)
+        self.assertIn("AppleAgxBackendMemoryBridgeMarkAborted", backend)
+        self.assertIn("AppleAgxBackendCompleteWindows", backend)
+        self.assertIn("Adapter->BackendIo.Complete =", backend)
+        self.assertIn("AppleAgxWindowsBackendComplete", backend)
+
+        for callback, next_callback in (
+            ("AppleAgxDdiStopDevice(", "AppleAgxDdiRemoveDevice("),
+            ("AppleAgxDdiRemoveDevice(", "AppleAgxDdiDispatchIoRequest("),
+        ):
+            body = adapter[adapter.index(callback):adapter.index(next_callback)]
+            self.assertLess(
+                body.index("AppleAgxWindowsBackendStop(adapter)"),
+                body.index("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"),
+            )
+
     def test_submission_admission_stops_before_backend_and_cleanup_continues(self):
         adapter = self.read("src/adapter.c")
         for callback, next_callback in (
@@ -903,15 +963,15 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             body = adapter[adapter.index(callback):adapter.index(next_callback)]
             self.assertLess(
                 body.index("AppleAgxSubmissionAdmissionStop"),
-                body.index("AppleAgxBackendRuntimeStop"),
+                body.index("AppleAgxWindowsBackendStop"),
             )
             self.assertLess(
-                body.index("AppleAgxBackendRuntimeStop"),
+                body.index("AppleAgxWindowsBackendStop"),
                 body.index("AppleAgxSubmissionResourcesDestroy"),
             )
             self.assertNotRegex(
                 body,
-                r"AppleAgxBackendRuntimeStop[\s\S]{0,240}return\s+",
+                r"AppleAgxWindowsBackendStop[\s\S]{0,240}return\s+",
             )
 
     def test_completion_keeps_local_fence_until_dxgkrnl_accepts_notification(self):

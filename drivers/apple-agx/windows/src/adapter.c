@@ -376,6 +376,18 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
     AppleAgxStateInitialize(&adapter->State);
     return STATUS_INVALID_DEVICE_STATE;
   }
+  status = AppleAgxWindowsBackendStart(adapter);
+  if (!NT_SUCCESS(status)) {
+    NTSTATUS backendStopStatus = AppleAgxWindowsBackendStop(adapter);
+    if (!NT_SUCCESS(backendStopStatus))
+      return backendStopStatus;
+    (void)AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
+    AppleAgxSubmissionResourcesDestroy(adapter);
+    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+    adapter->DxgkInterfaceValid = FALSE;
+    AppleAgxStateInitialize(&adapter->State);
+    return status;
+  }
   AppleAgxRecordStartDeviceBoundary(adapter->PhysicalDeviceObject,
                                     AppleAgxStartAdmitted, STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -405,12 +417,9 @@ AppleAgxDdiStopDevice(PVOID MiniportDeviceContext) {
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
   AppleAgxSubmissionAdmissionStop(adapter);
-  if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
-    APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
-        AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
-    if (backendResult != AppleAgxBackendRuntimeResultOk)
-      status = STATUS_DEVICE_HARDWARE_ERROR;
-  }
+  cleanupStatus = AppleAgxWindowsBackendStop(adapter);
+  if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+    status = cleanupStatus;
   AppleAgxSubmissionResourcesDestroy(adapter);
   if (adapter->GdiMemoryPool.Active) {
     cleanupStatus = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
@@ -445,12 +454,9 @@ AppleAgxDdiRemoveDevice(PVOID MiniportDeviceContext) {
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
   AppleAgxSubmissionAdmissionStop(adapter);
-  if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
-    APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
-        AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
-    if (backendResult != AppleAgxBackendRuntimeResultOk)
-      status = STATUS_DEVICE_HARDWARE_ERROR;
-  }
+  cleanupStatus = AppleAgxWindowsBackendStop(adapter);
+  if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+    status = cleanupStatus;
   AppleAgxSubmissionResourcesDestroy(adapter);
   if (adapter->GdiMemoryPool.Active) {
     cleanupStatus = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);

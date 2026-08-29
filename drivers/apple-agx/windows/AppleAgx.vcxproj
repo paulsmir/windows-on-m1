@@ -78,6 +78,7 @@
     <ClCompile Include="src\device_context_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" />
     <ClCompile Include="src\gdi_windows.c" />
+    <ClCompile Include="src\backend_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="src\segment_windows.c" />
     <ClCompile Include="src\adapter.c" />
     <ClCompile Include="src\resources.c" />
