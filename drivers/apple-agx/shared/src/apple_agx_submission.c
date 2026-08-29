@@ -1,0 +1,244 @@
+#include "apple_agx_submission.h"
+
+#define APPLE_AGX_SUBMISSION_NULL ((void *)0)
+
+static void AppleAgxSubmissionZero(APPLE_AGX_SUBMISSION *Submission) {
+  if (Submission == APPLE_AGX_SUBMISSION_NULL)
+    return;
+  Submission->Kind = AppleAgxSubmissionInvalid;
+  Submission->Fence = 0u;
+  Submission->NodeOrdinal = 0u;
+  Submission->EngineOrdinal = 0u;
+  Submission->SegmentId = 0u;
+  Submission->Flags = 0u;
+  Submission->DmaAddress = 0ULL;
+  Submission->DmaBytes = 0u;
+  Submission->Reserved = 0u;
+}
+
+static void AppleAgxSubmissionEntryZero(APPLE_AGX_SUBMISSION_ENTRY *Entry) {
+  if (Entry == APPLE_AGX_SUBMISSION_NULL)
+    return;
+  AppleAgxSubmissionZero(&Entry->Submission);
+  Entry->PrivateDataToken = 0ULL;
+  Entry->PrivateDataBytes = 0u;
+  Entry->PrivateDataStart = 0u;
+  Entry->PrivateDataEnd = 0u;
+}
+
+static APPLE_AGX_BOOL AppleAgxFenceAfter(APPLE_AGX_U32 Candidate,
+                                         APPLE_AGX_U32 Reference) {
+  APPLE_AGX_U32 distance = Candidate - Reference;
+  return distance != 0u && distance < 0x80000000u ? APPLE_AGX_TRUE
+                                                   : APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_SUBMISSION_ENTRY *Entries,
+    APPLE_AGX_U32 Capacity) {
+  APPLE_AGX_U32 index;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL)
+    return APPLE_AGX_FALSE;
+  Queue->Entries = APPLE_AGX_SUBMISSION_NULL;
+  Queue->Capacity = 0u;
+  Queue->Head = 0u;
+  Queue->Count = 0u;
+  Queue->CompletedFence = 0u;
+  Queue->LastSubmittedFence = 0u;
+  Queue->ClaimedCompletionFence = 0u;
+  if (Entries == APPLE_AGX_SUBMISSION_NULL || Capacity == 0u)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < Capacity; ++index)
+    AppleAgxSubmissionEntryZero(&Entries[index]);
+  Queue->Entries = Entries;
+  Queue->Capacity = Capacity;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionDescribe(
+    APPLE_AGX_U32 Fence, APPLE_AGX_U32 NodeOrdinal,
+    APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 SegmentId,
+    APPLE_AGX_U64 DmaBufferAddress, APPLE_AGX_U32 DmaBufferBytes,
+    APPLE_AGX_U32 SubmissionStart, APPLE_AGX_U32 SubmissionEnd,
+    APPLE_AGX_U32 Flags, APPLE_AGX_SUBMISSION *Submission) {
+  APPLE_AGX_SUBMISSION_KIND kind;
+  APPLE_AGX_U32 bytes;
+
+  if (Submission == APPLE_AGX_SUBMISSION_NULL)
+    return APPLE_AGX_FALSE;
+  AppleAgxSubmissionZero(Submission);
+  if (Fence == 0u || NodeOrdinal != 0u || EngineOrdinal != 0u ||
+      (Flags & ~APPLE_AGX_SUBMISSION_FLAGS_ALLOWED) != 0u ||
+      SubmissionStart > SubmissionEnd || SubmissionEnd > DmaBufferBytes)
+    return APPLE_AGX_FALSE;
+
+  bytes = SubmissionEnd - SubmissionStart;
+  if ((Flags & APPLE_AGX_SUBMISSION_FLAG_CONTEXT_SWITCH) != 0u) {
+    if (bytes != 0u || (Flags & ~(APPLE_AGX_SUBMISSION_FLAG_CONTEXT_SWITCH |
+                                  APPLE_AGX_SUBMISSION_FLAG_PAGING)) != 0u)
+      return APPLE_AGX_FALSE;
+    kind = AppleAgxSubmissionContextSwitch;
+  } else if ((Flags & APPLE_AGX_SUBMISSION_FLAG_NULL_RENDERING) != 0u) {
+    kind = AppleAgxSubmissionNull;
+  } else if ((Flags & APPLE_AGX_SUBMISSION_FLAG_PAGING) != 0u) {
+    kind = AppleAgxSubmissionPaging;
+  } else {
+    kind = AppleAgxSubmissionGdi;
+  }
+
+  if (bytes != 0u) {
+    /*
+     * SegmentId zero is the documented physical-engine system-memory DMA
+     * buffer.  In that case DmaBufferAddress is its system physical base;
+     * nonzero IDs describe a segment-relative GPU address.  Both forms are
+     * pointer-free and use the same overflow-safe submitted interval.
+     */
+    if (DmaBufferAddress == 0ULL ||
+        DmaBufferAddress > ~0ULL - SubmissionStart)
+      return APPLE_AGX_FALSE;
+    DmaBufferAddress += SubmissionStart;
+  } else if (kind != AppleAgxSubmissionContextSwitch &&
+             kind != AppleAgxSubmissionNull) {
+    return APPLE_AGX_FALSE;
+  }
+
+  Submission->Kind = kind;
+  Submission->Fence = Fence;
+  Submission->NodeOrdinal = NodeOrdinal;
+  Submission->EngineOrdinal = EngineOrdinal;
+  Submission->SegmentId = SegmentId;
+  Submission->Flags = Flags;
+  Submission->DmaAddress = DmaBufferAddress;
+  Submission->DmaBytes = bytes;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionMayCompleteInSoftware(
+    const APPLE_AGX_SUBMISSION *Submission) {
+  if (Submission == APPLE_AGX_SUBMISSION_NULL)
+    return APPLE_AGX_FALSE;
+  return Submission->Kind == AppleAgxSubmissionNull ||
+                 (Submission->Kind == AppleAgxSubmissionContextSwitch &&
+                  Submission->DmaBytes == 0u)
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue,
+    const APPLE_AGX_SUBMISSION *Submission, APPLE_AGX_U64 PrivateDataToken,
+    APPLE_AGX_U32 PrivateDataBytes, APPLE_AGX_U32 PrivateDataStart,
+    APPLE_AGX_U32 PrivateDataEnd) {
+  APPLE_AGX_U32 tail;
+  APPLE_AGX_SUBMISSION_ENTRY *entry;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      Submission == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count >= Queue->Capacity ||
+      Submission->Kind == AppleAgxSubmissionInvalid ||
+      Submission->Reserved != 0u ||
+      !AppleAgxFenceAfter(Submission->Fence, Queue->LastSubmittedFence) ||
+      PrivateDataStart > PrivateDataEnd ||
+      PrivateDataEnd > PrivateDataBytes ||
+      ((PrivateDataToken == 0ULL) != (PrivateDataBytes == 0u)))
+    return APPLE_AGX_FALSE;
+  tail = (Queue->Head + Queue->Count) % Queue->Capacity;
+  entry = &Queue->Entries[tail];
+  AppleAgxSubmissionEntryZero(entry);
+  entry->Submission = *Submission;
+  entry->PrivateDataToken = PrivateDataToken;
+  entry->PrivateDataBytes = PrivateDataBytes;
+  entry->PrivateDataStart = PrivateDataStart;
+  entry->PrivateDataEnd = PrivateDataEnd;
+  ++Queue->Count;
+  Queue->LastSubmittedFence = Submission->Fence;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueuePeek(
+    const APPLE_AGX_SUBMISSION_QUEUE *Queue,
+    APPLE_AGX_SUBMISSION_ENTRY *Entry) {
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      Entry == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u)
+    return APPLE_AGX_FALSE;
+  *Entry = Queue->Entries[Queue->Head];
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueClaimCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u ||
+      Queue->Entries[Queue->Head].Submission.Fence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->ClaimedCompletionFence = Fence;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueReleaseCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->ClaimedCompletionFence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->ClaimedCompletionFence = 0u;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueCommitCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  APPLE_AGX_SUBMISSION_ENTRY *entry;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != Fence)
+    return APPLE_AGX_FALSE;
+  entry = &Queue->Entries[Queue->Head];
+  if (entry->Submission.Fence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->CompletedFence = Fence;
+  Queue->ClaimedCompletionFence = 0u;
+  AppleAgxSubmissionEntryZero(entry);
+  Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
+  --Queue->Count;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueComplete(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  APPLE_AGX_SUBMISSION_ENTRY *entry;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u)
+    return APPLE_AGX_FALSE;
+  entry = &Queue->Entries[Queue->Head];
+  if (Fence != entry->Submission.Fence)
+    return APPLE_AGX_FALSE;
+  Queue->CompletedFence = Fence;
+  AppleAgxSubmissionEntryZero(entry);
+  Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
+  --Queue->Count;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  APPLE_AGX_SUBMISSION_ENTRY *entry;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u)
+    return APPLE_AGX_FALSE;
+  entry = &Queue->Entries[Queue->Head];
+  if (Fence != entry->Submission.Fence)
+    return APPLE_AGX_FALSE;
+  AppleAgxSubmissionEntryZero(entry);
+  Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
+  --Queue->Count;
+  return APPLE_AGX_TRUE;
+}
