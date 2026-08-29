@@ -89,6 +89,7 @@
     <ClCompile Include="..\shared\src\apple_agx_rtkit_boot.c" />
     <ClCompile Include="..\shared\src\apple_agx_rtkit_session.c" />
     <ClCompile Include="..\shared\src\apple_agx_firmware.c" />
+    <ClCompile Include="..\shared\src\apple_agx_backend_runtime.c" />
     <ClCompile Include="..\shared\src\apple_agx_mapping.c" />
     <ClCompile Include="..\shared\src\apple_agx_asc_transport.c" />
     <ClCompile Include="..\shared\src\apple_agx_memory.c" />
@@ -114,6 +115,7 @@
     <ClInclude Include="..\shared\include\apple_agx_rtkit_boot.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit_session.h" />
     <ClInclude Include="..\shared\include\apple_agx_firmware.h" />
+    <ClInclude Include="..\shared\include\apple_agx_backend_runtime.h" />
     <ClInclude Include="..\shared\include\apple_agx_mapping.h" />
     <ClInclude Include="..\shared\include\apple_agx_asc_transport.h" />
     <ClInclude Include="..\shared\include\apple_agx_memory.h" />
