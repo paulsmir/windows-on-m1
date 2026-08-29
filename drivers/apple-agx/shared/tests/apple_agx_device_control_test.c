@@ -296,6 +296,14 @@ static void test_publication_and_receipt_fail_closed(void) {
          AppleAgxDeviceControlResultReceiptTimedOut);
   assert(polls == 2u);
 
+  transport.FlushCpuCalls = 0u;
+  transport.ReceiptAfterFlushes = 1u;
+  transport.ReceiptValue = APPLE_AGX_DEVICE_CONTROL_ENTRY_COUNT;
+  assert(AppleAgxDeviceControlWaitForReceiptG13V13_5(
+             &publication, &io, 2u, &polls) ==
+         AppleAgxDeviceControlResultPointer);
+  assert(polls == 1u);
+
   transport.FailRead = 1u;
   assert(AppleAgxDeviceControlWaitForReceiptG13V13_5(
              &publication, &io, 1u, &polls) ==

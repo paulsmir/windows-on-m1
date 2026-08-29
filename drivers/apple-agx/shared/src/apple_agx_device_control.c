@@ -300,6 +300,8 @@ AppleAgxDeviceControlWaitForReceiptG13V13_5(
             &read_pointer))
       return AppleAgxDeviceControlResultTransportFailed;
     *CompletedPolls = poll + 1u;
+    if (read_pointer >= APPLE_AGX_DEVICE_CONTROL_ENTRY_COUNT)
+      return AppleAgxDeviceControlResultPointer;
     if (read_pointer == Publication->ReceiptCookie)
       return AppleAgxDeviceControlResultOk;
   }
