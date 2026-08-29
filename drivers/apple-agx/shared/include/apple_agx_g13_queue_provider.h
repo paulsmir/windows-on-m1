@@ -1,0 +1,64 @@
+#ifndef APPLE_AGX_G13_QUEUE_PROVIDER_H
+#define APPLE_AGX_G13_QUEUE_PROVIDER_H
+
+#include "apple_agx_g13_queue_runtime.h"
+
+#define APPLE_AGX_G13_QUEUE_PROVIDER_MAX_OBSERVATIONS 2u
+
+typedef enum _APPLE_AGX_G13_QUEUE_PROVIDER_PHASE {
+  AppleAgxG13QueueProviderInitialized = 0,
+  AppleAgxG13QueueProviderCreated,
+  AppleAgxG13QueueProvider3dStaged,
+  AppleAgxG13QueueProviderSubmitted,
+  AppleAgxG13QueueProviderFaulted,
+} APPLE_AGX_G13_QUEUE_PROVIDER_PHASE;
+
+typedef struct _APPLE_AGX_G13_QUEUE_PROVIDER_IO {
+  void *Context;
+  APPLE_AGX_BACKEND_BOOL (*BuildSubmission)(
+      void *Context, const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
+      APPLE_AGX_BACKEND_U32 Fence,
+      APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION *Submission);
+} APPLE_AGX_G13_QUEUE_PROVIDER_IO;
+
+typedef struct _APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH {
+  APPLE_AGX_BACKEND_OBSERVATION
+      Observations[APPLE_AGX_G13_QUEUE_PROVIDER_MAX_OBSERVATIONS];
+  APPLE_AGX_BACKEND_U32 ObservationCount;
+  APPLE_AGX_BACKEND_U32 CompletedFence;
+} APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH;
+
+typedef struct _APPLE_AGX_G13_QUEUE_PROVIDER_STAGED_3D {
+  APPLE_AGX_BACKEND_U64 WorkAddress;
+  APPLE_AGX_BACKEND_U32 Event;
+  APPLE_AGX_BACKEND_U32 ExpectedStamp;
+  APPLE_AGX_BACKEND_U32 ExpectedDonePointer;
+} APPLE_AGX_G13_QUEUE_PROVIDER_STAGED_3D;
+
+typedef struct _APPLE_AGX_G13_QUEUE_PROVIDER {
+  APPLE_AGX_G13_QUEUE_PROVIDER_PHASE Phase;
+  APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG Config;
+  APPLE_AGX_G13_QUEUE_RUNTIME_IO RuntimeIo;
+  APPLE_AGX_G13_QUEUE_PROVIDER_IO ProviderIo;
+  APPLE_AGX_G13_QUEUE_RUNTIME Runtime;
+  APPLE_AGX_G13_QUEUE_PROVIDER_STAGED_3D Staged3d;
+  APPLE_AGX_BACKEND_U32 PendingFence;
+  APPLE_AGX_BACKEND_BOOL FailureQuiesced;
+} APPLE_AGX_G13_QUEUE_PROVIDER;
+
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProviderInitialize(
+    APPLE_AGX_G13_QUEUE_PROVIDER *Provider,
+    const APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG *Config,
+    const APPLE_AGX_G13_QUEUE_RUNTIME_IO *RuntimeIo,
+    const APPLE_AGX_G13_QUEUE_PROVIDER_IO *ProviderIo);
+
+/* Installs only Io->Queues. Io->Context must address this Provider. */
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProviderInstall(
+    APPLE_AGX_BACKEND_IO *Io);
+
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProviderIngestEvent(
+    APPLE_AGX_G13_QUEUE_PROVIDER *Provider, const unsigned char *Message,
+    APPLE_AGX_BACKEND_U32 MessageBytes,
+    APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH *Batch);
+
+#endif /* APPLE_AGX_G13_QUEUE_PROVIDER_H */
