@@ -179,8 +179,17 @@ static APPLE_AGX_BOOL AppleAgxBackendSubmissionValid(
 
 static APPLE_AGX_BOOL
 AppleAgxBackendJobValid(const APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
-  return Job->TaWorkAddress != 0ULL && Job->D3WorkAddress != 0ULL &&
-         Job->TaExpectedStamp != 0u && Job->D3ExpectedStamp != 0u;
+  APPLE_AGX_U32 index;
+  if (Job->TaWorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Job->D3WorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Job->TaExpectedStamp == 0u || Job->D3ExpectedStamp == 0u)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+    if (Job->TaWorkAddresses[index] == 0ULL ||
+        Job->D3WorkAddresses[index] == 0ULL)
+      return APPLE_AGX_FALSE;
+  }
+  return APPLE_AGX_TRUE;
 }
 
 APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeSubmit(

@@ -67,12 +67,16 @@ static APPLE_AGX_BACKEND_BOOL Build(
   Submission->Ta.Source = f->TaSrc;
   Submission->Ta.Destination = f->TaDst;
   Submission->Ta.Bytes = sizeof(f->TaSrc);
-  Submission->Ta.GpuAddress = Job->TaWorkAddress;
+  Submission->Ta.GpuAddresses[0] = Job->TaWorkAddresses[0];
+  Submission->Ta.GpuAddresses[1] = Job->TaWorkAddresses[1];
+  Submission->Ta.GpuAddressCount = Job->TaWorkAddressCount;
   Submission->Ta.ExpectedStamp = Job->TaExpectedStamp;
   Submission->D3.Source = f->D3Src;
   Submission->D3.Destination = f->D3Dst;
   Submission->D3.Bytes = sizeof(f->D3Src);
-  Submission->D3.GpuAddress = Job->D3WorkAddress;
+  Submission->D3.GpuAddresses[0] = Job->D3WorkAddresses[0];
+  Submission->D3.GpuAddresses[1] = Job->D3WorkAddresses[1];
+  Submission->D3.GpuAddressCount = Job->D3WorkAddressCount;
   Submission->D3.ExpectedStamp = Job->D3ExpectedStamp;
   return APPLE_AGX_BACKEND_TRUE;
 }
@@ -112,11 +116,15 @@ static void Init(FIXTURE *f) {
   f->RuntimeIo.ReadU32=Read; f->RuntimeIo.SendRunMessage=Send;
   f->RuntimeIo.Quiesce=Quiesce;
   f->ProviderIo.Context=f; f->ProviderIo.BuildSubmission=Build;
-  f->Job.TaWorkAddress=0x1500100000ULL;
-  f->Job.D3WorkAddress=0x1500200000ULL;
+  f->Job.TaWorkAddresses[0]=0x1500100000ULL;
+  f->Job.TaWorkAddresses[1]=0x1500108000ULL;
+  f->Job.TaWorkAddressCount=2u;
+  f->Job.D3WorkAddresses[0]=0x1500200000ULL;
+  f->Job.D3WorkAddresses[1]=0x1500208000ULL;
+  f->Job.D3WorkAddressCount=2u;
   f->Job.TaEvent=7u; f->Job.D3Event=9u;
   f->Job.TaExpectedStamp=0x200u; f->Job.D3ExpectedStamp=0x300u;
-  f->Job.TaExpectedDonePointer=1u; f->Job.D3ExpectedDonePointer=1u;
+  f->Job.TaExpectedDonePointer=2u; f->Job.D3ExpectedDonePointer=2u;
   assert(AppleAgxG13QueueProviderInitialize(&f->Provider, &f->Config,
                                              &f->RuntimeIo, &f->ProviderIo));
   memset(&f->Io, 0, sizeof(f->Io)); f->Io.Context=&f->Provider;
@@ -132,7 +140,7 @@ static void TestAtomicStagingAndOrder(void) {
   Init(&f); assert(f.Io.Queues.Create(f.Io.Context));
   assert(f.Io.Queues.Run3d(f.Io.Context, &f.Job, 41u));
   assert(f.Flushes==0u && f.Publishes==0u && f.Sends==0u);
-  mismatch=f.Job; mismatch.D3WorkAddress+=0x20ULL;
+  mismatch=f.Job; mismatch.D3WorkAddresses[1]+=0x20ULL;
   assert(!f.Io.Queues.RunTa(f.Io.Context, &mismatch, 41u));
   assert(f.Publishes==0u && f.Sends==0u);
   assert(f.Io.Queues.RunTa(f.Io.Context, &f.Job, 41u));
@@ -143,7 +151,7 @@ static void TestAtomicStagingAndOrder(void) {
 static void TestExactCompletion(void) {
   FIXTURE f; APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH batch;
   unsigned char event[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
-  Init(&f); Submit(&f); f.D3Done=1u; f.D3Stamp=0x2ffu; Event(event,9u);
+  Init(&f); Submit(&f); f.D3Done=2u; f.D3Stamp=0x2ffu; Event(event,9u);
   assert(AppleAgxG13QueueProviderIngestEvent(&f.Provider,event,sizeof(event),&batch));
   assert(batch.ObservationCount==0u && batch.CompletedFence==0u);
   f.D3Stamp=0x301u;
@@ -154,7 +162,7 @@ static void TestExactCompletion(void) {
   f.TaStamp=0x200u; f.TaDone=0u; Event(event,7u);
   assert(AppleAgxG13QueueProviderIngestEvent(&f.Provider,event,sizeof(event),&batch));
   assert(batch.ObservationCount==0u && batch.CompletedFence==0u);
-  f.TaDone=1u;
+  f.TaDone=2u;
   assert(AppleAgxG13QueueProviderIngestEvent(&f.Provider,event,sizeof(event),&batch));
   assert(batch.ObservationCount==1u && batch.Observations[0].Queue==AppleAgxBackendQueueTa);
   assert(batch.CompletedFence==41u);
@@ -206,4 +214,3 @@ int main(void) {
   TestReadyStopWithoutPendingFenceIsNoOp();
   puts("apple_agx_g13_queue_provider_test: ok"); return 0;
 }
-

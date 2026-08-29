@@ -26,7 +26,7 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueBindingValid(
          Queue->QueueInfoGpuAddress != 0ULL &&
          (Queue->QueueInfoGpuAddress & 7ULL) == 0ULL &&
          Queue->RingCpuAddress != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
-         Queue->RingCapacity >= 2u &&
+         Queue->RingCapacity > APPLE_AGX_BACKEND_QUEUE_WORK_COUNT &&
          Queue->RingCapacity <= APPLE_AGX_G13_RING_CAPACITY &&
          Queue->CpuWritePointer != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
          Queue->GpuDonePointer != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
@@ -47,12 +47,20 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueIoValid(
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxG13WorkValid(
     const APPLE_AGX_G13_WORK_PUBLICATION *Work) {
-  return Work != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
-         Work->Source != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
-         Work->Destination != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
-         Work->Bytes != 0u && Work->GpuAddress != 0ULL &&
-         (Work->GpuAddress & 0x1fULL) == 0ULL &&
-         Work->ExpectedStamp != 0u;
+  APPLE_AGX_BACKEND_U32 index;
+  if (Work == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Work->Source == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Work->Destination == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Work->Bytes == 0u ||
+      Work->GpuAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Work->ExpectedStamp == 0u)
+    return APPLE_AGX_BACKEND_FALSE;
+  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+    if (Work->GpuAddresses[index] == 0ULL ||
+        (Work->GpuAddresses[index] & 0x1fULL) != 0ULL)
+      return APPLE_AGX_BACKEND_FALSE;
+  }
+  return APPLE_AGX_BACKEND_TRUE;
 }
 
 static void AppleAgxG13ClearPending(APPLE_AGX_G13_QUEUE_RUNTIME *Runtime) {
@@ -106,28 +114,40 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeInitialize(
   return AppleAgxG13QueueRuntimeResultOk;
 }
 
+typedef struct _APPLE_AGX_G13_QUEUE_BATCH_PUBLICATION {
+  APPLE_AGX_BACKEND_U32 RingIndices[APPLE_AGX_BACKEND_QUEUE_WORK_COUNT];
+  APPLE_AGX_BACKEND_U32 NextWritePointer;
+  APPLE_AGX_BACKEND_U32 ExpectedDonePointer;
+} APPLE_AGX_G13_QUEUE_BATCH_PUBLICATION;
+
 static APPLE_AGX_BACKEND_BOOL AppleAgxG13PrepareQueue(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime,
     const APPLE_AGX_G13_QUEUE_BINDING *Binding,
     const APPLE_AGX_G13_WORK_PUBLICATION *Work,
     APPLE_AGX_BACKEND_BOOL FirstRun, APPLE_AGX_BACKEND_U64 Timestamp,
-    APPLE_AGX_G13_QUEUE_PUBLICATION *Publication,
+    APPLE_AGX_G13_QUEUE_BATCH_PUBLICATION *Publication,
     APPLE_AGX_G13_RUN_COMMAND *Run) {
   APPLE_AGX_BACKEND_U32 current;
   APPLE_AGX_BACKEND_U32 done;
+  APPLE_AGX_BACKEND_U32 index;
+  APPLE_AGX_BACKEND_U32 next;
 
   current = Runtime->Io.ReadU32(Runtime->Io.Context,
                                 Binding->CpuWritePointer);
   done = Runtime->Io.ReadU32(Runtime->Io.Context, Binding->GpuDonePointer);
-  if (current >= Binding->RingCapacity || done >= Binding->RingCapacity ||
-      !AppleAgxG13PrepareQueuePublication(Work->GpuAddress, current,
-                                          Publication))
+  if (current >= Binding->RingCapacity || done >= Binding->RingCapacity)
     return APPLE_AGX_BACKEND_FALSE;
-  if (Publication->NextWritePointer >= Binding->RingCapacity)
-    Publication->NextWritePointer = 0u;
-  Publication->ExpectedDonePointer = Publication->NextWritePointer;
-  if (Publication->NextWritePointer == done)
-    return APPLE_AGX_BACKEND_FALSE;
+  next = current;
+  for (index = 0u; index < Work->GpuAddressCount; ++index) {
+    Publication->RingIndices[index] = next;
+    ++next;
+    if (next >= Binding->RingCapacity)
+      next = 0u;
+    if (next == done)
+      return APPLE_AGX_BACKEND_FALSE;
+  }
+  Publication->NextWritePointer = next;
+  Publication->ExpectedDonePointer = next;
 
   Run->QueueType = Binding->QueueType;
   Run->CommandQueueAddress = Binding->QueueInfoGpuAddress;
@@ -156,12 +176,13 @@ static APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13SubmitFailure(
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeSubmit(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime,
     const APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION *Submission) {
-  APPLE_AGX_G13_QUEUE_PUBLICATION ta_publication;
-  APPLE_AGX_G13_QUEUE_PUBLICATION d3_publication;
+  APPLE_AGX_G13_QUEUE_BATCH_PUBLICATION ta_publication;
+  APPLE_AGX_G13_QUEUE_BATCH_PUBLICATION d3_publication;
   APPLE_AGX_G13_RUN_COMMAND ta_run;
   APPLE_AGX_G13_RUN_COMMAND d3_run;
   APPLE_AGX_G13_JOINED_RUN joined;
   APPLE_AGX_BACKEND_BOOL visible = APPLE_AGX_BACKEND_FALSE;
+  APPLE_AGX_BACKEND_U32 index;
 
   if (Runtime == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
       Submission == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
@@ -201,20 +222,24 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeSubmit(
     return AppleAgxG13SubmitFailure(
         Runtime, AppleAgxG13QueueRuntimeResultMemoryFailed, visible);
 
-  Runtime->Config.D3.RingCpuAddress[d3_publication.RingIndex] =
-      Submission->D3.GpuAddress;
-  Runtime->Config.Ta.RingCpuAddress[ta_publication.RingIndex] =
-      Submission->Ta.GpuAddress;
-  if (!Runtime->Io.FlushForDevice(
-          Runtime->Io.Context,
-          &Runtime->Config.D3.RingCpuAddress[d3_publication.RingIndex],
-          APPLE_AGX_G13_RING_SLOT_SIZE) ||
-      !Runtime->Io.FlushForDevice(
-          Runtime->Io.Context,
-          &Runtime->Config.Ta.RingCpuAddress[ta_publication.RingIndex],
-          APPLE_AGX_G13_RING_SLOT_SIZE))
-    return AppleAgxG13SubmitFailure(
-        Runtime, AppleAgxG13QueueRuntimeResultMemoryFailed, visible);
+  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+    Runtime->Config.D3.RingCpuAddress[d3_publication.RingIndices[index]] =
+        Submission->D3.GpuAddresses[index];
+    Runtime->Config.Ta.RingCpuAddress[ta_publication.RingIndices[index]] =
+        Submission->Ta.GpuAddresses[index];
+    if (!Runtime->Io.FlushForDevice(
+            Runtime->Io.Context,
+            &Runtime->Config.D3.RingCpuAddress[
+                d3_publication.RingIndices[index]],
+            APPLE_AGX_G13_RING_SLOT_SIZE) ||
+        !Runtime->Io.FlushForDevice(
+            Runtime->Io.Context,
+            &Runtime->Config.Ta.RingCpuAddress[
+                ta_publication.RingIndices[index]],
+            APPLE_AGX_G13_RING_SLOT_SIZE))
+      return AppleAgxG13SubmitFailure(
+          Runtime, AppleAgxG13QueueRuntimeResultMemoryFailed, visible);
+  }
 
   Runtime->Io.MemoryBarrier(Runtime->Io.Context);
   if (!Runtime->Io.PublishU32(Runtime->Io.Context,

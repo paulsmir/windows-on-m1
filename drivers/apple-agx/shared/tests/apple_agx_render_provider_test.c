@@ -230,8 +230,12 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
       &provider.PreparedRoots, submission_bytes, submission_byte_count,
       &submission, &job));
   assert(get_u64(arena) == objects[1].GpuVa);
-  assert(job.TaWorkAddress == APPLE_AGX_EXP208_TA_WORK_ROOT);
-  assert(job.D3WorkAddress == APPLE_AGX_EXP208_D3_WORK_ROOT);
+  assert(job.TaWorkAddresses[0] == APPLE_AGX_EXP208_TA_WORK_ROOT);
+  assert(job.TaWorkAddresses[1] == APPLE_AGX_EXP208_TA_SECONDARY_ROOT);
+  assert(job.D3WorkAddresses[0] == APPLE_AGX_EXP208_D3_WORK_ROOT);
+  assert(job.D3WorkAddresses[1] == APPLE_AGX_EXP208_D3_SECONDARY_ROOT);
+  assert(job.TaWorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
+  assert(job.D3WorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
   assert(job.TaEvent == 7u && job.D3Event == 8u);
   assert(job.TaExpectedStamp == 0x7a000100u);
   assert(job.D3ExpectedStamp == 0x3d000100u);
@@ -322,4 +326,3 @@ int main(void) {
   test_relocate_rejects_stale_job_without_mutation();
   return 0;
 }
-

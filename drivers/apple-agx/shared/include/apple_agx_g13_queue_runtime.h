@@ -74,7 +74,9 @@ typedef struct _APPLE_AGX_G13_WORK_PUBLICATION {
   const unsigned char *Source;
   unsigned char *Destination;
   APPLE_AGX_BACKEND_U32 Bytes;
-  APPLE_AGX_BACKEND_U64 GpuAddress;
+  APPLE_AGX_BACKEND_U64
+      GpuAddresses[APPLE_AGX_BACKEND_QUEUE_WORK_COUNT];
+  APPLE_AGX_BACKEND_U32 GpuAddressCount;
   APPLE_AGX_BACKEND_U32 ExpectedStamp;
 } APPLE_AGX_G13_WORK_PUBLICATION;
 

@@ -186,8 +186,12 @@ APPLE_AGX_BACKEND_BOOL AppleAgxExp208BuildJob(
       !AppleAgxExp208ValidateRelocations(Objects, ObjectCount, Relocations,
                                          RelocationCount))
     return APPLE_AGX_BACKEND_FALSE;
-  candidate.TaWorkAddress = APPLE_AGX_EXP208_TA_WORK_ROOT;
-  candidate.D3WorkAddress = APPLE_AGX_EXP208_D3_WORK_ROOT;
+  candidate.TaWorkAddresses[0] = APPLE_AGX_EXP208_TA_WORK_ROOT;
+  candidate.TaWorkAddresses[1] = APPLE_AGX_EXP208_TA_SECONDARY_ROOT;
+  candidate.D3WorkAddresses[0] = APPLE_AGX_EXP208_D3_WORK_ROOT;
+  candidate.D3WorkAddresses[1] = APPLE_AGX_EXP208_D3_SECONDARY_ROOT;
+  candidate.TaWorkAddressCount = APPLE_AGX_EXP208_ROOT_COUNT;
+  candidate.D3WorkAddressCount = APPLE_AGX_EXP208_ROOT_COUNT;
   candidate.TaEvent = Parameters->TaEvent;
   candidate.D3Event = Parameters->D3Event;
   candidate.TaExpectedStamp = Parameters->TaExpectedStamp;

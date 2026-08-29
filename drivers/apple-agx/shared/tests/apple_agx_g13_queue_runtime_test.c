@@ -233,6 +233,45 @@ static void TestJoinedPublishAndExactCompletion(void) {
                                                 &completion));
 }
 
+static void TestTwoEntryWrapAndFreeSpace(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+
+  TestInitialize(&fixture);
+  fixture.Runtime.Config.Ta.RingCapacity = 4u;
+  fixture.Runtime.Config.D3.RingCapacity = 4u;
+  fixture.TaWrite = 3u;
+  fixture.D3Write = 3u;
+  fixture.TaDone = 2u;
+  fixture.D3Done = 2u;
+  submission = TestSubmission(&fixture, 48u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.TaRing[3] == submission.Ta.GpuAddresses[0]);
+  assert(fixture.TaRing[0] == submission.Ta.GpuAddresses[1]);
+  assert(fixture.D3Ring[3] == submission.D3.GpuAddresses[0]);
+  assert(fixture.D3Ring[0] == submission.D3.GpuAddresses[1]);
+  assert(fixture.TaWrite == 1u && fixture.D3Write == 1u);
+
+  TestInitialize(&fixture);
+  fixture.Runtime.Config.Ta.RingCapacity = 4u;
+  fixture.Runtime.Config.D3.RingCapacity = 4u;
+  fixture.TaWrite = 3u;
+  fixture.D3Write = 3u;
+  fixture.TaDone = 1u;
+  fixture.D3Done = 1u;
+  submission = TestSubmission(&fixture, 49u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultBusy);
+  assert(fixture.TaWrite == 3u && fixture.D3Write == 3u);
+  assert(fixture.TaRing[3] == 0ULL && fixture.TaRing[0] == 0ULL);
+  assert(fixture.D3Ring[3] == 0ULL && fixture.D3Ring[0] == 0ULL);
+  assert(fixture.IoState.WorkFlushes == 0u);
+  assert(fixture.IoState.RingFlushes == 0u);
+  assert(fixture.IoState.PointerWrites == 0u);
+  assert(fixture.IoState.Sends == 0u);
+}
+
 static void TestEventAloneCannotComplete(void) {
   TEST_FIXTURE fixture;
   APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
@@ -315,6 +354,7 @@ static void TestPartialTransportFailureFaultsWithoutFence(void) {
 
 int main(void) {
   TestJoinedPublishAndExactCompletion();
+  TestTwoEntryWrapAndFreeSpace();
   TestEventAloneCannotComplete();
   TestTimeoutAndCancelRequireQuiescence();
   TestPartialTransportFailureFaultsWithoutFence();

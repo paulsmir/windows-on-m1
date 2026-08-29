@@ -178,14 +178,18 @@ static APPLE_AGX_BOOL Relocate(
   assert(SubmissionByteCount == 16u);
   assert(Submission->Submission.Fence != 0u);
   fake->LastRelocatedFence = Submission->Submission.Fence;
-  Job->TaWorkAddress = Roots->Ta[0];
-  Job->D3WorkAddress = Roots->D3[0];
+  Job->TaWorkAddresses[0] = Roots->Ta[0];
+  Job->TaWorkAddresses[1] = Roots->Ta[1];
+  Job->D3WorkAddresses[0] = Roots->D3[0];
+  Job->D3WorkAddresses[1] = Roots->D3[1];
+  Job->TaWorkAddressCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
+  Job->D3WorkAddressCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
   Job->TaEvent = 5u;
   Job->D3Event = 6u;
   Job->TaExpectedStamp = 0x7a000100u;
   Job->D3ExpectedStamp = 0x3d000100u;
-  Job->TaExpectedDonePointer = 1u;
-  Job->D3ExpectedDonePointer = 1u;
+  Job->TaExpectedDonePointer = 2u;
+  Job->D3ExpectedDonePointer = 2u;
   return Record(fake, OP_RELOCATE);
 }
 
@@ -209,7 +213,8 @@ static APPLE_AGX_BOOL Run3d(void *Context,
                             const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
                             APPLE_AGX_U32 Fence) {
   FAKE_BACKEND *fake = (FAKE_BACKEND *)Context;
-  assert(Job->D3WorkAddress == 0x1503870000ULL &&
+  assert(Job->D3WorkAddresses[0] == 0x1503870000ULL &&
+         Job->D3WorkAddresses[1] == 0x1503890000ULL &&
          Fence == fake->LastRelocatedFence);
   return Record(fake, OP_RUN_3D);
 }
@@ -218,7 +223,8 @@ static APPLE_AGX_BOOL RunTa(void *Context,
                             const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
                             APPLE_AGX_U32 Fence) {
   FAKE_BACKEND *fake = (FAKE_BACKEND *)Context;
-  assert(Job->TaWorkAddress == 0x1503880000ULL &&
+  assert(Job->TaWorkAddresses[0] == 0x1503880000ULL &&
+         Job->TaWorkAddresses[1] == 0x1503898000ULL &&
          Fence == fake->LastRelocatedFence);
   return Record(fake, OP_RUN_TA);
 }
@@ -307,7 +313,7 @@ static void TestJoinedCompletion(void) {
   observation.Queue = AppleAgxBackendQueue3d;
   observation.Event = 6u;
   observation.Stamp = 0x3d000100u;
-  observation.DonePointer = 1u;
+  observation.DonePointer = 2u;
   assert(AppleAgxBackendRuntimeObserve(&runtime, &observation) ==
          AppleAgxBackendRuntimeResultOk);
   assert(fake.CompletionCount == 0u);
@@ -419,7 +425,7 @@ static void TestCanonicalFifoCompletesTwoSubmissionsInOrder(void) {
   observation.Queue = AppleAgxBackendQueueTa;
   observation.Event = 5u;
   observation.Stamp = 0x7a000100u;
-  observation.DonePointer = 1u;
+  observation.DonePointer = 2u;
   assert(AppleAgxBackendRuntimeObserve(&runtime, &observation) ==
          AppleAgxBackendRuntimeResultOk);
   observation.Queue = AppleAgxBackendQueue3d;
@@ -440,7 +446,7 @@ static void TestCanonicalFifoCompletesTwoSubmissionsInOrder(void) {
   observation.Queue = AppleAgxBackendQueue3d;
   observation.Event = 6u;
   observation.Stamp = 0x3d000100u;
-  observation.DonePointer = 1u;
+  observation.DonePointer = 2u;
   assert(AppleAgxBackendRuntimeObserve(&runtime, &observation) ==
          AppleAgxBackendRuntimeResultOk);
   observation.Queue = AppleAgxBackendQueueTa;
