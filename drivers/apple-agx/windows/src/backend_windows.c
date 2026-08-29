@@ -276,8 +276,10 @@ AppleAgxWindowsBackendStart(APPLE_AGX_ADAPTER *Adapter) {
       Adapter, &Adapter->BackendPlatformIo);
   if (!NT_SUCCESS(status))
     return status;
-  if (!AppleAgxWindowsBackendPlatformIoValid(&Adapter->BackendPlatformIo))
+  if (!AppleAgxWindowsBackendPlatformIoValid(&Adapter->BackendPlatformIo)) {
+    (void)AppleAgxWindowsBackendReleasePlatformIo(Adapter);
     return STATUS_NOT_SUPPORTED;
+  }
 
   /* The Windows adapter, not the provider, owns these lifetime callbacks. */
   AppleAgxWindowsBackendInstallIo(Adapter);
@@ -286,6 +288,8 @@ AppleAgxWindowsBackendStart(APPLE_AGX_ADAPTER *Adapter) {
   if (result != AppleAgxBackendRuntimeResultOk) {
     Adapter->BackendRuntimeStarted =
         Adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped;
+    if (!Adapter->BackendRuntimeStarted)
+      (void)AppleAgxWindowsBackendReleasePlatformIo(Adapter);
     return AppleAgxBackendResultToStatus(result);
   }
   Adapter->BackendRuntimeStarted = TRUE;
@@ -311,6 +315,11 @@ AppleAgxWindowsBackendStop(APPLE_AGX_ADAPTER *Adapter) {
   if (result != AppleAgxBackendRuntimeResultOk)
     return AppleAgxBackendResultToStatus(result);
   Adapter->BackendRuntimeStarted = FALSE;
+  {
+    NTSTATUS release_status = AppleAgxWindowsBackendReleasePlatformIo(Adapter);
+    if (!NT_SUCCESS(release_status))
+      return release_status;
+  }
   RtlZeroMemory(&Adapter->BackendIo, sizeof(Adapter->BackendIo));
   RtlZeroMemory(&Adapter->BackendPlatformIo,
                 sizeof(Adapter->BackendPlatformIo));

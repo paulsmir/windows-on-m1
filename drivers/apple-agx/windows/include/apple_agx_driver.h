@@ -29,6 +29,7 @@
 #include "apple_agx_submission.h"
 #include "apple_agx_backend_runtime.h"
 #include "apple_agx_backend_memory_bridge.h"
+#include "apple_agx_platform_provider.h"
 #include "apple_agx_uat_publication.h"
 #include "apple_agx_asc_transport.h"
 #include "apple_agx_rtkit_session.h"
@@ -199,8 +200,11 @@ typedef struct _APPLE_AGX_ADAPTER {
   APPLE_AGX_BACKEND_RUNTIME BackendRuntime;
   APPLE_AGX_BACKEND_IO BackendIo;
   APPLE_AGX_BACKEND_IO BackendPlatformIo;
+  APPLE_AGX_PLATFORM_PROVIDER BackendPlatformProvider;
+  APPLE_AGX_PLATFORM_PROVIDER_CONFIG BackendPlatformProviderConfig;
   APPLE_AGX_BACKEND_MEMORY_BRIDGE BackendMemory;
   BOOLEAN BackendRuntimeStarted;
+  BOOLEAN BackendPlatformProviderConfigReady;
   APPLE_AGX_SUBMISSION_ENTRY *SubmissionEntries;
   ULONG SubmissionEntryCount;
   PIO_WORKITEM SubmissionWorkItem;
@@ -245,9 +249,16 @@ typedef struct _APPLE_AGX_ADAPTER {
  * the Windows completion callback.
  */
 #if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsBackendConfigurePlatformProvider(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const APPLE_AGX_PLATFORM_PROVIDER_CONFIG *Config);
 NTSTATUS AppleAgxWindowsBackendPopulatePlatformIo(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,
     _Inout_ APPLE_AGX_BACKEND_IO *Io);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsBackendReleasePlatformIo(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
 #endif
 
 _IRQL_requires_(PASSIVE_LEVEL)

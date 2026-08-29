@@ -79,6 +79,7 @@
     <ClCompile Include="src\scheduler_windows.c" />
     <ClCompile Include="src\gdi_windows.c" />
     <ClCompile Include="src\backend_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\platform_provider_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="src\segment_windows.c" />
     <ClCompile Include="src\adapter.c" />
     <ClCompile Include="src\resources.c" />
@@ -98,6 +99,11 @@
     <ClCompile Include="..\shared\src\apple_agx_exp208_adapter.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_render_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_g13_codec.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_event_allocator.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_g13_queue_runtime.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_g13_queue_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_platform_composer.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_platform_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_dma_shadow.c" />
     <ClCompile Include="..\shared\src\apple_agx_render_template.generated.c" />
     <ClCompile Include="..\shared\src\apple_agx_work_queue.c" />
@@ -144,6 +150,11 @@
     <ClInclude Include="..\shared\include\apple_agx_exp208_adapter.h" />
     <ClInclude Include="..\shared\include\apple_agx_render_provider.h" />
     <ClInclude Include="..\shared\include\apple_agx_g13_codec.h" />
+    <ClInclude Include="..\shared\include\apple_agx_event_allocator.h" />
+    <ClInclude Include="..\shared\include\apple_agx_g13_queue_runtime.h" />
+    <ClInclude Include="..\shared\include\apple_agx_g13_queue_provider.h" />
+    <ClInclude Include="..\shared\include\apple_agx_platform_composer.h" />
+    <ClInclude Include="..\shared\include\apple_agx_platform_provider.h" />
     <ClInclude Include="..\shared\include\apple_agx_dma_shadow.h" />
     <ClInclude Include="..\shared\include\apple_agx_render_template.h" />
     <ClInclude Include="..\shared\include\apple_agx_work_queue.h" />
