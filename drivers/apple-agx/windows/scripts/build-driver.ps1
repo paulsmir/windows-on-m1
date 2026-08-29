@@ -13,23 +13,38 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root "AppleAgx.vcxproj"
-$qualification = if ($PowerQualification) { "true" } else { "false" }
-$mmioQualification = if ($MmioQualification) { "true" } else { "false" }
-$lifecycleQualification = if ($LifecycleQualification) { "true" } else { "false" }
-$firmwareQualification = if ($FirmwareQualification) { "true" } else { "false" }
-$poweredStatusQualification = if ($PoweredStatusQualification) { "true" } else { "false" }
-$rtkitQualification = if ($RtkitQualification) { "true" } else { "false" }
-$uatSnapshotQualification = if ($UatSnapshotQualification) { "true" } else { "false" }
+$powerQualificationValue = if ($PowerQualification) { "true" } else { "false" }
+$mmioQualificationValue = if ($MmioQualification) { "true" } else { "false" }
+$lifecycleQualificationValue = if ($LifecycleQualification) { "true" } else { "false" }
+$firmwareQualificationValue = if ($FirmwareQualification) { "true" } else { "false" }
+$poweredStatusQualificationValue = if ($PoweredStatusQualification) { "true" } else { "false" }
+$rtkitQualificationValue = if ($RtkitQualification) { "true" } else { "false" }
+$uatSnapshotQualificationValue = if ($UatSnapshotQualification) { "true" } else { "false" }
 
-& msbuild $project /m /t:Clean,Build "/p:Configuration=$Configuration" `
-    /p:Platform=ARM64 /p:RunCodeAnalysis=true `
-    "/p:AppleAgxPowerQualification=$qualification" `
-    "/p:AppleAgxMmioQualification=$mmioQualification" `
-    "/p:AppleAgxLifecycleQualification=$lifecycleQualification" `
-    "/p:AppleAgxFirmwareQualification=$firmwareQualification" `
-    "/p:AppleAgxPoweredStatusQualification=$poweredStatusQualification" `
-    "/p:AppleAgxRtkitQualification=$rtkitQualification" `
-    "/p:AppleAgxUatSnapshotQualification=$uatSnapshotQualification"
+$msbuildCommand = Get-Command msbuild -ErrorAction SilentlyContinue
+if ($null -ne $msbuildCommand) {
+    $msbuild = $msbuildCommand.Source
+} else {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) {
+        throw "MSBuild is not on PATH and vswhere.exe was not found"
+    }
+    $msbuild = & $vswhere -latest -prerelease -products * -requires Microsoft.Component.MSBuild `
+        -find "MSBuild\**\Bin\amd64\MSBuild.exe" | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($msbuild)) {
+        throw "A Visual Studio installation with ARM64 MSBuild support was not found"
+    }
+}
+
+& $msbuild $project /m /t:Clean,Build "/p:Configuration=$Configuration" `
+    /p:Platform=ARM64 /p:RunCodeAnalysis=true /p:Inf2CatUseLocalTime=true `
+    "/p:AppleAgxPowerQualification=$powerQualificationValue" `
+    "/p:AppleAgxMmioQualification=$mmioQualificationValue" `
+    "/p:AppleAgxLifecycleQualification=$lifecycleQualificationValue" `
+    "/p:AppleAgxFirmwareQualification=$firmwareQualificationValue" `
+    "/p:AppleAgxPoweredStatusQualification=$poweredStatusQualificationValue" `
+    "/p:AppleAgxRtkitQualification=$rtkitQualificationValue" `
+    "/p:AppleAgxUatSnapshotQualification=$uatSnapshotQualificationValue"
 if ($LASTEXITCODE -ne 0) {
     throw "AppleAgx ARM64 WDK build failed with exit code $LASTEXITCODE"
 }

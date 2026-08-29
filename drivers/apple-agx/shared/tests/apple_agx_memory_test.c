@@ -70,6 +70,43 @@ static void test_aligned_view_and_release(void) {
   assert(fake.FreeCount == 1u);
 }
 
+static void test_explicit_64k_alignment_for_wddm_segment_backing(void) {
+  FAKE_MEMORY fake;
+  APPLE_AGX_MEMORY_IO io;
+  APPLE_AGX_MEMORY_OBJECT object;
+  init_fixture(&fake, &io, &object);
+
+  assert(AppleAgxMemoryAllocateAligned(&io, 0x10000ULL, 0x10000ULL,
+                                       &object) ==
+         AppleAgxMemoryResultOk);
+  assert(fake.LastBytes == 0x20000ULL);
+  assert(object.AllocationCpuBase == &fake.Storage[0x1000]);
+  assert(object.CpuAddress == &fake.Storage[0x10000]);
+  assert(object.DeviceAddress == 0x10010000ULL);
+  assert((object.DeviceAddress & 0xffffULL) == 0ULL);
+  assert(object.Length == 0x10000ULL);
+  assert(object.AllocationLength == 0x20000ULL);
+  assert(AppleAgxMemoryRelease(&io, &object) == AppleAgxMemoryResultOk);
+}
+
+static void test_explicit_alignment_rejects_invalid_contracts(void) {
+  FAKE_MEMORY fake;
+  APPLE_AGX_MEMORY_IO io;
+  APPLE_AGX_MEMORY_OBJECT object;
+  init_fixture(&fake, &io, &object);
+
+  assert(AppleAgxMemoryAllocateAligned(&io, 0x10000ULL, 0x2000ULL,
+                                       &object) ==
+         AppleAgxMemoryResultInvalidArgument);
+  assert(AppleAgxMemoryAllocateAligned(&io, 0x10000ULL, 0x6000ULL,
+                                       &object) ==
+         AppleAgxMemoryResultInvalidArgument);
+  assert(AppleAgxMemoryAllocateAligned(&io, 0x10000ULL, 0x18000ULL,
+                                       &object) ==
+         AppleAgxMemoryResultInvalidArgument);
+  assert(fake.AllocateCount == 0u);
+}
+
 static void test_lifecycle_is_fail_closed(void) {
   FAKE_MEMORY fake;
   APPLE_AGX_MEMORY_IO io;
@@ -89,6 +126,19 @@ static void test_lifecycle_is_fail_closed(void) {
   assert(AppleAgxMemoryMarkCompleted(&object, 6ULL) ==
          AppleAgxMemoryResultStaleFence);
   assert(AppleAgxMemoryMarkCompleted(&object, 7ULL) == AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkSubmitted(&object, 7ULL) ==
+         AppleAgxMemoryResultStaleFence);
+  assert(AppleAgxMemoryMarkSubmitted(&object, 8ULL) ==
+         AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkAborted(&object, 7ULL) ==
+         AppleAgxMemoryResultStaleFence);
+  assert(AppleAgxMemoryMarkAborted(&object, 8ULL) ==
+         AppleAgxMemoryResultOk);
+  assert(object.State == AppleAgxMemoryCompleted);
+  assert(AppleAgxMemoryMarkSubmitted(&object, 9ULL) ==
+         AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkCompleted(&object, 9ULL) ==
+         AppleAgxMemoryResultOk);
   assert(AppleAgxMemoryMarkGpuUnmapped(&object) == AppleAgxMemoryResultOk);
   assert(AppleAgxMemoryRelease(&io, &object) == AppleAgxMemoryResultOk);
 }
@@ -139,6 +189,8 @@ static void test_release_failure_preserves_ownership_for_retry(void) {
 
 int main(void) {
   test_aligned_view_and_release();
+  test_explicit_64k_alignment_for_wddm_segment_backing();
+  test_explicit_alignment_rejects_invalid_contracts();
   test_lifecycle_is_fail_closed();
   test_validation_and_allocation_rollback();
   test_release_failure_preserves_ownership_for_retry();

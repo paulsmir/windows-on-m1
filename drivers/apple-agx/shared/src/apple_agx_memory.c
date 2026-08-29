@@ -18,9 +18,15 @@ static unsigned char AppleAgxMemoryIoValid(const APPLE_AGX_MEMORY_IO *Io) {
   return Io != 0 && Io->AllocateContiguous != 0 && Io->FreeContiguous != 0;
 }
 
-APPLE_AGX_MEMORY_RESULT
-AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
-                       APPLE_AGX_MEMORY_OBJECT *Object) {
+static unsigned char AppleAgxMemoryFenceAfter(unsigned long long Candidate,
+                                               unsigned long long Reference) {
+  unsigned long long distance = Candidate - Reference;
+  return distance != 0ULL && distance < (1ULL << 63) ? 1u : 0u;
+}
+
+APPLE_AGX_MEMORY_RESULT AppleAgxMemoryAllocateAligned(
+    const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
+    unsigned long long Alignment, APPLE_AGX_MEMORY_OBJECT *Object) {
   unsigned long long allocation_length;
   unsigned long long alignment_offset;
   void *cpu_base = 0;
@@ -29,15 +35,18 @@ AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
 
   if (Object == 0 || AppleAgxMemoryIoValid(Io) == 0u || Length == 0ULL ||
       (Length & (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL)) != 0ULL ||
-      Length > ~0ULL - APPLE_AGX_MEMORY_PAGE_SIZE) {
+      Alignment < APPLE_AGX_MEMORY_PAGE_SIZE ||
+      (Alignment & (Alignment - 1ULL)) != 0ULL ||
+      (Alignment & (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL)) != 0ULL ||
+      Length > ~0ULL - Alignment) {
     return AppleAgxMemoryResultInvalidArgument;
   }
   if (Object->State != AppleAgxMemoryEmpty) {
     return AppleAgxMemoryResultBusy;
   }
 
-  /* A full extra device page guarantees an aligned contained view. */
-  allocation_length = Length + APPLE_AGX_MEMORY_PAGE_SIZE;
+  /* A full extra alignment unit guarantees an aligned contained view. */
+  allocation_length = Length + Alignment;
   if (Io->AllocateContiguous(Io->Context, allocation_length, &cpu_base,
                              &device_base, &handle) == 0u) {
     AppleAgxMemoryZero(Object);
@@ -51,9 +60,8 @@ AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
     return AppleAgxMemoryResultAllocationFailed;
   }
 
-  alignment_offset = (APPLE_AGX_MEMORY_PAGE_SIZE -
-                      (device_base & (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL))) &
-                     (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL);
+  alignment_offset =
+      (Alignment - (device_base & (Alignment - 1ULL))) & (Alignment - 1ULL);
   if (device_base + alignment_offset >= APPLE_AGX_MEMORY_DEVICE_ADDRESS_LIMIT ||
       Length > APPLE_AGX_MEMORY_DEVICE_ADDRESS_LIMIT -
                    (device_base + alignment_offset)) {
@@ -74,6 +82,13 @@ AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
   Object->Context = 0u;
   Object->State = AppleAgxMemoryCpuOwned;
   return AppleAgxMemoryResultOk;
+}
+
+APPLE_AGX_MEMORY_RESULT
+AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
+                       APPLE_AGX_MEMORY_OBJECT *Object) {
+  return AppleAgxMemoryAllocateAligned(Io, Length, APPLE_AGX_MEMORY_PAGE_SIZE,
+                                       Object);
 }
 
 APPLE_AGX_MEMORY_RESULT
@@ -129,8 +144,13 @@ AppleAgxMemoryMarkSubmitted(APPLE_AGX_MEMORY_OBJECT *Object,
   if (Object == 0 || Fence == 0ULL) {
     return AppleAgxMemoryResultInvalidArgument;
   }
-  if (Object->State != AppleAgxMemoryGpuMapped) {
+  if (Object->State != AppleAgxMemoryGpuMapped &&
+      Object->State != AppleAgxMemoryCompleted) {
     return AppleAgxMemoryResultBusy;
+  }
+  if (Object->State == AppleAgxMemoryCompleted &&
+      AppleAgxMemoryFenceAfter(Fence, Object->SubmittedFence) == 0u) {
+    return AppleAgxMemoryResultStaleFence;
   }
   Object->SubmittedFence = Fence;
   Object->State = AppleAgxMemoryInFlight;
@@ -151,6 +171,14 @@ AppleAgxMemoryMarkCompleted(APPLE_AGX_MEMORY_OBJECT *Object,
   }
   Object->State = AppleAgxMemoryCompleted;
   return AppleAgxMemoryResultOk;
+}
+
+APPLE_AGX_MEMORY_RESULT
+AppleAgxMemoryMarkAborted(APPLE_AGX_MEMORY_OBJECT *Object,
+                          unsigned long long Fence) {
+  /* Completion and abort have the same ownership transition.  Their Windows
+   * notification semantics remain deliberately separate in the scheduler. */
+  return AppleAgxMemoryMarkCompleted(Object, Fence);
 }
 
 APPLE_AGX_MEMORY_RESULT

@@ -320,3 +320,40 @@ void AppleAgxRecordStartDeviceBoundary(PDEVICE_OBJECT DeviceObject,
   AppleAgxWriteDeviceDiagnosticDword(DeviceObject, L"Wom1StartDeviceStatus",
                                      (ULONG)Status);
 }
+
+void AppleAgxRecordQueryAdapterInfoBoundary(
+    PDEVICE_OBJECT DeviceObject, DXGK_QUERYADAPTERINFOTYPE Type,
+    ULONG OutputDataSize, NTSTATUS Status) {
+#ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
+  AppleAgxWriteDeviceDiagnosticDword(DeviceObject,
+                                     L"Wom1QueryAdapterInfoType", (ULONG)Type);
+  AppleAgxWriteDeviceDiagnosticDword(
+      DeviceObject, L"Wom1QueryAdapterInfoOutputDataSize", OutputDataSize);
+  AppleAgxWriteDeviceDiagnosticDword(DeviceObject,
+                                     L"Wom1QueryAdapterInfoStatus",
+                                     (ULONG)Status);
+#else
+  UNREFERENCED_PARAMETER(DeviceObject);
+  UNREFERENCED_PARAMETER(Type);
+  UNREFERENCED_PARAMETER(OutputDataSize);
+  UNREFERENCED_PARAMETER(Status);
+#endif
+}
+
+void AppleAgxRecordFailClosedAdapterBoundary(HANDLE Adapter, ULONG CallbackId,
+                                              NTSTATUS Status) {
+#ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
+  APPLE_AGX_ADAPTER *appleAdapter = (APPLE_AGX_ADAPTER *)Adapter;
+
+  if (appleAdapter == NULL)
+    return;
+  AppleAgxWriteDeviceDiagnosticDword(appleAdapter->PhysicalDeviceObject,
+                                     L"Wom1FailClosedCallbackId", CallbackId);
+  AppleAgxWriteDeviceDiagnosticDword(appleAdapter->PhysicalDeviceObject,
+                                     L"Wom1FailClosedStatus", (ULONG)Status);
+#else
+  UNREFERENCED_PARAMETER(Adapter);
+  UNREFERENCED_PARAMETER(CallbackId);
+  UNREFERENCED_PARAMETER(Status);
+#endif
+}

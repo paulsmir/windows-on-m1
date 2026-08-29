@@ -14,21 +14,25 @@
 // clang-format on
 
 #include "apple_agx_memory.h"
+#include "apple_agx_aperture.h"
+#include "apple_agx_local_segment.h"
+#include "apple_agx_physical_topology.h"
+#include "apple_agx_physical_paging.h"
+#include "apple_agx_software_aperture.h"
+#include "apple_agx_gdi.h"
+#include "apple_agx_dma_shadow.h"
+#include "apple_agx_render_template.h"
 #include "apple_agx_power.h"
+#include "apple_agx_residency.h"
+#include "apple_agx_scheduler.h"
 #include "apple_agx_state.h"
+#include "apple_agx_submission.h"
+#include "apple_agx_backend_runtime.h"
+#include "apple_agx_backend_memory_bridge.h"
 #include "apple_agx_uat_publication.h"
-#if defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                           \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 #include "apple_agx_asc_transport.h"
 #include "apple_agx_rtkit_session.h"
-#endif
-#if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
-    defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 #include "apple_agx_mapping.h"
-#endif
 
 #if defined(APPLE_AGX_G2_POWER_QUALIFICATION) ||                               \
     defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
@@ -41,9 +45,100 @@
 #endif
 
 #define APPLE_AGX_POOL_TAG 'xgAA'
+#define APPLE_AGX_DEVICE_MAGIC 0x44584741u
+#define APPLE_AGX_CONTEXT_MAGIC 0x43584741u
+#define APPLE_AGX_ADMISSION_DMA_BUFFER_SIZE 4096u
+#define APPLE_AGX_ADMISSION_ALLOCATION_LIST_SIZE 64u
+#define APPLE_AGX_ADMISSION_PATCH_LIST_SIZE 64u
+#define APPLE_AGX_GDI_ALLOCATION_LIST_SIZE 256u
+#define APPLE_AGX_GDI_PATCH_LIST_SIZE 256u
+#define APPLE_AGX_GDI_DMA_PRIVATE_SIZE 8192u
+#define APPLE_AGX_GDI_ALLOCATION_MAGIC 0x49444741u
+#define APPLE_AGX_GDI_ALLOCATION_VERSION 1u
+#define APPLE_AGX_GDI_ALLOCATION_HANDLE_MAGIC 0x48444741u
+#define APPLE_AGX_OPEN_ALLOCATION_MAGIC 0x4f584741u
+#define APPLE_AGX_RENDER_CONTEXT_ID 3u
+#define APPLE_AGX_GDI_POOL_SIZE (64u * 1024u * 1024u)
+#define APPLE_AGX_GDI_VISIBLE_POOL_SIZE (56u * 1024u * 1024u)
+#define APPLE_AGX_RENDER_TEMPLATE_POOL_OFFSET APPLE_AGX_GDI_VISIBLE_POOL_SIZE
+#define APPLE_AGX_RENDER_UAT_PAGE_CAPACITY 64u
+/* One permanent GDI mapping plus 256 MiB of 16-KiB aperture leaves. */
+#define APPLE_AGX_RENDER_UAT_MAPPING_CAPACITY 16385u
+
+typedef struct _APPLE_AGX_GDI_ALLOCATION_PRIVATE {
+  ULONG Magic;
+  ULONG Version;
+  D3DKMDT_GDISURFACETYPE Type;
+  D3DDDIFORMAT Format;
+  ULONG Width;
+  ULONG Height;
+  ULONG Pitch;
+  ULONG BytesPerPixel;
+  ULONGLONG Size;
+  BOOLEAN CpuVisible;
+  UCHAR Reserved[7];
+} APPLE_AGX_GDI_ALLOCATION_PRIVATE;
+
+typedef struct _APPLE_AGX_GDI_ALLOCATION {
+  ULONG Magic;
+  APPLE_AGX_GDI_ALLOCATION_PRIVATE Description;
+} APPLE_AGX_GDI_ALLOCATION;
+
+typedef struct _APPLE_AGX_OPEN_ALLOCATION {
+  ULONG Magic;
+  struct _APPLE_AGX_DEVICE *Device;
+  D3DKMT_HANDLE RuntimeAllocation;
+  APPLE_AGX_GDI_ALLOCATION_PRIVATE Description;
+  BOOLEAN ReadOnly;
+  UCHAR Reserved[3];
+} APPLE_AGX_OPEN_ALLOCATION;
+
+#define APPLE_AGX_GDI_SEGMENT_COUNT 2u
+#define APPLE_AGX_GDI_APERTURE_SEGMENT_ID 1u
+#define APPLE_AGX_GDI_LOCAL_SEGMENT_ID 2u
+#define APPLE_AGX_GDI_APERTURE_VA_BASE 0x1600000000ULL
+#define APPLE_AGX_GDI_APERTURE_SIZE 0x10000000ULL
+#define APPLE_AGX_WDDM_PAGE_SIZE_64K 0x10000ULL
+#define APPLE_AGX_SOFTWARE_APERTURE_PAGE_COUNT                               \
+  (APPLE_AGX_GDI_APERTURE_SIZE / PAGE_SIZE)
+#define APPLE_AGX_PAGING_DMA_MAGIC 0x50475841u /* "AXGP" */
+#define APPLE_AGX_PAGING_DMA_VERSION 1u
+
+typedef struct _APPLE_AGX_PAGING_DMA_MARKER {
+  ULONG Magic;
+  ULONG Version;
+  ULONG RecordBytes;
+  ULONG Reserved;
+} APPLE_AGX_PAGING_DMA_MARKER;
+
+typedef struct _APPLE_AGX_PAGING_PRIVATE_RECORD {
+  APPLE_AGX_PAGING_DMA_MARKER Header;
+  APPLE_AGX_PHYSICAL_PAGING_PLAN Plan;
+  PMDL SystemMdl;
+} APPLE_AGX_PAGING_PRIVATE_RECORD;
+
+typedef struct _APPLE_AGX_VIDMM_MEMORY_STATE {
+  BOOLEAN ApertureReady;
+  BOOLEAN PagingReady;
+  BOOLEAN UatReady;
+  PHYSICAL_ADDRESS ApertureGpuBase;
+  SIZE_T ApertureSize;
+  SIZE_T ApertureCommitLimit;
+} APPLE_AGX_VIDMM_MEMORY_STATE;
+
+typedef struct _APPLE_AGX_DEVICE APPLE_AGX_DEVICE;
+
+typedef struct _APPLE_AGX_CONTEXT {
+  ULONG Magic;
+  APPLE_AGX_DEVICE *Device;
+  HANDLE RuntimeContext;
+  APPLE_AGX_SCHEDULER_CONTEXT SchedulerContext;
+} APPLE_AGX_CONTEXT;
 
 typedef struct _APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR {
   PDXGKRNL_INTERFACE Interface;
+  FAST_MUTEX TranslationMutex;
+  PVOID TranslationAllocation;
 } APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR;
 
 typedef struct _APPLE_AGX_WINDOWS_UAT_PUBLICATION {
@@ -51,17 +146,11 @@ typedef struct _APPLE_AGX_WINDOWS_UAT_PUBLICATION {
   NTSTATUS LastStatus;
 } APPLE_AGX_WINDOWS_UAT_PUBLICATION;
 
-#if defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                           \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 typedef struct _APPLE_AGX_WINDOWS_ASC_TRANSPORT {
   volatile UCHAR *Base;
   ULONG Length;
 } APPLE_AGX_WINDOWS_ASC_TRANSPORT;
-#endif
 
-#if defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 typedef struct _APPLE_AGX_POWER_SESSION {
   volatile UCHAR *Base;
   BOOLEAN Powered;
@@ -71,7 +160,6 @@ typedef enum _APPLE_AGX_POWER_RECEIPT {
   AppleAgxPowerReceiptAcquired = 1,
   AppleAgxPowerReceiptReleased,
 } APPLE_AGX_POWER_RECEIPT;
-#endif
 
 #ifdef APPLE_AGX_G2_RTKIT_QUALIFICATION
 #define APPLE_AGX_RTKIT_BOOT_FLAG_BEGUN (1u << 0)
@@ -106,16 +194,52 @@ typedef struct _APPLE_AGX_RTKIT_QUALIFICATION_RESULT {
 typedef struct _APPLE_AGX_ADAPTER {
   PDEVICE_OBJECT PhysicalDeviceObject;
   APPLE_AGX_STATE State;
-#if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
-    defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
-  APPLE_AGX_MAPPING_STATE MappingState;
+  APPLE_AGX_SCHEDULER Scheduler;
+  APPLE_AGX_SUBMISSION_QUEUE SubmissionQueue;
+  APPLE_AGX_BACKEND_RUNTIME BackendRuntime;
+  APPLE_AGX_BACKEND_MEMORY_BRIDGE BackendMemory;
+  APPLE_AGX_SUBMISSION_ENTRY *SubmissionEntries;
+  ULONG SubmissionEntryCount;
+  PIO_WORKITEM SubmissionWorkItem;
+  KEVENT SubmissionWorkerIdle;
+  LONG SubmissionWorkerScheduled;
+  BOOLEAN SubmissionWorkerStopping;
+  LONG ResetRequested;
+  KSPIN_LOCK SchedulerLock;
   DXGKRNL_INTERFACE DxgkInterface;
   BOOLEAN DxgkInterfaceValid;
-#endif
+  APPLE_AGX_VIDMM_MEMORY_STATE VidMmMemory;
+  APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR GdiMemoryAllocator;
+  APPLE_AGX_MEMORY_IO GdiMemoryIo;
+  APPLE_AGX_GDI_MEMORY_POOL GdiMemoryPool;
+  APPLE_AGX_RENDER_TEMPLATE_ROOTS RenderTemplateRoots;
+  BOOLEAN RenderTemplateReady;
+  APPLE_AGX_SOFTWARE_APERTURE SoftwareAperture;
+  APPLE_AGX_SOFTWARE_APERTURE_ENTRY *SoftwareApertureEntries;
+  FAST_MUTEX PagingMutex;
+  BOOLEAN PagingMutexInitialized;
+  APPLE_AGX_RESIDENCY_CONTEXT RenderResidency;
+  APPLE_AGX_MEMORY_OBJECT *RenderUatMemoryObjects;
+  APPLE_AGX_UAT_PAGE *RenderUatPages;
+  APPLE_AGX_UAT_MAPPING *RenderUatMappings;
+  /*
+   * False until QuerySegment, aperture paging and Apple UAT publication form
+   * one tested memory-residency contract.  Allocation metadata may be built
+   * before then, but must not be admitted to VidMm.
+   */
+  BOOLEAN GdiMemoryReady;
+  APPLE_AGX_MAPPING_STATE MappingState;
 
 } APPLE_AGX_ADAPTER;
+
+struct _APPLE_AGX_DEVICE {
+  ULONG Magic;
+  APPLE_AGX_ADAPTER *Adapter;
+  HANDLE RuntimeDevice;
+  DXGK_CREATEDEVICEFLAGS Flags;
+  ULONG ContextCount;
+  LONG AllocationCount;
+};
 
 typedef enum _APPLE_AGX_ADD_STAGE {
   AppleAgxAddEntered = 1,
@@ -131,6 +255,7 @@ typedef enum _APPLE_AGX_START_STAGE {
   AppleAgxStartBrokerTransaction,
   AppleAgxStartPowerAcquired,
   AppleAgxStartPowerReleased,
+  AppleAgxStartAdmitted,
   AppleAgxStartFailClosed,
 } APPLE_AGX_START_STAGE;
 
@@ -157,6 +282,41 @@ DXGKDDI_SET_POWER_STATE AppleAgxDdiSetPowerState;
 DXGKDDI_RESET_DEVICE AppleAgxDdiResetDevice;
 DXGKDDI_UNLOAD AppleAgxDdiUnload;
 DXGKDDI_QUERYADAPTERINFO AppleAgxDdiQueryAdapterInfo;
+NTSTATUS AppleAgxDdiQuerySegment4(
+    _In_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const DXGKARG_QUERYADAPTERINFO *QueryAdapterInfo);
+NTSTATUS AppleAgxWindowsGdiMemoryPoolCreate(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter, _In_ SIZE_T Bytes);
+NTSTATUS AppleAgxWindowsGdiMemoryPoolDestroy(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
+NTSTATUS AppleAgxSubmitPagingCommand(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const DXGKARG_SUBMITCOMMAND *SubmitCommand);
+BOOLEAN AppleAgxCompleteSubmission(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter, _In_ UINT SubmissionFenceId,
+    _In_ UINT NodeOrdinal, _In_ UINT EngineOrdinal);
+void AppleAgxBackendCompleteWindows(
+    _In_ void *Context, _In_ APPLE_AGX_U32 SubmissionFence,
+    _In_ APPLE_AGX_U32 NodeOrdinal, _In_ APPLE_AGX_U32 EngineOrdinal,
+    _In_ APPLE_AGX_BACKEND_COMPLETION_STATUS Status);
+NTSTATUS AppleAgxSubmissionResourcesInitialize(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ ULONG RequiredDmaQueueEntry);
+VOID AppleAgxSubmissionResourcesDestroy(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AppleAgxSubmissionAdmissionStop(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
+NTSTATUS AppleAgxQueueSubmission(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const APPLE_AGX_SUBMISSION *Submission,
+    _In_opt_ const VOID *PrivateData, _In_ ULONG PrivateDataBytes,
+    _In_ ULONG PrivateDataStart, _In_ ULONG PrivateDataEnd);
+NTSTATUS AppleAgxExecutePagingSubmission(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const APPLE_AGX_SUBMISSION_ENTRY *Entry);
+BOOLEAN AppleAgxGdiAllocationDescriptionValid(
+    _In_ const APPLE_AGX_GDI_ALLOCATION_PRIVATE *Description);
 
 /*
  * A full WDDM miniport must publish the render-only callback contract before
@@ -214,21 +374,41 @@ AppleAgxGetPowerBrokerAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
 NTSTATUS
 AppleAgxGetGpuRegionAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
                             _Out_ PPHYSICAL_ADDRESS GpuRegionAddress);
+NTSTATUS
+AppleAgxGetHandoffRegionAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
+                                _Out_ PPHYSICAL_ADDRESS HandoffRegionAddress);
 NTSTATUS AppleAgxQualifyPowerBroker(_In_ PDXGKRNL_INTERFACE DxgkInterface,
                                     _In_ PHYSICAL_ADDRESS PowerBrokerAddress);
 NTSTATUS AppleAgxWindowsMemoryInitialize(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _Out_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
     _Out_ APPLE_AGX_MEMORY_IO *Io);
+NTSTATUS AppleAgxWindowsBindTranslationScratch(
+    _Inout_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
+    _In_ PVOID AllocationHandle);
+VOID AppleAgxWindowsUnbindTranslationScratch(
+    _Inout_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
+    _In_ PVOID AllocationHandle);
+NTSTATUS AppleAgxWindowsTranslateAdlPages(
+    _Inout_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
+    _In_ const DXGK_ADL *Adl, _In_ SIZE_T AdlOffset,
+    _In_ SIZE_T PageCount,
+    _Out_writes_(PageCount) ULONGLONG *PhysicalPages);
+NTSTATUS AppleAgxWindowsTranslateMdlPages(
+    _Inout_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
+    _In_ PMDL Mdl, _In_ SIZE_T MdlOffset, _In_ SIZE_T PageCount,
+    _Out_writes_(PageCount) ULONGLONG *PhysicalPages);
+NTSTATUS AppleAgxWindowsPagingInitialize(_Inout_ APPLE_AGX_ADAPTER *Adapter);
+NTSTATUS AppleAgxWindowsPagingDestroy(_Inout_ APPLE_AGX_ADAPTER *Adapter);
 NTSTATUS AppleAgxWindowsUatPublicationInitialize(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _Out_ APPLE_AGX_WINDOWS_UAT_PUBLICATION *Publication,
     _Out_ APPLE_AGX_UAT_PUBLICATION_IO *Io);
-#ifdef APPLE_AGX_G2_UAT_SNAPSHOT_QUALIFICATION
 NTSTATUS AppleAgxReadConfigSnapshot(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _In_ PHYSICAL_ADDRESS PowerBrokerAddress,
     _Out_ APPLE_AGX_CONFIG_SNAPSHOT *Snapshot);
+#ifdef APPLE_AGX_G2_UAT_SNAPSHOT_QUALIFICATION
 NTSTATUS AppleAgxWindowsInspectUatRoots(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _In_ PHYSICAL_ADDRESS GpuRegionAddress,
@@ -247,17 +427,12 @@ void AppleAgxRecordRtkitQualification(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ const APPLE_AGX_RTKIT_QUALIFICATION_RESULT *Result);
 #endif
-#if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
-    defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                     \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 NTSTATUS
 AppleAgxQualifyMmioMapping(_In_ PDXGKRNL_INTERFACE DxgkInterface,
                            _Out_ APPLE_AGX_MAPPING_STATE *MappingState);
 NTSTATUS
 AppleAgxReleaseMmioMapping(_In_ PDXGKRNL_INTERFACE DxgkInterface,
                            _Inout_ APPLE_AGX_MAPPING_STATE *MappingState);
-#endif
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                               \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION)
 void AppleAgxRecordMmioQualification(
@@ -275,12 +450,16 @@ void AppleAgxRecordAddDeviceBoundary(_In_ PDEVICE_OBJECT DeviceObject,
 void AppleAgxRecordStartDeviceBoundary(_In_ PDEVICE_OBJECT DeviceObject,
                                        _In_ APPLE_AGX_START_STAGE Stage,
                                        _In_ NTSTATUS Status);
+void AppleAgxRecordQueryAdapterInfoBoundary(
+    _In_ PDEVICE_OBJECT DeviceObject, _In_ DXGK_QUERYADAPTERINFOTYPE Type,
+    _In_ ULONG OutputDataSize, _In_ NTSTATUS Status);
+void AppleAgxRecordFailClosedAdapterBoundary(_In_ HANDLE Adapter,
+                                              _In_ ULONG CallbackId,
+                                              _In_ NTSTATUS Status);
 void AppleAgxRecordTranslatedResources(_In_ PDEVICE_OBJECT DeviceObject,
                                        _In_opt_ PCM_RESOURCE_LIST
                                            TranslatedResources);
 
-#if defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                           \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION)
 NTSTATUS AppleAgxFirmwareTransportInitialize(
     _In_reads_bytes_(AscLength) volatile UCHAR *AscBase, _In_ ULONG AscLength,
     _Out_ APPLE_AGX_WINDOWS_ASC_TRANSPORT *Transport,
@@ -290,10 +469,7 @@ AppleAgxQualifyAscCpuStatus(_In_reads_bytes_(AscLength) volatile UCHAR *AscBase,
                             _In_ ULONG AscLength, _Out_ PULONG CpuStatus);
 void AppleAgxRecordAscCpuStatus(_In_ PDEVICE_OBJECT DeviceObject,
                                 _In_ NTSTATUS Status, _In_ ULONG CpuStatus);
-#endif
 
-#if defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 NTSTATUS AppleAgxPowerSessionBegin(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _In_ PHYSICAL_ADDRESS PowerBrokerAddress,
@@ -303,6 +479,5 @@ NTSTATUS AppleAgxPowerSessionEnd(_In_ PDXGKRNL_INTERFACE DxgkInterface,
 void AppleAgxRecordPowerSession(_In_ PDEVICE_OBJECT DeviceObject,
                                 _In_ APPLE_AGX_POWER_RECEIPT Receipt,
                                 _In_ NTSTATUS Status);
-#endif
 
 #endif /* APPLE_AGX_DRIVER_H */
