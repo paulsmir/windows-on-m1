@@ -96,6 +96,7 @@
     <ClCompile Include="..\shared\src\apple_agx_backend_runtime.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_backend_memory_bridge.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_exp208_adapter.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_render_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_g13_codec.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_dma_shadow.c" />
     <ClCompile Include="..\shared\src\apple_agx_render_template.generated.c" />
@@ -141,6 +142,7 @@
     <ClInclude Include="..\shared\include\apple_agx_backend_runtime.h" />
     <ClInclude Include="..\shared\include\apple_agx_backend_memory_bridge.h" />
     <ClInclude Include="..\shared\include\apple_agx_exp208_adapter.h" />
+    <ClInclude Include="..\shared\include\apple_agx_render_provider.h" />
     <ClInclude Include="..\shared\include\apple_agx_g13_codec.h" />
     <ClInclude Include="..\shared\include\apple_agx_dma_shadow.h" />
     <ClInclude Include="..\shared\include\apple_agx_render_template.h" />

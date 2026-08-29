@@ -1049,6 +1049,12 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertNotIn("AppleAgxInitdataMemoryBuild", adapter)
         self.assertNotIn("AppleAgxFirmwareStatusEncodeG13V13_5", adapter)
 
+    def test_render_platform_provider_slice_is_wdk_compiled(self):
+        project = self.read("AppleAgx.vcxproj")
+
+        self.assertIn(r"..\shared\src\apple_agx_render_provider.c", project)
+        self.assertIn(r"..\shared\include\apple_agx_render_provider.h", project)
+
     def test_wddm3_memory_adapter_uses_adl_device_addresses(self):
         memory_path = WINDOWS / "src" / "memory_windows.c"
         self.assertTrue(memory_path.exists())

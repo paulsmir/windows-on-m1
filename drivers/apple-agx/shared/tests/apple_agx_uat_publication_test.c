@@ -71,7 +71,10 @@ static void test_publish_and_restore_exact_context_pair(void) {
   APPLE_AGX_UAT_PUBLICATION_IO io;
   APPLE_AGX_UAT_PUBLICATION_STATE state;
   APPLE_AGX_CONFIG_SNAPSHOT config = snapshot();
-  APPLE_AGX_UAT_TTBR_PAIR pair = {0x10004001ULL, 0x10008001ULL};
+  APPLE_AGX_UAT_TTBR_PAIR pair = {
+      (3ULL << 48) | 0x10004001ULL,
+      (3ULL << 48) | 0x10008001ULL,
+  };
 
   memset(&fake, 0, sizeof(fake));
   memset(&state, 0, sizeof(state));
@@ -95,6 +98,11 @@ static void test_publish_and_restore_exact_context_pair(void) {
   assert(read_u64(fake.Region + 3u * 16u + 8u) == 0xbbbbbbbbbbbbbbbbULL);
   assert(fake.BarrierCount == 4u && fake.UnmapCount == 1u);
   assert(state.Active == 0u);
+
+  memset(&state, 0, sizeof(state));
+  pair.Ttbr0 = (2ULL << 48) | 0x10004001ULL;
+  assert(AppleAgxUatPublishJ313Context(&config, 3u, &pair, &io, &state) ==
+         AppleAgxUatPublicationResultInvalidArgument);
 }
 
 static void test_fail_closed_and_retryable_unmap(void) {

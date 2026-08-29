@@ -19,12 +19,19 @@ static void AppleAgxUatPublicationWriteU64(
 static unsigned char AppleAgxUatPublicationPairValid(
     const APPLE_AGX_UAT_TTBR_PAIR *pair) {
   const unsigned long long address_limit = 1ULL << 40u;
+  const unsigned long long address_mask = address_limit - 1ULL;
+  const unsigned long long asid_mask = 0xffff000000000000ULL;
+  unsigned long long asid;
   if (pair == 0)
     return 0u;
+  asid = pair->Ttbr0 & asid_mask;
   if ((pair->Ttbr0 & 0x3fffULL) != 1ULL ||
-      (pair->Ttbr1 & 0x3fffULL) != 1ULL)
-    return 0u;
-  if (pair->Ttbr0 >= address_limit || pair->Ttbr1 >= address_limit)
+      (pair->Ttbr1 & 0x3fffULL) != 1ULL ||
+      (pair->Ttbr1 & asid_mask) != asid ||
+      asid >
+          ((unsigned long long)(J313_AGX_G2_UAT_CONTEXT_COUNT - 1u) << 48) ||
+      (pair->Ttbr0 & ~(asid_mask | address_mask)) != 0ULL ||
+      (pair->Ttbr1 & ~(asid_mask | address_mask)) != 0ULL)
     return 0u;
   return 1u;
 }
@@ -89,7 +96,8 @@ APPLE_AGX_UAT_PUBLICATION_RESULT AppleAgxUatPublishJ313Context(
       State->MappedBase != 0 ||
       Snapshot->GpuRegionBase != J313_AGX_G2_GPU_BASE ||
       Context >= J313_AGX_G2_UAT_CONTEXT_COUNT ||
-      AppleAgxUatPublicationPairValid(Pair) == 0u)
+      AppleAgxUatPublicationPairValid(Pair) == 0u ||
+      (Pair->Ttbr0 >> 48) != Context || (Pair->Ttbr1 >> 48) != Context)
     return AppleAgxUatPublicationResultInvalidArgument;
   if (Io->Map(Io->Context, Snapshot->GpuRegionBase,
               (unsigned int)J313_AGX_G2_GPU_SIZE, &mapped) == 0u ||
