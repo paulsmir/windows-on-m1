@@ -84,6 +84,7 @@
     <ClCompile Include="src\memory_windows.c" />
     <ClCompile Include="src\uat_publication_windows.c" />
     <ClCompile Include="..\shared\src\apple_agx_state.c" />
+    <ClCompile Include="..\shared\src\apple_agx_backend.c" />
     <ClCompile Include="..\shared\src\apple_agx_power.c" />
     <ClCompile Include="..\shared\src\apple_agx_rtkit.c" />
     <ClCompile Include="..\shared\src\apple_agx_rtkit_boot.c" />
@@ -109,6 +110,7 @@
   <ItemGroup>
     <ClInclude Include="include\apple_agx_driver.h" />
     <ClInclude Include="..\shared\include\apple_agx_state.h" />
+    <ClInclude Include="..\shared\include\apple_agx_backend.h" />
     <ClInclude Include="..\shared\include\apple_agx_power.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit_boot.h" />
