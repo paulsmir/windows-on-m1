@@ -28,8 +28,9 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>include;..\shared\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>include;..\shared\include;..\..\..\m1n1_windows\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>DXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM3_0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <DisableSpecificWarnings>4127;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
     <Link>
@@ -74,50 +75,124 @@
   <ItemGroup>
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\fail_closed.c" />
+    <ClCompile Include="src\device_context_windows.c" />
+    <ClCompile Include="src\scheduler_windows.c" />
+    <ClCompile Include="src\gdi_windows.c" />
+    <ClCompile Include="src\backend_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\platform_provider_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\platform_owner_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\platform_transport_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\segment_windows.c" />
     <ClCompile Include="src\adapter.c" />
     <ClCompile Include="src\resources.c" />
-    <ClCompile Include="src\power.c" />
-    <ClCompile Include="src\mmio.c" />
+    <ClCompile Include="src\power.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\mmio.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="src\diagnostics.c" />
     <ClCompile Include="src\driver_diagnostics.c" />
-    <ClCompile Include="src\firmware_transport.c" />
+    <ClCompile Include="src\firmware_transport.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="src\memory_windows.c" />
-    <ClCompile Include="src\uat_publication_windows.c" />
+    <ClCompile Include="src\paging_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\uat_publication_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_state.c" />
-    <ClCompile Include="..\shared\src\apple_agx_power.c" />
-    <ClCompile Include="..\shared\src\apple_agx_rtkit.c" />
-    <ClCompile Include="..\shared\src\apple_agx_rtkit_boot.c" />
-    <ClCompile Include="..\shared\src\apple_agx_rtkit_session.c" />
-    <ClCompile Include="..\shared\src\apple_agx_firmware.c" />
-    <ClCompile Include="..\shared\src\apple_agx_mapping.c" />
-    <ClCompile Include="..\shared\src\apple_agx_asc_transport.c" />
+    <ClCompile Include="..\shared\src\apple_agx_scheduler.c" />
+    <ClCompile Include="..\shared\src\apple_agx_submission.c" />
+    <ClCompile Include="..\shared\src\apple_agx_backend_runtime.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_backend_memory_bridge.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_exp208_adapter.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_exp208_dynamic.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_render_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_render_shared_memory.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_g13_codec.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_g13_queue_runtime.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_g13_queue_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_platform_composer.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_platform_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_platform_transport_validation.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_event_allocator.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_submission_coordinator.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_dma_shadow.c" />
+    <ClCompile Include="..\shared\src\apple_agx_render_template.generated.c" />
+    <ClCompile Include="..\shared\src\apple_agx_work_queue.c" />
+    <ClCompile Include="..\shared\src\apple_agx_render_job.c" />
+    <ClCompile Include="..\shared\src\apple_agx_relocation.c" />
+    <ClCompile Include="..\shared\src\apple_agx_local_segment.c" />
+    <ClCompile Include="..\shared\src\apple_agx_software_aperture.c" />
+    <ClCompile Include="..\shared\src\apple_agx_physical_topology.c" />
+    <ClCompile Include="..\shared\src\apple_agx_physical_paging.c" />
+    <ClCompile Include="..\shared\src\apple_agx_gdi.c" />
+    <ClCompile Include="..\shared\src\apple_agx_aperture.c" />
+    <ClCompile Include="..\shared\src\apple_agx_residency.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_power.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_rtkit.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_device_control.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_rtkit_boot.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_rtkit_session.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_firmware.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_firmware_provider.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_mapping.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_asc_transport.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_memory.c" />
-    <ClCompile Include="..\shared\src\apple_agx_uat.c" />
-    <ClCompile Include="..\shared\src\apple_agx_uat_table.c" />
-    <ClCompile Include="..\shared\src\apple_agx_uat_memory.c" />
-    <ClCompile Include="..\shared\src\apple_agx_initdata.c" />
-    <ClCompile Include="..\shared\src\apple_agx_initdata_memory.c" />
-    <ClCompile Include="..\shared\src\apple_agx_firmware_status.c" />
-    <ClCompile Include="..\shared\src\apple_agx_channel_info.c" />
-    <ClCompile Include="..\shared\src\apple_agx_channel_memory.c" />
-    <ClCompile Include="..\shared\src\apple_agx_regionb.c" />
-    <ClCompile Include="..\shared\src\apple_agx_regionb_memory.c" />
-    <ClCompile Include="..\shared\src\apple_agx_config_snapshot.c" />
-    <ClCompile Include="..\shared\src\apple_agx_regionc.c" />
-    <ClCompile Include="..\shared\src\apple_agx_uat_publication.c" />
+    <ClCompile Include="..\shared\src\apple_agx_uat.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_gpuvm_codec.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_uat_table.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_uat_memory.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_initdata.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_initdata_memory.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_firmware_status.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_channel_info.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_channel_memory.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_regionb.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_regionb_memory.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_config_snapshot.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_regionc.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_uat_publication.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="..\shared\src\apple_agx_gfx_handoff.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\apple_agx_driver.h" />
+    <ClInclude Include="..\..\..\m1n1_windows\src\hv_guest_ipa_pa.h" />
     <ClInclude Include="..\shared\include\apple_agx_state.h" />
+    <ClInclude Include="..\shared\include\apple_agx_scheduler.h" />
+    <ClInclude Include="..\shared\include\apple_agx_submission.h" />
+    <ClInclude Include="..\shared\include\apple_agx_backend_runtime.h" />
+    <ClInclude Include="..\shared\include\apple_agx_backend_memory_bridge.h" />
+    <ClInclude Include="..\shared\include\apple_agx_exp208_adapter.h" />
+    <ClInclude Include="..\shared\include\apple_agx_exp208_relocation.h" />
+    <ClInclude Include="..\shared\include\apple_agx_exp208_dynamic.h" />
+    <ClInclude Include="..\shared\include\apple_agx_render_provider.h" />
+    <ClInclude Include="..\shared\include\apple_agx_render_shared_memory.h" />
+    <ClInclude Include="..\shared\include\apple_agx_g13_codec.h" />
+    <ClInclude Include="..\shared\include\apple_agx_g13_queue_runtime.h" />
+    <ClInclude Include="..\shared\include\apple_agx_g13_queue_provider.h" />
+    <ClInclude Include="..\shared\include\apple_agx_platform_composer.h" />
+    <ClInclude Include="..\shared\include\apple_agx_platform_provider.h" />
+    <ClInclude Include="..\shared\include\apple_agx_platform_transport_validation.h" />
+    <ClInclude Include="..\shared\include\apple_agx_event_allocator.h" />
+    <ClInclude Include="..\shared\include\apple_agx_submission_coordinator.h" />
+    <ClInclude Include="..\shared\include\apple_agx_dma_shadow.h" />
+    <ClInclude Include="..\shared\include\apple_agx_render_template.h" />
+    <ClInclude Include="..\shared\include\apple_agx_work_queue.h" />
+    <ClInclude Include="..\shared\include\apple_agx_render_job.h" />
+    <ClInclude Include="..\shared\include\apple_agx_relocation.h" />
+    <ClInclude Include="..\shared\include\apple_agx_local_segment.h" />
+    <ClInclude Include="..\shared\include\apple_agx_software_aperture.h" />
+    <ClInclude Include="..\shared\include\apple_agx_physical_topology.h" />
+    <ClInclude Include="..\shared\include\apple_agx_physical_paging.h" />
+    <ClInclude Include="..\shared\include\apple_agx_gdi.h" />
+    <ClInclude Include="..\shared\include\apple_agx_aperture.h" />
+    <ClInclude Include="..\shared\include\apple_agx_residency.h" />
     <ClInclude Include="..\shared\include\apple_agx_power.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit.h" />
+    <ClInclude Include="..\shared\include\apple_agx_device_control.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit_boot.h" />
     <ClInclude Include="..\shared\include\apple_agx_rtkit_session.h" />
     <ClInclude Include="..\shared\include\apple_agx_firmware.h" />
+    <ClInclude Include="..\shared\include\apple_agx_firmware_provider.h" />
     <ClInclude Include="..\shared\include\apple_agx_mapping.h" />
     <ClInclude Include="..\shared\include\apple_agx_asc_transport.h" />
     <ClInclude Include="..\shared\include\apple_agx_memory.h" />
     <ClInclude Include="..\shared\include\apple_agx_uat.h" />
+    <ClInclude Include="..\shared\include\apple_agx_gpuvm_codec.h" />
     <ClInclude Include="..\shared\include\apple_agx_uat_table.h" />
     <ClInclude Include="..\shared\include\apple_agx_uat_memory.h" />
     <ClInclude Include="..\shared\include\apple_agx_initdata.h" />
@@ -130,6 +205,7 @@
     <ClInclude Include="..\shared\include\apple_agx_config_snapshot.h" />
     <ClInclude Include="..\shared\include\apple_agx_regionc.h" />
     <ClInclude Include="..\shared\include\apple_agx_uat_publication.h" />
+    <ClInclude Include="..\shared\include\apple_agx_gfx_handoff.h" />
     <ClInclude Include="..\shared\include\j313_agx_g2.generated.h" />
   </ItemGroup>
   <ItemGroup>
