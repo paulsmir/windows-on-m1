@@ -214,6 +214,9 @@ AppleAgxGetPowerBrokerAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
 NTSTATUS
 AppleAgxGetGpuRegionAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
                             _Out_ PPHYSICAL_ADDRESS GpuRegionAddress);
+NTSTATUS
+AppleAgxGetHandoffRegionAddress(_In_ PCM_RESOURCE_LIST TranslatedResources,
+                                _Out_ PPHYSICAL_ADDRESS HandoffRegionAddress);
 NTSTATUS AppleAgxQualifyPowerBroker(_In_ PDXGKRNL_INTERFACE DxgkInterface,
                                     _In_ PHYSICAL_ADDRESS PowerBrokerAddress);
 NTSTATUS AppleAgxWindowsMemoryInitialize(

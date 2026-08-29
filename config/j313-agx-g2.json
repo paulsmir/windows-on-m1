@@ -35,7 +35,8 @@
   ],
   "acpi_mmio_regions": [
     "sgx_mmio",
-    "gpu"
+    "gpu",
+    "handoff"
   ],
   "mmio_subregions": [
     "asc_mmio"

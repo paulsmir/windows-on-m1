@@ -45,7 +45,7 @@ FIRMWARE_LIFECYCLE_KEYS = {
     "initdata_timeout_ms", "heartbeat_timeout_ms", "stop_timeout_ms",
 }
 ROUTE_KEYS = {"physical", "guest"}
-EXACT_ACPI_MMIO = ("sgx_mmio", "gpu")
+EXACT_ACPI_MMIO = ("sgx_mmio", "gpu", "handoff")
 EXACT_MMIO_SUBREGIONS = ("asc_mmio",)
 EXACT_FIRMWARE_REGIONS = ("gpu", "shared", "handoff", "rtkit_private")
 EXACT_GUEST_INTERRUPTS = tuple(range(880, 889))
@@ -273,7 +273,7 @@ def load_g2_contract(g2_path=G2_CONTRACT, g1_path=G1_CONTRACT):
     if (not isinstance(mmio_names, list)
             or tuple(mmio_names) != EXACT_ACPI_MMIO):
         raise G2ContractError(
-            "ACPI MMIO regions must be exactly sgx_mmio then gpu"
+            "ACPI MMIO regions must be exactly sgx_mmio, gpu, then handoff"
         )
     acpi_mmio = tuple(
         (name, g1.regions[name].base, g1.regions[name].size)
@@ -512,9 +512,18 @@ def render_windows_header(contract):
          f"0x{REGIONB_BUFFER_MGR_GPU_VA:x}ULL"),
         "",
     ]
+    generated_regions = {}
     for name, base, size in (contract.acpi_mmio + contract.mmio_subregions +
                              contract.synthetic_mmio +
                              contract.firmware_regions):
+        previous = generated_regions.get(name)
+        if previous is not None:
+            if previous != (base, size):
+                raise G2ContractError(
+                    f"region {name} has conflicting generated geometry"
+                )
+            continue
+        generated_regions[name] = (base, size)
         macro = name.upper()
         lines.extend([
             f"#define J313_AGX_G2_{macro}_BASE 0x{base:x}ULL",
@@ -575,8 +584,10 @@ def _interrupt_resource(guest):
 
 
 def render_asl_include(contract):
-    if len(contract.acpi_mmio) != 2:
-        raise G2ContractError("ASL requires the SGX aperture and gpu-region")
+    if len(contract.acpi_mmio) != 3:
+        raise G2ContractError(
+            "ASL requires the SGX aperture, gpu-region, and handoff page"
+        )
     if len(contract.synthetic_mmio) != 1:
         raise G2ContractError("ASL requires exactly one synthetic power broker page")
     _, broker_base, broker_size = contract.synthetic_mmio[0]
@@ -616,11 +627,14 @@ Device (AGX0)
 
 
 def render_m1n1_header(contract):
-    if len(contract.acpi_mmio) != 2:
-        raise G2ContractError("m1n1 policy requires the SGX aperture and gpu-region")
+    if len(contract.acpi_mmio) != 3:
+        raise G2ContractError(
+            "m1n1 policy requires the SGX aperture, gpu-region, and handoff page"
+        )
     mmio = {name: (base, size) for name, base, size in contract.acpi_mmio}
     base, size = mmio["sgx_mmio"]
     gpu_base, gpu_size = mmio["gpu"]
+    handoff_base, handoff_size = mmio["handoff"]
     if len(contract.synthetic_mmio) != 1:
         raise G2ContractError("m1n1 policy requires one synthetic power broker page")
     _, broker_base, broker_size = contract.synthetic_mmio[0]
@@ -642,6 +656,8 @@ def render_m1n1_header(contract):
         f"#define HV_AGX_G2_SGX_MMIO_SIZE 0x{size:x}ULL",
         f"#define HV_AGX_G2_GPU_BASE 0x{gpu_base:x}ULL",
         f"#define HV_AGX_G2_GPU_SIZE 0x{gpu_size:x}ULL",
+        f"#define HV_AGX_G2_HANDOFF_BASE 0x{handoff_base:x}ULL",
+        f"#define HV_AGX_G2_HANDOFF_SIZE 0x{handoff_size:x}ULL",
         f"#define HV_AGX_G2_POWER_BROKER_BASE 0x{broker_base:x}ULL",
         f"#define HV_AGX_G2_POWER_BROKER_SIZE 0x{broker_size:x}ULL",
         *(

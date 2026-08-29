@@ -54,6 +54,7 @@ class J313AgxG2ContractTests(unittest.TestCase):
         self.assertEqual(contract.acpi_mmio, (
             ("sgx_mmio", 0x204000000, 0x4000000),
             ("gpu", 0x9FFFB8000, 0x4000),
+            ("handoff", 0x9FFF70000, 0x4000),
         ))
         self.assertEqual(contract.mmio_subregions, (
             ("asc_mmio", 0x206400000, 0x6C000),
@@ -82,6 +83,12 @@ class J313AgxG2ContractTests(unittest.TestCase):
         self.assertIn("J313_AGX_G2_SOURCE_CONTRACT_SHA256", rendered)
         self.assertIn("J313_AGX_G2_INTERRUPT_ROUTE_VALUES", rendered)
         self.assertNotIn("UINT64_C", rendered)
+        self.assertEqual(
+            rendered.count("#define J313_AGX_G2_HANDOFF_BASE"), 1
+        )
+        self.assertEqual(
+            rendered.count("#define J313_AGX_G2_HANDOFF_SIZE"), 1
+        )
         for line in (
             "#define J313_AGX_G2_ASC_CPU_CONTROL_OFFSET 0x44u",
             "#define J313_AGX_G2_ASC_CPU_STATUS_OFFSET 0x48u",
@@ -195,6 +202,10 @@ class J313AgxG2ContractTests(unittest.TestCase):
         self.assertIn("0x0000000004000000", rendered)
         self.assertIn("0x0000000300000000", rendered)
         self.assertIn("0x0000000000001000", rendered)
+        self.assertIn("0x00000009FFF70000", rendered)
+        self.assertIn("0x00000009FFF73FFF", rendered)
+        self.assertIn("0x0000000000004000", rendered)
+        self.assertEqual(rendered.count("QWordMemory ("), 4)
         self.assertEqual(rendered.count("Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive)"), 9)
         for guest in range(880, 889):
             self.assertIn(f"{{ {guest} }}", rendered)
@@ -222,6 +233,8 @@ class J313AgxG2ContractTests(unittest.TestCase):
         self.assertIn("#define HV_AGX_G2_SGX_MMIO_SIZE 0x4000000ULL", rendered)
         self.assertIn("#define HV_AGX_G2_GPU_BASE 0x9fffb8000ULL", rendered)
         self.assertIn("#define HV_AGX_G2_GPU_SIZE 0x4000ULL", rendered)
+        self.assertIn("#define HV_AGX_G2_HANDOFF_BASE 0x9fff70000ULL", rendered)
+        self.assertIn("#define HV_AGX_G2_HANDOFF_SIZE 0x4000ULL", rendered)
         self.assertIn("#define HV_AGX_G2_POWER_BROKER_BASE 0x300000000ULL", rendered)
         self.assertIn("#define HV_AGX_G2_POWER_BROKER_SIZE 0x1000ULL", rendered)
         self.assertIn("#define HV_AGX_G2_INTERRUPT_ROUTE_COUNT 9u", rendered)
@@ -265,7 +278,7 @@ class J313AgxG2ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(G2ContractError, "reserved guest"):
                 load_g2_contract(path, G1)
 
-    def test_gpu_virtual_regions_cannot_be_exposed_as_acpi_mmio(self):
+    def test_non_host_visible_gpu_virtual_regions_cannot_be_exposed_as_acpi_mmio(self):
         data = json.loads(G2.read_text())
         data["acpi_mmio_regions"].append("shared")
         with tempfile.TemporaryDirectory() as tmp:
@@ -276,7 +289,7 @@ class J313AgxG2ContractTests(unittest.TestCase):
 
     def test_asc_is_an_alias_not_a_second_overlapping_acpi_resource(self):
         contract = load_g2_contract(G2, G1)
-        self.assertEqual(len(contract.acpi_mmio), 2)
+        self.assertEqual(len(contract.acpi_mmio), 3)
         aperture_name, aperture_base, aperture_size = contract.acpi_mmio[0]
         self.assertEqual(aperture_name, "sgx_mmio")
         _, asc_base, asc_size = contract.mmio_subregions[0]
