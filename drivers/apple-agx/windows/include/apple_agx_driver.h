@@ -14,6 +14,7 @@
 // clang-format on
 
 #include "apple_agx_memory.h"
+#include "apple_agx_backend.h"
 #include "apple_agx_power.h"
 #include "apple_agx_state.h"
 #include "apple_agx_uat_publication.h"
