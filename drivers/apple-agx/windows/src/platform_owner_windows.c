@@ -376,6 +376,15 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsPlatformOwnerInitialize(
   owner->ProviderConfig.QueueConfig.TimeoutTicks =
       Config->QueueTimeoutTicks;
   owner->ProviderConfig.QueueRuntimeIo = owner->QueueRuntimeIo;
+#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+  status = AppleAgxWindowsBackendConfigurePlatformProvider(
+      Adapter, &owner->ProviderConfig);
+  if (!NT_SUCCESS(status))
+    return AppleAgxWindowsPlatformOwnerUnwind(Adapter, status);
+#else
+  return AppleAgxWindowsPlatformOwnerUnwind(Adapter,
+                                            STATUS_NOT_SUPPORTED);
+#endif
   owner->InitializedStages |= AppleAgxPlatformOwnerStageConfigured;
   return STATUS_SUCCESS;
 }
@@ -409,9 +418,18 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsPlatformOwnerDestroy(
       Adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped)
     return STATUS_DEVICE_BUSY;
 
-  if (Adapter->BackendPlatformProvider.Initialized &&
-      !AppleAgxPlatformProviderDestroy(&Adapter->BackendPlatformProvider))
-    return STATUS_DEVICE_HARDWARE_ERROR;
+#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+  if (Adapter->BackendPlatformProviderConfigReady ||
+      Adapter->BackendPlatformProvider.Initialized) {
+    status = AppleAgxWindowsBackendReleasePlatformIo(Adapter);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+#else
+  if (Adapter->BackendPlatformProviderConfigReady ||
+      Adapter->BackendPlatformProvider.Initialized)
+    return STATUS_INVALID_DEVICE_STATE;
+#endif
 
   if ((owner->InitializedStages & AppleAgxPlatformOwnerStageFirmware) != 0u) {
     if (owner->FirmwareUatPublication.Active != 0u)

@@ -106,7 +106,7 @@ class WindowsPlatformOwnerContractTest(unittest.TestCase):
         self.assertIn("AppleAgxBackendRuntimeStopped", destroy)
         self.assertLess(destroy.index("Adapter->BackendRuntimeStarted"), clear)
         for release in (
-            "AppleAgxPlatformProviderDestroy",
+            "AppleAgxWindowsBackendReleasePlatformIo",
             "AppleAgxFirmwareProviderDestroy",
             "AppleAgxRtkitSessionStop",
             "AppleAgxPowerSessionEnd",
@@ -116,6 +116,29 @@ class WindowsPlatformOwnerContractTest(unittest.TestCase):
             self.assertIn(release, destroy)
             self.assertLess(destroy.index(release), clear)
         self.assertGreaterEqual(destroy[:clear].count("return "), 6)
+
+    def test_configured_stage_means_backend_accepted_exact_owner_config(self):
+        source = self.read("src/platform_owner_windows.c")
+        build = source.index("owner->ProviderConfig.ChannelMemory")
+        admit = source.index("AppleAgxWindowsBackendConfigurePlatformProvider(")
+        configured = source.index(
+            "owner->InitializedStages |= AppleAgxPlatformOwnerStageConfigured"
+        )
+        self.assertLess(build, admit)
+        self.assertLess(admit, configured)
+        self.assertIn("Adapter, &owner->ProviderConfig", source[admit:configured])
+        self.assertIn(
+            "AppleAgxWindowsPlatformOwnerUnwind(Adapter, status)",
+            source[admit:configured],
+        )
+
+    def test_destroy_releases_backend_config_before_erasing_owner(self):
+        source = self.read("src/platform_owner_windows.c")
+        destroy = source[source.index("AppleAgxWindowsPlatformOwnerDestroy("):]
+        release = destroy.index("AppleAgxWindowsBackendReleasePlatformIo(Adapter)")
+        clear = destroy.rindex("RtlZeroMemory(owner, sizeof(*owner));")
+        self.assertLess(release, clear)
+        self.assertNotIn("AppleAgxPlatformProviderDestroy(", destroy[:clear])
 
 
 if __name__ == "__main__":
