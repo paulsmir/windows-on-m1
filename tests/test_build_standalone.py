@@ -52,6 +52,27 @@ class BuildStandaloneTests(unittest.TestCase):
         self.assertIn("--capability agx-g2", result.stdout)
         self.assertNotIn("RUNTIME_DIAG_VERBOSE=1", result.stdout)
 
+    def test_mu_platform_output_is_cleaned_before_profile_build(self):
+        environment = dict(
+            os.environ,
+            BUILD_STANDALONE_DRY_RUN="1",
+            STANDALONE_BUILD_CONTAINER="never",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "--debug-build", "--agx-g2-profile"],
+            cwd="/tmp",
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clean = "remove cached Mu platform output before switching profile"
+        build = "stuart_build"
+        self.assertIn(clean, result.stdout)
+        self.assertLess(result.stdout.index(clean), result.stdout.index(build))
+
     def test_official_ci_publishes_the_complete_release_gpu_visible_recovery(self):
         workflow = G2_WORKFLOW.read_text()
         self.assertIn("build-release-gpu-visible-recovery:", workflow)

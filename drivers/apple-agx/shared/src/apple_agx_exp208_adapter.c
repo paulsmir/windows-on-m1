@@ -184,10 +184,23 @@ APPLE_AGX_BACKEND_BOOL AppleAgxExp208BuildJob(
   if (Job == APPLE_AGX_EXP208_NULL ||
       !AppleAgxExp208ParametersValid(Parameters) ||
       !AppleAgxExp208ValidateRelocations(Objects, ObjectCount, Relocations,
-                                         RelocationCount))
+                                         RelocationCount) ||
+      ObjectCount <= APPLE_AGX_EXP208_TA_WORK_OBJECT ||
+      Objects[APPLE_AGX_EXP208_TA_INITBM_OBJECT].GpuVa == 0ULL ||
+      Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT].GpuVa == 0ULL ||
+      Objects[APPLE_AGX_EXP208_D3_BARRIER_OBJECT].GpuVa == 0ULL ||
+      Objects[APPLE_AGX_EXP208_D3_WORK_OBJECT].GpuVa == 0ULL)
     return APPLE_AGX_BACKEND_FALSE;
-  candidate.TaWorkAddress = APPLE_AGX_EXP208_TA_WORK_ROOT;
-  candidate.D3WorkAddress = APPLE_AGX_EXP208_D3_WORK_ROOT;
+  candidate.TaWorkAddresses[0] =
+      Objects[APPLE_AGX_EXP208_TA_INITBM_OBJECT].GpuVa;
+  candidate.TaWorkAddresses[1] =
+      Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT].GpuVa;
+  candidate.D3WorkAddresses[0] =
+      Objects[APPLE_AGX_EXP208_D3_BARRIER_OBJECT].GpuVa;
+  candidate.D3WorkAddresses[1] =
+      Objects[APPLE_AGX_EXP208_D3_WORK_OBJECT].GpuVa;
+  candidate.TaWorkAddressCount = APPLE_AGX_EXP208_ROOT_COUNT;
+  candidate.D3WorkAddressCount = APPLE_AGX_EXP208_ROOT_COUNT;
   candidate.TaEvent = Parameters->TaEvent;
   candidate.D3Event = Parameters->D3Event;
   candidate.TaExpectedStamp = Parameters->TaExpectedStamp;

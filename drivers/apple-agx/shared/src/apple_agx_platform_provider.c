@@ -77,18 +77,28 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderBindChannels(
                        (APPLE_AGX_BACKEND_U32)sizeof(*Bindings));
   Bindings->Ta.StateCpuAddress = ta_state->CpuAddress;
   Bindings->Ta.RingCpuAddress = ta_ring->CpuAddress;
-  Bindings->Ta.StateGpuAddress = ta_state->DeviceAddress;
-  Bindings->Ta.RingGpuAddress = ta_ring->DeviceAddress;
+  Bindings->Ta.StateGpuAddress = ChannelMemory->VirtualAddresses[
+      AppleAgxChannelMemoryCommandStateBase +
+      APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX];
+  Bindings->Ta.RingGpuAddress = ChannelMemory->VirtualAddresses[
+      AppleAgxChannelMemoryCommandRingBase +
+      APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX];
   Bindings->Ta.Doorbell = APPLE_AGX_PLATFORM_TA_DOORBELL;
   Bindings->D3.StateCpuAddress = d3_state->CpuAddress;
   Bindings->D3.RingCpuAddress = d3_ring->CpuAddress;
-  Bindings->D3.StateGpuAddress = d3_state->DeviceAddress;
-  Bindings->D3.RingGpuAddress = d3_ring->DeviceAddress;
+  Bindings->D3.StateGpuAddress = ChannelMemory->VirtualAddresses[
+      AppleAgxChannelMemoryCommandStateBase +
+      APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX];
+  Bindings->D3.RingGpuAddress = ChannelMemory->VirtualAddresses[
+      AppleAgxChannelMemoryCommandRingBase +
+      APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX];
   Bindings->D3.Doorbell = APPLE_AGX_PLATFORM_D3_DOORBELL;
   Bindings->Event.StateCpuAddress = event_state->CpuAddress;
   Bindings->Event.RingCpuAddress = event_ring->CpuAddress;
-  Bindings->Event.StateGpuAddress = event_state->DeviceAddress;
-  Bindings->Event.RingGpuAddress = event_ring->DeviceAddress;
+  Bindings->Event.StateGpuAddress =
+      ChannelMemory->VirtualAddresses[AppleAgxChannelMemoryEventState];
+  Bindings->Event.RingGpuAddress =
+      ChannelMemory->VirtualAddresses[AppleAgxChannelMemoryEventRing];
   return APPLE_AGX_BACKEND_TRUE;
 }
 
@@ -99,9 +109,78 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformTransportValid(
          Io->FlushForCpu != PLATFORM_NULL &&
          Io->MemoryBarrier != PLATFORM_NULL &&
          Io->PublishU32 != PLATFORM_NULL && Io->ReadU32 != PLATFORM_NULL &&
-         Io->RingDoorbell != PLATFORM_NULL && Io->Quiesce != PLATFORM_NULL
+         Io->RingDoorbell != PLATFORM_NULL && Io->Quiesce != PLATFORM_NULL &&
+         Io->NowTicks != PLATFORM_NULL
              ? APPLE_AGX_BACKEND_TRUE
              : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformPreparedRange(
+    const APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *Owner,
+    APPLE_AGX_BACKEND_U64 GpuAddress,
+    const void **CpuAddress,
+    APPLE_AGX_BACKEND_U32 *Bytes) {
+  APPLE_AGX_BACKEND_U32 index;
+  if (Owner == PLATFORM_NULL || CpuAddress == PLATFORM_NULL ||
+      Bytes == PLATFORM_NULL || GpuAddress == 0ULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  for (index = 0u; index < Owner->ObjectCount; ++index) {
+    if (Owner->VirtualAddresses[index] != GpuAddress)
+      continue;
+    if (Owner->Objects[index].CpuAddress == PLATFORM_NULL ||
+        Owner->Objects[index].Length == 0ULL ||
+        Owner->Objects[index].Length > 0xffffffffULL ||
+        Owner->Objects[index].State != AppleAgxMemoryGpuMapped)
+      return APPLE_AGX_BACKEND_FALSE;
+    *CpuAddress = Owner->Objects[index].CpuAddress;
+    *Bytes = (APPLE_AGX_BACKEND_U32)Owner->Objects[index].Length;
+    return APPLE_AGX_BACKEND_TRUE;
+  }
+  return APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformBuildSubmission(
+    void *Context, const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
+    APPLE_AGX_BACKEND_U32 Fence,
+    APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION *Submission) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider =
+      (APPLE_AGX_PLATFORM_PROVIDER *)Context;
+  APPLE_AGX_BACKEND_U32 index;
+  if (provider == PLATFORM_NULL || Job == PLATFORM_NULL || Fence == 0u ||
+      Submission == PLATFORM_NULL ||
+      Job->TaWorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Job->D3WorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      provider->RenderSharedMemory == PLATFORM_NULL ||
+      provider->Transport.NowTicks == PLATFORM_NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  AppleAgxPlatformZero(Submission,
+                       (APPLE_AGX_BACKEND_U32)sizeof(*Submission));
+  Submission->Fence = Fence;
+  Submission->Timestamp = 0ULL;
+  Submission->NowTicks =
+      provider->Transport.NowTicks(provider->Transport.Context);
+  if (Submission->NowTicks == 0ULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+    Submission->Ta.GpuAddresses[index] = Job->TaWorkAddresses[index];
+    Submission->D3.GpuAddresses[index] = Job->D3WorkAddresses[index];
+    if (!AppleAgxPlatformPreparedRange(
+            provider->RenderSharedMemory, Job->TaWorkAddresses[index],
+            &Submission->Ta.PreparedRanges[index].Address,
+            &Submission->Ta.PreparedRanges[index].Bytes) ||
+        !AppleAgxPlatformPreparedRange(
+            provider->RenderSharedMemory, Job->D3WorkAddresses[index],
+            &Submission->D3.PreparedRanges[index].Address,
+            &Submission->D3.PreparedRanges[index].Bytes))
+      return APPLE_AGX_BACKEND_FALSE;
+  }
+  Submission->Ta.GpuAddressCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
+  Submission->Ta.PreparedRangeCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
+  Submission->Ta.ExpectedStamp = Job->TaExpectedStamp;
+  Submission->D3.GpuAddressCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
+  Submission->D3.PreparedRangeCount = APPLE_AGX_BACKEND_QUEUE_WORK_COUNT;
+  Submission->D3.ExpectedStamp = Job->D3ExpectedStamp;
+  return APPLE_AGX_BACKEND_TRUE;
 }
 
 APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderPublishRun(
@@ -140,9 +219,9 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderPublishRun(
   write_pointer = (volatile APPLE_AGX_BACKEND_U32 *)(
       binding->StateCpuAddress +
       APPLE_AGX_PLATFORM_CHANNEL_WRITE_POINTER_OFFSET);
-  read = Io->ReadU32(Io->Context, read_pointer);
-  write = Io->ReadU32(Io->Context, write_pointer);
-  if (read >= APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT ||
+  if (!Io->ReadU32(Io->Context, read_pointer, &read) ||
+      !Io->ReadU32(Io->Context, write_pointer, &write) ||
+      read >= APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT ||
       write >= APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT)
     return APPLE_AGX_BACKEND_FALSE;
   next = (write + 1u) % APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT;
@@ -200,13 +279,14 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuePublishU32(
              : APPLE_AGX_BACKEND_FALSE;
 }
 
-static APPLE_AGX_BACKEND_U32 AppleAgxPlatformQueueReadU32(
-    void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address) {
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueReadU32(
+    void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address,
+    APPLE_AGX_BACKEND_U32 *Value) {
   APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
   return provider != PLATFORM_NULL && provider->BindingReady
              ? provider->CallerQueueRuntimeIo.ReadU32(
-                   provider->CallerQueueRuntimeIo.Context, Address)
-             : 0u;
+                   provider->CallerQueueRuntimeIo.Context, Address, Value)
+             : APPLE_AGX_BACKEND_FALSE;
 }
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueSendRunMessage(
@@ -229,6 +309,114 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueQuiesce(
              : APPLE_AGX_BACKEND_FALSE;
 }
 
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformRenderRelocate(
+    void *Context, void *Arena, APPLE_AGX_BACKEND_U32 ArenaBytes,
+    const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots,
+    const unsigned char *SubmissionBytes,
+    APPLE_AGX_BACKEND_U32 SubmissionByteCount,
+    const APPLE_AGX_BACKEND_SUBMISSION *Submission,
+    APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady &&
+                 AppleAgxSubmissionCoordinatorStage(
+                     &provider->SubmissionCoordinator, Submission,
+                     SubmissionBytes, SubmissionByteCount) &&
+                 provider->CallerRenderIo.Image.Relocate(
+                     provider->CallerRenderIo.Context, Arena, ArenaBytes,
+                     Roots, SubmissionBytes, SubmissionByteCount, Submission,
+                     Job)
+             ? APPLE_AGX_BACKEND_TRUE
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformRenderPublish(void *Context) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady
+             ? provider->CallerRenderIo.RenderContext.Publish(
+                   provider->CallerRenderIo.Context)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformRenderUnpublish(void *Context) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady
+             ? provider->CallerRenderIo.RenderContext.Unpublish(
+                   provider->CallerRenderIo.Context)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesCreate(void *Context) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady
+             ? provider->QueueBackendIo.Queues.Create(
+                   provider->QueueBackendIo.Context)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesDestroy(void *Context) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  if (provider == PLATFORM_NULL || !provider->BindingReady ||
+      !provider->QueueBackendIo.Queues.Destroy(
+          provider->QueueBackendIo.Context))
+    return APPLE_AGX_BACKEND_FALSE;
+  return AppleAgxSubmissionCoordinatorReset(
+      &provider->SubmissionCoordinator);
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesRun3d(
+    void *Context, const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
+    APPLE_AGX_BACKEND_U32 Fence) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady
+             ? provider->QueueBackendIo.Queues.Run3d(
+                   provider->QueueBackendIo.Context, Job, Fence)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesRunTa(
+    void *Context, const APPLE_AGX_BACKEND_JOB_IMAGE *Job,
+    APPLE_AGX_BACKEND_U32 Fence) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady
+             ? provider->QueueBackendIo.Queues.RunTa(
+                   provider->QueueBackendIo.Context, Job, Fence)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueFence(
+    APPLE_AGX_PLATFORM_PROVIDER *Provider,
+    APPLE_AGX_BACKEND_BOOL (*Operation)(void *, APPLE_AGX_BACKEND_U32),
+    APPLE_AGX_BACKEND_U32 Fence) {
+  if (Provider == PLATFORM_NULL || !Provider->BindingReady ||
+      Operation == PLATFORM_NULL ||
+      !Operation(Provider->QueueBackendIo.Context, Fence))
+    return APPLE_AGX_BACKEND_FALSE;
+  if (!Provider->QueueProvider.Runtime.BufferManagerInitialized)
+    return AppleAgxSubmissionCoordinatorReset(
+        &Provider->SubmissionCoordinator);
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesStop(
+    void *Context, APPLE_AGX_BACKEND_U32 Fence) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return AppleAgxPlatformQueueFence(
+      provider, provider != PLATFORM_NULL
+                    ? provider->QueueBackendIo.Queues.Stop
+                    : PLATFORM_NULL,
+      Fence);
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueuesReset(
+    void *Context, APPLE_AGX_BACKEND_U32 Fence) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return AppleAgxPlatformQueueFence(
+      provider, provider != PLATFORM_NULL
+                    ? provider->QueueBackendIo.Queues.Reset
+                    : PLATFORM_NULL,
+      Fence);
+}
+
 static void AppleAgxPlatformProviderReset(
     APPLE_AGX_PLATFORM_PROVIDER *Provider, APPLE_AGX_BACKEND_BOOL ReleasePair) {
   if (Provider == PLATFORM_NULL)
@@ -247,16 +435,27 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
   APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG queue_config;
   APPLE_AGX_G13_QUEUE_RUNTIME_IO queue_io;
   APPLE_AGX_BACKEND_IO queue_backend_io;
+  APPLE_AGX_BACKEND_IO render_backend_io;
   APPLE_AGX_PLATFORM_COMPOSER_CONFIG composer_config;
+  APPLE_AGX_SUBMISSION_COORDINATOR_CONFIG coordinator_config;
+  APPLE_AGX_G13_QUEUE_PROVIDER_IO provider_io;
 
   if (Provider == PLATFORM_NULL || Config == PLATFORM_NULL ||
       Io == PLATFORM_NULL || Provider->Initialized ||
       Config->Firmware == PLATFORM_NULL || Config->Render == PLATFORM_NULL ||
+      Config->RenderProvider == PLATFORM_NULL ||
+      Config->RenderSharedMemory == PLATFORM_NULL ||
+      Config->RenderProvider->Initdata == PLATFORM_NULL ||
+      Config->ChannelMemory !=
+          &Config->RenderProvider->Initdata->ChannelMemory ||
+      Config->RenderSharedMemory !=
+          &Config->RenderProvider->Initdata->RenderSharedMemory ||
       Config->Runtime == PLATFORM_NULL ||
+      Config->Render->Image.Relocate == PLATFORM_NULL ||
+      Config->Render->RenderContext.Publish == PLATFORM_NULL ||
+      Config->Render->RenderContext.Unpublish == PLATFORM_NULL ||
       !AppleAgxPlatformTransportValid(&Config->Transport) ||
-      !AppleAgxPlatformCallerQueueIoValid(&Config->QueueRuntimeIo) ||
-      Config->QueueProviderIo.Context == PLATFORM_NULL ||
-      Config->QueueProviderIo.BuildSubmission == PLATFORM_NULL)
+      !AppleAgxPlatformCallerQueueIoValid(&Config->QueueRuntimeIo))
     return APPLE_AGX_BACKEND_FALSE;
 
   AppleAgxPlatformZero(Io, (APPLE_AGX_BACKEND_U32)sizeof(*Io));
@@ -268,6 +467,8 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
   Provider->Transport = Config->Transport;
   Provider->CallerQueueRuntimeIo = Config->QueueRuntimeIo;
   Provider->Runtime = Config->Runtime;
+  Provider->RenderSharedMemory = Config->RenderSharedMemory;
+  Provider->CallerRenderIo = *Config->Render;
   Provider->BindingReady = APPLE_AGX_BACKEND_TRUE;
 
   if (!AppleAgxEventAllocatorInitialize(&Provider->EventAllocator) ||
@@ -277,7 +478,12 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
     return APPLE_AGX_BACKEND_FALSE;
   }
 
-  queue_config = Config->QueueConfig;
+  if (!AppleAgxRenderSharedMemoryBuildQueueConfig(
+          Config->RenderSharedMemory, Config->QueueConfig.TimeoutTicks,
+          &queue_config)) {
+    AppleAgxPlatformProviderReset(Provider, APPLE_AGX_BACKEND_TRUE);
+    return APPLE_AGX_BACKEND_FALSE;
+  }
   queue_config.Ta.EventNumber = Provider->EventPair.Ta;
   queue_config.D3.EventNumber = Provider->EventPair.D3;
   AppleAgxPlatformZero(&queue_io,
@@ -289,9 +495,23 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
   queue_io.ReadU32 = AppleAgxPlatformQueueReadU32;
   queue_io.SendRunMessage = AppleAgxPlatformQueueSendRunMessage;
   queue_io.Quiesce = AppleAgxPlatformQueueQuiesce;
+  AppleAgxPlatformZero(&provider_io,
+                       (APPLE_AGX_BACKEND_U32)sizeof(provider_io));
+  provider_io.Context = Provider;
+  provider_io.BuildSubmission = AppleAgxPlatformBuildSubmission;
   if (!AppleAgxG13QueueProviderInitialize(
-          &Provider->QueueProvider, &queue_config, &queue_io,
-          &Config->QueueProviderIo)) {
+          &Provider->QueueProvider, &queue_config, &queue_io, &provider_io)) {
+    AppleAgxPlatformProviderReset(Provider, APPLE_AGX_BACKEND_TRUE);
+    return APPLE_AGX_BACKEND_FALSE;
+  }
+
+  AppleAgxPlatformZero(&coordinator_config,
+                       (APPLE_AGX_BACKEND_U32)sizeof(coordinator_config));
+  coordinator_config.RenderProvider = Config->RenderProvider;
+  coordinator_config.QueueProvider = &Provider->QueueProvider;
+  coordinator_config.EventPair = Provider->EventPair;
+  if (!AppleAgxSubmissionCoordinatorInitialize(
+          &Provider->SubmissionCoordinator, &coordinator_config)) {
     AppleAgxPlatformProviderReset(Provider, APPLE_AGX_BACKEND_TRUE);
     return APPLE_AGX_BACKEND_FALSE;
   }
@@ -303,11 +523,26 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
     AppleAgxPlatformProviderReset(Provider, APPLE_AGX_BACKEND_TRUE);
     return APPLE_AGX_BACKEND_FALSE;
   }
+  Provider->QueueBackendIo = queue_backend_io;
+  queue_backend_io.Context = Provider;
+  queue_backend_io.Queues.Create = AppleAgxPlatformQueuesCreate;
+  queue_backend_io.Queues.Destroy = AppleAgxPlatformQueuesDestroy;
+  queue_backend_io.Queues.Run3d = AppleAgxPlatformQueuesRun3d;
+  queue_backend_io.Queues.RunTa = AppleAgxPlatformQueuesRunTa;
+  queue_backend_io.Queues.Stop = AppleAgxPlatformQueuesStop;
+  queue_backend_io.Queues.Reset = AppleAgxPlatformQueuesReset;
+
+  render_backend_io = *Config->Render;
+  render_backend_io.Context = Provider;
+  render_backend_io.Image.Relocate = AppleAgxPlatformRenderRelocate;
+  render_backend_io.RenderContext.Publish = AppleAgxPlatformRenderPublish;
+  render_backend_io.RenderContext.Unpublish =
+      AppleAgxPlatformRenderUnpublish;
 
   AppleAgxPlatformZero(&composer_config,
                        (APPLE_AGX_BACKEND_U32)sizeof(composer_config));
   composer_config.Firmware = Config->Firmware;
-  composer_config.Render = Config->Render;
+  composer_config.Render = &render_backend_io;
   composer_config.Queues = &queue_backend_io;
   composer_config.QueueProvider = &Provider->QueueProvider;
   composer_config.Runtime = Config->Runtime;
@@ -358,11 +593,11 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderDrainEvents(
   write_pointer = (volatile APPLE_AGX_BACKEND_U32 *)(
       binding->StateCpuAddress +
       APPLE_AGX_PLATFORM_CHANNEL_WRITE_POINTER_OFFSET);
-  read = Provider->Transport.ReadU32(Provider->Transport.Context,
-                                    read_pointer);
-  write = Provider->Transport.ReadU32(Provider->Transport.Context,
-                                     write_pointer);
-  if (read >= APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT ||
+  if (!Provider->Transport.ReadU32(Provider->Transport.Context,
+                                   read_pointer, &read) ||
+      !Provider->Transport.ReadU32(Provider->Transport.Context,
+                                   write_pointer, &write) ||
+      read >= APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT ||
       write >= APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT)
     return APPLE_AGX_BACKEND_FALSE;
 
@@ -371,15 +606,16 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderDrainEvents(
   while (read != write && drained < MaxMessages) {
     unsigned char *message =
         binding->RingCpuAddress + read * APPLE_AGX_G13_EVENT_MESSAGE_SIZE;
+    APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH batch;
     APPLE_AGX_BACKEND_U32 message_fence = 0u;
     if (!Provider->Transport.FlushForCpu(
             Provider->Transport.Context, message,
             APPLE_AGX_G13_EVENT_MESSAGE_SIZE))
       return APPLE_AGX_BACKEND_FALSE;
     Provider->Transport.MemoryBarrier(Provider->Transport.Context);
-    if (!AppleAgxPlatformComposerIngestEvent(
+    if (!AppleAgxPlatformComposerPrepareEvent(
             &Provider->Composer, message, APPLE_AGX_G13_EVENT_MESSAGE_SIZE,
-            &message_fence)) {
+            &batch)) {
       *DrainedMessages = drained;
       *CompletedFence = completed;
       return APPLE_AGX_BACKEND_FALSE;
@@ -394,10 +630,61 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderDrainEvents(
     }
     Provider->Transport.MemoryBarrier(Provider->Transport.Context);
     ++drained;
+    if (!AppleAgxPlatformComposerApplyEvent(
+            &Provider->Composer, &batch, &message_fence)) {
+      *DrainedMessages = drained;
+      *CompletedFence = completed;
+      return APPLE_AGX_BACKEND_FALSE;
+    }
     if (message_fence != 0u)
       completed = message_fence;
   }
   *DrainedMessages = drained;
+  *CompletedFence = completed;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderPoll(
+    APPLE_AGX_PLATFORM_PROVIDER *Provider,
+    APPLE_AGX_BACKEND_U32 MaxMessages,
+    APPLE_AGX_BACKEND_U32 *DrainedMessages,
+    APPLE_AGX_BACKEND_U32 *CompletedFence) {
+  APPLE_AGX_G13_QUEUE_PROVIDER_EVENT_BATCH timeout_batch;
+  APPLE_AGX_BACKEND_U32 drained = 0u;
+  APPLE_AGX_BACKEND_U32 completed = 0u;
+  APPLE_AGX_BACKEND_U64 now;
+
+  if (DrainedMessages != PLATFORM_NULL)
+    *DrainedMessages = 0u;
+  if (CompletedFence != PLATFORM_NULL)
+    *CompletedFence = 0u;
+  if (Provider == PLATFORM_NULL || !Provider->Initialized ||
+      MaxMessages == 0u || DrainedMessages == PLATFORM_NULL ||
+      CompletedFence == PLATFORM_NULL || Provider->Runtime == PLATFORM_NULL ||
+      Provider->Transport.NowTicks == PLATFORM_NULL ||
+      !AppleAgxPlatformProviderDrainEvents(Provider, MaxMessages, &drained,
+                                           &completed))
+    return APPLE_AGX_BACKEND_FALSE;
+  *DrainedMessages = drained;
+  *CompletedFence = completed;
+  if (Provider->Runtime->Phase != AppleAgxBackendRuntimeSubmitted)
+    return APPLE_AGX_BACKEND_TRUE;
+  /*
+   * Consuming the complete caller budget does not prove the event ring is
+   * empty.  A matching completion may already be queued behind this batch;
+   * defer timeout classification until a later poll observes spare budget.
+   */
+  if (drained == MaxMessages)
+    return APPLE_AGX_BACKEND_TRUE;
+  now = Provider->Transport.NowTicks(Provider->Transport.Context);
+  if (now == 0ULL || !AppleAgxG13QueueProviderCheckTimeout(
+                         &Provider->QueueProvider, now, &timeout_batch))
+    return APPLE_AGX_BACKEND_FALSE;
+  if (timeout_batch.ObservationCount == 0u)
+    return APPLE_AGX_BACKEND_TRUE;
+  if (!AppleAgxPlatformComposerApplyEvent(&Provider->Composer,
+                                           &timeout_batch, &completed))
+    return APPLE_AGX_BACKEND_FALSE;
   *CompletedFence = completed;
   return APPLE_AGX_BACKEND_TRUE;
 }

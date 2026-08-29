@@ -21,7 +21,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsBackendConfigurePlatformProvider(
     return STATUS_INVALID_DEVICE_STATE;
   if (Config->Runtime != &Adapter->BackendRuntime ||
       Config->ChannelMemory == NULL || Config->Firmware == NULL ||
-      Config->Render == NULL)
+      Config->Render == NULL || Config->RenderProvider == NULL ||
+      Config->RenderSharedMemory == NULL ||
+      Config->Transport.NowTicks == NULL)
     return STATUS_INVALID_PARAMETER;
 
   Adapter->BackendPlatformProviderConfig = *Config;
@@ -57,16 +59,17 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsBackendReleasePlatformIo(
     return STATUS_INVALID_PARAMETER;
   if (KeGetCurrentIrql() != PASSIVE_LEVEL)
     return STATUS_INVALID_DEVICE_STATE;
-  if (!Adapter->BackendPlatformProvider.Initialized)
-    return STATUS_SUCCESS;
   if (Adapter->BackendRuntimeStarted ||
       Adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped)
     return STATUS_INVALID_DEVICE_STATE;
-  if (!AppleAgxPlatformProviderDestroy(
-          &Adapter->BackendPlatformProvider))
+  if (Adapter->BackendPlatformProvider.Initialized &&
+      !AppleAgxPlatformProviderDestroy(&Adapter->BackendPlatformProvider))
     return STATUS_DEVICE_HARDWARE_ERROR;
   RtlZeroMemory(&Adapter->BackendPlatformIo,
                 sizeof(Adapter->BackendPlatformIo));
+  RtlZeroMemory(&Adapter->BackendPlatformProviderConfig,
+                sizeof(Adapter->BackendPlatformProviderConfig));
+  Adapter->BackendPlatformProviderConfigReady = FALSE;
   return STATUS_SUCCESS;
 }
 

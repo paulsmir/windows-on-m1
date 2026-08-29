@@ -218,10 +218,37 @@ static void TestHelloTimeoutPreservesMailboxSnapshots(void) {
   assert(session.OutboxControlAtFailure == APPLE_AGX_ASC_MAILBOX_EMPTY);
 }
 
+static void TestStopCleanupFailurePreservesRetryState(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+
+  memset(&fake, 0, sizeof(fake));
+  QueueBoot(&fake);
+  io = MakeIo(&fake);
+  AppleAgxRtkitSessionInitialize(&session);
+  assert(AppleAgxRtkitSessionBoot(&session, &io, 100u) ==
+         AppleAgxRtkitSessionResultOk);
+
+  fake.FailWrite = 1u;
+  assert(AppleAgxRtkitSessionStop(&session, &io, 200u) ==
+         AppleAgxRtkitSessionResultCleanupFailed);
+  assert(session.Running);
+  assert(AppleAgxRtkitBootIsReady(&session.Boot));
+
+  fake.FailWrite = 0u;
+  Queue(&fake, 0x00b0000000000010ULL);
+  Queue(&fake, 0x0070000000000010ULL);
+  assert(AppleAgxRtkitSessionStop(&session, &io, 300u) ==
+         AppleAgxRtkitSessionResultOk);
+  assert(!session.Running);
+}
+
 int main(void) {
   TestBootAndStopAreExactAndBounded();
   TestProtocolFailureClearsRun();
   TestBootWaitsForCpuReadyBeforeSendingWake();
   TestHelloTimeoutPreservesMailboxSnapshots();
+  TestStopCleanupFailurePreservesRetryState();
   return 0;
 }

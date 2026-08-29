@@ -29,9 +29,17 @@
 #include "apple_agx_submission.h"
 #include "apple_agx_backend_runtime.h"
 #include "apple_agx_backend_memory_bridge.h"
+#include "apple_agx_config_snapshot.h"
+#include "apple_agx_device_control.h"
+#include "apple_agx_firmware_provider.h"
+#include "apple_agx_gfx_handoff.h"
+#include "apple_agx_initdata_memory.h"
 #include "apple_agx_platform_provider.h"
+#include "apple_agx_platform_transport_validation.h"
+#include "apple_agx_render_provider.h"
 #include "apple_agx_uat_publication.h"
 #include "apple_agx_asc_transport.h"
+#include "apple_agx_asc_irq_inbox.h"
 #include "apple_agx_rtkit_session.h"
 #include "apple_agx_mapping.h"
 
@@ -58,7 +66,12 @@
 #define APPLE_AGX_GDI_ALLOCATION_VERSION 1u
 #define APPLE_AGX_GDI_ALLOCATION_HANDLE_MAGIC 0x48444741u
 #define APPLE_AGX_OPEN_ALLOCATION_MAGIC 0x4f584741u
-#define APPLE_AGX_RENDER_CONTEXT_ID 3u
+/*
+ * This value is the Apple UAT address-space identifier, not a dxgkrnl
+ * context handle.  EXP208, the generated J313 contract, residency mappings,
+ * TTBR publication, and queue work must all name the same hardware context.
+ */
+#define APPLE_AGX_RENDER_CONTEXT_ID J313_AGX_G2_CONTEXT_ID
 #define APPLE_AGX_GDI_POOL_SIZE (64u * 1024u * 1024u)
 #define APPLE_AGX_GDI_VISIBLE_POOL_SIZE (56u * 1024u * 1024u)
 #define APPLE_AGX_RENDER_TEMPLATE_POOL_OFFSET APPLE_AGX_GDI_VISIBLE_POOL_SIZE
@@ -157,6 +170,107 @@ typedef struct _APPLE_AGX_POWER_SESSION {
   BOOLEAN Powered;
 } APPLE_AGX_POWER_SESSION;
 
+typedef struct _APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS {
+  void *Context;
+  APPLE_AGX_BACKEND_BOOL (*FlushForDevice)(
+      void *Context, const void *Address, APPLE_AGX_BACKEND_U32 Bytes);
+  APPLE_AGX_BACKEND_BOOL (*FlushForCpu)(
+      void *Context, const void *Address, APPLE_AGX_BACKEND_U32 Bytes);
+  APPLE_AGX_BACKEND_BOOL (*RingDoorbell)(
+      void *Context, APPLE_AGX_BACKEND_U32 Doorbell);
+  APPLE_AGX_BACKEND_BOOL (*Quiesce)(
+      void *Context, APPLE_AGX_BACKEND_U32 Fence);
+} APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS;
+
+typedef struct _APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT {
+  APPLE_AGX_PLATFORM_TRANSPORT_MEMORY Memory;
+  APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS HardwareOps;
+  BOOLEAN Initialized;
+} APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT;
+
+typedef struct _APPLE_AGX_WINDOWS_PLATFORM_FIRMWARE_OPS {
+  void *Context;
+  unsigned char (*IsPassiveLevel)(void *Context);
+  unsigned long long (*NowMs)(void *Context);
+  unsigned char (*PowerOn)(void *Context, unsigned long long DeadlineMs);
+  unsigned char (*PowerOff)(void *Context, unsigned long long DeadlineMs);
+  unsigned char (*BootAsc)(void *Context, unsigned long long DeadlineMs);
+  unsigned char (*StopAsc)(void *Context, unsigned long long DeadlineMs);
+  unsigned char (*StartEndpoint)(void *Context, unsigned int Endpoint,
+                                 unsigned long long DeadlineMs);
+  unsigned char (*StopEndpoint)(void *Context, unsigned int Endpoint,
+                                unsigned long long DeadlineMs);
+  unsigned char (*SendInitdata)(void *Context,
+                                unsigned long long InitdataAddress,
+                                unsigned long long DeadlineMs);
+  unsigned char (*SendDeviceControlInit)(void *Context,
+                                         unsigned long long DeadlineMs);
+  unsigned char (*UpdateIdleTimestamp)(void *Context,
+                                       unsigned long long DeadlineMs);
+} APPLE_AGX_WINDOWS_PLATFORM_FIRMWARE_OPS;
+
+typedef struct _APPLE_AGX_WINDOWS_PLATFORM_OWNER_CONFIG {
+  PHYSICAL_ADDRESS PowerBrokerAddress;
+  PHYSICAL_ADDRESS GpuRegionAddress;
+  PHYSICAL_ADDRESS HandoffRegionAddress;
+  APPLE_AGX_WINDOWS_PLATFORM_FIRMWARE_OPS Firmware;
+  APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS Transport;
+  unsigned long long HandoffDeadlineMs;
+  APPLE_AGX_BACKEND_U64 QueueTimeoutTicks;
+} APPLE_AGX_WINDOWS_PLATFORM_OWNER_CONFIG;
+
+typedef enum _APPLE_AGX_WINDOWS_PLATFORM_OWNER_STAGE {
+  AppleAgxPlatformOwnerStageSnapshot = (1u << 0),
+  AppleAgxPlatformOwnerStageMmio = (1u << 1),
+  AppleAgxPlatformOwnerStageAsc = (1u << 2),
+  AppleAgxPlatformOwnerStageHandoffMapped = (1u << 3),
+  AppleAgxPlatformOwnerStageHandoffInitialized = (1u << 4),
+  AppleAgxPlatformOwnerStageInitdata = (1u << 5),
+  AppleAgxPlatformOwnerStageUatPublication = (1u << 6),
+  AppleAgxPlatformOwnerStageRender = (1u << 7),
+  AppleAgxPlatformOwnerStageTransport = (1u << 8),
+  AppleAgxPlatformOwnerStageFirmware = (1u << 9),
+  AppleAgxPlatformOwnerStageConfigured = (1u << 10),
+} APPLE_AGX_WINDOWS_PLATFORM_OWNER_STAGE;
+
+/*
+ * Every pointer copied into APPLE_AGX_PLATFORM_PROVIDER_CONFIG must name an
+ * object in this adapter-lifetime owner.  StartDevice stack locals are never
+ * permitted in the production firmware/render/queue path.
+ */
+typedef struct _APPLE_AGX_WINDOWS_PLATFORM_OWNER {
+  PDXGKRNL_INTERFACE Interface;
+  PHYSICAL_ADDRESS PowerBrokerAddress;
+  PHYSICAL_ADDRESS GpuRegionAddress;
+  PHYSICAL_ADDRESS HandoffRegionAddress;
+  APPLE_AGX_CONFIG_SNAPSHOT Snapshot;
+  APPLE_AGX_MEMORY_IO InitdataMemoryIo;
+  APPLE_AGX_INITDATA_MEMORY_GRAPH Initdata;
+  APPLE_AGX_WINDOWS_UAT_PUBLICATION UatPublication;
+  APPLE_AGX_UAT_PUBLICATION_IO UatPublicationIo;
+  APPLE_AGX_UAT_PUBLICATION_STATE FirmwareUatPublication;
+  APPLE_AGX_RENDER_PROVIDER RenderProvider;
+  APPLE_AGX_BACKEND_IO RenderIo;
+  APPLE_AGX_MAPPING_STATE SgxMapping;
+  APPLE_AGX_POWER_SESSION PowerSession;
+  APPLE_AGX_WINDOWS_ASC_TRANSPORT AscTransport;
+  APPLE_AGX_ASC_IO AscIo;
+  APPLE_AGX_RTKIT_SESSION RtkitSession;
+  APPLE_AGX_ASC_IRQ_INBOX AscIrqInbox;
+  volatile UCHAR *HandoffBase;
+  APPLE_AGX_GFX_HANDOFF_IO HandoffIo;
+  APPLE_AGX_GFX_HANDOFF_STATE Handoff;
+  APPLE_AGX_FIRMWARE_PROVIDER_PRIMITIVES FirmwarePrimitives;
+  APPLE_AGX_FIRMWARE_PROVIDER FirmwareProvider;
+  APPLE_AGX_FIRMWARE_IO FirmwareIo;
+  APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT Transport;
+  APPLE_AGX_PLATFORM_TRANSPORT_IO TransportIo;
+  APPLE_AGX_G13_QUEUE_RUNTIME_IO QueueRuntimeIo;
+  APPLE_AGX_PLATFORM_PROVIDER_CONFIG ProviderConfig;
+  FAST_MUTEX FirmwareMutex;
+  ULONG InitializedStages;
+} APPLE_AGX_WINDOWS_PLATFORM_OWNER;
+
 typedef enum _APPLE_AGX_POWER_RECEIPT {
   AppleAgxPowerReceiptAcquired = 1,
   AppleAgxPowerReceiptReleased,
@@ -203,6 +317,7 @@ typedef struct _APPLE_AGX_ADAPTER {
   APPLE_AGX_PLATFORM_PROVIDER BackendPlatformProvider;
   APPLE_AGX_PLATFORM_PROVIDER_CONFIG BackendPlatformProviderConfig;
   APPLE_AGX_BACKEND_MEMORY_BRIDGE BackendMemory;
+  APPLE_AGX_WINDOWS_PLATFORM_OWNER PlatformOwner;
   BOOLEAN BackendRuntimeStarted;
   BOOLEAN BackendPlatformProviderConfigReady;
   APPLE_AGX_SUBMISSION_ENTRY *SubmissionEntries;
@@ -212,6 +327,9 @@ typedef struct _APPLE_AGX_ADAPTER {
   LONG SubmissionWorkerScheduled;
   BOOLEAN SubmissionWorkerStopping;
   LONG ResetRequested;
+  LONG AscWakeDpcPending;
+  LONG AscPassivePollPending;
+  LONG DxgkNotifyDpcPending;
   KSPIN_LOCK SchedulerLock;
   DXGKRNL_INTERFACE DxgkInterface;
   BOOLEAN DxgkInterfaceValid;
@@ -240,13 +358,9 @@ typedef struct _APPLE_AGX_ADAPTER {
 } APPLE_AGX_ADAPTER;
 
 /*
- * Production platform provider boundary.  Defining
- * APPLE_AGX_WINDOWS_PRODUCTION_BACKEND without supplying this function is an
- * intentional link-time failure: Windows must never admit a render adapter
- * backed by placeholder firmware, queue, context, or completion callbacks.
- * The provider fills only the AGX-facing callbacks.  backend_windows.c owns
- * Context, Memory, prepared-image acquisition, queue/fence interposition, and
- * the Windows completion callback.
+ * Defining APPLE_AGX_WINDOWS_PRODUCTION_BACKEND without a real provider is an
+ * intentional link failure.  Windows must not admit a render adapter backed
+ * by placeholder firmware, queue, context, or completion callbacks.
  */
 #if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -263,6 +377,8 @@ NTSTATUS AppleAgxWindowsBackendReleasePlatformIo(
 NTSTATUS AppleAgxWindowsBackendMemorySyncInitialize(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,
     _Out_ APPLE_AGX_BACKEND_MEMORY_SYNC_IO *Io);
+VOID AppleAgxScheduleSubmissionWorkerForFirmwareWake(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AppleAgxWindowsBackendStart(_Inout_ APPLE_AGX_ADAPTER *Adapter);
@@ -332,7 +448,7 @@ NTSTATUS AppleAgxSubmitPagingCommand(
 BOOLEAN AppleAgxCompleteSubmission(
     _Inout_ APPLE_AGX_ADAPTER *Adapter, _In_ UINT SubmissionFenceId,
     _In_ UINT NodeOrdinal, _In_ UINT EngineOrdinal);
-void AppleAgxBackendCompleteWindows(
+BOOLEAN AppleAgxBackendCompleteWindows(
     _In_ void *Context, _In_ APPLE_AGX_U32 SubmissionFence,
     _In_ APPLE_AGX_U32 NodeOrdinal, _In_ APPLE_AGX_U32 EngineOrdinal,
     _In_ APPLE_AGX_BACKEND_COMPLETION_STATUS Status);
@@ -443,6 +559,24 @@ NTSTATUS AppleAgxWindowsUatPublicationInitialize(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _Out_ APPLE_AGX_WINDOWS_UAT_PUBLICATION *Publication,
     _Out_ APPLE_AGX_UAT_PUBLICATION_IO *Io);
+NTSTATUS AppleAgxWindowsPlatformTransportInitialize(
+    _In_ const APPLE_AGX_CHANNEL_MEMORY_OWNER *Channels,
+    _In_ const APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *Render,
+    _In_ const APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS *HardwareOps,
+    _Out_ APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *Transport,
+    _Out_ APPLE_AGX_PLATFORM_TRANSPORT_IO *Io);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsPlatformOwnerInitialize(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ const APPLE_AGX_WINDOWS_PLATFORM_OWNER_CONFIG *Config);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsPlatformOwnerDestroy(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsBuildPlatformOwnerConfig(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _In_ PCM_RESOURCE_LIST TranslatedResources,
+    _Out_ APPLE_AGX_WINDOWS_PLATFORM_OWNER_CONFIG *Config);
 NTSTATUS AppleAgxReadConfigSnapshot(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _In_ PHYSICAL_ADDRESS PowerBrokerAddress,

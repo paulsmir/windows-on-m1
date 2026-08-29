@@ -247,6 +247,38 @@ static void TestSendAndReceiveRequireOnlyTheirOwnCallbacks(void) {
   assert(message.Endpoint == 0x21u);
 }
 
+static void TestTryReceiveIsNonBlockingAndDistinguishesEmpty(void) {
+  FAKE_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_ASC_MESSAGE message;
+  APPLE_AGX_ASC_BOOL received = APPLE_AGX_ASC_TRUE;
+
+  memset(&fake, 0, sizeof(fake));
+  fake.Read32Values[0] = APPLE_AGX_ASC_MAILBOX_EMPTY;
+  io = MakeIo(&fake);
+  io.NowMs = 0;
+  assert(AppleAgxAscTryReceive(&io, &message, &received) ==
+         AppleAgxAscResultOk);
+  assert(received == APPLE_AGX_ASC_FALSE);
+  assert(fake.Read32Count == 1u);
+  assert(fake.Read64Count == 0u);
+
+  memset(&fake, 0, sizeof(fake));
+  fake.Read32Values[0] = 0u;
+  fake.Read64Values[0] = 0x4200000000001234ULL;
+  fake.Read64Values[1] = 0x20u;
+  io = MakeIo(&fake);
+  io.NowMs = 0;
+  received = APPLE_AGX_ASC_FALSE;
+  assert(AppleAgxAscTryReceive(&io, &message, &received) ==
+         AppleAgxAscResultOk);
+  assert(received == APPLE_AGX_ASC_TRUE);
+  assert(message.Payload == 0x4200000000001234ULL);
+  assert(message.Endpoint == 0x20u);
+  assert(fake.Read32Count == 1u);
+  assert(fake.Read64Count == 2u);
+}
+
 int main(void) {
   TestReadCpuStatusUsesTypedOffset();
   TestReadMailboxControlsUseTypedOffsets();
@@ -257,5 +289,6 @@ int main(void) {
   TestReceiveWaitsForMessageAndExtractsEndpoint();
   TestBoundedWaitAndTransportFailures();
   TestSendAndReceiveRequireOnlyTheirOwnCallbacks();
+  TestTryReceiveIsNonBlockingAndDistinguishesEmpty();
   return 0;
 }

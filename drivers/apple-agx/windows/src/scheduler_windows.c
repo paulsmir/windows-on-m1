@@ -229,21 +229,35 @@ static VOID AppleAgxSubmissionWorker(_In_ PDEVICE_OBJECT DeviceObject,
   }
 }
 
-void AppleAgxBackendCompleteWindows(
+BOOLEAN AppleAgxBackendCompleteWindows(
     _In_ void *Context, _In_ APPLE_AGX_U32 SubmissionFence,
     _In_ APPLE_AGX_U32 NodeOrdinal, _In_ APPLE_AGX_U32 EngineOrdinal,
     _In_ APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Context;
+  BOOLEAN completed;
 
   if (adapter == NULL)
-    return;
-  if (Status == AppleAgxBackendCompletionSuccess) {
-    (void)AppleAgxCompleteSubmission(adapter, SubmissionFence, NodeOrdinal,
-                                     EngineOrdinal);
-  } else {
-    AppleAgxFaultSubmission(adapter, SubmissionFence);
+    return FALSE;
+  if (Status != AppleAgxBackendCompletionSuccess) {
+    /*
+     * A backend fault is not a completed Windows packet.  Keep the FIFO head
+     * owned by dxgkrnl and force the passive reset path; silently removing it
+     * would lose a scheduler-owned fence without a TDR notification.
+     */
+    InterlockedExchange(&adapter->ResetRequested, 1);
+    return FALSE;
+  }
+  completed = AppleAgxCompleteSubmission(adapter, SubmissionFence,
+                                          NodeOrdinal, EngineOrdinal);
+  if (!completed)
+    return FALSE;
+  if (!AppleAgxBackendMemoryBridgeMarkCompleted(
+          &adapter->BackendMemory, SubmissionFence)) {
+    InterlockedExchange(&adapter->ResetRequested, 1);
+    return FALSE;
   }
   AppleAgxScheduleSubmissionWorker(adapter);
+  return TRUE;
 }
 
 typedef struct _APPLE_AGX_PREEMPTION_NOTIFICATION {

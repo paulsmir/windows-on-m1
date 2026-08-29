@@ -30,8 +30,14 @@ class WindowsPlatformProviderContractTest(unittest.TestCase):
             "apple_agx_g13_queue_provider.c",
             "apple_agx_platform_composer.c",
             "apple_agx_platform_provider.c",
+            "apple_agx_render_shared_memory.c",
         ):
             self.assertIn(name, project)
+
+    def test_new_provider_lifetime_inputs_fail_early(self):
+        source = (WINDOWS / "src" / "platform_provider_windows.c").read_text()
+        self.assertIn("Config->RenderSharedMemory == NULL", source)
+        self.assertIn("Config->Transport.NowTicks == NULL", source)
 
 
 if __name__ == "__main__":

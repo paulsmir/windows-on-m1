@@ -303,3 +303,4 @@ APPLE_AGX_BACKEND_BOOL AppleAgxRenderProviderRelocate(
       &staged.Parameters, staged.Objects, staged.ObjectCount,
       staged.Relocations, staged.RelocationCount, Job);
 }
+

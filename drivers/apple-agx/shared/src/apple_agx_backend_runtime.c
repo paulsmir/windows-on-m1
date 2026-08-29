@@ -179,8 +179,17 @@ static APPLE_AGX_BOOL AppleAgxBackendSubmissionValid(
 
 static APPLE_AGX_BOOL
 AppleAgxBackendJobValid(const APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
-  return Job->TaWorkAddress != 0ULL && Job->D3WorkAddress != 0ULL &&
-         Job->TaExpectedStamp != 0u && Job->D3ExpectedStamp != 0u;
+  APPLE_AGX_U32 index;
+  if (Job->TaWorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Job->D3WorkAddressCount != APPLE_AGX_BACKEND_QUEUE_WORK_COUNT ||
+      Job->TaExpectedStamp == 0u || Job->D3ExpectedStamp == 0u)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < APPLE_AGX_BACKEND_QUEUE_WORK_COUNT; ++index) {
+    if (Job->TaWorkAddresses[index] == 0ULL ||
+        Job->D3WorkAddresses[index] == 0ULL)
+      return APPLE_AGX_FALSE;
+  }
+  return APPLE_AGX_TRUE;
 }
 
 APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeSubmit(
@@ -288,10 +297,13 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeObserve(
                   : Runtime->Io.Queues.Stop(
                         Runtime->Io.Context,
                         Runtime->PendingSubmission.Submission.Fence);
+    if (!stopped) {
+      Runtime->Phase = AppleAgxBackendRuntimeFailed;
+      return AppleAgxBackendRuntimeResultCleanupFailed;
+    }
     AppleAgxBackendTerminal(Runtime, completionStatus,
                             AppleAgxBackendRuntimeFailed);
-    return stopped ? AppleAgxBackendRuntimeResultFaulted
-                   : AppleAgxBackendRuntimeResultCleanupFailed;
+    return AppleAgxBackendRuntimeResultFaulted;
   }
 
   if (Observation->Queue == AppleAgxBackendQueueTa) {
@@ -337,12 +349,18 @@ APPLE_AGX_BACKEND_RUNTIME_RESULT AppleAgxBackendRuntimeStop(
   if (Runtime->QueuesCreated) {
     APPLE_AGX_BOOL stopped =
         Runtime->Io.Queues.Stop(Runtime->Io.Context, pendingFence);
-    if (!stopped)
-      cleanupFailed = APPLE_AGX_TRUE;
+    if (!stopped) {
+      /*
+       * A failed stop is not a teardown receipt.  Keep every DMA-visible
+       * owner and the exact pending fence intact so a later proven stop or
+       * whole-device recovery can retry without use-after-free.
+       */
+      Runtime->Phase = AppleAgxBackendRuntimeFailed;
+      return AppleAgxBackendRuntimeResultCleanupFailed;
+    }
     if (pendingFence != 0u)
       AppleAgxBackendTerminal(Runtime,
-                              stopped ? AppleAgxBackendCompletionCancelled
-                                      : AppleAgxBackendCompletionFaulted,
+                              AppleAgxBackendCompletionCancelled,
                               AppleAgxBackendRuntimeStopping);
     if (!Runtime->Io.Queues.Destroy(Runtime->Io.Context))
       cleanupFailed = APPLE_AGX_TRUE;

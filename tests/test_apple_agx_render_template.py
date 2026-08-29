@@ -20,6 +20,7 @@ class AppleAgxRenderTemplateTests(unittest.TestCase):
                 "-I", str(SHARED / "include"),
                 str(SHARED / "tests" / "apple_agx_render_template_test.c"),
                 str(SHARED / "src" / "apple_agx_render_template.generated.c"),
+                str(SHARED / "src" / "apple_agx_exp208_adapter.c"),
                 "-o", str(binary),
             ]
             subprocess.run(command, check=True, cwd=ROOT)

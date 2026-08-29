@@ -5,7 +5,9 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsPlatformFlushForDevice(
   APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *transport = Context;
   if (transport == NULL || !transport->Initialized ||
       !AppleAgxPlatformTransportValidateFlushForDevice(
-          &transport->Memory, Address, Bytes))
+          &transport->Memory, Address, Bytes) ||
+      !transport->HardwareOps.FlushForDevice(
+          transport->HardwareOps.Context, Address, Bytes))
     return APPLE_AGX_BACKEND_FALSE;
   KeMemoryBarrier();
   return APPLE_AGX_BACKEND_TRUE;
@@ -16,7 +18,9 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsPlatformFlushForCpu(
   APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *transport = Context;
   if (transport == NULL || !transport->Initialized ||
       !AppleAgxPlatformTransportValidateFlushForCpu(
-          &transport->Memory, Address, Bytes))
+          &transport->Memory, Address, Bytes) ||
+      !transport->HardwareOps.FlushForCpu(
+          transport->HardwareOps.Context, Address, Bytes))
     return APPLE_AGX_BACKEND_FALSE;
   KeMemoryBarrier();
   return APPLE_AGX_BACKEND_TRUE;
@@ -58,18 +62,23 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsPlatformReadU32(
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsPlatformRingDoorbell(
     void *Context, APPLE_AGX_BACKEND_U32 Doorbell) {
-  UNREFERENCED_PARAMETER(Context);
-  UNREFERENCED_PARAMETER(Doorbell);
-  /* Requires the retained running RTKit endpoint owner. */
-  return APPLE_AGX_BACKEND_FALSE;
+  APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *transport = Context;
+  if (transport == NULL || !transport->Initialized ||
+      (Doorbell != APPLE_AGX_PLATFORM_TA_DOORBELL &&
+       Doorbell != APPLE_AGX_PLATFORM_D3_DOORBELL &&
+       Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL))
+    return APPLE_AGX_BACKEND_FALSE;
+  return transport->HardwareOps.RingDoorbell(
+      transport->HardwareOps.Context, Doorbell);
 }
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsPlatformQuiesce(
     void *Context, APPLE_AGX_BACKEND_U32 Fence) {
-  UNREFERENCED_PARAMETER(Context);
-  UNREFERENCED_PARAMETER(Fence);
-  /* A pointer rebase is not proof that firmware stopped DMA. */
-  return APPLE_AGX_BACKEND_FALSE;
+  APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *transport = Context;
+  if (transport == NULL || !transport->Initialized || Fence == 0u)
+    return APPLE_AGX_BACKEND_FALSE;
+  return transport->HardwareOps.Quiesce(
+      transport->HardwareOps.Context, Fence);
 }
 
 static APPLE_AGX_BACKEND_U64 AppleAgxWindowsPlatformNowTicks(void *Context) {
@@ -82,9 +91,14 @@ static APPLE_AGX_BACKEND_U64 AppleAgxWindowsPlatformNowTicks(void *Context) {
 _Use_decl_annotations_ NTSTATUS AppleAgxWindowsPlatformTransportInitialize(
     const APPLE_AGX_CHANNEL_MEMORY_OWNER *Channels,
     const APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *Render,
+    const APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT_OPS *HardwareOps,
     APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT *Transport,
     APPLE_AGX_PLATFORM_TRANSPORT_IO *Io) {
-  if (Channels == NULL || Render == NULL || Transport == NULL || Io == NULL ||
+  if (Channels == NULL || Render == NULL || HardwareOps == NULL ||
+      Transport == NULL || Io == NULL || HardwareOps->Context == NULL ||
+      HardwareOps->FlushForDevice == NULL ||
+      HardwareOps->FlushForCpu == NULL ||
+      HardwareOps->RingDoorbell == NULL || HardwareOps->Quiesce == NULL ||
       !Channels->Initialized || !Channels->Built ||
       Channels->ObjectCount != APPLE_AGX_CHANNEL_MEMORY_OBJECT_COUNT ||
       !Render->Initialized || !Render->Built ||
@@ -94,6 +108,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsPlatformTransportInitialize(
   RtlZeroMemory(Io, sizeof(*Io));
   Transport->Memory.Channels = Channels;
   Transport->Memory.Render = Render;
+  Transport->HardwareOps = *HardwareOps;
   Transport->Initialized = TRUE;
   Io->Context = Transport;
   Io->FlushForDevice = AppleAgxWindowsPlatformFlushForDevice;

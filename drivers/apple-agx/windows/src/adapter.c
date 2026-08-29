@@ -578,13 +578,10 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryAdapterInfo(
       caps = (DXGK_DRIVERCAPS *)QueryAdapterInfo->pOutputData;
       RtlZeroMemory(caps, sizeof(*caps));
       /*
-       * The current render-only adapter exposes one independently resettable
-       * engine and a software-completing render queue.  Advertise the context,
-       * RenderKm and fence-completion group atomically.  The queue completes
-       * each DMA buffer synchronously and the preemption DDI prevents any
-       * later queued DMA buffer from starting, so DMA-buffer-boundary
-       * graphics preemption is the coarsest truthful capability.  Compute,
-       * cancellation, paging and virtual submission remain disabled.
+       * The current full-graphics path exposes one engine and ordered fence
+       * completion.  It cannot yet stop an already published AGX job or
+       * recover the engine after timeout, so preemption and per-engine TDR
+       * must remain disabled even though the mandatory DDIs are registered.
        */
       caps->HighestAcceptableAddress.QuadPart = -1;
       /* Reserved for interface versions Windows 7 and newer. */
@@ -592,9 +589,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryAdapterInfo(
       caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
       caps->MaxAllocationListSlotId = 5u;
       caps->SchedulingCaps.MultiEngineAware = 1;
-      caps->SchedulingCaps.PreemptionAware = 1;
+      caps->SchedulingCaps.PreemptionAware = 0;
       caps->PreemptionCaps.GraphicsPreemptionGranularity =
-          D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+          D3DKMDT_GRAPHICS_PREEMPTION_NONE;
       caps->PreemptionCaps.ComputePreemptionGranularity =
           D3DKMDT_COMPUTE_PREEMPTION_NONE;
       /*
@@ -610,7 +607,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryAdapterInfo(
        * coherent contract, so keep the capability truthfully disabled.
        */
       caps->PresentationCaps.SupportKernelModeCommandBuffer = 0;
-      caps->SupportPerEngineTDR = TRUE;
+      caps->SupportPerEngineTDR = FALSE;
       /* Logical ADL/IOMMU remapping is not implemented. */
       caps->MemoryManagementCaps.MapAperture2Supported = 0;
       status = STATUS_SUCCESS;

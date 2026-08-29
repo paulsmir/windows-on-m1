@@ -149,7 +149,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionBegin(
 _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionEnd(
     PDXGKRNL_INTERFACE DxgkInterface, APPLE_AGX_POWER_SESSION *Session) {
   APPLE_AGX_POWER_IO io;
-  NTSTATUS releaseStatus = STATUS_SUCCESS;
   NTSTATUS unmapStatus;
 
   if (DxgkInterface == NULL || Session == NULL || Session->Base == NULL ||
@@ -159,11 +158,13 @@ _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionEnd(
   if (Session->Powered) {
     AppleAgxPowerSessionIo(Session, &io);
     if (!AppleAgxPowerRelease(&io))
-      releaseStatus = STATUS_DEVICE_HARDWARE_ERROR;
+      return STATUS_DEVICE_HARDWARE_ERROR;
     Session->Powered = FALSE;
   }
   unmapStatus = DxgkInterface->DxgkCbUnmapMemory(DxgkInterface->DeviceHandle,
                                                   (PVOID)Session->Base);
+  if (!NT_SUCCESS(unmapStatus))
+    return unmapStatus;
   RtlZeroMemory(Session, sizeof(*Session));
-  return NT_SUCCESS(releaseStatus) ? unmapStatus : releaseStatus;
+  return STATUS_SUCCESS;
 }

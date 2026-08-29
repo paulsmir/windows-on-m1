@@ -6,6 +6,10 @@
  * Do not edit by hand; regenerate with generate_agx_render_template.py.
  */
 #define APPLE_AGX_RENDER_TEMPLATE_BYTES 5799936u
+#define APPLE_AGX_RENDER_TEMPLATE_OBJECT_COUNT 73u
+#define APPLE_AGX_RENDER_TEMPLATE_RELOCATION_COUNT 159u
+#define APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX 73u
+#define APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT 74u
 
 typedef struct _APPLE_AGX_RENDER_TEMPLATE_RUN {
   APPLE_AGX_U32 ImageOffset;
@@ -1689,8 +1693,273 @@ static const APPLE_AGX_RENDER_TEMPLATE_RUN AppleAgxRenderTemplateRuns[] = {
   {5480441u, 2869u, 1u},
 };
 
+static const APPLE_AGX_RENDER_TEMPLATE_OBJECT_LAYOUT
+AppleAgxRenderTemplateLayouts[APPLE_AGX_RENDER_TEMPLATE_OBJECT_COUNT] = {
+  {0u, "GPUContextData", 0u, 0xffffffa0006affc0ULL, 0x80ee97fc0ULL, 0u, 0x1503800000ULL, 64u},
+  {1u, "BufferManagerInfo", 0u, 0xffffffa0006f3f44ULL, 0x80eecbf44ULL, 32768u, 0x1503808000ULL, 188u},
+  {2u, "unk_emptybuf", 0u, 0xffffffa000737fc0ULL, 0x80f0cffc0ULL, 65536u, 0x1503810000ULL, 64u},
+  {3u, "CommandQueueInfo", 0u, 0xffffffa00077bf48ULL, 0x80f0d7f48ULL, 98304u, 0x1503818000ULL, 184u},
+  {4u, "GPUWorkQueue.RB", 0u, 0xffffffa0007bd800ULL, 0x80f0dd800ULL, 131072u, 0x1503820000ULL, 10240u},
+  {5u, "GPUWorkQueue.gpu_buf", 0u, 0xffffffa0008013e8ULL, 0x80f0e13e8ULL, 163840u, 0x1503828000ULL, 11288u},
+  {6u, "CommandQueueInfo", 0u, 0xffffffa000847f48ULL, 0x80f0e7f48ULL, 196608u, 0x1503830000ULL, 184u},
+  {7u, "GPUWorkQueue.RB", 0u, 0xffffffa000889800ULL, 0x80f0ed800ULL, 229376u, 0x1503838000ULL, 10240u},
+  {8u, "GPUWorkQueue.gpu_buf", 0u, 0xffffffa0008cd3e8ULL, 0x80f0f13e8ULL, 262144u, 0x1503840000ULL, 11288u},
+  {9u, "TA stamp 2", 0u, 0xffffffa000913ffcULL, 0x80f0fbffcULL, 294912u, 0x1503848000ULL, 4u},
+  {10u, "3D stamp 2", 0u, 0xffffffa000957ffcULL, 0x80f103ffcULL, 327680u, 0x1503850000ULL, 4u},
+  {11u, "EventControl", 0u, 0xffffffa00099bf50ULL, 0x80f107f50ULL, 360448u, 0x1503858000ULL, 176u},
+  {12u, "event_count", 0u, 0xffffffa0009dfffcULL, 0x80f10bffcULL, 393216u, 0x1503860000ULL, 4u},
+  {13u, "BufferThing", 0u, 0xffffffa000a23fb8ULL, 0x80f183fb8ULL, 425984u, 0x1503868000ULL, 72u},
+  {14u, "WorkCommandBarrier", 0u, 0xffffffa000a67fe0ULL, 0x80f187fe0ULL, 458752u, 0x1503870000ULL, 32u},
+  {15u, "GPUMicroSequence", 0u, 0xffffffa000aab000ULL, 0x80f193000ULL, 491520u, 0x1503878000ULL, 4096u},
+  {16u, "WorkCommandInitBM", 0u, 0xffffffa000aeffe0ULL, 0x80f197fe0ULL, 524288u, 0x1503880000ULL, 32u},
+  {17u, "GPUMicroSequence", 0u, 0xffffffa000b33000ULL, 0x80f19f000ULL, 557056u, 0x1503888000ULL, 4096u},
+  {18u, "WorkCommand3D", 0u, 0xffffffa020003680ULL, 0x80f18b680ULL, 589824u, 0x1503890000ULL, 2420u},
+  {19u, "WorkCommandTA", 0u, 0xffffffa0200479e0ULL, 0x80f19b9e0ULL, 622592u, 0x1503898000ULL, 1564u},
+  {20u, "BufferManagerBlockControl", 0u, 0xffffffa040927fc0ULL, 0x80ee9bfc0ULL, 655360u, 0x15038a0000ULL, 64u},
+  {21u, "BufferManagerCounter", 0u, 0xffffffa04096bfc0ULL, 0x80ee9ffc0ULL, 688128u, 0x15038a8000ULL, 64u},
+  {22u, "BufferManagerMisc", 0u, 0xffffffa0409affc0ULL, 0x80eea3fc0ULL, 720896u, 0x15038b0000ULL, 64u},
+  {23u, "JobList", 0u, 0xffffffa0409f3fe8ULL, 0x80f0d3fe8ULL, 753664u, 0x15038b8000ULL, 24u},
+  {24u, "CommandQueuePointers", 0u, 0xffffffa040a37fa0ULL, 0x80f0dbfa0ULL, 786432u, 0x15038c0000ULL, 96u},
+  {25u, "CommandQueuePointers", 0u, 0xffffffa040a7bfa0ULL, 0x80f0ebfa0ULL, 819200u, 0x15038c8000ULL, 96u},
+  {26u, "TA stamp 1", 0u, 0xffffffa040abfffcULL, 0x80f0f7ffcULL, 851968u, 0x15038d0000ULL, 4u},
+  {27u, "3D stamp 1", 0u, 0xffffffa040b03ffcULL, 0x80f0ffffcULL, 884736u, 0x15038d8000ULL, 4u},
+  {28u, "3D timestamp start", 0u, 0xffffffa040b47ff8ULL, 0x80f10fff8ULL, 917504u, 0x15038e0000ULL, 8u},
+  {29u, "3D timestamp end", 0u, 0xffffffa040b8bff8ULL, 0x80f113ff8ULL, 950272u, 0x15038e8000ULL, 8u},
+  {30u, "TA timestamp start", 0u, 0xffffffa040bcfff8ULL, 0x80f117ff8ULL, 983040u, 0x15038f0000ULL, 8u},
+  {31u, "TA timestamp end", 0u, 0xffffffa040c13ff8ULL, 0x80f11bff8ULL, 1015808u, 0x15038f8000ULL, 8u},
+  {32u, "3D user timestamp start", 0u, 0xffffffa071003ff8ULL, 0x80f11fff8ULL, 1048576u, 0x1503900000ULL, 8u},
+  {33u, "3D user timestamp end", 0u, 0xffffffa07100bff8ULL, 0x80f123ff8ULL, 1081344u, 0x1503908000ULL, 8u},
+  {34u, "TA timestamp start", 0u, 0xffffffa071013ff8ULL, 0x80f127ff8ULL, 1114112u, 0x1503910000ULL, 8u},
+  {35u, "TA timestamp end", 0u, 0xffffffa07101bff8ULL, 0x80f12bff8ULL, 1146880u, 0x1503918000ULL, 8u},
+  {36u, "GBM offset 0xfffb8000", 63u, 0x1500000000ULL, 0x80ec8c000ULL, 1179648u, 0x1503920000ULL, 262144u},
+  {37u, "GBM offset 0xffef8000", 63u, 0x1500044000ULL, 0x80ed10000ULL, 1441792u, 0x1503960000ULL, 524288u},
+  {38u, "GBM offset 0xffe78000", 63u, 0x15000c8000ULL, 0x80ed90000ULL, 1966080u, 0x15039e0000ULL, 524288u},
+  {39u, "GBM offset 0xffdf8000", 63u, 0x150014c000ULL, 0x80ee10000ULL, 2490368u, 0x1503a60000ULL, 524288u},
+  {40u, "GBM offset 0xffdf4000", 63u, 0x15001d0000ULL, 0x80ee90000ULL, 3014656u, 0x1503ae0000ULL, 16384u},
+  {41u, "BM PageList", 63u, 0x1600000000ULL, 0x80eea4000ULL, 3047424u, 0x1503ae8000ULL, 65536u},
+  {42u, "BM BlockList", 63u, 0x1600018000ULL, 0x80eeb8000ULL, 3112960u, 0x1503af8000ULL, 32768u},
+  {43u, "BM Block", 63u, 0x1600028000ULL, 0x80eecc000ULL, 3145728u, 0x1503b00000ULL, 131072u},
+  {44u, "BM Block", 63u, 0x1600050000ULL, 0x80eeec000ULL, 3276800u, 0x1503b20000ULL, 131072u},
+  {45u, "BM Block", 63u, 0x1600078000ULL, 0x80ef0c000ULL, 3407872u, 0x1503b40000ULL, 131072u},
+  {46u, "BM Block", 63u, 0x16000a0000ULL, 0x80ef2c000ULL, 3538944u, 0x1503b60000ULL, 131072u},
+  {47u, "BM Block", 63u, 0x16000c8000ULL, 0x80ef4c000ULL, 3670016u, 0x1503b80000ULL, 131072u},
+  {48u, "BM Block", 63u, 0x16000f0000ULL, 0x80ef6c000ULL, 3801088u, 0x1503ba0000ULL, 131072u},
+  {49u, "BM Block", 63u, 0x1600118000ULL, 0x80ef8c000ULL, 3932160u, 0x1503bc0000ULL, 131072u},
+  {50u, "BM Block", 63u, 0x1600140000ULL, 0x80efac000ULL, 4063232u, 0x1503be0000ULL, 131072u},
+  {51u, "BM Block", 63u, 0x1600168000ULL, 0x80efcc000ULL, 4194304u, 0x1503c00000ULL, 131072u},
+  {52u, "BM Block", 63u, 0x1600190000ULL, 0x80efec000ULL, 4325376u, 0x1503c20000ULL, 131072u},
+  {53u, "BM Block", 63u, 0x16001b8000ULL, 0x80f00c000ULL, 4456448u, 0x1503c40000ULL, 131072u},
+  {54u, "BM Block", 63u, 0x16001e0000ULL, 0x80f02c000ULL, 4587520u, 0x1503c60000ULL, 131072u},
+  {55u, "BM Block", 63u, 0x1600208000ULL, 0x80f04c000ULL, 4718592u, 0x1503c80000ULL, 131072u},
+  {56u, "BM Block", 63u, 0x1600230000ULL, 0x80f06c000ULL, 4849664u, 0x1503ca0000ULL, 131072u},
+  {57u, "BM Block", 63u, 0x1600258000ULL, 0x80f08c000ULL, 4980736u, 0x1503cc0000ULL, 131072u},
+  {58u, "BM Block", 63u, 0x1600280000ULL, 0x80f0ac000ULL, 5111808u, 0x1503ce0000ULL, 131072u},
+  {59u, "Aux FB thing", 63u, 0x16002a8000ULL, 0x80f12c000ULL, 5242880u, 0x1503d00000ULL, 131072u},
+  {60u, "Deflake 1", 63u, 0x16002d1600ULL, 0x80f14d600ULL, 5373952u, 0x1503d20000ULL, 10752u},
+  {61u, "Deflake 2", 63u, 0x16002dac00ULL, 0x80f152c00ULL, 5406720u, 0x1503d28000ULL, 5120u},
+  {62u, "Deflake 3", 63u, 0x16002e3f00ULL, 0x80f157f00ULL, 5439488u, 0x1503d30000ULL, 256u},
+  {63u, "Unknown Buffer", 63u, 0x16002e8000ULL, 0x80f158000ULL, 5472256u, 0x1503d38000ULL, 16384u},
+  {64u, "TPC", 63u, 0x16002f0000ULL, 0x80f15c000ULL, 5505024u, 0x1503d40000ULL, 16384u},
+  {65u, "TVB Tilemap", 63u, 0x16002fbb00ULL, 0x80f163b00ULL, 5537792u, 0x1503d48000ULL, 1280u},
+  {66u, "TVB Heap Meta", 63u, 0x1600303e00ULL, 0x80f167e00ULL, 5570560u, 0x1503d50000ULL, 512u},
+  {67u, "Unk tile buf 1", 63u, 0x1600309800ULL, 0x80f169800ULL, 5603328u, 0x1503d58000ULL, 10240u},
+  {68u, "Unk tile buf 2", 63u, 0x1600313fe0ULL, 0x80f16ffe0ULL, 5636096u, 0x1503d60000ULL, 32u},
+  {69u, "Unk tile buf 3", 63u, 0x160031b380ULL, 0x80f173380ULL, 5668864u, 0x1503d68000ULL, 3200u},
+  {70u, "Unk tile buf 4", 63u, 0x1600322c00ULL, 0x80f176c00ULL, 5701632u, 0x1503d70000ULL, 5120u},
+  {71u, "Unk tile buf 5", 63u, 0x160032be80ULL, 0x80f17be80ULL, 5734400u, 0x1503d78000ULL, 384u},
+  {72u, "BufferThing.unkptr_18", 63u, 0x1600333f80ULL, 0x80f17ff80ULL, 5767168u, 0x1503d80000ULL, 128u},
+};
+
+static const APPLE_AGX_EXP208_RELOCATION
+AppleAgxRenderTemplateRelocationData[APPLE_AGX_RENDER_TEMPLATE_RELOCATION_COUNT] = {
+  {1u, 28u, 41u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {1u, 56u, 42u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {1u, 64u, 20u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {1u, 100u, 21u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {3u, 0u, 24u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {3u, 8u, 4u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {3u, 16u, 23u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {3u, 24u, 5u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {3u, 164u, 0u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {4u, 0u, 14u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {4u, 8u, 18u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {6u, 0u, 25u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {6u, 8u, 7u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {6u, 16u, 23u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {6u, 24u, 8u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {6u, 164u, 0u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {7u, 0u, 16u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {7u, 8u, 19u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {11u, 0u, 12u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {13u, 24u, 72u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {13u, 44u, 22u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {14u, 4u, 9u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 4u, 18u, 968u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 12u, 18u, 128u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 20u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 36u, 18u, 2184u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 44u, 18u, 2188u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 52u, 18u, 2248u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 60u, 3u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 68u, 18u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 108u, 18u, 1904u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 116u, 18u, 2304u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 148u, 40u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 420u, 11u, 168u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 432u, 18u, 2328u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 440u, 18u, 2336u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 456u, 3u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 464u, 18u, 2352u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 472u, 18u, 2377u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 496u, 18u, 2328u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 504u, 18u, 2336u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 520u, 3u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 528u, 18u, 2352u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 536u, 18u, 2377u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 564u, 10u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 580u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 588u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 612u, 18u, 2248u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 620u, 18u, 2184u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 628u, 3u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 636u, 18u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {15u, 652u, 18u, 1904u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {16u, 20u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 4u, 19u, 964u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 12u, 19u, 64u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 20u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 28u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 44u, 6u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 84u, 19u, 1160u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 92u, 19u, 1436u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 384u, 11u, 168u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 400u, 19u, 1460u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 408u, 19u, 1468u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 424u, 6u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 432u, 19u, 1484u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 440u, 19u, 1509u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 464u, 19u, 1460u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 472u, 19u, 1468u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 488u, 6u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 496u, 19u, 1484u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 504u, 19u, 1509u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 524u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 532u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 548u, 6u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 564u, 19u, 1160u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {17u, 580u, 9u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 20u, 15u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 32u, 11u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 40u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 48u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 56u, 2u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 64u, 65u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 160u, 38u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 168u, 39u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 352u, 65u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 360u, 66u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 376u, 66u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 392u, 59u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 1208u, 39u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 1224u, 38u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2220u, 63u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2260u, 27u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2268u, 10u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2336u, 28u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2344u, 29u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2352u, 32u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {18u, 2360u, 33u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 20u, 11u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 36u, 1u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 44u, 13u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 52u, 2u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 80u, 65u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 88u, 67u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 96u, 64u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 104u, 66u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationTaFlaggedGpuVa, 0x8000000000000000ULL},
+  {19u, 128u, 68u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationTaFlaggedGpuVa, 0x4000000000000ULL},
+  {19u, 152u, 66u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 176u, 60u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 184u, 61u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 200u, 62u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationTaFlaggedGpuVa, 0x4000000000000ULL},
+  {19u, 208u, 37u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 216u, 69u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 224u, 70u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 296u, 71u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationTaFlaggedGpuVa, 0x3000000000000000ULL},
+  {19u, 1124u, 64u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1140u, 17u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1196u, 60u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1352u, 63u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1392u, 26u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1400u, 9u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1468u, 30u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1476u, 31u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1484u, 34u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {19u, 1492u, 35u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {23u, 8u, 23u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {41u, 0u, 43u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 16u, 44u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 32u, 45u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 48u, 46u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 64u, 47u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 80u, 48u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 96u, 49u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 112u, 50u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 128u, 51u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 144u, 52u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 160u, 53u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 176u, 54u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 192u, 55u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 208u, 56u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 224u, 57u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {41u, 240u, 58u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 0u, 43u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 8u, 44u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 16u, 45u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 24u, 46u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 32u, 47u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 40u, 48u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 48u, 49u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 56u, 50u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 64u, 51u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 72u, 52u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 80u, 53u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 88u, 54u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 96u, 55u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 104u, 56u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 112u, 57u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {42u, 120u, 58u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationGpuVaPage32kU32, 0x0ULL},
+  {63u, 156u, 36u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+  {63u, 164u, 41u, 0u, AppleAgxExp208RelocationGpuVa, AppleAgxExp208RelocationExactU64, 0x0ULL},
+};
+
 APPLE_AGX_U32 AppleAgxRenderTemplateBytes(void) {
   return APPLE_AGX_RENDER_TEMPLATE_BYTES;
+}
+
+APPLE_AGX_U32 AppleAgxRenderTemplateObjectCount(void) {
+  return APPLE_AGX_RENDER_TEMPLATE_OBJECT_COUNT;
+}
+
+APPLE_AGX_U32 AppleAgxRenderTemplateRuntimeObjectCount(void) {
+  return APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT;
+}
+
+APPLE_AGX_U32 AppleAgxRenderTemplateArenaObjectIndex(void) {
+  return APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX;
+}
+
+APPLE_AGX_U32 AppleAgxRenderTemplateRelocationCount(void) {
+  return APPLE_AGX_RENDER_TEMPLATE_RELOCATION_COUNT;
+}
+
+const APPLE_AGX_RENDER_TEMPLATE_OBJECT_LAYOUT *
+AppleAgxRenderTemplateObjectLayouts(void) {
+  return AppleAgxRenderTemplateLayouts;
+}
+
+const APPLE_AGX_EXP208_RELOCATION *AppleAgxRenderTemplateRelocations(void) {
+  return AppleAgxRenderTemplateRelocationData;
 }
 
 APPLE_AGX_BOOL AppleAgxRenderTemplateMaterialize(
@@ -1719,5 +1988,40 @@ APPLE_AGX_BOOL AppleAgxRenderTemplateMaterialize(
   Roots->Ta[1] = 0x1503898000ULL;
   Roots->D3[0] = 0x1503870000ULL;
   Roots->D3[1] = 0x1503890000ULL;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxRenderTemplateBuildRelocationObjects(
+    void *Arena, APPLE_AGX_U32 ArenaCapacity,
+    APPLE_AGX_U64 ArenaPhysicalAddress,
+    APPLE_AGX_EXP208_RELOCATION_OBJECT *Objects,
+    APPLE_AGX_U32 ObjectCapacity) {
+  unsigned char *arena = (unsigned char *)Arena;
+  APPLE_AGX_U32 index;
+  const APPLE_AGX_U64 maximumAddress = ~(APPLE_AGX_U64)0;
+
+  if (arena == (void *)0 || Objects == (void *)0 ||
+      ArenaCapacity < APPLE_AGX_RENDER_TEMPLATE_BYTES ||
+      ObjectCapacity < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT ||
+      ArenaPhysicalAddress >
+          maximumAddress - APPLE_AGX_RENDER_TEMPLATE_BYTES)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < APPLE_AGX_RENDER_TEMPLATE_OBJECT_COUNT;
+       ++index) {
+    const APPLE_AGX_RENDER_TEMPLATE_OBJECT_LAYOUT *layout =
+        &AppleAgxRenderTemplateLayouts[index];
+    Objects[index].GpuVa = layout->PackedGpuVa;
+    Objects[index].PhysicalAddress =
+        ArenaPhysicalAddress + layout->ArenaOffset;
+    Objects[index].Size = layout->Size;
+    Objects[index].Data = arena + layout->ArenaOffset;
+  }
+  Objects[APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX].GpuVa =
+      APPLE_AGX_RENDER_TEMPLATE_GPU_BASE;
+  Objects[APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX].PhysicalAddress =
+      ArenaPhysicalAddress;
+  Objects[APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX].Size =
+      APPLE_AGX_RENDER_TEMPLATE_BYTES;
+  Objects[APPLE_AGX_RENDER_TEMPLATE_ARENA_OBJECT_INDEX].Data = arena;
   return APPLE_AGX_TRUE;
 }

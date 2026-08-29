@@ -177,9 +177,9 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStop(
 
   cleanup_result = AppleAgxRtkitSessionAscResult(
       AppleAgxAscSetRun(Io, APPLE_AGX_ASC_FALSE));
-  Session->Running = APPLE_AGX_RTKIT_FALSE;
-  AppleAgxRtkitBootInitialize(&Session->Boot);
   if (cleanup_result != AppleAgxRtkitSessionResultOk)
     return AppleAgxRtkitSessionResultCleanupFailed;
+  Session->Running = APPLE_AGX_RTKIT_FALSE;
+  AppleAgxRtkitBootInitialize(&Session->Boot);
   return result;
 }

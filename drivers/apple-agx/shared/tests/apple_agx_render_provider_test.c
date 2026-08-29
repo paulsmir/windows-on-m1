@@ -161,7 +161,8 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
   APPLE_AGX_CONFIG_SNAPSHOT snapshot;
   APPLE_AGX_UAT_ROOTS render_roots;
   FAKE_PUBLICATION publication;
-  APPLE_AGX_EXP208_RELOCATION_OBJECT objects[2];
+  APPLE_AGX_EXP208_RELOCATION_OBJECT objects[
+      APPLE_AGX_EXP208_TA_WORK_OBJECT + 1u];
   APPLE_AGX_EXP208_RELOCATION relocation;
   APPLE_AGX_RENDER_PROVIDER_JOB_CONFIG job_config;
   APPLE_AGX_BACKEND_SUBMISSION submission;
@@ -193,6 +194,14 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
   objects[1].PhysicalAddress = 0x980000000ULL;
   objects[1].Size = sizeof(target);
   objects[1].Data = target;
+  objects[APPLE_AGX_EXP208_D3_BARRIER_OBJECT].GpuVa =
+      APPLE_AGX_EXP208_D3_WORK_ROOT;
+  objects[APPLE_AGX_EXP208_TA_INITBM_OBJECT].GpuVa =
+      APPLE_AGX_EXP208_TA_WORK_ROOT;
+  objects[APPLE_AGX_EXP208_D3_WORK_OBJECT].GpuVa =
+      APPLE_AGX_EXP208_D3_SECONDARY_ROOT;
+  objects[APPLE_AGX_EXP208_TA_WORK_OBJECT].GpuVa =
+      APPLE_AGX_EXP208_TA_SECONDARY_ROOT;
   relocation.SourceObject = 0u;
   relocation.SourceOffset = 0u;
   relocation.TargetObject = 1u;
@@ -217,7 +226,7 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
   job_config.Parameters.TaExpectedDonePointer = 2u;
   job_config.Parameters.D3ExpectedDonePointer = 2u;
   job_config.Objects = objects;
-  job_config.ObjectCount = 2u;
+  job_config.ObjectCount = APPLE_AGX_EXP208_TA_WORK_OBJECT + 1u;
   job_config.ArenaObject = 0u;
   job_config.Relocations = &relocation;
   job_config.RelocationCount = 1u;
@@ -230,8 +239,12 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
       &provider.PreparedRoots, submission_bytes, submission_byte_count,
       &submission, &job));
   assert(get_u64(arena) == objects[1].GpuVa);
-  assert(job.TaWorkAddress == APPLE_AGX_EXP208_TA_WORK_ROOT);
-  assert(job.D3WorkAddress == APPLE_AGX_EXP208_D3_WORK_ROOT);
+  assert(job.TaWorkAddresses[0] == APPLE_AGX_EXP208_TA_WORK_ROOT);
+  assert(job.TaWorkAddresses[1] == APPLE_AGX_EXP208_TA_SECONDARY_ROOT);
+  assert(job.D3WorkAddresses[0] == APPLE_AGX_EXP208_D3_WORK_ROOT);
+  assert(job.D3WorkAddresses[1] == APPLE_AGX_EXP208_D3_SECONDARY_ROOT);
+  assert(job.TaWorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
+  assert(job.D3WorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
   assert(job.TaEvent == 7u && job.D3Event == 8u);
   assert(job.TaExpectedStamp == 0x7a000100u);
   assert(job.D3ExpectedStamp == 0x3d000100u);

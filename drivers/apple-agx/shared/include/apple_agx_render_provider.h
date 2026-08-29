@@ -83,3 +83,4 @@ APPLE_AGX_BACKEND_BOOL AppleAgxRenderProviderRelocate(
     APPLE_AGX_BACKEND_JOB_IMAGE *Job);
 
 #endif /* APPLE_AGX_RENDER_PROVIDER_H */
+

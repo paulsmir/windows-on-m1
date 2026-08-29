@@ -5,6 +5,7 @@
 #include "apple_agx_event_allocator.h"
 #include "apple_agx_g13_codec.h"
 #include "apple_agx_platform_composer.h"
+#include "apple_agx_submission_coordinator.h"
 
 /*
  * Source contract:
@@ -60,12 +61,14 @@ typedef struct _APPLE_AGX_PLATFORM_TRANSPORT_IO {
   APPLE_AGX_BACKEND_BOOL (*PublishU32)(
       void *Context, volatile APPLE_AGX_BACKEND_U32 *Address,
       APPLE_AGX_BACKEND_U32 Value);
-  APPLE_AGX_BACKEND_U32 (*ReadU32)(
-      void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address);
+  APPLE_AGX_BACKEND_BOOL (*ReadU32)(
+      void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address,
+      APPLE_AGX_BACKEND_U32 *Value);
   APPLE_AGX_BACKEND_BOOL (*RingDoorbell)(
       void *Context, APPLE_AGX_BACKEND_U32 Doorbell);
   APPLE_AGX_BACKEND_BOOL (*Quiesce)(
       void *Context, APPLE_AGX_BACKEND_U32 Fence);
+  APPLE_AGX_BACKEND_U64 (*NowTicks)(void *Context);
 } APPLE_AGX_PLATFORM_TRANSPORT_IO;
 
 /*
@@ -79,6 +82,8 @@ typedef struct _APPLE_AGX_PLATFORM_PROVIDER_CONFIG {
   APPLE_AGX_PLATFORM_TRANSPORT_IO Transport;
   const APPLE_AGX_FIRMWARE_IO *Firmware;
   const APPLE_AGX_BACKEND_IO *Render;
+  APPLE_AGX_RENDER_PROVIDER *RenderProvider;
+  APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *RenderSharedMemory;
   APPLE_AGX_BACKEND_RUNTIME *Runtime;
   APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG QueueConfig;
   APPLE_AGX_G13_QUEUE_RUNTIME_IO QueueRuntimeIo;
@@ -90,10 +95,14 @@ typedef struct _APPLE_AGX_PLATFORM_PROVIDER {
   APPLE_AGX_PLATFORM_TRANSPORT_IO Transport;
   APPLE_AGX_G13_QUEUE_RUNTIME_IO CallerQueueRuntimeIo;
   APPLE_AGX_G13_QUEUE_PROVIDER QueueProvider;
+  APPLE_AGX_SUBMISSION_COORDINATOR SubmissionCoordinator;
   APPLE_AGX_PLATFORM_COMPOSER Composer;
   APPLE_AGX_EVENT_ALLOCATOR EventAllocator;
   APPLE_AGX_EVENT_PAIR EventPair;
   APPLE_AGX_BACKEND_RUNTIME *Runtime;
+  APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *RenderSharedMemory;
+  APPLE_AGX_BACKEND_IO CallerRenderIo;
+  APPLE_AGX_BACKEND_IO QueueBackendIo;
   APPLE_AGX_BACKEND_BOOL BindingReady;
   APPLE_AGX_BACKEND_BOOL Initialized;
 } APPLE_AGX_PLATFORM_PROVIDER;
@@ -119,6 +128,17 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
  * accepted the corresponding 0x38-byte message.
  */
 APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderDrainEvents(
+    APPLE_AGX_PLATFORM_PROVIDER *Provider,
+    APPLE_AGX_BACKEND_U32 MaxMessages,
+    APPLE_AGX_BACKEND_U32 *DrainedMessages,
+    APPLE_AGX_BACKEND_U32 *CompletedFence);
+
+/*
+ * One bounded PASSIVE polling pass: drain at most MaxMessages, then check the
+ * real queue deadline.  Timeout completion is emitted only when the platform
+ * quiesce contract has succeeded inside the queue provider.
+ */
+APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderPoll(
     APPLE_AGX_PLATFORM_PROVIDER *Provider,
     APPLE_AGX_BACKEND_U32 MaxMessages,
     APPLE_AGX_BACKEND_U32 *DrainedMessages,

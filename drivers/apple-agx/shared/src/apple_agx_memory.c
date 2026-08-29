@@ -126,7 +126,7 @@ AppleAgxMemoryMarkGpuMapped(APPLE_AGX_MEMORY_OBJECT *Object,
                             unsigned long long GpuVirtualAddress) {
   if (Object == 0 || GpuVirtualAddress == 0ULL ||
       (GpuVirtualAddress & (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL)) != 0ULL ||
-      Context == 0u || Context >= 63u) {
+      Context >= 64u) {
     return AppleAgxMemoryResultInvalidArgument;
   }
   if (Object->State != AppleAgxMemoryPrepared) {

@@ -241,18 +241,12 @@ static void AppleAgxWindowsBackendComplete(
     APPLE_AGX_BACKEND_U32 NodeOrdinal, APPLE_AGX_BACKEND_U32 EngineOrdinal,
     APPLE_AGX_BACKEND_COMPLETION_STATUS Status) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Context;
-  BOOLEAN retired;
   if (adapter == NULL)
     return;
-  retired = Status == AppleAgxBackendCompletionSuccess
-                ? AppleAgxBackendMemoryBridgeMarkCompleted(
-                      &adapter->BackendMemory, SubmissionFence)
-                : AppleAgxBackendMemoryBridgeMarkAborted(
-                      &adapter->BackendMemory, SubmissionFence);
-  if (!retired)
-    Status = AppleAgxBackendCompletionFaulted;
-  AppleAgxBackendCompleteWindows(adapter, SubmissionFence, NodeOrdinal,
-                                 EngineOrdinal, Status);
+  if (Status != AppleAgxBackendCompletionSuccess ||
+      !AppleAgxBackendCompleteWindows(adapter, SubmissionFence, NodeOrdinal,
+                                      EngineOrdinal, Status))
+    return;
 }
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendPlatformIoValid(
@@ -266,7 +260,6 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendPlatformIoValid(
          Io->Firmware.SendInitdata != NULL &&
          Io->Firmware.SendDeviceControlInit != NULL &&
          Io->Firmware.UpdateIdleTimestamp != NULL &&
-         Io->Firmware.ObserveHeartbeat != NULL &&
          Io->Firmware.UnpublishInitdata != NULL &&
          Io->Firmware.StopEndpoint != NULL && Io->Firmware.StopAsc != NULL &&
          Io->Firmware.DestroyFirmwareUat != NULL &&

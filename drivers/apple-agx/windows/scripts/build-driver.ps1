@@ -7,10 +7,18 @@ param(
     [switch]$FirmwareQualification,
     [switch]$PoweredStatusQualification,
     [switch]$RtkitQualification,
-    [switch]$UatSnapshotQualification
+    [switch]$UatSnapshotQualification,
+    [switch]$ProductionBackend
 )
 
 $ErrorActionPreference = "Stop"
+if ($ProductionBackend -and
+    ($PowerQualification -or $MmioQualification -or
+     $LifecycleQualification -or $FirmwareQualification -or
+     $PoweredStatusQualification -or $RtkitQualification -or
+     $UatSnapshotQualification)) {
+    throw "ProductionBackend cannot be combined with a qualification build"
+}
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root "AppleAgx.vcxproj"
 $powerQualificationValue = if ($PowerQualification) { "true" } else { "false" }
@@ -20,6 +28,7 @@ $firmwareQualificationValue = if ($FirmwareQualification) { "true" } else { "fal
 $poweredStatusQualificationValue = if ($PoweredStatusQualification) { "true" } else { "false" }
 $rtkitQualificationValue = if ($RtkitQualification) { "true" } else { "false" }
 $uatSnapshotQualificationValue = if ($UatSnapshotQualification) { "true" } else { "false" }
+$productionBackendValue = if ($ProductionBackend) { "true" } else { "false" }
 
 $msbuildCommand = Get-Command msbuild -ErrorAction SilentlyContinue
 if ($null -ne $msbuildCommand) {
@@ -44,7 +53,8 @@ if ($null -ne $msbuildCommand) {
     "/p:AppleAgxFirmwareQualification=$firmwareQualificationValue" `
     "/p:AppleAgxPoweredStatusQualification=$poweredStatusQualificationValue" `
     "/p:AppleAgxRtkitQualification=$rtkitQualificationValue" `
-    "/p:AppleAgxUatSnapshotQualification=$uatSnapshotQualificationValue"
+    "/p:AppleAgxUatSnapshotQualification=$uatSnapshotQualificationValue" `
+    "/p:AppleAgxProductionBackend=$productionBackendValue"
 if ($LASTEXITCODE -ne 0) {
     throw "AppleAgx ARM64 WDK build failed with exit code $LASTEXITCODE"
 }

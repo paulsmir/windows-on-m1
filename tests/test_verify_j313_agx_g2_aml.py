@@ -62,6 +62,10 @@ class J313AgxG2AmlVerifierTests(unittest.TestCase):
             "MMIO",
         )
         self.assert_rejected(
+            self.valid.replace("0x00000009FFF70000", "0x00000009FFF74000"),
+            "MMIO",
+        )
+        self.assert_rejected(
             self.valid.replace("0x0000000300000000", "0x0000000300001000"),
             "MMIO",
         )

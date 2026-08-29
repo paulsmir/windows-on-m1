@@ -143,6 +143,26 @@ static void test_lifecycle_is_fail_closed(void) {
   assert(AppleAgxMemoryRelease(&io, &object) == AppleAgxMemoryResultOk);
 }
 
+static void test_firmware_and_last_render_contexts_are_valid(void) {
+  FAKE_MEMORY fake;
+  APPLE_AGX_MEMORY_IO io;
+  APPLE_AGX_MEMORY_OBJECT object;
+  init_fixture(&fake, &io, &object);
+
+  assert(AppleAgxMemoryAllocate(&io, 0x8000ULL, &object) ==
+         AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkPrepared(&object) == AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkGpuMapped(&object, 0u, 0xffffffa000000000ULL) ==
+         AppleAgxMemoryResultOk);
+  assert(object.Context == 0u && object.State == AppleAgxMemoryGpuMapped);
+  assert(AppleAgxMemoryMarkGpuUnmapped(&object) == AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryMarkGpuMapped(&object, 63u, 0x1500000000ULL) ==
+         AppleAgxMemoryResultOk);
+  assert(object.Context == 63u && object.State == AppleAgxMemoryGpuMapped);
+  assert(AppleAgxMemoryMarkGpuUnmapped(&object) == AppleAgxMemoryResultOk);
+  assert(AppleAgxMemoryRelease(&io, &object) == AppleAgxMemoryResultOk);
+}
+
 static void test_validation_and_allocation_rollback(void) {
   FAKE_MEMORY fake;
   APPLE_AGX_MEMORY_IO io;
@@ -192,6 +212,7 @@ int main(void) {
   test_explicit_64k_alignment_for_wddm_segment_backing();
   test_explicit_alignment_rejects_invalid_contracts();
   test_lifecycle_is_fail_closed();
+  test_firmware_and_last_render_contexts_are_valid();
   test_validation_and_allocation_rollback();
   test_release_failure_preserves_ownership_for_retry();
   return 0;

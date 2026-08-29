@@ -61,5 +61,8 @@ APPLE_AGX_ASC_RESULT AppleAgxAscSend(const APPLE_AGX_ASC_IO *Io,
 APPLE_AGX_ASC_RESULT AppleAgxAscReceive(const APPLE_AGX_ASC_IO *Io,
                                         APPLE_AGX_ASC_MESSAGE *Message,
                                         APPLE_AGX_ASC_U64 DeadlineMs);
+APPLE_AGX_ASC_RESULT AppleAgxAscTryReceive(const APPLE_AGX_ASC_IO *Io,
+                                           APPLE_AGX_ASC_MESSAGE *Message,
+                                           APPLE_AGX_ASC_BOOL *Received);
 
 #endif /* APPLE_AGX_ASC_TRANSPORT_H */

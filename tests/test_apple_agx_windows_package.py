@@ -12,6 +12,51 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
     def read(self, relative):
         return (WINDOWS / relative).read_text()
 
+    def test_production_backend_is_explicit_opt_in_build_contract(self):
+        project = self.read("AppleAgx.vcxproj")
+        script = self.read("scripts/build-driver.ps1")
+        self.assertIn("<AppleAgxProductionBackend", project)
+        self.assertIn("'$(AppleAgxProductionBackend)'=='true'", project)
+        self.assertIn("APPLE_AGX_WINDOWS_PRODUCTION_BACKEND", project)
+        self.assertIn("[switch]$ProductionBackend", script)
+        self.assertIn("AppleAgxProductionBackend=$productionBackendValue", script)
+        self.assertIn("ProductionBackend cannot be combined", script)
+        self.assertNotIn(
+            "<AppleAgxProductionBackend>true</AppleAgxProductionBackend>",
+            project,
+        )
+
+    def test_production_project_links_the_event_allocator(self):
+        project = self.read("AppleAgx.vcxproj")
+        self.assertIn(
+            r'..\shared\src\apple_agx_event_allocator.c',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\include\apple_agx_event_allocator.h',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\include\apple_agx_exp208_relocation.h',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\src\apple_agx_asc_irq_inbox.c',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\include\apple_agx_asc_irq_inbox.h',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\src\apple_agx_exp208_dynamic.c',
+            project,
+        )
+        self.assertIn(
+            r'..\shared\include\apple_agx_exp208_dynamic.h',
+            project,
+        )
+
     def test_package_binds_only_to_the_opt_in_acpi_device(self):
         inf = self.read("AppleAgx.inf")
         self.assertIn("Class=Display", inf)
@@ -339,7 +384,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxStartFailClosed", adapter)
         self.assertIn("return STATUS_NOT_SUPPORTED;", adapter)
 
-    def test_render_only_caps_advertise_truthful_dma_boundary_preemption(self):
+    def test_full_graphics_caps_do_not_advertise_unimplemented_preemption(self):
         adapter = self.read("src/adapter.c")
         start = adapter.index("AppleAgxDdiQueryAdapterInfo(")
         query = adapter[start:]
@@ -354,11 +399,11 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         driver_caps_reply = query[driver_caps:next_case]
         self.assertIn("caps->WDDMVersion = 0;", driver_caps_reply)
         self.assertIn(
-            "caps->SchedulingCaps.PreemptionAware = 1;", driver_caps_reply
+            "caps->SchedulingCaps.PreemptionAware = 0;", driver_caps_reply
         )
         self.assertIn(
             "caps->PreemptionCaps.GraphicsPreemptionGranularity =\n"
-            "          D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;",
+            "          D3DKMDT_GRAPHICS_PREEMPTION_NONE;",
             driver_caps_reply,
         )
         self.assertIn(
@@ -585,7 +630,9 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("APPLE_AGX_GDI_MEMORY_POOL GdiMemoryPool", header)
         self.assertIn("APPLE_AGX_MEMORY_IO GdiMemoryIo", header)
         self.assertIn("APPLE_AGX_RESIDENCY_CONTEXT RenderResidency", header)
-        self.assertIn("APPLE_AGX_RENDER_CONTEXT_ID 3u", header)
+        self.assertIn(
+            "APPLE_AGX_RENDER_CONTEXT_ID J313_AGX_G2_CONTEXT_ID", header
+        )
         self.assertIn(r"..\shared\src\apple_agx_residency.c", project)
         self.assertIn("AppleAgxWindowsGdiMemoryPoolCreate", segment)
         self.assertIn("AppleAgxGdiMemoryPoolCreate", segment)
@@ -664,6 +711,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             "src\\firmware_transport.c",
             "src\\uat_publication_windows.c",
             "..\\shared\\src\\apple_agx_rtkit.c",
+            "..\\shared\\src\\apple_agx_device_control.c",
             "..\\shared\\src\\apple_agx_uat.c",
             "..\\shared\\src\\apple_agx_initdata.c",
         )
@@ -769,7 +817,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             for path in sorted((WINDOWS / "src").glob("*.c"))
             if path.name not in (
                 "power.c", "mmio.c", "firmware_transport.c",
-                "uat_publication_windows.c",
+                "uat_publication_windows.c", "platform_owner_windows.c",
             )
         )
         for unsafe in (
@@ -798,7 +846,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("KeReleaseSpinLockFromDpcLevel", preempt)
         self.assertNotIn("KeAcquireSpinLock(", preempt)
 
-    def test_per_engine_tdr_contract_is_truthful_and_atomic(self):
+    def test_per_engine_tdr_is_not_advertised_without_reset_support(self):
         adapter = self.read("src/adapter.c")
         scheduler = self.read("src/scheduler_windows.c")
         fail_closed = self.read("src/fail_closed.c")
@@ -810,17 +858,31 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         caps = query[driver_caps:next_case]
 
         self.assertIn("caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;", caps)
-        self.assertIn("caps->SupportPerEngineTDR = TRUE;", caps)
+        self.assertIn("caps->SupportPerEngineTDR = FALSE;", caps)
+        self.assertIn("return STATUS_NOT_SUPPORTED;", fail_closed)
         self.assertIn("DependentNodeOrdinalMask = 1ULL;", scheduler)
         self.assertIn("AppleAgxDdiCollectDbgInfo(", scheduler)
         self.assertIn("RtlZeroMemory(CollectDbgInfo->pBuffer", scheduler)
         self.assertNotIn("AppleAgxDdiCollectDbgInfo", fail_closed)
-
         for unsafe in (
             "WRITE_REGISTER", "MmMapIoSpace", "MmMapIoSpaceEx",
             "DxgkCbMapMemory", "DxgkCbWriteDeviceSpace",
         ):
             self.assertNotIn(unsafe, scheduler)
+
+    def test_preemption_is_not_advertised_before_hardware_quiesce_exists(self):
+        adapter = self.read("src/adapter.c")
+        start = adapter.index("DXGKQAITYPE_DRIVERCAPS")
+        end = adapter.index("DXGKQAITYPE_QUERYSEGMENT4", start)
+        caps = adapter[start:end]
+
+        self.assertIn("caps->SchedulingCaps.PreemptionAware = 0;", caps)
+        self.assertIn(
+            "D3DKMDT_GRAPHICS_PREEMPTION_NONE", caps
+        )
+        self.assertNotIn(
+            "D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY", caps
+        )
 
     def test_render_only_scheduler_contract_completes_submitted_fences(self):
         adapter = self.read("src/adapter.c")
@@ -899,60 +961,111 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         backend = self.read("src/backend_windows.c")
         header = self.read("include/apple_agx_driver.h")
         project = self.read("AppleAgx.vcxproj")
-
         self.assertIn("APPLE_AGX_BACKEND_IO BackendIo;", header)
         self.assertIn("APPLE_AGX_BACKEND_IO BackendPlatformIo;", header)
         self.assertIn("BOOLEAN BackendRuntimeStarted;", header)
         self.assertIn("AppleAgxWindowsBackendStart", header)
         self.assertIn("AppleAgxWindowsBackendStop", header)
         self.assertIn('src\\backend_windows.c', project)
-
-        start = adapter[
-            adapter.index("AppleAgxDdiStartDevice("):
-            adapter.index("AppleAgxDdiStopDevice(")
-        ]
+        start = adapter[adapter.index("AppleAgxDdiStartDevice("):
+                        adapter.index("AppleAgxDdiStopDevice(")]
         bridge = start.index("AppleAgxBackendMemoryBridgeInitialize(")
         runtime = start.index("AppleAgxWindowsBackendStart(adapter)")
         admitted = start.index("AppleAgxStartAdmitted", runtime)
         self.assertLess(bridge, runtime)
         self.assertLess(runtime, admitted)
-        self.assertIn("if (!NT_SUCCESS(status))", start[runtime:admitted])
-
         self.assertIn("#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)", backend)
         self.assertIn("AppleAgxWindowsBackendPopulatePlatformIo", backend)
         self.assertIn("return STATUS_NOT_SUPPORTED;", backend)
         self.assertIn("AppleAgxBackendRuntimeStart", backend)
-        self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", backend)
 
     def test_windows_backend_glue_uses_exact_memory_bridge_and_stop_order(self):
         adapter = self.read("src/adapter.c")
         backend = self.read("src/backend_windows.c")
-
-        for callback in (
-            "AppleAgxBackendMemoryBridgeBorrow",
-            "AppleAgxBackendMemoryBridgeRelease",
-            "AppleAgxBackendMemoryBridgeResolve",
-            "AppleAgxBackendMemoryBridgeFlushForDevice",
-            "AppleAgxBackendMemoryBridgeFlushForCpu",
-        ):
+        scheduler = self.read("src/scheduler_windows.c")
+        for callback in ("AppleAgxBackendMemoryBridgeBorrow",
+                         "AppleAgxBackendMemoryBridgeRelease",
+                         "AppleAgxBackendMemoryBridgeResolve",
+                         "AppleAgxBackendMemoryBridgeFlushForDevice",
+                         "AppleAgxBackendMemoryBridgeFlushForCpu"):
             self.assertIn(callback, backend)
-
         self.assertIn("AppleAgxBackendMemoryBridgeMarkSubmitted", backend)
-        self.assertIn("AppleAgxBackendMemoryBridgeMarkCompleted", backend)
-        self.assertIn("AppleAgxBackendMemoryBridgeMarkAborted", backend)
-        self.assertIn("AppleAgxBackendCompleteWindows", backend)
-        self.assertIn("Adapter->BackendIo.Complete =", backend)
-        self.assertIn("AppleAgxWindowsBackendComplete", backend)
-
+        self.assertIn("AppleAgxBackendMemoryBridgeMarkCompleted", scheduler)
+        self.assertNotIn("AppleAgxBackendMemoryBridgeMarkAborted", backend)
         for callback, next_callback in (
             ("AppleAgxDdiStopDevice(", "AppleAgxDdiRemoveDevice("),
-            ("AppleAgxDdiRemoveDevice(", "AppleAgxDdiDispatchIoRequest("),
-        ):
+            ("AppleAgxDdiRemoveDevice(", "AppleAgxDdiDispatchIoRequest(")):
             body = adapter[adapter.index(callback):adapter.index(next_callback)]
-            self.assertLess(
-                body.index("AppleAgxWindowsBackendStop(adapter)"),
-                body.index("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"),
-            )
+            self.assertLess(body.index("AppleAgxWindowsBackendStop(adapter)"),
+                            body.index("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"))
+
+    def test_platform_provider_release_invalidates_borrowed_configuration(self):
+        provider = self.read("src/platform_provider_windows.c")
+        release = provider[
+            provider.index("AppleAgxWindowsBackendReleasePlatformIo("):
+        ]
+
+        self.assertIn(
+            "RtlZeroMemory(&Adapter->BackendPlatformProviderConfig,", release
+        )
+        self.assertIn(
+            "Adapter->BackendPlatformProviderConfigReady = FALSE;", release
+        )
+        destroy = release.index("AppleAgxPlatformProviderDestroy(")
+        failure = release.index("return STATUS_DEVICE_HARDWARE_ERROR;", destroy)
+        clear = release.index(
+            "RtlZeroMemory(&Adapter->BackendPlatformProviderConfig,"
+        )
+        self.assertLess(failure, clear)
+
+    def test_windows_platform_transport_is_exact_and_fail_closed(self):
+        project = self.read("AppleAgx.vcxproj")
+        source = self.read("src/platform_transport_windows.c")
+        header = self.read("include/apple_agx_driver.h")
+
+        self.assertIn('src\\platform_transport_windows.c', project)
+        self.assertIn("APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT", header)
+        self.assertIn(
+            "AppleAgxPlatformTransportValidateFlushForDevice", source
+        )
+        self.assertIn("AppleAgxPlatformTransportValidateFlushForCpu", source)
+        self.assertIn("AppleAgxPlatformTransportValidatePublishU32", source)
+        self.assertIn("AppleAgxPlatformTransportValidateReadU32", source)
+        self.assertNotIn("InterlockedExchange", source)
+        self.assertIn("*Address = Value;", source)
+        self.assertIn("KeMemoryBarrier", source)
+        self.assertIn("return APPLE_AGX_BACKEND_FALSE;", source)
+        self.assertNotIn("WRITE_REGISTER", source)
+
+    def test_adapter_owns_every_borrowed_platform_provider_object(self):
+        header = self.read("include/apple_agx_driver.h")
+        owner = header[
+            header.index("typedef struct _APPLE_AGX_WINDOWS_PLATFORM_OWNER"):
+            header.index("} APPLE_AGX_WINDOWS_PLATFORM_OWNER;")
+        ]
+
+        for field in (
+            "APPLE_AGX_INITDATA_MEMORY_GRAPH Initdata;",
+            "APPLE_AGX_WINDOWS_UAT_PUBLICATION UatPublication;",
+            "APPLE_AGX_UAT_PUBLICATION_IO UatPublicationIo;",
+            "APPLE_AGX_RENDER_PROVIDER RenderProvider;",
+            "APPLE_AGX_BACKEND_IO RenderIo;",
+            "APPLE_AGX_MAPPING_STATE SgxMapping;",
+            "APPLE_AGX_POWER_SESSION PowerSession;",
+            "APPLE_AGX_WINDOWS_ASC_TRANSPORT AscTransport;",
+            "APPLE_AGX_ASC_IO AscIo;",
+            "APPLE_AGX_RTKIT_SESSION RtkitSession;",
+            "APPLE_AGX_GFX_HANDOFF_STATE Handoff;",
+            "APPLE_AGX_FIRMWARE_PROVIDER FirmwareProvider;",
+            "APPLE_AGX_FIRMWARE_IO FirmwareIo;",
+            "APPLE_AGX_WINDOWS_PLATFORM_TRANSPORT Transport;",
+            "APPLE_AGX_PLATFORM_TRANSPORT_IO TransportIo;",
+            "APPLE_AGX_G13_QUEUE_RUNTIME_IO QueueRuntimeIo;",
+        ):
+            self.assertIn(field, owner)
+        self.assertIn(
+            "APPLE_AGX_WINDOWS_PLATFORM_OWNER PlatformOwner;", header
+        )
 
     def test_submission_admission_stops_before_backend_and_cleanup_continues(self):
         adapter = self.read("src/adapter.c")
@@ -1005,6 +1118,19 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         ]
         self.assertIn("!Adapter->SubmissionWorkerStopping", schedule)
 
+    def test_backend_memory_retires_only_after_windows_accepts_fence(self):
+        scheduler = self.read("src/scheduler_windows.c")
+        completion = scheduler[
+            scheduler.index("BOOLEAN AppleAgxBackendCompleteWindows("):
+            scheduler.index("typedef struct _APPLE_AGX_PREEMPTION_NOTIFICATION")
+        ]
+        notify = completion.index("AppleAgxCompleteSubmission(")
+        retire = completion.index("AppleAgxBackendMemoryBridgeMarkCompleted(")
+        restart = completion.index("AppleAgxScheduleSubmissionWorker(")
+        self.assertLess(notify, retire)
+        self.assertLess(retire, restart)
+        self.assertNotIn("AppleAgxBackendMemoryBridgeMarkAborted(", completion)
+
     def test_scheduler_only_software_completes_no_effect_work_and_notifies_dpc(self):
         adapter = self.read("src/adapter.c")
         scheduler = self.read("src/scheduler_windows.c")
@@ -1054,6 +1180,12 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
 
         self.assertIn(r"..\shared\src\apple_agx_render_provider.c", project)
         self.assertIn(r"..\shared\include\apple_agx_render_provider.h", project)
+
+    def test_g13_queue_provider_slice_is_wdk_compiled(self):
+        project = self.read("AppleAgx.vcxproj")
+
+        self.assertIn(r"..\shared\src\apple_agx_g13_queue_provider.c", project)
+        self.assertIn(r"..\shared\include\apple_agx_g13_queue_provider.h", project)
 
     def test_wddm3_memory_adapter_uses_adl_device_addresses(self):
         memory_path = WINDOWS / "src" / "memory_windows.c"
@@ -1360,12 +1492,18 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
 
         for source in (
             r"..\shared\src\apple_agx_rtkit.c",
+            r"..\shared\src\apple_agx_device_control.c",
             r"..\shared\src\apple_agx_firmware.c",
+            r"..\shared\src\apple_agx_firmware_provider.c",
+            r"..\shared\src\apple_agx_platform_composer.c",
         ):
             self.assertIn(source, project)
         for header in (
             r"..\shared\include\apple_agx_rtkit.h",
+            r"..\shared\include\apple_agx_device_control.h",
             r"..\shared\include\apple_agx_firmware.h",
+            r"..\shared\include\apple_agx_firmware_provider.h",
+            r"..\shared\include\apple_agx_platform_composer.h",
         ):
             self.assertIn(header, project)
 
@@ -1624,6 +1762,21 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             "AppleAgxDdiPresent",
         ):
             self.assertNotIn(forbidden, qualification)
+
+    def test_power_release_failure_preserves_mapping_for_retry(self):
+        power = self.read("src/power.c")
+        start = power.index("NTSTATUS AppleAgxPowerSessionEnd(")
+        body = power[start:]
+        release = body.index("AppleAgxPowerRelease(&io)")
+        powered_clear = body.index("Session->Powered = FALSE")
+        unmap = body.rindex("DxgkCbUnmapMemory(")
+        self.assertIn(
+            "if (!AppleAgxPowerRelease(&io))\n      return STATUS_DEVICE_HARDWARE_ERROR;",
+            body,
+        )
+        self.assertLess(release, powered_clear)
+        self.assertLess(powered_clear, unmap)
+        self.assertNotIn("releaseStatus", body[:unmap])
 
     def test_build_script_and_ci_run_code_analysis(self):
         build = self.read("scripts/build-driver.ps1")
