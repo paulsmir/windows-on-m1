@@ -31,13 +31,16 @@ unsigned char AppleAgxBackendMemoryBridgeRootsValid(
 
 unsigned char AppleAgxBackendMemoryBridgeInitialize(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, APPLE_AGX_MEMORY_OBJECT *Pool,
-    const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots) {
+    const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots,
+    const APPLE_AGX_BACKEND_MEMORY_SYNC_IO *Sync) {
   if (Bridge == 0 || !AppleAgxBackendBridgePoolValid(Pool) ||
-      !AppleAgxBackendMemoryBridgeRootsValid(Roots))
+      !AppleAgxBackendMemoryBridgeRootsValid(Roots) || Sync == 0 ||
+      Sync->Synchronize == 0)
     return 0u;
   AppleAgxBackendBridgeZero(Bridge, sizeof(*Bridge));
   Bridge->Pool = Pool;
   Bridge->Roots = *Roots;
+  Bridge->Sync = *Sync;
   return 1u;
 }
 
@@ -100,30 +103,29 @@ unsigned char AppleAgxBackendMemoryBridgeResolve(
 
 static unsigned char AppleAgxBackendMemoryBridgeFlush(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *Address,
-    unsigned int Bytes) {
+    unsigned int Bytes, APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION Direction) {
   if (Bridge == 0 || !Bridge->Borrowed ||
       !AppleAgxBackendBridgePoolValid(Bridge->Pool) ||
       Address != Bridge->Pool->CpuAddress ||
-      Bytes != APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES)
+      Bytes != APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES ||
+      Bridge->Sync.Synchronize == 0)
     return 0u;
-#if defined(_MSC_VER)
-  _ReadWriteBarrier();
-#else
-  __sync_synchronize();
-#endif
-  return 1u;
+  return Bridge->Sync.Synchronize(Bridge->Sync.Context, Bridge->Pool, Address,
+                                  Bytes, Direction);
 }
 
 unsigned char AppleAgxBackendMemoryBridgeFlushForDevice(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *Address,
     unsigned int Bytes) {
-  return AppleAgxBackendMemoryBridgeFlush(Bridge, Address, Bytes);
+  return AppleAgxBackendMemoryBridgeFlush(
+      Bridge, Address, Bytes, AppleAgxBackendMemorySyncForDevice);
 }
 
 unsigned char AppleAgxBackendMemoryBridgeFlushForCpu(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, const void *Address,
     unsigned int Bytes) {
-  return AppleAgxBackendMemoryBridgeFlush(Bridge, Address, Bytes);
+  return AppleAgxBackendMemoryBridgeFlush(
+      Bridge, Address, Bytes, AppleAgxBackendMemorySyncForCpu);
 }
 
 unsigned char AppleAgxBackendMemoryBridgeMarkSubmitted(

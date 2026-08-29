@@ -5,6 +5,37 @@
 
 static unsigned char pool_token;
 
+typedef struct _SYNC_CAPTURE {
+  const APPLE_AGX_MEMORY_OBJECT *Pool;
+  const void *Address;
+  unsigned int Bytes;
+  APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION Direction;
+  unsigned int Calls;
+  unsigned char Result;
+} SYNC_CAPTURE;
+
+static unsigned char synchronize(void *context,
+                                 const APPLE_AGX_MEMORY_OBJECT *pool,
+                                 const void *address, unsigned int bytes,
+                                 APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION
+                                     direction) {
+  SYNC_CAPTURE *capture = context;
+  capture->Pool = pool;
+  capture->Address = address;
+  capture->Bytes = bytes;
+  capture->Direction = direction;
+  ++capture->Calls;
+  return capture->Result;
+}
+
+static APPLE_AGX_BACKEND_MEMORY_SYNC_IO sync_io(SYNC_CAPTURE *capture) {
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO io;
+  memset(&io, 0, sizeof(io));
+  io.Context = capture;
+  io.Synchronize = synchronize;
+  return io;
+}
+
 static APPLE_AGX_RENDER_TEMPLATE_ROOTS roots(void) {
   APPLE_AGX_RENDER_TEMPLATE_ROOTS value = {
       {0x1503880000ULL, 0x1503898000ULL},
@@ -27,16 +58,56 @@ static void test_borrow_is_validation_not_a_second_mapping(void) {
   void *cpu;
   unsigned long long gpu;
   unsigned int bytes;
+  SYNC_CAPTURE capture = {0};
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO sync = sync_io(&capture);
 
   initialize_pool(&pool);
-  assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared));
+  capture.Result = 1u;
+  assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
+                                               &sync));
   assert(AppleAgxBackendMemoryBridgeBorrow(&bridge, &cpu, &gpu, &bytes));
   assert(cpu == pool.CpuAddress);
   assert(gpu == APPLE_AGX_BACKEND_BRIDGE_GDI_GPU_BASE);
   assert(bytes == APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES);
   assert(AppleAgxBackendMemoryBridgeFlushForDevice(&bridge, cpu, bytes));
+  assert(capture.Calls == 1u);
+  assert(capture.Pool == &pool);
+  assert(capture.Address == cpu);
+  assert(capture.Bytes == bytes);
+  assert(capture.Direction == AppleAgxBackendMemorySyncForDevice);
+  assert(AppleAgxBackendMemoryBridgeFlushForCpu(&bridge, cpu, bytes));
+  assert(capture.Calls == 2u);
+  assert(capture.Direction == AppleAgxBackendMemorySyncForCpu);
   assert(AppleAgxBackendMemoryBridgeRelease(&bridge, cpu, bytes));
   assert(pool.State == AppleAgxMemoryGpuMapped);
+}
+
+static void test_sync_contract_is_required_and_failure_is_fail_closed(void) {
+  APPLE_AGX_MEMORY_OBJECT pool;
+  APPLE_AGX_BACKEND_MEMORY_BRIDGE bridge;
+  APPLE_AGX_RENDER_TEMPLATE_ROOTS prepared = roots();
+  SYNC_CAPTURE capture = {0};
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO sync = sync_io(&capture);
+  void *cpu;
+  unsigned long long gpu;
+  unsigned int bytes;
+
+  initialize_pool(&pool);
+  assert(!AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
+                                                NULL));
+  sync.Synchronize = NULL;
+  assert(!AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
+                                                &sync));
+
+  sync = sync_io(&capture);
+  capture.Result = 0u;
+  assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
+                                               &sync));
+  assert(AppleAgxBackendMemoryBridgeBorrow(&bridge, &cpu, &gpu, &bytes));
+  assert(!AppleAgxBackendMemoryBridgeFlushForDevice(&bridge, cpu, bytes));
+  assert(capture.Calls == 1u);
+  assert(!AppleAgxBackendMemoryBridgeFlushForCpu(&bridge, cpu, bytes));
+  assert(capture.Calls == 2u);
 }
 
 static void test_real_record_shadow_is_reconstructed_and_fence_is_exact(void) {
@@ -52,12 +123,16 @@ static void test_real_record_shadow_is_reconstructed_and_fence_is_exact(void) {
   void *cpu;
   unsigned long long gpu;
   unsigned int bytes;
+  SYNC_CAPTURE capture = {0};
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO sync = sync_io(&capture);
 
   initialize_pool(&pool);
+  capture.Result = 1u;
   AppleAgxDmaShadowInitialize(&shadow, storage, sizeof(storage));
   assert(AppleAgxDmaShadowAppend(&shadow, 8u, first, sizeof(first)));
   assert(AppleAgxDmaShadowAppend(&shadow, 10u, second, sizeof(second)));
-  assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared));
+  assert(AppleAgxBackendMemoryBridgeInitialize(&bridge, &pool, &prepared,
+                                               &sync));
   assert(AppleAgxBackendMemoryBridgeBorrow(&bridge, &cpu, &gpu, &bytes));
   assert(AppleAgxBackendMemoryBridgeResolve(
       &bridge, storage, shadow.BytesUsed, 8u, 12u, &resolved,
@@ -73,6 +148,7 @@ static void test_real_record_shadow_is_reconstructed_and_fence_is_exact(void) {
 
 int main(void) {
   test_borrow_is_validation_not_a_second_mapping();
+  test_sync_contract_is_required_and_failure_is_fail_closed();
   test_real_record_shadow_is_reconstructed_and_fence_is_exact();
   return 0;
 }

@@ -14,6 +14,61 @@ static NTSTATUS AppleAgxBackendResultToStatus(
   return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
+static BOOLEAN AppleAgxWindowsBackendSharedPoolMappingValid(
+    const APPLE_AGX_ADAPTER *Adapter, const APPLE_AGX_MEMORY_OBJECT *Pool) {
+  const APPLE_AGX_UAT_INVENTORY *inventory;
+  ULONG index;
+  if (Adapter == NULL || Pool == NULL ||
+      Pool != &Adapter->GdiMemoryPool.Object || !Adapter->GdiMemoryReady ||
+      !Adapter->RenderResidency.Initialized ||
+      Pool->Context != Adapter->RenderResidency.Context ||
+      Pool->GpuVirtualAddress != APPLE_AGX_BACKEND_BRIDGE_GDI_GPU_BASE ||
+      !AppleAgxWindowsMemoryObjectIsNonCached(Pool))
+    return FALSE;
+  inventory = &Adapter->RenderResidency.Inventory;
+  if (inventory->Mappings == NULL ||
+      inventory->MappingCount > inventory->MappingCapacity)
+    return FALSE;
+  for (index = 0u; index < inventory->MappingCount; ++index) {
+    const APPLE_AGX_UAT_MAPPING *mapping = &inventory->Mappings[index];
+    if (mapping->Context == Pool->Context &&
+        mapping->VirtualAddress == Pool->GpuVirtualAddress &&
+        mapping->PhysicalAddress == Pool->DeviceAddress &&
+        mapping->Length == Pool->Length &&
+        mapping->Protection == AppleAgxUatGpuSharedReadWrite &&
+        mapping->PhysicalStride == J313_AGX_G2_PAGE_SIZE)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendSynchronizeSharedMemory(
+    void *Context, const APPLE_AGX_MEMORY_OBJECT *Pool, const void *Address,
+    APPLE_AGX_BACKEND_U32 Bytes,
+    APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION Direction) {
+  APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Context;
+  if (adapter == NULL || Pool == NULL || Address != Pool->CpuAddress ||
+      Bytes != Pool->Length ||
+      (Direction != AppleAgxBackendMemorySyncForDevice &&
+       Direction != AppleAgxBackendMemorySyncForCpu) ||
+      !AppleAgxWindowsBackendSharedPoolMappingValid(adapter, Pool))
+    return APPLE_AGX_BACKEND_FALSE;
+  KeMemoryBarrier();
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+_Use_decl_annotations_ NTSTATUS AppleAgxWindowsBackendMemorySyncInitialize(
+    APPLE_AGX_ADAPTER *Adapter, APPLE_AGX_BACKEND_MEMORY_SYNC_IO *Io) {
+  if (Adapter == NULL || Io == NULL || !Adapter->GdiMemoryReady ||
+      !AppleAgxWindowsBackendSharedPoolMappingValid(
+          Adapter, &Adapter->GdiMemoryPool.Object))
+    return STATUS_INVALID_DEVICE_STATE;
+  RtlZeroMemory(Io, sizeof(*Io));
+  Io->Context = Adapter;
+  Io->Synchronize = AppleAgxWindowsBackendSynchronizeSharedMemory;
+  return STATUS_SUCCESS;
+}
+
 #if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
 static APPLE_AGX_BACKEND_BOOL AppleAgxWindowsBackendMap(
     void *Context, void **CpuAddress, APPLE_AGX_BACKEND_U64 *GpuAddress,

@@ -260,6 +260,9 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AppleAgxWindowsBackendReleasePlatformIo(
     _Inout_ APPLE_AGX_ADAPTER *Adapter);
 #endif
+NTSTATUS AppleAgxWindowsBackendMemorySyncInitialize(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter,
+    _Out_ APPLE_AGX_BACKEND_MEMORY_SYNC_IO *Io);
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AppleAgxWindowsBackendStart(_Inout_ APPLE_AGX_ADAPTER *Adapter);
@@ -417,6 +420,8 @@ NTSTATUS AppleAgxWindowsMemoryInitialize(
     _In_ PDXGKRNL_INTERFACE DxgkInterface,
     _Out_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
     _Out_ APPLE_AGX_MEMORY_IO *Io);
+BOOLEAN AppleAgxWindowsMemoryObjectIsNonCached(
+    _In_ const APPLE_AGX_MEMORY_OBJECT *Object);
 NTSTATUS AppleAgxWindowsBindTranslationScratch(
     _Inout_ APPLE_AGX_WINDOWS_MEMORY_ALLOCATOR *Allocator,
     _In_ PVOID AllocationHandle);

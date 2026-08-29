@@ -9,9 +9,23 @@
 #define APPLE_AGX_BACKEND_BRIDGE_GDI_GPU_BASE 0x1500000000ULL
 #define APPLE_AGX_BACKEND_BRIDGE_DMA_SCRATCH_BYTES 8192u
 
+typedef enum _APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION {
+  AppleAgxBackendMemorySyncForDevice = 1,
+  AppleAgxBackendMemorySyncForCpu,
+} APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION;
+
+typedef struct _APPLE_AGX_BACKEND_MEMORY_SYNC_IO {
+  void *Context;
+  unsigned char (*Synchronize)(
+      void *Context, const APPLE_AGX_MEMORY_OBJECT *Pool,
+      const void *Address, unsigned int Bytes,
+      APPLE_AGX_BACKEND_MEMORY_SYNC_DIRECTION Direction);
+} APPLE_AGX_BACKEND_MEMORY_SYNC_IO;
+
 typedef struct _APPLE_AGX_BACKEND_MEMORY_BRIDGE {
   APPLE_AGX_MEMORY_OBJECT *Pool;
   APPLE_AGX_RENDER_TEMPLATE_ROOTS Roots;
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO Sync;
   unsigned char DmaScratch[APPLE_AGX_BACKEND_BRIDGE_DMA_SCRATCH_BYTES];
   unsigned long long SubmittedFence;
   unsigned char Borrowed;
@@ -21,7 +35,8 @@ unsigned char AppleAgxBackendMemoryBridgeRootsValid(
     const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots);
 unsigned char AppleAgxBackendMemoryBridgeInitialize(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, APPLE_AGX_MEMORY_OBJECT *Pool,
-    const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots);
+    const APPLE_AGX_RENDER_TEMPLATE_ROOTS *Roots,
+    const APPLE_AGX_BACKEND_MEMORY_SYNC_IO *Sync);
 unsigned char AppleAgxBackendMemoryBridgeBorrow(
     APPLE_AGX_BACKEND_MEMORY_BRIDGE *Bridge, void **CpuAddress,
     unsigned long long *GpuAddress, unsigned int *Bytes);

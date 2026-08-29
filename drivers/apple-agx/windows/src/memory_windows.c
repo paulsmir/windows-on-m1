@@ -16,6 +16,7 @@ typedef struct _APPLE_AGX_WINDOWS_MEMORY_ALLOCATION {
   SIZE_T MappedSize;
   struct hv_guest_ipa_pa_request *TranslationRequest;
   ULONGLONG TranslationRequestIpa;
+  DXGK_MEMORY_CACHING_TYPE CacheType;
 } APPLE_AGX_WINDOWS_MEMORY_ALLOCATION;
 
 static BOOLEAN
@@ -245,6 +246,7 @@ _IRQL_requires_max_(APC_LEVEL) static unsigned char AppleAgxWindowsAllocateConti
     goto Fail;
   allocation->PhysicalMemoryObject = createArgs.hPhysicalMemoryObject;
   allocation->AdapterMemoryObject = createArgs.hAdapterMemoryObject;
+  allocation->CacheType = createArgs.CacheType;
 
   RtlZeroMemory(&adlArgs, sizeof(adlArgs));
   adlArgs.hAdapterMemoryObject = allocation->AdapterMemoryObject;
@@ -321,6 +323,29 @@ _Use_decl_annotations_ NTSTATUS AppleAgxWindowsMemoryInitialize(
   Io->AllocateContiguous = AppleAgxWindowsAllocateContiguous;
   Io->FreeContiguous = AppleAgxWindowsFreeContiguous;
   return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_ BOOLEAN AppleAgxWindowsMemoryObjectIsNonCached(
+    const APPLE_AGX_MEMORY_OBJECT *Object) {
+  const APPLE_AGX_WINDOWS_MEMORY_ALLOCATION *allocation;
+  SIZE_T offset;
+  if (Object == NULL || Object->AllocationHandle == NULL ||
+      Object->AllocationCpuBase == NULL || Object->CpuAddress == NULL ||
+      Object->AllocationLength == 0ULL || Object->Length == 0ULL)
+    return FALSE;
+  allocation =
+      (const APPLE_AGX_WINDOWS_MEMORY_ALLOCATION *)Object->AllocationHandle;
+  if (allocation->PhysicalMemoryObject == NULL ||
+      allocation->AdapterMemoryObject == NULL || allocation->Adl == NULL ||
+      allocation->MappedBase != Object->AllocationCpuBase ||
+      allocation->MappedSize < Object->AllocationLength ||
+      (PUCHAR)Object->CpuAddress < (PUCHAR)allocation->MappedBase)
+    return FALSE;
+  offset = (SIZE_T)((PUCHAR)Object->CpuAddress -
+                    (PUCHAR)allocation->MappedBase);
+  return offset <= allocation->MappedSize &&
+         Object->Length <= allocation->MappedSize - offset &&
+         allocation->CacheType == DXGK_MEMORY_CACHING_TYPE_NON_CACHED;
 }
 
 _Use_decl_annotations_ NTSTATUS AppleAgxWindowsBindTranslationScratch(

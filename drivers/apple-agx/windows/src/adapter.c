@@ -44,6 +44,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
   DXGK_DEVICE_INFO deviceInfo;
   NTSTATUS status;
+#if !defined(APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS)
+  APPLE_AGX_BACKEND_MEMORY_SYNC_IO memorySync;
+#endif
 
   if (adapter == NULL || DxgkStartInfo == NULL || DxgkInterface == NULL ||
       NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL)
@@ -366,9 +369,11 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiStartDevice(
     AppleAgxStateInitialize(&adapter->State);
     return status;
   }
-  if (!AppleAgxBackendMemoryBridgeInitialize(
+  status = AppleAgxWindowsBackendMemorySyncInitialize(adapter, &memorySync);
+  if (!NT_SUCCESS(status) ||
+      !AppleAgxBackendMemoryBridgeInitialize(
           &adapter->BackendMemory, &adapter->GdiMemoryPool.Object,
-          &adapter->RenderTemplateRoots)) {
+          &adapter->RenderTemplateRoots, &memorySync)) {
     (void)AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
     AppleAgxSubmissionResourcesDestroy(adapter);
     RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
