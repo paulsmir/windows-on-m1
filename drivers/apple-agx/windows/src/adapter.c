@@ -391,29 +391,31 @@ _Use_decl_annotations_ NTSTATUS
 AppleAgxDdiStopDevice(PVOID MiniportDeviceContext) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
   NTSTATUS status = STATUS_SUCCESS;
+  NTSTATUS cleanupStatus;
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
+  AppleAgxSubmissionAdmissionStop(adapter);
   if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
     APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
         AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
     if (backendResult != AppleAgxBackendRuntimeResultOk)
-      return STATUS_DEVICE_HARDWARE_ERROR;
+      status = STATUS_DEVICE_HARDWARE_ERROR;
   }
   AppleAgxSubmissionResourcesDestroy(adapter);
   if (adapter->GdiMemoryPool.Active) {
-    status = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
-    if (!NT_SUCCESS(status))
-      return status;
+    cleanupStatus = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+      status = cleanupStatus;
   }
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
     defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
     defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
   if (adapter->DxgkInterfaceValid) {
-    status = AppleAgxReleaseMmioMapping(&adapter->DxgkInterface,
-                                        &adapter->MappingState);
-    if (!NT_SUCCESS(status))
-      return status;
+    cleanupStatus = AppleAgxReleaseMmioMapping(&adapter->DxgkInterface,
+                                               &adapter->MappingState);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+      status = cleanupStatus;
     RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
     adapter->DxgkInterfaceValid = FALSE;
   }
@@ -429,29 +431,31 @@ _Use_decl_annotations_ NTSTATUS
 AppleAgxDdiRemoveDevice(PVOID MiniportDeviceContext) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
   NTSTATUS status = STATUS_SUCCESS;
+  NTSTATUS cleanupStatus;
   if (adapter == NULL)
     return STATUS_INVALID_PARAMETER;
+  AppleAgxSubmissionAdmissionStop(adapter);
   if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped) {
     APPLE_AGX_BACKEND_RUNTIME_RESULT backendResult =
         AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
     if (backendResult != AppleAgxBackendRuntimeResultOk)
-      return STATUS_DEVICE_HARDWARE_ERROR;
+      status = STATUS_DEVICE_HARDWARE_ERROR;
   }
   AppleAgxSubmissionResourcesDestroy(adapter);
   if (adapter->GdiMemoryPool.Active) {
-    status = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
-    if (!NT_SUCCESS(status))
-      return status;
+    cleanupStatus = AppleAgxWindowsGdiMemoryPoolDestroy(adapter);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+      status = cleanupStatus;
   }
 #if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
     defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
     defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
     defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
   if (adapter->DxgkInterfaceValid) {
-    status = AppleAgxReleaseMmioMapping(&adapter->DxgkInterface,
-                                        &adapter->MappingState);
-    if (!NT_SUCCESS(status))
-      return status;
+    cleanupStatus = AppleAgxReleaseMmioMapping(&adapter->DxgkInterface,
+                                               &adapter->MappingState);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus))
+      status = cleanupStatus;
     RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
     adapter->DxgkInterfaceValid = FALSE;
   }
@@ -528,28 +532,13 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiSetPowerState(
 _Use_decl_annotations_ VOID
 AppleAgxDdiResetDevice(PVOID MiniportDeviceContext) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)MiniportDeviceContext;
-  if (adapter != NULL) {
-    if (adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped)
-      (void)AppleAgxBackendRuntimeStop(&adapter->BackendRuntime);
-    if (adapter->GdiMemoryPool.Active &&
-        !NT_SUCCESS(AppleAgxWindowsGdiMemoryPoolDestroy(adapter)))
-      return;
-#if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
-    defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
-    if (adapter->DxgkInterfaceValid &&
-        NT_SUCCESS(AppleAgxReleaseMmioMapping(&adapter->DxgkInterface,
-                                              &adapter->MappingState))) {
-      RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
-      adapter->DxgkInterfaceValid = FALSE;
-    }
-#endif
-    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
-    adapter->DxgkInterfaceValid = FALSE;
-    AppleAgxStateInitialize(&adapter->State);
-    AppleAgxSchedulerInitialize(&adapter->Scheduler);
-  }
+  /*
+   * DxgkDdiResetDevice is callable at ANY_IRQL.  It cannot run the passive
+   * backend or memory teardown.  Record the fail-closed reset request using
+   * nonpageable state; StopDevice owns the eventual passive cleanup.
+   */
+  if (adapter != NULL)
+    InterlockedExchange(&adapter->ResetRequested, 1);
 }
 
 _Use_decl_annotations_ VOID AppleAgxDdiUnload(VOID) {}

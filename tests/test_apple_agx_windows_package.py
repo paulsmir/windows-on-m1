@@ -609,7 +609,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         admitted = adapter.index("AppleAgxStartAdmitted", create)
         self.assertLess(create, admitted)
         self.assertGreaterEqual(
-            adapter.count("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"), 3
+            adapter.count("AppleAgxWindowsGdiMemoryPoolDestroy(adapter)"), 2
         )
         stop = adapter.index("AppleAgxDdiStopDevice")
         remove = adapter.index("AppleAgxDdiRemoveDevice")
@@ -622,10 +622,12 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
             "AppleAgxWindowsGdiMemoryPoolDestroy(adapter)",
             adapter[remove:reset],
         )
-        self.assertIn(
-            "AppleAgxWindowsGdiMemoryPoolDestroy(adapter)",
-            adapter[reset:],
-        )
+        reset_body = adapter[reset:adapter.index("AppleAgxDdiUnload", reset)]
+        self.assertNotIn("AppleAgxBackendRuntimeStop", reset_body)
+        self.assertNotIn("AppleAgxWindowsGdiMemoryPoolDestroy", reset_body)
+        self.assertNotIn("AppleAgxReleaseMmioMapping", reset_body)
+        self.assertNotIn("KeWaitForSingleObject", reset_body)
+        self.assertIn("InterlockedExchange", reset_body)
 
     def test_aperture_translation_is_advertised_only_when_ready(self):
         project = self.read("AppleAgx.vcxproj")
@@ -829,7 +831,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxDdiSubmitCommand(", scheduler)
         self.assertIn("DXGK_INTERRUPT_DMA_COMPLETED", scheduler)
         self.assertIn("AppleAgxSubmissionQueueAccept", scheduler)
-        self.assertIn("AppleAgxSubmissionQueueComplete", scheduler)
+        self.assertIn("AppleAgxSubmissionQueueCommitCompletion", scheduler)
         self.assertIn("AppleAgxSchedulerCompleteFence", scheduler)
         self.assertNotIn(
             "APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiSubmitCommand,", fail_closed
@@ -889,7 +891,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("AppleAgxScheduleSubmissionWorker(adapter)", completion)
         self.assertNotIn("APPLE_AGX_BACKEND_SUBMISSION_QUEUE", header)
 
-    def test_backend_runtime_stops_before_windows_submission_resources(self):
+    def test_submission_admission_stops_before_backend_and_cleanup_continues(self):
         adapter = self.read("src/adapter.c")
         for callback, next_callback in (
             ("AppleAgxDdiStopDevice(", "AppleAgxDdiRemoveDevice("),
@@ -897,24 +899,49 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         ):
             body = adapter[adapter.index(callback):adapter.index(next_callback)]
             self.assertLess(
+                body.index("AppleAgxSubmissionAdmissionStop"),
+                body.index("AppleAgxBackendRuntimeStop"),
+            )
+            self.assertLess(
                 body.index("AppleAgxBackendRuntimeStop"),
                 body.index("AppleAgxSubmissionResourcesDestroy"),
             )
+            self.assertNotRegex(
+                body,
+                r"AppleAgxBackendRuntimeStop[\s\S]{0,240}return\s+",
+            )
 
-    def test_completion_commits_local_fence_before_notifying_dxgkrnl(self):
+    def test_completion_keeps_local_fence_until_dxgkrnl_accepts_notification(self):
         scheduler = self.read("src/scheduler_windows.c")
         complete = scheduler[
             scheduler.index("AppleAgxCompleteSubmission("):
             scheduler.index("AppleAgxTranslateSubmitFlags(")
         ]
 
-        local_commit = complete.index("AppleAgxSchedulerCompleteFence(")
-        queue_commit = complete.index("AppleAgxSubmissionQueueComplete(")
+        claim = complete.index("AppleAgxSubmissionQueueClaimCompletion(")
         notify = complete.index("DxgkCbSynchronizeExecution(")
+        local_commit = complete.index("AppleAgxSchedulerCompleteFence(")
+        queue_commit = complete.index("AppleAgxSubmissionQueueCommitCompletion(")
         dpc = complete.index("DxgkCbQueueDpc(")
+        self.assertLess(claim, notify)
+        self.assertLess(notify, local_commit)
         self.assertLess(local_commit, queue_commit)
-        self.assertLess(queue_commit, notify)
         self.assertLess(notify, dpc)
+        self.assertIn("AppleAgxSubmissionQueueReleaseCompletion(", complete)
+
+    def test_backend_completion_cannot_restart_worker_during_stop(self):
+        scheduler = self.read("src/scheduler_windows.c")
+        completion = scheduler[
+            scheduler.index("AppleAgxBackendCompleteWindows("):
+            scheduler.index("typedef struct _APPLE_AGX_PREEMPTION_NOTIFICATION")
+        ]
+
+        self.assertIn("AppleAgxScheduleSubmissionWorker(adapter)", completion)
+        schedule = scheduler[
+            scheduler.index("AppleAgxScheduleSubmissionWorker("):
+            scheduler.index("AppleAgxSubmissionResourcesInitialize(")
+        ]
+        self.assertIn("!Adapter->SubmissionWorkerStopping", schedule)
 
     def test_scheduler_only_software_completes_no_effect_work_and_notifies_dpc(self):
         adapter = self.read("src/adapter.c")

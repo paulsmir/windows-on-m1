@@ -152,6 +152,40 @@ static void test_queue_rejects_invalid_private_range_without_ownership(void) {
                                        0u));
 }
 
+static void test_completion_claim_preserves_fence_until_notification(void) {
+  APPLE_AGX_SUBMISSION_QUEUE queue;
+  APPLE_AGX_SUBMISSION_ENTRY entries[2];
+  APPLE_AGX_SUBMISSION_ENTRY current;
+  APPLE_AGX_SUBMISSION first = describe(21u, 0u, 0u, 0x40u);
+  APPLE_AGX_SUBMISSION second = describe(22u, 0u, 0u, 0x40u);
+
+  assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 2u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &first, 0u, 0u, 0u, 0u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &second, 0u, 0u, 0u, 0u));
+
+  assert(!AppleAgxSubmissionQueueClaimCompletion(&queue, 22u));
+  assert(AppleAgxSubmissionQueueClaimCompletion(&queue, 21u));
+  assert(!AppleAgxSubmissionQueueClaimCompletion(&queue, 21u));
+  assert(!AppleAgxSubmissionQueueComplete(&queue, 21u));
+  assert(!AppleAgxSubmissionQueueFault(&queue, 21u));
+  assert(AppleAgxSubmissionQueuePeek(&queue, &current));
+  assert(current.Submission.Fence == 21u);
+  assert(queue.CompletedFence == 0u);
+
+  assert(AppleAgxSubmissionQueueReleaseCompletion(&queue, 21u));
+  assert(AppleAgxSubmissionQueuePeek(&queue, &current));
+  assert(current.Submission.Fence == 21u);
+  assert(queue.Count == 2u);
+  assert(queue.CompletedFence == 0u);
+
+  assert(AppleAgxSubmissionQueueClaimCompletion(&queue, 21u));
+  assert(AppleAgxSubmissionQueueCommitCompletion(&queue, 21u));
+  assert(queue.CompletedFence == 21u);
+  assert(queue.Count == 1u);
+  assert(AppleAgxSubmissionQueuePeek(&queue, &current));
+  assert(current.Submission.Fence == 22u);
+}
+
 int main(void) {
   test_gdi_interval_is_pointer_free_and_bounded();
   test_physical_engine_system_dma_interval_is_supported();
@@ -161,5 +195,6 @@ int main(void) {
   test_queue_owns_required_dma_depth_in_fifo_order();
   test_fence_order_is_wrap_safe();
   test_queue_rejects_invalid_private_range_without_ownership();
+  test_completion_claim_preserves_fence_until_notification();
   return 0;
 }

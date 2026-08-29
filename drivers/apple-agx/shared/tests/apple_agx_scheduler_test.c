@@ -33,8 +33,13 @@ static void test_completed_fence_is_monotonic_and_queryable(void) {
 
   AppleAgxSchedulerInitialize(&scheduler);
   assert(AppleAgxSchedulerCurrentFence(&scheduler, 0, 0) == 0);
+  assert(!AppleAgxSchedulerCanCompleteFence(&scheduler, 0, 0, 0));
+  assert(AppleAgxSchedulerCanCompleteFence(&scheduler, 0, 0, 1));
   assert(!AppleAgxSchedulerCompleteFence(&scheduler, 0, 0, 0));
   assert(AppleAgxSchedulerCompleteFence(&scheduler, 0, 0, 1));
+  assert(!AppleAgxSchedulerCanCompleteFence(&scheduler, 0, 0, 1));
+  assert(!AppleAgxSchedulerCanCompleteFence(&scheduler, 1, 0, 2));
+  assert(AppleAgxSchedulerCanCompleteFence(&scheduler, 0, 0, 3));
   assert(!AppleAgxSchedulerCompleteFence(&scheduler, 0, 0, 1));
   assert(AppleAgxSchedulerCompleteFence(&scheduler, 0, 0, 3));
   assert(!AppleAgxSchedulerCompleteFence(&scheduler, 0, 0, 2));

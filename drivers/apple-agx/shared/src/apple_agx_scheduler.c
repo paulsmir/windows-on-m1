@@ -68,16 +68,24 @@ APPLE_AGX_BOOL AppleAgxSchedulerDestroyContext(
 APPLE_AGX_BOOL AppleAgxSchedulerCompleteFence(
     APPLE_AGX_SCHEDULER *Scheduler, APPLE_AGX_U32 NodeOrdinal,
     APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 Fence) {
-  APPLE_AGX_U32 distance;
-
-  if (!AppleAgxSchedulerValidateEngine(Scheduler, NodeOrdinal, EngineOrdinal) ||
-      Fence == 0)
-    return APPLE_AGX_FALSE;
-  distance = Fence - Scheduler->CompletedFence;
-  if (distance == 0u || distance >= 0x80000000u)
+  if (!AppleAgxSchedulerCanCompleteFence(Scheduler, NodeOrdinal,
+                                         EngineOrdinal, Fence))
     return APPLE_AGX_FALSE;
   Scheduler->CompletedFence = Fence;
   return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSchedulerCanCompleteFence(
+    const APPLE_AGX_SCHEDULER *Scheduler, APPLE_AGX_U32 NodeOrdinal,
+    APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 Fence) {
+  APPLE_AGX_U32 distance;
+
+  if (!AppleAgxSchedulerValidateEngine(Scheduler, NodeOrdinal, EngineOrdinal) ||
+      Fence == 0u)
+    return APPLE_AGX_FALSE;
+  distance = Fence - Scheduler->CompletedFence;
+  return distance != 0u && distance < 0x80000000u ? APPLE_AGX_TRUE
+                                                   : APPLE_AGX_FALSE;
 }
 
 APPLE_AGX_U32 AppleAgxSchedulerCurrentFence(

@@ -46,6 +46,7 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
   Queue->Count = 0u;
   Queue->CompletedFence = 0u;
   Queue->LastSubmittedFence = 0u;
+  Queue->ClaimedCompletionFence = 0u;
   if (Entries == APPLE_AGX_SUBMISSION_NULL || Capacity == 0u)
     return APPLE_AGX_FALSE;
   for (index = 0u; index < Capacity; ++index)
@@ -168,13 +169,52 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueuePeek(
   return APPLE_AGX_TRUE;
 }
 
+APPLE_AGX_BOOL AppleAgxSubmissionQueueClaimCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u ||
+      Queue->Entries[Queue->Head].Submission.Fence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->ClaimedCompletionFence = Fence;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueReleaseCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->ClaimedCompletionFence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->ClaimedCompletionFence = 0u;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueCommitCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
+  APPLE_AGX_SUBMISSION_ENTRY *entry;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != Fence)
+    return APPLE_AGX_FALSE;
+  entry = &Queue->Entries[Queue->Head];
+  if (entry->Submission.Fence != Fence)
+    return APPLE_AGX_FALSE;
+  Queue->CompletedFence = Fence;
+  Queue->ClaimedCompletionFence = 0u;
+  AppleAgxSubmissionEntryZero(entry);
+  Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
+  --Queue->Count;
+  return APPLE_AGX_TRUE;
+}
+
 APPLE_AGX_BOOL AppleAgxSubmissionQueueComplete(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence) {
   APPLE_AGX_SUBMISSION_ENTRY *entry;
 
   if (Queue == APPLE_AGX_SUBMISSION_NULL ||
       Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
-      Queue->Count == 0u)
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u)
     return APPLE_AGX_FALSE;
   entry = &Queue->Entries[Queue->Head];
   if (Fence != entry->Submission.Fence)
@@ -192,7 +232,7 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(
 
   if (Queue == APPLE_AGX_SUBMISSION_NULL ||
       Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
-      Queue->Count == 0u)
+      Queue->Count == 0u || Queue->ClaimedCompletionFence != 0u)
     return APPLE_AGX_FALSE;
   entry = &Queue->Entries[Queue->Head];
   if (Fence != entry->Submission.Fence)

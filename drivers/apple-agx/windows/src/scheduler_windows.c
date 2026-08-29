@@ -18,6 +18,7 @@ static VOID AppleAgxScheduleSubmissionWorker(
 
   KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
   if (!Adapter->SubmissionWorkerStopping &&
+      InterlockedCompareExchange(&Adapter->ResetRequested, 0, 0) == 0 &&
       Adapter->SubmissionWorkItem != NULL &&
       Adapter->SubmissionQueue.Count != 0u &&
       InterlockedCompareExchange(&Adapter->SubmissionWorkerScheduled, 1, 0) ==
@@ -65,9 +66,27 @@ _Use_decl_annotations_ NTSTATUS AppleAgxSubmissionResourcesInitialize(
   KeInitializeEvent(&Adapter->SubmissionWorkerIdle, NotificationEvent, TRUE);
   Adapter->SubmissionWorkerScheduled = 0;
   Adapter->SubmissionWorkerStopping = FALSE;
+  InterlockedExchange(&Adapter->ResetRequested, 0);
   Adapter->SubmissionEntries = entries;
   Adapter->SubmissionEntryCount = RequiredDmaQueueEntry;
   return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_ VOID AppleAgxSubmissionAdmissionStop(
+    APPLE_AGX_ADAPTER *Adapter) {
+  BOOLEAN waitForWorker;
+  KIRQL oldIrql;
+
+  if (Adapter == NULL)
+    return;
+  KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+  Adapter->SubmissionWorkerStopping = TRUE;
+  waitForWorker = Adapter->SubmissionWorkItem != NULL;
+  KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+  if (waitForWorker) {
+    KeWaitForSingleObject(&Adapter->SubmissionWorkerIdle, Executive,
+                          KernelMode, FALSE, NULL);
+  }
 }
 
 _Use_decl_annotations_ VOID AppleAgxSubmissionResourcesDestroy(
@@ -78,8 +97,8 @@ _Use_decl_annotations_ VOID AppleAgxSubmissionResourcesDestroy(
 
   if (Adapter == NULL)
     return;
+  AppleAgxSubmissionAdmissionStop(Adapter);
   KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
-  Adapter->SubmissionWorkerStopping = TRUE;
   workItem = Adapter->SubmissionWorkItem;
   Adapter->SubmissionWorkItem = NULL;
   KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
@@ -112,6 +131,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxQueueSubmission(
     return STATUS_INVALID_PARAMETER;
   KeAcquireSpinLockAtDpcLevel(&Adapter->SchedulerLock);
   if (Adapter->SubmissionWorkerStopping ||
+      InterlockedCompareExchange(&Adapter->ResetRequested, 0, 0) != 0 ||
       Adapter->SubmissionWorkItem == NULL) {
     KeReleaseSpinLockFromDpcLevel(&Adapter->SchedulerLock);
     return STATUS_DEVICE_NOT_READY;
@@ -157,6 +177,12 @@ static VOID AppleAgxSubmissionWorker(_In_ PDEVICE_OBJECT DeviceObject,
     return;
   for (;;) {
     KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+    if (adapter->SubmissionWorkerStopping ||
+        InterlockedCompareExchange(&adapter->ResetRequested, 0, 0) != 0) {
+      AppleAgxSubmissionWorkerIdle(adapter);
+      KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+      return;
+    }
     haveEntry = AppleAgxSubmissionQueuePeek(&adapter->SubmissionQueue,
                                             &entry);
     if (!haveEntry) {
@@ -195,10 +221,9 @@ static VOID AppleAgxSubmissionWorker(_In_ PDEVICE_OBJECT DeviceObject,
       return;
     }
     if (NT_SUCCESS(status)) {
-      if (!AppleAgxCompleteSubmission(
-              adapter, entry.Submission.Fence, entry.Submission.NodeOrdinal,
-              entry.Submission.EngineOrdinal))
-        AppleAgxFaultSubmission(adapter, entry.Submission.Fence);
+      (void)AppleAgxCompleteSubmission(
+          adapter, entry.Submission.Fence, entry.Submission.NodeOrdinal,
+          entry.Submission.EngineOrdinal);
     } else {
       AppleAgxFaultSubmission(adapter, entry.Submission.Fence);
     }
@@ -214,9 +239,8 @@ void AppleAgxBackendCompleteWindows(
   if (adapter == NULL)
     return;
   if (Status == AppleAgxBackendCompletionSuccess) {
-    if (!AppleAgxCompleteSubmission(adapter, SubmissionFence, NodeOrdinal,
-                                    EngineOrdinal))
-      AppleAgxFaultSubmission(adapter, SubmissionFence);
+    (void)AppleAgxCompleteSubmission(adapter, SubmissionFence, NodeOrdinal,
+                                     EngineOrdinal);
   } else {
     AppleAgxFaultSubmission(adapter, SubmissionFence);
   }
@@ -297,6 +321,7 @@ _Use_decl_annotations_ BOOLEAN AppleAgxCompleteSubmission(
     UINT NodeOrdinal, UINT EngineOrdinal) {
   APPLE_AGX_COMPLETION_NOTIFICATION notification;
   BOOLEAN notified = FALSE;
+  BOOLEAN claimed = FALSE;
   BOOLEAN completed = FALSE;
   APPLE_AGX_SUBMISSION_ENTRY entry;
   NTSTATUS status;
@@ -313,19 +338,34 @@ _Use_decl_annotations_ BOOLEAN AppleAgxCompleteSubmission(
   KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
   if (AppleAgxSubmissionQueuePeek(&Adapter->SubmissionQueue, &entry) &&
       entry.Submission.Fence == SubmissionFenceId &&
-      AppleAgxSchedulerCompleteFence(&Adapter->Scheduler, NodeOrdinal,
-                                     EngineOrdinal, SubmissionFenceId)) {
-    completed = AppleAgxSubmissionQueueComplete(
+      entry.Submission.NodeOrdinal == NodeOrdinal &&
+      entry.Submission.EngineOrdinal == EngineOrdinal &&
+      AppleAgxSchedulerCanCompleteFence(&Adapter->Scheduler, NodeOrdinal,
+                                        EngineOrdinal, SubmissionFenceId))
+    claimed = AppleAgxSubmissionQueueClaimCompletion(
         &Adapter->SubmissionQueue, SubmissionFenceId);
-  }
   KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
-  if (!completed)
+  if (!claimed)
     return FALSE;
 
   status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
       Adapter->DxgkInterface.DeviceHandle, AppleAgxNotifyCompletionAtInterrupt,
       &notification, 0, &notified);
-  if (!NT_SUCCESS(status) || !notified)
+  if (!NT_SUCCESS(status) || !notified) {
+    KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+    (void)AppleAgxSubmissionQueueReleaseCompletion(
+        &Adapter->SubmissionQueue, SubmissionFenceId);
+    KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+    return FALSE;
+  }
+
+  KeAcquireSpinLock(&Adapter->SchedulerLock, &oldIrql);
+  if (AppleAgxSchedulerCompleteFence(&Adapter->Scheduler, NodeOrdinal,
+                                     EngineOrdinal, SubmissionFenceId))
+    completed = AppleAgxSubmissionQueueCommitCompletion(
+        &Adapter->SubmissionQueue, SubmissionFenceId);
+  KeReleaseSpinLock(&Adapter->SchedulerLock, oldIrql);
+  if (!completed)
     return FALSE;
   Adapter->DxgkInterface.DxgkCbQueueDpc(
       Adapter->DxgkInterface.DeviceHandle);

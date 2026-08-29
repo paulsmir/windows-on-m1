@@ -202,6 +202,7 @@ typedef struct _APPLE_AGX_ADAPTER {
   KEVENT SubmissionWorkerIdle;
   LONG SubmissionWorkerScheduled;
   BOOLEAN SubmissionWorkerStopping;
+  LONG ResetRequested;
   KSPIN_LOCK SchedulerLock;
   DXGKRNL_INTERFACE DxgkInterface;
   BOOLEAN DxgkInterfaceValid;
@@ -305,6 +306,9 @@ NTSTATUS AppleAgxSubmissionResourcesInitialize(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,
     _In_ ULONG RequiredDmaQueueEntry);
 VOID AppleAgxSubmissionResourcesDestroy(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AppleAgxSubmissionAdmissionStop(
     _Inout_ APPLE_AGX_ADAPTER *Adapter);
 NTSTATUS AppleAgxQueueSubmission(
     _Inout_ APPLE_AGX_ADAPTER *Adapter,

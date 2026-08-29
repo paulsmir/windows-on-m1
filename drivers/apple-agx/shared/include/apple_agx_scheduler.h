@@ -40,6 +40,9 @@ APPLE_AGX_BOOL AppleAgxSchedulerCreateContext(
     APPLE_AGX_U32 NodeOrdinal, APPLE_AGX_U32 EngineAffinity);
 APPLE_AGX_BOOL AppleAgxSchedulerDestroyContext(
     APPLE_AGX_SCHEDULER *Scheduler, APPLE_AGX_SCHEDULER_CONTEXT *Context);
+APPLE_AGX_BOOL AppleAgxSchedulerCanCompleteFence(
+    const APPLE_AGX_SCHEDULER *Scheduler, APPLE_AGX_U32 NodeOrdinal,
+    APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxSchedulerCompleteFence(
     APPLE_AGX_SCHEDULER *Scheduler, APPLE_AGX_U32 NodeOrdinal,
     APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 Fence);

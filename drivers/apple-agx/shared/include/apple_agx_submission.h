@@ -61,6 +61,7 @@ typedef struct _APPLE_AGX_SUBMISSION_QUEUE {
   APPLE_AGX_U32 Count;
   APPLE_AGX_U32 CompletedFence;
   APPLE_AGX_U32 LastSubmittedFence;
+  APPLE_AGX_U32 ClaimedCompletionFence;
 } APPLE_AGX_SUBMISSION_QUEUE;
 
 APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
@@ -82,6 +83,12 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
 APPLE_AGX_BOOL AppleAgxSubmissionQueuePeek(
     const APPLE_AGX_SUBMISSION_QUEUE *Queue,
     APPLE_AGX_SUBMISSION_ENTRY *Entry);
+APPLE_AGX_BOOL AppleAgxSubmissionQueueClaimCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
+APPLE_AGX_BOOL AppleAgxSubmissionQueueReleaseCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
+APPLE_AGX_BOOL AppleAgxSubmissionQueueCommitCompletion(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxSubmissionQueueComplete(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(
