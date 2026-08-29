@@ -173,8 +173,14 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderStop(
       (APPLE_AGX_G13_QUEUE_PROVIDER *)Context;
   APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
   APPLE_AGX_G13_QUEUE_RUNTIME_RESULT result;
-  if (provider == APPLE_AGX_G13_PROVIDER_NULL || Fence == 0u ||
-      Fence != provider->PendingFence)
+  if (provider == APPLE_AGX_G13_PROVIDER_NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  if (Fence == 0u)
+    return provider->Phase == AppleAgxG13QueueProviderCreated &&
+                   provider->PendingFence == 0u
+               ? APPLE_AGX_BACKEND_TRUE
+               : APPLE_AGX_BACKEND_FALSE;
+  if (Fence != provider->PendingFence)
     return APPLE_AGX_BACKEND_FALSE;
   if (provider->Phase == AppleAgxG13QueueProvider3dStaged) {
     AppleAgxG13ProviderClearStaged(provider);

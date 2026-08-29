@@ -164,6 +164,7 @@ static void TestFailClosedQuiesce(void) {
   assert(!f.Io.Queues.Create(f.Io.Context));
   Init(&f); Submit(&f); f.FailQuiesce=1u;
   assert(!f.Io.Queues.Stop(f.Io.Context,41u)); assert(f.Quiesces==1u);
+  assert(!f.Io.Queues.Stop(f.Io.Context,0u));
   assert(!f.Io.Queues.Reset(f.Io.Context,41u));
   assert(!f.Io.Queues.Destroy(f.Io.Context));
 }
@@ -179,8 +180,29 @@ static void TestSuccessfulStopAndResetAreSynchronous(void) {
   assert(f.Quiesces==1u);
   assert(f.Provider.Phase==AppleAgxG13QueueProviderCreated);
 }
+static void TestReadyStopWithoutPendingFenceIsNoOp(void) {
+  FIXTURE f;
+  Init(&f);
+  assert(f.Io.Queues.Create(f.Io.Context));
+  assert(f.Provider.Phase==AppleAgxG13QueueProviderCreated);
+  assert(f.Provider.PendingFence==0u);
+  assert(f.Io.Queues.Stop(f.Io.Context,0u));
+  assert(f.Quiesces==0u);
+  assert(f.Provider.Phase==AppleAgxG13QueueProviderCreated);
+  assert(f.Io.Queues.Destroy(f.Io.Context));
+  Init(&f);
+  assert(f.Io.Queues.Create(f.Io.Context));
+  assert(f.Io.Queues.Run3d(f.Io.Context,&f.Job,41u));
+  assert(!f.Io.Queues.Stop(f.Io.Context,0u));
+  assert(f.Io.Queues.Stop(f.Io.Context,41u));
+  Init(&f);
+  Submit(&f);
+  assert(!f.Io.Queues.Stop(f.Io.Context,0u));
+  assert(f.Io.Queues.Stop(f.Io.Context,41u));
+}
 int main(void) {
   TestAtomicStagingAndOrder(); TestExactCompletion(); TestFailClosedQuiesce();
   TestSuccessfulStopAndResetAreSynchronous();
+  TestReadyStopWithoutPendingFenceIsNoOp();
   puts("apple_agx_g13_queue_provider_test: ok"); return 0;
 }
