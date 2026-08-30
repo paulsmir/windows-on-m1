@@ -66,6 +66,10 @@ typedef struct _APPLE_AGX_SUBMISSION_QUEUE {
   APPLE_AGX_U32 LastSubmittedFence;
   APPLE_AGX_U32 PublishedFence;
   APPLE_AGX_U32 ClaimedCompletionFence;
+  APPLE_AGX_U32 *PagingReplayFences;
+  APPLE_AGX_U32 PagingReplayCapacity;
+  APPLE_AGX_U32 PagingReplayHead;
+  APPLE_AGX_U32 PagingReplayCount;
 } APPLE_AGX_SUBMISSION_QUEUE;
 
 typedef enum _APPLE_AGX_COMPLETION_PHASE {
@@ -88,6 +92,14 @@ typedef struct _APPLE_AGX_COMPLETION_TRANSACTION {
 APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_SUBMISSION_ENTRY *Entries,
     APPLE_AGX_U32 Capacity);
+/* Caller-owned bounded storage; Windows must allocate it from nonpaged pool. */
+APPLE_AGX_BOOL AppleAgxSubmissionQueueConfigurePagingReplay(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 *ReplayFences,
+    APPLE_AGX_U32 ReplayCapacity);
+APPLE_AGX_U32 AppleAgxSubmissionQueuePagingReplayDebt(
+    const APPLE_AGX_SUBMISSION_QUEUE *Queue);
+APPLE_AGX_BOOL AppleAgxSubmissionQueueReplayBlocked(
+    const APPLE_AGX_SUBMISSION_QUEUE *Queue);
 APPLE_AGX_BOOL AppleAgxSubmissionDescribe(
     APPLE_AGX_U32 Fence, APPLE_AGX_U32 NodeOrdinal,
     APPLE_AGX_U32 EngineOrdinal, APPLE_AGX_U32 SegmentId,
@@ -97,9 +109,10 @@ APPLE_AGX_BOOL AppleAgxSubmissionDescribe(
 APPLE_AGX_BOOL AppleAgxSubmissionMayCompleteInSoftware(
     const APPLE_AGX_SUBMISSION *Submission);
 /*
- * A paging packet carrying RESUBMISSION may reuse its preempted fence.  Such
- * packets are inserted in fence order ahead of preserved later work; the
- * normal LastSubmittedFence watermark never moves backward.
+ * A paging packet carrying RESUBMISSION may reuse only the next exact fence
+ * in the replay ledger.  Replays are inserted ahead of preserved later work;
+ * normal admission and publication remain blocked until the ledger is empty.
+ * The normal LastSubmittedFence watermark never moves backward.
  */
 APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
     APPLE_AGX_SUBMISSION_QUEUE *Queue,
@@ -132,6 +145,9 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueCommitRetirement(
 APPLE_AGX_BOOL AppleAgxSubmissionQueueDiscardPreemptedThrough(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 CutoffFence,
     APPLE_AGX_U32 *DiscardedCount);
+/* Explicit recovery escape hatch; Quiesced must be a proven backend receipt. */
+APPLE_AGX_BOOL AppleAgxSubmissionQueueResetPagingReplay(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_BOOL Quiesced);
 APPLE_AGX_BOOL AppleAgxSubmissionQueueComplete(
     APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxSubmissionQueueFault(

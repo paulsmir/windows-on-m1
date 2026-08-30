@@ -227,6 +227,8 @@ static void test_preemption_discards_only_never_published_entries_through_cutoff
   assert(discarded == 2u);
   assert(queue.CompletedFence == 5u);
   assert(queue.Count == 1u);
+  assert(AppleAgxSubmissionQueuePagingReplayDebt(&queue) == 0u);
+  assert(!AppleAgxSubmissionQueueReplayBlocked(&queue));
   assert(AppleAgxSubmissionQueuePeek(&queue, &current));
   assert(current.Submission.Fence == 15u);
   assert(current.PrivateDataToken == 0x3000u);
@@ -284,6 +286,7 @@ static void test_preemption_discard_rejects_stale_cutoff(void) {
 static void test_preempted_paging_fences_replay_before_preserved_work(void) {
   APPLE_AGX_SUBMISSION_QUEUE queue;
   APPLE_AGX_SUBMISSION_ENTRY entries[4];
+  APPLE_AGX_U32 replayFences[4];
   APPLE_AGX_SUBMISSION_ENTRY current;
   APPLE_AGX_U32 discarded = 0u;
   APPLE_AGX_SUBMISSION paging10 =
@@ -291,6 +294,7 @@ static void test_preempted_paging_fences_replay_before_preserved_work(void) {
   APPLE_AGX_SUBMISSION paging11 =
       describe(11u, APPLE_AGX_SUBMISSION_FLAG_PAGING, 0u, 0x40u);
   APPLE_AGX_SUBMISSION later = describe(15u, 0u, 0u, 0x40u);
+  APPLE_AGX_SUBMISSION newWork = describe(16u, 0u, 0u, 0x40u);
   APPLE_AGX_SUBMISSION replay11 = describe(
       11u, APPLE_AGX_SUBMISSION_FLAG_PAGING |
                APPLE_AGX_SUBMISSION_FLAG_RESUBMISSION,
@@ -305,6 +309,8 @@ static void test_preempted_paging_fences_replay_before_preserved_work(void) {
       0u, 0x40u);
 
   assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 4u));
+  assert(AppleAgxSubmissionQueueConfigurePagingReplay(
+      &queue, replayFences, 4u));
   queue.CompletedFence = 5u;
   queue.LastSubmittedFence = 5u;
   assert(AppleAgxSubmissionQueueAccept(&queue, &paging10, 0x1000u, 128u,
@@ -317,16 +323,27 @@ static void test_preempted_paging_fences_replay_before_preserved_work(void) {
       &queue, 11u, &discarded));
   assert(discarded == 2u);
   assert(queue.LastSubmittedFence == 15u);
+  assert(AppleAgxSubmissionQueuePagingReplayDebt(&queue) == 2u);
+  assert(AppleAgxSubmissionQueueReplayBlocked(&queue));
+  assert(!AppleAgxSubmissionQueueMarkPublished(&queue, 15u));
+  assert(!AppleAgxSubmissionQueueAccept(&queue, &newWork, 0x7000u, 128u,
+                                        0u, 128u, 0u, 0x40u));
 
-  /* Replay arrival order must not put paging behind preserved work. */
-  assert(AppleAgxSubmissionQueueAccept(&queue, &replay11, 0x4000u, 128u,
-                                       0u, 128u, 0u, 0x40u));
+  /* Only the exact original order can release preserved later work. */
+  assert(!AppleAgxSubmissionQueueAccept(&queue, &replay11, 0x4000u, 128u,
+                                        0u, 128u, 0u, 0x40u));
   assert(AppleAgxSubmissionQueueAccept(&queue, &replay10, 0x5000u, 128u,
                                        0u, 128u, 0u, 0x40u));
   assert(!AppleAgxSubmissionQueueAccept(&queue, &replay10, 0x6000u, 128u,
                                         0u, 128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueuePagingReplayDebt(&queue) == 1u);
+  assert(AppleAgxSubmissionQueueReplayBlocked(&queue));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &replay11, 0x4000u, 128u,
+                                       0u, 128u, 0u, 0x40u));
   assert(!AppleAgxSubmissionQueueAccept(&queue, &staleReplay, 0x6000u,
                                         128u, 0u, 128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueuePagingReplayDebt(&queue) == 0u);
+  assert(!AppleAgxSubmissionQueueReplayBlocked(&queue));
   assert(queue.LastSubmittedFence == 15u);
   assert(AppleAgxSubmissionQueuePeek(&queue, &current));
   assert(current.Submission.Fence == 10u);
@@ -336,6 +353,37 @@ static void test_preempted_paging_fences_replay_before_preserved_work(void) {
   assert(AppleAgxSubmissionQueueComplete(&queue, 11u));
   assert(AppleAgxSubmissionQueuePeek(&queue, &current));
   assert(current.Submission.Fence == 15u);
+}
+
+static void test_only_quiesced_reset_clears_paging_replay_debt(void) {
+  APPLE_AGX_SUBMISSION_QUEUE queue;
+  APPLE_AGX_SUBMISSION_ENTRY entries[2];
+  APPLE_AGX_U32 replayFences[2] = {99u, 99u};
+  APPLE_AGX_U32 discarded = 0u;
+  APPLE_AGX_SUBMISSION paging =
+      describe(20u, APPLE_AGX_SUBMISSION_FLAG_PAGING, 0u, 0x40u);
+  APPLE_AGX_SUBMISSION later = describe(21u, 0u, 0u, 0x40u);
+
+  assert(AppleAgxSubmissionQueueInitialize(&queue, entries, 2u));
+  assert(AppleAgxSubmissionQueueConfigurePagingReplay(
+      &queue, replayFences, 2u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &paging, 0x1000u, 128u,
+                                       0u, 128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueueAccept(&queue, &later, 0x2000u, 128u,
+                                       0u, 128u, 0u, 0x40u));
+  assert(AppleAgxSubmissionQueueDiscardPreemptedThrough(
+      &queue, 20u, &discarded));
+  assert(discarded == 1u);
+  assert(AppleAgxSubmissionQueueReplayBlocked(&queue));
+  assert(!AppleAgxSubmissionQueueResetPagingReplay(
+      &queue, APPLE_AGX_FALSE));
+  assert(AppleAgxSubmissionQueueReplayBlocked(&queue));
+  assert(AppleAgxSubmissionQueueResetPagingReplay(
+      &queue, APPLE_AGX_TRUE));
+  assert(!AppleAgxSubmissionQueueReplayBlocked(&queue));
+  assert(replayFences[0] == 0u);
+  assert(replayFences[1] == 0u);
+  assert(AppleAgxSubmissionQueueMarkPublished(&queue, 21u));
 }
 
 static void test_completion_transaction_retains_every_irreversible_receipt(void) {
@@ -387,6 +435,7 @@ int main(void) {
   test_published_dma_must_complete_before_preemption_discard();
   test_preemption_discard_rejects_stale_cutoff();
   test_preempted_paging_fences_replay_before_preserved_work();
+  test_only_quiesced_reset_clears_paging_replay_debt();
   test_completion_transaction_retains_every_irreversible_receipt();
   return 0;
 }

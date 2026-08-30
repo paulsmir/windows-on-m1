@@ -57,6 +57,10 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
   Queue->LastSubmittedFence = 0u;
   Queue->PublishedFence = 0u;
   Queue->ClaimedCompletionFence = 0u;
+  Queue->PagingReplayFences = APPLE_AGX_SUBMISSION_NULL;
+  Queue->PagingReplayCapacity = 0u;
+  Queue->PagingReplayHead = 0u;
+  Queue->PagingReplayCount = 0u;
   if (Entries == APPLE_AGX_SUBMISSION_NULL || Capacity == 0u)
     return APPLE_AGX_FALSE;
   for (index = 0u; index < Capacity; ++index)
@@ -64,6 +68,40 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueInitialize(
   Queue->Entries = Entries;
   Queue->Capacity = Capacity;
   return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueConfigurePagingReplay(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_U32 *ReplayFences,
+    APPLE_AGX_U32 ReplayCapacity) {
+  APPLE_AGX_U32 index;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
+      Queue->Count != 0u || Queue->PublishedFence != 0u ||
+      Queue->ClaimedCompletionFence != 0u ||
+      Queue->PagingReplayFences != APPLE_AGX_SUBMISSION_NULL ||
+      ReplayFences == APPLE_AGX_SUBMISSION_NULL ||
+      ReplayCapacity < Queue->Capacity)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < ReplayCapacity; ++index)
+    ReplayFences[index] = 0u;
+  Queue->PagingReplayFences = ReplayFences;
+  Queue->PagingReplayCapacity = ReplayCapacity;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_U32 AppleAgxSubmissionQueuePagingReplayDebt(
+    const APPLE_AGX_SUBMISSION_QUEUE *Queue) {
+  return Queue == APPLE_AGX_SUBMISSION_NULL ? 0u
+                                            : Queue->PagingReplayCount;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueReplayBlocked(
+    const APPLE_AGX_SUBMISSION_QUEUE *Queue) {
+  return Queue != APPLE_AGX_SUBMISSION_NULL &&
+                 Queue->PagingReplayCount != 0u
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
 }
 
 APPLE_AGX_BOOL AppleAgxSubmissionDescribe(
@@ -161,6 +199,7 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
       Queue->Count >= Queue->Capacity ||
       Submission->Kind == AppleAgxSubmissionInvalid ||
       Submission->Reserved != 0u ||
+      (Queue->PagingReplayCount != 0u && !pagingReplay) ||
       ((!pagingReplay &&
         !AppleAgxFenceAfter(Submission->Fence,
                             Queue->LastSubmittedFence)) ||
@@ -176,6 +215,13 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
        (PrivateDataToken == 0ULL || PrivateDataBytes == 0u ||
         PrivateDataStart != 0u || PrivateDataEnd == 0u)) ||
       ((PrivateDataToken == 0ULL) != (PrivateDataBytes == 0u)))
+    return APPLE_AGX_FALSE;
+
+  if (pagingReplay &&
+      (Queue->PagingReplayFences == APPLE_AGX_SUBMISSION_NULL ||
+       Queue->PagingReplayCount == 0u ||
+       Queue->PagingReplayFences[Queue->PagingReplayHead] !=
+           Submission->Fence))
     return APPLE_AGX_FALSE;
 
   insertOffset = Queue->Count;
@@ -204,8 +250,16 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
   entry->DmaSubmissionStart = DmaSubmissionStart;
   entry->DmaSubmissionEnd = DmaSubmissionEnd;
   ++Queue->Count;
-  if (!pagingReplay)
+  if (pagingReplay) {
+    Queue->PagingReplayFences[Queue->PagingReplayHead] = 0u;
+    Queue->PagingReplayHead =
+        (Queue->PagingReplayHead + 1u) % Queue->PagingReplayCapacity;
+    --Queue->PagingReplayCount;
+    if (Queue->PagingReplayCount == 0u)
+      Queue->PagingReplayHead = 0u;
+  } else {
     Queue->LastSubmittedFence = Submission->Fence;
+  }
   return APPLE_AGX_TRUE;
 }
 
@@ -226,6 +280,7 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueMarkPublished(
   if (Queue == APPLE_AGX_SUBMISSION_NULL || Fence == 0u ||
       Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
       Queue->Count == 0u || Queue->PublishedFence != 0u ||
+      Queue->PagingReplayCount != 0u ||
       Queue->Entries[Queue->Head].Submission.Fence != Fence)
     return APPLE_AGX_FALSE;
   Queue->PublishedFence = Fence;
@@ -298,23 +353,59 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueDiscardPreemptedThrough(
     APPLE_AGX_U32 *DiscardedCount) {
   APPLE_AGX_SUBMISSION_ENTRY *entry;
   APPLE_AGX_U32 discarded = 0u;
+  APPLE_AGX_U32 index;
+  APPLE_AGX_U32 paging = 0u;
 
   if (Queue == APPLE_AGX_SUBMISSION_NULL ||
       DiscardedCount == APPLE_AGX_SUBMISSION_NULL ||
       Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
       Queue->ClaimedCompletionFence != 0u || Queue->PublishedFence != 0u ||
+      Queue->PagingReplayCount != 0u ||
       !AppleAgxFenceAtOrAfter(CutoffFence, Queue->CompletedFence))
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < Queue->Count; ++index) {
+    entry = &Queue->Entries[(Queue->Head + index) % Queue->Capacity];
+    if (AppleAgxFenceAfter(entry->Submission.Fence, CutoffFence))
+      break;
+    if (entry->Submission.Kind == AppleAgxSubmissionPaging)
+      ++paging;
+  }
+  if (paging != 0u &&
+      (Queue->PagingReplayFences == APPLE_AGX_SUBMISSION_NULL ||
+       Queue->PagingReplayCapacity < paging))
     return APPLE_AGX_FALSE;
   while (Queue->Count != 0u) {
     entry = &Queue->Entries[Queue->Head];
     if (AppleAgxFenceAfter(entry->Submission.Fence, CutoffFence))
       break;
+    if (entry->Submission.Kind == AppleAgxSubmissionPaging) {
+      Queue->PagingReplayFences[Queue->PagingReplayCount] =
+          entry->Submission.Fence;
+      ++Queue->PagingReplayCount;
+    }
     AppleAgxSubmissionEntryZero(entry);
     Queue->Head = (Queue->Head + 1u) % Queue->Capacity;
     --Queue->Count;
     ++discarded;
   }
   *DiscardedCount = discarded;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxSubmissionQueueResetPagingReplay(
+    APPLE_AGX_SUBMISSION_QUEUE *Queue, APPLE_AGX_BOOL Quiesced) {
+  APPLE_AGX_U32 index;
+
+  if (Queue == APPLE_AGX_SUBMISSION_NULL ||
+      !Quiesced ||
+      Queue->PagingReplayFences == APPLE_AGX_SUBMISSION_NULL ||
+      Queue->PagingReplayCapacity == 0u || Queue->PublishedFence != 0u ||
+      Queue->ClaimedCompletionFence != 0u)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < Queue->PagingReplayCapacity; ++index)
+    Queue->PagingReplayFences[index] = 0u;
+  Queue->PagingReplayHead = 0u;
+  Queue->PagingReplayCount = 0u;
   return APPLE_AGX_TRUE;
 }
 
