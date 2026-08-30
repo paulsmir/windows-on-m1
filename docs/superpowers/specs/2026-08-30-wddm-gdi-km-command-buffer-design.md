@@ -24,12 +24,37 @@ coherent aperture behavior, is proven.
 ## WINDOWS CONTRACT
 
 A WDDM render-only driver must truthfully support the GDI hardware-acceleration
-contract before setting `SupportKernelModeCommandBuffer`.  The contract requires
-a cache-coherent GPU aperture with acceptable CPU access cost, truthful
-presentation limits, standard GDI allocations, translation of accepted
-`DXGK_RENDERKM_COMMAND` operations into DMA commands and patch locations,
+contract before setting `SupportKernelModeCommandBuffer`.  Microsoft documents
+cache-coherent GPU aperture memory with acceptable CPU access cost as the
+condition under which a driver should report this support.  The WDDM 3.0
+`DXGK_PRESENTATIONCAPS.NoCacheCoherentApertureMemory` bit can truthfully report
+the absence of that memory, but neither the pinned header nor Microsoft's member
+documentation says that this negative report waives the RenderKm coherent-
+aperture condition.  Therefore the combination
+`SupportKernelModeCommandBuffer = 1` and
+`NoCacheCoherentApertureMemory = 1` is ABI-representable but is not accepted by
+this design as a proven, truthful GDI-acceleration profile.
+
+The contract further requires truthful presentation limits, standard GDI
+allocations, translation of every `DXGK_RENDERKM_COMMAND` operation that Windows
+may issue under the exact advertised caps into DMA commands and patch locations,
 relocation through `DxgkDdiPatch`, submission ownership through
 `DxgkDdiSubmitCommand`, and fence completion only after GPU completion.
+
+For the minimum truthful profile, `SupportAllBltRops`,
+`SupportMirrorStretchBlt`, `SupportMonoStretchBltModes`, and
+`NoTempSurfaceForClearTypeBlend` remain zero, while all applicable negative
+same-bitmap and overlap flags are set.  Under that profile the implementation
+must still support the six Microsoft-defined RenderKm operation classes:
+`BITBLT`, `COLORFILL`, `ALPHABLEND`, `STRETCHBLT`, `TRANSPARENTBLT`, and
+`CLEARTYPEBLEND`.  The minimum non-ROP3 raster set is all named non-invalid
+`DXGK_GDIROP_BITBLT` values (`SRCCOPY`, `SRCINVERT`, `SRCAND`, `SRCOR`) and all
+named non-invalid/non-ROP3 `DXGK_GDIROP_COLORFILL` values (`PATCOPY`,
+`PATINVERT`, `PDXN`, `DSTINVERT`, `PATAND`, `PATOR`).  Arbitrary ROP3 is not
+required while `SupportAllBltRops` is zero.  Mirror/monochrome stretch and the
+same-allocation/overlap variants explicitly excluded by negative caps are also
+not required.  `DXGK_GDIOP_ESCAPE` is not one of the six operations listed by
+Microsoft's RenderKm command contract and is not part of this minimum profile.
 
 An unsupported command or malformed allocation/patch must be rejected before it
 can enter submission ownership.  Once `DxgkDdiSubmitCommand` accepts a command,
@@ -47,8 +72,9 @@ during relocation and has no explicit sealed/owned phase at the WDDM boundary.
 
 The current physical topology exposes aperture and local segments, but the
 Windows segment description does not yet prove cache coherency.  Existing
-qualification admission narrows ordinary GDI to one controlled ColorFill and
-therefore is not evidence that all CDD operations execute with Microsoft-defined
+qualification admission narrows ordinary GDI to one controlled
+`COLORFILL/PATCOPY` and therefore is not evidence that the six minimum operation
+classes and their non-optional ROP/flag variants execute with Microsoft-defined
 semantics.
 
 ## TRANSLATION
@@ -88,8 +114,9 @@ offline:
   callback returns success.
 - Stop/reset cancellation is not reclassified as ordinary completion.
 - Unsupported operations never reach the backend.
-- Capability remains false if cache coherency, complete CDD operation semantics,
-  scheduler integration, or real GPU completion cannot be proven offline.
+- Capability remains false if cache coherency, every operation/variant reachable
+  under the exact advertised caps, scheduler integration, or real GPU completion
+  cannot be proven offline.
 
 ## Deterministic tests
 
@@ -111,10 +138,13 @@ remains a separate build gate when the pinned WDK environment is available.
 ## WHAT IS STILL UNKNOWN
 
 - Whether the Apple AGX hardware/platform mapping used for a Windows aperture is
-  truly CPU/GPU cache coherent with acceptable CPU access cost.
-- Whether every Microsoft CDD operation and semantic variant can be represented
-  by the current AGX templates/runtime; the current production evidence covers a
-  controlled ColorFill only.
+  truly CPU/GPU cache coherent with acceptable CPU access cost.  Setting
+  `NoCacheCoherentApertureMemory` would truthfully disclose absence but does not
+  prove that advertising GDI hardware acceleration is contract-valid.
+- Whether the six Microsoft RenderKm operations and every variant not excluded
+  by the exact minimum caps profile can be represented by the current AGX
+  templates/runtime; current production evidence covers only controlled
+  `COLORFILL/PATCOPY`.
 - Whether accepted-submit reservation can be integrated without editing the
   explicitly out-of-scope scheduler submission callback.
 
