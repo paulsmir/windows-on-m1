@@ -68,6 +68,7 @@ APPLE_AGX_BOOL AppleAgxSubmissionCoordinatorStage(
   APPLE_AGX_EXP208_DYNAMIC_INPUT dynamic_input;
   APPLE_AGX_EXP208_DYNAMIC_RESULT dynamic_result;
   APPLE_AGX_RENDER_PROVIDER_JOB_CONFIG job;
+  APPLE_AGX_GDI_LOWERING_RECEIPT lowering_receipt;
   APPLE_AGX_MEMORY_OBJECT *pool;
   unsigned char *arena;
   APPLE_AGX_U32 sequence;
@@ -80,6 +81,10 @@ APPLE_AGX_BOOL AppleAgxSubmissionCoordinatorStage(
       Coordinator->Sequence == ~(APPLE_AGX_U32)0 ||
       Coordinator->RenderProvider->JobStaged ||
       !AppleAgxCoordinatorPoolValid(Coordinator->RenderProvider) ||
+      !AppleAgxGdiBuildLoweringReceipt(
+          SubmissionBytes, SubmissionByteCount, &lowering_receipt) ||
+      (lowering_receipt.RequiredPrimitiveMask &
+       ~AppleAgxExp208SupportedGdiPrimitiveMask()) != 0u ||
       !AppleAgxG13QueueProviderPlanJob(Coordinator->QueueProvider, &plan))
     return APPLE_AGX_FALSE;
 

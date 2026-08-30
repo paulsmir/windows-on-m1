@@ -6,6 +6,15 @@
 #define APPLE_AGX_EXP208_TA_FLAG_BITS60_61 0x3000000000000000ULL
 #define APPLE_AGX_EXP208_TA_FLAG_BIT50 0x0004000000000000ULL
 
+APPLE_AGX_BACKEND_U32 AppleAgxExp208SupportedGdiPrimitiveMask(void) {
+  /*
+   * The captured EXP208 arena exposes event, stamp, queue-pointer and address
+   * relocation patches only.  No documented patch binds GDI surfaces,
+   * rectangles, ROPs, blending, color keys, or ClearType inputs.
+   */
+  return APPLE_AGX_EXP208_SUPPORTED_GDI_PRIMITIVE_MASK;
+}
+
 static void AppleAgxExp208PutU32(unsigned char *Destination,
                                  APPLE_AGX_BACKEND_U32 Value) {
   Destination[0] = (unsigned char)(Value & 0xffu);

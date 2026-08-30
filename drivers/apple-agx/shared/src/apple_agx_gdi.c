@@ -289,6 +289,177 @@ APPLE_AGX_BOOL AppleAgxGdiValidateDmaStream(
   return count != 0u ? APPLE_AGX_TRUE : APPLE_AGX_FALSE;
 }
 
+static APPLE_AGX_BOOL AppleAgxGdiRectValid(
+    const APPLE_AGX_GDI_RECT *Rect) {
+  return Rect != APPLE_AGX_GDI_NULL && Rect->Left < Rect->Right &&
+                 Rect->Top < Rect->Bottom
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+static APPLE_AGX_BOOL AppleAgxGdiRectContains(
+    const APPLE_AGX_GDI_RECT *Outer, const APPLE_AGX_GDI_RECT *Inner) {
+  return AppleAgxGdiRectValid(Outer) && AppleAgxGdiRectValid(Inner) &&
+                 Inner->Left >= Outer->Left && Inner->Top >= Outer->Top &&
+                 Inner->Right <= Outer->Right &&
+                 Inner->Bottom <= Outer->Bottom
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+static APPLE_AGX_BOOL AppleAgxGdiCommandPrimitiveMask(
+    const APPLE_AGX_GDI_DMA_COMMAND *Command,
+    APPLE_AGX_U32 *RequiredPrimitiveMask) {
+  APPLE_AGX_U32 required;
+
+  if (Command == APPLE_AGX_GDI_NULL ||
+      RequiredPrimitiveMask == APPLE_AGX_GDI_NULL ||
+      !AppleAgxGdiRectValid(&Command->Destination) ||
+      Command->DestinationGpuAddress == 0ULL)
+    return APPLE_AGX_FALSE;
+
+  required = APPLE_AGX_GDI_PRIMITIVE_DESTINATION_WRITE;
+  switch ((APPLE_AGX_GDI_OPCODE)Command->Opcode) {
+  case AppleAgxGdiBitBlt:
+    if (!AppleAgxGdiRectValid(&Command->Source) ||
+        Command->SourceGpuAddress == 0ULL ||
+        Command->SourceAllocationIndex ==
+            Command->DestinationAllocationIndex ||
+        Command->SourceGpuAddress == Command->DestinationGpuAddress ||
+        Command->Rop < (APPLE_AGX_U32)AppleAgxGdiBitBltSrcCopy ||
+        Command->Rop > (APPLE_AGX_U32)AppleAgxGdiBitBltSrcOr)
+      return APPLE_AGX_FALSE;
+    required |= APPLE_AGX_GDI_PRIMITIVE_SOURCE_READ;
+    if (Command->Rop != (APPLE_AGX_U32)AppleAgxGdiBitBltSrcCopy)
+      required |= APPLE_AGX_GDI_PRIMITIVE_DESTINATION_READ |
+                  APPLE_AGX_GDI_PRIMITIVE_BOOLEAN_ROP;
+    break;
+  case AppleAgxGdiColorFill:
+    if (Command->Rop < (APPLE_AGX_U32)AppleAgxGdiColorFillPatCopy ||
+        Command->Rop > (APPLE_AGX_U32)AppleAgxGdiColorFillPatOr)
+      return APPLE_AGX_FALSE;
+    if (Command->Rop != (APPLE_AGX_U32)AppleAgxGdiColorFillPatCopy)
+      required |= APPLE_AGX_GDI_PRIMITIVE_DESTINATION_READ |
+                  APPLE_AGX_GDI_PRIMITIVE_BOOLEAN_ROP;
+    break;
+  case AppleAgxGdiAlphaBlend:
+    if (!AppleAgxGdiRectValid(&Command->Source) ||
+        Command->SourceGpuAddress == 0ULL ||
+        Command->SourceAllocationIndex ==
+            Command->DestinationAllocationIndex ||
+        Command->SourceGpuAddress == Command->DestinationGpuAddress ||
+        Command->SourceHasAlpha > 1u)
+      return APPLE_AGX_FALSE;
+    required |= APPLE_AGX_GDI_PRIMITIVE_DESTINATION_READ |
+                APPLE_AGX_GDI_PRIMITIVE_SOURCE_READ |
+                APPLE_AGX_GDI_PRIMITIVE_SOURCE_ALPHA_BLEND;
+    break;
+  case AppleAgxGdiStretchBlt:
+    if (!AppleAgxGdiRectValid(&Command->Source) ||
+        Command->SourceGpuAddress == 0ULL ||
+        Command->SourceAllocationIndex ==
+            Command->DestinationAllocationIndex ||
+        Command->SourceGpuAddress == Command->DestinationGpuAddress ||
+        Command->Flags != 3u)
+      return APPLE_AGX_FALSE;
+    required |= APPLE_AGX_GDI_PRIMITIVE_SOURCE_READ |
+                APPLE_AGX_GDI_PRIMITIVE_NEAREST_SAMPLE;
+    break;
+  case AppleAgxGdiTransparentBlt:
+    if (!AppleAgxGdiRectValid(&Command->Source) ||
+        Command->SourceGpuAddress == 0ULL ||
+        Command->SourceAllocationIndex ==
+            Command->DestinationAllocationIndex ||
+        Command->SourceGpuAddress == Command->DestinationGpuAddress ||
+        (Command->Flags & ~1u) != 0u)
+      return APPLE_AGX_FALSE;
+    required |= APPLE_AGX_GDI_PRIMITIVE_SOURCE_READ |
+                APPLE_AGX_GDI_PRIMITIVE_COLOR_KEY;
+    if ((Command->Flags & 1u) != 0u)
+      required |= APPLE_AGX_GDI_PRIMITIVE_SOURCE_ALPHA_BLEND;
+    break;
+  case AppleAgxGdiClearTypeBlend:
+    if (Command->TemporaryGpuAddress == 0ULL ||
+        Command->GammaGpuAddress == 0ULL ||
+        Command->AlphaGpuAddress == 0ULL)
+      return APPLE_AGX_FALSE;
+    required |= APPLE_AGX_GDI_PRIMITIVE_DESTINATION_READ |
+                APPLE_AGX_GDI_PRIMITIVE_CLEARTYPE |
+                APPLE_AGX_GDI_PRIMITIVE_AUXILIARY_SURFACES;
+    break;
+  case AppleAgxGdiEscape:
+  default:
+    return APPLE_AGX_FALSE;
+  }
+
+  *RequiredPrimitiveMask = required;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxGdiBuildLoweringReceipt(
+    const unsigned char *DmaBuffer, APPLE_AGX_U32 DmaBytes,
+    APPLE_AGX_GDI_LOWERING_RECEIPT *Receipt) {
+  APPLE_AGX_GDI_LOWERING_RECEIPT candidate = {0};
+  APPLE_AGX_U32 offset = 0u;
+  APPLE_AGX_U32 index;
+
+  if (DmaBuffer == APPLE_AGX_GDI_NULL || Receipt == APPLE_AGX_GDI_NULL ||
+      DmaBytes == 0u)
+    return APPLE_AGX_FALSE;
+
+  candidate.StreamHash = 14695981039346656037ULL;
+  candidate.StreamBytes = DmaBytes;
+  for (index = 0u; index < DmaBytes; ++index) {
+    candidate.StreamHash ^= DmaBuffer[index];
+    candidate.StreamHash *= 1099511628211ULL;
+  }
+
+  while (offset < DmaBytes) {
+    APPLE_AGX_GDI_DMA_COMMAND command;
+    APPLE_AGX_U32 expected_bytes;
+    APPLE_AGX_U32 required;
+    APPLE_AGX_U32 sub_rect_index;
+    APPLE_AGX_U32 remaining = DmaBytes - offset;
+
+    if (remaining < (APPLE_AGX_U32)sizeof(command))
+      return APPLE_AGX_FALSE;
+    AppleAgxGdiCopyBytes((unsigned char *)&command, DmaBuffer + offset,
+                         (APPLE_AGX_U32)sizeof(command));
+    if (command.Magic != APPLE_AGX_GDI_DMA_MAGIC ||
+        command.Version != APPLE_AGX_GDI_DMA_VERSION ||
+        command.Reserved != 0u || command.SubRectCount == 0u ||
+        command.Opcode >= 32u ||
+        !AppleAgxGdiDmaRecordBytes(command.SubRectCount, &expected_bytes) ||
+        command.RecordBytes != expected_bytes ||
+        command.RecordBytes > remaining ||
+        !AppleAgxGdiCommandPrimitiveMask(&command, &required))
+      return APPLE_AGX_FALSE;
+
+    for (sub_rect_index = 0u; sub_rect_index < command.SubRectCount;
+         ++sub_rect_index) {
+      APPLE_AGX_GDI_RECT sub_rect;
+      APPLE_AGX_U32 sub_rect_offset =
+          offset + (APPLE_AGX_U32)sizeof(command) +
+          sub_rect_index * (APPLE_AGX_U32)sizeof(sub_rect);
+      AppleAgxGdiCopyBytes((unsigned char *)&sub_rect,
+                           DmaBuffer + sub_rect_offset,
+                           (APPLE_AGX_U32)sizeof(sub_rect));
+      if (!AppleAgxGdiRectContains(&command.Destination, &sub_rect))
+        return APPLE_AGX_FALSE;
+    }
+
+    candidate.OperationMask |= APPLE_AGX_GDI_OPCODE_BIT(command.Opcode);
+    candidate.RequiredPrimitiveMask |= required;
+    ++candidate.CommandCount;
+    offset += command.RecordBytes;
+  }
+
+  if (candidate.CommandCount == 0u)
+    return APPLE_AGX_FALSE;
+  *Receipt = candidate;
+  return APPLE_AGX_TRUE;
+}
+
 APPLE_AGX_BOOL AppleAgxGdiMemoryPoolCreate(
     const APPLE_AGX_MEMORY_IO *Io, APPLE_AGX_U64 Length,
     APPLE_AGX_GDI_MEMORY_POOL *Pool) {

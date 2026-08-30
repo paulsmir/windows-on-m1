@@ -461,6 +461,8 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiRenderKm(
       Render->pAllocationList == NULL || Render->AllocationListSize == 0u ||
       Render->MultipassOffset > Render->CommandLength)
     return STATUS_INVALID_PARAMETER;
+  if (APPLE_AGX_EXP208_SUPPORTED_GDI_PRIMITIVE_MASK == 0u)
+    return STATUS_NOT_SUPPORTED;
   if (!AppleAgxDmaShadowOpen(&shadow, Render->pDmaBufferPrivateData,
                              Render->DmaBufferPrivateDataSize)) {
     if (!AppleAgxDmaShadowIsVirgin(Render->pDmaBufferPrivateData,

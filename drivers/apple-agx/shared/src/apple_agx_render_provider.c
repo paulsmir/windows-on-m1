@@ -215,20 +215,20 @@ APPLE_AGX_BACKEND_BOOL AppleAgxRenderProviderStageJob(
     const APPLE_AGX_RENDER_PROVIDER_JOB_CONFIG *JobConfig,
     const unsigned char *SubmissionBytes,
     APPLE_AGX_BACKEND_U32 SubmissionByteCount) {
-  APPLE_AGX_BACKEND_U32 command_count = 0u;
+  APPLE_AGX_GDI_LOWERING_RECEIPT receipt;
   if (Provider == APPLE_AGX_RENDER_PROVIDER_NULL ||
       !Provider->Initialized || Provider->ContextPublication.Active == 0u ||
       Provider->JobStaged ||
       !AppleAgxRenderProviderJobConfigValid(JobConfig) ||
       SubmissionBytes == APPLE_AGX_RENDER_PROVIDER_NULL ||
       SubmissionByteCount == 0u ||
-      !AppleAgxGdiValidateDmaStream(SubmissionBytes, SubmissionByteCount,
-                                    &command_count) ||
-      command_count == 0u)
+      !AppleAgxGdiBuildLoweringReceipt(SubmissionBytes,
+                                       SubmissionByteCount, &receipt) ||
+      (receipt.RequiredPrimitiveMask &
+       ~AppleAgxExp208SupportedGdiPrimitiveMask()) != 0u)
     return APPLE_AGX_BACKEND_FALSE;
   Provider->StagedJob = *JobConfig;
-  Provider->StagedSubmissionHash =
-      AppleAgxRenderProviderHash(SubmissionBytes, SubmissionByteCount);
+  Provider->StagedSubmissionHash = receipt.StreamHash;
   Provider->StagedSubmissionBytes = SubmissionByteCount;
   Provider->JobStaged = APPLE_AGX_BACKEND_TRUE;
   return APPLE_AGX_BACKEND_TRUE;
@@ -303,4 +303,3 @@ APPLE_AGX_BACKEND_BOOL AppleAgxRenderProviderRelocate(
       &staged.Parameters, staged.Objects, staged.ObjectCount,
       staged.Relocations, staged.RelocationCount, Job);
 }
-

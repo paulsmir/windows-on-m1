@@ -26,6 +26,21 @@ class AppleAgxGdiContractTests(unittest.TestCase):
             subprocess.run(command, check=True, cwd=ROOT)
             subprocess.run([str(binary)], check=True, cwd=ROOT)
 
+    def test_windows_renderkm_fails_before_dma_shadow_mutation(self):
+        windows = ROOT / "drivers" / "apple-agx" / "windows" / "src"
+        gdi = (windows / "gdi_windows.c").read_text()
+        adapter = (windows / "adapter.c").read_text()
+        render = gdi[
+            gdi.index("_Use_decl_annotations_ NTSTATUS AppleAgxDdiRenderKm") :
+            gdi.index("_Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch")
+        ]
+        semantic_gate = render.index(
+            "APPLE_AGX_EXP208_SUPPORTED_GDI_PRIMITIVE_MASK == 0u"
+        )
+        self.assertLess(semantic_gate, render.index("AppleAgxDmaShadowOpen"))
+        self.assertIn("return STATUS_NOT_SUPPORTED;", render[semantic_gate:])
+        self.assertIn("SupportKernelModeCommandBuffer = 0", adapter)
+
 
 if __name__ == "__main__":
     unittest.main()

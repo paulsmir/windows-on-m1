@@ -14,14 +14,42 @@ static APPLE_AGX_BACKEND_BOOL ReadU32(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
-static void MakeSubmissionBytes(unsigned char *Bytes) {
-  APPLE_AGX_GDI_DMA_COMMAND command;
-  memset(&command, 0, sizeof(command));
-  command.Magic = APPLE_AGX_GDI_DMA_MAGIC;
-  command.Version = APPLE_AGX_GDI_DMA_VERSION;
-  command.RecordBytes = (APPLE_AGX_U32)sizeof(command);
-  command.Opcode = AppleAgxGdiEscape;
-  memcpy(Bytes, &command, sizeof(command));
+static APPLE_AGX_U32 MakeSubmissionBytes(APPLE_AGX_U32 Opcode,
+                                         unsigned char *Bytes) {
+  APPLE_AGX_GDI_COMMAND_DESCRIPTION description;
+  APPLE_AGX_GDI_RECT sub_rect = {1u, 1u, 15u, 15u};
+  APPLE_AGX_U32 written = 0u;
+
+  memset(&description, 0, sizeof(description));
+  description.Command.Opcode = Opcode;
+  description.Command.SubRectCount = 1u;
+  description.Command.Source = (APPLE_AGX_GDI_RECT){0u, 0u, 16u, 16u};
+  description.Command.Destination =
+      (APPLE_AGX_GDI_RECT){0u, 0u, 16u, 16u};
+  description.Command.SourceGpuAddress = 0x10000ULL;
+  description.Command.DestinationGpuAddress = 0x20000ULL;
+  description.Command.SourceAllocationIndex = 1u;
+  description.Command.DestinationAllocationIndex = 2u;
+  description.Command.TemporaryAllocationIndex = 3u;
+  description.Command.GammaAllocationIndex = 4u;
+  description.Command.AlphaAllocationIndex = 5u;
+  description.Command.TemporaryGpuAddress = 0x30000ULL;
+  description.Command.GammaGpuAddress = 0x40000ULL;
+  description.Command.AlphaGpuAddress = 0x50000ULL;
+  description.Command.SourceHasAlpha = 1u;
+  description.Command.SourceConstantAlpha = 0xffu;
+  if (Opcode == (APPLE_AGX_U32)AppleAgxGdiBitBlt)
+    description.Command.Rop = AppleAgxGdiBitBltSrcCopy;
+  else if (Opcode == (APPLE_AGX_U32)AppleAgxGdiColorFill)
+    description.Command.Rop = AppleAgxGdiColorFillPatCopy;
+  else if (Opcode == (APPLE_AGX_U32)AppleAgxGdiStretchBlt)
+    description.Command.Flags = 3u;
+  description.SubRects = &sub_rect;
+  assert(AppleAgxGdiEncodeDmaCommand(
+      &description, Bytes,
+      sizeof(APPLE_AGX_GDI_DMA_COMMAND) + sizeof(APPLE_AGX_GDI_RECT),
+      &written));
+  return written;
 }
 
 int main(void) {
@@ -32,19 +60,21 @@ int main(void) {
   APPLE_AGX_G13_QUEUE_PROVIDER queue;
   APPLE_AGX_MEMORY_OBJECT pool;
   APPLE_AGX_BACKEND_SUBMISSION submission;
-  APPLE_AGX_BACKEND_JOB_IMAGE image;
   APPLE_AGX_RENDER_TEMPLATE_ROOTS roots;
   volatile APPLE_AGX_U32 ta_write = 0u;
   volatile APPLE_AGX_U32 d3_write = 0u;
-  unsigned char submission_bytes[sizeof(APPLE_AGX_GDI_DMA_COMMAND)];
+  unsigned char submission_bytes[sizeof(APPLE_AGX_GDI_DMA_COMMAND) +
+                                 sizeof(APPLE_AGX_GDI_RECT)];
   unsigned char *pool_bytes =
       (unsigned char *)calloc(1u, APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES);
   unsigned char *arena;
+  unsigned char *arena_before = (unsigned char *)malloc(
+      APPLE_AGX_EXP208_ARENA_BYTES);
   unsigned char *shared_bytes = (unsigned char *)calloc(
       APPLE_AGX_RENDER_SHARED_MEMORY_OBJECT_COUNT, 0x8000u);
   APPLE_AGX_U32 shared_index;
 
-  assert(pool_bytes != NULL && shared_bytes != NULL);
+  assert(pool_bytes != NULL && shared_bytes != NULL && arena_before != NULL);
   arena = pool_bytes + APPLE_AGX_RENDER_PROVIDER_ARENA_OFFSET;
   assert(AppleAgxRenderTemplateMaterialize(
       arena, APPLE_AGX_EXP208_ARENA_BYTES, &roots));
@@ -102,52 +132,37 @@ int main(void) {
   memset(&submission, 0, sizeof(submission));
   submission.ContextIdentity = APPLE_AGX_RENDER_PROVIDER_CONTEXT;
   submission.Submission.Kind = AppleAgxSubmissionGdi;
-  submission.Submission.Fence = 41u;
-  MakeSubmissionBytes(submission_bytes);
-  assert(AppleAgxSubmissionCoordinatorStage(
-      &coordinator, &submission, submission_bytes,
-      (APPLE_AGX_U32)sizeof(submission_bytes)));
-  assert(coordinator.Sequence == 1u);
-  assert(render.StagedJob.Parameters.TaEvent == 7u);
-  assert(render.StagedJob.Parameters.D3Event == 9u);
-  assert(render.StagedJob.Parameters.TaExpectedStamp == 0x7a000100u);
-  assert(render.StagedJob.Parameters.D3ExpectedStamp == 0x3d000100u);
-  assert(render.StagedJob.Parameters.TaExpectedDonePointer == 2u);
-  assert(render.StagedJob.Parameters.D3ExpectedDonePointer == 2u);
-  assert(AppleAgxRenderProviderRelocate(
-      &render, pool_bytes, (APPLE_AGX_U32)pool.Length, &roots,
-      submission_bytes, (APPLE_AGX_U32)sizeof(submission_bytes), &submission,
-      &image));
-  assert(image.TaWorkAddresses[0] ==
-         initdata.RenderSharedMemory.VirtualAddresses[16]);
-  assert(image.TaWorkAddresses[1] ==
-         initdata.RenderSharedMemory.VirtualAddresses[19]);
-  assert(image.D3WorkAddresses[0] ==
-         initdata.RenderSharedMemory.VirtualAddresses[14]);
-  assert(image.D3WorkAddresses[1] ==
-         initdata.RenderSharedMemory.VirtualAddresses[18]);
+  memcpy(arena_before, arena, APPLE_AGX_EXP208_ARENA_BYTES);
+  {
+    static const APPLE_AGX_U32 opcodes[] = {
+        AppleAgxGdiBitBlt,         AppleAgxGdiColorFill,
+        AppleAgxGdiAlphaBlend,     AppleAgxGdiStretchBlt,
+        AppleAgxGdiTransparentBlt, AppleAgxGdiClearTypeBlend,
+    };
+    APPLE_AGX_SUBMISSION_COORDINATOR coordinator_before = coordinator;
+    APPLE_AGX_RENDER_PROVIDER render_before = render;
+    APPLE_AGX_G13_QUEUE_PROVIDER queue_before = queue;
+    APPLE_AGX_U32 index;
 
-  queue.Runtime.BufferManagerInitialized = APPLE_AGX_TRUE;
-  ta_write = 2u;
-  d3_write = 2u;
-  submission.Submission.Fence = 42u;
-  assert(AppleAgxSubmissionCoordinatorStage(
-      &coordinator, &submission, submission_bytes,
-      (APPLE_AGX_U32)sizeof(submission_bytes)));
-  assert(coordinator.Sequence == 2u);
-  assert(render.StagedJob.Parameters.TaExpectedStamp == 0x7a000200u);
-  assert(render.StagedJob.Parameters.D3ExpectedStamp == 0x3d000200u);
-  assert(render.StagedJob.Parameters.TaExpectedDonePointer == 3u);
-  assert(render.StagedJob.Parameters.D3ExpectedDonePointer == 4u);
-  assert(AppleAgxRenderProviderRelocate(
-      &render, pool_bytes, (APPLE_AGX_U32)pool.Length, &roots,
-      submission_bytes, (APPLE_AGX_U32)sizeof(submission_bytes), &submission,
-      &image));
-
-  queue.Runtime.BufferManagerInitialized = APPLE_AGX_FALSE;
-  assert(AppleAgxSubmissionCoordinatorReset(&coordinator));
-  assert(coordinator.Sequence == 0u);
+    assert(AppleAgxExp208SupportedGdiPrimitiveMask() == 0u);
+    for (index = 0u; index < sizeof(opcodes) / sizeof(opcodes[0]); ++index) {
+      APPLE_AGX_U32 submission_byte_count =
+          MakeSubmissionBytes(opcodes[index], submission_bytes);
+      submission.Submission.Fence = 41u + index;
+      assert(!AppleAgxSubmissionCoordinatorStage(
+          &coordinator, &submission, submission_bytes,
+          submission_byte_count));
+      assert(memcmp(&coordinator, &coordinator_before,
+                    sizeof(coordinator)) == 0);
+      assert(memcmp(&render, &render_before, sizeof(render)) == 0);
+      assert(memcmp(&queue, &queue_before, sizeof(queue)) == 0);
+      assert(memcmp(arena, arena_before,
+                    APPLE_AGX_EXP208_ARENA_BYTES) == 0);
+      assert(ta_write == 0u && d3_write == 0u);
+    }
+  }
   free(pool_bytes);
   free(shared_bytes);
+  free(arena_before);
   return 0;
 }

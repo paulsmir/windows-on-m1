@@ -14,6 +14,7 @@ class AppleAgxRenderProviderTests(unittest.TestCase):
             binary = Path(tmp) / "apple_agx_render_provider_test"
             command = [
                 "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 "-I", str(SHARED / "include"),
                 str(SHARED / "tests" / "apple_agx_render_provider_test.c"),
                 str(SHARED / "src" / "apple_agx_render_provider.c"),
@@ -31,4 +32,3 @@ class AppleAgxRenderProviderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

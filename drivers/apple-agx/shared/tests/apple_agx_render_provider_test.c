@@ -144,18 +144,25 @@ static void test_publish_and_unpublish_exact_context(void) {
 }
 
 static void make_submission(unsigned char *bytes, unsigned int *byte_count) {
-  APPLE_AGX_GDI_DMA_COMMAND command;
-  memset(&command, 0, sizeof(command));
-  command.Magic = APPLE_AGX_GDI_DMA_MAGIC;
-  command.Version = APPLE_AGX_GDI_DMA_VERSION;
-  command.RecordBytes = (APPLE_AGX_U32)sizeof(command);
-  command.Opcode = AppleAgxGdiEscape;
-  memcpy(bytes, &command, sizeof(command));
-  *byte_count = (unsigned int)sizeof(command);
+  APPLE_AGX_GDI_COMMAND_DESCRIPTION description;
+  APPLE_AGX_GDI_RECT sub_rect = {0u, 0u, 16u, 16u};
+
+  memset(&description, 0, sizeof(description));
+  description.Command.Opcode = AppleAgxGdiColorFill;
+  description.Command.SubRectCount = 1u;
+  description.Command.Destination = sub_rect;
+  description.Command.DestinationGpuAddress = 0x20000ULL;
+  description.Command.Rop = AppleAgxGdiColorFillPatCopy;
+  description.SubRects = &sub_rect;
+  assert(AppleAgxGdiEncodeDmaCommand(
+      &description, bytes,
+      sizeof(APPLE_AGX_GDI_DMA_COMMAND) + sizeof(APPLE_AGX_GDI_RECT),
+      byte_count));
 }
 
-static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
+static void test_stage_rejects_unimplemented_gdi_semantics_without_mutation(void) {
   APPLE_AGX_RENDER_PROVIDER provider;
+  APPLE_AGX_RENDER_PROVIDER provider_before;
   APPLE_AGX_MEMORY_OBJECT pool;
   APPLE_AGX_INITDATA_MEMORY_GRAPH initdata;
   APPLE_AGX_CONFIG_SNAPSHOT snapshot;
@@ -165,9 +172,8 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
       APPLE_AGX_EXP208_TA_WORK_OBJECT + 1u];
   APPLE_AGX_EXP208_RELOCATION relocation;
   APPLE_AGX_RENDER_PROVIDER_JOB_CONFIG job_config;
-  APPLE_AGX_BACKEND_SUBMISSION submission;
-  APPLE_AGX_BACKEND_JOB_IMAGE job;
-  unsigned char submission_bytes[sizeof(APPLE_AGX_GDI_DMA_COMMAND)];
+  unsigned char submission_bytes[sizeof(APPLE_AGX_GDI_DMA_COMMAND) +
+                                 sizeof(APPLE_AGX_GDI_RECT)];
   unsigned char target[16];
   unsigned char *pool_bytes = (unsigned char *)malloc(
       APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES);
@@ -210,13 +216,9 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
   relocation.Encoding = AppleAgxExp208RelocationExactU64;
   relocation.EncodingBits = 0ULL;
 
-  memset(&submission, 0, sizeof(submission));
-  submission.ContextIdentity = 0x63ULL;
-  submission.Submission.Kind = AppleAgxSubmissionGdi;
-  submission.Submission.Fence = 9u;
   memset(&job_config, 0, sizeof(job_config));
-  job_config.ContextIdentity = submission.ContextIdentity;
-  job_config.Fence = submission.Submission.Fence;
+  job_config.ContextIdentity = 0x63ULL;
+  job_config.Fence = 9u;
   job_config.Parameters.ArenaGpuAddress = APPLE_AGX_EXP208_ARENA_GPU_BASE;
   job_config.Parameters.ArenaBytes = APPLE_AGX_EXP208_ARENA_BYTES;
   job_config.Parameters.TaEvent = 7u;
@@ -230,108 +232,18 @@ static void test_relocate_uses_staged_exact_job_and_borrowed_arena(void) {
   job_config.ArenaObject = 0u;
   job_config.Relocations = &relocation;
   job_config.RelocationCount = 1u;
-  assert(AppleAgxRenderProviderStageJob(
+  provider_before = provider;
+  assert(AppleAgxExp208SupportedGdiPrimitiveMask() == 0u);
+  assert(!AppleAgxRenderProviderStageJob(
       &provider, &job_config, submission_bytes, submission_byte_count));
-
-  memset(&job, 0, sizeof(job));
-  assert(AppleAgxRenderProviderRelocate(
-      &provider, pool_bytes, (APPLE_AGX_BACKEND_U32)pool.Length,
-      &provider.PreparedRoots, submission_bytes, submission_byte_count,
-      &submission, &job));
-  assert(get_u64(arena) == objects[1].GpuVa);
-  assert(job.TaWorkAddresses[0] == APPLE_AGX_EXP208_TA_WORK_ROOT);
-  assert(job.TaWorkAddresses[1] == APPLE_AGX_EXP208_TA_SECONDARY_ROOT);
-  assert(job.D3WorkAddresses[0] == APPLE_AGX_EXP208_D3_WORK_ROOT);
-  assert(job.D3WorkAddresses[1] == APPLE_AGX_EXP208_D3_SECONDARY_ROOT);
-  assert(job.TaWorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
-  assert(job.D3WorkAddressCount == APPLE_AGX_EXP208_ROOT_COUNT);
-  assert(job.TaEvent == 7u && job.D3Event == 8u);
-  assert(job.TaExpectedStamp == 0x7a000100u);
-  assert(job.D3ExpectedStamp == 0x3d000100u);
-  assert(job.TaExpectedDonePointer == 2u);
-  assert(job.D3ExpectedDonePointer == 2u);
-  assert(!provider.JobStaged);
-
-  job_config.Fence = 10u;
-  assert(AppleAgxRenderProviderStageJob(
-      &provider, &job_config, submission_bytes, submission_byte_count));
-  assert(AppleAgxRenderProviderUnpublish(&provider));
-  assert(!provider.JobStaged);
-  free(pool_bytes);
-}
-
-static void test_relocate_rejects_stale_job_without_mutation(void) {
-  APPLE_AGX_RENDER_PROVIDER provider;
-  APPLE_AGX_MEMORY_OBJECT pool;
-  APPLE_AGX_INITDATA_MEMORY_GRAPH initdata;
-  APPLE_AGX_CONFIG_SNAPSHOT snapshot;
-  APPLE_AGX_UAT_ROOTS render_roots;
-  FAKE_PUBLICATION publication;
-  APPLE_AGX_EXP208_RELOCATION_OBJECT objects[2];
-  APPLE_AGX_EXP208_RELOCATION relocation;
-  APPLE_AGX_RENDER_PROVIDER_JOB_CONFIG job_config;
-  APPLE_AGX_BACKEND_SUBMISSION submission;
-  APPLE_AGX_BACKEND_JOB_IMAGE job;
-  unsigned char submission_bytes[sizeof(APPLE_AGX_GDI_DMA_COMMAND)];
-  unsigned char target[16] = {0};
-  unsigned char *pool_bytes = (unsigned char *)malloc(
-      APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES);
-  unsigned char *arena;
-  unsigned int submission_byte_count;
-
-  assert(pool_bytes != NULL);
-  memset(pool_bytes, 0, APPLE_AGX_BACKEND_BRIDGE_GDI_POOL_BYTES);
-  configure_provider(&provider, &pool, pool_bytes, &initdata, &snapshot,
-                     &render_roots, &publication);
-  assert(AppleAgxRenderProviderPublish(&provider));
-  make_submission(submission_bytes, &submission_byte_count);
-  arena = pool_bytes + APPLE_AGX_RENDER_PROVIDER_ARENA_OFFSET;
-  memset(arena, 0x5a, 8u);
-  memset(objects, 0, sizeof(objects));
-  objects[0].GpuVa = APPLE_AGX_EXP208_ARENA_GPU_BASE;
-  objects[0].PhysicalAddress =
-      pool.DeviceAddress + APPLE_AGX_RENDER_PROVIDER_ARENA_OFFSET;
-  objects[0].Size = APPLE_AGX_EXP208_ARENA_BYTES;
-  objects[0].Data = arena;
-  objects[1].GpuVa = 0x1600000000ULL;
-  objects[1].PhysicalAddress = 0x980000000ULL;
-  objects[1].Size = sizeof(target);
-  objects[1].Data = target;
-  relocation = (APPLE_AGX_EXP208_RELOCATION){
-      0u, 0u, 1u, 0u, AppleAgxExp208RelocationGpuVa,
-      AppleAgxExp208RelocationExactU64, 0ULL};
-  memset(&job_config, 0, sizeof(job_config));
-  job_config.ContextIdentity = 0x63ULL;
-  job_config.Fence = 9u;
-  job_config.Parameters = (APPLE_AGX_EXP208_JOB_PARAMETERS){
-      APPLE_AGX_EXP208_ARENA_GPU_BASE, APPLE_AGX_EXP208_ARENA_BYTES,
-      7u, 8u, 0x7a000100u, 0x3d000100u, 2u, 2u};
-  job_config.Objects = objects;
-  job_config.ObjectCount = 2u;
-  job_config.Relocations = &relocation;
-  job_config.RelocationCount = 1u;
-  assert(AppleAgxRenderProviderStageJob(
-      &provider, &job_config, submission_bytes, submission_byte_count));
-
-  memset(&submission, 0, sizeof(submission));
-  submission.ContextIdentity = 0x63ULL;
-  submission.Submission.Kind = AppleAgxSubmissionGdi;
-  submission.Submission.Fence = 10u;
-  memset(&job, 0xa5, sizeof(job));
-  assert(!AppleAgxRenderProviderRelocate(
-      &provider, pool_bytes, (APPLE_AGX_BACKEND_U32)pool.Length,
-      &provider.PreparedRoots, submission_bytes, submission_byte_count,
-      &submission, &job));
-  assert(arena[0] == 0x5a && arena[7] == 0x5a);
-  assert(((unsigned char *)&job)[0] == 0xa5);
-  assert(!provider.JobStaged);
+  assert(memcmp(&provider, &provider_before, sizeof(provider)) == 0);
+  assert(get_u64(arena) == 0ULL);
   assert(AppleAgxRenderProviderUnpublish(&provider));
   free(pool_bytes);
 }
 
 int main(void) {
   test_publish_and_unpublish_exact_context();
-  test_relocate_uses_staged_exact_job_and_borrowed_arena();
-  test_relocate_rejects_stale_job_without_mutation();
+  test_stage_rejects_unimplemented_gdi_semantics_without_mutation();
   return 0;
 }
