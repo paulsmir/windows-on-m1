@@ -78,16 +78,6 @@ APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiBuildPagingBuffer, HANDLE, Adapter,
                         DXGKARG_BUILDPAGINGBUFFER *, BuildPagingBuffer)
 #endif
 
-_Use_decl_annotations_ NTSTATUS AppleAgxDdiResetFromTimeout(HANDLE Adapter) {
-  APPLE_AGX_UNUSED(Adapter);
-  return STATUS_NOT_SUPPORTED;
-}
-
-_Use_decl_annotations_ NTSTATUS AppleAgxDdiRestartFromTimeout(HANDLE Adapter) {
-  APPLE_AGX_UNUSED(Adapter);
-  return STATUS_NOT_SUPPORTED;
-}
-
 APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiEscape, HANDLE, Adapter,
                         const DXGKARG_ESCAPE *, Escape)
 _Use_decl_annotations_ NTSTATUS AppleAgxDdiControlInterrupt(

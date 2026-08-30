@@ -324,6 +324,40 @@ Exit:
   return quiesced;
 }
 
+_Use_decl_annotations_ NTSTATUS AppleAgxWindowsPlatformOwnerPrepareRestart(
+    APPLE_AGX_ADAPTER *Adapter) {
+#if !defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+  UNREFERENCED_PARAMETER(Adapter);
+  return STATUS_NOT_SUPPORTED;
+#else
+  APPLE_AGX_WINDOWS_PLATFORM_OWNER *owner;
+  if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return STATUS_INVALID_PARAMETER;
+  owner = &Adapter->PlatformOwner;
+  if ((owner->InitializedStages & AppleAgxPlatformOwnerStageConfigured) == 0u ||
+      owner->Adapter != Adapter || owner->Generation == 0ULL ||
+      Adapter->BackendRuntimeStarted ||
+      Adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeStopped ||
+      Adapter->BackendPlatformProvider.Initialized ||
+      Adapter->BackendPlatformProviderConfigReady)
+    return STATUS_INVALID_DEVICE_STATE;
+
+  ExAcquireFastMutex(&owner->FirmwareMutex);
+  if (owner->RtkitSession.Running != APPLE_AGX_RTKIT_FALSE ||
+      owner->PowerSession.Base != NULL) {
+    ExReleaseFastMutex(&owner->FirmwareMutex);
+    return STATUS_DEVICE_BUSY;
+  }
+  owner->Quiesced = FALSE;
+  owner->QuiesceFence = 0u;
+  owner->QuiesceGeneration = 0ULL;
+  ExReleaseFastMutex(&owner->FirmwareMutex);
+
+  return AppleAgxWindowsBackendConfigurePlatformProvider(
+      Adapter, &owner->ProviderConfig);
+#endif
+}
+
 _Use_decl_annotations_ NTSTATUS AppleAgxWindowsBuildPlatformOwnerConfig(
     APPLE_AGX_ADAPTER *Adapter, PCM_RESOURCE_LIST TranslatedResources,
     APPLE_AGX_WINDOWS_PLATFORM_OWNER_CONFIG *Config) {

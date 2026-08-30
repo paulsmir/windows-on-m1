@@ -89,6 +89,7 @@
     <ClCompile Include="src\fail_closed.c" />
     <ClCompile Include="src\device_context_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
+    <ClCompile Include="src\recovery_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="src\scheduler_lifecycle_inert.c" Condition="'$(AppleAgxLifecycleQualification)'=='true'" />
     <ClCompile Include="src\gdi_windows.c" />
     <ClCompile Include="src\backend_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
@@ -109,6 +110,7 @@
     <ClCompile Include="src\uat_publication_windows.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_state.c" />
     <ClCompile Include="..\shared\src\apple_agx_scheduler.c" />
+    <ClCompile Include="..\shared\src\apple_agx_recovery.c" />
     <ClCompile Include="..\shared\src\apple_agx_submission.c" />
     <ClCompile Include="..\shared\src\apple_agx_backend_runtime.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
     <ClCompile Include="..\shared\src\apple_agx_backend_memory_bridge.c" Condition="'$(AppleAgxLifecycleQualification)'!='true'" />
@@ -169,6 +171,7 @@
     <ClInclude Include="..\..\..\m1n1_windows\src\hv_guest_ipa_pa.h" />
     <ClInclude Include="..\shared\include\apple_agx_state.h" />
     <ClInclude Include="..\shared\include\apple_agx_scheduler.h" />
+    <ClInclude Include="..\shared\include\apple_agx_recovery.h" />
     <ClInclude Include="..\shared\include\apple_agx_submission.h" />
     <ClInclude Include="..\shared\include\apple_agx_backend_runtime.h" />
     <ClInclude Include="..\shared\include\apple_agx_backend_memory_bridge.h" />

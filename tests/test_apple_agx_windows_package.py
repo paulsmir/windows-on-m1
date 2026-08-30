@@ -846,7 +846,7 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         self.assertIn("KeReleaseSpinLockFromDpcLevel", preempt)
         self.assertNotIn("KeAcquireSpinLock(", preempt)
 
-    def test_per_engine_tdr_is_not_advertised_without_reset_support(self):
+    def test_per_engine_tdr_is_advertised_only_with_real_recovery(self):
         adapter = self.read("src/adapter.c")
         scheduler = self.read("src/scheduler_windows.c")
         fail_closed = self.read("src/fail_closed.c")
@@ -858,17 +858,58 @@ class AppleAgxWindowsPackageTests(unittest.TestCase):
         caps = query[driver_caps:next_case]
 
         self.assertIn("caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;", caps)
-        self.assertIn("caps->SupportPerEngineTDR = FALSE;", caps)
-        self.assertIn("return STATUS_NOT_SUPPORTED;", fail_closed)
+        self.assertIn("caps->SupportPerEngineTDR = TRUE;", caps)
+        self.assertNotIn("AppleAgxDdiResetFromTimeout", fail_closed)
         self.assertIn("DependentNodeOrdinalMask = 1ULL;", scheduler)
-        self.assertIn("AppleAgxDdiCollectDbgInfo(", scheduler)
-        self.assertIn("RtlZeroMemory(CollectDbgInfo->pBuffer", scheduler)
+        recovery = self.read("src/recovery_windows.c")
+        self.assertIn("AppleAgxDdiResetFromTimeout(", recovery)
+        self.assertIn("AppleAgxDdiRestartFromTimeout(", recovery)
+        self.assertIn("AppleAgxDdiResetEngine(", recovery)
+        self.assertIn("AppleAgxWindowsBackendStop", recovery)
+        self.assertIn("AppleAgxWindowsBackendStart", recovery)
+        self.assertIn("AppleAgxRecoveryCanReportEngineReset", recovery)
+        self.assertIn("AppleAgxRecoveryCanReportAdapterReset", recovery)
+        self.assertIn("AppleAgxRecoveryCanReportRestart", recovery)
+        self.assertNotIn("DXGK_INTERRUPT_DMA_COMPLETED", recovery)
+        self.assertIn("AppleAgxDdiCollectDbgInfo(", recovery)
+        self.assertIn("RtlZeroMemory(CollectDbgInfo->pBuffer", recovery)
         self.assertNotIn("AppleAgxDdiCollectDbgInfo", fail_closed)
+        self.assertIn("#pragma alloc_text(PAGE, AppleAgxDdiResetEngine)", recovery)
+        self.assertIn("#pragma alloc_text(PAGE, AppleAgxDdiQueryEngineStatus)", recovery)
+        self.assertIn("#pragma alloc_text(PAGE, AppleAgxDdiResetFromTimeout)", recovery)
+        self.assertIn("#pragma alloc_text(PAGE, AppleAgxDdiRestartFromTimeout)", recovery)
+        stop = recovery[
+            recovery.index("static NTSTATUS AppleAgxRecoveryStop("):
+            recovery.index("static BOOLEAN AppleAgxRecoveryRuntimeReady(")
+        ]
+        self.assertLess(
+            stop.index("AppleAgxSubmissionAdmissionStop(Adapter)"),
+            stop.index("AppleAgxCloseAscIrqIngress(Adapter)"),
+        )
+        self.assertLess(
+            stop.index("AppleAgxCloseAscIrqIngress(Adapter)"),
+            stop.index("AppleAgxRecoverySnapshotLocked"),
+        )
         for unsafe in (
             "WRITE_REGISTER", "MmMapIoSpace", "MmMapIoSpaceEx",
             "DxgkCbMapMemory", "DxgkCbWriteDeviceSpace",
         ):
             self.assertNotIn(unsafe, scheduler)
+
+    def test_nonproduction_tdr_path_remains_linked_and_hardware_inert(self):
+        adapter = self.read("src/adapter.c")
+        platform = self.read("src/platform_ops_windows.c")
+        backend = self.read("src/backend_windows.c")
+
+        self.assertIn("caps->SupportPerEngineTDR = FALSE;", adapter)
+        self.assertIn("#else", adapter[:adapter.index("AppleAgxDdiAddDevice(")])
+        self.assertIn("return STATUS_NOT_SUPPORTED;", adapter)
+        self.assertIn(
+            "#if !defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)", platform
+        )
+        self.assertIn("return STATUS_NOT_SUPPORTED;", platform)
+        stop = backend[backend.index("AppleAgxWindowsBackendStop("):]
+        self.assertIn("#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)", stop)
 
     def test_preemption_is_not_advertised_before_hardware_quiesce_exists(self):
         adapter = self.read("src/adapter.c")

@@ -12,7 +12,7 @@ static BOOLEAN AppleAgxAscIrqIngressClosedAtInterrupt(PVOID Context) {
              : FALSE;
 }
 
-static NTSTATUS AppleAgxCloseAscIrqIngress(
+_Use_decl_annotations_ NTSTATUS AppleAgxCloseAscIrqIngress(
     _Inout_ APPLE_AGX_ADAPTER *Adapter) {
   BOOLEAN closed = FALSE;
   LONG dpcWasEnabled;
@@ -47,6 +47,29 @@ static NTSTATUS AppleAgxCloseAscIrqIngress(
   KeFlushQueuedDpcs();
   return STATUS_SUCCESS;
 }
+
+_Use_decl_annotations_ VOID AppleAgxOpenAscIrqIngress(
+    APPLE_AGX_ADAPTER *Adapter) {
+  if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !Adapter->BackendRuntimeStarted ||
+      Adapter->BackendRuntime.Phase != AppleAgxBackendRuntimeReady)
+    return;
+  InterlockedExchange(&Adapter->AscWakeDpcPending, 0);
+  InterlockedExchange(&Adapter->AscPassivePollPending, 0);
+  InterlockedExchange(&Adapter->DpcIngressEnabled, 1);
+  InterlockedExchange(&Adapter->AscIrqEnabled, 1);
+}
+#else
+_Use_decl_annotations_ NTSTATUS AppleAgxCloseAscIrqIngress(
+    APPLE_AGX_ADAPTER *Adapter) {
+  UNREFERENCED_PARAMETER(Adapter);
+  return STATUS_NOT_SUPPORTED;
+}
+
+_Use_decl_annotations_ VOID AppleAgxOpenAscIrqIngress(
+    APPLE_AGX_ADAPTER *Adapter) {
+  UNREFERENCED_PARAMETER(Adapter);
+}
 #endif
 
 _Use_decl_annotations_ NTSTATUS AppleAgxDdiAddDevice(
@@ -80,6 +103,9 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiAddDevice(
                                    APPLE_AGX_RENDER_CONTEXT_ID);
 #endif
   KeInitializeSpinLock(&adapter->SchedulerLock);
+  ExInitializeFastMutex(&adapter->RecoveryMutex);
+  adapter->RecoveryMutexInitialized = TRUE;
+  AppleAgxRecoveryInitialize(&adapter->Recovery);
   *MiniportDeviceContext = adapter;
 #ifdef APPLE_AGX_G2_QUALIFICATION_DIAGNOSTICS
   AppleAgxRecordAddDeviceBoundary(PhysicalDeviceObject, AppleAgxAddReturned,
@@ -787,7 +813,11 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryAdapterInfo(
        * coherent contract, so keep the capability truthfully disabled.
        */
       caps->PresentationCaps.SupportKernelModeCommandBuffer = 0;
+#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
+      caps->SupportPerEngineTDR = TRUE;
+#else
       caps->SupportPerEngineTDR = FALSE;
+#endif
       /* Logical ADL/IOMMU remapping is not implemented. */
       caps->MemoryManagementCaps.MapAperture2Supported = 0;
       status = STATUS_SUCCESS;

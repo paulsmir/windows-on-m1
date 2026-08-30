@@ -373,11 +373,13 @@ AppleAgxWindowsBackendStop(APPLE_AGX_ADAPTER *Adapter) {
   if (result != AppleAgxBackendRuntimeResultOk)
     return AppleAgxBackendResultToStatus(result);
   Adapter->BackendRuntimeStarted = FALSE;
+#if defined(APPLE_AGX_WINDOWS_PRODUCTION_BACKEND)
   {
     NTSTATUS release_status = AppleAgxWindowsBackendReleasePlatformIo(Adapter);
     if (!NT_SUCCESS(release_status))
       return release_status;
   }
+#endif
   RtlZeroMemory(&Adapter->BackendIo, sizeof(Adapter->BackendIo));
   RtlZeroMemory(&Adapter->BackendPlatformIo,
                 sizeof(Adapter->BackendPlatformIo));

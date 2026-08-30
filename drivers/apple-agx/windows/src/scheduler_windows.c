@@ -533,20 +533,8 @@ typedef struct _APPLE_AGX_COMPLETION_NOTIFICATION {
   UINT EngineOrdinal;
 } APPLE_AGX_COMPLETION_NOTIFICATION;
 
-typedef struct _APPLE_AGX_TDR_DEBUG_SNAPSHOT {
-  ULONG Version;
-  ULONG Size;
-  ULONG Reason;
-  ULONG CompletedFence;
-  ULONG ContextCount;
-  ULONG Responsive;
-  ULONG PreemptionPending;
-  ULONG Reserved;
-} APPLE_AGX_TDR_DEBUG_SNAPSHOT;
-
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, AppleAgxDdiQueryDependentEngineGroup)
-#pragma alloc_text(PAGE, AppleAgxDdiCollectDbgInfo)
 #endif
 
 static BOOLEAN AppleAgxNotifyPreemptionAtInterrupt(PVOID Context) {
@@ -862,73 +850,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryDependentEngineGroup(
    * one node, so its only truthful dependency group is bit zero.
    */
   DependentGroup->DependentNodeOrdinalMask = 1ULL;
-  return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_ NTSTATUS AppleAgxDdiQueryEngineStatus(
-    HANDLE Adapter, DXGKARG_QUERYENGINESTATUS *EngineStatus) {
-  APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Adapter;
-  NTSTATUS status;
-
-  if (EngineStatus == NULL)
-    return STATUS_INVALID_PARAMETER;
-  status = AppleAgxValidateSchedulerRequest(
-      adapter, EngineStatus->NodeOrdinal, EngineStatus->EngineOrdinal);
-  if (!NT_SUCCESS(status))
-    return status;
-  EngineStatus->EngineStatus.Value = 0;
-  EngineStatus->EngineStatus.Responsive =
-      AppleAgxSchedulerEngineResponsive(
-          &adapter->Scheduler, EngineStatus->NodeOrdinal,
-          EngineStatus->EngineOrdinal)
-          ? 1u
-          : 0u;
-  return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_ NTSTATUS AppleAgxDdiResetEngine(
-    HANDLE Adapter, DXGKARG_RESETENGINE *ResetEngine) {
-  APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Adapter;
-  APPLE_AGX_U32 lastAbortedFence;
-
-  if (ResetEngine == NULL ||
-      !AppleAgxSchedulerResetEngine(
-          adapter == NULL ? NULL : &adapter->Scheduler,
-          ResetEngine->NodeOrdinal, ResetEngine->EngineOrdinal,
-          &lastAbortedFence))
-    return STATUS_INVALID_PARAMETER;
-  ResetEngine->LastAbortedFenceId = lastAbortedFence;
-  return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_ NTSTATUS AppleAgxDdiCollectDbgInfo(
-    HANDLE Adapter, const DXGKARG_COLLECTDBGINFO *CollectDbgInfo) {
-  APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Adapter;
-  APPLE_AGX_TDR_DEBUG_SNAPSHOT snapshot;
-  SIZE_T bytesToWrite;
-
-  PAGED_CODE();
-  if (adapter == NULL || CollectDbgInfo == NULL ||
-      (CollectDbgInfo->BufferSize != 0 && CollectDbgInfo->pBuffer == NULL))
-    return STATUS_INVALID_PARAMETER;
-
-  RtlZeroMemory(&snapshot, sizeof(snapshot));
-  snapshot.Version = 1;
-  snapshot.Size = sizeof(snapshot);
-  snapshot.Reason = CollectDbgInfo->Reason;
-  snapshot.CompletedFence = adapter->Scheduler.CompletedFence;
-  snapshot.ContextCount = (ULONG)adapter->Scheduler.ContextCount;
-  snapshot.Responsive = adapter->Scheduler.Responsive ? 1u : 0u;
-  snapshot.PreemptionPending =
-      adapter->Scheduler.PreemptionPending ? 1u : 0u;
-
-  bytesToWrite = CollectDbgInfo->BufferSize < sizeof(snapshot)
-                     ? CollectDbgInfo->BufferSize
-                     : sizeof(snapshot);
-  if (bytesToWrite != 0) {
-    RtlZeroMemory(CollectDbgInfo->pBuffer, bytesToWrite);
-    RtlCopyMemory(CollectDbgInfo->pBuffer, &snapshot, bytesToWrite);
-  }
   return STATUS_SUCCESS;
 }
 

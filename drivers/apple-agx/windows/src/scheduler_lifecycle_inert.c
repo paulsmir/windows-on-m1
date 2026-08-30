@@ -10,7 +10,21 @@
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, AppleAgxDdiQueryDependentEngineGroup)
 #pragma alloc_text(PAGE, AppleAgxDdiCollectDbgInfo)
+#pragma alloc_text(PAGE, AppleAgxDdiResetFromTimeout)
+#pragma alloc_text(PAGE, AppleAgxDdiRestartFromTimeout)
 #endif
+
+_Use_decl_annotations_ NTSTATUS AppleAgxDdiResetFromTimeout(HANDLE Adapter) {
+  UNREFERENCED_PARAMETER(Adapter);
+  PAGED_CODE();
+  return STATUS_NOT_SUPPORTED;
+}
+
+_Use_decl_annotations_ NTSTATUS AppleAgxDdiRestartFromTimeout(HANDLE Adapter) {
+  UNREFERENCED_PARAMETER(Adapter);
+  PAGED_CODE();
+  return STATUS_NOT_SUPPORTED;
+}
 
 _Use_decl_annotations_ NTSTATUS AppleAgxDdiSubmitCommand(
     HANDLE Adapter, const DXGKARG_SUBMITCOMMAND *SubmitCommand) {

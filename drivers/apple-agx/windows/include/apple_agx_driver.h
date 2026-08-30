@@ -24,6 +24,7 @@
 #include "apple_agx_render_template.h"
 #include "apple_agx_power.h"
 #include "apple_agx_residency.h"
+#include "apple_agx_recovery.h"
 #include "apple_agx_scheduler.h"
 #include "apple_agx_state.h"
 #include "apple_agx_submission.h"
@@ -359,6 +360,10 @@ typedef struct _APPLE_AGX_ADAPTER {
   LONG DxgkNotifyDpcPending;
   APPLE_AGX_COMPLETION_TRANSACTION CompletionTransaction;
   KSPIN_LOCK SchedulerLock;
+  FAST_MUTEX RecoveryMutex;
+  BOOLEAN RecoveryMutexInitialized;
+  BOOLEAN AdapterResetPending;
+  APPLE_AGX_RECOVERY_TRANSACTION Recovery;
   DXGKRNL_INTERFACE DxgkInterface;
   BOOLEAN DxgkInterfaceValid;
   APPLE_AGX_VIDMM_MEMORY_STATE VidMmMemory;
@@ -421,6 +426,13 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AppleAgxWindowsBackendStart(_Inout_ APPLE_AGX_ADAPTER *Adapter);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AppleAgxWindowsBackendStop(_Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxCloseAscIrqIngress(_Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AppleAgxOpenAscIrqIngress(_Inout_ APPLE_AGX_ADAPTER *Adapter);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AppleAgxWindowsPlatformOwnerPrepareRestart(
+    _Inout_ APPLE_AGX_ADAPTER *Adapter);
 
 struct _APPLE_AGX_DEVICE {
   ULONG Magic;
