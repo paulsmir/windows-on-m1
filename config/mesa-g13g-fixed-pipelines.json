@@ -1,0 +1,21 @@
+{
+  "abi": {
+    "descriptor_metadata_encoding": "opaque-compiler-emitted-bytes",
+    "name": "j313-g13g-mesa-asahi-fixed-compute-pipeline-bundle",
+    "pipeline_binary_encoding": "opaque-mesa-asahi-machine-code",
+    "version": 1
+  },
+  "compiler_component": "mesa-asahi-agx-compiler",
+  "mesa_source": {
+    "repository": "https://gitlab.freedesktop.org/asahilina/mesa.git",
+    "revision": "7a4f24061fa56ef7eff12132dd7b1461d5a890d8"
+  },
+  "schema_version": 1,
+  "target": {
+    "firmware_version": "V13_5",
+    "gpu_generation": "G13",
+    "gpu_variant": "G",
+    "pipeline_stage": "compute",
+    "platform": "J313"
+  }
+}
