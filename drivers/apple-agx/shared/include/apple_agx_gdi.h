@@ -19,6 +19,50 @@ typedef enum _APPLE_AGX_GDI_OPCODE {
   AppleAgxGdiClearTypeBlend = 7,
 } APPLE_AGX_GDI_OPCODE;
 
+typedef enum _APPLE_AGX_GDI_BITBLT_ROP {
+  AppleAgxGdiBitBltSrcCopy = 1,
+  AppleAgxGdiBitBltSrcInvert = 2,
+  AppleAgxGdiBitBltSrcAnd = 3,
+  AppleAgxGdiBitBltSrcOr = 4,
+  AppleAgxGdiBitBltRop3 = 5,
+} APPLE_AGX_GDI_BITBLT_ROP;
+
+typedef enum _APPLE_AGX_GDI_COLORFILL_ROP {
+  AppleAgxGdiColorFillPatCopy = 1,
+  AppleAgxGdiColorFillPatInvert = 2,
+  AppleAgxGdiColorFillPdxn = 3,
+  AppleAgxGdiColorFillDstInvert = 4,
+  AppleAgxGdiColorFillPatAnd = 5,
+  AppleAgxGdiColorFillPatOr = 6,
+  AppleAgxGdiColorFillRop3 = 7,
+} APPLE_AGX_GDI_COLORFILL_ROP;
+
+#define APPLE_AGX_GDI_OPCODE_BIT(Value) (1u << (Value))
+#define APPLE_AGX_GDI_MINIMUM_OPCODE_MASK                                  \
+  (APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiBitBlt) |                           \
+   APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiColorFill) |                        \
+   APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiAlphaBlend) |                       \
+   APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiStretchBlt) |                       \
+   APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiTransparentBlt) |                   \
+   APPLE_AGX_GDI_OPCODE_BIT(AppleAgxGdiClearTypeBlend))
+#define APPLE_AGX_GDI_MINIMUM_BITBLT_ROP_MASK 0x1eu
+#define APPLE_AGX_GDI_MINIMUM_COLORFILL_ROP_MASK 0x7eu
+#define APPLE_AGX_GDI_EXCLUDE_ALL_SAME_BITMAP_VARIANTS 0x7fu
+
+typedef struct _APPLE_AGX_GDI_CAPS_PROFILE {
+  APPLE_AGX_U32 OpcodeMask;
+  APPLE_AGX_U32 BitBltRopMask;
+  APPLE_AGX_U32 ColorFillRopMask;
+  APPLE_AGX_U32 ExcludedVariantMask;
+  APPLE_AGX_BOOL SupportKernelModeCommandBuffer;
+  APPLE_AGX_BOOL CacheCoherentAperture;
+  APPLE_AGX_BOOL NoCacheCoherentApertureMemory;
+  APPLE_AGX_BOOL SupportAllBltRops;
+  APPLE_AGX_BOOL SupportMirrorStretchBlt;
+  APPLE_AGX_BOOL SupportMonoStretchBltModes;
+  APPLE_AGX_BOOL NoTempSurfaceForClearTypeBlend;
+} APPLE_AGX_GDI_CAPS_PROFILE;
+
 typedef struct _APPLE_AGX_GDI_SURFACE {
   APPLE_AGX_U32 Width;
   APPLE_AGX_U32 Height;
@@ -83,6 +127,18 @@ typedef struct _APPLE_AGX_GDI_MEMORY_POOL {
   APPLE_AGX_MEMORY_OBJECT Object;
   APPLE_AGX_BOOL Active;
 } APPLE_AGX_GDI_MEMORY_POOL;
+
+/*
+ * Describes the minimum contract the implementation would have to satisfy;
+ * it is not evidence that the current hardware/backend satisfies that
+ * contract and must not be copied directly into DXGK_PRESENTATIONCAPS.
+ */
+void AppleAgxGdiMinimumCapsProfile(APPLE_AGX_GDI_CAPS_PROFILE *Profile);
+APPLE_AGX_BOOL AppleAgxGdiCapsProfileValid(
+    const APPLE_AGX_GDI_CAPS_PROFILE *Profile);
+APPLE_AGX_BOOL AppleAgxGdiCapsSupportsOperation(
+    const APPLE_AGX_GDI_CAPS_PROFILE *Profile, APPLE_AGX_U32 Opcode,
+    APPLE_AGX_U32 Rop);
 
 APPLE_AGX_BOOL AppleAgxGdiDescribeSurface(
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height,

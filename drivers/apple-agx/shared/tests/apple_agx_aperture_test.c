@@ -104,11 +104,53 @@ static void test_capacity_failure_is_atomic(void) {
   assert(memcmp(&runs[0], &before, sizeof(before)) == 0);
 }
 
+static void test_gdi_mapping_requires_one_coherent_cpu_visible_aperture(void) {
+  APPLE_AGX_GDI_APERTURE_CANDIDATE candidate;
+  APPLE_AGX_GDI_APERTURE_RECEIPT receipt;
+
+  memset(&candidate, 0, sizeof(candidate));
+  memset(&receipt, 0xa5, sizeof(receipt));
+  candidate.ApertureBase = TEST_APERTURE_BASE;
+  candidate.ApertureSize = TEST_APERTURE_SIZE;
+  candidate.MappingAddress = TEST_APERTURE_BASE + 0x20000ULL;
+  candidate.MappingLength = APPLE_AGX_WDDM_PAGE_SIZE_64K;
+  candidate.PageSize = APPLE_AGX_WDDM_PAGE_SIZE_64K;
+  candidate.IsAperture = APPLE_AGX_TRUE;
+  candidate.CpuVisible = APPLE_AGX_TRUE;
+  candidate.CacheCoherent = APPLE_AGX_TRUE;
+  assert(AppleAgxApertureValidateGdiMapping(&candidate, &receipt));
+  assert(receipt.Address == candidate.MappingAddress);
+  assert(receipt.Length == candidate.MappingLength);
+  assert(receipt.PageSize == APPLE_AGX_WDDM_PAGE_SIZE_64K);
+
+#define EXPECT_REJECTED(Member, Value)                                      \
+  do {                                                                      \
+    APPLE_AGX_GDI_APERTURE_CANDIDATE rejected = candidate;                  \
+    APPLE_AGX_GDI_APERTURE_RECEIPT untouched;                              \
+    memset(&untouched, 0xa5, sizeof(untouched));                            \
+    rejected.Member = (Value);                                              \
+    assert(!AppleAgxApertureValidateGdiMapping(&rejected, &untouched));      \
+    assert(untouched.Address == 0ULL && untouched.Length == 0ULL &&          \
+           untouched.PageSize == 0ULL);                                     \
+  } while (0)
+
+  EXPECT_REJECTED(IsAperture, APPLE_AGX_FALSE);
+  EXPECT_REJECTED(CpuVisible, APPLE_AGX_FALSE);
+  EXPECT_REJECTED(CacheCoherent, APPLE_AGX_FALSE);
+  EXPECT_REJECTED(PageSize, APPLE_AGX_UAT_PAGE_SIZE_16K);
+  EXPECT_REJECTED(MappingAddress, TEST_APERTURE_BASE + 1ULL);
+  EXPECT_REJECTED(MappingLength, APPLE_AGX_WDDM_PAGE_SIZE_64K - 1ULL);
+  EXPECT_REJECTED(MappingAddress,
+                  TEST_APERTURE_BASE + TEST_APERTURE_SIZE);
+#undef EXPECT_REJECTED
+}
+
 int main(void) {
   test_coalesces_contiguous_64k_mapping();
   test_splits_only_between_complete_16k_leaves();
   test_rejects_noncontiguous_pages_inside_apple_leaf();
   test_rejects_partial_64k_and_out_of_range_requests();
   test_capacity_failure_is_atomic();
+  test_gdi_mapping_requires_one_coherent_cpu_visible_aperture();
   return 0;
 }

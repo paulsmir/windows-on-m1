@@ -77,9 +77,52 @@ void AppleAgxDmaShadowInitialize(APPLE_AGX_DMA_SHADOW *Shadow,
     header->BytesUsed = (APPLE_AGX_U32)sizeof(*header);
     header->Capacity = Capacity;
     header->RecordCount = 0u;
-    header->Reserved = 0u;
+    header->State = (APPLE_AGX_U32)AppleAgxDmaShadowWritable;
+    header->Fence = 0u;
     Shadow->BytesUsed = header->BytesUsed;
   }
+}
+
+APPLE_AGX_BOOL AppleAgxDmaShadowSeal(APPLE_AGX_DMA_SHADOW *Shadow,
+                                     APPLE_AGX_U32 Fence) {
+  APPLE_AGX_DMA_SHADOW_HEADER *header;
+
+  if (Shadow == APPLE_AGX_DMA_SHADOW_NULL ||
+      Shadow->Storage == APPLE_AGX_DMA_SHADOW_NULL ||
+      Fence == 0u ||
+      !AppleAgxDmaShadowValidate(Shadow->Storage, Shadow->BytesUsed))
+    return APPLE_AGX_FALSE;
+  header = AppleAgxDmaShadowHeader(Shadow->Storage);
+  if (header->State != (APPLE_AGX_U32)AppleAgxDmaShadowWritable)
+    return APPLE_AGX_FALSE;
+  header->Fence = Fence;
+  header->State = (APPLE_AGX_U32)AppleAgxDmaShadowSealed;
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxDmaShadowIsSealedForFence(
+    const void *Storage, APPLE_AGX_U32 BytesUsed, APPLE_AGX_U32 Fence) {
+  const APPLE_AGX_DMA_SHADOW_HEADER *header;
+
+  if (Fence == 0u || !AppleAgxDmaShadowValidate(Storage, BytesUsed))
+    return APPLE_AGX_FALSE;
+  header = AppleAgxDmaShadowConstHeader(Storage);
+  return header->State == (APPLE_AGX_U32)AppleAgxDmaShadowSealed &&
+                 header->Fence == Fence
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxDmaShadowIsSealed(const void *Storage,
+                                          APPLE_AGX_U32 BytesUsed) {
+  const APPLE_AGX_DMA_SHADOW_HEADER *header;
+
+  if (!AppleAgxDmaShadowValidate(Storage, BytesUsed))
+    return APPLE_AGX_FALSE;
+  header = AppleAgxDmaShadowConstHeader(Storage);
+  return header->State == (APPLE_AGX_U32)AppleAgxDmaShadowSealed
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
 }
 
 APPLE_AGX_BOOL AppleAgxDmaShadowOpen(APPLE_AGX_DMA_SHADOW *Shadow,
@@ -164,6 +207,7 @@ APPLE_AGX_BOOL AppleAgxDmaShadowAppend(APPLE_AGX_DMA_SHADOW *Shadow,
     return APPLE_AGX_FALSE;
   header = AppleAgxDmaShadowHeader(Shadow->Storage);
   if (!AppleAgxDmaShadowValidate(Shadow->Storage, Shadow->BytesUsed) ||
+      header->State != (APPLE_AGX_U32)AppleAgxDmaShadowWritable ||
       header->RecordCount == ~0u)
     return APPLE_AGX_FALSE;
   dmaEnd = DmaOffset + ByteCount;
@@ -214,7 +258,13 @@ APPLE_AGX_BOOL AppleAgxDmaShadowValidate(const void *Storage,
   header = AppleAgxDmaShadowConstHeader(Storage);
   if (header->Magic != APPLE_AGX_DMA_SHADOW_MAGIC ||
       header->Version != APPLE_AGX_DMA_SHADOW_VERSION ||
-      header->Reserved != 0u || header->Capacity < BytesUsed ||
+      (header->State != (APPLE_AGX_U32)AppleAgxDmaShadowWritable &&
+       header->State != (APPLE_AGX_U32)AppleAgxDmaShadowSealed) ||
+      (header->State == (APPLE_AGX_U32)AppleAgxDmaShadowWritable &&
+       header->Fence != 0u) ||
+      (header->State == (APPLE_AGX_U32)AppleAgxDmaShadowSealed &&
+       header->Fence == 0u) ||
+      header->Capacity < BytesUsed ||
       header->BytesUsed != BytesUsed)
     return APPLE_AGX_FALSE;
   cursor = (APPLE_AGX_U32)sizeof(*header);
@@ -287,6 +337,9 @@ APPLE_AGX_BOOL AppleAgxDmaShadowPatchU64(void *Storage,
   if (PatchOffset > ~0u - (APPLE_AGX_U32)sizeof(Value) ||
       !AppleAgxDmaShadowValidate(Storage, BytesUsed))
     return APPLE_AGX_FALSE;
+  if (AppleAgxDmaShadowHeader(Storage)->State !=
+      (APPLE_AGX_U32)AppleAgxDmaShadowWritable)
+    return APPLE_AGX_FALSE;
   while (cursor < BytesUsed) {
     APPLE_AGX_DMA_SHADOW_RECORD *record =
         (APPLE_AGX_DMA_SHADOW_RECORD *)(bytes + cursor);
@@ -300,6 +353,36 @@ APPLE_AGX_BOOL AppleAgxDmaShadowPatchU64(void *Storage,
       AppleAgxDmaShadowCopy((unsigned char *)(record + 1) +
                                 (PatchOffset - record->DmaOffset),
                             encoded, (APPLE_AGX_U32)sizeof(encoded));
+      return APPLE_AGX_TRUE;
+    }
+    cursor += record->RecordBytes;
+  }
+  return APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxDmaShadowMatchesU64(
+    const void *Storage, APPLE_AGX_U32 BytesUsed,
+    APPLE_AGX_U32 PatchOffset, APPLE_AGX_U64 Value) {
+  const unsigned char *bytes = (const unsigned char *)Storage;
+  APPLE_AGX_U32 cursor =
+      (APPLE_AGX_U32)sizeof(APPLE_AGX_DMA_SHADOW_HEADER);
+
+  if (PatchOffset > ~0u - (APPLE_AGX_U32)sizeof(Value) ||
+      !AppleAgxDmaShadowIsSealed(Storage, BytesUsed))
+    return APPLE_AGX_FALSE;
+  while (cursor < BytesUsed) {
+    const APPLE_AGX_DMA_SHADOW_RECORD *record =
+        (const APPLE_AGX_DMA_SHADOW_RECORD *)(bytes + cursor);
+    APPLE_AGX_U32 patchEnd = PatchOffset + (APPLE_AGX_U32)sizeof(Value);
+    APPLE_AGX_U32 recordEnd = record->DmaOffset + record->DmaBytes;
+    if (PatchOffset >= record->DmaOffset && patchEnd <= recordEnd) {
+      const unsigned char *stored = (const unsigned char *)(record + 1) +
+                                    (PatchOffset - record->DmaOffset);
+      APPLE_AGX_U32 index;
+      for (index = 0u; index < sizeof(Value); ++index) {
+        if (stored[index] != (unsigned char)(Value >> (index * 8u)))
+          return APPLE_AGX_FALSE;
+      }
       return APPLE_AGX_TRUE;
     }
     cursor += record->RecordBytes;

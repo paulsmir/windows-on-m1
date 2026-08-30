@@ -178,6 +178,63 @@ static void test_extent_and_exact_coverage_use_whole_dma_offsets(void) {
                                             0x10u, 0x40u));
 }
 
+static void test_seal_is_irreversible_and_preserves_owned_bytes(void) {
+  unsigned char storage[192];
+  unsigned char bytes[24];
+  unsigned char before[24];
+  unsigned char output[24];
+  APPLE_AGX_DMA_SHADOW shadow;
+  APPLE_AGX_DMA_SHADOW reopened;
+  APPLE_AGX_DMA_SHADOW_VIEW view;
+  APPLE_AGX_U32 copied = 0u;
+
+  memset(bytes, 0x4d, sizeof(bytes));
+  AppleAgxDmaShadowInitialize(&shadow, storage, sizeof(storage));
+  assert(AppleAgxDmaShadowAppend(&shadow, 0x80u, bytes, sizeof(bytes)));
+  assert(AppleAgxDmaShadowFind(storage, shadow.BytesUsed, 0x80u,
+                              sizeof(bytes), &view));
+  memcpy(before, view.Bytes, sizeof(before));
+  assert(!AppleAgxDmaShadowIsSealed(storage, shadow.BytesUsed));
+  assert(AppleAgxDmaShadowSeal(&shadow, 73u));
+  assert(AppleAgxDmaShadowIsSealed(storage, shadow.BytesUsed));
+  assert(AppleAgxDmaShadowIsSealedForFence(storage, shadow.BytesUsed, 73u));
+  assert(!AppleAgxDmaShadowIsSealedForFence(storage, shadow.BytesUsed, 74u));
+  assert(!AppleAgxDmaShadowSeal(&shadow, 73u));
+  assert(!AppleAgxDmaShadowAppend(&shadow, 0x100u, bytes, sizeof(bytes)));
+  assert(!AppleAgxDmaShadowPatchU64(storage, shadow.BytesUsed, 0x88u,
+                                   0x1122334455667788ULL));
+  assert(AppleAgxDmaShadowFind(storage, shadow.BytesUsed, 0x80u,
+                              sizeof(bytes), &view));
+  assert(memcmp(view.Bytes, before, sizeof(before)) == 0);
+  assert(AppleAgxDmaShadowOpen(&reopened, storage, sizeof(storage)));
+  assert(AppleAgxDmaShadowIsSealed(reopened.Storage, reopened.BytesUsed));
+  assert(AppleAgxDmaShadowCopySubmission(
+      reopened.Storage, reopened.BytesUsed, 0x80u, 0x98u, output,
+      sizeof(output), &copied));
+  assert(copied == sizeof(output));
+  assert(memcmp(output, before, sizeof(output)) == 0);
+}
+
+static void test_sealed_patch_receipt_matches_exact_value_and_fence(void) {
+  unsigned char storage[160];
+  unsigned char bytes[24];
+  APPLE_AGX_DMA_SHADOW shadow;
+  APPLE_AGX_U64 address = 0x15000123450ULL;
+
+  memset(bytes, 0, sizeof(bytes));
+  AppleAgxDmaShadowInitialize(&shadow, storage, sizeof(storage));
+  assert(AppleAgxDmaShadowAppend(&shadow, 0x40u, bytes, sizeof(bytes)));
+  assert(AppleAgxDmaShadowPatchU64(storage, shadow.BytesUsed, 0x48u,
+                                  address));
+  assert(AppleAgxDmaShadowSeal(&shadow, 91u));
+  assert(AppleAgxDmaShadowMatchesU64(storage, shadow.BytesUsed, 0x48u,
+                                    address));
+  assert(!AppleAgxDmaShadowMatchesU64(storage, shadow.BytesUsed, 0x48u,
+                                     address + 1ULL));
+  assert(!AppleAgxDmaShadowMatchesU64(storage, shadow.BytesUsed, 0x3fu,
+                                     address));
+}
+
 int main(void) {
   test_append_preserves_exact_dma_interval();
   test_append_rejects_overflow_overlap_and_truncation();
@@ -187,5 +244,7 @@ int main(void) {
   test_corrupt_or_ambiguous_shadow_is_rejected();
   test_only_an_all_zero_block_is_virgin();
   test_extent_and_exact_coverage_use_whole_dma_offsets();
+  test_seal_is_irreversible_and_preserves_owned_bytes();
+  test_sealed_patch_receipt_matches_exact_value_and_fence();
   return 0;
 }

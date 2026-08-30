@@ -1,6 +1,68 @@
 #include "apple_agx_gdi.h"
 
 #define APPLE_AGX_GDI_NULL ((void *)0)
+
+void AppleAgxGdiMinimumCapsProfile(APPLE_AGX_GDI_CAPS_PROFILE *Profile) {
+  if (Profile == APPLE_AGX_GDI_NULL)
+    return;
+  Profile->OpcodeMask = APPLE_AGX_GDI_MINIMUM_OPCODE_MASK;
+  Profile->BitBltRopMask = APPLE_AGX_GDI_MINIMUM_BITBLT_ROP_MASK;
+  Profile->ColorFillRopMask = APPLE_AGX_GDI_MINIMUM_COLORFILL_ROP_MASK;
+  Profile->ExcludedVariantMask =
+      APPLE_AGX_GDI_EXCLUDE_ALL_SAME_BITMAP_VARIANTS;
+  Profile->SupportKernelModeCommandBuffer = APPLE_AGX_TRUE;
+  Profile->CacheCoherentAperture = APPLE_AGX_TRUE;
+  Profile->NoCacheCoherentApertureMemory = APPLE_AGX_FALSE;
+  Profile->SupportAllBltRops = APPLE_AGX_FALSE;
+  Profile->SupportMirrorStretchBlt = APPLE_AGX_FALSE;
+  Profile->SupportMonoStretchBltModes = APPLE_AGX_FALSE;
+  Profile->NoTempSurfaceForClearTypeBlend = APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxGdiCapsProfileValid(
+    const APPLE_AGX_GDI_CAPS_PROFILE *Profile) {
+  return Profile != APPLE_AGX_GDI_NULL &&
+                 Profile->OpcodeMask == APPLE_AGX_GDI_MINIMUM_OPCODE_MASK &&
+                 Profile->BitBltRopMask ==
+                     APPLE_AGX_GDI_MINIMUM_BITBLT_ROP_MASK &&
+                 Profile->ColorFillRopMask ==
+                     APPLE_AGX_GDI_MINIMUM_COLORFILL_ROP_MASK &&
+                 Profile->ExcludedVariantMask ==
+                     APPLE_AGX_GDI_EXCLUDE_ALL_SAME_BITMAP_VARIANTS &&
+                 Profile->SupportKernelModeCommandBuffer ==
+                     APPLE_AGX_TRUE &&
+                 Profile->CacheCoherentAperture == APPLE_AGX_TRUE &&
+                 Profile->NoCacheCoherentApertureMemory == APPLE_AGX_FALSE &&
+                 Profile->SupportAllBltRops == APPLE_AGX_FALSE &&
+                 Profile->SupportMirrorStretchBlt == APPLE_AGX_FALSE &&
+                 Profile->SupportMonoStretchBltModes == APPLE_AGX_FALSE &&
+                 Profile->NoTempSurfaceForClearTypeBlend == APPLE_AGX_FALSE
+             ? APPLE_AGX_TRUE
+             : APPLE_AGX_FALSE;
+}
+
+APPLE_AGX_BOOL AppleAgxGdiCapsSupportsOperation(
+    const APPLE_AGX_GDI_CAPS_PROFILE *Profile, APPLE_AGX_U32 Opcode,
+    APPLE_AGX_U32 Rop) {
+  APPLE_AGX_U32 ropMask;
+
+  if (!AppleAgxGdiCapsProfileValid(Profile) || Opcode >= 32u ||
+      (Profile->OpcodeMask & APPLE_AGX_GDI_OPCODE_BIT(Opcode)) == 0u)
+    return APPLE_AGX_FALSE;
+  if (Rop == 0u)
+    return APPLE_AGX_TRUE;
+  if (Rop >= 32u)
+    return APPLE_AGX_FALSE;
+  if (Opcode == (APPLE_AGX_U32)AppleAgxGdiBitBlt)
+    ropMask = Profile->BitBltRopMask;
+  else if (Opcode == (APPLE_AGX_U32)AppleAgxGdiColorFill)
+    ropMask = Profile->ColorFillRopMask;
+  else
+    return APPLE_AGX_FALSE;
+  return (ropMask & (1u << Rop)) != 0u ? APPLE_AGX_TRUE
+                                       : APPLE_AGX_FALSE;
+}
+
 #define APPLE_AGX_GDI_U32_MAX 0xffffffffu
 
 static APPLE_AGX_U32 AppleAgxGdiReadU32(const unsigned char *Bytes) {

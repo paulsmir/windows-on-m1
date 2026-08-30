@@ -24,6 +24,47 @@ static APPLE_AGX_BOOL AppleAgxApertureLeafIsContiguous(
   return APPLE_AGX_TRUE;
 }
 
+APPLE_AGX_BOOL AppleAgxApertureValidateGdiMapping(
+    const APPLE_AGX_GDI_APERTURE_CANDIDATE *Candidate,
+    APPLE_AGX_GDI_APERTURE_RECEIPT *Receipt) {
+  APPLE_AGX_U64 apertureEnd;
+  APPLE_AGX_U64 mappingEnd;
+
+  if (Receipt == APPLE_AGX_APERTURE_NULL)
+    return APPLE_AGX_FALSE;
+  Receipt->Address = 0ULL;
+  Receipt->Length = 0ULL;
+  Receipt->PageSize = 0ULL;
+  if (Candidate == APPLE_AGX_APERTURE_NULL ||
+      Candidate->IsAperture != APPLE_AGX_TRUE ||
+      Candidate->CpuVisible != APPLE_AGX_TRUE ||
+      Candidate->CacheCoherent != APPLE_AGX_TRUE ||
+      Candidate->PageSize != APPLE_AGX_WDDM_PAGE_SIZE_64K ||
+      Candidate->ApertureSize == 0ULL || Candidate->MappingLength == 0ULL ||
+      !AppleAgxApertureAligned(Candidate->ApertureBase,
+                               APPLE_AGX_WDDM_PAGE_SIZE_64K) ||
+      !AppleAgxApertureAligned(Candidate->ApertureSize,
+                               APPLE_AGX_WDDM_PAGE_SIZE_64K) ||
+      !AppleAgxApertureAligned(Candidate->MappingAddress,
+                               APPLE_AGX_WDDM_PAGE_SIZE_64K) ||
+      !AppleAgxApertureAligned(Candidate->MappingLength,
+                               APPLE_AGX_WDDM_PAGE_SIZE_64K) ||
+      Candidate->ApertureBase >
+          APPLE_AGX_APERTURE_U64_MAX - Candidate->ApertureSize ||
+      Candidate->MappingAddress >
+          APPLE_AGX_APERTURE_U64_MAX - Candidate->MappingLength)
+    return APPLE_AGX_FALSE;
+  apertureEnd = Candidate->ApertureBase + Candidate->ApertureSize;
+  mappingEnd = Candidate->MappingAddress + Candidate->MappingLength;
+  if (Candidate->MappingAddress < Candidate->ApertureBase ||
+      mappingEnd > apertureEnd)
+    return APPLE_AGX_FALSE;
+  Receipt->Address = Candidate->MappingAddress;
+  Receipt->Length = Candidate->MappingLength;
+  Receipt->PageSize = Candidate->PageSize;
+  return APPLE_AGX_TRUE;
+}
+
 APPLE_AGX_APERTURE_RESULT AppleAgxAperturePlan64K(
     APPLE_AGX_U64 ApertureBase, APPLE_AGX_U64 ApertureSize,
     APPLE_AGX_U64 RangeOffsetBytes,

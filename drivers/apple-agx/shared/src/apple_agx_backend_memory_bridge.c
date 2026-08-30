@@ -95,6 +95,7 @@ unsigned char AppleAgxBackendMemoryBridgeResolve(
       DmaSubmissionStart >= DmaSubmissionEnd ||
       DmaSubmissionEnd - DmaSubmissionStart > sizeof(Bridge->DmaScratch) ||
       !AppleAgxDmaShadowOpen(&shadow, (void *)PrivateData, PrivateDataBytes) ||
+      !AppleAgxDmaShadowIsSealed(shadow.Storage, shadow.BytesUsed) ||
       PrivateDataStart != 0u || PrivateDataEnd < shadow.BytesUsed ||
       !AppleAgxDmaShadowCopySubmission(
           shadow.Storage, shadow.BytesUsed, DmaSubmissionStart,

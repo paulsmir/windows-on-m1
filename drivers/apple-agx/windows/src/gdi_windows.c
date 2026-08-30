@@ -573,6 +573,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch(
     HANDLE Adapter, const DXGKARG_PATCH *Patch) {
   APPLE_AGX_ADAPTER *adapter = (APPLE_AGX_ADAPTER *)Adapter;
   APPLE_AGX_DMA_SHADOW shadow;
+  BOOLEAN sealedRetry;
   UINT patchIndex;
   UINT patchEnd;
 
@@ -637,7 +638,7 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch(
           Patch->DmaBufferPrivateDataSize ||
       Patch->DmaBufferPrivateDataSubmissionStartOffset >
           Patch->DmaBufferPrivateDataSubmissionEndOffset ||
-      Patch->EngineOrdinal != 0u)
+      Patch->EngineOrdinal != 0u || Patch->SubmissionFenceId == 0u)
     return STATUS_INVALID_PARAMETER;
   if (!AppleAgxDmaShadowOpen(&shadow, Patch->pDmaBufferPrivateData,
                              Patch->DmaBufferPrivateDataSize))
@@ -648,6 +649,13 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch(
           Patch->DmaBufferSubmissionStartOffset,
           Patch->DmaBufferSubmissionEndOffset))
     return STATUS_INVALID_PARAMETER;
+  sealedRetry = AppleAgxDmaShadowIsSealed(shadow.Storage, shadow.BytesUsed)
+                    ? TRUE
+                    : FALSE;
+  if (sealedRetry && !AppleAgxDmaShadowIsSealedForFence(
+                         shadow.Storage, shadow.BytesUsed,
+                         Patch->SubmissionFenceId))
+    return STATUS_INVALID_DEVICE_STATE;
 
   patchEnd = Patch->PatchLocationListSubmissionStart +
              Patch->PatchLocationListSubmissionLength;
@@ -668,12 +676,26 @@ _Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch(
                     (const unsigned char *)Patch->pDmaBuffer +
                         location->PatchOffset,
                     sizeof(address));
-      if (!AppleAgxDmaShadowPatchU64(
-              shadow.Storage, shadow.BytesUsed, location->PatchOffset,
-              (APPLE_AGX_U64)address))
+      if ((!sealedRetry &&
+           !AppleAgxDmaShadowPatchU64(
+               shadow.Storage, shadow.BytesUsed, location->PatchOffset,
+               (APPLE_AGX_U64)address)) ||
+          (sealedRetry &&
+           !AppleAgxDmaShadowMatchesU64(
+               shadow.Storage, shadow.BytesUsed, location->PatchOffset,
+               (APPLE_AGX_U64)address)))
         return STATUS_INVALID_PARAMETER;
     }
   }
+  /*
+   * Patch is the final fallible writer of the private DMA copy.  Persist the
+   * ownership boundary before SubmitCommand can retain this dxgkrnl-owned,
+   * nonpaged buffer.  A sealed shadow remains readable but cannot be patched
+   * or extended by a later transaction.
+   */
+  if (!sealedRetry &&
+      !AppleAgxDmaShadowSeal(&shadow, Patch->SubmissionFenceId))
+    return STATUS_INVALID_DEVICE_STATE;
 #if defined(APPLE_AGX_ONE_SHOT_QUALIFICATION)
   {
     LONG previousPhase = InterlockedCompareExchange(

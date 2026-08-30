@@ -24,6 +24,27 @@ typedef struct _APPLE_AGX_APERTURE_RUN {
   APPLE_AGX_U64 Length;
 } APPLE_AGX_APERTURE_RUN;
 
+typedef struct _APPLE_AGX_GDI_APERTURE_CANDIDATE {
+  APPLE_AGX_U64 ApertureBase;
+  APPLE_AGX_U64 ApertureSize;
+  APPLE_AGX_U64 MappingAddress;
+  APPLE_AGX_U64 MappingLength;
+  APPLE_AGX_U64 PageSize;
+  APPLE_AGX_BOOL IsAperture;
+  APPLE_AGX_BOOL CpuVisible;
+  APPLE_AGX_BOOL CacheCoherent;
+} APPLE_AGX_GDI_APERTURE_CANDIDATE;
+
+typedef struct _APPLE_AGX_GDI_APERTURE_RECEIPT {
+  APPLE_AGX_U64 Address;
+  APPLE_AGX_U64 Length;
+  APPLE_AGX_U64 PageSize;
+} APPLE_AGX_GDI_APERTURE_RECEIPT;
+
+APPLE_AGX_BOOL AppleAgxApertureValidateGdiMapping(
+    const APPLE_AGX_GDI_APERTURE_CANDIDATE *Candidate,
+    APPLE_AGX_GDI_APERTURE_RECEIPT *Receipt);
+
 /*
  * Converts a 64-KiB-granular WDDM aperture byte range backed by 4-KiB
  * system-memory pages into physically contiguous Apple 16-KiB UAT runs.

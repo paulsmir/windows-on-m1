@@ -236,6 +236,56 @@ static void test_gdi_pool_rejects_untruthful_size_and_rolls_back(void) {
   assert(pool.Object.State == AppleAgxMemoryEmpty);
 }
 
+static void test_minimum_wddm_profile_is_exact_and_coherent(void) {
+  APPLE_AGX_GDI_CAPS_PROFILE profile;
+  APPLE_AGX_U32 opcode;
+
+  AppleAgxGdiMinimumCapsProfile(&profile);
+  assert(AppleAgxGdiCapsProfileValid(&profile));
+  assert(profile.SupportKernelModeCommandBuffer == APPLE_AGX_TRUE);
+  assert(profile.CacheCoherentAperture == APPLE_AGX_TRUE);
+  assert(profile.NoCacheCoherentApertureMemory == APPLE_AGX_FALSE);
+  for (opcode = (APPLE_AGX_U32)AppleAgxGdiBitBlt;
+       opcode <= (APPLE_AGX_U32)AppleAgxGdiClearTypeBlend; ++opcode) {
+    if (opcode == (APPLE_AGX_U32)AppleAgxGdiEscape)
+      assert(!AppleAgxGdiCapsSupportsOperation(&profile, opcode, 0u));
+    else
+      assert(AppleAgxGdiCapsSupportsOperation(&profile, opcode, 0u));
+  }
+
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiBitBlt, AppleAgxGdiBitBltSrcCopy));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiBitBlt, AppleAgxGdiBitBltSrcInvert));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiBitBlt, AppleAgxGdiBitBltSrcAnd));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiBitBlt, AppleAgxGdiBitBltSrcOr));
+  assert(!AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiBitBlt, AppleAgxGdiBitBltRop3));
+
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillPatCopy));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillPatInvert));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillPdxn));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillDstInvert));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillPatAnd));
+  assert(AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillPatOr));
+  assert(!AppleAgxGdiCapsSupportsOperation(
+      &profile, AppleAgxGdiColorFill, AppleAgxGdiColorFillRop3));
+
+  profile.CacheCoherentAperture = APPLE_AGX_FALSE;
+  profile.NoCacheCoherentApertureMemory = APPLE_AGX_TRUE;
+  assert(!AppleAgxGdiCapsProfileValid(&profile));
+  profile = (APPLE_AGX_GDI_CAPS_PROFILE){0};
+  assert(!AppleAgxGdiCapsProfileValid(&profile));
+}
+
 int main(void) {
   test_surface_geometry_is_aligned_and_overflow_safe();
   test_command_stream_requires_defined_framed_commands();
@@ -244,5 +294,6 @@ int main(void) {
   test_dma_record_size_rejects_overflow();
   test_gdi_pool_is_64k_aligned_zeroed_and_reversible();
   test_gdi_pool_rejects_untruthful_size_and_rolls_back();
+  test_minimum_wddm_profile_is_exact_and_coherent();
   return 0;
 }

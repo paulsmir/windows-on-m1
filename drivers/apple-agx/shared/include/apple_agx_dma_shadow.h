@@ -4,7 +4,12 @@
 #include "apple_agx_state.h"
 
 #define APPLE_AGX_DMA_SHADOW_MAGIC 0x53475841u
-#define APPLE_AGX_DMA_SHADOW_VERSION 1u
+#define APPLE_AGX_DMA_SHADOW_VERSION 3u
+
+typedef enum _APPLE_AGX_DMA_SHADOW_STATE {
+  AppleAgxDmaShadowWritable = 1,
+  AppleAgxDmaShadowSealed = 2,
+} APPLE_AGX_DMA_SHADOW_STATE;
 
 typedef struct _APPLE_AGX_DMA_SHADOW_HEADER {
   APPLE_AGX_U32 Magic;
@@ -12,7 +17,8 @@ typedef struct _APPLE_AGX_DMA_SHADOW_HEADER {
   APPLE_AGX_U32 BytesUsed;
   APPLE_AGX_U32 Capacity;
   APPLE_AGX_U32 RecordCount;
-  APPLE_AGX_U32 Reserved;
+  APPLE_AGX_U32 State;
+  APPLE_AGX_U32 Fence;
 } APPLE_AGX_DMA_SHADOW_HEADER;
 
 typedef struct _APPLE_AGX_DMA_SHADOW_RECORD {
@@ -42,6 +48,12 @@ void AppleAgxDmaShadowInitialize(APPLE_AGX_DMA_SHADOW *Shadow,
 APPLE_AGX_BOOL AppleAgxDmaShadowOpen(APPLE_AGX_DMA_SHADOW *Shadow,
                                      void *Storage,
                                      APPLE_AGX_U32 Capacity);
+APPLE_AGX_BOOL AppleAgxDmaShadowSeal(APPLE_AGX_DMA_SHADOW *Shadow,
+                                     APPLE_AGX_U32 Fence);
+APPLE_AGX_BOOL AppleAgxDmaShadowIsSealed(const void *Storage,
+                                          APPLE_AGX_U32 BytesUsed);
+APPLE_AGX_BOOL AppleAgxDmaShadowIsSealedForFence(
+    const void *Storage, APPLE_AGX_U32 BytesUsed, APPLE_AGX_U32 Fence);
 APPLE_AGX_BOOL AppleAgxDmaShadowIsVirgin(const void *Storage,
                                          APPLE_AGX_U32 Capacity);
 APPLE_AGX_BOOL AppleAgxDmaShadowExtent(const void *Storage,
@@ -62,6 +74,9 @@ APPLE_AGX_BOOL AppleAgxDmaShadowPatchU64(void *Storage,
                                          APPLE_AGX_U32 BytesUsed,
                                          APPLE_AGX_U32 PatchOffset,
                                          APPLE_AGX_U64 Value);
+APPLE_AGX_BOOL AppleAgxDmaShadowMatchesU64(
+    const void *Storage, APPLE_AGX_U32 BytesUsed,
+    APPLE_AGX_U32 PatchOffset, APPLE_AGX_U64 Value);
 APPLE_AGX_BOOL AppleAgxDmaShadowCopySubmission(
     const void *Storage, APPLE_AGX_U32 BytesUsed,
     APPLE_AGX_U32 SubmissionStart, APPLE_AGX_U32 SubmissionEnd,

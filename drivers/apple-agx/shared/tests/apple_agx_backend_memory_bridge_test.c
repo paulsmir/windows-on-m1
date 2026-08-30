@@ -140,6 +140,10 @@ static void test_real_record_shadow_is_reconstructed_and_fence_is_exact(void) {
    * must open the shadow using the full capacity, prove that the current
    * private range contains the encoded shadow, and copy records by DMA offset.
    */
+  assert(!AppleAgxBackendMemoryBridgeResolve(
+      &bridge, storage, sizeof(storage), 0u, shadow.BytesUsed, 8u, 12u,
+      &resolved, &resolved_bytes));
+  assert(AppleAgxDmaShadowSeal(&shadow, 17u));
   assert(AppleAgxBackendMemoryBridgeResolve(
       &bridge, storage, sizeof(storage), 0u, shadow.BytesUsed, 8u, 12u,
       &resolved, &resolved_bytes));
