@@ -69,6 +69,17 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderAddressesValid(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
+static APPLE_AGX_BACKEND_BOOL AppleAgxG13ProviderProgressBindingValid(
+    const APPLE_AGX_G13_QUEUE_BINDING *Binding,
+    APPLE_AGX_BACKEND_U32 ExpectedQueueType) {
+  return Binding != APPLE_AGX_G13_PROVIDER_NULL &&
+         Binding->QueueType == ExpectedQueueType &&
+         Binding->RingCapacity > APPLE_AGX_BACKEND_QUEUE_WORK_COUNT &&
+         Binding->RingCapacity <= APPLE_AGX_G13_RING_CAPACITY &&
+         Binding->GpuDonePointer != APPLE_AGX_G13_PROVIDER_NULL &&
+         Binding->Stamp != APPLE_AGX_G13_PROVIDER_NULL;
+}
+
 static APPLE_AGX_BACKEND_BOOL AppleAgxG13Provider3dValid(
     APPLE_AGX_G13_QUEUE_PROVIDER *Provider,
     const APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
@@ -122,6 +133,73 @@ APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProviderPlanJob(
     return APPLE_AGX_BACKEND_FALSE;
   *Plan = candidate;
   return APPLE_AGX_BACKEND_TRUE;
+}
+
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProviderQueryProgress(
+    const APPLE_AGX_G13_QUEUE_PROVIDER *Provider,
+    APPLE_AGX_G13_QUEUE_PROGRESS *Progress) {
+  const APPLE_AGX_G13_QUEUE_RUNTIME *runtime;
+  APPLE_AGX_G13_QUEUE_PROGRESS candidate;
+
+  if (Provider == APPLE_AGX_G13_PROVIDER_NULL ||
+      Progress == APPLE_AGX_G13_PROVIDER_NULL ||
+      Provider->Phase != AppleAgxG13QueueProviderSubmitted ||
+      Provider->PendingFence == 0u)
+    return APPLE_AGX_BACKEND_FALSE;
+  runtime = &Provider->Runtime;
+  if (runtime->Phase != AppleAgxG13QueueRuntimeSubmitted ||
+      runtime->PendingFence != Provider->PendingFence ||
+      runtime->Io.ReadU32 == APPLE_AGX_G13_PROVIDER_NULL ||
+      !AppleAgxG13ProviderProgressBindingValid(
+          &runtime->Config.Ta, (APPLE_AGX_BACKEND_U32)AppleAgxG13QueueTa) ||
+      !AppleAgxG13ProviderProgressBindingValid(
+          &runtime->Config.D3, (APPLE_AGX_BACKEND_U32)AppleAgxG13Queue3d))
+    return APPLE_AGX_BACKEND_FALSE;
+  if (!runtime->Io.ReadU32(runtime->Io.Context,
+                           runtime->Config.Ta.GpuDonePointer,
+                           &candidate.TaDonePointer) ||
+      !runtime->Io.ReadU32(runtime->Io.Context, runtime->Config.Ta.Stamp,
+                           &candidate.TaStamp) ||
+      !runtime->Io.ReadU32(runtime->Io.Context,
+                           runtime->Config.D3.GpuDonePointer,
+                           &candidate.D3DonePointer) ||
+      !runtime->Io.ReadU32(runtime->Io.Context, runtime->Config.D3.Stamp,
+                           &candidate.D3Stamp) ||
+      candidate.TaDonePointer >= runtime->Config.Ta.RingCapacity ||
+      candidate.D3DonePointer >= runtime->Config.D3.RingCapacity)
+    return APPLE_AGX_BACKEND_FALSE;
+  candidate.Fence = Provider->PendingFence;
+  candidate.ProviderPhase = Provider->Phase;
+  candidate.RuntimePhase = runtime->Phase;
+  candidate.TaEventSeen = runtime->TaPending.EventSeen;
+  candidate.TaComplete = runtime->TaPending.Complete;
+  candidate.D3EventSeen = runtime->D3Pending.EventSeen;
+  candidate.D3Complete = runtime->D3Pending.Complete;
+  *Progress = candidate;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueProgressHasAdvanced(
+    const APPLE_AGX_G13_QUEUE_PROGRESS *Previous,
+    const APPLE_AGX_G13_QUEUE_PROGRESS *Current) {
+  if (Previous == APPLE_AGX_G13_PROVIDER_NULL ||
+      Current == APPLE_AGX_G13_PROVIDER_NULL || Previous->Fence == 0u ||
+      Previous->Fence != Current->Fence ||
+      Previous->ProviderPhase != AppleAgxG13QueueProviderSubmitted ||
+      Current->ProviderPhase != AppleAgxG13QueueProviderSubmitted ||
+      Previous->RuntimePhase != AppleAgxG13QueueRuntimeSubmitted ||
+      Current->RuntimePhase != AppleAgxG13QueueRuntimeSubmitted)
+    return APPLE_AGX_BACKEND_FALSE;
+  return Previous->TaDonePointer != Current->TaDonePointer ||
+                 Previous->TaStamp != Current->TaStamp ||
+                 Previous->TaEventSeen != Current->TaEventSeen ||
+                 Previous->TaComplete != Current->TaComplete ||
+                 Previous->D3DonePointer != Current->D3DonePointer ||
+                 Previous->D3Stamp != Current->D3Stamp ||
+                 Previous->D3EventSeen != Current->D3EventSeen ||
+                 Previous->D3Complete != Current->D3Complete
+             ? APPLE_AGX_BACKEND_TRUE
+             : APPLE_AGX_BACKEND_FALSE;
 }
 
 static APPLE_AGX_BACKEND_BOOL AppleAgxG13Provider3dMatches(

@@ -15,8 +15,8 @@ typedef struct _FIXTURE {
   volatile APPLE_AGX_BACKEND_U32 TaWrite, D3Write, TaDone, D3Done;
   volatile APPLE_AGX_BACKEND_U32 TaStamp, D3Stamp;
   unsigned char TaSrc[32], D3Src[32], TaDst[32], D3Dst[32];
-  unsigned int Flushes, Publishes, Sends, SendOrder[2], Quiesces;
-  unsigned int FailQuiesce;
+  unsigned int Flushes, Publishes, Sends, SendOrder[2], Quiesces, Reads;
+  unsigned int FailQuiesce, FailReads;
 } FIXTURE;
 
 static APPLE_AGX_BACKEND_BOOL Flush(void *Context, const void *Address,
@@ -38,8 +38,11 @@ static APPLE_AGX_BACKEND_BOOL Publish(
 static APPLE_AGX_BACKEND_BOOL Read(
     void *Context, const volatile APPLE_AGX_BACKEND_U32 *Address,
     APPLE_AGX_BACKEND_U32 *Value) {
-  (void)Context;
+  FIXTURE *f = Context;
+  ++f->Reads;
   if (Address == NULL || Value == NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  if (f->FailReads)
     return APPLE_AGX_BACKEND_FALSE;
   *Value = *Address;
   return APPLE_AGX_BACKEND_TRUE;
@@ -299,6 +302,77 @@ static void TestTimeoutRequiresTruthfulQuiesce(void) {
   assert(f.Provider.Phase == AppleAgxG13QueueProviderFaulted);
   assert(!f.Provider.FailureQuiesced);
 }
+static void TestProgressReceiptReportsOnlyTheExactPendingFence(void) {
+  FIXTURE f;
+  APPLE_AGX_G13_QUEUE_PROGRESS progress;
+  APPLE_AGX_G13_QUEUE_PROVIDER before;
+  unsigned int flushes, publishes, sends, quiesces, reads;
+
+  Init(&f);
+  Submit(&f);
+  f.TaDone = 1u;
+  f.TaStamp = 0x200u;
+  f.D3Done = 2u;
+  f.D3Stamp = 0x301u;
+  before = f.Provider;
+  flushes = f.Flushes;
+  publishes = f.Publishes;
+  sends = f.Sends;
+  quiesces = f.Quiesces;
+  reads = f.Reads;
+  assert(AppleAgxG13QueueProviderQueryProgress(&f.Provider, &progress));
+  assert(progress.Fence == 41u);
+  assert(progress.ProviderPhase == AppleAgxG13QueueProviderSubmitted);
+  assert(progress.RuntimePhase == AppleAgxG13QueueRuntimeSubmitted);
+  assert(progress.TaDonePointer == 1u && progress.TaStamp == 0x200u);
+  assert(progress.D3DonePointer == 2u && progress.D3Stamp == 0x301u);
+  assert(!progress.TaEventSeen && !progress.TaComplete);
+  assert(!progress.D3EventSeen && !progress.D3Complete);
+  assert(f.Reads == reads + 4u);
+  assert(f.Flushes == flushes && f.Publishes == publishes &&
+         f.Sends == sends && f.Quiesces == quiesces);
+  assert(memcmp(&f.Provider, &before, sizeof(before)) == 0);
+}
+static void TestProgressReceiptDetectsAdvancingSample(void) {
+  FIXTURE f;
+  APPLE_AGX_G13_QUEUE_PROGRESS before, after;
+
+  Init(&f);
+  Submit(&f);
+  assert(AppleAgxG13QueueProviderQueryProgress(&f.Provider, &before));
+  f.D3Done = 1u;
+  f.D3Stamp = 0x301u;
+  assert(AppleAgxG13QueueProviderQueryProgress(&f.Provider, &after));
+  assert(AppleAgxG13QueueProgressHasAdvanced(&before, &after));
+}
+static void TestProgressReceiptRejectsUnchangedSampleAsNotAdvanced(void) {
+  FIXTURE f;
+  APPLE_AGX_G13_QUEUE_PROGRESS before, after;
+
+  Init(&f);
+  Submit(&f);
+  assert(AppleAgxG13QueueProviderQueryProgress(&f.Provider, &before));
+  assert(AppleAgxG13QueueProviderQueryProgress(&f.Provider, &after));
+  assert(!AppleAgxG13QueueProgressHasAdvanced(&before, &after));
+}
+static void TestProgressReceiptFailsClosedForInvalidStateAndRead(void) {
+  FIXTURE f;
+  APPLE_AGX_G13_QUEUE_PROGRESS progress;
+  APPLE_AGX_G13_QUEUE_PROVIDER before;
+
+  Init(&f);
+  assert(!AppleAgxG13QueueProviderQueryProgress(&f.Provider, &progress));
+  assert(f.Reads == 0u);
+  Submit(&f);
+  before = f.Provider;
+  f.D3Done = APPLE_AGX_G13_RING_CAPACITY;
+  assert(!AppleAgxG13QueueProviderQueryProgress(&f.Provider, &progress));
+  assert(memcmp(&f.Provider, &before, sizeof(before)) == 0);
+  f.D3Done = 0u;
+  f.FailReads = 1u;
+  assert(!AppleAgxG13QueueProviderQueryProgress(&f.Provider, &progress));
+  assert(memcmp(&f.Provider, &before, sizeof(before)) == 0);
+}
 int main(void) {
   TestAtomicStagingAndOrder(); TestExactCompletion(); TestFailClosedQuiesce();
   TestReadOnlyJobPlanTracksQueueLifetime();
@@ -306,5 +380,9 @@ int main(void) {
   TestSuccessfulStopAndResetAreSynchronous();
   TestReadyStopWithoutPendingFenceIsNoOp();
   TestTimeoutRequiresTruthfulQuiesce();
+  TestProgressReceiptReportsOnlyTheExactPendingFence();
+  TestProgressReceiptDetectsAdvancingSample();
+  TestProgressReceiptRejectsUnchangedSampleAsNotAdvanced();
+  TestProgressReceiptFailsClosedForInvalidStateAndRead();
   puts("apple_agx_g13_queue_provider_test: ok"); return 0;
 }
