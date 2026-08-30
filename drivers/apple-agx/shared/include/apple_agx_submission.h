@@ -96,6 +96,11 @@ APPLE_AGX_BOOL AppleAgxSubmissionDescribe(
     APPLE_AGX_U32 Flags, APPLE_AGX_SUBMISSION *Submission);
 APPLE_AGX_BOOL AppleAgxSubmissionMayCompleteInSoftware(
     const APPLE_AGX_SUBMISSION *Submission);
+/*
+ * A paging packet carrying RESUBMISSION may reuse its preempted fence.  Such
+ * packets are inserted in fence order ahead of preserved later work; the
+ * normal LastSubmittedFence watermark never moves backward.
+ */
 APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
     APPLE_AGX_SUBMISSION_QUEUE *Queue,
     const APPLE_AGX_SUBMISSION *Submission, APPLE_AGX_U64 PrivateDataToken,

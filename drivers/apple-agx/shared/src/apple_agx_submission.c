@@ -141,16 +141,33 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
     APPLE_AGX_U32 PrivateDataBytes, APPLE_AGX_U32 PrivateDataStart,
     APPLE_AGX_U32 PrivateDataEnd, APPLE_AGX_U32 DmaSubmissionStart,
     APPLE_AGX_U32 DmaSubmissionEnd) {
-  APPLE_AGX_U32 tail;
+  APPLE_AGX_BOOL pagingReplay;
+  APPLE_AGX_U32 index;
+  APPLE_AGX_U32 insertOffset;
+  APPLE_AGX_U32 source;
+  APPLE_AGX_U32 destination;
   APPLE_AGX_SUBMISSION_ENTRY *entry;
 
+  pagingReplay =
+      Submission != APPLE_AGX_SUBMISSION_NULL &&
+              Submission->Kind == AppleAgxSubmissionPaging &&
+              (Submission->Flags & APPLE_AGX_SUBMISSION_FLAG_RESUBMISSION) !=
+                  0u
+          ? APPLE_AGX_TRUE
+          : APPLE_AGX_FALSE;
   if (Queue == APPLE_AGX_SUBMISSION_NULL ||
       Submission == APPLE_AGX_SUBMISSION_NULL ||
       Queue->Entries == APPLE_AGX_SUBMISSION_NULL || Queue->Capacity == 0u ||
       Queue->Count >= Queue->Capacity ||
       Submission->Kind == AppleAgxSubmissionInvalid ||
       Submission->Reserved != 0u ||
-      !AppleAgxFenceAfter(Submission->Fence, Queue->LastSubmittedFence) ||
+      ((!pagingReplay &&
+        !AppleAgxFenceAfter(Submission->Fence,
+                            Queue->LastSubmittedFence)) ||
+       (pagingReplay &&
+        (!AppleAgxFenceAfter(Submission->Fence, Queue->CompletedFence) ||
+         AppleAgxFenceAfter(Submission->Fence,
+                            Queue->LastSubmittedFence)))) ||
       PrivateDataStart > PrivateDataEnd ||
       PrivateDataEnd > PrivateDataBytes ||
       DmaSubmissionStart > DmaSubmissionEnd ||
@@ -160,8 +177,24 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
         PrivateDataStart != 0u || PrivateDataEnd == 0u)) ||
       ((PrivateDataToken == 0ULL) != (PrivateDataBytes == 0u)))
     return APPLE_AGX_FALSE;
-  tail = (Queue->Head + Queue->Count) % Queue->Capacity;
-  entry = &Queue->Entries[tail];
+
+  insertOffset = Queue->Count;
+  if (pagingReplay) {
+    for (index = 0u; index < Queue->Count; ++index) {
+      entry = &Queue->Entries[(Queue->Head + index) % Queue->Capacity];
+      if (entry->Submission.Fence == Submission->Fence)
+        return APPLE_AGX_FALSE;
+      if (insertOffset == Queue->Count &&
+          AppleAgxFenceAfter(entry->Submission.Fence, Submission->Fence))
+        insertOffset = index;
+    }
+    for (index = Queue->Count; index > insertOffset; --index) {
+      destination = (Queue->Head + index) % Queue->Capacity;
+      source = (Queue->Head + index - 1u) % Queue->Capacity;
+      Queue->Entries[destination] = Queue->Entries[source];
+    }
+  }
+  entry = &Queue->Entries[(Queue->Head + insertOffset) % Queue->Capacity];
   AppleAgxSubmissionEntryZero(entry);
   entry->Submission = *Submission;
   entry->PrivateDataToken = PrivateDataToken;
@@ -171,7 +204,8 @@ APPLE_AGX_BOOL AppleAgxSubmissionQueueAccept(
   entry->DmaSubmissionStart = DmaSubmissionStart;
   entry->DmaSubmissionEnd = DmaSubmissionEnd;
   ++Queue->Count;
-  Queue->LastSubmittedFence = Submission->Fence;
+  if (!pagingReplay)
+    Queue->LastSubmittedFence = Submission->Fence;
   return APPLE_AGX_TRUE;
 }
 
