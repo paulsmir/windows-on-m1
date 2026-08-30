@@ -2,7 +2,7 @@
 
 #include "j313_agx_g2.generated.h"
 
-#define J313_AGX_G2_MEMORY_RESOURCE_COUNT 3u
+#define J313_AGX_G2_MEMORY_RESOURCE_COUNT 4u
 #define J313_AGX_G2_DEVICE_PRIVATE_RESOURCE_COUNT J313_AGX_G2_MEMORY_RESOURCE_COUNT
 #define J313_AGX_G2_TRANSLATED_RESOURCE_COUNT                              \
   (J313_AGX_G2_MEMORY_RESOURCE_COUNT +                                     \
@@ -29,6 +29,7 @@ AppleAgxValidateTranslatedResources(PCM_RESOURCE_LIST TranslatedResources) {
   ULONG seenInterruptVectors[J313_AGX_G2_INTERRUPT_ROUTE_COUNT] = {0};
   BOOLEAN seenSgxMemory = FALSE;
   BOOLEAN seenGpuMemory = FALSE;
+  BOOLEAN seenHandoffMemory = FALSE;
   BOOLEAN seenPowerBrokerMemory = FALSE;
   ULONG devicePrivateCount = 0;
   ULONG interruptCount = 0;
@@ -72,6 +73,12 @@ AppleAgxValidateTranslatedResources(PCM_RESOURCE_LIST TranslatedResources) {
           seenGpuMemory = TRUE;
           continue;
         }
+        if (start == J313_AGX_G2_HANDOFF_BASE &&
+            descriptor->u.Memory.Length == J313_AGX_G2_HANDOFF_SIZE &&
+            !seenHandoffMemory) {
+          seenHandoffMemory = TRUE;
+          continue;
+        }
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
 
@@ -104,11 +111,40 @@ AppleAgxValidateTranslatedResources(PCM_RESOURCE_LIST TranslatedResources) {
     }
   }
 
-  if (!seenSgxMemory || !seenGpuMemory || !seenPowerBrokerMemory ||
+  if (!seenSgxMemory || !seenGpuMemory || !seenHandoffMemory ||
+      !seenPowerBrokerMemory ||
       devicePrivateCount != J313_AGX_G2_DEVICE_PRIVATE_RESOURCE_COUNT ||
       interruptCount != J313_AGX_G2_INTERRUPT_ROUTE_COUNT)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_ NTSTATUS AppleAgxGetHandoffRegionAddress(
+    PCM_RESOURCE_LIST TranslatedResources,
+    PPHYSICAL_ADDRESS HandoffRegionAddress) {
+  ULONG fullIndex;
+
+  if (HandoffRegionAddress == NULL)
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(AppleAgxValidateTranslatedResources(TranslatedResources)))
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  for (fullIndex = 0; fullIndex < TranslatedResources->Count; ++fullIndex) {
+    PCM_FULL_RESOURCE_DESCRIPTOR full = &TranslatedResources->List[fullIndex];
+    ULONG partialIndex;
+    for (partialIndex = 0; partialIndex < full->PartialResourceList.Count;
+         ++partialIndex) {
+      PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
+          &full->PartialResourceList.PartialDescriptors[partialIndex];
+      if (descriptor->Type == CmResourceTypeMemory &&
+          (ULONGLONG)descriptor->u.Memory.Start.QuadPart ==
+              J313_AGX_G2_HANDOFF_BASE &&
+          descriptor->u.Memory.Length == J313_AGX_G2_HANDOFF_SIZE) {
+        *HandoffRegionAddress = descriptor->u.Memory.Start;
+        return STATUS_SUCCESS;
+      }
+    }
+  }
+  return STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 _Use_decl_annotations_ NTSTATUS AppleAgxGetGpuRegionAddress(

@@ -51,6 +51,9 @@ typedef struct _APPLE_AGX_MEMORY_IO {
 APPLE_AGX_MEMORY_RESULT AppleAgxMemoryAllocate(const APPLE_AGX_MEMORY_IO *Io,
                                                unsigned long long Length,
                                                APPLE_AGX_MEMORY_OBJECT *Object);
+APPLE_AGX_MEMORY_RESULT AppleAgxMemoryAllocateAligned(
+    const APPLE_AGX_MEMORY_IO *Io, unsigned long long Length,
+    unsigned long long Alignment, APPLE_AGX_MEMORY_OBJECT *Object);
 APPLE_AGX_MEMORY_RESULT
 AppleAgxMemoryMarkCpuWritten(APPLE_AGX_MEMORY_OBJECT *Object);
 APPLE_AGX_MEMORY_RESULT
@@ -65,6 +68,14 @@ AppleAgxMemoryMarkSubmitted(APPLE_AGX_MEMORY_OBJECT *Object,
 APPLE_AGX_MEMORY_RESULT
 AppleAgxMemoryMarkCompleted(APPLE_AGX_MEMORY_OBJECT *Object,
                             unsigned long long Fence);
+/*
+ * Retire an exact failed/cancelled/reset submission without pretending that
+ * GPU work completed successfully.  The object becomes reusable/unmappable,
+ * while SubmittedFence still prevents stale-fence reuse.
+ */
+APPLE_AGX_MEMORY_RESULT
+AppleAgxMemoryMarkAborted(APPLE_AGX_MEMORY_OBJECT *Object,
+                          unsigned long long Fence);
 APPLE_AGX_MEMORY_RESULT
 AppleAgxMemoryMarkGpuUnmapped(APPLE_AGX_MEMORY_OBJECT *Object);
 APPLE_AGX_MEMORY_RESULT AppleAgxMemoryRelease(const APPLE_AGX_MEMORY_IO *Io,

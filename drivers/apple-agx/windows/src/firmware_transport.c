@@ -1,9 +1,5 @@
 #include "apple_agx_driver.h"
 
-#if defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                           \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
-
 static BOOLEAN
 AppleAgxAscRangeValid(_In_ const APPLE_AGX_WINDOWS_ASC_TRANSPORT *Transport,
                       _In_ ULONG Offset, _In_ ULONG Width) {
@@ -116,8 +112,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxQualifyAscCpuStatus(
     return STATUS_INVALID_PARAMETER;
   return STATUS_IO_DEVICE_ERROR;
 }
-
-#endif
 
 #ifdef APPLE_AGX_G2_RTKIT_QUALIFICATION
 static NTSTATUS AppleAgxRtkitSessionStatus(

@@ -6,7 +6,6 @@ typedef struct _APPLE_AGX_POWER_MAPPING {
   PUCHAR Base;
 } APPLE_AGX_POWER_MAPPING;
 
-#ifdef APPLE_AGX_G2_UAT_SNAPSHOT_QUALIFICATION
 _Use_decl_annotations_ NTSTATUS AppleAgxReadConfigSnapshot(
     PDXGKRNL_INTERFACE DxgkInterface,
     PHYSICAL_ADDRESS PowerBrokerAddress,
@@ -44,7 +43,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxReadConfigSnapshot(
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   return STATUS_SUCCESS;
 }
-#endif
 
 static APPLE_AGX_POWER_U32 AppleAgxPowerRead32(
     void *Context, APPLE_AGX_POWER_U32 Offset) {
@@ -107,8 +105,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxQualifyPowerBroker(
   return STATUS_SUCCESS;
 }
 
-#if defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
 static void AppleAgxPowerSessionIo(APPLE_AGX_POWER_SESSION *Session,
                                    APPLE_AGX_POWER_IO *Io) {
   RtlZeroMemory(Io, sizeof(*Io));
@@ -153,7 +149,6 @@ _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionBegin(
 _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionEnd(
     PDXGKRNL_INTERFACE DxgkInterface, APPLE_AGX_POWER_SESSION *Session) {
   APPLE_AGX_POWER_IO io;
-  NTSTATUS releaseStatus = STATUS_SUCCESS;
   NTSTATUS unmapStatus;
 
   if (DxgkInterface == NULL || Session == NULL || Session->Base == NULL ||
@@ -163,12 +158,13 @@ _Use_decl_annotations_ NTSTATUS AppleAgxPowerSessionEnd(
   if (Session->Powered) {
     AppleAgxPowerSessionIo(Session, &io);
     if (!AppleAgxPowerRelease(&io))
-      releaseStatus = STATUS_DEVICE_HARDWARE_ERROR;
+      return STATUS_DEVICE_HARDWARE_ERROR;
     Session->Powered = FALSE;
   }
   unmapStatus = DxgkInterface->DxgkCbUnmapMemory(DxgkInterface->DeviceHandle,
                                                   (PVOID)Session->Base);
+  if (!NT_SUCCESS(unmapStatus))
+    return unmapStatus;
   RtlZeroMemory(Session, sizeof(*Session));
-  return NT_SUCCESS(releaseStatus) ? unmapStatus : releaseStatus;
+  return STATUS_SUCCESS;
 }
-#endif

@@ -1,10 +1,5 @@
 #include "apple_agx_driver.h"
 
-#if defined(APPLE_AGX_G2_MMIO_QUALIFICATION) ||                                \
-    defined(APPLE_AGX_G2_FIRMWARE_QUALIFICATION) ||                            \
-    defined(APPLE_AGX_G2_POWERED_STATUS_QUALIFICATION) ||                    \
-    defined(APPLE_AGX_G2_RTKIT_QUALIFICATION)
-
 typedef struct _APPLE_AGX_DXGK_MAPPING_CONTEXT {
   PDXGKRNL_INTERFACE Interface;
   NTSTATUS LastStatus;
@@ -98,5 +93,3 @@ _Use_decl_annotations_ NTSTATUS AppleAgxReleaseMmioMapping(
   result = AppleAgxMappingStop(&io, MappingState);
   return AppleAgxMappingResultToStatus(result, context.LastStatus);
 }
-
-#endif /* MMIO or firmware qualification */

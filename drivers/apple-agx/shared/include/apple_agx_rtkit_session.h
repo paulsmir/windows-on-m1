@@ -15,6 +15,15 @@ typedef enum _APPLE_AGX_RTKIT_SESSION_RESULT {
   AppleAgxRtkitSessionResultCleanupFailed,
 } APPLE_AGX_RTKIT_SESSION_RESULT;
 
+typedef enum _APPLE_AGX_RTKIT_STOP_PHASE {
+  AppleAgxRtkitStopIdle = 0,
+  AppleAgxRtkitStopApRequested,
+  AppleAgxRtkitStopApAcknowledged,
+  AppleAgxRtkitStopIopRequested,
+  AppleAgxRtkitStopIopAcknowledged,
+  AppleAgxRtkitStopComplete,
+} APPLE_AGX_RTKIT_STOP_PHASE;
+
 typedef struct _APPLE_AGX_RTKIT_SESSION {
   APPLE_AGX_RTKIT_BOOT Boot;
   APPLE_AGX_RTKIT_BOOL Running;
@@ -23,6 +32,7 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
   APPLE_AGX_RTKIT_BOOL InboxAfterInitValid;
   APPLE_AGX_RTKIT_BOOL InboxAtFailureValid;
   APPLE_AGX_RTKIT_BOOL OutboxAtFailureValid;
+  APPLE_AGX_RTKIT_STOP_PHASE StopPhase;
   APPLE_AGX_RTKIT_U32 InboxControlBeforeInit;
   APPLE_AGX_RTKIT_U32 InboxControlAfterInit;
   APPLE_AGX_RTKIT_U32 InboxControlAtFailure;
