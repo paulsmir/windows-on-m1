@@ -104,6 +104,37 @@ offline:
    emitted only after the backend reports actual GPU completion.  No software
    success path may advance the submitted GDI fence.
 
+### Canonical six-operation lowering receipt
+
+The pointer-free GDI DMA stream is necessary but not sufficient evidence that
+the backend can execute it.  Before any EXP208 arena or queue mutation, shared
+code parses the complete stream and produces a canonical lowering receipt.  The
+receipt binds the exact stream hash and byte count, command count, operation
+mask, and required semantic primitive mask.  It is produced only when every
+command satisfies the minimum advertised profile: one of the six Microsoft
+operations, exact baseline ROP/flag restrictions, valid required GPU addresses,
+well-ordered nonempty source/destination rectangles, and destination
+subrectangles contained in the declared destination rectangle.
+
+The semantic primitive mask distinguishes destination read/write, source read,
+nearest-neighbor stretch sampling, Boolean BitBlt/ColorFill ROPs, source-alpha
+blend, transparent color-key comparison, and ClearType gamma/alpha/temporary
+surface processing.  This is a proof of what execution would require, not a
+claim that EXP208 provides it.
+
+EXP208 publishes an explicit supported semantic primitive mask.  The current
+template has documented patch points only for sequence, event IDs, stamps,
+queue pointers, and relocation addresses; it has no documented operation-
+specific surface, rectangle, ROP, shader, blend, color-key, or gamma patch
+primitive.  Its supported GDI semantic mask is therefore exactly zero.
+
+The render provider must build the canonical receipt and require its complete
+primitive mask to be covered by the EXP208 supported mask before materializing,
+patching, hashing, staging, or queueing a job.  With the current zero mask all
+six operations fail closed and leave provider state, EXP208 arena bytes,
+coordinator sequence, queue state, and fence lifecycle unchanged.  No CPU
+renderer or guessed template offset is permitted.
+
 ## Error and lifecycle rules
 
 - Validation failure has no ownership side effect.
@@ -126,6 +157,10 @@ Each invariant uses strict RED then GREEN portable C tests under ASan/UBSan:
   misaligned, or out-of-range mapping;
 - operation admission rejects unsupported ROP/flag/geometry combinations before
   producing DMA bytes;
+- canonical lowering derives the exact semantic primitive requirements for all
+  six operations, binds them to the full stream, and rejects Escape/ROP3;
+- EXP208 advertises a zero GDI semantic mask and provider rejection is atomic:
+  arena bytes, staged-job state, coordinator sequence, and queues are unchanged;
 - sealed DMA shadow rejects append and patch without changing persisted bytes;
 - ownership reservation binds exact allocation/DMA/fence identity and survives
   transient dispatch failure without losing or changing the transaction;
