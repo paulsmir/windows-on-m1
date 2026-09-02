@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import re
 import unittest
 
@@ -6,6 +7,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "reinstall-windows.cmd"
 PAYLOAD_MANIFEST = ROOT / "scripts" / "reinstall" / "payload.sha256"
+HASH_SOURCE = ROOT / "scripts" / "reinstall" / "hashfile-arm64.c"
+HASH_BINARY = ROOT / "scripts" / "reinstall" / "hashfile-arm64.exe"
 FIXTURES = ROOT / "tests" / "fixtures"
 
 TRUSTED_PAYLOAD_HASHES = {
@@ -227,12 +230,16 @@ class ReinstallWindowsContractTests(unittest.TestCase):
         self.assertIn('if defined payload_manifest_seen_configure exit /b 1', body)
         self.assertIn('if /i not "!payload_hash_configure!"=="e6e4fc7b89b885f9a3065cb544945f223fabcc87e0a5c2e1c4ead88b14a92f72" exit /b 1', body)
 
-    def test_hash_reader_checks_certutil_and_staged_directories_are_idempotent(self):
-        """Catches certutil error text treated as a hash or a pre-existing WIM directory failure."""
+    def test_hash_reader_uses_bundled_arm64_tool_and_staged_directories_are_idempotent(self):
+        """Catches reliance on certutil, which is absent from stock Setup boot.wim."""
         reader = self.lower[
             self.lower.index("\n:get_sha256") : self.lower.index("\n:log")
         ]
-        self.assertIn('certutil -hashfile "%~1" sha256 >"!payload_hash_output!" 2>&1', reader)
+        self.assertIn(
+            '"!payload_root!\\hashfile-arm64.exe" <"!payload_hash_input!"',
+            reader,
+        )
+        self.assertNotIn("certutil", self.lower)
         self.assertIn('if errorlevel 1', reader)
         self.assertIn('call :validate_sha256_value "!payload_hash_value!"', reader)
         for directory in (
@@ -241,6 +248,27 @@ class ReinstallWindowsContractTests(unittest.TestCase):
             '!payload_target!\\appleinput',
         ):
             self.assertIn(f'if not exist "{directory}\\" mkdir "{directory}"', self.lower)
+
+    def test_all_source_hashes_are_validated_before_destructive_confirmation(self):
+        """A corrupt payload must stop while both installed volumes are intact."""
+        confirmation = self.lower.index('set /p "confirm=')
+        self.assertLess(self.lower.index('call :verify_payload_manifest'), confirmation)
+        self.assertLess(
+            self.lower.index('call :verify_offline_configuration_sources'), confirmation
+        )
+
+    def test_bundled_hash_tool_is_reproducible_arm64_source_with_self_test(self):
+        self.assertTrue(HASH_SOURCE.exists())
+        self.assertTrue(HASH_BINARY.exists())
+        source = HASH_SOURCE.read_text(encoding="ascii").lower()
+        self.assertIn("sha256_self_test", source)
+        self.assertIn("ba7816bf8f01cfea414140de5dae2223", source)
+        binary = HASH_BINARY.read_bytes()
+        self.assertEqual(binary[:2], b"MZ")
+        pe_offset = int.from_bytes(binary[0x3C:0x40], "little")
+        self.assertEqual(binary[pe_offset : pe_offset + 4], b"PE\0\0")
+        self.assertEqual(int.from_bytes(binary[pe_offset + 4 : pe_offset + 6], "little"), 0xAA64)
+        self.assertIn(hashlib.sha256(binary).hexdigest(), self.lower)
 
     def test_keeps_appleagx_out_of_the_reinstall_payload_and_boot_path(self):
         """Catches a GPU driver package or service entering the recovery reinstall."""

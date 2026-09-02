@@ -320,6 +320,25 @@ if errorlevel 1 (
     exit /b 23
 )
 
+echo.
+echo PHASE: validate all reinstall payload sources
+call :verify_sha256 "!PAYLOAD_ROOT!\hashfile-arm64.exe" "217253074b6a1e6987f29d57a911b82737cb6247500b3f483c1f4b96893f3ed3"
+if errorlevel 1 (
+    echo ERROR: bundled ARM64 SHA-256 tool is absent, corrupt, or failed its self-test.
+    exit /b 37
+)
+call :verify_payload_manifest
+if errorlevel 1 (
+    echo ERROR: first-boot payload manifest or a governed source file is invalid.
+    exit /b 38
+)
+call :verify_offline_configuration_sources
+if errorlevel 1 (
+    echo ERROR: unattended configuration source identity is invalid.
+    exit /b 39
+)
+echo Payload source validation: PASS
+
 set "EVIDENCE_STAMP=%DATE:/=-%-%TIME::=-%"
 set "EVIDENCE_STAMP=!EVIDENCE_STAMP: =0!"
 set "EVIDENCE_ROOT=!SOURCE_DRIVE!\J313-Reinstall-Evidence\!EVIDENCE_STAMP!"
@@ -386,8 +405,16 @@ for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
 if not exist "!EVIDENCE_ROOT!\WINESP\BCD" goto :evidence_failed
 set "EVIDENCE_HASHES=%TEMP%\reinstall-windows-evidence-sha256.txt"
 del /q "!EVIDENCE_HASHES!" >nul 2>&1
-for /r "!EVIDENCE_ROOT!" %%F in (*) do certutil -hashfile "%%F" SHA256 >>"!EVIDENCE_HASHES!"
-if errorlevel 1 goto :evidence_failed
+set "EVIDENCE_HASH_FAILURE=0"
+for /r "!EVIDENCE_ROOT!" %%F in (*) do (
+    call :get_sha256 "%%F"
+    if errorlevel 1 (
+        set "EVIDENCE_HASH_FAILURE=1"
+    ) else (
+        >>"!EVIDENCE_HASHES!" echo !PAYLOAD_HASH_VALUE!  %%F
+    )
+)
+if "!EVIDENCE_HASH_FAILURE!"=="1" goto :evidence_failed
 move /y "!EVIDENCE_HASHES!" "!EVIDENCE_ROOT!\SHA256.txt" >nul
 if errorlevel 1 goto :evidence_failed
 
@@ -469,8 +496,14 @@ if errorlevel 1 (
 call :log "Exit code: 0"
 
 echo.
-echo PHASE: validate first-boot payload
-call :log "PHASE: validate first-boot payload"
+echo PHASE: revalidate first-boot payload
+call :log "PHASE: revalidate first-boot payload"
+call :verify_sha256 "!PAYLOAD_ROOT!\hashfile-arm64.exe" "217253074b6a1e6987f29d57a911b82737cb6247500b3f483c1f4b96893f3ed3"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=revalidate ARM64 SHA-256 tool"
+    goto :failed
+)
 call :verify_payload_manifest
 if errorlevel 1 (
     set "FAIL_CODE=!ERRORLEVEL!"
@@ -701,8 +734,12 @@ for %%F in (
     "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD"
     "!WINESP_DRIVE!\EFI\BOOT\BOOTAA64.EFI"
 ) do (
-    certutil -hashfile "%%~fF" SHA256 >>"!FINAL_HASHES!"
-    if errorlevel 1 set "FINAL_HASH_FAILURE=1"
+    call :get_sha256 "%%~fF"
+    if errorlevel 1 (
+        set "FINAL_HASH_FAILURE=1"
+    ) else (
+        >>"!FINAL_HASHES!" echo !PAYLOAD_HASH_VALUE!  %%~fF
+    )
 )
 del /q "!FINAL_DISKPART!" >nul 2>&1
 if "!FINAL_HASH_FAILURE!"=="1" (
@@ -879,16 +916,20 @@ exit /b 0
 
 :get_sha256
 if not exist "%~1" exit /b 1
+if not exist "!PAYLOAD_ROOT!\hashfile-arm64.exe" exit /b 1
 set "PAYLOAD_HASH_VALUE="
 set "PAYLOAD_HASH_OUTPUT=%TEMP%\reinstall-windows-payload-sha256.txt"
+set "PAYLOAD_HASH_INPUT=%TEMP%\reinstall-windows-payload-path.txt"
 del /q "!PAYLOAD_HASH_OUTPUT!" >nul 2>&1
-certutil -hashfile "%~1" SHA256 >"!PAYLOAD_HASH_OUTPUT!" 2>&1
+del /q "!PAYLOAD_HASH_INPUT!" >nul 2>&1
+>"!PAYLOAD_HASH_INPUT!" <nul set /p "=%~1"
+"!PAYLOAD_ROOT!\hashfile-arm64.exe" <"!PAYLOAD_HASH_INPUT!" >"!PAYLOAD_HASH_OUTPUT!" 2>&1
 if errorlevel 1 (
-    del /q "!PAYLOAD_HASH_OUTPUT!" >nul 2>&1
+    del /q "!PAYLOAD_HASH_INPUT!" "!PAYLOAD_HASH_OUTPUT!" >nul 2>&1
     exit /b 1
 )
-for /f "usebackq skip=1 tokens=1" %%A in ("!PAYLOAD_HASH_OUTPUT!") do if not defined PAYLOAD_HASH_VALUE set "PAYLOAD_HASH_VALUE=%%A"
-del /q "!PAYLOAD_HASH_OUTPUT!" >nul 2>&1
+for /f "usebackq tokens=1" %%A in ("!PAYLOAD_HASH_OUTPUT!") do if not defined PAYLOAD_HASH_VALUE set "PAYLOAD_HASH_VALUE=%%A"
+del /q "!PAYLOAD_HASH_INPUT!" "!PAYLOAD_HASH_OUTPUT!" >nul 2>&1
 call :validate_sha256_value "!PAYLOAD_HASH_VALUE!"
 exit /b !ERRORLEVEL!
 

@@ -82,6 +82,7 @@ class PublicDocumentationTests(unittest.TestCase):
         required = (
             "J313-Reinstall",
             r"J313-Reinstall\reinstall-windows.cmd",
+            r"J313-Reinstall\hashfile-arm64.exe",
             r"sources\boot.wim",
             r"sources\install.wim",
             "Do not rewrite",
@@ -99,6 +100,7 @@ class PublicDocumentationTests(unittest.TestCase):
             "Fast Startup",
             "AppleAgx",
             "ERASE WINDOWS",
+            "self-tests the bundled SHA-256 implementation",
             "Windows/WINESP",
             r"windows-reinstall-dism.log",
             r"J313-Reinstall-Logs",

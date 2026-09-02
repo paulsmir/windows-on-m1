@@ -432,6 +432,7 @@ checkout into that directory so its layout is:
 <USB>\J313-Reinstall\unattend-arm64.xml
 <USB>\J313-Reinstall\SetupComplete.cmd
 <USB>\J313-Reinstall\configure-first-boot.ps1
+<USB>\J313-Reinstall\hashfile-arm64.exe
 <USB>\J313-Reinstall\payload.sha256
 <USB>\J313-Reinstall\air.pub
 <USB>\J313-Reinstall\AppleInput\AppleInput.sys
@@ -441,7 +442,9 @@ checkout into that directory so its layout is:
 ```
 
 The batch file comes from `scripts\reinstall-windows.cmd`; every other listed file comes from
-`scripts\reinstall\`. Boot normal Windows Setup/WinPE as described above, open Command Prompt
+`scripts\reinstall\`, except the public SSH key and the pinned AppleInput package. The bundled
+hash utility is required because the stock Setup `boot.wim` does not contain `certutil.exe`.
+Boot normal Windows Setup/WinPE as described above, open Command Prompt
 with `Shift+F10`, and locate the USB volume that contains both
 `sources\install.wim` and `J313-Reinstall\reinstall-windows.cmd`. Do not infer its letter from
 an earlier boot. Run this read-only interactive `cmd.exe` scan; use a single `%L` because it is
@@ -478,7 +481,9 @@ reinstall-windows.cmd
 The script resolves its payload directory from its own location and verifies that it is on the
 same source volume as the unique `sources\install.wim`. Before it permits destructive work, it
 proves that the `Windows` and `WINESP` volumes have the exact labels and NTFS/FAT32 filesystems,
-share one `m1n1 Apple ANS NVMe bridge` disk, and are not on the installer-source disk. It then
+share one `m1n1 Apple ANS NVMe bridge` disk, and are not on the installer-source disk. It also
+self-tests the bundled SHA-256 implementation and verifies the exact hashes of every source
+needed after formatting. It then
 preserves registry hives, the current BCD, and available dump receipts at
 `<USB>\J313-Reinstall-Evidence\<timestamp>\`.
 
