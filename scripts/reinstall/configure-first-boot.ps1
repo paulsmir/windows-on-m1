@@ -14,6 +14,7 @@ $script:Blockers = @()
 $script:PayloadHashes = [ordered]@{}
 $script:AppleInputResult = [ordered]@{}
 $script:SshResult = [ordered]@{}
+$script:SnapshotErrors = @()
 
 $ExpectedPayload = [ordered]@{
     'AppleInput\AppleInput.sys' = '15fbb42e0b7a686282c7874495fb1ac0214096a81a20e879b1a2690c9c19c1ef'
@@ -23,6 +24,25 @@ $ExpectedPayload = [ordered]@{
     'air.pub' = '44cd215090d342a00b4d6e3338e50c263bc697f6c20437ec8139192549ae38d0'
 }
 $ExpectedSshFingerprint = 'SHA256:pzT35zYDdvVfzT6yC9rGt3WPATApWtH2yoemlH2Rbmg'
+$AllowedPayloadFiles = @(
+    'configure-first-boot.ps1'
+    'payload.sha256'
+    'air.pub'
+    'AppleInput\AppleInput.sys'
+    'AppleInput\AppleInput.inf'
+    'AppleInput\appleinput.cat'
+    'AppleInput\AppleInputTest.cer'
+    'first-boot-result.json'
+    'setupcomplete-exit.txt'
+)
+$AllowedManifestPaths = @(
+    'configure-first-boot.ps1'
+    'air.pub'
+    'AppleInput\AppleInput.sys'
+    'AppleInput\AppleInput.inf'
+    'AppleInput\appleinput.cat'
+    'AppleInput\AppleInputTest.cer'
+)
 
 function Add-ErrorRecord([string]$Stage, [string]$Message) {
     $script:Errors += [ordered]@{ Stage = $Stage; Message = $Message }
@@ -33,17 +53,22 @@ function Add-Blocker([string]$Stage, [string]$Message) {
 }
 
 function Assert-NoPrivateKeyPayload {
-    $privateName = '(?i)^(air|id_(rsa|dsa|ecdsa|ed25519)|.+\.(pem|key|ppk))$'
-    $privateHeader = 'BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY'
+    $root = [IO.Path]::GetFullPath($PayloadRoot).TrimEnd('\')
     foreach ($file in @(Get-ChildItem -LiteralPath $PayloadRoot -File -Recurse)) {
-        if ($file.Name -match $privateName) {
-            throw "Forbidden private-key-like payload: $($file.FullName)"
+        $fullName = [IO.Path]::GetFullPath($file.FullName)
+        if (!$fullName.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Payload path escaped the fixed root: $fullName"
         }
-        if ($file.Length -le 65536) {
-            $text = [IO.File]::ReadAllText($file.FullName)
-            if ($text -match $privateHeader) {
-                throw "Private key header found in payload: $($file.FullName)"
-            }
+        $relative = $fullName.Substring($root.Length + 1)
+        if ($AllowedPayloadFiles -notcontains $relative) {
+            throw "Unexpected payload path outside the strict allowlist: $relative"
+        }
+    }
+    foreach ($directory in @(Get-ChildItem -LiteralPath $PayloadRoot -Directory -Recurse)) {
+        $fullName = [IO.Path]::GetFullPath($directory.FullName)
+        $relative = $fullName.Substring($root.Length + 1)
+        if ($relative -ine 'AppleInput') {
+            throw "Unexpected payload directory outside the strict allowlist: $relative"
         }
     }
 }
@@ -65,9 +90,8 @@ function Assert-PayloadManifest {
             throw "Malformed payload manifest line: $line"
         }
         $relative = Get-NormalizedManifestPath $Matches[2]
-        if ($relative -match '(?i)(^|\\)(air|id_(rsa|dsa|ecdsa|ed25519))$' -or
-                $relative -match '(?i)\.(pem|key|ppk)$') {
-            throw "Forbidden private-key path in payload manifest: $relative"
+        if ($AllowedManifestPaths -notcontains $relative) {
+            throw "Unexpected payload manifest path outside the strict allowlist: $relative"
         }
         if ($manifest.ContainsKey($relative)) {
             throw "Duplicate payload manifest path: $relative"
@@ -132,9 +156,29 @@ function Get-DeviceRecord([string]$InstanceId) {
     }
 }
 
+function Test-DeviceDescendsFrom([string]$ChildInstanceId, [string]$AncestorInstanceId) {
+    $visited = @{}
+    $current = $ChildInstanceId
+    for ($depth = 0; $depth -lt 32; $depth++) {
+        if ($current -ieq $AncestorInstanceId) { return $true }
+        if ([string]::IsNullOrWhiteSpace($current) -or $visited.ContainsKey($current)) {
+            return $false
+        }
+        $visited[$current] = $true
+        $parent = Get-PnpDeviceProperty -InstanceId $current `
+            -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
+        if (!$parent -or [string]::IsNullOrWhiteSpace("$($parent.Data)")) {
+            return $false
+        }
+        $current = "$($parent.Data)"
+    }
+    return $false
+}
+
 function Get-VhfChildren {
     return @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-        $_.InstanceId -like 'HID\HID_DEVICE_SYSTEM_VHF*'
+        $_.InstanceId -like 'HID\HID_DEVICE_SYSTEM_VHF*' -and
+            (Test-DeviceDescendsFrom $_.InstanceId $AppleInputInstance)
     } | ForEach-Object {
         [ordered]@{ InstanceId = $_.InstanceId; Status = "$($_.Status)"; FriendlyName = $_.FriendlyName }
     })
@@ -170,8 +214,20 @@ function Install-PinnedCertificate([string]$Path) {
 function Install-AppleInput {
     $appleInputInf = Join-Path $AppleInputRoot 'AppleInput.inf'
     $certificatePath = Join-Path $AppleInputRoot 'AppleInputTest.cer'
+    $script:AppleInputResult = [ordered]@{
+        Complete = $false
+        CandidateInf = $appleInputInf
+        CertificateThumbprint = $null
+        Install = $null
+        PublishedInf = $null
+        PublishedInfHash = $null
+        Restart = $null
+        Health = $null
+    }
     $thumbprint = Install-PinnedCertificate $certificatePath
+    $script:AppleInputResult.CertificateThumbprint = $thumbprint
     $install = Invoke-PnpUtil @("/add-driver", $appleInputInf, "/install") @(0, 259)
+    $script:AppleInputResult.Install = $install
 
     $parent = @(Get-PnpDevice -PresentOnly -InstanceId $AppleInputInstance -ErrorAction SilentlyContinue)
     if ($parent.Count -ne 1) {
@@ -182,8 +238,10 @@ function Install-AppleInput {
     if ($publishedInf -notmatch '^oem\d+\.inf$') {
         throw "APPL0001 did not report a published INF identity: $publishedInf"
     }
+    $script:AppleInputResult.PublishedInf = $publishedInf
     $publishedInfPath = Join-Path $env:windir (Join-Path 'INF' $publishedInf)
     $publishedInfHash = (Get-FileHash -LiteralPath $publishedInfPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $script:AppleInputResult.PublishedInfHash = $publishedInfHash
     if ($publishedInfHash -ne $ExpectedPayload['AppleInput\AppleInput.inf']) {
         throw "Bound AppleInput INF hash mismatch for $publishedInf"
     }
@@ -194,17 +252,10 @@ function Install-AppleInput {
     New-ItemProperty -Path $parameters -Name PublishKeyboard -PropertyType DWord -Value 1 -Force | Out-Null
     New-ItemProperty -Path $parameters -Name PublishTrackpad -PropertyType DWord -Value 1 -Force | Out-Null
     $restart = Invoke-PnpUtil @("/restart-device", $AppleInputInstance)
+    $script:AppleInputResult.Restart = $restart
     $health = Wait-AppleInputHealthy
-
-    $script:AppleInputResult = [ordered]@{
-        Complete = $true
-        CertificateThumbprint = $thumbprint
-        PublishedInf = $publishedInf
-        PublishedInfHash = $publishedInfHash
-        Install = $install
-        Restart = $restart
-        Health = $health
-    }
+    $script:AppleInputResult.Health = $health
+    $script:AppleInputResult.Complete = $true
 }
 
 function Set-SshdPasswordAuthentication([string]$Path) {
@@ -229,6 +280,33 @@ function Set-SshdPasswordAuthentication([string]$Path) {
     [IO.File]::WriteAllLines($Path, $output, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Set-AuthorizedKeyAcl([string]$Path) {
+    & icacls.exe $Path /reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed with exit code $LASTEXITCODE" }
+    & icacls.exe $Path /inheritance:r | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /inheritance:r failed with exit code $LASTEXITCODE" }
+    & icacls.exe $Path /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant:r failed with exit code $LASTEXITCODE" }
+
+    $allowedSids = @('S-1-5-18', 'S-1-5-32-544')
+    $access = @((Get-Acl -LiteralPath $Path).Access)
+    $actualSids = @()
+    foreach ($rule in $access) {
+        $sid = $rule.IdentityReference.Translate(
+            [Security.Principal.SecurityIdentifier]).Value
+        $actualSids += $sid
+        if ($rule.IsInherited -or
+                $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $allowedSids -notcontains $sid) {
+            throw "Unexpected authorized-key ACL entry: $rule"
+        }
+    }
+    if ($actualSids.Count -ne 2 -or
+            @($allowedSids | Where-Object { $actualSids -notcontains $_ }).Count -ne 0) {
+        throw "Unexpected authorized-key ACL identities: $($actualSids -join ', ')"
+    }
+}
+
 function Register-ProvisioningRetry {
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\J313-Reinstall\configure-first-boot.ps1'
     $action = New-ScheduledTaskAction -Execute 'PowerShell.exe' -Argument $arguments
@@ -250,6 +328,12 @@ function Remove-ProvisioningRetry {
 }
 
 function Install-OpenSsh {
+    $existingSshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if ($existingSshd) {
+        Set-Service -Name sshd -StartupType Disabled
+        Stop-Service -Name sshd -Force -ErrorAction SilentlyContinue
+    }
+
     $capability = Get-WindowsCapability -Online -Name $SshCapabilityName
     if ($capability.State -eq 'NotPresent') {
         try {
@@ -271,10 +355,20 @@ function Install-OpenSsh {
         return $false
     }
 
-    Set-Service -Name sshd -StartupType Automatic
-    Start-Service -Name sshd
     $sshDirectory = Join-Path $env:ProgramData 'ssh'
     New-Item -ItemType Directory -Path $sshDirectory -Force | Out-Null
+    $openSshDirectory = Join-Path $env:windir 'System32\OpenSSH'
+    $configPath = Join-Path $sshDirectory 'sshd_config'
+    if (!(Test-Path -LiteralPath $configPath -PathType Leaf)) {
+        $defaultConfig = Join-Path $openSshDirectory 'sshd_config_default'
+        if (!(Test-Path -LiteralPath $defaultConfig -PathType Leaf)) {
+            throw "OpenSSH default configuration is absent: $defaultConfig"
+        }
+        Copy-Item -LiteralPath $defaultConfig -Destination $configPath
+    }
+    $firewall = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+    if (!$firewall) { throw 'Built-in OpenSSH-Server-In-TCP firewall rule is absent.' }
+
     $publicKeyPath = Join-Path $PayloadRoot 'air.pub'
     $fingerprint = Get-SshPublicKeyFingerprint $publicKeyPath
     if ($fingerprint -cne $ExpectedSshFingerprint) {
@@ -283,15 +377,20 @@ function Install-OpenSsh {
     $keyLine = ([IO.File]::ReadAllLines($publicKeyPath) | Where-Object { $_.Trim() })[0].Trim()
     $authorizedKeys = Join-Path $sshDirectory 'administrators_authorized_keys'
     [IO.File]::WriteAllText($authorizedKeys, $keyLine + "`n", (New-Object System.Text.UTF8Encoding($false)))
-    & icacls.exe $authorizedKeys /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed with exit code $LASTEXITCODE" }
+    Set-AuthorizedKeyAcl $authorizedKeys
 
-    $configPath = Join-Path $sshDirectory 'sshd_config'
     Set-SshdPasswordAuthentication $configPath
-    $firewall = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
-    if (!$firewall) { throw 'Built-in OpenSSH-Server-In-TCP firewall rule is absent.' }
-    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Private
+    $sshKeygen = Join-Path $openSshDirectory 'ssh-keygen.exe'
+    & $sshKeygen -A
+    if ($LASTEXITCODE -ne 0) { throw "ssh-keygen -A failed with exit code $LASTEXITCODE" }
+    $sshdExe = Join-Path $openSshDirectory 'sshd.exe'
+    & $sshdExe -t -f $configPath
+    if ($LASTEXITCODE -ne 0) { throw "sshd configuration validation failed with exit code $LASTEXITCODE" }
+
+    Set-Service -Name sshd -StartupType Automatic
+    Start-Service -Name sshd
     Restart-Service -Name sshd
+    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Private
 
     $script:SshResult = [ordered]@{
         Complete = $true
@@ -324,14 +423,29 @@ function Get-ServiceState([string]$Name) {
     return 'Absent'
 }
 
+function Invoke-SnapshotProbe([string]$Name, [scriptblock]$Operation, $DefaultValue = $null) {
+    try {
+        return & $Operation
+    } catch {
+        $script:SnapshotErrors += [ordered]@{ Name = $Name; Error = $_.Exception.Message }
+        return $DefaultValue
+    }
+}
+
 function Get-RecentSystemEvidence {
     $since = (Get-Date).AddHours(-24)
-    $event129 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 129; StartTime = $since } `
-        -ErrorAction SilentlyContinue | Where-Object ProviderName -eq 'stornvme')
-    $bugchecks = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; StartTime = $since } `
-        -ErrorAction SilentlyContinue | Where-Object ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting')
-    $kernel41 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41; StartTime = $since } `
-        -ErrorAction SilentlyContinue | Where-Object ProviderName -eq 'Microsoft-Windows-Kernel-Power')
+    $event129 = @(Invoke-SnapshotProbe 'Event129' {
+        @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 129; StartTime = $since } `
+            -ErrorAction Stop | Where-Object ProviderName -eq 'stornvme')
+    } @())
+    $bugchecks = @(Invoke-SnapshotProbe 'BugCheck' {
+        @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; StartTime = $since } `
+            -ErrorAction Stop | Where-Object ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting')
+    } @())
+    $kernel41 = @(Invoke-SnapshotProbe 'KernelPower41' {
+        @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41; StartTime = $since } `
+            -ErrorAction Stop | Where-Object ProviderName -eq 'Microsoft-Windows-Kernel-Power')
+    } @())
     return [ordered]@{
         SinceUtc = $since.ToUniversalTime().ToString('o')
         Event129Count = $event129.Count
@@ -341,19 +455,28 @@ function Get-RecentSystemEvidence {
 }
 
 function Get-BaselineSnapshot {
-    $parameters = Get-ItemProperty `
-        -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters' `
-        -ErrorAction SilentlyContinue
-    $children = @(Get-VhfChildren)
+    $parameters = Invoke-SnapshotProbe 'AppleInputParameters' {
+        Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters' `
+            -ErrorAction Stop
+    } $null
+    $children = @(Invoke-SnapshotProbe 'VhfChildren' { @(Get-VhfChildren) } @())
     return [ordered]@{
-        NumberOfLogicalProcessors = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
-        Services = [ordered]@{
-            AppleInput = Get-ServiceState 'AppleInput'
-            sshd = Get-ServiceState 'sshd'
-            stornvme = Get-ServiceState 'stornvme'
-        }
-        APPL0001 = Get-DeviceRecord $AppleInputInstance
-        APPL0002 = Get-DeviceRecord $GpuInstance
+        NumberOfLogicalProcessors = Invoke-SnapshotProbe 'LogicalProcessors' {
+            (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).NumberOfLogicalProcessors
+        } $null
+        Services = Invoke-SnapshotProbe 'Services' {
+            [ordered]@{
+                AppleInput = Get-ServiceState 'AppleInput'
+                sshd = Get-ServiceState 'sshd'
+                stornvme = Get-ServiceState 'stornvme'
+            }
+        } @{}
+        APPL0001 = Invoke-SnapshotProbe 'APPL0001' {
+            Get-DeviceRecord $AppleInputInstance
+        } $null
+        APPL0002 = Invoke-SnapshotProbe 'APPL0002' {
+            Get-DeviceRecord $GpuInstance
+        } $null
         AppleInputParameters = if ($parameters) {
             [ordered]@{
                 TransportOnly = $parameters.TransportOnly
@@ -362,11 +485,12 @@ function Get-BaselineSnapshot {
             }
         } else { $null }
         VhfChildren = $children
-        Events = Get-RecentSystemEvidence
+        Events = Invoke-SnapshotProbe 'SystemEvents' { Get-RecentSystemEvidence } @{}
     }
 }
 
 function Write-Receipt([bool]$Complete) {
+    $baseline = Get-BaselineSnapshot
     $receipt = [ordered]@{
         FormatVersion = 1
         StartedAtUtc = $StartedAt.ToUniversalTime().ToString('o')
@@ -377,7 +501,30 @@ function Write-Receipt([bool]$Complete) {
         PayloadHashes = $script:PayloadHashes
         AppleInput = $script:AppleInputResult
         SSH = $script:SshResult
-        Baseline = Get-BaselineSnapshot
+        Baseline = $baseline
+        SnapshotErrors = $script:SnapshotErrors
+    }
+    $json = $receipt | ConvertTo-Json -Depth 8
+    [IO.File]::WriteAllText(
+        (Join-Path $PayloadRoot 'first-boot-result.json'),
+        $json + "`n",
+        (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-MinimalReceipt([bool]$Complete, [string]$ReceiptFailure) {
+    $receipt = [ordered]@{
+        FormatVersion = 1
+        StartedAtUtc = $StartedAt.ToUniversalTime().ToString('o')
+        CompletedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+        Complete = $Complete
+        Blockers = $script:Blockers
+        Errors = $script:Errors
+        PayloadHashes = $script:PayloadHashes
+        AppleInput = $script:AppleInputResult
+        SSH = $script:SshResult
+        Baseline = $null
+        SnapshotErrors = $script:SnapshotErrors
+        ReceiptFailure = $ReceiptFailure
     }
     $json = $receipt | ConvertTo-Json -Depth 8
     [IO.File]::WriteAllText(
@@ -408,7 +555,9 @@ function Invoke-Provisioning {
         Add-ErrorRecord 'PayloadValidation' $_.Exception.Message
     } finally {
         try { Write-Receipt $complete } catch {
-            Add-ErrorRecord 'Receipt' $_.Exception.Message
+            $receiptFailure = $_.Exception.Message
+            Add-ErrorRecord 'Receipt' $receiptFailure
+            try { Write-MinimalReceipt $false $receiptFailure } catch {}
             $exitCode = 1
         }
     }
