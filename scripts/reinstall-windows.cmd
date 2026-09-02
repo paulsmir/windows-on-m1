@@ -5,6 +5,13 @@ rem Guarded Windows redeployment for WinPE on Apple Silicon.
 rem The partition table is never modified. Volumes are identified by content
 rem and exact labels because WinPE drive letters can change between boots.
 
+rem Resolve the payload beside this batch file so manual USB-root launches do
+rem not depend on the current working directory or a fixed WinPE drive letter.
+set "PAYLOAD_ROOT="
+for %%I in ("%~dp0.") do set "PAYLOAD_ROOT=%%~fI"
+set "PAYLOAD_DRIVE="
+for %%I in ("!PAYLOAD_ROOT!") do set "PAYLOAD_DRIVE=%%~dI"
+
 set "SOURCE_DRIVE="
 set "WINDOWS_DRIVE="
 set "WINESP_DRIVE="
@@ -126,6 +133,12 @@ if not "!WINDOWS_COUNT!"=="1" (
     echo ERROR: expected exactly one volume with the exact label Windows.
     echo Found: !WINDOWS_COUNT!
     exit /b 11
+)
+if /i not "!PAYLOAD_DRIVE!"=="!SOURCE_DRIVE!" (
+    echo ERROR: payload root must be on the installer source volume.
+    echo Payload drive: !PAYLOAD_DRIVE!
+    echo Source drive: !SOURCE_DRIVE!
+    exit /b 36
 )
 if /I "!SOURCE_DRIVE!"=="!WINDOWS_DRIVE!" (
     echo ERROR: installer source and Windows target resolve to the same volume.
@@ -255,7 +268,6 @@ if not "!TARGET_DISK_MODEL_COUNT!"=="1" (
 set "WIM_FILE=!SOURCE_DRIVE!\sources\install.wim"
 set "LOG_FILE=!SOURCE_DRIVE!\windows-reinstall.log"
 set "DISM_LOG=!SOURCE_DRIVE!\windows-reinstall-dism.log"
-set "PAYLOAD_ROOT=X:\J313-Reinstall"
 set "PAYLOAD_MANIFEST=!PAYLOAD_ROOT!\payload.sha256"
 set "PAYLOAD_TARGET=!WINDOWS_DRIVE!\J313-Reinstall"
 set "USB_LOG_DIR=!SOURCE_DRIVE!\J313-Reinstall-Logs"

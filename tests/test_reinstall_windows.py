@@ -5,6 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "reinstall-windows.cmd"
+PAYLOAD_MANIFEST = ROOT / "scripts" / "reinstall" / "payload.sha256"
 FIXTURES = ROOT / "tests" / "fixtures"
 
 TRUSTED_PAYLOAD_HASHES = {
@@ -81,6 +82,64 @@ class ReinstallWindowsContractTests(unittest.TestCase):
             self.lower,
             r'(?im)^set "(?:source|windows|winesp)_drive=[a-z]:"',
         )
+
+    def test_resolves_payload_from_normalized_batch_directory(self):
+        """The manual WinPE launch must work from any USB drive letter."""
+        self.assertIn(
+            'for %%i in ("%~dp0.") do set "payload_root=%%~fi"',
+            self.lower,
+        )
+        self.assertIn(
+            'for %%i in ("!payload_root!") do set "payload_drive=%%~di"',
+            self.lower,
+        )
+        self.assertNotIn('set "payload_root=x:\\j313-reinstall"', self.lower)
+
+    def test_rejects_payload_on_different_volume_before_evidence_or_confirmation(self):
+        """A copied launcher must not consume payloads from another volume."""
+        gate = self.lower.index('if /i not "!payload_drive!"=="!source_drive!"')
+        evidence = self.lower.index("phase: preserve pre-reinstall evidence")
+        confirmation = self.lower.index('set /p "confirm=')
+        self.assertLess(gate, evidence)
+        self.assertLess(gate, confirmation)
+        self.assertIn("payload root must be on the installer source volume", self.lower)
+
+    def test_manifest_has_exactly_the_six_reviewed_payload_records(self):
+        expected = {
+            "configure-first-boot.ps1": TRUSTED_PAYLOAD_HASHES["configure-first-boot.ps1"],
+            "air.pub": TRUSTED_PAYLOAD_HASHES["air.pub"],
+            "AppleInput\\AppleInput.sys": TRUSTED_PAYLOAD_HASHES["AppleInput\\AppleInput.sys"],
+            "AppleInput\\AppleInput.inf": TRUSTED_PAYLOAD_HASHES["AppleInput\\AppleInput.inf"],
+            "AppleInput\\appleinput.cat": TRUSTED_PAYLOAD_HASHES["AppleInput\\appleinput.cat"],
+            "AppleInput\\AppleInputTest.cer": TRUSTED_PAYLOAD_HASHES["AppleInput\\AppleInputTest.cer"],
+        }
+        self.assertTrue(PAYLOAD_MANIFEST.exists(), "payload manifest is missing")
+        records = {}
+        lines = PAYLOAD_MANIFEST.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 6)
+        for line in lines:
+            match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
+            self.assertIsNotNone(match, f"not a conventional SHA-256 record: {line!r}")
+            digest, path = match.groups()
+            self.assertNotIn(path, records, f"duplicate manifest path: {path}")
+            records[path] = digest.lower()
+        self.assertEqual(records, expected)
+        self.assertNotIn("payload.sha256", records)
+        self.assertNotIn("private", PAYLOAD_MANIFEST.read_text(encoding="ascii").lower())
+
+    def test_manual_flow_does_not_mutate_wim_or_autostart_winpe(self):
+        """Task 5 consumes the existing USB root and never edits boot media."""
+        for forbidden in (
+            "boot.wim",
+            "install.wim /export",
+            "dism /mount-image",
+            "winpeshl.ini",
+            "wimlib-imagex",
+            "startnet.cmd",
+            "autostart",
+        ):
+            self.assertNotIn(forbidden, self.lower)
+        self.assertIn(r"sources\install.wim", self.lower)
 
     def test_verifies_required_boot_artifacts(self):
         self.assertIn(r"\windows\system32\winload.efi", self.lower)
