@@ -255,6 +255,10 @@ if not "!TARGET_DISK_MODEL_COUNT!"=="1" (
 set "WIM_FILE=!SOURCE_DRIVE!\sources\install.wim"
 set "LOG_FILE=!SOURCE_DRIVE!\windows-reinstall.log"
 set "DISM_LOG=!SOURCE_DRIVE!\windows-reinstall-dism.log"
+set "PAYLOAD_ROOT=X:\J313-Reinstall"
+set "PAYLOAD_MANIFEST=!PAYLOAD_ROOT!\payload.sha256"
+set "PAYLOAD_TARGET=!WINDOWS_DRIVE!\J313-Reinstall"
+set "USB_LOG_DIR=!SOURCE_DRIVE!\J313-Reinstall-Logs"
 
 echo.
 echo Installer source : !SOURCE_DRIVE!  ^(!WIM_FILE!^)
@@ -442,9 +446,132 @@ if errorlevel 1 (
 call :log "Exit code: 0"
 
 echo.
+echo PHASE: configure offline Windows locale
+call :log "PHASE: configure offline Windows locale"
+dism /Image:"!WINDOWS_DRIVE!\" /Set-InputLocale:040C:0000040C /Set-SysLocale:en-GB /Set-UserLocale:en-GB /Set-TimeZone:"Romance Standard Time"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=configure offline Windows locale"
+    goto :failed
+)
+call :log "Exit code: 0"
+
+echo.
+echo PHASE: validate first-boot payload
+call :log "PHASE: validate first-boot payload"
+call :verify_payload_manifest
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=validate first-boot payload"
+    goto :failed
+)
+call :log "Exit code: 0"
+
+echo.
+echo PHASE: stage offline Windows configuration
+call :log "PHASE: stage offline Windows configuration"
+if not exist "!PAYLOAD_ROOT!\unattend-arm64.xml" (
+    set "FAIL_CODE=41"
+    set "FAIL_PHASE=locate unattended answer file"
+    goto :failed
+)
+if not exist "!PAYLOAD_ROOT!\SetupComplete.cmd" (
+    set "FAIL_CODE=42"
+    set "FAIL_PHASE=locate SetupComplete bridge"
+    goto :failed
+)
+mkdir "!WINDOWS_DRIVE!\Windows\Panther" >nul 2>&1
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=create Panther directory"
+    goto :failed
+)
+mkdir "!WINDOWS_DRIVE!\Windows\Setup\Scripts" >nul 2>&1
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=create Setup Scripts directory"
+    goto :failed
+)
+mkdir "!PAYLOAD_TARGET!" >nul 2>&1
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=create first-boot payload directory"
+    goto :failed
+)
+mkdir "!PAYLOAD_TARGET!\AppleInput" >nul 2>&1
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=create AppleInput payload directory"
+    goto :failed
+)
+copy /y "!PAYLOAD_ROOT!\unattend-arm64.xml" "!WINDOWS_DRIVE!\Windows\Panther\unattend.xml" >nul
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=copy unattended answer file"
+    goto :failed
+)
+copy /y "!PAYLOAD_ROOT!\SetupComplete.cmd" "!WINDOWS_DRIVE!\Windows\Setup\Scripts\SetupComplete.cmd" >nul
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=copy SetupComplete bridge"
+    goto :failed
+)
+copy /y "!PAYLOAD_ROOT!\configure-first-boot.ps1" "!PAYLOAD_TARGET!\configure-first-boot.ps1" >nul
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=copy first-boot PowerShell"
+    goto :failed
+)
+copy /y "!PAYLOAD_ROOT!\air.pub" "!PAYLOAD_TARGET!\air.pub" >nul
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=copy SSH public key"
+    goto :failed
+)
+copy /y "!PAYLOAD_MANIFEST!" "!PAYLOAD_TARGET!\payload.sha256" >nul
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=copy payload manifest"
+    goto :failed
+)
+for %%F in (AppleInput.sys AppleInput.inf appleinput.cat AppleInputTest.cer) do (
+    copy /y "!PAYLOAD_ROOT!\AppleInput\%%F" "!PAYLOAD_TARGET!\AppleInput\%%F" >nul
+    if errorlevel 1 (
+        set "FAIL_CODE=!ERRORLEVEL!"
+        set "FAIL_PHASE=copy AppleInput payload %%F"
+        goto :failed
+    )
+)
+call :verify_matching_sha256 "!PAYLOAD_ROOT!\unattend-arm64.xml" "!WINDOWS_DRIVE!\Windows\Panther\unattend.xml"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=verify copied unattended answer file"
+    goto :failed
+)
+call :verify_matching_sha256 "!PAYLOAD_ROOT!\SetupComplete.cmd" "!WINDOWS_DRIVE!\Windows\Setup\Scripts\SetupComplete.cmd"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=verify copied SetupComplete bridge"
+    goto :failed
+)
+call :verify_matching_sha256 "!PAYLOAD_MANIFEST!" "!PAYLOAD_TARGET!\payload.sha256"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=verify copied payload manifest"
+    goto :failed
+)
+call :verify_installed_payload
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=verify staged first-boot payload"
+    goto :failed
+)
+call :log "Exit code: 0"
+
+echo.
 echo PHASE: create Microsoft UEFI boot files
 call :log "PHASE: create Microsoft UEFI boot files"
-bcdboot "!WINDOWS_DRIVE!\Windows" /s !WINESP_DRIVE! /f UEFI /v
+bcdboot "!WINDOWS_DRIVE!\Windows" /l en-GB /s !WINESP_DRIVE! /f UEFI /v
 if errorlevel 1 (
     set "FAIL_CODE=!ERRORLEVEL!"
     set "FAIL_PHASE=create Microsoft UEFI boot files"
@@ -470,12 +597,23 @@ if errorlevel 1 (
 )
 call :log "Exit code: 0"
 
+echo.
+echo PHASE: enable test signing on new boot store
+call :log "PHASE: enable test signing on new boot store"
+bcdedit /store "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" /set {default} testsigning on
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=enable test signing on new boot store"
+    goto :failed
+)
+call :log "Exit code: 0"
+
 goto :verify_artifacts
 
 :verify_artifacts
 echo.
-echo PHASE: verify installed boot artifacts
-call :log "PHASE: verify installed boot artifacts"
+echo PHASE: verify installed offline and boot artifacts
+call :log "PHASE: verify installed offline and boot artifacts"
 if not exist "!WINDOWS_DRIVE!\Windows\System32\winload.efi" (
     set "FAIL_CODE=31"
     set "FAIL_PHASE=verify winload.efi"
@@ -489,6 +627,69 @@ if not exist "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" (
 if not exist "!WINESP_DRIVE!\EFI\BOOT\BOOTAA64.EFI" (
     set "FAIL_CODE=33"
     set "FAIL_PHASE=verify BOOTAA64.EFI"
+    goto :failed
+)
+if not exist "!WINDOWS_DRIVE!\Windows\Panther\unattend.xml" (
+    set "FAIL_CODE=36"
+    set "FAIL_PHASE=verify unattended answer file"
+    goto :failed
+)
+if not exist "!WINDOWS_DRIVE!\Windows\Setup\Scripts\SetupComplete.cmd" (
+    set "FAIL_CODE=37"
+    set "FAIL_PHASE=verify SetupComplete bridge"
+    goto :failed
+)
+if not exist "!PAYLOAD_TARGET!\payload.sha256" (
+    set "FAIL_CODE=38"
+    set "FAIL_PHASE=verify payload manifest"
+    goto :failed
+)
+call :verify_installed_payload
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=verify installed first-boot payload"
+    goto :failed
+)
+if not exist "!USB_LOG_DIR!\" mkdir "!USB_LOG_DIR!"
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=create USB artifact log directory"
+    goto :failed
+)
+set "FINAL_HASHES=!USB_LOG_DIR!\final-artifacts-sha256.txt"
+set "FINAL_DISKPART=%TEMP%\reinstall-windows-final-inventory.txt"
+>"!FINAL_DISKPART!" echo select disk !TARGET_DISK!
+>>"!FINAL_DISKPART!" echo detail disk
+>>"!FINAL_DISKPART!" echo list volume
+diskpart /s "!FINAL_DISKPART!" >"!USB_LOG_DIR!\final-diskpart-inventory.txt" 2>&1
+if errorlevel 1 (
+    set "FAIL_CODE=!ERRORLEVEL!"
+    set "FAIL_PHASE=write final DiskPart inventory"
+    goto :failed
+)
+>"!FINAL_HASHES!" echo Final installed artifact SHA-256
+set "FINAL_HASH_FAILURE=0"
+for %%F in (
+    "!WINDOWS_DRIVE!\Windows\Panther\unattend.xml"
+    "!WINDOWS_DRIVE!\Windows\Setup\Scripts\SetupComplete.cmd"
+    "!PAYLOAD_TARGET!\configure-first-boot.ps1"
+    "!PAYLOAD_TARGET!\payload.sha256"
+    "!PAYLOAD_TARGET!\air.pub"
+    "!PAYLOAD_TARGET!\AppleInput\AppleInput.sys"
+    "!PAYLOAD_TARGET!\AppleInput\AppleInput.inf"
+    "!PAYLOAD_TARGET!\AppleInput\appleinput.cat"
+    "!PAYLOAD_TARGET!\AppleInput\AppleInputTest.cer"
+    "!WINDOWS_DRIVE!\Windows\System32\winload.efi"
+    "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD"
+    "!WINESP_DRIVE!\EFI\BOOT\BOOTAA64.EFI"
+) do (
+    certutil -hashfile "%%~fF" SHA256 >>"!FINAL_HASHES!"
+    if errorlevel 1 set "FINAL_HASH_FAILURE=1"
+)
+del /q "!FINAL_DISKPART!" >nul 2>&1
+if "!FINAL_HASH_FAILURE!"=="1" (
+    set "FAIL_CODE=39"
+    set "FAIL_PHASE=write final artifact hashes"
     goto :failed
 )
 call :log "Exit code: 0"
@@ -534,6 +735,97 @@ if errorlevel 8 (
 )
 >>"!EVIDENCE_ROOT!\manifest.txt" echo %~3=COPIED
 exit /b 0
+
+:verify_payload_manifest
+set "PAYLOAD_HASH_CONFIGURE="
+set "PAYLOAD_HASH_AIR="
+set "PAYLOAD_HASH_APPLEINPUT_SYS="
+set "PAYLOAD_HASH_APPLEINPUT_INF="
+set "PAYLOAD_HASH_APPLEINPUT_CAT="
+set "PAYLOAD_HASH_APPLEINPUT_CER="
+set /a PAYLOAD_MANIFEST_COUNT=0
+if not exist "!PAYLOAD_MANIFEST!" exit /b 1
+for /f "usebackq eol=| tokens=1,2,*" %%A in ("!PAYLOAD_MANIFEST!") do (
+    set /a PAYLOAD_MANIFEST_COUNT+=1
+    set "PAYLOAD_MANIFEST_HASH=%%A"
+    set "PAYLOAD_MANIFEST_PATH=%%B"
+    set "PAYLOAD_MANIFEST_EXTRA=%%C"
+    if defined PAYLOAD_MANIFEST_EXTRA exit /b 1
+    if "!PAYLOAD_MANIFEST_PATH:~0,1!"=="*" set "PAYLOAD_MANIFEST_PATH=!PAYLOAD_MANIFEST_PATH:~1!"
+    call :validate_sha256_value "!PAYLOAD_MANIFEST_HASH!"
+    if errorlevel 1 exit /b 1
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="configure-first-boot.ps1" set "PAYLOAD_HASH_CONFIGURE=!PAYLOAD_MANIFEST_HASH!"
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="air.pub" set "PAYLOAD_HASH_AIR=!PAYLOAD_MANIFEST_HASH!"
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInput.sys" set "PAYLOAD_HASH_APPLEINPUT_SYS=!PAYLOAD_MANIFEST_HASH!"
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInput.inf" set "PAYLOAD_HASH_APPLEINPUT_INF=!PAYLOAD_MANIFEST_HASH!"
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\appleinput.cat" set "PAYLOAD_HASH_APPLEINPUT_CAT=!PAYLOAD_MANIFEST_HASH!"
+    if /i "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInputTest.cer" set "PAYLOAD_HASH_APPLEINPUT_CER=!PAYLOAD_MANIFEST_HASH!"
+    if /i not "!PAYLOAD_MANIFEST_PATH!"=="configure-first-boot.ps1" if /i not "!PAYLOAD_MANIFEST_PATH!"=="air.pub" if /i not "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInput.sys" if /i not "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInput.inf" if /i not "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\appleinput.cat" if /i not "!PAYLOAD_MANIFEST_PATH!"=="AppleInput\AppleInputTest.cer" exit /b 1
+)
+if not "!PAYLOAD_MANIFEST_COUNT!"=="6" exit /b 1
+if not defined PAYLOAD_HASH_CONFIGURE exit /b 1
+if not defined PAYLOAD_HASH_AIR exit /b 1
+if not defined PAYLOAD_HASH_APPLEINPUT_SYS exit /b 1
+if not defined PAYLOAD_HASH_APPLEINPUT_INF exit /b 1
+if not defined PAYLOAD_HASH_APPLEINPUT_CAT exit /b 1
+if not defined PAYLOAD_HASH_APPLEINPUT_CER exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\configure-first-boot.ps1" "!PAYLOAD_HASH_CONFIGURE!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\air.pub" "!PAYLOAD_HASH_AIR!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\AppleInput\AppleInput.sys" "!PAYLOAD_HASH_APPLEINPUT_SYS!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\AppleInput\AppleInput.inf" "!PAYLOAD_HASH_APPLEINPUT_INF!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\AppleInput\appleinput.cat" "!PAYLOAD_HASH_APPLEINPUT_CAT!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_ROOT!\AppleInput\AppleInputTest.cer" "!PAYLOAD_HASH_APPLEINPUT_CER!"
+exit /b !ERRORLEVEL!
+
+:verify_installed_payload
+call :verify_sha256 "!PAYLOAD_TARGET!\configure-first-boot.ps1" "!PAYLOAD_HASH_CONFIGURE!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_TARGET!\air.pub" "!PAYLOAD_HASH_AIR!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_TARGET!\AppleInput\AppleInput.sys" "!PAYLOAD_HASH_APPLEINPUT_SYS!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_TARGET!\AppleInput\AppleInput.inf" "!PAYLOAD_HASH_APPLEINPUT_INF!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_TARGET!\AppleInput\appleinput.cat" "!PAYLOAD_HASH_APPLEINPUT_CAT!"
+if errorlevel 1 exit /b 1
+call :verify_sha256 "!PAYLOAD_TARGET!\AppleInput\AppleInputTest.cer" "!PAYLOAD_HASH_APPLEINPUT_CER!"
+exit /b !ERRORLEVEL!
+
+:validate_sha256_value
+set "PAYLOAD_HASH_VALUE=%~1"
+if "!PAYLOAD_HASH_VALUE:~63,1!"=="" exit /b 1
+if not "!PAYLOAD_HASH_VALUE:~64,1!"=="" exit /b 1
+set "PAYLOAD_HASH_INVALID="
+for /f "delims=0123456789abcdefABCDEF" %%A in ("!PAYLOAD_HASH_VALUE!") do set "PAYLOAD_HASH_INVALID=%%A"
+if defined PAYLOAD_HASH_INVALID exit /b 1
+exit /b 0
+
+:verify_sha256
+call :get_sha256 "%~1"
+if errorlevel 1 exit /b 1
+if /i not "!PAYLOAD_HASH_VALUE!"=="%~2" exit /b 1
+exit /b 0
+
+:verify_matching_sha256
+call :get_sha256 "%~1"
+if errorlevel 1 exit /b 1
+set "PAYLOAD_SOURCE_HASH=!PAYLOAD_HASH_VALUE!"
+call :get_sha256 "%~2"
+if errorlevel 1 exit /b 1
+if /i not "!PAYLOAD_HASH_VALUE!"=="!PAYLOAD_SOURCE_HASH!" exit /b 1
+exit /b 0
+
+:get_sha256
+if not exist "%~1" exit /b 1
+set "PAYLOAD_HASH_VALUE="
+for /f "skip=1 tokens=1" %%A in ('certutil -hashfile "%~1" SHA256') do if not defined PAYLOAD_HASH_VALUE set "PAYLOAD_HASH_VALUE=%%A"
+call :validate_sha256_value "!PAYLOAD_HASH_VALUE!"
+exit /b !ERRORLEVEL!
 
 :log
 >>"!LOG_FILE!" echo %~1

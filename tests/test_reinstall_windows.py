@@ -85,6 +85,42 @@ class ReinstallWindowsContractTests(unittest.TestCase):
         self.assertIn(r"bootmgfw.efi", self.lower)
         self.assertIn(r"bootaa64.efi", self.lower)
 
+    def test_offline_configuration_follows_image_application_in_required_order(self):
+        """Catches staging or boot configuration before a Windows tree exists."""
+        apply_image = self.lower.index("dism /apply-image")
+        locale = self.lower.index("/set-inputlocale:040c:0000040c")
+        panther = self.lower.index(r"\windows\panther\unattend.xml")
+        setupcomplete = self.lower.index(r"\windows\setup\scripts\setupcomplete.cmd")
+        bcdboot = self.lower.index("bcdboot")
+        testsigning = self.lower.index("testsigning on")
+        self.assertEqual(
+            [apply_image, locale, panther, setupcomplete, bcdboot, testsigning],
+            sorted([apply_image, locale, panther, setupcomplete, bcdboot, testsigning]),
+        )
+
+    def test_validates_exact_payload_manifest_before_copying_and_after_staging(self):
+        """Catches an unverified first-boot payload crossing the WinPE boundary."""
+        required = (
+            "configure-first-boot.ps1",
+            "air.pub",
+            "appleinput\\appleinput.sys",
+            "appleinput\\appleinput.inf",
+            "appleinput\\appleinput.cat",
+            "appleinput\\appleinputtest.cer",
+        )
+        for relative in required:
+            self.assertIn(relative, self.lower)
+        self.assertIn('set /a payload_manifest_count=0', self.lower)
+        self.assertIn('if not "!payload_manifest_count!"=="6"', self.lower)
+        validate = self.lower.index('call :verify_payload_manifest')
+        copy = self.lower.index('copy /y "!payload_root!\\configure-first-boot.ps1"')
+        verify = self.lower.index('call :verify_installed_payload')
+        self.assertEqual([validate, copy, verify], sorted([validate, copy, verify]))
+
+    def test_keeps_appleagx_out_of_the_reinstall_payload_and_boot_path(self):
+        """Catches a GPU driver package or service entering the recovery reinstall."""
+        self.assertNotIn("appleagx", self.lower)
+
     def test_destructive_operations_follow_confirmation_in_order(self):
         confirmation = self.lower.index('if not "!confirm!"=="erase windows"')
         format_windows = self.lower.index("format fs=ntfs")
@@ -194,8 +230,9 @@ class ReinstallWindowsContractTests(unittest.TestCase):
         nvme = (FIXTURES / "diskpart-detail-disk-nvme.txt").read_text(encoding="ascii")
         self.assertEqual(re.findall(r"(?im)^type\s+:\s+nvme$", nvme), ["Type   : NVMe"])
         self.assertEqual(nvme.splitlines()[0], "m1n1 Apple ANS NVMe bridge")
-        self.assertEqual(self.lower.count("select disk"), 1)
+        self.assertEqual(self.lower.count("select disk"), 2)
         self.assertIn('echo select disk !target_disk!', self.lower)
+        self.assertIn('>"!final_diskpart!" echo select disk !target_disk!', self.lower)
         self.assertIn('echo detail disk', self.lower)
         self.assertIn('if not "!target_disk_nvme_count!"=="1"', self.lower)
         self.assertIn('if not "!target_disk_model_count!"=="1"', self.lower)
