@@ -1,6 +1,11 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
+if not "%~1"=="" if /i not "%~1"=="--resume-config" (
+    echo ERROR: unsupported mode. No operation performed.
+    exit /b 2
+)
+
 rem Guarded Windows redeployment for WinPE on Apple Silicon.
 rem The partition table is never modified. Volumes are identified by content
 rem and exact labels because WinPE drive letters can change between boots.
@@ -272,6 +277,8 @@ set "PAYLOAD_MANIFEST=!PAYLOAD_ROOT!\payload.sha256"
 set "PAYLOAD_TARGET=!WINDOWS_DRIVE!\J313-Reinstall"
 set "USB_LOG_DIR=!SOURCE_DRIVE!\J313-Reinstall-Logs"
 
+if /i "%~1"=="--resume-config" goto :resume_config
+
 echo.
 echo Installer source : !SOURCE_DRIVE!  ^(!WIM_FILE!^)
 echo Windows target   : !WINDOWS_DRIVE!  ^(exact label Windows^)
@@ -499,9 +506,12 @@ if errorlevel 1 (
 call :log "Exit code: 0"
 
 echo.
+:configure_offline
 echo PHASE: configure offline Windows locale
 call :log "PHASE: configure offline Windows locale"
-dism /Image:"!WINDOWS_DRIVE!\" /Set-InputLocale:040C:0000040C /Set-SysLocale:en-GB /Set-UserLocale:en-GB /Set-TimeZone:"Romance Standard Time"
+rem A validated drive root has no spaces. Quoting C:\ escapes the closing
+rem quote in Windows argv parsing and splits the later time-zone argument.
+dism /Image:!WINDOWS_DRIVE!\ /Set-InputLocale:040C:0000040C /Set-SysLocale:en-GB /Set-UserLocale:en-GB /Set-TimeZone:"Romance Standard Time" /ScratchDir:X:\Scratch /LogPath:"!DISM_LOG!"
 if errorlevel 1 (
     set "FAIL_CODE=!ERRORLEVEL!"
     set "FAIL_PHASE=configure offline Windows locale"
@@ -772,6 +782,48 @@ echo Remove the installer USB before booting Windows.
 echo ============================================================
 del /q "!OS_DISKPART!" "!ESP_DISKPART!" >nul 2>&1
 exit /b 0
+
+:resume_config
+rem EXP343: resume only the hash-pinned successful image application.
+rem Disk identity checks above still run. This branch never reaches format/apply.
+echo RESUME CONFIGURATION ONLY - NO FORMAT OR IMAGE APPLICATION
+call :verify_sha256 "!PAYLOAD_ROOT!\hashfile-arm64.exe" "217253074b6a1e6987f29d57a911b82737cb6247500b3f483c1f4b96893f3ed3"
+if errorlevel 1 exit /b 61
+call :verify_sha256 "!PAYLOAD_ROOT!\resume-apply.log" "e3fa6bd83d2aaf0623125234e0ff5f4ad0d8474bd038c4efbe674571230a321a"
+if errorlevel 1 (
+    echo ERROR: successful apply receipt is absent or different. No resume.
+    exit /b 62
+)
+set "RESUME_WINDOWS_MATCH=0"
+set "RESUME_ESP_MATCH=0"
+for /f "usebackq delims=" %%L in ("!PAYLOAD_ROOT!\resume-apply.log") do (
+    if "%%L"=="Windows target: !WINDOWS_DRIVE!" set "RESUME_WINDOWS_MATCH=1"
+    if "%%L"=="WINESP target: !WINESP_DRIVE!" set "RESUME_ESP_MATCH=1"
+)
+if not "!RESUME_WINDOWS_MATCH!!RESUME_ESP_MATCH!"=="11" (
+    echo ERROR: current target letters differ from the accepted apply receipt.
+    exit /b 63
+)
+call :verify_sha256 "!WINDOWS_DRIVE!\Windows\System32\winload.efi" "cce44a3beddbfb9a0b980522ab6b442d99507b1880e020ad637306921dbb5c7e"
+if errorlevel 1 (
+    echo ERROR: applied Windows loader does not match the exact ARM64 image.
+    exit /b 64
+)
+call :verify_payload_manifest
+if errorlevel 1 exit /b 65
+call :verify_offline_configuration_sources
+if errorlevel 1 exit /b 66
+set "IMAGE_INDEX=3"
+set "LOG_FILE=!SOURCE_DRIVE!\windows-resume.log"
+set "DISM_LOG=!SOURCE_DRIVE!\windows-resume-dism.log"
+set "OS_DISKPART=%TEMP%\reinstall-windows-os.txt"
+set "ESP_DISKPART=%TEMP%\reinstall-windows-esp.txt"
+if not exist "X:\Scratch\" mkdir "X:\Scratch"
+if not exist "X:\Scratch\" exit /b 67
+call :log "RESUME: EXP343 successful apply receipt and exact image verified"
+call :log "Windows target: !WINDOWS_DRIVE!"
+call :log "WINESP target: !WINESP_DRIVE!"
+goto :configure_offline
 
 :failed
 if not defined FAIL_CODE set "FAIL_CODE=1"

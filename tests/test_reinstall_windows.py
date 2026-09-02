@@ -1,4 +1,5 @@
 from pathlib import Path
+import ctypes
 import hashlib
 import os
 import re
@@ -452,6 +453,30 @@ class ReinstallWindowsContractTests(unittest.TestCase):
                                  set(map(str, files)))
             finally:
                 subprocess.run(["attrib", "-h", "-s", str(files[1])], check=True)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows argv parser")
+    def test_dism_root_does_not_consume_timezone_quotes(self):
+        line = next(line for line in self.text.splitlines()
+                    if line.lower().startswith("dism /image:"))
+        line = line.replace("!WINDOWS_DRIVE!", "C:")
+        line = line.replace("!DISM_LOG!", r"D:\resume.log")
+        shell = ctypes.WinDLL("shell32", use_last_error=True)
+        parse = shell.CommandLineToArgvW
+        parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        count = ctypes.c_int()
+        argv = parse(line, ctypes.byref(count))
+        self.assertTrue(argv)
+        try:
+            args = [argv[i] for i in range(count.value)]
+            self.assertIn("/Image:C:\\", args)
+            self.assertIn("/Set-TimeZone:Romance Standard Time", args)
+            self.assertNotIn("Standard", args)
+        finally:
+            free = ctypes.WinDLL("kernel32").LocalFree
+            free.argtypes = [ctypes.c_void_p]
+            free.restype = ctypes.c_void_p
+            free(ctypes.cast(argv, ctypes.c_void_p))
 
 
 if __name__ == "__main__":
