@@ -193,17 +193,14 @@ class ReinstallWindowsContractTests(unittest.TestCase):
     def test_requires_exactly_one_internal_nvme_target_disk(self):
         nvme = (FIXTURES / "diskpart-detail-disk-nvme.txt").read_text(encoding="ascii")
         self.assertEqual(re.findall(r"(?im)^type\s+:\s+nvme$", nvme), ["Type   : NVMe"])
-        self.assertEqual(
-            re.findall(
-                r"(?im)^model\s+:\s+m1n1 apple ans nvme bridge$", nvme
-            ),
-            ["Model  : m1n1 Apple ANS NVMe bridge"],
-        )
+        self.assertEqual(nvme.splitlines()[0], "m1n1 Apple ANS NVMe bridge")
         self.assertEqual(self.lower.count("select disk"), 1)
         self.assertIn('echo select disk !target_disk!', self.lower)
         self.assertIn('echo detail disk', self.lower)
         self.assertIn('if not "!target_disk_nvme_count!"=="1"', self.lower)
         self.assertIn('if not "!target_disk_model_count!"=="1"', self.lower)
+        self.assertIn('for /f "usebackq delims=" %%a in', self.lower)
+        self.assertIn('if /i "%%a"=="m1n1 apple ans nvme bridge"', self.lower)
         self.assertIn('"m1n1 apple ans nvme bridge"', self.lower)
         inventory = self.lower[
             self.lower.index('echo select disk !target_disk!') : self.lower.index(
@@ -221,12 +218,8 @@ class ReinstallWindowsContractTests(unittest.TestCase):
         self.assertEqual(
             re.findall(r"(?im)^type\s+:\s+nvme$", generic), ["Type   : NVMe"]
         )
-        self.assertEqual(
-            re.findall(
-                r"(?im)^model\s+:\s+m1n1 apple ans nvme bridge$", generic
-            ),
-            [],
-        )
+        self.assertEqual(generic.splitlines()[0], "Generic NVMe SSD")
+        self.assertNotEqual(generic.splitlines()[0].lower(), "m1n1 apple ans nvme bridge")
         self.assertIn('set /a target_disk_model_count=0', self.lower)
 
     def test_writes_hashes_outside_the_evidence_tree_before_publishing(self):

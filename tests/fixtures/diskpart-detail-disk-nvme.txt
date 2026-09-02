@@ -1,5 +1,4 @@
-DISKPART> detail disk
-
+m1n1 Apple ANS NVMe bridge
+Disk ID: {1E15883E-C163-4A46-95B2-486E1DE72485}
 Type   : NVMe
-Model  : m1n1 Apple ANS NVMe bridge
 Status : Online

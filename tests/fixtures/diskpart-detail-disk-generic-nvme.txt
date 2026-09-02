@@ -1,5 +1,4 @@
-DISKPART> detail disk
-
+Generic NVMe SSD
+Disk ID: {DEADBEEF-DEAD-BEEF-DEAD-BEEFDEADBEEF}
 Type   : NVMe
-Model  : Generic NVMe SSD
 Status : Online

@@ -20,6 +20,7 @@ set "DETAIL_WINDOWS_DISKPART=%TEMP%\reinstall-windows-detail-windows.txt"
 set "DETAIL_WINESP_DISKPART=%TEMP%\reinstall-windows-detail-winesp.txt"
 set "DETAIL_SOURCE_DISKPART=%TEMP%\reinstall-windows-detail-source.txt"
 set "DETAIL_TARGET_DISKPART=%TEMP%\reinstall-windows-detail-target-disk.txt"
+set "DETAIL_TARGET_OUTPUT=%TEMP%\reinstall-windows-detail-target-disk-output.txt"
 set /a SOURCE_COUNT=0
 set /a WINDOWS_COUNT=0
 set /a WINESP_COUNT=0
@@ -229,11 +230,19 @@ if "!SOURCE_TARGET_DISK!"=="!TARGET_DISK!" (
 >>"!DETAIL_TARGET_DISKPART!" echo detail disk
 set /a TARGET_DISK_NVME_COUNT=0
 set /a TARGET_DISK_MODEL_COUNT=0
-for /f "tokens=1,2,*" %%A in ('diskpart /s "!DETAIL_TARGET_DISKPART!" 2^>nul') do (
-    if /i "%%A"=="Type" if "%%B"==":" if /i "%%C"=="NVMe" set /a TARGET_DISK_NVME_COUNT+=1
-    if /i "%%A"=="Model" if "%%B"==":" if /i "%%C"=="m1n1 Apple ANS NVMe bridge" set /a TARGET_DISK_MODEL_COUNT+=1
+diskpart /s "!DETAIL_TARGET_DISKPART!" >"!DETAIL_TARGET_OUTPUT!" 2>&1
+if errorlevel 1 (
+    del /q "!DETAIL_TARGET_DISKPART!" "!DETAIL_TARGET_OUTPUT!" >nul 2>&1
+    echo ERROR: DiskPart could not inspect the target disk.
+    exit /b 34
 )
-del /q "!DETAIL_TARGET_DISKPART!" >nul 2>&1
+for /f "usebackq tokens=1,2,*" %%A in ("!DETAIL_TARGET_OUTPUT!") do (
+    if /i "%%A"=="Type" if "%%B"==":" if /i "%%C"=="NVMe" set /a TARGET_DISK_NVME_COUNT+=1
+)
+for /f "usebackq delims=" %%A in ("!DETAIL_TARGET_OUTPUT!") do (
+    if /i "%%A"=="m1n1 Apple ANS NVMe bridge" set /a TARGET_DISK_MODEL_COUNT+=1
+)
+del /q "!DETAIL_TARGET_DISKPART!" "!DETAIL_TARGET_OUTPUT!" >nul 2>&1
 if not "!TARGET_DISK_NVME_COUNT!"=="1" (
     echo ERROR: target disk is not exactly one internal NVMe disk.
     exit /b 34
