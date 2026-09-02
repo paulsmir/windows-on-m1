@@ -51,7 +51,7 @@ class PublicDocumentationTests(unittest.TestCase):
                 offenders.append(str(path.relative_to(ROOT)))
         self.assertEqual([], offenders)
 
-    def test_install_guide_captures_validated_manual_deployment(self):
+    def test_install_guide_captures_manual_deployment(self):
         text = (ROOT / "documentation/INSTALL.md").read_text(encoding="utf-8")
         required = (
             "Windows 11 ARM64",
@@ -73,8 +73,12 @@ class PublicDocumentationTests(unittest.TestCase):
         self.assertNotIn("clean\n", text.lower())
 
     def test_install_guide_documents_guarded_manual_reinstall_launch(self):
-        """Catches regression to USB-root launch, altered WIMs, or an incomplete gate."""
+        """Catches a non-actionable USB search or unsupported validation claim."""
         text = (ROOT / "documentation/INSTALL.md").read_text(encoding="utf-8")
+        manual_start = text.index("## Guarded redeployment of an existing Windows layout")
+        manual_end = text.index("## Recovery", manual_start)
+        manual = text[manual_start:manual_end]
+        validation = text[text.index("## Validation status"):]
         required = (
             "J313-Reinstall",
             r"J313-Reinstall\reinstall-windows.cmd",
@@ -99,9 +103,36 @@ class PublicDocumentationTests(unittest.TestCase):
             r"windows-reinstall-dism.log",
             r"J313-Reinstall-Logs",
             "rerunning the same exact",
+            "software-reviewed and pending operator validation",
         )
         for token in required:
             self.assertIn(token, text)
+        self.assertIn("Do not treat this\nmanual reinstall path as hardware-validated", validation)
+        self.assertNotRegex(
+            validation,
+            r"(?i)manual WinPE.*?(?:was|is)\s+(?:hardware-)?validated",
+        )
+
+        discovery = (
+            "setlocal EnableDelayedExpansion",
+            'set "USB_MATCH="',
+            "set /a USB_MATCH_COUNT=0",
+            "for %L in (C D E F G H I J K L M N O P Q R S T U V W X Y Z)",
+            r"if exist %L:\sources\install.wim if exist %L:\J313-Reinstall\reinstall-windows.cmd",
+            "set /a USB_MATCH_COUNT+=1",
+            'set "USB_MATCH=%L:"',
+            "if !USB_MATCH_COUNT! equ 1",
+            "Installer USB: !USB_MATCH!",
+            "Substitute the printed `Installer USB` letter",
+        )
+        for token in discovery:
+            self.assertIn(token, manual)
+        positions = tuple(manual.index(token) for token in discovery)
+        self.assertEqual(positions, tuple(sorted(positions)))
+        self.assertLess(
+            manual.index("Substitute the printed `Installer USB` letter"),
+            manual.index("After verifying both paths are on `D:`"),
+        )
 
     def test_asahi_installer_owns_the_initial_disk_resize(self):
         text = (ROOT / "documentation/INSTALL.md").read_text(encoding="utf-8")

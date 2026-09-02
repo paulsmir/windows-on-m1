@@ -444,8 +444,28 @@ The batch file comes from `scripts\reinstall-windows.cmd`; every other listed fi
 `scripts\reinstall\`. Boot normal Windows Setup/WinPE as described above, open Command Prompt
 with `Shift+F10`, and locate the USB volume that contains both
 `sources\install.wim` and `J313-Reinstall\reinstall-windows.cmd`. Do not infer its letter from
-an earlier boot. For example, after verifying both paths are on `D:`, run the batch from that
-exact directory:
+an earlier boot. Run this read-only interactive `cmd.exe` scan; use a single `%L` because it is
+entered at the WinPE prompt rather than saved in a batch file:
+
+```cmd
+setlocal EnableDelayedExpansion
+set "USB_MATCH="
+set /a USB_MATCH_COUNT=0
+for %L in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %L:\sources\install.wim if exist %L:\J313-Reinstall\reinstall-windows.cmd (
+  set /a USB_MATCH_COUNT+=1
+  set "USB_MATCH=%L:"
+)
+if !USB_MATCH_COUNT! equ 1 (
+  echo Installer USB: !USB_MATCH!
+) else (
+  echo ERROR: expected exactly one matching installer USB; found !USB_MATCH_COUNT!
+)
+```
+
+If the scan does not print exactly one `Installer USB` line, stop and resolve the media
+identity; do not launch the payload. Substitute the printed `Installer USB` letter for `D:` in
+the following example. After verifying both paths are on `D:`, run the batch from that exact
+directory:
 
 ```cmd
 D:
@@ -503,6 +523,8 @@ or use the assisted KD reboot procedure rather than repeatedly removing power. R
 
 ## Validation status
 
-The manual WinPE, DISM, BCDBoot, fallback-loader, and local-account procedure above was
-validated on the development J313. Standalone Windows has cold-booted on that machine, but
-each newly generated release profile still requires its own manifest check and cold-boot gate.
+The guarded manual WinPE, DISM, BCDBoot, fallback-loader, and local-account procedure is
+software-reviewed and pending operator validation on the target. This documentation change did
+not run WinPE, alter installation media, or perform a hardware redeployment. Do not treat this
+manual reinstall path as hardware-validated until its separate operator result and receipts are
+recorded.
