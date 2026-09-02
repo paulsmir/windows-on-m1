@@ -1,6 +1,9 @@
 from pathlib import Path
 import hashlib
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -415,6 +418,40 @@ class ReinstallWindowsContractTests(unittest.TestCase):
     def test_writes_hashes_outside_the_evidence_tree_before_publishing(self):
         self.assertIn('set "evidence_hashes=%temp%', self.lower)
         self.assertIn('move /y "!evidence_hashes!" "!evidence_root!\\sha256.txt"', self.lower)
+
+    @unittest.skipUnless(os.name == "nt", "requires real Windows CMD expansion")
+    def test_hash_inventory_reaches_nested_hidden_files_with_delayed_expansion(self):
+        # Execute only the production inventory block, never discovery/format.
+        # The hash transport is stubbed; enumeration and publication are real CMD.
+        block = self.text.split('set "EVIDENCE_HASHES=', 1)[1]
+        block = 'set "EVIDENCE_HASHES=' + block.split('\necho.\necho WARNING:', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "evidence with spaces"
+            hives = root / "Hives"
+            hives.mkdir(parents=True)
+            files = [root / "manifest.txt", hives / "SYSTEM.LOG1"]
+            for item in files:
+                item.write_bytes(b"")
+            subprocess.run(["attrib", "+h", "+s", str(files[1])], check=True)
+            try:
+                harness = Path(tmp) / "inventory.cmd"
+                harness.write_text(
+                    '@echo off\nsetlocal EnableDelayedExpansion\n'
+                    f'set "TEMP={tmp}"\nset "EVIDENCE_ROOT={root}"\n'
+                    + block + '\nexit /b 0\n:evidence_failed\nexit /b 33\n'
+                    ':get_sha256\nset "PAYLOAD_HASH_VALUE=' + 'a' * 64
+                    + '"\nexit /b 0\n', encoding="ascii"
+                )
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(harness)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                receipt = (root / "SHA256.txt").read_text()
+                self.assertEqual(set(line[66:] for line in receipt.splitlines()),
+                                 set(map(str, files)))
+            finally:
+                subprocess.run(["attrib", "-h", "-s", str(files[1])], check=True)
 
 
 if __name__ == "__main__":

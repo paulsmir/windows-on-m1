@@ -404,19 +404,33 @@ for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
 )
 if not exist "!EVIDENCE_ROOT!\WINESP\BCD" goto :evidence_failed
 set "EVIDENCE_HASHES=%TEMP%\reinstall-windows-evidence-sha256.txt"
+set "EVIDENCE_FILE_LIST=%TEMP%\reinstall-windows-evidence-files.txt"
+set "EVIDENCE_STEP=enumerate evidence files"
+echo PHASE: hash preserved evidence
 del /q "!EVIDENCE_HASHES!" >nul 2>&1
+rem FOR /R does not expand a delayed variable in its root argument.
+rem DIR also includes hidden/system log files with /A:-D.
+dir /a:-d /s /b "!EVIDENCE_ROOT!" >"!EVIDENCE_FILE_LIST!"
+if errorlevel 1 goto :evidence_failed
 set "EVIDENCE_HASH_FAILURE=0"
-for /r "!EVIDENCE_ROOT!" %%F in (*) do (
+set /a EVIDENCE_HASH_COUNT=0
+for /f "usebackq delims=" %%F in ("!EVIDENCE_FILE_LIST!") do (
+    set "EVIDENCE_STEP=hash %%F"
     call :get_sha256 "%%F"
     if errorlevel 1 (
         set "EVIDENCE_HASH_FAILURE=1"
     ) else (
+        set /a EVIDENCE_HASH_COUNT+=1
         >>"!EVIDENCE_HASHES!" echo !PAYLOAD_HASH_VALUE!  %%F
     )
 )
 if "!EVIDENCE_HASH_FAILURE!"=="1" goto :evidence_failed
+if "!EVIDENCE_HASH_COUNT!"=="0" goto :evidence_failed
+set "EVIDENCE_STEP=publish SHA256.txt"
 move /y "!EVIDENCE_HASHES!" "!EVIDENCE_ROOT!\SHA256.txt" >nul
 if errorlevel 1 goto :evidence_failed
+del /q "!EVIDENCE_FILE_LIST!" >nul 2>&1
+echo Evidence preservation and hashes: PASS
 
 echo.
 echo WARNING: all files on !WINDOWS_DRIVE! ^(Windows^) and !WINESP_DRIVE! ^(WINESP^) will be erased.
@@ -776,6 +790,7 @@ exit /b !FAIL_CODE!
 :evidence_failed
 echo ERROR: required pre-reinstall evidence could not be preserved.
 echo Evidence directory: !EVIDENCE_ROOT!
+if defined EVIDENCE_STEP echo Step: !EVIDENCE_STEP!
 if defined EVIDENCE_COPY_SOURCE echo Last file: !EVIDENCE_COPY_SOURCE!
 if exist "!EVIDENCE_ROOT!\copy.log" echo Copy details: !EVIDENCE_ROOT!\copy.log
 exit /b 33
@@ -784,6 +799,7 @@ exit /b 33
 rem Preserve empty/hidden/system transaction logs without changing the source.
 rem Robocopy return values below 8 are non-fatal; byte comparison is mandatory.
 set "EVIDENCE_COPY_SOURCE=%~1\%~3"
+set "EVIDENCE_STEP=copy and verify %~3"
 echo Preserving %~3...
 for %%F in ("%~1\%~3") do >>"!EVIDENCE_ROOT!\manifest.txt" echo SOURCE=%%~fF size=%%~zF attributes=%%~aF
 robocopy "%~1" "%~2" "%~3" /COPY:DAT /R:1 /W:1 /NP >>"!EVIDENCE_ROOT!\copy.log" 2>&1
@@ -795,6 +811,7 @@ call :verify_sha256 "%~2\%~3" "!EVIDENCE_SOURCE_HASH!"
 exit /b !ERRORLEVEL!
 
 :copy_optional_directory
+set "EVIDENCE_STEP=preserve %~3"
 if not exist "%~1\NUL" (
     >>"!EVIDENCE_ROOT!\manifest.txt" echo %~3=ABSENT
     exit /b 0
