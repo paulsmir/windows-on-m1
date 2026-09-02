@@ -8,10 +8,15 @@ rem and exact labels because WinPE drive letters can change between boots.
 set "SOURCE_DRIVE="
 set "WINDOWS_DRIVE="
 set "WINESP_DRIVE="
+set "SOURCE_VOLUME="
+set "WINDOWS_VOLUME="
 set "WINESP_VOLUME="
 set "WINESP_MOUNT_LETTER="
 set "LIST_VOLUMES_DISKPART=%TEMP%\reinstall-windows-list-volumes.txt"
 set "MOUNT_WINESP_DISKPART=%TEMP%\reinstall-windows-mount-winesp.txt"
+set "DETAIL_WINDOWS_DISKPART=%TEMP%\reinstall-windows-detail-windows.txt"
+set "DETAIL_WINESP_DISKPART=%TEMP%\reinstall-windows-detail-winesp.txt"
+set "DETAIL_SOURCE_DISKPART=%TEMP%\reinstall-windows-detail-source.txt"
 set /a SOURCE_COUNT=0
 set /a WINDOWS_COUNT=0
 set /a WINESP_COUNT=0
@@ -44,6 +49,8 @@ rem WINESP label across all volumes so a stale or duplicate ESP cannot be used.
 >"!LIST_VOLUMES_DISKPART!" echo list volume
 for /f "tokens=1-5" %%A in ('diskpart /s "!LIST_VOLUMES_DISKPART!" 2^>nul') do (
     if /i "%%A"=="Volume" (
+        if /i "%%C"=="!SOURCE_DRIVE:~0,1!" set "SOURCE_VOLUME=%%B"
+        if /i "%%C"=="!WINDOWS_DRIVE:~0,1!" set "WINDOWS_VOLUME=%%B"
         if /i "%%C"=="WINESP" (
             set /a WINESP_COUNT+=1
             set "WINESP_VOLUME=%%B"
@@ -124,6 +131,85 @@ if /I "!WINDOWS_DRIVE!"=="!WINESP_DRIVE!" (
     exit /b 15
 )
 
+rem Prove the installer and both target volumes have the required relationship
+rem before preserving evidence or showing the destructive confirmation. DiskPart
+rem output is intentionally parsed only as the English WinPE "Disk ###" rows.
+if not defined SOURCE_VOLUME (
+    echo ERROR: DiskPart could not resolve the installer source volume.
+    exit /b 25
+)
+if not defined WINDOWS_VOLUME (
+    echo ERROR: DiskPart could not resolve the Windows target volume.
+    exit /b 26
+)
+
+>"!DETAIL_WINDOWS_DISKPART!" echo select volume !WINDOWS_VOLUME!
+>>"!DETAIL_WINDOWS_DISKPART!" echo detail volume
+>"!DETAIL_WINESP_DISKPART!" echo select volume !WINESP_VOLUME!
+>>"!DETAIL_WINESP_DISKPART!" echo detail volume
+>"!DETAIL_SOURCE_DISKPART!" echo select volume !SOURCE_VOLUME!
+>>"!DETAIL_SOURCE_DISKPART!" echo detail volume
+
+set /a WINDOWS_TARGET_DISK_COUNT=0
+set /a WINESP_TARGET_DISK_COUNT=0
+set /a SOURCE_TARGET_DISK_COUNT=0
+set "WINDOWS_TARGET_DISK="
+set "WINESP_TARGET_DISK="
+set "SOURCE_TARGET_DISK="
+for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_WINDOWS_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="Disk" (
+        set "DISK_REMAINDER="
+        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        if not defined DISK_REMAINDER (
+            set /a WINDOWS_TARGET_DISK_COUNT+=1
+            set "WINDOWS_TARGET_DISK=%%B"
+        )
+    )
+)
+for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_WINESP_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="Disk" (
+        set "DISK_REMAINDER="
+        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        if not defined DISK_REMAINDER (
+            set /a WINESP_TARGET_DISK_COUNT+=1
+            set "WINESP_TARGET_DISK=%%B"
+        )
+    )
+)
+for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_SOURCE_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="Disk" (
+        set "DISK_REMAINDER="
+        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        if not defined DISK_REMAINDER (
+            set /a SOURCE_TARGET_DISK_COUNT+=1
+            set "SOURCE_TARGET_DISK=%%B"
+        )
+    )
+)
+del /q "!DETAIL_WINDOWS_DISKPART!" "!DETAIL_WINESP_DISKPART!" "!DETAIL_SOURCE_DISKPART!" >nul 2>&1
+
+if not "!WINDOWS_TARGET_DISK_COUNT!"=="1" (
+    echo ERROR: expected exactly one Disk ### row for the Windows target volume.
+    exit /b 27
+)
+if not "!WINESP_TARGET_DISK_COUNT!"=="1" (
+    echo ERROR: expected exactly one Disk ### row for the WINESP target volume.
+    exit /b 28
+)
+if not "!SOURCE_TARGET_DISK_COUNT!"=="1" (
+    echo ERROR: expected exactly one Disk ### row for the installer source volume.
+    exit /b 29
+)
+set "TARGET_DISK=!WINDOWS_TARGET_DISK!"
+if not "!WINDOWS_TARGET_DISK!"=="!WINESP_TARGET_DISK!" (
+    echo ERROR: Windows and WINESP targets are not on the same disk.
+    exit /b 30
+)
+if "!SOURCE_TARGET_DISK!"=="!TARGET_DISK!" (
+    echo ERROR: installer source volume is on the target disk.
+    exit /b 31
+)
+
 set "WIM_FILE=!SOURCE_DRIVE!\sources\install.wim"
 set "LOG_FILE=!SOURCE_DRIVE!\windows-reinstall.log"
 set "DISM_LOG=!SOURCE_DRIVE!\windows-reinstall-dism.log"
@@ -175,6 +261,73 @@ if errorlevel 1 (
     echo ERROR: image index !IMAGE_INDEX! is not valid for this WIM.
     exit /b 23
 )
+
+set "EVIDENCE_STAMP=%DATE:/=-%-%TIME::=-%"
+set "EVIDENCE_STAMP=!EVIDENCE_STAMP: =0!"
+set "EVIDENCE_ROOT=!SOURCE_DRIVE!\J313-Reinstall-Evidence\!EVIDENCE_STAMP!"
+if not exist "!EVIDENCE_ROOT!\" mkdir "!EVIDENCE_ROOT!"
+if errorlevel 1 (
+    echo ERROR: could not create the pre-reinstall evidence directory.
+    exit /b 32
+)
+
+echo.
+echo PHASE: preserve pre-reinstall evidence
+>"!EVIDENCE_ROOT!\manifest.txt" echo Pre-reinstall evidence manifest
+>>"!EVIDENCE_ROOT!\manifest.txt" echo Source=!SOURCE_DRIVE!
+>>"!EVIDENCE_ROOT!\manifest.txt" echo Windows=!WINDOWS_DRIVE!
+>>"!EVIDENCE_ROOT!\manifest.txt" echo WINESP=!WINESP_DRIVE!
+>>"!EVIDENCE_ROOT!\manifest.txt" echo TargetDisk=!TARGET_DISK!
+mkdir "!EVIDENCE_ROOT!\Hives" >nul 2>&1
+for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
+    if not exist "!WINDOWS_DRIVE!\Windows\System32\Config\%%H" goto :evidence_failed
+    copy /b "!WINDOWS_DRIVE!\Windows\System32\Config\%%H" "!EVIDENCE_ROOT!\Hives\%%H" >nul
+    if errorlevel 1 goto :evidence_failed
+    >>"!EVIDENCE_ROOT!\manifest.txt" echo %%H=COPIED
+)
+for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
+    for %%L in (LOG1 LOG2) do (
+        if exist "!WINDOWS_DRIVE!\Windows\System32\Config\%%H.%%L" (
+            copy /b "!WINDOWS_DRIVE!\Windows\System32\Config\%%H.%%L" "!EVIDENCE_ROOT!\Hives\%%H.%%L" >nul
+            if errorlevel 1 goto :evidence_failed
+            >>"!EVIDENCE_ROOT!\manifest.txt" echo %%H.%%L=COPIED
+        ) else (
+            >>"!EVIDENCE_ROOT!\manifest.txt" echo %%H.%%L=ABSENT
+        )
+    )
+)
+mkdir "!EVIDENCE_ROOT!\WINESP" >nul 2>&1
+if not exist "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" goto :evidence_failed
+copy /b "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" "!EVIDENCE_ROOT!\WINESP\BCD" >nul
+if errorlevel 1 goto :evidence_failed
+>>"!EVIDENCE_ROOT!\manifest.txt" echo BCD=COPIED
+
+if exist "!WINDOWS_DRIVE!\Windows\MEMORY.DMP" (
+    for %%F in ("!WINDOWS_DRIVE!\Windows\MEMORY.DMP") do >>"!EVIDENCE_ROOT!\manifest.txt" echo MEMORY.DMP=METADATA size=%%~zF modified=%%~tF
+) else (
+    >>"!EVIDENCE_ROOT!\manifest.txt" echo MEMORY.DMP=ABSENT
+)
+call :copy_optional_directory "!WINDOWS_DRIVE!\Windows\Minidump" "!EVIDENCE_ROOT!\Minidump" "Minidump"
+if errorlevel 1 goto :evidence_failed
+set "EXP305_FOUND=0"
+for /d %%D in ("!WINDOWS_DRIVE!\EXP305*") do (
+    if exist "%%~fD\NUL" (
+        set "EXP305_FOUND=1"
+        call :copy_optional_directory "%%~fD" "!EVIDENCE_ROOT!\%%~nxD" "%%~nxD"
+        if errorlevel 1 goto :evidence_failed
+    )
+)
+if "!EXP305_FOUND!"=="0" >>"!EVIDENCE_ROOT!\manifest.txt" echo EXP305*=ABSENT
+call :copy_optional_directory "!WINDOWS_DRIVE!\EXP316-pre-vss-restore" "!EVIDENCE_ROOT!\EXP316-pre-vss-restore" "EXP316-pre-vss-restore"
+if errorlevel 1 goto :evidence_failed
+
+if not exist "!EVIDENCE_ROOT!\manifest.txt" goto :evidence_failed
+for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
+    if not exist "!EVIDENCE_ROOT!\Hives\%%H" goto :evidence_failed
+)
+if not exist "!EVIDENCE_ROOT!\WINESP\BCD" goto :evidence_failed
+for /r "!EVIDENCE_ROOT!" %%F in (*) do certutil -hashfile "%%F" SHA256 >>"!EVIDENCE_ROOT!\SHA256.txt"
+if errorlevel 1 goto :evidence_failed
 
 echo.
 echo WARNING: all files on !WINDOWS_DRIVE! ^(Windows^) and !WINESP_DRIVE! ^(WINESP^) will be erased.
@@ -317,6 +470,24 @@ echo Main log: !LOG_FILE!
 echo DISM log: !DISM_LOG!
 del /q "!OS_DISKPART!" "!ESP_DISKPART!" >nul 2>&1
 exit /b !FAIL_CODE!
+
+:evidence_failed
+echo ERROR: required pre-reinstall evidence could not be preserved.
+echo Evidence directory: !EVIDENCE_ROOT!
+exit /b 33
+
+:copy_optional_directory
+if not exist "%~1\NUL" (
+    >>"!EVIDENCE_ROOT!\manifest.txt" echo %~3=ABSENT
+    exit /b 0
+)
+robocopy "%~1" "%~2" /E /COPY:DAT /DCOPY:T /R:1 /W:1 >nul
+if errorlevel 8 (
+    >>"!EVIDENCE_ROOT!\manifest.txt" echo %~3=COPY_FAILED
+    exit /b 1
+)
+>>"!EVIDENCE_ROOT!\manifest.txt" echo %~3=COPIED
+exit /b 0
 
 :log
 >>"!LOG_FILE!" echo %~1

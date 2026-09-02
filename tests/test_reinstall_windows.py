@@ -118,6 +118,37 @@ class ReinstallWindowsContractTests(unittest.TestCase):
     def test_does_not_depend_on_findstr_in_minimal_winpe(self):
         self.assertNotIn("findstr", self.lower)
 
+    def test_proves_both_targets_share_one_non_source_disk(self):
+        for token in (
+            "detail volume",
+            "target_disk",
+            "windows_target_disk",
+            "winesp_target_disk",
+            "source_target_disk",
+        ):
+            self.assertIn(token, self.lower)
+        self.assertIn(
+            'if not "!windows_target_disk!"=="!winesp_target_disk!"',
+            self.lower,
+        )
+        self.assertIn(
+            'if "!source_target_disk!"=="!target_disk!"',
+            self.lower,
+        )
+
+    def test_preserves_forensic_set_before_confirmation_and_format(self):
+        preserve = self.lower.index("phase: preserve pre-reinstall evidence")
+        confirmation = self.lower.index('set /p "confirm=')
+        first_format = self.lower.index("format fs=ntfs")
+        self.assertLess(preserve, confirmation)
+        self.assertLess(confirmation, first_format)
+        for item in ("system", "software", "default", "sam", "security", "bcd"):
+            self.assertIn(item, self.lower)
+
+    def test_never_constructs_disk_destructive_commands(self):
+        for forbidden in ("clean", "delete partition", "create partition", "convert gpt"):
+            self.assertNotRegex(self.lower, rf"(?im)^\s*{forbidden}\b")
+
 
 if __name__ == "__main__":
     unittest.main()
