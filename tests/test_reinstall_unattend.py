@@ -60,6 +60,28 @@ class UnattendTests(unittest.TestCase):
         )
         self.assertNotIn('processorArchitecture="amd64"', ANSWER.read_text(encoding="utf-8"))
 
+    def test_only_approved_components_are_present_in_each_pass(self):
+        approved = {
+            "Microsoft-Windows-International-Core",
+            "Microsoft-Windows-Shell-Setup",
+        }
+        settings_nodes = [node for node in self.root if local_name(node) == "settings"]
+        self.assertEqual(len(settings_nodes), 2)
+        for pass_name in ("specialize", "oobeSystem"):
+            names = [node.attrib.get("name") for node in self.components(pass_name)]
+            self.assertEqual(set(names), approved)
+            self.assertEqual(len(names), len(approved))
+        all_components = [
+            node for node in self.root.iter() if local_name(node) == "component"
+        ]
+        all_names = [node.attrib.get("name") for node in all_components]
+        self.assertEqual(set(all_names), approved)
+        self.assertEqual(len(all_names), 4)
+        self.assertNotIn(
+            "Microsoft-Windows-Deployment",
+            all_names,
+        )
+
     def test_exact_locale_contract_is_present_in_both_passes(self):
         for pass_name in ("specialize", "oobeSystem"):
             component = self.component(pass_name, "Microsoft-Windows-International-Core")
@@ -105,14 +127,24 @@ class UnattendTests(unittest.TestCase):
         self.assertEqual(len(oobes), 1)
         oobe = oobes[0]
         for name in (
-            "HideEULAPage",
-            "HideLocalAccountScreen",
             "HideOEMRegistrationScreen",
             "HideOnlineAccountScreens",
             "HideWirelessSetupInOOBE",
         ):
             self.assertEqual(child_text(oobe, name).lower(), "true")
         self.assertEqual(child_text(oobe, "ProtectYourPC"), "3")
+
+    def test_contains_no_unsupported_oobe_or_synchronous_bypass(self):
+        present = {local_name(node) for node in self.root.iter()}
+        self.assertTrue(
+            {
+                "HideEULAPage",
+                "HideLocalAccountScreen",
+                "RunSynchronous",
+                "RunSynchronousCommand",
+            }.isdisjoint(present)
+        )
+        self.assertNotIn("oobe\\bypassnro", ANSWER.read_text(encoding="utf-8").lower())
 
     def test_first_logon_clears_autologon_count_exactly(self):
         component = self.component("oobeSystem", "Microsoft-Windows-Shell-Setup")
