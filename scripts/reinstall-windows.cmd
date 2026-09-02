@@ -358,14 +358,14 @@ echo PHASE: preserve pre-reinstall evidence
 mkdir "!EVIDENCE_ROOT!\Hives" >nul 2>&1
 for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
     if not exist "!WINDOWS_DRIVE!\Windows\System32\Config\%%H" goto :evidence_failed
-    copy /b "!WINDOWS_DRIVE!\Windows\System32\Config\%%H" "!EVIDENCE_ROOT!\Hives\%%H" >nul
+    call :copy_evidence_file "!WINDOWS_DRIVE!\Windows\System32\Config" "!EVIDENCE_ROOT!\Hives" "%%H"
     if errorlevel 1 goto :evidence_failed
     >>"!EVIDENCE_ROOT!\manifest.txt" echo %%H=COPIED
 )
 for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
     for %%L in (LOG1 LOG2) do (
         if exist "!WINDOWS_DRIVE!\Windows\System32\Config\%%H.%%L" (
-            copy /b "!WINDOWS_DRIVE!\Windows\System32\Config\%%H.%%L" "!EVIDENCE_ROOT!\Hives\%%H.%%L" >nul
+            call :copy_evidence_file "!WINDOWS_DRIVE!\Windows\System32\Config" "!EVIDENCE_ROOT!\Hives" "%%H.%%L"
             if errorlevel 1 goto :evidence_failed
             >>"!EVIDENCE_ROOT!\manifest.txt" echo %%H.%%L=COPIED
         ) else (
@@ -375,7 +375,7 @@ for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
 )
 mkdir "!EVIDENCE_ROOT!\WINESP" >nul 2>&1
 if not exist "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" goto :evidence_failed
-copy /b "!WINESP_DRIVE!\EFI\Microsoft\Boot\BCD" "!EVIDENCE_ROOT!\WINESP\BCD" >nul
+call :copy_evidence_file "!WINESP_DRIVE!\EFI\Microsoft\Boot" "!EVIDENCE_ROOT!\WINESP" "BCD"
 if errorlevel 1 goto :evidence_failed
 >>"!EVIDENCE_ROOT!\manifest.txt" echo BCD=COPIED
 
@@ -776,7 +776,23 @@ exit /b !FAIL_CODE!
 :evidence_failed
 echo ERROR: required pre-reinstall evidence could not be preserved.
 echo Evidence directory: !EVIDENCE_ROOT!
+if defined EVIDENCE_COPY_SOURCE echo Last file: !EVIDENCE_COPY_SOURCE!
+if exist "!EVIDENCE_ROOT!\copy.log" echo Copy details: !EVIDENCE_ROOT!\copy.log
 exit /b 33
+
+:copy_evidence_file
+rem Preserve empty/hidden/system transaction logs without changing the source.
+rem Robocopy return values below 8 are non-fatal; byte comparison is mandatory.
+set "EVIDENCE_COPY_SOURCE=%~1\%~3"
+echo Preserving %~3...
+for %%F in ("%~1\%~3") do >>"!EVIDENCE_ROOT!\manifest.txt" echo SOURCE=%%~fF size=%%~zF attributes=%%~aF
+robocopy "%~1" "%~2" "%~3" /COPY:DAT /R:1 /W:1 /NP >>"!EVIDENCE_ROOT!\copy.log" 2>&1
+if errorlevel 8 exit /b 1
+call :get_sha256 "%~1\%~3"
+if errorlevel 1 exit /b 1
+set "EVIDENCE_SOURCE_HASH=!PAYLOAD_HASH_VALUE!"
+call :verify_sha256 "%~2\%~3" "!EVIDENCE_SOURCE_HASH!"
+exit /b !ERRORLEVEL!
 
 :copy_optional_directory
 if not exist "%~1\NUL" (
