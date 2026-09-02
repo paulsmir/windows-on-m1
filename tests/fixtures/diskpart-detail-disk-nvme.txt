@@ -1,4 +1,5 @@
 DISKPART> detail disk
 
 Type   : NVMe
+Model  : m1n1 Apple ANS NVMe bridge
 Status : Online

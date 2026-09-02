@@ -228,13 +228,19 @@ if "!SOURCE_TARGET_DISK!"=="!TARGET_DISK!" (
 >"!DETAIL_TARGET_DISKPART!" echo select disk !TARGET_DISK!
 >>"!DETAIL_TARGET_DISKPART!" echo detail disk
 set /a TARGET_DISK_NVME_COUNT=0
-for /f "tokens=1,2,3" %%A in ('diskpart /s "!DETAIL_TARGET_DISKPART!" 2^>nul') do (
+set /a TARGET_DISK_MODEL_COUNT=0
+for /f "tokens=1,2,*" %%A in ('diskpart /s "!DETAIL_TARGET_DISKPART!" 2^>nul') do (
     if /i "%%A"=="Type" if "%%B"==":" if /i "%%C"=="NVMe" set /a TARGET_DISK_NVME_COUNT+=1
+    if /i "%%A"=="Model" if "%%B"==":" if /i "%%C"=="m1n1 Apple ANS NVMe bridge" set /a TARGET_DISK_MODEL_COUNT+=1
 )
 del /q "!DETAIL_TARGET_DISKPART!" >nul 2>&1
 if not "!TARGET_DISK_NVME_COUNT!"=="1" (
     echo ERROR: target disk is not exactly one internal NVMe disk.
     exit /b 34
+)
+if not "!TARGET_DISK_MODEL_COUNT!"=="1" (
+    echo ERROR: target disk is not the m1n1 Apple ANS NVMe bridge.
+    exit /b 35
 )
 
 set "WIM_FILE=!SOURCE_DRIVE!\sources\install.wim"

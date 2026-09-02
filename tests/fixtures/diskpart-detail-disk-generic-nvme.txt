@@ -1,0 +1,5 @@
+DISKPART> detail disk
+
+Type   : NVMe
+Model  : Generic NVMe SSD
+Status : Online
