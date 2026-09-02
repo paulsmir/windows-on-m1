@@ -1,0 +1,6 @@
+DISKPART> detail volume
+
+  Disk ###  Status         Size     Free     Dyn  Gpt
+  --------  -------------  -------  -------  ---  ---
+* Disk 0    Online          476 GB      0 B        *
+* Disk 1    Online           15 GB      0 B

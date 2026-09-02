@@ -11,12 +11,15 @@ set "WINESP_DRIVE="
 set "SOURCE_VOLUME="
 set "WINDOWS_VOLUME="
 set "WINESP_VOLUME="
+set "WINDOWS_FILESYSTEM="
+set "WINESP_FILESYSTEM="
 set "WINESP_MOUNT_LETTER="
 set "LIST_VOLUMES_DISKPART=%TEMP%\reinstall-windows-list-volumes.txt"
 set "MOUNT_WINESP_DISKPART=%TEMP%\reinstall-windows-mount-winesp.txt"
 set "DETAIL_WINDOWS_DISKPART=%TEMP%\reinstall-windows-detail-windows.txt"
 set "DETAIL_WINESP_DISKPART=%TEMP%\reinstall-windows-detail-winesp.txt"
 set "DETAIL_SOURCE_DISKPART=%TEMP%\reinstall-windows-detail-source.txt"
+set "DETAIL_TARGET_DISKPART=%TEMP%\reinstall-windows-detail-target-disk.txt"
 set /a SOURCE_COUNT=0
 set /a WINDOWS_COUNT=0
 set /a WINESP_COUNT=0
@@ -50,14 +53,19 @@ rem WINESP label across all volumes so a stale or duplicate ESP cannot be used.
 for /f "tokens=1-5" %%A in ('diskpart /s "!LIST_VOLUMES_DISKPART!" 2^>nul') do (
     if /i "%%A"=="Volume" (
         if /i "%%C"=="!SOURCE_DRIVE:~0,1!" set "SOURCE_VOLUME=%%B"
-        if /i "%%C"=="!WINDOWS_DRIVE:~0,1!" set "WINDOWS_VOLUME=%%B"
+        if /i "%%C"=="!WINDOWS_DRIVE:~0,1!" (
+            set "WINDOWS_VOLUME=%%B"
+            set "WINDOWS_FILESYSTEM=%%E"
+        )
         if /i "%%C"=="WINESP" (
             set /a WINESP_COUNT+=1
             set "WINESP_VOLUME=%%B"
+            set "WINESP_FILESYSTEM=%%D"
         )
         if /i "%%D"=="WINESP" (
             set /a WINESP_COUNT+=1
             set "WINESP_VOLUME=%%B"
+            set "WINESP_FILESYSTEM=%%E"
         )
     )
 )
@@ -130,10 +138,18 @@ if /I "!WINDOWS_DRIVE!"=="!WINESP_DRIVE!" (
     echo ERROR: Windows and WINESP resolve to the same volume.
     exit /b 15
 )
+if /i not "!WINDOWS_FILESYSTEM!"=="NTFS" (
+    echo ERROR: Windows target must currently use NTFS.
+    exit /b 19
+)
+if /i not "!WINESP_FILESYSTEM!"=="FAT32" (
+    echo ERROR: WINESP target must currently use FAT32.
+    exit /b 20
+)
 
 rem Prove the installer and both target volumes have the required relationship
 rem before preserving evidence or showing the destructive confirmation. DiskPart
-rem output is intentionally parsed only as the English WinPE "Disk ###" rows.
+rem output is intentionally parsed only as the English WinPE selected-disk rows.
 if not defined SOURCE_VOLUME (
     echo ERROR: DiskPart could not resolve the installer source volume.
     exit /b 25
@@ -156,33 +172,33 @@ set /a SOURCE_TARGET_DISK_COUNT=0
 set "WINDOWS_TARGET_DISK="
 set "WINESP_TARGET_DISK="
 set "SOURCE_TARGET_DISK="
-for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_WINDOWS_DISKPART!" 2^>nul') do (
-    if /i "%%A"=="Disk" (
+for /f "tokens=1,2,3" %%A in ('diskpart /s "!DETAIL_WINDOWS_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="*" if /i "%%B"=="Disk" (
         set "DISK_REMAINDER="
-        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        for /f "delims=0123456789" %%D in ("%%C") do set "DISK_REMAINDER=%%D"
         if not defined DISK_REMAINDER (
             set /a WINDOWS_TARGET_DISK_COUNT+=1
-            set "WINDOWS_TARGET_DISK=%%B"
+            set "WINDOWS_TARGET_DISK=%%C"
         )
     )
 )
-for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_WINESP_DISKPART!" 2^>nul') do (
-    if /i "%%A"=="Disk" (
+for /f "tokens=1,2,3" %%A in ('diskpart /s "!DETAIL_WINESP_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="*" if /i "%%B"=="Disk" (
         set "DISK_REMAINDER="
-        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        for /f "delims=0123456789" %%D in ("%%C") do set "DISK_REMAINDER=%%D"
         if not defined DISK_REMAINDER (
             set /a WINESP_TARGET_DISK_COUNT+=1
-            set "WINESP_TARGET_DISK=%%B"
+            set "WINESP_TARGET_DISK=%%C"
         )
     )
 )
-for /f "tokens=1,2" %%A in ('diskpart /s "!DETAIL_SOURCE_DISKPART!" 2^>nul') do (
-    if /i "%%A"=="Disk" (
+for /f "tokens=1,2,3" %%A in ('diskpart /s "!DETAIL_SOURCE_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="*" if /i "%%B"=="Disk" (
         set "DISK_REMAINDER="
-        for /f "delims=0123456789" %%D in ("%%B") do set "DISK_REMAINDER=%%D"
+        for /f "delims=0123456789" %%D in ("%%C") do set "DISK_REMAINDER=%%D"
         if not defined DISK_REMAINDER (
             set /a SOURCE_TARGET_DISK_COUNT+=1
-            set "SOURCE_TARGET_DISK=%%B"
+            set "SOURCE_TARGET_DISK=%%C"
         )
     )
 )
@@ -208,6 +224,17 @@ if not "!WINDOWS_TARGET_DISK!"=="!WINESP_TARGET_DISK!" (
 if "!SOURCE_TARGET_DISK!"=="!TARGET_DISK!" (
     echo ERROR: installer source volume is on the target disk.
     exit /b 31
+)
+>"!DETAIL_TARGET_DISKPART!" echo select disk !TARGET_DISK!
+>>"!DETAIL_TARGET_DISKPART!" echo detail disk
+set /a TARGET_DISK_NVME_COUNT=0
+for /f "tokens=1,2,3" %%A in ('diskpart /s "!DETAIL_TARGET_DISKPART!" 2^>nul') do (
+    if /i "%%A"=="Type" if "%%B"==":" if /i "%%C"=="NVMe" set /a TARGET_DISK_NVME_COUNT+=1
+)
+del /q "!DETAIL_TARGET_DISKPART!" >nul 2>&1
+if not "!TARGET_DISK_NVME_COUNT!"=="1" (
+    echo ERROR: target disk is not exactly one internal NVMe disk.
+    exit /b 34
 )
 
 set "WIM_FILE=!SOURCE_DRIVE!\sources\install.wim"
@@ -326,7 +353,11 @@ for %%H in (SYSTEM SOFTWARE DEFAULT SAM SECURITY) do (
     if not exist "!EVIDENCE_ROOT!\Hives\%%H" goto :evidence_failed
 )
 if not exist "!EVIDENCE_ROOT!\WINESP\BCD" goto :evidence_failed
-for /r "!EVIDENCE_ROOT!" %%F in (*) do certutil -hashfile "%%F" SHA256 >>"!EVIDENCE_ROOT!\SHA256.txt"
+set "EVIDENCE_HASHES=%TEMP%\reinstall-windows-evidence-sha256.txt"
+del /q "!EVIDENCE_HASHES!" >nul 2>&1
+for /r "!EVIDENCE_ROOT!" %%F in (*) do certutil -hashfile "%%F" SHA256 >>"!EVIDENCE_HASHES!"
+if errorlevel 1 goto :evidence_failed
+move /y "!EVIDENCE_HASHES!" "!EVIDENCE_ROOT!\SHA256.txt" >nul
 if errorlevel 1 goto :evidence_failed
 
 echo.

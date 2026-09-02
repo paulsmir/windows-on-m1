@@ -5,6 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "reinstall-windows.cmd"
+FIXTURES = ROOT / "tests" / "fixtures"
 
 
 class ReinstallWindowsContractTests(unittest.TestCase):
@@ -148,6 +149,66 @@ class ReinstallWindowsContractTests(unittest.TestCase):
     def test_never_constructs_disk_destructive_commands(self):
         for forbidden in ("clean", "delete partition", "create partition", "convert gpt"):
             self.assertNotRegex(self.lower, rf"(?im)^\s*{forbidden}\b")
+
+    def test_parses_only_the_pinned_selected_detail_volume_row(self):
+        selected = (FIXTURES / "diskpart-detail-volume-selected.txt").read_text(
+            encoding="ascii"
+        )
+        multiple = (FIXTURES / "diskpart-detail-volume-multiple.txt").read_text(
+            encoding="ascii"
+        )
+        pattern = re.compile(r"(?im)^\*\s+disk\s+([0-9]+)\s+")
+        self.assertEqual(pattern.findall(selected), ["0"])
+        self.assertEqual(pattern.findall(multiple), ["0", "1"])
+        self.assertIn('if /i "%%a"=="*"', self.lower)
+        self.assertIn('if /i "%%b"=="disk"', self.lower)
+        self.assertIn('set "windows_target_disk=%%c"', self.lower)
+
+    def test_rejects_wrong_target_filesystems_from_pinned_list_volume_rows(self):
+        good = (FIXTURES / "diskpart-list-volume.txt").read_text(encoding="ascii")
+        wrong = (FIXTURES / "diskpart-list-volume-wrong-filesystem.txt").read_text(
+            encoding="ascii"
+        )
+        records = {
+            match.group("label").lower(): match.group("filesystem").lower()
+            for match in re.finditer(
+                r"(?im)^\s*volume\s+\d+\s+\S+\s+(?P<label>\S+)\s+(?P<filesystem>\S+)",
+                good,
+            )
+        }
+        wrong_records = {
+            match.group("label").lower(): match.group("filesystem").lower()
+            for match in re.finditer(
+                r"(?im)^\s*volume\s+\d+\s+\S+\s+(?P<label>\S+)\s+(?P<filesystem>\S+)",
+                wrong,
+            )
+        }
+        self.assertEqual(records["windows"], "ntfs")
+        self.assertEqual(records["winesp"], "fat32")
+        self.assertNotEqual(wrong_records["windows"], "ntfs")
+        self.assertNotEqual(wrong_records["winesp"], "fat32")
+        self.assertIn('if /i not "!windows_filesystem!"=="ntfs"', self.lower)
+        self.assertIn('if /i not "!winesp_filesystem!"=="fat32"', self.lower)
+
+    def test_requires_exactly_one_internal_nvme_target_disk(self):
+        nvme = (FIXTURES / "diskpart-detail-disk-nvme.txt").read_text(encoding="ascii")
+        self.assertEqual(re.findall(r"(?im)^type\s+:\s+nvme$", nvme), ["Type   : NVMe"])
+        self.assertEqual(self.lower.count("select disk"), 1)
+        self.assertIn('echo select disk !target_disk!', self.lower)
+        self.assertIn('echo detail disk', self.lower)
+        self.assertIn('if not "!target_disk_nvme_count!"=="1"', self.lower)
+        inventory = self.lower[
+            self.lower.index('echo select disk !target_disk!') : self.lower.index(
+                'diskpart /s "!detail_target_diskpart!"'
+            )
+        ]
+        self.assertNotRegex(
+            inventory, r"(?im)\b(clean|delete partition|create partition|convert gpt)\b"
+        )
+
+    def test_writes_hashes_outside_the_evidence_tree_before_publishing(self):
+        self.assertIn('set "evidence_hashes=%temp%', self.lower)
+        self.assertIn('move /y "!evidence_hashes!" "!evidence_root!\\sha256.txt"', self.lower)
 
 
 if __name__ == "__main__":

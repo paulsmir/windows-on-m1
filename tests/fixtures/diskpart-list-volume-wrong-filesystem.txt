@@ -1,0 +1,4 @@
+  Volume ###  Ltr  Label        Fs     Type        Size     Status     Info
+  ----------  ---  -----------  -----  ----------  -------  ---------  --------
+  Volume 0     C   Windows      FAT32  Partition    237 GB  Healthy    Boot
+  Volume 1     S   WINESP       NTFS   Partition    260 MB  Healthy    System

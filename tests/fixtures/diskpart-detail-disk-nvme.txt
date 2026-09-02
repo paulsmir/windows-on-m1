@@ -1,0 +1,4 @@
+DISKPART> detail disk
+
+Type   : NVMe
+Status : Online
