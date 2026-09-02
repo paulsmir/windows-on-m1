@@ -7,6 +7,17 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "reinstall-windows.cmd"
 FIXTURES = ROOT / "tests" / "fixtures"
 
+TRUSTED_PAYLOAD_HASHES = {
+    "unattend-arm64.xml": "803d17ad667fcf8bad646351becc404aeb0f66572e6c7601d26807d5e54c3432",
+    "SetupComplete.cmd": "7ff51a1788b711ca35941b0a690a9934e300a9ff01e080e88325d51a54555ac5",
+    "configure-first-boot.ps1": "e6e4fc7b89b885f9a3065cb544945f223fabcc87e0a5c2e1c4ead88b14a92f72",
+    "air.pub": "44cd215090d342a00b4d6e3338e50c263bc697f6c20437ec8139192549ae38d0",
+    "AppleInput\\AppleInput.sys": "15fbb42e0b7a686282c7874495fb1ac0214096a81a20e879b1a2690c9c19c1ef",
+    "AppleInput\\AppleInput.inf": "6d57e67faa703e0698027c587d7761bb0b3287fbc96575daeb6573159fec0a23",
+    "AppleInput\\appleinput.cat": "325875ac2aacabfbb2ab008dcb31149bb7e9c7361143e7d16e31bac61cd8bd07",
+    "AppleInput\\AppleInputTest.cer": "fea6b5b61a715ec47317abcfb77988d56023a218e7a373b8347237449d1269ed",
+}
+
 
 class ReinstallWindowsContractTests(unittest.TestCase):
     def setUp(self):
@@ -116,6 +127,61 @@ class ReinstallWindowsContractTests(unittest.TestCase):
         copy = self.lower.index('copy /y "!payload_root!\\configure-first-boot.ps1"')
         verify = self.lower.index('call :verify_installed_payload')
         self.assertEqual([validate, copy, verify], sorted([validate, copy, verify]))
+
+    def test_pins_every_staged_source_and_retains_hashes_before_destination_writes(self):
+        """Catches acceptance of modified answer, bridge, manifest, or first-boot input."""
+        for name, digest in TRUSTED_PAYLOAD_HASHES.items():
+            self.assertIn(name.lower(), self.lower)
+            self.assertIn(digest, self.lower)
+        payload_gate = self.lower.index('call :verify_payload_manifest')
+        source_hashes = self.lower.index('call :verify_offline_configuration_sources')
+        first_destination_write = self.lower.index('mkdir "!windows_drive!\\windows\\panther"')
+        answer_copy = self.lower.index('copy /y "!payload_root!\\unattend-arm64.xml"')
+        self.assertEqual(
+            [payload_gate, source_hashes, first_destination_write, answer_copy],
+            sorted([payload_gate, source_hashes, first_destination_write, answer_copy]),
+        )
+        for retained in (
+            "source_hash_unattend",
+            "source_hash_setupcomplete",
+            "source_hash_manifest",
+        ):
+            self.assertIn(retained, self.lower)
+
+    def test_manifest_gate_rejects_duplicate_unknown_malformed_and_extra_token_records(self):
+        """Catches a malformed record reaching the trusted six-file payload set."""
+        body = self.lower[
+            self.lower.index("\n:verify_payload_manifest") : self.lower.index("\n:verify_installed_payload")
+        ]
+        representative_rejections = {
+            "duplicate record": 'if defined payload_manifest_seen_configure exit /b 1',
+            "unknown path": 'if /i not "!payload_manifest_path!"=="configure-first-boot.ps1"',
+            "malformed SHA-256": 'call :validate_sha256_value "!payload_manifest_hash!"',
+            "extra token": 'if defined payload_manifest_extra exit /b 1',
+        }
+        for record, guard in representative_rejections.items():
+            with self.subTest(record=record):
+                self.assertIn(guard, body)
+        self.assertIn("payload_manifest_count", body)
+        self.assertIn("payload_hash_configure", body)
+        self.assertIn('if defined payload_manifest_extra exit /b 1', body)
+        self.assertIn('if defined payload_manifest_seen_configure exit /b 1', body)
+        self.assertIn('if /i not "!payload_hash_configure!"=="e6e4fc7b89b885f9a3065cb544945f223fabcc87e0a5c2e1c4ead88b14a92f72" exit /b 1', body)
+
+    def test_hash_reader_checks_certutil_and_staged_directories_are_idempotent(self):
+        """Catches certutil error text treated as a hash or a pre-existing WIM directory failure."""
+        reader = self.lower[
+            self.lower.index("\n:get_sha256") : self.lower.index("\n:log")
+        ]
+        self.assertIn('certutil -hashfile "%~1" sha256 >"!payload_hash_output!" 2>&1', reader)
+        self.assertIn('if errorlevel 1', reader)
+        self.assertIn('call :validate_sha256_value "!payload_hash_value!"', reader)
+        for directory in (
+            '!windows_drive!\\windows\\panther',
+            '!windows_drive!\\windows\\setup\\scripts',
+            '!payload_target!\\appleinput',
+        ):
+            self.assertIn(f'if not exist "{directory}\\" mkdir "{directory}"', self.lower)
 
     def test_keeps_appleagx_out_of_the_reinstall_payload_and_boot_path(self):
         """Catches a GPU driver package or service entering the recovery reinstall."""
