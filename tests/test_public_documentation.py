@@ -72,6 +72,37 @@ class PublicDocumentationTests(unittest.TestCase):
         self.assertNotIn("\nFS3:\\", text)
         self.assertNotIn("clean\n", text.lower())
 
+    def test_install_guide_documents_guarded_manual_reinstall_launch(self):
+        """Catches regression to USB-root launch, altered WIMs, or an incomplete gate."""
+        text = (ROOT / "documentation/INSTALL.md").read_text(encoding="utf-8")
+        required = (
+            "J313-Reinstall",
+            r"J313-Reinstall\reinstall-windows.cmd",
+            r"sources\boot.wim",
+            r"sources\install.wim",
+            "Do not rewrite",
+            "WinPE autostart",
+            "same source volume",
+            "m1n1 Apple ANS NVMe bridge",
+            r"J313-Reinstall-Evidence\<timestamp>",
+            "Windows 11 Pro, index 3",
+            "pavel",
+            "password `a`",
+            "en-GB UI",
+            "French AZERTY",
+            "AppleInput",
+            "SSH password authentication",
+            "Fast Startup",
+            "AppleAgx",
+            "ERASE WINDOWS",
+            "Windows/WINESP",
+            r"windows-reinstall-dism.log",
+            r"J313-Reinstall-Logs",
+            "rerunning the same exact",
+        )
+        for token in required:
+            self.assertIn(token, text)
+
     def test_asahi_installer_owns_the_initial_disk_resize(self):
         text = (ROOT / "documentation/INSTALL.md").read_text(encoding="utf-8")
         normalized = " ".join(text.split())

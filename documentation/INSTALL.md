@@ -422,25 +422,70 @@ Setup are a separate mechanism and do not create a local account.
 ## Guarded redeployment of an existing Windows layout
 
 For a machine that already has exactly one NTFS volume labelled `Windows` and one FAT32
-volume labelled `WINESP`, copy `scripts\reinstall-windows.cmd` to the root of the extracted
-installer USB. At the first Setup screen press `Shift+F10`, use `diskpart` and `list volume`
-to identify the current USB letter, exit DiskPart, and run—for example:
+volume labelled `WINESP`, retain the existing English ARM64 Windows USB unchanged except for
+one added root directory: `J313-Reinstall`. Do not rewrite `sources\boot.wim` or
+`sources\install.wim`, and do not add WinPE autostart files. Copy the reviewed files from this
+checkout into that directory so its layout is:
 
-```cmd
-D:\reinstall-windows.cmd
+```text
+<USB>\J313-Reinstall\reinstall-windows.cmd
+<USB>\J313-Reinstall\unattend-arm64.xml
+<USB>\J313-Reinstall\SetupComplete.cmd
+<USB>\J313-Reinstall\configure-first-boot.ps1
+<USB>\J313-Reinstall\payload.sha256
+<USB>\J313-Reinstall\air.pub
+<USB>\J313-Reinstall\AppleInput\AppleInput.sys
+<USB>\J313-Reinstall\AppleInput\AppleInput.inf
+<USB>\J313-Reinstall\AppleInput\appleinput.cat
+<USB>\J313-Reinstall\AppleInput\AppleInputTest.cer
 ```
 
-The script discovers drive letters on every run, requires a unique `sources\install.wim`,
-lists and validates the selected image index, and waits for the literal confirmation
-`ERASE WINDOWS`. Only then does it format the existing `Windows` and `WINESP` volumes, apply
-the image, run BCDBoot, create `EFI\BOOT\BOOTAA64.EFI`, and verify all three boot artifacts.
-It never selects a disk or creates, deletes, or converts a partition. Minimal WinPE builds
-without `findstr.exe` are supported.
+The batch file comes from `scripts\reinstall-windows.cmd`; every other listed file comes from
+`scripts\reinstall\`. Boot normal Windows Setup/WinPE as described above, open Command Prompt
+with `Shift+F10`, and locate the USB volume that contains both
+`sources\install.wim` and `J313-Reinstall\reinstall-windows.cmd`. Do not infer its letter from
+an earlier boot. For example, after verifying both paths are on `D:`, run the batch from that
+exact directory:
 
-All data on those two Windows volumes is erased. The script writes phase and DISM logs to
-the installer USB. The manual commands in
-[`reference/windows-install-commands.txt`](reference/windows-install-commands.txt) remain
-the recovery path if automated discovery cannot prove the layout safely.
+```cmd
+D:
+dir D:\sources\install.wim
+dir D:\J313-Reinstall\reinstall-windows.cmd
+cd \J313-Reinstall
+reinstall-windows.cmd
+```
+
+The script resolves its payload directory from its own location and verifies that it is on the
+same source volume as the unique `sources\install.wim`. Before it permits destructive work, it
+proves that the `Windows` and `WINESP` volumes have the exact labels and NTFS/FAT32 filesystems,
+share one `m1n1 Apple ANS NVMe bridge` disk, and are not on the installer-source disk. It then
+preserves registry hives, the current BCD, and available dump receipts at
+`<USB>\J313-Reinstall-Evidence\<timestamp>\`.
+
+For the reviewed English ARM64 media, select **Windows 11 Pro, index 3** when the script lists
+the WIM images. The offline answer file creates `pavel` with password `a`, sets the en-GB UI and
+French AZERTY input, and runs the signed/pinned AppleInput and SSH first-boot setup. That setup
+installs the SSH public key, disables SSH password authentication and Fast Startup, and records
+its receipt. It does not include or install AppleAgx: keep the GPU package absent until the
+clean baseline is confirmed.
+
+No destructive operation occurs merely by starting the batch. It first completes the target
+proof and evidence capture, then requires a separate operator authorization: type the literal
+`ERASE WINDOWS` only after reviewing the printed source, `Windows`, and `WINESP` identities.
+Only then does it format those existing Windows/WINESP volumes, apply the image, stage the
+offline configuration, run BCDBoot, create `EFI\BOOT\BOOTAA64.EFI`, and verify the installed
+boot artifacts. It never selects a disk for mutation or creates, deletes, converts, or formats
+an Apple, macOS, Recovery, or Asahi partition. Minimal WinPE builds without `findstr.exe` are
+supported.
+
+The main phase receipt is `<USB>\windows-reinstall.log`; DISM writes
+`<USB>\windows-reinstall-dism.log`; successful final hashes and DiskPart inventory are under
+`<USB>\J313-Reinstall-Logs\`; and the pre-reinstall evidence remains under
+`<USB>\J313-Reinstall-Evidence\<timestamp>\`. If a run fails after formatting, retain those
+receipts and resume only by rerunning the same exact `J313-Reinstall\reinstall-windows.cmd`
+payload from the same installer USB. Do not try another disk or substitute another payload.
+The manual commands in [`reference/windows-install-commands.txt`](reference/windows-install-commands.txt)
+remain the recovery path when guarded discovery cannot prove the layout safely.
 
 ## Recovery
 
