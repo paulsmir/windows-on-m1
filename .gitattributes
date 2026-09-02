@@ -1,1 +1,2 @@
 scripts/*.cmd text eol=crlf
+scripts/reinstall/*.cmd text eol=crlf

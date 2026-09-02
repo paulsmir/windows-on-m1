@@ -877,7 +877,7 @@ exit /b !ERRORLEVEL!
 call :verify_sha256 "!PAYLOAD_ROOT!\unattend-arm64.xml" "803d17ad667fcf8bad646351becc404aeb0f66572e6c7601d26807d5e54c3432"
 if errorlevel 1 exit /b 1
 set "SOURCE_HASH_UNATTEND=!PAYLOAD_HASH_VALUE!"
-call :verify_sha256 "!PAYLOAD_ROOT!\SetupComplete.cmd" "7ff51a1788b711ca35941b0a690a9934e300a9ff01e080e88325d51a54555ac5"
+call :verify_sha256 "!PAYLOAD_ROOT!\SetupComplete.cmd" "57c90faf168cb9b40bd6cb8c754b213cf9a16472d0e5f5ad2e97fff7748d19cd"
 if errorlevel 1 exit /b 1
 set "SOURCE_HASH_SETUPCOMPLETE=!PAYLOAD_HASH_VALUE!"
 call :get_sha256 "!PAYLOAD_MANIFEST!"

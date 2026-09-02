@@ -13,7 +13,7 @@ FIXTURES = ROOT / "tests" / "fixtures"
 
 TRUSTED_PAYLOAD_HASHES = {
     "unattend-arm64.xml": "803d17ad667fcf8bad646351becc404aeb0f66572e6c7601d26807d5e54c3432",
-    "SetupComplete.cmd": "7ff51a1788b711ca35941b0a690a9934e300a9ff01e080e88325d51a54555ac5",
+    "SetupComplete.cmd": "57c90faf168cb9b40bd6cb8c754b213cf9a16472d0e5f5ad2e97fff7748d19cd",
     "configure-first-boot.ps1": "e6e4fc7b89b885f9a3065cb544945f223fabcc87e0a5c2e1c4ead88b14a92f72",
     "air.pub": "44cd215090d342a00b4d6e3338e50c263bc697f6c20437ec8139192549ae38d0",
     "AppleInput\\AppleInput.sys": "15fbb42e0b7a686282c7874495fb1ac0214096a81a20e879b1a2690c9c19c1ef",
