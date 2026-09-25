@@ -1392,6 +1392,8 @@ DXGKDDI_CALIBRATEGPUCLOCK AdmissionDdiCalibrateGpuClock;
 DXGKDDI_SETSTABLEPOWERSTATE AdmissionDdiSetStablePowerState;
 BOOLEAN AdmissionGpuvaV5ClientOpen(ADMISSION_CONTEXT *Context,
                                    APPLE_AGX_GPUVA_V5_CLIENT *Client);
+VOID AdmissionRecordGpuvaBrokerAbi(ADMISSION_CONTEXT *Context,
+                                   ULONGLONG ObservedVersion);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionGpuvaG3Stop(ADMISSION_CONTEXT *Context);

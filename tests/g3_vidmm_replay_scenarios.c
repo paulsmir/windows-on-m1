@@ -205,7 +205,7 @@ int main(void) {
     DXGK_PTE ptes[4]={0};
     DXGKARG_BUILDPAGINGBUFFER observed={0};
     ULONGLONG target=0x9bcb20000ULL;
-    int first_owner=-1, table_collision=0;
+    int first_owner=-1, grant_found=0, table_collision=0;
     assert(target>=local_ipa && target-local_ipa<0x3800000ULL);
     assert(ReplayTranslate(&broker,target)==target);
     for (unsigned i=0;i<HV_AGX_GPUVA_V5_TABLES;i++)
@@ -227,10 +227,19 @@ int main(void) {
     observed.UpdatePageTable.hProcess=sys.hKmdProcess;
     expect_ok("EXP799 first process local leaf",
         AdmissionGpuvaG3BuildPagingBuffer(&adapter,&observed));
-    for (unsigned i=0;i<HV_AGX_GPUVA_V5_BACKINGS;i++)
-      if (gpuva_v5.backings[i].live && gpuva_v5.backings[i].pa==target)
-        first_owner=(int)gpuva_v5.backings[i].owner;
+    for (unsigned i=0;i<HV_AGX_GPUVA_V5_PROCESSES;i++)
+      if (gpuva_v5.processes[i].live &&
+          gpuva_v5.processes[i].identity==first->Graph.ProcessId)
+        first_owner=(int)i;
     assert(first_owner>=0);
+    for (unsigned i=0;i<HV_AGX_GPUVA_V5_BACKINGS;i++)
+      if (gpuva_v5.backings[i].live &&
+          target>=gpuva_v5.backings[i].pa &&
+          target-gpuva_v5.backings[i].pa<gpuva_v5.backings[i].bytes &&
+          (gpuva_v5.backings[i].owners[(unsigned)first_owner/64u] &
+           (UINT64_C(1)<<((unsigned)first_owner%64u))))
+        ++grant_found;
+    assert(grant_found==1);
     expect_ok("EXP799 second process create",
         AdmissionDdiCreateProcess(&adapter,&user));
     second=(ADMISSION_G3_PROCESS *)user.hKmdProcess;
@@ -438,12 +447,9 @@ int main(void) {
   if (getenv("G3_REPLAY_SELF_TABLE_BACKING")) {
     ADMISSION_G3_PROCESS *process=(ADMISSION_G3_PROCESS *)sys.hKmdProcess;
     ADMISSION_G3_TABLE_SHADOW *shadow=process->TableShadows;
-    APPLE_AGX_GPUVA_G3_NODE *backing=process->Graph.Backings;
     while (shadow && shadow->OriginalIpa!=local_ipa+0xc000)
       shadow=shadow->Next;
-    while (backing && backing->Ipa!=local_ipa+0xc000)
-      backing=backing->Next;
-    assert(shadow && backing);
+    assert(shadow && process->Graph.SharedGrantActive);
     assert(shadow->BrokerIpa!=local_ipa+0xc000);
     assert(shadow->BrokerIpa>=local_ipa+0x3800000ULL);
     assert(memcmp(local_cpu+0xc000,shadow->Memory.CpuAddress,0x4000)==0);

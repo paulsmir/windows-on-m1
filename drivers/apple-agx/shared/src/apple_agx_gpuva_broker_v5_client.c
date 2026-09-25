@@ -14,9 +14,9 @@ bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *client,
     return true;
 }
 
-bool AppleAgxGpuvaV5ClientCall(APPLE_AGX_GPUVA_V5_CLIENT *client,
-                               const AGX_GPUVA_V5_REQUEST *request,
-                               AGX_GPUVA_V5_RESPONSE *response)
+static bool call_raw(APPLE_AGX_GPUVA_V5_CLIENT *client,
+                     const AGX_GPUVA_V5_REQUEST *request, unsigned version,
+                     AGX_GPUVA_V5_RESPONSE *response)
 {
     AGX_GPUVA_V5_REQUEST q;
     AGX_GPUVA_V5_RESPONSE r;
@@ -27,7 +27,7 @@ bool AppleAgxGpuvaV5ClientCall(APPLE_AGX_GPUVA_V5_CLIENT *client,
         !client->Io.Read64 || !client->Io.Write32 || !client->Io.Barrier ||
         client->Sequence == ~0ULL) return false;
     q = *request;
-    q.Version = AGX_GPUVA_V5_VERSION;
+    q.Version = version;
     q.Bytes = sizeof(q);
     q.Sequence = ++client->Sequence;
     q.Epoch = client->Epoch;
@@ -47,7 +47,42 @@ bool AppleAgxGpuvaV5ClientCall(APPLE_AGX_GPUVA_V5_CLIENT *client,
                                     AGX_GPUVA_V5_RESPONSE_OFFSET + i * 8u,
                                 &result[i])) return false;
     memcpy(&r, result, sizeof(r));
-    if (r.Receipt != q.Sequence || !r.Epoch ||
+    if (r.Receipt != q.Sequence) return false;
+    *response = r;
+    return true;
+}
+
+bool AppleAgxGpuvaV5ClientCheckAbi(APPLE_AGX_GPUVA_V5_CLIENT *client,
+                                   unsigned long long *observed_version)
+{
+    AGX_GPUVA_V5_REQUEST probe = {0};
+    AGX_GPUVA_V5_RESPONSE response = {0};
+    unsigned long long version = 0;
+    if (observed_version) *observed_version = 0;
+    if (!client || !observed_version) return false;
+    /* ABI 6 has no read-only version register. Its epoch-zero CREATE probe
+     * is nonmutating and returns STALE with the epoch. Detect it before
+     * touching the new register, which old m1n1 cannot handle. */
+    probe.Command = AGX_GPUVA_V5_CREATE;
+    if (!call_raw(client, &probe, 6u, &response)) return false;
+    if (response.Status == 2u && response.Epoch && !response.Flags) {
+        *observed_version = 6u;
+        return false;
+    }
+    if (response.Status != 1u || response.Epoch ||
+        !client->Io.Read64(client->Io.Context,
+            AGX_GPUVA_V5_OFFSET + AGX_GPUVA_V5_ABI_VERSION, &version))
+        return false;
+    *observed_version = version;
+    return version == AGX_GPUVA_V5_VERSION;
+}
+
+bool AppleAgxGpuvaV5ClientCall(APPLE_AGX_GPUVA_V5_CLIENT *client,
+                               const AGX_GPUVA_V5_REQUEST *request,
+                               AGX_GPUVA_V5_RESPONSE *response)
+{
+    AGX_GPUVA_V5_RESPONSE r;
+    if (!call_raw(client, request, AGX_GPUVA_V5_VERSION, &r) || !r.Epoch ||
         (client->Epoch && r.Epoch != client->Epoch)) return false;
     /* The first nonmutating stale-epoch call discovers the current epoch. */
     if (!client->Epoch) client->Epoch = r.Epoch;

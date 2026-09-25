@@ -91,6 +91,21 @@ static void WriteQword(HANDLE Key, PCWSTR Name, ULONGLONG Value) {
   (void)ZwSetValueKey(Key,&name,0,REG_QWORD,&Value,sizeof(Value));
 }
 
+_Use_decl_annotations_ VOID AdmissionRecordGpuvaBrokerAbi(
+    ADMISSION_CONTEXT *Context, ULONGLONG ObservedVersion) {
+  HANDLE key = NULL;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  WriteDword(key, L"Wom1GpuvaBrokerAbiRequired", AGX_GPUVA_V5_VERSION);
+  WriteDword(key, L"Wom1GpuvaBrokerAbiObserved", (ULONG)ObservedVersion);
+  WriteDword(key, L"Wom1GpuvaBrokerAbiMatched",
+             ObservedVersion == AGX_GPUVA_V5_VERSION ? 1u : 0u);
+  ZwClose(key);
+}
+
 #if ADMISSION_GPUVA_G1B_PAGE_PROFILE != 0
 static volatile LONG g1bAllocationInputCount;
 static volatile LONG g1bDdiFailureCount;

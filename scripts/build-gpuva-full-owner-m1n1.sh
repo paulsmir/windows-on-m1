@@ -29,8 +29,11 @@ if ! grep -qx '#define DCP_IOMFB_FULL_OWNER' "$cfg"; then
   exit 1
 fi
 
-cp "$repo/m1n1_windows/build/m1n1.macho" "$output/m1n1-g2-abi6-iomfb-owner.macho"
-python3 - "$repo" "$output" <<'PY'
+abi_json=$(python3 "$repo/scripts/gpuva-abi-contract.py" source "$repo")
+abi_version=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gpuva_v5_version"])' "$abi_json")
+image_name="m1n1-g2-abi${abi_version}-iomfb-owner.macho"
+cp "$repo/m1n1_windows/build/m1n1.macho" "$output/$image_name"
+python3 - "$repo" "$output" "$image_name" "$abi_json" <<'PY'
 import hashlib
 import json
 import subprocess
@@ -39,7 +42,8 @@ from pathlib import Path
 
 repo = Path(sys.argv[1])
 output = Path(sys.argv[2])
-image = output / 'm1n1-g2-abi6-iomfb-owner.macho'
+image = output / sys.argv[3]
+provides_abi = json.loads(sys.argv[4])
 config = repo / 'm1n1_windows/build/build_cfg.h'
 script = repo / 'scripts/build-gpuva-full-owner-m1n1.sh'
 
@@ -50,7 +54,7 @@ head = subprocess.check_output(
     ['/opt/homebrew/bin/git', '-C', str(repo / 'm1n1_windows'),
      'rev-parse', 'HEAD'], text=True).strip()
 data = {
-    'schema': 1,
+    'schema': 2,
     'm1n1_commit': head,
     'profile': 'J313_GPUVA_FULL_OWNER',
     'make_flags': {'IOMFB_FULL_OWNER': 1},
@@ -59,6 +63,8 @@ data = {
     'generated_config_sha256': sha(config),
     'build_script_sha256': sha(script),
     'macho_sha256': sha(image),
+    'image_name': image.name,
+    'provides_abi': provides_abi,
 }
 (output / 'm1n1-build-info.json').write_text(
     json.dumps(data, sort_keys=True, indent=2) + '\n')

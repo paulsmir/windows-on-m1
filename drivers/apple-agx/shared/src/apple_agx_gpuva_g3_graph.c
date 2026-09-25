@@ -59,6 +59,13 @@ static APPLE_AGX_GPUVA_G3_NODE *find_backing(
   return 0;
 }
 
+static bool shared_range_contains(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+                                  unsigned long long ipa) {
+  return graph->SharedGrantActive &&
+      ipa >= graph->SharedBackingGeneration &&
+      ipa - graph->SharedBackingGeneration < graph->SharedBackingBytes;
+}
+
 static void remove_node(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     APPLE_AGX_GPUVA_G3_NODE **head, APPLE_AGX_GPUVA_G3_NODE *item) {
   APPLE_AGX_GPUVA_G3_NODE **link = head;
@@ -120,6 +127,22 @@ bool AppleAgxGpuvaG3GraphCreate(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   graph->Tables = root;
   graph->RootIpa = root_ipa;
   graph->Created = 1u;
+  if (graph->SharedBackingGeneration && graph->SharedBackingBytes) {
+    request = (AGX_GPUVA_V5_REQUEST){0};
+    request.Command = AGX_GPUVA_V5_REGISTER_RANGE;
+    request.Flags = AGX_GPUVA_V5_RANGE_READ |
+                    AGX_GPUVA_V5_RANGE_WRITE |
+                    AGX_GPUVA_V5_RANGE_SHARED;
+    request.AuxIpa = graph->SharedBackingGeneration;
+    request.TableIpa = graph->SharedBackingBytes;
+    request.AllocationGeneration = graph->SharedBackingGeneration;
+    if (!call(graph, &request)) {
+      if (!graph->Uncertain && !AppleAgxGpuvaG3GraphDestroy(graph))
+        graph->Uncertain = 1u;
+      return false;
+    }
+    graph->SharedGrantActive = 1u;
+  }
   return true;
 }
 
@@ -204,6 +227,7 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   APPLE_AGX_GPUVA_G3_NODE *leaf, *new_leaf = 0, *backing = 0;
   APPLE_AGX_GPUVA_G3_NODE *old_backing = 0;
   bool new_backing = false;
+  bool new_local = false;
   if (!graph || !graph->Created || graph->Uncertain ||
       !find_table(graph, table_ipa, 2u) || index >= 2048u ||
       (guest_ipa && (guest_ipa & (G3_PAGE - 1u)))) return false;
@@ -211,16 +235,19 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (guest_ipa && leaf && leaf->AuxIpa == guest_ipa &&
       leaf->Writable == (unsigned)writable) return true;
   if (!guest_ipa && !leaf) return true;
+  new_local = guest_ipa && shared_range_contains(graph, guest_ipa);
   if (guest_ipa) {
     if (!leaf) {
       new_leaf = node(graph);
       if (!new_leaf) return false;
     } else {
-      old_backing = find_backing(graph, leaf->AuxIpa);
-      if (!old_backing || !old_backing->References) return false;
+      if (!shared_range_contains(graph, leaf->AuxIpa)) {
+        old_backing = find_backing(graph, leaf->AuxIpa);
+        if (!old_backing || !old_backing->References) return false;
+      }
     }
-    backing = find_backing(graph, guest_ipa);
-    if (!backing) {
+    if (!new_local) backing = find_backing(graph, guest_ipa);
+    if (!new_local && !backing) {
       AGX_GPUVA_V5_REQUEST grant = {0};
       backing = node(graph);
       if (!backing) {
@@ -228,11 +255,8 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
         return false;
       }
       backing->Ipa = guest_ipa;
-      backing->Generation = graph->SharedBackingGeneration ?
-          graph->SharedBackingGeneration : ++graph->NextGeneration;
-      grant.Command = graph->SharedBackingGeneration ?
-          AGX_GPUVA_V5_REGISTER_SHARED_BACKING :
-          AGX_GPUVA_V5_REGISTER_BACKING;
+      backing->Generation = ++graph->NextGeneration;
+      grant.Command = AGX_GPUVA_V5_REGISTER_BACKING;
       grant.AuxIpa = guest_ipa;
       grant.AllocationGeneration = backing->Generation;
       if (!call(graph, &grant)) {
@@ -245,15 +269,18 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       graph->Backings = backing;
     }
   } else {
-    backing = find_backing(graph, leaf->AuxIpa);
-    if (!backing || !backing->References) return false;
+    if (!shared_range_contains(graph, leaf->AuxIpa)) {
+      backing = find_backing(graph, leaf->AuxIpa);
+      if (!backing || !backing->References) return false;
+    }
   }
   request.Command = AGX_GPUVA_V5_UPDATE_LEAF;
   request.TableIpa = table_ipa;
   request.Index = index;
   request.Flags = 15u;
   if (guest_ipa) {
-    request.AllocationGeneration = backing->Generation;
+    request.AllocationGeneration = new_local ?
+        graph->SharedBackingGeneration : backing->Generation;
     request.ValidMask = 15u;
     request.WritableMask = writable ? 15u : 0u;
     for (unsigned i = 0; i < 4u; ++i)
@@ -274,8 +301,8 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (guest_ipa) {
     if (leaf) {
       if (old_backing != backing) {
-        --old_backing->References;
-        ++backing->References;
+        if (old_backing) --old_backing->References;
+        if (backing) ++backing->References;
       }
       leaf->AuxIpa = guest_ipa;
       leaf->Writable = writable ? 1u : 0u;
@@ -288,12 +315,14 @@ bool AppleAgxGpuvaG3GraphUpdateLeaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       new_leaf->Writable = writable ? 1u : 0u;
       new_leaf->Next = graph->Leaves;
       graph->Leaves = new_leaf;
-      ++backing->References;
+      if (backing) ++backing->References;
     }
   } else {
     remove_node(graph, &graph->Leaves, leaf);
-    --backing->References;
-    if (!revoke_unused_backing(graph, backing)) return false;
+    if (backing) {
+      --backing->References;
+      if (!revoke_unused_backing(graph, backing)) return false;
+    }
   }
   return true;
 }
@@ -406,6 +435,15 @@ bool AppleAgxGpuvaG3GraphDestroy(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
     request.AllocationGeneration = item->Generation;
     if (!call(graph, &request)) return false;
     remove_node(graph, &graph->Backings, item);
+  }
+  if (graph->SharedGrantActive) {
+    request = (AGX_GPUVA_V5_REQUEST){0};
+    request.Command = AGX_GPUVA_V5_REVOKE_RANGE;
+    request.AuxIpa = graph->SharedBackingGeneration;
+    request.TableIpa = graph->SharedBackingBytes;
+    request.AllocationGeneration = graph->SharedBackingGeneration;
+    if (!call(graph, &request)) return false;
+    graph->SharedGrantActive = 0u;
   }
   while (graph->Parents) {
     item = graph->Parents;

@@ -93,7 +93,7 @@ class G3VidMmReplayTests(unittest.TestCase):
                 self.assertIn("EXP780 level0", result.stderr)
                 self.assertIn("c000000d", result.stderr)
 
-    def test_pre_leaf_failure_receipt_is_red(self):
+    def test_pre_range_historical_kmd_fails_before_leaf_receipt(self):
         result = subprocess.run([sys.executable, str(REPLAY),
                                  "--function-revision",
                                  "AdmissionG3UpdateLeaf=941e644f",
@@ -101,7 +101,10 @@ class G3VidMmReplayTests(unittest.TestCase):
                                  "AdmissionGpuvaG3BuildPagingBuffer=941e644f"],
                                 cwd=ROOT, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("last_paging_failure.Branch==7", result.stderr)
+        # The ABI-6 KMD functions cannot reach their old leaf receipt when
+        # linked to the ABI-7 range graph; they fail at the earlier DMA input.
+        self.assertIn("EXP780 level0 Repeat InitialUpdate DMA pointers: status c0000141",
+                      result.stderr)
 
 
 if __name__ == "__main__":

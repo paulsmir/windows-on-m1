@@ -45,7 +45,7 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
   InitializeListHead(&state->Processes);
   if (!AdmissionGpuvaV5ClientOpen(context, &state->Client)) {
     ExFreePoolWithTag(state, ADMISSION_POOL_TAG);
-    return STATUS_INVALID_DEVICE_STATE;
+    return STATUS_NOT_SUPPORTED;
   }
   probe.Command = AGX_GPUVA_V5_CREATE;
   if (!AppleAgxGpuvaV5ClientCall(&state->Client, &probe, &response) ||
@@ -202,7 +202,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   status = AdmissionMemoryRuntimeScanoutView(adapter, &local_view);
   if (!NT_SUCCESS(status)) goto Fail;
   if (local_view.GuestIpaAddress == 0ULL ||
-      local_view.Bytes < 0x4000ULL) {
+      local_view.Bytes < 0x4000ULL ||
+      (local_view.GuestIpaAddress & 0x3fffULL) ||
+      (local_view.Bytes & 0x3fffULL) ||
+      local_view.GuestIpaAddress > MAXULONGLONG - local_view.Bytes) {
     status = STATUS_INVALID_DEVICE_STATE;
     goto Fail;
   }
@@ -223,6 +226,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   /* All VidMm local pages belong to this one contiguous reservation.  Its
    * IPA base is stable for the broker epoch and common to every process. */
   process->Graph.SharedBackingGeneration = local_view.GuestIpaAddress;
+  process->Graph.SharedBackingBytes = local_view.Bytes;
   if (!AppleAgxGpuvaG3GraphCreate(&process->Graph, process->BootstrapIpa,
                                   Args->Flags.SystemProcess != 0u)) {
     if (process->Graph.Uncertain) {

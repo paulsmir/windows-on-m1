@@ -8,6 +8,8 @@ struct fixture {
   AGX_GPUVA_V5_REQUEST request;
   AGX_GPUVA_V5_RESPONSE response;
   unsigned int commands[32], count;
+  unsigned long long range_base, range_bytes;
+  unsigned int range_flags;
 };
 
 static bool write64(void *opaque, unsigned offset, unsigned long long value) {
@@ -23,6 +25,11 @@ static bool write32(void *opaque, unsigned offset, unsigned int value) {
   if (offset != AGX_GPUVA_V5_OFFSET + AGX_GPUVA_V5_DOORBELL || value != 1u ||
       f->request.Version != AGX_GPUVA_V5_VERSION || f->count >= 32u) return false;
   f->commands[f->count++] = f->request.Command;
+  if (f->request.Command == AGX_GPUVA_V5_REGISTER_RANGE) {
+    f->range_base = f->request.AuxIpa;
+    f->range_bytes = f->request.TableIpa;
+    f->range_flags = f->request.Flags;
+  }
   memset(&f->response, 0, sizeof(f->response));
   f->response.Receipt = f->request.Sequence;
   f->response.Epoch = 7u;
@@ -96,5 +103,33 @@ int main(void) {
   assert(AppleAgxGpuvaG3GraphDestroy(&graph));
   assert(f.count == sizeof(order)/sizeof(order[0]));
   for (unsigned i=0;i<f.count;i++) assert(f.commands[i] == order[i]);
+  {
+    struct fixture local = {0};
+    APPLE_AGX_GPUVA_V5_CLIENT local_client;
+    APPLE_AGX_GPUVA_V5_IO local_io = {&local, write64, read64, write32, barrier};
+    APPLE_AGX_GPUVA_G3_GRAPH local_graph;
+    unsigned int page_grants = 0, range_revokes = 0;
+    assert(AppleAgxGpuvaV5ClientInit(&local_client, &local_io));
+    assert(AppleAgxGpuvaG3GraphInit(&local_graph, &local_client, 2u, 1u,
+                                    allocate, release, 0));
+    local_graph.SharedBackingGeneration = 0x20000000ULL;
+    local_graph.SharedBackingBytes = 56ULL * 1024 * 1024;
+    assert(AppleAgxGpuvaG3GraphCreate(&local_graph, 0x10000000ULL, false));
+    assert(local.commands[0] == AGX_GPUVA_V5_CREATE);
+    assert(local.commands[1] == AGX_GPUVA_V5_REGISTER_RANGE);
+    assert(local.range_base == 0x20000000ULL);
+    assert(local.range_bytes == 56ULL * 1024 * 1024);
+    assert(local.range_flags == 7u);
+    assert(AppleAgxGpuvaG3GraphRegisterTable(&local_graph, 0x10008000ULL, 2u));
+    assert(AppleAgxGpuvaG3GraphUpdateLeaf(&local_graph, 0x10008000ULL, 8u,
+        0x20000000ULL + 56ULL * 1024 * 1024 - 0x4000ULL, true));
+    assert(AppleAgxGpuvaG3GraphDestroy(&local_graph));
+    for (unsigned i = 0; i < local.count; ++i) {
+      page_grants += local.commands[i] == AGX_GPUVA_V5_REGISTER_BACKING ||
+                     local.commands[i] == AGX_GPUVA_V5_REGISTER_SHARED_BACKING;
+      range_revokes += local.commands[i] == AGX_GPUVA_V5_REVOKE_RANGE;
+    }
+    assert(page_grants == 0u && range_revokes == 1u);
+  }
   return 0;
 }

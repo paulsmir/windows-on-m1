@@ -44,6 +44,7 @@ BOOLEAN AdmissionGpuvaV5ClientOpen(ADMISSION_CONTEXT *context,
                                    APPLE_AGX_GPUVA_V5_CLIENT *client)
 {
   APPLE_AGX_GPUVA_V5_IO io;
+  unsigned long long observed_version = 0;
   if (context == NULL || context->BrokerBase == NULL || client == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL)
     return FALSE;
@@ -53,5 +54,11 @@ BOOLEAN AdmissionGpuvaV5ClientOpen(ADMISSION_CONTEXT *context,
   io.Read64 = AdmissionGpuvaRead64;
   io.Write32 = AdmissionGpuvaWrite32;
   io.Barrier = AdmissionGpuvaBarrier;
-  return AppleAgxGpuvaV5ClientInit(client, &io) ? TRUE : FALSE;
+  if (!AppleAgxGpuvaV5ClientInit(client, &io)) return FALSE;
+  if (!AppleAgxGpuvaV5ClientCheckAbi(client, &observed_version)) {
+    AdmissionRecordGpuvaBrokerAbi(context, observed_version);
+    return FALSE;
+  }
+  AdmissionRecordGpuvaBrokerAbi(context, observed_version);
+  return TRUE;
 }

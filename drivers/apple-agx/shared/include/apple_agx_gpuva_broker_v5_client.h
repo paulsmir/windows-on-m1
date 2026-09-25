@@ -19,6 +19,8 @@ typedef struct _APPLE_AGX_GPUVA_V5_CLIENT {
 
 bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *,
                                const APPLE_AGX_GPUVA_V5_IO *);
+bool AppleAgxGpuvaV5ClientCheckAbi(APPLE_AGX_GPUVA_V5_CLIENT *,
+                                   unsigned long long *ObservedVersion);
 bool AppleAgxGpuvaV5ClientCall(APPLE_AGX_GPUVA_V5_CLIENT *,
                                const AGX_GPUVA_V5_REQUEST *,
                                AGX_GPUVA_V5_RESPONSE *);

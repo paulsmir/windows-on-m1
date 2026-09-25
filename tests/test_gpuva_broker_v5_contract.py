@@ -84,6 +84,19 @@ class BrokerSpec:
 
 
 class BrokerV5ContractTests(unittest.TestCase):
+    def test_real_client_rejects_old_abi_before_command(self):
+        with tempfile.TemporaryDirectory(prefix="gpuva-abi-client-") as tmp:
+            binary = Path(tmp) / "client-test"
+            cmd = [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
+                   "-Werror", "-fsanitize=address,undefined", "-I",
+                   str(ROOT / "drivers/apple-agx/shared/include"),
+                   str(ROOT / "drivers/apple-agx/shared/tests/apple_agx_gpuva_broker_v5_client_test.c"),
+                   str(ROOT / "drivers/apple-agx/shared/src/apple_agx_gpuva_broker_v5_client.c"),
+                   str(ROOT / "m1n1_windows/src/hv_agx_gpuva_v5_mmio.c"),
+                   "-o", str(binary)]
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(binary)], check=True, timeout=10)
+
     def test_real_m1n1_retained_response_count(self):
         with tempfile.TemporaryDirectory(prefix="agx-retained-response-") as tmp:
             binary = Path(tmp) / "response-test"

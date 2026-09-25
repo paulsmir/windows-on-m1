@@ -19,9 +19,11 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
   void *MemoryContext;
   unsigned long long ProcessId, ProcessGeneration, RootIpa, NextGeneration;
   unsigned long long SharedBackingGeneration;
+  unsigned long long SharedBackingBytes;
   unsigned long long LeaseToken;
   APPLE_AGX_GPUVA_G3_NODE *Tables, *Parents, *Leaves, *Backings;
   unsigned int LastStatus, Created, Uncertain, JobInFlight, Slot;
+  unsigned int SharedGrantActive;
 } APPLE_AGX_GPUVA_G3_GRAPH;
 
 bool AppleAgxGpuvaG3GraphInit(APPLE_AGX_GPUVA_G3_GRAPH *,
