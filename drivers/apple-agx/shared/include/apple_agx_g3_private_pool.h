@@ -8,7 +8,21 @@
 #define APPLE_AGX_G3_PRIVATE_UNIT 0x10000u
 /* Global physical backing is independent of each process reservation. */
 #define APPLE_AGX_G3_PRIVATE_UNITS 1024u
-#define APPLE_AGX_G3_PROCESS_UNITS 128u
+/* EXP1116: 192 units (12 MiB). Two submissions in flight (EXP1093) left
+ * DWM's 128-unit budget (66-unit full-screen manager plus 7-11 units per
+ * scene) evicting a cached scene on nearly every miss; EXP1094 raised it
+ * while every process still held a 4 MiB heap and exhausted the pool.
+ * EXP1115's on-demand heaps leave ~500 of 1024 units free.
+ * EXP1139/EXP1140: with two submissions per context in flight, queued
+ * scenes are not cacheable and DWM's quota (the EXP1122-EXP1142 builds
+ * carried 128 units, not this branch's 192) forced 6734 pressure
+ * evictions (one in flight: 262); scene misses rose 0.45 % -> 9.7 % (29 %
+ * in a GDI-window drag), and each miss maps tables only after the
+ * process's queue drains. 246 units (~15.4 MiB) adds 54 units: still two
+ * 8 MiB extents, the same 18-unit remainder after a 66-unit manager and
+ * 27-unit full-screen scenes as 192 (quota refusals stay partial), and
+ * ~300 pool units left with today's load. */
+#define APPLE_AGX_G3_PROCESS_UNITS 246u
 #define APPLE_AGX_G3_PRIVATE_VA_BYTES 0x02000000ULL
 #define APPLE_AGX_G3_PRIVATE_VA_UNITS 512u
 /* The top 4 MiB of each process's private VA are the 32-block TVB heap
