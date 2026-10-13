@@ -1,5 +1,8 @@
 #include "render_admission.h"
 
+/* EXP1251 diagnostic build only: force the 64 KiB-block pool fallback. */
+#define ADMISSION_POOL_DIAG_CHUNKS_ONLY 1
+
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 /* M2-f2: segment 3 is a CPU-visible memory segment populated from Windows
  * memory this driver allocates at start (DXGK_SEGMENTFLAGS.
