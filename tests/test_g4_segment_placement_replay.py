@@ -37,9 +37,7 @@ SHIM = r"""
 #define ADMISSION_APERTURE_SEGMENT_SET 1u
 #define ADMISSION_MEMORY_APERTURE_SEGMENT 1u
 #define ADMISSION_MEMORY_POOL_SEGMENT 3u
-#define ADMISSION_MEMORY_GATE_SEGMENT 4u
 #define ADMISSION_POOL_SEGMENT_SET 4u
-#define ADMISSION_GATE_SEGMENT_SET 8u
 #define ADMISSION_ALLOCATION_ALIGNMENT 0x10000u
 #define ADMISSION_POOL_TAG 0u
 #define POOL_FLAG_NON_PAGED 0u
@@ -52,8 +50,7 @@ typedef unsigned UINT;
 typedef unsigned APPLE_AGX_U32;
 typedef long NTSTATUS;
 enum { STATUS_SUCCESS=0, STATUS_INVALID_PARAMETER=-1,
-       STATUS_NOT_SUPPORTED=-2, STATUS_INSUFFICIENT_RESOURCES=-3,
-       STATUS_NO_MEMORY=-4 };
+       STATUS_NOT_SUPPORTED=-2, STATUS_INSUFFICIENT_RESOURCES=-3 };
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DKMDT_GDISURFACE_TEXTURE 2u
 typedef struct { unsigned Type, Format; uint64_t Size; unsigned CpuVisible, Reserved; }
@@ -61,8 +58,7 @@ typedef struct { unsigned Type, Format; uint64_t Size; unsigned CpuVisible, Rese
 typedef struct { ADMISSION_ALLOCATION_DESCRIPTION Description; } ALLOCATION_OBJECT;
 typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
                  int WrittenPrimary, Presentation;
-                 unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
-                 ULONGLONG PoolReserved; }
+                 unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
@@ -84,20 +80,6 @@ static int AdmissionMemoryPoolView(const ADMISSION_CONTEXT *context,
                                    ADMISSION_SCANOUT_MEMORY_VIEW *view) {
   (void)context; memset(view, 0, sizeof(*view));
   return replay_pool_present;
-}
-/* M2-f8c: pool_windows.c reports whether the gate aperture follows the pool. */
-static int replay_gate_present;
-static int AdmissionMemoryPoolGate(const ADMISSION_CONTEXT *context) {
-  (void)context; return replay_gate_present;
-}
-/* M2-f5: pool_windows.c reserves a segment-3 allocation's pages. */
-static int replay_reserve_fail;
-static ULONGLONG replay_reserved;
-static int AdmissionMemoryPoolReserve(ADMISSION_CONTEXT *context, ULONGLONG bytes) {
-  (void)context;
-  if (replay_reserve_fail) return 0;
-  replay_reserved += bytes;
-  return 1;
 }
 typedef struct { unsigned Value, CpuVisible, AccessedPhysically; } WDDM_FLAGS;
 typedef struct {
@@ -151,10 +133,9 @@ static int AdmissionR105ParsePrivate(const void *data, unsigned bytes,
                                      ADMISSION_R105_OVERRIDE *override,
                                      ADMISSION_ALLOCATION_DESCRIPTION *desc,
                                      unsigned *class_id, unsigned *flags,
-                                     ADMISSION_WIN32_TRANSPORT_RESULT *result,
-                                     ULONGLONG maximum) {
+                                     ADMISSION_WIN32_TRANSPORT_RESULT *result) {
   (void)data; (void)bytes; (void)override; (void)desc; (void)class_id;
-  (void)flags; (void)result; (void)maximum; return 0;
+  (void)flags; (void)result; return 0;
 }
 static int AdmissionMemoryReady(int *memory) { return *memory != 0; }
 static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
@@ -168,17 +149,6 @@ static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
   *class_id = input->ClassId;
   *flags = 0;
   return AdmissionWin32TransportSuccess;
-}
-/* M2-f7: production bounds General BOs by segment 3 (render_win32_transport.c). */
-static ULONGLONG replay_general_maximum;
-static ULONGLONG AdmissionGeneralMaximumBytes(const ADMISSION_CONTEXT *context) {
-  (void)context; return replay_general_maximum;
-}
-static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidateEx(
-    const void *data, unsigned bytes, ADMISSION_ALLOCATION_DESCRIPTION *desc,
-    unsigned *class_id, unsigned *flags, ULONGLONG maximum) {
-  replay_general_maximum = maximum;
-  return AdmissionWin32AllocationCreateValidate(data, bytes, desc, class_id, flags);
 }
 static int AdmissionAllocationAlign64K(uint64_t size, uint64_t *aligned) {
   *aligned = (size + 0xffffu) & ~0xffffULL;
@@ -208,10 +178,6 @@ static void RtlZeroMemory(void *data, size_t bytes) { memset(data, 0, bytes); }
 static int AdmissionAllocationCreate(const ADMISSION_ALLOCATION_DESCRIPTION *desc,
                                      ALLOCATION_OBJECT *object) {
   object->Description = *desc;
-  return 1;
-}
-static int AdmissionAllocationDestroy(ALLOCATION_OBJECT *object) {
-  (void)object;
   return 1;
 }
 """
@@ -290,38 +256,10 @@ int main(void) {
   assert(info.PreferredSegment.SegmentId1 == 0u);
   assert(info.SupportedReadSegmentSet ==
          (ADMISSION_POOL_SEGMENT_SET | ADMISSION_APERTURE_SEGMENT_SET));
-  ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
-  /* M2-f8c (EXP1267): with the gate aperture present, it replaces the
-   * aperture in the set; no class BO fits it, so VidMm cannot demote one. */
-  replay_gate_present = 1;
-  replay_reserved = 0;
-  memset(&info, 0, sizeof(info));
-  info.pPrivateDriverData = &native;
-  info.PrivateDriverDataSize = sizeof(native);
-  assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
-  assert(info.PreferredSegment.SegmentId0 == ADMISSION_MEMORY_POOL_SEGMENT &&
-         info.PreferredSegment.SegmentId1 == 0u);
-  assert(info.SupportedReadSegmentSet ==
-         (ADMISSION_POOL_SEGMENT_SET | ADMISSION_GATE_SEGMENT_SET));
-  assert(!(info.SupportedReadSegmentSet & ADMISSION_APERTURE_SEGMENT_SET));
-  assert(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
-  replay_gate_present = 0;
   assert(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
   assert(!(info.SupportedReadSegmentSet & ADMISSION_LOCAL_SEGMENT_SET));
   assert(info.FlagsWddm2.CpuVisible == 1 && info.FlagsWddm2.AccessedPhysically == 0);
-  /* M2-f5: its pages were reserved at creation ... */
-  assert(replay_reserved == 0x10000u &&
-         ((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->PoolReserved == 0x10000u);
   ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
-  /* ... and a refused reservation is STATUS_NO_MEMORY from CreateAllocation,
-   * never a later paging failure. */
-  replay_reserve_fail = 1;
-  memset(&info, 0, sizeof(info));
-  info.pPrivateDriverData = &native;
-  info.PrivateDriverDataSize = sizeof(native);
-  assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_NO_MEMORY);
-  assert(replay_reserved == 0x10000u);
-  replay_reserve_fail = 0;
   native.CpuVisible = 0;
   memset(&info, 0, sizeof(info));
   info.pPrivateDriverData = &native;
