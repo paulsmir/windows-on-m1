@@ -7,6 +7,16 @@
 #include "apple_agx_g3_private_storage.h"
 #include "apple_agx_render_manager.h"
 #include "apple_agx_gpuva_g3_translation.h"
+#include "apple_agx_g13_compute_work.h"
+#include "apple_agx_present_job.h"
+/* render_backend_image.h: a KMD present blt compute job (G2 HW2b). */
+typedef struct _ADMISSION_PRESENT_COMPUTE {
+  APPLE_AGX_PRESENT_ARENA Arena;
+  APPLE_AGX_PRESENT_SURFACE Source, Destination;
+  APPLE_AGX_PRESENT_RECT SourceRect, DestinationRect;
+  APPLE_AGX_PRESENT_RECT Rects[APPLE_AGX_PRESENT_MAX_RECTS];
+  unsigned RectCount, Fill, Colour;
+} ADMISSION_PRESENT_COMPUTE;
 
 typedef int NTSTATUS;
 typedef int LONG;
@@ -20,6 +30,7 @@ typedef unsigned char *PUCHAR;
 typedef void *PVOID;
 typedef int KIRQL;
 #define _Use_decl_annotations_
+#define _ReturnAddress() ((void *)0)
 #define DISPATCH_LEVEL 2
 typedef void *HANDLE;
 typedef union { unsigned Value; struct { unsigned Other:1, Present:1, Other2:5, Resubmission:1, Reserved:24; }; } REPLAY_FLAGS;
@@ -68,6 +79,10 @@ typedef struct _ADMISSION_G3_STATE {
   int Lock;
   struct _ADMISSION_G3_PROCESS *ActiveProcess;
   unsigned ActiveFence,PrivateCompletionFence;
+  struct {
+    APPLE_AGX_G4_PRIVATE_HEADER_V5 Header;
+    unsigned char Command[APPLE_AGX_G4_NATIVE_MAX_BYTES];
+  } G4ReparseV5;
 } ADMISSION_G3_STATE;
 typedef struct _ADMISSION_RENDER_CONTEXT ADMISSION_RENDER_CONTEXT;
 typedef struct _ADMISSION_G3_PRIVATE_SCENE {
@@ -84,6 +99,7 @@ typedef struct _ADMISSION_G3_PRIVATE_SCENE {
 
 typedef struct _ADMISSION_G3_PROCESS {
   ULONGLONG PrivateVa;
+  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ADMISSION_G3_PRIVATE_SCENE *PrivateScenes;
@@ -114,7 +130,11 @@ typedef struct {
   unsigned PrivateDataBytes, PrivateDataStart, PrivateDataEnd;
   unsigned DmaStart, DmaEnd, DestinationIndex, DestinationBytes;
   ULONGLONG DestinationCpuToken, DestinationGpuVa, DestinationPhysical;
+  unsigned Kind;
 } ADMISSION_RENDER_PACKET_DESCRIPTION;
+#define ADMISSION_RENDER_PACKET_KIND_RENDER 0u
+#define ADMISSION_RENDER_PACKET_KIND_COMPUTE 1u
+#define ADMISSION_GPUVA_G3_JOB_VM_SLOT 1u
 typedef struct {
   unsigned State;
   ADMISSION_RENDER_PACKET_DESCRIPTION Description;
@@ -137,14 +157,25 @@ typedef struct {
   APPLE_AGX_G4_ATTACHMENT Attachment;
   unsigned char Render[sizeof(APPLE_AGX_G4_NATIVE_RENDER)];
   unsigned char Native[APPLE_AGX_G4_NATIVE_MAX_BYTES];
+  BOOLEAN Compute;
+  APPLE_AGX_G4_COMPUTE_ENVELOPE ComputeEnvelope;
+  BOOLEAN Present;
+  ADMISSION_PRESENT_COMPUTE PresentJob;
 } ADMISSION_G4_PENDING;
 typedef struct {
   APPLE_AGX_G4_PRIVATE_HEADER_V2 G4Header;
   unsigned char G4Command[APPLE_AGX_G4_NATIVE_MAX_BYTES];
   unsigned G4CommandBytes, G4Native, BoundFence;
   APPLE_AGX_G4_PRIVATE_LEASE G4Lease;
+  unsigned G4WithCompute;
+  APPLE_AGX_G4_NATIVE_COMPUTE G4PreludeCompute;
+  APPLE_AGX_G4_PROCESS_RANGE G4PreludePreemption;
   APPLE_AGX_RENDER_MANAGER_STATE *G4Manager;
   APPLE_AGX_RENDER_MANAGER_KEY G4ManagerKey;
+  unsigned G4Compute;
+  APPLE_AGX_G4_COMPUTE_ENVELOPE G4ComputeEnvelope;
+  unsigned PresentCompute;
+  ADMISSION_PRESENT_COMPUTE Present;
 } ADMISSION_BACKEND_IMAGE;
 typedef struct { unsigned DestinationBytes; } APPLE_AGX_EXP208_GDI_BINDING;
 typedef struct {
@@ -168,6 +199,9 @@ typedef struct {
     ULONGLONG LogicalIpa[4];
     unsigned LogicalSegment[4], LogicalFlags[4];
   } G4SubmitFailure;
+  /* EXP1210 receipt-only overlap counters (AdmissionDdiSubmitCommandVirtual). */
+  volatile int G4SubmitVirtualInFlight, G4SubmitVirtualFence, G4SubmitVirtualFlags;
+  struct { volatile int Preemptions, Overlaps, Submissions, Resubmissions; } G4PreemptOverlap;
   int SchedulerLock, SchedulerFaulted, RuntimeReady, RuntimeQueueable;
   APPLE_AGX_SCHEDULER Scheduler;
   ADMISSION_RENDER_PACKET RenderPacket;
@@ -179,6 +213,7 @@ typedef struct {
 struct _ADMISSION_RENDER_CONTEXT {
   volatile LONG GpuvaG3PrivateFence,GpuvaG3CancelFence,GpuvaG3CancelUncertain, GpuvaG3PreemptFence; BOOLEAN GpuvaG3Closing;
   volatile LONG GpuvaG3PrivateFence2,GpuvaG3CancelFence2,GpuvaG3PreemptFence2;
+  volatile LONG GpuvaG3CancelCaller, GpuvaG3CancelCaller2;
   ULONG GpuvaG3SecondFence;
   ULONGLONG GpuvaG3PrivateManagerGeneration;
   ADMISSION_G3_PROCESS *GpuvaG3Process;
@@ -250,9 +285,11 @@ static void AdmissionJobTimingStartWindows(ADMISSION_CONTEXT *a,
   (void)a;(void)c;(void)pid;(void)fence;(void)dma_bytes;
 }
 
-static int replay_irql, dispatches, bind_ok=1;
+static int replay_irql, dispatches, bind_ok=1, compute_preempt_mapped=1;
+static unsigned v5_dma_bytes;
 static int graph_begin_calls;
 static int output_mapped=1;
+static ULONGLONG output_va_only; static unsigned output_va_only_bytes;
 static ULONGLONG output_ipa=0x90001000ULL;
 static NTSTATUS scanout_status = STATUS_SUCCESS;
 static int receipt_queues;
@@ -273,6 +310,7 @@ static int InterlockedCompareExchange(volatile int *value, int exchange, int com
   int old=*value;if(old==compare)*value=exchange;return old;
 }
 static int InterlockedIncrement(volatile int *value) { return ++*value; }
+static int InterlockedDecrement(volatile int *value) { return --*value; }
 static int InterlockedExchange(volatile int *value, int exchange) {
   int old=*value;*value=exchange;return old;
 }
@@ -368,6 +406,11 @@ static int AdmissionBackendImageBindG4Submission(ADMISSION_BACKEND_IMAGE *image,
   if (!AppleAgxG4ComposeHeaderV2(&image->G4Header,&render,view->CommandVa,
           view->CommandBytes,view->ColorFormat,view->Process)) return 0;
   image->G4Lease=view->Lease;
+  image->G4WithCompute=view->HasCompute ? 1u : 0u;
+  if(view->HasCompute) {
+    image->G4PreludeCompute=view->Compute;
+    image->G4PreludePreemption=view->Preemption;
+  }
   memcpy(image->G4Command, view->Native, view->CommandBytes);
   image->G4CommandBytes=view->CommandBytes;
   image->G4Native=1;image->BoundFence=packet->Fence;return 1;
@@ -379,11 +422,29 @@ static int AppleAgxGpuvaG3GraphContainsRange(
     APPLE_AGX_GPUVA_G3_GRAPH *graph, ULONGLONG va, unsigned bytes) {
   return AppleAgxGpuvaG3GraphContainsRangeAccess(graph, va, bytes, 0);
 }
+static unsigned graph_begin_slot;
 static int AppleAgxGpuvaG3GraphBeginJob(APPLE_AGX_GPUVA_G3_GRAPH *graph,
-    unsigned slot) { (void)graph;(void)slot;++graph_begin_calls;return 1; }
+    unsigned slot) { (void)graph;graph_begin_slot=slot;++graph_begin_calls;return 1; }
 static int AdmissionBackendImageReleaseSubmission(
     ADMISSION_BACKEND_IMAGE *image, unsigned fence) {
-  (void)fence;image->G4Native=0;return 1;
+  (void)fence;image->G4Native=0;image->G4Compute=0;image->BoundFence=0;return 1;
+}
+static int AdmissionBackendImageBindG4Compute(ADMISSION_BACKEND_IMAGE *image,
+    unsigned fence, const APPLE_AGX_G4_COMPUTE_ENVELOPE *envelope) {
+  if(bind_hook)bind_hook();
+  if(!bind_ok || image->BoundFence || image->G4Native || image->G4Compute)
+    return 0;
+  memcpy(&image->G4ComputeEnvelope,envelope,sizeof(*envelope));
+  image->G4Compute=1;image->BoundFence=fence;return 1;
+}
+static int AdmissionBackendImageBindPresentCompute(ADMISSION_BACKEND_IMAGE *image,
+    unsigned fence, const ADMISSION_PRESENT_COMPUTE *present) {
+  if(bind_hook)bind_hook();
+  if(!bind_ok || image->BoundFence || image->G4Native || image->G4Compute ||
+     image->PresentCompute)
+    return 0;
+  memcpy(&image->Present,present,sizeof(*present));
+  image->PresentCompute=1;image->BoundFence=fence;return 1;
 }
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *adapter) {
   (void)adapter;++dispatches;
@@ -393,9 +454,19 @@ static int AppleAgxGpuvaG3GraphContainsRangeAccess(
     int write) {
   if (!graph || !bytes) return 0;
   if (va == 0x20000 && !write && bytes == 280) return 1;
+  /* D3D-G1: a v5 DMA buffer (compute prelude + the same render). */
+  if (va == 0x20000 && !write && v5_dma_bytes && bytes == v5_dma_bytes) return 1;
   if (va == 0x30000 && !write && bytes == 1) return 1;
+  /* G2 compute: CDM stream, writable 64 KiB context-store buffer. */
+  if (va == 0x50000 && !write && bytes == 0x40u) return 1;
+  if (va == 0x60000 && write && bytes == 0x10000u) return compute_preempt_mapped;
+  /* The parser probes the attachment's first byte; the whole output range
+   * is writable only while the output is mapped (M2-c VA-only outputs). */
   if (va == 0x40000000ULL && write &&
-      (bytes==1u || bytes==4096u)) return 1;
+      (bytes==1u || bytes==4096u)) return bytes == 1u || output_mapped;
+  /* M2-c: an output mapped writable outside the local reserve. */
+  if (output_va_only_bytes && va == output_va_only && write &&
+      bytes <= output_va_only_bytes) return 1;
   /* Mapped process ranges; EXP1115 checks only the backed heap prefix. */
   for(unsigned i=0;i<APPLE_AGX_G4_PROCESS_RANGE_COUNT;++i)
     if(va==ranges[i].Va && bytes<=ranges[i].Bytes && write)
@@ -617,6 +688,202 @@ static void phase5b_private_slots(void) {
   puts("phase 5b private slots: PASS");
 }
 
+/* G2: a compute envelope takes the render slot as a destination-less
+ * compute packet, binds only its envelope, re-proves it at BeginJob in the
+ * job VM slot, and queues behind a busy slot like a render job. */
+/* D3D-G1: a v5 render carries the compute command it waits on (Mesa
+ * agx_batch_submit: COMPUTE, attachments, RENDER with barriers NONE/1). The
+ * KMD binds both; BeginJob re-proves the prelude (its mappings and the bound
+ * copy) and refuses a stale, altered or dropped prelude before JOB_BEGIN. */
+static void render_compute_cases(ADMISSION_CONTEXT *adapter,
+    ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
+    ADMISSION_G3_PRIVATE_SCENE *scene, const PACKET *packet,
+    const APPLE_AGX_G4_PRIVATE_LEASE *lease, ULONGLONG dma_va) {
+  static struct {
+    APPLE_AGX_G4_PRIVATE_HEADER_V5 Header;
+    APPLE_AGX_G4_NATIVE_HEADER ComputeCommand;
+    APPLE_AGX_G4_NATIVE_COMPUTE Compute;
+    unsigned char Native[280];
+  } v5;
+  APPLE_AGX_G4_PRIVATE_HEADER_V3 v3;
+  APPLE_AGX_G4_PROCESS_RANGE preempt = {0x60000ULL, 0x10000u, 0u};
+  ADMISSION_BACKEND_IMAGE *image = &adapter->BackendImage;
+  PACKET render = *packet;
+  DXGKARG_SUBMITCOMMANDVIRTUAL args = {0};
+  const unsigned command_bytes = (unsigned)(sizeof(v5) - sizeof(v5.Header));
+  int begin_before;
+  assert(sizeof(v5) == sizeof(v5.Header) + sizeof(v5.ComputeCommand) +
+         sizeof(v5.Compute) + sizeof(v5.Native));
+  memset(&v5, 0, sizeof(v5));
+  memset(&v3, 0, sizeof(v3));
+  /* Retire the v3 job (fence 22) and free its scene. */
+  state->ActiveProcess = NULL; state->ActiveFence = 0u;
+  state->PrivateCompletionFence = 0u;
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  assert(AdmissionBackendImageReleaseSubmission(image, 22u));
+  image->G4Manager = NULL;
+  context->Object.FenceOutstanding = 0u; context->GpuvaG3SecondFence = 0u;
+  context->GpuvaG3PrivateFence = context->GpuvaG3PrivateFence2 = 0;
+  context->GpuvaG3CancelFence = context->GpuvaG3PreemptFence = 0;
+  scene->Started = scene->Queued = scene->Fence = scene->ResumeFence = 0u;
+  scene->Submitting = scene->ReleaseRequested = 0u;
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
+  render.Command.VdmBarrier = 0xffffu;
+  render.Command.CdmBarrier = 1u;
+  memcpy(v5.Native, &render.AttachCommand, sizeof(v5.Native));
+  v5.ComputeCommand.Type = APPLE_AGX_G4_COMPUTE;
+  v5.ComputeCommand.Size = sizeof(v5.Compute);
+  v5.Compute.CdmCtrlStreamBase = 0x50000ULL;
+  v5.Compute.CdmCtrlStreamEnd = 0x50040ULL;
+  assert(AppleAgxG4ComposeHeaderV3(&v3, &packet->Render, dma_va, command_bytes,
+      APPLE_AGX_G4_COLOR_BGRA8, ranges, lease));
+  assert(AppleAgxG4ComposeHeaderV5(&v5.Header, &v3, dma_va, command_bytes,
+      &preempt));
+  args.hContext = context;
+  args.pDmaBufferPrivateData = &v5;
+  args.DmaBufferPrivateDataSize = args.DmaBufferUmdPrivateDataSize = sizeof(v5);
+  args.DmaBufferVirtualAddress = dma_va;
+  args.DmaBufferSize = command_bytes;
+  args.SubmissionFenceId = 23u;
+  v5_dma_bytes = command_bytes;
+  /* A render that does not wait on the compute fails before any owner. */
+  memcpy(v5.Native + sizeof(render.AttachCommand) + sizeof(render.Attachment),
+         &packet->Command, sizeof(packet->Command));
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) ==
+         STATUS_INVALID_PARAMETER);
+  assert(!scene->Queued && !context->Object.FenceOutstanding);
+  memcpy(v5.Native + sizeof(render.AttachCommand) + sizeof(render.Attachment),
+         &render.Command, sizeof(render.Command));
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_SUCCESS);
+  assert(scene->Queued && scene->Fence == 23u);
+  assert(image->G4Native && image->G4WithCompute && image->BoundFence == 23u &&
+         image->G4CommandBytes == command_bytes &&
+         memcmp(image->G4Command, &v5.ComputeCommand, command_bytes) == 0 &&
+         memcmp(&image->G4PreludeCompute, &v5.Compute, sizeof(v5.Compute)) == 0 &&
+         image->G4PreludePreemption.Va == preempt.Va &&
+         image->G4PreludePreemption.Bytes == preempt.Bytes);
+  begin_before = graph_begin_calls;
+  /* The preemption buffer was unmapped after submit. */
+  compute_preempt_mapped = 0;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 23u) != STATUS_SUCCESS);
+  compute_preempt_mapped = 1;
+  /* The bound prelude no longer matches its stream copy. */
+  image->G4PreludeCompute.CdmCtrlStreamEnd += 4u;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 23u) != STATUS_SUCCESS);
+  image->G4PreludeCompute.CdmCtrlStreamEnd -= 4u;
+  image->G4PreludePreemption.Va = 0x70000ULL;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 23u) != STATUS_SUCCESS);
+  image->G4PreludePreemption.Va = preempt.Va;
+  /* A dropped prelude never runs the stream as a plain render. */
+  image->G4WithCompute = 0u;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 23u) != STATUS_SUCCESS);
+  image->G4WithCompute = 1u;
+  assert(graph_begin_calls == begin_before && !scene->Started);
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 23u) == STATUS_SUCCESS);
+  assert(graph_begin_calls == begin_before + 1 && scene->Started);
+  v5_dma_bytes = 0u;
+}
+
+static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
+    ADMISSION_RENDER_CONTEXT *context) {
+  APPLE_AGX_G4_COMPUTE_ENVELOPE e = {0};
+  APPLE_AGX_G4_PROCESS_RANGE preempt = {0x60000ULL, 0x10000u, 0u};
+  DXGKARG_SUBMITCOMMANDVIRTUAL args = {0};
+  const ADMISSION_RENDER_PACKET_DESCRIPTION *d = &adapter->RenderPacket.Description;
+  int begin_before, dispatch_before = dispatches;
+  state->ActiveProcess = NULL; state->ActiveFence = 0u;
+  state->PrivateCompletionFence = 0u;
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  adapter->BackendImage.G4Native = 0u; adapter->BackendImage.BoundFence = 0u;
+  adapter->BackendImage.G4Manager = NULL;
+  adapter->G4PendingCount = 0u; adapter->G4PendingHead = 0u;
+  context->Object.FenceOutstanding = 0u; context->GpuvaG3SecondFence = 0u;
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
+  assert(AppleAgxG4ComposeHeaderCompute(&e.Header, 0x20000ULL,
+      sizeof(e.Native) + sizeof(e.Compute), &preempt));
+  e.Native.Type = APPLE_AGX_G4_COMPUTE;
+  e.Native.Size = sizeof(e.Compute);
+  e.Compute.CdmCtrlStreamBase = 0x50000ULL;
+  e.Compute.CdmCtrlStreamEnd = 0x50040ULL;
+  args.hContext = context;
+  args.pDmaBufferPrivateData = &e;
+  args.DmaBufferPrivateDataSize = args.DmaBufferUmdPrivateDataSize = sizeof(e);
+  args.DmaBufferVirtualAddress = 0x20000ULL;
+  args.DmaBufferSize = sizeof(e.Native) + sizeof(e.Compute);
+  args.SubmissionFenceId = 40u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_SUCCESS);
+  assert(adapter->RenderPacket.State == AdmissionRenderPacketQueued &&
+         d->Kind == ADMISSION_RENDER_PACKET_KIND_COMPUTE && d->Fence == 40u &&
+         d->DestinationGpuVa == 0ULL && d->DestinationBytes == 0u &&
+         d->AllocationCount == 0u && d->DmaEnd == args.DmaBufferSize &&
+         d->PrivateDataToken == (ULONGLONG)(uintptr_t)&adapter->BackendImage.G4ComputeEnvelope &&
+         d->PrivateDataBytes == sizeof(e));
+  assert(adapter->BackendImage.G4Compute && adapter->BackendImage.BoundFence == 40u &&
+         memcmp(&adapter->BackendImage.G4ComputeEnvelope, &e, sizeof(e)) == 0);
+  assert(context->Object.FenceOutstanding == 40u &&
+         context->GpuvaG3DmaBufferVa == 0x20000ULL &&
+         context->GpuvaG3DmaBufferBytes == args.DmaBufferSize &&
+         dispatches == dispatch_before + 1 &&
+         adapter->Scheduler.LastSubmittedFence == 40u);
+  /* BeginJob re-proves the bound envelope against the current graph. */
+  begin_before = graph_begin_calls;
+  compute_preempt_mapped = 0;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) != STATUS_SUCCESS);
+  assert(graph_begin_calls == begin_before);
+  compute_preempt_mapped = 1;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) != STATUS_SUCCESS);
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_SUCCESS);
+  assert(graph_begin_calls == begin_before + 1 &&
+         graph_begin_slot == ADMISSION_GPUVA_G3_JOB_VM_SLOT);
+  state->ActiveProcess = NULL; state->ActiveFence = 0u;
+  assert(AppleAgxSchedulerActivateFence(&adapter->Scheduler, 0u, 0u, 40u));
+  assert(AppleAgxSchedulerCompleteActiveFence(&adapter->Scheduler, 0u, 0u, 40u));
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  context->Object.FenceOutstanding = 0u;
+  assert(AdmissionBackendImageReleaseSubmission(&adapter->BackendImage, 40u));
+  /* Refusals happen before any fence or slot owner. */
+  args.SubmissionFenceId = 41u;
+  e.Header.Preemption.Va = 0x70000ULL;
+  adapter->G4SubmitFailureClaim = 0;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_INVALID_PARAMETER);
+  assert(adapter->G4SubmitFailure.Branch == 9u &&
+         adapter->G4SubmitFailure.DownstreamStatus == AppleAgxG4ParseUnmapped &&
+         adapter->G4SubmitFailure.Kind == AppleAgxG4AccessComputePreemption);
+  e.Header.Preemption.Va = 0x60000ULL;
+  args.DmaBufferUmdPrivateDataSize = sizeof(e) - 8u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_INVALID_PARAMETER);
+  args.DmaBufferUmdPrivateDataSize = sizeof(e);
+  e.Compute.Helper.Binary = 0x100u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_INVALID_PARAMETER);
+  e.Compute.Helper.Binary = 0u;
+  bind_ok = 0;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_INVALID_PARAMETER);
+  bind_ok = 1;
+  assert(adapter->RenderPacket.State == AdmissionRenderPacketEmpty &&
+         context->Object.FenceOutstanding == 0u && !adapter->BackendImage.G4Compute &&
+         context->GpuvaG3DmaBufferVa == 0ULL);
+  /* A busy slot queues the compute job; the worker binds it in order. */
+  adapter->RuntimeQueueable = 1;
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued; /* stand-in */
+  args.SubmissionFenceId = 42u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, context, &args) == STATUS_SUCCESS);
+  assert(adapter->G4PendingCount == 1u &&
+         adapter->G4Pending[adapter->G4PendingHead].Compute &&
+         adapter->G4Pending[adapter->G4PendingHead].Packet.Kind ==
+             ADMISSION_RENDER_PACKET_KIND_COMPUTE &&
+         memcmp(&adapter->G4Pending[adapter->G4PendingHead].ComputeEnvelope,
+                &e, sizeof(e)) == 0);
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  assert(AdmissionG4PendingBindHead(adapter));
+  assert(adapter->G4PendingCount == 0u &&
+         adapter->RenderPacket.State == AdmissionRenderPacketQueued &&
+         d->Fence == 42u && d->Kind == ADMISSION_RENDER_PACKET_KIND_COMPUTE &&
+         adapter->BackendImage.G4Compute && adapter->BackendImage.BoundFence == 42u &&
+         context->GpuvaG3DmaBufferVa == 0x20000ULL);
+  adapter->RuntimeQueueable = 0;
+  puts("g2 compute envelope admission: PASS");
+}
+
 int main(void) {
   PACKET packet = {0};
   phase5b_private_slots();
@@ -804,7 +1071,10 @@ int main(void) {
   output_mapped = 0;
   assert(AdmissionDdiSubmitCommandVirtual(&adapter, &args) ==
          STATUS_INVALID_PARAMETER);
-  assert(adapter.G4SubmitFailure.Subsite == AppleAgxG4FailureOutput);
+  /* M2-c: the output is reached by VA; an unmapped output range is refused
+   * at the parser's writable-attachment check. */
+  assert(adapter.G4SubmitFailure.Subsite == AppleAgxG4FailureAccess);
+  assert(adapter.G4SubmitFailure.Kind == AppleAgxG4AccessAttachment);
   output_mapped = 1;
   packet.Header.Base.Magic = APPLE_AGX_G4_PRIVATE_MAGIC;
   adapter.G4SubmitFailureClaim = 0;
@@ -982,7 +1252,16 @@ int main(void) {
   assert(AdmissionG4SubmitVirtualEnvelope(&adapter,&context,&args)!=STATUS_SUCCESS);
   scene.Started=0;
   context.GpuvaG3PreemptFence=0;
+  adapter.G4SubmitFailureClaim=0;
   assert(AdmissionG4SubmitVirtualEnvelope(&adapter,&context,&args)!=STATUS_SUCCESS);
+  /* EXP1210: the refusal names the missing preempt mark (bit 16 only) and
+   * records the scene and slots. */
+  assert(adapter.G4SubmitFailure.Subsite==0x201u &&
+         adapter.G4SubmitFailure.AccessBytes==(1u<<16));
+  assert(adapter.G4SubmitFailure.LogicalIpa[0]==21u &&
+         adapter.G4SubmitFailure.LogicalSegment[0]==(1u|16u) && /* Queued, ReleaseRequested */
+         adapter.G4SubmitFailure.LogicalIpa[1]==21u &&
+         adapter.G4SubmitFailure.LogicalIpa[2]==0u);
   context.GpuvaG3PreemptFence=21;
   args.SubmissionFenceId=21;
   assert(AdmissionG4SubmitVirtualEnvelope(&adapter,&context,&args)!=STATUS_SUCCESS);
@@ -1035,6 +1314,9 @@ int main(void) {
   assert(adapter.BackendImage.G4ManagerKey.Backing[2].Va==scene.Storage.Ranges[2].Va);
   assert(adapter.BackendImage.G4ManagerKey.Backing[2].Bytes==
       process.PrivateManager.Blocks*0x20000u);
+  render_compute_cases(&adapter, &state, &context, &scene, &packet, &lease,
+                       args.DmaBufferVirtualAddress);
+  compute_cases(&adapter, &state, &context);
   puts("g4_submit_virtual_replay: PASS");
   return 0;
 }
