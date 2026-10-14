@@ -1329,6 +1329,8 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* M2-f8c: TRUE while the gate aperture (segment 4) follows the pool. */
+BOOLEAN AdmissionMemoryPoolGate(_In_opt_ const ADMISSION_CONTEXT *Context);
 BOOLEAN AdmissionMemoryPoolView(_In_opt_ const ADMISSION_CONTEXT *Context,
                                 _Out_ ADMISSION_SCANOUT_MEMORY_VIEW *View);
 /* M2-f3: the demand pool's granule state under its lock; NULL (no lock
