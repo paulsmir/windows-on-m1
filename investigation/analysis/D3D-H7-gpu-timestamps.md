@@ -1,6 +1,6 @@
 # D3D H7: offline GPU timestamp contract
 
-Status: **ABI and host validator only; v6 submission is refused by the KMD.**
+Status: **ABI, host validator, and gated byte patch helpers only; v6 submission is refused by the KMD.**
 No hardware run, package, INF, or firmware write was made in this phase.
 
 ## Sources and observed contract
@@ -52,13 +52,36 @@ that path. The current UMD and winsys do not produce v6.
 
 ## Firmware gate and smallest checkpoint
 
-`APPLE_AGX_G4_J313_USER_TIMESTAMP_FW_WRITE` is defined in
-`drivers/apple-agx/shared/include/apple_agx_g4_timestamp.h`, default **0**.
-It is a future gate, with no write site enabled. The J313 G13/V13_5 command
-field offsets and Timestamp micro-operation layout have not been established
-in this repository. Asahi's versioned Rust structures demonstrate the
-semantic fields but are not numeric offsets for this project's generated
-firmware image. No value is guessed here.
+`APPLE_AGX_G4_J313_USER_TIMESTAMP_FW_WRITE` remains default **0**. The gated
+helpers patch private work images from `AppleAgxG4TimestampAcquire` pointers;
+the KMD never calls them. All addresses are 64-bit GPU VAs written little
+endian, low 32 bits followed by high 32 bits (`apple_agx_g4_builder.c`,
+`g4_put64`). The command layout is G13/V13_5, not a general AGX ABI.
+
+| Command / field | Byte offset | Primary source and local cross-check |
+| --- | ---: | --- |
+| Render TA start / end | `0x5cc` / `0x5d4` | m1n1 `cmdqueue.py:358-359`, `microsequence.py:31-34`; Asahi `fw/vertex.rs:160-164`, `fw/job.rs:120-123`; retained relocation object 19 to objects 34/35 at `apple_agx_render_template.generated.c:1910-1911` (1484/1492 decimal). |
+| Render 3D start / end | `0x930` / `0x938` | m1n1 `cmdqueue.py:278-279`, `microsequence.py:31-34`; Asahi `fw/fragment.rs:262-266`, `fw/job.rs:120-123`; retained relocation object 18 to objects 32/33 at `apple_agx_render_template.generated.c:1883-1884` (2352/2360 decimal). |
+| Compute start / end | `0x2c8` / `0x2d0` | m1n1 `cmdqueue.py:181-183`, `microsequence.py:31-34`; Asahi `fw/compute.rs:83-87`, `fw/job.rs:120-123`; local `apple_agx_g13_compute_work.c:48-80` puts client sequence at `0x2d8` after the two pointers. |
+| Timestamp micro-operation | `0x00` header, `0x04` command-time pointer, `0x0c` timestamp-pointers pointer, `0x14` update pointer, `0x1c` queue pointer, `0x24` user-pointers pointer, `0x2c` V13_5 extra pointer, `0x34` UUID, `0x38` padding; size `0x3c` | m1n1 `microsequence.py:911-930`; Asahi `fw/microseq.rs:26,117-122,153-168`. Header opcode `0x19`; flag is bit 31 (header bytes `19 00 00 80` when set). The retained render template contains `0x19` operations (`apple_agx_render_template.generated.c:38-47`), but this phase does not rewrite them. |
+
+The generated render relocation rows prove the *actual* TA/3D byte offsets;
+the Rust field order and m1n1 construct order independently explain each
+start/end pair. The compute offsets follow the same field order and the local
+client-sequence write at `0x2d8`; there is no retained compute template.
+The local compute microsequence currently has no Timestamp operation
+(`apple_agx_g13_compute_work.c:90-100`), so pointer patching alone cannot
+make compute timestamps execute.
+
+For G3 virtual submit, identity must be resolved under `state->Lock` to an
+allocation owned by the submitting `ADMISSION_G3_PROCESS`, with a writable
+mapping in that process held until `SubmissionFenceId` retires. The current
+`AdmissionG4GraphAccessTyped` only checks graph VA access
+(`gpuva_g3_windows.c:3205-3221`), and the packet uses one opaque
+`AllocationToken` for the context because the G3 path has no allocation list
+(`gpuva_g3_windows.c:4143-4152`). A future identity table/hold must release
+on normal completion, fault, cancellation, and reset. Until then the explicit
+v6 rejection at `gpuva_g3_windows.c:4070-4075` stays in force.
 
 The smallest subsequent hardware checkpoint, after KMD identity and firmware
 layout are established and offline tested, is one render job with two distinct
@@ -74,9 +97,9 @@ the recorded known-good recovery artifact and ordinary Code28 profile.
 1. What stable allocation identity can G3 virtual submit resolve and pin under
    its lock, and where must its retirement hold be released on every fault,
    cancellation, and reset path?
-2. What are the numeric J313 G13/V13_5 user pointer and Timestamp operation
-   offsets in the generated firmware structure, including vertex, fragment,
-   and compute work? The current template object list is insufficient.
+2. Where will a future compute microsequence insert its two Timestamp
+   operations, and what per-command pointer/extra-field values does J313
+   firmware require? The encoding is known; execution is untested.
 3. Does J313 write nanoseconds, raw 24 MHz ticks, or another unit? Does reset
    or power cycling make a D3D timestamp interval disjoint?
 4. Is Mesa's identical compute start/end offset deliberate? A separate end

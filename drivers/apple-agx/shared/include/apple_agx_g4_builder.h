@@ -4,6 +4,20 @@
 #include "apple_agx_g4_submit.h"
 #include "apple_agx_render_template.h"
 #include "apple_agx_exp208_adapter.h"
+#include "apple_agx_g4_timestamp.h"
+
+#if APPLE_AGX_G4_J313_USER_TIMESTAMP_FW_WRITE
+/* Pointers must come from AppleAgxG4TimestampAcquire and remain held until
+ * the submitting fence retires. These helpers only patch a private image. */
+APPLE_AGX_BOOL AppleAgxG4PatchRenderTimestampPointers(
+    const APPLE_AGX_G4_USER_TIMESTAMP *Descriptor,
+    const APPLE_AGX_G4_USER_TIMESTAMP_POINTERS *Pointers,
+    APPLE_AGX_EXP208_RELOCATION_OBJECT *Objects, APPLE_AGX_U32 ObjectCount);
+APPLE_AGX_BOOL AppleAgxG4PatchComputeTimestampPointers(
+    const APPLE_AGX_G4_USER_TIMESTAMP *Descriptor,
+    const APPLE_AGX_G4_USER_TIMESTAMP_POINTERS *Pointers,
+    unsigned char *Work, APPLE_AGX_U32 WorkBytes);
+#endif
 
 /* Bind the source-backed scene allocations to the rebased firmware objects.
  * The caller retains ownership of all VidMm process ranges and must apply

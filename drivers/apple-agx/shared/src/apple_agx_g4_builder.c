@@ -196,6 +196,51 @@ static void g4_put64(unsigned char *p, APPLE_AGX_U64 value) {
   g4_put32(p, (APPLE_AGX_U32)value);
   g4_put32(p + 4u, (APPLE_AGX_U32)(value >> 32));
 }
+#if APPLE_AGX_G4_J313_USER_TIMESTAMP_FW_WRITE
+static APPLE_AGX_BOOL g4_timestamp_pointers_valid(
+    const APPLE_AGX_G4_USER_TIMESTAMP *descriptor,
+    const APPLE_AGX_G4_USER_TIMESTAMP_POINTERS *pointers,
+    APPLE_AGX_U32 flags) {
+  return descriptor && pointers && descriptor->AllocationIdentity &&
+      descriptor->Flags == flags &&
+      !(descriptor->StartOffset & 7u) && !(descriptor->EndOffset & 7u) &&
+      descriptor->StartOffset != descriptor->EndOffset &&
+      pointers->Start >= 0x10000ULL && pointers->End >= 0x10000ULL &&
+      pointers->Start < (1ULL << 39) && pointers->End < (1ULL << 39) &&
+      !(pointers->Start & 7ULL) && !(pointers->End & 7ULL) &&
+      (pointers->Start - descriptor->StartOffset) ==
+          (pointers->End - descriptor->EndOffset);
+}
+
+APPLE_AGX_BOOL AppleAgxG4PatchRenderTimestampPointers(
+    const APPLE_AGX_G4_USER_TIMESTAMP *descriptor,
+    const APPLE_AGX_G4_USER_TIMESTAMP_POINTERS *pointers,
+    APPLE_AGX_EXP208_RELOCATION_OBJECT *objects, APPLE_AGX_U32 count) {
+  if (!g4_timestamp_pointers_valid(descriptor, pointers,
+          APPLE_AGX_G4_TIMESTAMP_RENDER) || !objects ||
+      count < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT ||
+      !objects[18].Data || objects[18].Size < 0x940u ||
+      !objects[19].Data || objects[19].Size < 0x5dcu)
+    return APPLE_AGX_FALSE;
+  g4_put64(objects[18].Data + 0x930u, pointers->Start);
+  g4_put64(objects[18].Data + 0x938u, pointers->End);
+  g4_put64(objects[19].Data + 0x5ccu, pointers->Start);
+  g4_put64(objects[19].Data + 0x5d4u, pointers->End);
+  return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxG4PatchComputeTimestampPointers(
+    const APPLE_AGX_G4_USER_TIMESTAMP *descriptor,
+    const APPLE_AGX_G4_USER_TIMESTAMP_POINTERS *pointers,
+    unsigned char *work, APPLE_AGX_U32 bytes) {
+  if (!g4_timestamp_pointers_valid(descriptor, pointers,
+          APPLE_AGX_G4_TIMESTAMP_COMPUTE) || !work || bytes < 0x2d8u)
+    return APPLE_AGX_FALSE;
+  g4_put64(work + 0x2c8u, pointers->Start);
+  g4_put64(work + 0x2d0u, pointers->End);
+  return APPLE_AGX_TRUE;
+}
+#endif
 static APPLE_AGX_BOOL g4_patch_buffer_manager(
     const APPLE_AGX_G4_NATIVE_RENDER *render,
     const APPLE_AGX_G4_PROCESS_RANGE *process, APPLE_AGX_U32 backed,
