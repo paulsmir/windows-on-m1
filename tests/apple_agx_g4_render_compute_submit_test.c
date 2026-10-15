@@ -159,6 +159,31 @@ int main(void) {
   /* The v5 entry point needs the KMD's preemption requirement. */
   assert(AppleAgxG4ParseSubmitComputeEx(&p, sizeof(p), sizeof(p), DMA_VA, DMA_BYTES,
       0u, access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  /* v6 keeps the native v5 bytes and adds a separate allocation descriptor. */
+  {
+    struct {
+      APPLE_AGX_G4_PRIVATE_HEADER_V6 Header;
+      unsigned char Native[DMA_BYTES];
+    } q;
+    memset(&q, 0, sizeof(q));
+    q.Header.V5 = p.Header;
+    q.Header.V5.V3.V2.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP;
+    q.Header.V5.V3.V2.Base.HeaderBytes = sizeof(q.Header);
+    q.Header.Timestamp.AllocationIdentity = 7;
+    q.Header.Timestamp.StartOffset = 8;
+    q.Header.Timestamp.EndOffset = 16;
+    q.Header.Timestamp.Flags = APPLE_AGX_G4_TIMESTAMP_RENDER;
+    memcpy(q.Native, &p.ComputeHeader, DMA_BYTES);
+    assert(AppleAgxG4ParseSubmitComputeEx(&q, sizeof(q), sizeof(q), DMA_VA,
+        DMA_BYTES, PREEMPT, access_ex, &s, &v, &f) == AppleAgxG4ParseOk);
+    assert(v.Timestamp.AllocationIdentity == 7 && v.Timestamp.StartOffset == 8);
+    q.Header.Timestamp.Flags = APPLE_AGX_G4_TIMESTAMP_COMPUTE;
+    assert(AppleAgxG4ParseSubmitComputeEx(&q, sizeof(q), sizeof(q), DMA_VA,
+        DMA_BYTES, PREEMPT, access_ex, &s, &v, &f) == AppleAgxG4ParseOk);
+    q.Header.Timestamp.StartOffset = 9;
+    assert(AppleAgxG4ParseSubmitComputeEx(&q, sizeof(q), sizeof(q), DMA_VA,
+        DMA_BYTES, PREEMPT, access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  }
   /* A v3 render through the v5 entry point: no compute. */
   {
     struct {

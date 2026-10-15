@@ -21,6 +21,7 @@
  */
 #ifndef APPLE_AGX_G4_SUBMIT_H
 #define APPLE_AGX_G4_SUBMIT_H
+#include "apple_agx_g4_timestamp.h"
 
 #define APPLE_AGX_G4_PRIVATE_MAGIC 0x34584741u /* "AGX4" */
 #define APPLE_AGX_G4_PRIVATE_VERSION 1u
@@ -34,6 +35,9 @@
  * RENDER {vdm NONE, cdm 1}); the v3 header plus the compute preemption
  * buffer of v4. */
 #define APPLE_AGX_G4_PRIVATE_VERSION_RENDER_COMPUTE 5u
+/* H7: v6 retains the v5 geometry and adds a private timestamp allocation
+ * descriptor. Native drm_asahi command bytes are unchanged. */
+#define APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP 6u
 #define APPLE_AGX_G4_PROCESS_RANGE_COUNT 9u
 #define APPLE_AGX_G4_NATIVE_MAX_BYTES 4096u
 #define APPLE_AGX_G4_RENDER 0u
@@ -185,6 +189,10 @@ typedef struct {
   APPLE_AGX_G4_PRIVATE_HEADER_V3 V3;
   APPLE_AGX_G4_PROCESS_RANGE Preemption;
 } APPLE_AGX_G4_PRIVATE_HEADER_V5;
+typedef struct {
+  APPLE_AGX_G4_PRIVATE_HEADER_V5 V5;
+  APPLE_AGX_G4_USER_TIMESTAMP Timestamp;
+} APPLE_AGX_G4_PRIVATE_HEADER_V6;
 /* The whole compute envelope as the UMD writes it into the DMA private data
  * (header, then the native command it copies from its DMA buffer) and as the
  * KMD keeps it for the job it builds. */
@@ -467,6 +475,7 @@ typedef struct {
   int HasCompute;
   APPLE_AGX_G4_NATIVE_COMPUTE Compute;
   APPLE_AGX_G4_PROCESS_RANGE Preemption;
+  APPLE_AGX_G4_USER_TIMESTAMP Timestamp;
 } APPLE_AGX_G4_SUBMIT_VIEW;
 
 /* G2: a validated compute envelope. */

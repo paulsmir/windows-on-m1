@@ -188,6 +188,7 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
   APPLE_AGX_G4_PRIVATE_HEADER_V2 header_v2 = {0};
   APPLE_AGX_G4_PRIVATE_HEADER_V3 header_v3 = {0};
   APPLE_AGX_G4_PRIVATE_HEADER_V5 header_v5 = {0};
+  APPLE_AGX_G4_PRIVATE_HEADER_V6 header_v6 = {0};
   APPLE_AGX_G4_NATIVE_HEADER native_header;
   APPLE_AGX_G4_NATIVE_COMPUTE compute = {0};
   const unsigned char *bytes = (const unsigned char *)private_data;
@@ -203,7 +204,8 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
       dma_bytes == 0u || dma_bytes > APPLE_AGX_G4_NATIVE_MAX_BYTES ||
       !valid_va(dma_va, dma_bytes)) return AppleAgxG4ParseInvalid;
   memcpy(&header, bytes, sizeof(header));
-  with_compute = header.Version == APPLE_AGX_G4_PRIVATE_VERSION_RENDER_COMPUTE;
+  with_compute = header.Version == APPLE_AGX_G4_PRIVATE_VERSION_RENDER_COMPUTE ||
+      header.Version == APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP;
   /* D3D-G1: only the v5 entry point (which knows the KMD's preemption
    * requirement) admits a render carrying a compute command. */
   if (header.Magic == APPLE_AGX_G4_PRIVATE_MAGIC && with_compute && !preempt_bytes)
@@ -213,7 +215,8 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
        header.Version != APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA &&
        header.Version != APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA &&
        !with_compute) ||
-      header.HeaderBytes != (with_compute ? sizeof(header_v5) :
+      header.HeaderBytes != (header.Version == APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP ?
+          sizeof(header_v6) : with_compute ? sizeof(header_v5) :
           header.Version == APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA ?
           sizeof(header_v3) : header.Version ==
           APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA ?
@@ -234,6 +237,18 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
         return AppleAgxG4ParseInvalid;
       memcpy(&header_v3,bytes,sizeof(header_v3));
       if (with_compute) memcpy(&header_v5,bytes,sizeof(header_v5));
+      if (header.Version == APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP) {
+        memcpy(&header_v6, bytes, sizeof(header_v6));
+        /* Allocation identity and mapping are checked by the KMD resolver,
+         * not by native command parsing. Reject malformed descriptors here. */
+        if (!header_v6.Timestamp.AllocationIdentity ||
+            (header_v6.Timestamp.Flags != APPLE_AGX_G4_TIMESTAMP_RENDER &&
+             header_v6.Timestamp.Flags != APPLE_AGX_G4_TIMESTAMP_COMPUTE) ||
+            (header_v6.Timestamp.StartOffset & 7u) ||
+            (header_v6.Timestamp.EndOffset & 7u) ||
+            header_v6.Timestamp.StartOffset == header_v6.Timestamp.EndOffset)
+          return AppleAgxG4ParseInvalid;
+      }
       if (!header_v3.Lease.ManagerId || !header_v3.Lease.ManagerGeneration ||
           !header_v3.Lease.SceneId || !header_v3.Lease.SceneGeneration)
         return AppleAgxG4ParseInvalid;
@@ -351,6 +366,8 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
     view->Compute = compute;
     view->Preemption = header_v5.Preemption;
   }
+  if (header.Version == APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP)
+    view->Timestamp = header_v6.Timestamp;
   return AppleAgxG4ParseOk;
 }
 

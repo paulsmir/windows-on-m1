@@ -4064,6 +4064,14 @@ static NTSTATUS AdmissionG4SubmitVirtualEnvelope(
   if (args->pDmaBufferPrivateData && args->DmaBufferUmdPrivateDataSize>=sizeof(private_header) &&
       args->DmaBufferPrivateDataSize>=args->DmaBufferUmdPrivateDataSize) {
     RtlCopyMemory(&private_header,args->pDmaBufferPrivateData,sizeof(private_header));
+    /* H7: the host parser can decode v6, but this path has no trustworthy
+     * allocation-identity resolver or retirement hold yet. Never schedule a
+     * timestamp submission using only the caller's descriptor. */
+    if (private_header.Version==APPLE_AGX_G4_PRIVATE_VERSION_USER_TIMESTAMP) {
+      ExReleaseFastMutex(&state->Lock);
+      return AdmissionG4SubmitReject(adapter,context,args,
+          AdmissionG4RejectEnvelopeState,STATUS_NOT_SUPPORTED,0u,TRUE);
+    }
     /* D3D-G1: a v5 render (compute prelude) starts with the v3 header. */
     if ((private_header.Version==APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA ||
          private_header.Version==APPLE_AGX_G4_PRIVATE_VERSION_RENDER_COMPUTE) &&

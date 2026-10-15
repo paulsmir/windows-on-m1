@@ -1,0 +1,83 @@
+# D3D H7: offline GPU timestamp contract
+
+Status: **ABI and host validator only; v6 submission is refused by the KMD.**
+No hardware run, package, INF, or firmware write was made in this phase.
+
+## Sources and observed contract
+
+- Asahi resolves render vertex and fragment timestamp handles before job
+  construction (`/Volumes/pwdev/public_windows/.local/reference/asahi-linux-asahi/drivers/gpu/drm/asahi/queue/render.rs:222-228`); compute does likewise (`queue/compute.rs:68-70`). Its common resolver treats handle zero as absent and checks that an 8-byte target fits a timestamp mapping (`queue/common.rs:14-42`).
+- Asahi adds start and end Timestamp micro-operations around render fragment
+  work (`queue/render.rs:525-559`) and compute work (`queue/compute.rs:164-195`),
+  then places `user_timestamp_pointers` in its work command
+  (`queue/render.rs:923-927`, `queue/compute.rs:347-351`). Mesa passes render
+  vertex-start and fragment-end offsets (`/Volumes/pwdev/public_windows/.local/reference/mesa/src/gallium/drivers/asahi/agx_pipe.c:1424-1429`). Its compute path currently uses `comp_start` for both offsets (`agx_pipe.c:1539-1543`); that is not adopted here.
+- This project's native parser rejects native timestamp handles
+  (`drivers/apple-agx/shared/src/apple_agx_g4_submit.c:76-84,136-141`).
+  Its G13 compute microsequence has no Timestamp operation
+  (`drivers/apple-agx/shared/src/apple_agx_g13_compute_work.c:90-100`).
+  The retained render image names user timestamp objects 32-35
+  (`drivers/apple-agx/shared/src/apple_agx_render_template.generated.c:1741-1744`),
+  but object names alone do not establish the writable pointer fields or
+  micro-operation offsets for this J313 image.
+
+## Private ABI and ownership
+
+Private submit version 6 appends `APPLE_AGX_G4_USER_TIMESTAMP` to the v5
+header. It contains an opaque allocation identity, two byte offsets, and a
+render/compute flag. Native Asahi command bytes are unchanged. Versions 1-5
+retain their existing sizes and parser paths. The host parser checks descriptor
+shape; the portable validator calls a KMD supplied resolver for the identity,
+mapped GPU VA, and allocation extent, checks both aligned 8-byte targets,
+and holds the identity through an exact retirement fence. The slot refuses
+reuse before retirement. The resolver must verify writable mapping in the
+submitting process and hold the allocation against teardown; a raw user VA
+cannot substitute for this check.
+
+UMD owns query storage, descriptor production, and fence association. KMD
+owns allocation identity, residency, writable mapping, resolved GPU pointers,
+retirement, and reset cleanup. Firmware owns the write at execution. m1n1 and
+Mu provide the GPU launch environment but neither owns per-query slots.
+Windows query reporting must wait for the associated fence; frequency and
+disjoint state cannot be changed from their current conservative behavior
+until actual GPU timestamp units and continuity are measured.
+
+The current G3 virtual submit has no allocation-list member
+(`drivers/apple-agx/render-admission/src/gpuva_g3_windows.c:4143-4152`), and
+its graph access check proves VA permissions but not allocation identity
+(`gpuva_g3_windows.c:3205-3221`). Therefore its v6 admission is explicitly
+refused. The portable resolver and parser cannot safely authorize execution
+until KMD allocation identity, mapping hold, and retirement are wired into
+that path. The current UMD and winsys do not produce v6.
+
+## Firmware gate and smallest checkpoint
+
+`APPLE_AGX_G4_J313_USER_TIMESTAMP_FW_WRITE` is defined in
+`drivers/apple-agx/shared/include/apple_agx_g4_timestamp.h`, default **0**.
+It is a future gate, with no write site enabled. The J313 G13/V13_5 command
+field offsets and Timestamp micro-operation layout have not been established
+in this repository. Asahi's versioned Rust structures demonstrate the
+semantic fields but are not numeric offsets for this project's generated
+firmware image. No value is guessed here.
+
+The smallest subsequent hardware checkpoint, after KMD identity and firmware
+layout are established and offline tested, is one render job with two distinct
+sentinel-filled 64-bit targets. Record pre-submit bytes, post-fence bytes,
+completion status, and two physical-counter readings. A pass requires both
+targets to change during GPU execution, ordered start <= end, without a reset.
+Compare their delta to a 24 MHz counter and to nanoseconds (1 GHz), without
+assuming either unit. On failure, collect the first receipt/dump and restore
+the recorded known-good recovery artifact and ordinary Code28 profile.
+
+## Open questions
+
+1. What stable allocation identity can G3 virtual submit resolve and pin under
+   its lock, and where must its retirement hold be released on every fault,
+   cancellation, and reset path?
+2. What are the numeric J313 G13/V13_5 user pointer and Timestamp operation
+   offsets in the generated firmware structure, including vertex, fragment,
+   and compute work? The current template object list is insufficient.
+3. Does J313 write nanoseconds, raw 24 MHz ticks, or another unit? Does reset
+   or power cycling make a D3D timestamp interval disjoint?
+4. Is Mesa's identical compute start/end offset deliberate? A separate end
+   target is required by this private descriptor.
