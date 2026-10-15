@@ -59,13 +59,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   if (Bytes != 0u) RtlCopyMemory(&packet->Data, Data, Bytes);
   ++Context->CpuQueueCount;
   if (Kind == ADMISSION_CPU_PACKET_PAGING) {
+    /* A resubmitted packet left PagingRecordsUnsubmitted when it was first
+     * queued; the drop counted its records in PagingRecordsDropped. */
+    volatile LONG *pending = Args->Flags.Resubmission
+        ? &Context->PagingRecordsDropped : &Context->PagingRecordsUnsubmitted;
     LONG records = (LONG)(Bytes / sizeof(ADMISSION_PAGING_RECORD));
     LONG before, after;
     do {
-      before = Context->PagingRecordsUnsubmitted;
+      before = *pending;
       after = before > records ? before - records : 0;
-    } while (InterlockedCompareExchange(&Context->PagingRecordsUnsubmitted,
-                                        after, before) != before);
+    } while (InterlockedCompareExchange(pending, after, before) != before);
   }
   KeClearEvent(&Context->PagingIdle);
   KeReleaseSpinLockFromDpcLevel(&Context->SchedulerLock);
@@ -162,6 +165,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionPagingQuiescent(ADMISSION_CONTEXT *Conte
   KIRQL oldIrql;
   KeAcquireSpinLock(&Context->PagingLock, &oldIrql);
   quiescent = Context->PagingRecordsUnsubmitted == 0 &&
+      Context->PagingRecordsDropped == 0 &&
       Context->CpuQueueCount == 0u &&
       InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0 &&
       InterlockedCompareExchange(&Context->PagingWorkersActive, 0, 0) == 0;

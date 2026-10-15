@@ -710,6 +710,10 @@ typedef struct _ADMISSION_CONTEXT {
   /* R161: records encoded by BuildPagingBuffer but not yet handed to
    * SubmitCommand; their memory effects are still pending. */
   volatile LONG PagingRecordsUnsubmitted;
+  /* R161: records of paging packets a preemption or an engine reset dropped
+   * from the CPU queue before they ran. Pending until VidSch resubmits the
+   * packets or an adapter reset completes their fences. */
+  volatile LONG PagingRecordsDropped;
   ADMISSION_PAGING_RECORD PagingRecords[ADMISSION_MAX_PAGING_RECORDS];
   ULONG PagingRecordCount;
   ULONG PresentCopyBytes;

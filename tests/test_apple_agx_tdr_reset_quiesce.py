@@ -14,7 +14,10 @@ while the job is still owned by the firmware, and it never stops RTKit. A
 paging packet queued behind that job never ran: after the reset the original
 fence is accepted again exactly once as a resubmission (Microsoft, TDR in
 Windows 8 and later, packets unaffected by engine reset); completed, aborted
-and never-queued fences stay refused.
+and never-queued fences stay refused. Its paging records keep R161 copies
+waiting from the drop (engine reset or preemption) until the resubmitted
+packet ran, without hiding records built meanwhile; an adapter reset, after
+which VidSch resubmits none of them, releases them.
 
 The real reset functions are compiled with the real shared scheduler and
 render-packet state machines; the firmware/provider is a scripted model of
@@ -61,7 +64,11 @@ class TdrResetQuiesce(unittest.TestCase):
         body = (SHIM.replace('/*TIMEOUT*/', timeout.group(1) if timeout else '1000')
                     .replace('/*PACKET*/', packet) +
                 function_body(queue, 'AdmissionCpuQueueSubmit') + '\n' +
-                function_body(scheduler, 'AdmissionCpuQueueReleaseContextsLocked') + '\n' +
+                function_body(queue, 'AdmissionPagingNoteEncoded') + '\n' +
+                function_body(queue, 'AdmissionPagingQuiescent') + '\n' +
+                optional_body(scheduler, 'AdmissionCpuQueueReleaseContextsLocked') + '\n' +
+                optional_body(scheduler, 'AdmissionCpuQueueDropLocked') + '\n' +
+                function_body(scheduler, 'AdmissionDdiPreemptCommand') + '\n' +
                 optional_body(backend, 'AdmissionPlatformRuntimeQuiesceActive') + '\n' +
                 optional_body(scheduler, 'AdmissionResetQuiesceActive') + '\n' +
                 noinline_body(scheduler, 'AdmissionResetEngineInternal') + '\n' +
@@ -163,8 +170,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
 struct _ADMISSION_CONTEXT {
   int SchedulerLock, PagingLock, BackendImage;
   volatile LONG SchedulerInitialized, SchedulerFaulted, RenderDpcFence;
-  volatile LONG PagingPending, PagingWorkersActive, PagingDpcsActive;
-  volatile LONG PagingStopping, PagingRecordsUnsubmitted;
+  volatile LONG PagingPending, PagingWorkersActive, PagingDpcsActive, PagingDpcPending;
+  volatile LONG PagingStopping, PagingRecordsUnsubmitted, PagingRecordsDropped;
   PVOID PagingWorkItem;
   KEVENT PagingIdle;
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
@@ -173,8 +180,18 @@ struct _ADMISSION_CONTEXT {
   ADMISSION_RENDER_PACKET RenderPacket;
   PVOID PlatformRuntime;
   ADMISSION_GPU_RESET_RECEIPT GpuReset;
+  volatile LONG G4SubmitVirtualInFlight, G4SubmitVirtualFence, G4SubmitVirtualFlags;
+  volatile LONG G4PreemptOverlapClaim, G4PreemptOverlapDirty;
+  struct {
+    volatile LONG Preemptions, Overlaps;
+    ULONG FirstPreemptionFence, FirstSubmitFence, FirstSubmitFlags;
+    volatile LONG LastPreemptionFence, LastSubmitFence, LastSubmitFlags;
+  } G4PreemptOverlap;
 };
 typedef struct { UINT NodeOrdinal, EngineOrdinal, LastAbortedFenceId; } DXGKARG_RESETENGINE;
+typedef struct {
+  UINT PreemptionFenceId, NodeOrdinal, EngineOrdinal; union { UINT Value; } Flags;
+} DXGKARG_PREEMPTCOMMAND;
 typedef struct {
   HANDLE hContext; UINT SubmissionFenceId;
   struct { UINT Paging : 1, Resubmission : 1; } Flags;
@@ -190,6 +207,8 @@ static ADMISSION_PLATFORM_RUNTIME *model_runtime;
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG e) {
   LONG o = *p; if (o == e) *p = v; return o; }
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
+static LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p += v; return o; }
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static void KeClearEvent(KEVENT *e) { e->Signaled = 0; }
 static LARGE_INTEGER KeQueryPerformanceCounter(PVOID f) {
   LARGE_INTEGER t; (void)f; t.QuadPart = (LONGLONG)now_ms; return t; }
@@ -280,21 +299,58 @@ static void AdmissionPlatformRuntimeResetState(ADMISSION_CONTEXT *c, ADMISSION_G
   r->EntryMs = (ULONG)now_ms; r->JobAgeMs = 2100u; r->PollAgeMs = 7u; }
 static void AdmissionRecordGpuReset(ADMISSION_CONTEXT *c) {
   assert(!lock_depth); ++recorded; last_recorded = c->GpuReset; }
+static void AdmissionRenderCorrelationSubmitFailureWindows(ADMISSION_CONTEXT *c) {
+  (void)c; assert(!lock_depth); }
+/* The DMA_PREEMPTED notification (interrupt sync and DPC are not modelled). */
+static int notifications;
+static BOOLEAN AdmissionSchedulerTryNotifyPreemption(ADMISSION_CONTEXT *c) {
+  APPLE_AGX_PREEMPTION p;
+  assert(!lock_depth);
+  if (!AppleAgxSchedulerClaimBoundaryPreemption(&c->Scheduler, &p)) return FALSE;
+  ++notifications;
+  return AppleAgxSchedulerCommitBoundaryPreemption(&c->Scheduler, p.PreemptionFence);
+}
 '''
 
 CASES = r'''
 static ADMISSION_CONTEXT adapter;
 static ADMISSION_PLATFORM_RUNTIME runtime;
 static ADMISSION_RENDER_CONTEXT owner;
-static ADMISSION_PAGING_RECORD paging_record;
+static ADMISSION_PAGING_RECORD paging_records[4];
 
-/* A one-record paging packet as AdmissionGpuvaG3SubmitVirtualPaging forwards it. */
-static NTSTATUS submit_paging(ULONG fence, UINT resubmission) {
+/* A paging packet as AdmissionGpuvaG3SubmitVirtualPaging forwards it. */
+static NTSTATUS submit_paging_records(ULONG fence, UINT resubmission, UINT records) {
   DXGKARG_SUBMITCOMMAND args;
   memset(&args, 0, sizeof(args));
   args.SubmissionFenceId = fence; args.Flags.Paging = 1u; args.Flags.Resubmission = resubmission;
   return AdmissionCpuQueueSubmit(&adapter, &args, ADMISSION_CPU_PACKET_PAGING,
-                                 &paging_record, sizeof(paging_record));
+                                 paging_records, records * sizeof(paging_records[0]));
+}
+
+static NTSTATUS submit_paging(ULONG fence, UINT resubmission) {
+  return submit_paging_records(fence, resubmission, 1u);
+}
+
+/* What dispatch, the paging worker and its completion do to the queue. */
+static void run_cpu_queue(void) {
+  while (adapter.CpuQueueCount != 0u) {
+    ULONG fence = adapter.CpuQueue[adapter.CpuQueueHead].Fence;
+    assert(adapter.Scheduler.QueuedFence == fence);
+    assert(AppleAgxSchedulerActivateFence(&adapter.Scheduler, 0, 0, fence));
+    assert(AppleAgxSchedulerCompleteActiveFence(&adapter.Scheduler, 0, 0, fence));
+    adapter.CpuQueueHead = (adapter.CpuQueueHead + 1u) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY;
+    --adapter.CpuQueueCount;
+  }
+}
+
+static void preempt(ULONG fence) {
+  DXGKARG_PREEMPTCOMMAND args;
+  memset(&args, 0, sizeof(args));
+  args.PreemptionFenceId = fence;
+  notifications = 0;
+  assert(AdmissionDdiPreemptCommand(&adapter, &args) == STATUS_SUCCESS);
+  assert(notifications == 1 && adapter.SchedulerFaulted == 0 && adapter.CpuQueueCount == 0u &&
+         adapter.Scheduler.PreemptionPhase == AppleAgxPreemptionIdle);
 }
 
 /* A G4 render the worker has queued (Prepare/Queue as SubmitCommandVirtual). */
@@ -335,14 +391,28 @@ static void setup(int worker, int queued) {
   /* A later submission accepted before the preemption request: a render
    * fence (1) or a paging packet waiting in the CPU queue (2). */
   if (queued == 1) assert(AppleAgxSchedulerQueueFence(&adapter.Scheduler, 0, 0, 0xce71eu));
-  if (queued == 2)
+  if (queued == 2) {
+    AdmissionPagingNoteEncoded(&adapter, 1u); /* DxgkDdiBuildPagingBuffer */
     assert(submit_paging(0xce71eu, 0u) == STATUS_SUCCESS && adapter.CpuQueueCount == 1u);
+  }
   assert(AppleAgxSchedulerBeginBoundaryPreemption(&adapter.Scheduler, 0, 0, 0xce71fu,
       adapter.Scheduler.LastSubmittedFence, 0xce71cu));
   assert(adapter.Scheduler.PreemptionPhase == AppleAgxPreemptionWaitCurrentBoundary);
   runtime.Backend.Phase = AppleAgxBackendRuntimeSubmitted;
   worker_busy = worker;
   runtime.WorkIdle.Signaled = !worker; runtime.WorkScheduled = runtime.WorkersActive = worker;
+}
+
+/* The job has ended and its preemption was reported: nothing active or queued. */
+static void setup_idle(void) {
+  setup(0, 0);
+  AppleAgxSchedulerInitialize(&adapter.Scheduler);
+  AdmissionRenderPacketInitialize(&adapter.RenderPacket);
+  adapter.Scheduler.CompletedFence = adapter.Scheduler.LastSubmittedFence = 0xce71cu;
+  adapter.DispatchedFence = 0u;
+  owner.Object.FenceOutstanding = 0u; owner.GpuvaG3PrivateFence = 0;
+  scene_queued = scene_started = 0;
+  runtime.Backend.Phase = AppleAgxBackendRuntimeReady;
 }
 
 static void expect_aborted(const DXGKARG_RESETENGINE *reset) {
@@ -488,6 +558,82 @@ int main(void) {
   assert(submit_paging(0xce71eu, 1u) == STATUS_DEVICE_BUSY); /* once */
   assert(submit_paging(0xce720u, 0u) == STATUS_SUCCESS);
   assert(adapter.CpuQueueCount == 2u && adapter.Scheduler.LastSubmittedFence == 0xce720u);
+
+  /* 9. R161 across that drop: a CPU copy through the logical mapping waits
+   * until every built paging record ran. The dropped packet has not run
+   * until its resubmission ran, and a packet built meanwhile has not run
+   * until it is submitted and runs; then nothing stays pending. */
+  setup(0, 2); drop_at_poll = 1;
+  assert(!AdmissionPagingQuiescent(&adapter));
+  memset(&reset, 0, sizeof(reset));
+  assert(AdmissionDdiResetEngine(&adapter, &reset) == STATUS_SUCCESS);
+  assert(adapter.CpuQueueCount == 0u);
+  assert(!AdmissionPagingQuiescent(&adapter)); /* dropped, never ran */
+  AdmissionPagingNoteEncoded(&adapter, 1u); /* 0xce720 built */
+  assert(submit_paging(0xce71eu, 1u) == STATUS_SUCCESS);
+  run_cpu_queue();
+  assert(adapter.Scheduler.CompletedFence == 0xce71eu);
+  assert(adapter.PagingRecordsUnsubmitted == 1); /* only 0xce720 */
+  assert(!AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce720u, 0u) == STATUS_SUCCESS);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  run_cpu_queue();
+  assert(AdmissionPagingQuiescent(&adapter));
+
+  /* 10. An adapter reset advances the last completed fence to the last
+   * submitted one (Microsoft, TDR in Windows 8 and later): VidSch resubmits
+   * none of the dropped packets, so their records no longer hold copies. */
+  setup(0, 2); drop_at_poll = 1;
+  assert(AdmissionDdiResetFromTimeout(&adapter) == STATUS_SUCCESS);
+  assert(adapter.Scheduler.CompletedFence == 0xce71eu && adapter.CpuQueueCount == 0u);
+  assert(AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce71eu, 1u) == STATUS_DEVICE_BUSY);
+  /* The same when the adapter reset follows an engine reset whose
+   * resubmission had not come yet. */
+  setup(0, 2); drop_at_poll = 1;
+  memset(&reset, 0, sizeof(reset));
+  assert(AdmissionDdiResetEngine(&adapter, &reset) == STATUS_SUCCESS);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  assert(AdmissionDdiResetFromTimeout(&adapter) == STATUS_SUCCESS);
+  assert(adapter.Scheduler.CompletedFence == 0xce71eu);
+  assert(AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce71eu, 1u) == STATUS_DEVICE_BUSY);
+  AdmissionPagingNoteEncoded(&adapter, 1u);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce720u, 0u) == STATUS_SUCCESS);
+  run_cpu_queue();
+  assert(AdmissionPagingQuiescent(&adapter));
+
+  /* 11. A preemption drops the CPU queue the same way (Microsoft, GPU
+   * preemption: preempted paging commands come back with their original
+   * fences, before any other command). */
+  setup_idle();
+  AdmissionPagingNoteEncoded(&adapter, 2u);
+  assert(submit_paging_records(0xce71du, 0u, 2u) == STATUS_SUCCESS);
+  preempt(0xce800u);
+  assert(!AdmissionPagingQuiescent(&adapter)); /* dropped, never ran */
+  AdmissionPagingNoteEncoded(&adapter, 1u); /* 0xce71e built */
+  assert(submit_paging_records(0xce71du, 1u, 2u) == STATUS_SUCCESS);
+  run_cpu_queue();
+  assert(adapter.PagingRecordsUnsubmitted == 1); /* only 0xce71e */
+  assert(!AdmissionPagingQuiescent(&adapter));
+  /* Dropped again before it ran, then resubmitted again. */
+  assert(submit_paging(0xce71eu, 0u) == STATUS_SUCCESS);
+  preempt(0xce801u);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce71eu, 1u) == STATUS_SUCCESS);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  run_cpu_queue();
+  assert(AdmissionPagingQuiescent(&adapter));
+  /* A preemption followed by an adapter reset instead of the resubmission. */
+  AdmissionPagingNoteEncoded(&adapter, 1u);
+  assert(submit_paging(0xce720u, 0u) == STATUS_SUCCESS);
+  preempt(0xce802u);
+  assert(!AdmissionPagingQuiescent(&adapter));
+  assert(AdmissionDdiResetFromTimeout(&adapter) == STATUS_SUCCESS);
+  assert(adapter.Scheduler.CompletedFence == 0xce720u);
+  assert(AdmissionPagingQuiescent(&adapter));
+  assert(submit_paging(0xce720u, 1u) == STATUS_DEVICE_BUSY);
   assert(lock_depth == 0);
   puts("reset quiesce replay ok");
   return 0;

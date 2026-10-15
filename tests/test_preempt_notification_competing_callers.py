@@ -92,7 +92,7 @@ static int AdmissionPlatformRenderWorkerScheduled(ADMISSION_CONTEXT *a){(void)a;
 static int AdmissionRenderPacketState(PACKET *p){return p->State;}
 static int AdmissionRenderPacketDiscardQueued(PACKET *p,unsigned f){(void)p;(void)f;assert(0);return 0;}
 static int AdmissionBackendImageReleaseSubmission(int *b,unsigned f){(void)b;(void)f;assert(0);return 0;}
-static void AdmissionCpuQueueReleaseContextsLocked(ADMISSION_CONTEXT *a){(void)a;assert(locks==2);}
+static void AdmissionCpuQueueDropLocked(ADMISSION_CONTEXT *a){assert(locks==2);a->CpuQueueHead=a->CpuQueueCount=0;}
 static void AdmissionPagingUpdateIdleLocked(ADMISSION_CONTEXT *a){(void)a;assert(locks==2);}
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *a){(void)a;assert(!locks);++dispatches;}
 static NTSTATUS synchronize(void *d,BOOLEAN(*fn)(void*),void *arg,ULONG message,BOOLEAN *result){

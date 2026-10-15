@@ -66,7 +66,7 @@ struct _ADMISSION_CONTEXT {
  volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending,RenderDpcFence;
  volatile LONG PagingStopping,PagingPending,PagingDpcPending,PresentTransferState;
  volatile LONG PagingWorkersActive,PagingDpcsActive;
- volatile LONG PagingRecordsUnsubmitted;
+ volatile LONG PagingRecordsUnsubmitted,PagingRecordsDropped;
  void *PagingWorkItem;
  ULONG CpuQueueHead,CpuQueueCount,DispatchedFence,PresentCopyBytes,PagingRecordCount;
  ADMISSION_RENDER_CONTEXT *PresentCopyContext;
@@ -248,7 +248,7 @@ int main(void){
 '''
         queue=(RENDER/'src/work_queue_windows.c').read_text().replace('#include "render_admission.h"','')
         reset_helper=re.search(r'static __declspec\(noinline\) NTSTATUS AdmissionResetEngineInternal\(.*?^}',scheduler,re.S|re.M).group(0)
-        release_helper=re.search(r'static VOID AdmissionCpuQueueReleaseContextsLocked\(.*?^}',scheduler,re.S|re.M).group(0)
+        release_helper=re.search(r'static VOID AdmissionCpuQueueDropLocked\(.*?^}',scheduler,re.S|re.M).group(0)
         body=(shim+function(scheduler,'AdmissionSchedulerRecordCompletion')+
               function(scheduler,'AdmissionSchedulerSubmitFence')+queue+
               function(paging,'AdmissionPagingSubmitPresent')+

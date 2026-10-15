@@ -324,15 +324,25 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryCurrentFence(
   return STATUS_SUCCESS;
 }
 
-static VOID AdmissionCpuQueueReleaseContextsLocked(ADMISSION_CONTEXT *Context) {
+/* Empties the CPU queue at a preemption or an engine reset. No dropped packet
+ * ran: VidSch resubmits paging packets with their original fences (Microsoft:
+ * GPU preemption; TDR in Windows 8 and later), so their records stay pending
+ * for R161 until the resubmission queues them again. */
+static VOID AdmissionCpuQueueDropLocked(ADMISSION_CONTEXT *Context) {
   ULONG index;
+  LONG records = 0;
   for (index = 0u; index < Context->CpuQueueCount; ++index) {
     ADMISSION_CPU_PACKET *packet = &Context->CpuQueue[
         (Context->CpuQueueHead + index) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
     if (packet->PresentContext != NULL)
       AdmissionContextRetireFence(packet->PresentContext, packet->Fence);
     packet->PresentContext = NULL;
+    if (packet->Kind == ADMISSION_CPU_PACKET_PAGING)
+      records += (LONG)(packet->Bytes / sizeof(ADMISSION_PAGING_RECORD));
   }
+  if (records != 0)
+    InterlockedExchangeAdd(&Context->PagingRecordsDropped, records);
+  Context->CpuQueueHead = Context->CpuQueueCount = 0u;
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionDdiPreemptCommand(
@@ -401,8 +411,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPreemptCommand(
     KeReleaseSpinLockFromDpcLevel(&context->PagingLock);
     return STATUS_SUCCESS;
   }
-  AdmissionCpuQueueReleaseContextsLocked(context);
-  context->CpuQueueHead = context->CpuQueueCount = 0u;
+  AdmissionCpuQueueDropLocked(context);
   if (activeFence == 0u && queuedFence != 0u && context->DispatchedFence == queuedFence)
     context->DispatchedFence = 0u;
   AdmissionPagingUpdateIdleLocked(context);
@@ -574,11 +583,11 @@ static __declspec(noinline) NTSTATUS AdmissionResetEngineInternal(
      * and renders with new fences, so a never-started render keeps its
      * private scene as after a preemption (EXP1303: a cancelled scene made
      * that resubmission fail). */
-    AdmissionCpuQueueReleaseContextsLocked(context);
+    AdmissionCpuQueueDropLocked(context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
     AdmissionG4PendingDropLocked(context, TRUE);
 #endif
-    context->CpuQueueHead = context->CpuQueueCount = context->DispatchedFence = 0u;
+    context->DispatchedFence = 0u;
     InterlockedExchange(&context->RenderDpcFence, 0);
     AdmissionPagingUpdateIdleLocked(context);
   }
@@ -699,9 +708,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiResetFromTimeout(HANDLE Adapter) {
   if (NT_SUCCESS(status)) {
     KIRQL oldIrql;
     /* Microsoft (TDR in Windows 8 and later): an adapter-wide reset advances
-     * the last completed fence to the last submitted fence at the reset. */
+     * the last completed fence to the last submitted fence at the reset.
+     * VidSch then resubmits none of the dropped paging packets. */
     KeAcquireSpinLock(&context->SchedulerLock, &oldIrql);
     context->Scheduler.CompletedFence = context->Scheduler.LastSubmittedFence;
+    InterlockedExchange(&context->PagingRecordsDropped, 0);
     KeReleaseSpinLock(&context->SchedulerLock, oldIrql);
   }
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
