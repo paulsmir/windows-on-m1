@@ -104,3 +104,32 @@ the recorded known-good recovery artifact and ordinary Code28 profile.
    or power cycling make a D3D timestamp interval disjoint?
 4. Is Mesa's identical compute start/end offset deliberate? A separate end
    target is required by this private descriptor.
+
+## Architect decision (2026-10-15): KMD-owned timestamp slots
+
+The firmware Timestamp micro-operation writes through the firmware's own
+address space, with kernel privilege, not through the submitting
+process's UAT context. A descriptor naming a process allocation by VA can
+therefore never be trusted (G3 virtual submit has no allocation-list
+identity and the graph mappings are not OS pins:
+apple_agx_gpuva_g3_graph.h:8-10). Decision:
+
+- The KMD owns, per GPU context, a small firmware-mapped timestamp page
+  (for example 256 slots x 16 bytes, start/end UINT64), allocated with
+  the context and freed with it; nothing in it is process memory.
+- The v6 descriptor names slot indices (start slot, end slot), not an
+  allocation; the KMD validates the indices against the context's page and
+  resolves the firmware VA itself. A slot is reusable once the fence of
+  the submission that wrote it has retired (a per-slot fence stamp).
+- The UMD reads results after its query's fence completed, through a KMD
+  escape that copies the slot values (timestamp queries are few per frame;
+  a mapped read-only view is a later optimisation).
+- Frequency/units: established by the sentinel hardware checkpoint (ns vs
+  24 MHz ticks), then reported in TIMESTAMP_DISJOINT.Frequency.
+
+Status: parked after phase 1b (layout and gated patch helpers committed);
+GPU timestamps are not on the FL 11_0 / D3D12 critical path. Next steps
+when resumed: slot page per context, escape readback, compute microsequence
+Timestamp ops (queue/compute.rs:164-195), render via the template
+relocations (apple_agx_render_template.generated.c), then the hardware
+checkpoint with the switch on in an experiment build.
