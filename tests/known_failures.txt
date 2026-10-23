@@ -9,3 +9,5 @@ test_g4_r105_open_normalization.R105OpenNormalization.test_r105_request_parses_t
 test_g3_private_request_policy  # import error, pre-existing on 2026-10-22
 test_apple_agx_win32_screen.AppleAgxWin32ScreenTests.test_device_query_classed_buffers_and_reset_are_fail_closed  # pre-existing on 2026-10-22
 test_apple_agx_d3d10_frontend_prepare.FrontendPrepareTests.test_derived_source_is_reproducible_and_cannot_overwrite_control  # the reference Mesa d3d10umd checkout is patched in place (pinned frontend is dirty), pre-existing on 2026-10-22
+test_d3d12_texture1d.Texture1DShaders.test_actual_fxc_dimensions_load_store_through_asahi  # pre-existing at 5f24eb4a: HEAD load header SHA256 2e2a65a7 differs from fixture pin b0f80a2a (T4 offline verification)
+test_g4_real_broker_builder_replay.G4RealBrokerBuilderReplay.test_dwm_sized_native_frame_uses_published_process_ranges  # offline worktree lacks m1n1_windows/src/hv_agx_gpuva_v5.c; pinned 21c3648d is absent from local submodule object store (T4)
