@@ -520,6 +520,14 @@ static int AdmissionUmdScreenQueryDevice(void *Context,
   return 1;
 }
 
+#ifdef APPLE_AGX_GPUVA_WINSYS
+static BOOL AdmissionUmdScreenSystemDirectEnabled(void) {
+  char value[2] = {0};
+  return GetEnvironmentVariableA("APPLE_AGX_EXPERIMENTAL_SYSTEM_DIRECT",
+      value, sizeof(value)) == 1u && value[0] == '1';
+}
+#endif
+
 static int AdmissionUmdScreenCreateClassBufferImpl(
     void *Context, APPLE_AGX_U32 ClassId, APPLE_AGX_U64 Bytes,
     APPLE_AGX_U64 Alignment, APPLE_AGX_U32 Flags,
@@ -567,11 +575,15 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   description.Version = ADMISSION_WIN32_ALLOCATION_VERSION;
   stagingDescription = description.Allocation;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-  /* C75/T6b: one CPU/GPU allocation up to the reported class limit.
-   * Idle SystemDirect slots can now release their residency references;
-   * CPU maps restore residency and finish paging before taking the lock.
-   * Persistent maps remain pinned until their matching Unlock succeeds. */
-  systemDirect = !BorrowedStaging && Bytes <= classInfo->MaximumBytes;
+  /* EXP1915/T7b: CpuVisible class BOs allow aperture/system residency.
+   * MakeResident success does not guarantee the 16 KiB physical groups the
+   * UAT needs: the receipt has valid, scattered 4 KiB system PTEs and no
+   * published GPU leaf. Use the existing GPU-local canonical + CPU staging
+   * path by default, whose KMD segment set excludes that fallback. Keep
+   * C75/T6b's direct path only as an explicit placement experiment; changing
+   * its size cutoff cannot make system residency GPU-representable. */
+  systemDirect = AdmissionUmdScreenSystemDirectEnabled() &&
+      !BorrowedStaging && Bytes <= classInfo->MaximumBytes;
   if (!systemDirect) {
     description.Version = ADMISSION_WIN32_ALLOCATION_VERSION_LOCAL;
     description.Allocation.Type = ADMISSION_WIN32_ALLOCATION_GPU_LOCAL;
