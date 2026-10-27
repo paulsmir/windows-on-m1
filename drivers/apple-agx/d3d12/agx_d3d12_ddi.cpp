@@ -3920,6 +3920,17 @@ struct AgxD3d12IndirectExpand {
     UINT state;
     AgxD3d12Indirect indirect;
 };
+/* RC73 receipt-only: what one recorded barrier batch names (coalesced
+ * ResourceBarrier calls), for measure-d3d12-barrier-classes. */
+enum : UINT { kBarrierReadOnly = 1u /* every member: a transition between read-only states */,
+              kBarrierBeginOnly = 2u /* every member: a split BEGIN_ONLY half */,
+              kBarrierGlobal = 4u /* a NULL UAV, aliasing or ranged barrier */,
+              kBarrierUnknown = 8u /* a resource without a known GPU VA range, or too many */ };
+static constexpr UINT kBarrierRanges = 8u;
+struct AgxD3d12BarrierInfo {
+    UINT flags, ranges;
+    UINT64 lo[kBarrierRanges], hi[kBarrierRanges];
+};
 struct AgxD3d12Command {
     UINT kind;
     union {
@@ -3934,6 +3945,7 @@ struct AgxD3d12Command {
         AgxD3d12QueryCommand query;
         AgxD3d12IndirectExpand indirect_expand;
         AgxD3d12Resolve resolve;
+        AgxD3d12BarrierInfo barrier; /* RC73 receipt-only */
     };
 };
 /* C8a: commands live in a growing process-heap array owned by the list
@@ -5990,19 +6002,59 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
  * grid launches before it complete, with the native CDM cache
  * flush/invalidate, before those after it. Layout transitions need no AGX
  * work: textures keep one layout in every state. */
-static void RecordBarrier(D3D12DDI_HCOMMANDLIST handle, UINT count) {
+static void BarrierRange(AgxD3d12BarrierInfo &info, UINT64 lo, UINT64 bytes) {
+    if (!lo || !bytes || info.ranges == kBarrierRanges) { info.flags |= kBarrierUnknown; return; }
+    info.lo[info.ranges] = lo;
+    info.hi[info.ranges++] = lo + bytes;
+}
+/* RC73 receipt-only classification. A state that may be written: render
+ * target, UAV, depth write, stream out, copy/resolve destination, video
+ * writes, or COMMON (promotable to a write). */
+static bool BarrierWriteState(UINT state) {
+    return !state || (state & (0x4u | 0x8u | 0x10u | 0x100u | 0x400u | 0x1000u | 0x20000u | 0x80000u | 0x800000u)) != 0;
+}
+template<class Barrier> static void ClassifyBarriers(AgxD3d12BarrierInfo &info, UINT count, const Barrier *barriers) {
+    for (UINT i = 0; barriers && i < count; ++i) {
+        const Barrier &b = barriers[i];
+        if (!(b.Flags & D3D12DDI_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) info.flags &= ~kBarrierBeginOnly;
+        if (b.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            if (BarrierWriteState(b.Transition.StateBefore) || BarrierWriteState(b.Transition.StateAfter))
+                info.flags &= ~kBarrierReadOnly;
+            const auto *resource = static_cast<const AgxD3d12Resource *>(b.Transition.hResource.pDrvPrivate);
+            if (!resource) { info.flags |= kBarrierUnknown; continue; }
+            BarrierRange(info, resource->gpuva, resource->bytes);
+            if (resource->heap) BarrierRange(info, resource->heap->gpuva, resource->heap->bytes);
+        } else if (b.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+            info.flags &= ~kBarrierReadOnly;
+            const auto *resource = static_cast<const AgxD3d12Resource *>(b.UAV.hResource.pDrvPrivate);
+            if (!resource) { info.flags |= kBarrierGlobal; continue; }
+            BarrierRange(info, resource->gpuva, resource->bytes);
+            if (resource->heap) BarrierRange(info, resource->heap->gpuva, resource->heap->bytes);
+        } else {
+            info.flags = (info.flags & ~kBarrierReadOnly) | kBarrierGlobal;
+        }
+    }
+}
+template<class Barrier> static void RecordBarrier(D3D12DDI_HCOMMANDLIST handle, UINT count, const Barrier *barriers) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list || !count) return;
-    if (list->commands && list->command[list->commands - 1].kind == kCommandBarrier) return;
+    if (list->commands && list->command[list->commands - 1].kind == kCommandBarrier) {
+        ClassifyBarriers(list->command[list->commands - 1].barrier, count, barriers);
+        return;
+    }
     if (list->commands >= kListCommands) {
         ListError(list, E_OUTOFMEMORY);
         return;
     }
     AgxD3d12Command *slot = AppendCommand(list);
-    if (slot) slot->kind = kCommandBarrier;
+    if (!slot) return;
+    slot->kind = kCommandBarrier;
+    slot->barrier.flags = kBarrierReadOnly | kBarrierBeginOnly;
+    ClassifyBarriers(slot->barrier, count, barriers);
 }
-static VOID APIENTRY ResourceBarrier(D3D12DDI_HCOMMANDLIST handle, UINT count, const D3D12DDIARG_RESOURCE_BARRIER_0003 *) {
-    RecordBarrier(handle, count);
+static VOID APIENTRY ResourceBarrier(D3D12DDI_HCOMMANDLIST handle, UINT count,
+                                     const D3D12DDIARG_RESOURCE_BARRIER_0003 *barriers) {
+    RecordBarrier(handle, count, barriers);
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* The owner bindings of one stage's slot records: root views and table
@@ -6326,6 +6378,61 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
     }
     return AgxD3d12OwnerSetHeap(owner, stage, &h.binding);
 }
+/* RC73 receipt-only (measure-d3d12-barrier-classes): the GPU VA ranges the
+ * dispatches since the last replayed barrier accessed through slot views
+ * (UAVs, counters, SRVs, CBVs, indirect arguments); bindless heap ranges,
+ * draws, copies and clears make the set unknown. A barrier batch after a
+ * dispatch is provably unneeded for CDM ordering when every member is a
+ * read-only transition, or when it names only known ranges disjoint from
+ * that set (a WAR or RAW pair must share a range). Never changes replay. */
+struct AgxD3d12BarrierTracker {
+    static constexpr UINT kRanges = 64u;
+    UINT dispatches, unknown, ranges;
+    UINT64 lo[kRanges], hi[kRanges];
+    UINT counts[8]; /* batches, after a dispatch, read-only, begin-only, disjoint, global, needed, unknown */
+};
+static thread_local AgxD3d12BarrierTracker g_barrier_tracker;
+static void TrackRange(const AGX_D3D12_BUFFER *buffer, UINT64 offset, UINT64 bytes) {
+    AgxD3d12BarrierTracker &t = g_barrier_tracker;
+    if (!buffer || !buffer->Resource) return;
+    if (!buffer->GpuVa || !buffer->Bytes || t.ranges == AgxD3d12BarrierTracker::kRanges) { t.unknown = 1; return; }
+    const UINT64 lo = buffer->GpuVa + (offset < buffer->Bytes ? offset : 0u);
+    const UINT64 end = buffer->GpuVa + buffer->Bytes;
+    t.lo[t.ranges] = lo;
+    t.hi[t.ranges++] = bytes && lo + bytes < end ? lo + bytes : end;
+}
+static void TrackDispatch(const AgxD3d12OwnerBindings &bind, bool heap_ranges, const AGX_D3D12_INDIRECT &indirect) {
+    AgxD3d12BarrierTracker &t = g_barrier_tracker;
+    ++t.dispatches;
+    if (heap_ranges) t.unknown = 1;
+    for (UINT i = 0; i < kUavSlots; ++i) {
+        const AGX_D3D12_UAV &u = bind.uavs[i];
+        TrackRange(u.Buffer, u.Texture ? 0u : u.Offset, u.Texture ? 0u : u.Bytes);
+        TrackRange(u.Counter, 0u, 0u);
+    }
+    for (UINT i = 0; i < kSrvSlots && i < bind.srv_count; ++i)
+        TrackRange(bind.srvs[i].Buffer, bind.srvs[i].Texture ? 0u : bind.srvs[i].Offset,
+                   bind.srvs[i].Texture ? 0u : bind.srvs[i].Bytes);
+    for (UINT i = 0; i < kCbSlots; ++i) TrackRange(bind.cbvs[i].Buffer, bind.cbvs[i].Offset, 65536u);
+    TrackRange(indirect.Buffer, 0u, 0u);
+}
+static void TrackOther() { g_barrier_tracker.unknown = 1; }
+static void TrackBarrier(const AgxD3d12BarrierInfo &info) {
+    AgxD3d12BarrierTracker &t = g_barrier_tracker;
+    ++t.counts[0];
+    if (t.dispatches) {
+        ++t.counts[1];
+        bool disjoint = !t.unknown && !(info.flags & (kBarrierUnknown | kBarrierGlobal));
+        for (UINT i = 0; disjoint && i < info.ranges; ++i)
+            for (UINT j = 0; disjoint && j < t.ranges; ++j)
+                disjoint = info.hi[i] <= t.lo[j] || t.hi[j] <= info.lo[i];
+        const UINT cls = info.flags & kBarrierGlobal ? 5u : info.flags & kBarrierReadOnly ? 2u
+                       : info.flags & kBarrierBeginOnly ? 3u : disjoint ? 4u
+                       : t.unknown || (info.flags & kBarrierUnknown) ? 7u : 6u;
+        ++t.counts[cls];
+    }
+    t.dispatches = t.unknown = t.ranges = 0;
+}
 static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dispatch) {
     AgxD3d12OwnerBindings bind;
     OwnerBindings(dispatch, &bind);
@@ -6347,6 +6454,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
+    TrackDispatch(bind, heap != nullptr, indirect);
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
@@ -6644,6 +6752,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     AgxD3d12Device *device = nullptr;
     AgxD3d12DrawScratch *draw_scratch = nullptr; /* EXP1838: one per execution */
     AgxD3d12OwnerRefCommand(static_cast<AGX_D3D12_OWNER *>(queue->device->owner),0,0);
+    memset(&g_barrier_tracker, 0, sizeof(g_barrier_tracker));
 #endif
     for (UINT i = 0; lists && i < count; ++i) {
         auto *list = static_cast<AgxD3d12CommandList *>(lists[i].pDrvPrivate);
@@ -6653,8 +6762,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         AgxD3d12OptionalBinds pending = {}; /* C27/C37 */
         /* RC73: lists of one Execute replay into one submission; keep a
          * barrier at each list boundary (no ordering is assumed across it). */
-        if (i && list->commands && list->device && list->device->owner && SUCCEEDED(hr))
+        if (i && list->commands && list->device && list->device->owner && SUCCEEDED(hr)) {
             hr = AgxD3d12OwnerBarrier(static_cast<AGX_D3D12_OWNER *>(list->device->owner), 1);
+            g_barrier_tracker.dispatches = g_barrier_tracker.unknown = g_barrier_tracker.ranges = 0;
+        }
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
             const AgxD3d12Command &command = list->command[c];
             AdmissionUmdWaitSetPhase(command.kind == kCommandDraw ? AgxWaitPhaseDraw :
@@ -6665,6 +6776,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             device = list->device;
             auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
             AgxD3d12OwnerRefCommand(owner,i,c+1);
+            if (command.kind != kCommandDispatch && command.kind != kCommandBarrier && command.kind != kCommandGsBind &&
+                command.kind != kCommandHsBind && command.kind != kCommandDsBind &&
+                !(command.kind == kCommandQuery && command.query.op != kQueryResolve))
+                TrackOther(); /* RC73 receipt: draws, copies, clears, resolves, expanded indirect */
             if (command.kind == kCommandCopy) {
                 const AgxD3d12Copy &copy = command.copy;
                 AGX_D3D12_BUFFER dst = HeapBuffer(copy.dst), src = HeapBuffer(copy.src);
@@ -6701,6 +6816,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
                 hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format);
             } else if (command.kind == kCommandBarrier) {
+                TrackBarrier(command.barrier);
                 hr = AgxD3d12OwnerBarrier(owner, 0);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
@@ -6762,6 +6878,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     QueryPerformanceCounter(&replayed);
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     FreeDrawScratch(draw_scratch);
+    if (g_barrier_tracker.counts[0]) {
+        /* RC73 receipt-only: {barrier batches, after a dispatch, of those:
+         * all read-only transitions, all BEGIN_ONLY halves, disjoint from
+         * the ranges the dispatches since the last barrier accessed, global
+         * (NULL UAV / aliasing / ranged), intersecting (needed), unknown
+         * (bindless heaps, draws/copies, or untracked resources)} */
+        AdmissionUmdDiagnostic("measure-d3d12-barrier-classes", S_OK, g_barrier_tracker.counts, 8u);
+    }
     AdmissionUmdWaitSetPhase(AgxWaitPhaseSubmit);
     if (SUCCEEDED(hr) && device && device->owner) {
         auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
@@ -7323,8 +7447,8 @@ static_assert(std::is_same_v<decltype(&CheckExistingResourceAllocationInfo0022),
  * aliasing member with ranged barriers; recorded like every barrier (RC73).
  * Present_0028 adds a sync-interval override, never requested. */
 static VOID APIENTRY ResourceBarrier0022(D3D12DDI_HCOMMANDLIST handle, UINT count,
-                                         const D3D12DDIARG_RESOURCE_BARRIER_0022 *) {
-    RecordBarrier(handle, count);
+                                         const D3D12DDIARG_RESOURCE_BARRIER_0022 *barriers) {
+    RecordBarrier(handle, count, barriers);
 }
 static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEUE queue,
                                  const D3D12DDIARG_PRESENT_0001 *arg, D3D12DDI_PRESENT_0028 *out) {

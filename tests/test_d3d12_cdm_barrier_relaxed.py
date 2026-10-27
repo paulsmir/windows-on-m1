@@ -413,8 +413,8 @@ class CdmBarrierRelaxed(unittest.TestCase):
         ddi = DDI.read_text()
         for name in ('static VOID APIENTRY ResourceBarrier(', 'static VOID APIENTRY ResourceBarrier0022('):
             body = function(ddi, name)
-            self.assertIn('RecordBarrier(handle, count);', body, name)
-        record = function(ddi, 'static void RecordBarrier(')
+            self.assertIn('RecordBarrier(handle, count, barriers);', body, name)
+        record = function(ddi, 'template<class Barrier> static void RecordBarrier(')
         self.assertIn('slot->kind = kCommandBarrier;', record)
         replay = function(ddi, 'static HRESULT ReplayAndSubmit(')
         self.assertIn('hr = AgxD3d12OwnerBarrier(owner, 0);', replay)
@@ -422,6 +422,91 @@ class CdmBarrierRelaxed(unittest.TestCase):
         # The barrier branch precedes the catch-all dispatch replay.
         self.assertLess(replay.index('command.kind == kCommandBarrier'), replay.index('hr = ReplayDispatch(owner, command.dispatch);'))
         self.assertIsNotNone(re.search(r'kCommandBarrier = 15\b', ddi))
+
+
+CLASS_PROGRAM = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned UINT; typedef uint64_t UINT64;
+typedef struct { void *pDrvPrivate; } D3D12DDI_HRESOURCE;
+enum { D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12DDI_RESOURCE_BARRIER_TYPE_ALIASING,
+       D3D12DDI_RESOURCE_BARRIER_TYPE_UAV };
+#define D3D12DDI_RESOURCE_BARRIER_FLAG_BEGIN_ONLY 1u
+struct Barrier { UINT Type, Flags; struct { D3D12DDI_HRESOURCE hResource; UINT Sub, StateBefore, StateAfter; } Transition;
+                 struct { D3D12DDI_HRESOURCE hResource; } UAV; };
+struct AgxD3d12Heap { UINT64 gpuva, bytes; };
+struct AgxD3d12Resource { struct AgxD3d12Heap *heap; UINT64 gpuva, bytes; };
+typedef struct { void *Resource; UINT64 GpuVa; void *Cpu; UINT64 Bytes; } AGX_D3D12_BUFFER;
+typedef struct { const AGX_D3D12_BUFFER *Buffer; UINT64 Offset, Bytes; int Texture; const AGX_D3D12_BUFFER *Counter; } AGX_D3D12_UAV;
+typedef struct { const AGX_D3D12_BUFFER *Buffer; UINT64 Offset, Bytes; int Texture; } AGX_D3D12_SRV;
+typedef struct { const AGX_D3D12_BUFFER *Buffer; UINT64 Offset; } AGX_D3D12_CBV;
+typedef struct { const AGX_D3D12_BUFFER *Buffer; } AGX_D3D12_INDIRECT;
+enum { kUavSlots = 4, kSrvSlots = 4, kCbSlots = 2 };
+struct AgxD3d12OwnerBindings { AGX_D3D12_UAV uavs[kUavSlots]; AGX_D3D12_CBV cbvs[kCbSlots]; AGX_D3D12_SRV srvs[kSrvSlots]; UINT srv_count; };
+@INFO@
+@FUNCS@
+static struct AgxD3d12Heap hx = {0x100000, 0x10000}, hy = {0x200000, 0x10000};
+static struct AgxD3d12Resource x = {&hx, 0x100000, 0x10000}, y = {&hy, 0x200000, 0x10000};
+static AGX_D3D12_BUFFER bx = {&x, 0x100000, 0, 0x10000}, by = {&y, 0x200000, 0, 0x10000};
+static struct Barrier transition(struct AgxD3d12Resource *r, UINT before, UINT after, UINT flags) {
+  struct Barrier b; memset(&b, 0, sizeof(b)); b.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION; b.Flags = flags;
+  b.Transition.hResource.pDrvPrivate = r; b.Transition.StateBefore = before; b.Transition.StateAfter = after; return b; }
+static struct Barrier uav(struct AgxD3d12Resource *r) {
+  struct Barrier b; memset(&b, 0, sizeof(b)); b.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_UAV; b.UAV.hResource.pDrvPrivate = r; return b; }
+static void dispatch_writing(const AGX_D3D12_BUFFER *w, int heap) {
+  struct AgxD3d12OwnerBindings bind; memset(&bind, 0, sizeof(bind)); bind.uavs[0].Buffer = w;
+  AGX_D3D12_INDIRECT none = {0}; TrackDispatch(bind, heap, none); }
+static UINT barrier(struct Barrier *b, UINT n) {
+  struct AgxD3d12BarrierInfo info; memset(&info, 0, sizeof(info)); info.flags = kBarrierReadOnly | kBarrierBeginOnly;
+  ClassifyBarriers(info, n, b); UINT before[8]; memcpy(before, g_barrier_tracker.counts, sizeof(before));
+  TrackBarrier(info);
+  for (UINT c = 2; c < 8; ++c) if (g_barrier_tracker.counts[c] != before[c]) return c;
+  return 0; }
+int main(void) {
+  struct Barrier b[2];
+  dispatch_writing(&bx, 0); b[0] = uav(&x); assert(barrier(b, 1) == 6);              /* RAW on x: needed */
+  dispatch_writing(&by, 0); b[0] = uav(&x); assert(barrier(b, 1) == 4);              /* y written, x named */
+  dispatch_writing(&bx, 0); b[0] = uav(NULL); assert(barrier(b, 1) == 5);            /* NULL UAV: global */
+  dispatch_writing(&bx, 0); b[0] = transition(&x, 0x40, 0x80, 0); assert(barrier(b, 1) == 2);   /* read -> read */
+  dispatch_writing(&bx, 0); b[0] = transition(&x, 0x0, 0x40, 0); assert(barrier(b, 1) == 6);    /* COMMON may be written */
+  dispatch_writing(&bx, 0); b[0] = transition(&x, 0x8, 0x40, 1); assert(barrier(b, 1) == 3);    /* BEGIN_ONLY half */
+  dispatch_writing(&bx, 1); b[0] = uav(&y); assert(barrier(b, 1) == 7);              /* bindless heap: unknown */
+  dispatch_writing(&bx, 0); b[0] = uav(&y); b[1] = uav(&x); assert(barrier(b, 2) == 6); /* any member intersects */
+  dispatch_writing(&bx, 0); TrackOther(); b[0] = uav(&y); assert(barrier(b, 1) == 7);  /* a draw/copy since */
+  b[0] = uav(&x); assert(barrier(b, 1) == 0);                                        /* no dispatch since */
+  assert(g_barrier_tracker.counts[0] == 10 && g_barrier_tracker.counts[1] == 9);
+  return 0;
+}
+"""
+
+
+class BarrierClasses(unittest.TestCase):
+    def test_barrier_class_receipt(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+        EXP1994 GravityMark: 172 of 174 dispatches are followed by an app
+        barrier. measure-d3d12-barrier-classes must count a batch as
+        provably unneeded only when every member is a read-only transition,
+        or every named range is disjoint from what the dispatches since the
+        last barrier accessed; COMMON, NULL UAV, bindless heaps or other work
+        in between keep it needed or unknown."""
+        ddi = DDI.read_text()
+        info = ddi[ddi.index('enum : UINT { kBarrierReadOnly'):ddi.index('struct AgxD3d12Command {')]
+        funcs = ddi[ddi.index('static void BarrierRange('):ddi.index('template<class Barrier> static void RecordBarrier(')]
+        tracker = ddi[ddi.index('struct AgxD3d12BarrierTracker {'):ddi.index('static __declspec(noinline) HRESULT ReplayDispatch(')]
+        source = CLASS_PROGRAM.replace('@INFO@', info).replace('@FUNCS@', funcs + tracker)
+        source = source.replace('static thread_local ', 'static ')
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / 'c.cpp').write_text(source)
+            r = subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                                str(p / 'c.cpp'), '-o', str(p / 'c')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = subprocess.run([str(p / 'c')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        replay = function(ddi, 'static HRESULT ReplayAndSubmit(')
+        self.assertLess(replay.index('TrackBarrier(command.barrier);'), replay.index('hr = AgxD3d12OwnerBarrier(owner, 0);'))
+        self.assertIn('"measure-d3d12-barrier-classes"', replay)
 
 
 if __name__ == '__main__':
