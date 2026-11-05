@@ -258,6 +258,7 @@ typedef struct {
   struct { volatile int Immediate, Deferred, Binds; } SubmitPath;
   ADMISSION_BACKEND_IMAGE BackendImage;
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
+  volatile int GpuIndependentSubqueue; /* OV2: 0, the parser refuses NONE */
 } ADMISSION_CONTEXT;
 struct _ADMISSION_RENDER_CONTEXT {
   ADMISSION_RENDER_CONTEXT *GpuvaG3NextContext;
@@ -369,6 +370,10 @@ static int InterlockedCompareExchange(volatile int *value, int exchange, int com
   int old=*value;if(old==compare)*value=exchange;return old;
 }
 static int InterlockedIncrement(volatile int *value) { return ++*value; }
+/* OV2: as render_admission.h */
+#define ADMISSION_G4_COMPUTE_PARSE_FLAGS(adapter) \
+  ((adapter) != NULL && InterlockedCompareExchange(&(adapter)->GpuIndependentSubqueue, 0, 0) != 0 \
+       ? APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE : 0u)
 static int InterlockedDecrement(volatile int *value) { return --*value; }
 static int InterlockedExchange(volatile int *value, int exchange) {
   int old=*value;*value=exchange;return old;

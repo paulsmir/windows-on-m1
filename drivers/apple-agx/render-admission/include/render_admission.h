@@ -2478,4 +2478,12 @@ void AdmissionQueueDdiStatus(ADMISSION_CONTEXT *Context);
 void AdmissionRecordPagingInternalStatus(ADMISSION_CONTEXT *Context,
     const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS Status);
 
+/* OV2: the compute envelope parser admits VdmBarrier NONE only while the
+ * device reports AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE
+ * (ADMISSION_CONTEXT GpuIndependentSubqueue). */
+#define ADMISSION_G4_COMPUTE_PARSE_FLAGS(adapter)                              \
+  ((adapter) != NULL &&                                                       \
+   InterlockedCompareExchange(&(adapter)->GpuIndependentSubqueue, 0, 0) != 0  \
+       ? APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE : 0u)
+
 #endif

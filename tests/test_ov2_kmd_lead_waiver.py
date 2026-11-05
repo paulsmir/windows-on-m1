@@ -292,12 +292,14 @@ class Ov2KmdLeadWaiver(unittest.TestCase):
         life = LIFECYCLE.read_text()
         report = re.search(r'if \(InterlockedCompareExchange\(&context->GpuIndependentSubqueue, 0, 0\) != 0\)\s*'
                            r'info->Features \|= AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE;', life)[0]
-        flags = re.search(r'static unsigned int AdmissionG4ComputeParseFlags\(.*?^}', GPUVA.read_text(), re.M | re.S)[0]
-        self.assertEqual(GPUVA.read_text().count('AdmissionG4ComputeParseFlags(adapter)'), 3)
+        flags = re.search(r'#define ADMISSION_G4_COMPUTE_PARSE_FLAGS\(adapter\).*?: 0u\)',
+                          (RENDER / 'include/render_admission.h').read_text(), re.S)[0]
+        self.assertEqual(GPUVA.read_text().count('ADMISSION_G4_COMPUTE_PARSE_FLAGS(adapter)'), 3)
         self.assertNotIn('AppleAgxG4ParseComputeEx(', GPUVA.read_text())
         source = r'''
 #include <assert.h>
 #include <stdio.h>
+#include <stddef.h>
 #include "apple_agx_win32_device_info.h"
 #include "apple_agx_g4_submit.h"
 typedef long LONG; typedef unsigned char BOOLEAN;
@@ -316,8 +318,8 @@ static unsigned features(int q2c, int sw) {
   struct { unsigned Features; } out = {0}, *info = &out;
   runtime->Initdata.RenderSharedMemory.ComputeOwnQueue = (BOOLEAN)q2c; switch_on = sw;
   ''' + gate + '\n  ' + publish + '\n  ' + report + r'''
-  assert(AdmissionG4ComputeParseFlags(adapter) == (info->Features ? APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE : 0u));
-  assert(AdmissionG4ComputeParseFlags(NULL) == 0u);
+  assert(ADMISSION_G4_COMPUTE_PARSE_FLAGS(adapter) == (info->Features ? APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE : 0u));
+  assert(ADMISSION_G4_COMPUTE_PARSE_FLAGS((ADMISSION_CONTEXT *)NULL) == 0u);
   return info->Features;
 }
 int main(void) {

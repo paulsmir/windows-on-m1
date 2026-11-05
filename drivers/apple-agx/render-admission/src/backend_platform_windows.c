@@ -1300,6 +1300,14 @@ static VOID AdmissionJobTimingFirmwareWindows(
 static VOID AdmissionDepth2DrillExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
                                              HANDLE key) {
   UNICODE_STRING name;
+  /* OV2: the waiver receipt rides the same export (Wom1Ov2NoHazardLead) */
+  if (runtime->Ov2NoHazardLead) {
+    RtlInitUnicodeString(&name, L"Wom1Ov2Receipt");
+    if (NT_SUCCESS(ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->Ov2Receipt, (ULONG)sizeof(runtime->Ov2Receipt))) &&
+        !runtime->RcReceiptEnabled && !runtime->Depth2Drill.Mode)
+      runtime->RcExportPending = FALSE;
+  }
   if (!runtime->Depth2Drill.Mode) return;
   runtime->Depth2Drill.Queue = runtime->Provider.QueueProvider.Runtime.Drill;
   RtlInitUnicodeString(&name, L"Wom1Depth2DrillReceipt");
@@ -1316,13 +1324,6 @@ static VOID AdmissionRcExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
   UNICODE_STRING name;
   NTSTATUS progress, decisions;
   AdmissionDepth2DrillExportWindows(runtime, key);
-  if (runtime->Ov2NoHazardLead) {
-    RtlInitUnicodeString(&name, L"Wom1Ov2Receipt");
-    if (NT_SUCCESS(ZwSetValueKey(key, &name, 0u, REG_BINARY,
-            &runtime->Ov2Receipt, (ULONG)sizeof(runtime->Ov2Receipt))) &&
-        !runtime->RcReceiptEnabled && !runtime->Depth2Drill.Mode)
-      runtime->RcExportPending = FALSE;
-  }
   if (!runtime->RcReceiptEnabled) return;
   RtlInitUnicodeString(&name, L"Wom1RcProgress");
   progress = ZwSetValueKey(key, &name, 0u, REG_BINARY,

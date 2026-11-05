@@ -150,6 +150,7 @@ typedef void VOID;typedef void *HANDLE;typedef uint32_t ULONG;
 typedef const wchar_t *UNICODE_STRING;
 typedef struct {
  unsigned RcReceiptEnabled,RcExportPending;
+ unsigned Ov2NoHazardLead; struct {unsigned Version;} Ov2Receipt; /* OV2 off */
  ADMISSION_DEPTH2_DRILL_RECEIPT Depth2Drill;
  struct {struct {APPLE_AGX_G13_QUEUE_RUNTIME Runtime;} QueueProvider;} Provider;
 } ADMISSION_PLATFORM_RUNTIME;
