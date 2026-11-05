@@ -244,7 +244,7 @@ class Ov2UmdIndependence(unittest.TestCase):
         batch = BATCH.read_text()
         compute = batch[batch.index('int AgxWin32AsahiBatchFinishCompute('):]
         compute = compute[:compute.index('\n}\n')]
-        self.assertIn('command_header=agx_cmd_header(true,ov2_vdm_barrier(b,g),0);', compute)
+        self.assertIn('command_header=agx_cmd_header(true,(uint16_t)ov2_vdm_barrier(b,g),0);', compute)
         self.assertIn('AgxWin32Ov2Submitted(b->Ov2Prev,g->Ov2,0);', compute)
         self.assertIn('AgxWin32Ov2Forget(b->Ov2Prev);', compute)
         render = batch[batch.index('int AgxWin32AsahiBatchFinish('):]

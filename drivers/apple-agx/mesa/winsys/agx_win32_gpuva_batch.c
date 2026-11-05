@@ -1268,7 +1268,7 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   memset(&envelope,0,sizeof(envelope));
 #ifdef _MSC_VER
   /* OV2: no wait on the render subqueue for an independent batch */
-  command_header=agx_cmd_header(true,ov2_vdm_barrier(b,g),0);
+  command_header=agx_cmd_header(true,(uint16_t)ov2_vdm_barrier(b,g),0);
 #else
   command_header=agx_cmd_header(true,0,0);
 #endif
