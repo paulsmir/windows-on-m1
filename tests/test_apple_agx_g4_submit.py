@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class G4SubmitContractTests(unittest.TestCase):
     def test_compute_envelope_and_fail_closed_inputs(self):
         """G2: AppleAgxG4ParseComputeEx accepts only a well-formed compute
-        envelope whose stream, sampler heap and preemption buffer are mapped."""
+        envelope whose stream, sampler heap and preemption buffer are mapped.
+        OV2: VdmBarrier NONE only with APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE
+        (the v5 prelude still refuses it: render_compute test)."""
         with tempfile.TemporaryDirectory(prefix="agx4-compute-") as tmp:
             binary = Path(tmp) / "agx4-compute-test"
             subprocess.run([

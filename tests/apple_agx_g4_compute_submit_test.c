@@ -150,6 +150,32 @@ int main(void) {
     assert(!AppleAgxG4ComposeHeaderCompute(&h, DMA_VA, 72u, &r));
     r.Va = 0x308000ULL; assert(!AppleAgxG4ComposeHeaderCompute(&h, DMA_VA, 72u, &r));
   }
+  /* OV2: VdmBarrier NONE (no wait on the render subqueue) only under the
+   * independent-subqueue flag the KMD passes while it reports the device
+   * feature; the compute subqueue wait stays 0; unknown flags fail. */
+  make(&e, &s); e.Native.VdmBarrier = APPLE_AGX_G4_BARRIER_NONE;
+  assert(parse(&e, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, 0u, access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  memset(&v, 0x5a, sizeof(v));
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE,
+      access_ex, &s, &v, &f) == AppleAgxG4ParseOk && v.Independent == 1);
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, 0x2u, access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  make(&e, &s);
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE,
+      access_ex, &s, &v, &f) == AppleAgxG4ParseOk && v.Independent == 0);
+  assert(parse(&e, &s, &v, &f) == AppleAgxG4ParseOk && v.Independent == 0);
+  e.Native.CdmBarrier = APPLE_AGX_G4_BARRIER_NONE;
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE,
+      access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
+  make(&e, &s); e.Native.VdmBarrier = 1u;
+  assert(AppleAgxG4ParseComputeFlagsEx(&e, sizeof(e), sizeof(e), DMA_VA,
+      sizeof(e.Native) + sizeof(e.Compute), PREEMPT, APPLE_AGX_G4_PARSE_INDEPENDENT_SUBQUEUE,
+      access_ex, &s, &v, &f) == AppleAgxG4ParseInvalid);
   puts("agx4 compute envelope: PASS");
   return 0;
 }
