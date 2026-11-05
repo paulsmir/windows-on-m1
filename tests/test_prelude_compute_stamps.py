@@ -227,7 +227,7 @@ typedef unsigned long ULONG;
 typedef struct {
  struct {APPLE_AGX_RENDER_SHARED_MEMORY_OWNER RenderSharedMemory;} Initdata;
  struct {APPLE_AGX_BACKEND_JOB_IMAGE PendingJob; APPLE_AGX_BACKEND_RUNTIME_PHASE Phase;} Backend;
- ULONG Depth2KickBarrier; unsigned RcReceiptEnabled;
+ ULONG Depth2KickBarrier; ULONG Depth2WaiveStamp; unsigned RcReceiptEnabled;
  struct {unsigned CFence,WaitLow,WaitHigh,WaitValue;} RcCurrent;
 } ADMISSION_PLATFORM_RUNTIME;
 '''

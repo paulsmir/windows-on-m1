@@ -353,6 +353,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ULONG Depth2KickRunningKind, Depth2KickNextKind;
   ULONG Depth2BuildStep;
   ULONG Depth2KickClasses; /* AdmissionJobWindowKickClasses */
+  /* OV2 (render_job_window.h, REG_DWORD Wom1Ov2NoHazardLead = 1 on Q2c):
+   * the 3D stamp value read when the kick of a flagged independent compute
+   * successor was decided (0: no waiver; its lead Barrier waits on N's 3D
+   * end), and the Wom1Ov2Receipt counters. Worker-owned like the kick. */
+  BOOLEAN Ov2NoHazardLead;
+  ULONG Depth2WaiveStamp;
+  ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   ADMISSION_JOB_WINDOW_KICK_FAILURE Depth2KickFailure;
   /* Diagnostic switches never follow functional depth/window switches. */
   BOOLEAN JobDiagnostics;
@@ -1309,6 +1316,13 @@ static VOID AdmissionRcExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
   UNICODE_STRING name;
   NTSTATUS progress, decisions;
   AdmissionDepth2DrillExportWindows(runtime, key);
+  if (runtime->Ov2NoHazardLead) {
+    RtlInitUnicodeString(&name, L"Wom1Ov2Receipt");
+    if (NT_SUCCESS(ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->Ov2Receipt, (ULONG)sizeof(runtime->Ov2Receipt))) &&
+        !runtime->RcReceiptEnabled && !runtime->Depth2Drill.Mode)
+      runtime->RcExportPending = FALSE;
+  }
   if (!runtime->RcReceiptEnabled) return;
   RtlInitUnicodeString(&name, L"Wom1RcProgress");
   progress = ZwSetValueKey(key, &name, 0u, REG_BINARY,
@@ -1329,7 +1343,7 @@ static VOID AdmissionJobTimingExportWindows(
   ULONGLONG before;
   if (runtime == NULL ||
       (!runtime->JobDiagnostics && !runtime->RcReceiptEnabled && !runtime->Depth2Drill.Mode &&
-       !runtime->PresentTsEnabled) ||
+       !runtime->PresentTsEnabled && !runtime->Ov2NoHazardLead) ||
       runtime->Adapter == NULL ||
       runtime->Adapter->PhysicalDeviceObject == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return;
@@ -3702,7 +3716,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBuildLeadBarrier(
     if (running->Kind != AppleAgxBackendJobRender) return APPLE_AGX_BACKEND_FALSE;
     barrier.WaitStampGpuAddress = AppleAgxRenderSharedMemoryFirmwareStampAddress(
         owner, APPLE_AGX_RENDER_STAMP_QUEUE_3D);
-    barrier.WaitValue = running->D3ExpectedStamp;
+    /* OV2: a waived independent compute successor keeps this Barrier (same
+     * queue, slot and stamp address) but waits on the 3D value already in
+     * memory at its kick, so it is satisfied on arrival. */
+    barrier.WaitValue = AdmissionJobWindowOv2WaitValue(cls,
+        running->D3ExpectedStamp, runtime->Depth2WaiveStamp);
     barrier.WaitSlot = running->D3Event;
   } else {
     if (running->Kind != AppleAgxBackendJobCompute) return APPLE_AGX_BACKEND_FALSE;
@@ -5565,6 +5583,12 @@ static VOID AdmissionJobWindowDescribeLocked(const ADMISSION_BACKEND_IMAGE *imag
   job->Process = context != NULL ?
       (unsigned long long)(ULONG_PTR)context->GpuvaG3Process : 0ULL;
   job->SceneId = image->G4Native ? image->G4Lease.SceneId : 0ULL;
+  /* OV2: the submitting WDDM context; the parser admitted VdmBarrier NONE
+   * only under AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE. */
+  job->Context = (unsigned long long)(ULONG_PTR)context;
+  job->Independent = job->Kind == ADMISSION_JOB_WINDOW_KIND_COMPUTE &&
+      image->G4ComputeEnvelope.Native.VdmBarrier == APPLE_AGX_G4_BARRIER_NONE
+      ? 1u : 0u;
 }
 
 /* rc95 receipt mode: job Fence runs alone and its successor was just bound
@@ -5942,6 +5966,7 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   APPLE_AGX_BACKEND_SUBMISSION submission;
   APPLE_AGX_BACKEND_RUNTIME_RESULT result;
   ULONG refusal, next = 0u, barrier = 0u;
+  ULONG ov2 = ADMISSION_JOB_WINDOW_OV2_OFF, waiveStamp = 0u;
   ULONGLONG preemption = 0ULL;
   APPLE_AGX_U32 stageSequence;
   APPLE_AGX_EXP208_DYNAMIC_RESULT stageDynamic;
@@ -6058,6 +6083,8 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
       context = head->Context;
       barrier = AdmissionJobWindowBarrierEx(s.Running.Kind, s.Next.Kind,
                                             runtime->Depth2Capabilities);
+      ov2 = AdmissionJobWindowOv2Refusal(runtime->Ov2NoHazardLead ? 1u : 0u,
+                                         barrier, &s.Running, &s.Next);
       runtime->Depth2KickRunningKind = s.Running.Kind;
       runtime->Depth2KickNextKind = s.Next.Kind;
     } else {
@@ -6095,9 +6122,29 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
           ((ADMISSION_G3_PROCESS *)context->GpuvaG3Process)->OsProcessId;
     AdmissionRcSampleWindows(runtime, ADMISSION_RC_BEFORE_BUILD, 0u, 0u);
   } else RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
+  /* OV2: a waived pair's lead Barrier waits on the 3D stamp value in
+   * memory now (N's or an earlier render's end, already reached). */
+  if (ov2 == ADMISSION_JOB_WINDOW_OV2_WAIVE) {
+    const APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG *config =
+        &runtime->Provider.QueueProvider.Runtime.Config;
+    APPLE_AGX_BACKEND_U32 value = 0u;
+    if (config->D3.FirmwareStamp == NULL ||
+        !runtime->TransportIo.ReadU32(runtime, config->D3.FirmwareStamp, &value) ||
+        value == 0u)
+      ov2 = ADMISSION_JOB_WINDOW_OV2_STAMP;
+    else
+      waiveStamp = value;
+  }
+  if (runtime->Ov2NoHazardLead &&
+      AdmissionJobWindowOv2Note(&runtime->Ov2Receipt, ov2, next,
+          runtime->Backend.PendingJob.D3ExpectedStamp,
+          waiveStamp != 0u ? waiveStamp :
+              runtime->Backend.PendingJob.D3ExpectedStamp))
+    runtime->RcExportPending = TRUE;
   /* The kick: the fence is the scheduler's kicked fence from here on. */
   runtime->Depth2KickedFence = next;
   runtime->Depth2KickBarrier = barrier;
+  runtime->Depth2WaiveStamp = waiveStamp;
   AdmissionJobTimingMarkWindows(runtime, next, AdmissionJobPhaseWorker);
   AdmissionJobTimingMarkWindows(runtime, next, AdmissionJobPhaseBeginBefore);
   runtime->Depth2BuildStep = 0u;
@@ -7664,6 +7711,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
    * F1); REG_DWORD Wom1ComputeOwnQueue = 0 restores the shared Queue. */
   runtime->Initdata.RenderSharedMemory.ComputeOwnQueue =
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1ComputeOwnQueue") ? TRUE : FALSE;
+  /* OV2 (render_job_window.h): independent compute successors skip the
+   * wait on the render's 3D end only with REG_DWORD Wom1Ov2NoHazardLead = 1
+   * and Q2c; the UMD learns it from the device feature
+   * AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE. Default off. */
+  runtime->Ov2NoHazardLead =
+      runtime->Initdata.RenderSharedMemory.ComputeOwnQueue &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov2NoHazardLead") ? TRUE : FALSE;
+  InterlockedExchange(&Context->GpuIndependentSubqueue,
+                      runtime->Ov2NoHazardLead ? 1 : 0);
   if (!AppleAgxRenderSharedMemoryBindRelocationObjects(
           &runtime->Initdata.RenderSharedMemory,
           Context->BackendImage.ArenaCpuAddress,
@@ -7981,6 +8037,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   AdmissionRcDecisionsInitialize(&runtime->RcDecisions);
   runtime->RcExportPending = runtime->RcReceiptEnabled;
   runtime->Depth2KickedFence = runtime->Depth2KickBarrier = 0u;
+  runtime->Depth2WaiveStamp = 0u;
+  AdmissionJobWindowOv2ReceiptInitialize(&runtime->Ov2Receipt);
   runtime->Depth2BatchedFence = runtime->Depth2LastReported = 0u;
   AdmissionJobWindowReceiptInitialize(&runtime->Depth2Receipt);
   RtlZeroMemory(&runtime->Depth2ReceiptSnapshot,
@@ -8108,6 +8166,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
 
 Fail:
   InterlockedExchange(&Context->GpuSoftFaults, 0);
+  InterlockedExchange(&Context->GpuIndependentSubqueue, 0);
   {
     NTSTATUS cleanup=AdmissionPlatformDestroy(runtime);
 #ifdef APPLE_AGX_BACKEND_QUALIFICATION
@@ -8133,6 +8192,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
   if (runtime == NULL)
     return STATUS_SUCCESS;
   InterlockedExchange(&Context->GpuSoftFaults, 0);
+  InterlockedExchange(&Context->GpuIndependentSubqueue, 0);
   status = AdmissionPlatformDestroy(runtime);
   if (!NT_SUCCESS(status))
     return status;
