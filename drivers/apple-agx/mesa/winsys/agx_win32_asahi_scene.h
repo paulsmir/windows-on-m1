@@ -140,6 +140,9 @@ APPLE_AGX_U64 AgxWin32AsahiContextNewestFence(struct pipe_context *);
  * word, barriers left lean, full barriers} since the last call, which resets
  * the counts. */
 void AgxWin32AsahiContextCdmBarriers(struct pipe_context *, APPLE_AGX_U32 Out[4]);
+/* OV2 (agx_win32_ov2.h): the D3D12 command being replayed, {execution
+ * Gen, Lo, Seq, class}; class 0 ends it. GPU-VA winsys only. */
+void AgxWin32AsahiContextOv2Tag(struct pipe_context *, const unsigned Tag[4]);
 /* D3D12 C47: a texture view's packed descriptor for a descriptor heap */
 APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *);
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *, struct pipe_resource *,

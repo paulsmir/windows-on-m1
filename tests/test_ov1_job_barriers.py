@@ -119,12 +119,15 @@ static void *HeapAlloc(void *, unsigned, size_t n) { return std::malloc(n); }
 static void *HeapReAlloc(void *, unsigned, void *p, size_t n) { return std::realloc(p, n); }
 static BOOL enabled;
 static BOOL AgxD3d12OwnerJobBarriersEnabled() { return enabled; }
+static BOOL ov2;
+static BOOL AgxD3d12OwnerOv2Enabled() { return ov2; }
 static constexpr UINT kListCommands = 1u << 20;
 struct AgxD3d12JobBarrierRecord;
 struct AgxD3d12CommandList {
     UINT commands;
     struct AgxD3d12JobBarrierRecord *job_barriers;
     UINT job_barrier_count, job_barrier_capacity;
+    UINT job_barrier_gaps;
 };
 /* RECORDER */
 static void check(bool ok) { if (!ok) std::abort(); }
@@ -144,10 +147,12 @@ int main() {
     old[3].UAV.hResource.pDrvPrivate = &r3;
     list.commands = 7;
     RecordJobBarriers(&list, 4, old);
-    check(list.job_barrier_count == 0 && list.commands == 7 && !list.job_barriers);
+    /* off: nothing recorded, the call counts as a gap (OV2 poison) */
+    check(list.job_barrier_count == 0 && list.commands == 7 && !list.job_barriers && list.job_barrier_gaps == 1);
+    list.job_barrier_gaps = 0;
     enabled = 1;
     RecordJobBarriers(&list, 4, old);
-    check(list.commands == 7 && list.job_barrier_count == 4);
+    check(list.commands == 7 && list.job_barrier_count == 4 && !list.job_barrier_gaps);
     const AgxD3d12JobBarrierRecord *r = list.job_barriers;
     check(r[0].position == 7 && r[0].type == 0 && r[0].before == 0x4 && r[0].after == 0x40 &&
           r[0].id == AgxD3d12JobBarrierId((uintptr_t)&r1));
@@ -166,6 +171,10 @@ int main() {
     r = list.job_barriers;
     check(r[3].position == 7 && r[4].position == 9 && r[73].type == 3 && r[73].flags == 8 &&
           r[73].id == AgxD3d12JobBarrierId((uintptr_t)&r2));
+    /* OV2 alone records too (the receipt switch off) */
+    enabled = 0; ov2 = 1;
+    RecordJobBarriers(&list, 4, old);
+    check(list.job_barrier_count == 78 && !list.job_barrier_gaps);
     std::free(list.job_barriers);
     return 0;
 }

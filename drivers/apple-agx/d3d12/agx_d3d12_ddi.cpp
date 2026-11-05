@@ -4127,6 +4127,9 @@ struct AgxD3d12CommandList {
      * AgxD3d12OwnerJobBarriersEnabled (capacity kept across Reset) */
     struct AgxD3d12JobBarrierRecord *job_barriers;
     UINT job_barrier_count, job_barrier_capacity;
+    /* OV2: barriers since Reset that are not in job_barriers (recording off
+     * or out of memory); a replay of such a list proves no independence */
+    UINT job_barrier_gaps;
 };
 /* EXP1363: creating/resetting a list makes the runtime set its default
  * state (topology, viewports, scissors, blend factor, stencil ref, PSO,
@@ -4192,6 +4195,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->indirect_state_count = 0;
     memset(list->barriers, 0, sizeof(list->barriers));
     list->job_barrier_count = 0;
+    list->job_barrier_gaps = 0;
     list->state = 0;
     list->pso = nullptr;
     list->compute_root = nullptr;
@@ -6260,15 +6264,27 @@ struct AgxD3d12JobBarrierRecord {
 };
 template<class Barrier> static void RecordJobBarriers(AgxD3d12CommandList *list, UINT count, const Barrier *barriers) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    if (!list || !barriers || !count || !AgxD3d12OwnerJobBarriersEnabled()) return;
-    if (count > kListCommands || list->job_barrier_count > kListCommands - count) return;
+    if (!list || !barriers || !count) return;
+    /* OV2 needs every barrier (agx_d3d12_job_barriers.h): an unrecorded one
+     * is a gap that poisons the list's replay */
+    if (!AgxD3d12OwnerJobBarriersEnabled() && !AgxD3d12OwnerOv2Enabled()) {
+        ++list->job_barrier_gaps;
+        return;
+    }
+    if (count > kListCommands || list->job_barrier_count > kListCommands - count) {
+        ++list->job_barrier_gaps;
+        return;
+    }
     if (list->job_barrier_count + count > list->job_barrier_capacity) {
         UINT capacity = list->job_barrier_capacity ? list->job_barrier_capacity : 64u;
         while (capacity < list->job_barrier_count + count) capacity *= 2u;
         void *grown = list->job_barriers
                           ? HeapReAlloc(GetProcessHeap(), 0, list->job_barriers, capacity * sizeof(AgxD3d12JobBarrierRecord))
                           : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(AgxD3d12JobBarrierRecord));
-        if (!grown) return; /* receipt only: the list records on */
+        if (!grown) { /* the list records on; OV2 refuses its replay */
+            ++list->job_barrier_gaps;
+            return;
+        }
         list->job_barriers = static_cast<AgxD3d12JobBarrierRecord *>(grown);
         list->job_barrier_capacity = capacity;
     }
@@ -6687,6 +6703,12 @@ static void FreeDrawScratch(AgxD3d12DrawScratch *scratch) {
         if (heap) HeapFree(GetProcessHeap(), 0, heap);
     HeapFree(GetProcessHeap(), 0, scratch);
 }
+/* OV2: a stage's owner bindings name a UAV (root view or table descriptor) */
+static bool DrawBindsUav(const AgxD3d12OwnerBindings &bind) {
+    for (UINT u = 0; u < kUavSlots; ++u)
+        if (bind.uavs[u].Buffer || bind.uav_buffers[u].Resource) return true;
+    return false;
+}
 /* C27/C37: the bindings of a draw's optional stages (recorded slots) */
 struct AgxD3d12OptionalBinds {
     const AgxD3d12Dispatch *gs, *hs, *ds;
@@ -6875,6 +6897,16 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
             return hr;
         }
     }
+    /* OV2 (agx_d3d12_job_barriers.h (d)): any root/table UAV of a stage, or a
+     * heap range reaching a UAV descriptor, may be written by this draw */
+    if (AgxD3d12OwnerOv2Enabled()) {
+        bool uav = DrawBindsUav(vs_bind) || DrawBindsUav(ps_bind) || (optional.gs && DrawBindsUav(scratch->gs_bind)) ||
+                   (optional.hs && DrawBindsUav(scratch->hs_bind)) || (optional.ds && DrawBindsUav(scratch->ds_bind));
+        for (unsigned s = 0; !uav && s < AGX_D3D12_HEAP_CS; ++s)
+            uav = heaps[s] && heaps[s]->descriptors && heaps[s]->heap_ranges && scratch->heaps[s] &&
+                  scratch->heaps[s]->binding.WriteCount != 0;
+        if (uav) AgxD3d12OwnerOv2DrawUav(owner);
+    }
     /* C65V/C65S: a MINIMUM/MAXIMUM heap or slot sampler draws with a min/max variant */
     AgxD3d12MinmaxKey key = {};
     key.heap = minmax;
@@ -6942,6 +6974,7 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
             scratch->indirect_state_count = scratch->indirect_state_capacity = 0;
             scratch->job_barriers = nullptr; /* OV1: the snapshot shares the list's log */
             scratch->job_barrier_count = scratch->job_barrier_capacity = 0;
+            scratch->job_barrier_gaps = 0;
             scratch->replay = 1;
         }
         const D3D12DDI_HCOMMANDLIST handle = {scratch};
@@ -7035,6 +7068,11 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     const bool measure = AdmissionUmdMeasureEnabled() != FALSE;
     const bool job_receipt = AgxD3d12OwnerJobBarriersEnabled() != FALSE; /* OV1 receipt-only */
+    /* OV2 (agx_d3d12_job_barriers.h): positions, barriers and hazards of
+     * this execution for the winsys's independence decisions */
+    AGX_D3D12_OWNER *const ov2_owner = AgxD3d12OwnerOv2Enabled() && queue && queue->device
+                                           ? static_cast<AGX_D3D12_OWNER *>(queue->device->owner) : nullptr;
+    if (ov2_owner) AgxD3d12OwnerOv2Begin(ov2_owner);
     LONGLONG command_ticks[6] = {};
     UINT command_counts[6] = {};
     AgxD3d12Device *device = nullptr;
@@ -7050,11 +7088,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         AgxD3d12OptionalBinds pending = {}; /* C27/C37 */
         UINT deferred_first = 0, deferred_end = 0, deferred_draw = 0; /* rc76: clears the draw at deferred_draw runs */
         UINT job_barrier = 0; /* OV1 receipt-only: the next list->job_barriers entry */
+        if (ov2_owner && (list->job_barrier_gaps || list->device->owner != queue->device->owner))
+            AgxD3d12OwnerOv2Poison(ov2_owner);
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
             const AgxD3d12Command &command = list->command[c];
             for (; job_barrier < list->job_barrier_count && list->job_barriers[job_barrier].position <= c; ++job_barrier) {
                 const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
                 AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
+                if (ov2_owner) AgxD3d12OwnerOv2Barrier(ov2_owner, r.type);
             }
             AdmissionUmdWaitSetPhase(command.kind == kCommandDraw ? AgxWaitPhaseDraw :
                 command.kind == kCommandDispatch || command.kind == kCommandIndirectExpand ?
@@ -7089,6 +7130,21 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                                      command.kind != kCommandDsBind &&
                                      !(command.kind == kCommandQuery && command.query.op != kQueryResolve);
             if (job_command) AgxD3d12OwnerJobCommand(command.kind);
+            if (ov2_owner) {
+                /* OV2: absorbed clears and optional binds do no work of their
+                 * own; a draw covers the clears it absorbs (Back) */
+                unsigned ov2_class = AGX_D3D12_OV2_CLASS_OTHER, ov2_back = 0u;
+                if ((c >= deferred_first && c < deferred_end) || command.kind == kCommandGsBind ||
+                    command.kind == kCommandHsBind || command.kind == kCommandDsBind) {
+                    ov2_class = AGX_D3D12_OV2_CLASS_NONE;
+                } else if (command.kind == kCommandDraw) {
+                    ov2_class = AGX_D3D12_OV2_CLASS_DRAW;
+                    if (deferred_end > deferred_first && c == deferred_draw) ov2_back = c - deferred_first;
+                } else if (command.kind == kCommandDispatch) {
+                    ov2_class = AGX_D3D12_OV2_CLASS_DISPATCH;
+                }
+                AgxD3d12OwnerOv2Command(ov2_owner, ov2_class, ov2_back);
+            }
             if (c >= deferred_first && c < deferred_end) {
                 /* rc76: replayed by the draw at deferred_draw (AgxD3d12OwnerDrawWithClears) */
             } else if (command.kind == kCommandCopy) {
@@ -7181,6 +7237,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 hr = ReplayDispatch(owner, command.dispatch);
             }
             if (job_command) AgxD3d12OwnerJobCommand(0);
+            if (ov2_owner) AgxD3d12OwnerOv2CommandEnd(ov2_owner);
             if (measure) {
                 LARGE_INTEGER command_end;
                 QueryPerformanceCounter(&command_end);
@@ -7192,6 +7249,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         for (; SUCCEEDED(hr) && job_barrier < list->job_barrier_count; ++job_barrier) {
             const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
             AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
+            if (ov2_owner) AgxD3d12OwnerOv2Barrier(ov2_owner, r.type);
         }
 #endif
     }

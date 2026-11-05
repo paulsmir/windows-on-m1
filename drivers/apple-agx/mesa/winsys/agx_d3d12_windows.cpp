@@ -16,6 +16,7 @@ extern "C" {
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
 #include "../../d3d12/agx_d3d12_job_barriers.h"
+#include "agx_win32_ov2.h"
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 #include "../dxil/agx_owned_nir_handoff.h"
 #endif
@@ -155,6 +156,12 @@ struct AGX_D3D12_OWNER {
    * thread-safe, so every entry point holds this recursive lock, and
    * ExecuteCommandLists holds it across a whole replay and submission. */
   CRITICAL_SECTION Lock;
+  /* OV2 (d3d12/agx_d3d12_job_barriers.h): the replay's command positions,
+   * barriers and hazards, and measure-d3d12-ov2 {decisions, independent,
+   * count per reason 1..AGX_D3D12_OV2_REASONS-1}. Under Lock. */
+  bool Ov2Active; /* the backend asks owner_ov2_decide */
+  AGX_D3D12_OV2 Ov2;
+  UINT Ov2Decisions, Ov2Independent, Ov2Reasons[AGX_D3D12_OV2_REASONS];
 };
 namespace {
 struct OwnerLock {
@@ -606,6 +613,76 @@ extern "C" void AgxD3d12OwnerJobCommand(unsigned kind) {
   else AgxD3d12JobBarrierEnd(&owner_job_barriers);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
+/* OV2: the device reports AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE
+ * (set when an owner is created on such a device). Lists record their
+ * barriers while it is set; a list that missed one poisons its replay. */
+static volatile LONG owner_ov2_enabled;
+extern "C" BOOL AgxD3d12OwnerOv2Enabled(void) {
+  return InterlockedCompareExchange(&owner_ov2_enabled, 0, 0) != 0 ? TRUE : FALSE;
+}
+#ifdef APPLE_AGX_GPUVA_WINSYS
+static unsigned owner_ov2_tag_class(unsigned cls) {
+  return cls == AGX_D3D12_OV2_CLASS_DRAW ? AGX_WIN32_OV2_CLASS_DRAW
+       : cls == AGX_D3D12_OV2_CLASS_DISPATCH ? AGX_WIN32_OV2_CLASS_DISPATCH : AGX_WIN32_OV2_CLASS_NONE;
+}
+#endif
+static void owner_ov2_tag(AGX_D3D12_OWNER *owner, unsigned lo, unsigned seq, unsigned cls) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  const unsigned tag[4] = {owner->Ov2.Gen, lo, seq, owner_ov2_tag_class(cls)};
+  AgxWin32AsahiContextOv2Tag(owner->Context, tag);
+#else
+  (void)owner; (void)lo; (void)seq; (void)cls;
+#endif
+}
+extern "C" void AgxD3d12OwnerOv2Begin(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Ov2Active) return;
+  AgxD3d12Ov2Begin(&owner->Ov2);
+  owner_ov2_tag(owner, 0u, 0u, AGX_D3D12_OV2_CLASS_NONE);
+}
+extern "C" void AgxD3d12OwnerOv2Poison(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (owner && owner->Ov2Active) AgxD3d12Ov2Poison(&owner->Ov2);
+}
+extern "C" void AgxD3d12OwnerOv2Barrier(AGX_D3D12_OWNER *owner, unsigned type) {
+  OwnerLock lock(owner);
+  if (owner && owner->Ov2Active) AgxD3d12Ov2Barrier(&owner->Ov2, type);
+}
+extern "C" void AgxD3d12OwnerOv2Command(AGX_D3D12_OWNER *owner, unsigned cls, unsigned back) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Ov2Active) return;
+  const unsigned seq = AgxD3d12Ov2Command(&owner->Ov2, cls);
+  owner_ov2_tag(owner, back < seq ? seq - back : 1u, seq, cls);
+}
+extern "C" void AgxD3d12OwnerOv2CommandEnd(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (owner && owner->Ov2Active) owner_ov2_tag(owner, 0u, 0u, AGX_D3D12_OV2_CLASS_NONE);
+}
+extern "C" void AgxD3d12OwnerOv2DrawUav(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (owner && owner->Ov2Active) AgxD3d12Ov2DrawUav(&owner->Ov2);
+}
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* the winsys asks at a compute submission (under the owner lock: every
+ * submission happens inside an owner entry point) */
+static APPLE_AGX_U32 owner_ov2_decide(void *context, const APPLE_AGX_U32 *pair) {
+  auto *owner = static_cast<AGX_D3D12_OWNER *>(context);
+  if (!owner || !pair) return AGX_D3D12_OV2_NO_RENDER;
+  OwnerLock lock(owner);
+  const unsigned reason = AgxD3d12Ov2Independent(&owner->Ov2, pair);
+  ++owner->Ov2Decisions;
+  if (reason == AGX_D3D12_OV2_INDEPENDENT) ++owner->Ov2Independent;
+  else if (reason < AGX_D3D12_OV2_REASONS) ++owner->Ov2Reasons[reason];
+  if (owner->Ov2Decisions <= 16u || (owner->Ov2Decisions & 0xffu) == 0u) {
+    UINT values[2 + AGX_D3D12_OV2_REASONS - 1];
+    values[0] = owner->Ov2Decisions;
+    values[1] = owner->Ov2Independent;
+    for (unsigned r = 1; r < AGX_D3D12_OV2_REASONS; ++r) values[1 + r] = owner->Ov2Reasons[r];
+    AdmissionUmdDiagnostic("measure-d3d12-ov2", S_OK, values, 2u + AGX_D3D12_OV2_REASONS - 1u);
+  }
+  return reason;
+}
+#endif
 static void owner_batch_deps(const uint32_t *values, unsigned count) {
   AdmissionUmdDiagnostic("measure-batch-deps", S_OK, values, count);
   if (!count || !AgxD3d12OwnerJobBarriersEnabled()) return;
@@ -937,6 +1014,13 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     owner->Backend.Gpuva.RefRefuse=GetEnvironmentVariableA("APPLE_AGX_UMD_VALIDATE_REFS_REFUSE",refuse,2)==1 && refuse[0]=='1';
     owner->Backend.Gpuva.RefReport=owner_ref_violation;
     owner->Backend.Gpuva.RefResident=AdmissionUmdGpuvaValidateRefResident;
+    /* OV2: only on a device reporting the independent-subqueue feature */
+    if (owner->Backend.Ov2Feature) {
+      owner->Backend.Ov2Owner = owner;
+      owner->Backend.Ov2Decide = owner_ov2_decide;
+      owner->Ov2Active = true;
+      InterlockedExchange(&owner_ov2_enabled, 1);
+    }
 #endif
     AgxWin32BatchRefusalHook = owner_batch_refusal;
     AgxWin32BackendFailHook = owner_backend_fail;

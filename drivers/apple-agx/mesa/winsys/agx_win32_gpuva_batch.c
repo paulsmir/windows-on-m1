@@ -85,6 +85,9 @@ typedef struct {
   uint64_t Fence;
   AGX_WIN32_REF_LIST Expected;
   unsigned Entered, ComputeEntered, Submitted, Retired, Rejected;
+  /* OV2 (agx_win32_ov2.h): Gen, First, Last, Foreign of the D3D12
+   * commands whose work this batch holds (MSVC builds only). */
+  unsigned Ov2[4];
   /* GPU timestamps: where Mesa's timestamp buffer takes each value
    * (TimestampEnd 0: the job's start, 1: its end). */
 } AGX_G4_BATCH;
@@ -434,6 +437,30 @@ static void note_batch_deps(struct agx_batch *batch, unsigned kind) {
   }
 }
 #endif
+/* OV2 (agx_win32_ov2.h): the D3D12 replay tags the command it runs; a
+ * class-0 tag ends it. */
+void AgxWin32AsahiContextOv2Tag(struct pipe_context *pipe,const unsigned tag[4]) {
+  AGX_WIN32_ASAHI_BACKEND *b=pipe ? agx_device(pipe->screen)->windows_private : NULL;
+  if(!b || !tag) return;
+  b->Ov2Tag[0]=tag[0];b->Ov2Tag[1]=tag[1];b->Ov2Tag[2]=tag[2];b->Ov2Tag[3]=tag[3];
+}
+#ifdef _MSC_VER
+#include "agx_win32_ov2.h"
+/* the batch takes work of class cls (created: its first) */
+static void ov2_note(struct agx_batch *batch,unsigned cls,int created) {
+  AGX_WIN32_ASAHI_BACKEND *b=backend(batch);
+  AGX_G4_BATCH *g=capsule(batch);
+  if(b && g && b->Ov2Decide) AgxWin32Ov2Note(b->Ov2Tag,g->Ov2,cls,created);
+}
+/* VdmBarrier of compute batch g: NONE when the D3D12 owner proves it
+ * independent of the render batch submitted just before it */
+static unsigned ov2_vdm_barrier(AGX_WIN32_ASAHI_BACKEND *b,const AGX_G4_BATCH *g) {
+  unsigned pair[AGX_WIN32_OV2_PAIR_VALUES];
+  if(!b->Ov2Feature || !b->Ov2Decide) return 0u;
+  AgxWin32Ov2Pair(b->Ov2Prev,g->Ov2,pair);
+  return b->Ov2Decide(b->Ov2Owner,pair)==0u ? DRM_ASAHI_BARRIER_NONE : 0u;
+}
+#endif
 #ifdef _MSC_VER
 #define AGX_WIN32_TILE_LAYOUT_SLOTS 16u
 static uint32_t agx_win32_tile_layouts[AGX_WIN32_TILE_LAYOUT_SLOTS][6];
@@ -582,6 +609,10 @@ int AgxWin32AsahiBatchBegin(struct agx_batch *batch) {
       0,AGX_WIN32_BO_GPU_ONLY,"Batch timestamp");
   if(!g->Timestamp) { free(g); return batch_refuse(1u,__LINE__,0u,0u); }
   batch->windows_batch=g;
+#ifdef _MSC_VER
+  ov2_note(batch,agx_batch_is_compute(batch) ? AGX_WIN32_OV2_CLASS_DISPATCH :
+                                               AGX_WIN32_OV2_CLASS_DRAW,1);
+#endif
   return 1;
 }
 struct agx_bo *AgxWin32AsahiBatchTimestampBo(struct agx_batch *batch) {
@@ -602,6 +633,10 @@ int AgxWin32AsahiBatchEnter(struct agx_batch *batch) {
         ((unsigned)(g && g->Rejected)<<2),
         g ? (unsigned)g->Fence : 0u, batch ? batch->draws : 0u);
   ++g->Entered;
+#ifdef _MSC_VER
+  ov2_note(batch,agx_batch_is_compute(batch) ? AGX_WIN32_OV2_CLASS_DISPATCH :
+                                               AGX_WIN32_OV2_CLASS_DRAW,0);
+#endif
   return 1;
 }
 /* EXP1167: agx_draw_vbo ends with flushes (scissor/depth-bias or sampler
@@ -700,6 +735,11 @@ int AgxWin32AsahiBatchComputeEnter(struct agx_batch *batch) {
     return batch_refuse(10u,(unsigned)!scope|((unsigned)!g<<1),
         g ? (unsigned)g->Fence : 0u, 0u);
   ++g->ComputeEntered;
+#ifdef _MSC_VER
+  /* a render batch's CDM work comes from its draws */
+  ov2_note(batch,compute_only(batch) ? AGX_WIN32_OV2_CLASS_DISPATCH :
+                                       AGX_WIN32_OV2_CLASS_DRAW,0);
+#endif
   return 1;
 }
 int AgxWin32AsahiBatchComputeLeave(struct agx_batch *batch) {
@@ -1151,11 +1191,17 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   b->Gpuva.Validation=NULL;
   g->Submitted=1;
   if(g->Fence>b->NewestFence) b->NewestFence=g->Fence;
+#ifdef _MSC_VER
+  AgxWin32Ov2Submitted(b->Ov2Prev,g->Ov2,1);
+#endif
   free(with_compute);
   free(refs);
   return 1;
 fail:
   b->Gpuva.Validation=NULL;
+#ifdef _MSC_VER
+  AgxWin32Ov2Forget(b->Ov2Prev);
+#endif
   free(with_compute);
   free(refs);
   (void)batch_refuse(3u, fail_site, b->Gpuva.LastFailure, b->Gpuva.LastDetail);
@@ -1220,7 +1266,12 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   if(!g->Preemption || !g->Command || !AgxWin32AsahiGpuvaBo(b,g->Preemption) ||
      !AgxWin32AsahiGpuvaBo(b,g->Command)) { fail_site=__LINE__; goto fail; }
   memset(&envelope,0,sizeof(envelope));
+#ifdef _MSC_VER
+  /* OV2: no wait on the render subqueue for an independent batch */
+  command_header=agx_cmd_header(true,ov2_vdm_barrier(b,g),0);
+#else
   command_header=agx_cmd_header(true,0,0);
+#endif
   memcpy(&envelope.Native,&command_header,sizeof(envelope.Native));
   memcpy(&envelope.Compute,compute,sizeof(envelope.Compute));
   strip_timestamps(&envelope.Compute.Timestamps);
@@ -1272,10 +1323,16 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   b->Gpuva.Validation=NULL;
   g->Submitted=1;
   if(g->Fence>b->NewestFence) b->NewestFence=g->Fence;
+#ifdef _MSC_VER
+  AgxWin32Ov2Submitted(b->Ov2Prev,g->Ov2,0);
+#endif
   free(refs);
   return 1;
 fail:
   b->Gpuva.Validation=NULL;
+#ifdef _MSC_VER
+  AgxWin32Ov2Forget(b->Ov2Prev);
+#endif
   free(refs);
   (void)batch_refuse(3u, fail_site, b->Gpuva.LastFailure, b->Gpuva.LastDetail);
   g->Rejected=1;

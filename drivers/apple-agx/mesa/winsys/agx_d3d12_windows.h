@@ -62,6 +62,22 @@ void AgxD3d12OwnerUploadBoundary(AGX_D3D12_OWNER *Owner, int Dispatch);
 BOOL AgxD3d12OwnerJobBarriersEnabled(void);
 void AgxD3d12OwnerJobBarrier(unsigned Type, unsigned Flags, unsigned Before, unsigned After, unsigned Id);
 void AgxD3d12OwnerJobCommand(unsigned Kind);
+/* OV2 (d3d12/agx_d3d12_job_barriers.h, default off): TRUE once an owner was
+ * created on a device reporting AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE;
+ * lists then record their barriers. Under the replay's owner lock: Begin
+ * at each ExecuteCommandLists replay, Poison for a list that missed a
+ * barrier, Barrier before the command it precedes, Command (class
+ * AGX_D3D12_OV2_CLASS_*, Back: the absorbed deferred clears before a draw)
+ * ... CommandEnd around each command, DrawUav inside a draw binding a UAV.
+ * The winsys then asks the owner at each compute submission whether it may
+ * skip the wait on the render submitted just before it. No-ops otherwise. */
+BOOL AgxD3d12OwnerOv2Enabled(void);
+void AgxD3d12OwnerOv2Begin(AGX_D3D12_OWNER *Owner);
+void AgxD3d12OwnerOv2Poison(AGX_D3D12_OWNER *Owner);
+void AgxD3d12OwnerOv2Barrier(AGX_D3D12_OWNER *Owner, unsigned Type);
+void AgxD3d12OwnerOv2Command(AGX_D3D12_OWNER *Owner, unsigned Class, unsigned Back);
+void AgxD3d12OwnerOv2CommandEnd(AGX_D3D12_OWNER *Owner);
+void AgxD3d12OwnerOv2DrawUav(AGX_D3D12_OWNER *Owner);
 BOOL AgxD3d12OwnerCpuMapIsPrivate(AGX_D3D12_OWNER *Owner, const void *Cpu);
 HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *Owner);
 /* CpuVisible: the heap's CPU page property is not NOT_AVAILABLE; only such

@@ -125,4 +125,139 @@ static inline void AgxD3d12JobBarrierBatch(AGX_D3D12_JOB_BARRIERS *j, unsigned k
   j->PreviousKind = kind;
 }
 
+/* OV2 (investigation/analysis/OV1-render-compute-overlap.md; default off,
+ * KMD REG_DWORD Wom1Ov2NoHazardLead = 1 on Q2c, reported to the UMD as
+ * AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE): may a compute batch C
+ * run without waiting for the render batch R submitted just before it?
+ *
+ * Windows contract (D3D12 resource barriers): work recorded on one queue
+ * may overlap unless the application recorded a barrier between a hazard's
+ * two accesses; a transition (or aliasing) barrier orders every access
+ * kind, a UAV barrier only UAV accesses. So C depends on R only through a
+ * barrier recorded after some command of R and before some command of C:
+ *   - a barrier between R's first command and C's first command (inside R
+ *     after a writer, or in the R -> C gap);
+ *   - a transition/aliasing barrier inside C (a UAV barrier there cannot
+ *     order R's accesses: R binds no UAV, below).
+ * The rule (conservative, deterministic; any doubt -> dependent):
+ *   (a) R and C were both built and submitted in the current
+ *       ExecuteCommandLists (one D3D12 queue, one WDDM context) and R is the
+ *       submission right before C (the winsys tracks its own order);
+ *   (b) no barrier of any type at a position in (R first, C first];
+ *   (c) only UAV barriers in (C first, C last];
+ *   (d) no draw in [R first, C last] bound a UAV (root views or heap
+ *       ranges reaching a UAV descriptor);
+ *   (e) no other GPU command (copies, clears, resolves, queries, UAV
+ *       clears, CPU-expanded ExecuteIndirect) in [R first, C last], and R
+ *       and C hold only work their D3D12 draws / dispatches added
+ *       (winsys capsule: created and entered only under that tag);
+ *   plus every barrier of every replayed list was recorded (not poisoned)
+ *   and the history still covers the range.
+ * Positions: every replayed command takes the next Seq of the execution
+ * (1-based); a barrier takes the Seq of the command it precedes. A draw
+ * that absorbed deferred clears (rc76) covers their positions too (Lo). */
+#define AGX_D3D12_OV2_HISTORY_SLOTS 64u
+#define AGX_D3D12_OV2_CLASS_NONE 0u     /* no D3D12 job work (binds, absorbed clears, outside a command) */
+#define AGX_D3D12_OV2_CLASS_DRAW 1u
+#define AGX_D3D12_OV2_CLASS_DISPATCH 2u
+#define AGX_D3D12_OV2_CLASS_OTHER 3u    /* any other GPU command */
+/* reasons (0 = independent), stable receipt values */
+#define AGX_D3D12_OV2_INDEPENDENT 0u
+#define AGX_D3D12_OV2_NO_RENDER 1u      /* the previous submission is no render batch */
+#define AGX_D3D12_OV2_FOREIGN 2u        /* R or C holds untagged or other-class work */
+#define AGX_D3D12_OV2_GENERATION 3u     /* not both of the current execution */
+#define AGX_D3D12_OV2_ORDER 4u          /* R's commands do not all precede C's */
+#define AGX_D3D12_OV2_POISONED 5u       /* a replayed list's barriers were not all recorded */
+#define AGX_D3D12_OV2_GAP_BARRIER 6u    /* (b) */
+#define AGX_D3D12_OV2_INNER_BARRIER 7u  /* (c) */
+#define AGX_D3D12_OV2_OTHER_COMMAND 8u  /* (e) */
+#define AGX_D3D12_OV2_UAV_DRAW 9u       /* (d) */
+#define AGX_D3D12_OV2_HISTORY 10u       /* events in range may have left the history */
+#define AGX_D3D12_OV2_REASONS 11u
+/* the winsys's view of the pair (agx_win32_ov2.h AgxWin32Ov2Pair) */
+#define AGX_D3D12_OV2_PAIR_VALUES 9u    /* R render, R clean, R gen, R first, R last, C clean, C gen, C first, C last */
+
+typedef struct AGX_D3D12_OV2_EVENTS {
+  unsigned Position[AGX_D3D12_OV2_HISTORY_SLOTS];
+  unsigned Uav[AGX_D3D12_OV2_HISTORY_SLOTS];
+  unsigned Count; /* events since Begin (the newest SLOTS are kept) */
+} AGX_D3D12_OV2_EVENTS;
+
+typedef struct AGX_D3D12_OV2 {
+  unsigned Gen;      /* execution generation, never 0 once begun */
+  unsigned Seq;      /* Seq of the newest replayed command, 0 before the first */
+  unsigned Poisoned;
+  AGX_D3D12_OV2_EVENTS Barriers, Others, UavDraws;
+} AGX_D3D12_OV2;
+
+static inline void AgxD3d12Ov2EventsClear(AGX_D3D12_OV2_EVENTS *e) {
+  unsigned i;
+  for (i = 0; i < AGX_D3D12_OV2_HISTORY_SLOTS; ++i) e->Position[i] = e->Uav[i] = 0u;
+  e->Count = 0u;
+}
+static inline void AgxD3d12Ov2EventAdd(AGX_D3D12_OV2_EVENTS *e, unsigned position, unsigned uav) {
+  const unsigned slot = e->Count % AGX_D3D12_OV2_HISTORY_SLOTS;
+  e->Position[slot] = position;
+  e->Uav[slot] = uav;
+  ++e->Count;
+}
+/* 0 none, 1 an event with Low < position <= High (non-UAV only when
+ * HardOnly), 2 the history may have lost one */
+static inline unsigned AgxD3d12Ov2EventIn(const AGX_D3D12_OV2_EVENTS *e, unsigned low, unsigned high,
+                                          unsigned hard_only) {
+  const unsigned kept = e->Count < AGX_D3D12_OV2_HISTORY_SLOTS ? e->Count : AGX_D3D12_OV2_HISTORY_SLOTS;
+  unsigned i, oldest = 0xffffffffu;
+  for (i = 0; i < kept; ++i) {
+    const unsigned p = e->Position[i];
+    if (p < oldest) oldest = p;
+    if (p > low && p <= high && !(hard_only && e->Uav[i])) return 1u;
+  }
+  /* dropped events lie at or before the oldest kept one */
+  return e->Count > AGX_D3D12_OV2_HISTORY_SLOTS && oldest > low ? 2u : 0u;
+}
+
+/* an ExecuteCommandLists replay begins */
+static inline void AgxD3d12Ov2Begin(AGX_D3D12_OV2 *o) {
+  o->Gen = o->Gen + 1u ? o->Gen + 1u : 1u;
+  o->Seq = 0u;
+  o->Poisoned = 0u;
+  AgxD3d12Ov2EventsClear(&o->Barriers);
+  AgxD3d12Ov2EventsClear(&o->Others);
+  AgxD3d12Ov2EventsClear(&o->UavDraws);
+}
+static inline void AgxD3d12Ov2Poison(AGX_D3D12_OV2 *o) { o->Poisoned = 1u; }
+/* a recorded barrier (type as AgxD3d12JobBarrierAdd), before the next command */
+static inline void AgxD3d12Ov2Barrier(AGX_D3D12_OV2 *o, unsigned type) {
+  AgxD3d12Ov2EventAdd(&o->Barriers, o->Seq + 1u, type == 2u ? 1u : 0u);
+}
+/* the next replayed command (AGX_D3D12_OV2_CLASS_*); returns its Seq */
+static inline unsigned AgxD3d12Ov2Command(AGX_D3D12_OV2 *o, unsigned cls) {
+  ++o->Seq;
+  if (cls == AGX_D3D12_OV2_CLASS_OTHER) AgxD3d12Ov2EventAdd(&o->Others, o->Seq, 0u);
+  return o->Seq;
+}
+/* the draw being replayed binds a UAV in some stage */
+static inline void AgxD3d12Ov2DrawUav(AGX_D3D12_OV2 *o) { AgxD3d12Ov2EventAdd(&o->UavDraws, o->Seq, 1u); }
+
+/* the decision for compute batch C after render batch R (pair as above) */
+static inline unsigned AgxD3d12Ov2Independent(const AGX_D3D12_OV2 *o, const unsigned pair[AGX_D3D12_OV2_PAIR_VALUES]) {
+  const unsigned r_first = pair[3], r_last = pair[4], c_first = pair[7], c_last = pair[8];
+  unsigned hit;
+  if (!pair[0]) return AGX_D3D12_OV2_NO_RENDER;
+  if (!pair[1] || !pair[5]) return AGX_D3D12_OV2_FOREIGN;
+  if (!o->Gen || pair[2] != o->Gen || pair[6] != o->Gen) return AGX_D3D12_OV2_GENERATION;
+  if (!r_first || r_first > r_last || r_last >= c_first || c_first > c_last || c_last > o->Seq)
+    return AGX_D3D12_OV2_ORDER;
+  if (o->Poisoned) return AGX_D3D12_OV2_POISONED;
+  hit = AgxD3d12Ov2EventIn(&o->Barriers, r_first, c_first, 0u);
+  if (hit) return hit == 1u ? AGX_D3D12_OV2_GAP_BARRIER : AGX_D3D12_OV2_HISTORY;
+  hit = AgxD3d12Ov2EventIn(&o->Barriers, c_first, c_last, 1u);
+  if (hit) return hit == 1u ? AGX_D3D12_OV2_INNER_BARRIER : AGX_D3D12_OV2_HISTORY;
+  hit = AgxD3d12Ov2EventIn(&o->Others, r_first - 1u, c_last, 0u);
+  if (hit) return hit == 1u ? AGX_D3D12_OV2_OTHER_COMMAND : AGX_D3D12_OV2_HISTORY;
+  hit = AgxD3d12Ov2EventIn(&o->UavDraws, r_first - 1u, c_last, 0u);
+  if (hit) return hit == 1u ? AGX_D3D12_OV2_UAV_DRAW : AGX_D3D12_OV2_HISTORY;
+  return AGX_D3D12_OV2_INDEPENDENT;
+}
+
 #endif

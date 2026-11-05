@@ -123,6 +123,16 @@ typedef struct {
    * (0 before the first). */
   APPLE_AGX_U64 TimestampFrequency;
   APPLE_AGX_U64 TimestampOffset;
+  /* OV2 (agx_win32_ov2.h): the KMD reports
+   * AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE (screen creation); the
+   * D3D12 owner's decision (NULL: never independent) and its context; the
+   * tag of the D3D12 command being replayed (AgxWin32AsahiContextOv2Tag)
+   * and the last accepted submission. */
+  unsigned Ov2Feature;
+  APPLE_AGX_U32 (*Ov2Decide)(void *Owner, const APPLE_AGX_U32 *Pair);
+  void *Ov2Owner;
+  unsigned Ov2Tag[4];
+  unsigned Ov2Prev[5];
 #endif
 } AGX_WIN32_ASAHI_BACKEND;
 

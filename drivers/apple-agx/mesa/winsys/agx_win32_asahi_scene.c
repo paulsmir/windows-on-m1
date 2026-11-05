@@ -80,6 +80,11 @@ struct pipe_screen *AgxWin32AsahiScreenCreateForWindows(AGX_WIN32_ASAHI_BACKEND 
    * (agx_win32_soft_fault.h: shader memory loads may speculate). */
   params.features=(windows->Info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS) ?
       DRM_ASAHI_FEATURE_SOFT_FAULTS : 0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* OV2: an independent compute envelope (VdmBarrier NONE) only when the
+   * KMD reports AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE. */
+  backend->Ov2Feature=(windows->Info.Features & AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE) ? 1u : 0u;
+#endif
   if(windows->Info.PageBytes!=AIL_PAGESIZE) return NULL;
   struct pipe_screen *screen=AgxWin32AsahiScreenCreate(backend,windows,owners,owner,batches,&params);
   if(screen) {
