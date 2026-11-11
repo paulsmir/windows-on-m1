@@ -8,8 +8,11 @@
 #
 #   sh j313-install.sh [--execute] [--confirm TOKEN] <phase> [options]
 #
-# Phases: plan | preflight | stage-esp | restore-esp | partition | windows-iso | media | guided
-#         | uninstall | editions (list the editions of an install.wim)
+# install: the whole job on a Mac without Asahi yet (ISO -> USB -> Asahi installer with our
+#          OS entry -> one reboot through 1TR -> WinPE installs Windows).
+# guided:  the same on a Mac that already has an Asahi "UEFI environment only" entry.
+# Single phases: plan | preflight | stage-esp | restore-esp | partition | windows-iso | media
+#                | uninstall | editions (list an install.wim) | asahi-package
 # Everything is a dry run unless --execute is given; every disk write also needs its
 # exact token (--confirm TOKEN, or typed at the prompt in 'guided').
 set -eu
@@ -521,6 +524,118 @@ media() {
     run "flush and eject" diskutil eject "$USB"
 }
 
+# ------------------------------------------------------------------ Asahi installer with our OS entry
+#
+# The official Asahi installer (github.com/AsahiLinux/asahi-installer, MIT; read 2026-11-11)
+# installs whatever its installer_data.json describes: osinstall.py creates each listed
+# partition after the APFS stub (format "fat" via newfs_msdos), copies a "source" tree from
+# the OS package zip into it, and builds the stage-1 boot object from its own m1n1.bin with
+# chainload=<ESP>;m1n1/boot.bin.  The official bootstrap fetches installer-<ver>.tar.gz from
+# cdn.asahilinux.org/installer and runs install.sh with INSTALLER_DATA/REPO_BASE.  We do the
+# same with our own installer_data.json, so Asahi itself lays down:
+#   EFI     (ESP, FAT32, 500 MB): m1n1/boot.bin = our install-vehicle image
+#   WINESP  (Basic Data, FAT32, 512 MiB): J313-TARGET.txt with INSTALL_ID
+#   WINDOWS (Basic Data, FAT32, >= 64 GB, takes the size you choose): J313-TARGET.txt
+# No code from the Asahi installer is copied here.  At the end Asahi shuts the Mac down for
+# its 1TR "Finish Installation" step; after that the Mac boots our image directly.
+
+ASAHI_DIR="$HOME/j313-windows/asahi"
+ASAHI_CDN=https://cdn.asahilinux.org/installer
+STUB_FW='"13.5"'    # G13 firmware ABI the AppleAgx driver and m1n1 target (V13_5)
+
+asahi_package() {
+    say "Phase A1: our OS entry for the Asahi installer (INSTALL_ID $INSTALL_ID)"
+    image="$BUNDLE/boot/install-vehicle/boot.bin"
+    [ -f "$image" ] || refuse "the bundle has no boot/install-vehicle/boot.bin"
+    stage="$WORK/pkg"
+    mkdir -p "$stage/esp/m1n1" "$stage/winesp" "$stage/windows"
+    cp "$image" "$stage/esp/m1n1/boot.bin"
+    for d in winesp windows; do
+        printf 'J313 Windows target\r\nINSTALL_ID=%s\r\n' "$INSTALL_ID" >"$stage/$d/J313-TARGET.txt"
+    done
+    cat >"$WORK/installer_data.json" <<JSON
+{
+  "os_list": [
+    {
+      "name": "Windows 11 for MacBook Air M1 (windows-on-m1 project)",
+      "default_os_name": "Windows",
+      "boot_object": "m1n1.bin",
+      "next_object": "m1n1/boot.bin",
+      "package": "j313-windows-$INSTALL_ID.zip",
+      "supported_fw": [$STUB_FW],
+      "partitions": [
+        {"name": "EFI", "type": "EFI", "size": "500MB", "format": "fat", "source": "esp"},
+        {"name": "WINESP", "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "size": "512MiB", "format": "fat", "source": "winesp"},
+        {"name": "WINDOWS", "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "size": "${MIN_WINDOWS_GIB}GiB", "format": "fat", "expand": true, "source": "windows"}
+      ]
+    }
+  ]
+}
+JSON
+    plutil -lint -s "$WORK/installer_data.json" >/dev/null 2>&1 || plutil -convert json -o /dev/null "$WORK/installer_data.json" ||
+        refuse "generated installer_data.json is not valid JSON"
+    (cd "$stage" && ditto -c -k --norsrc --noextattr --noqtn . "$WORK/j313-windows-$INSTALL_ID.zip")
+    if [ "$EXECUTE" = 1 ]; then
+        mkdir -p "$ASAHI_DIR/os"
+        cp "$WORK/installer_data.json" "$ASAHI_DIR/installer_data.json"
+        cp "$WORK/j313-windows-$INSTALL_ID.zip" "$ASAHI_DIR/os/"
+        say "  [execute] wrote $ASAHI_DIR/installer_data.json and os/j313-windows-$INSTALL_ID.zip"
+    else
+        say "  [dry-run] write $ASAHI_DIR/installer_data.json and os/j313-windows-$INSTALL_ID.zip (boot.bin $(sha256 "$image" | cut -c1-16)...)"
+    fi
+}
+
+asahi_run() {
+    say "Phase A2: official Asahi installer with our OS entry (you answer its questions; it ends with a shutdown)"
+    say "  In the Asahi installer:"
+    say "    - 'Resize an existing partition' first if there is no free space (you choose the macOS size);"
+    say "    - then 'Install an OS into free space' -> 'Windows 11 for MacBook Air M1 (windows-on-m1 project)';"
+    say "    - the size you give is the Windows size (min $MIN_WINDOWS_GIB GiB); then enter your macOS password."
+    say "  When it shuts down: wait 25 s, hold the power button until 'Loading startup options',"
+    say "  choose 'Windows', complete 'Finish Installation' in 1TR. Keep the USB stick and keyboard plugged in:"
+    say "  after 1TR the Mac boots our image, WinPE installs Windows unattended and powers off."
+    need_token "RUN-ASAHI"
+    run "make room for the Asahi installer" mkdir -p "$ASAHI_DIR/installer"
+    if [ "$EXECUTE" = 1 ]; then
+        ver=$(curl -fsS --proto =https "$ASAHI_CDN/latest") || refuse "cannot reach $ASAHI_CDN"
+        printf '%s' "$ver" | grep -Eq '^[0-9A-Za-z._-]+$' || refuse "unexpected Asahi installer version '$ver'"
+        say "  Asahi installer version $ver"
+        curl -fL --proto =https -o "$ASAHI_DIR/installer/installer-$ver.tar.gz" "$ASAHI_CDN/installer-$ver.tar.gz"
+        (cd "$ASAHI_DIR/installer" && tar xf "installer-$ver.tar.gz")
+        cp "$ASAHI_DIR/installer_data.json" "$ASAHI_DIR/installer/installer_data.json"
+        cd "$ASAHI_DIR/installer"
+        say "  [execute] sudo ./install.sh (Asahi) with REPO_BASE=$ASAHI_DIR"
+        exec env LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 REPO_BASE="$ASAHI_DIR" INSTALLER_BASE="$ASAHI_CDN" \
+            caffeinate -dis sudo -E ./install.sh
+    else
+        say "  [dry-run] curl $ASAHI_CDN/latest; curl -o installer-<ver>.tar.gz; tar xf"
+        say "  [dry-run] cd $ASAHI_DIR/installer && REPO_BASE=$ASAHI_DIR caffeinate -dis sudo -E ./install.sh"
+    fi
+}
+
+install_all() {
+    say "Full install (J313 macOS): Windows ISO -> USB stick -> Asahi installer with our OS entry -> one reboot via 1TR"
+    verify_bundle
+    require_j313
+    diskutil list -plist "$DISK" >"$WORK/list.plist"
+    n=$(pl AllDisksAndPartitions.0.Partitions <"$WORK/list.plist")
+    i=0
+    while [ "$i" -lt "${n:-0}" ]; do
+        id=$(pl "AllDisksAndPartitions.0.Partitions.$i.DeviceIdentifier" <"$WORK/list.plist")
+        name=$(diskutil info -plist "$id" | pl VolumeName || true)
+        case "$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')" in
+            WINDOWS*|WINESP*) refuse "a WINDOWS/WINESP volume already exists ($id); use the WinPE media to re-deploy" ;;
+        esac
+        i=$((i + 1))
+    done
+    [ -n "$INSTALL_ID" ] || INSTALL_ID=$(uuidgen | tr -d - | cut -c1-12 | upper)
+    say "  INSTALL_ID=$INSTALL_ID"
+    windows_iso
+    media
+    asahi_package
+    asahi_run
+}
+
 # ------------------------------------------------------------------ plan / uninstall
 
 plan() {
@@ -578,8 +693,8 @@ while [ "$#" -gt 0 ]; do
         --edition) EDITION=${2:-}; shift 2 ;;
         --edition-index) EDITION_INDEX=${2:-}; shift 2 ;;
         --wim) WIM_ARG=${2:-}; shift 2 ;;
-        plan|preflight|stage-esp|restore-esp|partition|windows-iso|media|guided|uninstall|editions) PHASE=$1; shift ;;
-        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        plan|preflight|stage-esp|restore-esp|partition|windows-iso|media|guided|uninstall|editions|install|asahi-package) PHASE=$1; shift ;;
+        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
         *) refuse "unknown argument: $1" ;;
     esac
 done
@@ -611,5 +726,12 @@ case "${PHASE:-plan}" in
         say "WinPE deploys unattended and powers off; remove the stick, power on, create your account in OOBE."
         ;;
     uninstall) uninstall ;;
+    install)
+        GUIDED=1
+        [ -n "$LANG_LABEL" ] || refuse "--language is required"
+        [ -n "$USB" ] || refuse "--usb diskN is required"
+        install_all
+        ;;
+    asahi-package) verify_bundle; [ -n "$INSTALL_ID" ] || INSTALL_ID=000000000000; asahi_package ;;
     editions) [ -f "$WIM_ARG" ] || refuse "--wim <path to sources/install.wim or install.esd> is required"; wim_editions "$WIM_ARG" ;;
 esac

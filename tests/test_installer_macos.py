@@ -119,6 +119,10 @@ class WinPeScriptTests(unittest.TestCase):
                           "convert gpt", "set id"):
             self.assertNotIn(forbidden, text)
 
+    def test_deploy_accepts_the_asahi_fat32_placeholder(self):
+        text = self.deploy.decode()
+        self.assertIn('find /i "FAT32" >nul && set "WFS=1"', text)
+
     def test_deploy_formats_only_marked_volumes(self):
         text = self.deploy.decode()
         self.assertIn('find "INSTALL_ID=%INSTALL_ID%"', text)
@@ -483,11 +487,13 @@ class ShellInstallerTests(unittest.TestCase):
         self.assertEqual(s.writes(), "")
 
     def test_bootstrap_dry_run_and_refusals(self):
-        s = self.sh()
+        usb = {"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}}
+        s = self.sh(layout=j313_layout(esp=False), usb=usb)
         rc, out = s.run("--language", "ru", "--usb", "disk4", "--bundle", str(s.bundle),
                         script=INSTALLER / "bootstrap.sh")
         self.assertEqual(rc, 0, out)
-        self.assertIn("3. guided install", out)
+        self.assertIn("2. path: install", out)
+        self.assertIn("Phase A2: official Asahi installer", out)
         self.assertNotIn("[execute]", out)
         rc, out = s.run("--language", "ru", "--usb", "disk4", "--execute", script=INSTALLER / "bootstrap.sh")
         self.assertEqual(rc, 2)
@@ -495,13 +501,73 @@ class ShellInstallerTests(unittest.TestCase):
         self.assertEqual(s.writes(), "")
         self.assertNotIn("curl", s.calls())
 
+    def test_bootstrap_uses_guided_when_asahi_entry_exists(self):
+        s = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}})
+        rc, out = s.run("--language", "ru", "--usb", "disk4", "--bundle", str(s.bundle),
+                        script=INSTALLER / "bootstrap.sh")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2. path: guided", out)
+        self.assertEqual(s.writes(), "")
+
     def test_bootstrap_release_download_is_hash_pinned(self):
         text = (INSTALLER / "bootstrap.sh").read_text()
         self.assertIn("J313_RELEASE_SHA256 must pin the release archive", text)
         self.assertIn("release archive SHA-256 mismatch", text)
-        before, _, after = text.partition('[ "$answer" = ASAHI ] || refuse')
-        self.assertTrue(after)
-        self.assertNotIn("| sh\n", before)
+        self.assertNotIn("alx.sh", text)
+
+    def test_asahi_package_matches_the_asahi_installer_format(self):
+        import zipfile
+        s = self.sh()
+        rc, out = s.run("--execute", "asahi-package", "--install-id", "ABCDEF123456")
+        self.assertEqual(rc, 0, out)
+        base = s.home / "j313-windows" / "asahi"
+        data = json.loads((base / "installer_data.json").read_text())
+        (entry,) = data["os_list"]
+        self.assertEqual(entry["boot_object"], "m1n1.bin")
+        self.assertEqual(entry["next_object"], "m1n1/boot.bin")
+        self.assertEqual(entry["supported_fw"], ["13.5"])
+        names = [p["name"] for p in entry["partitions"]]
+        self.assertEqual(names, ["EFI", "WINESP", "WINDOWS"])
+        self.assertEqual([p["type"] for p in entry["partitions"]].count("EFI"), 1)
+        self.assertTrue(entry["partitions"][2]["expand"])
+        self.assertTrue(all(p["format"] == "fat" for p in entry["partitions"]))
+        with zipfile.ZipFile(base / "os" / entry["package"]) as pkg:
+            files = set(pkg.namelist())
+            self.assertIn("esp/m1n1/boot.bin", files)
+            self.assertEqual(pkg.read("esp/m1n1/boot.bin"), b"boot image")
+            for d in ("winesp", "windows"):
+                self.assertIn(b"INSTALL_ID=ABCDEF123456", pkg.read(f"{d}/J313-TARGET.txt"))
+            self.assertFalse([n for n in files if n.startswith("__MACOSX") or "/._" in n])
+
+    def test_install_dry_run_writes_nothing(self):
+        s = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}})
+        rc, out = s.run("install", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 0, out)
+        for phase in ("Phase W", "Phase G", "Phase A1", "Phase A2", "RUN-ASAHI"):
+            self.assertIn(phase, out)
+        self.assertEqual(s.writes(), "")
+        self.assertNotIn("curl", s.calls())
+        self.assertFalse((s.home / "j313-windows").exists())
+
+    def test_install_refuses_on_other_macs_and_without_terminal(self):
+        s = Shell(tempfile.mkdtemp(dir=self._tmp.name), model="Mac16,7", target="J616s")
+        rc, out = s.run("install", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 2)
+        s2 = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}})
+        rc, out = s2.run("--execute", "install", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 2)
+        self.assertEqual(s2.writes(), "")
+
+    def test_install_refuses_when_windows_volumes_exist(self):
+        s = self.sh(layout=j313_layout(with_windows=True))
+        rc, out = s.run("install", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 2)
+        self.assertIn("already exists", out)
+
+    def test_asahi_runs_only_after_its_token(self):
+        text = (INSTALLER / "j313-install.sh").read_text()
+        body = text[text.index("asahi_run() {"):text.index("install_all() {")]
+        self.assertLess(body.index('need_token "RUN-ASAHI"'), body.index("sudo -E ./install.sh"))
 
 
 if __name__ == "__main__":

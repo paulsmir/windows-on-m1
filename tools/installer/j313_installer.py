@@ -216,6 +216,7 @@ PAYLOAD_SCRIPTS = [
     (HERE / "firstboot" / "arm-gpu-once.ps1", "firstboot/arm-gpu-once.ps1"),
     (HERE / "winpe" / "autounattend.xml", "autounattend.xml"),
     (HERE / "j313-install.sh", "j313-install.sh"),
+    (HERE / "bootstrap.sh", "bootstrap.sh"),
 ]
 
 

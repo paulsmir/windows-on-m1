@@ -69,9 +69,8 @@ Microsoft documentation, read 2026-11-11:
   before the Setup UI.
 - [DISM image management, /Apply-Image](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/dism-image-management-command-line-options-s14).
 
-Not inspected: the Asahi installer source (`alx.sh` / asahi-installer). It is not
-available locally, and fetching it is a download that needs the user's permission. This
-design does not reimplement it. The user runs the official installer (phases B and C).
+The Asahi installer source was read on 2026-11-11 with the user's permission (section
+4b). The installer is not reimplemented: the official one runs with our OS entry.
 
 ## 2. Launch contracts and what was last validated
 
@@ -230,11 +229,10 @@ Steps:
    is checked against the bundle's `SHA256SUMS`, which is produced by the `bundle` phase
    and itself pinned per file in `artifacts.json`. **Nothing is published yet.** With
    `--execute` and no bundle the script refuses (open decision 7).
-3. **Asahi UEFI-only entry.** If `preflight` finds no Asahi ESP, the script explains what
-   the official installer will do and asks the user to type `ASAHI`. Only then does it run
-   the documented official command `curl https://alx.sh | sh`. The user answers that
-   installer's prompts and finishes in 1TR. Then the user re-runs the script.
-4. **`guided`.** `j313-install.sh guided` runs preflight → stage-esp → partition → windows-iso → media. Each
+3. **Path.** With no Asahi entry yet, the script runs `install` (section 4b): ISO, USB
+   stick, then the official Asahi installer with our OS entry, so there is one reboot in
+   total. With an existing "UEFI environment only" entry it runs `guided`.
+4. **`guided`** (existing Asahi entry). `j313-install.sh guided` runs preflight → stage-esp → partition → windows-iso → media. Each
    disk write asks the user to type its token (`WRITE-ESP-…`, `PARTITION-disk0`,
    `ERASE-USB-…`). Tokens are never pre-filled, and a non-interactive `--execute` refuses.
 
@@ -303,6 +301,64 @@ Not implemented: (c) third-party fetchers (Fido) or UUP-based builders.
 The edition is chosen with `--edition` (default "Windows 11 Pro"). After mounting the
 verified ISO it is resolved to an index from the `install.wim` XML. Activation depends
 on the user's licence.
+
+## 4b. One reboot: the Asahi installer lays down our OS entry (2026-11-11)
+
+Source read 2026-11-11: `AsahiLinux/asahi-installer` main (MIT; tarball about 60 KB, kept
+outside the repository; no code copied), `scripts/bootstrap-prod.sh`, `src/main.py`,
+`src/osinstall.py`, `src/step2/step2.sh`, and the published
+`asahi-installer-data/data/installer_data.json`.
+
+Facts that make one reboot possible:
+
+- The installer installs whatever its `installer_data.json` lists. The official bootstrap
+  downloads `installer-<ver>.tar.gz` from `cdn.asahilinux.org/installer` plus the data
+  file, then runs `install.sh`. It reads `installer_data.json` from its working directory.
+  A package path without `http` is opened from `REPO_BASE/os/` (`osinstall.py`
+  `load_package`).
+- Each partition of an OS entry is added after the stub with `diskutil addPartition`
+  (`%type%`), formatted FAT32 with `newfs_msdos` when `format` is `fat`, and filled from
+  the package's `source` tree. The stage-1 boot object is built from the installer's own
+  `m1n1.bin` with `chainload=<ESP>;m1n1/boot.bin`, which is how "UEFI environment only"
+  works.
+- Step 1 runs `bputil -g` and `bless --setBoot` on the new volume, then shuts down.
+  `step2.sh` (in 1TR) runs `bputil -nc` and `kmutil configure-boot` for stage 1 only. It
+  never touches the ESP. Then it reboots into the new OS, which is the default.
+
+Flow (`j313-install.sh install`, chosen by `bootstrap.sh` when no Asahi ESP exists):
+
+1. Download and verify the Windows ISO, then write the USB stick. Both need typed
+   confirmation (`ACCEPT`, `ERASE-USB-diskN`).
+2. Build our OS entry under `~/j313-windows/asahi/`:
+   - `installer_data.json`, with one entry: boot_object `m1n1.bin`, next_object
+     `m1n1/boot.bin`, `supported_fw ["13.5"]` (the G13 firmware ABI the AppleAgx driver
+     and m1n1 target);
+   - `os/j313-windows-<ID>.zip`, with `esp/m1n1/boot.bin` (our install-vehicle image)
+     and `winesp/` and `windows/` `J313-TARGET.txt` markers.
+   - Partitions: EFI 500 MB fat; WINESP Basic Data 512 MiB fat; WINDOWS Basic Data
+     64 GiB fat, expand. Only one partition is of type EFI, so Asahi's ESP variable points
+     at our ESP.
+3. After the typed token `RUN-ASAHI`, download the official installer the way its
+   bootstrap does, and run `sudo -E ./install.sh` with `REPO_BASE=~/j313-windows/asahi`.
+   No `REPORT` URL is set, so no install statistics are sent. The user chooses resize,
+   then "Install an OS into free space", then our entry, then the size, and gives the
+   password. The installer shuts the Mac down.
+4. The user holds the power button, chooses the entry and runs "Finish Installation" in
+   1TR. The Mac reboots into stage 1, which runs our `boot.bin`, then Mu, then WinPE from
+   the USB stick. `deploy.cmd` accepts the FAT32 WINDOWS placeholder (its label is
+   "WINDOWS - W…", and it must carry the marker), installs Windows and powers off.
+5. The user removes the stick, powers on and completes OOBE.
+
+The older path (an existing Asahi entry: `guided` = stage-esp + partition + ISO + USB)
+stays for machines that already ran the official "UEFI environment only".
+
+New checkpoints:
+
+- H11: the Asahi installer accepts our entry from a local `REPO_BASE`.
+- H12: a FAT32 WINDOWS partition of more than 64 GB is created and found by `deploy.cmd`.
+- H13: `choose_ipsw` offers 13.5 stub firmware on the user's macOS/iBoot. If it does not,
+  the installer exits with "firmware too old", meaning macOS must be updated first.
+- H14: after 1TR, Mu boots the USB stick first.
 
 ## 5. Not automated, and why
 

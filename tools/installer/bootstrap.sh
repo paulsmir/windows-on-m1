@@ -12,17 +12,19 @@
 #   1. downloads the release bundle (built and signed drivers, boot images, the installer
 #      j313-install.sh, WinPE and first-boot scripts) and checks its SHA-256 pin, then
 #      every file in the bundle's SHA256SUMS;
-#   2. if the Asahi UEFI-only boot entry is missing, offers to start the official Asahi
-#      installer (you answer its prompts, finish in 1TR, then run this script again);
-#   3. runs the guided installer: checks, boot.bin, partitions, Windows 11 Arm64 ISO from
-#      Microsoft in your language (verified against Microsoft's published hash), USB stick.
-#      Every disk write asks you to type its token.
+#   2. downloads Windows 11 Arm64 from Microsoft in your language (checked against
+#      Microsoft's published hash) and writes the installer USB stick;
+#   3. runs the official Asahi installer with our OS entry: it shrinks macOS (you choose the
+#      size), creates the boot entry, the ESP with our boot.bin and the Windows partitions,
+#      and shuts down. You finish its step in 1TR (hold the power button); the Mac then boots
+#      straight into the unattended Windows install from the USB stick. One reboot in total.
+#   (On a Mac that already has an Asahi "UEFI environment only" entry it uses that instead.)
+#   Every write asks you to type its token.
 set -eu
 
 RELEASE_URL=${J313_RELEASE_URL:-}        # release bundle .tar.gz; none is published yet
 RELEASE_SHA256=${J313_RELEASE_SHA256:-}  # its SHA-256, published with the release
 DEST=${J313_DEST:-$HOME/j313-windows}
-ASAHI_URL=https://alx.sh
 
 EXECUTE=0
 BUNDLE=
@@ -41,7 +43,7 @@ while [ "$#" -gt 0 ]; do
         --language|--usb|--edition|--method|--windows-gib)
             [ "$#" -ge 2 ] || usage; PASS="$PASS $1 $(quote "$2")"; shift 2 ;;
         --accept-microsoft-terms) PASS="$PASS $1"; shift ;;
-        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
         *) usage ;;
     esac
 done
@@ -90,31 +92,27 @@ if [ -f "$INSTALLER" ]; then
     sh "$INSTALLER" plan | sed -n '2,3p'
 fi
 
-# 2. Asahi UEFI-only boot entry ---------------------------------------------------
-say "2. Asahi UEFI-only boot entry (official Asahi installer + 1TR; needs your hands)"
-if [ "$EXECUTE" = 1 ] && ! sh "$INSTALLER" preflight >/dev/null 2>&1; then
-    if sh "$INSTALLER" preflight 2>&1 | grep -q "Asahi ESP"; then
-        say "  No Asahi UEFI-only entry yet. The official installer ($ASAHI_URL) resizes the macOS APFS"
-        say "  container (you choose the size) and creates the boot stub + ESP. Choose 'UEFI environment"
-        say "  only' and leave the Windows space unpartitioned. Then shut down, hold the power button, pick"
-        say "  the new entry and complete 'Finish Installation' in 1TR. Afterwards run this script again."
-        ( : </dev/tty ) 2>/dev/null || refuse "a terminal is needed to confirm the Asahi installer"
-        printf '  Type ASAHI to start the official Asahi installer now: ' >/dev/tty
-        read -r answer </dev/tty
-        [ "$answer" = ASAHI ] || refuse "Asahi installer not started"
-        curl -fsSL --proto =https "$ASAHI_URL" | sh
-        exit 0
-    fi
-else
-    say "  [dry-run] if no Asahi ESP is found: explain, ask you to type ASAHI, run: curl $ASAHI_URL | sh; stop until 1TR is done"
+# 2. choose the path ------------------------------------------------------------------
+#   no Asahi entry yet  -> 'install': ISO + USB, then the official Asahi installer with our OS
+#                          entry; one reboot through 1TR and WinPE installs Windows
+#   Asahi UEFI-only entry present -> 'guided': replace its boot.bin, partition, ISO + USB
+PHASE=install
+if [ -f "$INSTALLER" ] && sh "$INSTALLER" preflight >/dev/null 2>&1; then
+    PHASE=guided
+fi
+say "2. path: $PHASE"
+if [ "$PHASE" = install ]; then
+    say "  no Asahi 'UEFI environment only' entry found: the official Asahi installer will run last,"
+    say "  with our 'Windows 11 for MacBook Air M1' entry; it creates the boot entry, the ESP with our"
+    say "  boot.bin and the Windows partitions, then shuts down for its 1TR step (one reboot in total)."
 fi
 
-# 3. guided installer -------------------------------------------------------------
-say "3. guided install"
+# 3. run ----------------------------------------------------------------------------
+say "3. $PHASE"
 if [ "$EXECUTE" = 1 ]; then
-    eval "exec sh \"\$INSTALLER\" --execute guided $PASS"
+    eval "exec sh \"\$INSTALLER\" --execute $PHASE $PASS"
 elif [ -f "$INSTALLER" ]; then
-    eval "sh \"\$INSTALLER\" guided $PASS" || true
+    eval "sh \"\$INSTALLER\" $PHASE $PASS" || true
 else
-    say "  [dry-run] sh $INSTALLER guided$PASS"
+    say "  [dry-run] sh $INSTALLER $PHASE$PASS"
 fi

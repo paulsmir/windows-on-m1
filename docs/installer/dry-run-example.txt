@@ -7,8 +7,8 @@
 $ sh j313-install.sh plan
 J313 Windows installer -- plan (dry run)
 bundle: $BUNDLE
-  bundle verified (35 files)
-  source commit: 725331f082aafba7572d8f867d25ca0036ac5e84
+  bundle verified (36 files)
+  source commit: 8e6cccb841c0d383deead9f66ead61388470c8c5
   artifacts.json sha256: 9aa44462f099d7d8d3c17b05efa678be602f881eac936aa52305e5770526c8c9
   boot_install_vehicle: dist/j313/release built 2026-08-13: root 0a7abb65a0ed, m1n1_windows dda293c5d9bf, Mu 63942398cccb, clang 22.1.8
   driver_appleans: AppleAns 0.4.8.0 (ANSBUILD018-P, experiment dir ANSBUS1), signer CN=J313 AppleAns Storage Driver Test Signing, SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B
@@ -47,9 +47,55 @@ Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
   [dry-run] the ISO's SHA-256 must equal Microsoft's published value; otherwise refuse
 (exit 0)
 
+$ sh j313-install.sh install --language ru --usb disk4    [SIMULATED J313: fake sysctl/ioreg/diskutil/curl on PATH]
+Full install (J313 macOS): Windows ISO -> USB stick -> Asahi installer with our OS entry -> one reboot via 1TR
+  bundle verified (36 files)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  INSTALL_ID=9E9EE9766BFD
+Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
+  Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
+  Windows itself is licensed by the Microsoft Software License Terms shown in Setup/OOBE.
+  [dry-run] would ask you to read the terms and type ACCEPT
+  [dry-run] curl https://www.microsoft.com/en-us/software-download/windows11arm64    # Microsoft's published SHA-256 for Russian 64-bit
+  [dry-run] read edition id (multi-edition ISO for Arm64), endpoint and download script from the page
+  [dry-run] new session id; register it as the page does (ov-df.microsoft.com/mdt.js)
+  [dry-run] getskuinformationbyproductedition -> SKU for Russian
+  [dry-run] GetProductDownloadLinksBySku -> one https Arm64 .iso link (valid 24 h)
+  [dry-run] curl -fL -C - -o <sim>/home/Downloads/<Win11_..._Arm64.iso> <signed link>
+  [dry-run] on a Microsoft refusal or an API change: fall back to the browser path
+  [dry-run] the ISO's SHA-256 must equal Microsoft's published value; otherwise refuse
+Phase G: media (erases one external USB disk; the internal disk is never touched)
+  target USB disk4: USB stick 64 GiB, external/removable
+  (dry run: nothing written; to perform this step add: --execute --confirm ERASE-USB-disk4)
+  [dry-run] hdiutil attach -readonly -nobrowse -mountpoint /Volumes/J313ISO <verified ISO>    # mount the verified Windows ISO read-only
+  [dry-run] resolve 'Windows 11 Pro' to its image index from the ISO's install.wim XML
+  [dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4    # installer USB (exFAT: install.wim is larger than 4 GiB)
+  [dry-run] ditto /Volumes/J313ISO/ /Volumes/J313WININST/    # copy every ISO file
+  [dry-run] ditto $BUNDLE /Volumes/J313WININST/j313/    # payload: drivers, boot images, scripts
+  [dry-run] write /Volumes/J313WININST/j313/deploy.cfg    # parameters for deploy.cmd
+  [dry-run] cp $BUNDLE/autounattend.xml /Volumes/J313WININST/autounattend.xml    # windowsPE pass runs j313\deploy.cmd
+  [dry-run] re-verify the payload on the USB against SHA256SUMS
+  [dry-run] hdiutil detach /Volumes/J313ISO    # unmount ISO
+  [dry-run] diskutil eject disk4    # flush and eject
+Phase A1: our OS entry for the Asahi installer (INSTALL_ID 9E9EE9766BFD)
+  [dry-run] write <sim>/home/j313-windows/asahi/installer_data.json and os/j313-windows-9E9EE9766BFD.zip (boot.bin 94852ee9e1a8265c...)
+Phase A2: official Asahi installer with our OS entry (you answer its questions; it ends with a shutdown)
+  In the Asahi installer:
+    - 'Resize an existing partition' first if there is no free space (you choose the macOS size);
+    - then 'Install an OS into free space' -> 'Windows 11 for MacBook Air M1 (windows-on-m1 project)';
+    - the size you give is the Windows size (min 64 GiB); then enter your macOS password.
+  When it shuts down: wait 25 s, hold the power button until 'Loading startup options',
+  choose 'Windows', complete 'Finish Installation' in 1TR. Keep the USB stick and keyboard plugged in:
+  after 1TR the Mac boots our image, WinPE installs Windows unattended and powers off.
+  (dry run: nothing written; to perform this step add: --execute --confirm RUN-ASAHI)
+  [dry-run] mkdir -p <sim>/home/j313-windows/asahi/installer    # make room for the Asahi installer
+  [dry-run] curl https://cdn.asahilinux.org/installer/latest; curl -o installer-<ver>.tar.gz; tar xf
+  [dry-run] cd <sim>/home/j313-windows/asahi/installer && REPO_BASE=<sim>/home/j313-windows/asahi caffeinate -dis sudo -E ./install.sh
+(exit 0; disk/USB writes attempted: none)
+
 $ sh j313-install.sh guided --language ru --usb disk4    [SIMULATED J313: fake sysctl/ioreg/diskutil/curl on PATH]
 Guided install (J313 macOS). Stops at the first refusal; after a partial run use the single phases.
-  bundle verified (35 files)
+  bundle verified (36 files)
 Phase D: preflight (read-only)
   host: MacBookAir10,1 / J313 (J313 confirmed)
   disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
@@ -88,7 +134,7 @@ Phase F: partition (only inside the free extent after the Asahi ESP)
   [dry-run] write /Volumes/WINESP/J313-TARGET.txt    # deploy.cmd formats a volume only when this marker matches
   [dry-run] write /Volumes/WINDOWS/J313-TARGET.txt    # deploy.cmd formats a volume only when this marker matches
   [dry-run] write <sim>/home/Library/Application Support/j313-windows-installer/receipt.json    # install receipt
-  INSTALL_ID=42DD7720C19B (media needs it: --install-id 42DD7720C19B)
+  INSTALL_ID=BBC7CF37D071 (media needs it: --install-id BBC7CF37D071)
 Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Setup/OOBE.
@@ -136,7 +182,7 @@ REFUSED: refusing to write: this step needs --confirm PARTITION-disk0
 
 $ sh j313-install.sh --execute guided --language ru --usb disk4    [SIMULATED J313: fake sysctl/ioreg/diskutil/curl on PATH]
 Guided install (J313 macOS). Stops at the first refusal; after a partial run use the single phases.
-  bundle verified (35 files)
+  bundle verified (36 files)
 Phase D: preflight (read-only)
   host: MacBookAir10,1 / J313 (J313 confirmed)
   disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
@@ -170,12 +216,13 @@ J313 Windows installer bootstrap (dry run)
 1. release bundle -> /Users/pavel/j313-windows
   local bundle: $BUNDLE
 bundle: $BUNDLE
-  bundle verified (35 files)
-2. Asahi UEFI-only boot entry (official Asahi installer + 1TR; needs your hands)
-  [dry-run] if no Asahi ESP is found: explain, ask you to type ASAHI, run: curl https://alx.sh | sh; stop until 1TR is done
-3. guided install
-Guided install (J313 macOS). Stops at the first refusal; after a partial run use the single phases.
-  bundle verified (35 files)
-Phase D: preflight (read-only)
+  bundle verified (36 files)
+2. path: install
+  no Asahi 'UEFI environment only' entry found: the official Asahi installer will run last,
+  with our 'Windows 11 for MacBook Air M1' entry; it creates the boot entry, the ESP with our
+  boot.bin and the Windows partitions, then shuts down for its 1TR step (one reboot in total).
+3. install
+Full install (J313 macOS): Windows ISO -> USB stick -> Asahi installer with our OS entry -> one reboot via 1TR
+  bundle verified (36 files)
 REFUSED: this Mac is Mac16,7 / J616s; this step runs only on a MacBookAir10,1 / J313 (MacBook Air M1, 2020)
 (exit 0)

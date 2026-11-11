@@ -38,7 +38,8 @@ for %%L in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
 echo marked target volumes: WINDOWS=%W% (%NW%) WINESP=%S% (%NS%)>>"%LOG%"
 if not "%NW%"=="1" goto :fail
 if not "%NS%"=="1" goto :fail
-fsutil fsinfo volumeinfo %W% | find /i "exFAT" >nul || (echo %W% is not the exFAT placeholder>>"%LOG%" & goto :fail)
+set "WFS=" & (fsutil fsinfo volumeinfo %W% | find /i "exFAT" >nul && set "WFS=1") & (fsutil fsinfo volumeinfo %W% | find /i "FAT32" >nul && set "WFS=1")
+if not defined WFS (echo %W% is not the exFAT/FAT32 placeholder>>"%LOG%" & goto :fail)
 fsutil fsinfo volumeinfo %S% | find /i "FAT32" >nul || (echo %S% is not the FAT32 placeholder>>"%LOG%" & goto :fail)
 
 rem --- format the two placeholders ---------------------------------------------
