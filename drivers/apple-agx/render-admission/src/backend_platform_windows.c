@@ -340,6 +340,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * firmware acknowledged (part of the host recovery count N). */
   BOOLEAN TdrHaltObserve;
   volatile LONG TdrHaltAcked;
+  /* TDR-3H-R1: Wom1TdrHaltRecover switch; TdrRecoverArmed from the resume
+   * written at ResetFromTimeout entry until the end of the reset's wait
+   * (owned by the Resetting holder), TdrRecoverResumeMs its time. */
+  BOOLEAN TdrHaltRecover;
+  BOOLEAN TdrRecoverArmed;
+  ULONGLONG TdrRecoverResumeMs;
   /* rc79: device value Wom1PreludeTimestampsOff = 1 builds v5 render
    * preludes without the timestamp microsequence (the pre-rc79 job). */
   BOOLEAN PreludeTimestampsOff;
@@ -9693,6 +9699,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   /* TDR-H0: absent or anything but REG_DWORD 1 = no halt observation. */
   runtime->TdrHaltObserve =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1TdrHaltObserve");
+  /* TDR-3H-R1: absent or anything but REG_DWORD 1 = no host-halt recovery. */
+  runtime->TdrHaltRecover =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1TdrHaltRecover");
   /* EXP2013/2014 validated soft faults (RC82A, GravityMark), so they are on
    * unless Wom1SoftFaults = 0. */
   runtime->SoftFaultsRequested =
@@ -10504,6 +10513,9 @@ _Use_decl_annotations_ ULONG AdmissionPlatformRuntimeUnheldKicked(
   return held ? 0u : kicked;
 }
 
+static VOID AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt, ULONG Drained, BOOLEAN Final);
+
 _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
     ADMISSION_CONTEXT *Context, ULONG Fence, ULONG TimeoutMs,
     ADMISSION_GPU_RESET_RECEIPT *Receipt) {
@@ -10649,6 +10661,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
 #endif
     if (!AppleAgxPlatformProviderPoll(
             &runtime->Provider, 64u, &drained, &completed)) {
+      AdmissionTdrRecoverQuiesceSample(runtime, Receipt, (ULONG)drained, FALSE);
       runtime->PostResume.PollFailure = AdmissionPostResumePollFailure(
           ADMISSION_GPU_POST_RESUME_POLL_PROVIDER,
           (ULONG)runtime->Provider.LastPollGuard,
@@ -10658,6 +10671,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
       status = STATUS_DEVICE_HARDWARE_ERROR;
       break;
     }
+    /* TDR-3H-R1: read-only sample while a host-halt resume is armed. */
+    AdmissionTdrRecoverQuiesceSample(runtime, Receipt, (ULONG)drained, FALSE);
     if (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted) {
       interval.QuadPart = -10000LL;
       (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -10678,6 +10693,7 @@ Exit:
     if (Receipt != NULL)
       AdmissionGpuRecoverySnapshot(&runtime->Provider.QueueProvider.Runtime,
                                    &Receipt->RetirementAfter);
+    AdmissionTdrRecoverQuiesceSample(runtime, Receipt, 0u, TRUE);
     AdmissionPublishFirmwareRecovery(runtime);
     AdmissionCapturePostResume(runtime, Fence,
         (ULONG)(AdmissionPlatformNowMs() - start), &runtime->PostResume);
@@ -10720,6 +10736,98 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeResetState(
   }
 }
 
+/* TDR-3H-R1: one firmware status sample after the host-halt resume, with
+ * the first times (ms after the resume write) halted read 0, resume read 0
+ * and halted read non-zero again. Caller holds Resetting, worker idle.
+ * Returns the sample's ms after the resume write. */
+static ULONG AdmissionTdrRecoverSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    const volatile ULONG *status, ADMISSION_GPU_TDR_HALT_RECOVER *Recover,
+    unsigned int Word[4]) {
+  ULONGLONG now;
+  ULONG ms;
+  KeMemoryBarrier();
+  Word[0] = status[0x10u / 4u];
+  Word[1] = status[0x14u / 4u];
+  Word[2] = status[0x20u / 4u];
+  Word[3] = status[0x30u / 4u];
+  now = AdmissionPlatformNowMs();
+  ms = now >= runtime->TdrRecoverResumeMs
+           ? (ULONG)(now - runtime->TdrRecoverResumeMs) : 0u;
+  ++Recover->Samples;
+  if (Recover->HaltedZeroMs == ADMISSION_TDR_RECOVER_NEVER && Word[2] == 0u)
+    Recover->HaltedZeroMs = ms;
+  if (Recover->ResumeClearMs == ADMISSION_TDR_RECOVER_NEVER && Word[3] == 0u)
+    Recover->ResumeClearMs = ms;
+  if (Recover->ReHaltMs == ADMISSION_TDR_RECOVER_NEVER &&
+      Recover->HaltedZeroMs != ADMISSION_TDR_RECOVER_NEVER && Word[2] != 0u)
+    Recover->ReHaltMs = ms;
+  return ms;
+}
+
+/* TDR-3H-R1: called by the reset's quiescence wait after each provider poll
+ * (Final = FALSE, Drained = event messages that poll drained) and once at
+ * its owned end (Final = TRUE, after RetirementAfter). Records only while a
+ * host-halt resume of this ResetFromTimeout is armed; reads shared memory
+ * only (no ASC, no SGX MMIO, no write). The caller owns the runtime. */
+static VOID AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt, ULONG Drained, BOOLEAN Final) {
+  ADMISSION_GPU_TDR_HALT_RECOVER *recover;
+  const volatile ULONG *status;
+  const APPLE_AGX_G13_QUEUE_BINDING *binding;
+  APPLE_AGX_G13_EVENT event;
+  APPLE_AGX_BACKEND_U32 value;
+  unsigned int word[4];
+  ULONG ms;
+  ULONG queue;
+  if (runtime == NULL || Receipt == NULL || !runtime->TdrRecoverArmed)
+    return;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return;
+  recover = &Receipt->HaltRecover;
+  if (Drained != 0u) {
+    recover->EventsAfter += Drained;
+    recover->LastEventKind =
+        runtime->Provider.LastEventMessageValid &&
+                AppleAgxG13DecodeEvent(
+                    runtime->Provider.LastEventMessage,
+                    (APPLE_AGX_BACKEND_U32)sizeof(runtime->Provider.LastEventMessage),
+                    &event)
+            ? (ULONG)event.Kind : ADMISSION_TDR_RECOVER_EVENT_UNDECODED;
+  }
+  ms = AdmissionTdrRecoverSample(runtime, status, recover, word);
+  if (!Final)
+    return;
+  RtlCopyMemory(recover->AtQuiesceEnd, word, sizeof(word));
+  recover->QuiesceEnd = 1u;
+  recover->QuiesceEndMs = ms;
+  queue = AdmissionTdrHaltRecoverHungQueue(&Receipt->RetirementBefore);
+  recover->HungQueue = queue;
+  if (queue < 3u) {
+    const APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG *config =
+        &runtime->Provider.QueueProvider.Runtime.Config;
+    binding = queue == 0u ? &config->Ta : queue == 1u ? &config->D3 : &config->Compute;
+    recover->HungExpectedStamp = Receipt->RetirementBefore.Queues[queue].ExpectedStamp;
+    if (binding->Stamp != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->Stamp, &value)) {
+      recover->HungStamp = value;
+      recover->HungReadMask |= 1u;
+    }
+    if (binding->GpuDonePointer != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->GpuDonePointer, &value)) {
+      recover->HungDone = value;
+      recover->HungReadMask |= 2u;
+    }
+    if (binding->CpuWritePointer != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->CpuWritePointer, &value)) {
+      recover->HungWrite = value;
+      recover->HungReadMask |= 4u;
+    }
+  }
+  runtime->TdrRecoverArmed = FALSE;
+}
+
 /* TDR-H0 (Wom1TdrHaltObserve = 1): does the 13.5 firmware acknowledge the
  * host halt request while a job hangs? macOS stopFirmwareForRecoveryInspection
  * sends RTKit 0x85 << 48 | (host recovery count & 44 bits) through the note
@@ -10731,16 +10839,34 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeResetState(
  * nothing is resumed, no ring is reset; the reset below runs as without the
  * switch. Sends are owned like the reset's quiescence (Resetting held,
  * worker idle), so no doorbell of the worker interleaves on the mailbox. */
+/* TDR-3H-R1 (Wom1TdrHaltRecover = 1, EXP2340: 13.5 acknowledged the halt
+ * in 2 ms with halted = 1): the same single halt, then, only when it was
+ * sent and acknowledged (AdmissionTdrHaltRecoverStep), the unchanged
+ * recovery routine of the firmware Timeout/Fault event path,
+ * AdmissionTransportRecover (Asahi gpu.rs recover(): clear the pending
+ * stamps, halted = 0, resume = 1). It increments FirmwareRecoveries, which
+ * is the host count's increment for this halt; TdrHaltAcked counts only an
+ * acknowledged halt the routine did not resume. The halt is not sent when
+ * the routine could not run afterwards (no pending fence, RegionC pending
+ * stamps unmapped): a firmware halted by the host and never resumed is
+ * worse than today's reset. The ack poll is shortened by the routine's own
+ * 100 ms halted wait so the bound stays the H0 one. The reset below runs
+ * unchanged; AdmissionTdrRecoverQuiesceSample records what its wait sees. */
 _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
     ADMISSION_CONTEXT *Context, ADMISSION_GPU_TDR_HALT_OBSERVE *Observe) {
   ADMISSION_PLATFORM_RUNTIME *runtime;
   const APPLE_AGX_MEMORY_OBJECT *object;
+  const APPLE_AGX_MEMORY_OBJECT *regionC;
   const volatile ULONG *status;
+  ADMISSION_GPU_TDR_HALT_RECOVER *recover = NULL;
   LARGE_INTEGER interval;
   ULONGLONG start;
   ULONGLONG now;
   ULONGLONG count;
   ULONG expected;
+  ULONG pollMs = ADMISSION_TDR_HALT_OBSERVE_POLL_MS;
+  ULONG fence = 0u;
+  ULONG skip;
   ULONG word[4];
   ULONG index;
   APPLE_AGX_ASC_RESULT sent;
@@ -10748,8 +10874,25 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   if (Context == NULL || Observe == NULL)
     return;
   runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
-  if (runtime == NULL || !runtime->TdrHaltObserve)
+  if (runtime == NULL || (!runtime->TdrHaltObserve && !runtime->TdrHaltRecover))
     return;
+  if (runtime->TdrHaltRecover) {
+    /* dxgkrnl serializes the reset DDIs: no quiescence wait runs here. */
+    runtime->TdrRecoverArmed = FALSE;
+    recover = &Context->GpuReset.HaltRecover;
+    RtlZeroMemory(recover, sizeof(*recover));
+    recover->Recover = ADMISSION_TDR_HALT_RECOVER_SKIPPED;
+    recover->SkipReason = ADMISSION_TDR_RECOVER_SKIP_HALT;
+    recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED;
+    recover->HaltedZeroMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->ResumeClearMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->ReHaltMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->QuiesceEndMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->LastEventKind = ADMISSION_TDR_RECOVER_NO_EVENT;
+    recover->HungQueue = ADMISSION_TDR_RECOVER_NO_QUEUE;
+    pollMs = ADMISSION_TDR_HALT_OBSERVE_POLL_MS -
+             ADMISSION_TDR_HALT_RECOVER_ROUTINE_MS;
+  }
   RtlZeroMemory(Observe, sizeof(*Observe));
   Observe->Observe = ADMISSION_TDR_HALT_OBSERVE_SKIPPED;
   Observe->Endpoint = J313_AGX_G2_DOORBELL_ENDPOINT;
@@ -10786,12 +10929,29 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   Observe->Before[1] = status[0x14u / 4u];
   Observe->Before[2] = status[0x20u / 4u];
   Observe->Before[3] = status[0x30u / 4u];
+  if (recover != NULL) {
+    /* The routine's own preconditions (AdmissionTransportRecover), read
+     * while the worker is idle: without them no halt is sent. */
+    fence = runtime->Provider.QueueProvider.PendingFence;
+    regionC = &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+    recover->Fence = fence;
+    if (fence == 0u || regionC->CpuAddress == NULL ||
+        ADMISSION_REGIONC_PENDING_STAMPS_OFFSET > regionC->Length ||
+        ADMISSION_REGIONC_PENDING_STAMPS_BYTES >
+            regionC->Length - ADMISSION_REGIONC_PENDING_STAMPS_OFFSET) {
+      Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_RECOVER;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+  }
   count = (ULONGLONG)(ULONG)InterlockedCompareExchange(
               &runtime->FirmwareRecoveries, 0, 0) +
           (ULONGLONG)(ULONG)InterlockedCompareExchange(
               &runtime->TdrHaltAcked, 0, 0);
   count &= (1ULL << 44) - 1ULL;
   Observe->Sent = (ULONG)count;
+  if (recover != NULL)
+    recover->HostCount = (ULONG)count;
   expected = (ULONG)(count + 1ULL);
   Observe->Observe = ADMISSION_TDR_HALT_OBSERVE_RAN;
   start = AdmissionPlatformNowMs();
@@ -10820,12 +10980,13 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
         Observe->Acked = 1u;
         break;
       }
-      if (now - start >= ADMISSION_TDR_HALT_OBSERVE_POLL_MS)
+      if (now - start >= pollMs)
         break;
       (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
     }
     Observe->AckMs = (ULONG)(AdmissionPlatformNowMs() - start);
-    if (Observe->Acked != 0u)
+    /* R1: the routine's FirmwareRecoveries increment counts this halt. */
+    if (Observe->Acked != 0u && recover == NULL)
       InterlockedIncrement(&runtime->TdrHaltAcked);
   }
   KeMemoryBarrier();
@@ -10833,6 +10994,41 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   Observe->After[1] = status[0x14u / 4u];
   Observe->After[2] = status[0x20u / 4u];
   Observe->After[3] = status[0x30u / 4u];
+  if (recover != NULL) {
+    skip = AdmissionTdrHaltRecoverStep(1u,
+        sent == AppleAgxAscResultOk ? 1u : 0u, Observe->Acked);
+    recover->SkipReason = skip;
+    if (skip != ADMISSION_TDR_RECOVER_SKIP_NONE) {
+      /* Not acknowledged or not sent: nothing beyond the halt message. */
+      recover->Outcome = skip == ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED
+          ? ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED
+          : ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED;
+    } else {
+      recover->Recover = ADMISSION_TDR_HALT_RECOVER_RAN;
+      start = AdmissionPlatformNowMs();
+      if (AdmissionTransportRecover(runtime, fence,
+              ADMISSION_TDR_HOST_HALT_EVENT_KIND) != APPLE_AGX_BACKEND_FALSE) {
+        now = AdmissionPlatformNowMs();
+        recover->RecoverMs = (ULONG)(now - start);
+        recover->ResumeWritten = 1u;
+        recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_PENDING;
+        runtime->TdrRecoverResumeMs = now;
+        (void)AdmissionTdrRecoverSample(runtime, status, recover,
+                                        recover->AfterResume);
+        runtime->TdrRecoverArmed = TRUE;
+      } else {
+        /* Acknowledged but not resumed: the firmware counted this halt. */
+        recover->RecoverMs = (ULONG)(AdmissionPlatformNowMs() - start);
+        InterlockedIncrement(&runtime->TdrHaltAcked);
+        recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED;
+        KeMemoryBarrier();
+        recover->AfterResume[0] = status[0x10u / 4u];
+        recover->AfterResume[1] = status[0x14u / 4u];
+        recover->AfterResume[2] = status[0x20u / 4u];
+        recover->AfterResume[3] = status[0x30u / 4u];
+      }
+    }
+  }
   InterlockedExchange(&runtime->Resetting, 0);
 }
 

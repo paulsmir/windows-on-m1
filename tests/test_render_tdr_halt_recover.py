@@ -1,0 +1,356 @@
+"""TDR-3H-R1: host halt then the existing recovery routine (Wom1TdrHaltRecover).
+
+WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+- No firmware write beyond the one halt message unless the firmware
+  acknowledged it: a not-acknowledged halt, a failed send, a refused
+  ownership (Resetting held, worker busy) or a missing pending fence must
+  never reach the recovery routine (halted = 0 / resume = 1 on a firmware
+  that did not halt for us, or a resume of a job we do not own).
+- Step order: halt send, ack poll, then exactly one routine call with the
+  pending fence, under Resetting with the worker idle, and Resetting
+  released afterwards on every path.
+- The host count N stays in step with the firmware's halt_count: the
+  routine's FirmwareRecoveries increment is the count of a resumed host
+  halt, so TdrHaltAcked must not count it a second time (N would then run
+  ahead of halt_count and the next halt's ack would never match); an
+  acknowledged halt the routine refused is counted once in TdrHaltAcked.
+- Wom1TdrHaltObserve alone stays H0: no routine call, TdrHaltAcked counts
+  the ack, the 1000 ms poll, and the v7 block stays all zero.
+- The quiescence sample records only while armed, once at the end, and
+  disarms.
+Exercises the production bodies of AdmissionPlatformRuntimeTdrHaltObserve,
+AdmissionTdrRecoverSample and AdmissionTdrRecoverQuiesceSample; the ASC send,
+the firmware and the routine itself (AdmissionTransportRecover, covered by
+test_g4_fault_mapping / test_firmware_recover_layout) are modelled.
+"""
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+from g3_vidmm_replay import body
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+RENDER = ROOT / "drivers" / "apple-agx" / "render-admission"
+SHARED = ROOT / "drivers" / "apple-agx" / "shared"
+BACKEND = (RENDER / "src" / "backend_platform_windows.c").read_text()
+ADMISSION = (RENDER / "include" / "render_admission.h").read_text()
+
+SHIM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "render_gpu_fault.h"
+#include "apple_agx_asc_transport.h"
+#include "apple_agx_g13_queue_runtime.h"
+#define _Use_decl_annotations_
+#define TRUE 1
+#define FALSE 0
+#define STATUS_SUCCESS 0
+#define STATUS_TIMEOUT 0x102
+#define PASSIVE_LEVEL 0
+#define Executive 0
+#define KernelMode 0
+#define APPLE_AGX_RTKIT_FALSE 0
+#define AppleAgxInitdataMemoryFirmwareStatus 0
+#define AppleAgxInitdataMemoryRegionC 1
+#define RtlZeroMemory(p, n) memset((p), 0, (n))
+#define RtlCopyMemory memcpy
+@@DEFINES@@
+typedef void VOID;
+typedef int32_t LONG, NTSTATUS;
+typedef int64_t LONGLONG;
+typedef uint32_t ULONG;
+typedef unsigned long long ULONGLONG;
+typedef int BOOLEAN, KIRQL;
+typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
+typedef struct { int Signaled; } KEVENT;
+typedef struct { void *CpuAddress; ULONGLONG Length; } APPLE_AGX_MEMORY_OBJECT;
+typedef struct {
+  APPLE_AGX_BACKEND_BOOL (*ReadU32)(void *, volatile APPLE_AGX_BACKEND_U32 *,
+                                    APPLE_AGX_BACKEND_U32 *);
+} TRANSPORT_IO;
+typedef struct _ADMISSION_PLATFORM_RUNTIME {
+  BOOLEAN TdrHaltObserve, TdrHaltRecover, TdrRecoverArmed, BackendStarted;
+  ULONGLONG TdrRecoverResumeMs;
+  volatile LONG TdrHaltAcked, FirmwareRecoveries, Stopping, Resetting;
+  struct { int Running; } Rtkit;
+  struct { APPLE_AGX_MEMORY_OBJECT DataObjects[2]; } Initdata;
+  KEVENT WorkIdle;
+  struct {
+    struct { ULONG PendingFence;
+             struct { APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG Config; } Runtime; } QueueProvider;
+    APPLE_AGX_BACKEND_BOOL LastEventMessageValid;
+    unsigned char LastEventMessage[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
+  } Provider;
+  APPLE_AGX_ASC_IO AscIo;
+  TRANSPORT_IO TransportIo;
+} ADMISSION_PLATFORM_RUNTIME;
+typedef struct { void *PlatformRuntime; ADMISSION_GPU_RESET_RECEIPT GpuReset; } ADMISSION_CONTEXT;
+
+static ULONGLONG clock_ms;
+static int irql, worker_idle = 1, ack_after_polls = -1, ack_at_send, routine_result = 1;
+static int sends, routine_calls, delays, step;
+static unsigned long long sent_payload;
+static unsigned sent_endpoint, routine_fence, routine_kind, send_result;
+static ULONG status_words[16];
+static ADMISSION_PLATFORM_RUNTIME *model;
+static int KeGetCurrentIrql(void) { return irql; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG cmp) {
+  LONG before = *p; if (before == cmp) *p = v; return before;
+}
+static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG b = *p; *p = v; return b; }
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static void KeMemoryBarrier(void) { }
+static ULONGLONG AdmissionPlatformNowMs(void) { return clock_ms; }
+static NTSTATUS KeWaitForSingleObject(KEVENT *e, int a, int b, BOOLEAN c,
+                                      LARGE_INTEGER *t) {
+  (void)e; (void)a; (void)b; (void)c;
+  assert(model->Resetting == 1);
+  if (worker_idle) return STATUS_SUCCESS;
+  clock_ms += (ULONGLONG)(-t->QuadPart / 10000);
+  return STATUS_TIMEOUT;
+}
+/* Firmware model: halt_count reaches N + 1 and halted = 1 after the given
+ * number of 1 ms delays (never when negative). */
+static NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN a, LARGE_INTEGER *t) {
+  (void)mode; (void)a; assert(t->QuadPart == -10000LL);
+  ++clock_ms; ++delays;
+  if (ack_after_polls >= 0 && delays == ack_after_polls) {
+    status_words[4] = (ULONG)(sent_payload & 0xffffffffull) + 1u; status_words[8] = 1u;
+  }
+  return STATUS_SUCCESS;
+}
+APPLE_AGX_ASC_RESULT AppleAgxAscSend(const APPLE_AGX_ASC_IO *io, APPLE_AGX_ASC_U64 payload,
+                                     APPLE_AGX_ASC_U32 endpoint, APPLE_AGX_ASC_U64 deadline) {
+  (void)io; (void)deadline;
+  assert(model->Resetting == 1 && routine_calls == 0);
+  ++sends; step = step * 10 + 1; sent_payload = payload; sent_endpoint = endpoint;
+  if (send_result == 0u && ack_at_send) {
+    status_words[4] = (ULONG)(payload & 0xffffffffull) + 1u; status_words[8] = 1u;
+  }
+  return (APPLE_AGX_ASC_RESULT)send_result;
+}
+/* The unchanged routine is modelled: its preconditions and its writes. */
+static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(void *context,
+    APPLE_AGX_BACKEND_U32 fence, APPLE_AGX_BACKEND_U32 kind) {
+  ADMISSION_PLATFORM_RUNTIME *r = context;
+  assert(r == model && r->Resetting == 1 && worker_idle && irql == PASSIVE_LEVEL);
+  assert(fence != 0u && fence == r->Provider.QueueProvider.PendingFence);
+  ++routine_calls; step = step * 10 + 2; routine_fence = fence; routine_kind = kind;
+  clock_ms += 3u;
+  if (!routine_result) return APPLE_AGX_BACKEND_FALSE;
+  status_words[8] = 0u; status_words[12] = 1u;
+  InterlockedIncrement(&r->FirmwareRecoveries);
+  return APPLE_AGX_BACKEND_TRUE;
+}
+static APPLE_AGX_BACKEND_U32 queue_words[3][3]; /* done, write, stamp */
+static APPLE_AGX_BACKEND_BOOL ReadU32(void *c, volatile APPLE_AGX_BACKEND_U32 *a,
+                                      APPLE_AGX_BACKEND_U32 *v) {
+  assert(c == model); *v = *a; return APPLE_AGX_BACKEND_TRUE;
+}
+@@BODIES@@
+static unsigned char region_c[ADMISSION_REGIONC_PENDING_STAMPS_OFFSET +
+                              ADMISSION_REGIONC_PENDING_STAMPS_BYTES];
+static ADMISSION_PLATFORM_RUNTIME runtime;
+static ADMISSION_CONTEXT adapter;
+
+static void setup(int observe, int recover) {
+  memset(&runtime, 0, sizeof(runtime)); memset(&adapter, 0, sizeof(adapter));
+  memset(status_words, 0, sizeof(status_words)); memset(queue_words, 0, sizeof(queue_words));
+  model = &runtime; adapter.PlatformRuntime = &runtime;
+  runtime.TdrHaltObserve = observe; runtime.TdrHaltRecover = recover;
+  runtime.BackendStarted = 1; runtime.Rtkit.Running = 1;
+  runtime.Initdata.DataObjects[0].CpuAddress = status_words;
+  runtime.Initdata.DataObjects[0].Length = sizeof(status_words);
+  runtime.Initdata.DataObjects[1].CpuAddress = region_c;
+  runtime.Initdata.DataObjects[1].Length = sizeof(region_c);
+  runtime.Provider.QueueProvider.PendingFence = 0x51u;
+  runtime.Provider.QueueProvider.Runtime.Config.Compute.GpuDonePointer = &queue_words[2][0];
+  runtime.Provider.QueueProvider.Runtime.Config.Compute.CpuWritePointer = &queue_words[2][1];
+  runtime.Provider.QueueProvider.Runtime.Config.Compute.Stamp = &queue_words[2][2];
+  runtime.TransportIo.ReadU32 = ReadU32;
+  clock_ms = 1000u; irql = PASSIVE_LEVEL; worker_idle = 1; ack_after_polls = -1;
+  ack_at_send = 1; routine_result = 1; send_result = 0u;
+  sends = routine_calls = delays = step = 0;
+}
+
+static int all_zero(const void *p, size_t n) {
+  const unsigned char *b = p; size_t i;
+  for (i = 0; i < n; ++i) if (b[i]) return 0;
+  return 1;
+}
+
+static void run(void) {
+  AdmissionPlatformRuntimeTdrHaltObserve((ADMISSION_CONTEXT *)&adapter,
+                                         &adapter.GpuReset.HaltObserve);
+  assert(runtime.Resetting == 0);
+}
+
+int main(void) {
+  ADMISSION_GPU_TDR_HALT_RECOVER *r = &adapter.GpuReset.HaltRecover;
+  ADMISSION_GPU_TDR_HALT_OBSERVE *o = &adapter.GpuReset.HaltObserve;
+
+  /* Both switches off: nothing at all. */
+  setup(0, 0); run();
+  assert(sends == 0 && all_zero(&adapter.GpuReset, sizeof(adapter.GpuReset)));
+
+  /* Observe alone (H0): ack counted in TdrHaltAcked, no routine, v7 zero. */
+  setup(1, 0); runtime.FirmwareRecoveries = 2; status_words[4] = 2u; run();
+  assert(sends == 1 && routine_calls == 0 && o->Acked && runtime.TdrHaltAcked == 1);
+  assert(sent_payload == ((0x85ull << 48) | 2u) && sent_endpoint == 0x21u);
+  assert(all_zero(r, sizeof(*r)) && !runtime.TdrRecoverArmed);
+  /* H0 keeps its full 1000 ms poll when not acknowledged. */
+  setup(1, 0); ack_at_send = 0; run();
+  assert(!o->Acked && o->AckMs == ADMISSION_TDR_HALT_OBSERVE_POLL_MS && runtime.TdrHaltAcked == 0);
+
+  /* R1 acknowledged: halt, then exactly one routine call, then armed. */
+  setup(0, 1); runtime.FirmwareRecoveries = 1; runtime.TdrHaltAcked = 1;
+  status_words[4] = 2u; ack_at_send = 0; ack_after_polls = 2; run();
+  assert(step == 12 && sends == 1 && routine_calls == 1);
+  assert(sent_payload == ((0x85ull << 48) | 2u) && o->Acked && o->Observe == ADMISSION_TDR_HALT_OBSERVE_RAN);
+  assert(routine_fence == 0x51u && routine_kind == ADMISSION_TDR_HOST_HALT_EVENT_KIND);
+  assert(r->Recover == ADMISSION_TDR_HALT_RECOVER_RAN && r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_NONE);
+  assert(r->HostCount == 2u && r->Fence == 0x51u && r->ResumeWritten == 1u && r->RecoverMs == 3u);
+  assert(r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING && runtime.TdrRecoverArmed);
+  assert(r->AfterResume[0] == 3u && r->AfterResume[2] == 0u && r->AfterResume[3] == 1u);
+  assert(r->HaltedZeroMs == 0u && r->ResumeClearMs == ADMISSION_TDR_RECOVER_NEVER);
+  assert(r->Samples == 1u && r->QuiesceEnd == 0u);
+  /* N = FirmwareRecoveries + TdrHaltAcked: one increment for one halt. */
+  assert(runtime.FirmwareRecoveries == 2 && runtime.TdrHaltAcked == 1);
+  /* The reset's wait: a Timeout event, the firmware consumes resume, then the end. */
+  runtime.Resetting = 1;
+  clock_ms += 5u; status_words[12] = 0u;
+  runtime.Provider.LastEventMessageValid = 1; runtime.Provider.LastEventMessage[0] = 4u;
+  AdmissionTdrRecoverQuiesceSample(&runtime, &adapter.GpuReset, 2u, FALSE);
+  assert(r->EventsAfter == 2u && r->LastEventKind == 4u && r->ResumeClearMs == 5u);
+  clock_ms += 10u; status_words[8] = 1u;
+  runtime.Provider.LastEventMessage[0] = 0x77u;
+  AdmissionTdrRecoverQuiesceSample(&runtime, &adapter.GpuReset, 1u, FALSE);
+  assert(r->EventsAfter == 3u && r->LastEventKind == ADMISSION_TDR_RECOVER_EVENT_UNDECODED);
+  assert(r->ReHaltMs == 15u);
+  adapter.GpuReset.RetirementBefore.Captured = 1u;
+  adapter.GpuReset.RetirementBefore.QueueMask = 4u;
+  adapter.GpuReset.RetirementBefore.Queues[2].ExpectedStamp = 0x81u;
+  queue_words[2][0] = 1u; queue_words[2][1] = 2u; queue_words[2][2] = 0x80u;
+  AdmissionTdrRecoverQuiesceSample(&runtime, &adapter.GpuReset, 0u, TRUE);
+  assert(r->QuiesceEnd == 1u && r->QuiesceEndMs == 15u && r->AtQuiesceEnd[2] == 1u);
+  assert(r->HungQueue == 2u && r->HungDone == 1u && r->HungWrite == 2u);
+  assert(r->HungStamp == 0x80u && r->HungExpectedStamp == 0x81u && r->HungReadMask == 7u);
+  assert(!runtime.TdrRecoverArmed && r->Samples == 4u);
+  /* Disarmed: a later wait records nothing. */
+  AdmissionTdrRecoverQuiesceSample(&runtime, &adapter.GpuReset, 5u, TRUE);
+  assert(r->Samples == 4u && r->EventsAfter == 3u);
+  assert(AdmissionTdrHaltRecoverOutcome(r, ADMISSION_GPU_RESET_ADAPTER, 0u) ==
+         ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED);
+  runtime.Resetting = 0;
+
+  /* The poll is shortened by the routine's 100 ms so the bound stays H0's. */
+  setup(0, 1); ack_at_send = 0; run();
+  assert(sends == 1 && routine_calls == 0 && !o->Acked);
+  assert(o->AckMs == ADMISSION_TDR_HALT_OBSERVE_POLL_MS - ADMISSION_TDR_HALT_RECOVER_ROUTINE_MS);
+  assert(r->Recover == ADMISSION_TDR_HALT_RECOVER_SKIPPED &&
+         r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED);
+  assert(status_words[8] == 0u && status_words[12] == 0u && !runtime.TdrRecoverArmed);
+  assert(runtime.TdrHaltAcked == 0 && runtime.FirmwareRecoveries == 0);
+
+  /* Send failed: no routine. */
+  setup(0, 1); send_result = AppleAgxAscResultTimeout; run();
+  assert(sends == 1 && routine_calls == 0 && o->Polls == 0u);
+  assert(r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_SEND &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED);
+
+  /* Ownership refused, worker busy, wrong IRQL, no pending fence: no send. */
+  setup(0, 1); runtime.Resetting = 1;
+  AdmissionPlatformRuntimeTdrHaltObserve((ADMISSION_CONTEXT *)&adapter, o);
+  assert(sends == 0 && routine_calls == 0 && runtime.Resetting == 1);
+  assert(o->SkipReason == ADMISSION_TDR_HALT_SKIP_BUSY &&
+         r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_HALT &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED);
+  setup(0, 1); worker_idle = 0; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_WORKER);
+  setup(0, 1); irql = 2; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_STATE);
+  setup(0, 1); runtime.Provider.QueueProvider.PendingFence = 0u; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  assert(o->Observe == ADMISSION_TDR_HALT_OBSERVE_SKIPPED);
+  setup(0, 1); runtime.Initdata.DataObjects[1].Length = ADMISSION_REGIONC_PENDING_STAMPS_OFFSET; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+
+  /* Acknowledged but the routine refused: counted once, still halted. */
+  setup(0, 1); routine_result = 0; run();
+  assert(sends == 1 && routine_calls == 1 && runtime.TdrHaltAcked == 1 &&
+         runtime.FirmwareRecoveries == 0);
+  assert(r->ResumeWritten == 0u && r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED);
+  assert(r->AfterResume[2] == 1u && !runtime.TdrRecoverArmed);
+
+  /* Both switches: one halt, one routine call. */
+  setup(1, 1); run();
+  assert(sends == 1 && routine_calls == 1 && r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING);
+  puts("TDR_3H_R1_REPLAY_OK");
+  return 0;
+}
+'''
+
+
+def define(source, name):
+    match = re.search(r'^#define ' + name + r' .+$', source, re.M)
+    if match is None:
+        raise AssertionError(f'missing {name}')
+    return match.group(0)
+
+
+class TdrHaltRecover(unittest.TestCase):
+    def test_step_order_and_no_write_without_ack(self):
+        defines = '\n'.join([
+            define(BACKEND, 'ADMISSION_REGIONC_PENDING_STAMPS_OFFSET'),
+            define(ADMISSION, 'ADMISSION_REGIONC_PENDING_STAMPS_BYTES'),
+            define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_WAIT_MS'),
+            define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_POLL_MS'),
+            define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_SEND_MS')])
+        bodies = '\n'.join(body(BACKEND, name) for name in (
+            'AdmissionTdrRecoverSample', 'AdmissionTdrRecoverQuiesceSample',
+            'AdmissionPlatformRuntimeTdrHaltObserve'))
+        source = SHIM.replace('@@DEFINES@@', defines).replace('@@BODIES@@', bodies)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / 'r1.c').write_text(source)
+            subprocess.run([os.environ.get('CC', 'clang'), '-std=c11', '-Wall', '-Wextra',
+                            '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
+                            '-I', str(RENDER / 'include'), '-I', str(SHARED / 'include'),
+                            str(tmp / 'r1.c'), str(RENDER / 'src' / 'render_gpu_fault.c'),
+                            str(SHARED / 'src' / 'apple_agx_g13_codec.c'),
+                            '-o', str(tmp / 'r1')], check=True)
+            out = subprocess.run([str(tmp / 'r1')], check=True, capture_output=True,
+                                 text=True, timeout=60).stdout
+        self.assertIn('TDR_3H_R1_REPLAY_OK', out)
+
+    def test_reset_paths_call_the_hooks_in_order(self):
+        """The quiescence wait samples after each poll and once at its owned
+        end after RetirementAfter; the adapter reset classifies the outcome
+        before the receipt is written; the event path's routine is the one
+        called (no variant)."""
+        quiesce = body(BACKEND, 'AdmissionPlatformRuntimeQuiesceActive')
+        end = quiesce.index('AdmissionTdrRecoverQuiesceSample(runtime, Receipt, 0u, TRUE)')
+        self.assertLess(quiesce.index('&Receipt->RetirementAfter'), end)
+        self.assertLess(quiesce.index('if (outcome != AdmissionGpuResetQuiesceWorker)'), end)
+        self.assertEqual(quiesce.count('AdmissionTdrRecoverQuiesceSample(runtime, Receipt, '
+                                       '(ULONG)drained, FALSE)'), 2)
+        scheduler = (RENDER / 'src' / 'scheduler_windows.c').read_text()
+        recorded = re.search(r'NTSTATUS AdmissionResetEngineRecorded\(.*?^}', scheduler,
+                             re.S | re.M).group(0)
+        self.assertLess(recorded.index('receipt->Status = (ULONG)status;'),
+                        recorded.index('AdmissionTdrHaltRecoverOutcome('))
+        self.assertLess(recorded.index('AdmissionTdrHaltRecoverOutcome('),
+                        recorded.index('AdmissionRecordGpuReset(context);'))
+        observe = body(BACKEND, 'AdmissionPlatformRuntimeTdrHaltObserve')
+        self.assertEqual(observe.count('AdmissionTransportRecover('), 1)
+        self.assertIn('runtime->QueueIo.Recover = AdmissionTransportRecover;', BACKEND)
+
+
+if __name__ == '__main__':
+    unittest.main()

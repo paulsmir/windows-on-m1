@@ -912,6 +912,10 @@ static __declspec(noinline) NTSTATUS AdmissionResetEngineRecorded(
   AdmissionPlatformRuntimeResetState(context, receipt);
   status = AdmissionResetEngineInternal(Adapter, ResetEngine);
   receipt->Status = (ULONG)status;
+  /* TDR-3H-R1: a host-halt resume at ResetFromTimeout entry is classified
+   * by the adapter reset that follows it; all-zero (switch off) stays. */
+  receipt->HaltRecover.Outcome = AdmissionTdrHaltRecoverOutcome(
+      &receipt->HaltRecover, Entry, NT_SUCCESS(status) ? 1u : 0u);
   receipt->LastAbortedFence =
       NT_SUCCESS(status) ? ResetEngine->LastAbortedFenceId : 0u;
   if (NT_SUCCESS(status))
