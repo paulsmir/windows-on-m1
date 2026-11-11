@@ -337,4 +337,8 @@ Additional checkpoints for the bootstrap:
 - H9: in the browser fallback, the download lands in `~/Downloads` with an `Arm64` file
   name.
 - H10: `GetProductDownloadLinksBySku` answers a scripted session with one Arm64 link and
-  no `SentinelReject`. Not executed yet.
+  no `SentinelReject`. Not executed yet. Probe, run by the user, which downloads nothing:
+  `python3 tools/installer/j313_installer.py windows-iso --language ru --links-only --accept-microsoft-terms`
+  It prints the file name, the redacted link, the expiry and Microsoft's hash, then
+  `H10 PASS` (exit 0) or `H10 FAIL` (exit 1, meaning the installer would fall back to the
+  browser).

@@ -575,3 +575,37 @@ class ApiDownloadTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("falling back to the official page", out)
         self.assertEqual([a[0] for a in ex.performed], ["open"])
+
+
+class LinksProbeTests(ApiDownloadTests):
+    def probe(self, links_reply, extra=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads = Path(tmp)
+            ex = self._api_executor(downloads, b"iso", links_reply)
+            rc, out = run(["windows-iso", "--language", "ru", "--links-only", *extra,
+                           "--downloads", str(downloads)], ex)
+            leftovers = list(downloads.iterdir())
+        return rc, out, ex, leftovers
+
+    def test_probe_pass_downloads_nothing(self):
+        rc, out, ex, leftovers = self.probe({"ProductDownloadOptions": [
+            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret"}],
+            "DownloadExpirationDatetime": "2026-11-12T18:00:00Z"}, ["--accept-microsoft-terms"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("H10 PASS", out)
+        self.assertIn("Win11_26H2_Russian_Arm64.iso", out)
+        self.assertNotIn("secret", out)
+        self.assertFalse(ex.performed)
+        self.assertEqual(leftovers, [])
+
+    def test_probe_reports_sentinel_reject(self):
+        rc, out, ex, _ = self.probe({"Errors": [{"Key": "ErrorSettings.SentinelReject"}]},
+                                    ["--accept-microsoft-terms"])
+        self.assertEqual(rc, 1)
+        self.assertIn("H10 FAIL", out)
+        self.assertFalse(ex.performed)
+
+    def test_probe_requires_terms(self):
+        rc, out, ex, _ = self.probe({})
+        self.assertEqual(rc, 2)
+        self.assertFalse([q for q in ex.queries if q[0] == "curl"])

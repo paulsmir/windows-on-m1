@@ -606,8 +606,8 @@ def fetch(ex: Executor, url: str, referer: str | None = None) -> str:
     return ex.query(argv + [url])
 
 
-def api_download(args, ex: Executor, label: str) -> Path:
-    """Scripted path: the official page's own requests, then a resumable curl of the ISO."""
+def api_link(ex: Executor, label: str) -> tuple[str, str, str]:
+    """(signed ISO link, expiry, product) from the official page's own requests; no download."""
     page_en = wm.PAGE.format(locale="en-us")
     cfg = wm.discover(fetch(ex, page_en))
     cfg.update(wm.discover_script(fetch(ex, cfg["script"], page_en)))
@@ -616,6 +616,12 @@ def api_download(args, ex: Executor, label: str) -> Path:
     sku, product = wm.sku_for(json.loads(fetch(ex, wm.sku_url(cfg, session), page_en)), label)
     ex.say(f"  Microsoft SKU {sku}: {product} ({label})")
     uri, expires = wm.download_option(json.loads(fetch(ex, wm.links_url(cfg, session, sku), page_en)))
+    return uri, expires, product
+
+
+def api_download(args, ex: Executor, label: str) -> Path:
+    """Scripted path: the official page's own requests, then a resumable curl of the ISO."""
+    uri, expires, _ = api_link(ex, label)
     dest = args.downloads / wm.iso_name(uri)
     ex.say(f"  link valid until {expires or 'unknown'} UTC -> {dest}")
     argv = ["curl", "-fL", "--proto", "=https", "--retry", "3", "-C", "-", "-A", UA, "-o", str(dest), uri]
@@ -638,6 +644,31 @@ def browser_download(args, ex: Executor, url: str) -> Path:
         time.sleep(10)
 
 
+def links_probe(args, ex: Executor, label: str) -> int:
+    """Checkpoint H10: ask Microsoft for the link exactly as a download would, download nothing.
+
+    Read-only network requests (page, script, session registration, SKU list, link); writes no
+    file, so it runs with or without --execute.  The terms are accepted explicitly as for a download.
+    """
+    ex.say("  links-only probe: no ISO is downloaded and nothing is written")
+    if not args.accept_microsoft_terms:
+        raise InstallerError("the link request is part of Microsoft's download flow: "
+                             "pass --accept-microsoft-terms yourself after reading the terms")
+    try:
+        expected = wm.hash_for(fetch(ex, wm.PAGE.format(locale="en-us")), label)
+        uri, expires, product = api_link(ex, label)
+    except (wm.MediaError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        ex.say(f"  H10 FAIL: {exc}")
+        ex.say("  the installer would fall back to the browser path")
+        return 1
+    ex.say(f"  product: {product}")
+    ex.say(f"  file: {wm.iso_name(uri)}  link: {wm.redact(uri)}")
+    ex.say(f"  valid until: {expires or 'unknown'} UTC")
+    ex.say(f"  Microsoft-published SHA-256 ({label} 64-bit): {expected}")
+    ex.say("  H10 PASS: Microsoft answered the scripted session with one Arm64 ISO link")
+    return 0
+
+
 def cmd_windows_iso(args, manifest, ex: Executor) -> int:
     ex.say("Phase W: Windows 11 ARM64 ISO from Microsoft (language chosen by the user)")
     try:
@@ -648,6 +679,8 @@ def cmd_windows_iso(args, manifest, ex: Executor) -> int:
     ex.say(f"  language: {label}; method: {args.method}; official page: {url}")
     ex.say(f"  Microsoft states the download is governed by its Terms of Use: {wm.TERMS}")
     ex.say("  Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.")
+    if args.links_only:
+        return links_probe(args, ex, label)
     if args.execute and not args.accept_microsoft_terms:
         if not sys.stdin.isatty():
             raise InstallerError("read the terms and pass --accept-microsoft-terms yourself (never set by this script)")
@@ -768,6 +801,8 @@ def build_parser() -> argparse.ArgumentParser:
     win.add_argument("--iso", type=Path, help="an already downloaded ISO to verify instead of waiting")
     win.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
     win.add_argument("--timeout-min", type=int, default=120)
+    win.add_argument("--links-only", action="store_true",
+                     help="H10 probe: request the download link only, download nothing")
     win.add_argument("--method", choices=("api", "browser"), default="api",
                      help="api: the page's own requests via curl (falls back to browser); browser: you click")
     guided = sub.add_parser("guided")
@@ -782,6 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     guided.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
     guided.add_argument("--timeout-min", type=int, default=120)
     guided.add_argument("--method", choices=("api", "browser"), default="api")
+    guided.set_defaults(links_only=False)
     guided.set_defaults(install_id="", edition_index=0, wim=None)
     return parser
 
