@@ -324,6 +324,10 @@ static void AdmissionPublishPostResume(ADMISSION_PLATFORM_RUNTIME *r) { (void)r;
 /* Wom1GpuReset v5 class capture: covered by test_render_fw_restart. */
 static void AdmissionGpuResetCaptureClass(ADMISSION_PLATFORM_RUNTIME *r, ULONG outcome,
     ADMISSION_GPU_RESET_RECEIPT *receipt) { (void)r; (void)outcome; (void)receipt; }
+/* TDR-3H-R1 quiescence sample: nothing is armed in this replay. */
+static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
+  (void)r; (void)g; (void)d; (void)f; }
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionDrainRuntime(int *s, int *io,
     unsigned limit, APPLE_AGX_RTKIT_U32 *n) { (void)s; (void)io; (void)limit; *n = 0; return AppleAgxRtkitSessionResultOk; }
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(

@@ -100,8 +100,9 @@ typedef struct _ADMISSION_GPU_FAULT_MAPPING {
  * receipt could not tell a worker that stopped polling from a job still
  * running on the firmware). Version 5 appends the failure class of the last
  * reset and the firmware restart record. Version 6 appends the TDR-H0 halt
- * observation (ADMISSION_GPU_TDR_HALT_OBSERVE). */
-#define ADMISSION_GPU_RESET_RECEIPT_VERSION 6u
+ * observation (ADMISSION_GPU_TDR_HALT_OBSERVE). Version 7 appends the
+ * TDR-3H-R1 host-halt recovery (ADMISSION_GPU_TDR_HALT_RECOVER). */
+#define ADMISSION_GPU_RESET_RECEIPT_VERSION 7u
 #define ADMISSION_GPU_RESET_HISTORY 8u
 #define ADMISSION_GPU_RESET_ENGINE 1u   /* DxgkDdiResetEngine */
 #define ADMISSION_GPU_RESET_ADAPTER 2u  /* DxgkDdiResetFromTimeout */
@@ -335,6 +336,10 @@ typedef struct _ADMISSION_GPU_FW_RESTART_RECEIPT {
 #define ADMISSION_TDR_HALT_SKIP_STATUS 2u /* firmware status block not mapped */
 #define ADMISSION_TDR_HALT_SKIP_BUSY 3u   /* Resetting already held */
 #define ADMISSION_TDR_HALT_SKIP_WORKER 4u /* the worker did not go idle */
+/* TDR-3H-R1 only: nothing was sent because the recovery routine could not
+ * resume the firmware afterwards (no pending fence, RegionC pending stamps
+ * not mapped). Never set with Wom1TdrHaltObserve alone. */
+#define ADMISSION_TDR_HALT_SKIP_RECOVER 5u
 #define ADMISSION_TDR_HALT_NOT_SENT 0xffffffffu
 #define ADMISSION_TDR_HALT_NO_CHANGE 0xffffffffu
 typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
@@ -352,6 +357,91 @@ typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
   unsigned int After[4];
   unsigned int Reserved[2];
 } ADMISSION_GPU_TDR_HALT_OBSERVE;
+
+/* v7 (TDR-3H-R1, opt-in device value Wom1TdrHaltRecover = 1): the host halt
+ * of ADMISSION_GPU_TDR_HALT_OBSERVE (sent once, recorded there), then, only
+ * when the firmware acknowledged it (halt_count == N + 1), the existing
+ * firmware-halted recovery routine of the Timeout/Fault event path
+ * (AdmissionTransportRecover: clear the pending stamps, halted = 0,
+ * resume = 1). The unchanged reset follows; its quiescence wait is the
+ * observation window. Not acknowledged, send failed or ownership refused:
+ * no write beyond the halt message itself. Rewritten by every
+ * ResetFromTimeout while the switch is on; all zero while it is off.
+ * Status words as in HaltObserve: halt_count lo, hi, halted, resume. */
+#define ADMISSION_TDR_HALT_RECOVER_OFF 0u     /* switch off: nothing ran */
+#define ADMISSION_TDR_HALT_RECOVER_RAN 1u     /* the recovery routine was called */
+#define ADMISSION_TDR_HALT_RECOVER_SKIPPED 2u /* not called: SkipReason */
+#define ADMISSION_TDR_RECOVER_SKIP_NONE 0u
+#define ADMISSION_TDR_RECOVER_SKIP_HALT 1u      /* halt not sent: HaltObserve.SkipReason */
+#define ADMISSION_TDR_RECOVER_SKIP_SEND 2u      /* AppleAgxAscSend failed */
+#define ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED 3u /* no halt_count == N + 1 in time */
+/* Outcome. PENDING lasts from the resume until the adapter reset that
+ * follows returns; UNOBSERVED: the resume was written but the reset's wait
+ * never owned the runtime (no end sample), so nothing classifies it. */
+#define ADMISSION_TDR_RECOVER_OUTCOME_NONE 0u
+#define ADMISSION_TDR_RECOVER_OUTCOME_PENDING 1u
+#define ADMISSION_TDR_RECOVER_OUTCOME_RESET_SUCCEEDED 2u
+#define ADMISSION_TDR_RECOVER_OUTCOME_JOB_SILENT 3u   /* resumed, reset failed */
+#define ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED 4u /* halted != 0 at the end, or never resumed */
+#define ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED 5u
+#define ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED 6u
+#define ADMISSION_TDR_RECOVER_OUTCOME_UNOBSERVED 7u
+#define ADMISSION_TDR_RECOVER_NEVER 0xffffffffu  /* ms fields: never seen */
+#define ADMISSION_TDR_RECOVER_NO_QUEUE 0xffffffffu
+#define ADMISSION_TDR_RECOVER_NO_EVENT 0xffffffffu
+#define ADMISSION_TDR_RECOVER_EVENT_UNDECODED 0xfffffffeu
+/* EventKind the recovery routine records for a host halt (Wom1GpuFault
+ * event, Wom1FirmwareRecovery last kind): the RTKit halt message type,
+ * outside the firmware's event kinds (APPLE_AGX_G13_EVENT_KIND). */
+#define ADMISSION_TDR_HOST_HALT_EVENT_KIND 0x85u
+typedef struct _ADMISSION_GPU_TDR_HALT_RECOVER {
+  unsigned int Recover;        /* ADMISSION_TDR_HALT_RECOVER_* */
+  unsigned int SkipReason;     /* ADMISSION_TDR_RECOVER_SKIP_* */
+  unsigned int HostCount;      /* N of the halt message, bits 31:0 */
+  unsigned int Fence;          /* pending fence handed to the routine */
+  unsigned int ResumeWritten;  /* the routine wrote halted = 0, resume = 1 */
+  unsigned int RecoverMs;      /* time inside the routine */
+  unsigned int Outcome;        /* ADMISSION_TDR_RECOVER_OUTCOME_* */
+  unsigned int QuiesceEnd;     /* the end-of-wait sample was taken */
+  /* ms after the resume write; NEVER when no sample showed it. The routine
+   * writes halted = 0 itself, so HaltedZeroMs 0 is that write; ReHaltMs is
+   * the first sample with halted != 0 again. */
+  unsigned int HaltedZeroMs, ResumeClearMs, ReHaltMs, QuiesceEndMs;
+  unsigned int Samples;        /* status samples after the resume */
+  unsigned int EventsAfter;    /* event ring messages drained after it */
+  unsigned int LastEventKind;  /* APPLE_AGX_G13_EVENT_KIND, or NO_EVENT */
+  unsigned int HungQueue;      /* 0 TA, 1 3D, 2 compute, or NO_QUEUE */
+  unsigned int HungDone, HungWrite, HungStamp, HungExpectedStamp;
+  unsigned int AfterResume[4];  /* right after the routine returned */
+  unsigned int AtQuiesceEnd[4]; /* end of the reset's quiescence wait */
+  unsigned int HungReadMask;    /* Hung* read: bit 0 stamp, 1 done, 2 write */
+  unsigned int Reserved;
+} ADMISSION_GPU_TDR_HALT_RECOVER;
+/* Bound of the halted wait inside AdmissionTransportRecover (its own 100 ms
+ * deadline, unchanged). With Wom1TdrHaltRecover the ack poll is shortened by
+ * this much so the DDI-entry work stays within the H0 bound. */
+#define ADMISSION_TDR_HALT_RECOVER_ROUTINE_MS 100u
+
+/* TDR-3H-R1 step rule (pure): after the halt, call the recovery routine only
+ * when the halt was sent (SendOk) and acknowledged (Acked). Returns
+ * ADMISSION_TDR_RECOVER_SKIP_NONE to call it, otherwise the skip reason;
+ * with a skip reason nothing more is written to the firmware. HaltSent = 0
+ * means the halt observation itself was skipped (no message). */
+unsigned int AdmissionTdrHaltRecoverStep(unsigned int HaltSent,
+    unsigned int SendOk, unsigned int Acked);
+/* TDR-3H-R1 outcome (pure): the class of Recover once the adapter reset
+ * with Entry returned (ResetSucceeded = NT_SUCCESS). Only a PENDING outcome
+ * of an ADAPTER reset changes; every other value is returned unchanged, so
+ * the switch-off block (all zero) stays zero. */
+unsigned int AdmissionTdrHaltRecoverOutcome(
+    const ADMISSION_GPU_TDR_HALT_RECOVER *Recover, unsigned int Entry,
+    unsigned int ResetSucceeded);
+/* TDR-3H-R1 (pure): the queue the hung job was waiting on at the start of
+ * the reset's wait: the first queue of the job's mask whose done pointer was
+ * read and differs from its expected end, else the first queue of the mask;
+ * ADMISSION_TDR_RECOVER_NO_QUEUE without a captured job. */
+unsigned int AdmissionTdrHaltRecoverHungQueue(
+    const ADMISSION_GPU_RECOVERY_SNAPSHOT *Before);
 
 typedef struct _ADMISSION_GPU_RESET_RECEIPT {
   unsigned int Version, Bytes;
@@ -397,6 +487,8 @@ typedef struct _ADMISSION_GPU_RESET_RECEIPT {
   ADMISSION_GPU_FW_RESTART_RECEIPT Restart;
   /* v6 follows the complete 1064-byte v5 prefix. */
   ADMISSION_GPU_TDR_HALT_OBSERVE HaltObserve;
+  /* v7 follows the complete 1144-byte v6 prefix. */
+  ADMISSION_GPU_TDR_HALT_RECOVER HaltRecover;
 } ADMISSION_GPU_RESET_RECEIPT;
 
 /* Firmware restart drill (DxgkDdiEscape payload, in and out): one orderly

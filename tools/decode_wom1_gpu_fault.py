@@ -5,7 +5,8 @@ Receipts (REG_BINARY under the APPL0002 device key):
   Wom1GpuFault          v1, 168 bytes: firmware Timeout/Fault events, captured
                         before the firmware is resumed (first, first with a
                         valid FAULT_INFO, last).
-  Wom1GpuReset          v1 96 / v2 496 / v3 536 / v4 792 / v5 1064 / v6 1144 bytes: the last
+  Wom1GpuReset          v1 96 / v2 496 / v3 536 / v4 792 / v5 1064 / v6 1144 /
+                        v7 1264 bytes: the last
                         DxgkDdiResetEngine or
                         DxgkDdiResetFromTimeout and the state it found; v2
                         adds timing and the last 8 resets; v3 adds reset stages;
@@ -16,7 +17,13 @@ Receipts (REG_BINARY under the APPL0002 device key):
                         v6 adds the TDR-H0 halt observation of the last
                         DxgkDdiResetFromTimeout (Wom1TdrHaltObserve=1): the
                         RTKit 0x85 halt request, whether halt_count reached
-                        N + 1, and the firmware status words around it.
+                        N + 1, and the firmware status words around it;
+                        v7 adds the TDR-3H-R1 host-halt recovery
+                        (Wom1TdrHaltRecover=1): whether the Timeout/Fault
+                        recovery routine resumed the acknowledged halt, the
+                        status words after the resume and at the end of the
+                        reset's wait, events after it, the hung queue's
+                        done/write/stamp and the outcome class.
   Wom1FirmwareRecovery  8 dwords (EXP1075/G4-recovery).
   Wom1GpuFaultPostResume v1/v2 184, v3 264, v4 312 bytes (rc77/Q13/Q15): at the end of each reset
                         wait, RegionC fault_control, SGX 0x17620/0x17630
@@ -82,7 +89,9 @@ NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPP
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
-EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout'}
+# 0x85: the TDR-3H-R1 host halt (ADMISSION_TDR_HOST_HALT_EVENT_KIND), recorded
+# by the recovery routine like a firmware event; never a firmware event kind.
+EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt'}
 EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8))
 FAULT_REASONS = ('unmapped', 'af_fault', 'write_only', 'read_only', 'no_access')
 UNIT_LOW = ('DCMP', 'UL1C', 'CMP', 'GSL1', 'IAP', 'VCE', 'TE', 'RAS', 'VDM', 'PPP',
@@ -130,10 +139,24 @@ RESET_V5 = RESET_V4 + RESET_V5_CLASS.size + FW_RESTART.size
 HALT_OBSERVE = struct.Struct('<20I')
 RESET_V6 = RESET_V5 + HALT_OBSERVE.size
 HALT_OBSERVE_STATES = ('off', 'ran', 'skipped')
-HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker')
+HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover')
 # APPLE_AGX_ASC_RESULT (apple_agx_asc_transport.h)
 ASC_RESULTS = ('ok', 'invalid-argument', 'timeout', 'clock-regression', 'transport-failed')
 HALT_NOT_SENT = 0xffffffff
+# v7: ADMISSION_GPU_TDR_HALT_RECOVER (render_gpu_fault.h): Recover, SkipReason,
+# HostCount, Fence, ResumeWritten, RecoverMs, Outcome, QuiesceEnd, HaltedZeroMs,
+# ResumeClearMs, ReHaltMs, QuiesceEndMs, Samples, EventsAfter, LastEventKind,
+# HungQueue, HungDone, HungWrite, HungStamp, HungExpectedStamp, AfterResume[4],
+# AtQuiesceEnd[4], HungReadMask, Reserved.
+HALT_RECOVER = struct.Struct('<30I')
+RESET_V7 = RESET_V6 + HALT_RECOVER.size
+HALT_RECOVER_STATES = ('off', 'ran', 'skipped')
+HALT_RECOVER_SKIPS = ('none', 'halt-not-sent', 'send-failed', 'not-acknowledged')
+HALT_RECOVER_OUTCOMES = ('none', 'pending', 'reset-succeeded', 'resumed-job-silent',
+                         'still-halted', 'not-acknowledged', 'skipped', 'unobserved')
+HALT_RECOVER_QUEUES = ('ta', '3d', 'compute')
+RECOVER_NEVER = 0xffffffff
+RECOVER_EVENT_UNDECODED = 0xfffffffe
 FAILURE_CLASSES = ('none', 'F1', 'F2', 'F3')
 FW_RESTART_STAGES = ('none', 'owned', 'stop-warm', 'stop-proof', 'provider-destroy',
                      'queue-lifetime', 'graph-rebuild', 'provider-initialize',
@@ -346,15 +369,67 @@ def decode_halt_observe(data, offset):
     return result
 
 
+def decode_halt_recover(data, offset):
+    words = HALT_RECOVER.unpack_from(data, offset)
+    (state, skip, host_count, fence, resumed, recover_ms, outcome, quiesce_end,
+     halted_zero_ms, resume_clear_ms, rehalt_ms, quiesce_end_ms, samples,
+     events, last_kind, queue, done, write, stamp, expected_stamp) = words[:20]
+    read_mask = words[28]
+    if (state >= len(HALT_RECOVER_STATES) or skip >= len(HALT_RECOVER_SKIPS) or
+            outcome >= len(HALT_RECOVER_OUTCOMES)):
+        raise ValueError('invalid halt recovery state')
+    result = {'recover': HALT_RECOVER_STATES[state]}
+    if state == 0:
+        return result
+
+    def ms(value):
+        # None = never seen; never a guessed time.
+        return None if value == RECOVER_NEVER else value
+
+    result.update(
+        skip_reason=HALT_RECOVER_SKIPS[skip], host_count_n=host_count,
+        fence=f'{fence:#x}', resume_written=bool(resumed), recover_ms=recover_ms,
+        outcome=HALT_RECOVER_OUTCOMES[outcome])
+    if state == 2:
+        if skip == 0:
+            raise ValueError('skipped halt recovery without a reason')
+        return result
+    if last_kind == RECOVER_NEVER:
+        last = None
+    elif last_kind == RECOVER_EVENT_UNDECODED:
+        last = 'undecoded'
+    else:
+        last = POST_EVENT_KINDS.get(last_kind, last_kind)
+    result.update(
+        after_resume=decode_halt_status(words[20:24]),
+        halted_zero_ms=ms(halted_zero_ms), resume_clear_ms=ms(resume_clear_ms),
+        rehalt_ms=ms(rehalt_ms), samples=samples,
+        events_after_resume={'count': events, 'last': last},
+        quiesce_end=(decode_halt_status(words[24:28]) if quiesce_end else None),
+        quiesce_end_ms=ms(quiesce_end_ms))
+    if queue == RECOVER_NEVER:
+        result['hung_queue'] = None
+    else:
+        result['hung_queue'] = {
+            'queue': name_of(HALT_RECOVER_QUEUES, queue),
+            'done': done if read_mask & 2 else None,
+            'write': write if read_mask & 4 else None,
+            'stamp': f'{stamp:#x}' if read_mask & 1 else None,
+            'expected_stamp': f'{expected_stamp:#x}'}
+    return result
+
+
 def decode_reset(data):
-    if len(data) not in (RESET.size, RESET_V2, RESET_V3, RESET_V4, RESET_V5, RESET_V6):
+    if len(data) not in (RESET.size, RESET_V2, RESET_V3, RESET_V4, RESET_V5, RESET_V6,
+                         RESET_V7):
         raise ValueError('unsupported Wom1GpuReset length')
     (version, size, resets, succeeded, entry, status, faulted, packet_state,
      packet_fence, active, completed, submitted, phase, aborted, quiesce,
      wait_ms, backend, provider, poll_guard, worker, halted, recoveries,
      context) = RESET.unpack_from(data)
     if (version, size) not in ((1, RESET.size), (2, RESET_V2), (3, RESET_V3), (4, RESET_V4),
-                               (5, RESET_V5), (6, RESET_V6)) or size != len(data):
+                               (5, RESET_V5), (6, RESET_V6),
+                               (7, RESET_V7)) or size != len(data):
         raise ValueError('unsupported Wom1GpuReset version')
     result = {
         'version': version, 'resets': resets, 'succeeded': succeeded,
@@ -404,6 +479,8 @@ def decode_reset(data):
                 data, RESET_V4 + RESET_V5_CLASS.size)
         if version >= 6:
             result['tdr_halt_observe'] = decode_halt_observe(data, RESET_V5)
+        if version >= 7:
+            result['tdr_halt_recover'] = decode_halt_recover(data, RESET_V6)
     return result
 
 
