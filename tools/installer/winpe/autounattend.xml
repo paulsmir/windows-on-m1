@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  J313 installer USB: Windows Setup reads autounattend.xml from the root of removable
+  media.  The windowsPE pass runs j313\deploy.cmd from whichever drive letter WinPE gave
+  the stick; deploy.cmd ends with "wpeutil shutdown" so Setup never continues on its own.
+  WARNING: this stick formats the marked J313 volumes only, but do not boot it on another PC.
+  oobeSystem is intentionally absent: the user creates the local account in OOBE.
+-->
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-Setup"
+               processorArchitecture="arm64"
+               publicKeyToken="31bf3856ad364e35"
+               language="neutral"
+               versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand>
+          <Order>1</Order>
+          <Description>J313 deploy</Description>
+          <Path>cmd.exe /c "for %i in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %i:\j313\deploy.cfg if exist %i:\j313\deploy.cmd call %i:\j313\deploy.cmd %i:"</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+</unattend>

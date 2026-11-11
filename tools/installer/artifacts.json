@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "platform": {
+    "hw_model": "MacBookAir10,1",
+    "target_type": "J313"
+  },
+  "notes": "Paths with root 'artifacts' are relative to --artifact-root (default: the main checkout that owns this worktree's .git). Paths with root 'repo' are relative to this repository. Every listed file is SHA-256 verified before any use; a missing or mismatching file blocks every step that needs its group.",
+  "groups": {
+    "boot_install_vehicle": {
+      "status": "available",
+      "purpose": "Standalone stage-2 image used to boot the WinPE installer and the first boots of the installed Windows (vNVMe bridge storage, stornvme). Only standalone profile with a recorded cold boot of installed Windows (documentation/RUN.md, LIMITATIONS.md).",
+      "provenance": "dist/j313/release built 2026-08-13: root 0a7abb65a0ed, m1n1_windows dda293c5d9bf, Mu 63942398cccb, clang 22.1.8",
+      "hardware_validation": "documentation/RUN.md 'Status: both the monitor and quiet physical-only standalone profiles have cold-booted the installed Windows'; no EXPERIMENTS.md ID recorded for that cold boot",
+      "manifest_verifier": "tools/artifact_manifest.py verify <dir>/MANIFEST.json --profile release",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/boot.bin",
+          "sha256": "94852ee9e1a8265c2864d1c2220cdc80ac8bc5b2408bfb14ad16cde7686fba96"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/MANIFEST.json",
+          "sha256": "db6b304b0f3bac1a7e30f97fe1946c50c7d11cfda3a32df50c041f6692ed40cd"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/BUILD-METADATA.json",
+          "sha256": "28d7bb9c3d5572074de4f2c511b31efa9b8178b5330c6aaa33391972b072326b"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/J313_EFI.fd",
+          "sha256": "a59503244e553566d0ad8ce4c00bb3d245e7ed63b3d82bb8580b5caa8f3e33fa"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1-stage0.bin",
+          "sha256": "9b36f7d789264e0dc2626cb82060ac0b7d5b010a545aebfe44e1af2a089abd6c"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1-stage1.bin",
+          "sha256": "6f7002f74400519c9692dd7a30a5826a143698a609ea02f727f61a51fdff0df3"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1.macho",
+          "sha256": "6ead581cf73ba6e9dabd541c642b24f3d721043f522dfe64845bcaf359b4f9db"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/SHA256SUMS",
+          "sha256": "b55b264857540cfc981570aeece63a85d278c6fca187fc2aa550065c52d4a156"
+        }
+      ]
+    },
+    "boot_working_profile": {
+      "status": "missing",
+      "purpose": "Standalone stage-2 image of the bench working profile: ANS-DIRECT native storage + AGX G2 full owner + CPPC + expanded guest RAM. Required for native AppleAns boot and for any GPU binding.",
+      "provenance": "Does not exist. The working profile is an assisted-only launch: m1n1 e6ac18bb (closedv5) chainloaded over USB, then run_uefi.py + proxyclient/m1n1/hv configure the guest from the host (EXP2347 full-owner2347.sh).",
+      "hardware_validation": "none for standalone",
+      "blocker": "m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/expanded-RAM/AGX power-broker/PCPU p-state configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py). See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.",
+      "files": []
+    },
+    "reference_assisted_working_profile": {
+      "status": "available",
+      "purpose": "Reference only, never installed: the exact assisted pair of the last bench boots, recorded so that a future standalone build can be compared to it.",
+      "provenance": "m1n1 06616be7 (exp/m1n1-ans-direct-slc) flags AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1; Mu MUANSCPPC002-bafd29b4",
+      "hardware_validation": "EXP2341/EXP2343/EXP2347 (assisted full-owner launches)",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/m1n1-ansdirect-closedv5/m1n1-g2-abi6-iomfb-owner-ansdirect-closedv5.macho",
+          "sha256": "e6ac18bb11463b702e6d071122fd8036148a0095837ce467f4d461fe9022db9a"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/m1n1-ansdirect-closedv5/m1n1-build-info.json",
+          "sha256": "1ac70383955a233342e34bf0e60c298482ed98e35ebb722f41ec0e48224d246e"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUANSCPPC002-bafd29b4/J313_EFI-muanscppc002.fd",
+          "sha256": "ce17dea8da9087b6e7a3b8916b168c09df851f1676e77cb161f18ab5c9b63284"
+        }
+      ]
+    },
+    "driver_appleans": {
+      "status": "available",
+      "purpose": "Native SSD StorPort miniport, ACPI\\APPL0003, boot-start (SCSI Miniport). Installed online at first boot by the repository's install-appleans.ps1 (records, devnode, dual-boot StartOverride guard).",
+      "provenance": "AppleAns 0.4.8.0 (ANSBUILD018-P, experiment dir ANSBUS1), signer CN=J313 AppleAns Storage Driver Test Signing, SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B",
+      "hardware_validation": "ANSQ-T7a/T7b (commit b9aa05837: AppleAns 0.4.8 installed, bus type NVMe confirmed); install path ANS013-R1",
+      "signer_sha1": "35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B",
+      "signer_from_catalog": "appleans.cat",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBUS1/pkg/AppleAns.inf",
+          "sha256": "d567904bfa1d2a6dfe9096af7885c8db7d5f87c976b13f8e8bee5b642fbc97d0"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBUS1/pkg/AppleAns.sys",
+          "sha256": "b7d16a0b812908d1b15a8ac0e91813265dbb0c7e21af8405fa0b04bca9748868"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBUS1/pkg/appleans.cat",
+          "sha256": "11c7e7a068cdb6f2aa1ec30361a2c3a460c14c95f4526275456c34034f6983e0"
+        },
+        {
+          "root": "repo",
+          "path": "drivers/storage/appleans/tools/install-appleans.ps1",
+          "sha256": "9f247161cb528fca2900bc465c6af1129b77c7bebace767c32e26d237bf65b2d"
+        },
+        {
+          "root": "repo",
+          "path": "drivers/storage/appleans/tools/ans-dual-boot.ps1",
+          "sha256": "ec9fdedaa3862852d6b2ce043f3bffb4eefa0d9c5dd6ea6bc2f77351df945500"
+        }
+      ]
+    },
+    "driver_appleagx": {
+      "status": "available",
+      "purpose": "WDDM GPU driver for ACPI\\APPL0002: KMD, ARM64/x64/x86 UMDs, x86 OpenGL ICD. Staged in the driver store at first boot; binds only when a boot.bin exposes APPL0002 (working profile).",
+      "provenance": "package 30.0.2341.0 built from fd410f54c0f7 (fold on by default), experiment dir EXP2341-fold-band2; signer WDKTestCert pauls, SHA-1 E9BE15BD2A184BFABA0C8035B3C620C58037A241",
+      "hardware_validation": "EXP2341 ACTUAL 2026-11-11T13:57:40Z (assisted full-owner; bench switch set Wom1JobDiagnostics/Wom1CrossProcessPairs/Wom1SubmitRequeue = 1, which this installer does NOT set)",
+      "kmd_gate": "G3 qualification build: StartDevice consumes a one-shot Device Parameters\\G3Armed=1 each boot (render-admission/src/lifecycle.c AdmissionConsumeGpuvaArm)",
+      "known_gap": "INF names %13%\\AppleAgxOpenGL64.dll (native ARM64 ICD) which the package does not carry",
+      "signer_sha1": "E9BE15BD2A184BFABA0C8035B3C620C58037A241",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.inf",
+          "sha256": "e1144a10469c84b8f17dfc802fb53a1ffe32d3fab30d608dba09e1cc25ad2934"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.sys",
+          "sha256": "102c2263d57c2552ec7ddc16aea33d076214d44e54607ff0ab85ae59d2eaa9ae"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd.dll",
+          "sha256": "068c39050a672a187051c77084f66b9ecd3664f386045daee73d3278e1ecd25b"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd32.dll",
+          "sha256": "1183e57fc97b608dc956bb5ad7b24c7ec16b66b5ed514936b09632802505c6e7"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdArm64.dll",
+          "sha256": "0d20884a745c5f8b99db91e0ffaeff97f6ef7d9ab7eca1519bea67e2a7f91698"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdX64.dll",
+          "sha256": "5825a62ce4cf3fbe73369f8dabd28444289ca4562a3b8ed6ea62ee1a6263921e"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/AppleAgxOpenGL32.dll",
+          "sha256": "d3b1c3fc678cd0db760389d25d7702f768ed67645f4b3dd7d1abc47aeb31b102"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/package/appleagxrenderadmission.cat",
+          "sha256": "b519c1686201dfd13d49eef528e72035418e35687110119fef3c4e6745f05540"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2341-fold-band2/pinned.cer",
+          "sha256": "97145866a1530003077eacd8457f1a7a644d662423278fd94e450f903c85cbda"
+        }
+      ]
+    },
+    "driver_appleinput": {
+      "status": "available",
+      "purpose": "Built-in keyboard and Precision Touchpad (ACPI\\APPL0001). Same package the guarded reinstall payload pinned (branch feature/guarded-unattended-reinstall, scripts/reinstall/payload.sha256).",
+      "provenance": "WDK CI run 33113494073 (irq-gate), signer cert AppleInputTest.cer",
+      "hardware_validation": "pinned by the guarded reinstall payload; installed on the bench guest (identity not re-read in this session)",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.inf",
+          "sha256": "6d57e67faa703e0698027c587d7761bb0b3287fbc96575daeb6573159fec0a23"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.sys",
+          "sha256": "15fbb42e0b7a686282c7874495fb1ac0214096a81a20e879b1a2690c9c19c1ef"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/appleinput.cat",
+          "sha256": "325875ac2aacabfbb2ab008dcb31149bb7e9c7361143e7d16e31bac61cd8bd07"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInputTest.cer",
+          "sha256": "fea6b5b61a715ec47317abcfb77988d56023a218e7a373b8347237449d1269ed"
+        }
+      ]
+    }
+  }
+}

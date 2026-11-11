@@ -1,0 +1,213 @@
+# J313 Windows installer -- dry-run transcript
+# Real commands ran on the development Mac (Mac16,7 / J616s, NOT a J313): read-only, nothing written.
+# [SIMULATED J313 host] runs use the offline test fixture (tests/test_installer_macos.py) for
+# sysctl/ioreg/diskutil answers; every destructive action is printed as [dry-run] and none is performed.
+# $BUNDLE = a bundle produced earlier with 'bundle --execute' into a scratch directory.
+
+$ python3 tools/installer/j313_installer.py plan
+J313 Windows installer -- plan (dry run)
+manifest: tools/installer/artifacts.json  artifact root: /Volumes/pwdev/public_windows
+
+Artifacts:
+- boot_install_vehicle: AVAILABLE -- Standalone stage-2 image used to boot the WinPE installer and the first boots of the installed Windows (vNVMe bridge storage, stornvme). Only standalone profile with a recorded cold boot of installed Windows (documentation/RUN.md, LIMITATIONS.md).
+    provenance: dist/j313/release built 2026-08-13: root 0a7abb65a0ed, m1n1_windows dda293c5d9bf, Mu 63942398cccb, clang 22.1.8
+    hardware:   documentation/RUN.md 'Status: both the monitor and quiet physical-only standalone profiles have cold-booted the installed Windows'; no EXPERIMENTS.md ID recorded for that cold boot
+    OK       94852ee9e1a8265c  /Volumes/pwdev/public_windows/dist/j313/release/boot.bin
+    OK       db6b304b0f3bac1a  /Volumes/pwdev/public_windows/dist/j313/release/MANIFEST.json
+    OK       28d7bb9c3d557207  /Volumes/pwdev/public_windows/dist/j313/release/BUILD-METADATA.json
+    OK       a59503244e553566  /Volumes/pwdev/public_windows/dist/j313/release/J313_EFI.fd
+    OK       9b36f7d789264e0d  /Volumes/pwdev/public_windows/dist/j313/release/m1n1-stage0.bin
+    OK       6f7002f74400519c  /Volumes/pwdev/public_windows/dist/j313/release/m1n1-stage1.bin
+    OK       6ead581cf73ba6e9  /Volumes/pwdev/public_windows/dist/j313/release/m1n1.macho
+    OK       b55b264857540cfc  /Volumes/pwdev/public_windows/dist/j313/release/SHA256SUMS
+- boot_working_profile: MISSING -- Standalone stage-2 image of the bench working profile: ANS-DIRECT native storage + AGX G2 full owner + CPPC + expanded guest RAM. Required for native AppleAns boot and for any GPU binding.
+    provenance: Does not exist. The working profile is an assisted-only launch: m1n1 e6ac18bb (closedv5) chainloaded over USB, then run_uefi.py + proxyclient/m1n1/hv configure the guest from the host (EXP2347 full-owner2347.sh).
+    hardware:   none for standalone
+    BLOCKER:    m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/expanded-RAM/AGX power-broker/PCPU p-state configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py). See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.
+- reference_assisted_working_profile: AVAILABLE -- Reference only, never installed: the exact assisted pair of the last bench boots, recorded so that a future standalone build can be compared to it.
+    provenance: m1n1 06616be7 (exp/m1n1-ans-direct-slc) flags AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1; Mu MUANSCPPC002-bafd29b4
+    hardware:   EXP2341/EXP2343/EXP2347 (assisted full-owner launches)
+    OK       e6ac18bb11463b70  /Volumes/pwdev/public_windows/.local/experiments/m1n1-ansdirect-closedv5/m1n1-g2-abi6-iomfb-owner-ansdirect-closedv5.macho
+    OK       1ac70383955a2333  /Volumes/pwdev/public_windows/.local/experiments/m1n1-ansdirect-closedv5/m1n1-build-info.json
+    OK       ce17dea8da9087b6  /Volumes/pwdev/public_windows/.local/experiments/MUANSCPPC002-bafd29b4/J313_EFI-muanscppc002.fd
+- driver_appleans: AVAILABLE -- Native SSD StorPort miniport, ACPI\APPL0003, boot-start (SCSI Miniport). Installed online at first boot by the repository's install-appleans.ps1 (records, devnode, dual-boot StartOverride guard).
+    provenance: AppleAns 0.4.8.0 (ANSBUILD018-P, experiment dir ANSBUS1), signer CN=J313 AppleAns Storage Driver Test Signing, SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B
+    hardware:   ANSQ-T7a/T7b (commit b9aa05837: AppleAns 0.4.8 installed, bus type NVMe confirmed); install path ANS013-R1
+    OK       d567904bfa1d2a6d  /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/AppleAns.inf
+    OK       b7d16a0b812908d1  /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/AppleAns.sys
+    OK       11c7e7a068cdb6f2  /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/appleans.cat
+    OK       9f247161cb528fca  /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/drivers/storage/appleans/tools/install-appleans.ps1
+    OK       ec9fdedaa3862852  /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/drivers/storage/appleans/tools/ans-dual-boot.ps1
+- driver_appleagx: AVAILABLE -- WDDM GPU driver for ACPI\APPL0002: KMD, ARM64/x64/x86 UMDs, x86 OpenGL ICD. Staged in the driver store at first boot; binds only when a boot.bin exposes APPL0002 (working profile).
+    provenance: package 30.0.2341.0 built from fd410f54c0f7 (fold on by default), experiment dir EXP2341-fold-band2; signer WDKTestCert pauls, SHA-1 E9BE15BD2A184BFABA0C8035B3C620C58037A241
+    hardware:   EXP2341 ACTUAL 2026-11-11T13:57:40Z (assisted full-owner; bench switch set Wom1JobDiagnostics/Wom1CrossProcessPairs/Wom1SubmitRequeue = 1, which this installer does NOT set)
+    OK       e1144a10469c84b8  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.inf
+    OK       102c2263d57c2552  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.sys
+    OK       068c39050a672a18  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd.dll
+    OK       1183e57fc97b608d  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd32.dll
+    OK       0d20884a745c5f8b  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdArm64.dll
+    OK       5825a62ce4cf3fbe  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdX64.dll
+    OK       d3b1c3fc678cd0db  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxOpenGL32.dll
+    OK       b519c1686201dfd1  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/appleagxrenderadmission.cat
+    OK       97145866a1530003  /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/pinned.cer
+- driver_appleinput: AVAILABLE -- Built-in keyboard and Precision Touchpad (ACPI\APPL0001). Same package the guarded reinstall payload pinned (branch feature/guarded-unattended-reinstall, scripts/reinstall/payload.sha256).
+    provenance: WDK CI run 33113494073 (irq-gate), signer cert AppleInputTest.cer
+    hardware:   pinned by the guarded reinstall payload; installed on the bench guest (identity not re-read in this session)
+    OK       6d57e67faa703e06  /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.inf
+    OK       15fbb42e0b7a6862  /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.sys
+    OK       325875ac2aacabfb  /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/appleinput.cat
+    OK       fea6b5b61a715ec4  /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInputTest.cer
+
+Phases:
+  A. [dev Mac] bundle: verify every artifact and copy the payload into a new directory
+  B. [J313 macOS, user] manual: official Asahi installer: resize macOS APFS, 'UEFI environment only', leave the Windows extent unpartitioned (documentation/INSTALL.md section 1)
+  C. [J313 1TR, user] manual: Finish Installation in paired 1TR: boot policy + m1n1 stage 1 (Apple security, cannot be scripted)
+  D. [J313 macOS] preflight: J313 identity, Asahi stub + ESP, free extent after the ESP
+  E. [J313 macOS] stage-esp --profile install-vehicle: back up and replace <ESP>/m1n1/boot.bin
+  F. [J313 macOS] partition: create WINESP (FAT32 512 MiB) + WINDOWS (ExFAT placeholder) in the free extent
+  G. [any Mac] media: erase USB, copy ISO + payload + autounattend.xml + deploy.cfg
+  H. [J313 WinPE, unattended] deploy.cmd: format WINDOWS->NTFS, WINESP->FAT32 by marker; DISM apply; bcdboot; BOOTAA64 fallback; testsigning; SetupComplete; shutdown
+  I. [J313 Windows first boot] SetupComplete: certs; AppleInput; AppleAns (install-appleans.ps1); AppleAgx staged
+  J. [J313 (blocked)] stage-esp --profile working + arm-gpu-once.ps1: BLOCKED: no standalone working-profile boot.bin exists (native ANS + GPU)
+
+artifact verification: PASS
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py bundle --out $BUNDLE-new
+Phase A: bundle (writes only into a new directory; no disk, partition or boot change)
+  verified 26 artifact files
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/boot.bin -> $BUNDLE-new/boot/install-vehicle/boot.bin (sha256 94852ee9e1a8265c...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/MANIFEST.json -> $BUNDLE-new/boot/install-vehicle/MANIFEST.json (sha256 db6b304b0f3bac1a...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/BUILD-METADATA.json -> $BUNDLE-new/boot/install-vehicle/BUILD-METADATA.json (sha256 28d7bb9c3d557207...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/J313_EFI.fd -> $BUNDLE-new/boot/install-vehicle/J313_EFI.fd (sha256 a59503244e553566...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/m1n1-stage0.bin -> $BUNDLE-new/boot/install-vehicle/m1n1-stage0.bin (sha256 9b36f7d789264e0d...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/m1n1-stage1.bin -> $BUNDLE-new/boot/install-vehicle/m1n1-stage1.bin (sha256 6f7002f74400519c...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/m1n1.macho -> $BUNDLE-new/boot/install-vehicle/m1n1.macho (sha256 6ead581cf73ba6e9...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/dist/j313/release/SHA256SUMS -> $BUNDLE-new/boot/install-vehicle/SHA256SUMS (sha256 b55b264857540cfc...)    # boot_install_vehicle
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/AppleAns.inf -> $BUNDLE-new/drivers/AppleAns/AppleAns.inf (sha256 d567904bfa1d2a6d...)    # driver_appleans
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/AppleAns.sys -> $BUNDLE-new/drivers/AppleAns/AppleAns.sys (sha256 b7d16a0b812908d1...)    # driver_appleans
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/ANSBUS1/pkg/appleans.cat -> $BUNDLE-new/drivers/AppleAns/appleans.cat (sha256 11c7e7a068cdb6f2...)    # driver_appleans
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/drivers/storage/appleans/tools/install-appleans.ps1 -> $BUNDLE-new/drivers/AppleAns/install-appleans.ps1 (sha256 9f247161cb528fca...)    # driver_appleans
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/drivers/storage/appleans/tools/ans-dual-boot.ps1 -> $BUNDLE-new/drivers/AppleAns/ans-dual-boot.ps1 (sha256 ec9fdedaa3862852...)    # driver_appleans
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.inf -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmission.inf (sha256 e1144a10469c84b8...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmission.sys -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmission.sys (sha256 102c2263d57c2552...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd.dll -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmissionUmd.dll (sha256 068c39050a672a18...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmd32.dll -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmissionUmd32.dll (sha256 1183e57fc97b608d...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdArm64.dll -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmissionUmdArm64.dll (sha256 0d20884a745c5f8b...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxRenderAdmissionUmdX64.dll -> $BUNDLE-new/drivers/AppleAgx/AppleAgxRenderAdmissionUmdX64.dll (sha256 5825a62ce4cf3fbe...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/AppleAgxOpenGL32.dll -> $BUNDLE-new/drivers/AppleAgx/AppleAgxOpenGL32.dll (sha256 d3b1c3fc678cd0db...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/package/appleagxrenderadmission.cat -> $BUNDLE-new/drivers/AppleAgx/appleagxrenderadmission.cat (sha256 b519c1686201dfd1...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/experiments/EXP2341-fold-band2/pinned.cer -> $BUNDLE-new/drivers/AppleAgx/pinned.cer (sha256 97145866a1530003...)    # driver_appleagx
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.inf -> $BUNDLE-new/drivers/AppleInput/AppleInput.inf (sha256 6d57e67faa703e06...)    # driver_appleinput
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInput.sys -> $BUNDLE-new/drivers/AppleInput/AppleInput.sys (sha256 15fbb42e0b7a6862...)    # driver_appleinput
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/appleinput.cat -> $BUNDLE-new/drivers/AppleInput/appleinput.cat (sha256 325875ac2aacabfb...)    # driver_appleinput
+  [dry-run] copy /Volumes/pwdev/public_windows/.local/apple-input/irq-gate-33113494073/ARM64/Debug/AppleInput/AppleInputTest.cer -> $BUNDLE-new/drivers/AppleInput/AppleInputTest.cer (sha256 fea6b5b61a715ec4...)    # driver_appleinput
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/tools/installer/winpe/deploy.cmd -> $BUNDLE-new/deploy.cmd (sha256 14e8768ea5a7b15e...)    # installer payload script
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/tools/installer/firstboot/SetupComplete.cmd -> $BUNDLE-new/firstboot/SetupComplete.cmd (sha256 a9d16a36ff10fc96...)    # installer payload script
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/tools/installer/firstboot/firstboot.ps1 -> $BUNDLE-new/firstboot/firstboot.ps1 (sha256 95fa02489b85c618...)    # installer payload script
+  [dry-run] copy /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/tools/installer/firstboot/arm-gpu-once.ps1 -> $BUNDLE-new/firstboot/arm-gpu-once.ps1 (sha256 f59e4f1d666155cb...)    # installer payload script
+  AppleAns signer extracted from appleans.cat: SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B (matches pin)
+  [dry-run] write $BUNDLE-new/drivers/AppleAns/AppleAnsSigner.cer (1084 bytes)    # public signer certificate for install-appleans.ps1
+  [dry-run] write $BUNDLE-new/payload-manifest.json (3554 bytes)    # hash list consumed by firstboot.ps1
+  [dry-run] write $BUNDLE-new/SHA256SUMS (3155 bytes)    # shasum -a 256 -c compatible list
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py preflight
+Phase D: preflight (read-only)
+REFUSED: this Mac is Mac16,7 / J616s; this step runs only on a MacBookAir10,1 / J313 (MacBook Air M1, 2020)
+(exit 2)
+
+$ python3 tools/installer/j313_installer.py stage-esp --esp disk0s5
+Phase E/J: stage-esp --profile install-vehicle
+REFUSED: this Mac is Mac16,7 / J616s; this step runs only on a MacBookAir10,1 / J313 (MacBook Air M1, 2020)
+(exit 2)
+
+$ python3 tools/installer/j313_installer.py stage-esp --esp disk0s5 --profile working
+Phase E/J: stage-esp --profile working
+REFUSED: the working-profile boot.bin does not exist: m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/expanded-RAM/AGX power-broker/PCPU p-state configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py). See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.
+(exit 2)
+
+$ python3 tools/installer/j313_installer.py preflight    [SIMULATED J313 host: test fixture layout]
+Phase D: preflight (read-only)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
+  disk0s2    Apple_APFS               100.00 GiB @     0.50 GiB  
+  disk0s4    Apple_APFS                 2.50 GiB @   100.50 GiB  
+  disk0s5    EFI                        0.49 GiB @   103.00 GiB  EFI - WINDO
+  disk0s3    Apple_APFS_Recovery        5.40 GiB @   223.49 GiB  
+  Asahi stub disk0s4, Asahi ESP disk0s5 ('EFI - WINDO')
+  free extent after the ESP: 120.00 GiB
+  preflight PASS
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py stage-esp --esp disk0s5 --bundle $BUNDLE    [SIMULATED J313 host: test fixture layout]
+Phase E/J: stage-esp --profile install-vehicle
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  artifact_manifest.py: validated j313 release artifacts
+  (dry run: nothing written; to perform this step add: --execute --confirm WRITE-ESP-disk0s5)
+[dry-run] sudo /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/scripts/install-esp.sh inspect --disk disk0s5
+[dry-run] sudo /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/scripts/install-esp.sh install --disk disk0s5 --image $BUNDLE/boot/install-vehicle/boot.bin
+  rollback: sudo scripts/install-esp.sh restore --disk disk0s5
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py partition --install-id 3F2A9C41B07E    [SIMULATED J313 host: test fixture layout]
+Phase D: preflight (read-only)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
+  disk0s2    Apple_APFS               100.00 GiB @     0.50 GiB  
+  disk0s4    Apple_APFS                 2.50 GiB @   100.50 GiB  
+  disk0s5    EFI                        0.49 GiB @   103.00 GiB  EFI - WINDO
+  disk0s3    Apple_APFS_Recovery        5.40 GiB @   223.49 GiB  
+  Asahi stub disk0s4, Asahi ESP disk0s5 ('EFI - WINDO')
+  free extent after the ESP: 120.00 GiB
+  preflight PASS
+Phase F: partition (only inside the free extent after the Asahi ESP)
+  (dry run: nothing written; to perform this step add: --execute --confirm PARTITION-disk0)
+[dry-run] diskutil addPartition disk0s5 MS-DOS FAT32 WINESP 512M
+[dry-run] diskutil addPartition <identifier of the new WINESP partition, re-read from diskutil> ExFAT WINDOWS 122368M
+[dry-run] write /Volumes/WINESP/J313-TARGET.txt
+[dry-run] write /Volumes/WINDOWS/J313-TARGET.txt
+[dry-run] write /Users/pavel/Library/Application Support/j313-windows-installer/receipt.json
+  INSTALL_ID=3F2A9C41B07E (pass to: media --install-id 3F2A9C41B07E)
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py --execute partition    [SIMULATED J313 host: test fixture layout]
+Phase D: preflight (read-only)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
+  disk0s2    Apple_APFS               100.00 GiB @     0.50 GiB  
+  disk0s4    Apple_APFS                 2.50 GiB @   100.50 GiB  
+  disk0s5    EFI                        0.49 GiB @   103.00 GiB  EFI - WINDO
+  disk0s3    Apple_APFS_Recovery        5.40 GiB @   223.49 GiB  
+  Asahi stub disk0s4, Asahi ESP disk0s5 ('EFI - WINDO')
+  free extent after the ESP: 120.00 GiB
+  preflight PASS
+Phase F: partition (only inside the free extent after the Asahi ESP)
+REFUSED: refusing to write: this step needs --confirm PARTITION-disk0
+(exit 2)
+
+$ python3 tools/installer/j313_installer.py media --usb disk4 --iso /path/to/Win11_ARM64.iso --bundle $BUNDLE --install-id 3F2A9C41B07E --edition-index 6    [SIMULATED J313 host: test fixture layout]
+Phase G: media (erases one external USB disk; the internal disk is never touched)
+  bundle verified (31 files)
+  target USB disk4: USB stick 64.0 GiB, external/removable
+  (dry run: nothing written; to perform this step add: --execute --confirm ERASE-USB-disk4)
+[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4
+[dry-run] hdiutil attach -readonly -nobrowse -mountpoint /Volumes/J313ISO /path/to/Win11_ARM64.iso
+[dry-run] ditto /Volumes/J313ISO/ /Volumes/J313WININST/
+[dry-run] ditto $BUNDLE /Volumes/J313WININST/j313/
+[dry-run] write /Volumes/J313WININST/j313/deploy.cfg
+[dry-run] copy /Volumes/J313WININST/autounattend.xml
+[dry-run] shasum -a 256 -c SHA256SUMS
+[dry-run] hdiutil detach /Volumes/J313ISO
+[dry-run] diskutil eject disk4
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py uninstall
+Rollback / uninstall plan (printed only; this command never executes anything)
+  1. Boot macOS (hold power -> Startup Options -> Macintosh HD).
+  2. Restore the original Asahi stage 2: sudo scripts/install-esp.sh restore --disk <Asahi ESP>
+  3. Remove Windows: diskutil eraseVolume free none <WINDOWS id>; diskutil eraseVolume free none <WINESP id>
+     (identifiers from 'diskutil list'; labels WINDOWS/Windows and WINESP; receipt in /Users/pavel/Library/Application Support/j313-windows-installer/receipt.json)
+  4. Remove the Asahi stub and ESP and give the space back to macOS: follow the Asahi uninstall documentation (diskutil apfs deleteContainer <stub>; diskutil eraseVolume free none <ESP>; diskutil apfs resizeContainer <macOS container> 0).
+  5. The boot policy entry disappears with the stub volume; macOS and its Recovery are never modified by this installer.
+(exit 0)

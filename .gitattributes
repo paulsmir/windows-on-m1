@@ -7,3 +7,7 @@ investigation/evidence/R148-submit/** -text -whitespace
 
 # R151 preserves exact debugger/compiler evidence bytes and their SHA-256.
 investigation/evidence/R151/** -text -whitespace
+
+# J313 installer payload: exact bytes are hashed into the bundle (CRLF for cmd.exe).
+tools/installer/winpe/*.cmd -text
+tools/installer/firstboot/*.cmd -text

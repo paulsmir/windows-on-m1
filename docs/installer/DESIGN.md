@@ -1,0 +1,226 @@
+# J313 Windows installer run from macOS: design
+
+Status: implemented offline (`tools/installer/`), **never run on hardware**. Every
+destructive step is a dry run unless `--execute --confirm <TOKEN>` is given. Nothing in
+this document has a hardware verdict. The dry-run transcript is in
+[`dry-run-example.txt`](dry-run-example.txt).
+
+## 1. Sources inspected
+
+Repository (this branch, based on `main` 6c6567321):
+
+- `documentation/INSTALL.md`: the validated manual procedure. The official Asahi installer
+  creates a "UEFI environment only" boot entry. 1TR "Finish Installation" sets the boot
+  policy. `scripts/install-esp.sh` replaces stage 2 (`<ESP>/m1n1/boot.bin`). Windows media
+  goes on an exFAT USB stick. WinPE `diskpart` creates the partitions; DISM, bcdboot and
+  the `EFI\BOOT\BOOTAA64.EFI` fallback do the rest. OOBE uses `ms-cxh:localonly`.
+- `documentation/RUN.md`, `LIMITATIONS.md`, `DEVELOPMENT_HISTORY.md`,
+  `PLATFORM_STABILITY.md`, `STABLE_8CORE_INPUT.md`: standalone and assisted launch
+  contracts and their validation status.
+- `scripts/install-esp.sh`, `scripts/build-standalone.sh`, `standalone_image.py`,
+  `bootstrap_image.py`, `tools/pack_boot.py`, `tools/artifact_manifest.py`,
+  `launch_profile.py`: the standalone image format. Manifest flags carry only the
+  display and debug fields.
+- `run_uefi.py` and `m1n1_windows/proxyclient/m1n1/hv/__init__.py`, as used by the bench
+  (`.local/m1n1-wt-ans-direct-slc`, m1n1 06616be7). The working profile's guest
+  configuration lives here, in host Python: `--storage-mode ANS_NATIVE --ans-direct`,
+  `--guest-ram-profile expanded`, `--low-mem`, plus the environment variables
+  `WOM1_CPPC`, `WOM1_ANS_CONTRACT`, `WOM1_DRAMCFG_FOLLOW_PSTATE`,
+  `WOM1_AGX_G2_POWER_BROKER`, `WOM1_PCPU_PSTATE=12` and `WOM1_ALLOW_LEGACY_LAUNCH_CONTRACT`.
+- m1n1 standalone path: `src/hv_launch_j313.c` (golden fixed contract) and
+  `src/hv_autonomous_runtime.c` (stages including `HV_AUTONOMOUS_STAGE_PCI_NVME` = the
+  vNVMe bridge). There is no ANS-DIRECT stage, no CPPC or expanded-RAM configuration, and
+  no AGX power-broker enable.
+- Unmerged branch `feature/guarded-unattended-reinstall` (20 commits, 2026-09-02/03):
+  `scripts/reinstall-windows.cmd` (formats volumes chosen by label, never selects a
+  disk), `scripts/reinstall/unattend-arm64.xml` and `configure-first-boot.ps1`
+  (AppleInput + OpenSSH at first boot), and `payload.sha256`. This design reuses its
+  rules: label-based formatting, no partition creation in WinPE, pinned payload hashes.
+  It does not reuse the files.
+- `drivers/storage/appleans/tools/install-appleans.ps1` and `ans-dual-boot.ps1`: the
+  standard AppleAns install. It sets up the signer, a boot-start service, the
+  DriverDatabase records, the `Enum\ACPI\APPL0003\0` devnode and the
+  `AnsStartOverrideGuard` that keeps both bridge and native boots bootable.
+- The bench stage script `.local/experiments/EXP2341-fold-band2/stage2341.ps1`. It is
+  the GPU install contract: signer in Root and TrustedPublisher, `signtool verify`,
+  `pnputil /add-driver`, one-shot `Device Parameters\G3Armed=1`, and
+  `HKLM\SOFTWARE\Microsoft\Windows\Dwm\DisableDDisplay=1`.
+- `drivers/apple-agx/render-admission/src/lifecycle.c` (branch `gpu/memory-latency`):
+  `AdmissionConsumeGpuvaArm(context, L"G3Armed", TRUE)` consumes the arm at every
+  StartDevice.
+
+Microsoft documentation, read 2026-11-11:
+
+- [Add and remove drivers to an offline Windows image](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-and-remove-drivers-to-an-offline-windows-image)
+  and the [DISM driver servicing options](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/dism-driver-servicing-command-line-options-s14).
+  The docs name `/ForceUnsigned` only for X64. They say nothing about test-signed or
+  boot-critical drivers added offline: "When the image boots, Plug and Play (PnP) runs
+  and associates the driver packages".
+- [Add a custom script to Windows Setup](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-a-custom-script-to-windows-setup).
+  `%WINDIR%\Setup\Scripts\SetupComplete.cmd` runs as local system. It is "disabled when
+  using OEM product keys, except on Enterprise editions". It cannot reboot and resume.
+- [TESTSIGNING boot option](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option).
+  The command is `bcdedit -set TESTSIGNING ON`. Secure Boot policy can block it. The page
+  does not mention offline `/store` use.
+- [BCDBoot options](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/bcdboot-command-line-options-techref-di):
+  `bcdboot W:\Windows /s S: /f UEFI`. With `/s` no NVRAM entry is created.
+- [RunSynchronous (windowsPE)](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-setup-runsynchronous):
+  commands run in the system context, in order. The page does not say whether they run
+  before the Setup UI.
+- [DISM image management, /Apply-Image](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/dism-image-management-command-line-options-s14).
+
+Not inspected: the Asahi installer source (`alx.sh` / asahi-installer). It is not
+available locally, and fetching it is a download that needs the user's permission. This
+design does not reimplement it. The user runs the official installer (phases B and C).
+
+## 2. Launch contracts and what was last validated
+
+- **Assisted**: another Mac drives the J313 over USB. `chainload.py` loads an m1n1 macho
+  and `run_uefi.py` configures the guest from host Python. Every GPU and ANS-DIRECT result
+  is assisted. The newest is EXP2341 (2026-11-11T13:57Z, package fd410f54c, m1n1 closedv5
+  e6ac18bb, Mu MUANSCPPC002), and EXP2343/EXP2347 used the same pair.
+- **Standalone**: iBoot starts the Asahi stage 1, which starts `<ESP>/m1n1/boot.bin`.
+  That file is the two-stage m1n1 with Mu embedded. Then Mu starts the internal
+  `\EFI\BOOT\BOOTAA64.EFI`. The installer targets this contract. The last recorded
+  standalone cold boot of installed Windows is the release profile in `dist/j313/release`
+  (built 2026-08-13; root 0a7abb65, m1n1 dda293c5, Mu 63942398; "both the monitor and quiet
+  physical-only standalone profiles have cold-booted the installed Windows", RUN.md). That
+  run used vNVMe bridge storage and had no GPU. **No experiment ID in
+  `investigation/EXPERIMENTS.md` records that cold boot.** No standalone run of the
+  working profile (native ANS + GPU) exists.
+
+## 3. Missing artifact: working-profile boot.bin
+
+No standalone `boot.bin` exists for the working profile. It cannot be produced by a build
+recipe alone. The m1n1 autonomous runtime first needs the host-side configuration that
+`run_uefi.py` and `proxyclient/m1n1/hv/__init__.py` apply today:
+
+| Host knob (assisted) | Standalone equivalent needed in m1n1 autonomous runtime |
+|---|---|
+| `--storage-mode ANS_NATIVE --ans-direct`, `WOM1_ANS_CONTRACT` | ANS-DIRECT stage instead of `HV_AUTONOMOUS_STAGE_PCI_NVME` |
+| `WOM1_AGX_G2_POWER_BROKER=1` + make flags `AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT` | AGX G2 full-owner broker enabled at autonomous boot |
+| `WOM1_CPPC=1`, `WOM1_PCPU_PSTATE=12`, `WOM1_DRAMCFG_FOLLOW_PSTATE=1` | the same CPPC / p-state / DRAM config |
+| `--guest-ram-profile expanded`, `--low-mem` | the expanded guest layout in the generated layout |
+| Mu `MUANSCPPC002` (APPL0002 + APPL0003 + CPPC) | `build-standalone.sh` packing that FD with a matching layout version |
+
+Owner: m1n1 (the autonomous runtime) and `build-standalone.sh`, not the installer. The
+smallest falsifiable checkpoint is one standalone cold boot of a packed
+`closedv5 + MUANSCPPC002` image with the bench's assisted rollback in place. Success means
+the installed Windows reaches the desktop on native AppleAns, with APPL0002 at Code 0
+after `arm-gpu-once.ps1`. The installer encodes this gap as
+`boot_working_profile.status = "missing"`. `stage-esp --profile working` refuses and
+prints the blocker.
+
+## 4. What the installer does
+
+Inputs:
+
+1. A Windows 11 ARM64 ISO, supplied by the user. Its edition comes from `--edition`
+   (resolved from the WIM XML, read-only) or from `--edition-index`.
+2. Driver packages pinned in `tools/installer/artifacts.json`, each with its SHA-256:
+   - AppleAgx 30.0.2341.0 from fd410f54c (EXP2341), signer E9BE15BD…
+   - AppleAns 0.4.8.0 (ANSBUS1), signer 35F48BAE…
+   - AppleInput (CI 33113494073), the same bytes as the guarded-reinstall payload.
+3. Boot artifacts: the standalone release image `dist/j313/release/*` as the install
+   vehicle. The assisted working pair (m1n1 closedv5 e6ac18bb, Mu ce17dea8) is recorded
+   only as a reference.
+
+Phases (`python3 tools/installer/j313_installer.py <phase>`):
+
+| | Where | Command | Writes | Automated |
+|---|---|---|---|---|
+| A | dev Mac | `bundle --out DIR` | a new directory only | yes |
+| B | J313 macOS | official Asahi installer, "UEFI environment only", Windows extent left free | APFS resize, stub, ESP | **user** |
+| C | J313 1TR | "Finish Installation": boot policy + stage 1 | boot policy | **user** (Apple security; cannot be scripted) |
+| D | J313 macOS | `preflight` | nothing | yes |
+| E | J313 macOS | `stage-esp --esp diskXsY --bundle DIR` | `<ESP>/m1n1/boot.bin` (backup to `/var/backups/m1n1-windows`) | yes, token `WRITE-ESP-diskXsY` |
+| F | J313 macOS | `partition` | 2 new partitions in the free extent + marker files | yes, token `PARTITION-disk0` |
+| G | any Mac | `media --usb diskN --iso … --bundle … --install-id …` | erases one external USB | yes, token `ERASE-USB-diskN` |
+| H | J313 WinPE | `autounattend.xml` → `j313\deploy.cmd` | formats the 2 marked volumes, applies the image, writes boot files | unattended, after the user boots the stick |
+| I | J313 Windows | `SetupComplete.cmd` → `firstboot.ps1` | installs drivers | unattended; the user creates the account in OOBE |
+| J | J313 | `stage-esp --profile working`, `arm-gpu-once.ps1` | — | **blocked** (section 3) |
+
+Disk layout and protection of macOS data:
+
+- The APFS resize happens only inside the official Asahi installer. The installer never
+  resizes, deletes or reformats an existing partition on macOS.
+- `preflight` checks four things. The host is `MacBookAir10,1` with `target-type` J313.
+  There is exactly one ESP named `EFI - …`, preceded by an APFS stub container that is not
+  the largest container. No WINDOWS or WINESP volume exists yet. The free extent directly
+  after that ESP is at least 512 MiB plus 64 GiB.
+- `partition` runs only `diskutil addPartition` anchored at the Asahi ESP: a FAT32
+  "WINESP" of 512 MiB, then an ExFAT "WINDOWS" placeholder. It writes
+  `J313-TARGET.txt` with a random `INSTALL_ID` into both new volumes.
+- WinPE `deploy.cmd` never runs `diskpart` and never selects a disk. It formats a volume
+  only if all of these hold: the volume carries `J313-TARGET.txt` with the same
+  `INSTALL_ID` as `deploy.cfg` on the stick; its label is WINDOWS or WINESP; its file
+  system is exFAT or FAT32 respectively; and exactly one volume of each kind matches.
+  Any deviation leads to a log entry on the stick and a shutdown.
+- `media` refuses disks that are internal, not removable, or larger than 512 GiB. Before
+  writing, it re-verifies the bundle against its `SHA256SUMS`.
+
+Driver injection and first boot:
+
+- The installer uses no offline DISM driver injection. Microsoft does not document the
+  ARM64, test-signed or boot-critical cases. Instead, `firstboot.ps1` runs from
+  `SetupComplete.cmd` as SYSTEM and uses the online install paths the bench has proven
+  (pnputil, and `install-appleans.ps1` from ANS013-R1).
+- Storage on first boot: the install vehicle boots through the vNVMe bridge, so Windows
+  uses the in-box stornvme. AppleAns is installed boot-start, with records, the devnode and
+  the StartOverride guard (`ans-dual-boot.ps1`). That keeps both bridge and native boots
+  working, which is what makes the later switch to native ANS possible.
+- GPU: the AppleAgx package is staged only. The signer is trusted and `pnputil /add-driver`
+  runs. APPL0002 exists only with a working-profile image. `arm-gpu-once.ps1` sets
+  `G3Armed=1` and `DisableDDisplay=1` for the next boot, as stage2341.ps1 does. No `Wom1*`
+  switch is set. A test asserts that.
+- Test signing: `deploy.cmd` runs `bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default}
+  testsigning on`. All three driver signers are test certificates.
+- OOBE: there is no `oobeSystem` pass and no stored password. The user creates the local
+  account (INSTALL.md section 12, `ms-cxh:localonly` if needed).
+
+Uninstall and rollback (`uninstall` only prints these steps):
+
+1. Stage 2: `sudo scripts/install-esp.sh restore --disk <ESP>`.
+2. Windows: `diskutil eraseVolume free none` on the WINDOWS and WINESP partitions. The
+   identifiers are in the receipt at
+   `~/Library/Application Support/j313-windows-installer/receipt.json`.
+3. Asahi stub and ESP, and returning the space to macOS: the Asahi uninstall procedure.
+   The installer never touches macOS or its Recovery.
+
+## 5. Not automated, and why
+
+- The APFS resize and the Asahi stub / boot object: the official Asahi installer owns
+  these, and they need a download.
+- The 1TR boot-policy change: Apple requires the machine owner's credentials in 1TR.
+- Booting the USB stick, removing it afterwards, and powering on the J313.
+- The OOBE account.
+- The ISO itself. The user supplies it; nothing is downloaded.
+- GPU and native ANS boot (phase J): blocked by the missing working-profile image.
+
+## 6. Unverified points: hardware checkpoints, in order
+
+| # | Checkpoint | Owner | Recovery |
+|---|---|---|---|
+| H1 | `preflight` parses a real post-Asahi J313 layout (the parser was tested on fixtures only) | installer | none needed (read-only) |
+| H2 | `diskutil addPartition` anchored at the Asahi ESP places both partitions in the free extent | installer | delete the two new partitions from macOS |
+| H3 | The Aug-13 release image still boots current WinPE and Windows 11 ARM64 media (no APPL0001 keyboard expected: use a USB keyboard) | m1n1/Mu | `install-esp.sh restore` |
+| H4 | The `windowsPE` RunSynchronous starts `deploy.cmd` before any Setup UI, and `vol`/`find`/`fsutil` exist in Setup's WinPE | installer | logs on the stick; WinPE stops at shutdown |
+| H5 | `bcdedit /store … testsigning on` is honoured; Mu has Secure Boot off | Windows/Mu | Startup Options → macOS |
+| H6 | `SetupComplete.cmd` runs (retail ISO, not an OEM key) and `firstboot-receipt.json` reports FIRSTBOOT_OK | installer | re-run `firstboot.ps1` elevated |
+| H7 | The working-profile standalone image (section 3) | m1n1 | bench assisted recovery |
+
+## 7. Decisions open for the user
+
+1. Ship the bench "normal switch set" (`Wom1JobDiagnostics`, `Wom1CrossProcessPairs`,
+   `Wom1SubmitRequeue` = 1, under which EXP2341 was measured), or nothing (the current
+   default)?
+2. GPU arm policy for daily use. The KMD needs `G3Armed=1` before every boot. The options
+   are a manual `arm-gpu-once.ps1`, a re-arm after each healthy boot, or a release KMD
+   build without the one-shot gate.
+3. Who builds the working-profile image (section 3), and whether to refresh the install
+   vehicle first: `scripts/build-standalone.sh --release --display physical --debug off`
+   on current `main` gives 8 cores and APPL0001, but it has no cold-boot verdict.
+4. The AGX INF references `AppleAgxOpenGL64.dll`, which the package does not contain
+   (native ARM64 OpenGL ICD).
+5. Whether to download and read the Asahi installer source, to document its exact
+   partition layout instead of inferring it.
