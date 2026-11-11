@@ -1,108 +1,46 @@
-"""Offline invariants of tools/installer (J313 Windows installer run from macOS).
+"""Offline invariants of the J313 Windows installer.
 
-Nothing here touches a disk: every host query is answered by a fake, and the fake
-executor raises if a destructive action is attempted while not executing.
+Developer tool (tools/installer/j313_installer.py): manifest pins, hash refusal, bundle dry run.
+End-user scripts (tools/installer/j313-install.sh, bootstrap.sh): plain sh, exercised with
+fake macOS commands on PATH (sysctl, ioreg, diskutil, curl, hdiutil, open, sudo, python3,
+git).  The fakes record every call; disk-writing subcommands fail loudly, so a dry run that
+tried to write would fail the test.  Nothing here touches a disk or the network.
 """
 
 import contextlib
 import hashlib
 import io
 import json
+import os
 import plistlib
 import re
+import shutil
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
-import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools" / "installer"))
+INSTALLER = ROOT / "tools" / "installer"
+sys.path.insert(0, str(INSTALLER))
 
 import j313_installer as inst  # noqa: E402
 
-GIB = inst.GIB
-J313_IOREG = '+-o J313AP  <class IOPlatformExpertDevice>\n    "target-type" = <"J313">\n'
-OTHER_IOREG = '    "target-type" = <"J616s">\n'
+GIB = 1024 ** 3
 
 
-def asahi_layout(free_gib=120, with_windows=False):
-    """macOS container, Asahi stub, Asahi ESP, free extent, recovery (J313-like)."""
-    parts = [
-        ("disk0s1", "Apple_APFS_ISC", "", 0x6000, int(0.5 * GIB)),
-        ("disk0s2", "Apple_APFS", "", int(0.5 * GIB) + 0x6000, 100 * GIB),
-        ("disk0s4", "Apple_APFS", "", int(100.5 * GIB) + 0x6000, int(2.5 * GIB)),
-        ("disk0s5", "EFI", "EFI - WINDO", int(103 * GIB) + 0x6000, 500 * 1024 * 1024),
-    ]
-    end_esp = parts[-1][3] + parts[-1][4]
-    if with_windows:
-        parts.append(("disk0s6", "Microsoft Basic Data", "WINDOWS", end_esp, 10 * GIB))
-    rec_offset = end_esp + free_gib * GIB
-    parts.append(("disk0s3", "Apple_APFS_Recovery", "", rec_offset, int(5.4 * GIB)))
-    size = rec_offset + int(5.4 * GIB) + 2 * 1024 * 1024
-    return size, parts
-
-
-class FakeExecutor(inst.Executor):
-    def __init__(self, ioreg=J313_IOREG, model="MacBookAir10,1", layout=None, usb=None):
-        super().__init__()
-        self.ioreg, self.model = ioreg, model
-        self.size, self.parts = layout or asahi_layout()
-        self.usb = usb or {}
-        self.queries = []
-
-    def say(self, text=""):
-        self.out.append(text)
-
-    def query(self, argv):
-        self.queries.append(argv)
-        if argv[:2] == ["sysctl", "-n"]:
-            return self.model + "\n"
-        if argv[0] == "ioreg":
-            return self.ioreg
-        if argv[0] == "openssl":
-            raise AssertionError("openssl not expected in this test")
-        if "artifact_manifest.py" in " ".join(argv):
-            return "validated j313 release artifacts\n"
-        raise AssertionError(f"unexpected query {argv}")
-
-    def query_bytes(self, argv):
-        self.queries.append(argv)
-        assert argv[0] == "diskutil" and argv[1] in ("info", "list"), argv
-        ident = argv[-1]
-        if argv[1] == "list":
-            return plistlib.dumps({"AllDisksAndPartitions": [{"DeviceIdentifier": "disk0", "Partitions": [
-                {"DeviceIdentifier": p[0]} for p in self.parts]}]})
-        if ident == "disk0":
-            return plistlib.dumps({"Size": self.size, "DeviceBlockSize": 4096})
-        if ident in self.usb:
-            return plistlib.dumps(self.usb[ident])
-        p = next(p for p in self.parts if p[0] == ident)
-        return plistlib.dumps({"Content": p[1], "VolumeName": p[2],
-                               "PartitionMapPartitionOffset": p[3], "Size": p[4]})
-
-    def action(self, argv, why, shown=None):
-        if not self.execute:
-            self.out.append("[dry-run] " + " ".join(argv))
-            return
-        raise AssertionError(f"destructive action attempted in a test: {argv}")
-
-    def write_file(self, path, data, why):
-        if self.execute:
-            raise AssertionError(f"write attempted in a test: {path}")
-        self.out.append(f"[dry-run] write {path}")
-
-    def copy_file(self, source, dest, expected, why):
-        if self.execute:
-            raise AssertionError(f"copy attempted in a test: {dest}")
-        self.out.append(f"[dry-run] copy {dest}")
-
-
-def run(argv, ex):
+def run_py(argv, ex):
     with contextlib.redirect_stdout(io.StringIO()):
         rc = inst.main(argv, executor=ex)
     return rc, "\n".join(ex.out)
+
+
+class QuietExecutor(inst.Executor):
+    def say(self, text=""):
+        self.out.append(text)
 
 
 class ManifestTests(unittest.TestCase):
@@ -172,151 +110,6 @@ class HashTests(unittest.TestCase):
             inst.require_groups(m, Path("/nonexistent"), ["g"])
 
 
-class LayoutTests(unittest.TestCase):
-    def test_asahi_layout_is_understood(self):
-        ex = FakeExecutor()
-        plan = inst.analyse_layout(inst.read_layout(ex, "disk0"))
-        self.assertEqual(plan.asahi_esp.ident, "disk0s5")
-        self.assertEqual(plan.stub.ident, "disk0s4")
-        self.assertEqual(plan.free_size, 120 * GIB)
-
-    def test_existing_windows_volume_refuses(self):
-        ex = FakeExecutor(layout=asahi_layout(with_windows=True))
-        with self.assertRaisesRegex(inst.InstallerError, "already exists"):
-            inst.analyse_layout(inst.read_layout(ex, "disk0"))
-
-    def test_no_asahi_esp_refuses(self):
-        size, parts = asahi_layout()
-        parts = [p for p in parts if p[1] != "EFI"]
-        ex = FakeExecutor(layout=(size, parts))
-        with self.assertRaisesRegex(inst.InstallerError, "Asahi ESP"):
-            inst.analyse_layout(inst.read_layout(ex, "disk0"))
-
-    def test_no_free_extent_refuses(self):
-        ex = FakeExecutor(layout=asahi_layout(free_gib=0))
-        with self.assertRaisesRegex(inst.InstallerError, "no free extent"):
-            inst.analyse_layout(inst.read_layout(ex, "disk0"))
-
-
-class RefusalTests(unittest.TestCase):
-    def test_non_j313_refuses_disk_steps(self):
-        for argv in (["preflight"], ["partition"], ["stage-esp", "--esp", "disk0s5"]):
-            ex = FakeExecutor(ioreg=OTHER_IOREG, model="Mac16,7")
-            rc, out = run(argv, ex)
-            self.assertEqual(rc, 2, argv)
-            self.assertIn("runs only on a MacBookAir10,1 / J313", out)
-            self.assertNotIn("[dry-run] diskutil addPartition", out)
-
-    def test_working_profile_refuses_with_blocker(self):
-        rc, out = run(["stage-esp", "--esp", "disk0s5", "--profile", "working"], FakeExecutor())
-        self.assertEqual(rc, 2)
-        self.assertIn("working-profile boot.bin does not exist", out)
-
-    def test_execute_without_token_refuses_before_any_action(self):
-        ex = FakeExecutor()
-        rc, out = run(["--execute", "partition"], ex)
-        self.assertEqual(rc, 2)
-        self.assertIn("needs --confirm PARTITION-disk0", out)
-
-    def test_execute_with_wrong_token_refuses(self):
-        ex = FakeExecutor()
-        rc, out = run(["--execute", "--confirm", "PARTITION-disk1", "partition"], ex)
-        self.assertEqual(rc, 2)
-
-    def test_too_small_free_extent_refuses(self):
-        rc, out = run(["preflight"], FakeExecutor(layout=asahi_layout(free_gib=20)))
-        self.assertEqual(rc, 2)
-        self.assertIn("below WINESP", out)
-
-    def test_media_refuses_internal_disk(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp)
-            (bundle / "f").write_bytes(b"x")
-            (bundle / "SHA256SUMS").write_text(f"{hashlib.sha256(b'x').hexdigest()}  f\n")
-            ex = FakeExecutor(usb={"disk0": {"Internal": True, "Removable": False, "Size": 500 * GIB}})
-            rc, out = run(["media", "--usb", "disk0", "--iso", "/x.iso", "--bundle", str(bundle),
-                           "--install-id", "ABCDEF123456", "--edition-index", "6"], ex)
-            self.assertEqual(rc, 2)
-            self.assertIn("internal or not removable", out)
-
-    def test_media_refuses_changed_bundle(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp)
-            (bundle / "f").write_bytes(b"changed")
-            (bundle / "SHA256SUMS").write_text(f"{hashlib.sha256(b'x').hexdigest()}  f\n")
-            rc, out = run(["media", "--usb", "disk4", "--iso", "/x.iso", "--bundle", str(bundle),
-                           "--install-id", "ABCDEF123456", "--edition-index", "6"], FakeExecutor())
-            self.assertEqual(rc, 2)
-            self.assertIn("changed since bundling", out)
-
-
-class DryRunTests(unittest.TestCase):
-    def test_partition_dry_run_writes_nothing(self):
-        ex = FakeExecutor()
-        rc, out = run(["partition", "--install-id", "ABCDEF123456"], ex)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("[dry-run] diskutil addPartition disk0s5 MS-DOS FAT32 WINESP 512M", out)
-        self.assertIn("--execute --confirm PARTITION-disk0", out)
-        self.assertFalse(ex.performed)
-
-    def test_stage_esp_dry_run_writes_nothing(self):
-        ex = FakeExecutor()
-        rc, out = run(["stage-esp", "--esp", "disk0s5"], ex)
-        if rc == 2 and "artifact" in out:
-            self.skipTest("install-vehicle artifacts not present on this host")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("install-esp.sh install --disk disk0s5", out)
-        self.assertFalse(ex.performed)
-
-    def test_media_dry_run_writes_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp)
-            (bundle / "f").write_bytes(b"x")
-            (bundle / "SHA256SUMS").write_text(f"{hashlib.sha256(b'x').hexdigest()}  f\n")
-            before = sorted(p.name for p in bundle.iterdir())
-            ex = FakeExecutor(usb={"disk4": {"Internal": False, "Removable": True, "Size": 32 * GIB}})
-            rc, out = run(["media", "--usb", "disk4", "--iso", "/x.iso", "--bundle", str(bundle),
-                           "--install-id", "ABCDEF123456", "--edition-index", "6"], ex)
-            self.assertEqual(rc, 0, out)
-            self.assertIn("[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4", out)
-            self.assertEqual(before, sorted(p.name for p in bundle.iterdir()))
-            self.assertFalse(ex.performed)
-
-    def test_bundle_dry_run_creates_no_directory(self):
-        manifest = inst.load_manifest()
-        root = inst.default_artifact_root()
-        if not all(c.ok for c in inst.verify_groups(manifest, root, inst.BUNDLE_GROUPS)):
-            self.skipTest("bundle artifacts not present on this host")
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp) / "bundle"
-            ex = inst.Executor()
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc = inst.main(["bundle", "--out", str(out_dir)], executor=ex)
-            self.assertEqual(rc, 0, "\n".join(ex.out))
-            self.assertFalse(out_dir.exists())
-            self.assertFalse(ex.performed)
-
-
-class WimTests(unittest.TestCase):
-    def test_editions_from_xml_resource(self):
-        xml = ('﻿<WIM><IMAGE INDEX="1"><NAME>Windows 11 Home</NAME></IMAGE>'
-               '<IMAGE INDEX="6"><NAME>Windows 11 Pro</NAME></IMAGE></WIM>').encode("utf-16-le")
-        header = bytearray(208)
-        header[:8] = inst.WIM_MAGIC
-        struct.pack_into("<QQQ", header, 0x48, len(xml), 208, len(xml))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "install.wim"
-            path.write_bytes(bytes(header) + xml)
-            self.assertEqual(inst.wim_editions(path), [(1, "Windows 11 Home"), (6, "Windows 11 Pro")])
-
-    def test_not_a_wim_refuses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "x.wim"
-            path.write_bytes(b"\0" * 300)
-            with self.assertRaises(inst.InstallerError):
-                inst.wim_editions(path)
-
-
 class WinPeScriptTests(unittest.TestCase):
     deploy = (ROOT / "tools" / "installer" / "winpe" / "deploy.cmd").read_bytes()
 
@@ -349,263 +142,367 @@ class WinPeScriptTests(unittest.TestCase):
         self.assertNotIn("-Name G3Armed", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-import os  # noqa: E402
-import subprocess  # noqa: E402
-
-import windows_media as wm  # noqa: E402
-
-PAGE_FIXTURE = """<html><body><h2>Verify your download</h2>
-<h3>Hash values for the ISO files for Each Language</h3><table>
-<tr><td>English 64-bit</td><td>8992F2D2CFD2FA647E579E9EB31FC21F34DA8333C29B6170FDE17D2ED6623E9C</td></tr>
-<tr><td>Russian 64-bit</td><td>%s</td></tr>
-<tr><td>English International 64-bit</td><td>%s</td></tr>
-</table></body></html>"""
-
-
-class WindowsMediaTests(unittest.TestCase):
-    def page(self, ru_hash="A" * 64):
-        return PAGE_FIXTURE % (ru_hash, "B" * 64)
-
-    def test_language_aliases(self):
-        self.assertEqual(wm.resolve_language("ru"), "Russian")
-        self.assertEqual(wm.resolve_language("English International"), "English International")
-        self.assertEqual(wm.resolve_language("en-gb"), "English International")
-        self.assertEqual(len(wm.LANGUAGES), 38)
-        with self.assertRaises(wm.MediaError):
-            wm.resolve_language("klingon")
-
-    def test_published_hash_table(self):
-        hashes = wm.published_hashes(self.page())
-        self.assertEqual(hashes["Russian"], "A" * 64)
-        self.assertEqual(hashes["English International"], "B" * 64)
-        self.assertEqual(hashes["English"][:8], "8992F2D2")
-
-    def test_page_without_hash_section_refuses(self):
-        with self.assertRaises(wm.MediaError):
-            wm.published_hashes("<html>no table</html>")
-        with self.assertRaises(wm.MediaError):
-            wm.hash_for(self.page(), "Thai")
-
-    def test_windows_iso_dry_run_has_no_network_or_write(self):
-        ex = FakeExecutor()
-        rc, out = run(["windows-iso", "--language", "ru"], ex)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn(["curl"], [q[:1] for q in ex.queries])
-        self.assertIn("would ask the user to read the terms", out)
-        self.assertFalse(ex.performed)
-
-    def test_execute_without_accepted_terms_refuses_when_not_interactive(self):
-        ex = FakeExecutor()
-        with contextlib.redirect_stdout(io.StringIO()), \
-                unittest.mock.patch("sys.stdin", io.StringIO("")):
-            rc = inst.main(["--execute", "windows-iso", "--language", "ru", "--iso", "/x.iso"], executor=ex)
-        self.assertEqual(rc, 2)
-        self.assertIn("--accept-microsoft-terms yourself", "\n".join(ex.out))
-
-    def test_iso_hash_mismatch_refuses(self):
-        page = self.page(ru_hash="C" * 64)
-
-        class PageExecutor(FakeExecutor):
-            def query(self, argv):
-                if argv[0] == "curl":
-                    assert argv[-1].endswith("/en-us/software-download/windows11arm64"), argv
-                    return page
-                return super().query(argv)
-
+class BundleToolTests(unittest.TestCase):
+    def test_bundle_dry_run_creates_no_directory(self):
+        manifest = inst.load_manifest()
+        root = inst.default_artifact_root()
+        if not all(c.ok for c in inst.verify_groups(manifest, root, inst.BUNDLE_GROUPS)):
+            self.skipTest("bundle artifacts not present on this host")
         with tempfile.TemporaryDirectory() as tmp:
-            iso = Path(tmp) / "Win11_Russian_Arm64.iso"
-            iso.write_bytes(b"not the real iso")
-            ex = PageExecutor()
-            rc, out = run(["--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
-                           "--iso", str(iso)], ex)
+            out_dir = Path(tmp) / "bundle"
+            ex = QuietExecutor()
+            rc, out = run_py(["bundle", "--out", str(out_dir)], ex)
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(out_dir.exists())
+            self.assertFalse(ex.performed)
+
+    def test_bundle_carries_the_shell_installer(self):
+        rels = [rel for _, rel in inst.PAYLOAD_SCRIPTS]
+        for needed in ("j313-install.sh", "autounattend.xml", "deploy.cmd", "firstboot/SetupComplete.cmd"):
+            self.assertIn(needed, rels)
+
+
+# --------------------------------------------------------------------------- shell harness
+
+FAKES = {
+    "sysctl": 'echo "$FAKE_MODEL"',
+    "ioreg": 'printf \'    "target-type" = <"%s">\\n\' "$FAKE_TARGET"',
+    "diskutil": r'''
+echo "diskutil $*" >>"$FAKE/calls"
+if [ "$1" = info ] && [ "$2" = -plist ]; then cat "$FAKE/info-$3.plist" 2>/dev/null || exit 1; exit 0; fi
+if [ "$1" = list ] && [ "$2" = -plist ]; then cat "$FAKE/list.plist"; exit 0; fi
+echo "WRITE diskutil $*" >>"$FAKE/writes"; exit 1''',
+    "curl": r'''
+echo "curl $*" >>"$FAKE/calls"
+out=; url=
+while [ "$#" -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; -A|-e|--max-time|--proto|--retry|-C) shift 2;; -*) shift;; *) url=$1; shift;; esac; done
+case "$url" in
+  *software-download/windows11arm64) cat "$FAKE/net/page.html" ;;
+  *sdsbase*.js) cat "$FAKE/net/sds.js" ;;
+  *mdt.js*) echo "// ok" ;;
+  *getskuinformationbyproductedition*) cat "$FAKE/net/skus.json" ;;
+  *GetProductDownloadLinksBySku*) cat "$FAKE/net/links.json" ;;
+  https://software.download.prss.microsoft.com/*) cat "$FAKE/net/iso.bin" >"$out" ;;
+  *) echo "unexpected url $url" >&2; exit 22 ;;
+esac''',
+    "open": r'''echo "open $*" >>"$FAKE/calls"; sleep 1; cat "$FAKE/net/iso.bin" >"$FAKE_DOWNLOADS/Win11_26H2_Russian_Arm64.iso"''',
+    "hdiutil": r'''echo "WRITE hdiutil $*" >>"$FAKE/writes"; exit 1''',
+    "sudo": r'''echo "WRITE sudo $*" >>"$FAKE/writes"; exit 1''',
+    "python3": r'''echo "FORBIDDEN python3 $*" >>"$FAKE/writes"; exit 1''',
+    "git": r'''echo "FORBIDDEN git $*" >>"$FAKE/writes"; exit 1''',
+}
+
+SDS_JS = ('h=this._url+this._query.action+"?profile\\x3d606624d44113\\x26ProductEditionId\\x3d";'
+          'k="https://ov-df.microsoft.com/mdt.js?instanceId\\x3d560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175\\x26pageId";')
+
+
+def page_html(hashes):
+    rows = "".join(f"<tr><td>{lang}  64-bit</td><td>{h}</td></tr>" for lang, h in hashes.items())
+    return ('<html><body><select><option value="" selected>Select</option>'
+            '<option value="3816">Windows 11 (multi-edition ISO for Arm64) </option></select>'
+            '<input id="endpoint-svc" type="hidden" value="https://www.microsoft.com/software-download-connector/api/"/>'
+            '<script src="/foxtrot/etc.clientlibs/sds/components/content/sdsbase/v1/sdsbase/clientlibs/site.X.min.js"></script>'
+            '<h3>Verify your download</h3><table><caption>Hash values for the ISO files for Each Language</caption>'
+            f'<tbody>{rows}</tbody></table></body></html>')
+
+
+def j313_layout(free_gib=120, with_windows=False, esp=True):
+    parts = [("disk0s1", "Apple_APFS_ISC", "", 0x6000, GIB // 2),
+             ("disk0s2", "Apple_APFS", "", GIB // 2 + 0x6000, 100 * GIB),
+             ("disk0s4", "Apple_APFS", "", 100 * GIB + GIB // 2 + 0x6000, 5 * GIB // 2)]
+    if esp:
+        parts.append(("disk0s5", "EFI", "EFI - WINDO", 103 * GIB + 0x6000, 500 * 1024 * 1024))
+    end = parts[-1][3] + parts[-1][4]
+    if with_windows:
+        parts.append(("disk0s6", "Microsoft Basic Data", "WINDOWS", end, 10 * GIB))
+    rec = end + free_gib * GIB
+    parts.append(("disk0s3", "Apple_APFS_Recovery", "", rec, 5 * GIB))
+    return rec + 5 * GIB + 2 * 1024 * 1024, parts
+
+
+class Shell:
+    """A fake macOS for one shell run: PATH shims, fake disks, fake Microsoft site, a bundle."""
+
+    def __init__(self, tmp, model="MacBookAir10,1", target="J313", layout=None, usb=None,
+                 iso=b"iso bytes", page_hash=None, links=None):
+        self.tmp = Path(tmp)
+        self.fake = self.tmp / "fake"
+        (self.fake / "net").mkdir(parents=True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for name, body in FAKES.items():
+            path = self.bin / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        size, parts = layout or j313_layout()
+        (self.fake / "info-disk0.plist").write_bytes(plistlib.dumps({"Size": size, "DeviceBlockSize": 4096}))
+        (self.fake / "list.plist").write_bytes(plistlib.dumps({"AllDisksAndPartitions": [
+            {"DeviceIdentifier": "disk0", "Partitions": [{"DeviceIdentifier": p[0]} for p in parts]}]}))
+        for ident, content, name, off, psize in parts:
+            (self.fake / f"info-{ident}.plist").write_bytes(plistlib.dumps(
+                {"Content": content, "VolumeName": name, "PartitionMapPartitionOffset": off, "Size": psize}))
+        for ident, info in (usb or {}).items():
+            (self.fake / f"info-{ident}.plist").write_bytes(plistlib.dumps(info))
+        net = self.fake / "net"
+        (net / "iso.bin").write_bytes(iso)
+        digest = page_hash or hashlib.sha256(iso).hexdigest().upper()
+        (net / "page.html").write_text(page_html({"English": "8" * 64, "Russian": digest,
+                                                  "English International": "B" * 64}))
+        (net / "sds.js").write_text(SDS_JS)
+        (net / "skus.json").write_text(json.dumps({"Skus": [
+            {"Id": "27163", "Language": "Arabic", "ProductDisplayName": "W"},
+            {"Id": "27190", "Language": "Russian", "ProductDisplayName": "Windows 11 ARM 64 26H2 26300.9457"}]}))
+        (net / "links.json").write_text(json.dumps(links if links is not None else {
+            "ProductDownloadOptions": [{"Uri": "https://software.download.prss.microsoft.com/dbazure/"
+                                               "Win11_26H2_Russian_Arm64.iso?t=SECRET", "DownloadType": 2}],
+            "DownloadExpirationDatetime": "2026-11-12T18:00:00Z"}))
+        self.downloads = self.tmp / "Downloads"
+        self.downloads.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.bundle = self.tmp / "bundle"
+        (self.bundle / "boot" / "install-vehicle").mkdir(parents=True)
+        shutil.copy(INSTALLER / "j313-install.sh", self.bundle / "j313-install.sh")
+        shutil.copy(INSTALLER / "winpe" / "autounattend.xml", self.bundle / "autounattend.xml")
+        (self.bundle / "boot" / "install-vehicle" / "boot.bin").write_bytes(b"boot image")
+        self.write_sums()
+        self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", FAKE=str(self.fake),
+                        FAKE_MODEL=model, FAKE_TARGET=target, FAKE_DOWNLOADS=str(self.downloads),
+                        HOME=str(self.home), TMPDIR=str(self.tmp))
+
+    def write_sums(self):
+        lines = []
+        for path in sorted(p for p in self.bundle.rglob("*") if p.is_file() and p.name != "SHA256SUMS"):
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(self.bundle)}\n")
+        (self.bundle / "SHA256SUMS").write_text("".join(lines))
+
+    def run(self, *args, script=None):
+        proc = subprocess.run(["sh", str(script or self.bundle / "j313-install.sh"), *args],
+                              capture_output=True, text=True, env=self.env, start_new_session=True, timeout=120)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def writes(self):
+        path = self.fake / "writes"
+        return path.read_text() if path.exists() else ""
+
+    def calls(self):
+        path = self.fake / "calls"
+        return path.read_text() if path.exists() else ""
+
+
+class ShellScriptTests(unittest.TestCase):
+    def test_syntax(self):
+        for name in ("j313-install.sh", "bootstrap.sh"):
+            self.assertEqual(subprocess.run(["sh", "-n", str(INSTALLER / name)]).returncode, 0, name)
+
+    def test_end_user_scripts_never_invoke_python_or_git(self):
+        for name in ("j313-install.sh", "bootstrap.sh"):
+            for number, line in enumerate((INSTALLER / name).read_text().splitlines(), 1):
+                code = line.split("#", 1)[0].strip()
+                if code.startswith(("say ", "echo ")):
+                    continue
+                self.assertIsNone(re.search(r"\b(python3?|git|brew|xcode-select|pip3?)\b", code),
+                                  f"{name}:{number}: {line}")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the shell installer targets macOS tools (plutil, diskutil)")
+class ShellInstallerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def sh(self, **kw):
+        return Shell(self._tmp.name, **kw)
+
+    def test_plan_verifies_bundle(self):
+        s = self.sh()
+        rc, out = s.run("plan")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("bundle verified", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_changed_bundle_refuses(self):
+        s = self.sh()
+        (s.bundle / "boot" / "install-vehicle" / "boot.bin").write_bytes(b"tampered")
+        rc, out = s.run("plan")
+        self.assertEqual(rc, 2)
+        self.assertIn("bundle file changed: boot/install-vehicle/boot.bin", out)
+
+    def test_preflight_understands_asahi_layout(self):
+        s = self.sh()
+        rc, out = s.run("preflight")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Asahi stub disk0s4, Asahi ESP disk0s5", out)
+        self.assertIn("free extent after the ESP: 120.00 GiB", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_non_j313_refuses_disk_phases(self):
+        for args in (("preflight",), ("partition",), ("stage-esp", "--esp", "disk0s5")):
+            s = Shell(tempfile.mkdtemp(dir=self._tmp.name), model="Mac16,7", target="J616s")
+            rc, out = s.run(*args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn("runs only on a MacBookAir10,1 / J313", out)
+            self.assertEqual(s.writes(), "")
+
+    def test_layout_refusals(self):
+        cases = [(j313_layout(with_windows=True), "already exists"),
+                 (j313_layout(esp=False), "exactly one Asahi ESP"),
+                 (j313_layout(free_gib=20), "no free extent of at least")]
+        for layout, message in cases:
+            s = Shell(tempfile.mkdtemp(dir=self._tmp.name), layout=layout)
+            rc, out = s.run("preflight")
+            self.assertEqual(rc, 2, message)
+            self.assertIn(message, out)
+
+    def test_partition_dry_run_writes_nothing(self):
+        s = self.sh()
+        rc, out = s.run("partition", "--install-id", "ABCDEF123456")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[dry-run] sudo diskutil addPartition disk0s5 MS-DOS FAT32 WINESP 512M", out)
+        self.assertIn("--execute --confirm PARTITION-disk0", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_execute_needs_the_exact_token(self):
+        s = self.sh()
+        for args in (("--execute", "partition"), ("--execute", "--confirm", "PARTITION-disk1", "partition")):
+            rc, out = s.run(*args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn("needs --confirm PARTITION-disk0", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_stage_esp_dry_run_writes_nothing(self):
+        s = self.sh()
+        rc, out = s.run("stage-esp", "--esp", "disk0s5")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("atomic replace", out)
+        self.assertIn("WRITE-ESP-disk0s5", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_media_refuses_internal_disk(self):
+        s = self.sh(usb={"disk0": {"Internal": True, "Removable": False, "Ejectable": False, "Size": 500 * GIB}})
+        rc, out = s.run("media", "--usb", "disk0", "--install-id", "ABCDEF123456", "--iso", "/x.iso")
+        self.assertEqual(rc, 2)
+        self.assertIn("internal or not removable", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_media_dry_run_writes_nothing(self):
+        s = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True,
+                                   "Size": 32 * GIB, "MediaName": "USB stick"}})
+        rc, out = s.run("media", "--usb", "disk4", "--install-id", "ABCDEF123456", "--iso", "/x.iso")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_windows_iso_dry_run_has_no_network(self):
+        s = self.sh()
+        rc, out = s.run("windows-iso", "--language", "ru")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("curl", s.calls())
+        self.assertIn("would ask you to read the terms", out)
+
+    def test_unknown_language_refuses(self):
+        rc, out = self.sh().run("windows-iso", "--language", "klingon")
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown language", out)
+
+    def test_execute_without_terms_and_without_terminal_refuses(self):
+        s = self.sh()
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru")
+        self.assertEqual(rc, 2)
+        self.assertIn("--accept-microsoft-terms yourself", out)
+        self.assertNotIn("curl", s.calls())
+
+    def test_api_download_is_verified_against_microsofts_hash(self):
+        s = self.sh()
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--downloads", str(s.downloads))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Microsoft SKU 27190", out)
+        self.assertIn("verified", out)
+        self.assertNotIn("SECRET", out)
+        self.assertTrue((s.downloads / "Win11_26H2_Russian_Arm64.iso").exists())
+        self.assertIn("ProductEditionId=3816", s.calls())
+        self.assertIn("SKU=27190", s.calls())
+
+    def test_hash_mismatch_refuses(self):
+        s = self.sh(page_hash="C" * 64)
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--downloads", str(s.downloads))
         self.assertEqual(rc, 2)
         self.assertIn("refusing to use it", out)
 
-    def test_guided_dry_run_writes_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp)
-            (bundle / "f").write_bytes(b"x")
-            (bundle / "SHA256SUMS").write_text(f"{hashlib.sha256(b'x').hexdigest()}  f\n")
-            ex = FakeExecutor(usb={"disk4": {"Internal": False, "Removable": True, "Size": 32 * GIB}})
-            rc, out = run(["guided", "--bundle", str(bundle), "--language", "ru", "--usb", "disk4"], ex)
-        # the stub bundle has no boot image, so guided stops at stage-esp: still nothing performed
-        self.assertFalse(ex.performed)
-        self.assertIn("Phase D: preflight", out)
-
-
-class BootstrapTests(unittest.TestCase):
-    script = ROOT / "tools" / "installer" / "bootstrap.sh"
-
-    def run_script(self, *args, env_extra=None):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, J313_DEST=str(Path(tmp) / "clone"), J313_REPO_REF="")
-            env.update(env_extra or {})
-            proc = subprocess.run(["sh", str(self.script), *args], capture_output=True, text=True, env=env)
-            created = (Path(tmp) / "clone").exists()
-        return proc, created
-
-    def test_syntax(self):
-        self.assertEqual(subprocess.run(["sh", "-n", str(self.script)]).returncode, 0)
-
-    @unittest.skipUnless(sys.platform == "darwin", "bootstrap runs on macOS only")
-    def test_dry_run_clones_and_downloads_nothing(self):
-        proc, created = self.run_script("--language", "ru", "--usb", "disk4")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertFalse(created)
-        self.assertIn("[dry-run] git clone", proc.stdout)
-        self.assertNotIn("[execute]", proc.stdout)
-
-    @unittest.skipUnless(sys.platform == "darwin", "bootstrap runs on macOS only")
-    def test_execute_requires_pinned_commit(self):
-        proc, created = self.run_script("--language", "ru", "--usb", "disk4", "--execute")
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("J313_REPO_REF", proc.stdout)
-        self.assertFalse(created)
-
-    def test_asahi_installer_only_after_typed_answer(self):
-        text = self.script.read_text()
-        before, _, after = text.partition('[ "$answer" = ASAHI ] || refuse')
-        self.assertTrue(after)
-        self.assertNotIn("alx.sh\" | sh", before)
-        self.assertIn('curl -fsSL --proto =https "$ASAHI_URL" | sh', after)
-
-    def test_release_download_is_hash_pinned(self):
-        text = self.script.read_text()
-        self.assertIn("J313_RELEASE_SHA256 must pin the release archive", text)
-        self.assertIn("release archive SHA-256 mismatch", text)
-
-
-PAGE_API_FIXTURE = (PAGE_FIXTURE % ("0" * 64, "B" * 64)).replace(
-    "<html><body>",
-    '<html><body><select><option value="" selected>Select edition</option>'
-    '<option value="3816">Windows 11 (multi-edition ISO for Arm64) </option></select>'
-    '<input id="endpoint-svc" type="hidden" value="https://www.microsoft.com/software-download-connector/api/"/>'
-    '<script src="/foxtrot/etc.clientlibs/sds/components/content/sdsbase/v1/sdsbase/clientlibs/site.X.min.js"></script>')
-SCRIPT_FIXTURE = ('h=this._url+this._query.action+"?profile\\x3d606624d44113\\x26ProductEditionId\\x3d";'
-                  'k="https://ov-df.microsoft.com/mdt.js?instanceId\\x3d560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175\\x26pageId";')
-
-
-class ApiDownloadTests(unittest.TestCase):
-    def test_discovery(self):
-        cfg = wm.discover(PAGE_API_FIXTURE)
-        self.assertEqual(cfg["edition"], "3816")
-        self.assertTrue(cfg["script"].startswith("https://www.microsoft.com/foxtrot/"))
-        cfg.update(wm.discover_script(SCRIPT_FIXTURE))
-        self.assertEqual(cfg["profile"], "606624d44113")
-        self.assertIn("SKU=undefined", wm.sku_url(cfg, "s"))
-        self.assertIn("ProductEditionId=undefined&SKU=27190", wm.links_url(cfg, "s", "27190"))
-
-    def test_sku_and_option_parsing(self):
-        skus = {"Skus": [{"Id": "27190", "Language": "Russian", "ProductDisplayName": "Windows 11 ARM 64 26H2"},
-                         {"Id": "1", "Language": "Thai"}]}
-        self.assertEqual(wm.sku_for(skus, "Russian")[0], "27190")
-        uri, _ = wm.download_option({"ProductDownloadOptions": [
-            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret",
-             "DownloadType": 2}]})
-        self.assertEqual(wm.iso_name(uri), "Win11_26H2_Russian_Arm64.iso")
-        self.assertNotIn("secret", wm.redact(uri))
-        with self.assertRaisesRegex(wm.MediaError, "not an Arm64 ISO"):
-            wm.download_option({"ProductDownloadOptions": [{"Uri": "https://x/Win11_x64.iso"}]})
-
-    def test_sentinel_reject_is_reported(self):
-        with self.assertRaisesRegex(wm.MediaError, "refused the scripted request"):
-            wm.download_option({"Errors": [{"Key": "ErrorSettings.SentinelReject", "Value": "715-123130"}]})
-
-    def _api_executor(self, downloads, iso_bytes, links_reply):
-        page = PAGE_API_FIXTURE.replace("0" * 64, hashlib.sha256(iso_bytes).hexdigest().upper())
-        test = self
-
-        class ApiExecutor(FakeExecutor):
-            def query(self, argv):
-                if argv[0] != "curl":
-                    return super().query(argv)
-                url = argv[-1]
-                self.queries.append(argv)
-                if url.endswith("/en-us/software-download/windows11arm64"):
-                    return page
-                if url.endswith(".min.js"):
-                    return SCRIPT_FIXTURE
-                if "mdt.js" in url:
-                    return ""
-                if "getskuinformationbyproductedition" in url:
-                    return json.dumps({"Skus": [{"Id": "27190", "Language": "Russian", "ProductDisplayName": "W"}]})
-                if "GetProductDownloadLinksBySku" in url:
-                    test.assertIn("SKU=27190", url)
-                    return json.dumps(links_reply)
-                raise AssertionError(url)
-
-            def action(self, argv, why, shown=None):
-                self.performed.append(argv)
-                if shown:
-                    self.out.append(shown)
-                if argv[0] == "curl":
-                    Path(argv[argv.index("-o") + 1]).write_bytes(iso_bytes)
-                elif argv[0] == "open":
-                    (downloads / "Win11_26H2_Russian_Arm64.iso").write_bytes(iso_bytes)
-                else:
-                    raise AssertionError(argv)
-
-            def write_file(self, path, data, why):
-                self.out.append(f"recorded {path}")
-
-        return ApiExecutor()
-
-    def run_execute(self, links_reply, iso_bytes=b"iso bytes"):
-        with tempfile.TemporaryDirectory() as tmp:
-            downloads = Path(tmp)
-            ex = self._api_executor(downloads, iso_bytes, links_reply)
-            rc, out = run(["--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
-                           "--downloads", str(downloads), "--timeout-min", "1"], ex)
-        return rc, out, ex
-
-    def test_api_path_downloads_and_verifies(self):
-        rc, out, ex = self.run_execute({"ProductDownloadOptions": [
-            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret"}]})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("verified", out)
-        self.assertNotIn("secret", out)
-        self.assertEqual([a[0] for a in ex.performed], ["curl"])
-
     def test_sentinel_reject_falls_back_to_browser(self):
-        rc, out, ex = self.run_execute({"Errors": [{"Key": "ErrorSettings.SentinelReject"}]})
+        s = self.sh(links={"Errors": [{"Key": "ErrorSettings.SentinelReject", "Value": "715-123130"}]})
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--downloads", str(s.downloads), "--timeout-min", "1")
         self.assertEqual(rc, 0, out)
         self.assertIn("falling back to the official page", out)
-        self.assertEqual([a[0] for a in ex.performed], ["open"])
+        self.assertIn("open https://www.microsoft.com/ru-ru/software-download/windows11arm64", s.calls())
 
-
-class LinksProbeTests(ApiDownloadTests):
-    def probe(self, links_reply, extra=()):
-        with tempfile.TemporaryDirectory() as tmp:
-            downloads = Path(tmp)
-            ex = self._api_executor(downloads, b"iso", links_reply)
-            rc, out = run(["windows-iso", "--language", "ru", "--links-only", *extra,
-                           "--downloads", str(downloads)], ex)
-            leftovers = list(downloads.iterdir())
-        return rc, out, ex, leftovers
-
-    def test_probe_pass_downloads_nothing(self):
-        rc, out, ex, leftovers = self.probe({"ProductDownloadOptions": [
-            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret"}],
-            "DownloadExpirationDatetime": "2026-11-12T18:00:00Z"}, ["--accept-microsoft-terms"])
+    def test_links_probe(self):
+        s = self.sh()
+        rc, out = s.run("windows-iso", "--language", "ru", "--links-only", "--accept-microsoft-terms")
         self.assertEqual(rc, 0, out)
         self.assertIn("H10 PASS", out)
-        self.assertIn("Win11_26H2_Russian_Arm64.iso", out)
-        self.assertNotIn("secret", out)
-        self.assertFalse(ex.performed)
-        self.assertEqual(leftovers, [])
-
-    def test_probe_reports_sentinel_reject(self):
-        rc, out, ex, _ = self.probe({"Errors": [{"Key": "ErrorSettings.SentinelReject"}]},
-                                    ["--accept-microsoft-terms"])
+        self.assertNotIn("SECRET", out)
+        self.assertEqual(list(s.downloads.iterdir()), [])
+        s2 = Shell(tempfile.mkdtemp(dir=self._tmp.name), links={"Errors": [{"Key": "ErrorSettings.SentinelReject"}]})
+        rc, out = s2.run("windows-iso", "--language", "ru", "--links-only", "--accept-microsoft-terms")
         self.assertEqual(rc, 1)
         self.assertIn("H10 FAIL", out)
-        self.assertFalse(ex.performed)
 
-    def test_probe_requires_terms(self):
-        rc, out, ex, _ = self.probe({})
+    def test_wim_editions(self):
+        xml = ('﻿<WIM><IMAGE INDEX="1"><NAME>Windows 11 Home</NAME></IMAGE>'
+               '<IMAGE INDEX="6"><NAME>Windows 11 Pro</NAME></IMAGE></WIM>').encode("utf-16-le")
+        header = bytearray(208)
+        header[:8] = b"MSWIM\x00\x00\x00"
+        struct.pack_into("<QQQ", header, 0x48, len(xml), 208, len(xml))
+        s = self.sh()
+        wim = s.tmp / "install.wim"
+        wim.write_bytes(bytes(header) + xml)
+        rc, out = s.run("editions", "--wim", str(wim))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.strip().splitlines(), ["1\tWindows 11 Home", "6\tWindows 11 Pro"])
+        wim.write_bytes(b"\0" * 300)
+        rc, out = s.run("editions", "--wim", str(wim))
         self.assertEqual(rc, 2)
-        self.assertFalse([q for q in ex.queries if q[0] == "curl"])
+
+    def test_guided_dry_run_writes_nothing(self):
+        s = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}})
+        rc, out = s.run("guided", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 0, out)
+        for phase in ("Phase D", "Phase E", "Phase F", "Phase W", "Phase G"):
+            self.assertIn(phase, out)
+        self.assertEqual(s.writes(), "")
+
+    def test_guided_execute_without_terminal_refuses_before_writing(self):
+        s = self.sh(usb={"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}})
+        rc, out = s.run("--execute", "guided", "--language", "ru", "--usb", "disk4")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs a terminal", out)
+        self.assertEqual(s.writes(), "")
+
+    def test_bootstrap_dry_run_and_refusals(self):
+        s = self.sh()
+        rc, out = s.run("--language", "ru", "--usb", "disk4", "--bundle", str(s.bundle),
+                        script=INSTALLER / "bootstrap.sh")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("3. guided install", out)
+        self.assertNotIn("[execute]", out)
+        rc, out = s.run("--language", "ru", "--usb", "disk4", "--execute", script=INSTALLER / "bootstrap.sh")
+        self.assertEqual(rc, 2)
+        self.assertIn("no release bundle source", out)
+        self.assertEqual(s.writes(), "")
+        self.assertNotIn("curl", s.calls())
+
+    def test_bootstrap_release_download_is_hash_pinned(self):
+        text = (INSTALLER / "bootstrap.sh").read_text()
+        self.assertIn("J313_RELEASE_SHA256 must pin the release archive", text)
+        self.assertIn("release archive SHA-256 mismatch", text)
+        before, _, after = text.partition('[ "$answer" = ASAHI ] || refuse')
+        self.assertTrue(after)
+        self.assertNotIn("| sh\n", before)
+
+
+if __name__ == "__main__":
+    unittest.main()

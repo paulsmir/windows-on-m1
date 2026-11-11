@@ -126,20 +126,38 @@ Inputs:
    vehicle. The assisted working pair (m1n1 closedv5 e6ac18bb, Mu ce17dea8) is recorded
    only as a reference.
 
-Phases (`python3 tools/installer/j313_installer.py <phase>`):
+No Python, git, Xcode tools or Homebrew are needed on the J313 (user decision
+2026-11-11: "easy to install from any computer"). The end-user installer is
+`tools/installer/j313-install.sh`. It is plain `/bin/sh` and uses only programs that ship
+with macOS: `curl`, `openssl` (SHA-256), `plutil` (plist and JSON), `diskutil`,
+`hdiutil`, `ditto`, `awk`, `sed`, `iconv`, `od`, `uuidgen` and `tar`. It sits at the root
+of the release bundle, next to `SHA256SUMS`, and verifies the bundle before using any
+file from it.
+
+The developer tool `tools/installer/j313_installer.py` (Python) stays on the development
+Mac. It checks the pins in `artifacts.json` and builds the bundle (`plan`, `bundle`).
+The bundle holds:
+
+- the shell installer, `release.txt` (provenance) and `SHA256SUMS`;
+- the drivers, the AppleAns signer extracted from its catalog, and the boot image;
+- `deploy.cmd`, `autounattend.xml` and the first-boot scripts.
+
+Phases (`sh j313-install.sh [--execute] [--confirm TOKEN] <phase>`; `guided` runs D–G with
+typed tokens):
 
 | | Where | Command | Writes | Automated |
 |---|---|---|---|---|
-| A | dev Mac | `bundle --out DIR` | a new directory only | yes |
+| A | dev Mac | `python3 j313_installer.py --execute bundle --out DIR` | a new directory only | yes |
 | B | J313 macOS | official Asahi installer, "UEFI environment only", Windows extent left free | APFS resize, stub, ESP | **user** |
 | C | J313 1TR | "Finish Installation": boot policy + stage 1 | boot policy | **user** (Apple security; cannot be scripted) |
 | D | J313 macOS | `preflight` | nothing | yes |
-| E | J313 macOS | `stage-esp --esp diskXsY --bundle DIR` | `<ESP>/m1n1/boot.bin` (backup to `/var/backups/m1n1-windows`) | yes, token `WRITE-ESP-diskXsY` |
+| E | J313 macOS | `stage-esp --esp diskXsY` | `<ESP>/m1n1/boot.bin` (backup to `/var/backups/m1n1-windows`) | yes, token `WRITE-ESP-diskXsY` |
 | F | J313 macOS | `partition` | 2 new partitions in the free extent + marker files | yes, token `PARTITION-disk0` |
-| G | any Mac | `media --usb diskN --iso … --bundle … --install-id …` | erases one external USB | yes, token `ERASE-USB-diskN` |
+| W | J313 macOS | `windows-iso --language L` | the ISO in `~/Downloads` | yes; you accept Microsoft's terms |
+| G | J313 macOS | `media --usb diskN --iso … --install-id …` | erases one external USB | yes, token `ERASE-USB-diskN` |
 | H | J313 WinPE | `autounattend.xml` → `j313\deploy.cmd` | formats the 2 marked volumes, applies the image, writes boot files | unattended, after the user boots the stick |
 | I | J313 Windows | `SetupComplete.cmd` → `firstboot.ps1` | installs drivers | unattended; the user creates the account in OOBE |
-| J | J313 | `stage-esp --profile working`, `arm-gpu-once.ps1` | — | **blocked** (section 3) |
+| J | J313 | working-profile `boot.bin`, `arm-gpu-once.ps1` | — | **blocked** (section 3) |
 
 Disk layout and protection of macOS data:
 
@@ -181,7 +199,8 @@ Driver injection and first boot:
 
 Uninstall and rollback (`uninstall` only prints these steps):
 
-1. Stage 2: `sudo scripts/install-esp.sh restore --disk <ESP>`.
+1. Stage 2: `sh j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>`.
+   This uses the backup that `stage-esp` keeps once in `/var/backups/m1n1-windows/`.
 2. Windows: `diskutil eraseVolume free none` on the WINDOWS and WINESP partitions. The
    identifiers are in the receipt at
    `~/Library/Application Support/j313-windows-installer/receipt.json`.
@@ -195,24 +214,27 @@ everything it needs, downloads Windows from Microsoft's site in a chosen languag
 installs everything with the drivers.
 
 `tools/installer/bootstrap.sh --language <name|code> --usb diskN [--edition NAME]
-[--execute]` is a dry run by default. Its steps:
+[--execute]` is plain sh and a dry run by default. It is fetched with `curl -fsSLO` and
+run with `sh`. Prompts read from `/dev/tty`, so `curl … | sh -s -- …` also works.
 
-1. **Host and tools.** It requires macOS on arm64, plus `git`, `python3`, `curl`,
-   `shasum` and `diskutil`. Without the Xcode Command Line Tools it stops and names
-   `xcode-select --install`.
-2. **Repository.** `git clone --filter=blob:none` into `~/j313-windows`, then
-   `checkout --detach $J313_REPO_REF`. A 40-hex commit pin is mandatory with `--execute`.
-   No submodules are needed, because binaries come from the release bundle.
-3. **Release bundle** (built and signed binaries). Either `$J313_RELEASE_URL` plus a
+Revised 2026-11-11: there is no git clone. Stock macOS has no git (the system git is a
+Command Line Tools stub). The repository sources are not needed to install either,
+because the release bundle carries every file the installation uses, including the
+installer itself. `release.txt` in the bundle names the source commit for audit.
+
+Steps:
+
+1. **Host and tools.** macOS on arm64. It checks that the built-in tools are present.
+2. **Release bundle** (built and signed binaries plus the installer). Either `$J313_RELEASE_URL` plus a
    mandatory `$J313_RELEASE_SHA256` pin, or `--bundle DIR`. After unpacking, every file
    is checked against the bundle's `SHA256SUMS`, which is produced by the `bundle` phase
    and itself pinned per file in `artifacts.json`. **Nothing is published yet.** With
    `--execute` and no bundle the script refuses (open decision 7).
-4. **Asahi UEFI-only entry.** If `preflight` finds no Asahi ESP, the script explains what
+3. **Asahi UEFI-only entry.** If `preflight` finds no Asahi ESP, the script explains what
    the official installer will do and asks the user to type `ASAHI`. Only then does it run
    the documented official command `curl https://alx.sh | sh`. The user answers that
    installer's prompts and finishes in 1TR. Then the user re-runs the script.
-5. **`guided`.** This runs preflight → stage-esp → partition → windows-iso → media. Each
+4. **`guided`.** `j313-install.sh guided` runs preflight → stage-esp → partition → windows-iso → media. Each
    disk write asks the user to type its token (`WRITE-ESP-…`, `PARTITION-disk0`,
    `ERASE-USB-…`). Tokens are never pre-filled, and a non-interactive `--execute` refuses.
 
@@ -231,7 +253,7 @@ Source: <https://www.microsoft.com/en-us/software-download/windows11arm64>, read
 - Terms: "governed by the Microsoft Terms of Use for this website". There is no
   click-through on the page.
 
-Chosen design (`windows-iso --method api`, the default; `tools/installer/windows_media.py`).
+Chosen design (`windows-iso --method api`, the default; in `j313-install.sh`).
 The user chose option (b) on 2026-11-11.
 
 - The person running the installer accepts Microsoft's Terms of Use: they type `ACCEPT`,
@@ -320,8 +342,8 @@ on the user's licence.
    (native ARM64 OpenGL ICD).
 5. Whether to download and read the Asahi installer source, to document its exact
    partition layout instead of inferring it.
-6. Where the bootstrap clones from: the repository URL and its visibility (the default is
-   `https://github.com/paulsmir/windows-on-m1.git` from INSTALL.md), and which commit to pin.
+6. The source repository's URL and visibility, recorded in `release.txt` for audit. The
+   installer no longer clones it.
 7. Where release binaries are published and who builds and signs them: for example a
    GitHub Release asset holding the `bundle` output as `.tar.gz`, whose SHA-256 is pinned
    in the bootstrap invocation or in a signed release manifest. Also whether drivers
@@ -338,7 +360,7 @@ Additional checkpoints for the bootstrap:
   name.
 - H10: `GetProductDownloadLinksBySku` answers a scripted session with one Arm64 link and
   no `SentinelReject`. Not executed yet. Probe, run by the user, which downloads nothing:
-  `python3 tools/installer/j313_installer.py windows-iso --language ru --links-only --accept-microsoft-terms`
+  `sh j313-install.sh windows-iso --language ru --links-only --accept-microsoft-terms`
   It prints the file name, the redacted link, the expiry and Microsoft's hash, then
   `H10 PASS` (exit 0) or `H10 FAIL` (exit 1, meaning the installer would fall back to the
   browser).
