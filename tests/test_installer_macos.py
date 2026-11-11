@@ -14,6 +14,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -350,3 +351,129 @@ class WinPeScriptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import os  # noqa: E402
+import subprocess  # noqa: E402
+
+import windows_media as wm  # noqa: E402
+
+PAGE_FIXTURE = """<html><body><h2>Verify your download</h2>
+<h3>Hash values for the ISO files for Each Language</h3><table>
+<tr><td>English 64-bit</td><td>8992F2D2CFD2FA647E579E9EB31FC21F34DA8333C29B6170FDE17D2ED6623E9C</td></tr>
+<tr><td>Russian 64-bit</td><td>%s</td></tr>
+<tr><td>English International 64-bit</td><td>%s</td></tr>
+</table></body></html>"""
+
+
+class WindowsMediaTests(unittest.TestCase):
+    def page(self, ru_hash="A" * 64):
+        return PAGE_FIXTURE % (ru_hash, "B" * 64)
+
+    def test_language_aliases(self):
+        self.assertEqual(wm.resolve_language("ru"), "Russian")
+        self.assertEqual(wm.resolve_language("English International"), "English International")
+        self.assertEqual(wm.resolve_language("en-gb"), "English International")
+        self.assertEqual(len(wm.LANGUAGES), 38)
+        with self.assertRaises(wm.MediaError):
+            wm.resolve_language("klingon")
+
+    def test_published_hash_table(self):
+        hashes = wm.published_hashes(self.page())
+        self.assertEqual(hashes["Russian"], "A" * 64)
+        self.assertEqual(hashes["English International"], "B" * 64)
+        self.assertEqual(hashes["English"][:8], "8992F2D2")
+
+    def test_page_without_hash_section_refuses(self):
+        with self.assertRaises(wm.MediaError):
+            wm.published_hashes("<html>no table</html>")
+        with self.assertRaises(wm.MediaError):
+            wm.hash_for(self.page(), "Thai")
+
+    def test_windows_iso_dry_run_has_no_network_or_write(self):
+        ex = FakeExecutor()
+        rc, out = run(["windows-iso", "--language", "ru"], ex)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(["curl"], [q[:1] for q in ex.queries])
+        self.assertIn("would ask the user to read the terms", out)
+        self.assertFalse(ex.performed)
+
+    def test_execute_without_accepted_terms_refuses_when_not_interactive(self):
+        ex = FakeExecutor()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch("sys.stdin", io.StringIO("")):
+            rc = inst.main(["--execute", "windows-iso", "--language", "ru", "--iso", "/x.iso"], executor=ex)
+        self.assertEqual(rc, 2)
+        self.assertIn("--accept-microsoft-terms yourself", "\n".join(ex.out))
+
+    def test_iso_hash_mismatch_refuses(self):
+        page = self.page(ru_hash="C" * 64)
+
+        class PageExecutor(FakeExecutor):
+            def query(self, argv):
+                if argv[0] == "curl":
+                    assert argv[-1].endswith("/en-us/software-download/windows11arm64"), argv
+                    return page
+                return super().query(argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "Win11_Russian_Arm64.iso"
+            iso.write_bytes(b"not the real iso")
+            ex = PageExecutor()
+            rc, out = run(["--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                           "--iso", str(iso)], ex)
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing to use it", out)
+
+    def test_guided_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            (bundle / "f").write_bytes(b"x")
+            (bundle / "SHA256SUMS").write_text(f"{hashlib.sha256(b'x').hexdigest()}  f\n")
+            ex = FakeExecutor(usb={"disk4": {"Internal": False, "Removable": True, "Size": 32 * GIB}})
+            rc, out = run(["guided", "--bundle", str(bundle), "--language", "ru", "--usb", "disk4"], ex)
+        # the stub bundle has no boot image, so guided stops at stage-esp: still nothing performed
+        self.assertFalse(ex.performed)
+        self.assertIn("Phase D: preflight", out)
+
+
+class BootstrapTests(unittest.TestCase):
+    script = ROOT / "tools" / "installer" / "bootstrap.sh"
+
+    def run_script(self, *args, env_extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, J313_DEST=str(Path(tmp) / "clone"), J313_REPO_REF="")
+            env.update(env_extra or {})
+            proc = subprocess.run(["sh", str(self.script), *args], capture_output=True, text=True, env=env)
+            created = (Path(tmp) / "clone").exists()
+        return proc, created
+
+    def test_syntax(self):
+        self.assertEqual(subprocess.run(["sh", "-n", str(self.script)]).returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "bootstrap runs on macOS only")
+    def test_dry_run_clones_and_downloads_nothing(self):
+        proc, created = self.run_script("--language", "ru", "--usb", "disk4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(created)
+        self.assertIn("[dry-run] git clone", proc.stdout)
+        self.assertNotIn("[execute]", proc.stdout)
+
+    @unittest.skipUnless(sys.platform == "darwin", "bootstrap runs on macOS only")
+    def test_execute_requires_pinned_commit(self):
+        proc, created = self.run_script("--language", "ru", "--usb", "disk4", "--execute")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("J313_REPO_REF", proc.stdout)
+        self.assertFalse(created)
+
+    def test_asahi_installer_only_after_typed_answer(self):
+        text = self.script.read_text()
+        before, _, after = text.partition('[ "$answer" = ASAHI ] || refuse')
+        self.assertTrue(after)
+        self.assertNotIn("alx.sh\" | sh", before)
+        self.assertIn('curl -fsSL --proto =https "$ASAHI_URL" | sh', after)
+
+    def test_release_download_is_hash_pinned(self):
+        text = self.script.read_text()
+        self.assertIn("J313_RELEASE_SHA256 must pin the release archive", text)
+        self.assertIn("release archive SHA-256 mismatch", text)

@@ -29,11 +29,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import windows_media as wm  # noqa: E402
 REPO = HERE.parent.parent
 MANIFEST_PATH = HERE / "artifacts.json"
 
@@ -501,6 +504,7 @@ def cmd_partition(args, manifest, ex: Executor) -> int:
                "windows_bytes": windows, "winesp_bytes": WINESP_BYTES}
     ex.write_file(STATE_DIR / "receipt.json", json.dumps(receipt, indent=1).encode(), "install receipt for media/uninstall")
     ex.say(f"  INSTALL_ID={install_id} (pass to: media --install-id {install_id})")
+    args.install_id = install_id
     return 0
 
 
@@ -542,13 +546,25 @@ def cmd_media(args, manifest, ex: Executor) -> int:
             if len(found) != 1:
                 raise InstallerError(f"edition '{args.edition}' not found exactly once")
             index = found[0]
-    if not index:
-        raise InstallerError("choose the edition: --edition NAME with --wim, or --edition-index N")
+    if not index and not args.edition:
+        raise InstallerError("choose the edition: --edition NAME, or --edition-index N")
     token = f"ERASE-USB-{args.usb}"
     require_confirmation(args, token, ex)
-    ex.action(["diskutil", "eraseDisk", "ExFAT", USB_LABEL, "GPT", args.usb], "installer USB (exFAT: install.wim > 4 GiB)")
     ex.action(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", "/Volumes/J313ISO", str(args.iso)],
-              "mount the user's Windows 11 ARM64 ISO read-only")
+              "mount the verified Windows 11 ARM64 ISO read-only")
+    if not index:
+        if args.execute:
+            wim = Path("/Volumes/J313ISO/sources/install.wim")
+            wim = wim if wim.exists() else wim.with_suffix(".esd")
+            found = [n for n, name in wim_editions(wim) if name == args.edition]
+            if len(found) != 1:
+                ex.action(["hdiutil", "detach", "/Volumes/J313ISO"], "unmount ISO")
+                raise InstallerError(f"edition '{args.edition}' not found exactly once in {wim}")
+            index = found[0]
+        else:
+            ex.say(f"  [dry-run] resolve '{args.edition}' to its image index from the ISO's install.wim XML")
+            index = "<index of " + args.edition + ">"
+    ex.action(["diskutil", "eraseDisk", "ExFAT", USB_LABEL, "GPT", args.usb], "installer USB (exFAT: install.wim > 4 GiB)")
     ex.action(["ditto", "/Volumes/J313ISO/", f"/Volumes/{USB_LABEL}/"], "copy every ISO file (EFI/BOOT/BOOTAA64.EFI, sources/)")
     ex.action(["ditto", str(args.bundle), f"/Volumes/{USB_LABEL}/j313/"], "payload: boot images, drivers, scripts")
     cfg = (f"set INSTALL_ID={args.install_id}\r\nset IMAGE_INDEX={index}\r\n"
@@ -577,6 +593,98 @@ def cmd_uninstall(args, manifest, ex: Executor) -> int:
     ]
     for line in steps:
         ex.say("  " + line)
+    return 0
+
+
+def cmd_windows_iso(args, manifest, ex: Executor) -> int:
+    ex.say("Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)")
+    try:
+        label = wm.resolve_language(args.language)
+    except wm.MediaError as exc:
+        raise InstallerError(str(exc)) from exc
+    url = wm.page_url(label)
+    ex.say(f"  language: {label}; official page: {url}")
+    ex.say(f"  Microsoft states the download is governed by its Terms of Use: {wm.TERMS}")
+    ex.say("  Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.")
+    if args.execute and not args.accept_microsoft_terms:
+        if not sys.stdin.isatty():
+            raise InstallerError("read the terms and pass --accept-microsoft-terms yourself (never set by this script)")
+        if input("  Type ACCEPT if you have read and accept Microsoft's Terms of Use: ").strip() != "ACCEPT":
+            raise InstallerError("Microsoft's terms were not accepted")
+    elif not args.execute:
+        ex.say("  [dry-run] would ask the user to read the terms and type ACCEPT")
+    if not args.execute:
+        ex.say(f"  [dry-run] curl -fsSL --max-time 60 {wm.PAGE.format(locale='en-us')}    # published SHA-256 for {label} 64-bit")
+        if not args.iso:
+            ex.say(f"  [dry-run] open {url}    # user selects the multi-edition Arm64 ISO + {label}, starts the download")
+            ex.say(f"  [dry-run] wait up to {args.timeout_min} min for a new *Arm64*.iso in {args.downloads}")
+        ex.say("  [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse")
+        return 0
+    # The hash table is read from the en-us page: its row labels are the English language names.
+    page = ex.query(["curl", "-fsSL", "--max-time", "60", wm.PAGE.format(locale="en-us")])
+    try:
+        expected = wm.hash_for(page, label)
+    except wm.MediaError as exc:
+        raise InstallerError(f"cannot read Microsoft's hash table: {exc}") from exc
+    ex.say(f"  Microsoft-published SHA-256 ({label} 64-bit): {expected}")
+    iso = args.iso
+    if iso is None:
+        started = time.time()
+        ex.action(["open", url], "official download page in the user's browser")
+        deadline = started + args.timeout_min * 60
+        while True:
+            partial = [p for p in args.downloads.iterdir() if p.suffix in (".download", ".crdownload", ".part")]
+            ready = wm.find_downloaded_iso(args.downloads, started)
+            if ready and not partial:
+                iso = ready[-1]
+                break
+            if time.time() > deadline:
+                raise InstallerError("no finished Arm64 ISO appeared in the downloads folder in time")
+            time.sleep(10)
+    actual = sha256_file(iso).upper()
+    if actual != expected:
+        raise InstallerError(f"{iso} SHA-256 {actual} != Microsoft's {expected}; refusing to use it")
+    ex.say(f"  verified {iso}")
+    args.iso = iso
+    ex.write_file(STATE_DIR / "windows-iso.json",
+                  json.dumps({"iso": str(iso), "language": label, "sha256": expected, "page": url}, indent=1).encode(),
+                  "verified ISO for the media phase")
+    return 0
+
+
+def ask_token(args, token: str, ex: Executor) -> None:
+    """Guided mode: the person types each destructive step's token; nothing is pre-filled."""
+    if not args.execute:
+        args.confirm = ""
+        return
+    if not sys.stdin.isatty():
+        raise InstallerError("guided --execute needs an interactive terminal to type each confirmation token")
+    ex.say(f"  This step writes to disk. Type {token} to continue, anything else stops:")
+    args.confirm = input("  > ").strip()
+    if args.confirm != token:
+        raise InstallerError("not confirmed; stopped before writing")
+
+
+def cmd_guided(args, manifest, ex: Executor) -> int:
+    """preflight -> stage-esp -> partition -> windows-iso -> media, one confirmation per write."""
+    ex.say("Guided install (J313 macOS). Stops at the first refusal; after a partial run continue with the single phase commands.")
+    plan = cmd_preflight(args, manifest, ex)
+    args.esp, args.profile = plan.asahi_esp.ident, "install-vehicle"
+    ask_token(args, f"WRITE-ESP-{args.esp}", ex)
+    cmd_stage_esp(args, manifest, ex)
+    args.windows_gib = args.windows_gib or 0
+    ask_token(args, f"PARTITION-{args.disk}", ex)
+    cmd_partition(args, manifest, ex)
+    args.iso = args.iso or None
+    cmd_windows_iso(args, manifest, ex)
+    if not args.execute:
+        args.iso = args.iso or Path("<verified ISO from the windows-iso phase>")
+        args.install_id = args.install_id or "000000000000"
+    ask_token(args, f"ERASE-USB-{args.usb}", ex)
+    cmd_media(args, manifest, ex)
+    ex.say("")
+    ex.say("Next, by hand: shut down, insert the USB stick, hold power -> Startup Options -> the Asahi entry.")
+    ex.say("WinPE deploys unattended and powers off; remove the stick, power on, create the account in OOBE.")
     return 0
 
 
@@ -609,12 +717,32 @@ def build_parser() -> argparse.ArgumentParser:
     media.add_argument("--edition", default="")
     media.add_argument("--edition-index", type=int, default=0)
     sub.add_parser("uninstall")
+    win = sub.add_parser("windows-iso")
+    win.add_argument("--language", required=True, help="page label or code, e.g. Russian / ru / en-gb")
+    win.add_argument("--accept-microsoft-terms", action="store_true",
+                     help="only the person running the installer may pass this")
+    win.add_argument("--iso", type=Path, help="an already downloaded ISO to verify instead of waiting")
+    win.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
+    win.add_argument("--timeout-min", type=int, default=120)
+    guided = sub.add_parser("guided")
+    guided.add_argument("--disk", default="disk0")
+    guided.add_argument("--bundle", type=Path, required=True)
+    guided.add_argument("--language", required=True)
+    guided.add_argument("--edition", default="Windows 11 Pro")
+    guided.add_argument("--usb", required=True)
+    guided.add_argument("--windows-gib", type=int, default=0)
+    guided.add_argument("--accept-microsoft-terms", action="store_true")
+    guided.add_argument("--iso", type=Path)
+    guided.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
+    guided.add_argument("--timeout-min", type=int, default=120)
+    guided.set_defaults(install_id="", edition_index=0, wim=None)
     return parser
 
 
 COMMANDS = {
     "plan": cmd_plan, "bundle": cmd_bundle, "preflight": lambda a, m, e: (cmd_preflight(a, m, e), 0)[1],
     "stage-esp": cmd_stage_esp, "partition": cmd_partition, "media": cmd_media, "uninstall": cmd_uninstall,
+    "windows-iso": cmd_windows_iso, "guided": cmd_guided,
 }
 
 

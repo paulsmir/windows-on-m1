@@ -191,8 +191,8 @@ Phase G: media (erases one external USB disk; the internal disk is never touched
   bundle verified (31 files)
   target USB disk4: USB stick 64.0 GiB, external/removable
   (dry run: nothing written; to perform this step add: --execute --confirm ERASE-USB-disk4)
-[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4
 [dry-run] hdiutil attach -readonly -nobrowse -mountpoint /Volumes/J313ISO /path/to/Win11_ARM64.iso
+[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4
 [dry-run] ditto /Volumes/J313ISO/ /Volumes/J313WININST/
 [dry-run] ditto $BUNDLE /Volumes/J313WININST/j313/
 [dry-run] write /Volumes/J313WININST/j313/deploy.cfg
@@ -200,6 +200,83 @@ Phase G: media (erases one external USB disk; the internal disk is never touched
 [dry-run] shasum -a 256 -c SHA256SUMS
 [dry-run] hdiutil detach /Volumes/J313ISO
 [dry-run] diskutil eject disk4
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py windows-iso --language Russian
+Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)
+  language: Russian; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
+  Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
+  Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.
+  [dry-run] would ask the user to read the terms and type ACCEPT
+  [dry-run] curl -fsSL --max-time 60 https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
+  [dry-run] open https://www.microsoft.com/ru-ru/software-download/windows11arm64    # user selects the multi-edition Arm64 ISO + Russian, starts the download
+  [dry-run] wait up to 120 min for a new *Arm64*.iso in /Users/pavel/Downloads
+  [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse
+(exit 0)
+
+$ python3 tools/installer/j313_installer.py guided --bundle $BUNDLE --language ru --edition Windows 11 Pro --usb disk4    [SIMULATED J313 host: test fixture layout]
+Guided install (J313 macOS). Stops at the first refusal; after a partial run continue with the single phase commands.
+Phase D: preflight (read-only)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
+  disk0s2    Apple_APFS               100.00 GiB @     0.50 GiB  
+  disk0s4    Apple_APFS                 2.50 GiB @   100.50 GiB  
+  disk0s5    EFI                        0.49 GiB @   103.00 GiB  EFI - WINDO
+  disk0s3    Apple_APFS_Recovery        5.40 GiB @   223.49 GiB  
+  Asahi stub disk0s4, Asahi ESP disk0s5 ('EFI - WINDO')
+  free extent after the ESP: 120.00 GiB
+  preflight PASS
+Phase E/J: stage-esp --profile install-vehicle
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  artifact_manifest.py: validated j313 release artifacts
+  (dry run: nothing written; to perform this step add: --execute --confirm WRITE-ESP-disk0s5)
+[dry-run] sudo /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/scripts/install-esp.sh inspect --disk disk0s5
+[dry-run] sudo /Volumes/pwdev/public_windows/.claude/worktrees/windows-installer-macos-431c64/scripts/install-esp.sh install --disk disk0s5 --image $BUNDLE/boot/install-vehicle/boot.bin
+  rollback: sudo scripts/install-esp.sh restore --disk disk0s5
+Phase D: preflight (read-only)
+  host: MacBookAir10,1 / J313 (J313 confirmed)
+  disk0s1    Apple_APFS_ISC             0.50 GiB @     0.00 GiB  
+  disk0s2    Apple_APFS               100.00 GiB @     0.50 GiB  
+  disk0s4    Apple_APFS                 2.50 GiB @   100.50 GiB  
+  disk0s5    EFI                        0.49 GiB @   103.00 GiB  EFI - WINDO
+  disk0s3    Apple_APFS_Recovery        5.40 GiB @   223.49 GiB  
+  Asahi stub disk0s4, Asahi ESP disk0s5 ('EFI - WINDO')
+  free extent after the ESP: 120.00 GiB
+  preflight PASS
+Phase F: partition (only inside the free extent after the Asahi ESP)
+  (dry run: nothing written; to perform this step add: --execute --confirm PARTITION-disk0)
+[dry-run] diskutil addPartition disk0s5 MS-DOS FAT32 WINESP 512M
+[dry-run] diskutil addPartition <identifier of the new WINESP partition, re-read from diskutil> ExFAT WINDOWS 122368M
+[dry-run] write /Volumes/WINESP/J313-TARGET.txt
+[dry-run] write /Volumes/WINDOWS/J313-TARGET.txt
+[dry-run] write /Users/pavel/Library/Application Support/j313-windows-installer/receipt.json
+  INSTALL_ID=8307F671D62F (pass to: media --install-id 8307F671D62F)
+Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)
+  language: Russian; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
+  Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
+  Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.
+  [dry-run] would ask the user to read the terms and type ACCEPT
+  [dry-run] curl -fsSL --max-time 60 https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
+  [dry-run] open https://www.microsoft.com/ru-ru/software-download/windows11arm64    # user selects the multi-edition Arm64 ISO + Russian, starts the download
+  [dry-run] wait up to 120 min for a new *Arm64*.iso in /Users/pavel/Downloads
+  [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse
+Phase G: media (erases one external USB disk; the internal disk is never touched)
+  bundle verified (31 files)
+  target USB disk4: USB stick 64.0 GiB, external/removable
+  (dry run: nothing written; to perform this step add: --execute --confirm ERASE-USB-disk4)
+[dry-run] hdiutil attach -readonly -nobrowse -mountpoint /Volumes/J313ISO <verified ISO from the windows-iso phase>
+  [dry-run] resolve 'Windows 11 Pro' to its image index from the ISO's install.wim XML
+[dry-run] diskutil eraseDisk ExFAT J313WININST GPT disk4
+[dry-run] ditto /Volumes/J313ISO/ /Volumes/J313WININST/
+[dry-run] ditto $BUNDLE /Volumes/J313WININST/j313/
+[dry-run] write /Volumes/J313WININST/j313/deploy.cfg
+[dry-run] copy /Volumes/J313WININST/autounattend.xml
+[dry-run] shasum -a 256 -c SHA256SUMS
+[dry-run] hdiutil detach /Volumes/J313ISO
+[dry-run] diskutil eject disk4
+
+Next, by hand: shut down, insert the USB stick, hold power -> Startup Options -> the Asahi entry.
+WinPE deploys unattended and powers off; remove the stick, power on, create the account in OOBE.
 (exit 0)
 
 $ python3 tools/installer/j313_installer.py uninstall
@@ -210,4 +287,20 @@ Rollback / uninstall plan (printed only; this command never executes anything)
      (identifiers from 'diskutil list'; labels WINDOWS/Windows and WINESP; receipt in /Users/pavel/Library/Application Support/j313-windows-installer/receipt.json)
   4. Remove the Asahi stub and ESP and give the space back to macOS: follow the Asahi uninstall documentation (diskutil apfs deleteContainer <stub>; diskutil eraseVolume free none <ESP>; diskutil apfs resizeContainer <macOS container> 0).
   5. The boot policy entry disappears with the stub volume; macOS and its Recovery are never modified by this installer.
+(exit 0)
+
+$ sh tools/installer/bootstrap.sh --language Russian --usb disk4
+J313 Windows installer bootstrap (dry run)
+  host model: Mac16,7
+  note: not a J313; disk phases will refuse (dry run continues for review)
+1. repository https://github.com/paulsmir/windows-on-m1.git -> /Users/pavel/j313-windows
+  [dry-run] git clone --filter=blob:none https://github.com/paulsmir/windows-on-m1.git /Users/pavel/j313-windows    # sources and installer (no submodules needed)
+  [dry-run] git -C /Users/pavel/j313-windows checkout --detach <J313_REPO_REF>    # pin the reviewed commit
+2. release bundle (built and signed drivers, boot images)
+  no release bundle is published yet (open decision); use --bundle DIR made by
+  'python3 tools/installer/j313_installer.py --execute bundle --out DIR' on the development Mac
+3. Asahi UEFI-only boot entry (official Asahi installer + 1TR, needs your hands)
+  [dry-run] if preflight finds no Asahi ESP: explain, ask for ASAHI, run: curl https://alx.sh | sh; stop until 1TR is done
+4. guided install
+  [dry-run] python3 /Users/pavel/j313-windows/tools/installer/j313_installer.py guided --bundle <bundle> --language Russian --edition Windows 11 Pro --usb disk4
 (exit 0)

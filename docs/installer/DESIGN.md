@@ -115,7 +115,8 @@ prints the blocker.
 
 Inputs:
 
-1. A Windows 11 ARM64 ISO, supplied by the user. Its edition comes from `--edition`
+1. A Windows 11 ARM64 ISO, downloaded from Microsoft's official page in the chosen language
+   and verified against Microsoft's published SHA-256 (section 4a). Its edition comes from `--edition`
    (resolved from the WIM XML, read-only) or from `--edition-index`.
 2. Driver packages pinned in `tools/installer/artifacts.json`, each with its SHA-256:
    - AppleAgx 30.0.2341.0 from fd410f54c (EXP2341), signer E9BE15BD…
@@ -187,6 +188,75 @@ Uninstall and rollback (`uninstall` only prints these steps):
 3. Asahi stub and ESP, and returning the space to macOS: the Asahi uninstall procedure.
    The installer never touches macOS or its Recovery.
 
+## 4a. One-script bootstrap (requirement added 2026-11-11)
+
+The user's requirement: a single script, run on macOS, that clones the repository and
+everything it needs, downloads Windows from Microsoft's site in a chosen language, and
+installs everything with the drivers.
+
+`tools/installer/bootstrap.sh --language <name|code> --usb diskN [--edition NAME]
+[--execute]` is a dry run by default. Its steps:
+
+1. **Host and tools.** It requires macOS on arm64, plus `git`, `python3`, `curl`,
+   `shasum` and `diskutil`. Without the Xcode Command Line Tools it stops and names
+   `xcode-select --install`.
+2. **Repository.** `git clone --filter=blob:none` into `~/j313-windows`, then
+   `checkout --detach $J313_REPO_REF`. A 40-hex commit pin is mandatory with `--execute`.
+   No submodules are needed, because binaries come from the release bundle.
+3. **Release bundle** (built and signed binaries). Either `$J313_RELEASE_URL` plus a
+   mandatory `$J313_RELEASE_SHA256` pin, or `--bundle DIR`. After unpacking, every file
+   is checked against the bundle's `SHA256SUMS`, which is produced by the `bundle` phase
+   and itself pinned per file in `artifacts.json`. **Nothing is published yet.** With
+   `--execute` and no bundle the script refuses (open decision 7).
+4. **Asahi UEFI-only entry.** If `preflight` finds no Asahi ESP, the script explains what
+   the official installer will do and asks the user to type `ASAHI`. Only then does it run
+   the documented official command `curl https://alx.sh | sh`. The user answers that
+   installer's prompts and finishes in 1TR. Then the user re-runs the script.
+5. **`guided`.** This runs preflight → stage-esp → partition → windows-iso → media. Each
+   disk write asks the user to type its token (`WRITE-ESP-…`, `PARTITION-disk0`,
+   `ERASE-USB-…`). Tokens are never pre-filled, and a non-interactive `--execute` refuses.
+
+### Windows image from Microsoft (primary source)
+
+Source: <https://www.microsoft.com/en-us/software-download/windows11arm64>, read
+2026-11-11 (HTML only, no ISO downloaded):
+
+- The page offers one download: "Download Windows 11 (multi-edition ISO for Arm64)". The
+  current release is 26H2. The edition is unlocked by the product key.
+- The flow is edition, then language (38 languages), then "Confirm". Links are generated
+  per request ("Validating your request…", template `GetProductDownloadLinksBySku`) and
+  are "valid for 24 hours". This request API is undocumented and session-gated.
+- The page publishes "Hash values for the ISO files for Each Language" (SHA-256 per
+  `<language> 64-bit` row) and a "Verify your download" section.
+- Terms: "governed by the Microsoft Terms of Use for this website". There is no
+  click-through on the page.
+
+Chosen design (`windows-iso`, `tools/installer/windows_media.py`), "assisted official
+download":
+
+- The script shows the Terms of Use link. It requires the person to type `ACCEPT`, or to
+  pass `--accept-microsoft-terms` themselves. The script never sets this flag.
+- It opens the official page for the chosen language in the user's browser
+  (`ru-ru`, `en-gb`, …). The user picks the Arm64 ISO and the language and starts the
+  download.
+- It waits for a finished `*Arm64*.iso` in `~/Downloads`; partial `.download`,
+  `.crdownload` and `.part` files block it.
+- It reads the hash table from the en-us page and accepts the ISO only if its SHA-256
+  equals the value Microsoft publishes for that language. Otherwise it refuses.
+- The Windows licence itself is accepted by the user in Setup/OOBE, as usual.
+
+Options **not** implemented, because they need the user's decision:
+
+- (b) Scripting the `GetProductDownloadLinksBySku` flow directly. It is undocumented and
+  session/anti-automation gated. It can break or be blocked without notice, and it is a
+  grey zone with respect to the site's terms.
+- (c) Third-party fetchers (for example Fido) or UUP-based builders. These are unofficial
+  tools or mirrors.
+
+The edition is chosen with `--edition` (default "Windows 11 Pro"). After mounting the
+verified ISO it is resolved to an index from the `install.wim` XML. Activation depends
+on the user's licence.
+
 ## 5. Not automated, and why
 
 - The APFS resize and the Asahi stub / boot object: the official Asahi installer owns
@@ -194,7 +264,8 @@ Uninstall and rollback (`uninstall` only prints these steps):
 - The 1TR boot-policy change: Apple requires the machine owner's credentials in 1TR.
 - Booting the USB stick, removing it afterwards, and powering on the J313.
 - The OOBE account.
-- The ISO itself. The user supplies it; nothing is downloaded.
+- Choosing the ISO and language on Microsoft's page and clicking download (section 4a). The
+  installer opens the page and verifies the result against Microsoft's published hash.
 - GPU and native ANS boot (phase J): blocked by the missing working-profile image.
 
 ## 6. Unverified points: hardware checkpoints, in order
@@ -224,3 +295,17 @@ Uninstall and rollback (`uninstall` only prints these steps):
    (native ARM64 OpenGL ICD).
 5. Whether to download and read the Asahi installer source, to document its exact
    partition layout instead of inferring it.
+6. Where the bootstrap clones from: the repository URL and its visibility (the default is
+   `https://github.com/paulsmir/windows-on-m1.git` from INSTALL.md), and which commit to pin.
+7. Where release binaries are published and who builds and signs them: for example a
+   GitHub Release asset holding the `bundle` output as `.tar.gz`, whose SHA-256 is pinned
+   in the bootstrap invocation or in a signed release manifest. Also whether drivers
+   keep test-signing certificates (testsigning on) or get production-signed. Nothing is
+   published; this session publishes nothing.
+8. Windows download: keep the assisted official download (current design), or accept
+   option (b) or (c) from section 4a.
+9. The default edition (`Windows 11 Pro`) and whether to ask for it interactively.
+
+Additional hardware checkpoints for the bootstrap: H8, Microsoft's live page still
+carries the hash table in the parsed form (tested on a synthetic fixture only); H9, the
+browser download lands in `~/Downloads` with an `Arm64` file name.
