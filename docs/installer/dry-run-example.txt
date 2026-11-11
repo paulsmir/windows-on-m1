@@ -203,14 +203,18 @@ Phase G: media (erases one external USB disk; the internal disk is never touched
 (exit 0)
 
 $ python3 tools/installer/j313_installer.py windows-iso --language Russian
-Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)
-  language: Russian; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
+Phase W: Windows 11 ARM64 ISO from Microsoft (language chosen by the user)
+  language: Russian; method: api; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.
   [dry-run] would ask the user to read the terms and type ACCEPT
-  [dry-run] curl -fsSL --max-time 60 https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
-  [dry-run] open https://www.microsoft.com/ru-ru/software-download/windows11arm64    # user selects the multi-edition Arm64 ISO + Russian, starts the download
-  [dry-run] wait up to 120 min for a new *Arm64*.iso in /Users/pavel/Downloads
+  [dry-run] curl https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
+  [dry-run] read edition id (multi-edition ISO for Arm64), endpoint and download script from the page
+  [dry-run] new session id; register it like the page does (ov-df.microsoft.com/mdt.js)
+  [dry-run] getskuinformationbyproductedition -> SKU id for Russian
+  [dry-run] GetProductDownloadLinksBySku -> one https Arm64 .iso link (valid 24 h)
+  [dry-run] curl -fL -C - -o /Users/pavel/Downloads/<Win11_..._Arm64.iso> <signed link>
+  [dry-run] on ErrorSettings.SentinelReject or any API change: fall back to the browser path
   [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse
 (exit 0)
 
@@ -250,15 +254,19 @@ Phase F: partition (only inside the free extent after the Asahi ESP)
 [dry-run] write /Volumes/WINESP/J313-TARGET.txt
 [dry-run] write /Volumes/WINDOWS/J313-TARGET.txt
 [dry-run] write /Users/pavel/Library/Application Support/j313-windows-installer/receipt.json
-  INSTALL_ID=8307F671D62F (pass to: media --install-id 8307F671D62F)
-Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)
-  language: Russian; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
+  INSTALL_ID=D4254F7546D4 (pass to: media --install-id D4254F7546D4)
+Phase W: Windows 11 ARM64 ISO from Microsoft (language chosen by the user)
+  language: Russian; method: api; official page: https://www.microsoft.com/ru-ru/software-download/windows11arm64
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.
   [dry-run] would ask the user to read the terms and type ACCEPT
-  [dry-run] curl -fsSL --max-time 60 https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
-  [dry-run] open https://www.microsoft.com/ru-ru/software-download/windows11arm64    # user selects the multi-edition Arm64 ISO + Russian, starts the download
-  [dry-run] wait up to 120 min for a new *Arm64*.iso in /Users/pavel/Downloads
+  [dry-run] curl https://www.microsoft.com/en-us/software-download/windows11arm64    # published SHA-256 for Russian 64-bit
+  [dry-run] read edition id (multi-edition ISO for Arm64), endpoint and download script from the page
+  [dry-run] new session id; register it like the page does (ov-df.microsoft.com/mdt.js)
+  [dry-run] getskuinformationbyproductedition -> SKU id for Russian
+  [dry-run] GetProductDownloadLinksBySku -> one https Arm64 .iso link (valid 24 h)
+  [dry-run] curl -fL -C - -o /Users/pavel/Downloads/<Win11_..._Arm64.iso> <signed link>
+  [dry-run] on ErrorSettings.SentinelReject or any API change: fall back to the browser path
   [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse
 Phase G: media (erases one external USB disk; the internal disk is never touched)
   bundle verified (31 files)

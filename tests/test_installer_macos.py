@@ -82,7 +82,7 @@ class FakeExecutor(inst.Executor):
         return plistlib.dumps({"Content": p[1], "VolumeName": p[2],
                                "PartitionMapPartitionOffset": p[3], "Size": p[4]})
 
-    def action(self, argv, why):
+    def action(self, argv, why, shown=None):
         if not self.execute:
             self.out.append("[dry-run] " + " ".join(argv))
             return
@@ -477,3 +477,101 @@ class BootstrapTests(unittest.TestCase):
         text = self.script.read_text()
         self.assertIn("J313_RELEASE_SHA256 must pin the release archive", text)
         self.assertIn("release archive SHA-256 mismatch", text)
+
+
+PAGE_API_FIXTURE = (PAGE_FIXTURE % ("0" * 64, "B" * 64)).replace(
+    "<html><body>",
+    '<html><body><select><option value="" selected>Select edition</option>'
+    '<option value="3816">Windows 11 (multi-edition ISO for Arm64) </option></select>'
+    '<input id="endpoint-svc" type="hidden" value="https://www.microsoft.com/software-download-connector/api/"/>'
+    '<script src="/foxtrot/etc.clientlibs/sds/components/content/sdsbase/v1/sdsbase/clientlibs/site.X.min.js"></script>')
+SCRIPT_FIXTURE = ('h=this._url+this._query.action+"?profile\\x3d606624d44113\\x26ProductEditionId\\x3d";'
+                  'k="https://ov-df.microsoft.com/mdt.js?instanceId\\x3d560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175\\x26pageId";')
+
+
+class ApiDownloadTests(unittest.TestCase):
+    def test_discovery(self):
+        cfg = wm.discover(PAGE_API_FIXTURE)
+        self.assertEqual(cfg["edition"], "3816")
+        self.assertTrue(cfg["script"].startswith("https://www.microsoft.com/foxtrot/"))
+        cfg.update(wm.discover_script(SCRIPT_FIXTURE))
+        self.assertEqual(cfg["profile"], "606624d44113")
+        self.assertIn("SKU=undefined", wm.sku_url(cfg, "s"))
+        self.assertIn("ProductEditionId=undefined&SKU=27190", wm.links_url(cfg, "s", "27190"))
+
+    def test_sku_and_option_parsing(self):
+        skus = {"Skus": [{"Id": "27190", "Language": "Russian", "ProductDisplayName": "Windows 11 ARM 64 26H2"},
+                         {"Id": "1", "Language": "Thai"}]}
+        self.assertEqual(wm.sku_for(skus, "Russian")[0], "27190")
+        uri, _ = wm.download_option({"ProductDownloadOptions": [
+            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret",
+             "DownloadType": 2}]})
+        self.assertEqual(wm.iso_name(uri), "Win11_26H2_Russian_Arm64.iso")
+        self.assertNotIn("secret", wm.redact(uri))
+        with self.assertRaisesRegex(wm.MediaError, "not an Arm64 ISO"):
+            wm.download_option({"ProductDownloadOptions": [{"Uri": "https://x/Win11_x64.iso"}]})
+
+    def test_sentinel_reject_is_reported(self):
+        with self.assertRaisesRegex(wm.MediaError, "refused the scripted request"):
+            wm.download_option({"Errors": [{"Key": "ErrorSettings.SentinelReject", "Value": "715-123130"}]})
+
+    def _api_executor(self, downloads, iso_bytes, links_reply):
+        page = PAGE_API_FIXTURE.replace("0" * 64, hashlib.sha256(iso_bytes).hexdigest().upper())
+        test = self
+
+        class ApiExecutor(FakeExecutor):
+            def query(self, argv):
+                if argv[0] != "curl":
+                    return super().query(argv)
+                url = argv[-1]
+                self.queries.append(argv)
+                if url.endswith("/en-us/software-download/windows11arm64"):
+                    return page
+                if url.endswith(".min.js"):
+                    return SCRIPT_FIXTURE
+                if "mdt.js" in url:
+                    return ""
+                if "getskuinformationbyproductedition" in url:
+                    return json.dumps({"Skus": [{"Id": "27190", "Language": "Russian", "ProductDisplayName": "W"}]})
+                if "GetProductDownloadLinksBySku" in url:
+                    test.assertIn("SKU=27190", url)
+                    return json.dumps(links_reply)
+                raise AssertionError(url)
+
+            def action(self, argv, why, shown=None):
+                self.performed.append(argv)
+                if shown:
+                    self.out.append(shown)
+                if argv[0] == "curl":
+                    Path(argv[argv.index("-o") + 1]).write_bytes(iso_bytes)
+                elif argv[0] == "open":
+                    (downloads / "Win11_26H2_Russian_Arm64.iso").write_bytes(iso_bytes)
+                else:
+                    raise AssertionError(argv)
+
+            def write_file(self, path, data, why):
+                self.out.append(f"recorded {path}")
+
+        return ApiExecutor()
+
+    def run_execute(self, links_reply, iso_bytes=b"iso bytes"):
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads = Path(tmp)
+            ex = self._api_executor(downloads, iso_bytes, links_reply)
+            rc, out = run(["--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                           "--downloads", str(downloads), "--timeout-min", "1"], ex)
+        return rc, out, ex
+
+    def test_api_path_downloads_and_verifies(self):
+        rc, out, ex = self.run_execute({"ProductDownloadOptions": [
+            {"Uri": "https://software.download.prss.microsoft.com/x/Win11_26H2_Russian_Arm64.iso?t=secret"}]})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verified", out)
+        self.assertNotIn("secret", out)
+        self.assertEqual([a[0] for a in ex.performed], ["curl"])
+
+    def test_sentinel_reject_falls_back_to_browser(self):
+        rc, out, ex = self.run_execute({"Errors": [{"Key": "ErrorSettings.SentinelReject"}]})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("falling back to the official page", out)
+        self.assertEqual([a[0] for a in ex.performed], ["open"])

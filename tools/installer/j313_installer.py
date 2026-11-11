@@ -154,8 +154,8 @@ class Executor:
     def query_bytes(self, argv: list[str]) -> bytes:
         return subprocess.run(argv, check=True, capture_output=True).stdout
 
-    def action(self, argv: list[str], why: str) -> None:
-        text = " ".join(shlex.quote(a) for a in argv)
+    def action(self, argv: list[str], why: str, shown: str | None = None) -> None:
+        text = shown or " ".join(shlex.quote(a) for a in argv)
         if not self.execute:
             self.say(f"  [dry-run] {text}    # {why}")
             return
@@ -596,14 +596,56 @@ def cmd_uninstall(args, manifest, ex: Executor) -> int:
     return 0
 
 
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+
+def fetch(ex: Executor, url: str, referer: str | None = None) -> str:
+    argv = ["curl", "-fsS", "--proto", "=https", "--max-time", "120", "-A", UA]
+    if referer:
+        argv += ["-e", referer]
+    return ex.query(argv + [url])
+
+
+def api_download(args, ex: Executor, label: str) -> Path:
+    """Scripted path: the official page's own requests, then a resumable curl of the ISO."""
+    page_en = wm.PAGE.format(locale="en-us")
+    cfg = wm.discover(fetch(ex, page_en))
+    cfg.update(wm.discover_script(fetch(ex, cfg["script"], page_en)))
+    session = str(uuid.uuid4())
+    fetch(ex, wm.fingerprint_url(cfg, session), page_en)
+    sku, product = wm.sku_for(json.loads(fetch(ex, wm.sku_url(cfg, session), page_en)), label)
+    ex.say(f"  Microsoft SKU {sku}: {product} ({label})")
+    uri, expires = wm.download_option(json.loads(fetch(ex, wm.links_url(cfg, session, sku), page_en)))
+    dest = args.downloads / wm.iso_name(uri)
+    ex.say(f"  link valid until {expires or 'unknown'} UTC -> {dest}")
+    argv = ["curl", "-fL", "--proto", "=https", "--retry", "3", "-C", "-", "-A", UA, "-o", str(dest), uri]
+    shown = " ".join(argv[:-1] + [wm.redact(uri)])
+    ex.action(argv, "download the Windows 11 Arm64 ISO from Microsoft (several GB, resumable)", shown=shown)
+    return dest
+
+
+def browser_download(args, ex: Executor, url: str) -> Path:
+    started = time.time()
+    ex.action(["open", url], "official download page in the user's browser")
+    deadline = started + args.timeout_min * 60
+    while True:
+        partial = [p for p in args.downloads.iterdir() if p.suffix in (".download", ".crdownload", ".part")]
+        ready = wm.find_downloaded_iso(args.downloads, started)
+        if ready and not partial:
+            return ready[-1]
+        if time.time() > deadline:
+            raise InstallerError("no finished Arm64 ISO appeared in the downloads folder in time")
+        time.sleep(10)
+
+
 def cmd_windows_iso(args, manifest, ex: Executor) -> int:
-    ex.say("Phase W: Windows 11 ARM64 ISO from Microsoft's official page (language chosen by the user)")
+    ex.say("Phase W: Windows 11 ARM64 ISO from Microsoft (language chosen by the user)")
     try:
         label = wm.resolve_language(args.language)
     except wm.MediaError as exc:
         raise InstallerError(str(exc)) from exc
     url = wm.page_url(label)
-    ex.say(f"  language: {label}; official page: {url}")
+    ex.say(f"  language: {label}; method: {args.method}; official page: {url}")
     ex.say(f"  Microsoft states the download is governed by its Terms of Use: {wm.TERMS}")
     ex.say("  Windows itself is licensed by the Microsoft Software License Terms shown in Windows Setup/OOBE.")
     if args.execute and not args.accept_microsoft_terms:
@@ -611,36 +653,38 @@ def cmd_windows_iso(args, manifest, ex: Executor) -> int:
             raise InstallerError("read the terms and pass --accept-microsoft-terms yourself (never set by this script)")
         if input("  Type ACCEPT if you have read and accept Microsoft's Terms of Use: ").strip() != "ACCEPT":
             raise InstallerError("Microsoft's terms were not accepted")
-    elif not args.execute:
-        ex.say("  [dry-run] would ask the user to read the terms and type ACCEPT")
+    page_en = wm.PAGE.format(locale="en-us")
     if not args.execute:
-        ex.say(f"  [dry-run] curl -fsSL --max-time 60 {wm.PAGE.format(locale='en-us')}    # published SHA-256 for {label} 64-bit")
-        if not args.iso:
-            ex.say(f"  [dry-run] open {url}    # user selects the multi-edition Arm64 ISO + {label}, starts the download")
-            ex.say(f"  [dry-run] wait up to {args.timeout_min} min for a new *Arm64*.iso in {args.downloads}")
+        ex.say("  [dry-run] would ask the user to read the terms and type ACCEPT")
+        ex.say(f"  [dry-run] curl {page_en}    # published SHA-256 for {label} 64-bit")
+        if args.iso:
+            pass
+        elif args.method == "api":
+            ex.say("  [dry-run] read edition id (multi-edition ISO for Arm64), endpoint and download script from the page")
+            ex.say("  [dry-run] new session id; register it like the page does (ov-df.microsoft.com/mdt.js)")
+            ex.say(f"  [dry-run] getskuinformationbyproductedition -> SKU id for {label}")
+            ex.say("  [dry-run] GetProductDownloadLinksBySku -> one https Arm64 .iso link (valid 24 h)")
+            ex.say(f"  [dry-run] curl -fL -C - -o {args.downloads}/<Win11_..._Arm64.iso> <signed link>")
+            ex.say("  [dry-run] on ErrorSettings.SentinelReject or any API change: fall back to the browser path")
+        else:
+            ex.say(f"  [dry-run] open {url}; wait up to {args.timeout_min} min for a new *Arm64*.iso in {args.downloads}")
         ex.say("  [dry-run] sha256 of the ISO must equal Microsoft's published value; otherwise refuse")
         return 0
-    # The hash table is read from the en-us page: its row labels are the English language names.
-    page = ex.query(["curl", "-fsSL", "--max-time", "60", wm.PAGE.format(locale="en-us")])
     try:
-        expected = wm.hash_for(page, label)
+        expected = wm.hash_for(fetch(ex, page_en), label)
     except wm.MediaError as exc:
         raise InstallerError(f"cannot read Microsoft's hash table: {exc}") from exc
     ex.say(f"  Microsoft-published SHA-256 ({label} 64-bit): {expected}")
     iso = args.iso
+    if iso is None and args.method == "api":
+        try:
+            iso = api_download(args, ex, label)
+        except (wm.MediaError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            ex.say(f"  scripted download failed: {exc}")
+            ex.say("  falling back to the official page in the browser")
+            iso = None
     if iso is None:
-        started = time.time()
-        ex.action(["open", url], "official download page in the user's browser")
-        deadline = started + args.timeout_min * 60
-        while True:
-            partial = [p for p in args.downloads.iterdir() if p.suffix in (".download", ".crdownload", ".part")]
-            ready = wm.find_downloaded_iso(args.downloads, started)
-            if ready and not partial:
-                iso = ready[-1]
-                break
-            if time.time() > deadline:
-                raise InstallerError("no finished Arm64 ISO appeared in the downloads folder in time")
-            time.sleep(10)
+        iso = browser_download(args, ex, url)
     actual = sha256_file(iso).upper()
     if actual != expected:
         raise InstallerError(f"{iso} SHA-256 {actual} != Microsoft's {expected}; refusing to use it")
@@ -724,6 +768,8 @@ def build_parser() -> argparse.ArgumentParser:
     win.add_argument("--iso", type=Path, help="an already downloaded ISO to verify instead of waiting")
     win.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
     win.add_argument("--timeout-min", type=int, default=120)
+    win.add_argument("--method", choices=("api", "browser"), default="api",
+                     help="api: the page's own requests via curl (falls back to browser); browser: you click")
     guided = sub.add_parser("guided")
     guided.add_argument("--disk", default="disk0")
     guided.add_argument("--bundle", type=Path, required=True)
@@ -735,6 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     guided.add_argument("--iso", type=Path)
     guided.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
     guided.add_argument("--timeout-min", type=int, default=120)
+    guided.add_argument("--method", choices=("api", "browser"), default="api")
     guided.set_defaults(install_id="", edition_index=0, wim=None)
     return parser
 

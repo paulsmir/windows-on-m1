@@ -231,27 +231,52 @@ Source: <https://www.microsoft.com/en-us/software-download/windows11arm64>, read
 - Terms: "governed by the Microsoft Terms of Use for this website". There is no
   click-through on the page.
 
-Chosen design (`windows-iso`, `tools/installer/windows_media.py`), "assisted official
-download":
+Chosen design (`windows-iso --method api`, the default; `tools/installer/windows_media.py`).
+The user chose option (b) on 2026-11-11.
 
-- The script shows the Terms of Use link. It requires the person to type `ACCEPT`, or to
-  pass `--accept-microsoft-terms` themselves. The script never sets this flag.
-- It opens the official page for the chosen language in the user's browser
-  (`ru-ru`, `en-gb`, …). The user picks the Arm64 ISO and the language and starts the
-  download.
-- It waits for a finished `*Arm64*.iso` in `~/Downloads`; partial `.download`,
+- The person running the installer accepts Microsoft's Terms of Use: they type `ACCEPT`,
+  or pass `--accept-microsoft-terms` themselves. The script never sets this flag.
+- The script repeats the official page's own requests with curl, following the page's
+  script `sdsbase/.../site.*.min.js`, read 2026-11-11. It reproduces the observable
+  request sequence only; no Microsoft code is copied:
+  1. Discover from the live page the edition id (option "Windows 11 (multi-edition ISO
+     for Arm64)", currently 3816), the `endpoint-svc` URL and the script URL. From the
+     script, read `profile` (currently 606624d44113) and the fingerprint `instanceId`.
+  2. Create a new session UUID and register it as the page does: `GET
+     https://ov-df.microsoft.com/mdt.js?instanceId=…&pageId=si&session_id=<session>`.
+  3. `getskuinformationbyproductedition?profile=…&ProductEditionId=3816&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID=…`
+     returns the SKU for the chosen language.
+  4. `GetProductDownloadLinksBySku?profile=…&ProductEditionId=undefined&SKU=<sku>&…`
+     returns exactly one https `*Arm64*.iso` link, valid for 24 h.
+  5. `curl -fL -C - --retry 3` saves the ISO to `~/Downloads`. The signed query string is
+     never printed.
+- If Microsoft refuses (`ErrorSettings.SentinelReject`) or the page or API changes, the
+  script falls back automatically to the browser path (`--method browser`). The browser
+  path opens the official page in the chosen language, the user clicks download, and the
+  script waits for a finished `*Arm64*.iso` in `~/Downloads`; partial `.download`,
   `.crdownload` and `.part` files block it.
-- It reads the hash table from the en-us page and accepts the ISO only if its SHA-256
-  equals the value Microsoft publishes for that language. Otherwise it refuses.
+- On either path, the ISO is accepted only if its SHA-256 equals the value the en-us page
+  publishes for that language ("Hash values for the ISO files for Each Language").
+  Otherwise the script refuses.
 - The Windows licence itself is accepted by the user in Setup/OOBE, as usual.
 
-Options **not** implemented, because they need the user's decision:
+Verified live from the development Mac on 2026-11-11 (metadata only, no ISO):
 
-- (b) Scripting the `GetProductDownloadLinksBySku` flow directly. It is undocumented and
-  session/anti-automation gated. It can break or be blocked without notice, and it is a
-  grey zone with respect to the site's terms.
-- (c) Third-party fetchers (for example Fido) or UUP-based builders. These are unofficial
-  tools or mirrors.
+- the hash table parses to all 38 languages;
+- edition, endpoint, profile and instance discovery works on the live page and script;
+- `getskuinformationbyproductedition` returned 38 SKUs, "Windows 11 ARM 64 26H2
+  26300.9457" (Russian SKU 27190).
+
+The `GetProductDownloadLinksBySku` call was **not** executed from the development session:
+the session's safety classifier blocked it. Its reply shape is taken from the page script
+(`ProductDownloadOptions[].Uri`, `DownloadType`, `DownloadExpirationDatetime`,
+`Errors[].Key`) and covered by fixtures only. This is checkpoint H10.
+
+Risks of option (b): the API is undocumented and anti-automation gated, so Microsoft can
+change or block it without notice. The hash check and the browser fallback bound the
+consequence to "the user clicks once".
+
+Not implemented: (c) third-party fetchers (Fido) or UUP-based builders.
 
 The edition is chosen with `--edition` (default "Windows 11 Pro"). After mounting the
 verified ISO it is resolved to an index from the `install.wim` XML. Activation depends
@@ -264,8 +289,8 @@ on the user's licence.
 - The 1TR boot-policy change: Apple requires the machine owner's credentials in 1TR.
 - Booting the USB stick, removing it afterwards, and powering on the J313.
 - The OOBE account.
-- Choosing the ISO and language on Microsoft's page and clicking download (section 4a). The
-  installer opens the page and verifies the result against Microsoft's published hash.
+- Only when Microsoft refuses the scripted request: choosing the ISO on Microsoft's page and
+  clicking download (browser fallback, section 4a).
 - GPU and native ANS boot (phase J): blocked by the missing working-profile image.
 
 ## 6. Unverified points: hardware checkpoints, in order
@@ -302,10 +327,14 @@ on the user's licence.
    in the bootstrap invocation or in a signed release manifest. Also whether drivers
    keep test-signing certificates (testsigning on) or get production-signed. Nothing is
    published; this session publishes nothing.
-8. Windows download: keep the assisted official download (current design), or accept
-   option (b) or (c) from section 4a.
+8. Windows download: decided 2026-11-11, option (b): scripted API with browser fallback.
 9. The default edition (`Windows 11 Pro`) and whether to ask for it interactively.
 
-Additional hardware checkpoints for the bootstrap: H8, Microsoft's live page still
-carries the hash table in the parsed form (tested on a synthetic fixture only); H9, the
-browser download lands in `~/Downloads` with an `Arm64` file name.
+Additional checkpoints for the bootstrap:
+
+- H8: the live hash table parses. Passed on 2026-11-11 (38/38); re-checked at every run by
+  construction.
+- H9: in the browser fallback, the download lands in `~/Downloads` with an `Arm64` file
+  name.
+- H10: `GetProductDownloadLinksBySku` answers a scripted session with one Arm64 link and
+  no `SentinelReject`. Not executed yet.

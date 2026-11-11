@@ -10,9 +10,10 @@
 #      SHA-256 pin, then every file in its SHA256SUMS;
 #   3. if the Asahi UEFI-only boot entry is absent, offers to start the official Asahi
 #      installer (you answer its prompts, then finish in 1TR and run this script again);
-#   4. runs the guided installer: preflight, stage-esp, partition, Windows ISO from
-#      Microsoft's official page in your language (hash-checked against Microsoft's
-#      published value), installer USB.  Each disk write asks you to type its token.
+#   4. runs the guided installer: preflight, stage-esp, partition, Windows ISO in your
+#      language downloaded from Microsoft by the official page's own requests (browser
+#      fallback if Microsoft refuses; hash-checked against Microsoft's published value), installer USB.
+#      Each disk write asks you to type its token.
 set -eu
 
 REPO_URL=${J313_REPO_URL:-https://github.com/paulsmir/windows-on-m1.git}

@@ -116,3 +116,102 @@ def find_downloaded_iso(downloads: Path, since: float) -> list[Path]:
     return sorted((p for p in downloads.glob("*.iso")
                    if p.stat().st_mtime >= since and "arm64" in p.name.lower()),
                   key=lambda p: p.stat().st_mtime)
+
+
+# --------------------------------------------------------------------------- scripted download
+#
+# The same requests the official page makes from its own script (sdsbase site.js, read
+# 2026-11-11), reproduced with curl:
+#   1. session id = random UUID; the page registers it by loading
+#      https://ov-df.microsoft.com/mdt.js?instanceId=<id>&pageId=si&session_id=<session>
+#   2. <endpoint-svc>getskuinformationbyproductedition?profile=<p>&ProductEditionId=<edition>
+#      &SKU=undefined&friendlyFileName=undefined&Locale=<locale>&sessionID=<session>
+#      -> {"Skus": [{"Id", "Language", "LocalizedLanguage", "ProductDisplayName", ...}]}
+#      (verified live 2026-11-11: 38 SKUs, "Windows 11 ARM 64 26H2 26300.9457")
+#   3. <endpoint-svc>GetProductDownloadLinksBySku?profile=<p>&ProductEditionId=undefined
+#      &SKU=<sku>&friendlyFileName=undefined&Locale=<locale>&sessionID=<session>
+#      -> {"ProductDownloadOptions": [{"Uri", "DownloadType", ...}], "DownloadExpirationDatetime"}
+#      or {"Errors": [{"Key": "ErrorSettings.SentinelReject", ...}]} when Microsoft refuses.
+#      (shape from the page script; not called from the development session)
+# Edition id, script URL, profile and fingerprint instance are discovered from the live page
+# each run; nothing below is a hard-coded secret.
+
+API_DEFAULT = "https://www.microsoft.com/software-download-connector/api/"
+EDITION_LABEL = "multi-edition ISO for Arm64"
+
+
+def discover(page_html: str) -> dict:
+    """Edition id, endpoint and script URL from the official page."""
+    edition = re.findall(r'<option value="(\d+)">([^<]*)</option>', page_html)
+    ids = [value for value, text in edition if EDITION_LABEL.lower() in text.lower()]
+    if len(ids) != 1:
+        raise MediaError(f"expected one '{EDITION_LABEL}' edition on the page, found {len(ids)}")
+    endpoint = re.search(r'id="endpoint-svc"[^>]*value="(https://[^"]+)"', page_html)
+    script = re.findall(r'src="([^"]*/sdsbase/[^"]*\.js)"', page_html)
+    if not script:
+        raise MediaError("the page no longer loads the sdsbase download script")
+    return {"edition": ids[0], "endpoint": endpoint.group(1) if endpoint else API_DEFAULT,
+            "script": "https://www.microsoft.com" + script[0] if script[0].startswith("/") else script[0]}
+
+
+def discover_script(js: str) -> dict:
+    profile = re.findall(r"profile\\x3d([0-9a-f]+)", js)
+    instance = re.findall(r"instanceId\\x3d([0-9a-f-]{36})", js)
+    if not profile or not instance:
+        raise MediaError("the download script no longer carries the profile / fingerprint instance")
+    return {"profile": profile[0], "instance": instance[0]}
+
+
+def sku_url(cfg: dict, session: str, locale: str = "en-US") -> str:
+    return (f"{cfg['endpoint']}getskuinformationbyproductedition?profile={cfg['profile']}"
+            f"&ProductEditionId={cfg['edition']}&SKU=undefined&friendlyFileName=undefined"
+            f"&Locale={locale}&sessionID={session}")
+
+
+def links_url(cfg: dict, session: str, sku: str, locale: str = "en-US") -> str:
+    return (f"{cfg['endpoint']}GetProductDownloadLinksBySku?profile={cfg['profile']}"
+            f"&ProductEditionId=undefined&SKU={sku}&friendlyFileName=undefined"
+            f"&Locale={locale}&sessionID={session}")
+
+
+def fingerprint_url(cfg: dict, session: str) -> str:
+    return f"https://ov-df.microsoft.com/mdt.js?instanceId={cfg['instance']}&pageId=si&session_id={session}"
+
+
+def _errors(reply: dict) -> None:
+    errors = reply.get("Errors") or []
+    if errors:
+        keys = ", ".join(str(e.get("Key")) for e in errors)
+        if "SentinelReject" in keys:
+            raise MediaError(f"Microsoft refused the scripted request ({keys}); use the browser path")
+        raise MediaError(f"Microsoft returned errors: {keys}")
+
+
+def sku_for(reply: dict, label: str) -> tuple[str, str]:
+    """(SKU id, product display name) for the page language label."""
+    _errors(reply)
+    found = [s for s in reply.get("Skus", []) if s.get("Language") == label]
+    if len(found) != 1:
+        raise MediaError(f"expected one SKU for '{label}', found {len(found)}")
+    return str(found[0]["Id"]), str(found[0].get("ProductDisplayName", ""))
+
+
+def download_option(reply: dict) -> tuple[str, str]:
+    """(https URI, expiry) of the single ISO option."""
+    _errors(reply)
+    options = [o for o in reply.get("ProductDownloadOptions", []) if str(o.get("Uri", "")).startswith("https://")]
+    if len(options) != 1:
+        raise MediaError(f"expected one download option, found {len(options)}")
+    uri = options[0]["Uri"]
+    name = uri.split("?", 1)[0].rsplit("/", 1)[-1]
+    if not name.lower().endswith(".iso") or "arm64" not in name.lower():
+        raise MediaError(f"download option is not an Arm64 ISO: {name}")
+    return uri, str(reply.get("DownloadExpirationDatetime", ""))
+
+
+def iso_name(uri: str) -> str:
+    return uri.split("?", 1)[0].rsplit("/", 1)[-1]
+
+
+def redact(uri: str) -> str:
+    return uri.split("?", 1)[0] + ("?<signed>" if "?" in uri else "")
