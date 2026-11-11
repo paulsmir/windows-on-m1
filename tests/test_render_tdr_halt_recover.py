@@ -81,8 +81,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   struct { APPLE_AGX_MEMORY_OBJECT DataObjects[2]; } Initdata;
   KEVENT WorkIdle;
   struct {
-    struct { ULONG PendingFence;
-             struct { APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG Config; } Runtime; } QueueProvider;
+    struct { ULONG PendingFence; APPLE_AGX_G13_QUEUE_RUNTIME Runtime; } QueueProvider;
+    APPLE_AGX_BACKEND_BOOL BindingReady;
     APPLE_AGX_BACKEND_BOOL LastEventMessageValid;
     unsigned char LastEventMessage[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
   } Provider;
@@ -134,8 +134,10 @@ APPLE_AGX_ASC_RESULT AppleAgxAscSend(const APPLE_AGX_ASC_IO *io, APPLE_AGX_ASC_U
   }
   return (APPLE_AGX_ASC_RESULT)send_result;
 }
-/* The unchanged routine is modelled: its preconditions and its writes. */
-static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(void *context,
+/* The unchanged routine behind Io.Recover (AppleAgxPlatformQueueRecover ->
+ * AdmissionTransportRecover) is modelled: its preconditions and writes. The
+ * real queue runtime (apple_agx_g13_queue_runtime.c) calls it. */
+static APPLE_AGX_BACKEND_BOOL ModelTransportRecover(void *context,
     APPLE_AGX_BACKEND_U32 fence, APPLE_AGX_BACKEND_U32 kind) {
   ADMISSION_PLATFORM_RUNTIME *r = context;
   assert(r == model && r->Resetting == 1 && worker_idle && irql == PASSIVE_LEVEL);
@@ -150,6 +152,10 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(void *context,
 static APPLE_AGX_BACKEND_U32 queue_words[3][3]; /* done, write, stamp */
 static APPLE_AGX_BACKEND_BOOL ReadU32(void *c, volatile APPLE_AGX_BACKEND_U32 *a,
                                       APPLE_AGX_BACKEND_U32 *v) {
+  assert(c == model); *v = *a; return APPLE_AGX_BACKEND_TRUE;
+}
+static APPLE_AGX_BACKEND_BOOL QueueReadU32(void *c, const volatile APPLE_AGX_BACKEND_U32 *a,
+                                           APPLE_AGX_BACKEND_U32 *v) {
   assert(c == model); *v = *a; return APPLE_AGX_BACKEND_TRUE;
 }
 @@BODIES@@
@@ -169,9 +175,23 @@ static void setup(int observe, int recover) {
   runtime.Initdata.DataObjects[1].CpuAddress = region_c;
   runtime.Initdata.DataObjects[1].Length = sizeof(region_c);
   runtime.Provider.QueueProvider.PendingFence = 0x51u;
-  runtime.Provider.QueueProvider.Runtime.Config.Compute.GpuDonePointer = &queue_words[2][0];
-  runtime.Provider.QueueProvider.Runtime.Config.Compute.CpuWritePointer = &queue_words[2][1];
-  runtime.Provider.QueueProvider.Runtime.Config.Compute.Stamp = &queue_words[2][2];
+  runtime.Provider.BindingReady = 1;
+  {
+    /* A hung standalone compute job: published to write 2, done at 1. */
+    APPLE_AGX_G13_QUEUE_RUNTIME *q = &runtime.Provider.QueueProvider.Runtime;
+    q->Phase = AppleAgxG13QueueRuntimeComputeSubmitted;
+    q->PendingFence = 0x51u; q->ComputeTerminal = APPLE_AGX_BACKEND_TRUE;
+    q->Config.HasCompute = APPLE_AGX_BACKEND_TRUE;
+    q->Config.Compute.RingCapacity = 64u;
+    q->Config.Compute.GpuDonePointer = &queue_words[2][0];
+    q->Config.Compute.CpuWritePointer = &queue_words[2][1];
+    q->Config.Compute.Stamp = &queue_words[2][2];
+    q->ComputePending.ExpectedDonePointer = 2u;
+    q->ComputePending.ExpectedStamp = 0x81u;
+    q->Io.Context = &runtime; q->Io.Recover = ModelTransportRecover;
+    q->Io.ReadU32 = QueueReadU32;
+    queue_words[2][0] = 1u; queue_words[2][1] = 2u;
+  }
   runtime.TransportIo.ReadU32 = ReadU32;
   clock_ms = 1000u; irql = PASSIVE_LEVEL; worker_idle = 1; ack_after_polls = -1;
   ack_at_send = 1; routine_result = 1; send_result = 0u;
@@ -196,13 +216,18 @@ int main(void) {
 
   /* Both switches off: nothing at all. */
   setup(0, 0); run();
-  assert(sends == 0 && all_zero(&adapter.GpuReset, sizeof(adapter.GpuReset)));
+  assert(sends == 0 && routine_calls == 0 &&
+         all_zero(&adapter.GpuReset, sizeof(adapter.GpuReset)));
+  assert(!runtime.Provider.QueueProvider.Runtime.RecoveryPending &&
+         runtime.Provider.QueueProvider.Runtime.RecoveredFaults == 0u);
 
   /* Observe alone (H0): ack counted in TdrHaltAcked, no routine, v7 zero. */
   setup(1, 0); runtime.FirmwareRecoveries = 2; status_words[4] = 2u; run();
   assert(sends == 1 && routine_calls == 0 && o->Acked && runtime.TdrHaltAcked == 1);
   assert(sent_payload == ((0x85ull << 48) | 2u) && sent_endpoint == 0x21u);
   assert(all_zero(r, sizeof(*r)) && !runtime.TdrRecoverArmed);
+  assert(!runtime.Provider.QueueProvider.Runtime.RecoveryPending &&
+         runtime.Provider.QueueProvider.Runtime.RecoveredFaults == 0u);
   /* H0 keeps its full 1000 ms poll when not acknowledged. */
   setup(1, 0); ack_at_send = 0; run();
   assert(!o->Acked && o->AckMs == ADMISSION_TDR_HALT_OBSERVE_POLL_MS && runtime.TdrHaltAcked == 0);
@@ -216,6 +241,11 @@ int main(void) {
   assert(r->Recover == ADMISSION_TDR_HALT_RECOVER_RAN && r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_NONE);
   assert(r->HostCount == 2u && r->Fence == 0x51u && r->ResumeWritten == 1u && r->RecoverMs == 3u);
   assert(r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING && runtime.TdrRecoverArmed);
+  assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_OK);
+  assert(runtime.Provider.QueueProvider.Runtime.RecoveryPending &&
+         runtime.Provider.QueueProvider.Runtime.RecoveredFaults == 1u &&
+         runtime.Provider.QueueProvider.Runtime.LastRecoveredEventKind ==
+             ADMISSION_TDR_HOST_HALT_EVENT_KIND);
   assert(r->AfterResume[0] == 3u && r->AfterResume[2] == 0u && r->AfterResume[3] == 1u);
   assert(r->HaltedZeroMs == 0u && r->ResumeClearMs == ADMISSION_TDR_RECOVER_NEVER);
   assert(r->Samples == 1u && r->QuiesceEnd == 0u);
@@ -248,6 +278,30 @@ int main(void) {
          ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED);
   runtime.Resetting = 0;
 
+  /* The firmware retires the dropped entry after the resume: the reset's
+   * provider poll (CheckTimeout) retires the job as Recovered, the wait ends
+   * and the adapter reset that returns success classifies outcome 2. */
+  setup(0, 1); run();
+  assert(r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING);
+  runtime.Resetting = 1;
+  {
+    APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION done;
+    APPLE_AGX_G13_QUEUE_RUNTIME *q = &runtime.Provider.QueueProvider.Runtime;
+    assert(AppleAgxG13QueueRuntimeCheckTimeout(q, 5000ull) == AppleAgxG13QueueRuntimeResultOk);
+    assert(!AppleAgxG13QueueRuntimeTakeCompletion(q, &done));
+    queue_words[2][0] = 2u;  /* done == write; the stamp was never written */
+    assert(AppleAgxG13QueueRuntimeCheckTimeout(q, 5001ull) == AppleAgxG13QueueRuntimeResultOk);
+    assert(AppleAgxG13QueueRuntimeTakeCompletion(q, &done));
+    assert(done.Fence == 0x51u && done.Status == AppleAgxG13QueueCompletionRecovered);
+  }
+  adapter.GpuReset.RetirementBefore.Captured = 1u;
+  adapter.GpuReset.RetirementBefore.QueueMask = 4u;
+  AdmissionTdrRecoverQuiesceSample(&runtime, &adapter.GpuReset, 0u, TRUE);
+  assert(r->QuiesceEnd == 1u && r->HungQueue == 2u && r->HungDone == 2u && r->HungWrite == 2u);
+  r->Outcome = AdmissionTdrHaltRecoverOutcome(r, ADMISSION_GPU_RESET_ADAPTER, 1u);
+  assert(r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_RESET_SUCCEEDED);
+  runtime.Resetting = 0;
+
   /* The poll is shortened by the routine's 100 ms so the bound stays H0's. */
   setup(0, 1); ack_at_send = 0; run();
   assert(sends == 1 && routine_calls == 0 && !o->Acked);
@@ -257,6 +311,8 @@ int main(void) {
          r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED);
   assert(status_words[8] == 0u && status_words[12] == 0u && !runtime.TdrRecoverArmed);
   assert(runtime.TdrHaltAcked == 0 && runtime.FirmwareRecoveries == 0);
+  assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_NOT_CALLED &&
+         !runtime.Provider.QueueProvider.Runtime.RecoveryPending);
 
   /* Send failed: no routine. */
   setup(0, 1); send_result = AppleAgxAscResultTimeout; run();
@@ -280,12 +336,28 @@ int main(void) {
   assert(o->Observe == ADMISSION_TDR_HALT_OBSERVE_SKIPPED);
   setup(0, 1); runtime.Initdata.DataObjects[1].Length = ADMISSION_REGIONC_PENDING_STAMPS_OFFSET; run();
   assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  /* The queue runtime entry's InvalidState conditions, the forwarder's
+   * BindingReady and the routine's fence match: no halt either. */
+  setup(0, 1); runtime.Provider.QueueProvider.Runtime.Phase = AppleAgxG13QueueRuntimeReady; run();
+  assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  setup(0, 1); runtime.Provider.QueueProvider.Runtime.PendingFence = 0x50u; run();
+  assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  setup(0, 1); runtime.Provider.QueueProvider.Runtime.Io.Recover = NULL; run();
+  assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  setup(0, 1); runtime.Provider.QueueProvider.Runtime.ChannelRecoveryFailed = 1; run();
+  assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  setup(0, 1); runtime.Provider.BindingReady = 0; run();
+  assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
+  assert(routine_calls == 0 && !runtime.Provider.QueueProvider.Runtime.RecoveryPending);
 
   /* Acknowledged but the routine refused: counted once, still halted. */
   setup(0, 1); routine_result = 0; run();
   assert(sends == 1 && routine_calls == 1 && runtime.TdrHaltAcked == 1 &&
          runtime.FirmwareRecoveries == 0);
   assert(r->ResumeWritten == 0u && r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED);
+  assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_RESET_FAILED &&
+         !runtime.Provider.QueueProvider.Runtime.RecoveryPending &&
+         runtime.Provider.QueueProvider.Runtime.RecoveredFaults == 0u);
   assert(r->AfterResume[2] == 1u && !runtime.TdrRecoverArmed);
 
   /* Both switches: one halt, one routine call. */
@@ -324,6 +396,7 @@ class TdrHaltRecover(unittest.TestCase):
                             '-I', str(RENDER / 'include'), '-I', str(SHARED / 'include'),
                             str(tmp / 'r1.c'), str(RENDER / 'src' / 'render_gpu_fault.c'),
                             str(SHARED / 'src' / 'apple_agx_g13_codec.c'),
+                            str(SHARED / 'src' / 'apple_agx_g13_queue_runtime.c'),
                             '-o', str(tmp / 'r1')], check=True)
             out = subprocess.run([str(tmp / 'r1')], check=True, capture_output=True,
                                  text=True, timeout=60).stdout
@@ -348,8 +421,15 @@ class TdrHaltRecover(unittest.TestCase):
         self.assertLess(recorded.index('AdmissionTdrHaltRecoverOutcome('),
                         recorded.index('AdmissionRecordGpuReset(context);'))
         observe = body(BACKEND, 'AdmissionPlatformRuntimeTdrHaltObserve')
-        self.assertEqual(observe.count('AdmissionTransportRecover('), 1)
+        # R1B: through the queue runtime entry only; never the routine directly.
+        self.assertNotIn('AdmissionTransportRecover(', observe)
+        self.assertEqual(observe.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
         self.assertIn('runtime->QueueIo.Recover = AdmissionTransportRecover;', BACKEND)
+        # Switch off (and Wom1TdrHaltObserve alone): the entry sits in the
+        # recover-only branch, after the recover == NULL return paths.
+        self.assertLess(observe.index('if (recover != NULL) {\n    skip ='),
+                        observe.index('AppleAgxG13QueueRuntimeRecoverHostHalt('))
+        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
 
 
 if __name__ == '__main__':

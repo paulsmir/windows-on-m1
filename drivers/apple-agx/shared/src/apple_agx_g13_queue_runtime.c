@@ -1155,6 +1155,24 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(
   return AppleAgxG13QueueRuntimeResultOk;
 }
 
+APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeRecoverHostHalt(
+    APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, APPLE_AGX_BACKEND_U32 EventKind) {
+  if (Runtime == APPLE_AGX_G13_QUEUE_RUNTIME_NULL)
+    return AppleAgxG13QueueRuntimeResultInvalidArgument;
+  if ((Runtime->Phase != AppleAgxG13QueueRuntimeSubmitted &&
+       Runtime->Phase != AppleAgxG13QueueRuntimeComputeSubmitted) ||
+      Runtime->PendingFence == 0u ||
+      Runtime->Io.Recover == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Runtime->ChannelRecoveryFailed)
+    return AppleAgxG13QueueRuntimeResultInvalidState;
+  if (!Runtime->Io.Recover(Runtime->Io.Context, Runtime->PendingFence, EventKind))
+    return AppleAgxG13QueueRuntimeResultResetFailed;
+  ++Runtime->RecoveredFaults;
+  Runtime->LastRecoveredEventKind = EventKind;
+  Runtime->RecoveryPending = APPLE_AGX_BACKEND_TRUE;
+  return AppleAgxG13QueueRuntimeResultOk;
+}
+
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeHandleEvent(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, const unsigned char *Message,
     APPLE_AGX_BACKEND_U32 MessageBytes) {

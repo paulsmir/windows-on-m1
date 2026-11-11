@@ -980,6 +980,109 @@ static void TestFirmwareTimeoutRecovers(void) {
   assert(fixture.IoState.Quiesces == 1u);
 }
 
+/* TDR-3H-R1B: a host halt (no firmware event) is resumed through the same
+ * Io.Recover and sets RecoveryPending in the same step, so a job the
+ * firmware dropped retires once every published queue reaches done ==
+ * write, always as Recovered (never Success, stamps or not); nothing
+ * retires while a queue is short of its end; a refused resume changes
+ * nothing; without a submitted job Io.Recover is never called. */
+static void TestHostHaltRecovers(void) {
+  TEST_FIXTURE fixture;
+  APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
+  APPLE_AGX_G13_QUEUE_RUNTIME_COMPLETION completion;
+  unsigned char event[APPLE_AGX_G13_EVENT_MESSAGE_SIZE];
+  int stamps;
+
+  for (stamps = 0; stamps < 2; ++stamps) {
+    TestInitialize(&fixture);
+    fixture.Runtime.Io.Recover = TestRecover;
+    submission = TestSubmission(&fixture, 70u);
+    assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+           AppleAgxG13QueueRuntimeResultOk);
+    assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+           AppleAgxG13QueueRuntimeResultOk);
+    assert(fixture.IoState.Recovers == 1u && fixture.IoState.RecoverKind == 0x85u);
+    assert(fixture.Runtime.RecoveryPending && fixture.Runtime.RecoveredFaults == 1u &&
+           fixture.Runtime.LastRecoveredEventKind == 0x85u &&
+           !fixture.Runtime.RecoveredTimeoutValid);
+    assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime, &completion));
+    /* (b) one queue short of its end: pending, no completion. */
+    fixture.TaDone = fixture.TaWrite;
+    if (stamps) {
+      fixture.TaStamp = submission.Ta.ExpectedStamp;
+      fixture.D3Stamp = submission.D3.ExpectedStamp;
+    }
+    assert(AppleAgxG13QueueRuntimeCheckTimeout(&fixture.Runtime, 5001ULL) ==
+           AppleAgxG13QueueRuntimeResultOk);
+    assert(!AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime, &completion));
+    /* (a) every published queue retired: Recovered, never Success. */
+    fixture.D3Done = fixture.D3Write;
+    assert(AppleAgxG13QueueRuntimeCheckTimeout(&fixture.Runtime, 5002ULL) ==
+           AppleAgxG13QueueRuntimeResultOk);
+    assert(AppleAgxG13QueueRuntimeTakeCompletion(&fixture.Runtime, &completion));
+    assert(completion.Fence == 70u &&
+           completion.Status == AppleAgxG13QueueCompletionRecovered);
+    assert(fixture.Runtime.Phase == AppleAgxG13QueueRuntimeReady &&
+           fixture.IoState.Quiesces == 0u);
+  }
+
+  /* An earlier firmware Timeout that never retired: same step again. */
+  TestInitialize(&fixture);
+  fixture.Runtime.Io.Recover = TestRecover;
+  submission = TestSubmission(&fixture, 71u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  memset(event, 0, sizeof(event));
+  PutU32(event, (unsigned int)AppleAgxG13EventTimeout);
+  assert(AppleAgxG13QueueRuntimeHandleEvent(&fixture.Runtime, event,
+                                            sizeof(event)) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.Runtime.RecoveryPending && fixture.Runtime.RecoveredTimeoutValid);
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(fixture.IoState.Recovers == 2u && fixture.Runtime.RecoveredFaults == 2u &&
+         fixture.Runtime.RecoveredTimeoutValid);
+
+  /* (c) the resume refused: ResetFailed, no state change. */
+  TestInitialize(&fixture);
+  fixture.Runtime.Io.Recover = TestRecover;
+  fixture.IoState.FailRecover = 1u;
+  submission = TestSubmission(&fixture, 72u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultResetFailed);
+  assert(fixture.IoState.Recovers == 1u && !fixture.Runtime.RecoveryPending &&
+         fixture.Runtime.RecoveredFaults == 0u &&
+         fixture.Runtime.LastRecoveredEventKind == 0u &&
+         fixture.Runtime.Phase == AppleAgxG13QueueRuntimeSubmitted);
+
+  /* (d) nothing submitted, no fence, no Io.Recover, channel recovery
+   * failed: InvalidState and Io.Recover is never called. */
+  TestInitialize(&fixture);
+  fixture.Runtime.Io.Recover = TestRecover;
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(NULL, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultInvalidArgument);
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultInvalidState);
+  submission = TestSubmission(&fixture, 73u);
+  assert(AppleAgxG13QueueRuntimeSubmit(&fixture.Runtime, &submission) ==
+         AppleAgxG13QueueRuntimeResultOk);
+  fixture.Runtime.PendingFence = 0u;
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultInvalidState);
+  fixture.Runtime.PendingFence = 73u;
+  fixture.Runtime.ChannelRecoveryFailed = APPLE_AGX_BACKEND_TRUE;
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultInvalidState);
+  fixture.Runtime.ChannelRecoveryFailed = APPLE_AGX_BACKEND_FALSE;
+  fixture.Runtime.Io.Recover = NULL;
+  assert(AppleAgxG13QueueRuntimeRecoverHostHalt(&fixture.Runtime, 0x85u) ==
+         AppleAgxG13QueueRuntimeResultInvalidState);
+  assert(fixture.IoState.Recovers == 0u && !fixture.Runtime.RecoveryPending &&
+         fixture.Runtime.RecoveredFaults == 0u);
+}
+
 static void TestReadFailureCannotMasqueradeAsZeroPointer(void) {
   TEST_FIXTURE fixture;
   APPLE_AGX_G13_QUEUE_RUNTIME_SUBMISSION submission;
@@ -1011,6 +1114,7 @@ unsigned AppleAgxG13QueueRuntimeContractTests(void) {
   TestPartialTransportFailureFaultsWithoutFence();
   TestReadFailureCannotMasqueradeAsZeroPointer();
   TestFirmwareTimeoutRecovers();
+  TestHostHaltRecovers();
   return QueueRuntimeFailures;
 }
 

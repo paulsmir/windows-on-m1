@@ -147,7 +147,8 @@ HALT_NOT_SENT = 0xffffffff
 # HostCount, Fence, ResumeWritten, RecoverMs, Outcome, QuiesceEnd, HaltedZeroMs,
 # ResumeClearMs, ReHaltMs, QuiesceEndMs, Samples, EventsAfter, LastEventKind,
 # HungQueue, HungDone, HungWrite, HungStamp, HungExpectedStamp, AfterResume[4],
-# AtQuiesceEnd[4], HungReadMask, Reserved.
+# AtQuiesceEnd[4], HungReadMask, QueueResult (TDR-3H-R1B:
+# AppleAgxG13QueueRuntimeRecoverHostHalt's result).
 HALT_RECOVER = struct.Struct('<30I')
 RESET_V7 = RESET_V6 + HALT_RECOVER.size
 HALT_RECOVER_STATES = ('off', 'ran', 'skipped')
@@ -155,6 +156,8 @@ HALT_RECOVER_SKIPS = ('none', 'halt-not-sent', 'send-failed', 'not-acknowledged'
 HALT_RECOVER_OUTCOMES = ('none', 'pending', 'reset-succeeded', 'resumed-job-silent',
                          'still-halted', 'not-acknowledged', 'skipped', 'unobserved')
 HALT_RECOVER_QUEUES = ('ta', '3d', 'compute')
+HALT_RECOVER_QUEUE_RESULTS = ('not-called', 'ok', 'invalid-state', 'reset-failed',
+                              'invalid-argument')
 RECOVER_NEVER = 0xffffffff
 RECOVER_EVENT_UNDECODED = 0xfffffffe
 FAILURE_CLASSES = ('none', 'F1', 'F2', 'F3')
@@ -374,9 +377,10 @@ def decode_halt_recover(data, offset):
     (state, skip, host_count, fence, resumed, recover_ms, outcome, quiesce_end,
      halted_zero_ms, resume_clear_ms, rehalt_ms, quiesce_end_ms, samples,
      events, last_kind, queue, done, write, stamp, expected_stamp) = words[:20]
-    read_mask = words[28]
+    read_mask, queue_result = words[28], words[29]
     if (state >= len(HALT_RECOVER_STATES) or skip >= len(HALT_RECOVER_SKIPS) or
-            outcome >= len(HALT_RECOVER_OUTCOMES)):
+            outcome >= len(HALT_RECOVER_OUTCOMES) or
+            queue_result >= len(HALT_RECOVER_QUEUE_RESULTS)):
         raise ValueError('invalid halt recovery state')
     result = {'recover': HALT_RECOVER_STATES[state]}
     if state == 0:
@@ -389,6 +393,7 @@ def decode_halt_recover(data, offset):
     result.update(
         skip_reason=HALT_RECOVER_SKIPS[skip], host_count_n=host_count,
         fence=f'{fence:#x}', resume_written=bool(resumed), recover_ms=recover_ms,
+        queue_result=HALT_RECOVER_QUEUE_RESULTS[queue_result],
         outcome=HALT_RECOVER_OUTCOMES[outcome])
     if state == 2:
         if skip == 0:
