@@ -110,6 +110,7 @@ int main(void) {
   r->Samples = 1001u; r->EventsAfter = 2u; r->LastEventKind = 4u;
   r->HungQueue = 2u; r->HungDone = 1u; r->HungWrite = 2u; r->HungStamp = 0x80u;
   r->HungExpectedStamp = 0x81u; r->HungReadMask = 7u;
+  r->QueueResult = ADMISSION_TDR_RECOVER_QUEUE_OK;
   r->AfterResume[0] = 4u; r->AfterResume[1] = 0u; r->AfterResume[2] = 0u; r->AfterResume[3] = 1u;
   r->AtQuiesceEnd[0] = 4u; r->AtQuiesceEnd[1] = 1u; r->AtQuiesceEnd[2] = 0u;
   r->AtQuiesceEnd[3] = 0u;
@@ -133,6 +134,8 @@ def recover_words(**fields):
              'halted_zero_ms resume_clear_ms rehalt_ms quiesce_end_ms samples events '
              'last_kind queue done write stamp expected_stamp').split()
     words = [0] * 30
+    if 'queue_result' in fields:
+        words[29] = fields.pop('queue_result')
     for name, value in fields.items():
         words[names.index(name)] = value
     return words
@@ -148,7 +151,8 @@ class ReceiptV7(unittest.TestCase):
         self.assertTrue(reset['tdr_halt_observe']['acked'])
         self.assertEqual(reset['tdr_halt_recover'], {
             'recover': 'ran', 'skip_reason': 'none', 'host_count_n': 3, 'fence': '0x51',
-            'resume_written': True, 'recover_ms': 1, 'outcome': 'resumed-job-silent',
+            'resume_written': True, 'recover_ms': 1, 'queue_result': 'ok',
+            'outcome': 'resumed-job-silent',
             'after_resume': {'halt_count': 4, 'halted': 0, 'resume': 1},
             'halted_zero_ms': 0, 'resume_clear_ms': 4, 'rehalt_ms': None, 'samples': 1001,
             'events_after_resume': {'count': 2, 'last': 'timeout'},
@@ -175,16 +179,18 @@ class ReceiptV7(unittest.TestCase):
         self.assertEqual(DECODER.decode_reset(data)['tdr_halt_recover'], {
             'recover': 'skipped', 'skip_reason': 'not-acknowledged', 'host_count_n': 1,
             'fence': '0x40', 'resume_written': False, 'recover_ms': 0,
-            'outcome': 'not-acknowledged'})
+            'queue_result': 'not-called', 'outcome': 'not-acknowledged'})
         # Acknowledged, routine refused: still halted, nothing armed.
         DECODER.HALT_RECOVER.pack_into(data, DECODER.RESET_V6, *recover_words(
-            recover=1, outcome=4, halted_zero_ms=0xffffffff, resume_clear_ms=0xffffffff,
+            recover=1, outcome=4, queue_result=3, halted_zero_ms=0xffffffff, resume_clear_ms=0xffffffff,
             rehalt_ms=0xffffffff, quiesce_end_ms=0xffffffff, last_kind=0xffffffff,
             queue=0xffffffff))
         recover = DECODER.decode_reset(data)['tdr_halt_recover']
-        self.assertEqual((recover['outcome'], recover['halted_zero_ms'], recover['quiesce_end'],
-                          recover['events_after_resume'], recover['hung_queue']),
-                         ('still-halted', None, None, {'count': 0, 'last': None}, None))
+        self.assertEqual((recover['outcome'], recover['queue_result'], recover['halted_zero_ms'],
+                          recover['quiesce_end'], recover['events_after_resume'],
+                          recover['hung_queue']),
+                         ('still-halted', 'reset-failed', None, None,
+                          {'count': 0, 'last': None}, None))
         DECODER.HALT_RECOVER.pack_into(data, DECODER.RESET_V6, *recover_words(
             recover=1, resumed=1, outcome=7, events=1, last_kind=0xfffffffe,
             queue=0, quiesce_end_ms=0xffffffff))
@@ -193,7 +199,8 @@ class ReceiptV7(unittest.TestCase):
                           recover['hung_queue']['done'], recover['quiesce_end_ms']),
                          ('unobserved', 'undecoded', None, None))
         for words in (recover_words(recover=3), recover_words(recover=2, skip=0),
-                      recover_words(recover=1, outcome=8), recover_words(recover=2, skip=4)):
+                      recover_words(recover=1, outcome=8), recover_words(recover=2, skip=4),
+                      recover_words(recover=1, queue_result=5)):
             bad = blank(7, DECODER.RESET_V7)
             DECODER.HALT_RECOVER.pack_into(bad, DECODER.RESET_V6, *words)
             with self.assertRaises(ValueError):
@@ -220,6 +227,8 @@ class ReceiptV7(unittest.TestCase):
                          list(range(len(DECODER.HALT_RECOVER_OUTCOMES))))
         self.assertEqual(values('ADMISSION_TDR_HALT_SKIP_'),
                          list(range(len(DECODER.HALT_SKIP_REASONS))))
+        self.assertEqual(values('ADMISSION_TDR_RECOVER_QUEUE_'),
+                         list(range(len(DECODER.HALT_RECOVER_QUEUE_RESULTS))))
         self.assertIn('#define ADMISSION_TDR_HOST_HALT_EVENT_KIND 0x85u', header)
 
 

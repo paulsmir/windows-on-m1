@@ -363,7 +363,8 @@ typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
  * when the firmware acknowledged it (halt_count == N + 1), the existing
  * firmware-halted recovery routine of the Timeout/Fault event path
  * (AdmissionTransportRecover: clear the pending stamps, halted = 0,
- * resume = 1). The unchanged reset follows; its quiescence wait is the
+ * resume = 1), through AppleAgxG13QueueRuntimeRecoverHostHalt (R1B), which
+ * also sets the queue runtime's RecoveryPending. The unchanged reset follows; its quiescence wait is the
  * observation window. Not acknowledged, send failed or ownership refused:
  * no write beyond the halt message itself. Rewritten by every
  * ResetFromTimeout while the switch is on; all zero while it is off.
@@ -390,6 +391,12 @@ typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
 #define ADMISSION_TDR_RECOVER_NO_QUEUE 0xffffffffu
 #define ADMISSION_TDR_RECOVER_NO_EVENT 0xffffffffu
 #define ADMISSION_TDR_RECOVER_EVENT_UNDECODED 0xfffffffeu
+/* R1B: AppleAgxG13QueueRuntimeRecoverHostHalt's result. */
+#define ADMISSION_TDR_RECOVER_QUEUE_NOT_CALLED 0u
+#define ADMISSION_TDR_RECOVER_QUEUE_OK 1u
+#define ADMISSION_TDR_RECOVER_QUEUE_INVALID_STATE 2u
+#define ADMISSION_TDR_RECOVER_QUEUE_RESET_FAILED 3u
+#define ADMISSION_TDR_RECOVER_QUEUE_INVALID_ARGUMENT 4u
 /* EventKind the recovery routine records for a host halt (Wom1GpuFault
  * event, Wom1FirmwareRecovery last kind): the RTKit halt message type,
  * outside the firmware's event kinds (APPLE_AGX_G13_EVENT_KIND). */
@@ -415,7 +422,7 @@ typedef struct _ADMISSION_GPU_TDR_HALT_RECOVER {
   unsigned int AfterResume[4];  /* right after the routine returned */
   unsigned int AtQuiesceEnd[4]; /* end of the reset's quiescence wait */
   unsigned int HungReadMask;    /* Hung* read: bit 0 stamp, 1 done, 2 write */
-  unsigned int Reserved;
+  unsigned int QueueResult;     /* ADMISSION_TDR_RECOVER_QUEUE_* (R1B) */
 } ADMISSION_GPU_TDR_HALT_RECOVER;
 /* Bound of the halted wait inside AdmissionTransportRecover (its own 100 ms
  * deadline, unchanged). With Wom1TdrHaltRecover the ack poll is shortened by

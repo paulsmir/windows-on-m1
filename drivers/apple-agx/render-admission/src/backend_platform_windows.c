@@ -11441,7 +11441,9 @@ static VOID AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *runtime
  * sent and acknowledged (AdmissionTdrHaltRecoverStep), the unchanged
  * recovery routine of the firmware Timeout/Fault event path,
  * AdmissionTransportRecover (Asahi gpu.rs recover(): clear the pending
- * stamps, halted = 0, resume = 1). It increments FirmwareRecoveries, which
+ * stamps, halted = 0, resume = 1), entered since TDR-3H-R1B through the
+ * queue runtime (AppleAgxG13QueueRuntimeRecoverHostHalt), which also sets
+ * RecoveryPending so a dropped job can retire. It increments FirmwareRecoveries, which
  * is the host count's increment for this halt; TdrHaltAcked counts only an
  * acknowledged halt the routine did not resume. The halt is not sent when
  * the routine could not run afterwards (no pending fence, RegionC pending
@@ -11456,6 +11458,8 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   const APPLE_AGX_MEMORY_OBJECT *regionC;
   const volatile ULONG *status;
   ADMISSION_GPU_TDR_HALT_RECOVER *recover = NULL;
+  APPLE_AGX_G13_QUEUE_RUNTIME *queue;
+  APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
   LARGE_INTEGER interval;
   ULONGLONG start;
   ULONGLONG now;
@@ -11527,12 +11531,20 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   Observe->Before[2] = status[0x20u / 4u];
   Observe->Before[3] = status[0x30u / 4u];
   if (recover != NULL) {
-    /* The routine's own preconditions (AdmissionTransportRecover), read
-     * while the worker is idle: without them no halt is sent. */
+    /* The preconditions of AppleAgxG13QueueRuntimeRecoverHostHalt, of the
+     * provider forwarder (BindingReady) and of AdmissionTransportRecover
+     * (provider fence == the queue runtime's fence it passes on, RegionC
+     * pending stamps), read while the worker is idle: without them no halt
+     * is sent. */
+    queue = &runtime->Provider.QueueProvider.Runtime;
     fence = runtime->Provider.QueueProvider.PendingFence;
     regionC = &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
     recover->Fence = fence;
-    if (fence == 0u || regionC->CpuAddress == NULL ||
+    if (fence == 0u || queue->PendingFence != fence ||
+        (queue->Phase != AppleAgxG13QueueRuntimeSubmitted &&
+         queue->Phase != AppleAgxG13QueueRuntimeComputeSubmitted) ||
+        queue->Io.Recover == NULL || queue->ChannelRecoveryFailed ||
+        !runtime->Provider.BindingReady || regionC->CpuAddress == NULL ||
         ADMISSION_REGIONC_PENDING_STAMPS_OFFSET > regionC->Length ||
         ADMISSION_REGIONC_PENDING_STAMPS_BYTES >
             regionC->Length - ADMISSION_REGIONC_PENDING_STAMPS_OFFSET) {
@@ -11603,8 +11615,21 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
     } else {
       recover->Recover = ADMISSION_TDR_HALT_RECOVER_RAN;
       start = AdmissionPlatformNowMs();
-      if (AdmissionTransportRecover(runtime, fence,
-              ADMISSION_TDR_HOST_HALT_EVENT_KIND) != APPLE_AGX_BACKEND_FALSE) {
+      /* TDR-3H-R1B: resume and RecoveryPending are one step (the queue
+       * runtime owns it; Io.Recover -> AppleAgxPlatformQueueRecover ->
+       * AdmissionTransportRecover is the event path's routine, unchanged). */
+      queued = AppleAgxG13QueueRuntimeRecoverHostHalt(
+          &runtime->Provider.QueueProvider.Runtime,
+          ADMISSION_TDR_HOST_HALT_EVENT_KIND);
+      recover->QueueResult =
+          queued == AppleAgxG13QueueRuntimeResultOk
+              ? ADMISSION_TDR_RECOVER_QUEUE_OK
+              : queued == AppleAgxG13QueueRuntimeResultInvalidState
+                    ? ADMISSION_TDR_RECOVER_QUEUE_INVALID_STATE
+                    : queued == AppleAgxG13QueueRuntimeResultResetFailed
+                          ? ADMISSION_TDR_RECOVER_QUEUE_RESET_FAILED
+                          : ADMISSION_TDR_RECOVER_QUEUE_INVALID_ARGUMENT;
+      if (queued == AppleAgxG13QueueRuntimeResultOk) {
         now = AdmissionPlatformNowMs();
         recover->RecoverMs = (ULONG)(now - start);
         recover->ResumeWritten = 1u;
