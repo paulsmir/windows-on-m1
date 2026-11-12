@@ -1,0 +1,239 @@
+"""Offline contract tests for the external display / Type-C work
+(docs/drivers/tb-extdisplay/DESIGN.md)."""
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from tb_extdisplay import adt as adtmod  # noqa: E402
+from tb_extdisplay import extract_contract, hpm_decode  # noqa: E402
+from tb_extdisplay.stage0_hpm_readout import ReadOnlyBus, smbus_block_read, snapshot  # noqa: E402
+
+COMMON = ROOT / "drivers/apple-extdisplay/common"
+CONTRACT = ROOT / "config/j313-tb-extdisplay.json"
+LIVE_ADT = Path(os.environ.get(
+    "J313_ADT_BIN",
+    "/Volumes/pwdev/public_windows/.worktrees/ans-native/.local/ans-native/ANSDART001-R3/adt.bin"))
+
+
+def _prop(name, value):
+    name_b = name.encode().ljust(32, b"\0")
+    pad = (-len(value)) % 4
+    return name_b + struct.pack("<I", len(value)) + value + b"\0" * pad
+
+
+def _node(props, children=()):
+    blob = struct.pack("<II", len(props), len(children))
+    for name, value in props:
+        blob += _prop(name, value)
+    for child in children:
+        blob += child
+    return blob
+
+
+class HostCTests(unittest.TestCase):
+    def test_c_modules_under_sanitizers(self):
+        cc = shutil.which("clang") or shutil.which("cc")
+        self.assertIsNotNone(cc, "a C compiler is required")
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "axd"
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+                            "-Wconversion", "-Wsign-conversion",
+                            "-fsanitize=address,undefined", "-I", str(COMMON / "include"),
+                            str(ROOT / "tests/axd_extdisplay_test.c"),
+                            *[str(p) for p in sorted((COMMON / "src").glob("*.c"))],
+                            "-o", str(binary)], check=True)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("OK", run.stdout)
+
+    def test_common_sources_are_freestanding(self):
+        allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h"}
+        for path in list((COMMON / "src").glob("*.c")) + list((COMMON / "include").glob("*.h")):
+            for line in path.read_text().splitlines():
+                if line.startswith("#include"):
+                    header = line.split()[1].strip('<>"')
+                    self.assertIn(header, allowed, "%s includes %s" % (path.name, header))
+
+
+class AdtParserTests(unittest.TestCase):
+    def test_parses_nested_nodes_and_flagged_lengths(self):
+        child = _node([("name", b"hpm1\0"), ("hpm-iic-addr", struct.pack("<I", 0x3f))])
+        # bit 31 of a property length is a flag, not part of the length
+        flagged = b"weird".ljust(32, b"\0") + struct.pack("<I", 0x80000004) + b"\x01\x02\x03\x04"
+        root = struct.pack("<II", 2, 1) + _prop("name", b"device-tree\0") + flagged + child
+        tree = adtmod.load_adt(root)
+        self.assertEqual(tree.name, "device-tree")
+        self.assertEqual(tree.props["weird"], b"\x01\x02\x03\x04")
+        node = adtmod.find(tree, "/hpm1")
+        self.assertEqual(node.u32("hpm-iic-addr"), 0x3f)
+        self.assertEqual([p for p, _ in adtmod.walk(tree)], ["/hpm1"])
+
+    def test_truncated_blob_is_rejected(self):
+        with self.assertRaises(ValueError):
+            adtmod.load_adt(struct.pack("<II", 1, 0) + b"name")
+
+
+class J313ContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = json.loads(CONTRACT.read_text())
+
+    def test_one_external_pipe_two_ports(self):
+        xbar = self.c["display_crossbar"]
+        self.assertEqual(xbar["ufp_endpoints"], ["dispext0"])
+        self.assertEqual(xbar["dfp_endpoints"], ["atc0", "atc1"])
+        self.assertEqual(self.c["dcpext"]["dp_switch_parent"], "/arm-io/display-crossbar0")
+        self.assertTrue(self.c["dcpext"]["has_rtkit_nub"])
+
+    def test_values_match_asahi_t8103_device_tree(self):
+        # arch/arm64/boot/dts/apple/t8103.dtsi and t8103-jxxx.dtsi (Asahi)
+        self.assertEqual(self.c["dcpext"]["reg"][0]["addr"], "0x271c00000")
+        self.assertEqual(sorted(self.c["dcpext"]["aic_irqs"]), [466, 467, 468, 469])
+        self.assertEqual(self.c["hpm_bus"]["i2c_reg"][0]["addr"], "0x235010000")
+        self.assertEqual(self.c["hpm_bus"]["manager_gpio_pin"], 106)
+        # Same AP GPIO controller as AppleInput's SPI enable pin (D3).
+        apple_input = json.loads((ROOT / "config/j313-apple-input.json").read_text())
+        self.assertEqual(self.c["hpm_bus"]["gpio_reg"][0]["addr"], "0x23c100000")
+        self.assertIn('"base": "0x23c100000"', json.dumps(apple_input, indent=2))
+        ports = self.c["ports"]
+        self.assertEqual([p["hpm"]["i2c_addr"] for p in ports], [0x38, 0x3f])
+        self.assertEqual([p["location"] for p in ports], ["left-back", "left-front"])
+        self.assertEqual([p["dpxbar"]["reg"][0]["addr"] for p in ports], ["0x38304c000", "0x50304c000"])
+        lpdptx = [[r["addr"] for r in p["atc_phy"]["reg"]] for p in ports]
+        self.assertIn("0x383050000", lpdptx[0])
+        self.assertIn("0x503050000", lpdptx[1])
+        self.assertEqual([p["usb_drd"]["reg"][0]["addr"] for p in ports], ["0x382280000", "0x502280000"])
+
+    def test_native_and_tunnelled_dp_paths(self):
+        for idx, port in enumerate(self.c["ports"]):
+            self.assertEqual(port["dpphy_native"]["transport_tunneled"], 0)
+            self.assertEqual(port["dpphy_native"]["dp_switch_dfp_port"], 0)
+            self.assertEqual(port["dpphy_native"]["dp_switch_dfp_endpoint"], idx)
+            self.assertEqual(port["dpphy_native"]["atc_phy"], "/arm-io/atc-phy%d" % idx)
+            self.assertEqual([d["transport_tunneled"] for d in port["dpin_tunneled"]], [1, 1])
+            self.assertEqual([d["dp_switch_dfp_port"] for d in port["dpin_tunneled"]], [1, 2])
+            self.assertEqual(port["hpm"]["acio_parent"], "/arm-io/acio%d" % idx)
+            self.assertEqual(port["acio"]["atc_phy_parent"], "/arm-io/atc-phy%d" % idx)
+            self.assertEqual(port["apciec"]["acio_parent"], "/arm-io/acio%d" % idx)
+            # Both HPMs list transport types 1..5; the DP adapters (dpphy, dpin*)
+            # carry transport-type 5, so DP is offered on both ports.  The
+            # meaning of types 1..4 is not established.
+            self.assertEqual(port["dpphy_native"]["transport_type"], 5)
+            self.assertEqual(port["hpm"]["transports_supported"], [1, 2, 3, 4, 5])
+
+    def test_contract_is_sanitized(self):
+        text = CONTRACT.read_text()
+        for forbidden in ("serial-number", "mac-address", "nonce", "thunderbolt-drom", "unique"):
+            self.assertNotIn(forbidden, text)
+
+    @unittest.skipUnless(LIVE_ADT.exists(), "live J313 adt.bin not present on this host")
+    def test_contract_regenerates_from_live_adt(self):
+        blob = LIVE_ADT.read_bytes()
+        regenerated = extract_contract.extract(blob)
+        self.assertEqual(regenerated, self.c)
+
+
+class HpmEvidenceMapTests(unittest.TestCase):
+    def setUp(self):
+        self.regmap = hpm_decode.load_map()
+
+    def test_verified_registers_match_c_header(self):
+        header = (COMMON / "include/axd_hpm.h").read_text()
+        for reg in self.regmap["registers"]:
+            if reg["evidence"] == "verified-source" and reg["name"] != "INT_EVENT1":
+                self.assertIn("AXD_HPM_REG_%s 0x%02xu" % (reg["name"], reg["addr"]), header)
+        self.assertIn("AXD_HPM_REG_INT_EVENT1 0x14u", header)
+        self.assertIn("AXD_HPM_IRQ_WIDTH 9u", header)
+
+    def test_no_policy_field_is_verified_yet(self):
+        # DESIGN.md U1: until TBX-S0 or a fetched primary source verifies them,
+        # every DP/HPD field must stay unusable for policy.
+        for field in self.regmap["fields"]:
+            self.assertNotIn(field["evidence"], hpm_decode.VERIFIED, field["name"])
+
+    def test_decoder_refuses_unverified_fields(self):
+        snap = {"registers": {"0x5f": "0301000000", "0x1a": "01000000"}}
+        result = hpm_decode.decode(snap, self.regmap)
+        self.assertEqual(result["decoded"], [])
+        self.assertTrue(any(r["field"] == "dp_connection" for r in result["refused"]))
+        shown = hpm_decode.decode(snap, self.regmap, show_hypothesis=True)
+        values = {r["field"]: (r["value"], r["verified"]) for r in shown["decoded"]}
+        self.assertEqual(values["data_connection"], (1, False))
+        self.assertEqual(values["orientation_flipped"], (1, False))
+        self.assertEqual(values["dp_connection"], (1, False))
+        self.assertNotIn("hpd_level", values)
+
+    def test_verified_field_requires_bit_position(self):
+        bad = json.loads(json.dumps(self.regmap))
+        bad["fields"].append({"register": "DATA_STATUS", "name": "x", "bit": None,
+                              "width": None, "evidence": "verified-hardware"})
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(bad, f)
+        try:
+            with self.assertRaises(ValueError):
+                hpm_decode.load_map(Path(f.name))
+        finally:
+            os.unlink(f.name)
+
+
+class Stage0ReadoutTests(unittest.TestCase):
+    class FakeBus:
+        def __init__(self):
+            self.reads = []
+
+        def read_reg(self, addr, reg, nbytes):
+            self.reads.append((addr, reg, nbytes))
+            return bytes([nbytes - 1]) + bytes(range(nbytes - 1))
+
+        def write_reg(self, *a):  # must never be reached
+            raise AssertionError("write reached the bus")
+
+    def test_readout_is_read_only_and_strips_length_byte(self):
+        fake = self.FakeBus()
+        bus = ReadOnlyBus(fake)
+        with self.assertRaises(PermissionError):
+            bus.write_reg(0x3f, 0x08, b"SSPS")
+        contract = json.loads(CONTRACT.read_text())
+        result = snapshot(bus, contract, 1, hpm_decode.load_map())
+        self.assertEqual(result["i2c_addr"], 0x3f)
+        self.assertEqual(result["errors"], {})
+        self.assertEqual(result["registers"]["0x14"], bytes(range(9)).hex())
+        self.assertNotIn("0x09", result["registers"])  # DATA1 mailbox skipped
+        self.assertTrue(all(addr == 0x3f for addr, _, _ in fake.reads))
+
+    def test_short_block_is_reported(self):
+        class Short:
+            def read_reg(self, addr, reg, nbytes):
+                return bytes([1, 0xaa]) + bytes(nbytes - 2)
+        entry = smbus_block_read(Short(), 0x3f, 0x14, 9)
+        self.assertIn("error", entry)
+
+
+class DocumentTests(unittest.TestCase):
+    def test_design_has_required_sections(self):
+        text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()
+        for heading in ("## 1. WINDOWS CONTRACT", "## 2. HARDWARE / ASAHI CONTRACT",
+                        "## 3. TRANSLATION", "## 4. WHAT IS STILL UNKNOWN",
+                        "Ownership", "Thunderbolt", "Proposed changes to the GPU driver"):
+            self.assertIn(heading, text)
+
+    def test_hardware_plan_has_gate_fields(self):
+        text = (ROOT / "docs/drivers/tb-extdisplay/HARDWARE_PLAN.md").read_text()
+        for exp in ("TBX-S0", "TBX-S1", "TBX-S2"):
+            self.assertIn(exp, text)
+        self.assertGreaterEqual(text.count("WHY THIS HYPOTHESIS:"), 3)
+        self.assertGreaterEqual(text.count("Recovery:"), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

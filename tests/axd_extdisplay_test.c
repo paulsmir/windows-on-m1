@@ -1,0 +1,466 @@
+/* SPDX-License-Identifier: MIT */
+/* Host tests for drivers/apple-extdisplay/common (HPM sequencer, DPTX
+ * AP-call responder, DP alt-mode policy). Built by test_tb_extdisplay.py with
+ * -Werror and AddressSanitizer/UndefinedBehaviorSanitizer. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "axd_altmode.h"
+#include "axd_dptx.h"
+#include "axd_hpm.h"
+
+static int failures;
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+      failures++;                                                              \
+    }                                                                          \
+  } while (0)
+
+/* ---------------------------------------------------------------- HPM ---- */
+
+static void FeedRead4(AXD_HPM_CMD *cmd, const char *bytes) {
+  AXD_HPM_IO io;
+  CHECK(AxdHpmCmdNext(cmd, &io));
+  CHECK(io.Kind == AxdHpmIoRead && io.Register == AXD_HPM_REG_CMD1 &&
+        io.Length == 4);
+  AxdHpmCmdComplete(cmd, true, (const uint8_t *)bytes, 4);
+}
+
+static void TestHpmSspsSequence(void) {
+  AXD_HPM_CMD cmd;
+  AXD_HPM_IO io;
+  const uint8_t s0 = AXD_HPM_POWER_STATE_S0;
+  const uint8_t zero[4] = {0, 0, 0, 0};
+
+  memset(&cmd, 0, sizeof(cmd));
+  CHECK(AxdHpmCmdStart(&cmd, "SSPS", &s0, 1, 0, 10) == AxdHpmOk);
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  CHECK(io.Kind == AxdHpmIoWrite && io.Register == 0x09 && io.Length == 1 &&
+        io.WriteData[0] == 0);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  CHECK(io.Kind == AxdHpmIoWrite && io.Register == 0x08 && io.Length == 4 &&
+        memcmp(io.WriteData, "SSPS", 4) == 0);
+  /* Restarting a running command is refused. */
+  CHECK(AxdHpmCmdStart(&cmd, "SSPS", &s0, 1, 0, 10) == AxdHpmBusy);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, "SSPS"); /* still executing */
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  CHECK(io.Kind == AxdHpmIoDelay && io.DelayUs == AXD_HPM_POLL_DELAY_US);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  AxdHpmCmdComplete(&cmd, true, zero, 4);
+  CHECK(cmd.State == AxdHpmCmdDone);
+  CHECK(cmd.Polls == 2);
+  CHECK(!AxdHpmCmdNext(&cmd, &io));
+}
+
+static void TestHpmFailures(void) {
+  AXD_HPM_CMD cmd;
+  AXD_HPM_IO io;
+  const uint8_t out[3] = {0xa1, 0xb2, 0xc3};
+  const uint8_t zero[4] = {0, 0, 0, 0};
+  int i;
+
+  memset(&cmd, 0, sizeof(cmd));
+  CHECK(AxdHpmCmdStart(&cmd, "SS\001S", NULL, 0, 0, 1) ==
+        AxdHpmInvalidParameter);
+  CHECK(AxdHpmCmdStart(&cmd, "SSPS", NULL, 1, 0, 1) == AxdHpmInvalidParameter);
+  CHECK(AxdHpmCmdStart(&cmd, "SSPS", NULL, 0, 65, 1) ==
+        AxdHpmInvalidParameter);
+  CHECK(AxdHpmCmdStart(&cmd, "SSPS", NULL, 0, 0, 0) == AxdHpmInvalidParameter);
+
+  /* "!CMD" in register byte order. */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 0, 5) == AxdHpmOk);
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, "!CMD");
+  CHECK(cmd.State == AxdHpmCmdFailedInvalid);
+
+  /* The byte-reversed form m1n1 compares against is also a failure. */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 0, 5) == AxdHpmOk);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, "DMC!");
+  CHECK(cmd.State == AxdHpmCmdFailedInvalid);
+
+  /* Any other non-zero value is unexpected, never "still running". */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 0, 5) == AxdHpmOk);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, "XXXX");
+  CHECK(cmd.State == AxdHpmCmdFailedUnexpected);
+  CHECK(cmd.LastCmd1 == 0x58585858u);
+
+  /* Bounded polling. */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 0, 3) == AxdHpmOk);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  for (i = 0; i < 3; i++) {
+    FeedRead4(&cmd, "GAID");
+    if (cmd.State == AxdHpmCmdPollDelay) {
+      AxdHpmCmdNext(&cmd, &io);
+      AxdHpmCmdComplete(&cmd, true, NULL, 0);
+    }
+  }
+  CHECK(cmd.State == AxdHpmCmdFailedTimeout);
+  CHECK(cmd.Polls == 3);
+
+  /* Transport error. */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 0, 3) == AxdHpmOk);
+  AxdHpmCmdComplete(&cmd, false, NULL, 0);
+  CHECK(cmd.State == AxdHpmCmdFailedIo);
+
+  /* Output data and its length check. */
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 3, 3) == AxdHpmOk);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, (const char *)zero);
+  CHECK(AxdHpmCmdNext(&cmd, &io));
+  CHECK(io.Kind == AxdHpmIoRead && io.Register == 0x09 && io.Length == 3);
+  AxdHpmCmdComplete(&cmd, true, out, 3);
+  CHECK(cmd.State == AxdHpmCmdDone && cmd.Output[2] == 0xc3);
+
+  CHECK(AxdHpmCmdStart(&cmd, "GAID", NULL, 0, 3, 3) == AxdHpmOk);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, NULL, 0);
+  FeedRead4(&cmd, (const char *)zero);
+  AxdHpmCmdNext(&cmd, &io);
+  AxdHpmCmdComplete(&cmd, true, out, 2);
+  CHECK(cmd.State == AxdHpmCmdFailedIo);
+}
+
+static void TestHpmIrqBitmap(void) {
+  uint8_t ev[AXD_HPM_IRQ_WIDTH] = {0};
+  uint8_t mask[AXD_HPM_IRQ_WIDTH] = {0};
+  uint8_t pend[AXD_HPM_IRQ_WIDTH];
+
+  AxdHpmIrqSet(ev, 0);
+  AxdHpmIrqSet(ev, 71);
+  AxdHpmIrqSet(ev, 72); /* out of range: ignored */
+  CHECK(ev[0] == 0x01 && ev[8] == 0x80);
+  CHECK(AxdHpmIrqTest(ev, 71) && !AxdHpmIrqTest(ev, 72));
+  CHECK(!AxdHpmIrqPending(ev, mask, pend));
+  AxdHpmIrqSet(mask, 71);
+  CHECK(AxdHpmIrqPending(ev, mask, pend));
+  CHECK(pend[8] == 0x80 && pend[0] == 0);
+}
+
+/* --------------------------------------------------------------- DPTX ---- */
+
+static uint32_t Rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+static void Wr32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static void TestDptxTargetAndRates(void) {
+  uint32_t core, atc, die, mbps;
+  uint8_t hpd[AXD_DPTX_SET_HPD_SIZE];
+  uint8_t conn[AXD_DPTX_CONNECT_SIZE];
+
+  CHECK(AxdDptxEncodeTarget(0, 1, 0) == 0x8010u);
+  CHECK(AxdDptxEncodeTarget(0, 4, 0) == 0x8040u); /* lpdptx on M2 HDMI */
+  CHECK(AxdDptxDecodeTarget(0x8010u, &core, &atc, &die));
+  CHECK(core == 0 && atc == 1 && die == 0);
+  CHECK(!AxdDptxDecodeTarget(0x0010u, &core, &atc, &die)); /* not connected */
+  CHECK(!AxdDptxDecodeTarget(0x18010u, &core, &atc, &die));
+
+  CHECK(AxdDpLinkRateMbps(AXD_DP_LINK_RBR, &mbps) && mbps == 1620);
+  CHECK(AxdDpLinkRateMbps(AXD_DP_LINK_HBR, &mbps) && mbps == 2700);
+  CHECK(AxdDpLinkRateMbps(AXD_DP_LINK_HBR2, &mbps) && mbps == 5400);
+  CHECK(AxdDpLinkRateMbps(AXD_DP_LINK_HBR3, &mbps) && mbps == 8100);
+  CHECK(AxdDpLinkRateMbps(0, &mbps) && mbps == 0);
+  CHECK(!AxdDpLinkRateMbps(0x0b, &mbps));
+
+  AxdDptxBuildSetHpd(hpd, true);
+  CHECK(Rd32(hpd + 16) == 1 && Rd32(hpd) == 0);
+  AxdDptxBuildSetHpd(hpd, false);
+  CHECK(Rd32(hpd + 16) == 0);
+  AxdDptxBuildConnect(conn, 0, 0x8010u);
+  CHECK(Rd32(conn) == 0 && Rd32(conn + 4) == 0x8010u);
+}
+
+static void TestDptxApCalls(void) {
+  AXD_DPTX_PORT port;
+  AXD_PHY_OP op;
+  uint8_t req[64], rep[64];
+
+  /* PHY not in a DP mode: nothing may be activated. */
+  AxdDptxPortInit(&port, 0, AXD_DP_LINK_HBR2, false);
+  memset(req, 0xaa, sizeof(req));
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxActivate, req, 8, rep, 8, &op) ==
+        AxdDptxReplied);
+  CHECK(Rd32(rep) == 1 && op.Kind == AxdPhyOpNone && !port.Active);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxGetMaxLaneCount, NULL, 0, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep) == 1);
+
+  /* Pin assignment D: two lanes, HBR2 PHY. */
+  AxdDptxPortInit(&port, 2, AXD_DP_LINK_HBR2, false);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxActivate, req, 8, rep, 8, &op) ==
+        AxdDptxReplied);
+  CHECK(Rd32(rep) == 0 && rep[4] == 0xaa && op.Kind == AxdPhyOpActivate);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxGetMaxLaneCount, NULL, 0, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep) == 0 && Rd32(rep + 16) == 2 && Rd32(rep + 20) == 0);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxGetMaxLinkRate, NULL, 0, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep + 16) == AXD_DP_LINK_HBR2);
+
+  memset(req, 0, sizeof(req));
+  Wr32(req + 16, AXD_DP_LINK_HBR2);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxSetLinkRate, req, 32, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep) == 0 && op.Kind == AxdPhyOpSetLinkRate && op.Value == 5400);
+  Wr32(req + 16, AXD_DP_LINK_HBR3); /* above PHY capability */
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxSetLinkRate, req, 32, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep) == 1 && op.Kind == AxdPhyOpNone);
+  CHECK(port.LinkRateCode == AXD_DP_LINK_HBR2);
+  Wr32(req + 16, 0x0b); /* not a DPCD rate */
+  AxdDptxHandleApCall(&port, AxdDptxSetLinkRate, req, 32, rep, 32, &op);
+  CHECK(Rd32(rep) == 1);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxGetLinkRate, NULL, 0, rep, 32,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep + 16) == AXD_DP_LINK_HBR2);
+
+  memset(req, 0, sizeof(req));
+  Wr32(req + 16, 4); /* more lanes than granted */
+  AxdDptxHandleApCall(&port, AxdDptxSetActiveLaneCount, req, 32, rep, 32, &op);
+  CHECK(Rd32(rep) == 1 && !port.LinkConfigured);
+  Wr32(req + 16, 3); /* never a DP lane count */
+  AxdDptxHandleApCall(&port, AxdDptxSetActiveLaneCount, req, 32, rep, 32, &op);
+  CHECK(Rd32(rep) == 1);
+  Wr32(req + 16, 2);
+  AxdDptxHandleApCall(&port, AxdDptxSetActiveLaneCount, req, 32, rep, 32, &op);
+  CHECK(Rd32(rep) == 0 && Rd32(rep + 16) == 2 && port.LinkConfigured);
+  CHECK(op.Kind == AxdPhyOpNone); /* ATC lanes follow the pin assignment */
+  AxdDptxHandleApCall(&port, AxdDptxGetActiveLaneCount, NULL, 0, rep, 32, &op);
+  CHECK(Rd32(rep + 16) == 2);
+
+  /* Drive settings: fields 5 and 7. */
+  memset(req, 0, sizeof(req));
+  Wr32(req + 32, 2);
+  Wr32(req + 40, 1);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxSetDriveSettings, req, 44, rep, 44,
+                            &op) == AxdDptxReplied);
+  CHECK(Rd32(rep) == 0 && op.Kind == AxdPhyOpSetDrive && op.Value == 2 &&
+        op.Value2 == 1);
+  Wr32(req, 2);
+  AxdDptxHandleApCall(&port, AxdDptxGetDriveSettings, req, 44, rep, 44, &op);
+  CHECK(Rd32(rep) == 2 && Rd32(rep + 32) == 2 && Rd32(rep + 40) == 1);
+  Wr32(req + 32, 4);
+  AxdDptxHandleApCall(&port, AxdDptxSetDriveSettings, req, 44, rep, 44, &op);
+  CHECK(Rd32(rep) == 1 && port.DriveSettings[0] == 2);
+  AxdDptxHandleApCall(&port, AxdDptxGetMaxDriveSettings, NULL, 0, rep, 28,
+                      &op);
+  CHECK(Rd32(rep + 16) == 3 && Rd32(rep + 20) == 3);
+
+  /* HPD comes from the port controller; no HPD pin. */
+  AxdDptxHandleApCall(&port, AxdDptxGetSupportsHpd, NULL, 0, rep, 32, &op);
+  CHECK(Rd32(rep) == 0 && Rd32(rep + 16) == 0);
+
+  /* Unhandled calls are acknowledged and counted. */
+  memset(req, 0x55, sizeof(req));
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxForceHotplugDetect, req, 16, rep,
+                            16, &op) == AxdDptxAckedUnhandled);
+  CHECK(Rd32(rep) == 0 && rep[8] == 0x55 && port.UnhandledCalls == 1 &&
+        port.LastUnhandledCall == AxdDptxForceHotplugDetect);
+
+  /* Short buffers are rejected, not overrun. */
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxGetLinkRate, NULL, 0, rep, 31,
+                            &op) == AxdDptxBadRequest);
+  CHECK(AxdDptxHandleApCall(&port, AxdDptxSetActiveLaneCount, req, 31, rep,
+                            32, &op) == AxdDptxBadRequest);
+
+  /* Deactivate clears the link model. */
+  AxdDptxHandleApCall(&port, AxdDptxDeactivate, req, 8, rep, 8, &op);
+  CHECK(op.Kind == AxdPhyOpDeactivate && !port.Active &&
+        !port.LinkConfigured && port.ActiveLanes == 0);
+
+  /* Standalone (non-ATC) PHY gets an explicit lane operation. */
+  AxdDptxPortInit(&port, 4, AXD_DP_LINK_HBR3, true);
+  memset(req, 0, sizeof(req));
+  Wr32(req + 16, 4);
+  AxdDptxHandleApCall(&port, AxdDptxSetActiveLaneCount, req, 32, rep, 32, &op);
+  CHECK(op.Kind == AxdPhyOpSetLanes && op.Value == 4);
+}
+
+/* ----------------------------------------------------------- alt mode ---- */
+
+static AXD_ACTIONS acts;
+
+static AXD_RESULT Ev(AXD_CONTROLLER *c, AXD_EVENT_KIND k, uint8_t port,
+                     uint32_t a, uint32_t b) {
+  AXD_EVENT e;
+  e.Kind = k;
+  e.Port = port;
+  e.A = a;
+  e.B = b;
+  return AxdControllerHandle(c, &e, &acts);
+}
+
+static int Is(uint32_t i, AXD_ACTION_KIND k, uint8_t port, uint32_t v,
+              uint32_t v2) {
+  return i < acts.Count && acts.Items[i].Kind == k &&
+         acts.Items[i].Port == port && acts.Items[i].Value == v &&
+         acts.Items[i].Value2 == v2;
+}
+
+static void TestAltModeSinglePort(void) {
+  AXD_CONTROLLER c;
+  AXD_PHY_MODE mode;
+  uint32_t lanes;
+
+  CHECK(AxdPinAssignment('C', &mode, &lanes) && mode == AxdPhyDp4 &&
+        lanes == 4);
+  CHECK(AxdPinAssignment('E', &mode, &lanes) && mode == AxdPhyDp4);
+  CHECK(AxdPinAssignment('D', &mode, &lanes) && mode == AxdPhyUsb3Dp2 &&
+        lanes == 2);
+  CHECK(!AxdPinAssignment('A', NULL, NULL));
+  CHECK(!AxdPinAssignment('B', NULL, NULL));
+  CHECK(!AxdPinAssignment('F', NULL, NULL));
+
+  /* Assisted profile: port 0 carries the m1n1 proxy link. */
+  AxdControllerInit(&c, 0x2);
+  CHECK(Ev(&c, AxdEvAttach, 0, 0, 1) == AxdIgnoredDisabledPort);
+  CHECK(acts.Count == 0);
+  CHECK(Ev(&c, AxdEvAttach, 2, 0, 1) == AxdBadEvent);
+
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdRejected); /* not attached */
+  CHECK(Ev(&c, AxdEvAttach, 1, 1, 1) == AxdOk);
+  CHECK(acts.Count == 2 && Is(0, AxdActPhyMode, 1, AxdPhyUsb3, 1) &&
+        Is(1, AxdActUsbLanes, 1, 1, 0));
+  CHECK(Ev(&c, AxdEvDpConfigure, 1, 'A', 0) == AxdRejected);
+  CHECK(Ev(&c, AxdEvDpConfigure, 1, 'D', 0) == AxdOk);
+  CHECK(acts.Count == 2 && Is(0, AxdActPhyMode, 1, AxdPhyUsb3Dp2, 1) &&
+        Is(1, AxdActUsbLanes, 1, 1, 0));
+  CHECK(Ev(&c, AxdEvDpConfigure, 1, 'D', 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvDpConfigure, 1, 'C', 0) == AxdRejected);
+  CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdRejected);
+
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk);
+  CHECK(acts.Count == 3 && Is(0, AxdActXbarRoute, 1, 1, 0) &&
+        Is(1, AxdActDptxConnect, 1, 0x8010u, 0) &&
+        Is(2, AxdActDptxHpd, 1, 1, 0));
+  CHECK(c.PipeOwner == 1 && c.Ports[1].State == AxdPortDpLinkPending);
+  CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdOk);
+  CHECK(acts.Count == 1 && Is(0, AxdActTarget, 1, 1, 0));
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 1) == AxdOk);
+  CHECK(acts.Count == 1 && Is(0, AxdActDptxIrqHpd, 1, 0, 0));
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 0);
+
+  /* HPD low: HPD, release, crossbar, target - in that order. */
+  CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk);
+  CHECK(acts.Count == 4 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
+        Is(1, AxdActDptxRelease, 1, 0, 0) && Is(2, AxdActXbarRelease, 1, 0, 0) &&
+        Is(3, AxdActTarget, 1, 0, 0));
+  CHECK(c.PipeOwner == AXD_NO_PORT &&
+        c.Ports[1].State == AxdPortDpConfigured);
+
+  /* Replug, then unplug the cable: link teardown precedes PHY off. */
+  Ev(&c, AxdEvHpd, 1, 1, 0);
+  Ev(&c, AxdEvLinkResult, 1, 1, 0);
+  CHECK(Ev(&c, AxdEvDetach, 1, 0, 0) == AxdOk);
+  CHECK(acts.Count == 6 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
+        Is(3, AxdActTarget, 1, 0, 0) && Is(4, AxdActPhyMode, 1, AxdPhyOff, 0) &&
+        Is(5, AxdActUsbLanes, 1, 0, 0));
+  CHECK(c.Ports[1].State == AxdPortDetached && c.PipeOwner == AXD_NO_PORT);
+  CHECK(Ev(&c, AxdEvDetach, 1, 0, 0) == AxdOk && acts.Count == 0);
+
+  /* Four-lane DP removes SuperSpeed from the port. */
+  Ev(&c, AxdEvAttach, 1, 0, 1);
+  CHECK(Ev(&c, AxdEvDpConfigure, 1, 'C', 0) == AxdOk);
+  CHECK(Is(0, AxdActPhyMode, 1, AxdPhyDp4, 0) && Is(1, AxdActUsbLanes, 1, 0, 0));
+
+  /* DP exit while active: teardown, then back to USB3. */
+  Ev(&c, AxdEvHpd, 1, 1, 0);
+  Ev(&c, AxdEvLinkResult, 1, 1, 0);
+  CHECK(Ev(&c, AxdEvDpExit, 1, 0, 0) == AxdOk);
+  CHECK(acts.Count == 6 && Is(3, AxdActTarget, 1, 0, 0) &&
+        Is(4, AxdActPhyMode, 1, AxdPhyUsb3, 0) && Is(5, AxdActUsbLanes, 1, 1, 0));
+  CHECK(c.Ports[1].State == AxdPortUsb);
+  CHECK(Ev(&c, AxdEvDpExit, 1, 0, 0) == AxdRejected);
+
+  /* Link training failure releases the pipe and does not retrain on IRQ_HPD. */
+  Ev(&c, AxdEvDpConfigure, 1, 'C', 0);
+  Ev(&c, AxdEvHpd, 1, 1, 0);
+  CHECK(Ev(&c, AxdEvLinkResult, 1, 0, 0) == AxdOk);
+  CHECK(acts.Count == 3 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
+        Is(2, AxdActXbarRelease, 1, 0, 0));
+  CHECK(c.Ports[1].State == AxdPortDpLinkFailed && c.PipeOwner == AXD_NO_PORT);
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 1) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 3);
+  CHECK(c.Rejected > 0);
+}
+
+static void TestAltModeArbitration(void) {
+  AXD_CONTROLLER c;
+
+  /* Standalone profile: both ports, one dispext0. */
+  AxdControllerInit(&c, 0x3);
+  Ev(&c, AxdEvAttach, 0, 0, 1);
+  Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
+  Ev(&c, AxdEvHpd, 0, 1, 0);
+  CHECK(Is(1, AxdActDptxConnect, 0, 0x8000u, 0));
+  Ev(&c, AxdEvLinkResult, 0, 1, 0);
+  CHECK(c.PipeOwner == 0);
+
+  Ev(&c, AxdEvAttach, 1, 0, 1);
+  Ev(&c, AxdEvDpConfigure, 1, 'D', 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk);
+  CHECK(acts.Count == 0 && c.Ports[1].State == AxdPortDpPipeBusy);
+  CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdRejected);
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 1) == AxdOk && acts.Count == 0);
+
+  /* Unplug port 0: its link is torn down, port 1 gets the pipe, and only
+   * then is port 0's PHY switched off. */
+  CHECK(Ev(&c, AxdEvDetach, 0, 0, 0) == AxdOk);
+  CHECK(acts.Count == 9);
+  CHECK(Is(0, AxdActDptxHpd, 0, 0, 0) && Is(1, AxdActDptxRelease, 0, 0, 0) &&
+        Is(2, AxdActXbarRelease, 0, 0, 0) && Is(3, AxdActTarget, 0, 0, 0));
+  CHECK(Is(4, AxdActXbarRoute, 1, 1, 0) &&
+        Is(5, AxdActDptxConnect, 1, 0x8010u, 0) && Is(6, AxdActDptxHpd, 1, 1, 0));
+  CHECK(Is(7, AxdActPhyMode, 0, AxdPhyOff, 0) && Is(8, AxdActUsbLanes, 0, 0, 0));
+  CHECK(!acts.Overflow);
+  CHECK(c.PipeOwner == 1 && c.Ports[1].State == AxdPortDpLinkPending);
+
+  /* A waiting port whose HPD drops simply returns to configured. */
+  AxdControllerInit(&c, 0x3);
+  Ev(&c, AxdEvAttach, 0, 0, 0);
+  Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
+  Ev(&c, AxdEvHpd, 0, 1, 0);
+  Ev(&c, AxdEvAttach, 1, 0, 0);
+  Ev(&c, AxdEvDpConfigure, 1, 'C', 0);
+  Ev(&c, AxdEvHpd, 1, 1, 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
+  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == 0);
+}
+
+int main(void) {
+  TestHpmSspsSequence();
+  TestHpmFailures();
+  TestHpmIrqBitmap();
+  TestDptxTargetAndRates();
+  TestDptxApCalls();
+  TestAltModeSinglePort();
+  TestAltModeArbitration();
+  if (failures) {
+    fprintf(stderr, "%d check(s) failed\n", failures);
+    return 1;
+  }
+  printf("axd_extdisplay_test: OK\n");
+  return 0;
+}

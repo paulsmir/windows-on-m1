@@ -1,0 +1,745 @@
+{
+  "format_version": 1,
+  "source": {
+    "adt_sha256": "d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733",
+    "adt_size": 365460,
+    "target_type": "J313",
+    "extractor": "tools/tb_extdisplay/extract_contract.py"
+  },
+  "display_crossbar": {
+    "path": "/arm-io/display-crossbar0",
+    "compatible": "display-crossbar,t8103",
+    "ufp_endpoints": [
+      "dispext0"
+    ],
+    "ufp_count_property": 2,
+    "dfp_endpoints": [
+      "atc0",
+      "atc1"
+    ]
+  },
+  "dcpext": {
+    "compatible": "iop,ascwrap-v4",
+    "role": "DCPEXT",
+    "reg": [
+      {
+        "addr": "0x271c00000",
+        "size": "0x6c000"
+      },
+      {
+        "addr": "0x271850000",
+        "size": "0x4000"
+      }
+    ],
+    "aic_irqs": [
+      467,
+      466,
+      469,
+      468
+    ],
+    "dp_switch_parent": "/arm-io/display-crossbar0",
+    "dp_switch_ufp_port": 0,
+    "dp_switch_ufp_endpoint": 0,
+    "iommu_parent": "/arm-io/dart-dcpext/mapper-dcpext",
+    "has_rtkit_nub": true
+  },
+  "dispext0": {
+    "compatible": "dispext0,t8103",
+    "device_type": "ext-display-subsystem",
+    "external": 1,
+    "reg": [
+      {
+        "addr": "0x270000000",
+        "size": "0x118000"
+      },
+      {
+        "addr": "0x271320000",
+        "size": "0x4000"
+      },
+      {
+        "addr": "0x271344000",
+        "size": "0x4000"
+      },
+      {
+        "addr": "0x271800000",
+        "size": "0x800000"
+      },
+      {
+        "addr": "0x23b3d0000",
+        "size": "0x4000"
+      },
+      {
+        "addr": "0x23b738000",
+        "size": "0x1000"
+      },
+      {
+        "addr": "0x23bc3c000",
+        "size": "0x1000"
+      }
+    ],
+    "aic_irqs": [
+      472,
+      475,
+      474,
+      473,
+      480,
+      470,
+      484
+    ],
+    "iommu_parents": [
+      "/arm-io/dart-dispext0/mapper-dispext0",
+      "/arm-io/dart-dispext0/mapper-dispext0-piodma"
+    ],
+    "framebuffer_width": 4096,
+    "framebuffer_height": 2160
+  },
+  "hpm_bus": {
+    "i2c_path": "/arm-io/i2c0",
+    "i2c_compatible": [
+      "i2c,t8101",
+      "i2c,s5l8940x",
+      "iic,soft"
+    ],
+    "i2c_reg": [
+      {
+        "addr": "0x235010000",
+        "size": "0x4000"
+      }
+    ],
+    "i2c_aic_irqs": [
+      627
+    ],
+    "manager_compatible": "usbc,manager",
+    "manager_interrupt_parent": "/arm-io/gpio",
+    "gpio_reg": [
+      {
+        "addr": "0x23c100000",
+        "size": "0x100000"
+      }
+    ],
+    "manager_gpio_pin": 106,
+    "manager_gpio_flags": 1
+  },
+  "ports": [
+    {
+      "index": 0,
+      "port_number": 1,
+      "location": "left-back",
+      "dock_component": "/port-usb-c-1",
+      "dock_transports_supported": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "hpm": {
+        "path": "/arm-io/i2c0/hpmBusManager/hpm0",
+        "compatible": "usbc,cd3217",
+        "i2c_addr": 56,
+        "hpm_class_type": 10,
+        "rid": 0,
+        "fw_personality": "HPM,29",
+        "acio_parent": "/arm-io/acio0",
+        "transports_supported": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "atc_phy": {
+        "path": "/arm-io/atc-phy0",
+        "compatible": "atc-phy,t8103",
+        "instance": 0,
+        "reg": [
+          {
+            "addr": "0x382a90000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x382800000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383020000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383000000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383002000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383002200",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383002800",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383002a00",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383007000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383000a00",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383000800",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x38300d000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383014000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x38300c000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383013000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x38300b000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383012000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383009000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383010000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383001000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383050000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383050200",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383054000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x23d2bc000",
+            "size": "0x2000"
+          },
+          {
+            "addr": "0x380000000",
+            "size": "0x1000000"
+          },
+          {
+            "addr": "0x383045000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x38300a000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x383011000",
+            "size": "0x4000"
+          }
+        ],
+        "tunables": [
+          "tunable-device",
+          "tunable-host",
+          "tunable_ATC0AXI2AF",
+          "tunable_ATC_FABRIC",
+          "tunable_AUSPLL_CORE",
+          "tunable_AUSPLL_TOP",
+          "tunable_AUS_CMN_SHM",
+          "tunable_AUS_CMN_TOP",
+          "tunable_CIO3PLL_CORE",
+          "tunable_CIO3PLL_TOP",
+          "tunable_CIO_ACIOPHY_TOP",
+          "tunable_CIO_CIO3PLL_TOP",
+          "tunable_CIO_LN0_AUSPMA_RX_EQ",
+          "tunable_CIO_LN0_AUSPMA_RX_SHM",
+          "tunable_CIO_LN0_AUSPMA_RX_TOP",
+          "tunable_CIO_LN0_AUSPMA_TX_TOP",
+          "tunable_CIO_LN1_AUSPMA_RX_EQ",
+          "tunable_CIO_LN1_AUSPMA_RX_SHM",
+          "tunable_CIO_LN1_AUSPMA_RX_TOP",
+          "tunable_CIO_LN1_AUSPMA_TX_TOP",
+          "tunable_DP_LN0_AUSPMA_TX_TOP",
+          "tunable_DP_LN1_AUSPMA_TX_TOP",
+          "tunable_USB_ACIOPHY_TOP",
+          "tunable_USB_LN0_AUSPMA_RX_EQ",
+          "tunable_USB_LN0_AUSPMA_RX_SHM",
+          "tunable_USB_LN0_AUSPMA_RX_TOP",
+          "tunable_USB_LN0_AUSPMA_TX_TOP",
+          "tunable_USB_LN1_AUSPMA_RX_EQ",
+          "tunable_USB_LN1_AUSPMA_RX_SHM",
+          "tunable_USB_LN1_AUSPMA_RX_TOP",
+          "tunable_USB_LN1_AUSPMA_TX_TOP"
+        ]
+      },
+      "usb_drd": {
+        "path": "/arm-io/usb-drd0",
+        "reg": [
+          {
+            "addr": "0x382280000",
+            "size": "0x11800"
+          }
+        ]
+      },
+      "dpxbar": {
+        "path": "/arm-io/atc0-dpxbar",
+        "compatible": "atc-dpxbar,t8103",
+        "reg": [
+          {
+            "addr": "0x38304c000",
+            "size": "0x4000"
+          }
+        ]
+      },
+      "dpphy_native": {
+        "path": "/arm-io/atc0-dpphy",
+        "transport_tunneled": 0,
+        "transport_type": 5,
+        "dp_switch_dfp_port": 0,
+        "dp_switch_dfp_endpoint": 0,
+        "dp_switch_parent": "/arm-io/display-crossbar0",
+        "atc_phy": "/arm-io/atc-phy0",
+        "dpxbar_parent": "/arm-io/atc0-dpxbar"
+      },
+      "dpin_tunneled": [
+        {
+          "path": "/arm-io/atc0-dpin0",
+          "reg": [
+            {
+              "addr": "0x381e50000",
+              "size": "0x4000"
+            }
+          ],
+          "aic_irqs": [
+            807
+          ],
+          "transport_tunneled": 1,
+          "transport_index": 0,
+          "dp_switch_dfp_port": 1,
+          "acio_parent": "/arm-io/acio0"
+        },
+        {
+          "path": "/arm-io/atc0-dpin1",
+          "reg": [
+            {
+              "addr": "0x381e58000",
+              "size": "0x4000"
+            }
+          ],
+          "aic_irqs": [
+            808
+          ],
+          "transport_tunneled": 1,
+          "transport_index": 1,
+          "dp_switch_dfp_port": 2,
+          "acio_parent": "/arm-io/acio0"
+        }
+      ],
+      "acio": {
+        "path": "/arm-io/acio0",
+        "compatible": "acio",
+        "reg": [
+          {
+            "addr": "0x381f00000",
+            "size": "0x100000"
+          },
+          {
+            "addr": "0x381db0000",
+            "size": "0x30004"
+          },
+          {
+            "addr": "0x381ac0000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x381ac4000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x381ac8000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x381e44000",
+            "size": "0x4000"
+          }
+        ],
+        "aic_irqs": [
+          795,
+          796,
+          797,
+          798,
+          799,
+          800,
+          801,
+          802,
+          803,
+          804,
+          805,
+          806,
+          783,
+          784,
+          785,
+          786,
+          787,
+          788,
+          789,
+          790,
+          791,
+          792,
+          793,
+          794
+        ],
+        "atc_phy_parent": "/arm-io/atc-phy0",
+        "acio_cpu": "/arm-io/acio-cpu0/iop-acio0-nub",
+        "vid_did": "0x200005ac",
+        "spec_version": 32
+      },
+      "apciec": {
+        "path": "/arm-io/apciec0",
+        "compatible": "apciec,t8103",
+        "device_type": "pci-c",
+        "acio_parent": "/arm-io/acio0"
+      }
+    },
+    {
+      "index": 1,
+      "port_number": 2,
+      "location": "left-front",
+      "dock_component": "/port-usb-c-2",
+      "dock_transports_supported": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "hpm": {
+        "path": "/arm-io/i2c0/hpmBusManager/hpm1",
+        "compatible": "usbc,cd3217",
+        "i2c_addr": 63,
+        "hpm_class_type": 10,
+        "rid": 1,
+        "fw_personality": null,
+        "acio_parent": "/arm-io/acio1",
+        "transports_supported": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "atc_phy": {
+        "path": "/arm-io/atc-phy1",
+        "compatible": "atc-phy,t8103",
+        "instance": 1,
+        "reg": [
+          {
+            "addr": "0x502a90000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x502800000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503020000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503000000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503002000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503002200",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503002800",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503002a00",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503007000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503000a00",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503000800",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x50300d000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503014000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x50300c000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503013000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x50300b000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503012000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503009000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503010000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503001000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503050000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503050200",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503054000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x23d2bc000",
+            "size": "0x2000"
+          },
+          {
+            "addr": "0x500000000",
+            "size": "0x1000000"
+          },
+          {
+            "addr": "0x503045000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x50300a000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x503011000",
+            "size": "0x4000"
+          }
+        ],
+        "tunables": [
+          "tunable-device",
+          "tunable-host",
+          "tunable_ATC0AXI2AF",
+          "tunable_ATC_FABRIC",
+          "tunable_AUSPLL_CORE",
+          "tunable_AUSPLL_TOP",
+          "tunable_AUS_CMN_SHM",
+          "tunable_AUS_CMN_TOP",
+          "tunable_CIO3PLL_CORE",
+          "tunable_CIO3PLL_TOP",
+          "tunable_CIO_ACIOPHY_TOP",
+          "tunable_CIO_CIO3PLL_TOP",
+          "tunable_CIO_LN0_AUSPMA_RX_EQ",
+          "tunable_CIO_LN0_AUSPMA_RX_SHM",
+          "tunable_CIO_LN0_AUSPMA_RX_TOP",
+          "tunable_CIO_LN0_AUSPMA_TX_TOP",
+          "tunable_CIO_LN1_AUSPMA_RX_EQ",
+          "tunable_CIO_LN1_AUSPMA_RX_SHM",
+          "tunable_CIO_LN1_AUSPMA_RX_TOP",
+          "tunable_CIO_LN1_AUSPMA_TX_TOP",
+          "tunable_DP_LN0_AUSPMA_TX_TOP",
+          "tunable_DP_LN1_AUSPMA_TX_TOP",
+          "tunable_USB_ACIOPHY_TOP",
+          "tunable_USB_LN0_AUSPMA_RX_EQ",
+          "tunable_USB_LN0_AUSPMA_RX_SHM",
+          "tunable_USB_LN0_AUSPMA_RX_TOP",
+          "tunable_USB_LN0_AUSPMA_TX_TOP",
+          "tunable_USB_LN1_AUSPMA_RX_EQ",
+          "tunable_USB_LN1_AUSPMA_RX_SHM",
+          "tunable_USB_LN1_AUSPMA_RX_TOP",
+          "tunable_USB_LN1_AUSPMA_TX_TOP"
+        ]
+      },
+      "usb_drd": {
+        "path": "/arm-io/usb-drd1",
+        "reg": [
+          {
+            "addr": "0x502280000",
+            "size": "0x11800"
+          }
+        ]
+      },
+      "dpxbar": {
+        "path": "/arm-io/atc1-dpxbar",
+        "compatible": "atc-dpxbar,t8103",
+        "reg": [
+          {
+            "addr": "0x50304c000",
+            "size": "0x4000"
+          }
+        ]
+      },
+      "dpphy_native": {
+        "path": "/arm-io/atc1-dpphy",
+        "transport_tunneled": 0,
+        "transport_type": 5,
+        "dp_switch_dfp_port": 0,
+        "dp_switch_dfp_endpoint": 1,
+        "dp_switch_parent": "/arm-io/display-crossbar0",
+        "atc_phy": "/arm-io/atc-phy1",
+        "dpxbar_parent": "/arm-io/atc1-dpxbar"
+      },
+      "dpin_tunneled": [
+        {
+          "path": "/arm-io/atc1-dpin0",
+          "reg": [
+            {
+              "addr": "0x501e50000",
+              "size": "0x4000"
+            }
+          ],
+          "aic_irqs": [
+            887
+          ],
+          "transport_tunneled": 1,
+          "transport_index": 0,
+          "dp_switch_dfp_port": 1,
+          "acio_parent": "/arm-io/acio1"
+        },
+        {
+          "path": "/arm-io/atc1-dpin1",
+          "reg": [
+            {
+              "addr": "0x501e58000",
+              "size": "0x4000"
+            }
+          ],
+          "aic_irqs": [
+            888
+          ],
+          "transport_tunneled": 1,
+          "transport_index": 1,
+          "dp_switch_dfp_port": 2,
+          "acio_parent": "/arm-io/acio1"
+        }
+      ],
+      "acio": {
+        "path": "/arm-io/acio1",
+        "compatible": "acio",
+        "reg": [
+          {
+            "addr": "0x501f00000",
+            "size": "0x100000"
+          },
+          {
+            "addr": "0x501db0000",
+            "size": "0x30004"
+          },
+          {
+            "addr": "0x501ac0000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x501ac4000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x501ac8000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x501e44000",
+            "size": "0x4000"
+          }
+        ],
+        "aic_irqs": [
+          875,
+          876,
+          877,
+          878,
+          879,
+          880,
+          881,
+          882,
+          883,
+          884,
+          885,
+          886,
+          863,
+          864,
+          865,
+          866,
+          867,
+          868,
+          869,
+          870,
+          871,
+          872,
+          873,
+          874
+        ],
+        "atc_phy_parent": "/arm-io/atc-phy1",
+        "acio_cpu": "/arm-io/acio-cpu1/iop-acio1-nub",
+        "vid_did": "0x200005ac",
+        "spec_version": 32
+      },
+      "apciec": {
+        "path": "/arm-io/apciec1",
+        "compatible": "apciec,t8103",
+        "device_type": "pci-c",
+        "acio_parent": "/arm-io/acio1"
+      }
+    }
+  ]
+}

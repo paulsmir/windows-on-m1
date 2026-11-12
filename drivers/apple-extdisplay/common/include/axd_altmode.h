@@ -1,0 +1,124 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * DisplayPort alternate mode policy for the two J313 USB-C ports sharing one
+ * external display pipe.
+ *
+ * Hardware facts (J313 ADT, config/j313-tb-extdisplay.json):
+ *   - /arm-io/display-crossbar0 has one upstream endpoint (dispext0) and two
+ *     downstream endpoints (atc0, atc1): at most ONE external display, on
+ *     either port, at a time;
+ *   - each port's native DP path is atcN-dpphy, crossbar DFP port 0
+ *     (transport-tunneled = 0); DFP ports 1/2 are the tunnelled DP-IN
+ *     adapters of the ACIO (Thunderbolt) router, out of scope here.
+ * Pin assignments follow the VESA DisplayPort Alt Mode on USB Type-C
+ * standard: C and E = four DP lanes (USB 2.0 only), D = two DP lanes plus
+ * USB SuperSpeed; A, B and F are deprecated and refused.
+ *
+ * Inputs are normalized port events; the decoding of controller registers
+ * into these events lives with the port-controller driver.  Outputs are an
+ * ordered list of actions for the owners of the PHY, crossbar, DCPEXT and the
+ * WDDM target.  The teardown order never changes PHY mode under a live link.
+ */
+#ifndef AXD_ALTMODE_H
+#define AXD_ALTMODE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define AXD_PORT_COUNT 2u
+#define AXD_MAX_ACTIONS 12u
+#define AXD_NO_PORT 0xffu
+
+typedef enum AXD_PHY_MODE {
+  AxdPhyOff = 0,
+  AxdPhyUsb2,
+  AxdPhyUsb3,
+  AxdPhyUsb3Dp2, /* pin assignment D */
+  AxdPhyDp4,     /* pin assignments C/E */
+} AXD_PHY_MODE;
+
+typedef enum AXD_PORT_STATE {
+  AxdPortDetached = 0,
+  AxdPortUsb,           /* attached, no DP configured */
+  AxdPortDpConfigured,  /* PHY in a DP mode, HPD low */
+  AxdPortDpPipeBusy,    /* HPD high but the single pipe is used elsewhere */
+  AxdPortDpLinkPending, /* pipe routed, DCPEXT training */
+  AxdPortDpActive,      /* link up, target reported connected */
+  AxdPortDpLinkFailed,  /* training failed; waits for HPD low or exit */
+} AXD_PORT_STATE;
+
+typedef enum AXD_EVENT_KIND {
+  AxdEvAttach = 1,  /* A = orientation flipped, B = USB3 capable partner */
+  AxdEvDetach,
+  AxdEvDpConfigure, /* A = pin assignment letter ('C', 'D', 'E') */
+  AxdEvHpd,         /* A = level, B = IRQ_HPD pulse */
+  AxdEvDpExit,
+  AxdEvLinkResult,  /* A = 1 trained, 0 failed (from the DCPEXT owner) */
+} AXD_EVENT_KIND;
+
+typedef struct AXD_EVENT {
+  AXD_EVENT_KIND Kind;
+  uint8_t Port;
+  uint32_t A;
+  uint32_t B;
+} AXD_EVENT;
+
+typedef enum AXD_ACTION_KIND {
+  AxdActPhyMode = 1,   /* Port, Value = AXD_PHY_MODE, Value2 = flipped */
+  AxdActUsbLanes,      /* Port, Value = 1 if SuperSpeed remains usable */
+  AxdActXbarRoute,     /* Port, Value = crossbar DFP endpoint (= ATC index),
+                          Value2 = DFP port (0 = native atcN-dpphy) */
+  AxdActXbarRelease,   /* Port */
+  AxdActDptxConnect,   /* Port, Value = DPTX remote target word */
+  AxdActDptxHpd,       /* Port, Value = level */
+  AxdActDptxIrqHpd,    /* Port */
+  AxdActDptxRelease,   /* Port */
+  AxdActTarget,        /* Port, Value = 1 connected / 0 disconnected */
+} AXD_ACTION_KIND;
+
+typedef struct AXD_ACTION {
+  AXD_ACTION_KIND Kind;
+  uint8_t Port;
+  uint32_t Value;
+  uint32_t Value2;
+} AXD_ACTION;
+
+typedef struct AXD_ACTIONS {
+  uint32_t Count;
+  AXD_ACTION Items[AXD_MAX_ACTIONS];
+  bool Overflow;
+} AXD_ACTIONS;
+
+typedef struct AXD_PORT {
+  AXD_PORT_STATE State;
+  bool Flipped;
+  bool Usb3Partner;
+  uint8_t PinAssignment;
+  AXD_PHY_MODE PhyMode;
+  bool HpdLevel;
+  bool TargetConnected;
+} AXD_PORT;
+
+typedef enum AXD_RESULT {
+  AxdOk = 0,
+  AxdIgnoredDisabledPort, /* e.g. the port carrying the m1n1 proxy link */
+  AxdRejected,            /* event invalid in the current state */
+  AxdBadEvent,
+} AXD_RESULT;
+
+typedef struct AXD_CONTROLLER {
+  AXD_PORT Ports[AXD_PORT_COUNT];
+  uint8_t PipeOwner; /* AXD_NO_PORT when dispext0 is free */
+  uint8_t EnabledMask;
+  uint32_t Rejected;
+} AXD_CONTROLLER;
+
+void AxdControllerInit(AXD_CONTROLLER *ctl, uint8_t enabledMask);
+AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
+                               AXD_ACTIONS *actions);
+
+/* Pin assignment -> PHY mode and DP lane count; false for refused letters. */
+bool AxdPinAssignment(uint8_t letter, AXD_PHY_MODE *mode, uint32_t *lanes);
+uint32_t AxdPhyModeDpLanes(AXD_PHY_MODE mode);
+
+#endif

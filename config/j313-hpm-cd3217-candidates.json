@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "device": "J313 /arm-io/i2c0/hpmBusManager/hpm{0,1}, compatible usbc,cd3217, hpm-class-type 10",
+  "evidence_classes": {
+    "verified-source": "read in a primary source available locally (m1n1 src/tps6598x.c, src/i2c.c, J313 ADT)",
+    "hypothesis": "recollection of the Linux tipd driver (drivers/usb/typec/tipd, not in the local Asahi snapshot) and the TI TPS6598x host-interface manual; NOT verified for Apple CD3217 firmware",
+    "unknown": "no value known; must be measured or read from a fetched source"
+  },
+  "rule": "Software may act on a field only when its evidence is verified-source or verified-hardware. hypothesis/unknown fields may be printed by diagnostics, never used for policy.",
+  "registers": [
+    {"name": "CMD1", "addr": 8, "length": 4, "evidence": "verified-source", "source": "m1n1 src/tps6598x.c TPS_REG_CMD1"},
+    {"name": "DATA1", "addr": 9, "length": 64, "evidence": "verified-source", "source": "m1n1 src/tps6598x.c TPS_REG_DATA1"},
+    {"name": "INT_EVENT1", "addr": 20, "length": 9, "evidence": "verified-source", "source": "m1n1 src/tps6598x.{c,h} TPS_REG_INT_EVENT1, CD3218B12_IRQ_WIDTH"},
+    {"name": "INT_MASK1", "addr": 22, "length": 9, "evidence": "verified-source", "source": "m1n1 src/tps6598x.c TPS_REG_INT_MASK1"},
+    {"name": "INT_CLEAR1", "addr": 24, "length": 9, "evidence": "verified-source", "source": "m1n1 src/tps6598x.c TPS_REG_INT_CLEAR1"},
+    {"name": "POWER_STATE", "addr": 32, "length": 1, "evidence": "verified-source", "source": "m1n1 src/tps6598x.c TPS_REG_POWER_STATE, 0 = active after SSPS"},
+    {"name": "STATUS", "addr": 26, "length": 4, "evidence": "hypothesis", "source": "tipd TPS_REG_STATUS"},
+    {"name": "POWER_STATUS", "addr": 63, "length": 2, "evidence": "hypothesis", "source": "tipd TPS_REG_POWER_STATUS"},
+    {"name": "DP_SID_STATUS", "addr": 88, "length": null, "evidence": "hypothesis", "source": "tipd TPS_REG_DP_SID_STATUS; length unknown"},
+    {"name": "DATA_STATUS", "addr": 95, "length": 5, "evidence": "hypothesis", "source": "tipd TPS_REG_DATA_STATUS"}
+  ],
+  "fields": [
+    {"register": "STATUS", "name": "plug_present", "bit": 0, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "data_connection", "bit": 0, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "orientation_flipped", "bit": 1, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "active_cable", "bit": 2, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "usb2_connection", "bit": 4, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "usb3_connection", "bit": 5, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "dp_connection", "bit": 8, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "dp_sink", "bit": 9, "width": 1, "evidence": "hypothesis"},
+    {"register": "DATA_STATUS", "name": "dp_pin_assignment", "bit": null, "width": null, "evidence": "unknown"},
+    {"register": "DATA_STATUS", "name": "hpd_level", "bit": null, "width": 1, "evidence": "unknown"},
+    {"register": "DATA_STATUS", "name": "irq_hpd", "bit": null, "width": 1, "evidence": "unknown"},
+    {"register": "DATA_STATUS", "name": "thunderbolt_connection", "bit": null, "width": 1, "evidence": "unknown"},
+    {"register": "INT_EVENT1", "name": "plug_event", "bit": null, "width": 1, "evidence": "unknown"},
+    {"register": "INT_EVENT1", "name": "data_status_update", "bit": null, "width": 1, "evidence": "unknown"},
+    {"register": "INT_EVENT1", "name": "status_update", "bit": null, "width": 1, "evidence": "unknown"}
+  ]
+}

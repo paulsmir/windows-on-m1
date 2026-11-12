@@ -1,0 +1,473 @@
+# External display over USB-C (DP alternate mode) and Thunderbolt on J313
+
+Status: design + offline implementation, 2026-11-12. Nothing in this document
+has run on hardware. No experiment has been launched; the preregistration
+drafts are in [HARDWARE_PLAN.md](HARDWARE_PLAN.md) and the build/install recipe
+in [BUILD.md](BUILD.md).
+
+## 0. Verdict
+
+* **DisplayPort alternate mode is feasible** on the MacBook Air M1 (J313):
+  one external display, on either USB-C port, never two at once. The J313
+  has exactly one external display pipe (`dispext0` + its coprocessor
+  `dcpext`); the ADT display crossbar fans that single pipe out to the two
+  Type-C PHYs (`atc0`, `atc1`). This is the same limit macOS has on this
+  machine ("Display allocation limit" in AppleDisplayCrossbar).
+* **In the assisted (proxy) launch profile only port 1 ("left-front",
+  `atc1`, HPM at I2C 0x3f) is usable**: port 0 ("left-back") carries the m1n1
+  proxy link, and m1n1 keeps its HPM interrupts masked. Port 0 becomes usable
+  only in the standalone profile.
+* **Thunderbolt / USB4 is out of reach** for this project phase (section 3.7):
+  the M1 ACIO router is not a USB4 host interface that the Windows inbox
+  connection manager can bind, its connection-manager firmware protocol is
+  undocumented, and no reference implementation exists in the local Asahi
+  snapshot. Thunderbolt-only displays and docks will not work; USB-C monitors
+  and docks that use DP alternate mode will.
+* The display path must be built in four layers owned by three parties
+  (m1n1 broker, GPU KMD, port-controller driver) plus ACPI. The offline work in
+  this branch delivers the parts that belong to none of them exclusively:
+  the J313 hardware contract, the port-controller command sequencer, the DP
+  alt-mode/arbitration policy, the DCP DPTX AP-call responder, and read-only
+  tooling for the first hardware checkpoint.
+
+## Sources inspected
+
+| Layer | Source | Identity |
+|---|---|---|
+| Live J313 ADT | ANSDART001-R3 capture `.worktrees/ans-native/.local/ans-native/ANSDART001-R3/adt.bin` | sha256 `d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733`; extracted to [config/j313-tb-extdisplay.json](../../../config/j313-tb-extdisplay.json) by [tools/tb_extdisplay/extract_contract.py](../../../tools/tb_extdisplay/extract_contract.py) |
+| Asahi device tree | `.local/reference/asahi-linux-asahi` `arch/arm64/boot/dts/apple/t8103.dtsi`, `t8103-jxxx.dtsi`, `t8103-j313.dts` | commit 77cb8f2 |
+| Asahi DCP driver | `.local/reference/asahi-linux-dcp` `drivers/gpu/drm/apple/{dcp.c,dptxep.[ch],apple_drv.c,iomfb.c}` (GPL-2.0-only OR MIT) | commit 6ba0637 (2026-11-05) |
+| Asahi atcphy / tipd / thunderbolt | **not in the local sparse snapshot** (`drivers/phy/apple/atc.c`, `drivers/usb/typec/tipd/*`); fetching them is a download (open decision D1) | — |
+| m1n1 | `m1n1_windows` `src/{usb.c,tps6598x.[ch],i2c.c,kboot_atc.c,display.c,dcp.c,dcp/dptx_port_ep.[ch],dcp/dptx_phy.c,hv.c}`, `proxyclient/m1n1/fw/dcp/dcpav.py`, `proxyclient/experiments/{dcpext_iboot.py,i2c.py}` | gitlink c6d10e04 |
+| Mu | `mu/Silicon/Apple/AppleSiliconPkg/Drivers/AppleUsbTypeCBringupDxe`, `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DSDT.asl` (XHC1) | mu f1ef718e08 |
+| GPU KMD (read only) | `drivers/apple-agx/render-admission/src/{display.c,lifecycle.c}` on `gpu/memory-latency` | 9ed2b0eb1 |
+| Windows | WDK 26100 `dispmprt.h`, `d3dkmddi.h` (`.local/reference/wdk26100`) | WDK 10.0.26100 |
+| macOS behaviour | 15.7.8 J313 kernelcache strings (`.local/reference/macos-kernelcache-j313-15.7.8`) | strings only, no code |
+
+UcmCx / UCSI / USB4 headers are not in the local WDK copy; statements about
+them below are from Microsoft's published documentation as I know it and are
+marked **[doc, re-verify]** until checked against the full WDK on the builder.
+
+## Inventory: what exists today
+
+* **Mu** brings up the DWC3 controller of `usb-drd1` only
+  (`AppleUsbTypeCBringupDxe`, skips 0 and 2) and publishes it as `XHC1`
+  (`PNP0D15`, MMIO 0x502280000, SPI 857). It has no code for the HPM, the
+  ATC PHY's DP side, the crossbar, `dcpext`, `i2c0`, or ACIO. The DSDT has no
+  I2C, GPIO, HPM, Type-C connector (`_UPC`/`_PLD`) or display-output devices
+  for the external path.
+* **m1n1** (`usb.c`) powers the ATC PHY, its DART and DRD and writes a fixed
+  USB-mode PHY init (`usb_phy_bringup`); for each HPM it sends `SSPS` (power
+  state S0), saves and masks the 9-byte interrupt mask, and at `hv_init`
+  restores the masks of ports **not** used by m1n1 (`usb_hpm_restore_irqs(0)`),
+  so the guest receives HPM1 interrupts and HPM0 stays masked. `kboot_atc.c`
+  only builds Linux FDT tunables and eFuse calibration (port 0/1 fuse tables
+  for t8103) - it is not used on the Windows path. m1n1 contains a complete
+  DCP `dptx-port` endpoint and AP-call handler (`dcp/dptx_port_ep.c`) and an
+  iBoot-protocol display client (`dcp_iboot.c`) - both used today only for
+  M2-family HDMI through `lpdptx-phy`, never for J313. `display.c` selects
+  `dcpext` only for M2 configurations. The scan-out broker serves the internal
+  `dcp` only.
+* **AppleAgx KMD** reports `NumberOfVideoPresentSources = 1`,
+  `NumberOfChildren = 1`, one `TypeVideoOutput` child `D3DKMDT_VOT_INTERNAL`
+  with `HpdAwarenessInterruptible`.
+* **Windows today**: USB on port 1 works through `XHC1`; nothing binds the
+  HPM, the PHY's DP side, ACIO or `dcpext`. No ledger entry records an
+  external-display attempt (`git log --all --grep`, EXPERIMENTS.md: none).
+  What the HPM does on its own when a DP monitor is plugged in is unknown
+  (U6).
+
+## 1. WINDOWS CONTRACT
+
+### 1.1 Second, hot-pluggable display target (WDDM, owner: GPU KMD)
+
+From `dispmprt.h` / `d3dkmddi.h` (WDK 26100):
+
+* `DxgkDdiStartDevice` returns `NumberOfVideoPresentSources` and
+  `NumberOfChildren`. With `dispext0` present: 2 sources, 2 children.
+* `DxgkDdiQueryChildRelations` fills one `DXGK_CHILD_DESCRIPTOR` per child.
+  For the external connector: `ChildDeviceType = TypeVideoOutput`,
+  `ChildUid` = VidPN target id (header note: "If ChildDeviceType ==
+  TypeVideoOutput then ChildUid == video present target ID"),
+  `InterfaceTechnology = D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`,
+  `HpdAwareness = HpdAwarenessInterruptible` (the driver reports changes).
+* Hot plug: `DxgkCbIndicateChildStatus` with `DXGK_CHILD_STATUS{Type =
+  StatusConnection, ChildUid, HotPlug.Connected}`; `DxgkDdiQueryChildStatus`
+  answers the current state.
+* EDID: `DxgkDdiQueryDeviceDescriptor` with `DXGK_DEVICE_DESCRIPTOR
+  {DescriptorOffset, DescriptorLength, DescriptorBuffer}`; the OS reads the
+  EDID in blocks from the child [doc, re-verify the block-size rule].
+* VidPN: two independent paths (source 0 -> target 0 internal, source 1 ->
+  target 1 external). Clone (one source on two targets) is not required and
+  should be rejected by `DxgkDdiIsSupportedVidPn` until the scan-out owner
+  supports it.
+* Modern alternative (WDDM 2.2+): `DXGK_CONNECTION_CHANGE`,
+  `DxgkCbIndicateConnectorChange`, `DxgkDdiQueryConnectionChange`,
+  `DxgkDdiSetTimingsFromVidPn`, with statuses `MonitorStatusConnected`,
+  `LinkConfigurationStarted/Failed/Succeeded` that map 1:1 onto the DCP
+  link-training result. WDDM 3.0 adds `Usb4DisplayPortMonitor` and
+  `DXGK_CONNECTION_USB4_INFO` (DP-IN adapter number, USB4 driver id, router
+  topology id) - relevant only to USB4 DP tunnelling, i.e. not to J313
+  (section 3.7). Which model the KMD uses is the architect's decision; the
+  KMD currently uses the classic child-status model for the panel, so the
+  external target should use the same.
+
+### 1.2 USB Type-C (owner: port-controller driver, USB session)
+
+* Windows has three connector models [doc, re-verify]: UCSI
+  (`UcmUcsiCx`, needs a UCSI-compliant PPM), `UcmTcpciCx` (TCPCI port
+  controller, Windows runs the PD policy), and a `UcmCx` client driver for a
+  PD controller that runs its own policy and reports attach, roles and PD
+  contract (`UcmConnectorTypeCAttach`, `UcmConnectorDataDirectionChanged`,
+  `UcmConnectorPdConnectionStateChanged`, ...). The J313 HPM (CD3217,
+  firmware personality `HPM,29`) runs its own PD policy and is neither UCSI
+  nor TCPCI, so the model is a **UcmCx client**.
+* On PC platforms the DP HPD reaches the GPU through hardware; UCM does not
+  forward alternate-mode HPD to a display driver [doc, re-verify; U8]. On J313
+  the HPD state is only visible in HPM registers, so a **private
+  driver-to-driver interface** from the port driver to the KMD is required
+  (device interface GUID + `IRP_MN_QUERY_INTERFACE`, carrying the normalized
+  events of `axd_altmode.h`).
+* Bus access: `i2c0` (MMIO 0x235010000, AIC 627) has exactly one ADT child,
+  `hpmBusManager`, so one driver can own the whole controller (precedent:
+  AppleInput owns its SPI and GPIO MMIO directly). Both HPMs share one
+  level interrupt on `/arm-io/gpio` pin 106 (Asahi: `IRQ_TYPE_LEVEL_LOW`).
+  The GPIO controller (0x23c100000) is shared with other drivers (AppleInput
+  maps the same base for pin 195, `config/j313-apple-input.json`) - ownership of shared GPIO MMIO is an open decision
+  (D3).
+
+### 1.3 USB4 / Thunderbolt on Windows 11 [doc, re-verify]
+
+The inbox USB4 host router driver and connection manager bind to a PCI
+function with the USB4 host interface class code (0x0C0340); the platform
+supplies `_OSC` USB4 negotiation, `_DSD` properties that link USB4 ports to
+Type-C connectors, PCIe root ports with hot-plug for tunnelled PCIe, and a
+GPU driver that reports DP-IN adapter / router topology for tunnelled DP
+(`DXGK_CONNECTION_USB4_INFO`, present in the local WDK).
+
+### 1.4 Which party owns what on the Windows side
+
+| Concern | Owner |
+|---|---|
+| VidPN sources/targets, child status, EDID, modes, per-target power | GPU KMD |
+| Type-C attach/roles/PD reporting to UCM, HPM interrupt, I2C transport, alt-mode event decoding | Port-controller driver (USB session) |
+| Alt-mode policy, single-pipe arbitration | `axd_altmode` (linked into the KMD, recommended) |
+| ACPI description of `i2c0`, HPMs, GPIO interrupt, connectors (`_UPC`/`_PLD`) | Mu |
+
+## 2. HARDWARE / ASAHI CONTRACT
+
+### 2.1 Topology (live ADT, `config/j313-tb-extdisplay.json`)
+
+| Item | Port 0 | Port 1 |
+|---|---|---|
+| Location / ADT port-number | left-back / 1 | left-front / 2 |
+| HPM (`usbc,cd3217`) I2C address | 0x38 | 0x3f |
+| ATC PHY core / lpdptx block | 0x383000000 / 0x383050000 | 0x503000000 / 0x503050000 |
+| `atcN-dpxbar` | 0x38304c000 | 0x50304c000 |
+| Native DP (`atcN-dpphy`): crossbar DFP endpoint / DFP port / tunnelled | 0 / 0 / no | 1 / 0 / no |
+| Tunnelled DP-IN (`atcN-dpin0/1`): DFP port, AIC | 1, 807 / 2, 808 | 1, 887 / 2, 888 |
+| DWC3 | 0x382280000 | 0x502280000 (Windows `XHC1`) |
+| ACIO (Thunderbolt router) / ACIO CPU / PCIe-C | acio0 / acio-cpu0 / apciec0 | acio1 / acio-cpu1 / apciec1 |
+
+Shared: `display-crossbar0` (`ufp-endpoints = dispext0`, `dfp-endpoints =
+atc0, atc1`); `dcpext` at 0x271c00000 (`iop,ascwrap-v4`, role DCPEXT, AIC
+466-469, RTKit nub present, `dp-switch-parent = display-crossbar0`, UFP port
+0); `dispext0` at 0x270000000 (`ext-display-subsystem`, `external = 1`,
+DARTs `dart-dispext0`, `dart-dcpext`); HPM interrupt GPIO 106 shared by both
+HPMs; ATC eFuse block at 0x23d2bc000 (m1n1 `kboot_atc.c` fuse tables). All
+addresses agree with Asahi `t8103.dtsi` (checked by
+`tests/test_tb_extdisplay.py`).
+
+### 2.2 The DP alternate-mode chain
+
+1. **Cable and partner**: the HPM negotiates PD and, for a DP partner, the DP
+   alternate mode (SVID 0xFF01 Discover/Enter, DP Status/Configure; VESA DP
+   Alt Mode). Pin assignment C or E gives four DP lanes and leaves USB 2.0
+   only; D gives two DP lanes plus USB SuperSpeed. HPD level and IRQ_HPD
+   arrive as DP Status/Attention messages that the HPM firmware reflects in
+   its registers and interrupt bits (bit map unknown, U1).
+2. **Host learns** through the GPIO 106 interrupt + I2C reads
+   (`INT_EVENT1`/`INT_MASK1`/`INT_CLEAR1`, 9 bytes; `CMD1`/`DATA1` 4CC
+   mailbox; `POWER_STATE`, `SSPS`) - the verified subset in m1n1.
+3. **PHY**: the ATC PHY is switched from USB3 to USB3+DP(2) or DP(4) with the
+   cable orientation. In Asahi this is the `atcphy` `mode-switch` /
+   `orientation-switch` driven by the Type-C mux framework
+   (`TYPEC_DP_STATE_C` etc.); the register sequence lives in
+   `drivers/phy/apple/atc.c`, which is not local (U2). The lane tunables
+   `tunable_DP_LN{0,1}_AUSPMA_TX_TOP` from the ADT are applied after a cable
+   connects (m1n1 `kboot_atc.c` table).
+4. **Crossbar**: `atcN-dpxbar` selects which DFP port of the ATC (0 = native
+   `dpphy`, 1/2 = ACIO DP-IN) receives the stream, and the logical
+   `display-crossbar0` connects `dispext0` to `atcN`. Asahi models the per-ATC
+   block as a mux (`apple,t8103-display-crossbar`, `mux-index`); macOS has
+   `AppleT8103ATCDPXBAR` with `tunables` and `validateConnection
+   "dispext%u,%u -> atc%u,%u"`.
+5. **DCPEXT firmware owns the DP link**: AUX, DPCD, EDID and link training run
+   in the coprocessor. The host opens the `dptx-port` endpoint, sends
+   CONNECT with the remote-port word `core[3:0] | atc[7:4] | die[11:8] |
+   bit15` (Asahi `dptxep.c`, m1n1 `dptx_port_ep.c`; atc values 0-3 are ATC
+   ports, 4/5 the standalone (lp)dptx PHYs), REQUEST_DISPLAY, then SET_HPD.
+   During training the firmware calls the host back (AP calls 0-24:
+   activate, link rate, lane count, drive settings, ...); the host programs
+   the PHY and replies. Link done = SET_ACTIVE_LANE_COUNT with lanes > 0.
+6. **Display**: the DCP reports hot-plug and timing/colour modes; EDID comes
+   from the DCP AV service (`dcpavserv_copy_edid`, flagged "unstable" in
+   Asahi). Scan-out uses `dispext0` surfaces through `dart-dispext0`.
+   DP audio (`dpaudio1` <-> `dcpext`) is out of scope here.
+
+### 2.3 What works on Linux today, and what does not
+
+From the local snapshot (sources, not memory):
+
+* Works: USB2/USB3 on both Type-C ports (`dwc3` + `atcphy` + `cd321x`
+  nodes present and enabled in `t8103-jxxx.dtsi`); HDMI on M2-family machines
+  through `dcpext` + `lpdptx` (`apple,connector-type`, `dp2hdmi` GPIOs,
+  `dptx_phy > 3` comment in `dptxep.c`).
+* Not wired for M1 in this snapshot: `dcpext` in `t8103.dtsi` is
+  `status = "disabled"` and has no `phys`, `mux-controls`, `apple,dptx-phy`
+  or `mux-index`; no `t8103-*` board enables it. The DCP driver already
+  contains the generic Type-C path (`typec_mux_set` with
+  `TYPEC_DP_STATE_C`, out-of-band hot-plug `dcp_dptx_connect_oob` called from
+  the DRM connector's `oob_hotplug_event`, i.e. from the Type-C DP alt-mode
+  driver).
+* Thunderbolt/USB4: no ACIO/NHI driver or node in the snapshot.
+* From memory, not verified locally: Asahi's USB-C display support for M1/M2
+  laptops was experimental work outside the main tree, and Thunderbolt was
+  not supported. Treat as hypothesis; D1 resolves it.
+
+m1n1 proxyclient's `dcpext_iboot.py` (M2-era experiment) uses a different
+remote-port encoding (`unit | port << 4 | 1 << 8`) and different command
+numbers for the `dcpdptx-port-epic` service, and its own comment says
+"these seem to not work". The Asahi kernel and m1n1 C code agree with each
+other; this design follows them (U5 keeps the conflict open until TBX-S1).
+
+### 2.4 What m1n1 initializes, preserves, or shuts down
+
+* Initializes: ATC PHY power + USB-mode init for usable ports, DART for
+  USB, HPM power state S0, HPM interrupt masks (saved, masked, restored for
+  guest-owned ports).
+* Preserves for the guest: DART configuration of the guest's USB
+  controller; physical SPI 857 routed to the vGIC.
+* Does not touch on J313: `dcpext`, `dispext0`, `display-crossbar0`,
+  `atcN-dpxbar`, ACIO, `apciec*`. Whether `dcpext` firmware is running after
+  iBoot on J313 without an external display is unknown (U7).
+* Latent m1n1 issue (for the m1n1 owner, not fixed here): `tps6598x_command`
+  polls `CMD1` with no iteration bound and compares against `0x21434d44`,
+  which as a little-endian read is the byte string "DMC!", while commands are
+  written in string order ("SSPS"). If the controller answers "!CMD" in
+  string order the error is never detected and the loop never ends. The
+  sequencer in this branch bounds the poll and treats both byte orders, and
+  any value other than 0 or the command itself, as failure (U1c).
+
+### 2.5 macOS behaviour reference (strings of the 15.7.8 kernelcache)
+
+`AppleHPM` + `AppleHPMARMI2C` (HPM over I2C), `AppleT8103TypeCPhy` with
+`AppleTypeCPhyDisplayPortInterface` / `AppleTypeCPhyUSBInterface`,
+`AppleT8103ATCDPXBAR`, `AppleATCDPAltModePort` (`_phyInterface->open()` with a
+lane count, `setDriveSettings`, `getActiveLaneCount`, "DP Alt Mode with PHY
+still in use", "IRQ_HPD", "HPD_LEVEL_STATUS"), `AppleDisplayCrossbar`
+("Display allocation limit"), `AppleATCDPINAdapterPort` /
+`AppleThunderboltDPOutAdapter` for tunnelled DP, and ~40
+`AppleThunderbolt*` classes including `AppleThunderboltNHIGenericACIO` and
+`AppleThunderboltHALGenericACIO`. This matches the ADT layering: Type-C PHY
+service with a DP interface, a per-ATC DP crossbar, a DP port object that
+services the DCP's PHY callbacks, and a separate Thunderbolt stack.
+
+### 2.6 Thunderbolt / USB4 hardware
+
+Per port: `acioN` (compatible `acio`, MMIO 0x381f00000 / 0x501f00000,
+24 AIC lines, `thunderbolt-drom`, `portmap`, fabric tunables), `acio-cpuN`
+(`iop,m3wrap-v2-acio`, an RTKit M3 coprocessor), `apciecN` (`apciec,t8103`,
+`device_type = pci-c`, its own ECAM-like window, MSI, `acio-parent`), and the
+DP-IN adapters `atcN-dpin0/1`. None of these is a PCI function with the USB4
+host-interface class; they are platform devices.
+
+## 3. TRANSLATION
+
+### 3.1 Recommended architecture: the hypervisor owns the display hardware
+
+The internal panel already works with m1n1 owning `dcp` (RTKit, IOMFB, swap)
+and the KMD driving it through the scan-out broker. The external pipe uses
+the same coprocessor type and firmware family, so the smallest consistent
+design keeps **all display hardware in m1n1** and adds an external-target
+extension to the broker. The alternative - a Windows-side RTKit/AFK/EPIC/IOMFB
+stack for `dcpext` - duplicates m1n1 code, moves DMA ownership into the guest
+and contradicts the existing ownership split; it is not recommended.
+
+#### Ownership
+
+| Function | m1n1 (broker) | Mu / ACPI | GPU KMD | Port-controller driver | `axd_*` common code |
+|---|---|---|---|---|---|
+| Initialization | ATC PHY power + USB mode (exists); `dispext0`/`dcpext` power + RTKit start on first request; crossbar tunables | describe `i2c0`, HPMs, GPIO 106, connectors | second source/child at StartDevice | HPM `SSPS`, unmask its interrupts | - |
+| Runtime | ATC DP mode + orientation, `dpxbar` route, DPTX endpoint, AP calls -> PHY, modes/EDID, swaps | - | VidPN, modes, presents, child status | UcmCx reporting, alt-mode event decoding | alt-mode policy (in KMD), AP-call responder (in m1n1) |
+| Interrupts | DCPEXT mailbox (AIC 466-469), `dispext0` lines, raises broker IRQ to KMD | GpioInt for HPM | broker IRQ (existing line) | GPIO 106 level IRQ | - |
+| DMA | `dart-dcpext`, `dart-dispext0` mappings of guest surfaces | - | surface allocation (as for panel) | none | - |
+| Power | `dispext0` PS, ATC PS; DCP display power | `_PSx` none initially | target power via broker | HPM power state | - |
+| Recovery | tear down link, release crossbar, PHY back to USB on broker reset; never leave lanes in DP after guest loss | - | TDR path drops external target | re-read HPM state after reset | teardown order (HPD low -> release -> crossbar -> target -> PHY) |
+
+#### Event flow (cold plug and hot plug are the same path)
+
+1. HPM interrupt -> port driver reads/decodes -> `AxdEvAttach`,
+   `AxdEvDpConfigure('C'|'D'|'E')`, `AxdEvHpd(level, irq)`, `AxdEvDpExit`,
+   `AxdEvDetach` -> private interface -> KMD.
+2. KMD runs `AxdControllerHandle` and forwards actions: `PhyMode`,
+   `XbarRoute`, `DptxConnect(0x8000 | atc << 4)`, `DptxHpd`, `DptxIrqHpd`,
+   `DptxRelease`, `XbarRelease` -> broker requests; `UsbLanes` -> back to the
+   port driver (pin C/E removes SuperSpeed from that port); `Target` ->
+   `DxgkCbIndicateChildStatus`.
+3. m1n1 executes broker requests, services DCPEXT AP calls with `axd_dptx`
+   and the ATC DP PHY backend, and reports the link result
+   (`AxdEvLinkResult`) plus modes/EDID through the broker.
+
+### 3.2 Differences between Asahi, m1n1, Mu and Windows expectations
+
+| Topic | Asahi | m1n1 today | Mu today | Windows needs |
+|---|---|---|---|---|
+| Who decodes HPM | `tipd` kernel driver | init-only | nothing | UcmCx client in guest |
+| HPD to display | `drm_connector_oob_hotplug_event` | n/a | n/a | private interface port driver -> KMD -> `DxgkCbIndicateChildStatus` |
+| PHY mode switch | `atcphy` mode-switch | USB mode only | none | broker op (m1n1 owns PHY registers) |
+| DCP ownership | kernel `appledrm` | owns internal `dcp` | none | m1n1 owns `dcpext` too |
+| Crossbar | mux framework | none | none | broker op |
+| EDID/modes | DCP AV service / timing elements | iboot `getTimingModes` exists | none | broker returns EDID + modes to KMD |
+| Port 0 | normal port | proxy link | skipped | disabled in assisted profile (`EnabledMask = 0x2`) |
+
+### 3.3 Staged plan (details, preregistration drafts and recovery in HARDWARE_PLAN.md)
+
+| Stage | Content | Smallest falsifiable checkpoint | Recovery |
+|---|---|---|---|
+| S0 | Read-only HPM register snapshot at the proxy, port 1, empty vs DP monitor | DATA_STATUS (or equivalent) changes between the two snapshots in the candidate bit positions; resolves U1 | none needed (no writes); power cycle |
+| S0b | macOS reference capture (operator boots macOS): `ioreg` of AppleHPM / AppleATCDPAltModePort / dpxbar with the monitor on the left-front port | properties show pin assignment, lane count, link rate | reboot to proxy |
+| S1 | m1n1-only, at the proxy, no guest: power `dispext0`, start `dcpext`, route `dispext0 -> atc1/dpphy`, PHY DP mode, DPTX connect + HPD, fixed mode, solid colour | the monitor shows the colour; firmware AP-call trace recorded; resolves U2, U3, U5, U7 | `dcp` stop + PMGR reset of DISPEXT_CPU0, PHY back to USB, reboot |
+| S2 | Windows, cold plug, fixed mode, external target always reported connected while the link is up | second display in Settings with the fixed mode, internal panel unaffected | ordinary GPU recovery profile (package removal per AGENTS) |
+| S3 | Hot plug + IRQ_HPD + EDID/modes through the port driver interface | 20 plug/unplug cycles without guest/DCP/USB hang; mode list = EDID | same as S2 |
+| S4 | Port 0 and arbitration, standalone profile only | either port works; the second monitor waits until the first leaves | standalone recovery image |
+| S5 | DP audio | after the audio session establishes the Windows audio model | - |
+| TB | Thunderbolt / USB4 | declared out of reach (3.7) | - |
+
+Acceptance from ROADMAP Phase 7 ("both ports and orientations") is
+reinterpreted for J313 as "either port, both orientations, one display at a
+time", because `display-crossbar0` has a single upstream endpoint.
+
+### 3.4 Proposed changes to the GPU driver (for the architect)
+
+None of these is implemented here; `drivers/apple-agx` is not modified.
+
+1. **Second source and child.** `NumberOfVideoPresentSources = 2`,
+   `NumberOfChildren = 2`; child 1 = `TypeVideoOutput`,
+   `D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`, `HpdAwarenessInterruptible`,
+   `ChildUid = 1`. Contract: the internal panel keeps target/source 0 and its
+   behaviour is unchanged when no external display is present (regression
+   gate: current panel tests and DWM admission unchanged).
+2. **Child status + EDID.** `DxgkDdiQueryChildStatus(1)` returns the
+   alt-mode controller's `TargetConnected`; `DxgkDdiQueryDeviceDescriptor(1)`
+   returns the EDID cached from the broker; changes are reported with
+   `DxgkCbIndicateChildStatus`. Contract: never report connected before the
+   broker's link result.
+3. **VidPN.** Two paths, no clone; modes for target 1 from the broker's mode
+   list; commit maps to a broker SET_MODE for the external pipe.
+4. **Presents.** Source 1 presents through the same broker swap ABI with a
+   target selector. Contract: a present to a disconnected target completes
+   without touching hardware.
+5. **Alt-mode policy.** Link `drivers/apple-extdisplay/common` (`axd_altmode`)
+   and consume the port driver's private interface; forward actions to the
+   broker. Contract: actions are executed in the emitted order.
+6. **TDR / stop.** Tear down the external path in the order of
+   `ReleasePipe` before resetting the engine.
+
+### 3.5 Proposed changes to the m1n1 broker (for the architect)
+
+1. A versioned external-display extension of the scan-out broker (new
+   capability bit, separate request slot) with requests `EXT_PHY_MODE(port,
+   mode, flip)`, `EXT_ROUTE(port, dfp_port)`, `EXT_RELEASE_ROUTE`,
+   `EXT_CONNECT(target)`, `EXT_HPD(level)`, `EXT_IRQ_HPD`,
+   `EXT_RELEASE_DISPLAY`, `EXT_GET_MODES`, `EXT_GET_EDID`, `EXT_SET_MODE`,
+   `EXT_PRESENT`, and broker IRQ causes `EXT_LINK_RESULT`, `EXT_HOTPLUG`,
+   `EXT_LATCH`. Contract: every request has a receipt; requests on a port the
+   broker does not own (port 0 in assisted mode) are refused.
+2. `dcpext` lifecycle: power `DISPEXT_CPU0`, RTKit boot, endpoint start;
+   reuse `dcp/dptx_port_ep.c` with an ATC backend implementing
+   `AxdPhyOp` (activate/deactivate, link rate, drive) on the ATC `lpdptx`
+   block, and `axd_dptx` as the AP-call model.
+3. ATC PHY: DP / USB3+DP mode switching with orientation and DP lane
+   tunables; must not disturb the USB controller owned by the guest beyond the
+   lanes the alt mode removes.
+4. `tps6598x_command`: bound the poll and fix/verify the "!CMD" comparison
+   (2.4).
+
+### 3.6 Mu / ACPI proposal (not applied; the `mu` gitlink is not staged)
+
+Describe `i2c0` (MMIO 0x235010000 size 0x4000, interrupt 627) with the two
+HPMs as children (`I2cSerialBusV2(0x38)` / `(0x3f)`, shared `GpioInt(Level,
+ActiveLow, Shared)` on pin 106 of the AP GPIO controller), and `_UPC`/`_PLD`
+for both connectors (type C, USB 3 + alternate modes). In the assisted profile
+port 0's HPM is omitted. Exact ASL waits for D3 (GPIO ownership) and for the
+port driver's resource needs.
+
+### 3.7 Thunderbolt / USB4: feasibility statement
+
+Out of reach for this project phase. Reasons, each sufficient on its own:
+
+1. **No Windows-bindable host router.** The Windows inbox USB4 connection
+   manager binds a PCI USB4 host interface; the M1 ACIO is a platform device
+   (`compatible = "acio"`) with a coprocessor (`acio-cpuN`, RTKit) and no PCI
+   class code. Windows would need a complete third-party connection manager.
+2. **Undocumented firmware protocol.** The ACIO M3 firmware interface, router
+   configuration space use, path setup for PCIe/DP/USB3 tunnels and the
+   `portmap`/fabric tunables have no public description and no local
+   reference implementation (nothing in the Asahi snapshot; macOS implements
+   it in ~40 classes).
+3. **PCIe tunnelling** additionally needs a Windows driver for `apciecN`
+   (root complex, MSI, hot-plug) plus per-device DART isolation for external
+   DMA, i.e. a Kernel-DMA-Protection equivalent - a security requirement, not
+   an option.
+4. **DP tunnelling** (the `atcN-dpin*` adapters) depends on the same
+   connection manager.
+
+What would change the verdict: a public or Asahi-proven ACIO connection
+manager protocol, and a project decision to fund a multi-month effort. Until
+then: USB-C DP alt mode monitors, USB-C docks in DP alt mode, and USB devices
+work; Thunderbolt-only displays and docks do not.
+
+## 4. WHAT IS STILL UNKNOWN
+
+| Id | Unknown | Resolves it | Blocks |
+|---|---|---|---|
+| U1 | HPM register/bit map for data status, DP pin assignment, HPD level, IRQ_HPD, and the interrupt-event bits; Apple HPM firmware may differ from TI parts | TBX-S0 snapshots (+ S0b), or fetched `tipd` source (D1) | port driver decoding |
+| U1c | Byte order of "!CMD" in `CMD1` | fetched `tipd` source (D1); observing it on hardware needs a write, which TBX-S0 forbids | m1n1 fix |
+| U2 | ATC PHY DP / USB3+DP mode register sequence, orientation, lane tunables, rate and drive programming in the `lpdptx` block | `drivers/phy/apple/atc.c` (D1) and TBX-S1 | S1 |
+| U3 | Maximum DP link rate of the J313 ATC PHY (HBR2 or HBR3) | D1 source, macOS S0b, TBX-S1 | max link rate reply |
+| U4 | Meaning of drive-settings fields 5/7 (swing / pre-emphasis is a hypothesis) | TBX-S1 AP-call trace | PHY drive programming |
+| U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (Asahi/m1n1 C vs proxyclient experiment) | TBX-S1 VALIDATE_CONNECTION echo | S1 |
+| U6 | Does the HPM enter DP alt mode on its own, or does it need host commands (m1n1's `i2c.py` used `SWDF`/`SWSr`)? | TBX-S0 with monitor attached | port driver |
+| U7 | `dcpext` state after iBoot on J313 (firmware loaded? running? IOMFB ABI version as internal 13.5?) | TBX-S1 first step (RTKit hello) | S1 |
+| U8 | Absence of an inbox interface to forward alt-mode HPD to a WDDM driver; EDID block rules | full WDK docs on the builder | S2/S3 interface |
+| U9 | Whether DP pin D (USB3 + DP2) disturbs the guest's `XHC1` | TBX-S3 | S3 |
+| U10 | DP audio path | audio session | S5 |
+
+## Open decisions
+
+* **D1** Download permission: fetch `drivers/phy/apple/atc.c`,
+  `drivers/usb/typec/tipd/{core.c,tps6598x.h}` (and any Asahi
+  DP-alt-mode/Thunderbolt branch) into the local reference snapshot.
+  Resolves U1, U1c, U2, U3 offline.
+* **D2** Architect: accept the hypervisor-owned display path (3.1) and the
+  broker extension (3.5), or choose a guest-owned `dcpext`.
+* **D3** Owner of shared AP GPIO controller MMIO (AppleInput vs HPM IRQ pin
+  106) - a GPIO controller driver or per-pin delegation.
+* **D4** USB session: accept the private interface and normalized event set
+  (`axd_altmode.h`) for the port driver.
+* **D5** WDDM model for the external target: classic child status (recommended)
+  or connection-change/`SetTimingsFromVidPn`.
+
+## Offline implementation in this branch
+
+| File | Purpose |
+|---|---|
+| `drivers/apple-extdisplay/common/include/axd_hpm.h`, `src/axd_hpm.c` | HPM 4CC command sequencer (transport-free, bounded poll, fail-closed) and 9-byte interrupt bitmaps |
+| `.../axd_altmode.[ch]` | DP alt-mode policy for two ports and one pipe: pin assignments, PHY modes, crossbar, DPTX, target actions, teardown order, arbitration |
+| `.../axd_dptx.[ch]` | DCP DPTX remote-port word, link-rate codes, AP-call responder with PHY operations |
+| `tools/tb_extdisplay/adt.py`, `extract_contract.py` | stdlib ADT parser and sanitized contract extractor (`/arm-io` ranges translation) |
+| `config/j313-tb-extdisplay.json` | J313 contract generated from the live ADT |
+| `config/j313-hpm-cd3217-candidates.json`, `tools/tb_extdisplay/hpm_decode.py` | evidence-labelled HPM register map; decoder refuses unverified fields |
+| `tools/tb_extdisplay/stage0_hpm_readout.py` | TBX-S0 read-only snapshot tool (write attempts raise before reaching I2C) |
+| `tests/axd_extdisplay_test.c`, `tests/test_tb_extdisplay.py` | host tests (ASan/UBSan, `-Wconversion`), contract cross-check against Asahi DT, regeneration from the live ADT |
