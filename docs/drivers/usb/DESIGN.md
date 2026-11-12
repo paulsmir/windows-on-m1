@@ -1,0 +1,332 @@
+# J313 USB under Windows: audit and design
+
+Status: design + offline implementation, 2026-11-12.  Nothing in this document has
+run on hardware.  Owner: USB driver session (`claude/driver-usb-0460ed`).  The
+Thunderbolt / external-display session owns DisplayPort alternate mode and USB4 on
+the same two ports; the shared parts (CD3217 events, ATC PHY mode) are marked
+**[shared with TB/DP]**.
+
+Bases inspected:
+
+| Component | Revision | Notes |
+|---|---|---|
+| root repo | `6c6567321` (main) | `investigation/`, `config/j313-guest-layout.json` |
+| m1n1 | gitlink `882985fb47bc` | `src/hv_vgic.c`, `src/hv_xhci_handoff.c`, `src/usb.c`, `src/tps6598x.c`, `src/dart.c`, `src/hv_autonomous_runtime.c`, `proxyclient/m1n1/hv/__init__.py` |
+| Mu | gitlink `4ffc47444fce` | `AppleUsbTypeCBringupDxe`, `AppleDartIoMmuDxe`, `MacBookAirMid2020Pkg/AcpiTables/DSDT.asl` |
+| live ADT | `ANSDART001-R3/adt.bin`, SHA-256 `d1d05756…eedfa733` | extracted to `tests/fixtures/j313-usb-contract.json` |
+| live trace | `EXP2366-dp1/full-chainload.log` (bench profile, 2026-11) | xHCI capability and DART lines quoted below |
+| Asahi Linux | `.local/reference/asahi-linux-asahi` `77cb8f2` | `drivers/usb/dwc3/dwc3-apple.c`, `drivers/phy/apple/atc.c`, `drivers/usb/typec/tipd/{core.c,tps6598x.h}`, `drivers/iommu/apple-dart.c`, `arch/arm64/boot/dts/apple/t8103*.dts*` (read for behaviour only, GPL; no code copied) |
+| WDK 26100 | `.local/reference/winsdk26100/km/urs/1.0/*.h`, `km/ucm` | URS / UCM class-extension interfaces |
+| Microsoft Learn | pages listed in section 3 | read 2026-11-12 |
+
+---
+
+## 1. Audit of the current USB path
+
+### 1.1 How USB reaches Windows today
+
+```
+ port "left-back"  (hpm0, usb-drd0, dart-usb0, atc-phy0)  -> m1n1 proxy + vUART (CDC ACM, device mode)
+ port "left-front" (hpm1, usb-drd1, dart-usb1, atc-phy1)  -> Windows (hub, keyboard, mouse, USB Ethernet)
+```
+
+1. **m1n1** (`src/usb.c:usb_init`) talks to both CD3217 port controllers over
+   `/arm-io/i2c0`, powers them to S0 (`SSPS`), saves and then **masks all their
+   interrupts** (`tps6598x_disable_irqs`), and for every port powers the ATC PHY,
+   DART and DRD domains and writes the PHY into a fixed USB2-only state
+   (`usb_phy_bringup`: `PIPEHANDLER_MUX_CTRL = DUMMY`, DWC3 reset released).  The
+   interrupt masks are restored only by `usb_hpm_restore_irqs()` on chainload.
+2. The hypervisor deletes the ADT nodes of the proxy port
+   (`proxyclient/m1n1/hv/__init__.py:2084`), maps **every `/arm-io` range
+   pass-through** to the guest (`__init__.py:1772`; standalone:
+   `hv_autonomous_runtime.c:182 map_arm_io_ranges`), and installs one 16 KiB hook on
+   the first xHCI page (`hv_vgic.c:216`) that masks `HCCPARAMS1.AC64` and, on the first
+   write of a DMA pointer (CRCR/DCBAAP/ERSTBA/ERDP), re-initialises both
+   `dart-usb1` instances in translation mode with a static 32-bit view
+   (`hv_vgic.c:93`).  AIC 857 (usb-drd1) is routed into the vGIC as a level SPI.
+3. **Mu** (`AppleDartIoMmuDxe`) puts every stream of `dart-usb1` into
+   **bypass, including the DAPF address filter** (`TCR = BYPASS_DART|BYPASS_DAPF`),
+   installs no IOMMU protocol, and (`AppleUsbTypeCBringupDxe`) at EndOfDxe soft-resets
+   DWC3 instance 1, writes the Apple CIO registers, selects host mode and registers
+   it as a non-discoverable xHCI for the EDK2 `XhciDxe`.
+4. **ACPI** (`DSDT.asl:157`) describes `XHC1`, `_HID PNP0D15`, MMIO
+   `0x502280000 + 0x100000`, `Interrupt 857 level high`, `_CCA 1`, `_STA 0xF`.
+   There is no `_UPC`/`_PLD`, no IORT, no Type-C device, no URS/UCM device.
+5. **Windows** binds the inbox `USBXHCI`/`USBHUB3` to `XHC1`.  No project driver
+   takes part.
+
+Live values (EXP2366 bench trace): `HCCPARAMS1 0x0238ffcd` (AC64 set in hardware,
+xECP = 0x238 dwords = offset 0x8E0), `CAPLENGTH 0x20`, `DBOFF 0x4e0`, `RTSOFF 0x440`;
+at route-enable `DCBAAP 0x3ffd9000`, `ERSTBA 0x3ffde000`, `ERDP 0x3ffdd000`; DART
+`TCR0/TCR1 = 0x80` (translate enable), view `pages=524160 runs=4`.
+
+### 1.2 Defects
+
+Evidence class: **P** = proven from source and/or live trace; **H** = hypothesis.
+
+| ID | Defect | Evidence | Consequence | Owner layer |
+|---|---|---|---|---|
+| USB-D1 | Every `/arm-io` MMIO range is identity-mapped into the guest, including both `dart-usb*` register pages, the DWC3 global/Apple registers, the ATC PHY, the pipehandler, `i2c0` (CD3217 bus) and the whole **m1n1 proxy controller `usb-drd0` and its `dart-usb0`**. | P: `hv/__init__.py:1772-1775`, `hv_autonomous_runtime.c:182-201`; only xHCI page 0 is hooked (`hv_vgic.c:221`). | **Security**: any guest kernel code can write `dart-usb1` `TCR = BYPASS_DART|BYPASS_DAPF` (or a TTBR of its own) and then point xHCI DMA at any physical address, including m1n1 code, heap, stage-2 and DART tables (EL2 escape).  The same guest can reprogram the proxy DWC3 and `dart-usb0` (m1n1's own debug link and its DMA into the m1n1 heap), power ATC domains off through PMGR, or talk to the CD3217s (power role, VDMs). | m1n1 (stage-2 ownership) |
+| USB-D2 | Nobody handles Type-C events for the guest port.  m1n1 masks all CD3217 interrupts; Mu initialises DWC3 once at EndOfDxe; ACPI exposes a static, always-present `XHC1`; Windows has no URS/UCM. | P (absence): `usb.c:usb_init_i2c`, `AppleUsbTypeCBringupDxe.c:209`, `DSDT.asl:157-177`.  Mechanism: Asahi `dwc3-apple.c` (state documentation) — after the first connect the eUSB2 repeater is reset out of band by the CD3217 on every CC change; xHCI then shows the port in PORTSC but "no interrupt ever comes in"; a full PHY + DWC3 reset is required per cable event. | **Hot-plug**: a device plugged into the running machine is not recognised (user report).  Devices behind an already-attached hub still work because the hub, not the Type-C port, sees them.  Also: unplugging the hub leaves DWC3/PHY in a stale state until reboot. | m1n1 (port/PHY owner) + Windows (role consumer) |
+| USB-D3 | `XHC1` describes 1 MiB (`0x502280000–0x50237ffff`) although the ADT xHCI block is `0x11800` and the xHCI registers end below `0xc000`; the window contains the DWC3 globals (`+0xc100`), the Apple vendor block (`+0xcd00`, ADT `reg[2]`, `reg[8]`) and 0xee800 bytes beyond the device. | P: `tests/test_usb_contract.py::test_current_dsdt_window_is_overexposed`. | Security/reliability: the Windows driver stack is told it owns PHY-mode, reset and power registers.  Defence in depth once D1 is fixed. | Mu/ACPI |
+| USB-D4 | Mu `AppleDartIoMmuDxe` sets `dart-usb1` to bypass including DAPF and says so ("NOT a secure driver"); its IoMmu Map/Unmap/Allocate are stubs. | P: `AppleDartIoMmuDxe.c:344-348, 470-479`. | During firmware, until the first DMA-pointer write triggers `hv_prepare_j313_xhci_darts()`, the controller can reach all physical memory.  P: m1n1 overrides the bypass before the first DMA pointer reaches xHCI (`hv_vgic.c:145`), so no DMA was observed in bypass; the window still exists and D1 lets the guest re-enter it at any time. | Mu (stop touching DARTs) + m1n1 (own DART from power-on) |
+| USB-D5 | The m1n1 DART view maps IOVA `0x40000000–0xffffffff` to IPA `0x840000000–0x8ffffffff` ("high alias") in addition to the LOW alias.  With AC64 masked, a correct guest never names those IOVAs. | P: `hv_vgic.c:98-127`; bench trace `pages=524160 runs=4` = 2 × (4 GiB − 1 MiB); live pointers all < 0x40000000.  `tests/hv_usb_dma_policy_test.c` quantifies the extra exposure (3 GiB on the bench profile whose guest RAM starts at 0x818000000; 2.75 GiB on the standalone layout). | Security (defence in depth): the controller can write 3 GiB of guest RAM that Windows never gave it (GPU/ANS buffers, the framebuffer, page tables).  Does **not** reach EL2 memory: the view is built through `hv_ipa_to_pa`, i.e. only stage-2 RAM. | m1n1 |
+| USB-D6 | Mu passes the **result** of the DWC3 init, cast to `NON_DISCOVERABLE_DEVICE_INIT`, as the init callback.  On success that is `NULL` (works); on failure it is `(VOID *)EFI_DEVICE_ERROR`, which `NonDiscoverablePciDeviceIo.c:1801` calls → jump to `0x8000000000000007`. | P: `AppleUsbTypeCBringupDxe.c:166-205, 258-264`. | Reliability: a DWC3 that fails its identity check crashes the firmware instead of being skipped. | Mu (**fixed** on branch, section 6) |
+| USB-D7 | DSDT and m1n1 hard-code port 2 (`0x502280000`, AIC 857, `dart-usb1`) while the proxy port is a launch choice (`iodev`).  If m1n1 ever runs its proxy on port 2, Windows is handed m1n1's controller. | P: `DSDT.asl:169`, `hv_vgic.c:47-51,116`; H: today's launchers always use port 1. | Reliability/security hazard. | m1n1 contract (refuse launch) + Mu (generate from ADT) |
+| USB-D8 | USB 2.0 only: the PIPE mux is left on the dummy PHY; USB3 needs ATC tunables from the ADT and the full mode switch. | P: `usb.c:usb_phy_bringup`; Asahi `atc.c` header ("without these only USB2 operation is possible"). | Performance (USB Ethernet and disks run at 480 Mb/s). | m1n1 **[shared with TB/DP]** |
+| USB-D9 | No `_UPC/_PLD`; no D-state description (`_S0W`, `_PR0/_PR3`); controller is never powered down. | P: `DSDT.asl:157-177`. | Power; Windows shows ports as internal/unknown. | Mu/ACPI |
+
+### 1.3 Precise threat statement (what an attacker reaches today)
+
+* **Compromised guest kernel / malicious Windows driver (P).**  Through D1 it can
+  (a) set `dart-usb1` streams to bypass and make xHCI DMA to any physical address —
+  m1n1 text, heap, stage-2 tables, other guests' memory does not exist but EL2 does,
+  so this is a full hypervisor escape; (b) do the same with the m1n1 proxy controller
+  (`usb-drd0` + `dart-usb0`), whose rings live in the m1n1 heap; (c) power-gate ATC/DART
+  domains via PMGR or send commands to the CD3217s.  This turns "Windows is
+  compromised" into "the machine below Windows is compromised", which the
+  hypervisor exists to prevent.
+* **Malicious USB device on the Windows port (P for the mechanism, H for
+  exploitability).**  A USB 2/3 device cannot initiate DMA; xHCI only writes the
+  buffers the host driver posted.  Its reach is the Windows USB stack parsers
+  (descriptors, HID, NCM/RNDIS, mass storage) and the DWC3 hardware.  If it obtains
+  kernel code execution through such a bug, D1 extends that to EL2.  With D1 fixed,
+  the same bug ends at the Windows kernel, as on any PC.
+* **USB4/Thunderbolt/PCIe tunnelling (H).**  ACIO/APCIE-on-ACIO is not brought up by
+  m1n1 or Mu and the CD3217 is never asked to enter TBT/USB4, so no PCIe tunnel exists
+  today; a TBT device should see no DMA path.  Not verified on hardware.  Owned by the
+  TB/DP session.
+* **Apple debug VDMs on the CD3217 (H).**  The CD3217 implements Apple vendor messages
+  used by tools such as `macvdmtool` (reboot, debug UART); whether it accepts them in
+  this configuration is not established.  Out of this design's reach (port-controller
+  firmware), recorded so it is not mistaken for a solved problem.
+* **The m1n1 proxy port (P, by design).**  Anyone with a cable on port 1 of a
+  debug-profile machine controls EL2.  Production profiles must not start the proxy
+  (`hv_autonomous_profile_accept_proxy`); unchanged here.
+
+---
+
+## 2. hardware-ASAHI CONTRACT
+
+All addresses from the live ADT (fixture), cross-checked with Asahi `t8103.dtsi`.
+
+| Item | Port 1 "left-back" (proxy) | Port 2 "left-front" (Windows) | Source |
+|---|---|---|---|
+| CD3217 (`usbc,cd3217`) on `/arm-io/i2c0` (0x235010000, AIC 627) | addr 0x38 | addr 0x3f | ADT `hpm*/hpm-iic-addr`; Asahi `t8103-jxxx.dtsi` |
+| CD3217 interrupt | AP GPIO 106, level low, **shared by both** | same | ADT `hpmBusManager/interrupts`; Asahi `pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW` |
+| DWC3 (`usb-drd,t8103`) | 0x382280000 / 0x11800 | 0x502280000 / 0x11800 | ADT reg[0] |
+| DWC3 interrupts | AIC 777 (xHCI) … | AIC 857 (xHCI), 858–860, 816 | ADT; Asahi uses 857 |
+| DWC3 split | xHCI 0x0000–0xc0ff, DWC3 globals 0xc100, Apple vendor 0xcd00–0xffff | | Asahi `dwc3-core` 0xcd00 + `dwc3-apple` 0x3200; m1n1 `usb_dwc3_regs.h` |
+| DART (`dart,t8020`, 2 instances, 16 KiB pages, SIDs mask 0xb) | 0x382f00000, 0x382f80000, AIC 781 | 0x502f00000, 0x502f80000, AIC 861 | ADT; Asahi `iommus = <&dart_0 0>, <&dart_1 1>` |
+| DART lock | `CONFIG (0x60) bit 15` — once set, TCR/TTBR are read-only until the domain resets | | Asahi `apple-dart.c`; m1n1 `dart.c:360` |
+| ATC PHY | 0x383000000 … | 0x503000000 (core), 0x502a90000 (usb2phy), 0x502a84000 (pipehandler) … | ADT `atc-phy1/reg`; Asahi reg-names |
+| Shared windows listed by atc-phy | 0x380000000/16 MiB, 0x23d2bc000 | 0x500000000/16 MiB, 0x23d2bc000 | ADT; overlap PMGR/APCIE → **not** USB-owned |
+
+CD3217 register contract (offsets; m1n1 `tps6598x.c` MIT for the first group, Asahi
+tipd for the rest): `CMD1 0x08`, `DATA1 0x09`, `INT_EVENT1 0x14`, `INT_MASK1 0x16`,
+`INT_CLEAR1 0x18` (9 bytes each), `STATUS 0x1a`, `SYSTEM_POWER_STATE 0x20`,
+`POWER_STATUS 0x3f`, `DATA_STATUS 0x5f`.  Apple interrupt bits: `PLUG_EVENT bit1`,
+`STATUS_UPDATE bit8`, `POWER_STATUS_UPDATE bit9`, `DATA_STATUS_UPDATE bit10`; Asahi
+enables 1, 9, 10.  `STATUS`: bit0 plug present, bit4 upside-down, bit5 power role,
+bit6 data role.  `DATA_STATUS`: bit0 connection, bit4 USB2, bit5 USB3, bit7 USB data
+role (set = we are UFP), bit8 DP, bit16 TBT.  Asahi debounces 500 ms.
+
+Sequencing contract (Asahi `dwc3-apple.c`, `atc.c`):
+
+1. Bring-up per cable: CD3217 reports attach → ATC PHY `configure(mode)` (power on
+   incl. USB2 PHY; mode USB2/USB3/DP… from DATA_STATUS) → USB2 PHY host mode **while
+   DWC3 is still in reset** → DWC3 reset release (pipehandler `AON_GEN`) → DWC3 core
+   soft reset + init → Apple CIO registers (0xcd38/0xcd3c/0xcd40) → `PRTCAP = host`,
+   `SUSPHY` → (USB3 only: switch PIPE from dummy to USB3) → xHCI start.
+2. Teardown per cable or role change: xHCI stopped → `SUSPHY`, DWC3 core exit →
+   reset assert (pipehandler `DWC3_RESET_N` clear + `FORCE_CLAMP_EN`, PIPE to dummy,
+   USB2 PHY off) → ATC PHY off.  "Nothing may touch xHCI while the PHY changes mode";
+   wrong order can require a SoC reset or trip an unidentified watchdog.
+3. DART: translation per stream (SID 0 on instance 0, SID 1 on instance 1); bypass is
+   supported by T8020 but bypasses the DAPF too.
+
+Quirks: only the first device after DWC3 init produces a port-change interrupt
+(eUSB2 repeater, above); some SoCs repeat identical CD321x interrupts (Asahi ignores
+same-role calls); M1 is T8103 generation (no `ATCPHY_EVT_USB2_CTL`).
+
+## 3. WINDOWS CONTRACT
+
+Sources: WDK 26100 `km/urs/1.0/UrsDevice.h`, `UrsTypes.h`; Microsoft Learn
+`usbcon/usb-dual-role-driver-stack-architecture`,
+`usbcon/bring-up-a-usb-type-c-connector-on-a-windows-system`,
+`install/using-acpi-to-configure-usb-ports-on-a-computer`,
+`bringup/other-acpi-namespace-objects`, `bringup/device-management-namespace-objects`,
+`bringup/device-power-management`, `security/.../kernel-dma-protection-for-thunderbolt`,
+`pci/enabling-dma-remapping-for-device-drivers`, `pci/dsd-for-pcie-root-ports`.
+
+* **xHCI binding.** `PNP0D10` (with standard debug) / `PNP0D15` (without) select the
+  inbox `USBXHCI`.  The current `PNP0D15` choice is correct for DWC3 without DbC.
+* **Dual-role / role switch (URS).** The URS client loads on an ACPI parent whose
+  `_CRS` holds the controller MMIO; children `_ADR 0` (host, own interrupt) and
+  `_ADR 1` (function).  UrsCx enumerates the host child as `URS\<HID>&HOST`; the host
+  INF includes/needs the inbox `usbxhci.inf`.  Client interface (header):
+  `URS_CONFIG{HostInterfaceType = UrsHostInterfaceTypeXhci,
+  EvtUrsFilterRemoveResourceRequirements, EvtUrsSetRole}`,
+  `UrsReportHardwareEvent(Device, UrsHardwareEventDetach | PortTypeDfp | PortTypeUfp
+  | IdGround | IdFloat)`, `UrsSetHardwareEventSupport(Device, TRUE)`, roles
+  `UrsRoleNone/Host/Function`.  On a role change UrsCx "tears down the existing role
+  drivers and loads drivers for the new role" (Learn, UCM page).  Supported "starting
+  with Windows 10 for desktop editions" (dual-role page; Windows 11 not stated).
+* **Type-C connector (UCM).** Optional on desktop ("communication between the class
+  extension and the role-switch drivers is optional").  UcmCx clients report
+  `UcmConnectorTypeCAttach/Detach`, `DataDirectionChanged`; UcmUcsi is for UCSI
+  embedded controllers only — the CD3217 here is behind EL2 and is not UCSI.
+* **Ports.** Root hub `_ADR 0` under the controller, one child per port with `_UPC`
+  and `_PLD`; Type-C example `_UPC {0x01, 0x09, 0, 0}`; "not connectable but visible"
+  is invalid.
+* **DMA protection.** Kernel DMA Protection targets PCIe hot-plug (Thunderbolt,
+  USB4, CFexpress) and requires a system IOMMU; Learn names only VT-d and AMD-Vi, no
+  Arm/DART path; "non-PCI peripherals, such as USB devices, don't perform DMA".
+  `ExternalFacingPort`/`DmaProperty` `_DSD` are PCIe root-port properties.  ⇒ Windows
+  cannot manage the DART; DMA confinement of the xHCI is an EL2 duty.
+* **Power.** `_S0W` 3/4 for runtime idle, `_PR0`/`_PR3` for D0/D3hot; D3cold needs
+  platform `_OSC` and driver opt-in.  Not used in the first stages.
+
+## 4. TRANSLATION (ownership)
+
+| Concern | m1n1 (EL2) | Mu / ACPI | Windows |
+|---|---|---|---|
+| CD3217 (I2C, power state, interrupt masks, events) | **owns** both ports; polls the GPIO 106 level and reads `INT_EVENT1/STATUS/DATA_STATUS/POWER_STATUS` | — | receives role events only |
+| ATC PHY, pipehandler, USB2 PHY, DWC3 globals/reset, PMGR domains of the ATC/DART/DRD | **owns** (sequencing of section 2) | must not touch | must not touch |
+| DART `dart-usb1` | **owns**: translation only, never bypass; strict window; locked | describes nothing (Windows cannot use it) | — |
+| xHCI operational registers (`+0x0000–0xbfff`) | maps them only in `HOST_UP`; RAZ/WI hook otherwise | describes exactly this window | `USBXHCI` owns at runtime |
+| xHCI interrupt AIC 857 | routes to vGIC SPI 857 | `Interrupt` on the host child | `USBXHCI` |
+| Role / hot-plug | state machine `hv_usb_typec.c`, bounded wait for guest release | URS parent `APPL0007` + host child, event interrupt + mailbox page | `AppleUsbRoleSwitch` (UrsCx client) → UrsCx → `USBXHCI` |
+| Recovery | forced teardown after timeout; FAULT holds hardware down | — | PnP re-enumeration on the next attach |
+| Proxy port | **owns** entirely | absent | absent |
+
+Differences between the expectations:
+
+* Asahi lets the OS driver own CD3217, PHY, DWC3 and DART together; Windows has no
+  driver for Apple I2C, ATC PHY or DART and cannot use DART for DMA protection, and
+  the hypervisor must not grant the guest those registers (D1).  ⇒ EL2 owns them.
+* Windows models a role change as removal of the host child; Asahi models it as
+  `dwc3_host_exit` + reset.  Both require the host stack to stop **before** the PHY
+  changes; URS gives EL2 a precise "host stack stopped" point (`EvtUrsSetRole(None)`),
+  which an ACPI `_STA` surprise-removal would not.
+* m1n1 today acts once at boot (USB2 PHY up, interrupts masked); Asahi acts per
+  cable event.  ⇒ the m1n1 state machine replaces the one-shot bring-up.
+* Mu today configures DWC3 and the DART; in the target Mu only describes.  EDK2
+  `XhciDxe` still needs a running controller during boot: m1n1 brings the port up
+  before Mu starts (it already powers PHY/DART/DRD there), Mu keeps only the
+  non-discoverable registration.
+
+## 5. Target design
+
+1. **Stage-2 ownership (fixes D1).**  m1n1 builds a deny list from the ADT
+   (`tools/usb/j313_usb_contract.py deny`, mirrored in C at integration) — DART pages
+   of both ports, the whole proxy controller, the guest port's DWC3 global/Apple page,
+   ATC PHY/pipehandler/USB2 PHY pages, `i2c0` — and installs RAZ/WI hooks with a
+   rate-limited log over them **after** the broad `/arm-io` pass-through.  RAZ/WI (not
+   unmapped) so a stray Mu/Windows access is logged instead of faulting the guest.
+   Shared PMGR windows stay mapped (a platform-wide PMGR broker is a separate decision
+   for the m1n1/platform owner; recorded in section 8).
+2. **Strict DART (fixes D4, D5).**  m1n1 initialises `dart-usb1` before Mu starts, in
+   translation mode only, with `IOVA == guest IPA` over guest RAM below 4 GiB
+   (`hv_usb_dma_strict_plan`; on J313 exactly IPA `0x100000 + 0x3ff00000`), then sets
+   `CONFIG.LOCK`.  DART errors (`ERROR 0x40`, `ERROR_ADDR 0x50/0x54`, AIC 861) are logged.
+   The existing xHCI page-0 hook validates every DMA pointer write with
+   `hv_usb_dma_pointer_allowed` (log-only first, then refuse).
+3. **Type-C manager (fixes D2).**  m1n1 `hv_usb_typec.c`: per port, observe-only for
+   the proxy port.  Input: GPIO 106 level (read-only poll of the AP GPIO register
+   `0x23c100000 + 4*106`, bit 0) and, when asserted, I2C reads of `INT_EVENT1`
+   (cleared after reading), `STATUS`, `DATA_STATUS`, `POWER_STATUS`.  Interrupt masks
+   are set to Asahi's set (bits 1, 9, 10) instead of all-zero.  Output: the ordered
+   steps of section 2, executed by a small executor that uses the existing m1n1
+   `usb.c`/`usb_dwc3` helpers.  The xHCI window is guest-visible only in `HOST_UP`.
+4. **Guest role interface.**  ACPI (generated from the ADT contract):
+   ```
+   Device(URS1) { _HID "APPL0007"; _CRS { Memory 0x502280000+0xc000 (xHCI),
+                   Memory <mailbox page>, Interrupt <virtual SPI, level> }
+     Device(USB0) { _ADR 0; _CRS { Interrupt 857 level high }; _CCA 1
+       Device(RHUB) { _ADR 0; Device(PRT1) { _ADR 1; _UPC {1, 0x09, 0, 0}; _PLD left-front } } } }
+   ```
+   Mailbox (16 KiB page trapped by m1n1, little-endian u32 registers):
+   `0x00 MAGIC 'USBR'`, `0x04 VERSION 1`, `0x08 PORT_STATE` (0 none, 1 host ready,
+   2 unsupported partner, 3 fault), `0x0c EVENT_SEQ` (incremented on every state
+   change; the virtual SPI is asserted while `EVENT_SEQ != ACK_SEQ`), `0x10 ACK_SEQ`
+   (guest writes), `0x14 GUEST_ROLE` (guest writes 0 none / 1 host after
+   `EvtUrsSetRole` returns; writing 0 is the "released" signal), `0x18 FLAGS`
+   (bit0 flipped, bit1 USB3).  Windows `AppleUsbRoleSwitch.sys` (KMDF + UrsCx):
+   on `HOST ready` → `UrsReportHardwareEvent(PortTypeDfp)`; on `none/unsupported`
+   → `UrsReportHardwareEvent(Detach)`; `EvtUrsSetRole(role)` writes `GUEST_ROLE`.
+   The host child is enumerated only after EL2 reports host-ready, so `USBXHCI` never
+   sees a half-initialised controller.
+5. **Mu**: stop programming `dart-usb*` (m1n1 owns it), keep the DWC3 registration for
+   the boot path, generate `XHC1`/`URS1` from the ADT contract (fixes D3, D7).
+
+## 6. Offline implementation in this change
+
+| Layer | Branch / path | What | Tests |
+|---|---|---|---|
+| root | this branch: `tools/usb/j313_usb_contract.py`, `tests/fixtures/j313-usb-contract.json`, `tests/test_usb_contract.py` | ADT → USB contract; firmware xHCI window checker (D3 regression); EL2 deny-list generator | 7 tests, `cd tests && python3 -m unittest test_usb_contract` |
+| m1n1 | branch `usb/typec-dma-policy` from `882985fb47bc` (in `.local/usb-m1n1`) | `src/hv_usb_typec.{c,h}` (Type-C state machine), `src/hv_usb_dma_policy.{c,h}` (strict DART window, pointer validation, legacy rule for comparison); not yet linked into the hypervisor | `tests/hv_usb_typec_test.c` (10 scenarios incl. the reported replug), `tests/hv_usb_dma_policy_test.c`; `./tests/run_host_tests.sh hv_usb_typec_test hv_usb_dma_policy_test` |
+| Mu | branch `usb/xhci-bringup-fix` from `4ffc47444fce` (in `.local/usb-mu`) | D6 fix: init synchronously, register only on success, no callback | not compiled here (no Mu build environment offline) |
+
+Not implemented yet (needs the builder or the bench): wiring the deny hooks, strict
+DART and the Type-C executor into `hv_autonomous_runtime.c`/`hv_vgic.c`; ACPI
+`URS1`; the Windows `AppleUsbRoleSwitch` driver (KMDF headers are not local).
+
+Build recipe (when allowed):
+
+```
+# m1n1 host tests (Mac)
+cd m1n1_windows && ./tests/run_host_tests.sh hv_usb_typec_test hv_usb_dma_policy_test hv_xhci_handoff_test
+# m1n1 image: the project's normal cross build (build-vgic-and-m1n1.sh) on the
+#   usb/typec-dma-policy branch after the integration commit; record SHA-256 + manifest.
+# Mu: the project's normal FD build (.local/build-mu-g2-*.sh) on usb/xhci-bringup-fix;
+#   record FD SHA-256.  Install = launcher --m1n1/--firmware with the recorded hashes.
+# Windows driver (stage U4): pinned WDK26100 on the builder, KMDF + UrsCx, own signer,
+#   package with an INF that binds ACPI\APPL0007 (role switch) and URS\APPL0007&HOST
+#   (Include/Needs usbxhci.inf).
+```
+
+## 7. Staged migration (the bench never loses input or network)
+
+The bench keyboard, mouse and USB Ethernet sit on a hub on port 2; recovery uses the
+m1n1 proxy on port 1 (never touched by these stages) and the recorded known-good
+m1n1 + Mu pair.  Each stage changes one variable.  No stage runs before the
+architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
+
+| Stage | Single change | Smallest falsifiable checkpoint | Recovery |
+|---|---|---|---|
+| U0 | none (this document, offline code) | host tests green | — |
+| U1 | m1n1: **observe-only** — log CD3217 `STATUS/DATA_STATUS/INT_EVENT1` of both ports and DART `ERROR` registers each second; no writes except restoring the interrupt mask set | poll reports the boot-time hub on port 2 (`PLUG_PRESENT`, `DATA_STATUS.USB2`, DFP) once per second with no I2C errors; a replug behind the hub leaves it unchanged; boot, input and SSH identical to the previous bench run (the Type-C replug that reproduces D2 is in U5, because the hub carries input and network) | known-good m1n1; nothing else changed |
+| U2 | m1n1: strict DART window (LOW alias only) + pointer validation in **log** mode | boot to desktop with hub; zero "pointer outside window" lines, zero DART faults, SSH + input alive for 30 min | known-good m1n1 |
+| U3 | m1n1: RAZ/WI deny hooks over the D1 list + DART lock | same as U2 plus: from the guest, a read of `0x502f00100` (dart-usb1 TCR0) returns 0 and a write is logged and ignored (one PowerShell `\\.\PhysicalMemory`-free probe via the existing KMD diag IOCTL or KD); USB still works | known-good m1n1 |
+| U4 | Windows `AppleUsbRoleSwitch` + ACPI `URS1` (Mu FD), m1n1 Type-C executor active, **hub left attached during boot** | boot: one attach plan, USBXHCI on `URS\APPL0007&HOST`, input + SSH alive; then plug a stick into port 2 **with the hub removed** is not yet tried | known-good FD + m1n1; PnP removal of the package |
+| U5 | hot-plug test (no new code) | at the desktop: unplug the hub from port 2 (input and SSH drop by construction; observation continues through the m1n1 log on the port-1 proxy), plug a USB stick directly, then the hub again; pass = stick enumerates, hub input and SSH return without reboot, 20 cycles, zero forced teardowns | automatic: the next attach rebuilds the controller; if SSH does not return within 60 s, reboot through the proxy into the known-good m1n1 + FD |
+| U6 | USB3 mode (ATC tunables) **[shared with TB/DP]** | `DATA_STATUS.USB3` partner enumerates at SuperSpeed | U5 artefacts |
+
+## 8. WHAT IS STILL UNKNOWN
+
+1. Whether UrsCx and the URS host child are supported on Windows 11 ARM64 desktop
+   (Learn states Windows 10 desktop) and whether `usbxhci.inf` accepts an
+   `Include/Needs` from a third-party INF for `URS\APPL0007&HOST`.  Checkpoint U4.
+2. Latency from `UrsReportHardwareEvent(Detach)` to `EvtUrsSetRole(None)`; the 2 s
+   `HV_TYPEC_GUEST_RELEASE_TIMEOUT_MS` is a placeholder.  Measured in U5.
+3. Whether reading the AP GPIO 106 data bit at EL2 while Windows owns the AP GPIO
+   controller for Apple input is free of side effects (read-only; Asahi layout
+   `REG_GPIO(x) = 4*x`, bit 0 data).  If not, poll the CD3217 every 250 ms instead.
+4. Exact executor sequence for USB2-only mode on T8103: Asahi always brings the ATC
+   PHY up with tunables; m1n1 today uses the reduced `usb_phy_bringup` writes.  U4
+   starts with the m1n1 reduced sequence plus the Asahi USB2 PHY power cycle.
+5. The xHCI extended-capability chain end (starts at 0x8e0); assumed < 0xc000 for
+   the 48 KiB window.  U2 logs every guest access above 0x8e0.
+6. Whether the DART lock survives the ATC domain power-gating done in teardown
+   (lock is per power-on); U4 re-programs and re-locks after each bring-up.
+7. Whether Windows supports a hardware-reduced GED (`ACPI0013`) — not needed by this
+   design, but it would allow a driverless removal path; unverified.
+8. Platform-wide: PMGR, AIC and other `/arm-io` blocks are equally pass-through
+   (D1 is the USB instance of a general stage-2 policy).  Owner: m1n1/platform; the
+   USB stages only take the USB-exclusive pages.
+9. CD3217 Apple debug VDM exposure (section 1.3) and TBT/USB4 DMA once the TB/DP
+   session brings up ACIO **[shared with TB/DP]**.
+
+WHY CLEAN RECONSTRUCTION: not applicable (no GPU admission boundary); this is a new
+component.
