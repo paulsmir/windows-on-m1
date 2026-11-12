@@ -1,0 +1,447 @@
+/*
+ * Host tests for the J313 audio deterministic core.  Expected values are the
+ * reference sequences derived in docs/drivers/audio/DESIGN.md section 2
+ * (Asahi mca.c / cs42l42.c behaviour, m1n1 MCA/NCO tools).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "apple_audio_codecs.h"
+#include "apple_audio_hw.h"
+#include "speaker_protection.h"
+
+static int g_failures;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+            g_failures++;                                                        \
+        }                                                                        \
+    } while (0)
+
+#define NCO_FIN 900000000ull
+
+static struct aa_link_config HeadphoneLink(uint32_t rate)
+{
+    struct aa_link_config l;
+    memset(&l, 0, sizeof(l));
+    l.fe_cluster = AA_J313_HEADPHONE_FE_CLUSTER;
+    l.be_port = AA_J313_HEADPHONE_BE_PORT;
+    l.channels = 2;
+    l.slots = 2;
+    l.slot_width = 32;
+    l.sample_width = 32;
+    l.bclk_ratio = 64;
+    l.sample_rate = rate;
+    l.slot_mask = 0x3;
+    l.nco_fin_hz = NCO_FIN;
+    return l;
+}
+
+static const struct aa_op *Find(const struct aa_plan *plan, uint8_t block, uint8_t unit,
+                                uint32_t offset, uint32_t nth)
+{
+    uint32_t i;
+    for (i = 0; i < plan->count; i++) {
+        const struct aa_op *op = &plan->ops[i];
+        if (op->block == block && op->unit == unit && op->offset == offset && op->kind != AA_OP_DELAY_US) {
+            if (nth == 0)
+                return op;
+            nth--;
+        }
+    }
+    return NULL;
+}
+
+static void TestNco(void)
+{
+    static const uint32_t rates[] = {2822400u, 3072000u, 5644800u, 6144000u, 12288000u, 24576000u};
+    struct aa_nco_regs r;
+    size_t i;
+
+    for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        uint32_t back;
+        CHECK(AaNcoCompute(NCO_FIN, rates[i], &r) == 0);
+        back = AaNcoRate(NCO_FIN, &r);
+        /* Integer rate recovery is exact to within 1 Hz. */
+        CHECK(back + 1u >= rates[i] && back <= rates[i] + 1u);
+        CHECK(r.inc1 < 0x80000000u && r.inc2 >= 0x80000000u);
+    }
+    /* 3.072 MHz from 900 MHz: div = 585, inc1 = 2*900e6 - 585*3072000 = 2880000. */
+    CHECK(AaNcoCompute(NCO_FIN, 3072000u, &r) == 0);
+    CHECK((r.div & 3u) == (585u & 3u));
+    CHECK(r.inc1 == 2880000u);
+    CHECK(r.inc2 == (uint32_t)(2880000u - 3072000u));
+    /* Out of range: too fast (coarse < 2) and too slow (coarse >= 2050). */
+    CHECK(AaNcoCompute(NCO_FIN, 300000000u, &r) != 0);
+    CHECK(AaNcoCompute(NCO_FIN, 100000u, &r) != 0);
+    CHECK(AaNcoCompute(NCO_FIN, 0u, &r) != 0);
+}
+
+static void TestMcaPlans(void)
+{
+    struct aa_link_config l = HeadphoneLink(48000);
+    struct aa_plan plan;
+    const struct aa_op *op;
+
+    CHECK(AaMcaLinkValid(&l));
+    CHECK(AaMcaNcoRate(&l) == 3072000u);
+    CHECK(AaMcaPlanTxConfigure(&l, &plan) == 0);
+
+    /* Backend port 2 carries frontend cluster 0 TXA data and clocks. */
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_DATA_SEL, 0);
+    CHECK(op && op->kind == AA_OP_WRITE && op->value == 0x1u);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_CLOCK_SEL, 0);
+    CHECK(op && op->value == 0x100u);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_ENABLES, 1);
+    CHECK(op && op->mask == 0x6u && op->value == 0x6u);
+
+    /* TX SERDES conf: 2 slots, 32-bit, sync 1, UNK1..3 = 0x17101. */
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, 1);
+    CHECK(op && op->kind == AA_OP_MODIFY && op->value == 0x17101u && op->mask == 0x771ffu);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_BITSTART, 0);
+    CHECK(op && op->value == 1u);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_SLOTMASK + 4u, 0);
+    CHECK(op && op->value == 0xfffffffcu);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_SLOTMASK + 0xcu, 0);
+    CHECK(op && op->value == 0xfffffffcu);
+
+    /* DMA adapter A of cluster 0: nchans 2, tx/rx nchans field 2, no padding. */
+    op = Find(&plan, AA_BLOCK_MCA_SWITCH, 0, 0x0u, 0);
+    CHECK(op && op->value == 0x204040u);
+
+    /* Frame sync 64 BCLK, 50 % duty; MCLK divider 1. */
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_REG_SYNCGEN_HI_PERIOD, 0);
+    CHECK(op && op->value == 31u);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_REG_SYNCGEN_LO_PERIOD, 0);
+    CHECK(op && op->value == 31u);
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_REG_MCLK_CONF, 0);
+    CHECK(op && op->value == 0x100u);
+
+    /* NCO 0 programmed disabled, accumulator neutral. */
+    op = Find(&plan, AA_BLOCK_NCO, 0, AA_NCO_REG_CTRL, 0);
+    CHECK(op && op->kind == AA_OP_MODIFY && op->value == 0u);
+    op = Find(&plan, AA_BLOCK_NCO, 0, AA_NCO_REG_INC1, 0);
+    CHECK(op && op->value == 2880000u);
+    op = Find(&plan, AA_BLOCK_NCO, 0, AA_NCO_REG_ACCINIT, 0);
+    CHECK(op && op->value == 0x80000000u);
+
+    CHECK(AaMcaPlanClocksOn(&l, &plan) == 0);
+    CHECK(plan.count == 4);
+    CHECK(plan.ops[0].block == AA_BLOCK_NCO && plan.ops[0].value == AA_NCO_CTRL_ENABLE);
+    CHECK(plan.ops[1].offset == AA_MCA_REG_SYNCGEN_MCLK_SEL && plan.ops[1].value == 1u);
+
+    CHECK(AaMcaPlanTxArm(&l, &plan) == 0);
+    CHECK(plan.count == 8);
+    CHECK(plan.ops[1].value == (7u << 16));
+    CHECK(plan.ops[2].mask == 3u && plan.ops[2].value == 2u);
+    CHECK(plan.ops[3].kind == AA_OP_DELAY_US && plan.ops[3].value == 50u);
+    CHECK(plan.ops[4].kind == AA_OP_EXPECT_CLEAR && plan.ops[4].mask == 2u);
+    CHECK(plan.ops[6].value == (1u << 16));
+    CHECK(plan.ops[7].kind == AA_OP_DELAY_US && plan.ops[7].value == 100u);
+
+    CHECK(AaMcaPlanTxRun(&l, &plan) == 0 && plan.count == 1 && plan.ops[0].value == 1u);
+    CHECK(AaMcaPlanTxStop(&l, &plan) == 0 && plan.ops[0].mask == 1u && plan.ops[0].value == 0u);
+    CHECK(AaMcaPlanTxShutdown(&l, &plan) == 0 && plan.count == 7);
+
+    /* Speakers are muted by construction: ports 0 and 1 are refused. */
+    l.be_port = 0;
+    CHECK(AaMcaPlanTxConfigure(&l, &plan) != 0 && plan.count == 0);
+    CHECK(AaMcaPlanClocksOn(&l, &plan) != 0);
+    CHECK(AaMcaPlanTxRun(&l, &plan) != 0);
+    l.be_port = 1;
+    CHECK(AaMcaPlanTxArm(&l, &plan) != 0);
+
+    /* Invalid links. */
+    l = HeadphoneLink(48000);
+    l.bclk_ratio = 48;
+    CHECK(!AaMcaLinkValid(&l));
+    l = HeadphoneLink(768000);
+    CHECK(!AaMcaLinkValid(&l));
+
+    CHECK(AaAdmacTxChannel(0) == 0u && AaAdmacRxChannel(0) == 3u && AaAdmacTxChannel(2) == 8u);
+    CHECK(AaMcaNcoChannel(5) == 4u && AaMcaNcoChannel(2) == 2u);
+    CHECK(AaGpioPinOffset(181) == 0x2d4u);
+    CHECK(AaGpioOutputValue(0x76a03u, 0) == 0x76a02u);
+    CHECK(AaGpioOutputValue(0x76a02u, 1) == 0x76a03u);
+}
+
+static void TestCs42l83(void)
+{
+    struct aa_plan plan;
+    const struct cs42l83_pll_row *row = Cs42l83FindPllRow(3072000u, 48000u);
+    const struct aa_op *op;
+
+    CHECK(row && row->pll_div_int == 0x3e && row->pll_div_frac == 0x800000u && row->mclk_int_hz == 12000000u);
+    CHECK(Cs42l83FindPllRow(2822400u, 44100u) != NULL);
+    CHECK(Cs42l83FindPllRow(3072000u, 44100u) == NULL);
+    CHECK(Cs42l83FindPllRow(1234567u, 48000u) == NULL);
+
+    CHECK(Cs42l83PlanPlaybackConfigure(3072000u, 48000u, 2u, 4u, &plan) == 0);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_ASP_RX_DAI0_CH2_AP_RES, 0);
+    CHECK(op && op->value == 0x43u);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_SP_RX_CH_SEL, 0);
+    CHECK(op && op->value == 0x4u);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_MCLK_CTL, 0);
+    CHECK(op && op->value == 0u); /* 12 MHz MCLKint -> INTERNAL_FS 0 */
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_PLL_DIV_FRAC2, 0);
+    CHECK(op && op->value == 0x80u);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_FSYNC_P_LOWER, 0);
+    CHECK(op && op->value == 63u);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_FSYNC_PW_LOWER, 0);
+    CHECK(op && op->value == 31u);
+    op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_IN_ASRC_CLK, 0);
+    CHECK(op && op->value == 0u);
+    /* Configure never unmutes the headphone output. */
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_HP_CTL, 0) == NULL);
+
+    CHECK(Cs42l83PlanPlaybackConfigure(3072000u, 48000u, 3u, 4u, &plan) != 0);
+    CHECK(Cs42l83PlanPlaybackConfigure(3000000u, 48000u, 2u, 4u, &plan) != 0);
+
+    CHECK(Cs42l83PlanInit(&plan) == 0 && plan.count == 4);
+    CHECK(plan.ops[0].offset == CS42L83_PWR_CTL1 && plan.ops[0].mask == 0xfdu && plan.ops[0].value == 0xfcu);
+    CHECK(plan.ops[1].offset == CS42L83_ASP_CLK_CFG && plan.ops[1].value == 0x03u);
+    CHECK(plan.ops[2].offset == CS42L83_ASP_FRM_CFG && plan.ops[2].value == 0x0au);
+
+    CHECK(Cs42l83PlanPlaybackUnmute(row, &plan) == 0);
+    CHECK(plan.ops[0].offset == CS42L83_ASP_CLK_CFG && plan.ops[0].value == 0x20u);
+    CHECK(plan.ops[1].offset == CS42L83_PWR_CTL1 && plan.ops[1].mask == 0x68u && plan.ops[1].value == 0u);
+    CHECK(plan.ops[2].kind == AA_OP_DELAY_US && plan.ops[2].value == 20000u);
+    CHECK(plan.ops[3].offset == CS42L83_PLL_CTL1 && plan.ops[3].value == 1u);
+    CHECK(plan.ops[4].kind == AA_OP_POLL_SET && plan.ops[4].offset == CS42L83_PLL_LOCK_STATUS);
+    CHECK(plan.ops[plan.count - 1].offset == CS42L83_HP_CTL && plan.ops[plan.count - 1].value == 0u);
+
+    CHECK(Cs42l83PlanPlaybackMute(&plan) == 0);
+    CHECK(plan.ops[0].offset == CS42L83_HP_CTL && plan.ops[0].value == 0x0cu);
+    CHECK(plan.ops[plan.count - 3].offset == CS42L83_PLL_CTL1 && plan.ops[plan.count - 3].value == 0u);
+    CHECK(plan.ops[plan.count - 2].offset == CS42L83_PWR_CTL1 && plan.ops[plan.count - 2].value == 0x68u);
+    CHECK(plan.ops[plan.count - 1].offset == CS42L83_ASP_CLK_CFG && plan.ops[plan.count - 1].value == 0u);
+
+    CHECK(Cs42l83DeviceId(0x42, 0xa8, 0x30) == CS42L83_CHIP_ID);
+    CHECK(Cs42l83MixerVolumeReg(0) == 0 && Cs42l83MixerVolumeReg(-20) == 20u &&
+          Cs42l83MixerVolumeReg(-200) == 0x3fu && Cs42l83MixerVolumeReg(5) == 0);
+}
+
+static void TestAdmac(void)
+{
+    struct aa_plan plan;
+    uint32_t d[4];
+
+    /* Headphone TX: channel 0, 32-bit words, 2-word frames, first 2 KiB block. */
+    CHECK(AaAdmacPlanChannelSetup(0, 4, 2, 0, 0x8000u, &plan) == 0 && plan.count == 5);
+    CHECK(plan.ops[0].offset == 0x8000u && plan.ops[0].value == 1u);
+    CHECK(plan.ops[2].offset == 0x8050u && plan.ops[2].value == 0x08000000u);
+    CHECK(plan.ops[3].offset == 0x8040u && plan.ops[3].value == 0x12u);
+    CHECK(plan.ops[4].offset == 0x8054u && plan.ops[4].value == 0x00c00060u);
+    CHECK(AaAdmacPlanChannelSetup(0, 3, 2, 0, 0x8000u, &plan) != 0);
+    CHECK(AaAdmacPlanChannelSetup(0, 4, 2, 4, 0x2000u, &plan) != 0);
+    CHECK(AaAdmacPlanStart(0, 1, &plan) == 0 && plan.count == 3);
+    CHECK(plan.ops[0].offset == 0x8014u && plan.ops[1].offset == 0x8024u);
+    CHECK(plan.ops[2].offset == AA_ADMAC_REG_TX_START && plan.ops[2].value == 1u);
+    CHECK(AaAdmacPlanStart(3, 1, &plan) == 0 && plan.ops[2].offset == AA_ADMAC_REG_RX_START &&
+          plan.ops[2].value == 2u);
+    CHECK(AaAdmacPlanStop(8, &plan) == 0 && plan.ops[0].value == 0x10u);
+    CHECK(AA_ADMAC_REG_DESC_WRITE(0) == 0x10000u && AA_ADMAC_REG_DESC_WRITE(3) == 0x14004u);
+    CHECK(AaAdmacDescriptor(0x123456780ull, 0x1000, d) == 0);
+    CHECK(d[0] == 0x23456780u && d[1] == 1u && d[2] == 0x1000u && d[3] == 0x10000u);
+    CHECK(AaAdmacDescriptor(0x1000, 6, d) != 0);
+}
+
+static void TestI2c(void)
+{
+    uint32_t w[8];
+    const uint8_t page[2] = {0x00, 0x20}; /* CS42L83 page select 0x20 */
+    const uint8_t hp[2] = {0x01, 0x0c};   /* HP_CTL (0x2001) <- mute A/B */
+
+    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 100000u) == (0x700u | 15u));
+    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 400000u) == (0x700u | 4u));
+    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 1000000u) == 0u);
+    CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, page, 2, w, 8) == 3u);
+    CHECK(w[0] == 0x190u && w[1] == 0x00u && w[2] == (0x200u | 0x20u));
+    CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, hp, 2, w, 8) == 3u && w[2] == 0x20cu);
+    CHECK(AaI2cEncodeWrite(0x80, hp, 2, w, 8) == 0u);
+    CHECK(AaI2cEncodeRegRead(TAS5770_I2C_ADDR_RIGHT, TAS2770_REG_LAT_INT0, 2, w, 8) == 4u);
+    CHECK(w[0] == 0x168u && w[1] == 0x24u && w[2] == 0x169u && w[3] == 0x602u);
+}
+
+static void TestTasCaps(void)
+{
+    CHECK(Tas2770AmpGainReg(20) == 10u && Tas2770AmpGainReg(3) == 3u);
+    CHECK(Tas2770DvcRegForCentiDb(0) == 0u);
+    CHECK(Tas2770DvcRegForCentiDb(-50) == 1u);
+    CHECK(Tas2770DvcRegForCentiDb(-51) == 2u);    /* rounds toward more attenuation */
+    CHECK(Tas2770DvcRegForCentiDb(-1179) == 24u); /* -12.0 dB */
+    CHECK(Tas2770DvcRegForCentiDb(-20000) == 0xc8u);
+}
+
+/* ------------------------------------------------------------ protection -- */
+
+#define MS(x) ((uint64_t)(x) * 10000ull)
+#define BLOCK 4096u
+
+static int16_t g_frames[BLOCK * 4];
+
+static void FillSense(int16_t v, int16_t i)
+{
+    uint32_t f;
+    for (f = 0; f < BLOCK; f++) {
+        g_frames[f * 4 + 0] = i; /* L I */
+        g_frames[f * 4 + 1] = v; /* L V */
+        g_frames[f * 4 + 2] = i; /* R I */
+        g_frames[f * 4 + 3] = v; /* R V */
+    }
+}
+
+static uint64_t RunSeconds(struct sp_ctx *ctx, uint64_t now, double seconds, int32_t *last_gain)
+{
+    /* BLOCK frames at 48 kHz = 85.33 ms */
+    uint64_t pt = (uint64_t)BLOCK * 10000000ull / 48000u;
+    uint64_t n = (uint64_t)(seconds * 48000.0 / BLOCK);
+    uint64_t k;
+    for (k = 0; k < n && ctx->state != SP_STATE_FAULT; k++) {
+        now += pt;
+        *last_gain = SpProcessBlock(ctx, g_frames, BLOCK, 48000u, now);
+    }
+    return now;
+}
+
+static void TestProtection(void)
+{
+    struct sp_ctx ctx;
+    int32_t gain = 0;
+    uint64_t now = MS(1000);
+    struct sp_model_params bad;
+
+    CHECK(SpParamsChecksum(&g_sp_j313_params) != 0);
+
+    /* Boot: locked until a sense block has been processed. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    SpPlayback(&ctx, 1, now);
+    CHECK(ctx.state == SP_STATE_LOCKED && SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    SpSense(&ctx, 1, now);
+    CHECK(ctx.state == SP_STATE_LOCKED);
+
+    /* Silence: model live, nominal gain, user volume passes through. */
+    FillSense(0, 0);
+    now = RunSeconds(&ctx, now, 1.0, &gain);
+    CHECK(ctx.state == SP_STATE_PROTECTED && gain == 0);
+    CHECK(SpAmpDvcReg(&ctx, -600) == 12u);
+    CHECK(SpAmpDvcReg(&ctx, 0) == 0u);
+
+    /* Watchdog: no sense block for > 250 ms while playing -> locked. */
+    SpTick(&ctx, now + MS(200));
+    CHECK(ctx.state == SP_STATE_PROTECTED);
+    SpTick(&ctx, now + MS(300));
+    CHECK(ctx.state == SP_STATE_LOCKED && ctx.lock_reason == SP_LOCK_TIMEOUT);
+    CHECK(SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    /* Recovery restarts the model at the worst-case temperature (t_limit). */
+    now += MS(300);
+    gain = SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now);
+    CHECK(ctx.state == SP_STATE_PROTECTED);
+    CHECK(gain < 0); /* at t_limit the full reduction applies */
+    CHECK(SpAmpDvcReg(&ctx, 0) >= 24u);
+
+    /* Sense stream stops: locked again, regardless of playback. */
+    SpSense(&ctx, 0, now);
+    CHECK(ctx.state == SP_STATE_LOCKED && ctx.lock_reason == SP_LOCK_NO_SENSE);
+
+    /* Moderate continuous power (~0.92 W, steady-state coil ~110 degC) heats
+     * the coil into the reduction window: the limit falls monotonically and
+     * stays bounded; no fault. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    SpSense(&ctx, 1, now);
+    SpPlayback(&ctx, 1, now);
+    FillSense(4340, 4340);
+    {
+        int32_t prev = 0;
+        int k;
+        for (k = 0; k < 60; k++) {
+            now = RunSeconds(&ctx, now, 5.0, &gain);
+            CHECK(gain <= prev);
+            prev = gain;
+        }
+    }
+    CHECK(ctx.state == SP_STATE_PROTECTED);
+    CHECK(gain < -300 && gain > -1179);
+    CHECK(ctx.s[0].t_coil_ndeg > 100ll * SP_NDEG_PER_DEG && ctx.s[0].t_coil_ndeg < 120ll * SP_NDEG_PER_DEG);
+    CHECK(SpAmpDvcReg(&ctx, 0) == Tas2770DvcRegForCentiDb(gain));
+
+    /* Overload (3.28 W: 0.25 FS on both sense channels). */
+    FillSense(8192, 8192);
+    /* Sustained overload ends in a latched fault (amps must be shut down). */
+    now = RunSeconds(&ctx, now, 600.0, &gain);
+    CHECK(ctx.state == SP_STATE_FAULT);
+    CHECK(ctx.fault == SP_FAULT_COIL_OVERTEMP || ctx.fault == SP_FAULT_MAGNET_OVERTEMP);
+    CHECK(SpAmpDvcReg(&ctx, 0) == 0xffffffffu);
+    SpSense(&ctx, 1, now);
+    SpTick(&ctx, now);
+    CHECK(ctx.state == SP_STATE_FAULT); /* latched */
+
+    /* Negative average power = bad sense data -> fault. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    SpSense(&ctx, 1, now);
+    FillSense(8192, -8192);
+    (void)SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now + MS(85));
+    CHECK(ctx.state == SP_STATE_FAULT && ctx.fault == SP_FAULT_NEGATIVE_POWER);
+
+    /* Bad rate and bad block. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    SpSense(&ctx, 1, now);
+    FillSense(0, 0);
+    (void)SpProcessBlock(&ctx, g_frames, BLOCK, 0u, now);
+    CHECK(ctx.state == SP_STATE_FAULT && ctx.fault == SP_FAULT_BAD_RATE);
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    SpSense(&ctx, 1, now);
+    (void)SpProcessBlock(&ctx, NULL, BLOCK, 48000u, now);
+    CHECK(ctx.fault == SP_FAULT_BAD_BLOCK);
+
+    /* Amp latched interrupt. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    SpAmpFault(&ctx);
+    CHECK(ctx.state == SP_STATE_FAULT && SpAmpDvcReg(&ctx, 0) == 0xffffffffu);
+
+    /* Invalid parameters fail closed. */
+    bad = g_sp_j313_params;
+    bad.spk[1].vs_chan = bad.spk[1].is_chan;
+    CHECK(SpInit(&ctx, &bad, 1) == SP_STATE_FAULT && ctx.fault == SP_FAULT_BAD_PARAMS);
+    bad = g_sp_j313_params;
+    bad.amp_gain_step = 20u;
+    CHECK(SpInit(&ctx, &bad, 1) == SP_STATE_FAULT);
+    CHECK(SpInit(&ctx, NULL, 1) == SP_STATE_FAULT);
+
+    /* Warm start (driver restart in the same boot) is worst case. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 0) == SP_STATE_LOCKED);
+    CHECK(ctx.s[0].t_coil_ndeg == 120ll * SP_NDEG_PER_DEG);
+    SpSense(&ctx, 1, now);
+    FillSense(0, 0);
+    gain = SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now + MS(85));
+    CHECK(gain <= -1179);
+    /* Cooling across an idle gap releases the reduction. */
+    gain = SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now + MS(85) + MS(600000));
+    CHECK(gain == 0);
+    CHECK(ctx.s[0].t_coil_ndeg < 60ll * SP_NDEG_PER_DEG);
+
+    /* Cold start: just below the reduction window, no reduction. */
+    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(ctx.s[0].t_coil_ndeg == 99ll * SP_NDEG_PER_DEG);
+}
+
+int main(void)
+{
+    TestNco();
+    TestMcaPlans();
+    TestCs42l83();
+    TestAdmac();
+    TestI2c();
+    TestTasCaps();
+    TestProtection();
+    if (g_failures) {
+        fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("apple_audio_core_test: ok\n");
+    return 0;
+}

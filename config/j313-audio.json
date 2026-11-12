@@ -1,0 +1,58 @@
+{
+  "contract_version": 1,
+  "acpi_hid": "APPL0006",
+  "stage": "headphone-render",
+  "sources": {
+    "dt": "AsahiLinux arch/arm64/boot/dts/apple/t8103.dtsi + t8103-j313.dts (read-only reference)",
+    "live_adt": "NOT YET CAPTURED: preflight checkpoint A0 must confirm every base/size/irq below"
+  },
+  "mmio": {
+    "mca_cluster": {"adt_path": "/arm-io/mca-switch", "reg_index": 0, "base": "0x238400000", "size": "0x18000"},
+    "mca_switch": {"adt_path": "/arm-io/mca-switch", "reg_index": 1, "base": "0x238300000", "size": "0x30000"},
+    "admac": {"adt_path": "/arm-io/admac-sio", "reg_index": 0, "base": "0x238200000", "size": "0x34000"},
+    "nco": {"adt_path": "/arm-io/nco", "reg_index": 0, "base": "0x23b044000", "size": "0x14000"},
+    "i2c3": {"adt_path": "/arm-io/i2c3", "reg_index": 0, "base": "0x23501c000", "size": "0x4000"}
+  },
+  "interrupts": {
+    "admac": {"aic": 626, "guest_vintid": 889, "level": true, "irq_index": 1},
+    "i2c3": {"aic": 630, "guest_vintid": 890, "level": true}
+  },
+  "clocks": {
+    "nco_ref_hz": 900000000,
+    "i2c_ref_hz": 24000000,
+    "i2c_bus_hz": 100000
+  },
+  "headphone": {
+    "fe_cluster": 0,
+    "be_port": 2,
+    "admac_tx_channel": 0,
+    "codec_i2c_bus": "i2c3",
+    "codec_i2c_addr": "0x48",
+    "codec_reset_nub_gpio": 11,
+    "codec_irq_ap_gpio": 183,
+    "bclk_ratio": 64,
+    "sample_rates": [44100, 48000],
+    "slot_width": 32,
+    "jack_poll_ms": 500
+  },
+  "speakers": {
+    "enabled": false,
+    "ports": [0, 1],
+    "sdz_ap_gpio": 181,
+    "irq_ap_gpio": 182,
+    "left": {"i2c_bus": "i2c1", "addr": "0x31", "imon_slot": 0, "vmon_slot": 2},
+    "right": {"i2c_bus": "i2c3", "addr": "0x34", "imon_slot": 4, "vmon_slot": 6}
+  },
+  "dma": {
+    "dart": "/arm-io/dart-sio",
+    "dart_stream": 2,
+    "window_bytes": "0x100000",
+    "owner": "m1n1 maps exactly the driver's buffer pages on request (broker, DESIGN.md 3.4)"
+  },
+  "m1n1_platform_init": {
+    "power_domains": ["ps_audio_p", "ps_mca0", "ps_mca2", "ps_sio_adma", "ps_sio_cpu", "ps_i2c3"],
+    "mca_clock_muxes": "clk_set_mca_muxes() equivalent (mux i <- NCO 5+min(i,4))",
+    "speaker_sdz_low": true,
+    "codec_reset_release": true
+  }
+}

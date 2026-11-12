@@ -1,0 +1,141 @@
+"""J313 audio deterministic core: C unit tests plus independent oracles.
+
+* apple_audio_core_test.c: register plans (MCA, NCO, CS42L83), TAS caps and the
+  speaker-protection interlock.
+* The integer protection model is compared block by block with a float
+  re-implementation of the equations documented in
+  docs/drivers/audio/DESIGN.md section 4 (written here from the document, not
+  from the GPL daemon source).
+* NCO register triples are compared with m1n1's MIT-licensed reference
+  (proxyclient/m1n1/hw/nco.py) when the m1n1 checkout is present.
+"""
+from pathlib import Path
+import importlib.util
+import math
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMON = ROOT / "drivers" / "audio" / "common"
+SOURCES = sorted(str(p) for p in (COMMON / "src").glob("*.c"))
+CFLAGS = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(COMMON / "include")]
+
+
+def _build(directory, main, name):
+    out = Path(directory) / name
+    subprocess.run(CFLAGS + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out)],
+                   check=True, cwd=ROOT)
+    return out
+
+
+# J313 parameters as documented (DESIGN.md table 4.2).
+P = dict(t_ambient=50.0, t_hyst=5.0, t_window=20.0, tr_coil=29.0, tr_magnet=36.0,
+         tau_coil=2.4, tau_magnet=80.0, t_limit=120.0, t_headroom=15.0,
+         is_scale=3.75, vs_scale=14.0, amp_gain_dbv=16.0, z=4.9)
+
+
+def min_gain_db():
+    max_pwr = (P["t_limit"] - P["t_ambient"]) / (P["tr_magnet"] + P["tr_coil"])
+    peak_pwr = 10 ** (P["amp_gain_dbv"] / 10) / P["z"] * 2
+    return min(10 * math.log10(max_pwr / peak_pwr), 0.0)
+
+
+def _cdiv(a, b):
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+
+class AppleAudioCoreTests(unittest.TestCase):
+    def test_c_unit_tests(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_core_test.c", "core")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_core_test: ok", out.stdout)
+
+    def test_min_gain_constant_matches_equation(self):
+        # -11.787 dB, rounded toward more attenuation to -11.79 dB (-1179 cdB).
+        self.assertAlmostEqual(min_gain_db(), -11.7865, places=3)
+        self.assertEqual(math.floor(min_gain_db() * 100), -1179)
+
+    def test_integer_model_tracks_float_oracle(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "sp_trace.c", "trace")
+            for cold in (1, 0):
+                text = subprocess.run([str(exe), str(cold)], check=True, text=True,
+                                      capture_output=True).stdout
+                rows = [line.split() for line in text.splitlines() if not line.startswith("nco")]
+                ref = _float_trace_both(cold)
+                self.assertEqual(len(rows), len(ref))
+                for got, exp in zip(rows, ref):
+                    state, gain, coil_mdeg, mag_mdeg = int(got[1]), int(got[2]), int(got[3]), int(got[4])
+                    self.assertEqual(state, 1, got)  # PROTECTED, never fault in this scenario
+                    self.assertAlmostEqual(coil_mdeg / 1000, exp[2], delta=0.05, msg=got)
+                    self.assertAlmostEqual(mag_mdeg / 1000, exp[3], delta=0.05, msg=got)
+                    # integer gain is never less attenuating than the float model (1 cdB slack)
+                    self.assertLessEqual(gain, exp[1] + 1.0, msg=got)
+                    self.assertGreaterEqual(gain, exp[1] - 2.0, msg=got)
+
+    def test_nco_matches_m1n1_reference(self):
+        rel = Path("m1n1_windows") / "proxyclient" / "m1n1" / "hw" / "nco.py"
+        candidates = [ROOT / rel]
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                cwd=ROOT, text=True, capture_output=True).stdout.strip()
+        if common:
+            candidates.append(Path(common).parent / rel)
+        nco_py = next((c for c in candidates if c.exists()), None)
+        if nco_py is None:
+            self.skipTest("m1n1 checkout not present")
+        spec = importlib.util.spec_from_file_location("m1n1_nco_reference", nco_py)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "sp_trace.c", "trace")
+            text = subprocess.run([str(exe)], check=True, text=True, capture_output=True).stdout
+        lines = [l.split()[1:] for l in text.splitlines() if l.startswith("nco")]
+        self.assertEqual(len(lines), 5)
+        for rate, div, inc1, inc2 in lines:
+            ref = mod.NCO.calc_regvals(900_000_000, int(rate))
+            self.assertEqual([int(div), int(inc1), int(inc2)], [ref[1], ref[2], ref[3]], rate)
+            self.assertAlmostEqual(mod.NCO.calc_rate(900_000_000, ref), int(rate), delta=1)
+
+
+def _float_trace_both(cold):
+    # Two speakers with independent state; build them explicitly.
+    rate, block = 48000.0, 4096
+    step = 1 / rate
+    a_c = step / (P["tau_coil"] + step)
+    a_m = step / (P["tau_magnet"] + step)
+    init_c = (P["t_limit"] - P["t_window"] - 1) if cold else P["t_limit"]
+    init_m = P["t_ambient"] + (init_c - P["t_ambient"]) * P["tr_magnet"] / (P["tr_magnet"] + P["tr_coil"])
+    st = [[init_c, init_m, init_c, init_m] for _ in range(2)]
+    mg = -11.79
+    rows = []
+    for b in range(400):
+        amp = min(b, 200) * 4915 // 200
+        vs = [_cdiv(amp * (48 - abs(f % 96 - 48) * 2), 48) for f in range(96)]
+        gains = []
+        for spk in (0, 1):
+            c, m, hc, hm = st[spk]
+            for f in range(block):
+                v = vs[f % 96]
+                i = _cdiv(v * 31, 32)
+                if spk == 1:
+                    i = _cdiv(i, 2)
+                p = (v / 32768 * P["vs_scale"]) * (i / 32768 * P["is_scale"])
+                ct = m + p * P["tr_coil"]
+                mt = P["t_ambient"] + p * P["tr_magnet"]
+                c = ct * a_c + c * (1 - a_c)
+                m = mt * a_m + m * (1 - a_m)
+            hc = min(max(hc, c), c + P["t_hyst"])
+            hm = min(max(hm, m), m + P["t_hyst"])
+            red = (max(hc, hm) - (P["t_limit"] - P["t_window"])) / P["t_window"]
+            g = mg * max(red, 0.0) * 100
+            gains.append(0.0 if g > -1.0 else g)
+            st[spk] = [c, m, hc, hm]
+        rows.append((b, min(gains), st[0][0], st[0][1]))
+    return rows
+
+
+if __name__ == "__main__":
+    unittest.main()

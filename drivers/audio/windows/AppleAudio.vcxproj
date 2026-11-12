@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{8E2B6A41-4C0D-4F4B-9D6E-5A1C3B7E2F90}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>AppleAudio</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(KM_IncludePath)acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
+    <!-- VERIFY(acx): ACX import library name/path in the pinned WDK (e.g. acxstub.lib). -->
+    <Link><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\driver.c" />
+    <ClCompile Include="src\device.c" />
+    <ClCompile Include="src\hw_exec.c" />
+    <ClCompile Include="src\i2c.c" />
+    <ClCompile Include="src\admac.c" />
+    <ClCompile Include="src\dma_broker.c" />
+    <ClCompile Include="src\headphone.c" />
+    <ClCompile Include="src\circuit.c" />
+    <ClCompile Include="..\common\src\apple_audio_hw.c" />
+    <ClCompile Include="..\common\src\apple_audio_codecs.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="include\apple_audio_device.h" />
+    <ClInclude Include="include\j313_audio.generated.h" />
+    <ClInclude Include="..\common\include\apple_audio_hw.h" />
+    <ClInclude Include="..\common\include\apple_audio_codecs.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="AppleAudio.inf" />
+    <FilesToPackage Include="$(TargetPath)" Condition="'$(ConfigurationType)'=='Driver'" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

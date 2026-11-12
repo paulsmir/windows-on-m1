@@ -1,0 +1,159 @@
+/*
+ * J313 codec plans: Cirrus CS42L83 (headphone jack) and the speaker-amp
+ * shutdown/lock values for TI TAS5770L (TAS2770 register map).
+ *
+ * Register addresses and the PLL configuration rows are hardware facts from
+ * the CS42L42 datasheet table 4-5 / TAS2770 datasheet as reflected in the
+ * Asahi cs42l42 / tas2770 drivers (read-only reference, GPL - nothing copied;
+ * every value below is re-derived and cited in DESIGN.md).
+ */
+#pragma once
+
+#include "apple_audio_hw.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------------------------------------------------------------- CS42L83 */
+/* 16-bit register = (page << 8) | low; I2C access writes the page to 0x00
+ * first, then the low byte (m1n1 audio_capture.py, CS42L42 datasheet). */
+#define CS42L83_I2C_ADDR 0x48u
+#define CS42L83_REG_PAGE 0x00u
+#define CS42L83_DEVID_AB 0x1001u
+#define CS42L83_DEVID_CD 0x1002u
+#define CS42L83_DEVID_E 0x1003u
+#define CS42L83_CHIP_ID 0x42a83u
+#define CS42L83_TSRS_PLUG_STATUS 0x130fu
+#define CS42L83_TS_PLUG 0x04u
+#define CS42L83_TS_UNPLUG 0x08u
+#define CS42L83_MCLK_CTL 0x1009u
+#define CS42L83_MCLK_CTL_INTERNAL_FS 0x02u
+#define CS42L83_PWR_CTL1 0x1101u
+#define CS42L83_PWR_ASP_DAO_PDN 0x80u
+#define CS42L83_PWR_ASP_DAI_PDN 0x40u
+#define CS42L83_PWR_MIXER_PDN 0x20u
+#define CS42L83_PWR_EQ_PDN 0x10u
+#define CS42L83_PWR_HP_PDN 0x08u
+#define CS42L83_PWR_ADC_PDN 0x04u
+#define CS42L83_PWR_PDN_ALL 0x01u
+#define CS42L83_PWR_PLAYBACK (CS42L83_PWR_ASP_DAI_PDN | CS42L83_PWR_MIXER_PDN | CS42L83_PWR_HP_PDN)
+#define CS42L83_ASP_CLK_CFG 0x1207u
+#define CS42L83_ASP_SCLK_EN 0x20u
+#define CS42L83_ASP_FRM_CFG 0x1208u
+#define CS42L83_HP_ADC_EN_TIME_US 20000u
+#define CS42L83_OSC_SWITCH 0x1107u
+#define CS42L83_OSC_SWITCH_SCLK_PRESENT 0x01u
+#define CS42L83_MCLK_SRC_SEL 0x1201u
+#define CS42L83_MCLK_SRC_SEL_PLL 0x01u
+#define CS42L83_FSYNC_PW_LOWER 0x1203u
+#define CS42L83_FSYNC_PW_UPPER 0x1204u
+#define CS42L83_FSYNC_P_LOWER 0x1205u
+#define CS42L83_FSYNC_P_UPPER 0x1206u
+#define CS42L83_FS_RATE_EN 0x1209u
+#define CS42L83_IN_ASRC_CLK 0x120au
+#define CS42L83_OUT_ASRC_CLK 0x120bu
+#define CS42L83_PLL_DIV_CFG1 0x120cu
+#define CS42L83_PLL_LOCK_STATUS 0x130eu
+#define CS42L83_PLL_CTL1 0x1501u
+#define CS42L83_PLL_DIV_FRAC0 0x1502u
+#define CS42L83_PLL_DIV_FRAC1 0x1503u
+#define CS42L83_PLL_DIV_FRAC2 0x1504u
+#define CS42L83_PLL_DIV_INT 0x1505u
+#define CS42L83_PLL_CTL3 0x1508u
+#define CS42L83_PLL_CAL_RATIO 0x150au
+#define CS42L83_PLL_CTL4 0x151bu
+#define CS42L83_HP_CTL 0x2001u
+#define CS42L83_HP_CTL_MUTE_AB 0x0cu
+#define CS42L83_MIXER_CHA_VOL 0x2301u
+#define CS42L83_MIXER_CHB_VOL 0x2303u
+#define CS42L83_SP_RX_CH_SEL 0x2501u
+#define CS42L83_ASP_RX_DAI0_EN 0x2a01u
+#define CS42L83_ASP_RX_DAI0_CH1_AP_RES 0x2a02u
+#define CS42L83_ASP_RX_DAI0_CH2_AP_RES 0x2a05u
+
+#define CS42L83_CLOCK_SWITCH_DELAY_US 150u
+#define CS42L83_PLL_DIVOUT_TIME_US 800u
+#define CS42L83_PLL_LOCK_POLL_US 250u
+#define CS42L83_PLL_LOCK_TIMEOUT_US 1250u
+
+/* One PLL operating point (CS42L42 datasheet table 4-5). */
+struct cs42l83_pll_row {
+    uint32_t sclk_hz;
+    uint8_t mclk_src_sel; /* 0: SCLK used directly, 1: PLL */
+    uint8_t sclk_prediv;
+    uint8_t pll_div_int;
+    uint32_t pll_div_frac;
+    uint8_t pll_mode;
+    uint8_t pll_divout;
+    uint32_t mclk_int_hz;
+    uint8_t pll_cal_ratio;
+    uint8_t n;
+};
+
+/* Picks the first row with sclk == sclk_hz and mclk_int % rate == 0. */
+const struct cs42l83_pll_row *Cs42l83FindPllRow(uint32_t sclk_hz, uint32_t sample_rate);
+
+/*
+ * Codec bring-up after reset (cs42l42 init semantics): global power on, all
+ * blocks powered down; ASP consumer (MCA provides SCLK/LRCLK), I2S 50/50
+ * frame, 1.0 SCLK frame delay, LRCLK inverted (J313 link uses IB_IF).
+ */
+int Cs42l83PlanInit(struct aa_plan *plan);
+
+/*
+ * Stream configuration for headphone playback (hw_params): ASP RX slot
+ * formats, PLL dividers, LRCLK period/width and the ASRC clocks.  Does not
+ * start the PLL and keeps the headphone output muted.
+ */
+int Cs42l83PlanPlaybackConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t channels,
+                                 uint32_t sample_bytes, struct aa_plan *plan);
+/* Unmute sequence (needs SCLK running): power DAI/mixer/HP + SCLK enable
+ * (20 ms settle), PLL start, lock wait, switch to PLL,
+ * SCLK present, HP unmute.  AA_OP_EXPECT_CLEAR is not used; the executor polls
+ * PLL_LOCK_STATUS bit 0 for CS42L83_PLL_LOCK_TIMEOUT_US where the plan carries
+ * an AA_OP_DELAY_US of that length right after the PLL start. */
+int Cs42l83PlanPlaybackUnmute(const struct cs42l83_pll_row *row, struct aa_plan *plan);
+/* Mute sequence (SCLK must still be running): HP mute, back to oscillator,
+ * PLL disconnect, PLL stop, then playback blocks powered down. */
+int Cs42l83PlanPlaybackMute(struct aa_plan *plan);
+
+/* Device id from DEVID_AB, DEVID_CD, DEVID_E (upper nibble). */
+uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e);
+
+/* Headphone digital mixer volume: 0..-63 dB in 1 dB steps, register value is
+ * the attenuation in dB (mixer_tlv -63..0, inverted 6-bit field). */
+uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
+
+/* ---------------------------------------------------------------- TAS5770L */
+/* Left amp: i2c1 @0x31, right amp: i2c3 @0x34; shared SDZ = AP GPIO 181,
+ * shared IRQ = AP GPIO 182 (t8103-j313.dts). */
+#define TAS5770_I2C_ADDR_LEFT 0x31u
+#define TAS5770_I2C_ADDR_RIGHT 0x34u
+#define TAS5770_SDZ_GPIO_PIN 181u
+#define TAS5770_IRQ_GPIO_PIN 182u
+#define TAS2770_REG_PWR_CTRL 0x02u
+#define TAS2770_PWR_CTRL_MASK 0x03u
+#define TAS2770_PWR_CTRL_ACTIVE 0x00u
+#define TAS2770_PWR_CTRL_MUTE 0x01u
+#define TAS2770_PWR_CTRL_SHUTDOWN 0x02u
+#define TAS2770_REG_PLAY_CFG0 0x03u /* amp gain: 11 dBV + 0.5 dB * value, 0..0x14 */
+#define TAS2770_REG_PLAY_CFG2 0x05u /* digital volume: attenuation 0.5 dB * value, 0..0xc9 */
+#define TAS2770_DVC_MAX_ATTEN 0xc9u
+#define TAS2770_REG_LAT_INT0 0x24u  /* bit1 OCE, bit0 OTE */
+#define TAS2770_REG_LAT_INT1 0x25u  /* bit3 VBAT OV, bit2 VBAT UV, bit1 brownout */
+
+/* J313 kernel-side caps (Asahi macaudio_j313_cfg: amp gain cap 10 steps). */
+#define J313_TAS_AMP_GAIN_CAP 10u     /* -> 16.0 dBV */
+#define J313_TAS_LOCKED_DVC_REG 0xc8u /* control value 1 = -100 dB: locked */
+
+/* Register value for the amp digital volume given an attenuation in
+ * hundredths of a dB (<= 0).  Rounds toward MORE attenuation; clamps at the
+ * -100 dB lock floor. */
+uint32_t Tas2770DvcRegForCentiDb(int32_t gain_cdb);
+/* Amp gain register for a requested step; never exceeds the J313 cap. */
+uint32_t Tas2770AmpGainReg(uint32_t requested_step);
+
+#ifdef __cplusplus
+}
+#endif

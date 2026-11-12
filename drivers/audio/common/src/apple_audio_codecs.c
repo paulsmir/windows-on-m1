@@ -1,0 +1,200 @@
+/*
+ * J313 codec plans (CS42L83 headphone codec, TAS5770L speaker amp caps).
+ * Facts and their sources: docs/drivers/audio/DESIGN.md section 2.
+ */
+#include "apple_audio_codecs.h"
+
+/*
+ * CS42L42/CS42L83 datasheet table 4-5 operating points.  Only the rows the
+ * J313 headphone link can produce are kept: the MCA drives BCLK = 64 * Fs
+ * (2 slots x 32 bit), so SCLK is 2.8224 MHz at 44.1 kHz, 3.072 MHz at 48 kHz,
+ * 5.6448 MHz at 88.2 kHz and 6.144 MHz at 96 kHz.
+ */
+static const struct cs42l83_pll_row g_rows[] = {
+    {2822400u, 1u, 0x00u, 0x40u, 0x000000u, 0x03u, 0x10u, 11289600u, 128u, 1u},
+    {3072000u, 1u, 0x00u, 0x3eu, 0x800000u, 0x03u, 0x10u, 12000000u, 125u, 1u},
+    {5644800u, 1u, 0x01u, 0x40u, 0x000000u, 0x03u, 0x10u, 11289600u, 128u, 1u},
+    {6144000u, 1u, 0x01u, 0x3eu, 0x800000u, 0x03u, 0x10u, 12000000u, 125u, 1u},
+    {6144000u, 1u, 0x01u, 0x40u, 0x000000u, 0x03u, 0x10u, 12288000u, 128u, 1u},
+};
+
+const struct cs42l83_pll_row *Cs42l83FindPllRow(uint32_t sclk_hz, uint32_t sample_rate)
+{
+    size_t i;
+
+    if (sample_rate == 0)
+        return NULL;
+    for (i = 0; i < sizeof(g_rows) / sizeof(g_rows[0]); i++) {
+        if (g_rows[i].mclk_int_hz % sample_rate)
+            continue;
+        if (g_rows[i].sclk_hz == sclk_hz)
+            return &g_rows[i];
+    }
+    return NULL;
+}
+
+static int Push(struct aa_plan *plan, uint8_t kind, uint32_t reg, uint32_t mask, uint32_t value)
+{
+    struct aa_op *op;
+
+    if (plan->count >= AA_PLAN_MAX_OPS)
+        return -1;
+    op = &plan->ops[plan->count++];
+    op->kind = kind;
+    op->block = kind == AA_OP_DELAY_US ? 0 : AA_BLOCK_CODEC;
+    op->unit = 0;
+    op->reserved = 0;
+    op->offset = reg;
+    op->mask = mask;
+    op->value = value;
+    return 0;
+}
+
+#define C_W(reg, val) Push(plan, AA_OP_WRITE, (reg), 0xffu, (val))
+#define C_M(reg, msk, val) Push(plan, AA_OP_MODIFY, (reg), (msk), (val))
+#define C_POLL(reg, msk, us) Push(plan, AA_OP_POLL_SET, (reg), (msk), (us))
+#define C_DELAY(us) Push(plan, AA_OP_DELAY_US, 0, 0, (us))
+
+int Cs42l83PlanInit(struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_PWR_CTL1, 0xfdu, 0xfcu);
+    r |= C_M(CS42L83_ASP_CLK_CFG, 0x1fu, 0x03u);
+    r |= C_M(CS42L83_ASP_FRM_CFG, 0x1fu, 0x0au);
+    r |= C_M(CS42L83_HP_CTL, CS42L83_HP_CTL_MUTE_AB, CS42L83_HP_CTL_MUTE_AB);
+    return r ? -1 : 0;
+}
+
+int Cs42l83PlanPlaybackConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t channels,
+                                 uint32_t sample_bytes, struct aa_plan *plan)
+{
+    const struct cs42l83_pll_row *row;
+    uint32_t width, fsync, internal_fs, asrc;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (channels < 1 || channels > 2 || sample_bytes < 2 || sample_bytes > 4)
+        return -1;
+    row = Cs42l83FindPllRow(sclk_hz, sample_rate);
+    if (!row)
+        return -1;
+    fsync = sclk_hz / sample_rate;
+    if (fsync * sample_rate != sclk_hz || (fsync % 2u) != 0 || fsync < 2u || fsync > 0x10000u)
+        return -1;
+    width = sample_bytes - 1u;
+
+    /* ASP RX: channel 1 on low LRCLK, channel 2 on high LRCLK, both enabled. */
+    r |= C_M(CS42L83_ASP_RX_DAI0_CH1_AP_RES, 0x43u, width);
+    r |= C_M(CS42L83_ASP_RX_DAI0_CH2_AP_RES, 0x43u, width | 0x40u);
+    r |= C_M(CS42L83_SP_RX_CH_SEL, 0x0cu, (channels - 1u) << 2);
+    r |= C_M(CS42L83_ASP_RX_DAI0_EN, 0x3cu, 0x0cu);
+
+    /* PLL operating point. */
+    internal_fs = (row->mclk_int_hz != 12000000u && row->mclk_int_hz != 24000000u) ? 1u : 0u;
+    r |= C_M(CS42L83_MCLK_CTL, CS42L83_MCLK_CTL_INTERNAL_FS, internal_fs << 1);
+    if (!row->mclk_src_sel) {
+        r |= C_M(CS42L83_PLL_CTL1, 0x01u, 0);
+    } else {
+        r |= C_M(CS42L83_PLL_DIV_CFG1, 0x03u, row->sclk_prediv);
+        r |= C_M(CS42L83_PLL_DIV_INT, 0xffu, row->pll_div_int);
+        r |= C_M(CS42L83_PLL_DIV_FRAC0, 0xffu, row->pll_div_frac & 0xffu);
+        r |= C_M(CS42L83_PLL_DIV_FRAC1, 0xffu, (row->pll_div_frac >> 8) & 0xffu);
+        r |= C_M(CS42L83_PLL_DIV_FRAC2, 0xffu, (row->pll_div_frac >> 16) & 0xffu);
+        r |= C_M(CS42L83_PLL_CTL4, 0x03u, row->pll_mode);
+        r |= C_M(CS42L83_PLL_CTL3, 0xffu, (uint32_t)row->pll_divout * row->n);
+        r |= C_M(CS42L83_PLL_CAL_RATIO, 0xffu, row->pll_cal_ratio);
+    }
+
+    /* LRCLK period and 50 % pulse width. */
+    r |= C_M(CS42L83_FSYNC_P_LOWER, 0xffu, (fsync - 1u) & 0xffu);
+    r |= C_M(CS42L83_FSYNC_P_UPPER, 0xffu, ((fsync - 1u) >> 8) & 0xffu);
+    r |= C_M(CS42L83_FSYNC_PW_LOWER, 0xffu, (fsync / 2u - 1u) & 0xffu);
+    r |= C_M(CS42L83_FSYNC_PW_UPPER, 0xffu, ((fsync / 2u - 1u) >> 8) & 0xffu);
+
+    /* ASRCs: 96k-capable, MCLK nearest 125 * Fs. */
+    asrc = sample_rate <= 48000u ? 0u : 1u;
+    r |= C_M(CS42L83_FS_RATE_EN, 0x0fu, 0x03u);
+    r |= C_M(CS42L83_IN_ASRC_CLK, 0x01u, asrc);
+    r |= C_M(CS42L83_OUT_ASRC_CLK, 0x01u, asrc);
+    return r ? -1 : 0;
+}
+
+int Cs42l83PlanPlaybackUnmute(const struct cs42l83_pll_row *row, struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan || !row)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_ASP_CLK_CFG, CS42L83_ASP_SCLK_EN, CS42L83_ASP_SCLK_EN);
+    r |= C_M(CS42L83_PWR_CTL1, CS42L83_PWR_PLAYBACK, 0);
+    r |= C_DELAY(CS42L83_HP_ADC_EN_TIME_US);
+    if (row->mclk_src_sel) {
+        r |= C_M(CS42L83_PLL_CTL1, 0x01u, 0x01u);
+        if (row->n > 1u) {
+            r |= C_DELAY(CS42L83_PLL_DIVOUT_TIME_US);
+            r |= C_M(CS42L83_PLL_CTL3, 0xffu, row->pll_divout);
+        }
+        r |= C_POLL(CS42L83_PLL_LOCK_STATUS, 0x01u, CS42L83_PLL_LOCK_TIMEOUT_US);
+        r |= C_M(CS42L83_MCLK_SRC_SEL, CS42L83_MCLK_SRC_SEL_PLL, CS42L83_MCLK_SRC_SEL_PLL);
+    }
+    r |= C_W(CS42L83_OSC_SWITCH, CS42L83_OSC_SWITCH_SCLK_PRESENT);
+    r |= C_DELAY(CS42L83_CLOCK_SWITCH_DELAY_US);
+    r |= C_M(CS42L83_HP_CTL, CS42L83_HP_CTL_MUTE_AB, 0);
+    return r ? -1 : 0;
+}
+
+int Cs42l83PlanPlaybackMute(struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_HP_CTL, CS42L83_HP_CTL_MUTE_AB, CS42L83_HP_CTL_MUTE_AB);
+    r |= C_W(CS42L83_OSC_SWITCH, 0);
+    r |= C_DELAY(CS42L83_CLOCK_SWITCH_DELAY_US);
+    r |= C_M(CS42L83_MCLK_SRC_SEL, CS42L83_MCLK_SRC_SEL_PLL, 0);
+    r |= C_DELAY(200u);
+    r |= C_M(CS42L83_PLL_CTL1, 0x01u, 0);
+    r |= C_M(CS42L83_PWR_CTL1, CS42L83_PWR_PLAYBACK, CS42L83_PWR_PLAYBACK);
+    r |= C_M(CS42L83_ASP_CLK_CFG, CS42L83_ASP_SCLK_EN, 0);
+    return r ? -1 : 0;
+}
+
+uint32_t Cs42l83MixerVolumeReg(int32_t gain_db)
+{
+    if (gain_db >= 0)
+        return 0;
+    if (gain_db <= -63)
+        return 0x3fu;
+    return (uint32_t)(-gain_db);
+}
+
+uint32_t Tas2770DvcRegForCentiDb(int32_t gain_cdb)
+{
+    uint32_t steps;
+
+    if (gain_cdb >= 0)
+        return 0;
+    if (gain_cdb <= -10000)
+        return J313_TAS_LOCKED_DVC_REG;
+    steps = (uint32_t)((-gain_cdb + 49) / 50); /* ceil: more attenuation */
+    return steps > J313_TAS_LOCKED_DVC_REG ? J313_TAS_LOCKED_DVC_REG : steps;
+}
+
+uint32_t Tas2770AmpGainReg(uint32_t requested_step)
+{
+    return requested_step > J313_TAS_AMP_GAIN_CAP ? J313_TAS_AMP_GAIN_CAP : requested_step;
+}
+
+uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e)
+{
+    return ((uint32_t)ab << 12) | ((uint32_t)cd << 4) | ((uint32_t)e >> 4);
+}

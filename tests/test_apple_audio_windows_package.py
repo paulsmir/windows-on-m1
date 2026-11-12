@@ -1,0 +1,65 @@
+"""Static gates for the stage-1 AppleAudio package (speakers muted by construction)."""
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+WIN = ROOT / "drivers" / "audio" / "windows"
+SOURCES = sorted((WIN / "src").glob("*.c"))
+
+
+class AppleAudioWindowsPackageTests(unittest.TestCase):
+    def test_inf_binds_only_the_audio_hid(self):
+        inf = (WIN / "AppleAudio.inf").read_text()
+        self.assertEqual(re.findall(r"ACPI\\APPL\d{4}", inf), ["ACPI\\APPL0006"])
+        self.assertIn("Class=MEDIA", inf)
+        self.assertIn("NTarm64", inf)
+        body = "\n".join(l for l in inf.splitlines() if not l.lstrip().startswith(";"))
+        self.assertNotRegex(body, r"(?i)speaker")
+
+    def test_project_compiles_every_driver_source_and_no_speaker_module(self):
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        for src in SOURCES:
+            self.assertIn(f"src\\{src.name}", proj)
+        self.assertNotIn("speaker_protection", proj)
+        self.assertNotIn("AA_DMA_BROKER_DEFINED", proj)
+        self.assertNotIn("AA_JACK_DETECT_VERIFIED", proj)
+
+    def test_driver_never_touches_speaker_hardware(self):
+        forbidden = [
+            r"TAS5770_", r"TAS2770_", r"SPEAKER_SDZ", r"AaGpio", r"be_port\s*=\s*[01]\b",
+            r"AA_J313_SPEAKER_PORT_MASK", r"SPEAKERS_ENABLED",
+        ]
+        for src in SOURCES + [WIN / "include" / "apple_audio_device.h"]:
+            text = src.read_text()
+            for pattern in forbidden:
+                self.assertNotRegex(text, pattern, f"{src.name}: {pattern}")
+
+    def test_only_one_circuit_is_created(self):
+        text = "\n".join(s.read_text() for s in SOURCES)
+        self.assertEqual(len(re.findall(r"\bAcxCircuitCreate\s*\(", text)), 1)
+        self.assertEqual(len(re.findall(r"\bAcxDeviceAddCircuit\s*\(", text)), 1)
+        self.assertIn("AcxCircuitTypeRender", text)
+        self.assertNotIn("AcxCircuitTypeCapture", text)
+
+    def test_dma_broker_fails_closed_by_default(self):
+        broker = (WIN / "src" / "dma_broker.c").read_text()
+        default = broker.split("#else", 1)[1].split("#endif", 1)[0]
+        self.assertIn("return STATUS_NOT_SUPPORTED;", default)
+        self.assertIn("Buffer->Mapped = FALSE;", default)
+
+    def test_resources_are_validated_against_the_generated_contract(self):
+        device = (WIN / "src" / "device.c").read_text()
+        self.assertIn("kExpectedBase[mem]", device)
+        self.assertIn("STATUS_DEVICE_CONFIGURATION_ERROR", device)
+        hw = (WIN / "src" / "hw_exec.c").read_text()
+        self.assertIn("offset + 4 > Ctx->Mem[mem].Length", hw)
+
+    def test_power_down_paths_quiesce(self):
+        device = (WIN / "src" / "device.c").read_text()
+        d0exit = device.split("NTSTATUS AaEvtD0Exit", 1)[1]
+        self.assertIn("AaHeadphoneQuiesce(ctx)", d0exit)
+
+
+if __name__ == "__main__":
+    unittest.main()

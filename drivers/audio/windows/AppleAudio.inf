@@ -1,0 +1,62 @@
+;
+; AppleAudio.inf - J313 audio (KMDF + ACX), stage 1: headphone render only.
+; Speakers are not exposed: the driver has no speaker circuit and m1n1 holds
+; the amplifier shutdown line (SDZ, AP GPIO 181) low.  See
+; docs/drivers/audio/DESIGN.md.  VERIFY(acx): compare the ACX-specific
+; sections with the ACX sample INF in the pinned WDK before the first build.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=11/12/2026,0.1.0.0
+CatalogFile=AppleAudio.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleAudioModels,NTarm64.10.0...22000
+
+[AppleAudioModels.NTarm64.10.0...22000]
+%AppleAudio.DeviceDesc%=AppleAudio_Install,ACPI\APPL0006
+
+[AppleAudio_Install.NT]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+CopyFiles=AppleAudio_CopyFiles
+
+[AppleAudio_CopyFiles]
+AppleAudio.sys
+
+[AppleAudio_Install.NT.Services]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration.Services,WDMAUDIO.Registration.Services
+AddService=AppleAudio,0x00000002,AppleAudio_Service
+
+[AppleAudio_Service]
+DisplayName=%AppleAudio.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleAudio.sys
+
+[AppleAudio_Install.NT.Wdf]
+KmdfService=AppleAudio,AppleAudio_Wdf
+
+[AppleAudio_Wdf]
+KmdfLibraryVersion=1.33
+
+[SourceDisksFiles]
+AppleAudio.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Windows on M1 Project"
+DiskName="Apple J313 Audio Driver"
+AppleAudio.DeviceDesc="Apple J313 Audio (Headphone Jack)"
+AppleAudio.ServiceDesc="Apple J313 MCA/ADMAC Audio"

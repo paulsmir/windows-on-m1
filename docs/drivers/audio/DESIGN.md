@@ -1,0 +1,437 @@
+# J313 audio for Windows — design (speakers, headphone jack, microphones)
+
+Status 2026-11-12: **offline design + stage-1 offline implementation. Nothing has
+run on hardware.** Speakers are muted by construction (no speaker circuit, no
+speaker code path, contract refuses `speakers.enabled`, m1n1 holds SDZ low once
+change M3 lands). Hardware work waits for the GPU gate (GPU within 5 % of macOS,
+announced by the architect session).
+
+Contents
+1. Sources inspected and licence boundary
+2. Per-path contracts (WINDOWS / HARDWARE-ASAHI / TRANSLATION / UNKNOWN)
+3. Ownership, layer differences, DMA and interrupt model
+4. Speaker protection (complete design; implementation core done, not linked)
+5. Architecture choice (ACX)
+6. Staged plan, falsifiable checkpoints and recovery
+7. Build and install recipe
+8. Open decisions and unknowns register
+
+---
+
+## 1. Sources inspected and licence boundary
+
+| Layer | Source (read-only) | What it settled |
+|---|---|---|
+| Asahi DT | `.worktrees/integration-ad04-windows-compiler/.local/reference/asahi-linux-asahi/arch/arm64/boot/dts/apple/t8103.dtsi`, `t8103-j313.dts`, `t8103-jxxx.dtsi` | MMIO/IRQ of MCA (`0x2_3840_0000`+`0x18000`, switch `0x2_3830_0000`+`0x30000`, IRQ 619–624), ADMAC (`0x2_3820_0000`+`0x34000`, IRQ 626 on output 1, `iommus=<&sio_dart 2>`, no `dma-coherent`), NCO (`0x2_3b04_4000`+`0x14000`, ref 900 MHz), I2C1/I2C3 (`0x2_3501_4000`/`0x2_3501_c000`, IRQ 628/630), SIO DART (`0x2_3500_4000`, IRQ 635), power domains (`ps_audio_p`, `ps_mca0..5`, `ps_sio_adma`, `ps_sio_cpu`, `ps_i2c1/3`), board wiring (amps TAS5770L L=i2c1@0x31, R=i2c3@0x34, SDZ AP GPIO 181, IRQ AP GPIO 182, imon/vmon slots 0/2 and 4/6; CS42L83 i2c3@0x48, reset nub GPIO 11, IRQ AP GPIO 183, `cirrus,ts-inv`; speakers on MCA ports 0+1, jack on port 2; AOP audio node for mics) |
+| Asahi kernel (fetched 2026-11-12 with user permission to `/Volumes/pwdev/public_windows/.local/reference/asahi-audio-src/linux/`, branch `asahi`, SHA-256 list in `SHA256SUMS.txt`) | `sound/soc/apple/{mca.c,macaudio.c,aop_audio.rs}`, `sound/soc/codecs/{tas2770.[ch],cs42l42.[ch],cs42l83-i2c.c}`, `include/sound/cs42l42.h`, `drivers/dma/apple-admac.c`, `drivers/clk/clk-apple-nco.c`, `drivers/i2c/busses/i2c-pasemi-*`, `drivers/pinctrl/pinctrl-apple-gpio.c`, `drivers/pmdomain/apple/pmgr-pwrstate.c`, DT bindings | MCA register map and DPCM sequencing, ADMAC ring protocol, NCO divider encoding, CS42L83 PLL/ASP/power sequence, TAS2770 register map and control ranges, macaudio speaker lock |
+| speakersafetyd (`.local/reference/asahi-audio-src/speakersafetyd/`, main) | `src/{main,types,helpers}.rs`, `conf/apple/j313.conf`, `docs/speakers.txt` | thermal model, fail-safe rules, J313 parameters |
+| asahi-audio (`.local/reference/asahi-audio-src/asahi-audio/`) | `firs/j313/{graph,mic}.json`, `conf/asahi-lock-volume.lua` | DSP (EQ/bass) is quality, not protection; mic gain staging |
+| m1n1 | `m1n1_windows/src/{clk.c,kboot.c,hv.c,hv_irq_routes.c,hv_apple_input.c,hv_autonomous_runtime.c,i2c.c}`, `proxyclient/m1n1/hw/{mca,nco,admac,i2c}.py`, `proxyclient/experiments/{speaker_amp,audio_capture,aop_audio}.py` (MIT) | which state m1n1 sets (MCA clock muxes only in `kboot_boot`), passthrough/route pattern, independent register cross-checks |
+| Mu / ACPI | `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/{DSDT.asl,J313AppleInput.asl.inc}`, `tools/generate_apple_input_contract.py` | generated-contract pattern, `_CRS` style |
+| Windows | learn.microsoft.com ACX overview, ACX streaming, acxcircuit/acxpin/acxstreams/acxdevice reference, ACX version overview, APO pages (fetched by a subagent 2026-11-12) | ACX 1.1 (KMDF ≥ 1.31) recommended for new drivers; RT packet stream model, packet MDLs supplied by the driver, packets must be system memory (rebalance), jacks are pin objects (`AcxJackCreate`, `AcxJackChangeStateNotification`) |
+| Repository | `drivers/apple-input/windows/*` (GPIO register encoding, KMDF style), `drivers/storage/appleans/*`, `documentation/ROADMAP.md` Phase 6 | existing patterns; no audio code existed (`git log --all --grep=audio`: nothing audio-related) |
+
+No live J313 ADT capture of the audio nodes exists in the repository
+(`tests/fixtures` only hold AGX and input subtrees). Every address/IRQ above is
+from the Asahi DT and is **unverified against the live ADT** until checkpoint A0.
+
+**Licence boundary.** The repository is MIT. m1n1 is MIT (used as an oracle in
+tests, nothing copied). The Asahi kernel and speakersafetyd ≥ 2.0.3 are
+GPL-2.0-only; nothing was copied. Register addresses, bit positions, PLL table
+rows (CS42L42 datasheet table 4-5) and the J313 speaker parameters are used as
+hardware facts with citations; the code is an independent implementation. The
+use of the J313 numeric parameters from a GPL configuration file is flagged for
+the owner's licence review (decision D7).
+
+---
+
+## 2. Per-path contracts
+
+### 2.1 Shared audio fabric (MCA, NCO, ADMAC, SIO DART, power, interrupts)
+
+**WINDOWS CONTRACT.** One ACPI device `ACPI\APPL0006` (HID claimed in the shared
+side-session registry). `_CRS` in fixed order: memory 0 MCA clusters, 1 MCA
+switch, 2 ADMAC, 3 NCO, 4 I2C3; interrupts 0 ADMAC (vINTID 889), 1 I2C3
+(vINTID 890), level, active-high. `_CCA = 0` (non-coherent DMA). The driver
+validates every base/size against the generated header and fails
+`PrepareHardware` on any deviation.
+
+**HARDWARE-ASAHI CONTRACT.**
+- MCA: six clusters (stride 0x4000), each with SYNCGEN, MCLK, TXA/RXA/TXB/RXB
+  SERDES, and a port (pins) that can be fed by any cluster. Asahi treats
+  clusters as frontends (FE) and ports as backends (BE). DMA adapters live in
+  the switch block at `0x8000*cl` (A) / `+0x4000` (B).
+- Sequencing (mca.c): FE `set_fmt` (BCLK_POL, BITSTART) → BE startup (port
+  DATA_SEL, TX_DATA enable, CLOCK_SEL, CLOCKS enable) → FE `hw_params` (SERDES
+  conf, slot masks, DMA adapter, SYNCGEN periods, MCLK div 1, NCO rate =
+  bclk_ratio·Fs) → BE prepare (NCO enable, SYNCGEN_MCLK_SEL = cl+1, SYNCGEN
+  EN, MCLK EN) → early trigger (SYNC_SEL 0→7, SERDES reset, 50 µs, check RST
+  clear, SYNC_SEL 0→cl+1, 100 µs) → ADMAC start → trigger (SERDES EN).
+- NCO: per-channel CTRL/DIV/INC1/INC2/ACCINIT; DIV coarse field is an 11-bit
+  Galois LFSR state (poly 0xa01, init 0x7ff), offset 2; `div = 2·fin/fout`,
+  `inc1 = 2·fin − div·fout`, `inc2 = inc1 − fout`. Reference 900 MHz.
+- MCA clock muxes (`mca-switch` reg[2]) must select NCO 5+min(i,4). m1n1 does
+  this in `clk_set_mca_muxes()`, called only from `kboot_boot()` (Linux
+  boot) — not on the Windows HV path as read in source (U2).
+- ADMAC: 24 channels; channel = 4·cluster + {txa, rxa, txb, rxb}; per-channel
+  SRAM carveout (2 KiB blocks of TX/RX SRAM), BUS_WIDTH (word/frame), FIFOCTL
+  (limit 0x30·w, threshold 0x18·w), descriptor ring (4 words: addr lo/hi,
+  length, NOTIFY) and report ring; start/stop bit = ch/2; interrupt output 1 is
+  the AP's (IRQ 626). Addresses are SIO DART stream 2 IOVAs.
+- Power: `ps_audio_p` (also the MCA/ADMAC reset), `ps_mca0..5`,
+  `ps_sio_adma`, `ps_sio_cpu` (DART), `ps_i2c1/3`.
+
+**TRANSLATION.** All register sequences are pure plans
+(`drivers/audio/common/src/apple_audio_hw.c`) executed by a bounds-checked
+executor (`windows/src/hw_exec.c`). PMGR, clock muxes, DART are m1n1's
+(section 3). The NCO, MCA cluster 0 / port 2, ADMAC channel 0 are the driver's.
+
+**WHAT IS STILL UNKNOWN.** U1 live ADT values; U2 MCA mux state on the
+Windows path; U3 power state of the audio domains at guest entry; U4 HV
+delivery/EOI of AIC 626/630 (explicit routes proposed); U5 SIO DART state
+(enabled? locked TTBRs? bypass?) under the HV; U8 ADMAC SRAM sizes.
+
+### 2.2 Headphone jack (CS42L83) — stage 1
+
+**WINDOWS CONTRACT.** ACX render circuit "Headphones": sink (host) pin with
+48 kHz and 44.1 kHz, 2 ch, 32-bit container / 24 valid bits; source (bridge)
+pin with an `ACXJACK`; volume/mute via the codec mixer (−63…0 dB). RT packet
+stream, two packets (ping-pong), packets in non-cached system memory, mapped
+into SIO DART by the m1n1 broker. Jack presence: polled every 500 ms
+(stage 1b), reported with `AcxJackChangeStateNotification`.
+
+**HARDWARE-ASAHI CONTRACT.** Link: FE cluster 0 → port 2, I2S, MCA is clock
+provider, `IB_IF`, 64 BCLK/frame (2×32-bit slots), BCLK ≤ 24.576 MHz.
+CS42L83 = CS42L42 register map (paged: page byte to reg 0x00, then low byte),
+chip id 0x42A83, only reset default deviation `MCLK_CTL = 0`. Init: PWR_CTL1
+global on/blocks off, ASP consumer, 50/50 frame, FSD 1.0, LRCLK inverted.
+hw_params: ASP RX channel resolution/position, SP_RX_CH_SEL, ASP_RX_DAI0_EN,
+PLL row for SCLK (3.072 MHz @48 k → PLL int 0x3E frac 0x800000 mode 3 divout
+0x10 cal 125, MCLKint 12 MHz), FSYNC period/width, ASRC clocks. Power-up
+(DAPM): SCLK_EN, DAI/MIXER/HP on, 20 ms. Unmute: PLL start, lock poll
+(1.25 ms), MCLK_SRC→PLL, SCLK_PRESENT (150 µs), HP_CTL unmute. Mute: reverse,
+SCLK still running during the oscillator switch.
+
+**TRANSLATION.** `Cs42l83PlanInit/PlaybackConfigure/PlaybackUnmute/PlaybackMute`
+plans; ACX `EVT_ACX_STREAM_PREPARE_HARDWARE` = MCA/codec configure + clocks on
++ codec power/unmute; `RUN` = SERDES arm, ADMAC start, SERDES enable; `PAUSE`
+= SERDES/ADMAC stop; `RELEASE_HARDWARE` = codec mute/power-down, then MCA
+clocks/port off. D0Exit always quiesces.
+
+**WHAT IS STILL UNKNOWN.** U6 codec reset state at guest entry (nub GPIO 11)
+— m1n1 change M4 releases it; U-J1 tip-sense enable sequence for jack
+detection (`cs42l42_setup_hs_type_detect`, `ts-inv`), therefore stage 1a
+reports the jack as always present; U-J2 headset-mic type detection (stage 2b).
+
+### 2.3 Microphones — stage 2
+
+**WINDOWS CONTRACT.** ACX capture circuit "Microphone Array", 48 kHz, 3 ch
+raw + (later) a beamformed 1-ch mode; mic array geometry via the standard
+microphone-array property; jack headset mic as a second capture circuit.
+
+**HARDWARE-ASAHI CONTRACT.** Internal mics are 3 PDM microphones behind the
+**AOP** (Always-On Processor, RTKit firmware, EPIC services). Asahi
+`aop_audio.rs` attaches device `pdm0`/`lpai`/`hpai`, programs decimator
+coefficients, sets power `pwrd`, and streams 3 ch @ 48 kHz through
+`aop_admac` channel 1 behind `aop_dart` stream 7. User-space applies gain
+(asahi-audio `mic.json`) and optional beamforming. Headset mic: CS42L83 ADC on
+MCA cluster 0 RXB → ADMAC channel 3.
+
+**TRANSLATION.** Separate stage: needs an AOP RTKit/EPIC client (the repo has
+RTKit/AFK machinery in m1n1 and AGX; ownership of the AOP coprocessor between
+m1n1 and Windows is decision D5). Gain/beamforming in an APO (quality, not
+safety).
+
+**WHAT IS STILL UNKNOWN.** U9 whether AOP firmware is running at guest entry
+and who boots it; U10 `aop.rs` core protocol (not fetched; needs permission);
+U11 AOP DART/ADMAC state under HV.
+
+### 2.4 Speakers (2 × TAS5770L) — stage 3, protection mandatory
+
+**WINDOWS CONTRACT.** ACX render circuit "Speakers" + an internal (not
+user-visible) capture of V/I sense. Exposed only after the section 4 review
+and checkpoints S1–S4 pass.
+
+**HARDWARE-ASAHI CONTRACT.** TAS2770 register map. PWR_CTRL (0x02) bits[1:0]
+active/mute/shutdown, ISENSE/VSENSE power bits 3/2; amp gain PLAY_CFG0 (0x03)
+= 11 dBV + 0.5 dB·n, n ≤ 0x14, **J313 cap n = 10 → 16 dBV**; digital volume
+PLAY_CFG2 (0x05) = attenuation 0.5 dB·n, n ≤ 0xC9 (locked value 0xC8 =
+−100 dB); TDM slots: RX slot select (REG3), sense TX slots (REG5/6, 8-bit
+slot units: J313 L I=0,V=2; R I=4,V=6 → 4×16-bit channels); latched faults
+LAT_INT0 (OCE, OTE) and LAT_INT1 (VBAT OV/UV, brown-out); SDZ shared GPIO
+181; IRQ shared GPIO 182. Speaker FE = cluster 1 (`bclk_ratio` 256, 8×32-bit
+slots), BE = ports 0+1; sense FE = cluster 2 as clock consumer, 16×16-bit
+slots. If the amp loses its serial clock it drops to software shutdown
+(m1n1 `speaker_amp.py` note, TAS2770 datasheet clock-error behaviour).
+
+**TRANSLATION / UNKNOWN.** Section 4. U12 boot state of SDZ and amp
+registers; U13 exact sense slot ↔ channel mapping on hardware (S2).
+
+---
+
+## 3. Ownership, layer differences, DMA and interrupt model
+
+### 3.1 Ownership table
+
+| Concern | m1n1 | Mu / ACPI | Windows AppleAudio |
+|---|---|---|---|
+| Power domains (`ps_audio_p`, `ps_mca0/2`, `ps_sio_adma`, `ps_sio_cpu`, `ps_i2c3`; later `ps_mca1`, `ps_i2c1`) | **owns**: power on before guest entry (M1) | — | never touches PMGR |
+| MCA clock muxes | **owns**: `clk_set_mca_muxes()` on the Windows path (M2) | — | — |
+| Speaker SDZ (GPIO 181) | **owns**: drive low at launch and on every guest reset/bugcheck/PSCI off (M3) | — | stage 3 only, through the reviewed speaker module |
+| Codec reset (nub GPIO 11) | **owns**: release at launch (M4) | — | — |
+| SIO DART | **owns** tables; maps only driver-submitted pages (broker M5) | — | requests map/unmap |
+| AIC → vGIC routes 626→889, 630→890 | **owns** (M6) | publishes vINTIDs | connects ADMAC ISR |
+| MCA FE0/BE2, NCO0, ADMAC ch0, I2C3 init/runtime | passthrough mapping of the MMIO pages | `_CRS` | **owns** |
+| Interrupts (ADMAC) | routes | `_CRS` | ISR/DPC |
+| DMA buffers | validates + maps | `_CCA=0` | allocates (system memory, non-cached) |
+| Power runtime (D0/D3) | — | — | mute → stop → clocks off on D0Exit |
+| Recovery | known-good m1n1 profile without audio routes; SDZ low | known-good Mu | disable devnode (`pnputil /disable-device`) |
+| Speaker protection | SDZ guard (M3), hard state on reset | — | interlock + thermal model in-driver (section 4) |
+
+### 3.2 Differences between Asahi, m1n1, Mu and Windows expectations
+
+| Topic | Asahi | m1n1 today | Mu/ACPI | Windows | Resolution |
+|---|---|---|---|---|---|
+| Power/reset | Linux genpd + reset driver | powers only what launches need | no PMGR methods | no Apple PMGR driver | m1n1 static power-on (M1); runtime PM later |
+| MCA muxes | m1n1 sets in `kboot_boot` | not on HV path (U2) | — | — | M2 |
+| DMA | Linux IOMMU (DART driver) | DART owned only for scanout | `_CCA` | Windows assumes IOMMU-less physical DMA; ACX packets must be system memory | m1n1 DART broker (M5); `_CCA=0`, non-cached packets |
+| GPIO | pinctrl driver, shared | input passthrough maps whole AP/nub GPIO blocks | input `_CRS` already claims the GPIO MMIO | two drivers cannot both claim it | stage 1 needs no GPIO (M3/M4 + polled jack); a GpioClx controller driver is decision D2 |
+| Codec control bus | Linux I2C core | m1n1 `i2c.c` | `_CRS` memory | SpbCx is the generic model | I2C1/I2C3 carry only audio parts on J313 → owned directly by AppleAudio (D4) |
+| Speaker safety | kernel lock + user daemon | — | — | no OS-provided protection | in-driver model + m1n1 SDZ guard |
+| Mics | AOP rust driver | AOP experiment script | — | ACX capture | stage 2, D5 |
+
+### 3.3 Interrupts
+
+AIC 626 (ADMAC output 1) and 630 (I2C3) get explicit routes in m1n1
+(`hv_irq_route_register`) to vINTIDs 889/890 (unused: 857 usb, 865 input,
+880–888 AGX G2, 64 NVMe synthetic). I2C3 is polled in stage 1 (codec traffic is
+small); the resource is reserved. Level semantics follow the reviewed input
+route pattern.
+
+### 3.4 DMA (SIO DART broker)
+
+ACX requires packets in system memory. AppleAudio allocates two
+page-aligned non-cached contiguous packets (≤ `window_bytes/2` each) and calls
+the m1n1 broker with their guest physical addresses. m1n1 checks: guest RAM,
+page aligned, total ≤ 1 MiB audio window, DART SIO stream 2 only; maps at
+IOVAs inside the window; returns the IOVA; unmaps on free and on guest reset.
+Until the broker exists (`AA_DMA_BROKER_DEFINED` unset) `AaDmaBrokerMap`
+returns `STATUS_NOT_SUPPORTED` and no stream can start — the DART is never
+put in bypass. The hypercall number is decision D3 (0xc21 is ANS).
+
+---
+
+## 4. Speaker protection
+
+### 4.1 What Asahi does (studied, not copied)
+
+Two cooperating layers:
+
+1. **Kernel lock (macaudio.c).**
+   - Per-model table: J313 `enable_speakers=1, AMP_TAS5770, 1 woofer/ch,
+     stereo, amp_gain cap 10, safe_vol −20` → `has_safety`.
+   - The amp gain control is limited to 10 steps (16 dBV) with
+     `snd_soc_limit_volume`; the user can never exceed it.
+   - The speaker digital volume control is limited to raw value 1
+     (≈ −100 dB, effectively silent) while **locked**.
+   - Unlock requires: a process holds the ALSA "Speaker Volume Unlock"
+     control lock, the same process owns every limited control, and it wrote
+     the magic `0xdec1be15` within the last **250 ms**. The 250 ms timer only
+     runs while a speaker playback backend is active.
+   - On timeout the volume is re-locked and the next write returns
+     `-ETIMEDOUT` (the daemon then panics and restarts).
+   - Models without a validated config have speakers removed unless the
+     module parameter `please_blow_up_my_speakers` is set.
+2. **speakersafetyd (user space).**
+   - Reads V/I sense (4 × int16 @ speaker rate) from the sense PCM.
+   - Two-pole thermal model per speaker: `p = v·i`;
+     `T_coil ← T_coil + α_c (T_mag + p·Rth_coil − T_coil)`,
+     `T_mag ← T_mag + α_m (T_amb + p·Rth_mag − T_mag)`, `α = Δt/(τ+Δt)`.
+   - Hysteresis: `T_h = min(max(T_h, T), T + t_hyst)`, temp = max(coil, magnet).
+   - Gain limit: `g = min_gain · max(0, (temp − (T_lim − t_win)) / t_win)` dB,
+     with `min_gain = 10·log10(P_max/P_peak)`,
+     `P_max = (T_lim − T_amb)/(Rth_coil+Rth_mag)`,
+     `P_peak = 2·10^(amp_dBV/10)/Z`. Applied to the amp digital volume.
+   - Panic (→ kernel re-locks within 250 ms): T > T_lim + headroom,
+     average power < −0.01 W (bad sense), sample rate 0, lost lock.
+   - Start temperature: cold boot (no `/run` flag) T = T_lim − t_win − 1 °C;
+     restart within the same boot T = T_lim (worst case).
+   - Gaps longer than 4 periods are bridged by the exact two-pole cooling
+     solution.
+   - J313 (`conf/apple/j313.conf`): T_amb 50 °C, hyst 5, window 20, period
+     4096, Rth_coil 29 K/W, Rth_mag 36 K/W, τ_coil 2.4 s, τ_mag 80 s,
+     T_lim 120 °C, headroom 15, Z 4.9 Ω, is_scale 3.75 A, vs_scale 14 V,
+     channels L(I0,V1) R(I2,V3).
+   - **Daemon absent or late:** volume stays at the −100 dB lock floor;
+     speakers are effectively silent. Daemon crash: lock times out within
+     250 ms of playback, volume falls to the floor.
+3. **asahi-audio** adds EQ/bass enhancement; it is not a protection layer.
+
+Derived J313 numbers: P_max = 70/65 = 1.077 W; amp 16 dBV → P_peak =
+2·39.81/4.9 = 16.25 W; min_gain = −11.786 dB → −11.79 dB (−1179 cdB, rounded
+toward attenuation). At T_lim the speaker is attenuated by ≥ 11.8 dB; above
+T_lim the attenuation keeps growing linearly; at 135 °C protection latches.
+
+### 4.2 Windows design
+
+**Placement: inside the kernel driver that owns the amplifiers, with a
+hardware-level guard in m1n1.** Rationale:
+
+- Windows has no equivalent of the ALSA control-lock handshake, and a
+  user-mode service or APO can be stopped, crash, start late, or be bypassed:
+  exclusive-mode WASAPI and RAW-mode streams skip SFX/MFX APOs, and any
+  application can open the endpoint. Protection must therefore act on the
+  amplifier registers, below every stream path.
+- The same driver produces the playback stream, captures the V/I sense and
+  writes the amp volume over I2C, so the model and its actuator share one
+  failure domain: if the driver is not running, nothing drives the
+  amplifiers.
+- The model is integer-only (`speaker_protection.c`): no FP state at
+  DISPATCH_LEVEL, deterministic, host-testable, compared against a float
+  oracle in `tests/test_apple_audio_core.py` (temperatures within 0.05 °C,
+  gain never less attenuating than the float model).
+- Deliberate deviations from speakersafetyd, all in the conservative
+  direction: idle-gap cooling uses 100 ms backward-Euler steps (decays slower
+  than the exact two-pole solution) capped at 800 s; no cooling credit across
+  sleep; any sense gap during playback restarts the model at T_lim; heating
+  steps round up by 1 n°C.
+
+**State machine** (`SpInit/SpPlayback/SpSense/SpProcessBlock/SpTick/SpAmpFault`):
+
+| State | Amp volume register | Entered when |
+|---|---|---|
+| LOCKED | 0xC8 (−100 dB) | init; sense stream not running; no sense block yet; no block for > 250 ms during playback (and the model then restarts at worst case T_lim) |
+| PROTECTED | max(user attenuation, model attenuation) | sense running, fresh blocks, valid params, no fault |
+| FAULT (latched until device restart) | none: PWR_CTRL = shutdown, SDZ low | T > T_lim + headroom; average power < −0.01 W; bad rate/block; amp latched OCE/OTE/brown-out/VBAT; invalid params |
+
+`SpAmpDvcReg()` is the **only** value the speaker module may write to
+PLAY_CFG2; amp gain is always `Tas2770AmpGainReg()` (cap 10).
+
+**Scenario coverage**
+
+| Scenario | Behaviour | Where enforced |
+|---|---|---|
+| Firmware boot, before Windows | SDZ low (amps in hardware shutdown) | m1n1 M3 at launch |
+| Driver load | LOCKED; amp gain capped; volume −100 dB until sense flows | driver |
+| Cold vs warm start | volatile registry marker (`HKLM\...\AppleAudio\Volatile`, REG_OPTION_VOLATILE) absent → cold (T_lim − 21 °C), present → warm (T_lim). Equivalent of `/run/speakersafetyd.flag` | driver |
+| Sense capture stops/glitches | LOCKED within ≤ 250 ms (timer independent of the sense path), model restarts worst-case | driver timer `SpTick` |
+| Driver unload / disable / D3 / surprise removal | PWR_CTRL shutdown, SDZ low via m1n1 request, MCA clocks off (amps auto-shutdown on clock loss) | driver + hardware |
+| Driver crash (bugcheck) or Windows hang | serial clocks stop → amp software shutdown; m1n1 drives SDZ low on bugcheck/PSCI reset/watchdog | hardware + m1n1 M3 |
+| Sleep / resume | D0Exit shuts amps down; on resume model keeps its pre-sleep temperatures (no credit for cooling during sleep: conservative) | driver |
+| Sample-rate change | alphas recomputed per block from the actual rate; rate outside 8–192 kHz → FAULT | model |
+| Third-party app / exclusive mode / RAW / ASIO-style | all paths reach the same circuit; the clamp is on the amp register | driver |
+| Wrong/missing parameters | params checksum + validation; FAULT; speakers never unlock | driver |
+| Model bug | float oracle test; review checklist; S-checkpoints on hardware with thermocouple-free observations (gain trace vs. modelled power) | tests + review |
+
+**Why this is fail-safe.** Every failure removes energy from the speakers
+rather than adding it: the default register state is the lock floor, the
+unlock condition is the conjunction of positive evidence (fresh sense data +
+valid model), loss of any evidence re-locks, faults latch to shutdown, and the
+lowest layer (m1n1) can force SDZ low without Windows' cooperation.
+
+**Review checklist before stage 3 (owner sign-off required):**
+1. Parameter provenance and licence (D7); 2. integer model vs float oracle
+across cold/warm/overload/negative/gap scenarios (tests in place);
+3. m1n1 M3 implemented and hardware-checked (S0); 4. sense mapping verified
+(S2); 5. ramp-up checkpoint S3 at ≤ −30 dB user volume with live model trace;
+6. fault injection S4 (stop sense capture during playback → lock ≤ 250 ms).
+
+Implementation status: `speaker_protection.[ch]` implemented and tested
+offline; **not compiled into the driver** (test gate
+`test_project_compiles_every_driver_source_and_no_speaker_module`).
+
+---
+
+## 5. Architecture choice
+
+**ACX (Audio Class eXtensions, KMDF) over PortCls/WaveRT.** ACX 1.1 is
+Microsoft's recommended model for new audio drivers (ACX version overview),
+it is KMDF-based (same model as AppleInput/AppleAns, WDF power/PnP, no WDM
+miniport plumbing), it gives the RT packet stream with driver-supplied MDLs
+(required for the DART broker) and models jacks as pin objects. It supports
+multi-circuit endpoints (composite templates), which later lets the speaker
+circuit and a separate AOP mic driver compose endpoints. PortCls would require
+WaveRT miniports and the legacy topology/wave filter pair and gives no benefit
+here. Not confirmed offline: ACX availability on the pinned Windows 11 ARM64
+build (expected: ACX ships with Windows 11; check `Acx01000.sys` presence on
+the guest at checkpoint B0), exact struct field names (`VERIFY(acx)` markers).
+
+APOs: optional quality-only effects (EQ like asahi-audio, mic gain/beamforming)
+in stage 4. Never used for protection.
+
+---
+
+## 6. Staged plan, falsifiable checkpoints, recovery
+
+Order: headphones → microphones → speakers. Each checkpoint changes one
+variable. Recovery for every stage: known-good m1n1 (without audio routes/
+broker) + known-good Mu; on Windows `pnputil /disable-device "ACPI\APPL0006\0"`
+and `pnputil /delete-driver <oem>.inf /uninstall`; nothing in stages 1–2 can
+energize the speakers (SDZ low, no code path).
+
+| ID | Stage | Single variable | Pass | Fail → recovery |
+|---|---|---|---|---|
+| A0 | prerequisite | read-only live ADT dump of `/arm-io/{mca-switch,admac-sio,nco,i2c1,i2c3,dart-sio,gpio,nub-gpio,aop*,audio*}` + PMGR state + `/arm-io` clock-frequencies via proxy | all bases/sizes/IRQs equal `config/j313-audio.json`; nco ref = 900 MHz | fix contract, no hardware writes |
+| M0 | m1n1 | M3 only (SDZ low at launch) on the current GPU profile | GPIO 181 register reads data=0/output; guest unaffected (GPU perf gate unchanged) | previous m1n1 |
+| A1 | m1n1 | M1+M2+M4 (power, muxes, codec reset) | proxy read: NCO/MCA regs readable, mux values 5+min(i,4), codec I2C DEVID 0x42A83 | previous m1n1 |
+| H0 | Mu | add `AUDI` (APPL0006) only, driver not installed | Device Manager shows `ACPI\APPL0006` with Code 28; no other device changes | previous Mu |
+| H1 | Windows | install AppleAudio (broker still closed) | device starts, codec probe OK, "Headphones" endpoint visible; starting a stream fails cleanly (`STATUS_NOT_SUPPORTED`), no bugcheck | disable devnode, delete driver |
+| H2 | m1n1 | M5 broker + M6 routes | 10 s 1 kHz −20 dBFS tone audible on headphones only; ADMAC IRQ count ≈ 100/s; no DART faults (IRQ 635 quiet) | previous m1n1; devnode disable |
+| H3 | Windows | 60 min playback + sleep/resume ×10 | no underrun/IRQ storm; resume plays | as H1 |
+| H4 | Windows | jack detection (stage 1b, `AA_JACK_DETECT_VERIFIED`) | plug/unplug toggles endpoint within 1 s | rebuild without define |
+| C1–C3 | mics | headset mic (CS42L83 ADC), then AOP bring-up (D5), then AOP capture | levels sane, no AOP crash | disable capture circuit |
+| S0 | speakers | m1n1 SDZ-low-on-reset (bugcheck, PSCI, watchdog) | after forced bugcheck in a test guest, SDZ reads 0 | previous m1n1 |
+| S1 | speakers | speaker module linked, amps powered, **volume locked** (no unlock path compiled) | amp registers read back cap 10 / 0xC8; LAT_INT clean | remove package |
+| S2 | speakers | sense capture only, amps muted | 4-ch sense stream valid, channel map L I/V, R I/V matches slots | as S1 |
+| S3 | speakers | unlock with model, user volume ≤ −30 dB, 60 s | model gain trace sane, coil estimate < 100 °C | as S1 |
+| S4 | speakers | fault injection: stop sense during playback | lock ≤ 250 ms, volume register 0xC8 | as S1 |
+
+The hardware BEFORE texts for M0, A0, A1, H0, H1, H2 are in
+`docs/drivers/audio/BEFORE_TEXTS.md` (to be copied into
+`investigation/EXPERIMENTS.md` with real hashes/UTC only when a run is
+actually preregistered).
+
+---
+
+## 7. Build and install recipe (not executed offline)
+
+1. **Offline gates (Mac):**
+   `python3 tools/generate_j313_audio_contract.py --check` and
+   `cd tests && python3 run_against_baseline.py test_apple_audio_core test_j313_audio_contract test_apple_audio_windows_package`.
+2. **B1 compile (builder, WDK 26100 pinned):** copy `drivers/audio/` to the
+   builder tree; `pwsh drivers/audio/windows/scripts/build-driver.ps1 -Configuration Release`.
+   Resolve every `VERIFY(acx)` against `km/acx/1.1/*.h` and the ACX sample
+   (`Windows-driver-samples/audio/Acx/Samples`); fix the ACX import library
+   name in the vcxproj. Expected: 0 warnings at /W4 /WX.
+3. **Package:** `Inf2Cat /os:10_NT_ARM64` (or the repo's packaging script used
+   for AppleInput), sign with the project test signer used for AppleAns,
+   record SHA-256 of `.sys/.inf/.cat` in the BEFORE text.
+4. **Mu:** copy `drivers/audio/acpi/J313AppleAudio.asl.inc` to
+   `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/`, add
+   `Include ("J313AppleAudio.asl.inc")` once in `DSDT.asl` inside `\_SB`,
+   build Mu with the standard profile (commit in the mu repository, never
+   stage the gitlink here).
+5. **m1n1:** M1–M6 as separate commits in `m1n1_windows` using
+   `drivers/audio/m1n1/hv_apple_audio.generated.h`.
+6. **Install (guest, elevated SSH):**
+   `pnputil /add-driver AppleAudio.inf /install`; verify
+   `Get-PnpDevice -InstanceId 'ACPI\APPL0006\0'`.
+
+---
+
+## 8. Open decisions and unknowns register
+
+| ID | Decision | Recommendation |
+|---|---|---|
+| D1 | Audio HID | APPL0006 (claimed in the shared registry) |
+| D2 | GPIO ownership for jack IRQ / SDZ | stage 1–2 avoid GPIO in Windows; later a GpioClx Apple GPIO controller driver shared with input (cross-session) |
+| D3 | m1n1 DART broker hypercall number/ABI | new op allocated in m1n1, not 0xc21 |
+| D4 | I2C model | AppleAudio owns I2C1/I2C3 directly (only audio parts on them); SpbCx controller only if another device appears there |
+| D5 | AOP ownership (mics) | Windows AOP client vs m1n1 proxy service — needs separate design |
+| D6 | Exposing 44.1 kHz | yes (PLL row exists); confirm audibly at H2 |
+| D7 | Licence review of J313 speaker parameters copied from GPL `j313.conf` | owner decision before stage 3 |
+
+Unknowns: U1 live ADT; U2 MCA muxes on HV path; U3 power at guest entry; U4 HV
+route/EOI for 626/630; U5 SIO DART state; U6 codec reset state; U8 ADMAC SRAM
+sizes; U9–U11 AOP; U12 SDZ/amp boot state; U13 sense slot mapping;
+U-J1/U-J2 jack/headset detection sequences.
