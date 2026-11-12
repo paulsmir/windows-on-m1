@@ -38,7 +38,7 @@ in [BUILD.md](BUILD.md).
 | Live J313 ADT | ANSDART001-R3 capture `.worktrees/ans-native/.local/ans-native/ANSDART001-R3/adt.bin` | sha256 `d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733`; extracted to [config/j313-tb-extdisplay.json](../../../config/j313-tb-extdisplay.json) by [tools/tb_extdisplay/extract_contract.py](../../../tools/tb_extdisplay/extract_contract.py) |
 | Asahi device tree | `.local/reference/asahi-linux-asahi` `arch/arm64/boot/dts/apple/t8103.dtsi`, `t8103-jxxx.dtsi`, `t8103-j313.dts` | commit 77cb8f2 |
 | Asahi DCP driver | `.local/reference/asahi-linux-dcp` `drivers/gpu/drm/apple/{dcp.c,dptxep.[ch],apple_drv.c,iomfb.c}` (GPL-2.0-only OR MIT) | commit 6ba0637 (2026-11-05) |
-| Asahi atcphy / tipd / dwc3-apple | fetched 2026-11-12 with user permission (D1) from the snapshot's own origin commit into `/Volumes/pwdev/public_windows/.local/reference-tbx/asahi-linux-77cb8f2/` (`SOURCE.txt`, `SHA256SUMS`): `drivers/phy/apple/{atc.c,dptx.[ch]}` (GPL-2.0 OR BSD-2-Clause), `drivers/usb/typec/tipd/{core.c,i2c.c,tps6598x.h}` (GPL-2.0), `drivers/usb/dwc3/dwc3-apple.c` (GPL-2.0), `Documentation/devicetree/bindings/phy/apple,atcphy.yaml` | AsahiLinux/linux 77cb8f2 |
+| Asahi atcphy / tipd / dwc3-apple | fetched 2026-11-12 with user permission (D1) from the snapshot's own origin commit into `/Volumes/pwdev/public_windows/.local/reference-tbx/asahi-linux-77cb8f2/` (`SOURCE.txt`, `SHA256SUMS`): `drivers/phy/apple/{atc.c,dptx.[ch]}` (GPL-2.0 OR BSD-2-Clause), `drivers/usb/typec/tipd/{core.c,i2c.c}` (GPL-2.0) and `tps6598x.h` (GPL-2.0+), `drivers/usb/dwc3/dwc3-apple.c` (GPL-2.0), `Documentation/devicetree/bindings/phy/apple,atcphy.yaml` | AsahiLinux/linux 77cb8f2 |
 | Asahi Thunderbolt / ACIO | no driver in the tree at 77cb8f2 | — |
 | m1n1 | `m1n1_windows` `src/{usb.c,tps6598x.[ch],i2c.c,kboot_atc.c,display.c,dcp.c,dcp/dptx_port_ep.[ch],dcp/dptx_phy.c,hv.c}`, `proxyclient/m1n1/fw/dcp/dcpav.py`, `proxyclient/experiments/{dcpext_iboot.py,i2c.py}` | gitlink c6d10e04 |
 | Mu | `mu/Silicon/Apple/AppleSiliconPkg/Drivers/AppleUsbTypeCBringupDxe`, `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DSDT.asl` (XHC1) | mu f1ef718e08 |
@@ -334,13 +334,15 @@ and contradicts the existing ownership split; it is not recommended.
 1. HPM interrupt -> port driver reads/decodes -> `AxdEvAttach`,
    `AxdEvDpConfigure('C'|'D'|'E')`, `AxdEvHpd(level, irq)`, `AxdEvDpExit`,
    `AxdEvDetach` -> private interface -> KMD.
-2. KMD runs `AxdControllerHandle` and forwards actions: `UsbStop`,
-   `PhyMode`, `UsbStart` (always in that order),
-   `XbarRoute`, `DptxConnect(0x8000 | atc << 4)`, `DptxHpd`, `DptxIrqHpd`,
-   `DptxRelease`, `XbarRelease` -> broker requests; `UsbStop`/`UsbStart` ->
-   the owner of the port's USB controller (pin C/E leaves only USB 2.0;
-   `UsbStart.Value` says whether SuperSpeed is back); `Target` ->
-   `DxgkCbIndicateChildStatus`.
+2. Per D6, the port driver and the KMD run the same `axd_altmode` policy on
+   the same event stream. The port driver performs the USB/PHY actions
+   (`UsbStop` -> m1n1 PHY-mode request -> `UsbStart`, i.e. it stops and
+   restarts the xHCI function it enumerates) and delivers `DpConfigure`/`Hpd`
+   to the KMD only after `UsbStart` for that mode completed. The KMD performs
+   the display actions: `XbarRoute`, `DptxConnect(0x8000 | atc << 4)`,
+   `DptxHpd`, `DptxIrqHpd`, `DptxRelease`, `XbarRelease` -> broker requests;
+   `Target` -> `DxgkCbIndicateChildStatus`. Interface details: the shared
+   coordination note `tb-extdisplay-usb-coordination.md` (v1 proposal).
 3. m1n1 executes broker requests, services DCPEXT AP calls with `axd_dptx`
    and the ATC DP PHY backend, and reports the link result
    (`AxdEvLinkResult`) plus modes/EDID through the broker.
@@ -490,15 +492,79 @@ driver. Options for the USB session and the architect:
 | U12 | How the current Windows USB3 on port 1 copes with cable orientation, given m1n1 configures the PHY once (for the USB session) | USB session | - |
 | U10 | DP audio path | audio session | S5 |
 
+## Decisions (2026-11-12)
+
+Made by the architect session ("Архитектор"), not by the user, except D1
+(user) and D7 (pending with the user).
+
+* **D1 (user):** fetch Asahi `atcphy`/`tipd` - done.
+* **D2 - YES:** m1n1 owns the external display hardware (`dcpext`, crossbar,
+  ATC DP PHY, DPTX callbacks) behind a versioned extension of the existing
+  scan-out broker. Conditions: a new capability bit and ABI version; no
+  behaviour change for a guest that does not negotiate it; a refusal code for
+  every op; hot-plug reaches the guest as an event the KMD turns into a
+  child-status notification; defined state after guest reset and TDR. A
+  `dcpext` stack inside Windows is not pursued.
+* **D5 - YES in principle:** second source / second child, classic
+  child-status model, `D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`, interruptible HPD.
+  Section 3.4 stays a proposal; the KMD work is scheduled after the GPU
+  performance target and must be written against the driver as it is then
+  (two display layers per source, normal DWM path, DirectFlip segment,
+  per-allocation geometry checks; display contract in
+  `investigation/GPU_CURRENT_STATE.md` on `gpu/memory-latency`).
+  `drivers/apple-agx` is not edited from this work.
+* **D6 - end state is hot-plug.** "DP only at boot" is allowed only as the
+  first verification stage, labelled as such with its list of missing
+  features. The end-state owner of a Type-C port is ONE port driver (USB
+  session) that receives the port-controller events, asks m1n1 for the PHY
+  mode change, and controls the lifetime of the xHCI function under it (stop
+  before the PHY switch, restart after) - the bus-driver model of 3.8. This
+  work consumes that driver's alternate-mode notification; the interface is
+  settled with the USB session in the shared coordination note, and only
+  disagreements go back to the architect.
+* **D7 - not the architect's:** importing `atc.c` code under its
+  BSD-2-Clause option is a licence decision for the user; see
+  [LICENCE_NOTE_atcphy.md](LICENCE_NOTE_atcphy.md). Until answered: facts
+  only, no code import.
+* **D3 - one owner, choice pending one fact (below).**
+* **m1n1 `tps6598x_command` defect:** fixed in the owning layer with a
+  regression test by the USB session's m1n1 branch (it owns the port
+  controller's USB side); not fixed here.
+* **Hardware:** TBX-S0 (read-only) only after the architect's signal.
+
+### D3 fact: who owns the AP GPIO block today
+
+The AP GPIO block (`/arm-io/gpio`, `gpio,t8101`, 0x23c100000 size
+0x100000, 212 pins, 7 interrupt groups on AIC 190-196) is owned by the
+**Windows AppleInput driver (APPL0001)**:
+
+* m1n1 only passes the whole block through to the guest:
+  `m1n1_windows/src/hv_apple_input.c:112` (`map_identity(... ap_gpio_base,
+  ap_gpio_size)`), called from `hv.c:207`.
+* Mu assigns it to APPL0001 as a memory resource:
+  `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/J313AppleInput.asl.inc:14-17`
+  (`QWordMemory ... 0x23C100000-0x23C1FFFFF`).
+* The Windows driver maps it and programs pin 195 (0xc3, SPI enable/reset):
+  `drivers/apple-input/windows/src/device.c:7-11` (expected bases),
+  `drivers/apple-input/windows/src/gpio.c:15-20` (`AiGpioSetReset` writes the
+  pin register), `drivers/apple-input/windows/include/j313_apple_input.generated.h:10-12`.
+* AppleInput's own interrupt is not on this block (`Interrupt ... 0x361`,
+  `J313AppleInput.asl.inc:22-24`; nub GPIO).
+
+Consequence under the architect's rule (owner stays the same layer, the other
+pin is routed through it): HPM pin 106 (level-low, shared by both HPMs) must
+be served by the AppleInput driver - either AppleInput becomes a GpioClx
+controller for the AP block and the port driver gets a standard `GpioInt`
+resource, or AppleInput exposes a private pin-106 interrupt/ack interface.
+The AP block's interrupts arrive on its group lines (AIC 190-196), which no
+guest driver claims today.
+
 ## Open decisions
 
 * **D1** ~~Download permission~~ granted 2026-11-12 and done (see Sources).
 * **D6** xHCI lifecycle around PHY mode changes (3.8): bus-driver model,
   boot-time-only DP, or other - USB session + architect.
-* **D7** Licence: `atc.c` is `GPL-2.0 OR BSD-2-Clause`, so its PHY sequence
-  may be ported into m1n1 (MIT) under BSD-2-Clause terms with the copyright
-  notice kept, after the licence and compatibility review AGENTS.md requires;
-  `tipd` and `dwc3-apple` are GPL-2.0 only - facts only, no code.
+* **D7** Licence: see Decisions above and LICENCE_NOTE_atcphy.md.
 * **D2** Architect: accept the hypervisor-owned display path (3.1) and the
   broker extension (3.5), or choose a guest-owned `dcpext`.
 * **D3** Owner of shared AP GPIO controller MMIO (AppleInput vs HPM IRQ pin
