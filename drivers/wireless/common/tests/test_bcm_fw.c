@@ -67,10 +67,36 @@ static void test_parse_bt(void)
     CHECK(strcmp(n.board, "shikoku") == 0);
     CHECK(strcmp(n.vendor, "MUR") == 0);
     CHECK(strcmp(n.date, "20251217") == 0);
+
+    CHECK(bcm_fw_parse_name("BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb",
+                            &n) == 0);
+    CHECK(n.kind == BCM_FW_KIND_BT_PATCH);
+    CHECK(strcmp(n.version, "FinalV0") == 0);
+    CHECK(strcmp(n.vendor, "USI") == 0);
+    CHECK(strcmp(n.date, "20200902") == 0);
+
+    CHECK(bcm_fw_parse_name("BCM4378B1_3ANT_PCAP13_TXBF_PCIE_macOS_Capri_OS_MUR_K_R.ptb", &n) == 0);
+    CHECK(strcmp(n.version, "3ANT_PCAP13_TXBF") == 0);
+    CHECK(strcmp(n.board, "capri") == 0);
+    CHECK(n.date[0] == '\0');
+
+    CHECK(bcm_fw_parse_name("BCM4388B0_1.2_PCIE_macOS_Willamette_Tokara_OS_MUR.bin", &n) == 0);
+    CHECK(strcmp(n.board, "tokara") == 0);
+    CHECK(bcm_fw_parse_name("BCM4387C2_1.2_PCIE_macOS_ShikokuES2_OS_GEN.bin", &n) == 0);
+    CHECK(strcmp(n.board, "shikoku") == 0);
+    CHECK(strcmp(n.vendor, "GEN") == 0);
+    CHECK(bcm_fw_parse_name("BCM4378B1_1.2_PCIE_Shikoku_AMKOR.bin", &n) == 0);
+    CHECK(strcmp(n.vendor, "AMKOR") == 0);
+
+    /* rejected: development firmware, no PCIE token, two vendors, no vendor, bad chip */
+    CHECK(bcm_fw_parse_name("BCM4377B3__PCIE_Formosa_MFG_GEN__DEVK_R_.ptb", &n) == -1);
     CHECK(bcm_fw_parse_name("BCM4378B1_24.1.548.4087_UART_macOS_Shikoku_OS_MUR_20251217.bin",
                             &n) == -1);
+    CHECK(bcm_fw_parse_name("BCM4378B1_1_PCIE_macOS_Shikoku_OS_MUR_USI.bin", &n) == -1);
+    CHECK(bcm_fw_parse_name("BCM4378B1_1_PCIE_macOS_Shikoku_OS.bin", &n) == -1);
     CHECK(bcm_fw_parse_name("BCM20703-MiniDriver-uart.hex", &n) == -1);
-    CHECK(bcm_fw_parse_name("BCM4378B1_24.1_PCIE_macOS_Shikoku_OS_MUR_2025121.bin", &n) == -1);
+    CHECK(bcm_fw_parse_name("BCM4378b1_1_PCIE_macOS_Shikoku_OS_MUR.bin", &n) == -1);
+    CHECK(bcm_fw_parse_name("BCM4378B1_1_PCIE_macOS_Shikoku_OS_MUR.hex", &n) == -1);
 }
 
 static const char *const wifi_dir[] = {
@@ -128,23 +154,87 @@ static void test_select_bt(void)
         "BCM4378B1_24.1.99.1_PCIE_macOS_Shikoku_OS_MUR_20240101.bin",
         "BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251218.bin",
         "BCM4387C2_25.1.1.1_PCIE_macOS_Shikoku_OS_MUR_20251217.bin",
+        "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_MUR_K_R_20200902.ptb",
+        "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb",
+        "BCM4378B1_1.0_PCIE_macOS_Honshu_OS_GEN.bin",
+    };
+    static const char *const ambiguous[] = {
+        "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_MUR_K_R_20200902.ptb",
+        "BCM4378B1_FinalV1_PCIE_macOS_Shikoku_OS_MUR_K_R_20210101.ptb",
     };
     size_t n = sizeof(bt) / sizeof(bt[0]);
+    const bcm_fw_kind B = BCM_FW_KIND_BT_FIRMWARE, P = BCM_FW_KIND_BT_PATCH;
+    CHECK(strcmp(bcm_bt_vendor_from_otp("a"), "AMKOR") == 0);
     CHECK(strcmp(bcm_bt_vendor_from_otp("m"), "MUR") == 0);
     CHECK(strcmp(bcm_bt_vendor_from_otp("u"), "USI") == 0);
     CHECK(bcm_bt_vendor_from_otp("x") == NULL);
     CHECK(bcm_bt_vendor_from_otp(NULL) == NULL);
     /* highest version; equal version -> later date */
-    CHECK(bcm_fw_select_bt(bt, n, "4378", "B1", "shikoku", "MUR") == 4);
-    CHECK(bcm_fw_select_bt(bt, n, "4378", "B1", "shikoku", "USI") == 1);
-    CHECK(bcm_fw_select_bt(bt, n, "4378", "B3", "shikoku", "MUR") == -1);
-    CHECK(bcm_fw_select_bt(bt, n, "4378", "B1", "honshu", "MUR") == -1);
-    CHECK(bcm_fw_select_bt(bt, n, "4378", "B1", "shikoku", "") == -1);
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B1", "shikoku", "MUR") == 4);
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B1", "shikoku", "USI") == 1);
+    CHECK(bcm_fw_select_bt(bt, n, P, "4378", "B1", "shikoku", "MUR") == 6);
+    CHECK(bcm_fw_select_bt(bt, n, P, "4378", "B1", "shikoku", "USI") == 7);
+    /* vendor-specific absent -> generic GEN file */
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B1", "honshu", "MUR") == 8);
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B3", "shikoku", "MUR") == -1);
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B1", "kyushu", "MUR") == -1);
+    CHECK(bcm_fw_select_bt(bt, n, B, "4378", "B1", "shikoku", "") == -1);
+    CHECK(bcm_fw_select_bt(bt, n, BCM_FW_KIND_WLAN_NVRAM, "4378", "B1", "shikoku", "MUR") == -1);
+    /* two non-dotted versions for one key: fail closed */
+    CHECK(bcm_fw_select_bt(ambiguous, 2, P, "4378", "B1", "shikoku", "MUR") == -1);
 
     CHECK(bcm_fw_version_cmp("24.1.548.4087", "24.1.548.4087") == 0);
     CHECK(bcm_fw_version_cmp("24.1.99.1", "24.1.548.1") < 0);
     CHECK(bcm_fw_version_cmp("6.11", "6.9") > 0);
     CHECK(bcm_fw_version_cmp("6.1", "6.1.0") < 0);
+    /* non-numeric tags must terminate (hung before) and order deterministically */
+    CHECK(bcm_fw_version_cmp("FinalV0", "FinalV0") == 0);
+    CHECK(bcm_fw_version_cmp("FinalV0", "FinalV1") < 0);
+    CHECK(bcm_fw_version_cmp("1.2", "1.2a") < 0);
+    CHECK(bcm_fw_version_cmp("3ANT_PCAP13_TXBF", "FinalV0") != 0);
+}
+
+static void test_otp(void)
+{
+    /* synthetic OTP: unknown record, then SYS_VENDOR, then terminator */
+    static const uint8_t good[] = {
+        0x80, 0x02, 0xaa, 0xbb,
+        0x15, 0x1e, 0x08, 0x00, 0x00, 0x00, 's', '=', '1', 0x00,
+        ' ', 'M', '=', 'R', 'A', 'S', 'P', ' ', 'V', '=', 'm', ' ', 'm', '=', '6', '.',
+        '1', '1', ' ', 'x', '=', 0x00,
+        0x00, 0x00,
+    };
+    static const uint8_t no_version[] = {
+        0x15, 0x0e, 0x08, 0x00, 0x00, 0x00, 0x00, 'M', '=', 'R', 'A', 'S', 'P', ' ', 'V', '=',
+    };
+    static const uint8_t bad_header[] = {
+        0x15, 0x08, 0x09, 0x00, 0x00, 0x00, 0x00, 'M', '=', 0x00,
+    };
+    static const uint8_t truncated[] = {0x15, 0x40, 0x08, 0x00};
+    static const uint8_t long_param[] = {
+        0x15, 0x1b, 0x08, 0x00, 0x00, 0x00, 0x00,
+        'M', '=', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+        ' ', 'V', '=', 0x00,
+    };
+    bcm_otp_ids ids;
+    CHECK(bcm_otp_parse(good, sizeof(good), &ids) == 0);
+    CHECK(strcmp(ids.module, "RASP") == 0);
+    CHECK(strcmp(ids.vendor, "m") == 0);
+    CHECK(strcmp(ids.version, "6.11") == 0);
+    CHECK(bcm_otp_parse(no_version, sizeof(no_version), &ids) == -1);
+    CHECK(bcm_otp_parse(bad_header, sizeof(bad_header), &ids) == -1);
+    CHECK(bcm_otp_parse(truncated, sizeof(truncated), &ids) == -1);
+    CHECK(bcm_otp_parse(long_param, sizeof(long_param), &ids) == -1);
+    CHECK(bcm_otp_parse(NULL, 0, &ids) == -1);
+}
+
+static void test_revision_dir(void)
+{
+    CHECK(strcmp(bcm4378_wlan_rev_dir(3), "B1") == 0);
+    CHECK(strcmp(bcm4378_wlan_rev_dir(0), "B1") == 0);
+    CHECK(bcm4378_wlan_rev_dir(4) == NULL);
+    CHECK(strcmp(bcm4378_wlan_rev_dir(5), "B3") == 0);
+    CHECK(strcmp(bcm4378_wlan_rev_dir(15), "B3") == 0);
 }
 
 static uint32_t le32(const uint8_t *p)
@@ -241,6 +331,8 @@ int main(void)
     test_parse_bt();
     test_select_wlan();
     test_select_bt();
+    test_otp();
+    test_revision_dir();
     test_nvram();
     if (failures) {
         fprintf(stderr, "bcm_fw: %d failure(s)\n", failures);

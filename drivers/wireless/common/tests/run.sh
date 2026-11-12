@@ -6,4 +6,12 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     "$here/../bcm_fw.c" "$here/test_bcm_fw.c" -o "$build/test_bcm_fw"
-"$build/test_bcm_fw"
+# a hang is a failure, not a wait
+"$build/test_bcm_fw" &
+pid=$!
+( sleep 20; kill -9 "$pid" 2>/dev/null ) &
+watchdog=$!
+status=0
+wait "$pid" || status=$?
+kill "$watchdog" 2>/dev/null || true
+exit "$status"

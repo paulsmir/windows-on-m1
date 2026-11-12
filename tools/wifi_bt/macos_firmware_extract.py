@@ -10,7 +10,7 @@ at runtime from the firmware directory documented in docs/drivers/wifi-bt/DESIGN
 Layout on macOS (observed, see DESIGN.md):
   <root>/wifi/C-<chip>__s-<rev>/<board>[-<ant>].{trx,clmb,txcb}
   <root>/wifi/C-<chip>__s-<rev>/P-<board>[-<ant>]_M-<module>_V-<vendor>__m-<ver>.txt
-  <root>/bluetooth/BCM<chip><rev>_<ver>_PCIE_macOS_<Board>_OS_<VENDOR>_<date>.bin
+  <root>/bluetooth/BCM<chip><rev>_<tag>_PCIE_macOS_<Board>_OS_<VENDOR>[_..][_<date>].{bin,ptb}
 Many Wi-Fi entries are relative symlinks to another board's file (e.g. shikoku.trx ->
 honshu.trx); they are dereferenced and recorded with "alias_of".
 
@@ -39,11 +39,45 @@ NVRAM_RE = re.compile(
     r"_M-(?P<module>[A-Za-z0-9]+)_V-(?P<vendor>[a-z]+)__m-(?P<version>[0-9]+(?:\.[0-9]+)*)\.txt$"
 )
 BLOB_RE = re.compile(r"^(?P<board>[a-z0-9]+)(?:-(?P<antenna>[A-Z0-9]+))?\.(?P<ext>trx|clmb|txcb)$")
-BT_RE = re.compile(
-    r"^BCM(?P<chip>[0-9]{4})(?P<chiprev>[A-Z][0-9])_(?P<version>[0-9]+(?:\.[0-9]+)*)"
-    r"_PCIE_macOS_(?P<board>[A-Za-z0-9]+)_OS_(?P<vendor>[A-Z]+)_(?P<date>[0-9]{8})\.bin$"
-)
+BT_HEAD_RE = re.compile(r"^BCM(?P<chip>[0-9]{4})(?P<chiprev>[A-Z][0-9])$")
+BT_VENDORS = ("AMKOR", "MUR", "USI", "GEN")
 BLOB_KIND = {"trx": "wlan_firmware", "clmb": "wlan_clm", "txcb": "wlan_txcap"}
+
+
+def parse_bt_name(name: str) -> dict | None:
+    """Token grammar of macOS Bluetooth names (mirrors bcm_fw.c parse_bt and
+    asahi-installer bluetooth.py parse_fname)."""
+    if name.endswith(".bin"):
+        kind = "bt_firmware"
+    elif name.endswith(".ptb"):
+        kind = "bt_patch"
+    else:
+        return None
+    toks = name[:-4].split("_")
+    m = BT_HEAD_RE.match(toks[0])
+    if not m or len(toks) > 24:
+        return None
+    if any(t.startswith("DEV") for t in toks[1:]) or "PCIE" not in toks[1:]:
+        return None
+    pcie = toks.index("PCIE", 1)
+    board = pcie + 1
+    if board < len(toks) and toks[board] == "macOS":
+        board += 1
+    if board < len(toks) and toks[board] == "Willamette":
+        board += 1
+    if board >= len(toks) or not re.fullmatch(r"[A-Za-z0-9]+", toks[board]):
+        return None
+    b = toks[board]
+    if len(b) > 3 and b.endswith("ES2"):
+        b = b[:-3]
+    vendors = [i for i in range(board + 1, len(toks)) if toks[i] in BT_VENDORS]
+    if len(vendors) != 1:
+        return None
+    last = toks[-1]
+    date = last if len(toks) - 1 > vendors[0] and re.fullmatch(r"[0-9]{8}", last) else ""
+    return {"kind": kind, "chip": m["chip"], "chiprev": m["chiprev"],
+            "version": "_".join(toks[1:pcie]), "board": b.lower(),
+            "vendor": toks[vendors[0]], "date": date}
 
 
 def parse_name(name: str) -> dict | None:
@@ -54,12 +88,8 @@ def parse_name(name: str) -> dict | None:
         d["antenna"] = d["antenna"] or ""
         d["kind"] = "wlan_nvram"
         return d
-    m = BT_RE.match(name)
-    if m:
-        d = m.groupdict()
-        d["board"] = d["board"].lower()
-        d["kind"] = "bt_firmware"
-        return d
+    if name.startswith("BCM"):
+        return parse_bt_name(name)
     m = BLOB_RE.match(name)
     if m:
         d = m.groupdict()
@@ -150,7 +180,7 @@ def collect(firmware_root: Path, board: str, chip: str) -> list[tuple[Path, str,
         rev = CHIP_DIR_RE.match(d.name)["rev"]
         for entry in sorted(d.iterdir(), key=lambda p: p.name):
             fields = parse_name(entry.name)
-            if not fields or fields["kind"] == "bt_firmware" or fields["board"] != board:
+            if not fields or fields["kind"].startswith("bt_") or fields["board"] != board:
                 continue
             src, alias = _resolve_inside(entry, d)
             fields = dict(fields, chip=chip, chiprev=rev)
@@ -158,7 +188,7 @@ def collect(firmware_root: Path, board: str, chip: str) -> list[tuple[Path, str,
     if bt.is_dir():
         for entry in sorted(bt.iterdir(), key=lambda p: p.name):
             fields = parse_name(entry.name)
-            if not fields or fields["kind"] != "bt_firmware":
+            if not fields or not fields["kind"].startswith("bt_"):
                 continue
             if fields["board"] != board or fields["chip"] != chip:
                 continue

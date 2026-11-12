@@ -26,7 +26,8 @@ typedef enum bcm_fw_kind {
     BCM_FW_KIND_WLAN_CLM,      /* <board>[-<ant>].clmb  */
     BCM_FW_KIND_WLAN_TXCAP,    /* <board>[-<ant>].txcb  */
     BCM_FW_KIND_WLAN_NVRAM,    /* P-<board>[-<ant>]_M-<module>_V-<vendor>__m-<version>.txt */
-    BCM_FW_KIND_BT_FIRMWARE,   /* BCM<chip><rev>_<ver>_PCIE_macOS_<Board>_OS_<VENDOR>_<date>.bin */
+    BCM_FW_KIND_BT_FIRMWARE,   /* BCM<chip><rev>_<tag..>_PCIE[_macOS]_<Board>_.._<VENDOR>[_..][_<date>].bin */
+    BCM_FW_KIND_BT_PATCH,      /* same grammar, .ptb ("PTB" regulatory/patch data) */
 } bcm_fw_kind;
 
 /* One parsed macOS firmware file name.  Absent optional fields are empty strings. */
@@ -36,10 +37,10 @@ typedef struct bcm_fw_name {
     char antenna[BCM_FW_NAME_MAX]; /* antenna SKU suffix, e.g. "X3"; "" = generic */
     char module[BCM_FW_NAME_MAX];  /* NVRAM: module name, e.g. "RASP" */
     char vendor[BCM_FW_NAME_MAX];  /* NVRAM: "m"/"u"; BT: "MUR"/"USI" */
-    char version[BCM_FW_NAME_MAX]; /* NVRAM: module version "6.1"; BT: "24.1.548.4087" */
+    char version[BCM_FW_NAME_MAX]; /* NVRAM: "6.1"; BT: tag before PCIE, "24.1.548.4087" or "FinalV0" */
     char chip[BCM_FW_NAME_MAX];    /* BT only: "4378" */
     char chiprev[BCM_FW_NAME_MAX]; /* BT only: "B1" */
-    char date[BCM_FW_NAME_MAX];    /* BT only: "20251217" */
+    char date[BCM_FW_NAME_MAX];    /* BT only: trailing 8-digit date, "" if absent */
 } bcm_fw_name;
 
 /* Returns 0 and fills *out when name follows one of the grammars above, -1 otherwise.
@@ -71,19 +72,40 @@ int bcm_fw_select_wlan(const char *const *names, size_t count, bcm_fw_kind kind,
                        const bcm_wlan_identity *id);
 
 /*
- * Bluetooth selection: chip/rev/board must match exactly, vendor is the OTP vendor
- * mapped to the macOS spelling (bcm_bt_vendor_from_otp).  When several firmware
- * versions match, the numerically highest dotted version wins (ties: later date).
+ * Bluetooth selection (kind = BT_FIRMWARE or BT_PATCH): chip/rev/board exact, vendor is
+ * the macOS spelling from bcm_bt_vendor_from_otp(); when no file has that vendor, the
+ * generic "GEN" file is used (hci_bcm4377 tries <board>-<vendor> then <board>).  Among
+ * several matches the highest dotted version wins (ties: later date); matches whose
+ * versions are not all dotted decimal are ambiguous and fail closed.
  */
-int bcm_fw_select_bt(const char *const *names, size_t count, const char *chip,
-                     const char *chiprev, const char *board, const char *vendor);
+int bcm_fw_select_bt(const char *const *names, size_t count, bcm_fw_kind kind,
+                     const char *chip, const char *chiprev, const char *board,
+                     const char *vendor);
 
-/* Maps an OTP/NVRAM vendor letter to the macOS Bluetooth spelling:
- * "m" -> "MUR", "u" -> "USI".  NULL for anything else (fail closed). */
+/* Maps an OTP vendor letter to the macOS Bluetooth spelling (asahi-installer
+ * VENDORMAP): "a" -> "AMKOR", "m" -> "MUR", "u" -> "USI".  NULL otherwise. */
 const char *bcm_bt_vendor_from_otp(const char *otp_vendor);
 
 /* Compare dotted decimal versions ("24.1.548.4087").  <0, 0, >0 like strcmp. */
 int bcm_fw_version_cmp(const char *a, const char *b);
+
+/*
+ * Wi-Fi OTP "system vendor" record (brcmfmac pcie.c brcmf_pcie_parse_otp*):
+ * the OTP is a sequence of {u8 type, u8 length, data[length]} ending at type 0; type
+ * 0x15 carries le32 0x00000008, then two NUL-terminated strings (chip params, board
+ * params).  Board params are space-separated "X=value" tags: M = module, V = vendor,
+ * m = version, each at most 15 characters.  All three must be present.
+ */
+#define BCM_OTP_PARAM_MAX 16u
+
+typedef struct bcm_otp_ids {
+    char module[BCM_OTP_PARAM_MAX];
+    char vendor[BCM_OTP_PARAM_MAX];
+    char version[BCM_OTP_PARAM_MAX];
+} bcm_otp_ids;
+
+/* 0 on success; -1 when no valid record exists. */
+int bcm_otp_parse(const uint8_t *otp, size_t size, bcm_otp_ids *out);
 
 typedef enum bcm_nvram_status {
     BCM_NVRAM_OK = 0,

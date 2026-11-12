@@ -11,10 +11,12 @@
  *   - Enumeration (ChipCommon) base 0x18000000 and the chip-ID register at offset 0:
  *     brcmfmac include/soc.h SI_ENUM_BASE and chip.c (chipid at SI_ENUM_BASE + 0).
  *   - chip-ID field layout: brcmfmac include/chipcommon.h CID_* masks.
- *
- * HYPOTHESIS until WBT002: the BCM4378 still enumerates at 0x18000000.  The local
- * brcmfmac copy predates BCM4378 support; the probe records the raw word and fails
- * closed if the decoded chip is not 0x4378.
+ *   - Asahi brcmfmac (linux@6ba0637d) chip.c brcmf_chip_enum_base(): every device uses
+ *     SI_ENUM_BASE_DEFAULT 0x18000000; pcie.c firmware table: BCM4378 revisions 0..3
+ *     (mask 0x0000000F) -> "4378B1" ("revision ID 3"), revisions >= 5 (mask
+ *     0xFFFFFFE0) -> "4378B3"; revision 4 has no firmware.
+ * Hardware confirmation is WBT002 (probe receipt); the probe fails closed on any other
+ * chip ID.
  */
 #ifndef BCM_CHIP_H
 #define BCM_CHIP_H
@@ -58,6 +60,17 @@ static inline int bcm_chipid_check_4378(uint32_t raw)
     if (raw == 0u || raw == 0xffffffffu)
         return -1;
     return bcm_chipid_decode(raw).id == BCM4378_CHIP_ID ? 0 : -1;
+}
+
+/* macOS firmware directory stepping ("C-4378__s-<dir>") for a BCM4378 chip revision,
+ * NULL when brcmfmac has no firmware for it. */
+static inline const char *bcm4378_wlan_rev_dir(unsigned rev)
+{
+    if (rev <= 3u)
+        return "B1";
+    if (rev >= 5u)
+        return "B3";
+    return (const char *)0;
 }
 
 #endif

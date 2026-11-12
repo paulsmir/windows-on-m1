@@ -13,6 +13,7 @@ static const char *kind_name(bcm_fw_kind k)
     case BCM_FW_KIND_WLAN_TXCAP: return "wlan_txcap";
     case BCM_FW_KIND_WLAN_NVRAM: return "wlan_nvram";
     case BCM_FW_KIND_BT_FIRMWARE: return "bt_firmware";
+    case BCM_FW_KIND_BT_PATCH: return "bt_patch";
     case BCM_FW_KIND_NONE: break;
     }
     return "none";

@@ -32,6 +32,14 @@ NAMES = [
     "shikoku-PlatformConfig.plist",
     "BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin",
     "BCM4378B1_24.1.548.4087_UART_macOS_Shikoku_OS_MUR_20251217.bin",
+    "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_MUR_K_R_20200902.ptb",
+    "BCM4378B1_3ANT_PCAP13_TXBF_PCIE_macOS_Capri_OS_USI_K_R.ptb",
+    "BCM4388B0_1.2_PCIE_macOS_Willamette_Tokara_OS_MUR.bin",
+    "BCM4387C2_1.2_PCIE_macOS_ShikokuES2_OS_GEN.bin",
+    "BCM4378B1_1.2_PCIE_Shikoku_AMKOR.bin",
+    "BCM4377B3__PCIE_Formosa_MFG_GEN__DEVK_R_.ptb",
+    "BCM4378B1_1_PCIE_macOS_Shikoku_OS_MUR_USI.bin",
+    "BCM4378b1_1_PCIE_macOS_Shikoku_OS_MUR.bin",
     "BCM20703-MiniDriver-uart.hex",
     "20702_8289.dfu",
 ]
@@ -60,6 +68,8 @@ def synthetic_tree(root: Path) -> Path:
     write(fw / "bluetooth/BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin", b"BT-M")
     write(fw / "bluetooth/BCM4378B1_24.1.548.4088_PCIE_macOS_Shikoku_OS_USI_20251217.bin", b"BT-U")
     write(fw / "bluetooth/BCM4378B1_24.1.548.4081_PCIE_macOS_Capri_OS_MUR_20251217.bin", b"BT-C")
+    write(fw / "bluetooth/BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_MUR_K_R_20200902.ptb", b"PTB-M")
+    write(fw / "bluetooth/BCM4377B3__PCIE_Formosa_MFG_GEN__DEVK_R_.ptb", b"dev")
     write(fw / "bluetooth/BCM4387C2_25.1.1.1_PCIE_macOS_Shikoku_OS_MUR_20251217.bin", b"BT-4387")
     return fw
 
@@ -112,6 +122,7 @@ class Stager(unittest.TestCase):
         self.assertEqual(rels, [
             "bluetooth/BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin",
             "bluetooth/BCM4378B1_24.1.548.4088_PCIE_macOS_Shikoku_OS_USI_20251217.bin",
+            "bluetooth/BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_MUR_K_R_20200902.ptb",
             "wifi/C-4378__s-B1/P-shikoku-X3_M-RASP_V-m__m-6.1.txt",
             "wifi/C-4378__s-B1/P-shikoku_M-RASP_V-m__m-6.1.txt",
             "wifi/C-4378__s-B1/shikoku-X3.trx",

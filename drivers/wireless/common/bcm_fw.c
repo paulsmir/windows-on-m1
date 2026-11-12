@@ -16,8 +16,6 @@ static int cls_board(char c) { return is_lower(c) || is_digit(c); }
 static int cls_antenna(char c) { return is_upper(c) || is_digit(c); }
 static int cls_alnum(char c) { return is_alnum(c); }
 static int cls_lower(char c) { return is_lower(c); }
-static int cls_upper(char c) { return is_upper(c); }
-static int cls_digit(char c) { return is_digit(c); }
 
 /* Cursor over a NUL-terminated name. */
 typedef struct cursor {
@@ -123,26 +121,126 @@ static int parse_blob(const char *name, bcm_fw_name *out)
     return 0;
 }
 
+/*
+ * Bluetooth names are '_'-separated tokens (asahi-installer bluetooth.py parse_fname):
+ *   BCM<4 digits><A-Z><digit> _ <tag tokens...> _ PCIE [_ macOS] [_ Willamette] _ <Board>
+ *   ... exactly one vendor token among AMKOR/MUR/USI/GEN ... [_ <8-digit date>] .bin|.ptb
+ * Development firmware (any token starting with "DEV") is rejected.
+ */
+#define BT_MAX_TOKENS 24u
+#define BT_NAME_MAX 160u
+
+static int is_vendor_token(const char *t)
+{
+    return strcmp(t, "AMKOR") == 0 || strcmp(t, "MUR") == 0 || strcmp(t, "USI") == 0 ||
+           strcmp(t, "GEN") == 0;
+}
+
+static int copy_field(char *dst, const char *src)
+{
+    size_t n = strlen(src);
+    if (n >= BCM_FW_NAME_MAX)
+        return -1;
+    memcpy(dst, src, n + 1u);
+    return 0;
+}
+
 static int parse_bt(const char *name, bcm_fw_name *out)
 {
-    cursor c = {name};
-    if (take_literal(&c, "BCM") || take_run(&c, cls_digit, out->chip) ||
-        strlen(out->chip) != 4)
+    char buf[BT_NAME_MAX];
+    char *tok[BT_MAX_TOKENS];
+    size_t len = strlen(name), ntok = 0, i, pcie = 0, board, vendor_at = 0, vendors = 0;
+    char *p;
+
+    if (len < 5u || len >= sizeof(buf))
         return -1;
-    if (!is_upper(c.p[0]) || !is_digit(c.p[1]))
+    if (strcmp(name + len - 4u, ".bin") == 0)
+        out->kind = BCM_FW_KIND_BT_FIRMWARE;
+    else if (strcmp(name + len - 4u, ".ptb") == 0)
+        out->kind = BCM_FW_KIND_BT_PATCH;
+    else
         return -1;
-    out->chiprev[0] = c.p[0];
-    out->chiprev[1] = c.p[1];
+    memcpy(buf, name, len - 4u);
+    buf[len - 4u] = '\0';
+
+    for (p = buf;;) {
+        char *u = strchr(p, '_');
+        if (ntok == BT_MAX_TOKENS)
+            return -1;
+        tok[ntok++] = p;
+        if (!u)
+            break;
+        *u = '\0';
+        p = u + 1;
+    }
+
+    /* token 0: BCM + 4 digits + stepping */
+    if (strlen(tok[0]) != 9u || strncmp(tok[0], "BCM", 3) != 0)
+        return -1;
+    for (i = 3; i < 7; i++)
+        if (!is_digit(tok[0][i]))
+            return -1;
+    if (!is_upper(tok[0][7]) || !is_digit(tok[0][8]))
+        return -1;
+    memcpy(out->chip, tok[0] + 3, 4);
+    out->chip[4] = '\0';
+    out->chiprev[0] = tok[0][7];
+    out->chiprev[1] = tok[0][8];
     out->chiprev[2] = '\0';
-    c.p += 2;
-    if (take_literal(&c, "_") || take_version(&c, out->version) ||
-        take_literal(&c, "_PCIE_macOS_") || take_run(&c, cls_alnum, out->board) ||
-        take_literal(&c, "_OS_") || take_run(&c, cls_upper, out->vendor) ||
-        take_literal(&c, "_") || take_run(&c, cls_digit, out->date) ||
-        strlen(out->date) != 8 || take_literal(&c, ".bin") || *c.p != '\0')
+
+    for (i = 1; i < ntok; i++) {
+        if (strncmp(tok[i], "DEV", 3) == 0)
+            return -1;
+        if (!pcie && strcmp(tok[i], "PCIE") == 0)
+            pcie = i;
+    }
+    if (!pcie)
         return -1;
+
+    /* version/tag: tokens 1..pcie-1 joined with '_' */
+    out->version[0] = '\0';
+    for (i = 1; i < pcie; i++) {
+        size_t have = strlen(out->version), add = strlen(tok[i]);
+        if (have + add + 2u >= BCM_FW_NAME_MAX)
+            return -1;
+        if (i > 1)
+            out->version[have++] = '_';
+        memcpy(out->version + have, tok[i], add + 1u);
+    }
+
+    board = pcie + 1u;
+    if (board < ntok && strcmp(tok[board], "macOS") == 0)
+        board++;
+    if (board < ntok && strcmp(tok[board], "Willamette") == 0)
+        board++;
+    if (board >= ntok || !tok[board][0])
+        return -1;
+    for (p = tok[board]; *p; p++)
+        if (!is_alnum(*p))
+            return -1;
+    if (copy_field(out->board, tok[board]))
+        return -1;
+    len = strlen(out->board);
+    if (len > 3u && strcmp(out->board + len - 3u, "ES2") == 0)
+        out->board[len - 3u] = '\0';
     fold_lower(out->board);
-    out->kind = BCM_FW_KIND_BT_FIRMWARE;
+
+    for (i = board + 1u; i < ntok; i++) {
+        if (is_vendor_token(tok[i])) {
+            vendors++;
+            vendor_at = i;
+        }
+    }
+    if (vendors != 1u || copy_field(out->vendor, tok[vendor_at]))
+        return -1;
+
+    if (ntok - 1u > vendor_at && strlen(tok[ntok - 1u]) == 8u) {
+        int all = 1;
+        for (p = tok[ntok - 1u]; *p; p++)
+            all &= is_digit(*p);
+        if (all && copy_field(out->date, tok[ntok - 1u]))
+            return -1;
+    }
     return 0;
 }
 
@@ -210,26 +308,29 @@ int bcm_fw_version_cmp(const char *a, const char *b)
 {
     while (*a || *b) {
         unsigned long va = 0, vb = 0;
-        while (is_digit(*a))
-            va = va * 10u + (unsigned long)(*a++ - '0');
-        while (is_digit(*b))
-            vb = vb * 10u + (unsigned long)(*b++ - '0');
-        if (va != vb)
-            return va < vb ? -1 : 1;
-        if (*a == '.')
-            a++;
-        if (*b == '.')
-            b++;
-        if (!*a && *b)
-            return -1;
-        if (*a && !*b)
-            return 1;
+        int da = is_digit(*a), db = is_digit(*b);
+        if (da && db) {
+            while (is_digit(*a))
+                va = va * 10u + (unsigned long)(*a++ - '0');
+            while (is_digit(*b))
+                vb = vb * 10u + (unsigned long)(*b++ - '0');
+            if (va != vb)
+                return va < vb ? -1 : 1;
+            continue;
+        }
+        /* every other position compares as one character, so the walk always advances */
+        if (*a != *b)
+            return (unsigned char)*a < (unsigned char)*b ? -1 : 1;
+        a++;
+        b++;
     }
     return 0;
 }
 
 const char *bcm_bt_vendor_from_otp(const char *otp_vendor)
 {
+    if (str_eq(otp_vendor, "a"))
+        return "AMKOR";
     if (str_eq(otp_vendor, "m"))
         return "MUR";
     if (str_eq(otp_vendor, "u"))
@@ -237,24 +338,40 @@ const char *bcm_bt_vendor_from_otp(const char *otp_vendor)
     return NULL;
 }
 
-int bcm_fw_select_bt(const char *const *names, size_t count, const char *chip,
-                     const char *chiprev, const char *board, const char *vendor)
+static int is_dotted(const char *v)
+{
+    int need_digit = 1;
+    if (!v || !*v)
+        return 0;
+    for (; *v; v++) {
+        if (is_digit(*v))
+            need_digit = 0;
+        else if (*v == '.' && !need_digit)
+            need_digit = 1;
+        else
+            return 0;
+    }
+    return !need_digit;
+}
+
+static int select_bt_vendor(const char *const *names, size_t count, bcm_fw_kind kind,
+                            const char *chip, const char *chiprev, const char *board,
+                            const char *vendor)
 {
     int best = -1;
+    size_t matches = 0, dotted = 0, i;
     bcm_fw_name best_name;
-    size_t i;
 
-    if (!names || !nonempty(chip) || !nonempty(chiprev) || !nonempty(board) ||
-        !nonempty(vendor))
-        return -1;
     memset(&best_name, 0, sizeof(best_name));
     for (i = 0; i < count; i++) {
         bcm_fw_name n;
-        if (!names[i] || bcm_fw_parse_name(names[i], &n) || n.kind != BCM_FW_KIND_BT_FIRMWARE)
+        if (!names[i] || bcm_fw_parse_name(names[i], &n) || n.kind != kind)
             continue;
         if (!str_eq(n.chip, chip) || !str_eq(n.chiprev, chiprev) || !str_eq(n.board, board) ||
             !str_eq(n.vendor, vendor))
             continue;
+        matches++;
+        dotted += (size_t)is_dotted(n.version);
         if (best >= 0) {
             int v = bcm_fw_version_cmp(n.version, best_name.version);
             if (v < 0 || (v == 0 && strcmp(n.date, best_name.date) <= 0))
@@ -263,7 +380,107 @@ int bcm_fw_select_bt(const char *const *names, size_t count, const char *chip,
         best = (int)i;
         best_name = n;
     }
+    if (matches > 1u && dotted != matches)
+        return -1; /* several undated tags: no defensible order, fail closed */
     return best;
+}
+
+int bcm_fw_select_bt(const char *const *names, size_t count, bcm_fw_kind kind,
+                     const char *chip, const char *chiprev, const char *board,
+                     const char *vendor)
+{
+    int r;
+
+    if (!names || (kind != BCM_FW_KIND_BT_FIRMWARE && kind != BCM_FW_KIND_BT_PATCH) ||
+        !nonempty(chip) || !nonempty(chiprev) || !nonempty(board) || !nonempty(vendor))
+        return -1;
+    r = select_bt_vendor(names, count, kind, chip, chiprev, board, vendor);
+    if (r < 0 && !str_eq(vendor, "GEN"))
+        r = select_bt_vendor(names, count, kind, chip, chiprev, board, "GEN");
+    return r;
+}
+
+/* ---- OTP ------------------------------------------------------------------------- */
+
+#define OTP_SYS_VENDOR 0x15u
+#define OTP_VENDOR_HDR 0x00000008u
+
+static int otp_sys_vendor(const uint8_t *d, size_t size, bcm_otp_ids *out)
+{
+    size_t idx = 4, end;
+    const char *p;
+
+    if (size < 6u)
+        return -1;
+    if (((uint32_t)d[0] | ((uint32_t)d[1] << 8) | ((uint32_t)d[2] << 16) |
+         ((uint32_t)d[3] << 24)) != OTP_VENDOR_HDR)
+        return -1;
+    /* skip chip params string including its NUL */
+    while (idx < size && d[idx])
+        idx++;
+    idx++;
+    if (idx >= size)
+        return -1;
+    end = idx;
+    while (end < size && d[end])
+        end++;
+    if (end >= size)
+        return -1; /* board params must be NUL-terminated inside the record */
+
+    memset(out, 0, sizeof(*out));
+    p = (const char *)d + idx;
+    while (*p == ' ')
+        p++;
+    while (*p) {
+        char tag = *p++;
+        const char *v;
+        size_t n = 0;
+        if (*p++ != '=')
+            return -1;
+        v = p;
+        while (v[n] && v[n] != ' ')
+            n++;
+        if (n > BCM_OTP_PARAM_MAX - 1u)
+            return -1;
+        if (tag == 'M') {
+            memcpy(out->module, v, n);
+            out->module[n] = '\0';
+        } else if (tag == 'V') {
+            memcpy(out->vendor, v, n);
+            out->vendor[n] = '\0';
+        } else if (tag == 'm') {
+            memcpy(out->version, v, n);
+            out->version[n] = '\0';
+        }
+        p = v + n;
+        while (*p == ' ')
+            p++;
+    }
+    return out->module[0] && out->vendor[0] && out->version[0] ? 0 : -1;
+}
+
+int bcm_otp_parse(const uint8_t *otp, size_t size, bcm_otp_ids *out)
+{
+    size_t p = 0;
+    int ret = -1;
+
+    if (!otp || !out || size < 2u)
+        return -1;
+    while (p < size - 1u) {
+        uint8_t type = otp[p], length = otp[p + 1u];
+        if (type == 0)
+            break;
+        if (p + 2u + length > size)
+            break;
+        if (type == OTP_SYS_VENDOR) {
+            bcm_otp_ids tmp;
+            ret = otp_sys_vendor(otp + p + 2u, length, &tmp);
+            if (ret == 0)
+                *out = tmp;
+        }
+        p += 2u + length;
+    }
+    return ret;
 }
 
 /* ---- NVRAM image ----------------------------------------------------------------- */
