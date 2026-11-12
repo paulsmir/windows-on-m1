@@ -192,7 +192,7 @@ Sources: WDK 26100 `km/urs/1.0/UrsDevice.h`, `UrsTypes.h`; Microsoft Learn
 
 | Concern | m1n1 (EL2) | Mu / ACPI | Windows |
 |---|---|---|---|
-| CD3217 (I2C, power state, interrupt masks, events) | **owns** both ports; polls the GPIO 106 level and reads `INT_EVENT1/STATUS/DATA_STATUS/POWER_STATUS` | — | receives role events only |
+| CD3217 (I2C, power state, interrupt masks, events) | **owns** the I2C transport for both ports; reads/clears `INT_EVENT1`, `STATUS/DATA_STATUS/POWER_STATUS` on the guest's `SERVICE` request and once at boot | describes pin 106 as `GpioInt` of `APPL0007` | port driver owns the interrupt (GpioInt via `AppleGpio` GpioClx, decision D3) and the policy |
 | ATC PHY, pipehandler, USB2 PHY, DWC3 globals/reset, PMGR domains of the ATC/DART/DRD | **owns** (sequencing of section 2) | must not touch | must not touch |
 | DART `dart-usb1` | **owns**: translation only, never bypass; strict window; locked | describes nothing (Windows cannot use it) | — |
 | xHCI operational registers (`+0x0000–0xbfff`) | maps them only in `HOST_UP`; RAZ/WI hook otherwise | describes exactly this window | `USBXHCI` owns at runtime |
@@ -257,6 +257,17 @@ Settings/charging notifications (`UcmConnectorTypeCAttach` with partner type and
 current); whether one WDFDEVICE may be both a UcmCx and a UrsCx client is not
 documented, so the plan keeps UCM optional (UNKNOWN 10).
 
+Interface with the TB/DP session (shared note `tb-extdisplay-usb-coordination.md`,
+proposal v1, accepted with one amendment): the port driver exports
+`GUID_APPLE_TYPEC_DP_ALTMODE` (IRP_MN_QUERY_INTERFACE, Version 1, Register/Unregister
+callback) and delivers `AXD_EVENT`s produced by the TB session's
+`AxdHpmDecodeStatus/AxdHpmStatusToEvents` from the mailbox status words, at
+PASSIVE_LEVEL, serialized per port, replayed to a late registrant.  Entry ordering:
+`DpConfigure`/`Hpd` only after the USB restart in the new PHY mode completed.
+Amendment (exit ordering): `DpExit`/`Detach` are delivered first and the callback must
+return only after the KMD released crossbar/DPTX; only then does the port driver stop
+xHCI and request the new PHY mode.
+
 Answer to TB/DP question U12 (flipped cable on today's USB): today's guest USB is
 USB2-only (PIPE on the dummy PHY, `usb.c:usb_phy_bringup`); USB2 D+/D- do not depend
 on orientation, so a flipped cable changes nothing today.  Orientation matters from
@@ -277,11 +288,25 @@ Register-level the two pins do not collide (pin 106 config at `+0x1a8`, IRQ word
 pin 195 config at `+0x30c`, IRQ word 6, both W1C per bit), but they share one 16 KiB
 stage-2 page, so EL2 cannot grant one without the other, and if pin 106 were left
 in IRQ mode in group 0 a CD3217 assertion would raise the keyboard's vINTID 865.
-Proposal: **m1n1 owns the block** (it already owns the parent IRQ demux); the
-guest gets a trapped page-0 view that passes pin 195's config word and its bit in
-the group status/mask words and is RAZ/WI elsewhere; m1n1 sets pin 106 to input with
-IRQ off and polls its data bit (section 5.3).  Cost: one trap per keyboard IRQ ack,
-to be measured in U3.  Architect's decision.
+**Architect decision D3 (2026-11-12, binding):** the AP GPIO block gets one owner, a
+Windows **GpioClx controller driver** described in ACPI as a GPIO controller; the
+m1n1 identity map (`hv_apple_input.c:112`) stays.  AppleInput consumes pin 195 as
+`GpioIo`; the port driver consumes pin 106 (level-low, shared by hpm0/hpm1) as
+`GpioInt`.  The controller driver belongs to this (USB) plan.  Consequences here:
+
+* EL2 no longer polls or configures pin 106 (the earlier polling proposal is
+  withdrawn).  The CD3217 **I2C transport stays in m1n1**: the port driver's passive
+  `GpioInt` ISR writes `SERVICE` to the mailbox; m1n1 reads and clears `INT_EVENT1` of
+  both CD3217s, refreshes the status words and completes the request (vSPI or
+  synchronous trap; the level line deasserts once `INT_CLEAR1` is written, so GpioClx
+  can unmask after the ISR).  Before Windows (Mu, boot) m1n1 reads the CD3217s once at
+  init; no interrupt is needed there.
+* New component `AppleGpio.sys` (GpioClx client): 212 pins, per-pin 32-bit config at
+  `4*pin` (data bit 0, mode bits 3:1, group bits 18:16), IRQ status/ack at
+  `0x800 + 0x40*group + 4*(pin>>5)` (Asahi `pinctrl-apple-gpio.c`; AppleInput uses the
+  same layout).  Group selection is internal to the controller driver (GpioClx hands
+  it pin, mode and polarity only); one group per parent interrupt it owns.  Stage G1
+  (section 7) moves AppleInput to `GpioIo` without functional change.
 
 ## 5. Target design
 
@@ -303,7 +328,10 @@ to be measured in U3.  Architect's decision.
    the proxy port.  Input: GPIO 106 level (read-only poll of the AP GPIO register
    `0x23c100000 + 4*106`, bit 0) and, when asserted, I2C reads of `INT_EVENT1`
    (cleared after reading), `STATUS`, `DATA_STATUS`, `POWER_STATUS`.  Interrupt masks
-   are set to Asahi's set (bits 1, 9, 10) instead of all-zero.  Output: the ordered
+   are set to Asahi's set (bits 1, 9, 10) instead of all-zero.  Event delivery follows
+   decision D3: the CD3217 interrupt (AP GPIO 106) reaches the Windows port driver as a
+   `GpioInt`, which asks m1n1 (mailbox `SERVICE`) to read the CD3217s; m1n1 never
+   touches the GPIO block.  (Superseded text: "polls the GPIO 106 level".)  Output: the ordered
    steps of section 2, executed by a small executor that uses the existing m1n1
    `usb.c`/`usb_dwc3` helpers.  The xHCI window is guest-visible only in `HOST_UP`.
 4. **Guest role interface.**  ACPI (generated from the ADT contract):
@@ -326,7 +354,9 @@ to be measured in U3.  Architect's decision.
    take policy, 0 to return it to EL2), `0x20 CD3217_STATUS`, `0x24 CD3217_DATA_STATUS`,
    `0x28 CD3217_POWER_STATUS` (raw, read-only), `0x2c PHY_REQUEST` (bits 2:0 mode
    0 off/1 USB2/2 USB3/3 DP/4 USB3+DP, bit 8 host, bit 9 flipped, bit 31 go),
-   `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused, 3 failed).
+   `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused, 3 failed), `0x34 SERVICE` (guest
+   writes 1 from its GpioInt ISR; EL2 reads/clears both CD3217s, updates 0x20-0x28 and
+   `INT_EVENTS` 0x38 (latched Apple INT bits since the last SERVICE), then writes 0).
    The host child is enumerated only after EL2 reports host-ready, so `USBXHCI` never
    sees a half-initialised controller.
 5. **Mu**: stop programming `dart-usb*` (m1n1 owns it), keep the DWC3 registration for
@@ -377,6 +407,7 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 | U1 | m1n1: **observe-only** — log CD3217 `STATUS/DATA_STATUS/INT_EVENT1` of both ports and DART `ERROR` registers each second; no writes except restoring the interrupt mask set | poll reports the boot-time hub on port 2 (`PLUG_PRESENT`, `DATA_STATUS.USB2`, DFP) once per second with no I2C errors; a replug behind the hub leaves it unchanged; boot, input and SSH identical to the previous bench run (the Type-C replug that reproduces D2 is in U5, because the hub carries input and network) | known-good m1n1; nothing else changed |
 | U2 | m1n1: strict DART window (LOW alias only) + pointer validation in **log** mode | boot to desktop with hub; zero "pointer outside window" lines, zero DART faults, SSH + input alive for 30 min | known-good m1n1 |
 | U3 | m1n1: RAZ/WI deny hooks over the D1 list + DART lock | same as U2 plus: from the guest, a read of `0x502f00100` (dart-usb1 TCR0) returns 0 and a write is logged and ignored (one PowerShell `\\.\PhysicalMemory`-free probe via the existing KMD diag IOCTL or KD); USB still works | known-good m1n1 |
+| G1 | Windows `AppleGpio` (GpioClx) claims the AP GPIO block; AppleInput becomes a `GpioIo`/`GpioInt` consumer in the same package (no USB change) | keyboard/trackpad identical (typing, reset at boot, IRQ rate); recovery package = today's AppleInput | install the recovery package (today's AppleInput) |
 | U4 | Windows `AppleTypeCPort` (EL2-managed mode only, `DRIVER_PRESENT` stays 0) + ACPI `URS1` (Mu FD), m1n1 Type-C executor active, **hub left attached during boot** | boot: one attach plan, USBXHCI on `URS\APPL0007&HOST`, input + SSH alive; then plug a stick into port 2 **with the hub removed** is not yet tried | known-good FD + m1n1; PnP removal of the package |
 | U5 | hot-plug test (no new code) | at the desktop: unplug the hub from port 2 (input and SSH drop by construction; observation continues through the m1n1 log on the port-1 proxy), plug a USB stick directly, then the hub again; pass = stick enumerates, hub input and SSH return without reboot, 20 cycles, zero forced teardowns | automatic: the next attach rebuilds the controller; if SSH does not return within 60 s, reboot through the proxy into the known-good m1n1 + FD |
 | U5b | `DRIVER_PRESENT = 1`: the port driver takes policy (no new hardware path; same steps requested by the guest) | U5 repeated with identical results; EL2 log shows guest requests and zero refusals | write 0 from KD / driver unload returns policy to EL2 |
@@ -389,9 +420,10 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
    `Include/Needs` from a third-party INF for `URS\APPL0007&HOST`.  Checkpoint U4.
 2. Latency from `UrsReportHardwareEvent(Detach)` to `EvtUrsSetRole(None)`; the 2 s
    `HV_TYPEC_GUEST_RELEASE_TIMEOUT_MS` is a placeholder.  Measured in U5.
-3. Whether reading the AP GPIO 106 data bit at EL2 while Windows owns the AP GPIO
-   controller for Apple input is free of side effects (read-only; Asahi layout
-   `REG_GPIO(x) = 4*x`, bit 0 data).  If not, poll the CD3217 every 250 ms instead.
+3. (Resolved by decision D3: Windows GpioClx owns the AP GPIO block.)  Open: the
+   parent interrupts of the AP GPIO groups — ADT `/arm-io/gpio interrupts` lists
+   190–196 while m1n1 `hv_apple_input.generated.h` routes 330–336; which numbering
+   the GpioClx `_CRS` must carry is to be read from the live AIC before G1.
 4. Exact executor sequence for USB2-only mode on T8103: Asahi always brings the ATC
    PHY up with tunables; m1n1 today uses the reduced `usb_phy_bringup` writes.  U4
    starts with the m1n1 reduced sequence plus the Asahi USB2 PHY power cycle.
@@ -409,8 +441,8 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 
 10. Whether one KMDF device object can be a client of both UrsCx and UcmCx; if
     not, UCM (optional on desktop) gets its own devnode in the same package.
-11. AP GPIO single owner (section 4.2) is an architect decision; the trap cost per
-    keyboard IRQ ack is unmeasured.
+11. Latency of the `SERVICE` round trip (GpioInt -> mailbox -> EL2 I2C reads of two
+    CD3217s); expected a few ms per event, unmeasured.
 
 WHY CLEAN RECONSTRUCTION: not applicable (no GPU admission boundary); this is a new
 component.
