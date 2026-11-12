@@ -63,6 +63,7 @@ static void ResetPort(AXD_PORT *p) {
   p->PhyMode = AxdPhyOff;
   p->HpdLevel = false;
   p->TargetConnected = false;
+  p->PhyReady = false;
 }
 
 void AxdControllerInit(AXD_CONTROLLER *ctl, uint8_t enabledMask) {
@@ -159,6 +160,7 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
       return Reject(ctl); /* reconfiguration requires DP exit first */
     p->PinAssignment = (uint8_t)event->A;
     p->PhyMode = mode;
+    p->PhyReady = false;
     p->State = AxdPortDpConfigured;
     SetPhy(actions, port, mode, p->Flipped,
            mode == AxdPhyUsb3Dp2 && p->Usb3Partner);
@@ -172,6 +174,8 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
        * exits; IRQ_HPD on a failed link does not retrain. */
       p->HpdLevel = true;
       if (p->State == AxdPortDpConfigured) {
+        if (!p->PhyReady)
+          return AxdOk; /* remembered; acted on at AxdEvPhyResult */
         if (ctl->PipeOwner == AXD_NO_PORT)
           Allocate(ctl, port, actions);
         else
@@ -192,10 +196,29 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
       return Reject(ctl);
     ReleasePipe(ctl, port, actions);
     p->HpdLevel = false;
+    p->PhyReady = false;
     p->PinAssignment = 0;
     p->PhyMode = p->Usb3Partner ? AxdPhyUsb3 : AxdPhyUsb2;
     p->State = AxdPortUsb;
     SetPhy(actions, port, p->PhyMode, p->Flipped, p->Usb3Partner);
+    return AxdOk;
+
+  case AxdEvPhyResult:
+    if (!IsDpState(p->State))
+      return AxdOk; /* USB-mode confirmations are not this policy's concern */
+    if (!event->A) {
+      p->PhyReady = false;
+      return Reject(ctl);
+    }
+    if (p->PhyReady)
+      return AxdOk;
+    p->PhyReady = true;
+    if (p->State == AxdPortDpConfigured && p->HpdLevel) {
+      if (ctl->PipeOwner == AXD_NO_PORT)
+        Allocate(ctl, port, actions);
+      else
+        p->State = AxdPortDpPipeBusy;
+    }
     return AxdOk;
 
   case AxdEvLinkResult:

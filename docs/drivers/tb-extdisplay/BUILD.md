@@ -28,17 +28,16 @@ The common modules include only `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`
 nameless unions, and narrow only with explicit casts, so they are meant to
 compile unchanged in all three places:
 
-* **m1n1** (broker owner): add `axd_dptx.c` (and `axd_hpm.c` if m1n1 keeps
-  issuing HPM commands) to the object list of `m1n1_windows/Makefile` with
+* **m1n1** (owner of the port controller, PHY and display path after the D3
+  revision): add `axd_hpm.c`, `axd_altmode.c` and `axd_dptx.c` to the object list of `m1n1_windows/Makefile` with
   `-I../drivers/apple-extdisplay/common/include`, or vendor a copy into
   `m1n1_windows/src/` with a provenance header. Build with the existing
   m1n1 recipe (`build-vgic-and-m1n1.sh`).
-* **AppleAgx KMD** (architect decision): add `axd_altmode.c` and
-  `axd_dptx.c` (for `AxdDptxEncodeTarget`) as `ClCompile` items with
-  `..\..\apple-extdisplay\common\include` in `AdditionalIncludeDirectories`,
-  the same way `drivers/apple-input/windows/AppleInput.vcxproj` pulls in
-  `..\protocol\src\*.c`.
-* **Port-controller driver** (USB session): add `axd_hpm.c` the same way.
+* **AppleAgx KMD**: no common code needed; it consumes broker events.
+* **AppleTypeCPort** (USB session): may link `axd_hpm.c` to decode the raw
+  STATUS/DATA_STATUS words it receives in the USB mailbox (same layout),
+  as `ClCompile` items like `drivers/apple-input/windows/AppleInput.vcxproj`
+  pulls in `..\protocol\src\*.c`.
 
 On the builder the package builds keep `/W4 /WX`
 (`TreatWarningAsError=true`); run the package build of the consuming driver,

@@ -56,6 +56,10 @@ typedef enum AXD_EVENT_KIND {
   AxdEvHpd,         /* A = level, B = IRQ_HPD pulse */
   AxdEvDpExit,
   AxdEvLinkResult,  /* A = 1 trained, 0 failed (from the DCPEXT owner) */
+  AxdEvPhyResult,   /* A = 1 PHY is in the requested DP mode, 0 failed.
+                       PHY changes are asynchronous (requested by the guest
+                       port driver after it stopped xHCI); no crossbar or
+                       DPTX action happens before this confirms DP mode. */
 } AXD_EVENT_KIND;
 
 typedef struct AXD_EVENT {
@@ -101,6 +105,7 @@ typedef struct AXD_PORT {
   AXD_PHY_MODE PhyMode;
   bool HpdLevel;
   bool TargetConnected;
+  bool PhyReady; /* DP mode confirmed by AxdEvPhyResult */
 } AXD_PORT;
 
 typedef enum AXD_RESULT {

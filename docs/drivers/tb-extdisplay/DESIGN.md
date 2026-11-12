@@ -25,7 +25,7 @@ in [BUILD.md](BUILD.md).
   snapshot. Thunderbolt-only displays and docks will not work; USB-C monitors
   and docks that use DP alternate mode will.
 * The display path must be built in four layers owned by three parties
-  (m1n1 broker, GPU KMD, port-controller driver) plus ACPI. The offline work in
+  (m1n1 broker, GPU KMD, the USB session's port driver) plus ACPI. The offline work in
   this branch delivers the parts that belong to none of them exclusively:
   the J313 hardware contract, the port-controller command sequencer, the DP
   alt-mode/arbitration policy, the DCP DPTX AP-call responder, and read-only
@@ -81,6 +81,15 @@ marked **[doc, re-verify]** until checked against the full WDK on the builder.
 
 ## 1. WINDOWS CONTRACT
 
+> **Revision 2026-11-12 (architect D3, superseding):** the port controller's
+> I2C transport, its interrupt pin 106, the ATC PHY and the AP GPIO block are
+> owned by m1n1. The Windows port driver is the USB session's UrsCx client
+> `AppleTypeCPort` (`ACPI\\APPL0007`), which receives port events and
+> alternate-mode notifications through m1n1's versioned mailbox and requests
+> PHY modes there. Sections 1.2, 1.4, 3.1, 3.6 and 3.8 below describe this
+> model; earlier variants are kept only in the Decisions history.
+
+
 ### 1.1 Second, hot-pluggable display target (WDDM, owner: GPU KMD)
 
 From `dispmprt.h` / `d3dkmddi.h` (WDK 26100):
@@ -114,7 +123,7 @@ From `dispmprt.h` / `d3dkmddi.h` (WDK 26100):
   KMD currently uses the classic child-status model for the panel, so the
   external target should use the same.
 
-### 1.2 USB Type-C (owner: port-controller driver, USB session)
+### 1.2 USB Type-C (owners: m1n1 for the port controller and PHY, the USB session's UrsCx port driver for roles and xHCI)
 
 * Windows has three connector models [doc, re-verify]: UCSI
   (`UcmUcsiCx`, needs a UCSI-compliant PPM), `UcmTcpciCx` (TCPCI port
@@ -123,20 +132,26 @@ From `dispmprt.h` / `d3dkmddi.h` (WDK 26100):
   contract (`UcmConnectorTypeCAttach`, `UcmConnectorDataDirectionChanged`,
   `UcmConnectorPdConnectionStateChanged`, ...). The J313 HPM (CD3217,
   firmware personality `HPM,29`) runs its own PD policy and is neither UCSI
-  nor TCPCI, so the model is a **UcmCx client**.
-* On PC platforms the DP HPD reaches the GPU through hardware; UCM does not
-  forward alternate-mode HPD to a display driver [doc, re-verify; U8]. On J313
-  the HPD state is only visible in HPM registers, so a **private
-  driver-to-driver interface** from the port driver to the KMD is required
-  (device interface GUID + `IRP_MN_QUERY_INTERFACE`, carrying the normalized
-  events of `axd_altmode.h`).
-* Bus access: `i2c0` (MMIO 0x235010000, AIC 627) has exactly one ADT child,
-  `hpmBusManager`, so one driver can own the whole controller (precedent:
-  AppleInput owns its SPI and GPIO MMIO directly). Both HPMs share one
-  level interrupt on `/arm-io/gpio` pin 106 (Asahi: `IRQ_TYPE_LEVEL_LOW`).
-  The GPIO controller (0x23c100000) is shared with other drivers (AppleInput
-  maps the same base for pin 195, `config/j313-apple-input.json`) - ownership of shared GPIO MMIO is an open decision
-  (D3).
+  nor TCPCI. (First reading was a UcmCx client; superseded by the next
+  bullet.)
+* UcmCx 1.0 has no alternate-mode API (USB session, WDK 26100 `km/ucm`).
+  The port driver is therefore a **UrsCx client** (`AppleTypeCPort`,
+  `ACPI\APPL0007`, USB session): UrsCx is Microsoft's documented way for a
+  role-switch driver to enumerate the xHCI as its child
+  (`URS\APPL0007&HOST`, inbox `usbxhci`), which is what the DWC3 constraint
+  (3.8) needs. UCM stays optional.
+* On PC platforms the DP HPD reaches the GPU through hardware; on J313 the
+  HPD is visible only in the port controller's DATA_STATUS. Because m1n1 owns
+  that controller and the whole display path (D2), the KMD does not need any
+  guest-to-guest interface: DP entry/exit, link result and hot-plug reach it
+  as **broker events from m1n1**, which it turns into child-status
+  notifications.
+* Bus access: `i2c0` (0x235010000) and its only child `hpmBusManager`, the
+  shared level-low HPM interrupt (AP GPIO pin 106) and the AP GPIO block
+  (0x23c100000) are owned by m1n1. The guest sees the port controller only as
+  raw STATUS / DATA_STATUS / POWER_STATUS words in the USB mailbox (USB
+  session DESIGN 5.4) and AppleInput sees a filtered view of the GPIO block
+  (pin 195 configuration and interrupt bits only).
 
 ### 1.3 USB4 / Thunderbolt on Windows 11 [doc, re-verify]
 
@@ -152,9 +167,9 @@ GPU driver that reports DP-IN adapter / router topology for tunnelled DP
 | Concern | Owner |
 |---|---|
 | VidPN sources/targets, child status, EDID, modes, per-target power | GPU KMD |
-| Type-C attach/roles/PD reporting to UCM, HPM interrupt, I2C transport, alt-mode event decoding | Port-controller driver (USB session) |
-| Alt-mode policy, single-pipe arbitration | `axd_altmode` (linked into the KMD, recommended) |
-| ACPI description of `i2c0`, HPMs, GPIO interrupt, connectors (`_UPC`/`_PLD`) | Mu |
+| Role switch, xHCI child lifetime, PHY-mode requests to m1n1, USB attach reporting | `AppleTypeCPort` UrsCx client (USB session) |
+| HPM I2C transport + pin 106, HPM decoding (`axd_hpm`), alt-mode policy and single-pipe arbitration (`axd_altmode`), ATC PHY, crossbar, DCPEXT | m1n1 |
+| ACPI: `APPL0007` port device (USB session), no `i2c0`/HPM/GPIO-interrupt devices; connectors `_UPC`/`_PLD` | Mu |
 
 ## 2. HARDWARE / ASAHI CONTRACT
 
@@ -322,37 +337,38 @@ and contradicts the existing ownership split; it is not recommended.
 
 | Function | m1n1 (broker) | Mu / ACPI | GPU KMD | Port-controller driver | `axd_*` common code |
 |---|---|---|---|---|---|
-| Initialization | ATC PHY power + USB mode (exists); `dispext0`/`dcpext` power + RTKit start on first request; crossbar tunables | describe `i2c0`, HPMs, GPIO 106, connectors | second source/child at StartDevice | HPM `SSPS`, unmask its interrupts | - |
-| Runtime | ATC DP mode + orientation, `dpxbar` route, DPTX endpoint, AP calls -> PHY, modes/EDID, swaps | - | VidPN, modes, presents, child status | UcmCx reporting, alt-mode event decoding | alt-mode policy (in KMD), AP-call responder (in m1n1) |
-| Interrupts | DCPEXT mailbox (AIC 466-469), `dispext0` lines, raises broker IRQ to KMD | GpioInt for HPM | broker IRQ (existing line) | GPIO 106 level IRQ | - |
-| DMA | `dart-dcpext`, `dart-dispext0` mappings of guest surfaces | - | surface allocation (as for panel) | none | - |
-| Power | `dispext0` PS, ATC PS; DCP display power | `_PSx` none initially | target power via broker | HPM power state | - |
-| Recovery | tear down link, release crossbar, PHY back to USB on broker reset; never leave lanes in DP after guest loss | - | TDR path drops external target | re-read HPM state after reset | teardown order (HPD low -> release -> crossbar -> target -> USB stop -> PHY -> USB start) |
+| Initialization | ATC PHY power + USB mode (exists); HPM `SSPS` and interrupt masks (exists); `dispext0`/`dcpext` power + RTKit start on first request; crossbar tunables | `APPL0007` (USB session); connectors | second source/child at StartDevice | `AppleTypeCPort`: writes DRIVER_PRESENT, enumerates xHCI child | - |
+| Runtime | HPM decode, alt-mode policy, ATC PHY modes on guest request, `dpxbar` route, DPTX endpoint, AP calls -> PHY, modes/EDID, swaps | - | VidPN, modes, presents, child status from broker events | stops/starts xHCI around PHY changes, PHY_REQUEST | `axd_hpm` + `axd_altmode` + `axd_dptx` linked into m1n1 |
+| Interrupts | HPM pin 106 (real interrupt if EL2 can take it, polling only as a labelled first stage), DCPEXT mailbox (AIC 466-469), `dispext0` lines; raises broker IRQ to KMD and mailbox IRQ to the port driver | - | broker IRQ (existing line) | USB mailbox IRQ | - |
+| DMA | `dart-dcpext`, `dart-dispext0` mappings of guest surfaces | - | surface allocation (as for panel) | xHCI DMA policy (USB session) | - |
+| Power | `dispext0` PS, ATC PS, HPM power state; DCP display power | - | target power via broker | role/power reporting | - |
+| Recovery | on guest reset/TDR: tear down link, release crossbar, PHY back to a safe mode only after the xHCI mapping is gone; never leave lanes in DP after guest loss | - | TDR path drops external target | re-reads mailbox state after restart | teardown order (HPD low -> release -> crossbar -> target -> USB stop -> PHY -> USB start) |
 
 #### Event flow (cold plug and hot plug are the same path)
 
-1. HPM interrupt -> port driver reads/decodes -> `AxdEvAttach`,
-   `AxdEvDpConfigure('C'|'D'|'E')`, `AxdEvHpd(level, irq)`, `AxdEvDpExit`,
-   `AxdEvDetach` -> private interface -> KMD.
-2. Per D6, the port driver and the KMD run the same `axd_altmode` policy on
-   the same event stream. The port driver performs the USB/PHY actions
-   (`UsbStop` -> m1n1 PHY-mode request -> `UsbStart`, i.e. it stops and
-   restarts the xHCI function it enumerates) and delivers `DpConfigure`/`Hpd`
-   to the KMD only after `UsbStart` for that mode completed. The KMD performs
-   the display actions: `XbarRoute`, `DptxConnect(0x8000 | atc << 4)`,
-   `DptxHpd`, `DptxIrqHpd`, `DptxRelease`, `XbarRelease` -> broker requests;
-   `Target` -> `DxgkCbIndicateChildStatus`. Interface details: the shared
-   coordination note `tb-extdisplay-usb-coordination.md` (v1 proposal).
-3. m1n1 executes broker requests, services DCPEXT AP calls with `axd_dptx`
-   and the ATC DP PHY backend, and reports the link result
-   (`AxdEvLinkResult`) plus modes/EDID through the broker.
+1. HPM pin 106 -> m1n1 reads INT_EVENT1/STATUS/DATA_STATUS (+ DP_SID_STATUS),
+   `AxdHpmStatusToEvents` -> `AxdControllerHandle` (inside m1n1).
+2. `UsbStop`/`PhyMode`/`UsbStart` -> an alternate-mode notification in the
+   USB mailbox (raw status words + required PHY mode). `AppleTypeCPort`
+   removes the xHCI child, sends PHY_REQUEST (mode, host, flipped); m1n1
+   refuses it while xHCI is still mapped, otherwise switches the PHY and
+   answers PHY_RESULT, which m1n1 feeds back to the policy as
+   `AxdEvPhyResult`; the port driver restarts xHCI when the mode keeps USB.
+3. Only after `AxdEvPhyResult(ok)` and HPD high does the policy emit the
+   display actions (`XbarRoute`, `DptxConnect(0x8000 | atc << 4)`,
+   `DptxHpd`, ...); m1n1 executes them, services DCPEXT AP calls with
+   `axd_dptx` and the ATC DP backend, and feeds `AxdEvLinkResult` back.
+4. `Target(connected)` becomes a broker event; the KMD fetches EDID/modes
+   through the broker and calls `DxgkCbIndicateChildStatus`. Unplug runs the
+   teardown order in reverse, again with the port driver doing USB stop/start
+   around the PHY change.
 
 ### 3.2 Differences between Asahi, m1n1, Mu and Windows expectations
 
 | Topic | Asahi | m1n1 today | Mu today | Windows needs |
 |---|---|---|---|---|
-| Who decodes HPM | `tipd` kernel driver | init-only | nothing | UcmCx client in guest |
-| HPD to display | `drm_connector_oob_hotplug_event` | n/a | n/a | private interface port driver -> KMD -> `DxgkCbIndicateChildStatus` |
+| Who decodes HPM | `tipd` kernel driver | init-only | nothing | m1n1 (D3 revision); guest sees raw words in the USB mailbox |
+| HPD to display | `drm_connector_oob_hotplug_event` | n/a | n/a | m1n1 policy -> broker event -> KMD -> `DxgkCbIndicateChildStatus` |
 | PHY mode switch | `atcphy` mode-switch | USB mode only | none | broker op (m1n1 owns PHY registers) |
 | DCP ownership | kernel `appledrm` | owns internal `dcp` | none | m1n1 owns `dcpext` too |
 | Crossbar | mux framework | none | none | broker op |
@@ -396,9 +412,9 @@ None of these is implemented here; `drivers/apple-agx` is not modified.
 4. **Presents.** Source 1 presents through the same broker swap ABI with a
    target selector. Contract: a present to a disconnected target completes
    without touching hardware.
-5. **Alt-mode policy.** Link `drivers/apple-extdisplay/common` (`axd_altmode`)
-   and consume the port driver's private interface; forward actions to the
-   broker. Contract: actions are executed in the emitted order.
+5. **Hot-plug events.** The alt-mode policy runs in m1n1 (D3 revision); the
+   KMD consumes the broker's external-target events (connected /
+   disconnected / link failed) and does not link `axd_altmode`.
 6. **TDR / stop.** Tear down the external path in the order of
    `ReleasePipe` before resetting the engine.
 
@@ -422,14 +438,19 @@ None of these is implemented here; `drivers/apple-agx` is not modified.
 4. `tps6598x_command`: bound the poll and fix/verify the "!CMD" comparison
    (2.4).
 
-### 3.6 Mu / ACPI proposal (not applied; the `mu` gitlink is not staged)
+5. **Port-controller side (D3 revision):** reuse the USB session's m1n1
+   Type-C state machine and mailbox (`src/hv_usb_typec.{c,h}` on m1n1 branch
+   `usb/typec-dma-policy`, USB DESIGN 5.4: raw STATUS/DATA_STATUS/POWER_STATUS
+   words, PHY_REQUEST/PHY_RESULT). The display extension adds the DP
+   decisions of `axd_altmode` to that state machine (extend, do not fork):
+   one HPM reader in m1n1, one PHY owner, `AxdEvPhyResult` fed from
+   PHY_RESULT.
 
-Describe `i2c0` (MMIO 0x235010000 size 0x4000, interrupt 627) with the two
-HPMs as children (`I2cSerialBusV2(0x38)` / `(0x3f)`, shared `GpioInt(Level,
-ActiveLow, Shared)` on pin 106 of the AP GPIO controller), and `_UPC`/`_PLD`
-for both connectors (type C, USB 3 + alternate modes). In the assisted profile
-port 0's HPM is omitted. Exact ASL waits for D3 (GPIO ownership) and for the
-port driver's resource needs.
+### 3.6 Mu / ACPI
+
+No `i2c0`, HPM or `GpioInt` descriptors are emitted: m1n1 owns those (D3
+revision). The port device `APPL0007` belongs to the USB session. AppleInput
+keeps its resources but sees only the filtered GPIO view.
 
 ### 3.7 Thunderbolt / USB4: feasibility statement
 
@@ -465,10 +486,10 @@ crossbar protocol) requires: stop xHCI and DWC3, switch the PHY, restart.
 An ACPI-described `XHC1` cannot be stopped and restarted on demand by another
 driver. Options for the USB session and the architect:
 
-1. **Bus-driver model (recommended):** the port-controller driver enumerates
-   the xHCI controller as its own child PDO (same MMIO/interrupt resources,
-   removed from the DSDT) and surprise-removes / re-enumerates it around each
-   PHY change. This matches the Linux role-switch model.
+1. **Bus-driver model - chosen (D6):** realized by the USB session as the
+   UrsCx client `AppleTypeCPort`, whose xHCI child (`URS\APPL0007&HOST`) is
+   removed before and re-created after each PHY change; m1n1 enforces the
+   order by refusing a PHY request while xHCI is mapped.
 2. Keep `XHC1` in ACPI and accept that DP alt mode is only entered at boot
    (cold plug; m1n1 sets the PHY before Windows starts) - smaller, but no
    hot plug.
@@ -526,7 +547,20 @@ Made by the architect session ("Архитектор"), not by the user, except 
   BSD-2-Clause option is a licence decision for the user; see
   [LICENCE_NOTE_atcphy.md](LICENCE_NOTE_atcphy.md). Until answered: facts
   only, no code import.
-* **D3 - decided (architect, 2026-11-12):** the AP GPIO block
+* **D3 - revised decision (architect, 2026-11-12, supersedes the GpioClx
+  decision below):** m1n1 owns the AP GPIO block; the guest gets a filtered
+  view limited to the keyboard's pin 195 (configuration and interrupt bits);
+  pin 106 belongs to m1n1 (real interrupt if EL2 allows it, polling only as a
+  labelled first stage). Reasons: the USB session showed that the port
+  controller's I2C transport and the ATC PHY stay in m1n1 (consistent with
+  D2: one owner of the PHY), so the only consumer of pin 106 is m1n1, and raw
+  guest access to all 212 SoC pins is itself a security defect. The Windows
+  port driver is the USB session's UrsCx client; it receives port events and
+  alternate-mode notifications through m1n1's versioned mailbox and requests
+  PHY modes there. This design consumes the same port-controller state inside
+  m1n1 for DisplayPort entry and exit.
+* **D3 first decision - SUPERSEDED 2026-11-12** by the revision above
+  (kept for the record): the AP GPIO block
   (0x23c100000) gets one owner, a Windows **GpioClx controller driver**,
   described in ACPI as a GPIO controller. Consumers declare standard
   resources: AppleInput's pin 195 as `GpioIo`, the port controllers' shared
@@ -572,22 +606,15 @@ be served by the AppleInput driver - either AppleInput becomes a GpioClx
 controller for the AP block and the port driver gets a standard `GpioInt`
 resource, or AppleInput exposes a private pin-106 interrupt/ack interface.
 The AP block's interrupts arrive on its group lines (AIC 190-196), which no
-guest driver claims today.
+guest driver claims today. (This consequence was overtaken by the D3
+revision: m1n1 owns the block and pin 106; AppleInput gets a filtered view.)
 
 ## Open decisions
 
 * **D1** ~~Download permission~~ granted 2026-11-12 and done (see Sources).
-* **D6** xHCI lifecycle around PHY mode changes (3.8): bus-driver model,
-  boot-time-only DP, or other - USB session + architect.
-* **D7** Licence: see Decisions above and LICENCE_NOTE_atcphy.md.
-* **D2** Architect: accept the hypervisor-owned display path (3.1) and the
-  broker extension (3.5), or choose a guest-owned `dcpext`.
-* **D3** Owner of shared AP GPIO controller MMIO (AppleInput vs HPM IRQ pin
-  106) - a GPIO controller driver or per-pin delegation.
-* **D4** USB session: accept the private interface and normalized event set
-  (`axd_altmode.h`) for the port driver.
-* **D5** WDDM model for the external target: classic child status (recommended)
-  or connection-change/`SetTimingsFromVidPn`.
+* **D7** Licence of `atc.c` code: with the user (LICENCE_NOTE_atcphy.md).
+* D2, D3, D5, D6 decided (Decisions above); D4 is moot after the D3
+  revision (no guest-to-guest interface).
 
 ## Offline implementation in this branch
 

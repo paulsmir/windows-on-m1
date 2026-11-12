@@ -233,6 +233,12 @@ static void TestHpmEventsDriveController(void) {
   n = AxdHpmStatusToEvents(&none, &dpHpd, 1, ev, 8);
   for (i = 0; i < n; i++)
     CHECK(AxdControllerHandle(&c, &ev[i], &a) == AxdOk);
+  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == AXD_NO_PORT);
+  ev[0].Kind = AxdEvPhyResult;
+  ev[0].Port = 1;
+  ev[0].A = 1;
+  ev[0].B = 0;
+  CHECK(AxdControllerHandle(&c, &ev[0], &a) == AxdOk);
   CHECK(c.Ports[1].State == AxdPortDpLinkPending && c.PipeOwner == 1);
   n = AxdHpmStatusToEvents(&dpHpd, &none, 1, ev, 8);
   CHECK(n == 1 && AxdControllerHandle(&c, &ev[0], &a) == AxdOk);
@@ -439,6 +445,12 @@ static void TestAltModeSinglePort(void) {
   CHECK(Ev(&c, AxdEvDpConfigure, 1, 'D', 0) == AxdOk && acts.Count == 0);
   CHECK(Ev(&c, AxdEvDpConfigure, 1, 'C', 0) == AxdRejected);
   CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdRejected);
+  /* HPD before the PHY confirms DP mode is remembered, not acted on. */
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvPhyResult, 1, 0, 0) == AxdRejected && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvPhyResult, 1, 1, 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvPhyResult, 1, 1, 0) == AxdOk && acts.Count == 0);
 
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk);
   CHECK(acts.Count == 3 && Is(0, AxdActXbarRoute, 1, 1, 0) &&
@@ -473,6 +485,11 @@ static void TestAltModeSinglePort(void) {
   Ev(&c, AxdEvAttach, 1, 0, 1);
   CHECK(Ev(&c, AxdEvDpConfigure, 1, 'C', 0) == AxdOk);
   CHECK(Is(1, AxdActPhyMode, 1, AxdPhyDp4, 0) && Is(2, AxdActUsbStart, 1, 0, 0));
+  /* HPD first, PHY confirmation second: allocation happens at the PHY result. */
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 0);
+  CHECK(Ev(&c, AxdEvPhyResult, 1, 1, 0) == AxdOk);
+  CHECK(acts.Count == 3 && Is(0, AxdActXbarRoute, 1, 1, 0));
+  Ev(&c, AxdEvHpd, 1, 0, 0);
 
   /* DP exit while active: teardown, then back to USB3. */
   Ev(&c, AxdEvHpd, 1, 1, 0);
@@ -486,6 +503,7 @@ static void TestAltModeSinglePort(void) {
 
   /* Link training failure releases the pipe and does not retrain on IRQ_HPD. */
   Ev(&c, AxdEvDpConfigure, 1, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 1, 1, 0);
   Ev(&c, AxdEvHpd, 1, 1, 0);
   CHECK(Ev(&c, AxdEvLinkResult, 1, 0, 0) == AxdOk);
   CHECK(acts.Count == 3 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
@@ -504,6 +522,7 @@ static void TestAltModeArbitration(void) {
   AxdControllerInit(&c, 0x3);
   Ev(&c, AxdEvAttach, 0, 0, 1);
   Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 0, 1, 0);
   Ev(&c, AxdEvHpd, 0, 1, 0);
   CHECK(Is(1, AxdActDptxConnect, 0, 0x8000u, 0));
   Ev(&c, AxdEvLinkResult, 0, 1, 0);
@@ -511,6 +530,7 @@ static void TestAltModeArbitration(void) {
 
   Ev(&c, AxdEvAttach, 1, 0, 1);
   Ev(&c, AxdEvDpConfigure, 1, 'D', 0);
+  Ev(&c, AxdEvPhyResult, 1, 1, 0);
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk);
   CHECK(acts.Count == 0 && c.Ports[1].State == AxdPortDpPipeBusy);
   CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdRejected);
@@ -533,9 +553,11 @@ static void TestAltModeArbitration(void) {
   AxdControllerInit(&c, 0x3);
   Ev(&c, AxdEvAttach, 0, 0, 0);
   Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 0, 1, 0);
   Ev(&c, AxdEvHpd, 0, 1, 0);
   Ev(&c, AxdEvAttach, 1, 0, 0);
   Ev(&c, AxdEvDpConfigure, 1, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 1, 1, 0);
   Ev(&c, AxdEvHpd, 1, 1, 0);
   CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
   CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == 0);
