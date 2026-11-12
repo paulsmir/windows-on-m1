@@ -445,6 +445,16 @@ None of these is implemented here; `drivers/apple-agx` is not modified.
    decisions of `axd_altmode` to that state machine (extend, do not fork):
    one HPM reader in m1n1, one PHY owner, `AxdEvPhyResult` fed from
    PHY_RESULT.
+   Mailbox contract confirmed by the USB session (its DESIGN 5.4, commit
+   5ae14894): EL2 writes PHY_PLAN 0x40 (bits 2:0 mode 1 USB2 / 2 USB3 / 3 DP
+   / 4 USB3_DP, bit 8 HOST, bit 9 FLIPPED, bit 10 SUPERSPEED, bits 15:12
+   reason 0 attach / 1 DP enter-reconfigure / 2 DP exit / 3 detach, bit 31
+   VALID) and PLAN_SEQ 0x44; the guest echoes the plan in PHY_REQUEST 0x2c
+   and REQUEST_SEQ 0x48; PHY_RESULT 0x30 (0 pending, 1 done, 2-8 refusals
+   and failure, 8 = plan mismatch) becomes `AxdEvPhyResult`. Pin C/E: HOST=1,
+   SUPERSPEED=0; pin D: HOST=1, SUPERSPEED=1; DP-only partner: HOST=0.
+   Encoders: `AxdPhyPlanEncode`, `AxdPhyResultToEvent` (axd_altmode). Open:
+   the plan word for PHY off on detach (no mode code defined).
 
 ### 3.6 Mu / ACPI
 

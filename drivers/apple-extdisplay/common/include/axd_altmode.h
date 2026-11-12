@@ -126,6 +126,40 @@ void AxdControllerInit(AXD_CONTROLLER *ctl, uint8_t enabledMask);
 AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
                                AXD_ACTIONS *actions);
 
+/* m1n1 USB mailbox contract (USB session DESIGN 5.4, m1n1 branch
+ * usb/typec-dma-policy): EL2 posts PHY_PLAN (0x40) + PLAN_SEQ (0x44); the
+ * guest port driver answers with PHY_REQUEST (0x2c) echoing the plan and
+ * REQUEST_SEQ (0x48); PHY_RESULT (0x30) is fed back as AxdEvPhyResult. */
+#define AXD_MBX_PHY_REQUEST 0x2cu
+#define AXD_MBX_PHY_RESULT 0x30u
+#define AXD_MBX_PHY_PLAN 0x40u
+#define AXD_MBX_PLAN_SEQ 0x44u
+#define AXD_MBX_REQUEST_SEQ 0x48u
+#define AXD_PLAN_HOST (1u << 8)
+#define AXD_PLAN_FLIPPED (1u << 9)
+#define AXD_PLAN_SUPERSPEED (1u << 10)
+#define AXD_PLAN_REASON_SHIFT 12u
+#define AXD_PLAN_VALID (1u << 31)
+
+typedef enum AXD_PLAN_REASON {
+  AxdPlanAttach = 0,
+  AxdPlanDpEnter = 1, /* DP enter or reconfigure */
+  AxdPlanDpExit = 2,
+  AxdPlanDetach = 3,
+} AXD_PLAN_REASON;
+
+/* Encode a PHY_PLAN word.  Mode codes: 1 USB2, 2 USB3, 3 DP, 4 USB3_DP.
+ * AxdPhyOff has no code in the contract yet (open question to the USB
+ * session) and is refused, as are SUPERSPEED without HOST and SUPERSPEED in
+ * a four-lane DP mode. */
+bool AxdPhyPlanEncode(AXD_PHY_MODE mode, bool host, bool flipped,
+                      bool superspeed, AXD_PLAN_REASON reason,
+                      uint32_t *word);
+
+/* PHY_RESULT code -> AxdEvPhyResult: 1 done -> ok; 2..8 refused/failed ->
+ * not ok; 0 pending (or unknown codes) -> no event (returns false). */
+bool AxdPhyResultToEvent(uint32_t code, uint8_t port, AXD_EVENT *event);
+
 /* Pin assignment -> PHY mode and DP lane count; false for refused letters. */
 bool AxdPinAssignment(uint8_t letter, AXD_PHY_MODE *mode, uint32_t *lanes);
 uint32_t AxdPhyModeDpLanes(AXD_PHY_MODE mode);

@@ -563,7 +563,36 @@ static void TestAltModeArbitration(void) {
   CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == 0);
 }
 
+static void TestPhyPlanContract(void) {
+  uint32_t w;
+  AXD_EVENT e;
+
+  /* Pin C/E: DP, USB host stays USB2-only. */
+  CHECK(AxdPhyPlanEncode(AxdPhyDp4, true, true, false, AxdPlanDpEnter, &w));
+  CHECK(w == (3u | (1u << 8) | (1u << 9) | (1u << 12) | (1u << 31)));
+  /* Pin D: USB3_DP with SuperSpeed. */
+  CHECK(AxdPhyPlanEncode(AxdPhyUsb3Dp2, true, false, true, AxdPlanDpEnter, &w));
+  CHECK(w == (4u | (1u << 8) | (1u << 10) | (1u << 12) | (1u << 31)));
+  /* DP-only partner without USB. */
+  CHECK(AxdPhyPlanEncode(AxdPhyDp4, false, false, false, AxdPlanDpEnter, &w));
+  CHECK((w & (1u << 8)) == 0 && (w & 7u) == 3u);
+  CHECK(AxdPhyPlanEncode(AxdPhyUsb3, true, false, true, AxdPlanDpExit, &w));
+  CHECK(((w >> 12) & 0xfu) == 2u && (w & 7u) == 2u);
+  CHECK(!AxdPhyPlanEncode(AxdPhyOff, false, false, false, AxdPlanDetach, &w));
+  CHECK(!AxdPhyPlanEncode(AxdPhyDp4, true, false, true, AxdPlanDpEnter, &w));
+  CHECK(!AxdPhyPlanEncode(AxdPhyUsb3, false, false, true, AxdPlanAttach, &w));
+  CHECK(!AxdPhyPlanEncode(AxdPhyUsb2, true, false, false, (AXD_PLAN_REASON)4, &w));
+
+  CHECK(!AxdPhyResultToEvent(0, 1, &e)); /* pending */
+  CHECK(!AxdPhyResultToEvent(9, 1, &e));
+  CHECK(AxdPhyResultToEvent(1, 1, &e) && e.Kind == AxdEvPhyResult && e.A == 1 &&
+        e.Port == 1);
+  CHECK(AxdPhyResultToEvent(8, 1, &e) && e.A == 0 && e.B == 8); /* plan mismatch */
+  CHECK(AxdPhyResultToEvent(2, 0, &e) && e.A == 0);              /* xHCI mapped */
+}
+
 int main(void) {
+  TestPhyPlanContract();
   TestHpmSspsSequence();
   TestHpmFailures();
   TestHpmIrqBitmap();

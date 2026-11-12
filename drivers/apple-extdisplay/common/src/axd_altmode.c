@@ -238,3 +238,45 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
     return AxdBadEvent;
   }
 }
+
+bool AxdPhyPlanEncode(AXD_PHY_MODE mode, bool host, bool flipped,
+                      bool superspeed, AXD_PLAN_REASON reason,
+                      uint32_t *word) {
+  uint32_t code;
+
+  if (word == NULL || (uint32_t)reason > (uint32_t)AxdPlanDetach)
+    return false;
+  switch (mode) {
+  case AxdPhyUsb2:
+    code = 1;
+    break;
+  case AxdPhyUsb3:
+    code = 2;
+    break;
+  case AxdPhyDp4:
+    code = 3;
+    break;
+  case AxdPhyUsb3Dp2:
+    code = 4;
+    break;
+  default:
+    return false;
+  }
+  if (superspeed && (!host || code == 1 || code == 3))
+    return false;
+  *word = code | (host ? AXD_PLAN_HOST : 0u) |
+          (flipped ? AXD_PLAN_FLIPPED : 0u) |
+          (superspeed ? AXD_PLAN_SUPERSPEED : 0u) |
+          ((uint32_t)reason << AXD_PLAN_REASON_SHIFT) | AXD_PLAN_VALID;
+  return true;
+}
+
+bool AxdPhyResultToEvent(uint32_t code, uint8_t port, AXD_EVENT *event) {
+  if (event == NULL || code == 0 || code > 8)
+    return false;
+  event->Kind = AxdEvPhyResult;
+  event->Port = port;
+  event->A = code == 1 ? 1u : 0u;
+  event->B = code;
+  return true;
+}
