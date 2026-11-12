@@ -75,6 +75,7 @@ Evidence class: **P** = proven from source and/or live trace; **H** = hypothesis
 | USB-D7 | DSDT and m1n1 hard-code port 2 (`0x502280000`, AIC 857, `dart-usb1`) while the proxy port is a launch choice (`iodev`).  If m1n1 ever runs its proxy on port 2, Windows is handed m1n1's controller. | P: `DSDT.asl:169`, `hv_vgic.c:47-51,116`; H: today's launchers always use port 1. | Reliability/security hazard. | m1n1 contract (refuse launch) + Mu (generate from ADT) |
 | USB-D8 | USB 2.0 only: the PIPE mux is left on the dummy PHY; USB3 needs ATC tunables from the ADT and the full mode switch. | P: `usb.c:usb_phy_bringup`; Asahi `atc.c` header ("without these only USB2 operation is possible"). | Performance (USB Ethernet and disks run at 480 Mb/s). | m1n1 **[shared with TB/DP]** |
 | USB-D10 | `tps6598x_command` compares CMD1 with `0x21434d44`, but `i2c_smbus_read32()` assembles bytes little-endian, so the controller's "!CMD" answer reads `0x444d4321` (Linux tipd `INVALID_CMD`); the poll has no bound. | P: m1n1 `src/tps6598x.c:17,64-71`, `src/i2c.c:185`; found by the TB/DP session. | Reliability: an unknown or rejected 4CC (e.g. `SSPS` at boot) hangs m1n1 forever. | m1n1 (**fixed** on branch: `3b446d56`, regression test `tests/tps6598x_cmd_test.c`, RED with the old constant) |
+| USB-D11 | The guest has raw access to all 212 AP GPIO pins (whole block granted to AppleInput), although AppleInput uses only pin 195's config word. | P: Mu `J313AppleInput.asl.inc:14-17`, m1n1 `hv_apple_input.c:112`, AppleInput `gpio.c:15-20,37`. | Security: guest can drive power enables, resets and muxes of other SoC devices, and pin 106 (CD3217 interrupt). | m1n1 (filter `8fb7f46a`, section 4.2) |
 | USB-D9 | No `_UPC/_PLD`; no D-state description (`_S0W`, `_PR0/_PR3`); controller is never powered down. | P: `DSDT.asl:157-177`. | Power; Windows shows ports as internal/unknown. | Mu/ACPI |
 
 ### 1.3 Precise threat statement (what an attacker reaches today)
@@ -192,7 +193,8 @@ Sources: WDK 26100 `km/urs/1.0/UrsDevice.h`, `UrsTypes.h`; Microsoft Learn
 
 | Concern | m1n1 (EL2) | Mu / ACPI | Windows |
 |---|---|---|---|
-| CD3217 (I2C, power state, interrupt masks, events) | **owns** the I2C transport for both ports; reads/clears `INT_EVENT1`, `STATUS/DATA_STATUS/POWER_STATUS` on the guest's `SERVICE` request and once at boot | describes pin 106 as `GpioInt` of `APPL0007` | port driver owns the interrupt (GpioInt via `AppleGpio` GpioClx, decision D3) and the policy |
+| CD3217 (I2C, power state, interrupt masks, events) | **owns**: I2C transport, AP GPIO pin 106 (polling in U1, interrupt AIC 190+group from U1b), reads/clears `INT_EVENT1`, publishes `STATUS/DATA_STATUS/POWER_STATUS` | nothing (no I2C/GPIO description) | port driver consumes mailbox events and owns the policy |
+| AP GPIO block (212 pins) | **owns**; filtered guest view: pin 195 config word only | AppleInput `_CRS` unchanged | AppleInput unchanged (through the filter) |
 | ATC PHY, pipehandler, USB2 PHY, DWC3 globals/reset, PMGR domains of the ATC/DART/DRD | **owns** (sequencing of section 2) | must not touch | must not touch |
 | DART `dart-usb1` | **owns**: translation only, never bypass; strict window; locked | describes nothing (Windows cannot use it) | — |
 | xHCI operational registers (`+0x0000–0xbfff`) | maps them only in `HOST_UP`; RAZ/WI hook otherwise | describes exactly this window | `USBXHCI` owns at runtime |
@@ -275,38 +277,79 @@ U6 (USB3) and for DP, where it is part of every `PHY_ON` request (`plan.flipped`
 
 ### 4.2 AP GPIO block (keyboard pin 195 and CD3217 interrupt pin 106)
 
-Owner on the bench today: **Windows AppleInput**.  Mu `J313AppleInput.asl.inc`
-(Mu `4ffc4744`, lines 14-17) gives `APPL0001` the whole AP GPIO block
-`0x23C100000 + 0x100000`; m1n1 identity-maps it (`src/hv_apple_input.c:112`) and
-level-routes its group-0 parent AIC 330 to vINTID 865 (`hv_apple_input.c:120`);
-`AppleInput.sys` maps it (`drivers/apple-input/windows/src/device.c:204`) and
-read-modify-writes pin 195 (`src/gpio.c:15-20`), acknowledging IRQs at
-`0x800 + 0x40*group + 4*(pin>>5)` (`apple_input_hw.c:20-22`).  Pin 106 is untouched
-by anybody today because m1n1 masks all CD3217 interrupts.
+Facts (live ADT + source):
 
-Register-level the two pins do not collide (pin 106 config at `+0x1a8`, IRQ word 3;
-pin 195 config at `+0x30c`, IRQ word 6, both W1C per bit), but they share one 16 KiB
-stage-2 page, so EL2 cannot grant one without the other, and if pin 106 were left
-in IRQ mode in group 0 a CD3217 assertion would raise the keyboard's vINTID 865.
-**Architect decision D3 (2026-11-12, binding):** the AP GPIO block gets one owner, a
-Windows **GpioClx controller driver** described in ACPI as a GPIO controller; the
-m1n1 identity map (`hv_apple_input.c:112`) stays.  AppleInput consumes pin 195 as
-`GpioIo`; the port driver consumes pin 106 (level-low, shared by hpm0/hpm1) as
-`GpioInt`.  The controller driver belongs to this (USB) plan.  Consequences here:
+* `/arm-io/gpio` (AP GPIO, ADT phandle `j` = `hpmBusManager`'s interrupt parent):
+  `0x23c100000 + 0x100000`, 212 pins, 7 IRQ groups → **AIC 190–196**.  The keyboard's
+  interrupt is **not** here: AppleInput's interrupt pin is nub GPIO pin 13
+  (`/arm-io/nub-gpio`, `0x23d1f0000`, groups → AIC 330–336, routed to vINTID 865 by
+  `hv_apple_input.c:120`).  In the AP GPIO block AppleInput only reads and
+  read-modify-writes the config word of pin 195 (`spi_en`, offset 0x30c) with
+  mode = output and the data bit (`drivers/apple-input/windows/src/gpio.c:15-20, :37`,
+  `apple_input_hw.c:90-97`).  (The earlier "190–196 vs 330–336" question is resolved:
+  they are two different blocks.)
+* Owner on the bench today: Windows AppleInput gets the whole AP GPIO block (Mu
+  `J313AppleInput.asl.inc:14-17`, m1n1 identity map `hv_apple_input.c:112`,
+  `AppleInput device.c:204`).  The guest therefore has raw access to all 212 SoC pins
+  (security defect **USB-D11**, below).  Pin 106 is untouched because m1n1 masks all
+  CD3217 interrupts.
 
-* EL2 no longer polls or configures pin 106 (the earlier polling proposal is
-  withdrawn).  The CD3217 **I2C transport stays in m1n1**: the port driver's passive
-  `GpioInt` ISR writes `SERVICE` to the mailbox; m1n1 reads and clears `INT_EVENT1` of
-  both CD3217s, refreshes the status words and completes the request (vSPI or
-  synchronous trap; the level line deasserts once `INT_CLEAR1` is written, so GpioClx
-  can unmask after the ISR).  Before Windows (Mu, boot) m1n1 reads the CD3217s once at
-  init; no interrupt is needed there.
-* New component `AppleGpio.sys` (GpioClx client): 212 pins, per-pin 32-bit config at
-  `4*pin` (data bit 0, mode bits 3:1, group bits 18:16), IRQ status/ack at
-  `0x800 + 0x40*group + 4*(pin>>5)` (Asahi `pinctrl-apple-gpio.c`; AppleInput uses the
-  same layout).  Group selection is internal to the controller driver (GpioClx hands
-  it pin, mode and polarity only); one group per parent interrupt it owns.  Stage G1
-  (section 7) moves AppleInput to `GpioIo` without functional change.
+**Architect decision 2026-11-12 (reverses the earlier GpioClx decision D3):** m1n1 owns
+the AP GPIO block; the guest gets a filtered view limited to what AppleInput needs;
+everything else is refused and counted; pin 106 belongs to m1n1.  AppleInput is not
+rewritten.  The filtered view could later be presented to Windows as a GpioClx
+controller if a second Windows consumer ever appears; it is not needed now.
+
+Implementation (m1n1 `8fb7f46a`, `src/hv_apgpio_filter.{c,h}`, test
+`tests/hv_apgpio_filter_test.c`): a stage-2 hook over the block passes only aligned
+32-bit accesses to the pin-195 config word; writes may change only mode/data and must
+leave mode = output; all other offsets read as zero, writes are ignored, refusals are
+counted per reason.  `hv_apgpio_hpm_pin_config()` sets pin 106 to input, level-low
+IRQ in an EL2-chosen group, or IRQ off.
+
+Conditions of the decision:
+
+* (a) **Pin 106 as the real interrupt source: possible under EL2, with polling only as
+  the labelled first stage.**  Why it is possible: the AP GPIO parent interrupts AIC
+  190–196 are not routed to the guest today, every physical AIC interrupt is taken by
+  m1n1 at EL2 first (it already demultiplexes and routes AIC 330 and 857), and the pin's
+  group is a field m1n1 writes itself.  Sequence: pin 106 → level-low IRQ in a group no
+  one else uses → AIC `190 + group` handled by EL2: mask the AIC line, defer the I2C work
+  to the hypervisor's poll context (I2C is too slow for the handler), read+clear
+  `INT_EVENT1` of both CD3217s (the level line deasserts), write-1-clear the pin's bit at
+  `0x800 + 0x40*group + 4*(106>>5)`, unmask.  Stage U1 polls (pin 106 IRQ off, 1 Hz I2C
+  read; labelled "polling, first stage"); stage U1b switches to the interrupt.  UNKNOWN:
+  whether the AP GPIO status bit is level-following or latched (Asahi acks then
+  re-reads; the sequence above works for both).
+* (b) Trap cost: the keyboard **interrupt acknowledge does not go through this filter**
+  (it is on the nub GPIO block), so the per-keystroke cost is zero by construction; the
+  filter sees only pin-195 accesses at AppleInput start/reset.  U3 still measures the
+  hook count and the trap latency of those accesses, and U3 keeps a keyboard recovery
+  artefact (today's m1n1 + FD, which map the block unfiltered).
+* (c) AppleInput unchanged: it keeps writing the same register; the filter's accepted
+  set is exactly `AiGpioOutputValue()` (tested against a restatement of it).
+
+USB-D11 (P): the guest has raw access to all 212 AP GPIO pins (power enables, resets,
+peripheral muxes of other devices) — fixed by the filter above.  Note: the nub GPIO
+block (23 pins) holding the keyboard interrupt is equally raw today; same filter
+pattern, owner AppleInput/platform (follow-up, not in this plan).
+
+### 4.3 Architect decisions recorded 2026-11-12
+
+1. UrsCx client as the port driver, inbox `usbxhci` on its child: **accepted** (a
+   documented Microsoft mechanism over a hand-made bus driver).  UcmCx 1.0 has no
+   alternate-mode API (WDK 26100 `km/ucm/1.0/UcmCx.h`, `UcmManager.h`: exports are
+   connector create, TypeCAttach/Detach, current advertisement, data/power direction,
+   PD state, source caps, charging state).
+2. tps6598x fix with regression test (m1n1 `3b446d56`): **accepted**; merges with the
+   m1n1 branch when the bench opens for this work.
+3. AP GPIO: m1n1 owns the block, filtered guest view (section 4.2).
+4. CD3217 I2C transport and the ATC PHY stay in m1n1: **accepted** — m1n1 is the single
+   owner of the ATC PHY (DisplayPort needs it too); the PHY-switch refusal while the
+   xHCI window is mapped is enforced below the guest.  Windows sees a **versioned
+   mailbox** (capability bits, refusal codes, defined state after guest reset) and
+   requests PHY modes; until the port driver registers, m1n1 keeps today's USB-host
+   policy so the bench keeps its input.
 
 ## 5. Target design
 
@@ -328,10 +371,9 @@ m1n1 identity map (`hv_apple_input.c:112`) stays.  AppleInput consumes pin 195 a
    the proxy port.  Input: GPIO 106 level (read-only poll of the AP GPIO register
    `0x23c100000 + 4*106`, bit 0) and, when asserted, I2C reads of `INT_EVENT1`
    (cleared after reading), `STATUS`, `DATA_STATUS`, `POWER_STATUS`.  Interrupt masks
-   are set to Asahi's set (bits 1, 9, 10) instead of all-zero.  Event delivery follows
-   decision D3: the CD3217 interrupt (AP GPIO 106) reaches the Windows port driver as a
-   `GpioInt`, which asks m1n1 (mailbox `SERVICE`) to read the CD3217s; m1n1 never
-   touches the GPIO block.  (Superseded text: "polls the GPIO 106 level".)  Output: the ordered
+   are set to Asahi's set (bits 1, 9, 10) instead of all-zero.  Event source (decision 2026-11-12, section 4.2): AP GPIO pin 106 owned by m1n1 —
+   polling in the first stage (U1), the pin-106 interrupt (AIC 190+group) from U1b.
+   (Superseded: the GpioInt/`SERVICE` variant of the reversed decision D3.)  Output: the ordered
    steps of section 2, executed by a small executor that uses the existing m1n1
    `usb.c`/`usb_dwc3` helpers.  The xHCI window is guest-visible only in `HOST_UP`.
 4. **Guest role interface.**  ACPI (generated from the ADT contract):
@@ -354,9 +396,15 @@ m1n1 identity map (`hv_apple_input.c:112`) stays.  AppleInput consumes pin 195 a
    take policy, 0 to return it to EL2), `0x20 CD3217_STATUS`, `0x24 CD3217_DATA_STATUS`,
    `0x28 CD3217_POWER_STATUS` (raw, read-only), `0x2c PHY_REQUEST` (bits 2:0 mode
    0 off/1 USB2/2 USB3/3 DP/4 USB3+DP, bit 8 host, bit 9 flipped, bit 31 go),
-   `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused, 3 failed), `0x34 SERVICE` (guest
-   writes 1 from its GpioInt ISR; EL2 reads/clears both CD3217s, updates 0x20-0x28 and
-   `INT_EVENTS` 0x38 (latched Apple INT bits since the last SERVICE), then writes 0).
+   `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused-xhci-mapped, 3 refused-teardown,
+   4 refused-no-partner, 5 refused-no-usb-path, 6 refused-invalid, 7 failed),
+   `0x38 INT_EVENTS` (Apple INT bits latched by EL2 since the guest's last `ACK_SEQ`),
+   `0x3c CAPS` (bit0 guest-managed policy, bit1 USB3, bit2 DP alt mode, bit3 interrupt
+   source (0 = EL2 polling)).  Versioning: `VERSION` major/minor; a guest that sees an
+   unknown major does not write `DRIVER_PRESENT`.  Defined state after guest reset:
+   on any guest reset or PSCI restart m1n1 clears `DRIVER_PRESENT`, returns the port to
+   the EL2 policy (xHCI unmapped and torn down first if it was guest-managed), and
+   restarts `EVENT_SEQ` at a new epoch value.
    The host child is enumerated only after EL2 reports host-ready, so `USBXHCI` never
    sees a half-initialised controller.
 5. **Mu**: stop programming `dart-usb*` (m1n1 owns it), keep the DWC3 registration for
@@ -372,7 +420,9 @@ m1n1 identity map (`hv_apple_input.c:112`) stays.  AppleInput consumes pin 195 a
 
 m1n1 additionally: `3b446d56` fixes USB-D10 (`src/tps6598x_cmd.{c,h}`,
 `tests/tps6598x_cmd_test.c`); `aba29628` adds the guest-managed policy (section 4.1)
-with two more scenarios (DP entry/exit restarts xHCI; request validation).  All new
+with two more scenarios (DP entry/exit restarts xHCI; request validation);
+`8fb7f46a` adds the AP GPIO filter (`src/hv_apgpio_filter.{c,h}`,
+`tests/hv_apgpio_filter_test.c`, section 4.2).  All new
 m1n1 sources pass `clang -target aarch64-none-elf -fsyntax-only -Wall -Werror` with
 the m1n1 include flags.
 
@@ -405,9 +455,9 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 |---|---|---|---|
 | U0 | none (this document, offline code) | host tests green | — |
 | U1 | m1n1: **observe-only** — log CD3217 `STATUS/DATA_STATUS/INT_EVENT1` of both ports and DART `ERROR` registers each second; no writes except restoring the interrupt mask set | poll reports the boot-time hub on port 2 (`PLUG_PRESENT`, `DATA_STATUS.USB2`, DFP) once per second with no I2C errors; a replug behind the hub leaves it unchanged; boot, input and SSH identical to the previous bench run (the Type-C replug that reproduces D2 is in U5, because the hub carries input and network) | known-good m1n1; nothing else changed |
+| U1b | m1n1: pin 106 as level-low IRQ in its own AP GPIO group, handled at EL2 (replaces polling) | same as U1, plus one EL2 IRQ per CD3217 event and zero IRQs at idle; keyboard vINTID 865 rate unchanged | known-good m1n1 |
 | U2 | m1n1: strict DART window (LOW alias only) + pointer validation in **log** mode | boot to desktop with hub; zero "pointer outside window" lines, zero DART faults, SSH + input alive for 30 min | known-good m1n1 |
-| U3 | m1n1: RAZ/WI deny hooks over the D1 list + DART lock | same as U2 plus: from the guest, a read of `0x502f00100` (dart-usb1 TCR0) returns 0 and a write is logged and ignored (one PowerShell `\\.\PhysicalMemory`-free probe via the existing KMD diag IOCTL or KD); USB still works | known-good m1n1 |
-| G1 | Windows `AppleGpio` (GpioClx) claims the AP GPIO block; AppleInput becomes a `GpioIo`/`GpioInt` consumer in the same package (no USB change) | keyboard/trackpad identical (typing, reset at boot, IRQ rate); recovery package = today's AppleInput | install the recovery package (today's AppleInput) |
+| U3 | m1n1: RAZ/WI deny hooks over the D1 list + DART lock + AP GPIO filter (section 4.2) | same as U2 plus: from the guest, a read of `0x502f00100` (dart-usb1 TCR0) returns 0 and a write is logged and ignored (one PowerShell `\\.\PhysicalMemory`-free probe via the existing KMD diag IOCTL or KD); USB still works | known-good m1n1 |
 | U4 | Windows `AppleTypeCPort` (EL2-managed mode only, `DRIVER_PRESENT` stays 0) + ACPI `URS1` (Mu FD), m1n1 Type-C executor active, **hub left attached during boot** | boot: one attach plan, USBXHCI on `URS\APPL0007&HOST`, input + SSH alive; then plug a stick into port 2 **with the hub removed** is not yet tried | known-good FD + m1n1; PnP removal of the package |
 | U5 | hot-plug test (no new code) | at the desktop: unplug the hub from port 2 (input and SSH drop by construction; observation continues through the m1n1 log on the port-1 proxy), plug a USB stick directly, then the hub again; pass = stick enumerates, hub input and SSH return without reboot, 20 cycles, zero forced teardowns | automatic: the next attach rebuilds the controller; if SSH does not return within 60 s, reboot through the proxy into the known-good m1n1 + FD |
 | U5b | `DRIVER_PRESENT = 1`: the port driver takes policy (no new hardware path; same steps requested by the guest) | U5 repeated with identical results; EL2 log shows guest requests and zero refusals | write 0 from KD / driver unload returns policy to EL2 |
@@ -420,10 +470,9 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
    `Include/Needs` from a third-party INF for `URS\APPL0007&HOST`.  Checkpoint U4.
 2. Latency from `UrsReportHardwareEvent(Detach)` to `EvtUrsSetRole(None)`; the 2 s
    `HV_TYPEC_GUEST_RELEASE_TIMEOUT_MS` is a placeholder.  Measured in U5.
-3. (Resolved by decision D3: Windows GpioClx owns the AP GPIO block.)  Open: the
-   parent interrupts of the AP GPIO groups — ADT `/arm-io/gpio interrupts` lists
-   190–196 while m1n1 `hv_apple_input.generated.h` routes 330–336; which numbering
-   the GpioClx `_CRS` must carry is to be read from the live AIC before G1.
+3. Whether the AP GPIO IRQ status bit of a level-low pin is latched or level-following
+   (EL2 sequence in 4.2 handles both); which AP GPIO group iBoot leaves pin 106 in (EL2
+   sets it explicitly); the AIC number (190-196) is from the ADT.
 4. Exact executor sequence for USB2-only mode on T8103: Asahi always brings the ATC
    PHY up with tunables; m1n1 today uses the reduced `usb_phy_bringup` writes.  U4
    starts with the m1n1 reduced sequence plus the Asahi USB2 PHY power cycle.
@@ -441,8 +490,8 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 
 10. Whether one KMDF device object can be a client of both UrsCx and UcmCx; if
     not, UCM (optional on desktop) gets its own devnode in the same package.
-11. Latency of the `SERVICE` round trip (GpioInt -> mailbox -> EL2 I2C reads of two
-    CD3217s); expected a few ms per event, unmeasured.
+11. Trap latency of the filtered pin-195 accesses (start/reset only) and of the EL2
+    I2C event service; unmeasured (U3, U1b).
 
 WHY CLEAN RECONSTRUCTION: not applicable (no GPU admission boundary); this is a new
 component.
