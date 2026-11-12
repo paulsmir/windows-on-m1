@@ -404,8 +404,9 @@ pattern, owner AppleInput/platform (follow-up, not in this plan).
    4 refused-no-partner, 5 refused-no-usb-path, 6 refused-invalid, 7 failed,
    8 refused-plan-mismatch),
    `0x40 PHY_PLAN` (EL2 writes; the mode the port policy needs, TBX alignment v2):
-   bits 2:0 required PHY mode (same encoding as `PHY_REQUEST`: 1 USB2, 2 USB3, 3 DP,
-   4 USB3+DP), bit 8 `HOST` (a USB host stays on the port), bit 9 `FLIPPED`
+   bits 2:0 required PHY mode (same encoding as `PHY_REQUEST`: 0 OFF, 1 USB2, 2 USB3,
+   3 DP, 4 USB3+DP; a detach plan is `OFF`, `HOST=0`, `SUPERSPEED=0`, reason 3,
+   `VALID`; `HV_TYPEC_PHY_OFF` = 0 in `hv_usb_typec.h`), bit 8 `HOST` (a USB host stays on the port), bit 9 `FLIPPED`
    (orientation), bit 10 `SUPERSPEED` (host gets USB3 lanes: 1 for pin D / plain USB3,
    0 for pin C/E where the host stays USB2-only), bits 15:12 reason (0 attach,
    1 DP alt-mode enter/reconfigure, 2 DP exit, 3 detach), bit 31 `VALID`;
