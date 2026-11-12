@@ -1,6 +1,8 @@
 /* Apple ISP firmware command encoders (CISP_CMD_*).
- * Field offsets, insize/outsize and traced values follow m1n1
- * proxyclient/m1n1/fw/isp/isp_cmd.py and isp_vid.py ch_start(). */
+ * Layouts, sizes and the command order follow the Asahi Linux ISP driver
+ * (drivers/media/platform/apple/isp/isp-cmd.{c,h}, isp-cam.c, isp-fw.c at
+ * 77cb8f24; read for behaviour only, nothing copied) and agree byte-for-byte
+ * with the m1n1 proxyclient traces where both exist. */
 #include "apple_isp.h"
 #include "aisp_internal.h"
 
@@ -14,17 +16,21 @@ static const struct {
     {CISP_CMD_STOP, "CISP_CMD_STOP"},
     {CISP_CMD_CONFIG_GET, "CISP_CMD_CONFIG_GET"},
     {CISP_CMD_PRINT_ENABLE, "CISP_CMD_PRINT_ENABLE"},
-    {CISP_CMD_BUILDINFO, "CISP_CMD_BUILDINFO"},
+    {CISP_CMD_POWER_DOWN, "CISP_CMD_POWER_DOWN"},
     {CISP_CMD_SET_ISP_PMU_BASE, "CISP_CMD_SET_ISP_PMU_BASE"},
     {CISP_CMD_PMP_CTRL_SET, "CISP_CMD_PMP_CTRL_SET"},
     {CISP_CMD_TRACE_ENABLE, "CISP_CMD_TRACE_ENABLE"},
+    {CISP_CMD_SUSPEND, "CISP_CMD_SUSPEND"},
+    {CISP_CMD_FLICKER_SENSOR_SET, "CISP_CMD_FLICKER_SENSOR_SET"},
     {CISP_CMD_CH_START, "CISP_CMD_CH_START"},
     {CISP_CMD_CH_STOP, "CISP_CMD_CH_STOP"},
-    {CISP_CMD_CH_CAMERA_CONFIG_CURRENT_GET, "CISP_CMD_CH_CAMERA_CONFIG_CURRENT_GET"},
+    {CISP_CMD_CH_BUFFER_RETURN, "CISP_CMD_CH_BUFFER_RETURN"},
     {CISP_CMD_CH_CAMERA_CONFIG_GET, "CISP_CMD_CH_CAMERA_CONFIG_GET"},
     {CISP_CMD_CH_CAMERA_CONFIG_SELECT, "CISP_CMD_CH_CAMERA_CONFIG_SELECT"},
     {CISP_CMD_CH_INFO_GET, "CISP_CMD_CH_INFO_GET"},
-    {CISP_CMD_CH_BUFFER_RECYCLE_STOP, "CISP_CMD_CH_BUFFER_RECYCLE_STOP"},
+    {CISP_CMD_CH_BUFFER_RECYCLE_MODE_SET, "CISP_CMD_CH_BUFFER_RECYCLE_MODE_SET"},
+    {CISP_CMD_CH_BUFFER_RECYCLE_START, "CISP_CMD_CH_BUFFER_RECYCLE_START"},
+    {CISP_CMD_CH_SET_FILE_LOAD, "CISP_CMD_CH_SET_FILE_LOAD"},
     {CISP_CMD_CH_SIF_PIXEL_FORMAT_SET, "CISP_CMD_CH_SIF_PIXEL_FORMAT_SET"},
     {CISP_CMD_CH_BUFFER_POOL_CONFIG_SET, "CISP_CMD_CH_BUFFER_POOL_CONFIG_SET"},
     {CISP_CMD_CH_SBS_ENABLE, "CISP_CMD_CH_SBS_ENABLE"},
@@ -62,33 +68,41 @@ void aisp_cmd_request(const struct aisp_cmd *cmd, uint64_t cmd_iova, struct aisp
     msg->arg[2] = cmd->outsize;
 }
 
-/* Command = { u32 0, u32 opcode, fields... }.  `words` lists the 32-bit
- * fields after the opcode; 64-bit fields are passed as two words lo, hi. */
-static void build(struct aisp_cmd *c, uint32_t op, uint32_t insize, uint32_t outsize,
+enum dir { IN, INOUT, OUT };
+
+/* Builds { u64 opcode << 32, words... } of exactly `size` bytes. */
+static void build(struct aisp_cmd *c, uint32_t op, uint32_t size, enum dir d,
                   const uint32_t *words, uint32_t nwords)
 {
     memset(c, 0, sizeof(*c));
     c->opcode = op;
-    c->insize = insize;
-    c->outsize = outsize;
+    c->len = size;
+    c->insize = size;
+    c->outsize = d == IN ? 0 : size;
     aisp_put32(c->buf + 4, op);
-    for (uint32_t i = 0; i < nwords; i++)
+    for (uint32_t i = 0; i < nwords && 8 + 4 * i + 4 <= size; i++)
         aisp_put32(c->buf + 8 + 4 * i, words[i]);
-    c->len = 8 + 4 * nwords;
 }
 
 #define LO(x) ((uint32_t)(uint64_t)(x))
 #define HI(x) ((uint32_t)((uint64_t)(x) >> 32))
 #define W(...) (const uint32_t[]){__VA_ARGS__}, (uint32_t)(sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
+#define NONE NULL, 0
 
 void aisp_soc_addrs_t8103(struct aisp_soc_addrs *a)
 {
+    memset(a, 0, sizeof(*a));
     a->pmu_base = 0x23b704000ull;
-    a->pmp_clock_scratch = 0x23b738010ull;
-    a->pmp_bw_scratch = 0x23b73800cull;
-    a->pmp_doorbell = 0x23bc3c000ull;
     for (unsigned i = 0; i < 4; i++)
         a->dsid_base[i] = 0x200014000ull + 0x40000ull * i;
+    a->clock_scratch = 0x23b738010ull;
+    a->clock_base = 0x23bc3c000ull;
+    a->clock_bit = 0x1;
+    a->clock_size = 0x4;
+    a->bandwidth_scratch = 0x23b73800cull;
+    a->bandwidth_base = 0x23bc3c000ull;
+    a->bandwidth_bit = 0x0;
+    a->bandwidth_size = 0x4;
 }
 
 static const struct aisp_preset imx248[AISP_PRESET_COUNT] = {
@@ -112,8 +126,21 @@ uint32_t aisp_fps_q8(uint32_t fps_num, uint32_t fps_den)
     return (uint32_t)(((uint64_t)fps_num << 8) / fps_den);
 }
 
-uint32_t aisp_nv12_luma_size(uint32_t w, uint32_t h) { return w * h; }
-uint32_t aisp_nv12_chroma_size(uint32_t w, uint32_t h) { return w * h / 2; }
+uint32_t aisp_nv12_stride(uint32_t w) { return (w + AISP_STRIDE_ALIGN - 1) & ~(AISP_STRIDE_ALIGN - 1); }
+uint32_t aisp_nv12_luma_size(uint32_t w, uint32_t h) { return aisp_nv12_stride(w) * h; }
+uint32_t aisp_nv12_chroma_size(uint32_t w, uint32_t h) { return aisp_nv12_stride(w) * h / 2; }
+
+int aisp_setfile_check(const uint8_t *data, size_t len, uint32_t *load_size)
+{
+    if (!data || !load_size || len < AISP_SETFILE_IMX248_SIZE)
+        return AISP_E_FORMAT;
+    uint32_t magic = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) |
+                     (uint32_t)data[3];
+    if (magic != AISP_SETFILE_IMX248_MAGIC)
+        return AISP_E_FORMAT;
+    *load_size = AISP_SETFILE_IMX248_SIZE; /* Asahi loads exactly the table size */
+    return AISP_OK;
+}
 
 static int check_preset(const struct aisp_preset *p)
 {
@@ -124,71 +151,113 @@ static int check_preset(const struct aisp_preset *p)
     return AISP_OK;
 }
 
-int aisp_plan_stream_start(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out,
-                           uint32_t cap, uint32_t *count)
+static int emit(struct aisp_cmd *out, uint32_t cap, uint32_t *n, const struct aisp_cmd *c)
 {
-    if (!cfg || !out || !count || check_preset(cfg->preset))
-        return AISP_E_ARG;
-    uint32_t fps = aisp_fps_q8(cfg->fps_num, cfg->fps_den);
-    if (fps == 0 || fps > (60u << 8))
-        return AISP_E_ARG;
-    const struct aisp_preset *p = cfg->preset;
-    const struct aisp_soc_addrs *s = &cfg->soc;
-    uint32_t ch = cfg->chan, n = 0;
-    struct aisp_cmd tmp[AISP_PLAN_MAX];
+    if (*n >= cap)
+        return AISP_E_NOMEM;
+    out[(*n)++] = *c;
+    return AISP_OK;
+}
 
-    /* Session (firmware-global) part. */
-    build(&tmp[n++], CISP_CMD_PRINT_ENABLE, 0xc, 0xc, W(1));
-    build(&tmp[n++], CISP_CMD_TRACE_ENABLE, 0xc, 0xc, W(0, 0));
-    build(&tmp[n++], CISP_CMD_SET_ISP_PMU_BASE, 0x10, 0x10, W(LO(s->pmu_base), HI(s->pmu_base)));
-    build(&tmp[n++], CISP_CMD_SET_DSID_CLR_REG_BASE2, 0x38, 0x0,
+int aisp_plan_session_start(const struct aisp_soc_addrs *s, struct aisp_cmd *out, uint32_t cap,
+                            uint32_t *count)
+{
+    struct aisp_cmd c;
+    uint32_t n = 0;
+    if (!s || !out || !count)
+        return AISP_E_ARG;
+    build(&c, CISP_CMD_PRINT_ENABLE, 0xc, INOUT, W(1));
+    if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
+    build(&c, CISP_CMD_SET_ISP_PMU_BASE, 0x10, IN, W(LO(s->pmu_base), HI(s->pmu_base)));
+    if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
+    build(&c, CISP_CMD_SET_DSID_CLR_REG_BASE2, 0x38, IN,
           W(LO(s->dsid_base[0]), HI(s->dsid_base[0]), LO(s->dsid_base[1]), HI(s->dsid_base[1]),
             LO(s->dsid_base[2]), HI(s->dsid_base[2]), LO(s->dsid_base[3]), HI(s->dsid_base[3]),
             0x1000, 0x1000, 0x1000, 0x1000));
-    /* PMP_CTRL_SET packs two u64s at the unaligned offsets 0x1c and 0x24. */
-    build(&tmp[n++], CISP_CMD_PMP_CTRL_SET, 0x38, 0x0,
-          W(LO(s->pmp_clock_scratch), HI(s->pmp_clock_scratch), LO(s->pmp_doorbell),
-            HI(s->pmp_doorbell), 0x401, LO(s->pmp_bw_scratch), HI(s->pmp_bw_scratch),
-            LO(s->pmp_doorbell), HI(s->pmp_doorbell), 0x400, 0x1000, 0x1000));
-    build(&tmp[n++], CISP_CMD_START, 0xc, 0xc, W(0, 0));
+    if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
+    /* { scratch u64, base u64, u8 bit, u8 size, u16 pad } twice: the second
+     * pair starts at the unaligned offset 0x1c. */
+    build(&c, CISP_CMD_PMP_CTRL_SET, 0x30, IN,
+          W(LO(s->clock_scratch), HI(s->clock_scratch), LO(s->clock_base), HI(s->clock_base),
+            (uint32_t)s->clock_bit | ((uint32_t)s->clock_size << 8), LO(s->bandwidth_scratch),
+            HI(s->bandwidth_scratch), LO(s->bandwidth_base), HI(s->bandwidth_base),
+            (uint32_t)s->bandwidth_bit | ((uint32_t)s->bandwidth_size << 8)));
+    if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
+    build(&c, CISP_CMD_START, 0xc, IN, W(0));
+    if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
+    *count = n;
+    return AISP_OK;
+}
 
-    /* Channel configuration. */
-    build(&tmp[n++], CISP_CMD_CH_CAMERA_CONFIG_SELECT, 0x10, 0x10,
-          W(ch, p->config_index, 0, 0, 0));
-    build(&tmp[n++], CISP_CMD_CH_SBS_ENABLE, 0x10, 0x10, W(ch, 1));
-    build(&tmp[n++], CISP_CMD_CH_CROP_SET, 0x1c, 0x1c,
-          W(ch, p->crop_x, p->crop_y, p->crop_w, p->crop_h, 1));
-    build(&tmp[n++], CISP_CMD_CH_OUTPUT_CONFIG_SET, 0x38, 0x38,
-          W(ch, p->out_w, p->out_h, 1, 0, p->out_w, p->out_w, 0, 0, p->out_h, 0, p->out_w, 0));
-    build(&tmp[n++], CISP_CMD_CH_PREVIEW_STREAM_SET, 0x10, 0x10, W(ch, 1));
-    build(&tmp[n++], CISP_CMD_CH_CNR_START, 0xc, 0xc, W(ch, 1));
-    build(&tmp[n++], CISP_CMD_CH_MBNR_ENABLE, 0x18, 0x18, W(ch, 0, 1, 1));
-    if (cfg->temporal_filter) {
-        build(&tmp[n++], CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START, 0x14, 0x14, W(ch, 1, 0, 1));
-        build(&tmp[n++], CISP_CMD_APPLE_CH_MOTION_HISTORY_START, 0xc, 0xc, W(ch, 1));
-        build(&tmp[n++], CISP_CMD_APPLE_CH_TEMPORAL_FILTER_ENABLE, 0xc, 0xc, W(ch, 1));
+int aisp_plan_capture(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out, uint32_t cap,
+                      uint32_t *count)
+{
+    struct aisp_cmd c;
+    uint32_t n = 0;
+    if (!cfg || !out || !count || check_preset(cfg->preset))
+        return AISP_E_ARG;
+    if (cfg->fps_max_q8 == 0 || cfg->fps_min_q8 == 0 || cfg->fps_min_q8 > cfg->fps_max_q8 ||
+        cfg->fps_max_q8 > (60u << 8))
+        return AISP_E_ARG;
+    const struct aisp_preset *p = cfg->preset;
+    uint32_t ch = cfg->chan, stride = aisp_nv12_stride(p->out_w);
+
+#define E(...)                                        \
+    do {                                              \
+        build(&c, __VA_ARGS__);                       \
+        if (emit(out, cap, &n, &c))                   \
+            return AISP_E_NOMEM;                      \
+    } while (0)
+
+    E(CISP_CMD_FLICKER_SENSOR_SET, 0xc, INOUT, W(0));
+    if (cfg->setfile_iova) {
+        if (cfg->setfile_size == 0)
+            return AISP_E_ARG;
+        if (cfg->fw >= AISP_OS_FW_13_5)
+            E(CISP_CMD_CH_SET_FILE_LOAD, 0x18, IN,
+              W(ch, LO(cfg->setfile_iova), HI(cfg->setfile_iova), cfg->setfile_size));
+        else if (cfg->setfile_iova <= 0xffffffffull)
+            E(CISP_CMD_CH_SET_FILE_LOAD, 0x14, IN, W(ch, LO(cfg->setfile_iova), cfg->setfile_size));
+        else
+            return AISP_E_RANGE;
     }
-    build(&tmp[n++], CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24, 0x24,
-          W(ch, 0xb8, 0x2000200, 0x280800, 0xe10028, 0xa0399, 0x3cc02cc, 0, 0));
-    build(&tmp[n++], CISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10, 0x10, W(ch, 3));
-    build(&tmp[n++], CISP_CMD_CH_AE_STABILITY_SET, 0x10, 0x10, W(ch, 0x20));
-    build(&tmp[n++], CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10, 0x10, W(ch, 0x14));
-    build(&tmp[n++], CISP_CMD_CH_SIF_PIXEL_FORMAT_SET, 0x14, 0x14, W(ch, 0x103, 0));
-    build(&tmp[n++], CISP_CMD_CH_AE_FRAME_RATE_MAX_SET, 0x10, 0x10, W(ch, fps));
-    build(&tmp[n++], CISP_CMD_CH_AE_FRAME_RATE_MIN_SET, 0x10, 0x10, W(ch, fps));
+    E(CISP_CMD_CH_SBS_ENABLE, 0x10, IN, W(ch, 1));
+    E(CISP_CMD_CH_CAMERA_CONFIG_SELECT, 0x10, IN, W(ch, p->config_index));
+    E(CISP_CMD_CH_BUFFER_RECYCLE_MODE_SET, 0x10, IN, W(ch, 1)); /* EMPTY_ONLY */
+    E(CISP_CMD_CH_BUFFER_RECYCLE_START, 0xc, IN, W(ch));
+    E(CISP_CMD_CH_CROP_SET, 0x1c, IN, W(ch, p->crop_x, p->crop_y, p->crop_w, p->crop_h));
+    /* width, height, colorspace REC709, format YUV_2PLANE, strides[3],
+     * padding rows, height, compress, width. */
+    E(CISP_CMD_CH_OUTPUT_CONFIG_SET, 0x38, IN,
+      W(ch, p->out_w, p->out_h, 1, 0, stride, stride, 0, 0, p->out_h, 0, p->out_w));
+    E(CISP_CMD_CH_PREVIEW_STREAM_SET, 0x10, IN, W(ch, 1));
+    E(CISP_CMD_CH_CNR_START, 0xc, IN, W(ch));
+    E(CISP_CMD_CH_MBNR_ENABLE, 0x18, IN, W(ch, 0, 1, 1)); /* use case 0, ENABLE, chroma */
+    E(CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24, INOUT,
+      W(ch, 0xb8, 0x2000200, 0x280800, 0xe10028, 0xa0399, 0x3cc02cc));
+    E(CISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10, IN, W(ch, 3));
+    E(CISP_CMD_CH_AE_STABILITY_SET, 0x10, IN, W(ch, 32));
+    E(CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10, IN, W(ch, 20));
+    E(CISP_CMD_CH_SIF_PIXEL_FORMAT_SET, 0x14, IN, W(ch, 3u | (1u << 8), 0)); /* format 3, type 1 */
+    E(CISP_CMD_CH_AE_FRAME_RATE_MAX_SET, 0x10, IN, W(ch, cfg->fps_max_q8));
+    E(CISP_CMD_CH_AE_FRAME_RATE_MIN_SET, 0x10, IN, W(ch, cfg->fps_min_q8));
+    E(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START, 0x14, IN, W(ch, 1, cfg->temporal_filter));
+    E(CISP_CMD_APPLE_CH_MOTION_HISTORY_START, 0xc, IN, W(ch));
+    E(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_ENABLE, 0xc, IN, W(ch));
     {
-        /* chan, 0x100008, meta size, meta size, 0x7c zero bytes, dataBlocks. */
-        uint32_t w[1 + 3 + 31 + 1] = {0};
+        /* chan, type | count << 16, meta size x2, 3 x u64 0, 0x19 x u32 0,
+         * data_blocks = 1 @0x94, compress = 0 @0x98. */
+        uint32_t w[36] = {0};
         w[0] = ch;
-        w[1] = 0x100008;
         w[2] = AISP_META_BUF_SIZE;
         w[3] = AISP_META_BUF_SIZE;
         w[35] = 1;
-        build(&tmp[n++], CISP_CMD_CH_BUFFER_POOL_CONFIG_SET, 0x9c, 0x9c, w, 36);
+        w[1] = AISP_POOL_META | (AISP_MAX_BUFFERS << 16);
+        E(CISP_CMD_CH_BUFFER_POOL_CONFIG_SET, 0x9c, INOUT, w, 36);
+        w[1] = AISP_POOL_META_CAPTURE | (AISP_MAX_BUFFERS << 16);
+        E(CISP_CMD_CH_BUFFER_POOL_CONFIG_SET, 0x9c, INOUT, w, 36);
     }
-    if (n > cap)
-        return AISP_E_NOMEM;
-    memcpy(out, tmp, n * sizeof(tmp[0]));
+#undef E
     *count = n;
     return AISP_OK;
 }
@@ -197,18 +266,67 @@ int aisp_cmd_ch_start(uint32_t chan, struct aisp_cmd *out)
 {
     if (!out)
         return AISP_E_ARG;
-    build(out, CISP_CMD_CH_START, 0xc, 0xc, W(chan));
+    build(out, CISP_CMD_CH_START, 0xc, IN, W(chan));
     return AISP_OK;
 }
 
-int aisp_plan_stream_stop(uint32_t chan, struct aisp_cmd *out, uint32_t cap, uint32_t *count)
+int aisp_plan_capture_stop(uint32_t chan, struct aisp_cmd *out, uint32_t cap, uint32_t *count)
 {
-    if (!out || !count || cap < 3)
+    if (!out || !count || cap < 2)
         return AISP_E_ARG;
-    build(&out[0], CISP_CMD_CH_BUFFER_RECYCLE_STOP, 0xc, 0xc, W(chan));
-    build(&out[1], CISP_CMD_CH_STOP, 0xc, 0xc, W(chan));
-    build(&out[2], CISP_CMD_STOP, 0xc, 0xc, W(0));
-    *count = 3;
+    build(&out[0], CISP_CMD_CH_STOP, 0xc, IN, W(chan));
+    build(&out[1], CISP_CMD_CH_BUFFER_RETURN, 0xc, IN, W(chan));
+    *count = 2;
+    return AISP_OK;
+}
+
+int aisp_cmd_suspend(struct aisp_cmd *out)
+{
+    if (!out)
+        return AISP_E_ARG;
+    build(out, CISP_CMD_SUSPEND, 0x8, IN, NONE);
+    return AISP_OK;
+}
+
+int aisp_cmd_config_get(struct aisp_cmd *out)
+{
+    if (!out)
+        return AISP_E_ARG;
+    build(out, CISP_CMD_CONFIG_GET, 0x1c, OUT, NONE);
+    return AISP_OK;
+}
+
+int aisp_cmd_ch_info_get(uint32_t chan, struct aisp_cmd *out)
+{
+    if (!out)
+        return AISP_E_ARG;
+    build(out, CISP_CMD_CH_INFO_GET, 0x118, OUT, W(chan));
+    return AISP_OK;
+}
+
+int aisp_config_decode(const uint8_t *buf, size_t len, struct aisp_config_info *out)
+{
+    if (!buf || !out || len < 0x1c || aisp_get32(buf + 4) != CISP_CMD_CONFIG_GET)
+        return AISP_E_FORMAT;
+    out->timestamp_freq = aisp_get32(buf + 0x8);
+    out->num_channels = aisp_get32(buf + 0xc);
+    return out->num_channels ? AISP_OK : AISP_E_STATE;
+}
+
+int aisp_ch_info_decode(const uint8_t *buf, size_t len, struct aisp_ch_info *out)
+{
+    if (!buf || !out || len < 0x118 || aisp_get32(buf + 4) != CISP_CMD_CH_INFO_GET)
+        return AISP_E_FORMAT;
+    memset(out, 0, sizeof(*out));
+    out->version = aisp_get32(buf + 0x20);
+    out->num_presets = aisp_get32(buf + 0x60);
+    out->timestamp_freq = aisp_get32(buf + 0x98);
+    for (unsigned i = 0; i < 20; i++) {
+        uint8_t ch = buf[0x9e + i];
+        out->module_sn[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : 0;
+        if (!ch)
+            break;
+    }
     return AISP_OK;
 }
 

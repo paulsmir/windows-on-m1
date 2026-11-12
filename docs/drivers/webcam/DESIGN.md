@@ -20,7 +20,8 @@ reference, **HYP** explicitly unproven hypothesis.
 | m1n1 `src/dart.c`, `src/pmgr.c` | t8020 DART PTE/TTBR/TCR/TLB-invalidate format; PMGR TARGET[3:0]/ACTUAL[7:4], 10 ms poll |
 | m1n1 `src/hv_irq_routes.c`, `src/hv_vgic.c`; `proxyclient/m1n1/hv/__init__.py` | guest receives an AIC line only through a registered route (`aic_set_mask` on vGIC enable); all `/arm-io` MMIO ranges are mapped pass-through; PMGR hooks only for UART/ATC |
 | Asahi `arch/arm64/boot/dts/apple/t8103.dtsi`, `t8103-pmgr.dtsi`, `t8103-j313.dts`, `isp-common.dtsi`, `isp-imx248.dtsi` (local reference tree) | ISP `@0x22a000000` (+mbox/gpio/mbox2), AIC 246; three DARTs `0x22c0e8000/0f4000/0fc000`, AIC 251; power domains `ps_isp_sys` (pmgr+0x400, parent `ps_rmx` +0x350 shared with display) and `ps_isp_set0..12` (+0x4000..0x4060); `apple,dart-vm-size = 0xa0000000`; J313 sensor IMX248 with six presets, temporal filter off |
-| Asahi `drivers/media/platform/apple/isp/*` | **not read**: the local reference is a blob-less partial clone and reading it needs a fetch (download). Asked as an open decision. The m1n1 Python driver covers the same protocol. |
+| Asahi `drivers/media/platform/apple/isp/*` at `77cb8f24` (fetched 2026-11-12 with the user's permission into a scratch directory outside the repository; GPL-2.0, read for behaviour only, nothing copied; hashes in `ASAHI_ISP_SOURCES.sha256`) | the production contract this design now follows: boot args (`shared_base/size`, `platform_id`), coprocessor reset (busy registers 0x818/0x81c, 1 s WFI wait), boot order without the m1n1 GPIO7 re-write, command structure sizes and in/out directions, the capture configuration order (flicker, setfile, recycle mode, pools META + META_CAPTURE, 30/15 fps), buffer lists on BUF_H2T/BUF_T2H, TERMINAL acknowledgement, SUSPEND shutdown handshake, per-stream firmware boot, IMX248 setfile identity; no fabric/DART tunables in the driver |
+| m1n1 `src/dapf.c`, `src/kboot.c` (`kboot_boot`) | on the Linux path m1n1 programs the dart-isp DAPF from ADT `filter-data-instance-0` (`dapf_init_all`) before the kernel; the HV/Windows path does not |
 | macOS 15.7.8 kernelcache (local, strings only) | `AppleH13CamIn` exists; further commands (`CISP_CMD_POWER_DOWN`, `CISP_CMD_SUSPEND`, `CISP_CMD_CH_POWER_CONTROL`, ...) and a setfile path (`ISP_LoadSetfile_gated`, `SendSetfileToFirmware`) — RE, no claims beyond names |
 | `config/j313-guest-layout.json`, `drivers/storage/appleans/common/ans_direct.h`, `investigation/ans/ANS_DMA_ADMISSION_CONTRACT.md` | guest DMA view: identity RAM `0x818000000..0xa00000000`, low window IPA `0x100000` backed at `0x8a0100000`; RAM-LOW below the m1n1 image mapped identity |
 | Mu `Platform/MacBookAirMid2020Pkg/AcpiTables/*` (main checkout, read-only) | existing HIDs APPL0001 input, APPL0002 GPU; APPL0003 is AppleAns; no camera device; ADT parser `AppleDTLib` exists |
@@ -45,7 +46,7 @@ Added by this change (offline):
 
 | Path | Content |
 | --- | --- |
-| `drivers/webcam/protocol/` | portable C11 library: register map, messages, channel table, boot args, IOVA plan, allocator, SHAREDMALLOC, buffer exchange, frame decode, 28 command encoders (start/stop plans), boot handshake state machine, stream/privacy state machine, DART t8020 encoders, DMA translation, MMIO window resolver; host test with a firmware simulator (`tests/test_apple_isp_protocol.py`, 500+ checks) |
+| `drivers/webcam/protocol/` | portable C11 library: register map, messages, channel table, boot args, IOVA plan, allocator, SHAREDMALLOC, TERMINAL, buffer lists, command encoders (session start, capture configuration, stop, suspend, detection), sensor/config decoders, setfile check, boot handshake state machine, stream/privacy state machine, DART t8020 encoders, DMA translation, MMIO window resolver; host test with a firmware simulator (`tests/test_apple_isp_protocol.py`, 560+ checks) |
 | `config/j313-isp.json`, `tools/generate_j313_isp_contract.py` | single source for ACPI + Windows constants |
 | `drivers/webcam/acpi/J313AppleIsp.asl.inc` | generated ACPI device `CAM0` / `APPL0004` (compiles with iasl; not yet included by Mu) |
 | `drivers/webcam/windows/` | AVStream minidriver skeleton (stages 0/1/2), INF, vcxproj, build script — **never compiled** |
@@ -59,10 +60,10 @@ Added by this change (offline):
 | --- | --- | --- |
 | ISP coprocessor (ASC + ISP fabric) | `0x22a000000`, 32 MiB | ASC control `+0x1400044`, status `+0x1400048`, revision `+0x1800000` |
 | ISP mailbox / GPIO / doorbell | `0x22c104000` page | IRQ status `+0x2104000`, enable `+0x2104004`, GPIO0..7 `+0x2104170..18c`, sensor clock enables `+0x2104190..198`, doorbell `+0x21043f0`, ack `+0x21043fc` (offsets relative to ISP base) |
-| power/unknown tunable regs | `+0x20e0080`, `+0x20f0020`, `+0x20f8020` | written once at power-on |
+| power/unknown tunable regs | `+0x20e0080`, `+0x20f0020`, `+0x20f8020` | written by the m1n1 experiment only; Asahi does not (kept as an optional fallback) |
 | DPE | `+0x2504000`, `+0x2508000` | written at power-off |
 | DART-ISP 0/1/2 | `0x22c0e8000`, `0x22c0f4000`, `0x22c0fc000` | t8020 format, one shared page table (TTBR mirrored), AIC 251 |
-| DAPF | ADT `dart-isp` reg[5] | address and `filter-data-instance-0` only in the ADT (U6) |
+| DAPF | ADT `dart-isp` reg[5] | programmed from `filter-data-instance-0` by m1n1 `dapf_init` (Linux path today; Windows path to add, U6) |
 | ISP-local power states | PMGR `0x23b704000..0x23b704060` | 13 domains, raised low→high, lowered high→low with intermediate states |
 | Parent power | PMGR `+0x400` `ps_isp_sys`, parent `+0x350` `ps_rmx` | `ps_rmx` also feeds the display front ends |
 | IRQ | AIC 246 (ISP), AIC 251 (DART) | level |
@@ -75,44 +76,77 @@ Added by this change (offline):
   firmware only needs a heap behind the data segment (top depends on the
   system firmware: 13.5 → `0x1000000`) and the IPC/extra-heap regions it asks
   for at boot. No firmware download and no redistribution is involved.
-- Boot (SRC m1n1 `initialize_firmware`): power ISP domains, fabric tunables,
-  ASC reset (EDPRCR, PMGR words, power-cycle regs), check ASC in WFI, map
-  text/data/heap in the DART, enable sensor clock 0, clear GPIO0..7, ASC run
-  (`CONTROL=0x10`), write GPIO7=0 → firmware answers GPIO7=`0x8042006` and
-  reports channel count (7), boot-args offset, extra-heap size; host maps IPC
-  (`0x1c000`) and extra heap, writes the 0x180-byte boot args, GPIO0=boot-args
-  IOVA, GPIO7=`0xf7fbdff9` → GPIO7=`0x8042006` and GPIO0=channel-table IOVA;
-  host parses 7 descriptors, primes host-to-target rings with `arg0=1`, writes
-  GPIO3=`0x8042006` → firmware clears GPIO3. IRQ enable `0xf`.
-- IPC: rings of 64-byte messages (8×u64). Ack = low bit of `arg0`. Doorbell
-  `1 << src`. Channels: TERMINAL (log), IO (commands), DEBUG, BUF_H2T (host
-  posts buffers), BUF_T2H (frames back), SHAREDMALLOC (firmware asks the host
-  for memory), IO_T2H.
-- Commands: `{u32 0, u32 opcode, fields}` written at a scratch IOVA, IO
-  message `{iova, insize, outsize}`. The m1n1 stream sequence (24 commands)
-  is encoded and tested byte-for-byte against the m1n1 hexdumps.
-- Frames: NV12, luma `w*h`, CbCr `w*h/2`; pools 0 (metadata 0x4640), 1
-  (NV12), 2 (0x4240, unknown purpose), batch 2. Frame-done message flag
-  `0x10000000`; host acknowledges with `0x80000000` and m1n1's working loop
-  re-posts both pools after every returned frame (the driver does the same
-  from a work item).
+- Boot (SRC Asahi `isp-fw.c`; agrees with m1n1 `initialize_firmware`
+  except where noted): power the ISP domains, sensor clock 0 on, coprocessor
+  reset (EDPRCR=2, four fabric words `0xff00ff`, six IRQ-mask words, wait for
+  `+0x818` and `+0x81c` to read 0, wait up to 1 s for ASC WFI), clear
+  GPIO0..7, IRQ enable 0, `CONTROL=0` then `0x10`, wait (1000×1 ms) for
+  GPIO7=`0x8042006`; read channel count (7), boot-args offset, extra-heap
+  size; map the extra heap, write the 0x180-byte boot args at
+  `ipc + offset + 0x40` (IPC IOVA/size, `shared_base` = heap top,
+  `shared_size = 0x10000000 − heap top`, extra IOVA/size, `platform_id` = 1 on
+  J313, constants 0x40/1/3, `unk_iova1 = args + 0x174`), GPIO0/GPIO1 = boot
+  args IOVA, GPIO7=`0xf7fbdff9` → GPIO7=`0x8042006`; channel table IOVA in
+  GPIO0|GPIO1<<32; prime COMMAND rings with `arg0=1`; GPIO3=`0x8042006` →
+  GPIO3=0; IRQ enable `0xf`. The m1n1 experiment's extra `GPIO7=0` after the
+  run is dropped (it can erase an early answer).
+- Command processor start: PRINT_ENABLE, SET_ISP_PMU_BASE `0x23b704000`,
+  SET_DSID_CLR_REG_BASE2 (4 bases), PMP_CTRL_SET (clock/bandwidth scratch +
+  doorbell), START.
+- Shutdown: GPIO0=`0xf7fbdff9`, `CISP_CMD_SUSPEND`, wait GPIO0=`0x8042006`,
+  IRQ enable 0, GPIO1=`0xfeedbabe`, `CONTROL=0`, ISP domains off. Asahi
+  boots the firmware once at probe (sensor detection) and again for every
+  stream on the same iBoot segments, so repeated boots are expected to work
+  (U5 narrowed).
+- IPC: rings of 64-byte messages (8×u64); `arg0` written last; ack = low bit
+  of `arg0` (TERMINAL also `0x3`). Doorbell `1 << src`. Channels: TERMINAL
+  (log, acknowledged), IO (commands), DEBUG, BUF_H2T, BUF_T2H, SHAREDMALLOC
+  (firmware asks the host for memory; "free" is acknowledged but the memory
+  stays mapped until shutdown), IO_T2H.
+- Commands: `{u64 opcode << 32, fields}` at a scratch IOVA, IO message
+  `{iova, insize = structure size, outsize = 0 (in) or size (in/out, out)}`,
+  3 s timeout. Capture configuration in Asahi order: FLICKER_SENSOR_SET 0,
+  [SET_FILE_LOAD], SBS_ENABLE, CAMERA_CONFIG_SELECT, BUFFER_RECYCLE_MODE_SET
+  (EMPTY_ONLY), BUFFER_RECYCLE_START, CROP_SET, OUTPUT_CONFIG_SET (REC709,
+  YUV 2-plane, 64-byte strides), PREVIEW_STREAM_SET, CNR_START, MBNR_ENABLE,
+  AE_FD_SCENE_METERING_CONFIG_SET, AE_METERING_MODE_SET 3, AE_STABILITY 32,
+  AE_STABILITY_TO_STABLE 20, SIF_PIXEL_FORMAT_SET, AE_FRAME_RATE_MAX 30 /
+  MIN 15 fps, TEMPORAL_FILTER_START (arg 0 on J313), MOTION_HISTORY_START,
+  TEMPORAL_FILTER_ENABLE, BUFFER_POOL_CONFIG_SET META and META_CAPTURE
+  (16 buffers of 0x4640); then CH_START. Stop: CH_STOP, CH_BUFFER_RETURN.
+  The values agree byte-for-byte with the m1n1 hexdumps where both exist.
+- Buffers: a list `{u64 type=1, u64 count, entries of 0x40: 4 IOVAs, 4 plane
+  flags 0x40000000, planes, pool, tag}` at the scratch IOVA, announced on
+  BUF_H2T with `{iova, max(0x280, size), 0x30000000}` (1.5 s timeout); the
+  host posts every metadata surface not held by the firmware plus every free
+  NV12 frame (pool RENDERED=1). The firmware returns buffers with the same
+  list format on BUF_T2H; `arg2 = 0x10000000` means rendered; the host
+  acknowledges with `0x80000000` and re-posts.
 - Sensor: IMX248 (Asahi DT; m1n1 CH_INFO_GET dump word 0x20 = `0x248`).
   Input 1296×736; presets 1280×720, 960×720, 960×540, 640×480, 640×360,
-  320×180. Frame rate field: fps in 8.8 fixed point (`0x1e00` = 30 fps,
-  macOS default per m1n1 note).
-- Calibration/tuning: macOS loads a "setfile" (RE: `ISP_LoadSetfile_gated`,
-  `CISP_CMD_CH_SET_FILE_LOAD`); the m1n1 sequence streams without it
-  (image quality, not function, depends on it). Where macOS keeps it on disk
-  is **unknown** (U11). Per-module NVM/LSC data is read from the sensor by the
-  firmware (`CISP_CMD_CH_SENSOR_NVM_GET`, `...PERMODULE_LSC_*`).
+  320×180. Frame rate field: fps in 8.8 fixed point (`0x1e00` = 30 fps).
+  Detection: CONFIG_GET (channel count, 24 MHz timestamp) and CH_INFO_GET
+  (sensor version `0x248`, presets, module serial).
+- Calibration/tuning: a "setfile" loaded into a 0x28000-byte data surface
+  with `CISP_CMD_CH_SET_FILE_LOAD` (64-bit address form on 13.5+). For the
+  IMX248 Asahi uses `isp_1820_01XX.dat` (big-endian magic `0x18200103`,
+  0x442c bytes), extracted from the user's own macOS by the Asahi installer;
+  it is optional ("not requisite but then we don't get calibration"). The
+  macOS on-disk location is still to be identified (U11); the file is never
+  downloaded or redistributed by this project. Per-module NVM/LSC data is
+  read from the sensor by the firmware.
 
-### 2.3 Asahi on M1 (what is known without its driver source)
+### 2.3 Asahi on M1 (driver read)
 
-From the DT: ISP enabled on J313 with IMX248 presets, temporal filter off, heap
-from m1n1 reserved memory, firmware version passed by m1n1
-(`apple,firmware-version/-compat`). The driver source was not read (see §0).
-Known limits to verify once read: no setfile-quality parity, preset scaling
-only, no autofocus (fixed-focus sensor).
+The Asahi driver probes by booting the firmware, detecting the sensor
+(supports IMX248/IMX558/IMX364 only) and suspending again; it boots the
+firmware again for every capture session. It takes the firmware heap and
+segments from m1n1 reserved memory, relies on m1n1 for the DAPF, uses Linux's
+DART driver for the three instances (one domain), powers `ps_isp_sys` via
+runtime PM and the `isp_set*` domains in DT order, writes **no** fabric/DART
+tunables, and offers NV12 at the DT presets with 30/15 fps AE limits. Known
+limits: single channel, preset scaling only, fixed focus, setfile from the
+first module revision for every IMX248.
 
 ### 2.4 What m1n1 leaves configured on the Windows path (SRC)
 
@@ -125,6 +159,10 @@ only, no autofocus (fixed-focus sensor).
 - No IRQ route for AIC 246/251: the vGIC unmasks AIC lines only for registered
   routes. **The stage 2 stream needs an m1n1 change** (route
   `246→246`, `251→251`, level). Stage 1 works without interrupts (polling).
+- No DAPF programming for dart-isp (`dapf_init` runs only in `kboot_boot`).
+  **Second m1n1 change:** call `dapf_init("/arm-io/dart-isp", 5)` on the
+  Windows launch path, as for Linux. Whether the ISP firmware works without
+  it is unknown (U6); stage 1 is the check.
 
 ## 3. Windows contract (SPEC)
 
@@ -160,12 +198,13 @@ only, no autofocus (fixed-focus sensor).
 | --- | --- |
 | iBoot-placed firmware segments (per-boot ADT values) | Mu reads `/arm-io/isp segment-ranges` and the system firmware version from the ADT and patches seven ACPI integers (`FTXP FTXI FTXS FDTP FDTI FDTS OSFW`); the driver evaluates them with `IOCTL_ACPI_EVAL_METHOD` and refuses to start on any surviving sentinel (`aisp_boot_values_parse`) |
 | Parent PMGR domain shared with display | ACPI `_PS0/_PS3` toggle only `ps_isp_sys` and require `ps_rmx` active; driver checks `PSTA` before touching MMIO |
-| ISP-local domains, ASC, DART | driver (`aisp_power_on`, `aisp_boot_firmware`, DART tables in its own contiguous memory) |
+| ISP-local domains, ASC, DART translation | driver (`aisp_power_on`, `aisp_boot_firmware`, DART tables in its own contiguous memory) |
+| DART address filter (DAPF) from ADT | m1n1 `dapf_init` before guest entry, as on the Linux path |
 | DART takes bus addresses | Windows physical addresses are IPAs; `aisp_dma_translate` maps the low window and rejects anything outside guest RAM or the alias backing |
 | Firmware heap/IPC/SHAREDMALLOC | `MmAllocateContiguousMemorySpecifyCache` (cached, `_CCA=1`), 16 KiB aligned, mapped at the IOVAs the plan computes |
 | AIC 246/251 | m1n1 route → vINTID 246/251 → ACPI `Interrupt` → `IoConnectInterruptEx` (line based) |
-| T2H frame message | DPC copies the NV12 frame into a staging buffer **before** returning the buffer, then `KsPinAttemptProcessing`; `Process` fills the leading-edge stream pointer |
-| KS states | STOP→ACQUIRE: power + boot + stream start plan + CH_START; →STOP: CH_STOP, firmware stop, ASC halt, power off |
+| BUF_T2H returned list | DPC copies rendered NV12 frames into a staging buffer while STREAMING, marks buffers free, acknowledges; a PASSIVE work item services SHAREDMALLOC and re-posts buffers; `Process` fills the leading-edge stream pointer |
+| KS states | STOP→ACQUIRE: power + boot + command processor + capture plan + metadata buffers + CH_START + frames; →STOP: CH_STOP, BUFFER_RETURN, SUSPEND handshake, ASC halt, power off |
 
 ### Ownership
 
@@ -175,6 +214,7 @@ only, no autofocus (fixed-focus sensor).
 | Initialization | none | `_PS0` parent domain | ISP domains, tunables, ASC reset, handshake |
 | Runtime | — | — | IPC, commands, buffers |
 | Interrupts | AIC 246/251 routes (new) | `Interrupt` resources | ISR/DPC |
+| DAPF | `dapf_init` dart-isp on the Windows path (new) | — | never touches it |
 | DMA | stage-2 identity maps (existing) | — | DART tables, IOVA plan, translation |
 | Power | — | `_PS0/_PS3` `ps_isp_sys`, `PSTA` | ISP-local domains, stream-scoped power |
 | Recovery | normal recovery profile (no ISP state carried) | remove device include → device gone | fail closed: halt ASC, power off, no frames |
@@ -185,10 +225,11 @@ only, no autofocus (fixed-focus sensor).
 | --- | --- | --- | --- | --- |
 | Heap | reserved memory carved by m1n1 at top of RAM | carves only on kboot path | none | driver allocates from guest RAM |
 | Firmware version | DT property from m1n1 | from ADT | none | ACPI integer patched by Mu |
-| DART | Linux iommu driver, three instances | Python mirrors TTBR + tunables + DAPF | — | driver-owned tables; tunables/DAPF open (U6) |
+| DART | Linux iommu driver, three instances; DAPF by m1n1 | Python mirrors TTBR + tunables + DAPF; C `dapf_init` on Linux path only | — | driver-owned tables, no tunables; DAPF by m1n1 (new on HV path) |
 | IRQ | AIC direct | routed only if registered | — | GIC SPI via route |
 | Power | genpd (isp_sys) + driver sequences set0..12 | Python writes raw `0xf` | — | `_PS0/_PS3` + driver |
-| Privacy | (not read) | none | — | HLK LED rule, no capture without indicator |
+| Privacy | no LED control in the driver; frames only via V4L2 streaming | none | — | HLK LED rule, no capture without indicator |
+| Firmware restarts | boot at probe + per stream | single boot per experiment | — | boot per stream (follows Asahi) |
 
 ## 5. Privacy (how the indicator is guaranteed)
 
@@ -206,10 +247,12 @@ Guarantees implemented by design, independent of the wiring:
 2. **No sensor power outside a pin run.** The ISP (firmware, sensor clock,
    ISP domains) is powered only between pin ACQUIRE and STOP; D3, pin close,
    stop, surprise removal and every failure path halt the ASC and power off.
-3. **No LED-related control.** The driver sends only the 28 commands listed
-   in `aisp_plan_stream_start/stop` + `CH_START`; none is a GPIO, LED,
-   torch, or power-control command, and the driver exposes no
-   firmware-command or MMIO pass-through to user mode.
+3. **No LED-related control.** The driver sends only the commands of
+   `aisp_plan_session_start`, `aisp_plan_capture`, `CH_START`,
+   `aisp_plan_capture_stop`, SUSPEND and the two detection queries; none is a
+   GPIO, LED, torch, or power-control command (the Asahi driver has none
+   either), and the driver exposes no firmware-command or MMIO pass-through to
+   user mode.
 4. **Hardware checkpoint (stage 2, mandatory):** the operator verifies LED
    on iff frames arrive, LED off after stop, and LED off throughout stage 1
    (firmware booted, sensor channel never started). Any frame with the LED
@@ -231,11 +274,12 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`.
 | --- | --- | --- | --- |
 | **S0a** measure | none (read-only ADT dump at `Running proxy`) | live ADT `/arm-io/isp`, `/arm-io/dart-isp` equal `config/j313-isp.json`; segment-ranges and firmware version recorded | none needed |
 | **S0b** describe | Mu: include `J313AppleIsp.asl.inc`, ADT patch of 7 integers; AppleIsp stage 0 | `ACPI\APPL0004` enumerates, driver Started, boot values parsed, **no MMIO** | previous Mu image; remove devnode/package |
-| **S1** boots and answers | AppleIsp stage 1 (polling, no IRQ) | revision `0xb0090`; GPIO7 magic twice; 7-channel table in IPC range; GPIO3 cleared; clean shutdown; **LED stays off** | package removal; on hang: guest watchdog + normal recovery |
+| **S1** boots and answers | AppleIsp stage 1 (polling, no IRQ) | revision `0xb0090`; GPIO7 magic twice; 7-channel table in IPC range; GPIO3 cleared; command processor starts; CONFIG_GET 1 channel; CH_INFO_GET sensor `0x248`; SUSPEND handshake; **LED stays off** | package removal; on hang: guest watchdog + normal recovery |
+| **S1a** DAPF (only if S1 fails with DART faults or silence) | m1n1 `dapf_init` dart-isp on the Windows path | S1 checkpoint passes | known-good m1n1 |
 | **S1b** interrupts | m1n1 route AIC 246/251 (one variable) | vINTID 246 fires on doorbell replies during stage-1 boot | known-good m1n1 |
 | **S2** one format streams | AppleIsp stage 2 | a capture app receives NV12 1280×720 frames ≥ 25 fps for 60 s; LED on iff streaming; stop → LED off, ISP domains off | package removal |
-| **S3** formats/controls/power | presets 1–5, frame-rate range, restart (U5), D3/resume, privacy property, Device MFT if needed | each preset streams; second stream in one session works; S0ix/suspend not regressed | package removal |
-| **S4** quality | setfile load from the user's own macOS (U11), AE/AWB parity | side-by-side with macOS | package removal |
+| **S3** formats/controls/power | presets 1–5, frame-rate range, D3/resume, privacy property, Device MFT if needed | each preset streams; second and tenth stream in one session work; S0ix/suspend not regressed | package removal |
+| **S4** quality | setfile `isp_1820_01XX.dat` from the user's own macOS (U11) in `%SystemRoot%\System32\drivers\AppleIsp\`, AE/AWB parity | side-by-side with macOS | delete the file (driver streams uncalibrated) |
 
 ## 7. What is still unknown
 
@@ -243,18 +287,18 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`.
 | --- | --- | --- |
 | U1 | live J313 ADT values (reg, interrupts, segment-ranges, DAPF reg[5], `filter-data-instance-0`) | S0a |
 | U2 | ISP state left by iBoot (powered? running?) and that RAM-LOW firmware pages are DMA-reachable (no SART/TZ filter for ISP) | S0a/S1 |
-| U3 | boot-args `unk0` meaning (equals heap top in the only, 12.3, trace) and the 13.5 IOVA layout | S1 (stage-2 handshake succeeds or not) |
+| U3 | ~~boot-args `unk0/unk1`~~ resolved by Asahi: `shared_base` = heap top, `shared_size = 0x10000000 − heap top` (12.3 trace matches); remaining: the 13.5 heap top `0x1000000` comes from m1n1 `isp.c` and is unobserved on this machine | S1 |
 | U4 | system firmware of this J313 (ADT fixtures say `V13_5`) | S0a |
-| U5 | whether the iBoot data segment survives an ASC restart; until measured a second boot per Windows session is refused | S3 |
-| U6 | whether DART tunables and DAPF programming are required (m1n1 writes them; driver does not yet) | S1 (DART faults or not) |
+| U5 | narrowed: Asahi re-boots the firmware on the same iBoot segments at every stream; unobserved here | S3 (tenth stream) |
+| U6 | whether the dart-isp DAPF is already programmed by iBoot on the Windows path or needs m1n1 `dapf_init` (Linux path does it); fabric/DART tunables are not needed per Asahi | S1 / S1a |
 | U7 | camera LED wiring (sensor rail, ISP firmware GPIO, or AP GPIO) | S1 (must stay off) / S2 |
 | U8 | teardown on remove: DART L1/L2 pages are kept for the device lifetime and a queued repost work item / DPC is not drained yet (must be fixed before stage 2) | implementation |
 | U9 | `IOCTL_ACPI_EVAL_METHOD` DataLength for 64-bit integers | S0b |
 | U10 | DART fault interrupt handling (line shared into the ISR) | S1b |
-| U11 | setfile/tuning location on macOS and its format | RE task + user's own macOS |
-| U12 | buffer-exchange size field `0x280` vs 0x290 bytes written for 10 entries | S2 |
+| U11 | macOS location of the IMX248 setfile (`isp_1820_01XX.dat` identity, magic and size known from Asahi) and which module revision this J313 has | user's own macOS (Asahi installer extraction logic not read) |
+| U12 | ~~buffer-exchange size~~ resolved: message size is `max(0x280, list size)` | — |
 | U13 | Camera class GUID / Frame Server registration details | builder (`devguid.h`) + S2 |
-| U14 | Asahi ISP driver source (sequencing, restart, power) — not read, needs a download | user decision |
+| U14 | ~~Asahi ISP driver source~~ read 2026-11-12 at `77cb8f24` | — |
 
 ## 8. Effort estimate (honest)
 
@@ -265,13 +309,14 @@ the m1n1 Python sequence transfers to 13.5 firmware:
 | --- | --- | --- |
 | Mu: include + ADT patcher (C, `AppleDTLib`) + `_PS0` review | 2–3 days | 1 (S0b) |
 | S0a ADT capture and contract correction | 0.5 day | 1 |
-| S1 boot/answer, fix U3/U6 | 2–5 days | 2–5 |
-| m1n1 IRQ route | 1 day | 1–2 |
+| S1 boot/answer + sensor detection, U6 | 2–4 days | 1–4 |
+| m1n1 IRQ route + DAPF on the Windows path | 1–2 days | 1–2 |
 | S2 first stream (KS/Frame Server integration, LED verdict) | 1–3 weeks | 3–8 |
 | S3 formats, restart, power, privacy property | 2–3 weeks | 4–8 |
 | S4 image quality (setfile RE, AE/AWB) | 3–6 weeks | open |
 
 Usable camera (S2+S3): **about 5–8 weeks** of focused work. macOS-like image
 quality (S4): **another 1–1.5 months**, with the highest uncertainty.
-Main schedule risks: U3/U6 (firmware never answers stage 2), U2 (firmware
-pages not reachable), U7 (LED host-driven).
+Main schedule risks: U6 (DAPF), U2 (firmware pages not reachable), U7 (LED
+host-driven). Reading the Asahi driver removed the boot-args and buffer
+format risks and lowers S1/S2 by roughly a week.

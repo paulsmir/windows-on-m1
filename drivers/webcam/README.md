@@ -66,8 +66,20 @@ pnputil /delete-driver oem<N>.inf /uninstall /force
 3. The binary DSDT gate should assert one `APPL0004` and zero surviving
    sentinels, like `tools/verify_apple_input_acpi_aml.py`.
 
-## m1n1 integration (stage 2 prerequisite, not done here)
+## m1n1 integration (not done here)
 
-Register `{.hw_irq = 246, .vintid = 246, .level = true}` and
-`{.hw_irq = 251, .vintid = 251, .level = true}` for the Windows launch
-(`src/hv_irq_routes.c`), with a host test like the AGX G2 routes.
+1. Stage 2 prerequisite: register `{.hw_irq = 246, .vintid = 246, .level = true}`
+   and `{.hw_irq = 251, .vintid = 251, .level = true}` for the Windows launch
+   (`src/hv_irq_routes.c`), with a host test like the AGX G2 routes.
+2. Stage 1a, only if stage 1 shows DART faults or a silent firmware: call
+   `dapf_init("/arm-io/dart-isp", 5)` on the Windows launch path, as
+   `kboot_boot` does for Linux (the Asahi driver relies on it).
+
+## Calibration file (optional, stage 4)
+
+The driver streams without calibration, like Asahi. With the user's own
+`isp_1820_01XX.dat` (IMX248 setfile, big-endian magic `0x18200103`, at least
+0x442c bytes), copied from their macOS to
+`%SystemRoot%\System32\drivers\AppleIsp\isp_1820_01XX.dat`, the driver
+loads it with `CISP_CMD_CH_SET_FILE_LOAD`. This project never downloads or
+redistributes the file.

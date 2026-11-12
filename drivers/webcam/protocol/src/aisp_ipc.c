@@ -96,8 +96,14 @@ bool aisp_h2t_acked(uint64_t request_arg0, const struct aisp_msg *slot)
 
 bool aisp_t2h_pending(const struct aisp_msg *slot)
 {
-    /* m1n1 isp_chan.py handler(): (arg0 & 0xf) == 1 marks an acked slot. */
-    return (slot->arg[0] & 0xf) != AISP_MSG_ACK;
+    uint64_t low = slot->arg[0] & 0xf;
+    return low != AISP_MSG_ACK && low != AISP_MSG_TERMINAL_ACK;
+}
+
+void aisp_tm_reply(struct aisp_msg *rsp)
+{
+    memset(rsp, 0, sizeof(*rsp));
+    rsp->arg[0] = AISP_MSG_ACK;
 }
 
 /* ---------------------------------------------------------- boot args --- */
@@ -105,16 +111,16 @@ void aisp_bootargs_pack(const struct aisp_bootargs *ba, uint8_t out[AISP_BOOTARG
 {
     memset(out, 0, AISP_BOOTARGS_SIZE);
     aisp_put64(out + 0x08, ba->ipc_iova);
-    aisp_put64(out + 0x10, ba->unk0);
-    aisp_put64(out + 0x18, ba->unk1);
+    aisp_put64(out + 0x10, ba->shared_base);
+    aisp_put64(out + 0x18, ba->shared_size);
     aisp_put64(out + 0x20, ba->extra_iova);
     aisp_put64(out + 0x28, ba->extra_size);
-    aisp_put32(out + 0x30, ba->unk4);
+    aisp_put32(out + 0x30, ba->platform_id);
+    /* 0x38..0x4f: log buffer address/size/entry size, left 0 like Asahi. */
     aisp_put32(out + 0x50, ba->ipc_size);
     aisp_put32(out + 0x68, ba->unk5);
-    aisp_put32(out + 0x78, ba->unk6);
     aisp_put32(out + 0xa4, ba->unk7);
-    aisp_put32(out + 0xbc, ba->unk_iova);
+    aisp_put32(out + 0xbc, ba->unk_iova1);
     aisp_put32(out + 0x17c, ba->unk9);
 }
 
@@ -215,22 +221,20 @@ int aisp_plan_after_stage1(const struct aisp_stage1_report *rep, struct aisp_iov
     return AISP_OK;
 }
 
-void aisp_bootargs_from_plan(const struct aisp_iova_plan *plan, struct aisp_bootargs *ba)
+void aisp_bootargs_from_plan(const struct aisp_iova_plan *plan, uint32_t platform_id,
+                             struct aisp_bootargs *ba)
 {
     memset(ba, 0, sizeof(*ba));
     ba->ipc_iova = plan->ipc_iova;
-    /* unk0 equals the heap top in the only trace (12.3: 0x1800000).  Unproven
-     * for 13.5; DESIGN.md UNKNOWN U3. */
-    ba->unk0 = plan->heap_top;
-    ba->unk1 = 0xe800000;
+    ba->shared_base = plan->heap_top & 0xffffffffull;
+    ba->shared_size = AISP_SHARED_LIMIT - ba->shared_base;
     ba->extra_iova = plan->extra_iova;
     ba->extra_size = plan->extra_size;
-    ba->unk4 = 0x1;
+    ba->platform_id = platform_id;
     ba->ipc_size = (uint32_t)plan->ipc_size;
     ba->unk5 = 0x40;
-    ba->unk6 = 0x0;
     ba->unk7 = 0x1;
-    ba->unk_iova = (uint32_t)(plan->bootargs_iova + 0x174);
+    ba->unk_iova1 = (uint32_t)(plan->bootargs_iova + AISP_BOOTARGS_SIZE - 0xc);
     ba->unk9 = 0x3;
 }
 
@@ -313,6 +317,8 @@ int aisp_sm_decode(const struct aisp_msg *req, struct aisp_sm_request *out)
 
 void aisp_sm_malloc_reply(uint64_t iova, uint32_t index, struct aisp_msg *rsp)
 {
+    /* macOS returns a surface index in arg2 (m1n1 trace); Asahi returns 0.
+     * The caller chooses; the stage-2 driver passes 0 like Asahi. */
     memset(rsp, 0, sizeof(*rsp));
     rsp->arg[0] = iova | AISP_MSG_ACK;
     rsp->arg[2] = index;
@@ -325,25 +331,25 @@ void aisp_sm_free_reply(uint64_t iova, struct aisp_msg *rsp)
 }
 
 /* ------------------------------------------------------ buffer exchange -- */
-int aisp_bufx_pack(const struct aisp_buf_entry *e, uint32_t n, uint32_t batch,
-                   uint8_t *out, size_t cap, size_t *written)
+int aisp_bufx_pack(const struct aisp_buf_entry *e, uint32_t n, uint8_t *out, size_t cap,
+                   size_t *written)
 {
     size_t need = AISP_BUFX_HEADER_SIZE + (size_t)n * AISP_BUFX_ENTRY_SIZE;
-    if (!e || !out || n == 0 || n > AISP_BUFX_MAX_ENTRIES || batch == 0 || batch > n ||
-        cap < need)
+    if (!e || !out || n == 0 || n > AISP_BUFX_MAX_ENTRIES || cap < need)
         return AISP_E_ARG;
     memset(out, 0, need);
-    aisp_put32(out + 0x0, 0x1);
-    aisp_put32(out + 0x8, batch);
+    aisp_put64(out + 0x0, 0x1); /* list type */
+    aisp_put64(out + 0x8, n);
     for (uint32_t i = 0; i < n; i++) {
         uint8_t *p = out + AISP_BUFX_HEADER_SIZE + (size_t)i * AISP_BUFX_ENTRY_SIZE;
-        if (e[i].planes < 1 || e[i].planes > 2 || e[i].iova0 > 0xffffffffull ||
-            e[i].iova1 > 0xffffffffull || (e[i].planes == 2) != (e[i].iova1 != 0))
+        if (e[i].planes < 1 || e[i].planes > AISP_BUF_MAX_PLANES)
             return AISP_E_ARG;
-        aisp_put32(p + 0x00, (uint32_t)e[i].iova0);
-        aisp_put32(p + 0x08, (uint32_t)e[i].iova1);
-        aisp_put32(p + 0x20, AISP_BUF_PLANE_FLAG);
-        aisp_put32(p + 0x24, e[i].planes == 2 ? AISP_BUF_PLANE_FLAG : 0);
+        for (uint32_t k = 0; k < AISP_BUF_MAX_PLANES; k++) {
+            if ((k < e[i].planes) != (e[i].iova[k] != 0))
+                return AISP_E_ARG;
+            aisp_put64(p + 8 * k, e[i].iova[k]);
+            aisp_put32(p + 0x20 + 4 * k, k < e[i].planes ? AISP_BUF_PLANE_FLAG : 0);
+        }
         aisp_put32(p + 0x30, e[i].planes);
         aisp_put32(p + 0x34, e[i].pool);
         aisp_put32(p + 0x38, e[i].tag);
@@ -353,37 +359,42 @@ int aisp_bufx_pack(const struct aisp_buf_entry *e, uint32_t n, uint32_t batch,
     return AISP_OK;
 }
 
-void aisp_bufx_request(uint64_t cmd_iova, struct aisp_msg *msg)
+void aisp_bufx_request(uint64_t cmd_iova, size_t written, struct aisp_msg *msg)
 {
     memset(msg, 0, sizeof(*msg));
     msg->arg[0] = cmd_iova;
-    msg->arg[1] = AISP_BUFX_MSG_SIZE;
-    msg->arg[2] = AISP_BUFX_FLAG_CHECK;
+    msg->arg[1] = written > AISP_BUFX_MIN_MSG ? written : AISP_BUFX_MIN_MSG;
+    msg->arg[2] = AISP_BUFX_FLAG_COMMAND;
 }
 
-int aisp_frame_decode(const struct aisp_msg *req, const uint8_t *meta, size_t len,
-                      struct aisp_frame_meta *out)
+int aisp_bufx_decode(const struct aisp_msg *req, const uint8_t *list, size_t len,
+                     struct aisp_buf_entry *out, uint32_t cap, uint32_t *count, bool *rendered)
 {
-    if (!req || !meta || !out)
+    if (!req || !list || !out || !count || !rendered)
         return AISP_E_ARG;
-    if (req->arg[2] != AISP_BUFX_FLAG_FRAME)
-        return AISP_E_STATE; /* dropped frame: reply without reading pixels */
-    if (req->arg[1] != AISP_FRAME_META_SIZE || len < AISP_FRAME_META_SIZE)
+    if (req->arg[1] < AISP_BUFX_HEADER_SIZE || len < req->arg[1])
         return AISP_E_FORMAT;
-    out->meta_iova = aisp_get32(meta + 0x10);
-    out->luma_iova = aisp_get32(meta + 0x50);
-    out->cbcr_iova = aisp_get32(meta + 0x58);
-    out->index = aisp_get32(meta + 0x218);
-    if (out->luma_iova == 0 || out->cbcr_iova == 0)
+    uint64_t n = aisp_get64(list + 0x8);
+    if (n > (req->arg[1] - AISP_BUFX_HEADER_SIZE) / AISP_BUFX_ENTRY_SIZE || n > cap)
         return AISP_E_FORMAT;
+    for (uint32_t i = 0; i < (uint32_t)n; i++) {
+        const uint8_t *p = list + AISP_BUFX_HEADER_SIZE + (size_t)i * AISP_BUFX_ENTRY_SIZE;
+        for (uint32_t k = 0; k < AISP_BUF_MAX_PLANES; k++)
+            out[i].iova[k] = aisp_get64(p + 8 * k);
+        out[i].planes = aisp_get32(p + 0x30);
+        out[i].pool = aisp_get32(p + 0x34);
+        out[i].tag = aisp_get32(p + 0x38);
+    }
+    *count = (uint32_t)n;
+    *rendered = req->arg[2] == AISP_BUFX_FLAG_RENDER;
     return AISP_OK;
 }
 
-void aisp_frame_reply(const struct aisp_msg *req, struct aisp_msg *rsp)
+void aisp_bufx_reply(const struct aisp_msg *req, struct aisp_msg *rsp)
 {
     memset(rsp, 0, sizeof(*rsp));
     rsp->arg[0] = req->arg[0] | AISP_MSG_ACK;
-    rsp->arg[2] = AISP_BUFX_FLAG_RETURN;
+    rsp->arg[2] = AISP_BUFX_FLAG_ACK;
 }
 
 /* ------------------------------------------------------ DMA admission --- */

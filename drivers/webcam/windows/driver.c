@@ -106,8 +106,8 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     ExInitializeFastMutex(&dev->CommandLock);
     KeInitializeSpinLock(&dev->StreamLock);
     KeInitializeDpc(&dev->Dpc, AispDpc, dev);
-    dev->RepostWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
-    if (dev->RepostWork == NULL) {
+    dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
+    if (dev->ServiceWork == NULL) {
         ExFreePoolWithTag(dev, AISP_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -145,11 +145,10 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
         return status;
     AispHwInitOps(dev);
 #if AISP_STAGE == 1
-    /* Boot, prove the firmware answers, and shut down again: the camera is
-     * powered only for the length of this check. */
-    status = AispHwPowerUpAndBoot(dev);
-    AispHwShutdown(dev);
-    return status;
+    /* Boot, prove the firmware answers and the sensor is the IMX248, then
+     * suspend and power down: the camera is powered only for this check
+     * (Asahi apple_isp_detect_camera does the same at probe). */
+    return AispHwDetect(dev);
 #else
     {
         /* Line-based connect hands both lines (ISP 246, DART 251) to AispIsr;
@@ -196,10 +195,10 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
     AispStop(Device, Irp);
     if (Device->Context != NULL) {
         PAISP_DEVICE dev = Device->Context;
-        /* TODO before stage 2 (DESIGN.md U8): drain a queued repost work item
-         * and the DPC before freeing the context. */
-        if (dev->RepostWork != NULL)
-            IoFreeWorkItem(dev->RepostWork);
+        /* TODO before stage 2 (DESIGN.md U8): drain a queued service work
+         * item and the DPC before freeing the context. */
+        if (dev->ServiceWork != NULL)
+            IoFreeWorkItem(dev->ServiceWork);
         for (ULONG i = 0; i < 2; i++)
             if (dev->Staging[i] != NULL)
                 ExFreePoolWithTag(dev->Staging[i], AISP_POOL_TAG);

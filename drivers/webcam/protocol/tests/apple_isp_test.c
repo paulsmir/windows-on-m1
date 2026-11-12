@@ -59,6 +59,11 @@ static void test_messages(void)
     CHECK(!aisp_h2t_acked(0x1813140, &m));
     struct aisp_msg empty = {{0x1, 0, 0, 0, 0, 0, 0, 0}};
     CHECK(!aisp_t2h_pending(&empty));
+    struct aisp_msg tmack = {{0x3, 0, 0, 0, 0, 0, 0, 0}}; /* TERMINAL_ACK */
+    CHECK(!aisp_t2h_pending(&tmack));
+    struct aisp_msg tmrsp;
+    aisp_tm_reply(&tmrsp);
+    CHECK(tmrsp.arg[0] == 1 && tmrsp.arg[1] == 0 && tmrsp.arg[2] == 0);
     struct aisp_msg frame = {{0x3a54000, 0x280, 0x10000000, 0, 0, 0, 0, 0}};
     CHECK(aisp_t2h_pending(&frame));
 }
@@ -135,7 +140,7 @@ static void test_plan_and_bootargs(void)
 
     struct aisp_bootargs ba;
     uint8_t raw[AISP_BOOTARGS_SIZE];
-    aisp_bootargs_from_plan(&p, &ba);
+    aisp_bootargs_from_plan(&p, AISP_PLATFORM_ID_J313, &ba);
     aisp_bootargs_pack(&ba, raw);
     CHECK(rd32(raw, 0x08) == 0x1804000 && rd32(raw, 0x10) == 0x1800000 && rd32(raw, 0x18) == 0xe800000);
     CHECK(rd32(raw, 0x20) == 0x1824000 && rd32(raw, 0x28) == 0x2200000 && rd32(raw, 0x30) == 1);
@@ -146,8 +151,13 @@ static void test_plan_and_bootargs(void)
         nonzero += rd32(raw, i) != 0;
     CHECK(nonzero == 11);
 
-    /* 13.5 heap top: the layout shifts down; unk0 follows (UNKNOWN U3). */
+    /* 13.5 heap top: shared region = [heap top, 256 MiB) (Asahi rule; the
+     * 12.3 trace above is the same rule). */
     CHECK(aisp_plan_static(ref_seg, 0x1000000, &p) == AISP_OK && p.ipc_iova == 0x1004000);
+    CHECK(aisp_plan_after_stage1(&rep, &p) == AISP_OK);
+    aisp_bootargs_from_plan(&p, AISP_PLATFORM_ID_J313, &ba);
+    CHECK(ba.shared_base == 0x1000000 && ba.shared_size == 0xf000000);
+    CHECK(ba.unk_iova1 == (uint32_t)(p.bootargs_iova + 0x174));
     /* Rejections. */
     CHECK(aisp_plan_static(ref_seg, 0xd00000, &p) == AISP_E_RANGE); /* heap below data end */
     struct aisp_stage1_report bad = rep;
@@ -219,15 +229,16 @@ static void test_allocator_and_sharedmalloc(void)
 
 static void test_buffers_and_frames(void)
 {
-    /* AppleH13CamIn::ISP_SendBuffers_gated traces quoted in isp_vid.py. */
+    /* Buffer list layout: AppleH13CamIn::ISP_SendBuffers_gated traces quoted
+     * in m1n1 isp_vid.py, list header per the Asahi driver. */
     struct aisp_buf_entry e[2] = {
-        {0x0754c040, 0x0762d040, 2, AISP_POOL_YUV, 0x16e},
-        {0x056a8000, 0, 1, AISP_POOL_META, 0x13f},
+        {{0x0754c040, 0x0762d040, 0, 0}, 2, AISP_POOL_RENDERED, 0x16e},
+        {{0x056a8000, 0, 0, 0}, 1, AISP_POOL_META, 0x13f},
     };
     uint8_t out[AISP_BUFX_HEADER_SIZE + 2 * AISP_BUFX_ENTRY_SIZE];
     size_t n;
-    CHECK(aisp_bufx_pack(e, 2, 2, out, sizeof(out), &n) == AISP_OK && n == sizeof(out));
-    CHECK(rd32(out, 0) == 1 && rd32(out, 8) == 2);
+    CHECK(aisp_bufx_pack(e, 2, out, sizeof(out), &n) == AISP_OK && n == sizeof(out));
+    CHECK(rd32(out, 0) == 1 && rd32(out, 4) == 0 && rd32(out, 8) == 2 && rd32(out, 12) == 0);
     const uint32_t yuv[16] = {0x0754c040, 0, 0x0762d040, 0, 0, 0, 0, 0,
                               0x40000000, 0x40000000, 0, 0, 2, 1, 0x16e, 0};
     const uint32_t meta[16] = {0x056a8000, 0, 0, 0, 0, 0, 0, 0,
@@ -236,120 +247,205 @@ static void test_buffers_and_frames(void)
         CHECK(rd32(out, 0x10 + 4 * i) == yuv[i]);
         CHECK(rd32(out, 0x50 + 4 * i) == meta[i]);
     }
-    struct aisp_buf_entry bad = {0x1000, 0, 2, 1, 1};
-    CHECK(aisp_bufx_pack(&bad, 1, 1, out, sizeof(out), &n) == AISP_E_ARG);
+    struct aisp_buf_entry bad = {{0x1000, 0, 0, 0}, 2, 1, 1}; /* 2 planes, 1 address */
+    CHECK(aisp_bufx_pack(&bad, 1, out, sizeof(out), &n) == AISP_E_ARG);
 
     struct aisp_msg m;
-    aisp_bufx_request(0x1813140, &m);
+    aisp_bufx_request(0x1813140, n, &m); /* short list: minimum message size */
     CHECK(m.arg[0] == 0x1813140 && m.arg[1] == 0x280 && m.arg[2] == 0x30000000);
+    aisp_bufx_request(0x1813140, 0x10 + 32 * 0x40, &m);
+    CHECK(m.arg[1] == 0x810);
 
-    uint8_t fm[AISP_FRAME_META_SIZE] = {0};
-    fm[0x10] = 0x00, fm[0x11] = 0x80, fm[0x12] = 0x6a, fm[0x13] = 0x05; /* 0x056a8000 */
-    fm[0x50] = 0x40, fm[0x51] = 0xc0, fm[0x52] = 0x54, fm[0x53] = 0x07; /* 0x0754c040 */
-    fm[0x58] = 0x40, fm[0x59] = 0xd0, fm[0x5a] = 0x62, fm[0x5b] = 0x07; /* 0x0762d040 */
-    fm[0x218] = 42;
+    /* Returned list: same layout.  m1n1 read the first returned NV12 planes
+     * at +0x50/+0x58, i.e. entry 1 after a metadata entry. */
+    uint8_t ret[0x280] = {0};
+    struct aisp_buf_entry two[2] = {
+        {{0x056a8000, 0, 0, 0}, 1, AISP_POOL_META, 1},
+        {{0x0754c040, 0x0762d040, 0, 0}, 2, AISP_POOL_RENDERED, 2},
+    };
+    CHECK(aisp_bufx_pack(two, 2, ret, sizeof(ret), &n) == AISP_OK);
+    CHECK(rd32(ret, 0x50) == 0x0754c040 && rd32(ret, 0x58) == 0x0762d040);
     struct aisp_msg req = {{0x3a54000, 0x280, 0x10000000, 0, 0, 0, 0, 0}}, rsp;
-    struct aisp_frame_meta f;
-    CHECK(aisp_frame_decode(&req, fm, sizeof(fm), &f) == AISP_OK);
-    CHECK(f.meta_iova == 0x056a8000 && f.luma_iova == 0x0754c040 && f.cbcr_iova == 0x0762d040);
-    CHECK(f.index == 42);
-    aisp_frame_reply(&req, &rsp);
+    struct aisp_buf_entry got[4];
+    uint32_t cnt;
+    bool rendered;
+    CHECK(aisp_bufx_decode(&req, ret, sizeof(ret), got, 4, &cnt, &rendered) == AISP_OK);
+    CHECK(cnt == 2 && rendered && got[1].iova[0] == 0x0754c040 && got[1].iova[1] == 0x0762d040);
+    CHECK(got[0].pool == AISP_POOL_META && got[1].pool == AISP_POOL_RENDERED && got[1].planes == 2);
+    aisp_bufx_reply(&req, &rsp);
     CHECK(rsp.arg[0] == 0x3a54001 && rsp.arg[1] == 0 && rsp.arg[2] == 0x80000000);
-    struct aisp_msg drop = {{0x3a54000, 0x280, 0x20000000, 0, 0, 0, 0, 0}};
-    CHECK(aisp_frame_decode(&drop, fm, sizeof(fm), &f) == AISP_E_STATE);
+    struct aisp_msg unfilled = {{0x3a54000, 0x280, 0x20000000, 0, 0, 0, 0, 0}};
+    CHECK(aisp_bufx_decode(&unfilled, ret, sizeof(ret), got, 4, &cnt, &rendered) == AISP_OK && !rendered);
+    CHECK(aisp_bufx_decode(&req, ret, sizeof(ret), got, 1, &cnt, &rendered) == AISP_E_FORMAT);
+    ret[8] = 0x20; /* 32 entries cannot fit in 0x280 bytes */
+    CHECK(aisp_bufx_decode(&req, ret, sizeof(ret), got, 4, &cnt, &rendered) == AISP_E_FORMAT);
 
-    CHECK(aisp_nv12_luma_size(1280, 720) == 0xe1000);  /* isp_vid.py ISPFrame */
+    CHECK(aisp_nv12_stride(1280) == 1280 && aisp_nv12_stride(1000) == 1024);
+    CHECK(aisp_nv12_luma_size(1280, 720) == 0xe1000); /* m1n1 isp_vid.py ISPFrame */
     CHECK(aisp_nv12_chroma_size(1280, 720) == 0x70800);
-}
-
-static const struct aisp_cmd *find(const struct aisp_cmd *c, uint32_t n, uint32_t op)
-{
-    for (uint32_t i = 0; i < n; i++)
-        if (c[i].opcode == op)
-            return &c[i];
-    fprintf(stderr, "opcode 0x%x missing\n", op);
-    exit(1);
 }
 
 static void test_commands(void)
 {
-    struct aisp_stream_cfg cfg = {0};
-    cfg.chan = 0;
-    cfg.temporal_filter = true;
-    cfg.preset = aisp_preset_imx248(0);
-    cfg.fps_num = 30;
-    cfg.fps_den = 1;
-    aisp_soc_addrs_t8103(&cfg.soc);
+    struct aisp_soc_addrs soc;
+    aisp_soc_addrs_t8103(&soc);
     struct aisp_cmd c[AISP_PLAN_MAX];
     uint32_t n;
-    CHECK(aisp_plan_stream_start(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
-    CHECK(n == 24);
-    /* Order of m1n1 isp_vid.py ch_start(). */
-    const uint32_t order[] = {0x4, 0x1d, 0x11, 0x3204, 0x1c, 0x0, 0x107, 0x13b, 0x801, 0xb01, 0xb0d, 0xa2f,
-                              0xa3a, 0xc100, 0xc102, 0xc113, 0x820e, 0x8206, 0x21a, 0x229, 0x115, 0x208,
-                              0x20a, 0x117};
-    for (uint32_t i = 0; i < n; i++)
-        CHECK(c[i].opcode == order[i]);
 
-    /* Hexdumps quoted in isp_cmd.py. */
-    expect_words(find(c, n, 0x801), (const uint32_t[]){0, 0x801, 0, 8, 8, 0x500, 0x2d0, 1}, 8);
-    expect_words(find(c, n, 0xb01),
-                 (const uint32_t[]){0, 0xb01, 0, 0x500, 0x2d0, 1, 0, 0x500, 0x500, 0, 0, 0x2d0, 0, 0x500, 0},
-                 15);
-    expect_words(find(c, n, 0x115), (const uint32_t[]){0, 0x115, 0, 0x103, 0}, 5);
-    expect_words(find(c, n, 0xa3a), (const uint32_t[]){0, 0xa3a, 0, 0, 1, 1}, 6);
-    expect_words(find(c, n, 0xc100), (const uint32_t[]){0, 0xc100, 0, 1, 0, 1}, 6);
-    expect_words(find(c, n, 0x820e),
-                 (const uint32_t[]){0, 0x820e, 0, 0xb8, 0x2000200, 0x280800, 0xe10028, 0xa0399, 0x3cc02cc, 0, 0},
-                 11);
-    expect_words(find(c, n, 0x1c),
-                 (const uint32_t[]){0, 0x1c, 0x3b738010, 2, 0x3bc3c000, 2, 0x401, 0x3b73800c, 2, 0x3bc3c000, 2,
-                                    0x400, 0x1000, 0x1000},
-                 14);
-    expect_words(find(c, n, 0x11), (const uint32_t[]){0, 0x11, 0x3b704000, 2}, 4);
-    expect_words(find(c, n, 0x3204),
+    /* Command processor start: Asahi isp_start_command_processor. */
+    CHECK(aisp_plan_session_start(&soc, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 5);
+    CHECK(c[0].opcode == 0x4 && c[1].opcode == 0x11 && c[2].opcode == 0x3204 && c[3].opcode == 0x1c &&
+          c[4].opcode == 0x0);
+    expect_words(&c[0], (const uint32_t[]){0, 0x4, 1}, 3);
+    CHECK(c[0].insize == 0xc && c[0].outsize == 0xc); /* in/out */
+    expect_words(&c[1], (const uint32_t[]){0, 0x11, 0x3b704000, 2}, 4);
+    CHECK(c[1].insize == 0x10 && c[1].outsize == 0);
+    expect_words(&c[2],
                  (const uint32_t[]){0, 0x3204, 0x00014000, 2, 0x00054000, 2, 0x00094000, 2, 0x000d4000, 2,
                                     0x1000, 0x1000, 0x1000, 0x1000},
                  14);
-    const struct aisp_cmd *pool = find(c, n, 0x117);
-    expect_words(pool, (const uint32_t[]){0, 0x117, 0, 0x100008, 0x4640, 0x4640}, 6);
-    CHECK(pool->len == 0x98 && rd32(pool->buf, 0x94) == 1 && pool->insize == 0x9c);
-    /* insize/outsize pairs from isp_cmd.py. */
-    CHECK(find(c, n, 0x3204)->insize == 0x38 && find(c, n, 0x3204)->outsize == 0);
-    CHECK(find(c, n, 0x1c)->insize == 0x38 && find(c, n, 0x1c)->outsize == 0);
-    CHECK(find(c, n, 0xb01)->insize == 0x38 && find(c, n, 0x801)->insize == 0x1c);
-    CHECK(find(c, n, 0xc100)->insize == 0x14 && find(c, n, 0x4)->insize == 0xc);
-    /* 30 fps = 0x1e00, the macOS value quoted in isp_cmd.py. */
-    expect_words(find(c, n, 0x208), (const uint32_t[]){0, 0x208, 0, 0x1e00}, 4);
+    CHECK(c[2].insize == 0x38 && c[2].outsize == 0);
+    /* The m1n1 PMP hexdump, first 0x30 bytes (Asahi struct size). */
+    expect_words(&c[3],
+                 (const uint32_t[]){0, 0x1c, 0x3b738010, 2, 0x3bc3c000, 2, 0x401, 0x3b73800c, 2, 0x3bc3c000, 2,
+                                    0x400},
+                 12);
+    CHECK(c[3].insize == 0x30 && c[3].len == 0x30);
+    CHECK(c[4].insize == 0xc && c[4].outsize == 0);
+    CHECK(aisp_plan_session_start(&soc, c, 3, &n) == AISP_E_NOMEM);
+
+    /* Channel configuration: Asahi isp_ch_configure_capture order. */
+    struct aisp_stream_cfg cfg = {0};
+    cfg.preset = aisp_preset_imx248(0);
+    cfg.fps_max_q8 = AISP_FPS_MAX_Q8;
+    cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
+    cfg.fw = AISP_OS_FW_13_5;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
+    const uint32_t order[] = {0x24, 0x13b, 0x107, 0x10e, 0x10f, 0x801, 0xb01, 0xb0d, 0xa2f, 0xa3a, 0x820e,
+                              0x8206, 0x21a, 0x229, 0x115, 0x208, 0x20a, 0xc100, 0xc102, 0xc113, 0x117, 0x117};
+    CHECK(n == sizeof(order) / sizeof(order[0]));
+    for (uint32_t i = 0; i < n; i++)
+        CHECK(c[i].opcode == order[i]);
+    /* Byte checks against the m1n1 hexdumps (same values, Asahi sizes). */
+    expect_words(&c[5], (const uint32_t[]){0, 0x801, 0, 8, 8, 0x500, 0x2d0}, 7);
+    CHECK(c[5].insize == 0x1c && c[5].len == 0x1c);
+    expect_words(&c[6],
+                 (const uint32_t[]){0, 0xb01, 0, 0x500, 0x2d0, 1, 0, 0x500, 0x500, 0, 0, 0x2d0, 0, 0x500}, 14);
+    CHECK(c[6].insize == 0x38 && c[6].outsize == 0);
+    expect_words(&c[14], (const uint32_t[]){0, 0x115, 0, 0x103, 0}, 5);
+    expect_words(&c[9], (const uint32_t[]){0, 0xa3a, 0, 0, 1, 1}, 6);
+    expect_words(&c[10],
+                 (const uint32_t[]){0, 0x820e, 0, 0xb8, 0x2000200, 0x280800, 0xe10028, 0xa0399, 0x3cc02cc}, 9);
+    CHECK(c[10].insize == 0x24 && c[10].outsize == 0x24);
+    expect_words(&c[12], (const uint32_t[]){0, 0x21a, 0, 0x20}, 4);
+    expect_words(&c[13], (const uint32_t[]){0, 0x229, 0, 0x14}, 4);
+    expect_words(&c[15], (const uint32_t[]){0, 0x208, 0, 0x1e00}, 4); /* 30 fps */
+    expect_words(&c[16], (const uint32_t[]){0, 0x20a, 0, 0xf00}, 4);  /* 15 fps */
+    expect_words(&c[17], (const uint32_t[]){0, 0xc100, 0, 1, 0}, 5);   /* J313: filter arg 0 */
+    CHECK(c[17].insize == 0x14);
+    expect_words(&c[3], (const uint32_t[]){0, 0x10e, 0, 1}, 4);        /* recycle EMPTY_ONLY */
+    expect_words(&c[0], (const uint32_t[]){0, 0x24, 0}, 3);
+    CHECK(c[0].outsize == 0xc);
+    const struct aisp_cmd *pm = &c[20], *pc = &c[21];
+    expect_words(pm, (const uint32_t[]){0, 0x117, 0, 0x100000, 0x4640, 0x4640}, 6);
+    expect_words(pc, (const uint32_t[]){0, 0x117, 0, 0x100008, 0x4640, 0x4640}, 6); /* = m1n1 trace */
+    CHECK(pm->len == 0x9c && pm->insize == 0x9c && pm->outsize == 0x9c && rd32(pm->buf, 0x94) == 1);
+    CHECK(rd32(pm->buf, 0x98) == 0);
+    CHECK(aisp_fps_q8(30, 1) == AISP_FPS_MAX_Q8 && aisp_fps_q8(15, 1) == AISP_FPS_MIN_Q8);
     CHECK(aisp_fps_q8(15, 4) == 0x3c0); /* m1n1's 1/8 rate */
 
     struct aisp_msg m;
-    aisp_cmd_request(find(c, n, 0x801), 0x1813140, &m);
-    CHECK(m.arg[0] == 0x1813140 && m.arg[1] == 0x1c && m.arg[2] == 0x1c);
+    aisp_cmd_request(&c[5], 0x1813140, &m);
+    CHECK(m.arg[0] == 0x1813140 && m.arg[1] == 0x1c && m.arg[2] == 0);
 
-    /* Asahi J313 default: temporal filter off -> three commands fewer. */
-    cfg.temporal_filter = false;
-    CHECK(aisp_plan_stream_start(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 21);
-    for (uint32_t i = 0; i < n; i++)
-        CHECK(c[i].opcode != 0xc100 && c[i].opcode != 0xc102 && c[i].opcode != 0xc113);
+    /* Setfile: 64-bit load on 13.5, 32-bit before. */
+    cfg.setfile_iova = 0x3a2c000;
+    cfg.setfile_size = AISP_SETFILE_IMX248_SIZE;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 23 && c[1].opcode == 0x111);
+    expect_words(&c[1], (const uint32_t[]){0, 0x111, 0, 0x3a2c000, 0, 0x442c}, 6);
+    CHECK(c[1].insize == 0x18);
+    cfg.fw = AISP_OS_FW_12_3;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
+    expect_words(&c[1], (const uint32_t[]){0, 0x111, 0, 0x3a2c000, 0x442c}, 5);
+    CHECK(c[1].insize == 0x14);
+    cfg.setfile_iova = 0x100000000ull;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_E_RANGE);
+    cfg.setfile_iova = 0;
+    cfg.fw = AISP_OS_FW_13_5;
 
-    /* Other presets keep the crop and change the scaler output. */
+    /* Other presets keep the crop and change the scaler output and strides. */
     cfg.preset = aisp_preset_imx248(3);
-    CHECK(aisp_plan_stream_start(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
-    expect_words(find(c, n, 0x801), (const uint32_t[]){0, 0x801, 0, 168, 8, 960, 720, 1}, 8);
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
+    expect_words(&c[5], (const uint32_t[]){0, 0x801, 0, 168, 8, 960, 720}, 7);
+    expect_words(&c[6], (const uint32_t[]){0, 0xb01, 0, 640, 480, 1, 0, 640, 640, 0, 0, 480, 0, 640}, 14);
+    cfg.preset = aisp_preset_imx248(5); /* 320 wide: stride rounds up to 320 (5*64) */
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && rd32(c[6].buf, 0x1c) == 320);
     CHECK(aisp_preset_imx248(6) == NULL);
-    cfg.fps_num = 0;
-    CHECK(aisp_plan_stream_start(&cfg, c, AISP_PLAN_MAX, &n) == AISP_E_ARG);
-    cfg.fps_num = 30;
-    CHECK(aisp_plan_stream_start(&cfg, c, 5, &n) == AISP_E_NOMEM);
+    cfg.preset = aisp_preset_imx248(0);
+    cfg.fps_min_q8 = AISP_FPS_MAX_Q8 + 1;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_E_ARG);
+    cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
+    CHECK(aisp_plan_capture(&cfg, c, 5, &n) == AISP_E_NOMEM);
 
     struct aisp_cmd one;
     CHECK(aisp_cmd_ch_start(0, &one) == AISP_OK);
     expect_words(&one, (const uint32_t[]){0, 0x100, 0}, 3);
-    CHECK(one.insize == 0xc && one.outsize == 0xc);
-    CHECK(aisp_plan_stream_stop(0, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 3);
-    CHECK(c[0].opcode == 0x110 && c[1].opcode == 0x101 && c[2].opcode == 0x1);
+    CHECK(one.insize == 0xc && one.outsize == 0);
+    CHECK(aisp_plan_capture_stop(0, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 2);
+    CHECK(c[0].opcode == 0x101 && c[1].opcode == 0x104 && c[1].insize == 0xc);
+    CHECK(aisp_cmd_suspend(&one) == AISP_OK && one.opcode == 0x21 && one.insize == 8 && one.outsize == 0);
+    expect_words(&one, (const uint32_t[]){0, 0x21}, 2);
+    CHECK(aisp_cmd_config_get(&one) == AISP_OK && one.insize == 0x1c && one.outsize == 0x1c);
+    CHECK(aisp_cmd_ch_info_get(0, &one) == AISP_OK && one.insize == 0x118 && one.outsize == 0x118);
     CHECK(!strcmp(aisp_opcode_name(0x100), "CISP_CMD_CH_START"));
+    CHECK(!strcmp(aisp_opcode_name(0x21), "CISP_CMD_SUSPEND"));
+}
+
+static void put_words(uint8_t *b, const uint32_t *w, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        for (int k = 0; k < 4; k++)
+            b[4 * i + (size_t)k] = (uint8_t)(w[i] >> (8 * k));
+}
+
+static void test_detection_and_setfile(void)
+{
+    /* CONFIG_GET reply hexdump quoted in m1n1 isp_cmd.py. */
+    uint8_t cfgb[0x1c] = {0};
+    put_words(cfgb, (const uint32_t[]){0, 3, 0x016e3600, 1, 0xa, 0, 1}, 7);
+    struct aisp_config_info ci;
+    CHECK(aisp_config_decode(cfgb, sizeof(cfgb), &ci) == AISP_OK);
+    CHECK(ci.timestamp_freq == 24000000 && ci.num_channels == 1);
+
+    /* CH_INFO_GET reply hexdump quoted in m1n1 isp_cmd.py (0x118 bytes). */
+    const uint32_t info[] = {
+        0x00000000, 0x0000010d, 0x00000000, 0x07da0001, 0x000300ac, 0x00040007, 0x00000005, 0x00000001,
+        0x00000248, 0x00000007, 0x00000001, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x00010000, 0x00000001, 0x00000000, 0x00000004, 0x00000010,
+        0x00000001, 0x00000000, 0x000044c0, 0x00000040, 0x00000001, 0x00000002, 0x00004000, 0x00000040,
+        0x00000001, 0x00000000, 0x00000000, 0x00000036, 0x00000000, 0x00000000, 0x000f4240, 0x43430000,
+        0x32353032, 0x38513033, 0x59334a56, 0x00303333, 0x00000000, 0x00000008, 0x00000000, 0x00000000,
+        0x00000004, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00ff0000,
+        0x00000c00, 0x00000000, 0x0000001c, 0x00000640, 0x00000004, 0x00000004, 0x00000000, 0x00000000,
+    };
+    uint8_t infob[0x118] = {0};
+    put_words(infob, info, sizeof(info) / 4);
+    struct aisp_ch_info ch;
+    CHECK(aisp_ch_info_decode(infob, sizeof(infob), &ch) == AISP_OK);
+    CHECK(ch.version == 0x248 && ch.num_presets == 1 && ch.timestamp_freq == 1000000);
+    CHECK(!strcmp(ch.module_sn, "CC205230Q8VJ3Y330"));
+    infob[4] = 0x0e;
+    CHECK(aisp_ch_info_decode(infob, sizeof(infob), &ch) == AISP_E_FORMAT);
+
+    /* Setfile header check (big-endian magic, minimum size). */
+    static uint8_t sf[AISP_SETFILE_IMX248_SIZE + 4];
+    uint32_t sz;
+    sf[0] = 0x18, sf[1] = 0x20, sf[2] = 0x01, sf[3] = 0x03;
+    CHECK(aisp_setfile_check(sf, sizeof(sf), &sz) == AISP_OK && sz == 0x442c);
+    CHECK(aisp_setfile_check(sf, AISP_SETFILE_IMX248_SIZE - 1, &sz) == AISP_E_FORMAT);
+    sf[3] = 0x04;
+    CHECK(aisp_setfile_check(sf, sizeof(sf), &sz) == AISP_E_FORMAT);
+    CHECK(AISP_SETFILE_IMX248_SIZE <= AISP_DATA_SURFACE_SIZE);
 }
 
 static void test_stream_machine(void)
@@ -443,6 +539,10 @@ struct fake {
     int nr;
     int stage; /* 0 idle, 1 running stage1 acked, 2 stage2 acked, 3 done */
     int fail_at;
+    uint32_t wfi_after;   /* status reads before the ASC reports WFI */
+    uint32_t status_reads, busy818;
+    int gpio7_writes_after_run;
+    bool suspended;
     uint64_t stalls;
     uint8_t bootargs_seen[AISP_BOOTARGS_SIZE];
 };
@@ -492,12 +592,15 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
 {
     if (f->fail_at == f->stage + 1)
         return; /* firmware hangs at this stage */
-    if (off == AISP_REG_GPIO(7) && v == 0 && f->asc_control == AISP_ASC_CONTROL_RUN && f->stage == 0) {
+    if (off == AISP_REG_GPIO(7) && f->asc_control == AISP_ASC_CONTROL_RUN)
+        f->gpio7_writes_after_run++;
+    if (off == AISP_REG_ASC_CONTROL && v == AISP_ASC_CONTROL_RUN && f->stage == 0) {
+        CHECK(f->gpio[7] == 0 && f->irq_enable == 0); /* GPIOs and IRQs cleared before the run */
         f->gpio[0] = 7, f->gpio[1] = 0xef40, f->gpio[2] = 1, f->gpio[3] = 0x2200000, f->gpio[4] = 0;
         f->gpio[7] = AISP_FW_ACK_MAGIC;
         f->stage = 1;
     } else if (off == AISP_REG_GPIO(7) && v == AISP_STAGE2_KICK && f->stage == 1) {
-        CHECK(f->gpio[0] == 0x1812f80 && f->gpio[1] == 0);
+        CHECK(f->gpio[0] == 0x1812f80 && f->gpio[1] == 0); /* GPIO1 = boot-args IOVA >> 32 */
         CHECK(f_ioread(f, f->gpio[0], f->bootargs_seen, AISP_BOOTARGS_SIZE) == 0);
         uint8_t t[7 * AISP_CHAN_DESC_SIZE];
         ref_table(t);
@@ -517,6 +620,9 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
             }
         f->gpio[3] = 0;
         f->stage = 3;
+    } else if (off == AISP_REG_GPIO(0) && v == AISP_SUSPEND_KICK && f->stage == 3) {
+        f->suspended = true; /* answered when the SUSPEND command arrives (test drives it) */
+        f->gpio[0] = AISP_FW_ACK_MAGIC;
     }
 }
 
@@ -526,7 +632,9 @@ static uint32_t f_read32(void *ctx, uint64_t off)
     if (off >= AISP_REG_GPIO(0) && off <= AISP_REG_GPIO(7))
         return f->gpio[(off - AISP_REG_GPIO(0)) / 4];
     if (off == AISP_REG_ASC_STATUS)
-        return f->asc_status;
+        return ++f->status_reads > f->wfi_after ? f->asc_status : (f->asc_status & ~3u);
+    if (off == AISP_REG_COPROC_818)
+        return f->busy818 ? f->busy818-- : 0;
     if (off == AISP_REG_REVISION)
         return f->revision;
     return 0;
@@ -583,6 +691,8 @@ static void test_boot_handshake(void)
     struct fake f = {0};
     f.revision = AISP_REVISION_T8103;
     f.asc_status = 0x2a; /* "normally 0x2a on first boot" */
+    f.wfi_after = 5;     /* ASC needs a few polls to reach WFI */
+    f.busy818 = 3;
     struct aisp_ops o = ops_for(&f);
     /* caller maps firmware text/data first */
     CHECK(f_map_new(&f, 0x0, 0x9b4000) == 0 && f_map_new(&f, 0x9b4000, 0x41c000) == 0);
@@ -590,8 +700,11 @@ static void test_boot_handshake(void)
     for (uint32_t i = 0; i < AISP_PS_COUNT; i++)
         CHECK(f.ps[i] == 0xf);
     struct aisp_boot st;
-    CHECK(aisp_boot_firmware(&o, ref_seg, 0x1800000, &st) == AISP_OK);
+    CHECK(aisp_boot_firmware(&o, ref_seg, 0x1800000, AISP_PLATFORM_ID_J313, &st) == AISP_OK);
     CHECK(st.phase == AISP_PHASE_READY && f.stage == 3);
+    CHECK(f.busy818 == 0 && f.status_reads > 5);
+    CHECK(f.gpio7_writes_after_run == 1); /* only the stage-2 kick */
+    CHECK(rd32(f.bootargs_seen, 0x30) == 1 && rd32(f.bootargs_seen, 0x18) == 0xe800000);
     CHECK(f.irq_enable == AISP_IRQ_ENABLE_ALL && f.asc_control == AISP_ASC_CONTROL_RUN);
     CHECK(f.sensor_clk == 1);
     CHECK(st.table_iova == 0x1804000 && st.chans.ring[AISP_CHAN_BUF_T2H].num == 64);
@@ -599,8 +712,12 @@ static void test_boot_handshake(void)
     CHECK(st.plan.cmd_iova == 0x1813140);
     /* heap, ipc, extra were mapped: 2 caller + 3 = 5 regions */
     CHECK(f.nr == 5);
+    /* Shutdown: suspend handshake, then IRQ off + GPIO1 mark + halt. */
+    f_write32(&f, AISP_REG_GPIO(0), AISP_SUSPEND_KICK);
+    CHECK(aisp_wait_suspended(&o) == AISP_OK && f.suspended);
     aisp_shutdown(&o, &st);
     CHECK(st.phase == AISP_PHASE_OFF && f.asc_control == 0 && f.irq_enable == 0);
+    CHECK(f.gpio[1] == AISP_IRQ_OFF_MARK);
     for (uint32_t i = 0; i < AISP_PS_COUNT; i++)
         CHECK(f.ps[i] == 0);
     fake_free(&f);
@@ -613,7 +730,7 @@ static void test_boot_handshake(void)
         g.fail_at = stage;
         struct aisp_ops og = ops_for(&g);
         CHECK(f_map_new(&g, 0x0, 0x9b4000) == 0 && f_map_new(&g, 0x9b4000, 0x41c000) == 0);
-        CHECK(aisp_boot_firmware(&og, ref_seg, 0x1800000, &st) == AISP_E_TIMEOUT);
+        CHECK(aisp_boot_firmware(&og, ref_seg, 0x1800000, 1, &st) == AISP_E_TIMEOUT);
         CHECK(st.phase == AISP_PHASE_FAILED && g.asc_control == 0 && g.irq_enable == 0);
         CHECK(g.stalls >= (uint64_t)AISP_POLL_STEPS * AISP_POLL_STEP_US);
         fake_free(&g);
@@ -623,12 +740,18 @@ static void test_boot_handshake(void)
     h.revision = 0xb3091;
     h.asc_status = 0x2a;
     struct aisp_ops oh = ops_for(&h);
-    CHECK(aisp_boot_firmware(&oh, ref_seg, 0x1800000, &st) == AISP_E_REVISION);
+    CHECK(aisp_boot_firmware(&oh, ref_seg, 0x1800000, 1, &st) == AISP_E_REVISION);
     CHECK(h.asc_control == 0 && h.nr == 0);
+    struct fake q = {0}; /* firmware never answers the suspend */
+    struct aisp_ops oq = ops_for(&q);
+    CHECK(aisp_wait_suspended(&oq) == AISP_E_TIMEOUT);
     /* ASC not in WFI after reset. */
     h.revision = AISP_REVISION_T8103;
     h.asc_status = 0x28;
-    CHECK(aisp_boot_firmware(&oh, ref_seg, 0x1800000, &st) == AISP_E_STATE);
+    h.stalls = 0;
+    CHECK(aisp_boot_firmware(&oh, ref_seg, 0x1800000, 1, &st) == AISP_E_STATE);
+    CHECK(h.stalls >= (uint64_t)AISP_POLL_STEPS * AISP_POLL_STEP_US); /* waited the full second */
+    CHECK(h.asc_control == 0);
     fake_free(&h);
 }
 
@@ -641,6 +764,7 @@ int main(void)
     test_allocator_and_sharedmalloc();
     test_buffers_and_frames();
     test_commands();
+    test_detection_and_setfile();
     test_stream_machine();
     test_dart_and_dma();
     test_acpi_windows_cover_registers();

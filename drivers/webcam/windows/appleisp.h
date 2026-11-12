@@ -4,8 +4,9 @@
  *
  * Stage gate (compile time, AISP_STAGE):
  *   0  enumerate, validate ACPI resources and boot values, touch no MMIO
- *   1  + power the ISP, boot its firmware in StartDevice, read the channel
- *        table, shut it down again (no sensor channel, no frames)
+ *   1  + power the ISP, boot its firmware in StartDevice, start the command
+ *        processor, detect the sensor (CONFIG_GET, CH_INFO_GET = 0x248),
+ *        suspend and power down again (no sensor channel, no frames)
  *   2  + one NV12 1280x720@30 capture pin streaming through AVStream
  */
 #ifndef APPLEISP_H
@@ -28,7 +29,8 @@
 #define AISP_HEIGHT 720u
 #define AISP_FPS 30u
 #define AISP_FRAME_BYTES (AISP_WIDTH * AISP_HEIGHT * 3u / 2u)
-#define AISP_RING_FRAMES 2u /* NV12 buffers per post: m1n1 isp_vid.py batch=2 */
+#define AISP_RING_FRAMES 4u /* NV12 buffers owned by the driver (Asahi allows up to 16) */
+#define AISP_SETFILE_PATH L"\\SystemRoot\\System32\\drivers\\AppleIsp\\isp_1820_01XX.dat"
 
 typedef struct _AISP_DMA_REGION {
     UINT64 Iova, Size;
@@ -74,16 +76,17 @@ typedef struct _AISP_DEVICE {
     KSPIN_LOCK StreamLock;
     enum aisp_stream_state Stream;
     PKSPIN Pin;
-    UINT64 FrameLumaIova[AISP_RING_FRAMES], FrameCbcrIova[AISP_RING_FRAMES];
-    PVOID FrameLumaVa[AISP_RING_FRAMES], FrameCbcrVa[AISP_RING_FRAMES];
-    UINT64 MetaIova[10];
-    struct aisp_buf_entry MetaPool[10], YuvPool[10];
-    PIO_WORKITEM RepostWork;  /* re-posts both pools after frames (m1n1 work loop) */
-    LONG RepostQueued;
+    struct { UINT64 Iova; PUCHAR Va; BOOLEAN Submitted; } Meta[AISP_MAX_BUFFERS], Frame[AISP_RING_FRAMES];
+    UINT64 DataIova;          /* setfile surface (ISP_FIRMWARE_DATA_SIZE) */
+    PUCHAR DataVa;
+    UINT32 SetfileSize;       /* 0: no calibration loaded */
+    struct aisp_ch_info Sensor;
+    PIO_WORKITEM ServiceWork; /* PASSIVE: SHAREDMALLOC + buffer resubmission */
+    LONG ServiceQueued;
     PUCHAR Staging[2];        /* NV12 copies taken before the buffer is returned */
     LONG StagingWrite;
     LONG ReadyFrame;          /* staging index of the newest frame, -1 none */
-    ULONG FirmwareBoots;      /* per Windows session, see U5 */
+    ULONG FirmwareBoots;      /* telemetry: Asahi boots per stream */
     ULONG FramesDelivered, FramesDropped;
 } AISP_DEVICE, *PAISP_DEVICE;
 
@@ -97,11 +100,12 @@ VOID AispHwUnmapWindows(PAISP_DEVICE Dev);
 VOID AispHwInitOps(PAISP_DEVICE Dev);
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
-NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, const struct aisp_cmd *Cmd);
+NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);
 VOID AispHwStopStream(PAISP_DEVICE Dev);
+NTSTATUS AispHwDetect(PAISP_DEVICE Dev);
 VOID AispHwServiceRings(PAISP_DEVICE Dev);
-IO_WORKITEM_ROUTINE AispRepostWork;
+IO_WORKITEM_ROUTINE AispServiceWork;
 KSERVICE_ROUTINE AispIsr;
 KDEFERRED_ROUTINE AispDpc;
 

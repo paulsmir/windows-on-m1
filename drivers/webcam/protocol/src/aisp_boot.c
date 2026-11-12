@@ -59,6 +59,11 @@ int aisp_power_on(const struct aisp_ops *o)
             waited += 10;
         }
     }
+    return AISP_OK;
+}
+
+void aisp_apply_m1n1_tunables(const struct aisp_ops *o)
+{
     const struct aisp_mask_write *t;
     uint32_t n = aisp_fabric_tunables(&t);
     for (uint32_t i = 0; i < n; i++)
@@ -66,7 +71,6 @@ int aisp_power_on(const struct aisp_ops *o)
     o->write32(o->ctx, AISP_REG_POWER_UNK_0, 0x1);
     o->write32(o->ctx, AISP_REG_POWER_UNK_1, 0x80000000u);
     o->write32(o->ctx, AISP_REG_POWER_UNK_2, 0x80000000u);
-    return AISP_OK;
 }
 
 void aisp_power_off(const struct aisp_ops *o)
@@ -84,7 +88,9 @@ void aisp_power_off(const struct aisp_ops *o)
 }
 
 /* ------------------------------------------------------------- ASC ----- */
-static void asc_reset(const struct aisp_ops *o)
+/* ASAHI-DRV isp_reset_coproc: EDPRCR, fabric words, IRQ masks, wait for the
+ * two busy registers, then for the ASC to sit in WFI (up to 1 s). */
+static int asc_reset(const struct aisp_ops *o)
 {
     o->write32(o->ctx, AISP_REG_ASC_EDPRCR, 0x2);
     o->write32(o->ctx, AISP_REG_PMGR_0, 0xff00ff);
@@ -93,6 +99,18 @@ static void asc_reset(const struct aisp_ops *o)
     o->write32(o->ctx, AISP_REG_PMGR_3, 0xff00ff);
     for (uint32_t i = 0; i < 6; i++)
         o->write32(o->ctx, AISP_REG_ASC_POWER_CYCLE(i), 0xffffffffu);
+    for (uint32_t i = 0; i < AISP_RESET_BUSY_POLLS; i++)
+        if (o->read32(o->ctx, AISP_REG_COPROC_818) == 0)
+            break;
+    for (uint32_t i = 0; i < AISP_RESET_BUSY_POLLS; i++)
+        if (o->read32(o->ctx, AISP_REG_COPROC_81C) == 0)
+            break;
+    for (uint32_t i = 0; i < AISP_POLL_STEPS; i++) {
+        if (o->read32(o->ctx, AISP_REG_ASC_STATUS) & AISP_ASC_STATUS_WFI_MASK)
+            return AISP_OK;
+        o->stall_us(o->ctx, AISP_POLL_STEP_US);
+    }
+    return AISP_E_STATE;
 }
 
 static int poll_eq(const struct aisp_ops *o, uint32_t off, uint32_t want)
@@ -115,7 +133,7 @@ static int fail(const struct aisp_ops *o, struct aisp_boot *st, int err)
 }
 
 int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2],
-                       uint64_t heap_top, struct aisp_boot *st)
+                       uint64_t heap_top, uint32_t platform_id, struct aisp_boot *st)
 {
     if (!o || !seg || !st)
         return AISP_E_ARG;
@@ -128,26 +146,26 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
     int rc = aisp_plan_static(seg, heap_top, &st->plan);
     if (rc)
         return fail(o, st, rc);
-
-    asc_reset(o);
-    if ((o->read32(o->ctx, AISP_REG_ASC_STATUS) & AISP_ASC_STATUS_WFI_MASK) == 0)
-        return fail(o, st, AISP_E_STATE);
-    st->phase = AISP_PHASE_ASC_READY;
-
     /* Firmware heap behind the data segment (text/data were mapped by the
-     * caller onto the iBoot-loaded pages). */
-    rc = o->map_new(o->ctx, st->plan.heap_iova, st->plan.heap_size);
-    if (rc)
+     * caller onto the iBoot-loaded pages); Asahi gets it as reserved memory. */
+    if (o->map_new(o->ctx, st->plan.heap_iova, st->plan.heap_size) ||
+        o->map_new(o->ctx, st->plan.ipc_iova, st->plan.ipc_size))
         return fail(o, st, AISP_E_NOMEM);
 
-    /* Stage 1: start the ASC, wait for the first ready magic. */
+    /* Stage 1 (ASAHI-DRV isp_firmware_boot_stage1). */
     o->write32(o->ctx, AISP_REG_SENSOR_CLOCK_EN(0), 0x1);
+    rc = asc_reset(o);
+    if (rc)
+        return fail(o, st, rc);
+    st->phase = AISP_PHASE_ASC_READY;
     for (uint32_t i = 0; i < 8; i++)
         o->write32(o->ctx, AISP_REG_GPIO(i), 0);
+    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0x0);
     o->write32(o->ctx, AISP_REG_ASC_CONTROL, 0x0);
     o->write32(o->ctx, AISP_REG_ASC_CONTROL, AISP_ASC_CONTROL_RUN);
     st->phase = AISP_PHASE_STAGE1;
-    o->write32(o->ctx, AISP_REG_GPIO(7), 0x0);
+    /* GPIO7 was cleared before the run; writing it again here (as the m1n1
+     * experiment does) could erase an early answer. */
     if (poll_eq(o, AISP_REG_GPIO(7), AISP_FW_ACK_MAGIC))
         return fail(o, st, AISP_E_TIMEOUT);
     st->stage1.chan_count = o->read32(o->ctx, AISP_REG_GPIO(0));
@@ -159,27 +177,27 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
     if (rc)
         return fail(o, st, rc);
 
-    /* Stage 2: IPC region + extra heap, boot args, kick. */
-    if (o->map_new(o->ctx, st->plan.ipc_iova, st->plan.ipc_size) ||
-        o->map_new(o->ctx, st->plan.extra_iova, st->plan.extra_size))
+    /* Stage 2: extra heap, boot args, kick. */
+    if (o->map_new(o->ctx, st->plan.extra_iova, st->plan.extra_size))
         return fail(o, st, AISP_E_NOMEM);
     struct aisp_bootargs ba;
     uint8_t raw[AISP_BOOTARGS_SIZE];
-    aisp_bootargs_from_plan(&st->plan, &ba);
+    aisp_bootargs_from_plan(&st->plan, platform_id, &ba);
     aisp_bootargs_pack(&ba, raw);
     if (o->iowrite(o->ctx, st->plan.bootargs_iova, raw, sizeof(raw)))
         return fail(o, st, AISP_E_NOMEM);
-    o->barrier(o->ctx);
     st->phase = AISP_PHASE_STAGE2;
     o->write32(o->ctx, AISP_REG_GPIO(0), (uint32_t)st->plan.bootargs_iova);
-    o->write32(o->ctx, AISP_REG_GPIO(1), 0x0);
+    o->write32(o->ctx, AISP_REG_GPIO(1), (uint32_t)(st->plan.bootargs_iova >> 32));
+    o->barrier(o->ctx);
     o->write32(o->ctx, AISP_REG_GPIO(7), AISP_STAGE2_KICK);
     if (poll_eq(o, AISP_REG_GPIO(7), AISP_FW_ACK_MAGIC))
         return fail(o, st, AISP_E_TIMEOUT);
 
-    /* Stage 3: channel table, prime H2T rings, final handshake. */
+    /* Stage 3: channel table, prime COMMAND rings, final handshake. */
     st->phase = AISP_PHASE_STAGE3;
-    st->table_iova = o->read32(o->ctx, AISP_REG_GPIO(0));
+    st->table_iova = (uint64_t)o->read32(o->ctx, AISP_REG_GPIO(0)) |
+                     ((uint64_t)o->read32(o->ctx, AISP_REG_GPIO(1)) << 32);
     if (st->table_iova < st->plan.ipc_iova ||
         st->table_iova + (uint64_t)AISP_IPC_CHANNEL_COUNT * AISP_CHAN_DESC_SIZE >
             st->plan.ipc_iova + st->plan.ipc_size)
@@ -209,15 +227,22 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
     if (poll_eq(o, AISP_REG_GPIO(3), 0x0))
         return fail(o, st, AISP_E_TIMEOUT);
 
-    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0x0);
     o->write32(o->ctx, AISP_REG_IRQ_ENABLE, AISP_IRQ_ENABLE_ALL);
     st->phase = AISP_PHASE_READY;
     return AISP_OK;
 }
 
+int aisp_wait_suspended(const struct aisp_ops *o)
+{
+    return poll_eq(o, AISP_REG_GPIO(0), AISP_FW_ACK_MAGIC);
+}
+
 void aisp_shutdown(const struct aisp_ops *o, struct aisp_boot *st)
 {
+    /* ASAHI-DRV isp_firmware_shutdown after the suspend handshake:
+     * IRQs off + GPIO1 mark, ASC halt, domains off. */
     o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0x0);
+    o->write32(o->ctx, AISP_REG_GPIO(1), AISP_IRQ_OFF_MARK);
     o->write32(o->ctx, AISP_REG_ASC_CONTROL, 0x0);
     aisp_power_off(o);
     if (st)

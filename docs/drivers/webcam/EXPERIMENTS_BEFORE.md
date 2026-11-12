@@ -18,9 +18,11 @@ operator for anything, check Windows SSH and the proxy/vUART endpoints
 
 - WHAT: dump `/arm-io/isp`, `/arm-io/dart-isp` (all properties incl.
   `reg`, `interrupts`, `segment-ranges`, `filter-data-instance-0`,
-  `clock-gates`, `power-gates`) and `/chosen` firmware version from the live
-  ADT at `Running proxy`, read-only; read PMGR `0x23b700350` and
-  `0x23b700400` (read only).
+  `clock-gates`, `power-gates`, compatible `dart,t8020`) and `/chosen`
+  firmware version from the live ADT at `Running proxy`, read-only; read PMGR
+  `0x23b700350` and `0x23b700400` (read only). If `ps_isp_sys` is already on,
+  also read the DAPF slots at dart-isp reg[5] to see whether iBoot left them
+  programmed (U6).
 - WHY THIS HYPOTHESIS: (1) every address in `config/j313-isp.json` comes from
   the Asahi t8103 DT and m1n1 traces, not from this machine; (2) the
   firmware segments are placed per boot by iBoot and must be measured;
@@ -67,19 +69,32 @@ operator for anything, check Windows SSH and the proxy/vUART endpoints
   t8103 (proxyclient `isp_base.py`), reproduced byte-for-byte in the host
   test with a firmware simulator; (2) CAM-E0/E1 confirmed addresses and
   segments; (3) no interrupt is needed (polling, like m1n1).
-- Hypothesis: revision `0xb0090`; GPIO7 = `0x8042006` after stage 1 with
-  GPIO0 = 7; GPIO7 = `0x8042006` after the boot-args kick; channel table
-  inside the IPC region with TERMINAL/IO/DEBUG/BUF_H2T/BUF_T2H/SHAREDMALLOC/
-  IO_T2H; GPIO3 cleared; shutdown leaves `ps_isp_set*` = 0; **camera LED
-  stays off the whole time**.
+- Hypothesis: revision `0xb0090`; coprocessor reaches WFI after reset;
+  GPIO7 = `0x8042006` after the run with GPIO0 = 7; GPIO7 = `0x8042006` after
+  the boot-args kick; channel table inside the IPC region with
+  TERMINAL/IO/DEBUG/BUF_H2T/BUF_T2H/SHAREDMALLOC/IO_T2H; GPIO3 cleared;
+  command processor starts (5 commands acknowledged); CONFIG_GET reports one
+  channel; CH_INFO_GET reports sensor `0x248` and a module serial; the
+  SUSPEND handshake answers on GPIO0; shutdown leaves `ps_isp_set*` = 0;
+  **camera LED stays off the whole time** (no CH_START is ever sent).
 - Single variable: the AppleIsp package (stage 0 → stage 1).
-- Failure criteria: `AISP_E_TIMEOUT` in stage 2 (U3: boot-args/13.5 layout),
-  DART fault (U6), guest hang/SError (power/parent domain), **LED on** (U7:
-  privacy finding, stop line).
+- Failure criteria: `AISP_E_TIMEOUT` in a handshake stage or a command
+  timeout (U3 heap top on 13.5, U6 DAPF → next run CAM-E2a), DART fault (U6),
+  guest hang/SError (power/parent domain), **LED on** (U7: privacy finding,
+  stop line).
 - Evidence: driver receipt (phase, stage-1 report, table, error), ETW,
   photo of the LED by the operator only if the guest stays reachable.
 - Recovery: package removal from the same guest; on hang guest watchdog +
   normal recovery; no Mu/m1n1 change in this run.
+
+## CAM-E2a — DAPF on the Windows path (only if CAM-E2 fails at the DART)
+
+- WHAT: m1n1 calls `dapf_init("/arm-io/dart-isp", 5)` on the Windows launch
+  path (as `kboot_boot` does for Linux); same AppleIsp stage-1 package.
+- WHY THIS HYPOTHESIS: (1) the Asahi driver never programs the DAPF and works
+  only because m1n1 does it before Linux; (2) the HV path has no `dapf`
+  reference; (3) CAM-E2 failed with DART faults or a silent firmware.
+- Single variable: m1n1 artifact. Recovery: known-good m1n1.
 
 ## CAM-E3 — ISP interrupt route (m1n1)
 
@@ -103,7 +118,7 @@ operator for anything, check Windows SSH and the proxy/vUART endpoints
   frame viewer; (3) KS descriptors were checked against SDK 26100 headers.
 - Hypothesis: NV12 1280×720, ≥ 25 fps over 60 s, LED on iff streaming,
   LED off and ISP domains off after close; a second open in the same session
-  is refused (U5 guard) without a crash.
+  boots the firmware again and streams (U5).
 - Single variable: package stage 1 → 2.
 - Failure criteria: frames with the LED off (privacy stop), no frames
   (buffer exchange, U12), bugcheck.
