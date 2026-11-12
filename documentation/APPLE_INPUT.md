@@ -265,3 +265,14 @@ are intentionally absent from diagnostics.
 - `documentation/plans/2026-08-09-native-apple-input-implementation.md`
 - `documentation/verification/J313_NATIVE_INPUT_V1.md`
 - `investigation/EXPERIMENTS.md`, `EXP-20260824-054`
+
+## Keyboard backlight hotkeys
+
+AppleInput forwards Fn+F5 (dimmer) and Fn+F6 (brighter) to the keyboard backlight
+driver (`ACPI\APPL0005`, see `docs/drivers/kbd-backlight/DESIGN.md`) and reports
+keyboard activity at most once per second for its idle-off setting. The Fn and F5/F6
+positions are taken from the keyboard HID descriptor; while Fn is held, F5/F6 are not
+passed to Windows. Without the backlight device, or without a recognisable Fn bit,
+reports pass unchanged. Disable the link with
+`HKLM\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters\BacklightHotkeys = 0`.
+Not yet validated on hardware (experiment KB3).

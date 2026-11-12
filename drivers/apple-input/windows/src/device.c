@@ -54,6 +54,29 @@ static BOOLEAN AiReadPublishParameter(WDFDRIVER Driver, PCWSTR Name)
     return value == 0 ? FALSE : TRUE;
 }
 
+/* TRUE only when the value exists and is 0 (absent means default on). */
+static BOOLEAN AiReadParameterIsZero(WDFDRIVER Driver, PCWSTR Name)
+{
+    UNICODE_STRING value_name;
+    WDFKEY parameters_key;
+    ULONG value = 1;
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(
+        Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &parameters_key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    RtlInitUnicodeString(&value_name, Name);
+    status = WdfRegistryQueryULong(parameters_key, &value_name, &value);
+    WdfRegistryClose(parameters_key);
+    return NT_SUCCESS(status) && value == 0;
+}
+
+static VOID AppleInputEvtDeviceCleanup(WDFOBJECT Object)
+{
+    AiBacklightLinkStop(AiGetDeviceContext((WDFDEVICE)Object));
+}
+
 NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
@@ -86,6 +109,7 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 #endif
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, AI_DEVICE_CONTEXT);
+    attributes.EvtCleanupCallback = AppleInputEvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -118,6 +142,11 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         Driver, L"PublishKeyboard");
     context->PublishTrackpad = AiReadPublishParameter(
         Driver, L"PublishTrackpad");
+    /* Backlight hotkeys/activity are on unless explicitly disabled. */
+    context->BacklightHotkeys = !AiReadParameterIsZero(Driver, L"BacklightHotkeys");
+    status = AiBacklightLinkStart(context, WdfDriverWdmGetDriverObject(Driver));
+    if (!NT_SUCCESS(status))
+        return status;
 
     WDF_TIMER_CONFIG_INIT(&timer_config, AiTrackpadInitTimer);
     timer_config.AutomaticSerialization = FALSE;
