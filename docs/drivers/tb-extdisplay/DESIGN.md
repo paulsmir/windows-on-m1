@@ -526,7 +526,22 @@ Made by the architect session ("Архитектор"), not by the user, except 
   BSD-2-Clause option is a licence decision for the user; see
   [LICENCE_NOTE_atcphy.md](LICENCE_NOTE_atcphy.md). Until answered: facts
   only, no code import.
-* **D3 - one owner, choice pending one fact (below).**
+* **D3 - decided (architect, 2026-11-12):** the AP GPIO block
+  (0x23c100000) gets one owner, a Windows **GpioClx controller driver**,
+  described in ACPI as a GPIO controller. Consumers declare standard
+  resources: AppleInput's pin 195 as `GpioIo`, the port controllers' shared
+  level-low pin 106 as `GpioInt` (consumer: the USB session's port driver).
+  A private interrupt interface on AppleInput is rejected. New driver or
+  AppleInput's GPIO part split out is an implementation choice; required:
+  one GpioClx controller, no second writer of the block. Constraints: staged
+  migration whose first stage changes nothing functional for AppleInput (the
+  controller claims the block and AppleInput becomes a `GpioIo` consumer in
+  the same package, with a recovery artifact keeping today's AppleInput);
+  m1n1's identity map of the block is unchanged; the controller driver is in
+  the USB session's plan. Open check for whoever writes it: confirm against
+  Microsoft's GpioClx documentation that per-pin selection among the block's
+  7 interrupt group lines (AIC 190-196) is expressible; no gap is known
+  from the sources here.
 * **m1n1 `tps6598x_command` defect:** fixed in the owning layer with a
   regression test by the USB session's m1n1 branch (it owns the port
   controller's USB side); not fixed here.
