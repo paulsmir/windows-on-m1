@@ -3,6 +3,7 @@
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
 #include <d3d12.h>
+#include <d3d11_1.h> /* STRETCHWIN / STRETCHFS */
 #include <d3dkmthk.h>
 #include "agx_d3d12_probe_completion.h"
 #include <d3d12sdklayers.h>
@@ -10143,6 +10144,220 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* STRETCHWIN / STRETCHFS (STRETCH-1, architect 2026-11-12): hardware plane scaling through DWM. A D3D11 device on
+ * the probe's AGX adapter (found by the D3D12 device's LUID) presents a flip-model swap chain (FLIP_DISCARD, 2 x
+ * B8G8R8A8, DXGI_SCALING_STRETCH, ALPHA_MODE_IGNORE) whose buffer is smaller than the window, so DWM must stretch
+ * it: in composition, or on a scanout plane when the driver's stretch caps admit it. STRETCHWIN: normal top-level
+ * window, client 1920x1080 at (320,200), buffer 1280x720. STRETCHFS: borderless WS_POPUP over the whole panel
+ * (0,0,2560,1600), buffer 1280x800; never SetFullscreenState (DWM-managed, not exclusive). Each frame: animated full
+ * clear plus a moving rectangle (ClearView when D3D11_OPTIONS.ClearView, else a CopySubresourceRegion of a solid
+ * tile), Present(1, 0), message pump; duration AGX_STRETCHWIN_SECONDS (default 45). Receipt step: the plane route is
+ * read from the KMD/DWM evidence collected around the run, this step only proves the stretched presents happened. */
+static unsigned stretch_seconds(void) {
+    char value[32];
+    const DWORD n = GetEnvironmentVariableA("AGX_STRETCHWIN_SECONDS", value, sizeof(value));
+    unsigned long s = 45;
+    if (n > 0 && n < sizeof(value)) { char *end = NULL; const unsigned long v = strtoul(value, &end, 10); if (end != value && v > 0) s = v; }
+    return s > 3600 ? 3600u : (unsigned)s;
+}
+static void stretch_pump(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+}
+static int stretch_present(ID3D12Device *device, const char *step, int popup, int x, int y, int cw, int ch, UINT bw, UINT bh) {
+    const unsigned seconds = stretch_seconds();
+    const DWORD style = popup ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+    WNDCLASSW wc = {0};
+    HWND window = NULL;
+    IDXGIFactory4 *factory4 = NULL;
+    IDXGIAdapter *adapter = NULL;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    ID3D11DeviceContext1 *ctx1 = NULL;
+    IDXGIDevice *dxgi_dev = NULL;
+    IDXGIAdapter *dev_adapter = NULL;
+    IDXGIFactory2 *factory = NULL;
+    IDXGISwapChain1 *swapchain = NULL;
+    ID3D11Texture2D *back = NULL, *tile = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    DXGI_SWAP_CHAIN_DESC1 desc = {0};
+    D3D11_FEATURE_DATA_D3D11_OPTIONS opts = {0};
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0}, level = (D3D_FEATURE_LEVEL)0;
+    DXGI_ADAPTER_DESC ad = {0};
+    RECT outer = {x, y, x + cw, y + ch}, client = {0};
+    POINT origin = {0, 0};
+    LUID luid;
+    unsigned *per_second = (unsigned *)calloc(seconds + 2, sizeof(unsigned));
+    unsigned frames = 0, use_clearview = 0, closed = 0;
+    LARGE_INTEGER freq, t0, now;
+    double elapsed = 0.0;
+    BOOL dpi_set;
+    HRESULT hr = per_second ? S_OK : E_OUTOFMEMORY;
+    /* the panel runs scaled: a DPI-unaware window would be bitmap-stretched by DWM before any plane decision */
+    dpi_set = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ID3D12Device_GetAdapterLuid(device, &luid);
+    if (SUCCEEDED(hr)) hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory4);
+    if (SUCCEEDED(hr)) {
+        const HRESULT e = IDXGIFactory4_EnumAdapterByLuid(factory4, luid, &IID_IDXGIAdapter, (void **)&adapter);
+        if (FAILED(e)) { printf("%s EnumAdapterByLuid hr=0x%08lx; default hardware adapter\n", step, (unsigned long)e); adapter = NULL; }
+    }
+    if (adapter) (void)IDXGIAdapter_GetDesc(adapter, &ad);
+    if (SUCCEEDED(hr)) hr = D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION, &dev, &level, &ctx);
+    printf("%s D3D11CreateDevice hr=0x%08lx level=0x%x adapter=%ls luid=%08lx:%08lx dpi_awareness_v2=%d\n", step,
+           (unsigned long)hr, (unsigned)level, adapter ? ad.Description : L"(default)", (unsigned long)luid.HighPart,
+           (unsigned long)luid.LowPart, (int)dpi_set);
+    if (SUCCEEDED(hr) && SUCCEEDED(ID3D11Device_CheckFeatureSupport(dev, D3D11_FEATURE_D3D11_OPTIONS, &opts, sizeof(opts))) &&
+        opts.ClearView && SUCCEEDED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext1, (void **)&ctx1)))
+        use_clearview = 1;
+    /* the swap chain comes from the factory that owns the device's adapter */
+    if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxgi_dev);
+    if (SUCCEEDED(hr)) hr = IDXGIDevice_GetAdapter(dxgi_dev, &dev_adapter);
+    if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(dev_adapter, &IID_IDXGIFactory2, (void **)&factory);
+    if (SUCCEEDED(hr)) {
+        wc.lpfnWndProc = probe_window_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.lpszClassName = L"AgxStretchProbe";
+        RegisterClassW(&wc);
+        if (!popup) (void)AdjustWindowRectExForDpi(&outer, style, FALSE, 0, GetDpiForSystem());
+        window = CreateWindowExW(0, wc.lpszClassName, popup ? L"AGX STRETCHFS" : L"AGX STRETCHWIN", style,
+                                 outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
+                                 NULL, NULL, wc.hInstance, NULL);
+        if (!window) hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (SUCCEEDED(hr)) {
+        ShowWindow(window, SW_SHOW);
+        SetForegroundWindow(window);
+        UpdateWindow(window);
+        stretch_pump();
+        GetClientRect(window, &client);
+        ClientToScreen(window, &origin);
+        GetWindowRect(window, &outer);
+        desc.Width = bw;
+        desc.Height = bh;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, window, &desc, NULL, NULL, &swapchain);
+        printf("%s CreateSwapChainForHwnd hr=0x%08lx\n", step, (unsigned long)hr);
+    }
+    if (SUCCEEDED(hr)) (void)IDXGIFactory2_MakeWindowAssociation(factory, window, DXGI_MWA_NO_ALT_ENTER);
+    if (SUCCEEDED(hr)) hr = IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&back);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)back, NULL, &rtv);
+    if (SUCCEEDED(hr) && !use_clearview) {
+        /* fallback rectangle: a solid white tile copied into the back buffer */
+        const UINT tw = bw / 5, th = bh / 5;
+        UINT *texels = (UINT *)malloc((size_t)tw * th * 4);
+        D3D11_TEXTURE2D_DESC td = {0};
+        D3D11_SUBRESOURCE_DATA init = {0};
+        if (!texels) hr = E_OUTOFMEMORY;
+        else {
+            for (UINT i = 0; i < tw * th; ++i) texels[i] = 0xffffffffu;
+            td.Width = tw; td.Height = th; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+            init.pSysMem = texels; init.SysMemPitch = tw * 4;
+            hr = ID3D11Device_CreateTexture2D(dev, &td, &init, &tile);
+            free(texels);
+        }
+    }
+    printf("%s START window client=(%ld,%ld)-(%ld,%ld) %ldx%ld outer=(%ld,%ld)-(%ld,%ld) style=%s screen=%dx%d dpi=%u "
+           "buffer=%ux%u scaling=STRETCH swap=FLIP_DISCARD buffers=2 format=B8G8R8A8_UNORM alpha=IGNORE present=1,0 "
+           "rect=%s seconds=%u hr=0x%08lx\n", step, origin.x, origin.y, origin.x + client.right, origin.y + client.bottom,
+           client.right, client.bottom, outer.left, outer.top, outer.right, outer.bottom, popup ? "WS_POPUP" : "WS_OVERLAPPEDWINDOW",
+           GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), window ? GetDpiForWindow(window) : 0u, bw, bh,
+           use_clearview ? "ClearView" : "CopySubresourceRegion", seconds, (unsigned long)hr);
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    while (SUCCEEDED(hr)) {
+        const UINT rw = bw / 5, rh = bh / 5;
+        UINT rx, ry;
+        unsigned sec;
+        float colour[4], white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        stretch_pump();
+        if (!IsWindow(window)) { closed = 1; break; }
+        QueryPerformanceCounter(&now);
+        elapsed = (double)(now.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
+        if (elapsed >= (double)seconds) break;
+        sec = (unsigned)elapsed;
+        colour[0] = 0.5f + 0.5f * (float)sin(elapsed * 1.3);
+        colour[1] = 0.5f + 0.5f * (float)sin(elapsed * 1.7 + 2.0);
+        colour[2] = 0.5f + 0.5f * (float)sin(elapsed * 2.3 + 4.0);
+        colour[3] = 1.0f;
+        /* triangle-wave bounce over the buffer, one traverse per second horizontally */
+        {
+            const double px = fmod(elapsed * (double)(bw - rw), 2.0 * (double)(bw - rw));
+            const double py = fmod(elapsed * 0.7 * (double)(bh - rh), 2.0 * (double)(bh - rh));
+            rx = (UINT)(px < (double)(bw - rw) ? px : 2.0 * (double)(bw - rw) - px);
+            ry = (UINT)(py < (double)(bh - rh) ? py : 2.0 * (double)(bh - rh) - py);
+        }
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, colour);
+        if (use_clearview) {
+            const D3D11_RECT r = {(LONG)rx, (LONG)ry, (LONG)(rx + rw), (LONG)(ry + rh)};
+            ID3D11DeviceContext1_ClearView(ctx1, (ID3D11View *)rtv, white, &r, 1);
+        } else {
+            ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)back, 0, rx, ry, 0, (ID3D11Resource *)tile, 0, NULL);
+        }
+        hr = IDXGISwapChain1_Present(swapchain, 1, 0);
+        if (FAILED(hr)) {
+            printf("%s Present frame %u hr=0x%08lx removed_reason=0x%08lx\n", step, frames, (unsigned long)hr,
+                   (unsigned long)ID3D11Device_GetDeviceRemovedReason(dev));
+            break;
+        }
+        ++frames;
+        if (sec <= seconds) ++per_second[sec];
+    }
+    if (swapchain) {
+        DXGI_FRAME_STATISTICS fs = {0};
+        const HRESULT s = IDXGISwapChain1_GetFrameStatistics(swapchain, &fs);
+        printf("%s frame_statistics hr=0x%08lx PresentCount=%u PresentRefreshCount=%u SyncRefreshCount=%u\n", step,
+               (unsigned long)s, fs.PresentCount, fs.PresentRefreshCount, fs.SyncRefreshCount);
+    }
+    if (per_second) {
+        const unsigned full = (unsigned)elapsed < seconds ? (unsigned)elapsed : seconds;
+        unsigned mn = 0xffffffffu, mx = 0, sum = 0;
+        for (unsigned i = 0; i < full; ++i) { if (per_second[i] < mn) mn = per_second[i]; if (per_second[i] > mx) mx = per_second[i]; sum += per_second[i]; }
+        if (!full) mn = 0;
+        printf("%s END frames %u elapsed_s %.3f fps %.2f window_closed %u\n", step, frames, elapsed,
+               elapsed > 0.0 ? frames / elapsed : 0.0, closed);
+        printf("%s_PER_SECOND full_seconds %u min %u max %u mean %.2f counts", step, full, mn, mx, full ? (double)sum / full : 0.0);
+        for (unsigned i = 0; i <= full && i <= seconds; ++i) printf(" %u", per_second[i]);
+        printf("\n");
+    }
+    if (tile) ID3D11Texture2D_Release(tile);
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (back) ID3D11Texture2D_Release(back);
+    if (swapchain) IDXGISwapChain1_Release(swapchain);
+    if (factory) IDXGIFactory2_Release(factory);
+    if (dev_adapter) IDXGIAdapter_Release(dev_adapter);
+    if (dxgi_dev) IDXGIDevice_Release(dxgi_dev);
+    if (ctx1) ID3D11DeviceContext1_Release(ctx1);
+    if (ctx) { ID3D11DeviceContext_ClearState(ctx); ID3D11DeviceContext_Flush(ctx); ID3D11DeviceContext_Release(ctx); }
+    if (dev) ID3D11Device_Release(dev);
+    if (adapter) IDXGIAdapter_Release(adapter);
+    if (factory4) IDXGIFactory4_Release(factory4);
+    if (window && IsWindow(window)) DestroyWindow(window);
+    stretch_pump();
+    free(per_second);
+    {
+        const int pass = SUCCEEDED(hr) && frames > 0 && !closed;
+        printf("AGX_D3D12_%s: %s hr=0x%08lx\n", step, pass ? "PASS" : "FAIL", (unsigned long)hr);
+        return !pass;
+    }
+}
+static int stretch_win(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    (void)queue; (void)fence; (void)base;
+    return stretch_present(device, "STRETCHWIN", 0, 320, 200, 1920, 1080, 1280, 720);
+}
+static int stretch_fs(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    (void)queue; (void)fence; (void)base;
+    return stretch_present(device, "STRETCHFS", 1, 0, 0, 2560, 1600, 1280, 800);
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -10154,6 +10369,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"MEMBWATOM", mem_bw_atom},
     {"CLKTWIN", clk_twin},
     {"MPOKMT", mpo_kmt},
+    {"STRETCHWIN", stretch_win}, {"STRETCHFS", stretch_fs},
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
     {"RC57C", step_rc57c}, {"RC57U", step_rc57u}, {"RC57M", step_rc57m}, {"RC59G", step_rc59g}, {"RC63G", rc63_gravitymark_stream}, {"RC89S", rc89_stream_capacity},
