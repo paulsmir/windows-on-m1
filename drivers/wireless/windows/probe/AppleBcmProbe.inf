@@ -1,0 +1,58 @@
+;
+; AppleBcmProbe.inf - milestone M2 (docs/drivers/wifi-bt/DESIGN.md).
+; Read-only BCM4378 chip-ID probe for the J313 Wi-Fi PCI function.  Not a network
+; driver: Class=System on purpose, no NDIS keys, no firmware.  Replaced by the
+; WiFiCx driver (Class=Net) at milestone M4.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=11/12/2026,0.0.1.0
+CatalogFile=AppleBcmProbe.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmProbe.sys = 1,,
+
+[Manufacturer]
+%ProviderName%=AppleBcmProbeModels,NTarm64.10.0...22000
+
+; Exact Wi-Fi function only.  The Bluetooth function (DEV_5F69) stays driverless.
+[AppleBcmProbeModels.NTarm64.10.0...22000]
+%AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4425
+
+[AppleBcmProbe_Install.NT]
+CopyFiles=AppleBcmProbe_CopyFiles
+
+[AppleBcmProbe_CopyFiles]
+AppleBcmProbe.sys
+
+[AppleBcmProbe_Install.NT.Services]
+AddService=AppleBcmProbe,0x00000002,AppleBcmProbe_Service
+
+[AppleBcmProbe_Service]
+DisplayName=%AppleBcmProbe.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleBcmProbe.sys
+
+[AppleBcmProbe_Install.NT.Wdf]
+KmdfService=AppleBcmProbe,AppleBcmProbe_WdfSection
+
+[AppleBcmProbe_WdfSection]
+KmdfLibraryVersion=1.33
+
+[Strings]
+ProviderName="public_windows"
+DiskName="AppleBcmProbe Installation Disk"
+AppleBcmProbe.DeviceDesc="Apple BCM4378 Wi-Fi (identification probe)"
+AppleBcmProbe.ServiceDesc="Apple BCM4378 identification probe"

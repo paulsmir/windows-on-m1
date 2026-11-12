@@ -1,0 +1,293 @@
+# J313 Wi-Fi and Bluetooth under Windows — scope and architecture
+
+Status 2026-11-12: **design + offline first-milestone tooling only.  Nothing in this
+document has run on hardware.**  Hardware work on new drivers starts only after the
+GPU result is within 5 % of macOS (user rule; the GPU architect session announces it).
+
+Evidence labels used below: **OBSERVED** (reproducible observation on a machine),
+**SOURCE** (current source in a named file), **DOC** (official documentation/headers),
+**HYPOTHESIS** (explicitly unverified; each has a checkpoint that settles it).
+
+## 0. Sources inspected
+
+| Source | What it settled |
+|---|---|
+| `m1n1_windows/src/pcie.c` (MIT) | APCIE RC/PHY/port bring-up sequence, fuse copy, tunables, PERST release, link-up polling, `pcie_shutdown()` |
+| `m1n1_windows/src/hv.c:181` | `hv_init()` calls `pcie_shutdown()` — every guest launch today starts with the PCIe ports in reset |
+| `m1n1_windows/src/hv_pci.c`, `hv_autonomous_runtime.c:444`, `hv_autonomous_layout.generated.h:53` | the guest's only PCI segment is an **emulated** QEMU-NVMe at ECAM `0x690000000` — the real APCIE ECAM address |
+| `m1n1_windows/src/hv_vgic.c:93-131` | precedent: m1n1 programs `dart-usb1` with a static guest-IPA→PA view (32-bit IOVA, high-RAM aliases) before xHCI DMA |
+| `m1n1_windows/src/kboot.c:734-1013` | ADT → FDT for Linux: `/chosen mac-address-wifi0/bluetooth0` (BT byte-swapped), `/arm-io/wlan wifi-antenna-sku-info` bytes 8..15 = antenna SKU, `wifi-calibration-msf`, `/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}` |
+| `m1n1_windows/src/dcp.c:767-785`, `smc.c` | precedent: m1n1 drives an SMC GPIO power rail (`smc_write_u32(gpio_key, 0x800001)`) from an ADT `function-*` reference |
+| Asahi `arch/arm64/boot/dts/apple/t8103.dtsi:1666-1790`, `t8103-jxxx.dtsi:217-234`, `t8103-j313.dts:52-58` (local copy) | PCIe node, DARTs, IRQs, windows, port00 children `pci14e4,4425`@`0,0` and `pci14e4,5f69`@`0,1`, `pwren-gpios = <&smc_gpio 13>`, PERST `pinctrl_ap 152`, board type `apple,shikoku` |
+| Mu `AppleSiliconPciPlatformDxe` (+ header; Asahi-derived, GPL-2.0 portion) | APCIE port register map: `PORT_INTSTAT 0x100` (INTx = bits 0..3, link up/down 12/14), `PORT_INTMSK/SET/CLR 0x104/0x108/0x10c`, `PORT_MSICFG 0x124`, `PORT_RID2SID 0x828`, `PORT_PERST 0x814`; driver is **not** in the J313 FDF and has no `pwren` handling |
+| Mu `MacBookAirMid2020Pkg/AcpiTables/{DSDT.asl,DSDTAnsDirect.asl,MCFG.aslc}` (branch `feature/j313-mu-gpu-ans-direct`) | `PCI0` (PNP0A08, bus 0..0, 512 MB window at `0x400000000`, `_PRT` dev0 INTA→GSIV 64) and MCFG at `0x690000000` are present in **every** J313 profile including ANS-DIRECT; Mu has no ADT access (`SmbiosInfoDxe` "TODO: add ADT") |
+| Linux brcmfmac (local copy in a 4.9 Android tree, ISC licence) `firmware.c`, `pcie.c`, `chip.c`, `include/chipcommon.h`, `soc.h` | NVRAM text→image contract, BAR0 backplane window (cfg `0x80`, 4 KiB), `SI_ENUM_BASE 0x18000000`, chip-ID layout, msgbuf/commonring/flowring protocol structure.  **This copy predates BCM4378 and all Apple additions** |
+| macOS `/usr/share/firmware/{wifi,bluetooth}` on the host Mac (macOS 27.0.1, 26A434) — names and NVRAM format only, nothing copied into the repo | file grammar, symlink aliasing, J313 board set; see §6 |
+| macOS 15.7.8 J313 kernelcache (local, `.local/reference/macos-kernelcache-j313-15.7.8`) | contains `com.apple.driver.AppleBCMWLANCoreV3`, `AppleConvergedIPCOLYBTControl`, `AppleBluetoothModule`, `IOPCIFamily` for later behaviour RE (not yet analysed) |
+| WDK/SDK 26100 headers (local `.local/reference/winsdk26100/km`): `wificx/1.2/wificx.h`, `wditypes.hpp`, `dot11wificxintf.h`, `netcx/`, `bthxddi.h` | WiFiCx device/adapter model (`WIFI_DEVICE_CONFIG{WdiVersion, SendCommand, CreateAdapter}`), WDI message inventory (23 TASK / 35 SET / 8 GET / 51 INDICATION ids), BthX transport DDI (`IOCTL_BTHX_{GET,SET}_VERSION/QUERY_CAPABILITIES/WRITE_HCI/READ_HCI`) |
+
+**Not available locally** (needed before the corresponding milestone; downloading them
+needs the user's permission): Asahi `drivers/pci/controller/pcie-apple.c`, current
+`drivers/net/wireless/broadcom/brcm80211/brcmfmac/` (BCM4378/Apple support: OTP
+parsing, firmware-name building, random seed, BCA/TCM layout), `drivers/bluetooth/hci_bcm4377.c`,
+`drivers/iommu/apple-dart.c`, asahi-installer `firmware/wifi.py`+`bluetooth.py`,
+Microsoft WiFiCx/BthX driver samples, and a live J313 ADT dump of `/arm-io/apcie*`,
+`/arm-io/dart-apcie*`, `/arm-io/wlan`, `/arm-io/bluetooth`.
+
+## 1. Inventory: what the repository has today
+
+- **No wireless work exists.** `git log --all` has no commit mentioning wifi, wlan,
+  bcm, brcm or bluetooth; no ADT capture in `tests/fixtures`, `config/` or
+  `investigation/artifacts` contains the `wlan`, `bluetooth` or `apcie` nodes.
+- **PCIe host:** m1n1 can bring the real APCIE up (`pcie_init`, used by kboot and the
+  `P_PCIE_INIT` proxy op) but **shuts it down before every guest** (`hv_init`).  The
+  guest's PCI0/MCFG describe one bus at the real ECAM address, and m1n1 traps that
+  window to emulate an NVMe controller (`hv_pci.c`, stage `HV_AUTONOMOUS_STAGE_PCI_NVME`).
+- **What Windows sees for the wireless chip today: nothing.** The real port is in reset
+  and the ECAM is emulated, so `PCI\VEN_14E4&DEV_4425/5F69` cannot enumerate.
+- **DMA:** precedent for m1n1-owned static DART views (xHCI).  No DART for APCIE is
+  touched by m1n1 in the guest path.
+- **Interrupts:** m1n1 routes reviewed AIC lines to vSPIs (AGX, AppleInput, emulated
+  NVMe INTx).  No APCIE route.  The vGIC has no ITS/MSI frame, so guest MSI is not
+  available.
+- **Per-machine data (MACs, calibration, antenna SKU):** m1n1 already parses them for
+  Linux; nothing carries them to Mu/ACPI/Windows.
+
+## 2. WINDOWS CONTRACT
+
+**Wi-Fi.** New Windows 11 Wi-Fi drivers use **WiFiCx** (NetAdapterCx + WDI), KMDF.
+`WifiDeviceInitConfig` → `WifiDeviceInitialize(WIFI_DEVICE_CONFIG{WdiVersion,
+SendCommand, CreateAdapter})`; control is WDI TLV messages delivered to
+`EvtWifiDeviceSendCommand` and completed with `WifiRequestComplete`; unsolicited events
+go up with `WifiDeviceReceiveIndication`; the data path is NetAdapterCx packet/fragment
+rings (`netcx/`), with `WifiAdapterInitAddTxDemux` for per-peer/WMM queues
+(DOC: `wificx/1.2/wificx.h`).  WDI is a full-MAC model: the device does scanning,
+association, and (optionally) the 4-way handshake; Windows' WLAN service owns profiles,
+the supplicant and SAE unless the driver offloads them.  Station mode that can join a
+WPA2-Personal network minimally needs (from the WDI id inventory, to be confirmed
+against the WiFiCx sample before M4): device capabilities, `WDI_TASK_OPEN/CLOSE`,
+`WDI_TASK_CREATE_PORT`, `WDI_TASK_SCAN` + `WDI_INDICATION_BSS_ENTRY_LIST`,
+`WDI_TASK_CONNECT` + association indications, `WDI_SET_ADD_CIPHER_KEYS` /
+`DELETE_CIPHER_KEYS`, `WDI_TASK_DISCONNECT`, link-state and statistics indications,
+EAPOL frames through the data path, `WDI_TASK_DOT11_RESET`, and the country/regulatory
+`WDI_SET_*` used by the WLAN service.  WPA3-Personal adds host SAE (driver transmits/
+receives SAE auth frames, `WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED` family) or an offload;
+PMF (802.11w) is mandatory for WPA3.  Power: `D0Entry/D0Exit`, NetAdapter power
+offloads and wake sources are optional for connectivity but required for Modern
+Standby quality.
+
+**Bluetooth.** Windows has no inbox transport for a PCIe Bluetooth function.  The
+supported route is the **Bluetooth extensible transport (BthX)**: a vendor transport
+bus driver owns the hardware and enumerates a child PDO for Microsoft's `BthMini`
+(compatible ID `MS_BTHX_BTHMINI`), which talks HCI to it through
+`IOCTL_BTHX_GET_VERSION/SET_VERSION/QUERY_CAPABILITIES/WRITE_HCI/READ_HCI` with
+`BTHX_HCI_READ_WRITE_CONTEXT{DataLen, Type, Data}` (DOC: `km/bthxddi.h`).  Windows
+then runs the full host stack (bthport, profiles, pairing UI) unchanged.
+
+**PCI.** `pci.sys` needs a PNP0A08 root with `_OSC`, an MCFG ECAM range claimed by a
+PNP0C02, `_CRS` bus range and memory windows, and `_PRT` (or MSI) for interrupts
+(SOURCE: the existing PCI0 comments record each of these as hardware-learned
+requirements).  A function driver receives translated BARs and an interrupt resource;
+DMA addresses come from a WDF DMA enabler and are guest IPAs, because the guest has no
+IOMMU description.
+
+**What cannot be reused from Linux structure:** cfg80211/mac80211/nl80211 glue
+(`cfg80211.c` ~5 k lines in the old tree), netdev/NAPI, Linux firmware loader and
+request_firmware fallback naming, bcm47xx NVRAM, Linux IRQ-domain/MSI and the
+pcie-apple irqchip, the hci_bcm4377 hci_dev glue.  Reusable as *behaviour*: the
+PCIe bus/backplane protocol, firmware download and boot handshake, msgbuf rings and
+flowrings, fwil iovar/event formats, OTP parsing, the BT IPC ring protocol.  No code is
+copied (brcmfmac is ISC and could be reviewed for reuse later; hci_bcm4377 and
+pcie-apple are GPL-2.0 and cannot be).
+
+## 3. HARDWARE / ASAHI CONTRACT
+
+| Item | Value | Evidence |
+|---|---|---|
+| Chip | Broadcom BCM4378, combo Wi-Fi + BT on one PCIe device | SOURCE t8103-jxxx.dtsi; OBSERVED macOS dir `C-4378__s-B1` holds the only `shikoku` files |
+| Wi-Fi function | `14e4:4425`, bus 1 dev 0 fn 0 behind root port 0 | SOURCE dtsi `wifi@0,0` `reg = <0x10000 ...>`; NVRAM `devid=0x4425` (OBSERVED) |
+| BT function | `14e4:5f69`, bus 1 dev 0 fn 1 | SOURCE dtsi `bluetooth@0,1` |
+| Board | `shikoku` (`brcm,board-type = "apple,shikoku"`) | SOURCE t8103-j313.dts |
+| Chip revision dir | macOS 27.0.1 ships `shikoku` only under `C-4378__s-B1` | OBSERVED host Mac dry run (§6) |
+| APCIE ECAM / RC / port0 | `0x690000000` (16 MB) / `0x680000000` / `0x681000000` | SOURCE dtsi `reg`; m1n1 pcie.c ADT index table |
+| Bus range | 0..3; port00 bus 1 | SOURCE dtsi |
+| Memory windows | 64-bit pref `0x6a0000000` +512 MB (identity); 32-bit non-pref PCI `0xc0000000` → CPU `0x6c0000000` +1 GB (**translated**) | SOURCE dtsi `ranges` |
+| IRQs | port0 `AIC 695`, port1 698, port2 701 (level); DART0 `AIC 696`; MSI `AIC 704..735` edge via the APCIE MSI block | SOURCE dtsi |
+| INTx | per-port `PORT_INTSTAT[3:0]`, masks at `0x104/0x108/0x10c`, chained under the port IRQ | SOURCE Mu header (Asahi-derived) |
+| DART | `pcie0_dart_0` @ `0x681008000`, `iommu-map 0x100 → dart_0 sid 1` (bus 1 → SID 1); RID→SID programmed through `PORT_RID2SID 0x828` | SOURCE dtsi + Mu header |
+| Port power | `pwren-gpios = <&smc_gpio 13>` (SMC GPIO); PERST# `pinctrl_ap 152` and/or `PORT_PERST 0x814` | SOURCE dtsi; m1n1 releases only the port register PERST |
+| Per-machine data | `/chosen mac-address-wifi0`, `mac-address-bluetooth0` (byte-reversed for BT), `/arm-io/wlan wifi-antenna-sku-info[8..15]`, `wifi-calibration-msf`, `/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}` | SOURCE m1n1 kboot.c |
+| Wi-Fi firmware set | per board: `<board>[-<ant>].trx` (firmware), `.clmb` (CLM regulatory blob, `BLOB` header), `.txcb` (TX-cap blob, `BLOB` header), `P-<board>[-<ant>]_M-<module>_V-<vendor>__m-<ver>.txt` (NVRAM) | OBSERVED |
+| Firmware selection inputs | board (platform), antenna SKU (ADT), module/vendor/version (chip OTP, read by the driver) | SOURCE m1n1 kboot.c + file grammar; OTP read path HYPOTHESIS until current brcmfmac is read |
+| BT firmware | `BCM4378B1_<ver>_PCIE_macOS_<Board>_OS_<MUR|USI>_<date>.bin`; vendor chosen by OTP | OBSERVED |
+| Wi-Fi host protocol | brcmfmac PCIe "msgbuf": BAR0 backplane window + BAR2 TCM, firmware+NVRAM downloaded to TCM, ARM core released, shared-area handshake, H2D/D2H common rings + per-flow TX rings, doorbell mailbox interrupts | SOURCE old brcmfmac (pre-4378; Apple deltas HYPOTHESIS) |
+| BT host protocol | hci_bcm4377 "converged IPC": host context + transfer/completion rings in host memory over the BT function's BARs, firmware upload, then HCI | HYPOTHESIS (hci_bcm4377.c not local) |
+
+What **m1n1** does today: optional `pcie_init()` (power domain, tunables, PHY clocks,
+fuses, PERST release, link up, speed/width) for Linux; it does not drive `pwren`;
+`hv_init` undoes it.  What **Asahi Linux** does additionally: `pcie-apple` re-runs the
+port bring-up including `pwren`, programs RID2SID and the MSI block, exposes INTx as an
+irqchip; `apple-dart` maps per-device IOVAs; brcmfmac reads OTP, builds firmware names
+from board/module/vendor/version/antenna, uploads trx+NVRAM+CLM+txcap and the ADT
+calibration, then runs msgbuf; hci_bcm4377 loads `brcmbt4378b1-*` firmware and the
+Taurus calibration.
+
+## 4. TRANSLATION
+
+### 4.1 Split and order (decision)
+
+**Two Windows drivers, one shared static library, one platform change set.**
+
+- `AppleBcmWlan.sys` — WiFiCx/NetAdapterCx driver for `PCI\VEN_14E4&DEV_4425`.
+- `AppleBcmBt.sys` — BthX transport bus driver for `PCI\VEN_14E4&DEV_5F69`.
+- `drivers/wireless/common` — firmware name grammar, selection, NVRAM image, chip-ID,
+  manifest reader, firmware-file loader (kernel side at M3).  Portable C, host-tested.
+
+Why two: the functions are separate PCI functions with separate BARs, separate
+firmware, separate IPC protocols and **different Windows class models** (Net vs.
+Bluetooth); a single driver would have to be a bus driver over both functions for no
+gain and would couple Wi-Fi recovery to BT.  What is shared is the platform (port
+power, PERST, DART, INTx routing, ECAM exposure — owned by m1n1/Mu, not by either
+driver) and the firmware staging.  One coupling to resolve: both functions share
+one port, one PERST and one power rail, so function-level reset is the only reset a
+driver may perform on its own (§4.3).
+
+**Order: platform first, then Wi-Fi, then Bluetooth.**  Platform work gates both.
+Wi-Fi first because the msgbuf protocol has a local primary source (old brcmfmac),
+it is the user-visible feature, and the BT protocol source is not yet local.  BT can
+start in parallel once M1 holds, because its driver is independent.
+
+### 4.2 Ownership table
+
+| Concern | m1n1 (EL2) | Mu / ACPI | Windows driver |
+|---|---|---|---|
+| Initialization | port0 power domain, tunables, PHY, `pwren` (SMC GPIO, dcp.c precedent), PERST release, link up, RID2SID for bus 1, INTx mask setup; **not** shut down by `hv_init` in the wireless profile | PCI0 describes the real segment: bus 0..1, windows, `_PRT`, `_DSD` per-function data | chip bring-up: backplane, firmware download, boot handshake |
+| Runtime | traps ECAM: passes bus-1 config through, filters root-port DWC space (`>= 0x700`) and hides ports 1/2 | none | rings, commands, data path |
+| Interrupts | AIC 695 → one level vSPI; INTx status mirrored from `PORT_INTSTAT[3:0]` | `_PRT` maps fn0 INTA / fn1 INT? to that GSIV | WDF interrupt, device-level mailbox ack |
+| DMA | `dart-apcie0` programmed with the guest IPA→PA view (xHCI pattern) before the driver enables bus mastering | `_CCA` | WDF DMA enabler, 32-bit addressing profile (DART input space is 32-bit on t8103 — SOURCE hv_vgic.c comment for t8103 DART) |
+| Power | port stays powered for the boot; D3cold/`pwren` off deferred (needs a guest→EL2 or SMC path) | `_PRW`/`_PR0` deferred | D0/D3hot per function, firmware sleep |
+| Recovery | port re-train / PERST pulse on request (later) | none | function reset + firmware reload; whole-chip reset needs EL2 |
+| Per-machine data | reads ADT (MACs, antenna SKU, calibration) and publishes it to the guest (open decision D-3) | exposes it as `_DSD` on the function nodes | reads it; never hard-codes it |
+
+### 4.3 Differences to resolve
+
+1. **ECAM collision.** The emulated NVMe sits at the real ECAM address.  The wireless
+   profile needs that window for the real RC.  Options: (a) drop the emulated NVMe in
+   the ANS-DIRECT profile (AppleAns binds `APPL0003`, not PCI) if WBT001-pre confirms
+   nothing binds to it; (b) move it to its own segment/ECAM IPA.  Decision belongs to
+   the m1n1/Mu owner; (a) is smaller if valid.
+2. **Translated non-prefetchable window.** BARs that are 64-bit non-prefetchable must
+   live in the bridge's 32-bit window, which on APCIE is translated (PCI `0xc0000000`
+   ↔ CPU `0x6c0000000`).  Windows ARM64 support for an ACPI `_CRS` memory
+   `TranslationOffset` is **unknown** (U-5).  Fallback: m1n1 traps BAR writes and
+   applies the offset, or Mu assigns BARs and Windows keeps them.
+3. **No MSI.** Asahi uses APCIE MSIs; Windows on this vGIC has none.  INTx via the port
+   status is the starting contract; both brcmfmac and the BT protocol tolerate legacy
+   interrupts in Linux (HYPOTHESIS for the BT function until hci_bcm4377 is read).
+4. **IOMMU ownership.** Linux owns the DART per device; Windows cannot (it sees IPAs,
+   not PAs, and has no DART driver), so EL2 owns it statically, like xHCI.
+5. **Firmware location.** Linux reads `/lib/firmware`; Windows cannot read APFS.  The
+   firmware is staged into the guest by a host tool (§6) and read by the driver from a
+   fixed directory; it is never in the signed package.
+6. **Per-machine data path.** Linux gets it in the FDT from m1n1; Mu has no ADT access
+   today.  Needs a new m1n1→guest channel (D-3).
+
+## 5. WHAT IS STILL UNKNOWN
+
+| Id | Unknown | Settled by |
+|---|---|---|
+| U-1 | Live J313 ADT of `/arm-io/apcie`, `pci-bridge0`, `dart-apcie0`, `wlan`, `bluetooth` (incl. the `pwren` function reference name) | WBT000 (proxy, read-only) |
+| U-2 | Whether the WLAN rail is on at iBoot hand-off, i.e. whether `pcie_init()` alone links up to bus 1 | WBT000 |
+| U-3 | Whether anything in Windows binds the emulated NVMe in the ANS-DIRECT profile | WBT001-pre (guest read-only query) |
+| U-4 | Enumeration base and chip-ID word on BCM4378 (`0x18000000`?) and chiprev ↔ `B1` mapping | WBT002 (probe receipt) |
+| U-5 | Windows ARM64 handling of `_CRS` memory `TranslationOffset` | Microsoft documentation read before M1; else WBT001 |
+| U-6 | INTx level semantics at `PORT_INTSTAT` (W1C? mirror of the wire?) and which INTx pin fn1 uses | pcie-apple.c + WBT003 |
+| U-7 | BCM4378 Apple deltas: OTP layout, TCM base/size, random-seed requirement, BAR2 layout, firmware/CLM/txcap upload order | current brcmfmac source (download permission) + macOS kext RE |
+| U-8 | BT IPC protocol, firmware name/format, Taurus calibration upload, dependency on Wi-Fi firmware state | hci_bcm4377.c (download permission) + macOS RE |
+| U-9 | Whether the DART input space limit (32-bit) also applies to `dart-apcie0` | ADT + apple-dart.c |
+| U-10 | Runtime power: who toggles `pwren` for D3cold under Windows | after M5 |
+
+## 6. Firmware on the user's macOS volume (legal acquisition)
+
+The firmware is Apple's, licensed with the user's macOS on the user's Mac.  The design
+never downloads or redistributes it: `tools/wifi_bt/macos_firmware_extract.py` copies,
+on the user's own machine, the files for one board from a macOS system volume the user
+owns into a staging directory **outside** the repository (it refuses an output path
+inside the git worktree), with a SHA-256 manifest.  The staged directory is then copied
+into the Windows guest (`C:\ProgramData\AppleBcm\firmware\`, see `BUILD.md`), the
+same machine and owner.  The signed driver package contains no firmware.
+
+OBSERVED on the host Mac (macOS 27.0.1, `--volume / --dry-run`, nothing copied): 62
+files for `shikoku`/4378 — 45 NVRAM, 5 each of trx/clmb/txcb (antenna variants
+`ID`, `X0`, `X2`, `X3` + generic), 2 BT files (`MUR`, `USI`).  `shikoku.trx` is a
+symlink to `honshu.trx`; antenna variants are symlinks to the generic files; the
+stager dereferences them inside the chip directory only.  The **preferred source is
+the J313's own macOS** (same model, its own install); the host Mac's copy is a
+fallback that needs the user's explicit choice (D-1).
+
+Selection policy (implemented in `bcm_fw.c`, fail closed): firmware/CLM/txcap prefer
+`<board>-<antenna>`, else `<board>`; NVRAM must match board+module+vendor+version
+exactly, antenna-specific first, else generic; no fallback across module, vendor or
+version.  BT: chip+rev+board+vendor exact, highest version wins.  Asahi's own fallback
+order is not yet verified (U-7) — any looser rule must cite it.
+
+## 7. Milestones and falsifiable checkpoints
+
+Every hardware step needs its own preregistered EXPERIMENTS entry; BEFORE texts for
+the first three are in `BEFORE_EXPERIMENTS.md`.
+
+| M | Goal | Smallest checkpoint | Recovery |
+|---|---|---|---|
+| M0 | Facts | WBT000: at `Running proxy`, ADT dump of the five nodes, `pcie_init()`, read bus-1 vendor/device of fn0/fn1 and `PORT_LINKSTS`; then `pcie_shutdown()` | power-cycle to proxy; nothing persistent written |
+| M1 | Windows enumerates both functions | Device Manager / `pnputil /enum-devices` shows `PCI\VEN_14E4&DEV_4425` and `DEV_5F69` with BARs assigned, Code 28 | previous m1n1 + Mu artifacts (ordinary ANS recovery profile) |
+| M2 | Identify the chip from Windows | WBT002: `AppleBcmProbe` receipt `ProbeStatus=1`, `ChipId=0x4378`, `ChipRev` recorded | `pnputil /delete-driver` of the probe; device returns to Code 28 |
+| M3 | Wi-Fi firmware boots | OTP read → selection receipt; TCM download; shared-area handshake within 2 s; firmware version string via one iovar | function reset; else reboot to M2 profile |
+| M4 | Scan | WiFiCx adapter up, `netsh wlan show networks` lists SSIDs | uninstall WLAN driver |
+| M5 | Associate (open, then WPA2-PSK) + DHCP | `ping` the gateway over Wi-Fi with Ethernet/USB unplugged | same |
+| M6 | WPA3-SAE + PMF, roaming, power | join a WPA3-only AP; 1 h soak | same |
+| B1 | BT firmware boots | IPC context up, HCI Reset → Command Complete | uninstall BT driver |
+| B2 | BthMini binds | Bluetooth radio in Settings, discovery lists a device | same |
+| B3 | Pair + HID/A2DP | pair a mouse; audio is a stretch (SCO/A2DP) | same |
+
+## 8. Effort (honest, one engineer, no hardware surprises counted twice)
+
+| Layer | Estimate |
+|---|---|
+| m1n1: wireless profile (keep port0 up, pwren, ECAM trap/filter, INTx reflection, DART view, NVMe relocation) | 3–6 weeks |
+| Mu/ACPI: real PCI0 segment, windows, `_PRT`, `_DSD` data channel | 1–2 weeks (+ D-3 channel 1–2 weeks) |
+| WLAN bus layer (backplane, OTP, TCM download, boot handshake, msgbuf rings, flowrings, interrupts) | 5–8 weeks |
+| WLAN fwil (iovars, events) | 2–3 weeks |
+| WiFiCx/WDI station (capabilities, scan, connect, keys, data path, disconnect, roaming indications) | 8–14 weeks |
+| WPA3/SAE + PMF | 2–4 weeks |
+| Regulatory/CLM, txcap, country | 1–2 weeks |
+| Power (D3, firmware sleep, Modern Standby) | 3–6 weeks |
+| BT IPC transport | 3–6 weeks |
+| BthX bus driver + BthMini integration | 2–3 weeks |
+| **Total to "WPA2 Wi-Fi works"** | **≈ 5–8 months** |
+| **+ usable Bluetooth** | **+ 2–3 months** |
+
+## 9. Delivered offline (this branch)
+
+- `drivers/wireless/common/bcm_fw.{h,c}` — macOS firmware-name grammar, Wi-Fi/BT
+  selection, NVRAM text→image (brcmfmac contract), dotted-version compare.
+- `drivers/wireless/common/bcm_chip.h` — PCI IDs, BAR0 window, chip-ID decode/check.
+- `drivers/wireless/common/tests/` — ASan/UBSan host tests, grammar dump harness.
+- `tools/wifi_bt/macos_firmware_extract.py` — stager with manifest, symlink
+  containment, repository refusal.
+- `tests/test_wifi_bt_firmware.py` — synthetic-tree tests; C/Python grammar agreement.
+- `drivers/wireless/windows/probe/` — M2 KMDF probe + INF + vcxproj (**not built**,
+  no KMDF headers locally) and `BUILD.md`.
+- No m1n1 or Mu change: the M1 platform change depends on U-1..U-3 and D-2.
+
+## 10. Open decisions for the user
+
+- **D-1** Firmware source: the J313's own macOS (preferred; needs the J313 booted into
+  macOS once) or the host Mac's copy.
+- **D-2** ECAM collision: drop the emulated NVMe in the wireless/ANS-DIRECT profile, or
+  move it to its own segment.
+- **D-3** Per-machine data channel (MACs/calibration): m1n1 publishes an ADT-derived
+  block that Mu turns into `_DSD` (production), versus a host tool writing it into the
+  driver's registry key (faster, but a second path).
+- **D-4** Permission to download the missing primary sources (§0 "Not available
+  locally": Asahi Linux files and asahi-installer, roughly tens of MB as a sparse git
+  checkout from github.com/AsahiLinux), needed before M1 (pcie-apple) and M3/B1.

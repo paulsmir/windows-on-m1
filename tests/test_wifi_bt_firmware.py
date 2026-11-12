@@ -1,0 +1,165 @@
+"""J313 Wi-Fi/Bluetooth firmware staging and selection (offline, synthetic inputs only).
+
+Catches: a staged vendor file landing in the repository; a symlink in the macOS
+firmware tree escaping its directory; the Python stager and the C driver code
+disagreeing on the macOS file-name grammar (the driver would then look for a file the
+stager never copied); NVRAM/selection regressions in drivers/wireless/common.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMON = ROOT / "drivers/wireless/common"
+sys.path.insert(0, str(ROOT / "tools/wifi_bt"))
+import macos_firmware_extract as fx  # noqa: E402
+
+NAMES = [
+    "P-shikoku-X3_M-RASP_V-m__m-6.11.txt",
+    "P-shikoku_M-RASP_V-u__m-3.7.txt",
+    "P-atlantisb-ID_M-RASP_V-m__m-6.1.txt",
+    "P-Shikoku_M-RASP_V-m__m-6.1.txt",
+    "P-shikoku_M-RASP_V-m__m-6..1.txt",
+    "shikoku.trx",
+    "shikoku-X0.clmb",
+    "shikoku.txcb",
+    "shikoku-.trx",
+    "shikoku-PlatformConfig.plist",
+    "BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin",
+    "BCM4378B1_24.1.548.4087_UART_macOS_Shikoku_OS_MUR_20251217.bin",
+    "BCM20703-MiniDriver-uart.hex",
+    "20702_8289.dfu",
+]
+
+
+def write(path: Path, data: bytes = b"x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def synthetic_tree(root: Path) -> Path:
+    fw = root / "usr/share/firmware"
+    b1 = fw / "wifi/C-4378__s-B1"
+    write(b1 / "honshu.trx", b"FW-HONSHU")
+    os.symlink("honshu.trx", b1 / "shikoku.trx")
+    os.symlink("shikoku.trx", b1 / "shikoku-X3.trx")
+    write(b1 / "shikoku.clmb", b"CLM")
+    write(b1 / "shikoku.txcb", b"TXCAP")
+    write(b1 / "P-shikoku_M-RASP_V-m__m-6.1.txt", b"boardrev=0x1\n")
+    os.symlink("P-shikoku_M-RASP_V-m__m-6.1.txt", b1 / "P-shikoku-X3_M-RASP_V-m__m-6.1.txt")
+    write(b1 / "P-capri_M-RASP_V-m__m-6.1.txt", b"other board\n")
+    write(b1 / "capri.trx", b"FW-CAPRI")
+    write(fw / "wifi/C-4378__s-B3/shikoku.trx", b"FW-B3")
+    write(fw / "wifi/C-4387__s-C2/shikoku.trx", b"other chip")
+    write(fw / "wifi/shikoku-PlatformConfig.plist", b"plist")
+    write(fw / "bluetooth/BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin", b"BT-M")
+    write(fw / "bluetooth/BCM4378B1_24.1.548.4088_PCIE_macOS_Shikoku_OS_USI_20251217.bin", b"BT-U")
+    write(fw / "bluetooth/BCM4378B1_24.1.548.4081_PCIE_macOS_Capri_OS_MUR_20251217.bin", b"BT-C")
+    write(fw / "bluetooth/BCM4387C2_25.1.1.1_PCIE_macOS_Shikoku_OS_MUR_20251217.bin", b"BT-4387")
+    return fw
+
+
+class CommonC(unittest.TestCase):
+    def test_c_unit_tests(self):
+        r = subprocess.run(["sh", str(COMMON / "tests/run.sh")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("all tests passed", r.stdout)
+
+    def test_python_and_c_grammar_agree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "parse_names"
+            subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror",
+                            str(COMMON / "bcm_fw.c"), str(COMMON / "tests/parse_names.c"),
+                            "-o", str(exe)], check=True)
+            lines = subprocess.run([str(exe), *NAMES], capture_output=True, text=True,
+                                   check=True).stdout.splitlines()
+        self.assertEqual(len(lines), len(NAMES))
+        for name, line in zip(NAMES, lines):
+            py = fx.parse_name(name)
+            if line == "none":
+                self.assertIsNone(py, name)
+                continue
+            kind, board, ant, module, vendor, version, chip, chiprev, date = line.split("|")
+            self.assertIsNotNone(py, name)
+            self.assertEqual(py["kind"], kind, name)
+            self.assertEqual(py["board"], board, name)
+            self.assertEqual(py.get("antenna", ""), ant, name)
+            self.assertEqual(py.get("module", ""), module, name)
+            self.assertEqual(py.get("vendor", ""), vendor, name)
+            self.assertEqual(py.get("version", ""), version, name)
+            self.assertEqual(py.get("chip", ""), chip, name)
+            self.assertEqual(py.get("chiprev", ""), chiprev, name)
+            self.assertEqual(py.get("date", ""), date, name)
+
+
+class Stager(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.fw = synthetic_tree(self.tmp / "vol")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_board_and_chip_filter_and_aliases(self):
+        out = self.tmp / "stage"
+        m = fx.stage(self.fw, "shikoku", "4378", out, repo_root=self.tmp / "repo")
+        rels = sorted(f["relpath"] for f in m["files"])
+        self.assertEqual(rels, [
+            "bluetooth/BCM4378B1_24.1.548.4087_PCIE_macOS_Shikoku_OS_MUR_20251217.bin",
+            "bluetooth/BCM4378B1_24.1.548.4088_PCIE_macOS_Shikoku_OS_USI_20251217.bin",
+            "wifi/C-4378__s-B1/P-shikoku-X3_M-RASP_V-m__m-6.1.txt",
+            "wifi/C-4378__s-B1/P-shikoku_M-RASP_V-m__m-6.1.txt",
+            "wifi/C-4378__s-B1/shikoku-X3.trx",
+            "wifi/C-4378__s-B1/shikoku.clmb",
+            "wifi/C-4378__s-B1/shikoku.trx",
+            "wifi/C-4378__s-B1/shikoku.txcb",
+            "wifi/C-4378__s-B3/shikoku.trx",
+        ])
+        by = {f["relpath"]: f for f in m["files"]}
+        self.assertEqual(by["wifi/C-4378__s-B1/shikoku.trx"]["alias_of"], "honshu.trx")
+        self.assertEqual(by["wifi/C-4378__s-B1/shikoku-X3.trx"]["alias_of"], "honshu.trx")
+        self.assertEqual((out / "wifi/C-4378__s-B1/shikoku-X3.trx").read_bytes(), b"FW-HONSHU")
+        self.assertFalse((out / "wifi/C-4378__s-B1/shikoku.trx").is_symlink())
+        self.assertEqual(by["wifi/C-4378__s-B3/shikoku.trx"]["fields"]["chiprev"], "B3")
+        import hashlib
+        self.assertEqual(by["wifi/C-4378__s-B3/shikoku.trx"]["sha256"],
+                         hashlib.sha256(b"FW-B3").hexdigest())
+        disk = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(disk["schema"], fx.SCHEMA)
+        self.assertEqual(disk["files"], m["files"])
+
+    def test_refuses_staging_inside_repository(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        with self.assertRaisesRegex(fx.StageError, "inside the repository"):
+            fx.stage(self.fw, "shikoku", "4378", repo / "fw", repo_root=repo)
+
+    def test_refuses_escaping_and_absolute_symlinks(self):
+        b1 = self.fw / "wifi/C-4378__s-B1"
+        os.symlink("../C-4378__s-B3/shikoku.trx", b1 / "shikoku-X0.trx")
+        with self.assertRaisesRegex(fx.StageError, "escapes"):
+            fx.stage(self.fw, "shikoku", "4378", None)
+        os.unlink(b1 / "shikoku-X0.trx")
+        os.symlink("/etc/hosts", b1 / "shikoku-X0.trx")
+        with self.assertRaisesRegex(fx.StageError, "absolute"):
+            fx.stage(self.fw, "shikoku", "4378", None)
+
+    def test_missing_board_fails_closed(self):
+        with self.assertRaisesRegex(fx.StageError, "no Wi-Fi firmware"):
+            fx.stage(self.fw, "kyushu", "4378", None)
+
+    def test_dry_run_cli_copies_nothing(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/wifi_bt/macos_firmware_extract.py"),
+                            "--firmware-root", str(self.fw), "--dry-run"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["board"], "shikoku")
+
+
+if __name__ == "__main__":
+    unittest.main()
