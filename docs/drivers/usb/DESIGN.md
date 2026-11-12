@@ -74,6 +74,7 @@ Evidence class: **P** = proven from source and/or live trace; **H** = hypothesis
 | USB-D6 | Mu passes the **result** of the DWC3 init, cast to `NON_DISCOVERABLE_DEVICE_INIT`, as the init callback.  On success that is `NULL` (works); on failure it is `(VOID *)EFI_DEVICE_ERROR`, which `NonDiscoverablePciDeviceIo.c:1801` calls → jump to `0x8000000000000007`. | P: `AppleUsbTypeCBringupDxe.c:166-205, 258-264`. | Reliability: a DWC3 that fails its identity check crashes the firmware instead of being skipped. | Mu (**fixed** on branch, section 6) |
 | USB-D7 | DSDT and m1n1 hard-code port 2 (`0x502280000`, AIC 857, `dart-usb1`) while the proxy port is a launch choice (`iodev`).  If m1n1 ever runs its proxy on port 2, Windows is handed m1n1's controller. | P: `DSDT.asl:169`, `hv_vgic.c:47-51,116`; H: today's launchers always use port 1. | Reliability/security hazard. | m1n1 contract (refuse launch) + Mu (generate from ADT) |
 | USB-D8 | USB 2.0 only: the PIPE mux is left on the dummy PHY; USB3 needs ATC tunables from the ADT and the full mode switch. | P: `usb.c:usb_phy_bringup`; Asahi `atc.c` header ("without these only USB2 operation is possible"). | Performance (USB Ethernet and disks run at 480 Mb/s). | m1n1 **[shared with TB/DP]** |
+| USB-D10 | `tps6598x_command` compares CMD1 with `0x21434d44`, but `i2c_smbus_read32()` assembles bytes little-endian, so the controller's "!CMD" answer reads `0x444d4321` (Linux tipd `INVALID_CMD`); the poll has no bound. | P: m1n1 `src/tps6598x.c:17,64-71`, `src/i2c.c:185`; found by the TB/DP session. | Reliability: an unknown or rejected 4CC (e.g. `SSPS` at boot) hangs m1n1 forever. | m1n1 (**fixed** on branch: `3b446d56`, regression test `tests/tps6598x_cmd_test.c`, RED with the old constant) |
 | USB-D9 | No `_UPC/_PLD`; no D-state description (`_S0W`, `_PR0/_PR3`); controller is never powered down. | P: `DSDT.asl:157-177`. | Power; Windows shows ports as internal/unknown. | Mu/ACPI |
 
 ### 1.3 Precise threat statement (what an attacker reaches today)
@@ -216,6 +217,72 @@ Differences between the expectations:
   before Mu starts (it already powers PHY/DART/DRD there), Mu keeps only the
   non-discoverable registration.
 
+### 4.1 Architect decision 2026-11-12: one port driver per Type-C port
+
+Decision: the end-state owner of a port is **one port driver** (this session's);
+USB hot-plug and DisplayPort alternate mode are two consumers of the same event
+source; the xHCI function is the port driver's child, not a static ACPI device.
+
+How this design implements it, layer by layer:
+
+* **Windows port driver `AppleTypeCPort.sys`** (KMDF, binds `ACPI\APPL0007`) is the
+  single policy owner.  It is a **UrsCx client**: UrsCx is Microsoft's documented
+  bus-driver mechanism for exactly this — it enumerates the host child
+  `URS\APPL0007&HOST` (inbox `USBXHCI` via `Include/Needs usbxhci.inf`) with
+  resources handed down by `EvtUrsFilterRemoveResourceRequirements`, and removes it
+  on `UrsReportHardwareEvent(Detach)` before calling `EvtUrsSetRole(None)`.  A
+  hand-written child PDO would have to re-implement this resource hand-down
+  (memory + interrupt arbitration) for no gain.
+* It consumes the CD3217 state from the EL2 mailbox, decides the PHY mode
+  (USB2/USB3/DP/USB3+DP + orientation), asks m1n1 for it, and controls the xHCI child
+  lifetime around every mode change.  DP alt-mode events go to AppleAgx over the
+  private interface the TB/DP session defined (`axd_altmode.h`; see the shared note).
+* **m1n1** keeps hardware ownership of the CD3217 I2C bus, the ATC PHY, DWC3 globals
+  and DART (section 4 table) and enforces the hardware ordering: a PHY request is
+  refused while the xHCI window is guest-visible; the guest's release is bounded by a
+  timeout.  Until the port driver registers (Mu, early boot, today's bench) m1n1
+  applies the EL2 USB-host policy so the bench keeps its input; registration switches
+  the port to guest-managed (`hv_typec_set_guest_managed`, `hv_typec_on_guest_request`,
+  m1n1 `aba29628`).
+
+Checked against Microsoft's Type-C model (WDK 26100 `km/ucm/1.0`, Learn UCM/URS
+pages): **no contradiction**.  UcmCx 1.0 exports only connector creation,
+`TypeCAttach/Detach`, current advertisement, data/power direction, PD state, source
+caps and charging state — it has **no alternate-mode interface**, and on desktop
+"communication between the class extension and the role-switch drivers is
+optional".  So UCM neither owns DP alt mode nor the xHCI lifetime; URS owns the
+lifetime, and alt mode is outside the documented model either way (UCSI systems do it
+in EC firmware).  A UcmCx client may be added later inside the same driver package for
+Settings/charging notifications (`UcmConnectorTypeCAttach` with partner type and
+current); whether one WDFDEVICE may be both a UcmCx and a UrsCx client is not
+documented, so the plan keeps UCM optional (UNKNOWN 10).
+
+Answer to TB/DP question U12 (flipped cable on today's USB): today's guest USB is
+USB2-only (PIPE on the dummy PHY, `usb.c:usb_phy_bringup`); USB2 D+/D- do not depend
+on orientation, so a flipped cable changes nothing today.  Orientation matters from
+U6 (USB3) and for DP, where it is part of every `PHY_ON` request (`plan.flipped`).
+
+### 4.2 AP GPIO block (keyboard pin 195 and CD3217 interrupt pin 106)
+
+Owner on the bench today: **Windows AppleInput**.  Mu `J313AppleInput.asl.inc`
+(Mu `4ffc4744`, lines 14-17) gives `APPL0001` the whole AP GPIO block
+`0x23C100000 + 0x100000`; m1n1 identity-maps it (`src/hv_apple_input.c:112`) and
+level-routes its group-0 parent AIC 330 to vINTID 865 (`hv_apple_input.c:120`);
+`AppleInput.sys` maps it (`drivers/apple-input/windows/src/device.c:204`) and
+read-modify-writes pin 195 (`src/gpio.c:15-20`), acknowledging IRQs at
+`0x800 + 0x40*group + 4*(pin>>5)` (`apple_input_hw.c:20-22`).  Pin 106 is untouched
+by anybody today because m1n1 masks all CD3217 interrupts.
+
+Register-level the two pins do not collide (pin 106 config at `+0x1a8`, IRQ word 3;
+pin 195 config at `+0x30c`, IRQ word 6, both W1C per bit), but they share one 16 KiB
+stage-2 page, so EL2 cannot grant one without the other, and if pin 106 were left
+in IRQ mode in group 0 a CD3217 assertion would raise the keyboard's vINTID 865.
+Proposal: **m1n1 owns the block** (it already owns the parent IRQ demux); the
+guest gets a trapped page-0 view that passes pin 195's config word and its bit in
+the group status/mask words and is RAZ/WI elsewhere; m1n1 sets pin 106 to input with
+IRQ off and polls its data bit (section 5.3).  Cost: one trap per keyboard IRQ ack,
+to be measured in U3.  Architect's decision.
+
 ## 5. Target design
 
 1. **Stage-2 ownership (fixes D1).**  m1n1 builds a deny list from the ADT
@@ -252,9 +319,14 @@ Differences between the expectations:
    change; the virtual SPI is asserted while `EVENT_SEQ != ACK_SEQ`), `0x10 ACK_SEQ`
    (guest writes), `0x14 GUEST_ROLE` (guest writes 0 none / 1 host after
    `EvtUrsSetRole` returns; writing 0 is the "released" signal), `0x18 FLAGS`
-   (bit0 flipped, bit1 USB3).  Windows `AppleUsbRoleSwitch.sys` (KMDF + UrsCx):
-   on `HOST ready` → `UrsReportHardwareEvent(PortTypeDfp)`; on `none/unsupported`
+   (bit0 flipped, bit1 USB3).  Windows `AppleTypeCPort.sys` (KMDF + UrsCx, section 4.1):
+   in EL2-managed mode, on `HOST ready` → `UrsReportHardwareEvent(PortTypeDfp)`; on `none/unsupported`
    → `UrsReportHardwareEvent(Detach)`; `EvtUrsSetRole(role)` writes `GUEST_ROLE`.
+   Guest-managed registers (section 4.1): `0x1c DRIVER_PRESENT` (guest writes 1 to
+   take policy, 0 to return it to EL2), `0x20 CD3217_STATUS`, `0x24 CD3217_DATA_STATUS`,
+   `0x28 CD3217_POWER_STATUS` (raw, read-only), `0x2c PHY_REQUEST` (bits 2:0 mode
+   0 off/1 USB2/2 USB3/3 DP/4 USB3+DP, bit 8 host, bit 9 flipped, bit 31 go),
+   `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused, 3 failed).
    The host child is enumerated only after EL2 reports host-ready, so `USBXHCI` never
    sees a half-initialised controller.
 5. **Mu**: stop programming `dart-usb*` (m1n1 owns it), keep the DWC3 registration for
@@ -268,9 +340,15 @@ Differences between the expectations:
 | m1n1 | branch `usb/typec-dma-policy` from `882985fb47bc` (in `.local/usb-m1n1`) | `src/hv_usb_typec.{c,h}` (Type-C state machine), `src/hv_usb_dma_policy.{c,h}` (strict DART window, pointer validation, legacy rule for comparison); not yet linked into the hypervisor | `tests/hv_usb_typec_test.c` (10 scenarios incl. the reported replug), `tests/hv_usb_dma_policy_test.c`; `./tests/run_host_tests.sh hv_usb_typec_test hv_usb_dma_policy_test` |
 | Mu | branch `usb/xhci-bringup-fix` from `4ffc47444fce` (in `.local/usb-mu`) | D6 fix: init synchronously, register only on success, no callback | not compiled here (no Mu build environment offline) |
 
+m1n1 additionally: `3b446d56` fixes USB-D10 (`src/tps6598x_cmd.{c,h}`,
+`tests/tps6598x_cmd_test.c`); `aba29628` adds the guest-managed policy (section 4.1)
+with two more scenarios (DP entry/exit restarts xHCI; request validation).  All new
+m1n1 sources pass `clang -target aarch64-none-elf -fsyntax-only -Wall -Werror` with
+the m1n1 include flags.
+
 Not implemented yet (needs the builder or the bench): wiring the deny hooks, strict
 DART and the Type-C executor into `hv_autonomous_runtime.c`/`hv_vgic.c`; ACPI
-`URS1`; the Windows `AppleUsbRoleSwitch` driver (KMDF headers are not local).
+`URS1`; the Windows `AppleTypeCPort` driver (KMDF headers are not local).
 
 Build recipe (when allowed):
 
@@ -299,8 +377,9 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 | U1 | m1n1: **observe-only** — log CD3217 `STATUS/DATA_STATUS/INT_EVENT1` of both ports and DART `ERROR` registers each second; no writes except restoring the interrupt mask set | poll reports the boot-time hub on port 2 (`PLUG_PRESENT`, `DATA_STATUS.USB2`, DFP) once per second with no I2C errors; a replug behind the hub leaves it unchanged; boot, input and SSH identical to the previous bench run (the Type-C replug that reproduces D2 is in U5, because the hub carries input and network) | known-good m1n1; nothing else changed |
 | U2 | m1n1: strict DART window (LOW alias only) + pointer validation in **log** mode | boot to desktop with hub; zero "pointer outside window" lines, zero DART faults, SSH + input alive for 30 min | known-good m1n1 |
 | U3 | m1n1: RAZ/WI deny hooks over the D1 list + DART lock | same as U2 plus: from the guest, a read of `0x502f00100` (dart-usb1 TCR0) returns 0 and a write is logged and ignored (one PowerShell `\\.\PhysicalMemory`-free probe via the existing KMD diag IOCTL or KD); USB still works | known-good m1n1 |
-| U4 | Windows `AppleUsbRoleSwitch` + ACPI `URS1` (Mu FD), m1n1 Type-C executor active, **hub left attached during boot** | boot: one attach plan, USBXHCI on `URS\APPL0007&HOST`, input + SSH alive; then plug a stick into port 2 **with the hub removed** is not yet tried | known-good FD + m1n1; PnP removal of the package |
+| U4 | Windows `AppleTypeCPort` (EL2-managed mode only, `DRIVER_PRESENT` stays 0) + ACPI `URS1` (Mu FD), m1n1 Type-C executor active, **hub left attached during boot** | boot: one attach plan, USBXHCI on `URS\APPL0007&HOST`, input + SSH alive; then plug a stick into port 2 **with the hub removed** is not yet tried | known-good FD + m1n1; PnP removal of the package |
 | U5 | hot-plug test (no new code) | at the desktop: unplug the hub from port 2 (input and SSH drop by construction; observation continues through the m1n1 log on the port-1 proxy), plug a USB stick directly, then the hub again; pass = stick enumerates, hub input and SSH return without reboot, 20 cycles, zero forced teardowns | automatic: the next attach rebuilds the controller; if SSH does not return within 60 s, reboot through the proxy into the known-good m1n1 + FD |
+| U5b | `DRIVER_PRESENT = 1`: the port driver takes policy (no new hardware path; same steps requested by the guest) | U5 repeated with identical results; EL2 log shows guest requests and zero refusals | write 0 from KD / driver unload returns policy to EL2 |
 | U6 | USB3 mode (ATC tunables) **[shared with TB/DP]** | `DATA_STATUS.USB3` partner enumerates at SuperSpeed | U5 artefacts |
 
 ## 8. WHAT IS STILL UNKNOWN
@@ -327,6 +406,11 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
    USB stages only take the USB-exclusive pages.
 9. CD3217 Apple debug VDM exposure (section 1.3) and TBT/USB4 DMA once the TB/DP
    session brings up ACIO **[shared with TB/DP]**.
+
+10. Whether one KMDF device object can be a client of both UrsCx and UcmCx; if
+    not, UCM (optional on desktop) gets its own devnode in the same package.
+11. AP GPIO single owner (section 4.2) is an architect decision; the trap cost per
+    keyboard IRQ ack is unmeasured.
 
 WHY CLEAN RECONSTRUCTION: not applicable (no GPU admission boundary); this is a new
 component.
