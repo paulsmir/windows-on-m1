@@ -10358,6 +10358,14 @@ static int stretch_fs(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
     return stretch_present(device, "STRETCHFS", 1, 0, 0, 2560, 1600, 1280, 800);
 }
 
+/* FULLFS (CUR-1 pointer scene, architect 2026-11-13): STRETCHFS unscaled - the same borderless full-panel popup
+ * with the visible arrow cursor, buffer 2560x1600, so DWM can show it as the lone application plane while a
+ * synthetic pointer moves over it. */
+static int full_fs(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    (void)queue; (void)fence; (void)base;
+    return stretch_present(device, "FULLFS", 1, 0, 0, 2560, 1600, 2560, 1600);
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -10369,7 +10377,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"MEMBWATOM", mem_bw_atom},
     {"CLKTWIN", clk_twin},
     {"MPOKMT", mpo_kmt},
-    {"STRETCHWIN", stretch_win}, {"STRETCHFS", stretch_fs},
+    {"STRETCHWIN", stretch_win}, {"STRETCHFS", stretch_fs}, {"FULLFS", full_fs},
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
     {"RC57C", step_rc57c}, {"RC57U", step_rc57u}, {"RC57M", step_rc57m}, {"RC59G", step_rc59g}, {"RC63G", rc63_gravitymark_stream}, {"RC89S", rc89_stream_capacity},
