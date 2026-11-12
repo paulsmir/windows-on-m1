@@ -27,7 +27,9 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
      never committed; the evidence file records property names, lengths and hashes);
   2. `p.pcie_init()`; record the m1n1 console lines (`pcie: ... port 0 ...`);
   3. read `PORT_LINKSTS` (`port0 + 0x208`) and ECAM dwords at bus 1 dev 0 fn 0/1
-     offset 0 (`0x690000000 + (1<<20) + (fn<<12)`) and the class/revision dwords;
+     offset 0 (`0x690000000 + (1<<20) + (fn<<12)`), the class/revision dword (0x08),
+     the interrupt line/pin dword (0x3c; pin = byte 0x3d) and the capability list
+     from 0x34 (look for MSI id 0x05) — settles U-6/U-11 (does BT need MSI);
   4. `p.pcie_shutdown()`.
 - Expected: LINKSTS bit 0 = 1; fn0 dword `0x442514e4`, fn1 dword `0x5f6914e4`.
 - Failure criterion: link timeout in `pcie_init` or all-ones config reads → rail off,
