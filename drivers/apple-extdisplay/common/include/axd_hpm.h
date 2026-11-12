@@ -16,9 +16,19 @@
  *   - POWER_STATE = 0x20, 0 = S0 (active); "SSPS" with data byte 0 requests
  *     S0.
  *
- * Deliberately NOT encoded here: the meaning of individual interrupt bits and
- * of the data/DP status registers.  They are not in any local primary source;
- * see config/j313-hpm-cd3217-candidates.json and DESIGN.md U1.
+ * Status registers and Apple (CD321x) interrupt bits (source: Asahi Linux
+ * drivers/usb/typec/tipd/{core.c,tps6598x.h} at 77cb8f2, GPL-2.0, read for
+ * behaviour only; register facts, no code):
+ *   - STATUS 0x1a (4 bytes): bit 0 plug present, bit 4 plug upside down;
+ *   - DATA_STATUS 0x5f (4 bytes): bit 5 USB3, bit 8 DP connection, bits 11:10
+ *     DP pin assignment, bit 14 HPD IRQ, bit 15 HPD level (CD321x), bit 16
+ *     Thunderbolt, bit 23 USB4 (CD321x); the spec pin assignment is
+ *     (bits 11:10 << 1) | bit 5: 0 = E, 1 = F, 2 = C, 3 = D, 4 = A, 6 = B;
+ *   - DP_SID_STATUS 0x58 (17 bytes): mode status, status TX/RX, configure,
+ *     mode data VDOs;
+ *   - INT_EVENT1 Apple bits: 1 plug, 8 status, 9 power status, 10 data status;
+ *   - CMD1 reads "!CMD" (little-endian 0x444d4321) for an unknown command.
+ * Not yet observed on J313 hardware (TBX-S0).
  */
 #ifndef AXD_HPM_H
 #define AXD_HPM_H
@@ -33,6 +43,28 @@
 #define AXD_HPM_REG_INT_MASK1 0x16u
 #define AXD_HPM_REG_INT_CLEAR1 0x18u
 #define AXD_HPM_REG_POWER_STATE 0x20u
+#define AXD_HPM_REG_STATUS 0x1au
+#define AXD_HPM_REG_POWER_STATUS 0x3fu
+#define AXD_HPM_REG_DP_SID_STATUS 0x58u
+#define AXD_HPM_REG_DATA_STATUS 0x5fu
+#define AXD_HPM_DP_SID_STATUS_SIZE 17u
+#define AXD_HPM_CMD_INVALID_LE 0x444d4321u
+
+#define AXD_HPM_INT_PLUG_EVENT 1u
+#define AXD_HPM_INT_STATUS_UPDATE 8u
+#define AXD_HPM_INT_POWER_STATUS_UPDATE 9u
+#define AXD_HPM_INT_DATA_STATUS_UPDATE 10u
+
+#define AXD_HPM_STATUS_PLUG_PRESENT (1u << 0)
+#define AXD_HPM_STATUS_UPSIDE_DOWN (1u << 4)
+#define AXD_HPM_DATA_USB3 (1u << 5)
+#define AXD_HPM_DATA_DP_CONNECTION (1u << 8)
+#define AXD_HPM_DATA_DP_PIN_SHIFT 10u
+#define AXD_HPM_DATA_DP_PIN_MASK 0x3u
+#define AXD_HPM_DATA_HPD_IRQ (1u << 14)
+#define AXD_HPM_DATA_HPD_LEVEL (1u << 15)
+#define AXD_HPM_DATA_TBT_CONNECTION (1u << 16)
+#define AXD_HPM_DATA_USB4_CONNECTION (1u << 23)
 
 #define AXD_HPM_IRQ_WIDTH 9u
 #define AXD_HPM_IRQ_BITS (AXD_HPM_IRQ_WIDTH * 8u)
@@ -110,5 +142,28 @@ void AxdHpmIrqSet(uint8_t bitmap[AXD_HPM_IRQ_WIDTH], uint32_t bit);
 bool AxdHpmIrqPending(const uint8_t event[AXD_HPM_IRQ_WIDTH],
                       const uint8_t mask[AXD_HPM_IRQ_WIDTH],
                       uint8_t pending[AXD_HPM_IRQ_WIDTH]);
+
+/* Port state decoded from STATUS and DATA_STATUS. */
+typedef struct AXD_HPM_PORT_STATUS {
+  bool PlugPresent;
+  bool Flipped;
+  bool Usb3;
+  bool Dp;
+  uint8_t PinLetter; /* 'A'..'F', 0 when no DP or an undefined encoding */
+  bool HpdLevel;
+  bool HpdIrq;
+  bool Thunderbolt;
+  bool Usb4;
+} AXD_HPM_PORT_STATUS;
+
+void AxdHpmDecodeStatus(uint32_t status, uint32_t dataStatus,
+                        AXD_HPM_PORT_STATUS *out);
+
+/* Normalized events (axd_altmode.h AXD_EVENT) implied by the change from
+ * `prev` to `cur`, in delivery order.  Returns the number written (<= max). */
+struct AXD_EVENT;
+uint32_t AxdHpmStatusToEvents(const AXD_HPM_PORT_STATUS *prev,
+                              const AXD_HPM_PORT_STATUS *cur, uint8_t port,
+                              struct AXD_EVENT *events, uint32_t max);
 
 #endif

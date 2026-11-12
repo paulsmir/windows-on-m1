@@ -17,7 +17,9 @@
  * Inputs are normalized port events; the decoding of controller registers
  * into these events lives with the port-controller driver.  Outputs are an
  * ordered list of actions for the owners of the PHY, crossbar, DCPEXT and the
- * WDDM target.  The teardown order never changes PHY mode under a live link.
+ * WDDM target.  The teardown order never changes PHY mode under a live link,
+ * and every PHY mode change is bracketed by UsbStop/UsbStart because the ATC
+ * PHY cannot switch modes while DWC3 is running (Asahi dwc3-apple.c).
  */
 #ifndef AXD_ALTMODE_H
 #define AXD_ALTMODE_H
@@ -65,7 +67,9 @@ typedef struct AXD_EVENT {
 
 typedef enum AXD_ACTION_KIND {
   AxdActPhyMode = 1,   /* Port, Value = AXD_PHY_MODE, Value2 = flipped */
-  AxdActUsbLanes,      /* Port, Value = 1 if SuperSpeed remains usable */
+  AxdActUsbStop,       /* Port: the USB controller must release the PHY
+                          (DWC3/xHCI down) before the mode changes */
+  AxdActUsbStart,      /* Port, Value = 1 if SuperSpeed is usable after it */
   AxdActXbarRoute,     /* Port, Value = crossbar DFP endpoint (= ATC index),
                           Value2 = DFP port (0 = native atcN-dpphy) */
   AxdActXbarRelease,   /* Port */

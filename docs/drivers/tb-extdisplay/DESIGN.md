@@ -1,6 +1,7 @@
 # External display over USB-C (DP alternate mode) and Thunderbolt on J313
 
-Status: design + offline implementation, 2026-11-12. Nothing in this document
+Status: design + offline implementation, 2026-11-12; revised the same day
+after the Asahi `atcphy`/`tipd` sources were fetched (decision D1). Nothing in this document
 has run on hardware. No experiment has been launched; the preregistration
 drafts are in [HARDWARE_PLAN.md](HARDWARE_PLAN.md) and the build/install recipe
 in [BUILD.md](BUILD.md).
@@ -37,7 +38,8 @@ in [BUILD.md](BUILD.md).
 | Live J313 ADT | ANSDART001-R3 capture `.worktrees/ans-native/.local/ans-native/ANSDART001-R3/adt.bin` | sha256 `d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733`; extracted to [config/j313-tb-extdisplay.json](../../../config/j313-tb-extdisplay.json) by [tools/tb_extdisplay/extract_contract.py](../../../tools/tb_extdisplay/extract_contract.py) |
 | Asahi device tree | `.local/reference/asahi-linux-asahi` `arch/arm64/boot/dts/apple/t8103.dtsi`, `t8103-jxxx.dtsi`, `t8103-j313.dts` | commit 77cb8f2 |
 | Asahi DCP driver | `.local/reference/asahi-linux-dcp` `drivers/gpu/drm/apple/{dcp.c,dptxep.[ch],apple_drv.c,iomfb.c}` (GPL-2.0-only OR MIT) | commit 6ba0637 (2026-11-05) |
-| Asahi atcphy / tipd / thunderbolt | **not in the local sparse snapshot** (`drivers/phy/apple/atc.c`, `drivers/usb/typec/tipd/*`); fetching them is a download (open decision D1) | — |
+| Asahi atcphy / tipd / dwc3-apple | fetched 2026-11-12 with user permission (D1) from the snapshot's own origin commit into `/Volumes/pwdev/public_windows/.local/reference-tbx/asahi-linux-77cb8f2/` (`SOURCE.txt`, `SHA256SUMS`): `drivers/phy/apple/{atc.c,dptx.[ch]}` (GPL-2.0 OR BSD-2-Clause), `drivers/usb/typec/tipd/{core.c,i2c.c,tps6598x.h}` (GPL-2.0), `drivers/usb/dwc3/dwc3-apple.c` (GPL-2.0), `Documentation/devicetree/bindings/phy/apple,atcphy.yaml` | AsahiLinux/linux 77cb8f2 |
+| Asahi Thunderbolt / ACIO | no driver in the tree at 77cb8f2 | — |
 | m1n1 | `m1n1_windows` `src/{usb.c,tps6598x.[ch],i2c.c,kboot_atc.c,display.c,dcp.c,dcp/dptx_port_ep.[ch],dcp/dptx_phy.c,hv.c}`, `proxyclient/m1n1/fw/dcp/dcpav.py`, `proxyclient/experiments/{dcpext_iboot.py,i2c.py}` | gitlink c6d10e04 |
 | Mu | `mu/Silicon/Apple/AppleSiliconPkg/Drivers/AppleUsbTypeCBringupDxe`, `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DSDT.asl` (XHC1) | mu f1ef718e08 |
 | GPU KMD (read only) | `drivers/apple-agx/render-admission/src/{display.c,lifecycle.c}` on `gpu/memory-latency` | 9ed2b0eb1 |
@@ -185,15 +187,33 @@ addresses agree with Asahi `t8103.dtsi` (checked by
    Alt Mode). Pin assignment C or E gives four DP lanes and leaves USB 2.0
    only; D gives two DP lanes plus USB SuperSpeed. HPD level and IRQ_HPD
    arrive as DP Status/Attention messages that the HPM firmware reflects in
-   its registers and interrupt bits (bit map unknown, U1).
+   its registers. Source-verified (tipd, CD321x variant): STATUS 0x1a bit 0
+   plug present, bit 4 upside down; DATA_STATUS 0x5f bit 5 USB3, bit 8 DP,
+   bits 11:10 pin assignment (spec letter = `(bits11:10 << 1) | bit5`:
+   0 E, 1 F, 2 C, 3 D, 4 A, 6 B), bit 14 HPD IRQ, bit 15 HPD level, bit 16
+   Thunderbolt, bit 23 USB4; DP_SID_STATUS 0x58 (17 bytes: mode status +
+   status TX/RX, configure, mode data VDOs); Apple interrupt bits 1 plug, 8
+   status, 9 power status, 10 data status. Linux reacts to the interrupt by
+   clearing the events, reading STATUS, then DATA_STATUS (+ DP_SID_STATUS when
+   DP is connected), and debounces mode changes by 500 ms.
 2. **Host learns** through the GPIO 106 interrupt + I2C reads
    (`INT_EVENT1`/`INT_MASK1`/`INT_CLEAR1`, 9 bytes; `CMD1`/`DATA1` 4CC
    mailbox; `POWER_STATE`, `SSPS`) - the verified subset in m1n1.
 3. **PHY**: the ATC PHY is switched from USB3 to USB3+DP(2) or DP(4) with the
    cable orientation. In Asahi this is the `atcphy` `mode-switch` /
    `orientation-switch` driven by the Type-C mux framework
-   (`TYPEC_DP_STATE_C` etc.); the register sequence lives in
-   `drivers/phy/apple/atc.c`, which is not local (U2). The lane tunables
+   (`TYPEC_DP_STATE_C` etc.). `atc.c` defines the modes OFF, USB2, USB3,
+   USB3_DP, TBT, USB4, DP; pin C/E -> DP (4 lanes), D -> USB3_DP (2 lanes),
+   every other pin -> OFF. The sequence (power on, tunables, t8103 ACIOPHY
+   override steps, DP AUX enable in the `lpdptx` block, CIO3PLL clocks, lane
+   mode + crossbar protocol per orientation, PHY reset release) and the link
+   rate programming (`atcphy_dp_configure`, RBR..HBR3 table, AUSPLL APB
+   commands) are in that file. The Linux DP PHY ops reject `set_lanes` and
+   `set_voltages`: on ATC ports lanes follow the mode and drive settings are
+   not programmed into the PHY. **Hard constraint (dwc3-apple.c): the PHY may
+   not change mode while DWC3 is running**; bring-up order is PHY mode ->
+   DWC3 core -> PIPE switched to the USB3 PHY -> xHCI, and teardown is the
+   reverse. The lane tunables
    `tunable_DP_LN{0,1}_AUSPMA_TX_TOP` from the ADT are applied after a cable
    connects (m1n1 `kboot_atc.c` table).
 4. **Crossbar**: `atcN-dpxbar` selects which DFP port of the ATC (0 = native
@@ -223,6 +243,10 @@ From the local snapshot (sources, not memory):
   nodes present and enabled in `t8103-jxxx.dtsi`); HDMI on M2-family machines
   through `dcpext` + `lpdptx` (`apple,connector-type`, `dp2hdmi` GPIOs,
   `dptx_phy > 3` comment in `dptxep.c`).
+* `atcphy` (in tree): USB2/USB3/USB3+DP/DP/USB4/TBT modes for t8103 and
+  t8122, DP link rates up to HBR3, orientation switch.
+* `tipd` (in tree): CD321x interrupts, DATA_STATUS decoding, DP and
+  Thunderbolt/USB4 alternate modes reported to the Type-C mux.
 * Not wired for M1 in this snapshot: `dcpext` in `t8103.dtsi` is
   `status = "disabled"` and has no `phys`, `mux-controls`, `apple,dptx-phy`
   or `mux-index`; no `t8103-*` board enables it. The DCP driver already
@@ -231,9 +255,10 @@ From the local snapshot (sources, not memory):
   the DRM connector's `oob_hotplug_event`, i.e. from the Type-C DP alt-mode
   driver).
 * Thunderbolt/USB4: no ACIO/NHI driver or node in the snapshot.
-* From memory, not verified locally: Asahi's USB-C display support for M1/M2
-  laptops was experimental work outside the main tree, and Thunderbolt was
-  not supported. Treat as hypothesis; D1 resolves it.
+* So on Linux at 77cb8f2 the Type-C side (HPM decoding, PHY DP modes) and the
+  DCP side (DPTX endpoint, Type-C mux hook) both exist, but the t8103 device
+  tree does not connect them; whether that combination has run on an M1
+  laptop is not shown by these sources.
 
 m1n1 proxyclient's `dcpext_iboot.py` (M2-era experiment) uses a different
 remote-port encoding (`unit | port << 4 | 1 << 8`) and different command
@@ -251,11 +276,10 @@ other; this design follows them (U5 keeps the conflict open until TBX-S1).
 * Does not touch on J313: `dcpext`, `dispext0`, `display-crossbar0`,
   `atcN-dpxbar`, ACIO, `apciec*`. Whether `dcpext` firmware is running after
   iBoot on J313 without an external display is unknown (U7).
-* Latent m1n1 issue (for the m1n1 owner, not fixed here): `tps6598x_command`
-  polls `CMD1` with no iteration bound and compares against `0x21434d44`,
-  which as a little-endian read is the byte string "DMC!", while commands are
-  written in string order ("SSPS"). If the controller answers "!CMD" in
-  string order the error is never detected and the loop never ends. The
+* m1n1 defect (for the m1n1 owner, not fixed here): `tps6598x_command`
+  polls `CMD1` with no iteration bound and compares against `0x21434d44`
+  (bytes "DMC!"); Linux tipd uses `INVALID_CMD == 0x444d4321` (bytes "!CMD").
+  An unknown command therefore makes m1n1 spin forever instead of failing. The
   sequencer in this branch bounds the poll and treats both byte orders, and
   any value other than 0 or the command itself, as failure (U1c).
 
@@ -303,17 +327,19 @@ and contradicts the existing ownership split; it is not recommended.
 | Interrupts | DCPEXT mailbox (AIC 466-469), `dispext0` lines, raises broker IRQ to KMD | GpioInt for HPM | broker IRQ (existing line) | GPIO 106 level IRQ | - |
 | DMA | `dart-dcpext`, `dart-dispext0` mappings of guest surfaces | - | surface allocation (as for panel) | none | - |
 | Power | `dispext0` PS, ATC PS; DCP display power | `_PSx` none initially | target power via broker | HPM power state | - |
-| Recovery | tear down link, release crossbar, PHY back to USB on broker reset; never leave lanes in DP after guest loss | - | TDR path drops external target | re-read HPM state after reset | teardown order (HPD low -> release -> crossbar -> target -> PHY) |
+| Recovery | tear down link, release crossbar, PHY back to USB on broker reset; never leave lanes in DP after guest loss | - | TDR path drops external target | re-read HPM state after reset | teardown order (HPD low -> release -> crossbar -> target -> USB stop -> PHY -> USB start) |
 
 #### Event flow (cold plug and hot plug are the same path)
 
 1. HPM interrupt -> port driver reads/decodes -> `AxdEvAttach`,
    `AxdEvDpConfigure('C'|'D'|'E')`, `AxdEvHpd(level, irq)`, `AxdEvDpExit`,
    `AxdEvDetach` -> private interface -> KMD.
-2. KMD runs `AxdControllerHandle` and forwards actions: `PhyMode`,
+2. KMD runs `AxdControllerHandle` and forwards actions: `UsbStop`,
+   `PhyMode`, `UsbStart` (always in that order),
    `XbarRoute`, `DptxConnect(0x8000 | atc << 4)`, `DptxHpd`, `DptxIrqHpd`,
-   `DptxRelease`, `XbarRelease` -> broker requests; `UsbLanes` -> back to the
-   port driver (pin C/E removes SuperSpeed from that port); `Target` ->
+   `DptxRelease`, `XbarRelease` -> broker requests; `UsbStop`/`UsbStart` ->
+   the owner of the port's USB controller (pin C/E leaves only USB 2.0;
+   `UsbStart.Value` says whether SuperSpeed is back); `Target` ->
    `DxgkCbIndicateChildStatus`.
 3. m1n1 executes broker requests, services DCPEXT AP calls with `axd_dptx`
    and the ATC DP PHY backend, and reports the link result
@@ -428,28 +454,51 @@ manager protocol, and a project decision to fund a multi-month effort. Until
 then: USB-C DP alt mode monitors, USB-C docks in DP alt mode, and USB devices
 work; Thunderbolt-only displays and docks do not.
 
+### 3.8 Consequence of the DWC3 constraint for Windows (new, needs D6)
+
+Windows today runs the inbox xHCI driver on `XHC1` (port 1) continuously,
+on a PHY that m1n1 set to USB mode once at boot. Entering or leaving DP
+alt mode (and, per `atc.c`, any orientation change, which selects a swapped
+crossbar protocol) requires: stop xHCI and DWC3, switch the PHY, restart.
+An ACPI-described `XHC1` cannot be stopped and restarted on demand by another
+driver. Options for the USB session and the architect:
+
+1. **Bus-driver model (recommended):** the port-controller driver enumerates
+   the xHCI controller as its own child PDO (same MMIO/interrupt resources,
+   removed from the DSDT) and surprise-removes / re-enumerates it around each
+   PHY change. This matches the Linux role-switch model.
+2. Keep `XHC1` in ACPI and accept that DP alt mode is only entered at boot
+   (cold plug; m1n1 sets the PHY before Windows starts) - smaller, but no
+   hot plug.
+3. m1n1 switches the PHY under a running guest xHCI - rejected: it violates
+   the `dwc3-apple` contract and the ownership split.
+
 ## 4. WHAT IS STILL UNKNOWN
 
 | Id | Unknown | Resolves it | Blocks |
 |---|---|---|---|
-| U1 | HPM register/bit map for data status, DP pin assignment, HPD level, IRQ_HPD, and the interrupt-event bits; Apple HPM firmware may differ from TI parts | TBX-S0 snapshots (+ S0b), or fetched `tipd` source (D1) | port driver decoding |
-| U1c | Byte order of "!CMD" in `CMD1` | fetched `tipd` source (D1); observing it on hardware needs a write, which TBX-S0 forbids | m1n1 fix |
-| U2 | ATC PHY DP / USB3+DP mode register sequence, orientation, lane tunables, rate and drive programming in the `lpdptx` block | `drivers/phy/apple/atc.c` (D1) and TBX-S1 | S1 |
-| U3 | Maximum DP link rate of the J313 ATC PHY (HBR2 or HBR3) | D1 source, macOS S0b, TBX-S1 | max link rate reply |
-| U4 | Meaning of drive-settings fields 5/7 (swing / pre-emphasis is a hypothesis) | TBX-S1 AP-call trace | PHY drive programming |
+| U1 | ~~HPM bit map~~ **resolved from source** (tipd, section 2.2; `config/j313-hpm-cd3217-candidates.json` v2, `AxdHpmDecodeStatus`). Remaining: hardware confirmation, and whether DATA_STATUS bit 14 HPD IRQ is latched or must be taken from the DP Status VDO in DP_SID_STATUS | TBX-S0 | - |
+| U1c | ~~"!CMD" byte order~~ **resolved from source**: little-endian 0x444d4321; m1n1 is wrong | - | m1n1 fix |
+| U2 | ~~ATC PHY DP sequence~~ **available in source** (`atc.c`); a port into m1n1 is still to be written and run | TBX-S1 | S1 |
+| U3 | Max DP link rate: `atc.c` has an HBR3 configuration and accepts 8100; not yet observed on J313 | TBX-S1 | max link rate reply |
+| U4 | Meaning of drive-settings fields 5/7; Linux does not program them into the ATC PHY at all | TBX-S1 AP-call trace | none for ATC |
 | U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (Asahi/m1n1 C vs proxyclient experiment) | TBX-S1 VALIDATE_CONNECTION echo | S1 |
 | U6 | Does the HPM enter DP alt mode on its own, or does it need host commands (m1n1's `i2c.py` used `SWDF`/`SWSr`)? | TBX-S0 with monitor attached | port driver |
 | U7 | `dcpext` state after iBoot on J313 (firmware loaded? running? IOMFB ABI version as internal 13.5?) | TBX-S1 first step (RTKit hello) | S1 |
 | U8 | Absence of an inbox interface to forward alt-mode HPD to a WDDM driver; EDID block rules | full WDK docs on the builder | S2/S3 interface |
-| U9 | Whether DP pin D (USB3 + DP2) disturbs the guest's `XHC1` | TBX-S3 | S3 |
+| U9 | ~~Does DP disturb `XHC1`?~~ **yes, by contract**: every PHY mode change needs DWC3/xHCI down (3.8) | D6 | S2/S3 |
+| U12 | How the current Windows USB3 on port 1 copes with cable orientation, given m1n1 configures the PHY once (for the USB session) | USB session | - |
 | U10 | DP audio path | audio session | S5 |
 
 ## Open decisions
 
-* **D1** Download permission: fetch `drivers/phy/apple/atc.c`,
-  `drivers/usb/typec/tipd/{core.c,tps6598x.h}` (and any Asahi
-  DP-alt-mode/Thunderbolt branch) into the local reference snapshot.
-  Resolves U1, U1c, U2, U3 offline.
+* **D1** ~~Download permission~~ granted 2026-11-12 and done (see Sources).
+* **D6** xHCI lifecycle around PHY mode changes (3.8): bus-driver model,
+  boot-time-only DP, or other - USB session + architect.
+* **D7** Licence: `atc.c` is `GPL-2.0 OR BSD-2-Clause`, so its PHY sequence
+  may be ported into m1n1 (MIT) under BSD-2-Clause terms with the copyright
+  notice kept, after the licence and compatibility review AGENTS.md requires;
+  `tipd` and `dwc3-apple` are GPL-2.0 only - facts only, no code.
 * **D2** Architect: accept the hypervisor-owned display path (3.1) and the
   broker extension (3.5), or choose a guest-owned `dcpext`.
 * **D3** Owner of shared AP GPIO controller MMIO (AppleInput vs HPM IRQ pin
@@ -463,8 +512,8 @@ work; Thunderbolt-only displays and docks do not.
 
 | File | Purpose |
 |---|---|
-| `drivers/apple-extdisplay/common/include/axd_hpm.h`, `src/axd_hpm.c` | HPM 4CC command sequencer (transport-free, bounded poll, fail-closed) and 9-byte interrupt bitmaps |
-| `.../axd_altmode.[ch]` | DP alt-mode policy for two ports and one pipe: pin assignments, PHY modes, crossbar, DPTX, target actions, teardown order, arbitration |
+| `drivers/apple-extdisplay/common/include/axd_hpm.h`, `src/axd_hpm.c` | HPM 4CC command sequencer (transport-free, bounded poll, fail-closed), 9-byte interrupt bitmaps, STATUS/DATA_STATUS decoder and status-diff -> normalized events |
+| `.../axd_altmode.[ch]` | DP alt-mode policy for two ports and one pipe: pin assignments, PHY modes bracketed by USB stop/start, crossbar, DPTX, target actions, teardown order, arbitration |
 | `.../axd_dptx.[ch]` | DCP DPTX remote-port word, link-rate codes, AP-call responder with PHY operations |
 | `tools/tb_extdisplay/adt.py`, `extract_contract.py` | stdlib ADT parser and sanitized contract extractor (`/arm-io` ranges translation) |
 | `config/j313-tb-extdisplay.json` | J313 contract generated from the live ADT |

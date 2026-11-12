@@ -41,6 +41,14 @@ uint32_t AxdPhyModeDpLanes(AXD_PHY_MODE mode) {
   return mode == AxdPhyDp4 ? 4u : mode == AxdPhyUsb3Dp2 ? 2u : 0u;
 }
 
+/* The ATC PHY must not change mode while the USB controller drives it. */
+static void SetPhy(AXD_ACTIONS *a, uint8_t port, AXD_PHY_MODE mode,
+                   bool flipped, bool superspeed) {
+  Emit(a, AxdActUsbStop, port, 0, 0);
+  Emit(a, AxdActPhyMode, port, mode, flipped);
+  Emit(a, AxdActUsbStart, port, superspeed, 0);
+}
+
 static bool IsDpState(AXD_PORT_STATE s) {
   return s == AxdPortDpConfigured || s == AxdPortDpPipeBusy ||
          s == AxdPortDpLinkPending || s == AxdPortDpActive ||
@@ -131,16 +139,14 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
     p->Usb3Partner = event->B != 0;
     p->PhyMode = p->Usb3Partner ? AxdPhyUsb3 : AxdPhyUsb2;
     p->State = AxdPortUsb;
-    Emit(actions, AxdActPhyMode, port, p->PhyMode, p->Flipped);
-    Emit(actions, AxdActUsbLanes, port, p->Usb3Partner, 0);
+    SetPhy(actions, port, p->PhyMode, p->Flipped, p->Usb3Partner);
     return AxdOk;
 
   case AxdEvDetach:
     if (p->State == AxdPortDetached)
       return AxdOk;
     ReleasePipe(ctl, port, actions);
-    Emit(actions, AxdActPhyMode, port, AxdPhyOff, 0);
-    Emit(actions, AxdActUsbLanes, port, 0, 0);
+    SetPhy(actions, port, AxdPhyOff, false, false);
     ResetPort(p);
     return AxdOk;
 
@@ -154,9 +160,8 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
     p->PinAssignment = (uint8_t)event->A;
     p->PhyMode = mode;
     p->State = AxdPortDpConfigured;
-    Emit(actions, AxdActPhyMode, port, mode, p->Flipped);
-    Emit(actions, AxdActUsbLanes, port,
-         mode == AxdPhyUsb3Dp2 && p->Usb3Partner, 0);
+    SetPhy(actions, port, mode, p->Flipped,
+           mode == AxdPhyUsb3Dp2 && p->Usb3Partner);
     return AxdOk;
 
   case AxdEvHpd:
@@ -190,8 +195,7 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
     p->PinAssignment = 0;
     p->PhyMode = p->Usb3Partner ? AxdPhyUsb3 : AxdPhyUsb2;
     p->State = AxdPortUsb;
-    Emit(actions, AxdActPhyMode, port, p->PhyMode, p->Flipped);
-    Emit(actions, AxdActUsbLanes, port, p->Usb3Partner, 0);
+    SetPhy(actions, port, p->PhyMode, p->Flipped, p->Usb3Partner);
     return AxdOk;
 
   case AxdEvLinkResult:

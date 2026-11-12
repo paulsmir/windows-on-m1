@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "axd_hpm.h"
+#include "axd_altmode.h"
 
-/* "!CMD" as bytes in register order and the byte-reversed form m1n1 compares
- * against (m1n1 tps6598x.c TPS_CMD_INVALID read as little-endian u32).  Which
- * one the J313 controller returns is not yet observed (DESIGN.md U1c); both
- * are failures, so accepting either cannot turn an error into success. */
+/* "!CMD" in register byte order is the controller's answer to an unknown
+ * command (Linux tipd INVALID_CMD == 0x444d4321 read little-endian).  m1n1
+ * compares against the byte-reversed value; that form is treated as a
+ * failure too, which cannot turn an error into success. */
 static const uint8_t kInvalid[4] = {'!', 'C', 'M', 'D'};
 static const uint8_t kInvalidReversed[4] = {'D', 'M', 'C', '!'};
 
@@ -169,4 +170,73 @@ bool AxdHpmIrqPending(const uint8_t event[AXD_HPM_IRQ_WIDTH],
     any = any || pending[i] != 0;
   }
   return any;
+}
+
+void AxdHpmDecodeStatus(uint32_t status, uint32_t dataStatus,
+                        AXD_HPM_PORT_STATUS *out) {
+  static const uint8_t kPin[8] = {'E', 'F', 'C', 'D', 'A', 0, 'B', 0};
+  uint32_t spec;
+
+  if (out == NULL)
+    return;
+  out->PlugPresent = (status & AXD_HPM_STATUS_PLUG_PRESENT) != 0;
+  out->Flipped = (status & AXD_HPM_STATUS_UPSIDE_DOWN) != 0;
+  out->Usb3 = (dataStatus & AXD_HPM_DATA_USB3) != 0;
+  out->Dp = (dataStatus & AXD_HPM_DATA_DP_CONNECTION) != 0;
+  spec = (((dataStatus >> AXD_HPM_DATA_DP_PIN_SHIFT) & AXD_HPM_DATA_DP_PIN_MASK)
+          << 1) |
+         (out->Usb3 ? 1u : 0u);
+  out->PinLetter = out->Dp ? kPin[spec] : 0;
+  out->HpdLevel = out->Dp && (dataStatus & AXD_HPM_DATA_HPD_LEVEL) != 0;
+  out->HpdIrq = out->Dp && (dataStatus & AXD_HPM_DATA_HPD_IRQ) != 0;
+  out->Thunderbolt = (dataStatus & AXD_HPM_DATA_TBT_CONNECTION) != 0;
+  out->Usb4 = (dataStatus & AXD_HPM_DATA_USB4_CONNECTION) != 0;
+}
+
+static uint32_t Push(AXD_EVENT *events, uint32_t n, uint32_t max,
+                     AXD_EVENT_KIND kind, uint8_t port, uint32_t a,
+                     uint32_t b) {
+  if (n < max) {
+    events[n].Kind = kind;
+    events[n].Port = port;
+    events[n].A = a;
+    events[n].B = b;
+  }
+  return n + 1;
+}
+
+uint32_t AxdHpmStatusToEvents(const AXD_HPM_PORT_STATUS *prev,
+                              const AXD_HPM_PORT_STATUS *cur, uint8_t port,
+                              AXD_EVENT *events, uint32_t max) {
+  uint32_t n = 0;
+  bool prevDp, curDp, prevHpd;
+
+  if (prev == NULL || cur == NULL || (events == NULL && max != 0))
+    return 0;
+  if (prev->PlugPresent && !cur->PlugPresent) {
+    n = Push(events, n, max, AxdEvDetach, port, 0, 0);
+    return n <= max ? n : max;
+  }
+  if (!cur->PlugPresent)
+    return 0;
+  if (!prev->PlugPresent)
+    n = Push(events, n, max, AxdEvAttach, port, cur->Flipped, cur->Usb3);
+
+  /* DP counts only with a pin assignment the policy can act on. */
+  prevDp = prev->PlugPresent && prev->Dp && prev->PinLetter != 0;
+  curDp = cur->Dp && cur->PinLetter != 0;
+  prevHpd = prevDp && prev->HpdLevel;
+  if (prevDp && (!curDp || cur->PinLetter != prev->PinLetter)) {
+    n = Push(events, n, max, AxdEvDpExit, port, 0, 0);
+    prevHpd = false;
+  }
+  if (curDp && (!prevDp || cur->PinLetter != prev->PinLetter))
+    n = Push(events, n, max, AxdEvDpConfigure, port, cur->PinLetter, 0);
+  if (curDp) {
+    if (cur->HpdLevel != prevHpd)
+      n = Push(events, n, max, AxdEvHpd, port, cur->HpdLevel, 0);
+    if (cur->HpdLevel && cur->HpdIrq)
+      n = Push(events, n, max, AxdEvHpd, port, 1, 1);
+  }
+  return n <= max ? n : max;
 }

@@ -155,23 +155,42 @@ class HpmEvidenceMapTests(unittest.TestCase):
         self.assertIn("AXD_HPM_REG_INT_EVENT1 0x14u", header)
         self.assertIn("AXD_HPM_IRQ_WIDTH 9u", header)
 
-    def test_no_policy_field_is_verified_yet(self):
-        # DESIGN.md U1: until TBX-S0 or a fetched primary source verifies them,
-        # every DP/HPD field must stay unusable for policy.
-        for field in self.regmap["fields"]:
-            self.assertNotIn(field["evidence"], hpm_decode.VERIFIED, field["name"])
+    def test_policy_fields_are_source_verified_and_match_c(self):
+        # DESIGN.md U1: resolved from Asahi tipd (D1).  Every field the C
+        # decoder acts on must be verified and carry the same bit position.
+        header = (COMMON / "include/axd_hpm.h").read_text()
+        fields = {(f["register"], f["name"]): f for f in self.regmap["fields"]}
+        expect = {
+            ("STATUS", "plug_present"): "AXD_HPM_STATUS_PLUG_PRESENT (1u << 0)",
+            ("STATUS", "plug_upside_down"): "AXD_HPM_STATUS_UPSIDE_DOWN (1u << 4)",
+            ("DATA_STATUS", "usb3_connection"): "AXD_HPM_DATA_USB3 (1u << 5)",
+            ("DATA_STATUS", "dp_connection"): "AXD_HPM_DATA_DP_CONNECTION (1u << 8)",
+            ("DATA_STATUS", "dp_pin_assignment"): "AXD_HPM_DATA_DP_PIN_SHIFT 10u",
+            ("DATA_STATUS", "hpd_irq"): "AXD_HPM_DATA_HPD_IRQ (1u << 14)",
+            ("DATA_STATUS", "hpd_level"): "AXD_HPM_DATA_HPD_LEVEL (1u << 15)",
+            ("DATA_STATUS", "thunderbolt_connection"): "AXD_HPM_DATA_TBT_CONNECTION (1u << 16)",
+            ("DATA_STATUS", "usb4_connection"): "AXD_HPM_DATA_USB4_CONNECTION (1u << 23)",
+            ("INT_EVENT1", "plug_event"): "AXD_HPM_INT_PLUG_EVENT 1u",
+            ("INT_EVENT1", "status_update"): "AXD_HPM_INT_STATUS_UPDATE 8u",
+            ("INT_EVENT1", "data_status_update"): "AXD_HPM_INT_DATA_STATUS_UPDATE 10u",
+        }
+        for key, define in expect.items():
+            f = fields[key]
+            self.assertIn(f["evidence"], hpm_decode.VERIFIED, key)
+            self.assertIn(define, header)
+            self.assertIn(str(f["bit"]), define, key)
+        self.assertNotIn(fields[("DP_SID_STATUS", "hpd_state_vdo")]["evidence"], hpm_decode.VERIFIED)
 
     def test_decoder_refuses_unverified_fields(self):
-        snap = {"registers": {"0x5f": "0301000000", "0x1a": "01000000"}}
+        snap = {"registers": {"0x5f": "03810000", "0x1a": "11000000"}}
         result = hpm_decode.decode(snap, self.regmap)
-        self.assertEqual(result["decoded"], [])
-        self.assertTrue(any(r["field"] == "dp_connection" for r in result["refused"]))
-        shown = hpm_decode.decode(snap, self.regmap, show_hypothesis=True)
-        values = {r["field"]: (r["value"], r["verified"]) for r in shown["decoded"]}
-        self.assertEqual(values["data_connection"], (1, False))
-        self.assertEqual(values["orientation_flipped"], (1, False))
-        self.assertEqual(values["dp_connection"], (1, False))
-        self.assertNotIn("hpd_level", values)
+        values = {r["field"]: r["value"] for r in result["decoded"]}
+        self.assertEqual(values["data_connection"], 1)
+        self.assertEqual(values["dp_connection"], 1)
+        self.assertEqual(values["hpd_level"], 1)
+        self.assertEqual(values["plug_upside_down"], 1)
+        self.assertTrue(any(r["field"] == "hpd_state_vdo" for r in result["refused"]))
+        self.assertTrue(all(r["verified"] for r in result["decoded"]))
 
     def test_verified_field_requires_bit_position(self):
         bad = json.loads(json.dumps(self.regmap))
@@ -209,6 +228,7 @@ class Stage0ReadoutTests(unittest.TestCase):
         self.assertEqual(result["errors"], {})
         self.assertEqual(result["registers"]["0x14"], bytes(range(9)).hex())
         self.assertNotIn("0x09", result["registers"])  # DATA1 mailbox skipped
+        self.assertEqual(len(bytes.fromhex(result["registers"]["0x58"])), 17)
         self.assertTrue(all(addr == 0x3f for addr, _, _ in fake.reads))
 
     def test_short_block_is_reported(self):

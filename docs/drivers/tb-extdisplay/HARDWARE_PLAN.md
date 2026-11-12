@@ -29,8 +29,9 @@ Common fields for all drafts:
 
 * Hypothesis: the J313 HPM on port 1 (I2C 0x3f) exposes the DP alternate-mode
   state (connection, orientation, pin assignment, HPD) in its status
-  registers without any host command, at the candidate addresses of
-  `config/j313-hpm-cd3217-candidates.json`.
+  registers without any host command, at the source-verified addresses and
+  bits of `config/j313-hpm-cd3217-candidates.json` (Asahi tipd, D1): STATUS
+  bit 0/4, DATA_STATUS bits 8, 11:10, 14, 15, DP_SID_STATUS.
 
 WHY THIS HYPOTHESIS:
 1. The ADT gives the DP adapters (`atc1-dpphy`, `atc1-dpin*`) transport-type 5
@@ -41,7 +42,8 @@ WHY THIS HYPOTHESIS:
    `INT_EVENT1`), so the register file is the TI-family layout at least in
    part.
 3. Asahi binds the same parts with the `apple,cd321x` variant of the TI
-   `tipd` driver, which decodes DP state from status registers.
+   `tipd` driver (fetched, 77cb8f2), which decodes DP state from DATA_STATUS
+   and DP_SID_STATUS after a CD321x data-status interrupt (bit 10).
 
 * Single variable: the physical state of port 1 (nothing / DP monitor
   plugged and powered / monitor unplugged again). No software variable.
@@ -94,8 +96,8 @@ WHY THIS HYPOTHESIS:
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)
 
-Prerequisites: TBX-S0 done; U2 resolved from source (D1) or from an approved
-reverse-engineering pass; architect accepted D2; a proxyclient script or m1n1
+Prerequisites: TBX-S0 done; the `atc.c` DP sequence ported into m1n1 after
+the D7 licence review; architect accepted D2; a proxyclient script or m1n1
 build that implements the steps below, reviewed offline.
 
 * Hypothesis: with `DISPEXT_CPU0` powered, `dcpext` started, `atc1-dpxbar`
