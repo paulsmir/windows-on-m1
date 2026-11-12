@@ -1,0 +1,399 @@
+/*
+ * J313 keyboard backlight portable core.  No OS or hardware access.
+ * Sources for every constant: docs/drivers/kbd-backlight/DESIGN.md.
+ */
+#include "kbdbl_core.h"
+
+/* ---- configuration and register values -------------------------------- */
+
+int kbdbl_config_validate(const struct kbdbl_config *c)
+{
+    uint32_t period;
+
+    if (!c)
+        return KBDBL_EINVAL;
+    if (c->contract_version != KBDBL_CONTRACT_VERSION)
+        return KBDBL_EUNSUPPORTED;
+    if (c->clock_hz < KBDBL_CLOCK_HZ_MIN || c->clock_hz > KBDBL_CLOCK_HZ_MAX)
+        return KBDBL_ERANGE;
+    if (c->pwm_hz < KBDBL_PWM_HZ_MIN || c->pwm_hz > KBDBL_PWM_HZ_MAX)
+        return KBDBL_ERANGE;
+    if (c->max_duty_permille == 0 || c->max_duty_permille > 1000)
+        return KBDBL_ERANGE;
+    if (c->default_level > KBDBL_LEVEL_MAX || c->dim_percent > 100)
+        return KBDBL_ERANGE;
+    if (c->idle_timeout_s > 3600)
+        return KBDBL_ERANGE;
+    period = kbdbl_period_cycles(c);
+    if (period < KBDBL_PERIOD_MIN)
+        return KBDBL_ERANGE;
+    return KBDBL_OK;
+}
+
+uint32_t kbdbl_period_cycles(const struct kbdbl_config *c)
+{
+    if (!c || c->pwm_hz == 0)
+        return 0;
+    /* Same rounding as AppleARMPWMDevice::startPWMWithFrequency. */
+    return (uint32_t)(((uint64_t)c->clock_hz + c->pwm_hz / 2u) / c->pwm_hz);
+}
+
+int kbdbl_level_to_cycles(const struct kbdbl_config *c, uint32_t level,
+                          struct kbdbl_cycles *out)
+{
+    uint64_t period, on, scaled_den;
+
+    if (!c || !out)
+        return KBDBL_EINVAL;
+    if (kbdbl_config_validate(c) != KBDBL_OK)
+        return KBDBL_EINVAL;
+    if (level > KBDBL_LEVEL_MAX)
+        return KBDBL_ERANGE;
+    period = kbdbl_period_cycles(c);
+    /* on = round(period * level/255 * cap/1000) */
+    scaled_den = (uint64_t)KBDBL_LEVEL_MAX * 1000u;
+    on = (period * level * c->max_duty_permille + scaled_den / 2u) / scaled_den;
+    if (on > period)
+        on = period;
+    if (level != 0 && on == 0)
+        on = 1;                 /* a non-zero level must emit light */
+    out->on = (uint32_t)on;
+    out->off = (uint32_t)(period - on);
+    return KBDBL_OK;
+}
+
+uint32_t kbdbl_pmgr_ps_request(uint32_t current, uint32_t target_state)
+{
+    return (current & ~KBDBL_PMGR_PS_TARGET_MASK) |
+           (target_state & KBDBL_PMGR_PS_TARGET_MASK);
+}
+
+uint32_t kbdbl_pmgr_ps_actual(uint32_t value)
+{
+    return (value & KBDBL_PMGR_PS_ACTUAL_MASK) >> KBDBL_PMGR_PS_ACTUAL_SHIFT;
+}
+
+/* ---- state machine ----------------------------------------------------- */
+
+void kbdbl_state_init(struct kbdbl_state *s, const struct kbdbl_config *c)
+{
+    if (!s)
+        return;
+    s->user_level = (c && c->default_level <= KBDBL_LEVEL_MAX) ? c->default_level : 0;
+    s->host_level = 0;
+    s->host_controlled = 0;
+    s->in_d0 = 0;
+    s->display = KBDBL_DISPLAY_ON;
+    s->keyboard_idle = 0;
+}
+
+uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
+                               const struct kbdbl_config *c)
+{
+    uint32_t level;
+
+    if (!s || !c || !s->in_d0)
+        return 0;
+    if (s->display == KBDBL_DISPLAY_OFF)
+        return 0;
+    level = s->host_controlled ? s->host_level : s->user_level;
+    if (level > KBDBL_LEVEL_MAX)
+        level = KBDBL_LEVEL_MAX;
+    /* Idle-off is a power policy for the user level only; an application
+     * that took control through Dynamic Lighting owns the lamp. */
+    if (!s->host_controlled && s->keyboard_idle && c->idle_timeout_s != 0)
+        return 0;
+    if (s->display == KBDBL_DISPLAY_DIMMED)
+        level = (level * c->dim_percent + 50u) / 100u;
+    return level;
+}
+
+/* 0,1 then roughly geometric up to 255: 17 entries, 16 steps. */
+static const uint8_t kbdbl_ladder[] = {
+    0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 48, 66, 90, 122, 160, 205, 255
+};
+
+uint32_t kbdbl_step_level(uint32_t level, int direction)
+{
+    const size_t n = sizeof(kbdbl_ladder) / sizeof(kbdbl_ladder[0]);
+    size_t i;
+
+    if (level > KBDBL_LEVEL_MAX)
+        level = KBDBL_LEVEL_MAX;
+    if (direction > 0) {
+        for (i = 0; i < n; i++)
+            if (kbdbl_ladder[i] > level)
+                return kbdbl_ladder[i];
+        return KBDBL_LEVEL_MAX;
+    }
+    if (direction < 0) {
+        for (i = n; i-- > 0;)
+            if (kbdbl_ladder[i] < level)
+                return kbdbl_ladder[i];
+        return 0;
+    }
+    return level;
+}
+
+int kbdbl_plan_transition(const struct kbdbl_config *c, uint32_t from,
+                          uint32_t to, struct kbdbl_program *out)
+{
+    int status;
+
+    if (!c || !out || from > KBDBL_LEVEL_MAX || to > KBDBL_LEVEL_MAX)
+        return KBDBL_EINVAL;
+    out->write_cycles = 0;
+    out->cycles.on = 0;
+    out->cycles.off = 0;
+    out->write_control = 0;
+    out->control = KBDBL_FPWM_CTRL_STOP;
+    if (to == 0) {
+        /* AppleS5L8920XFPWM::stopPWM(false): CONTROL = 0. */
+        out->write_control = (from != 0);
+        return KBDBL_OK;
+    }
+    if (from == to)
+        return KBDBL_OK;
+    status = kbdbl_level_to_cycles(c, to, &out->cycles);
+    if (status != KBDBL_OK)
+        return status;
+    /* startPWM order: ON (0x1C), OFF (0x18), then CONTROL = 0x4021 which
+     * also latches the new cycle counts (UPDATE) while running. */
+    out->write_cycles = 1;
+    out->write_control = 1;
+    out->control = KBDBL_FPWM_CTRL_RUN;
+    return KBDBL_OK;
+}
+
+/* ---- HID LampArray ----------------------------------------------------- */
+
+/* Usage IDs: Windows SDK 10.0.26100 shared/hidusage.h (page 0x59). */
+const uint8_t kbdbl_lamparray_descriptor[] = {
+    0x05, 0x59,                   /* Usage Page (Lighting and Illumination) */
+    0x09, 0x01,                   /* Usage (LampArray) */
+    0xA1, 0x01,                   /* Collection (Application) */
+    0x15, 0x00,                   /*   Logical Minimum (0) */
+
+    0x85, KBDBL_RID_ATTRIBUTES,   /*   Report ID 1 */
+    0x09, 0x02,                   /*   Usage (LampArrayAttributesReport) */
+    0xA1, 0x02,                   /*   Collection (Logical) */
+    0x09, 0x03,                   /*     Usage (LampCount) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00, /*     Logical Maximum (65535) */
+    0x75, 0x10, 0x95, 0x01,       /*     16 bits x 1 */
+    0xB1, 0x03,                   /*     Feature (Cnst,Var,Abs) */
+    0x09, 0x04, 0x09, 0x05, 0x09, 0x06, /* BoundingBox W, H, D (um) */
+    0x09, 0x07,                   /*     Usage (LampArrayKind) */
+    0x09, 0x08,                   /*     Usage (MinUpdateIntervalInMicroseconds) */
+    0x27, 0xFF, 0xFF, 0xFF, 0x7F, /*     Logical Maximum (2147483647) */
+    0x75, 0x20, 0x95, 0x05,       /*     32 bits x 5 */
+    0xB1, 0x03,                   /*     Feature (Cnst,Var,Abs) */
+    0xC0,                         /*   End Collection */
+
+    0x85, KBDBL_RID_ATTR_REQUEST, /*   Report ID 2 */
+    0x09, 0x20,                   /*   Usage (LampAttributesRequestReport) */
+    0xA1, 0x02,
+    0x09, 0x21,                   /*     Usage (LampId) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x01,
+    0xB1, 0x02,                   /*     Feature (Data,Var,Abs) */
+    0xC0,
+
+    0x85, KBDBL_RID_ATTR_RESPONSE,/*   Report ID 3 */
+    0x09, 0x22,                   /*   Usage (LampAttributesResponseReport) */
+    0xA1, 0x02,
+    0x09, 0x21,                   /*     Usage (LampId) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x01,
+    0xB1, 0x02,
+    0x09, 0x23, 0x09, 0x24, 0x09, 0x25, /* Position X, Y, Z (um) */
+    0x09, 0x27,                   /*     Usage (UpdateLatencyInMicroseconds) */
+    0x09, 0x26,                   /*     Usage (LampPurposes) */
+    0x27, 0xFF, 0xFF, 0xFF, 0x7F,
+    0x75, 0x20, 0x95, 0x05,
+    0xB1, 0x02,
+    0x09, 0x28, 0x09, 0x29, 0x09, 0x2A, 0x09, 0x2B, /* R, G, B, Intensity level counts */
+    0x26, 0xFF, 0x00,             /*     Logical Maximum (255) */
+    0x75, 0x08, 0x95, 0x04,
+    0xB1, 0x02,
+    0x09, 0x2C,                   /*     Usage (IsProgrammable) */
+    0x09, 0x2D,                   /*     Usage (InputBinding) */
+    0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x02,
+    0xB1, 0x02,
+    0xC0,
+
+    0x85, KBDBL_RID_MULTI_UPDATE, /*   Report ID 4 */
+    0x09, 0x50,                   /*   Usage (LampMultiUpdateReport) */
+    0xA1, 0x02,
+    0x09, 0x03,                   /*     Usage (LampCount) */
+    0x09, 0x55,                   /*     Usage (LampUpdateFlags) */
+    0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x02,
+    0xB1, 0x02,
+    0x09, 0x21,                   /*     Usage (LampId) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x01,
+    0xB1, 0x02,
+    0x09, 0x51, 0x09, 0x52, 0x09, 0x53, 0x09, 0x54, /* R, G, B, I channels */
+    0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x04,
+    0xB1, 0x02,
+    0xC0,
+
+    0x85, KBDBL_RID_RANGE_UPDATE, /*   Report ID 5 */
+    0x09, 0x60,                   /*   Usage (LampRangeUpdateReport) */
+    0xA1, 0x02,
+    0x09, 0x55,                   /*     Usage (LampUpdateFlags) */
+    0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x02,
+    0x09, 0x61, 0x09, 0x62,       /*     Usage (LampIdStart, LampIdEnd) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x02,
+    0xB1, 0x02,
+    0x09, 0x51, 0x09, 0x52, 0x09, 0x53, 0x09, 0x54,
+    0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x04,
+    0xB1, 0x02,
+    0xC0,
+
+    0x85, KBDBL_RID_CONTROL,      /*   Report ID 6 */
+    0x09, 0x70,                   /*   Usage (LampArrayControlReport) */
+    0xA1, 0x02,
+    0x09, 0x71,                   /*     Usage (AutonomousMode) */
+    0x25, 0x01,                   /*     Logical Maximum (1) */
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x02,
+    0xC0,
+
+    0xC0                          /* End Collection */
+};
+
+const size_t kbdbl_lamparray_descriptor_len = sizeof(kbdbl_lamparray_descriptor);
+
+static void put16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, v);
+    put16(p + 2, v >> 16);
+}
+
+static uint32_t get16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+static int geometry_valid(const struct kbdbl_geometry *g)
+{
+    return g && g->width_um && g->height_um && g->depth_um &&
+           g->width_um <= 0x7FFFFFFFu && g->height_um <= 0x7FFFFFFFu &&
+           g->depth_um <= 0x7FFFFFFFu && g->update_interval_us <= 0x7FFFFFFFu;
+}
+
+int kbdbl_build_attributes(const struct kbdbl_geometry *g,
+                           uint8_t *b, size_t length)
+{
+    if (!geometry_valid(g) || !b)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_ATTRIBUTES_REPORT_LEN)
+        return KBDBL_ESHORT;
+    b[0] = KBDBL_RID_ATTRIBUTES;
+    put16(b + 1, 1);                       /* one lamp: single PWM zone */
+    put32(b + 3, g->width_um);
+    put32(b + 7, g->height_um);
+    put32(b + 11, g->depth_um);
+    put32(b + 15, KBDBL_LAMPARRAY_KIND_KEYBOARD);
+    put32(b + 19, g->update_interval_us);
+    return KBDBL_OK;
+}
+
+int kbdbl_build_lamp_attributes(const struct kbdbl_geometry *g, uint16_t lamp_id,
+                                uint8_t *b, size_t length)
+{
+    if (!geometry_valid(g) || !b)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_ATTR_RESPONSE_REPORT_LEN)
+        return KBDBL_ESHORT;
+    if (lamp_id != 0)
+        return KBDBL_ERANGE;
+    b[0] = KBDBL_RID_ATTR_RESPONSE;
+    put16(b + 1, lamp_id);
+    put32(b + 3, g->width_um / 2u);        /* centre of the deck */
+    put32(b + 7, g->height_um / 2u);
+    put32(b + 11, g->depth_um / 2u);
+    put32(b + 15, g->update_interval_us);  /* update latency */
+    put32(b + 19, KBDBL_LAMP_PURPOSE_CONTROL);
+    b[23] = 1;                             /* RedLevelCount   (white only) */
+    b[24] = 1;                             /* GreenLevelCount */
+    b[25] = 1;                             /* BlueLevelCount  */
+    b[26] = 255;                           /* IntensityLevelCount */
+    b[27] = 1;                             /* IsProgrammable */
+    b[28] = 0;                             /* InputBinding: none */
+    return KBDBL_OK;
+}
+
+int kbdbl_parse_attr_request(const uint8_t *b, size_t length, uint16_t *lamp_id)
+{
+    if (!b || !lamp_id)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_ATTR_REQUEST_REPORT_LEN || b[0] != KBDBL_RID_ATTR_REQUEST)
+        return KBDBL_ESHORT;
+    *lamp_id = (uint16_t)get16(b + 1);
+    return KBDBL_OK;
+}
+
+uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i)
+{
+    uint32_t m = r;
+
+    if (g > m)
+        m = g;
+    if (b > m)
+        m = b;
+    return (m * i + 127u) / 255u;
+}
+
+int kbdbl_apply_multi_update(struct kbdbl_state *s, const uint8_t *b, size_t length)
+{
+    if (!s || !b)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_MULTI_UPDATE_REPORT_LEN || b[0] != KBDBL_RID_MULTI_UPDATE)
+        return KBDBL_ESHORT;
+    if (b[1] != 1 || get16(b + 3) != 0)    /* exactly lamp 0 */
+        return KBDBL_ERANGE;
+    s->host_level = kbdbl_rgbi_to_level(b[5], b[6], b[7], b[8]);
+    return KBDBL_OK;
+}
+
+int kbdbl_apply_range_update(struct kbdbl_state *s, const uint8_t *b, size_t length)
+{
+    uint32_t start, end;
+
+    if (!s || !b)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_RANGE_UPDATE_REPORT_LEN || b[0] != KBDBL_RID_RANGE_UPDATE)
+        return KBDBL_ESHORT;
+    start = get16(b + 2);
+    end = get16(b + 4);
+    if (start > end || start != 0)        /* range must cover lamp 0 */
+        return KBDBL_ERANGE;
+    s->host_level = kbdbl_rgbi_to_level(b[6], b[7], b[8], b[9]);
+    return KBDBL_OK;
+}
+
+int kbdbl_apply_control(struct kbdbl_state *s, const uint8_t *b, size_t length)
+{
+    if (!s || !b)
+        return KBDBL_EINVAL;
+    if (length < KBDBL_CONTROL_REPORT_LEN || b[0] != KBDBL_RID_CONTROL)
+        return KBDBL_ESHORT;
+    if (b[1] > 1)
+        return KBDBL_ERANGE;
+    s->host_controlled = (b[1] == 0);
+    return KBDBL_OK;
+}

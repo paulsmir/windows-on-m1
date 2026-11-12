@@ -1,0 +1,459 @@
+#include "kbdbl_device.h"
+
+/*
+ * AppleKbdBacklight KMDF function driver for ACPI\APPL0005 (FPWM1 channel 0).
+ *
+ * Ownership (docs/drivers/kbd-backlight/DESIGN.md):
+ *   ACPI _PS0/_PS3  PMGR power domain FPWM1 (Mu)
+ *   this driver     FPWM CONTROL/ON/OFF registers, level policy,
+ *                   display/idle policy, HID LampArray, persistence
+ * The driver keeps the device in D0 only while light is wanted; at level 0
+ * KMDF S0-idle powers it down and ACPI power-gates FPWM1, which mirrors
+ * macOS AppleS5L8920XFPWM::stopPWM releasing the clock/power.
+ */
+
+static const WCHAR KbdblLevelValueName[] = L"UserLevel";
+
+static VOID KbdblWrite32(PKBDBL_DEVICE_CONTEXT Context, ULONG Offset, ULONG Value)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Context->Fpwm + Offset),
+                         Value);
+}
+
+/* Caller holds Context->Lock.  Programs the hardware so that the level on
+ * the wire equals the state machine's effective level. */
+VOID KbdblApplyLocked(PKBDBL_DEVICE_CONTEXT Context)
+{
+    struct kbdbl_program plan;
+    ULONG target;
+
+    target = kbdbl_effective_level(&Context->State, &Context->Config);
+    if (!Context->Fpwm || Context->HardwareFault || !Context->State.in_d0)
+        return;
+    if (kbdbl_plan_transition(&Context->Config, Context->ProgrammedLevel,
+                              target, &plan) != KBDBL_OK)
+        return;
+    if (plan.write_cycles) {
+        KbdblWrite32(Context, KBDBL_FPWM_REG_ON_CYCLES, plan.cycles.on);
+        KbdblWrite32(Context, KBDBL_FPWM_REG_OFF_CYCLES, plan.cycles.off);
+        Context->Programmed = plan.cycles;
+    }
+    if (plan.write_control) {
+        KbdblWrite32(Context, KBDBL_FPWM_REG_CONTROL, plan.control);
+        Context->ProgrammedControl = plan.control;
+    }
+    Context->ProgrammedLevel = target;
+}
+
+/* Hold the device in D0 while any light is wanted; release otherwise.
+ * Called without the lock: WdfDeviceStopIdle may start a D0 transition. */
+VOID KbdblUpdatePowerReference(PKBDBL_DEVICE_CONTEXT Context)
+{
+    struct kbdbl_state wanted;
+    WDFSPINLOCK lock = Context->Lock;
+    BOOLEAN acquire = FALSE, release = FALSE;
+    NTSTATUS status;
+
+    WdfSpinLockAcquire(lock);
+    wanted = Context->State;
+    wanted.in_d0 = 1;
+    if (kbdbl_effective_level(&wanted, &Context->Config) != 0) {
+        if (!Context->HoldingPowerReference && !Context->HardwareFault) {
+            Context->HoldingPowerReference = TRUE;
+            acquire = TRUE;
+        }
+    } else if (Context->HoldingPowerReference) {
+        Context->HoldingPowerReference = FALSE;
+        release = TRUE;
+    }
+    WdfSpinLockRelease(lock);
+
+    if (acquire) {
+        status = WdfDeviceStopIdle(Context->Device, FALSE);
+        if (!NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(lock);
+            Context->HoldingPowerReference = FALSE;
+            WdfSpinLockRelease(lock);
+        }
+    }
+    if (release)
+        WdfDeviceResumeIdle(Context->Device);
+}
+
+VOID KbdblSchedulePersist(PKBDBL_DEVICE_CONTEXT Context)
+{
+    BOOLEAN enqueue = FALSE;
+
+    WdfSpinLockAcquire(Context->Lock);
+    if (!Context->PersistPending) {
+        Context->PersistPending = TRUE;
+        enqueue = TRUE;
+    }
+    WdfSpinLockRelease(Context->Lock);
+    if (enqueue)
+        WdfWorkItemEnqueue(Context->PersistWork);
+}
+
+VOID KbdblEvtPersistWork(WDFWORKITEM WorkItem)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(WdfWorkItemGetParentObject(WorkItem));
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG level;
+
+    WdfSpinLockAcquire(context->Lock);
+    context->PersistPending = FALSE;
+    level = context->State.user_level;
+    WdfSpinLockRelease(context->Lock);
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(context->Device,
+            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, KbdblLevelValueName);
+    (VOID)WdfRegistryAssignULong(key, &name, level);
+    WdfRegistryClose(key);
+}
+
+static ULONG KbdblLoadPersistedLevel(WDFDEVICE Device, ULONG Default)
+{
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG value = Default;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
+            KEY_QUERY_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return Default;
+    RtlInitUnicodeString(&name, KbdblLevelValueName);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ||
+        value > KBDBL_LEVEL_MAX)
+        value = Default;
+    WdfRegistryClose(key);
+    return value;
+}
+
+VOID KbdblKeyboardActivity(PKBDBL_DEVICE_CONTEXT Context)
+{
+    BOOLEAN was_idle;
+    ULONG timeout_s;
+
+    WdfSpinLockAcquire(Context->Lock);
+    Context->ActivitySourceSeen = TRUE;
+    was_idle = Context->State.keyboard_idle != 0;
+    Context->State.keyboard_idle = 0;
+    timeout_s = Context->Config.idle_timeout_s;
+    KbdblApplyLocked(Context);
+    WdfSpinLockRelease(Context->Lock);
+    if (timeout_s)
+        WdfTimerStart(Context->IdleTimer, WDF_REL_TIMEOUT_IN_SEC(timeout_s));
+    if (was_idle)
+        KbdblUpdatePowerReference(Context);
+}
+
+VOID KbdblEvtIdleTimer(WDFTIMER Timer)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(WdfTimerGetParentObject(Timer));
+
+    WdfSpinLockAcquire(context->Lock);
+    if (context->ActivitySourceSeen)
+        context->State.keyboard_idle = 1;
+    KbdblApplyLocked(context);
+    WdfSpinLockRelease(context->Lock);
+    KbdblUpdatePowerReference(context);
+}
+
+static NTSTATUS KbdblDisplayStateCallback(LPCGUID SettingGuid, PVOID Value,
+                                          ULONG ValueLength, PVOID Ctx)
+{
+    PKBDBL_DEVICE_CONTEXT context = (PKBDBL_DEVICE_CONTEXT)Ctx;
+    ULONG state;
+
+    if (!context || !IsEqualGUID(SettingGuid, &GUID_CONSOLE_DISPLAY_STATE) ||
+        !Value || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    state = *(PULONG)Value;
+    WdfSpinLockAcquire(context->Lock);
+    switch (state) {
+    case PowerMonitorOff: context->State.display = KBDBL_DISPLAY_OFF; break;
+    case PowerMonitorDim: context->State.display = KBDBL_DISPLAY_DIMMED; break;
+    default:              context->State.display = KBDBL_DISPLAY_ON; break;
+    }
+    KbdblApplyLocked(context);
+    WdfSpinLockRelease(context->Lock);
+    KbdblUpdatePowerReference(context);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS KbdblEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_QUEUE_CONFIG queue;
+    WDF_TIMER_CONFIG timer;
+    WDF_WORKITEM_CONFIG work;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    PKBDBL_DEVICE_CONTEXT context;
+    WDFDEVICE device;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Driver);
+    PAGED_CODE();
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = KbdblEvtPrepareHardware;
+    pnp.EvtDeviceReleaseHardware = KbdblEvtReleaseHardware;
+    pnp.EvtDeviceD0Entry = KbdblEvtD0Entry;
+    pnp.EvtDeviceD0Exit = KbdblEvtD0Exit;
+    pnp.EvtDeviceSelfManagedIoInit = KbdblEvtSelfManagedIoInit;
+    pnp.EvtDeviceSelfManagedIoCleanup = KbdblEvtSelfManagedIoCleanup;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, KBDBL_DEVICE_CONTEXT);
+    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+    context = KbdblGetContext(device);
+    RtlZeroMemory(context, sizeof(*context));
+    context->Device = device;
+
+    context->Config.contract_version = J313_KBDBL_CONTRACT_VERSION;
+    context->Config.clock_hz = J313_KBDBL_CLOCK_HZ;
+    context->Config.pwm_hz = J313_KBDBL_PWM_HZ;
+    context->Config.max_duty_permille = J313_KBDBL_MAX_DUTY_PERMILLE;
+    context->Config.default_level = J313_KBDBL_DEFAULT_LEVEL;
+    context->Config.dim_percent = J313_KBDBL_DIM_PERCENT;
+    context->Config.idle_timeout_s = J313_KBDBL_IDLE_TIMEOUT_S;
+    if (kbdbl_config_validate(&context->Config) != KBDBL_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    context->Geometry.width_um = J313_KBDBL_WIDTH_UM;
+    context->Geometry.height_um = J313_KBDBL_HEIGHT_UM;
+    context->Geometry.depth_um = J313_KBDBL_DEPTH_UM;
+    context->Geometry.update_interval_us = J313_KBDBL_UPDATE_INTERVAL_US;
+    kbdbl_state_init(&context->State, &context->Config);
+    context->State.user_level = KbdblLoadPersistedLevel(device,
+                                                        context->Config.default_level);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfSpinLockCreate(&attributes, &context->Lock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_TIMER_CONFIG_INIT(&timer, KbdblEvtIdleTimer);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfTimerCreate(&timer, &attributes, &context->IdleTimer);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_WORKITEM_CONFIG_INIT(&work, KbdblEvtPersistWork);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWorkItemCreate(&work, &attributes, &context->PersistWork);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
+    queue.EvtIoDeviceControl = KbdblEvtIoDeviceControl;
+    queue.PowerManaged = WdfFalse;  /* IOCTLs must work while powered down */
+    status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = WdfDeviceCreateDeviceInterface(device,
+                                            &GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Runtime power: D3 (ACPI _PS3 power-gates FPWM1) whenever no light is
+     * wanted; the device never wakes the system. */
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.IdleTimeout = 2000;
+    idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+    idle.Enabled = WdfTrue;
+    return WdfDeviceAssignS0IdleSettings(device, &idle);
+}
+
+NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
+                                 WDFCMRESLIST Translated)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+    ULONG count = WdfCmResourceListGetCount(Translated), index, memories = 0;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
+
+    UNREFERENCED_PARAMETER(Raw);
+    PAGED_CODE();
+    for (index = 0; index < count; index++) {
+        descriptor = WdfCmResourceListGetDescriptor(Translated, index);
+        if (!descriptor || descriptor->Type != CmResourceTypeMemory)
+            continue;
+        memories++;
+        context->FpwmPhysical = descriptor->u.Memory.Start;
+        context->FpwmLength = descriptor->u.Memory.Length;
+    }
+    /* Exactly the generated contract: one 16 KiB window at FPWM1. */
+    if (memories != 1 ||
+        (ULONGLONG)context->FpwmPhysical.QuadPart != J313_KBDBL_FPWM_BASE ||
+        context->FpwmLength != J313_KBDBL_FPWM_SIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    context->Fpwm = (volatile ULONG *)MmMapIoSpaceEx(context->FpwmPhysical,
+        context->FpwmLength, PAGE_READWRITE | PAGE_NOCACHE);
+    return context->Fpwm ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+NTSTATUS KbdblEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+
+    UNREFERENCED_PARAMETER(Translated);
+    PAGED_CODE();
+    if (context->Fpwm) {
+        MmUnmapIoSpace((PVOID)context->Fpwm, context->FpwmLength);
+        context->Fpwm = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+    ULONG psta = 0;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(PreviousState);
+    PAGED_CODE();
+    /* _PS0 already ran.  Confirm PMGR ACTUAL == active before any MMIO. */
+    status = KbdblEvaluatePsta(Device, &psta);
+    WdfSpinLockAcquire(context->Lock);
+    context->PowerState = psta;
+    context->HardwareFault = !NT_SUCCESS(status) || psta != J313_KBDBL_PS_ACTIVE;
+    context->State.in_d0 = 1;
+    /* FPWM state after _PS0 is not assumed: force a full reprogram. */
+    context->ProgrammedLevel = 0;
+    if (!context->HardwareFault)
+        KbdblWrite32(context, KBDBL_FPWM_REG_CONTROL, KBDBL_FPWM_CTRL_STOP);
+    KbdblApplyLocked(context);
+    WdfSpinLockRelease(context->Lock);
+    /* A power fault is reported, not fatal: the keyboard keeps working. */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+
+    UNREFERENCED_PARAMETER(TargetState);
+    PAGED_CODE();
+    /* Stop the PWM while the block is still powered; _PS3 follows. */
+    WdfSpinLockAcquire(context->Lock);
+    if (context->Fpwm && !context->HardwareFault && context->ProgrammedLevel != 0)
+        KbdblWrite32(context, KBDBL_FPWM_REG_CONTROL, KBDBL_FPWM_CTRL_STOP);
+    context->ProgrammedLevel = 0;
+    context->ProgrammedControl = KBDBL_FPWM_CTRL_STOP;
+    context->State.in_d0 = 0;
+    WdfSpinLockRelease(context->Lock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS KbdblEvtSelfManagedIoInit(WDFDEVICE Device)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+    NTSTATUS status;
+
+    PAGED_CODE();
+    status = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+        &GUID_CONSOLE_DISPLAY_STATE, KbdblDisplayStateCallback, context,
+        &context->DisplayCallback);
+    if (!NT_SUCCESS(status))
+        context->DisplayCallback = NULL;  /* policy degrades to always-on */
+    (VOID)KbdblLampArrayStart(context);   /* Dynamic Lighting is optional */
+    KbdblUpdatePowerReference(context);
+    return STATUS_SUCCESS;
+}
+
+VOID KbdblEvtSelfManagedIoCleanup(WDFDEVICE Device)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+
+    PAGED_CODE();
+    WdfTimerStop(context->IdleTimer, TRUE);
+    if (context->DisplayCallback) {
+        PoUnregisterPowerSettingCallback(context->DisplayCallback);
+        context->DisplayCallback = NULL;
+    }
+    KbdblLampArrayStop(context);
+    if (context->HoldingPowerReference) {
+        context->HoldingPowerReference = FALSE;
+        WdfDeviceResumeIdle(Device);
+    }
+}
+
+VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
+                             size_t OutputBufferLength, size_t InputBufferLength,
+                             ULONG IoControlCode)
+{
+    PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(WdfIoQueueGetDevice(Queue));
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG_PTR information = 0;
+    PVOID buffer = NULL;
+    BOOLEAN persist = FALSE, power = FALSE;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    switch (IoControlCode) {
+    case IOCTL_KBDBL_GET_STATUS: {
+        PKBDBL_STATUS out;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), &buffer, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        out = (PKBDBL_STATUS)buffer;
+        RtlZeroMemory(out, sizeof(*out));
+        WdfSpinLockAcquire(context->Lock);
+        out->Version = 1;
+        out->UserLevel = context->State.user_level;
+        out->HostLevel = context->State.host_level;
+        out->HostControlled = (ULONG)context->State.host_controlled;
+        out->EffectiveLevel = context->ProgrammedLevel;
+        out->DisplayState = (ULONG)context->State.display;
+        out->KeyboardIdle = (ULONG)context->State.keyboard_idle;
+        out->PowerState = context->PowerState;
+        out->OnCycles = context->Programmed.on;
+        out->OffCycles = context->Programmed.off;
+        out->Control = context->ProgrammedControl;
+        out->HardwareFault = context->HardwareFault;
+        WdfSpinLockRelease(context->Lock);
+        information = sizeof(*out);
+        break;
+    }
+    case IOCTL_KBDBL_SET_LEVEL:
+    case IOCTL_KBDBL_STEP_LEVEL: {
+        LONG value;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(LONG), &buffer, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        value = *(PLONG)buffer;
+        if (IoControlCode == IOCTL_KBDBL_SET_LEVEL &&
+            (value < 0 || (ULONG)value > KBDBL_LEVEL_MAX)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        WdfSpinLockAcquire(context->Lock);
+        context->State.user_level = IoControlCode == IOCTL_KBDBL_SET_LEVEL ?
+            (ULONG)value : kbdbl_step_level(context->State.user_level, value);
+        context->State.keyboard_idle = 0;
+        KbdblApplyLocked(context);
+        WdfSpinLockRelease(context->Lock);
+        persist = power = TRUE;
+        break;
+    }
+    case IOCTL_KBDBL_KEYBOARD_ACTIVITY:
+        KbdblKeyboardActivity(context);
+        break;
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+    if (persist)
+        KbdblSchedulePersist(context);
+    if (power)
+        KbdblUpdatePowerReference(context);
+    WdfRequestCompleteWithInformation(Request, status, information);
+}

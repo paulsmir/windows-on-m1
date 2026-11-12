@@ -1,0 +1,282 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kbdbl_core.h"
+
+static int failures;
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+    failures++; } } while (0)
+
+static struct kbdbl_config j313(void)
+{
+    struct kbdbl_config c;
+    c.contract_version = KBDBL_CONTRACT_VERSION;
+    c.clock_hz = 24000000u;
+    c.pwm_hz = 25000u;
+    c.max_duty_permille = 1000u;
+    c.default_level = 90u;
+    c.dim_percent = 50u;
+    c.idle_timeout_s = 30u;
+    return c;
+}
+
+static void test_config(void)
+{
+    struct kbdbl_config c = j313();
+    CHECK(kbdbl_config_validate(&c) == KBDBL_OK);
+    CHECK(kbdbl_period_cycles(&c) == 960u);       /* 24 MHz / 25 kHz */
+    c.contract_version = 2;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
+    c = j313(); c.clock_hz = 0;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.pwm_hz = 99;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.pwm_hz = 1000000u;           /* period 24 >= 16 still ok */
+    CHECK(kbdbl_config_validate(&c) == KBDBL_OK);
+    c = j313(); c.clock_hz = KBDBL_CLOCK_HZ_MIN; c.pwm_hz = 100000u; /* period 10 */
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.max_duty_permille = 0;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.max_duty_permille = 1001;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.default_level = 256;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = j313(); c.dim_percent = 101;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    CHECK(kbdbl_config_validate(NULL) == KBDBL_EINVAL);
+}
+
+static void test_cycles(void)
+{
+    struct kbdbl_config c = j313();
+    struct kbdbl_cycles y;
+    uint32_t level, prev_on = 0;
+
+    CHECK(kbdbl_level_to_cycles(&c, 0, &y) == KBDBL_OK);
+    CHECK(y.on == 0 && y.off == 960);
+    CHECK(kbdbl_level_to_cycles(&c, 255, &y) == KBDBL_OK);
+    CHECK(y.on == 960 && y.off == 0);
+    CHECK(kbdbl_level_to_cycles(&c, 1, &y) == KBDBL_OK);
+    CHECK(y.on == 4 && y.off == 956);            /* round(960/255) */
+    /* macOS host observation: high 248 / low 712 of 960 -> level 66 */
+    CHECK(kbdbl_level_to_cycles(&c, 66, &y) == KBDBL_OK);
+    CHECK(y.on == 248 && y.off == 712);
+    for (level = 0; level <= 255; level++) {
+        CHECK(kbdbl_level_to_cycles(&c, level, &y) == KBDBL_OK);
+        CHECK(y.on + y.off == 960);
+        CHECK(y.on >= prev_on);
+        CHECK(level == 0 || y.on > 0);
+        prev_on = y.on;
+    }
+    CHECK(kbdbl_level_to_cycles(&c, 256, &y) == KBDBL_ERANGE);
+    c.max_duty_permille = 700;                   /* optional ADT-style cap */
+    CHECK(kbdbl_level_to_cycles(&c, 255, &y) == KBDBL_OK);
+    CHECK(y.on == 672 && y.off == 288);
+    c.max_duty_permille = 1;                     /* tiny cap still lights */
+    CHECK(kbdbl_level_to_cycles(&c, 1, &y) == KBDBL_OK);
+    CHECK(y.on == 1 && y.off == 959);
+    c = j313(); c.clock_hz = 0;
+    CHECK(kbdbl_level_to_cycles(&c, 10, &y) == KBDBL_EINVAL);
+}
+
+static void test_pmgr(void)
+{
+    CHECK(kbdbl_pmgr_ps_request(0x000000F0u, KBDBL_PMGR_PS_PWRGATE) == 0xF0u);
+    CHECK(kbdbl_pmgr_ps_request(0x10000300u, KBDBL_PMGR_PS_ACTIVE) == 0x1000030Fu);
+    CHECK(kbdbl_pmgr_ps_actual(0x000000F0u) == KBDBL_PMGR_PS_ACTIVE);
+    CHECK(kbdbl_pmgr_ps_actual(0x0000030Fu) == KBDBL_PMGR_PS_PWRGATE);
+}
+
+static void test_state(void)
+{
+    struct kbdbl_config c = j313();
+    struct kbdbl_state s;
+
+    kbdbl_state_init(&s, &c);
+    CHECK(s.user_level == 90);
+    CHECK(kbdbl_effective_level(&s, &c) == 0);   /* not in D0 */
+    s.in_d0 = 1;
+    CHECK(kbdbl_effective_level(&s, &c) == 90);
+    s.display = KBDBL_DISPLAY_DIMMED;
+    CHECK(kbdbl_effective_level(&s, &c) == 45);
+    s.display = KBDBL_DISPLAY_OFF;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    s.display = KBDBL_DISPLAY_ON;
+    s.keyboard_idle = 1;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    c.idle_timeout_s = 0;                        /* idle-off disabled */
+    CHECK(kbdbl_effective_level(&s, &c) == 90);
+    c.idle_timeout_s = 30;
+    s.host_controlled = 1;                       /* app owns the lamp */
+    s.host_level = 200;
+    CHECK(kbdbl_effective_level(&s, &c) == 200);
+    s.display = KBDBL_DISPLAY_OFF;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    s.display = KBDBL_DISPLAY_ON;
+    s.in_d0 = 0;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+}
+
+static void test_steps(void)
+{
+    uint32_t level = 0, n = 0;
+
+    while (level < 255 && n < 100) { level = kbdbl_step_level(level, +1); n++; }
+    CHECK(level == 255 && n == 16);
+    n = 0;
+    while (level > 0 && n < 100) { level = kbdbl_step_level(level, -1); n++; }
+    CHECK(level == 0 && n == 16);
+    CHECK(kbdbl_step_level(255, +1) == 255);
+    CHECK(kbdbl_step_level(0, -1) == 0);
+    CHECK(kbdbl_step_level(100, +1) == 122);
+    CHECK(kbdbl_step_level(100, -1) == 90);
+    CHECK(kbdbl_step_level(100, 0) == 100);
+    CHECK(kbdbl_step_level(999, -1) == 205);
+}
+
+static void test_plan(void)
+{
+    struct kbdbl_config c = j313();
+    struct kbdbl_program p;
+
+    CHECK(kbdbl_plan_transition(&c, 0, 0, &p) == KBDBL_OK);
+    CHECK(!p.write_cycles && !p.write_control);
+    CHECK(kbdbl_plan_transition(&c, 0, 255, &p) == KBDBL_OK);
+    CHECK(p.write_cycles && p.cycles.on == 960 && p.cycles.off == 0);
+    CHECK(p.write_control && p.control == 0x4021u);
+    CHECK(kbdbl_plan_transition(&c, 255, 66, &p) == KBDBL_OK);
+    CHECK(p.write_cycles && p.cycles.on == 248 && p.control == 0x4021u);
+    CHECK(kbdbl_plan_transition(&c, 66, 66, &p) == KBDBL_OK);
+    CHECK(!p.write_cycles && !p.write_control);
+    CHECK(kbdbl_plan_transition(&c, 66, 0, &p) == KBDBL_OK);
+    CHECK(!p.write_cycles && p.write_control && p.control == 0);
+    CHECK(kbdbl_plan_transition(&c, 0, 256, &p) == KBDBL_EINVAL);
+}
+
+/* Minimal HID short-item parser: sums feature bits per report ID. */
+static void hid_feature_bytes(const uint8_t *d, size_t n, unsigned bytes[8],
+                              int *collections_balanced)
+{
+    unsigned bits[8] = {0};
+    unsigned size = 0, count = 0, rid = 0, i;
+    int depth = 0;
+    size_t pos = 0;
+
+    while (pos < n) {
+        uint8_t prefix = d[pos];
+        unsigned len = prefix & 3u, value = 0, k;
+        if (len == 3)
+            len = 4;
+        for (k = 0; k < len; k++)
+            value |= (unsigned)d[pos + 1 + k] << (8 * k);
+        switch (prefix & 0xFCu) {
+        case 0x84: rid = value; break;              /* Report ID */
+        case 0x74: size = value; break;             /* Report Size */
+        case 0x94: count = value; break;            /* Report Count */
+        case 0xB0: if (rid < 8) bits[rid] += size * count; break; /* Feature */
+        case 0xA0: depth++; break;
+        case 0xC0: depth--; break;
+        default: break;
+        }
+        pos += 1 + len;
+    }
+    for (i = 0; i < 8; i++)
+        bytes[i] = bits[i] % 8 ? 0xFFFF : bits[i] / 8 + 1; /* + report id byte */
+    *collections_balanced = (depth == 0 && pos == n);
+}
+
+static void test_descriptor(void)
+{
+    unsigned bytes[8];
+    int balanced = 0;
+
+    hid_feature_bytes(kbdbl_lamparray_descriptor, kbdbl_lamparray_descriptor_len,
+                      bytes, &balanced);
+    CHECK(balanced);
+    CHECK(kbdbl_lamparray_descriptor[0] == 0x05 && kbdbl_lamparray_descriptor[1] == 0x59);
+    CHECK(bytes[KBDBL_RID_ATTRIBUTES] == KBDBL_ATTRIBUTES_REPORT_LEN);
+    CHECK(bytes[KBDBL_RID_ATTR_REQUEST] == KBDBL_ATTR_REQUEST_REPORT_LEN);
+    CHECK(bytes[KBDBL_RID_ATTR_RESPONSE] == KBDBL_ATTR_RESPONSE_REPORT_LEN);
+    CHECK(bytes[KBDBL_RID_MULTI_UPDATE] == KBDBL_MULTI_UPDATE_REPORT_LEN);
+    CHECK(bytes[KBDBL_RID_RANGE_UPDATE] == KBDBL_RANGE_UPDATE_REPORT_LEN);
+    CHECK(bytes[KBDBL_RID_CONTROL] == KBDBL_CONTROL_REPORT_LEN);
+}
+
+static void test_reports(void)
+{
+    struct kbdbl_geometry g = { 280000u, 1000u, 110000u, 10000u };
+    struct kbdbl_config c = j313();
+    struct kbdbl_state s;
+    uint8_t b[64];
+    uint16_t id = 0xFFFF;
+
+    CHECK(kbdbl_build_attributes(&g, b, sizeof(b)) == KBDBL_OK);
+    CHECK(b[0] == 1 && b[1] == 1 && b[2] == 0);
+    CHECK(b[15] == KBDBL_LAMPARRAY_KIND_KEYBOARD);
+    CHECK(b[19] == 0x10 && b[20] == 0x27);                /* 10000 us */
+    CHECK(kbdbl_build_attributes(&g, b, 22) == KBDBL_ESHORT);
+    g.width_um = 0;
+    CHECK(kbdbl_build_attributes(&g, b, sizeof(b)) == KBDBL_EINVAL);
+    g.width_um = 280000u;
+
+    CHECK(kbdbl_build_lamp_attributes(&g, 0, b, sizeof(b)) == KBDBL_OK);
+    CHECK(b[0] == 3 && b[26] == 255 && b[27] == 1);
+    CHECK(kbdbl_build_lamp_attributes(&g, 1, b, sizeof(b)) == KBDBL_ERANGE);
+
+    {
+        const uint8_t req[] = { 2, 0, 0 };
+        CHECK(kbdbl_parse_attr_request(req, sizeof(req), &id) == KBDBL_OK && id == 0);
+        CHECK(kbdbl_parse_attr_request(req, 2, &id) == KBDBL_ESHORT);
+    }
+
+    kbdbl_state_init(&s, &c);
+    s.in_d0 = 1;
+    {
+        const uint8_t ctl_host[] = { 6, 0 }, ctl_auto[] = { 6, 1 }, bad[] = { 6, 2 };
+        const uint8_t multi[] = { 4, 1, 1, 0, 0, 255, 255, 255, 128 };
+        const uint8_t multi_bad_id[] = { 4, 1, 1, 1, 0, 255, 255, 255, 255 };
+        const uint8_t range[] = { 5, 1, 0, 0, 0, 0, 0, 0, 200, 255 };
+        const uint8_t range_bad[] = { 5, 1, 1, 0, 0, 0, 0, 0, 200, 255 };
+
+        CHECK(kbdbl_apply_control(&s, bad, sizeof(bad)) == KBDBL_ERANGE);
+        CHECK(!s.host_controlled);
+        CHECK(kbdbl_apply_control(&s, ctl_host, sizeof(ctl_host)) == KBDBL_OK);
+        CHECK(s.host_controlled);
+        CHECK(kbdbl_apply_multi_update(&s, multi, sizeof(multi)) == KBDBL_OK);
+        CHECK(s.host_level == 128);
+        CHECK(kbdbl_effective_level(&s, &c) == 128);
+        CHECK(kbdbl_apply_multi_update(&s, multi_bad_id, sizeof(multi_bad_id)) == KBDBL_ERANGE);
+        CHECK(s.host_level == 128);
+        CHECK(kbdbl_apply_multi_update(&s, multi, 8) == KBDBL_ESHORT);
+        CHECK(kbdbl_apply_range_update(&s, range, sizeof(range)) == KBDBL_OK);
+        CHECK(s.host_level == 200);
+        CHECK(kbdbl_apply_range_update(&s, range_bad, sizeof(range_bad)) == KBDBL_ERANGE);
+        CHECK(kbdbl_apply_control(&s, ctl_auto, sizeof(ctl_auto)) == KBDBL_OK);
+        CHECK(kbdbl_effective_level(&s, &c) == 90);
+    }
+    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 0);
+    CHECK(kbdbl_rgbi_to_level(255, 0, 0, 255) == 255);
+    CHECK(kbdbl_rgbi_to_level(10, 128, 20, 255) == 128);
+    CHECK(kbdbl_rgbi_to_level(255, 255, 255, 0) == 0);
+}
+
+int main(void)
+{
+    test_config();
+    test_cycles();
+    test_pmgr();
+    test_state();
+    test_steps();
+    test_plan();
+    test_descriptor();
+    test_reports();
+    if (failures) {
+        fprintf(stderr, "kbdbl_core_test: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("kbdbl_core_test: ok\n");
+    return 0;
+}

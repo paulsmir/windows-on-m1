@@ -1,0 +1,32 @@
+{
+  "contract_version": 1,
+  "acpi_hid": "APPL0005",
+  "acpi_device": "KBDL",
+  "fpwm": {
+    "adt_path": "/arm-io/fpwm",
+    "base": "0x235044000",
+    "size": "0x4000",
+    "clock_hz": 24000000,
+    "pwm_hz": 25000
+  },
+  "pmgr": {
+    "device": "FPWM1",
+    "device_id": 37,
+    "ps_register": "0x23b7001e0",
+    "active_state": 15,
+    "pwrgate_state": 0,
+    "poll_limit_ms": 100
+  },
+  "policy": {
+    "max_duty_permille": 1000,
+    "default_level": 90,
+    "dim_percent": 50,
+    "idle_timeout_s": 30
+  },
+  "lamparray": {
+    "width_um": 280000,
+    "height_um": 1000,
+    "depth_um": 115000,
+    "update_interval_us": 10000
+  }
+}
