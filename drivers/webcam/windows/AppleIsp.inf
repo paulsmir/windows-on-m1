@@ -1,0 +1,66 @@
+; AppleIsp: J313 FaceTime HD camera (Apple ISP + IMX248), AVStream minidriver.
+; Offline package description; never installed.  Stage is a build property
+; (see ../README.md); the INF is identical for all stages.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider=%Provider%
+DriverVer=11/12/2026,0.1.0.0
+CatalogFile=AppleIsp.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=AppleIspModels,NTarm64.10.0...26100
+
+[AppleIspModels.NTarm64.10.0...26100]
+%DeviceDesc%=AppleIspInstall,ACPI\APPL0004
+
+[DestinationDirs]
+AppleIspCopy=13
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+AppleIsp.sys=1
+
+[AppleIspInstall.NT]
+Include=ks.inf,kscaptur.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles=AppleIspCopy
+
+[AppleIspCopy]
+AppleIsp.sys
+
+[AppleIspInstall.NT.Interfaces]
+AddInterface=%KSCATEGORY_CAPTURE%,"GLOBAL",AppleIsp.Interface
+AddInterface=%KSCATEGORY_VIDEO%,"GLOBAL",AppleIsp.Interface
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,"GLOBAL",AppleIsp.Interface
+
+[AppleIsp.Interface]
+AddReg=AppleIsp.Interface.AddReg
+
+[AppleIsp.Interface.AddReg]
+HKR,,CLSID,,%ProxyVCap.CLSID%
+HKR,,FriendlyName,,%DeviceDesc%
+
+[AppleIspInstall.NT.Services]
+AddService=AppleIsp,0x00000002,AppleIspService
+
+[AppleIspService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleIsp.sys
+
+[Strings]
+Provider="J313 Windows Project"
+DeviceDesc="FaceTime HD Camera (Apple ISP)"
+ServiceDesc="Apple ISP AVStream camera driver"
+DiskName="Apple ISP camera package"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4f5b-9B55-B94699C46E44}"
+ProxyVCap.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"

@@ -1,0 +1,51 @@
+{
+  "contract_version": 1,
+  "acpi_hid": "APPL0004",
+  "acpi_device": "CAM0",
+  "status": "offline-unverified: addresses from Asahi t8103.dtsi and m1n1 traces; must be checked against the live J313 ADT at stage 0 (docs/drivers/webcam/DESIGN.md)",
+  "isp_base": "0x22a000000",
+  "revision": "0xb0090",
+  "pmgr_base": "0x23b700000",
+  "pmgr_parent_domains": {
+    "ps_rmx": "0x350",
+    "ps_isp_sys": "0x400"
+  },
+  "mmio_windows": [
+    {"name": "coproc",      "base": "0x22a000000", "size": "0x2000000", "source": "Asahi t8103.dtsi isp reg[0]"},
+    {"name": "power-unk-0", "base": "0x22c0e0000", "size": "0x4000",    "source": "page of isp_base+0x20e0080 (m1n1 isp.py ISP_POWER_UNK_0)"},
+    {"name": "dart0",       "base": "0x22c0e8000", "size": "0x4000",    "source": "Asahi t8103.dtsi isp_dart0"},
+    {"name": "power-unk-1", "base": "0x22c0f0000", "size": "0x4000",    "source": "page of isp_base+0x20f0020 (ISP_POWER_UNK_1)"},
+    {"name": "dart1",       "base": "0x22c0f4000", "size": "0x4000",    "source": "Asahi t8103.dtsi isp_dart1"},
+    {"name": "power-unk-2", "base": "0x22c0f8000", "size": "0x4000",    "source": "page of isp_base+0x20f8020 (ISP_POWER_UNK_2)"},
+    {"name": "dart2",       "base": "0x22c0fc000", "size": "0x4000",    "source": "Asahi t8103.dtsi isp_dart2"},
+    {"name": "mbox-gpio",   "base": "0x22c104000", "size": "0x4000",    "source": "page holding Asahi isp reg mbox/gpio/mbox2"},
+    {"name": "dpe-0",       "base": "0x22c504000", "size": "0x4000",    "source": "page of isp_base+0x2504000 (ISP_DPE_UNK_0)"},
+    {"name": "dpe-1",       "base": "0x22c508000", "size": "0x4000",    "source": "page of isp_base+0x2508000 (ISP_DPE_UNK_1)"},
+    {"name": "pmgr-isp-ps", "base": "0x23b704000", "size": "0x4000",    "source": "page of Asahi ps_isp_set0..12 (pmgr+0x4000..0x4060)"}
+  ],
+  "interrupts": [
+    {"name": "isp",  "aic": 246, "guest_vintid": 246, "level": true, "source": "Asahi t8103.dtsi isp interrupts"},
+    {"name": "dart", "aic": 251, "guest_vintid": 251, "level": true, "source": "Asahi t8103.dtsi isp_dart0..2 interrupts (shared)"}
+  ],
+  "soc_addresses_for_firmware": {
+    "pmu_base": "0x23b704000",
+    "pmp_clock_scratch": "0x23b738010",
+    "pmp_bw_scratch": "0x23b73800c",
+    "pmp_doorbell": "0x23bc3c000",
+    "dsid_base": ["0x200014000", "0x200054000", "0x200094000", "0x2000d4000"],
+    "source": "m1n1 isp_cmd.py traces; bases agree with Asahi pmgr (+0x4000) and pmgr_dcp (0x23b738000, 0x23bc3c000)"
+  },
+  "boot_patched_properties": [
+    "fw-text-phys", "fw-text-iova", "fw-text-size",
+    "fw-data-phys", "fw-data-iova", "fw-data-size",
+    "os-firmware"
+  ],
+  "sensor": {
+    "model": "IMX248",
+    "source": "Asahi t8103-j313.dts includes isp-imx248.dtsi; m1n1 CH_INFO_GET dump word 0x20 = 0x248",
+    "temporal_filter": 0,
+    "stage1_preset": 0,
+    "stage1_fps": 30
+  },
+  "panel": "FRONT"
+}
