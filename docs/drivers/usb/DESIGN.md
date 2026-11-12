@@ -259,6 +259,10 @@ Settings/charging notifications (`UcmConnectorTypeCAttach` with partner type and
 current); whether one WDFDEVICE may be both a UcmCx and a UrsCx client is not
 documented, so the plan keeps UCM optional (UNKNOWN 10).
 
+Superseded by TBX alignment v2 (2026-11-12, after the revised D3): the alt-mode policy
+(`axd_altmode`) and CD3217 decode (`axd_hpm`) run inside m1n1, extending
+`hv_usb_typec`; there is no guest-to-guest GUID interface; the port driver receives
+PHY plans in the mailbox (`PHY_PLAN` 0x40, section 5.4).  Historical text of v1:
 Interface with the TB/DP session (shared note `tb-extdisplay-usb-coordination.md`,
 proposal v1, accepted with one amendment): the port driver exports
 `GUID_APPLE_TYPEC_DP_ALTMODE` (IRP_MN_QUERY_INTERFACE, Version 1, Register/Unregister
@@ -397,7 +401,25 @@ pattern, owner AppleInput/platform (follow-up, not in this plan).
    `0x28 CD3217_POWER_STATUS` (raw, read-only), `0x2c PHY_REQUEST` (bits 2:0 mode
    0 off/1 USB2/2 USB3/3 DP/4 USB3+DP, bit 8 host, bit 9 flipped, bit 31 go),
    `0x30 PHY_RESULT` (0 pending, 1 done, 2 refused-xhci-mapped, 3 refused-teardown,
-   4 refused-no-partner, 5 refused-no-usb-path, 6 refused-invalid, 7 failed),
+   4 refused-no-partner, 5 refused-no-usb-path, 6 refused-invalid, 7 failed,
+   8 refused-plan-mismatch),
+   `0x40 PHY_PLAN` (EL2 writes; the mode the port policy needs, TBX alignment v2):
+   bits 2:0 required PHY mode (same encoding as `PHY_REQUEST`: 1 USB2, 2 USB3, 3 DP,
+   4 USB3+DP), bit 8 `HOST` (a USB host stays on the port), bit 9 `FLIPPED`
+   (orientation), bit 10 `SUPERSPEED` (host gets USB3 lanes: 1 for pin D / plain USB3,
+   0 for pin C/E where the host stays USB2-only), bits 15:12 reason (0 attach,
+   1 DP alt-mode enter/reconfigure, 2 DP exit, 3 detach), bit 31 `VALID`;
+   `0x44 PLAN_SEQ` (incremented with every new plan; also bumps `EVENT_SEQ`);
+   `0x48 REQUEST_SEQ` (guest writes the `PLAN_SEQ` it answers before setting
+   `PHY_REQUEST.go`).  Guest flow per plan: remove the xHCI child (UsbStop) → write
+   `PHY_REQUEST` = plan fields + `REQUEST_SEQ` → wait `PHY_RESULT` → if `HOST`, re-create
+   the child (UsbStart).  EL2 refuses a request that differs from the valid plan
+   (code 8) and feeds every `PHY_RESULT` back to the alt-mode policy (`AxdEvPhyResult`);
+   display actions (crossbar, DPTX) run in EL2 only after a successful result, and on
+   exit EL2 finishes the display teardown before it posts the plan.  Examples: pin D
+   dock → `USB3_DP | HOST | SUPERSPEED`; pin C/E monitor with a USB2 hub →
+   `DP | HOST`; DP-only monitor → `DP` (no HOST); plain USB3 device → `USB3 | HOST |
+   SUPERSPEED`.
    `0x38 INT_EVENTS` (Apple INT bits latched by EL2 since the guest's last `ACK_SEQ`),
    `0x3c CAPS` (bit0 guest-managed policy, bit1 USB3, bit2 DP alt mode, bit3 interrupt
    source (0 = EL2 polling)).  Versioning: `VERSION` major/minor; a guest that sees an
