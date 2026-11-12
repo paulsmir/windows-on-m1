@@ -247,6 +247,11 @@ bool AxdPhyPlanEncode(AXD_PHY_MODE mode, bool host, bool flipped,
   if (word == NULL || (uint32_t)reason > (uint32_t)AxdPlanDetach)
     return false;
   switch (mode) {
+  case AxdPhyOff:
+    if (host || superspeed || flipped)
+      return false;
+    code = 0;
+    break;
   case AxdPhyUsb2:
     code = 1;
     break;

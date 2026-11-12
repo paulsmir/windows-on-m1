@@ -578,7 +578,11 @@ static void TestPhyPlanContract(void) {
   CHECK((w & (1u << 8)) == 0 && (w & 7u) == 3u);
   CHECK(AxdPhyPlanEncode(AxdPhyUsb3, true, false, true, AxdPlanDpExit, &w));
   CHECK(((w >> 12) & 0xfu) == 2u && (w & 7u) == 2u);
-  CHECK(!AxdPhyPlanEncode(AxdPhyOff, false, false, false, AxdPlanDetach, &w));
+  /* Detach plan: mode 0, no host, no SuperSpeed, not flipped, reason 3. */
+  CHECK(AxdPhyPlanEncode(AxdPhyOff, false, false, false, AxdPlanDetach, &w));
+  CHECK(w == ((3u << 12) | (1u << 31)));
+  CHECK(!AxdPhyPlanEncode(AxdPhyOff, true, false, false, AxdPlanDetach, &w));
+  CHECK(!AxdPhyPlanEncode(AxdPhyOff, false, true, false, AxdPlanDetach, &w));
   CHECK(!AxdPhyPlanEncode(AxdPhyDp4, true, false, true, AxdPlanDpEnter, &w));
   CHECK(!AxdPhyPlanEncode(AxdPhyUsb3, false, false, true, AxdPlanAttach, &w));
   CHECK(!AxdPhyPlanEncode(AxdPhyUsb2, true, false, false, (AXD_PLAN_REASON)4, &w));

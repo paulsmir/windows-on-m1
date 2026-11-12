@@ -148,10 +148,10 @@ typedef enum AXD_PLAN_REASON {
   AxdPlanDetach = 3,
 } AXD_PLAN_REASON;
 
-/* Encode a PHY_PLAN word.  Mode codes: 1 USB2, 2 USB3, 3 DP, 4 USB3_DP.
- * AxdPhyOff has no code in the contract yet (open question to the USB
- * session) and is refused, as are SUPERSPEED without HOST and SUPERSPEED in
- * a four-lane DP mode. */
+/* Encode a PHY_PLAN word.  Mode codes: 0 OFF, 1 USB2, 2 USB3, 3 DP,
+ * 4 USB3_DP (= HV_TYPEC_PHY_* in m1n1 hv_usb_typec.h).  OFF requires HOST,
+ * SUPERSPEED and FLIPPED clear (detach plan); SUPERSPEED without HOST and
+ * SUPERSPEED in USB2 or four-lane DP mode are refused. */
 bool AxdPhyPlanEncode(AXD_PHY_MODE mode, bool host, bool flipped,
                       bool superspeed, AXD_PLAN_REASON reason,
                       uint32_t *word);
