@@ -288,22 +288,31 @@ size_t bcm_nvram_image_bound(size_t in_len)
     return in_len + 1u + sizeof(nv_default_boardrev) + 3u + 4u;
 }
 
-static int emit(uint8_t *out, size_t cap, size_t *len, const char *src, size_t n)
+/* Appends key[0..klen) followed by rest[0..rlen) and a NUL terminator. */
+static int emit2(uint8_t *out, size_t cap, size_t *len, const char *key, size_t klen,
+                 const char *rest, size_t rlen)
 {
+    size_t n = klen + rlen;
     /* entry + NUL must fit, and the image must stay inside the firmware limit */
     if (*len + n + 1u > cap || *len + n + 1u >= BCM_NVRAM_MAX)
         return -1;
-    memcpy(out + *len, src, n);
+    memcpy(out + *len, key, klen);
+    memcpy(out + *len + klen, rest, rlen);
     *len += n;
     out[(*len)++] = 0;
     return 0;
+}
+
+static int emit(uint8_t *out, size_t cap, size_t *len, const char *src, size_t n)
+{
+    return emit2(out, cap, len, src, n, "", 0);
 }
 
 bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_t *out,
                                        size_t out_cap, size_t *out_len)
 {
     enum nv_state st = NV_IDLE;
-    size_t pos = 0, entry = 0, len = 0, padded, words;
+    size_t pos = 0, entry = 0, key_end = 0, eq = 0, len = 0, padded, words;
     int boardrev = 0;
     uint32_t token;
 
@@ -321,14 +330,33 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
                 pos++;
             } else if (nv_char(c)) {
                 entry = pos;
+                key_end = 0;
                 st = NV_KEY;
             } else {
                 pos++; /* invalid character: ignored */
             }
             break;
         case NV_KEY:
+            if (c == ' ' || c == '\t') {
+                /* Whitespace between key and '=' is stripped (asahi-installer
+                 * process_nvram; real macOS shikoku NVRAM has "key =value").  Any other
+                 * whitespace inside a key makes the line malformed, as in brcmfmac. */
+                size_t j = pos;
+                while (j < text_len && (text[j] == ' ' || text[j] == '\t'))
+                    j++;
+                if (j < text_len && text[j] == '=') {
+                    key_end = pos;
+                    pos = j;
+                } else {
+                    st = NV_COMMENT;
+                }
+                break;
+            }
             if (c == '=') {
-                size_t klen = pos - entry;
+                size_t klen;
+                if (key_end <= entry)
+                    key_end = pos;
+                klen = key_end - entry;
                 if (klen >= 4 && strncmp(text + entry, "RAW1", 4) == 0) {
                     st = NV_COMMENT;
                 } else {
@@ -339,8 +367,9 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
                     if (klen >= 8 && strncmp(text + entry, "boardrev", 8) == 0)
                         boardrev = 1;
                 }
+                eq = pos;
                 pos++;
-            } else if (!nv_char(c) || c == ' ') {
+            } else if (!nv_char(c)) {
                 st = NV_COMMENT; /* malformed key: skip the rest of the line */
             } else {
                 pos++;
@@ -348,7 +377,8 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
             break;
         case NV_VALUE:
             if (!nv_char(c)) {
-                if (emit(out, out_cap, &len, text + entry, pos - entry))
+                if (emit2(out, out_cap, &len, text + entry, key_end - entry, text + eq,
+                          pos - eq))
                     return BCM_NVRAM_TOO_LARGE;
                 st = NV_IDLE;
             } else {
@@ -366,7 +396,8 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
     }
     /* Deliberate difference from brcmfmac: a final value without a trailing newline is
      * kept instead of silently dropped. */
-    if (st == NV_VALUE && emit(out, out_cap, &len, text + entry, pos - entry))
+    if (st == NV_VALUE &&
+        emit2(out, out_cap, &len, text + entry, key_end - entry, text + eq, pos - eq))
         return BCM_NVRAM_TOO_LARGE;
 
     if (len == 0)

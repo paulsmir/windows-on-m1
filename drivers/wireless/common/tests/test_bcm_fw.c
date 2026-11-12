@@ -183,6 +183,14 @@ static void test_nvram(void)
                  sizeof(e1) - 1);
     /* RAW1 ignored, malformed key line skipped, default boardrev appended */
     expect_image("RAW1=deadbeef\nbad key=1\nx=1\n", e2, sizeof(e2) - 1);
+    /* Real macOS shikoku NVRAM has "slice/1/olpc_thresh2g =32": whitespace between key
+     * and '=' is stripped (asahi-installer process_nvram), not a dropped line. */
+    {
+        static const char e4[] = "slice/1/olpc_thresh2g=32\0a= v\0boardrev=0xff\0";
+        expect_image("slice/1/olpc_thresh2g =32\na\t = v\n", e4, sizeof(e4) - 1);
+    }
+    /* a space inside a key (not before '=') is still a malformed line */
+    expect_image("bad key=1\nx=1\n", e2, sizeof(e2) - 1);
     /* inline comment ends a value; last value without newline is kept */
     expect_image("k=v#trailing\ntail=last", e3, sizeof(e3) - 1);
 
