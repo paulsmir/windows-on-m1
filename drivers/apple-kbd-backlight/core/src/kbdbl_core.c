@@ -225,9 +225,9 @@ const uint8_t kbdbl_lamparray_descriptor[] = {
     0x85, KBDBL_RID_MULTI_UPDATE, /*   Report ID 4 */
     0x09, 0x50,                   /*   Usage (LampMultiUpdateReport) */
     0xA1, 0x02,
-    0x09, 0x03,                   /*     Usage (LampCount) */
-    0x09, 0x55,                   /*     Usage (LampUpdateFlags) */
-    0x26, 0xFF, 0x00,
+    0x09, 0x03,                   /*     Usage (LampCount): max = 1 slot */
+    0x09, 0x55,                   /*     Usage (LampUpdateFlags): Complete = 1 */
+    0x25, 0x01,                   /*     Logical Maximum (1) */
     0x75, 0x08, 0x95, 0x02,
     0xB1, 0x02,
     0x09, 0x21,                   /*     Usage (LampId) */
@@ -244,7 +244,7 @@ const uint8_t kbdbl_lamparray_descriptor[] = {
     0x09, 0x60,                   /*   Usage (LampRangeUpdateReport) */
     0xA1, 0x02,
     0x09, 0x55,                   /*     Usage (LampUpdateFlags) */
-    0x26, 0xFF, 0x00,
+    0x25, 0x01,                   /*     Logical Maximum (1) */
     0x75, 0x08, 0x95, 0x01,
     0xB1, 0x02,
     0x09, 0x61, 0x09, 0x62,       /*     Usage (LampIdStart, LampIdEnd) */
@@ -328,12 +328,15 @@ int kbdbl_build_lamp_attributes(const struct kbdbl_geometry *g, uint16_t lamp_id
     put32(b + 11, g->depth_um / 2u);
     put32(b + 15, g->update_interval_us);  /* update latency */
     put32(b + 19, KBDBL_LAMP_PURPOSE_CONTROL);
-    b[23] = 1;                             /* RedLevelCount   (white only) */
+    /* HUTRR84 3.2.4: a FixedColor lamp (IsProgrammable = 0) has one colour
+     * given by the relative R/G/B level counts (equal = white) and is
+     * driven through the Intensity channel only. */
+    b[23] = 1;                             /* RedLevelCount   */
     b[24] = 1;                             /* GreenLevelCount */
     b[25] = 1;                             /* BlueLevelCount  */
-    b[26] = 255;                           /* IntensityLevelCount */
-    b[27] = 1;                             /* IsProgrammable */
-    b[28] = 0;                             /* InputBinding: none */
+    b[26] = KBDBL_INTENSITY_LEVELS;        /* IntensityLevelCount */
+    b[27] = 0;                             /* IsProgrammable: fixed colour */
+    b[28] = 0;                             /* InputBinding: none (whole deck) */
     return KBDBL_OK;
 }
 
@@ -349,13 +352,11 @@ int kbdbl_parse_attr_request(const uint8_t *b, size_t length, uint16_t *lamp_id)
 
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i)
 {
-    uint32_t m = r;
-
-    if (g > m)
-        m = g;
-    if (b > m)
-        m = b;
-    return (m * i + 127u) / 255u;
+    /* FixedColor lamp: R/G/B are ignored (HUTRR84 3.4.1). */
+    (void)r;
+    (void)g;
+    (void)b;
+    return i;
 }
 
 int kbdbl_apply_multi_update(struct kbdbl_state *s, const uint8_t *b, size_t length)
@@ -364,8 +365,13 @@ int kbdbl_apply_multi_update(struct kbdbl_state *s, const uint8_t *b, size_t len
         return KBDBL_EINVAL;
     if (length < KBDBL_MULTI_UPDATE_REPORT_LEN || b[0] != KBDBL_RID_MULTI_UPDATE)
         return KBDBL_ESHORT;
-    if (b[1] != 1 || get16(b + 3) != 0)    /* exactly lamp 0 */
+    /* HUTRR84 3.4.1: any error rejects the whole report. */
+    if (b[1] > 1 || b[2] > 1)
         return KBDBL_ERANGE;
+    if (b[1] == 1 && get16(b + 3) != 0)    /* LampId >= LampCount */
+        return KBDBL_ERANGE;
+    if (b[1] == 0 || !s->host_controlled)  /* no slots / autonomous: ignore */
+        return KBDBL_OK;
     s->host_level = kbdbl_rgbi_to_level(b[5], b[6], b[7], b[8]);
     return KBDBL_OK;
 }
@@ -380,8 +386,10 @@ int kbdbl_apply_range_update(struct kbdbl_state *s, const uint8_t *b, size_t len
         return KBDBL_ESHORT;
     start = get16(b + 2);
     end = get16(b + 4);
-    if (start > end || start != 0)        /* range must cover lamp 0 */
+    if (b[1] > 1 || start > end || end != 0) /* ids must be < LampCount (1) */
         return KBDBL_ERANGE;
+    if (!s->host_controlled)
+        return KBDBL_OK;
     s->host_level = kbdbl_rgbi_to_level(b[6], b[7], b[8], b[9]);
     return KBDBL_OK;
 }
@@ -394,6 +402,10 @@ int kbdbl_apply_control(struct kbdbl_state *s, const uint8_t *b, size_t length)
         return KBDBL_ESHORT;
     if (b[1] > 1)
         return KBDBL_ERANGE;
+    /* HUTRR84 3.3.1: on disable the lamp keeps the last device-set state
+     * until the host updates it; enabling or disabling twice is a no-op. */
+    if (b[1] == 0 && !s->host_controlled)
+        s->host_level = s->user_level;
     s->host_controlled = (b[1] == 0);
     return KBDBL_OK;
 }

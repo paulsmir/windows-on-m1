@@ -140,19 +140,28 @@ class ProxyProbePlanTests(unittest.TestCase):
         kinds = [op[0] for op in ops]
         self.assertLess(kinds.index("ps"), kinds.index("w"))
         writes = [op for op in ops if op[0] == "w"]
-        self.assertEqual(writes[0], ("w", 0x23504401C, 482))
-        self.assertEqual(writes[1], ("w", 0x235044018, 478))
+        self.assertEqual(writes[0], ("w", 0x23504401C, 337))
+        self.assertEqual(writes[1], ("w", 0x235044018, 623))
         self.assertEqual(writes[2], ("w", 0x235044000, 0x4021))
         self.assertEqual(writes[-1], ("w", 0x235044000, 0))
         self.assertEqual(ops[-1], ("restore_ps",))
 
-    def test_cycles_match_core_examples(self):
+    def test_cycles_follow_the_70_percent_cap(self):
+        # macOS never exceeds the ADT nits-to-pwm table maximum (70.0 % on J313).
+        self.assertEqual(self.contract.max_duty_permille, 700)
         self.assertEqual(self.probe.cycles(self.contract, 0), (0, 960))
-        self.assertEqual(self.probe.cycles(self.contract, 1), (4, 956))
-        self.assertEqual(self.probe.cycles(self.contract, 66), (248, 712))
-        self.assertEqual(self.probe.cycles(self.contract, 255), (960, 0))
+        self.assertEqual(self.probe.cycles(self.contract, 1), (3, 957))
+        self.assertEqual(self.probe.cycles(self.contract, 128), (337, 623))
+        self.assertEqual(self.probe.cycles(self.contract, 255), (672, 288))
         with self.assertRaises(ValueError):
             self.probe.cycles(self.contract, 256)
+
+    def test_cap_matches_adt_table_maximum(self):
+        adt = json.loads(kc.ADT_FIXTURE.read_text())
+        kbd = adt["kbd_backlight"]
+        table_max = max(kbd["nits_to_pwm_percentage_part1_q16"] +
+                        kbd["nits_to_pwm_percentage_part2_q16"])
+        self.assertEqual(round(table_max / 65536 * 10), self.contract.max_duty_permille)
 
 
 class WindowsPackageTests(unittest.TestCase):

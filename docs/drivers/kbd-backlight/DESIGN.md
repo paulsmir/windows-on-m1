@@ -1,7 +1,11 @@
 # J313 keyboard backlight under Windows — design
 
-Status: offline implementation only (2026-11-12). Nothing here has run on the
-J313. Hardware testing waits for the bench rule (GPU within 5 % of macOS).
+Status (2026-11-12): implemented and built on the Windows builder (ARM64, WDK
+10.0.26100.0, Code Analysis, /W4 /WX); nothing has run on the J313. Hardware
+testing waits for the bench rule (GPU within 5 % of macOS).
+
+User decisions (2026-11-12): brightness from both Windows Settings and keyboard
+hotkeys; idle and maximum behaviour as macOS does it; HUTRR84 download approved.
 
 ## Inventory: what existed before this change
 
@@ -34,6 +38,13 @@ J313. Hardware testing waits for the bench rule (GPU within 5 % of macOS).
   Keyboard Backlight usages 0x07, 0x79–0x7F), `acpiioct.h` (`IOCTL_ACPI_EVAL_METHOD`),
   `wdm.h` (`GUID_CONSOLE_DISPLAY_STATE`, `MONITOR_DISPLAY_STATE`, `PoRegisterPowerSettingCallback`),
   `vhf.h` (async feature callbacks at IRQL <= DISPATCH_LEVEL).
+- USB-IF HUTRR84 *Lighting and Illumination Page* (usb.org PDF, 966 695 bytes, downloaded
+  2026-11-12 with approval): report layouts, AutonomousMode semantics, FixedColor lamps,
+  LampPurposes flags; our descriptor matches its example layout (one update slot).
+- macOS CoreBrightness on this host (read-only `KeyboardBrightnessClient` queries and
+  dyld-cache strings): keys `KeyboardBacklightIdleDimTime`, `KeyboardBacklightMaxUser`,
+  `KeyboardBacklightSuspendDimming`; current values brightness 0.653, idle-dim 0 (never),
+  auto-brightness on; FPWM then reads high 237 / low 723 of 960.
 - Microsoft Learn: *Dynamic Lighting devices* ("native control of lighting devices
   implementing the open HID LampArray standard"; "compatible via a native FW
   implementation, or through a VHF driver"), `Windows.Devices.Lights.LampArray`,
@@ -75,7 +86,8 @@ J313. Hardware testing waits for the bench rule (GPU within 5 % of macOS).
 | PS register | TARGET [3:0], ACTUAL [7:4]; 0xF active, 0x0 power-gated | m1n1 `pmgr.c` |
 | macOS power | clock/power enabled on the first start, released by stop | macOS `startPWM`/`stopPWM` provider calls |
 | Interrupt | AIC 633 (pulse capture); not needed for output | live ADT; Asahi does not use it |
-| Brightness table | `nits-to-pwm-percentage-part1/2`, 25 entries each, Q16.16 %, part2 up to 70.0 % | live ADT; consumer is outside the kernel (see unknowns) |
+| Brightness table | `nits-to-pwm-percentage-part1/2`, 25 entries each, Q16.16 %, maximum 70.0 % | live ADT; consumed by CoreBrightness in user space |
+| macOS maximum | the table maximum: on the M4 Pro host the table ends at 35.0 % and the live duty (24.7 %) stays inside it | host ADT/ioreg; J313 cap therefore 70 % (`max_duty_permille = 700`) |
 
 There are no keyboard backlight keys on the J313 (the M1 Air top row has Dictation and
 Do Not Disturb at F5/F6; macOS controls the backlight from Control Center).
@@ -108,13 +120,27 @@ Layer ownership:
 | Recovery | known-good m1n1 unchanged | old Mu image without `KBDL` | `HardwareFault` latch: if `PSTA` ≠ 0xF the driver never touches MMIO and still starts; uninstall script |
 
 Level model: one lamp, level 0–255. `on = round(960 · level/255 · cap/1000)`, at least
-1 cycle for any non-zero level; cap `max_duty_permille` defaults to 1000 (Asahi-equivalent,
-whose `pwm-leds` maps 255 to the full period). Effective level =
+1 cycle for any non-zero level; cap `max_duty_permille = 700` (macOS table maximum;
+Asahi's `pwm-leds` would allow 100 %). Effective level =
 0 in Dx or display off; host level when Dynamic Lighting holds control (AutonomousMode = 0);
-otherwise the persisted user level, 0 after keyboard idle (only once an activity source
-has reported), scaled by `dim_percent` while the display is dimmed. LampArray colours
-map to `max(R,G,B)·I/255`. User level persists in the device key (`UserLevel`).
-Hotkey/tray ladder: 17 steps 0…255.
+otherwise the persisted user level, 0 after keyboard idle, scaled by `dim_percent` while
+the display is dimmed. Keyboard idle-off mirrors the macOS setting "turn keyboard
+backlight off after inactivity": device-key `IdleTimeoutSeconds`, default 0 = never
+(the macOS value read on the host), 5/10/30/60/300 like macOS. The lamp is a HUTRR84
+FixedColor white lamp (IsProgrammable 0, R=G=B=1, IntensityLevelCount 255): only the
+Intensity channel is used; updates are ignored while AutonomousMode is on, and on
+disable the lamp keeps the device-set level until the host updates it. User level
+persists in the device key (`UserLevel`). Hotkey ladder: 17 steps 0…255.
+
+Hotkeys (AppleInput, `drivers/apple-input/windows/src/backlight_link.c`): the J313 has
+no backlight keys, so Fn+F5 dims and Fn+F6 brightens (the classic MacBook positions).
+AppleInput parses the keyboard HID descriptor it already receives from the device to
+locate the Fn bit (vendor usage 0x0003 on page 0x00FF or 0xFF00) and F5/F6 (array or
+bitmap); while Fn is held those keys are removed from the report so Windows does not
+see F5 (refresh). Without a recognisable Fn bit nothing changes. It opens the
+backlight's device interface when it appears and sends `IOCTL_KBDBL_STEP_LEVEL` and,
+at most once a second, `IOCTL_KBDBL_KEYBOARD_ACTIVITY`. `Parameters\\BacklightHotkeys = 0`
+disables the whole link.
 
 Differences between the layers:
 
@@ -138,20 +164,20 @@ Differences between the layers:
    ENABLE(0)/UPDATE(5)/OUTPUT_ENABLE(14) are labels, not documented semantics.
 3. **24 MHz on t8103.** Confirmed on an M4 Pro and in Asahi's DT, not read on the J313.
    A wrong clock only changes the frequency, not safety.
-4. **Duty cap.** The ADT nits table tops out at 70 % duty; whether macOS ever exceeds it on
-   J313 is unknown. Default stays Asahi's 100 %; `max_duty_permille` is one config edit.
-5. **LampArray details from HUTRR84** (not read: usb.org PDF needs a download approval):
-   whether Windows accepts R/G/B level counts of 1 with IntensityLevelCount 255 for a
-   white lamp, the exact LampPurposes bit for a keyboard backlight (Control = 1 used),
-   and whether Windows sets AutonomousMode = 0 before updates. Geometry
-   (280 × 115 mm deck) is an estimate; it only affects effect placement.
-6. **Hotkeys.** The J313 has no backlight keys. Which combination (if any) AppleInput
-   should translate into `IOCTL_KBDBL_STEP_LEVEL` is a user decision; the same applies to
-   wiring AppleInput keystrokes into `IOCTL_KBDBL_KEYBOARD_ACTIVITY` for idle-off.
+4. **Duty cap on J313 itself.** 70 % follows from the J313 table and the M4 Pro
+   observation (duty stays inside its 35 % table); not measured on J313 macOS.
+5. **Windows Dynamic Lighting with a FixedColor lamp.** HUTRR84 defines it and the WinRT
+   `LampInfo.FixedColor` exists, but whether Settings shows a brightness slider for it
+   is observed only at KB2. Geometry (280 × 115 mm deck) is an estimate.
+6. **Fn usage on the J313 keyboard.** Page 0x00FF/0xFF00 usage 0x0003 is the Linux
+   hid-apple convention; the real descriptor is checked at KB3 (AppleInputDiag
+   descriptor dump). A mismatch only disables the hotkeys.
 7. **`WdfDeviceStopIdle(FALSE)` from VHF callbacks at DISPATCH_LEVEL** — allowed by the
    WDK contract as understood; to be confirmed by Static Driver Verifier on the builder.
 8. **SError risk.** Any MMIO to a power-gated Apple block is fatal; the driver guards on
    `PSTA`, but the first hardware contact must be done from the m1n1 proxy, not Windows.
+9. **Ambient-light auto-brightness** (macOS default on) needs the ALS, which Windows does
+   not have here yet; not implemented.
 
 ## Mu integration recipe (not done here: the `mu` gitlink is not touched)
 
@@ -162,13 +188,28 @@ Differences between the layers:
 3. Build the Mu image, run `tools/verify_apple_input_acpi_aml.py`-style AML check (iasl -d,
    `APPL0005`, one QWordMemory 0x235044000/0x4000, `_PS0/_PS3/PSTA` present).
 
-## Build and install recipe (builder, not run)
+## Build (done on the builder, 2026-11-12, unsigned)
+
+Builder `C:\Users\pauls\kbdbl-build\kbdbl-20261112T133936Z`, VS 2022 (MSVC 14.44),
+WDK 10.0.26100.0, `/p:RunCodeAnalysis=true /p:SignMode=Off`, Directory.Build.* off.
 
 ```
 cd drivers\apple-kbd-backlight\windows
-powershell -File scripts\build-driver.ps1 -Configuration Release -CodeAnalysis
-# sign with the project test signer used for AppleInput, record SHA-256 of .sys/.inf/.cat
+powershell -File scripts\build-driver.ps1        # 0 warnings, 0 errors
 ```
+
+| Artifact | SHA-256 |
+|---|---|
+| AppleKbdBacklight.sys (34 304 B) | 741f912bb6dd067ceb11464f5f6e58c16a2b70b4fa274b7a5c89e065180daaea |
+| AppleKbdBacklight.inf (stamped) | fd893a990e5cc868e0f92e45f0f355ab25adcc90a1fa005e94f8f249e3dc95de |
+| applekbdbacklight.cat | d2fa58df30055ca1e3743965b90b3f55cef1bf19382de127560f853e74e21b73 |
+| AppleInput.sys with hotkeys (59 904 B) | ca74c018c4ce62825d5c0f5a3f1a93721f8dcfc47ca01a07212c7ac95a39da6e |
+
+AppleInput needs `"/p:WDKContentRoot=C:/Program Files (x86)/Windows Kits/10/"
+/p:WindowsTargetPlatformVersion=10.0.26100.0` on this builder (its project says `10.0`);
+it builds with 6 Code Analysis warnings that predate this change (diagnostics.c,
+vhf_trackpad.c, vhf_frontend.c). AppleInputCapture (Debug) also builds. Signing with the
+project test signer happens when a package is preregistered for a run.
 
 Guest (only inside a preregistered experiment):
 

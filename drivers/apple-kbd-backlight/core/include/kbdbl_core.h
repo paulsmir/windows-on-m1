@@ -9,8 +9,20 @@
 #ifndef KBDBL_CORE_H
 #define KBDBL_CORE_H
 
+#ifdef _KERNEL_MODE
+/* Kernel build: no user-mode CRT headers (same approach as apple_spihid.h). */
+#include <ntddk.h>
+#ifndef AI_KERNEL_FIXED_WIDTH_TYPES
+#define AI_KERNEL_FIXED_WIDTH_TYPES
+typedef UCHAR uint8_t;
+typedef USHORT uint16_t;
+typedef ULONG uint32_t;
+typedef ULONGLONG uint64_t;
+#endif
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -132,6 +144,7 @@ int kbdbl_plan_transition(const struct kbdbl_config *config, uint32_t from,
 #define KBDBL_LAMPARRAY_KIND_KEYBOARD 1u
 #define KBDBL_LAMP_PURPOSE_CONTROL    1u
 #define KBDBL_LAMP_PURPOSE_ACCENT     2u
+#define KBDBL_INTENSITY_LEVELS        255u
 
 #define KBDBL_ATTRIBUTES_REPORT_LEN     23u
 #define KBDBL_ATTR_REQUEST_REPORT_LEN    3u
@@ -167,7 +180,7 @@ int kbdbl_apply_range_update(struct kbdbl_state *state,
 int kbdbl_apply_control(struct kbdbl_state *state,
                         const uint8_t *buffer, size_t length);
 
-/* RGBI -> monochrome level: max(R,G,B) scaled by intensity. */
+/* RGBI -> level for the fixed-colour lamp: the Intensity channel. */
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i);
 
 #ifdef __cplusplus

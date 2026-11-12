@@ -18,10 +18,10 @@
     "poll_limit_ms": 100
   },
   "policy": {
-    "max_duty_permille": 1000,
+    "max_duty_permille": 700,
     "default_level": 90,
     "dim_percent": 50,
-    "idle_timeout_s": 30
+    "idle_timeout_s": 0
   },
   "lamparray": {
     "width_um": 280000,

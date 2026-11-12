@@ -12,7 +12,14 @@
  * macOS AppleS5L8920XFPWM::stopPWM releasing the clock/power.
  */
 
+#ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, KbdblEvtDeviceAdd)
+#pragma alloc_text(PAGE, KbdblEvtPrepareHardware)
+#pragma alloc_text(PAGE, KbdblEvtReleaseHardware)
+#endif
+
 static const WCHAR KbdblLevelValueName[] = L"UserLevel";
+static const WCHAR KbdblIdleValueName[] = L"IdleTimeoutSeconds";
 
 static VOID KbdblWrite32(PKBDBL_DEVICE_CONTEXT Context, ULONG Offset, ULONG Value)
 {
@@ -114,7 +121,9 @@ VOID KbdblEvtPersistWork(WDFWORKITEM WorkItem)
     WdfRegistryClose(key);
 }
 
-static ULONG KbdblLoadPersistedLevel(WDFDEVICE Device, ULONG Default)
+/* Device-key ULONG with a default and an inclusive upper bound. */
+static ULONG KbdblLoadDeviceValue(WDFDEVICE Device, PCWSTR Name, ULONG Default,
+                                  ULONG Maximum)
 {
     WDFKEY key;
     UNICODE_STRING name;
@@ -123,9 +132,8 @@ static ULONG KbdblLoadPersistedLevel(WDFDEVICE Device, ULONG Default)
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE,
             KEY_QUERY_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return Default;
-    RtlInitUnicodeString(&name, KbdblLevelValueName);
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ||
-        value > KBDBL_LEVEL_MAX)
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) || value > Maximum)
         value = Default;
     WdfRegistryClose(key);
     return value;
@@ -228,9 +236,14 @@ NTSTATUS KbdblEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     context->Geometry.height_um = J313_KBDBL_HEIGHT_UM;
     context->Geometry.depth_um = J313_KBDBL_DEPTH_UM;
     context->Geometry.update_interval_us = J313_KBDBL_UPDATE_INTERVAL_US;
+    /* macOS: "turn keyboard backlight off after inactivity" is a user
+     * setting (Never/5 s/10 s/30 s/1 min/5 min); the same choice lives in
+     * the device key IdleTimeoutSeconds, 0 = never. */
+    context->Config.idle_timeout_s = KbdblLoadDeviceValue(device,
+        KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
     kbdbl_state_init(&context->State, &context->Config);
-    context->State.user_level = KbdblLoadPersistedLevel(device,
-                                                        context->Config.default_level);
+    context->State.user_level = KbdblLoadDeviceValue(device, KbdblLevelValueName,
+        context->Config.default_level, KBDBL_LEVEL_MAX);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
@@ -319,7 +332,7 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
-    PAGED_CODE();
+    /* Non-paged: takes the spin lock. */
     /* _PS0 already ran.  Confirm PMGR ACTUAL == active before any MMIO. */
     status = KbdblEvaluatePsta(Device, &psta);
     WdfSpinLockAcquire(context->Lock);
@@ -341,7 +354,7 @@ NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
-    PAGED_CODE();
+    /* Non-paged: takes the spin lock. */
     /* Stop the PWM while the block is still powered; _PS3 follows. */
     WdfSpinLockAcquire(context->Lock);
     if (context->Fpwm && !context->HardwareFault && context->ProgrammedLevel != 0)
@@ -358,7 +371,7 @@ NTSTATUS KbdblEvtSelfManagedIoInit(WDFDEVICE Device)
     PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
     NTSTATUS status;
 
-    PAGED_CODE();
+    /* Non-paged: takes the spin lock. */
     status = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
         &GUID_CONSOLE_DISPLAY_STATE, KbdblDisplayStateCallback, context,
         &context->DisplayCallback);
@@ -373,7 +386,7 @@ VOID KbdblEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
 
-    PAGED_CODE();
+    /* Non-paged: takes the spin lock. */
     WdfTimerStop(context->IdleTimer, TRUE);
     if (context->DisplayCallback) {
         PoUnregisterPowerSettingCallback(context->DisplayCallback);

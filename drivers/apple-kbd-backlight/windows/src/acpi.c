@@ -1,5 +1,9 @@
 #include "kbdbl_device.h"
 
+#ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, KbdblEvaluatePsta)
+#endif
+
 /*
  * Evaluate the device's PSTA method (generated ASL) through the ACPI driver
  * below us: IOCTL_ACPI_EVAL_METHOD, Windows SDK shared/acpiioct.h.  PSTA

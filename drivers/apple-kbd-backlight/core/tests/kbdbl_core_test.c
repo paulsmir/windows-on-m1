@@ -223,7 +223,7 @@ static void test_reports(void)
     g.width_um = 280000u;
 
     CHECK(kbdbl_build_lamp_attributes(&g, 0, b, sizeof(b)) == KBDBL_OK);
-    CHECK(b[0] == 3 && b[26] == 255 && b[27] == 1);
+    CHECK(b[0] == 3 && b[26] == 255);
     CHECK(kbdbl_build_lamp_attributes(&g, 1, b, sizeof(b)) == KBDBL_ERANGE);
 
     {
@@ -232,35 +232,57 @@ static void test_reports(void)
         CHECK(kbdbl_parse_attr_request(req, 2, &id) == KBDBL_ESHORT);
     }
 
+    CHECK(b[23] == 1 && b[24] == 1 && b[25] == 1);    /* white */
+    CHECK(b[27] == 0);                                  /* FixedColor */
+
     kbdbl_state_init(&s, &c);
     s.in_d0 = 1;
     {
         const uint8_t ctl_host[] = { 6, 0 }, ctl_auto[] = { 6, 1 }, bad[] = { 6, 2 };
-        const uint8_t multi[] = { 4, 1, 1, 0, 0, 255, 255, 255, 128 };
-        const uint8_t multi_bad_id[] = { 4, 1, 1, 1, 0, 255, 255, 255, 255 };
-        const uint8_t range[] = { 5, 1, 0, 0, 0, 0, 0, 0, 200, 255 };
-        const uint8_t range_bad[] = { 5, 1, 1, 0, 0, 0, 0, 0, 200, 255 };
+        const uint8_t multi[] = { 4, 1, 1, 0, 0, 0, 0, 0, 128 };
+        const uint8_t multi_rgb_ignored[] = { 4, 1, 0, 0, 0, 255, 0, 0, 40 };
+        const uint8_t multi_none[] = { 4, 0, 1, 0, 0, 0, 0, 0, 0 };
+        const uint8_t multi_two[] = { 4, 2, 1, 0, 0, 0, 0, 0, 10 };
+        const uint8_t multi_bad_id[] = { 4, 1, 1, 1, 0, 0, 0, 0, 255 };
+        const uint8_t multi_bad_flag[] = { 4, 1, 2, 0, 0, 0, 0, 0, 255 };
+        const uint8_t range[] = { 5, 1, 0, 0, 0, 0, 0, 0, 0, 200 };
+        const uint8_t range_bad[] = { 5, 1, 0, 0, 1, 0, 0, 0, 0, 200 };
+        const uint8_t range_rev[] = { 5, 1, 1, 0, 0, 0, 0, 0, 0, 200 };
 
+        /* Autonomous (default): updates are accepted but ignored. */
+        CHECK(kbdbl_apply_multi_update(&s, multi, sizeof(multi)) == KBDBL_OK);
+        CHECK(s.host_level == 0 && kbdbl_effective_level(&s, &c) == 90);
         CHECK(kbdbl_apply_control(&s, bad, sizeof(bad)) == KBDBL_ERANGE);
         CHECK(!s.host_controlled);
+        /* Disable: the lamp keeps the device-set level until updated. */
         CHECK(kbdbl_apply_control(&s, ctl_host, sizeof(ctl_host)) == KBDBL_OK);
-        CHECK(s.host_controlled);
+        CHECK(s.host_controlled && s.host_level == 90);
+        CHECK(kbdbl_effective_level(&s, &c) == 90);
+        s.host_level = 7;   /* disabling twice is a no-op */
+        CHECK(kbdbl_apply_control(&s, ctl_host, sizeof(ctl_host)) == KBDBL_OK);
+        CHECK(s.host_level == 7);
         CHECK(kbdbl_apply_multi_update(&s, multi, sizeof(multi)) == KBDBL_OK);
-        CHECK(s.host_level == 128);
-        CHECK(kbdbl_effective_level(&s, &c) == 128);
+        CHECK(s.host_level == 128 && kbdbl_effective_level(&s, &c) == 128);
+        CHECK(kbdbl_apply_multi_update(&s, multi_rgb_ignored, sizeof(multi_rgb_ignored)) == KBDBL_OK);
+        CHECK(s.host_level == 40);
+        CHECK(kbdbl_apply_multi_update(&s, multi_none, sizeof(multi_none)) == KBDBL_OK);
+        CHECK(s.host_level == 40);
+        CHECK(kbdbl_apply_multi_update(&s, multi_two, sizeof(multi_two)) == KBDBL_ERANGE);
         CHECK(kbdbl_apply_multi_update(&s, multi_bad_id, sizeof(multi_bad_id)) == KBDBL_ERANGE);
-        CHECK(s.host_level == 128);
+        CHECK(kbdbl_apply_multi_update(&s, multi_bad_flag, sizeof(multi_bad_flag)) == KBDBL_ERANGE);
+        CHECK(s.host_level == 40);
         CHECK(kbdbl_apply_multi_update(&s, multi, 8) == KBDBL_ESHORT);
         CHECK(kbdbl_apply_range_update(&s, range, sizeof(range)) == KBDBL_OK);
         CHECK(s.host_level == 200);
         CHECK(kbdbl_apply_range_update(&s, range_bad, sizeof(range_bad)) == KBDBL_ERANGE);
+        CHECK(kbdbl_apply_range_update(&s, range_rev, sizeof(range_rev)) == KBDBL_ERANGE);
+        CHECK(s.host_level == 200);
         CHECK(kbdbl_apply_control(&s, ctl_auto, sizeof(ctl_auto)) == KBDBL_OK);
         CHECK(kbdbl_effective_level(&s, &c) == 90);
     }
-    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 0);
-    CHECK(kbdbl_rgbi_to_level(255, 0, 0, 255) == 255);
-    CHECK(kbdbl_rgbi_to_level(10, 128, 20, 255) == 128);
+    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 255);
     CHECK(kbdbl_rgbi_to_level(255, 255, 255, 0) == 0);
+    CHECK(kbdbl_rgbi_to_level(9, 9, 9, 77) == 77);
 }
 
 int main(void)

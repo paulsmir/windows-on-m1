@@ -63,7 +63,7 @@ Device (KBDL)
             Package () { "pwm-clock-hz", 24000000 },
             Package () { "pwm-hz", 25000 },
             Package () { "pwm-channel", 0 },
-            Package () { "max-duty-permille", 1000 }
+            Package () { "max-duty-permille", 700 }
         }
     })
 }
