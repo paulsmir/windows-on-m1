@@ -115,7 +115,15 @@ included. `tools/tb_extdisplay/stage0c_hpm_s0.py` is withdrawn (not to be
 run). For the same reason, further HPM reads at the proxy use the USB
 session's tool rather than `stage0_hpm_readout.py`.
 
-The hypothesis and evidence below are unchanged.
+Ordering rule for TBX tools: a readout through proxyclient `hw/i2c.py`
+leaves the I2C controller disabled, so it runs only after any tool that uses
+the m1n1-style I2C path in the same proxy session.
+
+Correction to evidence item 1 (USB session, relayed by the architect): m1n1
+does send `SSPS 0` in `usb_init` (`tps6598x_powerup`), and EXP2400's non-zero
+INT_MASK1 on both controllers shows that this power-up did not complete in
+the stage-1 proxy (m1n1 masks the interrupts right after it). The hypothesis
+below is unchanged.
 
 Proxy-only display steps (TBX-S1, TBX-S1p) need port 1 attached and the
 dock powered, as the guest-era boot has it.
