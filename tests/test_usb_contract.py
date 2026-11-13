@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""USB/Type-C contract checks against the live J313 ADT capture.
+"""USB/Type-C contract checks; J313 is the first machine table (live ADT capture).
 
 Fixture tests/fixtures/j313-usb-contract.json was produced by
-``tools/usb/j313_usb_contract.py extract`` from the J313 ADT captured for
+``tools/usb/usb_contract.py extract`` from the J313 ADT captured for
 ANSDART001-R3 (SHA-256 recorded inside the fixture).  The current firmware
 xHCI description (Mu DSDT XHC1 at 4ffc4744: 0x502280000 + 1 MiB, AIC 857) is
 the regression case for audit defect USB-D3 in docs/drivers/usb/DESIGN.md.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools' / 'usb'))
-import j313_usb_contract as usb  # noqa: E402
+import usb_contract as usb  # noqa: E402
 
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'j313-usb-contract.json'
 ADT_SHA256 = 'd1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733'
@@ -30,7 +30,8 @@ class UsbContractTest(unittest.TestCase):
         cls.c = json.loads(FIXTURE.read_text())
 
     def test_fixture_provenance(self):
-        self.assertEqual(self.c['format'], 'j313-usb-contract/1')
+        self.assertEqual(self.c['format'], 'apple-usb-contract/2')
+        self.assertEqual(self.c['machine'], 'J313AP')
         self.assertEqual(self.c['adt_sha256'], ADT_SHA256)
 
     def test_port_topology_from_adt(self):
@@ -48,9 +49,12 @@ class UsbContractTest(unittest.TestCase):
         self.assertEqual(p1['hpm']['compatible'], 'usbc,cd3217')
         # Both CD3217s share one level interrupt on AP GPIO 106 (Asahi
         # t8103-jxxx.dtsi agrees: pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW).
-        self.assertEqual(self.c['hpm_irq']['gpio_pin'], 106)
-        self.assertEqual(self.c['hpm_irq']['gpio_controller_regs'][0][0], 0x23C100000)
-        self.assertEqual(self.c['i2c0']['regs'][0][0], 0x235010000)
+        self.assertEqual(self.c['pc_transport'], 'i2c')
+        self.assertEqual(self.c['pc_irq']['gpio_pin'], 106)
+        self.assertEqual(self.c['pc_irq']['gpio_controller_regs'][0][0], 0x23C100000)
+        self.assertEqual(self.c['pc_bus']['path'], 'i2c0')
+        self.assertEqual(self.c['pc_bus']['regs'][0][0], 0x235010000)
+        self.assertEqual(sorted(self.c['ports']), ['0', '1'])
 
     def test_current_dsdt_window_is_overexposed(self):
         findings = usb.check_firmware_xhci(self.c, '1', 0x502280000, 0x100000, 857)

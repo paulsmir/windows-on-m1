@@ -1,7 +1,19 @@
 {
  "adt_sha256": "d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733",
- "format": "j313-usb-contract/1",
- "hpm_irq": {
+ "format": "apple-usb-contract/2",
+ "machine": "J313AP",
+ "pc_bus": {
+  "aic_irq": 627,
+  "compatible": "i2c,t8101",
+  "path": "i2c0",
+  "regs": [
+   [
+    9479192576,
+    16384
+   ]
+  ]
+ },
+ "pc_irq": {
   "gpio_controller_regs": [
    [
     9597616128,
@@ -11,16 +23,7 @@
   "gpio_flags": 1,
   "gpio_pin": 106
  },
- "i2c0": {
-  "aic_irq": 627,
-  "compatible": "i2c,t8101",
-  "regs": [
-   [
-    9479192576,
-    16384
-   ]
-  ]
- },
+ "pc_transport": "i2c",
  "ports": {
   "0": {
    "atc_phy": {
@@ -472,6 +475,5 @@
    "location": "left-front",
    "port_number": 2
   }
- },
- "target": null
+ }
 }

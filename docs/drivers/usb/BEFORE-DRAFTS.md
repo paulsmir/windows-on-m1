@@ -81,7 +81,7 @@ WHY THIS HYPOTHESIS:
    `i2c0` pages after m1n1 owns them (Mu's DART writes are already overridden by m1n1
    before DMA; Windows binds only the xHCI window).
 
-- Hypothesis: RAZ/WI hooks over `tools/usb/j313_usb_contract.py deny --port 1` plus
+- Hypothesis: RAZ/WI hooks over `tools/usb/usb_contract.py deny --port 1` plus
   `CONFIG.LOCK` on both `dart-usb1` instances leave Mu and Windows USB unchanged.
 - Single variable: install the deny hooks + DART lock (U2 code retained).
 - Expected checkpoint: boot, input, SSH as in U2; the hook log shows Mu's

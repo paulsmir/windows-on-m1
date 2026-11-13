@@ -358,7 +358,7 @@ pattern, owner AppleInput/platform (follow-up, not in this plan).
 ## 5. Target design
 
 1. **Stage-2 ownership (fixes D1).**  m1n1 builds a deny list from the ADT
-   (`tools/usb/j313_usb_contract.py deny`, mirrored in C at integration) — DART pages
+   (`tools/usb/usb_contract.py deny`, mirrored in C at integration) — DART pages
    of both ports, the whole proxy controller, the guest port's DWC3 global/Apple page,
    ATC PHY/pipehandler/USB2 PHY pages, `i2c0` — and installs RAZ/WI hooks with a
    rate-limited log over them **after** the broad `/arm-io` pass-through.  RAZ/WI (not
@@ -437,7 +437,7 @@ pattern, owner AppleInput/platform (follow-up, not in this plan).
 
 | Layer | Branch / path | What | Tests |
 |---|---|---|---|
-| root | this branch: `tools/usb/j313_usb_contract.py`, `tests/fixtures/j313-usb-contract.json`, `tests/test_usb_contract.py` | ADT → USB contract; firmware xHCI window checker (D3 regression); EL2 deny-list generator | 7 tests, `cd tests && python3 -m unittest test_usb_contract` |
+| root | this branch: `tools/usb/usb_contract.py`, `tests/fixtures/j313-usb-contract.json`, `tests/test_usb_contract.py` | ADT → USB contract; firmware xHCI window checker (D3 regression); EL2 deny-list generator | 7 tests, `cd tests && python3 -m unittest test_usb_contract` |
 | m1n1 | branch `usb/typec-dma-policy` from `882985fb47bc` (in `.local/usb-m1n1`) | `src/hv_usb_typec.{c,h}` (Type-C state machine), `src/hv_usb_dma_policy.{c,h}` (strict DART window, pointer validation, legacy rule for comparison); not yet linked into the hypervisor | `tests/hv_usb_typec_test.c` (10 scenarios incl. the reported replug), `tests/hv_usb_dma_policy_test.c`; `./tests/run_host_tests.sh hv_usb_typec_test hv_usb_dma_policy_test` |
 | Mu | branch `usb/xhci-bringup-fix` from `4ffc47444fce` (in `.local/usb-mu`) | D6 fix: init synchronously, register only on success, no callback | not compiled here (no Mu build environment offline) |
 
@@ -531,6 +531,47 @@ output **and** a USB hub with the bench keyboard/mouse and USB Ethernet behind i
 port "left-front".  In every DP mode (pin C, D or E) the USB2 lines stay, so the dock's
 hub keeps input and network at 480 Mb/s.  A plain USB-C-to-DP cable on that port would
 cost the bench its input and network and is not used.
+
+## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
+
+Rule applied to everything new and to existing code when touched: no machine or SoC
+constants in driver logic.  Register bases, interrupts, pins, port and lane maps and
+quirks come from the Apple device tree (read by m1n1 at run time), from per-machine
+contract tables generated from it (`tools/usb/usb_contract.py` →
+`tests/fixtures/<machine>-usb-contract.json`) or from the generated ACPI.  Hardware is
+reached through small interfaces; a new SoC adds a table and at most one backend.
+
+Variant facts (Asahi device trees and drivers at `77cb8f2`; M4/M5 are not in that tree):
+
+| Area | Variants | Source | Interface in this design |
+|---|---|---|---|
+| Port controller | **CD321x on I2C**: t8103 M1 (2 ports), t8112 M2 (2), t600x/t602x M1/M2 Pro/Max (3–4, `t600x-j314-j316.dtsi`, `t600x-j375.dtsi`), some t8122 M3 (`t8122-usbpd-i2c.dtsi`).  **SN201202x on SPMI**: other t8122 M3 (`t8122-usbpd-spmi.dtsi`), t603x M3 Pro/Max (`t603x-j514-j516.dtsi`).  Both use the same tipd register model, interrupt handler and interrupt mask (`tipd_cd321x_data` and `tipd_sn201202x_data` in `core.c` share `cd321x_interrupt` and `irq_mask1`). | Asahi `drivers/usb/typec/tipd/{i2c,spmi,core}.c` | m1n1 `hv_usb_pc` (transport backend: I2C done, SPMI to add); policy uses `HV_TIPD_*` only |
+| Port-controller interrupt | I2C variants: one shared GPIO pin per `usbc,manager` (J313: AP GPIO 106); SPMI variants: SPMI-delivered (not a GPIO) | ADT `hpmBusManager/interrupts`; Asahi `spmi.c` | interrupt source is a backend property; polling works for all (U1) |
+| ATC PHY | **T8103 generation**: t8103, t8112 (`apple,t8112-atcphy`, fallback t8103), t6000/t6020 (fallback t8103).  **T8122 generation**: t8122, t6030/t6031 (fallback t8122).  T8122 differs in the USB2 event-control step, the ACIOPHY_CFG0 bring-up sequence, an RCAL wait and the USB3 pipehandler setup. | Asahi `drivers/phy/apple/atc.c` (`atcphy_hw_t8103/_t8122`, `ATCPHY_GENERATION_*`) | PHY executor behind one `atcphy_ops` per generation (power on/off, USB2 power, configure(mode, flip), pipehandler USB3/dummy); tunables always from the ADT |
+| DWC3 integration | every SoC lists `apple,t8103-dwc3` as compatible (t8112, t8122, t6030, t600x, t602x) → one glue contract: Apple CIO registers at +0xcd38..0xcd40, reset through the pipehandler `AON_GEN`, full teardown per cable | Asahi DTs, `dwc3-apple.c` | xHCI window = ADT `usb-drdK reg[0]` up to the DWC3 globals page (`usb_contract.py guest_xhci_window`) |
+| DART | `dart,t8020` (M1), `dart,t6000` (M1 Pro/Max), `dart,t8110` (M2 and later: t8112, t602x, t8122, t603x) | ADT `compatible`; m1n1 `dart.c:295-302` already selects the type | `hv_usb_dma_policy` takes page size and DMA limit as parameters; DART input width and lock register per type belong in m1n1 `dart.c`'s type table |
+| AP GPIO | one register layout (`gpio,t8101` in the J313 ADT; Asahi has one `pinctrl-apple-gpio` driver for all); pin numbers differ per machine | ADT `#gpio-pins`, AppleInput `function-spi_en`, manager `interrupts` | `struct hv_apgpio_cfg` filled from the ADT; invalid description = everything refused |
+| Number of ports | 2 (Air/13"), 3 (14"/16" Pro), 4 (Studio M1 Max) | ADT `usb-drdK`, `hpmK` | ports discovered (up to 8); guest mask = every port m1n1 does not use; ACPI emits one `APPL0007` per guest port with `_UID = K` |
+| Firmware versions / quirks | none version-dependent in USB so far | — | if one appears: a versioned module keyed by the ADT/firmware version, as the DCP/AGX code does |
+
+Code status against the rule (2026-11-13):
+
+* Clean: `hv_usb_typec`, `hv_usb_dma_policy`, `hv_usb_pc`, `hv_usb_observe`, `hv_apgpio_filter`,
+  `tps6598x_cmd` (m1n1 `6fe5340e`), `tools/usb/usb_contract.py` (renamed from the
+  J313-specific name; the J313 data now lives only in the fixture and in tests).
+* Existing code with machine constants, to be replaced when touched (owner: this plan,
+  step P3): m1n1 `hv_vgic.c` `J313_XHCI1_BASE`, `J313_DART_USB1_*`, AIC 857 route; Mu
+  `DSDT.asl` static `XHC1` (replaced by generated `URS1` per port in P4); m1n1 `usb.c`
+  `usb_phy_bringup` magic ATC writes (replaced by the per-generation PHY backend).
+
+New-SoC checklist: capture its ADT → `usb_contract.py extract` → add
+`tests/fixtures/<machine>-usb-contract.json` and its expectations → add a port-controller
+backend only for a new transport, a PHY backend only for a new ATC generation, a DART
+type only for a new DART → no change in the policy or the Windows driver.
+
+UNKNOWN for M4/M5 (t8132 and later): port controller transport, ATC generation and DART
+type are not in the reference tree; they are read from the machine's ADT when one is
+available.
 
 ## 8. WHAT IS STILL UNKNOWN
 

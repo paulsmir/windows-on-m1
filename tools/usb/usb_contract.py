@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Extract and check the J313 USB/Type-C hardware contract from an Apple ADT.
+"""Extract and check the USB/Type-C hardware contract of an Apple Silicon machine from its ADT.
 
 The ADT is the primary source for addresses, interrupts and I2C addresses
 (AGENTS.md: do not guess register values).  This tool
 
   * parses a raw ADT blob (as captured by m1n1, e.g. ``adt.bin``),
   * translates every ``reg`` through ``/arm-io`` ``ranges``,
-  * emits a compact JSON contract for the two Type-C ports, and
+  * emits a compact JSON contract for every Type-C port (usb-drdK, K = 0..7), with
+    the port controller found on an I2C "usbc,manager" bus or under nub-spmi, and
   * checks a firmware xHCI description (base, length, interrupt) and the
     stage-2 ownership plan against that contract.
 
 Usage:
-  j313_usb_contract.py extract ADT.bin > contract.json
-  j313_usb_contract.py check contract.json --port 1 --xhci-base 0x502280000 \
+  usb_contract.py extract ADT.bin > contract.json
+  usb_contract.py check contract.json --port 1 --xhci-base 0x502280000 \
       --xhci-length 0x100000 --irq 857
 
 Register-layout facts that do not come from the ADT are cited where they are
@@ -127,10 +128,10 @@ def translated_regs(root: Node, node: Node):
     return regs
 
 
-USB_NODE_PREFIXES = ('usb-drd', 'dart-usb', 'atc-phy', 'i2c0')
+USB_NODE_PREFIXES = ('usb-drd', 'dart-usb', 'atc-phy')
 
 
-def foreign_regions(root: Node):
+def foreign_regions(root: Node, exclude_bus=None):
     """Translated regs of every /arm-io node that is not part of the USB
     complex (the I2C children are addressed on the bus, not in MMIO)."""
     out = []
@@ -138,8 +139,8 @@ def foreign_regions(root: Node):
     def walk(n, path):
         for k in n.children:
             p = path + '/' + k.name
-            if not k.name.startswith(USB_NODE_PREFIXES) and not path.startswith('/arm-io/i2c0') \
-                    and 'reg' in k.props:
+            if not k.name.startswith(USB_NODE_PREFIXES) and k.name != exclude_bus \
+                    and not path.startswith('/arm-io/' + str(exclude_bus)) and 'reg' in k.props:
                 try:
                     for b, s in translated_regs(root, k):
                         out.append((p, b, s))
@@ -161,36 +162,57 @@ def _annotate(regs, foreign):
     return out
 
 
+def find_port_controller_bus(root: Node):
+    """(bus node, manager node or None, transport): an /arm-io/i2cN whose first child
+    is "usbc,manager" (CD321x), else an /arm-io/nub-spmi* node with hpmK children
+    (SN201202x).  Mirrors m1n1 src/hv_usb_pc.c discovery."""
+    io = lookup(root, 'arm-io')
+    for n in io.children:
+        if n.name.startswith('i2c') and n.children and \
+                (n.children[0].string('compatible') or '').startswith('usbc,manager'):
+            return n, n.children[0], 'i2c'
+    for n in io.children:
+        if n.name.startswith('nub-spmi') and any(c.name.startswith('hpm') for c in n.children):
+            return n, None, 'spmi'
+    return None, None, None
+
+
 def extract(blob: bytes) -> dict:
     root = parse_adt(blob)
-    foreign = foreign_regions(root)
+    pc_bus, _, _ = find_port_controller_bus(root)
+    foreign = foreign_regions(root, pc_bus.name if pc_bus else None)
     contract = {
-        'format': 'j313-usb-contract/1',
+        'format': 'apple-usb-contract/2',
         'adt_sha256': hashlib.sha256(blob).hexdigest(),
-        'target': lookup(root, '').string('target-type') if lookup(root, '') else None,
+        'machine': root.string('compatible') or root.string('target-type'),
         'ports': {},
     }
-    i2c0 = lookup(root, 'arm-io/i2c0')
-    mgr = i2c0.child('hpmBusManager') if i2c0 else None
+    bus, mgr, transport = find_port_controller_bus(root)
+    contract['pc_transport'] = transport
     gpio = lookup(root, 'arm-io/gpio')
-    contract['i2c0'] = {
-        'regs': translated_regs(root, i2c0),
-        'aic_irq': i2c0.u32s('interrupts')[0],
-        'compatible': i2c0.string('compatible'),
+    contract['pc_bus'] = {
+        'path': bus.name if bus else None,
+        'regs': translated_regs(root, bus) if bus and 'reg' in bus.props else [],
+        'aic_irq': (bus.u32s('interrupts') or [None])[0] if bus else None,
+        'compatible': bus.string('compatible') if bus else None,
     }
-    contract['hpm_irq'] = {
-        # hpmBusManager "interrupts" = <gpio-pin flags>; both CD3217s share it.
-        'gpio_pin': mgr.u32s('interrupts')[0],
-        'gpio_flags': mgr.u32s('interrupts')[1],
-        'gpio_controller_regs': translated_regs(root, gpio),
+    irq = mgr.u32s('interrupts') if mgr is not None and 'interrupts' in mgr.props else None
+    contract['pc_irq'] = {
+        # usbc,manager "interrupts" = <gpio-pin flags>; all its port controllers share it.
+        'gpio_pin': irq[0] if irq else None,
+        'gpio_flags': irq[1] if irq and len(irq) > 1 else None,
+        'gpio_controller_regs': translated_regs(root, gpio) if gpio else [],
     }
-    for idx in (0, 1):
+    for idx in range(8):
         drd = lookup(root, 'arm-io/usb-drd%d' % idx)
         if drd is None:
             continue
         dart = lookup(root, 'arm-io/dart-usb%d' % idx)
         phy = lookup(root, 'arm-io/atc-phy%d' % idx)
-        hpm = mgr.child('hpm%d' % idx) if mgr else None
+        if mgr is not None:
+            hpm = mgr.child('hpm%d' % idx)
+        else:
+            hpm = bus.child('hpm%d' % idx) if bus else None
         mapper = dart.child('mapper-usb%d' % idx) if dart else None
         contract['ports'][str(idx)] = {
             'port_number': drd.u32s('port-number')[0],
@@ -215,7 +237,7 @@ def extract(blob: bytes) -> dict:
             },
             'hpm': {
                 'compatible': hpm.string('compatible') if hpm else None,
-                'i2c_addr': hpm.props['hpm-iic-addr'][0] if hpm else None,
+                'i2c_addr': hpm.props['hpm-iic-addr'][0] if hpm and 'hpm-iic-addr' in hpm.props else None,
             },
         }
     return contract
@@ -251,8 +273,8 @@ def owned_regions(contract: dict, guest_port: str):
                 out.append(('atc-phy%s' % idx, r[0], r[1]))
         for n, r in enumerate(p['drd']['regs']):
             out.append(('usb-drd%s.reg%d' % (idx, n), r[0], r[1]))
-    for r in contract['i2c0']['regs']:
-        out.append(('i2c0', r[0], r[1]))
+    for r in contract['pc_bus']['regs']:
+        out.append((contract['pc_bus']['path'] or 'pc-bus', r[0], r[1]))
     return out
 
 
