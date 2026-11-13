@@ -308,6 +308,75 @@ class Stage1aProbeTests(unittest.TestCase):
         self.assertEqual(out["0x2a"]["services"], ["dcpdptx-port-epic0", "dcpdptx-port-epic1"])
 
 
+class Stage0cS0Tests(unittest.TestCase):
+    class FakeHpm:
+        """A CD321x-like register file over SMBus framing."""
+
+        def __init__(self, power_state=7, answer=b"\0\0\0\0", busy_polls=1):
+            self.regs = {0x20: bytes([power_state]), 0x1a: (0x10000000).to_bytes(4, "little"),
+                         0x5f: bytes(4), 0x08: bytes(4)}
+            self.answer = answer
+            self.busy_polls = busy_polls
+            self.polls = 0
+            self.raw_writes = []
+
+        def read_reg(self, addr, reg, nbytes):
+            if reg == 0x08 and self.regs[0x08] == b"SSPS":
+                self.polls += 1
+                if self.polls > self.busy_polls:
+                    self.regs[0x08] = self.answer
+                    if self.answer == bytes(4):
+                        self.regs[0x20] = b"\0"
+                        self.regs[0x1a] = (0x108282ff).to_bytes(4, "little")
+                        self.regs[0x5f] = (0x00008573).to_bytes(4, "little")
+                    return bytes([4]) + b"SSPS"
+            data = self.regs.get(reg, bytes(nbytes - 1))
+            return bytes([nbytes - 1]) + data.ljust(nbytes - 1, b"\0")[:nbytes - 1]
+
+        def write_reg(self, addr, reg, data):
+            self.raw_writes.append((reg, bytes(data)))
+            self.regs[reg] = bytes(data)[1:]
+
+    def _run(self, fake):
+        from tb_extdisplay import stage0c_hpm_s0 as s0c
+        bus = s0c.SspsOnlyBus(fake)
+        contract = json.loads(CONTRACT.read_text())
+        return s0c.run(bus, contract, 1, hpm_decode.load_map(), settle=0, sleep=lambda _s: None), bus
+
+    def test_ssps_brings_the_port_up(self):
+        fake = self.FakeHpm()
+        result, bus = self._run(fake)
+        self.assertEqual(result["command"], "done")
+        self.assertEqual((result["power_state_before"], result["power_state_after"]), (7, 0))
+        self.assertEqual(fake.raw_writes, [(0x09, bytes([1, 0])), (0x08, bytes([4]) + b"SSPS")])
+        values = {d["field"]: d["value"] for d in result["decoded_after"]}
+        self.assertEqual((values["dp_connection"], values["hpd_level"]), (1, 1))
+
+    def test_no_command_when_already_s0(self):
+        fake = self.FakeHpm(power_state=0)
+        result, _ = self._run(fake)
+        self.assertEqual(result["command"], "not sent: already S0")
+        self.assertEqual(fake.raw_writes, [])
+
+    def test_invalid_answer_and_bounded_poll(self):
+        result, _ = self._run(self.FakeHpm(answer=b"!CMD"))
+        self.assertEqual(result["command"], "invalid")
+        self.assertEqual(result["cmd1_last"], "0x444d4321")
+        result, _ = self._run(self.FakeHpm(busy_polls=10 ** 6))
+        self.assertEqual(result["command"], "timeout")
+
+    def test_bus_refuses_anything_but_one_ssps(self):
+        from tb_extdisplay import stage0c_hpm_s0 as s0c
+        bus = s0c.SspsOnlyBus(self.FakeHpm())
+        with self.assertRaises(PermissionError):
+            bus.write_reg(0x3f, 0x08, bytes([4]) + b"SWSr")
+        bus.write_reg(0x3f, 0x09, bytes([1, 0]))
+        with self.assertRaises(PermissionError):
+            bus.write_reg(0x3f, 0x09, bytes([1, 0]))
+        with self.assertRaises(PermissionError):
+            bus.clear_fifos()
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()

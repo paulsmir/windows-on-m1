@@ -103,7 +103,7 @@ Record the dock model, its USB-C label, and whether its HDMI side is HDMI
   2 DP lanes + USB 3**; DESIGN 2.7 (no 4K60 on pin D) applies. Kept as a
   regression case in `TestHpmObservedDock`.
 
-### TBX-S0c - bring port 1 up at the proxy (draft; owner: USB session)
+### TBX-S0c - bring port 1 up at the proxy (draft; run by TBX, agreed with the USB session 2026-11-13)
 
 Proxy-only display steps (TBX-S1, TBX-S1p) need port 1 attached and the
 dock powered, as the guest-era boot has it.
@@ -123,11 +123,13 @@ WHY THIS HYPOTHESIS:
    controllers and then `SWDF`/`SWSr` (swap to DFP / to source) - the same
    need at the proxy.
 
-* Single variable: one `SSPS 0` to the port-1 controller (I2C 0x3f), using
-  the bounded, "!CMD"-correct command path (USB session's fixed
-  `tps6598x_command`, or `axd_hpm` sequencer through the proxy).
-* Steps: TBX-S0 snapshot `before`; `SSPS 0`; wait 1 s; snapshot `after`
-  (the tool now also reads RX_IDENTITY_SOP 0x48: dock VID/PID).
+* Single variable: one `SSPS 0` to the port-1 controller (I2C 0x3f), sent
+  only if 0x20 reads non-zero, by `tools/tb_extdisplay/stage0c_hpm_s0.py`
+  (bounded CMD1 poll, "!CMD" = 0x444d4321; its bus wrapper refuses any other
+  write). Dock and monitor attached to port 1, proxy cable on port 0.
+* Launch: `PYTHONPATH=m1n1_windows/proxyclient python3 tools/tb_extdisplay/stage0c_hpm_s0.py --port 1 -o .local/tbx/TBX-S0c/port1.json`
+  (snapshot before, 0x20, SSPS 0 if needed, 1 s, 0x20, snapshot after with
+  RX_IDENTITY_SOP 0x48 = dock VID/PID; exit 2 if the command fails).
 * Expected: POWER_STATE 0; STATUS plug present, PP_5V0 OUT; DATA_STATUS as
   EXP2396 (DP, pin D, HPD); the dock's light on.
 * Failure criterion: no change -> next run (separate variable): `SWSr`
