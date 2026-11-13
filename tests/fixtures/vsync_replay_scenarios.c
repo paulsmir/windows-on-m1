@@ -30,4 +30,20 @@ period(&r);assert(notifications==n+2&&r.Timeline.LastPeriod==1&&last_address==0x
 /* A latch late by less than the margin re-anchors before the tick fires: one vsync. */
 {ULONGLONG d;assert(AppleAgxVsyncDeadline(&r.Timeline,&d));fakeNow=d+ADMISSION_SCANOUT_TICK_MARGIN_100NS/2;}n=notifications;pending(&r,4,0x1500310000LL);AdmissionScanoutInterrupt(&c);locked=fakeNow;assert(notifications==n+1&&r.Timeline.Phase100ns==locked&&r.Timeline.LastPeriod==0);fakeNow+=ADMISSION_SCANOUT_TICK_MARGIN_100NS/2;fakeIrql=2;AdmissionScanoutTimerDpc(&r.VsyncDpc,&r,0,0);fakeIrql=0;assert(notifications==n+1);
 puts("period grid phase-locks to every latch PASS");
+/* C1: a brightness-only swap holds the gate until its own latch; that latch
+ * frees the gate, reports no flip, keeps the active flip, hands a held MPO
+ * set to the commit path and queues the brightness DPC.  Teardown waits for
+ * it like a pending flip. */
+setup(&c,&r);assert(finish_start(&c,&r)==0);AdmissionScanoutControlInterrupt(&c,1);pending(&r,2,0x1500110000LL);AdmissionScanoutInterrupt(&c);assert(!r.PendingValid&&!r.PresentGate);
+{unsigned n0=notifications,d0=dpcs,c0=commit_latch_calls,s0=brightness_stops;ULONGLONG active=r.Timeline.ActiveSequence;LONG64 address=last_address;
+r.PresentGate=1;r.BrightnessSequence=3;r.BrightnessPending=1;r.Panel.Scanout.PresentPending=1;r.Panel.Scanout.PendingPresentSequence=3;
+irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=2;AdmissionScanoutInterrupt(&c);assert(r.BrightnessPending&&r.PresentGate&&!r.BrightnessLatchSeen&&!r.Faulted);
+assert(AdmissionScanoutStop(&c)==STATUS_DEVICE_BUSY&&!freed&&brightness_stops==s0+1);
+irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=3;AdmissionScanoutInterrupt(&c);
+assert(!r.BrightnessPending&&!r.BrightnessSequence&&!r.PresentGate&&r.BrightnessLatchSeen==1&&r.BrightnessLatches==1);
+assert(!r.Panel.Scanout.PresentPending&&!r.Faulted&&notifications==n0&&last_address==address&&r.Timeline.ActiveSequence==active);
+assert(commit_latch_calls==c0+1&&dpcs>d0);
+fakeIrql=2;AdmissionDdiDpcRoutine(&c);fakeIrql=0;assert(brightness_dpcs>0);
+r.Panel.Ownership=AppleAgxFixedPanelUnregistered;assert(AdmissionScanoutStop(&c)==0&&freed);}
+puts("C1 brightness latch frees the gate without a flip PASS");
 return 0;}

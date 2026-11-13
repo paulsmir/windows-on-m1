@@ -25,15 +25,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiNotifyAcpiEvent(
   return STATUS_NOT_SUPPORTED;
 }
 
-/* C1 step 1: every interface is still refused; each request (GUID, Size,
- * Version, DeviceUid) is recorded in Wom1QueryInterface so the order and
- * shape of dxgkrnl's queries (brightness v1/v2/v3 and others) are known
- * before an interface is exposed.  PASSIVE_LEVEL (dispmprt.h). */
+/* C1: DXGK_BRIGHTNESS_INTERFACE v1/v2 when the broker advertises
+ * CAP_BRIGHTNESS on a started device (brightness_windows.c); every other
+ * interface is refused.  Each request (GUID, Size, Version, DeviceUid) and
+ * its answer is recorded in Wom1QueryInterface.  PASSIVE_LEVEL
+ * (dispmprt.h). */
 _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryInterface(
     PVOID MiniportDeviceContext, PQUERY_INTERFACE QueryInterface) {
-  AdmissionRecordQueryInterface((ADMISSION_CONTEXT *)MiniportDeviceContext,
-                                QueryInterface, STATUS_NOT_SUPPORTED);
-  return STATUS_NOT_SUPPORTED;
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  NTSTATUS status = AdmissionBrightnessQueryInterface(context, QueryInterface);
+
+  AdmissionRecordQueryInterface(context, QueryInterface, status);
+  return status;
 }
 
 _Use_decl_annotations_ VOID AdmissionDdiControlEtwLogging(

@@ -221,6 +221,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlZeroMemory(context, sizeof(*context));
   AdmissionObjectsInitializeAdapter(&context->ObjectAdapter);
+  AdmissionBrightnessInitialize(context);
   context->Win32BootGeneration = (ULONG)KeQueryInterruptTime();
   if (context->Win32BootGeneration == 0u)
     context->Win32BootGeneration = 1u;

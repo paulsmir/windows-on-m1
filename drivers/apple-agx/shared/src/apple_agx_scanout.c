@@ -590,3 +590,121 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadActiveLayers(
              ? AppleAgxScanoutOk
              : AppleAgxScanoutTransportFailed;
 }
+
+/* ---- C1 panel brightness ---- */
+
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutBrightnessAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client) {
+  return Client != APPLE_AGX_SCANOUT_NULL && Client->Qualified &&
+                 Client->AbiVersion == APPLE_AGX_SCANOUT_ABI_VERSION_V2 &&
+                 (Client->Capabilities &
+                  APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES) ==
+                     APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES &&
+                 (Client->Capabilities & APPLE_AGX_SCANOUT_CAP_BRIGHTNESS) !=
+                     0u
+             ? APPLE_AGX_SCANOUT_TRUE
+             : APPLE_AGX_SCANOUT_FALSE;
+}
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadBrightness(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness) {
+  APPLE_AGX_SCANOUT_U32 range = 0u;
+  APPLE_AGX_SCANOUT_U32 min_nits;
+  APPLE_AGX_SCANOUT_U32 max_nits;
+
+  if (Client == APPLE_AGX_SCANOUT_NULL ||
+      Brightness == APPLE_AGX_SCANOUT_NULL)
+    return AppleAgxScanoutInvalidArgument;
+  Brightness->TargetMnits = 0u;
+  Brightness->AppliedMnits = 0u;
+  Brightness->MinMnits = 0u;
+  Brightness->MaxMnits = 0u;
+  Brightness->BootMnits = 0u;
+  if (!Client->Qualified)
+    return AppleAgxScanoutNotQualified;
+  /* Without the bit every offset from 0x140 up is refused: no access. */
+  if (!AppleAgxScanoutBrightnessAdvertised(Client))
+    return AppleAgxScanoutMissingCapabilities;
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_TARGET_MNITS,
+                             &Brightness->TargetMnits) ||
+      !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_APPLIED_MNITS,
+                             &Brightness->AppliedMnits) ||
+      !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_BRIGHTNESS_RANGE,
+                             &range) ||
+      !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_BOOT_MNITS,
+                             &Brightness->BootMnits))
+    return AppleAgxScanoutTransportFailed;
+  min_nits = APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MIN_NITS(range);
+  max_nits = APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MAX_NITS(range);
+  if (min_nits == 0u || max_nits < min_nits)
+    return AppleAgxScanoutInconsistentReceipt;
+  Brightness->MinMnits = min_nits * 1000u;
+  Brightness->MaxMnits = max_nits * 1000u;
+  return AppleAgxScanoutOk;
+}
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Mnits,
+    APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending) {
+  APPLE_AGX_SCANOUT_U64 sequence;
+  APPLE_AGX_SCANOUT_U64 receipt = 0ULL;
+  APPLE_AGX_SCANOUT_U32 broker_result = 0u;
+  APPLE_AGX_SCANOUT_U32 state = 0u;
+  APPLE_AGX_SCANOUT_RESULT result;
+
+  if (Client == APPLE_AGX_SCANOUT_NULL || Sequence == APPLE_AGX_SCANOUT_NULL ||
+      SwapPending == APPLE_AGX_SCANOUT_NULL)
+    return AppleAgxScanoutInvalidArgument;
+  *Sequence = 0ULL;
+  *SwapPending = APPLE_AGX_SCANOUT_FALSE;
+  if (!Client->Qualified)
+    return AppleAgxScanoutNotQualified;
+  if (!AppleAgxScanoutBrightnessAdvertised(Client))
+    return AppleAgxScanoutMissingCapabilities;
+  if (Client->PresentPending)
+    return AppleAgxScanoutBusy;
+  /* The caller owns every broker state change (its gate is held), so the
+   * state read here is the state the command meets. */
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_STATE, &state))
+    return AppleAgxScanoutTransportFailed;
+  if (state == APPLE_AGX_SCANOUT_STATE_PENDING ||
+      state == APPLE_AGX_SCANOUT_STATE_QUIESCING)
+    return AppleAgxScanoutBusy;
+  if (state != APPLE_AGX_SCANOUT_STATE_UNREGISTERED &&
+      state != APPLE_AGX_SCANOUT_STATE_READY &&
+      state != APPLE_AGX_SCANOUT_STATE_ACTIVE)
+    return AppleAgxScanoutNotQualified;
+  result = AppleAgxScanoutTakeSequence(Client, &sequence);
+  if (result != AppleAgxScanoutOk)
+    return result;
+  if (!AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_TARGET_MNITS,
+                              Mnits) ||
+      !AppleAgxScanoutWrite64(Client, APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE,
+                              sequence) ||
+      !AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_COMMAND,
+                              APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS))
+    return AppleAgxScanoutTransportFailed;
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_RESULT,
+                             &broker_result) ||
+      !AppleAgxScanoutRead64(Client, APPLE_AGX_SCANOUT_REG_RECEIPT_SEQUENCE,
+                             &receipt))
+    return AppleAgxScanoutTransportFailed;
+  Client->LastBrokerResult = broker_result;
+  if (broker_result != APPLE_AGX_SCANOUT_BROKER_OK) {
+    if (receipt == sequence)
+      return AppleAgxScanoutBrokerRejected;
+    if (broker_result == APPLE_AGX_SCANOUT_BROKER_BUSY)
+      return AppleAgxScanoutBusy;
+    return AppleAgxScanoutMapBrokerResult(broker_result);
+  }
+  *Sequence = sequence;
+  if (state != APPLE_AGX_SCANOUT_STATE_ACTIVE) {
+    /* Stored: the broker answers with the terminal receipt at once. */
+    return receipt == sequence ? AppleAgxScanoutOk
+                               : AppleAgxScanoutInconsistentReceipt;
+  }
+  Client->PendingPresentSequence = sequence;
+  Client->PresentPending = APPLE_AGX_SCANOUT_TRUE;
+  *SwapPending = APPLE_AGX_SCANOUT_TRUE;
+  return AppleAgxScanoutOk;
+}

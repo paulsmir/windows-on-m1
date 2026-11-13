@@ -93,6 +93,10 @@ static VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) { (void)Context; +
 static VOID AdmissionMpoNoteTick(ADMISSION_CONTEXT *Context) { (void)Context; ++vsync_notes; }
 static VOID AdmissionMpoHoldClear(void *Hold) { (void)Hold; } /* HOLD-1 (mpo_hold.c) */
 static void AdmissionSchedulerDpc(ADMISSION_CONTEXT*c){(void)c;}
+/* C1: brightness interface (brightness_windows.c); counted for the replay. */
+static unsigned brightness_stops,brightness_dpcs;
+static void AdmissionBrightnessStop(ADMISSION_CONTEXT*c){(void)c;++brightness_stops;}
+static void AdmissionBrightnessDpc(ADMISSION_CONTEXT*c){(void)c;++brightness_dpcs;}
 static void AdmissionRenderCorrelationDpcWindows(ADMISSION_CONTEXT*c,ULONG f,ULONGLONG t){(void)c;(void)f;(void)t;}
 static ULONGLONG KeQueryInterruptTime(void){return fakeNow;}
 
