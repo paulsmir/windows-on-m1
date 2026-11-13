@@ -34,7 +34,7 @@ WHY THIS HYPOTHESIS:
   data role DFP, with the shadow policy reaching `host-up`; hpm0 (proxy) reports the
   host Mac connection.
 - Single variable: m1n1 = bench m1n1 + m1n1 branch `usb/typec-dma-policy` commits up to
-  `8b79a40e`, built with `USB_TYPEC_OBSERVE=1`.  No other flag, FD, package or
+  `6fe5340e`, built with `USB_TYPEC_OBSERVE=1`.  No other flag, FD, package or
   guest change.  The default build (flag off) of the same tree must be byte-identical in
   behaviour to the bench m1n1 except for the added helper functions.
 - Artefact: `.local/experiments/<ID>/m1n1.macho` SHA-256 `<fill>`; manifest = bench
@@ -44,7 +44,7 @@ WHY THIS HYPOTHESIS:
   only if the architect schedules it): replace the hub on "left-front" with the USB-C
   dock carrying the same keyboard/mouse and Ethernet; DP monitor attached to the dock.
 - Expected checkpoint: boot, desktop, hub input and SSH identical to the previous bench
-  run; log lines `usb-observe: hpm1 status=… data=… power=… int=… shadow=…` at start,
+  run; log lines `usb-observe: port 0 via i2c`, `port 1 via i2c`, `guest mask 0x2`, then `usb-observe: port1 status=… data=… power=… int=… shadow=…` at start,
   `would: phy-on,…` once, then only on change; heartbeat every 60 s with
   `poll_us max` (expected well below 5 ms; recorded, not assumed); zero read errors.
   Run B additionally: DATA_STATUS DP bit 8, pin-assignment bits 11:10 and HPD bits
