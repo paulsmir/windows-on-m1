@@ -618,112 +618,146 @@ static void Wr(AXD_EXTCONN *c, uint32_t off, uint32_t v,
 }
 
 static void TestExtConn(void) {
-  static AXD_EXTCONN c;
+  /* Three instances on a synthetic machine: 0 = panel (fixed), 1 and 2 =
+   * external pipes.  Nothing in the model knows which is which except the
+   * data it was initialised with. */
+  static AXD_EXTCONN inst[3];
+  AXD_EXTCONN *c = &inst[1];
+  AXD_EXTCONN_MODE panel = {2560, 1600, 60000, 268500, AXD_EXTCONN_MODE_FLAG_PREFERRED, 1,
+                            2720, 1646, 1, 10};
   AXD_EXTCONN_MODE modes[2] = {
-      {3840, 2160, 60000, 533250, AXD_EXTCONN_MODE_FLAG_PREFERRED, 7},
-      {1920, 1080, 60000, 148500, 0, 3},
+      {3840, 2160, 60000, 594000, AXD_EXTCONN_MODE_FLAG_PREFERRED, 7, 4400, 2250, 1, 8},
+      {1920, 1080, 60000, 148500, 0, 3, 2200, 1125, 1, 8},
   };
+  AXD_EXTCONN_MODE bad = modes[1];
   uint8_t edid[256];
-  uint32_t i, v, mode, seq;
+  uint32_t i, v, mode, seq, settle;
   AXD_EXTCONN_ACTION act;
 
   for (i = 0; i < sizeof(edid); i++)
     edid[i] = (uint8_t)i;
-  AxdExtConnInit(&c);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MAGIC) == AXD_EXTCONN_MAGIC);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_VERSION) == 1);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == AXD_EXTCONN_NO_MODE);
+  CHECK(!AxdExtConnInit(c, 3, 3, AXD_EXTCONN_CONNECTOR_DISPLAYPORT)); /* index >= count */
+  CHECK(!AxdExtConnInit(c, 0, 0, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+  CHECK(!AxdExtConnInit(c, 0, 17, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+  CHECK(AxdExtConnInitFixed(&inst[0], 0, 3, &panel, NULL, 0));
+  CHECK(AxdExtConnInit(&inst[1], 1, 3, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+  CHECK(AxdExtConnInit(&inst[2], 2, 3, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+
+  /* The panel instance: same layout, always connected, one mode. */
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_INSTANCE) == (0u | (3u << 8)));
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_CONNECTOR) == AXD_EXTCONN_CONNECTOR_INTERNAL);
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_FLAGS) == 0);
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_STATE) == AxdConnConnected);
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_MODE_COUNT) == 1 &&
+        Rd(&inst[0], AXD_EXTCONN_REG_ACTIVE_MODE) == 0);
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_TOTALS) ==
+        (2720u | (1646u << 16)));
+  CHECK(Rd(&inst[0], AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_COLOR) ==
+        (1u | (10u << 16)));
+  CHECK(!AxdExtConnLinkPending(&inst[0], 0, 'C', 4, 0x14));
+  CHECK(!AxdExtConnDisconnected(&inst[0]));
+  Wr(&inst[0], AXD_EXTCONN_REG_EXPECT_SEQ, 1, &act, &mode);
+  Wr(&inst[0], AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(act == AxdConnActNone && Rd(&inst[0], AXD_EXTCONN_REG_RESULT) == AxdConnFixed);
+
+  CHECK(Rd(c, AXD_EXTCONN_REG_MAGIC) == AXD_EXTCONN_MAGIC);
+  CHECK(Rd(c, AXD_EXTCONN_REG_VERSION) == 2);
+  CHECK(Rd(c, AXD_EXTCONN_REG_INSTANCE) == (1u | (3u << 8)));
+  CHECK(Rd(c, AXD_EXTCONN_REG_FLAGS) == AXD_EXTCONN_FLAG_HOTPLUG);
+  CHECK(Rd(c, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected);
+  CHECK(Rd(c, AXD_EXTCONN_REG_ACTIVE_MODE) == AXD_EXTCONN_NO_MODE);
   /* Window rules: alignment, range, write-only command, read-only regs. */
-  CHECK(!AxdExtConnRead(&c, 0x202, &v));
-  CHECK(!AxdExtConnRead(&c, 0x1fc, &v));
-  CHECK(!AxdExtConnRead(&c, 0x800, &v));
-  CHECK(!AxdExtConnRead(&c, AXD_EXTCONN_REG_COMMAND, &v));
-  CHECK(!AxdExtConnWrite(&c, AXD_EXTCONN_REG_STATE, 1, &act, &mode));
-  CHECK(Rd(&c, 0x300) == 0); /* reserved reads zero */
+  CHECK(!AxdExtConnRead(c, 0x202, &v));
+  CHECK(!AxdExtConnRead(c, 0x1fc, &v));
+  CHECK(!AxdExtConnRead(c, 0x800, &v));
+  CHECK(!AxdExtConnRead(c, AXD_EXTCONN_REG_COMMAND, &v));
+  CHECK(!AxdExtConnWrite(c, AXD_EXTCONN_REG_STATE, 1, &act, &mode));
+  CHECK(Rd(c, 0x300) == 0);
 
-  /* No sink: commands refused. */
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
-  CHECK(act == AxdConnActNone && Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnNoSink);
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(act == AxdConnActNone && Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnNoSink);
 
-  /* Link pending (port 1, pin C, 4 lanes, HBR2) then up with EDID + modes. */
-  AxdExtConnLinkPending(&c, 1, 'C', 4, 0x14);
-  CHECK(AxdExtConnTakeHotplugIrq(&c) && !AxdExtConnTakeHotplugIrq(&c));
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnLinkPending);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_LINK) == (1u | ('C' << 8) | (4u << 16) | (0x14u << 24)));
-  CHECK(!AxdExtConnLinkUp(&c, edid, 100, modes, 2)); /* not whole blocks */
-  CHECK(!AxdExtConnLinkUp(&c, edid, 256, modes, 0)); /* no modes */
-  CHECK(AxdExtConnLinkUp(&c, edid, 256, modes, 2));
-  CHECK(AxdExtConnTakeHotplugIrq(&c));
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnConnected);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_EDID_LENGTH) == 256);
-  CHECK(Rd(&c, AXD_EXTCONN_EDID_WINDOW) == 0x03020100u);
-  CHECK(Rd(&c, AXD_EXTCONN_EDID_WINDOW + 252) == 0xfffefdfcu);
-  CHECK(Rd(&c, AXD_EXTCONN_EDID_WINDOW + 256) == 0);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MODE_COUNT) == 2);
-  seq = Rd(&c, AXD_EXTCONN_REG_MODE_LIST_SEQ);
-  CHECK(seq == Rd(&c, AXD_EXTCONN_REG_EVENT_SEQ));
-  Wr(&c, AXD_EXTCONN_REG_MODE_SELECT, 1, &act, &mode);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_WIDTH) == 1920);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_DCP_ID) == 3);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MODE_RECORD + 0x18) == 0);
-  Wr(&c, AXD_EXTCONN_REG_MODE_SELECT, 0, &act, &mode);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_FLAGS) ==
-        AXD_EXTCONN_MODE_FLAG_PREFERRED);
+  /* Link pending, then up; a mode with totals below the active size is
+   * refused (it could not be described to Windows). */
+  CHECK(AxdExtConnLinkPending(c, 1, 'C', 4, 0x14));
+  CHECK(AxdExtConnTakeIrq(c) == AXD_IRQ_HOTPLUG && AxdExtConnTakeIrq(c) == 0);
+  CHECK(AxdExtConnTakeIrq(&inst[2]) == 0); /* instances are independent */
+  CHECK(Rd(c, AXD_EXTCONN_REG_LINK) == (1u | ('C' << 8) | (4u << 16) | (0x14u << 24)));
+  bad.HTotal = 100;
+  CHECK(!AxdExtConnLinkUp(c, edid, 256, &bad, 1));
+  CHECK(!AxdExtConnLinkUp(c, edid, 100, modes, 2));
+  CHECK(!AxdExtConnLinkUp(c, edid, 256, modes, 0));
+  CHECK(AxdExtConnLinkUp(c, edid, 256, modes, 2));
+  CHECK(AxdExtConnTakeIrq(c) == AXD_IRQ_HOTPLUG);
+  CHECK(Rd(c, AXD_EXTCONN_REG_STATE) == AxdConnConnected);
+  CHECK(Rd(c, AXD_EXTCONN_REG_EDID_LENGTH) == 256);
+  CHECK(Rd(c, AXD_EXTCONN_EDID_WINDOW) == 0x03020100u);
+  CHECK(Rd(c, AXD_EXTCONN_EDID_WINDOW + 252) == 0xfffefdfcu);
+  CHECK(Rd(c, AXD_EXTCONN_EDID_WINDOW + 256) == 0);
+  seq = Rd(c, AXD_EXTCONN_REG_MODE_LIST_SEQ);
+  CHECK(seq == Rd(c, AXD_EXTCONN_REG_EVENT_SEQ));
+  Wr(c, AXD_EXTCONN_REG_MODE_SELECT, 1, &act, &mode);
+  CHECK(Rd(c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_WIDTH) == 1920);
+  CHECK(Rd(c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_TOTALS) ==
+        (2200u | (1125u << 16)));
+  CHECK(Rd(c, AXD_EXTCONN_REG_MODE_RECORD + AXD_EXTCONN_MODE_COLOR) == (1u | (8u << 16)));
+  Wr(c, AXD_EXTCONN_REG_MODE_SELECT, 0, &act, &mode);
 
-  /* SET_MODE: stale list sequence, bad index, then success. */
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
-  CHECK(act == AxdConnActNone && Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnModeStale);
-  Wr(&c, AXD_EXTCONN_REG_EXPECT_SEQ, seq, &act, &mode);
-  Wr(&c, AXD_EXTCONN_REG_MODE_SELECT, 2, &act, &mode);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
-  CHECK(act == AxdConnActNone && Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnModeIndex);
-  Wr(&c, AXD_EXTCONN_REG_MODE_SELECT, 0, &act, &mode);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  /* SET_MODE: stale list sequence, bad index, then success + settle event. */
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(act == AxdConnActNone && Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnModeStale);
+  Wr(c, AXD_EXTCONN_REG_EXPECT_SEQ, seq, &act, &mode);
+  Wr(c, AXD_EXTCONN_REG_MODE_SELECT, 2, &act, &mode);
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(act == AxdConnActNone && Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnModeIndex);
+  Wr(c, AXD_EXTCONN_REG_MODE_SELECT, 0, &act, &mode);
+  settle = Rd(c, AXD_EXTCONN_REG_SETTLE_SEQ);
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
   CHECK(act == AxdConnActSetMode && mode == 0);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_BLANK, &act, &mode);
-  CHECK(act == AxdConnActNone && Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnBusy);
-  AxdExtConnActionDone(&c, AxdConnActSetMode, true, 0);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0 &&
-        Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnOk);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, 0x5, &act, &mode); /* panel command number */
-  CHECK(Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnInvalidCommand);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_BLANK, &act, &mode);
-  CHECK(act == AxdConnActBlank);
-  AxdExtConnActionDone(&c, AxdConnActBlank, true, 0);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0); /* blank keeps the mode */
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(act == AxdConnActNone && Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnBusy);
+  AxdExtConnActionDone(c, AxdConnActSetMode, true, 0);
+  CHECK(Rd(c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0 && Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnOk);
+  CHECK(Rd(c, AXD_EXTCONN_REG_SETTLE_SEQ) == settle + 1);
+  CHECK(AxdExtConnTakeIrq(c) == AXD_IRQ_MODE_SETTLED);
+  Wr(c, AXD_EXTCONN_REG_COMMAND, 0x11, &act, &mode); /* v1 BLANK is gone */
+  CHECK(Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnInvalidCommand);
 
-  /* Guest reset (TDR / VM restart): link and mode stay, a fresh event. */
-  v = Rd(&c, AXD_EXTCONN_REG_EVENT_SEQ);
-  AxdExtConnGuestReset(&c);
-  CHECK(AxdExtConnTakeHotplugIrq(&c));
-  CHECK(Rd(&c, AXD_EXTCONN_REG_EVENT_SEQ) == v + 1);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnConnected &&
-        Rd(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0 &&
-        Rd(&c, AXD_EXTCONN_REG_EXPECT_SEQ) == 0);
+  /* Guest reset: link and mode stay, a fresh hot-plug event. */
+  v = Rd(c, AXD_EXTCONN_REG_EVENT_SEQ);
+  AxdExtConnGuestReset(c);
+  CHECK(AxdExtConnTakeIrq(c) == AXD_IRQ_HOTPLUG);
+  CHECK(Rd(c, AXD_EXTCONN_REG_EVENT_SEQ) == v + 1);
+  CHECK(Rd(c, AXD_EXTCONN_REG_STATE) == AxdConnConnected &&
+        Rd(c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0 && Rd(c, AXD_EXTCONN_REG_EXPECT_SEQ) == 0);
 
-  /* Unplug during a pending SET_MODE: sink cleared, action fails. */
-  Wr(&c, AXD_EXTCONN_REG_EXPECT_SEQ, seq, &act, &mode);
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  /* Unplug during a pending SET_MODE: sink cleared, the mode settles as a
+   * failure so a bounded wait in the KMD ends. */
+  Wr(c, AXD_EXTCONN_REG_EXPECT_SEQ, seq, &act, &mode);
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
   CHECK(act == AxdConnActSetMode);
-  AxdExtConnDisconnected(&c);
-  CHECK(AxdExtConnTakeHotplugIrq(&c));
-  AxdExtConnActionDone(&c, AxdConnActSetMode, false, 0);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected &&
-        Rd(&c, AXD_EXTCONN_REG_EDID_LENGTH) == 0 &&
-        Rd(&c, AXD_EXTCONN_REG_MODE_COUNT) == 0 &&
-        Rd(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == AXD_EXTCONN_NO_MODE &&
-        Rd(&c, AXD_EXTCONN_REG_LINK) == 0 &&
-        Rd(&c, AXD_EXTCONN_EDID_WINDOW) == 0 &&
-        Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnLinkDown);
+  CHECK(AxdExtConnDisconnected(c));
+  AxdExtConnActionDone(c, AxdConnActSetMode, false, 0);
+  CHECK(AxdExtConnTakeIrq(c) == (AXD_IRQ_HOTPLUG | AXD_IRQ_MODE_SETTLED));
+  CHECK(Rd(c, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected &&
+        Rd(c, AXD_EXTCONN_REG_EDID_LENGTH) == 0 && Rd(c, AXD_EXTCONN_REG_MODE_COUNT) == 0 &&
+        Rd(c, AXD_EXTCONN_REG_ACTIVE_MODE) == AXD_EXTCONN_NO_MODE &&
+        Rd(c, AXD_EXTCONN_REG_LINK) == 0 && Rd(c, AXD_EXTCONN_EDID_WINDOW) == 0 &&
+        Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnLinkDown);
 
-  /* Training failure: state LINK_FAILED, SET_MODE says link down. */
-  AxdExtConnLinkPending(&c, 1, 'D', 2, 0x14);
-  AxdExtConnLinkFailed(&c);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_STATE) == AxdConnLinkFailed);
-  CHECK(!AxdExtConnLinkUp(&c, edid, 128, modes, 1)); /* only from pending */
-  Wr(&c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
-  CHECK(Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnLinkDown);
+  /* Training failure. */
+  CHECK(AxdExtConnLinkPending(c, 1, 'D', 2, 0x14));
+  CHECK(AxdExtConnLinkFailed(c));
+  CHECK(Rd(c, AXD_EXTCONN_REG_STATE) == AxdConnLinkFailed);
+  CHECK(!AxdExtConnLinkUp(c, edid, 128, modes, 1));
+  Wr(c, AXD_EXTCONN_REG_COMMAND, AXD_EXTCONN_CMD_SET_MODE, &act, &mode);
+  CHECK(Rd(c, AXD_EXTCONN_REG_RESULT) == AxdConnLinkDown);
+
+  /* The second external instance works on its own. */
+  CHECK(AxdExtConnLinkPending(&inst[2], 0, 'C', 4, 0x1e));
+  CHECK(AxdExtConnLinkUp(&inst[2], NULL, 0, modes, 1));
+  CHECK(Rd(&inst[2], AXD_EXTCONN_REG_STATE) == AxdConnConnected &&
+        Rd(&inst[2], AXD_EXTCONN_REG_EDID_LENGTH) == 0);
 }
 
 static void TestPlatformTables(void) {

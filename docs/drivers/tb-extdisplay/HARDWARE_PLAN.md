@@ -187,6 +187,39 @@ WHY THIS HYPOTHESIS:
 
 ---
 
+## TBX-S1p - broker display instance driven by a Python stand-in for the KMD (proxy, no Windows)
+
+Fourth proxy-only step (C6 note section 7), after TBX-S0, TBX-S1a and TBX-S1.
+Prerequisites: an m1n1 build with the v2 display-instance pages (BROKER_EXT_ABI.md
+section 6) and the atcphy backend; the stand-in script reviewed offline
+against `axd_extconn` (same register offsets).
+
+* Hypothesis: the external display instance behaves as BROKER_EXT_ABI v2
+  says, driven only through its page, with the same results a KMD will see.
+
+WHY THIS HYPOTHESIS:
+1. The connector block is the tested `axd_extconn` model; the present block
+   is the panel broker that already drives the panel.
+2. TBX-S1 will have shown the pipe, crossbar and PHY produce a picture.
+
+* Single variable: the m1n1 image with the instance pages (`<sha256>`); the
+  stand-in only reads/writes the instance page through the proxy.
+* Steps logged in order: read CAP_DISPLAY_INSTANCES and every page's
+  INSTANCE; register one pool in instance 1; plug the dock -> EVENT_SEQ +
+  HOTPLUG, STATE CONNECTED, EDID dump, mode records dump (with totals);
+  SET_MODE (EXPECT_SEQ) -> SETTLE_SEQ + MODE_SETTLED, ACTIVE_MODE; present a
+  test pattern -> LATCHED per frame on instance 1 only; unplug during a
+  present loop -> LATCHED | NO_SWAP receipts, STATE DISCONNECTED; replug.
+* Expected checkpoint: every step matches the model; the panel instance is
+  unaffected (its LATCHED cadence unchanged).
+* Failure criterion: any mismatch with the model, a present that never
+  completes after unplug, or panel latch disturbance.
+* Evidence: `.local/tbx/TBX-S1p/` stand-in log, EDID and mode dumps, photo.
+* Recovery: RELEASE on the instance, PHY back to USB through the port
+  policy, power-cycle to `Running proxy` if needed; no guest involved.
+
+---
+
 ## TBX-S2 - Windows cold plug, fixed mode, second target
 
 Prerequisites: TBX-S1 confirmed; architect-approved KMD changes 3.4 (1)-(4)

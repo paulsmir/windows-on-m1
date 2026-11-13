@@ -454,11 +454,13 @@ None of these is implemented here; `drivers/apple-agx` is not modified.
 
 ### 3.5 Proposed changes to the m1n1 broker (for the architect)
 
-The concrete ABI proposal (2026-11-13) is [BROKER_EXT_ABI.md](BROKER_EXT_ABI.md):
-`CAP_EXTERNAL_PIPE` (bit 16) in the panel broker, a second instance whose
-present block reuses the panel layout and whose connector block (link state,
-hot-plug event, EDID window, mode records, `SET_MODE`/`BLANK`) is modelled
-and tested in `axd_extconn`. The list below is the earlier outline.
+The ABI is [BROKER_EXT_ABI.md](BROKER_EXT_ABI.md) **v2** (2026-11-13,
+architect review accepted): N display instances (panel included), one 4 KiB
+page each as its own ACPI memory resource, `CAP_DISPLAY_INSTANCES` count
+field, present block with the panel layout, connector block (state, events,
+EDID window, mode records with totals and colour, SET_MODE with settle
+event) modelled and tested in `axd_extconn`, shared interrupt with
+per-instance status. The list below is the earlier outline.
 
 1. A versioned external-display extension of the scan-out broker (new
    capability bit, separate request slot) with requests `EXT_PHY_MODE(port,
@@ -600,6 +602,9 @@ behind one backend per hardware generation. Enforced by
 | Per-ATC DP crossbar (`atcN-dpxbar`) and display crossbar registers | m1n1 crossbar backend per SoC family (macOS has `AppleT8103/T8112/T600X/T602XATCDPXBAR` and `AppleT8112/T600x/T603x/T8132DisplayCrossbar` classes); topology and options from ADT (`ufp/dfp-endpoints`, `allows-dual-pipe`, `dpxbar-*`) | one backend per crossbar family |
 | DCP firmware ABI | m1n1 owns DCP; IOMFB layouts are versioned there (m1n1 `dcp_iomfb_v13_5_abi`; Asahi `iomfb_v12_3/13_3/14_7`). DPTX remote-port encoding and AP calls are in `axd_dptx` (standalone `lpdptx` PHYs of M2 Pro/Max HDMI = atc values 4/5, `StandalonePhy`) | a new firmware = one versioned module in m1n1; the guest-visible broker ABI does not change (mode records carry an opaque DCP id) |
 | Newer display pipeline (M4/M5) | not described by any local source (unknown) | a new m1n1 backend behind the same broker present/connector blocks; the KMD and the policy stay |
+| Number of displays (panel + external pipes) | broker `CAP_DISPLAY_INSTANCES` and the generated ACPI page list; m1n1 builds one instance per pipe from the ADT crossbars (`AXD_PLATFORM.PipeCount`) plus the panel | more pipes (M1/M2 Pro/Max/Ultra, later SoCs) = more instance pages; no layout or KMD change |
+| Crossbar presence and routing | `AXD_PLATFORM` route masks from the ADT `display-crossbar*` nodes; a SoC without a crossbar is a table where each pipe reaches exactly one port | table only |
+| External-display coprocessor vs a newer display stack | m1n1 backend behind the instance page (present + connector blocks); the guest sees only the broker | one m1n1 backend per display-stack family |
 | Mailbox / broker register layouts | versioned ABIs with capability bits (`BROKER_EXT_ABI.md`, USB session DESIGN 5.4) | none, unless a capability is added |
 | Thunderbolt (if ever) | ACIO/`apciec` per port, discovered by the same extractor | out of scope (3.7) |
 

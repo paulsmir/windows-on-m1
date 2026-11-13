@@ -13,46 +13,52 @@ static void ClearSink(AXD_EXTCONN *c) {
 static void Event(AXD_EXTCONN *c, AXD_EXTCONN_STATE state) {
   c->State = state;
   c->EventSeq++;
-  c->HotplugIrq = true;
+  c->PendingIrq |= AXD_IRQ_HOTPLUG;
 }
 
-void AxdExtConnInit(AXD_EXTCONN *c) {
-  if (c == NULL)
-    return;
+static bool ModeValid(const AXD_EXTCONN_MODE *m) {
+  return m->Width != 0 && m->Height != 0 && m->RefreshMilliHz != 0 &&
+         m->HTotal >= m->Width && m->VTotal >= m->Height;
+}
+
+static bool InitCommon(AXD_EXTCONN *c, uint32_t index, uint32_t count,
+                       uint32_t connector) {
+  if (c == NULL || count == 0 || count > AXD_EXTCONN_MAX_INSTANCES ||
+      index >= count || connector == 0)
+    return false;
+  c->Index = index;
+  c->Count = count;
+  c->Connector = connector;
+  c->Fixed = false;
   c->State = AxdConnDisconnected;
   c->Link = 0;
   c->EventSeq = 0;
+  c->SettleSeq = 0;
   c->ModeListSeq = 0;
   c->ModeSelect = 0;
   c->ExpectSeq = 0;
   c->Result = AxdConnOk;
   c->OperationPending = false;
-  c->HotplugIrq = false;
+  c->PendingIrq = 0;
   ClearSink(c);
+  return true;
 }
 
-void AxdExtConnLinkPending(AXD_EXTCONN *c, uint32_t port, uint32_t pin,
-                           uint32_t lanes, uint32_t rateCode) {
-  if (c == NULL)
-    return;
-  ClearSink(c);
-  c->Link = (port & 0xffu) | ((pin & 0xffu) << 8) | ((lanes & 0xffu) << 16) |
-            ((rateCode & 0xffu) << 24);
-  Event(c, AxdConnLinkPending);
+bool AxdExtConnInit(AXD_EXTCONN *c, uint32_t index, uint32_t count,
+                    uint32_t connector) {
+  return InitCommon(c, index, count, connector);
 }
 
-bool AxdExtConnLinkUp(AXD_EXTCONN *c, const uint8_t *edid, size_t edidLength,
-                      const AXD_EXTCONN_MODE *modes, uint32_t modeCount) {
+static bool Publish(AXD_EXTCONN *c, const uint8_t *edid, size_t edidLength,
+                    const AXD_EXTCONN_MODE *modes, uint32_t modeCount) {
   uint32_t i;
 
-  if (c == NULL || c->State != AxdConnLinkPending ||
-      edidLength > AXD_EXTCONN_EDID_MAX || edidLength % 128u != 0 ||
+  if (edidLength > AXD_EXTCONN_EDID_MAX || edidLength % 128u != 0 ||
       (edidLength != 0 && edid == NULL) || modeCount == 0 ||
       modeCount > AXD_EXTCONN_MAX_MODES || modes == NULL)
     return false;
   for (i = 0; i < modeCount; i++)
-    if (modes[i].Width == 0 || modes[i].Height == 0 ||
-        modes[i].RefreshMilliHz == 0)
+    if (!ModeValid(&modes[i]))
       return false;
   for (i = 0; i < edidLength; i++)
     c->Edid[i] = edid[i];
@@ -60,24 +66,61 @@ bool AxdExtConnLinkUp(AXD_EXTCONN *c, const uint8_t *edid, size_t edidLength,
   for (i = 0; i < modeCount; i++)
     c->Modes[i] = modes[i];
   c->ModeCount = modeCount;
+  return true;
+}
+
+bool AxdExtConnInitFixed(AXD_EXTCONN *c, uint32_t index, uint32_t count,
+                         const AXD_EXTCONN_MODE *mode, const uint8_t *edid,
+                         size_t edidLength) {
+  if (!InitCommon(c, index, count, AXD_EXTCONN_CONNECTOR_INTERNAL) ||
+      !Publish(c, edid, edidLength, mode, 1))
+    return false;
+  c->Fixed = true;
+  c->State = AxdConnConnected;
+  c->EventSeq = 1;
+  c->ModeListSeq = 1;
+  c->ActiveMode = 0;
+  return true;
+}
+
+bool AxdExtConnLinkPending(AXD_EXTCONN *c, uint32_t port, uint32_t pin,
+                           uint32_t lanes, uint32_t rateCode) {
+  if (c == NULL || c->Fixed)
+    return false;
+  ClearSink(c);
+  c->Link = (port & 0xffu) | ((pin & 0xffu) << 8) | ((lanes & 0xffu) << 16) |
+            ((rateCode & 0xffu) << 24);
+  Event(c, AxdConnLinkPending);
+  return true;
+}
+
+bool AxdExtConnLinkUp(AXD_EXTCONN *c, const uint8_t *edid, size_t edidLength,
+                      const AXD_EXTCONN_MODE *modes, uint32_t modeCount) {
+  if (c == NULL || c->Fixed || c->State != AxdConnLinkPending ||
+      !Publish(c, edid, edidLength, modes, modeCount))
+    return false;
   Event(c, AxdConnConnected);
   c->ModeListSeq = c->EventSeq;
   return true;
 }
 
-void AxdExtConnLinkFailed(AXD_EXTCONN *c) {
-  if (c == NULL || c->State == AxdConnDisconnected)
-    return;
+bool AxdExtConnLinkFailed(AXD_EXTCONN *c) {
+  if (c == NULL || c->Fixed || c->State == AxdConnDisconnected)
+    return false;
   ClearSink(c);
   Event(c, AxdConnLinkFailed);
+  return true;
 }
 
-void AxdExtConnDisconnected(AXD_EXTCONN *c) {
-  if (c == NULL || c->State == AxdConnDisconnected)
-    return;
+bool AxdExtConnDisconnected(AXD_EXTCONN *c) {
+  if (c == NULL || c->Fixed)
+    return false;
+  if (c->State == AxdConnDisconnected)
+    return true;
   ClearSink(c);
   c->Link = 0;
   Event(c, AxdConnDisconnected);
+  return true;
 }
 
 void AxdExtConnActionDone(AXD_EXTCONN *c, AXD_EXTCONN_ACTION action, bool ok,
@@ -85,13 +128,15 @@ void AxdExtConnActionDone(AXD_EXTCONN *c, AXD_EXTCONN_ACTION action, bool ok,
   if (c == NULL || !c->OperationPending)
     return;
   c->OperationPending = false;
-  if (!ok) {
-    c->Result = AxdConnLinkDown;
-    return;
-  }
-  if (action == AxdConnActSetMode && mode < c->ModeCount)
+  if (ok && action == AxdConnActSetMode && mode < c->ModeCount) {
     c->ActiveMode = mode;
-  c->Result = AxdConnOk;
+    c->Result = AxdConnOk;
+  } else {
+    c->Result = AxdConnLinkDown;
+  }
+  /* Settled either way, so a bounded CommitVidPn wait always ends. */
+  c->SettleSeq++;
+  c->PendingIrq |= AXD_IRQ_MODE_SETTLED;
 }
 
 void AxdExtConnGuestReset(AXD_EXTCONN *c) {
@@ -100,18 +145,17 @@ void AxdExtConnGuestReset(AXD_EXTCONN *c) {
   c->ModeSelect = 0;
   c->ExpectSeq = 0;
   c->Result = AxdConnOk;
-  /* A new guest must see the current state as a fresh event. */
   c->EventSeq++;
-  c->HotplugIrq = true;
+  c->PendingIrq |= AXD_IRQ_HOTPLUG;
 }
 
-bool AxdExtConnTakeHotplugIrq(AXD_EXTCONN *c) {
-  bool edge;
+uint32_t AxdExtConnTakeIrq(AXD_EXTCONN *c) {
+  uint32_t pending;
   if (c == NULL)
-    return false;
-  edge = c->HotplugIrq;
-  c->HotplugIrq = false;
-  return edge;
+    return 0;
+  pending = c->PendingIrq;
+  c->PendingIrq = 0;
+  return pending;
 }
 
 static uint32_t ModeField(const AXD_EXTCONN_MODE *m, uint32_t field) {
@@ -128,8 +172,12 @@ static uint32_t ModeField(const AXD_EXTCONN_MODE *m, uint32_t field) {
     return m->Flags;
   case AXD_EXTCONN_MODE_DCP_ID:
     return m->DcpId;
+  case AXD_EXTCONN_MODE_TOTALS:
+    return (uint32_t)m->HTotal | ((uint32_t)m->VTotal << 16);
+  case AXD_EXTCONN_MODE_COLOR:
+    return (uint32_t)m->ColorId | ((uint32_t)m->Bpc << 16);
   default:
-    return 0; /* reserved */
+    return 0;
   }
 }
 
@@ -194,6 +242,18 @@ bool AxdExtConnRead(const AXD_EXTCONN *c, uint32_t offset, uint32_t *value) {
     break;
   case AXD_EXTCONN_REG_COMMAND:
     return false; /* write-only */
+  case AXD_EXTCONN_REG_INSTANCE:
+    v = (c->Index & 0xffu) | ((c->Count & 0xffu) << 8);
+    break;
+  case AXD_EXTCONN_REG_CONNECTOR:
+    v = c->Connector;
+    break;
+  case AXD_EXTCONN_REG_SETTLE_SEQ:
+    v = c->SettleSeq;
+    break;
+  case AXD_EXTCONN_REG_FLAGS:
+    v = c->Fixed ? 0u : AXD_EXTCONN_FLAG_HOTPLUG;
+    break;
   default:
     v = 0; /* reserved space reads as zero */
     break;
@@ -221,38 +281,27 @@ bool AxdExtConnWrite(AXD_EXTCONN *c, uint32_t offset, uint32_t value,
     return false; /* everything else is read-only */
   }
 
-  if (c->OperationPending) {
-    c->Result = AxdConnBusy;
-    return true;
-  }
-  switch (value) {
-  case AXD_EXTCONN_CMD_SET_MODE:
-    if (c->State == AxdConnLinkFailed) {
-      c->Result = AxdConnLinkDown;
-    } else if (c->State != AxdConnConnected) {
-      c->Result = AxdConnNoSink;
-    } else if (c->ExpectSeq != c->ModeListSeq) {
-      c->Result = AxdConnModeStale;
-    } else if (c->ModeSelect >= c->ModeCount) {
-      c->Result = AxdConnModeIndex;
-    } else {
-      c->OperationPending = true;
-      c->Result = AxdConnOk;
-      *action = AxdConnActSetMode;
-      *actionMode = c->ModeSelect;
-    }
-    return true;
-  case AXD_EXTCONN_CMD_BLANK:
-    if (c->State != AxdConnConnected) {
-      c->Result = AxdConnNoSink;
-    } else {
-      c->OperationPending = true;
-      c->Result = AxdConnOk;
-      *action = AxdConnActBlank;
-    }
-    return true;
-  default:
+  if (value != AXD_EXTCONN_CMD_SET_MODE) {
     c->Result = AxdConnInvalidCommand;
     return true;
   }
+  if (c->OperationPending) {
+    c->Result = AxdConnBusy;
+  } else if (c->Fixed) {
+    c->Result = AxdConnFixed;
+  } else if (c->State == AxdConnLinkFailed) {
+    c->Result = AxdConnLinkDown;
+  } else if (c->State != AxdConnConnected) {
+    c->Result = AxdConnNoSink;
+  } else if (c->ExpectSeq != c->ModeListSeq) {
+    c->Result = AxdConnModeStale;
+  } else if (c->ModeSelect >= c->ModeCount) {
+    c->Result = AxdConnModeIndex;
+  } else {
+    c->OperationPending = true;
+    c->Result = AxdConnOk;
+    *action = AxdConnActSetMode;
+    *actionMode = c->ModeSelect;
+  }
+  return true;
 }
