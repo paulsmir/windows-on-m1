@@ -43,8 +43,11 @@ _DEBUG_FLAGS = {
 # so Mu's _CRS falls back to BAS0 (the "safe" image).
 PLATFORM_PRODUCTION_FLAG = 0x20
 AGX_OFF_FLAG = 0x40
+# Bench host-wins (UART debug only): a configured USB host withholds the
+# automatic Windows entry until the proxy client opens the port.
+HOST_WINS_FLAG = 0x80
 _DEBUG_MASK = 0x1C
-_KNOWN_FLAGS = 0x7F
+_KNOWN_FLAGS = 0xFF
 
 
 class Platform(str, Enum):
@@ -64,6 +67,11 @@ class LaunchProfile:
     debug: Debug
     platform: Platform = Platform.LEGACY
     agx: Agx = Agx.ON
+    host_wins: bool = False
+
+    def __post_init__(self):
+        if self.host_wins and self.debug is not Debug.UART:
+            raise ValueError("host-wins requires the uart debug profile")
 
     @property
     def physical_display(self) -> bool:
@@ -92,7 +100,8 @@ class LaunchProfile:
     def manifest_flags(self) -> int:
         return (_DISPLAY_FLAGS[self.display] | _DEBUG_FLAGS[self.debug] |
                 (PLATFORM_PRODUCTION_FLAG if self.platform is Platform.PRODUCTION else 0) |
-                (AGX_OFF_FLAG if self.agx is Agx.OFF else 0))
+                (AGX_OFF_FLAG if self.agx is Agx.OFF else 0) |
+                (HOST_WINS_FLAG if self.host_wins else 0))
 
 
 def parse_profile(
@@ -101,10 +110,11 @@ def parse_profile(
     debug: str | Debug = Debug.OFF,
     platform: str | Platform = Platform.LEGACY,
     agx: str | Agx = Agx.ON,
+    host_wins: bool = False,
 ) -> LaunchProfile:
     """Validate strings at the CLI boundary and return a typed profile."""
     return LaunchProfile(Execution(execution), Display(display), Debug(debug),
-                         Platform(platform), Agx(agx))
+                         Platform(platform), Agx(agx), bool(host_wins))
 
 
 def profile_from_manifest_flags(flags: int) -> LaunchProfile:
@@ -121,4 +131,5 @@ def profile_from_manifest_flags(flags: int) -> LaunchProfile:
         raise ValueError(f"unsupported debug flags {debug_bits:#x}") from exc
     platform = Platform.PRODUCTION if flags & PLATFORM_PRODUCTION_FLAG else Platform.LEGACY
     agx = Agx.OFF if flags & AGX_OFF_FLAG else Agx.ON
-    return LaunchProfile(Execution.STANDALONE, display, debug, platform, agx)
+    return LaunchProfile(Execution.STANDALONE, display, debug, platform, agx,
+                         bool(flags & HOST_WINS_FLAG))

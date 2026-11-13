@@ -39,7 +39,13 @@ class LaunchProfileBitsTests(unittest.TestCase):
         decoded = launch_profile.profile_from_manifest_flags(0x25)
         self.assertEqual((decoded.debug.value, decoded.platform.value, decoded.agx.value),
                          ("uart", "production", "on"))
-        for flags in (0x80, 0x100, 0x3C):
+        # Host-wins is a UART-only variant.
+        self.assertTrue(launch_profile.profile_from_manifest_flags(0x85).host_wins)
+        self.assertEqual(launch_profile.parse_profile(debug="uart", host_wins=True).manifest_flags,
+                         0x85)
+        with self.assertRaises(ValueError):
+            launch_profile.parse_profile(debug="off", host_wins=True)
+        for flags in (0x80, 0x81, 0x89, 0x91, 0x100, 0x3C):
             with self.assertRaises(ValueError):
                 launch_profile.profile_from_manifest_flags(flags)
 

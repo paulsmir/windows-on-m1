@@ -49,14 +49,20 @@ def main() -> int:
                         default="legacy",
                         help="production: Stage 1 applies the m1n1 host-side platform profile "
                              "(P-state 12, DRAMCFG, ANS direct, CPPC); needs the ANS-direct Mu")
+    parser.add_argument("--host-wins", action="store_true",
+                        help="bench variant of --debug uart: a configured USB host holds the "
+                             "automatic Windows entry until the proxy client opens the port")
     parser.add_argument("--agx", choices=[value.value for value in Agx], default="on",
                         help="off: the safe image; m1n1 publishes LADM=0 and Mu's _CRS hides "
                              "the AGX local reserve (tools/boot_flags.py flips an existing image)")
     args = parser.parse_args()
 
     layout = load_layout(args.layout)
-    profile = parse_profile(display=args.display, debug=args.debug, platform=args.platform,
-                            agx=args.agx)
+    try:
+        profile = parse_profile(display=args.display, debug=args.debug, platform=args.platform,
+                                agx=args.agx, host_wins=args.host_wins)
+    except ValueError as error:
+        parser.error(str(error))
     if args.stage0_m1n1 is not None and args.stage1_m1n1 is None:
         parser.error("--stage0-m1n1 requires --stage1-m1n1")
     if args.stage1_m1n1 is not None and args.stage0_m1n1 is None:
