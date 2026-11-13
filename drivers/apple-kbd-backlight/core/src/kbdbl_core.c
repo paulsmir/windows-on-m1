@@ -1,8 +1,28 @@
 /*
- * J313 keyboard backlight portable core.  No OS or hardware access.
+ * Apple keyboard backlight portable core.  No OS, hardware or machine data.
  * Sources for every constant: docs/drivers/kbd-backlight/DESIGN.md.
  */
 #include "kbdbl_core.h"
+
+/* ---- PWM IP table ------------------------------------------------------- */
+
+static const struct kbdbl_pwm_ip kbdbl_pwm_ips[] = {
+    {
+        KBDBL_PWM_IP_S5L8920X_FPWM, KBDBL_FPWM_MMIO_SIZE, 1u,
+        KBDBL_FPWM_REG_CONTROL, KBDBL_FPWM_REG_ON_CYCLES, KBDBL_FPWM_REG_OFF_CYCLES,
+        KBDBL_FPWM_CTRL_RUN, KBDBL_FPWM_CTRL_STOP
+    },
+};
+
+const struct kbdbl_pwm_ip *kbdbl_pwm_ip_find(uint32_t kind)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(kbdbl_pwm_ips) / sizeof(kbdbl_pwm_ips[0]); i++)
+        if (kbdbl_pwm_ips[i].kind == kind)
+            return &kbdbl_pwm_ips[i];
+    return NULL;
+}
 
 /* ---- configuration and register values -------------------------------- */
 
@@ -12,7 +32,12 @@ int kbdbl_config_validate(const struct kbdbl_config *c)
 
     if (!c)
         return KBDBL_EINVAL;
+    const struct kbdbl_pwm_ip *ip;
+
     if (c->contract_version != KBDBL_CONTRACT_VERSION)
+        return KBDBL_EUNSUPPORTED;
+    ip = kbdbl_pwm_ip_find(c->pwm_ip);
+    if (!ip || c->channel >= ip->channels || c->mmio_size != ip->mmio_size)
         return KBDBL_EUNSUPPORTED;
     if (c->clock_hz < KBDBL_CLOCK_HZ_MIN || c->clock_hz > KBDBL_CLOCK_HZ_MAX)
         return KBDBL_ERANGE;
@@ -135,21 +160,31 @@ uint32_t kbdbl_step_level(uint32_t level, int direction)
     return level;
 }
 
+static void plan_add(struct kbdbl_program *p, uint32_t offset, uint32_t value)
+{
+    p->writes[p->count].offset = offset;
+    p->writes[p->count].value = value;
+    p->count++;
+}
+
 int kbdbl_plan_transition(const struct kbdbl_config *c, uint32_t from,
                           uint32_t to, struct kbdbl_program *out)
 {
+    const struct kbdbl_pwm_ip *ip;
     int status;
 
     if (!c || !out || from > KBDBL_LEVEL_MAX || to > KBDBL_LEVEL_MAX)
         return KBDBL_EINVAL;
-    out->write_cycles = 0;
     out->cycles.on = 0;
     out->cycles.off = 0;
-    out->write_control = 0;
-    out->control = KBDBL_FPWM_CTRL_STOP;
+    out->count = 0;
+    ip = kbdbl_pwm_ip_find(c->pwm_ip);
+    if (!ip)
+        return KBDBL_EUNSUPPORTED;
     if (to == 0) {
         /* AppleS5L8920XFPWM::stopPWM(false): CONTROL = 0. */
-        out->write_control = (from != 0);
+        if (from != 0)
+            plan_add(out, ip->reg_control, ip->ctrl_stop);
         return KBDBL_OK;
     }
     if (from == to)
@@ -157,12 +192,40 @@ int kbdbl_plan_transition(const struct kbdbl_config *c, uint32_t from,
     status = kbdbl_level_to_cycles(c, to, &out->cycles);
     if (status != KBDBL_OK)
         return status;
-    /* startPWM order: ON (0x1C), OFF (0x18), then CONTROL = 0x4021 which
-     * also latches the new cycle counts (UPDATE) while running. */
-    out->write_cycles = 1;
-    out->write_control = 1;
-    out->control = KBDBL_FPWM_CTRL_RUN;
+    /* startPWM order: ON, OFF, then CONTROL = run, which also latches the
+     * new cycle counts (UPDATE) while running. */
+    plan_add(out, ip->reg_on_cycles, out->cycles.on);
+    plan_add(out, ip->reg_off_cycles, out->cycles.off);
+    plan_add(out, ip->reg_control, ip->ctrl_run);
     return KBDBL_OK;
+}
+
+static int geometry_valid(const struct kbdbl_geometry *g);
+
+int kbdbl_config_from_words(const uint32_t *w, size_t count,
+                            struct kbdbl_config *c, struct kbdbl_geometry *g)
+{
+    if (!w || !c || !g)
+        return KBDBL_EINVAL;
+    if (count < KBDBL_KCFG_WORDS)
+        return KBDBL_ESHORT;
+    c->contract_version = w[KBDBL_KCFG_VERSION];
+    c->pwm_ip = w[KBDBL_KCFG_PWM_IP];
+    c->channel = w[KBDBL_KCFG_CHANNEL];
+    c->mmio_size = w[KBDBL_KCFG_MMIO_SIZE];
+    c->clock_hz = w[KBDBL_KCFG_CLOCK_HZ];
+    c->pwm_hz = w[KBDBL_KCFG_PWM_HZ];
+    c->max_duty_permille = w[KBDBL_KCFG_MAX_DUTY_PERMILLE];
+    c->default_level = w[KBDBL_KCFG_DEFAULT_LEVEL];
+    c->dim_percent = w[KBDBL_KCFG_DIM_PERCENT];
+    c->idle_timeout_s = w[KBDBL_KCFG_IDLE_TIMEOUT_S];
+    g->width_um = w[KBDBL_KCFG_WIDTH_UM];
+    g->height_um = w[KBDBL_KCFG_HEIGHT_UM];
+    g->depth_um = w[KBDBL_KCFG_DEPTH_UM];
+    g->update_interval_us = w[KBDBL_KCFG_UPDATE_INTERVAL_US];
+    if (kbdbl_config_validate(c) != KBDBL_OK)
+        return KBDBL_EUNSUPPORTED;
+    return geometry_valid(g) ? KBDBL_OK : KBDBL_ERANGE;
 }
 
 /* ---- HID LampArray ----------------------------------------------------- */

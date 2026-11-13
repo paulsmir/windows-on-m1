@@ -1,9 +1,15 @@
 {
-  "contract_version": 1,
+  "contract_version": 2,
+  "machine": "j313",
+  "model": "MacBook Air (M1, 2020)",
+  "soc": "t8103",
+  "asl_include": "J313AppleKbdBacklight.asl.inc",
   "acpi_hid": "APPL0005",
   "acpi_device": "KBDL",
   "fpwm": {
     "adt_path": "/arm-io/fpwm",
+    "pwm_ip": "s5l8920x-fpwm",
+    "channel": 0,
     "base": "0x235044000",
     "size": "0x4000",
     "clock_hz": 24000000,

@@ -27,6 +27,23 @@ static VOID KbdblWrite32(PKBDBL_DEVICE_CONTEXT Context, ULONG Offset, ULONG Valu
                          Value);
 }
 
+/* Register writes come from the PWM IP table (kbdbl_pwm_ip_find), so the
+ * driver holds no block layout of its own. */
+static VOID KbdblWritePlanLocked(PKBDBL_DEVICE_CONTEXT Context,
+                                 const struct kbdbl_program *Plan)
+{
+    const struct kbdbl_pwm_ip *ip = kbdbl_pwm_ip_find(Context->Config.pwm_ip);
+    ULONG i;
+
+    for (i = 0; i < Plan->count; i++) {
+        KbdblWrite32(Context, Plan->writes[i].offset, Plan->writes[i].value);
+        if (ip && Plan->writes[i].offset == ip->reg_control)
+            Context->ProgrammedControl = Plan->writes[i].value;
+    }
+    if (Plan->count > 1)
+        Context->Programmed = Plan->cycles;
+}
+
 /* Caller holds Context->Lock.  Programs the hardware so that the level on
  * the wire equals the state machine's effective level. */
 VOID KbdblApplyLocked(PKBDBL_DEVICE_CONTEXT Context)
@@ -40,16 +57,18 @@ VOID KbdblApplyLocked(PKBDBL_DEVICE_CONTEXT Context)
     if (kbdbl_plan_transition(&Context->Config, Context->ProgrammedLevel,
                               target, &plan) != KBDBL_OK)
         return;
-    if (plan.write_cycles) {
-        KbdblWrite32(Context, KBDBL_FPWM_REG_ON_CYCLES, plan.cycles.on);
-        KbdblWrite32(Context, KBDBL_FPWM_REG_OFF_CYCLES, plan.cycles.off);
-        Context->Programmed = plan.cycles;
-    }
-    if (plan.write_control) {
-        KbdblWrite32(Context, KBDBL_FPWM_REG_CONTROL, plan.control);
-        Context->ProgrammedControl = plan.control;
-    }
+    KbdblWritePlanLocked(Context, &plan);
     Context->ProgrammedLevel = target;
+}
+
+/* Caller holds Context->Lock and has verified the block is powered. */
+static VOID KbdblStopLocked(PKBDBL_DEVICE_CONTEXT Context)
+{
+    struct kbdbl_program plan;
+
+    /* "from" = any non-zero level: the plan is the IP's stop write. */
+    if (kbdbl_plan_transition(&Context->Config, 1, 0, &plan) == KBDBL_OK)
+        KbdblWritePlanLocked(Context, &plan);
 }
 
 /* Hold the device in D0 while any light is wanted; release otherwise.
@@ -223,27 +242,9 @@ NTSTATUS KbdblEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(context, sizeof(*context));
     context->Device = device;
 
-    context->Config.contract_version = J313_KBDBL_CONTRACT_VERSION;
-    context->Config.clock_hz = J313_KBDBL_CLOCK_HZ;
-    context->Config.pwm_hz = J313_KBDBL_PWM_HZ;
-    context->Config.max_duty_permille = J313_KBDBL_MAX_DUTY_PERMILLE;
-    context->Config.default_level = J313_KBDBL_DEFAULT_LEVEL;
-    context->Config.dim_percent = J313_KBDBL_DIM_PERCENT;
-    context->Config.idle_timeout_s = J313_KBDBL_IDLE_TIMEOUT_S;
-    if (kbdbl_config_validate(&context->Config) != KBDBL_OK)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    context->Geometry.width_um = J313_KBDBL_WIDTH_UM;
-    context->Geometry.height_um = J313_KBDBL_HEIGHT_UM;
-    context->Geometry.depth_um = J313_KBDBL_DEPTH_UM;
-    context->Geometry.update_interval_us = J313_KBDBL_UPDATE_INTERVAL_US;
-    /* macOS: "turn keyboard backlight off after inactivity" is a user
-     * setting (Never/5 s/10 s/30 s/1 min/5 min); the same choice lives in
-     * the device key IdleTimeoutSeconds, 0 = never. */
-    context->Config.idle_timeout_s = KbdblLoadDeviceValue(device,
-        KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
-    kbdbl_state_init(&context->State, &context->Config);
-    context->State.user_level = KbdblLoadDeviceValue(device, KbdblLevelValueName,
-        context->Config.default_level, KBDBL_LEVEL_MAX);
+    /* Machine data (KCFG) is read in PrepareHardware; until then the state
+     * machine stays dark. */
+    context->State.in_d0 = 0;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
@@ -292,8 +293,28 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
     ULONG count = WdfCmResourceListGetCount(Translated), index, memories = 0;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor;
 
+    ULONG words[KBDBL_KCFG_WORDS];
+    ULONG word_count = 0;
+    NTSTATUS status;
+
     UNREFERENCED_PARAMETER(Raw);
     PAGED_CODE();
+    /* Per-machine contract from ACPI (generated per machine). */
+    status = KbdblEvaluateKcfg(Device, words, KBDBL_KCFG_WORDS, &word_count);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (kbdbl_config_from_words((const uint32_t *)words, word_count,
+                                &context->Config, &context->Geometry) != KBDBL_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* macOS: "turn keyboard backlight off after inactivity" is a user
+     * setting (Never/5 s/10 s/30 s/1 min/5 min); the same choice lives in
+     * the device key IdleTimeoutSeconds, 0 = never. */
+    context->Config.idle_timeout_s = KbdblLoadDeviceValue(Device,
+        KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
+    kbdbl_state_init(&context->State, &context->Config);
+    context->State.user_level = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
+        context->Config.default_level, KBDBL_LEVEL_MAX);
+
     for (index = 0; index < count; index++) {
         descriptor = WdfCmResourceListGetDescriptor(Translated, index);
         if (!descriptor || descriptor->Type != CmResourceTypeMemory)
@@ -302,10 +323,9 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
         context->FpwmPhysical = descriptor->u.Memory.Start;
         context->FpwmLength = descriptor->u.Memory.Length;
     }
-    /* Exactly the generated contract: one 16 KiB window at FPWM1. */
-    if (memories != 1 ||
-        (ULONGLONG)context->FpwmPhysical.QuadPart != J313_KBDBL_FPWM_BASE ||
-        context->FpwmLength != J313_KBDBL_FPWM_SIZE)
+    /* Exactly one window of the size the PWM IP requires; its address is
+     * the machine's business (ACPI _CRS). */
+    if (memories != 1 || context->FpwmLength != context->Config.mmio_size)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     context->Fpwm = (volatile ULONG *)MmMapIoSpaceEx(context->FpwmPhysical,
         context->FpwmLength, PAGE_READWRITE | PAGE_NOCACHE);
@@ -337,12 +357,12 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     status = KbdblEvaluatePsta(Device, &psta);
     WdfSpinLockAcquire(context->Lock);
     context->PowerState = psta;
-    context->HardwareFault = !NT_SUCCESS(status) || psta != J313_KBDBL_PS_ACTIVE;
+    context->HardwareFault = !NT_SUCCESS(status) || psta != KBDBL_PMGR_PS_ACTIVE;
     context->State.in_d0 = 1;
     /* FPWM state after _PS0 is not assumed: force a full reprogram. */
     context->ProgrammedLevel = 0;
     if (!context->HardwareFault)
-        KbdblWrite32(context, KBDBL_FPWM_REG_CONTROL, KBDBL_FPWM_CTRL_STOP);
+        KbdblStopLocked(context);
     KbdblApplyLocked(context);
     WdfSpinLockRelease(context->Lock);
     /* A power fault is reported, not fatal: the keyboard keeps working. */
@@ -358,9 +378,8 @@ NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     /* Stop the PWM while the block is still powered; _PS3 follows. */
     WdfSpinLockAcquire(context->Lock);
     if (context->Fpwm && !context->HardwareFault && context->ProgrammedLevel != 0)
-        KbdblWrite32(context, KBDBL_FPWM_REG_CONTROL, KBDBL_FPWM_CTRL_STOP);
+        KbdblStopLocked(context);
     context->ProgrammedLevel = 0;
-    context->ProgrammedControl = KBDBL_FPWM_CTRL_STOP;
     context->State.in_d0 = 0;
     WdfSpinLockRelease(context->Lock);
     return STATUS_SUCCESS;

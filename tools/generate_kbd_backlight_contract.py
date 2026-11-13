@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Render the J313 keyboard backlight ACPI include and driver header.
+"""Render the keyboard backlight ACPI include for every machine table.
 
-Usage: generate_kbd_backlight_contract.py [--check]
---check exits 1 when a committed output differs from the rendering.
+Usage: generate_kbd_backlight_contract.py [--check] [--machine ID ...]
+Machines are the config/<id>-kbd-backlight.json files.  --check exits 1
+when a committed include differs from the rendering.
 """
 
 from __future__ import annotations
@@ -19,14 +20,14 @@ import kbd_backlight_contract as kc  # noqa: E402
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--machine", action="append")
     args = parser.parse_args(argv)
 
-    contract = kc.load()
-    kc.check_against_adt(contract)
-    outputs = {kc.ASL_OUT: kc.render_asl(contract),
-               kc.HEADER_OUT: kc.render_header(contract)}
     stale = []
-    for path, text in outputs.items():
+    for machine in args.machine or kc.machines():
+        contract = kc.load(machine)
+        kc.check_against_adt(contract)
+        path, text = kc.asl_path(contract), kc.render_asl(contract)
         if args.check:
             if not path.exists() or path.read_text() != text:
                 stale.append(path)

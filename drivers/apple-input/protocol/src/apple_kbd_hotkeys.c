@@ -3,7 +3,7 @@
 /*
  * Fn is reported by Apple keyboards as a 1-bit vendor usage 0x0003 on page
  * 0x00FF (Apple "top case") or 0xFF00; Linux hid-apple matches the same two
- * pages.  This is checked against the real J313 descriptor at the first
+ * pages.  This is checked against each machine's real descriptor at its first
  * bench run; until then an unmatched descriptor disables the feature.
  */
 static bool is_fn_usage(uint32_t page, uint32_t usage)

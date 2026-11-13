@@ -24,9 +24,9 @@ KB1 uses the current known-good m1n1 at `Running proxy`.
 - Repository: branch `claude/driver-kbd-backlight-833fd4`, root commit <hash>,
   m1n1 = current known-good recovery m1n1 (hash from its manifest), Mu: none loaded.
 - Commands (proxyclient dir, `M1N1DEVICE` set):
-  1. `python3 <repo>/tools/kbd_backlight_proxy_probe.py --plan --light 128` (record output)
-  2. `python3 <repo>/tools/kbd_backlight_proxy_probe.py > kb1-read.json` (read-only)
-  3. `python3 <repo>/tools/kbd_backlight_proxy_probe.py --light 128 --hold 10 > kb1-light.json`
+  1. `python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313 --plan --light 128` (record output)
+  2. `python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313 > kb1-read.json` (read-only)
+  3. `python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313 --light 128 --hold 10 > kb1-light.json`
   4. Optional same run, if 3 passed: `--light 1`, `--light 255` (one each, 10 s hold).
 - Expected checkpoint: step 2 prints the PS register and, if FPWM1 is active, CONTROL/OFF/ON;
   step 3 reads back CONTROL with bit 0 set and ON=0x151/OFF=0x26F, operator sees the backlight

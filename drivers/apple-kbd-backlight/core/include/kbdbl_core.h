@@ -1,10 +1,12 @@
 /*
- * J313 keyboard backlight: portable, deterministic core.
+ * Apple keyboard backlight: portable, deterministic core.
  *
  * Shared by the KMDF driver and the host unit tests.  It contains no
  * Windows or hardware access: register values, the level state machine and
- * the HID LampArray report codec only.  See
- * docs/drivers/kbd-backlight/DESIGN.md for the sources of every constant.
+ * the HID LampArray report codec only.  No machine or SoC constant lives
+ * here: per-machine data arrives through the ACPI KCFG package
+ * (kbdbl_config_from_words) and the PWM block is described by an IP table
+ * (kbdbl_pwm_ip_find).  See docs/drivers/kbd-backlight/DESIGN.md.
  */
 #ifndef KBDBL_CORE_H
 #define KBDBL_CORE_H
@@ -28,8 +30,12 @@ typedef ULONGLONG uint64_t;
 extern "C" {
 #endif
 
-/* FPWM register offsets, from the macOS AppleS5L8920XFPWM::startPWM/stopPWM
- * disassembly (kernelcache 15.7.8 J313) and the ADT node /arm-io/fpwm. */
+/* PWM IP blocks.  Register layout of the Apple "s5l8920x" FPWM (ADT
+ * compatible fpwm,s5l8920x; Asahi apple,s5l-fpwm on every Apple silicon SoC listed in
+ * DESIGN.md PORTABILITY),
+ * from the macOS AppleS5L8920XFPWM::startPWM/stopPWM disassembly. */
+#define KBDBL_PWM_IP_S5L8920X_FPWM 1u
+
 #define KBDBL_FPWM_REG_CONTROL     0x00u
 #define KBDBL_FPWM_REG_OFF_CYCLES  0x18u
 #define KBDBL_FPWM_REG_ON_CYCLES   0x1Cu
@@ -42,6 +48,17 @@ extern "C" {
 #define KBDBL_FPWM_CTRL_RUN \
     (KBDBL_FPWM_CTRL_ENABLE | KBDBL_FPWM_CTRL_UPDATE | KBDBL_FPWM_CTRL_OUTPUT_ENABLE)
 #define KBDBL_FPWM_CTRL_STOP           0u
+
+struct kbdbl_pwm_ip {
+    uint32_t kind;
+    uint32_t mmio_size;     /* exact window the driver must be given */
+    uint32_t channels;      /* channels driven by this layout */
+    uint32_t reg_control, reg_on_cycles, reg_off_cycles;
+    uint32_t ctrl_run, ctrl_stop;
+};
+
+/* NULL for an unknown IP kind. */
+const struct kbdbl_pwm_ip *kbdbl_pwm_ip_find(uint32_t kind);
 
 /* PMGR power-state register fields (m1n1 src/pmgr.c, Asahi pmgr-pwrstate). */
 #define KBDBL_PMGR_PS_TARGET_MASK  0x0000000Fu
@@ -60,18 +77,22 @@ enum kbdbl_status {
     KBDBL_EUNSUPPORTED = -4
 };
 
-/* Hardware contract carried by ACPI _DSD (generated from config JSON). */
+/* Per-machine contract carried by the ACPI KCFG package, generated from
+ * config/<machine>-kbd-backlight.json and checked against that machine's ADT. */
 struct kbdbl_config {
     uint32_t contract_version;  /* must be KBDBL_CONTRACT_VERSION */
-    uint32_t clock_hz;          /* FPWM input clock, 24 MHz on J313 */
-    uint32_t pwm_hz;            /* ADT kbd-backlight default-hz, 25 kHz */
+    uint32_t pwm_ip;            /* KBDBL_PWM_IP_* */
+    uint32_t channel;           /* channel within the PWM block */
+    uint32_t mmio_size;         /* size of the _CRS memory window */
+    uint32_t clock_hz;          /* PWM input clock (ADT/DT clkref) */
+    uint32_t pwm_hz;            /* ADT kbd-backlight default-hz */
     uint32_t max_duty_permille; /* upper duty cap, 1..1000 */
     uint32_t default_level;     /* 0..255, used when nothing is persisted */
     uint32_t dim_percent;       /* level kept while the display is dimmed */
     uint32_t idle_timeout_s;    /* 0 = never switch off on keyboard idle */
 };
 
-#define KBDBL_CONTRACT_VERSION 1u
+#define KBDBL_CONTRACT_VERSION 2u
 #define KBDBL_CLOCK_HZ_MIN     1000000u
 #define KBDBL_CLOCK_HZ_MAX     200000000u
 #define KBDBL_PWM_HZ_MIN       100u
@@ -79,6 +100,21 @@ struct kbdbl_config {
 #define KBDBL_PERIOD_MIN       16u   /* keep >= 16 steps of resolution */
 
 int kbdbl_config_validate(const struct kbdbl_config *config);
+
+/* ACPI KCFG package: flat list of integers, in this order. */
+enum kbdbl_kcfg_word {
+    KBDBL_KCFG_VERSION = 0, KBDBL_KCFG_PWM_IP, KBDBL_KCFG_CHANNEL,
+    KBDBL_KCFG_MMIO_SIZE, KBDBL_KCFG_CLOCK_HZ, KBDBL_KCFG_PWM_HZ,
+    KBDBL_KCFG_MAX_DUTY_PERMILLE, KBDBL_KCFG_DEFAULT_LEVEL,
+    KBDBL_KCFG_DIM_PERCENT, KBDBL_KCFG_IDLE_TIMEOUT_S,
+    KBDBL_KCFG_WIDTH_UM, KBDBL_KCFG_HEIGHT_UM, KBDBL_KCFG_DEPTH_UM,
+    KBDBL_KCFG_UPDATE_INTERVAL_US, KBDBL_KCFG_WORDS
+};
+
+struct kbdbl_geometry;
+int kbdbl_config_from_words(const uint32_t *words, size_t count,
+                            struct kbdbl_config *config,
+                            struct kbdbl_geometry *geometry);
 
 struct kbdbl_cycles {
     uint32_t on;
@@ -122,11 +158,15 @@ uint32_t kbdbl_effective_level(const struct kbdbl_state *state,
 uint32_t kbdbl_step_level(uint32_t level, int direction);
 
 /* Programming plan for a transition from 'from' to 'to' effective levels. */
+struct kbdbl_reg_write {
+    uint32_t offset;
+    uint32_t value;
+};
+
 struct kbdbl_program {
-    int write_cycles;         /* write ON then OFF */
-    struct kbdbl_cycles cycles;
-    int write_control;
-    uint32_t control;
+    struct kbdbl_cycles cycles;   /* cycles the plan programs (0/0 = stop) */
+    uint32_t count;               /* writes[0..count) in order */
+    struct kbdbl_reg_write writes[3];
 };
 
 int kbdbl_plan_transition(const struct kbdbl_config *config, uint32_t from,
@@ -156,7 +196,7 @@ int kbdbl_plan_transition(const struct kbdbl_config *config, uint32_t from,
 extern const uint8_t kbdbl_lamparray_descriptor[];
 extern const size_t kbdbl_lamparray_descriptor_len;
 
-/* Physical geometry of the J313 keyboard deck backlight, micrometres. */
+/* Physical geometry of the keyboard deck backlight, micrometres. */
 struct kbdbl_geometry {
     uint32_t width_um, height_um, depth_um;
     uint32_t update_interval_us;

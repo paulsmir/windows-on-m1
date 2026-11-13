@@ -40,7 +40,7 @@ class CoreTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def setUp(self):
-        self.contract = kc.load()
+        self.contract = kc.load("j313")
 
     def test_matches_live_adt(self):
         kc.check_against_adt(self.contract)
@@ -50,7 +50,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.contract.period_cycles, 960)
 
     def test_adt_mismatch_is_rejected(self):
-        fixture = json.loads(kc.ADT_FIXTURE.read_text())
+        fixture = json.loads(kc.fixture_path("j313").read_text())
         cases = [
             ("fpwm", "reg", ["0x35048000", "0x4000"]),
             ("kbd_backlight", "default_hz", 20000),
@@ -75,7 +75,7 @@ class ContractTests(unittest.TestCase):
                 kc.check_against_adt(self.contract, path)
 
     def test_invalid_config_is_rejected(self):
-        raw = json.loads(kc.CONFIG.read_text())
+        raw = json.loads(kc.config_path("j313").read_text())
         mutations = [
             ("fpwm", "size", "0x8000"),
             ("fpwm", "pwm_hz", 5_000_000),
@@ -93,11 +93,12 @@ class ContractTests(unittest.TestCase):
                     kc.load(path)
 
     def test_generated_outputs_are_current(self):
-        self.assertEqual(kc.ASL_OUT.read_text(), kc.render_asl(self.contract))
-        self.assertEqual(kc.HEADER_OUT.read_text(), kc.render_header(self.contract))
+        for machine in kc.machines():
+            contract = kc.load(machine)
+            self.assertEqual(kc.asl_path(contract).read_text(), kc.render_asl(contract))
 
     def test_asl_contract(self):
-        asl = kc.ASL_OUT.read_text()
+        asl = kc.asl_path(self.contract).read_text()
         self.assertIn('Name (_HID, "APPL0005")', asl)
         self.assertIn("0x0000000235044000, 0x0000000235047FFF", asl)
         self.assertIn("OperationRegion (FPPS, SystemMemory, 0x23B7001E0, 0x4)", asl)
@@ -115,7 +116,7 @@ class ContractTests(unittest.TestCase):
             source = Path(directory) / "kbdl.asl"
             source.write_text(
                 'DefinitionBlock ("", "SSDT", 2, "WOM1", "KBDL", 1)\n{\n'
-                " Scope (\\_SB)\n {\n" + kc.ASL_OUT.read_text() + " }\n}\n")
+                " Scope (\\_SB)\n {\n" + kc.asl_path(self.contract).read_text() + " }\n}\n")
             result = subprocess.run([iasl, "-we", str(source)], cwd=directory,
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -125,7 +126,7 @@ class ProxyProbePlanTests(unittest.TestCase):
     def setUp(self):
         import kbd_backlight_proxy_probe as probe
         self.probe = probe
-        self.contract = kc.load()
+        self.contract = kc.load("j313")
 
     def test_default_plan_is_read_only(self):
         ops = self.probe.plan(self.contract, None)
@@ -157,11 +158,58 @@ class ProxyProbePlanTests(unittest.TestCase):
             self.probe.cycles(self.contract, 256)
 
     def test_cap_matches_adt_table_maximum(self):
-        adt = json.loads(kc.ADT_FIXTURE.read_text())
+        adt = json.loads(kc.fixture_path("j313").read_text())
         kbd = adt["kbd_backlight"]
         table_max = max(kbd["nits_to_pwm_percentage_part1_q16"] +
                         kbd["nits_to_pwm_percentage_part2_q16"])
         self.assertEqual(round(table_max / 65536 * 10), self.contract.max_duty_permille)
+
+
+class PortabilityTests(unittest.TestCase):
+    """Machine data lives only in per-machine tables (DESIGN.md PORTABILITY)."""
+
+    MACHINE_WORDS = re.compile(r"(?i)\b(j\d{3}|t\d{4}|m[1-5])\b|J313|T8103|0x23[0-9a-f]{7}")
+
+    def test_driver_logic_has_no_machine_or_soc_constants(self):
+        sources = list((DRIVER / "core").rglob("*.[ch]")) + \
+            list((DRIVER / "windows").rglob("*.[ch]")) + \
+            [ROOT / "drivers/apple-input/windows/src/backlight_link.c",
+             ROOT / "drivers/apple-input/protocol/src/apple_kbd_hotkeys.c",
+             ROOT / "drivers/apple-input/protocol/include/apple_kbd_hotkeys.h",
+             DRIVER / "windows/AppleKbdBacklight.inf",
+             DRIVER / "windows/AppleKbdBacklight.vcxproj"]
+        for path in sources:
+            if path.name == "kbdbl_core_test.c":
+                continue       # test vectors may quote a machine's numbers
+            # The INF provider string is the project name, not a machine.
+            text = "\n".join(line for line in path.read_text().splitlines()
+                              if not line.startswith("ProviderName="))
+            self.assertIsNone(self.MACHINE_WORDS.search(text),
+                              f"{path.relative_to(ROOT)}: machine constant")
+
+    def test_kcfg_order_matches_core_enum(self):
+        header = (DRIVER / "core/include/kbdbl_core.h").read_text()
+        body = header[header.index("enum kbdbl_kcfg_word {"):]
+        body = body[:body.index("};")]
+        names = re.findall(r"KBDBL_KCFG_(\w+)", body)
+        self.assertEqual(names[-1], "WORDS")
+        for machine in kc.machines():
+            self.assertEqual(len(kc.load(machine).kcfg_words()), len(names) - 1)
+        self.assertEqual(names[:4], ["VERSION", "PWM_IP", "CHANNEL", "MMIO_SIZE"])
+
+    def test_every_machine_has_a_table_and_adt(self):
+        self.assertIn("j313", kc.machines())
+        for machine in kc.machines():
+            contract = kc.load(machine)
+            kc.check_against_adt(contract)
+            self.assertTrue(kc.fixture_path(machine).exists())
+            self.assertIn(f"Device ({contract.device})", kc.render_asl(contract))
+
+    def test_pwm_ip_kinds_match_core(self):
+        header = (DRIVER / "core/include/kbdbl_core.h").read_text()
+        for name, ip in kc.PWM_IPS.items():
+            macro = "KBDBL_PWM_IP_" + name.upper().replace("-", "_")
+            self.assertRegex(header, rf"#define {macro} {ip['kind']}u")
 
 
 class WindowsPackageTests(unittest.TestCase):

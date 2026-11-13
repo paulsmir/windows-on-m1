@@ -45,7 +45,6 @@
   <ItemGroup>
     <ClInclude Include="include\kbdbl_device.h" />
     <ClInclude Include="include\kbdbl_ioctl.h" />
-    <ClInclude Include="include\j313_kbd_backlight.generated.h" />
     <ClInclude Include="..\core\include\kbdbl_core.h" />
   </ItemGroup>
   <ItemGroup>

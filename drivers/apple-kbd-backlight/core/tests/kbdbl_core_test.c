@@ -10,10 +10,14 @@ static int failures;
     fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
     failures++; } } while (0)
 
-static struct kbdbl_config j313(void)
+/* A machine table as KCFG would deliver it (values of the first port). */
+static struct kbdbl_config sample(void)
 {
     struct kbdbl_config c;
     c.contract_version = KBDBL_CONTRACT_VERSION;
+    c.pwm_ip = KBDBL_PWM_IP_S5L8920X_FPWM;
+    c.channel = 0;
+    c.mmio_size = 0x4000u;
     c.clock_hz = 24000000u;
     c.pwm_hz = 25000u;
     c.max_duty_permille = 1000u;
@@ -25,33 +29,33 @@ static struct kbdbl_config j313(void)
 
 static void test_config(void)
 {
-    struct kbdbl_config c = j313();
+    struct kbdbl_config c = sample();
     CHECK(kbdbl_config_validate(&c) == KBDBL_OK);
     CHECK(kbdbl_period_cycles(&c) == 960u);       /* 24 MHz / 25 kHz */
-    c.contract_version = 2;
+    c.contract_version = KBDBL_CONTRACT_VERSION + 1;
     CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
-    c = j313(); c.clock_hz = 0;
+    c = sample(); c.clock_hz = 0;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.pwm_hz = 99;
+    c = sample(); c.pwm_hz = 99;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.pwm_hz = 1000000u;           /* period 24 >= 16 still ok */
+    c = sample(); c.pwm_hz = 1000000u;           /* period 24 >= 16 still ok */
     CHECK(kbdbl_config_validate(&c) == KBDBL_OK);
-    c = j313(); c.clock_hz = KBDBL_CLOCK_HZ_MIN; c.pwm_hz = 100000u; /* period 10 */
+    c = sample(); c.clock_hz = KBDBL_CLOCK_HZ_MIN; c.pwm_hz = 100000u; /* period 10 */
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.max_duty_permille = 0;
+    c = sample(); c.max_duty_permille = 0;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.max_duty_permille = 1001;
+    c = sample(); c.max_duty_permille = 1001;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.default_level = 256;
+    c = sample(); c.default_level = 256;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
-    c = j313(); c.dim_percent = 101;
+    c = sample(); c.dim_percent = 101;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
     CHECK(kbdbl_config_validate(NULL) == KBDBL_EINVAL);
 }
 
 static void test_cycles(void)
 {
-    struct kbdbl_config c = j313();
+    struct kbdbl_config c = sample();
     struct kbdbl_cycles y;
     uint32_t level, prev_on = 0;
 
@@ -78,7 +82,7 @@ static void test_cycles(void)
     c.max_duty_permille = 1;                     /* tiny cap still lights */
     CHECK(kbdbl_level_to_cycles(&c, 1, &y) == KBDBL_OK);
     CHECK(y.on == 1 && y.off == 959);
-    c = j313(); c.clock_hz = 0;
+    c = sample(); c.clock_hz = 0;
     CHECK(kbdbl_level_to_cycles(&c, 10, &y) == KBDBL_EINVAL);
 }
 
@@ -92,7 +96,7 @@ static void test_pmgr(void)
 
 static void test_state(void)
 {
-    struct kbdbl_config c = j313();
+    struct kbdbl_config c = sample();
     struct kbdbl_state s;
 
     kbdbl_state_init(&s, &c);
@@ -139,21 +143,55 @@ static void test_steps(void)
 
 static void test_plan(void)
 {
-    struct kbdbl_config c = j313();
+    struct kbdbl_config c = sample();
     struct kbdbl_program p;
 
     CHECK(kbdbl_plan_transition(&c, 0, 0, &p) == KBDBL_OK);
-    CHECK(!p.write_cycles && !p.write_control);
+    CHECK(p.count == 0);
     CHECK(kbdbl_plan_transition(&c, 0, 255, &p) == KBDBL_OK);
-    CHECK(p.write_cycles && p.cycles.on == 960 && p.cycles.off == 0);
-    CHECK(p.write_control && p.control == 0x4021u);
+    CHECK(p.count == 3 && p.cycles.on == 960 && p.cycles.off == 0);
+    CHECK(p.writes[0].offset == 0x1C && p.writes[0].value == 960);
+    CHECK(p.writes[1].offset == 0x18 && p.writes[1].value == 0);
+    CHECK(p.writes[2].offset == 0x00 && p.writes[2].value == 0x4021u);
     CHECK(kbdbl_plan_transition(&c, 255, 66, &p) == KBDBL_OK);
-    CHECK(p.write_cycles && p.cycles.on == 248 && p.control == 0x4021u);
+    CHECK(p.count == 3 && p.writes[0].value == 248 && p.writes[2].value == 0x4021u);
     CHECK(kbdbl_plan_transition(&c, 66, 66, &p) == KBDBL_OK);
-    CHECK(!p.write_cycles && !p.write_control);
+    CHECK(p.count == 0);
     CHECK(kbdbl_plan_transition(&c, 66, 0, &p) == KBDBL_OK);
-    CHECK(!p.write_cycles && p.write_control && p.control == 0);
+    CHECK(p.count == 1 && p.writes[0].offset == 0 && p.writes[0].value == 0);
     CHECK(kbdbl_plan_transition(&c, 0, 256, &p) == KBDBL_EINVAL);
+    c.pwm_ip = 99;
+    CHECK(kbdbl_plan_transition(&c, 0, 10, &p) == KBDBL_EUNSUPPORTED);
+}
+
+static void test_ip_and_kcfg(void)
+{
+    struct kbdbl_config c = sample(), out;
+    struct kbdbl_geometry g;
+    uint32_t w[KBDBL_KCFG_WORDS] = {
+        KBDBL_CONTRACT_VERSION, KBDBL_PWM_IP_S5L8920X_FPWM, 0, 0x4000,
+        24000000u, 25000u, 700u, 90u, 50u, 0u, 280000u, 1000u, 115000u, 10000u
+    };
+    const struct kbdbl_pwm_ip *ip = kbdbl_pwm_ip_find(KBDBL_PWM_IP_S5L8920X_FPWM);
+
+    CHECK(ip && ip->mmio_size == 0x4000u && ip->ctrl_run == 0x4021u);
+    CHECK(kbdbl_pwm_ip_find(0) == NULL);
+    c.channel = 1;                                 /* FPWM drives channel 0 only */
+    CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
+    c = sample(); c.mmio_size = 0x8000u;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
+    c = sample(); c.pwm_ip = 2;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
+
+    CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS, &out, &g) == KBDBL_OK);
+    CHECK(out.clock_hz == 24000000u && out.max_duty_permille == 700u);
+    CHECK(g.width_um == 280000u && g.update_interval_us == 10000u);
+    CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS - 1, &out, &g) == KBDBL_ESHORT);
+    w[KBDBL_KCFG_VERSION] = 1;                     /* old contract */
+    CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS, &out, &g) == KBDBL_EUNSUPPORTED);
+    w[KBDBL_KCFG_VERSION] = KBDBL_CONTRACT_VERSION;
+    w[KBDBL_KCFG_DEPTH_UM] = 0;
+    CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS, &out, &g) == KBDBL_ERANGE);
 }
 
 /* Minimal HID short-item parser: sums feature bits per report ID. */
@@ -208,7 +246,7 @@ static void test_descriptor(void)
 static void test_reports(void)
 {
     struct kbdbl_geometry g = { 280000u, 1000u, 110000u, 10000u };
-    struct kbdbl_config c = j313();
+    struct kbdbl_config c = sample();
     struct kbdbl_state s;
     uint8_t b[64];
     uint16_t id = 0xFFFF;
@@ -293,6 +331,7 @@ int main(void)
     test_state();
     test_steps();
     test_plan();
+    test_ip_and_kcfg();
     test_descriptor();
     test_reports();
     if (failures) {

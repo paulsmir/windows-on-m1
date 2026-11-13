@@ -8,7 +8,6 @@
 
 #include "kbdbl_core.h"
 #include "kbdbl_ioctl.h"
-#include "j313_kbd_backlight.generated.h"
 
 #define KBDBL_POOL_TAG 'lBbK'
 
@@ -61,6 +60,8 @@ VOID KbdblKeyboardActivity(PKBDBL_DEVICE_CONTEXT Context);
 
 /* acpi.c */
 NTSTATUS KbdblEvaluatePsta(WDFDEVICE Device, PULONG Value);
+NTSTATUS KbdblEvaluateKcfg(WDFDEVICE Device, PULONG Words, ULONG Capacity,
+                           PULONG Count);
 
 /* vhf_lamparray.c */
 NTSTATUS KbdblLampArrayStart(PKBDBL_DEVICE_CONTEXT Context);

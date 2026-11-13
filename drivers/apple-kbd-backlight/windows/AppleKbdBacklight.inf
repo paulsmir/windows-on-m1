@@ -53,5 +53,5 @@ AppleKbdBacklight.sys=1
 [Strings]
 ProviderName="Windows on M1 Project"
 DiskName="Apple Keyboard Backlight Driver"
-AppleKbdBacklight.DeviceDesc="Apple J313 Keyboard Backlight"
-AppleKbdBacklight.ServiceDesc="Apple J313 Keyboard Backlight (FPWM1)"
+AppleKbdBacklight.DeviceDesc="Apple Keyboard Backlight"
+AppleKbdBacklight.ServiceDesc="Apple Keyboard Backlight (FPWM)"

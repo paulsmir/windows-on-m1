@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KB1 hardware checkpoint: FPWM1 keyboard backlight from the m1n1 proxy.
+"""KB1 hardware checkpoint: keyboard backlight PWM from the m1n1 proxy.
 
 Runs at `Running proxy`, before any guest.  Default mode is read-only:
 it records the PMGR FPWM1 power state and, only when that state is active,
@@ -8,9 +8,12 @@ programs the macOS start sequence for LEVEL, waits for the operator, stops
 the PWM and restores the original PMGR target.
 
 Usage (from m1n1_windows/proxyclient, M1N1DEVICE set):
-  python3 <repo>/tools/kbd_backlight_proxy_probe.py --plan       # print only
-  python3 <repo>/tools/kbd_backlight_proxy_probe.py              # read-only
-  python3 <repo>/tools/kbd_backlight_proxy_probe.py --light 128 --hold 10
+  python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313 --plan
+  python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313          # read-only
+  python3 <repo>/tools/kbd_backlight_proxy_probe.py --machine j313 --light 128 --hold 10
+
+All addresses come from config/<machine>-kbd-backlight.json; the register
+layout from the PWM IP (s5l8920x-fpwm).
 """
 
 from __future__ import annotations
@@ -116,11 +119,12 @@ def run(ops: list[tuple], contract: kc.Contract, hold: float) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--machine", required=True, choices=kc.machines())
     parser.add_argument("--light", type=int)
     parser.add_argument("--hold", type=float, default=10.0)
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args(argv)
-    contract = kc.load()
+    contract = kc.load(args.machine)
     kc.check_against_adt(contract)
     ops = plan(contract, args.light)
     if args.plan:

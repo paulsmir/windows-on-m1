@@ -113,7 +113,7 @@ Layer ownership:
 
 | Concern | m1n1 | Mu / ACPI | Windows driver |
 |---|---|---|---|
-| Initialization | none (pass-through of `/arm-io`, unchanged) | publishes `KBDL`: `_CRS` = FPWM window only, `_DSD` contract | maps MMIO, validates the window, writes CONTROL = 0 at D0 entry, programs the level |
+| Initialization | none (pass-through of `/arm-io`, unchanged) | publishes `KBDL`: `_CRS` = PWM window only, `KCFG` machine contract | reads `KCFG`, maps MMIO, checks the window size against the PWM IP, writes CONTROL = 0 at D0 entry, programs the level |
 | Runtime operation | none | none | ON/OFF/CONTROL, level policy, LampArray, IOCTLs |
 | Interrupts / DMA | none | none (no `Interrupt`, no `_CCA`) | none |
 | Power | none | `_PS0` (TARGET=0xF, poll ACTUAL ≤ 100 ms), `_PS3` (TARGET=0), `_PSC`, `PSTA`, `_S0W = 3` | D0 only while light is wanted (StopIdle/ResumeIdle), CONTROL = 0 before D3, display off/dim, keyboard idle |
@@ -179,18 +179,84 @@ Differences between the layers:
 9. **Ambient-light auto-brightness** (macOS default on) needs the ALS, which Windows does
    not have here yet; not implemented.
 
+## PORTABILITY
+
+Requirement (operator, 2026-11-13): porting to M2, M3, M4 and M5 machines must add a
+table, not change driver logic.
+
+**Where machine data lives.** Everything that differs between Macs is in one table per
+machine, `config/<machine>-kbd-backlight.json`, and is checked against that machine's
+ADT extract `tests/fixtures/<machine>-kbd-backlight-adt.json`. The values are: the PWM
+block address and size, PWM IP kind, channel, input clock, PWM frequency, PMGR device
+and PS register, the duty cap (= maximum of the machine's ADT nits-to-pwm table),
+default level, dim percentage, idle default and LampArray geometry.
+`tools/generate_kbd_backlight_contract.py` renders the machine's ACPI device
+(`_CRS`, `_PS0/_PS3/PSTA` on its PMGR register, and `KCFG`, a flat integer package).
+At PrepareHardware the driver reads `KCFG`, so the same `AppleKbdBacklight.sys`
+runs on every machine whose firmware publishes `ACPI\APPL0005`.
+
+**Small hardware interface.** The core describes a PWM block by an IP descriptor
+(`struct kbdbl_pwm_ip`: window size, channels, register offsets, run/stop values).
+`kbdbl_plan_transition` returns a list of register writes, and the driver writes them
+without knowing the layout. A different PWM block is one new table entry plus its
+`KBDBL_PWM_IP_*` id. PMGR handling stays in ASL. The driver asks only for `PSTA == 0xF`,
+the PMGR "active" state that m1n1 `pmgr.c` uses on every SoC.
+
+**No machine names in logic.** `test_driver_logic_has_no_machine_or_soc_constants`
+fails if a J/T model number, a SoC name or an MMIO address appears in the core, the
+driver, its INF/project, or the AppleInput hotkey code. The ACPI `_HID` (`APPL0005`)
+and the device-interface GUID are the same on every machine.
+
+**Known Apple silicon keyboard-backlight blocks** (Asahi device trees in the local
+reference tree; same `apple,s5l-fpwm` IP, `clocks = <&clkref>`, `pwms = <&fpwm 0 40000>`,
+i.e. channel 0 at 25 kHz, everywhere):
+
+| SoC | Machines (Asahi DT) | PWM node | PWM base | PMGR PS offset |
+|---|---|---|---|---|
+| t8103 (M1) | j293, j313 | fpwm1 | 0x2_3504_4000 | 0x1e0 |
+| t8112 (M2) | j413, j415, j493 | fpwm1 | 0x2_3504_4000 | 0x1d0 |
+| t6000/t6001 (M1 Pro/Max) | j314, j316 | fpwm0 | 0x3_9b03_0000 | see DT |
+| t6020/t6021 (M2 Pro/Max) | j414, j416: fpwm0 node exists, no kbd_backlight LED in the local DT | fpwm0 | 0x3_9b03_0000 | see DT |
+| t8122 (M3) | j504, j613, j615 | fpwm1 | 0x2_a104_4000 | 0x220 |
+| t6030/t6031 (M3 Pro/Max) | j514, j516 | fpwm0 | 0x2_8904_0000 / 0x3_9104_0000 | 0x1d8 (t6030) |
+| t8132 (M4) | j604, j713, j715 | fpwm1 | 0x3_ad04_4000 | 0x278 |
+| M5 | not in the local Asahi tree | — | — | — |
+
+The PS offset is relative to the SoC's PMGR block, whose base must come from that
+machine's ADT. The macOS kext name (`AppleS5L8920XFPWM`) and ADT compatible
+`fpwm,s5l8920x` are the same family, so the register layout is expected to hold. Each
+port still needs that machine's live ADT, read with the same core-dump or proxy method
+as the J313. Multi-die SoCs (t6001/t6021/t6031) also need the die of the PWM block;
+this design assumes die 0, which the DT nodes above show.
+
+**Port checklist for a new machine.**
+1. Capture its ADT and save `tests/fixtures/<machine>-kbd-backlight-adt.json` (fpwm, kbd-backlight,
+   pmgr devices/ps-regs, arm-io ranges).
+2. Write `config/<machine>-kbd-backlight.json`; `check_against_adt` must pass (base,
+   frequency, channel, clock gate, PMGR register, duty cap = table maximum).
+3. Run the generator, include the new `.asl.inc` in that machine's Mu DSDT.
+4. Run KB1 (`kbd_backlight_proxy_probe.py --machine <id>`), then KB2/KB3 on that machine.
+   No driver rebuild is needed unless the PWM IP is new.
+
+**AppleInput hotkeys.** Fn+F5/F6 depends only on the keyboard's HID descriptor, which
+AppleInput parses at runtime. No current Apple silicon laptop has dedicated backlight keys,
+so the same choice applies to all of them. The Fn usage is confirmed per machine at its first run.
+
 ## Mu integration recipe (not done here: the `mu` gitlink is not touched)
 
-1. `python3 tools/generate_kbd_backlight_contract.py --check` (exit 0).
-2. Copy `drivers/apple-kbd-backlight/acpi/J313AppleKbdBacklight.asl.inc` to
+1. `python3 tools/generate_kbd_backlight_contract.py --check` (exit 0; all machine tables).
+2. Copy the machine's include (`drivers/apple-kbd-backlight/acpi/<asl_include>`, for the J313
+   `J313AppleKbdBacklight.asl.inc`) to
    `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/` and `#include` it inside `Scope (\_SB)`
    of `DSDT.asl` next to `J313AppleInput.asl.inc`, in a Mu-repo commit.
 3. Build the Mu image, run `tools/verify_apple_input_acpi_aml.py`-style AML check (iasl -d,
    `APPL0005`, one QWordMemory 0x235044000/0x4000, `_PS0/_PS3/PSTA` present).
 
-## Build (done on the builder, 2026-11-12, unsigned)
+## Build (done on the builder, 2026-11-12, unsigned, revision e2980121/ae9de816)
 
-Builder `C:\Users\pauls\kbdbl-build\kbdbl-20261112T133936Z`, VS 2022 (MSVC 14.44),
+The portability rework (KCFG, PWM IP table) is not rebuilt yet: it was checked only by
+host tests and a syntax pass against stub WDK headers, pending the architect's answer
+on builder use. Builder `C:\Users\pauls\kbdbl-build\kbdbl-20261112T133936Z`, VS 2022 (MSVC 14.44),
 WDK 10.0.26100.0, `/p:RunCodeAnalysis=true /p:SignMode=Off`, Directory.Build.* off.
 
 ```

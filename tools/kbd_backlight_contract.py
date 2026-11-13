@@ -1,9 +1,12 @@
-"""J313 keyboard backlight hardware contract.
+"""Apple keyboard backlight: per-machine hardware contract.
 
-Loads config/j313-kbd-backlight.json, cross-checks it against the live-J313
-ADT extract in tests/fixtures/j313-kbd-backlight-adt.json, and renders the
-ACPI device include and the driver's generated header.  Sources for every
-value: docs/drivers/kbd-backlight/DESIGN.md.
+Every machine has one table, config/<machine>-kbd-backlight.json, and one
+ADT extract, tests/fixtures/<machine>-kbd-backlight-adt.json.  This module
+loads a table, cross-checks every hardware value against that machine's ADT
+and renders the machine's ACPI device include (with the KCFG package the
+driver reads at start).  The driver itself holds no machine data, so a port
+to another Mac adds a table and an ADT extract.  Sources:
+docs/drivers/kbd-backlight/DESIGN.md (PORTABILITY).
 """
 
 from __future__ import annotations
@@ -13,11 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "config" / "j313-kbd-backlight.json"
-ADT_FIXTURE = ROOT / "tests" / "fixtures" / "j313-kbd-backlight-adt.json"
-ASL_OUT = ROOT / "drivers" / "apple-kbd-backlight" / "acpi" / "J313AppleKbdBacklight.asl.inc"
-HEADER_OUT = (ROOT / "drivers" / "apple-kbd-backlight" / "windows" / "include"
-              / "j313_kbd_backlight.generated.h")
+CONFIG_DIR = ROOT / "config"
+FIXTURE_DIR = ROOT / "tests" / "fixtures"
+ASL_DIR = ROOT / "drivers" / "apple-kbd-backlight" / "acpi"
+
+CONTRACT_VERSION = 2
+# PWM IP kinds understood by the driver core (kbdbl_core.h KBDBL_PWM_IP_*).
+PWM_IPS = {"s5l8920x-fpwm": {"kind": 1, "mmio_size": 0x4000, "channels": 1,
+                             "adt_compatible": "fpwm,s5l8920x"}}
 
 
 class ContractError(ValueError):
@@ -26,9 +32,14 @@ class ContractError(ValueError):
 
 @dataclass(frozen=True)
 class Contract:
+    machine: str
+    soc: str
+    asl_include: str
     version: int
     hid: str
     device: str
+    pwm_ip: str
+    channel: int
     fpwm_base: int
     fpwm_size: int
     clock_hz: int
@@ -52,17 +63,50 @@ class Contract:
     def period_cycles(self) -> int:
         return (self.clock_hz + self.pwm_hz // 2) // self.pwm_hz
 
+    @property
+    def pwm_ip_kind(self) -> int:
+        return PWM_IPS[self.pwm_ip]["kind"]
+
+    def kcfg_words(self) -> list[int]:
+        """KCFG package, in kbdbl_core.h enum kbdbl_kcfg_word order."""
+        return [self.version, self.pwm_ip_kind, self.channel, self.fpwm_size,
+                self.clock_hz, self.pwm_hz, self.max_duty_permille,
+                self.default_level, self.dim_percent, self.idle_timeout_s,
+                self.width_um, self.height_um, self.depth_um,
+                self.update_interval_us]
+
+
+def machines() -> list[str]:
+    return sorted(p.name[:-len("-kbd-backlight.json")]
+                  for p in CONFIG_DIR.glob("*-kbd-backlight.json"))
+
+
+def config_path(machine: str) -> Path:
+    return CONFIG_DIR / f"{machine}-kbd-backlight.json"
+
+
+def fixture_path(machine: str) -> Path:
+    return FIXTURE_DIR / f"{machine}-kbd-backlight-adt.json"
+
+
+def asl_path(contract: Contract) -> Path:
+    return ASL_DIR / contract.asl_include
+
 
 def _int(value) -> int:
     return int(value, 0) if isinstance(value, str) else int(value)
 
 
-def load(config_path: Path = CONFIG) -> Contract:
-    raw = json.loads(Path(config_path).read_text())
+def load(machine_or_path: str | Path) -> Contract:
+    path = Path(machine_or_path)
+    if not path.suffix:
+        path = config_path(str(machine_or_path))
+    raw = json.loads(path.read_text())
     f, p, pol, la = raw["fpwm"], raw["pmgr"], raw["policy"], raw["lamparray"]
     c = Contract(
+        machine=raw["machine"], soc=raw["soc"], asl_include=raw["asl_include"],
         version=_int(raw["contract_version"]), hid=raw["acpi_hid"],
-        device=raw["acpi_device"],
+        device=raw["acpi_device"], pwm_ip=f["pwm_ip"], channel=_int(f["channel"]),
         fpwm_base=_int(f["base"]), fpwm_size=_int(f["size"]),
         clock_hz=_int(f["clock_hz"]), pwm_hz=_int(f["pwm_hz"]),
         pmgr_device=p["device"], pmgr_device_id=_int(p["device_id"]),
@@ -83,14 +127,19 @@ def load(config_path: Path = CONFIG) -> Contract:
 def validate(c: Contract) -> None:
     def need(cond: bool, message: str) -> None:
         if not cond:
-            raise ContractError(message)
+            raise ContractError(f"{c.machine}: {message}")
 
-    need(c.version == 1, "unsupported contract_version")
-    need(len(c.hid) == 8 and c.hid.startswith("APPL"), "ACPI _HID must be APPLxxxx")
+    need(c.version == CONTRACT_VERSION, "unsupported contract_version")
+    need(c.machine.isalnum() and c.machine.islower(), "machine id must be lower-case alnum")
+    need(c.asl_include.endswith(".asl.inc"), "asl_include must be an .asl.inc name")
+    need(c.hid == "APPL0005", "keyboard backlight _HID is APPL0005 on every machine")
     need(len(c.device) == 4 and c.device.isalnum() and c.device.isupper(),
          "ACPI device name must be 4 upper-case characters")
-    need(c.fpwm_base % 0x4000 == 0, "FPWM base must be 16 KiB aligned")
-    need(c.fpwm_size == 0x4000, "FPWM window must be exactly 16 KiB")
+    need(c.pwm_ip in PWM_IPS, f"unknown PWM IP {c.pwm_ip}")
+    ip = PWM_IPS.get(c.pwm_ip, {"mmio_size": 0, "channels": 0})
+    need(0 <= c.channel < ip["channels"], "channel not driven by this PWM IP")
+    need(c.fpwm_size == ip["mmio_size"], "PWM window size differs from the IP")
+    need(c.fpwm_base % c.fpwm_size == 0 if c.fpwm_size else False, "PWM base misaligned")
     need(1_000_000 <= c.clock_hz <= 200_000_000, "clock_hz out of range")
     need(100 <= c.pwm_hz <= 1_000_000, "pwm_hz out of range")
     need(c.period_cycles >= 16, "PWM period below 16 clock cycles")
@@ -106,27 +155,34 @@ def validate(c: Contract) -> None:
         need(0 < value <= 0x7FFFFFFF, f"{name} out of range")
 
 
-def check_against_adt(c: Contract, fixture_path: Path = ADT_FIXTURE) -> None:
-    """Every hardware value must equal the live-J313 ADT extract."""
-    adt = json.loads(Path(fixture_path).read_text())
+def _translate(adt: dict, child_addr: int) -> int | None:
+    for child, parent, length in adt["arm_io_ranges"]:
+        child, parent, length = int(child, 16), int(parent, 16), int(length, 16)
+        if child <= child_addr < child + length:
+            return parent + (child_addr - child)
+    return None
+
+
+def check_against_adt(c: Contract, fixture: Path | None = None) -> None:
+    """Every hardware value must equal this machine's ADT extract."""
+    adt = json.loads(Path(fixture or fixture_path(c.machine)).read_text())
 
     def need(cond: bool, message: str) -> None:
         if not cond:
-            raise ContractError("ADT mismatch: " + message)
+            raise ContractError(f"{c.machine}: ADT mismatch: {message}")
 
     fpwm, kbd, pmgr = adt["fpwm"], adt["kbd_backlight"], adt["pmgr"]
     child_base, size = (int(x, 16) for x in fpwm["reg"])
-    translated = None
-    for child, parent, length in adt["arm_io_ranges"]:
-        child, parent, length = int(child, 16), int(parent, 16), int(length, 16)
-        if child <= child_base < child + length:
-            translated = parent + (child_base - child)
-    need(translated == c.fpwm_base, "FPWM base")
-    need(size == c.fpwm_size, "FPWM size")
-    need("fpwm,s5l8920x" in fpwm["compatible"], "FPWM compatible")
+    need(_translate(adt, child_base) == c.fpwm_base, "PWM base")
+    need(size == c.fpwm_size, "PWM size")
+    need(PWM_IPS[c.pwm_ip]["adt_compatible"] in fpwm["compatible"], "PWM compatible")
     need(kbd["default_hz"] == c.pwm_hz, "kbd-backlight default-hz")
-    need(kbd["reg"] == [0], "kbd-backlight channel must be 0")
-    need(fpwm["clock_gates"] == [c.pmgr_device_id], "FPWM clock-gates")
+    need(kbd["reg"] == [c.channel], "kbd-backlight channel")
+    need(fpwm["clock_gates"] == [c.pmgr_device_id], "PWM clock-gates")
+    # macOS never exceeds the machine's nits-to-pwm table (DESIGN.md).
+    table = kbd["nits_to_pwm_percentage_part1_q16"] + kbd["nits_to_pwm_percentage_part2_q16"]
+    need(round(max(table) / 65536 * 10) == c.max_duty_permille,
+         "max_duty_permille must equal the nits-to-pwm table maximum")
     devices = {d["name"]: d for d in pmgr["devices"]}
     need(c.pmgr_device in devices, "PMGR device entry")
     dev = devices[c.pmgr_device]
@@ -134,14 +190,8 @@ def check_against_adt(c: Contract, fixture_path: Path = ADT_FIXTURE) -> None:
     need(dev["parents"] == [0, 0], "PMGR device must have no parent domain")
     reg_index, offset, _mask = pmgr["ps_regs"][dev["psreg"]]
     need(reg_index == 0, "PMGR PS register block")
-    base = int(pmgr["reg0"][0], 16)
-    ps_child = base + offset + dev["addr_offset"] * 8
-    ps_translated = None
-    for child, parent, length in adt["arm_io_ranges"]:
-        child, parent, length = int(child, 16), int(parent, 16), int(length, 16)
-        if child <= ps_child < child + length:
-            ps_translated = parent + (ps_child - child)
-    need(ps_translated == c.ps_register, "PMGR PS register address")
+    ps_child = int(pmgr["reg0"][0], 16) + offset + dev["addr_offset"] * 8
+    need(_translate(adt, ps_child) == c.ps_register, "PMGR PS register address")
 
 
 def _qword(base: int, size: int) -> str:
@@ -154,10 +204,13 @@ def _qword(base: int, size: int) -> str:
 
 
 def render_asl(c: Contract) -> str:
-    return f"""// Generated by tools/generate_kbd_backlight_contract.py; do not edit.
-// J313 keyboard backlight: FPWM1 channel 0 (ADT /arm-io/fpwm/kbd-backlight).
+    words = ",\n            ".join(str(w) for w in c.kcfg_words())
+    return f"""// Generated by tools/generate_kbd_backlight_contract.py from
+// config/{c.machine}-kbd-backlight.json; do not edit.
+// Keyboard backlight of {c.machine} ({c.soc}): {c.pwm_ip} channel {c.channel}.
 // Mu/ACPI owns the PMGR power domain {c.pmgr_device} (_PS0/_PS3); the
-// AppleKbdBacklight driver owns the FPWM registers in _CRS.
+// AppleKbdBacklight driver owns the PWM registers in _CRS and reads the
+// machine contract from KCFG.
 Device ({c.device})
 {{
     Name (_HID, "{c.hid}")
@@ -189,6 +242,14 @@ Device ({c.device})
     {{
         Return (PSAC)
     }}
+    // Machine contract: kbdbl_core.h enum kbdbl_kcfg_word order.
+    Method (KCFG, 0, NotSerialized)
+    {{
+        Return (Package ()
+        {{
+            {words}
+        }})
+    }}
     Method (_PS0, 0, Serialized)
     {{
         PSET (0x{c.ps_active:X})
@@ -206,43 +267,5 @@ Device ({c.device})
         Return (0x03)
     }}
     Name (_S0W, 0x03)
-    Name (_DSD, Package ()
-    {{
-        ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
-        Package ()
-        {{
-            Package () {{ "contract-version", {c.version} }},
-            Package () {{ "pwm-clock-hz", {c.clock_hz} }},
-            Package () {{ "pwm-hz", {c.pwm_hz} }},
-            Package () {{ "pwm-channel", 0 }},
-            Package () {{ "max-duty-permille", {c.max_duty_permille} }}
-        }}
-    }})
 }}
-"""
-
-
-def render_header(c: Contract) -> str:
-    return f"""/* Generated by tools/generate_kbd_backlight_contract.py; do not edit. */
-#ifndef J313_KBD_BACKLIGHT_GENERATED_H
-#define J313_KBD_BACKLIGHT_GENERATED_H
-
-#define J313_KBDBL_CONTRACT_VERSION {c.version}u
-#define J313_KBDBL_ACPI_HID "{c.hid}"
-#define J313_KBDBL_FPWM_BASE 0x{c.fpwm_base:x}ULL
-#define J313_KBDBL_FPWM_SIZE 0x{c.fpwm_size:x}u
-#define J313_KBDBL_CLOCK_HZ {c.clock_hz}u
-#define J313_KBDBL_PWM_HZ {c.pwm_hz}u
-#define J313_KBDBL_PERIOD_CYCLES {c.period_cycles}u
-#define J313_KBDBL_PS_ACTIVE 0x{c.ps_active:x}u
-#define J313_KBDBL_MAX_DUTY_PERMILLE {c.max_duty_permille}u
-#define J313_KBDBL_DEFAULT_LEVEL {c.default_level}u
-#define J313_KBDBL_DIM_PERCENT {c.dim_percent}u
-#define J313_KBDBL_IDLE_TIMEOUT_S {c.idle_timeout_s}u
-#define J313_KBDBL_WIDTH_UM {c.width_um}u
-#define J313_KBDBL_HEIGHT_UM {c.height_um}u
-#define J313_KBDBL_DEPTH_UM {c.depth_um}u
-#define J313_KBDBL_UPDATE_INTERVAL_US {c.update_interval_us}u
-
-#endif
 """
