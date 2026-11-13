@@ -539,8 +539,11 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
             "apple_agx_platform_provider.c",
         ):
             self.assertIn(provider, project)
+        # "render_job" meant the legacy shared apple_agx_render_job.c; the
+        # KMD's own render_job_timing/ahead/window.c (55b50c29c, EXP971) are
+        # admission sources.
         for forbidden in (
-            "m1n1", "render_job", r"..\windows\src",
+            "m1n1", "apple_agx_render_job.c", r"..\windows\src",
         ):
             self.assertNotIn(forbidden.lower(), project.lower())
 

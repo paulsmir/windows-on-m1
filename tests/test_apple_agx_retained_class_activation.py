@@ -9,9 +9,17 @@ SOURCE = ROOT / "drivers/apple-agx/render-admission/src/backend_platform_windows
 class RetainedClassActivationTests(unittest.TestCase):
     def test_command_arena_is_adopted_before_the_only_graph_map(self):
         source = SOURCE.read_text()
-        start = source.index("static unsigned char AdmissionRetainedActivate(")
-        end = source.index("static unsigned char AdmissionFirmwareCreateUat(", start)
-        body = source[start:end]
+        # fa4d7cf17 (warm firmware restart) moved the arena adoption and the
+        # graph map into AdmissionRetainedPublishGraph, shared by the cold
+        # activation (directly before it) and the warm restart.
+        start = source.index("static unsigned char AdmissionRetainedPublishGraph(")
+        activate = source.index("static unsigned char AdmissionRetainedActivate(", start)
+        end = source.index("static unsigned char AdmissionFirmwareCreateUat(", activate)
+        publish = source[start:activate]
+        cold = source[activate:source.index("\n}\n", activate) + 3]
+        self.assertIn("return AdmissionRetainedPublishGraph(", cold)
+        body = cold[:cold.index("return AdmissionRetainedPublishGraph(")] + publish
+        self.assertEqual(source[start:end].count("AppleAgxContext0BrokerMap("), 1)
         ordered = (
             "AGX_RR_ACTIVATE",
             "AGX_RR_ARENA_COMMAND",

@@ -47,6 +47,14 @@ static void AdmissionRenderCorrelationWorkerWindows(void *a,unsigned b,int c,uns
 static void AdmissionPlatformWorkerFinished(void *r){(void)r;}
 static int AdmissionGpuvaG3BeginJob(void *a,void *c,unsigned f){(void)a;(void)c;(void)f;return begin_result;}
 static int AdmissionPrepareG4Manager(void *r){(void)r;return prepare_result;}
+typedef long LONG;
+/* EXP971 job timing (55b50c29c) and the unmanaged init BM preparation are
+ * receipts/preparation outside this gate: timing is a no-op, InitBm succeeds. */
+enum { AdmissionJobPhaseBeginBefore, AdmissionJobPhaseBeginAfter, AdmissionJobPhaseBackendBefore };
+static void AdmissionJobTimingMarkWindows(void *r,unsigned f,int p){(void)r;(void)f;(void)p;}
+static void AdmissionJobTimingCpuWindows(void *r,unsigned f,int b){(void)r;(void)f;(void)b;}
+static int AdmissionPrepareUnmanagedInitBm(void *r){(void)r;return 1;}
+static unsigned long AdmissionPrepareFailureLine(void *r){(void)r;return 1u;}
 static int AppleAgxBackendRuntimeSubmit(void *r,void *s){(void)r;(void)s;++submitted;pending_at_submit=pending_notifications;return 0;}
 static void worker(struct adapter *adapter,struct runtime *runtime){
  ADMISSION_RENDER_CONTEXT c={(void*)1};

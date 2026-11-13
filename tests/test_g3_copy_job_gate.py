@@ -244,11 +244,21 @@ class CopyJobGate(unittest.TestCase):
 
     def test_active_context_follows_active_process(self):
         text = KMD.read_text()
-        begin = kmd_function(text, "AdmissionGpuvaG3BeginJob")
-        self.assertIn("state->ActiveProcess = process;\n    state->ActiveContext = context;", begin)
-        complete = kmd_function(text, "AdmissionGpuvaG3CompleteJobTimestamp")
-        self.assertIn("state->ActiveProcess = NULL;\n    state->ActiveContext = NULL;", complete)
-        self.assertEqual(text.count("state->ActiveProcess = NULL;"), 1)
+        # rc102 (AdmissionGpuvaG3AbortJob) and C1 de015f6fa (successor jobs)
+        # added a second clearing site and the successor promotion; each
+        # still moves ActiveContext together with ActiveProcess.
+        pair = lambda a, b: re.compile(re.escape("state->ActiveProcess = " + a + ";") +
+                                       r"\s*" + re.escape("state->ActiveContext = " + b + ";"))
+        # BeginJob delegates to BeginJobAs (rc102 43cf5fb4f, successor-aware body).
+        begin = kmd_function(text, "AdmissionGpuvaG3BeginJobAs")
+        self.assertRegex(begin, pair("process", "context"))
+        for name in ("AdmissionGpuvaG3CompleteJobTimestamp", "AdmissionGpuvaG3AbortJob"):
+            body = kmd_function(text.replace("_Use_decl_annotations_ VOID ", "NTSTATUS "), name)
+            self.assertRegex(body, pair("NULL", "NULL"), name)
+            self.assertRegex(body, r"state->ActiveProcess = state->SuccessorProcess;\s*"
+                             r"state->SuccessorProcess = NULL;\s*"
+                             r"state->ActiveContext = state->SuccessorContext;", name)
+        self.assertEqual(text.count("state->ActiveProcess = NULL;"), 2)
 
     def test_umd_proof_follows_the_last_use_wait(self):
         text = UMD.read_text()

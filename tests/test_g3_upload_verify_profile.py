@@ -18,7 +18,8 @@ class UploadVerificationProfileTests(unittest.TestCase):
             "g3_vidmm_replay", ROOT / "tests/g3_vidmm_replay.py")
         replay = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(replay)
-        body = replay.body(SOURCE.read_text(), "AdmissionGpuvaG3BeginJob")
+        # The BeginJob body moved into BeginJobAs (rc102 depth-2 job window, 43cf5fb4f).
+        body = replay.body(SOURCE.read_text(), "AdmissionGpuvaG3BeginJobAs")
         header = HEADER.read_text()
         self.assertRegex(header, r"(?m)^#define ADMISSION_G3_VERIFY_UPLOADS_ON_BEGIN_JOB 0$")
         for enabled in (0, 1):
