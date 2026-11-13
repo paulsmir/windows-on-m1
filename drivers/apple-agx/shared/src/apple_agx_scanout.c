@@ -650,6 +650,7 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
   APPLE_AGX_SCANOUT_U64 receipt = 0ULL;
   APPLE_AGX_SCANOUT_U32 broker_result = 0u;
   APPLE_AGX_SCANOUT_U32 state = 0u;
+  APPLE_AGX_SCANOUT_U32 dark = 0u;
   APPLE_AGX_SCANOUT_RESULT result;
 
   if (Client == APPLE_AGX_SCANOUT_NULL || Sequence == APPLE_AGX_SCANOUT_NULL ||
@@ -674,6 +675,17 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
       state != APPLE_AGX_SCANOUT_STATE_READY &&
       state != APPLE_AGX_SCANOUT_STATE_ACTIVE)
     return AppleAgxScanoutNotQualified;
+  /* B1: a blanked panel in ACTIVE only stores the target (nothing is
+   * replayed until the next present).  Read only with the capability, so a
+   * broker without it sees exactly the C1 access sequence. */
+  if (state == APPLE_AGX_SCANOUT_STATE_ACTIVE &&
+      AppleAgxScanoutDisplayPowerAdvertised(Client)) {
+    if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_PANEL_DARK,
+                               &dark))
+      return AppleAgxScanoutTransportFailed;
+    if (dark != 0u)
+      state = APPLE_AGX_SCANOUT_STATE_READY;
+  }
   result = AppleAgxScanoutTakeSequence(Client, &sequence);
   if (result != AppleAgxScanoutOk)
     return result;
@@ -699,6 +711,100 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
   }
   *Sequence = sequence;
   if (state != APPLE_AGX_SCANOUT_STATE_ACTIVE) {
+    /* Stored: the broker answers with the terminal receipt at once. */
+    return receipt == sequence ? AppleAgxScanoutOk
+                               : AppleAgxScanoutInconsistentReceipt;
+  }
+  Client->PendingPresentSequence = sequence;
+  Client->PresentPending = APPLE_AGX_SCANOUT_TRUE;
+  *SwapPending = APPLE_AGX_SCANOUT_TRUE;
+  return AppleAgxScanoutOk;
+}
+
+/* ---- B1 display power (step A: blank only) ---- */
+
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutDisplayPowerAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client) {
+  return Client != APPLE_AGX_SCANOUT_NULL && Client->Qualified &&
+                 Client->AbiVersion == APPLE_AGX_SCANOUT_ABI_VERSION_V2 &&
+                 (Client->Capabilities &
+                  APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES) ==
+                     APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES &&
+                 (Client->Capabilities &
+                  APPLE_AGX_SCANOUT_CAP_DISPLAY_POWER) != 0u
+             ? APPLE_AGX_SCANOUT_TRUE
+             : APPLE_AGX_SCANOUT_FALSE;
+}
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueDisplayPower(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Argument,
+    APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending) {
+  APPLE_AGX_SCANOUT_U64 sequence;
+  APPLE_AGX_SCANOUT_U64 receipt = 0ULL;
+  APPLE_AGX_SCANOUT_U32 broker_result = 0u;
+  APPLE_AGX_SCANOUT_U32 state = 0u;
+  APPLE_AGX_SCANOUT_U32 power = 0u;
+  APPLE_AGX_SCANOUT_U32 dark = 0u;
+  APPLE_AGX_SCANOUT_BOOL swap;
+  APPLE_AGX_SCANOUT_RESULT result;
+
+  if (Client == APPLE_AGX_SCANOUT_NULL || Sequence == APPLE_AGX_SCANOUT_NULL ||
+      SwapPending == APPLE_AGX_SCANOUT_NULL)
+    return AppleAgxScanoutInvalidArgument;
+  *Sequence = 0ULL;
+  *SwapPending = APPLE_AGX_SCANOUT_FALSE;
+  if (Argument != APPLE_AGX_SCANOUT_DISPLAY_ON &&
+      Argument != APPLE_AGX_SCANOUT_DISPLAY_BLANK)
+    return AppleAgxScanoutInvalidArgument;
+  if (!Client->Qualified)
+    return AppleAgxScanoutNotQualified;
+  if (!AppleAgxScanoutDisplayPowerAdvertised(Client))
+    return AppleAgxScanoutMissingCapabilities;
+  if (Client->PresentPending)
+    return AppleAgxScanoutBusy;
+  /* The caller owns every broker state change (its gate is held), so the
+   * registers read here are the ones the command meets. */
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_STATE, &state))
+    return AppleAgxScanoutTransportFailed;
+  if (state == APPLE_AGX_SCANOUT_STATE_PENDING ||
+      state == APPLE_AGX_SCANOUT_STATE_QUIESCING)
+    return AppleAgxScanoutBusy;
+  if (state != APPLE_AGX_SCANOUT_STATE_READY &&
+      state != APPLE_AGX_SCANOUT_STATE_ACTIVE)
+    return AppleAgxScanoutNotQualified;
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_DISPLAY_POWER,
+                             &power) ||
+      !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_PANEL_DARK, &dark))
+    return AppleAgxScanoutTransportFailed;
+  swap = Argument == APPLE_AGX_SCANOUT_DISPLAY_BLANK &&
+                 power != APPLE_AGX_SCANOUT_DISPLAY_BLANK && dark == 0u
+             ? APPLE_AGX_SCANOUT_TRUE
+             : APPLE_AGX_SCANOUT_FALSE;
+  result = AppleAgxScanoutTakeSequence(Client, &sequence);
+  if (result != AppleAgxScanoutOk)
+    return result;
+  if (!AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_DISPLAY_POWER,
+                              Argument) ||
+      !AppleAgxScanoutWrite64(Client, APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE,
+                              sequence) ||
+      !AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_COMMAND,
+                              APPLE_AGX_SCANOUT_CMD_DISPLAY_POWER))
+    return AppleAgxScanoutTransportFailed;
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_RESULT,
+                             &broker_result) ||
+      !AppleAgxScanoutRead64(Client, APPLE_AGX_SCANOUT_REG_RECEIPT_SEQUENCE,
+                             &receipt))
+    return AppleAgxScanoutTransportFailed;
+  Client->LastBrokerResult = broker_result;
+  if (broker_result != APPLE_AGX_SCANOUT_BROKER_OK) {
+    if (receipt == sequence)
+      return AppleAgxScanoutBrokerRejected;
+    if (broker_result == APPLE_AGX_SCANOUT_BROKER_BUSY)
+      return AppleAgxScanoutBusy;
+    return AppleAgxScanoutMapBrokerResult(broker_result);
+  }
+  *Sequence = sequence;
+  if (!swap) {
     /* Stored: the broker answers with the terminal receipt at once. */
     return receipt == sequence ? AppleAgxScanoutOk
                                : AppleAgxScanoutInconsistentReceipt;

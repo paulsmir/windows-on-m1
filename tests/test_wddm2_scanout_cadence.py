@@ -29,10 +29,13 @@ typedef int NTSTATUS,APPLE_AGX_FIXED_PANEL_RESULT;
 #define AppleAgxFixedPanelPresentPending 1
 #define ADMISSION_MEMORY_LOCAL_SEGMENT 2
 typedef struct {int SourceVisible;} ADMISSION_CONTEXT;
-typedef struct {int IrqEnabled,Stopping,PresentGate,Panel,PendingValid,DeferredFormat;
+typedef struct {int IrqEnabled,Stopping,PresentGate,Panel,PendingValid,DeferredFormat,DisplayDark;
  LONG64 DeferredPrimaryAddress,PendingPhysicalAddress,PendingSequence,PendingQueuedTime100ns;} ADMISSION_SCANOUT_RUNTIME;
 static ADMISSION_SCANOUT_RUNTIME r;
-static unsigned calls,clock_calls,mpo_takes;
+static unsigned calls,clock_calls,mpo_takes,last_primary_notes;
+/* B1: the queued primary is remembered for the unblank resume. */
+static void AdmissionScanoutNoteLastPrimary(ADMISSION_SCANOUT_RUNTIME*p,APPLE_AGX_U64 o,LONG64 a,int f){
+ assert(p==&r && o==42 && a==0x123000 && f==1);++last_primary_notes;}
 /* S2: the tagged MPO identity moves with the queued flip (V2 kind). */
 #define ADMISSION_SCANOUT_MPO_KIND_V2 0
 static void AdmissionScanoutTakeNextMpo(ADMISSION_SCANOUT_RUNTIME*p,int k){
@@ -53,10 +56,13 @@ static int AppleAgxFixedPanelQueuePresent(int*p,int s,APPLE_AGX_U64 o,APPLE_AGX_
 int main(void){
  ADMISSION_CONTEXT c={1}; r.IrqEnabled=1;r.DeferredPrimaryAddress=0x123000;r.DeferredFormat=1;
  assert(AdmissionScanoutQueueDeferred(&c)==0);
- assert(calls==1 && clock_calls==1 && r.PendingSequence==99 && r.PendingValid && mpo_takes==1);
+ assert(calls==1 && clock_calls==1 && r.PendingSequence==99 && r.PendingValid && mpo_takes==1 && last_primary_notes==1);
  assert(AdmissionScanoutQueueDeferred(&c)==STATUS_DEVICE_BUSY);
  c.SourceVisible=0;assert(AdmissionScanoutQueueDeferred(&c)==0);
  assert(calls==1 && clock_calls==1);
+ /* B1: a blanked panel keeps the deferred flip (no broker access). */
+ c.SourceVisible=1;r.PresentGate=0;r.DisplayDark=1;assert(AdmissionScanoutQueueDeferred(&c)==0);
+ assert(calls==1 && clock_calls==1 && r.PresentGate==0);
  return 0;
 }
 """

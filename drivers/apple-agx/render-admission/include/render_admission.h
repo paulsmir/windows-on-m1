@@ -3,6 +3,7 @@
 
 #include "apple_agx_vsync.h"
 #include "apple_agx_brightness.h"
+#include "apple_agx_display_power.h"
 
 #include <ntddk.h>
 #include <windef.h>
@@ -378,6 +379,58 @@ typedef struct _ADMISSION_BRIGHTNESS {
   UCHAR Level;
   ADMISSION_BRIGHTNESS_RECEIPT Receipt;
 } ADMISSION_BRIGHTNESS;
+/* B1 step A: display power (display_power_windows.c).  The one video
+ * output child dxgkrnl enumerates (display.c QueryChildRelations). */
+#define ADMISSION_DISPLAY_CHILD_UID 0u
+/* Wom1DisplayPower, published at PASSIVE_LEVEL after every child
+ * SetPowerState, source visibility change and ACPI event.  Receipt only. */
+#define ADMISSION_DISPLAY_POWER_RECEIPT_VERSION 1u
+#define ADMISSION_DISPLAY_POWER_EVENTS 32u
+/* Event kinds: the DDI input, or the broker transition it caused. */
+#define ADMISSION_DISPLAY_POWER_EVENT_CHILD_POWER 1u  /* Argument D-state, Detail POWER_ACTION */
+#define ADMISSION_DISPLAY_POWER_EVENT_VISIBILITY 2u   /* Argument visible */
+#define ADMISSION_DISPLAY_POWER_EVENT_LID 3u          /* Argument raw lid argument */
+#define ADMISSION_DISPLAY_POWER_EVENT_ACPI_OTHER 4u   /* Argument event type, Detail event */
+#define ADMISSION_DISPLAY_POWER_EVENT_TRANSITION 5u   /* Argument submit outcome, Detail action */
+#define ADMISSION_DISPLAY_POWER_EVENT_LATCH 6u        /* the blank swap latched */
+typedef struct _ADMISSION_DISPLAY_POWER_EVENT {
+  ULONG Ordinal;
+  ULONG Kind;
+  ULONG Argument;
+  ULONG Detail;
+  /* APPLE_AGX_DISPLAY_POWER_STATE before | after << 8. */
+  ULONG States;
+  ULONG TimeMs;
+} ADMISSION_DISPLAY_POWER_EVENT;
+typedef struct _ADMISSION_DISPLAY_POWER_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Broker CAP_DISPLAY_POWER on the running scan-out, machine state,
+   * monitor-off request and source visibility as last seen. */
+  volatile LONG Supported, State, MonitorOff, SourceVisible;
+  /* DDI inputs: child SetPowerState calls (refused: other UID or D-state,
+   * capability only), visibility changes, lid and other ACPI events. */
+  volatile LONG ChildCalls, ChildRefusals, VisibilityCalls;
+  volatile LONG LidEvents, LastLid, OtherAcpiEvents, LastAcpiType, LastAcpiEvent;
+  /* Broker commands by outcome (ADMISSION_DISPLAY_POWER_SUBMIT_*). */
+  volatile LONG Blanks, Ons, Stored, Pending, Latches, Busy, Failed;
+  volatile LONG Transitions, Unexpected, Events;
+  ADMISSION_DISPLAY_POWER_EVENT Ring[ADMISSION_DISPLAY_POWER_EVENTS];
+} ADMISSION_DISPLAY_POWER_RECEIPT;
+/* Outcome of one DISPLAY_POWER through the scan-out runtime. */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_FAILED 0u
+#define ADMISSION_DISPLAY_POWER_SUBMIT_STORED 1u  /* receipt at once */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_PENDING 2u /* blank swap until latch */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_BUSY 3u    /* nothing queued */
+/* Lock (KMUTEX, PASSIVE_LEVEL) serializes the DDI inputs and guards
+ * Machine and Receipt; ScanoutGeneration counts scan-out starts (a new
+ * scan-out starts lit: the machine restarts in On). */
+typedef struct _ADMISSION_DISPLAY_POWER {
+  KMUTEX Lock;
+  APPLE_AGX_DISPLAY_POWER Machine;
+  volatile LONG ScanoutGeneration;
+  LONG SeenGeneration;
+  ADMISSION_DISPLAY_POWER_RECEIPT Receipt;
+} ADMISSION_DISPLAY_POWER;
 /* HOLD-2 receipt: Wom1MpoTiming, the last ADMISSION_MPO_TIMING_ENTRIES Set3
  * outcomes, commits (by source) and latches with QPC, CPU and IRQL. */
 #define ADMISSION_MPO_TIMING_VERSION 1u
@@ -1360,6 +1413,8 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
   /* C1 step 3: brightness interface (brightness_windows.c). */
   ADMISSION_BRIGHTNESS Brightness;
+  /* B1 step A: display power (display_power_windows.c). */
+  ADMISSION_DISPLAY_POWER DisplayPower;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -2792,6 +2847,46 @@ ULONG AdmissionScanoutBrightnessSubmit(_Inout_ ADMISSION_CONTEXT *Context,
                                        _In_ ULONG Mnits);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN AdmissionScanoutBrightnessTakeLatch(_Inout_ ADMISSION_CONTEXT *Context);
+/* B1 step A (display_power_windows.c).  Without the broker capability every
+ * DDI below answers exactly as before (SetPowerState SUCCESS,
+ * NotifyAcpiEvent NOT_SUPPORTED) and only the receipt is recorded. */
+VOID AdmissionDisplayPowerInitialize(_Inout_ ADMISSION_CONTEXT *Context);
+/* DxgkDdiSetPowerState for a DeviceUid other than DISPLAY_ADAPTER_HW_ID. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionDisplayPowerSetChild(_In_opt_ ADMISSION_CONTEXT *Context,
+                                       _In_ ULONG DeviceUid,
+                                       _In_ DEVICE_POWER_STATE DevicePowerState,
+                                       _In_ POWER_ACTION ActionType);
+/* After DxgkDdiSetVidPnSourceVisibility updated Context->SourceVisible. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerVisibility(_Inout_ ADMISSION_CONTEXT *Context,
+                                     _In_ BOOLEAN Visible);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionDisplayPowerAcpiEvent(_In_opt_ ADMISSION_CONTEXT *Context,
+                                        _In_ DXGK_EVENT_TYPE EventType,
+                                        _In_ ULONG Event,
+                                        _In_opt_ PVOID Argument,
+                                        _Out_opt_ PULONG AcpiFlags);
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordDisplayPower(_In_ ADMISSION_CONTEXT *Context);
+/* Scan-out runtime side (scanout_windows.c). */
+BOOLEAN AdmissionScanoutDisplayPowerAdvertised(_In_ ADMISSION_CONTEXT *Context);
+/* One DISPLAY_POWER (APPLE_AGX_SCANOUT_DISPLAY_*) under the present gate;
+ * BLANK first defers every new flip.  ADMISSION_DISPLAY_POWER_SUBMIT_*. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionScanoutDisplayPowerSubmit(_Inout_ ADMISSION_CONTEXT *Context,
+                                         _In_ ULONG Argument);
+/* TRUE once when the ISR saw the blank swap latch; waits up to WaitMs for a
+ * pending one.  PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionScanoutDisplayPowerTakeLatch(_Inout_ ADMISSION_CONTEXT *Context,
+                                              _In_ ULONG WaitMs);
+/* Shown FALSE: flips are deferred; TRUE: flips reach the broker again and
+ * the deferred (or resumed) primary is queued when the source is visible.
+ * PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutDisplayPowerShow(_Inout_ ADMISSION_CONTEXT *Context,
+                                      _In_ BOOLEAN Shown);
 /* C1 step 1: records one DxgkDdiQueryInterface request and the status it
  * is answered with; publishes Wom1QueryInterface at PASSIVE_LEVEL. */
 _IRQL_requires_(PASSIVE_LEVEL)

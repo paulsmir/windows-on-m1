@@ -74,6 +74,18 @@ typedef unsigned long long APPLE_AGX_SCANOUT_U64;
   ((APPLE_AGX_SCANOUT_U32)(Range) & 0xffffu)
 #define APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MAX_NITS(Range)                   \
   ((APPLE_AGX_SCANOUT_U32)(Range) >> 16u)
+/* B1 display power, step A (m1n1 gpu/b1-display-power,
+ * src/hv_agx_scanout_broker.h; values only).  Optional capability, no
+ * negotiation, same ABI bump as C1; REG_DISPLAY_POWER and REG_PANEL_DARK
+ * exist only on a broker that advertises it (a broker without the bit
+ * refuses 0x150.. and answers command 6 INVALID_COMMAND), so this client
+ * touches them only after the bit was read set
+ * (AppleAgxScanoutDisplayPowerAdvertised). */
+#define APPLE_AGX_SCANOUT_CAP_DISPLAY_POWER (1u << 11u)
+#define APPLE_AGX_SCANOUT_DISPLAY_POWER_MMIO_SIZE 0x160u
+/* REG_DISPLAY_POWER values (the CMD_DISPLAY_POWER argument). */
+#define APPLE_AGX_SCANOUT_DISPLAY_ON 0u
+#define APPLE_AGX_SCANOUT_DISPLAY_BLANK 1u
 /* REG_ACTIVE_LAYERS bits. */
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT0 (1u << 0u)
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT1 (1u << 1u)
@@ -150,6 +162,14 @@ typedef enum _APPLE_AGX_SCANOUT_REGISTER {
   APPLE_AGX_SCANOUT_REG_BRIGHTNESS_RANGE = 0x148u,
   /* ro: the level the firmware published at boot; 0 = never seen. */
   APPLE_AGX_SCANOUT_REG_BOOT_MNITS = 0x14cu,
+  /* ---- B1: CAP_DISPLAY_POWER only; all u32 ---- */
+  /* rw: a write stages the CMD_DISPLAY_POWER argument; a read returns the
+   * committed state (DISPLAY_ON / DISPLAY_BLANK). */
+  APPLE_AGX_SCANOUT_REG_DISPLAY_POWER = 0x150u,
+  /* ro: 1 from the applied blank swap until the next applied present or
+   * layer commit (also after ON), else 0.  While it reads 1, ACTIVE
+   * SET_BRIGHTNESS and BLANK are stored with the receipt at once. */
+  APPLE_AGX_SCANOUT_REG_PANEL_DARK = 0x154u,
 } APPLE_AGX_SCANOUT_REGISTER;
 
 /* Field offsets inside one V3 layer record (little-endian). */
@@ -183,6 +203,14 @@ typedef enum _APPLE_AGX_SCANOUT_COMMAND {
    * changed, completed by the V2 receipt and latch like a present; BUSY
    * while a request is pending or the last swap has not latched. */
   APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS = 5u,
+  /* B1: REG_DISPLAY_POWER argument.  BLANK on a lit panel (REG_DISPLAY_POWER
+   * ON and REG_PANEL_DARK 0, READY or ACTIVE): one clear swap (no surface,
+   * backlight off), completed by the V2 receipt and latch like a present.
+   * BLANK on a dark panel and ON: receipt at once, no swap.  Terminal
+   * INVALID_POOL while UNREGISTERED; BUSY while a request is pending or the
+   * last swap has not latched.  While BLANK, PRESENT and COMMIT_LAYERS are
+   * refused with DISPLAY_BLANK. */
+  APPLE_AGX_SCANOUT_CMD_DISPLAY_POWER = 6u,
 } APPLE_AGX_SCANOUT_COMMAND;
 
 typedef enum _APPLE_AGX_SCANOUT_STATE {
@@ -221,6 +249,8 @@ typedef enum _APPLE_AGX_SCANOUT_BROKER_RESULT {
   APPLE_AGX_SCANOUT_BROKER_LAYER_SAME_SURFACE = 22u,
   APPLE_AGX_SCANOUT_BROKER_LAYER_OVERLAP = 23u,
   APPLE_AGX_SCANOUT_BROKER_SLOT1_LATCHED = 24u,
+  /* B1: PRESENT or COMMIT_LAYERS while REG_DISPLAY_POWER reads BLANK. */
+  APPLE_AGX_SCANOUT_BROKER_DISPLAY_BLANK = 25u,
 } APPLE_AGX_SCANOUT_BROKER_RESULT;
 
 typedef enum _APPLE_AGX_SCANOUT_RESULT {
@@ -374,6 +404,22 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadBrightness(
  * NotQualified for a broker state that takes no brightness (FAILED). */
 APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Mnits,
+    APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending);
+/* B1.  Advertised: qualified V2 broker with the V2 present capabilities
+ * and CAP_DISPLAY_POWER in the capabilities Qualify read; no MMIO. */
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutDisplayPowerAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client);
+/* Reads REG_STATE, REG_DISPLAY_POWER and REG_PANEL_DARK, stages Argument
+ * (DISPLAY_ON / DISPLAY_BLANK), writes the sequence and DISPLAY_POWER, then
+ * reads RESULT and RECEIPT_SEQUENCE once.  The outcome is predicted from
+ * the registers read before the command (the caller owns every broker state
+ * change): *SwapPending TRUE only for BLANK on a lit panel, tracked exactly
+ * like QueuePresent until its latch (ConsumeInterrupt clears it); otherwise
+ * Ok means stored (receipt == sequence).  Busy: anything outstanding
+ * (client or broker), nothing queued.  NotQualified for UNREGISTERED or
+ * FAILED (no command).  InvalidArgument for any other Argument (no MMIO). */
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueDisplayPower(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Argument,
     APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending);
 
 #endif /* APPLE_AGX_SCANOUT_H */

@@ -222,6 +222,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
   RtlZeroMemory(context, sizeof(*context));
   AdmissionObjectsInitializeAdapter(&context->ObjectAdapter);
   AdmissionBrightnessInitialize(context);
+  AdmissionDisplayPowerInitialize(context);
   context->Win32BootGeneration = (ULONG)KeQueryInterruptTime();
   if (context->Win32BootGeneration == 0u)
     context->Win32BootGeneration = 1u;
@@ -1237,6 +1238,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDispatchIoRequest(
 _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPowerState(
     PVOID MiniportDeviceContext, ULONG DeviceUid,
     DEVICE_POWER_STATE DevicePowerState, POWER_ACTION ActionType) {
+  /* B1 step A: a child (monitor) D-state drives the display power state
+   * (display_power_windows.c); the adapter case below is unchanged. */
+  if (DeviceUid != DISPLAY_ADAPTER_HW_ID)
+    return AdmissionDisplayPowerSetChild(
+        (ADMISSION_CONTEXT *)MiniportDeviceContext, DeviceUid,
+        DevicePowerState, ActionType);
   UNREFERENCED_PARAMETER(MiniportDeviceContext);
   UNREFERENCED_PARAMETER(DeviceUid);
   UNREFERENCED_PARAMETER(DevicePowerState);

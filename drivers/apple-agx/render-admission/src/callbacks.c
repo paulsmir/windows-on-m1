@@ -13,16 +13,15 @@
     return STATUS_NOT_SUPPORTED;                                              \
   }
 
+/* B1 step A: a lid power-state event is recorded and, with the broker
+ * display-power capability, accepted; everything else is NOT_SUPPORTED as
+ * before (display_power_windows.c).  AcpiFlags is always 0. */
 _Use_decl_annotations_ NTSTATUS AdmissionDdiNotifyAcpiEvent(
     PVOID MiniportDeviceContext, DXGK_EVENT_TYPE EventType, ULONG Event,
     PVOID Argument, PULONG AcpiFlags) {
-  UNUSED(MiniportDeviceContext);
-  UNUSED(EventType);
-  UNUSED(Event);
-  UNUSED(Argument);
-  if (AcpiFlags != NULL)
-    *AcpiFlags = 0;
-  return STATUS_NOT_SUPPORTED;
+  return AdmissionDisplayPowerAcpiEvent(
+      (ADMISSION_CONTEXT *)MiniportDeviceContext, EventType, Event, Argument,
+      AcpiFlags);
 }
 
 /* C1: DXGK_BRIGHTNESS_INTERFACE v1/v2 when the broker advertises

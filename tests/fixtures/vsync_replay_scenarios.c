@@ -46,4 +46,19 @@ assert(commit_latch_calls==c0+1&&dpcs>d0);
 fakeIrql=2;AdmissionDdiDpcRoutine(&c);fakeIrql=0;assert(brightness_dpcs>0);
 r.Panel.Ownership=AppleAgxFixedPanelUnregistered;assert(AdmissionScanoutStop(&c)==0&&freed);}
 puts("C1 brightness latch frees the gate without a flip PASS");
+/* B1: the blank swap holds the gate until its own latch; that latch frees
+ * the gate, reports no flip, keeps the active flip, takes slot 1 off and
+ * leaves the latch for the PASSIVE owner.  Teardown waits for it. */
+setup(&c,&r);assert(finish_start(&c,&r)==0);AdmissionScanoutControlInterrupt(&c,1);pending(&r,2,0x1500110000LL);AdmissionScanoutInterrupt(&c);assert(!r.PendingValid&&!r.PresentGate);
+{unsigned n0=notifications,c0=commit_latch_calls;ULONGLONG active=r.Timeline.ActiveSequence;LONG64 address=last_address;
+r.PresentGate=1;r.DisplayDark=1;r.Slot1Shown=1;r.DisplayPowerSequence=3;r.DisplayPowerPending=1;r.Panel.Scanout.PresentPending=1;r.Panel.Scanout.PendingPresentSequence=3;
+irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=2;AdmissionScanoutInterrupt(&c);assert(r.DisplayPowerPending&&r.PresentGate&&!r.DisplayPowerLatchSeen&&!r.Faulted);
+assert(AdmissionScanoutStop(&c)==STATUS_DEVICE_BUSY&&!freed);
+irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=3;AdmissionScanoutInterrupt(&c);
+assert(!r.DisplayPowerPending&&!r.DisplayPowerSequence&&!r.PresentGate&&r.DisplayPowerLatchSeen==1&&r.DisplayPowerLatches==1);
+assert(!r.Slot1Shown&&r.DisplayDark==1&&!r.BrightnessLatchSeen);
+assert(!r.Panel.Scanout.PresentPending&&!r.Faulted&&notifications==n0&&last_address==address&&r.Timeline.ActiveSequence==active);
+assert(commit_latch_calls==c0);
+r.Panel.Ownership=AppleAgxFixedPanelUnregistered;assert(AdmissionScanoutStop(&c)==0&&freed);}
+puts("B1 blank latch frees the gate without a flip PASS");
 return 0;}

@@ -176,6 +176,7 @@
     <ClCompile Include="src\backend_platform_windows.c" />
     <ClCompile Include="src\scanout_windows.c" />
     <ClCompile Include="src\brightness_windows.c" />
+    <ClCompile Include="src\display_power_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" />
     <ClCompile Include="src\receipts.c" />
     <ClCompile Include="..\shared\src\apple_agx_wddm_feature_contract.c" />
@@ -244,6 +245,7 @@
     <ClCompile Include="..\shared\src\apple_agx_config_snapshot.c" />
     <ClCompile Include="..\shared\src\apple_agx_scanout.c" />
     <ClCompile Include="..\shared\src\apple_agx_brightness.c" />
+    <ClCompile Include="..\shared\src\apple_agx_display_power.c" />
     <ClCompile Include="..\shared\src\apple_agx_fixed_panel.c" />
   </ItemGroup>
   <ItemGroup>
@@ -297,6 +299,7 @@
     <ClInclude Include="..\shared\include\apple_agx_relocation.h" />
     <ClInclude Include="..\shared\include\apple_agx_scanout.h" />
     <ClInclude Include="..\shared\include\apple_agx_brightness.h" />
+    <ClInclude Include="..\shared\include\apple_agx_display_power.h" />
     <ClInclude Include="..\shared\include\apple_agx_fixed_panel.h" />
   </ItemGroup>
   <ItemGroup>
