@@ -321,6 +321,40 @@ Per port: `acioN` (compatible `acio`, MMIO 0x381f00000 / 0x501f00000,
 DP-IN adapters `atcN-dpin0/1`. None of these is a PCI function with the USB4
 host-interface class; they are platform devices.
 
+### 2.7 First real sink: HDMI through a DP-to-HDMI converter in a dock
+
+The operator's monitor reaches the J313 through a USB-C dock with an HDMI
+output. In a DP-alt-mode dock this is a **DP branch device**: the DCPEXT
+firmware trains the DP link with the converter, not with the monitor.
+Differences from a native DP sink, with what each means here:
+
+* **Link training and bandwidth.** Lane count and link rate are the
+  converter's DPCD capabilities, bounded by the alt-mode pin assignment
+  (`atcphy_dp_lanes()`: 2 for pin D, 4 for C/E). Payload after 8b/10b:
+  2 lanes x HBR2 = 8.64 Gbit/s, 2 x HBR3 = 12.96, 4 x HBR2 = 17.28,
+  4 x HBR3 = 25.92. A CTA 3840x2160@60 timing (594 MHz) needs 14.26 Gbit/s
+  at 24 bpp: **not possible on pin D** even at HBR3; 3840x2160@30 (297 MHz,
+  7.13) and 2560x1440@60 (241.5 MHz, 5.80) fit. 4K60 needs pin C/E and an
+  HDMI 2.0 converter; HDMI 1.4 converters stop at 4K30 (340 MHz TMDS).
+* **Mode filtering.** The usable modes are the intersection of the
+  monitor's EDID, the link bandwidth, and the converter's maximum TMDS
+  clock (DPCD downstream-port capabilities). Whether the DCPEXT firmware
+  already filters by the converter's limits is unknown (U14); until shown,
+  the m1n1 side drops modes whose pixel clock exceeds what the trained link
+  carries before publishing the mode list (`AXD_EXTCONN_MODE`).
+* **EDID.** Read by the firmware through I2C-over-AUX passthrough from the
+  HDMI monitor; the DCP AV service returns it like a native sink's.
+  Converters without a monitor return no EDID.
+* **HPD.** A branch device may hold HPD high with no monitor attached and
+  signal monitor changes with IRQ_HPD and DPCD SINK_COUNT. So "HPD high"
+  does not mean "monitor present": the connector block reaches CONNECTED
+  only with at least one mode (`AxdExtConnLinkUp` refuses an empty list),
+  stays LINK_PENDING otherwise, and every IRQ_HPD (`AxdActDptxIrqHpd`) lets
+  the firmware re-read SINK_COUNT/EDID. Whether the firmware raises its
+  hot-plug callback on a downstream change is U15.
+* **Audio and HDCP:** HDMI audio passes through the converter as DP audio
+  (stage S5); HDCP is not used.
+
 ## 3. TRANSLATION
 
 ### 3.1 Recommended architecture: the hypervisor owns the display hardware
@@ -537,6 +571,8 @@ driver. Options for the USB session and the architect:
 | U1c | ~~"!CMD" byte order~~ **resolved from source**: little-endian 0x444d4321; m1n1 is wrong | - | m1n1 fix |
 | U2 | ~~ATC PHY DP sequence~~ **ported** to m1n1 (`tbx/atcphy-import` 1a501976, host-tested); hardware run pending | TBX-S1 | S1 |
 | U3 | Max DP link rate: `atc.c` has an HBR3 configuration and accepts 8100; not yet observed on J313 | TBX-S1 | max link rate reply |
+| U14 | Does the DCPEXT firmware filter modes by a DP-to-HDMI converter's TMDS limit and the trained link bandwidth? | TBX-S1 with the dock: compare the mode list with the converter's DPCD caps | mode list |
+| U15 | Does the firmware report a downstream monitor plug/unplug behind a converter (IRQ_HPD / SINK_COUNT) as a hot-plug callback? | TBX-S3 with the dock, monitor power-cycled | hot-plug through docks |
 | U13 | Order of the ATC common tunables and eFuse trims: Linux 77cb8f2 expects `common-a` (before axi2af) and `common-b` (after); this m1n1's `kboot_atc.c` produces one `common` group plus `fuses`. `atcphy_adt.c` applies common tunables, then trims, before axi2af, and leaves common-b empty | trace macOS with m1n1 `proxyclient/hv/trace_atc.py`, or upstream m1n1 kboot_atc | USB3/DP lane quality |
 | U4 | Meaning of drive-settings fields 5/7; Linux does not program them into the ATC PHY at all | TBX-S1 AP-call trace | none for ATC |
 | U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (Asahi/m1n1 C vs proxyclient experiment) | TBX-S1 VALIDATE_CONNECTION echo | S1 |

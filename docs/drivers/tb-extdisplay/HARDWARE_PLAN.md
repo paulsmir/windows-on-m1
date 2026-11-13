@@ -66,6 +66,26 @@ WHY THIS HYPOTHESIS:
 
 ---
 
+### Reading the TBX-S0 result: what kind of dock is it (2026-11-13)
+
+The operator's first monitor path is a USB-C dock with an HDMI output
+(model unknown). The `monitor` snapshot of port 1 decides what it is
+(bits from `config/j313-hpm-cd3217-candidates.json`, decoded by
+`hpm_decode.py`; STATUS bit 0 = plug present in every case below):
+
+| DATA_STATUS (0x5f) | Dock type | Consequence |
+|---|---|---|
+| bit 8 DP = 1, pin (bits 11:10 with bit 5) = **D**, bit 5 USB3 = 1 | DP alt mode, 2 DP lanes + USB 3 hub (the common hub-dock design) | our path; display limited to 2 lanes (see DESIGN 2.7) |
+| bit 8 DP = 1, pin = **C** (or E), bit 5 = 0 | DP alt mode, 4 DP lanes, hub on USB 2 only | our path; full bandwidth, USB 2 devices only |
+| bit 8 = 0, bit 4 USB2 and/or bit 5 USB3 = 1, bits 16/23 = 0 | no alternate mode: DisplayLink-type (USB graphics) dock, or HDMI not powered | no display work from us; needs the vendor's USB display driver for Windows on Arm (not this project); the hub still works through the USB session |
+| bit 16 Thunderbolt = 1 or bit 23 USB4 = 1, bit 8 = 0 | Thunderbolt / USB4 dock | not usable for display (DESIGN 3.7); USB only if the dock falls back |
+| bit 8 = 1 but bit 15 HPD = 0 with the monitor on | DP alt mode, converter not reporting a sink yet | repeat with the monitor powered; see DESIGN 2.7 (HPD of a converter) |
+
+Record the dock model, its USB-C label, and whether its HDMI side is HDMI
+1.4 or 2.0 (box or spec sheet).
+
+---
+
 ## TBX-S0b - macOS behaviour reference (operator boots macOS)
 
 * Hypothesis: macOS on the same J313 drives the same monitor in DP alt mode
