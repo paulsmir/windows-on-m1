@@ -83,7 +83,7 @@ class LaunchProfileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     api.parse_profile(**kwargs)
 
-        for flags in (0xC, 0x14, 0x18, 0x1C, 0x20, 0xFFFFFFFF):
+        for flags in (0xC, 0x14, 0x18, 0x1C, 0x100, 0xFFFFFFFF):
             with self.subTest(flags=flags):
                 with self.assertRaises(ValueError):
                     api.profile_from_manifest_flags(flags)

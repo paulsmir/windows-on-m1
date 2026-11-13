@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from guest_layout import load_layout
-from launch_profile import Debug, Display, parse_profile
+from launch_profile import Agx, Debug, Display, Platform, parse_profile
 from bootstrap_image import pack_bootstrap, parse_bootstrap
 from standalone_image import IMAGE_ALIGNMENT, ImageError, pack_image, parse_image
 
@@ -45,10 +45,18 @@ def main() -> int:
     parser.add_argument("--compiler")
     parser.add_argument("--display", choices=[value.value for value in Display], default="physical")
     parser.add_argument("--debug", choices=[value.value for value in Debug], default="off")
+    parser.add_argument("--platform", choices=[value.value for value in Platform],
+                        default="legacy",
+                        help="production: Stage 1 applies the m1n1 host-side platform profile "
+                             "(P-state 12, DRAMCFG, ANS direct, CPPC); needs the ANS-direct Mu")
+    parser.add_argument("--agx", choices=[value.value for value in Agx], default="on",
+                        help="off: the safe image; m1n1 publishes LADM=0 and Mu's _CRS hides "
+                             "the AGX local reserve (tools/boot_flags.py flips an existing image)")
     args = parser.parse_args()
 
     layout = load_layout(args.layout)
-    profile = parse_profile(display=args.display, debug=args.debug)
+    profile = parse_profile(display=args.display, debug=args.debug, platform=args.platform,
+                            agx=args.agx)
     if args.stage0_m1n1 is not None and args.stage1_m1n1 is None:
         parser.error("--stage0-m1n1 requires --stage1-m1n1")
     if args.stage1_m1n1 is not None and args.stage0_m1n1 is None:
@@ -127,7 +135,8 @@ def main() -> int:
         print(f"manifest offset: 0x{inner_manifest.manifest_offset:x}")
         print(f"payload offset: 0x{inner_manifest.payload_offset:x}")
     print(f"firmware CRC32: {inner_manifest.crc32:08x}")
-    print(f"profile: display={profile.display.value} debug={profile.debug.value}")
+    print(f"profile: display={profile.display.value} debug={profile.debug.value} "
+          f"platform={profile.platform.value} agx={profile.agx.value} flags=0x{profile.manifest_flags:x}")
     print(f"SHA-256: {digest}")
     return 0
 

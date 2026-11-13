@@ -37,7 +37,24 @@ _DEBUG_FLAGS = {
     Debug.FULL: 0x8,
     Debug.MONITOR: 0x10,
 }
-_KNOWN_FLAGS = 0x1F
+# m1n1 src/hv_autonomous_manifest.h (gpu/f1-platform-profile).  Stage 1 applies
+# the production host-side platform profile (P-state 12, DRAMCFG, ANS direct,
+# CPPC) with PLATFORM_PRODUCTION; AGX_OFF publishes LADM=0 in the AGX receipt
+# so Mu's _CRS falls back to BAS0 (the "safe" image).
+PLATFORM_PRODUCTION_FLAG = 0x20
+AGX_OFF_FLAG = 0x40
+_DEBUG_MASK = 0x1C
+_KNOWN_FLAGS = 0x7F
+
+
+class Platform(str, Enum):
+    LEGACY = "legacy"
+    PRODUCTION = "production"
+
+
+class Agx(str, Enum):
+    ON = "on"
+    OFF = "off"
 
 
 @dataclass(frozen=True)
@@ -45,6 +62,8 @@ class LaunchProfile:
     execution: Execution
     display: Display
     debug: Debug
+    platform: Platform = Platform.LEGACY
+    agx: Agx = Agx.ON
 
     @property
     def physical_display(self) -> bool:
@@ -71,16 +90,21 @@ class LaunchProfile:
 
     @property
     def manifest_flags(self) -> int:
-        return _DISPLAY_FLAGS[self.display] | _DEBUG_FLAGS[self.debug]
+        return (_DISPLAY_FLAGS[self.display] | _DEBUG_FLAGS[self.debug] |
+                (PLATFORM_PRODUCTION_FLAG if self.platform is Platform.PRODUCTION else 0) |
+                (AGX_OFF_FLAG if self.agx is Agx.OFF else 0))
 
 
 def parse_profile(
     execution: str | Execution = Execution.STANDALONE,
     display: str | Display = Display.PHYSICAL,
     debug: str | Debug = Debug.OFF,
+    platform: str | Platform = Platform.LEGACY,
+    agx: str | Agx = Agx.ON,
 ) -> LaunchProfile:
     """Validate strings at the CLI boundary and return a typed profile."""
-    return LaunchProfile(Execution(execution), Display(display), Debug(debug))
+    return LaunchProfile(Execution(execution), Display(display), Debug(debug),
+                         Platform(platform), Agx(agx))
 
 
 def profile_from_manifest_flags(flags: int) -> LaunchProfile:
@@ -89,10 +113,12 @@ def profile_from_manifest_flags(flags: int) -> LaunchProfile:
         raise ValueError(f"unsupported launch-profile flags {flags:#x}")
 
     display_bits = flags & 0x3
-    debug_bits = flags & ~0x3
+    debug_bits = flags & _DEBUG_MASK
     display = next(value for value, bits in _DISPLAY_FLAGS.items() if bits == display_bits)
     try:
         debug = next(value for value, bits in _DEBUG_FLAGS.items() if bits == debug_bits)
     except StopIteration as exc:
         raise ValueError(f"unsupported debug flags {debug_bits:#x}") from exc
-    return LaunchProfile(Execution.STANDALONE, display, debug)
+    platform = Platform.PRODUCTION if flags & PLATFORM_PRODUCTION_FLAG else Platform.LEGACY
+    agx = Agx.OFF if flags & AGX_OFF_FLAG else Agx.ON
+    return LaunchProfile(Execution.STANDALONE, display, debug, platform, agx)
