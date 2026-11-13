@@ -204,6 +204,9 @@ def adt_nodes_for(adt, row: dict) -> dict:
     pc, d, a = row["pcie"], row["dart"], row["adt"]
     paths = [pc["controller"], f"{pc['controller']}/pci-bridge{pc['port']}", d["node"],
              a["wlan"], a["bluetooth"]]
+    storage = row.get("power", {}).get("storage_node")
+    if storage:
+        paths.append(storage)  # read-only: which power/clock gates the SSD shares
     out = {}
     for path in paths:
         try:

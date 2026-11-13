@@ -20,28 +20,126 @@
         "port_irq_aic": 695,
         "msi_aic_first": 704,
         "msi_aic_count": 32,
-        "pwren": {"kind": "smc_gpio", "index": 13},
-        "perst": {"kind": "pinctrl_ap", "pin": 152, "active_low": true},
+        "pwren": {
+          "kind": "smc_gpio",
+          "index": 13
+        },
+        "perst": {
+          "kind": "pinctrl_ap",
+          "pin": 152,
+          "active_low": true
+        },
         "windows": [
-          {"kind": "mem64_pref", "pci": "0x6a0000000", "cpu": "0x6a0000000", "size": "0x20000000"},
-          {"kind": "mem32", "pci": "0xc0000000", "cpu": "0x6c0000000", "size": "0x40000000"}
+          {
+            "kind": "mem64_pref",
+            "pci": "0x6a0000000",
+            "cpu": "0x6a0000000",
+            "size": "0x20000000"
+          },
+          {
+            "kind": "mem32",
+            "pci": "0xc0000000",
+            "cpu": "0x6c0000000",
+            "size": "0x40000000"
+          }
         ]
       },
-      "dart": {"node": "/arm-io/dart-apcie0", "base": "0x681008000", "irq_aic": 696, "sid": 1, "ias_bits": 32},
+      "dart": {
+        "node": "/arm-io/dart-apcie0",
+        "base": "0x681008000",
+        "irq_aic": 696,
+        "sid": 1,
+        "ias_bits": 32
+      },
       "adt": {
         "wlan": "/arm-io/wlan",
         "bluetooth": "/arm-io/bluetooth",
-        "antenna_sku": {"property": "wifi-antenna-sku-info", "offset": 8, "length": 8},
+        "antenna_sku": {
+          "property": "wifi-antenna-sku-info",
+          "offset": 8,
+          "length": 8
+        },
         "wlan_calibration": "wifi-calibration-msf",
-        "bt_calibration": ["bluetooth-taurus-calibration", "bluetooth-taurus-calibration-bf"],
+        "bt_calibration": [
+          "bluetooth-taurus-calibration",
+          "bluetooth-taurus-calibration-bf"
+        ],
         "mac_wlan": "/chosen mac-address-wifi0",
-        "mac_bt": {"property": "/chosen mac-address-bluetooth0", "byte_reversed": true}
+        "mac_bt": {
+          "property": "/chosen mac-address-bluetooth0",
+          "byte_reversed": true
+        }
       },
       "sources": [
         "Asahi linux@6ba0637d arch/arm64/boot/dts/apple/t8103.dtsi (pcie0, pcie0_dart_0), t8103-jxxx.dtsi (port00 wifi0/bluetooth0, pwren-gpios), t8103-j313.dts (board type)",
         "m1n1_windows src/kboot.c dt_set_wifi/dt_set_bluetooth/dt_set_mac_addresses",
         "drivers/iommu/apple-dart.c (T8020 ias 32)"
-      ]
+      ],
+      "power": {
+        "wireless_domains": [
+          "apcie_gp",
+          "apcie",
+          "pcie_ref",
+          "imx"
+        ],
+        "shared_with_storage": [
+          "apcie",
+          "pcie_ref",
+          "imx"
+        ],
+        "storage_domains": [
+          "ans2",
+          "apcie_st"
+        ],
+        "storage_node": "/arm-io/ans",
+        "guest_lifetime_on": [
+          "imx",
+          "pcie_ref",
+          "apcie",
+          "apcie_gp",
+          "apcie_st",
+          "ans2"
+        ],
+        "controller_shared_blocks": [
+          "rc",
+          "phy",
+          "phy_ip",
+          "axi",
+          "fuses",
+          "common tunables"
+        ],
+        "wireless_reset_scope": [
+          "port PERST (PORT_PERST + perst pin)",
+          "pwren rail",
+          "PCIe function-level reset of the wireless functions"
+        ],
+        "sources": [
+          "Asahi t8103-pmgr.dtsi: apcie <- imx, pcie_ref; apcie_gp <- apcie (always-on); apcie_st <- apcie, ans2",
+          "Asahi t8103.dtsi: nvme@27bcc0000 power-domains ans2 + apcie_st; pcie0 and pcie0_dart_* power-domains apcie_gp",
+          "m1n1 src/pcie.c: pcie_init enables the controller power (pmgr_adt_power_enable); pcie_shutdown makes no PMGR call but resets/ungates the controller PHY"
+        ],
+        "parents": {
+          "apcie": [
+            "imx",
+            "pcie_ref"
+          ],
+          "apcie_gp": [
+            "apcie"
+          ],
+          "apcie_st": [
+            "apcie",
+            "ans2"
+          ],
+          "ans2": [],
+          "imx": [],
+          "pcie_ref": []
+        },
+        "wireless_leaf": "apcie_gp",
+        "storage_leaves": [
+          "ans2",
+          "apcie_st"
+        ]
+      }
     }
   }
 }

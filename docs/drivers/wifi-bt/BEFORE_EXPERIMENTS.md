@@ -36,6 +36,12 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
   calls `P_PCIE_SHUTDOWN` (also after a fault).  All reads guarded.  Duration < 10 s.
 - Operator: none if the bench is already at `Running proxy`; the scheduler must make
   sure no guest is running (proxy-only window).
+- Shared power (reviewer finding 2026-11-13, S2 spec section D): the SSD's `apcie_st`
+  domain hangs off `apcie`.  `P_PCIE_INIT` enables `/arm-io/apcie`; `P_PCIE_SHUTDOWN`
+  makes no PMGR call (m1n1 source) but resets the controller PHY.  Harmless here
+  only because nothing uses the SSD at the proxy; a **full proxy reboot is mandatory
+  before any guest boot** after WBT000.  The tool also reads the ADT of
+  `/arm-io/ans` (read-only) to record the gates the SSD shares.
 - Expected: verdict `BOTH_FUNCTIONS`; fn0 `0x14e4:0x4425`, fn1 `0x14e4:0x5f69`; fn0
   interrupt pin 1 (INTA); fn1 has an MSI capability, interrupt pin unknown (U-11).
 - Failure criterion: `LINK_DOWN` / `PCIE_INIT_FAILED` → WLAN rail off at hand-off; next
