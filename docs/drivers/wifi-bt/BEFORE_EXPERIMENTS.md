@@ -20,20 +20,26 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
   `14e4:4425` (fn0) and `14e4:5f69` (fn1).
 - Single variable: invoking `P_PCIE_INIT` (0xe00) once.  Everything else is reads.
 - Repository/commits: `<fill: root, m1n1 gitlink + dirty diff hash, Mu commit>`
-- Procedure (proxyclient, J313 at `Running proxy`):
-  1. dump the ADT subtrees `/arm-io/apcie`, `/arm-io/apcie/pci-bridge0`,
-     `/arm-io/dart-apcie0`, `/arm-io/wlan`, `/arm-io/bluetooth` and `/chosen` keys
-     `mac-address-*` **into `.local/` only** (MACs and calibration are personal data,
-     never committed; the evidence file records property names, lengths and hashes);
-  2. `p.pcie_init()`; record the m1n1 console lines (`pcie: ... port 0 ...`);
-  3. read `PORT_LINKSTS` (`port0 + 0x208`) and ECAM dwords at bus 1 dev 0 fn 0/1
-     offset 0 (`0x690000000 + (1<<20) + (fn<<12)`), the class/revision dword (0x08),
-     the interrupt line/pin dword (0x3c; pin = byte 0x3d) and the capability list
-     from 0x34 (look for MSI id 0x05) — settles U-6/U-11 (does BT need MSI);
-  4. `p.pcie_shutdown()`.
-- Expected: LINKSTS bit 0 = 1; fn0 dword `0x442514e4`, fn1 dword `0x5f6914e4`.
-- Failure criterion: link timeout in `pcie_init` or all-ones config reads → rail off,
-  next step is the SMC `pwren` experiment (WBT000b), not a guest experiment.
+- Procedure (J313 at `Running proxy`, no guest; host Mac, repository root):
+
+  ```bash
+  python3 tools/wifi_bt/wbt000_apcie_probe.py --confirm-experiment WBT000 --machine j313 \
+      --output investigation/artifacts/WBT000/receipt.json --private-dir .local/wbt000
+  ```
+
+  The tool (offline-tested: `tests/test_wifi_bt_wbt000.py`) reads the ADT (raw copy
+  only to `.local/wbt000/adt.bin`; the receipt carries names/lengths/hashes and only
+  allowlisted non-personal values), reads `PORT_LINKSTS/STATUS/INTSTAT`, calls m1n1's
+  `P_PCIE_INIT`, reads the root port, sets the root port's bus numbers to reach bus 1,
+  reads fn0/fn1 ID/class/interrupt pin/capability list, restores the bus numbers and
+  calls `P_PCIE_SHUTDOWN` (also after a fault).  All reads guarded.  Duration < 10 s.
+- Operator: none if the bench is already at `Running proxy`; the scheduler must make
+  sure no guest is running (proxy-only window).
+- Expected: verdict `BOTH_FUNCTIONS`; fn0 `0x14e4:0x4425`, fn1 `0x14e4:0x5f69`; fn0
+  interrupt pin 1 (INTA); fn1 has an MSI capability, interrupt pin unknown (U-11).
+- Failure criterion: `LINK_DOWN` / `PCIE_INIT_FAILED` → WLAN rail off at hand-off; next
+  step is WBT000b (SMC `pwren` per the ADT `function-*` reference found in this
+  receipt), not a guest experiment.  `FAULT` → stop, read the receipt's fault address.
 - Recovery: none needed (volatile state); power-cycle to `Running proxy` if the proxy
   stops answering.
 - Evidence: `investigation/artifacts/WBT000/` (console log, register reads,

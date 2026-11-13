@@ -355,6 +355,49 @@ new SoC adds one implementation, not edits across the driver):
 
 Each candidate row needs its ADT read (U-1 equivalent) before `validated: true`.
 
+## 12. Active development contract (2026-11-13)
+
+Operator go-ahead via the GPU architect: Wi-Fi first (carry the bench's SSH so the USB
+Ethernet adapter can free its Type-C port), Bluetooth after.  The bench stays owned by
+the implementer session; this session hands staged steps to the architect.
+
+**Isolation (a Wi-Fi fault must not take the guest down; USB Ethernet stays the
+control path until Wi-Fi has carried SSH across several boots):**
+
+- *DMA confinement.* m1n1 maps `dart-apcie0` (SID of bus 1) only onto a dedicated
+  guest DMA window — a Mu-reserved region (e.g. 32 MiB, described to the driver as a
+  `_CRS` memory resource), not all guest RAM.  The Wi-Fi/BT drivers allocate every
+  ring, descriptor and packet buffer inside that window and copy to/from NetAdapter
+  buffers.  A misbehaving chip can then corrupt only its own window; a stray DMA
+  outside it is a DART fault (AIC 696), which m1n1 logs and counts without injecting
+  anything into the guest.  Cost: one copy per packet, acceptable at Wi-Fi rates.
+- *Firmware crash.* The firmware's trap indication (D2H mailbox / shared-area trap
+  flag, brcmfmac `brcmf_pcie_handle_mb_data`) makes the driver mark the adapter failed,
+  report link down to NetAdapter, and run a bounded recovery (function reset + firmware
+  reload, at most N per hour); after the limit the adapter stays down.  No bugcheck
+  path: all firmware-originated data is length-checked before use.
+- *PCIe link drop.* Config/BAR reads return all-ones; every driver read that can see
+  all-ones is checked, the driver reports surprise removal (`WdfDeviceSetFailed` with
+  `WdfDeviceFailedNoRestart`), and m1n1's port IRQ handler records `PORT_INT_LINK_DOWN`.
+  m1n1 never re-trains the link on its own while the guest runs.
+- *Guest-side.* Separate driver packages; installing/removing the Wi-Fi driver never
+  touches the USB Ethernet stack; Wi-Fi's route metric is set higher than Ethernet's
+  until the SSH-over-Wi-Fi checkpoint passes.
+
+**Firmware, NVRAM, calibration, regulatory — where they come from on this machine:**
+
+| Item | Source | Download? |
+|---|---|---|
+| Wi-Fi firmware `.trx`, CLM `.clmb`, TX-cap `.txcb`, NVRAM `.txt` | macOS system volume on the J313's own disk (`/usr/share/firmware/wifi/C-4378__s-B1/`), staged by `macos_firmware_extract.py --machine j313` while the J313 runs macOS (as asahi-installer does at install time); D-1 fallback: the host Mac's identical macOS copy, only with the operator's explicit choice | none |
+| Bluetooth `.bin` + `.ptb` | same volume, `/usr/share/firmware/bluetooth/` | none |
+| Wi-Fi calibration (`wifi-calibration-msf`), antenna SKU, BT Taurus calibration, MAC addresses | the J313's ADT, read by m1n1 at boot (machine row `adt` keys), passed to Windows (D-3) | none |
+| Regulatory domain | `ccode`/`regrev` in the selected NVRAM plus the board's CLM blob (`clmload`); the driver never sets a country itself and reports the firmware's country to WDI.  World-safe until the firmware's 802.11d logic changes it | none |
+| Transmit power | the board's TX-cap blob (`txcapload`) + NVRAM per-antenna-SKU tables + ADT calibration (`calload`); no driver defaults | none |
+
+No file has to be downloaded.  Nothing above enters the repository or the signed
+package; the staged directory and its manifest live on the guest at
+`C:\ProgramData\AppleBcm\firmware\`.
+
 ## 11. Open decisions for the user
 
 - **D-1** Firmware source: the J313's own macOS (preferred; needs the J313 booted into
