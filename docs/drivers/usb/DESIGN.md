@@ -538,9 +538,14 @@ Operator decision (via the architect, verbatim "Да, бери"): the Asahi ATC 
 used under its BSD-2-Clause option with attribution.  One import, done by the TBX session:
 m1n1 `1a501976` (`src/atcphy.{c,h}`, `atcphy_adt.*`, `atc_tunables.*`,
 `3rdparty_licenses/LICENSE.BSD-2.atcphy`; header names `atc.c@77cb8f2` and keeps the
-original copyright), fast-forwarded into `usb/typec-dma-policy`.  This session's executor
-maps its steps onto that API (`hv_usb_typec.h` table; `5e0b64f8` adds
-`HV_TYPEC_STEP_USB3_PIPE_ON` for USB3 and USB3+DP).  Not part of U1 (the bench-line U1
+original copyright), fast-forwarded into `usb/typec-dma-policy`; TBX then rebased it onto the bench line
+(`6aa51371` import + `c3636260` entry-point names, on `usb/u1-observe-bench` `2a5f4e88`).
+Development line from now on: m1n1 branch **`usb/port-dev`** = `c3636260` + `bb538c17`
+(`HV_TYPEC_STEP_USB3_PIPE_ON` and the step→atcphy table: `atcphy_set_mode`,
+`atcphy_usb2_set_mode`, `atcphy_dwc3_reset_deassert/_assert`, `atcphy_usb3_set_mode`)
++ `6547395d` (tps6598x fix, its own later step).  `usb/typec-dma-policy` is superseded.
+Checked: all USB host tests and `atcphy_test` pass; with the bench flags all 182 C objects
+compile (only cargo/librust missing here).  Not part of U1 (the bench-line U1
 branch does not contain it).  Open on the TBX side: order of common tunables and eFuse
 trims (their U13).
 
