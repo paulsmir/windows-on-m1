@@ -24,6 +24,7 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
 
   ```bash
   python3 tools/wifi_bt/wbt000_apcie_probe.py --confirm-experiment WBT000 --machine j313 \
+      --proxyclient <proxyclient of the m1n1 build running on the bench> \
       --output investigation/artifacts/WBT000/receipt.json --private-dir .local/wbt000
   ```
 

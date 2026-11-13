@@ -220,6 +220,8 @@ def main(argv=None) -> int:
     ap.add_argument("--confirm-experiment", required=True)
     ap.add_argument("--machine", required=True)
     ap.add_argument("--output", type=Path, required=True, help="receipt JSON (committable)")
+    ap.add_argument("--proxyclient", type=Path, required=True,
+                    help="m1n1 proxyclient matching the m1n1 running on the bench")
     ap.add_argument("--private-dir", type=Path, required=True,
                     help="raw ADT destination, outside the repository")
     a = ap.parse_args(argv)
@@ -234,7 +236,9 @@ def main(argv=None) -> int:
     if not row.get("validated"):
         ap.error("machine row not validated")
 
-    sys.path.insert(0, str(ROOT / "m1n1_windows/proxyclient"))
+    if not (a.proxyclient / "m1n1/proxy.py").is_file():
+        ap.error(f"no m1n1 proxyclient at {a.proxyclient}")
+    sys.path.insert(0, str(a.proxyclient.resolve()))
     from m1n1.proxy import UartInterface, M1N1Proxy, GUARD  # noqa: E402
     from m1n1.proxyutils import ProxyUtils, bootstrap_port  # noqa: E402
 
