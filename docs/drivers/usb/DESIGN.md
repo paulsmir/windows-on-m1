@@ -532,6 +532,18 @@ port "left-front".  In every DP mode (pin C, D or E) the USB2 lines stay, so the
 hub keeps input and network at 480 Mb/s.  A plain USB-C-to-DP cable on that port would
 cost the bench its input and network and is not used.
 
+## 9a. ATC PHY import (2026-11-13)
+
+Operator decision (via the architect, verbatim "Да, бери"): the Asahi ATC PHY code may be
+used under its BSD-2-Clause option with attribution.  One import, done by the TBX session:
+m1n1 `1a501976` (`src/atcphy.{c,h}`, `atcphy_adt.*`, `atc_tunables.*`,
+`3rdparty_licenses/LICENSE.BSD-2.atcphy`; header names `atc.c@77cb8f2` and keeps the
+original copyright), fast-forwarded into `usb/typec-dma-policy`.  This session's executor
+maps its steps onto that API (`hv_usb_typec.h` table; `5e0b64f8` adds
+`HV_TYPEC_STEP_USB3_PIPE_ON` for USB3 and USB3+DP).  Not part of U1 (the bench-line U1
+branch does not contain it).  Open on the TBX side: order of common tunables and eFuse
+trims (their U13).
+
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
 Rule applied to everything new and to existing code when touched: no machine or SoC
