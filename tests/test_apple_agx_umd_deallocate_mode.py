@@ -41,7 +41,8 @@ typedef int BOOL;
 typedef struct { HANDLE hResource; UINT NumAllocations; const UINT *HandleList; } D3DDDICB_DEALLOCATE;
 typedef HRESULT (*CALLBACK)(HANDLE,const D3DDDICB_DEALLOCATE *);
 typedef struct { CALLBACK pfnDeallocateCb; } CALLBACKS;
-typedef struct { HANDLE RuntimeResource; UINT KernelResource,KernelAllocation,Origin; BOOL Primary,Shared; } ADMISSION_UMD_RETIREMENT;
+/* d5f073147 (PL-1) added DeviceAssociated. */
+typedef struct { HANDLE RuntimeResource; UINT KernelResource,KernelAllocation,Origin; BOOL Primary,Shared; BOOL DeviceAssociated; } ADMISSION_UMD_RETIREMENT;
 typedef struct { CALLBACKS *KernelCallbacks; struct { HANDLE handle; } RuntimeDevice; } ADMISSION_UMD_DEVICE;
 static UINT calls, allocation_seen, receipt_stage;
 static HANDLE resource_seen;
@@ -71,7 +72,7 @@ int main(void) {
   CALLBACKS callbacks={callback};
   ADMISSION_UMD_DEVICE device={&callbacks,{(HANDLE)(uintptr_t)0x55}};
   HANDLE wide=(HANDLE)(uintptr_t)UINT64_C(0x12345678abcdef00);
-  ADMISSION_UMD_RETIREMENT r={wide,0,0x80001140u,1,0,0};
+  ADMISSION_UMD_RETIREMENT r={wide,0,0x80001140u,1,0,0,0};
   assert(AdmissionUmdDeallocateResource(&device,&r)==S_OK);
   assert(calls==1 && resource_seen==0 && allocation_seen==0x80001140u);
   assert(receipt_stage==0);

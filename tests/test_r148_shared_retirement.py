@@ -55,7 +55,11 @@ inline void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,UINT){}
 @@LIFETIME@@
 struct ADMISSION_UMD_RESOURCE { ADMISSION_UMD_RETIREMENT* Retirement; unsigned KernelAllocation; };
 struct ADMISSION_UMD_ASAHI_BATCH {struct {HRESULT RenderStatus,PostStatus;} Submission;};
-struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;void*NativeBatchTransaction;BOOL DrawTerminal;HRESULT LastScreenError,LastRetirementError;};
+#include "umd_primary_retention.h"
+#define E_OUTOFMEMORY ((HRESULT)0x8007000Eu)
+/* d5f073147 (PL-1): DestroyResource consults PrimaryRetention; the winsys
+ * flush status reads GpuvaFailure (umd_gpuva_windows.c). */
+struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;void*NativeBatchTransaction;BOOL DrawTerminal;HRESULT LastScreenError,LastRetirementError;HRESULT GpuvaFailure;ADMISSION_UMD_PRIMARY_RETENTION PrimaryRetention;};
 struct D3D10DDI_HDEVICE {void*pDrvPrivate;}; struct D3D10DDI_HRESOURCE {void*pDrvPrivate;};
 static ADMISSION_UMD_DEVICE*AdmissionUmdDeviceFromHandle(D3D10DDI_HDEVICE x){return (ADMISSION_UMD_DEVICE*)x.pDrvPrivate;}
 static ADMISSION_UMD_RESOURCE*AdmissionUmdResourceFromHandle(D3D10DDI_HRESOURCE x){return (ADMISSION_UMD_RESOURCE*)x.pDrvPrivate;}
@@ -117,7 +121,7 @@ int main(){
             body=body.replace("@@"+tag+"@@",value)
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/'replay.cpp';binary=Path(tmp)/'replay';src.write_text(body)
-            built=subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror',str(src),'-o',str(binary)],text=True,capture_output=True)
+            built=subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-I',str(umd/'include'),str(src),'-o',str(binary)],text=True,capture_output=True)
             self.assertEqual(built.returncode,0,built.stdout+built.stderr)
             ran=subprocess.run([str(binary)],text=True,capture_output=True)
             self.assertEqual(ran.returncode,0,ran.stdout+ran.stderr)
