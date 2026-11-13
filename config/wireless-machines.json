@@ -22,12 +22,34 @@
         "msi_aic_count": 32,
         "pwren": {
           "kind": "smc_gpio",
-          "index": 13
+          "index": 13,
+          "smc_key": "gP0d",
+          "on_value": "0x800001",
+          "adt_function": "/amfm function-reg_on",
+          "adt_function_value": {
+            "provider": "/arm-io/smc/iop-smc-nub/smc-pmu",
+            "op": "pKW4",
+            "key": "0x67503064",
+            "base": "0x800000"
+          },
+          "sources": [
+            "live ADT EXP2398 (/amfm function-reg_on)",
+            "m1n1 proxyclient experiments/pcie_enable_devices.py writes gP0d=0x800001",
+            "m1n1 src/dcp.c SMC GPIO convention base|1",
+            "Asahi t8103-jxxx.dtsi pwren-gpios smc_gpio 13 (gpio-macsmc key gP0d)"
+          ]
         },
         "perst": {
-          "kind": "pinctrl_ap",
+          "kind": "ap_gpio",
           "pin": 152,
-          "active_low": true
+          "active_low": true,
+          "adt_function": "/arm-io/apcie/pci-bridge0 function-perst",
+          "gpio_node": "/arm-io/gpio",
+          "sources": [
+            "live ADT EXP2398: function-perst -> /arm-io/gpio GPIO 0x98 0",
+            "Asahi t8103.dtsi port00 reset-gpios pinctrl_ap 152 ACTIVE_LOW",
+            "Asahi pinctrl-apple-gpio.c REG_GPIO(x)=4*x, DATA bit0, MODE bits3:1 (1=out)"
+          ]
         },
         "windows": [
           {
@@ -84,7 +106,6 @@
         ],
         "shared_with_storage": [
           "apcie",
-          "pcie_ref",
           "imx"
         ],
         "storage_domains": [
@@ -114,31 +135,41 @@
           "PCIe function-level reset of the wireless functions"
         ],
         "sources": [
-          "Asahi t8103-pmgr.dtsi: apcie <- imx, pcie_ref; apcie_gp <- apcie (always-on); apcie_st <- apcie, ans2",
-          "Asahi t8103.dtsi: nvme@27bcc0000 power-domains ans2 + apcie_st; pcie0 and pcie0_dart_* power-domains apcie_gp",
-          "m1n1 src/pcie.c: pcie_init enables the controller power (pmgr_adt_power_enable); pcie_shutdown makes no PMGR call but resets/ungates the controller PHY"
+          "live ADT EXP2398 /arm-io/pmgr devices: APCIE(77)<-IMX, APCIE_GP(97)<-APCIE, PCIE_REF(29) no parent, APCIE_ST(103)<-ANS2,APCIE; /arm-io/apcie gates [77,97,29], /arm-io/ans gates [103]",
+          "Asahi t8103-pmgr.dtsi (differs: apcie <- imx, pcie_ref; ADT wins)",
+          "m1n1 src/pcie.c: pcie_init enables all /arm-io/apcie gates; disable_index(path,1) (=APCIE_GP) only on T602X, not executed on apcie,t8103; pcie_shutdown makes no PMGR call"
         ],
         "parents": {
           "apcie": [
-            "imx",
-            "pcie_ref"
+            "imx"
           ],
           "apcie_gp": [
             "apcie"
           ],
+          "pcie_ref": [],
           "apcie_st": [
-            "apcie",
-            "ans2"
+            "ans2",
+            "apcie"
           ],
           "ans2": [],
-          "imx": [],
-          "pcie_ref": []
+          "imx": []
         },
-        "wireless_leaf": "apcie_gp",
         "storage_leaves": [
           "ans2",
           "apcie_st"
-        ]
+        ],
+        "wireless_leaves": [
+          "apcie_gp",
+          "pcie_ref"
+        ],
+        "pmgr_ids": {
+          "APCIE": 77,
+          "APCIE_GP": 97,
+          "PCIE_REF": 29,
+          "APCIE_ST": 103,
+          "ANS2": 98,
+          "IMX": 32
+        }
       }
     }
   }

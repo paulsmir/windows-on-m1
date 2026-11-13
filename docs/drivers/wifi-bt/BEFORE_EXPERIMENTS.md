@@ -86,3 +86,72 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
 - Recovery: `pnputil /delete-driver oemNN.inf /uninstall /force`; on a hang, the
   ordinary ANS recovery profile.
 - Evidence: receipt values, `setupapi.dev.log` excerpt, package hashes.
+
+---
+
+## WBT000b BEFORE — wireless module power rail via one SMC GPIO write (proxy-only)
+
+- UTC: `<fill: date -u>`.  Follows WBT000 = EXP2398 `LINK_DOWN` (receipt sha256
+  `9722b432…`, `investigation/artifacts/WBT000/receipt.json`): `pcie_init` and
+  `pcie_shutdown` returned 0, `PORT_STATUS` went 0x2 → 0x1 (port running) but
+  `PORT_LINKSTS` 0x20c → 0xa9000208 (bit 0 clear): the RC side came up, no endpoint
+  trained.
+- WHY THIS HYPOTHESIS:
+  1. The live ADT (EXP2398) names the wireless module's regulator enable:
+     `/amfm function-reg_on` = provider `/arm-io/smc/iop-smc-nub/smc-pmu`, op `pKW4`,
+     key `0x67503064` = `gP0d`, base `0x800000`.  No other ADT function references
+     `gP0d`.
+  2. m1n1's `pcie_init()` never drives this rail.  Asahi pcie-apple drives `pwren`
+     (`smc_gpio 13` = `gP0d`) before releasing PERST.  m1n1's own proxyclient
+     `experiments/pcie_enable_devices.py` writes `gP0d = 0x800001` before PCIe use.
+  3. Competing cause: PERST# pin AP GPIO 152 (ADT `pci-bridge0 function-perst`).
+     m1n1 releases only the port register PERST, not this pin.  The read phase
+     records the pin state, so a second `LINK_DOWN` can be attributed.
+- Single variable: one SMC write, `gP0d` ← `0x00800001` (ADT base | 1, the m1n1
+  convention in `dcp.c` and `pcie_enable_devices.py`).  Everything else repeats
+  WBT000.
+  - Asahi gpio-macsmc encodes the same "output high" as `0x01000001` (CMD_OUTPUT).
+    We use Apple's ADT encoding; if the read phase shows nothing changed and the
+    link stays down, the encoding is the next variable, not a guess.
+- SMC writes performed: exactly one, `gP0d = 0x00800001`.  Before it, read-only:
+  `get_key_info("gP0d")` must report a 4-byte key.  No other key is read or written.
+  The SMC client is started and stopped as in m1n1's experiment
+  (`stop()` = `SetAPPower(0x10)`, the AP-side mailbox state).
+- Why this cannot affect charging, fans or the SSD:
+  - `gP*` keys are PMU GPIO outputs (Asahi gpio-macsmc base key `gP`).  Every
+    charging/battery/adapter key used by Asahi `macsmc-power.c` is in the `AC*`,
+    `B*`, `CH*` or `P*` namespaces.  The tool refuses any key outside
+    `^gP[0-9a-f]{2}$`.
+  - `gP0d`'s only consumer in the live ADT is `/amfm` (the wireless module
+    manager).  The tool re-checks this on the live ADT before writing and refuses on
+    any mismatch (provider, op, key, base, or a second consumer).
+  - J313 has no fan: its DT includes `hwmon-laptop.dtsi`, not `hwmon-fan*.dtsi`.
+  - The SSD is powered by PMGR domains `ANS2`/`APCIE_ST`, not by an SMC GPIO.  The
+    step touches no PMGR domain beyond what `pcie_init` already enabled in WBT000.
+- Procedure (bench at `Running proxy`, no guest; from my worktree root):
+
+  ```bash
+  python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b-R --phase read \
+      --machine j313 --proxyclient <bench m1n1 proxyclient> \
+      --output investigation/artifacts/WBT000b/read.json --private-dir .local/wbt000b
+  python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b-P --phase power \
+      --machine j313 --proxyclient <bench m1n1 proxyclient> \
+      --output investigation/artifacts/WBT000b/power.json --private-dir .local/wbt000b
+  ```
+
+  The read phase makes no SMC access (AP GPIO 152 register, `PORT_LINKSTS/STATUS`).
+  The power phase gates on the ADT, writes once, waits 100 ms (Tpvperl), then runs
+  the WBT000 sequence: `pcie_init`, config reads, bus-number restore,
+  `pcie_shutdown`.  The rail is left on.
+- Expected: power phase verdict `BOTH_FUNCTIONS` (fn0 `14e4:4425`, fn1 `14e4:5f69`)
+  if the read phase shows PERST# not asserted.  If PERST# is asserted (pin output
+  low), `LINK_DOWN` is still the expected result, and WBT000c (PERST# pin release)
+  becomes the single next variable.
+- Failure criterion: `GATE_REFUSED` (no write happened: stop, compare ADT and row),
+  `FAULT`, SMC error, or proxy loss.
+- Recovery: the mandatory full proxy reboot after the step resets the PMU GPIO state
+  via iBoot.  If the proxy is lost, power-cycle to `Running proxy`.  Same shared-power
+  note as WBT000: no guest boot before the reboot.
+- Evidence: `investigation/artifacts/WBT000b/{read,power}.json`; raw ADT only in
+  `.local/wbt000b/`.
+- Operator: none if the bench is at `Running proxy`.

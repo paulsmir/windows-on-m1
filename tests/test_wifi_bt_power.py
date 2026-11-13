@@ -54,7 +54,7 @@ class PowerOwnership(unittest.TestCase):
     def test_shared_domains_stay_on_for_the_guest_lifetime(self):
         for name, row in TABLE["machines"].items():
             pw = row["power"]
-            wl = closure(pw["parents"], [pw["wireless_leaf"]])
+            wl = closure(pw["parents"], pw["wireless_leaves"])
             st = closure(pw["parents"], pw["storage_leaves"])
             self.assertEqual(set(pw["wireless_domains"]), wl, name)
             self.assertEqual(set(pw["shared_with_storage"]), wl & st, name)
