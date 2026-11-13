@@ -99,6 +99,69 @@ WHY THIS HYPOTHESIS:
 - Recovery: the bench known-good m1n1 + FD (BENCH-M1N1.json `772d2ee7`), nothing else
   changed.
 
+## TBX-S0c (owned by USB) — one SSPS 0 to port 1's controller at the proxy
+
+WHY THIS HYPOTHESIS:
+1. EXP2400 at "Running proxy": both controllers read SYSTEM_POWER_STATE 0x20 = 0x07 (not
+   S0); port 1 STATUS 0x10000000, DATA_STATUS 0, POWER_STATUS 0 with the dock plugged
+   (no attach, no VBUS).  In the guest boot (EXP2396) the same port was attached as
+   source/DFP with DP pin D and HPD 1.
+2. m1n1 does send SSPS 0: `usb_init` → `usb_init_i2c` → `hpm_init` →
+   `tps6598x_powerup()` (src/tps6598x.c) reads 0x20 and, when it is not 0, issues
+   "SSPS" with data 0 and re-reads; on failure `hpm_init` returns NULL and
+   `tps6598x_disable_irqs` is skipped.  EXP2400 also read INT_MASK1 = `070500000000c00800`
+   on both controllers: had `disable_irqs` run, the masks would be zero, and the only
+   path that restores them (`usb_hpm_restore_irqs`, on P_VECTOR and in `hv_init`)
+   requires a successful `disable_irqs` first.  So the stage-1 m1n1 at the proxy did
+   not reach S0 (powerup failed or was not reached) while the chainloaded HV stage of a
+   guest boot evidently did (port attached).
+3. The Asahi cd321x driver also switches the controller to S0 at probe
+   (`cd321x_switch_power_state`, SSPS) before using the port.
+
+- Hypothesis: a single SSPS 0 issued minutes after boot (H2: the controller was not
+  ready when the stage-1 m1n1 tried right after iBoot) moves port 1's controller to S0;
+  it then attaches the dock as in EXP2396.
+- Single variable: one command, "SSPS" with data 0x00, to port 1's controller only
+  (contract: /arm-io/i2c0 base 0x235010000, address 0x3f).  No guest, no image change.
+- Tool: `tools/usb/pc_ssps_s0c.py` sha256 `4ea74a5a6b720c8017ddfd911b3453574bfcd136abb00f2e9c32df8ccec0543e` (root branch
+  `claude/driver-usb-0460ed`), contract `tests/fixtures/j313-usb-contract.json` sha256
+  `7076eb35fd5f0b3e7db20be24ac22affd5857a83f2d0120ad422a2f1a2ed7073`; tests `tests/test_usb_pc_ssps.py` (8 tests: exact bytes, poll mirrors
+  m1n1 `tps6598x_cmd.h` constants, rejected/timeout bounded, only two writes possible,
+  debug-host port refused).  The C path itself is not callable from the proxy; the tool
+  is a byte-exact mirror of `tps6598x_command` with the corrected `!CMD`
+  (`0x444d4321`) and the 1000 ms bound of m1n1 `6547395d`, and of `i2c_smbus_read/
+  write` (no controller clock change, unlike proxyclient `m1n1/hw/i2c.py`).
+- Exact bus traffic (address 0x3f):
+  - reads (SMBus block, length byte first): 0x08 (4), 0x09 (4), 0x16 (9), 0x1a (4),
+    0x20 (1), 0x3f (2), 0x5f (4), 0x48 (25);
+  - guard: refuse if STATUS bit 0 = 1 and bit 6 = 0 (partner present, we are UFP = the
+    debug-host link); port 0 at the proxy reads 0x100cb60d and is refused;
+  - only if 0x20 ≠ 0 and CMD1 = 0: write 0x09 ← `01 00`; write 0x08 ← `04 53 53 50 53`;
+    poll 0x08 every ~1 ms: `00000000` done, `444d4321` ("!CMD") rejected, otherwise busy
+    until 1000 ms → timeout; after done read 0x09 byte 0 (task result);
+  - then 0x20/0x1a/0x3f/0x5f every 100 ms for 3 s, then the full snapshot again.
+  No retry, no other command (no SWDF/SWSr), no INT_CLEAR, no mask write.
+- What SSPS 0 does to a port that is already sourcing: nothing is sent if 0x20 already
+  reads 0 (same as `tps6598x_powerup`).
+- Order in the proxy slot: run the tool first (dry run without `--execute`, then with
+  it).  The TBX-S0 readout via proxyclient `m1n1/hw/i2c.py` leaves the I2C controller
+  disabled (EXP2400 note), so it may only run after this tool; this tool's own
+  snapshots already contain every TBX-S0 register plus 0x48.
+- Launch: `PYTHONPATH=<m1n1_windows/proxyclient> <proxyenv python>
+  tools/usb/pc_ssps_s0c.py --port 1 -o .local/usb/S0c/port1-dry.json`, then the same
+  with `--execute -o .local/usb/S0c/port1-ssps.json`.  Operator: leave the dock (with
+  the monitor) plugged into the left-front port; report whether the dock light comes on.
+- Expected: command verdict `done`, task result 0; 0x20 → 00; STATUS plug present,
+  source/DFP; POWER_STATUS non-zero; DATA_STATUS DP bit 8, pin bits, HPD as in EXP2396;
+  0x48 non-zero (dock VID/PID); dock light on.
+- Failure / discriminating outcomes: `invalid` (command rejected) or a non-zero task
+  result → H2 rejected, next separate runs SWSr then SWDF (each its own BEFORE);
+  `done` but 0x20 stays 0x07 → the state is refused by the controller (record); `done`,
+  S0, but no attach → S0 is not the missing condition.
+- Recovery: power cycle to the proxy (the controller's power state resets with the
+  SoC); no guest image or package involved.  Then the normal proxy reboot before any
+  guest boot.
+
 ## USB-U2 — strict DART window, pointer validation in log mode
 
 WHY THIS HYPOTHESIS:
