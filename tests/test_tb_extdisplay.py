@@ -57,7 +57,7 @@ class HostCTests(unittest.TestCase):
             self.assertIn("OK", run.stdout)
 
     def test_common_sources_are_freestanding(self):
-        allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h"}
+        allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h", "axd_extconn.h"}
         for path in list((COMMON / "src").glob("*.c")) + list((COMMON / "include").glob("*.h")):
             for line in path.read_text().splitlines():
                 if line.startswith("#include"):

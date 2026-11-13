@@ -420,6 +420,12 @@ None of these is implemented here; `drivers/apple-agx` is not modified.
 
 ### 3.5 Proposed changes to the m1n1 broker (for the architect)
 
+The concrete ABI proposal (2026-11-13) is [BROKER_EXT_ABI.md](BROKER_EXT_ABI.md):
+`CAP_EXTERNAL_PIPE` (bit 16) in the panel broker, a second instance whose
+present block reuses the panel layout and whose connector block (link state,
+hot-plug event, EDID window, mode records, `SET_MODE`/`BLANK`) is modelled
+and tested in `axd_extconn`. The list below is the earlier outline.
+
 1. A versioned external-display extension of the scan-out broker (new
    capability bit, separate request slot) with requests `EXT_PHY_MODE(port,
    mode, flip)`, `EXT_ROUTE(port, dfp_port)`, `EXT_RELEASE_ROUTE`,
@@ -482,6 +488,22 @@ Out of reach for this project phase. Reasons, each sufficient on its own:
    an option.
 4. **DP tunnelling** (the `atcN-dpin*` adapters) depends on the same
    connection manager.
+
+Precise scope (2026-11-13): **reachable** - DisplayPort alternate mode on
+USB-C, one external display at a time (single `dispext0`), port 1
+(left-front) in the assisted profile and either port in the standalone
+profile; pin C/E = 4 DP lanes + USB 2.0, pin D = 2 DP lanes + USB 3; link
+rates up to HBR3 per `atc.c` (unverified on J313); USB-C hubs and docks that
+present DP alt mode; USB 2/3 on both ports (USB session). **Not reachable** -
+Thunderbolt 3 / USB4 tunnelling of PCIe, DP and USB3 (TB-only displays such
+as Pro Display XDR or UltraFine 5K, TB docks in TB mode, a second display
+through MST/TB). The ATC PHY side of TBT/USB4 exists in Asahi `atc.c`
+(modes TBT, USB4, pipehandler USB4 state) and `tipd` reports TBT/USB4
+connections; what is missing is the ACIO connection manager (router config
+space, the `acio-cpu` RTKit firmware protocol, path setup, hot-plug), a
+Windows-visible PCIe root complex for `apciecN` with ECAM/MSI through the
+vGIC, per-device DART isolation, and DP-IN tunnel routing through
+`atcN-dpin0/1` (dpxbar DFP ports 1/2) with `DXGK_CONNECTION_USB4_INFO`.
 
 What would change the verdict: a public or Asahi-proven ACIO connection
 manager protocol, and a project decision to fund a multi-month effort. Until
