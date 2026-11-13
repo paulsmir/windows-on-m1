@@ -295,6 +295,14 @@ static void AdmissionDisplayRingRecord(ADMISSION_CONTEXT *Context, ULONG Kind,
   (void)Context; (void)Kind; (void)Flags; (void)Detail; (void)Address;
   (void)Allocation;
 }
+/* A1.2 slot-1 retirement (scanout_windows.c) is the MPO path's concern;
+ * one plane here, so nothing to retire. */
+#define ADMISSION_MPO_RETIRE_STAGE_HIDE 1u
+#define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
+static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
+                                           ULONG Stage) {
+  (void)Context; (void)Stage;
+}
 BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *, D3DDDIFORMAT);
 BOOLEAN AdmissionScanoutScaledModes(ADMISSION_CONTEXT *);
 BOOLEAN AdmissionScanoutSourceModeAt(ADMISSION_CONTEXT *, ULONG, ULONG *,
