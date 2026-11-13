@@ -25,6 +25,15 @@ struct Adapter {UINT Magic;RuntimeHandle RuntimeAdapter;};
 struct Callbacks {HRESULT (*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);};
 struct ADMISSION_UMD_DEVICE {UINT Magic;bool ScreenClosing;Adapter *Adapter;RuntimeHandle RuntimeDevice;HANDLE KernelContext;Callbacks *KernelCallbacks;};
 static unsigned calls=0,lastFlags=~0u;
+/* rc103 receipt timing (QPC) and the agx_win32_wait.h bracket around the
+ * escape callback (cea0b5885); neither changes the request. */
+struct LARGE_INTEGER {long long QuadPart;};
+static int QueryPerformanceCounter(LARGE_INTEGER *v){v->QuadPart=0;return 1;}
+static bool qpc_at_least_10ms(long long){return false;}
+static UINT qpc_us(long long){return 0u;}
+enum { AgxWaitSceneEscape = 27 };
+static unsigned AdmissionUmdWaitBegin(unsigned){return 1u;}
+static void AdmissionUmdWaitEnd(unsigned){}
 static void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,size_t){}
 static HRESULT capture(HANDLE adapter,D3DDDICB_ESCAPE *q){
  assert(adapter && q->hDevice && q->hContext);

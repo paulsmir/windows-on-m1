@@ -60,6 +60,10 @@ using LONG=int32_t;
 #define APPLE_AGX_GPUVA_G3_VALID 1u
 #define APPLE_AGX_GPUVA_G3_WRITE 2u
 #define MAXULONGLONG UINT64_MAX
+/* UMD CPU-wait attribution (agx_win32_wait.h) brackets the escape callback; no clock here. */
+enum { AgxWaitFrameArmEscape = 32 };
+static unsigned AdmissionUmdWaitBegin(unsigned){return 1u;}
+static void AdmissionUmdWaitEnd(unsigned){}
 struct APPLE_AGX_GPUVA_G3_LOGICAL_PTE { ULONGLONG Allocation,AllocationOffset,GuestIpa; UINT SegmentId,Flags; };
 struct ADMISSION_DWM_SOURCE_MAP_RECEIPT {
  UINT Version,Bytes,OsProcessId,PteFound; ULONGLONG GraphProcessId,Allocation,CanonicalGpuVa,RootIpa;

@@ -28,14 +28,17 @@ using UINT=unsigned;using HRESULT=int;
 
 #define PIPE_MAX_SAMPLERS 16
 #define D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT 16
-enum mesa_shader_stage { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY };
+/* ab2afa7b5 (D3D11 hull/domain) and the compute stage: SetSamplers accepts
+ * six stages; indices here only need to be distinct. */
+enum mesa_shader_stage { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY,
+                         MESA_SHADER_COMPUTE, MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL };
 struct Device;
 struct SamplerState { Device *owner_device; void *handle; };
 struct D3D10DDI_HSAMPLER { void *pDrvPrivate; };
 struct Pipe {
   void (*bind_sampler_states)(Pipe *,mesa_shader_stage,unsigned,unsigned,void **);
 };
-struct Device { void *samplers[3][16]; Pipe *pipe; };
+struct Device { void *samplers[6][16]; Pipe *pipe; };
 using D3D10DDI_HDEVICE=Device *;
 static Device *CastDevice(Device *d){return d;}
 static SamplerState *CastSamplerState(D3D10DDI_HSAMPLER h){return (SamplerState *)h.pDrvPrivate;}
@@ -55,7 +58,7 @@ int main(){
  Pipe p={bind};Device d={},other={};d.pipe=&p;
  SamplerState owned={&d,(void *)(uintptr_t)0x1234},foreign={&other,(void *)(uintptr_t)0x5678};
  D3D10DDI_HSAMPLER empty[16]={},one={&owned},bad[3]={{&owned},{nullptr},{&foreign}};
- for(unsigned stage=0;stage<3;++stage){
+ for(unsigned stage=0;stage<6;++stage){
   for(unsigned i=0;i<16;++i)d.samplers[stage][i]=owned.handle;
   unsigned before=calls;
   SetSamplers((mesa_shader_stage)stage,&d,0,16,empty);

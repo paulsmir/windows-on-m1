@@ -11,7 +11,7 @@ static void AcquireSRWLockExclusive(SRWLOCK *p) { p->value.lock(); }
 static void ReleaseSRWLockExclusive(SRWLOCK *p) { p->value.unlock(); }
 static void AcquireSRWLockShared(SRWLOCK *p) { p->value.lock_shared(); }
 static void ReleaseSRWLockShared(SRWLOCK *p) { p->value.unlock_shared(); }
-struct AgxD3d12Heap { UINT64 gpuva, bytes; };
+struct AgxD3d12Heap { UINT64 gpuva, bytes, descriptor_bytes; };
 // Host shape for unused device members; this is not a Windows private ABI test.
 struct AgxD3d12Device {
     UINT heap_count = 0;

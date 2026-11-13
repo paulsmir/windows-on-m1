@@ -152,6 +152,11 @@ static void indexed_list_patch(void) {
       2u, AppleAgxWin32AccessRead, AppleAgxWin32RoleConstant, 0u, 0u, 16u};
   draw.IndexReference = 1u;
   draw.ConstantReference = 2u;
+  /* 39a5bc7ba: the index relocation is checked against the draw payload
+     (topology, vertex and instance count must match the VDM words). */
+  draw.Topology = AppleAgxWin32TopologyTriangleList;
+  draw.VertexCount = 3u;
+  draw.InstanceCount = 1u;
   draw.EncoderReference = 0u;
   draw.RelocationCount = 1u;
   relocation = (APPLE_AGX_WIN32_RELOCATION){

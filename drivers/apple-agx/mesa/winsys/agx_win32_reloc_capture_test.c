@@ -518,26 +518,40 @@ int main(void) {
     assert(AgxWin32RelocBeginVersion(&c,77,7,12,
         APPLE_AGX_WIN32_COMMAND_VERSION_NATIVE_BATCH,
         &c.Operations,c.Context)==AgxRelocOk);
+    /* 39a5bc7ba raised the native relocation limit from 133 to 760
+     * (APPLE_AGX_WIN32_COMMAND_RELOCATION_LIMIT); the capture fills exactly
+     * that many and refuses the next one. */
+    const unsigned limit=APPLE_AGX_WIN32_COMMAND_RELOCATION_LIMIT(
+        APPLE_AGX_WIN32_COMMAND_VERSION_NATIVE_BATCH);
     assert(AgxWin32RelocReference(&c,1,AppleAgxWin32RoleUniform,
-        AppleAgxWin32AccessRead,0,0x1000,&destination)==AgxRelocOk);
+        AppleAgxWin32AccessRead,0,(limit+1u)*8u,&destination)==AgxRelocOk);
     assert(AgxWin32RelocReference(&c,2,AppleAgxWin32RoleConstant,
         AppleAgxWin32AccessRead,0,16,&target)==AgxRelocOk);
-    for(unsigned i=0;i<133;++i)
+    for(unsigned i=0;i<limit;++i)
       assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
           destination,i*8,target,0)==AgxRelocOk);
-    assert(c.RelocationCount==133u);
+    assert(c.RelocationCount==limit);
     assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
         destination,0,target,0)==AgxRelocOverlap);
     assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
-        destination,133u*8u,target,0)==AgxRelocCapacity);
+        destination,limit*8u,target,0)==AgxRelocCapacity);
     assert(AgxWin32RelocAbort(&c)==AgxRelocOk);
-    assert(sizeof(APPLE_AGX_WIN32_COMMAND_HEADER)+
-           APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES*
-               sizeof(APPLE_AGX_WIN32_ALLOCATION_REFERENCE)+
-           sizeof(APPLE_AGX_WIN32_DRAW_PAYLOAD)+
-           sizeof(APPLE_AGX_WIN32_NATIVE_BATCH_METADATA)+
-           133u*sizeof(APPLE_AGX_WIN32_RELOCATION)<=
-           APPLE_AGX_WIN32_COMMAND_MAX_BYTES);
+    /* Every native version's reference and relocation limits must fit one
+     * command, or the capture accepts a batch build_draw must refuse. */
+    for(unsigned v=APPLE_AGX_WIN32_COMMAND_VERSION_NATIVE_BATCH;
+        v<=APPLE_AGX_WIN32_COMMAND_VERSION_MIXED_BATCH;++v){
+      const unsigned long worst=sizeof(APPLE_AGX_WIN32_COMMAND_HEADER)+
+          APPLE_AGX_WIN32_COMMAND_REFERENCE_LIMIT(v)*
+              sizeof(APPLE_AGX_WIN32_ALLOCATION_REFERENCE)+
+          sizeof(APPLE_AGX_WIN32_DRAW_PAYLOAD)+
+          sizeof(APPLE_AGX_WIN32_NATIVE_BATCH_METADATA)+
+          APPLE_AGX_WIN32_COMMAND_RELOCATION_LIMIT(v)*
+              sizeof(APPLE_AGX_WIN32_RELOCATION);
+      if(worst>APPLE_AGX_WIN32_COMMAND_MAX_BYTES)
+        fprintf(stderr,"COMMAND LIMITS: version %u worst case %lu > %u bytes\n",
+                v,worst,APPLE_AGX_WIN32_COMMAND_MAX_BYTES);
+      assert(worst<=APPLE_AGX_WIN32_COMMAND_MAX_BYTES);
+    }
     puts("NATIVE v4 relocation bound: 133 pass, 134 reject, overlap priority PASS");
   }
   {

@@ -447,7 +447,9 @@ static void test_v6_requires_and_preserves_external_texture_reference(void) {
   input.NativeBatch = &metadata;
   input.Draw.Reserved[0] = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
   input.Draw.TextureReference = 9u;
-  input.Draw.DepthBiasReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  /* Reference 7 (RoleDepthBias) stays in the list, so it stays the draw's
+   * depth-bias root: CommandValidate refuses an unreachable reference
+   * (AppleAgxWin32AbiReachability). */
   assert(AgxWin32TransportBuildDrawVersion(&input,
       APPLE_AGX_WIN32_COMMAND_VERSION_TEXTURED_BATCH, bytes, sizeof(bytes),
       &commandBytes) == AppleAgxWin32AbiSuccess);
@@ -487,6 +489,9 @@ static void test_v7_requires_and_preserves_external_depth_reference(void) {
   metadata.DepthReference = 9u;
   metadata.DepthCompressionReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
   metadata.DepthStride = 1u;
+  /* 20f1bb780 (D24S8) added the stencil roots; a D32 batch has none. */
+  metadata.StencilReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  metadata.StencilCompressionReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
   metadata.ZlsControl = 0x80000ULL;
   metadata.IspZlsPixels = 0x00100010ULL;
   metadata.IspBgobjDepth = 0x3f000000u;
@@ -498,7 +503,9 @@ static void test_v7_requires_and_preserves_external_depth_reference(void) {
   input.ReferenceCount = 10u;
   input.NativeBatch = &metadata;
   input.Draw.Reserved[0] = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
-  input.Draw.DepthBiasReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  /* Reference 7 (RoleDepthBias) stays in the list, so it stays the draw's
+   * depth-bias root: CommandValidate refuses an unreachable reference
+   * (AppleAgxWin32AbiReachability). */
   assert(AgxWin32TransportBuildDrawVersion(&input,
       APPLE_AGX_WIN32_COMMAND_VERSION_DEPTH_BATCH, bytes, sizeof(bytes),
       &commandBytes) == AppleAgxWin32AbiSuccess);
@@ -511,10 +518,12 @@ static void test_v7_requires_and_preserves_external_depth_reference(void) {
          view.NativeBatch->DepthStride == 1u &&
          view.NativeBatch->ZlsControl == 0x80000ULL);
 
+  /* A missing depth root is refused; AppleAgxWin32DrawReference checks the
+   * index (AllocationIndex) before the role, since 396cbb388. */
   metadata.DepthReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
   assert(AgxWin32TransportBuildDrawVersion(&input,
       APPLE_AGX_WIN32_COMMAND_VERSION_DEPTH_BATCH, bytes, sizeof(bytes),
-      &commandBytes) == AppleAgxWin32AbiRole);
+      &commandBytes) == AppleAgxWin32AbiAllocationIndex);
   metadata.DepthReference = 9u;
   references[9].Access = AppleAgxWin32AccessRead;
   assert(AgxWin32TransportBuildDrawVersion(&input,
