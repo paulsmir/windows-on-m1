@@ -26,6 +26,9 @@ class RawPatternTests(unittest.TestCase):
         cc = shutil.which('cc')
         self.assertIsNotNone(cc)
         lbas = ['0', '1', '30912256', '30916351', str(1 << 40), str((1 << 52) - 1)]
+        # The build scratch only needs to exist; .local/ans-native is absent in a
+        # fresh worktree, so create it rather than fail on the environment.
+        (ROOT / '.local/ans-native').mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / '.local/ans-native') as d:
             src = Path(d) / 'p.c'
             src.write_text(SOURCE)

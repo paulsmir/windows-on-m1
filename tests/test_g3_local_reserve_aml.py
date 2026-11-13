@@ -19,6 +19,8 @@ CONTRACT = AdmissionContract(
                       ("power_broker", 0x300000000, 0x1000)),
     physical_guest_interrupts=tuple(range(880, 889)),
     synthetic_scanout_guest_interrupt=889,
+    # 9b64ec9a3: the contract carries the ASC mailbox recv line (G2 route 578 -> 887).
+    mailbox_recv_physical_interrupt=578, mailbox_recv_guest_interrupt=887,
 )
 
 

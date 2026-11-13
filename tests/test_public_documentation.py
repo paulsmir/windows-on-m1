@@ -163,7 +163,10 @@ class PublicDocumentationTests(unittest.TestCase):
         ):
             self.assertIn(token, guide)
 
-        self.assertIn("built-in Apple keyboard and Precision Touchpad", readme)
+        # f9292e085 rewrote the README; the phrase now starts a list item
+        # ("Built-in Apple keyboard and Precision Touchpad" -> APPLE_INPUT.md).
+        self.assertIn("built-in apple keyboard and precision touchpad", readme.lower())
+        self.assertIn("(documentation/APPLE_INPUT.md)", readme)
         self.assertNotIn("built-in Apple keyboard/trackpad, and GPU acceleration remain", readme)
         self.assertNotIn("internal keyboard/trackpad driver", limitations)
 
