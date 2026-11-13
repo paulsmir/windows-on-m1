@@ -10,7 +10,9 @@
 #define DXGK_SEGMENTTYPE_SYSMEM 1
 #define DXGK_SEGMENTTYPE_LOCAL 2
 typedef unsigned UINT;
-typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture; } DXGK_SEGMENTFLAGS;
+/* LocalBudgetGroup/NonLocalBudgetGroup and DirectFlip (DF-1) are set by
+ * AdmissionDescribeSegment / QuerySegment since the DF-1 segment work. */
+typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture,LocalBudgetGroup,NonLocalBudgetGroup,DirectFlip; } DXGK_SEGMENTFLAGS;
 typedef struct { DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; SIZE_T Size,CommitLimit; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR4;
 typedef struct { unsigned SegmentType; DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; ULONGLONG Size; unsigned SlabSize; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR5;
 typedef struct { UINT PhysicalAdapterIndex; } DXGK_QUERYSEGMENTIN4;
@@ -37,10 +39,14 @@ static void replay_segment_queries(ADMISSION_CONTEXT *context) {
  context->Memory.PagingReady=APPLE_AGX_TRUE;
  assert(AdmissionDdiQuerySegment4(context,&q4)==STATUS_SUCCESS);
  assert(AdmissionDdiQuerySegment5(context,&q5)==STATUS_SUCCESS);
- assert(d4[1].Size==0x3b800000 && d4[1].CommitLimit==0x3b800000 && d5[1].Size==0x3b800000);
+ /* CUR-1 v2 (79674aa24): the driver-owned scan-out scratch takes the top
+  * 128 KiB of the DCP pool; VidMm's segment 2 is the rest. */
+ assert(d4[1].Size==0x3b7e0000 && d4[1].CommitLimit==0x3b7e0000 && d5[1].Size==0x3b7e0000);
  assert(d4[1].CpuTranslatedAddress.QuadPart==(LONGLONG)context->LocalReserveReceipt.GuestIpa);
  assert(d5[1].CpuTranslatedAddress.QuadPart==d4[1].CpuTranslatedAddress.QuadPart);
  assert(d4[1].Flags.CpuVisible && d5[1].Flags.CpuVisible);
+ assert(d4[1].Flags.DirectFlip && d5[1].Flags.DirectFlip); /* DF-1: segment 2 holds scan-out allocations */
+ assert(d4[1].Flags.LocalBudgetGroup && !d4[1].Flags.NonLocalBudgetGroup);
  assert(!d4[1].Flags.SupportsCpuHostAperture && !d5[1].Flags.SupportsCpuHostAperture);
  assert(!d4[1].Flags.PopulatedFromSystemMemory && !d5[1].Flags.PopulatedFromSystemMemory);
  assert(d4[1].Flags.PopulatedByReservedDDRByFirmware && d5[1].Flags.PopulatedByReservedDDRByFirmware);

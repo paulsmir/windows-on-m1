@@ -3,7 +3,9 @@
 /* PRODUCTION_ALIAS_TYPES */
 #define STATUS_INVALID_IMAGE_FORMAT ((NTSTATUS)0xc000007b)
 #define ADMISSION_MEMORY_RUNTIME_TAG 0
+#ifndef KeMemoryBarrier
 #define KeMemoryBarrier() ((void)0)
+#endif
 #define ExInitializeFastMutex(p) (*(p)=0)
 #define ADMISSION_UAT_PAGE_CAPACITY 64
 #define ADMISSION_UAT_MAPPING_CAPACITY 8

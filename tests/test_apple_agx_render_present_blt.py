@@ -35,6 +35,7 @@ class PresentBltTests(unittest.TestCase):
 #include "render_submission.h"
 #include "render_submit_trace.h"
 #include "apple_agx_dma_shadow.h"
+#include "mpo_contract.h"
 #define _Use_decl_annotations_
 #define APPLE_AGX_GPUVA_G3_QUALIFICATION
 #define C_ASSERT(x) _Static_assert(x,#x)
@@ -79,7 +80,18 @@ typedef struct {unsigned AllocationIndex,SlotId,DriverId,AllocationOffset,PatchO
 typedef struct {ADMISSION_OBJECT_DEVICE Object;} ADMISSION_DEVICE;
 typedef struct {ADMISSION_OBJECT_CONTEXT Object;struct {int Active;} SchedulerContext;
  void *GpuvaG3Process;int GpuvaG3Poisoned;} ADMISSION_RENDER_CONTEXT;
-typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;} ADMISSION_CONTEXT;
+typedef int D3DDDIFORMAT;
+/* rc106/rc110: the no-DMA flip source must be a scanout-capable handle with
+ * the committed source-mode geometry (callbacks.c AdmissionDdiPresent). */
+typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable;} ADMISSION_ALLOCATION_HANDLE;
+typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;
+ ULONG CommittedWidth,CommittedHeight,CommittedStride;unsigned MpoEffective;} ADMISSION_CONTEXT;
+static void AdmissionRecordMpoPeriodic(ADMISSION_CONTEXT *c){(void)c;}
+static BOOLEAN AdmissionScanoutMpoEffective(ADMISSION_CONTEXT *c){return c->MpoEffective!=0u;}
+static BOOLEAN AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,ULONG w,ULONG h,ULONG s){
+ (void)c;return w==2560u && h==1600u && s==2560u*4u;}
+static BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f){(void)c;return f==D3DDDIFMT_A8R8G8B8;}
+
 typedef struct {unsigned Magic;ADMISSION_DEVICE *Device;unsigned RuntimeAllocation;
  ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;} ADMISSION_OPEN_ALLOCATION;
 typedef struct {void *pDmaBuffer;unsigned DmaSize;void *pDmaBufferPrivateData;
@@ -154,10 +166,12 @@ int main(void){
  assert(sizeof(ADMISSION_PRESENT_OPEN_ENDPOINT)==64);
  assert(sizeof(DXGK_ALLOCATIONLIST)==24 && sizeof(DXGK_PRESENTALLOCATIONINFO)==32);
  assert(offsetof(DXGK_PRESENTALLOCATIONINFO,AllocationVirtualAddress)==8);
- ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1},1};
+ ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1,0},1,2560,1600,2560*4,0};
  ADMISSION_DEVICE device={{ADMISSION_OBJECT_DEVICE_MAGIC,2,&adapter.ObjectAdapter,0,1,2}};
  ADMISSION_RENDER_CONTEXT context={{ADMISSION_OBJECT_CONTEXT_MAGIC,2,&device.Object,0,0,1,0},{1},NULL,0};
- ADMISSION_ALLOCATION_OBJECT src={0},dst={0};
+ ADMISSION_ALLOCATION_HANDLE src_handle={0};ADMISSION_ALLOCATION_OBJECT dst={0};
+ src_handle.ScanoutCapable=1;
+#define src src_handle.Object
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,1,&src.Description));
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&dst.Description));
  src.Magic=dst.Magic=ADMISSION_ALLOCATION_OBJECT_MAGIC;
@@ -348,5 +362,6 @@ int main(void){
                             '-fsanitize=address,undefined','-I',str(RENDER/'include'),'-I',str(SHARED/'include'),str(program),
                             str(RENDER/'src/render_allocation.c'),str(RENDER/'src/render_present.c'),
                             str(RENDER/'src/render_submission.c'),
+                            str(RENDER/'src/mpo_contract.c'),
                             str(SHARED/'src/apple_agx_dma_shadow.c'),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True)

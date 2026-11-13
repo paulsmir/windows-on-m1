@@ -11,6 +11,9 @@
 #include "apple_agx_local_reserve_abi.h"
 #include "apple_agx_residency.h"
 #include "apple_agx_uat_publication.h"
+#include "render_paging.h"
+#define ADMISSION_MAX_PAGING_RECORDS 64u
+#define ADMISSION_PAGING_PRIVATE_BYTES (ADMISSION_MAX_PAGING_RECORDS * sizeof(ADMISSION_PAGING_RECORD))
 
 typedef uint32_t ULONG;
 typedef uint64_t ULONGLONG;
@@ -25,6 +28,7 @@ typedef int32_t NTSTATUS;
 typedef struct { int64_t QuadPart; } PHYSICAL_ADDRESS;
 enum { CmResourceTypeMemory = 3, CmResourceTypeInterrupt = 2,
        CmResourceTypeDevicePrivate = 129, CmResourceShareDeviceExclusive = 1,
+       CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE = 0,
        CM_RESOURCE_INTERRUPT_LATCHED = 1 };
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
@@ -123,6 +127,13 @@ typedef struct {
   ADMISSION_PHYSICAL_ALLOCATION *Scratch;
   void *Request; ULONGLONG RequestIpa;
 } ADMISSION_PHYSICAL_OWNER;
+typedef int32_t LONG;
+typedef uint32_t UINT;
+typedef void *HANDLE;
+#include <wchar.h>
+#include "mpo_hold.h"
+#include "mpo_layers.h"
+/* PRODUCTION_MPO_TYPES */
 typedef struct {
   DXGK_DEVICE_INFO DeviceInformation;
   APPLE_AGX_LOCAL_RESERVE_RECEIPT LocalReserveReceipt;
@@ -135,8 +146,38 @@ typedef struct {
   BOOLEAN InterfaceValid; void *PhysicalDeviceObject;
   int MemoryStartStage,MemoryStartStatus;
   APPLE_AGX_SOFTWARE_APERTURE_ENTRY *ApertureEntries;
+  /* MPO state ScanoutStart/Stop reset (S2, NP-1, HOLD-3); the replay runs
+   * with every Wom1Mpo* switch at its default (two planes off). */
+  ADMISSION_MPO_RECEIPT Mpo;
+  ADMISSION_MPO_GATE_RECEIPT MpoGate;
+  ADMISSION_MPO_HOLD MpoHold;
+  volatile LONG MpoHoldLock;
+  ULONG MpoLeadUs;
+  ADMISSION_MPO_SCRATCH_STATE MpoScratch;
+  ULONGLONG MpoScratchPoolOffset;
+  PUCHAR MpoScratchCpu;
+  ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
+  /* rc106/rc110: QueuePresent checks the committed source mode and counts
+   * refusals in the display-modes receipt. */
+  ULONG CommittedWidth, CommittedHeight, CommittedStride;
+  ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
 } ADMISSION_CONTEXT;
+static BOOLEAN AdmissionScanoutSwitchEnabled(ADMISSION_CONTEXT *c, const wchar_t *name)
+{ (void)c; (void)name; return FALSE; }
+static ULONG AdmissionScanoutSwitchValue(ADMISSION_CONTEXT *c, const wchar_t *name, ULONG fallback)
+{ (void)c; (void)name; return fallback; }
+static void AdmissionMpoPublishStart(ADMISSION_CONTEXT *c) { (void)c; }
+static void AdmissionMpoPublishStop(ADMISSION_CONTEXT *c) { (void)c; }
+static void AdmissionMpoCommitDpcStart(ADMISSION_CONTEXT *c) { (void)c; }
+static void AdmissionMpoCommitDpcStop(ADMISSION_CONTEXT *c) { (void)c; }
+static LONGLONG AdmissionMpoGateQpc(ADMISSION_CONTEXT *c) { (void)c; return 1; }
+#ifndef KeMemoryBarrier
+#define KeMemoryBarrier() ((void)0)
+#endif
 /* PRODUCTION_VIEW_TYPE */
+/* Two-plane MPO is off in this replay; the MPO scratch is never placed. */
+static NTSTATUS AdmissionMemoryRuntimeScanoutScratch(ADMISSION_CONTEXT *c, ADMISSION_SCANOUT_MEMORY_VIEW *v, ULONGLONG *o)
+{ (void)c; (void)v; (void)o; assert(0 && "MPO scratch with two planes off"); return STATUS_INVALID_DEVICE_STATE; }
 typedef struct {
   PVOID CpuAddress;
   ULONGLONG GuestIpaAddress, HostPhysicalAddress, GpuVirtualAddress, Bytes;
@@ -497,7 +538,13 @@ static APPLE_AGX_SCANOUT_BOOL AdmissionScanoutWrite32(
 typedef int64_t LONG64;
 typedef unsigned UINT;
 typedef struct { unsigned Width,Height,Pitch,BytesPerPixel,Format; ULONGLONG Size; } ADMISSION_ALLOCATION_DESCRIPTION;
-typedef struct { struct { unsigned Magic; ADMISSION_ALLOCATION_DESCRIPTION Description; } Object; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct { struct { unsigned Magic; ADMISSION_ALLOCATION_DESCRIPTION Description; } Object; ULONG ScanoutCapable; } ADMISSION_ALLOCATION_HANDLE;
+typedef int D3DDDIFORMAT;
+static BOOLEAN AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c, ULONG w, ULONG h, ULONG stride)
+{ (void)c; return w == 2560u && h == 1600u && stride == 10240u; }
+static BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c, D3DDDIFORMAT f)
+{ (void)c; return f == D3DDDIFMT_A8R8G8B8; }
+static ULONGLONG AdmissionScanoutTime100ns(void) { return 1; }
 typedef struct { unsigned VidPnSourceId; void *hAllocation; unsigned PrimarySegment; PHYSICAL_ADDRESS PrimaryAddress; } DXGKARG_SETVIDPNSOURCEADDRESS;
 static bool AdmissionAllocationDescriptionValid(const ADMISSION_ALLOCATION_DESCRIPTION *d) { return d->Size != 0; }
 /* PRODUCTION_QUEUE_PRESENT */
@@ -524,7 +571,9 @@ static int replay_scanout_start(ADMISSION_CONTEXT *context) {
   assert(scanout_broker.registered_pool_size == 0x3b800000ULL);
   assert(scanout_broker.pool_pa == context->LocalReserveReceipt.HostPa);
   ADMISSION_ALLOCATION_HANDLE primary={.Object={ADMISSION_ALLOCATION_OBJECT_MAGIC,
-    {2560,1600,10240,4,D3DDDIFMT_A8R8G8B8,APPLE_AGX_SCANOUT_J313_SURFACE_SIZE}}};
+    {2560,1600,10240,4,D3DDDIFMT_A8R8G8B8,APPLE_AGX_SCANOUT_J313_SURFACE_SIZE}},
+    .ScanoutCapable=1};
+  context->CommittedWidth=2560;context->CommittedHeight=1600;context->CommittedStride=10240;
   /* A primary at the pool end lies outside the registered pool. */
   DXGKARG_SETVIDPNSOURCEADDRESS args={0,&primary,2,{context->Memory.Topology.Local.Base+0x3b800000}};
   context->DisplayActive=context->SourceVisible=TRUE;

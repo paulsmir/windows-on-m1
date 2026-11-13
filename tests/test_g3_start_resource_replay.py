@@ -1,6 +1,7 @@
 """Run the production KMD platform resource validator with EXP831 inputs."""
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
@@ -71,6 +72,17 @@ class G3StartResourceReplay(unittest.TestCase):
         lifecycle=lifecycle.replace("/* PRODUCTION_ALIAS_TYPES */",alias_types)
         lifecycle=lifecycle.replace("/* PRODUCTION_STAGE_ENUM */",stage_enum).replace("/* PRODUCTION_ALIAS_DATA */",alias_source).replace("/* PRODUCTION_MEMORY_LIFECYCLE */",lifecycle_functions)
         shim = (ROOT / "tests/fixtures/g3_start_resource_replay.c").read_text()
+        # S2/NP-1/HOLD-3 (MPO): ScanoutStart/Stop now reset and publish the MPO
+        # receipt, gate and plane state; take those types from the header.
+        header_text = HEADER.read_text()
+        mpo_types = "\n".join(
+            header_text[header_text.index(a):header_text.index(b) + len(b)]
+            for a, b in (("#define ADMISSION_MPO_RECEIPT_VERSION", "} ADMISSION_MPO_RECEIPT;"),
+                         ("#define ADMISSION_MPO_GATE_QUERY_TYPES", "#define ADMISSION_MPO_GATE_CLEAR_STOP 1u"),
+                         ("typedef struct _ADMISSION_MPO_PLANE_STATE {", "} ADMISSION_MPO_PLANE_STATE;"),
+                         # rc110 (EXP2049): QueuePresent counts its refusals here.
+                         ("#define ADMISSION_DISPLAY_MODES_RECEIPT_VERSION", "} ADMISSION_DISPLAY_MODES_RECEIPT;")))
+        shim = shim.replace("/* PRODUCTION_MPO_TYPES */", mpo_types)
         scanout_source=(RENDER / "src/scanout_windows.c").read_text()
         runtime=re.search(r'typedef struct _ADMISSION_SCANOUT_RUNTIME.*?} ADMISSION_SCANOUT_RUNTIME;',scanout_source,re.S).group()
         control=re.search(r'_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVsyncControl\(.*?^}',scanout_source,re.S|re.M).group()
@@ -92,17 +104,22 @@ class G3StartResourceReplay(unittest.TestCase):
                               .replace("/* PRODUCTION_BACKEND_VIEW */", backend_view)
                               .replace("/* PRODUCTION_SCANOUT_START */", scanout_start)
                               .replace("/* PRODUCTION_SCANOUT_STOP */", scanout_stop)
-                              .replace("/* PRODUCTION_QUEUE_PRESENT */", scanout_get + "\n" + queue_present)
+                              .replace("/* PRODUCTION_QUEUE_PRESENT */", scanout_get + "\n" +
+                     function_body(scanout_source, "AdmissionScanoutFormatCode", "ULONG") + "\n" +
+                     function_body(scanout_source, "AdmissionScanoutTakeNextMpo", "VOID") + "\n" +
+                     queue_present)
                               .replace("/* PRODUCTION_VALIDATOR */", validator)
                               .replace("/* SEGMENT_QUERY_REPLAY */", queries)
                               .replace("/* MEMORY_LIFECYCLE_REPLAY */", lifecycle))
             built = subprocess.run(
-                ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                  "-Wno-unused-function",
                  "-I", str(INCLUDE), "-I", str(RENDER / "include"),
                  "-I", str(ROOT / "m1n1_windows/src"), str(source),
                  str(ROOT / "m1n1_windows/src/hv_agx_scanout_broker.c"),
                  str(RENDER / "src/render_memory.c"),
+                 str(RENDER / "src/mpo_hold.c"), str(RENDER / "src/mpo_layers.c"),
+                 str(RENDER / "src/mpo_contract.c"),
                  *[str(INCLUDE.parent / "src" / (name + ".c")) for name in (
                      "apple_agx_scanout", "apple_agx_fixed_panel",
                      "apple_agx_software_aperture", "apple_agx_local_segment",
