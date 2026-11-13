@@ -1,13 +1,18 @@
 /*
- * AppleIsp: AVStream (KS) minidriver for the J313 FaceTime HD camera.
+ * AppleIsp: AVStream (KS) minidriver for the Apple ISP built-in camera.
  * Offline skeleton; never built or run on hardware (see ../README.md).
  *
+ * Portability: the driver compiles in no SoC or machine values.  It reads
+ * the machine contract (ACPI ICFG + _CRS), looks up the SoC table by the
+ * contract's SoC id, and the sensor table by the sensor id the firmware
+ * reports.  Formats are built from the sensor's presets at StartDevice.
+ *
  * Stage gate (compile time, AISP_STAGE):
- *   0  enumerate, validate ACPI resources and boot values, touch no MMIO
+ *   0  enumerate, validate the machine contract and resources, no MMIO
  *   1  + power the ISP, boot its firmware in StartDevice, start the command
- *        processor, detect the sensor (CONFIG_GET, CH_INFO_GET = 0x248),
- *        suspend and power down again (no sensor channel, no frames)
- *   2  + one NV12 1280x720@30 capture pin streaming through AVStream
+ *        processor, detect the sensor (CONFIG_GET, CH_INFO_GET) and require a
+ *        sensor table entry, suspend and power down (no sensor channel)
+ *   2  + one capture pin with an NV12 range per sensor preset
  */
 #ifndef APPLEISP_H
 #define APPLEISP_H
@@ -18,19 +23,17 @@
 #include <ksmedia.h>
 
 #include "apple_isp.h"
-#include "apple_isp_acpi.generated.h"
 
 #ifndef AISP_STAGE
 #define AISP_STAGE 0
 #endif
 
 #define AISP_POOL_TAG 'pIsA'
-#define AISP_WIDTH 1280u
-#define AISP_HEIGHT 720u
 #define AISP_FPS 30u
-#define AISP_FRAME_BYTES (AISP_WIDTH * AISP_HEIGHT * 3u / 2u)
 #define AISP_RING_FRAMES 4u /* NV12 buffers owned by the driver (Asahi allows up to 16) */
-#define AISP_SETFILE_PATH L"\\SystemRoot\\System32\\drivers\\AppleIsp\\isp_1820_01XX.dat"
+#define AISP_MAX_WINDOWS 16u
+#define AISP_MAX_PRESETS 16u
+#define AISP_SETFILE_DIR L"\\SystemRoot\\System32\\drivers\\AppleIsp\\"
 
 typedef struct _AISP_DMA_REGION {
     UINT64 Iova, Size;
@@ -39,27 +42,31 @@ typedef struct _AISP_DMA_REGION {
 } AISP_DMA_REGION;
 
 #define AISP_MAX_REGIONS 64u
-#define AISP_MAX_L2 8u /* 8 * 32 MiB = 256 MiB of IOVA, enough for stage 2 */
+#define AISP_MAX_L2 8u /* 8 * 32 MiB = 256 MiB of IOVA */
 
 typedef struct _AISP_DEVICE {
     PKSDEVICE KsDevice;
     PDEVICE_OBJECT Pdo;
 
-    /* ACPI resources in _CRS order (config/j313-isp.json). */
-    PHYSICAL_ADDRESS WindowPa[AISP_ACPI_WINDOW_COUNT];
-    SIZE_T WindowSize[AISP_ACPI_WINDOW_COUNT];
-    volatile UCHAR *WindowVa[AISP_ACPI_WINDOW_COUNT];
+    /* Machine contract (ACPI ICFG) and the tables it selects. */
+    struct aisp_machine Machine;
+    const struct aisp_soc *Soc;
+    const struct aisp_sensor *SensorTable; /* after detection */
+    struct aisp_ch_info Sensor;
+    UINT64 HeapTop;
+
+    /* _CRS memory windows in role order: coproc, dart x Soc->dart_count,
+     * power-states, further register pages. */
+    ULONG WindowCount;
+    PHYSICAL_ADDRESS WindowPa[AISP_MAX_WINDOWS];
+    SIZE_T WindowSize[AISP_MAX_WINDOWS];
+    volatile UCHAR *WindowVa[AISP_MAX_WINDOWS];
     ULONG InterruptCount;
     CM_PARTIAL_RESOURCE_DESCRIPTOR Interrupt[2];
     PKINTERRUPT IspInterrupt;
     KDPC Dpc;
 
-    /* Boot values patched by Mu. */
-    struct aisp_segment Segment[2];
-    enum aisp_os_fw OsFirmware;
-    UINT64 HeapTop;
-
-    /* DART: one L1 table shared by the three instances, L2 on demand. */
+    /* DART: one L1 table shared by all instances, L2 on demand. */
     PVOID L1Va;
     UINT64 L1Pa;
     PVOID L2Va[AISP_MAX_L2];
@@ -72,18 +79,29 @@ typedef struct _AISP_DEVICE {
     struct aisp_boot Boot;
     FAST_MUTEX CommandLock;
 
+    /* Formats (stage 2), built from the sensor table. */
+    KS_DATARANGE_VIDEO *Ranges;
+    PKSDATARANGE RangePtr[AISP_MAX_PRESETS];
+    ULONG RangeCount;
+    KSPIN_DESCRIPTOR_EX PinDesc;
+    KSFILTER_DESCRIPTOR FilterDesc;
+    KSALLOCATOR_FRAMING_EX Framing;
+    PKSFILTERFACTORY Factory;
+
     /* Stream (stage 2). */
     KSPIN_LOCK StreamLock;
     enum aisp_stream_state Stream;
     PKSPIN Pin;
+    const struct aisp_preset *Preset; /* chosen by SetDataFormat */
+    ULONG FrameBytes, LumaBytes;
     struct { UINT64 Iova; PUCHAR Va; BOOLEAN Submitted; } Meta[AISP_MAX_BUFFERS], Frame[AISP_RING_FRAMES];
     UINT64 DataIova;          /* setfile surface (ISP_FIRMWARE_DATA_SIZE) */
     PUCHAR DataVa;
     UINT32 SetfileSize;       /* 0: no calibration loaded */
-    struct aisp_ch_info Sensor;
     PIO_WORKITEM ServiceWork; /* PASSIVE: SHAREDMALLOC + buffer resubmission */
     LONG ServiceQueued;
-    PUCHAR Staging[2];        /* NV12 copies taken before the buffer is returned */
+    PUCHAR Staging[2];        /* frame copies taken before the buffer is returned */
+    ULONG StagingBytes;
     LONG StagingWrite;
     LONG ReadyFrame;          /* staging index of the newest frame, -1 none */
     ULONG FirmwareBoots;      /* telemetry: Asahi boots per stream */
@@ -92,9 +110,9 @@ typedef struct _AISP_DEVICE {
 
 /* driver.c */
 extern const KSDEVICE_DESCRIPTOR AispDeviceDescriptor;
-NTSTATUS AispReadBootValues(PAISP_DEVICE Dev);
 
 /* hw.c */
+NTSTATUS AispHwCheckWindows(PAISP_DEVICE Dev);
 NTSTATUS AispHwMapWindows(PAISP_DEVICE Dev);
 VOID AispHwUnmapWindows(PAISP_DEVICE Dev);
 VOID AispHwInitOps(PAISP_DEVICE Dev);
@@ -110,7 +128,8 @@ KSERVICE_ROUTINE AispIsr;
 KDEFERRED_ROUTINE AispDpc;
 
 /* pin.c */
-extern const KSFILTER_DESCRIPTOR AispFilterDescriptor;
+NTSTATUS AispCreateFilter(PAISP_DEVICE Dev);
+VOID AispFreeFilter(PAISP_DEVICE Dev);
 BOOLEAN AispCopyReadyFrame(PAISP_DEVICE Dev, PUCHAR Dst, ULONG DstSize);
 
 #endif

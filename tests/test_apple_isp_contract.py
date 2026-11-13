@@ -1,11 +1,10 @@
-"""J313 ISP contract: config/j313-isp.json, the generated ACPI device and the
-generated Windows header must agree with each other, with the protocol
-constants and with the guest layout.
+"""Apple ISP camera contract and portability.
 
-Catches: an address edited in one place only (wrong MMIO handed to Windows),
-a stale generated file, an ASL that iasl rejects, a boot-time sentinel that
-Mu could not patch exactly once, and a DMA window that disagrees with the
-guest layout the hypervisor actually builds."""
+Catches: a machine table that disagrees with the guest layout the hypervisor
+builds, a stale generated ACPI/test file, an ASL that iasl rejects, a
+boot-time sentinel Mu could not patch exactly once, windows out of role
+order, and SoC/machine names or addresses creeping into driver logic (they
+belong in config/<machine>-isp.json, the SoC table or the sensor table)."""
 import json
 import re
 import shutil
@@ -17,92 +16,110 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import generate_j313_isp_contract as gen  # noqa: E402
+import generate_isp_contract as gen  # noqa: E402
 
-HEADER = ROOT / "drivers/webcam/protocol/include/apple_isp.h"
+WEBCAM = ROOT / "drivers/webcam"
 DSDT = ROOT / "mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DSDT.asl"
-
-
-def defines(path):
-    out = {}
-    for name, value in re.findall(r"#define (AISP_\w+)\s+(0x[0-9a-fA-F]+|\d+)(?:ULL|ull|u)?\b",
-                                  path.read_text()):
-        out[name] = int(value, 0)
-    return out
+# Driver logic: everything except the per-SoC / per-sensor tables.
+LOGIC = sorted(p for p in [*WEBCAM.glob("windows/*.[ch]"), *WEBCAM.glob("windows/*.inf"),
+                           *WEBCAM.glob("protocol/src/*.c"), *WEBCAM.glob("protocol/include/*.h")]
+               if not p.name.endswith("_tables.c"))
+FORBIDDEN = re.compile(r"(?i)\bj3\d\d\b|\bt8\d{3}\b|\bt60\d\d\b|\bimx\d{3}\b|0x22a000000|0x23b70|0x200014000")
 
 
 class AppleIspContract(unittest.TestCase):
     def setUp(self):
-        self.c = gen.load()
-        self.h = defines(HEADER)
+        self.paths = gen.machines()
+        self.assertTrue(self.paths, "no config/*-isp.json machine table")
+        self.c = {p.name: gen.load(p) for p in self.paths}
 
     def test_generated_files_are_current(self):
-        self.assertEqual(gen.main(["--check"]), 0, "run tools/generate_j313_isp_contract.py")
+        self.assertEqual(gen.main(["--check"]), 0, "run tools/generate_isp_contract.py")
 
-    def test_header_matches_contract(self):
-        self.assertEqual(self.h["AISP_ISP_BASE_T8103"], int(self.c["isp_base"], 16))
-        self.assertEqual(self.h["AISP_PMGR_BASE_T8103"], int(self.c["pmgr_base"], 16))
-        self.assertEqual(self.h["AISP_REVISION_T8103"], int(self.c["revision"], 16))
-        self.assertEqual(self.h["AISP_PMGR_PS_RMX"], int(self.c["pmgr_parent_domains"]["ps_rmx"], 16))
-        self.assertEqual(self.h["AISP_PMGR_PS_ISP_SYS"], int(self.c["pmgr_parent_domains"]["ps_isp_sys"], 16))
-        windows = {w[0]: (w[1], w[2]) for w in self.c["_windows"]}
-        self.assertEqual(windows["coproc"][0], int(self.c["isp_base"], 16))
-        ps = windows["pmgr-isp-ps"][0]
-        self.assertEqual(ps, int(self.c["pmgr_base"], 16) + 0x4000)
-        self.assertEqual(int(self.c["soc_addresses_for_firmware"]["pmu_base"], 16), ps)
+    def test_driver_logic_names_no_soc_or_machine(self):
+        hits = []
+        for path in LOGIC:
+            for n, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
+                if FORBIDDEN.search(line):
+                    hits.append(f"{path.relative_to(ROOT)}:{n}: {line.strip()}")
+        self.assertEqual(hits, [], "SoC/machine constants belong in tables or config")
 
-    def test_dma_window_matches_guest_layout(self):
+    def test_dma_view_matches_guest_layout(self):
+        c = self.c["j313-isp.json"]
         layout = json.loads((ROOT / "config/j313-guest-layout.json").read_text())
-        self.assertEqual(self.h["AISP_GUEST_LOW_IPA"], int(layout["low_mem_ipa"], 16))
-        self.assertEqual(self.h["AISP_GUEST_LOW_PA"], int(layout["low_mem_pa"], 16))
-        self.assertEqual(self.h["AISP_GUEST_LOW_SIZE"], int(layout["low_mem_size"], 16))
-        self.assertEqual(self.h["AISP_GUEST_RAM_END"], int(layout["ram_end"], 16))
-        self.assertLessEqual(self.h["AISP_GUEST_RAM_BASE"], int(layout["phys_base"], 16))
-        text = (ROOT / "drivers/storage/appleans/common/ans_direct.h").read_text()
-        self.assertIn(f"#define ANSD_RAM_BASE 0x{self.h['AISP_GUEST_RAM_BASE']:x}ULL", text)
+        v = {k: int(c["dma_view"][k], 16) for k in ("low_ipa", "low_pa", "low_size", "ram_base", "ram_end")}
+        self.assertEqual(v["low_ipa"], int(layout["low_mem_ipa"], 16))
+        self.assertEqual(v["low_pa"], int(layout["low_mem_pa"], 16))
+        self.assertEqual(v["low_size"], int(layout["low_mem_size"], 16))
+        self.assertEqual(v["ram_end"], int(layout["ram_end"], 16))
+        self.assertLessEqual(v["ram_base"], int(layout["phys_base"], 16))
+        ans = (ROOT / "drivers/storage/appleans/common/ans_direct.h").read_text()
+        self.assertIn(f"#define ANSD_RAM_BASE 0x{v['ram_base']:x}ULL", ans)
+
+    def test_icfg_layout(self):
+        for c in self.c.values():
+            raw = gen.icfg_bytes(c)
+            self.assertEqual(len(raw), 0x88)
+            self.assertEqual(raw[:8], b"AISPCFG1")
+            for off in range(0x50, 0x88, 8):
+                self.assertEqual(int.from_bytes(raw[off + 4:off + 8], "little"), gen.SENTINEL_TAG)
 
     def test_interrupts_do_not_collide_with_known_guest_vintids(self):
         used = {64, 857, 865} | set(range(880, 889))  # NVMe synthetic, xHCI, input, AGX G2
-        for irq in self.c["interrupts"]:
-            self.assertNotIn(irq["guest_vintid"], used, irq["name"])
-            self.assertTrue(irq["level"])
+        for c in self.c.values():
+            for irq in c["interrupts"]:
+                self.assertNotIn(irq["guest_vintid"], used, irq["name"])
+                self.assertTrue(irq["level"])
 
     def test_hid_is_unique_in_the_platform_dsdt(self):
         if not DSDT.exists():
             self.skipTest("mu checkout not present in this worktree")
-        for inc in DSDT.parent.glob("*.asl*"):
-            self.assertNotIn(f'"{self.c["acpi_hid"]}"', inc.read_text(errors="ignore"), inc.name)
+        for c in self.c.values():
+            for inc in DSDT.parent.glob("*.asl*"):
+                self.assertNotIn(f'"{c["acpi_hid"]}"', inc.read_text(errors="ignore"), inc.name)
 
     def test_asl_compiles_and_sentinels_patch_exactly_once(self):
         iasl = shutil.which("iasl")
         if not iasl:
             self.skipTest("iasl not installed")
-        with tempfile.TemporaryDirectory() as tmp:
-            asl = Path(tmp) / "t.asl"
-            asl.write_text('DefinitionBlock ("", "DSDT", 2, "TEST", "ISPTEST", 1)\n{\n Scope (\\_SB)\n {\n'
-                           + gen.ASL_OUT.read_text() + " }\n}\n")
-            run = subprocess.run([iasl, "-vs", str(asl)], cwd=tmp, capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            aml = (Path(tmp) / "t.aml").read_bytes()
-        self.assertIn(b"APPL0004", aml)
-        values = {name: 0x1000 + i for i, name in enumerate(self.c["_sentinels"])}
-        patched = gen.patch_aml(aml, values, self.c["_sentinels"])
-        for name, sentinel in self.c["_sentinels"].items():
-            self.assertNotIn(sentinel.to_bytes(8, "little"), patched, name)
-            self.assertIn(b"\x0e" + values[name].to_bytes(8, "little"), patched)
-        with self.assertRaises(ValueError):
-            gen.patch_aml(patched, values, self.c["_sentinels"])  # already patched
-        with self.assertRaises(KeyError):
-            gen.patch_aml(aml, {}, self.c["_sentinels"])
-
-    def test_loader_rejects_overlapping_windows(self):
-        bad = json.loads(gen.CONTRACT.read_text())
-        bad["mmio_windows"].append({"name": "x", "base": "0x22c0e8000", "size": "0x4000", "source": "t"})
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "c.json"
-            p.write_text(json.dumps(bad))
+        for c in self.c.values():
+            asl_text = gen.render_asl(c)
+            with tempfile.TemporaryDirectory() as tmp:
+                asl = Path(tmp) / "t.asl"
+                asl.write_text('DefinitionBlock ("", "DSDT", 2, "TEST", "ISPTEST", 1)\n{\n Scope (\\_SB)\n {\n'
+                               + asl_text + " }\n}\n")
+                run = subprocess.run([iasl, "-vs", str(asl)], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                aml = (Path(tmp) / "t.aml").read_bytes()
+            self.assertIn(c["acpi_hid"].encode(), aml)
+            self.assertIn(b"AISPCFG1", aml)
+            values = {name: 0x1000 + i for i, name in enumerate(c["_sentinels"])}
+            patched = gen.patch_aml(aml, values, c["_sentinels"])
+            self.assertNotIn(gen.SENTINEL_TAG.to_bytes(4, "little"), patched)
             with self.assertRaises(ValueError):
-                gen.load(p)
+                gen.patch_aml(patched, values, c["_sentinels"])  # already patched
+            with self.assertRaises(KeyError):
+                gen.patch_aml(aml, {}, c["_sentinels"])
+
+    def test_loader_rejects_bad_tables(self):
+        base = json.loads(self.paths[0].read_text())
+        cases = []
+        overlap = json.loads(json.dumps(base))
+        overlap["mmio_windows"].append({"role": "registers", "name": "x", "base": "0x22c0e8000",
+                                        "size": "0x4000", "source": "t"})
+        cases.append(overlap)
+        disorder = json.loads(json.dumps(base))
+        disorder["mmio_windows"][0], disorder["mmio_windows"][1] = disorder["mmio_windows"][1], disorder["mmio_windows"][0]
+        cases.append(disorder)
+        no_ps = json.loads(json.dumps(base))
+        no_ps["mmio_windows"] = [w for w in no_ps["mmio_windows"] if w["role"] != "power-states"]
+        cases.append(no_ps)
+        for bad in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "c.json"
+                p.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    gen.load(p)
 
 
 if __name__ == "__main__":

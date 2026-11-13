@@ -3,7 +3,7 @@
  * proxyclient/m1n1/fw/isp/{isp_base,isp_cmd,isp_vid,__init__}.py (t8103,
  * macOS 12.3 firmware) and the Asahi t8103/isp-imx248 device tree. */
 #include "apple_isp.h"
-#include "apple_isp_acpi.generated.h"
+#include "j313_isp_machine.generated.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -11,6 +11,10 @@
 #include <string.h>
 
 static int checks;
+/* Tables under test: the reference machine's SoC and sensor.  The protocol
+ * code itself receives them as data (ops->soc, cfg, sensor). */
+static const struct aisp_soc *S;
+static const struct aisp_sensor *SENSOR;
 #define CHECK(x)                                                                    \
     do {                                                                            \
         checks++;                                                                   \
@@ -122,17 +126,19 @@ static void test_chan_table(void)
 static void test_plan_and_bootargs(void)
 {
     uint64_t top;
-    CHECK(aisp_heap_top_for(AISP_REVISION_T8103, AISP_OS_FW_12_3, &top) == AISP_OK && top == 0x1800000);
-    CHECK(aisp_heap_top_for(AISP_REVISION_T8103, AISP_OS_FW_13_5, &top) == AISP_OK && top == 0x1000000);
-    CHECK(aisp_heap_top_for(0xb3091, AISP_OS_FW_13_5, &top) == AISP_E_REVISION);
-    CHECK(aisp_heap_top_for(AISP_REVISION_T8103, AISP_OS_FW_UNKNOWN, &top) == AISP_E_REVISION);
+    CHECK(aisp_fw_heap_top(S, AISP_OS_FW_12_3, &top) == AISP_OK && top == 0x1800000);
+    CHECK(aisp_fw_heap_top(S, AISP_OS_FW_13_5, &top) == AISP_OK && top == 0x1000000);
+    CHECK(aisp_fw_heap_top(S, AISP_OS_FW_14_7, &top) == AISP_E_REVISION); /* no source yet */
+    CHECK(aisp_fw_heap_top(NULL, AISP_OS_FW_13_5, &top) == AISP_E_REVISION);
+    CHECK(aisp_fw_heap_top(S, AISP_OS_FW_UNKNOWN, &top) == AISP_E_REVISION);
+    CHECK(!aisp_fw_setfile_load64(AISP_OS_FW_12_4) && aisp_fw_setfile_load64(AISP_OS_FW_13_5));
 
     struct aisp_iova_plan p;
     CHECK(aisp_plan_static(ref_seg, 0x1800000, &p) == AISP_OK);
     CHECK(p.heap_iova == 0xdd0000 && p.heap_size == 0xa30000); /* isp_base.py stage0 */
     CHECK(p.ipc_iova == 0x1804000 && p.ipc_size == 0x1c000);
     struct aisp_stage1_report rep = {7, 0xef40, 1, 0x2200000, 0};
-    CHECK(aisp_plan_after_stage1(&rep, &p) == AISP_OK);
+    CHECK(aisp_plan_after_stage1(&rep, S->dart_vm_size, &p) == AISP_OK);
     CHECK(p.extra_iova == 0x1824000 && p.extra_size == 0x2200000);
     CHECK(p.bootargs_iova == 0x1812f80);
     CHECK(p.cmd_iova == 0x1813140);
@@ -140,7 +146,7 @@ static void test_plan_and_bootargs(void)
 
     struct aisp_bootargs ba;
     uint8_t raw[AISP_BOOTARGS_SIZE];
-    aisp_bootargs_from_plan(&p, AISP_PLATFORM_ID_J313, &ba);
+    aisp_bootargs_from_plan(&p, 1, &ba);
     aisp_bootargs_pack(&ba, raw);
     CHECK(rd32(raw, 0x08) == 0x1804000 && rd32(raw, 0x10) == 0x1800000 && rd32(raw, 0x18) == 0xe800000);
     CHECK(rd32(raw, 0x20) == 0x1824000 && rd32(raw, 0x28) == 0x2200000 && rd32(raw, 0x30) == 1);
@@ -154,8 +160,8 @@ static void test_plan_and_bootargs(void)
     /* 13.5 heap top: shared region = [heap top, 256 MiB) (Asahi rule; the
      * 12.3 trace above is the same rule). */
     CHECK(aisp_plan_static(ref_seg, 0x1000000, &p) == AISP_OK && p.ipc_iova == 0x1004000);
-    CHECK(aisp_plan_after_stage1(&rep, &p) == AISP_OK);
-    aisp_bootargs_from_plan(&p, AISP_PLATFORM_ID_J313, &ba);
+    CHECK(aisp_plan_after_stage1(&rep, S->dart_vm_size, &p) == AISP_OK);
+    aisp_bootargs_from_plan(&p, 1, &ba);
     CHECK(ba.shared_base == 0x1000000 && ba.shared_size == 0xf000000);
     CHECK(ba.unk_iova1 == (uint32_t)(p.bootargs_iova + 0x174));
     /* Rejections. */
@@ -163,38 +169,63 @@ static void test_plan_and_bootargs(void)
     struct aisp_stage1_report bad = rep;
     bad.chan_count = 6;
     CHECK(aisp_plan_static(ref_seg, 0x1800000, &p) == AISP_OK);
-    CHECK(aisp_plan_after_stage1(&bad, &p) == AISP_E_FORMAT);
+    CHECK(aisp_plan_after_stage1(&bad, S->dart_vm_size, &p) == AISP_E_FORMAT);
     bad = rep;
     bad.args_offset = 0x1c000;
-    CHECK(aisp_plan_after_stage1(&bad, &p) == AISP_E_RANGE);
+    CHECK(aisp_plan_after_stage1(&bad, S->dart_vm_size, &p) == AISP_E_RANGE);
 }
 
-static void test_boot_values(void)
+static void put64(uint8_t *b, uint64_t v)
 {
-    uint64_t v[AISP_BOOT_VALUE_COUNT] = {0x8009e8000ull, 0x0, 0x9b4000, 0x8019b8000ull, 0x9b4000, 0x41c000,
-                                         AISP_OS_FW_13_5};
-    struct aisp_segment s[2];
-    enum aisp_os_fw fw;
-    CHECK(aisp_boot_values_parse(v, s, &fw) == AISP_OK && fw == AISP_OS_FW_13_5);
-    CHECK(s[0].phys == ref_seg[0].phys && s[1].size == ref_seg[1].size && s[1].iova == 0x9b4000);
-    uint64_t w[AISP_BOOT_VALUE_COUNT];
-    for (unsigned i = 0; i < AISP_BOOT_VALUE_COUNT; i++) {
-        memcpy(w, v, sizeof(w));
-        w[i] = AISP_ACPI_SENTINEL_BASE | (i + 1); /* unpatched ACPI name */
-        CHECK(aisp_boot_values_parse(w, s, &fw) == AISP_E_STATE);
+    for (int i = 0; i < 8; i++)
+        b[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void icfg_patched(uint8_t out[AISP_MACHINE_SIZE])
+{
+    const uint8_t gen[AISP_MACHINE_SIZE] = TEST_MACHINE_ICFG;
+    memcpy(out, gen, AISP_MACHINE_SIZE);
+    put64(out + 0x50, ref_seg[0].phys), put64(out + 0x58, ref_seg[0].iova), put64(out + 0x60, ref_seg[0].size);
+    put64(out + 0x68, ref_seg[1].phys), put64(out + 0x70, ref_seg[1].iova), put64(out + 0x78, ref_seg[1].size);
+    put64(out + 0x80, AISP_OS_FW_13_5);
+}
+
+static void test_machine_contract(void)
+{
+    const uint8_t gen[AISP_MACHINE_SIZE] = TEST_MACHINE_ICFG;
+    struct aisp_machine m;
+    /* As generated: every boot field still carries its sentinel. */
+    CHECK(aisp_machine_decode(gen, sizeof(gen), &m) == AISP_E_STATE);
+    uint8_t b[AISP_MACHINE_SIZE];
+    icfg_patched(b);
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_OK);
+    CHECK(m.soc_id == TEST_MACHINE_SOC_ID && aisp_soc_lookup(m.soc_id) == S);
+    CHECK(m.platform_id == 1 && m.temporal_filter == 0 && m.fw == AISP_OS_FW_13_5);
+    CHECK(m.dma.low_ipa == 0x100000 && m.dma.low_pa == 0x8a0100000ull && m.dma.ram_end == 0xa00000000ull);
+    CHECK(m.seg[0].phys == ref_seg[0].phys && m.seg[1].size == ref_seg[1].size && m.seg[1].iova == 0x9b4000);
+    for (unsigned off = 0x50; off <= 0x80; off += 8) {
+        icfg_patched(b);
+        put64(b + off, 0x4950415400000000ull | (off - 0x48) / 8); /* one field left unpatched */
+        CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_STATE);
     }
-    memcpy(w, v, sizeof(w));
-    w[0] = 0x850000000ull; /* inside Windows RAM */
-    CHECK(aisp_boot_values_parse(w, s, &fw) == AISP_E_FORMAT);
-    memcpy(w, v, sizeof(w));
-    w[3] = 0x8009ec000ull; /* overlaps text */
-    CHECK(aisp_boot_values_parse(w, s, &fw) == AISP_E_FORMAT);
-    memcpy(w, v, sizeof(w));
-    w[6] = 99;
-    CHECK(aisp_boot_values_parse(w, s, &fw) == AISP_E_REVISION);
-    memcpy(w, v, sizeof(w));
-    w[2] = 0;
-    CHECK(aisp_boot_values_parse(w, s, &fw) == AISP_E_FORMAT);
+    icfg_patched(b);
+    put64(b + 0x50, 0x850000000ull); /* firmware inside Windows RAM */
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_FORMAT);
+    icfg_patched(b);
+    put64(b + 0x68, 0x8009ec000ull); /* data overlaps text */
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_FORMAT);
+    icfg_patched(b);
+    put64(b + 0x80, 99);
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_REVISION);
+    icfg_patched(b);
+    put64(b + 0x60, 0);
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_FORMAT);
+    icfg_patched(b);
+    put64(b + 0x08, 2); /* unknown layout version */
+    CHECK(aisp_machine_decode(b, sizeof(b), &m) == AISP_E_FORMAT);
+    icfg_patched(b);
+    CHECK(aisp_machine_decode(b, AISP_MACHINE_SIZE - 1, &m) == AISP_E_ARG);
+    CHECK(aisp_soc_lookup(0x6000) == NULL); /* unported SoC: fail closed */
 }
 
 static void test_allocator_and_sharedmalloc(void)
@@ -202,7 +233,7 @@ static void test_allocator_and_sharedmalloc(void)
     struct aisp_iova_alloc a;
     uint64_t i1, i2, i3, sz;
     uint32_t tag;
-    aisp_iova_init(&a, 0x3a28000, AISP_DART_VM_SIZE);
+    aisp_iova_init(&a, 0x3a28000, S->dart_vm_size);
     CHECK(aisp_iova_alloc(&a, 0x18000, 1, &i1) == AISP_OK && i1 == 0x3a28000);
     CHECK(aisp_iova_alloc(&a, 0x4640, 2, &i2) == AISP_OK && i2 == 0x3a28000 + 0x18000 + 0x4000);
     CHECK(aisp_iova_free(&a, i1, &sz, &tag) == AISP_OK && sz == 0x18000 && tag == 1);
@@ -287,8 +318,7 @@ static void test_buffers_and_frames(void)
 
 static void test_commands(void)
 {
-    struct aisp_soc_addrs soc;
-    aisp_soc_addrs_t8103(&soc);
+    struct aisp_soc_addrs soc = S->fw;
     struct aisp_cmd c[AISP_PLAN_MAX];
     uint32_t n;
 
@@ -316,7 +346,8 @@ static void test_commands(void)
 
     /* Channel configuration: Asahi isp_ch_configure_capture order. */
     struct aisp_stream_cfg cfg = {0};
-    cfg.preset = aisp_preset_imx248(0);
+    cfg.preset = aisp_sensor_preset(SENSOR, 0);
+    cfg.soc = S;
     cfg.fps_max_q8 = AISP_FPS_MAX_Q8;
     cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
     cfg.fw = AISP_OS_FW_13_5;
@@ -360,7 +391,7 @@ static void test_commands(void)
 
     /* Setfile: 64-bit load on 13.5, 32-bit before. */
     cfg.setfile_iova = 0x3a2c000;
-    cfg.setfile_size = AISP_SETFILE_IMX248_SIZE;
+    cfg.setfile_size = SENSOR->setfile_size;
     CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 23 && c[1].opcode == 0x111);
     expect_words(&c[1], (const uint32_t[]){0, 0x111, 0, 0x3a2c000, 0, 0x442c}, 6);
     CHECK(c[1].insize == 0x18);
@@ -374,14 +405,14 @@ static void test_commands(void)
     cfg.fw = AISP_OS_FW_13_5;
 
     /* Other presets keep the crop and change the scaler output and strides. */
-    cfg.preset = aisp_preset_imx248(3);
+    cfg.preset = aisp_sensor_preset(SENSOR, 3);
     CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK);
     expect_words(&c[5], (const uint32_t[]){0, 0x801, 0, 168, 8, 960, 720}, 7);
     expect_words(&c[6], (const uint32_t[]){0, 0xb01, 0, 640, 480, 1, 0, 640, 640, 0, 0, 480, 0, 640}, 14);
-    cfg.preset = aisp_preset_imx248(5); /* 320 wide: stride rounds up to 320 (5*64) */
+    cfg.preset = aisp_sensor_preset(SENSOR, 5); /* 320 wide: stride rounds up to 320 (5*64) */
     CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && rd32(c[6].buf, 0x1c) == 320);
-    CHECK(aisp_preset_imx248(6) == NULL);
-    cfg.preset = aisp_preset_imx248(0);
+    CHECK(aisp_sensor_preset(SENSOR, 6) == NULL);
+    cfg.preset = aisp_sensor_preset(SENSOR, 0);
     cfg.fps_min_q8 = AISP_FPS_MAX_Q8 + 1;
     CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_E_ARG);
     cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
@@ -399,6 +430,21 @@ static void test_commands(void)
     CHECK(aisp_cmd_ch_info_get(0, &one) == AISP_OK && one.insize == 0x118 && one.outsize == 0x118);
     CHECK(!strcmp(aisp_opcode_name(0x100), "CISP_CMD_CH_START"));
     CHECK(!strcmp(aisp_opcode_name(0x21), "CISP_CMD_SUSPEND"));
+    CHECK(aisp_soc_frame_pool(S) == AISP_POOL_RENDERED);
+
+    /* A later SoC with scl1 + lpdp changes opcodes and adds the LPDP tuning
+     * without touching the plan code: same table-driven path. */
+    struct aisp_soc later = *S;
+    later.scl1 = true;
+    later.lpdp = true;
+    cfg.soc = &later;
+    cfg.preset = aisp_sensor_preset(SENSOR, 0);
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_OK && n == 23);
+    CHECK(c[1].opcode == 0x51b && c[6].opcode == 0x80c && c[7].opcode == 0xb09);
+    expect_words(&c[1], (const uint32_t[]){0, 0x51b, 0, 1, 15}, 5);
+    CHECK(aisp_soc_frame_pool(&later) == AISP_POOL_RENDERED_SCL1);
+    cfg.soc = NULL;
+    CHECK(aisp_plan_capture(&cfg, c, AISP_PLAN_MAX, &n) == AISP_E_ARG);
 }
 
 static void put_words(uint8_t *b, const uint32_t *w, size_t n)
@@ -438,14 +484,17 @@ static void test_detection_and_setfile(void)
     CHECK(aisp_ch_info_decode(infob, sizeof(infob), &ch) == AISP_E_FORMAT);
 
     /* Setfile header check (big-endian magic, minimum size). */
-    static uint8_t sf[AISP_SETFILE_IMX248_SIZE + 4];
+    static uint8_t sf[0x442c + 4];
+    CHECK(SENSOR->setfile_size == 0x442c && SENSOR->setfile_magic == 0x18200103);
+    CHECK(!strcmp(SENSOR->setfile_name, "isp_1820_01XX.dat") && !strcmp(SENSOR->name, "IMX248"));
+    CHECK(aisp_sensor_lookup(0x558) == NULL && aisp_sensor_preset(SENSOR, SENSOR->preset_count) == NULL);
     uint32_t sz;
     sf[0] = 0x18, sf[1] = 0x20, sf[2] = 0x01, sf[3] = 0x03;
-    CHECK(aisp_setfile_check(sf, sizeof(sf), &sz) == AISP_OK && sz == 0x442c);
-    CHECK(aisp_setfile_check(sf, AISP_SETFILE_IMX248_SIZE - 1, &sz) == AISP_E_FORMAT);
+    CHECK(aisp_setfile_check(SENSOR, sf, sizeof(sf), &sz) == AISP_OK && sz == 0x442c);
+    CHECK(aisp_setfile_check(SENSOR, sf, SENSOR->setfile_size - 1, &sz) == AISP_E_FORMAT);
     sf[3] = 0x04;
-    CHECK(aisp_setfile_check(sf, sizeof(sf), &sz) == AISP_E_FORMAT);
-    CHECK(AISP_SETFILE_IMX248_SIZE <= AISP_DATA_SURFACE_SIZE);
+    CHECK(aisp_setfile_check(SENSOR, sf, sizeof(sf), &sz) == AISP_E_FORMAT);
+    CHECK(SENSOR->setfile_size <= AISP_DATA_SURFACE_SIZE);
 }
 
 static void test_stream_machine(void)
@@ -471,24 +520,40 @@ static void test_dart_and_dma(void)
     CHECK(aisp_pmgr_ps_active(0xff) && aisp_pmgr_ps_active(0x100000ff));
     CHECK(!aisp_pmgr_ps_active(0x0f)); /* target set, actual not yet */
     CHECK(!aisp_pmgr_ps_active(0x40));
-    CHECK(aisp_dart_pte(0x8009e8000ull) == (0x8009e8000ull | (0xfffull << 40) | 0x3));
-    CHECK(aisp_dart_l1_entry(0x9d71a8000ull) == 0x9d71a8001ull);
-    CHECK(aisp_dart_ttbr(0x9d71a8000ull) == (0x80000000u | 0x9d71a8u));
+    /* Formats per m1n1 src/dart.c; the SoC table selects one. */
+    const struct aisp_dart_format *g1 = aisp_dart_format(AISP_DART_GEN1);
+    const struct aisp_dart_format *g1w = aisp_dart_format(AISP_DART_GEN1_WIDE);
+    const struct aisp_dart_format *g2 = aisp_dart_format(AISP_DART_GEN2);
+    CHECK(g1 && g1w && g2 && aisp_dart_format(S->dart_gen) == g1);
+    CHECK(aisp_dart_pte(g1, 0x8009e8000ull) == (0x8009e8000ull | (0xfffull << 40) | 0x3));
+    CHECK(aisp_dart_l1_entry(g1, 0x9d71a8000ull) == 0x9d71a8001ull);
+    CHECK(aisp_dart_ttbr(g1, 0x9d71a8000ull) == (0x80000000u | 0x9d71a8u));
+    CHECK(aisp_dart_pte(g1w, 0x8009e8000ull) == (0x8009e800ull | (0xfffull << 40) | 0x1));
+    CHECK(aisp_dart_ttbr(g2, 0x9d71a8000ull) == 0x9d71a9u);
+    CHECK(aisp_dart_ttbr_reg(g1, 0, 3) == 0x20c && aisp_dart_tcr_reg(g1, 1) == 0x104);
+    CHECK(aisp_dart_ttbr_reg(g2, 3, 0) == 0x140c && aisp_dart_tcr_reg(g2, 3) == 0x100c);
+    uint32_t sel, cmd;
+    aisp_dart_inval(g1, 2, &sel, &cmd);
+    CHECK(sel == 4 && cmd == 0x100000 && g1->inval_select_reg == 0x34 && g1->inval_cmd_reg == 0x20);
+    aisp_dart_inval(g2, 5, &sel, &cmd);
+    CHECK(cmd == 0x105 && g2->inval_cmd_reg == 0x80 && g2->inval_busy == 0x80000000u);
+    CHECK(aisp_dart_format((enum aisp_dart_gen)0) == NULL);
     CHECK(aisp_dart_l2_index(0x1804000) == 0x601 && aisp_dart_l1_index(0x1804000) == 0);
     CHECK(aisp_dart_l1_index(0x3a28000) == 1 && aisp_dart_l2_index(0x3a28000) == 0x68a);
-    CHECK(aisp_dart_iova_ok(0x3a28000, 0x4000));
-    CHECK(!aisp_dart_iova_ok(AISP_DART_VM_SIZE - 0x4000, 0x8000));
-    CHECK(!aisp_dart_iova_ok(0x1001, 0x4000));
+    CHECK(aisp_dart_iova_ok(0x3a28000, 0x4000, S->dart_vm_size));
+    CHECK(!aisp_dart_iova_ok(S->dart_vm_size - 0x4000, 0x8000, S->dart_vm_size));
+    CHECK(!aisp_dart_iova_ok(0x1001, 0x4000, S->dart_vm_size));
 
     uint64_t pa;
-    CHECK(aisp_dma_translate(0x850000000ull, 0x4000, &pa) && pa == 0x850000000ull);
-    CHECK(aisp_dma_translate(0x100000ull, 0x4000, &pa) && pa == 0x8a0100000ull); /* low window */
-    CHECK(aisp_dma_translate(0x3fffc000ull, 0x4000, &pa) && pa == 0x8a0100000ull + 0x3fefc000ull);
-    CHECK(!aisp_dma_translate(0x3fffc000ull, 0x8000, &pa));   /* crosses window end */
-    CHECK(!aisp_dma_translate(0x8a0100000ull, 0x4000, &pa)); /* backing alias */
-    CHECK(!aisp_dma_translate(0x22a000000ull, 0x4000, &pa)); /* MMIO */
-    CHECK(!aisp_dma_translate(0x9ffffc000ull, 0x8000, &pa)); /* crosses RAM end */
-    CHECK(!aisp_dma_translate(0x850001000ull, 0x4000, &pa)); /* unaligned */
+    const struct aisp_dma_view v = {0x100000, 0x8a0100000ull, 0x3ff00000, 0x818000000ull, 0xa00000000ull};
+    CHECK(aisp_dma_translate(&v, 0x850000000ull, 0x4000, &pa) && pa == 0x850000000ull);
+    CHECK(aisp_dma_translate(&v, 0x100000ull, 0x4000, &pa) && pa == 0x8a0100000ull); /* low window */
+    CHECK(aisp_dma_translate(&v, 0x3fffc000ull, 0x4000, &pa) && pa == 0x8a0100000ull + 0x3fefc000ull);
+    CHECK(!aisp_dma_translate(&v, 0x3fffc000ull, 0x8000, &pa));   /* crosses window end */
+    CHECK(!aisp_dma_translate(&v, 0x8a0100000ull, 0x4000, &pa)); /* backing alias */
+    CHECK(!aisp_dma_translate(&v, 0x22a000000ull, 0x4000, &pa)); /* MMIO */
+    CHECK(!aisp_dma_translate(&v, 0x9ffffc000ull, 0x8000, &pa)); /* crosses RAM end */
+    CHECK(!aisp_dma_translate(&v, 0x850001000ull, 0x4000, &pa)); /* unaligned */
     CHECK(aisp_dma_segment_page(0x8009e8000ull, 0x9b4000, ref_seg));
     CHECK(aisp_dma_segment_page(0x8019b8000ull + 0x418000, 0x4000, ref_seg));
     CHECK(!aisp_dma_segment_page(0x8019b8000ull + 0x41c000, 0x4000, ref_seg));
@@ -499,41 +564,39 @@ static void test_dart_and_dma(void)
  * memory window, so the Windows glue never maps an undeclared address. */
 static void test_acpi_windows_cover_registers(void)
 {
-    const struct aisp_mmio_window w[] = AISP_ACPI_WINDOWS;
-    CHECK(sizeof(w) / sizeof(w[0]) == AISP_ACPI_WINDOW_COUNT);
-    CHECK(AISP_ACPI_ISP_BASE == AISP_ISP_BASE_T8103);
+    const struct aisp_mmio_window w[] = TEST_MACHINE_WINDOWS;
+    const uint64_t coproc = w[0].base; /* role order: coproc first */
+    CHECK(sizeof(w) / sizeof(w[0]) == TEST_MACHINE_WINDOW_COUNT);
+    CHECK(TEST_MACHINE_DART_COUNT == S->dart_count);
+    const struct aisp_soc_regs *r = &S->reg;
     const uint32_t regs[] = {
-        AISP_REG_PMGR_0, AISP_REG_PMGR_3, AISP_REG_ASC_EDPRCR, AISP_REG_ASC_CONTROL, AISP_REG_ASC_STATUS,
-        AISP_REG_ASC_POWER_CYCLE(0), AISP_REG_ASC_POWER_CYCLE(5), AISP_REG_REVISION, AISP_REG_POWER_UNK_0,
-        AISP_REG_POWER_UNK_1, AISP_REG_POWER_UNK_2, AISP_REG_IRQ_INTERRUPT, AISP_REG_IRQ_ENABLE,
-        AISP_REG_GPIO(0), AISP_REG_GPIO(7), AISP_REG_SENSOR_CLOCK_EN(0), AISP_REG_IRQ_DOORBELL,
-        AISP_REG_IRQ_ACK, AISP_REG_DPE_UNK_0, AISP_REG_DPE_UNK_1, 0x8000, 0x920};
+        r->fabric[0], r->fabric[3], r->busy[0], r->busy[1], r->edprcr, r->control, r->status,
+        r->irq_mask0, r->irq_mask0 + 20, r->revision, r->mbox_irq_status, r->mbox_irq_enable,
+        aisp_reg_gpio(S, 0), aisp_reg_gpio(S, 7), r->sensor_clock_en, r->doorbell, r->ack,
+        r->power_unk[0], r->power_unk[1], r->power_unk[2]};
     for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-        uint64_t off;
-        int idx = aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, AISP_ISP_BASE_T8103, regs[i], &off);
-        if (idx < 0)
+        if (aisp_mmio_resolve(w, TEST_MACHINE_WINDOW_COUNT, coproc, regs[i], NULL) < 0)
             fprintf(stderr, "register 0x%x not covered\n", regs[i]);
-        CHECK(idx >= 0);
+        CHECK(aisp_mmio_resolve(w, TEST_MACHINE_WINDOW_COUNT, coproc, regs[i], NULL) >= 0);
     }
-    const struct aisp_mask_write *t;
-    uint32_t nt = aisp_fabric_tunables(&t);
-    for (uint32_t i = 0; i < nt; i++)
-        CHECK(aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, AISP_ISP_BASE_T8103, t[i].offset, NULL) == 0);
-    for (uint32_t i = 0; i < AISP_PS_COUNT; i++) {
-        uint64_t pa = AISP_PMGR_BASE_T8103 + AISP_PS_OFFSET(i);
-        CHECK(aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, 0, pa, NULL) >= 0);
-    }
-    /* DART register blocks are windows of their own. */
-    const uint64_t darts[3] = {0x22c0e8000ull, 0x22c0f4000ull, 0x22c0fc000ull};
-    for (int i = 0; i < 3; i++)
-        CHECK(aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, 0, darts[i] + AISP_DART_TTBR_OFF, NULL) >= 0);
-    CHECK(aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, 0, 0x23b700400ull, NULL) < 0); /* parent PS: Mu */
+    for (uint32_t i = 0; i < S->off_write_count; i++)
+        CHECK(aisp_mmio_resolve(w, TEST_MACHINE_WINDOW_COUNT, coproc, S->off_writes[i].offset, NULL) >= 0);
+    for (uint32_t i = 0; i < S->m1n1_tunable_count; i++)
+        CHECK(aisp_mmio_resolve(w, TEST_MACHINE_WINDOW_COUNT, coproc, S->m1n1_tunables[i].offset, NULL) == 0);
+    const struct aisp_mmio_window *ps = &w[TEST_MACHINE_PS_WINDOW];
+    CHECK(aisp_ps_offset(S, S->ps_count - 1) + 4 <= ps->size);
+    for (uint32_t k = 0; k < S->ps_off_count; k++)
+        CHECK(S->ps_off[k].offset < S->ps_count);
+    /* DART windows 1..n, each holding TTBR/TCR of stream 0. */
+    for (uint32_t i = 1; i <= S->dart_count; i++)
+        CHECK(w[i].size >= aisp_dart_ttbr_reg(aisp_dart_format(S->dart_gen), S->dart_sid, 3) + 4);
+    CHECK(TEST_MACHINE_PS_WINDOW == 1 + S->dart_count);
 }
 
 /* ------------------------------------------------- fake ISP firmware ---- */
 #define FAKE_REGIONS 16
 struct fake {
-    uint32_t gpio[8], asc_control, asc_status, irq_enable, revision, ps[AISP_PS_COUNT];
+    uint32_t gpio[8], asc_control, asc_status, irq_enable, revision, ps[32];
     uint32_t sensor_clk;
     struct { uint64_t iova, size; uint8_t *mem; } r[FAKE_REGIONS];
     int nr;
@@ -576,7 +639,7 @@ static int f_ioread(void *ctx, uint64_t iova, void *d, size_t len)
 static int f_map_new(void *ctx, uint64_t iova, uint64_t size)
 {
     struct fake *f = ctx;
-    if (f->nr >= FAKE_REGIONS || !aisp_dart_iova_ok(iova, size))
+    if (f->nr >= FAKE_REGIONS || !aisp_dart_iova_ok(iova, size, S->dart_vm_size))
         return -1;
     for (int i = 0; i < f->nr; i++)
         if (iova < f->r[i].iova + f->r[i].size && f->r[i].iova < iova + size)
@@ -592,14 +655,14 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
 {
     if (f->fail_at == f->stage + 1)
         return; /* firmware hangs at this stage */
-    if (off == AISP_REG_GPIO(7) && f->asc_control == AISP_ASC_CONTROL_RUN)
+    if (off == aisp_reg_gpio(S, 7) && f->asc_control == AISP_ASC_CONTROL_RUN)
         f->gpio7_writes_after_run++;
-    if (off == AISP_REG_ASC_CONTROL && v == AISP_ASC_CONTROL_RUN && f->stage == 0) {
+    if (off == S->reg.control && v == AISP_ASC_CONTROL_RUN && f->stage == 0) {
         CHECK(f->gpio[7] == 0 && f->irq_enable == 0); /* GPIOs and IRQs cleared before the run */
         f->gpio[0] = 7, f->gpio[1] = 0xef40, f->gpio[2] = 1, f->gpio[3] = 0x2200000, f->gpio[4] = 0;
         f->gpio[7] = AISP_FW_ACK_MAGIC;
         f->stage = 1;
-    } else if (off == AISP_REG_GPIO(7) && v == AISP_STAGE2_KICK && f->stage == 1) {
+    } else if (off == aisp_reg_gpio(S, 7) && v == AISP_STAGE2_KICK && f->stage == 1) {
         CHECK(f->gpio[0] == 0x1812f80 && f->gpio[1] == 0); /* GPIO1 = boot-args IOVA >> 32 */
         CHECK(f_ioread(f, f->gpio[0], f->bootargs_seen, AISP_BOOTARGS_SIZE) == 0);
         uint8_t t[7 * AISP_CHAN_DESC_SIZE];
@@ -609,7 +672,7 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
         f->gpio[1] = 0;
         f->gpio[7] = AISP_FW_ACK_MAGIC;
         f->stage = 2;
-    } else if (off == AISP_REG_GPIO(3) && v == AISP_FW_ACK_MAGIC && f->stage == 2) {
+    } else if (off == aisp_reg_gpio(S, 3) && v == AISP_FW_ACK_MAGIC && f->stage == 2) {
         /* every H2T slot primed with arg0 = 1 */
         const uint32_t h2t[3][2] = {{0x1810700, 8}, {0x1810900, 8}, {0x1810b00, 64}};
         for (int r = 0; r < 3; r++)
@@ -620,7 +683,7 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
             }
         f->gpio[3] = 0;
         f->stage = 3;
-    } else if (off == AISP_REG_GPIO(0) && v == AISP_SUSPEND_KICK && f->stage == 3) {
+    } else if (off == aisp_reg_gpio(S, 0) && v == AISP_SUSPEND_KICK && f->stage == 3) {
         f->suspended = true; /* answered when the SUSPEND command arrives (test drives it) */
         f->gpio[0] = AISP_FW_ACK_MAGIC;
     }
@@ -629,13 +692,13 @@ static void firmware_react(struct fake *f, uint64_t off, uint32_t v)
 static uint32_t f_read32(void *ctx, uint64_t off)
 {
     struct fake *f = ctx;
-    if (off >= AISP_REG_GPIO(0) && off <= AISP_REG_GPIO(7))
-        return f->gpio[(off - AISP_REG_GPIO(0)) / 4];
-    if (off == AISP_REG_ASC_STATUS)
+    if (off >= aisp_reg_gpio(S, 0) && off <= aisp_reg_gpio(S, 7))
+        return f->gpio[(off - aisp_reg_gpio(S, 0)) / 4];
+    if (off == S->reg.status)
         return ++f->status_reads > f->wfi_after ? f->asc_status : (f->asc_status & ~3u);
-    if (off == AISP_REG_COPROC_818)
+    if (off == S->reg.busy[0])
         return f->busy818 ? f->busy818-- : 0;
-    if (off == AISP_REG_REVISION)
+    if (off == S->reg.revision)
         return f->revision;
     return 0;
 }
@@ -643,13 +706,13 @@ static uint32_t f_read32(void *ctx, uint64_t off)
 static void f_write32(void *ctx, uint64_t off, uint32_t v)
 {
     struct fake *f = ctx;
-    if (off >= AISP_REG_GPIO(0) && off <= AISP_REG_GPIO(7))
-        f->gpio[(off - AISP_REG_GPIO(0)) / 4] = v;
-    else if (off == AISP_REG_ASC_CONTROL)
+    if (off >= aisp_reg_gpio(S, 0) && off <= aisp_reg_gpio(S, 7))
+        f->gpio[(off - aisp_reg_gpio(S, 0)) / 4] = v;
+    else if (off == S->reg.control)
         f->asc_control = v;
-    else if (off == AISP_REG_IRQ_ENABLE)
+    else if (off == S->reg.mbox_irq_enable)
         f->irq_enable = v;
-    else if (off == AISP_REG_SENSOR_CLOCK_EN(0))
+    else if (off == S->reg.sensor_clock_en)
         f->sensor_clk = v;
     firmware_react(f, off, v);
 }
@@ -657,16 +720,16 @@ static void f_write32(void *ctx, uint64_t off, uint32_t v)
 static uint32_t f_pmgr_read32(void *ctx, uint32_t off)
 {
     struct fake *f = ctx;
-    uint32_t i = (off - 0x4000) / 8;
-    uint32_t v = i < AISP_PS_COUNT ? f->ps[i] : 0;
+    uint32_t i = off / S->ps_stride;
+    uint32_t v = i < S->ps_count ? f->ps[i] : 0;
     return v | ((v & 0xf) << 4); /* actual follows target */
 }
 
 static void f_pmgr_write32(void *ctx, uint32_t off, uint32_t v)
 {
     struct fake *f = ctx;
-    uint32_t i = (off - 0x4000) / 8;
-    CHECK(off >= 0x4000 && (off - 0x4000) % 8 == 0 && i < AISP_PS_COUNT);
+    uint32_t i = off / S->ps_stride;
+    CHECK(off % S->ps_stride == 0 && i < S->ps_count);
     f->ps[i] = v;
 }
 
@@ -676,7 +739,7 @@ static void f_stall(void *ctx, uint32_t us) { ((struct fake *)ctx)->stalls += us
 static struct aisp_ops ops_for(struct fake *f)
 {
     struct aisp_ops o = {f_read32, f_write32, f_pmgr_read32, f_pmgr_write32, f_iowrite, f_ioread,
-                         f_map_new, f_barrier, f_stall, f};
+                         f_map_new, f_barrier, f_stall, f, S};
     return o;
 }
 
@@ -689,7 +752,7 @@ static void fake_free(struct fake *f)
 static void test_boot_handshake(void)
 {
     struct fake f = {0};
-    f.revision = AISP_REVISION_T8103;
+    f.revision = S->revision;
     f.asc_status = 0x2a; /* "normally 0x2a on first boot" */
     f.wfi_after = 5;     /* ASC needs a few polls to reach WFI */
     f.busy818 = 3;
@@ -697,10 +760,10 @@ static void test_boot_handshake(void)
     /* caller maps firmware text/data first */
     CHECK(f_map_new(&f, 0x0, 0x9b4000) == 0 && f_map_new(&f, 0x9b4000, 0x41c000) == 0);
     CHECK(aisp_power_on(&o) == AISP_OK);
-    for (uint32_t i = 0; i < AISP_PS_COUNT; i++)
+    for (uint32_t i = 0; i < S->ps_count; i++)
         CHECK(f.ps[i] == 0xf);
     struct aisp_boot st;
-    CHECK(aisp_boot_firmware(&o, ref_seg, 0x1800000, AISP_PLATFORM_ID_J313, &st) == AISP_OK);
+    CHECK(aisp_boot_firmware(&o, ref_seg, 0x1800000, 1, &st) == AISP_OK);
     CHECK(st.phase == AISP_PHASE_READY && f.stage == 3);
     CHECK(f.busy818 == 0 && f.status_reads > 5);
     CHECK(f.gpio7_writes_after_run == 1); /* only the stage-2 kick */
@@ -713,19 +776,19 @@ static void test_boot_handshake(void)
     /* heap, ipc, extra were mapped: 2 caller + 3 = 5 regions */
     CHECK(f.nr == 5);
     /* Shutdown: suspend handshake, then IRQ off + GPIO1 mark + halt. */
-    f_write32(&f, AISP_REG_GPIO(0), AISP_SUSPEND_KICK);
+    f_write32(&f, aisp_reg_gpio(S, 0), AISP_SUSPEND_KICK);
     CHECK(aisp_wait_suspended(&o) == AISP_OK && f.suspended);
     aisp_shutdown(&o, &st);
     CHECK(st.phase == AISP_PHASE_OFF && f.asc_control == 0 && f.irq_enable == 0);
     CHECK(f.gpio[1] == AISP_IRQ_OFF_MARK);
-    for (uint32_t i = 0; i < AISP_PS_COUNT; i++)
+    for (uint32_t i = 0; i < S->ps_count; i++)
         CHECK(f.ps[i] == 0);
     fake_free(&f);
 
     /* Each stage that never answers ends in a halted ASC, not a hang. */
     for (int stage = 1; stage <= 3; stage++) {
         struct fake g = {0};
-        g.revision = AISP_REVISION_T8103;
+        g.revision = S->revision;
         g.asc_status = 0x22;
         g.fail_at = stage;
         struct aisp_ops og = ops_for(&g);
@@ -746,7 +809,7 @@ static void test_boot_handshake(void)
     struct aisp_ops oq = ops_for(&q);
     CHECK(aisp_wait_suspended(&oq) == AISP_E_TIMEOUT);
     /* ASC not in WFI after reset. */
-    h.revision = AISP_REVISION_T8103;
+    h.revision = S->revision;
     h.asc_status = 0x28;
     h.stalls = 0;
     CHECK(aisp_boot_firmware(&oh, ref_seg, 0x1800000, 1, &st) == AISP_E_STATE);
@@ -757,10 +820,13 @@ static void test_boot_handshake(void)
 
 int main(void)
 {
+    S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
+    SENSOR = aisp_sensor_lookup(0x248);
+    CHECK(S != NULL && SENSOR != NULL);
     test_messages();
     test_chan_table();
     test_plan_and_bootargs();
-    test_boot_values();
+    test_machine_contract();
     test_allocator_and_sharedmalloc();
     test_buffers_and_frames();
     test_commands();

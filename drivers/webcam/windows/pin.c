@@ -1,74 +1,65 @@
-/* AppleIsp AVStream filter: one video capture pin, NV12 1280x720 @ 30 fps.
- * Layout follows the KS structures in the pinned SDK 10.0.26100 ks.h /
- * ksmedia.h.  Stage 2 only; stages 0/1 expose the filter but refuse to run. */
+/* AppleIsp AVStream filter: one video capture pin with an NV12 range per
+ * preset of the detected sensor (sensor table), 30 fps.  Structures follow
+ * the pinned SDK 10.0.26100 ks.h / ksmedia.h.  The filter factory is created
+ * in StartDevice after sensor detection (stage 2 only). */
 #include "appleisp.h"
 
 #define NV12_FOURCC 0x3231564Eu /* 'NV12' */
 #define FRAME_100NS (10000000ll / AISP_FPS)
 
-static const KS_DATARANGE_VIDEO Nv12Range = {
-    .DataRange = {
-        .FormatSize = sizeof(KS_DATARANGE_VIDEO),
-        .Flags = 0,
-        .SampleSize = AISP_FRAME_BYTES,
-        .Reserved = 0,
-        .MajorFormat = {STATIC_KSDATAFORMAT_TYPE_VIDEO},
-        .SubFormat = {0x3231564E, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}},
-        .Specifier = {STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO},
-    },
-    .bFixedSizeSamples = TRUE,
-    .bTemporalCompression = FALSE,
-    .StreamDescriptionFlags = KS_VIDEOSTREAM_CAPTURE,
-    .MemoryAllocationFlags = 0,
-    .ConfigCaps = {
-        .guid = {STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO},
-        .VideoStandard = KS_AnalogVideo_None,
-        .InputSize = {AISP_WIDTH, AISP_HEIGHT},
-        .MinCroppingSize = {AISP_WIDTH, AISP_HEIGHT},
-        .MaxCroppingSize = {AISP_WIDTH, AISP_HEIGHT},
-        .CropGranularityX = 1,
-        .CropGranularityY = 1,
-        .CropAlignX = 1,
-        .CropAlignY = 1,
-        .MinOutputSize = {AISP_WIDTH, AISP_HEIGHT},
-        .MaxOutputSize = {AISP_WIDTH, AISP_HEIGHT},
-        .OutputGranularityX = 1,
-        .OutputGranularityY = 1,
-        .MinFrameInterval = FRAME_100NS,
-        .MaxFrameInterval = FRAME_100NS,
-        .MinBitsPerSecond = (LONG)(8u * AISP_FRAME_BYTES * AISP_FPS),
-        .MaxBitsPerSecond = (LONG)(8u * AISP_FRAME_BYTES * AISP_FPS),
-    },
-    .VideoInfoHeader = {
-        .rcSource = {0, 0, 0, 0},
-        .rcTarget = {0, 0, 0, 0},
-        .dwBitRate = 8u * AISP_FRAME_BYTES * AISP_FPS,
-        .dwBitErrorRate = 0,
-        .AvgTimePerFrame = FRAME_100NS,
-        .bmiHeader = {
-            .biSize = sizeof(KS_BITMAPINFOHEADER),
-            .biWidth = AISP_WIDTH,
-            .biHeight = AISP_HEIGHT,
-            .biPlanes = 1,
-            .biBitCount = 12,
-            .biCompression = NV12_FOURCC,
-            .biSizeImage = AISP_FRAME_BYTES,
-        },
-    },
-};
+static const GUID Nv12Subtype = {0x3231564E, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-static const PKSDATARANGE CaptureRanges[] = {(PKSDATARANGE)&Nv12Range};
+static ULONG PresetFrameBytes(const struct aisp_preset *p)
+{
+    return aisp_nv12_luma_size(p->out_w, p->out_h) + aisp_nv12_chroma_size(p->out_w, p->out_h);
+}
+
+static VOID FillRange(KS_DATARANGE_VIDEO *r, const struct aisp_preset *p)
+{
+    const ULONG bytes = PresetFrameBytes(p);
+    const GUID video = {STATIC_KSDATAFORMAT_TYPE_VIDEO};
+    const GUID vinfo = {STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO};
+    RtlZeroMemory(r, sizeof(*r));
+    r->DataRange.FormatSize = sizeof(KS_DATARANGE_VIDEO);
+    r->DataRange.SampleSize = bytes;
+    r->DataRange.MajorFormat = video;
+    r->DataRange.SubFormat = Nv12Subtype;
+    r->DataRange.Specifier = vinfo;
+    r->bFixedSizeSamples = TRUE;
+    r->bTemporalCompression = FALSE;
+    r->StreamDescriptionFlags = KS_VIDEOSTREAM_CAPTURE;
+    r->ConfigCaps.guid = vinfo;
+    r->ConfigCaps.VideoStandard = KS_AnalogVideo_None;
+    r->ConfigCaps.InputSize.cx = (LONG)p->out_w;
+    r->ConfigCaps.InputSize.cy = (LONG)p->out_h;
+    r->ConfigCaps.MinCroppingSize = r->ConfigCaps.InputSize;
+    r->ConfigCaps.MaxCroppingSize = r->ConfigCaps.InputSize;
+    r->ConfigCaps.MinOutputSize = r->ConfigCaps.InputSize;
+    r->ConfigCaps.MaxOutputSize = r->ConfigCaps.InputSize;
+    r->ConfigCaps.CropGranularityX = r->ConfigCaps.CropGranularityY = 1;
+    r->ConfigCaps.CropAlignX = r->ConfigCaps.CropAlignY = 1;
+    r->ConfigCaps.OutputGranularityX = r->ConfigCaps.OutputGranularityY = 1;
+    r->ConfigCaps.MinFrameInterval = r->ConfigCaps.MaxFrameInterval = FRAME_100NS;
+    r->ConfigCaps.MinBitsPerSecond = r->ConfigCaps.MaxBitsPerSecond = (LONG)(8u * bytes * AISP_FPS);
+    r->VideoInfoHeader.dwBitRate = 8u * bytes * AISP_FPS;
+    r->VideoInfoHeader.AvgTimePerFrame = FRAME_100NS;
+    r->VideoInfoHeader.bmiHeader.biSize = sizeof(KS_BITMAPINFOHEADER);
+    r->VideoInfoHeader.bmiHeader.biWidth = (LONG)p->out_w;
+    r->VideoInfoHeader.bmiHeader.biHeight = (LONG)p->out_h;
+    r->VideoInfoHeader.bmiHeader.biPlanes = 1;
+    r->VideoInfoHeader.bmiHeader.biBitCount = 12;
+    r->VideoInfoHeader.bmiHeader.biCompression = NV12_FOURCC;
+    r->VideoInfoHeader.bmiHeader.biSizeImage = bytes;
+}
 
 BOOLEAN AispCopyReadyFrame(PAISP_DEVICE Dev, PUCHAR Dst, ULONG DstSize)
 {
     KIRQL irql;
     BOOLEAN copied = FALSE;
-    if (DstSize < AISP_FRAME_BYTES)
-        return FALSE;
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
     /* Privacy: frames leave the driver only while the sensor channel runs. */
-    if (aisp_stream_may_deliver(Dev->Stream) && Dev->ReadyFrame >= 0) {
-        RtlCopyMemory(Dst, Dev->Staging[Dev->ReadyFrame], AISP_FRAME_BYTES);
+    if (aisp_stream_may_deliver(Dev->Stream) && Dev->ReadyFrame >= 0 && DstSize >= Dev->FrameBytes) {
+        RtlCopyMemory(Dst, Dev->Staging[Dev->ReadyFrame], Dev->FrameBytes);
         Dev->ReadyFrame = -1;
         Dev->FramesDelivered++;
         copied = TRUE;
@@ -84,17 +75,12 @@ static PAISP_DEVICE PinDevice(PKSPIN Pin)
 
 static NTSTATUS PinCreate(PKSPIN Pin, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(Irp);
-#if AISP_STAGE < 2
-    UNREFERENCED_PARAMETER(Pin);
-    return STATUS_DEVICE_NOT_READY;
-#else
     PAISP_DEVICE dev = PinDevice(Pin);
+    UNREFERENCED_PARAMETER(Irp);
     if (dev->Pin != NULL)
         return STATUS_DEVICE_BUSY;
     dev->Pin = Pin;
     return STATUS_SUCCESS;
-#endif
 }
 
 static NTSTATUS PinClose(PKSPIN Pin, PIRP Irp)
@@ -118,21 +104,30 @@ static NTSTATUS PinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
     return STATUS_SUCCESS;
 }
 
+/* Picks the sensor preset whose range the connection format came from. */
 static NTSTATUS PinSetDataFormat(PKSPIN Pin, PKSDATAFORMAT OldFormat, PKSMULTIPLE_ITEM OldAttributeList,
                                  const KSDATARANGE *DataRange, const KSATTRIBUTE_LIST *AttributeRange)
 {
+    PAISP_DEVICE dev = PinDevice(Pin);
     UNREFERENCED_PARAMETER(OldFormat);
     UNREFERENCED_PARAMETER(OldAttributeList);
     UNREFERENCED_PARAMETER(AttributeRange);
-    if (DataRange != (const KSDATARANGE *)&Nv12Range ||
+    if (dev->Stream != AISP_STREAM_IDLE ||
         Pin->ConnectionFormat->FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER))
         return STATUS_NO_MATCH;
     const KS_DATAFORMAT_VIDEOINFOHEADER *f = (const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat;
     const KS_BITMAPINFOHEADER *b = &f->VideoInfoHeader.bmiHeader;
-    if (b->biWidth != (LONG)AISP_WIDTH || (b->biHeight != (LONG)AISP_HEIGHT && b->biHeight != -(LONG)AISP_HEIGHT) ||
-        b->biCompression != NV12_FOURCC || b->biSizeImage < AISP_FRAME_BYTES)
-        return STATUS_NO_MATCH;
-    return STATUS_SUCCESS;
+    for (ULONG i = 0; i < dev->RangeCount; i++) {
+        const struct aisp_preset *p = aisp_sensor_preset(dev->SensorTable, i);
+        if (DataRange != dev->RangePtr[i] || p == NULL)
+            continue;
+        if (b->biWidth != (LONG)p->out_w || (b->biHeight != (LONG)p->out_h && b->biHeight != -(LONG)p->out_h) ||
+            b->biCompression != NV12_FOURCC || b->biSizeImage < PresetFrameBytes(p))
+            return STATUS_NO_MATCH;
+        dev->Preset = p;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NO_MATCH;
 }
 
 static NTSTATUS PinProcess(PKSPIN Pin)
@@ -145,10 +140,10 @@ static NTSTATUS PinProcess(PKSPIN Pin)
         KsStreamPointerUnlock(sp, FALSE);
         return STATUS_PENDING; /* woken by KsPinAttemptProcessing from the DPC */
     }
-    sp->StreamHeader->DataUsed = AISP_FRAME_BYTES;
+    sp->StreamHeader->DataUsed = dev->FrameBytes;
     sp->StreamHeader->Duration = FRAME_100NS;
     sp->StreamHeader->OptionsFlags |= KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT;
-    KsStreamPointerAdvanceOffsetsAndUnlock(sp, 0, AISP_FRAME_BYTES, TRUE);
+    KsStreamPointerAdvanceOffsetsAndUnlock(sp, 0, dev->FrameBytes, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -165,73 +160,79 @@ static const KSPIN_DISPATCH CaptureDispatch = {
     .Allocator = NULL,
 };
 
-static const KSALLOCATOR_FRAMING_EX CaptureFraming = {
-    .CountItems = 1,
-    .PinFlags = 0,
-    .OutputCompression = {1, 1, 0},
-    .PinWeight = 0,
-    .FramingItem = {{
-        .MemoryType = {STATIC_KSMEMORY_TYPE_KERNEL_PAGED},
-        .BusType = {STATIC_GUID_NULL},
-        .MemoryFlags = 0,
-        .BusFlags = 0,
-        .Flags = KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY | KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
-        .Frames = 2,
-        .FileAlignment = FILE_LONG_ALIGNMENT,
-        .MemoryTypeWeight = 0,
-        .PhysicalRange = {AISP_FRAME_BYTES, AISP_FRAME_BYTES, 0},
-        .FramingRange = {{AISP_FRAME_BYTES, AISP_FRAME_BYTES, 0}, 0, 0},
-    }},
-};
-
 static const GUID CaptureCategory = {STATIC_PINNAME_VIDEO_CAPTURE};
-
-static const KSPIN_DESCRIPTOR_EX CapturePins[] = {{
-    .Dispatch = &CaptureDispatch,
-    .AutomationTable = NULL,
-    .PinDescriptor = {
-        .InterfacesCount = 0,
-        .Interfaces = NULL,
-        .MediumsCount = 0,
-        .Mediums = NULL,
-        .DataRangesCount = RTL_NUMBER_OF(CaptureRanges),
-        .DataRanges = CaptureRanges,
-        .DataFlow = KSPIN_DATAFLOW_OUT,
-        .Communication = KSPIN_COMMUNICATION_BOTH,
-        .Category = &CaptureCategory,
-        .Name = &CaptureCategory,
-    },
-    .Flags = KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_DO_NOT_INITIATE_PROCESSING,
-    .InstancesPossible = 1,
-    .InstancesNecessary = 1,
-    .AllocatorFraming = &CaptureFraming,
-    .IntersectHandler = NULL, /* default intersection on the single fixed range */
-}};
-
 static const GUID FilterCategories[] = {
     {STATIC_KSCATEGORY_CAPTURE},
     {STATIC_KSCATEGORY_VIDEO},
     {STATIC_KSCATEGORY_VIDEO_CAMERA},
 };
-
 /* KSNAME_Filter is the "GLOBAL" reference string the INF interfaces use. */
 static const GUID AispFilterReference = {STATIC_KSNAME_Filter};
 
-const KSFILTER_DESCRIPTOR AispFilterDescriptor = {
-    .Dispatch = NULL,
-    .AutomationTable = NULL,
-    .Version = KSFILTER_DESCRIPTOR_VERSION,
-    .Flags = 0,
-    .ReferenceGuid = &AispFilterReference,
-    .PinDescriptorsCount = RTL_NUMBER_OF(CapturePins),
-    .PinDescriptorSize = sizeof(KSPIN_DESCRIPTOR_EX),
-    .PinDescriptors = CapturePins,
-    .CategoriesCount = RTL_NUMBER_OF(FilterCategories),
-    .Categories = FilterCategories,
-    .NodeDescriptorsCount = 0,
-    .NodeDescriptorSize = sizeof(KSNODE_DESCRIPTOR),
-    .NodeDescriptors = NULL,
-    .ConnectionsCount = 0,
-    .Connections = NULL,
-    .ComponentId = NULL,
-};
+NTSTATUS AispCreateFilter(PAISP_DEVICE Dev)
+{
+    const struct aisp_sensor *s = Dev->SensorTable;
+    ULONG maxBytes = 0;
+    if (s == NULL || s->preset_count == 0 || s->preset_count > AISP_MAX_PRESETS)
+        return STATUS_NOT_SUPPORTED;
+    Dev->Ranges = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KS_DATARANGE_VIDEO) * s->preset_count, AISP_POOL_TAG);
+    if (Dev->Ranges == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    for (ULONG i = 0; i < s->preset_count; i++) {
+        FillRange(&Dev->Ranges[i], &s->presets[i]);
+        Dev->RangePtr[i] = (PKSDATARANGE)&Dev->Ranges[i];
+        maxBytes = max(maxBytes, PresetFrameBytes(&s->presets[i]));
+    }
+    Dev->RangeCount = s->preset_count;
+
+    RtlZeroMemory(&Dev->Framing, sizeof(Dev->Framing));
+    Dev->Framing.CountItems = 1;
+    Dev->Framing.OutputCompression.RatioNumerator = 1;
+    Dev->Framing.OutputCompression.RatioDenominator = 1;
+    Dev->Framing.FramingItem[0].MemoryType = (GUID){STATIC_KSMEMORY_TYPE_KERNEL_PAGED};
+    Dev->Framing.FramingItem[0].Flags = KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY | KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY;
+    Dev->Framing.FramingItem[0].Frames = 2;
+    Dev->Framing.FramingItem[0].FileAlignment = FILE_LONG_ALIGNMENT;
+    Dev->Framing.FramingItem[0].PhysicalRange.MinFrameSize = maxBytes;
+    Dev->Framing.FramingItem[0].PhysicalRange.MaxFrameSize = maxBytes;
+    Dev->Framing.FramingItem[0].FramingRange.Range.MinFrameSize = maxBytes;
+    Dev->Framing.FramingItem[0].FramingRange.Range.MaxFrameSize = maxBytes;
+
+    RtlZeroMemory(&Dev->PinDesc, sizeof(Dev->PinDesc));
+    Dev->PinDesc.Dispatch = &CaptureDispatch;
+    Dev->PinDesc.PinDescriptor.DataRangesCount = Dev->RangeCount;
+    Dev->PinDesc.PinDescriptor.DataRanges = Dev->RangePtr;
+    Dev->PinDesc.PinDescriptor.DataFlow = KSPIN_DATAFLOW_OUT;
+    Dev->PinDesc.PinDescriptor.Communication = KSPIN_COMMUNICATION_BOTH;
+    Dev->PinDesc.PinDescriptor.Category = &CaptureCategory;
+    Dev->PinDesc.PinDescriptor.Name = &CaptureCategory;
+    Dev->PinDesc.Flags = KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_DO_NOT_INITIATE_PROCESSING;
+    Dev->PinDesc.InstancesPossible = 1;
+    Dev->PinDesc.InstancesNecessary = 1;
+    Dev->PinDesc.AllocatorFraming = &Dev->Framing;
+
+    RtlZeroMemory(&Dev->FilterDesc, sizeof(Dev->FilterDesc));
+    Dev->FilterDesc.Version = KSFILTER_DESCRIPTOR_VERSION;
+    Dev->FilterDesc.ReferenceGuid = &AispFilterReference;
+    Dev->FilterDesc.PinDescriptorsCount = 1;
+    Dev->FilterDesc.PinDescriptorSize = sizeof(KSPIN_DESCRIPTOR_EX);
+    Dev->FilterDesc.PinDescriptors = &Dev->PinDesc;
+    Dev->FilterDesc.CategoriesCount = RTL_NUMBER_OF(FilterCategories);
+    Dev->FilterDesc.Categories = FilterCategories;
+    Dev->FilterDesc.NodeDescriptorSize = sizeof(KSNODE_DESCRIPTOR);
+
+    NTSTATUS status = KsCreateFilterFactory(Dev->KsDevice->FunctionalDeviceObject, &Dev->FilterDesc, L"GLOBAL",
+                                            NULL, 0, NULL, NULL, &Dev->Factory);
+    if (NT_SUCCESS(status))
+        status = KsFilterFactorySetDeviceClassesState(Dev->Factory, TRUE);
+    return status;
+}
+
+VOID AispFreeFilter(PAISP_DEVICE Dev)
+{
+    /* The factory belongs to the KS device and goes with it. */
+    if (Dev->Ranges != NULL)
+        ExFreePoolWithTag(Dev->Ranges, AISP_POOL_TAG);
+    Dev->Ranges = NULL;
+    Dev->RangeCount = 0;
+}

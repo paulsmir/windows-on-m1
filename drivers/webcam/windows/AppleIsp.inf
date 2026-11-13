@@ -1,4 +1,4 @@
-; AppleIsp: J313 FaceTime HD camera (Apple ISP + IMX248), AVStream minidriver.
+; AppleIsp: Apple ISP built-in camera, AVStream minidriver (machine values come from ACPI).
 ; Offline package description; never installed.  Stage is a build property
 ; (see ../README.md); the INF is identical for all stages.
 [Version]
@@ -56,8 +56,8 @@ ErrorControl=1
 ServiceBinary=%13%\AppleIsp.sys
 
 [Strings]
-Provider="J313 Windows Project"
-DeviceDesc="FaceTime HD Camera (Apple ISP)"
+Provider="Apple silicon Windows Project"
+DeviceDesc="Built-in Camera (Apple ISP)"
 ServiceDesc="Apple ISP AVStream camera driver"
 DiskName="Apple ISP camera package"
 KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"

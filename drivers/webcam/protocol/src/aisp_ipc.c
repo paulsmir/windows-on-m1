@@ -125,53 +125,6 @@ void aisp_bootargs_pack(const struct aisp_bootargs *ba, uint8_t out[AISP_BOOTARG
 }
 
 /* ------------------------------------------------------------ IOVA plan -- */
-int aisp_heap_top_for(uint32_t revision, enum aisp_os_fw fw, uint64_t *heap_top)
-{
-    if (!heap_top || revision != AISP_REVISION_T8103)
-        return AISP_E_REVISION;
-    switch (fw) {
-    case AISP_OS_FW_12_3:
-    case AISP_OS_FW_12_4:
-        *heap_top = 0x1800000;
-        return AISP_OK;
-    case AISP_OS_FW_13_5:
-        *heap_top = 0x1000000;
-        return AISP_OK;
-    default:
-        return AISP_E_REVISION;
-    }
-}
-
-int aisp_boot_values_parse(const uint64_t v[AISP_BOOT_VALUE_COUNT], struct aisp_segment seg[2],
-                           enum aisp_os_fw *fw)
-{
-    if (!v || !seg || !fw)
-        return AISP_E_ARG;
-    for (unsigned i = 0; i < AISP_BOOT_VALUE_COUNT; i++)
-        if ((v[i] >> 32) == 0x49504154u) /* "IPAT": Mu did not patch */
-            return AISP_E_STATE;
-    memset(seg, 0, 2 * sizeof(seg[0]));
-    for (unsigned i = 0; i < 2; i++) {
-        seg[i].phys = v[3 * i + 0];
-        seg[i].iova = v[3 * i + 1];
-        if (v[3 * i + 2] == 0 || v[3 * i + 2] > 0x10000000u)
-            return AISP_E_FORMAT;
-        seg[i].size = (uint32_t)v[3 * i + 2];
-        uint64_t end = seg[i].phys + seg[i].size;
-        if ((seg[i].phys & (AISP_PAGE - 1)) || (seg[i].iova & (AISP_PAGE - 1)) ||
-            end < seg[i].phys || (end > AISP_GUEST_RAM_BASE && seg[i].phys < AISP_GUEST_RAM_END))
-            return AISP_E_FORMAT; /* firmware must live outside Windows RAM */
-    }
-    if (seg[0].phys < seg[1].phys + seg[1].size && seg[1].phys < seg[0].phys + seg[0].size)
-        return AISP_E_FORMAT;
-    if (seg[0].iova + seg[0].size > seg[1].iova)
-        return AISP_E_FORMAT;
-    if (v[6] != AISP_OS_FW_12_3 && v[6] != AISP_OS_FW_12_4 && v[6] != AISP_OS_FW_13_5)
-        return AISP_E_REVISION;
-    *fw = (enum aisp_os_fw)v[6];
-    return AISP_OK;
-}
-
 static bool aligned(uint64_t v) { return (v & (AISP_PAGE - 1)) == 0; }
 
 int aisp_plan_static(const struct aisp_segment seg[2], uint64_t heap_top,
@@ -198,7 +151,8 @@ int aisp_plan_static(const struct aisp_segment seg[2], uint64_t heap_top,
     return AISP_OK;
 }
 
-int aisp_plan_after_stage1(const struct aisp_stage1_report *rep, struct aisp_iova_plan *plan)
+int aisp_plan_after_stage1(const struct aisp_stage1_report *rep, uint64_t dart_vm_size,
+                           struct aisp_iova_plan *plan)
 {
     if (!rep || !plan || plan->ipc_iova == 0)
         return AISP_E_ARG;
@@ -215,7 +169,7 @@ int aisp_plan_after_stage1(const struct aisp_stage1_report *rep, struct aisp_iov
     plan->bootargs_iova = plan->ipc_iova + rep->args_offset + 0x40;
     plan->cmd_iova = plan->bootargs_iova + AISP_BOOTARGS_SIZE + 0x40;
     plan->dyn_base = plan->extra_iova + plan->extra_size + AISP_GUARD;
-    plan->dyn_limit = AISP_DART_VM_SIZE;
+    plan->dyn_limit = dart_vm_size;
     if (plan->dyn_base >= plan->dyn_limit)
         return AISP_E_RANGE;
     return AISP_OK;
@@ -403,17 +357,17 @@ static bool page_range(uint64_t a, uint64_t size)
     return size != 0 && a + size > a && (a & (AISP_PAGE - 1)) == 0 && (size & (AISP_PAGE - 1)) == 0;
 }
 
-bool aisp_dma_translate(uint64_t ipa, uint64_t size, uint64_t *pa)
+bool aisp_dma_translate(const struct aisp_dma_view *v, uint64_t ipa, uint64_t size, uint64_t *pa)
 {
-    if (!pa || !page_range(ipa, size))
+    if (!v || !pa || !page_range(ipa, size))
         return false;
-    if (ipa >= AISP_GUEST_LOW_IPA && ipa + size <= AISP_GUEST_LOW_IPA + AISP_GUEST_LOW_SIZE) {
-        *pa = ipa - AISP_GUEST_LOW_IPA + AISP_GUEST_LOW_PA;
+    if (v->low_size && ipa >= v->low_ipa && ipa + size <= v->low_ipa + v->low_size) {
+        *pa = ipa - v->low_ipa + v->low_pa;
         return true;
     }
-    if (ipa < AISP_GUEST_RAM_BASE || ipa + size > AISP_GUEST_RAM_END)
+    if (ipa < v->ram_base || ipa + size > v->ram_end)
         return false;
-    if (ipa < AISP_GUEST_LOW_PA + AISP_GUEST_LOW_SIZE && AISP_GUEST_LOW_PA < ipa + size)
+    if (v->low_size && ipa < v->low_pa + v->low_size && v->low_pa < ipa + size)
         return false; /* alias backing of the low window */
     *pa = ipa;
     return true;

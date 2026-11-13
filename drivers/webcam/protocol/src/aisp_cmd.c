@@ -39,11 +39,15 @@ static const struct {
     {CISP_CMD_CH_AE_STABILITY_SET, "CISP_CMD_CH_AE_STABILITY_SET"},
     {CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, "CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET"},
     {CISP_CMD_CH_CROP_SET, "CISP_CMD_CH_CROP_SET"},
+    {CISP_CMD_CH_CROP_SCL1_SET, "CISP_CMD_CH_CROP_SCL1_SET"},
+    {CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET, "CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET"},
     {CISP_CMD_CH_CNR_START, "CISP_CMD_CH_CNR_START"},
     {CISP_CMD_CH_MBNR_ENABLE, "CISP_CMD_CH_MBNR_ENABLE"},
     {CISP_CMD_CH_OUTPUT_CONFIG_SET, "CISP_CMD_CH_OUTPUT_CONFIG_SET"},
+    {CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET, "CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET"},
     {CISP_CMD_CH_PREVIEW_STREAM_SET, "CISP_CMD_CH_PREVIEW_STREAM_SET"},
     {CISP_CMD_SET_DSID_CLR_REG_BASE2, "CISP_CMD_SET_DSID_CLR_REG_BASE2"},
+    {CISP_CMD_SET_DSID_CLR_REG_BASE, "CISP_CMD_SET_DSID_CLR_REG_BASE"},
     {CISP_CMD_APPLE_CH_AE_METERING_MODE_SET, "CISP_CMD_APPLE_CH_AE_METERING_MODE_SET"},
     {CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET,
      "CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET"},
@@ -89,36 +93,6 @@ static void build(struct aisp_cmd *c, uint32_t op, uint32_t size, enum dir d,
 #define W(...) (const uint32_t[]){__VA_ARGS__}, (uint32_t)(sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
 #define NONE NULL, 0
 
-void aisp_soc_addrs_t8103(struct aisp_soc_addrs *a)
-{
-    memset(a, 0, sizeof(*a));
-    a->pmu_base = 0x23b704000ull;
-    for (unsigned i = 0; i < 4; i++)
-        a->dsid_base[i] = 0x200014000ull + 0x40000ull * i;
-    a->clock_scratch = 0x23b738010ull;
-    a->clock_base = 0x23bc3c000ull;
-    a->clock_bit = 0x1;
-    a->clock_size = 0x4;
-    a->bandwidth_scratch = 0x23b73800cull;
-    a->bandwidth_base = 0x23bc3c000ull;
-    a->bandwidth_bit = 0x0;
-    a->bandwidth_size = 0x4;
-}
-
-static const struct aisp_preset imx248[AISP_PRESET_COUNT] = {
-    {0, 1296, 736, 1280, 720, 8, 8, 1280, 720},
-    {0, 1296, 736, 960, 720, 168, 8, 960, 720},
-    {0, 1296, 736, 960, 540, 8, 8, 1280, 720},
-    {0, 1296, 736, 640, 480, 168, 8, 960, 720},
-    {0, 1296, 736, 640, 360, 8, 8, 1280, 720},
-    {0, 1296, 736, 320, 180, 8, 8, 1280, 720},
-};
-
-const struct aisp_preset *aisp_preset_imx248(uint32_t index)
-{
-    return index < AISP_PRESET_COUNT ? &imx248[index] : NULL;
-}
-
 uint32_t aisp_fps_q8(uint32_t fps_num, uint32_t fps_den)
 {
     if (fps_den == 0)
@@ -130,15 +104,17 @@ uint32_t aisp_nv12_stride(uint32_t w) { return (w + AISP_STRIDE_ALIGN - 1) & ~(A
 uint32_t aisp_nv12_luma_size(uint32_t w, uint32_t h) { return aisp_nv12_stride(w) * h; }
 uint32_t aisp_nv12_chroma_size(uint32_t w, uint32_t h) { return aisp_nv12_stride(w) * h / 2; }
 
-int aisp_setfile_check(const uint8_t *data, size_t len, uint32_t *load_size)
+int aisp_setfile_check(const struct aisp_sensor *sensor, const uint8_t *data, size_t len,
+                       uint32_t *load_size)
 {
-    if (!data || !load_size || len < AISP_SETFILE_IMX248_SIZE)
+    if (!sensor || !sensor->setfile_size || !data || !load_size || len < sensor->setfile_size ||
+        sensor->setfile_size > AISP_DATA_SURFACE_SIZE)
         return AISP_E_FORMAT;
     uint32_t magic = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) |
                      (uint32_t)data[3];
-    if (magic != AISP_SETFILE_IMX248_MAGIC)
+    if (magic != sensor->setfile_magic)
         return AISP_E_FORMAT;
-    *load_size = AISP_SETFILE_IMX248_SIZE; /* Asahi loads exactly the table size */
+    *load_size = sensor->setfile_size; /* Asahi loads exactly the table size */
     return AISP_OK;
 }
 
@@ -170,10 +146,16 @@ int aisp_plan_session_start(const struct aisp_soc_addrs *s, struct aisp_cmd *out
     if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
     build(&c, CISP_CMD_SET_ISP_PMU_BASE, 0x10, IN, W(LO(s->pmu_base), HI(s->pmu_base)));
     if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
-    build(&c, CISP_CMD_SET_DSID_CLR_REG_BASE2, 0x38, IN,
-          W(LO(s->dsid_base[0]), HI(s->dsid_base[0]), LO(s->dsid_base[1]), HI(s->dsid_base[1]),
-            LO(s->dsid_base[2]), HI(s->dsid_base[2]), LO(s->dsid_base[3]), HI(s->dsid_base[3]),
-            0x1000, 0x1000, 0x1000, 0x1000));
+    if (s->dsid_count == 4)
+        build(&c, CISP_CMD_SET_DSID_CLR_REG_BASE2, 0x38, IN,
+              W(LO(s->dsid_base[0]), HI(s->dsid_base[0]), LO(s->dsid_base[1]), HI(s->dsid_base[1]),
+                LO(s->dsid_base[2]), HI(s->dsid_base[2]), LO(s->dsid_base[3]), HI(s->dsid_base[3]),
+                s->dsid_range[0], s->dsid_range[1], s->dsid_range[2], s->dsid_range[3]));
+    else if (s->dsid_count == 1) /* Asahi cmd_set_dsid_clr_req_base: u64 base, u32 range */
+        build(&c, CISP_CMD_SET_DSID_CLR_REG_BASE, 0x14, IN,
+              W(LO(s->dsid_base[0]), HI(s->dsid_base[0]), s->dsid_range[0]));
+    else
+        return AISP_E_ARG;
     if (emit(out, cap, &n, &c)) return AISP_E_NOMEM;
     /* { scratch u64, base u64, u8 bit, u8 size, u16 pad } twice: the second
      * pair starts at the unaligned offset 0x1c. */
@@ -197,7 +179,7 @@ int aisp_plan_capture(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out, u
     if (!cfg || !out || !count || check_preset(cfg->preset))
         return AISP_E_ARG;
     if (cfg->fps_max_q8 == 0 || cfg->fps_min_q8 == 0 || cfg->fps_min_q8 > cfg->fps_max_q8 ||
-        cfg->fps_max_q8 > (60u << 8))
+        cfg->fps_max_q8 > (60u << 8) || !cfg->soc || cfg->soc->meta_size == 0)
         return AISP_E_ARG;
     const struct aisp_preset *p = cfg->preset;
     uint32_t ch = cfg->chan, stride = aisp_nv12_stride(p->out_w);
@@ -213,7 +195,7 @@ int aisp_plan_capture(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out, u
     if (cfg->setfile_iova) {
         if (cfg->setfile_size == 0)
             return AISP_E_ARG;
-        if (cfg->fw >= AISP_OS_FW_13_5)
+        if (aisp_fw_setfile_load64(cfg->fw))
             E(CISP_CMD_CH_SET_FILE_LOAD, 0x18, IN,
               W(ch, LO(cfg->setfile_iova), HI(cfg->setfile_iova), cfg->setfile_size));
         else if (cfg->setfile_iova <= 0xffffffffull)
@@ -221,14 +203,17 @@ int aisp_plan_capture(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out, u
         else
             return AISP_E_RANGE;
     }
+    if (cfg->soc->lpdp)
+        E(CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET, 0x14, IN, W(ch, 1, 15)); /* Asahi values */
     E(CISP_CMD_CH_SBS_ENABLE, 0x10, IN, W(ch, 1));
     E(CISP_CMD_CH_CAMERA_CONFIG_SELECT, 0x10, IN, W(ch, p->config_index));
     E(CISP_CMD_CH_BUFFER_RECYCLE_MODE_SET, 0x10, IN, W(ch, 1)); /* EMPTY_ONLY */
     E(CISP_CMD_CH_BUFFER_RECYCLE_START, 0xc, IN, W(ch));
-    E(CISP_CMD_CH_CROP_SET, 0x1c, IN, W(ch, p->crop_x, p->crop_y, p->crop_w, p->crop_h));
+    E(cfg->soc->scl1 ? CISP_CMD_CH_CROP_SCL1_SET : CISP_CMD_CH_CROP_SET, 0x1c, IN,
+      W(ch, p->crop_x, p->crop_y, p->crop_w, p->crop_h));
     /* width, height, colorspace REC709, format YUV_2PLANE, strides[3],
      * padding rows, height, compress, width. */
-    E(CISP_CMD_CH_OUTPUT_CONFIG_SET, 0x38, IN,
+    E(cfg->soc->scl1 ? CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET : CISP_CMD_CH_OUTPUT_CONFIG_SET, 0x38, IN,
       W(ch, p->out_w, p->out_h, 1, 0, stride, stride, 0, 0, p->out_h, 0, p->out_w));
     E(CISP_CMD_CH_PREVIEW_STREAM_SET, 0x10, IN, W(ch, 1));
     E(CISP_CMD_CH_CNR_START, 0xc, IN, W(ch));
@@ -249,8 +234,8 @@ int aisp_plan_capture(const struct aisp_stream_cfg *cfg, struct aisp_cmd *out, u
          * data_blocks = 1 @0x94, compress = 0 @0x98. */
         uint32_t w[36] = {0};
         w[0] = ch;
-        w[2] = AISP_META_BUF_SIZE;
-        w[3] = AISP_META_BUF_SIZE;
+        w[2] = cfg->soc->meta_size;
+        w[3] = cfg->soc->meta_size;
         w[35] = 1;
         w[1] = AISP_POOL_META | (AISP_MAX_BUFFERS << 16);
         E(CISP_CMD_CH_BUFFER_POOL_CONFIG_SET, 0x9c, INOUT, w, 36);

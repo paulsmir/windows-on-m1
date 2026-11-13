@@ -1,5 +1,12 @@
 /*
- * Apple ISP (t8103 / J313 FaceTime HD camera) host protocol, portable C11.
+ * Apple ISP camera host protocol, portable C11 and portable across Apple SoCs.
+ *
+ * Portability rule (DESIGN.md "Portability"): nothing here names a SoC or a
+ * machine.  SoC differences live in struct aisp_soc tables
+ * (src/aisp_soc_tables.c), sensors in struct aisp_sensor tables
+ * (src/aisp_sensor_tables.c), OS-firmware-version differences in the
+ * versioned firmware-ABI module (src/aisp_fwabi.c), and machine values in
+ * the generated ACPI contract (struct aisp_machine, decoded here).
  *
  * Pure encoders/decoders and state machines.  No OS calls: MMIO, DMA memory
  * and delays go through struct aisp_ops so the same code runs in the Windows
@@ -9,11 +16,11 @@
  *   m1n1  proxyclient/m1n1/hw/isp.py            register offsets   [M1N1-HW]
  *   m1n1  proxyclient/m1n1/fw/isp (Python)       boot/IPC/commands  [M1N1-FW]
  *   m1n1  src/isp.c                             revision, heap top [M1N1-C]
- *   m1n1  src/dart.c, src/dapf.c                t8020 DART format  [M1N1-DART]
+ *   m1n1  src/dart.c, src/dapf.c                DART formats       [M1N1-DART]
  *   Asahi drivers/media/platform/apple/isp @77cb8f24 (GPL-2.0, read only,
  *         nothing copied)                       production contract [ASAHI-DRV]
- *   Asahi arch/arm64/boot/dts/apple/t8103.dtsi, t8103-pmgr.dtsi,
- *         isp-imx248.dtsi                       addresses, presets [ASAHI-DT]
+ *   Asahi arch/arm64/boot/dts/apple (.dtsi)     addresses, presets [ASAHI-DT]
+ *   (SoC/sensor/machine values and their sources live in the tables.)
  * Every value whose meaning is not established by a source is named unk_* and
  * is reproduced exactly as traced; see docs/drivers/webcam/DESIGN.md.
  */
@@ -24,53 +31,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ---------------------------------------------------------------- MMIO -- */
-/* Offsets are relative to the ISP base, ADT /arm-io/isp reg[0]
- * (ASAHI-DT: 0x22a000000).  Offsets >= 0x2000000 lie outside the DT
- * "coproc" window; the Windows glue resolves each offset through the ACPI
- * memory resources (aisp_mmio_resolve). */
-#define AISP_ISP_BASE_T8103          0x22a000000ULL
-#define AISP_PMGR_BASE_T8103         0x23b700000ULL /* ASAHI-DT pmgr */
-#define AISP_REG_FABRIC_0            0x0u
-#define AISP_REG_PMGR_0              0x738u /* M1N1-HW ISP_PMGR_0..3 */
-#define AISP_REG_PMGR_1              0x798u
-#define AISP_REG_PMGR_2              0x7f8u
-#define AISP_REG_PMGR_3              0x858u
-#define AISP_REG_COPROC_818          0x818u /* ASAHI-DRV isp_reset_coproc: poll to 0 */
-#define AISP_REG_COPROC_81C          0x81cu
-#define AISP_REG_ASC_EDPRCR          0x1010310u
-#define AISP_REG_ASC_RVBAR           0x1050000u
-#define AISP_REG_ASC_CONTROL         0x1400044u
-#define AISP_REG_ASC_STATUS          0x1400048u
-#define AISP_REG_ASC_POWER_CYCLE(n)  (0x1400a00u + 4u * (n)) /* n = 0..5 */
-#define AISP_REG_REVISION            0x1800000u /* m1n1 isp.c ISP_ASC_VERSION */
-#define AISP_REG_POWER_UNK_0         0x20e0080u
-#define AISP_REG_POWER_UNK_1         0x20f0020u
-#define AISP_REG_POWER_UNK_2         0x20f8020u
-#define AISP_REG_IRQ_INTERRUPT       0x2104000u
-#define AISP_REG_IRQ_ENABLE          0x2104004u
-#define AISP_REG_GPIO(n)             (0x2104170u + 4u * (n)) /* n = 0..7 */
-#define AISP_REG_SENSOR_CLOCK_EN(n)  (0x2104190u + 4u * (n)) /* n = 0..2 */
-#define AISP_REG_IRQ_DOORBELL        0x21043f0u
-#define AISP_REG_IRQ_ACK             0x21043fcu
-#define AISP_REG_DPE_UNK_0           0x2504000u
-#define AISP_REG_DPE_UNK_1           0x2508000u
-
-/* ISP-local power states, relative to the PMGR base (ASAHI-DT ps_isp_set0
- * @0x4000 .. ps_isp_set12 @0x4060, stride 8; M1N1-HW ISPPSRegs). */
-#define AISP_PS_COUNT                13u
-#define AISP_PS_OFFSET(n)            (0x4000u + 8u * (n))
+/* ------------------------------------------------ generic PMGR word -- */
+/* PMGR power-state word: TARGET[3:0], ACTUAL[7:4] (m1n1 src/pmgr.c). */
 #define AISP_PS_ON                   0xfu
 #define AISP_PMGR_POLL_US            10000u /* m1n1 pmgr.c PMGR_POLL_TIMEOUT */
-/* PMGR parent domains owned by firmware (Mu _PS0/_PS3), ASAHI-DT. */
-#define AISP_PMGR_PS_RMX             0x350u
-#define AISP_PMGR_PS_ISP_SYS         0x400u
-
-/* PMGR power-state word: TARGET[3:0], ACTUAL[7:4] (m1n1 src/pmgr.c). */
 bool aisp_pmgr_ps_active(uint32_t ps_word);
-
-#define AISP_REVISION_T8103          0xb0090u /* M1N1-C ISP_VER_T8103 */
-#define AISP_REVISION_MASK           0xffffffffu
 
 #define AISP_ASC_CONTROL_RUN         0x10u
 #define AISP_RESET_BUSY_POLLS        128u   /* ASAHI-DRV: 0x818/0x81c */
@@ -167,17 +132,152 @@ struct aisp_bootargs {
     uint32_t platform_id, ipc_size, unk5, unk7, unk_iova1, unk9;
 };
 #define AISP_SHARED_LIMIT            0x10000000ull
-#define AISP_PLATFORM_ID_J313        1u /* Asahi t8103-j313.dts apple,platform-id */
 
 void aisp_bootargs_pack(const struct aisp_bootargs *ba, uint8_t out[AISP_BOOTARGS_SIZE]);
 
-/* ------------------------------------------------------------ IOVA plan -- */
-/* ADT /arm-io/isp "segment-ranges": iBoot-loaded firmware text and data. */
+/* ------------------------------------------- OS firmware versions ---- */
+/* The system firmware (iBoot) pairs an ISP firmware build with the OS; the
+ * version comes from the machine contract (Mu reads the ADT). */
+enum aisp_os_fw {
+    AISP_OS_FW_UNKNOWN = 0,
+    AISP_OS_FW_12_3,
+    AISP_OS_FW_12_4,
+    AISP_OS_FW_13_5,
+    AISP_OS_FW_14_7,
+    AISP_OS_FW_COUNT
+};
+
+/* ------------------------------------------------------ SoC tables ----- */
+struct aisp_mask_write {
+    uint32_t offset, clear, set; /* new = (old & ~clear) | set */
+};
+struct aisp_reg_write {
+    uint32_t offset, value;      /* coproc offset, or PS index for power words */
+};
+
+/* Byte offsets from the ISP coprocessor base (ACPI memory window 0). */
+struct aisp_soc_regs {
+    uint32_t fabric[4];       /* reset words */
+    uint32_t busy[2];         /* reset: poll each until 0 */
+    uint32_t edprcr, control, status;
+    uint32_t irq_mask0;       /* six consecutive words written at reset */
+    uint32_t revision;
+    uint32_t mbox_irq_status, mbox_irq_enable;
+    uint32_t gpio0;           /* GPIO n at gpio0 + 4n, n = 0..7 */
+    uint32_t sensor_clock_en;
+    uint32_t doorbell, ack;
+    uint32_t power_unk[3];    /* m1n1 fallback tunables only */
+};
+
+/* Physical addresses the firmware itself uses (handed over in commands). */
+struct aisp_soc_addrs {
+    uint64_t pmu_base;
+    uint32_t dsid_count;      /* 1 -> SET_DSID_CLR_REG_BASE, 4 -> ..._BASE2 */
+    uint64_t dsid_base[4];
+    uint32_t dsid_range[4];
+    uint64_t clock_scratch, clock_base;
+    uint8_t clock_bit, clock_size;
+    uint64_t bandwidth_scratch, bandwidth_base;
+    uint8_t bandwidth_bit, bandwidth_size;
+};
+
+/* DART generation of the SoC (formats in src/aisp_dart_tables.c). */
+enum aisp_dart_gen {
+    AISP_DART_GEN1 = 1,      /* 32 streams, 4 TTBRs, stream-select invalidate */
+    AISP_DART_GEN1_WIDE,     /* GEN1 registers, wider PTE address field */
+    AISP_DART_GEN2,          /* 256 streams, 1 TTBR, TLB command invalidate */
+};
+
+struct aisp_soc {
+    const char *name;
+    uint32_t soc_id;          /* matches the machine contract */
+    uint32_t revision;        /* value of reg.revision on this SoC */
+    struct aisp_soc_regs reg;
+    uint32_t ps_count, ps_stride; /* ISP-local power states in the ACPI PS window */
+    uint32_t dart_count;      /* DART instances sharing one table (ACPI windows 1..n) */
+    enum aisp_dart_gen dart_gen;
+    uint32_t dart_sid;        /* stream id of the ISP on its DARTs */
+    uint64_t dart_vm_size;
+    uint32_t meta_size;       /* metadata buffer bytes */
+    bool scl1;                /* scaler-1 variants of crop/output/pool (Asahi hw->scl1) */
+    bool lpdp;                /* LPDP receiver tuning before SBS (Asahi hw->lpdp) */
+    struct aisp_soc_addrs fw;
+    uint64_t heap_top[AISP_OS_FW_COUNT]; /* firmware heap top per OS firmware, 0 = unsupported */
+    /* Power-off: PS writes in order (after all states above the list's
+     * domains are set to 0, high to low), then register writes. */
+    const struct aisp_reg_write *ps_off;
+    uint32_t ps_off_count;
+    const struct aisp_reg_write *off_writes;
+    uint32_t off_write_count;
+    const struct aisp_mask_write *m1n1_tunables;
+    uint32_t m1n1_tunable_count;
+    uint32_t m1n1_power_unk_values[3];
+};
+const struct aisp_soc *aisp_soc_lookup(uint32_t soc_id);
+uint32_t aisp_soc_frame_pool(const struct aisp_soc *soc);
+uint32_t aisp_reg_gpio(const struct aisp_soc *soc, uint32_t n);
+uint32_t aisp_ps_offset(const struct aisp_soc *soc, uint32_t n);
+
+/* ---------------------------------------------- firmware ABI module ---- */
+/* Every layout that changes with the OS firmware version (src/aisp_fwabi.c). */
+int aisp_fw_heap_top(const struct aisp_soc *soc, enum aisp_os_fw fw, uint64_t *heap_top);
+bool aisp_fw_setfile_load64(enum aisp_os_fw fw);
+
+/* --------------------------------------------------- sensor tables ----- */
+struct aisp_preset {
+    uint32_t config_index;
+    uint32_t in_w, in_h, out_w, out_h;
+    uint32_t crop_x, crop_y, crop_w, crop_h;
+};
+struct aisp_sensor {
+    uint32_t version;         /* CH_INFO_GET sensor id */
+    const char *name;
+    const struct aisp_preset *presets;
+    uint32_t preset_count;
+    const char *setfile_name; /* user-supplied calibration file, may be NULL */
+    uint32_t setfile_magic;   /* big-endian first word */
+    uint32_t setfile_size;
+};
+const struct aisp_sensor *aisp_sensor_lookup(uint32_t version);
+const struct aisp_preset *aisp_sensor_preset(const struct aisp_sensor *s, uint32_t index);
+
+/* ------------------------------------------------- machine contract ---- */
+/* One ACPI buffer "ICFG" per machine, generated from config/<machine>-isp.json
+ * and patched by Mu at boot.  Little-endian u64 fields, layout version 1:
+ *   0x00 magic "AISPCFG1"   0x08 version         0x10 soc id
+ *   0x18 platform id        0x20 temporal filter
+ *   0x28 low-window IPA     0x30 low-window PA   0x38 low-window size
+ *   0x40 identity RAM base  0x48 identity RAM end
+ *   0x50 fw text phys       0x58 text iova       0x60 text size
+ *   0x68 fw data phys       0x70 data iova       0x78 data size
+ *   0x80 OS firmware (enum aisp_os_fw)
+ * Fields 0x50..0x80 carry "IPAT" sentinels until Mu patches them. */
+#define AISP_MACHINE_MAGIC           0x3147464350534941ull /* "AISPCFG1" */
+#define AISP_MACHINE_VERSION         1u
+#define AISP_MACHINE_SIZE            0x88u
+#define AISP_SENTINEL_TAG            0x49504154u /* "IPAT" in the high word */
+
+/* Windows guest physical view: identity RAM except a low window whose IPAs
+ * are backed elsewhere (hypervisor layout, per machine). */
+struct aisp_dma_view {
+    uint64_t low_ipa, low_pa, low_size, ram_base, ram_end;
+};
+/* ADT "segment-ranges": iBoot-loaded firmware text and data. */
 struct aisp_segment {
     uint64_t phys, iova, remap;
     uint32_t size;
 };
+struct aisp_machine {
+    uint32_t soc_id, platform_id, temporal_filter;
+    struct aisp_dma_view dma;
+    struct aisp_segment seg[2];
+    enum aisp_os_fw fw;
+};
+/* Rejects a bad magic/version, any surviving sentinel, unaligned or
+ * overlapping segments, segments inside guest RAM, unknown versions. */
+int aisp_machine_decode(const uint8_t *buf, size_t len, struct aisp_machine *out);
 
+/* ------------------------------------------------------------ IOVA plan -- */
 /* Values the firmware publishes in GPIO0..4 after stage 1. */
 struct aisp_stage1_report {
     uint32_t chan_count, args_offset, unk_2, extra_size, unk_4;
@@ -192,28 +292,9 @@ struct aisp_iova_plan {
     uint64_t dyn_base, dyn_limit; /* SHAREDMALLOC and frame buffers */
 };
 
-/* System firmware (iBoot) version selects the firmware heap top
- * (M1N1-C isp_init: T8103 12.3..12.4 -> 0x1800000, 13.5 -> 0x1000000). */
-enum aisp_os_fw {
-    AISP_OS_FW_UNKNOWN = 0,
-    AISP_OS_FW_12_3,
-    AISP_OS_FW_12_4,
-    AISP_OS_FW_13_5,
-};
-int aisp_heap_top_for(uint32_t revision, enum aisp_os_fw fw, uint64_t *heap_top);
-
-/* Boot values Mu patches into ACPI (FTXP FTXI FTXS FDTP FDTI FDTS OSFW, in
- * this order).  Rejects any surviving "IPAT" sentinel, unaligned or
- * overlapping segments, segments inside guest RAM, and unknown versions. */
-#define AISP_BOOT_VALUE_COUNT 7u
-int aisp_boot_values_parse(const uint64_t v[AISP_BOOT_VALUE_COUNT], struct aisp_segment seg[2],
-                           enum aisp_os_fw *fw);
-
-#define AISP_DART_VM_SIZE            0xa0000000ull /* ASAHI-DT apple,dart-vm-size */
-
 int aisp_plan_static(const struct aisp_segment seg[2], uint64_t heap_top,
                      struct aisp_iova_plan *plan);
-int aisp_plan_after_stage1(const struct aisp_stage1_report *rep,
+int aisp_plan_after_stage1(const struct aisp_stage1_report *rep, uint64_t dart_vm_size,
                            struct aisp_iova_plan *plan);
 void aisp_bootargs_from_plan(const struct aisp_iova_plan *plan, uint32_t platform_id,
                              struct aisp_bootargs *ba);
@@ -258,9 +339,9 @@ void aisp_sm_free_reply(uint64_t iova, struct aisp_msg *rsp);
 enum aisp_pool {
     AISP_POOL_META = 0x0,         /* CISP_POOL_TYPE_META */
     AISP_POOL_RENDERED = 0x1,     /* NV12 output */
+    AISP_POOL_RENDERED_SCL1 = 0x9, /* NV12 output on scl1 SoCs */
     AISP_POOL_META_CAPTURE = 0x8, /* configured, not posted */
 };
-#define AISP_META_BUF_SIZE           0x4640u /* ISP_META_SIZE_T8103 */
 #define AISP_STRIDE_ALIGN            64u
 
 struct aisp_buf_entry {
@@ -314,11 +395,15 @@ enum aisp_opcode {
     CISP_CMD_CH_AE_STABILITY_SET = 0x021a,
     CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET = 0x0229,
     CISP_CMD_CH_CROP_SET = 0x0801,
+    CISP_CMD_CH_CROP_SCL1_SET = 0x080c,
+    CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET = 0x051b,
     CISP_CMD_CH_CNR_START = 0x0a2f,
     CISP_CMD_CH_MBNR_ENABLE = 0x0a3a,
     CISP_CMD_CH_OUTPUT_CONFIG_SET = 0x0b01,
+    CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET = 0x0b09,
     CISP_CMD_CH_PREVIEW_STREAM_SET = 0x0b0d,
     CISP_CMD_SET_DSID_CLR_REG_BASE2 = 0x3204,
+    CISP_CMD_SET_DSID_CLR_REG_BASE = 0x3205,
     CISP_CMD_APPLE_CH_AE_METERING_MODE_SET = 0x8206,
     CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET = 0x820e,
     CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START = 0xc100,
@@ -336,27 +421,6 @@ struct aisp_cmd {
 const char *aisp_opcode_name(uint32_t opcode);
 void aisp_cmd_request(const struct aisp_cmd *cmd, uint64_t cmd_iova, struct aisp_msg *msg);
 
-/* SoC addresses handed to firmware (ASAHI-DRV apple_isp_hw_t8103; equal to
- * the m1n1 traces).  Mu publishes nothing here: they are per-SoC constants. */
-struct aisp_soc_addrs {
-    uint64_t pmu_base;              /* 0x23b704000 */
-    uint64_t dsid_base[4];          /* 0x200014000 + n * 0x40000, range 0x1000 */
-    uint64_t clock_scratch, clock_base;         /* 0x23b738010, 0x23bc3c000 */
-    uint8_t clock_bit, clock_size;              /* 1, 4 */
-    uint64_t bandwidth_scratch, bandwidth_base; /* 0x23b73800c, 0x23bc3c000 */
-    uint8_t bandwidth_bit, bandwidth_size;      /* 0, 4 */
-};
-void aisp_soc_addrs_t8103(struct aisp_soc_addrs *a);
-
-/* Stream geometry (ASAHI-DT isp-imx248.dtsi presets). */
-struct aisp_preset {
-    uint32_t config_index;
-    uint32_t in_w, in_h, out_w, out_h;
-    uint32_t crop_x, crop_y, crop_w, crop_h;
-};
-#define AISP_PRESET_COUNT 6u
-const struct aisp_preset *aisp_preset_imx248(uint32_t index);
-
 /* Frame rate field: fps in 8.8 fixed point (ASAHI-DRV ISP_FRAME_RATE_NUM 256,
  * DEN 7680 = 30 fps max, DEN2 3840 = 15 fps min). */
 uint32_t aisp_fps_q8(uint32_t fps_num, uint32_t fps_den);
@@ -368,19 +432,18 @@ uint32_t aisp_nv12_stride(uint32_t w);
 uint32_t aisp_nv12_luma_size(uint32_t w, uint32_t h);
 uint32_t aisp_nv12_chroma_size(uint32_t w, uint32_t h);
 
-/* Calibration "setfile" (ASAHI-DRV isp-cam.c): IMX248 first module
- * revision.  The file is the user's own, extracted from their macOS; it is
+/* Calibration "setfile" (ASAHI-DRV isp-cam.c), identified by the sensor
+ * table.  The file is the user's own, extracted from their macOS; it is
  * optional (streaming works uncalibrated). */
-#define AISP_SETFILE_IMX248_NAME     "isp_1820_01XX.dat"
-#define AISP_SETFILE_IMX248_MAGIC    0x18200103u /* big-endian first word */
-#define AISP_SETFILE_IMX248_SIZE     0x442cu
 #define AISP_DATA_SURFACE_SIZE       0x28000u    /* ISP_FIRMWARE_DATA_SIZE */
-int aisp_setfile_check(const uint8_t *data, size_t len, uint32_t *load_size);
+int aisp_setfile_check(const struct aisp_sensor *sensor, const uint8_t *data, size_t len,
+                       uint32_t *load_size);
 
 struct aisp_stream_cfg {
     uint32_t chan;
-    uint32_t temporal_filter; /* ASAHI-DT isp-imx248: apple,temporal-filter = <0> */
-    const struct aisp_preset *preset;
+    uint32_t temporal_filter; /* machine contract */
+    const struct aisp_soc *soc; /* meta size, scl1/lpdp command variants */
+    const struct aisp_preset *preset; /* sensor table */
     uint32_t fps_max_q8, fps_min_q8;
     enum aisp_os_fw fw;       /* selects the 64-bit setfile command (>= 13.5) */
     uint64_t setfile_iova;    /* 0: no calibration */
@@ -408,7 +471,7 @@ struct aisp_config_info {
     uint32_t timestamp_freq, num_channels;
 };
 struct aisp_ch_info {
-    uint32_t version;     /* sensor, 0x248 = IMX248 */
+    uint32_t version;     /* sensor id, selects the sensor table */
     uint32_t num_presets;
     uint32_t timestamp_freq;
     char module_sn[21];
@@ -416,46 +479,44 @@ struct aisp_ch_info {
 int aisp_config_decode(const uint8_t *buf, size_t len, struct aisp_config_info *out);
 int aisp_ch_info_decode(const uint8_t *buf, size_t len, struct aisp_ch_info *out);
 
-/* --------------------------------------------------------- DART t8020 -- */
+/* ------------------------------------------------------- DART formats -- */
+/* DART register/page-table layouts differ between SoC generations; the SoC
+ * table names one (src/aisp_dart_tables.c, values from m1n1 src/dart.c).
+ * Page tables: two levels, 16 KiB pages, L1 index iova[35:25], L2 index
+ * iova[24:14], entry = ((pa >> 14) << offset_lsb) & offset_mask | flags. */
+struct aisp_dart_format {
+    enum aisp_dart_gen gen;
+    uint64_t pte_flags, offset_mask;
+    uint32_t offset_lsb;
+    uint32_t tcr_off, tcr_enable;
+    uint32_t ttbr_off, ttbr_valid, ttbr_addr_mask, ttbr_addr_lsb, ttbr_shift, ttbr_count;
+    uint32_t lock_reg, lock_bit;
+    uint32_t streams_reg;      /* GEN1: set bit; GEN2: write bit in reg + 4 * (sid >> 5) */
+    uint32_t inval_select_reg, inval_cmd_reg, inval_cmd, inval_busy;
+};
+const struct aisp_dart_format *aisp_dart_format(enum aisp_dart_gen gen);
 #define AISP_DART_PTE_VALID          0x1ull
-#define AISP_DART_PTE_DISABLE_SP     0x2ull
-#define AISP_DART_PTE_SP_END_ALL     (0xfffull << 40)
-#define AISP_DART_PTE_OFFSET_MASK    0x000000ffffffc000ull /* bits 39:14 */
-#define AISP_DART_TTBR_VALID         0x80000000u
-#define AISP_DART_TCR_TRANSLATE      0x80u
-#define AISP_DART_TCR_OFF            0x100u
-#define AISP_DART_TTBR_OFF           0x200u
-#define AISP_DART_STREAM_SELECT      0x34u
-#define AISP_DART_STREAM_COMMAND     0x20u
-#define AISP_DART_STREAM_CMD_INVAL   0x100000u
-#define AISP_DART_STREAM_CMD_BUSY    0x4u
-#define AISP_DART_ERROR              0x40u
-#define AISP_DART_CONFIG             0x60u
-#define AISP_DART_CONFIG_LOCK        0x8000u /* locked: TTBR/TCR not writable */
-#define AISP_DART_ENABLED_STREAMS    0xfcu
-#define AISP_DART_INSTANCES          3u
-
-uint64_t aisp_dart_l1_entry(uint64_t l2_table_pa);
-uint64_t aisp_dart_pte(uint64_t page_pa);
-uint32_t aisp_dart_ttbr(uint64_t l1_table_pa);
+uint64_t aisp_dart_l1_entry(const struct aisp_dart_format *f, uint64_t l2_table_pa);
+uint64_t aisp_dart_pte(const struct aisp_dart_format *f, uint64_t page_pa);
+uint32_t aisp_dart_ttbr(const struct aisp_dart_format *f, uint64_t l1_table_pa);
+uint32_t aisp_dart_tcr_reg(const struct aisp_dart_format *f, uint32_t sid);
+uint32_t aisp_dart_ttbr_reg(const struct aisp_dart_format *f, uint32_t sid, uint32_t idx);
+/* Invalidate command for one stream: write `value` to `reg` (after
+ * selecting the stream where the format needs it), poll `busy` in `reg`. */
+void aisp_dart_inval(const struct aisp_dart_format *f, uint32_t sid, uint32_t *select_value,
+                     uint32_t *cmd_value);
 uint32_t aisp_dart_l1_index(uint64_t iova);
 uint32_t aisp_dart_l2_index(uint64_t iova);
-bool aisp_dart_iova_ok(uint64_t iova, uint64_t size);
+bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size);
 
 /* ---------------------------------------------------- DMA admission ---- */
-/* Windows guest physical view (config/j313-guest-layout.json, mirrored by
- * drivers/storage/appleans/common/ans_direct.h): RAM is identity mapped
- * except the low window, whose IPAs are backed at LOW_PA.  The backing range
- * itself is never handed out under its own address.  A DART entry may only
- * point at a translated guest page or at an iBoot firmware segment. */
-#define AISP_GUEST_LOW_IPA           0x100000ull
-#define AISP_GUEST_LOW_PA            0x8a0100000ull
-#define AISP_GUEST_LOW_SIZE          0x3ff00000ull
-#define AISP_GUEST_RAM_BASE          0x818000000ull
-#define AISP_GUEST_RAM_END           0xa00000000ull
+/* The DMA view comes from the machine contract (struct aisp_dma_view).  The
+ * low-window backing range is never handed out under its own address.  A
+ * DART entry may only point at a translated guest page or at an iBoot
+ * firmware segment. */
 /* Translate a Windows physical address (IPA) range to the bus address the
  * DART must use.  Returns false for anything outside guest RAM. */
-bool aisp_dma_translate(uint64_t ipa, uint64_t size, uint64_t *pa);
+bool aisp_dma_translate(const struct aisp_dma_view *v, uint64_t ipa, uint64_t size, uint64_t *pa);
 /* Firmware segments are not Windows memory; they are admitted by identity. */
 bool aisp_dma_segment_page(uint64_t pa, uint64_t size, const struct aisp_segment seg[2]);
 
@@ -481,15 +542,12 @@ struct aisp_ops {
     void (*barrier)(void *ctx);
     void (*stall_us)(void *ctx, uint32_t us);
     void *ctx;
+    const struct aisp_soc *soc; /* register layout of the SoC behind ctx */
 };
 
-struct aisp_mask_write {
-    uint32_t offset, clear, set; /* new = (old & ~clear) | set */
-};
-/* M1N1-HW write_fabric_tunables, in order.  NOT applied by default: the
+/* m1n1 experiment tunables from the SoC table.  NOT applied by default: the
  * Asahi driver (and m1n1's Linux path, tunables_static.c) never writes them;
  * kept as a measured fallback for stage 1. */
-uint32_t aisp_fabric_tunables(const struct aisp_mask_write **out);
 void aisp_apply_m1n1_tunables(const struct aisp_ops *ops);
 
 enum aisp_boot_phase {

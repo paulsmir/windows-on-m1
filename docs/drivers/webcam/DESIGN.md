@@ -47,8 +47,9 @@ Added by this change (offline):
 | Path | Content |
 | --- | --- |
 | `drivers/webcam/protocol/` | portable C11 library: register map, messages, channel table, boot args, IOVA plan, allocator, SHAREDMALLOC, TERMINAL, buffer lists, command encoders (session start, capture configuration, stop, suspend, detection), sensor/config decoders, setfile check, boot handshake state machine, stream/privacy state machine, DART t8020 encoders, DMA translation, MMIO window resolver; host test with a firmware simulator (`tests/test_apple_isp_protocol.py`, 560+ checks) |
-| `config/j313-isp.json`, `tools/generate_j313_isp_contract.py` | single source for ACPI + Windows constants |
-| `drivers/webcam/acpi/J313AppleIsp.asl.inc` | generated ACPI device `CAM0` / `APPL0004` (compiles with iasl; not yet included by Mu) |
+| `drivers/webcam/protocol/src/aisp_soc_tables.c`, `aisp_dart_tables.c`, `aisp_sensor_tables.c`, `aisp_fwabi.c` | the per-SoC, per-DART-generation and per-sensor tables and the OS-firmware-version module (the only code that names a SoC, DART generation or sensor; see §8) |
+| `config/j313-isp.json`, `tools/generate_isp_contract.py` | per-machine table and the generator for every `config/*-isp.json` |
+| `drivers/webcam/acpi/J313AppleIsp.asl.inc` | generated ACPI device `CAM0` / `APPL0004` with the `ICFG` machine contract (compiles with iasl; not yet included by Mu) |
 | `drivers/webcam/windows/` | AVStream minidriver skeleton (stages 0/1/2), INF, vcxproj, build script — **never compiled** |
 | `tests/test_apple_isp_contract.py` | config/ASL/header/guest-layout agreement, iasl compile, sentinel patch reference |
 
@@ -178,10 +179,13 @@ first module revision for every IMX248.
   the format Media Foundation converts to; one fixed range first
   (1280×720@30), more ranges in stage 3. (YUY2/MJPEG requirements:
   UNCONFIRMED in the docs read.)
-- ACPI: `ACPI\APPL0004`, `_CRS` with the 11 MMIO windows and two
-  interrupts, `_CCA=1`, `_PLD` panel FRONT (camera orientation for the
-  Camera app), `_PS0/_PS3` for the parent domain, boot values as named
-  integers patched by Mu, `_DSD` informational properties.
+- ACPI: `ACPI\APPL0004` (the same HID on every machine), `_CRS` with the
+  MMIO windows in role order (coproc, DARTs, power states, further register
+  pages) and two interrupts, `_CCA=1`, `_PLD` panel FRONT (camera
+  orientation for the Camera app), `_PS0/_PS3` for the parent domain,
+  `PSTA`, and one `ICFG` buffer: the versioned machine contract (SoC id,
+  platform id, temporal filter, guest DMA view, iBoot firmware segments and
+  OS firmware version, the last two patched by Mu).
 - Privacy: HLK requires a visible LED on while the ISP captures sensor data
   (SPEC camera-privacy-controls). Windows shows its own "camera in use"
   indicator for Frame Server clients (behaviour, not a driver duty).
@@ -196,7 +200,7 @@ first module revision for every IMX248.
 
 | Hardware fact | Windows realisation |
 | --- | --- |
-| iBoot-placed firmware segments (per-boot ADT values) | Mu reads `/arm-io/isp segment-ranges` and the system firmware version from the ADT and patches seven ACPI integers (`FTXP FTXI FTXS FDTP FDTI FDTS OSFW`); the driver evaluates them with `IOCTL_ACPI_EVAL_METHOD` and refuses to start on any surviving sentinel (`aisp_boot_values_parse`) |
+| iBoot-placed firmware segments (per-boot ADT values) | Mu reads `/arm-io/isp segment-ranges` and the system firmware version from the ADT and patches the seven sentinel fields of the `ICFG` buffer; the driver evaluates `ICFG` once with `IOCTL_ACPI_EVAL_METHOD` and refuses to start on any surviving sentinel, bad layout version or unported SoC (`aisp_machine_decode`, `aisp_soc_lookup`) |
 | Parent PMGR domain shared with display | ACPI `_PS0/_PS3` toggle only `ps_isp_sys` and require `ps_rmx` active; driver checks `PSTA` before touching MMIO |
 | ISP-local domains, ASC, DART translation | driver (`aisp_power_on`, `aisp_boot_firmware`, DART tables in its own contiguous memory) |
 | DART address filter (DAPF) from ADT | m1n1 `dapf_init` before guest entry, as on the Linux path |
@@ -273,7 +277,7 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`.
 | Stage | Change | Smallest falsifiable checkpoint | Recovery |
 | --- | --- | --- | --- |
 | **S0a** measure | none (read-only ADT dump at `Running proxy`) | live ADT `/arm-io/isp`, `/arm-io/dart-isp` equal `config/j313-isp.json`; segment-ranges and firmware version recorded | none needed |
-| **S0b** describe | Mu: include `J313AppleIsp.asl.inc`, ADT patch of 7 integers; AppleIsp stage 0 | `ACPI\APPL0004` enumerates, driver Started, boot values parsed, **no MMIO** | previous Mu image; remove devnode/package |
+| **S0b** describe | Mu: include `J313AppleIsp.asl.inc`, ADT patch of the `ICFG` sentinels; AppleIsp stage 0 | `ACPI\APPL0004` enumerates, driver Started, `ICFG` decoded and SoC table found, every SoC register covered by a `_CRS` window, **no MMIO** | previous Mu image; remove devnode/package |
 | **S1** boots and answers | AppleIsp stage 1 (polling, no IRQ) | revision `0xb0090`; GPIO7 magic twice; 7-channel table in IPC range; GPIO3 cleared; command processor starts; CONFIG_GET 1 channel; CH_INFO_GET sensor `0x248`; SUSPEND handshake; **LED stays off** | package removal; on hang: guest watchdog + normal recovery |
 | **S1a** DAPF (only if S1 fails with DART faults or silence) | m1n1 `dapf_init` dart-isp on the Windows path | S1 checkpoint passes | known-good m1n1 |
 | **S1b** interrupts | m1n1 route AIC 246/251 (one variable) | vINTID 246 fires on doorbell replies during stage-1 boot | known-good m1n1 |
@@ -293,14 +297,49 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`.
 | U6 | whether the dart-isp DAPF is already programmed by iBoot on the Windows path or needs m1n1 `dapf_init` (Linux path does it); fabric/DART tunables are not needed per Asahi | S1 / S1a |
 | U7 | camera LED wiring (sensor rail, ISP firmware GPIO, or AP GPIO) | S1 (must stay off) / S2 |
 | U8 | teardown on remove: DART L1/L2 pages are kept for the device lifetime and a queued repost work item / DPC is not drained yet (must be fixed before stage 2) | implementation |
-| U9 | `IOCTL_ACPI_EVAL_METHOD` DataLength for 64-bit integers | S0b |
+| U9 | ~~DataLength of 64-bit integers~~ avoided: the contract is one buffer (`ICFG`); only `PSTA` is an integer and fits in 32 bits | — |
 | U10 | DART fault interrupt handling (line shared into the ISR) | S1b |
 | U11 | macOS location of the IMX248 setfile (`isp_1820_01XX.dat` identity, magic and size known from Asahi) and which module revision this J313 has | user's own macOS (Asahi installer extraction logic not read) |
 | U12 | ~~buffer-exchange size~~ resolved: message size is `max(0x280, list size)` | — |
 | U13 | Camera class GUID / Frame Server registration details | builder (`devguid.h`) + S2 |
 | U14 | ~~Asahi ISP driver source~~ read 2026-11-12 at `77cb8f24` | — |
 
-## 8. Effort estimate (honest)
+## 8. Portability (M2, M3, M4, M5)
+
+Requirement (operator, 2026-11-13): a later port to other Apple-silicon
+machines must be as cheap as possible. The design separates what changes
+along four independent axes, and the driver logic names none of them; a test
+(`test_driver_logic_names_no_soc_or_machine`) rejects SoC names, machine
+names, sensor names and known SoC addresses in any driver or protocol file
+other than the tables.
+
+| Axis | Where it lives | What a port adds |
+| --- | --- | --- |
+| Machine (J313, J413, J493, …) | `config/<machine>-isp.json` → generated `<MACHINE>AppleIsp.asl.inc` (`_CRS` windows by role, interrupts, `ICFG`: SoC id, platform id, temporal filter, guest DMA view; `_PS0/_PS3` parent domain offsets) | one JSON file from the machine's ADT; run the generator; Mu includes the file and patches `ICFG` from the ADT |
+| SoC (t8103, t8112, t6000, t6020, t8122, …) | `aisp_soc_tables.c`: ISP revision, coproc-relative register layout (busy registers, ASC control, mailbox IRQ status/enable, GPIO, doorbell, ack), ISP power-state count/stride and power-off list, DART count/generation/stream, DART VM size, meta size, firmware handoff addresses (PMU, DSID bases/ranges/count, PMP clock/bandwidth), scl1/lpdp command variants, firmware heap top per OS firmware | one `struct aisp_soc` entry |
+| DART generation | `aisp_dart_tables.c`: PTE/L1 address field, TTBR/TCR offsets and encoding, lock bit, stream enable, TLB invalidate (three generations from m1n1 `dart.c`) | nothing unless a new generation appears |
+| Sensor (IMX248, IMX558, IMX364, …) | `aisp_sensor_tables.c`: sensor id, presets, setfile name/magic/size | one `struct aisp_sensor` entry; the user's own setfile |
+| OS firmware (12.3 … 14.7, …) | `aisp_fwabi.c`: heap top lookup, 32/64-bit setfile command; boot-args layout version is fixed at v1 (unchanged from 12.3 to 14.7 in Asahi) | an enum value and the SoC heap top for it |
+
+Hardware is reached through two small interfaces: `struct aisp_ops`
+(coproc-relative 32-bit MMIO, power-state window MMIO, IOVA memory, map,
+barrier, stall) and the `_CRS` role order. The Windows glue resolves every
+register through the declared windows and refuses to start when a register
+of the SoC table is not covered (`AispHwCheckWindows`), so a new machine with
+a missing page fails at StartDevice, not with a bus fault. Formats are built
+from the detected sensor's presets when the device starts, so the KS filter
+needs no change per machine.
+
+Known data for later ports, from the Asahi driver (not verified, not in the
+tables yet): t8112/t6020 move the mailbox and GPIO block (m1n1 `isp.py`
+`*_T8112` offsets); t6031 moves the IRQ enable to `+0x08`; t8112, t6020,
+t8122 and t6031 use one DSID base (`SET_DSID_CLR_REG_BASE`, supported by the
+table field `dsid_count = 1`); t6020/t8122 need `scl1` and `lpdp`; meta sizes
+are 0x4840 (t8112 generation) and 0x4a40 (t6031); m1n1 `isp.c` gives
+revisions 0xb3091 (t6000), 0xc1090 (t8112), 0xc3091 (t6020) and their heap
+tops. Each port still needs its own S0a–S2 hardware checkpoints.
+
+## 9. Effort estimate (honest)
 
 Offline work done here: ~1 day. Remaining, assuming bench time is granted and
 the m1n1 Python sequence transfers to 13.5 firmware:

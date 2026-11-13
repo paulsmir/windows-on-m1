@@ -49,9 +49,12 @@
     <ClCompile Include="..\protocol\src\aisp_ipc.c" />
     <ClCompile Include="..\protocol\src\aisp_cmd.c" />
     <ClCompile Include="..\protocol\src\aisp_boot.c" />
+    <ClCompile Include="..\protocol\src\aisp_fwabi.c" />
+    <ClCompile Include="..\protocol\src\aisp_machine.c" />
+    <ClCompile Include="..\protocol\src\aisp_soc_tables.c" />
+    <ClCompile Include="..\protocol\src\aisp_sensor_tables.c" />
     <ClInclude Include="appleisp.h" />
     <ClInclude Include="..\protocol\include\apple_isp.h" />
-    <ClInclude Include="..\protocol\include\apple_isp_acpi.generated.h" />
     <Inf Include="AppleIsp.inf" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

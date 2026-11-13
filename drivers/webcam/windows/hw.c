@@ -1,17 +1,18 @@
 /* AppleIsp hardware glue: MMIO windows, ISP DART, aisp_ops, IPC, IRQ. */
 #include "appleisp.h"
 
-#define AISP_WIN_COPROC 0u
-#define AISP_WIN_DART0 2u
-#define AISP_WIN_DART1 4u
-#define AISP_WIN_DART2 6u
-#define AISP_WIN_PMGR_PS 10u
-static const ULONG DartWindow[AISP_DART_INSTANCES] = {AISP_WIN_DART0, AISP_WIN_DART1, AISP_WIN_DART2};
+#include <ntstrsafe.h>
+
+/* _CRS role order (tools/generate_isp_contract.py): window 0 = coproc,
+ * windows 1..dart_count = DART instances, then the power-states window. */
+#define WIN_COPROC 0u
+#define WIN_DART(i) (1u + (i))
+#define WIN_PS(dev) (1u + (dev)->Soc->dart_count)
 
 /* ------------------------------------------------------------ windows --- */
 NTSTATUS AispHwMapWindows(PAISP_DEVICE Dev)
 {
-    for (ULONG i = 0; i < AISP_ACPI_WINDOW_COUNT; i++) {
+    for (ULONG i = 0; i < Dev->WindowCount; i++) {
         Dev->WindowVa[i] = MmMapIoSpaceEx(Dev->WindowPa[i], Dev->WindowSize[i],
                                           PAGE_READWRITE | PAGE_NOCACHE);
         if (Dev->WindowVa[i] == NULL) {
@@ -24,19 +25,56 @@ NTSTATUS AispHwMapWindows(PAISP_DEVICE Dev)
 
 VOID AispHwUnmapWindows(PAISP_DEVICE Dev)
 {
-    for (ULONG i = 0; i < AISP_ACPI_WINDOW_COUNT; i++) {
+    for (ULONG i = 0; i < Dev->WindowCount; i++) {
         if (Dev->WindowVa[i] != NULL)
             MmUnmapIoSpace((PVOID)Dev->WindowVa[i], Dev->WindowSize[i]);
         Dev->WindowVa[i] = NULL;
     }
 }
 
+static int Resolve(PAISP_DEVICE Dev, UINT64 IspOffset, UINT64 *Off)
+{
+    struct aisp_mmio_window w[AISP_MAX_WINDOWS];
+    for (ULONG i = 0; i < Dev->WindowCount; i++)
+        w[i].base = (UINT64)Dev->WindowPa[i].QuadPart, w[i].size = Dev->WindowSize[i];
+    return aisp_mmio_resolve(w, Dev->WindowCount, (UINT64)Dev->WindowPa[WIN_COPROC].QuadPart, IspOffset, Off);
+}
+
+/* StartDevice gate: every coproc-relative register of the SoC table must be
+ * covered by a declared window (a new machine with a missing page fails
+ * here, not with a bus fault). */
+NTSTATUS AispHwCheckWindows(PAISP_DEVICE Dev)
+{
+    const struct aisp_soc *soc = Dev->Soc;
+    const struct aisp_soc_regs *r = &soc->reg;
+    UINT64 off;
+    const UINT32 regs[] = {r->fabric[0], r->fabric[1], r->fabric[2], r->fabric[3], r->busy[0], r->busy[1],
+                           r->edprcr, r->control, r->status, r->irq_mask0, r->irq_mask0 + 20, r->revision,
+                           r->mbox_irq_status, r->mbox_irq_enable, aisp_reg_gpio(soc, 0), aisp_reg_gpio(soc, 7),
+                           r->sensor_clock_en, r->doorbell, r->ack};
+    for (ULONG i = 0; i < RTL_NUMBER_OF(regs); i++)
+        if (Resolve(Dev, regs[i], &off) < 0)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG i = 0; i < soc->off_write_count; i++)
+        if (Resolve(Dev, soc->off_writes[i].offset, &off) < 0)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    const struct aisp_dart_format *f = aisp_dart_format(soc->dart_gen);
+    if (f == NULL)
+        return STATUS_NOT_SUPPORTED;
+    for (ULONG i = 1; i <= soc->dart_count; i++)
+        if (Dev->WindowSize[i] < aisp_dart_ttbr_reg(f, soc->dart_sid, f->ttbr_count - 1) + 4 ||
+            Dev->WindowSize[i] < aisp_dart_tcr_reg(f, soc->dart_sid) + 4)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (Dev->WindowSize[WIN_PS(Dev)] < aisp_ps_offset(soc, soc->ps_count - 1) + 4)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return STATUS_SUCCESS;
+}
+
 static volatile ULONG *Reg(PAISP_DEVICE Dev, UINT64 IspOffset)
 {
-    static const struct aisp_mmio_window w[] = AISP_ACPI_WINDOWS;
     UINT64 off;
-    int idx = aisp_mmio_resolve(w, AISP_ACPI_WINDOW_COUNT, AISP_ISP_BASE_T8103, IspOffset, &off);
-    /* The host test proves every register used is covered; a miss is a bug. */
+    int idx = Resolve(Dev, IspOffset, &off);
+    /* AispHwCheckWindows proved coverage at start; a miss is a driver bug. */
     if (idx < 0 || Dev->WindowVa[idx] == NULL)
         KeBugCheckEx(DRIVER_VIOLATION, 0x15C0, (ULONG_PTR)IspOffset, 0, 0);
     return (volatile ULONG *)(Dev->WindowVa[idx] + off);
@@ -47,10 +85,11 @@ static void OpWrite32(void *ctx, uint64_t off, uint32_t v) { WRITE_REGISTER_ULON
 
 static volatile ULONG *PmgrReg(PAISP_DEVICE Dev, uint32_t PmgrOffset)
 {
-    /* Only the ISP-local states 0x4000..0x4060 are ours; parents belong to Mu. */
-    if (PmgrOffset < AISP_PS_OFFSET(0) || PmgrOffset > AISP_PS_OFFSET(AISP_PS_COUNT - 1))
+    /* Only the ISP-local states of the power-states window are ours; the
+     * parent domains belong to Mu. */
+    if (PmgrOffset > aisp_ps_offset(Dev->Soc, Dev->Soc->ps_count - 1))
         KeBugCheckEx(DRIVER_VIOLATION, 0x15C1, PmgrOffset, 0, 0);
-    return (volatile ULONG *)(Dev->WindowVa[AISP_WIN_PMGR_PS] + (PmgrOffset - 0x4000u));
+    return (volatile ULONG *)(Dev->WindowVa[WIN_PS(Dev)] + PmgrOffset);
 }
 
 static uint32_t OpPmgrRead32(void *ctx, uint32_t off) { return READ_REGISTER_ULONG(PmgrReg(ctx, off)); }
@@ -65,17 +104,17 @@ static void OpStall(void *ctx, uint32_t us)
 }
 
 /* --------------------------------------------------------------- DART --- */
-static NTSTATUS AllocPage16k(SIZE_T Size, PVOID *Va, PVOID *Base, UINT64 *Pa)
+static NTSTATUS AllocPage16k(PAISP_DEVICE Dev, SIZE_T Size, PVOID *Va, PVOID *Base, UINT64 *Pa)
 {
     PHYSICAL_ADDRESS low = {0}, high, boundary = {0};
-    high.QuadPart = (LONGLONG)AISP_GUEST_RAM_END - 1;
+    high.QuadPart = (LONGLONG)Dev->Machine.dma.ram_end - 1;
     /* Over-allocate one 16 KiB page and align: DART pages are 16 KiB. */
     PUCHAR p = MmAllocateContiguousMemorySpecifyCache(Size + AISP_PAGE, low, high, boundary, MmCached);
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     UINT64 ipa = (UINT64)MmGetPhysicalAddress(p).QuadPart;
     UINT64 pad = (AISP_PAGE - (ipa & (AISP_PAGE - 1))) & (AISP_PAGE - 1);
-    if (!aisp_dma_translate(ipa + pad, (Size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1), Pa)) {
+    if (!aisp_dma_translate(&Dev->Machine.dma, ipa + pad, (Size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1), Pa)) {
         MmFreeContiguousMemory(p);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -85,16 +124,22 @@ static NTSTATUS AllocPage16k(SIZE_T Size, PVOID *Va, PVOID *Base, UINT64 *Pa)
     return STATUS_SUCCESS;
 }
 
+#define DREG(d, off) ((volatile ULONG *)((d) + (off)))
+
+/* Register sequences follow m1n1 src/dart.c for the SoC's DART format. */
 static VOID DartInvalidate(PAISP_DEVICE Dev)
 {
+    const struct aisp_dart_format *f = aisp_dart_format(Dev->Soc->dart_gen);
+    UINT32 select, cmd;
+    aisp_dart_inval(f, Dev->Soc->dart_sid, &select, &cmd);
     KeMemoryBarrier();
-    for (ULONG i = 0; i < AISP_DART_INSTANCES; i++) {
-        volatile UCHAR *d = Dev->WindowVa[DartWindow[i]];
-        WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_STREAM_SELECT), 1u); /* stream 0 */
-        WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_STREAM_COMMAND), AISP_DART_STREAM_CMD_INVAL);
+    for (ULONG i = 0; i < Dev->Soc->dart_count; i++) {
+        volatile UCHAR *d = Dev->WindowVa[WIN_DART(i)];
+        if (f->inval_select_reg != 0)
+            WRITE_REGISTER_ULONG(DREG(d, f->inval_select_reg), select);
+        WRITE_REGISTER_ULONG(DREG(d, f->inval_cmd_reg), cmd);
         for (ULONG n = 0; n < 100; n++) {
-            if (!(READ_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_STREAM_COMMAND)) &
-                  AISP_DART_STREAM_CMD_BUSY))
+            if (!(READ_REGISTER_ULONG(DREG(d, f->inval_cmd_reg)) & f->inval_busy))
                 break;
             KeStallExecutionProcessor(1);
         }
@@ -103,28 +148,34 @@ static VOID DartInvalidate(PAISP_DEVICE Dev)
 
 static NTSTATUS DartInit(PAISP_DEVICE Dev)
 {
+    const struct aisp_dart_format *f = aisp_dart_format(Dev->Soc->dart_gen);
+    const UINT32 sid = Dev->Soc->dart_sid;
+    if (f == NULL)
+        return STATUS_NOT_SUPPORTED;
     if (Dev->L1Va == NULL) {
         PVOID base;
-        NTSTATUS status = AllocPage16k(AISP_PAGE, &Dev->L1Va, &base, &Dev->L1Pa);
+        NTSTATUS status = AllocPage16k(Dev, AISP_PAGE, &Dev->L1Va, &base, &Dev->L1Pa);
         if (!NT_SUCCESS(status))
             return status;
         UNREFERENCED_PARAMETER(base); /* tables live for the device lifetime (U8) */
     }
-    /* Stream 0 on all three instances shares one table (Asahi: three iommus,
-     * one domain).  Same steps as m1n1 src/dart.c dart_init for t8020:
-     * refuse a locked DART, enable stream 0, TTBR0 = L1, TTBR1..3 invalid,
-     * TCR = translate.  The DAPF is programmed by m1n1 before guest entry
-     * (dapf_init "/arm-io/dart-isp", DESIGN.md U6), never by this driver. */
-    for (ULONG i = 0; i < AISP_DART_INSTANCES; i++) {
-        volatile UCHAR *d = Dev->WindowVa[DartWindow[i]];
-        if (READ_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_CONFIG)) & AISP_DART_CONFIG_LOCK)
+    /* All instances share one table (Asahi: several iommus, one domain).
+     * m1n1 dart_init steps: refuse a locked DART, enable the stream, TTBR0 =
+     * L1, other TTBRs invalid, TCR = translate.  The DAPF is programmed by
+     * m1n1 before guest entry (DESIGN.md U6), never by this driver. */
+    for (ULONG i = 0; i < Dev->Soc->dart_count; i++) {
+        volatile UCHAR *d = Dev->WindowVa[WIN_DART(i)];
+        if (READ_REGISTER_ULONG(DREG(d, f->lock_reg)) & f->lock_bit)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
-        WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_ENABLED_STREAMS),
-                             READ_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_ENABLED_STREAMS)) | 1u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_TTBR_OFF), aisp_dart_ttbr(Dev->L1Pa));
-        for (ULONG t = 1; t < 4; t++)
-            WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_TTBR_OFF + 4 * t), 0);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(d + AISP_DART_TCR_OFF), AISP_DART_TCR_TRANSLATE);
+        if (f->gen == AISP_DART_GEN2)
+            WRITE_REGISTER_ULONG(DREG(d, f->streams_reg + 4 * (sid >> 5)), 1u << (sid & 31));
+        else
+            WRITE_REGISTER_ULONG(DREG(d, f->streams_reg),
+                                 READ_REGISTER_ULONG(DREG(d, f->streams_reg)) | (1u << (sid & 31)));
+        WRITE_REGISTER_ULONG(DREG(d, aisp_dart_ttbr_reg(f, sid, 0)), aisp_dart_ttbr(f, Dev->L1Pa));
+        for (ULONG t = 1; t < f->ttbr_count; t++)
+            WRITE_REGISTER_ULONG(DREG(d, aisp_dart_ttbr_reg(f, sid, t)), 0);
+        WRITE_REGISTER_ULONG(DREG(d, aisp_dart_tcr_reg(f, sid)), f->tcr_enable);
     }
     DartInvalidate(Dev);
     return STATUS_SUCCESS;
@@ -132,7 +183,7 @@ static NTSTATUS DartInit(PAISP_DEVICE Dev)
 
 static NTSTATUS DartMap(PAISP_DEVICE Dev, UINT64 Iova, UINT64 Pa, UINT64 Size)
 {
-    if (!aisp_dart_iova_ok(Iova, Size))
+    if (!aisp_dart_iova_ok(Iova, Size, Dev->Soc->dart_vm_size))
         return STATUS_INVALID_PARAMETER;
     for (UINT64 o = 0; o < Size; o += AISP_PAGE) {
         UINT32 l1 = aisp_dart_l1_index(Iova + o), l2 = aisp_dart_l2_index(Iova + o);
@@ -140,15 +191,15 @@ static NTSTATUS DartMap(PAISP_DEVICE Dev, UINT64 Iova, UINT64 Pa, UINT64 Size)
             return STATUS_INSUFFICIENT_RESOURCES;
         if (Dev->L2Va[l1] == NULL) {
             PVOID base;
-            NTSTATUS status = AllocPage16k(AISP_PAGE, &Dev->L2Va[l1], &base, &Dev->L2Pa[l1]);
+            NTSTATUS status = AllocPage16k(Dev, AISP_PAGE, &Dev->L2Va[l1], &base, &Dev->L2Pa[l1]);
             if (!NT_SUCCESS(status))
                 return status;
-            ((volatile UINT64 *)Dev->L1Va)[l1] = aisp_dart_l1_entry(Dev->L2Pa[l1]);
+            ((volatile UINT64 *)Dev->L1Va)[l1] = aisp_dart_l1_entry(aisp_dart_format(Dev->Soc->dart_gen), Dev->L2Pa[l1]);
         }
         volatile UINT64 *pte = &((volatile UINT64 *)Dev->L2Va[l1])[l2];
         if (*pte & AISP_DART_PTE_VALID)
             return STATUS_CONFLICTING_ADDRESSES;
-        *pte = aisp_dart_pte(Pa + o);
+        *pte = aisp_dart_pte(aisp_dart_format(Dev->Soc->dart_gen), Pa + o);
     }
     DartInvalidate(Dev);
     return STATUS_SUCCESS;
@@ -161,7 +212,7 @@ static int OpMapNew(void *ctx, uint64_t iova, uint64_t size)
         return -1;
     AISP_DMA_REGION *r = &Dev->Region[Dev->RegionCount];
     UINT64 pa;
-    if (!NT_SUCCESS(AllocPage16k((SIZE_T)size, &r->Va, &r->AllocBase, &pa)))
+    if (!NT_SUCCESS(AllocPage16k(Dev, (SIZE_T)size, &r->Va, &r->AllocBase, &pa)))
         return -1;
     if (!NT_SUCCESS(DartMap(Dev, iova, pa, size))) {
         MmFreeContiguousMemory(r->AllocBase);
@@ -204,7 +255,7 @@ static int OpIoRead(void *ctx, uint64_t iova, void *data, size_t len)
 VOID AispHwInitOps(PAISP_DEVICE Dev)
 {
     struct aisp_ops o = {OpRead32, OpWrite32, OpPmgrRead32, OpPmgrWrite32, OpIoWrite, OpIoRead,
-                         OpMapNew, OpBarrier, OpStall, Dev};
+                         OpMapNew, OpBarrier, OpStall, Dev, Dev->Soc};
     Dev->Ops = o;
 }
 
@@ -228,7 +279,7 @@ static VOID WriteSlotAndRing(PAISP_DEVICE Dev, struct aisp_ring *r, const struct
     KeMemoryBarrier();
     (void)OpIoWrite(Dev, slot, b, 8);
     KeMemoryBarrier();
-    OpWrite32(Dev, AISP_REG_IRQ_DOORBELL, aisp_ring_doorbell(r));
+    OpWrite32(Dev, Dev->Soc->reg.doorbell, aisp_ring_doorbell(r));
 }
 
 /* TERMINAL: firmware log lines; acknowledged without reading them. */
@@ -338,7 +389,6 @@ static NTSTATUS SendPlan(PAISP_DEVICE Dev, struct aisp_cmd *Cmds, uint32_t Count
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
 {
     NTSTATUS status;
-    struct aisp_soc_addrs soc;
     struct aisp_cmd plan[AISP_PLAN_MAX];
     uint32_t n;
 
@@ -349,24 +399,23 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     if (!NT_SUCCESS(status))
         goto fail;
     for (ULONG i = 0; i < 2; i++) {
-        UINT64 size = ((UINT64)Dev->Segment[i].size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
-        if (!aisp_dma_segment_page(Dev->Segment[i].phys, size, Dev->Segment)) {
+        UINT64 size = ((UINT64)Dev->Machine.seg[i].size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
+        if (!aisp_dma_segment_page(Dev->Machine.seg[i].phys, size, Dev->Machine.seg)) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto fail;
         }
-        status = DartMap(Dev, Dev->Segment[i].iova, Dev->Segment[i].phys, size);
+        status = DartMap(Dev, Dev->Machine.seg[i].iova, Dev->Machine.seg[i].phys, size);
         if (!NT_SUCCESS(status))
             goto fail;
     }
-    if (aisp_boot_firmware(&Dev->Ops, Dev->Segment, Dev->HeapTop, AISP_PLATFORM_ID_J313, &Dev->Boot) !=
+    if (aisp_boot_firmware(&Dev->Ops, Dev->Machine.seg, Dev->HeapTop, Dev->Machine.platform_id, &Dev->Boot) !=
         AISP_OK) {
         status = STATUS_DEVICE_NOT_READY;
         goto fail;
     }
     Dev->FirmwareBoots++;
     aisp_iova_init(&Dev->Dyn, Dev->Boot.plan.dyn_base, AISP_MAX_L2 * 0x2000000ull);
-    aisp_soc_addrs_t8103(&soc);
-    if (aisp_plan_session_start(&soc, plan, AISP_PLAN_MAX, &n) != AISP_OK) {
+    if (aisp_plan_session_start(&Dev->Soc->fw, plan, AISP_PLAN_MAX, &n) != AISP_OK) {
         status = STATUS_INVALID_PARAMETER;
         goto fail;
     }
@@ -386,15 +435,15 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
         /* Asahi isp_stop_command_processor: GPIO0 kick, SUSPEND, wait GPIO0
          * magic.  A failure here still continues to the hard halt. */
         struct aisp_cmd suspend;
-        OpWrite32(Dev, AISP_REG_GPIO(0), AISP_SUSPEND_KICK);
+        OpWrite32(Dev, aisp_reg_gpio(Dev->Soc, 0), AISP_SUSPEND_KICK);
         if (aisp_cmd_suspend(&suspend) == AISP_OK && NT_SUCCESS(AispHwSendCommand(Dev, &suspend)))
             (void)aisp_wait_suspended(&Dev->Ops);
     }
     /* Halt the ASC (no more DMA), drop every translation before the pages go
      * back to Windows, then power the ISP-local domains off.  The DART stays
      * reachable: it sits in ps_isp_sys, which Mu owns. */
-    Dev->Ops.write32(Dev, AISP_REG_IRQ_ENABLE, 0);
-    Dev->Ops.write32(Dev, AISP_REG_ASC_CONTROL, 0);
+    Dev->Ops.write32(Dev, Dev->Soc->reg.mbox_irq_enable, 0);
+    Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
     for (ULONG i = 0; i < AISP_MAX_L2; i++)
         if (Dev->L2Va[i] != NULL)
             RtlZeroMemory(Dev->L2Va[i], AISP_PAGE);
@@ -417,8 +466,8 @@ NTSTATUS AispHwDetect(PAISP_DEVICE Dev)
     if (aisp_cmd_config_get(&c) == AISP_OK && NT_SUCCESS(AispHwSendCommand(Dev, &c)) &&
         aisp_config_decode(c.buf, c.outsize, &cfg) == AISP_OK && aisp_cmd_ch_info_get(0, &c) == AISP_OK &&
         NT_SUCCESS(AispHwSendCommand(Dev, &c)) && aisp_ch_info_decode(c.buf, c.outsize, &Dev->Sensor) == AISP_OK &&
-        Dev->Sensor.version == 0x248)
-        status = STATUS_SUCCESS;
+        (Dev->SensorTable = aisp_sensor_lookup(Dev->Sensor.version)) != NULL)
+        status = STATUS_SUCCESS; /* an unknown sensor has no presets: fail closed */
     if (aisp_plan_capture_stop(0, stop, 2, &n) == AISP_OK)
         (void)SendPlan(Dev, stop, n);
     AispHwShutdown(Dev);
@@ -427,24 +476,30 @@ NTSTATUS AispHwDetect(PAISP_DEVICE Dev)
 
 /* ------------------------------------------------------------- setfile ---- */
 /* Optional calibration (Asahi isp_ch_load_setfile): the user's own file,
- * extracted from their macOS, installed under AISP_SETFILE_PATH.  Missing or
- * malformed -> stream uncalibrated, exactly like Asahi. */
+ * extracted from their macOS, named by the sensor table and installed under
+ * AISP_SETFILE_DIR.  Missing or malformed -> stream uncalibrated, exactly
+ * like Asahi. */
 static VOID LoadSetfile(PAISP_DEVICE Dev)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(AISP_SETFILE_PATH);
+    WCHAR path[128];
+    UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     HANDLE h;
     uint32_t size;
     Dev->SetfileSize = 0;
-    if (Dev->DataVa == NULL)
+    if (Dev->DataVa == NULL || Dev->SensorTable == NULL || Dev->SensorTable->setfile_name == NULL)
         return;
+    if (!NT_SUCCESS(RtlStringCbPrintfW(path, sizeof(path), L"%ws%hs", AISP_SETFILE_DIR,
+                                       Dev->SensorTable->setfile_name)))
+        return;
+    RtlInitUnicodeString(&name, path);
     InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     if (!NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
                                  FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0)))
         return;
     if (NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &iosb, Dev->DataVa, AISP_DATA_SURFACE_SIZE, NULL, NULL)) &&
-        aisp_setfile_check(Dev->DataVa, iosb.Information, &size) == AISP_OK)
+        aisp_setfile_check(Dev->SensorTable, Dev->DataVa, iosb.Information, &size) == AISP_OK)
         Dev->SetfileSize = size;
     ZwClose(h);
 }
@@ -456,10 +511,10 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
     UNREFERENCED_PARAMETER(Interrupt);
     if (Dev->Boot.phase != AISP_PHASE_READY)
         return FALSE;
-    ULONG pending = OpRead32(Dev, AISP_REG_IRQ_INTERRUPT);
+    ULONG pending = OpRead32(Dev, Dev->Soc->reg.mbox_irq_status);
     if (pending == 0)
         return FALSE;
-    OpWrite32(Dev, AISP_REG_IRQ_ACK, pending); /* Asahi apple_isp_isr */
+    OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
     KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
     return TRUE;
 }
@@ -504,7 +559,7 @@ VOID AispHwServiceRings(PAISP_DEVICE Dev)
                  * for buffers the firmware marks rendered. */
                 if (rendered && aisp_stream_may_deliver(Dev->Stream)) {
                     LONG w = Dev->StagingWrite;
-                    RtlCopyMemory(Dev->Staging[w], Dev->Frame[f].Va, AISP_FRAME_BYTES);
+                    RtlCopyMemory(Dev->Staging[w], Dev->Frame[f].Va, Dev->FrameBytes);
                     Dev->ReadyFrame = w;
                     Dev->StagingWrite = w ^ 1;
                 } else {
@@ -551,8 +606,8 @@ static NTSTATUS SubmitBuffers(PAISP_DEVICE Dev)
         if (Dev->Frame[f].Submitted || Dev->Frame[f].Iova == 0)
             continue;
         e[n].iova[0] = Dev->Frame[f].Iova;
-        e[n].iova[1] = Dev->Frame[f].Iova + aisp_nv12_luma_size(AISP_WIDTH, AISP_HEIGHT);
-        e[n].planes = 2, e[n].pool = AISP_POOL_RENDERED;
+        e[n].iova[1] = Dev->Frame[f].Iova + Dev->LumaBytes;
+        e[n].planes = 2, e[n].pool = aisp_soc_frame_pool(Dev->Soc);
         Dev->Frame[f].Submitted = TRUE;
         n++;
     }
@@ -613,31 +668,41 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
     NTSTATUS status;
     KIRQL irql;
 
+    if (Dev->Preset == NULL || Dev->SensorTable == NULL)
+        return STATUS_INVALID_DEVICE_STATE; /* SetDataFormat chooses the preset */
+    Dev->LumaBytes = aisp_nv12_luma_size(Dev->Preset->out_w, Dev->Preset->out_h);
+    Dev->FrameBytes = Dev->LumaBytes + aisp_nv12_chroma_size(Dev->Preset->out_w, Dev->Preset->out_h);
     for (ULONG i = 0; i < 2; i++) {
+        if (Dev->Staging[i] != NULL && Dev->StagingBytes < Dev->FrameBytes) {
+            ExFreePoolWithTag(Dev->Staging[i], AISP_POOL_TAG);
+            Dev->Staging[i] = NULL;
+        }
         if (Dev->Staging[i] == NULL)
-            Dev->Staging[i] = ExAllocatePool2(POOL_FLAG_NON_PAGED, AISP_FRAME_BYTES, AISP_POOL_TAG);
+            Dev->Staging[i] = ExAllocatePool2(POOL_FLAG_NON_PAGED, Dev->FrameBytes, AISP_POOL_TAG);
         if (Dev->Staging[i] == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
+    Dev->StagingBytes = Dev->FrameBytes;
     /* Asahi boots the firmware for every stream (apple_isp_start_camera). */
     status = AispHwPowerUpAndBoot(Dev);
     if (!NT_SUCCESS(status))
         return status;
     status = AllocSurface(Dev, AISP_DATA_SURFACE_SIZE, &Dev->DataIova, &Dev->DataVa);
     for (ULONG m = 0; NT_SUCCESS(status) && m < AISP_MAX_BUFFERS; m++)
-        status = AllocSurface(Dev, AISP_META_BUF_SIZE, &Dev->Meta[m].Iova, &Dev->Meta[m].Va);
+        status = AllocSurface(Dev, Dev->Soc->meta_size, &Dev->Meta[m].Iova, &Dev->Meta[m].Va);
     for (ULONG f = 0; NT_SUCCESS(status) && f < AISP_RING_FRAMES; f++)
-        status = AllocSurface(Dev, AISP_FRAME_BYTES, &Dev->Frame[f].Iova, &Dev->Frame[f].Va);
+        status = AllocSurface(Dev, Dev->FrameBytes, &Dev->Frame[f].Iova, &Dev->Frame[f].Va);
     if (!NT_SUCCESS(status))
         goto fail;
     LoadSetfile(Dev);
 
     cfg.chan = 0;
-    cfg.temporal_filter = 0;
-    cfg.preset = aisp_preset_imx248(0);
+    cfg.temporal_filter = Dev->Machine.temporal_filter;
+    cfg.soc = Dev->Soc;
+    cfg.preset = Dev->Preset;
     cfg.fps_max_q8 = AISP_FPS_MAX_Q8;
     cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
-    cfg.fw = Dev->OsFirmware;
+    cfg.fw = Dev->Machine.fw;
     cfg.setfile_iova = Dev->SetfileSize ? Dev->DataIova : 0;
     cfg.setfile_size = Dev->SetfileSize;
     if (aisp_plan_capture(&cfg, plan, AISP_PLAN_MAX, &n) != AISP_OK) {

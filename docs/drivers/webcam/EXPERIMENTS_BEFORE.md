@@ -42,13 +42,15 @@ operator for anything, check Windows SSH and the proxy/vUART endpoints
 ## CAM-E1 — ACPI device and boot values (stage 0, no MMIO)
 
 - WHAT: Mu image that includes `J313AppleIsp.asl.inc` and patches the seven
-  boot integers from the ADT; AppleIsp package built with `-Stage 0`.
+  sentinel fields of the `ICFG` buffer from the ADT; AppleIsp package built
+  with `-Stage 0`.
 - WHY THIS HYPOTHESIS: (1) the ASL compiles with iasl and the sentinel patch
   is proven offline (`tests/test_apple_isp_contract.py`); (2) stage 0 only
   parses resources and evaluates ACPI integers; (3) CAM-E0 provided the
   measured values to compare with.
 - Hypothesis: `ACPI\APPL0004` enumerates; AppleIsp starts (problem code 0);
-  the driver log/ETW shows the seven values equal CAM-E0; no ISP MMIO is
+  the driver log/ETW shows the decoded `ICFG` equal to CAM-E0, the SoC table
+  found and every SoC register covered by a `_CRS` window; no ISP MMIO is
   mapped (`AISP_STAGE=0`).
 - Single variable: the Mu image (the stage-0 package cannot touch hardware).
 - Artifacts: Mu `[path, SHA-256]`, AppleIsp stage0 `.sys/.inf/.cat`

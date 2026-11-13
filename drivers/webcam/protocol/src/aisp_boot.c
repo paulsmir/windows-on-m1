@@ -1,38 +1,13 @@
 /* Apple ISP power sequencing, ASC reset and the three-stage firmware
  * handshake (m1n1 proxyclient isp_base.py ISP.boot/initialize_firmware,
- * ISPASC.reset/is_ready, power_on/power_off), plus DART t8020 encoders
- * (m1n1 src/dart.c dart_t8020 parameters). */
+ * ISPASC.reset/is_ready, power_on/power_off), plus format-driven DART
+ * encoders (formats in aisp_dart_tables.c). */
 #include "apple_isp.h"
 #include "aisp_internal.h"
 
 #include <string.h>
 
 bool aisp_pmgr_ps_active(uint32_t ps_word) { return ((ps_word >> 4) & 0xf) == AISP_PS_ON; }
-
-/* ---------------------------------------------------------- tunables --- */
-static const struct aisp_mask_write fabric[] = {
-    {0x00, 0x10, 0x10},
-    {0x40, 0xffff, 0x50030},
-    {0x44, 0xffff, 0xa0040},
-    {0x400, 0x4, 0x40000001},
-    {0x600, 0x0, 0x1ffffff},
-    {0x738, 0x1ff01ff, 0x2},
-    {0x798, 0x1ff01ff, 0x300008},
-    {0x7f8, 0x1ff01ff, 0x880020},
-    {0x858, 0x1ff01ff, 0x200080},
-    {0x900, 0x1, 0x101},
-    {0x410, 0x100, 0x1100},
-    {0x420, 0x100, 0x1100},
-    {0x430, 0x100, 0x1100},
-    {0x8000, 0x0, 0x9},
-    {0x920, 0x0, 0x80},
-};
-
-uint32_t aisp_fabric_tunables(const struct aisp_mask_write **out)
-{
-    *out = fabric;
-    return (uint32_t)(sizeof(fabric) / sizeof(fabric[0]));
-}
 
 static void mask32(const struct aisp_ops *o, uint32_t off, uint32_t clear, uint32_t set)
 {
@@ -42,15 +17,15 @@ static void mask32(const struct aisp_ops *o, uint32_t off, uint32_t clear, uint3
 
 int aisp_power_on(const struct aisp_ops *o)
 {
-    if (!o)
+    if (!o || !o->soc)
         return AISP_E_ARG;
     /* Low -> high (m1n1 power_on).  Each write sets target state 0xf; the
      * actual-state field [7:4] must follow (m1n1 src/pmgr.c pmgr_set_mode,
      * 10 ms poll budget). */
-    for (uint32_t i = 0; i < AISP_PS_COUNT; i++) {
-        o->pmgr_write32(o->ctx, AISP_PS_OFFSET(i), AISP_PS_ON);
+    for (uint32_t i = 0; i < o->soc->ps_count; i++) {
+        o->pmgr_write32(o->ctx, aisp_ps_offset(o->soc, i), AISP_PS_ON);
         uint32_t waited = 0;
-        while (((o->pmgr_read32(o->ctx, AISP_PS_OFFSET(i)) >> 4) & 0xf) != AISP_PS_ON) {
+        while (((o->pmgr_read32(o->ctx, aisp_ps_offset(o->soc, i)) >> 4) & 0xf) != AISP_PS_ON) {
             if (waited >= AISP_PMGR_POLL_US) {
                 aisp_power_off(o);
                 return AISP_E_TIMEOUT;
@@ -64,27 +39,30 @@ int aisp_power_on(const struct aisp_ops *o)
 
 void aisp_apply_m1n1_tunables(const struct aisp_ops *o)
 {
-    const struct aisp_mask_write *t;
-    uint32_t n = aisp_fabric_tunables(&t);
-    for (uint32_t i = 0; i < n; i++)
-        mask32(o, t[i].offset, t[i].clear, t[i].set);
-    o->write32(o->ctx, AISP_REG_POWER_UNK_0, 0x1);
-    o->write32(o->ctx, AISP_REG_POWER_UNK_1, 0x80000000u);
-    o->write32(o->ctx, AISP_REG_POWER_UNK_2, 0x80000000u);
+    const struct aisp_soc *soc = o->soc;
+    for (uint32_t i = 0; i < soc->m1n1_tunable_count; i++)
+        mask32(o, soc->m1n1_tunables[i].offset, soc->m1n1_tunables[i].clear, soc->m1n1_tunables[i].set);
+    for (uint32_t i = 0; i < 3; i++)
+        if (soc->reg.power_unk[i])
+            o->write32(o->ctx, soc->reg.power_unk[i], soc->m1n1_power_unk_values[i]);
 }
 
 void aisp_power_off(const struct aisp_ops *o)
 {
-    for (uint32_t i = AISP_PS_COUNT; i-- > 3;)
-        o->pmgr_write32(o->ctx, AISP_PS_OFFSET(i), 0x0);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(2), 0xf0017ffu);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(1), 0xf0017ffu);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(0), 0x7ffu);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(2), 0x0);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(1), 0x0);
-    o->pmgr_write32(o->ctx, AISP_PS_OFFSET(0), 0x0);
-    o->write32(o->ctx, AISP_REG_DPE_UNK_1, 0x103);
-    o->write32(o->ctx, AISP_REG_DPE_UNK_0, 0xc03);
+    const struct aisp_soc *soc = o->soc;
+    /* Domains above the SoC's off list go straight to 0, high to low; the
+     * listed ones then follow the list (m1n1 power_off order). */
+    uint32_t highest_listed = 0;
+    for (uint32_t k = 0; k < soc->ps_off_count; k++)
+        if (soc->ps_off[k].offset > highest_listed)
+            highest_listed = soc->ps_off[k].offset;
+    uint32_t first_plain = soc->ps_off_count ? highest_listed + 1 : 0;
+    for (uint32_t i = soc->ps_count; i-- > first_plain;)
+        o->pmgr_write32(o->ctx, aisp_ps_offset(soc, i), 0x0);
+    for (uint32_t k = 0; k < soc->ps_off_count; k++)
+        o->pmgr_write32(o->ctx, aisp_ps_offset(soc, soc->ps_off[k].offset), soc->ps_off[k].value);
+    for (uint32_t k = 0; k < soc->off_write_count; k++)
+        o->write32(o->ctx, soc->off_writes[k].offset, soc->off_writes[k].value);
 }
 
 /* ------------------------------------------------------------- ASC ----- */
@@ -92,21 +70,21 @@ void aisp_power_off(const struct aisp_ops *o)
  * two busy registers, then for the ASC to sit in WFI (up to 1 s). */
 static int asc_reset(const struct aisp_ops *o)
 {
-    o->write32(o->ctx, AISP_REG_ASC_EDPRCR, 0x2);
-    o->write32(o->ctx, AISP_REG_PMGR_0, 0xff00ff);
-    o->write32(o->ctx, AISP_REG_PMGR_1, 0xff00ff);
-    o->write32(o->ctx, AISP_REG_PMGR_2, 0xff00ff);
-    o->write32(o->ctx, AISP_REG_PMGR_3, 0xff00ff);
+    o->write32(o->ctx, o->soc->reg.edprcr, 0x2);
+    o->write32(o->ctx, o->soc->reg.fabric[0], 0xff00ff);
+    o->write32(o->ctx, o->soc->reg.fabric[1], 0xff00ff);
+    o->write32(o->ctx, o->soc->reg.fabric[2], 0xff00ff);
+    o->write32(o->ctx, o->soc->reg.fabric[3], 0xff00ff);
     for (uint32_t i = 0; i < 6; i++)
-        o->write32(o->ctx, AISP_REG_ASC_POWER_CYCLE(i), 0xffffffffu);
+        o->write32(o->ctx, o->soc->reg.irq_mask0 + 4u * i, 0xffffffffu);
     for (uint32_t i = 0; i < AISP_RESET_BUSY_POLLS; i++)
-        if (o->read32(o->ctx, AISP_REG_COPROC_818) == 0)
+        if (o->read32(o->ctx, o->soc->reg.busy[0]) == 0)
             break;
     for (uint32_t i = 0; i < AISP_RESET_BUSY_POLLS; i++)
-        if (o->read32(o->ctx, AISP_REG_COPROC_81C) == 0)
+        if (o->read32(o->ctx, o->soc->reg.busy[1]) == 0)
             break;
     for (uint32_t i = 0; i < AISP_POLL_STEPS; i++) {
-        if (o->read32(o->ctx, AISP_REG_ASC_STATUS) & AISP_ASC_STATUS_WFI_MASK)
+        if (o->read32(o->ctx, o->soc->reg.status) & AISP_ASC_STATUS_WFI_MASK)
             return AISP_OK;
         o->stall_us(o->ctx, AISP_POLL_STEP_US);
     }
@@ -125,8 +103,8 @@ static int poll_eq(const struct aisp_ops *o, uint32_t off, uint32_t want)
 
 static int fail(const struct aisp_ops *o, struct aisp_boot *st, int err)
 {
-    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0);
-    o->write32(o->ctx, AISP_REG_ASC_CONTROL, 0);
+    o->write32(o->ctx, o->soc->reg.mbox_irq_enable, 0);
+    o->write32(o->ctx, o->soc->reg.control, 0);
     st->phase = AISP_PHASE_FAILED;
     st->error = err;
     return err;
@@ -135,13 +113,13 @@ static int fail(const struct aisp_ops *o, struct aisp_boot *st, int err)
 int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2],
                        uint64_t heap_top, uint32_t platform_id, struct aisp_boot *st)
 {
-    if (!o || !seg || !st)
+    if (!o || !o->soc || !seg || !st)
         return AISP_E_ARG;
     memset(st, 0, sizeof(*st));
     st->phase = AISP_PHASE_POWERED;
 
-    st->revision = o->read32(o->ctx, AISP_REG_REVISION);
-    if (st->revision != AISP_REVISION_T8103)
+    st->revision = o->read32(o->ctx, o->soc->reg.revision);
+    if (st->revision != o->soc->revision)
         return fail(o, st, AISP_E_REVISION);
     int rc = aisp_plan_static(seg, heap_top, &st->plan);
     if (rc)
@@ -153,27 +131,27 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
         return fail(o, st, AISP_E_NOMEM);
 
     /* Stage 1 (ASAHI-DRV isp_firmware_boot_stage1). */
-    o->write32(o->ctx, AISP_REG_SENSOR_CLOCK_EN(0), 0x1);
+    o->write32(o->ctx, o->soc->reg.sensor_clock_en, 0x1);
     rc = asc_reset(o);
     if (rc)
         return fail(o, st, rc);
     st->phase = AISP_PHASE_ASC_READY;
     for (uint32_t i = 0; i < 8; i++)
-        o->write32(o->ctx, AISP_REG_GPIO(i), 0);
-    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0x0);
-    o->write32(o->ctx, AISP_REG_ASC_CONTROL, 0x0);
-    o->write32(o->ctx, AISP_REG_ASC_CONTROL, AISP_ASC_CONTROL_RUN);
+        o->write32(o->ctx, aisp_reg_gpio(o->soc, i), 0);
+    o->write32(o->ctx, o->soc->reg.mbox_irq_enable, 0x0);
+    o->write32(o->ctx, o->soc->reg.control, 0x0);
+    o->write32(o->ctx, o->soc->reg.control, AISP_ASC_CONTROL_RUN);
     st->phase = AISP_PHASE_STAGE1;
     /* GPIO7 was cleared before the run; writing it again here (as the m1n1
      * experiment does) could erase an early answer. */
-    if (poll_eq(o, AISP_REG_GPIO(7), AISP_FW_ACK_MAGIC))
+    if (poll_eq(o, aisp_reg_gpio(o->soc, 7), AISP_FW_ACK_MAGIC))
         return fail(o, st, AISP_E_TIMEOUT);
-    st->stage1.chan_count = o->read32(o->ctx, AISP_REG_GPIO(0));
-    st->stage1.args_offset = o->read32(o->ctx, AISP_REG_GPIO(1));
-    st->stage1.unk_2 = o->read32(o->ctx, AISP_REG_GPIO(2));
-    st->stage1.extra_size = o->read32(o->ctx, AISP_REG_GPIO(3));
-    st->stage1.unk_4 = o->read32(o->ctx, AISP_REG_GPIO(4));
-    rc = aisp_plan_after_stage1(&st->stage1, &st->plan);
+    st->stage1.chan_count = o->read32(o->ctx, aisp_reg_gpio(o->soc, 0));
+    st->stage1.args_offset = o->read32(o->ctx, aisp_reg_gpio(o->soc, 1));
+    st->stage1.unk_2 = o->read32(o->ctx, aisp_reg_gpio(o->soc, 2));
+    st->stage1.extra_size = o->read32(o->ctx, aisp_reg_gpio(o->soc, 3));
+    st->stage1.unk_4 = o->read32(o->ctx, aisp_reg_gpio(o->soc, 4));
+    rc = aisp_plan_after_stage1(&st->stage1, o->soc->dart_vm_size, &st->plan);
     if (rc)
         return fail(o, st, rc);
 
@@ -187,17 +165,17 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
     if (o->iowrite(o->ctx, st->plan.bootargs_iova, raw, sizeof(raw)))
         return fail(o, st, AISP_E_NOMEM);
     st->phase = AISP_PHASE_STAGE2;
-    o->write32(o->ctx, AISP_REG_GPIO(0), (uint32_t)st->plan.bootargs_iova);
-    o->write32(o->ctx, AISP_REG_GPIO(1), (uint32_t)(st->plan.bootargs_iova >> 32));
+    o->write32(o->ctx, aisp_reg_gpio(o->soc, 0), (uint32_t)st->plan.bootargs_iova);
+    o->write32(o->ctx, aisp_reg_gpio(o->soc, 1), (uint32_t)(st->plan.bootargs_iova >> 32));
     o->barrier(o->ctx);
-    o->write32(o->ctx, AISP_REG_GPIO(7), AISP_STAGE2_KICK);
-    if (poll_eq(o, AISP_REG_GPIO(7), AISP_FW_ACK_MAGIC))
+    o->write32(o->ctx, aisp_reg_gpio(o->soc, 7), AISP_STAGE2_KICK);
+    if (poll_eq(o, aisp_reg_gpio(o->soc, 7), AISP_FW_ACK_MAGIC))
         return fail(o, st, AISP_E_TIMEOUT);
 
     /* Stage 3: channel table, prime COMMAND rings, final handshake. */
     st->phase = AISP_PHASE_STAGE3;
-    st->table_iova = (uint64_t)o->read32(o->ctx, AISP_REG_GPIO(0)) |
-                     ((uint64_t)o->read32(o->ctx, AISP_REG_GPIO(1)) << 32);
+    st->table_iova = (uint64_t)o->read32(o->ctx, aisp_reg_gpio(o->soc, 0)) |
+                     ((uint64_t)o->read32(o->ctx, aisp_reg_gpio(o->soc, 1)) << 32);
     if (st->table_iova < st->plan.ipc_iova ||
         st->table_iova + (uint64_t)AISP_IPC_CHANNEL_COUNT * AISP_CHAN_DESC_SIZE >
             st->plan.ipc_iova + st->plan.ipc_size)
@@ -223,54 +201,72 @@ int aisp_boot_firmware(const struct aisp_ops *o, const struct aisp_segment seg[2
                 return fail(o, st, AISP_E_NOMEM);
     }
     o->barrier(o->ctx);
-    o->write32(o->ctx, AISP_REG_GPIO(3), AISP_FW_ACK_MAGIC);
-    if (poll_eq(o, AISP_REG_GPIO(3), 0x0))
+    o->write32(o->ctx, aisp_reg_gpio(o->soc, 3), AISP_FW_ACK_MAGIC);
+    if (poll_eq(o, aisp_reg_gpio(o->soc, 3), 0x0))
         return fail(o, st, AISP_E_TIMEOUT);
 
-    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, AISP_IRQ_ENABLE_ALL);
+    o->write32(o->ctx, o->soc->reg.mbox_irq_enable, AISP_IRQ_ENABLE_ALL);
     st->phase = AISP_PHASE_READY;
     return AISP_OK;
 }
 
 int aisp_wait_suspended(const struct aisp_ops *o)
 {
-    return poll_eq(o, AISP_REG_GPIO(0), AISP_FW_ACK_MAGIC);
+    return poll_eq(o, aisp_reg_gpio(o->soc, 0), AISP_FW_ACK_MAGIC);
 }
 
 void aisp_shutdown(const struct aisp_ops *o, struct aisp_boot *st)
 {
     /* ASAHI-DRV isp_firmware_shutdown after the suspend handshake:
      * IRQs off + GPIO1 mark, ASC halt, domains off. */
-    o->write32(o->ctx, AISP_REG_IRQ_ENABLE, 0x0);
-    o->write32(o->ctx, AISP_REG_GPIO(1), AISP_IRQ_OFF_MARK);
-    o->write32(o->ctx, AISP_REG_ASC_CONTROL, 0x0);
+    o->write32(o->ctx, o->soc->reg.mbox_irq_enable, 0x0);
+    o->write32(o->ctx, aisp_reg_gpio(o->soc, 1), AISP_IRQ_OFF_MARK);
+    o->write32(o->ctx, o->soc->reg.control, 0x0);
     aisp_power_off(o);
     if (st)
         st->phase = AISP_PHASE_OFF;
 }
 
-/* --------------------------------------------------------- DART t8020 -- */
-uint64_t aisp_dart_l1_entry(uint64_t l2_table_pa)
+/* ------------------------------------------------------------ DART ----- */
+uint64_t aisp_dart_l1_entry(const struct aisp_dart_format *f, uint64_t l2_table_pa)
 {
-    return (l2_table_pa & AISP_DART_PTE_OFFSET_MASK) | AISP_DART_PTE_VALID;
+    return (((l2_table_pa >> 14) << f->offset_lsb) & f->offset_mask) | AISP_DART_PTE_VALID;
 }
 
-uint64_t aisp_dart_pte(uint64_t page_pa)
+uint64_t aisp_dart_pte(const struct aisp_dart_format *f, uint64_t page_pa)
 {
-    return (page_pa & AISP_DART_PTE_OFFSET_MASK) | AISP_DART_PTE_SP_END_ALL |
-           AISP_DART_PTE_DISABLE_SP | AISP_DART_PTE_VALID;
+    return (((page_pa >> 14) << f->offset_lsb) & f->offset_mask) | f->pte_flags;
 }
 
-uint32_t aisp_dart_ttbr(uint64_t l1_table_pa)
+uint32_t aisp_dart_ttbr(const struct aisp_dart_format *f, uint64_t l1_table_pa)
 {
-    return AISP_DART_TTBR_VALID | (uint32_t)((l1_table_pa >> 12) & 0x7fffffffu);
+    return f->ttbr_valid | (uint32_t)(((l1_table_pa >> f->ttbr_shift) << f->ttbr_addr_lsb) & f->ttbr_addr_mask);
+}
+
+uint32_t aisp_dart_tcr_reg(const struct aisp_dart_format *f, uint32_t sid) { return f->tcr_off + 4u * sid; }
+
+uint32_t aisp_dart_ttbr_reg(const struct aisp_dart_format *f, uint32_t sid, uint32_t idx)
+{
+    return f->ttbr_off + 4u * f->ttbr_count * sid + 4u * idx;
+}
+
+void aisp_dart_inval(const struct aisp_dart_format *f, uint32_t sid, uint32_t *select_value,
+                     uint32_t *cmd_value)
+{
+    if (f->gen == AISP_DART_GEN2) {
+        *select_value = 0;
+        *cmd_value = f->inval_cmd | (sid & 0xff);
+    } else {
+        *select_value = 1u << (sid & 0x1f);
+        *cmd_value = f->inval_cmd;
+    }
 }
 
 uint32_t aisp_dart_l1_index(uint64_t iova) { return (uint32_t)((iova >> 25) & 0x7ff); }
 uint32_t aisp_dart_l2_index(uint64_t iova) { return (uint32_t)((iova >> 14) & 0x7ff); }
 
-bool aisp_dart_iova_ok(uint64_t iova, uint64_t size)
+bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size)
 {
     return size != 0 && (iova & (AISP_PAGE - 1)) == 0 && (size & (AISP_PAGE - 1)) == 0 &&
-           iova + size >= iova && iova + size <= AISP_DART_VM_SIZE;
+           iova + size >= iova && iova + size <= vm_size;
 }

@@ -1,4 +1,4 @@
-# AppleIsp — J313 built-in camera (offline)
+# AppleIsp — Apple ISP built-in camera (offline; first machine J313)
 
 Design: `docs/drivers/webcam/DESIGN.md`. Experiments: `docs/drivers/webcam/EXPERIMENTS_BEFORE.md`.
 **Nothing here has been built with the WDK or run on hardware.**
@@ -6,13 +6,13 @@ Design: `docs/drivers/webcam/DESIGN.md`. Experiments: `docs/drivers/webcam/EXPER
 | Path | Status |
 | --- | --- |
 | `protocol/` | portable C11, host-tested (`tests/test_apple_isp_protocol.py`) |
-| `acpi/J313AppleIsp.asl.inc` | generated, iasl-clean, not included by Mu yet |
+| `acpi/<MACHINE>AppleIsp.asl.inc` | generated per machine, iasl-clean, not included by Mu yet |
 | `windows/` | AVStream skeleton, never compiled |
 
-Regenerate the contract after editing `config/j313-isp.json`:
+Regenerate the ACPI devices after editing any `config/<machine>-isp.json`:
 
 ```bash
-python3 tools/generate_j313_isp_contract.py
+python3 tools/generate_isp_contract.py
 ```
 
 ```bash
@@ -60,7 +60,7 @@ pnputil /delete-driver oem<N>.inf /uninstall /force
 2. Boot patch before installing the DSDT: read `/arm-io/isp`
    `segment-ranges` (two entries: phys, iova, remap, size) and the system
    firmware version with `AppleDTLib`; replace each `IPAT` sentinel QWord
-   exactly once (`patch_aml` in `tools/generate_j313_isp_contract.py` is the
+   exactly once inside the `ICFG` buffer (`patch_aml` in `tools/generate_isp_contract.py` is the
    reference algorithm and its test); if the ISP node is absent, leave the
    sentinels — the driver then fails closed.
 3. The binary DSDT gate should assert one `APPL0004` and zero surviving
