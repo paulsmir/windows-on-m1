@@ -648,8 +648,11 @@ Made by the architect session ("Архитектор"), not by the user, except 
   LICENCE_NOTE_atcphy.md proposes; GPL-only files (`tipd`, `dwc3-apple`)
   stay facts-only. The same approval covers the USB session's use of that
   PHY code.
-  **Done 2026-11-13:** m1n1 branch `tbx/atcphy-import` (base
-  `usb/typec-dma-policy` 6fe5340e, commit 1a501976): `src/atcphy.c`
+  **Done 2026-11-13:** m1n1 branch `tbx/atcphy-import` (first 1a501976
+  on `usb/typec-dma-policy`; now 6aa51371 + c3636260 on the bench line
+  `usb/u1-observe-bench` 2a5f4e88, with the USB entry points named after the
+  Linux callbacks; the USB session's development line `usb/port-dev` builds
+  on it, so later atcphy changes branch from there): `src/atcphy.c`
   (BSD-2-Clause, original copyright and header kept, provenance with
   atc.c sha256), `src/atcphy_compat.h`, `src/atcphy_api.inc`,
   `src/atcphy.h` (m1n1 API), `src/atcphy_adt.c` (ADT regions per ATC
