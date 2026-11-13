@@ -549,6 +549,22 @@ compile (only cargo/librust missing here).  Not part of U1 (the bench-line U1
 branch does not contain it).  Open on the TBX side: order of common tunables and eFuse
 trims (their U13).
 
+## 9b. Runtime-path rule and EXP2396 (2026-11-13)
+
+EXP2396 (U1 run A) confirmed the observation (both controllers, 0 errors; guest port 1
+with the dock: STATUS 0x108282ff = plug present, flipped, source, DFP, VCONN;
+DATA_STATUS 0x00008573 = USB2+USB3 Gen2, **DP bit 8, pin bits 11:10 = 01, HPD bit 15**;
+POWER_STATUS 0x000d = PD contract as source) and was REJECTED as a bench image: the
+blocking poll held `hv_tick` 2.7 ms per second (CS −3.43 %, display deadline misses).
+
+Standing rule for everything this design puts into the hypervisor runtime path (tick,
+exception and trap handlers): no blocking for more than a few tens of microseconds;
+every BEFORE states the worst-case time per invocation and every run measures it.
+Consequences: port-controller access goes through `hv_i2c_async` (one bus action per
+call); the executor's hardware steps (P3+) are split the same way — anything that waits
+(PHY power-up polls, DWC3 soft reset, the xHCI halt) becomes a state that is re-entered
+on the next tick, never a `udelay` loop inside the tick.
+
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
 Rule applied to everything new and to existing code when touched: no machine or SoC

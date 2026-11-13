@@ -55,6 +55,50 @@ WHY THIS HYPOTHESIS:
   the hub (contract wrong).
 - Evidence: `full.log` lines `usb-observe:`, guest `Get-PnpDevice -Class USB`.
 
+## USB-U1b — CD3217 observation without blocking (repeat of U1 after EXP2396)
+
+WHY THIS HYPOTHESIS:
+1. EXP2396 (U1 run A): the observation itself worked (both controllers, 0 errors,
+   shadow plan as designed), but the blocking poll held `hv_tick` for 2.63–2.83 ms once
+   per second; the CS gate missed by −3.43 % and the display missed-deadline counter
+   rose by about one per poll (+53 in ~75 s, 0 in the control boots).
+2. The cost was the blocking `i2c_smbus_read()` busy wait (≈0.6 ms per register,
+   4 registers × 2 ports).  The Apple/PASemi controller can run a transfer without the
+   CPU: commands queue in the TX FIFO and the whole reply waits in the RX FIFO (Linux
+   `i2c-pasemi-core.c` reads it only after transfer-ended; m1n1 `i2c.c` uses the same
+   FIFO protocol).
+3. EXP2400 read `SYSTEM_POWER_STATE` = 0x07 on both controllers at the proxy, where
+   port 1 attached no partner; its guest-time value is unknown and decides how a
+   proxy-only DP step must bring the port up.
+
+- Hypothesis: with one bus action per `hv_tick` call (start a read, or poll the one in
+  flight) the same observation costs at most a few tens of µs per call and leaves the
+  CS gate and the display deadline counter at the control values.
+- Single variable vs the current bench m1n1 (RQ-2 line `gpu/rq2-latch-deadline`
+  `4215928f`, 772d2ee7): m1n1 branch `usb/u1b-observe-bench` @ `5974c399` =
+  `4215928f` + six USB commits (state machine/DMA policy, guest policy, AP GPIO filter
+  (not linked), observer, portability, non-blocking observer) + the 0x20 read; no
+  atcphy import, no tps6598x fix.  Built with the bench flags plus
+  `USB_TYPEC_OBSERVE=1`.  Shared files: `Makefile` (flag + 4 objects), `src/hv.c`
+  (include; `hv_usb_observe_prepare()` in `hv_init()` after `usb_hpm_restore_irqs(0)`;
+  `hv_usb_observe_tick()` in `hv_tick()` after `hv_ans_tick()`, both under `#ifdef`),
+  `tests/run_host_tests.sh`.  `tps6598x.c` is untouched.
+- Worst case per `hv_tick` call (stated before the run): a start = 7 register accesses
+  on the I2C block; a poll while busy = 1; the completing poll = 1 + 1 + len (≤ 11, for
+  INT_EVENT1); plus the pure-CPU shadow policy on a port's last register.  Expected
+  `call_us max` ≤ 50 µs (register access latency at EL2 not yet measured; ~1 µs each
+  assumed).  Port discovery (ADT walk, bus power) now runs once in `hv_init()` before
+  the guest.  Console lines are printed only on a change and once per 60 s heartbeat
+  (outside the measured step, in the same tick).
+- Expected checkpoint: boot, input, network, SSH as the control; `usb-observe:` lines as
+  in EXP2396 plus `sps=` per port; heartbeat `call_us last/max`, `calls`,
+  `xfer_errors=0`; CS gate and GM within −2 % of the baselines; display missed-deadline
+  counter equal to the control boots (0).
+- Failure: `call_us max` > 100 µs; any transfer error; any gate miss; a rise of the
+  missed-deadline counter; loss of input or network.
+- Recovery: the bench known-good m1n1 + FD (BENCH-M1N1.json `772d2ee7`), nothing else
+  changed.
+
 ## USB-U2 — strict DART window, pointer validation in log mode
 
 WHY THIS HYPOTHESIS:
