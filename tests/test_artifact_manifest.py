@@ -67,6 +67,39 @@ class ArtifactManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ManifestError, "debug mode mismatch"):
                 verify_manifest(path, expected_debug="monitor")
 
+    def test_m1n1_source_build_identity_and_prebuilt_firmware(self):
+        # build-standalone.sh --m1n1-source: the Mach-O tag is checked against the
+        # exported commit, and a pinned prebuilt FD replaces the mu revision.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "-C", root, "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", root, "config", "user.name", "Test"], check=True)
+            self.write_layout(root)
+            subprocess.run(["git", "-C", root, "add", "config"], check=True)
+            subprocess.run(["git", "-C", root, "commit", "-qm", "source"], check=True)
+            artifacts = root / "dist"
+            artifacts.mkdir()
+            (artifacts / "m1n1.macho").write_bytes(b"x##m1n1_ver##9825fbd17d8d\0y")
+            (artifacts / "boot-safe.bin").write_bytes(b"safe")
+            commit = "9825fbd17d8db5b06d7718f71993d4fb39968bf2"
+            path = create_manifest(
+                root, artifacts, "release", "physical", "off",
+                ["m1n1.macho", "boot-safe.bin"], compiler="Homebrew clang version 22.1.8",
+                m1n1_source=(commit, "9825fbd17d8d"), prebuilt_firmware_sha256="a" * 64)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["m1n1_source_commit"], commit)
+            self.assertEqual(data["prebuilt_firmware_sha256"], "a" * 64)
+            self.assertNotIn("mu_commit", data)
+            self.assertEqual(data["artifacts"]["m1n1.macho"]["build_tag"], "9825fbd17d8d")
+            self.assertEqual(data["artifacts"]["boot-safe.bin"]["role"],
+                             "standalone-bootstrap-agx-off")
+            verify_manifest(path, expected_profile="release")
+            with self.assertRaisesRegex(ManifestError, "identity mismatch"):
+                create_manifest(
+                    root, artifacts, "release", "physical", "off", ["m1n1.macho"],
+                    compiler="Homebrew clang version 22.1.8", m1n1_source=(commit, "63c13618"))
+
     def test_manifest_records_and_verifies_artifact_roles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

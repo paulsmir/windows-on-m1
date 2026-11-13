@@ -132,6 +132,7 @@ def create_manifest(
     artifact_roles: dict[str, str] | None = None,
     capabilities: tuple[str, ...] = (),
     m1n1_source: tuple[str, str] | None = None,
+    prebuilt_firmware_sha256: str | None = None,
 ) -> Path:
     """m1n1_source=(commit, build tag): the m1n1 binaries were built from an
     exported source commit (build-standalone.sh --m1n1-source) instead of the
@@ -167,8 +168,16 @@ def create_manifest(
         if not re.fullmatch(r"[0-9a-f]{40}", m1n1_source[0]) or not m1n1_source[1]:
             raise ManifestError("m1n1 source needs a 40-hex commit and a build tag")
         revisions["m1n1_source_commit"] = m1n1_source[0]
+    if prebuilt_firmware_sha256 is not None:
+        # J313_EFI.fd was not built from the mu checkout: its revision would
+        # be misleading, so only the pinned hash is recorded.
+        if not re.fullmatch(r"[0-9a-f]{64}", prebuilt_firmware_sha256):
+            raise ManifestError("prebuilt firmware needs a SHA-256")
+        revisions["prebuilt_firmware_sha256"] = prebuilt_firmware_sha256
     for name in ("m1n1_windows", "mu"):
         if name == "m1n1_windows" and m1n1_source is not None:
+            continue
+        if name == "mu" and prebuilt_firmware_sha256 is not None:
             continue
         path = root / name
         if (path / ".git").exists() or (path / ".git").is_file():
@@ -296,6 +305,7 @@ def main() -> int:
     create.add_argument("--capability", action="append", default=[])
     create.add_argument("--m1n1-source-commit")
     create.add_argument("--m1n1-build-tag")
+    create.add_argument("--prebuilt-firmware-sha256")
     create.add_argument("artifacts", nargs="+")
     verify = subparsers.add_parser("verify")
     verify.add_argument("manifest", type=Path)
@@ -320,6 +330,7 @@ def main() -> int:
                     capabilities=tuple(args.capability),
                     m1n1_source=((args.m1n1_source_commit, args.m1n1_build_tag)
                                  if args.m1n1_source_commit else None),
+                    prebuilt_firmware_sha256=args.prebuilt_firmware_sha256,
                 )
             )
         else:

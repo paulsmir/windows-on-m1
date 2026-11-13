@@ -599,6 +599,7 @@ if [ -n "$M1N1_SOURCE" ]; then
         "$@"
     EXTRA_ARTIFACTS="$EXTRA_ARTIFACTS m1n1-build-info.json"
     MANIFEST_M1N1_ARGS="--m1n1-source-commit $M1N1_SOURCE_COMMIT --m1n1-build-tag $M1N1_BUILD_TAG"
+    [ -z "$FIRMWARE" ] || MANIFEST_M1N1_ARGS="$MANIFEST_M1N1_ARGS --prebuilt-firmware-sha256 $FIRMWARE_SHA256"
 fi
 
 if [ "$PROFILE" = release ]; then
