@@ -36,6 +36,12 @@ typedef struct { WORD UsageHints, Capabilities, DitheringSupport; } LINK;
 typedef struct { uint32_t VideoPresentTargetId; LINK MonitorLinkInfo; }
     DXGKARG_UPDATEMONITORLINKINFO;
 _Static_assert(sizeof(DXGKARG_UPDATEMONITORLINKINFO) == 16, "WDK ABI size");
+/* C6 (display.c): the adapter's one display is target 0. */
+typedef struct { int unused; } ADMISSION_DISPLAY;
+static ADMISSION_DISPLAY display0;
+static ADMISSION_DISPLAY *AdmissionDisplayAt(ADMISSION_CONTEXT *c, uint32_t t) {
+  return c != 0 && t == 0u ? &display0 : 0;
+}
 '''
         cases = r'''
 int main(void) {

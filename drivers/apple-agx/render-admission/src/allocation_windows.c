@@ -285,7 +285,9 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
        local-segment allocation, not a new resource or platform owner. */
     /* rc106: any offered source mode (2560x1600 alone unless the broker
      * scales); its linear pitch is the mode stride. */
-    if (primary == NULL || primary->VidPnSourceId != 0u ||
+    if (primary == NULL ||
+        AdmissionDisplayForSource((ADMISSION_CONTEXT *)Adapter,
+                                  primary->VidPnSourceId) == NULL ||
         !AdmissionScanoutFormatSupported((ADMISSION_CONTEXT *)Adapter,
                                          primary->Format) ||
         !AdmissionAllocationDescribe(

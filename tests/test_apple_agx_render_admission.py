@@ -284,12 +284,17 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
             self.assertIn(callback, display)
 
         self.assertNotIn("AdmissionDdiQueryChildRelations", lifecycle)
-        self.assertIn("ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR)", display)
+        # C6: one child per display; dxgkrnl passes NumberOfChildren + 1.
+        self.assertIn("((SIZE_T)AdmissionDisplayCount(context) + 1u) *\n"
+                      "               sizeof(DXGK_CHILD_DESCRIPTOR)", display)
+        self.assertIn("ChildRelations[index].ChildUid = index;", display)
         self.assertIn("ChildDeviceType = TypeVideoOutput", display)
         self.assertIn("HpdAwarenessInterruptible", display)
         self.assertIn("D3DKMDT_VOT_INTERNAL", display)
         self.assertIn("StatusConnection", display)
-        self.assertIn("HotPlug.Connected = TRUE", display)
+        self.assertIn("ChildStatus->HotPlug.Connected =", display)
+        panel = self.read("src/display_fixed_panel.c")
+        self.assertIn("D3DKMDT_VOT_INTERNAL,\n    HpdAwarenessInterruptible,", panel)
         self.assertIn("STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED", display)
         # Native signal geometry/frequencies are exercised by the production
         # helper test in test_apple_agx_render_timing.py.
@@ -333,8 +338,8 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
             self.assertIn(operation, display)
 
         self.assertIn("hDesiredVidPn == 0", display)
-        self.assertIn("VidPnSourceId != 0", display)
-        self.assertIn("VidPnTargetId != 0", display)
+        # C6: path ids are checked through the display topology, not with 0.
+        self.assertEqual(display.count("AdmissionDisplayTopologyAdd(&candidate, path->VidPnSourceId,"), 3)
         self.assertIn("D3DKMDT_RMT_GRAPHICS", display)
         self.assertIn("D3DDDIFMT_A8R8G8B8", display)
         # D3D-FS1: the A8B8G8R8 source mode exists only behind the RGBA scanout capability

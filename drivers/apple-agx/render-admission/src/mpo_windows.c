@@ -604,9 +604,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCheckMultiPlaneOverlaySupport3(
   }
   for (index = 0u; index < Args->PlaneCount; ++index) {
     plane = Args->ppPlanes[index];
-    /* One source (VidPnSourceId 0); dxgkrnl merges every source's planes
-     * into one call (R22 Q3), so another source is a failing plane. */
-    if (plane == NULL || plane->VidPnSourceId != 0u) {
+    /* Planes only on the display the broker page drives; dxgkrnl merges
+     * every source's planes into one call (R22 Q3), so a plane of another
+     * source (C6: through the source-to-target binding) is a failing plane. */
+    if (plane == NULL ||
+        AdmissionDisplayForSource(context, plane->VidPnSourceId) == NULL ||
+        AdmissionDisplayForSource(context, plane->VidPnSourceId) !=
+            AdmissionDisplayScanoutOwner(context)) {
       AdmissionMpoCheckAnswer(context, effective, Args,
                               AdmissionMpoReasonArgument, index);
       return STATUS_SUCCESS;

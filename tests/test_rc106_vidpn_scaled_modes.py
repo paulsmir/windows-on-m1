@@ -51,7 +51,10 @@ DISPLAY_FUNCTIONS = (
     "AdmissionDisplayScalingSupport",
     "AdmissionDisplayFillScalingSupport",
     "AdmissionDisplayAddSourceMode",
+    "AdmissionDisplayTopologyStart",
+    "AdmissionIsSupportedPath",
     "AdmissionIsSupportedVidPnImpl",
+    "AdmissionEnumCofuncPath",
     "AdmissionDdiEnumVidPnCofuncModality",
     "AdmissionDdiCommitVidPn",
     "AdmissionDdiUpdateActiveVidPnPresentPath",
@@ -1093,6 +1096,9 @@ class VidPnScaledModeTests(unittest.TestCase):
             extract(panel, name) for name in PROVIDER_FUNCTIONS)
         body += "\n" + panel[panel.index(
             "const ADMISSION_DISPLAY_MODE_PROVIDER AdmissionFixedPanelModeProvider"):]
+        body += "\n" + re.search(
+            r"typedef struct _ADMISSION_ENUM_PATH_RECEIPT \{.*?\} "
+            r"ADMISSION_ENUM_PATH_RECEIPT;", display, re.S).group(0)
         body += "\n" + "\n".join(
             extract(display, name) for name in DISPLAY_FUNCTIONS)
         with tempfile.TemporaryDirectory() as tmp:

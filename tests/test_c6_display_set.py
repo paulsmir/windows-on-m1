@@ -67,6 +67,13 @@ class C6DisplaySet(unittest.TestCase):
         mpo = (DRIVER / "src/mpo_windows.c").read_text()
         self.assertNotIn("APPLE_AGX_VSYNC_RATE_NUMERATOR", mpo)
 
+    def test_ids_are_resolved_through_the_binding(self):
+        """Step 3: no display DDI compares a source, target or child id with 0."""
+        for name in ("display.c", "mpo_windows.c", "allocation_windows.c", "scanout_windows.c"):
+            text = (DRIVER / "src" / name).read_text()
+            self.assertIsNone(re.search(r"(VidPnSourceId|VidPnTargetId|VideoPresentTargetId|ChildUid|TargetId)"
+                                        r"\s*[!=]=\s*0u?\b", text), name)
+
     def test_display_state_lives_only_in_the_display(self):
         header = (DRIVER / "include/render_admission.h").read_text()
         display = struct_body(header, "ADMISSION_DISPLAY")

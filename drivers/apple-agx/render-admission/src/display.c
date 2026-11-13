@@ -167,7 +167,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateMonitorLinkInfo(
     CONST HANDLE Adapter, DXGKARG_UPDATEMONITORLINKINFO *Args) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
   if (context == NULL || !context->Started || Args == NULL ||
-      Args->VideoPresentTargetId != 0u)
+      AdmissionDisplayAt(context, Args->VideoPresentTargetId) == NULL)
     return STATUS_INVALID_PARAMETER;
   /* Answer the connection-lifetime query without advertising optional link
    * features. UsageHints are OS input, not capability bits to echo back. */
@@ -182,7 +182,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPalette(
   NTSTATUS status = STATUS_NOT_SUPPORTED;
 
   if (context == NULL || SetPalette == NULL ||
-      SetPalette->VidPnSourceId != 0 || SetPalette->NumEntries == 0 ||
+      AdmissionDisplayForSource(context, SetPalette->VidPnSourceId) == NULL ||
+      SetPalette->NumEntries == 0 ||
       SetPalette->FirstEntry >= 256 ||
       SetPalette->NumEntries > 256 - SetPalette->FirstEntry ||
       SetPalette->pLookupTable == NULL)
@@ -196,6 +197,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildRelations(
     ULONG ChildRelationsSize) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
   NTSTATUS status = STATUS_SUCCESS;
+  ULONG index;
 
   if (context == NULL)
     return STATUS_INVALID_PARAMETER;
@@ -204,7 +206,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildRelations(
                             STATUS_PENDING);
   if (!context->Started || ChildRelations == NULL)
     status = STATUS_INVALID_PARAMETER;
-  else if (ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR))
+  /* dxgkrnl passes NumberOfChildren + 1 descriptors. */
+  else if (ChildRelationsSize <
+           ((SIZE_T)AdmissionDisplayCount(context) + 1u) *
+               sizeof(DXGK_CHILD_DESCRIPTOR))
     status = STATUS_BUFFER_TOO_SMALL;
   if (!NT_SUCCESS(status)) {
     AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
@@ -214,21 +219,26 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildRelations(
   }
 
   RtlZeroMemory(ChildRelations, ChildRelationsSize);
-  ChildRelations[0].ChildDeviceType = TypeVideoOutput;
-  ChildRelations[0].ChildCapabilities.HpdAwareness =
-      /* J313 is a portable computer.  The integrated panel follows the
-       * documented portable-laptop contract: dxgkrnl may query connection
-       * status through DxgkDdiQueryChildStatus. */
-      HpdAwarenessInterruptible;
-  ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-      D3DKMDT_VOT_INTERNAL;
-  ChildRelations[0]
-      .ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
-      D3DKMDT_MOA_NONE;
-  ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes =
-      FALSE;
-  ChildRelations[0].AcpiUid = 0;
-  ChildRelations[0].ChildUid = 0;
+  /* C6: one video-output child per display; its ChildUid (and AcpiUid) is
+   * its target id, its kind and hot-plug awareness its mode provider's (the
+   * integrated panel: INTERNAL, interruptible). */
+  for (index = 0u; index < AdmissionDisplayCount(context); ++index) {
+    const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+        context->Display[index].Modes;
+    ChildRelations[index].ChildDeviceType = TypeVideoOutput;
+    ChildRelations[index].ChildCapabilities.HpdAwareness =
+        modes != NULL ? modes->HpdAwareness : HpdAwarenessInterruptible;
+    ChildRelations[index]
+        .ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+        modes != NULL ? modes->OutputTechnology : D3DKMDT_VOT_INTERNAL;
+    ChildRelations[index]
+        .ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
+        D3DKMDT_MOA_NONE;
+    ChildRelations[index].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes =
+        FALSE;
+    ChildRelations[index].AcpiUid = index;
+    ChildRelations[index].ChildUid = index;
+  }
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildRelations, 2u,
                             status);
@@ -247,12 +257,17 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildStatus(
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildStatus, 1u,
                             STATUS_PENDING);
-  if (!context->Started || ChildStatus == NULL || ChildStatus->ChildUid != 0)
+  if (!context->Started || ChildStatus == NULL ||
+      AdmissionDisplayAt(context, ChildStatus->ChildUid) == NULL)
     status = STATUS_INVALID_PARAMETER;
   else if (ChildStatus->Type != StatusConnection)
     status = STATUS_NOT_SUPPORTED;
   else
-    ChildStatus->HotPlug.Connected = TRUE;
+    /* C6: the child's display is connected (every display today). */
+    ChildStatus->HotPlug.Connected =
+        (context->Binding.ConnectedMask & (1u << ChildStatus->ChildUid)) != 0u
+            ? TRUE
+            : FALSE;
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildStatus, 2u, status);
   return status;
@@ -269,7 +284,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryDeviceDescriptor(
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryDeviceDescriptor, 1u,
                             STATUS_PENDING);
-  if (!context->Started || DeviceDescriptor == NULL || ChildUid != 0)
+  if (!context->Started || DeviceDescriptor == NULL ||
+      AdmissionDisplayAt(context, ChildUid) == NULL)
     status = STATUS_INVALID_PARAMETER;
   else
     status = STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
@@ -300,7 +316,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPointerShape(
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
   if (context == NULL || !context->Started || SetPointerShape == NULL ||
-      SetPointerShape->VidPnSourceId != 0)
+      AdmissionDisplayForSource(context, SetPointerShape->VidPnSourceId) ==
+          NULL)
     return STATUS_INVALID_PARAMETER;
   return STATUS_NOT_SUPPORTED;
 }
@@ -544,6 +561,64 @@ static NTSTATUS AdmissionDisplayAddSourceMode(
   return status;
 }
 
+/* C6 step 3: the topology of a VidPN checked against the adapter's
+ * displays (display_topology.h): every path's ids through the binding rules
+ * instead of a comparison with 0.  The candidate starts empty. */
+static VOID AdmissionDisplayTopologyStart(ADMISSION_CONTEXT *Context,
+                                          ADMISSION_DISPLAY_BINDING *Candidate) {
+  AdmissionDisplayTopologyBegin(Candidate, AdmissionDisplayCount(Context),
+                                Context->Binding.ConnectedMask);
+}
+
+/* One path of a desired VidPN: its pinned source mode must be offered by the
+ * path's display and its pinned scaling cofunctional with that mode; a
+ * pinned scaled target restricts the source to its size (rc106, rc110). */
+static NTSTATUS AdmissionIsSupportedPath(
+    ADMISSION_CONTEXT *Context, CONST DXGK_VIDPN_INTERFACE *VidPnInterface,
+    D3DKMDT_HVIDPN VidPn, CONST D3DKMDT_VIDPN_PRESENT_PATH *Path,
+    BOOLEAN *Supported) {
+  CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceSetInterface = NULL;
+  CONST DXGK_VIDPNTARGETMODESET_INTERFACE *targetSetInterface = NULL;
+  CONST D3DKMDT_VIDPN_SOURCE_MODE *pinnedSourceMode = NULL;
+  CONST D3DKMDT_VIDPN_TARGET_MODE *pinnedTargetMode = NULL;
+  D3DKMDT_HVIDPNSOURCEMODESET sourceSet = 0;
+  D3DKMDT_HVIDPNTARGETMODESET targetSet = 0;
+  NTSTATUS status;
+
+  *Supported = FALSE;
+  status = VidPnInterface->pfnAcquireSourceModeSet(
+      VidPn, Path->VidPnSourceId, &sourceSet, &sourceSetInterface);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = sourceSetInterface->pfnAcquirePinnedModeInfo(sourceSet,
+                                                        &pinnedSourceMode);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = VidPnInterface->pfnAcquireTargetModeSet(
+      VidPn, Path->VidPnTargetId, &targetSet, &targetSetInterface);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = targetSetInterface->pfnAcquirePinnedModeInfo(targetSet,
+                                                        &pinnedTargetMode);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = STATUS_SUCCESS;
+  *Supported = AdmissionDisplayPathSupported(
+      Context, Path->VidPnTargetId, pinnedSourceMode, pinnedTargetMode,
+      Path->ContentTransformation.Scaling);
+
+Exit:
+  if (pinnedTargetMode != NULL && targetSetInterface != NULL && targetSet != 0)
+    targetSetInterface->pfnReleaseModeInfo(targetSet, pinnedTargetMode);
+  if (targetSet != 0)
+    VidPnInterface->pfnReleaseTargetModeSet(VidPn, targetSet);
+  if (pinnedSourceMode != NULL && sourceSetInterface != NULL && sourceSet != 0)
+    sourceSetInterface->pfnReleaseModeInfo(sourceSet, pinnedSourceMode);
+  if (sourceSet != 0)
+    VidPnInterface->pfnReleaseSourceModeSet(VidPn, sourceSet);
+  return status;
+}
+
 static NTSTATUS AdmissionIsSupportedVidPnImpl(
     CONST HANDLE MiniportDeviceContext,
     DXGKARG_ISSUPPORTEDVIDPN *IsSupportedVidPn) {
@@ -552,13 +627,11 @@ static NTSTATUS AdmissionIsSupportedVidPnImpl(
   CONST DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
   CONST D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
   CONST D3DKMDT_VIDPN_PRESENT_PATH *nextPath = NULL;
-  CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceSetInterface = NULL;
-  CONST DXGK_VIDPNTARGETMODESET_INTERFACE *targetSetInterface = NULL;
-  CONST D3DKMDT_VIDPN_SOURCE_MODE *pinnedSourceMode = NULL;
-  CONST D3DKMDT_VIDPN_TARGET_MODE *pinnedTargetMode = NULL;
-  D3DKMDT_HVIDPNSOURCEMODESET sourceSet = 0;
-  D3DKMDT_HVIDPNTARGETMODESET targetSet = 0;
   D3DKMDT_HVIDPNTOPOLOGY topology = 0;
+  ADMISSION_DISPLAY_BINDING candidate;
+  D3DKMDT_VIDPN_PRESENT_PATH paths[ADMISSION_MAX_DISPLAYS];
+  ULONG pathCount = 0u, index;
+  BOOLEAN pathSupported = FALSE;
   NTSTATUS status;
 
   if (context == NULL || !context->Started || IsSupportedVidPn == NULL)
@@ -586,53 +659,40 @@ static NTSTATUS AdmissionIsSupportedVidPnImpl(
   }
   if (!NT_SUCCESS(status))
     return status;
-  if (path->VidPnSourceId != 0 || path->VidPnTargetId != 0) {
-    status = STATUS_SUCCESS;
-    goto Exit;
+  /* C6: the topology first (any subset of the displays, no clone, one
+   * source per target); an unsupportable topology is a supported query
+   * with a FALSE verdict. */
+  AdmissionDisplayTopologyStart(context, &candidate);
+  for (;;) {
+    if (AdmissionDisplayTopologyAdd(&candidate, path->VidPnSourceId,
+                                    path->VidPnTargetId) !=
+        ADMISSION_TOPOLOGY_OK) {
+      status = STATUS_SUCCESS;
+      goto Exit;
+    }
+    paths[pathCount++] = *path;
+    status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
+                                                        &nextPath);
+    if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET)
+      break;
+    if (!NT_SUCCESS(status))
+      goto Exit;
+    topologyInterface->pfnReleasePathInfo(topology, path);
+    path = nextPath;
+    nextPath = NULL;
   }
-  status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
-                                                      &nextPath);
-  if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
-    /* rc106: one 0->0 path; its pinned source mode must be offered and its
-     * pinned scaling cofunctional with that mode. */
-    status = vidPnInterface->pfnAcquireSourceModeSet(
-        IsSupportedVidPn->hDesiredVidPn, path->VidPnSourceId, &sourceSet,
-        &sourceSetInterface);
-    if (!NT_SUCCESS(status))
+  /* rc106/rc110 per path, against the path's display. */
+  for (index = 0u; index < pathCount; ++index) {
+    status = AdmissionIsSupportedPath(context, vidPnInterface,
+                                      IsSupportedVidPn->hDesiredVidPn,
+                                      &paths[index], &pathSupported);
+    if (!NT_SUCCESS(status) || !pathSupported)
       goto Exit;
-    status = sourceSetInterface->pfnAcquirePinnedModeInfo(sourceSet,
-                                                          &pinnedSourceMode);
-    if (!NT_SUCCESS(status))
-      goto Exit;
-    /* rc110: a pinned scaled target restricts the source to its size. */
-    status = vidPnInterface->pfnAcquireTargetModeSet(
-        IsSupportedVidPn->hDesiredVidPn, path->VidPnTargetId, &targetSet,
-        &targetSetInterface);
-    if (!NT_SUCCESS(status))
-      goto Exit;
-    status = targetSetInterface->pfnAcquirePinnedModeInfo(targetSet,
-                                                          &pinnedTargetMode);
-    if (!NT_SUCCESS(status))
-      goto Exit;
-    status = STATUS_SUCCESS;
-    IsSupportedVidPn->IsVidPnSupported = AdmissionDisplayPathSupported(
-        context, path->VidPnTargetId, pinnedSourceMode, pinnedTargetMode,
-        path->ContentTransformation.Scaling);
-  } else if (NT_SUCCESS(status)) {
-    status = STATUS_SUCCESS;
   }
+  status = STATUS_SUCCESS;
+  IsSupportedVidPn->IsVidPnSupported = TRUE;
 
 Exit:
-  if (pinnedTargetMode != NULL && targetSetInterface != NULL && targetSet != 0)
-    targetSetInterface->pfnReleaseModeInfo(targetSet, pinnedTargetMode);
-  if (targetSet != 0)
-    vidPnInterface->pfnReleaseTargetModeSet(IsSupportedVidPn->hDesiredVidPn,
-                                            targetSet);
-  if (pinnedSourceMode != NULL && sourceSetInterface != NULL && sourceSet != 0)
-    sourceSetInterface->pfnReleaseModeInfo(sourceSet, pinnedSourceMode);
-  if (sourceSet != 0)
-    vidPnInterface->pfnReleaseSourceModeSet(IsSupportedVidPn->hDesiredVidPn,
-                                            sourceSet);
   if (nextPath != NULL)
     topologyInterface->pfnReleasePathInfo(topology, nextPath);
   if (path != NULL)
@@ -669,16 +729,23 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRecommendFunctionalVidPn(
   return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
 
-_Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
-    CONST HANDLE MiniportDeviceContext,
-    CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumCofuncModality) {
-  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
-  CONST DXGK_VIDPN_INTERFACE *vidPnInterface = NULL;
-  CONST DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
+/* C6 step 3: the cofunctional modes of one path (rc106, rc110), against
+ * the path's display; what the receipt and the ring record of it. */
+typedef struct _ADMISSION_ENUM_PATH_RECEIPT {
+  ULONG OfferedModes, OfferedTargets;
+  BOOLEAN PinnedSource, PinnedTarget;
+  ULONGLONG PinnedSourceFormat;
+} ADMISSION_ENUM_PATH_RECEIPT;
+
+static NTSTATUS AdmissionEnumCofuncPath(
+    ADMISSION_CONTEXT *context,
+    CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumCofuncModality,
+    CONST DXGK_VIDPN_INTERFACE *vidPnInterface,
+    CONST DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface,
+    D3DKMDT_HVIDPNTOPOLOGY topology, CONST D3DKMDT_VIDPN_PRESENT_PATH *path,
+    ADMISSION_ENUM_PATH_RECEIPT *Receipt) {
   CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceSetInterface = NULL;
   CONST DXGK_VIDPNTARGETMODESET_INTERFACE *targetSetInterface = NULL;
-  CONST D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
-  CONST D3DKMDT_VIDPN_PRESENT_PATH *nextPath = NULL;
   CONST D3DKMDT_VIDPN_SOURCE_MODE *pinnedSourceMode = NULL;
   CONST D3DKMDT_VIDPN_TARGET_MODE *pinnedTargetMode = NULL;
   ULONG modeIndex = 0u, modeWidth = 0u, modeHeight = 0u, modeStride = 0u;
@@ -687,35 +754,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
   BOOLEAN targetScaled = FALSE;
   D3DKMDT_VIDPN_PRESENT_PATH_SCALING resolvedScaling =
       D3DKMDT_VPPS_UNINITIALIZED;
-  D3DKMDT_HVIDPNTOPOLOGY topology = 0;
   D3DKMDT_HVIDPNSOURCEMODESET sourceSet = 0;
   D3DKMDT_HVIDPNTARGETMODESET targetSet = 0;
-  NTSTATUS status = STATUS_INVALID_PARAMETER;
-
-  if (context == NULL || !context->Started || EnumCofuncModality == NULL ||
-      EnumCofuncModality->hConstrainingVidPn == 0)
-    goto Exit;
-  status = context->Interface.DxgkCbQueryVidPnInterface(
-      EnumCofuncModality->hConstrainingVidPn,
-      DXGK_VIDPN_INTERFACE_VERSION_V1, &vidPnInterface);
-  if (!NT_SUCCESS(status))
-    goto Exit;
-  status = vidPnInterface->pfnGetTopology(
-      EnumCofuncModality->hConstrainingVidPn, &topology,
-      &topologyInterface);
-  if (!NT_SUCCESS(status))
-    goto Exit;
-  status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
-  if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
-    status = STATUS_SUCCESS;
-    goto Exit;
-  }
-  if (!NT_SUCCESS(status))
-    goto Exit;
-  if (path->VidPnSourceId != 0 || path->VidPnTargetId != 0) {
-    status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
-    goto Exit;
-  }
+  NTSTATUS status;
 
   /* rc110: the pinned target first; a scaled target restricts the sources
    * to its own size with the identity transform. */
@@ -890,12 +931,91 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
     }
   }
 
-  status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
-                                                      &nextPath);
-  if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET)
+  status = STATUS_SUCCESS;
+
+Exit:
+  Receipt->OfferedModes = offeredModes;
+  Receipt->OfferedTargets = offeredTargets;
+  Receipt->PinnedSource = pinnedSourceMode != NULL ? TRUE : FALSE;
+  Receipt->PinnedTarget = pinnedTargetMode != NULL ? TRUE : FALSE;
+  Receipt->PinnedSourceFormat =
+      pinnedSourceMode != NULL
+          ? (ULONGLONG)pinnedSourceMode->Format.Graphics.PixelFormat
+          : 0ULL;
+  if (pinnedSourceMode != NULL && sourceSetInterface != NULL && sourceSet != 0)
+    sourceSetInterface->pfnReleaseModeInfo(sourceSet, pinnedSourceMode);
+  if (pinnedTargetMode != NULL && targetSetInterface != NULL && targetSet != 0)
+    targetSetInterface->pfnReleaseModeInfo(targetSet, pinnedTargetMode);
+  if (sourceSet != 0)
+    vidPnInterface->pfnReleaseSourceModeSet(
+        EnumCofuncModality->hConstrainingVidPn, sourceSet);
+  if (targetSet != 0)
+    vidPnInterface->pfnReleaseTargetModeSet(
+        EnumCofuncModality->hConstrainingVidPn, targetSet);
+  return status;
+}
+
+_Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
+    CONST HANDLE MiniportDeviceContext,
+    CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumCofuncModality) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  CONST DXGK_VIDPN_INTERFACE *vidPnInterface = NULL;
+  CONST DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
+  CONST D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+  CONST D3DKMDT_VIDPN_PRESENT_PATH *nextPath = NULL;
+  D3DKMDT_HVIDPNTOPOLOGY topology = 0;
+  ADMISSION_DISPLAY_BINDING candidate;
+  ADMISSION_ENUM_PATH_RECEIPT pathReceipt;
+  NTSTATUS status = STATUS_INVALID_PARAMETER;
+
+  RtlZeroMemory(&pathReceipt, sizeof(pathReceipt));
+  if (context == NULL || !context->Started || EnumCofuncModality == NULL ||
+      EnumCofuncModality->hConstrainingVidPn == 0)
+    goto Exit;
+  status = context->Interface.DxgkCbQueryVidPnInterface(
+      EnumCofuncModality->hConstrainingVidPn,
+      DXGK_VIDPN_INTERFACE_VERSION_V1, &vidPnInterface);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = vidPnInterface->pfnGetTopology(
+      EnumCofuncModality->hConstrainingVidPn, &topology,
+      &topologyInterface);
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
+  if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
     status = STATUS_SUCCESS;
-  else if (NT_SUCCESS(status))
-    status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+    goto Exit;
+  }
+  if (!NT_SUCCESS(status))
+    goto Exit;
+  /* C6: each path in turn, its ids checked into the candidate topology
+   * (any subset of the displays, no clone, one source per target). */
+  AdmissionDisplayTopologyStart(context, &candidate);
+  for (;;) {
+    if (AdmissionDisplayTopologyAdd(&candidate, path->VidPnSourceId,
+                                    path->VidPnTargetId) !=
+        ADMISSION_TOPOLOGY_OK) {
+      status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+      goto Exit;
+    }
+    status = AdmissionEnumCofuncPath(context, EnumCofuncModality,
+                                     vidPnInterface, topologyInterface,
+                                     topology, path, &pathReceipt);
+    if (!NT_SUCCESS(status))
+      goto Exit;
+    status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
+                                                        &nextPath);
+    if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+      status = STATUS_SUCCESS;
+      break;
+    }
+    if (!NT_SUCCESS(status))
+      goto Exit;
+    topologyInterface->pfnReleasePathInfo(topology, path);
+    path = nextPath;
+    nextPath = NULL;
+  }
 
 Exit:
   if (context != NULL && EnumCofuncModality != NULL) {
@@ -904,30 +1024,17 @@ Exit:
     InterlockedExchange(&context->DisplayModes.LastEnumPivot,
                         (LONG)EnumCofuncModality->EnumPivotType);
     InterlockedExchange(&context->DisplayModes.LastEnumSourceModes,
-                        (LONG)offeredModes);
+                        (LONG)pathReceipt.OfferedModes);
     InterlockedExchange(&context->DisplayModes.LastEnumTargetModes,
-                        (LONG)offeredTargets);
+                        (LONG)pathReceipt.OfferedTargets);
   }
   if (context != NULL && EnumCofuncModality != NULL)
     AdmissionDisplayRingRecord(context, 5u,
         (ULONG)EnumCofuncModality->EnumPivotType |
-            ((pinnedSourceMode != NULL ? 1u : 0u) << 8) |
-            ((pinnedTargetMode != NULL ? 1u : 0u) << 9) |
+            ((pathReceipt.PinnedSource ? 1u : 0u) << 8) |
+            ((pathReceipt.PinnedTarget ? 1u : 0u) << 9) |
             ((path != NULL ? 1u : 0u) << 10),
-        (ULONG)status,
-        pinnedSourceMode != NULL
-            ? (ULONGLONG)pinnedSourceMode->Format.Graphics.PixelFormat : 0ULL,
-        0ULL);
-  if (pinnedSourceMode != NULL && sourceSetInterface != NULL && sourceSet != 0)
-    sourceSetInterface->pfnReleaseModeInfo(sourceSet, pinnedSourceMode);
-  if (pinnedTargetMode != NULL && targetSetInterface != NULL && targetSet != 0)
-    targetSetInterface->pfnReleaseModeInfo(targetSet, pinnedTargetMode);
-  if (sourceSet != 0 && vidPnInterface != NULL)
-    vidPnInterface->pfnReleaseSourceModeSet(
-        EnumCofuncModality->hConstrainingVidPn, sourceSet);
-  if (targetSet != 0 && vidPnInterface != NULL)
-    vidPnInterface->pfnReleaseTargetModeSet(
-        EnumCofuncModality->hConstrainingVidPn, targetSet);
+        (ULONG)status, pathReceipt.PinnedSourceFormat, 0ULL);
   if (nextPath != NULL && topologyInterface != NULL)
     topologyInterface->pfnReleasePathInfo(topology, nextPath);
   if (path != NULL && topologyInterface != NULL)
@@ -1034,6 +1141,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
   D3DKMDT_VIDPN_PRESENT_PATH_SCALING scaling = D3DKMDT_VPPS_UNINITIALIZED;
   SIZE_T numberOfPaths = 0;
   ADMISSION_DISPLAY *display = NULL;
+  ADMISSION_DISPLAY *targetDisplay = NULL;
+  CONST D3DKMDT_VIDPN_PRESENT_PATH *nextPath = NULL;
+  ADMISSION_DISPLAY_BINDING candidate;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
 
   if (context != NULL && CommitVidPn != NULL)
@@ -1118,8 +1228,37 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
   status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
   if (!NT_SUCCESS(status))
     goto Exit;
-  if (path->VidPnSourceId != 0 || path->VidPnTargetId != 0) {
-    status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+  /* C6: the affected source's path; every path met on the way must belong
+   * to a supportable topology (display_topology.h). */
+  AdmissionDisplayTopologyStart(context, &candidate);
+  for (;;) {
+    if (AdmissionDisplayTopologyAdd(&candidate, path->VidPnSourceId,
+                                    path->VidPnTargetId) !=
+        ADMISSION_TOPOLOGY_OK) {
+      status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+      goto Exit;
+    }
+    if (path->VidPnSourceId == CommitVidPn->AffectedVidPnSourceId)
+      break;
+    status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
+                                                        &nextPath);
+    if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+      status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+      goto Exit;
+    }
+    if (!NT_SUCCESS(status))
+      goto Exit;
+    topologyInterface->pfnReleasePathInfo(topology, path);
+    path = nextPath;
+    nextPath = NULL;
+  }
+  /* The source mode was checked against the display the source drove; a
+   * path to another display checks it against that display. */
+  targetDisplay = AdmissionDisplayAt(context, path->VidPnTargetId);
+  if (targetDisplay != display &&
+      !AdmissionDisplaySourceModeOffered(context, path->VidPnTargetId,
+                                         pinnedSourceMode)) {
+    status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     goto Exit;
   }
   /* rc110: a pinned scaled target (a laptop mode Windows chose by its
@@ -1178,6 +1317,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
       pinnedSourceMode->Format.Graphics.PixelFormat, panelScaling);
   if (!NT_SUCCESS(status))
     goto Exit;
+  /* C6: the source now scans out on the path's display. */
+  if (targetDisplay != display)
+    display->DisplayActive = FALSE;
+  (void)AdmissionDisplayBindingSet(&context->Binding,
+                                   CommitVidPn->AffectedVidPnSourceId,
+                                   path->VidPnTargetId);
+  display = targetDisplay;
   display->CommittedWidth =
       (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx;
   display->CommittedHeight =
@@ -1210,6 +1356,8 @@ Exit:
       CommitVidPn->hFunctionalVidPn != 0)
     vidPnInterface->pfnReleaseTargetModeSet(CommitVidPn->hFunctionalVidPn,
                                             targetSet);
+  if (nextPath != NULL && topologyInterface != NULL)
+    topologyInterface->pfnReleasePathInfo(topology, nextPath);
   if (path != NULL && topologyInterface != NULL)
     topologyInterface->pfnReleasePathInfo(topology, path);
   if (pinnedSourceMode != NULL && sourceSetInterface != NULL && sourceSet != 0)
@@ -1347,7 +1495,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiGetScanLine(
   NTSTATUS status = STATUS_NOT_SUPPORTED;
 
   if (context == NULL || GetScanLine == NULL ||
-      GetScanLine->VidPnTargetId != 0)
+      AdmissionDisplayAt(context, GetScanLine->VidPnTargetId) == NULL)
     return STATUS_INVALID_PARAMETER;
   InterlockedExchange(&context->ScanLineStage, 1);
   RtlZeroMemory(GetScanLine, sizeof(*GetScanLine));
@@ -1540,7 +1688,8 @@ AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(
         Args->PlaneCount | 0x1000u, 0ULL, 0ULL);
     return AdmissionMpoSetVidPnSourceAddress3(context, Args);
   }
-  if (context == NULL || Args == NULL || Args->VidPnSourceId != 0 ||
+  if (context == NULL || Args == NULL ||
+      AdmissionDisplayForSource(context, Args->VidPnSourceId) == NULL ||
       Args->PlaneCount > 1u ||
       (Args->PlaneCount != 0u && Args->ppPlanes == NULL))
     return STATUS_INVALID_PARAMETER;
@@ -1564,7 +1713,7 @@ AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(
     return STATUS_INVALID_PARAMETER;
   primary = plane->ppContextData[0];
   RtlZeroMemory(&legacy, sizeof(legacy));
-  legacy.VidPnSourceId = 0;
+  legacy.VidPnSourceId = Args->VidPnSourceId;
   legacy.PrimarySegment = primary->SegmentId;
   legacy.PrimaryAddress = primary->SegmentAddress;
   legacy.hAllocation = primary->hAllocation;
@@ -1583,7 +1732,11 @@ AdmissionDdiStopDeviceAndReleasePostDisplayOwnership(
     PDXGK_DISPLAY_INFORMATION DisplayInfo) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
-  if (context == NULL || DisplayInfo == NULL || TargetId != 0)
+  /* The POST framebuffer is the display the broker page drives. */
+  if (context == NULL || DisplayInfo == NULL ||
+      AdmissionDisplayAt(context, TargetId) == NULL ||
+      AdmissionDisplayAt(context, TargetId) !=
+          AdmissionDisplayScanoutOwner(context))
     return STATUS_INVALID_PARAMETER;
   if (context->PostDisplayInformation.Width == 0u)
     return STATUS_NOT_SUPPORTED;
