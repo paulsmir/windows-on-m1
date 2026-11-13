@@ -519,7 +519,7 @@ Ordered steps to a working port for the external-display session (each one varia
 
 | Step | Change | Needs from m1n1 (this session) | Needs from TBX | Checkpoint |
 |---|---|---|---|---|
-| P1 = U1 | observation build `USB_TYPEC_OBSERVE=1` | done (`8b79a40e`) | its list of expected DATA_STATUS DP/HPD/pin bits to compare (TBX-S0) | live STATUS/DATA_STATUS/POWER_STATUS of both CD3217s, shadow plan, poll cost; second run with the dock attached gives DP/HPD bits |
+| P1 = U1 run A | observation build `USB_TYPEC_OBSERVE=1` on the bench line (m1n1 `usb/u1-observe-bench` @ `2a5f4e88` = `63c13618` + USB commits, tps6598x fix excluded) | done | none; its TBX-S0 at the proxy replaces my dock run B (same registers) | live port-controller registers of all ports, shadow plan, poll cost |
 | P2 = U1b | pin 106 as EL2 interrupt (AIC 190+group), observation only | `hv_apgpio_hpm_pin_config` + AIC handler + deferred I2C | — | one EL2 IRQ per CD3217 event, none at idle, keyboard unaffected |
 | P3 | EL2 executor brings the port up at boot (USB2) instead of the one-shot `usb_phy_bringup`; static `XHC1` kept | executor over `hv_usb_typec` steps, mailbox page (version, caps, refusal codes) | — | boot identical to today (hub input + SSH) |
 | P4 = U4 | Mu FD with `URS1` (`APPL0007`) instead of `XHC1` + `AppleTypeCPort.sys` (UrsCx, EL2-managed mode) — inseparable pair | mailbox `EVENT_SEQ`/`PORT_STATE` + vSPI | — | USBXHCI on `URS\APPL0007&HOST`, input + SSH as today |

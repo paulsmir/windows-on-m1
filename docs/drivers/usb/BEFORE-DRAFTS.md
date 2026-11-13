@@ -33,22 +33,23 @@ WHY THIS HYPOTHESIS:
   and reports for hpm1 (port "left-front") `STATUS.PLUG_PRESENT=1`, `DATA_STATUS.USB2=1`,
   data role DFP, with the shadow policy reaching `host-up`; hpm0 (proxy) reports the
   host Mac connection.
-- Single variable: m1n1 = bench m1n1 + m1n1 branch `usb/typec-dma-policy` commits up to
-  `6fe5340e`, built with `USB_TYPEC_OBSERVE=1`.  No other flag, FD, package or
-  guest change.  The default build (flag off) of the same tree must be byte-identical in
-  behaviour to the bench m1n1 except for the added helper functions.
+- Single variable: m1n1 = bench line `gpu/s2-broker-v3` `63c13618` + m1n1 branch
+  `usb/u1-observe-bench` @ `2a5f4e88` (five USB commits, **without** the tps6598x fix,
+  which gets its own step), built with the bench flags plus `USB_TYPEC_OBSERVE=1`.  No
+  other flag, FD, package or guest change.  With the flag off the same tree adds only
+  unused functions.  Shared files touched: `Makefile` (flag + 3 objects), `src/hv.c`
+  (one include, one `#ifdef` call in `hv_tick`), `src/tps6598x.c/.h` (read helper),
+  `tests/run_host_tests.sh`.
 - Artefact: `.local/experiments/<ID>/m1n1.macho` SHA-256 `<fill>`; manifest = bench
   manifest with only the m1n1 hash changed.  Recovery: the bench's known-good m1n1 +
   FD from the latest accepted manifest.
-- Operator action: none for run A (bench hub as today).  Run B (separate ID, same image,
-  only if the architect schedules it): replace the hub on "left-front" with the USB-C
-  dock carrying the same keyboard/mouse and Ethernet; DP monitor attached to the dock.
+- Operator action: none.  (Run B with a dock is dropped: the external-display session's
+  read-only TBX-S0 at the proxy reads the same registers with a monitor and supplies the
+  DP bits; agreed order: U1 run A first.)
 - Expected checkpoint: boot, desktop, hub input and SSH identical to the previous bench
   run; log lines `usb-observe: port 0 via i2c`, `port 1 via i2c`, `guest mask 0x2`, then `usb-observe: port1 status=… data=… power=… int=… shadow=…` at start,
   `would: phy-on,…` once, then only on change; heartbeat every 60 s with
   `poll_us max` (expected well below 5 ms; recorded, not assumed); zero read errors.
-  Run B additionally: DATA_STATUS DP bit 8, pin-assignment bits 11:10 and HPD bits
-  14/15 as decoded by TBX `AxdHpmDecodeStatus`.
 - Failure criteria: any change in boot, input or SSH; I2C errors or timeouts;
   `poll_us max` above 10 ms (would steal the interruptible CPU); hpm1 not reporting
   the hub (contract wrong).
