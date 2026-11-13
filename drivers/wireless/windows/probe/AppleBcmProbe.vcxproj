@@ -18,6 +18,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleBcmProbe.c" />
+    <ClCompile Include="..\..\common\bcm_chips.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\common\bcm_chip.h" />

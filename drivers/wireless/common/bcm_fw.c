@@ -556,7 +556,7 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
         case NV_KEY:
             if (c == ' ' || c == '\t') {
                 /* Whitespace between key and '=' is stripped (asahi-installer
-                 * process_nvram; real macOS shikoku NVRAM has "key =value").  Any other
+                 * process_nvram; real macOS NVRAM files contain "key =value").  Any other
                  * whitespace inside a key makes the line malformed, as in brcmfmac. */
                 size_t j = pos;
                 while (j < text_len && (text[j] == ' ' || text[j] == '\t'))

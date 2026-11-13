@@ -292,8 +292,11 @@ the first three are in `BEFORE_EXPERIMENTS.md`.
 
 - `drivers/wireless/common/bcm_fw.{h,c}` — macOS firmware-name grammar, Wi-Fi/BT
   selection, NVRAM text→image (brcmfmac contract), dotted-version compare.
-- `drivers/wireless/common/bcm_chip.h` — PCI IDs, BAR0 window, chip-ID decode/check.
+- `drivers/wireless/common/bcm_chip.h` + `bcm_chips.c` — versioned chip table
+  (BCM4378/4387/4388), lookups by chip ID and PCI device, stepping map, chip-ID check.
+- `config/wireless-machines.json` — per-machine table (J313 row only).
 - `drivers/wireless/common/tests/` — ASan/UBSan host tests, grammar dump harness.
+- Portability guards in `tests/test_wifi_bt_firmware.py` (§10).
 - `tools/wifi_bt/macos_firmware_extract.py` — stager with manifest, symlink
   containment, repository refusal.
 - `tests/test_wifi_bt_firmware.py` — synthetic-tree tests; C/Python grammar agreement.
@@ -301,7 +304,58 @@ the first three are in `BEFORE_EXPERIMENTS.md`.
   no KMDF headers locally) and `BUILD.md`.
 - No m1n1 or Mu change: the M1 platform change depends on U-1..U-3 and D-2.
 
-## 10. Open decisions for the user
+## 10. PORTABILITY (M2, M3, M4, M5 machines)
+
+Operator requirement 2026-11-13: a later port must cost a table row, at most one
+backend.  How this design meets it:
+
+**Three places hold everything machine- or chip-specific; driver logic holds none.**
+
+| Layer | Holds | Adding a machine |
+|---|---|---|
+| `drivers/wireless/common/bcm_chips.c` (`BCM_CHIP_TABLE_VERSION` 1) | per chip: chip ID, Wi-Fi/BT PCI device IDs, enumeration base, TCM RAM base, OTP core/offset/size, BT BAR windows and OTP offset, revision→stepping masks | nothing if the chip is already there (4378, 4387, 4388 are) |
+| `config/wireless-machines.json` (`apple-wireless-machines/1`) | per machine: board name, chip, APCIE controller/port/bus/functions, port IRQ, MSI range, `pwren`/PERST, BAR windows, DART node/SID/input width, ADT property names for antenna SKU, calibration, MACs | one row, from the Apple DT/ADT and the Asahi DTS |
+| Generated ACPI (Mu) and m1n1's ADT reader | runtime copies of the machine row for Windows: PCI segment, `_PRT`, `_DSD` (board, antenna SKU, calibration, MACs) | generated from the row, no hand edits |
+
+Rules enforced by tests (`tests/test_wifi_bt_firmware.py`): no `j313`/`t8103`/`shikoku`
+and no chip or PCI-ID literal in `drivers/wireless/**/*.c|h` outside `bcm_chips.c`;
+the probe INF lists exactly the table's Wi-Fi device IDs; every machine row names a
+chip the C table knows; the stager takes `--machine <row>` and refuses unvalidated
+rows.  The probe looks the chip up by PCI device ID and writes `ChipTableVersion`.
+
+**Interfaces a new machine may need a backend for** (each is a small interface so a
+new SoC adds one implementation, not edits across the driver):
+
+1. *Port bring-up* (m1n1): APCIE type — t8103/t600x/t8112 vs. t602x register sets
+   already differ in m1n1 `pcie.c` (`regs_t8xxx_t600x` / `regs_t602x`); the wireless
+   profile calls that existing per-type code, keyed by ADT `compatible`.
+2. *Power rail* (m1n1): `pwren` kind from the machine row (`smc_gpio` today; a GPIO
+   or PMU kind is a second backend).
+3. *DART view* (m1n1): T8020-type DART (32-bit IOVA) today; T8110/T6000 DARTs with
+   wider IOVA are a second backend of the same "guest IPA→PA view" interface.
+4. *MSI delivery* (m1n1): needed for Bluetooth on every chip (hci_bcm4377 is MSI-only);
+   the AIC MSI range comes from the machine row.
+5. *Chip protocol* (drivers): msgbuf Wi-Fi and the hci_bcm4377 IPC are common to
+   4378/4387/4388; per-chip differences are table fields.  Known exceptions already
+   modelled as data: 4388's BT `bar2_offset`, 4387's PCIe config bit-19 quirk (to be
+   added as a flag when the BT driver is written), firmware `.sig` files where macOS
+   ships them.
+
+**Machines visible in the Asahi DTS (unvalidated candidates for rows):**
+
+| SoC family | Boards (board type) | Wi-Fi device → chip |
+|---|---|---|
+| t8103 (M1) | j274 atlantisb, j293 honshu, j313 shikoku, j456 capri, j457 santorini | 4425 → 4378 |
+| t600x (M1 Pro/Max/Ultra) | j314 maldives, j316 madagascar, j375 okinawa | 4433 → 4387 |
+| t602x (M2 Pro/Max/Ultra) | j414 tokara, j416 amami, j474 tasmania, j475 canary, j180 sumatra | 4434 → 4388 (j414/j416); j474/j475 inherit j375's node (check overrides) |
+| t8112 (M2) | j413 hokkaido, j415 snake, j473 miyake, j493 kyushu | not found by a `pci14e4` search in the DTS; read the DTS before adding rows |
+| t603x (M3 Pro/Max) | j514 texa, j516 jura | 4433 per DTS (check) |
+| t8122 (M3) | j433 azores, j434 iona, j504 tresco, j613 dnieper, j615 tuzla | 4434 → 4388 |
+| M4 / M5 | not in this Asahi checkout | unknown; may be a non-Broadcom chip, which would be a new backend behind the same Windows drivers' bus interface |
+
+Each candidate row needs its ADT read (U-1 equivalent) before `validated: true`.
+
+## 11. Open decisions for the user
 
 - **D-1** Firmware source: the J313's own macOS (preferred; needs the J313 booted into
   macOS once) or the host Mac's copy.

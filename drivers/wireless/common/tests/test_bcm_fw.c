@@ -228,15 +228,6 @@ static void test_otp(void)
     CHECK(bcm_otp_parse(NULL, 0, &ids) == -1);
 }
 
-static void test_revision_dir(void)
-{
-    CHECK(strcmp(bcm4378_wlan_rev_dir(3), "B1") == 0);
-    CHECK(strcmp(bcm4378_wlan_rev_dir(0), "B1") == 0);
-    CHECK(bcm4378_wlan_rev_dir(4) == NULL);
-    CHECK(strcmp(bcm4378_wlan_rev_dir(5), "B3") == 0);
-    CHECK(strcmp(bcm4378_wlan_rev_dir(15), "B3") == 0);
-}
-
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
@@ -311,28 +302,86 @@ static void test_nvram(void)
 
 static void test_chipid(void)
 {
+    const bcm_chip_desc *d = bcm_chip_by_wlan_device(0x4425u);
     bcm_chipid c = bcm_chipid_decode(0x15134378u);
     CHECK(c.id == 0x4378u);
     CHECK(c.rev == 3u);
     CHECK(c.package == 1u);
     CHECK(c.core_count == 5u);
     CHECK(c.soc_type == 1u);
-    CHECK(bcm_chipid_check_4378(0x15134378u) == 0);
-    CHECK(bcm_chipid_check_4378(0x15134387u) == -1);
-    CHECK(bcm_chipid_check_4378(0xffffffffu) == -1);
-    CHECK(bcm_chipid_check_4378(0u) == -1);
+    CHECK(d != NULL);
+    if (!d)
+        return;
+    CHECK(d->chip_id == 0x4378u);
+    CHECK(bcm_chipid_check(d, 0x15134378u) == 0);
+    CHECK(bcm_chipid_check(d, 0x15134387u) == -1);
+    CHECK(bcm_chipid_check(d, 0xffffffffu) == -1);
+    CHECK(bcm_chipid_check(d, 0u) == -1);
+    CHECK(bcm_chipid_check(NULL, 0x15134378u) == -1);
+}
+
+static void test_chip_table(void)
+{
+    size_t n = 0, i, j;
+    const bcm_chip_desc *t = bcm_chip_table(&n);
+    const bcm_chip_desc *d;
+
+    CHECK(BCM_CHIP_TABLE_VERSION == 1);
+    CHECK(t != NULL && n >= 3u);
+    for (i = 0; i < n; i++) {
+        CHECK(t[i].enum_base == 0x18000000u);
+        CHECK(t[i].wlan_pci_device != 0u && t[i].bt_pci_device != 0u);
+        CHECK(t[i].n_steppings >= 1u && t[i].n_steppings <= BCM_CHIP_MAX_STEPPINGS);
+        CHECK(bcm_chip_by_id(t[i].chip_id) == &t[i]);
+        CHECK(bcm_chip_by_wlan_device(t[i].wlan_pci_device) == &t[i]);
+        CHECK(bcm_chip_by_bt_device(t[i].bt_pci_device) == &t[i]);
+        for (j = i + 1u; j < n; j++) {
+            CHECK(t[i].chip_id != t[j].chip_id);
+            CHECK(t[i].wlan_pci_device != t[j].wlan_pci_device);
+            CHECK(t[i].bt_pci_device != t[j].bt_pci_device);
+        }
+    }
+    CHECK(bcm_chip_by_wlan_device(0x1234u) == NULL);
+    CHECK(bcm_chip_by_id(0x4377u) == NULL); /* Intel-Mac (T2) chip: not in scope */
+
+    /* BCM4378: brcmfmac masks 0x0000000F -> B1, 0xFFFFFFE0 -> B3, rev 4 none */
+    d = bcm_chip_by_id(0x4378u);
+    CHECK(d && d->bt_pci_device == 0x5f69u && d->tcm_rambase == 0x352000u);
+    CHECK(d && d->wlan_otp.core == BCM_CORE_GCI && d->wlan_otp.base == 0x1120u &&
+          d->wlan_otp.words == 0x170u);
+    CHECK(d && d->bt.otp_offset == 0x4120u && d->bt.bar0_window1 == 0x18002000u &&
+          d->bt.bar0_window2 == 0x1810a000u && d->bt.bar0_core2_window2 == 0x18107000u &&
+          d->bt.bar2_offset == 0u);
+    CHECK(strcmp(bcm_chip_stepping(d, 0), "B1") == 0);
+    CHECK(strcmp(bcm_chip_stepping(d, 3), "B1") == 0);
+    CHECK(bcm_chip_stepping(d, 4) == NULL);
+    CHECK(strcmp(bcm_chip_stepping(d, 5), "B3") == 0);
+    CHECK(strcmp(bcm_chip_stepping(d, 31), "B3") == 0);
+    CHECK(bcm_chip_stepping(d, 32) == NULL);
+    CHECK(bcm_chip_stepping(NULL, 3) == NULL);
+
+    d = bcm_chip_by_id(0x4387u);
+    CHECK(d && d->wlan_pci_device == 0x4433u && d->bt_pci_device == 0x5f71u);
+    CHECK(d && strcmp(bcm_chip_stepping(d, 7), "C2") == 0);
+    CHECK(d && d->wlan_otp.base == 0x113cu && d->bt.otp_offset == 0x413cu);
+
+    d = bcm_chip_by_id(0x4388u);
+    CHECK(d && d->wlan_pci_device == 0x4434u && d->bt_pci_device == 0x5f72u);
+    CHECK(d && strcmp(bcm_chip_stepping(d, 3), "B0") == 0);
+    CHECK(d && strcmp(bcm_chip_stepping(d, 4), "C0") == 0);
+    CHECK(d && d->tcm_rambase == 0x200000u && d->bt.bar2_offset == 0x200000u);
 }
 
 int main(void)
 {
     test_chipid();
+    test_chip_table();
     test_parse_nvram();
     test_parse_blob();
     test_parse_bt();
     test_select_wlan();
     test_select_bt();
     test_otp();
-    test_revision_dir();
     test_nvram();
     if (failures) {
         fprintf(stderr, "bcm_fw: %d failure(s)\n", failures);

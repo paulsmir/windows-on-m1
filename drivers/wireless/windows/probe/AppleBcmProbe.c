@@ -2,13 +2,15 @@
 /*
  * AppleBcmProbe: milestone M2 of docs/drivers/wifi-bt/DESIGN.md.
  *
- * KMDF function driver for PCI\VEN_14E4&DEV_4425 (BCM4378 Wi-Fi function) that does
- * exactly one read-only identification and nothing else:
- *   1. map BAR0 (the first memory resource) uncached;
- *   2. point the BAR0 backplane window (PCI config 0x80) at ChipCommon (0x18000000);
- *   3. read the chip-ID word at offset 0 and decode it;
- *   4. write a receipt under the device's hardware registry key (Device Parameters):
- *        ProbeVersion, ChipIdRaw, ChipId, ChipRev, WindowReadback, ProbeStatus.
+ * KMDF function driver for the Wi-Fi function of any chip in the wireless chip table
+ * (drivers/wireless/common/bcm_chips.c).  It does exactly one read-only identification:
+ *   1. read the PCI device ID and look the chip up in the table (unknown -> stop);
+ *   2. map BAR0 (the first memory resource) uncached;
+ *   3. point the BAR0 backplane window (PCI config 0x80) at the chip's enumeration base;
+ *   4. read the chip-ID word at offset 0, decode it, map the revision to a stepping;
+ *   5. write a receipt under the device's hardware registry key (Device Parameters):
+ *        ProbeVersion, ChipTableVersion, PciDevice, ChipIdRaw, ChipId, ChipRev,
+ *        SteppingKnown, WindowReadback, ProbeStatus.
  * No bus mastering, no interrupt connection, no firmware download, no write to BAR0.
  * PrepareHardware succeeds even when the chip ID is unexpected so the receipt is
  * readable; the receipt's ProbeStatus carries the verdict.
@@ -26,7 +28,7 @@
 
 #include "bcm_chip.h"
 
-#define PROBE_VERSION 1u
+#define PROBE_VERSION 2u
 #define PROBE_TAG 'pmcB'
 
 typedef enum PROBE_STATUS {
@@ -37,6 +39,7 @@ typedef enum PROBE_STATUS {
     ProbeNoBusInterface = 4,
     ProbeWindowMismatch = 5,
     ProbeUnexpectedChip = 6,
+    ProbeUnknownDevice = 7,
 } PROBE_STATUS;
 
 typedef struct PROBE_CONTEXT {
@@ -88,7 +91,8 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
 {
     PPROBE_CONTEXT ctx = ProbeGetContext(Device);
     PCM_PARTIAL_RESOURCE_DESCRIPTOR bar0 = NULL;
-    ULONG i, count, window = 0, chipRaw;
+    ULONG i, count, window = 0, chipRaw, ids = 0;
+    const bcm_chip_desc *desc;
     bcm_chipid chip;
     NTSTATUS status;
     PROBE_STATUS verdict;
@@ -97,6 +101,7 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     PAGED_CODE();
 
     ProbeWriteReceipt(Device, L"ProbeVersion", PROBE_VERSION);
+    ProbeWriteReceipt(Device, L"ChipTableVersion", BCM_CHIP_TABLE_VERSION);
 
     count = WdfCmResourceListGetCount(ResourcesTranslated);
     for (i = 0; i < count; i++) {
@@ -119,6 +124,16 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     }
     ctx->BusValid = TRUE;
 
+    /* Vendor (low 16) and device (high 16) ID select the chip-table row. */
+    if (!NT_SUCCESS(ProbeConfigRead32(ctx, 0, &ids)) ||
+        (ids & 0xffffu) != BCM_PCI_VENDOR_BROADCOM ||
+        (desc = bcm_chip_by_wlan_device((uint16_t)(ids >> 16))) == NULL) {
+        ProbeWriteReceipt(Device, L"PciDevice", ids);
+        ProbeWriteReceipt(Device, L"ProbeStatus", ProbeUnknownDevice);
+        return STATUS_SUCCESS;
+    }
+    ProbeWriteReceipt(Device, L"PciDevice", ids);
+
     /* One 4 KiB window is all the probe reads. */
     ctx->Bar0Length = BCM_PCIE_BAR0_WINDOW_SIZE;
     if (bar0->u.Memory.Length < ctx->Bar0Length) {
@@ -132,9 +147,9 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         return STATUS_SUCCESS;
     }
 
-    if (!NT_SUCCESS(ProbeConfigWrite32(ctx, BCM_PCIE_CFG_BAR0_WINDOW, BCM_SI_ENUM_BASE)) ||
+    if (!NT_SUCCESS(ProbeConfigWrite32(ctx, BCM_PCIE_CFG_BAR0_WINDOW, desc->enum_base)) ||
         !NT_SUCCESS(ProbeConfigRead32(ctx, BCM_PCIE_CFG_BAR0_WINDOW, &window)) ||
-        window != BCM_SI_ENUM_BASE) {
+        window != desc->enum_base) {
         ProbeWriteReceipt(Device, L"WindowReadback", window);
         ProbeWriteReceipt(Device, L"ProbeStatus", ProbeWindowMismatch);
         return STATUS_SUCCESS;
@@ -142,12 +157,13 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
 
     chipRaw = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_CC_REG_CHIPID));
     chip = bcm_chipid_decode(chipRaw);
-    verdict = bcm_chipid_check_4378(chipRaw) == 0 ? ProbeOk : ProbeUnexpectedChip;
+    verdict = bcm_chipid_check(desc, chipRaw) == 0 ? ProbeOk : ProbeUnexpectedChip;
 
     ProbeWriteReceipt(Device, L"WindowReadback", window);
     ProbeWriteReceipt(Device, L"ChipIdRaw", chipRaw);
     ProbeWriteReceipt(Device, L"ChipId", chip.id);
     ProbeWriteReceipt(Device, L"ChipRev", chip.rev);
+    ProbeWriteReceipt(Device, L"SteppingKnown", bcm_chip_stepping(desc, chip.rev) != NULL);
     ProbeWriteReceipt(Device, L"ProbeStatus", verdict);
     return STATUS_SUCCESS;
 }

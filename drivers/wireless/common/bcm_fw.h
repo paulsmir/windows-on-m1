@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Broadcom BCM4378 (J313 Wi-Fi/Bluetooth) firmware naming, selection and NVRAM
- * normalisation.  Portable C11, no allocation, no OS dependencies: the same file is
+ * Apple Broadcom Wi-Fi/Bluetooth firmware naming, selection and NVRAM normalisation.
+ * Chip- and machine-independent: chip numbers, steppings and boards are inputs (from
+ * bcm_chips.c, the machine table or the device), never constants here.  Portable C11, no allocation, no OS dependencies: the same file is
  * compiled into the Windows drivers and into the host tests.
  *
  * Sources (behaviour only, no code copied):
@@ -33,19 +34,19 @@ typedef enum bcm_fw_kind {
 /* One parsed macOS firmware file name.  Absent optional fields are empty strings. */
 typedef struct bcm_fw_name {
     bcm_fw_kind kind;
-    char board[BCM_FW_NAME_MAX];   /* lower-case platform name, e.g. "shikoku" */
+    char board[BCM_FW_NAME_MAX];   /* lower-case platform (board) name */
     char antenna[BCM_FW_NAME_MAX]; /* antenna SKU suffix, e.g. "X3"; "" = generic */
     char module[BCM_FW_NAME_MAX];  /* NVRAM: module name, e.g. "RASP" */
     char vendor[BCM_FW_NAME_MAX];  /* NVRAM: "m"/"u"; BT: "MUR"/"USI" */
     char version[BCM_FW_NAME_MAX]; /* NVRAM: "6.1"; BT: tag before PCIE, "24.1.548.4087" or "FinalV0" */
-    char chip[BCM_FW_NAME_MAX];    /* BT only: "4378" */
+    char chip[BCM_FW_NAME_MAX];    /* BT only: 4-digit chip number */
     char chiprev[BCM_FW_NAME_MAX]; /* BT only: "B1" */
     char date[BCM_FW_NAME_MAX];    /* BT only: trailing 8-digit date, "" if absent */
 } bcm_fw_name;
 
 /* Returns 0 and fills *out when name follows one of the grammars above, -1 otherwise.
  * The board of a Bluetooth name is folded to lower case so it compares with the
- * Wi-Fi board ("Shikoku" -> "shikoku"). */
+ * Wi-Fi board spelling. */
 int bcm_fw_parse_name(const char *name, bcm_fw_name *out);
 
 /* Identity the driver learns at runtime: board from the platform (ADT

@@ -1,0 +1,47 @@
+{
+  "schema": "apple-wireless-machines/1",
+  "description": "Per-machine wireless data. Driver logic reads chip constants from drivers/wireless/common/bcm_chips.c and machine data from here (or, at runtime, from the generated ACPI). A new machine adds one row. Only rows with validated=true have been checked against primary sources for that machine; no row is hardware-validated yet.",
+  "machines": {
+    "j313": {
+      "validated": true,
+      "hardware_validated": false,
+      "soc": "t8103",
+      "board": "shikoku",
+      "chip_id": "0x4378",
+      "pcie": {
+        "controller": "/arm-io/apcie",
+        "ecam_base": "0x690000000",
+        "rc_base": "0x680000000",
+        "port": 0,
+        "port_base": "0x681000000",
+        "bus": 1,
+        "wlan_function": 0,
+        "bt_function": 1,
+        "port_irq_aic": 695,
+        "msi_aic_first": 704,
+        "msi_aic_count": 32,
+        "pwren": {"kind": "smc_gpio", "index": 13},
+        "perst": {"kind": "pinctrl_ap", "pin": 152, "active_low": true},
+        "windows": [
+          {"kind": "mem64_pref", "pci": "0x6a0000000", "cpu": "0x6a0000000", "size": "0x20000000"},
+          {"kind": "mem32", "pci": "0xc0000000", "cpu": "0x6c0000000", "size": "0x40000000"}
+        ]
+      },
+      "dart": {"node": "/arm-io/dart-apcie0", "base": "0x681008000", "irq_aic": 696, "sid": 1, "ias_bits": 32},
+      "adt": {
+        "wlan": "/arm-io/wlan",
+        "bluetooth": "/arm-io/bluetooth",
+        "antenna_sku": {"property": "wifi-antenna-sku-info", "offset": 8, "length": 8},
+        "wlan_calibration": "wifi-calibration-msf",
+        "bt_calibration": ["bluetooth-taurus-calibration", "bluetooth-taurus-calibration-bf"],
+        "mac_wlan": "/chosen mac-address-wifi0",
+        "mac_bt": {"property": "/chosen mac-address-bluetooth0", "byte_reversed": true}
+      },
+      "sources": [
+        "Asahi linux@6ba0637d arch/arm64/boot/dts/apple/t8103.dtsi (pcie0, pcie0_dart_0), t8103-jxxx.dtsi (port00 wifi0/bluetooth0, pwren-gpios), t8103-j313.dts (board type)",
+        "m1n1_windows src/kboot.c dt_set_wifi/dt_set_bluetooth/dt_set_mac_addresses",
+        "drivers/iommu/apple-dart.c (T8020 ias 32)"
+      ]
+    }
+  }
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Stage the J313 Wi-Fi/Bluetooth firmware from the user's own macOS installation.
+"""Stage Apple Broadcom Wi-Fi/Bluetooth firmware from the user's own macOS installation.
 
 The firmware is never part of this repository or of the signed driver package.  This
 tool copies, from a macOS volume the user owns, only the files that belong to one
-board (J313 = "shikoku") into a staging directory outside the repository, and writes
+board (looked up for a machine in config/wireless-machines.json) into a staging directory outside the repository, and writes
 a manifest with SHA-256 for every file.  The Windows drivers read the staged files
 at runtime from the firmware directory documented in docs/drivers/wifi-bt/DESIGN.md.
 
@@ -230,23 +230,49 @@ def stage(firmware_root: Path, board: str, chip: str, out_dir: Path | None,
     return manifest
 
 
+MACHINES = Path(__file__).resolve().parents[2] / "config/wireless-machines.json"
+
+
+def machine_target(machine: str, table: Path = MACHINES) -> tuple[str, str]:
+    """(board, chip) for a machine row; chip as the 4-digit firmware directory number."""
+    data = json.loads(table.read_text())
+    row = data["machines"].get(machine)
+    if row is None:
+        raise StageError(f"machine {machine!r} not in {table}")
+    if not row.get("validated"):
+        raise StageError(f"machine {machine!r} row is not validated against primary sources")
+    return row["board"], f"{int(row['chip_id'], 16):04x}"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--volume", type=Path,
-                     help="mounted macOS system volume, e.g. '/' on the J313 itself")
+                     help="mounted macOS system volume, e.g. '/' on the target Mac itself")
     src.add_argument("--firmware-root", type=Path,
                      help="explicit firmware root (test trees); default <volume>/usr/share/firmware")
-    ap.add_argument("--board", default="shikoku", help="J313 = shikoku (Asahi t8103-j313.dts)")
-    ap.add_argument("--chip", default="4378")
+    tgt = ap.add_mutually_exclusive_group(required=True)
+    tgt.add_argument("--machine", help="row of config/wireless-machines.json, e.g. j313")
+    tgt.add_argument("--board", help="explicit board (requires --chip)")
+    ap.add_argument("--chip", help="explicit 4-digit chip, with --board")
     ap.add_argument("--out", type=Path, help="staging directory outside the repository")
     ap.add_argument("--dry-run", action="store_true", help="print the manifest, copy nothing")
     a = ap.parse_args(argv)
     root = a.firmware_root if a.firmware_root else a.volume / "usr/share/firmware"
+    try:
+        if a.machine:
+            board, chip = machine_target(a.machine)
+        elif a.chip:
+            board, chip = a.board, a.chip
+        else:
+            ap.error("--board needs --chip")
+    except StageError as e:
+        print(f"STAGE_FAIL: {e}", file=sys.stderr)
+        return 2
     if not a.dry_run and a.out is None:
         ap.error("--out is required unless --dry-run")
     try:
-        manifest = stage(root, a.board, a.chip, None if a.dry_run else a.out, a.volume)
+        manifest = stage(root, board, chip, None if a.dry_run else a.out, a.volume)
     except StageError as e:
         print(f"STAGE_FAIL: {e}", file=sys.stderr)
         return 2

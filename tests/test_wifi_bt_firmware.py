@@ -107,6 +107,65 @@ class CommonC(unittest.TestCase):
             self.assertEqual(py.get("date", ""), date, name)
 
 
+class MachineTable(unittest.TestCase):
+    """Machine rows must name chips the C chip table knows; no row may be silently
+    usable before it is validated."""
+
+    def test_rows_reference_known_chips(self):
+        chips = {c for c, _, _ in chip_rows()}
+        table = json.loads((ROOT / "config/wireless-machines.json").read_text())
+        self.assertEqual(table["schema"], "apple-wireless-machines/1")
+        for name, row in table["machines"].items():
+            self.assertIn(f"{int(row['chip_id'], 16):04x}", chips, name)
+            self.assertRegex(row["board"], r"^[a-z0-9]+$", name)
+            self.assertFalse(row["hardware_validated"] and not row["validated"], name)
+
+    def test_machine_lookup(self):
+        self.assertEqual(fx.machine_target("j313"), ("shikoku", "4378"))
+        with self.assertRaisesRegex(fx.StageError, "not in"):
+            fx.machine_target("j999")
+
+
+def chip_rows():
+    """(chip_id, wlan_pci_device, bt_pci_device) for every row of bcm_chips.c."""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "dump"
+        src = Path(tmp) / "dump.c"
+        src.write_text('#include "bcm_chip.h"\n#include <stdio.h>\nint main(void){size_t n;'
+                       'const bcm_chip_desc*t=bcm_chip_table(&n);for(size_t i=0;i<n;i++)'
+                       'printf("%04x %04x %04x\\n",t[i].chip_id,t[i].wlan_pci_device,'
+                       't[i].bt_pci_device);return 0;}\n')
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-I", str(COMMON), str(src),
+                        str(COMMON / "bcm_chips.c"), "-o", str(exe)], check=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    return [tuple(line.split()) for line in out.splitlines()]
+
+
+class Portability(unittest.TestCase):
+    """Chip and machine data live only in bcm_chips.c and config/wireless-machines.json."""
+
+    def test_inf_lists_exactly_the_table_wlan_devices(self):
+        import re
+        inf = (ROOT / "drivers/wireless/windows/probe/AppleBcmProbe.inf").read_text()
+        ids = set(re.findall(r"PCI\\VEN_14E4&DEV_([0-9A-F]{4})", inf))
+        self.assertEqual(ids, {w.upper() for _, w, _ in chip_rows()})
+
+    def test_no_machine_or_chip_constants_in_driver_logic(self):
+        import re
+        chips = {c for c, _, _ in chip_rows()}
+        devices = {d for _, w, b in chip_rows() for d in (w, b)}
+        machine = re.compile(r"j313|t8103|shikoku", re.I)
+        literal = re.compile(r"0x(" + "|".join(sorted(chips | devices)) + r")u?\b", re.I)
+        for path in (ROOT / "drivers/wireless").rglob("*"):
+            if path.suffix not in {".c", ".h"} or "tests" in path.parts:
+                continue
+            if path.name == "bcm_chips.c":
+                continue
+            text = path.read_text()
+            self.assertIsNone(machine.search(text), f"{path}: machine name outside tables")
+            self.assertIsNone(literal.search(text), f"{path}: chip/device literal outside table")
+
+
 class Stager(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -166,7 +225,7 @@ class Stager(unittest.TestCase):
 
     def test_dry_run_cli_copies_nothing(self):
         r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/wifi_bt/macos_firmware_extract.py"),
-                            "--firmware-root", str(self.fw), "--dry-run"],
+                            "--firmware-root", str(self.fw), "--machine", "j313", "--dry-run"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["board"], "shikoku")
