@@ -7,7 +7,8 @@ from tools.agx_contract import load_contract
 from tools.agx_queue_gate import CONTEXT_ID, PAGE_SIZE
 
 
-CONTRACT = load_contract("config/j313-agx.json")
+# Resolved from the repository root so the gate (cwd tests/) can import it.
+CONTRACT = load_contract(str(Path(__file__).resolve().parents[1] / "config/j313-agx.json"))
 
 
 class FakeInterface:

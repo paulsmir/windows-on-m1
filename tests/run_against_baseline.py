@@ -29,7 +29,11 @@ EXCLUDED = {
 
 
 RUNNER = r"""
-import importlib, sys, traceback, unittest
+import importlib, os, sys, traceback, unittest
+# Modules that import tools.*, tests.* or scripts.* need the repository root on
+# sys.path (they were written for `python3 -m unittest tests.test_x` from the
+# root); appended after tests/ so a plain `import test_x` still wins.
+sys.path.append(os.path.dirname(os.getcwd()))
 loader, suite = unittest.TestLoader(), unittest.TestSuite()
 import_failed = False
 for name in sys.argv[1:]:
