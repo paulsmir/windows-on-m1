@@ -86,6 +86,57 @@ Record the dock model, its USB-C label, and whether its HDMI side is HDMI
 
 ---
 
+### TBX-S0 results (2026-11-13, run by the implementer; ACTUAL in EXPERIMENTS.md on gpu/memory-latency)
+
+* **EXP2400 (proxy): INCONCLUSIVE for DP.** All port-1 snapshots identical
+  with and without the dock: STATUS 0x10000000 (no plug), DATA_STATUS 0,
+  POWER_STATUS 0, INT_EVENT1 bit 0 pending; POWER_STATE (0x20) = 0x07 on both
+  ports (S0 would be 0); port 0 read live values (read path works). The dock
+  stayed unpowered: at the proxy, port 1 does not attach a partner.
+* **EXP2396 (USB session's observer, guest run, same dock):** port 1
+  STATUS 0x108282ff, DATA_STATUS 0x00008573, POWER_STATUS 0x000d, INT 0x400.
+  Decoded (`hpm_decode.py`, all fields verified-source): plug present,
+  connected with Ra, **flipped**, source + DFP, PP_5V0 switch OUT (the J313
+  powers the dock), DP connection, **pin assignment D** (bits 11:10 = 1 with
+  USB3 = 1), **HPD high**, no IRQ_HPD, USB2 + USB3, no Thunderbolt/USB4;
+  interrupt cause = data-status update. **The dock is a DP-alt-mode dock,
+  2 DP lanes + USB 3**; DESIGN 2.7 (no 4K60 on pin D) applies. Kept as a
+  regression case in `TestHpmObservedDock`.
+
+### TBX-S0c - bring port 1 up at the proxy (draft; owner: USB session)
+
+Proxy-only display steps (TBX-S1, TBX-S1p) need port 1 attached and the
+dock powered, as the guest-era boot has it.
+
+* Hypothesis: at "Running proxy" the port controllers are not in system
+  power state S0, so the free port neither sources VBUS nor attaches; one
+  `SSPS` (data 0) to the port-1 controller makes it attach the dock.
+
+WHY THIS HYPOTHESIS:
+1. EXP2400 reads POWER_STATE 0x07 on both controllers, while S0 is 0 (tipd
+   `TPS_SYSTEM_POWER_STATE_S0`); m1n1's `usb_init` sends `SSPS 0`, so the
+   state changed after that (or the command failed: the "!CMD" defect).
+2. In the guest-run boot (EXP2396) port 1 sources 5 V (PP_5V0 OUT) and
+   attaches; neither m1n1's guest path nor `hv_usb_typec` sends a role
+   command (only the IRQ-mask restore in `hv_init`).
+3. m1n1's own `proxyclient/experiments/i2c.py` sends `SSPS 0` to both
+   controllers and then `SWDF`/`SWSr` (swap to DFP / to source) - the same
+   need at the proxy.
+
+* Single variable: one `SSPS 0` to the port-1 controller (I2C 0x3f), using
+  the bounded, "!CMD"-correct command path (USB session's fixed
+  `tps6598x_command`, or `axd_hpm` sequencer through the proxy).
+* Steps: TBX-S0 snapshot `before`; `SSPS 0`; wait 1 s; snapshot `after`
+  (the tool now also reads RX_IDENTITY_SOP 0x48: dock VID/PID).
+* Expected: POWER_STATE 0; STATUS plug present, PP_5V0 OUT; DATA_STATUS as
+  EXP2396 (DP, pin D, HPD); the dock's light on.
+* Failure criterion: no change -> next run (separate variable): `SWSr`
+  then `SWDF` on 0x3f, as m1n1's experiment does.
+* Recovery: power-cycle to `Running proxy` (the controller resets with the
+  machine); no guest involved.
+
+---
+
 ## TBX-S0b - macOS behaviour reference (operator boots macOS)
 
 * Hypothesis: macOS on the same J313 drives the same monitor in DP alt mode

@@ -286,25 +286,24 @@ class Stage1aProbeTests(unittest.TestCase):
     def test_collect_is_bounded_and_lists_services(self):
         from tb_extdisplay import stage1a_dcpext_probe as probe
 
-        class Asc:
-            def __init__(self):
-                self.calls = 0
-
-            def work(self):
-                self.calls += 1
-
         class Ep:
             def __init__(self, names):
                 self.serv_map = {n: object() for n in names}
 
         class Dcp:
+            # Mirrors m1n1 proxyclient: the client has work(); .asc is the
+            # register block, which has no work() (EXP2397).
             def __init__(self):
-                self.asc = Asc()
+                self.calls = 0
+                self.asc = object()
                 self.epmap = {0x2a: Ep(["dcpdptx-port-epic0", "dcpdptx-port-epic1"]), 0x20: Ep(["system"])}
+
+            def work(self):
+                self.calls += 1
 
         dcp = Dcp()
         out = probe.collect(dcp, 0.01)
-        self.assertGreater(dcp.asc.calls, 0)
+        self.assertGreater(dcp.calls, 0)
         self.assertEqual(list(out), ["0x20", "0x2a"])
         self.assertEqual(out["0x2a"]["services"], ["dcpdptx-port-epic0", "dcpdptx-port-epic1"])
 

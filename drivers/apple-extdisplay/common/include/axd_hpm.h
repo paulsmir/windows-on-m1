@@ -30,7 +30,9 @@
  *     mode data VDOs;
  *   - INT_EVENT1 Apple bits: 1 plug, 8 status, 9 power status, 10 data status;
  *   - CMD1 reads "!CMD" (little-endian 0x444d4321) for an unknown command.
- * Not yet observed on hardware (TBX-S0).
+ * Observed on hardware 2026-11-13 (EXP2396, guest run, DP-alt-mode dock on
+ * port 1): STATUS 0x108282ff, DATA_STATUS 0x00008573 decode as plug present,
+ * source/DFP, DP connected, pin D, HPD high.
  */
 #ifndef AXD_HPM_H
 #define AXD_HPM_H
@@ -50,6 +52,8 @@
 #define AXD_HPM_REG_DP_SID_STATUS 0x58u
 #define AXD_HPM_REG_DATA_STATUS 0x5fu
 #define AXD_HPM_DP_SID_STATUS_SIZE 17u
+#define AXD_HPM_REG_RX_IDENTITY_SOP 0x48u /* status + PD Discover Identity VDOs */
+#define AXD_HPM_RX_IDENTITY_SOP_SIZE 25u
 #define AXD_HPM_CMD_INVALID_LE 0x444d4321u
 
 #define AXD_HPM_INT_PLUG_EVENT 1u

@@ -189,6 +189,27 @@ static void TestHpmDecode(void) {
   CHECK(st.Thunderbolt && st.Usb4);
 }
 
+static void TestHpmObservedDock(void) {
+  /* EXP2396 (guest run, DP-alt-mode dock with HDMI monitor on port 1):
+   * STATUS 0x108282ff, DATA_STATUS 0x00008573. */
+  AXD_HPM_PORT_STATUS none, dock;
+  AXD_EVENT ev[8];
+  uint32_t n;
+
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0, 0, &none);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x108282ffu, 0x00008573u, &dock);
+  CHECK(dock.PlugPresent && dock.Flipped && dock.Usb3 && dock.Dp);
+  CHECK(dock.PinLetter == 'D' && dock.HpdLevel && !dock.HpdIrq);
+  CHECK(!dock.Thunderbolt && !dock.Usb4);
+  n = AxdHpmStatusToEvents(&none, &dock, 1, ev, 8);
+  CHECK(n == 3 && ev[0].Kind == AxdEvAttach && ev[0].A == 1 && ev[0].B == 1 &&
+        ev[1].Kind == AxdEvDpConfigure && ev[1].A == 'D' &&
+        ev[2].Kind == AxdEvHpd && ev[2].A == 1);
+  /* EXP2400 at the proxy: port 1 STATUS 0x10000000, DATA_STATUS 0. */
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x10000000u, 0, &dock);
+  CHECK(!dock.PlugPresent && !dock.Dp);
+}
+
 static void TestHpmStatusEvents(void) {
   AXD_HPM_PORT_STATUS none, plugged, dp, dpHpd, dpIrq, dpD;
   AXD_EVENT ev[8];
@@ -816,6 +837,7 @@ int main(void) {
   TestHpmFailures();
   TestHpmIrqBitmap();
   TestHpmDecode();
+  TestHpmObservedDock();
   TestHpmStatusEvents();
   TestHpmEventsDriveController();
   TestDptxTargetAndRates();

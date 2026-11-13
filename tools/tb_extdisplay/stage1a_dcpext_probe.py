@@ -48,7 +48,9 @@ def collect(dcp, seconds: float) -> dict:
     """Pump the ASC for a bounded time and return announced services."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        dcp.asc.work()
+        # The client is an m1n1 proxyclient ASC subclass: work() pumps its
+        # mailbox; dcp.asc is the register block (EXP2397 AttributeError).
+        dcp.work()
     services = {}
     for epno, ep in sorted(dcp.epmap.items()):
         serv_map = getattr(ep, "serv_map", {}) or {}
