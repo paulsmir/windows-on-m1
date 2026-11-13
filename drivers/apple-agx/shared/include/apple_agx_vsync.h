@@ -15,7 +15,22 @@ typedef struct _APPLE_AGX_VSYNC_TIMELINE {
   APPLE_AGX_SCANOUT_U64 Phase100ns, LastPeriod;
   APPLE_AGX_SCANOUT_U64 ActiveSequence, ActiveAddress;
   APPLE_AGX_SCANOUT_BOOL ActiveValid, Enabled, Running;
+  /* C6 step 2: the display's refresh, a run-time value per timeline:
+   * RateNumerator / RateDenominator Hz (the panel: 3932151 / 65536), and
+   * PeriodNumerator = 10^7 * RateDenominator (one period is
+   * PeriodNumerator / RateNumerator 100 ns units).  Zero = no period: the
+   * timeline never advances and has no deadline. */
+  APPLE_AGX_SCANOUT_U64 RateNumerator, PeriodNumerator;
 } APPLE_AGX_VSYNC_TIMELINE;
+
+static inline void AppleAgxVsyncSetRate(APPLE_AGX_VSYNC_TIMELINE *T,
+                                        APPLE_AGX_SCANOUT_U32 Numerator,
+                                        APPLE_AGX_SCANOUT_U32 Denominator) {
+  T->RateNumerator = Numerator;
+  T->PeriodNumerator = 10000000ULL * (APPLE_AGX_SCANOUT_U64)Denominator;
+  if (Numerator == 0u || Denominator == 0u)
+    T->RateNumerator = T->PeriodNumerator = 0ULL;
+}
 
 static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncLatch(
     APPLE_AGX_VSYNC_TIMELINE *T, APPLE_AGX_SCANOUT_U64 Sequence,
@@ -38,14 +53,13 @@ static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncLatch(
 static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncAdvance(
     APPLE_AGX_VSYNC_TIMELINE *T, APPLE_AGX_SCANOUT_U64 Now100ns) {
   APPLE_AGX_SCANOUT_U64 elapsed, period;
-  if (!T->Running || !T->ActiveValid || Now100ns < T->Phase100ns)
+  if (!T->Running || !T->ActiveValid || Now100ns < T->Phase100ns ||
+      T->RateNumerator == 0ULL || T->PeriodNumerator == 0ULL)
     return APPLE_AGX_SCANOUT_FALSE;
   elapsed = Now100ns - T->Phase100ns;
-  period = (elapsed / APPLE_AGX_VSYNC_PERIOD_NUMERATOR) *
-               APPLE_AGX_VSYNC_RATE_NUMERATOR +
-           ((elapsed % APPLE_AGX_VSYNC_PERIOD_NUMERATOR) *
-            APPLE_AGX_VSYNC_RATE_NUMERATOR) /
-               APPLE_AGX_VSYNC_PERIOD_NUMERATOR;
+  period = (elapsed / T->PeriodNumerator) * T->RateNumerator +
+           ((elapsed % T->PeriodNumerator) * T->RateNumerator) /
+               T->PeriodNumerator;
   if (period <= T->LastPeriod)
     return APPLE_AGX_SCANOUT_FALSE;
   T->LastPeriod = period;
@@ -56,18 +70,18 @@ static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncDeadline(
     const APPLE_AGX_VSYNC_TIMELINE *T, APPLE_AGX_SCANOUT_U64 *Deadline100ns) {
   APPLE_AGX_SCANOUT_U64 n, whole, fraction, rem, delta;
   if (!T->Running || !T->Enabled || !T->ActiveValid ||
-      T->LastPeriod == APPLE_AGX_VSYNC_MAX)
+      T->LastPeriod == APPLE_AGX_VSYNC_MAX || T->RateNumerator == 0ULL ||
+      T->PeriodNumerator < T->RateNumerator)
     return APPLE_AGX_SCANOUT_FALSE;
   n = T->LastPeriod + 1ULL;
-  whole = APPLE_AGX_VSYNC_PERIOD_NUMERATOR / APPLE_AGX_VSYNC_RATE_NUMERATOR;
-  rem = APPLE_AGX_VSYNC_PERIOD_NUMERATOR % APPLE_AGX_VSYNC_RATE_NUMERATOR;
+  whole = T->PeriodNumerator / T->RateNumerator;
+  rem = T->PeriodNumerator % T->RateNumerator;
   if (n > APPLE_AGX_VSYNC_MAX / whole)
     return APPLE_AGX_SCANOUT_FALSE;
   delta = n * whole;
-  fraction = (n / APPLE_AGX_VSYNC_RATE_NUMERATOR) * rem +
-      (((n % APPLE_AGX_VSYNC_RATE_NUMERATOR) * rem +
-        APPLE_AGX_VSYNC_RATE_NUMERATOR - 1ULL) /
-       APPLE_AGX_VSYNC_RATE_NUMERATOR);
+  fraction = (n / T->RateNumerator) * rem +
+      (((n % T->RateNumerator) * rem + T->RateNumerator - 1ULL) /
+       T->RateNumerator);
   if (fraction > APPLE_AGX_VSYNC_MAX - delta)
     return APPLE_AGX_SCANOUT_FALSE;
   delta += fraction;

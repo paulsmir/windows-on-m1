@@ -66,7 +66,8 @@ int main(void) {
             subprocess.run([str(binary)],check=True)
 
     def test_actual_signal_tuple_has_native_totals_and_consistent_frequencies(self):
-        source = (ROOT / 'drivers/apple-agx/render-admission/src/display.c').read_text()
+        # C6 step 2: the panel signal is the fixed-panel mode provider's.
+        source = (ROOT / 'drivers/apple-agx/render-admission/src/display_fixed_panel.c').read_text()
         match = re.search(r'static VOID AdmissionFillPanelSignalInfo\(.*?^}',
                           source, re.S | re.M)
         self.assertIsNotNone(match, 'Native signal-info projection is missing')

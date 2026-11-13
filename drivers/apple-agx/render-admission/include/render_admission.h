@@ -901,6 +901,47 @@ typedef struct _ADMISSION_G4_PENDING {
   ADMISSION_PRESENT_COMPUTE PresentJob;
 } ADMISSION_G4_PENDING;
 
+/* C6 step 2: what a display can show, behind one small interface per
+ * display.  Target is the display's target id; every answer is about that
+ * display.  The only implementation today is the fixed-panel table
+ * (display_fixed_panel.c); a provider reading a broker instance's connector
+ * mode records takes its place per display later (design steps 4-5). */
+struct _ADMISSION_CONTEXT;
+typedef struct _ADMISSION_DISPLAY_MODE {
+  ULONG Width, Height, Stride;
+  D3DDDIFORMAT Format;
+} ADMISSION_DISPLAY_MODE;
+typedef struct _ADMISSION_DISPLAY_MODE_PROVIDER {
+  /* Source mode Index (0 = native), FALSE past the last. */
+  BOOLEAN (*SourceModeAt)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                          ULONG Index, ULONG *Width, ULONG *Height,
+                          ULONG *Stride);
+  BOOLEAN (*SourceModeSupported)(struct _ADMISSION_CONTEXT *Context,
+                                 ULONG Target, ULONG Width, ULONG Height,
+                                 ULONG Stride);
+  /* D3DKMDT_VPPS_x bits of a source of that size on this display. */
+  ULONG (*ScalingSupport)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                          ULONG Width, ULONG Height);
+  BOOLEAN (*ResolveScaling)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                            ULONG Width, ULONG Height,
+                            D3DKMDT_VIDPN_PRESENT_PATH_SCALING Requested,
+                            D3DKMDT_VIDPN_PRESENT_PATH_SCALING *Resolved);
+  /* The display's native signal (active, total, pixel rate, refresh). */
+  VOID (*NativeSignal)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                       D3DKMDT_VIDEO_SIGNAL_INFO *Signal);
+  /* The source mode the display carries when the driver starts. */
+  VOID (*InheritedMode)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                        ADMISSION_DISPLAY_MODE *Mode);
+  /* The vertical refresh the vsync timeline runs at (Numerator /
+   * Denominator Hz). */
+  VOID (*VsyncRate)(struct _ADMISSION_CONTEXT *Context, ULONG Target,
+                    ULONG *Numerator, ULONG *Denominator);
+  /* Child descriptor of the display (DXGK_CHILD_CAPABILITIES). */
+  D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY OutputTechnology;
+  DXGK_CHILD_DEVICE_HPD_AWARENESS HpdAwareness;
+} ADMISSION_DISPLAY_MODE_PROVIDER;
+extern const ADMISSION_DISPLAY_MODE_PROVIDER AdmissionFixedPanelModeProvider;
+
 /* C6 step 1: the state of one display (one video present target, one
  * child; its index in ADMISSION_CONTEXT.Display[] is its target id and child
  * uid).  Everything here used to be a single field of the adapter. */
@@ -908,6 +949,11 @@ typedef struct _ADMISSION_DISPLAY {
   /* The scan-out runtime (scanout_windows.c) of this display's broker
    * instance, with its vsync timeline; NULL while not started. */
   PVOID ScanoutRuntime;
+  /* C6 step 2: the display's modes and its run-time vsync rate (set from
+   * the provider at AddDevice). */
+  const ADMISSION_DISPLAY_MODE_PROVIDER *Modes;
+  ULONG VsyncRateNumerator;
+  ULONG VsyncRateDenominator;
   BOOLEAN DisplayActive;
   BOOLEAN SourceVisible;
   ULONG CommittedWidth;

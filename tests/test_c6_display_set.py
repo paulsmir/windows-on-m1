@@ -42,6 +42,31 @@ class C6DisplaySet(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("display_topology_test: OK", run.stdout)
 
+    def test_vsync_period_is_a_run_time_value(self):
+        """Step 2: the panel rate set at run time reproduces the constant-rate
+        periods and deadlines exactly; other rates give their own grid."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "display_vsync_rate_test"
+            subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", "-I", str(ROOT / "drivers/apple-agx/shared/include"),
+                            str(DRIVER / "tests/display_vsync_rate_test.c"), "-o", str(binary)],
+                           cwd=ROOT, check=True)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("display_vsync_rate_test: OK", run.stdout)
+
+    def test_modes_and_rate_come_from_the_display_provider(self):
+        display = (DRIVER / "src/display.c").read_text()
+        self.assertNotIn("APPLE_AGX_SCANOUT_J313", display[:display.index("AdmissionDdiSetVidPnSourceAddress(")])
+        self.assertNotIn("AdmissionScanoutSourceModeAt(", display)
+        self.assertNotIn("AdmissionScanoutResolveScaling(", display)
+        self.assertNotIn("266630000", display)
+        scanout = (DRIVER / "src/scanout_windows.c").read_text()
+        self.assertIn("AppleAgxVsyncSetRate(&runtime->Timeline, display->VsyncRateNumerator,", scanout)
+        self.assertNotIn("RateNumerator = APPLE_AGX_VSYNC_RATE_NUMERATOR", scanout)
+        mpo = (DRIVER / "src/mpo_windows.c").read_text()
+        self.assertNotIn("APPLE_AGX_VSYNC_RATE_NUMERATOR", mpo)
+
     def test_display_state_lives_only_in_the_display(self):
         header = (DRIVER / "include/render_admission.h").read_text()
         display = struct_body(header, "ADMISSION_DISPLAY")
@@ -64,6 +89,7 @@ class C6DisplaySet(unittest.TestCase):
                               path.name)
         project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
         self.assertIn('<ClCompile Include="src\\display_topology.c" />', project)
+        self.assertIn('<ClCompile Include="src\\display_fixed_panel.c" />', project)
         lifecycle = (DRIVER / "src/lifecycle.c").read_text()
         self.assertIn("AdmissionDisplayInitialize(context, ADMISSION_BROKER_PAGE_DISPLAYS);", lifecycle)
 

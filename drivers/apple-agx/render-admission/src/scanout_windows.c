@@ -644,13 +644,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
   KeInitializeDpc(&runtime->VsyncDpc, AdmissionScanoutTimerDpc, runtime);
   runtime->Timeline.Running = APPLE_AGX_SCANOUT_TRUE;
   runtime->Timeline.Enabled = APPLE_AGX_SCANOUT_TRUE;
+  /* C6 step 2: the display's run-time refresh (its mode provider). */
+  AppleAgxVsyncSetRate(&runtime->Timeline, display->VsyncRateNumerator,
+                       display->VsyncRateDenominator);
   runtime->VsyncNotifyEnabled = 1;
   runtime->VsyncReceipt.Magic = APPLE_AGX_VSYNC_QUERY_MAGIC;
   runtime->VsyncReceipt.Version = 1u;
   runtime->VsyncReceipt.Bytes = sizeof(runtime->VsyncReceipt);
   runtime->VsyncReceipt.Generation = Context->Win32BootGeneration;
-  runtime->VsyncReceipt.RateNumerator = APPLE_AGX_VSYNC_RATE_NUMERATOR;
-  runtime->VsyncReceipt.RateDenominator = APPLE_AGX_VSYNC_RATE_DENOMINATOR;
+  runtime->VsyncReceipt.RateNumerator = display->VsyncRateNumerator;
+  runtime->VsyncReceipt.RateDenominator = display->VsyncRateDenominator;
 #if defined(APPLE_AGX_VISIBLE_AGX_QUALIFICATION)
   KeInitializeSpinLock(&runtime->LeaseLock);
   AdmissionDisplayOutputLeaseInitialize(&runtime->ActiveLease);

@@ -1466,9 +1466,14 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitDpcStart(ADMISSION_CONTEXT *Contex
   {
     LARGE_INTEGER f;
     (void)KeQueryPerformanceCounter(&f);
-    /* Period from the panel rate (fixed 16.16 Hz, apple_agx_vsync.h). */
-    display->MpoPeriodQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * 65536ULL) /
-                                       APPLE_AGX_VSYNC_RATE_NUMERATOR);
+    /* C6 step 2: the period of the display's run-time refresh
+     * (Numerator / Denominator Hz; the panel: 3932151 / 65536). */
+    display->MpoPeriodQpc =
+        display->VsyncRateNumerator == 0u
+            ? 0
+            : (LONGLONG)(((ULONGLONG)f.QuadPart *
+                          (ULONGLONG)display->VsyncRateDenominator) /
+                         (ULONGLONG)display->VsyncRateNumerator);
     display->MpoLeadQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * display->MpoLeadUs) /
                                      1000000ULL);
     Context->Mpo.H3LeadUs = (LONG)display->MpoLeadUs;

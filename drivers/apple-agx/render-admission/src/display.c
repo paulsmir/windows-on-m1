@@ -6,8 +6,87 @@ C_ASSERT(sizeof(DXGKARG_UPDATEMONITORLINKINFO) == 16);
  * count and the identity binding; nothing else writes them yet. */
 _Use_decl_annotations_ VOID AdmissionDisplayInitialize(
     ADMISSION_CONTEXT *Context, ULONG Count) {
+  ULONG index;
+  ADMISSION_DISPLAY *display;
   AdmissionDisplayBindingIdentity(&Context->Binding, Count);
   Context->ScanoutBrokerDisplay = 0u;
+  /* C6 step 2: every display's modes come from its provider (the fixed
+   * panel table while each display is a fixed-panel broker instance), its
+   * vsync period from the same provider at run time. */
+  for (index = 0u; index < AdmissionDisplayCount(Context); ++index) {
+    display = &Context->Display[index];
+    display->Modes = &AdmissionFixedPanelModeProvider;
+    display->Modes->VsyncRate(Context, index, &display->VsyncRateNumerator,
+                              &display->VsyncRateDenominator);
+  }
+}
+
+/* C6 step 2: the mode provider of target Target (NULL beyond the count). */
+static const ADMISSION_DISPLAY_MODE_PROVIDER *AdmissionDisplayModes(
+    ADMISSION_CONTEXT *Context, ULONG Target) {
+  ADMISSION_DISPLAY *display = AdmissionDisplayAt(Context, Target);
+  return display == NULL ? NULL : display->Modes;
+}
+
+static BOOLEAN AdmissionDisplayModeAt(ADMISSION_CONTEXT *Context, ULONG Target,
+                                      ULONG Index, ULONG *Width, ULONG *Height,
+                                      ULONG *Stride) {
+  const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+      AdmissionDisplayModes(Context, Target);
+  *Width = 0u;
+  *Height = 0u;
+  *Stride = 0u;
+  return modes != NULL &&
+                 modes->SourceModeAt(Context, Target, Index, Width, Height,
+                                     Stride)
+             ? TRUE
+             : FALSE;
+}
+
+static BOOLEAN AdmissionDisplayModeSupported(ADMISSION_CONTEXT *Context,
+                                             ULONG Target, ULONG Width,
+                                             ULONG Height, ULONG Stride) {
+  const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+      AdmissionDisplayModes(Context, Target);
+  return modes != NULL &&
+                 modes->SourceModeSupported(Context, Target, Width, Height,
+                                            Stride)
+             ? TRUE
+             : FALSE;
+}
+
+static ULONG AdmissionDisplayModeScalingSupport(ADMISSION_CONTEXT *Context,
+                                                ULONG Target, ULONG Width,
+                                                ULONG Height) {
+  const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+      AdmissionDisplayModes(Context, Target);
+  return modes == NULL ? 0u
+                       : modes->ScalingSupport(Context, Target, Width, Height);
+}
+
+static BOOLEAN AdmissionDisplayModeResolveScaling(
+    ADMISSION_CONTEXT *Context, ULONG Target, ULONG Width, ULONG Height,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING Requested,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING *Resolved) {
+  const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+      AdmissionDisplayModes(Context, Target);
+  *Resolved = D3DKMDT_VPPS_UNINITIALIZED;
+  return modes != NULL &&
+                 modes->ResolveScaling(Context, Target, Width, Height,
+                                       Requested, Resolved)
+             ? TRUE
+             : FALSE;
+}
+
+/* The native signal of Target; all zero without a provider. */
+static VOID AdmissionDisplayNativeSignal(ADMISSION_CONTEXT *Context,
+                                         ULONG Target,
+                                         D3DKMDT_VIDEO_SIGNAL_INFO *Signal) {
+  const ADMISSION_DISPLAY_MODE_PROVIDER *modes =
+      AdmissionDisplayModes(Context, Target);
+  RtlZeroMemory(Signal, sizeof(*Signal));
+  if (modes != NULL)
+    modes->NativeSignal(Context, Target, Signal);
 }
 
 _Use_decl_annotations_ ULONG AdmissionDisplayCount(ADMISSION_CONTEXT *Context) {
@@ -41,14 +120,19 @@ _Use_decl_annotations_ VOID AdmissionDisplaySeedInherited(
     ADMISSION_CONTEXT *Context) {
   ULONG index;
   ADMISSION_DISPLAY *display;
+  ADMISSION_DISPLAY_MODE mode;
   for (index = 0u; index < AdmissionDisplayCount(Context); ++index) {
     display = &Context->Display[index];
+    if (display->Modes == NULL)
+      continue;
+    RtlZeroMemory(&mode, sizeof(mode));
+    display->Modes->InheritedMode(Context, index, &mode);
     display->DisplayActive = TRUE;
     display->SourceVisible = TRUE;
-    display->CommittedWidth = APPLE_AGX_SCANOUT_J313_WIDTH;
-    display->CommittedHeight = APPLE_AGX_SCANOUT_J313_HEIGHT;
-    display->CommittedStride = APPLE_AGX_SCANOUT_J313_STRIDE;
-    display->CommittedFormat = D3DDDIFMT_A8R8G8B8;
+    display->CommittedWidth = mode.Width;
+    display->CommittedHeight = mode.Height;
+    display->CommittedStride = mode.Stride;
+    display->CommittedFormat = mode.Format;
     display->CommittedScaling = (ULONG)D3DKMDT_VPPS_IDENTITY;
   }
 }
@@ -77,24 +161,6 @@ _Use_decl_annotations_ ULONG AdmissionDisplayIndex(
     if (&Context->Display[index] == Display)
       return index;
   return ADMISSION_DISPLAY_UNBOUND;
-}
-
-/* Fixed J313 mode2 measured from the retained DCP owner in EXP495.
- * Active2560x1600,total2642x1682; fixed16:16 refresh3932151 derives266630kHz
- * at the reference clock precision. This describes the inherited mode only. */
-static VOID AdmissionFillPanelSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *Signal) {
-  RtlZeroMemory(Signal, sizeof(*Signal));
-  Signal->VideoStandard = D3DKMDT_VSS_OTHER;
-  Signal->ActiveSize.cx = 2560u;
-  Signal->ActiveSize.cy = 1600u;
-  Signal->TotalSize.cx = 2642u;
-  Signal->TotalSize.cy = 1682u;
-  Signal->PixelRate = 266630000ULL;
-  Signal->HSyncFreq.Numerator = 266630000u;
-  Signal->HSyncFreq.Denominator = 2642u;
-  Signal->VSyncFreq.Numerator = 266630000u;
-  Signal->VSyncFreq.Denominator = 2642u * 1682u;
-  Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateMonitorLinkInfo(
@@ -246,17 +312,19 @@ static VOID AdmissionDisplayRingRecord(ADMISSION_CONTEXT *Context, ULONG Kind,
     ULONG Flags, ULONG Detail, ULONGLONG Address, ULONGLONG Allocation);
 
 /* rc106: the panel target keeps its native timing; the source mode set is
- * the scanout's offered list (native only unless the broker scales).  A
- * pinned source mode must be one of them. */
+ * the display's offered list (native only unless the broker scales).  A
+ * pinned source mode must be one of them.  C6: Target is the display the
+ * path drives; its mode provider answers. */
 static BOOLEAN AdmissionDisplaySourceModeOffered(
-    ADMISSION_CONTEXT *Context, CONST D3DKMDT_VIDPN_SOURCE_MODE *Mode) {
+    ADMISSION_CONTEXT *Context, ULONG Target,
+    CONST D3DKMDT_VIDPN_SOURCE_MODE *Mode) {
   return Mode->Type == D3DKMDT_RMT_GRAPHICS &&
          Mode->Format.Graphics.VisibleRegionSize.cx ==
              Mode->Format.Graphics.PrimSurfSize.cx &&
          Mode->Format.Graphics.VisibleRegionSize.cy ==
              Mode->Format.Graphics.PrimSurfSize.cy &&
-         AdmissionScanoutSourceModeSupported(
-             Context, (ULONG)Mode->Format.Graphics.PrimSurfSize.cx,
+         AdmissionDisplayModeSupported(
+             Context, Target, (ULONG)Mode->Format.Graphics.PrimSurfSize.cx,
              (ULONG)Mode->Format.Graphics.PrimSurfSize.cy,
              (ULONG)Mode->Format.Graphics.Stride) &&
          AdmissionScanoutFormatSupported(
@@ -267,21 +335,22 @@ static BOOLEAN AdmissionDisplaySourceModeOffered(
 /* TRUE when Scaling (any D3DKMDT_VPPS value) can be committed with the
  * pinned source mode, or with some offered mode when none is pinned. */
 static BOOLEAN AdmissionDisplayScalingCofunctional(
-    ADMISSION_CONTEXT *Context, CONST D3DKMDT_VIDPN_SOURCE_MODE *Pinned,
+    ADMISSION_CONTEXT *Context, ULONG Target,
+    CONST D3DKMDT_VIDPN_SOURCE_MODE *Pinned,
     D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling) {
   D3DKMDT_VIDPN_PRESENT_PATH_SCALING resolved = D3DKMDT_VPPS_UNINITIALIZED;
   ULONG index, width, height, stride;
   if (Pinned != NULL)
-    return AdmissionDisplaySourceModeOffered(Context, Pinned) &&
-           AdmissionScanoutResolveScaling(
-               Context, (ULONG)Pinned->Format.Graphics.PrimSurfSize.cx,
+    return AdmissionDisplaySourceModeOffered(Context, Target, Pinned) &&
+           AdmissionDisplayModeResolveScaling(
+               Context, Target, (ULONG)Pinned->Format.Graphics.PrimSurfSize.cx,
                (ULONG)Pinned->Format.Graphics.PrimSurfSize.cy, Scaling,
                &resolved);
-  for (index = 0u;
-       AdmissionScanoutSourceModeAt(Context, index, &width, &height, &stride);
+  for (index = 0u; AdmissionDisplayModeAt(Context, Target, index, &width,
+                                          &height, &stride);
        ++index) {
-    if (AdmissionScanoutResolveScaling(Context, width, height, Scaling,
-                                       &resolved))
+    if (AdmissionDisplayModeResolveScaling(Context, Target, width, height,
+                                           Scaling, &resolved))
       return TRUE;
   }
   return FALSE;
@@ -291,18 +360,21 @@ static BOOLEAN AdmissionDisplayScalingCofunctional(
  * while the source is unpinned (WDK: identity only at equal source and
  * target size, centered/stretched/aspect-ratio only below it). */
 static ULONG AdmissionDisplayScalingSupport(
-    ADMISSION_CONTEXT *Context, CONST D3DKMDT_VIDPN_SOURCE_MODE *Pinned) {
+    ADMISSION_CONTEXT *Context, ULONG Target,
+    CONST D3DKMDT_VIDPN_SOURCE_MODE *Pinned) {
   ULONG index, width, height, stride, support = 0u;
   if (Pinned != NULL)
-    return AdmissionDisplaySourceModeOffered(Context, Pinned)
-               ? AdmissionScanoutScalingSupport(
-                     Context, (ULONG)Pinned->Format.Graphics.PrimSurfSize.cx,
+    return AdmissionDisplaySourceModeOffered(Context, Target, Pinned)
+               ? AdmissionDisplayModeScalingSupport(
+                     Context, Target,
+                     (ULONG)Pinned->Format.Graphics.PrimSurfSize.cx,
                      (ULONG)Pinned->Format.Graphics.PrimSurfSize.cy)
                : 0u;
-  for (index = 0u;
-       AdmissionScanoutSourceModeAt(Context, index, &width, &height, &stride);
+  for (index = 0u; AdmissionDisplayModeAt(Context, Target, index, &width,
+                                          &height, &stride);
        ++index)
-    support |= AdmissionScanoutScalingSupport(Context, width, height);
+    support |= AdmissionDisplayModeScalingSupport(Context, Target, width,
+                                                  height);
   return support;
 }
 
@@ -323,41 +395,59 @@ static VOID AdmissionDisplayFillScalingSupport(
  * source modes and pins a target mode with that signal; a scaled laptop mode
  * is therefore also a target (and monitor) mode of its own size, which the
  * driver fits into the native panel like a panel fitter.  Its signal is the
- * mode's active size on the panel's blanking and refresh rate. */
-static VOID AdmissionFillScaledSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *Signal,
+ * mode's active size on the native blanking and refresh rate.  C6: the
+ * native signal is the display's (mode provider); the native blanking is
+ * kept, VSync stays native and HSync = native pixel rate * total height /
+ * native total pixels, so the panel gets exactly the rc110 signals
+ * (test_rc106: test_provider_numbers_are_the_rc110_constants). */
+static VOID AdmissionFillScaledSignalInfo(ADMISSION_CONTEXT *Context,
+                                          ULONG Target,
+                                          D3DKMDT_VIDEO_SIGNAL_INFO *Signal,
                                           ULONG Width, ULONG Height) {
-  ULONGLONG hsync;
-  AdmissionFillPanelSignalInfo(Signal);
-  if (Width == APPLE_AGX_SCANOUT_J313_WIDTH &&
-      Height == APPLE_AGX_SCANOUT_J313_HEIGHT)
+  ULONGLONG hsync, nativeTotal;
+  ULONG blankWidth, blankHeight;
+  AdmissionDisplayNativeSignal(Context, Target, Signal);
+  if (Width == (ULONG)Signal->ActiveSize.cx &&
+      Height == (ULONG)Signal->ActiveSize.cy)
     return;
+  blankWidth = (ULONG)Signal->TotalSize.cx - (ULONG)Signal->ActiveSize.cx;
+  blankHeight = (ULONG)Signal->TotalSize.cy - (ULONG)Signal->ActiveSize.cy;
+  nativeTotal =
+      (ULONGLONG)Signal->TotalSize.cx * (ULONGLONG)Signal->TotalSize.cy;
   Signal->ActiveSize.cx = Width;
   Signal->ActiveSize.cy = Height;
-  Signal->TotalSize.cx = Width + 82u;
-  Signal->TotalSize.cy = Height + 82u;
-  /* VSyncFreq stays the panel's exact 266630000 / (2642 * 1682) Hz. */
-  hsync = (266630000ULL * (ULONGLONG)Signal->TotalSize.cy) /
-          (2642ULL * 1682ULL);
+  Signal->TotalSize.cx = Width + blankWidth;
+  Signal->TotalSize.cy = Height + blankHeight;
+  /* VSyncFreq stays the native one. */
+  hsync = nativeTotal == 0ULL
+              ? 0ULL
+              : (Signal->PixelRate * (ULONGLONG)Signal->TotalSize.cy) /
+                    nativeTotal;
   Signal->HSyncFreq.Numerator = (UINT)hsync;
   Signal->HSyncFreq.Denominator = 1u;
   Signal->PixelRate = hsync * (ULONGLONG)Signal->TotalSize.cx;
 }
 
-static BOOLEAN AdmissionDisplayTargetIsNative(ULONG Width, ULONG Height) {
-  return Width == APPLE_AGX_SCANOUT_J313_WIDTH &&
-                 Height == APPLE_AGX_SCANOUT_J313_HEIGHT
+static BOOLEAN AdmissionDisplayTargetIsNative(ADMISSION_CONTEXT *Context,
+                                              ULONG Target, ULONG Width,
+                                              ULONG Height) {
+  D3DKMDT_VIDEO_SIGNAL_INFO native;
+  AdmissionDisplayNativeSignal(Context, Target, &native);
+  return Width == (ULONG)native.ActiveSize.cx &&
+                 Height == (ULONG)native.ActiveSize.cy
              ? TRUE
              : FALSE;
 }
 
 /* A pinned target mode is the native signal or an offered scaled size. */
 static BOOLEAN AdmissionDisplayTargetOffered(
-    ADMISSION_CONTEXT *Context, CONST D3DKMDT_VIDPN_TARGET_MODE *Target,
-    ULONG *Width, ULONG *Height) {
-  *Width = (ULONG)Target->VideoSignalInfo.ActiveSize.cx;
-  *Height = (ULONG)Target->VideoSignalInfo.ActiveSize.cy;
-  return AdmissionScanoutSourceModeSupported(Context, *Width, *Height,
-                                             *Width * 4u);
+    ADMISSION_CONTEXT *Context, ULONG Target,
+    CONST D3DKMDT_VIDPN_TARGET_MODE *TargetMode, ULONG *Width,
+    ULONG *Height) {
+  *Width = (ULONG)TargetMode->VideoSignalInfo.ActiveSize.cx;
+  *Height = (ULONG)TargetMode->VideoSignalInfo.ActiveSize.cy;
+  return AdmissionDisplayModeSupported(Context, Target, *Width, *Height,
+                                       *Width * 4u);
 }
 
 /* The path transforms that mean identity for a scaled target: the driver
@@ -372,32 +462,35 @@ static BOOLEAN AdmissionDisplayIdentityRequested(
              : FALSE;
 }
 
-/* The 0->0 path is supported when: the target is unpinned or native and the
- * source/scaling pair follows the rc106 rules; or the target is a scaled
- * size, the source (if pinned) has exactly that size and the transform is
- * identity. */
+/* A path to Target is supported when: the target is unpinned or native and
+ * the source/scaling pair follows the rc106 rules; or the target is a
+ * scaled size, the source (if pinned) has exactly that size and the
+ * transform is identity. */
 static BOOLEAN AdmissionDisplayPathSupported(
-    ADMISSION_CONTEXT *Context, CONST D3DKMDT_VIDPN_SOURCE_MODE *Source,
-    CONST D3DKMDT_VIDPN_TARGET_MODE *Target,
+    ADMISSION_CONTEXT *Context, ULONG Target,
+    CONST D3DKMDT_VIDPN_SOURCE_MODE *Source,
+    CONST D3DKMDT_VIDPN_TARGET_MODE *TargetMode,
     D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling) {
   ULONG targetWidth = 0u, targetHeight = 0u;
-  if (Target != NULL) {
-    if (!AdmissionDisplayTargetOffered(Context, Target, &targetWidth,
-                                       &targetHeight))
+  if (TargetMode != NULL) {
+    if (!AdmissionDisplayTargetOffered(Context, Target, TargetMode,
+                                       &targetWidth, &targetHeight))
       return FALSE;
-    if (!AdmissionDisplayTargetIsNative(targetWidth, targetHeight)) {
+    if (!AdmissionDisplayTargetIsNative(Context, Target, targetWidth,
+                                        targetHeight)) {
       if (Source != NULL &&
-          (!AdmissionDisplaySourceModeOffered(Context, Source) ||
+          (!AdmissionDisplaySourceModeOffered(Context, Target, Source) ||
            (ULONG)Source->Format.Graphics.PrimSurfSize.cx != targetWidth ||
            (ULONG)Source->Format.Graphics.PrimSurfSize.cy != targetHeight))
         return FALSE;
       return AdmissionDisplayIdentityRequested(Scaling);
     }
   }
-  return AdmissionDisplayScalingCofunctional(Context, Source, Scaling);
+  return AdmissionDisplayScalingCofunctional(Context, Target, Source, Scaling);
 }
 
 static NTSTATUS AdmissionDisplayAddTargetMode(
+    ADMISSION_CONTEXT *Context, ULONG Target,
     CONST DXGK_VIDPNTARGETMODESET_INTERFACE *TargetSetInterface,
     D3DKMDT_HVIDPNTARGETMODESET TargetSet, ULONG Width, ULONG Height) {
   D3DKMDT_VIDPN_TARGET_MODE *targetMode = NULL;
@@ -408,10 +501,12 @@ static NTSTATUS AdmissionDisplayAddTargetMode(
   /* The manager initializes Id and the V1 MinimumVSyncFreq sentinel.
    * Clearing the whole WDDM2.9+ object turns that sentinel into an
    * unsupported minimum-refresh request. Only fill our mode fields. */
-  AdmissionFillScaledSignalInfo(&targetMode->VideoSignalInfo, Width, Height);
-  targetMode->Preference = AdmissionDisplayTargetIsNative(Width, Height)
-                               ? D3DKMDT_MP_PREFERRED
-                               : D3DKMDT_MP_NOTPREFERRED;
+  AdmissionFillScaledSignalInfo(Context, Target, &targetMode->VideoSignalInfo,
+                                Width, Height);
+  targetMode->Preference =
+      AdmissionDisplayTargetIsNative(Context, Target, Width, Height)
+          ? D3DKMDT_MP_PREFERRED
+          : D3DKMDT_MP_NOTPREFERRED;
   status = TargetSetInterface->pfnAddMode(TargetSet, targetMode);
   if (!NT_SUCCESS(status))
     (void)TargetSetInterface->pfnReleaseModeInfo(TargetSet, targetMode);
@@ -521,7 +616,7 @@ static NTSTATUS AdmissionIsSupportedVidPnImpl(
       goto Exit;
     status = STATUS_SUCCESS;
     IsSupportedVidPn->IsVidPnSupported = AdmissionDisplayPathSupported(
-        context, pinnedSourceMode, pinnedTargetMode,
+        context, path->VidPnTargetId, pinnedSourceMode, pinnedTargetMode,
         path->ContentTransformation.Scaling);
   } else if (NT_SUCCESS(status)) {
     status = STATUS_SUCCESS;
@@ -636,12 +731,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
     if (!NT_SUCCESS(status))
       goto Exit;
     if (pinnedTargetMode != NULL) {
-      if (!AdmissionDisplayTargetOffered(context, pinnedTargetMode,
-                                         &targetWidth, &targetHeight)) {
+      if (!AdmissionDisplayTargetOffered(context, path->VidPnTargetId,
+                                         pinnedTargetMode, &targetWidth,
+                                         &targetHeight)) {
         status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
         goto Exit;
       }
-      targetScaled = !AdmissionDisplayTargetIsNative(targetWidth, targetHeight);
+      targetScaled = !AdmissionDisplayTargetIsNative(
+          context, path->VidPnTargetId, targetWidth, targetHeight);
     }
   }
 
@@ -674,16 +771,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
      * it (the same resolution IsSupportedVidPn applies).  rc110: a scaled
      * target takes the one source of its size. */
     for (modeIndex = 0u;
-         AdmissionScanoutSourceModeAt(context, modeIndex, &modeWidth,
-                                      &modeHeight, &modeStride);
+         AdmissionDisplayModeAt(context, path->VidPnTargetId, modeIndex,
+                                &modeWidth, &modeHeight, &modeStride);
          ++modeIndex) {
       if (targetScaled) {
         if (modeWidth != targetWidth || modeHeight != targetHeight ||
             !AdmissionDisplayIdentityRequested(
                 path->ContentTransformation.Scaling))
           continue;
-      } else if (!AdmissionScanoutResolveScaling(
-                     context, modeWidth, modeHeight,
+      } else if (!AdmissionDisplayModeResolveScaling(
+                     context, path->VidPnTargetId, modeWidth, modeHeight,
                      path->ContentTransformation.Scaling, &resolvedScaling)) {
         continue;
       }
@@ -729,11 +826,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
     /* The native signal (preferred) and, with a scaling broker, one target
      * of every offered size (rc110). */
     for (modeIndex = 0u;
-         AdmissionScanoutSourceModeAt(context, modeIndex, &modeWidth,
-                                      &modeHeight, &modeStride);
+         AdmissionDisplayModeAt(context, path->VidPnTargetId, modeIndex,
+                                &modeWidth, &modeHeight, &modeStride);
          ++modeIndex) {
-      status = AdmissionDisplayAddTargetMode(targetSetInterface, targetSet,
-                                             modeWidth, modeHeight);
+      status = AdmissionDisplayAddTargetMode(
+          context, path->VidPnTargetId, targetSetInterface, targetSet,
+          modeWidth, modeHeight);
       if (!NT_SUCCESS(status))
         goto Exit;
       ++offeredTargets;
@@ -758,6 +856,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
         scalingSupport =
             pinnedSourceMode == NULL ||
                     (AdmissionDisplaySourceModeOffered(context,
+                                                       path->VidPnTargetId,
                                                        pinnedSourceMode) &&
                      (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx ==
                          targetWidth &&
@@ -766,8 +865,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
                 ? (1u << (ULONG)D3DKMDT_VPPS_IDENTITY)
                 : 0u;
       else
-        scalingSupport = AdmissionDisplayScalingSupport(context,
-                                                        pinnedSourceMode);
+        scalingSupport = AdmissionDisplayScalingSupport(
+            context, path->VidPnTargetId, pinnedSourceMode);
       if (scalingSupport == 0u) {
         status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
         goto Exit;
@@ -1010,7 +1109,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
   }
   /* rc106: any offered source mode; the panel target stays native. */
   if (pinnedSourceMode == NULL ||
-      !AdmissionDisplaySourceModeOffered(context, pinnedSourceMode)) {
+      !AdmissionDisplaySourceModeOffered(
+          context, AdmissionDisplayIndex(context, display),
+          pinnedSourceMode)) {
     status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     goto Exit;
   }
@@ -1034,8 +1135,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
   if (!NT_SUCCESS(status))
     goto Exit;
   if (pinnedTargetMode != NULL) {
-    if (!AdmissionDisplayTargetOffered(context, pinnedTargetMode,
-                                       &targetWidth, &targetHeight)) {
+    if (!AdmissionDisplayTargetOffered(context, path->VidPnTargetId,
+                                       pinnedTargetMode, &targetWidth,
+                                       &targetHeight)) {
       status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
       goto Exit;
     }
@@ -1045,7 +1147,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
                         (LONG)targetHeight);
   }
   if (pinnedTargetMode != NULL &&
-      !AdmissionDisplayTargetIsNative(targetWidth, targetHeight)) {
+      !AdmissionDisplayTargetIsNative(context, path->VidPnTargetId,
+                                      targetWidth, targetHeight)) {
     if ((ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx !=
             targetWidth ||
         (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cy !=
@@ -1058,8 +1161,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
     scaling = D3DKMDT_VPPS_IDENTITY;
     panelScaling = D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
   } else {
-    if (!AdmissionScanoutResolveScaling(
-            context, (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx,
+    if (!AdmissionDisplayModeResolveScaling(
+            context, path->VidPnTargetId,
+            (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx,
             (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cy,
             path->ContentTransformation.Scaling, &scaling)) {
       status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
@@ -1158,7 +1262,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRecommendMonitorModes(
   NTSTATUS status = STATUS_SUCCESS;
 
   if (context == NULL || !context->Started || RecommendMonitorModes == NULL ||
-      RecommendMonitorModes->VideoPresentTargetId != 0 ||
+      AdmissionDisplayAt(context,
+                         RecommendMonitorModes->VideoPresentTargetId) == NULL ||
       RecommendMonitorModes->pMonitorSourceModeSetInterface == NULL ||
       RecommendMonitorModes->pMonitorSourceModeSetInterface
               ->pfnCreateNewModeInfo == NULL ||
@@ -1172,7 +1277,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRecommendMonitorModes(
    * offered laptop size as a monitor mode of its own (rc110): Windows lists
    * a fixed panel's modes from this set. */
   for (index = 0u;
-       AdmissionScanoutSourceModeAt(context, index, &width, &height, &stride);
+       AdmissionDisplayModeAt(context,
+                              RecommendMonitorModes->VideoPresentTargetId,
+                              index, &width, &height, &stride);
        ++index) {
     status = RecommendMonitorModes->pMonitorSourceModeSetInterface
                  ->pfnCreateNewModeInfo(
@@ -1181,10 +1288,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRecommendMonitorModes(
     if (!NT_SUCCESS(status))
       break;
     RtlZeroMemory(monitorMode, sizeof(*monitorMode));
-    AdmissionFillScaledSignalInfo(&monitorMode->VideoSignalInfo, width,
+    AdmissionFillScaledSignalInfo(context,
+                                  RecommendMonitorModes->VideoPresentTargetId,
+                                  &monitorMode->VideoSignalInfo, width,
                                   height);
     monitorMode->Origin = D3DKMDT_MCO_DRIVER;
-    monitorMode->Preference = AdmissionDisplayTargetIsNative(width, height)
+    monitorMode->Preference =
+        AdmissionDisplayTargetIsNative(
+            context, RecommendMonitorModes->VideoPresentTargetId, width,
+            height)
                                   ? D3DKMDT_MP_PREFERRED
                                   : D3DKMDT_MP_NOTPREFERRED;
     monitorMode->ColorBasis = D3DKMDT_CB_SRGB;
@@ -1349,9 +1461,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
   if (SetVidPnSourceAddress != NULL && context->Started &&
       SetVidPnSourceAddress->hAllocation != NULL &&
       display != NULL &&
-      AdmissionScanoutSourceModeSupported(context, display->CommittedWidth,
-                                          display->CommittedHeight,
-                                          display->CommittedStride) &&
+      AdmissionDisplayModeSupported(context,
+                                    AdmissionDisplayIndex(context, display),
+                                    display->CommittedWidth,
+                                    display->CommittedHeight,
+                                    display->CommittedStride) &&
       AdmissionScanoutFormatSupported(context, display->CommittedFormat)) {
     if (receipt != NULL)
       receipt->QueueCalled = 1u;

@@ -222,6 +222,11 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         seed = self.read("src/display.c")
         seed = seed[seed.index("VOID AdmissionDisplaySeedInherited("):]
         seed = seed[:seed.index("\n}\n")]
+        self.assertIn("display->Modes->InheritedMode(Context, index, &mode);", seed)
+        # C6 step 2: the panel's inherited mode is the fixed-panel provider's.
+        seed = self.read("src/display_fixed_panel.c")
+        seed = seed[seed.index("static VOID AdmissionFixedPanelInheritedMode("):]
+        seed = seed[:seed.index("\n}\n")]
         self.assertIn("APPLE_AGX_SCANOUT_J313_WIDTH", seed)
         self.assertIn("APPLE_AGX_SCANOUT_J313_HEIGHT", seed)
         self.assertIn("APPLE_AGX_SCANOUT_J313_STRIDE", seed)
@@ -346,7 +351,8 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertEqual(display.count("pfnCreateNewModeInfo(SourceSet, &sourceMode)"), 1)
         self.assertNotIn("RtlZeroMemory(targetMode", display)
         self.assertIn("Format.Graphics.Stride = Stride", display)
-        self.assertIn("AdmissionScanoutSourceModeAt(context, modeIndex", display)
+        # C6 step 2: the modes of the path's display come from its provider.
+        self.assertIn("AdmissionDisplayModeAt(context, path->VidPnTargetId, modeIndex", display)
         self.assertIn("D3DKMDT_VPPS_IDENTITY", display)
         self.assertIn("D3DKMDT_VPPR_IDENTITY", display)
         self.assertIn("STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN", display)

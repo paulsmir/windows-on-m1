@@ -28,11 +28,17 @@ def extract(source, name):
 
 DISPLAY_FUNCTIONS = (
     "AdmissionDisplayInitialize",
+    "AdmissionDisplayModes",
+    "AdmissionDisplayModeAt",
+    "AdmissionDisplayModeSupported",
+    "AdmissionDisplayModeScalingSupport",
+    "AdmissionDisplayModeResolveScaling",
+    "AdmissionDisplayNativeSignal",
     "AdmissionDisplayCount",
     "AdmissionDisplayAt",
     "AdmissionDisplayForSource",
     "AdmissionDisplayScanoutOwner",
-    "AdmissionFillPanelSignalInfo",
+    "AdmissionDisplayIndex",
     "AdmissionDisplaySourceModeOffered",
     "AdmissionDisplayScalingCofunctional",
     "AdmissionFillScaledSignalInfo",
@@ -49,6 +55,17 @@ DISPLAY_FUNCTIONS = (
     "AdmissionDdiEnumVidPnCofuncModality",
     "AdmissionDdiCommitVidPn",
     "AdmissionDdiUpdateActiveVidPnPresentPath",
+)
+# C6 step 2: the fixed-panel mode provider (display_fixed_panel.c).
+PROVIDER_FUNCTIONS = (
+    "AdmissionFillPanelSignalInfo",
+    "AdmissionFixedPanelSourceModeAt",
+    "AdmissionFixedPanelSourceModeSupported",
+    "AdmissionFixedPanelScalingSupport",
+    "AdmissionFixedPanelResolveScaling",
+    "AdmissionFixedPanelNativeSignal",
+    "AdmissionFixedPanelInheritedMode",
+    "AdmissionFixedPanelVsyncRate",
 )
 SCANOUT_FUNCTIONS = (
     "AdmissionScanoutDisplay",
@@ -70,6 +87,7 @@ SHIM = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "apple_agx_fixed_panel.h"
+#include "apple_agx_vsync.h"
 #include "display_topology.h"
 
 #define _Use_decl_annotations_
@@ -285,8 +303,13 @@ typedef int32_t LONG;
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 RECEIPT_STRUCT
+typedef enum { D3DKMDT_VOT_INTERNAL = 0x80000000 } D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY;
+typedef enum { HpdAwarenessInterruptible = 3 } DXGK_CHILD_DEVICE_HPD_AWARENESS;
+PROVIDER_TYPES
 typedef struct {
   void *ScanoutRuntime;
+  const ADMISSION_DISPLAY_MODE_PROVIDER *Modes;
+  ULONG VsyncRateNumerator, VsyncRateDenominator;
   BOOLEAN DisplayActive, SourceVisible;
   ULONG CommittedWidth, CommittedHeight, CommittedStride;
   D3DDDIFORMAT CommittedFormat;
@@ -308,6 +331,8 @@ ULONG AdmissionDisplayCount(ADMISSION_CONTEXT *);
 ADMISSION_DISPLAY *AdmissionDisplayAt(ADMISSION_CONTEXT *, ULONG);
 ADMISSION_DISPLAY *AdmissionDisplayForSource(ADMISSION_CONTEXT *, ULONG);
 ADMISSION_DISPLAY *AdmissionDisplayScanoutOwner(ADMISSION_CONTEXT *);
+ULONG AdmissionDisplayIndex(ADMISSION_CONTEXT *, const ADMISSION_DISPLAY *);
+extern const ADMISSION_DISPLAY_MODE_PROVIDER AdmissionFixedPanelModeProvider;
 static void AdmissionDisplayRingRecord(ADMISSION_CONTEXT *Context, ULONG Kind,
     ULONG Flags, ULONG Detail, ULONGLONG Address, ULONGLONG Allocation) {
   (void)Context; (void)Kind; (void)Flags; (void)Detail; (void)Address;
@@ -966,7 +991,78 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
   done(v);
 }
 
+/* C6 step 2: the numbers Windows sees come through the display's mode
+ * provider; they must equal, field for field, the rc110 constants the
+ * driver used before (the reference below is the removed display.c code).
+ * The display's run-time vsync rate is the 16.16 panel constant. */
+static void reference_signal(D3DKMDT_VIDEO_SIGNAL_INFO *s, ULONG w, ULONG h) {
+  uint64_t hsync;
+  memset(s, 0, sizeof(*s));
+  s->VideoStandard = D3DKMDT_VSS_OTHER;
+  s->ActiveSize.cx = 2560u; s->ActiveSize.cy = 1600u;
+  s->TotalSize.cx = 2642u; s->TotalSize.cy = 1682u;
+  s->PixelRate = 266630000ULL;
+  s->HSyncFreq.Numerator = 266630000u; s->HSyncFreq.Denominator = 2642u;
+  s->VSyncFreq.Numerator = 266630000u; s->VSyncFreq.Denominator = 2642u * 1682u;
+  s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+  if (w == 2560u && h == 1600u) return;
+  s->ActiveSize.cx = w; s->ActiveSize.cy = h;
+  s->TotalSize.cx = w + 82u; s->TotalSize.cy = h + 82u;
+  hsync = (266630000ULL * (uint64_t)s->TotalSize.cy) / (2642ULL * 1682ULL);
+  s->HSyncFreq.Numerator = (UINT)hsync; s->HSyncFreq.Denominator = 1u;
+  s->PixelRate = hsync * (uint64_t)s->TotalSize.cx;
+}
+static int same_signal(const D3DKMDT_VIDEO_SIGNAL_INFO *a,
+                       const D3DKMDT_VIDEO_SIGNAL_INFO *b) {
+  return a->VideoStandard == b->VideoStandard &&
+         a->ActiveSize.cx == b->ActiveSize.cx && a->ActiveSize.cy == b->ActiveSize.cy &&
+         a->TotalSize.cx == b->TotalSize.cx && a->TotalSize.cy == b->TotalSize.cy &&
+         a->PixelRate == b->PixelRate &&
+         a->HSyncFreq.Numerator == b->HSyncFreq.Numerator &&
+         a->HSyncFreq.Denominator == b->HSyncFreq.Denominator &&
+         a->VSyncFreq.Numerator == b->VSyncFreq.Numerator &&
+         a->VSyncFreq.Denominator == b->VSyncFreq.Denominator &&
+         a->ScanLineOrdering == b->ScanLineOrdering;
+}
+static void test_provider_numbers_are_the_rc110_constants(void) {
+  uint32_t caps[2] = {0u, APPLE_AGX_SCANOUT_CAP_SCALED_SOURCE};
+  unsigned c, i;
+  for (c = 0; c < 2u; ++c) {
+    struct FakeMonitorSet monitor;
+    struct FakeVidPn *v;
+    D3DKMDT_VIDEO_SIGNAL_INFO ref;
+    start(caps[c]);
+    assert(D0.Modes == &AdmissionFixedPanelModeProvider);
+    assert(D0.VsyncRateNumerator == APPLE_AGX_VSYNC_RATE_NUMERATOR &&
+           D0.VsyncRateDenominator == APPLE_AGX_VSYNC_RATE_DENOMINATOR);
+    memset(&monitor, 0, sizeof(monitor));
+    assert(recommend_monitor_modes(&monitor) == STATUS_SUCCESS);
+    assert(monitor.count ==
+           AppleAgxFixedPanelSourceModeCount(c != 0u ? APPLE_AGX_SCANOUT_TRUE
+                                                     : APPLE_AGX_SCANOUT_FALSE));
+    for (i = 0; i < monitor.count; ++i) {
+      const D3DKMDT_VIDEO_SIGNAL_INFO *got = &monitor.modes[i].VideoSignalInfo;
+      reference_signal(&ref, got->ActiveSize.cx, got->ActiveSize.cy);
+      assert(same_signal(got, &ref));
+      assert(monitor.modes[i].Preference ==
+             (i == 0u ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED));
+    }
+    v = vidpn(D3DKMDT_VPPS_UNPINNED);
+    assert(enum_cofunc(v) == STATUS_SUCCESS);
+    assert(v->target->count == monitor.count);
+    for (i = 0; i < v->target->count; ++i) {
+      const D3DKMDT_VIDEO_SIGNAL_INFO *got = &v->target->modes[i].VideoSignalInfo;
+      reference_signal(&ref, got->ActiveSize.cx, got->ActiveSize.cy);
+      assert(same_signal(got, &ref));
+      assert(got->ActiveSize.cx == monitor.modes[i].VideoSignalInfo.ActiveSize.cx &&
+             got->ActiveSize.cy == monitor.modes[i].VideoSignalInfo.ActiveSize.cy);
+    }
+    done(v);
+  }
+}
+
 int main(void) {
+  test_provider_numbers_are_the_rc110_constants();
   test_fixed_broker_offers_only_native();
   test_scaled_target_takes_the_source_of_its_size();
   test_scaled_broker_offers_modes_and_scaling();
@@ -991,7 +1087,12 @@ class VidPnScaledModeTests(unittest.TestCase):
         """
         display = (KMD / "src" / "display.c").read_text()
         scanout = (KMD / "src" / "scanout_windows.c").read_text()
+        panel = (KMD / "src" / "display_fixed_panel.c").read_text()
         body = "\n".join(extract(scanout, name) for name in SCANOUT_FUNCTIONS)
+        body += "\n" + "\n".join(
+            extract(panel, name) for name in PROVIDER_FUNCTIONS)
+        body += "\n" + panel[panel.index(
+            "const ADMISSION_DISPLAY_MODE_PROVIDER AdmissionFixedPanelModeProvider"):]
         body += "\n" + "\n".join(
             extract(display, name) for name in DISPLAY_FUNCTIONS)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1000,8 +1101,12 @@ class VidPnScaledModeTests(unittest.TestCase):
             receipt = re.search(
                 r"typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT \{.*?\} "
                 r"ADMISSION_DISPLAY_MODES_RECEIPT;", header, re.S).group(0)
+            provider = re.search(
+                r"struct _ADMISSION_CONTEXT;\ntypedef struct _ADMISSION_DISPLAY_MODE \{.*?\} "
+                r"ADMISSION_DISPLAY_MODE_PROVIDER;", header, re.S).group(0)
             program.write_text(
-                SHIM.replace("RECEIPT_STRUCT", receipt) + body + FAKE)
+                SHIM.replace("RECEIPT_STRUCT", receipt)
+                .replace("PROVIDER_TYPES", provider) + body + FAKE)
             binary = Path(tmp) / "vidpn"
             subprocess.run(
                 [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
@@ -1041,7 +1146,7 @@ class VidPnScaledModeTests(unittest.TestCase):
         self.assertIn("flipDisplay->CommittedWidth", flip)
         address = extract(display, "AdmissionDdiSetVidPnSourceAddress")
         self.assertNotIn("== 2560", address)
-        self.assertIn("AdmissionScanoutSourceModeSupported(context", address)
+        self.assertIn("AdmissionDisplayModeSupported(context", address)
         queue = extract(scanout, "AdmissionScanoutQueuePresent")
         self.assertNotIn("APPLE_AGX_SCANOUT_J313", queue)
         self.assertIn("description->Width != display->CommittedWidth", queue)
