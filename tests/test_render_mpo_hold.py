@@ -31,7 +31,7 @@ class RenderMpoHold(unittest.TestCase):
         # HOLD-2: Set3 decides through the pure AdmissionMpoHoldSet3 and queues the commit DPC;
         # the latch handler and the vertical tick commit through the same routine with their source.
         self.assertIn("AdmissionMpoHoldSet3(", mpo)
-        self.assertIn("KeInsertQueueDpc(&Context->MpoCommitDpc", mpo)
+        self.assertIn("KeInsertQueueDpc(&display->MpoCommitDpc", mpo)
         # HOLD-3b: the latch handler and the vertical tick hand a held set to the commit DPC; neither commits.
         self.assertIn("AdmissionMpoQueueCommit(Context, TRUE)", scanout)
         self.assertIn("AdmissionMpoQueueCommit(Context, FALSE)", scanout)

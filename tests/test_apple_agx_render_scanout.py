@@ -45,7 +45,7 @@ class AppleAgxRenderScanoutTests(unittest.TestCase):
                         start.index("AdmissionObjectsStartAdapter("))
         self.assertLess(stop.index("AdmissionScanoutStop(context)"),
                         stop.index("AdmissionMemoryRuntimeStop(context)"))
-        self.assertIn("context->ScanoutRuntime != NULL", remove)
+        self.assertIn("AdmissionDisplayScanoutPresent(context)", remove)
         self.assertLess(remove.index("AdmissionScanoutStop(context)"),
                         remove.index("AdmissionMemoryRuntimeStop(context)"))
 

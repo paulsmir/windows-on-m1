@@ -142,23 +142,27 @@ static VOID AdmissionMpoInput(ADMISSION_CONTEXT *Context,
                               ADMISSION_MPO_INPUT *Input) {
   ULONGLONG segment_base = 0ULL;
   ULONGLONG pool_bytes = 0ULL;
+  /* C6: planes exist only on the display the broker page drives. */
+  const ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
   RtlZeroMemory(Input, sizeof(*Input));
   Input->Path = Path;
+  if (display == NULL)
+    return;
   /* Windows plane rectangles are in source-mode pixels. */
-  Input->PanelWidth = Context->CommittedWidth;
-  Input->PanelHeight = Context->CommittedHeight;
+  Input->PanelWidth = display->CommittedWidth;
+  Input->PanelHeight = display->CommittedHeight;
   Input->PlaneCount = Count;
   Input->Planes = Planes;
   if (AdmissionScanoutMpoPool(Context, &segment_base, &pool_bytes))
     Input->PoolBytes = pool_bytes;
   /* The V2 gate of AdmissionDdiSetVidPnSourceAddress (display.c). */
-  Input->PanelStride = Context->CommittedStride;
+  Input->PanelStride = display->CommittedStride;
   Input->PanelModeSupported =
-      AdmissionScanoutSourceModeSupported(Context, Context->CommittedWidth,
-                                          Context->CommittedHeight,
-                                          Context->CommittedStride) &&
+      AdmissionScanoutSourceModeSupported(Context, display->CommittedWidth,
+                                          display->CommittedHeight,
+                                          display->CommittedStride) &&
               AdmissionScanoutFormatSupported(Context,
-                                              Context->CommittedFormat)
+                                              display->CommittedFormat)
           ? 1u
           : 0u;
   /* STRETCH-1: scaled layer records only with broker bit 8; the filter the
@@ -1048,8 +1052,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
   NTSTATUS status;
   UINT index;
   UINT layer;
+  /* C6: the hold of the display the source is bound to; two planes only on
+   * the display the broker page drives. */
+  ADMISSION_DISPLAY *display =
+      Args == NULL ? NULL
+                   : AdmissionDisplayForSource(Context, Args->VidPnSourceId);
 
-  if (Args == NULL || Args->VidPnSourceId != 0 ||
+  if (Args == NULL || display == NULL ||
+      display != AdmissionDisplayScanoutOwner(Context) ||
       Args->PlaneCount > ADMISSION_MPO_MAX_PLANES ||
       (Args->PlaneCount != 0u && Args->ppPlanes == NULL)) {
     AdmissionMpoRefuseSet3(Context);
@@ -1105,7 +1115,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
   if (Args->PlaneCount == 0u) {
     /* ForcePlanesOff is not a swap (plane-off completion at the next vsync):
      * direct when nothing is pending, else re-offered. */
-    if (!AdmissionScanoutMpoGateFree(Context) || Context->MpoHold.Valid)
+    if (!AdmissionScanoutMpoGateFree(Context) || display->MpoHold.Valid)
       return AdmissionMpoBusyNote(Context, &completion, STATUS_DEVICE_BUSY);
     status = AdmissionMpoApply(Context, next, listed, &completion, FALSE);
     return AdmissionMpoBusyNote(Context, &completion, status);
@@ -1125,20 +1135,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
     unsigned int acceptable = 0u, queue = 0u, outcome, first;
     RtlZeroMemory(candidate, sizeof(candidate));
     RtlZeroMemory(merged, sizeof(merged));
-    if (InterlockedCompareExchange(&Context->MpoHoldLock, 1, 0) != 0) {
+    if (InterlockedCompareExchange(&display->MpoHoldLock, 1, 0) != 0) {
       InterlockedIncrement(&Context->Mpo.HoldContended);
       AdmissionMpoTimingRecord(Context, ADMISSION_MPO_TIMING_SET3_BUSY, mask,
                                completion.Count != 0u ? completion.PresentId[0] : 0ULL);
       return AdmissionMpoBusyNote(Context, &completion, STATUS_DEVICE_BUSY);
     }
-    if (AdmissionMpoHoldAdmit(&Context->MpoHold, mask)) {
+    if (AdmissionMpoHoldAdmit(&display->MpoHold, mask)) {
       for (layer = 0u; layer < 2u; ++layer) {
-        candidate[layer] = listed[layer] || !Context->MpoHold.Valid
+        candidate[layer] = listed[layer] || !display->MpoHold.Valid
                                ? next[layer]
-                               : Context->MpoHoldNext[layer];
+                               : display->MpoHoldNext[layer];
         merged[layer] = listed[layer] ||
-                        (Context->MpoHold.Valid &&
-                         (Context->MpoHold.ListedMask & (1u << layer)) != 0u);
+                        (display->MpoHold.Valid &&
+                         (display->MpoHold.ListedMask & (1u << layer)) != 0u);
       }
       acceptable = NT_SUCCESS(AdmissionMpoApply(Context, candidate, merged,
                                                 &completion, TRUE)) ? 1u : 0u;
@@ -1147,23 +1157,23 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
       layers[index] = (unsigned int)completion.LayerIndex[index];
       ids[index] = (unsigned long long)completion.PresentId[index];
     }
-    first = Context->MpoHold.Valid == 0u ? 1u : 0u;
-    outcome = AdmissionMpoHoldSet3(&Context->MpoHold, mask, acceptable,
+    first = display->MpoHold.Valid == 0u ? 1u : 0u;
+    outcome = AdmissionMpoHoldSet3(&display->MpoHold, mask, acceptable,
                                    completion.Count, layers, ids,
                                    AdmissionScanoutMpoGateFree(Context) ? 1u : 0u,
                                    &queue);
     if (outcome == ADMISSION_MPO_SET3_BUSY) {
       InterlockedIncrement(&Context->Mpo.HoldBusy);
       /* HOLD-3b receipt: the layer already had a pending flip. */
-      if ((Context->MpoHold.ListedMask & mask & 1u) != 0u)
+      if ((display->MpoHold.ListedMask & mask & 1u) != 0u)
         InterlockedIncrement(&Context->Mpo.H3SameLayerBusyL0);
-      if ((Context->MpoHold.ListedMask & mask & 2u) != 0u)
+      if ((display->MpoHold.ListedMask & mask & 2u) != 0u)
         InterlockedIncrement(&Context->Mpo.H3SameLayerBusyL1);
       status = STATUS_DEVICE_BUSY;
     } else {
-      RtlCopyMemory(Context->MpoHoldNext, candidate, sizeof(candidate));
+      RtlCopyMemory(display->MpoHoldNext, candidate, sizeof(candidate));
       if (first != 0u)
-        Context->MpoHoldFirstQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        display->MpoHoldFirstQpc = KeQueryPerformanceCounter(NULL).QuadPart;
       InterlockedIncrement(&Context->Mpo.HoldMerges);
       InterlockedIncrement(outcome == ADMISSION_MPO_SET3_MERGED_FIRST
                                ? &Context->Mpo.H2Set3MergedFirst
@@ -1172,7 +1182,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
         /* HOLD-3 receipt: the Set3 phase after the last vsync, per layer. */
         LARGE_INTEGER f;
         const LONGLONG now = KeQueryPerformanceCounter(&f).QuadPart;
-        const LONGLONG last = InterlockedCompareExchange64(&Context->MpoLastVsyncQpc, 0, 0);
+        const LONGLONG last = InterlockedCompareExchange64(&display->MpoLastVsyncQpc, 0, 0);
         if (last != 0 && now >= last && f.QuadPart > 0) {
           LONGLONG bin = ((now - last) * 1000LL / f.QuadPart) / 2;
           if (bin > 8) bin = 8;
@@ -1182,15 +1192,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
       }
       status = STATUS_SUCCESS;
     }
-    InterlockedExchange(&Context->MpoHoldLock, 0);
+    InterlockedExchange(&display->MpoHoldLock, 0);
     AdmissionMpoTimingRecord(Context,
         outcome == ADMISSION_MPO_SET3_BUSY ? ADMISSION_MPO_TIMING_SET3_BUSY
         : outcome == ADMISSION_MPO_SET3_MERGED_FIRST ? ADMISSION_MPO_TIMING_SET3_FIRST
                                                      : ADMISSION_MPO_TIMING_SET3_SECOND,
         mask, ids[0]);
     if (queue != 0u &&
-        InterlockedCompareExchange(&Context->MpoCommitDpcReady, 0, 0) != 0)
-      (void)KeInsertQueueDpc(&Context->MpoCommitDpc, NULL, NULL);
+        InterlockedCompareExchange(&display->MpoCommitDpcReady, 0, 0) != 0)
+      (void)KeInsertQueueDpc(&display->MpoCommitDpc, NULL, NULL);
     return AdmissionMpoBusyNote(Context, &completion, status);
   }
 }
@@ -1215,11 +1225,12 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitPendingSource(
   BOOLEAN listed[2];
   NTSTATUS status;
   ULONG i;
-  if (Context == NULL || !Context->MpoHold.Valid ||
-      InterlockedCompareExchange(&Context->MpoHoldLock, 1, 0) != 0)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL || !display->MpoHold.Valid ||
+      InterlockedCompareExchange(&display->MpoHoldLock, 1, 0) != 0)
     return;
-  if (AdmissionMpoHoldTake(&Context->MpoHold, &taken)) {
-    RtlCopyMemory(next, Context->MpoHoldNext, sizeof(next));
+  if (AdmissionMpoHoldTake(&display->MpoHold, &taken)) {
+    RtlCopyMemory(next, display->MpoHoldNext, sizeof(next));
     listed[0] = (taken.ListedMask & 1u) != 0u ? TRUE : FALSE;
     listed[1] = (taken.ListedMask & 2u) != 0u ? TRUE : FALSE;
     RtlZeroMemory(&completion, sizeof(completion));
@@ -1227,7 +1238,7 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitPendingSource(
       AdmissionMpoCompletionAdd(&completion, taken.Layer[i], taken.PresentId[i]);
     status = AdmissionMpoApply(Context, next, listed, &completion, FALSE);
     if (status == STATUS_DEVICE_BUSY) {
-      AdmissionMpoHoldRestore(&Context->MpoHold, &taken);
+      AdmissionMpoHoldRestore(&display->MpoHold, &taken);
       InterlockedIncrement(&Context->Mpo.HoldCommitRetries);
     } else if (NT_SUCCESS(status)) {
       LONGLONG frequency = 0, now;
@@ -1244,25 +1255,25 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitPendingSource(
                                : &Context->Mpo.H2CommitsFromLatch);
       if (Source == ADMISSION_MPO_TIMING_COMMIT_DPC)
         InterlockedIncrement(&Context->Mpo.H3CommitsLate);
-      InterlockedExchange(&Context->MpoLastCommitSource, (LONG)Source);
-      InterlockedExchange64(&Context->MpoLastCommitQpc, now);
+      InterlockedExchange(&display->MpoLastCommitSource, (LONG)Source);
+      InterlockedExchange64(&display->MpoLastCommitQpc, now);
       if (taken.ListedMask == 3u)
         InterlockedIncrement(&Context->Mpo.H2TwoLayerCommits);
-      if (frequency > 0 && Context->MpoHoldFirstQpc != 0 &&
-          now > Context->MpoHoldFirstQpc) {
-        const LONGLONG us = (now - Context->MpoHoldFirstQpc) * 1000000LL / frequency;
+      if (frequency > 0 && display->MpoHoldFirstQpc != 0 &&
+          now > display->MpoHoldFirstQpc) {
+        const LONGLONG us = (now - display->MpoHoldFirstQpc) * 1000000LL / frequency;
         const LONG v = us > 0x7fffffffLL ? 0x7fffffff : (LONG)us;
         if (v > Context->Mpo.H2MaxSet3ToCommitUs)
           InterlockedExchange(&Context->Mpo.H2MaxSet3ToCommitUs, v);
       }
-      Context->MpoHoldFirstQpc = 0;
+      display->MpoHoldFirstQpc = 0;
       AdmissionMpoTimingRecord(Context, Source, taken.ListedMask,
                                taken.Count != 0u ? taken.PresentId[0] : 0ULL);
     } else {
       InterlockedIncrement(&Context->Mpo.HoldDropped);
     }
   }
-  InterlockedExchange(&Context->MpoHoldLock, 0);
+  InterlockedExchange(&display->MpoHoldLock, 0);
 }
 
 /* HOLD-2 receipt: the Set3 / commit / latch timing ring (receipt-only). */
@@ -1306,13 +1317,14 @@ static VOID AdmissionMpoDeadlineCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Op
   LONGLONG now, us;
   LONG err;
   BOOLEAN done = FALSE;
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(context);
   UNREFERENCED_PARAMETER(Timer);
-  if (context == NULL)
+  if (display == NULL)
     return;
   now = KeQueryPerformanceCounter(&f).QuadPart;
-  InterlockedExchange(&context->MpoDeadlineArmed, 0);
+  InterlockedExchange(&display->MpoDeadlineArmed, 0);
   if (f.QuadPart > 0) {
-    us = (now - context->MpoDeadlineQpc) * 1000000LL / f.QuadPart;
+    us = (now - display->MpoDeadlineQpc) * 1000000LL / f.QuadPart;
     err = us > 0x7fffffffLL ? 0x7fffffff : us < -0x7fffffffLL ? -0x7fffffff : (LONG)us;
     if (InterlockedIncrement(&context->Mpo.H3DeadlineErrN) == 1 ||
         err < context->Mpo.H3DeadlineErrMinUs)
@@ -1321,7 +1333,7 @@ static VOID AdmissionMpoDeadlineCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Op
       InterlockedExchange(&context->Mpo.H3DeadlineErrMaxUs, err);
     InterlockedExchangeAdd(&context->Mpo.H3DeadlineErrSumUs, err);
   }
-  if (InterlockedCompareExchange(&context->MpoCommitDpcReady, 0, 0) == 0 ||
+  if (InterlockedCompareExchange(&display->MpoCommitDpcReady, 0, 0) == 0 ||
       !context->InterfaceValid ||
       context->Interface.DxgkCbSynchronizeExecution == NULL)
     return;
@@ -1338,14 +1350,15 @@ _Use_decl_annotations_ VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) {
   const LONGLONG now = KeQueryPerformanceCounter(&f).QuadPart;
   LONGLONG commit;
   LONG source;
-  if (Context == NULL)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL)
     return;
-  source = InterlockedExchange(&Context->MpoLastCommitSource, 0);
-  commit = InterlockedExchange64(&Context->MpoLastCommitQpc, 0);
+  source = InterlockedExchange(&display->MpoLastCommitSource, 0);
+  commit = InterlockedExchange64(&display->MpoLastCommitQpc, 0);
   if (commit != 0 && now >= commit && f.QuadPart > 0) {
     const LONGLONG d = now - commit;
-    if (AdmissionMpoHoldLatchMissed(d, Context->MpoPeriodQpc, Context->MpoLeadQpc)) {
-      const LONGLONG us = (d - Context->MpoPeriodQpc) * 1000000LL / f.QuadPart;
+    if (AdmissionMpoHoldLatchMissed(d, display->MpoPeriodQpc, display->MpoLeadQpc)) {
+      const LONGLONG us = (d - display->MpoPeriodQpc) * 1000000LL / f.QuadPart;
       const LONG v = us > 0x7fffffffLL ? 0x7fffffff : us < -0x7fffffffLL ? -0x7fffffff : (LONG)us;
       InterlockedIncrement(&Context->Mpo.H3MissedVblanks);
       if (source == (LONG)ADMISSION_MPO_TIMING_COMMIT_DEADLINE)
@@ -1359,8 +1372,8 @@ _Use_decl_annotations_ VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) {
         InterlockedExchange(&Context->Mpo.H3MadeMinUs, v);
     }
   }
-  AdmissionMpoPhaseLatch(&Context->MpoPhase, now);
-  InterlockedExchange64(&Context->MpoLastVsyncQpc, Context->MpoPhase.Reference);
+  AdmissionMpoPhaseLatch(&display->MpoPhase, now);
+  InterlockedExchange64(&display->MpoLastVsyncQpc, display->MpoPhase.Reference);
 }
 
 /* HOLD-3c: the software vertical tick (SynchronizeExecution, serialized with
@@ -1369,17 +1382,18 @@ _Use_decl_annotations_ VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) {
 _Use_decl_annotations_ VOID AdmissionMpoNoteTick(ADMISSION_CONTEXT *Context) {
   LARGE_INTEGER f;
   const LONGLONG now = KeQueryPerformanceCounter(&f).QuadPart;
-  if (Context == NULL)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL)
     return;
-  if (AdmissionMpoPhaseTick(&Context->MpoPhase, now, Context->MpoPeriodQpc)) {
+  if (AdmissionMpoPhaseTick(&display->MpoPhase, now, display->MpoPeriodQpc)) {
     InterlockedIncrement(&Context->Mpo.H3TickReference);
-    InterlockedExchange64(&Context->MpoLastVsyncQpc, Context->MpoPhase.Reference);
+    InterlockedExchange64(&display->MpoLastVsyncQpc, display->MpoPhase.Reference);
   }
   if (f.QuadPart > 0)
     InterlockedExchange(&Context->Mpo.H3TickOffsetUs,
-                        (LONG)(Context->MpoPhase.Offset * 1000000LL / f.QuadPart));
+                        (LONG)(display->MpoPhase.Offset * 1000000LL / f.QuadPart));
   InterlockedExchange(&Context->Mpo.H3TickPairsRejected,
-                      (LONG)Context->MpoPhase.Rejected);
+                      (LONG)display->MpoPhase.Rejected);
 }
 
 static KDEFERRED_ROUTINE AdmissionMpoCommitDpcRoutine;
@@ -1389,38 +1403,39 @@ static VOID AdmissionMpoCommitDpcRoutine(_In_ PKDPC Dpc,
                                          _In_opt_ PVOID Argument2) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)DeferredContext;
   BOOLEAN done = FALSE;
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(context);
   UNREFERENCED_PARAMETER(Dpc);
   UNREFERENCED_PARAMETER(Argument1);
   UNREFERENCED_PARAMETER(Argument2);
-  if (context == NULL ||
-      InterlockedCompareExchange(&context->MpoCommitDpcReady, 0, 0) == 0 ||
+  if (display == NULL ||
+      InterlockedCompareExchange(&display->MpoCommitDpcReady, 0, 0) == 0 ||
       !context->InterfaceValid ||
       context->Interface.DxgkCbSynchronizeExecution == NULL)
     return;
   /* HOLD-3: a swap outstanding -> the latch commits; before this frame's
    * deadline -> arm the deadline timer (once); after it -> commit now. */
-  if (!AdmissionScanoutMpoGateFree(context) || !context->MpoHold.Valid)
+  if (!AdmissionScanoutMpoGateFree(context) || !display->MpoHold.Valid)
     return;
-  if (context->MpoDeadlineTimer != NULL) {
+  if (display->MpoDeadlineTimer != NULL) {
     LARGE_INTEGER f;
     long long deadline = 0, wait = 0;
     const LONGLONG now = KeQueryPerformanceCounter(&f).QuadPart;
-    LONGLONG reference = InterlockedCompareExchange64(&context->MpoLastVsyncQpc, 0, 0);
+    LONGLONG reference = InterlockedCompareExchange64(&display->MpoLastVsyncQpc, 0, 0);
     /* HOLD-3c: no fresh latch -> no phase: commit now. */
-    if (!AdmissionMpoHoldReferenceFresh(now, reference, context->MpoPeriodQpc,
+    if (!AdmissionMpoHoldReferenceFresh(now, reference, display->MpoPeriodQpc,
                                         ADMISSION_MPO_REFERENCE_MAX_PERIODS)) {
       if (reference != 0)
         InterlockedIncrement(&context->Mpo.H3StaleReference);
       reference = 0;
     }
     if (AdmissionMpoHoldDeadline(now, reference,
-                                 context->MpoPeriodQpc, context->MpoLeadQpc,
+                                 display->MpoPeriodQpc, display->MpoLeadQpc,
                                  &deadline, &wait)) {
-      if (InterlockedCompareExchange(&context->MpoDeadlineArmed, 1, 0) == 0 &&
+      if (InterlockedCompareExchange(&display->MpoDeadlineArmed, 1, 0) == 0 &&
           f.QuadPart > 0) {
-        context->MpoDeadlineQpc = deadline;
+        display->MpoDeadlineQpc = deadline;
         InterlockedIncrement(&context->Mpo.H3TimerArms);
-        (void)ExSetTimer(context->MpoDeadlineTimer,
+        (void)ExSetTimer(display->MpoDeadlineTimer,
                          -(LONGLONG)((wait * 10000000LL) / f.QuadPart), 0LL, NULL);
       }
       return;
@@ -1432,30 +1447,31 @@ static VOID AdmissionMpoCommitDpcRoutine(_In_ PKDPC Dpc,
 }
 
 _Use_decl_annotations_ VOID AdmissionMpoCommitDpcStart(ADMISSION_CONTEXT *Context) {
-  if (Context == NULL)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL)
     return;
-  KeInitializeDpc(&Context->MpoCommitDpc, AdmissionMpoCommitDpcRoutine, Context);
-  Context->MpoHoldFirstQpc = 0;
+  KeInitializeDpc(&display->MpoCommitDpc, AdmissionMpoCommitDpcRoutine, Context);
+  display->MpoHoldFirstQpc = 0;
   /* HOLD-3: the deadline timer; without it Set3 commits through the DPC at
    * once (HOLD-2 behaviour). */
-  Context->MpoDeadlineArmed = 0;
-  Context->MpoNoLatchRun[0] = Context->MpoNoLatchRun[1] = 0;
-  Context->MpoLastVsyncQpc = 0;
-  Context->MpoLastCommitQpc = 0;
-  Context->MpoLastCommitSource = 0;
-  RtlZeroMemory(&Context->MpoPhase, sizeof(Context->MpoPhase));
-  if (Context->MpoDeadlineTimer == NULL)
-    Context->MpoDeadlineTimer = ExAllocateTimer(AdmissionMpoDeadlineCallback,
+  display->MpoDeadlineArmed = 0;
+  display->MpoNoLatchRun[0] = display->MpoNoLatchRun[1] = 0;
+  display->MpoLastVsyncQpc = 0;
+  display->MpoLastCommitQpc = 0;
+  display->MpoLastCommitSource = 0;
+  RtlZeroMemory(&display->MpoPhase, sizeof(display->MpoPhase));
+  if (display->MpoDeadlineTimer == NULL)
+    display->MpoDeadlineTimer = ExAllocateTimer(AdmissionMpoDeadlineCallback,
                                                 Context, EX_TIMER_HIGH_RESOLUTION);
   {
     LARGE_INTEGER f;
     (void)KeQueryPerformanceCounter(&f);
     /* Period from the panel rate (fixed 16.16 Hz, apple_agx_vsync.h). */
-    Context->MpoPeriodQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * 65536ULL) /
+    display->MpoPeriodQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * 65536ULL) /
                                        APPLE_AGX_VSYNC_RATE_NUMERATOR);
-    Context->MpoLeadQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * Context->MpoLeadUs) /
+    display->MpoLeadQpc = (LONGLONG)(((ULONGLONG)f.QuadPart * display->MpoLeadUs) /
                                      1000000ULL);
-    Context->Mpo.H3LeadUs = (LONG)Context->MpoLeadUs;
+    Context->Mpo.H3LeadUs = (LONG)display->MpoLeadUs;
   }
   RtlZeroMemory(&Context->MpoTiming, sizeof(Context->MpoTiming));
   Context->MpoTiming.Version = ADMISSION_MPO_TIMING_VERSION;
@@ -1464,21 +1480,22 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitDpcStart(ADMISSION_CONTEXT *Contex
     (void)KeQueryPerformanceCounter(&f);
     Context->MpoTiming.Frequency = f.QuadPart;
   }
-  InterlockedExchange(&Context->MpoCommitDpcReady, 1);
+  InterlockedExchange(&display->MpoCommitDpcReady, 1);
 }
 
 /* NP-2 order: no new queueing, remove a queued one, drain a running one. */
 _Use_decl_annotations_ VOID AdmissionMpoCommitDpcStop(ADMISSION_CONTEXT *Context) {
-  if (Context == NULL ||
-      InterlockedExchange(&Context->MpoCommitDpcReady, 0) == 0)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL ||
+      InterlockedExchange(&display->MpoCommitDpcReady, 0) == 0)
     return;
   /* HOLD-3: cancel the deadline timer and wait for a running callback. */
-  if (Context->MpoDeadlineTimer != NULL) {
-    (void)ExDeleteTimer(Context->MpoDeadlineTimer, TRUE, TRUE, NULL);
-    Context->MpoDeadlineTimer = NULL;
+  if (display->MpoDeadlineTimer != NULL) {
+    (void)ExDeleteTimer(display->MpoDeadlineTimer, TRUE, TRUE, NULL);
+    display->MpoDeadlineTimer = NULL;
   }
-  InterlockedExchange(&Context->MpoDeadlineArmed, 0);
-  (void)KeRemoveQueueDpc(&Context->MpoCommitDpc);
+  InterlockedExchange(&display->MpoDeadlineArmed, 0);
+  (void)KeRemoveQueueDpc(&display->MpoCommitDpc);
   KeFlushQueuedDpcs();
 }
 
@@ -1488,23 +1505,25 @@ _Use_decl_annotations_ VOID AdmissionMpoCommitDpcStop(ADMISSION_CONTEXT *Context
  * (EXP2385: latch commits locked an every-other-vsync regime). */
 _Use_decl_annotations_ VOID AdmissionMpoQueueCommit(ADMISSION_CONTEXT *Context,
                                                     BOOLEAN Latch) {
-  if (Context == NULL || !Context->MpoHold.Valid)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL || !display->MpoHold.Valid)
     return;
   if (Latch)
     InterlockedIncrement(&Context->Mpo.H3HeldAtLatch);
-  if (InterlockedCompareExchange(&Context->MpoCommitDpcReady, 0, 0) != 0)
-    (void)KeInsertQueueDpc(&Context->MpoCommitDpc, NULL, NULL);
+  if (InterlockedCompareExchange(&display->MpoCommitDpcReady, 0, 0) != 0)
+    (void)KeInsertQueueDpc(&display->MpoCommitDpc, NULL, NULL);
 }
 
 _Use_decl_annotations_ VOID AdmissionMpoNoteNotify(ADMISSION_CONTEXT *Context) {
   ULONG layer;
-  if (Context == NULL)
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (display == NULL)
     return;
   for (layer = 0u; layer < 2u; ++layer) {
     const LONG accepted = layer != 0u ? Context->Mpo.AcceptedIds1 : Context->Mpo.AcceptedIds0;
     const LONG reported = layer != 0u ? Context->Mpo.ReportedIds1 : Context->Mpo.ReportedIds0;
     if (accepted - reported > 0) {
-      const LONG run = ++Context->MpoNoLatchRun[layer];
+      const LONG run = ++display->MpoNoLatchRun[layer];
       InterlockedIncrement(layer != 0u ? &Context->Mpo.H3NoLatchFramesL1
                                        : &Context->Mpo.H3NoLatchFramesL0);
       if (layer != 0u ? run > Context->Mpo.H3MaxNoLatchRunL1
@@ -1512,7 +1531,7 @@ _Use_decl_annotations_ VOID AdmissionMpoNoteNotify(ADMISSION_CONTEXT *Context) {
         InterlockedExchange(layer != 0u ? &Context->Mpo.H3MaxNoLatchRunL1
                                         : &Context->Mpo.H3MaxNoLatchRunL0, run);
     } else {
-      Context->MpoNoLatchRun[layer] = 0;
+      display->MpoNoLatchRun[layer] = 0;
     }
   }
 }

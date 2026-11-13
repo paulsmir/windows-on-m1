@@ -13,6 +13,8 @@ static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
 
 typedef struct _ADMISSION_SCANOUT_RUNTIME {
   ADMISSION_CONTEXT *Adapter;
+  /* C6: the display (target id) this broker instance scans out. */
+  ULONG DisplayIndex;
   APPLE_AGX_FIXED_PANEL Panel;
   volatile LONG PresentGate;
   volatile LONG PendingValid;
@@ -71,7 +73,9 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
 
 _Use_decl_annotations_ ULONG AdmissionScanoutReceiptState(
     ADMISSION_CONTEXT *Context) {
-  ADMISSION_SCANOUT_RUNTIME *runtime = Context->ScanoutRuntime;
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  ADMISSION_SCANOUT_RUNTIME *runtime =
+      display == NULL ? NULL : display->ScanoutRuntime;
   return runtime == NULL ? 0u :
       1u | (InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) != 0 ? 2u : 0u);
 }
@@ -153,13 +157,21 @@ static APPLE_AGX_SCANOUT_BOOL AdmissionScanoutPause(void *Context) {
              : APPLE_AGX_SCANOUT_FALSE;
 }
 
+/* C6: the display (state) a runtime scans out. */
+static ADMISSION_DISPLAY *AdmissionScanoutDisplay(
+    ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  return AdmissionDisplayAt(Runtime->Adapter, Runtime->DisplayIndex);
+}
+
 static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(
     ADMISSION_CONTEXT *Context) {
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
   ADMISSION_SCANOUT_RUNTIME *runtime;
-  if (Context == NULL || Context->ScanoutRuntime == NULL)
+  if (display == NULL || display->ScanoutRuntime == NULL)
     return NULL;
-  runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
-  return runtime->Adapter == Context && runtime->Panel.Started
+  runtime = (ADMISSION_SCANOUT_RUNTIME *)display->ScanoutRuntime;
+  return runtime->Adapter == Context && runtime->Panel.Started &&
+                 AdmissionScanoutDisplay(runtime) == display
              ? runtime
              : NULL;
 }
@@ -608,9 +620,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
   APPLE_AGX_SCANOUT_RESULT scanout_result;
   APPLE_AGX_FIXED_PANEL_RESULT result;
   BOOLEAN two_planes_requested;
-  if (Context == NULL || !Context->InterfaceValid ||
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+  if (Context == NULL || display == NULL || !Context->InterfaceValid ||
       Context->Interface.DxgkCbSynchronizeExecution == NULL ||
-      Context->ScanoutRuntime != NULL ||
+      display->ScanoutRuntime != NULL ||
       Context->BrokerBase == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return STATUS_INVALID_DEVICE_STATE;
   InterlockedIncrement(&Context->MpoGate.ScanoutStartCount);
@@ -625,6 +638,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlZeroMemory(runtime, sizeof(*runtime));
   runtime->Adapter = Context;
+  runtime->DisplayIndex = Context->ScanoutBrokerDisplay;
   KeInitializeSpinLock(&runtime->TimerLock);
   KeInitializeTimer(&runtime->VsyncTimer);
   KeInitializeDpc(&runtime->VsyncDpc, AdmissionScanoutTimerDpc, runtime);
@@ -682,7 +696,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
       AdmissionScanoutNow(runtime) + ADMISSION_SCANOUT_TIMEOUT_MS);
   if (result != AppleAgxFixedPanelOk) {
     if (runtime->Panel.Ownership == AppleAgxFixedPanelOwnershipUnknown) {
-      Context->ScanoutRuntime = runtime;
+      display->ScanoutRuntime = runtime;
       return STATUS_DEVICE_BUSY;
     }
     ExFreePoolWithTag(runtime, ADMISSION_SCANOUT_TAG);
@@ -711,14 +725,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
             : 0;
     /* NP-1: the Set3-side publish (AdmissionQueueMpoPublish). */
     AdmissionMpoPublishStart(Context);
-    AdmissionMpoHoldClear(&Context->MpoHold);
-    Context->MpoHoldLock = 0;
+    AdmissionMpoHoldClear(&display->MpoHold);
+    display->MpoHoldLock = 0;
     /* HOLD-3: the frame-deadline lead (us), Wom1MpoLeadUs, default 5000
      * (EXP2384: the latest submit seen still latching was 4.08 ms before the
      * vblank), clamped to 1000..12000. */
-    Context->MpoLeadUs = AdmissionScanoutSwitchValue(Context, L"Wom1MpoLeadUs", 5000u);
-    if (Context->MpoLeadUs < 1000u) Context->MpoLeadUs = 1000u;
-    if (Context->MpoLeadUs > 12000u) Context->MpoLeadUs = 12000u;
+    display->MpoLeadUs = AdmissionScanoutSwitchValue(Context, L"Wom1MpoLeadUs", 5000u);
+    if (display->MpoLeadUs < 1000u) display->MpoLeadUs = 1000u;
+    if (display->MpoLeadUs > 12000u) display->MpoLeadUs = 12000u;
     /* HOLD-2: Set3 commits through this DPC. */
     AdmissionMpoCommitDpcStart(Context);
     /* CUR-1 v2: zero the scan-out scratch (PASSIVE, before any Set3) and
@@ -755,7 +769,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     InterlockedIncrement(&Context->MpoGate.EffectiveTransitions);
     Context->MpoGate.MpoEffectiveSetQpc = AdmissionMpoGateQpc(Context);
   }
-  Context->ScanoutRuntime = runtime;
+  display->ScanoutRuntime = runtime;
   /* Physical latch retirement is an internal runtime requirement, including
    * initial modeset before Windows subscribes to VSync notifications. */
   InterlockedExchange(&runtime->IrqEnabled, 1);
@@ -781,9 +795,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   APPLE_AGX_SCANOUT_RESULT scanout_result;
   APPLE_AGX_FIXED_PANEL_RESULT result;
   BOOLEAN wasEffective = FALSE;
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
   if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return STATUS_INVALID_PARAMETER;
-  runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
+  if (display == NULL)
+    return STATUS_SUCCESS;
+  runtime = (ADMISSION_SCANOUT_RUNTIME *)display->ScanoutRuntime;
   if (runtime == NULL)
     return STATUS_SUCCESS;
   {
@@ -813,9 +830,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
    * one commits nothing). */
   AdmissionMpoCommitDpcStop(Context);
   /* HOLD-1: a held set cannot outlive scan-out (counted if dropped). */
-  if (Context->MpoHold.Valid)
+  if (display->MpoHold.Valid)
     InterlockedIncrement(&Context->Mpo.HoldDropped);
-  AdmissionMpoHoldClear(&Context->MpoHold);
+  AdmissionMpoHoldClear(&display->MpoHold);
   if (InterlockedCompareExchange(&runtime->PendingValid, 0, 0) != 0)
     return STATUS_DEVICE_BUSY;
   if (InterlockedExchange(&runtime->IrqEnabled, 0) != 0 &&
@@ -861,7 +878,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   }
   /* A1.2: RELEASE removed slot 1 itself (broker.c:328, :838-841). */
   RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
-  Context->ScanoutRuntime = NULL;
+  display->ScanoutRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_SCANOUT_TAG);
   return STATUS_SUCCESS;
 }
@@ -1088,10 +1105,11 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutScaledModes(
    * Started (the first scanout), so the decision follows the broker's ABI
    * and capabilities read at StartDevice (AdmissionScanoutStart), not the
    * Started state. Commit and flip still require a started panel. */
+  ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
   ADMISSION_SCANOUT_RUNTIME *runtime;
-  if (Context == NULL || Context->ScanoutRuntime == NULL)
+  if (display == NULL || display->ScanoutRuntime == NULL)
     return FALSE;
-  runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
+  runtime = (ADMISSION_SCANOUT_RUNTIME *)display->ScanoutRuntime;
   return runtime->Adapter == Context &&
                  runtime->Panel.Scanout.AbiVersion ==
                      APPLE_AGX_SCANOUT_ABI_VERSION_V2 &&
@@ -1468,14 +1486,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(
    * retry state); any other status leaves the flip entry unadvanced and it
    * is offered again forever (EXP2374).  A runtime obstacle is DEVICE_BUSY. */
   if (runtime == NULL || !AppleAgxFixedPanelTwoLayers(&runtime->Panel) ||
-      !Context->DisplayActive ||
+      !AdmissionScanoutDisplay(runtime)->DisplayActive ||
       InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0 ||
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0) {
     InterlockedIncrement(&Context->Mpo.S3BusyNoRuntime);
     return STATUS_DEVICE_BUSY;
   }
   /* A mode set hides the source: retried until it is shown again. */
-  if (!Context->SourceVisible) {
+  if (!AdmissionScanoutDisplay(runtime)->SourceVisible) {
     InterlockedIncrement(&Context->Mpo.NotVisible);
     InterlockedIncrement(&Context->Mpo.S3BusyNotVisible);
     return STATUS_DEVICE_BUSY;
@@ -1567,7 +1585,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueueDeferred(
   APPLE_AGX_U64 sequence = 0ULL;
   LONG64 address;
 
-  if (runtime == NULL || !Context->SourceVisible ||
+  if (runtime == NULL || !AdmissionScanoutDisplay(runtime)->SourceVisible ||
       InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0 ||
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
     return STATUS_SUCCESS;
@@ -1618,6 +1636,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   APPLE_AGX_U64 sequence = 0ULL;
   ULONGLONG surface_bytes = 0ULL;
   ULONG format_code = 0u;
+  ADMISSION_DISPLAY *display;
 #if defined(APPLE_AGX_VISIBLE_AGX_QUALIFICATION)
   ADMISSION_DISPLAY_OUTPUT_LEASE fallbackCandidate;
   ADMISSION_BACKEND_OUTPUT_VIEW fallbackView;
@@ -1629,11 +1648,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   RtlZeroMemory(&fallbackView, sizeof(fallbackView));
   RtlZeroMemory(&fallbackMemory, sizeof(fallbackMemory));
 #endif
-  if (runtime == NULL || Args == NULL || Args->VidPnSourceId != 0u ||
+  /* C6: the flipped source must be bound to this runtime's display. */
+  display = runtime == NULL || Args == NULL
+                ? NULL
+                : AdmissionDisplayForSource(Context, Args->VidPnSourceId);
+  if (runtime == NULL || Args == NULL || display == NULL ||
+      display != AdmissionScanoutDisplay(runtime) ||
       Args->hAllocation == NULL ||
       Args->PrimarySegment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
       Args->PrimaryAddress.QuadPart <= 0 ||
-      !Context->DisplayActive ||
+      !display->DisplayActive ||
       InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0 ||
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
     return STATUS_INVALID_PARAMETER;
@@ -1655,22 +1679,22 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   }
   /* rc106: the flipped primary has exactly the committed source geometry
    * (2560x1600 unless a scaled source mode is committed). */
-  surface_bytes = (ULONGLONG)Context->CommittedStride *
-                  Context->CommittedHeight;
+  surface_bytes = (ULONGLONG)display->CommittedStride *
+                  display->CommittedHeight;
   if (!AdmissionAllocationDescriptionValid(description) ||
-      !AdmissionScanoutSourceModeSupported(Context, Context->CommittedWidth,
-                                           Context->CommittedHeight,
-                                           Context->CommittedStride) ||
-      description->Width != Context->CommittedWidth ||
-      description->Height != Context->CommittedHeight ||
-      description->Pitch != Context->CommittedStride ||
+      !AdmissionScanoutSourceModeSupported(Context, display->CommittedWidth,
+                                           display->CommittedHeight,
+                                           display->CommittedStride) ||
+      description->Width != display->CommittedWidth ||
+      description->Height != display->CommittedHeight ||
+      description->Pitch != display->CommittedStride ||
       description->BytesPerPixel != 4u ||
       description->Size != surface_bytes) {
     InterlockedIncrement(&Context->DisplayModes.GeometryRefusals);
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
   }
   /* rc110 (EXP2049): the primary's format need not equal the committed
-   * source mode's pixel format (Context->CommittedFormat): dxgkrnl flips an
+   * source mode's pixel format (display->CommittedFormat): dxgkrnl flips an
    * exclusive fullscreen D3D12 primary in the swapchain's RGBA8 while the
    * source mode is BGRA, and the broker scans either; the PRESENT carries
    * the primary's own format. */
@@ -1735,7 +1759,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   /* EXP953: dxgkrnl programs a mode-set primary between
    * SetVidPnSourceVisibility(FALSE) and (TRUE).  Accept and retain it; it
    * is queued by AdmissionScanoutQueueDeferred when the source is shown. */
-  if (!Context->SourceVisible) {
+  if (!display->SourceVisible) {
 #if defined(APPLE_AGX_VISIBLE_AGX_QUALIFICATION)
     if (fallbackCandidateValid)
       (void)AdmissionDisplayOutputLeaseRetire(&fallbackCandidate);
@@ -1991,14 +2015,15 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
        * MultiPlaneOverlay2; MS Learn DXGK_MULTIPLANE_OVERLAY_PLANE3:
        * "per-plane identifier used by the driver to report completion"). */
       data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-      data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 0u;
+      data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId =
+          runtime->DisplayIndex;
       data.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount =
           mpo_count;
       data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo =
           mpo_info;
     } else {
       data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-      data.CrtcVsync.VidPnTargetId = 0u;
+      data.CrtcVsync.VidPnTargetId = runtime->DisplayIndex;
       data.CrtcVsync.PhysicalAddress.QuadPart =
           (LONGLONG)runtime->Timeline.ActiveAddress;
     }

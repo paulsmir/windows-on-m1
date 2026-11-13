@@ -220,6 +220,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
   if (context == NULL)
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlZeroMemory(context, sizeof(*context));
+  AdmissionDisplayInitialize(context, ADMISSION_BROKER_PAGE_DISPLAYS);
   AdmissionObjectsInitializeAdapter(&context->ObjectAdapter);
   context->Win32BootGeneration = (ULONG)KeQueryInterruptTime();
   if (context->Win32BootGeneration == 0u)
@@ -494,7 +495,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
     /* An uncertain REGISTER/RELEASE result retains every lower memory owner.
      * PnP teardown may retry AdmissionScanoutStop, but must not unmap a pool
      * that m1n1/DCP could still own. */
-    if (context->ScanoutRuntime != NULL)
+    if (AdmissionDisplayScanoutPresent(context))
       return status;
     (void)AdmissionPlatformRuntimeStop(context);
     (void)AdmissionPagingStop(context);
@@ -540,13 +541,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
    * keeps two segments. */
   AdmissionMemoryPoolStart(context);
 #endif
-  context->DisplayActive = TRUE;
-  context->SourceVisible = TRUE;
-  context->CommittedWidth = APPLE_AGX_SCANOUT_J313_WIDTH;
-  context->CommittedHeight = APPLE_AGX_SCANOUT_J313_HEIGHT;
-  context->CommittedStride = APPLE_AGX_SCANOUT_J313_STRIDE;
-  context->CommittedFormat = D3DDDIFMT_A8R8G8B8;
-  context->CommittedScaling = (ULONG)D3DKMDT_VPPS_IDENTITY;
+  AdmissionDisplaySeedInherited(context);
   /* QueryAdapterInfo cannot run until StartDevice returns. Publish the complete
    * immutable implementation vector only after every runtime owner above has
    * started and the adapter object is live. */
@@ -614,8 +609,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceConte
   if (!AdmissionObjectsStopAdapter(&context->ObjectAdapter))
     return STATUS_DEVICE_BUSY;
   context->Started = FALSE;
-  context->DisplayActive = FALSE;
-  context->SourceVisible = FALSE;
+  AdmissionDisplayStopAll(context);
   InterlockedExchange(
       &context->FeatureReadyMask,
       APPLE_AGX_WDDM_READY_WDDM3_IDENTITY |
@@ -644,7 +638,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceCon
   AdmissionFlushSourceAddressReceipt(context);
   AdmissionFlushPresentTransfer(context);
   AdmissionFlushGdiReceipt(context);
-  if (context->ScanoutRuntime != NULL &&
+  if (AdmissionDisplayScanoutPresent(context) &&
       !NT_SUCCESS(AdmissionScanoutStop(context)))
     return STATUS_DEVICE_BUSY;
   if (context->PagingWorkItem != NULL &&

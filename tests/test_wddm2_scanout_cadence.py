@@ -38,6 +38,9 @@ static unsigned calls,clock_calls,mpo_takes;
 static void AdmissionScanoutTakeNextMpo(ADMISSION_SCANOUT_RUNTIME*p,int k){
  assert(p==&r && k==ADMISSION_SCANOUT_MPO_KIND_V2 && r.PendingValid);++mpo_takes;}
 static ADMISSION_SCANOUT_RUNTIME* AdmissionScanoutGet(ADMISSION_CONTEXT*c){(void)c;return &r;}
+/* C6: the runtime's display; here the context stands in for it. */
+static ADMISSION_CONTEXT *display_of_r;
+static ADMISSION_CONTEXT* AdmissionScanoutDisplay(ADMISSION_SCANOUT_RUNTIME*p){(void)p;return display_of_r;}
 static int InterlockedCompareExchange(int*p,int v,int c){int o=*p;if(o==c)*p=v;return o;}
 static int InterlockedExchange(int*p,int v){int o=*p;*p=v;return o;}
 static LONG64 InterlockedExchange64(LONG64*p,LONG64 v){LONG64 o=*p;*p=v;return o;}
@@ -51,7 +54,7 @@ static int AppleAgxFixedPanelQueuePresent(int*p,int s,APPLE_AGX_U64 o,APPLE_AGX_
 """
         scenario = r"""
 int main(void){
- ADMISSION_CONTEXT c={1}; r.IrqEnabled=1;r.DeferredPrimaryAddress=0x123000;r.DeferredFormat=1;
+ ADMISSION_CONTEXT c={1}; display_of_r=&c; r.IrqEnabled=1;r.DeferredPrimaryAddress=0x123000;r.DeferredFormat=1;
  assert(AdmissionScanoutQueueDeferred(&c)==0);
  assert(calls==1 && clock_calls==1 && r.PendingSequence==99 && r.PendingValid && mpo_takes==1);
  assert(AdmissionScanoutQueueDeferred(&c)==STATUS_DEVICE_BUSY);

@@ -2996,13 +2996,19 @@ _Use_decl_annotations_ void AdmissionRecordDisplayModes(
     snapshot.BrokerCaps = (LONG)caps;
     snapshot.ScaledModes = AdmissionScanoutScaledModes(Context) ? 1 : 0;
   }
-  snapshot.CommittedWidth = (LONG)Context->CommittedWidth;
-  snapshot.CommittedHeight = (LONG)Context->CommittedHeight;
-  snapshot.CommittedStride = (LONG)Context->CommittedStride;
-  snapshot.CommittedFormat = (LONG)Context->CommittedFormat;
-  snapshot.CommittedScaling = (LONG)Context->CommittedScaling;
-  snapshot.SourceVisible = Context->SourceVisible ? 1 : 0;
-  snapshot.DisplayActive = Context->DisplayActive ? 1 : 0;
+  /* C6: the receipt describes the display the broker page drives. */
+  {
+    const ADMISSION_DISPLAY *display = AdmissionDisplayScanoutOwner(Context);
+    if (display != NULL) {
+      snapshot.CommittedWidth = (LONG)display->CommittedWidth;
+      snapshot.CommittedHeight = (LONG)display->CommittedHeight;
+      snapshot.CommittedStride = (LONG)display->CommittedStride;
+      snapshot.CommittedFormat = (LONG)display->CommittedFormat;
+      snapshot.CommittedScaling = (LONG)display->CommittedScaling;
+      snapshot.SourceVisible = display->SourceVisible ? 1 : 0;
+      snapshot.DisplayActive = display->DisplayActive ? 1 : 0;
+    }
+  }
   if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
                                           PLUGPLAY_REGKEY_DEVICE,
                                           KEY_SET_VALUE, &key)))

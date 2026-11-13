@@ -191,7 +191,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionDdiInterruptRoutine(
       InterlockedCompareExchange(&context->InterruptIngressEnabled, 0, 0) == 0)
     return handled;
   InterlockedIncrement(&context->IrqIsrByMessage[MessageNumber & 3u]);
-  if (context->ScanoutRuntime != NULL) {
+  if (AdmissionDisplayScanoutPresent(context)) {
     if (AdmissionScanoutInterrupt(context)) {
       handled = TRUE;
       InterlockedIncrement(&context->IrqScanoutHandled);
@@ -238,7 +238,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiControlInterrupt(
     return STATUS_INVALID_PARAMETER;
   if (InterruptType != DXGK_INTERRUPT_CRTC_VSYNC)
     return STATUS_NOT_IMPLEMENTED;
-  if (context->ScanoutRuntime != NULL)
+  if (AdmissionDisplayScanoutPresent(context))
     return AdmissionScanoutControlInterrupt(context, EnableInterrupt);
   if (EnableInterrupt)
     return STATUS_NOT_SUPPORTED;

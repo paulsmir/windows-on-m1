@@ -2,6 +2,83 @@
 
 C_ASSERT(sizeof(DXGKARG_UPDATEMONITORLINKINFO) == 16);
 
+/* C6 step 1: the display set (display_topology.h).  AddDevice sets the
+ * count and the identity binding; nothing else writes them yet. */
+_Use_decl_annotations_ VOID AdmissionDisplayInitialize(
+    ADMISSION_CONTEXT *Context, ULONG Count) {
+  AdmissionDisplayBindingIdentity(&Context->Binding, Count);
+  Context->ScanoutBrokerDisplay = 0u;
+}
+
+_Use_decl_annotations_ ULONG AdmissionDisplayCount(ADMISSION_CONTEXT *Context) {
+  return Context == NULL || Context->Binding.Count > ADMISSION_MAX_DISPLAYS
+             ? 0u
+             : Context->Binding.Count;
+}
+
+_Use_decl_annotations_ ADMISSION_DISPLAY *AdmissionDisplayAt(
+    ADMISSION_CONTEXT *Context, ULONG TargetId) {
+  return TargetId < AdmissionDisplayCount(Context) ? &Context->Display[TargetId]
+                                                   : NULL;
+}
+
+_Use_decl_annotations_ ADMISSION_DISPLAY *AdmissionDisplayForSource(
+    ADMISSION_CONTEXT *Context, ULONG SourceId) {
+  if (Context == NULL)
+    return NULL;
+  return AdmissionDisplayAt(
+      Context, AdmissionDisplayBindingTarget(&Context->Binding, SourceId));
+}
+
+_Use_decl_annotations_ ADMISSION_DISPLAY *AdmissionDisplayScanoutOwner(
+    ADMISSION_CONTEXT *Context) {
+  return Context == NULL
+             ? NULL
+             : AdmissionDisplayAt(Context, Context->ScanoutBrokerDisplay);
+}
+
+_Use_decl_annotations_ VOID AdmissionDisplaySeedInherited(
+    ADMISSION_CONTEXT *Context) {
+  ULONG index;
+  ADMISSION_DISPLAY *display;
+  for (index = 0u; index < AdmissionDisplayCount(Context); ++index) {
+    display = &Context->Display[index];
+    display->DisplayActive = TRUE;
+    display->SourceVisible = TRUE;
+    display->CommittedWidth = APPLE_AGX_SCANOUT_J313_WIDTH;
+    display->CommittedHeight = APPLE_AGX_SCANOUT_J313_HEIGHT;
+    display->CommittedStride = APPLE_AGX_SCANOUT_J313_STRIDE;
+    display->CommittedFormat = D3DDDIFMT_A8R8G8B8;
+    display->CommittedScaling = (ULONG)D3DKMDT_VPPS_IDENTITY;
+  }
+}
+
+_Use_decl_annotations_ VOID AdmissionDisplayStopAll(ADMISSION_CONTEXT *Context) {
+  ULONG index;
+  for (index = 0u; index < AdmissionDisplayCount(Context); ++index) {
+    Context->Display[index].DisplayActive = FALSE;
+    Context->Display[index].SourceVisible = FALSE;
+  }
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionDisplayScanoutPresent(
+    ADMISSION_CONTEXT *Context) {
+  ULONG index;
+  for (index = 0u; index < AdmissionDisplayCount(Context); ++index)
+    if (Context->Display[index].ScanoutRuntime != NULL)
+      return TRUE;
+  return FALSE;
+}
+
+_Use_decl_annotations_ ULONG AdmissionDisplayIndex(
+    ADMISSION_CONTEXT *Context, const ADMISSION_DISPLAY *Display) {
+  ULONG index;
+  for (index = 0u; index < AdmissionDisplayCount(Context); ++index)
+    if (&Context->Display[index] == Display)
+      return index;
+  return ADMISSION_DISPLAY_UNBOUND;
+}
+
 /* Fixed J313 mode2 measured from the retained DCP owner in EXP495.
  * Active2560x1600,total2642x1682; fixed16:16 refresh3932151 derives266630kHz
  * at the reference clock precision. This describes the inherited mode only. */
@@ -140,11 +217,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPointerPosition(
     CONST HANDLE MiniportDeviceContext,
     CONST DXGKARG_SETPOINTERPOSITION *SetPointerPosition) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  ADMISSION_DISPLAY *display;
 
   if (context == NULL || !context->Started || SetPointerPosition == NULL ||
-      SetPointerPosition->VidPnSourceId != 0)
+      (display = AdmissionDisplayForSource(
+           context, SetPointerPosition->VidPnSourceId)) == NULL)
     return STATUS_INVALID_PARAMETER;
-  if (!context->DisplayActive || !SetPointerPosition->Flags.Visible)
+  if (!display->DisplayActive || !SetPointerPosition->Flags.Visible)
     return STATUS_SUCCESS;
   return STATUS_NOT_SUPPORTED;
 }
@@ -799,25 +878,41 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
     CONST HANDLE MiniportDeviceContext,
     CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *SetVidPnSourceVisibility) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  ADMISSION_DISPLAY *display;
+  ULONG source, first, last;
 
   if (context == NULL || !context->Started ||
-      SetVidPnSourceVisibility == NULL ||
-      (SetVidPnSourceVisibility->VidPnSourceId != 0 &&
-       SetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL))
+      SetVidPnSourceVisibility == NULL)
     return STATUS_INVALID_PARAMETER;
+  /* C6: one source, or every source for D3DDDI_ID_ALL. */
+  if (SetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL) {
+    first = 0u;
+    last = AdmissionDisplayCount(context);
+  } else {
+    if (AdmissionDisplayForSource(
+            context, SetVidPnSourceVisibility->VidPnSourceId) == NULL)
+      return STATUS_INVALID_PARAMETER;
+    first = SetVidPnSourceVisibility->VidPnSourceId;
+    last = first + 1u;
+  }
   AdmissionDisplayRingRecord(context, 1u, 0u,
       SetVidPnSourceVisibility->Visible ? 1u : 0u, 0ULL, 0ULL);
-  if (!NT_SUCCESS(AdmissionScanoutSetVisible(
-          context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE)))
-    return STATUS_DEVICE_HARDWARE_ERROR;
-  context->SourceVisible = SetVidPnSourceVisibility->Visible ? TRUE : FALSE;
-  InterlockedIncrement(&context->DisplayModes.VisibilityCalls);
-  InterlockedExchange(&context->DisplayModes.LastVisible,
-                      context->SourceVisible ? 1 : 0);
-  /* Show a primary that dxgkrnl set while the source was hidden. A busy
-   * queue keeps the deferred address for the next visibility change. */
-  if (context->SourceVisible)
-    (void)AdmissionScanoutQueueDeferred(context);
+  for (source = first; source < last; ++source) {
+    display = AdmissionDisplayForSource(context, source);
+    if (display == NULL)
+      continue;
+    if (!NT_SUCCESS(AdmissionScanoutSetVisible(
+            context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE)))
+      return STATUS_DEVICE_HARDWARE_ERROR;
+    display->SourceVisible = SetVidPnSourceVisibility->Visible ? TRUE : FALSE;
+    InterlockedIncrement(&context->DisplayModes.VisibilityCalls);
+    InterlockedExchange(&context->DisplayModes.LastVisible,
+                        display->SourceVisible ? 1 : 0);
+    /* Show a primary that dxgkrnl set while the source was hidden. A busy
+     * queue keeps the deferred address for the next visibility change. */
+    if (display->SourceVisible)
+      (void)AdmissionScanoutQueueDeferred(context);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -839,6 +934,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
   D3DKMDT_HVIDPNSOURCEMODESET sourceSet = 0;
   D3DKMDT_VIDPN_PRESENT_PATH_SCALING scaling = D3DKMDT_VPPS_UNINITIALIZED;
   SIZE_T numberOfPaths = 0;
+  ADMISSION_DISPLAY *display = NULL;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
 
   if (context != NULL && CommitVidPn != NULL)
@@ -848,13 +944,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
         CommitVidPn->Flags.PathPoweredOff || CommitVidPn->hFunctionalVidPn == 0
             ? 1u : 0u, 0ULL, (ULONGLONG)(ULONG_PTR)CommitVidPn->hPrimaryAllocation);
   if (context == NULL || !context->Started || CommitVidPn == NULL ||
-      CommitVidPn->AffectedVidPnSourceId != 0)
+      (display = AdmissionDisplayForSource(
+           context, CommitVidPn->AffectedVidPnSourceId)) == NULL)
     goto Exit;
   if (CommitVidPn->Flags.PathPoweredOff || CommitVidPn->hFunctionalVidPn == 0) {
     status = AdmissionScanoutSetVisible(context, FALSE);
     if (!NT_SUCCESS(status))
       goto Exit;
-    context->DisplayActive = FALSE;
+    display->DisplayActive = FALSE;
     status = STATUS_SUCCESS;
     goto Exit;
   }
@@ -874,7 +971,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
     status = AdmissionScanoutSetVisible(context, FALSE);
     if (!NT_SUCCESS(status))
       goto Exit;
-    context->DisplayActive = FALSE;
+    display->DisplayActive = FALSE;
     status = STATUS_SUCCESS;
     goto Exit;
   }
@@ -884,7 +981,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
     status = AdmissionScanoutSetVisible(context, FALSE);
     if (!NT_SUCCESS(status))
       goto Exit;
-    context->DisplayActive = FALSE;
+    display->DisplayActive = FALSE;
     status = STATUS_SUCCESS;
     goto Exit;
   }
@@ -977,25 +1074,31 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
       pinnedSourceMode->Format.Graphics.PixelFormat, panelScaling);
   if (!NT_SUCCESS(status))
     goto Exit;
-  context->CommittedWidth =
+  display->CommittedWidth =
       (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cx;
-  context->CommittedHeight =
+  display->CommittedHeight =
       (ULONG)pinnedSourceMode->Format.Graphics.PrimSurfSize.cy;
-  context->CommittedStride = (ULONG)pinnedSourceMode->Format.Graphics.Stride;
-  context->CommittedFormat = pinnedSourceMode->Format.Graphics.PixelFormat;
-  context->CommittedScaling = (ULONG)scaling;
+  display->CommittedStride = (ULONG)pinnedSourceMode->Format.Graphics.Stride;
+  display->CommittedFormat = pinnedSourceMode->Format.Graphics.PixelFormat;
+  display->CommittedScaling = (ULONG)scaling;
   InterlockedExchange(&context->DisplayModes.LastCommitScaling, (LONG)scaling);
-  context->DisplayActive = TRUE;
+  display->DisplayActive = TRUE;
   status = STATUS_SUCCESS;
 
 Exit:
   if (context != NULL && CommitVidPn != NULL) {
+    /* Ring kind 8 is a receipt: an unknown source reports the geometry of
+     * the display the broker page drives. */
+    ADMISSION_DISPLAY *ringDisplay =
+        display != NULL ? display : AdmissionDisplayScanoutOwner(context);
     InterlockedIncrement(&context->DisplayModes.CommitCalls);
     InterlockedExchange(&context->DisplayModes.LastCommitStatus, (LONG)status);
     /* Ring kind 8: the commit's status and the geometry now committed. */
     AdmissionDisplayRingRecord(context, 8u, (ULONG)status,
-        context->CommittedWidth | (context->CommittedHeight << 16), 0ULL,
-        (ULONGLONG)(ULONG_PTR)CommitVidPn->hPrimaryAllocation);
+        ringDisplay != NULL
+            ? ringDisplay->CommittedWidth | (ringDisplay->CommittedHeight << 16)
+            : 0u,
+        0ULL, (ULONGLONG)(ULONG_PTR)CommitVidPn->hPrimaryAllocation);
   }
   if (pinnedTargetMode != NULL && targetSetInterface != NULL && targetSet != 0)
     targetSetInterface->pfnReleaseModeInfo(targetSet, pinnedTargetMode);
@@ -1019,14 +1122,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateActiveVidPnPresentPath(
     CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *UpdateActiveVidPnPresentPath) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
   CONST D3DKMDT_VIDPN_PRESENT_PATH *path;
+  ADMISSION_DISPLAY *display;
 
   if (context == NULL || !context->Started ||
       UpdateActiveVidPnPresentPath == NULL)
     return STATUS_INVALID_PARAMETER;
   path = &UpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
-  if (path->VidPnSourceId != 0)
+  display = AdmissionDisplayForSource(context, path->VidPnSourceId);
+  if (display == NULL)
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
-  if (path->VidPnTargetId != 0)
+  if (AdmissionDisplayAt(context, path->VidPnTargetId) != display)
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
   if (path->GammaRamp.Type != D3DDDI_GAMMARAMP_DEFAULT)
     return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
@@ -1035,7 +1140,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateActiveVidPnPresentPath(
    * destination rectangle at DIRQL; a new scaling needs CommitVidPn. */
   if (path->ContentTransformation.Scaling != D3DKMDT_VPPS_NOTSPECIFIED &&
       path->ContentTransformation.Scaling != D3DKMDT_VPPS_UNINITIALIZED &&
-      (ULONG)path->ContentTransformation.Scaling != context->CommittedScaling)
+      (ULONG)path->ContentTransformation.Scaling != display->CommittedScaling)
     return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
   if (path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
       path->ContentTransformation.Rotation != D3DKMDT_VPPR_NOTSPECIFIED &&
@@ -1145,6 +1250,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
   ADMISSION_SOURCE_ADDRESS_RECEIPT *receipt = NULL;
   ADMISSION_LOCAL_MEMORY_VIEW selectedMemory;
   ADMISSION_SCANOUT_MEMORY_VIEW scanoutMemory;
+  ADMISSION_DISPLAY *display = NULL;
+  ADMISSION_DISPLAY *receiptDisplay;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
   ADMISSION_STANDARD_PRESENT_EVENT traceEvent;
@@ -1152,6 +1259,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
 
   if (context == NULL)
     return status;
+  if (SetVidPnSourceAddress != NULL)
+    display = AdmissionDisplayForSource(context,
+                                        SetVidPnSourceAddress->VidPnSourceId);
+  /* The receipt of an unknown source shows the broker page's display. */
+  receiptDisplay = display != NULL ? display
+                                   : AdmissionDisplayScanoutOwner(context);
   if (SetVidPnSourceAddress != NULL)
     AdmissionDisplayRingRecord(context, 3u, SetVidPnSourceAddress->Flags.Value,
         SetVidPnSourceAddress->PrimarySegment,
@@ -1189,13 +1302,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
       receipt->Flags = SetVidPnSourceAddress->Flags.Value;
       receipt->ContextCount = SetVidPnSourceAddress->ContextCount;
     }
-    receipt->Width = context->CommittedWidth;
-    receipt->Height = context->CommittedHeight;
-    receipt->Stride = context->CommittedStride;
-    receipt->Format = context->CommittedFormat;
+    if (receiptDisplay != NULL) {
+      receipt->Width = receiptDisplay->CommittedWidth;
+      receipt->Height = receiptDisplay->CommittedHeight;
+      receipt->Stride = receiptDisplay->CommittedStride;
+      receipt->Format = receiptDisplay->CommittedFormat;
+      receipt->DisplayActive = receiptDisplay->DisplayActive;
+      receipt->SourceVisible = receiptDisplay->SourceVisible;
+    }
     receipt->Started = context->Started;
-    receipt->DisplayActive = context->DisplayActive;
-    receipt->SourceVisible = context->SourceVisible;
     receipt->ScanoutState = AdmissionScanoutReceiptState(context);
     receipt->SelectedMapStatus = (ULONG)STATUS_INVALID_ADDRESS;
     receipt->CacheCleanPerformed = 0u;
@@ -1233,11 +1348,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
   InterlockedExchange(&context->SourceAddressStatus, (LONG)STATUS_PENDING);
   if (SetVidPnSourceAddress != NULL && context->Started &&
       SetVidPnSourceAddress->hAllocation != NULL &&
-      SetVidPnSourceAddress->VidPnSourceId == 0 &&
-      AdmissionScanoutSourceModeSupported(context, context->CommittedWidth,
-                                          context->CommittedHeight,
-                                          context->CommittedStride) &&
-      AdmissionScanoutFormatSupported(context, context->CommittedFormat)) {
+      display != NULL &&
+      AdmissionScanoutSourceModeSupported(context, display->CommittedWidth,
+                                          display->CommittedHeight,
+                                          display->CommittedStride) &&
+      AdmissionScanoutFormatSupported(context, display->CommittedFormat)) {
     if (receipt != NULL)
       receipt->QueueCalled = 1u;
     status = AdmissionScanoutQueuePresent(context, SetVidPnSourceAddress);

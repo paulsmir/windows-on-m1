@@ -167,6 +167,7 @@
     <ClCompile Include="src\mpo_contract.c" />
     <ClCompile Include="src\mpo_layers.c" />
     <ClCompile Include="src\mpo_hold.c" />
+    <ClCompile Include="src\display_topology.c" />
     <ClCompile Include="src\mpo_windows.c" />
     <ClCompile Include="src\standard_present_windows.c" />
     <ClCompile Include="src\dwm_ddi_probe_windows.c" />
@@ -246,6 +247,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\render_admission.h" />
+    <ClInclude Include="include\display_topology.h" />
     <ClInclude Include="include\render_gpu_fault.h" />
     <ClInclude Include="include\render_win32_transport.h" />
     <ClInclude Include="include\apple_agx_dynamic_job.h" />

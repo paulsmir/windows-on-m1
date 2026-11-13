@@ -27,6 +27,11 @@ def extract(source, name):
 
 
 DISPLAY_FUNCTIONS = (
+    "AdmissionDisplayInitialize",
+    "AdmissionDisplayCount",
+    "AdmissionDisplayAt",
+    "AdmissionDisplayForSource",
+    "AdmissionDisplayScanoutOwner",
     "AdmissionFillPanelSignalInfo",
     "AdmissionDisplaySourceModeOffered",
     "AdmissionDisplayScalingCofunctional",
@@ -46,6 +51,7 @@ DISPLAY_FUNCTIONS = (
     "AdmissionDdiUpdateActiveVidPnPresentPath",
 )
 SCANOUT_FUNCTIONS = (
+    "AdmissionScanoutDisplay",
     "AdmissionScanoutGet",
     "AdmissionScanoutFormatSupported",
     "AdmissionScanoutScaledModes",
@@ -64,6 +70,7 @@ SHIM = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "apple_agx_fixed_panel.h"
+#include "display_topology.h"
 
 #define _Use_decl_annotations_
 #define CONST const
@@ -271,25 +278,36 @@ typedef struct {
 typedef struct _ADMISSION_CONTEXT ADMISSION_CONTEXT;
 typedef struct {
   ADMISSION_CONTEXT *Adapter;
+  ULONG DisplayIndex;
   APPLE_AGX_FIXED_PANEL Panel;
 } ADMISSION_SCANOUT_RUNTIME;
 typedef int32_t LONG;
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 RECEIPT_STRUCT
-struct _ADMISSION_CONTEXT {
-  BOOLEAN Started, DisplayActive, SourceVisible;
+typedef struct {
+  void *ScanoutRuntime;
+  BOOLEAN DisplayActive, SourceVisible;
   ULONG CommittedWidth, CommittedHeight, CommittedStride;
   D3DDDIFORMAT CommittedFormat;
   ULONG CommittedScaling;
+} ADMISSION_DISPLAY;
+struct _ADMISSION_CONTEXT {
+  BOOLEAN Started;
+  ADMISSION_DISPLAY_BINDING Binding;
+  ADMISSION_DISPLAY Display[ADMISSION_MAX_DISPLAYS];
+  ULONG ScanoutBrokerDisplay;
   ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
-  void *ScanoutRuntime;
   struct {
     NTSTATUS (*DxgkCbQueryVidPnInterface)(D3DKMDT_HVIDPN, UINT,
                                           const DXGK_VIDPN_INTERFACE **);
   } Interface;
 };
 
+ULONG AdmissionDisplayCount(ADMISSION_CONTEXT *);
+ADMISSION_DISPLAY *AdmissionDisplayAt(ADMISSION_CONTEXT *, ULONG);
+ADMISSION_DISPLAY *AdmissionDisplayForSource(ADMISSION_CONTEXT *, ULONG);
+ADMISSION_DISPLAY *AdmissionDisplayScanoutOwner(ADMISSION_CONTEXT *);
 static void AdmissionDisplayRingRecord(ADMISSION_CONTEXT *Context, ULONG Kind,
     ULONG Flags, ULONG Detail, ULONGLONG Address, ULONGLONG Allocation) {
   (void)Context; (void)Kind; (void)Flags; (void)Detail; (void)Address;
@@ -521,6 +539,8 @@ static NTSTATUS m_release(D3DKMDT_HMONITORSOURCEMODESET s, const D3DKMDT_MONITOR
 static const DXGK_MONITORSOURCEMODESET_INTERFACE monitor_if = { m_new, m_add, m_release };
 
 static ADMISSION_CONTEXT context;
+/* The one display of the single-panel adapter (target 0). */
+#define D0 (context.Display[0])
 
 static void start(uint32_t extra_caps) {
   APPLE_AGX_SCANOUT_IO io;
@@ -537,15 +557,17 @@ static void start(uint32_t extra_caps) {
   assert(AppleAgxFixedPanelStart(&runtime.Panel, 100ULL) ==
          AppleAgxFixedPanelOk);
   runtime.Adapter = &context;
-  context.ScanoutRuntime = &runtime;
+  /* lifecycle.c AddDevice: one display, identity binding. */
+  AdmissionDisplayInitialize(&context, 1u);
+  D0.ScanoutRuntime = &runtime;
   context.Started = TRUE;
   context.Interface.DxgkCbQueryVidPnInterface = query_vidpn;
   /* lifecycle.c: the inherited native mode. */
-  context.DisplayActive = TRUE;
-  context.SourceVisible = TRUE;
-  context.CommittedWidth = 2560u; context.CommittedHeight = 1600u;
-  context.CommittedStride = 10240u; context.CommittedFormat = D3DDDIFMT_A8R8G8B8;
-  context.CommittedScaling = D3DKMDT_VPPS_IDENTITY;
+  D0.DisplayActive = TRUE;
+  D0.SourceVisible = TRUE;
+  D0.CommittedWidth = 2560u; D0.CommittedHeight = 1600u;
+  D0.CommittedStride = 10240u; D0.CommittedFormat = D3DDDIFMT_A8R8G8B8;
+  D0.CommittedScaling = D3DKMDT_VPPS_IDENTITY;
   assert(AdmissionScanoutCommit(&context, 2560u, 1600u, 10240u,
                                 D3DDDIFMT_A8R8G8B8, D3DKMDT_VPPS_IDENTITY) ==
          STATUS_SUCCESS);
@@ -654,15 +676,15 @@ static void test_fixed_broker_offers_only_native(void) {
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(!supported(v));
   assert(commit(v) == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE);
-  assert(context.CommittedWidth == 2560u);
+  assert(D0.CommittedWidth == 2560u);
   done(v);
 
   v = vidpn(D3DKMDT_VPPS_IDENTITY);
   pin_source(v, 2560u, 1600u, 10240u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedWidth == 2560u &&
-         context.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
+  assert(D0.CommittedWidth == 2560u &&
+         D0.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
   done(v);
 
   /* A persisted non-identity pin keeps the native mode, as before rc106. */
@@ -781,7 +803,7 @@ static void test_scaled_commit_and_pinned_validation(void) {
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(!supported(v));
   assert(commit(v) == STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED);
-  assert(context.CommittedWidth == 2560u);
+  assert(D0.CommittedWidth == 2560u);
   done(v);
   v = vidpn(D3DKMDT_VPPS_UNPINNED);
   pin_source(v, 1366u, 768u, 5464u, D3DDDIFMT_A8R8G8B8);
@@ -802,10 +824,10 @@ static void test_scaled_commit_and_pinned_validation(void) {
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.DisplayActive);
-  assert(context.CommittedWidth == 1920u && context.CommittedHeight == 1080u &&
-         context.CommittedStride == 7680u &&
-         context.CommittedScaling == D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX);
+  assert(D0.DisplayActive);
+  assert(D0.CommittedWidth == 1920u && D0.CommittedHeight == 1080u &&
+         D0.CommittedStride == 7680u &&
+         D0.CommittedScaling == D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX);
   assert(runtime.Panel.Scanout.PresentWidth == 1920u &&
          runtime.Panel.Scanout.PresentSurfaceBytes == 7680ull * 1080u);
   assert(runtime.Panel.Scanout.PresentDestOrigin == (80u << 16u));
@@ -834,7 +856,7 @@ static void test_scaled_commit_and_pinned_validation(void) {
   v = vidpn(D3DKMDT_VPPS_CENTERED);
   pin_source(v, 1280u, 720u, 5120u, D3DDDIFMT_A8R8G8B8);
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedScaling == D3DKMDT_VPPS_CENTERED);
+  assert(D0.CommittedScaling == D3DKMDT_VPPS_CENTERED);
   assert(runtime.Panel.Scanout.PresentDestOrigin == (640u | (440u << 16u)));
   done(v);
 
@@ -844,8 +866,8 @@ static void test_scaled_commit_and_pinned_validation(void) {
   pin_source(v, 2560u, 1600u, 10240u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedWidth == 2560u &&
-         context.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
+  assert(D0.CommittedWidth == 2560u &&
+         D0.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
   assert(runtime.Panel.Scanout.PresentSurfaceBytes ==
          APPLE_AGX_SCANOUT_J313_SURFACE_SIZE);
   assert(runtime.Panel.Scanout.PresentDestSize == (2560u | (1600u << 16u)));
@@ -881,8 +903,8 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
   assert(enum_cofunc(v) == STATUS_SUCCESS);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedWidth == 1920u && context.CommittedHeight == 1080u &&
-         context.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
+  assert(D0.CommittedWidth == 1920u && D0.CommittedHeight == 1080u &&
+         D0.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
   assert(runtime.Panel.Scanout.PresentDestOrigin == (0u | (80u << 16)));
   assert(runtime.Panel.Scanout.PresentDestSize == (2560u | (1440u << 16)));
   assert(context.DisplayModes.LastCommitTargetWidth == 1920 &&
@@ -895,7 +917,7 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
   pin_source(v, 1280u, 720u, 5120u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedWidth == 1280u && context.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
+  assert(D0.CommittedWidth == 1280u && D0.CommittedScaling == D3DKMDT_VPPS_IDENTITY);
   assert(runtime.Panel.Scanout.PresentDestOrigin == (0u | (80u << 16)));
   done(v);
 
@@ -905,7 +927,7 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
   pin_source(v, 1280u, 720u, 5120u, D3DDDIFMT_A8R8G8B8);
   assert(!supported(v));
   assert(commit(v) == STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED);
-  assert(context.CommittedWidth == 1280u);
+  assert(D0.CommittedWidth == 1280u);
   done(v);
   v = vidpn(D3DKMDT_VPPS_STRETCHED);
   pin_target(v, 1920u, 1080u);
@@ -931,7 +953,7 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
   assert(commit(v) == STATUS_SUCCESS);
-  assert(context.CommittedScaling == D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX);
+  assert(D0.CommittedScaling == D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX);
   assert(runtime.Panel.Scanout.PresentDestOrigin == (0u | (80u << 16)));
   done(v);
 
@@ -989,6 +1011,8 @@ class VidPnScaledModeTests(unittest.TestCase):
                  "-I", str(SHARED / "include"), str(program),
                  str(SHARED / "src" / "apple_agx_fixed_panel.c"),
                  str(SHARED / "src" / "apple_agx_scanout.c"),
+                 "-I", str(KMD / "include"),
+                 str(KMD / "src" / "display_topology.c"),
                  "-o", str(binary)],
                 check=True)
             subprocess.run([str(binary)], check=True)
@@ -1014,13 +1038,13 @@ class VidPnScaledModeTests(unittest.TestCase):
         flip = callbacks[callbacks.index("FlipOnVSyncMmIo flip: no DMA buffer"):]
         flip = flip[:flip.index("return STATUS_SUCCESS;")]
         self.assertNotIn("2560u", flip)
-        self.assertIn("adapter->CommittedWidth", flip)
+        self.assertIn("flipDisplay->CommittedWidth", flip)
         address = extract(display, "AdmissionDdiSetVidPnSourceAddress")
         self.assertNotIn("== 2560", address)
         self.assertIn("AdmissionScanoutSourceModeSupported(context", address)
         queue = extract(scanout, "AdmissionScanoutQueuePresent")
         self.assertNotIn("APPLE_AGX_SCANOUT_J313", queue)
-        self.assertIn("description->Width != Context->CommittedWidth", queue)
+        self.assertIn("description->Width != display->CommittedWidth", queue)
         # EXP2055: 1920x1080 (0x7e9000 bytes) is not a 64 KiB multiple; the
         # segment translation must get the aligned span or every flip fails.
         translate = queue[queue.index("AppleAgxLocalSegmentAddressToGpuVa("):]

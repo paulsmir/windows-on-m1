@@ -136,6 +136,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
       (ADMISSION_RENDER_CONTEXT *)Context;
   ADMISSION_OPEN_ALLOCATION *source;
   const ADMISSION_ALLOCATION_DESCRIPTION *description;
+  const ADMISSION_DISPLAY *flipDisplay = NULL;
   NTSTATUS status;
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
   ADMISSION_STANDARD_PRESENT_EVENT traceEvent;
@@ -281,22 +282,25 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
     return STATUS_INVALID_HANDLE;
   }
   description = &source->Allocation->Description;
-  /* rc106: the flip source has the committed source-mode geometry.  rc110
+  /* C6: the MMIO flip lands on the display the broker page drives (the
+   * runtime SetVidPnSourceAddress queues on).
+   * rc106: the flip source has the committed source-mode geometry.  rc110
    * (EXP2049): a linear scanout-capable allocation in any broker format,
    * not necessarily the committed source mode's pixel format. */
   if (!AdmissionAllocationDescriptionValid(description) ||
       adapter == NULL ||
       !((const ADMISSION_ALLOCATION_HANDLE *)source->Allocation)
            ->ScanoutCapable ||
-      description->Width != adapter->CommittedWidth ||
-      description->Height != adapter->CommittedHeight ||
-      description->Pitch != adapter->CommittedStride ||
+      (flipDisplay = AdmissionDisplayScanoutOwner(adapter)) == NULL ||
+      description->Width != flipDisplay->CommittedWidth ||
+      description->Height != flipDisplay->CommittedHeight ||
+      description->Pitch != flipDisplay->CommittedStride ||
       description->BytesPerPixel != 4u ||
-      description->Size != (ULONGLONG)adapter->CommittedStride *
-                               adapter->CommittedHeight ||
-      !AdmissionScanoutSourceModeSupported(adapter, adapter->CommittedWidth,
-                                           adapter->CommittedHeight,
-                                           adapter->CommittedStride) ||
+      description->Size != (ULONGLONG)flipDisplay->CommittedStride *
+                               flipDisplay->CommittedHeight ||
+      !AdmissionScanoutSourceModeSupported(adapter, flipDisplay->CommittedWidth,
+                                           flipDisplay->CommittedHeight,
+                                           flipDisplay->CommittedStride) ||
       !AdmissionScanoutFormatSupported(adapter,
                                        (D3DDDIFORMAT)description->Format)) {
     AdmissionRecordPresent(device, Present, 3u,

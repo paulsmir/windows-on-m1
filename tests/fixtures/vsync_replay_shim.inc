@@ -53,7 +53,9 @@ static LONG64 InterlockedExchange64(volatile LONG64*p,LONG64 v){LONG64 o=*p;*p=v
 static void InterlockedIncrement(volatile LONG*p){++*p;}
 #define ADMISSION_MPO_GATE_CLEAR_STOP 1u /* S2-1b receipt (render_admission.h) */
 typedef struct {int InterruptType;struct{unsigned VidPnTargetId;struct{LONG64 QuadPart;} PhysicalAddress;}CrtcVsync;struct{unsigned VidPnTargetId,PhysicalAdapterMask,MultiPlaneOverlayVsyncInfoCount;DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2*pMultiPlaneOverlayVsyncInfo;unsigned long long GpuFrequency,GpuClockCounter;}CrtcVsyncWithMultiPlaneOverlay2;} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
-typedef struct {void*ScanoutRuntime;int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1;}Mpo;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;}MpoPlanes[2];} ADMISSION_CONTEXT;
+/* C6: the per-display state the scan-out code reaches (display.c accessors below). */
+typedef struct {void*ScanoutRuntime;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;int DisplayActive,SourceVisible;} ADMISSION_DISPLAY;
+typedef struct {ADMISSION_DISPLAY Display[1];int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1;}Mpo;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;}MpoPlanes[2];} ADMISSION_CONTEXT;
 static unsigned notifications,dpcs,notified_dpcs;static LONG64 last_address;static int last_type;static unsigned long long last_present_id;
 /* S2: every VSYNC_INFO2 entry of the last MPO notification. */
 static unsigned last_mpo_count,last_mpo_layer[2];static unsigned long long last_mpo_id[2];
@@ -67,8 +69,11 @@ static APPLE_AGX_SCANOUT_BOOL write32(void*c,unsigned o,unsigned v){(void)c;if(o
 
 static NTSTATUS sync_exec(void*d,BOOLEAN(*f)(void*),void*c,ULONG n,BOOLEAN*out){unsigned o=fakeIrql;(void)d;(void)n;fakeIrql=3;*out=f(c);fakeIrql=o;return 0;}
 
-static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT*c){return c?c->ScanoutRuntime:0;}
-static void setup(ADMISSION_CONTEXT*c,ADMISSION_SCANOUT_RUNTIME*r){memset(c,0,sizeof(*c));memset(r,0,sizeof(*r));c->ScanoutRuntime=r;c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=sync_exec;c->Interface.DxgkCbNotifyDpc=notify_dpc;r->Timeline.Running=1;r->Timeline.Enabled=1;r->VsyncNotifyEnabled=1;fakeNow=10000000;fakeIrql=0;freed=flushed=timer_sets=0;c->Interface.DxgkCbNotifyInterrupt=notify;c->Interface.DxgkCbQueueDpc=queue;r->Adapter=c;r->IrqEnabled=1;r->Panel.Started=1;r->Panel.Scanout.Qualified=1;r->Panel.Scanout.AbiVersion=2;r->Panel.Scanout.Capabilities=APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES;r->Panel.Scanout.Io.Read32=read32;r->Panel.Scanout.Io.Read64=read64;r->Panel.Scanout.Io.Write32=write32;notifications=dpcs=0;last_address=0;irq=0;}
+static ADMISSION_DISPLAY *AdmissionDisplayScanoutOwner(ADMISSION_CONTEXT*c){return c?&c->Display[0]:0;}
+static __attribute__((unused)) BOOLEAN AdmissionDisplayScanoutPresent(ADMISSION_CONTEXT*c){return c&&c->Display[0].ScanoutRuntime;}
+static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT*c){return c?c->Display[0].ScanoutRuntime:0;}
+static __attribute__((unused)) ADMISSION_DISPLAY *AdmissionScanoutDisplay(ADMISSION_SCANOUT_RUNTIME*r){return r->DisplayIndex==0u?&r->Adapter->Display[0]:0;}
+static void setup(ADMISSION_CONTEXT*c,ADMISSION_SCANOUT_RUNTIME*r){memset(c,0,sizeof(*c));memset(r,0,sizeof(*r));c->Display[0].ScanoutRuntime=r;c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=sync_exec;c->Interface.DxgkCbNotifyDpc=notify_dpc;r->Timeline.Running=1;r->Timeline.Enabled=1;r->VsyncNotifyEnabled=1;fakeNow=10000000;fakeIrql=0;freed=flushed=timer_sets=0;c->Interface.DxgkCbNotifyInterrupt=notify;c->Interface.DxgkCbQueueDpc=queue;r->Adapter=c;r->IrqEnabled=1;r->Panel.Started=1;r->Panel.Scanout.Qualified=1;r->Panel.Scanout.AbiVersion=2;r->Panel.Scanout.Capabilities=APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES;r->Panel.Scanout.Io.Read32=read32;r->Panel.Scanout.Io.Read64=read64;r->Panel.Scanout.Io.Write32=write32;notifications=dpcs=0;last_address=0;irq=0;}
 static void pending(ADMISSION_SCANOUT_RUNTIME*r,unsigned seq,LONG64 address){r->PendingValid=1;r->PresentGate=1;r->PendingSequence=seq;r->PendingPhysicalAddress=address;r->Panel.Scanout.PresentPending=1;r->Panel.Scanout.PendingPresentSequence=seq;irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=seq;}
 
 static APPLE_AGX_SCANOUT_U64 AdmissionScanoutNow(void*p){(void)p;return fakeNow/10000;}
@@ -98,7 +103,7 @@ static ULONGLONG KeQueryInterruptTime(void){return fakeNow;}
 
 typedef struct {ULONG NodeOrdinal,EngineOrdinal,LastAbortedFenceId;} DXGKARG_RESETENGINE;
 static NTSTATUS reset_status;
-static NTSTATUS AdmissionDdiResetEngine(HANDLE c,DXGKARG_RESETENGINE*a){(void)a;ADMISSION_SCANOUT_RUNTIME*r=((ADMISSION_CONTEXT*)c)->ScanoutRuntime;assert(!r->Timeline.Running&&!r->VsyncTimer.Armed&&flushed);return reset_status;}
+static NTSTATUS AdmissionDdiResetEngine(HANDLE c,DXGKARG_RESETENGINE*a){(void)a;ADMISSION_SCANOUT_RUNTIME*r=((ADMISSION_CONTEXT*)c)->Display[0].ScanoutRuntime;assert(!r->Timeline.Running&&!r->VsyncTimer.Armed&&flushed);return reset_status;}
 #define ADMISSION_GPU_RESET_ADAPTER 2u
 static NTSTATUS AdmissionResetEngineEntry(HANDLE c,DXGKARG_RESETENGINE*a,ULONG e){(void)e;return AdmissionDdiResetEngine(c,a);}
 static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT*c,int*o){(void)c;(void)o;} /* TDR-H0, switch off */

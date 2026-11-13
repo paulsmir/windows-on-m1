@@ -25,8 +25,8 @@ def compile_and_run(scenarios):
     code+='\n'+function(scheduler,'_Use_decl_annotations_ NTSTATUS AdmissionDdiRestartFromTimeout(')
     code+='\n'+function((ROOT/'drivers/apple-agx/render-admission/src/interrupt.c').read_text(),'VOID AdmissionDdiDpcRoutine(')
     start=function(s,'_Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(')
-    publication='  Context->ScanoutRuntime = runtime;'+start.rsplit('  Context->ScanoutRuntime = runtime;',1)[1]
-    code+='\nstatic NTSTATUS finish_start(ADMISSION_CONTEXT *Context,ADMISSION_SCANOUT_RUNTIME *runtime) {\n'+publication+'\n'
+    publication='  display->ScanoutRuntime = runtime;'+start.rsplit('  display->ScanoutRuntime = runtime;',1)[1]
+    code+='\nstatic NTSTATUS finish_start(ADMISSION_CONTEXT *Context,ADMISSION_SCANOUT_RUNTIME *runtime) {\n  ADMISSION_DISPLAY *display=AdmissionDisplayScanoutOwner(Context);\n'+publication+'\n'
     code+=scenarios
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'replay.c';p.write_text(code);binary=Path(tmp)/'replay';shared=ROOT/'drivers/apple-agx/shared'

@@ -136,6 +136,8 @@ static unsigned dpc_queued;
 static BOOLEAN QueueDpc(HANDLE h) { (void)h; ++dpc_queued; return TRUE; }
 static unsigned scanout_calls, broker_calls;
 static BOOLEAN AdmissionScanoutInterrupt(ADMISSION_CONTEXT *c) { (void)c; ++scanout_calls; return FALSE; }
+/* C6 (display.c): a scan-out runtime on any display. */
+static BOOLEAN AdmissionDisplayScanoutPresent(ADMISSION_CONTEXT *c) { return c->ScanoutRuntime != NULL; }
 static ULONG AdmissionAcknowledgeInterrupt(ADMISSION_CONTEXT *c) { (void)c; ++broker_calls; return 0u; }
 
 ''' + "%CODE%" + r'''

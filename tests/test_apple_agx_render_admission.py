@@ -217,9 +217,14 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("DxgkCbAcquirePostDisplayOwnership", lifecycle)
         self.assertIn("AppleAgxPostDisplayRoute(", lifecycle)
         self.assertIn("AppleAgxPostDisplayGeometryRejected", lifecycle)
-        self.assertIn("APPLE_AGX_SCANOUT_J313_WIDTH", lifecycle)
-        self.assertIn("APPLE_AGX_SCANOUT_J313_HEIGHT", lifecycle)
-        self.assertIn("APPLE_AGX_SCANOUT_J313_STRIDE", lifecycle)
+        # C6: StartDevice seeds every display with its inherited mode.
+        self.assertIn("AdmissionDisplaySeedInherited(context)", lifecycle)
+        seed = self.read("src/display.c")
+        seed = seed[seed.index("VOID AdmissionDisplaySeedInherited("):]
+        seed = seed[:seed.index("\n}\n")]
+        self.assertIn("APPLE_AGX_SCANOUT_J313_WIDTH", seed)
+        self.assertIn("APPLE_AGX_SCANOUT_J313_HEIGHT", seed)
+        self.assertIn("APPLE_AGX_SCANOUT_J313_STRIDE", seed)
         self.assertIn("AdmissionReceiptStartSucceeded", lifecycle)
         self.assertRegex(lifecycle, r"return\s+STATUS_SUCCESS\s*;")
         for forbidden in (
@@ -364,7 +369,11 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("volatile LONG SourceAddressStage", header)
         self.assertIn("volatile LONG SourceAddressStatus", header)
         self.assertIn("InterlockedExchange", source_address)
-        self.assertIn("SetVidPnSourceAddress->VidPnSourceId == 0", source_address)
+        # C6: the source must be bound to a display (source 0 today).
+        self.assertIn("AdmissionDisplayForSource(context,\n"
+                      "                                        SetVidPnSourceAddress->VidPnSourceId)",
+                      source_address)
+        self.assertIn("display != NULL &&", source_address)
         self.assertIn("AdmissionScanoutQueuePresent", source_address)
         for forbidden in (
             "AdmissionRecord", "Zw", "IoOpenDeviceRegistryKey", "ExAllocate",

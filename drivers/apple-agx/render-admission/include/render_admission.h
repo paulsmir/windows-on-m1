@@ -72,6 +72,7 @@
 #include "mpo_contract.h"
 #include "mpo_layers.h"
 #include "mpo_hold.h"
+#include "display_topology.h"
 
 #define ADMISSION_POOL_TAG 'mRGA'
 #define ADMISSION_DMA_BUFFER_SIZE 0x50000u
@@ -900,6 +901,47 @@ typedef struct _ADMISSION_G4_PENDING {
   ADMISSION_PRESENT_COMPUTE PresentJob;
 } ADMISSION_G4_PENDING;
 
+/* C6 step 1: the state of one display (one video present target, one
+ * child; its index in ADMISSION_CONTEXT.Display[] is its target id and child
+ * uid).  Everything here used to be a single field of the adapter. */
+typedef struct _ADMISSION_DISPLAY {
+  /* The scan-out runtime (scanout_windows.c) of this display's broker
+   * instance, with its vsync timeline; NULL while not started. */
+  PVOID ScanoutRuntime;
+  BOOLEAN DisplayActive;
+  BOOLEAN SourceVisible;
+  ULONG CommittedWidth;
+  ULONG CommittedHeight;
+  ULONG CommittedStride;
+  D3DDDIFORMAT CommittedFormat;
+  /* rc106: D3DKMDT_VPPS_* transform of the committed source to the panel. */
+  ULONG CommittedScaling;
+  /* HOLD-1: the held plane set (mpo_hold.h) and its plane states; the
+   * try-lock serialises Set3 and the scan-out ISR without waiting. */
+  ADMISSION_MPO_HOLD MpoHold;
+  ADMISSION_MPO_PLANE_STATE MpoHoldNext[2];
+  volatile LONG MpoHoldLock;
+  /* HOLD-2: the commit DPC (queued from Set3 when no swap is outstanding),
+   * its readiness and the QPC of the first Set3 of the pending set. */
+  KDPC MpoCommitDpc;
+  volatile LONG MpoCommitDpcReady;
+  LONGLONG MpoHoldFirstQpc;
+  /* HOLD-3: the frame-deadline commit timer (high resolution), armed only
+   * while a set is pending; the last vsync / latch, the last commit and the
+   * planned deadline (QPC); the display period and the lead (QPC). */
+  PEX_TIMER MpoDeadlineTimer;
+  volatile LONG MpoDeadlineArmed;
+  volatile LONG64 MpoLastVsyncQpc;
+  volatile LONG64 MpoLastCommitQpc;
+  volatile LONG MpoLastCommitSource; /* HOLD-3c: ADMISSION_MPO_TIMING_COMMIT_* */
+  ADMISSION_MPO_PHASE MpoPhase;      /* HOLD-3c: ISR-serialized frame phase */
+  LONGLONG MpoDeadlineQpc;
+  LONGLONG MpoPeriodQpc;
+  LONGLONG MpoLeadQpc;
+  ULONG MpoLeadUs;
+  LONG MpoNoLatchRun[2];             /* HOLD-3b: current runs per layer */
+} ADMISSION_DISPLAY;
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
   ADMISSION_MEMORY_CONTRACT Memory;
@@ -923,7 +965,6 @@ typedef struct _ADMISSION_CONTEXT {
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
   PVOID PlatformRuntime;
-  PVOID ScanoutRuntime;
   APPLE_AGX_SOFTWARE_APERTURE_ENTRY *ApertureEntries;
   PDEVICE_OBJECT PhysicalDeviceObject;
   DXGK_START_INFO StartInfo;
@@ -933,14 +974,17 @@ typedef struct _ADMISSION_CONTEXT {
   DXGK_DISPLAY_INFORMATION PostDisplayInformation;
   BOOLEAN InterfaceValid;
   BOOLEAN Started;
-  BOOLEAN DisplayActive;
-  BOOLEAN SourceVisible;
-  ULONG CommittedWidth;
-  ULONG CommittedHeight;
-  ULONG CommittedStride;
-  D3DDDIFORMAT CommittedFormat;
-  /* rc106: D3DKMDT_VPPS_* transform of the committed source to the panel. */
-  ULONG CommittedScaling;
+  /* C6 step 1: the adapter's displays (Display[i] is target i and child i)
+   * and which target each source scans out on; Binding.Count is the
+   * run-time display count.  Reach them only through AdmissionDisplayAt /
+   * AdmissionDisplayForSource (display.c). */
+  ADMISSION_DISPLAY_BINDING Binding;
+  ADMISSION_DISPLAY Display[ADMISSION_MAX_DISPLAYS];
+  /* The display the adapter's one broker page drives (the scan-out runtime
+   * of scanout_windows.c and the MPO hold); per adapter until a second
+   * broker instance exists (design step 5). */
+  ULONG ScanoutBrokerDisplay;
+  /* rc110 receipt: adapter-wide display-DDI counters (Wom1DisplayModesReceipt). */
   ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
   volatile LONG SourceAddressStage;
   volatile LONG SourceAddressStatus;
@@ -1264,32 +1308,9 @@ typedef struct _ADMISSION_CONTEXT {
    * calls Set3 above DISPATCH_LEVEL there): above DISPATCH_LEVEL the
    * request goes through this DPC, which queues the work item. */
   KDPC MpoPublishDpc;
-  /* HOLD-1: the held plane set (mpo_hold.h) and its plane states; the
-   * try-lock serialises Set3 and the scan-out ISR without waiting. */
-  ADMISSION_MPO_HOLD MpoHold;
-  ADMISSION_MPO_PLANE_STATE MpoHoldNext[2];
-  volatile LONG MpoHoldLock;
-  /* HOLD-2: the commit DPC (queued from Set3 when no swap is outstanding),
-   * its readiness, the QPC of the first Set3 of the pending set, and the
-   * timing ring. */
-  KDPC MpoCommitDpc;
-  volatile LONG MpoCommitDpcReady;
-  LONGLONG MpoHoldFirstQpc;
+  /* HOLD-2 receipt: the timing ring (adapter-wide, Wom1MpoTiming).  The
+   * hold, commit DPC and deadline state are per display (ADMISSION_DISPLAY). */
   ADMISSION_MPO_TIMING MpoTiming;
-  /* HOLD-3: the frame-deadline commit timer (high resolution), armed only
-   * while a set is pending; the last vsync / latch, the last commit and the
-   * planned deadline (QPC); the panel period and the lead (QPC). */
-  PEX_TIMER MpoDeadlineTimer;
-  volatile LONG MpoDeadlineArmed;
-  volatile LONG64 MpoLastVsyncQpc;
-  volatile LONG64 MpoLastCommitQpc;
-  volatile LONG MpoLastCommitSource; /* HOLD-3c: ADMISSION_MPO_TIMING_COMMIT_* */
-  ADMISSION_MPO_PHASE MpoPhase;      /* HOLD-3c: ISR-serialized frame phase */
-  LONGLONG MpoDeadlineQpc;
-  LONGLONG MpoPeriodQpc;
-  LONGLONG MpoLeadQpc;
-  ULONG MpoLeadUs;
-  LONG MpoNoLatchRun[2];             /* HOLD-3b: current runs per layer */
   /* CUR-1 v2: which scan-out scratch DCP scans (mpo_layers.h). */
   ADMISSION_MPO_SCRATCH_STATE MpoScratch;
   ULONGLONG MpoScratchPoolOffset;   /* scratch 0; scratch 1 = + STEP */
@@ -2313,6 +2334,31 @@ NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(_In_ ADMISSION_CONTEXT *Adapter,
     _Out_ ULONGLONG *BytesCopied);
 #endif
 void AdmissionRecordDisplayModes(_In_ ADMISSION_CONTEXT *Context);
+/* C6 step 1 (display.c): the adapter's display set.  The run-time count
+ * is the number of broker instances (one page today: one display); every
+ * per-display field is reached through these accessors, never Display[0]. */
+#define ADMISSION_BROKER_PAGE_DISPLAYS 1u
+VOID AdmissionDisplayInitialize(_Inout_ ADMISSION_CONTEXT *Context,
+                                _In_ ULONG Count);
+ULONG AdmissionDisplayCount(_In_opt_ ADMISSION_CONTEXT *Context);
+/* The display of target (child) TargetId, or NULL beyond the count. */
+ADMISSION_DISPLAY *AdmissionDisplayAt(_In_opt_ ADMISSION_CONTEXT *Context,
+                                      _In_ ULONG TargetId);
+/* The display source SourceId is bound to, or NULL (unbound / no source). */
+ADMISSION_DISPLAY *AdmissionDisplayForSource(
+    _In_opt_ ADMISSION_CONTEXT *Context, _In_ ULONG SourceId);
+/* The display the adapter's broker page drives (scan-out runtime, MPO). */
+ADMISSION_DISPLAY *AdmissionDisplayScanoutOwner(
+    _In_opt_ ADMISSION_CONTEXT *Context);
+/* StartDevice: every display takes the mode its scan-out inherited from
+ * firmware, active and visible.  StopDevice: every display inactive. */
+VOID AdmissionDisplaySeedInherited(_Inout_ ADMISSION_CONTEXT *Context);
+VOID AdmissionDisplayStopAll(_Inout_ ADMISSION_CONTEXT *Context);
+/* TRUE while any display holds a scan-out runtime. */
+BOOLEAN AdmissionDisplayScanoutPresent(_In_opt_ ADMISSION_CONTEXT *Context);
+/* Target id (index) of Display, or ADMISSION_DISPLAY_UNBOUND. */
+ULONG AdmissionDisplayIndex(_In_opt_ ADMISSION_CONTEXT *Context,
+                            _In_opt_ const ADMISSION_DISPLAY *Display);
 void AdmissionRecordDisplayDdi(_In_opt_ PDEVICE_OBJECT DeviceObject,
                                _In_ ULONG DdiId, _In_ ULONG Phase,
                                _In_ NTSTATUS Status);
