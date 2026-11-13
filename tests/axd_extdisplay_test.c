@@ -10,6 +10,7 @@
 #include "axd_dptx.h"
 #include "axd_extconn.h"
 #include "axd_hpm.h"
+#include "axd_platform_j313.h"
 
 static int failures;
 
@@ -157,25 +158,34 @@ static void TestHpmIrqBitmap(void) {
 
 static void TestHpmDecode(void) {
   AXD_HPM_PORT_STATUS st;
+  AXD_HPM_PROFILE moved = AxdHpmProfileCd321x;
+  /* A controller variant is a profile: same decoder, other bit positions. */
+  moved.DataHpdLevel = 20;
+  AxdHpmDecodeStatus(&moved, 0x1u, (1u << 8) | (1u << 20), &st);
+  CHECK(st.HpdLevel);
+  AxdHpmDecodeStatus(&moved, 0x1u, (1u << 8) | (1u << 15), &st);
+  CHECK(!st.HpdLevel);
+  AxdHpmDecodeStatus(NULL, 0x1u, (1u << 8), &st);
+  CHECK(!st.PlugPresent && !st.Dp);
   /* pin bits 11:10 and USB3 bit 5 -> spec pin assignment */
-  AxdHpmDecodeStatus(0x11u, (1u << 8) | (1u << 10), &st); /* 2 -> C */
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 8) | (1u << 10), &st); /* 2 -> C */
   CHECK(st.PlugPresent && st.Flipped && st.Dp && st.PinLetter == 'C' &&
         !st.Usb3 && !st.HpdLevel);
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (1u << 10) | (1u << 5) | (1u << 15), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (1u << 10) | (1u << 5) | (1u << 15), &st);
   CHECK(!st.Flipped && st.PinLetter == 'D' && st.Usb3 && st.HpdLevel);
-  AxdHpmDecodeStatus(0x1u, (1u << 8), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8), &st);
   CHECK(st.PinLetter == 'E');
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (1u << 5), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (1u << 5), &st);
   CHECK(st.PinLetter == 'F');
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (2u << 10), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (2u << 10), &st);
   CHECK(st.PinLetter == 'A');
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (3u << 10), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (3u << 10), &st);
   CHECK(st.PinLetter == 'B');
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (2u << 10) | (1u << 5), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (2u << 10) | (1u << 5), &st);
   CHECK(st.PinLetter == 0); /* undefined encoding */
-  AxdHpmDecodeStatus(0x1u, (1u << 15) | (1u << 14), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 15) | (1u << 14), &st);
   CHECK(!st.Dp && !st.HpdLevel && !st.HpdIrq); /* HPD only meaningful with DP */
-  AxdHpmDecodeStatus(0x1u, (1u << 16) | (1u << 23), &st);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 16) | (1u << 23), &st);
   CHECK(st.Thunderbolt && st.Usb4);
 }
 
@@ -184,13 +194,13 @@ static void TestHpmStatusEvents(void) {
   AXD_EVENT ev[8];
   uint32_t n;
 
-  AxdHpmDecodeStatus(0, 0, &none);
-  AxdHpmDecodeStatus(0x11u, (1u << 5), &plugged);
-  AxdHpmDecodeStatus(0x11u, (1u << 8) | (1u << 10), &dp);
-  AxdHpmDecodeStatus(0x11u, (1u << 8) | (1u << 10) | (1u << 15), &dpHpd);
-  AxdHpmDecodeStatus(0x11u, (1u << 8) | (1u << 10) | (1u << 15) | (1u << 14),
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0, 0, &none);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 5), &plugged);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 8) | (1u << 10), &dp);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 8) | (1u << 10) | (1u << 15), &dpHpd);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 8) | (1u << 10) | (1u << 15) | (1u << 14),
                      &dpIrq);
-  AxdHpmDecodeStatus(0x11u, (1u << 8) | (1u << 10) | (1u << 5) | (1u << 15),
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x11u, (1u << 8) | (1u << 10) | (1u << 5) | (1u << 15),
                      &dpD);
 
   /* Cold plug of a monitor with HPD already high: attach, configure, HPD. */
@@ -228,22 +238,22 @@ static void TestHpmEventsDriveController(void) {
   AXD_ACTIONS a;
   uint32_t n, i;
 
-  AxdControllerInit(&c, 0x2);
-  AxdHpmDecodeStatus(0, 0, &none);
-  AxdHpmDecodeStatus(0x1u, (1u << 8) | (1u << 10) | (1u << 15), &dpHpd);
+  CHECK(AxdControllerInit(&c, &AxdPlatformJ313, 0x2));
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0, 0, &none);
+  AxdHpmDecodeStatus(&AxdHpmProfileCd321x, 0x1u, (1u << 8) | (1u << 10) | (1u << 15), &dpHpd);
   n = AxdHpmStatusToEvents(&none, &dpHpd, 1, ev, 8);
   for (i = 0; i < n; i++)
     CHECK(AxdControllerHandle(&c, &ev[i], &a) == AxdOk);
-  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == AXD_NO_PORT);
+  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner[0] == AXD_NO_PORT);
   ev[0].Kind = AxdEvPhyResult;
   ev[0].Port = 1;
   ev[0].A = 1;
   ev[0].B = 0;
   CHECK(AxdControllerHandle(&c, &ev[0], &a) == AxdOk);
-  CHECK(c.Ports[1].State == AxdPortDpLinkPending && c.PipeOwner == 1);
+  CHECK(c.Ports[1].State == AxdPortDpLinkPending && c.PipeOwner[0] == 1);
   n = AxdHpmStatusToEvents(&dpHpd, &none, 1, ev, 8);
   CHECK(n == 1 && AxdControllerHandle(&c, &ev[0], &a) == AxdOk);
-  CHECK(c.Ports[1].State == AxdPortDetached && c.PipeOwner == AXD_NO_PORT);
+  CHECK(c.Ports[1].State == AxdPortDetached && c.PipeOwner[0] == AXD_NO_PORT);
 }
 
 /* --------------------------------------------------------------- DPTX ---- */
@@ -429,10 +439,10 @@ static void TestAltModeSinglePort(void) {
   CHECK(!AxdPinAssignment('F', NULL, NULL));
 
   /* Assisted profile: port 0 carries the m1n1 proxy link. */
-  AxdControllerInit(&c, 0x2);
+  CHECK(AxdControllerInit(&c, &AxdPlatformJ313, 0x2));
   CHECK(Ev(&c, AxdEvAttach, 0, 0, 1) == AxdIgnoredDisabledPort);
   CHECK(acts.Count == 0);
-  CHECK(Ev(&c, AxdEvAttach, 2, 0, 1) == AxdBadEvent);
+  CHECK(Ev(&c, AxdEvAttach, 2, 0, 1) == AxdBadEvent); /* beyond PortCount */
 
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdRejected); /* not attached */
   CHECK(Ev(&c, AxdEvAttach, 1, 1, 1) == AxdOk);
@@ -457,7 +467,7 @@ static void TestAltModeSinglePort(void) {
   CHECK(acts.Count == 3 && Is(0, AxdActXbarRoute, 1, 1, 0) &&
         Is(1, AxdActDptxConnect, 1, 0x8010u, 0) &&
         Is(2, AxdActDptxHpd, 1, 1, 0));
-  CHECK(c.PipeOwner == 1 && c.Ports[1].State == AxdPortDpLinkPending);
+  CHECK(c.PipeOwner[0] == 1 && c.Ports[1].State == AxdPortDpLinkPending);
   CHECK(Ev(&c, AxdEvLinkResult, 1, 1, 0) == AxdOk);
   CHECK(acts.Count == 1 && Is(0, AxdActTarget, 1, 1, 0));
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 1) == AxdOk);
@@ -469,7 +479,7 @@ static void TestAltModeSinglePort(void) {
   CHECK(acts.Count == 4 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
         Is(1, AxdActDptxRelease, 1, 0, 0) && Is(2, AxdActXbarRelease, 1, 0, 0) &&
         Is(3, AxdActTarget, 1, 0, 0));
-  CHECK(c.PipeOwner == AXD_NO_PORT &&
+  CHECK(c.PipeOwner[0] == AXD_NO_PORT &&
         c.Ports[1].State == AxdPortDpConfigured);
 
   /* Replug, then unplug the cable: link teardown precedes PHY off. */
@@ -479,7 +489,7 @@ static void TestAltModeSinglePort(void) {
   CHECK(acts.Count == 7 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
         Is(3, AxdActTarget, 1, 0, 0) && Is(4, AxdActUsbStop, 1, 0, 0) &&
         Is(5, AxdActPhyMode, 1, AxdPhyOff, 0) && Is(6, AxdActUsbStart, 1, 0, 0));
-  CHECK(c.Ports[1].State == AxdPortDetached && c.PipeOwner == AXD_NO_PORT);
+  CHECK(c.Ports[1].State == AxdPortDetached && c.PipeOwner[0] == AXD_NO_PORT);
   CHECK(Ev(&c, AxdEvDetach, 1, 0, 0) == AxdOk && acts.Count == 0);
 
   /* Four-lane DP removes SuperSpeed from the port. */
@@ -509,7 +519,7 @@ static void TestAltModeSinglePort(void) {
   CHECK(Ev(&c, AxdEvLinkResult, 1, 0, 0) == AxdOk);
   CHECK(acts.Count == 3 && Is(0, AxdActDptxHpd, 1, 0, 0) &&
         Is(2, AxdActXbarRelease, 1, 0, 0));
-  CHECK(c.Ports[1].State == AxdPortDpLinkFailed && c.PipeOwner == AXD_NO_PORT);
+  CHECK(c.Ports[1].State == AxdPortDpLinkFailed && c.PipeOwner[0] == AXD_NO_PORT);
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 1) == AxdOk && acts.Count == 0);
   CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
   CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 3);
@@ -520,14 +530,14 @@ static void TestAltModeArbitration(void) {
   AXD_CONTROLLER c;
 
   /* Standalone profile: both ports, one dispext0. */
-  AxdControllerInit(&c, 0x3);
+  CHECK(AxdControllerInit(&c, &AxdPlatformJ313, 0x3));
   Ev(&c, AxdEvAttach, 0, 0, 1);
   Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
   Ev(&c, AxdEvPhyResult, 0, 1, 0);
   Ev(&c, AxdEvHpd, 0, 1, 0);
   CHECK(Is(1, AxdActDptxConnect, 0, 0x8000u, 0));
   Ev(&c, AxdEvLinkResult, 0, 1, 0);
-  CHECK(c.PipeOwner == 0);
+  CHECK(c.PipeOwner[0] == 0);
 
   Ev(&c, AxdEvAttach, 1, 0, 1);
   Ev(&c, AxdEvDpConfigure, 1, 'D', 0);
@@ -548,10 +558,10 @@ static void TestAltModeArbitration(void) {
   CHECK(Is(7, AxdActUsbStop, 0, 0, 0) && Is(8, AxdActPhyMode, 0, AxdPhyOff, 0) &&
         Is(9, AxdActUsbStart, 0, 0, 0));
   CHECK(!acts.Overflow);
-  CHECK(c.PipeOwner == 1 && c.Ports[1].State == AxdPortDpLinkPending);
+  CHECK(c.PipeOwner[0] == 1 && c.Ports[1].State == AxdPortDpLinkPending);
 
   /* A waiting port whose HPD drops simply returns to configured. */
-  AxdControllerInit(&c, 0x3);
+  CHECK(AxdControllerInit(&c, &AxdPlatformJ313, 0x3));
   Ev(&c, AxdEvAttach, 0, 0, 0);
   Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
   Ev(&c, AxdEvPhyResult, 0, 1, 0);
@@ -561,7 +571,7 @@ static void TestAltModeArbitration(void) {
   Ev(&c, AxdEvPhyResult, 1, 1, 0);
   Ev(&c, AxdEvHpd, 1, 1, 0);
   CHECK(Ev(&c, AxdEvHpd, 1, 0, 0) == AxdOk && acts.Count == 0);
-  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner == 0);
+  CHECK(c.Ports[1].State == AxdPortDpConfigured && c.PipeOwner[0] == 0);
 }
 
 static void TestPhyPlanContract(void) {
@@ -716,7 +726,56 @@ static void TestExtConn(void) {
   CHECK(Rd(&c, AXD_EXTCONN_REG_RESULT) == AxdConnLinkDown);
 }
 
+static void TestPlatformTables(void) {
+  /* A synthetic later machine: three ports, two external pipes, pipe 0
+   * reaches ports 0/1 and pipe 1 reaches ports 1/2; port 2 on die 1. */
+  static const AXD_PLATFORM three = {
+      3, 2,
+      {{0, 0, 0, 0}, {1, 0, 1, 0}, {0, 1, 1, 0}},
+      {{0x03, 0}, {0x06, 0}},
+  };
+  AXD_PLATFORM bad = three;
+  AXD_CONTROLLER c;
+
+  CHECK(AxdPlatformValid(&AxdPlatformJ313));
+  CHECK(AxdPlatformValid(&three));
+  bad.Pipes[1].RouteMask = 0;
+  CHECK(!AxdPlatformValid(&bad));
+  bad = three;
+  bad.Pipes[0].RouteMask = 0x08; /* port 3 does not exist */
+  CHECK(!AxdPlatformValid(&bad));
+  bad = three;
+  bad.PipeCount = 0;
+  CHECK(!AxdPlatformValid(&bad));
+  CHECK(!AxdControllerInit(&c, &bad, 0x7));
+
+  CHECK(AxdControllerInit(&c, &three, 0x7));
+  Ev(&c, AxdEvAttach, 0, 0, 0);
+  Ev(&c, AxdEvDpConfigure, 0, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 0, 1, 0);
+  CHECK(Ev(&c, AxdEvHpd, 0, 1, 0) == AxdOk);
+  CHECK(Is(0, AxdActXbarRoute, 0, 0, 0) && acts.Items[0].Pipe == 0);
+  Ev(&c, AxdEvAttach, 2, 0, 0);
+  Ev(&c, AxdEvDpConfigure, 2, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 2, 1, 0);
+  CHECK(Ev(&c, AxdEvHpd, 2, 1, 0) == AxdOk);
+  /* Port 2 gets pipe 1 at its crossbar endpoint 1, on die 1. */
+  CHECK(Is(0, AxdActXbarRoute, 2, 1, 0) && acts.Items[0].Pipe == 1);
+  CHECK(Is(1, AxdActDptxConnect, 2, AxdDptxEncodeTarget(0, 0, 1), 0));
+  Ev(&c, AxdEvAttach, 1, 0, 0);
+  Ev(&c, AxdEvDpConfigure, 1, 'C', 0);
+  Ev(&c, AxdEvPhyResult, 1, 1, 0);
+  CHECK(Ev(&c, AxdEvHpd, 1, 1, 0) == AxdOk && acts.Count == 0);
+  CHECK(c.Ports[1].State == AxdPortDpPipeBusy);
+  /* Port 0 unplugs: pipe 0 goes to port 1, which it reaches. */
+  CHECK(Ev(&c, AxdEvHpd, 0, 0, 0) == AxdOk);
+  CHECK(acts.Count == 6 && Is(2, AxdActXbarRelease, 0, 0, 0));
+  CHECK(Is(3, AxdActXbarRoute, 1, 1, 0) && acts.Items[3].Pipe == 0);
+  CHECK(c.Ports[1].Pipe == 0 && c.PipeOwner[0] == 1 && c.PipeOwner[1] == 2);
+}
+
 int main(void) {
+  TestPlatformTables();
   TestExtConn();
   TestPhyPlanContract();
   TestHpmSspsSequence();

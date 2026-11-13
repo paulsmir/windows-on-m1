@@ -2,19 +2,23 @@
 #include "axd_altmode.h"
 #include "axd_dptx.h"
 
-#define AXD_NATIVE_DFP_PORT 0u /* atcN-dpphy, transport-tunneled = 0 */
-
-static void Emit(AXD_ACTIONS *a, AXD_ACTION_KIND kind, uint8_t port,
-                 uint32_t value, uint32_t value2) {
+static void EmitP(AXD_ACTIONS *a, AXD_ACTION_KIND kind, uint8_t port,
+                  uint8_t pipe, uint32_t value, uint32_t value2) {
   if (a->Count >= AXD_MAX_ACTIONS) {
     a->Overflow = true;
     return;
   }
   a->Items[a->Count].Kind = kind;
   a->Items[a->Count].Port = port;
+  a->Items[a->Count].Pipe = pipe;
   a->Items[a->Count].Value = value;
   a->Items[a->Count].Value2 = value2;
   a->Count++;
+}
+
+static void Emit(AXD_ACTIONS *a, AXD_ACTION_KIND kind, uint8_t port,
+                 uint32_t value, uint32_t value2) {
+  EmitP(a, kind, port, AXD_NO_PIPE, value, value2);
 }
 
 bool AxdPinAssignment(uint8_t letter, AXD_PHY_MODE *mode, uint32_t *lanes) {
@@ -64,47 +68,100 @@ static void ResetPort(AXD_PORT *p) {
   p->HpdLevel = false;
   p->TargetConnected = false;
   p->PhyReady = false;
+  p->Pipe = AXD_NO_PIPE;
 }
 
-void AxdControllerInit(AXD_CONTROLLER *ctl, uint8_t enabledMask) {
+bool AxdPlatformValid(const AXD_PLATFORM *platform) {
   uint32_t i;
-  if (ctl == NULL)
-    return;
-  for (i = 0; i < AXD_PORT_COUNT; i++)
-    ResetPort(&ctl->Ports[i]);
-  ctl->PipeOwner = AXD_NO_PORT;
-  ctl->EnabledMask = (uint8_t)(enabledMask & ((1u << AXD_PORT_COUNT) - 1u));
-  ctl->Rejected = 0;
+  uint32_t ports;
+
+  if (platform == NULL || platform->PortCount == 0 ||
+      platform->PortCount > AXD_MAX_PORTS || platform->PipeCount == 0 ||
+      platform->PipeCount > AXD_MAX_PIPES)
+    return false;
+  ports = (1u << platform->PortCount) - 1u;
+  for (i = 0; i < platform->PipeCount; i++)
+    if (platform->Pipes[i].RouteMask == 0 ||
+        (platform->Pipes[i].RouteMask & ~ports) != 0 ||
+        platform->Pipes[i].Core > 0xfu)
+      return false;
+  for (i = 0; i < platform->PortCount; i++)
+    if (platform->Ports[i].AtcIndex > 0xfu || platform->Ports[i].Die > 0xfu)
+      return false;
+  return true;
 }
 
-static void Allocate(AXD_CONTROLLER *ctl, uint8_t port, AXD_ACTIONS *a) {
-  ctl->PipeOwner = port;
-  Emit(a, AxdActXbarRoute, port, port, AXD_NATIVE_DFP_PORT);
-  Emit(a, AxdActDptxConnect, port, AxdDptxEncodeTarget(0, port, 0), 0);
-  Emit(a, AxdActDptxHpd, port, 1, 0);
+bool AxdControllerInit(AXD_CONTROLLER *ctl, const AXD_PLATFORM *platform,
+                       uint8_t enabledMask) {
+  uint32_t i;
+  if (ctl == NULL || !AxdPlatformValid(platform))
+    return false;
+  ctl->Platform = platform;
+  for (i = 0; i < AXD_MAX_PORTS; i++)
+    ResetPort(&ctl->Ports[i]);
+  for (i = 0; i < AXD_MAX_PIPES; i++)
+    ctl->PipeOwner[i] = AXD_NO_PORT;
+  ctl->EnabledMask =
+      (uint8_t)(enabledMask & ((1u << platform->PortCount) - 1u));
+  ctl->Rejected = 0;
+  return true;
+}
+
+static uint8_t FreePipeFor(const AXD_CONTROLLER *ctl, uint8_t port) {
+  uint8_t pipe;
+  for (pipe = 0; pipe < ctl->Platform->PipeCount; pipe++)
+    if (ctl->PipeOwner[pipe] == AXD_NO_PORT &&
+        (ctl->Platform->Pipes[pipe].RouteMask & (1u << port)) != 0)
+      return pipe;
+  return AXD_NO_PIPE;
+}
+
+static void Allocate(AXD_CONTROLLER *ctl, uint8_t port, uint8_t pipe,
+                     AXD_ACTIONS *a) {
+  const AXD_PORT_DESC *d = &ctl->Platform->Ports[port];
+  ctl->PipeOwner[pipe] = port;
+  ctl->Ports[port].Pipe = pipe;
+  EmitP(a, AxdActXbarRoute, port, pipe, d->DfpEndpoint, d->NativeDfpPort);
+  EmitP(a, AxdActDptxConnect, port, pipe,
+        AxdDptxEncodeTarget(ctl->Platform->Pipes[pipe].Core, d->AtcIndex,
+                            d->Die),
+        0);
+  EmitP(a, AxdActDptxHpd, port, pipe, 1, 0);
   ctl->Ports[port].State = AxdPortDpLinkPending;
 }
 
-/* Release dispext0 held by `port` (HPD low first, display release, crossbar
- * release, then the WDDM target), then hand it to a waiting port. */
+/* Allocate a reachable free pipe, or wait for one. */
+static void Request(AXD_CONTROLLER *ctl, uint8_t port, AXD_ACTIONS *a) {
+  uint8_t pipe = FreePipeFor(ctl, port);
+  if (pipe != AXD_NO_PIPE)
+    Allocate(ctl, port, pipe, a);
+  else
+    ctl->Ports[port].State = AxdPortDpPipeBusy;
+}
+
+/* Release the pipe held by `port` (HPD low first, display release, crossbar
+ * release, then the WDDM target), then hand it to a waiting port it reaches. */
 static void ReleasePipe(AXD_CONTROLLER *ctl, uint8_t port, AXD_ACTIONS *a) {
   AXD_PORT *p = &ctl->Ports[port];
+  uint8_t pipe = p->Pipe;
   uint8_t other;
 
-  if (ctl->PipeOwner != port)
+  if (pipe == AXD_NO_PIPE || ctl->PipeOwner[pipe] != port)
     return;
-  Emit(a, AxdActDptxHpd, port, 0, 0);
-  Emit(a, AxdActDptxRelease, port, 0, 0);
-  Emit(a, AxdActXbarRelease, port, 0, 0);
+  EmitP(a, AxdActDptxHpd, port, pipe, 0, 0);
+  EmitP(a, AxdActDptxRelease, port, pipe, 0, 0);
+  EmitP(a, AxdActXbarRelease, port, pipe, 0, 0);
   if (p->TargetConnected) {
-    Emit(a, AxdActTarget, port, 0, 0);
+    EmitP(a, AxdActTarget, port, pipe, 0, 0);
     p->TargetConnected = false;
   }
-  ctl->PipeOwner = AXD_NO_PORT;
-  for (other = 0; other < AXD_PORT_COUNT; other++) {
+  ctl->PipeOwner[pipe] = AXD_NO_PORT;
+  p->Pipe = AXD_NO_PIPE;
+  for (other = 0; other < ctl->Platform->PortCount; other++) {
     if (other != port && ctl->Ports[other].State == AxdPortDpPipeBusy &&
-        (ctl->EnabledMask & (1u << other))) {
-      Allocate(ctl, other, a);
+        (ctl->EnabledMask & (1u << other)) &&
+        (ctl->Platform->Pipes[pipe].RouteMask & (1u << other))) {
+      Allocate(ctl, other, pipe, a);
       break;
     }
   }
@@ -121,12 +178,13 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
   uint8_t port;
   AXD_PHY_MODE mode;
 
-  if (ctl == NULL || event == NULL || actions == NULL)
+  if (ctl == NULL || ctl->Platform == NULL || event == NULL ||
+      actions == NULL)
     return AxdBadEvent;
   actions->Count = 0;
   actions->Overflow = false;
   port = event->Port;
-  if (port >= AXD_PORT_COUNT)
+  if (port >= ctl->Platform->PortCount)
     return AxdBadEvent;
   if ((ctl->EnabledMask & (1u << port)) == 0)
     return AxdIgnoredDisabledPort;
@@ -176,10 +234,7 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
       if (p->State == AxdPortDpConfigured) {
         if (!p->PhyReady)
           return AxdOk; /* remembered; acted on at AxdEvPhyResult */
-        if (ctl->PipeOwner == AXD_NO_PORT)
-          Allocate(ctl, port, actions);
-        else
-          p->State = AxdPortDpPipeBusy;
+        Request(ctl, port, actions);
       } else if (event->B && (p->State == AxdPortDpActive ||
                               p->State == AxdPortDpLinkPending)) {
         Emit(actions, AxdActDptxIrqHpd, port, 0, 0);
@@ -213,21 +268,17 @@ AXD_RESULT AxdControllerHandle(AXD_CONTROLLER *ctl, const AXD_EVENT *event,
     if (p->PhyReady)
       return AxdOk;
     p->PhyReady = true;
-    if (p->State == AxdPortDpConfigured && p->HpdLevel) {
-      if (ctl->PipeOwner == AXD_NO_PORT)
-        Allocate(ctl, port, actions);
-      else
-        p->State = AxdPortDpPipeBusy;
-    }
+    if (p->State == AxdPortDpConfigured && p->HpdLevel)
+      Request(ctl, port, actions);
     return AxdOk;
 
   case AxdEvLinkResult:
-    if (p->State != AxdPortDpLinkPending || ctl->PipeOwner != port)
+    if (p->State != AxdPortDpLinkPending || p->Pipe == AXD_NO_PIPE)
       return Reject(ctl);
     if (event->A) {
       p->State = AxdPortDpActive;
       p->TargetConnected = true;
-      Emit(actions, AxdActTarget, port, 1, 0);
+      EmitP(actions, AxdActTarget, port, p->Pipe, 1, 0);
     } else {
       ReleasePipe(ctl, port, actions);
       p->State = AxdPortDpLinkFailed;

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Extract the J313 external-display / Type-C / ACIO contract from a raw ADT.
+"""Extract the external-display / Type-C / ACIO contract of an Apple SoC
+machine from its raw ADT (any machine; output named config/<machine>-tb-extdisplay.json).
 
 Usage:
     python3 tools/tb_extdisplay/extract_contract.py <adt.bin> [-o out.json]
@@ -24,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tb_extdisplay.adt import AdtNode, find, load_adt, walk  # noqa: E402
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 
 _RANGES: List[tuple] = []
@@ -92,156 +93,199 @@ def _need(root: AdtNode, path: str) -> AdtNode:
     return node
 
 
+def _by_compat(root: AdtNode, prefix: str):
+    for path, node in walk(root):
+        if "compatible" in node.props and any(c.startswith(prefix) for c in node.strings("compatible")):
+            yield path, node
+
+
+def _parent_path(path: str) -> str:
+    return path.rsplit("/", 1)[0]
+
+
+def _dpin(ph, path, dpin):
+    return {
+        "path": path,
+        "reg": _reg_pairs(dpin),
+        "aic_irqs": _u32_list(dpin, "interrupts"),
+        "transport_tunneled": _u32(dpin, "transport-tunneled"),
+        "transport_index": _u32(dpin, "transport-index"),
+        "dp_switch_dfp_port": _u32(dpin, "dp-switch-dfp-port"),
+        "acio_parent": _ref(ph, _u32(dpin, "acio-parent")),
+    }
+
+
 def extract(blob: bytes) -> dict:
+    """Discover every Type-C port, display crossbar and external display pipe
+    from the ADT; nothing machine-specific is assumed (paths, counts and
+    indices all come from compatibles and phandle links)."""
     root = load_adt(blob)
     _load_ranges(root)
     ph = _phandle_index(root)
-
     target = root.string("target-type") if "target-type" in root.props else None
-    if target != "J313":
-        raise SystemExit("not a J313 ADT (target-type=%r)" % target)
+    soc = root.strings("compatible") if "compatible" in root.props else []
 
-    xbar = _need(root, "/arm-io/display-crossbar0")
     contract: dict = {
         "format_version": FORMAT_VERSION,
         "source": {
             "adt_sha256": hashlib.sha256(blob).hexdigest(),
             "adt_size": len(blob),
             "target_type": target,
+            "compatible": soc,
             "extractor": "tools/tb_extdisplay/extract_contract.py",
         },
-        "display_crossbar": {
-            "path": "/arm-io/display-crossbar0",
+        "crossbars": [],
+        "pipes": [],
+        "hpm_buses": [],
+        "ports": [],
+    }
+
+    for path, xbar in _by_compat(root, "display-crossbar,"):
+        contract["crossbars"].append({
+            "path": path,
             "compatible": xbar.string("compatible"),
             "ufp_endpoints": xbar.strings("ufp-endpoints"),
             "ufp_count_property": _u32(xbar, "ufp-count"),
             "dfp_endpoints": xbar.strings("dfp-endpoints"),
-        },
-        "dcpext": {},
-        "dispext0": {},
-        "hpm_bus": {},
-        "ports": [],
-    }
+        })
+        for ufp_index, ufp in enumerate(xbar.strings("ufp-endpoints")):
+            disp_path = _parent_path(path) + "/" + ufp
+            disp = find(root, disp_path)
+            dcp_path, dcp = None, None
+            for p2, n2 in walk(root):
+                if (_ref(ph, _u32(n2, "dp-switch-parent")) == path and "role" in n2.props
+                        and _u32(n2, "dp-switch-ufp-endpoint") == ufp_index):
+                    dcp_path, dcp = p2, n2
+            pipe = {"name": ufp, "crossbar": path, "ufp_index": ufp_index}
+            if dcp is not None:
+                pipe["dcp"] = {
+                    "path": dcp_path,
+                    "compatible": dcp.string("compatible"),
+                    "role": dcp.string("role"),
+                    "reg": _reg_pairs(dcp),
+                    "aic_irqs": _u32_list(dcp, "interrupts"),
+                    "dp_switch_ufp_port": _u32(dcp, "dp-switch-ufp-port"),
+                    "iommu_parent": _ref(ph, _u32(dcp, "iommu-parent")),
+                    "has_rtkit_nub": any(c.name.startswith("iop-") for c in dcp.children),
+                }
+            if disp is not None:
+                iommu = _u32_list(disp, "iommu-parent") or []
+                pipe["disp"] = {
+                    "path": disp_path,
+                    "compatible": disp.string("compatible"),
+                    "device_type": disp.string("device_type"),
+                    "external": _u32(disp, "external"),
+                    "reg": _reg_pairs(disp),
+                    "aic_irqs": _u32_list(disp, "interrupts"),
+                    "iommu_parents": [_ref(ph, v) for v in iommu],
+                }
+            contract["pipes"].append(pipe)
 
-    dcpext = _need(root, "/arm-io/dcpext")
-    contract["dcpext"] = {
-        "compatible": dcpext.string("compatible"),
-        "role": dcpext.string("role"),
-        "reg": _reg_pairs(dcpext),
-        "aic_irqs": _u32_list(dcpext, "interrupts"),
-        "dp_switch_parent": _ref(ph, _u32(dcpext, "dp-switch-parent")),
-        "dp_switch_ufp_port": _u32(dcpext, "dp-switch-ufp-port"),
-        "dp_switch_ufp_endpoint": _u32(dcpext, "dp-switch-ufp-endpoint"),
-        "iommu_parent": _ref(ph, _u32(dcpext, "iommu-parent")),
-        "has_rtkit_nub": dcpext.child("iop-dcpext-nub") is not None,
-    }
-    dispext = _need(root, "/arm-io/dispext0")
-    iommu = _u32_list(dispext, "iommu-parent") or []
-    contract["dispext0"] = {
-        "compatible": dispext.string("compatible"),
-        "device_type": dispext.string("device_type"),
-        "external": _u32(dispext, "external"),
-        "reg": _reg_pairs(dispext),
-        "aic_irqs": _u32_list(dispext, "interrupts"),
-        "iommu_parents": [_ref(ph, v) for v in iommu],
-        "framebuffer_width": _u32(dispext, "framebuffer-width"),
-        "framebuffer_height": _u32(dispext, "framebuffer-height"),
-    }
+    hpms = []
+    for mgr_path, mgr in _by_compat(root, "usbc,manager"):
+        bus_path = _parent_path(mgr_path)
+        bus = find(root, bus_path)
+        irq = _u32_list(mgr, "interrupts") or []
+        parent = _ref(ph, _u32(mgr, "interrupt-parent"))
+        contract["hpm_buses"].append({
+            "bus_path": bus_path,
+            "bus_compatible": bus.strings("compatible") if bus is not None and "compatible" in bus.props else [],
+            "bus_reg": _reg_pairs(bus) if bus is not None else [],
+            "bus_aic_irqs": _u32_list(bus, "interrupts") if bus is not None else None,
+            "manager_path": mgr_path,
+            "manager_interrupt_parent": parent,
+            "gpio_reg": _reg_pairs(find(root, parent))[:1] if parent and parent.startswith("/") else [],
+            "manager_gpio_pin": irq[0] if irq else None,
+            "manager_gpio_flags": irq[1] if len(irq) > 1 else None,
+        })
+        for child in mgr.children:
+            hpms.append((mgr_path + "/" + child.name, child))
 
-    i2c = _need(root, "/arm-io/i2c0")
-    mgr = _need(root, "/arm-io/i2c0/hpmBusManager")
-    mgr_irq = _u32_list(mgr, "interrupts") or []
-    contract["hpm_bus"] = {
-        "i2c_path": "/arm-io/i2c0",
-        "i2c_compatible": i2c.strings("compatible"),
-        "i2c_reg": _reg_pairs(i2c),
-        "i2c_aic_irqs": _u32_list(i2c, "interrupts"),
-        "manager_compatible": mgr.string("compatible"),
-        "manager_interrupt_parent": _ref(ph, _u32(mgr, "interrupt-parent")),
-        "gpio_reg": _reg_pairs(find(root, _ref(ph, _u32(mgr, "interrupt-parent"))))[:1],
-        "manager_gpio_pin": mgr_irq[0] if mgr_irq else None,
-        "manager_gpio_flags": mgr_irq[1] if len(mgr_irq) > 1 else None,
-    }
+    atcs = {_u32(n, "AAPL,phandle"): (p, n) for p, n in _by_compat(root, "atc-phy,")}
+    dpphys = list(_by_compat(root, "atc-dpphy,"))
+    dpxbars = {_u32(n, "AAPL,phandle"): (p, n) for p, n in _by_compat(root, "atc-dpxbar,")}
+    dpins = list(_by_compat(root, "atc-dpin,"))
+    apciecs = list(_by_compat(root, "apciec,"))
 
-    for idx in (0, 1):
-        hpm = _need(root, "/arm-io/i2c0/hpmBusManager/hpm%d" % idx)
-        atc = _need(root, "/arm-io/atc-phy%d" % idx)
-        acio = _need(root, "/arm-io/acio%d" % idx)
-        dpphy = _need(root, "/arm-io/atc%d-dpphy" % idx)
-        dpxbar = _need(root, "/arm-io/atc%d-dpxbar" % idx)
-        drd = _need(root, "/arm-io/usb-drd%d" % idx)
-        apciec = _need(root, "/arm-io/apciec%d" % idx)
-        dpins = []
-        for j in (0, 1):
-            dpin = _need(root, "/arm-io/atc%d-dpin%d" % (idx, j))
-            dpins.append({
-                "path": "/arm-io/atc%d-dpin%d" % (idx, j),
-                "reg": _reg_pairs(dpin),
-                "aic_irqs": _u32_list(dpin, "interrupts"),
-                "transport_tunneled": _u32(dpin, "transport-tunneled"),
-                "transport_index": _u32(dpin, "transport-index"),
-                "dp_switch_dfp_port": _u32(dpin, "dp-switch-dfp-port"),
-                "acio_parent": _ref(ph, _u32(dpin, "acio-parent")),
-            })
+    for hpm_path, hpm in hpms:
+        acio_path = _ref(ph, _u32(hpm, "acio-parent"))
+        acio = find(root, acio_path) if acio_path and acio_path.startswith("/") else None
+        atc_ph = _u32(acio, "atc-phy-parent") if acio is not None else None
+        if atc_ph not in atcs:
+            raise SystemExit("%s: no ATC PHY through acio-parent" % hpm_path)
+        atc_path, atc = atcs[atc_ph]
+        instance = _u32(atc, "instance")
+        native = [(p, n) for p, n in dpphys if _u32(n, "atc-phy") == atc_ph]
+        if len(native) != 1:
+            raise SystemExit("%s: expected one native DP adapter" % atc_path)
+        dpphy_path, dpphy = native[0]
+        xbar_path, xbar = dpxbars.get(_u32(dpphy, "dpxbar-parent"), (None, None))
+        drd_path = "/arm-io/usb-drd%d" % instance
+        drd = find(root, drd_path)
+        apciec = [(p, n) for p, n in apciecs if _ref(ph, _u32(n, "acio-parent")) == acio_path]
         dock = _ref(ph, _u32(hpm, "dock"))
         dock_node = find(root, dock) if dock and dock.startswith("/") else None
         contract["ports"].append({
-            "index": idx,
+            "index": None,
             "port_number": _u32(hpm, "port-number"),
-            "location": hpm.string("port-location"),
+            "location": hpm.string("port-location") if "port-location" in hpm.props else None,
             "dock_component": dock,
             "dock_transports_supported": _u32_list(dock_node, "transports-supported") if dock_node else None,
             "hpm": {
-                "path": "/arm-io/i2c0/hpmBusManager/hpm%d" % idx,
+                "path": hpm_path,
                 "compatible": hpm.string("compatible"),
                 "i2c_addr": _u32(hpm, "hpm-iic-addr"),
                 "hpm_class_type": _u32(hpm, "hpm-class-type"),
                 "rid": _u32(hpm, "rid"),
                 "fw_personality": hpm.string("usbc-fw-personality") if "usbc-fw-personality" in hpm.props else None,
-                "acio_parent": _ref(ph, _u32(hpm, "acio-parent")),
+                "acio_parent": acio_path,
                 "transports_supported": _u32_list(hpm, "transports-supported"),
             },
             "atc_phy": {
-                "path": "/arm-io/atc-phy%d" % idx,
+                "path": atc_path,
                 "compatible": atc.string("compatible"),
-                "instance": _u32(atc, "instance"),
+                "instance": instance,
                 "reg": _reg_pairs(atc),
                 "tunables": sorted(k for k in atc.props if k.startswith("tunable")),
             },
-            "usb_drd": {"path": "/arm-io/usb-drd%d" % idx, "reg": _reg_pairs(drd)[:1]},
+            "usb_drd": {"path": drd_path, "reg": _reg_pairs(drd)[:1]} if drd is not None else None,
             "dpxbar": {
-                "path": "/arm-io/atc%d-dpxbar" % idx,
-                "compatible": dpxbar.string("compatible"),
-                "reg": _reg_pairs(dpxbar),
-            },
+                "path": xbar_path,
+                "compatible": xbar.string("compatible"),
+                "reg": _reg_pairs(xbar),
+            } if xbar is not None else None,
             "dpphy_native": {
-                "path": "/arm-io/atc%d-dpphy" % idx,
+                "path": dpphy_path,
                 "transport_tunneled": _u32(dpphy, "transport-tunneled"),
                 "transport_type": _u32(dpphy, "transport-type"),
                 "dp_switch_dfp_port": _u32(dpphy, "dp-switch-dfp-port"),
                 "dp_switch_dfp_endpoint": _u32(dpphy, "dp-switch-dfp-endpoint"),
                 "dp_switch_parent": _ref(ph, _u32(dpphy, "dp-switch-parent")),
-                "atc_phy": _ref(ph, _u32(dpphy, "atc-phy")),
-                "dpxbar_parent": _ref(ph, _u32(dpphy, "dpxbar-parent")),
+                "atc_phy": atc_path,
+                "dpxbar_parent": xbar_path,
             },
-            "dpin_tunneled": dpins,
+            "dpin_tunneled": sorted((_dpin(ph, p, n) for p, n in dpins if _u32(n, "atc-phy") == atc_ph),
+                                    key=lambda d: d["dp_switch_dfp_port"]),
             "acio": {
-                "path": "/arm-io/acio%d" % idx,
+                "path": acio_path,
                 "compatible": acio.string("compatible"),
                 "reg": _reg_pairs(acio),
                 "aic_irqs": _u32_list(acio, "interrupts"),
-                "atc_phy_parent": _ref(ph, _u32(acio, "atc-phy-parent")),
+                "atc_phy_parent": atc_path,
                 "acio_cpu": _ref(ph, _u32(acio, "acio-cpu")),
                 "vid_did": "0x%08x" % _u32(acio, "vid-did") if _u32(acio, "vid-did") is not None else None,
                 "spec_version": _u32(acio, "spec-version"),
             },
             "apciec": {
-                "path": "/arm-io/apciec%d" % idx,
-                "compatible": apciec.string("compatible"),
-                "device_type": apciec.string("device_type"),
-                "acio_parent": _ref(ph, _u32(apciec, "acio-parent")),
-            },
+                "path": apciec[0][0],
+                "compatible": apciec[0][1].string("compatible"),
+                "device_type": apciec[0][1].string("device_type"),
+                "acio_parent": acio_path,
+            } if apciec else None,
         })
+    contract["ports"].sort(key=lambda p: p["atc_phy"]["instance"])
+    for i, port in enumerate(contract["ports"]):
+        port["index"] = i
     return contract
 
 

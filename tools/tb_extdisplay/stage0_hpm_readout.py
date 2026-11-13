@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """TBX-S0 (preregistration draft in docs/drivers/tb-extdisplay/HARDWARE_PLAN.md):
-READ-ONLY snapshot of the J313 USB-C port controllers over the m1n1 proxy.
+READ-ONLY snapshot of the USB-C port controllers over the m1n1 proxy.
 
-Run on the host attached to a J313 sitting at "Running proxy", BEFORE any
+Run on the host attached to the machine sitting at "Running proxy", BEFORE any
 guest is launched, with the m1n1 proxyclient on PYTHONPATH:
 
     PYTHONPATH=m1n1_windows/proxyclient python3 \
@@ -28,7 +28,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tb_extdisplay.hpm_decode import DEFAULT_MAP, load_map  # noqa: E402
 
-I2C_PATH = "/arm-io/i2c0"
+
+
+def bus_for_port(contract: dict, port: int):
+    """The bus that carries this port's HPM (I2C only; SPMI-attached HPMs on
+    later SoCs need another transport and return None)."""
+    hpm_path = contract["ports"][port]["hpm"]["path"]
+    for bus in contract["hpm_buses"]:
+        if hpm_path.startswith(bus["manager_path"] + "/") and any(
+                c.startswith("i2c,") for c in bus["bus_compatible"]):
+            return bus["bus_path"]
+    return None
 
 
 class ReadOnlyBus:
@@ -73,7 +83,7 @@ def snapshot(bus, contract: dict, port: int, regmap: dict) -> dict:
 
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, choices=(0, 1), default=1)
+    ap.add_argument("--port", type=int, default=1, help="contract port index")
     ap.add_argument("--label", required=True, help="physical state, e.g. empty, monitor-plugged")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--contract", default=str(Path(__file__).resolve().parents[2] / "config/j313-tb-extdisplay.json"))
@@ -84,7 +94,12 @@ def main(argv) -> int:
 
     contract = json.loads(Path(args.contract).read_text())
     regmap = load_map(DEFAULT_MAP)
-    bus = ReadOnlyBus(I2C(u, I2C_PATH))
+    if not 0 <= args.port < len(contract["ports"]):
+        raise SystemExit("no port %d in the contract" % args.port)
+    bus_path = bus_for_port(contract, args.port)
+    if bus_path is None:
+        raise SystemExit("port %d: its HPM is not on an I2C bus this tool reads" % args.port)
+    bus = ReadOnlyBus(I2C(u, bus_path))
     result = snapshot(bus, contract, args.port, regmap)
     result["label"] = args.label
     result["utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

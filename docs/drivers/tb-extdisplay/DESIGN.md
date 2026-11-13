@@ -546,6 +546,29 @@ driver. Options for the USB session and the architect:
 | U12 | How the current Windows USB3 on port 1 copes with cable orientation, given m1n1 configures the PHY once (for the USB session) | USB session | - |
 | U10 | DP audio path | audio session | S5 |
 
+## PORTABILITY (operator requirement 2026-11-13: later ports to M2-M5)
+
+Rule: no machine or SoC constant in driver logic; machine and SoC facts live
+in tables generated from the Apple device tree, in per-family profiles, or
+behind one backend per hardware generation. Enforced by
+`test_no_machine_names_in_common_logic` (no J313/T8103 in
+`drivers/apple-extdisplay/common/{src,include}`).
+
+| What is SoC/machine-specific | Where it lives | What a port changes |
+|---|---|---|
+| Number of USB-C ports, their ATC instance, die, crossbar DFP endpoint and native DP DFP port; number of external pipes and which ports each reaches; DCP/disp paths, DARTs, IRQs, HPM bus and addresses, HPM interrupt pin | ADT -> `tools/tb_extdisplay/extract_contract.py` (discovery by compatible and phandle, no fixed paths) -> `config/<machine>-tb-extdisplay.json` -> `tools/tb_extdisplay/gen_platform.py` -> `platform/axd_platform_<machine>.h` (`AXD_PLATFORM`) | dump the ADT, run the two tools; no C change. Multi-pipe machines (M1/M2 Pro/Max/Ultra: several `dcpext`/`dispext`) and multi-die (Ultra) are expressed by `PipeCount`, `RouteMask` and `Die` |
+| Port-controller bit layout | `AXD_HPM_PROFILE` (`AxdHpmProfileCd321x` for `usbc,cd3217`, `hpm-class-type` 10) | a variant adds a profile |
+| Port-controller transport | the caller's (m1n1): I2C on M1/M2; SPMI on M3 (m1n1 `usb.c`: `nub-spmi-a0/hpm0`; Asahi `tipd/spmi.c`) | one transport backend in m1n1 |
+| ATC PHY generation | m1n1 PHY backend imported from Asahi `atc.c` (D7): generations `T8103` and `T8122` (M3) with a per-generation table (lane-mode and crossbar register offsets, power-on sequence, RCAL wait), selected by ADT compatible (`apple,t8103-atcphy` / `apple,t8122-atcphy` in Asahi; ADT `atc-phy,<soc>`) | a new generation adds a table entry, or one backend if the sequence differs |
+| Per-ATC DP crossbar (`atcN-dpxbar`) and display crossbar registers | m1n1 crossbar backend per SoC family (macOS has `AppleT8103/T8112/T600X/T602XATCDPXBAR` and `AppleT8112/T600x/T603x/T8132DisplayCrossbar` classes); topology and options from ADT (`ufp/dfp-endpoints`, `allows-dual-pipe`, `dpxbar-*`) | one backend per crossbar family |
+| DCP firmware ABI | m1n1 owns DCP; IOMFB layouts are versioned there (m1n1 `dcp_iomfb_v13_5_abi`; Asahi `iomfb_v12_3/13_3/14_7`). DPTX remote-port encoding and AP calls are in `axd_dptx` (standalone `lpdptx` PHYs of M2 Pro/Max HDMI = atc values 4/5, `StandalonePhy`) | a new firmware = one versioned module in m1n1; the guest-visible broker ABI does not change (mode records carry an opaque DCP id) |
+| Newer display pipeline (M4/M5) | not described by any local source (unknown) | a new m1n1 backend behind the same broker present/connector blocks; the KMD and the policy stay |
+| Mailbox / broker register layouts | versioned ABIs with capability bits (`BROKER_EXT_ABI.md`, USB session DESIGN 5.4) | none, unless a capability is added |
+| Thunderbolt (if ever) | ACIO/`apciec` per port, discovered by the same extractor | out of scope (3.7) |
+
+Machine names remain only in tables and evidence: `config/j313-*.json`,
+`platform/axd_platform_j313.h`, `HARDWARE_PLAN.md`, test fixtures.
+
 ## Decisions (2026-11-12)
 
 Made by the architect session ("Архитектор"), not by the user, except D1
@@ -576,6 +599,13 @@ Made by the architect session ("Архитектор"), not by the user, except 
   work consumes that driver's alternate-mode notification; the interface is
   settled with the USB session in the shared coordination note, and only
   disagreements go back to the architect.
+* **D7 - decided by the user, 2026-11-13** (relayed by the architect; the
+  operator's answer to "Можно ли взять код порта Type-C из Asahi с указанием
+  авторства?" was "Да, бери"): the Asahi ATC PHY code (`atc.c`) is taken
+  into m1n1 under its BSD-2-Clause option with attribution, as
+  LICENCE_NOTE_atcphy.md proposes; GPL-only files (`tipd`, `dwc3-apple`)
+  stay facts-only. The same approval covers the USB session's use of that
+  PHY code.
 * **D7 - not the architect's:** importing `atc.c` code under its
   BSD-2-Clause option is a licence decision for the user; see
   [LICENCE_NOTE_atcphy.md](LICENCE_NOTE_atcphy.md). Until answered: facts

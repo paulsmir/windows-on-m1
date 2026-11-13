@@ -1,125 +1,139 @@
 {
-  "format_version": 1,
+  "format_version": 2,
   "source": {
     "adt_sha256": "d1d057561a1add9b27471994541cf244b531540671bcbcaacbd31741eedfa733",
     "adt_size": 365460,
     "target_type": "J313",
+    "compatible": [
+      "J313AP",
+      "MacBookAir10,1",
+      "AppleARM"
+    ],
     "extractor": "tools/tb_extdisplay/extract_contract.py"
   },
-  "display_crossbar": {
-    "path": "/arm-io/display-crossbar0",
-    "compatible": "display-crossbar,t8103",
-    "ufp_endpoints": [
-      "dispext0"
-    ],
-    "ufp_count_property": 2,
-    "dfp_endpoints": [
-      "atc0",
-      "atc1"
-    ]
-  },
-  "dcpext": {
-    "compatible": "iop,ascwrap-v4",
-    "role": "DCPEXT",
-    "reg": [
-      {
-        "addr": "0x271c00000",
-        "size": "0x6c000"
+  "crossbars": [
+    {
+      "path": "/arm-io/display-crossbar0",
+      "compatible": "display-crossbar,t8103",
+      "ufp_endpoints": [
+        "dispext0"
+      ],
+      "ufp_count_property": 2,
+      "dfp_endpoints": [
+        "atc0",
+        "atc1"
+      ]
+    }
+  ],
+  "pipes": [
+    {
+      "name": "dispext0",
+      "crossbar": "/arm-io/display-crossbar0",
+      "ufp_index": 0,
+      "dcp": {
+        "path": "/arm-io/dcpext",
+        "compatible": "iop,ascwrap-v4",
+        "role": "DCPEXT",
+        "reg": [
+          {
+            "addr": "0x271c00000",
+            "size": "0x6c000"
+          },
+          {
+            "addr": "0x271850000",
+            "size": "0x4000"
+          }
+        ],
+        "aic_irqs": [
+          467,
+          466,
+          469,
+          468
+        ],
+        "dp_switch_ufp_port": 0,
+        "iommu_parent": "/arm-io/dart-dcpext/mapper-dcpext",
+        "has_rtkit_nub": true
       },
-      {
-        "addr": "0x271850000",
-        "size": "0x4000"
+      "disp": {
+        "path": "/arm-io/dispext0",
+        "compatible": "dispext0,t8103",
+        "device_type": "ext-display-subsystem",
+        "external": 1,
+        "reg": [
+          {
+            "addr": "0x270000000",
+            "size": "0x118000"
+          },
+          {
+            "addr": "0x271320000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x271344000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x271800000",
+            "size": "0x800000"
+          },
+          {
+            "addr": "0x23b3d0000",
+            "size": "0x4000"
+          },
+          {
+            "addr": "0x23b738000",
+            "size": "0x1000"
+          },
+          {
+            "addr": "0x23bc3c000",
+            "size": "0x1000"
+          }
+        ],
+        "aic_irqs": [
+          472,
+          475,
+          474,
+          473,
+          480,
+          470,
+          484
+        ],
+        "iommu_parents": [
+          "/arm-io/dart-dispext0/mapper-dispext0",
+          "/arm-io/dart-dispext0/mapper-dispext0-piodma"
+        ]
       }
-    ],
-    "aic_irqs": [
-      467,
-      466,
-      469,
-      468
-    ],
-    "dp_switch_parent": "/arm-io/display-crossbar0",
-    "dp_switch_ufp_port": 0,
-    "dp_switch_ufp_endpoint": 0,
-    "iommu_parent": "/arm-io/dart-dcpext/mapper-dcpext",
-    "has_rtkit_nub": true
-  },
-  "dispext0": {
-    "compatible": "dispext0,t8103",
-    "device_type": "ext-display-subsystem",
-    "external": 1,
-    "reg": [
-      {
-        "addr": "0x270000000",
-        "size": "0x118000"
-      },
-      {
-        "addr": "0x271320000",
-        "size": "0x4000"
-      },
-      {
-        "addr": "0x271344000",
-        "size": "0x4000"
-      },
-      {
-        "addr": "0x271800000",
-        "size": "0x800000"
-      },
-      {
-        "addr": "0x23b3d0000",
-        "size": "0x4000"
-      },
-      {
-        "addr": "0x23b738000",
-        "size": "0x1000"
-      },
-      {
-        "addr": "0x23bc3c000",
-        "size": "0x1000"
-      }
-    ],
-    "aic_irqs": [
-      472,
-      475,
-      474,
-      473,
-      480,
-      470,
-      484
-    ],
-    "iommu_parents": [
-      "/arm-io/dart-dispext0/mapper-dispext0",
-      "/arm-io/dart-dispext0/mapper-dispext0-piodma"
-    ],
-    "framebuffer_width": 4096,
-    "framebuffer_height": 2160
-  },
-  "hpm_bus": {
-    "i2c_path": "/arm-io/i2c0",
-    "i2c_compatible": [
-      "i2c,t8101",
-      "i2c,s5l8940x",
-      "iic,soft"
-    ],
-    "i2c_reg": [
-      {
-        "addr": "0x235010000",
-        "size": "0x4000"
-      }
-    ],
-    "i2c_aic_irqs": [
-      627
-    ],
-    "manager_compatible": "usbc,manager",
-    "manager_interrupt_parent": "/arm-io/gpio",
-    "gpio_reg": [
-      {
-        "addr": "0x23c100000",
-        "size": "0x100000"
-      }
-    ],
-    "manager_gpio_pin": 106,
-    "manager_gpio_flags": 1
-  },
+    }
+  ],
+  "hpm_buses": [
+    {
+      "bus_path": "/arm-io/i2c0",
+      "bus_compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "bus_reg": [
+        {
+          "addr": "0x235010000",
+          "size": "0x4000"
+        }
+      ],
+      "bus_aic_irqs": [
+        627
+      ],
+      "manager_path": "/arm-io/i2c0/hpmBusManager",
+      "manager_interrupt_parent": "/arm-io/gpio",
+      "gpio_reg": [
+        {
+          "addr": "0x23c100000",
+          "size": "0x100000"
+        }
+      ],
+      "manager_gpio_pin": 106,
+      "manager_gpio_flags": 1
+    }
+  ],
   "ports": [
     {
       "index": 0,

@@ -49,6 +49,7 @@ class HostCTests(unittest.TestCase):
             subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
                             "-Wconversion", "-Wsign-conversion",
                             "-fsanitize=address,undefined", "-I", str(COMMON / "include"),
+                            "-I", str(COMMON / "platform"),
                             str(ROOT / "tests/axd_extdisplay_test.c"),
                             *[str(p) for p in sorted((COMMON / "src").glob("*.c"))],
                             "-o", str(binary)], check=True)
@@ -63,6 +64,23 @@ class HostCTests(unittest.TestCase):
                 if line.startswith("#include"):
                     header = line.split()[1].strip('<>"')
                     self.assertIn(header, allowed, "%s includes %s" % (path.name, header))
+
+
+class PlatformTableTests(unittest.TestCase):
+    def test_generated_table_matches_the_contract(self):
+        from tb_extdisplay import gen_platform
+        contract = json.loads(CONTRACT.read_text())
+        text = gen_platform.render(contract, gen_platform.build(contract))
+        committed = (COMMON / "platform/axd_platform_j313.h").read_text()
+        self.assertEqual(text, committed)
+
+    def test_no_machine_names_in_common_logic(self):
+        # Portability rule: machine/SoC names only in tables and generated
+        # platform headers, never in the policy or protocol code.
+        for path in list((COMMON / "src").glob("*.c")) + list((COMMON / "include").glob("*.h")):
+            text = path.read_text()
+            for name in ("J313", "j313", "T8103", "t8103"):
+                self.assertNotIn(name, text, "%s mentions %s" % (path.name, name))
 
 
 class AdtParserTests(unittest.TestCase):
@@ -89,21 +107,29 @@ class J313ContractTests(unittest.TestCase):
         cls.c = json.loads(CONTRACT.read_text())
 
     def test_one_external_pipe_two_ports(self):
-        xbar = self.c["display_crossbar"]
+        self.assertEqual(len(self.c["crossbars"]), 1)
+        xbar = self.c["crossbars"][0]
         self.assertEqual(xbar["ufp_endpoints"], ["dispext0"])
         self.assertEqual(xbar["dfp_endpoints"], ["atc0", "atc1"])
-        self.assertEqual(self.c["dcpext"]["dp_switch_parent"], "/arm-io/display-crossbar0")
-        self.assertTrue(self.c["dcpext"]["has_rtkit_nub"])
+        self.assertEqual(len(self.c["pipes"]), 1)
+        pipe = self.c["pipes"][0]
+        self.assertEqual(pipe["crossbar"], "/arm-io/display-crossbar0")
+        self.assertEqual(pipe["dcp"]["path"], "/arm-io/dcpext")
+        self.assertEqual(pipe["dcp"]["role"], "DCPEXT")
+        self.assertTrue(pipe["dcp"]["has_rtkit_nub"])
 
     def test_values_match_asahi_t8103_device_tree(self):
         # arch/arm64/boot/dts/apple/t8103.dtsi and t8103-jxxx.dtsi (Asahi)
-        self.assertEqual(self.c["dcpext"]["reg"][0]["addr"], "0x271c00000")
-        self.assertEqual(sorted(self.c["dcpext"]["aic_irqs"]), [466, 467, 468, 469])
-        self.assertEqual(self.c["hpm_bus"]["i2c_reg"][0]["addr"], "0x235010000")
-        self.assertEqual(self.c["hpm_bus"]["manager_gpio_pin"], 106)
+        dcp = self.c["pipes"][0]["dcp"]
+        self.assertEqual(dcp["reg"][0]["addr"], "0x271c00000")
+        self.assertEqual(sorted(dcp["aic_irqs"]), [466, 467, 468, 469])
+        bus = self.c["hpm_buses"][0]
+        self.assertEqual(bus["bus_path"], "/arm-io/i2c0")
+        self.assertEqual(bus["bus_reg"][0]["addr"], "0x235010000")
+        self.assertEqual(bus["manager_gpio_pin"], 106)
         # Same AP GPIO controller as AppleInput's SPI enable pin (D3).
         apple_input = json.loads((ROOT / "config/j313-apple-input.json").read_text())
-        self.assertEqual(self.c["hpm_bus"]["gpio_reg"][0]["addr"], "0x23c100000")
+        self.assertEqual(bus["gpio_reg"][0]["addr"], "0x23c100000")
         self.assertIn('"base": "0x23c100000"', json.dumps(apple_input, indent=2))
         ports = self.c["ports"]
         self.assertEqual([p["hpm"]["i2c_addr"] for p in ports], [0x38, 0x3f])
@@ -231,6 +257,14 @@ class Stage0ReadoutTests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(result["registers"]["0x58"])), 17)
         self.assertTrue(all(addr == 0x3f for addr, _, _ in fake.reads))
 
+    def test_bus_is_found_from_the_contract(self):
+        from tb_extdisplay.stage0_hpm_readout import bus_for_port
+        contract = json.loads(CONTRACT.read_text())
+        self.assertEqual(bus_for_port(contract, 1), "/arm-io/i2c0")
+        spmi = json.loads(json.dumps(contract))
+        spmi["hpm_buses"][0]["bus_compatible"] = ["spmi,t8122"]
+        self.assertIsNone(bus_for_port(spmi, 1))
+
     def test_short_block_is_reported(self):
         class Short:
             def read_reg(self, addr, reg, nbytes):
@@ -243,9 +277,10 @@ class Stage1aProbeTests(unittest.TestCase):
     def test_probe_targets_match_the_j313_contract(self):
         from tb_extdisplay import stage1a_dcpext_probe as probe
         contract = json.loads(CONTRACT.read_text())
-        self.assertEqual(probe.DCP_PATH, "/arm-io/dcpext")
-        self.assertEqual(contract["dcpext"]["iommu_parent"], "/arm-io/dart-dcpext/mapper-dcpext")
-        self.assertIn(probe.DISP_DART + "/mapper-dispext0", contract["dispext0"]["iommu_parents"])
+        paths = probe.pipe_paths(contract)
+        self.assertEqual(paths, {"dcp": "/arm-io/dcpext", "disp": "/arm-io/dispext0",
+                                 "dcp_dart": "/arm-io/dart-dcpext",
+                                 "disp_dart": "/arm-io/dart-dispext0"})
         self.assertEqual(probe.ENDPOINTS, (0x20, 0x23, 0x24, 0x27, 0x28, 0x29, 0x2a))
 
     def test_collect_is_bounded_and_lists_services(self):

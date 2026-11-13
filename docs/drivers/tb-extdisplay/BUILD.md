@@ -30,7 +30,7 @@ compile unchanged in all three places:
 
 * **m1n1** (owner of the port controller, PHY and display path after the D3
   revision): add `axd_hpm.c`, `axd_altmode.c` and `axd_dptx.c` to the object list of `m1n1_windows/Makefile` with
-  `-I../drivers/apple-extdisplay/common/include`, or vendor a copy into
+  `-I../drivers/apple-extdisplay/common/include` and `-I../drivers/apple-extdisplay/common/platform` (the generated `axd_platform_<machine>.h`), or vendor a copy into
   `m1n1_windows/src/` with a provenance header. Build with the existing
   m1n1 recipe (`build-vgic-and-m1n1.sh`).
 * **AppleAgx KMD**: no common code needed; it consumes broker events.
@@ -42,6 +42,16 @@ compile unchanged in all three places:
 On the builder the package builds keep `/W4 /WX`
 (`TreatWarningAsError=true`); run the package build of the consuming driver,
 then `sudo fstrim -av` in WSL if WSL was used.
+
+## Adding a machine
+
+```bash
+python3 tools/tb_extdisplay/extract_contract.py <adt.bin> -o config/<machine>-tb-extdisplay.json
+```
+
+```bash
+python3 tools/tb_extdisplay/gen_platform.py config/<machine>-tb-extdisplay.json -o drivers/apple-extdisplay/common/platform/axd_platform_<machine>.h
+```
 
 ## Install
 

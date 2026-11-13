@@ -172,25 +172,53 @@ bool AxdHpmIrqPending(const uint8_t event[AXD_HPM_IRQ_WIDTH],
   return any;
 }
 
-void AxdHpmDecodeStatus(uint32_t status, uint32_t dataStatus,
-                        AXD_HPM_PORT_STATUS *out) {
+const AXD_HPM_PROFILE AxdHpmProfileCd321x = {
+    AXD_HPM_IRQ_WIDTH,
+    0,  /* AXD_HPM_STATUS_PLUG_PRESENT */
+    4,  /* AXD_HPM_STATUS_UPSIDE_DOWN */
+    5,  /* AXD_HPM_DATA_USB3 */
+    8,  /* AXD_HPM_DATA_DP_CONNECTION */
+    AXD_HPM_DATA_DP_PIN_SHIFT,
+    14, /* AXD_HPM_DATA_HPD_IRQ */
+    15, /* AXD_HPM_DATA_HPD_LEVEL */
+    16, /* AXD_HPM_DATA_TBT_CONNECTION */
+    23, /* AXD_HPM_DATA_USB4_CONNECTION */
+    AXD_HPM_INT_PLUG_EVENT,
+    AXD_HPM_INT_STATUS_UPDATE,
+    AXD_HPM_INT_POWER_STATUS_UPDATE,
+    AXD_HPM_INT_DATA_STATUS_UPDATE,
+};
+
+static bool Bit(uint32_t value, uint8_t bit) {
+  return bit < 32u && ((value >> bit) & 1u) != 0;
+}
+
+void AxdHpmDecodeStatus(const AXD_HPM_PROFILE *profile, uint32_t status,
+                        uint32_t dataStatus, AXD_HPM_PORT_STATUS *out) {
+  /* DP spec pin assignment = (pin field << 1) | USB3 (TPS family). */
   static const uint8_t kPin[8] = {'E', 'F', 'C', 'D', 'A', 0, 'B', 0};
   uint32_t spec;
 
   if (out == NULL)
     return;
-  out->PlugPresent = (status & AXD_HPM_STATUS_PLUG_PRESENT) != 0;
-  out->Flipped = (status & AXD_HPM_STATUS_UPSIDE_DOWN) != 0;
-  out->Usb3 = (dataStatus & AXD_HPM_DATA_USB3) != 0;
-  out->Dp = (dataStatus & AXD_HPM_DATA_DP_CONNECTION) != 0;
-  spec = (((dataStatus >> AXD_HPM_DATA_DP_PIN_SHIFT) & AXD_HPM_DATA_DP_PIN_MASK)
+  if (profile == NULL || profile->DataPinShift > 30u) {
+    out->PlugPresent = out->Flipped = out->Usb3 = out->Dp = false;
+    out->HpdLevel = out->HpdIrq = out->Thunderbolt = out->Usb4 = false;
+    out->PinLetter = 0;
+    return;
+  }
+  out->PlugPresent = Bit(status, profile->StatusPlug);
+  out->Flipped = Bit(status, profile->StatusFlipped);
+  out->Usb3 = Bit(dataStatus, profile->DataUsb3);
+  out->Dp = Bit(dataStatus, profile->DataDp);
+  spec = (((dataStatus >> profile->DataPinShift) & AXD_HPM_DATA_DP_PIN_MASK)
           << 1) |
          (out->Usb3 ? 1u : 0u);
   out->PinLetter = out->Dp ? kPin[spec] : 0;
-  out->HpdLevel = out->Dp && (dataStatus & AXD_HPM_DATA_HPD_LEVEL) != 0;
-  out->HpdIrq = out->Dp && (dataStatus & AXD_HPM_DATA_HPD_IRQ) != 0;
-  out->Thunderbolt = (dataStatus & AXD_HPM_DATA_TBT_CONNECTION) != 0;
-  out->Usb4 = (dataStatus & AXD_HPM_DATA_USB4_CONNECTION) != 0;
+  out->HpdLevel = out->Dp && Bit(dataStatus, profile->DataHpdLevel);
+  out->HpdIrq = out->Dp && Bit(dataStatus, profile->DataHpdIrq);
+  out->Thunderbolt = Bit(dataStatus, profile->DataThunderbolt);
+  out->Usb4 = Bit(dataStatus, profile->DataUsb4);
 }
 
 static uint32_t Push(AXD_EVENT *events, uint32_t n, uint32_t max,

@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * J313 USB-C port controller ("HPM", ADT compatible usbc,cd3217) host
- * interface: a pure, transport-free command sequencer and interrupt-bitmap
- * helpers.
+ * Apple USB-C port controller ("HPM") host interface: a pure,
+ * transport-free command sequencer, interrupt-bitmap helpers and a status
+ * decoder driven by a per-controller-family profile (AXD_HPM_PROFILE).  The
+ * transport (I2C on M1/M2, SPMI on later SoCs per m1n1 usb.c) is the
+ * caller's; a controller variant with other bit positions adds a profile.
  *
- * Verified contract (source: m1n1 src/tps6598x.c + src/i2c.c, J313 ADT
- * /arm-io/i2c0/hpmBusManager/hpm{0,1}):
+ * Verified contract of the CD321x profile (source: m1n1 src/tps6598x.c +
+ * src/i2c.c, the MacBook Air M1 ADT, compatible usbc,cd3217):
  *   - registers are accessed as SMBus block transfers (register byte, then a
  *     length byte, then payload); framing belongs to the transport, this
  *     module works on payloads only;
@@ -28,7 +30,7 @@
  *     mode data VDOs;
  *   - INT_EVENT1 Apple bits: 1 plug, 8 status, 9 power status, 10 data status;
  *   - CMD1 reads "!CMD" (little-endian 0x444d4321) for an unknown command.
- * Not yet observed on J313 hardware (TBX-S0).
+ * Not yet observed on hardware (TBX-S0).
  */
 #ifndef AXD_HPM_H
 #define AXD_HPM_H
@@ -143,6 +145,27 @@ bool AxdHpmIrqPending(const uint8_t event[AXD_HPM_IRQ_WIDTH],
                       const uint8_t mask[AXD_HPM_IRQ_WIDTH],
                       uint8_t pending[AXD_HPM_IRQ_WIDTH]);
 
+/* Bit positions of one controller family (all < 32, IRQ bits < width*8). */
+typedef struct AXD_HPM_PROFILE {
+  uint8_t IrqWidth;
+  uint8_t StatusPlug;
+  uint8_t StatusFlipped;
+  uint8_t DataUsb3;
+  uint8_t DataDp;
+  uint8_t DataPinShift; /* two bits */
+  uint8_t DataHpdIrq;
+  uint8_t DataHpdLevel;
+  uint8_t DataThunderbolt;
+  uint8_t DataUsb4;
+  uint8_t IntPlug;
+  uint8_t IntStatus;
+  uint8_t IntPowerStatus;
+  uint8_t IntDataStatus;
+} AXD_HPM_PROFILE;
+
+/* CD321x (Apple "usbc,cd3217", hpm-class-type 10): the AXD_HPM_* values above. */
+extern const AXD_HPM_PROFILE AxdHpmProfileCd321x;
+
 /* Port state decoded from STATUS and DATA_STATUS. */
 typedef struct AXD_HPM_PORT_STATUS {
   bool PlugPresent;
@@ -156,8 +179,8 @@ typedef struct AXD_HPM_PORT_STATUS {
   bool Usb4;
 } AXD_HPM_PORT_STATUS;
 
-void AxdHpmDecodeStatus(uint32_t status, uint32_t dataStatus,
-                        AXD_HPM_PORT_STATUS *out);
+void AxdHpmDecodeStatus(const AXD_HPM_PROFILE *profile, uint32_t status,
+                        uint32_t dataStatus, AXD_HPM_PORT_STATUS *out);
 
 /* Normalized events (axd_altmode.h AXD_EVENT) implied by the change from
  * `prev` to `cur`, in delivery order.  Returns the number written (<= max). */
