@@ -47,7 +47,7 @@ run against.
 
 | Range | Content |
 |---|---|
-| 0x000-0x1ff | **Present block**: the panel broker's register layout and command set (QUERY, REGISTER_POOL, PRESENT, RELEASE, COMMIT_LAYERS, V3 layer records, scaled-source destination, and DISPLAY_POWER once defined on `gpu/c1-brightness`), bound to this instance's coprocessor. Brightness registers only where the hardware has a backlight (panel). Bounds (`REG_WIDTH/HEIGHT`, destination and layer rectangles) are the active mode's size. 0x1f0 `LATCH_FLAGS` (ro): bit 0 `NO_SWAP` for the last latched receipt. |
+| 0x000-0x1ff | **Present block**: the panel broker's register layout and command set (QUERY, REGISTER_POOL, PRESENT, RELEASE, COMMIT_LAYERS, V3 layer records, scaled-source destination, and DISPLAY_POWER), bound to this instance's coprocessor. Brightness registers (0x140-0x14f) only where the hardware has a backlight (panel); on other instances they refuse access. DISPLAY_POWER registers as on the panel: 0x150 DISPLAY_POWER (rw), 0x154 PANEL_DARK (ro; panel only, reads 0 elsewhere), 0x158-0x15f refused. Bounds (`REG_WIDTH/HEIGHT`, destination and layer rectangles) are the active mode's size. 0x1f0 `LATCH_FLAGS` (ro): bit 0 `NO_SWAP` for the last latched receipt. |
 | 0x200-0x3ff | **Connector block** (`axd_extconn.h`), below. |
 | 0x400-0x7ff | **EDID window**, read-only, `EDID_LENGTH` bytes (whole 128-byte blocks, max 1024), zero beyond. The panel may publish none. |
 | 0x800-0xfff | reserved, reads zero. |
@@ -103,8 +103,18 @@ a second interrupt resource would break today's KMD resource discovery.
 
 `SET_MODE` returns OK when accepted; the change completes when `SETTLE_SEQ`
 bumps and `MODE_SETTLED` is raised, with `ACTIVE_MODE` and `RESULT` final.
-CommitVidPn waits for that, bounded, at PASSIVE. Blanking and display power
-use the present block's DISPLAY_POWER (same semantics on every instance).
+CommitVidPn waits for that, bounded, at PASSIVE.
+
+**Blanking and display power** use the present block's DISPLAY_POWER, as
+defined for the panel on m1n1 `gpu/b1-display-power` 442f3bb2 (numbers
+allocated, semantics pending one review round): capability bit 11; command 6
+with argument BLANK or ON staged in register 0x150; BLANK is one clear swap
+(no surfaces) completing through the normal receipt and latch, ON is stored
+and the next present lights the display; RELEASE while blank is allowed and
+resets to ON; refusals INVALID_POOL (unregistered), BUSY (swap pending);
+result 25 DISPLAY_BLANK for a present or layer commit while blank. On an
+external instance there is no backlight: BLANK only clears the pipe (DP sink
+stays linked).
 
 ## 5. Lifecycle
 
