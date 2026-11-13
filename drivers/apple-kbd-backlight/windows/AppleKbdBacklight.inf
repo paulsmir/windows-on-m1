@@ -27,6 +27,8 @@ AddReg=AppleKbdBacklight_Hardware
 
 [AppleKbdBacklight_Hardware]
 HKR,,LowerFilters,0x00010000,"Vhf"
+; Bring-up gate: 0 = read-only (no PWM writes), 1 = normal. Not overwritten on reinstall.
+HKR,,OutputEnable,0x00010003,0
 
 [AppleKbdBacklight_Install.NT.Services]
 AddService=AppleKbdBacklight,0x00000002,AppleKbdBacklight_Service

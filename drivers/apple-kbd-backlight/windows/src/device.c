@@ -20,9 +20,18 @@
 
 static const WCHAR KbdblLevelValueName[] = L"UserLevel";
 static const WCHAR KbdblIdleValueName[] = L"IdleTimeoutSeconds";
+static const WCHAR KbdblOutputValueName[] = L"OutputEnable";
+
+static ULONG KbdblRead32(PKBDBL_DEVICE_CONTEXT Context, ULONG Offset)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Context->Fpwm + Offset));
+}
 
 static VOID KbdblWrite32(PKBDBL_DEVICE_CONTEXT Context, ULONG Offset, ULONG Value)
 {
+    /* Read-only bring-up (OutputEnable = 0) never writes the PWM block. */
+    if (!Context->OutputEnable)
+        return;
     WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Context->Fpwm + Offset),
                          Value);
 }
@@ -52,7 +61,8 @@ VOID KbdblApplyLocked(PKBDBL_DEVICE_CONTEXT Context)
     ULONG target;
 
     target = kbdbl_effective_level(&Context->State, &Context->Config);
-    if (!Context->Fpwm || Context->HardwareFault || !Context->State.in_d0)
+    if (!Context->Fpwm || Context->HardwareFault || !Context->State.in_d0 ||
+        !Context->OutputEnable)
         return;
     if (kbdbl_plan_transition(&Context->Config, Context->ProgrammedLevel,
                               target, &plan) != KBDBL_OK)
@@ -80,6 +90,8 @@ VOID KbdblUpdatePowerReference(PKBDBL_DEVICE_CONTEXT Context)
     BOOLEAN acquire = FALSE, release = FALSE;
     NTSTATUS status;
 
+    if (!Context->OutputEnable)
+        return;                 /* read-only: no S0 idle, device stays in D0 */
     WdfSpinLockAcquire(lock);
     wanted = Context->State;
     wanted.in_d0 = 1;
@@ -279,6 +291,12 @@ NTSTATUS KbdblEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     /* Runtime power: D3 (ACPI _PS3 power-gates FPWM1) whenever no light is
      * wanted; the device never wakes the system. */
+    /* Bring-up gate: device key OutputEnable (INF default 0).  Read-only
+     * mode keeps the device in D0 for its whole start (one _PS0, no
+     * _PS3 cycling) and never writes the PWM block. */
+    context->OutputEnable = KbdblLoadDeviceValue(device, KbdblOutputValueName, 0, 1) != 0;
+    if (!context->OutputEnable)
+        return STATUS_SUCCESS;
     WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
     idle.IdleTimeout = 2000;
     idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
@@ -361,8 +379,17 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     context->State.in_d0 = 1;
     /* FPWM state after _PS0 is not assumed: force a full reprogram. */
     context->ProgrammedLevel = 0;
-    if (!context->HardwareFault)
-        KbdblStopLocked(context);
+    context->ObservedValid = FALSE;
+    if (!context->HardwareFault) {
+        const struct kbdbl_pwm_ip *ip = kbdbl_pwm_ip_find(context->Config.pwm_ip);
+        if (ip) {
+            context->ObservedControl = KbdblRead32(context, ip->reg_control);
+            context->ObservedOff = KbdblRead32(context, ip->reg_off_cycles);
+            context->ObservedOn = KbdblRead32(context, ip->reg_on_cycles);
+            context->ObservedValid = TRUE;
+        }
+        KbdblStopLocked(context);       /* no-op when OutputEnable = 0 */
+    }
     KbdblApplyLocked(context);
     WdfSpinLockRelease(context->Lock);
     /* A power fault is reported, not fatal: the keyboard keeps working. */
@@ -439,7 +466,7 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out = (PKBDBL_STATUS)buffer;
         RtlZeroMemory(out, sizeof(*out));
         WdfSpinLockAcquire(context->Lock);
-        out->Version = 1;
+        out->Version = 2;
         out->UserLevel = context->State.user_level;
         out->HostLevel = context->State.host_level;
         out->HostControlled = (ULONG)context->State.host_controlled;
@@ -451,6 +478,14 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out->OffCycles = context->Programmed.off;
         out->Control = context->ProgrammedControl;
         out->HardwareFault = context->HardwareFault;
+        out->OutputEnable = context->OutputEnable;
+        out->ObservedValid = context->ObservedValid;
+        out->ObservedControl = context->ObservedControl;
+        out->ObservedOffCycles = context->ObservedOff;
+        out->ObservedOnCycles = context->ObservedOn;
+        out->ConfigClockHz = context->Config.clock_hz;
+        out->ConfigPwmHz = context->Config.pwm_hz;
+        out->ConfigMaxDutyPermille = context->Config.max_duty_permille;
         WdfSpinLockRelease(context->Lock);
         information = sizeof(*out);
         break;

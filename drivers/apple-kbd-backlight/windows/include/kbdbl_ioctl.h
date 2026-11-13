@@ -27,7 +27,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT,
     CTL_CODE(KBDBL_IOCTL_TYPE, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _KBDBL_STATUS {
-    ULONG Version;            /* 1 */
+    ULONG Version;            /* 2 */
     ULONG UserLevel;
     ULONG HostLevel;
     ULONG HostControlled;
@@ -39,6 +39,14 @@ typedef struct _KBDBL_STATUS {
     ULONG OffCycles;
     ULONG Control;
     ULONG HardwareFault;      /* non-zero: MMIO disabled, see DESIGN */
+    ULONG OutputEnable;       /* 0 = read-only bring-up */
+    ULONG ObservedValid;      /* registers below read at the last D0 entry */
+    ULONG ObservedControl;
+    ULONG ObservedOffCycles;
+    ULONG ObservedOnCycles;
+    ULONG ConfigClockHz;      /* KCFG as read from ACPI */
+    ULONG ConfigPwmHz;
+    ULONG ConfigMaxDutyPermille;
 } KBDBL_STATUS, *PKBDBL_STATUS;
 
 #endif

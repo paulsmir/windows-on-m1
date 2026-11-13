@@ -24,5 +24,9 @@ $root = Split-Path -Parent $PSScriptRoot
     /p:SignMode=Off $wdkProperty /p:WDKBuildFolder=$kit `
     /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false
 if ($LASTEXITCODE -ne 0) { throw "ARM64 WDK build failed: $LASTEXITCODE" }
-Get-ChildItem (Join-Path $root 'out\ARM64\Release') -Recurse -Include *.sys,*.inf,*.cat,*.pdb |
+& $msbuild (Join-Path $root 'tools\kbdblctl\kbdblctl.vcxproj') /m:1 /t:Rebuild `
+    /p:Configuration=Release /p:Platform=ARM64 /p:RunCodeAnalysis=true `
+    /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false
+if ($LASTEXITCODE -ne 0) { throw "kbdblctl build failed: $LASTEXITCODE" }
+Get-ChildItem (Join-Path $root 'out\ARM64\Release'), (Join-Path $root 'tools\kbdblctl\out\ARM64\Release') -Recurse -Include *.sys,*.inf,*.cat,*.pdb,*.exe |
     Get-FileHash -Algorithm SHA256 | Format-Table Hash, Path -AutoSize
