@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""TBX-S0c (draft in docs/drivers/tb-extdisplay/HARDWARE_PLAN.md): at the
+"""WITHDRAWN 2026-11-13 - do not run: the USB session runs TBX-S0c with
+tools/usb/pc_ssps_s0c.py (m1n1-equivalent I2C handling; proxyclient
+hw/i2c.py leaves the controller disabled and changes its clock divider).
+
+TBX-S0c (draft in docs/drivers/tb-extdisplay/HARDWARE_PLAN.md): at the
 m1n1 proxy, put ONE USB-C port controller into system power state S0 and
 record the port before and after.
 

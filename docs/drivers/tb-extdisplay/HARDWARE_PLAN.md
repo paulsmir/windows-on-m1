@@ -103,7 +103,19 @@ Record the dock model, its USB-C label, and whether its HDMI side is HDMI
   2 DP lanes + USB 3**; DESIGN 2.7 (no 4K60 on pin D) applies. Kept as a
   regression case in `TestHpmObservedDock`.
 
-### TBX-S0c - bring port 1 up at the proxy (draft; run by TBX, agreed with the USB session 2026-11-13)
+### TBX-S0c - bring port 1 up at the proxy (owner: USB session)
+
+**Superseded tool note (2026-11-13):** the USB session runs this step with
+its own tool `tools/usb/pc_ssps_s0c.py` (its branch, commit e1caf59f; BEFORE
+in `docs/drivers/usb/BEFORE-DRAFTS.md`), because m1n1 proxyclient's
+`hw/i2c.py` leaves the I2C controller disabled (CTL ENABLE=0) and changes its
+clock divider, while that tool drives the bus as m1n1's C `i2c.c` does. Its
+snapshots include every register of the TBX-S0 map, RX_IDENTITY_SOP 0x48
+included. `tools/tb_extdisplay/stage0c_hpm_s0.py` is withdrawn (not to be
+run). For the same reason, further HPM reads at the proxy use the USB
+session's tool rather than `stage0_hpm_readout.py`.
+
+The hypothesis and evidence below are unchanged.
 
 Proxy-only display steps (TBX-S1, TBX-S1p) need port 1 attached and the
 dock powered, as the guest-era boot has it.
