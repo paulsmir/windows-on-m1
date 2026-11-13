@@ -93,7 +93,13 @@ ap.add_argument("--snapshot-modules", metavar="SPEC",
                      "(PsLoadedModuleList RVA,BaseDllName offset,Flags offset)")
 ap.add_argument("--contract-output", type=pathlib.Path,
                 help="write four CRC-framed launch-contract checkpoints")
+ap.add_argument("--profile", choices=("production",),
+                help="production: m1n1 performs the host-side platform steps (P-cluster P-state 12, "
+                     "DRAMCFG, ANS broker + direct mode, CPPC page) through P_HV_PLATFORM_PROFILE "
+                     "(tools/platform_profile.py) instead of this launcher; requires the ANS "
+                     "production launch (--ans-production-fd-sha256)")
 args = ap.parse_args()
+platform_production = args.profile == "production"
 # Ambient environment cannot opt an ordinary launch into native ANS ownership.
 os.environ["WOM1_STORAGE_MODE"] = args.storage_mode
 os.environ.pop("WOM1_ANS_WRITE_WINDOW", None)
@@ -151,6 +157,15 @@ elif args.ans_direct:
 elif any((args.qualification_manifest, args.qualification_sha256, args.qualified_m1n1,
           args.confirm_experiment, args.require_execution_confirmation, args.qualified_vuart)):
     ap.error("qualification arguments require explicit --storage-mode ANS_NATIVE")
+if platform_production:
+    from tools import platform_profile
+    if args.ans_production_fd_sha256 is None:
+        ap.error("--profile production requires the ANS production launch "
+                 "(--storage-mode ANS_NATIVE --ans-direct --ans-production-fd-sha256)")
+    _conflicts = platform_profile.environment_conflicts(os.environ)
+    if _conflicts:
+        ap.error("--profile production conflicts with " + ", ".join(_conflicts))
+    os.environ["WOM1_AGX_G2_POWER_BROKER"] = "1"
 
 profile = parse_profile("assisted", args.display_mode, args.debug_mode)
 
@@ -281,7 +296,14 @@ print("CPU frequency preflight: clusters raised to their configured performance 
 # EXP1084: Windows has no Apple SoC DVFS driver, so the P-cluster stays at
 # m1n1's default P-state 7 (1956 MHz). WOM1_PCPU_PSTATE requests a fixed
 # non-turbo operating point (tools/j313_cpufreq.py); unset keeps the default.
-if os.environ.get("WOM1_PCPU_PSTATE"):
+if platform_production:
+    # Same point as the Python P-state/DRAMCFG steps below; m1n1 reads both back.
+    platform_profile.apply(p, platform_profile.STEP_PCPU_PSTATE | platform_profile.STEP_DRAMCFG,
+                           platform_profile.PRODUCTION_PCPU_PSTATE)
+    print(f"Platform profile production: P-cluster P-state "
+          f"{platform_profile.PRODUCTION_PCPU_PSTATE} and DRAMCFG applied by m1n1 "
+          f"(P_HV_PLATFORM_PROFILE 0x{platform_profile.P_HV_PLATFORM_PROFILE:x})")
+elif os.environ.get("WOM1_PCPU_PSTATE"):
     from tools.j313_cpufreq import PCPU_MHZ, requested_pstate, set_pcpu_pstate
     _requested = int(os.environ["WOM1_PCPU_PSTATE"])
     _before, _after = set_pcpu_pstate(p, _requested)
@@ -294,7 +316,7 @@ u = ProxyUtils(p, heap_size=(64 if expanded_ram else 768) * 1024 * 1024)
 # is at or above pmgr mcx-fast-pcpu-frequency.  Default since EXP2246 (CPU DRAM
 # latency -8 % at P12, GPU neutral); WOM1_DRAMCFG_FOLLOW_PSTATE=0 is a diagnostic
 # opt-out.  Below the threshold (default P7) nothing is written.
-if os.environ.get("WOM1_DRAMCFG_FOLLOW_PSTATE", "1") != "0":
+if not platform_production and os.environ.get("WOM1_DRAMCFG_FOLLOW_PSTATE", "1") != "0":
     from tools.j313_cpufreq import PCPU_MHZ, apply_dramcfg, dramcfg_fast_wanted
     _mcc = u.adt["/arm-io/mcc"]
     _pcpu_mhz = PCPU_MHZ[int(os.environ.get("WOM1_PCPU_PSTATE") or 7)]
@@ -477,6 +499,23 @@ def unattended_control(*_args, **_kwargs):
 
 hv.run_shell = unattended_control
 
+if platform_production:
+    # hv.init() arms the ANS broker after map_pci() and before the POST_HV_INIT
+    # checkpoint; the production profile keeps that point and only moves the
+    # proxy calls into m1n1.  The reserved tracers stay host bookkeeping so
+    # pt_update() never replays /arm-io over the C hooks.
+    def _production_ans_broker():
+        contract = platform_profile.load_ans_contract(
+            os.environ.get("WOM1_ANS_CONTRACT") or
+            pathlib.Path(__file__).resolve().parent / "config/j313-ans.json")
+        platform_profile.apply(p, platform_profile.STEP_ANS_DIRECT)
+        print("HV: ANS native broker and direct mode armed by the platform profile")
+        ans_node = u.adt["/arm-io/ans"]
+        for base, size, name in platform_profile.ans_reserved_ranges(
+                contract, ans_node.get_reg(0), ans_node.get_reg(3)):
+            hv.add_tracer(irange(base, size), name, TraceMode.RESERVED)
+    hv.map_ans_native_broker = _production_ans_broker
+
 hv.init()
 capture_contract(1, 2)
 # hv_init() installs the in-hypervisor xHCI MMIO diagnostic hook.  Keep the final
@@ -586,7 +625,10 @@ def configure_display_consumers():
     capture_contract(3, 4)
     # EXP2248: ACPI CPPC register page (m1n1 hv_cppc.c, P_HV_MAP_CPPC 0xc30) that the
     # Mu DSDT _CPC points to; Windows FxPPM then requests cluster P-states.
-    if os.environ.get("WOM1_CPPC") == "1":
+    if platform_production:
+        platform_profile.apply(p, platform_profile.STEP_CPPC)
+        print("CPPC: _CPC register page mapped by the platform profile")
+    elif os.environ.get("WOM1_CPPC") == "1":
         if p.request(0xc30) != 1:
             raise RuntimeError("m1n1 rejected the CPPC register page (P_HV_MAP_CPPC)")
         print("CPPC: _CPC register page mapped (m1n1 hv_cppc.h HV_CPPC_BASE)")
