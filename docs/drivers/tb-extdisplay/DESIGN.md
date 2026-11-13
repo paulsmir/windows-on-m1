@@ -535,8 +535,9 @@ driver. Options for the USB session and the architect:
 |---|---|---|---|
 | U1 | ~~HPM bit map~~ **resolved from source** (tipd, section 2.2; `config/j313-hpm-cd3217-candidates.json` v2, `AxdHpmDecodeStatus`). Remaining: hardware confirmation, and whether DATA_STATUS bit 14 HPD IRQ is latched or must be taken from the DP Status VDO in DP_SID_STATUS | TBX-S0 | - |
 | U1c | ~~"!CMD" byte order~~ **resolved from source**: little-endian 0x444d4321; m1n1 is wrong | - | m1n1 fix |
-| U2 | ~~ATC PHY DP sequence~~ **available in source** (`atc.c`); a port into m1n1 is still to be written and run | TBX-S1 | S1 |
+| U2 | ~~ATC PHY DP sequence~~ **ported** to m1n1 (`tbx/atcphy-import` 1a501976, host-tested); hardware run pending | TBX-S1 | S1 |
 | U3 | Max DP link rate: `atc.c` has an HBR3 configuration and accepts 8100; not yet observed on J313 | TBX-S1 | max link rate reply |
+| U13 | Order of the ATC common tunables and eFuse trims: Linux 77cb8f2 expects `common-a` (before axi2af) and `common-b` (after); this m1n1's `kboot_atc.c` produces one `common` group plus `fuses`. `atcphy_adt.c` applies common tunables, then trims, before axi2af, and leaves common-b empty | trace macOS with m1n1 `proxyclient/hv/trace_atc.py`, or upstream m1n1 kboot_atc | USB3/DP lane quality |
 | U4 | Meaning of drive-settings fields 5/7; Linux does not program them into the ATC PHY at all | TBX-S1 AP-call trace | none for ATC |
 | U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (Asahi/m1n1 C vs proxyclient experiment) | TBX-S1 VALIDATE_CONNECTION echo | S1 |
 | U6 | Does the HPM enter DP alt mode on its own, or does it need host commands (m1n1's `i2c.py` used `SWDF`/`SWSr`)? | TBX-S0 with monitor attached | port driver |
@@ -606,6 +607,15 @@ Made by the architect session ("Архитектор"), not by the user, except 
   LICENCE_NOTE_atcphy.md proposes; GPL-only files (`tipd`, `dwc3-apple`)
   stay facts-only. The same approval covers the USB session's use of that
   PHY code.
+  **Done 2026-11-13:** m1n1 branch `tbx/atcphy-import` (base
+  `usb/typec-dma-policy` 6fe5340e, commit 1a501976): `src/atcphy.c`
+  (BSD-2-Clause, original copyright and header kept, provenance with
+  atc.c sha256), `src/atcphy_compat.h`, `src/atcphy_api.inc`,
+  `src/atcphy.h` (m1n1 API), `src/atcphy_adt.c` (ADT regions per ATC
+  compatible, tunables, eFuse trims), tables moved from `kboot_atc.c` to
+  `src/atc_tunables.c`, `3rdparty_licenses/LICENSE.BSD-2.atcphy`, host test
+  `tests/atcphy_test.c`. Compiles and links in the m1n1 build; not called by
+  any runtime path yet; not run on hardware. Nothing GPL-only was imported.
 * **D7 - not the architect's:** importing `atc.c` code under its
   BSD-2-Clause option is a licence decision for the user; see
   [LICENCE_NOTE_atcphy.md](LICENCE_NOTE_atcphy.md). Until answered: facts

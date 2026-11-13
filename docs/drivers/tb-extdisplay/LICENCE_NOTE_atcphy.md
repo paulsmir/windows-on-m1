@@ -1,7 +1,9 @@
 # Licence note: importing the Asahi ATC PHY sequence into m1n1 (decision D7)
 
-Decision owner: the user (Pavel). Until he answers, only facts are taken from
-these files; no code is copied.
+Decision owner: the user (Pavel). **Decided 2026-11-13: "Да, бери"** (asked
+by the architect: "Можно ли взять код порта Type-C из Asahi с указанием
+авторства?"). Imported in m1n1 branch `tbx/atcphy-import` commit 1a501976
+exactly as proposed below; GPL-only files remain facts-only.
 
 ## The file
 
