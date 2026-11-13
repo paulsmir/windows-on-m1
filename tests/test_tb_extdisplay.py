@@ -239,6 +239,41 @@ class Stage0ReadoutTests(unittest.TestCase):
         self.assertIn("error", entry)
 
 
+class Stage1aProbeTests(unittest.TestCase):
+    def test_probe_targets_match_the_j313_contract(self):
+        from tb_extdisplay import stage1a_dcpext_probe as probe
+        contract = json.loads(CONTRACT.read_text())
+        self.assertEqual(probe.DCP_PATH, "/arm-io/dcpext")
+        self.assertEqual(contract["dcpext"]["iommu_parent"], "/arm-io/dart-dcpext/mapper-dcpext")
+        self.assertIn(probe.DISP_DART + "/mapper-dispext0", contract["dispext0"]["iommu_parents"])
+        self.assertEqual(probe.ENDPOINTS, (0x20, 0x23, 0x24, 0x27, 0x28, 0x29, 0x2a))
+
+    def test_collect_is_bounded_and_lists_services(self):
+        from tb_extdisplay import stage1a_dcpext_probe as probe
+
+        class Asc:
+            def __init__(self):
+                self.calls = 0
+
+            def work(self):
+                self.calls += 1
+
+        class Ep:
+            def __init__(self, names):
+                self.serv_map = {n: object() for n in names}
+
+        class Dcp:
+            def __init__(self):
+                self.asc = Asc()
+                self.epmap = {0x2a: Ep(["dcpdptx-port-epic0", "dcpdptx-port-epic1"]), 0x20: Ep(["system"])}
+
+        dcp = Dcp()
+        out = probe.collect(dcp, 0.01)
+        self.assertGreater(dcp.asc.calls, 0)
+        self.assertEqual(list(out), ["0x20", "0x2a"])
+        self.assertEqual(out["0x2a"]["services"], ["dcpdptx-port-epic0", "dcpdptx-port-epic1"])
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()
@@ -249,7 +284,7 @@ class DocumentTests(unittest.TestCase):
 
     def test_hardware_plan_has_gate_fields(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/HARDWARE_PLAN.md").read_text()
-        for exp in ("TBX-S0", "TBX-S1", "TBX-S2"):
+        for exp in ("TBX-S0", "TBX-S1a", "TBX-S1", "TBX-S2"):
             self.assertIn(exp, text)
         self.assertGreaterEqual(text.count("WHY THIS HYPOTHESIS:"), 3)
         self.assertGreaterEqual(text.count("Recovery:"), 3)

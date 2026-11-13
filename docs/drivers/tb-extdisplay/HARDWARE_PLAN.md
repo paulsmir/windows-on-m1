@@ -94,6 +94,37 @@ WHY THIS HYPOTHESIS:
 
 ---
 
+## TBX-S1a - dcpext coprocessor services at the proxy (no monitor, no PHY)
+
+* Hypothesis: on J313 the `dcpext` coprocessor boots from the proxy with the
+  firmware iBoot loaded, and announces the iBoot, DPTX, DPTX-port and AV
+  services on endpoints 0x20-0x2a, as m1n1's M2 `dcpext_iboot.py` expects.
+
+WHY THIS HYPOTHESIS:
+1. The J313 ADT has `/arm-io/dcpext` with an `iop-dcpext-nub` RTKit child,
+   role DCPEXT and clock gates 0x191-0x193.
+2. m1n1 proxyclient already drives the same coprocessor type through
+   `DCPIBootClient` with endpoints 0x20/0x23/0x24/0x27/0x28/0x29/0x2a.
+
+* Single variable: booting `dcpext` at the proxy (script
+  `tools/tb_extdisplay/stage1a_dcpext_probe.py`, sha256 `<...>`). Nothing is
+  plugged into the USB-C ports except the proxy cable.
+* Launch: `PYTHONPATH=m1n1_windows/proxyclient python3 tools/tb_extdisplay/stage1a_dcpext_probe.py -o .local/tbx/TBX-S1a/services.json`
+* Expected checkpoint: `booted: true`; endpoint 0x2a lists two
+  `dcpdptx-port` services (port0/port1), 0x24 lists `dcpav`/`dcpdp`
+  services, 0x23 lists the iBoot `disp0` service; `reset: DISPEXT_CPU0`.
+  Resolves U7 (firmware present and running) and the service names U5 needs.
+* Failure criterion: ASC boot timeout, exception, or no service on 0x2a; a
+  `reset_error` means the PMGR device name differs (read it from the ADT and
+  correct the script before any rerun).
+* Evidence: `.local/tbx/TBX-S1a/services.json`, proxy console log.
+* Recovery: the script stops the ASC and resets `DISPEXT_CPU0` in a
+  `finally` block; if the proxy is wedged, power-cycle to `Running proxy`.
+  The internal panel's `dcp` is not touched; no guest image or package is
+  involved.
+
+---
+
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)
 
 Prerequisites: TBX-S0 done; the `atc.c` DP sequence ported into m1n1 after
