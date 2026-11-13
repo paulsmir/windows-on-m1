@@ -27,6 +27,8 @@ ARTIFACT_ROLES = {
     "m1n1-stage1.bin": "autonomous-stage1",
     "m1n1.macho": "assisted-chainload",
     "J313_EFI.fd": "guest-firmware",
+    "boot-safe.bin": "standalone-bootstrap-agx-off",
+    "m1n1-build-info.json": "m1n1-build-identity",
 }
 
 
@@ -129,7 +131,11 @@ def create_manifest(
     allow_dirty: bool = False,
     artifact_roles: dict[str, str] | None = None,
     capabilities: tuple[str, ...] = (),
+    m1n1_source: tuple[str, str] | None = None,
 ) -> Path:
+    """m1n1_source=(commit, build tag): the m1n1 binaries were built from an
+    exported source commit (build-standalone.sh --m1n1-source) instead of the
+    m1n1_windows submodule; the Mach-O identity is checked against that tag."""
     root = root.resolve()
     artifact_dir = artifact_dir.resolve()
     if profile not in {"release", "debug"}:
@@ -157,7 +163,13 @@ def create_manifest(
     }
     if root_revision["dirty"]:
         revisions["root_diff_sha256"] = root_revision["diff_sha256"]
+    if m1n1_source is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", m1n1_source[0]) or not m1n1_source[1]:
+            raise ManifestError("m1n1 source needs a 40-hex commit and a build tag")
+        revisions["m1n1_source_commit"] = m1n1_source[0]
     for name in ("m1n1_windows", "mu"):
+        if name == "m1n1_windows" and m1n1_source is not None:
+            continue
         path = root / name
         if (path / ".git").exists() or (path / ".git").is_file():
             revision = _source_revision(path, allow_dirty=allow_dirty)
@@ -166,7 +178,10 @@ def create_manifest(
             if revision["dirty"]:
                 revisions[f"{name}_diff_sha256"] = revision["diff_sha256"]
     m1n1_build_tag = None
-    if "m1n1.macho" in artifact_names and "m1n1_windows_commit" in revisions:
+    if "m1n1.macho" in artifact_names and m1n1_source is not None:
+        m1n1_build_tag = _validate_m1n1_build_identity(
+            artifact_dir / "m1n1.macho", m1n1_source[0], expected_tag=m1n1_source[1])
+    elif "m1n1.macho" in artifact_names and "m1n1_windows_commit" in revisions:
         expected_tag = _git(root / "m1n1_windows", "describe", "--tags", "--always")
         m1n1_build_tag = _validate_m1n1_build_identity(
             artifact_dir / "m1n1.macho",
@@ -252,10 +267,11 @@ def verify_manifest(
             raise ManifestError(f"artifact is missing: {artifact}")
         if artifact.stat().st_size != record.get("size") or _sha256(artifact) != record.get("sha256"):
             raise ManifestError(f"artifact hash mismatch: {artifact}")
-        if name == "m1n1.macho" and data.get("m1n1_windows_commit"):
+        m1n1_commit = data.get("m1n1_source_commit") or data.get("m1n1_windows_commit")
+        if name == "m1n1.macho" and m1n1_commit:
             _validate_m1n1_build_identity(
                 artifact,
-                data["m1n1_windows_commit"],
+                m1n1_commit,
                 expected_tag=record.get("build_tag"),
             )
     for name, role in (expected_roles or {}).items():
@@ -278,6 +294,8 @@ def main() -> int:
     create.add_argument("--compiler", required=True)
     create.add_argument("--allow-dirty", action="store_true")
     create.add_argument("--capability", action="append", default=[])
+    create.add_argument("--m1n1-source-commit")
+    create.add_argument("--m1n1-build-tag")
     create.add_argument("artifacts", nargs="+")
     verify = subparsers.add_parser("verify")
     verify.add_argument("manifest", type=Path)
@@ -300,6 +318,8 @@ def main() -> int:
                     compiler=args.compiler,
                     allow_dirty=args.allow_dirty,
                     capabilities=tuple(args.capability),
+                    m1n1_source=((args.m1n1_source_commit, args.m1n1_build_tag)
+                                 if args.m1n1_source_commit else None),
                 )
             )
         else:

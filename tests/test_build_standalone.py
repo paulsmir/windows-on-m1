@@ -392,5 +392,93 @@ class BuildStandaloneTests(unittest.TestCase):
         self.assertLess(plain, copied)
 
 
+class BuildStandaloneM1n1SourceTests(unittest.TestCase):
+    """F1 step 1: boot.bin from a given m1n1 commit with the bench flags."""
+
+    def run_script(self, *arguments):
+        environment = dict(os.environ, BUILD_STANDALONE_DRY_RUN="1",
+                           STANDALONE_BUILD_CONTAINER="never")
+        return subprocess.run([str(SCRIPT), *arguments], cwd="/tmp", env=environment,
+                              text=True, capture_output=True, check=False)
+
+    def test_bench_line_production_plan(self):
+        result = self.run_script("--m1n1-source", "/src/m1n1", "--m1n1-commit", "63c13618",
+                                 "--bench-m1n1-flags", "--mu-profile", "gpu-direct",
+                                 "--platform", "production")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        flags = ("AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1 "
+                 "AGX_SCANOUT_TWO_LAYERS=1")
+        # Every m1n1 build (stage 0, stage 1, plain Mach-O) carries the four flags.
+        self.assertEqual(out.count(flags), 3)
+        for define in ("BLD_*_J313_AGX_ABI_ADMISSION_PROFILE=TRUE",
+                       "BLD_*_J313_AGX_RESERVE_V2_PROFILE=TRUE",
+                       "BLD_*_J313_ANS_NATIVE_PROFILE=TRUE",
+                       "BLD_*_J313_ANS_INSTALLED_BOOT=TRUE", "BLD_*_J313_ANS_DIRECT=TRUE",
+                       "BLD_*_J313_AGX_G2_PROFILE=FALSE"):
+            self.assertIn(define, out)
+        self.assertIn("dist/j313/release-gpu-direct-production/boot.bin", out)
+        self.assertIn("--platform production", out)
+        self.assertIn("boot-safe.bin", out)
+        self.assertIn("m1n1-build-info.json", out)
+        self.assertNotIn("git submodule update --init --recursive\n", out)
+
+    def test_prebuilt_firmware_skips_mu(self):
+        result = self.run_script("--debug-build", "--m1n1-source", "/src/m1n1", "--m1n1-commit",
+                                 "abc", "--firmware", "/fw.fd", "--firmware-sha256", "0" * 64,
+                                 "--m1n1-version-tag", "unknown", "--bench-m1n1-flags")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("use prebuilt Mu firmware", result.stdout)
+        self.assertNotIn("stuart_build", result.stdout)
+        self.assertIn("dist/j313/debug-off-prebuilt-fd/boot.bin", result.stdout)
+
+    def test_default_plan_is_unchanged_without_source(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("AGX_LOCAL_RESERVE_V2", result.stdout)
+        self.assertNotIn("--platform", result.stdout)
+        self.assertIn("make -C m1n1_windows", result.stdout)
+
+    def test_refusals(self):
+        cases = (
+            (("--m1n1-source", "/src"), "required together"),
+            (("--bench-m1n1-flags",), "require --m1n1-source"),
+            (("--platform", "production"), "--platform production needs"),
+            (("--m1n1-source", "/s", "--m1n1-commit", "a", "--platform", "production"),
+             "--platform production needs"),
+            (("--m1n1-source", "/s", "--m1n1-commit", "a", "--firmware", "/f"),
+             "required together"),
+            (("--firmware", "/f", "--firmware-sha256", "0"), "requires --m1n1-source"),
+            (("--m1n1-source", "/s", "--m1n1-commit", "a", "--m1n1-version-tag", "unknown"),
+             "requires --debug-build"),
+            (("--mu-profile", "gpu-direct", "--agx-g2-profile"), "excludes --agx-g2-profile"),
+            (("--mu-profile", "other"), "usage"),
+        )
+        for arguments, message in cases:
+            with self.subTest(arguments=arguments):
+                result = self.run_script(*arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
+
+class StandaloneBuildInfoTests(unittest.TestCase):
+    def test_compare_against_a_bench_record(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from tools.standalone_build_info import BENCH_MAKE_FLAGS, compare_records
+        bench = {"m1n1_commit": "63c1361893789a7a2c57018e2ae1a439866ba538",
+                 "make_flags": {name: 1 for name in BENCH_MAKE_FLAGS},
+                 "compiler": "/opt/homebrew/Cellar/llvm/22.1.8/bin/ (Homebrew clang version 22.1.8)",
+                 "macho_sha256": "b" * 64}
+        produced = dict(bench, compiler="Homebrew clang version 22.1.8")
+        self.assertEqual(compare_records(produced, bench, True), [])
+        self.assertEqual(len(compare_records(dict(produced, macho_sha256="c" * 64), bench, False)), 1)
+        flags = dict(produced, make_flags={"AGX_LOCAL_RESERVE_V2": 1})
+        self.assertEqual(len(compare_records(flags, bench, False)), 1)
+        self.assertEqual(len(compare_records(dict(produced, m1n1_commit="0" * 40), bench, False)), 1)
+        self.assertEqual(len(compare_records(dict(produced, compiler="Homebrew clang version 23.1.0"),
+                                             bench, False)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
