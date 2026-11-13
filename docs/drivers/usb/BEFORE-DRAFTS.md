@@ -20,38 +20,39 @@ Common fields
 
 ---
 
-## USB-U1 — CD3217 observe-only
+## USB-U1 — CD3217 observation, read-only (polling, first stage)
 
 WHY THIS HYPOTHESIS:
-1. Asahi `dwc3-apple.c` documents that after the first connect only a full PHY +
-   DWC3 reset makes a new Type-C partner visible; our stack never resets (m1n1
-   `usb.c` masks all CD3217 interrupts, Mu initialises DWC3 once at EndOfDxe).
-2. The user reports that a device plugged into the running machine is not
-   recognised, while devices behind the boot-time hub work.
-3. No log today shows CD3217 state after boot, so the claim "the CD3217 sees the
-   replug but nobody acts" is unproven; this run makes it falsifiable.
+1. Asahi `dwc3-apple.c` documents that only a full PHY + DWC3 reset makes a new Type-C
+   partner visible; our stack never resets, and nobody reads the CD3217 after boot.
+2. `hv_init()` restores the guest port's CD3217 interrupt masks (m1n1 `src/hv.c:190`)
+   but nothing services them, so the CD3217 state and latched events after boot have
+   never been observed; both the USB policy and the TBX alt-mode decoder depend on them.
 
-- Hypothesis: an EL2 read-only poll of the CD3217s is side-effect free and reports
-  the boot-time partner on port 2 as `STATUS.PLUG_PRESENT=1`, `DATA_STATUS.USB2=1`,
-  data role DFP; a downstream replug behind the hub does not change it.  (The
-  Type-C replug that reproduces the user's failure is part of U5.)
-- Single variable: m1n1 image with a 1 Hz read-only poll of both CD3217s
-  (`INT_EVENT1`, `STATUS`, `DATA_STATUS`, `POWER_STATUS`; `INT_EVENT1` cleared after
-  read) and of `dart-usb1` `ERROR`/`ERROR_ADDR`; interrupt mask restored to bits 1, 9,
-  10 on port 2 only.  No PHY, DWC3, DART or stage-2 change.
-- Build: m1n1 cross build on the branch (command and log hash recorded at build
-  time); artefact `.local/experiments/<ID>/m1n1.macho` SHA-256 `<fill>`; manifest
-  profile = current bench profile with only the m1n1 hash changed.
-- Launch: the bench launcher with `--m1n1 <artefact>` and the unchanged FD.
-- Expected checkpoint: desktop + SSH + hub input as before; one log line per second
-  `typec: port2 status=… data=…` with plug present + USB2, constant across the
-  downstream replug; the stick behind the hub enumerates in Windows as today.
-- Failure criteria: any change in boot, input or SSH versus the previous bench run;
-  I2C errors or NAKs; port-2 status not reporting the hub (contract wrong).
-- Operator action: replug a USB stick into a downstream port of the boot-time hub
-  (works today) as a control; the CD3217 must **not** change for it.  The hub stays
-  attached (it carries input and network); the Type-C replug itself is stage U5.
-  U1 proves that the poll is correct and has no side effects.
+- Hypothesis: an EL2 read-only 1 Hz poll of both CD3217s over i2c0 is side-effect free
+  and reports for hpm1 (port "left-front") `STATUS.PLUG_PRESENT=1`, `DATA_STATUS.USB2=1`,
+  data role DFP, with the shadow policy reaching `host-up`; hpm0 (proxy) reports the
+  host Mac connection.
+- Single variable: m1n1 = bench m1n1 + m1n1 branch `usb/typec-dma-policy` commits up to
+  `8b79a40e`, built with `USB_TYPEC_OBSERVE=1`.  No other flag, FD, package or
+  guest change.  The default build (flag off) of the same tree must be byte-identical in
+  behaviour to the bench m1n1 except for the added helper functions.
+- Artefact: `.local/experiments/<ID>/m1n1.macho` SHA-256 `<fill>`; manifest = bench
+  manifest with only the m1n1 hash changed.  Recovery: the bench's known-good m1n1 +
+  FD from the latest accepted manifest.
+- Operator action: none for run A (bench hub as today).  Run B (separate ID, same image,
+  only if the architect schedules it): replace the hub on "left-front" with the USB-C
+  dock carrying the same keyboard/mouse and Ethernet; DP monitor attached to the dock.
+- Expected checkpoint: boot, desktop, hub input and SSH identical to the previous bench
+  run; log lines `usb-observe: hpm1 status=… data=… power=… int=… shadow=…` at start,
+  `would: phy-on,…` once, then only on change; heartbeat every 60 s with
+  `poll_us max` (expected well below 5 ms; recorded, not assumed); zero read errors.
+  Run B additionally: DATA_STATUS DP bit 8, pin-assignment bits 11:10 and HPD bits
+  14/15 as decoded by TBX `AxdHpmDecodeStatus`.
+- Failure criteria: any change in boot, input or SSH; I2C errors or timeouts;
+  `poll_us max` above 10 ms (would steal the interruptible CPU); hpm1 not reporting
+  the hub (contract wrong).
+- Evidence: `full.log` lines `usb-observe:`, guest `Get-PnpDevice -Class USB`.
 
 ## USB-U2 — strict DART window, pointer validation in log mode
 

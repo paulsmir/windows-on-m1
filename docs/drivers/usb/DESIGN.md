@@ -486,6 +486,52 @@ architect's go (GPU within 5 % of macOS) and a preregistered BEFORE entry.
 | U5b | `DRIVER_PRESENT = 1`: the port driver takes policy (no new hardware path; same steps requested by the guest) | U5 repeated with identical results; EL2 log shows guest requests and zero refusals | write 0 from KD / driver unload returns policy to EL2 |
 | U6 | USB3 mode (ATC tunables) **[shared with TB/DP]** | `DATA_STATUS.USB3` partner enumerates at SuperSpeed | U5 artefacts |
 
+## 7a. Correction 2026-11-13 to the audit (USB-D2 evidence)
+
+The audit (section 1.1 item 1, USB-D2) says m1n1 masks all CD3217 interrupts.  That
+holds only for the proxy port: `hv_init()` calls `usb_hpm_restore_irqs(0)`
+(m1n1 `src/hv.c:190`), which restores the iBoot interrupt masks of every hpm whose
+iodev is not in use — i.e. of the guest port's CD3217 (hpm1).  The conclusion of
+USB-D2 is unchanged (nobody services those events: no driver reads or clears
+`INT_EVENT1`, AP GPIO parents AIC 190–196 are not routed), but the shared level-low
+line on AP GPIO 106 is therefore probably held asserted after the first port-2 event
+(hypothesis; U1 shows it as latched `INT_EVENT1` bits on hpm1 and none on hpm0).
+
+## 9. Active development (operator go-ahead 2026-11-13, via the architect)
+
+The Type-C port work that the external-display path depends on is now active
+development; the bench is still operated only by the implementer session, which
+receives staged packages.
+
+State of the branches (2026-11-13):
+
+| Branch | Base | State |
+|---|---|---|
+| `claude/driver-usb-0460ed` (this repo) | `6c6567321` | design, ADT contract checker + tests, ledger rows; no Windows driver source yet (KMDF headers only on the builder) |
+| m1n1 `usb/typec-dma-policy` | `882985fb47bc` | `0f5961c7` Type-C state machine + strict DART policy, `3b446d56` tps6598x fix, `aba29628` guest-managed policy, `8fb7f46a` AP GPIO filter, `8b79a40e` U1 observation (`USB_TYPEC_OBSERVE=1`, default off); host tests green; all USB objects compile in the m1n1 Makefile without warnings; full link needs `cargo` (not on this Mac) |
+| Mu `usb/xhci-bringup-fix` | `4ffc47444fce` | `640f981e70` D6 fix, not compiled |
+
+The bench m1n1 is not the gitlink: the implementer rebases these commits onto the m1n1
+recorded in the bench manifest (they touch only new files, one line in `hv_tick`, one
+helper in `tps6598x.c` and one Makefile flag).
+
+Ordered steps to a working port for the external-display session (each one variable):
+
+| Step | Change | Needs from m1n1 (this session) | Needs from TBX | Checkpoint |
+|---|---|---|---|---|
+| P1 = U1 | observation build `USB_TYPEC_OBSERVE=1` | done (`8b79a40e`) | its list of expected DATA_STATUS DP/HPD/pin bits to compare (TBX-S0) | live STATUS/DATA_STATUS/POWER_STATUS of both CD3217s, shadow plan, poll cost; second run with the dock attached gives DP/HPD bits |
+| P2 = U1b | pin 106 as EL2 interrupt (AIC 190+group), observation only | `hv_apgpio_hpm_pin_config` + AIC handler + deferred I2C | — | one EL2 IRQ per CD3217 event, none at idle, keyboard unaffected |
+| P3 | EL2 executor brings the port up at boot (USB2) instead of the one-shot `usb_phy_bringup`; static `XHC1` kept | executor over `hv_usb_typec` steps, mailbox page (version, caps, refusal codes) | — | boot identical to today (hub input + SSH) |
+| P4 = U4 | Mu FD with `URS1` (`APPL0007`) instead of `XHC1` + `AppleTypeCPort.sys` (UrsCx, EL2-managed mode) — inseparable pair | mailbox `EVENT_SEQ`/`PORT_STATE` + vSPI | — | USBXHCI on `URS\APPL0007&HOST`, input + SSH as today |
+| P5 = U5 | hot-plug: detach/attach cycles with guest release | release timeout, forced teardown | — | stick + hub replug without reboot, 20 cycles |
+| P6 | DP alt mode: TBX policy (`axd_altmode`, `axd_hpm`) inside `hv_usb_typec`, `PHY_PLAN` posted, port driver answers; ATC PHY DP / USB3+DP lane + orientation programming | PHY executor for DP modes (ATC core/lpdptx tunables from ADT, lane/orientation), plan/mismatch check, `AxdEvPhyResult` hook | `axd_*` merged on `usb/typec-dma-policy`, crossbar + DPTX in the broker, KMD child status (GPU plan C6) | monitor via dock lights up; dock USB (hub, input, Ethernet) stays alive at USB2 |
+
+Operator hardware for P6 (and the dock run of P1): a USB-C dock with DP or HDMI
+output **and** a USB hub with the bench keyboard/mouse and USB Ethernet behind it, on
+port "left-front".  In every DP mode (pin C, D or E) the USB2 lines stay, so the dock's
+hub keeps input and network at 480 Mb/s.  A plain USB-C-to-DP cable on that port would
+cost the bench its input and network and is not used.
+
 ## 8. WHAT IS STILL UNKNOWN
 
 1. Whether UrsCx and the URS host child are supported on Windows 11 ARM64 desktop
