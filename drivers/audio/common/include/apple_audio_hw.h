@@ -1,5 +1,7 @@
 /*
- * J313 audio: portable, deterministic hardware planning helpers.
+ * Apple-silicon audio: portable, deterministic hardware planning helpers.
+ * Part/block logic only; every machine or SoC number comes from the
+ * generated machine table (apple_audio_machine.h).
  *
  * Everything in this header is pure computation (no MMIO, no I2C, no OS):
  * the Windows driver executes the returned plans, and host tests compare the
@@ -69,6 +71,8 @@ enum aa_op_kind {
     AA_OP_POLL_SET = 5      /* poll until (*reg & mask) == mask, timeout value us, else fail closed */
 };
 
+#define AA_OP_POLL_INTERVAL_US 250u
+
 enum aa_block {
     AA_BLOCK_MCA_CLUSTER = 1, /* offset relative to MCA cluster base (stride 0x4000) */
     AA_BLOCK_MCA_SWITCH = 2,  /* offset relative to the MCA switch base (reg[1]) */
@@ -102,7 +106,6 @@ struct aa_plan {
  * ------------------------------------------------------------------------ */
 #define AA_MCA_CLUSTER_STRIDE 0x4000u
 #define AA_MCA_SWITCH_STRIDE 0x8000u
-#define AA_MCA_NCLUSTERS 6u
 
 #define AA_MCA_REG_STATUS 0x000u
 #define AA_MCA_STATUS_MCLK_EN 0x1u
@@ -161,10 +164,10 @@ struct aa_plan {
 
 /*
  * One I2S/TDM link: a frontend cluster (its SERDES, SYNCGEN and NCO clock)
- * routed to a backend port (the pins).  The headphone link on J313 is
- * frontend cluster 0 -> port 2 (Asahi t8103-j313.dts dai-link@1 + macaudio
- * Primary FE), I2S, MCA is clock provider, inverted bit clock and frame
- * (SND_SOC_DAIFMT_I2S | CBC_CFC | IB_IF), 64 BCLK per frame.
+ * routed to a backend port (the pins).  Format is the Apple codec link
+ * (Asahi macaudio): I2S, MCA is clock provider, inverted bit clock and frame
+ * (SND_SOC_DAIFMT_I2S | CBC_CFC | IB_IF).  Built from the machine table by
+ * AaMachineHeadphoneLink(); callers never fill cluster/port numbers.
  */
 struct aa_link_config {
     uint8_t fe_cluster;     /* 0..5 */
@@ -177,21 +180,12 @@ struct aa_link_config {
     uint32_t sample_rate;
     uint32_t slot_mask;     /* active slots */
     uint64_t nco_fin_hz;    /* NCO reference (ADT /arm-io clock-frequencies) */
+    uint8_t nco_channel;    /* NCO feeding fe_cluster (SoC table) */
+    uint8_t nclusters;      /* MCA clusters on this SoC */
+    uint8_t forbidden_port_mask; /* speaker ports of the machine: TX plans refuse them */
+    uint8_t reserved;
+    uint32_t max_bclk_hz;   /* codec/amp bit-clock ceiling */
 };
-
-/*
- * Stage-1 speaker interlock by construction: the J313 speaker amplifiers sit
- * on MCA ports 0 and 1 (t8103-j313.dts dai-link@0).  Every TX plan refuses a
- * backend port in this mask; only the separately reviewed speaker module may
- * build speaker plans (it does not exist in stage 1).
- */
-#define AA_J313_SPEAKER_PORT_MASK 0x3u
-#define AA_J313_HEADPHONE_FE_CLUSTER 0u
-#define AA_J313_HEADPHONE_BE_PORT 2u
-
-/* NCO channel feeding a cluster: clusters 0..4 -> NCO 0..4, cluster 5 -> NCO 4
- * (t8103.dtsi mca clocks = <&nco 0> .. <&nco 4>, <&nco 4>). */
-uint32_t AaMcaNcoChannel(uint32_t cluster);
 
 int AaMcaLinkValid(const struct aa_link_config *link);
 uint32_t AaMcaNcoRate(const struct aa_link_config *link);
@@ -208,13 +202,6 @@ int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan);
 
 /* ------------------------------------------------------------------------
- * ADMAC channel numbering: dma-names in t8103.dtsi are tx0a, rx0a, tx0b,
- * rx0b, tx1a, ... -> channel = 4*cluster + {0 txa, 1 rxa, 2 txb, 3 rxb}.
- * ------------------------------------------------------------------------ */
-uint32_t AaAdmacTxChannel(uint32_t cluster);
-uint32_t AaAdmacRxChannel(uint32_t cluster); /* RXB, matching AA_MCA_RX_OFF */
-
-/* ------------------------------------------------------------------------
  * Apple GPIO pin registers (one 32-bit word per pin at base + 4*pin).
  * Bit 0 output data; mode [3:1] (1 = output).  Same encoding as
  * drivers/apple-input/windows/include/apple_input_hw.h.
@@ -224,7 +211,8 @@ uint32_t AaGpioOutputValue(uint32_t current, int high);
 
 
 /* ------------------------------------------------------------------------
- * ADMAC (audio DMA controller, SIO DART stream 2).  Facts: Asahi
+ * ADMAC (audio DMA controller behind a DART; stream from the machine table).
+ * Facts: Asahi
  * drivers/dma/apple-admac.c register map and m1n1 proxyclient hw/admac.py.
  * Per-channel block at 0x8000 + 0x200*ch; descriptor/report FIFOs at 0x10000
  * (+0x4000 for odd channels); TX/RX start/stop bit = ch/2.
@@ -256,7 +244,6 @@ uint32_t AaGpioOutputValue(uint32_t current, int high);
 #define AA_ADMAC_STATUS_ERR 0x40u
 #define AA_ADMAC_DESC_NOTIFY 0x10000u
 #define AA_ADMAC_SRAM_BLOCK 2048u
-#define AA_ADMAC_NCHANNELS 24u
 
 /* Channel setup for a cyclic stream: rings reset, SRAM carveout block,
  * bus width (word bytes 1/2/4, frame words 1/2/4), FIFO limit/threshold. */
@@ -269,8 +256,8 @@ int AaAdmacPlanStop(uint32_t ch, struct aa_plan *plan);
 int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 
 /* ------------------------------------------------------------------------
- * Apple (PA Semi derived) I2C controller, i2c1 @0x235014000 and
- * i2c3 @0x23501c000 on J313.  Facts: m1n1 src/i2c.c (MIT) and the Asahi
+ * Apple (PA Semi derived) I2C controller (instances and bases come from the
+ * machine table).  Facts: m1n1 src/i2c.c (MIT) and the Asahi
  * i2c-pasemi driver: MTXFIFO(+0) words {bit10 READ, bit9 STOP, bit8 START,
  * [7:0] data/len}, MRXFIFO(+4) bit8 EMPTY, SMSTA(+0x14) bit28 XIP, bit27 XEN,
  * bit25 JMD, bit24 JAM, bit23 MTO, bit22 MTA, bit21 MTN, CTL(+0x1c) bit10 MRR,
@@ -291,7 +278,6 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 #define AA_I2C_CTL_MRR 0x400u
 #define AA_I2C_CTL_MTR 0x200u
 #define AA_I2C_CTL_UJM 0x100u
-#define AA_I2C_REF_HZ 24000000u /* clkref, t8103.dtsi */
 #define AA_I2C_MAX_WRITE 16u
 
 /* Controller reset/configure value, 0 if bus_hz is out of range. */

@@ -1,5 +1,6 @@
 /*
- * AppleAudio: polled master for the Apple I2C controller (I2C3).
+ * AppleAudio: polled master for the Apple I2C controller carrying the
+ * headphone codec (instance chosen by the machine table).
  * Polling, not interrupts: codec traffic is a few hundred bytes per stream
  * start/stop and jack poll, at PASSIVE_LEVEL; the I2C3 interrupt resource is
  * reserved for a later interrupt-driven variant.
@@ -11,14 +12,17 @@
 
 static volatile ULONG *I2cReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
-    return (volatile ULONG *)(Ctx->Mem[AA_MEM_I2C3].Virtual + Offset);
+    return (volatile ULONG *)(Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual + Offset);
 }
 
 NTSTATUS AaI2cInit(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    ULONG ctl = AaI2cCtlValue((ULONG)J313_AUDIO_I2C_REF_HZ, (ULONG)J313_AUDIO_I2C_BUS_HZ);
+    ULONG ctl;
 
-    if (!ctl || !Ctx->Mem[AA_MEM_I2C3].Virtual)
+    if (!Ctx->Machine)
+        return STATUS_DEVICE_NOT_READY;
+    ctl = AaI2cCtlValue(Ctx->Machine->soc->i2c_ref_hz, Ctx->Machine->hp_codec.i2c_bus_hz);
+    if (!ctl || !Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     WRITE_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_IMASK), 0);
     WRITE_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_CTL), ctl);

@@ -29,10 +29,12 @@
     <ClCompile Include="src\circuit.c" />
     <ClCompile Include="..\common\src\apple_audio_hw.c" />
     <ClCompile Include="..\common\src\apple_audio_codecs.c" />
+    <ClCompile Include="..\common\src\apple_audio_machine.c" />
+    <ClCompile Include="..\common\src\apple_audio_machines.generated.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\apple_audio_device.h" />
-    <ClInclude Include="include\j313_audio.generated.h" />
+    <ClInclude Include="..\common\include\apple_audio_machine.h" />
     <ClInclude Include="..\common\include\apple_audio_hw.h" />
     <ClInclude Include="..\common\include\apple_audio_codecs.h" />
   </ItemGroup>

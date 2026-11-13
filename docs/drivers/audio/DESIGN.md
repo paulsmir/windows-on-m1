@@ -15,6 +15,7 @@ Contents
 6. Staged plan, falsifiable checkpoints and recovery
 7. Build and install recipe
 8. Open decisions and unknowns register
+9. Portability (M2, M3, M4, M5)
 
 ---
 
@@ -50,7 +51,8 @@ the owner's licence review (decision D7).
 ### 2.1 Shared audio fabric (MCA, NCO, ADMAC, SIO DART, power, interrupts)
 
 **WINDOWS CONTRACT.** One ACPI device `ACPI\APPL0006` (HID claimed in the shared
-side-session registry). `_CRS` in fixed order: memory 0 MCA clusters, 1 MCA
+side-session registry) with `Name (AMID, "<machine>")`; the driver looks the
+string up in the generated machine table and fails closed for unknown ids. `_CRS` in fixed order: memory 0 MCA clusters, 1 MCA
 switch, 2 ADMAC, 3 NCO, 4 I2C3; interrupts 0 ADMAC (vINTID 889), 1 I2C3
 (vINTID 890), level, active-high. `_CCA = 0` (non-coherent DMA). The driver
 validates every base/size against the generated header and fails
@@ -83,7 +85,8 @@ validates every base/size against the generated header and fails
 
 **TRANSLATION.** All register sequences are pure plans
 (`drivers/audio/common/src/apple_audio_hw.c`) executed by a bounds-checked
-executor (`windows/src/hw_exec.c`). PMGR, clock muxes, DART are m1n1's
+executor (`windows/src/hw_exec.c`); every cluster/port/channel number comes
+from the machine table (section 9). PMGR, clock muxes, DART are m1n1's
 (section 3). The NCO, MCA cluster 0 / port 2, ADMAC channel 0 are the driver's.
 
 **WHAT IS STILL UNKNOWN.** U1 live ADT values; U2 MCA mux state on the
@@ -396,8 +399,8 @@ actually preregistered).
 ## 7. Build and install recipe (not executed offline)
 
 1. **Offline gates (Mac):**
-   `python3 tools/generate_j313_audio_contract.py --check` and
-   `cd tests && python3 run_against_baseline.py test_apple_audio_core test_j313_audio_contract test_apple_audio_windows_package`.
+   `python3 tools/generate_audio_contract.py --check` and
+   `cd tests && python3 run_against_baseline.py test_apple_audio_core test_audio_contract test_apple_audio_windows_package`.
 2. **B1 compile (builder, WDK 26100 pinned):** copy `drivers/audio/` to the
    builder tree; `pwsh drivers/audio/windows/scripts/build-driver.ps1 -Configuration Release`.
    Resolve every `VERIFY(acx)` against `km/acx/1.1/*.h` and the ACX sample
@@ -412,7 +415,7 @@ actually preregistered).
    build Mu with the standard profile (commit in the mu repository, never
    stage the gitlink here).
 5. **m1n1:** M1–M6 as separate commits in `m1n1_windows` using
-   `drivers/audio/m1n1/hv_apple_audio.generated.h`.
+   `drivers/audio/m1n1/hv_apple_audio_<machine>.generated.h`.
 6. **Install (guest, elevated SSH):**
    `pnputil /add-driver AppleAudio.inf /install`; verify
    `Get-PnpDevice -InstanceId 'ACPI\APPL0006\0'`.
@@ -420,6 +423,7 @@ actually preregistered).
 ---
 
 ## 8. Open decisions and unknowns register
+9. Portability (M2, M3, M4, M5)
 
 | ID | Decision | Recommendation |
 |---|---|---|
@@ -435,3 +439,50 @@ Unknowns: U1 live ADT; U2 MCA muxes on HV path; U3 power at guest entry; U4 HV
 route/EOI for 626/630; U5 SIO DART state; U6 codec reset state; U8 ADMAC SRAM
 sizes; U9–U11 AOP; U12 SDZ/amp boot state; U13 sense slot mapping;
 U-J1/U-J2 jack/headset detection sequences.
+
+---
+
+## 9. Portability (M2, M3, M4, M5)
+
+Rule: driver logic contains no machine or SoC constants and no machine/SoC
+names. Enforced by `tests/test_audio_contract.py::test_common_code_has_no_machine_or_soc_names`
+and `tests/test_apple_audio_windows_package.py::test_driver_has_no_machine_or_soc_constants`
+(no `jNNN`/`t8NNN`/`t60NN` names and no physical-address literals in
+`drivers/audio/common` (except the generated table) and `drivers/audio/windows`).
+
+### 9.1 Where machine-specific data lives
+
+| Data | Location | Consumer |
+|---|---|---|
+| MMIO bases/sizes, AIC numbers, guest vINTIDs | `config/<machine>-audio.json` → generated ACPI `_CRS`, m1n1 header, `struct aa_machine.mmio` | m1n1 passthrough/routes, Windows resource validation |
+| SoC block facts: NCO reference, I2C reference, MCA cluster count, cluster→NCO wiring, ADMAC channel count and AP interrupt output | `soc` object in the JSON → `struct aa_soc_desc` (shared by machines on the same SoC) | link builder, I2C init, ADMAC |
+| MCA routing: headphone FE cluster/port, speaker FE cluster/ports, sense FE, BCLK ratios, slot widths, ADMAC channel numbers | `headphone` / `speakers` in the JSON → `struct aa_link_desc` | `AaMachineHeadphoneLink()` (the only producer of `aa_link_config`) |
+| Codec part and bus address | `headphone.codec`, `codec_i2c_addr` → `struct aa_codec_desc` + backend `aa_hp_codec_ops` | `headphone.c`, `hw_exec.c` |
+| Amplifier part, count, gain cap, SDZ/IRQ pins, sense slots | `speakers.*` → `struct aa_amp_desc` + backend `aa_amp_ops` | speaker module (stage 3), m1n1 SDZ guard |
+| Speaker protection parameters (thermal model, scales, channels, lock timeout) | `speakers.protection` → `struct sp_model_params`; `min_gain` computed by the generator from the parameters | `speaker_protection.c` |
+| Codec register maps, PLL tables, amp register maps | part backends in `apple_audio_codecs.c` (per part, not per machine) | ops tables in `apple_audio_machine.c` |
+| Firmware-version-dependent layouts (AOP EPIC structures for mics, stage 2) | one versioned module keyed by the AOP firmware version reported at handshake | mic driver (stage 2) |
+| m1n1 platform init (power-domain names, mux rule, SDZ, codec reset) | `m1n1_platform_init` in the JSON, generated m1n1 header | m1n1 M1–M6 |
+
+The driver selects the machine at `PrepareHardware` from ACPI `AMID`; an
+unknown id, a missing codec backend or any `_CRS` deviation fails the device.
+
+### 9.2 What a port changes
+
+| Target | Expected differences (from the Asahi DTs, to be confirmed by live ADT) | Work |
+|---|---|---|
+| Another M1 (t8103) machine, e.g. J293/J274/J456 | same SoC table; different routing (single speaker on J274, SSM3515 amps on J456), different protection parameters, some without speaker sense | new `config/<machine>-audio.json`; SSM3515 needs a new amp backend; machines without sense keep speakers locked (macaudio does the same) |
+| M2 (t8112), e.g. J413/J493 | different MMIO bases and AIC numbers; CS42L84 jack codec; SN012776 amps with sense; different NCO/cluster counts possible | JSON + `soc` object; CS42L84 codec backend; SN012776 amp backend (gain cap/lock floor per Asahi macaudio); new protection parameters |
+| M1 Pro/Max (t600x), M3 (t8122/t603x), M4/M5 | multi-die addressing, more clusters, ADMAC quirk (Asahi `T603X_UNK_28_VAL` write on t603x), possibly different DART and AOP firmware | `soc` table fields; an ADMAC quirk flag in the SoC table (not a code branch on SoC name); AOP versioned module |
+
+No driver source changes are expected for a port that reuses known parts;
+a new part adds one backend (plans + ops table) with its own host tests.
+
+### 9.3 What is still SoC-shaped in code (to watch)
+
+- The plan builders encode MCA/ADMAC/NCO/I2C **register layouts** that are
+  the same on all Apple SoCs supported by Asahi today; a SoC that changes a
+  layout gets a versioned backend selected from the SoC table, not a
+  condition on the SoC name.
+- The protection model is part-independent; the amp backend provides the
+  register mapping (`dvc_reg_for_cdb`, lock floor, gain-cap clamp).

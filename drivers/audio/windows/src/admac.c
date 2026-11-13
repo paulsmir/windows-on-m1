@@ -1,15 +1,15 @@
 /*
- * AppleAudio: ADMAC channel 0 (cluster 0 TXA) as a two-period cyclic ring
+ * AppleAudio: the headphone ADMAC TX channel (machine table) as a two-period cyclic ring
  * over the ACX RT packets.  Register semantics: apple_audio_hw.h.
  */
 #include "apple_audio_device.h"
 
-#define AA_ADMAC_CH ((ULONG)J313_AUDIO_HP_ADMAC_TX_CHANNEL)
-#define AA_ADMAC_IRQ_INDEX ((ULONG)J313_AUDIO_ADMAC_IRQ_INDEX)
+#define AA_ADMAC_CH ((ULONG)Ctx->Machine->headphone.admac_tx_channel)
+#define AA_ADMAC_IRQ_INDEX ((ULONG)Ctx->Machine->soc->admac_irq_index)
 
 static volatile ULONG *AdReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
-    return (volatile ULONG *)(Ctx->Mem[AA_MEM_ADMAC].Virtual + Offset);
+    return (volatile ULONG *)(Ctx->Mem[AA_MMIO_ADMAC].Virtual + Offset);
 }
 
 static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, ULONG Packet)
@@ -55,7 +55,7 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     struct aa_plan plan;
 
-    if (!Ctx->Mem[AA_MEM_ADMAC].Virtual)
+    if (!Ctx->Mem[AA_MMIO_ADMAC].Virtual)
         return;
     if (!AaAdmacPlanStop(AA_ADMAC_CH, &plan))
         (VOID)AaRunPlan(Ctx, &plan);
@@ -67,10 +67,11 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx)
 BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    PAA_DEVICE_CONTEXT Ctx = ctx;
     ULONG cause;
 
     UNREFERENCED_PARAMETER(MessageID);
-    if (!ctx->Mem[AA_MEM_ADMAC].Virtual)
+    if (!ctx->Mem[AA_MMIO_ADMAC].Virtual || !ctx->Machine)
         return FALSE;
     cause = READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_CHAN_INTSTATUS(AA_ADMAC_CH, AA_ADMAC_IRQ_INDEX)));
     if (!(cause & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR)))
@@ -84,6 +85,7 @@ BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 VOID AaAdmacDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Associated)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    PAA_DEVICE_CONTEXT Ctx = ctx;
     LARGE_INTEGER qpc;
 
     UNREFERENCED_PARAMETER(Associated);

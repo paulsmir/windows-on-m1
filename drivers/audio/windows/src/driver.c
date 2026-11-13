@@ -80,7 +80,8 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     {
         WDF_TIMER_CONFIG tc;
         WDF_OBJECT_ATTRIBUTES ta;
-        WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, AaJackPollTimer, (ULONG)J313_AUDIO_HP_JACK_POLL_MS);
+        /* One-shot, re-armed by the callback with the machine's poll period. */
+        WDF_TIMER_CONFIG_INIT(&tc, AaJackPollTimer);
         WDF_OBJECT_ATTRIBUTES_INIT(&ta);
         ta.ParentObject = device;
         ta.ExecutionLevel = WdfExecutionLevelPassive;

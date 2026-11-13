@@ -1,4 +1,4 @@
-"""J313 audio contract: generated files, DT cross-check, ASL compile, safety gates."""
+"""Audio machine contracts: generated files, DT cross-check, ASL compile, safety and portability gates."""
 from pathlib import Path
 import json
 import re
@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools import generate_j313_audio_contract as gen  # noqa: E402
+from tools import generate_audio_contract as gen  # noqa: E402
 
 DT_REL = Path(".local/reference/asahi-linux-asahi/arch/arm64/boot/dts/apple")
 
@@ -31,23 +31,50 @@ def _dt_dir():
 
 class J313AudioContractTests(unittest.TestCase):
     def setUp(self):
-        self.c = gen.load_contract()
+        self.path = gen.CONFIG_DIR / "j313-audio.json"
+        self.c = gen.load_contract(self.path)
 
     def test_generated_outputs_are_current(self):
-        rendered = gen.render_all(self.c)
-        for name, path in gen.OUTPUTS.items():
+        _, rendered = gen.outputs()
+        for path, text in rendered.items():
             self.assertTrue(path.exists(), path)
-            self.assertEqual(path.read_text(), rendered[name], f"{name} stale: run tools/generate_j313_audio_contract.py")
+            self.assertEqual(path.read_text(), text, f"{path.name} stale: run tools/generate_audio_contract.py")
+
+    def test_every_machine_contract_loads_and_is_named_by_file(self):
+        contracts, _ = gen.outputs()
+        self.assertEqual(len(contracts), len(gen.contract_paths()))
+        bad = json.loads(self.path.read_text())
+        bad["machine_id"] = "j999"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "j313-audio.json"
+            p.write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                gen.load_contract(p)
+
+    def test_min_gain_is_computed_from_the_parameters(self):
+        self.assertEqual(gen.amp_gain_dbv(self.c), 16.0)
+        self.assertEqual(gen.min_gain_cdb(self.c), -1179)
+        table = gen.C_TABLE.read_text()
+        self.assertIn("10u, 10u, -1179, 250u", table)
+
+    def test_common_code_has_no_machine_or_soc_names(self):
+        common = ROOT / "drivers" / "audio" / "common"
+        files = [f for f in list((common / "src").glob("*.c")) + list((common / "include").glob("*.h"))
+                 if not f.name.endswith(".generated.c")]
+        for f in files:
+            text = f.read_text()
+            self.assertNotRegex(text, r"(?i)\bj\d{3}\b|\bt8\d{3}\b|\bt60\d\d\b|J313_", f.name)
+            self.assertNotRegex(text, r"0x2[0-9a-fA-F]{8}", f"{f.name}: physical address literal")
 
     def test_speakers_cannot_be_enabled_by_the_contract(self):
-        data = json.loads(gen.CONTRACT.read_text())
+        data = json.loads(self.path.read_text())
         data["speakers"]["enabled"] = True
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "c.json"
+            p = Path(d) / "j313-audio.json"
             p.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 gen.load_contract(p)
-        self.assertIn("SPEAKERS_ENABLED 0x0ULL", gen.render_all(self.c)["windows"])
+        self.assertIn("0u, /* speakers_enabled: never set by the generator */", gen.render_c([self.c]))
 
     def test_hid_and_vintids_do_not_collide_with_existing_contracts(self):
         self.assertEqual(self.c["acpi_hid"], "APPL0006")
@@ -83,7 +110,7 @@ class J313AudioContractTests(unittest.TestCase):
         nco = reg_of("nco")
         self.assertEqual(regs(nco)[0], (int(mm["nco"]["base"], 16), int(mm["nco"]["size"], 16)))
         i2c3 = reg_of("i2c3")
-        self.assertEqual(regs(i2c3)[0], (int(mm["i2c3"]["base"], 16), int(mm["i2c3"]["size"], 16)))
+        self.assertEqual(regs(i2c3)[0], (int(mm["codec_i2c"]["base"], 16), int(mm["codec_i2c"]["size"], 16)))
         self.assertIn("AIC_IRQ 630", i2c3)
         # Board wiring: jack codec on i2c3 @0x48, amps on i2c1 @0x31 / i2c3 @0x34,
         # SDZ AP GPIO 181, amp IRQ 182, codec IRQ 183, codec reset nub GPIO 11,
@@ -101,7 +128,7 @@ class J313AudioContractTests(unittest.TestCase):
         iasl = shutil.which("iasl")
         if not iasl:
             self.skipTest("iasl not installed")
-        body = gen.OUTPUTS["asl"].read_text()
+        body = (gen.ACPI_DIR / "J313AppleAudio.asl.inc").read_text()
         dsdt = ('DefinitionBlock ("", "DSDT", 2, "TEST", "AUDIO", 1)\n{\n'
                 '    Scope (\\_SB)\n    {\n' + body + '    }\n}\n')
         with tempfile.TemporaryDirectory() as d:
@@ -112,6 +139,7 @@ class J313AudioContractTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             aml = (Path(d) / "dsdt.aml").read_bytes()
         self.assertEqual(aml.count(b"APPL0006"), 1)
+        self.assertEqual(aml.count(b"j313"), 1)  # AMID machine selector
         for name in gen.MMIO_ORDER:
             self.assertIn(int(self.c["mmio"][name]["base"], 16).to_bytes(8, "little"), aml)
         for name in gen.IRQ_ORDER:

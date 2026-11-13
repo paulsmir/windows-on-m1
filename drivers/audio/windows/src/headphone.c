@@ -1,5 +1,5 @@
 /*
- * AppleAudio: headphone link = MCA FE cluster 0 -> port 2 -> CS42L83.
+ * AppleAudio: headphone link = machine-table MCA FE -> port -> codec backend.
  * Ordering follows the Asahi DPCM sequence (DESIGN.md 2.3):
  *   prepare: MCA/NCO/codec configure, FE clocks on, codec PLL + unmute
  *   run:     SERDES arm (reset + resync), ADMAC start, SERDES enable
@@ -8,21 +8,13 @@
  */
 #include "apple_audio_device.h"
 
-static struct aa_link_config HpLink(ULONG Rate)
+static struct aa_link_config HpLink(PAA_DEVICE_CONTEXT Ctx, ULONG Rate)
 {
     struct aa_link_config l;
 
-    RtlZeroMemory(&l, sizeof(l));
-    l.fe_cluster = (uint8_t)J313_AUDIO_HP_FE_CLUSTER;
-    l.be_port = (uint8_t)J313_AUDIO_HP_BE_PORT;
-    l.channels = 2;
-    l.slots = 2;
-    l.slot_width = (uint8_t)J313_AUDIO_HP_SLOT_WIDTH;
-    l.sample_width = 32; /* Windows 24-in-32 / 32-bit containers are MSB aligned: no pad */
-    l.bclk_ratio = (uint16_t)J313_AUDIO_HP_BCLK_RATIO;
-    l.sample_rate = Rate;
-    l.slot_mask = 0x3;
-    l.nco_fin_hz = J313_AUDIO_NCO_REF_HZ;
+    /* Built only from the machine table; carries the speaker ports as forbidden. */
+    if (AaMachineHeadphoneLink(Ctx->Machine, Rate, &l))
+        RtlZeroMemory(&l, sizeof(l)); /* invalid link: every plan builder refuses it */
     return l;
 }
 
@@ -32,18 +24,20 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     NTSTATUS status;
     struct aa_plan plan;
 
-    status = AaCodecRead(Ctx, CS42L83_DEVID_AB, &ab);
+    const struct aa_hp_codec_ops *c = Ctx->Codec;
+
+    status = AaCodecRead(Ctx, c->devid_regs[0], &ab);
     if (NT_SUCCESS(status))
-        status = AaCodecRead(Ctx, CS42L83_DEVID_CD, &cd);
+        status = AaCodecRead(Ctx, c->devid_regs[1], &cd);
     if (NT_SUCCESS(status))
-        status = AaCodecRead(Ctx, CS42L83_DEVID_E, &e);
+        status = AaCodecRead(Ctx, c->devid_regs[2], &e);
     if (!NT_SUCCESS(status))
         return status;
-    if (Cs42l83DeviceId(ab, cd, e) != CS42L83_CHIP_ID)
+    if (c->device_id(ab, cd, e) != c->chip_id)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     Ctx->CodecPresent = TRUE;
     /* Known state: global power on, blocks off, ASP format, headphone muted. */
-    if (Cs42l83PlanInit(&plan))
+    if (c->plan_init(&plan))
         return STATUS_INTERNAL_ERROR;
     return AaRunPlan(Ctx, &plan);
 }
@@ -51,30 +45,29 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
 NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     LONG db = Ctx->VolumeDbX100 >= 0 ? 0 : -((-Ctx->VolumeDbX100 + 99) / 100); /* toward attenuation */
-    UCHAR reg = (UCHAR)Cs42l83MixerVolumeReg(Ctx->Muted ? -63 : db);
-    NTSTATUS status = AaCodecWrite(Ctx, CS42L83_MIXER_CHA_VOL, reg);
+    UCHAR reg = (UCHAR)Ctx->Codec->mixer_reg(Ctx->Muted ? -1000 : db);
+    NTSTATUS status = AaCodecWrite(Ctx, Ctx->Codec->mixer_regs[0], reg);
 
     if (NT_SUCCESS(status))
-        status = AaCodecWrite(Ctx, CS42L83_MIXER_CHB_VOL, reg);
+        status = AaCodecWrite(Ctx, Ctx->Codec->mixer_regs[1], reg);
     return status;
 }
 
 NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG SampleRate)
 {
-    struct aa_link_config link = HpLink(SampleRate);
+    struct aa_link_config link = HpLink(Ctx, SampleRate);
     struct aa_plan plan;
     NTSTATUS status;
-    ULONG sclk = (ULONG)J313_AUDIO_HP_BCLK_RATIO * SampleRate;
+    ULONG sclk = (ULONG)link.bclk_ratio * SampleRate;
 
     if (!Ctx->CodecPresent || Ctx->StreamPrepared)
         return STATUS_INVALID_DEVICE_STATE;
-    Ctx->PllRow = Cs42l83FindPllRow(sclk, SampleRate);
-    if (!Ctx->PllRow || AaMcaPlanTxConfigure(&link, &plan))
+    if (AaMcaPlanTxConfigure(&link, &plan))
         return STATUS_NOT_SUPPORTED;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    if (Cs42l83PlanPlaybackConfigure(sclk, SampleRate, 2, 4, &plan))
+    if (Ctx->Codec->plan_configure(sclk, SampleRate, 2, 4, &plan))
         return STATUS_NOT_SUPPORTED;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
@@ -87,7 +80,7 @@ NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Sample
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    if (Cs42l83PlanPlaybackUnmute(Ctx->PllRow, &plan))
+    if (Ctx->Codec->plan_unmute(sclk, SampleRate, &plan))
         return STATUS_INTERNAL_ERROR;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status)) {
@@ -101,7 +94,7 @@ NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Sample
 
 NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    struct aa_link_config link = HpLink(Ctx->SampleRate);
+    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
     NTSTATUS status;
 
@@ -127,7 +120,7 @@ NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx)
 
 VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    struct aa_link_config link = HpLink(Ctx->SampleRate);
+    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
 
     if (!AaMcaPlanTxStop(&link, &plan))
@@ -140,12 +133,12 @@ VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx)
 
 VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    struct aa_link_config link = HpLink(Ctx->SampleRate);
+    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
 
     if (!Ctx->StreamPrepared)
         return;
-    if (!Cs42l83PlanPlaybackMute(&plan))
+    if (!Ctx->Codec->plan_mute(&plan))
         (VOID)AaRunPlan(Ctx, &plan); /* SCLK must still run during the clock switch */
     if (!AaMcaPlanTxShutdown(&link, &plan))
         (VOID)AaRunPlan(Ctx, &plan);
@@ -165,17 +158,22 @@ VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx)
 VOID AaJackPollTimer(_In_ WDFTIMER Timer)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfTimerGetParentObject(Timer));
+
+    if (ctx->Machine)
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
 #ifdef AA_JACK_DETECT_VERIFIED
+    {
     UCHAR status = 0;
     BOOLEAN inserted;
 
-    if (!NT_SUCCESS(AaCodecRead(ctx, CS42L83_TSRS_PLUG_STATUS, &status)))
+    if (!NT_SUCCESS(AaCodecRead(ctx, ctx->Codec->jack_status_reg, &status)))
         return;
-    inserted = (status & CS42L83_TS_PLUG) ? TRUE : FALSE;
+    inserted = (status & ctx->Codec->jack_inserted_mask) ? TRUE : FALSE;
     if (inserted != ctx->JackInserted) {
         ctx->JackInserted = inserted;
         if (ctx->Jack)
             AcxJackChangeStateNotification(ctx->Jack); /* VERIFY(acx): signature */
+    }
     }
 #else
     /* Stage 1a: tip-sense enable sequence not yet derived (DESIGN.md U-J1);

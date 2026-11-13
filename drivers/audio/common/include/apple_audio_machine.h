@@ -1,0 +1,150 @@
+/*
+ * Apple-silicon audio: machine and SoC descriptions.
+ *
+ * Driver logic never names a machine or a SoC.  Everything that differs
+ * between machines (MMIO, interrupts, MCA routing, NCO wiring, ADMAC channel
+ * numbers, codec and amplifier parts, speaker count, protection parameters)
+ * lives in one `struct aa_machine`, generated from config/<machine>-audio.json
+ * by tools/generate_audio_contract.py into apple_audio_machines.generated.c.
+ * A port to another Mac adds a JSON file (and, for a new codec or amplifier
+ * part, one backend in apple_audio_codecs.c).  DESIGN.md "Portability".
+ */
+#pragma once
+
+#include "apple_audio_hw.h"
+#include "speaker_protection.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* MMIO roles in the order of the ACPI _CRS memory resources. */
+enum aa_mmio_role {
+    AA_MMIO_MCA_CLUSTER = 0,
+    AA_MMIO_MCA_SWITCH = 1,
+    AA_MMIO_ADMAC = 2,
+    AA_MMIO_NCO = 3,
+    AA_MMIO_CODEC_I2C = 4,
+    AA_MMIO_COUNT = 5
+};
+
+/* Interrupt roles in the order of the ACPI _CRS interrupt resources. */
+enum aa_irq_role {
+    AA_IRQ_ROLE_ADMAC = 0,
+    AA_IRQ_ROLE_CODEC_I2C = 1,
+    AA_IRQ_ROLE_COUNT = 2
+};
+
+enum aa_codec_kind {
+    AA_CODEC_NONE = 0,
+    AA_CODEC_CS42L83 = 1 /* M1 generation; later SoCs: add CS42L84 backend */
+};
+
+enum aa_amp_kind {
+    AA_AMP_NONE = 0,
+    AA_AMP_TAS2770 = 1 /* TAS5770L uses the TAS2770 register map */
+};
+
+struct aa_mmio_desc {
+    uint64_t base;
+    uint64_t size;
+};
+
+struct aa_soc_desc {
+    const char *name;
+    uint64_t nco_ref_hz;
+    uint32_t i2c_ref_hz;
+    uint8_t mca_nclusters;
+    uint8_t nco_for_cluster[8];
+    uint8_t admac_nchannels;
+    uint8_t admac_irq_index;
+};
+
+struct aa_link_desc {
+    uint8_t present;
+    uint8_t fe_cluster;
+    uint8_t be_port_mask;       /* backend ports driven by this link */
+    uint8_t admac_tx_channel;
+    uint8_t admac_rx_channel;
+    uint8_t slots;
+    uint8_t slot_width;
+    uint16_t bclk_ratio;
+    uint32_t max_bclk_hz;
+};
+
+struct aa_codec_desc {
+    enum aa_codec_kind kind;
+    uint8_t i2c_addr;
+    uint32_t i2c_bus_hz;
+    uint32_t jack_poll_ms;
+};
+
+struct aa_amp_desc {
+    enum aa_amp_kind kind;
+    uint8_t count;
+    uint8_t amp_gain_cap_step;
+};
+
+struct aa_machine {
+    const char *machine_id;   /* ACPI AMID string (the machine model id) */
+    const char *acpi_hid;
+    uint32_t contract_version;
+    const struct aa_soc_desc *soc;
+    struct aa_mmio_desc mmio[AA_MMIO_COUNT];
+    uint32_t guest_vintid[AA_IRQ_ROLE_COUNT];
+    struct aa_link_desc headphone;
+    struct aa_codec_desc hp_codec;
+    struct aa_link_desc speakers;
+    struct aa_amp_desc amps;
+    const struct sp_model_params *protection; /* NULL: speakers never enabled */
+    uint8_t speakers_enabled;
+    uint32_t dma_window_bytes;
+};
+
+/* Generated table. */
+extern const struct aa_machine *const g_aa_machines[];
+extern const uint32_t g_aa_machine_count;
+
+/* Lookup by ACPI AMID string; NULL (fail closed) for unknown machines. */
+const struct aa_machine *AaMachineFind(const char *machine_id, size_t len);
+
+/*
+ * Headphone link for a rate.  Fills the speaker ports of the same machine
+ * into forbidden_port_mask, so every TX plan built from it refuses them.
+ */
+int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,
+                           struct aa_link_config *out);
+
+/* ------------------------------------------------------------------------
+ * Part backends.  One table per codec / amplifier family; machines select
+ * them by kind.
+ * ------------------------------------------------------------------------ */
+struct aa_hp_codec_ops {
+    uint32_t chip_id;
+    uint8_t paged;               /* 16-bit regs: page byte to page_select_reg first */
+    uint8_t page_select_reg;
+    uint16_t devid_regs[3];
+    uint16_t mixer_regs[2];
+    uint16_t jack_status_reg;
+    uint8_t jack_inserted_mask;
+    uint32_t (*device_id)(uint8_t a, uint8_t b, uint8_t c);
+    int (*plan_init)(struct aa_plan *plan);
+    int (*plan_configure)(uint32_t sclk_hz, uint32_t rate, uint32_t channels,
+                          uint32_t sample_bytes, struct aa_plan *plan);
+    int (*plan_unmute)(uint32_t sclk_hz, uint32_t rate, struct aa_plan *plan);
+    int (*plan_mute)(struct aa_plan *plan);
+    uint32_t (*mixer_reg)(int32_t gain_db);
+};
+
+struct aa_amp_ops {
+    uint32_t dvc_lock_floor;                     /* register value that means "locked" */
+    uint32_t (*dvc_reg_for_cdb)(int32_t gain_cdb); /* rounds toward attenuation */
+    uint32_t (*amp_gain_reg)(uint32_t requested_step, uint32_t cap_step);
+};
+
+const struct aa_hp_codec_ops *AaHpCodecOps(enum aa_codec_kind kind);
+const struct aa_amp_ops *AaAmpOps(enum aa_amp_kind kind);
+
+#ifdef __cplusplus
+}
+#endif

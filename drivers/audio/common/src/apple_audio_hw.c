@@ -1,5 +1,5 @@
 /*
- * J313 audio deterministic planning helpers.  See apple_audio_hw.h and
+ * Apple-silicon audio deterministic planning helpers.  See apple_audio_hw.h and
  * docs/drivers/audio/DESIGN.md for the sources of every register fact.
  */
 #include "apple_audio_hw.h"
@@ -120,11 +120,6 @@ static int AaPush(struct aa_plan *plan, uint8_t kind, uint8_t block, uint8_t uni
 #define NCO_M(u, off, msk, val) AaPush(plan, AA_OP_MODIFY, AA_BLOCK_NCO, (uint8_t)(u), (off), (msk), (val))
 #define DELAY(us) AaPush(plan, AA_OP_DELAY_US, 0, 0, 0, 0, (us))
 
-uint32_t AaMcaNcoChannel(uint32_t cluster)
-{
-    return cluster < 4u ? cluster : 4u;
-}
-
 static uint32_t AaPopcount(uint32_t v)
 {
     uint32_t n = 0;
@@ -151,7 +146,8 @@ int AaMcaLinkValid(const struct aa_link_config *link)
 {
     if (!link)
         return 0;
-    if (link->fe_cluster >= AA_MCA_NCLUSTERS || link->be_port >= AA_MCA_NCLUSTERS)
+    if (link->nclusters == 0 || link->nclusters > 8 || link->fe_cluster >= link->nclusters ||
+        link->be_port >= link->nclusters)
         return 0;
     if (link->channels < 1 || link->channels > 4 || link->slots < 1 || link->slots > 16)
         return 0;
@@ -167,8 +163,7 @@ int AaMcaLinkValid(const struct aa_link_config *link)
         return 0;
     if (link->sample_rate < 8000 || link->sample_rate > 192000)
         return 0;
-    /* CS42L42/TAS2770 bit-clock ceiling used by the Asahi machine driver. */
-    if ((uint64_t)link->bclk_ratio * link->sample_rate > 24576000ull)
+    if (link->max_bclk_hz == 0 || (uint64_t)link->bclk_ratio * link->sample_rate > link->max_bclk_hz)
         return 0;
     return 1;
 }
@@ -180,7 +175,7 @@ uint32_t AaMcaNcoRate(const struct aa_link_config *link)
 
 static int AaTxAllowed(const struct aa_link_config *link)
 {
-    return AaMcaLinkValid(link) && !((1u << link->be_port) & AA_J313_SPEAKER_PORT_MASK);
+    return AaMcaLinkValid(link) && !((1u << link->be_port) & link->forbidden_port_mask);
 }
 
 static uint32_t AaWidthBits(uint32_t slot_width)
@@ -246,7 +241,7 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     r |= CL_W(c, AA_MCA_REG_MCLK_CONF, AA_MCA_MCLK_CONF_DIV1);
 
     {
-        uint32_t n = AaMcaNcoChannel(c);
+        uint32_t n = link->nco_channel;
         r |= NCO_M(n, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, 0);
         r |= NCO_W(n, AA_NCO_REG_DIV, nco.div);
         r |= NCO_W(n, AA_NCO_REG_INC1, nco.inc1);
@@ -267,7 +262,7 @@ int AaMcaPlanClocksOn(const struct aa_link_config *link, struct aa_plan *plan)
     if (!AaTxAllowed(link))
         return -1;
     c = link->fe_cluster;
-    r |= NCO_M(AaMcaNcoChannel(c), AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, AA_NCO_CTRL_ENABLE);
+    r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, AA_NCO_CTRL_ENABLE);
     r |= CL_W(c, AA_MCA_REG_SYNCGEN_MCLK_SEL, c + 1u);
     r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, AA_MCA_SYNCGEN_EN);
     r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, AA_MCA_STATUS_MCLK_EN);
@@ -334,7 +329,7 @@ int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
     /* FE clocks off first (codec has been muted before this plan runs). */
     r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
     r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, 0);
-    r |= NCO_M(AaMcaNcoChannel(c), AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, 0);
+    r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, 0);
     /* BE shutdown: data, then port clocks. */
     r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, 0);
     r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 0);
@@ -344,16 +339,6 @@ int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
 }
 
 /* ---------------------------------------------------------------- misc -- */
-
-uint32_t AaAdmacTxChannel(uint32_t cluster)
-{
-    return 4u * cluster + 0u;
-}
-
-uint32_t AaAdmacRxChannel(uint32_t cluster)
-{
-    return 4u * cluster + 3u;
-}
 
 uint32_t AaGpioPinOffset(uint32_t pin)
 {
@@ -421,7 +406,7 @@ int AaAdmacPlanChannelSetup(uint32_t ch, uint32_t word_bytes, uint32_t frame_wor
     if (!plan)
         return -1;
     plan->count = 0;
-    if (ch >= AA_ADMAC_NCHANNELS || (carveout_block + 1u) * AA_ADMAC_SRAM_BLOCK > sram_size ||
+    if (ch >= 64u || (carveout_block + 1u) * AA_ADMAC_SRAM_BLOCK > sram_size ||
         sram_size > 0x10000u)
         return -1;
     switch (word_bytes) {
@@ -452,7 +437,7 @@ int AaAdmacPlanStart(uint32_t ch, uint32_t irq_index, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (ch >= AA_ADMAC_NCHANNELS || irq_index > 3u)
+    if (ch >= 64u || irq_index > 3u)
         return -1;
     bit = 1u << (ch / 2u);
     r |= AD_W(AA_ADMAC_REG_CHAN_INTSTATUS(ch, irq_index), AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR);
@@ -466,7 +451,7 @@ int AaAdmacPlanStop(uint32_t ch, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (ch >= AA_ADMAC_NCHANNELS)
+    if (ch >= 64u)
         return -1;
     return AD_W((ch & 1u) ? AA_ADMAC_REG_RX_STOP : AA_ADMAC_REG_TX_STOP, 1u << (ch / 2u));
 }

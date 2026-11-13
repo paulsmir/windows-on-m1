@@ -1,9 +1,9 @@
 /*
- * J313 speaker protection (see speaker_protection.h, DESIGN.md section 4).
+ * Speaker protection (see speaker_protection.h, DESIGN.md section 4).
  * Integer-only: safe to run at DISPATCH_LEVEL without FP state handling.
  */
 #include "speaker_protection.h"
-#include "apple_audio_codecs.h"
+#include "apple_audio_machine.h"
 
 #define SP_TICKS_PER_SEC 10000000ull
 #define SP_TICKS_PER_MS 10000ull
@@ -12,23 +12,6 @@
 #define SP_DELTA_CLAMP 4000000000000ll /* 4000 degC in ndeg */
 #define SP_NEG_POWER_LIMIT_UW (-10000ll) /* -0.01 W */
 #define SP_MAX_BLOCK_FRAMES 65536u
-
-const struct sp_model_params g_sp_j313_params = {
-    1u,      /* contract_version */
-    2u,      /* speaker_count */
-    4u,      /* channels: L I, L V, R I, R V (16-bit slots) */
-    48000u,  /* sample_rate */
-    50000,   /* t_ambient 50.0 degC */
-    5000,    /* t_hysteresis 5.0 degC */
-    20000,   /* t_window 20.0 degC */
-    J313_TAS_AMP_GAIN_CAP, /* amp gain step 10 -> 16 dBV */
-    -1179,   /* min_gain: 10*log10(1.0769 W / 16.25 W) = -11.787 dB, rounded down */
-    250u,    /* lock timeout (Asahi SPEAKER_LOCK_TIMEOUT) */
-    {
-        {29000, 36000, 2400, 80000, 120000, 15000, 4900, 3750, 14000, 0u, 1u}, /* Left */
-        {29000, 36000, 2400, 80000, 120000, 15000, 4900, 3750, 14000, 2u, 3u}, /* Right */
-    },
-};
 
 static uint32_t Fnv(uint32_t h, uint32_t v)
 {
@@ -54,6 +37,7 @@ uint32_t SpParamsChecksum(const struct sp_model_params *p)
     h = Fnv(h, (uint32_t)p->t_hysteresis_mdeg);
     h = Fnv(h, (uint32_t)p->t_window_mdeg);
     h = Fnv(h, p->amp_gain_step);
+    h = Fnv(h, p->amp_gain_cap_step);
     h = Fnv(h, (uint32_t)p->min_gain_cdb);
     h = Fnv(h, p->lock_timeout_ms);
     for (i = 0; i < SP_MAX_SPEAKERS; i++) {
@@ -81,7 +65,7 @@ static int ParamsValid(const struct sp_model_params *p)
         p->speaker_count > SP_MAX_SPEAKERS || p->channels < 2u * p->speaker_count ||
         p->channels > 16u || p->sample_rate < 8000u || p->sample_rate > 192000u ||
         p->t_window_mdeg <= 0 || p->t_hysteresis_mdeg < 0 ||
-        p->amp_gain_step > J313_TAS_AMP_GAIN_CAP || p->min_gain_cdb > 0 ||
+        p->amp_gain_step > p->amp_gain_cap_step || p->min_gain_cdb > 0 ||
         p->min_gain_cdb < -6000 || p->lock_timeout_ms < 1u || p->lock_timeout_ms > 1000u)
         return 0;
     for (i = 0; i < p->speaker_count; i++) {
@@ -152,13 +136,14 @@ static void Latch(struct sp_ctx *ctx, enum sp_fault fault)
 
 static void Evaluate(struct sp_ctx *ctx, uint64_t now)
 {
-    uint64_t timeout = (uint64_t)ctx->p->lock_timeout_ms * SP_TICKS_PER_MS;
+    uint64_t timeout;
 
-    if (ctx->fault != SP_FAULT_NONE) {
+    if (ctx->fault != SP_FAULT_NONE || !ctx->p) {
         ctx->state = SP_STATE_FAULT;
         ctx->lock_reason = SP_LOCK_FAULT;
         return;
     }
+    timeout = (uint64_t)ctx->p->lock_timeout_ms * SP_TICKS_PER_MS;
     if (!ctx->sense_running || ctx->last_block_ticks == 0) {
         ctx->state = SP_STATE_LOCKED;
         ctx->lock_reason = ctx->model_initialised ? SP_LOCK_NO_SENSE : SP_LOCK_NOT_STARTED;
@@ -196,7 +181,7 @@ enum sp_state SpInit(struct sp_ctx *ctx, const struct sp_model_params *p, int co
     ctx->state = SP_STATE_LOCKED;
     ctx->lock_reason = SP_LOCK_NOT_STARTED;
     if (!ParamsValid(p)) {
-        ctx->p = &g_sp_j313_params; /* keep pointers valid; state is latched */
+        ctx->p = NULL; /* state is latched; no entry point dereferences p in FAULT */
         Latch(ctx, SP_FAULT_BAD_PARAMS);
         return ctx->state;
     }
@@ -372,15 +357,15 @@ void SpAmpFault(struct sp_ctx *ctx)
         Latch(ctx, SP_FAULT_AMP_LATCHED);
 }
 
-uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, int32_t user_gain_cdb)
+uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, const struct aa_amp_ops *amp, int32_t user_gain_cdb)
 {
     uint32_t user, limit;
 
-    if (!ctx || ctx->state == SP_STATE_FAULT)
+    if (!ctx || !amp || !amp->dvc_reg_for_cdb || ctx->state == SP_STATE_FAULT)
         return 0xffffffffu;
     if (ctx->state != SP_STATE_PROTECTED)
-        return J313_TAS_LOCKED_DVC_REG;
-    user = Tas2770DvcRegForCentiDb(user_gain_cdb);
-    limit = Tas2770DvcRegForCentiDb(ctx->group_gain_cdb);
+        return amp->dvc_lock_floor;
+    user = amp->dvc_reg_for_cdb(user_gain_cdb);
+    limit = amp->dvc_reg_for_cdb(ctx->group_gain_cdb);
     return user > limit ? user : limit;
 }

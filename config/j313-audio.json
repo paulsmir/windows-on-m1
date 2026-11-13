@@ -1,47 +1,167 @@
 {
   "contract_version": 1,
+  "machine_id": "j313",
   "acpi_hid": "APPL0006",
   "stage": "headphone-render",
   "sources": {
     "dt": "AsahiLinux arch/arm64/boot/dts/apple/t8103.dtsi + t8103-j313.dts (read-only reference)",
     "live_adt": "NOT YET CAPTURED: preflight checkpoint A0 must confirm every base/size/irq below"
   },
-  "mmio": {
-    "mca_cluster": {"adt_path": "/arm-io/mca-switch", "reg_index": 0, "base": "0x238400000", "size": "0x18000"},
-    "mca_switch": {"adt_path": "/arm-io/mca-switch", "reg_index": 1, "base": "0x238300000", "size": "0x30000"},
-    "admac": {"adt_path": "/arm-io/admac-sio", "reg_index": 0, "base": "0x238200000", "size": "0x34000"},
-    "nco": {"adt_path": "/arm-io/nco", "reg_index": 0, "base": "0x23b044000", "size": "0x14000"},
-    "i2c3": {"adt_path": "/arm-io/i2c3", "reg_index": 0, "base": "0x23501c000", "size": "0x4000"}
-  },
-  "interrupts": {
-    "admac": {"aic": 626, "guest_vintid": 889, "level": true, "irq_index": 1},
-    "i2c3": {"aic": 630, "guest_vintid": 890, "level": true}
-  },
-  "clocks": {
+  "soc": {
+    "name": "t8103",
     "nco_ref_hz": 900000000,
     "i2c_ref_hz": 24000000,
-    "i2c_bus_hz": 100000
+    "mca_nclusters": 6,
+    "nco_for_cluster": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      4
+    ],
+    "admac_nchannels": 24,
+    "admac_irq_index": 1,
+    "admac_channel_rule": "4*cluster + {0 txa, 1 rxa, 2 txb, 3 rxb} (t8103.dtsi dma-names)"
+  },
+  "mmio": {
+    "mca_cluster": {
+      "adt_path": "/arm-io/mca-switch",
+      "reg_index": 0,
+      "base": "0x238400000",
+      "size": "0x18000"
+    },
+    "mca_switch": {
+      "adt_path": "/arm-io/mca-switch",
+      "reg_index": 1,
+      "base": "0x238300000",
+      "size": "0x30000"
+    },
+    "admac": {
+      "adt_path": "/arm-io/admac-sio",
+      "reg_index": 0,
+      "base": "0x238200000",
+      "size": "0x34000"
+    },
+    "nco": {
+      "adt_path": "/arm-io/nco",
+      "reg_index": 0,
+      "base": "0x23b044000",
+      "size": "0x14000"
+    },
+    "codec_i2c": {
+      "adt_path": "/arm-io/i2c3",
+      "reg_index": 0,
+      "base": "0x23501c000",
+      "size": "0x4000"
+    }
+  },
+  "interrupts": {
+    "admac": {
+      "aic": 626,
+      "guest_vintid": 889,
+      "level": true,
+      "irq_index": 1
+    },
+    "codec_i2c": {
+      "aic": 630,
+      "guest_vintid": 890,
+      "level": true
+    }
   },
   "headphone": {
     "fe_cluster": 0,
     "be_port": 2,
     "admac_tx_channel": 0,
+    "admac_rx_channel": 3,
+    "bclk_ratio": 64,
+    "slots": 2,
+    "slot_width": 32,
+    "max_bclk_hz": 24576000,
+    "codec": "cs42l83",
     "codec_i2c_bus": "i2c3",
     "codec_i2c_addr": "0x48",
+    "i2c_bus_hz": 100000,
     "codec_reset_nub_gpio": 11,
     "codec_irq_ap_gpio": 183,
-    "bclk_ratio": 64,
-    "sample_rates": [44100, 48000],
-    "slot_width": 32,
+    "sample_rates": [
+      44100,
+      48000
+    ],
     "jack_poll_ms": 500
   },
   "speakers": {
     "enabled": false,
-    "ports": [0, 1],
+    "amp": "tas2770",
+    "amp_part": "TAS5770L",
+    "fe_cluster": 1,
+    "ports": [
+      0,
+      1
+    ],
+    "sense_fe_cluster": 2,
+    "bclk_ratio": 256,
+    "slot_width": 32,
+    "amp_gain_cap_step": 10,
     "sdz_ap_gpio": 181,
     "irq_ap_gpio": 182,
-    "left": {"i2c_bus": "i2c1", "addr": "0x31", "imon_slot": 0, "vmon_slot": 2},
-    "right": {"i2c_bus": "i2c3", "addr": "0x34", "imon_slot": 4, "vmon_slot": 6}
+    "amps": [
+      {
+        "name": "Left",
+        "i2c_bus": "i2c1",
+        "addr": "0x31",
+        "imon_slot": 0,
+        "vmon_slot": 2
+      },
+      {
+        "name": "Right",
+        "i2c_bus": "i2c3",
+        "addr": "0x34",
+        "imon_slot": 4,
+        "vmon_slot": 6
+      }
+    ],
+    "protection": {
+      "source": "AsahiLinux speakersafetyd conf/apple/j313.conf (GPL-2.0-only file; numeric facts, licence review D7) + macaudio j313 cfg",
+      "sense_channels": 4,
+      "sense_rate": 48000,
+      "t_ambient_c": 50.0,
+      "t_hysteresis_c": 5.0,
+      "t_window_c": 20.0,
+      "amp_gain_dbv_base": 11.0,
+      "amp_gain_dbv_step": 0.5,
+      "lock_timeout_ms": 250,
+      "speakers": [
+        {
+          "name": "Left",
+          "tr_coil": 29.0,
+          "tr_magnet": 36.0,
+          "tau_coil": 2.4,
+          "tau_magnet": 80.0,
+          "t_limit": 120.0,
+          "t_headroom": 15.0,
+          "z_nominal": 4.9,
+          "is_scale": 3.75,
+          "vs_scale": 14.0,
+          "is_chan": 0,
+          "vs_chan": 1
+        },
+        {
+          "name": "Right",
+          "tr_coil": 29.0,
+          "tr_magnet": 36.0,
+          "tau_coil": 2.4,
+          "tau_magnet": 80.0,
+          "t_limit": 120.0,
+          "t_headroom": 15.0,
+          "z_nominal": 4.9,
+          "is_scale": 3.75,
+          "vs_scale": 14.0,
+          "is_chan": 2,
+          "vs_chan": 3
+        }
+      ]
+    }
   },
   "dma": {
     "dart": "/arm-io/dart-sio",
@@ -50,7 +170,14 @@
     "owner": "m1n1 maps exactly the driver's buffer pages on request (broker, DESIGN.md 3.4)"
   },
   "m1n1_platform_init": {
-    "power_domains": ["ps_audio_p", "ps_mca0", "ps_mca2", "ps_sio_adma", "ps_sio_cpu", "ps_i2c3"],
+    "power_domains": [
+      "ps_audio_p",
+      "ps_mca0",
+      "ps_mca2",
+      "ps_sio_adma",
+      "ps_sio_cpu",
+      "ps_i2c3"
+    ],
     "mca_clock_muxes": "clk_set_mca_muxes() equivalent (mux i <- NCO 5+min(i,4))",
     "speaker_sdz_low": true,
     "codec_reset_release": true

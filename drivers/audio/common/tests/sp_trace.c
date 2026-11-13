@@ -11,6 +11,7 @@
 
 #include "apple_audio_hw.h"
 #include "speaker_protection.h"
+#include "apple_audio_machine.h"
 
 #define BLOCK 4096u
 
@@ -30,7 +31,7 @@ int main(int argc, char **argv)
             printf("nco %u %u %u %u\n", rates[f], r.div, r.inc1, r.inc2);
     }
 
-    SpInit(&ctx, &g_sp_j313_params, cold);
+    SpInit(&ctx, AaMachineFind("j313", 4)->protection, cold);
     SpSense(&ctx, 1, now);
     SpPlayback(&ctx, 1, now);
     for (b = 0; b < 400; b++) {

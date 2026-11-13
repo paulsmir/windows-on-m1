@@ -27,13 +27,25 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
 
     def test_driver_never_touches_speaker_hardware(self):
         forbidden = [
-            r"TAS5770_", r"TAS2770_", r"SPEAKER_SDZ", r"AaGpio", r"be_port\s*=\s*[01]\b",
-            r"AA_J313_SPEAKER_PORT_MASK", r"SPEAKERS_ENABLED",
+            r"TAS5770_", r"TAS2770_", r"SPEAKER_SDZ", r"AaGpio", r"\bbe_port\s*=",
+            r"forbidden_port_mask\s*=", r"AaAmpOps", r"speakers\.", r"Sp[A-Z]\w*\(",
         ]
         for src in SOURCES + [WIN / "include" / "apple_audio_device.h"]:
             text = src.read_text()
             for pattern in forbidden:
                 self.assertNotRegex(text, pattern, f"{src.name}: {pattern}")
+
+    def test_driver_has_no_machine_or_soc_constants(self):
+        # Portability rule: machine data only in config/*-audio.json and the
+        # generated table; the driver selects it via ACPI AMID.
+        files = SOURCES + list((WIN / "include").glob("*.h")) + [WIN / "AppleAudio.inf", WIN / "AppleAudio.vcxproj"]
+        for f in files:
+            text = f.read_text()
+            self.assertNotRegex(text, r"(?i)\bj\d{3}\b|t8\d{3}|t60\d\d|J313_AUDIO_", f.name)
+            self.assertNotRegex(text, r"0x2[0-9a-fA-F]{8}", f"{f.name}: physical address literal")
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("apple_audio_machines.generated.c", proj)
+        self.assertIn("apple_audio_machine.c", proj)
 
     def test_only_one_circuit_is_created(self):
         text = "\n".join(s.read_text() for s in SOURCES)
@@ -50,7 +62,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
 
     def test_resources_are_validated_against_the_generated_contract(self):
         device = (WIN / "src" / "device.c").read_text()
-        self.assertIn("kExpectedBase[mem]", device)
+        self.assertIn("ctx->Machine->mmio[mem].base", device)
+        self.assertIn("AaMachineFind(", device)
         self.assertIn("STATUS_DEVICE_CONFIGURATION_ERROR", device)
         hw = (WIN / "src" / "hw_exec.c").read_text()
         self.assertIn("offset + 4 > Ctx->Mem[mem].Length", hw)

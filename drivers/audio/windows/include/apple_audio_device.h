@@ -1,11 +1,13 @@
 /*
- * AppleAudio (J313) - KMDF + ACX audio driver, stage 1: headphone render.
+ * AppleAudio - KMDF + ACX audio driver for Apple-silicon Macs, stage 1:
+ * headphone render.  The machine (routing, parts, MMIO) is selected at
+ * PrepareHardware from the ACPI AMID string and the generated machine table.
  *
- * Ownership (DESIGN.md section 3): this driver owns the MCA frontend cluster 0
- * and backend port 2, NCO channel 0, ADMAC channel 0 and the I2C3 controller
- * (CS42L83 @0x48 and, later, the right amp @0x34).  It never touches PMGR,
- * DART, GPIO or MCA ports 0/1: m1n1 powers the domains, programs the clock
- * muxes, holds the speaker SDZ line low and owns the SIO DART.
+ * Ownership (DESIGN.md section 3): the headphone MCA frontend/backend, its
+ * NCO channel and ADMAC channel and the codec I2C controller.  It never
+ * touches PMGR, DART, GPIO or the machine's speaker ports: m1n1 powers the
+ * domains, programs the clock muxes, holds the speaker SDZ line low and owns
+ * the DART.
  */
 #pragma once
 
@@ -16,25 +18,14 @@
 
 #include "apple_audio_hw.h"
 #include "apple_audio_codecs.h"
-#include "j313_audio.generated.h"
+#include "apple_audio_machine.h"
 
 #define AA_POOL_TAG 'oduA'
 
-/* Resource order fixed by tools/generate_j313_audio_contract.py. */
-enum aa_mem_index {
-    AA_MEM_MCA_CLUSTER = 0,
-    AA_MEM_MCA_SWITCH = 1,
-    AA_MEM_ADMAC = 2,
-    AA_MEM_NCO = 3,
-    AA_MEM_I2C3 = 4,
-    AA_MEM_COUNT = 5
-};
-
-enum aa_irq_index {
-    AA_IRQ_ADMAC = 0,
-    AA_IRQ_I2C3 = 1,
-    AA_IRQ_COUNT = 2
-};
+/* Resource order fixed by tools/generate_audio_contract.py (aa_mmio_role). */
+#define AA_MEM_COUNT AA_MMIO_COUNT
+#define AA_IRQ_ADMAC AA_IRQ_ROLE_ADMAC
+#define AA_IRQ_COUNT AA_IRQ_ROLE_COUNT
 
 typedef struct _AA_MMIO {
     PHYSICAL_ADDRESS Physical;
@@ -58,6 +49,8 @@ typedef struct _AA_RT_BUFFER {
 
 typedef struct _AA_DEVICE_CONTEXT {
     WDFDEVICE Device;
+    const struct aa_machine *Machine;      /* NULL until PrepareHardware */
+    const struct aa_hp_codec_ops *Codec;   /* headphone codec backend */
     AA_MMIO Mem[AA_MEM_COUNT];
     WDFINTERRUPT Interrupt[AA_IRQ_COUNT];
     BOOLEAN ResourcesValid;
@@ -83,7 +76,6 @@ typedef struct _AA_DEVICE_CONTEXT {
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
     ULONG CompletedPackets;
     ULONGLONG LastCompletionQpc;
-    const struct cs42l83_pll_row *PllRow;
     ACXSTREAM Stream;
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 

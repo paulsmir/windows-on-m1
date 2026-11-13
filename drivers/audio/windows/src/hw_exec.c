@@ -11,19 +11,19 @@ static volatile ULONG *AaReg(PAA_DEVICE_CONTEXT Ctx, const struct aa_op *Op)
 
     switch (Op->block) {
     case AA_BLOCK_MCA_CLUSTER:
-        mem = AA_MEM_MCA_CLUSTER;
+        mem = AA_MMIO_MCA_CLUSTER;
         offset = (ULONGLONG)Op->unit * AA_MCA_CLUSTER_STRIDE + Op->offset;
         break;
     case AA_BLOCK_MCA_SWITCH:
-        mem = AA_MEM_MCA_SWITCH;
+        mem = AA_MMIO_MCA_SWITCH;
         offset = Op->offset; /* plans carry absolute switch offsets */
         break;
     case AA_BLOCK_NCO:
-        mem = AA_MEM_NCO;
+        mem = AA_MMIO_NCO;
         offset = (ULONGLONG)Op->unit * AA_NCO_CHANNEL_STRIDE + Op->offset;
         break;
     case AA_BLOCK_ADMAC:
-        mem = AA_MEM_ADMAC;
+        mem = AA_MMIO_ADMAC;
         offset = Op->offset;
         break;
     default:
@@ -50,13 +50,13 @@ static NTSTATUS AaRunCodecOp(PAA_DEVICE_CONTEXT Ctx, const struct aa_op *Op)
         value = (UCHAR)((value & ~Op->mask) | (Op->value & Op->mask));
         return AaCodecWrite(Ctx, (USHORT)Op->offset, value);
     case AA_OP_POLL_SET:
-        for (waited = 0; waited <= Op->value; waited += CS42L83_PLL_LOCK_POLL_US) {
+        for (waited = 0; waited <= Op->value; waited += AA_OP_POLL_INTERVAL_US) {
             status = AaCodecRead(Ctx, (USHORT)Op->offset, &value);
             if (!NT_SUCCESS(status))
                 return status;
             if ((value & Op->mask) == Op->mask)
                 return STATUS_SUCCESS;
-            KeStallExecutionProcessor(CS42L83_PLL_LOCK_POLL_US);
+            KeStallExecutionProcessor(AA_OP_POLL_INTERVAL_US);
         }
         return STATUS_IO_TIMEOUT;
     default:
@@ -112,18 +112,19 @@ NTSTATUS AaRunPlan(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan)
     return STATUS_SUCCESS;
 }
 
-/* CS42L83 paged access: write the page register when it changes, then the
+/* Paged codec access (codec backend: paged/page_select_reg): write the page
+ * register when it changes, then the
  * low byte (m1n1 audio_capture.py sequence). */
 static NTSTATUS AaCodecSelectPage(PAA_DEVICE_CONTEXT Ctx, UCHAR Page)
 {
     UCHAR buf[2];
     NTSTATUS status;
 
-    if (Ctx->CodecPage == Page)
+    if (!Ctx->Codec->paged || Ctx->CodecPage == Page)
         return STATUS_SUCCESS;
-    buf[0] = (UCHAR)CS42L83_REG_PAGE;
+    buf[0] = Ctx->Codec->page_select_reg;
     buf[1] = Page;
-    status = AaI2cWrite(Ctx, (UCHAR)J313_AUDIO_HP_CODEC_I2C_ADDR, buf, 2);
+    status = AaI2cWrite(Ctx, Ctx->Machine->hp_codec.i2c_addr, buf, 2);
     Ctx->CodecPage = NT_SUCCESS(status) ? Page : 0xff;
     return status;
 }
@@ -138,7 +139,7 @@ NTSTATUS AaCodecWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ USHORT Reg, _In_ UCHAR V
     if (NT_SUCCESS(status)) {
         buf[0] = (UCHAR)(Reg & 0xff);
         buf[1] = Value;
-        status = AaI2cWrite(Ctx, (UCHAR)J313_AUDIO_HP_CODEC_I2C_ADDR, buf, 2);
+        status = AaI2cWrite(Ctx, Ctx->Machine->hp_codec.i2c_addr, buf, 2);
     }
     WdfWaitLockRelease(Ctx->I2cLock);
     return status;
@@ -152,7 +153,7 @@ NTSTATUS AaCodecRead(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ USHORT Reg, _Out_ PUCHAR 
     WdfWaitLockAcquire(Ctx->I2cLock, NULL);
     status = AaCodecSelectPage(Ctx, (UCHAR)(Reg >> 8));
     if (NT_SUCCESS(status))
-        status = AaI2cReadReg(Ctx, (UCHAR)J313_AUDIO_HP_CODEC_I2C_ADDR, (UCHAR)(Reg & 0xff), Value, 1);
+        status = AaI2cReadReg(Ctx, Ctx->Machine->hp_codec.i2c_addr, (UCHAR)(Reg & 0xff), Value, 1);
     WdfWaitLockRelease(Ctx->I2cLock);
     return status;
 }

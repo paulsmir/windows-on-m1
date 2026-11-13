@@ -1,6 +1,7 @@
 /*
- * J313 codec plans: Cirrus CS42L83 (headphone jack) and the speaker-amp
- * shutdown/lock values for TI TAS5770L (TAS2770 register map).
+ * Part backends: Cirrus CS42L83 headphone codec and the TI TAS2770-family
+ * speaker amplifier (TAS5770L).  Part facts only: bus addresses, GPIO pins,
+ * gain caps and which part a machine uses come from the machine table.
  *
  * Register addresses and the PLL configuration rows are hardware facts from
  * the CS42L42 datasheet table 4-5 / TAS2770 datasheet as reflected in the
@@ -97,7 +98,7 @@ const struct cs42l83_pll_row *Cs42l83FindPllRow(uint32_t sclk_hz, uint32_t sampl
 /*
  * Codec bring-up after reset (cs42l42 init semantics): global power on, all
  * blocks powered down; ASP consumer (MCA provides SCLK/LRCLK), I2S 50/50
- * frame, 1.0 SCLK frame delay, LRCLK inverted (J313 link uses IB_IF).
+ * frame, 1.0 SCLK frame delay, LRCLK inverted (Apple codec links use IB_IF).
  */
 int Cs42l83PlanInit(struct aa_plan *plan);
 
@@ -125,13 +126,7 @@ uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e);
  * the attenuation in dB (mixer_tlv -63..0, inverted 6-bit field). */
 uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
 
-/* ---------------------------------------------------------------- TAS5770L */
-/* Left amp: i2c1 @0x31, right amp: i2c3 @0x34; shared SDZ = AP GPIO 181,
- * shared IRQ = AP GPIO 182 (t8103-j313.dts). */
-#define TAS5770_I2C_ADDR_LEFT 0x31u
-#define TAS5770_I2C_ADDR_RIGHT 0x34u
-#define TAS5770_SDZ_GPIO_PIN 181u
-#define TAS5770_IRQ_GPIO_PIN 182u
+/* ---------------------------------------------------------------- TAS2770 family */
 #define TAS2770_REG_PWR_CTRL 0x02u
 #define TAS2770_PWR_CTRL_MASK 0x03u
 #define TAS2770_PWR_CTRL_ACTIVE 0x00u
@@ -143,16 +138,19 @@ uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
 #define TAS2770_REG_LAT_INT0 0x24u  /* bit1 OCE, bit0 OTE */
 #define TAS2770_REG_LAT_INT1 0x25u  /* bit3 VBAT OV, bit2 VBAT UV, bit1 brownout */
 
-/* J313 kernel-side caps (Asahi macaudio_j313_cfg: amp gain cap 10 steps). */
-#define J313_TAS_AMP_GAIN_CAP 10u     /* -> 16.0 dBV */
-#define J313_TAS_LOCKED_DVC_REG 0xc8u /* control value 1 = -100 dB: locked */
+#define TAS2770_AMP_GAIN_MAX_STEP 0x14u
+#define TAS2770_DVC_LOCK_FLOOR 0xc8u /* control value 1 = -100 dB: "locked" */
 
 /* Register value for the amp digital volume given an attenuation in
  * hundredths of a dB (<= 0).  Rounds toward MORE attenuation; clamps at the
  * -100 dB lock floor. */
 uint32_t Tas2770DvcRegForCentiDb(int32_t gain_cdb);
-/* Amp gain register for a requested step; never exceeds the J313 cap. */
-uint32_t Tas2770AmpGainReg(uint32_t requested_step);
+/* Amp gain register for a requested step; never exceeds the machine's cap
+ * (machine table amp_gain_cap_step) nor the part maximum. */
+uint32_t Tas2770AmpGainReg(uint32_t requested_step, uint32_t cap_step);
+
+/* Unmute by link clock: looks up the PLL row (fails closed if none). */
+int Cs42l83PlanPlaybackUnmuteForClock(uint32_t sclk_hz, uint32_t sample_rate, struct aa_plan *plan);
 
 #ifdef __cplusplus
 }

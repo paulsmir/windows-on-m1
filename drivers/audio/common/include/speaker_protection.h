@@ -1,5 +1,6 @@
 /*
- * J313 speaker protection: thermal model + fail-closed volume interlock.
+ * Speaker protection: thermal model + fail-closed volume interlock.
+ * Model parameters per machine come from the generated machine table.
  *
  * Behavioural equivalent of the Asahi pair "macaudio volume lock (kernel)" +
  * "speakersafetyd (user space)", re-implemented in integer arithmetic so that
@@ -45,14 +46,13 @@ struct sp_model_params {
     int32_t t_ambient_mdeg;
     int32_t t_hysteresis_mdeg;
     int32_t t_window_mdeg;
-    uint32_t amp_gain_step;        /* TAS amp gain register value (<= cap) */
+    uint32_t amp_gain_step;        /* amp gain register value the driver programs */
+    uint32_t amp_gain_cap_step;    /* machine cap for that register */
     int32_t min_gain_cdb;          /* 10*log10(max_pwr/peak_pwr), from the generator */
     uint32_t lock_timeout_ms;      /* sense/model watchdog while playing (250) */
     struct sp_speaker_params spk[SP_MAX_SPEAKERS];
 };
 
-/* J313 parameters (Asahi speakersafetyd conf/apple/j313.conf + macaudio cfg). */
-extern const struct sp_model_params g_sp_j313_params;
 uint32_t SpParamsChecksum(const struct sp_model_params *p);
 
 enum sp_state {
@@ -136,11 +136,12 @@ void SpAmpFault(struct sp_ctx *ctx);
 
 /*
  * The only value the driver may program into TAS2770 PLAY_CFG2 (digital
- * volume): max(attenuation requested by the user volume, protection limit),
- * the lock floor when LOCKED.  Returns 0xffffffff in FAULT: the caller must
+ * volume) through the amplifier backend: max(user attenuation, protection
+ * limit), the backend's lock floor when LOCKED.  Returns 0xffffffff in FAULT: the caller must
  * keep the amplifiers in shutdown (PWR_CTRL=SHUTDOWN, SDZ low).
  */
-uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, int32_t user_gain_cdb);
+struct aa_amp_ops;
+uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, const struct aa_amp_ops *amp, int32_t user_gain_cdb);
 
 #ifdef __cplusplus
 }

@@ -1,5 +1,6 @@
 /*
- * Host tests for the J313 audio deterministic core.  Expected values are the
+ * Host tests for the audio deterministic core, run against the j313 entry of
+ * the generated machine table.  Expected values are the
  * reference sequences derived in docs/drivers/audio/DESIGN.md section 2
  * (Asahi mca.c / cs42l42.c behaviour, m1n1 MCA/NCO tools).
  */
@@ -10,6 +11,7 @@
 #include "apple_audio_codecs.h"
 #include "apple_audio_hw.h"
 #include "speaker_protection.h"
+#include "apple_audio_machine.h"
 
 static int g_failures;
 
@@ -23,20 +25,17 @@ static int g_failures;
 
 #define NCO_FIN 900000000ull
 
+static const struct aa_machine *M(void)
+{
+    return AaMachineFind("j313", 4);
+}
+
 static struct aa_link_config HeadphoneLink(uint32_t rate)
 {
     struct aa_link_config l;
     memset(&l, 0, sizeof(l));
-    l.fe_cluster = AA_J313_HEADPHONE_FE_CLUSTER;
-    l.be_port = AA_J313_HEADPHONE_BE_PORT;
-    l.channels = 2;
-    l.slots = 2;
-    l.slot_width = 32;
-    l.sample_width = 32;
-    l.bclk_ratio = 64;
-    l.sample_rate = rate;
-    l.slot_mask = 0x3;
-    l.nco_fin_hz = NCO_FIN;
+    if (AaMachineHeadphoneLink(M(), rate, &l))
+        memset(&l, 0, sizeof(l));
     return l;
 }
 
@@ -53,6 +52,35 @@ static const struct aa_op *Find(const struct aa_plan *plan, uint8_t block, uint8
         }
     }
     return NULL;
+}
+
+static void TestMachineTable(void)
+{
+    const struct aa_machine *m = M();
+    struct aa_link_config l;
+    uint32_t i, j;
+
+    CHECK(m != NULL && g_aa_machine_count >= 1u);
+    CHECK(AaMachineFind("j31", 3) == NULL && AaMachineFind("j313x", 5) == NULL && AaMachineFind(NULL, 4) == NULL);
+    CHECK(AaMachineFind("j313xx", 4) == m); /* length-bounded compare */
+    for (i = 0; i < g_aa_machine_count; i++) {
+        const struct aa_machine *x = g_aa_machines[i];
+        CHECK(x->speakers_enabled == 0);
+        CHECK(AaHpCodecOps(x->hp_codec.kind) != NULL && AaAmpOps(x->amps.kind) != NULL);
+        CHECK((x->headphone.be_port_mask & x->speakers.be_port_mask) == 0);
+        CHECK(x->protection && x->protection->amp_gain_step <= x->amps.amp_gain_cap_step);
+        for (j = 0; j < AA_MMIO_COUNT; j++)
+            CHECK(x->mmio[j].base && x->mmio[j].size && !(x->mmio[j].base & 0x3fffu));
+        CHECK(AaMachineHeadphoneLink(x, 48000u, &l) == 0);
+        CHECK(l.forbidden_port_mask == x->speakers.be_port_mask);
+        CHECK(l.nco_channel == x->soc->nco_for_cluster[l.fe_cluster]);
+    }
+    /* j313 routing as recorded in config/j313-audio.json (Asahi DT). */
+    CHECK(m->headphone.fe_cluster == 0 && m->headphone.be_port_mask == 0x4u);
+    CHECK(m->speakers.be_port_mask == 0x3u && m->hp_codec.kind == AA_CODEC_CS42L83);
+    CHECK(m->headphone.admac_tx_channel == 0 && m->headphone.admac_rx_channel == 3);
+    CHECK(m->soc->nco_for_cluster[5] == 4 && m->soc->nco_ref_hz == NCO_FIN);
+    CHECK(AaHpCodecOps(AA_CODEC_NONE) == NULL && AaAmpOps(AA_AMP_NONE) == NULL);
 }
 
 static void TestNco(void)
@@ -161,8 +189,6 @@ static void TestMcaPlans(void)
     l = HeadphoneLink(768000);
     CHECK(!AaMcaLinkValid(&l));
 
-    CHECK(AaAdmacTxChannel(0) == 0u && AaAdmacRxChannel(0) == 3u && AaAdmacTxChannel(2) == 8u);
-    CHECK(AaMcaNcoChannel(5) == 4u && AaMcaNcoChannel(2) == 2u);
     CHECK(AaGpioPinOffset(181) == 0x2d4u);
     CHECK(AaGpioOutputValue(0x76a03u, 0) == 0x76a02u);
     CHECK(AaGpioOutputValue(0x76a02u, 1) == 0x76a03u);
@@ -255,20 +281,20 @@ static void TestI2c(void)
     const uint8_t page[2] = {0x00, 0x20}; /* CS42L83 page select 0x20 */
     const uint8_t hp[2] = {0x01, 0x0c};   /* HP_CTL (0x2001) <- mute A/B */
 
-    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 100000u) == (0x700u | 15u));
-    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 400000u) == (0x700u | 4u));
-    CHECK(AaI2cCtlValue(AA_I2C_REF_HZ, 1000000u) == 0u);
+    CHECK(AaI2cCtlValue(24000000u, 100000u) == (0x700u | 15u));
+    CHECK(AaI2cCtlValue(24000000u, 400000u) == (0x700u | 4u));
+    CHECK(AaI2cCtlValue(24000000u, 1000000u) == 0u);
     CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, page, 2, w, 8) == 3u);
     CHECK(w[0] == 0x190u && w[1] == 0x00u && w[2] == (0x200u | 0x20u));
     CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, hp, 2, w, 8) == 3u && w[2] == 0x20cu);
     CHECK(AaI2cEncodeWrite(0x80, hp, 2, w, 8) == 0u);
-    CHECK(AaI2cEncodeRegRead(TAS5770_I2C_ADDR_RIGHT, TAS2770_REG_LAT_INT0, 2, w, 8) == 4u);
+    CHECK(AaI2cEncodeRegRead(0x34u, TAS2770_REG_LAT_INT0, 2, w, 8) == 4u);
     CHECK(w[0] == 0x168u && w[1] == 0x24u && w[2] == 0x169u && w[3] == 0x602u);
 }
 
 static void TestTasCaps(void)
 {
-    CHECK(Tas2770AmpGainReg(20) == 10u && Tas2770AmpGainReg(3) == 3u);
+    CHECK(Tas2770AmpGainReg(20, 10) == 10u && Tas2770AmpGainReg(3, 10) == 3u && Tas2770AmpGainReg(30, 40) == 0x14u);
     CHECK(Tas2770DvcRegForCentiDb(0) == 0u);
     CHECK(Tas2770DvcRegForCentiDb(-50) == 1u);
     CHECK(Tas2770DvcRegForCentiDb(-51) == 2u);    /* rounds toward more attenuation */
@@ -314,13 +340,13 @@ static void TestProtection(void)
     uint64_t now = MS(1000);
     struct sp_model_params bad;
 
-    CHECK(SpParamsChecksum(&g_sp_j313_params) != 0);
+    CHECK(SpParamsChecksum(M()->protection) != 0);
 
     /* Boot: locked until a sense block has been processed. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
-    CHECK(SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xc8u);
     SpPlayback(&ctx, 1, now);
-    CHECK(ctx.state == SP_STATE_LOCKED && SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    CHECK(ctx.state == SP_STATE_LOCKED && SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xc8u);
     SpSense(&ctx, 1, now);
     CHECK(ctx.state == SP_STATE_LOCKED);
 
@@ -328,21 +354,21 @@ static void TestProtection(void)
     FillSense(0, 0);
     now = RunSeconds(&ctx, now, 1.0, &gain);
     CHECK(ctx.state == SP_STATE_PROTECTED && gain == 0);
-    CHECK(SpAmpDvcReg(&ctx, -600) == 12u);
-    CHECK(SpAmpDvcReg(&ctx, 0) == 0u);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), -600) == 12u);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0u);
 
     /* Watchdog: no sense block for > 250 ms while playing -> locked. */
     SpTick(&ctx, now + MS(200));
     CHECK(ctx.state == SP_STATE_PROTECTED);
     SpTick(&ctx, now + MS(300));
     CHECK(ctx.state == SP_STATE_LOCKED && ctx.lock_reason == SP_LOCK_TIMEOUT);
-    CHECK(SpAmpDvcReg(&ctx, 0) == 0xc8u);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xc8u);
     /* Recovery restarts the model at the worst-case temperature (t_limit). */
     now += MS(300);
     gain = SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now);
     CHECK(ctx.state == SP_STATE_PROTECTED);
     CHECK(gain < 0); /* at t_limit the full reduction applies */
-    CHECK(SpAmpDvcReg(&ctx, 0) >= 24u);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) >= 24u);
 
     /* Sense stream stops: locked again, regardless of playback. */
     SpSense(&ctx, 0, now);
@@ -351,7 +377,7 @@ static void TestProtection(void)
     /* Moderate continuous power (~0.92 W, steady-state coil ~110 degC) heats
      * the coil into the reduction window: the limit falls monotonically and
      * stays bounded; no fault. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     SpSense(&ctx, 1, now);
     SpPlayback(&ctx, 1, now);
     FillSense(4340, 4340);
@@ -367,7 +393,7 @@ static void TestProtection(void)
     CHECK(ctx.state == SP_STATE_PROTECTED);
     CHECK(gain < -300 && gain > -1179);
     CHECK(ctx.s[0].t_coil_ndeg > 100ll * SP_NDEG_PER_DEG && ctx.s[0].t_coil_ndeg < 120ll * SP_NDEG_PER_DEG);
-    CHECK(SpAmpDvcReg(&ctx, 0) == Tas2770DvcRegForCentiDb(gain));
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == Tas2770DvcRegForCentiDb(gain));
 
     /* Overload (3.28 W: 0.25 FS on both sense channels). */
     FillSense(8192, 8192);
@@ -375,45 +401,45 @@ static void TestProtection(void)
     now = RunSeconds(&ctx, now, 600.0, &gain);
     CHECK(ctx.state == SP_STATE_FAULT);
     CHECK(ctx.fault == SP_FAULT_COIL_OVERTEMP || ctx.fault == SP_FAULT_MAGNET_OVERTEMP);
-    CHECK(SpAmpDvcReg(&ctx, 0) == 0xffffffffu);
+    CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xffffffffu);
     SpSense(&ctx, 1, now);
     SpTick(&ctx, now);
     CHECK(ctx.state == SP_STATE_FAULT); /* latched */
 
     /* Negative average power = bad sense data -> fault. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     SpSense(&ctx, 1, now);
     FillSense(8192, -8192);
     (void)SpProcessBlock(&ctx, g_frames, BLOCK, 48000u, now + MS(85));
     CHECK(ctx.state == SP_STATE_FAULT && ctx.fault == SP_FAULT_NEGATIVE_POWER);
 
     /* Bad rate and bad block. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     SpSense(&ctx, 1, now);
     FillSense(0, 0);
     (void)SpProcessBlock(&ctx, g_frames, BLOCK, 0u, now);
     CHECK(ctx.state == SP_STATE_FAULT && ctx.fault == SP_FAULT_BAD_RATE);
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     SpSense(&ctx, 1, now);
     (void)SpProcessBlock(&ctx, NULL, BLOCK, 48000u, now);
     CHECK(ctx.fault == SP_FAULT_BAD_BLOCK);
 
     /* Amp latched interrupt. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     SpAmpFault(&ctx);
-    CHECK(ctx.state == SP_STATE_FAULT && SpAmpDvcReg(&ctx, 0) == 0xffffffffu);
+    CHECK(ctx.state == SP_STATE_FAULT && SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xffffffffu);
 
     /* Invalid parameters fail closed. */
-    bad = g_sp_j313_params;
+    bad = *M()->protection;
     bad.spk[1].vs_chan = bad.spk[1].is_chan;
     CHECK(SpInit(&ctx, &bad, 1) == SP_STATE_FAULT && ctx.fault == SP_FAULT_BAD_PARAMS);
-    bad = g_sp_j313_params;
+    bad = *M()->protection;
     bad.amp_gain_step = 20u;
     CHECK(SpInit(&ctx, &bad, 1) == SP_STATE_FAULT);
     CHECK(SpInit(&ctx, NULL, 1) == SP_STATE_FAULT);
 
     /* Warm start (driver restart in the same boot) is worst case. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 0) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 0) == SP_STATE_LOCKED);
     CHECK(ctx.s[0].t_coil_ndeg == 120ll * SP_NDEG_PER_DEG);
     SpSense(&ctx, 1, now);
     FillSense(0, 0);
@@ -425,12 +451,13 @@ static void TestProtection(void)
     CHECK(ctx.s[0].t_coil_ndeg < 60ll * SP_NDEG_PER_DEG);
 
     /* Cold start: just below the reduction window, no reduction. */
-    CHECK(SpInit(&ctx, &g_sp_j313_params, 1) == SP_STATE_LOCKED);
+    CHECK(SpInit(&ctx, M()->protection, 1) == SP_STATE_LOCKED);
     CHECK(ctx.s[0].t_coil_ndeg == 99ll * SP_NDEG_PER_DEG);
 }
 
 int main(void)
 {
+    TestMachineTable();
     TestNco();
     TestMcaPlans();
     TestCs42l83();

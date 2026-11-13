@@ -202,7 +202,7 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
     SIZE_T bytes = ROUND_TO_PAGES(PacketSize);
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (PacketCount != AA_RT_PACKETS || PacketSize == 0 || PacketSize > (ULONG)J313_AUDIO_DMA_WINDOW_BYTES / 2)
+    if (PacketCount != AA_RT_PACKETS || PacketSize == 0 || PacketSize > dev->Machine->dma_window_bytes / 2)
         return STATUS_INVALID_PARAMETER;
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * PacketCount, AA_POOL_TAG);
     if (!packets)

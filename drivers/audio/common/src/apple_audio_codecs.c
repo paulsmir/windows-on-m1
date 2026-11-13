@@ -1,12 +1,12 @@
 /*
- * J313 codec plans (CS42L83 headphone codec, TAS5770L speaker amp caps).
+ * Part backends: CS42L83 headphone codec, TAS2770-family amplifier.
  * Facts and their sources: docs/drivers/audio/DESIGN.md section 2.
  */
 #include "apple_audio_codecs.h"
 
 /*
- * CS42L42/CS42L83 datasheet table 4-5 operating points.  Only the rows the
- * J313 headphone link can produce are kept: the MCA drives BCLK = 64 * Fs
+ * CS42L42/CS42L83 datasheet table 4-5 operating points.  Rows for the
+ * 64-BCLK Apple codec link are kept: the MCA drives BCLK = 64 * Fs
  * (2 slots x 32 bit), so SCLK is 2.8224 MHz at 44.1 kHz, 3.072 MHz at 48 kHz,
  * 5.6448 MHz at 88.2 kHz and 6.144 MHz at 96 kHz.
  */
@@ -184,14 +184,25 @@ uint32_t Tas2770DvcRegForCentiDb(int32_t gain_cdb)
     if (gain_cdb >= 0)
         return 0;
     if (gain_cdb <= -10000)
-        return J313_TAS_LOCKED_DVC_REG;
+        return TAS2770_DVC_LOCK_FLOOR;
     steps = (uint32_t)((-gain_cdb + 49) / 50); /* ceil: more attenuation */
-    return steps > J313_TAS_LOCKED_DVC_REG ? J313_TAS_LOCKED_DVC_REG : steps;
+    return steps > TAS2770_DVC_LOCK_FLOOR ? TAS2770_DVC_LOCK_FLOOR : steps;
 }
 
-uint32_t Tas2770AmpGainReg(uint32_t requested_step)
+uint32_t Tas2770AmpGainReg(uint32_t requested_step, uint32_t cap_step)
 {
-    return requested_step > J313_TAS_AMP_GAIN_CAP ? J313_TAS_AMP_GAIN_CAP : requested_step;
+    uint32_t cap = cap_step < TAS2770_AMP_GAIN_MAX_STEP ? cap_step : TAS2770_AMP_GAIN_MAX_STEP;
+    return requested_step > cap ? cap : requested_step;
+}
+
+int Cs42l83PlanPlaybackUnmuteForClock(uint32_t sclk_hz, uint32_t sample_rate, struct aa_plan *plan)
+{
+    const struct cs42l83_pll_row *row = Cs42l83FindPllRow(sclk_hz, sample_rate);
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    return row ? Cs42l83PlanPlaybackUnmute(row, plan) : -1;
 }
 
 uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e)
