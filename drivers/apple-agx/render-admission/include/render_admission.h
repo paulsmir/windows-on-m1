@@ -319,6 +319,27 @@ typedef struct _ADMISSION_MPO_RECEIPT {
   volatile LONG H3MadeMinUs, H3MissMaxUs;
   volatile LONG H3TickReference, H3TickOffsetUs, H3TickPairsRejected;
 } ADMISSION_MPO_RECEIPT;
+/* C1 step 1 (instrumentation only): Wom1QueryInterface, the first
+ * ADMISSION_QUERY_INTERFACE_RECORDS DxgkDdiQueryInterface requests in call
+ * order with the status answered, written by the call itself at
+ * PASSIVE_LEVEL (dispmprt.h DXGKDDI_QUERY_INTERFACE).  Calls counts every
+ * request; NullArguments those without a QUERY_INTERFACE or GUID pointer
+ * (their record carries a zero GUID). */
+#define ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION 1u
+#define ADMISSION_QUERY_INTERFACE_RECORDS 16u
+typedef struct _ADMISSION_QUERY_INTERFACE_RECORD {
+  GUID InterfaceType;
+  USHORT Size;
+  USHORT Version;
+  ULONG DeviceUid;
+  LONG Status;
+  ULONG Order; /* 1-based call ordinal */
+} ADMISSION_QUERY_INTERFACE_RECORD;
+typedef struct _ADMISSION_QUERY_INTERFACE_RECEIPT {
+  volatile LONG Version, Bytes;
+  volatile LONG Calls, Recorded, NullArguments, Reserved;
+  ADMISSION_QUERY_INTERFACE_RECORD Records[ADMISSION_QUERY_INTERFACE_RECORDS];
+} ADMISSION_QUERY_INTERFACE_RECEIPT;
 /* HOLD-2 receipt: Wom1MpoTiming, the last ADMISSION_MPO_TIMING_ENTRIES Set3
  * outcomes, commits (by source) and latches with QPC, CPU and IRQL. */
 #define ADMISSION_MPO_TIMING_VERSION 1u
@@ -1297,6 +1318,8 @@ typedef struct _ADMISSION_CONTEXT {
   /* CUR-1c: cached copy of the visible block (read once from the pool). */
   UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
+  /* C1 step 1: DxgkDdiQueryInterface receipt (Wom1QueryInterface). */
+  ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -2703,6 +2726,12 @@ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
     _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
 /* Wom1MpoReceipt (PASSIVE_LEVEL; only while effective). */
 void AdmissionRecordMpo(_In_ ADMISSION_CONTEXT *Context);
+/* C1 step 1: records one DxgkDdiQueryInterface request and the status it
+ * is answered with; publishes Wom1QueryInterface at PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_opt_ const QUERY_INTERFACE *Query,
+                                   _In_ NTSTATUS Status);
 void AdmissionRecordMpoPeriodic(_In_opt_ ADMISSION_CONTEXT *Context);
 /* NP-1: queue the periodic MPO publish from a path that may run above
  * PASSIVE_LEVEL (Set3); no-op above DISPATCH_LEVEL or without the work item. */

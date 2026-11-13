@@ -51,6 +51,8 @@ void AdmissionRecordPagingInternalStatus(ADMISSION_CONTEXT *Context,
 #define ADMISSION_DISPLAY_DDI_RECEIPT_VERSION 1u
 
 C_ASSERT(sizeof(ADMISSION_SOURCE_ADDRESS_RECEIPT) == 128);
+C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECORD) == 32);
+C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECEIPT) == 536);
 C_ASSERT(sizeof(ADMISSION_DWM_SOURCE_MAP_RECEIPT) == 136);
 C_ASSERT(sizeof(ADMISSION_PRESENT_TRANSFER_RECEIPT) == 64);
 C_ASSERT(sizeof(ADMISSION_QUEUE_INFO_RECEIPT) == 576);
@@ -3060,6 +3062,49 @@ _Use_decl_annotations_ void AdmissionRecordMpo(ADMISSION_CONTEXT *Context) {
    * written at the same time may be torn, the decoder skips Kind 0). */
   WriteBinary(key, L"Wom1MpoTiming", (const VOID *)&Context->MpoTiming,
               sizeof(Context->MpoTiming));
+  ZwClose(key);
+}
+
+_Use_decl_annotations_ void AdmissionRecordQueryInterface(
+    ADMISSION_CONTEXT *Context, const QUERY_INTERFACE *Query,
+    NTSTATUS Status) {
+  ADMISSION_QUERY_INTERFACE_RECEIPT *receipt;
+  ADMISSION_QUERY_INTERFACE_RECEIPT snapshot;
+  ADMISSION_QUERY_INTERFACE_RECORD *record;
+  HANDLE key = NULL;
+  LONG order;
+
+  if (Context == NULL)
+    return;
+  receipt = &Context->QueryInterfaceReceipt;
+  order = InterlockedIncrement(&receipt->Calls);
+  if (Query == NULL || Query->InterfaceType == NULL)
+    InterlockedIncrement(&receipt->NullArguments);
+  if (order > 0 && (ULONG)order <= ADMISSION_QUERY_INTERFACE_RECORDS) {
+    record = &receipt->Records[(ULONG)order - 1u];
+    RtlZeroMemory(record, sizeof(*record));
+    if (Query != NULL) {
+      if (Query->InterfaceType != NULL)
+        record->InterfaceType = *Query->InterfaceType;
+      record->Size = Query->Size;
+      record->Version = Query->Version;
+      record->DeviceUid = Query->DeviceUid;
+    }
+    record->Status = (LONG)Status;
+    record->Order = (ULONG)order;
+    InterlockedIncrement(&receipt->Recorded);
+  }
+  if (Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  RtlCopyMemory(&snapshot, (const VOID *)receipt, sizeof(snapshot));
+  snapshot.Version = (LONG)ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION;
+  snapshot.Bytes = (LONG)sizeof(snapshot);
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1QueryInterface", &snapshot, sizeof(snapshot));
   ZwClose(key);
 }
 
