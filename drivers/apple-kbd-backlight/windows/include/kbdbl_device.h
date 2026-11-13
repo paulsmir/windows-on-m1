@@ -28,7 +28,8 @@ typedef struct _KBDBL_DEVICE_CONTEXT {
     ULONG ProgrammedLevel;          /* level on the wire, 0 = stopped */
     ULONG ProgrammedControl;
     ULONG PowerState;               /* last PSTA */
-    BOOLEAN HardwareFault;          /* PSTA != active: never touch MMIO */
+    BOOLEAN HardwareFault;          /* sticky until restart: never touch MMIO */
+    ULONG PsBeforePs0, PsAfterPs0, Ps0Count, PsRawAtStart; /* ACPI PSTH receipt */
     BOOLEAN OutputEnable;           /* 0 = read-only bring-up: no PWM writes */
     BOOLEAN ObservedValid;          /* registers read at the last D0 entry */
     ULONG ObservedControl, ObservedOff, ObservedOn;
@@ -63,8 +64,8 @@ VOID KbdblKeyboardActivity(PKBDBL_DEVICE_CONTEXT Context);
 
 /* acpi.c */
 NTSTATUS KbdblEvaluatePsta(WDFDEVICE Device, PULONG Value);
-NTSTATUS KbdblEvaluateKcfg(WDFDEVICE Device, PULONG Words, ULONG Capacity,
-                           PULONG Count);
+NTSTATUS KbdblEvaluatePackage(WDFDEVICE Device, const CHAR Method[4],
+                              PULONG Words, ULONG Capacity, PULONG Count);
 
 /* vhf_lamparray.c */
 NTSTATUS KbdblLampArrayStart(PKBDBL_DEVICE_CONTEXT Context);

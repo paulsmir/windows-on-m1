@@ -22,6 +22,15 @@ Device (KBDL)
         PSTG, 4,
         PSAC, 4
     }
+    Field (FPPS, DWordAcc, NoLock, Preserve)
+    {
+        PSRW, 32
+    }
+    // Power-up receipt for the driver: raw PS register before and after
+    // the last _PS0, and the number of _PS0 calls since boot.
+    Name (PSB0, 0xFFFFFFFF)
+    Name (PSA0, 0xFFFFFFFF)
+    Name (PS0N, Zero)
     // Request a PMGR state and wait for ACTUAL == TARGET (m1n1 pmgr_set_mode).
     Method (PSET, 1, Serialized)
     {
@@ -62,7 +71,14 @@ Device (KBDL)
     }
     Method (_PS0, 0, Serialized)
     {
+        PSB0 = PSRW
         PSET (0xF)
+        PSA0 = PSRW
+        PS0N++
+    }
+    Method (PSTH, 0, Serialized)
+    {
+        Return (Package () { PSB0, PSA0, PS0N, PSRW })
     }
     Method (_PS3, 0, Serialized)
     {

@@ -2,7 +2,7 @@
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, KbdblEvaluatePsta)
-#pragma alloc_text(PAGE, KbdblEvaluateKcfg)
+#pragma alloc_text(PAGE, KbdblEvaluatePackage)
 #endif
 
 /*
@@ -47,12 +47,13 @@ NTSTATUS KbdblEvaluatePsta(WDFDEVICE Device, PULONG Value)
 }
 
 /*
- * Evaluate KCFG: the per-machine contract as a flat Package of integers
- * (order: enum kbdbl_kcfg_word).  The ACPI driver returns a package as one
- * ACPI_METHOD_ARGUMENT per element.
+ * Evaluate a device method that returns a flat Package of integers: KCFG
+ * (machine contract, enum kbdbl_kcfg_word order) or PSTH (power-up
+ * receipt).  The ACPI driver returns a package as one ACPI_METHOD_ARGUMENT
+ * per element.
  */
-NTSTATUS KbdblEvaluateKcfg(WDFDEVICE Device, PULONG Words, ULONG Capacity,
-                           PULONG Count)
+NTSTATUS KbdblEvaluatePackage(WDFDEVICE Device, const CHAR Method[4],
+                              PULONG Words, ULONG Capacity, PULONG Count)
 {
     ACPI_EVAL_INPUT_BUFFER input;
     WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
@@ -64,7 +65,7 @@ NTSTATUS KbdblEvaluateKcfg(WDFDEVICE Device, PULONG Words, ULONG Capacity,
     NTSTATUS status;
 
     PAGED_CODE();
-    if (!Words || !Count)
+    if (!Method || !Words || !Count)
         return STATUS_INVALID_PARAMETER;
     *Count = 0;
     output = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, size,
@@ -73,10 +74,10 @@ NTSTATUS KbdblEvaluateKcfg(WDFDEVICE Device, PULONG Words, ULONG Capacity,
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(&input, sizeof(input));
     input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
-    input.MethodName[0] = 'K';
-    input.MethodName[1] = 'C';
-    input.MethodName[2] = 'F';
-    input.MethodName[3] = 'G';
+    input.MethodName[0] = (UCHAR)Method[0];
+    input.MethodName[1] = (UCHAR)Method[1];
+    input.MethodName[2] = (UCHAR)Method[2];
+    input.MethodName[3] = (UCHAR)Method[3];
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &input, sizeof(input));
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, output, size);
     status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device),

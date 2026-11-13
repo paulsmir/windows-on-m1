@@ -102,11 +102,15 @@ class ContractTests(unittest.TestCase):
         self.assertIn('Name (_HID, "APPL0005")', asl)
         self.assertIn("0x0000000235044000, 0x0000000235047FFF", asl)
         self.assertIn("OperationRegion (FPPS, SystemMemory, 0x23B7001E0, 0x4)", asl)
-        for method in ("_PS0", "_PS3", "_PSC", "PSTA", "PSET"):
+        for method in ("_PS0", "_PS3", "_PSC", "PSTA", "PSET", "PSTH", "KCFG"):
             self.assertIn(f"Method ({method},", asl)
         # Only one MMIO window and no interrupt: the driver needs none.
         self.assertEqual(asl.count("QWordMemory"), 1)
         self.assertNotIn("Interrupt (", asl)
+        # Power-up receipt: _PS0 records the raw PS register before and after.
+        ps0 = asl[asl.index("Method (_PS0"):asl.index("Method (PSTH")]
+        self.assertLess(ps0.index("PSB0 = PSRW"), ps0.index("PSET (0xF)"))
+        self.assertLess(ps0.index("PSET (0xF)"), ps0.index("PSA0 = PSRW"))
 
     def test_asl_compiles(self):
         iasl = shutil.which("iasl")
@@ -238,6 +242,15 @@ class WindowsPackageTests(unittest.TestCase):
                   if "apple-kbd-backlight" not in p.parts]
         for inf in others:
             self.assertNotIn("APPL0005", inf.read_text(errors="replace"), inf)
+
+    def test_power_fault_is_sticky_and_receipted(self):
+        device = (DRIVER / "windows" / "src" / "device.c").read_text()
+        entry = device[device.index("NTSTATUS KbdblEvtD0Entry("):]
+        entry = entry[:entry.index("\n}\n")]
+        self.assertIn('"PSTH"', entry)
+        self.assertIn("context->HardwareFault = TRUE;", entry)
+        self.assertNotIn("HardwareFault = FALSE", entry)   # only a new start clears it
+        self.assertLess(entry.index("KbdblEvaluatePsta"), entry.index("KbdblRead32"))
 
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):

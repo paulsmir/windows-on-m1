@@ -318,7 +318,7 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
     UNREFERENCED_PARAMETER(Raw);
     PAGED_CODE();
     /* Per-machine contract from ACPI (generated per machine). */
-    status = KbdblEvaluateKcfg(Device, words, KBDBL_KCFG_WORDS, &word_count);
+    status = KbdblEvaluatePackage(Device, "KCFG", words, KBDBL_KCFG_WORDS, &word_count);
     if (!NT_SUCCESS(status))
         return status;
     if (kbdbl_config_from_words((const uint32_t *)words, word_count,
@@ -330,6 +330,7 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
     context->Config.idle_timeout_s = KbdblLoadDeviceValue(Device,
         KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
     kbdbl_state_init(&context->State, &context->Config);
+    context->HardwareFault = FALSE;     /* a new start may retry once */
     context->State.user_level = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
         context->Config.default_level, KBDBL_LEVEL_MAX);
 
@@ -372,10 +373,24 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     UNREFERENCED_PARAMETER(PreviousState);
     /* Non-paged: takes the spin lock. */
     /* _PS0 already ran.  Confirm PMGR ACTUAL == active before any MMIO. */
+    ULONG receipt[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0xFFFFFFFFu };
+    ULONG receipt_count = 0;
+
     status = KbdblEvaluatePsta(Device, &psta);
+    /* Power-up receipt recorded by _PS0 itself (raw PS before/after). */
+    if (!NT_SUCCESS(KbdblEvaluatePackage(Device, "PSTH", receipt, 4, &receipt_count)) ||
+        receipt_count != 4)
+        receipt[0] = receipt[1] = receipt[3] = 0xFFFFFFFFu;
     WdfSpinLockAcquire(context->Lock);
     context->PowerState = psta;
-    context->HardwareFault = !NT_SUCCESS(status) || psta != KBDBL_PMGR_PS_ACTIVE;
+    context->PsBeforePs0 = receipt[0];
+    context->PsAfterPs0 = receipt[1];
+    context->Ps0Count = receipt[2];
+    context->PsRawAtStart = receipt[3];
+    /* Sticky: once the block failed to power up, this start stays inert
+     * (no MMIO) even if a later D0 entry reports active. */
+    if (!NT_SUCCESS(status) || psta != KBDBL_PMGR_PS_ACTIVE)
+        context->HardwareFault = TRUE;
     context->State.in_d0 = 1;
     /* FPWM state after _PS0 is not assumed: force a full reprogram. */
     context->ProgrammedLevel = 0;
@@ -466,7 +481,7 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out = (PKBDBL_STATUS)buffer;
         RtlZeroMemory(out, sizeof(*out));
         WdfSpinLockAcquire(context->Lock);
-        out->Version = 2;
+        out->Version = 3;
         out->UserLevel = context->State.user_level;
         out->HostLevel = context->State.host_level;
         out->HostControlled = (ULONG)context->State.host_controlled;
@@ -486,6 +501,10 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out->ConfigClockHz = context->Config.clock_hz;
         out->ConfigPwmHz = context->Config.pwm_hz;
         out->ConfigMaxDutyPermille = context->Config.max_duty_permille;
+        out->PsBeforePs0 = context->PsBeforePs0;
+        out->PsAfterPs0 = context->PsAfterPs0;
+        out->Ps0Count = context->Ps0Count;
+        out->PsRawAtD0Entry = context->PsRawAtStart;
         WdfSpinLockRelease(context->Lock);
         information = sizeof(*out);
         break;
