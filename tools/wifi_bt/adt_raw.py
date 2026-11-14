@@ -76,16 +76,51 @@ def references(nodes, value: int) -> list[tuple[str, str]]:
     return out
 
 
-def reg0_absolute(nodes, path: str) -> int:
-    """First reg address of a node directly under /arm-io, translated through /arm-io's
-    ranges (u64 child, u64 parent, u64 size entries; the J313 layout)."""
-    parent = path.rsplit("/", 1)[0]
-    if parent != "/arm-io":
-        raise ValueError("only /arm-io children are supported")
-    addr = struct.unpack_from("<Q", nodes[path]["reg"])[0]
+def translate(nodes, parent: str, addr: int) -> int:
+    """Child address -> parent address through `parent`'s ranges (u64 child, u64
+    parent, u64 size entries; the /arm-io layout)."""
     rng = nodes[parent].get("ranges", b"")
     for off in range(0, len(rng) - 23, 24):
         child, par, size = struct.unpack_from("<QQQ", rng, off)
         if child <= addr < child + size:
             return par + (addr - child)
-    raise ValueError(f"{path} reg {addr:#x} outside {parent} ranges")
+    raise ValueError(f"{addr:#x} outside {parent} ranges")
+
+
+def regs(nodes, path: str) -> list[tuple[int, int]]:
+    """(address, size) pairs of a node's reg (u64, u64 entries)."""
+    reg = nodes[path]["reg"]
+    return [struct.unpack_from("<QQ", reg, off) for off in range(0, len(reg) - 15, 16)]
+
+
+def reg0_absolute(nodes, path: str) -> int:
+    """First reg address of a node directly under /arm-io, translated to a CPU address."""
+    parent = path.rsplit("/", 1)[0]
+    if parent != "/arm-io":
+        raise ValueError("only /arm-io children are supported")
+    return translate(nodes, parent, regs(nodes, path)[0][0])
+
+
+# APCIE reg layout (m1n1 src/pcie.c reg_info: shared_reg_count, then per-port blocks
+# whose first entry is the port config).  Keyed by ADT compatible.
+APCIE_SHARED_REGS = {"apcie,t8103": 6, "apcie,t6000": 6, "apcie,t8112": 6,
+                     "apcie,t6020": 8, "apcie-ge,t6020": 8}
+
+
+def apcie_bases(nodes, controller: str, port: int) -> dict:
+    """ECAM, RC and port-config bases of one APCIE port from the live ADT."""
+    node = nodes[controller]
+    compat = node.get("compatible", b"").split(b"\0")[0].decode()
+    if compat not in APCIE_SHARED_REGS:
+        raise ValueError(f"unsupported APCIE compatible {compat!r}")
+    shared = APCIE_SHARED_REGS[compat]
+    nports = struct.unpack_from("<I", node["#ports"])[0]
+    r = regs(nodes, controller)
+    per_port, rest = divmod(len(r) - shared, nports)
+    if rest or not 0 <= port < nports:
+        raise ValueError(f"{controller}: {len(r)} regs do not split into {nports} ports")
+    parent = controller.rsplit("/", 1)[0]
+    return {"compatible": compat,
+            "ecam_base": translate(nodes, parent, r[0][0]),
+            "rc_base": translate(nodes, parent, r[1][0]),
+            "port_base": translate(nodes, parent, r[shared + port * per_port][0])}

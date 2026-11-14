@@ -320,3 +320,21 @@ Run order: read → smc-write → pcie (no separate smc-attach).
   not return, power-cycle to `Running proxy`.
 - TTY: fix the usbmodem…43 logger (EXP2414 captured nothing) and start it before
   invocation 1.
+
+---
+
+## Tool v4 note (offline, 2026-11-14; not used by the scheduled WBT000c run)
+
+- `gate()` now derives the APCIE bases from the live ADT instead of trusting the
+  machine row.
+  - Source: `/arm-io/apcie` `reg[]` translated through `/arm-io` ranges, with the m1n1
+    `pcie.c` layout (shared regs by compatible: `apcie,t8103` → 6; then per-port
+    blocks, first entry = port config; `pcie.c:157,329,337`).
+  - It refuses (`GATE_REFUSED`, nothing written) if the row's `ecam_base`, `rc_base`
+    or `port_base` differs.
+  - On the EXP2398 ADT: ECAM 0x690000000, RC 0x680000000, port 0 0x681000000 (21 regs,
+    3 ports, 5 per port).
+  - The row is now only a cross-check, as the PERST# GPIO address already was.
+- Evidence capture: at the proxy the m1n1 console arrives as `TTY>` lines in the
+  proxyclient's stdout, not on the secondary usbmodem…43 endpoint.  Tee the tool's
+  stdout into the evidence dir; it already prints the flushed STEP lines.

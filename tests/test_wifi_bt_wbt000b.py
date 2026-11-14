@@ -42,7 +42,7 @@ def fn(phandle, op, *args):
 
 
 def synthetic(reg_on_args=(0x67503064, 0x800000), op="pKW4", extra_consumer=False,
-              perst_pin=152):
+              perst_pin=152, port_base_shift=0):
     smcpmu = ([("name", b"smc-pmu\0"), ("AAPL,phandle", struct.pack("<I", 0x97))], [])
     nub = ([("name", b"iop-smc-nub\0")], [smcpmu])
     smc = ([("name", b"smc\0")], [nub])
@@ -50,12 +50,19 @@ def synthetic(reg_on_args=(0x67503064, 0x800000), op="pKW4", extra_consumer=Fals
              ("reg", struct.pack("<QQ", 0x3C100000, 0x100000))], [])
     bridge = ([("name", b"pci-bridge0\0"),
                ("function-perst", fn(0x6a, "GPIO", perst_pin, 0))], [])
-    apcie = ([("name", b"apcie\0")], [bridge])
+    apcie_regs = [0x690000000, 0x680000000, 0x680080000, 0x6800C0000, 0x68C000000, 0x3D2BC000]
+    for port in range(3):
+        base = port_base_shift + 0x681000000 + port * 0x1000000
+        apcie_regs += [base, base + 0x10000, 0x680084000 + port * 0x4000, 0x6800C8000, base + 0xC000]
+    apcie = ([("name", b"apcie\0"), ("compatible", b"apcie,t8103\0"),
+              ("#ports", struct.pack("<I", 3)),
+              ("reg", b"".join(struct.pack("<QQ", a, 0x4000) for a in apcie_regs))], [bridge])
     other = []
     if extra_consumer:
         other = [([("name", b"other\0"),
                    ("function-enable", fn(0x97, "pKW4", 0x67503064, 0x800000))], [])]
-    arm = ([("name", b"arm-io\0"), ("ranges", struct.pack("<QQQ", 0, 0x200000000, 0x100000000))],
+    arm = ([("name", b"arm-io\0"), ("ranges", struct.pack("<QQQ", 0, 0x200000000, 0x100000000) +
+                                              struct.pack("<QQQ", 0x600000000, 0x600000000, 0x100000000))],
            [smc, gpio, apcie] + other)
     amfm = ([("name", b"amfm\0"), ("function-reg_on", fn(0x97, op, *reg_on_args))], [])
     return adt_raw.parse(build(([("name", b"device-tree\0")], [arm, amfm])))
@@ -148,12 +155,27 @@ class Wbt000bV2(unittest.TestCase):
             "wrong op": synthetic(op="pKW2"),
             "second consumer": synthetic(extra_consumer=True),
             "perst moved": synthetic(perst_pin=153),
+            "port base moved in the ADT": synthetic(port_base_shift=0x100000),
         }
         for why, nodes in cases.items():
             for mode in wb.MODES:
                 r, _, made, p, _ = self.go(mode, nodes=nodes)
                 self.assertEqual(r["verdict"], "GATE_REFUSED", (why, mode))
                 self.assertEqual((made, p.calls, p.writes), ([], [], []), (why, mode))
+
+    def test_row_bases_must_match_the_live_adt(self):
+        for key in ("ecam_base", "rc_base", "port_base"):
+            row = copy.deepcopy(ROW)
+            row["pcie"][key] = hex(int(row["pcie"][key], 16) + 0x1000)
+            r, _, made, p, _ = self.go("link", row=row)
+            self.assertEqual((r["verdict"], made, p.writes), ("GATE_REFUSED", [], []), key)
+
+    def test_apcie_bases_from_adt(self):
+        b = adt_raw.apcie_bases(synthetic(), "/arm-io/apcie", 0)
+        self.assertEqual((b["ecam_base"], b["rc_base"], b["port_base"]),
+                         (0x690000000, 0x680000000, 0x681000000))
+        self.assertEqual(adt_raw.apcie_bases(synthetic(), "/arm-io/apcie", 2)["port_base"],
+                         0x683000000)
 
     def test_charging_key_refused(self):
         row = copy.deepcopy(ROW)

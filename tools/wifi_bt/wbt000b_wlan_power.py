@@ -55,7 +55,7 @@ MACHINES = ROOT / "config/wireless-machines.json"
 GPIO_DATA, GPIO_MODE_SHIFT, GPIO_MODE_MASK = 0x1, 1, 0x7
 SMC_EP = 0x20
 MODES = ("read", "smc-attach", "smc-write", "pcie", "pcie-up", "perst-release", "link")
-TOOL_VERSION = 3
+TOOL_VERSION = 4
 PORT_LTSSMCTL, PORT_LTSSMCTL_START = 0x80, 0x1   # Asahi pcie-apple.c:64-65
 PORT_STATUS_RUN = 0x1                            # m1n1 pcie.c APCIE_PORT_STATUS_RUN
 
@@ -131,7 +131,16 @@ def gate(row: dict, nodes: dict) -> dict:
     pf = adt_raw.function(nodes, ppath, pprop)
     if not pf or pf["provider"] != pe["gpio_node"] or pf["args"][:1] != [pe["pin"]]:
         raise GateRefused(f"live PERST function {pf} differs from the row")
-    return {"key": key, "value": value, "consumer": f"{path} {prop}", "perst": pf}
+    pc = row["pcie"]
+    try:
+        live = adt_raw.apcie_bases(nodes, pc["controller"], int(pc["port"]))
+    except (KeyError, ValueError) as e:
+        raise GateRefused(f"APCIE bases not derivable from the live ADT: {e}")
+    for k in ("ecam_base", "rc_base", "port_base"):
+        if live[k] != int(pc[k], 16):
+            raise GateRefused(f"row {k} {pc[k]} != live ADT {live[k]:#x}")
+    return {"key": key, "value": value, "consumer": f"{path} {prop}", "perst": pf,
+            "apcie": {k: (hex(v) if isinstance(v, int) else v) for k, v in live.items()}}
 
 
 def read_facts(p, row, nodes) -> dict:
