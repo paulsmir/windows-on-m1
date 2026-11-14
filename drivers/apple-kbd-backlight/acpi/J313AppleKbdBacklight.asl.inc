@@ -87,7 +87,7 @@ Device (KBDL)
     {
         Return (Package ()
         {
-            2,
+            3,
             1,
             0,
             16384,
@@ -100,7 +100,9 @@ Device (KBDL)
             280000,
             1000,
             115000,
-            10000
+            10000,
+            0,
+            100
         })
     }
     Method (_PS0, 0, Serialized)

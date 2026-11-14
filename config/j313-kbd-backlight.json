@@ -1,5 +1,5 @@
 {
-  "contract_version": 2,
+  "contract_version": 3,
   "machine": "j313",
   "model": "MacBook Air (M1, 2020)",
   "soc": "t8103",
@@ -21,7 +21,8 @@
     "ps_register": "0x23b7001e0",
     "active_state": 15,
     "pwrgate_state": 0,
-    "poll_limit_ms": 100
+    "poll_limit_ms": 100,
+    "owner": "acpi"
   },
   "policy": {
     "max_duty_permille": 700,

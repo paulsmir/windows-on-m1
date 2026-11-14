@@ -49,6 +49,10 @@ int kbdbl_config_validate(const struct kbdbl_config *c)
         return KBDBL_ERANGE;
     if (c->idle_timeout_s > 3600)
         return KBDBL_ERANGE;
+    if (c->power_owner > KBDBL_POWER_OWNER_DRIVER)
+        return KBDBL_EUNSUPPORTED;
+    if (c->ps_poll_ms == 0 || c->ps_poll_ms > 1000)
+        return KBDBL_ERANGE;
     period = kbdbl_period_cycles(c);
     if (period < KBDBL_PERIOD_MIN)
         return KBDBL_ERANGE;
@@ -105,6 +109,17 @@ int kbdbl_pmgr_ps_raw_valid(uint32_t raw)
     if (raw & (KBDBL_PMGR_PS_UNDOCUMENTED_MASK | KBDBL_PMGR_PS_FORBIDDEN_MASK))
         return 0;
     return 1;
+}
+
+int kbdbl_pmgr_ps_target_write(uint32_t raw, uint32_t target, uint32_t *value)
+{
+    if (!value || !kbdbl_pmgr_ps_raw_valid(raw))
+        return KBDBL_EINVAL;
+    if (target != KBDBL_PMGR_PS_PWRGATE && target != 0x4u &&
+        target != KBDBL_PMGR_PS_ACTIVE)
+        return KBDBL_EINVAL;
+    *value = kbdbl_pmgr_ps_request(raw, target);
+    return KBDBL_OK;
 }
 
 int kbdbl_power_ok(uint32_t psta, int raw_known, uint32_t raw)
@@ -241,6 +256,8 @@ int kbdbl_config_from_words(const uint32_t *w, size_t count,
     g->height_um = w[KBDBL_KCFG_HEIGHT_UM];
     g->depth_um = w[KBDBL_KCFG_DEPTH_UM];
     g->update_interval_us = w[KBDBL_KCFG_UPDATE_INTERVAL_US];
+    c->power_owner = w[KBDBL_KCFG_POWER_OWNER];
+    c->ps_poll_ms = w[KBDBL_KCFG_PS_POLL_MS];
     if (kbdbl_config_validate(c) != KBDBL_OK)
         return KBDBL_EUNSUPPORTED;
     return geometry_valid(g) ? KBDBL_OK : KBDBL_ERANGE;

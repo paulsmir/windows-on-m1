@@ -267,6 +267,26 @@ class WindowsPackageTests(unittest.TestCase):
         device = (DRIVER / "windows/src/device.c").read_text()
         self.assertIn("kbdbl_power_ok(psta, receipt_count == 4, receipt[3])", device)
 
+    def test_driver_power_variant(self):
+        """Fix branch (ii): PS word as a 4-byte _CRS resource, no ACPI power methods."""
+        drv = kc.load("j313").with_power_owner("driver")
+        asl = kc.render_asl(drv)
+        self.assertEqual(asl.count("QWordMemory"), 2)
+        self.assertIn("0x00000002350440000"[:0] + "0x000000023B7001E0, 0x000000023B7001E3", asl)
+        for absent in ("OperationRegion", "_PS0", "_PS3", "_PSC", "PSTA", "PSTH"):
+            self.assertNotIn(absent, asl)
+        self.assertEqual(drv.kcfg_words()[-2:], [1, drv.poll_limit_ms])
+        self.assertEqual(kc.asl_path(drv).parent.name, "driver-power")
+        self.assertEqual(kc.asl_path(drv).read_text(), asl)
+        device = (DRIVER / "windows/src/device.c").read_text()
+        power = device[device.index("static BOOLEAN KbdblDriverPowerSet("):]
+        power = power[:power.index("\n}\n")]
+        # Exactly one write, and only after the trusted-read computation.
+        self.assertEqual(power.count("WRITE_REGISTER_ULONG"), 1)
+        self.assertLess(power.index("kbdbl_pmgr_ps_target_write"), power.index("WRITE_REGISTER_ULONG"))
+        entry = device[device.index("NTSTATUS KbdblEvtD0Entry("):]
+        self.assertIn("if (!context->HardwareFault && context->PsReg)", entry)
+
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):
             text = source.read_text()

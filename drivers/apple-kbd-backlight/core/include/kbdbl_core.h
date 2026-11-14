@@ -95,9 +95,13 @@ struct kbdbl_config {
     uint32_t default_level;     /* 0..255, used when nothing is persisted */
     uint32_t dim_percent;       /* level kept while the display is dimmed */
     uint32_t idle_timeout_s;    /* 0 = never switch off on keyboard idle */
+    uint32_t power_owner;       /* KBDBL_POWER_OWNER_* */
+    uint32_t ps_poll_ms;        /* PMGR ACTUAL poll limit, 1..1000 */
 };
 
-#define KBDBL_CONTRACT_VERSION 2u
+#define KBDBL_CONTRACT_VERSION 3u
+#define KBDBL_POWER_OWNER_ACPI   0u   /* ACPI _PS0/_PS3 on the PS word */
+#define KBDBL_POWER_OWNER_DRIVER 1u   /* PS word is a _CRS resource */
 #define KBDBL_CLOCK_HZ_MIN     1000000u
 #define KBDBL_CLOCK_HZ_MAX     200000000u
 #define KBDBL_PWM_HZ_MIN       100u
@@ -113,7 +117,8 @@ enum kbdbl_kcfg_word {
     KBDBL_KCFG_MAX_DUTY_PERMILLE, KBDBL_KCFG_DEFAULT_LEVEL,
     KBDBL_KCFG_DIM_PERCENT, KBDBL_KCFG_IDLE_TIMEOUT_S,
     KBDBL_KCFG_WIDTH_UM, KBDBL_KCFG_HEIGHT_UM, KBDBL_KCFG_DEPTH_UM,
-    KBDBL_KCFG_UPDATE_INTERVAL_US, KBDBL_KCFG_WORDS
+    KBDBL_KCFG_UPDATE_INTERVAL_US, KBDBL_KCFG_POWER_OWNER,
+    KBDBL_KCFG_PS_POLL_MS, KBDBL_KCFG_WORDS
 };
 
 struct kbdbl_geometry;
@@ -139,6 +144,11 @@ int kbdbl_level_to_cycles(const struct kbdbl_config *config, uint32_t level,
 uint32_t kbdbl_pmgr_ps_request(uint32_t current, uint32_t target_state);
 uint32_t kbdbl_pmgr_ps_actual(uint32_t value);
 int kbdbl_pmgr_ps_raw_valid(uint32_t raw);
+
+/* Driver-owned power: the value to write for TARGET 'target' (0x0, 0x4 or
+ * 0xF) merged into a trusted read 'raw'.  KBDBL_EINVAL for an untrusted
+ * read or another target: then nothing may be written. */
+int kbdbl_pmgr_ps_target_write(uint32_t raw, uint32_t target, uint32_t *value);
 
 /* MMIO to the PWM block is allowed only if ACPI reported the block active
  * (psta == 0xF) and the raw PS register it returned is a trusted read whose

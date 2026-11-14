@@ -27,13 +27,14 @@ def main(argv: list[str] | None = None) -> int:
     for machine in args.machine or kc.machines():
         contract = kc.load(machine)
         kc.check_against_adt(contract)
-        path, text = kc.asl_path(contract), kc.render_asl(contract)
-        if args.check:
-            if not path.exists() or path.read_text() != text:
-                stale.append(path)
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+        for variant in kc.variants(contract):
+            path, text = kc.asl_path(variant), kc.render_asl(variant)
+            if args.check:
+                if not path.exists() or path.read_text() != text:
+                    stale.append(path)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
     for path in stale:
         print(f"stale: {path.relative_to(kc.ROOT)}", file=sys.stderr)
     return 1 if stale else 0

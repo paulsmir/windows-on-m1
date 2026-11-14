@@ -24,6 +24,8 @@ static struct kbdbl_config sample(void)
     c.default_level = 90u;
     c.dim_percent = 50u;
     c.idle_timeout_s = 30u;
+    c.power_owner = KBDBL_POWER_OWNER_ACPI;
+    c.ps_poll_ms = 100u;
     return c;
 }
 
@@ -49,6 +51,10 @@ static void test_config(void)
     c = sample(); c.default_level = 256;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
     c = sample(); c.dim_percent = 101;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
+    c = sample(); c.power_owner = 2;
+    CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
+    c = sample(); c.ps_poll_ms = 0;
     CHECK(kbdbl_config_validate(&c) == KBDBL_ERANGE);
     CHECK(kbdbl_config_validate(NULL) == KBDBL_EINVAL);
 }
@@ -102,6 +108,15 @@ static void test_pmgr(void)
     CHECK(!kbdbl_power_ok(0xF, 1, 0x00000244u));         /* nibble disagrees */
     CHECK(!kbdbl_power_ok(KBDBL_PS_INVALID, 1, 0x000000FFu));
     CHECK(!kbdbl_power_ok(0x4, 1, 0x00000244u));
+    {
+        uint32_t v = 0;
+        CHECK(kbdbl_pmgr_ps_target_write(0x00000244u, 0xF, &v) == KBDBL_OK && v == 0x0000024Fu);
+        CHECK(kbdbl_pmgr_ps_target_write(0x000002FFu, 0x0, &v) == KBDBL_OK && v == 0x000002F0u);
+        v = 0x1234;
+        CHECK(kbdbl_pmgr_ps_target_write(0xFFFFFFFFu, 0xF, &v) == KBDBL_EINVAL && v == 0x1234);
+        CHECK(kbdbl_pmgr_ps_target_write(0x00000244u, 0x5, &v) == KBDBL_EINVAL);
+        CHECK(kbdbl_pmgr_ps_target_write(0x80000244u, 0xF, &v) == KBDBL_EINVAL);
+    }
     CHECK(kbdbl_pmgr_ps_request(0x000000F0u, KBDBL_PMGR_PS_PWRGATE) == 0xF0u);
     CHECK(kbdbl_pmgr_ps_request(0x10000300u, KBDBL_PMGR_PS_ACTIVE) == 0x1000030Fu);
     CHECK(kbdbl_pmgr_ps_actual(0x000000F0u) == KBDBL_PMGR_PS_ACTIVE);
@@ -184,7 +199,8 @@ static void test_ip_and_kcfg(void)
     struct kbdbl_geometry g;
     uint32_t w[KBDBL_KCFG_WORDS] = {
         KBDBL_CONTRACT_VERSION, KBDBL_PWM_IP_S5L8920X_FPWM, 0, 0x4000,
-        24000000u, 25000u, 700u, 90u, 50u, 0u, 280000u, 1000u, 115000u, 10000u
+        24000000u, 25000u, 700u, 90u, 50u, 0u, 280000u, 1000u, 115000u, 10000u,
+        KBDBL_POWER_OWNER_DRIVER, 100u
     };
     const struct kbdbl_pwm_ip *ip = kbdbl_pwm_ip_find(KBDBL_PWM_IP_S5L8920X_FPWM);
 
@@ -199,6 +215,7 @@ static void test_ip_and_kcfg(void)
 
     CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS, &out, &g) == KBDBL_OK);
     CHECK(out.clock_hz == 24000000u && out.max_duty_permille == 700u);
+    CHECK(out.power_owner == KBDBL_POWER_OWNER_DRIVER && out.ps_poll_ms == 100u);
     CHECK(g.width_um == 280000u && g.update_interval_us == 10000u);
     CHECK(kbdbl_config_from_words(w, KBDBL_KCFG_WORDS - 1, &out, &g) == KBDBL_ESHORT);
     w[KBDBL_KCFG_VERSION] = 1;                     /* old contract */

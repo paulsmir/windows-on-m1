@@ -334,21 +334,42 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
     context->State.user_level = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
         context->Config.default_level, KBDBL_LEVEL_MAX);
 
+    ULONG pwm_windows = 0, ps_windows = 0;
+
     for (index = 0; index < count; index++) {
         descriptor = WdfCmResourceListGetDescriptor(Translated, index);
         if (!descriptor || descriptor->Type != CmResourceTypeMemory)
             continue;
         memories++;
-        context->FpwmPhysical = descriptor->u.Memory.Start;
-        context->FpwmLength = descriptor->u.Memory.Length;
+        if (descriptor->u.Memory.Length == context->Config.mmio_size) {
+            pwm_windows++;
+            context->FpwmPhysical = descriptor->u.Memory.Start;
+            context->FpwmLength = descriptor->u.Memory.Length;
+        } else if (descriptor->u.Memory.Length == sizeof(ULONG)) {
+            ps_windows++;
+            context->PsPhysical = descriptor->u.Memory.Start;
+        }
     }
-    /* Exactly one window of the size the PWM IP requires; its address is
-     * the machine's business (ACPI _CRS). */
-    if (memories != 1 || context->FpwmLength != context->Config.mmio_size)
+    /* ACPI-owned power: exactly the PWM window.  Driver-owned power: the PWM
+     * window plus the 4-byte PMGR PS word.  Addresses are the machine's
+     * business (ACPI _CRS); the shape must match KCFG. */
+    if (pwm_windows != 1 ||
+        (context->Config.power_owner == KBDBL_POWER_OWNER_ACPI &&
+         (memories != 1 || ps_windows != 0)) ||
+        (context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER &&
+         (memories != 2 || ps_windows != 1)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     context->Fpwm = (volatile ULONG *)MmMapIoSpaceEx(context->FpwmPhysical,
         context->FpwmLength, PAGE_READWRITE | PAGE_NOCACHE);
-    return context->Fpwm ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    if (!context->Fpwm)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (ps_windows) {
+        context->PsReg = (volatile ULONG *)MmMapIoSpaceEx(context->PsPhysical,
+            sizeof(ULONG), PAGE_READWRITE | PAGE_NOCACHE);
+        if (!context->PsReg)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS KbdblEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
@@ -361,7 +382,43 @@ NTSTATUS KbdblEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         MmUnmapIoSpace((PVOID)context->Fpwm, context->FpwmLength);
         context->Fpwm = NULL;
     }
+    if (context->PsReg) {
+        MmUnmapIoSpace((PVOID)context->PsReg, sizeof(ULONG));
+        context->PsReg = NULL;
+    }
     return STATUS_SUCCESS;
+}
+
+/*
+ * Driver-owned power (KCFG power_owner = driver): set TARGET[3:0] of the
+ * PMGR PS word, merged into a trusted read, and poll ACTUAL.  Writes nothing
+ * if the read is untrusted (all-ones, undocumented bits, RESET/DEV_DISABLE).
+ * PASSIVE_LEVEL, no lock held.  Returns TRUE when ACTUAL == Target.
+ */
+static BOOLEAN KbdblDriverPowerSet(PKBDBL_DEVICE_CONTEXT Context, ULONG Target,
+                                   PULONG Before, PULONG After)
+{
+    LARGE_INTEGER delay;
+    uint32_t value = 0;
+    ULONG raw, i;
+
+    raw = READ_REGISTER_ULONG(Context->PsReg);
+    *Before = raw;
+    *After = raw;
+    if (kbdbl_pmgr_ps_target_write(raw, Target, &value) != KBDBL_OK)
+        return FALSE;
+    WRITE_REGISTER_ULONG(Context->PsReg, value);
+    delay.QuadPart = -10000;            /* 1 ms */
+    for (i = 0; i <= Context->Config.ps_poll_ms; i++) {
+        raw = READ_REGISTER_ULONG(Context->PsReg);
+        *After = raw;
+        if (!kbdbl_pmgr_ps_raw_valid(raw))
+            return FALSE;
+        if (kbdbl_pmgr_ps_actual(raw) == Target)
+            return TRUE;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return FALSE;
 }
 
 NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
@@ -376,11 +433,26 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     ULONG receipt[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0xFFFFFFFFu };
     ULONG receipt_count = 0;
 
-    status = KbdblEvaluatePsta(Device, &psta);
-    /* Power-up receipt recorded by _PS0 itself (raw PS before/after). */
-    if (!NT_SUCCESS(KbdblEvaluatePackage(Device, "PSTH", receipt, 4, &receipt_count)) ||
-        receipt_count != 4)
-        receipt[0] = receipt[1] = receipt[3] = 0xFFFFFFFFu;
+    if (context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER) {
+        /* The driver powers its own leaf domain; never retry after a fault. */
+        status = STATUS_SUCCESS;
+        psta = KBDBL_PS_INVALID;
+        if (!context->HardwareFault && context->PsReg) {
+            (VOID)KbdblDriverPowerSet(context, KBDBL_PMGR_PS_ACTIVE,
+                                      &receipt[0], &receipt[1]);
+            receipt[2] = ++context->DriverPs0Count;
+            receipt[3] = receipt[1];
+            receipt_count = 4;
+            if (kbdbl_pmgr_ps_raw_valid(receipt[1]))
+                psta = kbdbl_pmgr_ps_actual(receipt[1]);
+        }
+    } else {
+        status = KbdblEvaluatePsta(Device, &psta);
+        /* Power-up receipt recorded by _PS0 itself (raw PS before/after). */
+        if (!NT_SUCCESS(KbdblEvaluatePackage(Device, "PSTH", receipt, 4, &receipt_count)) ||
+            receipt_count != 4)
+            receipt[0] = receipt[1] = receipt[3] = 0xFFFFFFFFu;
+    }
     WdfSpinLockAcquire(context->Lock);
     context->PowerState = psta;
     context->PsBeforePs0 = receipt[0];
@@ -426,6 +498,12 @@ NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     context->ProgrammedLevel = 0;
     context->State.in_d0 = 0;
     WdfSpinLockRelease(context->Lock);
+    /* Driver-owned power: gate the leaf domain after the PWM stopped. */
+    if (context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER &&
+        context->PsReg && !context->HardwareFault) {
+        ULONG before, after;
+        (VOID)KbdblDriverPowerSet(context, KBDBL_PMGR_PS_PWRGATE, &before, &after);
+    }
     return STATUS_SUCCESS;
 }
 

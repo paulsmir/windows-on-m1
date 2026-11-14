@@ -20,6 +20,9 @@ typedef struct _KBDBL_DEVICE_CONTEXT {
     volatile ULONG *Fpwm;           /* FPWM1 MMIO, mapped in PrepareHardware */
     PHYSICAL_ADDRESS FpwmPhysical;
     SIZE_T FpwmLength;
+    volatile ULONG *PsReg;          /* PMGR PS word, driver-owned power only */
+    PHYSICAL_ADDRESS PsPhysical;
+    ULONG DriverPs0Count;
 
     struct kbdbl_config Config;
     struct kbdbl_geometry Geometry;
