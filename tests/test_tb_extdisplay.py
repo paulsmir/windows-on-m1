@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -427,6 +428,71 @@ class Stage1bAtcPhyTests(unittest.TestCase):
         self.assertEqual((result["request_ret"], result["verdict"]), (-1001, "FAIL"))
         with self.assertRaises(SystemExit):
             s1b.plan_from_s0c({"after": {"0x1a": "00000010", "0x5f": "00000000"}})
+
+
+class Stage1cDcpextConnectTests(unittest.TestCase):
+    S1B = {"verdict": "PASS", "atc_instance": 1, "mode": 3, "pin": "D"}
+    M1N1_HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dcpext.h"
+
+    def _fake(self, **over):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        vals = {name: 0 for name, _ in s1c.FIELDS}
+        vals.update(version=1, stage=s1c.STAGE_DONE, pipe=0, atc_instance=1, dcp_output=1,
+                    max_lanes=2, pump_ms=3000, activate_calls=1, lane_calls=1, last_lanes=2,
+                    rate_calls=1, last_rate_mbps=5400)
+        vals.update(over)
+        raw = struct.pack(s1c.RESULT_FMT, *[vals[n] for n, _ in s1c.FIELDS])
+        mem, calls = {}, []
+
+        def alloc(size):
+            return 0x10000
+
+        def request(op, pipe, atc, ms, buf):
+            calls.append((op, pipe, atc, ms, buf))
+            mem[buf] = raw
+            return 0
+
+        def readmem(addr, size):
+            return mem[addr][:size]
+
+        return s1c, request, readmem, alloc, calls
+
+    def test_pass_on_pin_d_port1(self):
+        s1c, request, readmem, alloc, calls = self._fake()
+        contract = json.loads(CONTRACT.read_text())
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        self.assertEqual(calls, [(0x1402, 0, 1, 3000, 0x10000)])
+        self.assertEqual(out["remote_port_word"], "0x8010")
+        self.assertEqual(out["verdict"], "PASS")
+        self.assertTrue(out["observed"]["ap_link_rate"])
+        self.assertFalse(out["observed"]["iboot_hpd_with_modes"])
+
+    def test_failures_name_the_unknown(self):
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, _ = self._fake(connect_ret=-1)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        self.assertEqual(out["verdict"], "FAIL")
+        self.assertIn("U5", " ".join(out["problems"]))
+        s1c, request, readmem, alloc, _ = self._fake(stage=7, error=-2, max_lanes=0)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        self.assertIn("stopped at PHY", " ".join(out["problems"]))
+        with self.assertRaises(SystemExit):
+            s1c.run(request, readmem, alloc, contract, 1, {"verdict": "FAIL"}, 3000)
+
+    def test_result_layout_matches_m1n1_header(self):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        self.assertEqual(s1c.RESULT_SIZE, 23 * 4)
+        if not self.M1N1_HEADER.exists():
+            self.skipTest("TBX m1n1 worktree not present")
+        text = self.M1N1_HEADER.read_text()
+        body = text[text.index("struct tbx_dcpext_result {"):text.index("};", text.index("struct tbx_dcpext_result {"))]
+        names = re.findall(r"^\s+[su]32 (\w+);", body, re.M)
+        trace = (ROOT / ".local/m1n1-wt-tbx-atcphy/src/dcp/dptx_phy.h").read_text()
+        tbody = trace[trace.index("struct dptx_phy_trace {"):trace.index("};", trace.index("struct dptx_phy_trace {"))]
+        names += re.findall(r"^\s+[su]32 (\w+);", tbody, re.M)
+        self.assertEqual(names, [n for n, _ in s1c.FIELDS])
+        stages = re.findall(r"TBX_DCPEXT_ST_(\w+) = (\d+)", text)
+        self.assertEqual([n for n, _ in stages], list(s1c.STAGES))
 
 
 class DocumentTests(unittest.TestCase):

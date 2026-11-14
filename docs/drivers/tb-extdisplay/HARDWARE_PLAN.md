@@ -255,6 +255,19 @@ WHY THIS HYPOTHESIS:
   (built on the Mac with clang + /tmp/agx-lld-dir lld; `librust.a` reused
   from `.local/build-worktrees/exp242-m1n1`, sha256 08a72764…bf29b, because
   `cargo` is not installed; rust/ unchanged since fb28c696 in both trees).
+* Image correction (2026-11-14, before any run): b2595a19 is wider than the
+  bench. It carries the whole USB line (hv.c, observer, hv_usb_typec, the
+  tps6598x fix in the default usb_init path, the kboot_atc refactor) and
+  lacks the RQ-2 commits. The narrow replacement is m1n1 `tbx/bench-atc` =
+  bench 4215928f + a29b77bc (atcphy import) + d4b62694 (API names) +
+  85a73e90 (op 0x1400/0x1401), built with the bench flags
+  (`AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1
+  AGX_SCANOUT_TWO_LAYERS=1`); reference macho sha256 09383276…943274
+  (local build, reused librust.a; the executor rebuilds). TBX-S1c needs
+  the PHY in DP mode in the same boot, so the slot can run S1b and S1c in
+  one session on the S1c image a2bb4c7b (`tbx/bench-atc` + S1c commit):
+  for S1b it differs from 85a73e90 only in that op 0x1400 takes its PHY
+  object from the shared `atcphy_adt_get()` cache (same creation call).
 * Tool: `tools/tb_extdisplay/stage1b_atcphy_dp.py`, sha256
   ce46537fe0d862d173ac92e6c452d6cb833d82efd0d56a1f9c9cb7a147622e8f.
 * Order in one proxy session (operator: dock + monitor on port 1 / left-front):
@@ -286,18 +299,75 @@ WHY THIS HYPOTHESIS:
 * Open for this step: U13 (tunable/eFuse order) - a mismatch would show as
   lane quality at TBX-S1c, not here.
 
-### TBX-S1c - DPTX connect on dcpext (outline, needs one m1n1 change first)
+## TBX-S1c - DPTX connect on dcpext through the ATC PHY (proxy, no guest)
 
-Next single variable after S1b: boot `dcpext` (as TBX-S1a), route
-`atc1-dpxbar` to DFP port 0, open `dcpdptx-port-epic0`, CONNECT with remote
-port 0x8010 (core 0, atc 1, die 0), REQUEST_DISPLAY, SET_HPD 1, and service
-the firmware's AP calls. Prerequisite: m1n1's `dcp/dptx_port_ep.c` calls a
-concrete lpdptx `dptx_phy_*`; it needs a small backend interface
-(activate, set_active_lane_count, set_link_rate, dcp_output) with an ATC
-backend mapping to `atcphy_dp_lanes` / `atcphy_dp_set_link_rate` / the ATC
-instance, plus a J313 entry for `dcpext`/`dart-dcpext`/`dart-dispext0` in
-`display.c`. Checkpoint: VALIDATE_CONNECTION echo, AP calls activate ->
-lane count -> link rate -> set active lanes, DCP hot-plug with modes.
+Design and the panel-path proof: `S1C_DPTX_BACKEND.md`.
+
+* Hypothesis: after TBX-S1b (ATC1 PHY in USB3+DP, pin D) in the same boot,
+  the `dcpext` firmware accepts a DPTX CONNECT to remote port `0x8010`
+  (m1n1 C encoding: core 0, DFP = ATC 1, die 0, connected bit 15), echoes
+  the word back with `unk 0x100`, accepts REQUEST_DISPLAY and SET_HPD 1,
+  and our ATC DPTX backend answers its PHY AP calls (max lanes 2).
+
+WHY THIS HYPOTHESIS:
+1. TBX-S1a (EXP2397 rerun) booted `dcpext` at the proxy and saw
+   `dcpdptx-port-epic0/1` on endpoint 0x2a and `disp0-service` on 0x23: the
+   services this step talks to are running.
+2. m1n1's C DPTX code (`dptx_port_ep.c`) is the path m1n1 uses for the
+   same firmware family on M2 machines (HDMI through `dcpext` and a
+   standalone PHY); only the PHY behind it changes here. The proxyclient
+   experiment uses another remote-port encoding (U5); the firmware's echo
+   check in `dptxport_connect` tells the two apart.
+3. Asahi's atc.c DP phy_ops define the PHY side completely for this mode:
+   lanes fixed by the alt mode (2 for USB3+DP), link rate via
+   `atcphy_dp_configure`; that is what the ATC backend implements
+   (host test `dptx_phy_test`).
+
+* Single variable: one m1n1 request, P_TBX_DCPEXT_CONNECT (0x1402), in a
+  session where TBX-S1b has just returned PASS.
+* Image: m1n1 `tbx/bench-atc` a2bb4c7b = 85a73e90 + the S1c commit
+  (33 files vs bench 4215928f; panel objects `dcp.o`/`display.o`
+  disassemble identically), bench flags as S1b. Local reference macho
+  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c-a2bb4c7b.macho`,
+  sha256 69e23bb599c2d383a70ad920e1e1b252dc57cd69bb883adafba164f34355c777
+  (reused librust.a as S1b; the executor rebuilds and records its own hash).
+* Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
+  ceb67789b9da0188da06a630f217f864ed20a91d549709382d59a83bdfff547a.
+* Order in one proxy session (dock + monitor on port 1 / left-front):
+  1. chainload the S1c image;
+  2. TBX-S0c with the USB session's tool -> port 1 attached;
+  3. TBX-S1b: `stage1b_atcphy_dp.py --port 1 --s0c-json <step 2> -o .local/tbx/TBX-S1b/port1.json` -> PASS;
+  4. `PYTHONPATH=<tbx m1n1>/proxyclient python3 tools/tb_extdisplay/stage1c_dcpext_connect.py --port 1 --pump-ms 3000 -o .local/tbx/TBX-S1c/port1.json`;
+  5. port controller read once more with the USB session's tool.
+* Allowed writes (all inside the one request): PMGR power-on of `dcpext`
+  and `atc-phy1` (already on after S1b); `dart-dcpext` / `dart-dispext0`
+  initialisation keeping iBoot's page tables, plus mappings of firmware
+  segments iBoot left unmapped (count reported; a PMGR reset of
+  `DISPEXT_CPU0` only if that count is non-zero, as dcp_init does); ASC
+  boot of `dcpext` (RTKit), endpoints 0x24 (dpav), 0x2a (dptx port), 0x23
+  (iBoot); EPIC calls CONNECT, REQUEST_DISPLAY, SET_HPD 1, iBoot GET_HPD;
+  AP-call answers, of which only SET_LINK_RATE writes PHY registers
+  (`atcphy_dp_set_link_rate` on ATC1's lpdptx/core regions). Not touched:
+  the panel `dcp`, `dart-dcp`, `dart-disp0`, dcp.c state, the display
+  crossbars (no route is programmed: U16), the port controller.
+* Expected checkpoint (exit 0, verdict PASS): stage DONE, `max_lanes` 2,
+  DFP field 1, CONNECT echoed (`connect_ret` 0), REQUEST_DISPLAY and
+  SET_HPD 0. Recorded, not required: AP calls (activate / lane count /
+  link rate) and iBoot HPD with modes; without the crossbar route the
+  sink's AUX may be unreachable, which would leave those at zero.
+* Failure criterion: request return < 0 with `stage` naming the first
+  failing step, CONNECT not echoed (U5: the next step then uses the
+  proxyclient word `unit | port << 4 | 1 << 8`), proxy loss, panel change,
+  or the dock detaching.
+* Evidence: `.local/tbx/TBX-S1c/port1.json` (decoded result block), m1n1
+  console with the "TBX: dcpext ..." lines and DPTX-PORT prints, the
+  step-5 snapshot.
+* Recovery: full proxy reboot (`p.reboot()`), then the usual AT_PROXY
+  recovery. The op does no teardown and refuses a second call (-1100).
+* Next, by outcome: echo + AP link rate + modes -> TBX-S1 (mode set and a
+  swap); echo without AP calls -> crossbar route (U16, needs the Asahi
+  display-crossbar source or a macOS ioreg/trace of `AppleT8103ATCDPXBAR`);
+  no echo -> U5 alternative encoding.
 
 ---
 
