@@ -371,6 +371,95 @@ power domain `ps_atc1_usb`):
   * DP-in (USB4 tunnel) routes are the same op with the `atc-dpin` node
     as the DFP.
 
+### 3.9 EXP2418 (TBX-S1c) analysis: REQUEST_DISPLAY -110
+
+**Observed** (`.local/tbx/TBX-S1c/port1-recovered.json`, result v2):
+- stage DONE, no deadline, `max_lanes` 2;
+- CONNECT 0x8010 echoed with `unk` 0, so m1n1's `connect_ret` is -1 and the Asahi rule passes;
+- REQUEST_DISPLAY -110, SET_HPD 0;
+- one ACTIVATE, no lane-count or link-rate call;
+- iBoot HPD 0, no modes; `fw_mappings` 0.
+
+The host tool died on its own 3 s UART timeout (the op runs up to about
+17 s), so the guard's after-reads were not taken. The proxy stayed alive.
+
+**What -110 is.** `afk_epic_command` gives up after
+`AFK_EPIC_COMMAND_TIMEOUT_USEC` = 500 ms (m1n1 `src/afk.c:744`) and
+returns -ETIMEDOUT.
+
+**Why our op hits it (ranked):**
+
+1. **AP calls are parked while a command waits.** This explains -110
+   itself.
+   * While `afk_epic_command` polls for the REQUEST_DISPLAY reply, every
+     non-reply message on the same endpoint goes to a one-message
+     deferred slot (`src/afk.c:671-674`; `afk_deferred_message.h`, a
+     single `valid` slot).
+   * It is answered only by a later `afk_epic_work`
+     (`src/afk.c:430-434` → `afk_epic_dispatch_deferred`, `src/afk.c:715`).
+   * A firmware that issues ACTIVATE while handling REQUEST_DISPLAY
+     therefore waits for us while we wait for it, until the 500 ms
+     timeout. Then the pump answers ACTIVATE, which fits
+     `activate_calls` = 1.
+   * The same pattern exists in m1n1's own M2 HDMI path, which ignores
+     the result: `dcp_dptx_connect` in `src/dcp/dptx_port_ep.c:539-541`,
+     then polls `dcp_ib_get_hpd` (`src/display.c:1222`, `:1248`).
+   * Asahi services AP calls in a separate context and also ignores the
+     REQUEST_DISPLAY return (`drivers/gpu/drm/apple/dcp.c:383`); its AFK
+     call timeout is 1 s (`afk.c:951`).
+   * **Not proven yet:** the timing of the ACTIVATE was not recorded.
+     m1n1 709b939f adds the timestamps (result v3) to settle it.
+   * Second-order risk: two AP calls inside one wait would block the ring
+     (the slot is full, so the second message is left unread).
+2. **No display-crossbar route (U16).** This explains the missing AUX and
+   link training, not the -110.
+   * After ACTIVATE the firmware would read the sink's DPCD over AUX and
+     then configure the link. That produces SET_ACTIVE_LANE_COUNT (which
+     completes Asahi's `linkcfg_completion`, `dptxep.c:334`) and
+     SET_LINK_RATE. Neither came, and no HPD or modes either.
+   * The only difference between our op and Asahi's working ATC flow
+     (t600x HDMI on atcphy3) is the crossbar.
+   * Asahi puts the PHY in DP mode (typec mux, our S1b) and selects the
+     crossbar before CONNECT (`dcp.c:1263`, `mux_control_select` at
+     probe). The ATC ACTIVATE needs nothing more (`dptxep.c:474-491`,
+     nothing when `typec_mux` is set).
+   * m1n1's working M2 flow uses a standalone PHY with no crossbar.
+   * **Sufficient for "no AUX"; not needed for the -110**, which item 1
+     already explains. It would also block REQUEST_DISPLAY only if the
+     firmware holds that reply until the link is up; the v3 timing tells.
+3. **SET_HPD sent too early.** We send it right after REQUEST_DISPLAY.
+   Asahi sends it only after `linkcfg_completion` and only for a
+   DisplayPort connector (`dcp.c:387-399`); m1n1's M2 path never sends
+   it. Low to medium.
+4. **IOMFB endpoint not started.** Asahi starts IOMFB after iBoot/DPTX
+   and before any connect (`dcp.c:523-559`). m1n1's M2 flow works with
+   iBoot only. Low.
+5. **Pin D, 2 lanes.** The Asahi reference used DP state C (4 lanes).
+   atc.c supports USB3+DP, and GET_MAX_LANE_COUNT answers 2. Low.
+
+**Tool fixes:**
+* **Host timeout.** The host UART timeout is raised to the op deadline
+  (5 s + pump + 2 s) plus 15 s for the request and restored afterwards.
+* **Pending file and `--recover`.** Before sending, the tool writes
+  `<output>.pending.json` (result-buffer address, guard regions and both
+  before-reads). On any host failure it prints the `--recover` command
+  and exits 3. `--recover` (read-only, never resends) reads the result
+  block and takes the guard's after-reads in a new session.
+* **Verdict rule.** REQUEST_DISPLAY -110 is now an observation, not a
+  failure: Asahi and the m1n1 M2 path both ignore the return. Other
+  negative values still fail.
+* **S1c2 tool.** It gets the same pending/`--recover` mode.
+
+**Next step, one variable:** TBX-S1c2, the crossbar route, on m1n1
+709b939f, which is the route op plus the v3 timing. The timing is a
+diagnostic and does not change behaviour.
+
+If the route is the missing piece, the S1c measurement after it shows a
+SET_LINK_RATE (`t_rate_us` set) and SET_ACTIVE_LANE_COUNT, then iBoot HPD
+with modes. If it still shows only ACTIVATE, the next variable is item 1:
+answer parked AP calls inside the command wait (an m1n1 AFK change, with
+the panel proof).
+
 ### 3.5 Ownership
 
 | Concern | Owner |

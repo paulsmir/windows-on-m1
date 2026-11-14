@@ -96,7 +96,8 @@ def verify(r: dict, expected_base: int, expected_state: int) -> list:
     return p
 
 
-def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pipe: int = 0) -> dict:
+def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pipe: int = 0,
+        save_pending=None) -> dict:
     prt = contract["ports"][port]
     atc = prt["atc_phy"]["instance"]
     if s1b.get("verdict") != "PASS" or s1b.get("atc_instance") != atc:
@@ -106,6 +107,9 @@ def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pipe: int
     # UFP state as m1n1 computes it from the ADT (endpoint << 1 | port)
     expected_state = (contract["pipes"][pipe].get("ufp_index", 0) << 1) | dcp.get("dp_switch_ufp_port", 0)
     buf = alloc(RESULT_SIZE)
+    if save_pending:
+        save_pending({"port": port, "pipe": pipe, "atc_instance": atc, "buffer": "0x%x" % buf,
+                      "expected_base": expected_base, "expected_state": expected_state})
     ret = request(P_TBX_DPXBAR_ROUTE, pipe, atc, buf)
     ret = ret - (1 << 64) if ret >= (1 << 63) else ret
     r = decode(readmem(buf, RESULT_SIZE))
@@ -120,19 +124,49 @@ def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pipe: int
     return out
 
 
+def recover(readmem, pending: dict) -> dict:
+    """Read-only second session: decode the result block the op wrote."""
+    r = decode(readmem(int(pending["buffer"], 16), RESULT_SIZE))
+    problems = verify(r, pending["expected_base"], pending["expected_state"])
+    out = {k: pending[k] for k in ("port", "pipe", "atc_instance")}
+    out.update({"request_ret": None, "recovered": True, "problems": problems,
+                "verdict": "PASS" if not problems else "FAIL"})
+    r = dict(r)
+    for k in ("ctrl_before", "ctrl_after", "status_after"):
+        r[k] = ["0x%08x" % v for v in r[k]]
+    out["result"] = r
+    return out
+
+
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=1)
-    ap.add_argument("--s1b-json", required=True)
+    ap.add_argument("--s1b-json")
+    ap.add_argument("--recover", action="store_true",
+                    help="read-only: decode the result after a host timeout (<output>.pending.json)")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--contract", default=str(Path(__file__).resolve().parents[2] / "config/j313-tb-extdisplay.json"))
     args = ap.parse_args(argv)
 
     from m1n1.setup import p, u  # noqa: E402  (connects to the proxy)
 
-    contract = json.loads(Path(args.contract).read_text())
-    s1b = json.loads(Path(args.s1b_json).read_text())
-    result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b)
+    out_path = Path(args.output)
+    pending_path = out_path.with_name(out_path.name + ".pending.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.recover:
+        result = recover(p.iface.readmem, json.loads(pending_path.read_text()))
+    else:
+        if not args.s1b_json:
+            raise SystemExit("--s1b-json is required")
+        contract = json.loads(Path(args.contract).read_text())
+        s1b = json.loads(Path(args.s1b_json).read_text())
+        try:
+            result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b,
+                         save_pending=lambda d: pending_path.write_text(json.dumps(d) + "\n"))
+        except Exception as e:  # noqa: BLE001
+            print("host side failed after sending (%s); do NOT resend. Next: --recover"
+                  % type(e).__name__, flush=True)
+            return 3
     result["utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n")

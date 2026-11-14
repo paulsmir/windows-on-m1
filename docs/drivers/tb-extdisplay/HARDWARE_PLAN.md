@@ -422,7 +422,9 @@ WHY THIS HYPOTHESIS:
 ## TBX-S1c2 - display-crossbar route for ATC1, then the S1c measurement (proxy, no guest)
 
 Runs only after the TBX-S1c verdict, and only if S1c did not reach
-`CONNECT_AUX_MODES` without a route.
+`CONNECT_AUX_MODES` without a route. S1c result (EXP2418): CONNECT echoed
+(`unk` 0), REQUEST_DISPLAY -110, one ACTIVATE, no lane-count or link-rate
+call, no HPD or modes. Analysis in S1C_DPTX_BACKEND 3.9.
 
 * Hypothesis: routing UFP state 0 (`dispext0`, from `dcpext`'s
   `dp-switch-ufp-endpoint`/`-port`) to the native DP PHY input of
@@ -431,9 +433,12 @@ Runs only after the TBX-S1c verdict, and only if S1c did not reach
   S1c outcome, to AP calls and iBoot HPD with modes.
 
 WHY THIS HYPOTHESIS:
-1. S1c's outcome (to be filled from its ACTUAL) showed CONNECT accepted
-   without AUX traffic: the pipe and the PHY work, and the path between
-   them is missing.
+1. EXP2418: the firmware accepted CONNECT (echo 0x8010) and issued
+   ACTIVATE, then nothing: no SET_ACTIVE_LANE_COUNT or SET_LINK_RATE, which
+   follow the sink's DPCD read over AUX, and no HPD or modes after 3 s. The
+   pipe, the firmware and the PHY respond; the link to the sink does not.
+   The -110 is explained separately, by m1n1 parking AP calls during the
+   500 ms command wait (S1C_DPTX_BACKEND 3.9, item 1).
 2. The J313 ADT places a per-ATC crossbar between `dispext0` and
    `atc1-dpphy` (`dpxbar-parent`, `dp-switch-parent` links). Asahi's DCP
    driver selects that mux before CONNECT (`mux_control_select` at probe),
@@ -444,24 +449,35 @@ WHY THIS HYPOTHESIS:
 * Single variable (against the S1c slot): the crossbar route, one m1n1
   request P_TBX_DPXBAR_ROUTE (0x1403). The S1c op that follows is the
   measurement, unchanged.
-* Image: m1n1 `tbx/bench-atc` 5a11d6c2 = 5327f103 + the route op. The
-  executor rebuilds with the bench flags and checks
-  `git diff 5327f103..5a11d6c2`. Expected files: `src/tbx_dpxbar{,_plan}.{c,h}`,
-  `src/proxy.{c,h}`, `Makefile`, `tests/tbx_dpxbar_plan_test.c`,
-  `tests/run_host_tests.sh`. Panel objects `dcp.o`, `display.o` and
-  `rtkit.o` disassemble identically to 5327f103. Local reference macho
-  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c2-5a11d6c2.macho`,
-  sha256 ed5be87052b5cac724877c1770a69af266927529a547c4195e89b2af28bbefd7
+* Image: m1n1 `tbx/bench-atc` 709b939f = 5327f103 + 5a11d6c2 (route op)
+  + 709b939f (v3 timing stamps in the S1c result: diagnostic only, no
+  behaviour change). The executor rebuilds with the bench flags and checks
+  `git diff 5327f103..709b939f`. Expected files:
+  `src/tbx_dpxbar{,_plan}.{c,h}`, `src/tbx_dcpext.{c,h}`,
+  `src/dcp/dptx_phy.{c,h}`, `src/proxy.{c,h}`, `Makefile`,
+  `tests/tbx_dpxbar_plan_test.c`, `tests/dptx_phy_test.c`,
+  `tests/dptx_phy_host_shim.h`, `tests/run_host_tests.sh`. Panel objects
+  `dcp.o`, `display.o` and `rtkit.o` disassemble identically to 5327f103.
+  Local reference macho
+  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c2-709b939f.macho`,
+  sha256 d839ed5a9691b91d776531a36095b24cf0d23b94d7f877f0e73cfbedf22ff4f5
   (reused librust.a).
-* Tools: `tools/tb_extdisplay/stage1c2_dpxbar_route.py`, sha256
-  dec533bb3fd9e83a7c987cd5f4640017ce1289cc133324d68a7853e66ba97a78; the
-  S1c tool as above.
+* Tools:
+  - `tools/tb_extdisplay/stage1c2_dpxbar_route.py`, sha256
+    724d1a6a433b8019e7c4fe7f99a3114b948f42a5fde3f79aee80f6eb011c0a82;
+  - `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
+    c100f5a4703edd870682b046e8ca250f860308bb5df57f2fc921bdb1cbdcb8ea
+    (result v3; host timeout raised above the op deadline; writes
+    `<output>.pending.json` before sending).
+  - On a host-side failure after sending, both print the command and exit
+    3. Never resend; run the same command with `--recover` (read-only:
+    result block, and for S1c the guard's after-reads).
 * Order in one proxy session (dock + monitor on port 1):
   1. chainload the S1c2 image;
   2. TBX-S0c (USB session's tool);
   3. S1b precondition -> `.local/tbx/TBX-S1c2/s1b-precondition.json`, criterion as in S1c;
   4. only if step 3 is PASS: `stage1c2_dpxbar_route.py --port 1 --s1b-json .local/tbx/TBX-S1c2/s1b-precondition.json -o .local/tbx/TBX-S1c2/route.json`;
-  5. only if step 4 is PASS: the S1c tool (`--s1b-json` the same file, `-o .local/tbx/TBX-S1c2/connect.json`), with its panel guard;
+  5. only if step 4 is PASS: `stage1c_dcpext_connect.py --port 1 --s1b-json .local/tbx/TBX-S1c2/s1b-precondition.json --pump-ms 3000 -o .local/tbx/TBX-S1c2/connect.json` (panel guard included); after an exit 3, the same command with `--recover`;
   6. port controller read with the USB session's tool.
 * Allowed writes (step 4):
   - PMGR targets of `usb-drd1`'s power set: `ATC1_USB_AON`,
@@ -479,16 +495,24 @@ WHY THIS HYPOTHESIS:
 * Expected checkpoint: step 4 PASS, meaning stage DONE, base 0x50304c000,
   DFP 0, state 0, and every control bit of the plan present afterwards
   (selector fields 0/0, DFP/UFP enables, FIFO and output enables, clocks,
-  N clocks ungated, tunable 0). Step 5 then reports `CONNECT_AP_CALLS` or
-  `CONNECT_AUX_MODES`.
+  N clocks ungated, tunable 0). Step 5 then shows link training that
+  EXP2418 lacked: at least one SET_ACTIVE_LANE_COUNT or SET_LINK_RATE
+  (`rate_calls` > 0, `t_rate_us` set), ideally `CONNECT_AUX_MODES`. Recorded
+  either way: the v3 timing, i.e. whether `t_activate_us` falls inside
+  [`t_connect_us`, `t_request_done_us`] (AP call parked during the
+  REQUEST_DISPLAY wait) or after it. REQUEST_DISPLAY -110 alone is not a
+  failure.
 * Failure criterion:
   - Step 4 stops: `CHECK` means the DFP was already enabled (a route
     exists; record and stop); `CONFIG`/`POWER` means an ADT or PMGR
     failure.
   - A control bit is missing after the plan.
   - Proxy loss, or the panel guard stops in step 5.
-  - Step 5 still `CONNECT_NO_AUX`: the route is not the missing piece
-    (verdict rejected for this hypothesis).
+  - Step 5 still shows only ACTIVATE (no lane-count or link-rate call, no
+    modes), as in EXP2418: the route is not the missing piece and the
+    verdict rejects this hypothesis. The next single variable is then
+    answering parked AP calls inside the AFK command wait (S1C_DPTX_BACKEND
+    3.9, item 1), an m1n1 change with the panel proof.
 * Evidence: `route.json` (control registers before/after, status mirrors),
   `connect.json`, `s1b-precondition.json`, m1n1 console ("TBX: dpxbar
   ..." and "TBX: dcpext ..." lines).

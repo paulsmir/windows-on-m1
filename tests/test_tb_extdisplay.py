@@ -439,7 +439,9 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         vals = {name: 0 for name, _ in s1c.FIELDS}
         vals.update(stage=s1c.STAGE_DONE, pipe=0, atc_instance=1, dcp_output=1,
                     max_lanes=2, pump_ms=3000, activate_calls=1, lane_calls=1, last_lanes=2,
-                    rate_calls=1, last_rate_mbps=5400, version=2,
+                    rate_calls=1, last_rate_mbps=5400, version=3,
+                    t_connect_us=4000, t_request_done_us=4510, t_hpd_done_us=4600,
+                    t_activate_us=4700, t_rate_us=5200,
                     connect_sent_target=0x8010, connect_resp_target=0x8010)
         vals.update(over)
         raw = struct.pack(s1c.RESULT_FMT, *[vals[n] for n, _ in s1c.FIELDS])
@@ -524,6 +526,48 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_NO_AUX"))
         self.assertFalse(out["observed"]["m1n1_connect_rule_ok"])
 
+    def test_exp2418_shape_is_connect_no_aux_with_late_activate(self):
+        # EXP2418: echo with unk 0, REQUEST_DISPLAY -110, one ACTIVATE, nothing else
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, _ = self._fake(
+            connect_ret=-1, connect_resp_unk=0, request_ret=-110, lane_calls=0, last_lanes=0,
+            rate_calls=0, last_rate_mbps=0, t_rate_us=0xFFFFFFFF, t_activate_us=4900)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
+        self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_AP_CALLS"))
+        self.assertTrue(out["observed"]["activate_after_request_timeout"])
+        self.assertIsNone(out["observed"]["t_rate_us"])
+        s1c, request, readmem, alloc, _ = self._fake(request_ret=-5)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
+        self.assertIn("REQUEST_DISPLAY ret -5", out["problems"])
+
+    def test_recover_reads_only_and_completes_the_guard(self):
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, calls = self._fake()
+        saved = {}
+        guard = self._guard()
+
+        def failing_request(*a):
+            request(*a)  # the op ran and wrote its result block ...
+            saved["raw"] = readmem(a[-1], 4096)
+            raise TimeoutError("UartTimeout")  # ... but the host gave up
+
+        with self.assertRaises(TimeoutError):
+            s1c.run(failing_request, readmem, alloc, contract, 1, self.S1B, 3000,
+                    save_pending=lambda d: saved.update(pending=json.loads(json.dumps(d))), **guard)
+        self.assertEqual(saved["pending"]["buffer"], "0x10000")
+        self.assertEqual(len(calls), 1)  # the op was sent exactly once
+        out = s1c.recover(lambda addr, size: saved["raw"][:size], guard["snapshot"], saved["pending"])
+        self.assertTrue(out["recovered"])
+        self.assertEqual(out["request_ret"], None)
+        self.assertEqual(out["panel_guard"]["changed_count"], 0)
+        self.assertEqual(len(calls), 1)  # recover never sends
+
+    def test_host_timeout_exceeds_the_op_deadline(self):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        self.assertEqual(s1c.op_deadline_s(3000), 10.0)
+        self.assertEqual(s1c.op_deadline_s(10000), 17.0)
+        self.assertGreater(s1c.op_deadline_s(10000) + s1c.HOST_MARGIN_S, 17.0 + 3)
+
     def test_failures_name_the_unknown(self):
         contract = json.loads(CONTRACT.read_text())
         s1c, request, readmem, alloc, _ = self._fake(connect_resp_target=0x101)
@@ -542,7 +586,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
     def test_result_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
-        self.assertEqual(s1c.RESULT_SIZE, 27 * 4)
+        self.assertEqual(s1c.RESULT_SIZE, 36 * 4)
         if not self.M1N1_HEADER.exists():
             self.skipTest("TBX m1n1 worktree not present")
         text = self.M1N1_HEADER.read_text()
@@ -552,7 +596,8 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         tbody = trace[trace.index("struct dptx_phy_trace {"):trace.index("};", trace.index("struct dptx_phy_trace {"))]
         head, tail = body.split("struct dptx_phy_trace trace;")
         names = re.findall(r"^\s+[su]32 (\w+);", head, re.M)
-        names += re.findall(r"^\s+[su]32 (\w+);", tbody, re.M)
+        for line in re.findall(r"^\s+[su]32 ([\w, ]+);", tbody, re.M):
+            names += [n.strip() for n in line.split(",")]
         names += re.findall(r"^\s+[su]32 (\w+);", tail, re.M)
         self.assertEqual(names, [n for n, _ in s1c.FIELDS])
         stages = re.findall(r"TBX_DCPEXT_ST_(\w+) = (\d+)", text)
@@ -628,6 +673,14 @@ class Stage1c2DpxbarRouteTests(unittest.TestCase):
         self.assertEqual(s2.run(request, readmem, alloc, contract, 1, self.S1B)["verdict"], "FAIL")
         with self.assertRaises(SystemExit):
             s2.run(request, readmem, alloc, contract, 1, {"verdict": "FAIL"})
+
+    def test_recover_decodes_without_sending(self):
+        contract = json.loads(CONTRACT.read_text())
+        s2, request, readmem, alloc, calls = self._fake()
+        saved = {}
+        s2.run(request, readmem, alloc, contract, 1, self.S1B, save_pending=saved.update)
+        out = s2.recover(readmem, saved)
+        self.assertEqual((out["verdict"], out["recovered"], len(calls)), ("PASS", True, 1))
 
     def test_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c2_dpxbar_route as s2
