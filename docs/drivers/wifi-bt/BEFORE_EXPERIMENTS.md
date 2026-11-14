@@ -610,3 +610,30 @@ RISK shared-domain teardown: <none | step X tears down APCIE/IMX power, PHY or c
   requests) while ANS is initialised is forbidden.  This holds at the proxy too.
 - "Read-only" in a title applies only if every step in it is read-only; a tool that
   calls `pcie_init`/`pcie_shutdown` is a state-changing tool and its BEFORE says so.
+
+## G2b BEFORE — PCI1._PRT for the root port (guest boot, wireless profile)
+
+Cause (decoded from EXP2435 `reg-g2-vectors.txt`): the root port's
+FilteredConfigVector asks for MSI (preferred, vector 0xFFFFFFFE) or a shared line
+interrupt (alternative).  The guest has no MSI and PCI1 had no `_PRT` for device 0,
+so the line could not be routed -> Problem 12.  No I/O or bus-number descriptor
+exists; the memory window (0xd00000, align 0x800000) fits the 16 MiB window.
+
+- Single variable: Mu image.  MUWIFI003 = Mu `wifi/pci1-g2b` 674f18cf (on 7a51120e):
+  `PCI1._PRT { 0x0000FFFF, INTA, 0, 695 }`.  FD
+  `.local/experiments/MUWIFI003-674f18cf/J313_EFI-muwifi003.fd`, sha256
+  899004cc896f995b0ce00bf237f1d596a4a34b167d894f6f2e5c2c8bab5dcb8c.  Default
+  gpu-direct FD still ce17dea8.
+- m1n1: G2 image 2a67ed6c (ad86ba5c) with `WOM1_WIFI_PCIE=1`, or the print-only
+  diagnostic 28495e57 (`wifi/g2-diag` 5d928b7e): lines "HV: APCIE ECAM stats …" and
+  "HV: APCIE port LINKSTS … (accesses N)" at first access and at powers of two >= 64.
+  Default m1n1 build still a6916e26.  vSPI 695 is not routed (no `WOM1_WIFI_PCIE_INTX`).
+- Expected: root port started; `PCI\VEN_14E4&DEV_4425` and `DEV_5F69` listed (Code 28)
+  with memory in 0xc0000000–0xc0cfffff.
+- Failure: Problem 12 persists (collect the new vectors) or another problem code.
+- Rollback: Mu MUWIFI001 or ce17dea8; m1n1 a6916e26.
+
+```
+RISK shared-domain teardown: none (pcie_init before hv_init; no pcie_shutdown, no PMGR disable)
+     SSD state at that step: ANS not initialised at pcie_init; brought up later by map_pci
+```
