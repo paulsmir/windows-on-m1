@@ -100,6 +100,13 @@ def observe(r: dict) -> dict:
                                  "ERROR %d" % r["set_mode_ret"])}
 
 
+def pack_limits(max_width: int, max_height: int = 0) -> int:
+    """op 0x1404 argument 0: width cap in bits 15:0, optional height cap in 31:16."""
+    if not 0 < max_width <= 0xFFFF or not 0 <= max_height <= 0xFFFF:
+        raise SystemExit("max width/height out of range")
+    return max_height << 16 | max_width
+
+
 def run(request, readmem, alloc, max_width: int, colour: int, mode_timeout_ms: int,
         regions=None, snapshot=None, settle=time.sleep, save_pending=None) -> dict:
     if not regions or snapshot is None:
@@ -146,6 +153,8 @@ def recover(readmem, snapshot, pending: dict) -> dict:
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max-width", type=int, default=1920)
+    ap.add_argument("--max-height", type=int, default=0,
+                    help="cap the timing height (image 13f1c582+); 0 = no cap")
     ap.add_argument("--colour", type=lambda x: int(x, 0), default=0x00FF8000, help="BGRA word")
     ap.add_argument("--mode-timeout-ms", type=int, default=8500, help="0 = v1 behaviour (500 ms)")
     ap.add_argument("--contract", default=str(Path(__file__).resolve().parents[2] / "config/j313-tb-extdisplay.json"))
@@ -181,7 +190,8 @@ def main(argv) -> int:
         old = p.iface.dev.timeout
         p.iface.dev.timeout = max(old or 0, 4 + args.mode_timeout_ms / 1000.0 + HOST_MARGIN_S)
         try:
-            result = run(p.request, p.iface.readmem, u.malloc, args.max_width, args.colour,
+            result = run(p.request, p.iface.readmem, u.malloc,
+                         pack_limits(args.max_width, args.max_height), args.colour,
                          args.mode_timeout_ms, regions=regions, snapshot=snapshot,
                          save_pending=lambda d: pending_path.write_text(json.dumps(d) + "\n"))
         except Exception as e:  # noqa: BLE001

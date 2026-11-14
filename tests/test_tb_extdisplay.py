@@ -818,6 +818,13 @@ class Stage1eFrameTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0, 8500)
 
+    def test_height_cap_packing(self):
+        from tb_extdisplay import stage1e_frame as fe
+        self.assertEqual(fe.pack_limits(1920), 1920)
+        self.assertEqual(fe.pack_limits(1920, 1080), (1080 << 16) | 1920)
+        with self.assertRaises(SystemExit):
+            fe.pack_limits(0)
+
     def test_v1_block_still_decodes(self):
         from tb_extdisplay import stage1e_frame as fe
         words = [1, 5] + [0] * (fe.WORDS_BY_VERSION[1] - 2)

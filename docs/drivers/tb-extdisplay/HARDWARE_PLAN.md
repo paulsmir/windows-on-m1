@@ -868,6 +868,71 @@ WHY THIS HYPOTHESIS:
   from every domain touched (`PmgrClosureTests`); the SSD is neither
   initialised nor shut down here.
 
+## TBX-S1e2 result and the "mode 0, no picture" branch
+
+**EXP2444, S1e2 CONFIRMED by the protocol.**
+* Stage DONE: SET_POWER 0, SET_MODE 0 after 498.76 ms, SET_SURFACE 0; no
+  deadline hit; guard clean; `connect_ret` 0 (echo rule fixed).
+* 22 DPTX calls (numbers 22..44) were answered inside the SET_MODE wait,
+  308-564 ms from op start:
+  * WILL_CHANGE / SET_ACTIVE_LANE_COUNT / SET_LINK_RATE / DID_CHANGE, twice;
+  * SET_ACTIVE_LANE_COUNT;
+  * 4 × SET / GET_MAX_DRIVE_SETTINGS.
+* The deciding factor was answering the calls. The mode set finished
+  1.2 ms inside the old 500 ms window, so the window length alone would not
+  have mattered.
+* Frame: 1920×1200@60, PA 0x9dee40000, IOVA 0x1300000, fill 0x00ff8000.
+
+**Whether the monitor showed the picture is not yet known.**
+
+### If the user reports no picture although every result is 0 (TBX-S1e3, one variable at a time)
+
+What to read first, from what exists already (no new run):
+1. **The monitor's own message.** Record whether it says "no signal" /
+   "unsupported mode" or shows a black screen with a signal. This one
+   observation splits the two branches below.
+2. **`frame.json`:** `result.width/height/fps_hz`, `bpp`, `colorimetry`,
+   `encoding`, `eotf`, `colour`; `result.calls` (link retrain answered,
+   final SET_ACTIVE_LANE_COUNT 2); `observed`.
+3. **Console:** "TBX: frame ..." lines; any DCP/EPIC lines after
+   SET_SURFACE.
+4. **Port controller:** HPD still high and DP pin D (`s0c-after`).
+
+Branch A, monitor says "no signal" or "unsupported":
+* The 1920×1200 timing is not accepted by the dock's DP-to-HDMI converter
+  or the monitor (U14), although iBoot listed it.
+* Next single variable: the mode. Use
+  `stage1e_frame.py --max-width 1920 --max-height 1080 ...`
+  (m1n1 13f1c582: bits 31:16 of the width argument cap the height).
+* Also record the full 45-entry timing list. S1f reads all of them; the
+  list S1e prints holds only the first 8.
+
+Branch B, black screen with a signal:
+* The scanout is running but shows nothing visible.
+* First suspect: **alpha**. The fill word 0x00ff8000 is BGRA in memory
+  (bytes 00 80 ff 00), so the alpha byte is 0. If the pipe honours alpha
+  on the single layer, the result is transparent, i.e. black.
+  * Next single variable: `--colour 0xffff8000`. No m1n1 change is needed;
+    the colour is an argument.
+* If that is still black, the surface itself is suspect:
+  * format FMT_BGRA versus what the pipe expects for 32 bpp;
+  * stride = width × 4;
+  * the IOVA mapped in `dart-dispext0` SID 0 only (the panel's
+    full-owner path also has a PIODMA SID 4).
+  * Next step: compare with m1n1 `display.c` (`display_swap`: the same
+    layer fields) and with Asahi IOMFB swap fields. This is analysis only;
+    pick one variable afterwards.
+
+Image for both branches: m1n1 `tbx/afk-apcall` 13f1c582 = c5233f1d + the
+height cap (only `tbx_dcpext.o` changes).
+* Clean local reference build: sha256
+  b2bf5a33dc1076997cdb7d4137c1c68d4545f271998ce0ab816ecc9ea91ae227.
+* Tool: `stage1e_frame.py`, sha256
+  c817d8f31c999e260ab973f18dec42d415ad66a6c25f5400cb1158949f660127
+  (`--max-height`).
+
+Allowed writes, time bounds, recovery, and the RISK/SSD lines: as S1e2.
+
 ---
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)
