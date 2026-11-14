@@ -155,3 +155,76 @@ bench is released for new drivers (GPU within 5 % of macOS) and the fields marke
 - Evidence: `investigation/artifacts/WBT000b/{read,power}.json`; raw ADT only in
   `.local/wbt000b/`.
 - Operator: none if the bench is at `Running proxy`.
+
+---
+
+## WBT000b ACTUAL summary (recorded by the architect, EXP2409/EXP2410, ledger ca69cd27)
+
+- EXP2409 read: PERST# AP GPIO 152 = 0x76a02 (output, level 0 → asserted),
+  `PORT_LINKSTS` 0x20c.
+- EXP2410 power: gate passed, then proxy loss and SoC reset (new m1n1 base).  No
+  receipt, no per-step output, TTY not captured.
+
+## WBT000b2 BEFORE — split the power step, one state-changing action per invocation
+
+Candidate single actions that can reset the SoC, ranked by source evidence:
+
+1. **SMC IOP quiesce by `SMCClient.stop()`** (v1 called it after the write).  It sends
+   `SetAPPower(0x10)` and then `SetIOPPower(0x10)` (proxyclient `fw/asc/mgmt.py`).
+   - Linux macsmc quiesces the SMC only in its shutdown action
+     (`apple_smc_rtkit_shutdown`).
+   - An SMC firmware crash reboots the machine: Asahi `drivers/mfd/macsmc.c`,
+     "SMC crashed! Your system will reboot in a few seconds".  That matches the
+     ~20 s return with a fresh m1n1.
+   - m1n1 never touches the SMC on J313: `smc_init` is called only from the
+     `dcp.c` HDMI path, i.e. Mac mini/Studio.  So there is no precedent for quiescing
+     this machine's SMC.
+   - v2 never calls `stop()`.
+2. **SMC ASC re-handshake from the proxy** (`SMCClient.start()`).  It sets
+   `CPU_CONTROL.RUN=1` and sends `SetIOPPower(0x220)`, which triggers a new RTKit HELLO.
+   - It matches what Linux macsmc does at probe (`apple_rtkit_wake` + start EP), but
+     here it runs on an SMC session that iBoot left live, with no J313 precedent in
+     m1n1.
+   - Isolated by mode `smc-attach`.
+3. **The write `gP0d ← 0x00800001`.**
+   - Apple's ADT base (0x800000) and m1n1's encoding agree.  Asahi gpio-macsmc uses
+     `0x01000001` for "output high".
+   - A wrong encoding would more likely be rejected by the SMC than crash it.
+   - Isolated by mode `smc-write`.
+4. **Rail on while PERST# is asserted.**  This is the standard PCIe power-up order
+   (Asahi pcie-apple: pwren with PERST# asserted, then release).
+5. **`pcie_init` with the rail on.**  Identical to WBT000 (which returned) apart
+   from the powered endpoint.  The link cannot train while PERST# is asserted, and
+   the probe reads bus 1 only when the link is up.  Isolated by mode `pcie`.
+
+The SSD shares APCIE/IMX: modes `pcie` and anything after `pcie_init` require the full
+proxy reboot before any guest boot (unchanged rule).
+
+Procedure (one proxy slot, from my worktree root, bench m1n1 proxyclient as `<pc>`;
+start the m1n1 TTY logger on the bench's usbmodem…43 endpoint first, e.g. to
+`.local/wbt000b2/tty.log`, and keep it for the whole slot).  Run each command only if
+the previous one returned and the proxy answers; stop at the first reset and keep the
+partial receipt (it names the running step):
+
+```bash
+python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b2-R --mode read       --machine j313 --proxyclient <pc> --output investigation/artifacts/WBT000b2/1-read.json   --private-dir .local/wbt000b2
+python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b2-A --mode smc-attach --machine j313 --proxyclient <pc> --output investigation/artifacts/WBT000b2/2-attach.json --private-dir .local/wbt000b2
+python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b2-W --mode smc-write  --machine j313 --proxyclient <pc> --output investigation/artifacts/WBT000b2/3-write.json  --private-dir .local/wbt000b2
+python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b2-P --mode pcie       --machine j313 --proxyclient <pc> --output investigation/artifacts/WBT000b2/4-pcie.json   --private-dir .local/wbt000b2
+```
+
+- Single variable per invocation:
+  - `smc-attach`: the SMC session (attach), no write.
+  - `smc-write`: re-attach plus the one write.  Each invocation is a new proxyclient
+    process, so it handshakes again.
+  - `pcie`: `pcie_init` with the rail on.
+- Expected:
+  - read: as EXP2409.
+  - attach: `SMC_ATTACH_DONE`, key length 4.
+  - write: `SMC_WRITE_DONE`; post_state PERST# still asserted, LINKSTS unchanged.
+  - pcie: `LINK_DOWN`, because PERST# is still asserted.  This is the expected
+    result here; releasing PERST# is WBT000c.
+- Failure: a reset during step X → X is the cause (partial receipt + TTY), stop the slot.
+- Recovery: full proxy reboot after the slot (and after any reset); no guest boot
+  before it.  If the proxy does not return, power-cycle to `Running proxy`.
+- Operator: none if the bench is at `Running proxy`.

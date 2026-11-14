@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
-"""WBT000b: wireless module power rail via one SMC GPIO write, then the WBT000 probe.
+"""WBT000b v2: wireless power rail, one state-changing action per invocation.
 
-Proxy-only, no guest, no radio.  Follows WBT000 = LINK_DOWN (EXP2398).
+v1 (EXP2410) reset the SoC somewhere between the ADT gate and the end, with no record
+of the step.  v2 changes:
+  * one mode = at most one state-changing action, then the tool exits and reports;
+  * every step prints "STEP <name> BEGIN"/"END" (flushed) and rewrites the receipt on
+    disk (fsync) before and after the step, so after a reset the receipt names the
+    step that was running;
+  * a read-only pre-state dump in every mode;
+  * the SMC session is never stopped: SMCClient.stop() sends SetAPPower(0x10) and
+    SetIOPPower(0x10) (quiesce the SMC IOP), which Linux macsmc does only at system
+    shutdown; the mandatory full proxy reboot ends the session instead.
 
-Fail-closed gate (before any write; mismatch -> verdict GATE_REFUSED, no SMC access):
-  * the live ADT /amfm function-reg_on must be exactly the machine row's
-    pcie.pwren.adt_function_value: provider smc-pmu, op "pKW4", args [key, base];
-  * the key must be the row's smc_key, match ^gP[0-9a-f]{2}$ (PMU GPIO namespace), and
-    be referenced by no other ADT function (so the pin has exactly one consumer);
-  * the value written is base | 1 and must equal the row's on_value;
-  * the row's PERST pin must equal the live ADT pci-bridge function-perst.
-Phase "read" stops after read-only facts (AP GPIO register of the PERST# pin, port
-status, SMC key info is NOT read in this phase: no SMC access at all).
-Phase "power": SMC start, get_key_info(key) must report 4 bytes, ONE write32(key,
-on_value), SMC stop, 100 ms (PCIe CEM Tpvperl, as Asahi pcie-apple), then the WBT000
-sequence (pcie_init, root port + fn0/fn1 config, restore, pcie_shutdown).
-The rail is left on; the mandatory full proxy reboot afterwards is the restore.
+Modes, run in this order in one proxy slot, each only if the previous one returned and
+the proxy still answers:
+  read        no write: PERST# pin (AP GPIO), PORT_LINKSTS/STATUS, root-port ID
+  smc-attach  SMC ASC start + endpoint 0x20 start + get_key_info(key); no write
+  smc-write   smc-attach, then ONE write32(key, base|1); no pcie_init
+  pcie        no SMC: m1n1 pcie_init + WBT000 config reads + restore + pcie_shutdown
+              (in the same boot as smc-write, the rail is still on)
+The ADT gate (live /amfm function-reg_on == machine row, single consumer, gP namespace,
+PERST function) runs in every mode before any proxy write or SMC access.
+Capture the m1n1 TTY (the bench's usbmodem...43 endpoint) for the whole slot.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -36,10 +43,53 @@ ROOT = HERE.parents[1]
 MACHINES = ROOT / "config/wireless-machines.json"
 GPIO_DATA, GPIO_MODE_SHIFT, GPIO_MODE_MASK = 0x1, 1, 0x7
 SMC_EP = 0x20
+MODES = ("read", "smc-attach", "smc-write", "pcie")
+TOOL_VERSION = 2
 
 
 class GateRefused(Exception):
     pass
+
+
+class Recorder:
+    """Receipt that is on disk before and after every step."""
+
+    def __init__(self, path: Path | None, out=sys.stdout):
+        self.path, self.out = path, out
+        self.receipt: dict = {"tool_version": TOOL_VERSION, "steps": []}
+        if path is not None:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            os.close(fd)
+        self._flush()
+
+    def _flush(self):
+        if self.path is None:
+            return
+        data = (json.dumps(self.receipt, indent=2, sort_keys=True) + "\n").encode()
+        with open(self.path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def say(self, line: str):
+        print(f"{time.strftime('%H:%M:%S')} {line}", file=self.out, flush=True)
+
+    def begin(self, name: str):
+        self.receipt["steps"].append({"step": name, "state": "begun", "t": time.time()})
+        self.receipt["last_step"] = name
+        self._flush()
+        self.say(f"STEP {name} BEGIN")
+
+    def end(self, name: str, result=None):
+        st = self.receipt["steps"][-1]
+        assert st["step"] == name
+        st.update(state="done", result=result, t_end=time.time())
+        self._flush()
+        self.say(f"STEP {name} END {json.dumps(result, sort_keys=True)[:160]}")
+
+    def set(self, **kw):
+        self.receipt.update(kw)
+        self._flush()
 
 
 def gate(row: dict, nodes: dict) -> dict:
@@ -73,11 +123,15 @@ def gate(row: dict, nodes: dict) -> dict:
 
 def read_facts(p, row, nodes) -> dict:
     pe = row["pcie"]["perst"]
-    port = int(row["pcie"]["port_base"], 16)
-    addr = adt_raw.reg0_absolute(nodes, pe["gpio_node"]) + 4 * pe["pin"]
+    pc = row["pcie"]
+    port = int(pc["port_base"], 16)
+    ecam = int(pc["ecam_base"], 16)
+    regs = (("perst_gpio_reg", adt_raw.reg0_absolute(nodes, pe["gpio_node"]) + 4 * pe["pin"]),
+            ("port_linksts", port + w0.PORT_LINKSTS), ("port_status", port + w0.PORT_STATUS),
+            ("port_intstat", port + w0.PORT_INTSTAT),
+            ("root_port_id", w0.ecam_addr(ecam, 0, int(pc["port"]), 0, w0.CFG_ID)))
     out = {}
-    for name, a in (("perst_gpio_reg", addr), ("port_linksts", port + w0.PORT_LINKSTS),
-                    ("port_status", port + w0.PORT_STATUS)):
+    for name, a in regs:
         before = p.get_exc_count()
         v = p.read32(a)
         out[name] = {"addr": hex(a), "value": hex(v), "fault": p.get_exc_count() != before}
@@ -89,38 +143,60 @@ def read_facts(p, row, nodes) -> dict:
     return out
 
 
-def run(p, smc_factory, row, nodes, phase, sleep=time.sleep, expected=None):
-    receipt = {"phase": phase}
+def run(p, smc_factory, row, nodes, mode, rec: Recorder, sleep=time.sleep, expected=None):
+    if mode not in MODES:
+        raise ValueError(mode)
+    rec.set(mode=mode)
+    rec.begin("gate")
     try:
-        receipt["gate"] = gate(row, nodes)
+        g = gate(row, nodes)
     except GateRefused as e:
-        receipt["verdict"] = "GATE_REFUSED"
-        receipt["gate_error"] = str(e)
-        return receipt
-    receipt["pre"] = read_facts(p, row, nodes)
-    if phase == "read":
-        receipt["verdict"] = "READ_ONLY_DONE"
-        return receipt
-    g = receipt["gate"]
+        rec.end("gate", {"refused": str(e)})
+        rec.set(verdict="GATE_REFUSED")
+        return rec.receipt
+    rec.end("gate", g)
+
+    rec.begin("pre_state")
+    rec.end("pre_state", read_facts(p, row, nodes))
+    if mode == "read":
+        rec.set(verdict="READ_ONLY_DONE")
+        return rec.receipt
+
+    if mode == "pcie":
+        rec.begin("pcie_probe")
+        probe = w0.run_probe(p, row, {}, expected=expected)
+        rec.end("pcie_probe", {"verdict": probe["verdict"]})
+        rec.set(probe=probe, verdict=probe["verdict"])
+        return rec.receipt
+
+    rec.begin("smc_attach")
     smc = smc_factory()
-    try:
-        length = smc.key_length(g["key"])
-        if length != 4:
-            receipt["verdict"] = "GATE_REFUSED"
-            receipt["gate_error"] = f"SMC key {g['key']} length {length}, expected 4"
-            return receipt
-        smc.write32(g["key"], g["value"])
-        receipt["smc_write"] = {"key": g["key"], "value": hex(g["value"])}
-    finally:
-        smc.stop()
+    rec.end("smc_attach")
+    rec.begin("smc_key_info")
+    length = smc.key_length(g["key"])
+    rec.end("smc_key_info", {"key": g["key"], "length": length})
+    if length != 4:
+        rec.set(verdict="GATE_REFUSED", gate_error=f"SMC key length {length}, expected 4")
+        return rec.receipt
+    if mode == "smc-attach":
+        rec.set(verdict="SMC_ATTACH_DONE", smc_session="left open; full proxy reboot ends it")
+        return rec.receipt
+
+    rec.begin("smc_write")
+    smc.write32(g["key"], g["value"])
+    rec.end("smc_write", {"key": g["key"], "value": hex(g["value"])})
+    rec.begin("settle_100ms")
     sleep(0.1)
-    probe = w0.run_probe(p, row, {}, expected=expected)
-    receipt.update(probe=probe, verdict=probe["verdict"])
-    return receipt
+    rec.end("settle_100ms")
+    rec.begin("post_state")
+    rec.end("post_state", read_facts(p, row, nodes))
+    rec.set(verdict="SMC_WRITE_DONE", smc_session="left open; full proxy reboot ends it")
+    return rec.receipt
 
 
 class _ProxySMC:
-    """m1n1 proxyclient SMCClient, as in m1n1 experiments/pcie_enable_devices.py."""
+    """m1n1 proxyclient SMCClient started as in experiments/pcie_enable_devices.py, but
+    never stopped (no SetIOPPower quiesce of the SMC)."""
 
     def __init__(self, u):
         from m1n1.fw.smc import SMCClient
@@ -134,15 +210,12 @@ class _ProxySMC:
     def write32(self, key, value):
         self.c.smcep.write32(key, value)
 
-    def stop(self):
-        self.c.stop()
-
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--confirm-experiment", required=True)
     ap.add_argument("--machine", required=True)
-    ap.add_argument("--phase", choices=("read", "power"), required=True)
+    ap.add_argument("--mode", choices=MODES, required=True)
     ap.add_argument("--proxyclient", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--private-dir", type=Path, required=True)
@@ -154,10 +227,13 @@ def main(argv=None) -> int:
     if not (a.proxyclient / "m1n1/proxy.py").is_file():
         ap.error(f"no m1n1 proxyclient at {a.proxyclient}")
     row = json.loads(MACHINES.read_text())["machines"][a.machine]
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    rec = Recorder(a.output)
+    rec.set(experiment=a.confirm_experiment, machine=a.machine)
     sys.path.insert(0, str(a.proxyclient.resolve()))
+    rec.begin("proxy_connect")
     from m1n1.proxy import UartInterface, M1N1Proxy, GUARD  # noqa: E402
     from m1n1.proxyutils import ProxyUtils, bootstrap_port  # noqa: E402
-
     iface = UartInterface()
     p = M1N1Proxy(iface, debug=False)
     bootstrap_port(iface, p)
@@ -166,20 +242,17 @@ def main(argv=None) -> int:
     priv = a.private_dir.resolve()
     priv.mkdir(parents=True, exist_ok=True)
     (priv / f"adt-{a.confirm_experiment}.bin").write_bytes(blob)
+    rec.end("proxy_connect", {"adt_sha256": hashlib.sha256(blob).hexdigest()})
     nodes = adt_raw.parse(blob)
     p.set_exc_guard(GUARD.SKIP | GUARD.SILENT)
     try:
-        receipt = run(p, lambda: _ProxySMC(u), row, nodes, a.phase)
+        receipt = run(p, lambda: _ProxySMC(u), row, nodes, a.mode, rec)
     finally:
         p.set_exc_guard(GUARD.OFF)
-    receipt.update(experiment=a.confirm_experiment, machine=a.machine,
-                   adt_sha256=hashlib.sha256(blob).hexdigest())
-    data = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
-    a.output.parent.mkdir(parents=True, exist_ok=True)
-    with a.output.open("xb") as f:
-        f.write(data)
-    print(f"{receipt['verdict']} sha256={hashlib.sha256(data).hexdigest()} -> {a.output}")
-    return 0 if receipt["verdict"] in ("BOTH_FUNCTIONS", "READ_ONLY_DONE") else 3
+    data = a.output.read_bytes()
+    rec.say(f"{receipt['verdict']} sha256={hashlib.sha256(data).hexdigest()} -> {a.output}")
+    return 0 if receipt["verdict"] in ("BOTH_FUNCTIONS", "READ_ONLY_DONE", "SMC_ATTACH_DONE",
+                                       "SMC_WRITE_DONE") else 3
 
 
 if __name__ == "__main__":

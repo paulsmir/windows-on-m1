@@ -1,14 +1,16 @@
-"""WBT000b SMC power step: the gate refuses before any SMC access, exactly one write.
+"""WBT000b v2: gate before any access, one state-changing action per mode, step trail.
 
-Catches: an SMC write to a key that the live ADT does not attribute to the wireless
-module (wrong key, wrong value, a key with a second consumer, a changed provider or
-op); any SMC access in the read-only phase; more than one SMC write; the probe not
-running pcie_shutdown after the write.
+Catches: an SMC write to a key the live ADT does not attribute to the wireless module;
+any SMC access in read/pcie modes; more than one write; pcie_init in an SMC mode;
+SMCClient.stop() (SMC IOP quiesce) anywhere; a crash that leaves no record of the step
+that was running (EXP2410 left none).
 """
 import copy
+import io
 import json
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,7 +31,6 @@ def prop(name, value: bytes) -> bytes:
 
 
 def build(node) -> bytes:
-    """node = (props: list[(name, bytes)], children: list[node])"""
     props, children = node
     out = struct.pack("<II", len(props), len(children))
     out += b"".join(prop(n, v) for n, v in props)
@@ -52,56 +53,95 @@ def synthetic(reg_on_args=(0x67503064, 0x800000), op="pKW4", extra_consumer=Fals
     apcie = ([("name", b"apcie\0")], [bridge])
     other = []
     if extra_consumer:
-        other = [([("name", b"other\0"), ("function-enable", fn(0x97, "pKW4", 0x67503064, 0x800000))], [])]
+        other = [([("name", b"other\0"),
+                   ("function-enable", fn(0x97, "pKW4", 0x67503064, 0x800000))], [])]
     arm = ([("name", b"arm-io\0"), ("ranges", struct.pack("<QQQ", 0, 0x200000000, 0x100000000))],
            [smc, gpio, apcie] + other)
     amfm = ([("name", b"amfm\0"), ("function-reg_on", fn(0x97, op, *reg_on_args))], [])
     return adt_raw.parse(build(([("name", b"device-tree\0")], [arm, amfm])))
 
 
+class Reset(Exception):
+    """Stands in for the SoC reset: the process stops in the middle of a step."""
+
+
 class FakeSMC:
-    def __init__(self, length=4):
-        self.length, self.writes, self.stopped, self.info = length, [], False, []
+    def __init__(self, length=4, reset_on_write=False):
+        self.length, self.writes, self.reset_on_write = length, [], reset_on_write
 
     def key_length(self, key):
-        self.info.append(key)
         return self.length
 
     def write32(self, key, value):
+        if self.reset_on_write:
+            raise Reset()
         self.writes.append((key, value))
 
     def stop(self):
-        self.stopped = True
+        raise AssertionError("SMCClient.stop() must never be called")
 
 
-class Wbt000b(unittest.TestCase):
-    def run_power(self, nodes, smc=None, proxy=None):
-        smc = smc or FakeSMC()
+class Wbt000bV2(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.n = 0
+
+    def rec(self):
+        self.n += 1
+        self.out = io.StringIO()
+        return wb.Recorder(self.tmp / f"r{self.n}.json", out=self.out)
+
+    def go(self, mode, nodes=None, smc=None, proxy=None, row=ROW):
         made = []
+        smc = smc or FakeSMC()
 
         def factory():
             made.append(1)
             return smc
-        r = wb.run(proxy or FakeProxy(), factory, ROW, nodes, "power", sleep=lambda s: None,
+        proxy = proxy or FakeProxy()
+        rec = self.rec()
+        r = wb.run(proxy, factory, row, nodes or synthetic(), mode, rec, sleep=lambda s: None,
                    expected=EXPECTED)
-        return r, smc, made
+        return r, smc, made, proxy, rec
 
-    def test_power_phase_one_write_then_probe(self):
-        p = FakeProxy()
-        r, smc, made = self.run_power(synthetic(), proxy=p)
-        self.assertEqual(smc.writes, [("gP0d", 0x800001)])
-        self.assertTrue(smc.stopped)
-        self.assertEqual(r["verdict"], "BOTH_FUNCTIONS")
-        self.assertEqual(p.calls, ["init", "shutdown"])
-        self.assertEqual(r["pre"]["perst_gpio_reg"]["addr"], hex(0x23C100000 + 4 * 152))
-
-    def test_read_phase_never_touches_smc(self):
-        made = []
-        r = wb.run(FakeProxy(), lambda: made.append(1), ROW, synthetic(), "read")
+    def test_read_mode_no_smc_no_pcie(self):
+        r, _, made, p, _ = self.go("read")
         self.assertEqual(r["verdict"], "READ_ONLY_DONE")
-        self.assertEqual(made, [])
+        self.assertEqual((made, p.calls, p.writes), ([], [], []))
+        pre = r["steps"][1]["result"]
+        self.assertEqual(pre["perst_gpio_reg"]["addr"], hex(0x23C100000 + 4 * 152))
+        self.assertIn("root_port_id", pre)
 
-    def test_gate_refusals_make_no_smc_access(self):
+    def test_smc_attach_makes_no_write(self):
+        r, smc, made, p, _ = self.go("smc-attach")
+        self.assertEqual(r["verdict"], "SMC_ATTACH_DONE")
+        self.assertEqual((made, smc.writes, p.calls), ([1], [], []))
+
+    def test_smc_write_exactly_one_write_no_pcie(self):
+        r, smc, made, p, _ = self.go("smc-write")
+        self.assertEqual(r["verdict"], "SMC_WRITE_DONE")
+        self.assertEqual(smc.writes, [("gP0d", 0x800001)])
+        self.assertEqual(p.calls, [])
+        self.assertEqual([s["step"] for s in r["steps"]],
+                         ["gate", "pre_state", "smc_attach", "smc_key_info", "smc_write",
+                          "settle_100ms", "post_state"])
+
+    def test_pcie_mode_no_smc(self):
+        r, _, made, p, _ = self.go("pcie")
+        self.assertEqual(made, [])
+        self.assertEqual(p.calls, ["init", "shutdown"])
+        self.assertEqual(r["verdict"], "BOTH_FUNCTIONS")
+
+    def test_reset_during_write_leaves_the_step_on_disk(self):
+        with self.assertRaises(Reset):
+            self.go("smc-write", smc=FakeSMC(reset_on_write=True))
+        disk = json.loads((self.tmp / f"r{self.n}.json").read_text())
+        self.assertEqual(disk["last_step"], "smc_write")
+        self.assertEqual(disk["steps"][-1]["state"], "begun")
+        self.assertIn("STEP smc_write BEGIN", self.out.getvalue())
+        self.assertNotIn("STEP smc_write END", self.out.getvalue())
+
+    def test_gate_refusals_make_no_access(self):
         cases = {
             "wrong key": synthetic(reg_on_args=(0x67503065, 0x800000)),
             "wrong base": synthetic(reg_on_args=(0x67503064, 0x1000000)),
@@ -110,27 +150,32 @@ class Wbt000b(unittest.TestCase):
             "perst moved": synthetic(perst_pin=153),
         }
         for why, nodes in cases.items():
-            r, smc, made = self.run_power(nodes)
-            self.assertEqual(r["verdict"], "GATE_REFUSED", why)
-            self.assertEqual(made, [], why)
+            for mode in wb.MODES:
+                r, _, made, p, _ = self.go(mode, nodes=nodes)
+                self.assertEqual(r["verdict"], "GATE_REFUSED", (why, mode))
+                self.assertEqual((made, p.calls, p.writes), ([], [], []), (why, mode))
 
-    def test_row_outside_pmu_gpio_namespace_refused(self):
+    def test_charging_key_refused(self):
         row = copy.deepcopy(ROW)
-        row["pcie"]["pwren"]["smc_key"] = "CH0B"  # a charging key
-        r = wb.run(FakeProxy(), lambda: self.fail("SMC opened"), row, synthetic(), "power")
-        self.assertEqual(r["verdict"], "GATE_REFUSED")
+        row["pcie"]["pwren"]["smc_key"] = "CH0B"
+        r, _, made, _, _ = self.go("smc-write", row=row)
+        self.assertEqual((r["verdict"], made), ("GATE_REFUSED", []))
 
     def test_unexpected_key_length_aborts_before_write(self):
-        r, smc, _ = self.run_power(synthetic(), smc=FakeSMC(length=1))
+        r, smc, _, _, _ = self.go("smc-write", smc=FakeSMC(length=1))
         self.assertEqual(r["verdict"], "GATE_REFUSED")
         self.assertEqual(smc.writes, [])
-        self.assertTrue(smc.stopped)
+
+    def test_recorder_refuses_existing_evidence(self):
+        path = self.tmp / "exists.json"
+        path.write_text("{}")
+        with self.assertRaises(FileExistsError):
+            wb.Recorder(path, out=io.StringIO())
 
     @unittest.skipUnless(LIVE_ADT.is_file(), "EXP2398 ADT not present locally")
     def test_gate_passes_on_the_live_adt(self):
         g = wb.gate(ROW, adt_raw.parse(LIVE_ADT.read_bytes()))
         self.assertEqual((g["key"], g["value"]), ("gP0d", 0x800001))
-        self.assertEqual(g["consumer"], "/amfm function-reg_on")
 
 
 if __name__ == "__main__":
