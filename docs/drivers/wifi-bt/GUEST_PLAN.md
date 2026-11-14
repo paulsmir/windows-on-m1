@@ -142,3 +142,31 @@ SSD:
 | G5 | WiFiCx scan → G6 WPA2 association + DHCP + SSH over Wi-Fi with USB Ethernet still connected | WiFiCx driver | as DESIGN §7 M4–M5 | uninstall |
 | B1 | BT IPC bring-up over INTx, HCI Reset | BT bus driver | Command Complete | uninstall |
 | B2 | BthMini binds; discovery | BthX | Bluetooth radio in Settings | uninstall |
+
+## 7. Correction (2026-11-14): the emulated NVMe must stay; two PCI segments for G2
+
+- Finding: UEFI reads the disk through m1n1's emulated NVMe before ExitBootServices.
+  - ANS-DIRECT hands ANS to the Windows driver only at EBS (`ans_direct.h:7`).
+  - `hv_pci_init()` brings ANS up for the emulator via `hv_nvme_init_backend()` →
+    `nvme_init()` (`hv_nvme.c:332`).
+  - The proxyclient `HV.init()` always calls `map_pci()`.
+- So the wireless profile cannot drop the emulator.  G2 therefore needs two segments:
+  - Segment 0: the emulated NVMe at a new, free ECAM IPA (`WOM1_PCI_ECAM`), with Mu
+    `PcdPciExpressBaseAddress`, MCFG entry 0 and PCI0 moved to match.  The m1n1
+    proxyclient and Mu change together; the emulator's `hv_pci_init(ecam, …)` already
+    takes the address.
+  - Segment 1: the real APCIE ECAM 0x690000000 behind the new filter
+    (`P_HV_MAP_APCIE_ECAM`), with Mu MCFG entry 1 and a new `PCI1` (PNP0A08, `_SEG 1`,
+    bus 0–1, windows per G1b, `_OSC`, PNP0C02 claim).
+  - Mu firmware need not enumerate segment 1 (only Windows does), so the Mu PCI host
+    bridge driver does not change.
+- Done offline, on m1n1 branch `wifi/g2-ecam` (7aec69f5, 2502aab0):
+  - the policy module with host tests and the hook/proxy op;
+  - `hv_init` keeps a link trained in this boot;
+  - the proxyclient installs the filter in addition and refuses while the emulator
+    still sits on the real ECAM;
+  - default build still byte-identical to a6916e26.
+- Still to do:
+  - the emulator relocation (free IPA choice + Mu PCD/MCFG/PCI0);
+  - Mu PCI1 (needs G1b BAR facts for `_CRS`);
+  - a Mu build for the profile.
