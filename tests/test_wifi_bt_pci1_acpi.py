@@ -48,6 +48,15 @@ class Pci1Acpi(unittest.TestCase):
             cur += bar
         self.assertLessEqual(cur, win + size)
 
+    def test_root_port_has_a_line_route(self):
+        # EXP2435: without PCI1._PRT the root port (pin INTA, MSI cap) got Problem 12
+        for v in ("g2b", "g3"):
+            t = g.ssdt(SEG, v)
+            head = t.split("Device (RES1)")[0]
+            self.assertIn("Package () { 0x0000FFFF, 0, Zero, 695 }", head.split("Device (RP00)")[0], v)
+        self.assertNotIn("Device (RP00)", g.ssdt(SEG, "g2b"))
+        self.assertIn("Device (RP00)", g.ssdt(SEG, "g3"))
+
     def test_generated_text(self):
         s, m = g.ssdt(SEG), g.mcfg(SEG)
         self.assertIn('Name (_SEG, 0x1)', s)
@@ -57,14 +66,15 @@ class Pci1Acpi(unittest.TestCase):
 
     @unittest.skipUnless(MU.is_dir(), "Mu worktree not present")
     def test_mu_files_match_generator(self):
-        self.assertEqual((MU / "J313WifiPci1Ssdt.asl").read_text(), g.ssdt(SEG))
+        text = (MU / "J313WifiPci1Ssdt.asl").read_text()
+        self.assertIn(text, (g.ssdt(SEG, "g2b"), g.ssdt(SEG, "g3")))
         self.assertEqual((MU / "MCFGWifi.aslc").read_text(), g.mcfg(SEG))
 
     @unittest.skipUnless(shutil.which("iasl"), "iasl not installed")
     def test_iasl_compiles_without_warnings(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "J313WifiPci1Ssdt.asl"
-            p.write_text(g.ssdt(SEG))
+            p.write_text(g.ssdt(SEG, "g3"))
             r = subprocess.run(["iasl", "-we", str(p)], capture_output=True, text=True, cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
