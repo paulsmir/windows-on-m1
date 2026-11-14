@@ -623,8 +623,8 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
     def test_host_timeout_exceeds_the_op_deadline(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
-        self.assertEqual(s1c.op_deadline_s(3000), 10.0)
-        self.assertEqual(s1c.op_deadline_s(10000), 17.0)
+        self.assertEqual(s1c.op_deadline_s(3000), 12.0)
+        self.assertEqual(s1c.op_deadline_s(10000), 19.0)
         self.assertGreater(s1c.op_deadline_s(10000) + s1c.HOST_MARGIN_S, 17.0 + 3)
 
     def test_failures_name_the_unknown(self):
@@ -755,6 +755,48 @@ class Stage1c2DpxbarRouteTests(unittest.TestCase):
         for name, off in (("FIFO_RD_EN", s2.FIFO_RD_EN), ("SELECT", s2.SELECT),
                           ("DFP_ENABLE", s2.DFP_ENABLE), ("OUT_NCLK", s2.OUT_NCLK)):
             self.assertRegex(plan, r"XBAR_%s = 0x%03x" % (name, off))
+
+
+class Stage1eFrameTests(unittest.TestCase):
+    HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dcpext.h"
+
+    def _raw(self, stage=8, **over):
+        from tb_extdisplay import stage1e_frame as fe
+        vals = {k: 0 for k in fe.HEAD}
+        vals.update(version=1, stage=stage, hpd=1, timing_cnt=2, color_cnt=1, width=1920,
+                    height=1080, fps=60 << 16, bpp=24, fb_iova=0x10000000, colour=0x00ff8000)
+        vals.update(over)
+        words = [vals[k] & 0xFFFFFFFF for k in fe.HEAD]
+        words += [1920, 1080, 60 << 16, 3840, 2160, 30 << 16] + [0] * (3 * fe.MODES - 6)
+        return fe, struct.pack("<%dI" % fe.WORDS, *words)
+
+    def test_frame_pass_and_modes(self):
+        fe, raw = self._raw()
+        calls, saved = [], {}
+        out = fe.run(lambda *a: (calls.append(a), 0)[1], lambda addr, size: raw[:size],
+                     lambda n: 0x3000, 1920, 0x00ff8000, save_pending=saved.update)
+        self.assertEqual(calls, [(0x1404, 1920, 0x00ff8000, 0x3000)])
+        self.assertEqual(out["verdict"], "PASS")
+        self.assertEqual(out["result"]["fps_hz"], 60.0)
+        self.assertEqual(out["result"]["modes"][1], {"width": 3840, "height": 2160, "fps_16_16": 30 << 16})
+        self.assertEqual(fe.recover(lambda addr, size: raw[:size], saved)["verdict"], "PASS")
+
+    def test_frame_failure_names_the_stage(self):
+        fe, raw = self._raw(stage=2, error=-1, hpd=0, timing_cnt=0)
+        out = fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0)
+        self.assertEqual(out["problems"], ["stopped at HPD (error -1)"])
+
+    def test_layout_matches_m1n1_header(self):
+        from tb_extdisplay import stage1e_frame as fe
+        if not self.HEADER.exists():
+            self.skipTest("TBX m1n1 worktree not present")
+        text = self.HEADER.read_text()
+        if "tbx_frame_result" not in text:
+            self.skipTest("m1n1 worktree is not on a branch with op 0x1404")
+        self.assertIn("(21 + 24) * 4", text)
+        self.assertEqual(fe.WORDS, 21 + 24)
+        stages = re.findall(r"TBX_FRAME_ST_(\w+) = (\d+)", text)
+        self.assertEqual([n for n, _ in stages], list(fe.STAGES))
 
 
 class DocumentTests(unittest.TestCase):

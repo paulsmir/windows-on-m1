@@ -637,8 +637,134 @@ WHY THIS HYPOTHESIS:
 * Evidence: `route.json`; `connect.json` (v5: flags,
   `calls_served_in_wait`, call log, timing, the `s1c3` block); the
   console; the port-controller snapshot.
+* RISK shared-domain teardown: none. No TBX op powers off or gates any
+  PMGR domain or clock. The domains it touches are only ever set to
+  ACTIVE: `RMX` is shared with the panel and is already ACTIVE; the ATC1
+  domains are shared with `usb-drd1` and are already ACTIVE since m1n1's
+  `usb_init`. Recovery is the watchdog SoC reset, not a teardown.
+* SSD state on this step: the proxy session runs no guest. The ANS/PCIe
+  power closures (`ANS2`, `IMX`, `APCIE`, `APCIE_ST`, `APCIE_GP`,
+  `PCIE_REF`) are disjoint from every domain these ops enable
+  (`PmgrClosureTests`, ADT closure). The SSD is neither initialised nor
+  shut down by this step; whatever state m1n1 left it in stays unchanged.
+* If INCONCLUSIVE, read in this order:
+  1. `result.calls` (order and times) against `t_connect_us` and
+     `t_request_done_us`. Was something answered inside the wait, and
+     what? Did a second call arrive while one was being answered?
+  2. `request_ret` (-110 still means no reply within 500 ms, even after
+     ACTIVATE was answered).
+  3. `connect_resp_unk` and `deadline_hit`.
+  4. The console "TBX: dcpext" line and any "EPIC"/"rtkit" lines (a
+     firmware crash or a dropped deferred message).
+  5. The port controller (HPD still high, pin D).
+
+  Then return to the analysis; do not change two things at once.
 * Recovery: as S1c2 (`p.reboot()`, then the recovery boot with the panel
   check).
+
+## TBX-S1c4 - SET_HPD in Asahi's order (contingent on S1c3 "no link configuration")
+
+Runs only if S1c3 says `REJECTED: REQUEST_DISPLAY completes but no link
+configuration within 2 s`.
+
+* Hypothesis: the firmware starts link configuration only when HPD is
+  raised after REQUEST_DISPLAY has been answered and nothing else is
+  pending, which is the order Asahi uses. Our op raises HPD immediately.
+
+WHY THIS HYPOTHESIS: to be filled from S1c3. Basis: Asahi raises HPD only
+after waiting up to 2 s for the link configuration, and only for a
+DisplayPort connector (`dcp.c:383-399`). m1n1's M2 path never raises it.
+This is the next difference after the AFK wait (S1C_DPTX_BACKEND 3.9,
+item 3).
+
+* Single variable (against S1c3): op 0x1402 flags bit 1
+  (`--hpd-after-linkcfg`). Bit 0 (`--serve-ap-calls`) stays set.
+* Image: m1n1 `tbx/afk-apcall` 5d2c5b64 = e849f8d2 + the bit-1 code and
+  the frame op 0x1404 (unused here).
+  * The executor rebuilds and checks `git diff e849f8d2..5d2c5b64`:
+    `src/tbx_dcpext.{c,h}` and `src/proxy.{c,h}`.
+  * All other objects (panel, `afk`, `dptx_port_ep`) disassemble
+    identically to e849f8d2.
+  * Local reference macho (clean): `.local/tbx/TBX-S1e/m1n1-tbx-next-5d2c5b64.macho`,
+    sha256 da23d1a830ac4e69356a14c1dfb1661af017755e3802cdff5d85c5eb4e82c7aa.
+* Tool: `stage1c_dcpext_connect.py`, sha256
+  dcd40122208f54408c28c2360fb4be69f000d70a3cdfd46ca40deb5a6d08dbbf. It
+  has the bit-1 option and a host timeout 2 s longer. Without the new
+  option it sends the same request as the S1c3 version.
+* Order: as S1c3. Step 5 adds `--hpd-after-linkcfg` and writes
+  `-o .local/tbx/TBX-S1c4/connect.json`.
+* Expected: link configuration (SET_ACTIVE_LANE_COUNT > 0) arrives before
+  SET_HPD (`t_hpd_done_us` comes after its time in `result.calls`), or HPD
+  is raised after the 2 s wait and link configuration follows it. Then
+  iBoot HPD with modes.
+* Rejection: no SET_ACTIVE_LANE_COUNT either before HPD or within the
+  3 s pump after it. Next candidate: the IOMFB endpoint (3.9 item 4).
+* Allowed writes, time bounds, recovery: as S1c3. The 2 s wait lies
+  inside the RTKit deadline (5 s boot budget + pump + 2 s).
+* RISK shared-domain teardown: none. No TBX op powers off or gates any
+  PMGR domain or clock. The domains it touches are only ever set to
+  ACTIVE: `RMX` is shared with the panel and is already ACTIVE; the ATC1
+  domains are shared with `usb-drd1` and are already ACTIVE since m1n1's
+  `usb_init`. Recovery is the watchdog SoC reset, not a teardown.
+* SSD state on this step: the proxy session runs no guest. The ANS/PCIe
+  power closures (`ANS2`, `IMX`, `APCIE`, `APCIE_ST`, `APCIE_GP`,
+  `PCIE_REF`) are disjoint from every domain these ops enable
+  (`PmgrClosureTests`, ADT closure). The SSD is neither initialised nor
+  shut down by this step; whatever state m1n1 left it in stays unchanged.
+
+## TBX-S1e - mode and one test frame through the pipe's iBoot service (contingent on CONFIRMED)
+
+Runs right after S1c3 (or S1c4) reports CONFIRMED with modes, in the same
+proxy session (op 0x1404 needs the connected pipe of that boot).
+
+* Hypothesis: the configured link carries a picture. The firmware accepts
+  SET_POWER and SET_MODE for a reported timing, and a solid-colour frame
+  submitted with SET_SURFACE appears on the external monitor.
+
+WHY THIS HYPOTHESIS: to be filled from the CONFIRMED run (modes reported
+by iBoot). This is m1n1's own working M2 display sequence (`display.c`
+external path: get HPD/modes, set power, 100 ms, set mode, set surface,
+150 ms) applied to the external pipe. The IOMFB endpoint is not needed on
+this path.
+
+* Single variable: op 0x1404 after a CONFIRMED connect.
+* Image: m1n1 5d2c5b64 (as S1c4). If S1c3 already ran on e849f8d2 in this
+  session, S1e needs the reboot into 5d2c5b64 and the S1c3 sequence
+  repeated first. The 0x1402 behaviour is identical with flags 0/1.
+* Tool: `tools/tb_extdisplay/stage1e_frame.py`, sha256
+  66d2b7591d5131c08016d3dc19ad4877e2ccdd7acdc2724d9609dd0a8f6d5028:
+  `--max-width 1920 --colour 0x00ff8000 -o .local/tbx/TBX-S1e/frame.json`
+  (host timeout 30 s, pending file plus `--recover`).
+* What it records: HPD, mode counts and the first 8 timings, the chosen
+  timing and colour mode, the results of SET_POWER, SET_MODE and
+  SET_SURFACE, and the framebuffer PA, IOVA and size. The operator records
+  what the monitor shows.
+* Allowed writes: iBoot commands to `dcpext`; a framebuffer from the top
+  of RAM (`top_of_memory_alloc`, as `display.c` does at the proxy); its
+  mapping at one IOVA in `dart-dcpext` and `dart-dispext0`. Nothing of the
+  panel.
+* Time bounds: HPD poll at most 2 s (40 × 50 ms), each iBoot command
+  500 ms (AFK), plus 100 ms and 150 ms delays.
+* Expected: stage DONE; SET_MODE and SET_SURFACE return 0; the monitor
+  shows the solid colour at the chosen mode. Pin D gives 2 lanes, so the
+  pick is capped at 1920 width (1080p60 fits two HBR2 lanes).
+* Failure: a stage error (the stage named), or DONE with a black or
+  absent picture (record what the monitor shows; then check the
+  converter/dock path, U14).
+* Recovery: `p.reboot()` and the recovery boot with the panel check.
+* Next after a picture: the broker instance pages and the guest path
+  (S1p / S2), and the move of `tbx/*` onto the new bench base
+  `gpu/rst2-reset-path` ecc084da with the panel objects compared again.
+* RISK shared-domain teardown: none. No TBX op powers off or gates any
+  PMGR domain or clock. The domains it touches are only ever set to
+  ACTIVE: `RMX` is shared with the panel and is already ACTIVE; the ATC1
+  domains are shared with `usb-drd1` and are already ACTIVE since m1n1's
+  `usb_init`. Recovery is the watchdog SoC reset, not a teardown.
+* SSD state on this step: the proxy session runs no guest. The ANS/PCIe
+  power closures (`ANS2`, `IMX`, `APCIE`, `APCIE_ST`, `APCIE_GP`,
+  `PCIE_REF`) are disjoint from every domain these ops enable
+  (`PmgrClosureTests`, ADT closure). The SSD is neither initialised nor
+  shut down by this step; whatever state m1n1 left it in stays unchanged.
 
 ---
 

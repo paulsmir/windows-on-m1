@@ -42,6 +42,7 @@ P_TBX_DCPEXT_CONNECT = 0x1402
 RESULT_VERSION = 5
 ACCEPTED_VERSIONS = (3, 4, 5)  # v3 709b939f (S1c2), v4 9f5876e8, v5 e849f8d2+ (call log)
 F_SERVE_CALLS_IN_WAIT = 1
+F_HPD_AFTER_LINKCFG = 2  # image 5d2c5b64+: SET_HPD after link configuration (Asahi order)
 
 # struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 63 little-endian words (v5).
 FIELDS = (
@@ -156,6 +157,7 @@ def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
                                            and t("t_request_done_us") is not None
                                            and r["t_activate_us"] >= r["t_request_done_us"]),
         "serve_calls_in_wait": bool(r["flags"] & F_SERVE_CALLS_IN_WAIT),
+        "hpd_after_linkcfg": bool(r["flags"] & F_HPD_AFTER_LINKCFG),
         "calls_served_in_wait": r["calls_served_in_wait"],
         "connect_unk": "0x%x" % r["connect_resp_unk"],
         "m1n1_connect_rule_ok": r["connect_ret"] == 0,
@@ -262,7 +264,8 @@ def compare_snapshots(regions, before1: dict, before2: dict, after: dict) -> dic
 
 
 def op_deadline_s(pump_ms: int) -> float:
-    return BOOT_BUDGET_S + pump_ms / 1000.0 + DEADLINE_SLACK_S
+    # + 2 s for the optional link-configuration wait (flags bit 1)
+    return BOOT_BUDGET_S + pump_ms / 1000.0 + DEADLINE_SLACK_S + 2
 
 
 def prepare(contract: dict, port: int, s1b: dict, pump_ms: int, pipe: int, regions, snapshot,
@@ -341,6 +344,8 @@ def main(argv) -> int:
     ap.add_argument("--port", type=int, default=1)
     ap.add_argument("--s1b-json", default=None, help="default .local/tbx/TBX-S1b/port<N>.json")
     ap.add_argument("--pump-ms", type=int, default=3000)
+    ap.add_argument("--hpd-after-linkcfg", action="store_true",
+                    help="flags bit 1: SET_HPD only after link configuration, <= 2 s (image 5d2c5b64+)")
     ap.add_argument("--serve-ap-calls", action="store_true",
                     help="flags bit 0: answer AP calls inside AFK command waits (image e849f8d2+)")
     ap.add_argument("-o", "--output", required=True)
@@ -383,7 +388,8 @@ def main(argv) -> int:
         try:
             result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b,
                          args.pump_ms, regions=regions, snapshot=snapshot,
-                         flags=F_SERVE_CALLS_IN_WAIT if args.serve_ap_calls else 0,
+                         flags=(F_SERVE_CALLS_IN_WAIT if args.serve_ap_calls else 0)
+                         | (F_HPD_AFTER_LINKCFG if args.hpd_after_linkcfg else 0),
                          save_pending=lambda d: pending_path.write_text(json.dumps(d, indent=1) + "\n"))
         except Exception as e:  # noqa: BLE001  (UartTimeout and friends)
             print("host side failed after sending (%s); do NOT resend. Next: same command with "
