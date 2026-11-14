@@ -340,7 +340,16 @@ WHY THIS HYPOTHESIS:
   sha256 3390709afce58bf0c6dbeda5b86d7b5005608e7a4d3a655131f5ffac947eaac4
   (reused librust.a; the executor records its own hash).
 * Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
-  c683b1ef33ee7d7e108ff3dbe94659d062957f4966631706144d852104940cbb.
+  580e32e129275642e1816751e2e2e7963fc260567ee339e3d2ee382ea877aedb.
+* Panel guard (read-only, in the tool around the request): the regions
+  the external display node shares with the panel's `disp0` are taken
+  from the live ADT (J313: 0x23b3d0000 size 0x4000, 0x23b738000 size
+  0x1000, 0x23bc3c000 size 0x1000). Each is read twice before 0x1402,
+  100 ms apart; words that differ between those two reads are volatile
+  (counted, ignored). Each is read once more after the request. The reads
+  are 32-bit, through m1n1 `memcpy32` (exception-guarded) into a RAM
+  buffer. They are on blocks the live panel is already using; a register
+  with read side effects in them is a stated risk.
 * Order in one proxy session (dock + monitor on port 1 / left-front):
   1. chainload the S1c image;
   2. TBX-S0c with the USB session's tool -> port 1 attached;
@@ -379,15 +388,23 @@ WHY THIS HYPOTHESIS:
   - request return < 0, with `stage` naming the first failing step;
   - `deadline_hit` (RTKit deadline: 5 s boot budget + pump + 2 s);
   - CONNECT not echoed (U5: next, the proxyclient word);
+  - **stop**: any non-volatile word of a shared region changed across the
+    request (`panel_guard.changed_count` > 0; verdict FAIL, the first 32
+    addresses listed). Do not continue the slot; reboot;
   - proxy loss, a panel change, or the dock detaching.
 * Evidence: `.local/tbx/TBX-S1c/port1.json` (decoded result v2, outcome),
   `s1b-precondition.json`, m1n1 console ("TBX: dcpext ..." line with
-  sent/resp/unk), the step-5 snapshot.
+  sent/resp/unk), `panel_guard` in the JSON (regions, volatile words,
+  changed words), the step-5 snapshot.
 * Recovery: `p.reboot()` is a watchdog SoC reset (m1n1 `reboot` ->
   `wdt_reboot`), which resets `dcpext`, its DARTs and the PMGR domains;
   then the usual AT_PROXY recovery. On an error mid-op nothing is torn
   down on purpose (the firmware may still DMA into its buffers); the op
   refuses a second call (-1100).
+* Panel check after the slot, whatever the outcome: the ordinary recovery
+  boot (AT_PROXY recovery into the normal Windows profile) must show the
+  built-in panel as usual. Record it in the ACTUAL. A panel defect there
+  is attributed to this slot until shown otherwise.
 * Next, by outcome:
   - `CONNECT_NO_AUX`: the crossbar route step (U16). Asahi's
     `drivers/mux/apple-display-crossbar.c` is already local (77cb8f2

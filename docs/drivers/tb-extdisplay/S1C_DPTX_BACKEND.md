@@ -252,7 +252,7 @@ teardown, and its recovery is a proxy reboot.
 | `dcpext` ASC (reg[0] 0x271c00000) | `CPU_CONTROL` (+0x44) start bit; A2I mailbox (+0x8000 block) | panel ASC 0x231c00000 |
 | RAM | m1n1 heap buffers (RTKit, AFK rings, EPIC tx/rx), mapped into `dart-dcpext` in the IOVA window vm_base + 0x1000_0000 .. + 0x2000_0000 | the panel's window is in `dart-dcp` |
 | ATC1 PHY | only `atcphy_dp_set_link_rate` from a SET_LINK_RATE AP call: ATC1 core / lpdptx regions, the same blocks S1b programs | ATC0 |
-| Firmware-side | the `dcpext` firmware drives its own blocks. `dispext0` lists two regions that `disp0` lists too (reg[4] 0x23b3d0000, reg[5] 0x23b738000); m1n1 never writes them. S1a booted the same firmware at the proxy | residual risk, firmware-owned |
+| Firmware-side | the `dcpext` firmware drives its own blocks. `dispext0` lists three regions that `disp0` lists too: reg[4] 0x23b3d0000 (0x4000), reg[5] 0x23b738000 (0x1000), reg[6] 0x23bc3c000 (0x1000). m1n1 never writes them. S1a booted the same firmware at the proxy. Guarded by the S1c tool (sha 580e32e1…), which reads them before (twice, to mark volatile words) and after the request, stops the slot on a changed stable word, and the recovery boot checks the panel | residual risk, firmware-owned, now detected |
 
 Not written by the op: any `disp0`/`dcp` register, DART or SID, dcp.c state
 (`dcp_pmgr_dev`, `dcp_die`, global `dcp`), PCIe, ANS, SMC (the

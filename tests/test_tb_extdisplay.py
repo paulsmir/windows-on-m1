@@ -458,10 +458,55 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
         return s1c, request, readmem, alloc, calls
 
+    REGIONS = [(0x23b3d0000, 0x10, ["/arm-io/disp0"])]
+
+    def _guard(self, change_after=False, volatile_word=False):
+        state = {"n": 0}
+
+        def snapshot(regions):
+            state["n"] += 1
+            words = [0x11111111, 0x22222222, 0x33333333, 0x44444444]
+            if volatile_word:
+                words[0] = state["n"]          # changes on every read
+            if change_after and state["n"] == 3:
+                words[2] = 0xdeadbeef          # changed by the request
+            return {0x23b3d0000: struct.pack("<4I", *words)}
+
+        return {"regions": self.REGIONS, "snapshot": snapshot, "settle": lambda _: None}
+
+    def test_shared_regions_from_display_nodes(self):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        displays = {
+            "/arm-io/disp0": [(0x230000000, 0x3e8000), (0x23b3d0000, 0x4000), (0x23b738000, 0x1000),
+                              (0x23bc3c000, 0x1000)],
+            "/arm-io/dispext0": [(0x270000000, 0x118000), (0x23b3d0000, 0x4000),
+                                 (0x23b738000, 0x1000), (0x23bc3c000, 0x1000)],
+        }
+        got = s1c.shared_regions("/arm-io/dispext0", displays)
+        self.assertEqual([(a, sz) for a, sz, _ in got],
+                         [(0x23b3d0000, 0x4000), (0x23b738000, 0x1000), (0x23bc3c000, 0x1000)])
+        self.assertEqual(got[0][2], ["/arm-io/disp0"])
+
+    def test_panel_guard_stops_on_a_changed_stable_word(self):
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, _ = self._fake()
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000,
+                      **self._guard(change_after=True))
+        self.assertEqual(out["verdict"], "FAIL")
+        self.assertEqual(out["panel_guard"]["changed"],
+                         [{"addr": "0x23b3d0008", "before": "0x33333333", "after": "0xdeadbeef"}])
+        s1c, request, readmem, alloc, _ = self._fake()
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000,
+                      **self._guard(volatile_word=True))
+        self.assertEqual(out["verdict"], "PASS")
+        self.assertEqual((out["panel_guard"]["volatile_words"], out["panel_guard"]["changed_count"]), (1, 0))
+        with self.assertRaises(SystemExit):
+            s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+
     def test_pass_on_pin_d_port1(self):
         s1c, request, readmem, alloc, calls = self._fake()
         contract = json.loads(CONTRACT.read_text())
-        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
         self.assertEqual(calls, [(0x1402, 0, 1, 3000, 0x10000)])
         self.assertEqual(out["remote_port_word"], "0x8010")
         self.assertEqual(out["verdict"], "PASS")
@@ -474,7 +519,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         s1c, request, readmem, alloc, _ = self._fake(activate_calls=0, lane_calls=0, rate_calls=0,
                                                      last_rate_mbps=0, connect_ret=-1,
                                                      connect_resp_unk=0)
-        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
         # echo matches; m1n1's unk == 0x100 rule fails but Asahi's does not
         self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_NO_AUX"))
         self.assertFalse(out["observed"]["m1n1_connect_rule_ok"])
@@ -482,17 +527,18 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
     def test_failures_name_the_unknown(self):
         contract = json.loads(CONTRACT.read_text())
         s1c, request, readmem, alloc, _ = self._fake(connect_resp_target=0x101)
-        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
         self.assertEqual(out["verdict"], "FAIL")
         self.assertIn("U5", " ".join(out["problems"]))
         s1c, request, readmem, alloc, _ = self._fake(stage=8, error=-1, deadline_hit=1)
-        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
         self.assertIn("deadline", " ".join(out["problems"]))
         s1c, request, readmem, alloc, _ = self._fake(stage=7, error=-2, max_lanes=0)
-        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
         self.assertIn("stopped at PHY", " ".join(out["problems"]))
         with self.assertRaises(SystemExit):
-            s1c.run(request, readmem, alloc, contract, 1, {"verdict": "FAIL"}, 3000)
+            s1c.run(request, readmem, alloc, contract, 1, {"verdict": "FAIL"}, 3000,
+                    **self._guard())
 
     def test_result_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c

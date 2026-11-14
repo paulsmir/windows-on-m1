@@ -6,7 +6,7 @@ raise HPD, let the firmware make its PHY AP calls for a bounded time, and
 record what came back.
 
 Prerequisites in the same proxy session, in this order:
-  1. the TBX m1n1 build (tbx/bench-atc a2bb4c7b or later) is chainloaded,
+  1. the TBX m1n1 build (tbx/bench-atc 5327f103 or later) is chainloaded,
      so proxy ops 0x1400 and 0x1402 exist;
   2. TBX-S0c attached the port and TBX-S1b returned PASS on it.
 
@@ -19,6 +19,13 @@ iBoot left unmapped into the pipe's own DART, and talks to the firmware
 (CONNECT, REQUEST_DISPLAY, SET_HPD; AP calls answered by the ATC DPTX
 backend, which only sets the link rate).  The panel's DCP, its DARTs and
 dcp.c state are not touched.  One call per boot (a second returns -1100).
+
+Read-only panel guard: the external pipe's display node lists register
+regions that the panel's display node lists too (J313: 0x23b3d0000,
+0x23b738000, 0x23bc3c000).  They are found in the live ADT (u.adt), read
+twice before the request (32-bit reads, m1n1 memcpy32 into a RAM buffer)
+to mark words that change on their own, and once after.  A stable word
+that changed is a stop: verdict FAIL, "shared region changed".
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ import datetime
 import json
 import struct
 import sys
+import time
 from pathlib import Path
 
 P_TBX_DCPEXT_CONNECT = 0x1402
@@ -112,22 +120,83 @@ def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
     return ("PASS" if not problems else "FAIL"), problems, observed, outcome
 
 
+DISPLAY_TYPES = ("display-subsystem", "ext-display-subsystem")
+MAX_REPORTED_CHANGES = 32
+
+
+def shared_regions(ext_path: str, displays: dict) -> list:
+    """displays: {node path: [(addr, size), ...]} of every display node.
+    Returns [(addr, size, [other paths])] for each region of ext_path that
+    another display node lists at the same address."""
+    out = []
+    for addr, size in displays.get(ext_path, []):
+        others = sorted(pth for pth, regs in displays.items()
+                        if pth != ext_path and any(a == addr for a, _ in regs))
+        if others:
+            out.append((addr, size, others))
+    return out
+
+
+def live_displays(adt) -> dict:
+    """{path: [(addr, size)]} for every /arm-io display node of the live ADT."""
+    out = {}
+    for node in adt["/arm-io"]:
+        # proxyclient __getattr__ maps "_" to "-": read the property dict.
+        dtype = node._properties.get("device_type")
+        if isinstance(dtype, bytes):
+            dtype = dtype.split(b"\0", 1)[0].decode()
+        if dtype in DISPLAY_TYPES and "reg" in node._properties:
+            out["/arm-io/" + node.name] = [node.get_reg(i) for i in range(len(node.reg))]
+    return out
+
+
+def compare_snapshots(regions, before1: dict, before2: dict, after: dict) -> dict:
+    """Snapshots map region address -> bytes.  Words that differ between the
+    two before-reads are volatile and ignored; any other word that differs
+    after the request is reported."""
+    volatile, changed = 0, []
+    for addr, size, _ in regions:
+        b1, b2, a = before1[addr], before2[addr], after[addr]
+        for off in range(0, size, 4):
+            w1, w2, wa = (struct.unpack_from("<I", x, off)[0] for x in (b1, b2, a))
+            if w1 != w2:
+                volatile += 1
+            elif wa != w1:
+                changed.append({"addr": "0x%x" % (addr + off), "before": "0x%08x" % w1,
+                                "after": "0x%08x" % wa})
+    return {"regions": [{"addr": "0x%x" % a, "size": "0x%x" % sz, "shared_with": o}
+                        for a, sz, o in regions],
+            "volatile_words": volatile, "changed_count": len(changed),
+            "changed": changed[:MAX_REPORTED_CHANGES]}
+
+
 def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pump_ms: int,
-        pipe: int = 0) -> dict:
+        pipe: int = 0, regions=None, snapshot=None, settle=time.sleep) -> dict:
     atc = contract["ports"][port]["atc_phy"]["instance"]
     if s1b.get("verdict") != "PASS" or s1b.get("atc_instance") != atc:
         raise SystemExit("TBX-S1b did not PASS on ATC %d in this session" % atc)
     expected_lanes = 2 if s1b["mode"] == 3 else 4  # USB3_DP pin D : DP pin C/E
     die = contract["ports"][port].get("die", 0)
+    if regions is None or snapshot is None:
+        raise SystemExit("panel guard: shared regions and a snapshot reader are required")
+    before1 = snapshot(regions)
+    settle(0.1)
+    before2 = snapshot(regions)
     buf = alloc(0x100)
     ret = request(P_TBX_DCPEXT_CONNECT, pipe, atc, pump_ms, buf)
     ret = ret - (1 << 64) if ret >= (1 << 63) else ret
+    after = snapshot(regions)
+    guard = compare_snapshots(regions, before1, before2, after)
     r = decode(readmem(buf, RESULT_SIZE))
     v, problems, observed, outcome = verdict(r, expected_lanes)
+    if guard["changed_count"]:
+        problems.append("shared region changed: %d stable words (stop; panel check by the "
+                        "recovery boot)" % guard["changed_count"])
+        v, outcome = "FAIL", "FAIL"
     return {"port": port, "pipe": pipe, "atc_instance": atc, "request_ret": ret,
             "remote_port_word": "0x%04x" % remote_port_word(0, atc, die),
             "expected_lanes": expected_lanes, "result": r, "observed": observed,
-            "problems": problems, "verdict": v, "outcome": outcome}
+            "panel_guard": guard, "problems": problems, "verdict": v, "outcome": outcome}
 
 
 def main(argv) -> int:
@@ -144,7 +213,21 @@ def main(argv) -> int:
     contract = json.loads(Path(args.contract).read_text())
     s1b_path = Path(args.s1b_json or ".local/tbx/TBX-S1b/port%d.json" % args.port)
     s1b = json.loads(s1b_path.read_text())
-    result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b, args.pump_ms)
+    ext_path = contract["pipes"][0]["disp"]["path"]
+    regions = shared_regions(ext_path, live_displays(u.adt))
+    if not regions:
+        raise SystemExit("panel guard: no region shared between %s and another display" % ext_path)
+    scratch = u.malloc(max(size for _, size, _ in regions))
+
+    def snapshot(regs):
+        out = {}
+        for addr, size, _ in regs:
+            p.memcpy32(scratch, addr, size)  # 32-bit MMIO reads in m1n1
+            out[addr] = p.iface.readmem(scratch, size)
+        return out
+
+    result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b, args.pump_ms,
+                 regions=regions, snapshot=snapshot)
     result["utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n")
