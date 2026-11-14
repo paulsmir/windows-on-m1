@@ -15,7 +15,15 @@
 #define BCM_CHIP_H
 
 #include <stddef.h>
+#if defined(_KERNEL_MODE)
+/* WDK kernel mode: the VC runtime stdint.h does not build under /kernel. */
+typedef unsigned __int8 uint8_t;
+typedef unsigned __int16 uint16_t;
+typedef unsigned __int32 uint32_t;
+typedef unsigned __int64 uint64_t;
+#else
 #include <stdint.h>
+#endif
 
 #define BCM_PCI_VENDOR_BROADCOM   0x14e4u
 #define BCM_PCIE_CFG_BAR0_WINDOW  0x80u
