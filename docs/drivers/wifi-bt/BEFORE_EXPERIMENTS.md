@@ -438,3 +438,58 @@ Run order: read → smc-write → pcie (no separate smc-attach).
   - Full proxy reboot before any guest boot.
 - No SMC stop.  Recovery: full proxy reboot; power-cycle to `Running proxy` if the
   proxy does not return.
+
+---
+
+## WBT000d ACTUAL summary (architect, EXP2426, ledger b4086ddc) — verified with the decoder
+
+- pcie-up post_state: `refclk_on` false (LANE_CFG 0x0, PORT_REFCLK 0x100).
+- refclk: CFGACC 0x35 → 0x8035; REFCLK0REQ → LANE_CFG 0x5 (ACK0); REFCLK1REQ → 0xf
+  (ACK1), both ACKs at once; CFGACC cleared; REFCLKEN → 0x60f; PORT_REFCLK
+  0x100 → 0x101.
+- PERST# 0x76a02 → 0x76a03.
+- link: LTSSM start, LINKSTS 0x99000001 at the first poll.
+- fn0 `14e4:4425` class 0x028000 pin 1 (INTA); fn1 `14e4:5f69` class 0x028000 pin 2
+  (INTB).  Both have caps PM 0x48, MSI 0x58, vendor 0x68, PCIe 0xac.
+- No reset.  Verdict: CONFIRMED (refclk hypothesis).  U-11 closed: fn1 has an INTx
+  pin.
+
+## G1 BEFORE — m1n1 `WIFI_PCIE_LINK` build trains the link from P_PCIE_INIT alone (proxy-only)
+
+- WHY THIS HYPOTHESIS: EXP2426 trained the link with exactly the sequence that
+  `pcie_wlan.c` now performs inside `pcie_init`.  Only the actor changes (m1n1 instead
+  of the proxy tool), plus the 100 ms delays of Asahi `pcie-apple.c:623,634`.
+- Image: `.local/experiments/m1n1-wifi-link-590fa63b/m1n1-rst2abc-wifi-link.macho`,
+  sha256 `590fa63b844c57451e0cad79334826366d4e1e6b3d4a83ab5e01afefa6a56eea`.
+  - m1n1 `b7c1f1e0` (branch `wifi/port-refclk` on `ecc084da`); bench flags +
+    `WIFI_PCIE_LINK=1`.
+  - Build info: `m1n1-build-info.json` next to the image.
+  - The default build of the same tree is byte-identical to the bench image
+    `a6916e26`.
+- Single variable: chainload this image at the proxy (as the TBX images were
+  chainloaded, with the bench LLD wrapper), then the unchanged WBT000 probe.  Its
+  `P_PCIE_INIT` now runs the rail, refclk, PERST# and LTSSM steps:
+
+  ```bash
+  python3 tools/wifi_bt/wbt000_apcie_probe.py --confirm-experiment WBT-G1 --machine j313 \
+      --proxyclient <bench m1n1 proxyclient> --output <ev>/g1-probe.json --private-dir <ev>/private
+  ```
+
+  `wbt000_apcie_probe.py` sha256 `e6ae41a8…` (unchanged).  Tee stdout: the m1n1 console
+  arrives as `TTY>` lines.
+- Expected:
+  - TTY: `pcie-wlan: rail on (SMC key 0x67503064 = 0x800001)`, then
+    `pcie: Initializing port 0`, then `pcie-wlan: port 0 link up (LINKSTS 0x99000001)`
+    or similar;
+  - probe verdict `BOTH_FUNCTIONS` with fn0 4425 and fn1 5f69.
+  - The probe's final `P_PCIE_SHUTDOWN` takes the port down again; that is fine at
+    the proxy.
+- Failure:
+  - `pcie-wlan: … rail not touched` → ADT mismatch; nothing written to the SMC.
+  - Refclk ACK timeout, or link not up → compare with EXP2426's per-step receipts.
+  - A reset → TTY lines name the step.
+- SSD: as WBT000c/d.  `pcie_init` (enable only), and port-0/PHY/GPIO/SMC writes; no
+  controller PHY beyond what `pcie_init` always did.  Full proxy reboot before any
+  guest boot.  The SMC session stays open until that reboot.
+- Recovery: proxy reboot back to the bench image `a6916e26`; power-cycle if the proxy
+  does not return.
