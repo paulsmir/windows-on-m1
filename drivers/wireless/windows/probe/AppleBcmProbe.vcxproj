@@ -33,8 +33,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer stays 0.0.2.0; the driver has no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.0.2.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.0.3.0 (probe rev 3); the driver has no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.0.3.0</TimeStamp></Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />

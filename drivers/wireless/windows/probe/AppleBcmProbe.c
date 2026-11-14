@@ -29,7 +29,13 @@
 
 #include "bcm_chip.h"
 
-#define PROBE_VERSION 2u
+#define PROBE_VERSION 3u
+/* G3b: shared level INTx connected, never claimed (no firmware -> the chip is silent);
+ * more than this many ISR entries means a stuck line, and a DPC on another CPU sets
+ * PCI Command.InterruptDisable (bit 10) to stop it. */
+#define PROBE_STORM_LIMIT 64
+#define PCI_CMD_INTX_DISABLE 0x0400u
+#define PCI_STS_INTX_PENDING 0x0008u
 #define PROBE_TAG 'pmcB'
 
 typedef enum PROBE_STATUS {
@@ -48,6 +54,13 @@ typedef struct PROBE_CONTEXT {
     SIZE_T Bar0Length;
     BUS_INTERFACE_STANDARD Bus;
     BOOLEAN BusValid;
+    WDFINTERRUPT Interrupt;
+    WDFTIMER Timer;
+    ULONG TimerShot;
+    volatile LONG IsrCount;
+    volatile LONG StormGuard;
+    volatile LONG GuardQueued;
+    KDPC GuardDpc[2];          /* [0] targets CPU 0, [1] targets CPU 1 */
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -56,11 +69,16 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD ProbeEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE ProbeEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE ProbeEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ProbeEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_INTERRUPT_ISR ProbeEvtIsr;
+EVT_WDF_TIMER ProbeEvtTimer;
+KDEFERRED_ROUTINE ProbeGuardDpc;
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, ProbeEvtDeviceAdd)
 #pragma alloc_text(PAGE, ProbeEvtPrepareHardware)
+#pragma alloc_text(PAGE, ProbeEvtD0EntryPostInterruptsEnabled)
 #endif
 
 static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
@@ -92,6 +110,114 @@ static NTSTATUS ProbeConfigRead32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _O
     return done == sizeof(*Value) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
 }
 
+static NTSTATUS ProbeConfigWrite16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _In_ USHORT Value)
+{
+    ULONG done = Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, Offset,
+                                     sizeof(Value));
+    return done == sizeof(Value) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
+}
+
+/* DIRQL.  The chip has no firmware, so nothing of ours can be pending: never claim. */
+BOOLEAN
+ProbeEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+    PPROBE_CONTEXT ctx = ProbeGetContext(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(MessageID);
+    if (InterlockedIncrement(&ctx->IsrCount) >= PROBE_STORM_LIMIT &&
+        InterlockedExchange(&ctx->GuardQueued, 1) == 0) {
+        /* A level storm re-enters this CPU at every EOI: run the guard elsewhere. */
+        (VOID)KeInsertQueueDpc(&ctx->GuardDpc[KeGetCurrentProcessorNumberEx(NULL) == 0 ? 1 : 0],
+                               NULL, NULL);
+    }
+    return FALSE;
+}
+
+/* DISPATCH_LEVEL on another CPU: mask the function's INTx at its Command register. */
+VOID
+ProbeGuardDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
+{
+    PPROBE_CONTEXT ctx = (PPROBE_CONTEXT)Context;
+    ULONG cmdsts = 0;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (!ctx || !ctx->BusValid)
+        return;
+    if (NT_SUCCESS(ProbeConfigRead32(ctx, 0x04, &cmdsts)))
+        (VOID)ProbeConfigWrite16(ctx, 0x04, (USHORT)((cmdsts & 0xffffu) | PCI_CMD_INTX_DISABLE));
+    InterlockedExchange(&ctx->StormGuard, 1);
+}
+
+/* PASSIVE_LEVEL one-shot: receipt after 10 s, then after 60 s. */
+VOID
+ProbeEvtTimer(_In_ WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PPROBE_CONTEXT ctx = ProbeGetContext(device);
+    ULONG cmdsts = 0;
+    ULONG count = (ULONG)InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
+    ctx->TimerShot++;
+    ProbeWriteReceipt(device, ctx->TimerShot == 1 ? L"IsrCount10s" : L"IsrCount60s", count);
+    ProbeWriteReceipt(device, L"StormGuard", (ULONG)InterlockedCompareExchange(&ctx->StormGuard, 0, 0));
+    if (ctx->BusValid && NT_SUCCESS(ProbeConfigRead32(ctx, 0x04, &cmdsts)))
+        ProbeWriteReceipt(device, L"CmdStatusAfter", cmdsts);
+    if (ctx->TimerShot == 1)
+        (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_SEC(50));
+}
+
+NTSTATUS
+ProbeEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PPROBE_CONTEXT ctx = ProbeGetContext(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+    PAGED_CODE();
+    if (ctx->Interrupt && ctx->Timer && ctx->TimerShot == 0)
+        (VOID)WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_SEC(10));
+    return STATUS_SUCCESS;
+}
+
+/* Connect the line interrupt only when the function does not already assert INTx. */
+static VOID ProbeConnectInterrupt(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
+                                  _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Translated)
+{
+    WDF_INTERRUPT_CONFIG config;
+    ULONG i, count = WdfCmResourceListGetCount(Translated), cmdsts = 0;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR raw = NULL, tr = NULL;
+    NTSTATUS status;
+
+    for (i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
+        if (d && d->Type == CmResourceTypeInterrupt) {
+            tr = d;
+            raw = WdfCmResourceListGetDescriptor(Raw, i);
+            break;
+        }
+    }
+    if (!tr || !raw) {
+        ProbeWriteReceipt(Device, L"InterruptConnected", 0);
+        return;
+    }
+    ProbeWriteReceipt(Device, L"InterruptRawVector", raw->u.Interrupt.Vector);
+    ProbeWriteReceipt(Device, L"InterruptFlags", raw->Flags);
+    ProbeWriteReceipt(Device, L"InterruptShare", raw->ShareDisposition);
+    (VOID)ProbeConfigRead32(Ctx, 0x04, &cmdsts);
+    ProbeWriteReceipt(Device, L"CmdStatusBefore", cmdsts);
+    if ((cmdsts >> 16) & PCI_STS_INTX_PENDING) {
+        ProbeWriteReceipt(Device, L"InterruptConnected", 0);
+        ProbeWriteReceipt(Device, L"IntxPendingAtStart", 1);
+        return;
+    }
+    ProbeWriteReceipt(Device, L"IntxPendingAtStart", 0);
+    WDF_INTERRUPT_CONFIG_INIT(&config, ProbeEvtIsr, NULL);
+    config.InterruptRaw = raw;
+    config.InterruptTranslated = tr;
+    status = WdfInterruptCreate(Device, &config, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Interrupt);
+    if (!NT_SUCCESS(status))
+        Ctx->Interrupt = NULL;
+    ProbeWriteReceipt(Device, L"InterruptCreateStatus", (ULONG)status);
+    ProbeWriteReceipt(Device, L"InterruptConnected", NT_SUCCESS(status) ? 1u : 0u);
+}
+
 NTSTATUS
 ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
                         _In_ WDFCMRESLIST ResourcesTranslated)
@@ -104,7 +230,6 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     NTSTATUS status;
     PROBE_STATUS verdict;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
     PAGED_CODE();
 
     ProbeWriteReceipt(Device, L"ProbeVersion", PROBE_VERSION);
@@ -172,6 +297,7 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     ProbeWriteReceipt(Device, L"ChipRev", chip.rev);
     ProbeWriteReceipt(Device, L"SteppingKnown", bcm_chip_stepping(desc, chip.rev) != NULL);
     ProbeWriteReceipt(Device, L"ProbeStatus", verdict);
+    ProbeConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);
     return STATUS_SUCCESS;
 }
 
@@ -197,6 +323,11 @@ ProbeEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDFDEVICE device;
+    WDF_TIMER_CONFIG timerConfig;
+    WDF_OBJECT_ATTRIBUTES timerAttributes;
+    PPROBE_CONTEXT ctx;
+    NTSTATUS status;
+    ULONG cpu;
 
     UNREFERENCED_PARAMETER(Driver);
     PAGED_CODE();
@@ -204,10 +335,25 @@ ProbeEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = ProbeEvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = ProbeEvtReleaseHardware;
+    pnp.EvtDeviceD0EntryPostInterruptsEnabled = ProbeEvtD0EntryPostInterruptsEnabled;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PROBE_CONTEXT);
-    return WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+    ctx = ProbeGetContext(device);
+    for (cpu = 0; cpu < 2; cpu++) {
+        KeInitializeDpc(&ctx->GuardDpc[cpu], ProbeGuardDpc, ctx);
+        KeSetImportanceDpc(&ctx->GuardDpc[cpu], HighImportance);
+        KeSetTargetProcessorDpc(&ctx->GuardDpc[cpu], (CCHAR)cpu);
+    }
+    WDF_TIMER_CONFIG_INIT(&timerConfig, ProbeEvtTimer);
+    timerConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+    timerAttributes.ParentObject = device;
+    timerAttributes.ExecutionLevel = WdfExecutionLevelPassive;
+    return WdfTimerCreate(&timerConfig, &timerAttributes, &ctx->Timer);
 }
 
 NTSTATUS
