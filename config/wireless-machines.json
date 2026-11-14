@@ -206,7 +206,16 @@
           "EXP2429 full.log (UEFI boots from the emulated NVMe at segment 0)",
           "EXP2431 g1b-bars.json",
           "guest layout config/j313-guest-layout.json (low memory 0x100000-0x40000000)"
-        ]
+        ],
+        "intx": {
+          "gsiv": 695,
+          "pins": [
+            "INTA",
+            "INTB"
+          ],
+          "root_port_adr": "0x00000000",
+          "notes": "port 0 AIC 695 (level, PORT_INTSTAT[3:0]) routed by m1n1 to vSPI 695; fn0 INTA, fn1 INTB (EXP2426) share it"
+        }
       }
     }
   }
