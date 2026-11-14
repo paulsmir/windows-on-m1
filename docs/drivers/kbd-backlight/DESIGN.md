@@ -160,8 +160,11 @@ Differences between the layers:
 
 1. **State at guest entry.** Whether iBoot/m1n1 leave FPWM1 powered and the PWM running
    (Asahi's `default-state = keep` suggests it can be). First checkpoint reads it.
-2. **Per-bit meaning of CONTROL.** 0x4021 and 0x4000 are observed values; the names
-   ENABLE(0)/UPDATE(5)/OUTPUT_ENABLE(14) are labels, not documented semantics.
+2. **Per-bit meaning of CONTROL** — partly resolved on hardware (EXP2433, rev 3cfc5261
+   recheck): after writing 0x4021 the block reads back 0x4001 with the written ON/OFF
+   cycles, so bit 5 (UPDATE) is a self-clearing latch strobe and 0x4001 is the running
+   steady state; the driver writes 0x4021 on every level change. Bits 0/14 remain
+   labels (ENABLE/OUTPUT_ENABLE) from the macOS sequence.
 3. **24 MHz on t8103.** Confirmed on an M4 Pro and in Asahi's DT, not read on the J313.
    A wrong clock only changes the frequency, not safety.
 4. **Duty cap on J313 itself.** 70 % follows from the J313 table and the M4 Pro

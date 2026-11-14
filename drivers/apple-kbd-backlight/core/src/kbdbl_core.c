@@ -24,6 +24,11 @@ const struct kbdbl_pwm_ip *kbdbl_pwm_ip_find(uint32_t kind)
     return NULL;
 }
 
+int kbdbl_control_readback_ok(uint32_t programmed, uint32_t live)
+{
+    return live == (programmed & ~KBDBL_FPWM_CTRL_UPDATE);
+}
+
 /* ---- configuration and register values -------------------------------- */
 
 int kbdbl_config_validate(const struct kbdbl_config *c)
