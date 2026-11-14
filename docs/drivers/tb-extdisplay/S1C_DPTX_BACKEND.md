@@ -609,11 +609,11 @@ the panel proof).
      DPTX AP calls during the modeset are answered.
 2. **Does the S1c3 opt-in act during an iBoot wait? No.**
    * It classifies messages on the waiting endpoint only (DPTX).
-   * During an iBoot wait, `afk_epic_command_transport_step` (`afk.c:612`)
+   * During an iBoot wait, `afk_epic_command_transport_step` (`afk.c:617`)
      consumes a doorbell meant for another endpoint and returns 0. The
      other ring is read only by `afk_epic_work`.
 3. **"EPIC: rtkit_recv failed!" was not a real receive error.**
-   * It comes from `afk_epic_poll` (`afk.c:182`) inside the frame op's
+   * It comes from `afk_epic_poll` (`afk.c:190`) inside the frame op's
      `afk_epic_work` (HPD loop): `rtkit_recv_one_dispatch` refuses once a
      bounded deadline has expired (`rtkit.c:597`).
    * That deadline was armed by op 0x1402 (5 s + pump + 2 s from its
