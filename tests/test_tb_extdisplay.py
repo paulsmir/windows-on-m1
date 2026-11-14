@@ -844,6 +844,23 @@ class Stage1eFrameTests(unittest.TestCase):
         self.assertEqual([n for n, _ in stages], list(fe.STAGES))
 
 
+class Stage1fModesTests(unittest.TestCase):
+    def test_decode_and_estimated_fit(self):
+        from tb_extdisplay import stage1f_modes as fm
+        w = [0] * fm.WORDS
+        w[0], w[1], w[2] = 1, 3, 1
+        recs = [(1, 1920, 1200, 60 << 16), (1, 2560, 1440, 60 << 16), (1, 3840, 2160, 60 << 16)]
+        for i, r in enumerate(recs):
+            w[3 + 4 * i:7 + 4 * i] = list(r)
+        c = 3 + 4 * fm.MAX_T
+        w[c:c + 5] = [1, 1, 1, 1, 32]
+        out = fm.decode(struct.pack("<%dI" % fm.WORDS, *w))
+        self.assertEqual([t["est_fits"] for t in out["timings"]], [True, True, False])
+        self.assertEqual(out["largest_estimated_fit"]["width"], 2560)
+        self.assertEqual(out["colours"][0]["bpp"], 32)
+        self.assertFalse(out["truncated"])
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()

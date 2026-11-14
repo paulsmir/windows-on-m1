@@ -933,6 +933,91 @@ height cap (only `tbx_dcpext.o` changes).
 
 Allowed writes, time bounds, recovery, and the RISK/SSD lines: as S1e2.
 
+## TBX-S1f-a - EXP2444 reproduced on the new bench base through dcp_ext, plus measurements (proxy, next display window)
+
+* Hypothesis: the S1e2 result (EXP2444: SET_MODE 0, SET_SURFACE 0) is
+  reproduced on the new bench base `gpu/rst2-reset-path` ecc084da with the
+  bring-up moved into the production unit `dcp_ext.c` (TBX-S1d).
+  Read-only additions record what the next decisions need:
+  * all 45 timings and 16 colour modes;
+  * the dock's DP capabilities (DP_SID_STATUS `mode_data`, for 4 lanes and
+    U17).
+
+WHY THIS HYPOTHESIS:
+1. Rebase proof (S1C_DPTX_BACKEND 3.12): against a plain ecc084da build,
+   every object outside the TBX-touched files disassembles identically,
+   panel/DCP/IOMFB/HV included.
+2. `dcp_ext.c` is the S1e2 code path moved, not changed: same calls, same
+   order, same stage numbers. The TBX ops are thin wrappers with the same
+   result blocks.
+3. The measurements are reads (iBoot GET_TIMING/COLOR_MODES; port
+   controller register 0x58 through the USB session's tool).
+
+* Single variable: the image. It is the new base plus the `dcp_ext`
+  refactor; equivalence is shown offline. The measurements do not change
+  any state.
+* Image: m1n1 `tbx/rst2-atc` f344e820 = ecc084da + the TBX line (13
+  commits replayed, plus 9a2f1022 SET_MODE wait, 6c96f53e height cap,
+  8150e563 dcp_ext, f344e820 modes op). The executor rebuilds with the
+  bench flags and checks `git diff ecc084da..f344e820` together with the
+  object comparison.
+  * Local clean reference macho:
+    `.local/tbx/TBX-S1f/m1n1-tbx-rst2-f344e820.macho`, sha256
+    989746401626ac6b6164fb38a3e2a52b3835a91f1dd77b811f7ce3cd2a535b97.
+* Tools:
+  * `stage1c_dcpext_connect.py` (sha dcd40122…);
+  * `stage1e_frame.py` (sha c817d8f3…);
+  * new `stage1f_modes.py`, sha256
+    0fc30a006376a409747d8ed54cd44b3ba82b4cea18ba28df3627d307eb502505;
+  * the USB session's port-controller read tool for register 0x58.
+* Order in one proxy session:
+  1. chainload f344e820;
+  2. S0c, and a read of register 0x58 (DP_SID_STATUS, 17 bytes) right
+     after attach (USB session's tool, read-only);
+  3. S1b precondition;
+  4. route (0x1403);
+  5. connect `--serve-ap-calls`; CONNECT_AUX_MODES expected;
+  6. `stage1f_modes.py -o .local/tbx/TBX-S1f/modes.json`;
+  7. `stage1e_frame.py --max-width 1920 --mode-timeout-ms 8500 --colour <value per the S1e2 picture result> -o .local/tbx/TBX-S1f/frame.json`;
+  8. the operator records the monitor;
+  9. `p.reboot()`, then the recovery boot with the panel check.
+* Expected:
+  * steps 5 and 7 repeat EXP2442 and EXP2444 (`connect_ret` 0,
+    REQUEST_DISPLAY 0, link 2 × 5400; SET_MODE 0, SET_SURFACE 0, DPTX
+    calls answered in the SET_MODE wait);
+  * `modes.json` lists 45 timings and 16 colour modes with the estimated
+    fit;
+  * register 0x58 gives `mode_data`: bits 23:16 = the UFP_D pin
+    assignments the dock offers (bit 2 = C, bit 4 = E).
+* Failure:
+  * any difference from EXP2444 in steps 5 or 7: the new base or the
+    refactor is suspect; compare per stage;
+  * a guard stop, or a proxy loss.
+* Allowed writes, time bounds, recovery: as S1e2. Steps 2 and 6 are reads.
+* RISK shared-domain teardown: none (no op powers off or gates anything;
+  `RMX` and the ATC1 domains are only set ACTIVE).
+* SSD state on this step: no guest; ANS/PCIe closures disjoint; the SSD
+  is untouched.
+
+## TBX-S1f-b - boot-time cold plug in m1n1 (design; depends on the USB session's answer)
+
+* Goal: a monitor attached before boot shows a m1n1 test pattern through
+  guest boot. The guest is unaware of it; USB3 on the dock keeps working.
+* Sequence at m1n1 start, behind a build flag that is off by default:
+  1. HPM port 1 read (STATUS, DATA_STATUS; SSPS 0 if needed, as S0c);
+  2. if DP is configured: ATC1 PHY USB3_DP with DWC3 still in reset,
+     published as an executed PHY_PLAN in the USB mailbox (proposal sent
+     to the USB session; their answer pending);
+  3. route 0x1403;
+  4. `dcp_ext_boot` / `dcp_ext_connect` (AP calls answered);
+  5. `dcp_ext_set_mode` (preferred timing within the link budget);
+  6. `dcp_ext_alloc_fb` / `dcp_ext_show` (test pattern);
+  7. continue to the guest.
+* Panel identity proof: by disassembly, as before. The flag off must
+  build identical objects.
+* Not prepared as code until the USB session agrees the handoff contract
+  (who sets the PHY before xHCI, how the plan is published).
+
 ---
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)

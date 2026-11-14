@@ -628,6 +628,31 @@ the panel proof).
    3. (a) bandwidth: very low (about 3.7 Gbit/s needed, 8.64 available).
 5. **Next step:** TBX-S1e2 on c5233f1d (HARDWARE_PLAN).
 
+### 3.14 TBX-S1d: `dcp_ext.c` (m1n1 tbx/rst2-atc 8150e563)
+
+* **What it is.** The proxy-proven bring-up became a production unit:
+  * `dcp_ext_boot` (power, own DARTs, firmware mappings, RTKit under an
+    optional deadline, AFK, PHY backend, dpav/dptx/iBoot endpoints, opt-in
+    answering of DPTX AP calls);
+  * `dcp_ext_connect` (CONNECT, REQUEST_DISPLAY, HPD now or after the link
+    configuration);
+  * `dcp_ext_pump`;
+  * `dcp_ext_set_mode` (DPTX calls answered in the wait);
+  * `dcp_ext_alloc_fb` / `dcp_ext_show`.
+* **Per-instance state** (PMGR device, die, PHY node) lives in `dcp_ext_t`.
+* **The panel keeps `dcp_init()` untouched.** Folding both into one
+  `dcp_init` would change `dcp.o` and needs its own panel proof; that is
+  deliberately deferred.
+* **The TBX ops 0x1402 and 0x1404 are wrappers** with the same result
+  blocks, stage numbers (the `dcp_ext_stage` values equal the TBX stage
+  values) and prints.
+* **Proof.** Against ecc084da, 195 objects are identical; the differences
+  are only the TBX-touched files and the new `dcp_ext.o`. An apparent
+  `usb_dwc3.o` difference in a pre-commit build was the USB product
+  string's length (BUILD_TAG with "-dirty"); it is identical in the clean
+  build.
+* **Op 0x1405** (f344e820) dumps every iBoot timing and colour mode.
+
 ### 3.5 Ownership
 
 | Concern | Owner |
