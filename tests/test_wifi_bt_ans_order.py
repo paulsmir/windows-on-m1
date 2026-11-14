@@ -69,8 +69,17 @@ class AnsOrder(unittest.TestCase):
         r = self.go(d)
         self.assertEqual(r["verdict"], "SSD_UNAFFECTED")
         self.assertEqual(d.calls, ["nvme_init", "nvme_shutdown", "pcie_init", "nvme_init",
-                                   "nvme_shutdown", "nvme_init", "pcie_shutdown", "pcie_init",
                                    "nvme_shutdown", "pcie_shutdown"])
+
+    def test_never_pcie_shutdown_while_ans_is_up(self):
+        d = Disk()
+        orig = d.pcie_shutdown
+
+        def guarded():
+            assert not d.nvme_up, "pcie_shutdown with ANS initialised (EXP2434 phase 3)"
+            return orig()
+        d.pcie_shutdown = guarded
+        self.assertEqual(self.go(d)["verdict"], "SSD_UNAFFECTED")
 
     def test_corruption_detected(self):
         self.assertEqual(self.go(Disk(corrupt_after_pcie=True))["verdict"], "SSD_DATA_DIFFERS")

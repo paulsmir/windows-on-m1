@@ -7,12 +7,13 @@ Sequence, each step recorded (fsync'd receipt, flushed STEP lines):
   1. reference: nvme_init, read LBAs, hash, ANS status, nvme_shutdown
   2. G2 order:  pcie_init (rail, refclk, link), nvme_init, read, hash, status,
                 nvme_shutdown            -> must equal the reference
-  3. ANS live:  nvme_init, pcie_shutdown + pcie_init while ANS is up, read, hash,
-                status, nvme_shutdown    -> must equal the reference
-  4. pcie_shutdown
+  3. pcie_shutdown, only after nvme_shutdown has stopped ANS (rtkit_sleep +
+     pmgr_reset): pcie_shutdown drops the APCIE controller PHY clocks the SSD depends
+     on; with ANS running it reset the SoC (EXP2434 phase 3, removed in v2)
 Verdict SSD_UNAFFECTED when every hash matches and every nvme_read returned OK.
 The G2 launch uses order 2 (P_PCIE_INIT before hv_init, ANS brought up later by
-map_pci); order 3 covers a link re-train while ANS runs.
+map_pci).  RISK (own verdict line in the BEFORE): no step tears down shared APCIE
+power or clocks while ANS is initialised.
 """
 from __future__ import annotations
 
@@ -66,16 +67,11 @@ def run(p, readmem, bfr, ctrl_base, rec: wb.Recorder) -> dict:
     _, ref, _ = nvme_session("ref")
     phase("g2_pcie_init", lambda: {"rc": p.pcie_init()})
     _, g2, _ = nvme_session("g2")
-    phase("live_nvme_init", lambda: {"rc": p.nvme_init()})
-    phase("live_pcie_shutdown", lambda: {"rc": p.pcie_shutdown()})
-    phase("live_pcie_init", lambda: {"rc": p.pcie_init()})
-    live = phase("live_read", lambda: read_lbas(p, readmem, bfr))
-    phase("live_ans_status", lambda: ans_status(p, ctrl_base))
-    phase("live_nvme_shutdown", lambda: {"rc": p.nvme_shutdown()})
+    # ANS is stopped by the g2 session's nvme_shutdown before the port goes down.
     phase("final_pcie_shutdown", lambda: {"rc": p.pcie_shutdown()})
 
-    reads_ok = all(rc == 1 for r in (ref, g2, live) for rc in r["rc"])
-    same = ref["sha256"] == g2["sha256"] == live["sha256"]
+    reads_ok = all(rc == 1 for r in (ref, g2) for rc in r["rc"])
+    same = ref["sha256"] == g2["sha256"]
     rec.set(verdict="SSD_UNAFFECTED" if reads_ok and same else
             ("SSD_READ_FAILED" if not reads_ok else "SSD_DATA_DIFFERS"))
     return rec.receipt

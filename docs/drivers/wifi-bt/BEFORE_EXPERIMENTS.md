@@ -571,3 +571,42 @@ Run order: read → smc-write → pcie (no separate smc-attach).
 - Failure: bugcheck/hang; the emulator no longer boots; devices missing or outside the
   window; any change in SSD/GPU/USB/SSH; unexpected filter drops on bus 1.
 - Rollback: bench m1n1 `a6916e26` + Mu `ce17dea8` (ANS recovery profile).
+
+---
+
+## G2-pre ACTUAL summary (architect, EXP2434, ledger c7478c54)
+
+- Phase 1 (reference reads): fine.  BOOT_STATUS 0xde71ce55, CSTS 0x1.
+- Phase 2 (G2 order: `pcie_init`, link 0xdb000001, then `nvme_init` and reads):
+  hashes and ANS status identical.  **The G2 order is safe.**
+- Phase 3 (`nvme_init`, then `pcie_shutdown` while ANS is up): `live_pcie_shutdown`
+  never returned and the SoC reset.
+- Cause from source (`pcie.c:742-774`): with no PMGR call, the only controller-level
+  writes are `clear32(phy_base + APCIE_PHY_CTRL, CLK1REQ/CLK0REQ)` (:763-764).  They
+  drop the APCIE controller PHY clocks, a block the SSD (APCIE_ST below APCIE)
+  depends on.
+  - `:762` clears RESET, which is a no-op (the same write `pcie_init` uses to release
+    reset).
+  - The per-port PERST/APPCLK writes (:757-758) also ran in WBT000/G1/G1b without a
+    reset.  They include writes at physical 0x814/0x800 for ports without a bridge
+    (`port_base` 0): a latent defect, but not the discriminator.
+- Fixes:
+  - `wbt_ans_order.py` v2 drops phase 3;
+  - m1n1 `pcie/shutdown-ans-guard` 97714ab5 (image `ee6b4a9e`) refuses
+    `pcie_shutdown` while storage is active and skips absent ports.  It is a
+    separate change, not part of G2.
+
+## BEFORE template rule (all Wi-Fi/BT steps, from EXP2434)
+
+Every BEFORE lists, as its own line with its own verdict:
+
+```
+RISK shared-domain teardown: <none | step X tears down APCIE/IMX power, PHY or clocks>
+     SSD state at that step: <ANS not initialised | ANS initialised -> step forbidden>
+```
+
+- A step that resets, gates or powers down a shared APCIE/IMX power domain, the
+  controller PHY or its clocks (`pcie_shutdown`, PMGR disable/reset, PHY clock
+  requests) while ANS is initialised is forbidden.  This holds at the proxy too.
+- "Read-only" in a title applies only if every step in it is read-only; a tool that
+  calls `pcie_init`/`pcie_shutdown` is a state-changing tool and its BEFORE says so.
