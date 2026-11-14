@@ -17,6 +17,8 @@
 #include <string.h>
 #include "kbdbl_ioctl.h"
 
+#define KBDBL_CTRL_UPDATE 0x20u   /* self-clearing strobe (kbdbl_core.h) */
+
 static HANDLE open_device(void)
 {
     WCHAR list[1024];
@@ -69,6 +71,11 @@ static int print_status(HANDLE h)
            s.ConfigMaxDutyPermille, s.PsBeforePs0, s.PsAfterPs0, s.Ps0Count,
            s.PsRawAtD0Entry, s.LiveValid, s.LiveControl, s.LiveOffCycles,
            s.LiveOnCycles);
+    /* 0x4021 written reads back 0x4001: UPDATE is a latch strobe. */
+    if (s.LiveValid)
+        printf("live_consistent=%u\n",
+               (s.LiveControl == (s.Control & ~KBDBL_CTRL_UPDATE) &&
+                s.LiveOnCycles == s.OnCycles && s.LiveOffCycles == s.OffCycles) ? 1u : 0u);
     return 0;
 }
 

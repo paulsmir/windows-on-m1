@@ -216,6 +216,11 @@ static void test_ip_and_kcfg(void)
 
     CHECK(ip && ip->mmio_size == 0x4000u && ip->ctrl_run == 0x4021u);
     CHECK(kbdbl_pwm_ip_find(0) == NULL);
+    /* Bench read-back: 0x4021 written, 0x4001 read (UPDATE self-clears). */
+    CHECK(kbdbl_control_readback_ok(0x4021u, 0x4001u));
+    CHECK(kbdbl_control_readback_ok(0x0u, 0x0u));
+    CHECK(!kbdbl_control_readback_ok(0x4021u, 0x0u));
+    CHECK(!kbdbl_control_readback_ok(0x4021u, 0x4000u));
     c.channel = 1;                                 /* FPWM drives channel 0 only */
     CHECK(kbdbl_config_validate(&c) == KBDBL_EUNSUPPORTED);
     c = sample(); c.mmio_size = 0x8000u;

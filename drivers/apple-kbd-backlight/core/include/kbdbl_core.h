@@ -60,6 +60,11 @@ struct kbdbl_pwm_ip {
 /* NULL for an unknown IP kind. */
 const struct kbdbl_pwm_ip *kbdbl_pwm_ip_find(uint32_t kind);
 
+/* UPDATE (bit 5) is a self-clearing latch strobe: after writing 0x4021 the
+ * block reads back 0x4001 (EXP2433 3cfc5261 recheck: live 0x4001 with the
+ * written ON/OFF cycles).  1 when 'live' is what 'programmed' should read. */
+int kbdbl_control_readback_ok(uint32_t programmed, uint32_t live);
+
 /* PMGR power-state register fields (m1n1 src/pmgr.c, Asahi pmgr-pwrstate). */
 #define KBDBL_PMGR_PS_TARGET_MASK  0x0000000Fu
 #define KBDBL_PMGR_PS_ACTUAL_SHIFT 4u
