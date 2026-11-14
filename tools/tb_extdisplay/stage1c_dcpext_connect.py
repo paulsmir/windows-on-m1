@@ -39,9 +39,11 @@ import time
 from pathlib import Path
 
 P_TBX_DCPEXT_CONNECT = 0x1402
-RESULT_VERSION = 3
+RESULT_VERSION = 4
+ACCEPTED_VERSIONS = (3, 4)  # v3 = image 709b939f (S1c2), v4 = 9f5876e8+ (flags)
+F_SERVE_CALLS_IN_WAIT = 1
 
-# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 36 little-endian words.
+# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 38 little-endian words (v4).
 FIELDS = (
     ("version", "I"), ("stage", "I"), ("error", "i"), ("pipe", "I"),
     ("atc_instance", "I"), ("dcp_output", "I"), ("max_lanes", "I"),
@@ -58,6 +60,7 @@ FIELDS = (
     ("deadline_hit", "I"),
     ("t_connect_us", "I"), ("t_request_done_us", "I"), ("t_hpd_done_us", "I"),
     ("t_activate_us", "I"), ("t_rate_us", "I"),
+    ("flags", "I"), ("calls_served_in_wait", "I"),
 )
 NO_TIME = 0xFFFFFFFF
 BOOT_BUDGET_S = 5      # m1n1 TBX_DCPEXT_BOOT_BUDGET_MS
@@ -65,6 +68,7 @@ DEADLINE_SLACK_S = 2   # m1n1 op deadline = boot budget + pump + 2 s
 HOST_MARGIN_S = 15
 RESULT_FMT = "<" + "".join(f for _, f in FIELDS)
 RESULT_SIZE = struct.calcsize(RESULT_FMT)
+V3_WORDS = 36
 
 STAGES = ("NONE", "CONFIG", "POWER", "DART", "FW_MAP", "RTKIT", "AFK", "PHY",
           "ENDPOINTS", "CONNECT", "HPD", "PUMP", "DONE")
@@ -72,7 +76,10 @@ STAGE_DONE = STAGES.index("DONE")
 
 
 def decode(raw: bytes) -> dict:
-    vals = struct.unpack(RESULT_FMT, raw[:RESULT_SIZE])
+    raw = bytes(raw[:RESULT_SIZE])
+    if struct.unpack_from("<I", raw)[0] == 3:  # v3 has no flags/calls_served words
+        raw = raw[:4 * V3_WORDS] + bytes(RESULT_SIZE - 4 * V3_WORDS)
+    vals = struct.unpack(RESULT_FMT, raw)
     out = {name: v for (name, _), v in zip(FIELDS, vals)}
     out["stage_name"] = STAGES[out["stage"]] if out["stage"] < len(STAGES) else "?"
     return out
@@ -92,7 +99,7 @@ def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
     be unreachable, so "CONNECT without AUX" (no link-rate call, no modes)
     is an accepted, informative outcome, not a failure."""
     problems = []
-    if r["version"] != RESULT_VERSION:
+    if r["version"] not in ACCEPTED_VERSIONS:
         problems.append("result version %d" % r["version"])
     if r["deadline_hit"]:
         problems.append("RTKit deadline expired at %s" % r["stage_name"])
@@ -124,6 +131,8 @@ def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
         "activate_after_request_timeout": (r["request_ret"] == -110 and t("t_activate_us") is not None
                                            and t("t_request_done_us") is not None
                                            and r["t_activate_us"] >= r["t_request_done_us"]),
+        "serve_calls_in_wait": bool(r["flags"] & F_SERVE_CALLS_IN_WAIT),
+        "calls_served_in_wait": r["calls_served_in_wait"],
         "connect_unk": "0x%x" % r["connect_resp_unk"],
         "m1n1_connect_rule_ok": r["connect_ret"] == 0,
         "ap_activate": r["activate_calls"] > 0,
@@ -196,7 +205,7 @@ def op_deadline_s(pump_ms: int) -> float:
 
 
 def prepare(contract: dict, port: int, s1b: dict, pump_ms: int, pipe: int, regions, snapshot,
-            settle=time.sleep) -> dict:
+            settle=time.sleep, flags: int = 0) -> dict:
     """Checks and the guard's two before-reads; returns the pending record
     (everything --recover needs to finish without the first session)."""
     atc = contract["ports"][port]["atc_phy"]["instance"]
@@ -207,7 +216,7 @@ def prepare(contract: dict, port: int, s1b: dict, pump_ms: int, pipe: int, regio
     before1 = snapshot(regions)
     settle(0.1)
     before2 = snapshot(regions)
-    return {"port": port, "pipe": pipe, "atc_instance": atc, "pump_ms": pump_ms,
+    return {"port": port, "pipe": pipe, "atc_instance": atc, "pump_ms": pump_ms, "flags": flags,
             "expected_lanes": 2 if s1b["mode"] == 3 else 4,  # USB3_DP pin D : DP pin C/E
             "die": contract["ports"][port].get("die", 0),
             "regions": [[a, sz, o] for a, sz, o in regions],
@@ -234,15 +243,20 @@ def finish(pending: dict, request_ret, raw: bytes, after: dict) -> dict:
 
 
 def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pump_ms: int,
-        pipe: int = 0, regions=None, snapshot=None, settle=time.sleep, save_pending=None) -> dict:
-    pending = prepare(contract, port, s1b, pump_ms, pipe, regions, snapshot, settle)
+        pipe: int = 0, regions=None, snapshot=None, settle=time.sleep, save_pending=None,
+        flags: int = 0) -> dict:
+    pending = prepare(contract, port, s1b, pump_ms, pipe, regions, snapshot, settle, flags)
     buf = alloc(0x100)
     pending["buffer"] = "0x%x" % buf
     if save_pending:
         save_pending(pending)
     print("guard before-reads done; sending 0x%x (result buffer 0x%x)"
           % (P_TBX_DCPEXT_CONNECT, buf), flush=True)
-    ret = request(P_TBX_DCPEXT_CONNECT, pending["pipe"], pending["atc_instance"], pump_ms, buf)
+    if flags:
+        ret = request(P_TBX_DCPEXT_CONNECT, pending["pipe"], pending["atc_instance"], pump_ms, buf,
+                      flags)
+    else:  # identical call to the S1c/S1c2 images (no fifth argument)
+        ret = request(P_TBX_DCPEXT_CONNECT, pending["pipe"], pending["atc_instance"], pump_ms, buf)
     ret = ret - (1 << 64) if ret >= (1 << 63) else ret
     after = snapshot(regions)
     return finish(pending, ret, readmem(buf, RESULT_SIZE), after)
@@ -265,6 +279,8 @@ def main(argv) -> int:
     ap.add_argument("--port", type=int, default=1)
     ap.add_argument("--s1b-json", default=None, help="default .local/tbx/TBX-S1b/port<N>.json")
     ap.add_argument("--pump-ms", type=int, default=3000)
+    ap.add_argument("--serve-ap-calls", action="store_true",
+                    help="flags bit 0: answer AP calls inside AFK command waits (image 9f5876e8+)")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--recover", action="store_true",
                     help="read-only: finish from <output>.pending.json after a host timeout")
@@ -305,6 +321,7 @@ def main(argv) -> int:
         try:
             result = run(p.request, p.iface.readmem, u.malloc, contract, args.port, s1b,
                          args.pump_ms, regions=regions, snapshot=snapshot,
+                         flags=F_SERVE_CALLS_IN_WAIT if args.serve_ap_calls else 0,
                          save_pending=lambda d: pending_path.write_text(json.dumps(d, indent=1) + "\n"))
         except Exception as e:  # noqa: BLE001  (UartTimeout and friends)
             print("host side failed after sending (%s); do NOT resend. Next: same command with "

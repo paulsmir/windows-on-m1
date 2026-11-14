@@ -460,6 +460,44 @@ with modes. If it still shows only ACTIVATE, the next variable is item 1:
 answer parked AP calls inside the command wait (an m1n1 AFK change, with
 the panel proof).
 
+### 3.10 Prepared next variable: answering AP calls inside the AFK wait (m1n1 9f5876e8)
+
+* **Windows contract:** none (proxy-only).
+* **Hardware/firmware contract:** the DCP firmware may make AP calls on the
+  dptx-port endpoint while it handles our command and wait for the answer
+  (EXP2418, 3.9 item 1). Asahi answers received calls independently of an
+  outstanding command (`afk.c` 441-511, 737-738, 951; GPL-2.0-only OR MIT).
+* **Translation:**
+  * `afk_wait_policy.c` classifies a message seen during
+    `afk_epic_command`'s wait as REPLY, DEFER (old behaviour) or SERVE.
+    SERVE means a standard-service call is answered at once via
+    `afk_epic_handle_std_service`, as `afk_epic_notify_handler` would.
+  * SERVE happens only when the endpoint's `serve_calls_in_wait` flag is
+    set. Only `dcp_dptx_serve_calls_in_wait()` sets it, called only by op
+    0x1402 with flags bit 0, for the external pipe's DPTX port endpoint
+    (an instance parameter).
+  * Result v4 adds `flags` and `calls_served_in_wait`.
+  * Attribution: `3rdparty_licenses/NOTICE.asahi-afk` (the approach; no
+    code taken; D8).
+* **Shared code, panel unchanged:** the panel DCP uses the same `afk.c`.
+  * Its endpoints are `calloc`ed, so the flag is false, and nothing on the
+    panel path calls the setter.
+  * With the flag false the policy equals the old rule for every (type,
+    category, subtype): exhaustive host test `afk_wait_policy_test`.
+  * Disassembly: the panel-path objects (`dcp`, `display`, `rtkit`,
+    `dcp_iboot`, `dpav_ep`, `system_ep`) are identical. `afk.o` changes
+    only in the guarded branch of `afk_epic_command_backend_poll_one`, plus
+    two accessors and `__LINE__` immediates.
+  * Enabling it for the panel is a separate, later proof.
+* **Still unknown:**
+  * whether the firmware actually calls inside the wait (S1c2's v3 timing
+    answers that);
+  * a second AP call arriving while one is being answered: it is handled
+    in the next loop iteration, and the deferred slot is no longer
+    involved for this endpoint.
+* **PORTABILITY:** independent of SoC and firmware version; any endpoint
+  can opt in.
+
 ### 3.5 Ownership
 
 | Concern | Owner |

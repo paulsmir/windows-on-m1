@@ -527,6 +527,75 @@ WHY THIS HYPOTHESIS:
   crossbar). Then the ordinary recovery boot with the panel check, as in
   S1c.
 
+## TBX-S1c3 - answer AP calls inside the AFK command wait (contingent; proxy, no guest)
+
+Prepared offline; runs only if TBX-S1c2 rejects the route hypothesis
+(only ACTIVATE again, no lane-count or link-rate call, no modes), or if
+S1c2's v3 timing shows ACTIVATE parked inside the REQUEST_DISPLAY wait and
+link training still missing.
+
+* Hypothesis: when m1n1 answers the firmware's AP calls while
+  CONNECT/REQUEST_DISPLAY/SET_HPD wait for their replies (instead of
+  parking them until the 500 ms timeout), REQUEST_DISPLAY completes and the
+  firmware proceeds to link training (lane-count and link-rate calls).
+
+WHY THIS HYPOTHESIS:
+1. EXP2418: REQUEST_DISPLAY -110 (m1n1 `afk.c:744`, 500 ms) with exactly
+   one ACTIVATE answered afterwards. m1n1 parks non-reply messages during a
+   command wait (`afk.c:671-674`) and answers them only in `afk_epic_work`.
+2. Asahi handles received messages independently of an outstanding command
+   (`afk.c` work queue, `afk_recv_handle_std_service`, `afk_send_command`
+   waiting at 951). That is the working driver's model.
+3. To be filled from S1c2: its timing (`t_activate_us` within
+   [`t_connect_us`, `t_request_done_us`]) and its rejection of the route as
+   the only missing piece.
+
+* Single variable (against the S1c2 session): op 0x1402 with flags bit 0
+  (`--serve-ap-calls`), set only on the external pipe's DPTX port endpoint.
+  The route (0x1403) stays exactly as in S1c2.
+* Image: m1n1 `tbx/afk-apcall` 9f5876e8 = c8797f2f (709b939f + a test) +
+  the AFK opt-in. The executor rebuilds with the bench flags and checks
+  `git diff 709b939f..9f5876e8`. Expected files: `src/afk.{c,h}`,
+  `src/afk_wait_policy.{c,h}`, `src/dcp/dptx_port_ep.{c,h}`,
+  `src/tbx_dcpext.{c,h}`, `src/proxy.c`, `Makefile`,
+  `3rdparty_licenses/NOTICE.asahi-afk`, `tests/afk_wait_policy_test.c`,
+  `tests/tbx_dpxbar_plan_test.c`, `tests/run_host_tests.sh`.
+  * Local reference macho (clean build, BUILD_TAG "9f5876e8", reused
+    librust.a):
+    `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c3/m1n1-tbx-s1c3-9f5876e8.macho`,
+    sha256 180d110840edd3d4de3006ba5d8d4983308322d666636526301b7178cda912a1.
+  * Panel proof: `dcp.o`, `display.o`, `rtkit.o`, `dcp_iboot.o`,
+    `dpav_ep.o` and `system_ep.o` disassemble identically to 709b939f. In
+    `afk.o` only `afk_epic_command_backend_poll_one` gains the guarded
+    branch; two accessors are added; everything else is `__LINE__`
+    constants or section order.
+  * With the flag off (the default, and every panel endpoint), the wait
+    policy equals the old rule for all message types
+    (`afk_wait_policy_test`, exhaustive).
+* Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
+  02bfcda0ff518af65fe41b8d0ef2a8ee4cacf07f28ed20a15408721335669435
+  (result v4; it still decodes v3). Without `--serve-ap-calls` it sends the
+  same 5-argument request as for S1c2.
+* Order: as S1c2, steps 1-4 (S0c, S1b precondition, route). Then step 5
+  with `--serve-ap-calls -o .local/tbx/TBX-S1c3/connect.json`, then the
+  port controller read and the recovery boot with the panel check.
+* Allowed writes: as S1c2. The only difference is that AP-call answers
+  (NOTIFY_ACK on the dptx-port endpoint) are sent during command waits
+  instead of after them. The ATC PHY is still touched only by
+  SET_LINK_RATE.
+* Time bounds: as S1c (RTKit deadline). Answering inside the wait runs the
+  same handlers as the pump.
+* Expected checkpoint: REQUEST_DISPLAY returns 0 (no -110),
+  `calls_served_in_wait` >= 1, and lane-count/link-rate calls (`t_rate_us`
+  set), ideally iBoot HPD with modes.
+* Failure criterion: REQUEST_DISPLAY still -110 with
+  `calls_served_in_wait` 0 (no AP call arrived during the wait: the
+  hypothesis is wrong), or calls served but still no link training. Also a
+  proxy loss or a guard stop.
+* Evidence: `route.json`, `connect.json` (v4: flags,
+  `calls_served_in_wait`, timing), the console.
+* Recovery: as S1c2.
+
 ---
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)

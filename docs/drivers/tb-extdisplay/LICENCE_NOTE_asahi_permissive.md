@@ -55,3 +55,7 @@ Rules (architect, 2026-11-14):
 
   m1n1's `afk.c` has its own history, so a borrowed piece would be
   recorded per this note.
+* **AFK AP calls inside a command wait** (m1n1 `tbx/afk-apcall` 9f5876e8):
+  the approach of Asahi `afk.c` (GPL-2.0-only OR MIT) was used, and no code
+  was taken. The attribution is in m1n1
+  `3rdparty_licenses/NOTICE.asahi-afk` and in CHANGES.

@@ -439,7 +439,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         vals = {name: 0 for name, _ in s1c.FIELDS}
         vals.update(stage=s1c.STAGE_DONE, pipe=0, atc_instance=1, dcp_output=1,
                     max_lanes=2, pump_ms=3000, activate_calls=1, lane_calls=1, last_lanes=2,
-                    rate_calls=1, last_rate_mbps=5400, version=3,
+                    rate_calls=1, last_rate_mbps=5400, version=4,
                     t_connect_us=4000, t_request_done_us=4510, t_hpd_done_us=4600,
                     t_activate_us=4700, t_rate_us=5200,
                     connect_sent_target=0x8010, connect_resp_target=0x8010)
@@ -562,6 +562,29 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         self.assertEqual(out["panel_guard"]["changed_count"], 0)
         self.assertEqual(len(calls), 1)  # recover never sends
 
+    def test_serve_flag_is_sent_only_when_asked(self):
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, calls = self._fake(flags=1, calls_served_in_wait=2)
+        sent = []
+        out = s1c.run(lambda *a: (sent.append(a), request(*a[:5]))[1], readmem, alloc, contract, 1,
+                      self.S1B, 3000, flags=1, **self._guard())
+        self.assertEqual(len(sent[0]), 6)
+        self.assertEqual(sent[0][5], 1)
+        self.assertEqual((out["observed"]["serve_calls_in_wait"], out["observed"]["calls_served_in_wait"]),
+                         (True, 2))
+        sent.clear()
+        s1c, request, readmem, alloc, calls = self._fake()
+        s1c.run(lambda *a: (sent.append(a), request(*a))[1], readmem, alloc, contract, 1,
+                self.S1B, 3000, **self._guard())
+        self.assertEqual(len(sent[0]), 5)  # same call as the S1c2 image expects
+
+    def test_v3_block_still_decodes(self):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        vals = [0] * 36
+        vals[0], vals[1] = 3, 12
+        r = s1c.decode(struct.pack("<36I", *vals) + bytes(8))
+        self.assertEqual((r["version"], r["flags"], r["calls_served_in_wait"]), (3, 0, 0))
+
     def test_host_timeout_exceeds_the_op_deadline(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
         self.assertEqual(s1c.op_deadline_s(3000), 10.0)
@@ -586,7 +609,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
     def test_result_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
-        self.assertEqual(s1c.RESULT_SIZE, 36 * 4)
+        self.assertEqual(s1c.RESULT_SIZE, 38 * 4)
         if not self.M1N1_HEADER.exists():
             self.skipTest("TBX m1n1 worktree not present")
         text = self.M1N1_HEADER.read_text()
