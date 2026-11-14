@@ -24,6 +24,7 @@
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include <initguid.h>
 #include <wdmguid.h>
 
 #include "bcm_chip.h"
