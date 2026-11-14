@@ -166,6 +166,7 @@ enum kbdbl_display { KBDBL_DISPLAY_ON = 0, KBDBL_DISPLAY_DIMMED, KBDBL_DISPLAY_O
 
 struct kbdbl_state {
     uint32_t user_level;      /* persisted user/hotkey level, 0..255 */
+    int user_level_explicit;  /* set by the user (persisted value / IOCTL) */
     uint32_t host_level;      /* Dynamic Lighting (LampArray) level */
     int host_controlled;      /* 1 when AutonomousMode == 0 */
     int in_d0;                /* device in D0 */

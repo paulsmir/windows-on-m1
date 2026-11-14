@@ -143,6 +143,7 @@ void kbdbl_state_init(struct kbdbl_state *s, const struct kbdbl_config *c)
     if (!s)
         return;
     s->user_level = (c && c->default_level <= KBDBL_LEVEL_MAX) ? c->default_level : 0;
+    s->user_level_explicit = 0;
     s->host_level = 0;
     s->host_controlled = 0;
     s->in_d0 = 0;
@@ -163,6 +164,10 @@ uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
     if (s->display == KBDBL_DISPLAY_OFF)
         return 0;
     level = s->user_level > KBDBL_LEVEL_MAX ? KBDBL_LEVEL_MAX : s->user_level;
+    /* While Windows owns the lamp and the user never chose a level, the
+     * Dynamic Lighting slider spans the whole range (EXP2454). */
+    if (s->host_controlled && !s->user_level_explicit)
+        level = KBDBL_LEVEL_MAX;
     /* Windows Dynamic Lighting (HUTRR84 host control) scales the user level:
      * the Settings brightness slider and Fn+F5/F6 both act, and a user level
      * of 0 keeps the lamp off.  Validated on EXP2433: Windows takes control

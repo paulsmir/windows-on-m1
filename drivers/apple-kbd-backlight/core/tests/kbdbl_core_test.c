@@ -144,6 +144,7 @@ static void test_state(void)
     CHECK(kbdbl_effective_level(&s, &c) == 90);
     c.idle_timeout_s = 30;
     s.keyboard_idle = 0;
+    s.user_level_explicit = 1;                   /* user chose 90 */
     s.host_controlled = 1;                       /* Dynamic Lighting owns it */
     s.host_level = 255;                          /* EXP2433: Windows sent 255 */
     CHECK(kbdbl_effective_level(&s, &c) == 90);  /* user level still decides */
@@ -156,6 +157,15 @@ static void test_state(void)
     s.keyboard_idle = 1;
     CHECK(kbdbl_effective_level(&s, &c) == 0);   /* idle-off in host mode too */
     s.keyboard_idle = 0;
+    /* F2: no user choice -> the Windows slider spans the full range. */
+    s.user_level = 90;
+    s.user_level_explicit = 0;
+    s.host_level = 255;
+    CHECK(kbdbl_effective_level(&s, &c) == 255);
+    s.host_level = 128;
+    CHECK(kbdbl_effective_level(&s, &c) == 128);
+    s.host_controlled = 0;                       /* autonomous: default 90 */
+    CHECK(kbdbl_effective_level(&s, &c) == 90);
     s.display = KBDBL_DISPLAY_OFF;
     CHECK(kbdbl_effective_level(&s, &c) == 0);
     s.display = KBDBL_DISPLAY_ON;
@@ -321,6 +331,7 @@ static void test_reports(void)
 
     kbdbl_state_init(&s, &c);
     s.in_d0 = 1;
+    s.user_level_explicit = 1;                   /* these vectors assume user 90 */
     {
         const uint8_t ctl_host[] = { 6, 0 }, ctl_auto[] = { 6, 1 }, bad[] = { 6, 2 };
         const uint8_t multi[] = { 4, 1, 1, 0, 0, 255, 255, 255, 128 };
