@@ -12,7 +12,18 @@ of the step.  v2 changes:
     SetIOPPower(0x10) (quiesce the SMC IOP), which Linux macsmc does only at system
     shutdown; the mandatory full proxy reboot ends the session instead.
 
-Modes, run in this order in one proxy slot, each only if the previous one returned and
+WBT000c (v3) adds, after smc-write in the same boot (the rail is lost on reboot):
+  pcie-up        m1n1 pcie_init only (refclk, APPCLK, port PERST register), NO shutdown
+  perst-release  ONE AP GPIO write: PERST# pin DATA bit 0 -> 1, then 100 ms
+  link           ONE port write PORT_LTSSMCTL = START, poll link up <= link_up_timeout,
+                 then (if up) root-port bus numbers -> device bus, fn0/fn1 config reads,
+                 bus numbers restored; no pcie_shutdown
+Order and timings: Asahi pcie-apple.c:604-634 (pwren, refclk, 100 ms, PERST release,
+100 ms), :734 (LTSSM start), :36 (500 ms).  Each mode's pre_state proves the state the
+previous invocation left (rail: LINKSTS bit 3 clear, EXP2414; pcie_init: PORT_STATUS
+RUN; pin level) and the mode refuses to act if it is not the expected one.
+
+v2 modes, run in this order in one proxy slot, each only if the previous one returned and
 the proxy still answers:
   read        no write: PERST# pin (AP GPIO), PORT_LINKSTS/STATUS, root-port ID
   smc-attach  SMC ASC start + endpoint 0x20 start + get_key_info(key); no write
@@ -43,8 +54,10 @@ ROOT = HERE.parents[1]
 MACHINES = ROOT / "config/wireless-machines.json"
 GPIO_DATA, GPIO_MODE_SHIFT, GPIO_MODE_MASK = 0x1, 1, 0x7
 SMC_EP = 0x20
-MODES = ("read", "smc-attach", "smc-write", "pcie")
-TOOL_VERSION = 2
+MODES = ("read", "smc-attach", "smc-write", "pcie", "pcie-up", "perst-release", "link")
+TOOL_VERSION = 3
+PORT_LTSSMCTL, PORT_LTSSMCTL_START = 0x80, 0x1   # Asahi pcie-apple.c:64-65
+PORT_STATUS_RUN = 0x1                            # m1n1 pcie.c APCIE_PORT_STATUS_RUN
 
 
 class GateRefused(Exception):
@@ -126,7 +139,9 @@ def read_facts(p, row, nodes) -> dict:
     pc = row["pcie"]
     port = int(pc["port_base"], 16)
     ecam = int(pc["ecam_base"], 16)
-    regs = (("perst_gpio_reg", adt_raw.reg0_absolute(nodes, pe["gpio_node"]) + 4 * pe["pin"]),
+    gbase = adt_raw.reg0_absolute(nodes, pe["gpio_node"])
+    regs = (("perst_gpio_reg", gbase + 4 * pe["pin"]),
+            ("clkreq_gpio_reg", gbase + 4 * pc["clkreq"]["pin"]),
             ("port_linksts", port + w0.PORT_LINKSTS), ("port_status", port + w0.PORT_STATUS),
             ("port_intstat", port + w0.PORT_INTSTAT),
             ("root_port_id", w0.ecam_addr(ecam, 0, int(pc["port"]), 0, w0.CFG_ID)))
@@ -140,6 +155,13 @@ def read_facts(p, row, nodes) -> dict:
     level = g & GPIO_DATA
     out["perst_pin"] = {"mode": mode, "output": mode == 1, "level": level,
                         "asserted": (mode == 1 and level == 0) if pe["active_low"] else None}
+    c = int(out["clkreq_gpio_reg"]["value"], 16)
+    out["clkreq_pin"] = {"mode": (c >> GPIO_MODE_SHIFT) & GPIO_MODE_MASK, "periph": (c >> 5) & 3,
+                         "level": c & GPIO_DATA}
+    ls = int(out["port_linksts"]["value"], 16)
+    out["rail_on_hint"] = not (ls & 0x8)          # EXP2414: 0x20c -> 0x204 after gP0d
+    out["pcie_init_done"] = bool(int(out["port_status"]["value"], 16) & PORT_STATUS_RUN)
+    out["link_up"] = bool(ls & 0x1)
     return out
 
 
@@ -162,6 +184,42 @@ def run(p, smc_factory, row, nodes, mode, rec: Recorder, sleep=time.sleep, expec
         rec.set(verdict="READ_ONLY_DONE")
         return rec.receipt
 
+    pre = rec.receipt["steps"][-1]["result"]
+    if mode == "pcie-up":
+        if pre["pcie_init_done"]:
+            rec.set(verdict="REFUSED_STATE", state_error="pcie_init already done in this boot")
+            return rec.receipt
+        rec.begin("pcie_init")
+        rc = p.pcie_init()
+        rec.end("pcie_init", {"rc": rc})
+        rec.begin("post_state")
+        post = read_facts(p, row, nodes)
+        rec.end("post_state", post)
+        rec.set(verdict="PCIE_UP_DONE" if rc == 0 and post["pcie_init_done"] else "PCIE_INIT_FAILED")
+        return rec.receipt
+    if mode == "perst-release":
+        if not (pre["rail_on_hint"] and pre["pcie_init_done"] and pre["perst_pin"]["asserted"]):
+            rec.set(verdict="REFUSED_STATE",
+                    state_error="needs rail on, pcie_init done and PERST# asserted")
+            return rec.receipt
+        addr = int(pre["perst_gpio_reg"]["addr"], 16)
+        old = int(pre["perst_gpio_reg"]["value"], 16)
+        rec.begin("perst_release")
+        p.write32(addr, old | GPIO_DATA)
+        rec.end("perst_release", {"addr": hex(addr), "old": hex(old), "new": hex(old | GPIO_DATA)})
+        rec.begin("settle_100ms")
+        sleep(0.1)
+        rec.end("settle_100ms")
+        rec.begin("post_state")
+        post = read_facts(p, row, nodes)
+        rec.end("post_state", post)
+        rec.set(verdict="PERST_RELEASED" if not post["perst_pin"]["asserted"] else "PERST_STILL_ASSERTED")
+        return rec.receipt
+    if mode == "link":
+        if not (pre["pcie_init_done"] and pre["perst_pin"]["asserted"] is False):
+            rec.set(verdict="REFUSED_STATE", state_error="needs pcie_init done and PERST# released")
+            return rec.receipt
+        return _link(p, row, nodes, rec, sleep, expected)
     if mode == "pcie":
         rec.begin("pcie_probe")
         probe = w0.run_probe(p, row, {}, expected=expected)
@@ -192,6 +250,59 @@ def run(p, smc_factory, row, nodes, mode, rec: Recorder, sleep=time.sleep, expec
     rec.end("post_state", read_facts(p, row, nodes))
     rec.set(verdict="SMC_WRITE_DONE", smc_session="left open; full proxy reboot ends it")
     return rec.receipt
+
+
+def _link(p, row, nodes, rec, sleep, expected):
+    pc = row["pcie"]
+    port, ecam, bus = int(pc["port_base"], 16), int(pc["ecam_base"], 16), int(pc["bus"])
+    rp = int(pc["port"])
+    rec.begin("ltssm_start")
+    p.write32(port + PORT_LTSSMCTL, PORT_LTSSMCTL_START)
+    rec.end("ltssm_start", {"addr": hex(port + PORT_LTSSMCTL), "value": PORT_LTSSMCTL_START})
+    rec.begin("wait_link")
+    waited, step, up, ls = 0, 10, False, 0
+    while waited <= int(pc["link_up_timeout_ms"]):
+        ls = p.read32(port + w0.PORT_LINKSTS)
+        if ls & 1:
+            up = True
+            break
+        sleep(step / 1000)
+        waited += step
+    rec.end("wait_link", {"link_up": up, "linksts": hex(ls), "waited_ms": waited})
+    if not up:
+        rec.set(verdict="LINK_DOWN")
+        return rec.receipt
+    guarded = lambda a: _guarded(p, a)  # noqa: E731
+    rec.begin("bus_numbers")
+    cfg = w0.ecam_addr(ecam, 0, rp, 0, w0.CFG_BUSNO)
+    saved = guarded(cfg)
+    p.write32(cfg, (saved & 0xFF000000) | (bus << 16) | (bus << 8))
+    rec.end("bus_numbers", {"saved": hex(saved)})
+    fns = {}
+    try:
+        for key, fn in (("wlan", int(pc["wlan_function"])), ("bt", int(pc["bt_function"]))):
+            rec.begin(f"config_{key}")
+            fns[key] = w0.function_facts(lambda off, fn=fn: guarded(w0.ecam_addr(ecam, bus, 0, fn, off)))
+            rec.end(f"config_{key}", fns[key])
+    finally:
+        rec.begin("bus_numbers_restore")
+        p.write32(cfg, saved)
+        rec.end("bus_numbers_restore")
+    exp = expected if expected is not None else w0._expected_devices(row)
+    verdict = w0.verdict(row, {}, {"link_up": True}, fns, 0)
+    if verdict == "BOTH_FUNCTIONS" and exp:
+        if {k: int(fns[k]["device"], 16) for k in ("wlan", "bt")} != exp:
+            verdict = "UNEXPECTED_DEVICE"
+    rec.set(functions=fns, verdict=verdict)
+    return rec.receipt
+
+
+def _guarded(p, addr):
+    before = p.get_exc_count()
+    v = p.read32(addr)
+    if p.get_exc_count() != before:
+        raise w0.Fault(f"MMIO fault at {addr:#x}")
+    return v
 
 
 class _ProxySMC:
@@ -252,7 +363,7 @@ def main(argv=None) -> int:
     data = a.output.read_bytes()
     rec.say(f"{receipt['verdict']} sha256={hashlib.sha256(data).hexdigest()} -> {a.output}")
     return 0 if receipt["verdict"] in ("BOTH_FUNCTIONS", "READ_ONLY_DONE", "SMC_ATTACH_DONE",
-                                       "SMC_WRITE_DONE") else 3
+                                       "SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED") else 3
 
 
 if __name__ == "__main__":

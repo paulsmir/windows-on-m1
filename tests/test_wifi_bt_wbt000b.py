@@ -180,3 +180,137 @@ class Wbt000bV2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GPIO = 0x23C100000
+PORT = int(ROW["pcie"]["port_base"], 16)
+ECAM = int(ROW["pcie"]["ecam_base"], 16)
+
+
+class FakeBench:
+    """Stateful J313 port model: the link trains only if the rail is on, pcie_init ran,
+    the PERST# pin is released and LTSSM was started (Asahi pcie-apple order)."""
+
+    def __init__(self, rail=False, inited=False, pin_released=False, trains=True):
+        self.exc, self.writes, self.calls = 0, [], []
+        self.rail, self.inited, self.trains = rail, inited, trains
+        self.gpio = {152: 0x76A02 | (1 if pin_released else 0), 150: 0x76A44}
+        self.ltssm = False
+        self.busno = 0
+
+    def get_exc_count(self):
+        return self.exc
+
+    def pcie_init(self):
+        self.calls.append("init")
+        self.inited = True
+        return 0
+
+    def pcie_shutdown(self):
+        self.calls.append("shutdown")
+        return 0
+
+    def link_up(self):
+        return self.rail and self.inited and (self.gpio[152] & 1) and self.ltssm and self.trains
+
+    def write32(self, addr, val):
+        self.writes.append((addr, val))
+        if GPIO <= addr < GPIO + 0x1000:
+            self.gpio[(addr - GPIO) // 4] = val
+        elif addr == PORT + wb.PORT_LTSSMCTL:
+            self.ltssm = bool(val & 1)
+        elif addr == ECAM + 0x18:
+            self.busno = val
+
+    def read32(self, addr):
+        if GPIO <= addr < GPIO + 0x1000:
+            return self.gpio.get((addr - GPIO) // 4, 0)
+        if addr == PORT + 0x208:
+            return (0x200 | (0 if self.rail else 0x8) | (1 if self.link_up() else 0))
+        if addr == PORT + 0x804:
+            return 0x1 if self.inited else 0x2
+        if addr == PORT + 0x100:
+            return 0
+        off = addr - ECAM
+        if 0 <= off < 0x10000000:
+            bus, dev, fn, reg = off >> 20, (off >> 15) & 31, (off >> 12) & 7, off & 0xFFF
+            if bus == 0 and dev == 0 and fn == 0:
+                return {0x00: 0x100C106B, 0x18: self.busno}.get(reg, 0)
+            if bus == 1 and self.link_up() and ((self.busno >> 8) & 0xFF) == 1:
+                return {0: {0x00: 0x442514E4, 0x08: 0x02800001, 0x3C: 0x100},
+                        1: {0x00: 0x5F6914E4, 0x08: 0x02800001}}.get(fn, {}).get(reg, 0xFFFFFFFF if reg == 0 else 0)
+            return 0xFFFFFFFF
+        return 0
+
+
+class WbtC(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.n = 0
+
+    def go(self, mode, bench, smc=None):
+        self.n += 1
+        rec = wb.Recorder(self.tmp / f"c{self.n}.json", out=io.StringIO())
+        made = []
+        smc = smc or FakeSMC()
+
+        def factory():
+            made.append(1)
+            if mode == "smc-write":
+                bench.rail = True  # the write below powers the rail in the model
+            return smc
+        r = wb.run(bench, factory, ROW, synthetic(), mode, rec, sleep=lambda s: None,
+                   expected=EXPECTED)
+        return r, made
+
+    def test_full_sequence_links_and_reads_both_functions(self):
+        b = FakeBench()
+        verdicts = [self.go(m, b)[0]["verdict"] for m in ("smc-write", "pcie-up", "perst-release", "link")]
+        self.assertEqual(verdicts, ["SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED", "BOTH_FUNCTIONS"])
+        self.assertEqual(b.calls, ["init"], "no pcie_shutdown in the WBT000c sequence")
+        self.assertEqual(b.busno, 0, "bus numbers restored")
+
+    def test_each_mode_one_state_change(self):
+        b = FakeBench(rail=True)
+        r, made = self.go("pcie-up", b)
+        self.assertEqual((made, b.writes, b.calls), ([], [], ["init"]))
+        r, made = self.go("perst-release", b)
+        self.assertEqual(made, [])
+        self.assertEqual(b.writes, [(GPIO + 4 * 152, 0x76A03)])
+        n = len(b.writes)
+        r, _ = self.go("link", b)
+        ltssm = [w for w in b.writes[n:] if w[0] == PORT + wb.PORT_LTSSMCTL]
+        self.assertEqual(ltssm, [(PORT + 0x80, 1)])
+        self.assertEqual(r["verdict"], "BOTH_FUNCTIONS")
+
+    def test_modes_refuse_without_their_precondition(self):
+        # perst-release without rail
+        r, _ = self.go("perst-release", FakeBench(rail=False, inited=True))
+        self.assertEqual(r["verdict"], "REFUSED_STATE")
+        # perst-release before pcie_init
+        b = FakeBench(rail=True)
+        r, _ = self.go("perst-release", b)
+        self.assertEqual((r["verdict"], b.writes), ("REFUSED_STATE", []))
+        # link with PERST# still asserted
+        b = FakeBench(rail=True, inited=True)
+        r, _ = self.go("link", b)
+        self.assertEqual((r["verdict"], b.writes), ("REFUSED_STATE", []))
+        # pcie-up twice in a boot
+        r, _ = self.go("pcie-up", FakeBench(inited=True))
+        self.assertEqual(r["verdict"], "REFUSED_STATE")
+
+    def test_link_timeout_reports_link_down_without_config_access(self):
+        b = FakeBench(rail=True, inited=True, pin_released=True, trains=False)
+        r, _ = self.go("link", b)
+        self.assertEqual(r["verdict"], "LINK_DOWN")
+        self.assertEqual([w for w in b.writes if w[0] == ECAM + 0x18], [])
+
+    def test_pre_state_attributes_previous_invocations(self):
+        b = FakeBench()
+        self.go("smc-write", b)
+        r, _ = self.go("pcie-up", b)
+        pre = r["steps"][1]["result"]
+        self.assertTrue(pre["rail_on_hint"])
+        self.assertFalse(pre["pcie_init_done"])
+        self.assertTrue(pre["perst_pin"]["asserted"])
+        self.assertIn("clkreq_pin", pre)

@@ -64,6 +64,21 @@
             "cpu": "0x6c0000000",
             "size": "0x40000000"
           }
+        ],
+        "clkreq": {
+          "kind": "ap_gpio",
+          "pin": 150,
+          "adt_function": "/arm-io/apcie/pci-bridge0 function-clkreq",
+          "adt_arg": 2,
+          "sources": [
+            "live ADT EXP2398: function-clkreq -> /arm-io/gpio GPIO 0x96 2",
+            "Asahi t8103.dtsi pcie_pins APPLE_PINMUX(150,1),(151,1),(32,1)"
+          ]
+        },
+        "link_up_timeout_ms": 500,
+        "sequence_sources": [
+          "Asahi pcie-apple.c:604 APPCLK, :607 assert PERST#, :612 pwren, :614 refclk, :623 msleep(100) Tpvperl, :628-629 PERST_OFF + pin release, :634 msleep(100), :734 PORT_LTSSMCTL_START, :36 link_up_timeout 500 ms",
+          "m1n1 src/pcie.c:565 APPCLK, :592 port PERST register release, :596 PORT_STATUS RUN poll, :610 LINKSTS busy poll; no PERST# pin, no LTSSM start"
         ]
       },
       "dart": {

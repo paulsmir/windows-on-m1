@@ -228,3 +228,95 @@ python3 tools/wifi_bt/wbt000b_wlan_power.py --confirm-experiment WBT000b2-P --mo
 - Recovery: full proxy reboot after the slot (and after any reset); no guest boot
   before it.  If the proxy does not return, power-cycle to `Running proxy`.
 - Operator: none if the bench is at `Running proxy`.
+
+---
+
+## WBT000b2 ACTUAL summary (architect, EXP2414, ledger 56c81b4a)
+
+Run order: read → smc-write → pcie (no separate smc-attach).
+
+- read: PERST# asserted (0x76a02), `PORT_LINKSTS` 0x20c.
+- smc-write: every step done.  `gP0d` = 0x800001.  post_state: PERST# still asserted
+  and **`PORT_LINKSTS` 0x20c → 0x204 (bit 3 cleared)**, the first observable effect of
+  the rail.
+- pcie: `LINK_DOWN`.  pre-state LINKSTS 0x204; after init 0xa9000200 (WBT000:
+  0xa9000208).  init/shutdown rc 0.
+- EXP2410 reset attributed by elimination to `SMCClient.stop()`.
+- The TTY log (`.local/wbt000b2/tty.log`) holds no m1n1 output.  The logger lost the
+  device at 03:04:32 and reopened it at 03:04:40; it needs fixing before it can serve
+  as evidence.
+
+## WBT000c BEFORE — PERST# pin release and link training (proxy-only)
+
+- WHY THIS HYPOTHESIS:
+  1. EXP2414: with the rail on (LINKSTS bit 3 cleared) and `pcie_init` done, the link
+     stays down while PERST# (AP GPIO 152) is held low.
+  2. m1n1 `pcie_init` releases only the port PERST register (`src/pcie.c:592`).  It
+     never drives the pin and never starts LTSSM: there is no `PORT_LTSSMCTL` write in
+     `pcie.c`.
+  3. Asahi pcie-apple does both: pin release at `pcie-apple.c:629`, LTSSM start at
+     `:734`.
+- Order and timings, from the sources:
+
+  | Source (Asahi pcie-apple.c) | Step | Done by (mode) |
+  |---|---|---|
+  | :604 | APPCLK on | m1n1 `pcie.c:565` (pcie-up) |
+  | :607 | assert PERST# | already asserted at hand-off (EXP2409/2414) |
+  | :612 | pwren on | `gP0d` write (smc-write) |
+  | :614 | refclk | m1n1 PHY / port bring-up (pcie-up) |
+  | :623 | ≥100 ms Tpvperl | seconds pass between smc-write and perst-release |
+  | :628 | `PORT_PERST_OFF` | m1n1 `pcie.c:592` (pcie-up) |
+  | :629 | pin release | perst-release |
+  | :634 | 100 ms | perst-release (`settle_100ms`) |
+  | :734 | `PORT_LTSSMCTL = START` | link |
+  | :36 | wait link up ≤ 500 ms | link (poll every 10 ms) |
+
+  Refclk runs before PERST# is released, which satisfies Tperst-clk.
+  - One difference: Asahi deasserts the port register and the pin together.  Here the
+    register is released inside `pcie_init` (pcie-up) and the pin one invocation
+    later.  Between the two the device is held only by its pin, which is legal
+    (PERST# held = in reset).
+- Invocations (each one state-changing action; a new proxyclient process per line;
+  the slot starts from a rebooted proxy, so the rail write is repeated in the same
+  boot first):
+  1. `read`: no write.
+  2. `smc-write`: one SMC write, `gP0d = 0x800001`.  The SMC is attached and never
+     stopped.
+  3. `pcie-up`: m1n1 `pcie_init` only.  No shutdown.
+  4. `perst-release`: one AP GPIO write.  Register `0x23c100260` ← old | 1 (DATA bit
+     only; mode and pull bits unchanged), then 100 ms.
+  5. `link`: one port write, `0x681000080` ← 1 (LTSSM start).  Then the tool polls
+     LINKSTS bit 0 for up to 500 ms.  If the link is up: root-port bus numbers ← 1,
+     fn0/fn1 config reads (ID, class, interrupt pin, capabilities), bus numbers
+     restored.  No `pcie_shutdown`, so no controller-PHY reset.
+- Attribution across invocations: every receipt starts with a read-only pre_state.
+  - Fields: `rail_on_hint` = LINKSTS bit 3 clear (EXP2414 correlation, labelled a
+    hypothesis), `pcie_init_done` = PORT_STATUS bit 0, PERST# level, CLKREQ pin
+    (GPIO 150) mode/periph/level, link bit.
+  - Each mode refuses to act (`REFUSED_STATE`, no write) unless the state left by the
+    previous invocations is the expected one:
+    - pcie-up: not yet initialised;
+    - perst-release: rail on, init done, pin asserted;
+    - link: init done, pin released.
+  - Steps are fsync'd before and after, as in v2.
+- Expected: link mode `BOTH_FUNCTIONS`: LINKSTS bit 0 = 1 within 500 ms, fn0
+  `14e4:4425`, fn1 `14e4:5f69` (the IDs come from the C chip table).  fn0 interrupt
+  pin and fn1 MSI capability are recorded (U-11).
+- Failure: `LINK_DOWN` after 500 ms with the pin released.  The next single variable
+  is then the CLKREQ# pin mux, if pre_state shows GPIO 150 not in periph 1 (Asahi
+  `pcie_pins` pinmux 150/151/32 → function 1).  Also failures: `FAULT`, a reset during
+  a step (the receipt names it), `REFUSED_STATE` (nothing written; read the pre_state).
+- SSD shared domains (APCIE, IMX) at each step:
+  - read, smc-write, perst-release, link: no PMGR call.  link touches only port-0
+    registers and config space.
+  - pcie-up: `pmgr_adt_power_enable("/arm-io/apcie")` (enables APCIE, APCIE_GP,
+    PCIE_REF; enable only, no disable on t8103).  It also re-applies controller
+    tunables and the PHY bring-up on a controller the SSD hangs off.  That is
+    harmless only at the proxy, where the SSD is idle.
+  - No step calls `pcie_shutdown`.
+  - The full proxy reboot before any guest boot stays mandatory.
+- No SMC stop anywhere.
+- Recovery: full proxy reboot after the slot or after any reset.  If the proxy does
+  not return, power-cycle to `Running proxy`.
+- TTY: fix the usbmodem…43 logger (EXP2414 captured nothing) and start it before
+  invocation 1.
