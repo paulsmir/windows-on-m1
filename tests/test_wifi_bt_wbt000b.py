@@ -207,14 +207,18 @@ if __name__ == "__main__":
 GPIO = 0x23C100000
 PORT = int(ROW["pcie"]["port_base"], 16)
 ECAM = int(ROW["pcie"]["ecam_base"], 16)
+PHY = 0x680084000
 
 
 class FakeBench:
     """Stateful J313 port model: the link trains only if the rail is on, pcie_init ran,
     the PERST# pin is released and LTSSM was started (Asahi pcie-apple order)."""
 
-    def __init__(self, rail=False, inited=False, pin_released=False, trains=True):
+    def __init__(self, rail=False, inited=False, pin_released=False, trains=True,
+                 refclk=False, acks=True):
         self.exc, self.writes, self.calls = 0, [], []
+        self.lane_cfg = (1 << 9 | 1 << 10) if refclk else 0
+        self.lane_ctl, self.port_refclk, self.acks = 0, (1 if refclk else 0), acks
         self.rail, self.inited, self.trains = rail, inited, trains
         self.gpio = {152: 0x76A02 | (1 if pin_released else 0), 150: 0x76A44}
         self.ltssm = False
@@ -232,8 +236,12 @@ class FakeBench:
         self.calls.append("shutdown")
         return 0
 
+    def refclk_on(self):
+        return (self.lane_cfg & 0x600) == 0x600 and (self.port_refclk & 1)
+
     def link_up(self):
-        return self.rail and self.inited and (self.gpio[152] & 1) and self.ltssm and self.trains
+        return (self.rail and self.inited and (self.gpio[152] & 1) and self.ltssm and self.trains
+                and self.refclk_on())
 
     def write32(self, addr, val):
         self.writes.append((addr, val))
@@ -241,6 +249,13 @@ class FakeBench:
             self.gpio[(addr - GPIO) // 4] = val
         elif addr == PORT + wb.PORT_LTSSMCTL:
             self.ltssm = bool(val & 1)
+        elif addr == PHY:
+            req = val & 3
+            self.lane_cfg = (val & ~0xC) | ((req << 2) if self.acks else 0)
+        elif addr == PHY + 4:
+            self.lane_ctl = val
+        elif addr == PORT + 0x810:
+            self.port_refclk = val
         elif addr == ECAM + 0x18:
             self.busno = val
 
@@ -253,6 +268,14 @@ class FakeBench:
             return 0x1 if self.inited else 0x2
         if addr == PORT + 0x100:
             return 0
+        if addr == PHY:
+            return self.lane_cfg
+        if addr == PHY + 4:
+            return self.lane_ctl
+        if addr == PORT + 0x810:
+            return self.port_refclk
+        if addr == PORT + 0x800:
+            return 1 if self.inited else 0
         off = addr - ECAM
         if 0 <= off < 0x10000000:
             bus, dev, fn, reg = off >> 20, (off >> 15) & 31, (off >> 12) & 7, off & 0xFFF
@@ -285,15 +308,48 @@ class WbtC(unittest.TestCase):
                    expected=EXPECTED)
         return r, made
 
-    def test_full_sequence_links_and_reads_both_functions(self):
+    def test_exp2417_sequence_without_refclk_stays_down(self):
         b = FakeBench()
         verdicts = [self.go(m, b)[0]["verdict"] for m in ("smc-write", "pcie-up", "perst-release", "link")]
-        self.assertEqual(verdicts, ["SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED", "BOTH_FUNCTIONS"])
+        self.assertEqual(verdicts, ["SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED", "LINK_DOWN"])
+
+    def test_full_sequence_with_refclk_links_and_reads_both_functions(self):
+        b = FakeBench()
+        verdicts = [self.go(m, b)[0]["verdict"]
+                    for m in ("smc-write", "pcie-up", "refclk", "perst-release", "link")]
+        self.assertEqual(verdicts, ["SMC_WRITE_DONE", "PCIE_UP_DONE", "REFCLK_ON", "PERST_RELEASED",
+                                    "BOTH_FUNCTIONS"])
         self.assertEqual(b.calls, ["init"], "no pcie_shutdown in the WBT000c sequence")
         self.assertEqual(b.busno, 0, "bus numbers restored")
 
+    def test_refclk_follows_asahi_order_and_stops_on_missing_ack(self):
+        b = FakeBench(rail=True, inited=True)
+        r, made = self.go("refclk", b)
+        self.assertEqual(made, [])
+        self.assertEqual([s["step"] for s in r["steps"][2:]],
+                         ["lane_ctl_cfgacc_set", "refclk0_req", "refclk0_ack", "refclk1_req",
+                          "refclk1_ack", "lane_ctl_cfgacc_clear", "lane_refclken",
+                          "port_refclk_en", "post_state"])
+        self.assertEqual([a for a, _ in b.writes], [PHY + 4, PHY, PHY, PHY + 4, PHY, PORT + 0x810])
+        b2 = FakeBench(rail=True, inited=True, acks=False)
+        r2, _ = self.go("refclk", b2)
+        self.assertEqual(r2["verdict"], "REFCLK_ACK_TIMEOUT")
+        self.assertEqual([a for a, _ in b2.writes], [PHY + 4, PHY], "no write after a missing ACK")
+
+    def test_refclk_refused_when_already_on_or_out_of_order(self):
+        for b in (FakeBench(rail=True, inited=True, refclk=True), FakeBench(rail=True),
+                  FakeBench(rail=True, inited=True, pin_released=True)):
+            r, _ = self.go("refclk", b)
+            self.assertEqual((r["verdict"], b.writes), ("REFUSED_STATE", []))
+
+    def test_dump_records_refclk_state(self):
+        r, _ = self.go("read", FakeBench(rail=True, inited=True))
+        rc = r["steps"][1]["result"]["refclk"]
+        self.assertFalse(rc["lane_en"] or rc["port_en"])
+        self.assertIn("port_phy_lane_cfg", r["steps"][1]["result"])
+
     def test_each_mode_one_state_change(self):
-        b = FakeBench(rail=True)
+        b = FakeBench(rail=True, refclk=True)
         r, made = self.go("pcie-up", b)
         self.assertEqual((made, b.writes, b.calls), ([], [], ["init"]))
         r, made = self.go("perst-release", b)
@@ -322,7 +378,7 @@ class WbtC(unittest.TestCase):
         self.assertEqual(r["verdict"], "REFUSED_STATE")
 
     def test_link_timeout_reports_link_down_without_config_access(self):
-        b = FakeBench(rail=True, inited=True, pin_released=True, trains=False)
+        b = FakeBench(rail=True, inited=True, pin_released=True, trains=False, refclk=True)
         r, _ = self.go("link", b)
         self.assertEqual(r["verdict"], "LINK_DOWN")
         self.assertEqual([w for w in b.writes if w[0] == ECAM + 0x18], [])

@@ -338,3 +338,103 @@ Run order: read → smc-write → pcie (no separate smc-attach).
 - Evidence capture: at the proxy the m1n1 console arrives as `TTY>` lines in the
   proxyclient's stdout, not on the secondary usbmodem…43 endpoint.  Tee the tool's
   stdout into the evidence dir; it already prints the flushed STEP lines.
+
+---
+
+## WBT000c ACTUAL summary (architect, EXP2417, ledger e2641903; v3 from a81f5eb6)
+
+- The four preparatory steps behaved as expected:
+  - pcie-up rc 0, PORT_STATUS 0x2 → 0x1, LINKSTS 0x204 → 0xa9000200;
+  - PERST# 0x76a02 → 0x76a03 (level 1).
+- link: LTSSM start written, LINKSTS stayed 0xa9000200, `LINK_DOWN` after 510 ms, no
+  reset.
+- **New fact from the receipts:** the CLKREQ# pin (GPIO 150, periph 1) read level 1
+  before the rail write and level 0 right after it (smc-write post_state), and stayed
+  0.  The powered module asserts CLKREQ#, i.e. it requests the reference clock.  This
+  confirms the rail independently of the LINKSTS bit-3 correlation.
+- m1n1 console (`TTY>` lines, 3-pcieup.stdout.log): "Initializing t8103 PCIe
+  controller", "5 reg entries per port", "Initializing port 0", "max speed = 2",
+  "Initialized controller 0".
+
+## Analysis: what Asahi does that m1n1 + our three writes do not (ranked)
+
+1. **Per-port reference clock is never enabled on t8103 (strongest).**
+   - Asahi `apple_pcie_setup_refclk` (`pcie-apple.c:508-541`) runs for every port
+     before PERST# release (`:614`), on the port PHY at
+     `rc + CORE_PHY_DEFAULT_BASE(port)` (`:52`, `:686-690`; ADT port reg +2 =
+     0x680084000).  Sequence: `PHY_LANE_CTL |= CFGACC` (:515), `REFCLK0REQ` → ACK
+     (:517-519), `REFCLK1REQ` → ACK (:526-527), clear CFGACC (:534),
+     `PHY_LANE_CFG |= REFCLKEN` (bits 9|10, :536), `PORT_REFCLK |= EN` (0x810, :539;
+     `t8103_hw.port_refclk` set, :166).
+   - m1n1 does the per-port PHY clock request and the `0x200|0x400` (= REFCLKEN)
+     writes only inside `if (type == APCIE_T602X)` (`src/pcie.c:566-588`), and writes
+     `PORT_REFCLK` on no SoC.  On t8103 it requests clocks only on the controller PHY
+     (0x680080000, `pcie.c:381-397`).
+   - Consistent with the evidence: the module holds CLKREQ# low asking for a clock;
+     without REFCLKEN/PORT_REFCLK the port drives none, and LTSSM cannot train.
+2. **`/amfm function-pcie_port_control`** (live ADT: provider `/arm-io/apcie`, op
+   `PrtC`, arg 0x3f).  macOS's wireless manager has a port-control hook that neither
+   m1n1 nor Asahi uses.  Its meaning is unknown; it is the next candidate only if (1)
+   is rejected.
+3. **Clock-gate disable bits.**  Asahi clears `PORT_REFCLK_CGDIS` and
+   `PORT_APPCLK_CGDIS` after link setup (`:698-703`).  That enables clock gating (a
+   power feature), so it is not a training precondition.  It is dumped now, not
+   written.
+4. **PERST# register/pin split.**  Asahi releases both together after refclk
+   (`:628-629`).  We release the register in pcie-up and the pin later.  Legal: the
+   pin holds reset until released.  Low.
+5. **LTSSM preconditions.**  Same `PORT_LTSSMCTL = START` write (`:734`).  Asahi
+   additionally sets up port IRQs and RID2SID first (`:705-722`); neither is a
+   link-training input.  Low.
+6. **Rail key semantics / extra rails.**
+   - `gP0d` is confirmed by CLKREQ# falling after the write.
+   - The live ADT has no other wireless SMC or PMU GPIO: `/amfm` has only `reg_on`
+     and `pcie_port_control`; `/arm-io/wlan` has only `function-sac`;
+     `/arm-io/bluetooth` has `bootstrap_lock` and `int_timestamp`.
+   - hci_bcm4377 uses no extra enable.
+7. **Timing.**  Rail → PERST# release took seconds (≥ the 100 ms Tpvperl of
+   `:623`); PERST# release → LTSSM took seconds (≥ the 100 ms of `:634`).  Not a
+   candidate.
+
+## WBT000d BEFORE — per-port reference clock (tool v5)
+
+- WHY THIS HYPOTHESIS: (1) above.  The module requests a clock (CLKREQ# = 0 since the
+  rail write, EXP2417), and m1n1 never enables the t8103 port refclk
+  (`pcie.c:566-588` is T602X-only), while Asahi does (`pcie-apple.c:508-541`).
+- Read-only discriminator, built into every pre/post_state from v5:
+  - registers: port PHY `PHY_LANE_CFG` / `PHY_LANE_CTL` (0x680084000/4),
+    `PORT_REFCLK` (0x681000810), `PORT_APPCLK` (0x681000800), `PORT_LTSSMCTL`,
+    `PORT_LINKCMDSTS`, controller PHY control (0x680080000);
+  - decoded: refclk REQ/ACK/REFCLKEN/port EN/CGDIS.
+  - After pcie-up, `refclk_on = false` confirms the gap without any write.
+  - The refclk mode refuses (writes nothing) if the dump shows refclk already on:
+    that would reject the hypothesis.
+  - All addresses come from the live ADT (`/arm-io/apcie` reg[], port block +0/+2,
+    shared reg 2), cross-checked against the row.
+- Single variable: mode `refclk`, the Asahi sequence above on port 0 only.
+  - Writes in order: PHY_LANE_CTL CFGACC set; REFCLK0REQ (wait ACK ≤ 50 ms);
+    REFCLK1REQ (wait ACK ≤ 50 ms); CFGACC clear; REFCLKEN; PORT_REFCLK EN.
+  - Each write is read-modify-write and recorded old → new.
+  - It stops with `REFCLK_ACK_TIMEOUT` and no further write if an ACK is missing.
+- Sequence (rebooted proxy; one new proxyclient process per line; tee stdout,
+  which carries the `TTY>` console, into the evidence dir):
+  read → smc-write → pcie-up → **refclk** → perst-release → link.
+- Expected:
+  - pcie-up post_state shows `refclk_on = false`;
+  - refclk → `REFCLK_ON` with both ACKs;
+  - link → `BOTH_FUNCTIONS`: LINKSTS bit 0 within 500 ms, fn0 `14e4:4425`, fn1
+    `14e4:5f69`, interrupt pin and MSI capabilities recorded.
+- Failure:
+  - `REFCLK_ACK_TIMEOUT` → the port PHY does not grant the clock; next look at
+    controller PHY/refclk state (`CORE_RC_PHYIF_STAT` refclk bit, :43-44), read-only.
+  - `REFCLK_ON` but `LINK_DOWN` → candidate (2), `pcie_port_control`, analysed
+    offline before any write.
+  - `REFUSED_STATE` → hypothesis rejected or out of order; nothing written.
+- SSD shared domains:
+  - refclk writes only port-0 registers: the per-port PHY 0x680084000 =
+    `rc + 0x84000 + 0x4000*port` and port 0x681000810.  No controller PHY, no PMGR.
+  - Other steps are as in WBT000c (only pcie-up enables `/arm-io/apcie` gates); no
+    `pcie_shutdown`.
+  - Full proxy reboot before any guest boot.
+- No SMC stop.  Recovery: full proxy reboot; power-cycle to `Running proxy` if the
+  proxy does not return.

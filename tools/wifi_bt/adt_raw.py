@@ -120,7 +120,11 @@ def apcie_bases(nodes, controller: str, port: int) -> dict:
     if rest or not 0 <= port < nports:
         raise ValueError(f"{controller}: {len(r)} regs do not split into {nports} ports")
     parent = controller.rsplit("/", 1)[0]
+    first = shared + port * per_port
+    # m1n1 pcie.c port block: +0 config, +1 LTSSM debug, +2 PHY, +3 PHY IP (+4 intr2axi)
     return {"compatible": compat,
             "ecam_base": translate(nodes, parent, r[0][0]),
             "rc_base": translate(nodes, parent, r[1][0]),
-            "port_base": translate(nodes, parent, r[shared + port * per_port][0])}
+            "phy_base": translate(nodes, parent, r[2][0]),
+            "port_base": translate(nodes, parent, r[first][0]),
+            "port_phy_base": translate(nodes, parent, r[first + 2][0])}

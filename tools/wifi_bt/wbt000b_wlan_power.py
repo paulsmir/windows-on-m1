@@ -12,6 +12,13 @@ of the step.  v2 changes:
     SetIOPPower(0x10) (quiesce the SMC IOP), which Linux macsmc does only at system
     shutdown; the mandatory full proxy reboot ends the session instead.
 
+WBT000d (v5): every pre/post_state also dumps the port PHY lane registers, PORT_REFCLK,
+PORT_APPCLK, PORT_LTSSMCTL, PORT_LINKCMDSTS and the controller PHY control (read-only),
+and mode
+  refclk         the port refclk enable of Asahi apple_pcie_setup_refclk
+                 (pcie-apple.c:514-539) on the port PHY + PORT_REFCLK_EN, which m1n1
+                 pcie_init does only for T602X (pcie.c:566-588); refuses unless the dump
+                 shows it is off; stops at the first missing ACK
 WBT000c (v3) adds, after smc-write in the same boot (the rail is lost on reboot):
   pcie-up        m1n1 pcie_init only (refclk, APPCLK, port PERST register), NO shutdown
   perst-release  ONE AP GPIO write: PERST# pin DATA bit 0 -> 1, then 100 ms
@@ -54,8 +61,14 @@ ROOT = HERE.parents[1]
 MACHINES = ROOT / "config/wireless-machines.json"
 GPIO_DATA, GPIO_MODE_SHIFT, GPIO_MODE_MASK = 0x1, 1, 0x7
 SMC_EP = 0x20
-MODES = ("read", "smc-attach", "smc-write", "pcie", "pcie-up", "perst-release", "link")
-TOOL_VERSION = 4
+MODES = ("read", "smc-attach", "smc-write", "pcie", "pcie-up", "refclk", "perst-release", "link")
+TOOL_VERSION = 5
+# Asahi pcie-apple.c:54-62, :106-113 (identical in Mu AppleSiliconPciPlatformDxe.h)
+PHY_LANE_CFG, PHY_LANE_CTL = 0x0, 0x4
+LANE_REFCLK0REQ, LANE_REFCLK1REQ, LANE_REFCLK0ACK, LANE_REFCLK1ACK = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+LANE_REFCLKEN, LANE_REFCLKCGEN, LANE_CTL_CFGACC = (1 << 9) | (1 << 10), (3 << 30), 1 << 15
+PORT_APPCLK, PORT_REFCLK, PORT_LINKCMDSTS = 0x800, 0x810, 0x210
+CLK_EN, CLK_CGDIS = 1 << 0, 1 << 8
 PORT_LTSSMCTL, PORT_LTSSMCTL_START = 0x80, 0x1   # Asahi pcie-apple.c:64-65
 PORT_STATUS_RUN = 0x1                            # m1n1 pcie.c APCIE_PORT_STATUS_RUN
 
@@ -149,7 +162,13 @@ def read_facts(p, row, nodes) -> dict:
     port = int(pc["port_base"], 16)
     ecam = int(pc["ecam_base"], 16)
     gbase = adt_raw.reg0_absolute(nodes, pe["gpio_node"])
+    live = adt_raw.apcie_bases(nodes, pc["controller"], int(pc["port"]))
+    port, phy, cphy = live["port_base"], live["port_phy_base"], live["phy_base"]
     regs = (("perst_gpio_reg", gbase + 4 * pe["pin"]),
+            ("port_phy_lane_cfg", phy + PHY_LANE_CFG), ("port_phy_lane_ctl", phy + PHY_LANE_CTL),
+            ("port_refclk", port + PORT_REFCLK), ("port_appclk", port + PORT_APPCLK),
+            ("port_ltssmctl", port + PORT_LTSSMCTL), ("port_linkcmdsts", port + PORT_LINKCMDSTS),
+            ("ctrl_phy_ctrl", cphy),
             ("clkreq_gpio_reg", gbase + 4 * pc["clkreq"]["pin"]),
             ("port_linksts", port + w0.PORT_LINKSTS), ("port_status", port + w0.PORT_STATUS),
             ("port_intstat", port + w0.PORT_INTSTAT),
@@ -171,6 +190,15 @@ def read_facts(p, row, nodes) -> dict:
     out["rail_on_hint"] = not (ls & 0x8)          # EXP2414: 0x20c -> 0x204 after gP0d
     out["pcie_init_done"] = bool(int(out["port_status"]["value"], 16) & PORT_STATUS_RUN)
     out["link_up"] = bool(ls & 0x1)
+    lc = int(out["port_phy_lane_cfg"]["value"], 16)
+    rf = int(out["port_refclk"]["value"], 16)
+    ap = int(out["port_appclk"]["value"], 16)
+    out["refclk"] = {"req0": bool(lc & LANE_REFCLK0REQ), "ack0": bool(lc & LANE_REFCLK0ACK),
+                     "req1": bool(lc & LANE_REFCLK1REQ), "ack1": bool(lc & LANE_REFCLK1ACK),
+                     "lane_en": (lc & LANE_REFCLKEN) == LANE_REFCLKEN,
+                     "port_en": bool(rf & CLK_EN), "port_cgdis": bool(rf & CLK_CGDIS),
+                     "appclk_en": bool(ap & CLK_EN), "appclk_cgdis": bool(ap & CLK_CGDIS)}
+    out["refclk_on"] = out["refclk"]["lane_en"] and out["refclk"]["port_en"]
     return out
 
 
@@ -206,6 +234,12 @@ def run(p, smc_factory, row, nodes, mode, rec: Recorder, sleep=time.sleep, expec
         rec.end("post_state", post)
         rec.set(verdict="PCIE_UP_DONE" if rc == 0 and post["pcie_init_done"] else "PCIE_INIT_FAILED")
         return rec.receipt
+    if mode == "refclk":
+        if not (pre["pcie_init_done"] and pre["perst_pin"]["asserted"]) or pre["refclk_on"]:
+            rec.set(verdict="REFUSED_STATE",
+                    state_error="needs pcie_init done, PERST# asserted and port refclk off")
+            return rec.receipt
+        return _refclk(p, row, nodes, rec, sleep)
     if mode == "perst-release":
         if not (pre["rail_on_hint"] and pre["pcie_init_done"] and pre["perst_pin"]["asserted"]):
             rec.set(verdict="REFUSED_STATE",
@@ -258,6 +292,50 @@ def run(p, smc_factory, row, nodes, mode, rec: Recorder, sleep=time.sleep, expec
     rec.begin("post_state")
     rec.end("post_state", read_facts(p, row, nodes))
     rec.set(verdict="SMC_WRITE_DONE", smc_session="left open; full proxy reboot ends it")
+    return rec.receipt
+
+
+def _refclk(p, row, nodes, rec, sleep):
+    """Asahi pcie-apple.c apple_pcie_setup_refclk() for a t8103-type port (:514-539)."""
+    live = adt_raw.apcie_bases(nodes, row["pcie"]["controller"], int(row["pcie"]["port"]))
+    phy, port = live["port_phy_base"], live["port_base"]
+
+    def rmw(name, addr, set_bits=0, clear_bits=0):
+        rec.begin(name)
+        old = _guarded(p, addr)
+        new = (old | set_bits) & ~clear_bits
+        p.write32(addr, new)
+        rec.end(name, {"addr": hex(addr), "old": hex(old), "new": hex(new)})
+
+    def wait_ack(name, bit):
+        rec.begin(name)
+        waited, v = 0, 0
+        while waited <= 50:                    # Asahi: poll 100 us, timeout 50 ms
+            v = _guarded(p, phy + PHY_LANE_CFG)
+            if v & bit:
+                rec.end(name, {"ack": True, "lane_cfg": hex(v), "waited_ms": waited})
+                return True
+            sleep(0.001)
+            waited += 1
+        rec.end(name, {"ack": False, "lane_cfg": hex(v), "waited_ms": waited})
+        return False
+
+    rmw("lane_ctl_cfgacc_set", phy + PHY_LANE_CTL, set_bits=LANE_CTL_CFGACC)        # :515
+    rmw("refclk0_req", phy + PHY_LANE_CFG, set_bits=LANE_REFCLK0REQ)               # :517
+    if not wait_ack("refclk0_ack", LANE_REFCLK0ACK):                               # :519
+        rec.set(verdict="REFCLK_ACK_TIMEOUT", ack="0")
+        return rec.receipt
+    rmw("refclk1_req", phy + PHY_LANE_CFG, set_bits=LANE_REFCLK1REQ)               # :526
+    if not wait_ack("refclk1_ack", LANE_REFCLK1ACK):                               # :527
+        rec.set(verdict="REFCLK_ACK_TIMEOUT", ack="1")
+        return rec.receipt
+    rmw("lane_ctl_cfgacc_clear", phy + PHY_LANE_CTL, clear_bits=LANE_CTL_CFGACC)   # :534
+    rmw("lane_refclken", phy + PHY_LANE_CFG, set_bits=LANE_REFCLKEN)               # :536
+    rmw("port_refclk_en", port + PORT_REFCLK, set_bits=CLK_EN)                     # :539
+    rec.begin("post_state")
+    post = read_facts(p, row, nodes)
+    rec.end("post_state", post)
+    rec.set(verdict="REFCLK_ON" if post["refclk_on"] else "REFCLK_NOT_ON")
     return rec.receipt
 
 
@@ -372,7 +450,8 @@ def main(argv=None) -> int:
     data = a.output.read_bytes()
     rec.say(f"{receipt['verdict']} sha256={hashlib.sha256(data).hexdigest()} -> {a.output}")
     return 0 if receipt["verdict"] in ("BOTH_FUNCTIONS", "READ_ONLY_DONE", "SMC_ATTACH_DONE",
-                                       "SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED") else 3
+                                       "SMC_WRITE_DONE", "PCIE_UP_DONE", "PERST_RELEASED",
+                                       "REFCLK_ON") else 3
 
 
 if __name__ == "__main__":
