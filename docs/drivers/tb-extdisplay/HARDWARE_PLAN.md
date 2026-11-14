@@ -460,8 +460,15 @@ WHY THIS HYPOTHESIS:
   `dcp.o`, `display.o` and `rtkit.o` disassemble identically to 5327f103.
   Local reference macho
   `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c2-709b939f.macho`,
-  sha256 d839ed5a9691b91d776531a36095b24cf0d23b94d7f877f0e73cfbedf22ff4f5
-  (reused librust.a).
+  sha256 252799f0e8de8d0631c156ee62babfe49a37c94c21539af0303006fbf57b6ead
+  (clean checkout of 709b939f, BUILD_TAG "709b939f", reused librust.a).
+  Correction: the earlier reference hashes in this file and in
+  S1C_DPTX_BACKEND (09383276, 69e23bb5, 3390709a, ed5be870, d839ed5a)
+  came from builds made before the commit. Their BUILD_TAG was the parent
+  commit plus "-dirty", which shifts .rodata, so they differ from a clean
+  build of the named commit. The code is the same; the executor's rebuild
+  is authoritative. `tbx/bench-atc` HEAD c8797f2f adds a test only; the
+  image stays 709b939f.
 * Tools:
   - `tools/tb_extdisplay/stage1c2_dpxbar_route.py`, sha256
     724d1a6a433b8019e7c4fe7f99a3114b948f42a5fde3f79aee80f6eb011c0a82;

@@ -582,7 +582,7 @@ driver. Options for the USB session and the architect:
 | U13 | Order of the ATC common tunables and eFuse trims: Linux 77cb8f2 expects `common-a` (before axi2af) and `common-b` (after); this m1n1's `kboot_atc.c` produces one `common` group plus `fuses`. `atcphy_adt.c` applies common tunables, then trims, before axi2af, and leaves common-b empty | trace macOS with m1n1 `proxyclient/hv/trace_atc.py`, or upstream m1n1 kboot_atc | USB3/DP lane quality |
 | U4 | Meaning of drive-settings fields 5/7; Linux does not program them into the ATC PHY at all | TBX-S1 AP-call trace | none for ATC |
 | U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (m1n1 C `core \| dfp << 4 \| die << 8 \| 1 << 15` vs proxyclient `unit \| port << 4 \| 1 << 8`) | TBX-S1c CONNECT echo (`connect_ret`) | S1 |
-| U16 | Display-crossbar route for `atc1-dpxbar` (0x50304c000; `display-crossbar0` has no `reg`). **Register sequence known** from Asahi `drivers/mux/apple-display-crossbar.c`, already in the local 77cb8f2 object store (`GPL-2.0-only OR MIT`; `S1C_DPTX_BACKEND.md` 3.7). Open: the licence decision to use it, and whether AUX works without it | licence decision; TBX-S1c outcome | S1 picture |
+| U16 | Display-crossbar route for `atc1-dpxbar` (0x50304c000). Register sequence implemented as own code (m1n1 5a11d6c2, op 0x1403), order identical to Asahi `apple-display-crossbar.c` (GPL-2.0-only OR MIT; D8 allows taking it) and locked by test. Open: whether the route brings AUX/link training | TBX-S1c2 | S1 picture |
 | U6 | Does the HPM enter DP alt mode on its own, or does it need host commands (m1n1's `i2c.py` used `SWDF`/`SWSr`)? | TBX-S0 with monitor attached | port driver |
 | U7 | `dcpext` state after iBoot on J313 (firmware loaded? running? IOMFB ABI version as internal 13.5?) | TBX-S1 first step (RTKit hello) | S1 |
 | U8 | Absence of an inbox interface to forward alt-mode HPD to a WDDM driver; EDID block rules | full WDK docs on the builder | S2/S3 interface |
@@ -646,6 +646,13 @@ Made by the architect session ("Архитектор"), not by the user, except 
   work consumes that driver's alternate-mode notification; the interface is
   settled with the USB session in the shared coordination note, and only
   disagreements go back to the architect.
+* **D8 - decided by the user, 2026-11-14** (relayed by the architect): Asahi
+  Linux code whose SPDX offers a permissive option (MIT/BSD or a dual licence
+  with one) may be taken under it with attribution, from now on; GPL-only
+  files stay behaviour descriptions for our own code. Rules, SPDX survey and
+  what was applied: [LICENCE_NOTE_asahi_permissive.md](LICENCE_NOTE_asahi_permissive.md).
+  S1c2 stays own code; its order is locked against the Asahi crossbar
+  sequence by a test (m1n1 c8797f2f).
 * **D7 - decided by the user, 2026-11-13** (relayed by the architect; the
   operator's answer to "Можно ли взять код порта Type-C из Asahi с указанием
   авторства?" was "Да, бери"): the Asahi ATC PHY code (`atc.c`) is taken
