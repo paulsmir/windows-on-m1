@@ -1,27 +1,25 @@
-# AppleBcmProbe — build and install recipe (not yet executed)
+# AppleBcmProbe — build and install recipe
 
-Milestone M2 of `docs/drivers/wifi-bt/DESIGN.md`.  Nothing here has been built or
-run.  Requires milestone M1 (Windows enumerates `PCI\VEN_14E4&DEV_4425`), which needs
-an m1n1 + Mu wireless profile that does not exist yet.
+G3a of `docs/drivers/wifi-bt/G3_DRIVER_PLAN.md`.  Built 2026-11-14 (0 warnings, 0
+errors, Code Analysis on, unsigned); not yet installed or run.
 
-## Build (Windows builder, WDK 10.0.26100, ARM64)
+## Build (Windows builder, VS 2022 MSVC 14.44, pinned WDK 10.0.26100.0, ARM64)
 
-From a Developer PowerShell with the pinned WDK:
+Sources = `git archive HEAD drivers/wireless` unpacked into an own directory under
+`APPLE AGX\active\wifibt-build\`, then:
 
 ```powershell
-msbuild drivers\wireless\windows\probe\AppleBcmProbe.vcxproj /p:Configuration=Release /p:Platform=ARM64
+.\src\drivers\wireless\windows\probe\build-offline.ps1
 ```
 
-Output: `drivers\wireless\windows\probe\ARM64\Release\AppleBcmProbe\` with
-`AppleBcmProbe.sys`, `AppleBcmProbe.inf`, `AppleBcmProbe.cat`.  Sign the catalog with
-the project's test signer (same signer path as the AppleAns/AppleInput packages), then
-record SHA-256 of `.sys`, `.inf`, `.cat` in the experiment entry before install.  The
-INF has no VERSIONINFO pairing because the driver has no `.rc`; if one is added, its
-FILEVERSION must equal the INF `DriverVer` (repository rule: Code 31 otherwise).
-
-Before packaging: `/W4 /WX` has not been exercised; the driver uses only `ntddk.h`,
-`wdf.h`, `wdmguid.h`, `drivers/wireless/common/bcm_chip.h` and `bcm_chips.c` (the
-latter is host-tested with `-Wall -Wextra -Wconversion -Werror`).
+The script selects the existing VS instance with the ARM64 KMDF toolset and runs
+msbuild Rebuild Release|ARM64 with `RunCodeAnalysis=true`, `SignMode=Off`,
+Directory.Build.* off.  It never installs, signs or changes a global setting.
+Output: `out\ARM64\Release\AppleBcmProbe\` with `AppleBcmProbe.sys`,
+`AppleBcmProbe.inf` (stamped `DriverVer = <date>,0.0.2.0`), `applebcmprobe.cat`
+(unsigned).  The bench signs the catalog with its test signer and records SHA-256 of
+`.sys`, `.inf`, `.cat` before install.  No VERSIONINFO resource, so DriverVer cannot
+mismatch (Code 31 rule).
 
 ## Install (guest, elevated, pinned SSH)
 

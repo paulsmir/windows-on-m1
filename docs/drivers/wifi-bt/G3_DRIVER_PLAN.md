@@ -1,13 +1,14 @@
 # After G2: G3 (chip, INTx, DMA) and the Windows Wi-Fi driver
 
-Status 2026-11-14: plan plus G3b implemented offline.  Nothing here has run.
+Status 2026-11-14: G2b passed (EXP2436).  G3a probe built (dc9b343d, 0 warnings);
+G3b Mu MUWIFI004 and the single wireless m1n1 image built.  Nothing here has run.
 
 ## G3, split so each part is one falsifiable step
 
 | Step | What | Exists | Needs | Pass |
 |---|---|---|---|---|
-| G3a | chip ID from Windows | `drivers/wireless/windows/probe/` (KMDF `AppleBcmProbe`, INF, vcxproj, BUILD.md) and `drivers/wireless/common/bcm_chip.h` + `bcm_chips.c` | builder build + test signing (bench), the unchanged G2 profile | receipt `ProbeStatus=1`, `ChipId=0x4378` (17272), `ChipRev=3`, `SteppingKnown=1` |
-| G3b | INTx | m1n1 `wifi/g3-intx` 204ec6c8: `hv_apcie_intx_init`, `P_HV_APCIE_INTX` 0xc42; proxyclient opt-in `WOM1_WIFI_PCIE_INTX=1`; Mu `wifi/pci1-g3` 9bec1e8f: `PCI1.RP00._PRT` INTA/INTB → GSIV 695 | the G3 m1n1 + Mu pair | Windows lists GSIV 695 for both functions; with the probe bound, no interrupt storm (route counters flat).  A real interrupt is first seen at G4 (firmware doorbell) |
+| G3a | chip ID from Windows | `drivers/wireless/windows/probe/` built at dc9b343d (handoff `bcmprobe-20261114T122353Z-dc9b343d`) | test signing (bench), the unchanged G2b profile (m1n1 2a67ed6c + Mu MUWIFI003) | receipt `ProbeStatus=1`, `ChipId=0x4378` (17272), `ChipRev=3`, `SteppingKnown=1` |
+| G3b | INTx | m1n1 `wifi/g3-intx` 204ec6c8: `hv_apcie_intx_init`, `P_HV_APCIE_INTX` 0xc42; proxyclient opt-in `WOM1_WIFI_PCIE_INTX=1`; Mu `wifi/pci1-g3b` c0fdaa7e (MUWIFI004, FD 23ed1318): PCI1._PRT plus `PCI1.RP00._PRT` INTA/INTB → GSIV 695 (supersedes MUWIFI002, which lacked PCI1._PRT) | m1n1 `wifi/integrated` 472b7442 (c3d06532) + MUWIFI004 | Windows lists GSIV 695 for both functions; with the probe bound, no interrupt storm (route counters flat).  A real interrupt is first seen at G4 (firmware doorbell) |
 | G3c | DMA window | design only (below) | m1n1 DART + RID2SID; Mu carve-out + `_DSD` | DART programmed, `_DSD` read by the probe, no DART fault |
 
 How G3a works:
@@ -17,6 +18,28 @@ How G3a works:
 - It then reads BAR0 at the bus-address window 0xc0000000.., which stage 2
   passes through to the real BAR.
 - No interrupt and no DMA are involved.
+
+G3a expected resources (from the EXP2436 BasicConfigVectors, the root port window
+0xC0000000–0xC0CFFFFF):
+- With the probe bound to fn0 (4425), pci.sys moves it from Code 28 to started and
+  writes an AllocConfig for it: two CmResourceTypeMemory ranges, 0x10000 (BAR0) and
+  0x800000 (BAR2), each naturally aligned and inside 0xC0000000–0xC0CFFFFF, plus one
+  line interrupt, GSIV 695 (level, shared).
+  - With MUWIFI003 the interrupt comes from the bridge swizzle: fn0 INTA behind
+    device 0 maps to the root port's INTA, which `PCI1._PRT` routes to 695.
+  - The likely packing of the 13 MiB window, largest BAR first: wlan BAR2 0xC0000000,
+    bt BAR2 0xC0800000, wlan BAR0 0xC0C00000, bt BAR0 0xC0C10000.  The exact
+    placement is the arbiter's choice; the pass criterion is only "inside the
+    window, aligned, no overlap".
+- fn1 (5F69) stays Code 28 (the INF has no Bluetooth line).
+- Command register: pci.sys sets Memory Space (bit 1); the filter passes it.  If
+  Windows sets Bus Master (bit 2), the filter masks it, so the device's real BME
+  stays 0.  The stats line `bme_masks` counts each masked write; a config read of
+  offset 0x04 from the guest still shows BME 0.
+- The vSPI for 695 is not routed (no `WOM1_WIFI_PCIE_INTX`), so even an assigned
+  line can never fire; the probe does not connect an interrupt anyway.
+- Receipt: `ProbeStatus=1`, `ChipId=0x4378`, `ChipRev=3`, `SteppingKnown=1`,
+  `WindowReadback=0x18000000`.
 
 G3c, the long pole for G4:
 - **DART:** T8020, 32-bit IOVA, stream from `iommu-map 0x100 → dart-apcie0 sid 1`.
@@ -79,6 +102,11 @@ From the J313's own macOS system volume:
 Machine data that is not files comes from the ADT through m1n1 → Mu `_DSD`, needed
 from G4b (D-3): `wifi-calibration-msf`, `wifi-antenna-sku-info`, MAC addresses, BT Taurus
 calibration.
+
+Size of the set (dry run on the host Mac's own macOS 27.0.1, 2026-11-14): 64 names,
+8 726 814 bytes, resolving to 8 distinct files of 2 264 319 bytes (aliases and
+symlinks share contents): Wi-Fi firmware 1 file (5 names), CLM 1 (5), TX-cap 1 (5),
+NVRAM 2 distinct contents (45 names), BT firmware 2, BT patch 1 (2 names).
 
 Copy step — the decision belongs to the user (D-1):
 - **Option A (preferred): the J313's own macOS.**  The operator boots the J313 into
