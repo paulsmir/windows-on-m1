@@ -143,9 +143,19 @@ static void test_state(void)
     c.idle_timeout_s = 0;                        /* idle-off disabled */
     CHECK(kbdbl_effective_level(&s, &c) == 90);
     c.idle_timeout_s = 30;
-    s.host_controlled = 1;                       /* app owns the lamp */
+    s.keyboard_idle = 0;
+    s.host_controlled = 1;                       /* Dynamic Lighting owns it */
+    s.host_level = 255;                          /* EXP2433: Windows sent 255 */
+    CHECK(kbdbl_effective_level(&s, &c) == 90);  /* user level still decides */
     s.host_level = 200;
+    CHECK(kbdbl_effective_level(&s, &c) == 71);  /* round(90 * 200 / 255) */
+    s.user_level = 0;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);   /* user off wins */
+    s.user_level = 255;
     CHECK(kbdbl_effective_level(&s, &c) == 200);
+    s.keyboard_idle = 1;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);   /* idle-off in host mode too */
+    s.keyboard_idle = 0;
     s.display = KBDBL_DISPLAY_OFF;
     CHECK(kbdbl_effective_level(&s, &c) == 0);
     s.display = KBDBL_DISPLAY_ON;
@@ -325,13 +335,13 @@ static void test_reports(void)
         CHECK(!s.host_controlled);
         /* Disable: the lamp keeps the device-set level until updated. */
         CHECK(kbdbl_apply_control(&s, ctl_host, sizeof(ctl_host)) == KBDBL_OK);
-        CHECK(s.host_controlled && s.host_level == 90);
+        CHECK(s.host_controlled && s.host_level == 255);  /* unity gain */
         CHECK(kbdbl_effective_level(&s, &c) == 90);
         s.host_level = 7;   /* disabling twice is a no-op */
         CHECK(kbdbl_apply_control(&s, ctl_host, sizeof(ctl_host)) == KBDBL_OK);
         CHECK(s.host_level == 7);
         CHECK(kbdbl_apply_multi_update(&s, multi, sizeof(multi)) == KBDBL_OK);
-        CHECK(s.host_level == 128 && kbdbl_effective_level(&s, &c) == 128);
+        CHECK(s.host_level == 128 && kbdbl_effective_level(&s, &c) == 45);
         CHECK(kbdbl_apply_multi_update(&s, multi_rgb_ignored, sizeof(multi_rgb_ignored)) == KBDBL_OK);
         CHECK(s.host_level == 40);
         CHECK(kbdbl_apply_multi_update(&s, multi_none, sizeof(multi_none)) == KBDBL_OK);

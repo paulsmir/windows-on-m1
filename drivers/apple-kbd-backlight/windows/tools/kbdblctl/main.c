@@ -60,13 +60,15 @@ static int print_status(HANDLE h)
            "effective_level=%lu\non_cycles=%lu\noff_cycles=%lu\ncontrol=0x%08lx\n"
            "display_state=%lu\nkeyboard_idle=%lu\nclock_hz=%lu\npwm_hz=%lu\n"
            "max_duty_permille=%lu\nps_before_ps0=0x%08lx\nps_after_ps0=0x%08lx\n"
-           "ps0_count=%lu\nps_raw_at_d0_entry=0x%08lx\n",
+           "ps0_count=%lu\nps_raw_at_d0_entry=0x%08lx\nlive_valid=%lu\n"
+           "live_control=0x%08lx\nlive_off_cycles=%lu\nlive_on_cycles=%lu\n",
            s.Version, s.HardwareFault, s.PowerState, s.OutputEnable, s.ObservedValid,
            s.ObservedControl, s.ObservedOffCycles, s.ObservedOnCycles, s.UserLevel,
            s.HostLevel, s.HostControlled, s.EffectiveLevel, s.OnCycles, s.OffCycles,
            s.Control, s.DisplayState, s.KeyboardIdle, s.ConfigClockHz, s.ConfigPwmHz,
            s.ConfigMaxDutyPermille, s.PsBeforePs0, s.PsAfterPs0, s.Ps0Count,
-           s.PsRawAtD0Entry);
+           s.PsRawAtD0Entry, s.LiveValid, s.LiveControl, s.LiveOffCycles,
+           s.LiveOnCycles);
     return 0;
 }
 
@@ -96,6 +98,10 @@ int main(int argc, char **argv)
             rc = (value < 0 || value > 255) ? 1 : ioctl_in(h, IOCTL_KBDBL_SET_LEVEL, value);
         else
             rc = (value != 1 && value != -1) ? 1 : ioctl_in(h, IOCTL_KBDBL_STEP_LEVEL, value);
+        if (rc == 0)
+            rc = print_status(h);       /* show the resulting levels */
+        else
+            fprintf(stderr, "%s %s failed\n", argv[1], argv[2]);
     } else if (strcmp(argv[1], "activity") == 0) {
         rc = ioctl_in(h, IOCTL_KBDBL_KEYBOARD_ACTIVITY, 0);
     } else {

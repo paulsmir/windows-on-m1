@@ -287,6 +287,15 @@ class WindowsPackageTests(unittest.TestCase):
         entry = device[device.index("NTSTATUS KbdblEvtD0Entry("):]
         self.assertIn("if (!context->HardwareFault && context->PsReg)", entry)
 
+    def test_psth_returns_evaluated_integers(self):
+        """EXP2432: a Package of names returns references; build it with stores."""
+        asl = kc.render_asl(kc.load("j313"))
+        psth = asl[asl.index("Method (PSTH"):]
+        psth = psth[:psth.index("Method (", 10)]
+        self.assertNotIn("{ PSB0", psth)
+        for name in ("PSB0", "PSA0", "PS0N", "PSRW"):
+            self.assertIn(f"Store ({name}, Index (Local0,", psth)
+
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):
             text = source.read_text()

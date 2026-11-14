@@ -154,12 +154,17 @@ uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
         return 0;
     if (s->display == KBDBL_DISPLAY_OFF)
         return 0;
-    level = s->host_controlled ? s->host_level : s->user_level;
-    if (level > KBDBL_LEVEL_MAX)
-        level = KBDBL_LEVEL_MAX;
-    /* Idle-off is a power policy for the user level only; an application
-     * that took control through Dynamic Lighting owns the lamp. */
-    if (!s->host_controlled && s->keyboard_idle && c->idle_timeout_s != 0)
+    level = s->user_level > KBDBL_LEVEL_MAX ? KBDBL_LEVEL_MAX : s->user_level;
+    /* Windows Dynamic Lighting (HUTRR84 host control) scales the user level:
+     * the Settings brightness slider and Fn+F5/F6 both act, and a user level
+     * of 0 keeps the lamp off.  Validated on EXP2433: Windows takes control
+     * at boot and sends Intensity 255, which must not mask the user level. */
+    if (s->host_controlled) {
+        uint32_t host = s->host_level > KBDBL_LEVEL_MAX ? KBDBL_LEVEL_MAX : s->host_level;
+        level = (level * host + KBDBL_LEVEL_MAX / 2u) / KBDBL_LEVEL_MAX;
+    }
+    /* Idle-off (macOS "turn off after inactivity") applies in both modes. */
+    if (s->keyboard_idle && c->idle_timeout_s != 0)
         return 0;
     if (s->display == KBDBL_DISPLAY_DIMMED)
         level = (level * c->dim_percent + 50u) / 100u;
@@ -501,9 +506,10 @@ int kbdbl_apply_control(struct kbdbl_state *s, const uint8_t *b, size_t length)
     if (b[1] > 1)
         return KBDBL_ERANGE;
     /* HUTRR84 3.3.1: on disable the lamp keeps the last device-set state
-     * until the host updates it; enabling or disabling twice is a no-op. */
+     * until the host updates it (host level starts at unity gain, so the
+     * effective level is unchanged); enabling or disabling twice is a no-op. */
     if (b[1] == 0 && !s->host_controlled)
-        s->host_level = s->user_level;
+        s->host_level = KBDBL_LEVEL_MAX;   /* unity: lamp keeps its level */
     s->host_controlled = (b[1] == 0);
     return KBDBL_OK;
 }

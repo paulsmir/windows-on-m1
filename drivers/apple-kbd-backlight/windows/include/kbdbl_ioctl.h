@@ -27,7 +27,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT,
     CTL_CODE(KBDBL_IOCTL_TYPE, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _KBDBL_STATUS {
-    ULONG Version;            /* 3 */
+    ULONG Version;            /* 4 */
     ULONG UserLevel;
     ULONG HostLevel;
     ULONG HostControlled;
@@ -51,6 +51,10 @@ typedef struct _KBDBL_STATUS {
     ULONG PsAfterPs0;         /* ... and after it (ACTUAL in bits 7:4) */
     ULONG Ps0Count;           /* _PS0 calls since boot */
     ULONG PsRawAtD0Entry;     /* raw register when the driver checked it */
+    ULONG LiveValid;          /* registers below read now (D0, no fault) */
+    ULONG LiveControl;
+    ULONG LiveOffCycles;
+    ULONG LiveOnCycles;
 } KBDBL_STATUS, *PKBDBL_STATUS;
 
 #endif

@@ -112,9 +112,17 @@ Device (KBDL)
         PSA0 = PSRW
         PS0N++
     }
+    // Names inside a Package literal are object references, not integers
+    // (EXP2432: the driver could not parse them); build the receipt with
+    // explicit stores so every element is an evaluated Integer.
     Method (PSTH, 0, Serialized)
     {
-        Return (Package () { PSB0, PSA0, PS0N, PSRW })
+        Local0 = Package (0x04) { Zero, Zero, Zero, Zero }
+        Store (PSB0, Index (Local0, Zero))
+        Store (PSA0, Index (Local0, One))
+        Store (PS0N, Index (Local0, 0x02))
+        Store (PSRW, Index (Local0, 0x03))
+        Return (Local0)
     }
     Method (_PS3, 0, Serialized)
     {
