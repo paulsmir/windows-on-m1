@@ -1,5 +1,10 @@
 # J313 keyboard backlight under Windows — design
 
+**Hardware status (2026-11-14):** keyboard backlight lit and set from Windows, confirmed by
+the operator by eye (EXP2452: Mu MUKBD003 driver-power variant + driver 3cfc5261). KB-R
+(EXP2433 boot 2) showed the driver power-up 0x244 → 0x2ff; KB-W showed ON/OFF read back
+exactly and CONTROL 0x4021 → 0x4001 (UPDATE strobe). Every-boot follow-up under test.
+
 Status (2026-11-12): implemented and built on the Windows builder (ARM64, WDK
 10.0.26100.0, Code Analysis, /W4 /WX); nothing has run on the J313. Hardware
 testing waits for the bench rule (GPU within 5 % of macOS).
@@ -245,15 +250,19 @@ this design assumes die 0, which the DT nodes above show.
 AppleInput parses at runtime. No current Apple silicon laptop has dedicated backlight keys,
 so the same choice applies to all of them. The Fn usage is confirmed per machine at its first run.
 
-## Mu integration recipe (not done here: the `mu` gitlink is not touched)
+## Mu integration (shipping: driver-power variant, validated EXP2433/EXP2452)
 
-1. `python3 tools/generate_kbd_backlight_contract.py --check` (exit 0; all machine tables).
-2. Copy the machine's include (`drivers/apple-kbd-backlight/acpi/<asl_include>`, for the J313
-   `J313AppleKbdBacklight.asl.inc`) to
-   `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/` and `#include` it inside `Scope (\_SB)`
-   of `DSDT.asl` next to `J313AppleInput.asl.inc`, in a Mu-repo commit.
-3. Build the Mu image, run `tools/verify_apple_input_acpi_aml.py`-style AML check (iasl -d,
-   `APPL0005`, one QWordMemory 0x235044000/0x4000, `_PS0/_PS3/PSTA` present).
+1. `python3 tools/generate_kbd_backlight_contract.py --check` (exit 0; all machine tables,
+   both variants).
+2. Shipping include: `drivers/apple-kbd-backlight/acpi/driver-power/<asl_include>` (J313:
+   `J313AppleKbdBacklight.asl.inc`, power_owner = driver: PWM window + 4-byte PMGR PS word in
+   `_CRS`, no ACPI power methods). The acpi-power variant
+   (`acpi/<asl_include>`, OpRegion + `_PS0/_PS3/PSTA/PSTH`) is kept for reference only.
+3. In the Mu tree: `#ifdef J313_KBD_BACKLIGHT_ACPI` `Include` in `DSDT.asl`, wrapper
+   `DSDTAnsDirectKbd.asl`, `DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbd.inf`, DSC/FDF switch on
+   `J313_KBD_BACKLIGHT` (patches in `.local/handoff/kbd-backlight/box2b/`); every-boot = DSC
+   default TRUE.
+4. DSDT gate: `iasl -d` vs the base image differs only by Device KBDL.
 
 ## Build (done on the builder, 2026-11-12, unsigned, revision e2980121/ae9de816)
 

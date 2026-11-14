@@ -98,7 +98,7 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(kc.asl_path(contract).read_text(), kc.render_asl(contract))
 
     def test_asl_contract(self):
-        asl = kc.asl_path(self.contract).read_text()
+        asl = kc.asl_path(self.contract.with_power_owner("acpi")).read_text()
         self.assertIn('Name (_HID, "APPL0005")', asl)
         self.assertIn("0x0000000235044000, 0x0000000235047FFF", asl)
         self.assertIn("OperationRegion (FPPS, SystemMemory, 0x23B7001E0, 0x4)", asl)
@@ -120,7 +120,7 @@ class ContractTests(unittest.TestCase):
             source = Path(directory) / "kbdl.asl"
             source.write_text(
                 'DefinitionBlock ("", "SSDT", 2, "WOM1", "KBDL", 1)\n{\n'
-                " Scope (\\_SB)\n {\n" + kc.asl_path(self.contract).read_text() + " }\n}\n")
+                " Scope (\\_SB)\n {\n" + kc.asl_path(self.contract.with_power_owner("acpi")).read_text() + " }\n}\n")
             result = subprocess.run([iasl, "-we", str(source)], cwd=directory,
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -257,7 +257,7 @@ class WindowsPackageTests(unittest.TestCase):
         header = (DRIVER / "core/include/kbdbl_core.h").read_text()
         self.assertIn(f"KBDBL_PMGR_PS_UNDOCUMENTED_MASK 0x{kc.PS_UNDOCUMENTED_MASK:08X}u", header)
         self.assertIn(f"KBDBL_PMGR_PS_FORBIDDEN_MASK    0x{kc.PS_FORBIDDEN_MASK:08X}u", header)
-        asl = kc.render_asl(kc.load("j313"))
+        asl = kc.render_asl(kc.load("j313").with_power_owner("acpi"))
         pset = asl[asl.index("Method (PSET"):asl.index("Method (KCFG")]
         # The only write is the TARGET merge, and it comes after the validity check.
         self.assertEqual(pset.count("PSRW ="), 1)
@@ -266,6 +266,13 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertIn("Return (0xFF)", asl[asl.index("Method (PSTA"):])
         device = (DRIVER / "windows/src/device.c").read_text()
         self.assertIn("kbdbl_power_ok(psta, receipt_count == 4, receipt[3])", device)
+
+    def test_shipping_default_is_driver_power(self):
+        """EXP2433/EXP2452 validated the driver-owned power path on the J313."""
+        contract = kc.load("j313")
+        self.assertEqual(contract.power_owner, "driver")
+        self.assertEqual(kc.asl_path(contract).parent.name, "driver-power")
+        self.assertEqual(contract.kcfg_words()[-2], 1)
 
     def test_driver_power_variant(self):
         """Fix branch (ii): PS word as a 4-byte _CRS resource, no ACPI power methods."""
@@ -289,7 +296,7 @@ class WindowsPackageTests(unittest.TestCase):
 
     def test_psth_returns_evaluated_integers(self):
         """EXP2432: a Package of names returns references; build it with stores."""
-        asl = kc.render_asl(kc.load("j313"))
+        asl = kc.render_asl(kc.load("j313").with_power_owner("acpi"))
         psth = asl[asl.index("Method (PSTH"):]
         psth = psth[:psth.index("Method (", 10)]
         self.assertNotIn("{ PSB0", psth)

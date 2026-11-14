@@ -22,7 +22,7 @@
     "active_state": 15,
     "pwrgate_state": 0,
     "poll_limit_ms": 100,
-    "owner": "acpi"
+    "owner": "driver"
   },
   "policy": {
     "max_duty_permille": 700,
