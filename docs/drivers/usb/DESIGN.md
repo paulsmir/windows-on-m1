@@ -409,7 +409,9 @@ pattern, owner AppleInput/platform (follow-up, not in this plan).
    `VALID`; `HV_TYPEC_PHY_OFF` = 0 in `hv_usb_typec.h`), bit 8 `HOST` (a USB host stays on the port), bit 9 `FLIPPED`
    (orientation), bit 10 `SUPERSPEED` (host gets USB3 lanes: 1 for pin D / plain USB3,
    0 for pin C/E where the host stays USB2-only), bits 15:12 reason (0 attach,
-   1 DP alt-mode enter/reconfigure, 2 DP exit, 3 detach), bit 31 `VALID`;
+   1 DP alt-mode enter/reconfigure, 2 DP exit, 3 detach, 4 boot: executed by m1n1
+   before the handoff — `PHY_RESULT` is already `done` for this `PLAN_SEQ` and the
+   port driver issues no `PHY_REQUEST`, it only creates its xHCI child), bit 31 `VALID`;
    `0x44 PLAN_SEQ` (incremented with every new plan; also bumps `EVENT_SEQ`);
    `0x48 REQUEST_SEQ` (guest writes the `PLAN_SEQ` it answers before setting
    `PHY_REQUEST.go`).  Guest flow per plan: remove the xHCI child (UsbStop) → write
@@ -564,6 +566,20 @@ Consequences: port-controller access goes through `hv_i2c_async` (one bus action
 call); the executor's hardware steps (P3+) are split the same way — anything that waits
 (PHY power-up polls, DWC3 soft reset, the xHCI halt) becomes a state that is re-entered
 on the next tick, never a `udelay` loop inside the tick.
+
+## 9c. Cold-plug DP at handoff (TBX proposal 2026-11-14)
+
+When a DP partner is attached at m1n1 start, the TBX path sets ATC PHY port K to
+USB3+DP (pin D, orientation from STATUS bit 4) while DWC3 is held in reset, through the
+shared `atcphy` object, and publishes it as an executed plan (reason 4).  The USB
+policy adopts it (`hv_typec_port_adopt`, m1n1 `1d0dab17`) instead of planning its
+default USB2 bring-up.  Caveat: SuperSpeed needs the PIPE switch
+(`atcphy_usb3_set_mode`) **after** DWC3 core init (Asahi `dwc3-apple.c`); today DWC3
+core init is done later by Mu, so until the EL2 executor (P3) owns DWC3 init the host
+runs over the dummy PIPE, i.e. the dock's hub works at USB2, which is enough for the
+bench input and network.  Also open: Mu's DWC3 soft reset pulses `GUSB3PIPECTL.PHYSOFTRST`
+with the ATC PHY already in USB3+DP — not covered by the Asahi sequence; to be observed
+in the first guest step.
 
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
