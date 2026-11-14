@@ -1015,8 +1015,37 @@ WHY THIS HYPOTHESIS:
   7. continue to the guest.
 * Panel identity proof: by disassembly, as before. The flag off must
   build identical objects.
-* Not prepared as code until the USB session agrees the handoff contract
-  (who sets the PHY before xHCI, how the plan is published).
+* **USB session's answer (2026-11-14): accepted, with conditions.**
+  * Their EL2 policy used to overwrite a pre-set mode. 500 ms after the
+    first partner snapshot it would plan PHY_ON(USB2). This is fixed on
+    `usb/port-dev` 1d0dab17 (`hv_typec_port_adopt(port, snapshot,
+    USB3_DP, host=true)`, with a test): the port starts in HOST_UP with our
+    mode, an unchanged first snapshot plans nothing, and a later unplug
+    takes the normal stop → PHY → start bracket. Their executor (P3) is
+    not wired yet, so nothing in their code calls `atcphy_set_mode` today.
+  * PHY_PLAN reason 4 = "boot": the plan was executed by m1n1 before
+    handoff, and PHY_RESULT is already done for that PLAN_SEQ. The port
+    driver sends no PHY_REQUEST and only creates the xHCI child (their
+    DESIGN 5.4 and §9c).
+  * Scope:
+    * only `atc-phy1` is touched;
+    * `hpm1` is only read (no `atc-phy0`, no `hpm0`, no HPM commands);
+    * the proxy port is excluded by its USB iodev use
+      (`iodev_get_usage`), not by number.
+  * **USB will run at USB2 in the first guest step.** dwc3-apple requires
+    switching the PIPE (`atcphy_usb3_set_mode`) after the DWC3 core is
+    initialised. Today Mu initialises DWC3 at EndOfDxe, after handoff, and
+    nobody switches the PIPE to USB3, so the host uses the dummy PIPE and
+    the dock's hub runs as USB2. The bench's input and network tolerate
+    that. Full USB3 comes when their executor P3 takes over DWC3
+    initialisation.
+  * **Open risk to observe in the first guest step:** Mu's DWC3 soft
+    reset toggles GUSB3PIPECTL.PHYSOFTRST while the PHY is already in
+    USB3_DP. Asahi's sequence has no such step. Observe the DP picture and
+    USB after Mu starts.
+  * Their expectation for the first step: DP works, the dock's USB works
+    at USB2, PHY_RESULT and PLAN_SEQ are visible. USB3 through the dock is
+    not a success criterion.
 
 ---
 

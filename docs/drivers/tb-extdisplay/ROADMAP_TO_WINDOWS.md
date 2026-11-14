@@ -95,9 +95,16 @@ S2a:**
    `Display[4]`, `SourceToTarget[]`) and the second child behind a
    registry switch. The default stays single-display, so the GPU-visible
    recovery profile is unchanged.
-5. The USB session agrees that the port-1 PHY is put into USB3_DP by m1n1
-   before xHCI start, so USB3 keeps working on the dock (pin D: 2 lanes
-   USB3, 2 lanes DP).
+5. **Agreed with the USB session (2026-11-14, `usb/port-dev` 1d0dab17).**
+   * m1n1 puts the port-1 PHY into USB3_DP before handoff and publishes
+     PHY_PLAN reason 4 "boot" (already executed).
+   * The port driver adopts it and creates only the xHCI child.
+   * The dock's USB runs at **USB2** in this step: the PIPE switch to USB3
+     must follow DWC3 core init, which Mu does after handoff. USB3 comes
+     with their executor P3.
+   * To observe: Mu's DWC3 soft reset (GUSB3PIPECTL.PHYSOFTRST) while the
+     PHY is already in USB3_DP. Check the DP picture and USB after Mu
+     starts.
 
 **Checkpoint:** Settings shows two displays; the external one shows the
 desktop at the fixed mode; the internal panel is unaffected; recovery
