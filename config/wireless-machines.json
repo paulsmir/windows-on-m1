@@ -185,6 +185,28 @@
           "ANS2": 98,
           "IMX": 32
         }
+      },
+      "guest_pci_segment": {
+        "segment": 1,
+        "ecam_ipa": "0xbfe00000",
+        "bus_start": 0,
+        "bus_end": 1,
+        "mem32_window": {
+          "base": "0xc0000000",
+          "size": "0x1000000",
+          "translation": "0x0"
+        },
+        "emulator_segment0": {
+          "ecam_ipa": "0x690000000",
+          "bus_start": 0,
+          "bus_end": 0
+        },
+        "notes": "Segment 1 = real APCIE behind m1n1 hv_apcie_ecam.c at a new guest IPA; the BAR window's guest IPA equals the bus address of the APCIE 32-bit non-prefetchable window (ADT ranges 0x02000000: bus 0xc0000000 -> CPU 0x6c0000000), stage 2 maps it to the CPU window, so ACPI declares _TRA = 0. G1b (EXP2431): BARs 64 KiB + 8 MiB (wlan), 32 KiB + 4 MiB (bt), all non-prefetchable.",
+        "sources": [
+          "EXP2429 full.log (UEFI boots from the emulated NVMe at segment 0)",
+          "EXP2431 g1b-bars.json",
+          "guest layout config/j313-guest-layout.json (low memory 0x100000-0x40000000)"
+        ]
       }
     }
   }

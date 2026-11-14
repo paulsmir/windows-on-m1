@@ -143,30 +143,48 @@ SSD:
 | B1 | BT IPC bring-up over INTx, HCI Reset | BT bus driver | Command Complete | uninstall |
 | B2 | BthMini binds; discovery | BthX | Bluetooth radio in Settings | uninstall |
 
-## 7. Correction (2026-11-14): the emulated NVMe must stay; two PCI segments for G2
+## 7. G2 design (2026-11-14, architect's placement adopted)
 
-- Finding: UEFI reads the disk through m1n1's emulated NVMe before ExitBootServices.
-  - ANS-DIRECT hands ANS to the Windows driver only at EBS (`ans_direct.h:7`).
-  - `hv_pci_init()` brings ANS up for the emulator via `hv_nvme_init_backend()` →
-    `nvme_init()` (`hv_nvme.c:332`).
-  - The proxyclient `HV.init()` always calls `map_pci()`.
-- So the wireless profile cannot drop the emulator.  G2 therefore needs two segments:
-  - Segment 0: the emulated NVMe at a new, free ECAM IPA (`WOM1_PCI_ECAM`), with Mu
-    `PcdPciExpressBaseAddress`, MCFG entry 0 and PCI0 moved to match.  The m1n1
-    proxyclient and Mu change together; the emulator's `hv_pci_init(ecam, …)` already
-    takes the address.
-  - Segment 1: the real APCIE ECAM 0x690000000 behind the new filter
-    (`P_HV_MAP_APCIE_ECAM`), with Mu MCFG entry 1 and a new `PCI1` (PNP0A08, `_SEG 1`,
-    bus 0–1, windows per G1b, `_OSC`, PNP0C02 claim).
-  - Mu firmware need not enumerate segment 1 (only Windows does), so the Mu PCI host
-    bridge driver does not change.
-- Done offline, on m1n1 branch `wifi/g2-ecam` (7aec69f5, 2502aab0):
-  - the policy module with host tests and the hook/proxy op;
-  - `hv_init` keeps a link trained in this boot;
-  - the proxyclient installs the filter in addition and refuses while the emulator
-    still sits on the real ECAM;
-  - default build still byte-identical to a6916e26.
-- Still to do:
-  - the emulator relocation (free IPA choice + Mu PCD/MCFG/PCI0);
-  - Mu PCI1 (needs G1b BAR facts for `_CRS`);
-  - a Mu build for the profile.
+Bench evidence (EXP2429 full.log):
+- UEFI's `NvmExpressDriverBindingStart` binds the emulated NVMe 00:00.0 at segment 0
+  (lines 1705-1772).
+- The boot image is loaded from `PciRoot(0x0)/Pci(0x0,0x0)/NVMe(0x1,…)/HD(5,GPT,…)`
+  (line 1902).
+- Only after that does `HV ANS direct handoff` release ANS (line 1929).
+- So the emulator is the UEFI boot disk and stays exactly as it is.
+
+Placement:
+
+| Segment | Guest IPA ECAM | Buses | Backing | ACPI |
+|---|---|---|---|---|
+| 0 | 0x690000000 (unchanged) | 0-0 | m1n1 emulated NVMe (hv_pci.c) | MCFG entry 0, DSDT PCI0 (unchanged) |
+| 1 | 0xbfe00000 (new) | 0-1 | real APCIE ECAM 0x690000000 through hv_apcie_ecam.c (the filter translates IPA → PA) | MCFG entry 1, SSDT PCI1 (`_SEG 1`), RES1 claim |
+
+BAR MMIO:
+- The real root port decodes bus addresses in its 32-bit non-prefetchable window
+  (ADT ranges 0x02000000: bus 0xc0000000 → CPU 0x6c0000000).
+- The guest gets guest IPA = bus address 0xc0000000…0xc0ffffff (16 MiB).  G1b needs
+  12.1 MiB naturally aligned: 8 MiB, 4 MiB, 64 KiB, 32 KiB.
+- m1n1 stage 2 maps that range pass-through, with no trap, onto CPU 0x6c0000000.
+- ACPI therefore declares the window with `_TRA = 0`, the plain host-bridge case.  U-5
+  (Windows ARM64 handling of `TranslationOffset`) is removed by construction rather
+  than decided.
+- Nothing else lives in that guest range: guest low RAM is 0x100000–0x40000000; the
+  brokers are at 0x3000xxxxx; the emulator ECAM and BARs at 0x690000000 and
+  0x400000000; GIC at 0xf00000000.  The proxyclient refuses an overlap with the
+  emulator, low RAM or the emulator's BAR window.
+
+Why Windows sees two segments:
+- MCFG carries one allocation structure per segment, each with its segment group
+  number and bus range.
+- Each PNP0A08 names its segment with `_SEG` and its start bus with `_BBN`, and its
+  `_CRS` bus range matches the MCFG entry.
+- pci.sys pairs PCI0 with entry 0 (segment 0, bus 0) and PCI1 with entry 1
+  (segment 1, buses 0–1).
+
+Implementation status:
+- m1n1 `wifi/g2-ecam` (ad86ba5c): image `2a67ed6c`, default build = `a6916e26`.
+- Mu `wifi/pci1-segment` (7a51120e): FD `90b80bce`, default build = MUANSCPPC002
+  `ce17dea8`.  Both ACPI files are generated from `config/wireless-machines.json`
+  `guest_pci_segment`; DSDT is untouched (independent of the KBDL profile).
+- U-14 is checked first by `tools/wifi_bt/wbt_ans_order.py` (proxy-only, read-only).

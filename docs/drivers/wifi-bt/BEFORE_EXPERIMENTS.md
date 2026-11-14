@@ -493,3 +493,81 @@ Run order: read → smc-write → pcie (no separate smc-attach).
   guest boot.  The SMC session stays open until that reboot.
 - Recovery: proxy reboot back to the bench image `a6916e26`; power-cycle if the proxy
   does not return.
+
+---
+
+## G1 / G1b ACTUAL summary (architect, EXP2430 / EXP2431)
+
+- G1: the bench rebuild reproduced `590fa63b` (flag) and `a6916e26` (default).
+  - TTY: `pcie-wlan: rail on (SMC key 0x67503064 = 0x800001)`, then
+    `pcie-wlan: port 0 link up (LINKSTS 0xdb000001)`.
+  - Probe verdict `BOTH_FUNCTIONS`; no reset.
+- G1b: the link re-trained on a second `pcie_init`; COMMAND 0x0 on both functions.
+  - wlan BAR0 mem64 non-prefetchable 0x10000, BAR2 0x800000.
+  - bt BAR0 0x8000, BAR2 0x400000.
+  - Bases 0; restore verified.
+
+## G2-pre (U-14) BEFORE — pcie_init vs the SSD, proxy-only, read-only
+
+- WHY: G2 runs `P_PCIE_INIT` before `hv_init`, and `map_pci()` then brings ANS up for
+  the UEFI boot disk.  Whether the controller-level part of `pcie_init` (shared APCIE
+  block) disturbs ANS must be known before a guest uses the disk.
+- Image: `.local/experiments/m1n1-wifi-g2-2a67ed6c/m1n1-rst2abc-wifi-g2.macho`, sha256
+  `2a67ed6c632972ce8ff7df97ed3885b587ccebbf4dd530a78a22bec45cbef865`, chainloaded at
+  the proxy (the G1 image 590fa63b would do equally).
+- Command:
+
+  ```bash
+  python3 tools/wifi_bt/wbt_ans_order.py --confirm-experiment WBT-G2PRE \
+      --proxyclient <proxyclient of m1n1 ad86ba5c> --output <ev>/g2pre.json
+  ```
+
+  sha256 of `wbt_ans_order.py` is in the hand-off message.
+- What it does:
+  - reads LBAs 0, 1, 2, 34, 2048 of namespace 1 via m1n1 `nvme_read`: reference
+    (no PCIe);
+  - then `pcie_init` → `nvme_init` → read (the G2 order);
+  - then a link re-train while ANS is up → read;
+  - hashes must be equal; `pcie_shutdown` at the end.
+  - No disk write, no flush, no MMIO write by the tool.
+- Expected `SSD_UNAFFECTED`.  Failure: `SSD_DATA_DIFFERS` / `SSD_READ_FAILED` (G2 not
+  allowed); a reset.
+- Recovery: proxy reboot.
+
+## G2 BEFORE — Windows enumerates the wireless functions (guest boot, wireless profile)
+
+- WHY:
+  - G1/G1b proved the link and the BARs at the proxy.
+  - G2-pre proves the SSD unaffected (precondition).
+  - The m1n1 + Mu wireless profile exposes the real APCIE as PCI segment 1 without
+    changing segment 0.
+- Single variable: the wireless launch profile, as one pair.
+  - m1n1 `2a67ed6c` (WIFI_PCIE_LINK, segment-1 filter; proxyclient of ad86ba5c).
+  - Mu `.local/experiments/MUWIFI001-7a51120e/J313_EFI-muwifi001.fd`, sha256
+    `90b80bce918e4c969380cddea3038f6975b228d7bf64bb7f7227cae55d44c2ff`.
+  - Launcher env `WOM1_WIFI_PCIE=1`, everything else as the normal ANS-DIRECT GPU
+    profile.
+  - Each half has its own offline proof:
+    - m1n1: policy host test; default `a6916e26`; flag diff limited to
+      pcie/hv/proxy + 3 new objects.
+    - Mu: generator tests + iasl; default `ce17dea8`; DSDT and AGX SSDT unchanged.
+- Expected:
+  - launcher log: `HV: wireless profile: pcie_init rc=0`,
+    `pcie-wlan: port 0 link up`, `HV: APCIE ECAM filter guest 0xbfe00000 -> phys
+    0x690000000 …`, `HV: APCIE segment 1: …`;
+  - unchanged emulator lines and UEFI boot from the emulated NVMe;
+  - Windows `pnputil /enum-devices /connected` lists `PCI\VEN_14E4&DEV_4425` and
+    `PCI\VEN_14E4&DEV_5F69`, both Code 28, with memory resources inside
+    0xc0000000–0xc0ffffff, plus the root port (`PCI\VEN_106B&DEV_100C`) under PCI1;
+  - SSD throughput, GPU, USB Ethernet/SSH unchanged.
+  - Receipt: `p.hv_apcie_ecam_stats()` (or the first-drop TTY line) shows drops and
+    clamps.  The expected drops are the bridge's DWC/vendor space.  `bme_masks` = 0
+    for Code 28 devices.
+- Interrupts and DMA are not involved:
+  - no `_PRT`; the DART is unprogrammed;
+  - a function cannot master before Command.BME, which resets to 0, and the filter
+    masks it anyway;
+  - pci.sys does not start a driverless (Code 28) devnode.
+- Failure: bugcheck/hang; the emulator no longer boots; devices missing or outside the
+  window; any change in SSD/GPU/USB/SSH; unexpected filter drops on bus 1.
+- Rollback: bench m1n1 `a6916e26` + Mu `ce17dea8` (ANS recovery profile).
