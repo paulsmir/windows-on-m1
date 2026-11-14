@@ -218,6 +218,89 @@ WHY THIS HYPOTHESIS:
 
 ---
 
+### TBX-S0c result (EXP2408, 2026-11-14) - checked against `hpm_decode`
+
+Writes exactly DATA1 <- 01 00 and CMD1 <- 04 'SSPS'; SSPS done in 4.1 ms.
+POWER_STATE 0x07 -> 0x00 at once; plug at ~350 ms (STATUS 0x108240ef), PD
+contract at ~820 ms (0x108280ef, POWER_STATUS 0x0d), DP configured at
+~1160 ms (DATA_STATUS 0x571), HPD at ~2430 ms (0x8571). Final decode
+(`hpm_decode.py`): plug present, conn state 7, **not flipped** (EXP2396 was
+flipped: the cable was turned between the runs), source + DFP, USB2 + USB3,
+DP connected, **pin D**, HPD high, no TBT/USB4. RX_IDENTITY_SOP: partner USB
+VID 0x0B05, PID 0x2003 (the dock; vendor name from the USB-IF list not
+checked locally). **CONFIRMED: SSPS 0 is the missing condition at the proxy.**
+
+---
+
+## TBX-S1b - ATC PHY of port 1 into DP alternate mode (proxy, no guest)
+
+* Hypothesis: with port 1 attached in DP alt mode pin D (TBX-S0c), the
+  ported Asahi PHY sequence (`atcphy_set_mode(USB3_DP, flipped)`) puts the
+  ATC1 PHY into USB3+DP, as the atc.c tables say, without disturbing the
+  proxy on port 0 or the port controller's attachment.
+
+WHY THIS HYPOTHESIS:
+1. EXP2408 shows DP configured with pin D and HPD high at the proxy once
+   SSPS 0 is sent; DP lanes need the PHY in USB3_DP mode next.
+2. The PHY code is Asahi's atc.c sequence (BSD-2-Clause import, host-tested
+   in `atcphy_test`), driven from ADT regions checked against the live ADT.
+3. The m1n1 op shuts down port 1's USB iodev and holds DWC3 in reset first,
+   so the dwc3-apple rule (no mode change under a running DWC3) holds.
+
+* Single variable: the ATC1 PHY mode change (one m1n1 request).
+* Image: m1n1 branch `tbx/s1b-atcphy-proxy` b2595a19 (on the USB session's
+  `usb/port-dev` 35e9e2a7), macho
+  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1b/m1n1-tbx-s1b-b2595a19.macho`,
+  sha256 d679e63cf206184400586c918a64d5ba3586df80b744c896035f3160fb828b9a
+  (built on the Mac with clang + /tmp/agx-lld-dir lld; `librust.a` reused
+  from `.local/build-worktrees/exp242-m1n1`, sha256 08a72764…bf29b, because
+  `cargo` is not installed; rust/ unchanged since fb28c696 in both trees).
+* Tool: `tools/tb_extdisplay/stage1b_atcphy_dp.py`, sha256
+  ce46537fe0d862d173ac92e6c452d6cb833d82efd0d56a1f9c9cb7a147622e8f.
+* Order in one proxy session (operator: dock + monitor on port 1 / left-front):
+  1. chainload the image: `PYTHONPATH=<tbx m1n1>/proxyclient python3 <tbx m1n1>/proxyclient/tools/chainload.py .local/tbx/TBX-S1b/m1n1-tbx-s1b-b2595a19.macho`;
+  2. TBX-S0c again with the USB session's tool (the chainloaded m1n1 runs its
+     own usb_init) -> port 1 attached, snapshot JSON;
+  3. `PYTHONPATH=<tbx m1n1>/proxyclient python3 tools/tb_extdisplay/stage1b_atcphy_dp.py --port 1 --s0c-json <S0c JSON from step 2> -o .local/tbx/TBX-S1b/port1.json`;
+  4. read the port controller once more with the USB session's tool
+     (attachment, DP, HPD unchanged).
+* Allowed writes: step 3 issues one proxy request, 0x1400 (ATC instance 1,
+  mode 3 = USB3_DP for pin D or 6 = DP for C/E, flipped from the S0c
+  STATUS bit 4). Inside m1n1 that request writes only: USB iodev 1 shutdown
+  (usb-drd1 DWC3), the pipehandler AON/override/mux registers of usb-drd1,
+  the USB2 PHY and the ATC1 core / axi2af / lpdptx regions as atc.c does for
+  the mode (tunables from the ADT, eFuse trims). The script itself only
+  reads (`p.read32` of crossbar 0x4c, lane mode 0x48, power 0x20000).
+  Refused: the proxy's own port (returns -1001).
+* Expected checkpoint (exit 0, verdict PASS): request returns 0; crossbar
+  protocol 0x10 (not flipped; 0x11 flipped), DP_BOTH_PMA clear, lane mode
+  0x489 (lane 0 USB3, lane 1 DP; 0x252 flipped), PHY_RESET_N set; proxy on
+  port 0 alive; step 4 still shows plug present, DP, pin D, HPD high.
+* Failure criterion: any non-zero return (-1000 instance, -1001 proxy port,
+  -1002 ADT binding, negative errno from atcphy), a register mismatch,
+  proxy loss, or the dock detaching.
+* Evidence: `.local/tbx/TBX-S1b/port1.json`, m1n1 console (TTY) log with
+  the "TBX: atc-phy1 mode ..." line, the step-2/step-4 snapshots.
+* Recovery: full proxy reboot (`p.reboot()`), then the usual AT_PROXY
+  recovery before any guest boot. Port 1 USB stays down until then.
+* Open for this step: U13 (tunable/eFuse order) - a mismatch would show as
+  lane quality at TBX-S1c, not here.
+
+### TBX-S1c - DPTX connect on dcpext (outline, needs one m1n1 change first)
+
+Next single variable after S1b: boot `dcpext` (as TBX-S1a), route
+`atc1-dpxbar` to DFP port 0, open `dcpdptx-port-epic0`, CONNECT with remote
+port 0x8010 (core 0, atc 1, die 0), REQUEST_DISPLAY, SET_HPD 1, and service
+the firmware's AP calls. Prerequisite: m1n1's `dcp/dptx_port_ep.c` calls a
+concrete lpdptx `dptx_phy_*`; it needs a small backend interface
+(activate, set_active_lane_count, set_link_rate, dcp_output) with an ATC
+backend mapping to `atcphy_dp_lanes` / `atcphy_dp_set_link_rate` / the ATC
+instance, plus a J313 entry for `dcpext`/`dart-dcpext`/`dart-dispext0` in
+`display.c`. Checkpoint: VALIDATE_CONNECTION echo, AP calls activate ->
+lane count -> link rate -> set active lanes, DCP hot-plug with modes.
+
+---
+
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)
 
 Prerequisites: TBX-S0 done; the `atc.c` DP sequence ported into m1n1 after

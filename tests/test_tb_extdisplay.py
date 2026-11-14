@@ -377,6 +377,58 @@ class Stage0cS0Tests(unittest.TestCase):
             bus.clear_fifos()
 
 
+class Stage1bAtcPhyTests(unittest.TestCase):
+    # EXP2408 (TBX-S0c, USB session tool) "after" registers of port 1.
+    S0C = {"after": {"0x1a": "ef828210", "0x5f": "71850000", "0x20": "00"}}
+
+    def _model(self, apply_mode=True, ret=0):
+        from tb_extdisplay import stage1b_atcphy_dp as s1b
+        regs = {}
+        calls = []
+
+        def read32(addr):
+            return regs.get(addr, 0)
+
+        def request(op, instance, mode, flipped):
+            calls.append((op, instance, mode, flipped))
+            core = 0x503000000
+            if apply_mode and ret == 0:
+                proto, both, lanes = s1b.EXPECTED[(mode, bool(flipped))]
+                regs[core + s1b.ACIOPHY_CROSSBAR] = proto | ((1 << 17) if both else 0)
+                regs[core + s1b.ACIOPHY_LANE_MODE] = lanes
+                regs[core + s1b.ATCPHY_POWER_CTRL] = s1b.POWER_PHY_RESET_N
+            return ret & ((1 << 64) - 1)
+
+        return s1b, read32, request, calls
+
+    def test_pin_d_from_exp2408_and_pass(self):
+        s1b, read32, request, calls = self._model()
+        contract = json.loads(CONTRACT.read_text())
+        result = s1b.run(read32, request, contract, 1, self.S0C)
+        self.assertEqual((result["pin"], result["mode"], result["flipped"]), ("D", 3, False))
+        self.assertEqual(calls, [(0x1400, 1, 3, 0)])
+        self.assertEqual(result["core"], "0x503000000")
+        self.assertEqual(result["verdict"], "PASS")
+
+    def test_expected_table_matches_atc_c(self):
+        from tb_extdisplay import stage1b_atcphy_dp as s1b
+        # same values the m1n1 atcphy_test asserts against the ported tables
+        self.assertEqual(s1b.EXPECTED[(3, True)], (0x11, False, 0x252))
+        self.assertEqual(s1b.EXPECTED[(6, False)], (0x14, True, 0x492))
+        self.assertEqual(s1b.EXPECTED[(3, False)], (0x10, False, 0x489))
+
+    def test_failures_are_reported(self):
+        s1b, read32, request, _ = self._model(apply_mode=False)
+        contract = json.loads(CONTRACT.read_text())
+        result = s1b.run(read32, request, contract, 1, self.S0C)
+        self.assertEqual(result["verdict"], "FAIL")
+        s1b, read32, request, _ = self._model(ret=-1001)
+        result = s1b.run(read32, request, contract, 1, self.S0C)
+        self.assertEqual((result["request_ret"], result["verdict"]), (-1001, "FAIL"))
+        with self.assertRaises(SystemExit):
+            s1b.plan_from_s0c({"after": {"0x1a": "00000010", "0x5f": "00000000"}})
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()
