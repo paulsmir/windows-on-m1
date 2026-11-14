@@ -39,6 +39,9 @@ def ssdt(seg: dict, variant: str = "g3") -> str:
     # no MSI in the guest pci.sys needs a line route for it or the port gets Problem 12
     # (EXP2435).  It shares the port's level line.
     host_prt = f"                Package () {{ 0x0000FFFF, 0, Zero, {gsiv} }}"
+    rp_note = "" if variant == "g2b" else (
+        f"\n// RP00._PRT routes bus 1 device 0 pins {'/'.join(intx['pins'])} (fn0 INTA, fn1 INTB, EXP2426)"
+        f"\n// to the same GSIV.")
     rp00 = "" if variant == "g2b" else f'''
             Device (RP00) {{
                 Name (_ADR, {rp_adr})
@@ -53,8 +56,8 @@ def ssdt(seg: dict, variant: str = "g3") -> str:
 // m1n1's ECAM filter (hv_apcie_ecam.c) at guest IPA 0x{ecam:X}.  The memory window's
 // guest addresses equal the bridge's bus addresses; m1n1 stage 2 maps them onto the
 // APCIE CPU window, so no translation is declared here (_TRA = 0x{tra:X}).
-// INTx: the root port (RP00) routes its device bus's INTA/INTB to GSIV {gsiv} (m1n1 vSPI
-// fed by the APCIE port's level AIC line).  DMA (DART window) follows with G3c.
+// INTx: PCI1._PRT routes the root port's own INTA to GSIV {gsiv} (m1n1 vSPI fed by the
+// APCIE port's level AIC line).{rp_note}  DMA (DART window) follows with G3c.
 DefinitionBlock ("J313WifiPci1Ssdt.aml", "SSDT", 2, "Apple", "J313WPC1", 0x00000001) {{
     Scope (\\_SB) {{
         Device (PCI1) {{
