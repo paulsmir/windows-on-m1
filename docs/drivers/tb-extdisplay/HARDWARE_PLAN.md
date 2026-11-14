@@ -340,7 +340,7 @@ WHY THIS HYPOTHESIS:
   sha256 3390709afce58bf0c6dbeda5b86d7b5005608e7a4d3a655131f5ffac947eaac4
   (reused librust.a; the executor records its own hash).
 * Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
-  580e32e129275642e1816751e2e2e7963fc260567ee339e3d2ee382ea877aedb.
+  9f557cfe452933b806a09de1bfac1118554136d7ce91945f814ac2349e42c26e.
 * Panel guard (read-only, in the tool around the request): the regions
   the external display node shares with the panel's `disp0` are taken
   from the live ADT (J313: 0x23b3d0000 size 0x4000, 0x23b738000 size
@@ -349,7 +349,13 @@ WHY THIS HYPOTHESIS:
   (counted, ignored). Each is read once more after the request. The reads
   are 32-bit, through m1n1 `memcpy32` (exception-guarded) into a RAM
   buffer. They are on blocks the live panel is already using; a register
-  with read side effects in them is a stated risk.
+  with read side effects in them is a stated, accepted risk: every slot
+  ends with a full proxy reboot and the recovery-boot panel check.
+* Outcome "guard damaged it": if the proxy or the m1n1 picture is lost
+  after the "before" reads and before 0x1402 was sent (the tool prints
+  "guard before-reads done" first), the slot ends there with that outcome.
+  Next time, the guard is narrowed to the words that are neither 0 nor
+  0xffffffff in a dump taken beforehand.
 * Order in one proxy session (dock + monitor on port 1 / left-front):
   1. chainload the S1c image;
   2. TBX-S0c with the USB session's tool -> port 1 attached;
@@ -406,13 +412,89 @@ WHY THIS HYPOTHESIS:
   built-in panel as usual. Record it in the ACTUAL. A panel defect there
   is attributed to this slot until shown otherwise.
 * Next, by outcome:
-  - `CONNECT_NO_AUX`: the crossbar route step (U16). Asahi's
-    `drivers/mux/apple-display-crossbar.c` is already local (77cb8f2
-    object store, `GPL-2.0-only OR MIT`); using it needs the licence
-    decision.
-  - `CONNECT_AP_CALLS` / `CONNECT_AUX_MODES`: TBX-S1 (mode set and a
-    swap).
+  - `CONNECT_NO_AUX` or `CONNECT_AP_CALLS`: TBX-S1c2 (crossbar route,
+    below; our own code from the facts in S1C_DPTX_BACKEND 3.7, no text
+    taken from the Asahi driver).
+  - `CONNECT_AUX_MODES` without a route: S1c2 is not needed; go to TBX-S1
+    (mode set and a swap).
   - No echo: the U5 alternative encoding.
+
+## TBX-S1c2 - display-crossbar route for ATC1, then the S1c measurement (proxy, no guest)
+
+Runs only after the TBX-S1c verdict, and only if S1c did not reach
+`CONNECT_AUX_MODES` without a route.
+
+* Hypothesis: routing UFP state 0 (`dispext0`, from `dcpext`'s
+  `dp-switch-ufp-endpoint`/`-port`) to the native DP PHY input of
+  `atc1-dpxbar` (`atc1-dpphy` `dp-switch-dfp-port` 0) lets the `dcpext`
+  firmware reach the sink. S1c's connect would then progress beyond its
+  S1c outcome, to AP calls and iBoot HPD with modes.
+
+WHY THIS HYPOTHESIS:
+1. S1c's outcome (to be filled from its ACTUAL) showed CONNECT accepted
+   without AUX traffic: the pipe and the PHY work, and the path between
+   them is missing.
+2. The J313 ADT places a per-ATC crossbar between `dispext0` and
+   `atc1-dpphy` (`dpxbar-parent`, `dp-switch-parent` links). Asahi's DCP
+   driver selects that mux before CONNECT (`mux_control_select` at probe),
+   and m1n1 had no crossbar code.
+3. The register sequence is documented (S1C_DPTX_BACKEND 3.7) and
+   host-tested as our own plan (`tbx_dpxbar_plan_test`).
+
+* Single variable (against the S1c slot): the crossbar route, one m1n1
+  request P_TBX_DPXBAR_ROUTE (0x1403). The S1c op that follows is the
+  measurement, unchanged.
+* Image: m1n1 `tbx/bench-atc` 5a11d6c2 = 5327f103 + the route op. The
+  executor rebuilds with the bench flags and checks
+  `git diff 5327f103..5a11d6c2`. Expected files: `src/tbx_dpxbar{,_plan}.{c,h}`,
+  `src/proxy.{c,h}`, `Makefile`, `tests/tbx_dpxbar_plan_test.c`,
+  `tests/run_host_tests.sh`. Panel objects `dcp.o`, `display.o` and
+  `rtkit.o` disassemble identically to 5327f103. Local reference macho
+  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c2-5a11d6c2.macho`,
+  sha256 ed5be87052b5cac724877c1770a69af266927529a547c4195e89b2af28bbefd7
+  (reused librust.a).
+* Tools: `tools/tb_extdisplay/stage1c2_dpxbar_route.py`, sha256
+  dec533bb3fd9e83a7c987cd5f4640017ce1289cc133324d68a7853e66ba97a78; the
+  S1c tool as above.
+* Order in one proxy session (dock + monitor on port 1):
+  1. chainload the S1c2 image;
+  2. TBX-S0c (USB session's tool);
+  3. S1b precondition -> `.local/tbx/TBX-S1c2/s1b-precondition.json`, criterion as in S1c;
+  4. only if step 3 is PASS: `stage1c2_dpxbar_route.py --port 1 --s1b-json .local/tbx/TBX-S1c2/s1b-precondition.json -o .local/tbx/TBX-S1c2/route.json`;
+  5. only if step 4 is PASS: the S1c tool (`--s1b-json` the same file, `-o .local/tbx/TBX-S1c2/connect.json`), with its panel guard;
+  6. port controller read with the USB session's tool.
+* Allowed writes (step 4):
+  - PMGR targets of `usb-drd1`'s power set: `ATC1_USB_AON`,
+    `ATC1_COMMON`, `ATC1_USB`. They are already ACTIVE since m1n1's
+    `usb_init`; Asahi's crossbar node sits in `ps_atc1_usb`.
+  - Read-modify-writes of `atc1-dpxbar` (0x50304c000) at offsets 0x000,
+    0x004, 0x008, 0x020, 0x028, 0x02c, 0x040, 0x048, 0x04c, 0x050, 0x060,
+    0x070 and 0xc00 (19 steps).
+  - Reads of 0x000..0x070 and 0xc00 before and after, and of 0x800..0x848
+    after.
+  - Nothing else: no ATC0 crossbar, no PHY, no DCP. Step 5 is the S1c
+    write list.
+* Time bounds: no polling. One 10 µs delay; the PMGR polls are 10 ms
+  each. Step 5 has the S1c deadline.
+* Expected checkpoint: step 4 PASS, meaning stage DONE, base 0x50304c000,
+  DFP 0, state 0, and every control bit of the plan present afterwards
+  (selector fields 0/0, DFP/UFP enables, FIFO and output enables, clocks,
+  N clocks ungated, tunable 0). Step 5 then reports `CONNECT_AP_CALLS` or
+  `CONNECT_AUX_MODES`.
+* Failure criterion:
+  - Step 4 stops: `CHECK` means the DFP was already enabled (a route
+    exists; record and stop); `CONFIG`/`POWER` means an ADT or PMGR
+    failure.
+  - A control bit is missing after the plan.
+  - Proxy loss, or the panel guard stops in step 5.
+  - Step 5 still `CONNECT_NO_AUX`: the route is not the missing piece
+    (verdict rejected for this hypothesis).
+* Evidence: `route.json` (control registers before/after, status mirrors),
+  `connect.json`, `s1b-precondition.json`, m1n1 console ("TBX: dpxbar
+  ..." and "TBX: dcpext ..." lines).
+* Recovery: `p.reboot()` (watchdog SoC reset; it also resets the
+  crossbar). Then the ordinary recovery boot with the panel check, as in
+  S1c.
 
 ---
 

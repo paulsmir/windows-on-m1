@@ -182,6 +182,7 @@ def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pump_ms: 
     before1 = snapshot(regions)
     settle(0.1)
     before2 = snapshot(regions)
+    print("guard before-reads done; sending 0x%x" % P_TBX_DCPEXT_CONNECT, flush=True)
     buf = alloc(0x100)
     ret = request(P_TBX_DCPEXT_CONNECT, pipe, atc, pump_ms, buf)
     ret = ret - (1 << 64) if ret >= (1 << 63) else ret

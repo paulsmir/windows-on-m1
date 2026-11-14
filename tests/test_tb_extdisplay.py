@@ -580,6 +580,70 @@ class PmgrClosureTests(unittest.TestCase):
         self.assertTrue(ext - panel)
 
 
+class Stage1c2DpxbarRouteTests(unittest.TestCase):
+    S1B = {"verdict": "PASS", "atc_instance": 1, "mode": 3}
+    HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dpxbar.h"
+
+    def _fake(self, stage=6, error=0, base=0x50304c000, drop=None):
+        from tb_extdisplay import stage1c2_dpxbar_route as s2
+        ctrl = [0] * s2.CTRL_WORDS
+        routed = {s2.SELECT: 0, s2.DFP_ENABLE: 0x100, s2.UFP_ENABLE: 1, s2.OUT_EN: 0x100,
+                  s2.OUT_PCLK1: 0x100, s2.OUT_NCLK: 0x011, s2.FIFO_WR_EN: 1, s2.FIFO_RD_EN: 1,
+                  s2.FIFO_WR_DPTX_CLK: 1, s2.FIFO_RD_PCLK1: 1, s2.FIFO_WR_NCLK: 2,
+                  s2.FIFO_RD_NCLK: 2}
+        if drop is not None:
+            routed[drop] = 0 if drop != s2.OUT_NCLK else 0x111
+        for off, v in routed.items():
+            ctrl[off // 4] = v
+        words = [1, stage, error & 0xFFFFFFFF, 1, 0, 0, 0, 19, base & 0xFFFFFFFF, base >> 32]
+        words += [0] * s2.CTRL_WORDS + [0] + ctrl + [0] + [0] * s2.STATUS_WORDS
+        raw = struct.pack("<%dI" % len(words), *words)
+        calls = []
+
+        def request(op, pipe, atc, buf):
+            calls.append((op, pipe, atc))
+            return 0
+
+        return s2, request, (lambda addr, size: raw[:size]), (lambda size: 0x2000), calls
+
+    def test_route_pass_from_contract_data(self):
+        contract = json.loads(CONTRACT.read_text())
+        s2, request, readmem, alloc, calls = self._fake()
+        out = s2.run(request, readmem, alloc, contract, 1, self.S1B)
+        self.assertEqual(calls, [(0x1403, 0, 1)])
+        self.assertEqual((out["expected_base"], out["expected_state"]), ("0x50304c000", 0))
+        self.assertEqual(out["verdict"], "PASS", out["problems"])
+
+    def test_route_failures(self):
+        contract = json.loads(CONTRACT.read_text())
+        s2, request, readmem, alloc, _ = self._fake(drop=0x070)
+        self.assertIn("DFP enable not as planned", s2.run(request, readmem, alloc, contract, 1, self.S1B)["problems"])
+        s2, request, readmem, alloc, _ = self._fake(drop=0x048)
+        self.assertIn("output nclk ungated not as planned",
+                      s2.run(request, readmem, alloc, contract, 1, self.S1B)["problems"])
+        s2, request, readmem, alloc, _ = self._fake(stage=3, error=-1)
+        self.assertEqual(s2.run(request, readmem, alloc, contract, 1, self.S1B)["problems"],
+                         ["stopped at CHECK (error -1)"])
+        s2, request, readmem, alloc, _ = self._fake(base=0x38304c000)
+        self.assertEqual(s2.run(request, readmem, alloc, contract, 1, self.S1B)["verdict"], "FAIL")
+        with self.assertRaises(SystemExit):
+            s2.run(request, readmem, alloc, contract, 1, {"verdict": "FAIL"})
+
+    def test_layout_matches_m1n1_header(self):
+        from tb_extdisplay import stage1c2_dpxbar_route as s2
+        if not self.HEADER.exists():
+            self.skipTest("TBX m1n1 worktree not present")
+        text = self.HEADER.read_text()
+        self.assertIn("(12 + 2 * 29 + 19) * 4", text)
+        self.assertEqual(s2.RESULT_WORDS, 12 + 2 * 29 + 19)
+        stages = re.findall(r"TBX_DPXBAR_ST_(\w+) = (\d+)", text)
+        self.assertEqual([n for n, _ in stages], list(s2.STAGES))
+        plan = (ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dpxbar_plan.h").read_text()
+        for name, off in (("FIFO_RD_EN", s2.FIFO_RD_EN), ("SELECT", s2.SELECT),
+                          ("DFP_ENABLE", s2.DFP_ENABLE), ("OUT_NCLK", s2.OUT_NCLK)):
+            self.assertRegex(plan, r"XBAR_%s = 0x%03x" % (name, off))
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()

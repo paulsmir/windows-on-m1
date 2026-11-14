@@ -252,7 +252,7 @@ teardown, and its recovery is a proxy reboot.
 | `dcpext` ASC (reg[0] 0x271c00000) | `CPU_CONTROL` (+0x44) start bit; A2I mailbox (+0x8000 block) | panel ASC 0x231c00000 |
 | RAM | m1n1 heap buffers (RTKit, AFK rings, EPIC tx/rx), mapped into `dart-dcpext` in the IOVA window vm_base + 0x1000_0000 .. + 0x2000_0000 | the panel's window is in `dart-dcp` |
 | ATC1 PHY | only `atcphy_dp_set_link_rate` from a SET_LINK_RATE AP call: ATC1 core / lpdptx regions, the same blocks S1b programs | ATC0 |
-| Firmware-side | the `dcpext` firmware drives its own blocks. `dispext0` lists three regions that `disp0` lists too: reg[4] 0x23b3d0000 (0x4000), reg[5] 0x23b738000 (0x1000), reg[6] 0x23bc3c000 (0x1000). m1n1 never writes them. S1a booted the same firmware at the proxy. Guarded by the S1c tool (sha 580e32e1…), which reads them before (twice, to mark volatile words) and after the request, stops the slot on a changed stable word, and the recovery boot checks the panel | residual risk, firmware-owned, now detected |
+| Firmware-side | the `dcpext` firmware drives its own blocks. `dispext0` lists three regions that `disp0` lists too: reg[4] 0x23b3d0000 (0x4000), reg[5] 0x23b738000 (0x1000), reg[6] 0x23bc3c000 (0x1000). m1n1 never writes them. S1a booted the same firmware at the proxy. Guarded by the S1c tool (sha 9f557cfe…), which reads them before (twice, to mark volatile words) and after the request, stops the slot on a changed stable word, and the recovery boot checks the panel | residual risk, firmware-owned, now detected |
 
 Not written by the op: any `disp0`/`dcp` register, DART or SID, dcp.c state
 (`dcp_pmgr_dev`, `dcp_die`, global `dcp`), PCIe, ANS, SMC (the
@@ -323,6 +323,53 @@ power domain `ps_atc1_usb`):
   `dispext0` → `atc0`/`atc1`.
 * Using this source needs a licence decision like D7 (MIT option). Until
   then only facts are recorded, and no code exists.
+
+### 3.8 TBX-S1c2: display-crossbar route (m1n1 5a11d6c2, our own code)
+
+* **Windows contract:** none (proxy-only op 0x1403).
+* **Hardware contract:** the facts of 3.7. Per DFP (native PHY / DP-in
+  0 / DP-in 1) there is one bit in the output and DFP-enable registers
+  (8 / 0 / 4) and two 4-bit UFP selectors in 0x060 (23:20+11:8 / 15:12+3:0
+  / 19:16+7:4). Per UFP state s there is one bit in the FIFO and
+  UFP-enable registers, and bit 2s in 0x02c. The read-side pixel-clock
+  toggle is the documented quirk. The t8103 generation has 2 UFP states
+  and tunable 0.
+* **Translation:**
+  * `tbx_dpxbar_plan.c` turns (generation, DFP, state) into 19 ordered
+    read-modify-write steps: the tunable, then quiesce the DFP output,
+    then the selectors, then ungate the N clocks, then the enables, then
+    the quirk toggle.
+  * `tbx_dpxbar.c` resolves everything from the ADT:
+    * the ATC by `instance`;
+    * its `atc-dpphy`, whose `dp-switch-dfp-port` is the DFP;
+    * the dpphy's `dpxbar-parent`, whose compatible is the generation row
+      and whose reg[0] is the base;
+    * the power set of the `usb-drd` whose `atc-phy-parent` is the ATC;
+    * the UFP state, `(dp-switch-ufp-endpoint << 1) | dp-switch-ufp-port`
+      of the pipe's coprocessor. The pipe and the port must share
+      `dp-switch-parent`.
+
+    It refuses an already-enabled DFP and reports the registers before and
+    after.
+  * The state encoding follows the documented meaning of a state
+    (dispext s >> 1, pipe s & 1); for J313 it gives 0. That is an
+    inference from the source's semantics, confirmed or refuted by S1c2.
+* **Panel path:** `dcp.o`, `display.o` and `rtkit.o` disassemble
+  identically to 5327f103. Host test `tbx_dpxbar_plan_test` (5 cases)
+  passes; the m1n1 host suite has 83 passing, with the same 4 base
+  failures.
+* **Still unknown:**
+  * whether the route is the missing piece (S1c2 against S1c);
+  * the meaning of the status mirrors at 0x800+ (recorded only);
+  * the disconnect sequence (not needed for a one-shot proxy step; the
+    proxy reboot resets the crossbar).
+* **PORTABILITY:**
+  * A new crossbar generation with the same layout (t8112: 4 UFP states;
+    t600x: 9; tunables per SoC) is a row in `tbx_dpxbar_gens` once its
+    values are verified.
+  * The t602x layout differs and needs its own plan function.
+  * DP-in (USB4 tunnel) routes are the same op with the `atc-dpin` node
+    as the DFP.
 
 ### 3.5 Ownership
 
