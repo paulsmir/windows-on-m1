@@ -194,6 +194,14 @@ def check_against_adt(c: Contract, fixture: Path | None = None) -> None:
     need(_translate(adt, ps_child) == c.ps_register, "PMGR PS register address")
 
 
+# PMGR PS register bits: m1n1 src/pmgr.c documents 31 RESET, 28 AUTO_ENABLE,
+# 27:24 PS_AUTO, 11 PARENT_OFF, 10 DEV_DISABLE, 9/8 WAS_CLK/PWRGATED,
+# 7:4 ACTUAL, 3:0 TARGET.  Any other bit, or RESET/DEV_DISABLE, makes a read
+# untrusted (kbdbl_core.h KBDBL_PMGR_PS_*_MASK must match).
+PS_UNDOCUMENTED_MASK = 0x60FFF000
+PS_FORBIDDEN_MASK = 0x80000400
+
+
 def _qword(base: int, size: int) -> str:
     return (
         "        QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,\n"
@@ -222,11 +230,6 @@ Device ({c.device})
     OperationRegion (FPPS, SystemMemory, 0x{c.ps_register:X}, 0x4)
     Field (FPPS, DWordAcc, NoLock, Preserve)
     {{
-        PSTG, 4,
-        PSAC, 4
-    }}
-    Field (FPPS, DWordAcc, NoLock, Preserve)
-    {{
         PSRW, 32
     }}
     // Power-up receipt for the driver: raw PS register before and after
@@ -234,22 +237,61 @@ Device ({c.device})
     Name (PSB0, 0xFFFFFFFF)
     Name (PSA0, 0xFFFFFFFF)
     Name (PS0N, Zero)
-    // Request a PMGR state and wait for ACTUAL == TARGET (m1n1 pmgr_set_mode).
-    Method (PSET, 1, Serialized)
+    // A raw PS value is trusted only if it is not all-ones (unreadable),
+    // has no bit outside the fields m1n1 pmgr.c documents and has RESET and
+    // DEV_DISABLE clear.  Nothing is written from an untrusted read.
+    Method (PSVL, 1, NotSerialized)
     {{
-        PSTG = Arg0
-        Local0 = Zero
-        While (LAnd (LNotEqual (PSAC, Arg0), LLess (Local0, {c.poll_limit_ms})))
+        If (LEqual (Arg0, 0xFFFFFFFF))
         {{
-            Sleep (One)
-            Local0++
+            Return (Zero)
         }}
-        Return (PSAC)
+        If (And (Arg0, 0x{PS_UNDOCUMENTED_MASK:08X}))
+        {{
+            Return (Zero)
+        }}
+        If (And (Arg0, 0x{PS_FORBIDDEN_MASK:08X}))
+        {{
+            Return (Zero)
+        }}
+        Return (One)
     }}
-    // Actual power state for the driver: 0x{c.ps_active:X} = active.
+    // Actual power state for the driver: 0x{c.ps_active:X} = active, 0xFF = unreadable.
     Method (PSTA, 0, Serialized)
     {{
-        Return (PSAC)
+        Local0 = PSRW
+        If (PSVL (Local0))
+        {{
+            Return (And (ShiftRight (Local0, 4), 0x0F))
+        }}
+        Return (0xFF)
+    }}
+    // Request a PMGR state and wait for ACTUAL == TARGET (m1n1 pmgr_set_mode):
+    // TARGET[3:0] only, other bits from a trusted read; 0xFF = refused.
+    Method (PSET, 1, Serialized)
+    {{
+        Local0 = PSRW
+        If (LNot (PSVL (Local0)))
+        {{
+            Return (0xFF)
+        }}
+        PSRW = Or (And (Local0, 0xFFFFFFF0), Arg0)
+        Local1 = Zero
+        While (LLess (Local1, {c.poll_limit_ms}))
+        {{
+            Local0 = PSRW
+            If (LNot (PSVL (Local0)))
+            {{
+                Return (0xFF)
+            }}
+            If (LEqual (And (ShiftRight (Local0, 4), 0x0F), Arg0))
+            {{
+                Return (Arg0)
+            }}
+            Sleep (One)
+            Local1++
+        }}
+        Return (And (ShiftRight (Local0, 4), 0x0F))
     }}
     // Machine contract: kbdbl_core.h enum kbdbl_kcfg_word order.
     Method (KCFG, 0, NotSerialized)
@@ -276,7 +318,7 @@ Device ({c.device})
     }}
     Method (_PSC, 0, Serialized)
     {{
-        If (LEqual (PSAC, 0x{c.ps_active:X}))
+        If (LEqual (PSTA (), 0x{c.ps_active:X}))
         {{
             Return (Zero)
         }}

@@ -66,6 +66,11 @@ const struct kbdbl_pwm_ip *kbdbl_pwm_ip_find(uint32_t kind);
 #define KBDBL_PMGR_PS_ACTUAL_MASK  0x000000F0u
 #define KBDBL_PMGR_PS_ACTIVE       0xFu
 #define KBDBL_PMGR_PS_PWRGATE      0x0u
+/* Bits outside the fields m1n1 pmgr.c documents, and RESET | DEV_DISABLE:
+ * a raw value with any of them (or all-ones) is an untrusted read. */
+#define KBDBL_PMGR_PS_UNDOCUMENTED_MASK 0x60FFF000u
+#define KBDBL_PMGR_PS_FORBIDDEN_MASK    0x80000400u
+#define KBDBL_PS_INVALID                0xFFu   /* PSTA: unreadable */
 
 #define KBDBL_LEVEL_MAX 255u
 
@@ -133,6 +138,12 @@ int kbdbl_level_to_cycles(const struct kbdbl_config *config, uint32_t level,
  * bits of the current register value. */
 uint32_t kbdbl_pmgr_ps_request(uint32_t current, uint32_t target_state);
 uint32_t kbdbl_pmgr_ps_actual(uint32_t value);
+int kbdbl_pmgr_ps_raw_valid(uint32_t raw);
+
+/* MMIO to the PWM block is allowed only if ACPI reported the block active
+ * (psta == 0xF) and the raw PS register it returned is a trusted read whose
+ * ACTUAL nibble agrees.  Anything else must leave the driver inert. */
+int kbdbl_power_ok(uint32_t psta, int raw_known, uint32_t raw);
 
 /* ---- level state machine -------------------------------------------- */
 

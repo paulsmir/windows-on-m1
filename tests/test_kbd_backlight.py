@@ -252,6 +252,21 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertNotIn("HardwareFault = FALSE", entry)   # only a new start clears it
         self.assertLess(entry.index("KbdblEvaluatePsta"), entry.index("KbdblRead32"))
 
+    def test_untrusted_ps_reads_are_refused_in_asl_and_core(self):
+        """EXP2429: the guest read 0xffffffff; ASL and driver must agree it is invalid."""
+        header = (DRIVER / "core/include/kbdbl_core.h").read_text()
+        self.assertIn(f"KBDBL_PMGR_PS_UNDOCUMENTED_MASK 0x{kc.PS_UNDOCUMENTED_MASK:08X}u", header)
+        self.assertIn(f"KBDBL_PMGR_PS_FORBIDDEN_MASK    0x{kc.PS_FORBIDDEN_MASK:08X}u", header)
+        asl = kc.render_asl(kc.load("j313"))
+        pset = asl[asl.index("Method (PSET"):asl.index("Method (KCFG")]
+        # The only write is the TARGET merge, and it comes after the validity check.
+        self.assertEqual(pset.count("PSRW ="), 1)
+        self.assertLess(pset.index("If (LNot (PSVL (Local0)))"), pset.index("PSRW ="))
+        self.assertNotIn("PSTG", asl)
+        self.assertIn("Return (0xFF)", asl[asl.index("Method (PSTA"):])
+        device = (DRIVER / "windows/src/device.c").read_text()
+        self.assertIn("kbdbl_power_ok(psta, receipt_count == 4, receipt[3])", device)
+
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):
             text = source.read_text()

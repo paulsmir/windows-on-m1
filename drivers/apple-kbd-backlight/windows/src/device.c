@@ -387,9 +387,11 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     context->PsAfterPs0 = receipt[1];
     context->Ps0Count = receipt[2];
     context->PsRawAtStart = receipt[3];
-    /* Sticky: once the block failed to power up, this start stays inert
+    /* Sticky: once the block failed to power up, or its PS register could
+     * not be read trustworthily (EXP2429: all-ones), this start stays inert
      * (no MMIO) even if a later D0 entry reports active. */
-    if (!NT_SUCCESS(status) || psta != KBDBL_PMGR_PS_ACTIVE)
+    if (!NT_SUCCESS(status) ||
+        !kbdbl_power_ok(psta, receipt_count == 4, receipt[3]))
         context->HardwareFault = TRUE;
     context->State.in_d0 = 1;
     /* FPWM state after _PS0 is not assumed: force a full reprogram. */

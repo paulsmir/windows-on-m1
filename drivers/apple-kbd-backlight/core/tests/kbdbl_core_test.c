@@ -88,6 +88,20 @@ static void test_cycles(void)
 
 static void test_pmgr(void)
 {
+    /* EXP2399: boot value 0x244 is a trusted read of a clock-gated block. */
+    CHECK(kbdbl_pmgr_ps_raw_valid(0x00000244u));
+    CHECK(kbdbl_pmgr_ps_raw_valid(0x000002FFu));
+    /* EXP2429: the guest read all-ones; that must never look active. */
+    CHECK(!kbdbl_pmgr_ps_raw_valid(0xFFFFFFFFu));
+    CHECK(!kbdbl_pmgr_ps_raw_valid(0x800000FFu));        /* RESET */
+    CHECK(!kbdbl_pmgr_ps_raw_valid(0x000004FFu));        /* DEV_DISABLE */
+    CHECK(!kbdbl_pmgr_ps_raw_valid(0x000010FFu));        /* undocumented bit */
+    CHECK(kbdbl_power_ok(0xF, 1, 0x000000FFu));
+    CHECK(!kbdbl_power_ok(0xF, 1, 0xFFFFFFFFu));         /* the EXP2429 case */
+    CHECK(!kbdbl_power_ok(0xF, 0, 0x000000FFu));         /* no receipt */
+    CHECK(!kbdbl_power_ok(0xF, 1, 0x00000244u));         /* nibble disagrees */
+    CHECK(!kbdbl_power_ok(KBDBL_PS_INVALID, 1, 0x000000FFu));
+    CHECK(!kbdbl_power_ok(0x4, 1, 0x00000244u));
     CHECK(kbdbl_pmgr_ps_request(0x000000F0u, KBDBL_PMGR_PS_PWRGATE) == 0xF0u);
     CHECK(kbdbl_pmgr_ps_request(0x10000300u, KBDBL_PMGR_PS_ACTIVE) == 0x1000030Fu);
     CHECK(kbdbl_pmgr_ps_actual(0x000000F0u) == KBDBL_PMGR_PS_ACTIVE);

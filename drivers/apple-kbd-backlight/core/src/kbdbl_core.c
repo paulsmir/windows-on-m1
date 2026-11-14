@@ -98,6 +98,24 @@ uint32_t kbdbl_pmgr_ps_actual(uint32_t value)
     return (value & KBDBL_PMGR_PS_ACTUAL_MASK) >> KBDBL_PMGR_PS_ACTUAL_SHIFT;
 }
 
+int kbdbl_pmgr_ps_raw_valid(uint32_t raw)
+{
+    if (raw == 0xFFFFFFFFu)
+        return 0;
+    if (raw & (KBDBL_PMGR_PS_UNDOCUMENTED_MASK | KBDBL_PMGR_PS_FORBIDDEN_MASK))
+        return 0;
+    return 1;
+}
+
+int kbdbl_power_ok(uint32_t psta, int raw_known, uint32_t raw)
+{
+    if (psta != KBDBL_PMGR_PS_ACTIVE || !raw_known)
+        return 0;
+    if (!kbdbl_pmgr_ps_raw_valid(raw))
+        return 0;
+    return kbdbl_pmgr_ps_actual(raw) == KBDBL_PMGR_PS_ACTIVE;
+}
+
 /* ---- state machine ----------------------------------------------------- */
 
 void kbdbl_state_init(struct kbdbl_state *s, const struct kbdbl_config *c)
