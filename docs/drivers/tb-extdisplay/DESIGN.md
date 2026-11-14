@@ -584,6 +584,7 @@ driver. Options for the USB session and the architect:
 | U4 | Meaning of drive-settings fields 5/7; Linux does not program them into the ATC PHY at all | TBX-S1 AP-call trace | none for ATC |
 | U5 | `dcpdptx-port` command numbers and remote-port word on the J313 `dcpext` firmware (m1n1 C `core \| dfp << 4 \| die << 8 \| 1 << 15` vs proxyclient `unit \| port << 4 \| 1 << 8`) | TBX-S1c CONNECT echo (`connect_ret`) | S1 |
 | U16 | Display-crossbar route for `atc1-dpxbar` (0x50304c000). Register sequence implemented as own code (m1n1 5a11d6c2, op 0x1403), order identical to Asahi `apple-display-crossbar.c` (GPL-2.0-only OR MIT; D8 allows taking it) and locked by test. Open: whether the route brings AUX/link training | TBX-S1c2 | S1 picture |
+| U17 | Can the CD3217 be asked to pick DP pin C/E (4 lanes) for a multi-function partner, and does this dock offer C/E as UFP_D? | DP_SID_STATUS `mode_data` after attach (read-only); for the command, a macOS AppleHPM trace (no local primary source) | 4K60 |
 | U6 | Does the HPM enter DP alt mode on its own, or does it need host commands (m1n1's `i2c.py` used `SWDF`/`SWSr`)? | TBX-S0 with monitor attached | port driver |
 | U7 | `dcpext` state after iBoot on J313 (firmware loaded? running? IOMFB ABI version as internal 13.5?) | TBX-S1 first step (RTKit hello) | S1 |
 | U8 | Absence of an inbox interface to forward alt-mode HPD to a WDDM driver; EDID block rules | full WDK docs on the builder | S2/S3 interface |

@@ -515,6 +515,87 @@ the panel proof).
 * **PORTABILITY:** independent of SoC and firmware version; any endpoint
   can opt in.
 
+### 3.11 EXP2442 (TBX-S1c3) CONFIRMED
+
+* The executor's build of e849f8d2 had sha 94d567b6…; the diff contained
+  the 14 expected files, and the panel objects were identical.
+* With `--serve-ap-calls`: stage DONE, flags 1, `calls_served_in_wait` 3,
+  `call_count` 22.
+* Timing:
+
+  | Event | Time |
+  |---|---|
+  | CONNECT | 141.761 ms |
+  | ACTIVATE (inside the wait) | 142.489 ms |
+  | REQUEST_DISPLAY returns 0 | 142.599 ms |
+  | SET_HPD returns 0 | 157.115 ms |
+  | SET_LINK_RATE 5400, 2 lanes | 187.379 ms |
+
+* iBoot reports HPD 1, 45 timings and 16 colour modes; outcome
+  `CONNECT_AUX_MODES`.
+* Call order: GET_SUPPORTS_HPD, GET_MAX_LANE_COUNT, ACTIVATE,
+  SET_TILED_DISPLAY_HINTS, GET_MAX_LINK_RATE, GET_SUPPORTS_DOWN_SPREAD,
+  GET_MAX_LINK_RATE, SET_DOWN_SPREAD, WILL_CHANGE_LINK_CONFIG,
+  SET_ACTIVE_LANE_COUNT, SET_LINK_RATE, DID_CHANGE_LINK_CONFIG,
+  GET_SUPPORTS_DOWN_SPREAD, SET_ACTIVE_LANE_COUNT, then 4 ×
+  SET_DRIVE_SETTINGS / GET_MAX_DRIVE_SETTINGS.
+* Against the hypothesis in HARDWARE_PLAN S1c3:
+  * the queries do come first;
+  * WILL_CHANGE / DID_CHANGE bracket the lane-count and rate setting;
+  * in this run the lane count came **before** the rate inside the
+    bracket, and once more after it;
+  * drive settings follow, as expected.
+
+  The order hypothesis is confirmed in structure, with lane count before
+  rate.
+* Early HPD did not prevent training, so S1c4 is not needed.
+* The m1n1 CONNECT rule (`unk` 0x100) reported the correct echo as -1. It
+  is fixed on the branch (71756d9d; on the new base e04fe7e4): the echoed
+  target alone is the check, as in Asahi.
+
+### 3.12 TBX line moved onto the new bench base (ecc084da)
+
+* **Base.** `gpu/rst2-reset-path` ecc084da (RST-1 995e1957, RST-2A
+  ecafa286, RST-2B c630b6c2 and RST-2C ecc084da on rq2 4215928f). It was
+  fetched locally from `.local/m1n1-wt-rst2`.
+* **New branch.** `tbx/rst2-atc` e04fe7e4 = ecc084da + all 13 TBX commits
+  4215928f..71756d9d, replayed. The only conflict was the host-test list
+  (`hv_ntos_identity_test` vs `atcphy_test`); both were kept.
+* **Commit mapping:**
+
+  | Old | New | Old | New |
+  |---|---|---|---|
+  | a29b77bc | 47eef86d | 709b939f | 679c6f9a |
+  | d4b62694 | dfc94c15 | c8797f2f | 9af19840 |
+  | 85a73e90 | 3f8cb393 | 9f5876e8 | bc4abcc9 |
+  | a2bb4c7b | 6fac640c | e849f8d2 | ab15714a |
+  | 5327f103 | d99a9de8 | 5d2c5b64 | c3df060a |
+  | 5a11d6c2 | 87cad284 | 71756d9d | e04fe7e4 |
+
+* **Identity against a plain build of ecc084da** (bench flags; same local
+  toolchain and reused `librust.a` for both builds):
+  * 197 objects disassemble identically, including every panel/DCP/IOMFB
+    object and every HV object, the RST-1/2 changes among them.
+  * Differences are only in the files the TBX line touches:
+    * `rtkit.o`: `rtkit_set_deadline` added; no other change.
+    * `afk.o`: the guarded branch in
+      `afk_epic_command_backend_poll_one` and two accessors; the rest
+      `__LINE__` constants.
+    * `usb.o`: `usb_iodev_shutdown_one` added; the other differences are
+      `.rodata.str` relocation offsets only, no instruction changed.
+    * `kboot_atc.o`: the table move, Linux kboot path only.
+    * `dcp/dptx_phy.o`, `dcp/dptx_port_ep.o`, `proxy.o`: TBX code.
+    * The new files.
+* **Host suite.** 85 pass; the same 4 failures as the base
+  (`asc_tx_gate`, `hv_autonomous_manifest`, `hv_bootstrap_manifest`,
+  `hv_guest_cpu_state`).
+* **Reference macho** (local, clean tag e04fe7e4, reused librust):
+  sha256 18b1f2db5361564f16a470e88705d3998c272c1c4b18e3214de2b4e840ee16e0.
+  The executor's builds use another toolchain, so a byte-equal macho is
+  not expected; the object-level comparison is the proof.
+* **Use.** S1e runs on 5d2c5b64 (old base) as ordered. All later TBX steps
+  use `tbx/rst2-atc`.
+
 ### 3.5 Ownership
 
 | Concern | Owner |
