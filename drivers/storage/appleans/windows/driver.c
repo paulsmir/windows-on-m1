@@ -123,11 +123,11 @@ static BOOLEAN dump_start(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
  * (ans_trim_config_make): observe, and never deallocate without a fence. */
 static VOID unmap_config(PAPPLE_ANS_ADAPTER a)
 {
-    static const char *const names[3] = {"UnmapMode", "UnmapFenceStart", "UnmapFenceEnd"};
-    ULONG value[3] = {0}, have = 0, length = sizeof(ULONG);
+    static const char *const names[4] = {"UnmapMode", "UnmapFenceStart", "UnmapFenceEnd", "AlignGuard"};
+    ULONG value[4] = {0}, have = 0, length = sizeof(ULONG);
     PUCHAR buffer = StorPortAllocateRegistryBuffer(a, &length);
     if (buffer) {
-        for (unsigned i = 0; i < 3 && length >= sizeof(ULONG); i++) {
+        for (unsigned i = 0; i < 4 && length >= sizeof(ULONG); i++) {
             ULONG bytes = sizeof(ULONG);
             RtlZeroMemory(buffer, sizeof(ULONG));
             if (StorPortRegistryRead(a, (PUCHAR)names[i], 1, MINIPORT_REG_DWORD, buffer, &bytes) &&
@@ -138,7 +138,8 @@ static VOID unmap_config(PAPPLE_ANS_ADAPTER a)
         }
         StorPortFreeRegistryBuffer(a, buffer);
     }
-    a->Trim.config = ans_trim_config_make(have, value[0], value[1], value[2]);
+    a->Trim.config = ans_trim_config_make(have & 7u, value[0], value[1], value[2]);
+    a->AlignRefuse = (have & 8u) && value[3] == 1;
 }
 
 _Use_decl_annotations_
@@ -250,7 +251,8 @@ BOOLEAN AppleAnsBuildIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             /* Guard: a first address the controller must not be given never becomes a command,
              * whatever let the request through above us. Refused in StartIo (counted). */
             if (!ans_data_address_ok(spans[0].address)) {
-                x->Misaligned=TRUE;x->MisalignedLow=(UCHAR)spans[0].address;return TRUE;
+                x->Misaligned=TRUE;x->MisalignedLow=(UCHAR)spans[0].address;
+                if (((PAPPLE_ANS_ADAPTER)DeviceExtension)->AlignRefuse) return TRUE;
             }
             /* Direct mode accepts the memory manager's repeated dummy page; the broker never did. */
             int prp_error=ans_sg_to_prps_ex(spans,sg->NumberOfElements,x->Length,&x->Prps,

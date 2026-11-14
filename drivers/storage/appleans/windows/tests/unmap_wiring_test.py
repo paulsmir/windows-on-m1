@@ -42,7 +42,7 @@ DRIVER = (ROOT / 'driver.c').read_text()
 find = DRIVER[DRIVER.index('ULONG AppleAnsFindAdapter('):DRIVER.index('BOOLEAN AppleAnsInitialize(')]
 assert find.index('if (dump) return dump_find(a, ConfigInfo);') < find.index('unmap_config(a);'), \
     'the dump instance keeps the zeroed policy (ANS_TRIM_OFF)'
-assert 'ans_trim_config_make(have, value[0], value[1], value[2])' in DRIVER
+assert 'ans_trim_config_make(have & 7u, value[0], value[1], value[2])' in DRIVER
 assert 'if (a->Trim.config.mode == ANS_TRIM_OFF) a->Namespace.deallocate = 0;' in DIRECT
 assert 'Trim' not in dump, 'the dump instance has no UNMAP policy'
 assert 'ans_trim_done(&a->Trim' in DIRECT and 'ans_trim_queued(&a->Trim)' in NATIVE
@@ -79,5 +79,7 @@ assert 'config->AlignmentMask = ANS_DATA_ALIGNMENT_MASK;' in DRIVER
 build = DRIVER[DRIVER.index('BOOLEAN AppleAnsBuildIo('):DRIVER.index('BOOLEAN AppleAnsStartIo(')]
 assert build.index('ans_data_address_ok(spans[0].address)') < build.index('ans_sg_to_prps_ex(')
 mis = body.index('x->Misaligned')
-assert mis < body.index('ans_scsi_prepare(') and 'ANS_REJECT_MISALIGNED' in body[mis:mis+400]
+assert mis < body.index('ans_scsi_prepare(') and 'ANS_REJECT_MISALIGNED' in body[mis:mis+500]
+assert 'if (a->AlignRefuse) { AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE; }' in body
+assert "a->AlignRefuse = (have & 8u) && value[3] == 1;" in DRIVER, 'refusal is opt-in'
 print('PASS alignment_guard_wiring')

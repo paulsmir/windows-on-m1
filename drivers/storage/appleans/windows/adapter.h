@@ -95,6 +95,10 @@ typedef struct _APPLE_ANS_ADAPTER {
     struct ans_rejects Rejects;
     /* Exact flush elision (common/ans_flush.h); direct transport only. */
     struct ans_flush_state Flush;
+    /* Parameters\\Device AlignGuard (REG_DWORD): 0 = count misaligned transfers only (default),
+     * 1 = refuse them. Count-only until ordinary operation is known to send none: a refused
+     * transfer on the boot disk is an I/O error for its caller. */
+    BOOLEAN AlignRefuse;
 } APPLE_ANS_ADAPTER, *PAPPLE_ANS_ADAPTER;
 BOOLEAN AppleAnsNativeResources(PAPPLE_ANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config);
 BOOLEAN AppleAnsNativeInitialize(PAPPLE_ANS_ADAPTER a);

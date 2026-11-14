@@ -490,9 +490,11 @@ BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         if (x->DiagCount) AppleAnsDiag(a,srb,0xA3,x->DiagCount);
     }
     if(srb->Function==SRB_FUNCTION_EXECUTE_SCSI && x && x->Misaligned) {
-        /* Refused data alignment (BuildIo guard): never planned, never sent. */
+        /* Data alignment guard (BuildIo): always counted; refused only with AlignGuard = 1, and
+         * then never planned or sent. */
         ans_reject_note(&a->Rejects,ANS_REJECT_MISALIGNED,((ULONG)x->Cdb[0]<<8)|x->MisalignedLow);
-        AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
+        x->Misaligned=FALSE;
+        if (a->AlignRefuse) { AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE; }
     }
     struct ans_scsi_plan plan={0};
     enum ans_order_attribute attribute=ANS_ORDER_UNTAGGED;
