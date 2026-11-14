@@ -759,32 +759,70 @@ class Stage1c2DpxbarRouteTests(unittest.TestCase):
 
 class Stage1eFrameTests(unittest.TestCase):
     HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dcpext.h"
+    REGIONS = [(0x23b3d0000, 0x10, ["/arm-io/disp0"])]
 
-    def _raw(self, stage=8, **over):
+    def _raw(self, stage=8, calls=(), **over):
         from tb_extdisplay import stage1e_frame as fe
-        vals = {k: 0 for k in fe.HEAD}
-        vals.update(version=1, stage=stage, hpd=1, timing_cnt=2, color_cnt=1, width=1920,
-                    height=1080, fps=60 << 16, bpp=24, fb_iova=0x10000000, colour=0x00ff8000)
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        vals = {k: 0 for k in fe.HEAD + fe.TAIL}
+        vals.update(version=2, stage=stage, hpd=1, timing_cnt=2, color_cnt=1, width=1920,
+                    height=1200, fps=60 << 16, bpp=32, fb_iova=0x10000000, colour=0x00ff8000,
+                    mode_timeout_ms=8500, set_mode_us=1234000, calls_served_mode=len(calls),
+                    call_first=22, call_count=22 + len(calls))
         vals.update(over)
         words = [vals[k] & 0xFFFFFFFF for k in fe.HEAD]
         words += [1920, 1080, 60 << 16, 3840, 2160, 30 << 16] + [0] * (3 * fe.MODES - 6)
+        words += [vals[k] & 0xFFFFFFFF for k in fe.TAIL]
+        cw = [s1c.AP_CALL_NAMES.index(n) << 24 | (t // 10) for n, t in calls]
+        words += cw + [0] * (fe.CALL_WINDOW - len(cw))
         return fe, struct.pack("<%dI" % fe.WORDS, *words)
 
-    def test_frame_pass_and_modes(self):
-        fe, raw = self._raw()
+    def _guard(self, change=False):
+        st = {"n": 0}
+
+        def snapshot(regions):
+            st["n"] += 1
+            w = [1, 2, 3, 4]
+            if change and st["n"] == 3:
+                w[1] = 9
+            return {0x23b3d0000: struct.pack("<4I", *w)}
+        return {"regions": self.REGIONS, "snapshot": snapshot, "settle": lambda _: None}
+
+    def test_frame_pass_with_retrain_calls_served(self):
+        seq = [("WILL_CHANGE_LINK_CONFIG", 400000), ("SET_LINK_RATE", 400100),
+               ("SET_ACTIVE_LANE_COUNT", 400200), ("DID_CHANGE_LINK_CONFIG", 410000)]
+        fe, raw = self._raw(calls=seq)
         calls, saved = [], {}
         out = fe.run(lambda *a: (calls.append(a), 0)[1], lambda addr, size: raw[:size],
-                     lambda n: 0x3000, 1920, 0x00ff8000, save_pending=saved.update)
-        self.assertEqual(calls, [(0x1404, 1920, 0x00ff8000, 0x3000)])
+                     lambda n: 0x3000, 1920, 0x00ff8000, 8500, save_pending=saved.update,
+                     **self._guard())
+        self.assertEqual(calls, [(0x1404, 1920, 0x00ff8000, 0x3000, 8500)])
         self.assertEqual(out["verdict"], "PASS")
-        self.assertEqual(out["result"]["fps_hz"], 60.0)
-        self.assertEqual(out["result"]["modes"][1], {"width": 3840, "height": 2160, "fps_16_16": 30 << 16})
-        self.assertEqual(fe.recover(lambda addr, size: raw[:size], saved)["verdict"], "PASS")
+        self.assertEqual(out["observed"]["link_retrain_calls"][1], "SET_LINK_RATE")
+        self.assertEqual(out["observed"]["set_mode_outcome"], "OK")
+        self.assertEqual(out["result"]["calls"][2], {"call": "SET_ACTIVE_LANE_COUNT", "t_us": 400200})
+        rec = fe.recover(lambda addr, size: raw[:size], self._guard()["snapshot"], saved)
+        self.assertTrue(rec["recovered"])
 
-    def test_frame_failure_names_the_stage(self):
-        fe, raw = self._raw(stage=2, error=-1, hpd=0, timing_cnt=0)
-        out = fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0)
-        self.assertEqual(out["problems"], ["stopped at HPD (error -1)"])
+    def test_exp2443_shape_and_guard_stop(self):
+        fe, raw = self._raw(stage=5, error=-110, set_mode_ret=-110, set_mode_us=500100,
+                            mode_timeout_ms=500)
+        out = fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0, 0,
+                     **self._guard())
+        self.assertEqual(out["observed"]["set_mode_outcome"], "TIMEOUT")
+        self.assertIn("stopped at SET_MODE (error -110)", out["problems"])
+        fe, raw = self._raw()
+        out = fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0, 8500,
+                     **self._guard(change=True))
+        self.assertEqual(out["verdict"], "FAIL")
+        with self.assertRaises(SystemExit):
+            fe.run(lambda *a: 0, lambda addr, size: raw[:size], lambda n: 0, 1920, 0, 8500)
+
+    def test_v1_block_still_decodes(self):
+        from tb_extdisplay import stage1e_frame as fe
+        words = [1, 5] + [0] * (fe.WORDS_BY_VERSION[1] - 2)
+        r = fe.decode(struct.pack("<%dI" % len(words), *words))
+        self.assertEqual((r["version"], r["calls"], r["mode_timeout_ms"]), (1, [], 0))
 
     def test_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1e_frame as fe
@@ -793,8 +831,8 @@ class Stage1eFrameTests(unittest.TestCase):
         text = self.HEADER.read_text()
         if "tbx_frame_result" not in text:
             self.skipTest("m1n1 worktree is not on a branch with op 0x1404")
-        self.assertIn("(21 + 24) * 4", text)
-        self.assertEqual(fe.WORDS, 21 + 24)
+        self.assertIn("(21 + 24 + 6 + 32) * 4", text)
+        self.assertEqual(fe.WORDS, 21 + 24 + 6 + 32)
         stages = re.findall(r"TBX_FRAME_ST_(\w+) = (\d+)", text)
         self.assertEqual([n for n, _ in stages], list(fe.STAGES))
 

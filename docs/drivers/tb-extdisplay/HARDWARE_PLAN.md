@@ -766,6 +766,108 @@ this path.
   (`PmgrClosureTests`, ADT closure). The SSD is neither initialised nor
   shut down by this step; whatever state m1n1 left it in stays unchanged.
 
+## TBX-S1e2 - SET_MODE waits like Asahi and answers DPTX AP calls (proxy, no guest)
+
+* Result of S1e (EXP2443):
+  * the connect repeated EXP2442;
+  * iBoot listed 45 timings and chose 1920×1200@60, 32 bpp;
+  * SET_POWER returned 0;
+  * SET_MODE returned -110 after m1n1's 500 ms AFK wait, so no frame was
+    shown;
+  * "EPIC: rtkit_recv failed!" was printed;
+  * the guard was clean.
+
+  Analysis in S1C_DPTX_BACKEND 3.13.
+* Hypothesis: the `dcpext` firmware completes SET_MODE when m1n1 (a) waits
+  as long as Asahi does for a modeset and (b) answers the DPTX port's AP
+  calls during that wait. The firmware retrains the link during a modeset
+  and waits for those answers. Then the solid frame is shown.
+
+WHY THIS HYPOTHESIS:
+1. Asahi waits 8.5 s for a modeset because "the DCP firmware has an
+   internal timeout of ~8 seconds for modesets" (`iomfb_template.c:1250-1256`).
+   m1n1's iBoot SET_MODE uses the generic 500 ms AFK wait
+   (`dcp_iboot.c:180-190`, `:248-258`; `afk.c:744`), and m1n1's own M2
+   path retries SET_MODE once after 500 ms (`display.c:1294-1300`).
+2. While a command waits on the iBoot endpoint, m1n1 dispatches no message
+   of another endpoint. `afk_epic_command_transport_step` consumes the
+   other endpoint's doorbell and leaves its ring unread; the opt-in of
+   S1c3 acts only inside a wait on the DPTX endpoint itself. Asahi
+   receives on every endpoint concurrently. EXP2442 showed that this
+   firmware waits for AP-call answers (REQUEST_DISPLAY).
+3. Not bandwidth: 1920×1200@60 (CVT-RB about 154 MHz) needs about 3.7
+   Gbit/s at 24 bpp on the wire (4.6 at 30), well under 8.64 (2 × HBR2).
+   Not HPD order: the link trained with early HPD in EXP2442.
+
+* Single variable: the SET_MODE wait semantics, i.e. Asahi's 8.5 s plus
+  answering DPTX AP calls in the wait (`dcp_ib_set_mode_serving`,
+  `afk_epic_service_pending`). Bundled hygiene fix: the frame op runs
+  under its own RTKit deadline instead of the one 0x1402 armed, which had
+  expired and made `afk_epic_work` fail ("rtkit_recv failed"). It changes
+  no firmware interaction.
+* Image: m1n1 `tbx/afk-apcall` c5233f1d = 5d2c5b64 + 71756d9d (CONNECT
+  echo rule) + c5233f1d.
+  * `git diff 5d2c5b64..c5233f1d`: `src/afk.{c,h}`, `src/dcp_iboot.{c,h}`,
+    `src/dcp/dptx_port_ep.{c,h}`, `src/tbx_dcpext.{c,h}`, `src/proxy.c`.
+  * Panel objects `dcp`, `display` and `rtkit` are identical to 5d2c5b64;
+    `afk.o` and `dcp_iboot.o` only gain the appended functions
+    (`afk_epic_service_pending`, `dcp_ib_set_mode_serving`).
+  * Local reference macho (clean, BUILD_TAG "c5233f1d", reused librust.a):
+    `.local/tbx/TBX-S1e/m1n1-tbx-s1e2-c5233f1d.macho`, sha256
+    46713232d700e49fde276c1f916ee1d1cce21cd8c49909bd8732f50797a8a6bb.
+* Tools:
+  - `stage1c_dcpext_connect.py`: sha256 dcd40122…, unchanged since
+    e4135ba5.
+  - `stage1e_frame.py`: sha256
+    72710480b2a26a7244c1cf4ddfcaa139a1cc8a17a4dc25682c0eae90f0e6db8b. It
+    has the panel guard built in, takes `--mode-timeout-ms` (default 8500,
+    0 = old 500 ms), decodes result v2 (the AP-call window during the
+    frame op), and keeps the pending file and `--recover`.
+* Order in one proxy session:
+  1. chainload c5233f1d;
+  2. S0c;
+  3. S1b precondition;
+  4. route (0x1403);
+  5. `stage1c_dcpext_connect.py --port 1 --s1b-json <s1b> --pump-ms 3000 --serve-ap-calls -o .local/tbx/TBX-S1e2/connect.json`;
+     it must again give CONNECT_AUX_MODES;
+  6. `stage1e_frame.py --max-width 1920 --colour 0x00ff8000 --mode-timeout-ms 8500 -o .local/tbx/TBX-S1e2/frame.json`;
+  7. the operator records the monitor; the frame stays up for the user;
+  8. `p.reboot()`, then the recovery boot with the panel check.
+* Expected lines:
+  - Console: `TBX: frame set_mode <N> us (limit 8500 ms) served <K> dptx calls <a>..<b> deadline 0`,
+    with N < 8 500 000 and K >= 1.
+  - Console: `TBX: frame stage 8 error 0 ... mode 0 surface 0`.
+  - JSON: `observed.set_mode_outcome` OK; `observed.link_retrain_calls`
+    lists the calls answered during SET_MODE (expected
+    WILL_CHANGE_LINK_CONFIG, SET_ACTIVE_LANE_COUNT/SET_LINK_RATE,
+    DID_CHANGE_LINK_CONFIG, as in EXP2442); `panel_guard` changed 0.
+  - Monitor: solid colour (BGRA 0x00ff8000) at 1920×1200@60, if the
+    dock/monitor accept it.
+* Verdict:
+  - CONFIRMED: SET_MODE 0 within 8.5 s, and SET_SURFACE 0. The picture is
+    recorded separately.
+  - REJECTED (wait not the cause): SET_MODE -110 after 8.5 s with
+    `calls_served_mode` 0, i.e. the firmware never called. Next
+    candidate: the IOMFB endpoint (Asahi's modeset path) instead of
+    iBoot.
+  - INCONCLUSIVE: calls were served but SET_MODE still timed out. Read the
+    last entry of `result.calls` (which call was the last answered), then
+    the console.
+  - SET_MODE 0 but no picture: the format or surface is suspect (BGRA,
+    stride); record the monitor OSD.
+  - Stop: proxy loss, a guard stop, a stage error before SET_MODE.
+* Time bounds: HPD poll 2 s; SET_MODE at most 8.5 s; the other commands
+  500 ms each; the frame op's RTKit deadline is 4 s + 8.5 s; the host
+  timeout is 4 + 8.5 + 20 s.
+* Allowed writes: as S1e. Additionally, during SET_MODE: AP-call answers
+  on the DPTX port endpoint, and only SET_LINK_RATE touches the ATC1 PHY.
+* RISK shared-domain teardown: none. No op powers off or gates a PMGR
+  domain or clock (`RMX` and the ATC1 domains are only ever set ACTIVE).
+  Recovery is the watchdog SoC reset.
+* SSD state on this step: no guest. The ANS/PCIe closures are disjoint
+  from every domain touched (`PmgrClosureTests`); the SSD is neither
+  initialised nor shut down here.
+
 ---
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)

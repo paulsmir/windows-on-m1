@@ -596,6 +596,38 @@ the panel proof).
 * **Use.** S1e runs on 5d2c5b64 (old base) as ordered. All later TBX steps
   use `tbx/rst2-atc`.
 
+### 3.13 EXP2443 (TBX-S1e) analysis: SET_MODE -110
+
+1. **SET_MODE waits.**
+   * m1n1 iBoot: generic AFK 500 ms (`dcp_iboot.c:180-190` →
+     `afk_epic_command`, `afk.c:744`). The M2 external path retries once
+     after 500 ms (`display.c:1294-1300`). The bench panel uses IOMFB
+     full-owner, not iBoot SET_MODE.
+   * Asahi (IOMFB `set_digital_out_mode`): 8.5 s, because the firmware's
+     modeset timeout is about 8 s (`iomfb_template.c:1250-1256`). Every
+     endpoint is received concurrently (`afk.c` work queues 737-738), so
+     DPTX AP calls during the modeset are answered.
+2. **Does the S1c3 opt-in act during an iBoot wait? No.**
+   * It classifies messages on the waiting endpoint only (DPTX).
+   * During an iBoot wait, `afk_epic_command_transport_step` (`afk.c:612`)
+     consumes a doorbell meant for another endpoint and returns 0. The
+     other ring is read only by `afk_epic_work`.
+3. **"EPIC: rtkit_recv failed!" was not a real receive error.**
+   * It comes from `afk_epic_poll` (`afk.c:182`) inside the frame op's
+     `afk_epic_work` (HPD loop): `rtkit_recv_one_dispatch` refuses once a
+     bounded deadline has expired (`rtkit.c:597`).
+   * That deadline was armed by op 0x1402 (5 s + pump + 2 s from its
+     start) and never cleared.
+   * The command path uses `rtkit_recv_one_quiet` (`rtkit.c:510`), which
+     ignores the deadline, so GET_HPD and SET_POWER still worked.
+   * Fixed in c5233f1d: the frame op arms and clears its own deadline.
+4. **Ranking of the candidates:**
+   1. (c)+(d) together: the Asahi wait semantics (8.5 s and answering AP
+      calls).
+   2. (b) HPD order: low (EXP2442 trained with early HPD).
+   3. (a) bandwidth: very low (about 3.7 Gbit/s needed, 8.64 available).
+5. **Next step:** TBX-S1e2 on c5233f1d (HARDWARE_PLAN).
+
 ### 3.5 Ownership
 
 | Concern | Owner |
