@@ -1047,6 +1047,95 @@ WHY THIS HYPOTHESIS:
     at USB2, PHY_RESULT and PLAN_SEQ are visible. USB3 through the dock is
     not a success criterion.
 
+## EXP2451: first picture, and the side bars
+
+**Result.** EXP2451 ran the S1e2 flow on image c5233f1d with `--colour
+0xffff8000`.
+* The operator saw a uniform opaque orange 16:10 area, full height and
+  centred, on a curved ultrawide monitor. The internal panel was
+  unchanged. Photo: `.local/experiments/EXP2451-tbxframe/operator-photo.jpg`.
+* Chosen and set: 1920×1200 @ 60 Hz, colour mode 32 bpp (colorimetry 1,
+  encoding 1, eotf 1), out of 45 timings and 16 colour modes. SET_MODE 0
+  in 498.8 ms with 22 DPTX calls answered; SET_SURFACE 0.
+
+**The side bars are the monitor's pillarboxing, not scanout.**
+1. The surface equals the timing: the layer is width × height of the
+   chosen timing, 1920×1200. dcpext sends exactly that active area.
+   Uninitialised memory would appear inside the orange area, and it is
+   uniform.
+2. A 16:10 image scaled to the full height of a 21:9 panel
+   (3440×1440 class) is 2304 px wide, leaving about 568 px on each side
+   (about 16 % each). That matches the symmetric bars in the photo.
+3. The bars' blue/violet tint and gradient come from the monitor's own
+   fill and backlight on a curved VA/IPS panel, as the camera recorded
+   it. The same tint appears whenever such a monitor pillarboxes.
+
+**The native mode is not in EXP2451's log.** `frame.json` holds only the
+first 8 of the 45 timings (640×480 … 1680×1050). The frame op picked
+1920×1200 because `--max-width 1920` capped it. The native timing (likely
+3440×1440) can only be confirmed from the full list.
+
+## TBX-S1e4 - native mode (single variable: the mode)
+
+* Hypothesis: the monitor's native timing is in the 45-entry list and fits
+  the trained link (2 × HBR2, 8.64 Gbit/s). Setting it with a surface of
+  the same size fills the whole screen with no bars.
+  * 3440×1440 @ 60 with reduced blanking is about 319 MHz, about
+    7.7 Gbit/s at 24 bpp, so it fits.
+  * The dock's HDMI converter must pass about 319 MHz (HDMI 2.0, or 1.4 at
+    its limit); that is U14.
+
+WHY THIS HYPOTHESIS:
+1. EXP2451: a picture at 1920×1200 with symmetric pillarbox bars, so the
+   monitor's native timing is wider than 16:10.
+2. The mode choice was capped only by the tool argument (`--max-width
+   1920`), not by the link or the firmware.
+3. The link budget for 3440×1440 @ 60 fits (ROADMAP section 4).
+
+* Single variable (against EXP2451): the chosen mode. The read-only dump
+  of all modes is a measurement.
+* Image: m1n1 `tbx/afk-apcall` 3f6d03e8 = c5233f1d (EXP2451's image) +
+  13f1c582 (optional height cap) + 3f6d03e8 (read-only op 0x1405, all
+  modes).
+  * `git diff c5233f1d..3f6d03e8`: `src/tbx_dcpext.{c,h}`,
+    `src/proxy.{c,h}`.
+  * Against 13f1c582 only `tbx_dcpext.o` and `proxy.o` differ; 201
+    objects are identical.
+  * Local clean reference macho:
+    `.local/tbx/TBX-S1e4/m1n1-tbx-s1e4-3f6d03e8.macho`, sha256
+    2e4e3c7e448aa32d9ebb470a553d091473018c45e233bcf1f13cefa4a4abfb68.
+* Tools: `stage1f_modes.py` sha256 0fc30a006376a409747d8ed54cd44b3ba82b4cea18ba28df3627d307eb502505; `stage1e_frame.py`
+  sha256 c817d8f31c999e260ab973f18dec42d415ad66a6c25f5400cb1158949f660127; the S1c/S1c2 tools as in EXP2451.
+* Order: as EXP2451 up to the connect (`--serve-ap-calls`), then:
+  1. `stage1f_modes.py -o .local/tbx/TBX-S1e4/modes.json`. Read the
+     largest valid timing (expected 3440×1440) and its `est_fits`.
+  2. `stage1e_frame.py --max-width <W> --max-height <H> --colour 0xffff8000 --mode-timeout-ms 8500 -o .local/tbx/TBX-S1e4/frame.json`,
+     with W×H the native size from step 1. Among equal sizes the op takes
+     the refresh nearest 60 Hz. If `est_fits` is false, use the largest
+     fitting timing instead and record why.
+  3. The operator records the monitor (full width or bars; its
+     OSD/info).
+  4. `p.reboot()`, then the recovery boot with the panel check.
+* Expected:
+  * SET_MODE 0 (DPTX calls answered, under 8.5 s); SET_SURFACE 0;
+  * `frame.json` `result.width/height` = W×H;
+  * framebuffer W×H×4 bytes (3440×1440: about 19.8 MB from the top of
+    RAM);
+  * orange fills the screen with no bars.
+* Failure / branches:
+  - SET_MODE ≠ 0 or the monitor says "no signal": the converter or the
+    monitor refuses the timing at this link (U14). Record and fall back to
+    the next smaller wide timing in the list (one variable per run).
+  - Bars remain at the native size: the monitor's scaling setting; record
+    the OSD.
+  - A guard stop, or a proxy loss.
+* Allowed writes and time bounds: as S1e2 (the larger framebuffer comes
+  from the top of RAM).
+* RISK shared-domain teardown: none (nothing is powered off; `RMX` and the
+  ATC1 domains only set ACTIVE).
+* SSD state on this step: no guest; ANS/PCIe closures disjoint; the SSD
+  is untouched.
+
 ---
 
 ## TBX-S1 - m1n1-only external display at the proxy (no guest)
