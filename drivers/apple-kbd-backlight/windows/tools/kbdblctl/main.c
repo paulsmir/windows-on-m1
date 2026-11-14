@@ -71,6 +71,9 @@ static int print_status(HANDLE h)
            s.ConfigMaxDutyPermille, s.PsBeforePs0, s.PsAfterPs0, s.Ps0Count,
            s.PsRawAtD0Entry, s.LiveValid, s.LiveControl, s.LiveOffCycles,
            s.LiveOnCycles);
+    printf("last_report_id=%lu\nlast_rgbi=%lu,%lu,%lu,%lu\nreport_count=%lu\n",
+           s.LastReportId, s.LastRed, s.LastGreen, s.LastBlue, s.LastIntensity,
+           s.ReportCount);
     /* 0x4021 written reads back 0x4001: UPDATE is a latch strobe. */
     if (s.LiveValid)
         printf("live_consistent=%u\n",

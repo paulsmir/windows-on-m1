@@ -561,7 +561,7 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out = (PKBDBL_STATUS)buffer;
         RtlZeroMemory(out, sizeof(*out));
         WdfSpinLockAcquire(context->Lock);
-        out->Version = 4;
+        out->Version = 5;
         out->UserLevel = context->State.user_level;
         out->HostLevel = context->State.host_level;
         out->HostControlled = (ULONG)context->State.host_controlled;
@@ -585,6 +585,12 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         out->PsAfterPs0 = context->PsAfterPs0;
         out->Ps0Count = context->Ps0Count;
         out->PsRawAtD0Entry = context->PsRawAtStart;
+        out->LastReportId = context->State.last_report_id;
+        out->LastRed = context->State.last_rgbi[0];
+        out->LastGreen = context->State.last_rgbi[1];
+        out->LastBlue = context->State.last_rgbi[2];
+        out->LastIntensity = context->State.last_rgbi[3];
+        out->ReportCount = context->State.report_count;
         /* Live read-back of the PWM block, only while it is powered. */
         if (context->Fpwm && context->State.in_d0 && !context->HardwareFault) {
             const struct kbdbl_pwm_ip *ip = kbdbl_pwm_ip_find(context->Config.pwm_ip);
