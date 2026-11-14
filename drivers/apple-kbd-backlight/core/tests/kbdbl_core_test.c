@@ -336,6 +336,8 @@ static void test_reports(void)
         /* Autonomous (default): updates are accepted but ignored. */
         CHECK(kbdbl_apply_multi_update(&s, multi, sizeof(multi)) == KBDBL_OK);
         CHECK(s.host_level == 0 && kbdbl_effective_level(&s, &c) == 90);
+        /* Receipt records the raw tuple even while autonomous. */
+        CHECK(s.report_count == 1 && s.last_report_id == 4 && s.last_rgbi[3] == 128);
         CHECK(kbdbl_apply_control(&s, bad, sizeof(bad)) == KBDBL_ERANGE);
         CHECK(!s.host_controlled);
         /* Disable: the lamp keeps the device-set level until updated. */

@@ -148,6 +148,9 @@ void kbdbl_state_init(struct kbdbl_state *s, const struct kbdbl_config *c)
     s->in_d0 = 0;
     s->display = KBDBL_DISPLAY_ON;
     s->keyboard_idle = 0;
+    s->last_report_id = 0;
+    s->last_rgbi[0] = s->last_rgbi[1] = s->last_rgbi[2] = s->last_rgbi[3] = 0;
+    s->report_count = 0;
 }
 
 uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
@@ -467,12 +470,23 @@ uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i)
     return i;
 }
 
+static void record_report(struct kbdbl_state *s, uint8_t id, const uint8_t *rgbi)
+{
+    s->last_report_id = id;
+    s->last_rgbi[0] = rgbi[0];
+    s->last_rgbi[1] = rgbi[1];
+    s->last_rgbi[2] = rgbi[2];
+    s->last_rgbi[3] = rgbi[3];
+    s->report_count++;
+}
+
 int kbdbl_apply_multi_update(struct kbdbl_state *s, const uint8_t *b, size_t length)
 {
     if (!s || !b)
         return KBDBL_EINVAL;
     if (length < KBDBL_MULTI_UPDATE_REPORT_LEN || b[0] != KBDBL_RID_MULTI_UPDATE)
         return KBDBL_ESHORT;
+    record_report(s, b[0], b + 5);
     /* HUTRR84 3.4.1: any error rejects the whole report. */
     if (b[1] > 1 || b[2] > 1)
         return KBDBL_ERANGE;
@@ -492,6 +506,7 @@ int kbdbl_apply_range_update(struct kbdbl_state *s, const uint8_t *b, size_t len
         return KBDBL_EINVAL;
     if (length < KBDBL_RANGE_UPDATE_REPORT_LEN || b[0] != KBDBL_RID_RANGE_UPDATE)
         return KBDBL_ESHORT;
+    record_report(s, b[0], b + 6);
     start = get16(b + 2);
     end = get16(b + 4);
     if (b[1] > 1 || start > end || end != 0) /* ids must be < LampCount (1) */

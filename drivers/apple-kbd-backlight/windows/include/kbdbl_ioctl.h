@@ -27,7 +27,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT,
     CTL_CODE(KBDBL_IOCTL_TYPE, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _KBDBL_STATUS {
-    ULONG Version;            /* 4 */
+    ULONG Version;            /* 5 */
     ULONG UserLevel;
     ULONG HostLevel;
     ULONG HostControlled;
@@ -55,6 +55,9 @@ typedef struct _KBDBL_STATUS {
     ULONG LiveControl;
     ULONG LiveOffCycles;
     ULONG LiveOnCycles;
+    ULONG LastReportId;       /* last LampMulti(4)/LampRange(5)Update seen */
+    ULONG LastRed, LastGreen, LastBlue, LastIntensity;  /* raw channels */
+    ULONG ReportCount;
 } KBDBL_STATUS, *PKBDBL_STATUS;
 
 #endif

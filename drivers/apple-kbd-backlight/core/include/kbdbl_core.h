@@ -171,6 +171,11 @@ struct kbdbl_state {
     int in_d0;                /* device in D0 */
     enum kbdbl_display display;
     int keyboard_idle;        /* idle timeout elapsed */
+    /* Diagnostic receipt of the last LampMulti/RangeUpdate seen (any mode,
+     * before validation): report id, raw R, G, B, I and a running count. */
+    uint32_t last_report_id;
+    uint8_t last_rgbi[4];
+    uint32_t report_count;
 };
 
 void kbdbl_state_init(struct kbdbl_state *state, const struct kbdbl_config *config);
