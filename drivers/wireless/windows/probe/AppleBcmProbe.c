@@ -57,6 +57,12 @@ EVT_WDF_DRIVER_DEVICE_ADD ProbeEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE ProbeEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE ProbeEvtReleaseHardware;
 
+#ifdef ALLOC_PRAGMA
+#pragma alloc_text(INIT, DriverEntry)
+#pragma alloc_text(PAGE, ProbeEvtDeviceAdd)
+#pragma alloc_text(PAGE, ProbeEvtPrepareHardware)
+#endif
+
 static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     WDFKEY key = NULL;
