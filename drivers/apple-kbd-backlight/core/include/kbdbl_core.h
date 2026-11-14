@@ -251,7 +251,7 @@ int kbdbl_apply_range_update(struct kbdbl_state *state,
 int kbdbl_apply_control(struct kbdbl_state *state,
                         const uint8_t *buffer, size_t length);
 
-/* RGBI -> level for the fixed-colour lamp: the Intensity channel. */
+/* RGBI -> level: round(max(R,G,B) x I / 255) (white programmable lamp). */
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i);
 
 #ifdef __cplusplus

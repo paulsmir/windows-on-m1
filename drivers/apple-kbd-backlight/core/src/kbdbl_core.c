@@ -439,14 +439,19 @@ int kbdbl_build_lamp_attributes(const struct kbdbl_geometry *g, uint16_t lamp_id
     put32(b + 11, g->depth_um / 2u);
     put32(b + 15, g->update_interval_us);  /* update latency */
     put32(b + 19, KBDBL_LAMP_PURPOSE_CONTROL);
-    /* HUTRR84 3.2.4: a FixedColor lamp (IsProgrammable = 0) has one colour
-     * given by the relative R/G/B level counts (equal = white) and is
-     * driven through the Intensity channel only. */
-    b[23] = 1;                             /* RedLevelCount   */
-    b[24] = 1;                             /* GreenLevelCount */
-    b[25] = 1;                             /* BlueLevelCount  */
+    /* ATOMIC CONTRACT (with kbdbl_rgbi_to_level), HUTRR84 3.2.4 / 3.4:
+     * a programmable lamp (IsProgrammable = 1) with 255 settable levels per
+     * colour channel and 255 overall-intensity levels; the host sends RGBI
+     * in LampMulti/RangeUpdate with every channel <= its LevelCount.  The
+     * hardware is one white PWM channel, so the lamp's brightness is the
+     * brightest colour channel scaled by intensity.  EXP2454: declared as a
+     * FixedColor lamp with R/G/B LevelCount 1, the Windows Dynamic Lighting
+     * slider reached us only as 0 or 255. */
+    b[23] = KBDBL_INTENSITY_LEVELS;        /* RedLevelCount   */
+    b[24] = KBDBL_INTENSITY_LEVELS;        /* GreenLevelCount */
+    b[25] = KBDBL_INTENSITY_LEVELS;        /* BlueLevelCount  */
     b[26] = KBDBL_INTENSITY_LEVELS;        /* IntensityLevelCount */
-    b[27] = 0;                             /* IsProgrammable: fixed colour */
+    b[27] = 1;                             /* IsProgrammable */
     b[28] = 0;                             /* InputBinding: none (whole deck) */
     return KBDBL_OK;
 }
@@ -463,11 +468,18 @@ int kbdbl_parse_attr_request(const uint8_t *b, size_t length, uint16_t *lamp_id)
 
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i)
 {
-    /* FixedColor lamp: R/G/B are ignored (HUTRR84 3.4.1). */
-    (void)r;
-    (void)g;
-    (void)b;
-    return i;
+    /* ATOMIC CONTRACT with kbdbl_build_lamp_attributes: level =
+     * round(max(R,G,B) x I / 255) for a white lamp with 255 levels per
+     * channel, so a slider encoded in the colour channels or in intensity
+     * is graded either way; any colour renders white at its strongest
+     * channel. */
+    uint32_t m = r;
+
+    if (g > m)
+        m = g;
+    if (b > m)
+        m = b;
+    return (m * i + KBDBL_LEVEL_MAX / 2u) / KBDBL_LEVEL_MAX;
 }
 
 static void record_report(struct kbdbl_state *s, uint8_t id, const uint8_t *rgbi)
