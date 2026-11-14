@@ -39,11 +39,11 @@ import time
 from pathlib import Path
 
 P_TBX_DCPEXT_CONNECT = 0x1402
-RESULT_VERSION = 4
-ACCEPTED_VERSIONS = (3, 4)  # v3 = image 709b939f (S1c2), v4 = 9f5876e8+ (flags)
+RESULT_VERSION = 5
+ACCEPTED_VERSIONS = (3, 4, 5)  # v3 709b939f (S1c2), v4 9f5876e8, v5 e849f8d2+ (call log)
 F_SERVE_CALLS_IN_WAIT = 1
 
-# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 38 little-endian words (v4).
+# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 63 little-endian words (v5).
 FIELDS = (
     ("version", "I"), ("stage", "I"), ("error", "i"), ("pipe", "I"),
     ("atc_instance", "I"), ("dcp_output", "I"), ("max_lanes", "I"),
@@ -61,14 +61,29 @@ FIELDS = (
     ("t_connect_us", "I"), ("t_request_done_us", "I"), ("t_hpd_done_us", "I"),
     ("t_activate_us", "I"), ("t_rate_us", "I"),
     ("flags", "I"), ("calls_served_in_wait", "I"),
-)
+    ("call_count", "I"),
+) + tuple(("call_log_%d" % i, "I") for i in range(24))
+CALL_LOG_LEN = 24
+# m1n1 src/dcp/dptx_port_ep.h enum dptx_apcall
+AP_CALL_NAMES = (
+    "ACTIVATE", "DEACTIVATE", "GET_MAX_DRIVE_SETTINGS", "SET_DRIVE_SETTINGS",
+    "GET_DRIVE_SETTINGS", "WILL_CHANGE_LINK_CONFIG", "DID_CHANGE_LINK_CONFIG",
+    "GET_MAX_LINK_RATE", "GET_LINK_RATE", "SET_LINK_RATE", "GET_MAX_LANE_COUNT",
+    "GET_ACTIVE_LANE_COUNT", "SET_ACTIVE_LANE_COUNT", "GET_SUPPORTS_DOWN_SPREAD",
+    "GET_DOWN_SPREAD", "SET_DOWN_SPREAD", "GET_SUPPORTS_LANE_MAPPING", "SET_LANE_MAP",
+    "GET_SUPPORTS_HPD", "FORCE_HOTPLUG_DETECT", "INACTIVE_SINK_DETECTED",
+    "SET_TILED_DISPLAY_HINTS", "DEVICE_NOT_RESPONDING", "DEVICE_BUSY_TIMEOUT",
+    "DEVICE_NOT_STARTED")
+LINK_CONFIG_CALLS = {"WILL_CHANGE_LINK_CONFIG", "DID_CHANGE_LINK_CONFIG", "SET_LINK_RATE",
+                     "SET_ACTIVE_LANE_COUNT"}
+LINK_CONFIG_WINDOW_US = 2_000_000  # Asahi dcp.c DPTX_CONNECT_TIMEOUT (2 s after REQUEST_DISPLAY)
 NO_TIME = 0xFFFFFFFF
 BOOT_BUDGET_S = 5      # m1n1 TBX_DCPEXT_BOOT_BUDGET_MS
 DEADLINE_SLACK_S = 2   # m1n1 op deadline = boot budget + pump + 2 s
 HOST_MARGIN_S = 15
 RESULT_FMT = "<" + "".join(f for _, f in FIELDS)
 RESULT_SIZE = struct.calcsize(RESULT_FMT)
-V3_WORDS = 36
+WORDS_BY_VERSION = {3: 36, 4: 38, 5: 63}
 
 STAGES = ("NONE", "CONFIG", "POWER", "DART", "FW_MAP", "RTKIT", "AFK", "PHY",
           "ENDPOINTS", "CONNECT", "HPD", "PUMP", "DONE")
@@ -76,11 +91,20 @@ STAGE_DONE = STAGES.index("DONE")
 
 
 def decode(raw: bytes) -> dict:
-    raw = bytes(raw[:RESULT_SIZE])
-    if struct.unpack_from("<I", raw)[0] == 3:  # v3 has no flags/calls_served words
-        raw = raw[:4 * V3_WORDS] + bytes(RESULT_SIZE - 4 * V3_WORDS)
+    raw = bytes(raw[:RESULT_SIZE]).ljust(RESULT_SIZE, b"\0")
+    words = WORDS_BY_VERSION.get(struct.unpack_from("<I", raw)[0], len(FIELDS))
+    raw = raw[:4 * words] + bytes(RESULT_SIZE - 4 * words)  # older blocks: missing words = 0
     vals = struct.unpack(RESULT_FMT, raw)
     out = {name: v for (name, _), v in zip(FIELDS, vals)}
+    calls = []
+    for i in range(min(out["call_count"], CALL_LOG_LEN)):
+        w = out.pop("call_log_%d" % i)
+        idx = w >> 24
+        calls.append({"call": AP_CALL_NAMES[idx] if idx < len(AP_CALL_NAMES) else "IDX_%d" % idx,
+                      "t_us": (w & 0xFFFFFF) * 10})
+    for i in range(CALL_LOG_LEN):
+        out.pop("call_log_%d" % i, None)
+    out["calls"] = calls
     out["stage_name"] = STAGES[out["stage"]] if out["stage"] < len(STAGES) else "?"
     return out
 
@@ -139,15 +163,52 @@ def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
         "ap_link_rate": r["rate_calls"] > 0 and r["rate_ret"] == 0,
         "iboot_hpd_with_modes": r["ib_hpd"] == 1 and r["ib_timing_modes"] > 0,
     }
+    names = [c["call"] for c in r["calls"]]
+    has_log = r["version"] >= 5
+    any_calls = bool(names) if has_log else (r["activate_calls"] or r["lane_calls"] or r["rate_calls"])
+    link_cfg = (bool(LINK_CONFIG_CALLS & set(names)) if has_log
+                else bool(r["lane_calls"] or r["rate_calls"]))
     if problems:
         outcome = "FAIL"
     elif observed["iboot_hpd_with_modes"]:
         outcome = "CONNECT_AUX_MODES"
-    elif observed["ap_link_rate"] or observed["ap_activate"]:
-        outcome = "CONNECT_AP_CALLS"
+    elif link_cfg:
+        outcome = "CONNECT_LINK_CONFIG"
+    elif any_calls:
+        outcome = "CONNECT_ACTIVATE_ONLY"  # EXP2418/EXP2427: ACTIVATE (after the wait), nothing more
     else:
         outcome = "CONNECT_NO_AUX"
+    observed["calls"] = r["calls"]
+    # verdict = op/protocol checkpoint; the hypothesis is judged by outcome
     return ("PASS" if not problems else "FAIL"), problems, observed, outcome
+
+
+def s1c3_checks(r: dict) -> dict:
+    """S1c3 expectations (HARDWARE_PLAN TBX-S1c3): with AP calls answered
+    inside the wait, REQUEST_DISPLAY returns 0; at least one call was served
+    inside a wait; link configuration completes - first SET_ACTIVE_LANE_COUNT
+    with lanes > 0, Asahi's linkcfg_completion (dptxep.c:334) - within 2 s of
+    REQUEST_DISPLAY's return (Asahi dcp.c:358/387); then iBoot HPD with modes."""
+    lane_t = next((c["t_us"] for c in r["calls"] if c["call"] == "SET_ACTIVE_LANE_COUNT"), None)
+    req_t = None if r["t_request_done_us"] == NO_TIME else r["t_request_done_us"]
+    within = (lane_t is not None and req_t is not None and r["last_lanes"] > 0
+              and lane_t - req_t <= LINK_CONFIG_WINDOW_US)
+    checks = {
+        "request_display_ok": r["request_ret"] == 0,
+        "served_inside_wait": r["calls_served_in_wait"] >= 1,
+        "link_config_within_2s": within,
+        "modes": r["ib_hpd"] == 1 and r["ib_timing_modes"] > 0,
+        "order": [c["call"] for c in r["calls"]],
+    }
+    if not checks["served_inside_wait"] and not checks["request_display_ok"]:
+        checks["verdict"] = "REJECTED: no AP call arrived inside the wait"
+    elif checks["request_display_ok"] and not checks["link_config_within_2s"]:
+        checks["verdict"] = "REJECTED: REQUEST_DISPLAY completes but no link configuration within 2 s"
+    elif checks["request_display_ok"] and checks["link_config_within_2s"]:
+        checks["verdict"] = "CONFIRMED" + (" (modes)" if checks["modes"] else " (no modes yet)")
+    else:
+        checks["verdict"] = "INCONCLUSIVE: calls served but REQUEST_DISPLAY still failed"
+    return checks
 
 
 DISPLAY_TYPES = ("display-subsystem", "ext-display-subsystem")
@@ -235,7 +296,8 @@ def finish(pending: dict, request_ret, raw: bytes, after: dict) -> dict:
                         "recovery boot)" % guard["changed_count"])
         v, outcome = "FAIL", "FAIL"
     atc = pending["atc_instance"]
-    return {"port": pending["port"], "pipe": pending["pipe"], "atc_instance": atc,
+    extra = {"s1c3": s1c3_checks(r)} if r["flags"] & F_SERVE_CALLS_IN_WAIT else {}
+    return {**extra, "port": pending["port"], "pipe": pending["pipe"], "atc_instance": atc,
             "request_ret": request_ret, "buffer": pending.get("buffer"),
             "remote_port_word": "0x%04x" % remote_port_word(0, atc, pending["die"]),
             "expected_lanes": pending["expected_lanes"], "result": r, "observed": observed,
@@ -280,7 +342,7 @@ def main(argv) -> int:
     ap.add_argument("--s1b-json", default=None, help="default .local/tbx/TBX-S1b/port<N>.json")
     ap.add_argument("--pump-ms", type=int, default=3000)
     ap.add_argument("--serve-ap-calls", action="store_true",
-                    help="flags bit 0: answer AP calls inside AFK command waits (image 9f5876e8+)")
+                    help="flags bit 0: answer AP calls inside AFK command waits (image e849f8d2+)")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--recover", action="store_true",
                     help="read-only: finish from <output>.pending.json after a host timeout")

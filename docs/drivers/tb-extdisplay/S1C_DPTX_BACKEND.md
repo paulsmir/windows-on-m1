@@ -460,7 +460,20 @@ with modes. If it still shows only ACTIVATE, the next variable is item 1:
 answer parked AP calls inside the command wait (an m1n1 AFK change, with
 the panel proof).
 
-### 3.10 Prepared next variable: answering AP calls inside the AFK wait (m1n1 9f5876e8)
+### 3.9a EXP2427 (TBX-S1c2) result
+
+* The route op PASSed (base 0x50304c000, 19 steps); the guard was clean.
+* The connect picture was unchanged from EXP2418: echo 0x8010 `unk` 0,
+  REQUEST_DISPLAY -110, one ACTIVATE, no lane-count or link-rate call.
+* The v3 timing confirms 3.9 item 1:
+  * CONNECT at 141.65 ms;
+  * REQUEST_DISPLAY timed out at 641.84 ms;
+  * ACTIVATE answered at 642.10 ms, 0.26 ms after the wait ended.
+* So the route is excluded as the cause, and S1c3 is next. The tool's
+  outcome names are now split: `CONNECT_ACTIVATE_ONLY` is separate from
+  `CONNECT_LINK_CONFIG`.
+
+### 3.10 Next variable: answering AP calls inside the AFK wait (m1n1 9f5876e8, call log e849f8d2)
 
 * **Windows contract:** none (proxy-only).
 * **Hardware/firmware contract:** the DCP firmware may make AP calls on the
@@ -495,6 +508,10 @@ the panel proof).
   * a second AP call arriving while one is being answered: it is handled
     in the next loop iteration, and the deferred slot is no longer
     involved for this endpoint.
+* **Measurement (e849f8d2):** the DPTX port endpoint logs its first 24
+  AP calls with time stamps (result v5), so S1c3 records the real call
+  order. The expected sequence and its sources are in HARDWARE_PLAN
+  TBX-S1c3.
 * **PORTABILITY:** independent of SoC and firmware version; any endpoint
   can opt in.
 

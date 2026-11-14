@@ -527,74 +527,118 @@ WHY THIS HYPOTHESIS:
   crossbar). Then the ordinary recovery boot with the panel check, as in
   S1c.
 
-## TBX-S1c3 - answer AP calls inside the AFK command wait (contingent; proxy, no guest)
+## TBX-S1c3 - answer AP calls inside the AFK command wait (proxy, no guest)
 
-Prepared offline; runs only if TBX-S1c2 rejects the route hypothesis
-(only ACTIVATE again, no lane-count or link-rate call, no modes), or if
-S1c2's v3 timing shows ACTIVATE parked inside the REQUEST_DISPLAY wait and
-link training still missing.
+Next proxy slot after EXP2427 (S1c2: route PASS, connect picture
+unchanged, so the route is ruled out as the cause).
 
 * Hypothesis: when m1n1 answers the firmware's AP calls while
-  CONNECT/REQUEST_DISPLAY/SET_HPD wait for their replies (instead of
-  parking them until the 500 ms timeout), REQUEST_DISPLAY completes and the
-  firmware proceeds to link training (lane-count and link-rate calls).
+  CONNECT/REQUEST_DISPLAY/SET_HPD wait for their replies, REQUEST_DISPLAY
+  completes and the firmware goes on to configure the link.
 
 WHY THIS HYPOTHESIS:
-1. EXP2418: REQUEST_DISPLAY -110 (m1n1 `afk.c:744`, 500 ms) with exactly
-   one ACTIVATE answered afterwards. m1n1 parks non-reply messages during a
-   command wait (`afk.c:671-674`) and answers them only in `afk_epic_work`.
-2. Asahi handles received messages independently of an outstanding command
+1. EXP2427 timing: CONNECT at 141.65 ms, REQUEST_DISPLAY timed out at
+   641.84 ms (m1n1 `afk.c:744`, 500 ms), ACTIVATE answered at 642.10 ms,
+   0.26 ms after m1n1 stopped waiting. The call had been parked in the
+   deferred slot during the wait (`afk.c:671-674`).
+2. EXP2418 and EXP2427 show the same picture with and without the
+   crossbar route (route PASS, guard clean), so the route is not the
+   missing piece.
+3. Asahi answers received calls independently of an outstanding command
    (`afk.c` work queue, `afk_recv_handle_std_service`, `afk_send_command`
-   waiting at 951). That is the working driver's model.
-3. To be filled from S1c2: its timing (`t_activate_us` within
-   [`t_connect_us`, `t_request_done_us`]) and its rejection of the route as
-   the only missing piece.
+   waiting at 951) and ignores the REQUEST_DISPLAY return (`dcp.c:383`).
 
-* Single variable (against the S1c2 session): op 0x1402 with flags bit 0
-  (`--serve-ap-calls`), set only on the external pipe's DPTX port endpoint.
-  The route (0x1403) stays exactly as in S1c2.
-* Image: m1n1 `tbx/afk-apcall` 9f5876e8 = c8797f2f (709b939f + a test) +
-  the AFK opt-in. The executor rebuilds with the bench flags and checks
-  `git diff 709b939f..9f5876e8`. Expected files: `src/afk.{c,h}`,
-  `src/afk_wait_policy.{c,h}`, `src/dcp/dptx_port_ep.{c,h}`,
-  `src/tbx_dcpext.{c,h}`, `src/proxy.c`, `Makefile`,
-  `3rdparty_licenses/NOTICE.asahi-afk`, `tests/afk_wait_policy_test.c`,
-  `tests/tbx_dpxbar_plan_test.c`, `tests/run_host_tests.sh`.
-  * Local reference macho (clean build, BUILD_TAG "9f5876e8", reused
+* Single variable (against the EXP2427 session): op 0x1402 with flags
+  bit 0 (`--serve-ap-calls`), on the external pipe's DPTX port endpoint
+  only. The route (0x1403) and everything else as in S1c2.
+* Image: m1n1 `tbx/afk-apcall` e849f8d2 = c8797f2f (709b939f + a test) +
+  9f5876e8 (AFK opt-in) + e849f8d2 (AP-call log, diagnostic only).
+  * The executor rebuilds with the bench flags and checks
+    `git diff 709b939f..e849f8d2`. Expected files: `src/afk.{c,h}`,
+    `src/afk_wait_policy.{c,h}`, `src/dcp/dptx_port_ep.{c,h}`,
+    `src/tbx_dcpext.{c,h}`, `src/proxy.c`, `Makefile`,
+    `3rdparty_licenses/NOTICE.asahi-afk`, `tests/afk_wait_policy_test.c`,
+    `tests/tbx_dpxbar_plan_test.c`, `tests/run_host_tests.sh`.
+  * If the executor already rebuilt 9f5876e8: e849f8d2 adds only the call
+    log (dptx_port_ep, tbx_dcpext). Without it, the expected order below
+    can be checked only through the counters.
+  * Local reference macho (clean build, BUILD_TAG "e849f8d2", reused
     librust.a):
-    `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c3/m1n1-tbx-s1c3-9f5876e8.macho`,
-    sha256 180d110840edd3d4de3006ba5d8d4983308322d666636526301b7178cda912a1.
+    `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c3/m1n1-tbx-s1c3-e849f8d2.macho`,
+    sha256 69934d4ab68d2164b1bdcd3b55192c003153bf00a97feecc524d13adbaff7331.
   * Panel proof: `dcp.o`, `display.o`, `rtkit.o`, `dcp_iboot.o`,
-    `dpav_ep.o` and `system_ep.o` disassemble identically to 709b939f. In
-    `afk.o` only `afk_epic_command_backend_poll_one` gains the guarded
-    branch; two accessors are added; everything else is `__LINE__`
-    constants or section order.
-  * With the flag off (the default, and every panel endpoint), the wait
-    policy equals the old rule for all message types
-    (`afk_wait_policy_test`, exhaustive).
+    `dpav_ep.o` and `system_ep.o` disassemble identically to 709b939f.
+    `afk.o` differs only in the guarded branch, two accessors and
+    `__LINE__` constants, and is identical between 9f5876e8 and e849f8d2.
+    The flag-off policy equals the old rule (exhaustive
+    `afk_wait_policy_test`).
 * Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
-  02bfcda0ff518af65fe41b8d0ef2a8ee4cacf07f28ed20a15408721335669435
-  (result v4; it still decodes v3). Without `--serve-ap-calls` it sends the
-  same 5-argument request as for S1c2.
-* Order: as S1c2, steps 1-4 (S0c, S1b precondition, route). Then step 5
-  with `--serve-ap-calls -o .local/tbx/TBX-S1c3/connect.json`, then the
-  port controller read and the recovery boot with the panel check.
-* Allowed writes: as S1c2. The only difference is that AP-call answers
-  (NOTIFY_ACK on the dptx-port endpoint) are sent during command waits
-  instead of after them. The ATC PHY is still touched only by
-  SET_LINK_RATE.
-* Time bounds: as S1c (RTKit deadline). Answering inside the wait runs the
-  same handlers as the pump.
-* Expected checkpoint: REQUEST_DISPLAY returns 0 (no -110),
-  `calls_served_in_wait` >= 1, and lane-count/link-rate calls (`t_rate_us`
-  set), ideally iBoot HPD with modes.
-* Failure criterion: REQUEST_DISPLAY still -110 with
-  `calls_served_in_wait` 0 (no AP call arrived during the wait: the
-  hypothesis is wrong), or calls served but still no link training. Also a
-  proxy loss or a guard stop.
-* Evidence: `route.json`, `connect.json` (v4: flags,
-  `calls_served_in_wait`, timing), the console.
-* Recovery: as S1c2.
+  08120dea2d659e0a00f92f700b60834838320b9bfaeb7922f00d18ef36922ecb.
+  * Result v5: flags, `calls_served_in_wait`, `call_count` and the first
+    24 AP calls with time stamps (10 µs).
+  * Outcomes: `CONNECT_NO_AUX` / `CONNECT_ACTIVATE_ONLY` /
+    `CONNECT_LINK_CONFIG` / `CONNECT_AUX_MODES`.
+  * With `--serve-ap-calls` an `s1c3` block judges the expectations below.
+  * Without the flag it sends the old 5-argument request; v3/v4 blocks
+    still decode.
+* Order: as S1c2, steps 1-4 (S0c, S1b precondition, route PASS). Step 5:
+  `stage1c_dcpext_connect.py --port 1 --s1b-json .local/tbx/TBX-S1c3/s1b-precondition.json --pump-ms 3000 --serve-ap-calls -o .local/tbx/TBX-S1c3/connect.json`
+  (after an exit 3, the same command with `--recover`). Then the port
+  controller read, then the recovery boot with the panel check.
+* Allowed writes: as S1c2. The AP-call answers (NOTIFY_ACK on the
+  dptx-port endpoint) are sent during command waits instead of after them.
+  The ATC PHY is touched only by SET_LINK_RATE.
+* Expected result, in order. Each point is labelled by where it comes
+  from.
+  1. **REQUEST_DISPLAY returns 0** before m1n1's 500 ms AFK window ends
+     (`t_request_done_us` - `t_connect_us` < 500 ms), with
+     `calls_served_in_wait` >= 1. ACTIVATE is answered inside the wait
+     (`t_activate_us` < `t_request_done_us`).
+     *Source: EXP2427 timing plus `afk.c` above. How long the firmware
+     needs after the answer is unmeasured.*
+  2. **Link configuration within 2 s** after REQUEST_DISPLAY returns. The
+     completion point is the first SET_ACTIVE_LANE_COUNT with lanes > 0
+     (here 2, pin D).
+     *Source: Asahi completes `linkcfg_completion` there (`dptxep.c:334`)
+     and waits up to `DPTX_CONNECT_TIMEOUT` = 2 s after REQUEST_DISPLAY
+     (`dcp.c:358`, `:387`).*
+  3. **The calls around it.**
+     * *Source-backed membership:* WILL_CHANGE_LINK_CONFIG resets the
+       pending lane/rate/voltage settings (`dptxep.c:355-364`);
+       SET_LINK_RATE (1620/2700/5400/8100) and SET_ACTIVE_LANE_COUNT
+       follow; DID_CHANGE_LINK_CONFIG closes the change (`dptxep.c:367-373`).
+       GET_MAX_LINK_RATE and GET_MAX_LANE_COUNT (answer 2) are the
+       queries; GET/SET_DRIVE_SETTINGS occur on USB-C DP alt mode with 2
+       lanes (`dptxep.c:192-195` comment: "seeing 2 for USB-C dp alt mode").
+     * *Hypothesis (order between them, no primary trace):* ACTIVATE →
+       GET_MAX_LINK_RATE / GET_MAX_LANE_COUNT / GET_SUPPORTS_* →
+       WILL_CHANGE_LINK_CONFIG → SET_LINK_RATE → SET_ACTIVE_LANE_COUNT →
+       GET/SET_DRIVE_SETTINGS (training) → DID_CHANGE_LINK_CONFIG.
+       The call log records the real order.
+     * *Not an AP call:* there is no set_power. Display power is the
+       host's iBoot SET_POWER, not used in this step. HPD is the host's
+       SET_HPD; our op sends it right after REQUEST_DISPLAY, whereas
+       Asahi sends it after link configuration (`dcp.c:399`). That is a
+       known difference and kept as is (single variable).
+  4. **iBoot HPD with modes** after the 3 s pump: desired, not required
+     for CONFIRMED.
+* Verdict (`s1c3.verdict` in the JSON):
+  - `CONFIRMED`: REQUEST_DISPLAY 0 and link configuration within 2 s.
+    Recorded as "(modes)" or "(no modes yet)".
+  - `REJECTED: no AP call arrived inside the wait`: REQUEST_DISPLAY still
+    -110 with `calls_served_in_wait` 0. The parked-call hypothesis is wrong
+    for this firmware state.
+  - `REJECTED: REQUEST_DISPLAY completes but no link configuration within
+    2 s`: the next candidates are the SET_HPD timing (Asahi order) and the
+    IOMFB endpoint (S1C_DPTX_BACKEND 3.9, items 3 and 4).
+  - `INCONCLUSIVE`: calls served but REQUEST_DISPLAY still failed. Record
+    the call log and return to the analysis.
+  - Also a stop: proxy loss, a guard stop, or a stage error.
+* Evidence: `route.json`; `connect.json` (v5: flags,
+  `calls_served_in_wait`, call log, timing, the `s1c3` block); the
+  console; the port-controller snapshot.
+* Recovery: as S1c2 (`p.reboot()`, then the recovery boot with the panel
+  check).
 
 ---
 

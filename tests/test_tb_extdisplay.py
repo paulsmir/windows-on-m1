@@ -512,7 +512,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         self.assertEqual(calls, [(0x1402, 0, 1, 3000, 0x10000)])
         self.assertEqual(out["remote_port_word"], "0x8010")
         self.assertEqual(out["verdict"], "PASS")
-        self.assertEqual(out["outcome"], "CONNECT_AP_CALLS")
+        self.assertEqual(out["outcome"], "CONNECT_LINK_CONFIG")
         self.assertTrue(out["observed"]["ap_link_rate"])
         self.assertFalse(out["observed"]["iboot_hpd_with_modes"])
 
@@ -533,7 +533,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
             connect_ret=-1, connect_resp_unk=0, request_ret=-110, lane_calls=0, last_lanes=0,
             rate_calls=0, last_rate_mbps=0, t_rate_us=0xFFFFFFFF, t_activate_us=4900)
         out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000, **self._guard())
-        self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_AP_CALLS"))
+        self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_ACTIVATE_ONLY"))
         self.assertTrue(out["observed"]["activate_after_request_timeout"])
         self.assertIsNone(out["observed"]["t_rate_us"])
         s1c, request, readmem, alloc, _ = self._fake(request_ret=-5)
@@ -578,12 +578,48 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
                 self.S1B, 3000, **self._guard())
         self.assertEqual(len(sent[0]), 5)  # same call as the S1c2 image expects
 
+    def _v5(self, calls, **over):
+        from tb_extdisplay import stage1c_dcpext_connect as s1c
+        vals = {name: 0 for name, _ in s1c.FIELDS}
+        vals.update(version=5, stage=s1c.STAGE_DONE, atc_instance=1, dcp_output=1, max_lanes=2,
+                    connect_sent_target=0x8010, connect_resp_target=0x8010, flags=1,
+                    t_connect_us=140000, t_request_done_us=141000, t_hpd_done_us=141500,
+                    t_activate_us=140500, t_rate_us=0xFFFFFFFF, call_count=len(calls))
+        for i, (name, t_us) in enumerate(calls):
+            vals["call_log_%d" % i] = s1c.AP_CALL_NAMES.index(name) << 24 | (t_us // 10)
+        vals.update(over)
+        return s1c, s1c.decode(struct.pack(s1c.RESULT_FMT, *[vals[n] for n, _ in s1c.FIELDS]))
+
+    def test_s1c3_expectation_confirmed_and_rejected(self):
+        seq = [("ACTIVATE", 140500), ("GET_MAX_LINK_RATE", 150000), ("GET_MAX_LANE_COUNT", 150100),
+               ("WILL_CHANGE_LINK_CONFIG", 160000), ("SET_LINK_RATE", 160100),
+               ("SET_ACTIVE_LANE_COUNT", 160200), ("GET_DRIVE_SETTINGS", 161000),
+               ("DID_CHANGE_LINK_CONFIG", 170000)]
+        s1c, r = self._v5(seq, calls_served_in_wait=1, lane_calls=1, last_lanes=2, rate_calls=1)
+        self.assertEqual([c["call"] for c in r["calls"]][:2], ["ACTIVATE", "GET_MAX_LINK_RATE"])
+        self.assertEqual(r["calls"][5]["t_us"], 160200)
+        chk = s1c.s1c3_checks(r)
+        self.assertEqual(chk["verdict"], "CONFIRMED (no modes yet)")
+        self.assertEqual(s1c.verdict(r, 2)[3], "CONNECT_LINK_CONFIG")
+        # EXP2427 shape with the flag: nothing served, still -110
+        s1c, r = self._v5([("ACTIVATE", 642100)], request_ret=-110)
+        self.assertTrue(s1c.s1c3_checks(r)["verdict"].startswith("REJECTED: no AP call"))
+        self.assertEqual(s1c.verdict(r, 2)[3], "CONNECT_ACTIVATE_ONLY")
+        # served, REQUEST_DISPLAY ok, but no link configuration
+        s1c, r = self._v5([("ACTIVATE", 140500)], calls_served_in_wait=1)
+        self.assertTrue(s1c.s1c3_checks(r)["verdict"].startswith("REJECTED: REQUEST_DISPLAY completes"))
+        # link configuration too late (> 2 s after REQUEST_DISPLAY returned)
+        s1c, r = self._v5([("ACTIVATE", 140500), ("SET_ACTIVE_LANE_COUNT", 2_500_000)],
+                          calls_served_in_wait=1, lane_calls=1, last_lanes=2)
+        self.assertFalse(s1c.s1c3_checks(r)["link_config_within_2s"])
+
     def test_v3_block_still_decodes(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
         vals = [0] * 36
         vals[0], vals[1] = 3, 12
         r = s1c.decode(struct.pack("<36I", *vals) + bytes(8))
-        self.assertEqual((r["version"], r["flags"], r["calls_served_in_wait"]), (3, 0, 0))
+        self.assertEqual((r["version"], r["flags"], r["calls_served_in_wait"], r["calls"]),
+                         (3, 0, 0, []))
 
     def test_host_timeout_exceeds_the_op_deadline(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
@@ -609,7 +645,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
     def test_result_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
-        self.assertEqual(s1c.RESULT_SIZE, 38 * 4)
+        self.assertEqual(s1c.RESULT_SIZE, 63 * 4)
         if not self.M1N1_HEADER.exists():
             self.skipTest("TBX m1n1 worktree not present")
         text = self.M1N1_HEADER.read_text()
@@ -621,7 +657,8 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         names = re.findall(r"^\s+[su]32 (\w+);", head, re.M)
         for line in re.findall(r"^\s+[su]32 ([\w, ]+);", tbody, re.M):
             names += [n.strip() for n in line.split(",")]
-        names += re.findall(r"^\s+[su]32 (\w+);", tail, re.M)
+        for name, count in re.findall(r"^\s+[su]32 (\w+)(?:\[(\d+)\])?;", tail, re.M):
+            names += ["%s_%d" % (name, i) for i in range(int(count))] if count else [name]
         self.assertEqual(names, [n for n, _ in s1c.FIELDS])
         stages = re.findall(r"TBX_DCPEXT_ST_(\w+) = (\d+)", text)
         self.assertEqual([n for n, _ in stages], list(s1c.STAGES))
