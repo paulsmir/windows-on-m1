@@ -166,6 +166,7 @@ enum kbdbl_display { KBDBL_DISPLAY_ON = 0, KBDBL_DISPLAY_DIMMED, KBDBL_DISPLAY_O
 
 struct kbdbl_state {
     uint32_t user_level;      /* persisted user/hotkey level, 0..255 */
+    int user_level_explicit;  /* set by the user (persisted value / IOCTL) */
     uint32_t host_level;      /* Dynamic Lighting (LampArray) level */
     int host_controlled;      /* 1 when AutonomousMode == 0 */
     int in_d0;                /* device in D0 */
@@ -251,7 +252,8 @@ int kbdbl_apply_range_update(struct kbdbl_state *state,
 int kbdbl_apply_control(struct kbdbl_state *state,
                         const uint8_t *buffer, size_t length);
 
-/* RGBI -> level for the fixed-colour lamp: the Intensity channel. */
+/* RGBI -> level: brightest colour channel scaled by Intensity (a white
+ * programmable lamp; Windows may encode its brightness slider either way). */
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i);
 
 #ifdef __cplusplus

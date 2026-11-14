@@ -143,6 +143,7 @@ void kbdbl_state_init(struct kbdbl_state *s, const struct kbdbl_config *c)
     if (!s)
         return;
     s->user_level = (c && c->default_level <= KBDBL_LEVEL_MAX) ? c->default_level : 0;
+    s->user_level_explicit = 0;
     s->host_level = 0;
     s->host_controlled = 0;
     s->in_d0 = 0;
@@ -163,6 +164,10 @@ uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
     if (s->display == KBDBL_DISPLAY_OFF)
         return 0;
     level = s->user_level > KBDBL_LEVEL_MAX ? KBDBL_LEVEL_MAX : s->user_level;
+    /* While Windows owns the lamp and the user never chose a level, the
+     * Dynamic Lighting slider spans the whole range (EXP2454). */
+    if (s->host_controlled && !s->user_level_explicit)
+        level = KBDBL_LEVEL_MAX;
     /* Windows Dynamic Lighting (HUTRR84 host control) scales the user level:
      * the Settings brightness slider and Fn+F5/F6 both act, and a user level
      * of 0 keeps the lamp off.  Validated on EXP2433: Windows takes control
@@ -439,14 +444,15 @@ int kbdbl_build_lamp_attributes(const struct kbdbl_geometry *g, uint16_t lamp_id
     put32(b + 11, g->depth_um / 2u);
     put32(b + 15, g->update_interval_us);  /* update latency */
     put32(b + 19, KBDBL_LAMP_PURPOSE_CONTROL);
-    /* HUTRR84 3.2.4: a FixedColor lamp (IsProgrammable = 0) has one colour
-     * given by the relative R/G/B level counts (equal = white) and is
-     * driven through the Intensity channel only. */
-    b[23] = 1;                             /* RedLevelCount   */
-    b[24] = 1;                             /* GreenLevelCount */
-    b[25] = 1;                             /* BlueLevelCount  */
+    /* HUTRR84 3.2.4: a programmable lamp with 255 levels per colour channel
+     * and 255 intensity levels.  EXP2454: as a FixedColor lamp (R/G/B level
+     * count 1) the Windows Dynamic Lighting slider reached the lamp only as
+     * on/off; the hardware is white, so brightness = max(R,G,B) x I. */
+    b[23] = KBDBL_INTENSITY_LEVELS;        /* RedLevelCount   */
+    b[24] = KBDBL_INTENSITY_LEVELS;        /* GreenLevelCount */
+    b[25] = KBDBL_INTENSITY_LEVELS;        /* BlueLevelCount  */
     b[26] = KBDBL_INTENSITY_LEVELS;        /* IntensityLevelCount */
-    b[27] = 0;                             /* IsProgrammable: fixed colour */
+    b[27] = 1;                             /* IsProgrammable */
     b[28] = 0;                             /* InputBinding: none (whole deck) */
     return KBDBL_OK;
 }
@@ -463,11 +469,13 @@ int kbdbl_parse_attr_request(const uint8_t *b, size_t length, uint16_t *lamp_id)
 
 uint32_t kbdbl_rgbi_to_level(uint8_t r, uint8_t g, uint8_t b, uint8_t i)
 {
-    /* FixedColor lamp: R/G/B are ignored (HUTRR84 3.4.1). */
-    (void)r;
-    (void)g;
-    (void)b;
-    return i;
+    uint32_t m = r;
+
+    if (g > m)
+        m = g;
+    if (b > m)
+        m = b;
+    return (m * i + KBDBL_LEVEL_MAX / 2u) / KBDBL_LEVEL_MAX;
 }
 
 static void record_report(struct kbdbl_state *s, uint8_t id, const uint8_t *rgbi)

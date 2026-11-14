@@ -144,6 +144,7 @@ static void test_state(void)
     CHECK(kbdbl_effective_level(&s, &c) == 90);
     c.idle_timeout_s = 30;
     s.keyboard_idle = 0;
+    s.user_level_explicit = 1;                   /* user chose 90 */
     s.host_controlled = 1;                       /* Dynamic Lighting owns it */
     s.host_level = 255;                          /* EXP2433: Windows sent 255 */
     CHECK(kbdbl_effective_level(&s, &c) == 90);  /* user level still decides */
@@ -156,6 +157,15 @@ static void test_state(void)
     s.keyboard_idle = 1;
     CHECK(kbdbl_effective_level(&s, &c) == 0);   /* idle-off in host mode too */
     s.keyboard_idle = 0;
+    /* EXP2454: no user choice -> the Windows slider spans the full range. */
+    s.user_level = 90;
+    s.user_level_explicit = 0;
+    s.host_level = 255;
+    CHECK(kbdbl_effective_level(&s, &c) == 255);
+    s.host_level = 128;
+    CHECK(kbdbl_effective_level(&s, &c) == 128);
+    s.host_controlled = 0;                       /* autonomous: default 90 */
+    CHECK(kbdbl_effective_level(&s, &c) == 90);
     s.display = KBDBL_DISPLAY_OFF;
     CHECK(kbdbl_effective_level(&s, &c) == 0);
     s.display = KBDBL_DISPLAY_ON;
@@ -316,20 +326,21 @@ static void test_reports(void)
         CHECK(kbdbl_parse_attr_request(req, 2, &id) == KBDBL_ESHORT);
     }
 
-    CHECK(b[23] == 1 && b[24] == 1 && b[25] == 1);    /* white */
-    CHECK(b[27] == 0);                                  /* FixedColor */
+    CHECK(b[23] == 255 && b[24] == 255 && b[25] == 255); /* graded colour */
+    CHECK(b[26] == 255 && b[27] == 1);                   /* programmable */
 
     kbdbl_state_init(&s, &c);
     s.in_d0 = 1;
+    s.user_level_explicit = 1;                   /* these vectors assume user 90 */
     {
         const uint8_t ctl_host[] = { 6, 0 }, ctl_auto[] = { 6, 1 }, bad[] = { 6, 2 };
-        const uint8_t multi[] = { 4, 1, 1, 0, 0, 0, 0, 0, 128 };
+        const uint8_t multi[] = { 4, 1, 1, 0, 0, 255, 255, 255, 128 };
         const uint8_t multi_rgb_ignored[] = { 4, 1, 0, 0, 0, 255, 0, 0, 40 };
         const uint8_t multi_none[] = { 4, 0, 1, 0, 0, 0, 0, 0, 0 };
         const uint8_t multi_two[] = { 4, 2, 1, 0, 0, 0, 0, 0, 10 };
         const uint8_t multi_bad_id[] = { 4, 1, 1, 1, 0, 0, 0, 0, 255 };
         const uint8_t multi_bad_flag[] = { 4, 1, 2, 0, 0, 0, 0, 0, 255 };
-        const uint8_t range[] = { 5, 1, 0, 0, 0, 0, 0, 0, 0, 200 };
+        const uint8_t range[] = { 5, 1, 0, 0, 0, 0, 255, 255, 255, 200 };
         const uint8_t range_bad[] = { 5, 1, 0, 0, 1, 0, 0, 0, 0, 200 };
         const uint8_t range_rev[] = { 5, 1, 1, 0, 0, 0, 0, 0, 0, 200 };
 
@@ -366,9 +377,12 @@ static void test_reports(void)
         CHECK(kbdbl_apply_control(&s, ctl_auto, sizeof(ctl_auto)) == KBDBL_OK);
         CHECK(kbdbl_effective_level(&s, &c) == 90);
     }
-    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 255);
+    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 0);
     CHECK(kbdbl_rgbi_to_level(255, 255, 255, 0) == 0);
-    CHECK(kbdbl_rgbi_to_level(9, 9, 9, 77) == 77);
+    CHECK(kbdbl_rgbi_to_level(255, 255, 255, 255) == 255);
+    CHECK(kbdbl_rgbi_to_level(128, 128, 128, 255) == 128);   /* slider via RGB */
+    CHECK(kbdbl_rgbi_to_level(255, 255, 255, 64) == 64);     /* slider via I */
+    CHECK(kbdbl_rgbi_to_level(10, 200, 30, 255) == 200);     /* colour -> brightest */
 }
 
 int main(void)

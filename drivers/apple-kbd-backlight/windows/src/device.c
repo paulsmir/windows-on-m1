@@ -331,8 +331,14 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
         KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
     kbdbl_state_init(&context->State, &context->Config);
     context->HardwareFault = FALSE;     /* a new start may retry once */
-    context->State.user_level = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
-        context->Config.default_level, KBDBL_LEVEL_MAX);
+    {
+        /* 0x100 = absent or invalid: the user never chose a level. */
+        ULONG persisted = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
+                                               KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
+        context->State.user_level_explicit = persisted <= KBDBL_LEVEL_MAX;
+        context->State.user_level = context->State.user_level_explicit ?
+            persisted : context->Config.default_level;
+    }
 
     ULONG pwm_windows = 0, ps_windows = 0;
 
@@ -618,8 +624,12 @@ VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             break;
         }
         WdfSpinLockAcquire(context->Lock);
+        /* A step from Windows-owned full range starts from what is lit. */
+        if (!context->State.user_level_explicit && context->State.host_controlled)
+            context->State.user_level = KBDBL_LEVEL_MAX;
         context->State.user_level = IoControlCode == IOCTL_KBDBL_SET_LEVEL ?
             (ULONG)value : kbdbl_step_level(context->State.user_level, value);
+        context->State.user_level_explicit = 1;
         context->State.keyboard_idle = 0;
         KbdblApplyLocked(context);
         WdfSpinLockRelease(context->Lock);
