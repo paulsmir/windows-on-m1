@@ -20,6 +20,9 @@ Code: m1n1 branch `tbx/bench-atc`, commit a2bb4c7b. Its parents:
   `AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1
   AGX_SCANOUT_TWO_LAYERS=1`.
 
+Follow-up commit 5327f103 adds the RTKit deadline and records the raw
+CONNECT reply (section 3.7); the S1c image is 5327f103.
+
 No `usb/port-dev` commit is needed; the USB line is not in this branch.
 The hardware step is TBX-S1c in `HARDWARE_PLAN.md`.
 
@@ -43,6 +46,18 @@ The hardware step is TBX-S1c in `HARDWARE_PLAN.md`.
   * `ports[1].dpphy_native` is DFP port 0 of `display-crossbar0`, parent
     `atc1-dpxbar`.
   * `pipes[0]` is `/arm-io/dcpext`, `dart-dcpext`, `dart-dispext0`.
+* Asahi Linux 77cb8f2 full tree, already in the local object store
+  `.local/reference/asahi-linux-asahi` (`git show HEAD:<path>`, nothing
+  downloaded):
+  * `drivers/mux/apple-display-crossbar.c` (`GPL-2.0-only OR MIT`);
+  * `drivers/gpu/drm/apple/dptxep.{c,h}` and `dcp.c` (DPTX connect, xbar
+    `mux_control_select`);
+  * `arch/arm64/boot/dts/apple/t8103.dtsi` (`atcphyN_xbar` nodes).
+* m1n1 `src/pmgr.c`, `src/dart.c`, `src/asc.c`, `src/rtkit.c`,
+  `src/afk.c`, `src/start.S` (`reboot`), `src/wdt.c`.
+* J313 ADT dump `.local/tbx/adt-wbt000.bin` (sha256 c1a1ac66…, another
+  boot than the contract's ADT; same node structure). PMGR closures are
+  from `tools/tb_extdisplay/pmgr_closure.py`.
 * Hardware result TBX-S1a `.local/tbx/TBX-S1a/services-rerun.json`: two
   `dcpdptx-port-epic` services and one `disp0-service`.
 
@@ -213,9 +228,101 @@ teardown, and its recovery is a proxy reboot.
     `hv_guest_cpu_state_test`.
   * `tests/test_tb_extdisplay.py`: 32 pass, including the result-layout
     check against the m1n1 header.
-* **Image.** The bench-flag macho has sha256
-  69e23bb599c2d383a70ad920e1e1b252dc57cd69bb883adafba164f34355c777. It was
-  built locally with the reused `librust.a`, so the executor rebuilds it.
+* **Image.** The bench-flag macho of a2bb4c7b had sha256
+  69e23bb599c2d383a70ad920e1e1b252dc57cd69bb883adafba164f34355c777.
+  Re-checked at 5327f103, the S1c image: `dcp.o` and `display.o` have the
+  same hashes, `rtkit.o` differs only by the added `rtkit_set_deadline`,
+  the host suite is unchanged (82 pass, the same 4 base failures), and
+  `test_tb_extdisplay` passes 34/34. Macho sha256
+  3390709afce58bf0c6dbeda5b86d7b5005608e7a4d3a655131f5ffac947eaac4. Both
+  were built locally with the reused `librust.a`, so the executor rebuilds.
+
+### 3.7 Architect review (2026-11-14): writes, reboot, hang points
+
+**(a) Every write op 0x1402 can cause.** J313 addresses are from the ADT
+(arm-io base 0x2_0000_0000).
+
+| Step | Target | Panel / other counterpart (not touched) |
+|---|---|---|
+| PMGR `pmgr_adt_power_enable("/arm-io/dcpext")` | target ACTIVE, parents first: `RMX` (78), `DISPEXT_FE` (85), `DISPEXT_CPU0` (87). Virtual, so no write: `DISPEXT0_CPU0-V`, `DP0/DP1-SOC-VNAX` | panel `dcp` = `RMX`, `DISP0_FE` (84), `DISP0_CPU0` (132). **`RMX` is shared**: the panel keeps it ACTIVE, so the write sets the target it already has. `ans`/`apcie` closures (`ANS2`, `IMX`, `APCIE`, `APCIE_ST`, `APCIE_GP`, `PCIE_REF`) are disjoint; `smc` has no clock-gates |
+| PMGR `pmgr_adt_power_enable("/arm-io/atc-phy1")` | `ATC1_USB_AON` (259), `ATC1_COMMON` (226); `AUSB1_AONUSB-V` virtual. All three are already ACTIVE after S1b (`usb-drd1` closure) | - |
+| PMGR reset `DISPEXT_CPU0` | only if a firmware segment had to be mapped (`fw_mappings_created` > 0), as in `dcp_init` | `DISP0_CPU0` |
+| `dart-dcpext` (0x27130c000, `mapper-dcpext` SID 0) | `ENABLED_STREAMS` bit 0; a TTBR only if iBoot left it invalid; `STREAM_SELECT`/`STREAM_COMMAND` TLB invalidate; page-table entries in RAM in its own `pt-region` and in m1n1 heap L2 tables | `dart-dcp` 0x23130c000 |
+| `dart-dispext0` (0x271304000, `mapper-dispext0` SID 0) | same kinds of writes. SID 4 (`mapper-dispext0-piodma`) is not initialised | `dart-disp0` 0x231304000, SID 0 and SID 4 (full-owner PIODMA) |
+| `dcpext` ASC (reg[0] 0x271c00000) | `CPU_CONTROL` (+0x44) start bit; A2I mailbox (+0x8000 block) | panel ASC 0x231c00000 |
+| RAM | m1n1 heap buffers (RTKit, AFK rings, EPIC tx/rx), mapped into `dart-dcpext` in the IOVA window vm_base + 0x1000_0000 .. + 0x2000_0000 | the panel's window is in `dart-dcp` |
+| ATC1 PHY | only `atcphy_dp_set_link_rate` from a SET_LINK_RATE AP call: ATC1 core / lpdptx regions, the same blocks S1b programs | ATC0 |
+| Firmware-side | the `dcpext` firmware drives its own blocks. `dispext0` lists two regions that `disp0` lists too (reg[4] 0x23b3d0000, reg[5] 0x23b738000); m1n1 never writes them. S1a booted the same firmware at the proxy | residual risk, firmware-owned |
+
+Not written by the op: any `disp0`/`dcp` register, DART or SID, dcp.c state
+(`dcp_pmgr_dev`, `dcp_die`, global `dcp`), PCIe, ANS, SMC (the
+`dp2hdmi`/SMC GPIO code of `dcp_hdmi_dptx_init` is not used), the HPM,
+and the crossbars. The PMGR claims are checked by the test
+`PmgrClosureTests` against the ADT dump.
+
+**(b) `p.reboot()` and an error mid-op.**
+* `P_REBOOT` calls m1n1 `reboot` (`start.S`), which ends in `wdt_reboot`:
+  watchdog alarm 0x100000 and `WDT_CTL` = 4, a full SoC reset. `dcpext`,
+  its DARTs and every PMGR domain are reset; iBoot runs again. Nothing of
+  the op survives.
+* The op does no explicit shutdown, on purpose. After `rtkit_boot` the
+  firmware may DMA into the RTKit, AFK and EPIC buffers at any time, so
+  freeing them could let it write into reused m1n1 heap. `dcp_shutdown`
+  follows the same rule ("failure retains every owner buffer/mapping").
+* The `dcpext` interrupts are not enabled in the proxy, so a firmware left
+  running only fills its own rings until the reboot.
+* The only clean-up inside is `dcp_ib_init`'s own EPIC shutdown if the
+  iBoot service fails.
+
+**(c) Hang points, now bounded.**
+
+| Wait | Bound |
+|---|---|
+| `pmgr_set_mode` poll | 10 ms each |
+| DART TLB invalidate poll | 100 µs |
+| `asc_send` | 200 ms (bounded mode: the op deadline) |
+| `rtkit_boot` HELLO / endpoint map | 1 s per message (bounded mode: the op deadline) |
+| `afk_epic_start_interface` first-message loop (dpav, dptx-port, iBoot) | **was unbounded** (`while (1)` until the endpoint's first message). Now bounded by `rtkit_set_deadline` (5327f103): `rtkit_recv` returns -1 after the deadline, `afk_epic_work` returns < 0, and the loop exits |
+| service announcements | 500 ms per endpoint |
+| `afk_epic_command` (CONNECT, REQUEST_DISPLAY, SET_HPD, GET_HPD) | 500 ms each |
+| pump | `pump_ms` (≤ 10 s) |
+| ATC `readl_poll_timeout` | bounded by its `timeout_us` |
+
+The op deadline is 5 s boot budget + `pump_ms` + 2 s, at most 17 s. When it
+expires the op returns with `deadline_hit` = 1. Bounded mode also makes
+RTKit quiet (no syslog or crash-log parsing), as in the lifecycle APIs. A
+firmware crash is still visible as a stage error.
+
+**CONNECT reply.** Asahi's `dptxport_connect` sends `unk` 0 and treats a
+reply `unk` other than 0 as a notice only; the target echo is its
+criterion. m1n1 C additionally requires `unk` 0x100 and returns -1
+otherwise. The op now records the sent word and the reply's target and
+`unk` (result v2), and the tool judges the echo by the Asahi rule. Asahi
+and m1n1 C use the same remote-port encoding (`core[3:0] | atc[7:4] |
+die[11:8] | bit 15`; `dptxep.h` `DCPDPTX_REMOTE_PORT_*`). So U5 is
+source-resolved for the C path; S1c confirms it on this firmware.
+
+**Display crossbar (U16).** Asahi's `apple-display-crossbar.c`, for
+`apple,t8103-display-crossbar` at `atcN-dpxbar` (0x50304c000 for ATC1;
+power domain `ps_atc1_usb`):
+* Probe writes `UNK_TUNABLE` (0xc00) = 0 on t8103.
+* Selecting DFP `dpphy` (mux 0) for UFP state s (dispext s >> 1, pipe
+  s & 1; J313 `n_ufp` = 2) sequences these registers:
+  * `OUT_N_CLK_EN` 0x48, `OUT_UNK_EN` 0x4c, `OUT_PCLK1_EN` 0x40,
+    `CROSSBAR_ATC_EN` 0x70 (bit 8 = dpphy);
+  * `CROSSBAR_MUX_CTRL` 0x60 (DPPHY_SELECT0/1 = s at bits 23:20 / 11:8);
+  * `FIFO_WR/RD_N_CLK_EN` 0x04/0x28, `FIFO_WR/RD_UNK_EN` 0x08/0x2c,
+    `FIFO_WR_DPTX_CLK_EN` 0x00, `FIFO_RD_PCLK1_EN` 0x20;
+  * `CROSSBAR_DISPEXT_EN` 0x50;
+  * finally a toggle of `FIFO_RD_PCLK1_EN` with a 10 µs gap (a hardware
+    quirk).
+* The DCP driver selects the mux at probe (`mux-index`) and points
+  `apple,dptx-phy` at the ATC instance. That is the order S1c's successor
+  would follow: the PHY in DP (S1b), the crossbar route, then CONNECT.
+* The ADT's `display-crossbar0` has no `reg`; it only names
+  `dispext0` → `atc0`/`atc1`.
+* Using this source needs a licence decision like D7 (MIT option). Until
+  then only facts are recorded, and no code exists.
 
 ### 3.5 Ownership
 
@@ -244,8 +351,8 @@ The panel proof is repeated for each of these.
 
 | Id | Unknown | Resolved by |
 |---|---|---|
-| U5 | whether the J313 `dcpext` firmware echoes the m1n1 C remote-port word | TBX-S1c `connect_ret` |
-| U16 | the display-crossbar route registers, and whether AUX reaches the sink without them (DESIGN section 4) | Asahi crossbar source (needs permission) or a macOS trace; S1c shows whether AP calls arrive anyway |
+| U5 | the m1n1 C and Asahi encodings agree (source); does this `dcpext` firmware echo it, and with which `unk`? | TBX-S1c `connect_resp_target` / `connect_resp_unk` |
+| U16 | the register sequence is now known from the local Asahi source (3.7). Open: the licence decision to use it, and whether AUX works without it | licence decision; S1c outcome `CONNECT_NO_AUX` vs `CONNECT_AP_CALLS` |
 | U3 | max link rate actually trained | AP-call trace (`last_rate_mbps`) at S1c/S1 |
 | U13 | ATC tunable/eFuse order | lane quality once a link trains |
 

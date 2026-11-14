@@ -263,11 +263,10 @@ WHY THIS HYPOTHESIS:
   85a73e90 (op 0x1400/0x1401), built with the bench flags
   (`AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1
   AGX_SCANOUT_TWO_LAYERS=1`); reference macho sha256 09383276…943274
-  (local build, reused librust.a; the executor rebuilds). TBX-S1c needs
-  the PHY in DP mode in the same boot, so the slot can run S1b and S1c in
-  one session on the S1c image a2bb4c7b (`tbx/bench-atc` + S1c commit):
-  for S1b it differs from 85a73e90 only in that op 0x1400 takes its PHY
-  object from the shared `atcphy_adt_get()` cache (same creation call).
+  (local build, reused librust.a; the executor rebuilds). Architect
+  decision 2026-11-14: S1b (EXP2415) runs alone on the executor-built
+  85a73e90 image (sha 39f8f023…); TBX-S1c is a separate slot on its own
+  image, which repeats S1b as its precondition.
 * Tool: `tools/tb_extdisplay/stage1b_atcphy_dp.py`, sha256
   ce46537fe0d862d173ac92e6c452d6cb833d82efd0d56a1f9c9cb7a147622e8f.
 * Order in one proxy session (operator: dock + monitor on port 1 / left-front):
@@ -323,51 +322,80 @@ WHY THIS HYPOTHESIS:
    `atcphy_dp_configure`; that is what the ATC backend implements
    (host test `dptx_phy_test`).
 
-* Single variable: one m1n1 request, P_TBX_DCPEXT_CONNECT (0x1402), in a
-  session where TBX-S1b has just returned PASS.
-* Image: m1n1 `tbx/bench-atc` a2bb4c7b = 85a73e90 + the S1c commit
-  (33 files vs bench 4215928f; panel objects `dcp.o`/`display.o`
-  disassemble identically), bench flags as S1b. Local reference macho
-  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c-a2bb4c7b.macho`,
-  sha256 69e23bb599c2d383a70ad920e1e1b252dc57cd69bb883adafba164f34355c777
-  (reused librust.a as S1b; the executor rebuilds and records its own hash).
+* Single variable: one m1n1 request, P_TBX_DCPEXT_CONNECT (0x1402). Slot
+  after the EXP2415 (S1b) verdict; in the S1c session, S1b is repeated
+  first as a precondition (same tool, same expected registers), not as a
+  second variable.
+* Image: m1n1 `tbx/bench-atc` 5327f103 = 85a73e90 + a2bb4c7b (backends,
+  op 0x1402) + 5327f103 (RTKit deadline, raw CONNECT reply), bench flags
+  as S1b. The executor rebuilds and checks `git diff 85a73e90..5327f103`
+  (expected files: `src/dcp/dptx_phy*.{c,h}`, `src/dcp/dptx_port_ep.{c,h}`,
+  `src/atcphy_adt.{c,h}`, `src/tbx_atc_proxy.c`, `src/tbx_dcpext.{c,h}`,
+  `src/display_ext.{c,h}`, `src/rtkit.{c,h}` (one added function),
+  `src/proxy.{c,h}`, `Makefile`, `tests/dptx_phy_test.c`,
+  `tests/dptx_phy_host_shim.h`, `tests/run_host_tests.sh`). Panel objects
+  `dcp.o`/`display.o` disassemble identically to 85a73e90; `rtkit.o`
+  differs only by `rtkit_set_deadline`. Local reference macho
+  `driver-tb-extdisplay-3a73cc/.local/tbx/TBX-S1c/m1n1-tbx-s1c-5327f103.macho`,
+  sha256 3390709afce58bf0c6dbeda5b86d7b5005608e7a4d3a655131f5ffac947eaac4
+  (reused librust.a; the executor records its own hash).
 * Tool: `tools/tb_extdisplay/stage1c_dcpext_connect.py`, sha256
-  ceb67789b9da0188da06a630f217f864ed20a91d549709382d59a83bdfff547a.
+  c683b1ef33ee7d7e108ff3dbe94659d062957f4966631706144d852104940cbb.
 * Order in one proxy session (dock + monitor on port 1 / left-front):
   1. chainload the S1c image;
   2. TBX-S0c with the USB session's tool -> port 1 attached;
-  3. TBX-S1b: `stage1b_atcphy_dp.py --port 1 --s0c-json <step 2> -o .local/tbx/TBX-S1b/port1.json` -> PASS;
-  4. `PYTHONPATH=<tbx m1n1>/proxyclient python3 tools/tb_extdisplay/stage1c_dcpext_connect.py --port 1 --pump-ms 3000 -o .local/tbx/TBX-S1c/port1.json`;
+  3. precondition: TBX-S1b `stage1b_atcphy_dp.py --port 1 --s0c-json <step 2> -o .local/tbx/TBX-S1c/s1b-precondition.json`;
+  4. only if step 3 is PASS: `PYTHONPATH=<tbx m1n1>/proxyclient python3 tools/tb_extdisplay/stage1c_dcpext_connect.py --port 1 --s1b-json .local/tbx/TBX-S1c/s1b-precondition.json --pump-ms 3000 -o .local/tbx/TBX-S1c/port1.json`;
   5. port controller read once more with the USB session's tool.
-* Allowed writes (all inside the one request): PMGR power-on of `dcpext`
-  and `atc-phy1` (already on after S1b); `dart-dcpext` / `dart-dispext0`
-  initialisation keeping iBoot's page tables, plus mappings of firmware
-  segments iBoot left unmapped (count reported; a PMGR reset of
-  `DISPEXT_CPU0` only if that count is non-zero, as dcp_init does); ASC
-  boot of `dcpext` (RTKit), endpoints 0x24 (dpav), 0x2a (dptx port), 0x23
-  (iBoot); EPIC calls CONNECT, REQUEST_DISPLAY, SET_HPD 1, iBoot GET_HPD;
-  AP-call answers, of which only SET_LINK_RATE writes PHY registers
-  (`atcphy_dp_set_link_rate` on ATC1's lpdptx/core regions). Not touched:
-  the panel `dcp`, `dart-dcp`, `dart-disp0`, dcp.c state, the display
-  crossbars (no route is programmed: U16), the port controller.
-* Expected checkpoint (exit 0, verdict PASS): stage DONE, `max_lanes` 2,
-  DFP field 1, CONNECT echoed (`connect_ret` 0), REQUEST_DISPLAY and
-  SET_HPD 0. Recorded, not required: AP calls (activate / lane count /
-  link rate) and iBoot HPD with modes; without the crossbar route the
-  sink's AUX may be unreachable, which would leave those at zero.
-* Failure criterion: request return < 0 with `stage` naming the first
-  failing step, CONNECT not echoed (U5: the next step then uses the
-  proxyclient word `unit | port << 4 | 1 << 8`), proxy loss, panel change,
-  or the dock detaching.
-* Evidence: `.local/tbx/TBX-S1c/port1.json` (decoded result block), m1n1
-  console with the "TBX: dcpext ..." lines and DPTX-PORT prints, the
-  step-5 snapshot.
-* Recovery: full proxy reboot (`p.reboot()`), then the usual AT_PROXY
-  recovery. The op does no teardown and refuses a second call (-1100).
-* Next, by outcome: echo + AP link rate + modes -> TBX-S1 (mode set and a
-  swap); echo without AP calls -> crossbar route (U16, needs the Asahi
-  display-crossbar source or a macOS ioreg/trace of `AppleT8103ATCDPXBAR`);
-  no echo -> U5 alternative encoding.
+* Precondition criterion: step 2 must show plug, DP and pin D, and step 3
+  must return PASS with the same registers as EXP2415 (crossbar 0x10/0x11,
+  lane mode 0x489/0x252, PHY_RESET_N). Otherwise do not run 0x1402: record
+  "precondition not met", reboot, stop the slot. The tool refuses itself
+  when the S1b JSON is not PASS or names another ATC instance.
+* Allowed writes: the complete list, with the proof that none touches
+  `disp0`, its DARTs or SIDs, PCIe, ANS or SMC, is in
+  `S1C_DPTX_BACKEND.md` section 3.7. In short:
+  * PMGR targets ACTIVE for `RMX` (shared with the panel, already ACTIVE),
+    `DISPEXT_FE`, `DISPEXT_CPU0`, `ATC1_USB_AON`, `ATC1_COMMON`;
+  * `dart-dcpext` (0x27130c000, SID 0) and `dart-dispext0` (0x271304000,
+    SID 0), plus page tables in their own `pt-region`;
+  * `dcpext` ASC/mailbox (0x271c00000);
+  * on the ATC1 PHY, only through SET_LINK_RATE.
+  
+  No crossbar register is written (U16).
+* Expected result, accepted outcomes (exit 0, verdict PASS when stage
+  DONE, no deadline, `max_lanes` 2, DFP field 1, CONNECT reply target ==
+  sent 0x8010, REQUEST_DISPLAY and SET_HPD 0):
+  - `CONNECT_NO_AUX`: no link-rate call, no modes. This is expected
+    without the crossbar route (U16): the firmware takes the connection,
+    but the sink's AUX is not reachable through an unrouted `atc1-dpxbar`.
+  - `CONNECT_AP_CALLS`: activate / lane count / link-rate calls arrive.
+  - `CONNECT_AUX_MODES`: iBoot HPD with modes.
+
+  The reply's `unk` and m1n1's `connect_ret` are recorded. m1n1 C requires
+  `unk` 0x100; Asahi sends 0 and accepts any value, so this is not a
+  criterion.
+* Failure criterion:
+  - request return < 0, with `stage` naming the first failing step;
+  - `deadline_hit` (RTKit deadline: 5 s boot budget + pump + 2 s);
+  - CONNECT not echoed (U5: next, the proxyclient word);
+  - proxy loss, a panel change, or the dock detaching.
+* Evidence: `.local/tbx/TBX-S1c/port1.json` (decoded result v2, outcome),
+  `s1b-precondition.json`, m1n1 console ("TBX: dcpext ..." line with
+  sent/resp/unk), the step-5 snapshot.
+* Recovery: `p.reboot()` is a watchdog SoC reset (m1n1 `reboot` ->
+  `wdt_reboot`), which resets `dcpext`, its DARTs and the PMGR domains;
+  then the usual AT_PROXY recovery. On an error mid-op nothing is torn
+  down on purpose (the firmware may still DMA into its buffers); the op
+  refuses a second call (-1100).
+* Next, by outcome:
+  - `CONNECT_NO_AUX`: the crossbar route step (U16). Asahi's
+    `drivers/mux/apple-display-crossbar.c` is already local (77cb8f2
+    object store, `GPL-2.0-only OR MIT`); using it needs the licence
+    decision.
+  - `CONNECT_AP_CALLS` / `CONNECT_AUX_MODES`: TBX-S1 (mode set and a
+    swap).
+  - No echo: the U5 alternative encoding.
 
 ---
 

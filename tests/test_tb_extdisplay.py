@@ -437,9 +437,10 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
     def _fake(self, **over):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
         vals = {name: 0 for name, _ in s1c.FIELDS}
-        vals.update(version=1, stage=s1c.STAGE_DONE, pipe=0, atc_instance=1, dcp_output=1,
+        vals.update(stage=s1c.STAGE_DONE, pipe=0, atc_instance=1, dcp_output=1,
                     max_lanes=2, pump_ms=3000, activate_calls=1, lane_calls=1, last_lanes=2,
-                    rate_calls=1, last_rate_mbps=5400)
+                    rate_calls=1, last_rate_mbps=5400, version=2,
+                    connect_sent_target=0x8010, connect_resp_target=0x8010)
         vals.update(over)
         raw = struct.pack(s1c.RESULT_FMT, *[vals[n] for n, _ in s1c.FIELDS])
         mem, calls = {}, []
@@ -464,15 +465,29 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         self.assertEqual(calls, [(0x1402, 0, 1, 3000, 0x10000)])
         self.assertEqual(out["remote_port_word"], "0x8010")
         self.assertEqual(out["verdict"], "PASS")
+        self.assertEqual(out["outcome"], "CONNECT_AP_CALLS")
         self.assertTrue(out["observed"]["ap_link_rate"])
         self.assertFalse(out["observed"]["iboot_hpd_with_modes"])
 
+    def test_connect_without_aux_is_an_accepted_outcome(self):
+        contract = json.loads(CONTRACT.read_text())
+        s1c, request, readmem, alloc, _ = self._fake(activate_calls=0, lane_calls=0, rate_calls=0,
+                                                     last_rate_mbps=0, connect_ret=-1,
+                                                     connect_resp_unk=0)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        # echo matches; m1n1's unk == 0x100 rule fails but Asahi's does not
+        self.assertEqual((out["verdict"], out["outcome"]), ("PASS", "CONNECT_NO_AUX"))
+        self.assertFalse(out["observed"]["m1n1_connect_rule_ok"])
+
     def test_failures_name_the_unknown(self):
         contract = json.loads(CONTRACT.read_text())
-        s1c, request, readmem, alloc, _ = self._fake(connect_ret=-1)
+        s1c, request, readmem, alloc, _ = self._fake(connect_resp_target=0x101)
         out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
         self.assertEqual(out["verdict"], "FAIL")
         self.assertIn("U5", " ".join(out["problems"]))
+        s1c, request, readmem, alloc, _ = self._fake(stage=8, error=-1, deadline_hit=1)
+        out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
+        self.assertIn("deadline", " ".join(out["problems"]))
         s1c, request, readmem, alloc, _ = self._fake(stage=7, error=-2, max_lanes=0)
         out = s1c.run(request, readmem, alloc, contract, 1, self.S1B, 3000)
         self.assertIn("stopped at PHY", " ".join(out["problems"]))
@@ -481,7 +496,7 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
 
     def test_result_layout_matches_m1n1_header(self):
         from tb_extdisplay import stage1c_dcpext_connect as s1c
-        self.assertEqual(s1c.RESULT_SIZE, 23 * 4)
+        self.assertEqual(s1c.RESULT_SIZE, 27 * 4)
         if not self.M1N1_HEADER.exists():
             self.skipTest("TBX m1n1 worktree not present")
         text = self.M1N1_HEADER.read_text()
@@ -489,10 +504,34 @@ class Stage1cDcpextConnectTests(unittest.TestCase):
         names = re.findall(r"^\s+[su]32 (\w+);", body, re.M)
         trace = (ROOT / ".local/m1n1-wt-tbx-atcphy/src/dcp/dptx_phy.h").read_text()
         tbody = trace[trace.index("struct dptx_phy_trace {"):trace.index("};", trace.index("struct dptx_phy_trace {"))]
+        head, tail = body.split("struct dptx_phy_trace trace;")
+        names = re.findall(r"^\s+[su]32 (\w+);", head, re.M)
         names += re.findall(r"^\s+[su]32 (\w+);", tbody, re.M)
+        names += re.findall(r"^\s+[su]32 (\w+);", tail, re.M)
         self.assertEqual(names, [n for n, _ in s1c.FIELDS])
         stages = re.findall(r"TBX_DCPEXT_ST_(\w+) = (\d+)", text)
         self.assertEqual([n for n, _ in stages], list(s1c.STAGES))
+
+
+class PmgrClosureTests(unittest.TestCase):
+    ADT = ROOT / ".local/tbx/adt-wbt000.bin"
+
+    def test_dcpext_shares_only_rmx_with_the_panel(self):
+        if not self.ADT.exists():
+            self.skipTest("J313 ADT dump not present")
+        from tb_extdisplay.pmgr_closure import report
+        r = report(self.ADT.read_bytes(), ["/arm-io/dcpext", "/arm-io/atc-phy1", "/arm-io/dcp",
+                                          "/arm-io/disp0", "/arm-io/ans", "/arm-io/apcie"])
+        ext = {(x["die"], x["id"]) for p in ("/arm-io/dcpext", "/arm-io/atc-phy1") for x in r[p]}
+        names = {x["name"] for p in ("/arm-io/dcpext", "/arm-io/atc-phy1") for x in r[p]}
+        panel = {(x["die"], x["id"]) for p in ("/arm-io/dcp", "/arm-io/disp0") for x in r[p]}
+        other = {(x["die"], x["id"]) for p in ("/arm-io/ans", "/arm-io/apcie") for x in r[p]}
+        shared = {x["name"] for x in r["/arm-io/dcp"] if (x["die"], x["id"]) in ext}
+        self.assertEqual(shared, {"RMX"})
+        self.assertFalse(ext & other)
+        self.assertIn("DISPEXT_CPU0", names)
+        self.assertNotIn("DISP0_CPU0", names)
+        self.assertTrue(ext - panel)
 
 
 class DocumentTests(unittest.TestCase):

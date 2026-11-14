@@ -31,9 +31,9 @@ import sys
 from pathlib import Path
 
 P_TBX_DCPEXT_CONNECT = 0x1402
-RESULT_VERSION = 1
+RESULT_VERSION = 2
 
-# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 23 little-endian words.
+# struct tbx_dcpext_result (m1n1 src/tbx_dcpext.h), 27 little-endian words.
 FIELDS = (
     ("version", "I"), ("stage", "I"), ("error", "i"), ("pipe", "I"),
     ("atc_instance", "I"), ("dcp_output", "I"), ("max_lanes", "I"),
@@ -44,6 +44,8 @@ FIELDS = (
     ("activate_calls", "I"), ("activate_ret", "i"), ("lane_calls", "I"),
     ("last_lanes", "I"), ("lane_ret", "i"), ("rate_calls", "I"),
     ("last_rate_mbps", "I"), ("rate_ret", "i"),
+    ("connect_sent_target", "I"), ("connect_resp_target", "I"), ("connect_resp_unk", "I"),
+    ("deadline_hit", "I"),
 )
 RESULT_FMT = "<" + "".join(f for _, f in FIELDS)
 RESULT_SIZE = struct.calcsize(RESULT_FMT)
@@ -65,32 +67,49 @@ def remote_port_word(core: int, atc: int, die: int) -> int:
     return (core & 0xF) | ((atc & 0xF) << 4) | ((die & 0xF) << 8) | (1 << 15)
 
 
-def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict]:
-    """Checkpoint = coprocessor up, ATC backend bound with the alt-mode lanes,
-    CONNECT echoed (U5 for the C encoding), REQUEST_DISPLAY and SET_HPD
-    accepted.  AP calls and iBoot HPD/modes are observations: without the
-    display-crossbar route (U16) the sink may not be reachable yet."""
+def verdict(r: dict, expected_lanes: int) -> tuple[str, list[str], dict, str]:
+    """Checkpoint = coprocessor up within the deadline, ATC backend bound
+    with the alt-mode lanes, CONNECT echoed (reply target == sent target,
+    the Asahi dptxep.c rule; the reply's unk is recorded, m1n1 C wants
+    0x100, Asahi sends 0 and accepts any), REQUEST_DISPLAY and SET_HPD
+    accepted.  Without the display-crossbar route (U16) the sink's AUX may
+    be unreachable, so "CONNECT without AUX" (no link-rate call, no modes)
+    is an accepted, informative outcome, not a failure."""
     problems = []
     if r["version"] != RESULT_VERSION:
         problems.append("result version %d" % r["version"])
+    if r["deadline_hit"]:
+        problems.append("RTKit deadline expired at %s" % r["stage_name"])
     if r["stage"] != STAGE_DONE:
         problems.append("stopped at %s (error %d)" % (r["stage_name"], r["error"]))
     if r["max_lanes"] != expected_lanes:
         problems.append("ATC backend lanes %d != alt-mode %d" % (r["max_lanes"], expected_lanes))
     if r["dcp_output"] != r["atc_instance"]:
         problems.append("DFP field %d != ATC instance %d" % (r["dcp_output"], r["atc_instance"]))
-    if r["connect_ret"] != 0:
-        problems.append("CONNECT not echoed (ret %d): U5, try the proxyclient encoding" % r["connect_ret"])
-    if r["request_ret"] != 0:
-        problems.append("REQUEST_DISPLAY ret %d" % r["request_ret"])
-    if r["hpd_ret"] != 0:
-        problems.append("SET_HPD ret %d" % r["hpd_ret"])
+    if r["stage"] >= STAGES.index("HPD"):
+        if r["connect_resp_target"] != r["connect_sent_target"] or not r["connect_sent_target"]:
+            problems.append("CONNECT not echoed (sent 0x%x, reply 0x%x): U5, next try the "
+                            "proxyclient encoding" % (r["connect_sent_target"], r["connect_resp_target"]))
+        if r["request_ret"] != 0:
+            problems.append("REQUEST_DISPLAY ret %d" % r["request_ret"])
+        if r["hpd_ret"] != 0:
+            problems.append("SET_HPD ret %d" % r["hpd_ret"])
     observed = {
+        "connect_unk": "0x%x" % r["connect_resp_unk"],
+        "m1n1_connect_rule_ok": r["connect_ret"] == 0,
         "ap_activate": r["activate_calls"] > 0,
         "ap_link_rate": r["rate_calls"] > 0 and r["rate_ret"] == 0,
         "iboot_hpd_with_modes": r["ib_hpd"] == 1 and r["ib_timing_modes"] > 0,
     }
-    return ("PASS" if not problems else "FAIL"), problems, observed
+    if problems:
+        outcome = "FAIL"
+    elif observed["iboot_hpd_with_modes"]:
+        outcome = "CONNECT_AUX_MODES"
+    elif observed["ap_link_rate"] or observed["ap_activate"]:
+        outcome = "CONNECT_AP_CALLS"
+    else:
+        outcome = "CONNECT_NO_AUX"
+    return ("PASS" if not problems else "FAIL"), problems, observed, outcome
 
 
 def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pump_ms: int,
@@ -104,11 +123,11 @@ def run(request, readmem, alloc, contract: dict, port: int, s1b: dict, pump_ms: 
     ret = request(P_TBX_DCPEXT_CONNECT, pipe, atc, pump_ms, buf)
     ret = ret - (1 << 64) if ret >= (1 << 63) else ret
     r = decode(readmem(buf, RESULT_SIZE))
-    v, problems, observed = verdict(r, expected_lanes)
+    v, problems, observed, outcome = verdict(r, expected_lanes)
     return {"port": port, "pipe": pipe, "atc_instance": atc, "request_ret": ret,
             "remote_port_word": "0x%04x" % remote_port_word(0, atc, die),
             "expected_lanes": expected_lanes, "result": r, "observed": observed,
-            "problems": problems, "verdict": v}
+            "problems": problems, "verdict": v, "outcome": outcome}
 
 
 def main(argv) -> int:
@@ -129,7 +148,8 @@ def main(argv) -> int:
     result["utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n")
-    print("wrote", args.output, result["verdict"], result["problems"], result["observed"])
+    print("wrote", args.output, result["verdict"], result["outcome"], result["problems"],
+          result["observed"])
     return 0 if result["verdict"] == "PASS" else 2
 
 
