@@ -73,3 +73,11 @@ for needle in ('ans_flush_write_completed(&a->Flush)', 'ans_flush_completed(&a->
                'ans_flush_reset(&a->Flush)'):
     assert needle in DIRECT, needle
 print('PASS flush_elision_wiring')
+# Data alignment guard: advertised to Windows and enforced before a PRP set is built; the refusal
+# is counted and never reaches the planner.
+assert 'config->AlignmentMask = ANS_DATA_ALIGNMENT_MASK;' in DRIVER
+build = DRIVER[DRIVER.index('BOOLEAN AppleAnsBuildIo('):DRIVER.index('BOOLEAN AppleAnsStartIo(')]
+assert build.index('ans_data_address_ok(spans[0].address)') < build.index('ans_sg_to_prps_ex(')
+mis = body.index('x->Misaligned')
+assert mis < body.index('ans_scsi_prepare(') and 'ANS_REJECT_MISALIGNED' in body[mis:mis+400]
+print('PASS alignment_guard_wiring')

@@ -67,6 +67,14 @@ static inline int ans_scsi_cdb_has_payload_prps(ans_u8 op)
 /* NVMe CQ status including phase bit. Unknown failures stay failures. */
 struct ans_sense ans_scsi_nvme_sense(ans_u16 status, int writing);
 
+/* Data buffer alignment the controller is given. EXP2437-2439: with a first address that is
+ * 8 modulo 16 (every 16-byte unit of the data straddles a page boundary) the ANS firmware
+ * occasionally crashed under sustained writes; addresses that are 0 modulo 16 did not. The mask
+ * is advertised to Windows (AlignmentMask) and enforced by the miniport itself, because the
+ * enforcement of AlignmentMask against callers is not documented. */
+#define ANS_DATA_ALIGNMENT_MASK 0xfu
+static inline int ans_data_address_ok(ans_u64 first_address)
+{ return (first_address & ANS_DATA_ALIGNMENT_MASK) == 0; }
 enum ans_prp_error { ANS_PRP_OK, ANS_PRP_INVALID, ANS_PRP_RANGE,
                      ANS_PRP_LENGTH, ANS_PRP_FRAGMENT };
 struct ans_sg_span { ans_u64 address; ans_u32 length; };

@@ -321,6 +321,12 @@ static void prp_offset_sweep_tests(void)
             for (size_t i = 1; i < n; ++i) assert(split.page[i] == sg[i].address);
         }
     }
+    /* Controller alignment rule (ANS_DATA_ALIGNMENT_MASK): only a first address that is 0 modulo 16
+     * may become a command; 4, 8 and 12 modulo 16 are refused by the miniport's guard. */
+    assert(ANS_DATA_ALIGNMENT_MASK == 0xf);
+    for (uint64_t low = 0; low < 4096; low += 4)
+        assert(ans_data_address_ok(base + low) == ((low & 15) == 0));
+    assert(ans_data_address_ok(0x21f3b9a0fc0ULL) && !ans_data_address_ok(0x1fb10087ee8ULL)); /* EXP2438/2439 */
     /* Not dword-aligned: refused, never rounded. A fragment that restarts mid-page: refused. */
     for (uint64_t bad = 1; bad < 4; ++bad) {
         struct ans_logical_prps p; struct ans_sg_span run = {base + bad, 4096};

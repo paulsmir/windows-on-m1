@@ -6,11 +6,13 @@
  * functions, SRB_IO_CONTROL control codes and CDB opcodes Windows actually sends. Read-only
  * evidence (ANSQ-T7: what an NVMe-typed adapter is asked that a Fibre-typed one is not). */
 /* ANS_REJECT_CDB code = additional sense code << 8 | opcode (20h unknown opcode, 24h refused field). */
-enum { ANS_REJECT_SRB_FUNCTION = 1, ANS_REJECT_IO_CONTROL = 2, ANS_REJECT_CDB = 3 };
+/* ANS_REJECT_MISALIGNED: a READ/WRITE whose first data address violates ANS_DATA_ALIGNMENT_MASK
+ * (code = opcode << 8 | address & 0xff). It has no total field in the query; its entries carry the counts. */
+enum { ANS_REJECT_SRB_FUNCTION = 1, ANS_REJECT_IO_CONTROL = 2, ANS_REJECT_CDB = 3, ANS_REJECT_MISALIGNED = 4 };
 #define ANS_REJECT_SLOTS 16u
 struct ans_reject_entry { ans_u32 kind, code; ans_u64 count; };
 struct ans_rejects {
-    ans_u64 total[4];  /* indexed by kind; [0] unused */
+    ans_u64 total[5];  /* indexed by kind; [0] unused */
     ans_u64 overflow;  /* rejects whose (kind, code) found no free slot */
     struct ans_reject_entry entry[ANS_REJECT_SLOTS]; /* distinct (kind, code), first come */
 };

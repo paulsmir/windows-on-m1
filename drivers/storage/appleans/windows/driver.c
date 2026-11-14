@@ -63,7 +63,7 @@ static VOID adapter_limits(PPORT_CONFIGURATION_INFORMATION config, ULONG depth)
     config->TaggedQueuing = TRUE;config->MultipleRequestPerLu = TRUE;
     config->AutoRequestSense = TRUE;
     config->MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
-    config->AlignmentMask = 3;
+    config->AlignmentMask = ANS_DATA_ALIGNMENT_MASK; /* FILE_OCTA_ALIGNMENT */
     config->SynchronizationModel = StorSynchronizeFullDuplex;
 }
 /* Dump image (dump_AppleAns.sys), possibly at HIGH_LEVEL: no registry, pool, DPC, timer, lock
@@ -246,6 +246,11 @@ BOOLEAN AppleAnsBuildIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             for (unsigned i=0;i<sg->NumberOfElements;i++) {
                 spans[i].address = (ULONGLONG)sg->List[i].PhysicalAddress.QuadPart;
                 spans[i].length = sg->List[i].Length;
+            }
+            /* Guard: a first address the controller must not be given never becomes a command,
+             * whatever let the request through above us. Refused in StartIo (counted). */
+            if (!ans_data_address_ok(spans[0].address)) {
+                x->Misaligned=TRUE;x->MisalignedLow=(UCHAR)spans[0].address;return TRUE;
             }
             /* Direct mode accepts the memory manager's repeated dummy page; the broker never did. */
             int prp_error=ans_sg_to_prps_ex(spans,sg->NumberOfElements,x->Length,&x->Prps,
