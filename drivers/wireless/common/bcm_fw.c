@@ -509,8 +509,9 @@ size_t bcm_nvram_image_bound(size_t in_len)
 {
     if (in_len > BCM_NVRAM_MAX)
         in_len = BCM_NVRAM_MAX;
-    /* entries + final NUL for an unterminated last value + default boardrev + pad + token */
-    return in_len + 1u + sizeof(nv_default_boardrev) + 3u + 4u;
+    /* entries + final NUL for an unterminated last value + default boardrev + platform
+     * macaddr entry + pad + token */
+    return in_len + 1u + sizeof(nv_default_boardrev) + BCM_NVRAM_MACADDR_LEN + 1u + 3u + 4u;
 }
 
 /* Appends key[0..klen) followed by rest[0..rlen) and a NUL terminator. */
@@ -535,6 +536,13 @@ static int emit(uint8_t *out, size_t cap, size_t *len, const char *src, size_t n
 
 bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_t *out,
                                        size_t out_cap, size_t *out_len)
+{
+    return bcm_nvram_build_image_mac(text, text_len, NULL, out, out_cap, out_len);
+}
+
+bcm_nvram_status bcm_nvram_build_image_mac(const char *text, size_t text_len,
+                                           const uint8_t *mac, uint8_t *out, size_t out_cap,
+                                           size_t *out_len)
 {
     enum nv_state st = NV_IDLE;
     size_t pos = 0, entry = 0, key_end = 0, eq = 0, len = 0, padded, words;
@@ -591,6 +599,9 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
                         return BCM_NVRAM_MULTI_DEVICE;
                     if (klen >= 8 && strncmp(text + entry, "boardrev", 8) == 0)
                         boardrev = 1;
+                    /* the platform address overrides the file's (strip_mac) */
+                    if (mac && klen >= 7 && strncmp(text + entry, "macaddr", 7) == 0)
+                        st = NV_COMMENT;
                 }
                 eq = pos;
                 pos++;
@@ -630,6 +641,21 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
     if (!boardrev &&
         emit(out, out_cap, &len, nv_default_boardrev, sizeof(nv_default_boardrev) - 1u))
         return BCM_NVRAM_TOO_LARGE;
+    if (mac) {
+        static const char hex[] = "0123456789abcdef";
+        char m[BCM_NVRAM_MACADDR_LEN];
+        size_t k = 0;
+        memcpy(m, "macaddr=", 8);
+        k = 8;
+        for (size_t i = 0; i < 6u; i++) {
+            if (i)
+                m[k++] = ':';
+            m[k++] = hex[(mac[i] >> 4) & 0xfu];
+            m[k++] = hex[mac[i] & 0xfu];
+        }
+        if (emit(out, out_cap, &len, m, k))
+            return BCM_NVRAM_TOO_LARGE;
+    }
 
     padded = (len + 1u + 3u) & ~(size_t)3u;
     if (padded + 4u > out_cap)
@@ -644,4 +670,42 @@ bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_
     out[len++] = (uint8_t)((token >> 24) & 0xffu);
     *out_len = len;
     return BCM_NVRAM_OK;
+}
+
+static int hex_nibble_eq(uint8_t c, unsigned v)
+{
+    static const char lo[] = "0123456789abcdef", up[] = "0123456789ABCDEF";
+    return c == (uint8_t)lo[v & 0xfu] || c == (uint8_t)up[v & 0xfu];
+}
+
+size_t bcm_redact_mac(uint8_t *buf, size_t len, const uint8_t *mac)
+{
+    size_t hits = 0, i, k;
+    if (!buf || !mac)
+        return 0;
+    for (i = 0; i + 6u <= len; i++) {
+        if (memcmp(buf + i, mac, 6) == 0) {
+            memset(buf + i, 0, 6);
+            hits++;
+            i += 5;
+            continue;
+        }
+        if (i + 17u <= len) {
+            int m = 1;
+            for (k = 0; k < 6 && m; k++) {
+                const uint8_t *t = buf + i + 3u * k;
+                m = hex_nibble_eq(t[0], (unsigned)mac[k] >> 4) && hex_nibble_eq(t[1], mac[k]) &&
+                    (k == 5 || t[2] == ':');
+            }
+            if (m) {
+                for (k = 0; k < 6; k++) {
+                    buf[i + 3u * k] = 'x';
+                    buf[i + 3u * k + 1u] = 'x';
+                }
+                hits++;
+                i += 16;
+            }
+        }
+    }
+    return hits;
 }

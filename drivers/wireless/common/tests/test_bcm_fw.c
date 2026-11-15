@@ -287,6 +287,37 @@ static void test_nvram(void)
     CHECK(bcm_nvram_build_image(NULL, 0, out, sizeof(out), &len) == BCM_NVRAM_BAD_ARG);
     CHECK(bcm_nvram_image_bound(10) >= 10 + sizeof("boardrev=0xff") + 8);
 
+    /* platform MAC (brcmf_fw_nvram_strip with strip_mac + brcmf_fw_add_macaddr): every
+     * "macaddr*" line of the file is dropped and "macaddr=%pM" is appended after the
+     * default boardrev; EXP2513 V6 showed the 4378 firmware stops at ~83 ms without it */
+    {
+        static const uint8_t mac[6] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x6a};
+        static const char e5[] = "a=1\0boardrev=0xff\0macaddr=10:20:30:40:50:6a\0";
+        static const char t5[] = "a=1\nmacaddr=00:00:00:00:00:01\nmacaddr2=x\n";
+        uint8_t o5[128];
+        size_t l5 = 0, p5 = (sizeof(e5) - 1u + 1u + 3u) & ~(size_t)3u;
+        CHECK(bcm_nvram_build_image_mac(t5, sizeof(t5) - 1u, mac, o5, sizeof(o5), &l5) ==
+              BCM_NVRAM_OK);
+        CHECK(l5 == p5 + 4u);
+        CHECK(memcmp(o5, e5, sizeof(e5) - 1u) == 0);
+        CHECK(le32(o5 + p5) == (((~(uint32_t)(p5 / 4u)) << 16) | (uint32_t)(p5 / 4u)));
+        /* without a MAC the file's macaddr line is kept, as before */
+        CHECK(bcm_nvram_build_image_mac(t5, sizeof(t5) - 1u, NULL, o5, sizeof(o5), &l5) ==
+              BCM_NVRAM_OK);
+        CHECK(memcmp(o5, "a=1\0macaddr=00:00:00:00:00:01\0", 30) == 0);
+        /* the bound covers the appended entry */
+        CHECK(bcm_nvram_image_bound(4) >= 4 + sizeof("boardrev=0xff") + sizeof("macaddr=00:00:00:00:00:00") + 8);
+        {
+            char text[300];
+            uint8_t big[400];
+            memset(text, 'v', sizeof(text));
+            text[0] = 'k';
+            text[1] = '=';
+            CHECK(bcm_nvram_image_bound(sizeof(text)) <= sizeof(big));
+            CHECK(bcm_nvram_build_image_mac(text, sizeof(text), mac, big,
+                                            bcm_nvram_image_bound(sizeof(text)), &l5) == BCM_NVRAM_OK);
+        }
+    }
     /* the bound is sufficient for an adversarial input of one long unterminated value */
     {
         char text[300];
@@ -372,6 +403,31 @@ static void test_chip_table(void)
     CHECK(d && d->tcm_rambase == 0x200000u && d->bt.bar2_offset == 0x200000u);
 }
 
+
+static void test_redact_mac(void)
+{
+    static const uint8_t mac[6] = {0x10, 0x20, 0x30, 0x40, 0x5a, 0x6b};
+    uint8_t b[96];
+    size_t n;
+    memset(b, 'z', sizeof(b));
+    memcpy(b + 3, mac, 6);                          /* binary, network order */
+    memcpy(b + 20, "macaddr=10:20:30:40:5a:6b", 25); /* lower-case text */
+    memcpy(b + 50, "10:20:30:40:5A:6B", 17);         /* upper-case text */
+    memcpy(b + 90, mac, 6);                         /* at the very end */
+    n = bcm_redact_mac(b, sizeof(b), mac);
+    CHECK(n == 4);
+    for (size_t i = 0; i < 6; i++)
+        CHECK(b[3 + i] == 0 && b[90 + i] == 0);
+    CHECK(memcmp(b + 20, "macaddr=xx:xx:xx:xx:xx:xx", 25) == 0);
+    CHECK(memcmp(b + 50, "xx:xx:xx:xx:xx:xx", 17) == 0);
+    CHECK(b[2] == 'z' && b[9] == 'z' && b[49] == 'z' && b[67] == 'z');
+    /* other addresses and short buffers untouched */
+    memcpy(b, "11:22:33:44:55:66", 17);
+    CHECK(bcm_redact_mac(b, 17, mac) == 0 && b[0] == '1');
+    CHECK(bcm_redact_mac(b, 5, mac) == 0);
+    CHECK(bcm_redact_mac(NULL, 10, mac) == 0 && bcm_redact_mac(b, 10, NULL) == 0);
+}
+
 int main(void)
 {
     test_chipid();
@@ -383,6 +439,7 @@ int main(void)
     test_select_bt();
     test_otp();
     test_nvram();
+    test_redact_mac();
     if (failures) {
         fprintf(stderr, "bcm_fw: %d failure(s)\n", failures);
         return 1;

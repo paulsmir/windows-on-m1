@@ -125,4 +125,21 @@ size_t bcm_nvram_image_bound(size_t in_len);
 bcm_nvram_status bcm_nvram_build_image(const char *text, size_t text_len, uint8_t *out,
                                        size_t out_cap, size_t *out_len);
 
+/* "macaddr=xx:xx:xx:xx:xx:xx" without the NUL (brcmfmac BRCMF_FW_MACADDR_LEN). */
+#define BCM_NVRAM_MACADDR_LEN 25u
+
+/* As bcm_nvram_build_image, with the platform MAC (brcmf_fw_nvram_strip with a platform
+ * address): when mac (6 bytes) is non-NULL every key starting with "macaddr" is dropped
+ * from the file and "macaddr=%pM" (lower-case hex) is appended after the default
+ * boardrev.  The 4378 firmware 18.90.5.0.7.8.177 stops at ~83 ms without it (EXP2513). */
+bcm_nvram_status bcm_nvram_build_image_mac(const char *text, size_t text_len,
+                                           const uint8_t *mac, uint8_t *out, size_t out_cap,
+                                           size_t *out_len);
+
+/* Overwrites every occurrence of the 6-byte address in buf: the raw bytes with zeros and
+ * its "hh:hh:hh:hh:hh:hh" text form (either case) with "xx:xx:xx:xx:xx:xx".  Used on every
+ * dongle-memory receipt (RAM dumps, console text) so the address never leaves the guest
+ * in a receipt.  Returns the number of occurrences replaced. */
+size_t bcm_redact_mac(uint8_t *buf, size_t len, const uint8_t *mac);
+
 #endif

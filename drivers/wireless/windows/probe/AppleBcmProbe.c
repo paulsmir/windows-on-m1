@@ -32,7 +32,17 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 13u
+#define PROBE_VERSION 14u
+/* Rev 14 (after EXP2513: the proxy reference download boots this firmware only with the
+ * platform MAC appended, V6): the NVRAM image gets "macaddr=%pM" exactly as brcmfmac's
+ * brcmf_fw_add_macaddr (any macaddr line of the file is dropped).  The address comes from
+ * the service Parameters value MacAddress (REG_BINARY, 6 bytes) that the bench stages
+ * from the ADT /arm-io/wlan local-mac-address at run time; it is never written to a
+ * receipt.  Without a valid value the download stage refuses (DownloadStatus 12 =
+ * DlNoMac) instead of booting the firmware into the 83-ms stop.  Every binary/text
+ * receipt that carries dongle memory is passed through bcm_redact_mac first (raw bytes
+ * zeroed, text form "xx:..."); the receipt MacRedactions counts the hits.  The production
+ * source of the address is firmware (Mu/ACPI), see docs/drivers/wifi-bt/MAC_ADDRESS_PATH.md. */
 /* Rev 13: StageMask bit 0x80 = read the OTP AFTER the watchdog reset round trip, just
  * before the download (brcmf_pcie_probe order: chip attach/reset, then
  * brcmf_pcie_read_otp, then the download); with 0x80 the early 0x04 position is skipped. */
@@ -139,6 +149,7 @@ typedef enum DOWNLOAD_STATUS {
     DlRngError = 9,
     DlNoCore = 10,
     DlNoMemory = 11,
+    DlNoMac = 12,
 } DOWNLOAD_STATUS;
 
 typedef struct PROBE_CONTEXT {
@@ -174,6 +185,9 @@ typedef struct PROBE_CONTEXT {
     KEVENT IoctlDone;
     bcm_mb_completion Ioctl;
     ULONG StageMask;
+    UCHAR Mac[6];              /* platform address (Parameters MacAddress); never a receipt */
+    BOOLEAN MacValid;
+    volatile LONG MacRedactions;
     UCHAR IntLineSaved;
     BOOLEAN IntLineValid;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
@@ -210,17 +224,35 @@ static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULON
     WdfRegistryClose(key);
 }
 
+/* Receipts never carry the platform address: a private copy of the data is redacted
+ * (bcm_redact_mac) before it is written.  Without a copy buffer nothing is written. */
+static PUCHAR ProbeRedactedCopy(_In_ WDFDEVICE Device, _In_reads_bytes_(Len) const VOID *Data, _In_ ULONG Len)
+{
+    PPROBE_CONTEXT ctx = ProbeGetContext(Device);
+    PUCHAR copy = (PUCHAR)ExAllocatePool2(POOL_FLAG_PAGED, Len ? Len : 1, PROBE_TAG);
+    if (!copy)
+        return NULL;
+    RtlCopyMemory(copy, Data, Len);
+    if (ctx->MacValid)
+        InterlockedAdd(&ctx->MacRedactions, (LONG)bcm_redact_mac(copy, Len, ctx->Mac));
+    return copy;
+}
+
 static VOID ProbeWriteReceiptBinary(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) PVOID Data,
                                     _In_ ULONG Len)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    PUCHAR copy = ProbeRedactedCopy(Device, Data, Len);
+    if (!copy)
         return;
-    RtlInitUnicodeString(&name, Name);
-    (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, Len, Data);
-    WdfRegistryClose(key);
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        RtlInitUnicodeString(&name, Name);
+        (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, Len, copy);
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(copy, PROBE_TAG);
 }
 
 static ULONG ProbeMsSince(_In_ LARGE_INTEGER T0)
@@ -651,6 +683,33 @@ static NTSTATUS ProbeParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WD
     return status;
 }
 
+/* Parameters MacAddress: REG_BINARY of exactly 6 bytes, a unicast address that is not
+ * all-zero.  The value itself is never written anywhere. */
+static BOOLEAN ProbeParamMac(_In_ WDFDRIVER Driver, _Out_writes_bytes_(6) UCHAR *Mac)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG len = 0, type = 0, i, any = 0;
+    NTSTATUS status;
+    RtlZeroMemory(Mac, 6);
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&name, L"MacAddress");
+    status = WdfRegistryQueryValue(key, &name, 6, Mac, &len, &type);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status) || type != REG_BINARY || len != 6) {
+        RtlZeroMemory(Mac, 6);
+        return FALSE;
+    }
+    for (i = 0; i < 6; i++)
+        any |= Mac[i];
+    if (!any || (Mac[0] & 1u)) {
+        RtlZeroMemory(Mac, 6);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* PASSIVE_LEVEL (PrepareHardware): one 32-bit WDF common buffer for the msgbuf rings and
  * buffers; its logical address is the guest IPA, translated by the G3c identity DART
  * window (Windows has no IOMMU description for the port). */
@@ -682,7 +741,7 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     UNICODE_STRING us;
     UCHAR *fw = NULL, *nvText = NULL, *nvImage = NULL;
     ULONG fwLen = 0, nvTextLen = 0, ramsize, mbInt, mbMask, cfg, before, shared = 0, ms;
-    SIZE_T nvLen = 0, cap;
+    SIZE_T nvLen = 0, cap = 0;
     const bcm_bp_core *cr4, *pcie;
     bcm_dl_plan plan;
     LARGE_INTEGER t0;
@@ -715,6 +774,13 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
         st = DlNoFiles;
         goto out;
     }
+    /* EXP2513: without the platform MAC this firmware stops at ~83 ms; refuse instead */
+    Ctx->MacValid = ProbeParamMac(WdfDeviceGetDriver(Device), Ctx->Mac);
+    ProbeWriteReceipt(Device, L"MacPresent", Ctx->MacValid ? 1u : 0u);
+    if (!Ctx->MacValid) {
+        st = DlNoMac;
+        goto out;
+    }
     WdfStringGetUnicodeString(fwPath, &us);
     if (!NT_SUCCESS(ProbeReadFile(&us, &fw, &fwLen)) || fwLen < 4) {
         st = DlFileError;
@@ -733,7 +799,7 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
         st = DlNoMemory;
         goto out;
     }
-    if (bcm_nvram_build_image((const char *)nvText, nvTextLen, nvImage, cap, &nvLen) != BCM_NVRAM_OK ||
+    if (bcm_nvram_build_image_mac((const char *)nvText, nvTextLen, Ctx->Mac, nvImage, cap, &nvLen) != BCM_NVRAM_OK ||
         nvLen < 4 || nvLen > cap) {
         st = DlNvramError;
         goto out;
@@ -921,8 +987,11 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     }
 out:
     RtlSecureZeroMemory(seed, sizeof(seed));
-    if (nvImage)
+    ProbeWriteReceipt(Device, L"MacRedactions", (ULONG)InterlockedCompareExchange(&Ctx->MacRedactions, 0, 0));
+    if (nvImage) {
+        RtlSecureZeroMemory(nvImage, cap); /* carries the platform address */
         ExFreePoolWithTag(nvImage, PROBE_TAG);
+    }
     if (nvText)
         ExFreePoolWithTag(nvText, PROBE_TAG);
     if (fw)
@@ -1007,18 +1076,26 @@ ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
 }
 
 /* REG_SZ receipt from device-written ASCII (printable bytes only, bounded). */
-static VOID ProbeWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const UCHAR *Src,
+static VOID ProbeWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const UCHAR *SrcRaw,
                                   _In_ ULONG Len)
 {
+    const UCHAR *Src;
     WDFKEY key = NULL;
     UNICODE_STRING name, value;
     PWCHAR wide;
+    PUCHAR red;
     ULONG i;
     if (Len > 1024)
         Len = 1024;
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    red = ProbeRedactedCopy(Device, SrcRaw, Len);
+    if (!red)
         return;
+    Src = red;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        ExFreePoolWithTag(red, PROBE_TAG);
+        return;
+    }
     wide = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, (1024 + 1) * sizeof(WCHAR), PROBE_TAG);
     if (wide) {
         for (i = 0; i < Len && Src[i]; i++)
@@ -1030,6 +1107,7 @@ static VOID ProbeWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_r
         ExFreePoolWithTag(wide, PROBE_TAG);
     }
     WdfRegistryClose(key);
+    ExFreePoolWithTag(red, PROBE_TAG);
 }
 
 static VOID ProbeRingBell(_In_ PPROBE_CONTEXT Ctx, _In_ bcm_mb_ring *Ring)
@@ -1238,6 +1316,7 @@ ProbeEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVIC
         !InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
         ProbeStage(Device, L"Stage", STAGE_MSGBUF);
         ProbeMsgbufUp(Device, ctx);
+        ProbeWriteReceipt(Device, L"MacRedactions", (ULONG)InterlockedCompareExchange(&ctx->MacRedactions, 0, 0));
         ProbeStage(Device, L"StageDone", STAGE_MSGBUF);
     }
     return STATUS_SUCCESS;
