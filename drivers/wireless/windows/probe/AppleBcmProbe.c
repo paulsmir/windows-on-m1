@@ -1069,6 +1069,26 @@ static VOID ProbeTcmWr32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off, _In_ ULONG V)
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off), V);
 }
 
+/* Ring index access: TCM (brcmf_pcie_read/write_tcm16) or the host index region in the
+ * common buffer (brcmf_pcie_read/write_idx), per the layout's idx_host. */
+static USHORT ProbeIdxRd16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr)
+{
+    if (Ctx->Mb.idx_host) {
+        KeMemoryBarrier();
+        return *(volatile USHORT *)(Ctx->CbVa + Ctx->Mb.idx_off + Addr);
+    }
+    return ProbeTcmRd16(Ctx, Addr);
+}
+static VOID ProbeIdxWr16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr, _In_ USHORT V)
+{
+    if (Ctx->Mb.idx_host) {
+        *(volatile USHORT *)(Ctx->CbVa + Ctx->Mb.idx_off + Addr) = V;
+        KeMemoryBarrier();
+        return;
+    }
+    ProbeTcmWr16(Ctx, Addr, V);
+}
+
 /* DISPATCH_LEVEL: acknowledge MAILBOXINT, drain the control-complete ring, unmask. */
 VOID
 ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
@@ -1134,26 +1154,6 @@ static VOID ProbeWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_r
     }
     WdfRegistryClose(key);
     ExFreePoolWithTag(red, PROBE_TAG);
-}
-
-/* Ring index access: TCM (brcmf_pcie_read/write_tcm16) or the host index region in the
- * common buffer (brcmf_pcie_read/write_idx), per the layout's idx_host. */
-static USHORT ProbeIdxRd16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr)
-{
-    if (Ctx->Mb.idx_host) {
-        KeMemoryBarrier();
-        return *(volatile USHORT *)(Ctx->CbVa + Ctx->Mb.idx_off + Addr);
-    }
-    return ProbeTcmRd16(Ctx, Addr);
-}
-static VOID ProbeIdxWr16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr, _In_ USHORT V)
-{
-    if (Ctx->Mb.idx_host) {
-        *(volatile USHORT *)(Ctx->CbVa + Ctx->Mb.idx_off + Addr) = V;
-        KeMemoryBarrier();
-        return;
-    }
-    ProbeTcmWr16(Ctx, Addr, V);
 }
 
 static VOID ProbeRingBell(_In_ PPROBE_CONTEXT Ctx, _In_ bcm_mb_ring *Ring)
