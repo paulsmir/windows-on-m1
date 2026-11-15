@@ -32,7 +32,15 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 11u
+#define PROBE_VERSION 12u
+/* Rev 12 (behaviour variable after EXP2508): StageMask bit 0x40 keeps the function's link
+ * power management OFF across the firmware boot: LinkCtl ASPM (bits 1:0) and Enable Clock
+ * PM (bit 8, CLKREQ#) cleared before the download and not restored.  Windows enabled them
+ * on the endpoint (LinkCtl 0x0142) while its writes to the root port's LinkCtl are dropped
+ * by the m1n1 filter, so endpoint and root port disagree during the boot - a state Linux
+ * does not have.  DevCtl2 / LinkCtl2 are recorded for the next step. */
+#define STAGE_LINKPM_OFF 0x40u
+#define PCI_EXP_LNKCTL_CLKPM 0x100u
 /* Rev 11 (after EXP2508: guard re-seeded to 0x00BED12F, not an image constant): the 256
  * seed bytes written below the NVRAM (BCryptGenRandom entropy) are also recorded as the
  * REG_BINARY receipt SeedBytes, so the firmware's guard can be compared with them.
@@ -499,6 +507,25 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
             ProbeWriteReceipt(Device, L"Cr4AccessibleAfterReset", (ULONG)bcm_bp_core_accessible(&bp, cr4));
         }
         ProbeStage(Device, L"StageDone", STAGE_WDRESET);
+    }
+
+    /* 0x40: endpoint link PM off for the firmware boot (single variable vs. 0x1F) */
+    if (cap) {
+        ULONG v2 = 0;
+        if (NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 0x28, &v2)))
+            ProbeWriteReceipt(Device, L"DevCtl2Sta2", v2);
+        if (NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 0x30, &v2)))
+            ProbeWriteReceipt(Device, L"LinkCtl2Sta2", v2);
+        if (NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 0x10, &v2)))
+            ProbeWriteReceipt(Device, L"LinkCtlAtDownload", v2);
+        if (Ctx->StageMask & STAGE_LINKPM_OFF) {
+            ProbeStage(Device, L"Stage", STAGE_LINKPM_OFF);
+            (VOID)ProbeConfigWrite16(Ctx, cap + 0x10,
+                                     (USHORT)(v2 & ~(PCI_EXP_LNKCTL_ASPM | PCI_EXP_LNKCTL_CLKPM) & 0xffffu));
+            if (NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 0x10, &v2)))
+                ProbeWriteReceipt(Device, L"LinkCtlLinkPmOff", v2);
+            ProbeStage(Device, L"StageDone", STAGE_LINKPM_OFF);
+        }
     }
 
     /* 0x10: firmware download (needs the CR4 passive state and a fresh reset) */
