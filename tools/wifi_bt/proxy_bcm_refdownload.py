@@ -35,6 +35,20 @@ MACHINE = json.loads((Path(__file__).resolve().parents[2] / "config/wireless-mac
 ENUM_BASE = 0x18000000
 RAMBASE = 0x352000              # chip table tcm_rambase for 0x4378
 OTP_BASE, OTP_WORDS = 0x1120, 0x170
+GUARD_ADDR = 0x362350           # __stack_chk_guard of this image (file value 0xBAADF00D)
+END_MAGIC = 0xFEED0E2D          # brcmf_alloc_rtlv END type (Asahi: only with a signature)
+
+# Table-driven variants; each runs as: watchdog reset + passive + download + release +
+# 5 s poll + dumps (console tail, 0x40ded8 arena, guard word), back to back.
+VARIANTS = {
+    "V1": dict(seed=True, footer=True, end_rtlv=False,
+               why="Linux-identical baseline (brcmf_pcie_add_random_seed)"),
+    "V2": dict(seed=False, footer=False, end_rtlv=False,
+               why="no seed, no footer: same failure as V1 => the seed is not seen"),
+    "V3": dict(seed=True, footer=True, end_rtlv=True,
+               why="only if V1 == V2: seed rTLV followed by an END rTLV (the trailer form "
+                   "Asahi writes for signed firmwares), no signature/memmap"),
+}
 
 
 def h(v):
@@ -46,6 +60,7 @@ def main():
     ap.add_argument("--fw", required=True)
     ap.add_argument("--nvram", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--variants", default="V1,V2", help="comma list from VARIANTS")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -153,138 +168,163 @@ def main():
         for d in d11s:
             core_disable(d, r.D11_PHYRESET | r.D11_PHYCLOCKEN, r.D11_PHYCLOCKEN)
 
-    step("agents", cr4=(hex(rd32(cr4.wrap + r.AI_IOCTL)), hex(rd32(cr4.wrap + r.AI_RESET_CTL))))
-    set_passive()
-
-    # brcmf_pcie_reset_device: ASPM off, watchdog (cc rev >= 65 path), ASPM restore
-    cap = 0
-    ptr = p.read8(f0(0x34)) & 0xFC
-    for _ in range(48):
-        if ptr < 0x40:
-            break
-        hdr = p.read32(f0(ptr))
-        if hdr & 0xFF == 0x10:
-            cap = ptr
-            break
-        ptr = (hdr >> 8) & 0xFC
-    lnk = p.read32(f0(cap + 0x10)) if cap else 0
-    if cap:
-        p.write16(f0(cap + 0x10), lnk & ~0x3 & 0xFFFF)
-    if cc.rev >= 65:
-        mask = r.WD_F0_EN | (r.WD_ALL_FN_EN if pcie.rev < 66 else 0)
-        v = (rd32(cc.base + r.CC_WATCHDOG) & ~r.WD_ENABLE_MASK) | mask
-        wr32(cc.base + r.CC_WATCHDOG, v)
-        wr32(cc.base + r.CC_WATCHDOG, (v & ~r.WD_COUNTER_MASK) | 4)
-        time.sleep(0.010)
+    def run_variant(name, var):
+        vout = out / name
+        vout.mkdir(exist_ok=True)
+        vres = res.setdefault("variants", {}).setdefault(name, {"config": var})
+        step("variant", name=name, **{k: v for k, v in var.items() if k != "why"})
+        p.write16(f0(0x04), 0x0002)     # the previous variant's quiesce turned decode off
         cur[0] = None
-        wr32(cc.base + r.CC_INTSTATUS, rd32(cc.base + r.CC_INTSTATUS) | mask)
-    else:
-        wr32(cc.base + r.CC_WATCHDOG, 4); time.sleep(0.1); cur[0] = None
-    if cap:
-        p.write16(f0(cap + 0x10), lnk & 0xFFFF)
-    mbint, mbmask = (r.PCIE2_64_MBINT, r.PCIE2_64_MBMASK) if pcie.rev >= 64 else (r.PCIE2_MBINT, r.PCIE2_MBMASK)
-    v = pcie2_rd(mbint)
-    if v != 0xFFFFFFFF:
-        pcie2_wr(mbint, v)
-    # the F0 subsystem reset must not have lost the function's BARs/decode (it did not in
-    # EXP2506: Bar0AfterReset unchanged); re-assign if it did, and say so
-    if (p.read32(f0(0x10)) & ~0xF) != bar0 or (p.read32(f0(0x18)) & ~0xF) != bar2:
-        step("bars_lost_after_reset", bar0=hex(p.read32(f0(0x10))), bar2=hex(p.read32(f0(0x18))))
-        p.write32(f0(0x10), bar0); p.write32(f0(0x14), 0)
-        p.write32(f0(0x18), bar2); p.write32(f0(0x1C), 0)
-    p.write16(f0(0x04), 0x0002)
-    cur[0] = None
-    step("reset", chipid_after=hex(rd32(ENUM_BASE)), linkctl=hex(lnk), cmd=hex(p.read16(f0(0x04))))
-    set_passive()
+        step("agents", cr4=(hex(rd32(cr4.wrap + r.AI_IOCTL)), hex(rd32(cr4.wrap + r.AI_RESET_CTL))))
+        set_passive()
 
-    # raminfo (brcmf_chip_tcm_ramsize)
-    capv = rd32(cr4.base + r.CR4_CAP)
-    banks = (capv & 0xF) + ((capv >> 4) & 0xF)
-    ramsize = 0
-    for i in range(banks):
-        wr32(cr4.base + r.CR4_BANKIDX, i)
-        info = rd32(cr4.base + r.CR4_BANKINFO)
-        ramsize += ((info & 0x7F) + 1) * (8192 >> 3 if info & 0x200 else 8192)
-    step("raminfo", ramsize=hex(ramsize))
+        # brcmf_pcie_reset_device: ASPM off, watchdog (cc rev >= 65 path), ASPM restore
+        cap = 0
+        ptr = p.read8(f0(0x34)) & 0xFC
+        for _ in range(48):
+            if ptr < 0x40:
+                break
+            hdr = p.read32(f0(ptr))
+            if hdr & 0xFF == 0x10:
+                cap = ptr
+                break
+            ptr = (hdr >> 8) & 0xFC
+        lnk = p.read32(f0(cap + 0x10)) if cap else 0
+        if cap:
+            p.write16(f0(cap + 0x10), lnk & ~0x3 & 0xFFFF)
+        if cc.rev >= 65:
+            mask = r.WD_F0_EN | (r.WD_ALL_FN_EN if pcie.rev < 66 else 0)
+            v = (rd32(cc.base + r.CC_WATCHDOG) & ~r.WD_ENABLE_MASK) | mask
+            wr32(cc.base + r.CC_WATCHDOG, v)
+            wr32(cc.base + r.CC_WATCHDOG, (v & ~r.WD_COUNTER_MASK) | 4)
+            time.sleep(0.010)
+            cur[0] = None
+            wr32(cc.base + r.CC_INTSTATUS, rd32(cc.base + r.CC_INTSTATUS) | mask)
+        else:
+            wr32(cc.base + r.CC_WATCHDOG, 4); time.sleep(0.1); cur[0] = None
+        if cap:
+            p.write16(f0(cap + 0x10), lnk & 0xFFFF)
+        mbint, mbmask = (r.PCIE2_64_MBINT, r.PCIE2_64_MBMASK) if pcie.rev >= 64 else (r.PCIE2_MBINT, r.PCIE2_MBMASK)
+        v = pcie2_rd(mbint)
+        if v != 0xFFFFFFFF:
+            pcie2_wr(mbint, v)
+        # the F0 subsystem reset must not have lost the function's BARs/decode (it did not in
+        # EXP2506: Bar0AfterReset unchanged); re-assign if it did, and say so
+        if (p.read32(f0(0x10)) & ~0xF) != bar0 or (p.read32(f0(0x18)) & ~0xF) != bar2:
+            step("bars_lost_after_reset", bar0=hex(p.read32(f0(0x10))), bar2=hex(p.read32(f0(0x18))))
+            p.write32(f0(0x10), bar0); p.write32(f0(0x14), 0)
+            p.write32(f0(0x18), bar2); p.write32(f0(0x1C), 0)
+        p.write16(f0(0x04), 0x0002)
+        cur[0] = None
+        step("reset", chipid_after=hex(rd32(ENUM_BASE)), linkctl=hex(lnk), cmd=hex(p.read16(f0(0x04))))
+        set_passive()
 
-    # OTP after the reset (brcmf_pcie_probe order)
-    otp = b"".join(struct.pack("<H", rd16(gci.base + OTP_BASE + 2 * i)) for i in range(OTP_WORDS))
-    (out / "otp.bin").write_bytes(otp)
-    step("otp", sha256=hashlib.sha256(otp).hexdigest()[:16])
+        # raminfo (brcmf_chip_tcm_ramsize)
+        capv = rd32(cr4.base + r.CR4_CAP)
+        banks = (capv & 0xF) + ((capv >> 4) & 0xF)
+        ramsize = 0
+        for i in range(banks):
+            wr32(cr4.base + r.CR4_BANKIDX, i)
+            info = rd32(cr4.base + r.CR4_BANKINFO)
+            ramsize += ((info & 0x7F) + 1) * (8192 >> 3 if info & 0x200 else 8192)
+        step("raminfo", ramsize=hex(ramsize))
 
-    # brcmf_pcie_attach + enter_download_state
-    setwin(pcie.base)
-    pcie2_wr(r.PCIE2_CONFIGADDR, r.PCIE2_CFG_BAR1_WINSZ)
-    pcie2_wr(r.PCIE2_CONFIGDATA, pcie2_rd(r.PCIE2_CONFIGDATA))
-    pcie2_wr(mbmask, 0)
-    pcie2_wr(mbint, 0xFFFFFFFF)
-    p.write32(f0(r.PCIE_CFG_INTMASK), 0)
-    pcie2_wr(r.PCIE2_CONFIGADDR, r.PCIE2_CFG_TLCNTRL_5)
-    pcie2_wr(r.PCIE2_CONFIGDATA, 0xFFFFFFFF)
+        # OTP after the reset (brcmf_pcie_probe order)
+        otp = b"".join(struct.pack("<H", rd16(gci.base + OTP_BASE + 2 * i)) for i in range(OTP_WORDS))
+        (vout / "otp.bin").write_bytes(otp)
+        step("otp", sha256=hashlib.sha256(otp).hexdigest()[:16])
 
-    # download: firmware, last word 0, NVRAM, footer + seed, clear (brcmf_pcie_download_fw_nvram)
-    pl = r.dl_plan(RAMBASE, ramsize, s2, len(fw), len(nv))
-    seed = os.urandom(r.SEED_LEN)
-    (out / "seed.bin").write_bytes(seed)
-    buf = u.malloc(len(fw) + 0x1000)
-    t0 = time.time()
-    iface.writemem(buf, fw + b"\0" * ((-len(fw)) % 4))
-    p.memcpy32(tcm + pl["fw_addr"], buf, (len(fw) + 3) & ~3)
-    p.write32(tcm + pl["last_word"], 0)
-    iface.writemem(buf, nv)
-    p.memcpy32(tcm + pl["nvram_addr"], buf, len(nv))
-    iface.writemem(buf, r.seed_footer())
-    p.memcpy32(tcm + pl["seed_footer_addr"], buf, 8)
-    iface.writemem(buf, seed)
-    p.memcpy32(tcm + pl["seed_addr"], buf, r.SEED_LEN)
-    clr = (pl["clear_to"] - pl["clear_from"]) & ~3
-    p.memset32(tcm + ((pl["clear_from"] + 3) & ~3), 0, clr & ~3)
-    step("download", seconds=round(time.time() - t0, 2), plan={k: hex(v) for k, v in pl.items()})
+        # brcmf_pcie_attach + enter_download_state
+        setwin(pcie.base)
+        pcie2_wr(r.PCIE2_CONFIGADDR, r.PCIE2_CFG_BAR1_WINSZ)
+        pcie2_wr(r.PCIE2_CONFIGDATA, pcie2_rd(r.PCIE2_CONFIGDATA))
+        pcie2_wr(mbmask, 0)
+        pcie2_wr(mbint, 0xFFFFFFFF)
+        p.write32(f0(r.PCIE_CFG_INTMASK), 0)
+        pcie2_wr(r.PCIE2_CONFIGADDR, r.PCIE2_CFG_TLCNTRL_5)
+        pcie2_wr(r.PCIE2_CONFIGDATA, 0xFFFFFFFF)
 
-    # read-back verify of the image
-    p.memcpy32(buf, tcm + pl["fw_addr"], (len(fw) + 3) & ~3)
-    back = iface.readmem(buf, len(fw))
-    step("verify", fw_equal=back == fw, nvram_last_word=hex(p.read32(tcm + pl["last_word"])))
+        # download: firmware, last word 0, NVRAM, footer + seed, clear (brcmf_pcie_download_fw_nvram)
+        pl = r.dl_plan(RAMBASE, ramsize, s2, len(fw), len(nv))
+        seed = os.urandom(r.SEED_LEN)
+        (vout / "seed.bin").write_bytes(seed)
+        buf = u.malloc(len(fw) + 0x1000)
+        t0 = time.time()
+        iface.writemem(buf, fw + b"\0" * ((-len(fw)) % 4))
+        p.memcpy32(tcm + pl["fw_addr"], buf, (len(fw) + 3) & ~3)
+        p.write32(tcm + pl["last_word"], 0)
+        iface.writemem(buf, nv)
+        p.memcpy32(tcm + pl["nvram_addr"], buf, len(nv))
+        clear_to = pl["nvram_addr"]
+        if var["footer"]:
+            iface.writemem(buf, r.seed_footer())
+            p.memcpy32(tcm + pl["seed_footer_addr"], buf, 8)
+            clear_to = pl["seed_footer_addr"]
+        if var["seed"]:
+            iface.writemem(buf, seed)
+            p.memcpy32(tcm + pl["seed_addr"], buf, r.SEED_LEN)
+            clear_to = pl["seed_addr"]
+        if var["end_rtlv"]:
+            # brcmf_alloc_rtlv(END, 0): footer {len 0 | 0xffff<<16, END} directly below the seed
+            iface.writemem(buf, struct.pack("<II", 0 | (0xFFFF << 16), END_MAGIC))
+            p.memcpy32(tcm + pl["seed_addr"] - 8, buf, 8)
+            clear_to = pl["seed_addr"] - 8
+        clr = (clear_to - pl["clear_from"]) & ~3
+        p.memset32(tcm + ((pl["clear_from"] + 3) & ~3), 0, clr & ~3)
+        step("download", seconds=round(time.time() - t0, 2), plan={k: hex(v) for k, v in pl.items()})
 
-    # exit_download_state: vector to TCM 0, release CR4 (brcmf_chip_cr4_set_active)
-    vec = struct.unpack("<I", fw[:4])[0]
-    p.write32(tcm, vec)
-    before = p.read32(tcm + pl["last_word"])
-    core_reset(cr4, r.CR4_CPUHALT, 0, 0)
-    t1 = time.time()
-    shared = before
-    while time.time() - t1 < 5.0:
-        time.sleep(0.05)
-        shared = p.read32(tcm + pl["last_word"])
-        if shared != before:
-            break
-    up_ms = int((time.time() - t1) * 1000)
-    ok = shared != before and RAMBASE <= shared < RAMBASE + ramsize
-    step("firmware_up", ok=ok, shared=hex(shared), ms=up_ms, vector=hex(vec),
-         cr4=(hex(rd32(cr4.wrap + r.AI_IOCTL)), hex(rd32(cr4.wrap + r.AI_RESET_CTL))))
-    res["firmware_up"] = ok
+        # read-back verify of the image
+        p.memcpy32(buf, tcm + pl["fw_addr"], (len(fw) + 3) & ~3)
+        back = iface.readmem(buf, len(fw))
+        step("verify", fw_equal=back == fw, nvram_last_word=hex(p.read32(tcm + pl["last_word"])))
 
-    # dumps: RAM tail (console/trap), the early arena 0x40ded8.., shared area if any
-    def dump(name, addr, length):
-        p.memcpy32(buf, tcm + addr, length)
-        data = iface.readmem(buf, length)
-        (out / f"{name}.bin").write_bytes(data)
-        return data
-    tail = dump("tail64k", RAMBASE + ramsize - 0x10000, 0x10000)
-    dump("arena_40ded8", 0x40DED8 & ~3, 0x7F80)
-    texts = [t.decode() for t in __import__("re").findall(rb"[\x20-\x7e\n]{8,}", tail) if b"=" not in t[:40]]
-    res["console_like_text"] = texts[:40]
-    if ok:
-        dump("shared256", shared, 0x100)
+        # exit_download_state: vector to TCM 0, release CR4 (brcmf_chip_cr4_set_active)
+        vec = struct.unpack("<I", fw[:4])[0]
+        p.write32(tcm, vec)
+        before = p.read32(tcm + pl["last_word"])
+        core_reset(cr4, r.CR4_CPUHALT, 0, 0)
+        t1 = time.time()
+        shared = before
+        while time.time() - t1 < 5.0:
+            time.sleep(0.05)
+            shared = p.read32(tcm + pl["last_word"])
+            if shared != before:
+                break
+        up_ms = int((time.time() - t1) * 1000)
+        ok = shared != before and RAMBASE <= shared < RAMBASE + ramsize
+        step("firmware_up", ok=ok, shared=hex(shared), ms=up_ms, vector=hex(vec),
+             cr4=(hex(rd32(cr4.wrap + r.AI_IOCTL)), hex(rd32(cr4.wrap + r.AI_RESET_CTL))))
+        vres["firmware_up"] = ok
+        vres["guard_word"] = hex(p.read32(tcm + GUARD_ADDR))
 
-    # quiet: reset the chip again (firmware stopped), decode off
-    v = (rd32(cc.base + r.CC_WATCHDOG) & ~r.WD_ENABLE_MASK) | r.WD_F0_EN
-    wr32(cc.base + r.CC_WATCHDOG, (v & ~r.WD_COUNTER_MASK) | 4)
-    time.sleep(0.01)
-    p.write16(f0(0x04), 0)
-    step("quiesced")
+        # dumps: RAM tail (console/trap), the early arena 0x40ded8.., shared area if any
+        def dump(name, addr, length):
+            p.memcpy32(buf, tcm + addr, length)
+            data = iface.readmem(buf, length)
+            (vout / f"{name}.bin").write_bytes(data)
+            return data
+        tail = dump("tail64k", RAMBASE + ramsize - 0x10000, 0x10000)
+        dump("arena_40ded8", 0x40DED8 & ~3, 0x7F80)
+        texts = [t.decode() for t in __import__("re").findall(rb"[\x20-\x7e\n]{8,}", tail) if b"=" not in t[:40]]
+        vres["console_like_text"] = texts[:40]
+        if ok:
+            dump("shared256", shared, 0x100)
+
+        # quiet: reset the chip again (firmware stopped), decode off
+        v = (rd32(cc.base + r.CC_WATCHDOG) & ~r.WD_ENABLE_MASK) | r.WD_F0_EN
+        wr32(cc.base + r.CC_WATCHDOG, (v & ~r.WD_COUNTER_MASK) | 4)
+        time.sleep(0.01)
+        p.write16(f0(0x04), 0)
+        step("quiesced")
+
+        return vres
+
+    for name in a.variants.split(","):
+        vres = run_variant(name.strip(), VARIANTS[name.strip()])
+        print("REF_RESULT %s firmware_up=%s guard=%s console=%s" % (
+            name, vres.get("firmware_up"), vres.get("guard_word"),
+            [t for t in vres.get("console_like_text", []) if "RO " in t or "EL:" in t]), flush=True)
     (out / "result.json").write_text(json.dumps(res, indent=1))
-    print("REF_RESULT firmware_up=%s shared=%s" % (ok, hex(shared)))
 
 
 if __name__ == "__main__":
