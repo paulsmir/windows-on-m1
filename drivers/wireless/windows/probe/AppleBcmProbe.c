@@ -37,7 +37,8 @@
  * NVRAM image at the top of RAM with the Apple random-seed footer below it, reset vector
  * to TCM 0, CR4 released, and the last RAM word polled for the shared-area address.
  * Mailbox interrupts stay masked and no ring exists, so the dongle has nothing to DMA.
- * Files: service Parameters FirmwareFile / NvramFile (NT paths, set by the bench).
+ * Files: service Parameters FirmwareFile / NvramFile (NT paths, set by the bench).  Without
+ * them the load stops after the reset round trip (DownloadStatus 2): the R2 rung.
  * ReleaseHardware resets the chip again when firmware was started. */
 /* Rev 4 (G4-0 / BT-1, docs/drivers/wifi-bt/G4_FIRMWARE_AND_BT.md): after the chip ID, walk
  * the enumeration ROM, read the ARM CR4 state and TCM size, parse the OTP module string,
@@ -442,6 +443,22 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     if (!Ctx->Tcm || Ctx->Bar0Length < BCM_PCIE_BAR0_MIN_MAP)
         return DlNoTcmBar;
 
+    /* per-load reset path (always, also without staged files = the R2 round trip): whole-chip watchdog reset, then ARM halted and D11 disabled */
+    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
+    (VOID)bcm_bp_watchdog_reset(Bp, Ctx->Cores);
+    Ctx->WindowCached = ~0u;
+    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
+    if (pcie->rev >= 64) {
+        mbInt = BCM_PCIE2_64_MAILBOXINT;
+        mbMask = BCM_PCIE2_64_MAILBOXMASK;
+    } else {
+        mbInt = BCM_PCIE2_MAILBOXINT;
+        mbMask = BCM_PCIE2_MAILBOXMASK;
+    }
+    cfg = ProbePcie2Rd(Ctx, mbInt);
+    if (cfg != 0xffffffffu)
+        ProbePcie2Wr(Ctx, mbInt, cfg);
+
     if (!NT_SUCCESS(ProbeParamPath(WdfDeviceGetDriver(Device), L"FirmwareFile", &fwPath)) ||
         !NT_SUCCESS(ProbeParamPath(WdfDeviceGetDriver(Device), L"NvramFile", &nvPath))) {
         st = DlNoFiles;
@@ -478,21 +495,6 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
         goto out;
     }
 
-    /* per-load reset path: whole-chip watchdog reset, then ARM halted and D11 disabled */
-    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
-    (VOID)bcm_bp_watchdog_reset(Bp, Ctx->Cores);
-    Ctx->WindowCached = ~0u;
-    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
-    if (pcie->rev >= 64) {
-        mbInt = BCM_PCIE2_64_MAILBOXINT;
-        mbMask = BCM_PCIE2_64_MAILBOXMASK;
-    } else {
-        mbInt = BCM_PCIE2_MAILBOXINT;
-        mbMask = BCM_PCIE2_MAILBOXMASK;
-    }
-    cfg = ProbePcie2Rd(Ctx, mbInt);
-    if (cfg != 0xffffffffu)
-        ProbePcie2Wr(Ctx, mbInt, cfg);
 
     ramsize = bcm_bp_cr4_ramsize(Bp, cr4);
     ProbeWriteReceipt(Device, L"TcmRamSize", ramsize);

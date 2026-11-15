@@ -16,8 +16,7 @@
 #ifndef BCM_FW_H
 #define BCM_FW_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "bcm_types.h"
 
 #define BCM_FW_NAME_MAX 64u
 

@@ -44,6 +44,7 @@
     <ClCompile Include="..\..\common\bcm_bp.c" />
     <ClCompile Include="..\..\common\bcm_fw.c" />
     <ClInclude Include="..\..\common\bcm_fw.h" />
+    <ClInclude Include="..\..\common\bcm_types.h" />
     <ClInclude Include="..\..\common\bcm_bp.h" />
     <ClInclude Include="..\..\common\bcm_chip.h" />
     <Inf Include="AppleBcmProbe.inf" />
