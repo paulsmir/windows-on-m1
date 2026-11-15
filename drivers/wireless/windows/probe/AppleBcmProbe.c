@@ -32,7 +32,15 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 7u
+#define PROBE_VERSION 8u
+/* Rev 8 (after EXP2501): registry markers did not survive the HV panic, so every stage
+ * marker is also written as one byte to the function's config 0x3C (Interrupt Line, a
+ * software scratch byte); the m1n1 ECAM filter prints it on the vUART ("guest marker"),
+ * which survives any guest or HV failure.  At load start the guest MAIR_EL1 is sent the
+ * same way (0xA0, eight bytes low first, 0xA1) and recorded: it tells which Device memory
+ * types Windows has available for MmMapIoSpaceEx(PAGE_NOCACHE), without a fault.  The
+ * original 0x3C value is restored at ReleaseHardware. */
+#define CFG_INTLINE 0x3c
 /* Rev 7 (after EXP2499): staged, crash-attributable bring-up in one package.  The service
  * Parameters value StageMask enables stages one at a time (default 0x01 = EROM + agent
  * states only); before each stage a "Stage" marker is written and the device key is
@@ -140,6 +148,8 @@ typedef struct PROBE_CONTEXT {
     KEVENT IoctlDone;
     bcm_mb_completion Ioctl;
     ULONG StageMask;
+    UCHAR IntLineSaved;
+    BOOLEAN IntLineValid;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -176,10 +186,16 @@ static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULON
 
 /* Stage marker: written and the device key flushed, so a crash leaves the step on disk
  * together with every receipt written before it. */
+static VOID ProbeMarker(_In_ PPROBE_CONTEXT Ctx, _In_ UCHAR Value);
+
 static VOID ProbeStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
+    /* vUART breadcrumb first (survives anything): Stage = value, StageDone = value | 0x80;
+     * sub-step 0x100 maps to 0x40 */
+    ProbeMarker(ProbeGetContext(Device), (UCHAR)((Value & 0x3fu) | ((Value & 0x100u) ? 0x40u : 0u) |
+                                                 (Name[5] == L'D' ? 0x80u : 0u)));
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE | KEY_READ,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
@@ -218,6 +234,13 @@ static NTSTATUS ProbeConfigRead32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _O
     done = Ctx->Bus.GetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, Value, Offset,
                                sizeof(*Value));
     return done == sizeof(*Value) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
+}
+
+static VOID ProbeMarker(_In_ PPROBE_CONTEXT Ctx, _In_ UCHAR Value)
+{
+    /* only once the original byte is saved (it is restored at ReleaseHardware) */
+    if (Ctx->BusValid && Ctx->IntLineValid)
+        (VOID)Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, CFG_INTLINE, 1);
 }
 
 static NTSTATUS ProbeConfigWrite16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _In_ USHORT Value)
@@ -326,6 +349,20 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
 
     Ctx->StageMask = ProbeStageMask(Device);
     ProbeWriteReceipt(Device, L"StageMaskUsed", Ctx->StageMask);
+    /* guest memory-attribute table, also on the vUART: 0xA0, MAIR_EL1 bytes low first, 0xA1 */
+    if (!Ctx->IntLineValid &&
+        Ctx->Bus.GetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Ctx->IntLineSaved, CFG_INTLINE, 1) == 1)
+        Ctx->IntLineValid = TRUE;
+    {
+        ULONG64 mair = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 0, 10, 2, 0));
+        ULONG k;
+        ProbeWriteReceipt(Device, L"MairEl1Low", (ULONG)mair);
+        ProbeWriteReceipt(Device, L"MairEl1High", (ULONG)(mair >> 32));
+        ProbeMarker(Ctx, 0xa0);
+        for (k = 0; k < 8; k++)
+            ProbeMarker(Ctx, (UCHAR)(mair >> (8 * k)));
+        ProbeMarker(Ctx, 0xa1);
+    }
     ProbeStage(Device, L"StageDone", 0);
     ProbeStage(Device, L"Stage", STAGE_EROM);
     cores = (bcm_bp_cores *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cores), PROBE_TAG);
@@ -1202,6 +1239,10 @@ ProbeEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTransl
         ctx->WindowCached = ~0u;
         (VOID)bcm_bp_cr4_set_passive(&bp, ctx->Cores);
         ctx->FwStarted = FALSE;
+    }
+    if (ctx->IntLineValid && ctx->BusValid) {
+        (VOID)ctx->Bus.SetBusData(ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &ctx->IntLineSaved, CFG_INTLINE, 1);
+        ctx->IntLineValid = FALSE;
     }
     if (ctx->CommonBuffer) {
         WdfObjectDelete(ctx->CommonBuffer);
