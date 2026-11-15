@@ -5,8 +5,9 @@
 EXP2513 V6: firmware 18.90.5.0.7.8.177 boots only with "macaddr=" in its NVRAM.  Until Mu
 publishes the address to Windows (docs/drivers/wifi-bt/MAC_ADDRESS_PATH.md), the bench:
 
-  1. read   - at "Running proxy", BEFORE run_uefi: reads /arm-io/wlan local-mac-address
-              through the proxy and stores the 6 bytes in a 0600 host file outside the
+  1. read   - at "Running proxy", BEFORE run_uefi: reads /chosen mac-address-wifi0 (the
+              Asahi m1n1 source; must equal /arm-io/wlan local-mac-address, which EXP2513
+              V6 used) through the proxy and stores the 6 bytes in a 0600 host file outside the
               repository (default ~/.config/agx-bench/wlan-mac.bin, env WLAN_MAC_FILE).
   2. stage  - after guest SSH is up: writes Services\\AppleBcmProbe\\Parameters\\MacAddress
               (REG_BINARY, 6 bytes) in the guest.  The address travels only on ssh stdin,
@@ -70,6 +71,16 @@ def load() -> bytes:
     if not valid_mac(mac):
         raise SystemExit("WLAN_MAC_ERROR host file is not a valid 6-byte unicast address")
     return mac
+
+
+def pick(chosen: bytes, node: bytes) -> int:
+    """The Asahi source must exist; when the wlan node also carries an address it must be
+    the same one (else the two firmware-visible identities would disagree)."""
+    if not valid_mac(chosen):
+        raise SystemExit("WLAN_MAC_ERROR /chosen mac-address-wifi0 missing or invalid")
+    if node and node != chosen:
+        raise SystemExit("WLAN_MAC_ERROR /arm-io/wlan local-mac-address differs from /chosen")
+    return 1 if node else 0
 
 
 def patterns(mac: bytes) -> list[bytes]:
@@ -148,9 +159,13 @@ def main(argv=None) -> int:
 
     if a.cmd == "read":
         from m1n1.setup import u  # noqa: E402  (bench proxyclient on PYTHONPATH)
-        raw = bytes(getattr(u.adt["/arm-io/wlan"], "local_mac_address", b""))
-        save(raw[:6])
-        print("WLAN_MAC_READ ok len=6 source=/arm-io/wlan/local-mac-address", flush=True)
+        # Asahi m1n1 kboot.c dt_set_mac_addresses: /chosen mac-address-wifi0 -> wifi0
+        # local-mac-address.  /arm-io/wlan local-mac-address (used by EXP2513 V6) must agree.
+        chosen = bytes(getattr(u.adt["/chosen"], "mac_address_wifi0", b""))[:6]
+        node = bytes(getattr(u.adt["/arm-io/wlan"], "local_mac_address", b""))[:6]
+        same = pick(chosen, node)
+        save(chosen)
+        print("WLAN_MAC_READ ok len=6 source=/chosen/mac-address-wifi0 wlan_node_equal=%d" % same, flush=True)
         return 0
     if a.cmd == "stage":
         out = guest(stage_script(load()), 60)

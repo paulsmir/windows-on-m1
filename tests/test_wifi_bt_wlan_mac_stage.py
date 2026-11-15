@@ -58,6 +58,13 @@ class Stage(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 w.save(bad)
 
+    def test_source_rule(self):
+        self.assertEqual(w.pick(MAC, MAC), 1)
+        self.assertEqual(w.pick(MAC, b""), 0)
+        for chosen, node in ((b"", MAC), (MAC, bytes([2, 0, 0, 0, 0, 1]))):
+            with self.assertRaises(SystemExit):
+                w.pick(chosen, node)
+
     def test_file_inside_repo_refused(self):
         os.environ["WLAN_MAC_FILE"] = str(ROOT / ".local/wlan-mac.bin")
         with self.assertRaises(SystemExit):
