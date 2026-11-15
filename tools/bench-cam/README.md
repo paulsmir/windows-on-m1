@@ -88,6 +88,13 @@ Repeat the calibration whenever the phone or the bench is moved.
 - `--focus DIOPTRES` is accepted by the camera; whether the lens really holds the
   distance has to be checked on a placed phone.
 - The JPEG may carry padding after the end-of-image marker.
+- The phone is mounted in landscape, so the stored default is `rotate 0`.
+- After the phone ran on battery (cable unplugged), the vendor power manager set the
+  app-op `RUN_ANY_IN_BACKGROUND` to `ignore`; the foreground service was demoted and
+  the camera refused the app ("cannot open camera from background"). `snap` detects
+  this error, restores the app-op over adb and retries once; `status` reports
+  `background_restricted`.
+- At about 70 cm, taskbar-sized text on the laptop panel is readable in a region crop.
 
 ## Tests
 

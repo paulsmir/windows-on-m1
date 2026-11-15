@@ -275,6 +275,11 @@ def request(serial, action, request_id, extras, wait_s=25):
     raise BenchCamError(EXIT_CAPTURE_FAILED, f"no result from the phone within {wait_s} s (app killed or blocked by the power manager?) {tail}".strip())
 
 
+def lift_background_restriction(serial):
+    shell(serial, f"cmd appops set {PACKAGE} RUN_ANY_IN_BACKGROUND allow")
+    shell(serial, f"dumpsys deviceidle whitelist +{PACKAGE}")
+
+
 def cleanup_remote(serial, request_id):
     shell(serial, f"rm -f {REMOTE_DIR}/{request_id}.jpg {REMOTE_DIR}/{request_id}.json {REMOTE_DIR}/{request_id}.*.part")
 
@@ -352,8 +357,16 @@ def snap_once(serial, config, options, label=None, out=None, region_names=()):
     request_id = f"{target.stem}-{os.getpid()}"
 
     started = time.monotonic()
+    healed = False
     try:
         result = request(serial, "snap", request_id, capture_extras(options))
+        if not result.get("ok") and "from background" in str(result.get("error")):
+            # The vendor power manager restricted the app (seen after running on battery):
+            # its foreground service was demoted and the camera refuses background callers.
+            lift_background_restriction(serial)
+            cleanup_remote(serial, request_id)
+            healed = True
+            result = request(serial, "snap", request_id, capture_extras(options))
         if not result.get("ok"):
             reason = result.get("error", "unknown error")
             if not unlocked_since_boot(serial):
@@ -381,6 +394,7 @@ def snap_once(serial, config, options, label=None, out=None, region_names=()):
         "taken_utc": taken.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "label": label or "",
         "round_trip_ms": round((time.monotonic() - started) * 1000),
+        "background_restriction_lifted": healed,
         "options": {k: v for k, v in options.items() if v is not None},
         "phone": {k: v for k, v in result.items() if k not in ("id", "ok")},
     }
@@ -547,6 +561,8 @@ def cmd_status(args):
             status["camera_permission"] = "CAMERA: granted=true" in package
             _c, leftovers, _e = shell(serial, f"ls {REMOTE_DIR} 2>/dev/null | wc -l")
             status["files_left_on_phone"] = leftovers.strip()
+            _c, ops, _e = shell(serial, f"cmd appops get {PACKAGE} RUN_ANY_IN_BACKGROUND")
+            status["background_restricted"] = "ignore" in ops or "deny" in ops
             if not status["camera_permission"]:
                 status["problem"] = "camera permission not granted: run `bench-cam install` or open the app on the phone"
                 code = EXIT_CAPTURE_FAILED
@@ -608,7 +624,7 @@ def cmd_install(args):
     if code != 0 or "Success" not in out:
         raise BenchCamError(EXIT_NOT_INSTALLED, "adb install failed: " + (out + err).strip()[-300:])
     shell(serial, f"pm grant {PACKAGE} android.permission.CAMERA")
-    shell(serial, f"dumpsys deviceidle whitelist +{PACKAGE}")
+    lift_background_restriction(serial)
     if not config.get("serial") and not args.no_bind:
         update_config(serial=serial)
     print("installed; camera permission granted; phone bound")
