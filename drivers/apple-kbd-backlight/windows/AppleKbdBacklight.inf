@@ -41,7 +41,8 @@ ErrorControl=1
 ServiceBinary=%13%\AppleKbdBacklight.sys
 AddReg=AppleKbdBacklight_ServiceParameters
 
-; Driver-owned state that must survive a devnode removal (FinalExit* receipt).
+; Driver-owned state that must survive a driver update or devnode removal:
+; UserLevel (the user's choice) and the FinalExit* receipt.
 [AppleKbdBacklight_ServiceParameters]
 HKR,Parameters,,0x00000010
 

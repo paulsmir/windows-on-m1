@@ -321,6 +321,22 @@ class WindowsPackageTests(unittest.TestCase):
         inf = (DRIVER / "windows/AppleKbdBacklight.inf").read_text()
         self.assertIn("HKR,Parameters,,0x00000010", inf)
 
+    def test_user_level_survives_devnode_removal_with_migration(self):
+        """Architect decision after EXP2491: UserLevel in the service key,
+        copied once from the device key when only the old value exists."""
+        device = (DRIVER / "windows/src/device.c").read_text()
+        load = device[device.index("static ULONG KbdblLoadUserLevel("):]
+        load = load[:load.index("\n}\n")]
+        self.assertIn("WdfDriverOpenParametersRegistryKey", load)
+        query = load.index("WdfRegistryQueryULong")
+        fallback = load.index("KbdblLoadDeviceValue(Device, KbdblLevelValueName", query)
+        self.assertLess(fallback, load.index("WdfRegistryAssignULong"))
+        persist = device[device.index("VOID KbdblEvtPersistWork("):]
+        persist = persist[:persist.index("\n}\n")]
+        self.assertIn("WdfDriverOpenParametersRegistryKey", persist)
+        self.assertNotIn("PLUGPLAY_REGKEY_DEVICE", persist)
+        self.assertIn("KbdblLoadUserLevel(Device)", device)
+
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):
             text = source.read_text()

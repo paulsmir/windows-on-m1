@@ -144,8 +144,10 @@ VOID KbdblEvtPersistWork(WDFWORKITEM WorkItem)
     level = context->State.user_level;
     WdfSpinLockRelease(context->Lock);
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(context->Device,
-            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    /* Service key: the user's level survives a driver update and a devnode
+     * re-creation (architect decision after EXP2491). */
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(context->Device),
+            KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
     RtlInitUnicodeString(&name, KbdblLevelValueName);
     (VOID)WdfRegistryAssignULong(key, &name, level);
@@ -166,6 +168,34 @@ static ULONG KbdblLoadDeviceValue(WDFDEVICE Device, PCWSTR Name, ULONG Default,
     RtlInitUnicodeString(&name, Name);
     if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) || value > Maximum)
         value = Default;
+    WdfRegistryClose(key);
+    return value;
+}
+
+/*
+ * The user's level lives in Services\AppleKbdBacklight\Parameters\UserLevel.
+ * Migration, once: a valid level in the device key (packages up to e98288c9)
+ * with none in the service key is copied there.  Returns 0x100 when no valid
+ * level exists (the user never chose one).  PASSIVE_LEVEL.
+ */
+static ULONG KbdblLoadUserLevel(WDFDEVICE Device)
+{
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG value = KBDBL_LEVEL_MAX + 1u;
+
+    RtlInitUnicodeString(&name, KbdblLevelValueName);
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+            KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return KbdblLoadDeviceValue(Device, KbdblLevelValueName,
+                                    KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ||
+        value > KBDBL_LEVEL_MAX) {
+        value = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
+                                     KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
+        if (value <= KBDBL_LEVEL_MAX)
+            (VOID)WdfRegistryAssignULong(key, &name, value);
+    }
     WdfRegistryClose(key);
     return value;
 }
@@ -325,16 +355,17 @@ NTSTATUS KbdblEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
                                 &context->Config, &context->Geometry) != KBDBL_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     /* macOS: "turn keyboard backlight off after inactivity" is a user
-     * setting (Never/5 s/10 s/30 s/1 min/5 min); the same choice lives in
-     * the device key IdleTimeoutSeconds, 0 = never. */
+     * setting (Never/5 s/10 s/30 s/1 min/5 min).  Windows has no UI for it
+     * here, so IdleTimeoutSeconds is a bench/admin override in the device key
+     * (0 = never); it moves next to UserLevel once a user-facing control
+     * exists. */
     context->Config.idle_timeout_s = KbdblLoadDeviceValue(Device,
         KbdblIdleValueName, context->Config.idle_timeout_s, 3600);
     kbdbl_state_init(&context->State, &context->Config);
     context->HardwareFault = FALSE;     /* a new start may retry once */
     {
         /* 0x100 = absent or invalid: the user never chose a level. */
-        ULONG persisted = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
-                                               KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
+        ULONG persisted = KbdblLoadUserLevel(Device);
         context->State.user_level_explicit = persisted <= KBDBL_LEVEL_MAX;
         context->State.user_level = context->State.user_level_explicit ?
             persisted : context->Config.default_level;
