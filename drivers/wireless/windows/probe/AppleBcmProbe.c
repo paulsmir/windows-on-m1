@@ -32,7 +32,11 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 12u
+#define PROBE_VERSION 13u
+/* Rev 13: StageMask bit 0x80 = read the OTP AFTER the watchdog reset round trip, just
+ * before the download (brcmf_pcie_probe order: chip attach/reset, then
+ * brcmf_pcie_read_otp, then the download); with 0x80 the early 0x04 position is skipped. */
+#define STAGE_OTP_LINUX_ORDER 0x80u
 /* Rev 12 (behaviour variable after EXP2508): StageMask bit 0x40 keeps the function's link
  * power management OFF across the firmware boot: LinkCtl ASPM (bits 1:0) and Enable Clock
  * PM (bit 8, CLKREQ#) cleared before the download and not restored.  Windows enabled them
@@ -465,7 +469,7 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
     }
 
     /* 0x04: OTP from the table's core, only when that core is accessible */
-    if (Ctx->StageMask & STAGE_OTP) {
+    if ((Ctx->StageMask & STAGE_OTP) && !(Ctx->StageMask & STAGE_OTP_LINUX_ORDER)) {
         ProbeStage(Device, L"Stage", STAGE_OTP);
         otpbuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2u * Desc->wlan_otp.words, PROBE_TAG);
         if (otpbuf) {
@@ -507,6 +511,23 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
             ProbeWriteReceipt(Device, L"Cr4AccessibleAfterReset", (ULONG)bcm_bp_core_accessible(&bp, cr4));
         }
         ProbeStage(Device, L"StageDone", STAGE_WDRESET);
+    }
+
+    /* 0x80: OTP after the reset round trip (Linux order), right before the download */
+    if (Ctx->StageMask & STAGE_OTP_LINUX_ORDER) {
+        ProbeStage(Device, L"Stage", STAGE_OTP_LINUX_ORDER);
+        otpbuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2u * Desc->wlan_otp.words, PROBE_TAG);
+        if (otpbuf) {
+            r = bcm_bp_otp_read(&bp, Desc, cores, otpbuf, 2u * Desc->wlan_otp.words, &otp);
+            ProbeWriteReceipt(Device, L"OtpStatus", (ULONG)r);
+            if (r == BCM_BP_OK) {
+                ProbeWriteReceiptString(Device, L"OtpModule", otp.module);
+                ProbeWriteReceiptString(Device, L"OtpVendor", otp.vendor);
+                ProbeWriteReceiptString(Device, L"OtpVersion", otp.version);
+            }
+            ExFreePoolWithTag(otpbuf, PROBE_TAG);
+        }
+        ProbeStage(Device, L"StageDone", STAGE_OTP_LINUX_ORDER);
     }
 
     /* 0x40: endpoint link PM off for the firmware boot (single variable vs. 0x1F) */
