@@ -32,7 +32,13 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 8u
+#define PROBE_VERSION 9u
+/* Rev 9 (after EXP2506, R3 timeout): read-only download diagnostics.  Before releasing
+ * the CR4, every firmware word, the NVRAM image, the seed footer and the last word are
+ * read back from TCM and compared (mismatch count, first offset, expected/actual); the
+ * write and verify phases are timed.  After release the CR4 agent IOCTL/RESET_CTL are
+ * read back; on a timeout the last 64 KiB of RAM and the first 4 KiB after the image are
+ * stored as REG_BINARY receipts (firmware console text / trap data are expected there). */
 /* Rev 8 (after EXP2501): registry markers did not survive the HV panic, so every stage
  * marker is also written as one byte to the function's config 0x3C (Interrupt Line, a
  * software scratch byte); the m1n1 ECAM filter prints it on the vUART ("guest marker"),
@@ -182,6 +188,25 @@ static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULON
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+}
+
+static VOID ProbeWriteReceiptBinary(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) PVOID Data,
+                                    _In_ ULONG Len)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, Len, Data);
+    WdfRegistryClose(key);
+}
+
+static ULONG ProbeMsSince(_In_ LARGE_INTEGER T0)
+{
+    LARGE_INTEGER f, t = KeQueryPerformanceCounter(&f);
+    return f.QuadPart ? (ULONG)(((t.QuadPart - T0.QuadPart) * 1000) / f.QuadPart) : 0;
 }
 
 /* Stage marker: written and the device key flushed, so a crash leaves the step on disk
@@ -604,6 +629,7 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     SIZE_T nvLen = 0, cap;
     const bcm_bp_core *cr4, *pcie;
     bcm_dl_plan plan;
+    LARGE_INTEGER t0;
     UCHAR seed[BCM_DL_SEED_LEN];
     UCHAR footer[8];
     DOWNLOAD_STATUS st = DlNotRun;
@@ -693,6 +719,7 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     ProbePcie2Wr(Ctx, BCM_PCIE2_CONFIGDATA, 0xffffffffu);
 
     /* firmware, last word cleared, NVRAM at the top, seed footer + seed below it */
+    t0 = KeQueryPerformanceCounter(NULL);
     ProbeTcmWrite(Ctx, plan.fw_addr, fw, fwLen);
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + plan.last_word), 0);
     /* C6385 false positive: nvLen <= cap is checked after bcm_nvram_build_image */
@@ -709,6 +736,42 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     ProbeTcmWrite(Ctx, plan.seed_footer_addr, footer, sizeof(footer));
     ProbeTcmWrite(Ctx, plan.seed_addr, seed, sizeof(seed));
     ProbeTcmZero(Ctx, plan.clear_from, plan.clear_to);
+    ProbeWriteReceipt(Device, L"DlWriteMs", ProbeMsSince(t0));
+
+    /* read-back verification of everything written (validates the bulk write path) */
+    t0 = KeQueryPerformanceCounter(NULL);
+    {
+        ULONG bad = 0, firstOff = 0xffffffffu, firstExp = 0, firstAct = 0, i;
+        struct { const UCHAR *src; ULONG addr; ULONG len; PCWSTR name; } chk[3];
+        ULONG k;
+        chk[0].src = fw; chk[0].addr = plan.fw_addr; chk[0].len = fwLen & ~3u; chk[0].name = L"VerifyFwBad";
+        chk[1].src = nvImage; chk[1].addr = plan.nvram_addr; chk[1].len = (ULONG)nvLen & ~3u; chk[1].name = L"VerifyNvramBad";
+        chk[2].src = footer; chk[2].addr = plan.seed_footer_addr; chk[2].len = sizeof(footer); chk[2].name = L"VerifyFooterBad";
+        for (k = 0; k < 3; k++) {
+            ULONG kbad = 0;
+            for (i = 0; i < chk[k].len; i += 4) {
+                ULONG exp = (ULONG)chk[k].src[i] | ((ULONG)chk[k].src[i + 1] << 8) |
+                            ((ULONG)chk[k].src[i + 2] << 16) | ((ULONG)chk[k].src[i + 3] << 24);
+                ULONG act = ProbeTcmRd32(Ctx, chk[k].addr + i);
+                if (act != exp) {
+                    if (firstOff == 0xffffffffu) {
+                        firstOff = chk[k].addr + i;
+                        firstExp = exp;
+                        firstAct = act;
+                    }
+                    kbad++;
+                }
+            }
+            ProbeWriteReceipt(Device, chk[k].name, kbad);
+            bad += kbad;
+        }
+        ProbeWriteReceipt(Device, L"VerifyBadTotal", bad);
+        ProbeWriteReceipt(Device, L"VerifyFirstBadAddr", firstOff);
+        ProbeWriteReceipt(Device, L"VerifyFirstBadExp", firstExp);
+        ProbeWriteReceipt(Device, L"VerifyFirstBadAct", firstAct);
+        ProbeWriteReceipt(Device, L"VerifySeedWord0", ProbeTcmRd32(Ctx, plan.seed_addr));
+    }
+    ProbeWriteReceipt(Device, L"DlVerifyMs", ProbeMsSince(t0));
     before = ProbeTcmRd32(Ctx, plan.last_word);
     ProbeWriteReceipt(Device, L"LastWordBefore", before);
 
@@ -717,8 +780,11 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
                                                  ((ULONG)fw[3] << 24));
     WRITE_REGISTER_ULONG((volatile ULONG *)Ctx->Tcm,
                          (ULONG)fw[0] | ((ULONG)fw[1] << 8) | ((ULONG)fw[2] << 16) | ((ULONG)fw[3] << 24));
+    ProbeWriteReceipt(Device, L"TcmWord0AfterVector", ProbeTcmRd32(Ctx, 0));
     (VOID)bcm_bp_cr4_set_active(Bp, Ctx->Cores);
     Ctx->FwStarted = TRUE;
+    ProbeWriteReceipt(Device, L"Cr4IoctlAfterRelease", bcm_bp_core_ioctl(Bp, cr4));
+    ProbeWriteReceipt(Device, L"Cr4ResetCtlAfterRelease", bcm_bp_core_resetctl(Bp, cr4));
 
     for (ms = 0; ms < BCM_FW_UP_TIMEOUT_MS; ms += 50) {
         delay.QuadPart = -50LL * 10000;
@@ -730,8 +796,27 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     ProbeWriteReceipt(Device, L"FwUpMs", ms);
     ProbeWriteReceipt(Device, L"SharedRamAddr", shared);
     ProbeWriteReceipt(Device, L"Cr4StateAfter", bcm_bp_core_state(Bp, cr4));
+    ProbeWriteReceipt(Device, L"Cr4IoctlAfterPoll", bcm_bp_core_ioctl(Bp, cr4));
+    ProbeWriteReceipt(Device, L"Cr4ResetCtlAfterPoll", bcm_bp_core_resetctl(Bp, cr4));
     if (shared == before) {
         st = DlTimeout;
+        /* status-6 rung: RAM tail (console/trap area) and the 4 KiB after the image */
+        {
+            ULONG tailLen = 0x10000, headLen = 0x1000, i;
+            PULONG tbuf = (PULONG)ExAllocatePool2(POOL_FLAG_PAGED, tailLen, PROBE_TAG);
+            if (tbuf) {
+                ULONG from = Desc->tcm_rambase + ramsize - tailLen;
+                for (i = 0; i < tailLen / 4; i++)
+                    tbuf[i] = ProbeTcmRd32(Ctx, from + 4 * i);
+                ProbeWriteReceipt(Device, L"DumpTailAddr", from);
+                ProbeWriteReceiptBinary(Device, L"DumpTail", tbuf, tailLen);
+                for (i = 0; i < headLen / 4; i++)
+                    tbuf[i] = ProbeTcmRd32(Ctx, ((plan.fw_addr + fwLen + 3) & ~3u) + 4 * i);
+                ProbeWriteReceipt(Device, L"DumpAfterFwAddr", (plan.fw_addr + fwLen + 3) & ~3u);
+                ProbeWriteReceiptBinary(Device, L"DumpAfterFw", tbuf, headLen);
+                ExFreePoolWithTag(tbuf, PROBE_TAG);
+            }
+        }
     } else if (shared < Desc->tcm_rambase || shared >= Desc->tcm_rambase + ramsize ||
                (SIZE_T)shared + 4 > Ctx->TcmLength) {
         st = DlBadShared;
