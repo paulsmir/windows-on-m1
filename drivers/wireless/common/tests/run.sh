@@ -9,6 +9,10 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     "$here/../bcm_bp.c" "$here/../bcm_fw.c" "$here/../bcm_chips.c" "$here/test_bcm_bp.c" -o "$build/test_bcm_bp"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "$here/../bcm_msgbuf.c" "$here/test_bcm_msgbuf.c" -o "$build/test_bcm_msgbuf"
+"$build/test_bcm_msgbuf"
 "$build/test_bcm_bp"
 # a hang is a failure, not a wait
 "$build/test_bcm_fw" &

@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Broadcom PCIe "msgbuf" host protocol, OS-independent and host-tested: the shared-area
+ * fields the host reads from TCM, the five common rings, and the control messages the
+ * bring-up needs (ioctl request, ioctl-response / event buffer posts, completions).
+ *
+ * Behaviour reference (ported, not copied): brcmfmac pcie.c (shared area, ring info,
+ * ring memory descriptors, mailbox bits) and msgbuf.c / commonring.c (message layout,
+ * ring index rules), ISC licence, Broadcom + Asahi Linux.
+ */
+#ifndef BCM_MSGBUF_H
+#define BCM_MSGBUF_H
+
+#include "bcm_types.h"
+
+/* Shared area (offsets from the shared-area address in TCM) */
+#define BCM_SH_FLAGS             0u
+#define BCM_SH_CONSOLE_ADDR      20u
+#define BCM_SH_MAX_RXBUFPOST     34u  /* u16 */
+#define BCM_SH_RX_DATAOFFSET     36u
+#define BCM_SH_HTOD_MB_DATA_ADDR 40u
+#define BCM_SH_DTOH_MB_DATA_ADDR 44u
+#define BCM_SH_RING_INFO_ADDR    48u
+#define BCM_SH_DMA_SCRATCH_LEN   52u
+#define BCM_SH_DMA_SCRATCH_ADDR  56u
+#define BCM_SH_DMA_RINGUPD_LEN   64u
+#define BCM_SH_DMA_RINGUPD_ADDR  68u
+#define BCM_SH_FLAGS2            80u
+#define BCM_SH_HOST_CAP          84u
+#define BCM_SH_FLAGS3            108u
+#define BCM_SH_HOST_CAP2         112u
+
+#define BCM_SH_VERSION_MASK      0x00ffu
+#define BCM_SH_MIN_VERSION       5u
+#define BCM_SH_MAX_VERSION       7u
+#define BCM_SH_DMA_INDEX         0x10000u
+#define BCM_SH_DMA_2B_IDX        0x100000u
+#define BCM_SH_USE_MAILBOX       0x2000000u
+#define BCM_SH_HOSTRDY_DB1       0x10000000u
+#define BCM_SH_DAR               0x80000000u
+
+#define BCM_HOSTCAP_H2D_ENABLE_HOSTRDY 0x400u
+#define BCM_HOSTCAP_DS_NO_OOB_DW       0x1000u
+#define BCM_HOSTCAP_H2D_DAR            0x10000u
+
+/* Ring info (at the ring-info address) */
+#define BCM_RI_RINGMEM          0u
+#define BCM_RI_H2D_W_IDX_PTR    4u
+#define BCM_RI_H2D_R_IDX_PTR    8u
+#define BCM_RI_D2H_W_IDX_PTR    12u
+#define BCM_RI_D2H_R_IDX_PTR    16u
+#define BCM_RI_MAX_FLOWRINGS    52u  /* u16, after four 8-byte host addresses */
+#define BCM_RI_MAX_SUBMISSION   54u
+#define BCM_RI_MAX_COMPLETION   56u
+/* Ring memory descriptor (one per common ring, 16 bytes) */
+#define BCM_RM_MAX_ITEM         4u   /* u16 */
+#define BCM_RM_LEN_ITEMS        6u   /* u16 */
+#define BCM_RM_BASE_ADDR        8u   /* u64 */
+#define BCM_RM_SIZE             16u
+
+/* Mailbox / doorbell registers in the PCIe2 core (offsets in the BAR0 PCIe2 view) */
+#define BCM_PCIE2_H2D_MAILBOX_0     0x140u
+#define BCM_PCIE2_H2D_MAILBOX_1     0x144u
+#define BCM_PCIE2_64_H2D_MAILBOX_0  0xa20u
+#define BCM_PCIE2_64_H2D_MAILBOX_1  0xa24u
+#define BCM_MB_INT_FN0              0x0300u
+#define BCM_MB_INT_D2H_DB           0x00ff0000u
+#define BCM_MB_64_INT_D2H_DB        0x0000ffffu
+
+/* Common rings */
+enum bcm_mb_ring_id {
+    BCM_RING_CTRL_SUBMIT = 0,   /* H2D */
+    BCM_RING_RXPOST_SUBMIT = 1, /* H2D */
+    BCM_RING_CTRL_COMPLETE = 2, /* D2H */
+    BCM_RING_TX_COMPLETE = 3,   /* D2H */
+    BCM_RING_RX_COMPLETE = 4,   /* D2H */
+    BCM_RING_COUNT = 5,
+};
+#define BCM_RING_H2D_COUNT 2u
+
+typedef struct bcm_mb_ring {
+    uint32_t max_item, item_size;
+    uint32_t w, r;              /* host copies of the indices */
+    uint32_t w_idx_addr, r_idx_addr; /* TCM addresses of the device-visible indices */
+    uint32_t buf_off;           /* offset of the ring memory inside the host DMA buffer */
+} bcm_mb_ring;
+
+/* Host DMA buffer layout: rings, scratch, ring-update, ioctl request, posted buffers. */
+#define BCM_MB_CTRL_BUF_LEN      8192u  /* BRCMF_MSGBUF_MAX_CTL_PKT_SIZE */
+#define BCM_MB_IOCTL_REQ_LEN     1518u  /* BRCMF_TX_IOCTL_MAX_MSG_SIZE */
+#define BCM_MB_SCRATCH_LEN       8u
+#define BCM_MB_RINGUPD_LEN       1024u
+#define BCM_MB_POSTED_IOCTL      4u
+#define BCM_MB_POSTED_EVENT      4u
+typedef struct bcm_mb_layout {
+    bcm_mb_ring ring[BCM_RING_COUNT];
+    uint32_t scratch_off, ringupd_off, ioctl_req_off;
+    uint32_t ioctl_buf_off[BCM_MB_POSTED_IOCTL];
+    uint32_t event_buf_off[BCM_MB_POSTED_EVENT];
+    uint32_t total;             /* bytes, 4 KiB multiple */
+} bcm_mb_layout;
+
+/* Ring geometry for the shared-area version (item sizes changed at version 7). */
+int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out);
+/* TCM index addresses for TCM-resident indices (4 bytes per ring, H2D then D2H). */
+void bcm_mb_set_tcm_indices(bcm_mb_layout *l, uint32_t h2d_w, uint32_t h2d_r, uint32_t d2h_w,
+                            uint32_t d2h_r);
+
+/* H2D ring: free slots given the device's read index. */
+uint32_t bcm_mb_ring_space(const bcm_mb_ring *ring);
+/* Byte offset (in the host buffer) of the next write slot; advance with commit. */
+uint32_t bcm_mb_ring_write_slot(const bcm_mb_ring *ring);
+void bcm_mb_ring_commit(bcm_mb_ring *ring, uint32_t n);
+/* D2H ring: items available given w (device), byte offset of item r; consume. */
+uint32_t bcm_mb_ring_avail(const bcm_mb_ring *ring);
+uint32_t bcm_mb_ring_read_slot(const bcm_mb_ring *ring);
+void bcm_mb_ring_consume(bcm_mb_ring *ring, uint32_t n);
+
+/* Messages */
+#define BCM_MSG_GEN_STATUS          0x01u
+#define BCM_MSG_RING_STATUS         0x02u
+#define BCM_MSG_IOCTLPTR_REQ        0x09u
+#define BCM_MSG_IOCTLPTR_REQ_ACK    0x0au
+#define BCM_MSG_IOCTLRESP_BUF_POST  0x0bu
+#define BCM_MSG_IOCTL_CMPLT         0x0cu
+#define BCM_MSG_EVENT_BUF_POST      0x0du
+#define BCM_MSG_WL_EVENT            0x0eu
+#define BCM_MSG_D2H_MAILBOX_DATA    0x24u
+#define BCM_IOCTL_REQ_PKTID         0xfffeu
+#define BCM_C_GET_VAR               262u
+
+/* 40-byte H2D control items written into the ring slot. */
+void bcm_mb_encode_buf_post(uint8_t *slot, uint32_t item_size, int event, uint32_t pktid,
+                            uint64_t addr, uint16_t len);
+void bcm_mb_encode_ioctl(uint8_t *slot, uint32_t item_size, uint32_t cmd, uint16_t trans_id,
+                         uint16_t in_len, uint16_t out_len, uint64_t req_addr);
+
+typedef struct bcm_mb_completion {
+    uint8_t msgtype, ifidx;
+    uint32_t request_id;
+    int16_t status;
+    uint16_t resp_len;          /* IOCTL_CMPLT */
+    uint16_t trans_id;          /* IOCTL_CMPLT */
+    uint32_t cmd;               /* IOCTL_CMPLT */
+    uint16_t event_len;         /* WL_EVENT */
+} bcm_mb_completion;
+void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out);
+
+/* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
+uint32_t bcm_mb_host_cap(uint32_t flags);
+
+#endif
