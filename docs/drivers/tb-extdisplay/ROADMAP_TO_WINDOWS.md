@@ -151,3 +151,109 @@ proposed as an addition to S1e's tool output.
 
 **Verdict for this dock:** 4 lanes are unconfirmed. Until U17 is solved,
 4K60 is out of reach; 1440p60 is the practical maximum.
+
+**Measured (EXP2477, 2026-11-15):** 3440×1440 @ 59.973 Hz, 8 bpc (about
+7.99 Gbit/s with the 1.12 blanking estimate) runs full screen on this dock
+and link. The practical maximum is therefore "1440 lines at 60 Hz", up to
+the ultrawide 3440 width.
+
+## 5. PD-1 (bench-next) and the external pipe
+
+Checked on `gpu/bench-next` 5b23029a against the PD-1 report
+(`.local/night-20261110/post-display-owner/IMPLEMENTATION.md`).
+
+* **No shared state today.** PD-1 changed `display.c` (release surface
+  selection, the guest surface geometry statics) and `display_guest.{c,h}`.
+  All of it is the internal pipe's global state (`dcp`, `fb_dva`,
+  `guest_fb_*`). `dcp_ext` keeps everything per instance in `dcp_ext_t`
+  and never calls `display_*`. Proof by objects: on the rebased TBX line
+  `display.o`, `display_guest.o`, `dcp.o` and every hv object disassemble
+  identically to bench-next (HARDWARE_PLAN TBX-S1f-b BEFORE).
+* **`hv_init` quiesce** (`hv.c:191-192`) acts only when the main display
+  is external (`display_is_external`, false on J313). It never touches
+  dcpext, so a cold-plugged external picture is not stopped at HV start.
+* **Release of an external instance (S1p-b onwards) needs per-pipe
+  state.** The PD-1 selector `display_release_select_surface()` is pure
+  and per surface, so it carries over unchanged. What changes is its
+  inputs:
+  * own surface = the pipe's m1n1 frame (the cold-plug framebuffer,
+    `cp.fb_iova`), not `fb_dva`;
+  * guest surface = none (the GOP surface exists only for the panel);
+  * result OWN → present the m1n1 frame; result NONE (no cold-plug frame)
+    → one clear swap (blank), not a failure. The panel keeps PD-1's rule
+    (no surface = release fails).
+  * Proposed shape: `struct display_pipe_release { own, guest }` per DCP
+    instance, the panel's built from today's statics, the external one
+    filled by `tbx_coldplug` / the instance broker. PD-1's slot-1 path
+    (`DCP_IOMFB_J313_*` panel checks) is IOMFB-owner only; the external
+    pipe uses the iBoot frontend, so that path is not reached.
+* **Receipt line.** PD-1's `display: release (guest|host) -> ...` names no
+  pipe. For two instances it gains the instance index (proposal for the
+  broker owner; not changed here).
+
+## 6. What the first guest-visible step (S2a) needs from the KMD
+
+Read-only facts from the current KMD (`drivers/apple-agx/render-admission`,
+`gpu/memory-latency` 2d3506c7):
+
+* `DxgkDdiStartDevice` reports one source and one child
+  (`lifecycle.c:558-559`).
+* `DxgkDdiQueryChildRelations` fills one descriptor: ChildUid 0, AcpiUid 0,
+  `D3DKMDT_VOT_INTERNAL`, `HpdAwarenessInterruptible` (`display.c:74-88`).
+* 19 checks reject any source or target other than 0 (`display.c` 15,
+  `mpo_windows.c` 2, `scanout_windows.c` 1, `allocation_windows.c` 1). The
+  vsync notification always reports VidPnTargetId 0
+  (`scanout_windows.c:2134`, `:2141`).
+* `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` refuses TargetId ≠ 0
+  and returns the POST display information (`display.c:1352-1363`).
+
+Needed for S2a (monitor attached before boot, fixed mode, no hot plug, no
+mode switch), behind a registry switch whose default keeps today's single
+display (so the GPU-visible recovery profile is unchanged). These are the
+N-displays items, with this machine's N = 2 as data:
+
+1. **Counts.** StartDevice reports N sources and N children, N from
+   `CAP_DISPLAY_INSTANCES` (BROKER_EXT_ABI section 1).
+2. **Child table, second entry.** ChildUid 1 (= instance index),
+   `TypeVideoOutput`, InterfaceTechnology from the instance's CONNECTOR
+   (2 → `D3DKMDT_VOT_DISPLAYPORT_EXTERNAL`; the dock's HDMI converter is
+   behind DP), AcpiUid 0 (no ACPI child), HpdAwareness from FLAGS bit 0
+   (S2a: the instance reports STATE CONNECTED from boot;
+   `DxgkCbIndicateChildStatus` connected once after start). [doc,
+   re-verify the AcpiUid and HPD-awareness rules on the WDK pages before
+   the KMD change.]
+3. **Child status and descriptor.** `DxgkDdiQueryChildStatus(1)` from
+   STATE. `DxgkDdiQueryDeviceDescriptor(1)`: EDID from the instance's EDID
+   window when EDID_LENGTH > 0; in S2a m1n1 publishes no EDID yet, so the
+   KMD answers "no descriptor" and supplies the single mode through
+   `DxgkDdiRecommendMonitorModes(1)`.
+4. **Per-target VidPN.** IsSupportedVidPn, EnumCofuncModality and
+   CommitVidPn accept one-to-one paths (source s → target s, s < N; no
+   clone in S2a). Target 1's mode set is the instance's mode records (one
+   in S2a, the mode m1n1 set), source 1's mode the same size in BGRA.
+   Per-display state as on `arch/c6-per-display` (`Display[4]`,
+   `SourceToTarget[]`).
+5. **Present per source.** SetVidPnSourceAddress / MPO flips with
+   VidPnSourceId 1 go to instance 1's present block (the same broker
+   client code, another base pointer). The pool is registered in each
+   instance (shared pool, BROKER_EXT_ABI section 5). Primary for 3440×1440
+   is 19.8 MB.
+6. **Vsync per target.** The ISR walks every mapped instance's IRQ_STATUS
+   (all lines arrive as MessageNumber 0) and reports VidPnTargetId = the
+   instance whose LATCHED it acknowledged, with that display's period; a
+   LATCHED with NO_SWAP is not a vblank.
+7. **Release per target.** Only the POST target (0, the panel) goes
+   through `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`, as today
+   (PD-1 shows the GOP surface there). Every other target is released by
+   the KMD itself at stop: RELEASE on that instance's present block; m1n1
+   then shows the pipe's own frame or blanks (section 5). The TargetId
+   check must accept the POST target id dxgkrnl passes; PD-1 lists the
+   0xFFFFFFFF case as open, and it belongs to the same change.
+8. **TDR / stop / restart.** On restart the KMD reads STATE and
+   ACTIVE_MODE of each instance and reports the child connected again
+   without a mode set (link and mode stay in m1n1, BROKER_EXT_ABI
+   section 5).
+
+Not needed for S2a: hot plug, SET_MODE, EDID, HDR/10 bpc, MPO on the
+external target, DisplayPort link info (UpdateMonitorLinkInfo answers for
+target 1 as for target 0).

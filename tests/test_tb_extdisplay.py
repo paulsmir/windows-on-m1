@@ -861,6 +861,56 @@ class Stage1fModesTests(unittest.TestCase):
         self.assertFalse(out["truncated"])
 
 
+class Stage1fbColdplugTests(unittest.TestCase):
+    HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_coldplug.h"
+
+    @staticmethod
+    def _raw(**kv):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        vals = {n: 0 for n in cp.FIELDS}
+        vals.update(version=1, port=1, timing_index=-1)
+        vals.update(kv)
+        return struct.pack("<%di" % len(cp.FIELDS), *[vals[n] for n in cp.FIELDS])
+
+    def test_exp2477_shaped_done(self):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        raw = self._raw(stage=13, hpm_status=0x108282ef,
+                        hpm_data_status=0x8571, pin=ord("D"), phy_mode=3, lanes=2, rate_mbps=5400,
+                        link_kbps=8640000, timing_index=32, width=3440, height=1440, fps=3930365,
+                        colour_bpp=32, need_kbps=7985519, fb_pa_hi=9, fb_pa_lo=0x5e420000)
+        r = cp.decode(raw)
+        self.assertEqual((r["stage_name"], r["pin"], r["hz"]), ("DONE", "D", 59.973))
+        self.assertEqual(r["fb_pa"], "0x95e420000")
+        self.assertEqual(cp.verdict(r), ("PASS", []))
+
+    def test_skip_is_not_failure_and_overbudget_fails(self):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        r = cp.decode(self._raw(stage=2, plan_reason=4))
+        self.assertEqual(cp.verdict(r)[0], "SKIPPED")
+        self.assertIn("NOT_HOST", cp.verdict(r)[1][0])
+        r = cp.decode(self._raw(stage=13, link_kbps=4320000, need_kbps=7985519))
+        self.assertEqual(cp.verdict(r)[0], "FAIL")
+        r = cp.decode(self._raw(stage=10, error=-110, set_mode_ret=-110))
+        self.assertEqual(cp.verdict(r), ("FAIL", ["stopped at SET_MODE (error -110)"]))
+
+    def test_op_failure_is_reported_not_decoded(self):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        out = cp.run(lambda *a: (1 << 64) - 2, lambda a, n: b"", lambda n: 0x1000)
+        self.assertEqual((out["request_ret"], out["outcome"]), (-2, "FAIL"))
+
+    def test_layout_matches_m1n1_header(self):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        if not self.HEADER.exists():
+            self.skipTest("m1n1 worktree is not on a branch with the cold plug")
+        text = self.HEADER.read_text()
+        self.assertIn("== 41 * 4", text)
+        stages = re.findall(r"TBX_CP_ST_(\w+) = (\d+)", text)
+        self.assertEqual([n for n, _ in stages], list(cp.STAGES))
+        body = text[text.index("struct tbx_coldplug_result {"):text.index("};", text.index("struct tbx_coldplug_result {"))]
+        names = re.findall(r"\b(\w+)(?:,|;)", re.sub(r"/\*.*?\*/", "", body, flags=re.S))
+        self.assertEqual(names, list(cp.FIELDS))
+
+
 class DocumentTests(unittest.TestCase):
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()

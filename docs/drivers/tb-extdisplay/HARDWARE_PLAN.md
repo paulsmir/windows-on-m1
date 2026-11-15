@@ -1047,6 +1047,117 @@ WHY THIS HYPOTHESIS:
     at USB2, PHY_RESULT and PLAN_SEQ are visible. USB3 through the dock is
     not a success criterion.
 
+### TBX-S1f-b BEFORE (ready offline, 2026-11-15): cold plug at m1n1 start, proxy only
+
+Image line rebased onto the coming bench base `gpu/bench-next` 5b23029a
+(= ecc084da + PD-1 d8049b5f + CPPC scale 5b23029a), branch
+`tbx/benchnext-atc` in `.local/m1n1-wt-tbx-atcphy`; the cold plug is m1n1
+3d8e8a6d.
+
+* Hypothesis: with the dock and monitor attached before m1n1 starts, the
+  cold-plug unit (`src/tbx_coldplug.c`, `TBX_COLDPLUG=1`) does on its own
+  what EXP2477 did through six proxy ops, and the monitor shows the orange
+  frame full screen at 3440×1440 before `Running proxy`.
+
+WHY THIS HYPOTHESIS:
+1. EXP2477: the same chain (PHY USB3_DP, route, dcp_ext boot/connect with
+   AP calls answered, HPD, SET_MODE with 8.5 s wait, SET_SURFACE) gave a
+   full-screen picture at the native mode.
+2. The unit calls the same functions in the same order
+   (`tbx_atcphy_set_mode`, `tbx_dpxbar_route`, `dcp_ext_*`); only the
+   decisions moved into m1n1, and they are host-tested on the EXP2477
+   registers and timing list (`tbx_coldplug_plan_test`: pin D, not
+   flipped, USB3_DP; timing #32 3440×1440 @ 59.973).
+3. Flag off builds identical objects (below), so the panel path and the
+   bench behaviour cannot change unless the flag is set.
+
+* Single variable: the m1n1 image, cold-plug build
+  `m1n1-tbx-s1fb-on-3d8e8a6d.macho`.
+  * No proxy op sends anything to the display hardware; the run only reads
+    the record (op 0x1406).
+  * It also replaces TBX-S1f-a: S1f-a's question (does dcp_ext on the new
+    base repeat EXP2444) is answered by this run, and S1f-a's tools need
+    not run.
+* Images (clean builds of committed trees, `.local/tbx/TBX-S1f-b/`):
+
+  | Build | sha256 |
+  |---|---|
+  | bench-next 5b23029a (reference) | f33caf21b24384ff2829a34ded9fca4fcc80d879477ec59209901708f22d5371 |
+  | 3d8e8a6d, flag off | c7bf00822898cf41442a6a8d2ae191e744358813abf0ab83bfb5da1a4dee121b |
+  | 3d8e8a6d, `TBX_COLDPLUG=1` (this run) | 7eed75f1fd8a4d82ff168e83dcf1ab34446142de0f1018c0bfeac7dc70d7de08 |
+
+  Make flags as the bench (`AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1
+  AGX_BROKER_LOCK_SPLIT=1 AGX_SCANOUT_TWO_LAYERS=1`) plus `TBX_COLDPLUG=1`.
+  The executor rebuilds; my bench-next reference is not the bench's own
+  build, so compare the executor's base build with its own.
+* Panel identity proof (`llvm-objdump -dr --no-show-raw-insn` per object):
+  * bench-next vs flag off: 197 objects identical. The 20 that differ are
+    the TBX line's own (afk, afk_wait_policy, atc_tunables, atcphy,
+    atcphy_adt, dptx_phy*, dptx_port_ep, dcp_ext, dcp_iboot, display_ext,
+    kboot_atc, proxy, rtkit, tbx_*, usb), the same set as the rst2 proof.
+    `display.o`, `display_guest.o`, `dcp.o`, `main.o` and every hv object
+    are identical, so PD-1's release path is untouched.
+  * flag off vs flag on: 215 identical; only `main.o`, `proxy.o` and the
+    two new objects differ.
+* Sequence inside m1n1 (`run_actions`, proxy path, after `usb_init` and
+  `usb_iodev_init`, before `Running proxy`):
+  1. hpm1 STATUS (0x1a) and DATA_STATUS (0x5f) read over i2c0 (read
+     only; no HPM command from this code);
+  2. plan: attached, **we are USB host** (STATUS bit 6), DP alt mode,
+     pin C/D/E. Otherwise stage PLAN, nothing touched, outcome SKIPPED;
+  3. USB iodev 1 down, DWC3 reset, ATC1 PHY to USB3_DP (pin D);
+  4. crossbar route (same plan as 0x1403);
+  5. `dcp_ext_boot` (AP calls answered in waits), `dcp_ext_connect`
+     (SET_HPD not sent, as EXP2477);
+  6. iBoot HPD with modes (≤ 3 s);
+  7. budget from the trained link (trace lanes × rate × 0.8), largest
+     fitting timing, nearest 60 Hz;
+  8. power on, SET_MODE (≤ 8.5 s), framebuffer from the top of RAM,
+     SET_SURFACE; two console lines `TBX coldplug: ...`.
+* Order of the run:
+  1. Chainload the cold-plug image with the monitor and dock attached on
+     port 1 and the proxy cable on its usual port.
+  2. Wait for `Running proxy`, then
+     `stage1fb_coldplug_result.py -o .local/tbx/TBX-S1f-b/coldplug.json`
+     (sha256 in CHANGES); keep the tty log with the two `TBX coldplug`
+     lines.
+  3. The operator records the monitor (full screen orange or not; OSD).
+  4. `p.reboot()`, then the recovery boot with the panel check.
+* Expected: outcome PASS, stage DONE, plan reason DP, pin D, link 2 × 5400,
+  timing #32 3440×1440 fps 0x3bf8fd, need ≈ 7 985 519 kbps, SET_MODE 0,
+  SET_SURFACE 0; orange full screen before `Running proxy`; the proxy
+  session on its port works as before.
+* Failure / branches:
+  - outcome SKIPPED with NOT_HOST or NO_DP: the port controller had not
+    finished alternate-mode entry when m1n1 started (EXP2477 ran later,
+    after S0c). Record STATUS/DATA_STATUS; the next variable is a bounded
+    wait for DP entry before planning.
+  - stage BOOT/CONNECT/HPD: compare with EXP2477's connect timings; no
+    retry in the same boot.
+  - proxy does not come up: chainload the bench image (recovery below).
+* Allowed writes: as EXP2477 (ATC1 PHY, ATC1 crossbar, dcpext power set,
+  DART-dcpext and DART-dispext0 mappings, top-of-RAM framebuffer). The
+  framebuffer comes off `boot_args.mem_size`, which the proxy client's
+  guest launcher reads as the top of guest RAM (`hv/__init__.py`
+  `mem_top = phys_base + mem_size`), so a later guest never owns it.
+* RISK shared-domain teardown: none. The code powers on only; there is no
+  teardown on any failure path (firmware may DMA; recovery is a reboot).
+* SSD state on this step: no guest; the cold-plug code does not touch
+  ANS, and every other object (nvme, hv_ans_*) is identical to the bench
+  base; ANS/PCIe closures are disjoint from ATC1/dcpext; the SSD is
+  untouched.
+* Recovery: `p.reboot()` or a power cycle to the bench image (the
+  flag-off build behaves as bench-next); the visible recovery boot as
+  usual.
+* Next, only after PASS: TBX-S1f-c, the same image with the normal guest
+  launch (single variable: the guest runs). Expected: the orange frame
+  stays through Mu and Windows; the dock's USB at USB2; PHY_RESULT and
+  PLAN_SEQ visible once the USB session's mailbox exists on the bench
+  line. Watch Mu's PHYSOFTRST (USB session's risk). The PHY_PLAN reason 4
+  publication is not in 3d8e8a6d: it needs the USB session's mailbox code
+  on the same base; until then the port driver sees the PHY as left by
+  m1n1 without a PLAN record.
+
 ## EXP2451: first picture, and the side bars
 
 **Result.** EXP2451 ran the S1e2 flow on image c5233f1d with `--colour
@@ -1135,6 +1246,22 @@ WHY THIS HYPOTHESIS:
   ATC1 domains only set ACTIVE).
 * SSD state on this step: no guest; ANS/PCIe closures disjoint; the SSD
   is untouched.
+
+### TBX-S1e4 result (EXP2477, 2026-11-15 11:19Z, image 2e4e3c7e; reported by the architect)
+
+* Modes dump: 45 timings, 16 colour modes; the largest valid timing is
+  3440×1440 @ 59.973 Hz (16.16 0x3bf8fd), estimated 7.99 Gbit/s at 24 bits,
+  fits 8.64.
+* Frame at that size: SET_MODE 0 in 398 ms (21 DPTX calls answered),
+  SET_SURFACE 0, framebuffer 19.8 MB at PA 0x9de420000.
+* The operator saw the orange frame **edge to edge, no bars** (OSD not
+  reported).
+* Verdict: **CONFIRMED.** The EXP2451 bars were the monitor's pillarbox
+  of a 16:10 timing; the native mode works through dock, converter and
+  link. Evidence: `.local/experiments/EXP2477-tbxs1e4/`.
+* Fact used by S1f-b: the colour mode with `bpp` 32 is carried at 24 wire
+  bits (32 would need 10.6 Gbit/s, more than the link). The cold plug's
+  budget uses wire = bpp × 3/4.
 
 ---
 

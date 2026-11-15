@@ -161,3 +161,88 @@ with EXPECT_SEQ and the SETTLE_SEQ wait; each present block through the
 existing shared client given its base pointer; ISR acknowledgement of every
 instance. Child descriptors come from CONNECTOR and FLAGS (no
 internal/external boolean in the KMD).
+
+## 8. m1n1 implementation plan for S1p (on `gpu/bench-next`, 2026-11-15)
+
+Design only; nothing here is implemented yet. It maps section 6 onto the
+bench-next code and splits it into steps that each have one hardware
+variable.
+
+### 8.1 What exists to build on
+
+* `struct hv_agx_scanout_broker` is already a plain state struct
+  (`hv_agx_scanout_broker.h:249`). A second instance is a second struct,
+  with no code changes in the broker itself.
+* `struct hv_agx_scanout_service` takes `ops` and `opaque`
+  (`hv_agx_scanout_service.h:124-155`). Today every op ignores `opaque` and
+  calls the global `display_scanout_*` (`hv_agx_power_mmio.c:640-660`,
+  `:815-830`). An external instance gets its own ops table whose `opaque`
+  is the pipe's `dcp_ext_t *`.
+* `dcp_ext` (S1d) owns the external pipe per instance; `tbx_coldplug`
+  (S1f-b) leaves it booted, connected, with a mode set and a frame shown.
+
+### 8.2 Steps
+
+**S1p-a: connector block only (no present).** Build flag
+`TBX_INSTANCE_PAGES` (off by default).
+* `CAP_DISPLAY_INSTANCES` = 2 in the panel broker's capabilities.
+  Instance 0 aliases the panel broker. Instance 1's connector block is
+  filled once from the cold-plug record:
+  * STATE CONNECTED;
+  * LINK = port | 'D' << 8 | lanes << 16 | rate;
+  * one MODE_RECORD (the active timing, refresh in mHz from the 16.16
+    value, ColorId and bpc from the chosen colour mode);
+  * ACTIVE_MODE 0, CONNECTOR 2, FLAGS 0 (no hot plug in this step),
+    EDID_LENGTH 0.
+* Present commands on instance 1 return INVALID_COMMAND.
+* Model: the `axd_extconn.c` host model, with a new host test that feeds
+  it the cold-plug record and compares the page bytes.
+
+**S1p-b: present block on instance 1.**
+* A second broker plus service with `ext_scanout_ops`, implemented with
+  `dcp_ext` and the pipe's iBoot interface:
+
+  | Op | Implementation |
+  |---|---|
+  | `map` / `unmap` | the pipe's two DARTs (`dart-dcpext`, `dart-dispext0`) |
+  | `reserve_iova` / `free_iova` | a per-instance IOVA range above the cold-plug framebuffer |
+  | `present_begin` / `present_poll` | `dcp_ib_swap_async_begin` / poll on the pipe's iBoot |
+  | `present_latch_poll` | "swap applied", because the iBoot frontend has no D589 latch (see below) |
+  | quiesce (RELEASE) | per-pipe surface selection (ROADMAP section 5): the cold-plug frame, otherwise one clear swap |
+
+* **Limitation to measure:** LATCHED on an iBoot pipe means "swap
+  applied", not "first scanned frame". The KMD's vsync for target 1 is
+  only as good as that. The S1p-b run measures the applied-to-applied
+  period against the mode's refresh.
+
+**S1p stand-in without a guest.**
+* Proxy op `P_TBX_INSTANCE_MMIO` (0x1407, built only with the flag). It
+  forwards (instance, offset, value, is_write) to that instance's page
+  decoder, the same function the HV trap will call.
+* The Python stand-in drives this op through the section 7 sequence:
+  capability, INSTANCE agreement, connector read, pool register, present a
+  pattern, LATCHED count and period, RELEASE.
+* There is no guest, so no HV trap or vINTID delivery is exercised. Those
+  start with S2a.
+
+### 8.3 Open points for the architect
+
+1. **Guest IPA of the instance pages.** It must be agreed with the Mu
+   generator owner (one `QWordMemory` per instance plus the `_DSD` key).
+   Not chosen here: no free span is known to me in the current IPA map.
+2. **Whether S1p-a's connector block may come from the cold-plug record.**
+   The alternative is waiting for the alt-mode policy (`axd_altmode`). The
+   record is the proven path, and the policy owns hot plug later.
+3. **Per-pipe release state in `display.c`** (ROADMAP section 5). It
+   touches PD-1's code, so the broker owner decides the shape.
+
+### 8.4 PORTABILITY
+
+* The instance count, port → pipe mapping and DART names come from the
+  ADT (`display_ext.c` pipe rows, `AXD_PLATFORM`).
+* The link budget and timing choice are pure functions of trained lanes,
+  rate and the firmware's timing list (`tbx_coldplug_plan.c`), with no
+  J313 literals.
+* The `bpp × 3/4` wire rule is a DCP colour-mode fact measured on
+  t8103/dcpext (EXP2477). It must be re-measured on other DCP firmware
+  before reuse.
