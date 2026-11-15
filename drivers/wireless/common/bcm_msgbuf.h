@@ -49,6 +49,10 @@
 #define BCM_RI_H2D_R_IDX_PTR    8u
 #define BCM_RI_D2H_W_IDX_PTR    12u
 #define BCM_RI_D2H_R_IDX_PTR    16u
+#define BCM_RI_H2D_W_IDX_HOSTADDR 20u /* u64 host address of the H2D write-index block */
+#define BCM_RI_H2D_R_IDX_HOSTADDR 28u
+#define BCM_RI_D2H_W_IDX_HOSTADDR 36u
+#define BCM_RI_D2H_R_IDX_HOSTADDR 44u
 #define BCM_RI_MAX_FLOWRINGS    52u  /* u16, after four 8-byte host addresses */
 #define BCM_RI_MAX_SUBMISSION   54u
 #define BCM_RI_MAX_COMPLETION   56u
@@ -92,11 +96,16 @@ typedef struct bcm_mb_ring {
 #define BCM_MB_RINGUPD_LEN       1024u
 #define BCM_MB_POSTED_IOCTL      4u
 #define BCM_MB_POSTED_EVENT      4u
+#define BCM_MB_IDX_LEN           8192u  /* host index region: (514 + 3) rings x 4 B x 2 fits */
 typedef struct bcm_mb_layout {
     bcm_mb_ring ring[BCM_RING_COUNT];
     uint32_t scratch_off, ringupd_off, ioctl_req_off;
     uint32_t ioctl_buf_off[BCM_MB_POSTED_IOCTL];
     uint32_t event_buf_off[BCM_MB_POSTED_EVENT];
+    uint32_t idx_off;           /* host index region (BCM_MB_IDX_LEN bytes) */
+    uint32_t idx_host;          /* 1: ring w/r_idx_addr are offsets inside the idx region */
+    uint32_t idx_len;           /* bytes used: (max_sub + max_compl) * idx_sz * 2 */
+    uint32_t idx_h2d_w, idx_h2d_r, idx_d2h_w, idx_d2h_r; /* block offsets in the region */
     uint32_t total;             /* bytes, 4 KiB multiple */
 } bcm_mb_layout;
 
@@ -105,6 +114,14 @@ int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out);
 /* TCM index addresses for TCM-resident indices (4 bytes per ring, H2D then D2H). */
 void bcm_mb_set_tcm_indices(bcm_mb_layout *l, uint32_t h2d_w, uint32_t h2d_r, uint32_t d2h_w,
                             uint32_t d2h_r);
+
+/* Host-memory indices (shared flag DMA_INDEX; brcmf_pcie_init_ringbuffers with
+ * dma_idx_sz != 0): blocks h2d_w[max_sub], h2d_r[max_sub], d2h_w[max_compl],
+ * d2h_r[max_compl] of idx_sz-byte slots; the common rings take the first slots of each
+ * block.  The index value itself is 16 bits (brcmf_pcie_read_idx / write_idx).
+ * Returns -1 for idx_sz not 2/4, fewer than 2 H2D or 3 D2H rings, or a region overflow. */
+int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_compl,
+                           uint32_t idx_sz);
 
 /* H2D ring: free slots given the device's read index. */
 uint32_t bcm_mb_ring_space(const bcm_mb_ring *ring);

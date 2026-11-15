@@ -42,6 +42,37 @@ int main(void)
     assert(l.ring[1].r_idx_addr == 0x2004);
     assert(l.ring[2].w_idx_addr == 0x3000 && l.ring[4].r_idx_addr == 0x4008);
 
+    /* Host-memory (DMA) indices, brcmf_pcie_init_ringbuffers with dma_idx_sz != 0:
+     * idxbuf = h2d_w[max_sub] | h2d_r[max_sub] | d2h_w[max_compl] | d2h_r[max_compl],
+     * slot stride = index size, common rings first in each block; the four block
+     * addresses go to ring info +20/+28/+36/+44.  Offsets are inside the idx region. */
+    {
+        bcm_mb_layout d;
+        assert(bcm_mb_make_layout(7, &d) == 0);
+        assert((d.idx_off & 0xfffu) == 0 && d.idx_off >= d.event_buf_off[3] + BCM_MB_CTRL_BUF_LEN);
+        assert(d.idx_off + BCM_MB_IDX_LEN <= d.total);
+        assert(d.idx_host == 0);
+        assert(bcm_mb_set_dma_indices(&d, 42, 3, 4) == 0);
+        assert(d.idx_host == 1 && d.idx_len == (42u + 3u) * 4u * 2u);
+        assert(d.idx_h2d_w == 0 && d.idx_h2d_r == 42u * 4u);
+        assert(d.idx_d2h_w == 2u * 42u * 4u && d.idx_d2h_r == 2u * 42u * 4u + 3u * 4u);
+        assert(d.ring[0].w_idx_addr == 0 && d.ring[1].w_idx_addr == 4);
+        assert(d.ring[0].r_idx_addr == 168 && d.ring[1].r_idx_addr == 172);
+        assert(d.ring[2].w_idx_addr == 336 && d.ring[4].w_idx_addr == 344);
+        assert(d.ring[2].r_idx_addr == 348 && d.ring[4].r_idx_addr == 356);
+        /* 2-byte indices */
+        assert(bcm_mb_set_dma_indices(&d, 42, 3, 2) == 0 && d.ring[1].r_idx_addr == 86u);
+        /* refusals: bad width, too few common rings, flowrings beyond the region */
+        assert(bcm_mb_set_dma_indices(&d, 42, 3, 3) != 0);
+        assert(bcm_mb_set_dma_indices(&d, 1, 3, 4) != 0);
+        assert(bcm_mb_set_dma_indices(&d, 42, 2, 4) != 0);
+        assert(bcm_mb_set_dma_indices(&d, 2000, 3, 4) != 0);
+        assert(BCM_RI_H2D_W_IDX_HOSTADDR == 20u && BCM_RI_H2D_R_IDX_HOSTADDR == 28u);
+        assert(BCM_RI_D2H_W_IDX_HOSTADDR == 36u && BCM_RI_D2H_R_IDX_HOSTADDR == 44u);
+        /* brcmfmac max_flowrings limit 512 (+ 2 common H2D rings) fits */
+        assert(bcm_mb_set_dma_indices(&d, 514, 3, 4) == 0);
+    }
+
     /* H2D space keeps one slot free; wrap */
     bcm_mb_ring *cs = &l.ring[BCM_RING_CTRL_SUBMIT];
     assert(bcm_mb_ring_space(cs) == 63);

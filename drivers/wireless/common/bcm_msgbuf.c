@@ -37,7 +37,38 @@ int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out)
         out->event_buf_off[i] = off;
         off += BCM_MB_CTRL_BUF_LEN;
     }
+    off = PAGE4K(off);
+    out->idx_off = off;
+    out->idx_host = 0;
+    out->idx_len = 0;
+    out->idx_h2d_w = out->idx_h2d_r = out->idx_d2h_w = out->idx_d2h_r = 0;
+    off += BCM_MB_IDX_LEN;
     out->total = PAGE4K(off);
+    return 0;
+}
+
+int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_compl,
+                           uint32_t idx_sz)
+{
+    unsigned i;
+    uint32_t len;
+    if ((idx_sz != 2u && idx_sz != 4u) || max_sub < BCM_RING_H2D_COUNT ||
+        max_compl < BCM_RING_COUNT - BCM_RING_H2D_COUNT || max_sub > 0xffffu || max_compl > 0xffffu)
+        return -1;
+    len = (max_sub + max_compl) * idx_sz * 2u;
+    if (len > BCM_MB_IDX_LEN)
+        return -1;
+    l->idx_h2d_w = 0;
+    l->idx_h2d_r = max_sub * idx_sz;
+    l->idx_d2h_w = 2u * max_sub * idx_sz;
+    l->idx_d2h_r = l->idx_d2h_w + max_compl * idx_sz;
+    for (i = 0; i < BCM_RING_COUNT; i++) {
+        uint32_t k = i < BCM_RING_H2D_COUNT ? i : i - BCM_RING_H2D_COUNT;
+        l->ring[i].w_idx_addr = (i < BCM_RING_H2D_COUNT ? l->idx_h2d_w : l->idx_d2h_w) + idx_sz * k;
+        l->ring[i].r_idx_addr = (i < BCM_RING_H2D_COUNT ? l->idx_h2d_r : l->idx_d2h_r) + idx_sz * k;
+    }
+    l->idx_len = len;
+    l->idx_host = 1;
     return 0;
 }
 
@@ -50,6 +81,7 @@ void bcm_mb_set_tcm_indices(bcm_mb_layout *l, uint32_t h2d_w, uint32_t h2d_r, ui
         l->ring[i].w_idx_addr = (i < BCM_RING_H2D_COUNT ? h2d_w : d2h_w) + 4u * k;
         l->ring[i].r_idx_addr = (i < BCM_RING_H2D_COUNT ? h2d_r : d2h_r) + 4u * k;
     }
+    l->idx_host = 0;
 }
 
 /* One slot stays free so that w == r always means empty (commonring.c). */
