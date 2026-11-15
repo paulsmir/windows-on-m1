@@ -172,7 +172,7 @@ def main():
         vout = out / name
         vout.mkdir(exist_ok=True)
         vres = res.setdefault("variants", {}).setdefault(name, {"config": var})
-        step("variant", name=name, **{k: v for k, v in var.items() if k != "why"})
+        step("variant", variant=name, **{k: v for k, v in var.items() if k != "why"})
         p.write16(f0(0x04), 0x0002)     # the previous variant's quiesce turned decode off
         cur[0] = None
         step("agents", cr4=(hex(rd32(cr4.wrap + r.AI_IOCTL)), hex(rd32(cr4.wrap + r.AI_RESET_CTL))))
