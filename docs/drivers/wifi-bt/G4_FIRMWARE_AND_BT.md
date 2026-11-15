@@ -42,6 +42,61 @@ Full hashes and all 64 names are in the dry-run manifest.  The tool writes the s
   revision can read it and shrink the copy to **6 files**.  Without that, copy all
   8 (2.26 MB); the driver picks at run time.
 
+### D-1 result (2026-11-15): option A executed; G4 loads the J313's own set
+
+- **Fetched set.**  Option A ran: the operator chose macOS in the boot picker, and the copy ran
+  over SSH with the read-only script.
+  - Source: the J313's own **macOS 15.7.8 (24G824)**.
+  - Location: `.local/firmware/apple-bcm/20261115T114113Z/` (git-ignored, local only).
+  - 336 entries.  `shasum -c` passes; the manifest's own line was a script defect, now
+    fixed.
+  - `macos_firmware_extract.py --firmware-root <set> --machine j313 --dry-run` resolves 64
+    names to 8 distinct files, the same structure as on 27.0.1.
+- **Module vendor, measured under macOS on this machine.**  Two facts from
+  `radio-info.txt`, which is read locally only because it holds addresses:
+  - The Bluetooth firmware that ran was **22.5.539.3932**, the **USI** file, so the vendor
+    token is **`u`**.
+  - The Wi-Fi firmware that ran reported **`version 18.90.5.0.7.8.177`**.  The same version
+    string is inside the fetched `shikoku.trx`.
+- **Generation decision: load the 15.7.8 set first.**
+  - It is the exact firmware this chip and module last ran.
+  - It is the only set D-1 approved (option A).  The newer host-Mac 27.0.1 set is option B,
+    which is not approved and is not used.
+  - Of the files the J313 uses, only the NVRAM and the BT patch are byte-identical across
+    the two generations.  The dongle `.trx`, `.clmb`, `.txcb` and the BT `.bin` differ, so
+    mixing generations is not allowed: CLM and txcap must come from the same set as the
+    `.trx`.
+- **OTP no longer selects bytes.**
+  - All 20 `V-u` NVRAM names (versions 3.7, 6.1, 6.3, 6.5; plain, ID and X0/X2/X3 antenna
+    variants) have one content, c1440bae.
+  - So the OTP module version and the antenna SKU change the file name the driver looks up,
+    not the bytes it loads.
+  - G4-0's OTP read becomes a cross-check: it must report vendor `u` and module RASP.
+- **The 6 files the J313 uses** (sizes from the fetched set):
+
+| # | Path in the set | Bytes | SHA-256 | Needed by |
+|---|---|---|---|---|
+| 1 | `C-4378__s-B1/shikoku.trx` | 1 459 156 | d8d16147df7dc7832cfd31cae3bac673e34f0bf4abfe3a9a9f9ca78be5ecdb42 | G4-2 (download into TCM) |
+| 2 | `C-4378__s-B1/P-shikoku_M-RASP_V-u__m-6.1.txt` (any `V-u` name, identical) | 7 629 | c1440baec1eb255afcee275dd6f6fd32146830db16db4d2015565bc447fb2fcb | G4-2 (NVRAM at RAM top) |
+| 3 | `C-4378__s-B1/shikoku.clmb` | 35 621 | 00a1d0cfdc31a62a141d3d11feef439dc397e32e7d7c3ff5f94c719c9fd67e27 | G4b (`clmload`) |
+| 4 | `C-4378__s-B1/shikoku.txcb` | 697 | 8a787ac0ae95e62668ac4e15a6dec8f624a30909de34f5e870bb1a79d6444732 | G4b (`txcapload`) |
+| 5 | `bluetooth/BCM4378B1_22.5.539.3932_PCIE_macOS_Shikoku_OS_USI_20241009.bin` | 356 412 | dedccf08310d709f27a98311fbe27c1042927ac5186025d96ff333b05d47bc87 | BT driver |
+| 6 | `bluetooth/BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb` | 520 | 01f059c62863ab3b2a1a85712451e67b2d921864d0f85529c1de664734c11645 | BT driver |
+
+- **What each step needs:**
+  - **G4-0 and G4-1 need no firmware file.**  They read OTP and walk EROM over BAR0, CPU
+    MMIO only.
+  - G4-2..G4-4 need files 1 and 2; G4b needs 3 and 4; the BT driver needs 5 and 6.
+- **Staging.**
+  - Stage the full board set with the extractor, all 64 names, so that the driver's
+    name construction from OTP and ADT always resolves.  All aliases are byte-identical
+    to the 6 distinct files, plus the unused MUR alternatives.
+  - The output goes outside the repository; the tool refuses a path inside it.
+  - The transfer flattened symlinks into regular files, so aliases come from names and
+    hashes, not from link targets.
+  - The manifest records `macos: null` for a `--firmware-root` source.  The bench records
+    "15.7.8 (24G824)" next to it.
+
 ### Where the files go and how the driver reads them
 
 - Staging on the host Mac: a directory outside the repository with `manifest.json`
@@ -70,7 +125,7 @@ attribution as the plan says) and needs G3c in place (DMA window, BME):
 
 | Step | Action | Pass |
 |---|---|---|
-| G4-0 | probe reads OTP (vendor/module/version) via chipcommon; no firmware | receipt names vendor m or u, module RASP; picks NVRAM 4 or 5 and BT 6 or 7 |
+| G4-0 | probe reads OTP (vendor/module/version) via chipcommon; no firmware | receipt names vendor **u**, module RASP (cross-check of the macOS measurement; a different vendor stops G4 until re-planned) |
 | G4-1 | EROM walk, core list, ARM CR4 halt, TCM size | cores match brcmfmac's 4378 table; RAM size read |
 | G4-2 | firmware download into TCM over BAR, random-seed footer, NVRAM at RAM top, release ARM | dongle writes the shared-area address into the last TCM word (polled; no DMA yet) |
 | G4-3 | shared-area handshake: ring info, D2H doorbell enabled (mailbox mask D2H_DB \| FN0) | **first real INTx** (ISR claims it) and **first real DMA**: firmware reads host ring memory through the G3c window; `DART_ERROR` stays 0 |

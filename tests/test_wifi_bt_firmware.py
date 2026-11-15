@@ -106,6 +106,37 @@ class CommonC(unittest.TestCase):
             self.assertEqual(py.get("chiprev", ""), chiprev, name)
             self.assertEqual(py.get("date", ""), date, name)
 
+    # D-1 (2026-11-15): the six files the J313 uses, as named in its own macOS 15.7.8
+    # (24G824) set.  Both parsers must accept every one with the expected kind; the BT
+    # pair carries the USI vendor token that macOS reported running.
+    J313_15_7_8 = {
+        "shikoku.trx": ("wlan_firmware", ""),
+        "P-shikoku_M-RASP_V-u__m-6.1.txt": ("wlan_nvram", "u"),
+        "shikoku.clmb": ("wlan_clm", ""),
+        "shikoku.txcb": ("wlan_txcap", ""),
+        "BCM4378B1_22.5.539.3932_PCIE_macOS_Shikoku_OS_USI_20241009.bin": ("bt_firmware", "USI"),
+        "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb": ("bt_patch", "USI"),
+    }
+
+    def test_j313_own_macos_set_parses_in_c_and_python(self):
+        names = list(self.J313_15_7_8)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "parse_names"
+            subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror",
+                            str(COMMON / "bcm_fw.c"), str(COMMON / "tests/parse_names.c"),
+                            "-o", str(exe)], check=True)
+            lines = subprocess.run([str(exe), *names], capture_output=True, text=True,
+                                   check=True).stdout.splitlines()
+        for name, line in zip(names, lines):
+            kind, vendor = self.J313_15_7_8[name]
+            self.assertNotEqual(line, "none", name)
+            fields = line.split("|")
+            self.assertEqual(fields[0], kind, name)
+            self.assertEqual(fields[4], vendor, name)
+            py = fx.parse_name(name)
+            self.assertEqual(py["kind"], kind, name)
+            self.assertEqual(py.get("vendor", ""), vendor, name)
+
 
 class MachineTable(unittest.TestCase):
     """Machine rows must name chips the C chip table knows; no row may be silently
