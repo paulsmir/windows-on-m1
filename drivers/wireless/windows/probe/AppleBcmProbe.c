@@ -26,11 +26,19 @@
 #include <wdf.h>
 #include <initguid.h>
 #include <wdmguid.h>
+#include <bcrypt.h>
 
 #include "bcm_bp.h"
 #include "bcm_chip.h"
 
-#define PROBE_VERSION 4u
+#define PROBE_VERSION 5u
+/* Rev 5 (R3 = G4-1/G4-2): after the rev-4 inventory, the per-load reset path (watchdog
+ * reset, CR4 halted, D11 disabled), then the brcmfmac PCIe download: firmware at rambase,
+ * NVRAM image at the top of RAM with the Apple random-seed footer below it, reset vector
+ * to TCM 0, CR4 released, and the last RAM word polled for the shared-area address.
+ * Mailbox interrupts stay masked and no ring exists, so the dongle has nothing to DMA.
+ * Files: service Parameters FirmwareFile / NvramFile (NT paths, set by the bench).
+ * ReleaseHardware resets the chip again when firmware was started. */
 /* Rev 4 (G4-0 / BT-1, docs/drivers/wifi-bt/G4_FIRMWARE_AND_BT.md): after the chip ID, walk
  * the enumeration ROM, read the ARM CR4 state and TCM size, parse the OTP module string,
  * read DevCap.FLR, then do one brcmfmac-style watchdog reset round trip (ASPM off around
@@ -59,6 +67,21 @@ typedef enum PROBE_STATUS {
     ProbeBluetoothFunction = 8,
 } PROBE_STATUS;
 
+typedef enum DOWNLOAD_STATUS {
+    DlNotRun = 0,
+    DlSharedOk = 1,
+    DlNoFiles = 2,
+    DlFileError = 3,
+    DlNoTcmBar = 4,
+    DlPlanError = 5,
+    DlTimeout = 6,
+    DlBadShared = 7,
+    DlNvramError = 8,
+    DlRngError = 9,
+    DlNoCore = 10,
+    DlNoMemory = 11,
+} DOWNLOAD_STATUS;
+
 typedef struct PROBE_CONTEXT {
     PVOID Bar0;
     SIZE_T Bar0Length;
@@ -72,6 +95,11 @@ typedef struct PROBE_CONTEXT {
     volatile LONG GuardQueued;
     KDPC GuardDpc[2];          /* [0] targets CPU 0, [1] targets CPU 1 */
     ULONG WindowCached;        /* BAR0 window register value, ~0 = unknown */
+    PVOID Tcm;                 /* second memory BAR: TCM */
+    SIZE_T TcmLength;
+    BOOLEAN FwStarted;
+    bcm_bp_cores *Cores;       /* EROM result, kept for the release-time reset */
+    ULONG Pcie2Rev;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -202,6 +230,9 @@ static void ProbeBpDelay(void *C, uint32_t Us)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &t);
 }
 
+static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
+                                     _In_ const bcm_chip_desc *Desc, _In_ const bcm_bp *Bp);
+
 /* G4-0: inventory of the chip behind the BAR0 window, then one watchdog reset round
  * trip.  Every value goes to the receipt; nothing here can enable DMA. */
 static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
@@ -271,27 +302,280 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
     if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 8, &v)))
         ProbeWriteReceipt(Device, L"DevCtlSta", v);
 
-    /* Watchdog reset round trip (the reboot-free reset path). */
+    /* R3: per-load reset + firmware download (cores kept for the release-time reset). */
     if (cores->count) {
         if (cap)
             (VOID)ProbeConfigRead32(Ctx, cap + 0x10, &lnkctl);
         ProbeWriteReceipt(Device, L"LinkCtlBefore", lnkctl);
         if (cap)
             (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & ~PCI_EXP_LNKCTL_ASPM & 0xffffu));
-        r = bcm_bp_watchdog_reset(&bp, cores);
-        ProbeWriteReceipt(Device, L"WdResetStatus", (ULONG)r);
+        Ctx->Cores = cores;
+        ProbeWriteReceipt(Device, L"DownloadStatus", (ULONG)ProbeDownload(Device, Ctx, Desc, &bp));
         if (cap)
             (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & 0xffffu));
-        Ctx->WindowCached = ~0u;
         (VOID)ProbeConfigRead32(Ctx, 0x04, &cmd);
         ProbeWriteReceipt(Device, L"CmdStatusAfterReset", cmd);
         (VOID)ProbeConfigRead32(Ctx, 0x10, &v);
         ProbeWriteReceipt(Device, L"Bar0AfterReset", v);
+        Ctx->WindowCached = ~0u;
         chipAfter = ProbeBpRd32(Ctx, Desc->enum_base + BCM_CC_REG_CHIPID);
         ProbeWriteReceipt(Device, L"ChipIdAfterReset", chipAfter);
         ProbeWriteReceipt(Device, L"WdResetChipOk", bcm_chipid_check(Desc, chipAfter) == 0 ? 1u : 0u);
+        return;
     }
     ExFreePoolWithTag(cores, PROBE_TAG);
+}
+
+static ULONG ProbePcie2Rd(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Reg)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + Reg));
+}
+static VOID ProbePcie2Wr(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Reg, _In_ ULONG Value)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + Reg), Value);
+}
+static VOID ProbeTcmWrite(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off, _In_reads_bytes_(Len) const UCHAR *Src,
+                          _In_ ULONG Len)
+{
+    ULONG i = 0;
+    for (; i + 4 <= Len; i += 4) {
+        ULONG v = (ULONG)Src[i] | ((ULONG)Src[i + 1] << 8) | ((ULONG)Src[i + 2] << 16) |
+                  ((ULONG)Src[i + 3] << 24);
+        WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off + i), v);
+    }
+    for (; i < Len; i++)
+        WRITE_REGISTER_UCHAR((volatile UCHAR *)((PUCHAR)Ctx->Tcm + Off + i), Src[i]);
+}
+static VOID ProbeTcmZero(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG From, _In_ ULONG To)
+{
+    ULONG a;
+    for (a = From & ~3u; a + 4 <= To; a += 4)
+        if (a >= From)
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + a), 0);
+}
+static ULONG ProbeTcmRd32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off));
+}
+
+/* PASSIVE_LEVEL: whole file into paged pool (caller frees with PROBE_TAG). */
+static NTSTATUS ProbeReadFile(_In_ PCUNICODE_STRING Path, UCHAR **Data, _Out_ ULONG *Len)
+{
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    FILE_STANDARD_INFORMATION info;
+    HANDLE h = NULL;
+    NTSTATUS status;
+    *Data = NULL;
+    *Len = 0;
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    status = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = ZwQueryInformationFile(h, &io, &info, sizeof(info), FileStandardInformation);
+    if (NT_SUCCESS(status) && (info.EndOfFile.QuadPart <= 0 || info.EndOfFile.QuadPart > 0x800000))
+        status = STATUS_FILE_TOO_LARGE;
+    if (NT_SUCCESS(status)) {
+        *Data = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)info.EndOfFile.QuadPart, PROBE_TAG);
+        if (!*Data)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (NT_SUCCESS(status)) {
+        status = ZwReadFile(h, NULL, NULL, NULL, &io, *Data, (ULONG)info.EndOfFile.QuadPart, NULL, NULL);
+        if (NT_SUCCESS(status) && io.Information != (ULONG_PTR)info.EndOfFile.QuadPart)
+            status = STATUS_END_OF_FILE;
+        if (NT_SUCCESS(status))
+            *Len = (ULONG)info.EndOfFile.QuadPart;
+    }
+    if (!NT_SUCCESS(status) && *Data) {
+        ExFreePoolWithTag(*Data, PROBE_TAG);
+        *Data = NULL;
+    }
+    ZwClose(h);
+    return status;
+}
+
+static NTSTATUS ProbeParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WDFSTRING *Out)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    *Out = NULL;
+    if (!NT_SUCCESS(status))
+        return status;
+    status = WdfStringCreate(NULL, WDF_NO_OBJECT_ATTRIBUTES, Out);
+    if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&name, Name);
+        status = WdfRegistryQueryString(key, &name, *Out);
+        if (!NT_SUCCESS(status)) {
+            WdfObjectDelete(*Out);
+            *Out = NULL;
+        }
+    }
+    WdfRegistryClose(key);
+    return status;
+}
+
+/* R3: per-load reset, then the brcmfmac PCIe firmware download and shared-area poll. */
+static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
+                                     _In_ const bcm_chip_desc *Desc, _In_ const bcm_bp *Bp)
+{
+    WDFSTRING fwPath = NULL, nvPath = NULL;
+    UNICODE_STRING us;
+    UCHAR *fw = NULL, *nvText = NULL, *nvImage = NULL;
+    ULONG fwLen = 0, nvTextLen = 0, ramsize, mbInt, mbMask, cfg, before, shared = 0, ms;
+    SIZE_T nvLen = 0, cap;
+    const bcm_bp_core *cr4, *pcie;
+    bcm_dl_plan plan;
+    UCHAR seed[BCM_DL_SEED_LEN];
+    UCHAR footer[8];
+    DOWNLOAD_STATUS st = DlNotRun;
+    LARGE_INTEGER delay;
+
+    cr4 = bcm_bp_find(Ctx->Cores, BCM_COREID_ARM_CR4);
+    pcie = bcm_bp_find(Ctx->Cores, BCM_COREID_PCIE2);
+    if (!cr4 || !pcie)
+        return DlNoCore;
+    if (!Ctx->Tcm || Ctx->Bar0Length < BCM_PCIE_BAR0_MIN_MAP)
+        return DlNoTcmBar;
+
+    if (!NT_SUCCESS(ProbeParamPath(WdfDeviceGetDriver(Device), L"FirmwareFile", &fwPath)) ||
+        !NT_SUCCESS(ProbeParamPath(WdfDeviceGetDriver(Device), L"NvramFile", &nvPath))) {
+        st = DlNoFiles;
+        goto out;
+    }
+    WdfStringGetUnicodeString(fwPath, &us);
+    if (!NT_SUCCESS(ProbeReadFile(&us, &fw, &fwLen)) || fwLen < 4) {
+        st = DlFileError;
+        goto out;
+    }
+    WdfStringGetUnicodeString(nvPath, &us);
+    if (!NT_SUCCESS(ProbeReadFile(&us, &nvText, &nvTextLen))) {
+        st = DlFileError;
+        goto out;
+    }
+    ProbeWriteReceipt(Device, L"FwLength", fwLen);
+    ProbeWriteReceipt(Device, L"NvramTextLength", nvTextLen);
+    cap = bcm_nvram_image_bound(nvTextLen);
+    nvImage = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, cap, PROBE_TAG);
+    if (!nvImage) {
+        st = DlNoMemory;
+        goto out;
+    }
+    if (bcm_nvram_build_image((const char *)nvText, nvTextLen, nvImage, cap, &nvLen) != BCM_NVRAM_OK ||
+        nvLen < 4) {
+        st = DlNvramError;
+        goto out;
+    }
+    ProbeWriteReceipt(Device, L"NvramImageLength", (ULONG)nvLen);
+    ProbeWriteReceipt(Device, L"NvramToken", (ULONG)nvImage[nvLen - 4] | ((ULONG)nvImage[nvLen - 3] << 8) |
+                                                 ((ULONG)nvImage[nvLen - 2] << 16) | ((ULONG)nvImage[nvLen - 1] << 24));
+    if (!NT_SUCCESS(BCryptGenRandom(NULL, seed, sizeof(seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        st = DlRngError;
+        goto out;
+    }
+
+    /* per-load reset path: whole-chip watchdog reset, then ARM halted and D11 disabled */
+    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
+    (VOID)bcm_bp_watchdog_reset(Bp, Ctx->Cores);
+    Ctx->WindowCached = ~0u;
+    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
+    if (pcie->rev >= 64) {
+        mbInt = BCM_PCIE2_64_MAILBOXINT;
+        mbMask = BCM_PCIE2_64_MAILBOXMASK;
+    } else {
+        mbInt = BCM_PCIE2_MAILBOXINT;
+        mbMask = BCM_PCIE2_MAILBOXMASK;
+    }
+    cfg = ProbePcie2Rd(Ctx, mbInt);
+    if (cfg != 0xffffffffu)
+        ProbePcie2Wr(Ctx, mbInt, cfg);
+
+    ramsize = bcm_bp_cr4_ramsize(Bp, cr4);
+    ProbeWriteReceipt(Device, L"TcmRamSize", ramsize);
+    ProbeWriteReceipt(Device, L"TcmBarLength", (ULONG)Ctx->TcmLength);
+    if (bcm_dl_make_plan(Desc->tcm_rambase, ramsize, (uint32_t)Ctx->TcmLength, fwLen, (uint32_t)nvLen,
+                         &plan) != BCM_BP_OK) {
+        st = DlPlanError;
+        goto out;
+    }
+    ProbeWriteReceipt(Device, L"NvramAddr", plan.nvram_addr);
+    ProbeWriteReceipt(Device, L"SeedAddr", plan.seed_addr);
+
+    /* attach: rewrite the BAR1 window size register (brcmf_pcie_attach) */
+    ProbeSetWindow(Ctx, pcie->base);
+    ProbePcie2Wr(Ctx, BCM_PCIE2_CONFIGADDR, BCM_PCIE2_CFG_BAR1_WINSZ);
+    cfg = ProbePcie2Rd(Ctx, BCM_PCIE2_CONFIGDATA);
+    ProbePcie2Wr(Ctx, BCM_PCIE2_CONFIGDATA, cfg);
+
+    /* enter download state: every dongle->host interrupt masked */
+    ProbePcie2Wr(Ctx, mbMask, 0);
+    ProbePcie2Wr(Ctx, mbInt, 0xffffffffu);
+    (VOID)ProbeConfigWrite32(Ctx, BCM_PCIE_CFG_INTMASK, 0);
+    ProbePcie2Wr(Ctx, BCM_PCIE2_CONFIGADDR, BCM_PCIE2_CFG_TLCNTRL_5);
+    ProbePcie2Wr(Ctx, BCM_PCIE2_CONFIGDATA, 0xffffffffu);
+
+    /* firmware, last word cleared, NVRAM at the top, seed footer + seed below it */
+    ProbeTcmWrite(Ctx, plan.fw_addr, fw, fwLen);
+    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + plan.last_word), 0);
+    ProbeTcmWrite(Ctx, plan.nvram_addr, nvImage, (ULONG)nvLen);
+    footer[0] = (UCHAR)(BCM_DL_SEED_LEN & 0xffu);
+    footer[1] = (UCHAR)((BCM_DL_SEED_LEN >> 8) & 0xffu);
+    footer[2] = 0;
+    footer[3] = 0;
+    footer[4] = (UCHAR)(BCM_DL_SEED_MAGIC & 0xffu);
+    footer[5] = (UCHAR)((BCM_DL_SEED_MAGIC >> 8) & 0xffu);
+    footer[6] = (UCHAR)((BCM_DL_SEED_MAGIC >> 16) & 0xffu);
+    footer[7] = (UCHAR)((BCM_DL_SEED_MAGIC >> 24) & 0xffu);
+    ProbeTcmWrite(Ctx, plan.seed_footer_addr, footer, sizeof(footer));
+    ProbeTcmWrite(Ctx, plan.seed_addr, seed, sizeof(seed));
+    ProbeTcmZero(Ctx, plan.clear_from, plan.clear_to);
+    before = ProbeTcmRd32(Ctx, plan.last_word);
+    ProbeWriteReceipt(Device, L"LastWordBefore", before);
+
+    /* exit download state: reset vector to TCM 0, release the ARM */
+    ProbeWriteReceipt(Device, L"ResetVector", (ULONG)fw[0] | ((ULONG)fw[1] << 8) | ((ULONG)fw[2] << 16) |
+                                                 ((ULONG)fw[3] << 24));
+    WRITE_REGISTER_ULONG((volatile ULONG *)Ctx->Tcm,
+                         (ULONG)fw[0] | ((ULONG)fw[1] << 8) | ((ULONG)fw[2] << 16) | ((ULONG)fw[3] << 24));
+    (VOID)bcm_bp_cr4_set_active(Bp, Ctx->Cores);
+    Ctx->FwStarted = TRUE;
+
+    for (ms = 0; ms < BCM_FW_UP_TIMEOUT_MS; ms += 50) {
+        delay.QuadPart = -50LL * 10000;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        shared = ProbeTcmRd32(Ctx, plan.last_word);
+        if (shared != before)
+            break;
+    }
+    ProbeWriteReceipt(Device, L"FwUpMs", ms);
+    ProbeWriteReceipt(Device, L"SharedRamAddr", shared);
+    ProbeWriteReceipt(Device, L"Cr4StateAfter", bcm_bp_core_state(Bp, cr4));
+    if (shared == before) {
+        st = DlTimeout;
+    } else if (shared < Desc->tcm_rambase || shared >= Desc->tcm_rambase + ramsize ||
+               (SIZE_T)shared + 4 > Ctx->TcmLength) {
+        st = DlBadShared;
+    } else {
+        ProbeWriteReceipt(Device, L"SharedFlags", ProbeTcmRd32(Ctx, shared));
+        st = DlSharedOk;
+    }
+out:
+    RtlSecureZeroMemory(seed, sizeof(seed));
+    if (nvImage)
+        ExFreePoolWithTag(nvImage, PROBE_TAG);
+    if (nvText)
+        ExFreePoolWithTag(nvText, PROBE_TAG);
+    if (fw)
+        ExFreePoolWithTag(fw, PROBE_TAG);
+    if (fwPath)
+        WdfObjectDelete(fwPath);
+    if (nvPath)
+        WdfObjectDelete(nvPath);
+    return st;
 }
 
 /* DIRQL.  The chip has no firmware, so nothing of ours can be pending: never claim. */
@@ -424,6 +708,16 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         ProbeWriteReceipt(Device, L"ProbeStatus", ProbeNoBar0);
         return STATUS_SUCCESS;
     }
+    /* TCM: the next memory resource after BAR0 (brcmfmac pci_resource 2) */
+    for (i = i + 1; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (d && d->Type == CmResourceTypeMemory) {
+            ProbeWriteReceipt(Device, L"TcmBarRawLength", d->u.Memory.Length);
+            ctx->Tcm = MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
+            ctx->TcmLength = ctx->Tcm ? d->u.Memory.Length : 0;
+            break;
+        }
+    }
 
     status = WdfFdoQueryForInterface(Device, &GUID_BUS_INTERFACE_STANDARD,
                                      (PINTERFACE)&ctx->Bus, sizeof(ctx->Bus), 1, NULL);
@@ -455,9 +749,10 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     }
     ProbeWriteReceipt(Device, L"PciDevice", ids);
 
-    /* One 4 KiB window is all the probe reads. */
-    ctx->Bar0Length = BCM_PCIE_BAR0_WINDOW_SIZE;
-    if (bar0->u.Memory.Length < ctx->Bar0Length) {
+    /* BAR0: the 4 KiB backplane window plus the fixed PCIe2 core view (rev 5 needs
+     * BCM_PCIE_BAR0_MIN_MAP; brcmfmac maps 32 KiB). */
+    ctx->Bar0Length = bar0->u.Memory.Length < 0x8000u ? bar0->u.Memory.Length : 0x8000u;
+    if (ctx->Bar0Length < BCM_PCIE_BAR0_WINDOW_SIZE) {
         ProbeWriteReceipt(Device, L"ProbeStatus", ProbeNoBar0);
         return STATUS_SUCCESS;
     }
@@ -497,6 +792,28 @@ ProbeEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTransl
 {
     PPROBE_CONTEXT ctx = ProbeGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    /* leave a started dongle quiet: whole-chip watchdog reset, ARM halted */
+    if (ctx->FwStarted && ctx->Cores && ctx->Bar0 && ctx->BusValid) {
+        bcm_bp bp;
+        bp.ctx = ctx;
+        bp.rd32 = ProbeBpRd32;
+        bp.wr32 = ProbeBpWr32;
+        bp.rd16 = ProbeBpRd16;
+        bp.delay_us = ProbeBpDelay;
+        ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_watchdog_reset(&bp, ctx->Cores);
+        ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_cr4_set_passive(&bp, ctx->Cores);
+        ctx->FwStarted = FALSE;
+    }
+    if (ctx->Cores) {
+        ExFreePoolWithTag(ctx->Cores, PROBE_TAG);
+        ctx->Cores = NULL;
+    }
+    if (ctx->Tcm) {
+        MmUnmapIoSpace(ctx->Tcm, ctx->TcmLength);
+        ctx->Tcm = NULL;
+    }
     if (ctx->Bar0) {
         MmUnmapIoSpace(ctx->Bar0, ctx->Bar0Length);
         ctx->Bar0 = NULL;

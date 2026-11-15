@@ -194,6 +194,62 @@ int main(void)
     assert(log_addr[2] == cc->base + BCM_CC_REG_INTSTATUS && log_val[2] == 0x10000001u);
     assert(delays == 10000);
 
+    /* passive: CR4 halted in reset, D11 disabled; active: halt released */
+    {
+        bcm_bp_cores pc = cores;
+        pc.core[pc.count].id = BCM_COREID_80211;
+        pc.core[pc.count].rev = 1;
+        pc.core[pc.count].base = 0x18001000u;
+        pc.core[pc.count].wrap = 0x18101000u;
+        pc.count++;
+        set(cr4->wrap + BCM_AI_RESET_CTL, 0);
+        set(cr4->wrap + BCM_AI_IOCTL, BCM_AI_IOCTL_CLK);
+        set(0x18101000u + BCM_AI_RESET_CTL, 0);
+        nlog = 0;
+        assert(bcm_bp_cr4_set_passive(&BP, &pc) == BCM_BP_OK);
+        /* CR4: IOCTL prereset (halt bit was 0) | FGC | CLK, RESET_CTL=1, IOCTL halt|FGC|CLK,
+         * RESET_CTL=0 (release), IOCTL halt|CLK */
+        assert(log_addr[0] == cr4->wrap + BCM_AI_IOCTL && log_val[0] == 0x3u);
+        assert(log_addr[1] == cr4->wrap + BCM_AI_RESET_CTL && log_val[1] == 1u);
+        assert(log_addr[2] == cr4->wrap + BCM_AI_IOCTL && log_val[2] == 0x23u);
+        assert(log_addr[3] == cr4->wrap + BCM_AI_RESET_CTL && log_val[3] == 0u);
+        assert(log_addr[4] == cr4->wrap + BCM_AI_IOCTL && log_val[4] == 0x21u);
+        /* D11: prereset PHYRESET|PHYCLOCKEN|FGC|CLK, reset, then PHYCLOCKEN|FGC|CLK */
+        assert(log_addr[5] == 0x18101000u + BCM_AI_IOCTL && log_val[5] == 0xfu);
+        assert(log_addr[6] == 0x18101000u + BCM_AI_RESET_CTL && log_val[6] == 1u);
+        assert(log_addr[7] == 0x18101000u + BCM_AI_IOCTL && log_val[7] == 0x7u);
+        assert(nlog == 8);
+        nlog = 0;
+        assert(bcm_bp_cr4_set_active(&BP, &pc) == BCM_BP_OK);
+        /* passive left the CR4 out of reset but halted: halt|FGC|CLK, reset, 0|FGC|CLK,
+         * release, CLK only (running) */
+        assert(log_addr[0] == cr4->wrap + BCM_AI_IOCTL && log_val[0] == 0x23u);
+        assert(log_addr[1] == cr4->wrap + BCM_AI_RESET_CTL && log_val[1] == 1u);
+        assert(log_addr[2] == cr4->wrap + BCM_AI_IOCTL && log_val[2] == 0x3u);
+        assert(log_addr[3] == cr4->wrap + BCM_AI_RESET_CTL && log_val[3] == 0u);
+        assert(log_addr[4] == cr4->wrap + BCM_AI_IOCTL && log_val[4] == 0x1u);
+        assert(nlog == 5);
+    }
+
+    /* download plan: 4378 rambase, a 1.75 MiB TCM, the 15.7.8 firmware size, 7629-byte
+     * NVRAM text -> 7636-byte image + token = 7640 */
+    {
+        bcm_dl_plan pl;
+        uint32_t base = 0x352000u, size = 0x1c0000u;
+        assert(bcm_dl_make_plan(base, size, 0x800000u, 1459156u, 7640u, &pl) == BCM_BP_OK);
+        assert(pl.fw_addr == base);
+        assert(pl.nvram_addr == base + size - 7640u);
+        assert(pl.last_word == base + size - 4u);
+        assert(pl.seed_footer_addr == pl.nvram_addr - 8u);
+        assert(pl.seed_addr == pl.nvram_addr - 8u - 0x100u);
+        assert(pl.clear_from == base + 1459156u && pl.clear_to == pl.seed_addr);
+        /* BAR too small, odd NVRAM length, firmware into the seed/heap area */
+        assert(bcm_dl_make_plan(base, size, 0x400000u, 1459156u, 7640u, &pl) == BCM_BP_ERR_RANGE);
+        assert(bcm_dl_make_plan(base, size, 0x800000u, 1459156u, 7641u, &pl) == BCM_BP_ERR_RANGE);
+        assert(bcm_dl_make_plan(base, size, 0x800000u, size - 0x10000u, 7640u, &pl) ==
+               BCM_BP_ERR_RANGE);
+    }
+
     printf("test_bcm_bp: all tests passed\n");
     return 0;
 }

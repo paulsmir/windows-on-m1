@@ -256,3 +256,81 @@ int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores)
     }
     return BCM_BP_OK;
 }
+
+void bcm_bp_core_disable(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
+                         uint32_t reset)
+{
+    if (!(bp->rd32(bp->ctx, c->wrap + BCM_AI_RESET_CTL) & BCM_AI_RESET_CTL_RESET)) {
+        bp->wr32(bp->ctx, c->wrap + BCM_AI_IOCTL, prereset | BCM_AI_IOCTL_FGC | BCM_AI_IOCTL_CLK);
+        (void)bp->rd32(bp->ctx, c->wrap + BCM_AI_IOCTL);
+        bp->wr32(bp->ctx, c->wrap + BCM_AI_RESET_CTL, BCM_AI_RESET_CTL_RESET);
+        bp->delay_us(bp->ctx, 20);
+        for (unsigned i = 0; i < 30 && bp->rd32(bp->ctx, c->wrap + BCM_AI_RESET_CTL) !=
+                                           BCM_AI_RESET_CTL_RESET; i++)
+            bp->delay_us(bp->ctx, 10);
+    }
+    bp->wr32(bp->ctx, c->wrap + BCM_AI_IOCTL, reset | BCM_AI_IOCTL_FGC | BCM_AI_IOCTL_CLK);
+    (void)bp->rd32(bp->ctx, c->wrap + BCM_AI_IOCTL);
+}
+
+void bcm_bp_core_reset(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
+                       uint32_t reset, uint32_t postreset)
+{
+    bcm_bp_core_disable(bp, c, prereset, reset);
+    for (unsigned i = 0; i <= 50 && (bp->rd32(bp->ctx, c->wrap + BCM_AI_RESET_CTL) &
+                                     BCM_AI_RESET_CTL_RESET); i++) {
+        bp->wr32(bp->ctx, c->wrap + BCM_AI_RESET_CTL, 0);
+        bp->delay_us(bp->ctx, 50);
+    }
+    bp->wr32(bp->ctx, c->wrap + BCM_AI_IOCTL, postreset | BCM_AI_IOCTL_CLK);
+    (void)bp->rd32(bp->ctx, c->wrap + BCM_AI_IOCTL);
+}
+
+int bcm_bp_cr4_set_passive(const bcm_bp *bp, const bcm_bp_cores *cores)
+{
+    const bcm_bp_core *cr4 = bcm_bp_find(cores, BCM_COREID_ARM_CR4);
+    if (!cr4)
+        return BCM_BP_ERR_NO_CORE;
+    uint32_t halt = bp->rd32(bp->ctx, cr4->wrap + BCM_AI_IOCTL) & BCM_CR4_IOCTL_CPUHALT;
+    bcm_bp_core_reset(bp, cr4, halt, BCM_CR4_IOCTL_CPUHALT, BCM_CR4_IOCTL_CPUHALT);
+    for (unsigned i = 0; i < cores->count; i++)
+        if (cores->core[i].id == BCM_COREID_80211)
+            bcm_bp_core_disable(bp, &cores->core[i],
+                                BCM_D11_IOCTL_PHYRESET | BCM_D11_IOCTL_PHYCLOCKEN,
+                                BCM_D11_IOCTL_PHYCLOCKEN);
+    return BCM_BP_OK;
+}
+
+int bcm_bp_cr4_set_active(const bcm_bp *bp, const bcm_bp_cores *cores)
+{
+    const bcm_bp_core *cr4 = bcm_bp_find(cores, BCM_COREID_ARM_CR4);
+    if (!cr4)
+        return BCM_BP_ERR_NO_CORE;
+    bcm_bp_core_reset(bp, cr4, BCM_CR4_IOCTL_CPUHALT, 0, 0);
+    return BCM_BP_OK;
+}
+
+#define DL_HEAP_GAP  0x1000u
+#define DL_HEAP_SIZE 0x10000u
+
+int bcm_dl_make_plan(uint32_t rambase, uint32_t ramsize, uint32_t tcm_bar_len, uint32_t fw_len,
+                     uint32_t nvram_len, bcm_dl_plan *out)
+{
+    uint64_t top = (uint64_t)rambase + ramsize;
+    uint64_t heap_end;
+    if (!ramsize || !fw_len || !nvram_len || (nvram_len & 3u) || (rambase & 3u) ||
+        top > tcm_bar_len || ramsize < 8u)
+        return BCM_BP_ERR_RANGE;
+    heap_end = (((uint64_t)rambase + fw_len + DL_HEAP_GAP + 3u) & ~(uint64_t)3u) + DL_HEAP_SIZE;
+    if ((uint64_t)nvram_len + BCM_DL_SEED_LEN + 8u > top ||
+        top - nvram_len - BCM_DL_SEED_LEN - 8u < heap_end)
+        return BCM_BP_ERR_RANGE;
+    out->fw_addr = rambase;
+    out->nvram_addr = (uint32_t)(top - nvram_len);
+    out->seed_footer_addr = out->nvram_addr - 8u;
+    out->seed_addr = out->nvram_addr - 8u - BCM_DL_SEED_LEN;
+    out->clear_from = rambase + fw_len;
+    out->clear_to = out->seed_addr;
+    out->last_word = (uint32_t)(top - 4u);
+    return BCM_BP_OK;
+}

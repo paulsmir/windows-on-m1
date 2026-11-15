@@ -42,11 +42,29 @@
 #define BCM_CC_WD_COUNTER_MASK  0x0fffffffu
 #define BCM_CC_WD_ENABLE_MASK   0xf0000000u
 
+/* PCIe2 core registers, reached through the fixed BAR0 view at BCM_PCIE_BAR0_PCIE2
+ * (brcmfmac pcie.c brcmf_pcie_read_pcie32): mailbox pair moved at PCIe2 rev 64. */
+#define BCM_PCIE_BAR0_PCIE2          0x2000u
+#define BCM_PCIE_BAR0_MIN_MAP        0x3000u
+#define BCM_PCIE2_CONFIGADDR         0x120u
+#define BCM_PCIE2_CONFIGDATA         0x124u
+#define BCM_PCIE2_MAILBOXINT         0x48u
+#define BCM_PCIE2_MAILBOXMASK        0x4cu
+#define BCM_PCIE2_64_MAILBOXINT      0xc30u
+#define BCM_PCIE2_64_MAILBOXMASK     0xc34u
+#define BCM_PCIE2_CFG_BAR1_WINSZ     0x4e0u /* brcmf_pcie_attach: rewrite to size BAR1 */
+#define BCM_PCIE2_CFG_TLCNTRL_5      0x814u
+#define BCM_PCIE_CFG_INTMASK         0x94u  /* PCI config space */
+#define BCM_FW_UP_TIMEOUT_MS         5000u
+
 /* ARM CR4 core registers: brcmfmac chip.c */
 #define BCM_CR4_REG_CAP         0x04u
 #define BCM_CR4_REG_BANKIDX     0x40u
 #define BCM_CR4_REG_BANKINFO    0x44u
 #define BCM_CR4_IOCTL_CPUHALT   0x0020u
+/* D11 agent IOCTL bits: brcmfmac chip.c */
+#define BCM_D11_IOCTL_PHYCLOCKEN 0x0004u
+#define BCM_D11_IOCTL_PHYRESET   0x0008u
 
 typedef struct bcm_bp {
     void *ctx;
@@ -105,5 +123,37 @@ int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_co
  * and restores PCIe LinkCtl/ASPM around it and re-validates the chip ID afterwards.
  */
 int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores);
+
+/* AI agent sequences (brcmf_chip_ai_coredisable / brcmf_chip_ai_resetcore). */
+void bcm_bp_core_disable(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
+                         uint32_t reset);
+void bcm_bp_core_reset(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
+                       uint32_t reset, uint32_t postreset);
+/* CR4 chips: ARM halted in reset, every D11 core disabled (brcmf_chip_cr4_set_passive). */
+int bcm_bp_cr4_set_passive(const bcm_bp *bp, const bcm_bp_cores *cores);
+/* Release the halted CR4 (brcmf_chip_cr4_set_active); the caller has written the reset
+ * vector to TCM offset 0 first. */
+int bcm_bp_cr4_set_active(const bcm_bp *bp, const bcm_bp_cores *cores);
+
+/*
+ * TCM layout for a PCIe firmware download (brcmf_pcie_download_fw_nvram + Apple random
+ * seed footer).  All addresses are offsets into the TCM BAR.  Top of RAM down:
+ * NVRAM image (ends at rambase + ramsize, its last word is the length token that the
+ * firmware later replaces with the shared-area address), an rTLV footer {0x100,
+ * 0xfeedc0de} and 0x100 random bytes below it.  Fails when the seed would reach into the
+ * bootloader heap above the firmware (fw end + 0x1000 gap + 0x10000 heap).
+ */
+#define BCM_DL_SEED_LEN   0x100u
+#define BCM_DL_SEED_MAGIC 0xfeedc0deu
+typedef struct bcm_dl_plan {
+    uint32_t fw_addr;          /* = rambase */
+    uint32_t nvram_addr;
+    uint32_t seed_footer_addr; /* 8 bytes: le32 length, le32 magic */
+    uint32_t seed_addr;
+    uint32_t clear_from, clear_to; /* free TCM zeroed for readable dumps */
+    uint32_t last_word;        /* rambase + ramsize - 4: the shared-area pointer */
+} bcm_dl_plan;
+int bcm_dl_make_plan(uint32_t rambase, uint32_t ramsize, uint32_t tcm_bar_len, uint32_t fw_len,
+                     uint32_t nvram_len, bcm_dl_plan *out);
 
 #endif
