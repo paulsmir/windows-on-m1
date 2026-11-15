@@ -33,6 +33,7 @@ struct ai_hotkey_bit {
     bool present;
     uint8_t report_id;
     uint16_t bit_offset;      /* from the first bit after the report id */
+    uint8_t bit_width;        /* 1 for bitmap keys; Fn may be wider (J313: 7) */
 };
 
 struct ai_hotkey_map {

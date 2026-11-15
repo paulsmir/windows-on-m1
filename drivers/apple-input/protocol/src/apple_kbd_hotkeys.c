@@ -1,10 +1,12 @@
 #include "apple_kbd_hotkeys.h"
 
 /*
- * Fn is reported by Apple keyboards as a 1-bit vendor usage 0x0003 on page
- * 0x00FF (Apple "top case") or 0xFF00; Linux hid-apple matches the same two
- * pages.  This is checked against each machine's real descriptor at its first
- * bench run; until then an unmatched descriptor disables the feature.
+ * Fn is reported by Apple keyboards as vendor usage 0x0003 on page 0x00FF
+ * (Apple "top case") or 0xFF00; Linux hid-apple matches the same two pages.
+ * The field need not be one bit: the J313 internal keyboard declares it as a
+ * single 7-bit variable field after the Consumer Eject bit (EXP2494 descriptor
+ * dump, 182 bytes, sha256 5ad48fba...).  Fn is "down" when the field is
+ * non-zero.  Fields wider than 8 bits are not accepted.
  */
 static bool is_fn_usage(uint32_t page, uint32_t usage)
 {
@@ -38,13 +40,15 @@ static void clear_locals(struct parse_state *s)
     s->usage_min = s->usage_max = 0;
 }
 
-static void record_bit(struct ai_hotkey_bit *bit, uint32_t report_id, uint32_t offset)
+static void record_bit(struct ai_hotkey_bit *bit, uint32_t report_id, uint32_t offset,
+                       uint32_t width)
 {
     if (bit->present)
         return;
     bit->present = true;
     bit->report_id = (uint8_t)report_id;
     bit->bit_offset = (uint16_t)offset;
+    bit->bit_width = (uint8_t)width;
 }
 
 static void handle_input(struct parse_state *s, uint32_t flags, struct ai_hotkey_map *map)
@@ -64,13 +68,15 @@ static void handle_input(struct parse_state *s, uint32_t flags, struct ai_hotkey
                 break;
             if (s->have_range && usage > s->usage_max)
                 break;
-            if (s->report_size == 1 && is_fn_usage(usage >> 16, usage & 0xFFFFu))
-                record_bit(&map->fn, s->report_id, base + i);
+            if (s->report_size >= 1 && s->report_size <= 8 &&
+                is_fn_usage(usage >> 16, usage & 0xFFFFu))
+                record_bit(&map->fn, s->report_id, base + i * s->report_size,
+                           s->report_size);
             if (s->report_size == 1 && (usage >> 16) == AI_HOTKEY_USAGE_PAGE_KEYBOARD) {
                 if ((usage & 0xFFFFu) == AI_HOTKEY_USAGE_F5)
-                    record_bit(&map->f5, s->report_id, base + i);
+                    record_bit(&map->f5, s->report_id, base + i, 1);
                 if ((usage & 0xFFFFu) == AI_HOTKEY_USAGE_F6)
-                    record_bit(&map->f6, s->report_id, base + i);
+                    record_bit(&map->f6, s->report_id, base + i, 1);
             }
         }
     } else if (!constant && !variable && s->have_range && s->report_size == 8 &&
@@ -180,15 +186,24 @@ static bool report_matches(const struct ai_hotkey_map *map, uint8_t id,
     return length > 0 && report[0] == id;
 }
 
+/* Field value (width 1..8 bits, may straddle a byte) != 0. */
 static bool read_bit(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
                      const uint8_t *report, size_t length)
 {
+    uint32_t width, shift, word;
     size_t index;
 
     if (!bit->present || !report_matches(map, bit->report_id, report, length))
         return false;
+    width = bit->bit_width ? bit->bit_width : 1u;
     index = data_index(map, bit->bit_offset / 8u);
-    return index < length && (report[index] >> (bit->bit_offset % 8u)) & 1u;
+    shift = bit->bit_offset % 8u;
+    if (index >= length)
+        return false;
+    word = report[index];
+    if (shift + width > 8u && index + 1 < length)
+        word |= (uint32_t)report[index + 1] << 8;
+    return ((word >> shift) & ((1u << width) - 1u)) != 0;
 }
 
 static void clear_bit(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,

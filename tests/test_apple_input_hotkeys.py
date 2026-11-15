@@ -47,6 +47,25 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertIn("WdfWorkItemEnqueue(context->BacklightOpenWork)", link)
         self.assertNotIn("WdfRequestSendSynchronously", link)
 
+    def test_real_j313_descriptor_gives_a_valid_map(self):
+        """EXP2494: the real descriptor (Fn = 7-bit field) must map, so build B
+        is not inert; exit 3 there stopped KB3."""
+        fixture = ROOT / "tests" / "fixtures" / "j313-keyboard-hid-descriptor.bin"
+        import hashlib
+        self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(),
+                         "5ad48fbaddbae4d5806c4dbc27c842e535e2954cd140e208494cf4f17fbc47c7")
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "map"
+            subprocess.run([
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wconversion",
+                "-I", str(PROTOCOL / "include"),
+                str(PROTOCOL / "tools" / "apple_kbd_hotkeys_map.c"),
+                str(PROTOCOL / "src" / "apple_kbd_hotkeys.c"),
+                "-o", str(tool)], check=True, cwd=ROOT)
+            result = subprocess.run([str(tool), str(fixture)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("fn=1 report_id=1 bit_offset=65", result.stdout)
+
     def test_descriptor_dump_tool_matches_driver_parser(self):
         """KB3 step A: the dumped keyboard descriptor is parsed offline with
         the parser the driver runs (protocol/tools/apple_kbd_hotkeys_map.c)."""

@@ -34,8 +34,9 @@ int main(int argc, char **argv)
     status = ai_hotkey_map_from_descriptor(bytes, length, &map);
     printf("length=%zu\nstatus=%d\nvalid=%d\nuses_report_ids=%d\n", length, status,
            map.valid ? 1 : 0, map.uses_report_ids ? 1 : 0);
-    printf("fn=%d report_id=%u bit_offset=%u\n", map.fn.present ? 1 : 0,
-           (unsigned)map.fn.report_id, (unsigned)map.fn.bit_offset);
+    printf("fn=%d report_id=%u bit_offset=%u bit_width=%u\n", map.fn.present ? 1 : 0,
+           (unsigned)map.fn.report_id, (unsigned)map.fn.bit_offset,
+           (unsigned)map.fn.bit_width);
     if (map.keys.present)
         printf("keys=array report_id=%u byte_offset=%u count=%u usage=0x%x..0x%x\n",
                (unsigned)map.keys.report_id, (unsigned)map.keys.byte_offset,
