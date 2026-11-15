@@ -32,7 +32,11 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 9u
+#define PROBE_VERSION 10u
+/* Rev 10 (after EXP2507: firmware console "RO overwritten 003728df" at 83 ms): read-only
+ * post-timeout image diff.  After the poll every image word is compared with the file:
+ * total changed words, a per-64-KiB histogram, the first 128 changes (address, file
+ * value, TCM value) and TCM 0..0xFF (the reset-vector area) as REG_BINARY receipts. */
 /* Rev 9 (after EXP2506, R3 timeout): read-only download diagnostics.  Before releasing
  * the CR4, every firmware word, the NVRAM image, the seed footer and the last word are
  * read back from TCM and compared (mismatch count, first offset, expected/actual); the
@@ -814,8 +818,41 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
                     tbuf[i] = ProbeTcmRd32(Ctx, ((plan.fw_addr + fwLen + 3) & ~3u) + 4 * i);
                 ProbeWriteReceipt(Device, L"DumpAfterFwAddr", (plan.fw_addr + fwLen + 3) & ~3u);
                 ProbeWriteReceiptBinary(Device, L"DumpAfterFw", tbuf, headLen);
+                for (i = 0; i < 0x100 / 4; i++)
+                    tbuf[i] = ProbeTcmRd32(Ctx, 4 * i);
+                ProbeWriteReceiptBinary(Device, L"DumpTcm0", tbuf, 0x100);
                 ExFreePoolWithTag(tbuf, PROBE_TAG);
             }
+        }
+        /* post-timeout image diff: which words did the running firmware (or anyone) change */
+        {
+            ULONG nb = (fwLen + 0xffffu) >> 16, i, changed = 0, nlist = 0;
+            PULONG hist = (PULONG)ExAllocatePool2(POOL_FLAG_PAGED, nb * sizeof(ULONG), PROBE_TAG);
+            PULONG list = (PULONG)ExAllocatePool2(POOL_FLAG_PAGED, 128 * 3 * sizeof(ULONG), PROBE_TAG);
+            if (hist && list) {
+                for (i = 0; i + 4 <= fwLen; i += 4) {
+                    ULONG exp = (ULONG)fw[i] | ((ULONG)fw[i + 1] << 8) | ((ULONG)fw[i + 2] << 16) |
+                                ((ULONG)fw[i + 3] << 24);
+                    ULONG act = ProbeTcmRd32(Ctx, plan.fw_addr + i);
+                    if (act != exp) {
+                        changed++;
+                        hist[i >> 16]++;
+                        if (nlist < 128) {
+                            list[3 * nlist] = plan.fw_addr + i;
+                            list[3 * nlist + 1] = exp;
+                            list[3 * nlist + 2] = act;
+                            nlist++;
+                        }
+                    }
+                }
+                ProbeWriteReceipt(Device, L"PostChangedWords", changed);
+                ProbeWriteReceiptBinary(Device, L"PostChangedHist64K", hist, nb * sizeof(ULONG));
+                ProbeWriteReceiptBinary(Device, L"PostChangedFirst128", list, nlist * 3 * sizeof(ULONG));
+            }
+            if (hist)
+                ExFreePoolWithTag(hist, PROBE_TAG);
+            if (list)
+                ExFreePoolWithTag(list, PROBE_TAG);
         }
     } else if (shared < Desc->tcm_rambase || shared >= Desc->tcm_rambase + ramsize ||
                (SIZE_T)shared + 4 > Ctx->TcmLength) {
