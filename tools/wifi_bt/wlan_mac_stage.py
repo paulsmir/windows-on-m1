@@ -32,6 +32,15 @@ from pathlib import Path
 DEFAULT_FILE = Path.home() / ".config/agx-bench/wlan-mac.bin"
 REPO_ROOTS = (Path("/Volumes/pwdev/public_windows"), Path(__file__).resolve().parents[2])
 PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\AppleBcmProbe\Parameters"
+# The boot-end package removal deletes the service key, so every boot re-stages these
+# with the address (EXP2514 bench note).  Paths are not sensitive.
+FW_FILE = os.environ.get("WLAN_FW_FILE", r"C:\ProgramData\AppleBcm\firmware\shikoku.trx")
+NV_FILE = os.environ.get("WLAN_NV_FILE", r"C:\ProgramData\AppleBcm\firmware\nvram-u.txt")
+# Bench ssh contract (scripts/supervise-assisted.sh): the air key and the pinned
+# known_hosts in .local/air-ssh; a stale default known_hosts broke the first stage.
+SSH_KEY = Path(os.environ.get("WLAN_MAC_SSH_KEY", str(Path.home() / ".ssh/air"))).expanduser()
+KNOWN_HOSTS = Path(os.environ.get("WLAN_MAC_KNOWN_HOSTS",
+                                  "/Volumes/pwdev/public_windows/.local/air-ssh/known_hosts"))
 
 
 def valid_mac(mac: bytes) -> bool:
@@ -117,6 +126,9 @@ def stage_script(mac: bytes) -> str:
         f"$k='{PARAM_KEY}'",
         "if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }",
         f"$b=[byte[]]({lit})",
+        f"New-ItemProperty -Path $k -Name FirmwareFile -PropertyType String -Value '\\??\\{FW_FILE}' -Force | Out-Null",
+        f"New-ItemProperty -Path $k -Name NvramFile -PropertyType String -Value '\\??\\{NV_FILE}' -Force | Out-Null",
+        f"'FILES fw=' + (Test-Path '{FW_FILE}') + ' nv=' + (Test-Path '{NV_FILE}')",
         "New-ItemProperty -Path $k -Name MacAddress -PropertyType Binary -Value $b -Force | Out-Null",
         "$r=[byte[]](Get-ItemProperty -Path $k -Name MacAddress).MacAddress",
         "$same=$true; for ($i=0; $i -lt 6; $i++) { if ($r[$i] -ne $b[$i]) { $same=$false } }",
@@ -138,8 +150,14 @@ def guest(script: str, timeout: int) -> str:
     if not target:
         raise SystemExit("WLAN_MAC_ERROR AGX_GUEST_SSH not set (source ~/.config/agx-bench.env)")
     ssh = os.environ.get("WLAN_MAC_SSH", "ssh")
-    argv = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
-            "powershell -NoProfile -NonInteractive -Command -"]
+    argv = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if SSH_KEY.exists():
+        argv += ["-i", str(SSH_KEY)]
+    if KNOWN_HOSTS.exists():
+        argv += ["-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=yes"]
+    else:
+        argv += ["-o", "StrictHostKeyChecking=accept-new"]
+    argv += [target, "powershell -NoProfile -NonInteractive -Command -"]
     try:
         res = subprocess.run(argv, input=script.encode(), capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -170,7 +188,9 @@ def main(argv=None) -> int:
     if a.cmd == "stage":
         out = guest(stage_script(load()), 60)
         line = next((l for l in out.splitlines() if l.startswith("MAC_STAGED")), "")
-        if line.strip() != "MAC_STAGED ok=True len=6":
+        files = next((l.strip() for l in out.splitlines() if l.startswith("FILES ")), "FILES ?")
+        print("WLAN_PARAMS %s (FirmwareFile/NvramFile re-staged)" % files, flush=True)
+        if line.strip() != "MAC_STAGED ok=True len=6" or files != "FILES fw=True nv=True":
             print("WLAN_MAC_STAGE_FAIL guest reply not ok", flush=True)
             return 2
         print("WLAN_MAC_STAGED ok len=6 value=Parameters\\MacAddress", flush=True)

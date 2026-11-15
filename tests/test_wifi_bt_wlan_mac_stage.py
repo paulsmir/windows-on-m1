@@ -20,6 +20,7 @@ FORMS = [b"02:00:5e:10:ab:cd", b"02-00-5E-10-AB-CD", b"02005e10abcd"]
 FAKE_SSH = r'''#!/bin/sh
 printf '%s\n' "$@" > "$CAP_ARGV"
 cat > "$CAP_STDIN"
+echo "${FAKE_FILES:-FILES fw=True nv=True}"
 echo "${FAKE_REPLY:-MAC_STAGED ok=True len=6}"
 '''
 
@@ -34,6 +35,10 @@ class Stage(unittest.TestCase):
         os.environ.update(WLAN_MAC_SSH=str(ssh), AGX_GUEST_SSH="guest", CAP_ARGV=str(self.t / "argv"),
                           CAP_STDIN=str(self.t / "stdin"))
         os.environ.pop("FAKE_REPLY", None)
+        os.environ.pop("FAKE_FILES", None)
+        (self.t / "kh").write_text("pinned\n")
+        (self.t / "key").write_text("k\n")
+        w.KNOWN_HOSTS, w.SSH_KEY = self.t / "kh", self.t / "key"
 
     def run_main(self, *argv):
         buf = io.StringIO()
@@ -81,6 +86,22 @@ class Stage(unittest.TestCase):
         self.assertIn("$b=[byte[]](0x02,0x00,0x5e,0x10,0xab,0xcd)", script)
         self.assertIn(r"Services\AppleBcmProbe\Parameters", script)
         self.assertIn("-PropertyType Binary", script)
+
+    def test_stage_uses_bench_ssh_contract_and_restages_files(self):
+        w.save(MAC)
+        rc, out = self.run_main("stage")
+        self.assertEqual(rc, 0)
+        argv = (self.t / "argv").read_text().split("\n")
+        self.assertIn("UserKnownHostsFile=%s" % (self.t / "kh"), argv)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(argv[argv.index("-i") + 1], str(self.t / "key"))
+        script = (self.t / "stdin").read_text()
+        self.assertIn("-Name FirmwareFile -PropertyType String -Value '\\??\\C:\\ProgramData\\AppleBcm\\firmware\\shikoku.trx'", script)
+        self.assertIn("-Name NvramFile", script)
+        self.assertIn("WLAN_PARAMS FILES fw=True nv=True", out)
+        os.environ["FAKE_FILES"] = "FILES fw=False nv=True"
+        rc, out = self.run_main("stage")
+        self.assertEqual(rc, 2)
 
     def test_stage_fails_closed_on_bad_reply(self):
         w.save(MAC)
