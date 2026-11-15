@@ -30,8 +30,16 @@
 
 #include "bcm_bp.h"
 #include "bcm_chip.h"
+#include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 5u
+#define PROBE_VERSION 6u
+/* Rev 6 (R4 = G4-3/G4-4): after the firmware is up, the msgbuf host side: shared-area
+ * parse + host capabilities, a firmware console snapshot, one 32-bit WDF common buffer
+ * holding the five common rings (TCM indices), scratch/ring-update buffers, the line
+ * interrupt claimed on PCIe2 MAILBOXINT with a DPC draining the control-complete ring,
+ * hostready, ioctl-response and event buffer posts, and one ioctl GET_VAR "ver".  First
+ * real INTx (the claim count) and first real DMA (the completion and the version string
+ * written by the dongle into host memory). */
 /* Rev 5 (R3 = G4-1/G4-2): after the rev-4 inventory, the per-load reset path (watchdog
  * reset, CR4 halted, D11 disabled), then the brcmfmac PCIe download: firmware at rambase,
  * NVRAM image at the top of RAM with the Apple random-seed footer below it, reset vector
@@ -101,6 +109,20 @@ typedef struct PROBE_CONTEXT {
     BOOLEAN FwStarted;
     bcm_bp_cores *Cores;       /* EROM result, kept for the release-time reset */
     ULONG Pcie2Rev;
+    /* rev 6: msgbuf host side */
+    ULONG SharedAddr, ShFlags, RamSize;
+    WDFDMAENABLER DmaEnabler;
+    WDFCOMMONBUFFER CommonBuffer;
+    PUCHAR CbVa;
+    ULONGLONG CbLa;
+    bcm_mb_layout Mb;
+    ULONG MbIntReg, MbMaskReg, MbIntBits, H2dMb0, H2dMb1;
+    volatile LONG RingsUp;
+    volatile LONG Claims;
+    volatile LONG D2hItems;
+    volatile LONG OtherItems;
+    KEVENT IoctlDone;
+    bcm_mb_completion Ioctl;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -111,6 +133,7 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE ProbeEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE ProbeEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ProbeEvtD0EntryPostInterruptsEnabled;
 EVT_WDF_INTERRUPT_ISR ProbeEvtIsr;
+EVT_WDF_INTERRUPT_DPC ProbeEvtDpc;
 EVT_WDF_TIMER ProbeEvtTimer;
 KDEFERRED_ROUTINE ProbeGuardDpc;
 
@@ -420,6 +443,29 @@ static NTSTATUS ProbeParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WD
     return status;
 }
 
+/* PASSIVE_LEVEL (PrepareHardware): one 32-bit WDF common buffer for the msgbuf rings and
+ * buffers; its logical address is the guest IPA, translated by the G3c identity DART
+ * window (Windows has no IOMMU description for the port). */
+static VOID ProbeDmaAlloc(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx, _In_ ULONG ShVersion)
+{
+    WDF_DMA_ENABLER_CONFIG cfg;
+    NTSTATUS status;
+    if (Ctx->CommonBuffer || bcm_mb_make_layout(ShVersion, &Ctx->Mb) != 0)
+        return;
+    WDF_DMA_ENABLER_CONFIG_INIT(&cfg, WdfDmaProfilePacket, Ctx->Mb.total);
+    status = WdfDmaEnablerCreate(Device, &cfg, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->DmaEnabler);
+    if (NT_SUCCESS(status))
+        status = WdfCommonBufferCreate(Ctx->DmaEnabler, Ctx->Mb.total, WDF_NO_OBJECT_ATTRIBUTES,
+                                       &Ctx->CommonBuffer);
+    ProbeWriteReceipt(Device, L"CommonBufferStatus", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        Ctx->CommonBuffer = NULL;
+        return;
+    }
+    Ctx->CbVa = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(Ctx->CommonBuffer);
+    Ctx->CbLa = (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(Ctx->CommonBuffer).QuadPart;
+}
+
 /* R3: per-load reset, then the brcmfmac PCIe firmware download and shared-area poll. */
 static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
                                      _In_ const bcm_chip_desc *Desc, _In_ const bcm_bp *Bp)
@@ -568,6 +614,10 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
         st = DlBadShared;
     } else {
         ProbeWriteReceipt(Device, L"SharedFlags", ProbeTcmRd32(Ctx, shared));
+        Ctx->SharedAddr = shared;
+        Ctx->RamSize = ramsize;
+        Ctx->Pcie2Rev = pcie->rev;
+        ProbeDmaAlloc(Device, Ctx, ProbeTcmRd32(Ctx, shared) & BCM_SH_VERSION_MASK);
         st = DlSharedOk;
     }
 out:
@@ -585,12 +635,24 @@ out:
     return st;
 }
 
-/* DIRQL.  The chip has no firmware, so nothing of ours can be pending: never claim. */
+/* DIRQL.  Before the rings are up nothing of ours can be pending: never claim.  With the
+ * rings up, claim exactly when the dongle's MAILBOXINT is non-zero: mask the mailbox
+ * (the level line drops) and leave the work to the DPC.  Unclaimed entries still feed
+ * the storm guard (the line is shared with the Bluetooth function). */
 BOOLEAN
 ProbeEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PPROBE_CONTEXT ctx = ProbeGetContext(WdfInterruptGetDevice(Interrupt));
     UNREFERENCED_PARAMETER(MessageID);
+    if (InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
+        ULONG st = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg));
+        if (st != 0 && st != 0xffffffffu) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbMaskReg), 0);
+            InterlockedIncrement(&ctx->Claims);
+            (VOID)WdfInterruptQueueDpcForIsr(Interrupt);
+            return TRUE;
+        }
+    }
     if (InterlockedIncrement(&ctx->IsrCount) >= PROBE_STORM_LIMIT &&
         InterlockedExchange(&ctx->GuardQueued, 1) == 0) {
         /* A level storm re-enters this CPU at every EOI: run the guard elsewhere. */
@@ -598,6 +660,238 @@ ProbeEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
                                NULL, NULL);
     }
     return FALSE;
+}
+
+static USHORT ProbeTcmRd16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off)
+{
+    return READ_REGISTER_USHORT((volatile USHORT *)((PUCHAR)Ctx->Tcm + Off));
+}
+static VOID ProbeTcmWr16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off, _In_ USHORT V)
+{
+    WRITE_REGISTER_USHORT((volatile USHORT *)((PUCHAR)Ctx->Tcm + Off), V);
+}
+static VOID ProbeTcmWr32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Off, _In_ ULONG V)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off), V);
+}
+
+/* DISPATCH_LEVEL: acknowledge MAILBOXINT, drain the control-complete ring, unmask. */
+VOID
+ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+{
+    PPROBE_CONTEXT ctx = ProbeGetContext(WdfInterruptGetDevice(Interrupt));
+    bcm_mb_ring *cc = &ctx->Mb.ring[BCM_RING_CTRL_COMPLETE];
+    ULONG st, n;
+    UNREFERENCED_PARAMETER(AssociatedObject);
+    if (!InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
+        return;
+    st = ProbePcie2Rd(ctx, ctx->MbIntReg);
+    if (st && st != 0xffffffffu)
+        ProbePcie2Wr(ctx, ctx->MbIntReg, st);
+    cc->w = ProbeTcmRd16(ctx, cc->w_idx_addr);
+    if (cc->w >= cc->max_item)
+        cc->w = cc->r; /* bus noise: ignore */
+    for (n = bcm_mb_ring_avail(cc); n; n--) {
+        bcm_mb_completion d;
+        bcm_mb_decode(ctx->CbVa + bcm_mb_ring_read_slot(cc), &d);
+        InterlockedIncrement(&ctx->D2hItems);
+        if (d.msgtype == BCM_MSG_IOCTL_CMPLT) {
+            ctx->Ioctl = d;
+            KeSetEvent(&ctx->IoctlDone, IO_NO_INCREMENT, FALSE);
+        } else {
+            InterlockedIncrement(&ctx->OtherItems);
+        }
+        bcm_mb_ring_consume(cc, 1);
+    }
+    ProbeTcmWr16(ctx, cc->r_idx_addr, (USHORT)cc->r);
+    ProbePcie2Wr(ctx, ctx->MbMaskReg, ctx->MbIntBits);
+}
+
+/* REG_SZ receipt from device-written ASCII (printable bytes only, bounded). */
+static VOID ProbeWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const UCHAR *Src,
+                                  _In_ ULONG Len)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name, value;
+    PWCHAR wide;
+    ULONG i;
+    if (Len > 1024)
+        Len = 1024;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    wide = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, (1024 + 1) * sizeof(WCHAR), PROBE_TAG);
+    if (wide) {
+        for (i = 0; i < Len && Src[i]; i++)
+            wide[i] = (Src[i] >= 0x20 && Src[i] < 0x7f) ? (WCHAR)Src[i] : (Src[i] == '\n' ? L'|' : L'.');
+        wide[i] = L'\0';
+        RtlInitUnicodeString(&name, Name);
+        RtlInitUnicodeString(&value, wide);
+        (VOID)WdfRegistryAssignUnicodeString(key, &name, &value);
+        ExFreePoolWithTag(wide, PROBE_TAG);
+    }
+    WdfRegistryClose(key);
+}
+
+static VOID ProbeRingBell(_In_ PPROBE_CONTEXT Ctx, _In_ bcm_mb_ring *Ring)
+{
+    ProbeTcmWr16(Ctx, Ring->w_idx_addr, (USHORT)Ring->w);
+    ProbePcie2Wr(Ctx, Ctx->H2dMb0, 1);
+}
+
+/* PASSIVE_LEVEL (D0EntryPostInterruptsEnabled): the msgbuf host side, then GET_VAR "ver". */
+static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
+{
+    ULONG sh = Ctx->SharedAddr, ver, ri, ringmem, i, con, buf, size, widx, take;
+    bcm_mb_ring *cs;
+    NTSTATUS status;
+    LARGE_INTEGER timeout;
+    UCHAR *req;
+    static const UCHAR verVar[] = "ver";
+
+    Ctx->ShFlags = ProbeTcmRd32(Ctx, sh + BCM_SH_FLAGS);
+    ver = Ctx->ShFlags & BCM_SH_VERSION_MASK;
+    ProbeWriteReceipt(Device, L"ShVersion", ver);
+    if (bcm_mb_make_layout(ver, &Ctx->Mb) != 0) {
+        ProbeWriteReceipt(Device, L"MsgbufStatus", 2); /* unsupported version */
+        return;
+    }
+    if (ver >= 6) {
+        ProbeWriteReceipt(Device, L"ShFlags2", ProbeTcmRd32(Ctx, sh + BCM_SH_FLAGS2));
+        ProbeTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, bcm_mb_host_cap(Ctx->ShFlags));
+        ProbeTcmWr32(Ctx, sh + BCM_SH_HOST_CAP2, 0);
+    }
+
+    /* firmware console tail (TCM text ring; local receipt only) */
+    con = ProbeTcmRd32(Ctx, sh + BCM_SH_CONSOLE_ADDR);
+    if (con && (SIZE_T)con + 20 <= Ctx->TcmLength) {
+        buf = ProbeTcmRd32(Ctx, con + 8);
+        size = ProbeTcmRd32(Ctx, con + 12);
+        widx = ProbeTcmRd32(Ctx, con + 16);
+        if (size && size <= 0x10000 && widx < size && (SIZE_T)buf + size <= Ctx->TcmLength) {
+            UCHAR *txt = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, 1024, PROBE_TAG);
+            if (txt) {
+                take = size < 1023 ? size : 1023;
+                for (i = 0; i < take; i++)
+                    txt[i] = READ_REGISTER_UCHAR((volatile UCHAR *)((PUCHAR)Ctx->Tcm + buf +
+                                                                     (widx + size - take + i) % size));
+                txt[take] = 0;
+                ProbeWriteReceiptText(Device, L"FwConsoleTail", txt, take);
+                ExFreePoolWithTag(txt, PROBE_TAG);
+            }
+        }
+    }
+
+    /* host DMA buffer, created in PrepareHardware (ProbeDmaAlloc) */
+    if (!Ctx->CommonBuffer || !Ctx->CbVa) {
+        ProbeWriteReceipt(Device, L"MsgbufStatus", 3);
+        return;
+    }
+    RtlZeroMemory(Ctx->CbVa, Ctx->Mb.total);
+    ProbeWriteReceipt(Device, L"CommonBufferLa", (ULONG)Ctx->CbLa);
+    ProbeWriteReceipt(Device, L"CommonBufferLaHigh", (ULONG)(Ctx->CbLa >> 32));
+    ProbeWriteReceipt(Device, L"CommonBufferLength", Ctx->Mb.total);
+
+    /* ring info: ring memory descriptors and TCM-resident indices */
+    ri = ProbeTcmRd32(Ctx, sh + BCM_SH_RING_INFO_ADDR);
+    if (!ri || (SIZE_T)ri + 64 > Ctx->TcmLength) {
+        ProbeWriteReceipt(Device, L"MsgbufStatus", 4);
+        return;
+    }
+    ringmem = ProbeTcmRd32(Ctx, ri + BCM_RI_RINGMEM);
+    ProbeWriteReceipt(Device, L"RingInfoAddr", ri);
+    ProbeWriteReceipt(Device, L"RingMemAddr", ringmem);
+    bcm_mb_set_tcm_indices(&Ctx->Mb, ProbeTcmRd32(Ctx, ri + BCM_RI_H2D_W_IDX_PTR),
+                           ProbeTcmRd32(Ctx, ri + BCM_RI_H2D_R_IDX_PTR),
+                           ProbeTcmRd32(Ctx, ri + BCM_RI_D2H_W_IDX_PTR),
+                           ProbeTcmRd32(Ctx, ri + BCM_RI_D2H_R_IDX_PTR));
+    if (!ringmem || (SIZE_T)ringmem + BCM_RING_COUNT * BCM_RM_SIZE > Ctx->TcmLength) {
+        ProbeWriteReceipt(Device, L"MsgbufStatus", 5);
+        return;
+    }
+    for (i = 0; i < BCM_RING_COUNT; i++) {
+        ULONG d = ringmem + i * BCM_RM_SIZE;
+        ULONGLONG la = Ctx->CbLa + Ctx->Mb.ring[i].buf_off;
+        ProbeTcmWr32(Ctx, d + BCM_RM_BASE_ADDR, (ULONG)la);
+        ProbeTcmWr32(Ctx, d + BCM_RM_BASE_ADDR + 4, (ULONG)(la >> 32));
+        ProbeTcmWr16(Ctx, d + BCM_RM_MAX_ITEM, (USHORT)Ctx->Mb.ring[i].max_item);
+        ProbeTcmWr16(Ctx, d + BCM_RM_LEN_ITEMS, (USHORT)Ctx->Mb.ring[i].item_size);
+    }
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_SCRATCH_ADDR, (ULONG)(Ctx->CbLa + Ctx->Mb.scratch_off));
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_SCRATCH_ADDR + 4, (ULONG)((Ctx->CbLa + Ctx->Mb.scratch_off) >> 32));
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_SCRATCH_LEN, BCM_MB_SCRATCH_LEN);
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_ADDR, (ULONG)(Ctx->CbLa + Ctx->Mb.ringupd_off));
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_ADDR + 4, (ULONG)((Ctx->CbLa + Ctx->Mb.ringupd_off) >> 32));
+    ProbeTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_LEN, BCM_MB_RINGUPD_LEN);
+
+    /* doorbells and mailbox interrupt bits (PCIe2 rev 64 moved them; DAR selects the
+     * H2D mailbox pair) */
+    if (Ctx->Pcie2Rev >= 64) {
+        Ctx->MbIntReg = BCM_PCIE2_64_MAILBOXINT;
+        Ctx->MbMaskReg = BCM_PCIE2_64_MAILBOXMASK;
+        Ctx->MbIntBits = BCM_MB_64_INT_D2H_DB;
+    } else {
+        Ctx->MbIntReg = BCM_PCIE2_MAILBOXINT;
+        Ctx->MbMaskReg = BCM_PCIE2_MAILBOXMASK;
+        Ctx->MbIntBits = BCM_MB_INT_D2H_DB | BCM_MB_INT_FN0;
+    }
+    Ctx->H2dMb0 = (Ctx->ShFlags & BCM_SH_DAR) ? BCM_PCIE2_64_H2D_MAILBOX_0 : BCM_PCIE2_H2D_MAILBOX_0;
+    Ctx->H2dMb1 = (Ctx->ShFlags & BCM_SH_DAR) ? BCM_PCIE2_64_H2D_MAILBOX_1 : BCM_PCIE2_H2D_MAILBOX_1;
+    KeInitializeEvent(&Ctx->IoctlDone, NotificationEvent, FALSE);
+    InterlockedExchange(&Ctx->RingsUp, 1);
+
+    if (Ctx->ShFlags & BCM_SH_HOSTRDY_DB1)
+        ProbePcie2Wr(Ctx, Ctx->H2dMb1, 1);
+    ProbePcie2Wr(Ctx, Ctx->MbMaskReg, Ctx->MbIntBits);
+
+    /* ioctl-response and event buffers, then GET_VAR "ver" */
+    cs = &Ctx->Mb.ring[BCM_RING_CTRL_SUBMIT];
+    cs->r = ProbeTcmRd16(Ctx, cs->r_idx_addr);
+    if (cs->r >= cs->max_item)
+        cs->r = 0;
+    for (i = 0; i < BCM_MB_POSTED_IOCTL + BCM_MB_POSTED_EVENT && bcm_mb_ring_space(cs); i++) {
+        BOOLEAN ev = i >= BCM_MB_POSTED_IOCTL;
+        ULONG off = ev ? Ctx->Mb.event_buf_off[i - BCM_MB_POSTED_IOCTL] : Ctx->Mb.ioctl_buf_off[i];
+        bcm_mb_encode_buf_post(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, ev,
+                               ev ? 0x100u + i : 1u + i, Ctx->CbLa + off, (uint16_t)BCM_MB_CTRL_BUF_LEN);
+        bcm_mb_ring_commit(cs, 1);
+    }
+    KeMemoryBarrier();
+    ProbeRingBell(Ctx, cs);
+
+    req = Ctx->CbVa + Ctx->Mb.ioctl_req_off;
+    RtlZeroMemory(req, BCM_MB_IOCTL_REQ_LEN);
+    RtlCopyMemory(req, verVar, sizeof(verVar));
+    bcm_mb_encode_ioctl(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, BCM_C_GET_VAR, 1, 256, 256,
+                        Ctx->CbLa + Ctx->Mb.ioctl_req_off);
+    bcm_mb_ring_commit(cs, 1);
+    KeMemoryBarrier();
+    ProbeRingBell(Ctx, cs);
+    ProbeWriteReceipt(Device, L"MsgbufStatus", 1); /* rings up, ioctl sent */
+
+    timeout.QuadPart = -2000LL * 10000;
+    status = KeWaitForSingleObject(&Ctx->IoctlDone, Executive, KernelMode, FALSE, &timeout);
+    ProbeWriteReceipt(Device, L"IoctlWait", (ULONG)status);
+    ProbeWriteReceipt(Device, L"MailboxClaims", (ULONG)InterlockedCompareExchange(&Ctx->Claims, 0, 0));
+    ProbeWriteReceipt(Device, L"D2hItems", (ULONG)InterlockedCompareExchange(&Ctx->D2hItems, 0, 0));
+    ProbeWriteReceipt(Device, L"D2hOtherItems", (ULONG)InterlockedCompareExchange(&Ctx->OtherItems, 0, 0));
+    if (status == STATUS_SUCCESS) {
+        ULONG id = Ctx->Ioctl.request_id, len = Ctx->Ioctl.resp_len;
+        ProbeWriteReceipt(Device, L"IoctlStatus", (ULONG)(LONG)Ctx->Ioctl.status);
+        ProbeWriteReceipt(Device, L"IoctlRespLen", len);
+        ProbeWriteReceipt(Device, L"IoctlPktId", id);
+        if (id >= 1 && id <= BCM_MB_POSTED_IOCTL && len) {
+            if (len > 255)
+                len = 255;
+            ProbeWriteReceiptText(Device, L"FwVersion", Ctx->CbVa + Ctx->Mb.ioctl_buf_off[id - 1], len);
+        }
+    } else {
+        /* no interrupt: did the dongle complete anyway?  Separates INTx from firmware. */
+        ProbeWriteReceipt(Device, L"CtrlCompleteWAfterTimeout",
+                          ProbeTcmRd16(Ctx, Ctx->Mb.ring[BCM_RING_CTRL_COMPLETE].w_idx_addr));
+        ProbeWriteReceipt(Device, L"CtrlSubmitRAfterTimeout", ProbeTcmRd16(Ctx, cs->r_idx_addr));
+        ProbeWriteReceipt(Device, L"MailboxIntAfterTimeout", ProbePcie2Rd(Ctx, Ctx->MbIntReg));
+    }
 }
 
 /* DISPATCH_LEVEL on another CPU: mask the function's INTx at its Command register. */
@@ -641,6 +935,8 @@ ProbeEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVIC
     PAGED_CODE();
     if (ctx->Interrupt && ctx->Timer && ctx->TimerShot == 0)
         (VOID)WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_SEC(10));
+    if (ctx->Interrupt && ctx->SharedAddr && ctx->Tcm && !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
+        ProbeMsgbufUp(Device, ctx);
     return STATUS_SUCCESS;
 }
 
@@ -676,7 +972,7 @@ static VOID ProbeConnectInterrupt(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx
         return;
     }
     ProbeWriteReceipt(Device, L"IntxPendingAtStart", 0);
-    WDF_INTERRUPT_CONFIG_INIT(&config, ProbeEvtIsr, NULL);
+    WDF_INTERRUPT_CONFIG_INIT(&config, ProbeEvtIsr, ProbeEvtDpc);
     config.InterruptRaw = raw;
     config.InterruptTranslated = tr;
     status = WdfInterruptCreate(Device, &config, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Interrupt);
@@ -799,7 +1095,10 @@ ProbeEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTransl
 {
     PPROBE_CONTEXT ctx = ProbeGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    /* leave a started dongle quiet: whole-chip watchdog reset, ARM halted */
+    /* leave a started dongle quiet: mailbox masked, whole-chip watchdog reset, ARM
+     * halted; only then is the host DMA memory released */
+    if (InterlockedExchange(&ctx->RingsUp, 0) && ctx->Bar0)
+        ProbePcie2Wr(ctx, ctx->MbMaskReg, 0);
     if (ctx->FwStarted && ctx->Cores && ctx->Bar0 && ctx->BusValid) {
         bcm_bp bp;
         bp.ctx = ctx;
@@ -813,6 +1112,16 @@ ProbeEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTransl
         (VOID)bcm_bp_cr4_set_passive(&bp, ctx->Cores);
         ctx->FwStarted = FALSE;
     }
+    if (ctx->CommonBuffer) {
+        WdfObjectDelete(ctx->CommonBuffer);
+        ctx->CommonBuffer = NULL;
+        ctx->CbVa = NULL;
+    }
+    if (ctx->DmaEnabler) {
+        WdfObjectDelete(ctx->DmaEnabler);
+        ctx->DmaEnabler = NULL;
+    }
+    ctx->SharedAddr = 0;
     if (ctx->Cores) {
         ExFreePoolWithTag(ctx->Cores, PROBE_TAG);
         ctx->Cores = NULL;
