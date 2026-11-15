@@ -108,7 +108,9 @@ Then the rest of the laptop:
 - **Wi-Fi.**
 - **External display.**
 - **Sound.**
-- **Keyboard backlight** (the keyboard itself works).
+- **Keyboard backlight**: works on the bench in every standard boot, Windows Dynamic Lighting
+  slider included (`docs/drivers/kbd-backlight/DESIGN.md`); Fn keys, sleep and the recovery
+  profile are still open.
 - **Built-in camera.**
 - **GPU without the second Mac:** bring the GPU driver to the standalone boot path.
 - More applications and games, then installable packages.

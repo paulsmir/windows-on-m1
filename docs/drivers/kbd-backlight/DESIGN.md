@@ -1,8 +1,9 @@
 # J313 keyboard backlight under Windows — design
 
-Status (2026-11-12): implemented and built on the Windows builder (ARM64, WDK
-10.0.26100.0, Code Analysis, /W4 /WX); nothing has run on the J313. Hardware
-testing waits for the bench rule (GPU within 5 % of macOS).
+Status (2026-11-15): working on hardware and present in every standard boot
+(EXP2452 lamp lit and set from Windows; EXP2454 every-boot PASS on Mu MUKBD003
+2ef00a13, driver-power variant). Dynamic Lighting slider: gradual since F1 (4e01e43d,
+accepted by the operator 2026-11-15). Open items: see "Done-list status" below.
 
 User decisions (2026-11-12): brightness from both Windows Settings and keyboard
 hotkeys; idle and maximum behaviour as macOS does it; HUTRR84 download approved.
@@ -106,7 +107,8 @@ Do Not Disturb at F5/F6; macOS controls the backlight from Control Center).
                      ├ display-state + idle policy
                      └ S0-idle: D3 when nothing to show
                                          │ D0/D3 IRPs
-                     ACPI KBDL (_PS0/_PS3/PSTA) ── PMGR PS 0x23B7001E0 (pass-through)
+                     PMGR PS word (driver-power variant: 4-byte _CRS resource,
+                     TARGET merged into a trusted read) ── 0x23B7001E0 (pass-through)
 ```
 
 Layer ownership:
@@ -116,8 +118,10 @@ Layer ownership:
 | Initialization | none (pass-through of `/arm-io`, unchanged) | publishes `KBDL`: `_CRS` = PWM window only, `KCFG` machine contract | reads `KCFG`, maps MMIO, checks the window size against the PWM IP, writes CONTROL = 0 at D0 entry, programs the level |
 | Runtime operation | none | none | ON/OFF/CONTROL, level policy, LampArray, IOCTLs |
 | Interrupts / DMA | none | none (no `Interrupt`, no `_CCA`) | none |
-| Power | none | `_PS0` (TARGET=0xF, poll ACTUAL ≤ 100 ms), `_PS3` (TARGET=0), `_PSC`, `PSTA`, `_S0W = 3` | D0 only while light is wanted (StopIdle/ResumeIdle), CONTROL = 0 before D3, display off/dim, keyboard idle |
-| Recovery | known-good m1n1 unchanged | old Mu image without `KBDL` | `HardwareFault` latch: if `PSTA` ≠ 0xF the driver never touches MMIO and still starts; uninstall script |
+| Power | none | driver-power variant (shipping): PS word as a 4-byte `_CRS` resource, `KCFG` power_owner = 1; acpi-power variant (kept, generated): `_PS0/_PS3/_PSC/PSTA/PSTH` | D0Entry: TARGET=0xF merged into a trusted read, poll ACTUAL ≤ ps_poll_ms; D0Exit: CONTROL stop, then TARGET=0; D0 only while light is wanted (StopIdle/ResumeIdle), display off/dim, keyboard idle |
+| Shutdown / restart / disable | none | none | same D0Exit with `WdfPowerDeviceD3Final`; writes `FinalExitReceipt/FinalExitPs/FinalExitCount` (device key, flushed) |
+| Crash / reset (no guest code runs) | PSCI reset/off → SoC watchdog reset (`wdt_reboot`); no device access by design (RST-2A). Optional stop+gate spec only if a lamp is ever seen lit after the reset (`box4-off/ITEM3.md`) | none | none |
+| Recovery | known-good m1n1 unchanged | recovery Mu G2 7c283fb1 has no `KBDL` (driver simply absent) until rebuilt with the same patch | `HardwareFault` latch: an untrusted PS read or failed power-up leaves the driver inert (no MMIO) and still started; uninstall script |
 
 Level model: one lamp, level 0–255. `on = round(960 · level/255 · cap/1000)`, at least
 1 cycle for any non-zero level; cap `max_duty_permille = 700` (macOS table maximum;
@@ -127,13 +131,18 @@ otherwise the persisted user level, 0 after keyboard idle, scaled by `dim_percen
 the display is dimmed. Keyboard idle-off mirrors the macOS setting "turn keyboard
 backlight off after inactivity": device-key `IdleTimeoutSeconds`, default 0 = never
 (the macOS value read on the host), 5/10/30/60/300 like macOS. The lamp is a HUTRR84
-FixedColor white lamp (IsProgrammable 0, R=G=B=1, IntensityLevelCount 255): only the
-Intensity channel is used; updates are ignored while AutonomousMode is on, and on
-disable the lamp keeps the device-set level until the host updates it. User level
+programmable lamp with 255 levels on R, G, B and Intensity (F1, 4e01e43d): the host
+level is max(R, G, B) × Intensity / 255, because Windows sends the slider as colour ×
+intensity (EXP2454 receipts: FixedColor 1/1/1 gave only Intensity 0/255; programmable
+gave colour (0,144,254) with Intensity 25…213). While Windows owns the lamp and the
+user never chose a level, the base level is 255 (F2, 77408fec), so the slider spans the
+whole range; a chosen level (kbdblctl/hotkeys) scales it. Updates are ignored while
+AutonomousMode is on. User level
 persists in the device key (`UserLevel`). Hotkey ladder: 17 steps 0…255.
 
 Hotkeys (AppleInput, `drivers/apple-input/windows/src/backlight_link.c`): the J313 has
-no backlight keys, so Fn+F5 dims and Fn+F6 brightens (the classic MacBook positions).
+no backlight keys (F5 = Dictation, F6 = Do Not Disturb; macOS uses Control Centre), so
+Fn+F5 dims and Fn+F6 brightens (the classic MacBook positions; user decision 2026-11-12).
 AppleInput parses the keyboard HID descriptor it already receives from the device to
 locate the Fn bit (vendor usage 0x0003 on page 0x00FF or 0xFF00) and F5/F6 (array or
 bitmap); while Fn is held those keys are removed from the report so Windows does not
@@ -152,14 +161,57 @@ Differences between the layers:
   design needs no m1n1 change.
 - **Mu** must add the `KBDL` device (generated include below). The PMGR register for
   FPWM1 is written by ASL, not by the driver, so the driver stays free of PMGR knowledge
-  (`test_driver_never_touches_pmgr`).
+  (`test_driver_never_touches_pmgr`). Superseded for the shipping driver-power variant
+  (EXP2433): the PS word is a `_CRS` resource and the driver merges TARGET into a trusted
+  read; the address still comes only from firmware, never from driver code.
 - **Windows** expects a HID LampArray for OS-level control; there is no keyboard
   backlight setting outside Dynamic Lighting, so the private IOCTL path covers hotkeys.
 
+## Hardware status and done-list (2026-11-15)
+
+| Item | State | Evidence / run sheet |
+|---|---|---|
+| Lamp lit, level set from Windows | done | EXP2452 |
+| Every standard boot | done | EXP2454 (MUKBD003 2ef00a13 + package 6648f764) |
+| Slider gradual (F1) | accepted | operator 2026-11-15, receipts colour (0,144,254) Intensity 25…213 |
+| Full slider range (F2) | built, look pending | 77408fec |
+| Off at shutdown/restart/disable | built, KB-OFF pending | dbbc4f39, `.local/handoff/kbd-backlight/box4-off/ITEM3.md` |
+| Fn+F5/F6 + activity link | built, KB3 pending | AppleInput b5d6bcef, `box4-keys/KB3.md` (descriptor dump first) |
+| Display off/dim, idle, D3 cycling, sleep, verifier | run sheets | `box4-runsheets/ITEMS5-7.md` |
+| Recovery profile | needs Mu rebuild | below |
+
+**Standard package.** One INF/sys from the newest accepted commit, with the every-boot
+line `HKR,,OutputEnable,0x00010001,1` (overwrites). Candidate: OFF-dbbc4f39 (= F2 +
+final-exit receipt), once F2's look and KB-OFF pass; otherwise F1 4e01e43d + dbbc4f39
+rebased.
+
+**Recovery / idle profile.** recover.sh boots m1n1 882985fb + Mu G2 7c283fb1
+(`J313_EFI-gpu-ans-direct-G2.fd`, snapshot `gpu-G2`, profile `AGX_G2=FALSE
+ABI_ADMISSION=TRUE RESERVE_V2=TRUE J313_ANS_NATIVE_PROFILE=TRUE J313_ANS_INSTALLED_BOOT=TRUE
+J313_ANS_DIRECT=TRUE`). The every-boot driver-power patch (41a3156b, the one in MUKBD003)
+dry-runs cleanly on that snapshot: G2's `DeviceAcpiTablesAgxAbiAdmissionAnsDirect.inf`
+and DSC are identical to MUANSCPPC002's, and the patch only wraps G2's own `DSDT.asl`
+(which differs from MUANSCPPC002's) with the `KBDL` include. Rebuild = G2 snapshot +
+41a3156b with the same profile flags (J313_KBD_BACKLIGHT defaults to TRUE). Gate as for
+MUKBD001: `iasl -d` DSDT vs 7c283fb1 differs only by Device KBDL (+ header length and
+checksum), SSDT identical, a flag-FALSE build reproduces 7c283fb1 byte for byte. Switch
+the recovery launcher only after one validation boot. The guest needs no change (the
+driver package is already in the shared driver store). The Wi-Fi Mu tree needs a merged
+patch (its DSC/FDF hunks do not apply).
+
+**Signing and DriverVer.** Packages are built unsigned and signed with the bench test
+signer, which stays in Root/TrustedPublisher (persistent trust, told to the user). The
+WDK stamps `DriverVer` with the build time (e.g. `11/15/2026,18.31.35.158`), so a newer
+build always outranks an older one: a rollback must `pnputil /delete-driver <new oem>.inf
+/uninstall /force` before re-adding the old INF. A driver loading without test trust
+needs Microsoft attestation signing (Partner Center, EV certificate); not available
+here.
+
 ## 4. WHAT IS STILL UNKNOWN
 
-1. **State at guest entry.** Whether iBoot/m1n1 leave FPWM1 powered and the PWM running
-   (Asahi's `default-state = keep` suggests it can be). First checkpoint reads it.
+1. **State at guest entry** — resolved: EL2 pre-guest PS 0x244 (ACTUAL 4, not active)
+   on every traced boot, also after a boot that left 0x2ff (EXP2399/2432/2433); the
+   driver powers the domain itself.
 2. **Per-bit meaning of CONTROL** — partly resolved on hardware (EXP2433, rev 3cfc5261
    recheck): after writing 0x4021 the block reads back 0x4001 with the written ON/OFF
    cycles, so bit 5 (UPDATE) is a self-clearing latch strobe and 0x4001 is the running
@@ -169,12 +221,14 @@ Differences between the layers:
    A wrong clock only changes the frequency, not safety.
 4. **Duty cap on J313 itself.** 70 % follows from the J313 table and the M4 Pro
    observation (duty stays inside its 35 % table); not measured on J313 macOS.
-5. **Windows Dynamic Lighting with a FixedColor lamp.** HUTRR84 defines it and the WinRT
-   `LampInfo.FixedColor` exists, but whether Settings shows a brightness slider for it
-   is observed only at KB2. Geometry (280 × 115 mm deck) is an estimate.
+5. **Windows Dynamic Lighting with a FixedColor lamp** — resolved (EXP2454): Settings
+   shows a slider, but with a FixedColor lamp it sends only Intensity 0/255; the
+   programmable lamp (F1) gives a gradual slider. Geometry (280 × 115 mm deck) is an
+   estimate.
 6. **Fn usage on the J313 keyboard.** Page 0x00FF/0xFF00 usage 0x0003 is the Linux
    hid-apple convention; the real descriptor is checked at KB3 (AppleInputDiag
-   descriptor dump). A mismatch only disables the hotkeys.
+   descriptor dump in the capture build, b5d6bcef, parsed on the host by
+   `protocol/tools/apple_kbd_hotkeys_map.c`). A mismatch only disables the hotkeys.
 7. **`WdfDeviceStopIdle(FALSE)` from VHF callbacks at DISPATCH_LEVEL** — allowed by the
    WDK contract as understood; to be confirmed by Static Driver Verifier on the builder.
 8. **SError risk.** Any MMIO to a power-gated Apple block is fatal; the driver guards on
@@ -231,6 +285,14 @@ machine's ADT. The macOS kext name (`AppleS5L8920XFPWM`) and ADT compatible
 port still needs that machine's live ADT, read with the same core-dump or proxy method
 as the J313. Multi-die SoCs (t6001/t6021/t6031) also need the die of the PWM block;
 this design assumes die 0, which the DT nodes above show.
+
+**Reviewed 2026-11-15 (contract v3).** Added since the first table: `power_owner` and
+`ps_poll_ms` in `KCFG` (driver-power variant: the PS word is a firmware `_CRS` resource, so
+a port only renders its own PMGR address); the LampArray mapping (programmable lamp,
+max(R,G,B) × Intensity) and the final-exit receipt are machine-independent core code;
+the optional m1n1 reset-path stop (spec in `box4-off/ITEM3.md`) takes the PWM node and
+its PMGR device from the ADT (`clock-gates`), not from constants. Nothing machine-specific
+entered driver logic (`test_driver_logic_has_no_machine_or_soc_constants` still passes).
 
 **Port checklist for a new machine.**
 1. Capture its ADT and save `tests/fixtures/<machine>-kbd-backlight-adt.json` (fpwm, kbd-backlight,
