@@ -79,6 +79,16 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertIn("if (Context->BacklightActivity)", filt)
         self.assertIn("!Context->BacklightHotkeys && !Context->BacklightActivity", link)
 
+    def test_inf_never_overwrites_publication_values(self):
+        """EXP-144: an INF that overwrites TransportOnly/Publish* on update
+        unpublishes the keyboard and trackpad; NOCLOBBER keeps them."""
+        for name in ("AppleInput.inf", "AppleInputCapture.inf"):
+            inf = (WINDOWS / name).read_text()
+            for value in ("TransportOnly", "PublishKeyboard", "PublishTrackpad"):
+                line = [l for l in inf.splitlines() if l.startswith(f"HKR,Parameters,{value},")]
+                self.assertEqual(len(line), 1, (name, value))
+                self.assertIn(",0x00010003,", line[0], (name, value))
+
     def test_descriptor_dump_tool_matches_driver_parser(self):
         """KB3 step A: the dumped keyboard descriptor is parsed offline with
         the parser the driver runs (protocol/tools/apple_kbd_hotkeys_map.c)."""
