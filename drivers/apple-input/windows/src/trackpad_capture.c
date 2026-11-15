@@ -128,7 +128,8 @@ static NTSTATUS AiTrackpadCaptureRead(PAI_DEVICE_CONTEXT Context,
 
 static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
                                                 WDFREQUEST Request,
-                                                SIZE_T *Information)
+                                                SIZE_T *Information,
+                                                BOOLEAN Keyboard)
 {
     PAI_TRACKPAD_DESCRIPTOR_CAPTURE output = NULL;
     const struct ai_descriptor_slot *descriptor;
@@ -141,7 +142,8 @@ static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
     status = WdfWaitLockAcquire(Context->TransportLock, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    descriptor = &Context->Descriptors.trackpad;
+    descriptor = Keyboard ? &Context->Descriptors.keyboard
+                          : &Context->Descriptors.trackpad;
     if (Context->Discovery.phase != AI_DISCOVERY_READY ||
         !descriptor->valid || descriptor->length == 0u ||
         descriptor->length > AI_TRACKPAD_DESCRIPTOR_CAPTURE_MAX_SIZE) {
@@ -153,7 +155,8 @@ static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
     output->Size = sizeof(*output);
     output->Length = descriptor->length;
     RtlCopyMemory(output->TrackpadDescriptorSha256,
-                  Context->Diagnostics.TrackpadDescriptorSha256,
+                  Keyboard ? Context->Diagnostics.KeyboardDescriptorSha256
+                           : Context->Diagnostics.TrackpadDescriptorSha256,
                   AI_SHA256_DIGEST_SIZE);
     RtlCopyMemory(output->Bytes, descriptor->bytes, descriptor->length);
     WdfWaitLockRelease(Context->TransportLock);
@@ -177,7 +180,11 @@ BOOLEAN AiTrackpadCaptureIoctl(PAI_DEVICE_CONTEXT Context,
     } else if (IoControlCode ==
                IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR) {
         status = AiTrackpadCaptureReadDescriptor(Context, Request,
-                                                 &information);
+                                                 &information, FALSE);
+    } else if (IoControlCode ==
+               IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR) {
+        status = AiTrackpadCaptureReadDescriptor(Context, Request,
+                                                 &information, TRUE);
     } else {
         return FALSE;
     }

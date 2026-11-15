@@ -95,16 +95,20 @@ int wmain(int argc, wchar_t **argv)
     int count = 0;
     int release_only;
     int descriptor_only;
+    int keyboard_descriptor;
     int index;
     int result = 1;
 
     release_only = argc >= 2 && wcscmp(argv[1], L"capture-release") == 0;
-    descriptor_only = argc >= 2 && wcscmp(argv[1], L"descriptor") == 0;
+    keyboard_descriptor = argc >= 2 && wcscmp(argv[1], L"keyboard-descriptor") == 0;
+    descriptor_only = keyboard_descriptor ||
+                      (argc >= 2 && wcscmp(argv[1], L"descriptor") == 0);
     if (argc < 4 || (!release_only && !descriptor_only &&
                      wcscmp(argv[1], L"capture") != 0)) {
         fwprintf(stderr, L"usage: AppleInputCapture.exe capture --count N --output PATH [--timeout SECONDS]\n"
                          L"       AppleInputCapture.exe capture-release --output PATH [--timeout SECONDS]\n"
-                         L"       AppleInputCapture.exe descriptor --output PATH\n");
+                         L"       AppleInputCapture.exe descriptor --output PATH\n"
+                         L"       AppleInputCapture.exe keyboard-descriptor --output PATH\n");
         return 2;
     }
     for (index = 2; index + 1 < argc; index += 2) {
@@ -147,7 +151,9 @@ int wmain(int argc, wchar_t **argv)
     }
     if (descriptor_only) {
         if (!DeviceIoControl(handle,
-                             IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR,
+                             keyboard_descriptor
+                                 ? IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR
+                                 : IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR,
                              NULL, 0, &descriptor, sizeof(descriptor),
                              &returned, NULL)) {
             fwprintf(stderr, L"descriptor read failed (%lu)\n",

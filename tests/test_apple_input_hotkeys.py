@@ -47,6 +47,49 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertIn("WdfWorkItemEnqueue(context->BacklightOpenWork)", link)
         self.assertNotIn("WdfRequestSendSynchronously", link)
 
+    def test_descriptor_dump_tool_matches_driver_parser(self):
+        """KB3 step A: the dumped keyboard descriptor is parsed offline with
+        the parser the driver runs (protocol/tools/apple_kbd_hotkeys_map.c)."""
+        apple_like = bytes([
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x01,
+            0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x15, 0x00, 0x26, 0xFF, 0x00,
+            0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+            0x05, 0xFF, 0x09, 0x03, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+            0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xC0])
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "map"
+            subprocess.run([
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wconversion",
+                "-I", str(PROTOCOL / "include"),
+                str(PROTOCOL / "tools" / "apple_kbd_hotkeys_map.c"),
+                str(PROTOCOL / "src" / "apple_kbd_hotkeys.c"),
+                "-o", str(tool)], check=True, cwd=ROOT)
+            good = Path(directory) / "good.bin"
+            good.write_bytes(apple_like)
+            result = subprocess.run([str(tool), str(good)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("fn=1 report_id=1 bit_offset=64", result.stdout)
+            self.assertIn("keys=array report_id=1 byte_offset=2 count=6", result.stdout)
+            no_fn = bytearray(apple_like)
+            no_fn[len(no_fn) - 21] = 0x04
+            bad = Path(directory) / "nofn.bin"
+            bad.write_bytes(bytes(no_fn))
+            result = subprocess.run([str(tool), str(bad)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("status=1", result.stdout)
+
+    def test_capture_build_dumps_the_keyboard_descriptor(self):
+        header = (WINDOWS / "include" / "apple_input_capture.h").read_text()
+        self.assertIn("IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR", header)
+        capture = (WINDOWS / "src" / "trackpad_capture.c").read_text()
+        self.assertIn("&Context->Descriptors.keyboard", capture)
+        self.assertIn("Context->Diagnostics.KeyboardDescriptorSha256", capture)
+        tool = (WINDOWS / "tools" / "AppleInputCapture" / "main.c").read_text()
+        self.assertIn('L"keyboard-descriptor"', tool)
 
 if __name__ == "__main__":
     unittest.main()

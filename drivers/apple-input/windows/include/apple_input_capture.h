@@ -27,6 +27,11 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_INPUT_TRACKPAD_CAPTURE,
 #define IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813u, METHOD_BUFFERED, \
              FILE_READ_DATA | FILE_WRITE_DATA)
+/* Same response layout as the trackpad descriptor read; the digest field
+ * then carries the keyboard descriptor digest (KB3 descriptor dump). */
+#define IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x814u, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
 
 typedef struct _AI_TRACKPAD_CAPTURE_ARM_REQUEST {
     ULONG Version;
