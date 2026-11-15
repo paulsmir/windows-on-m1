@@ -32,7 +32,11 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 10u
+#define PROBE_VERSION 11u
+/* Rev 11 (after EXP2508: guard re-seeded to 0x00BED12F, not an image constant): the 256
+ * seed bytes written below the NVRAM (BCryptGenRandom entropy) are also recorded as the
+ * REG_BINARY receipt SeedBytes, so the firmware's guard can be compared with them.
+ * Diagnostic only: remove once the seed path is settled. */
 /* Rev 10 (after EXP2507: firmware console "RO overwritten 003728df" at 83 ms): read-only
  * post-timeout image diff.  After the poll every image word is compared with the file:
  * total changed words, a per-64-KiB histogram, the first 128 changes (address, file
@@ -739,6 +743,8 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     footer[7] = (UCHAR)((BCM_DL_SEED_MAGIC >> 24) & 0xffu);
     ProbeTcmWrite(Ctx, plan.seed_footer_addr, footer, sizeof(footer));
     ProbeTcmWrite(Ctx, plan.seed_addr, seed, sizeof(seed));
+    ProbeWriteReceiptBinary(Device, L"SeedBytes", seed, sizeof(seed));
+    ProbeWriteReceipt(Device, L"SeedFooterAddr", plan.seed_footer_addr);
     ProbeTcmZero(Ctx, plan.clear_from, plan.clear_to);
     ProbeWriteReceipt(Device, L"DlWriteMs", ProbeMsSince(t0));
 
