@@ -45,6 +45,8 @@ VARIANTS = {
                why="Linux-identical baseline (brcmf_pcie_add_random_seed)"),
     "V2": dict(seed=False, footer=False, end_rtlv=False,
                why="no seed, no footer: same failure as V1 => the seed is not seen"),
+    "V6": dict(seed=True, footer=True, end_rtlv=False, macaddr=True,
+               why="V1 + macaddr= from the ADT local-mac-address, as Asahi brcmfmac appends it"),
     "V3": dict(seed=True, footer=True, end_rtlv=True,
                why="only if V1 == V2: seed rTLV followed by an END rTLV (the trailer form "
                    "Asahi writes for signed firmwares), no signature/memmap"),
@@ -71,6 +73,8 @@ def main():
         print("REF:", name, kv, flush=True)
 
     fw = Path(a.fw).read_bytes()
+    wlan = u.adt["/arm-io/wlan"]
+    wlan_mac = bytes(getattr(wlan, "local_mac_address", b"")[:6]) or None   # never logged
     nv_text = Path(a.nvram).read_bytes()
     nv = r.nvram_image(nv_text)
     res["fw_sha256"] = hashlib.sha256(fw).hexdigest()
@@ -169,6 +173,8 @@ def main():
             core_disable(d, r.D11_PHYRESET | r.D11_PHYCLOCKEN, r.D11_PHYCLOCKEN)
 
     def run_variant(name, var):
+        nonlocal nv
+        nv = r.nvram_image(nv_text, mac=wlan_mac if var.get("macaddr") else None)
         vout = out / name
         vout.mkdir(exist_ok=True)
         vres = res.setdefault("variants", {}).setdefault(name, {"config": var})

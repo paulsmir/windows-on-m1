@@ -57,6 +57,13 @@ class BcmRef(unittest.TestCase):
         self.assertEqual(len(img), 7636)
         self.assertEqual(img[-4:], (0xF88B0774).to_bytes(4, "little"))
 
+    def test_macaddr_appended_like_brcmf_fw_add_macaddr(self):
+        img = r.nvram_image(b"a=1\nmacaddr=00:00:00:00:00:01\nboardrev=0x1\n", mac=bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x6a]))
+        body = img[:-4].rstrip(b"\0").split(b"\0")
+        self.assertEqual(body, [b"a=1", b"boardrev=0x1", b"macaddr=10:20:30:40:50:6a"])
+        words = int.from_bytes(img[-4:], "little") & 0xFFFF
+        self.assertEqual(words * 4, len(img) - 4)
+
     def test_plan_matches_c_values(self):
         pl = r.dl_plan(0x352000, 0x1CE000, 0x800000, 1459156, 7636)
         self.assertEqual(pl["nvram_addr"], 0x51E22C)

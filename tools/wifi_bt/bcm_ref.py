@@ -124,7 +124,7 @@ def installer_process_nvram(text: bytes) -> bytes:
     return "".join(lines).encode("ascii")
 
 
-def nvram_image(text: bytes, installer: bool = True) -> bytes:
+def nvram_image(text: bytes, installer: bool = True, mac: bytes | None = None) -> bytes:
     """asahi-installer process_nvram (unless installer=False), then brcmf_fw_nvram_strip as
     its character state machine (IDLE/KEY/VALUE/COMMENT); single-device files only."""
     if installer:
@@ -162,6 +162,8 @@ def nvram_image(text: bytes, installer: bool = True) -> bytes:
                     raise ValueError("multi-device NVRAM not supported")
                 if key.startswith(b"boardrev"):
                     boardrev = True
+                if mac is not None and key.startswith(b"macaddr"):
+                    st = "COMMENT"
                 pos += 1
                 continue
             if not is_nv(c) or c == 0x20:
@@ -189,6 +191,11 @@ def nvram_image(text: bytes, installer: bool = True) -> bytes:
         pass  # brcmfmac drops a value not terminated before the buffer end
     if not boardrev:
         out += b"boardrev=0xff\0"
+    if mac is not None:
+        # brcmf_fw_add_macaddr ("macaddr=%pM"), appended when the platform supplies a MAC
+        # (Asahi: m1n1 fills local-mac-address from the ADT); a macaddr line in the file
+        # would have been stripped by the parser in that case
+        out += b"macaddr=" + b":".join(b"%02x" % c for c in mac) + b"\0"
     padded = (len(out) + 1 + 3) & ~3
     out += b"\0" * (padded - len(out))
     words = padded // 4
