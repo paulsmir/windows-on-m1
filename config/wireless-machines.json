@@ -79,6 +79,13 @@
         "sequence_sources": [
           "Asahi pcie-apple.c:604 APPCLK, :607 assert PERST#, :612 pwren, :614 refclk, :623 msleep(100) Tpvperl, :628-629 PERST_OFF + pin release, :634 msleep(100), :734 PORT_LTSSMCTL_START, :36 link_up_timeout 500 ms",
           "m1n1 src/pcie.c:565 APPCLK, :592 port PERST register release, :596 PORT_STATUS RUN poll, :610 LINKSTS busy poll; no PERST# pin, no LTSSM start"
+        ],
+        "rid2sid_entries": 64,
+        "msi_address": "0xfffff000",
+        "max_payload_size_code": 0,
+        "rid2sid_sources": [
+          "Asahi pcie-apple.c t8103 max_rid2sid 64, PORT_RID2SID 0x828 + 4*i = VALID(31) | sid<<16 | rid",
+          "live ADT /arm-io/apcie msi-address 0xfffff000; /arm-io/apcie/pci-bridge0 pci-max-payload-size 0 (128 bytes)"
         ]
       },
       "dart": {
@@ -86,7 +93,19 @@
         "base": "0x681008000",
         "irq_aic": 696,
         "sid": 1,
-        "ias_bits": 32
+        "ias_bits": 32,
+        "page_size": "0x4000",
+        "vm_base": "0x100000",
+        "vm_size": "0xbfe00000",
+        "oas_bits": 36,
+        "max_sid_count": 16,
+        "ttbr_count": 4,
+        "ttbr_span_bits": 36,
+        "dart_sources": [
+          "live ADT .local/wbt000/adt.bin /arm-io/dart-apcie0: page-size 0x4000, vm-base 0x100000, vm-size 0xbfe00000, interrupts 696, compatible dart,t8020",
+          "Asahi apple-dart.c apple_dart_hw_t8103: oas 36, max_sid_count 16; t8103.dtsi iommu-map <0x100 &pcie0_dart_0 1 1>, iommu-map-mask 0xff00",
+          "m1n1 src/dart.c dart_t8020: ttbr_count 4, 16 KiB L1/L2, L2 = 2048 PTEs (32 MiB), iova>>36 selects the TTBR"
+        ]
       },
       "adt": {
         "wlan": "/arm-io/wlan",

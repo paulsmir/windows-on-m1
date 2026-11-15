@@ -9,7 +9,7 @@ G3b Mu MUWIFI004 and the single wireless m1n1 image built.  Nothing here has run
 |---|---|---|---|---|
 | G3a | chip ID from Windows | `drivers/wireless/windows/probe/` built at dc9b343d (handoff `bcmprobe-20261114T122353Z-dc9b343d`) | test signing (bench), the unchanged G2b profile (m1n1 2a67ed6c + Mu MUWIFI003) | receipt `ProbeStatus=1`, `ChipId=0x4378` (17272), `ChipRev=3`, `SteppingKnown=1` |
 | G3b | INTx | m1n1 `wifi/g3-intx` 204ec6c8: `hv_apcie_intx_init`, `P_HV_APCIE_INTX` 0xc42; proxyclient opt-in `WOM1_WIFI_PCIE_INTX=1`; Mu `wifi/pci1-g3b` c0fdaa7e (MUWIFI004, FD 23ed1318): PCI1._PRT plus `PCI1.RP00._PRT` INTA/INTB → GSIV 695 (supersedes MUWIFI002, which lacked PCI1._PRT) | m1n1 `wifi/integrated` 472b7442 (c3d06532) + MUWIFI004 | Windows lists GSIV 695 for both functions; with the probe bound, no interrupt storm (route counters flat).  A real interrupt is first seen at G4 (firmware doorbell) |
-| G3c | DMA window | design only (below) | m1n1 DART + RID2SID; Mu carve-out + `_DSD` | DART programmed, `_DSD` read by the probe, no DART fault |
+| G3c | DMA window | design: `G3C_DMA_DESIGN.md` | m1n1 DART + RID2SID (opt-in), BME gate, MPS clamp if needed | window ready line, `DART_ERROR` 0, BME reaches the function |
 
 How G3a works:
 - When a driver binds, Windows starts the function, and pci.sys enables memory decode
@@ -41,7 +41,9 @@ G3a expected resources (from the EXP2436 BasicConfigVectors, the root port windo
 - Receipt: `ProbeStatus=1`, `ChipId=0x4378`, `ChipRev=3`, `SteppingKnown=1`,
   `WindowReadback=0x18000000`.
 
-G3c, the long pole for G4:
+G3c, the long pole for G4 — **superseded 2026-11-15 by `G3C_DMA_DESIGN.md`** (identity
+window over the low DRAM window, standard 32-bit WDF DMA, no carve-out; G3b passed
+EXP2462/EXP2463).  The original sketch is kept below for the record:
 - **DART:** T8020, 32-bit IOVA, stream from `iommu-map 0x100 → dart-apcie0 sid 1`.
   - m1n1 programs `PORT_RID2SID` for 01:00.0 and 01:00.1 → SID 1.
   - It inits `dart-apcie0`, as `hv_prepare_j313_xhci_darts()` does for xHCI.
