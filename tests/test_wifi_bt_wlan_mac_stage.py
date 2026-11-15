@@ -1,0 +1,116 @@
+"""wlan_mac_stage.py: the Wi-Fi MAC reaches the guest only via ssh stdin, is never printed,
+and the redaction gate finds it in every form (EXP2513 follow-up)."""
+import io
+import os
+import re
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/wifi_bt"))
+import wlan_mac_stage as w  # noqa: E402
+
+MAC = bytes([0x02, 0x00, 0x5E, 0x10, 0xAB, 0xCD])  # synthetic, locally administered
+FORMS = [b"02:00:5e:10:ab:cd", b"02-00-5E-10-AB-CD", b"02005e10abcd"]
+
+FAKE_SSH = r'''#!/bin/sh
+printf '%s\n' "$@" > "$CAP_ARGV"
+cat > "$CAP_STDIN"
+echo "${FAKE_REPLY:-MAC_STAGED ok=True len=6}"
+'''
+
+
+class Stage(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        os.environ["WLAN_MAC_FILE"] = str(self.t / "cfg/wlan-mac.bin")
+        ssh = self.t / "ssh"
+        ssh.write_text(FAKE_SSH)
+        ssh.chmod(0o755)
+        os.environ.update(WLAN_MAC_SSH=str(ssh), AGX_GUEST_SSH="guest", CAP_ARGV=str(self.t / "argv"),
+                          CAP_STDIN=str(self.t / "stdin"))
+        os.environ.pop("FAKE_REPLY", None)
+
+    def run_main(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            try:
+                rc = w.main(list(argv))
+            except SystemExit as e:
+                rc = e.code
+        return rc, buf.getvalue()
+
+    def assert_no_mac(self, text):
+        low = text.lower().encode()
+        for f in FORMS:
+            self.assertNotIn(f.lower(), low)
+        self.assertNotIn("5e10", text.lower())
+
+    def test_save_is_private_and_validated(self):
+        p = w.save(MAC)
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        self.assertEqual(w.load(), MAC)
+        for bad in (b"\0" * 6, bytes([1, 2, 3, 4, 5, 6]), MAC[:5], b"\xff" * 6):
+            with self.assertRaises(SystemExit):
+                w.save(bad)
+
+    def test_file_inside_repo_refused(self):
+        os.environ["WLAN_MAC_FILE"] = str(ROOT / ".local/wlan-mac.bin")
+        with self.assertRaises(SystemExit):
+            w.save(MAC)
+
+    def test_stage_uses_stdin_only_and_never_prints(self):
+        w.save(MAC)
+        rc, out = self.run_main("stage")
+        self.assertEqual(rc, 0)
+        self.assertIn("WLAN_MAC_STAGED ok len=6", out)
+        self.assert_no_mac(out)
+        self.assert_no_mac((self.t / "argv").read_text())
+        script = (self.t / "stdin").read_text()
+        self.assertIn("$b=[byte[]](0x02,0x00,0x5e,0x10,0xab,0xcd)", script)
+        self.assertIn(r"Services\AppleBcmProbe\Parameters", script)
+        self.assertIn("-PropertyType Binary", script)
+
+    def test_stage_fails_closed_on_bad_reply(self):
+        w.save(MAC)
+        os.environ["FAKE_REPLY"] = "MAC_STAGED ok=False len=0"
+        rc, out = self.run_main("stage")
+        self.assertEqual(rc, 2)
+        self.assert_no_mac(out)
+
+    def test_check_finds_every_form(self):
+        w.save(MAC)
+        d = self.t / "ev"
+        d.mkdir()
+        (d / "clean.txt").write_text("macaddr=xx:xx:xx:xx:xx:xx MacPresent 1\n")
+        forms = FORMS + [MAC, "02:00:5E:10:AB:CD".encode("utf-16-le")]
+        for i, f in enumerate(forms):
+            (d / ("leak%d.bin" % i)).write_bytes(b"pre" + f + b"post")
+        rc, out = self.run_main("check", str(d))
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(re.findall(r"leak\d+\.bin", out)), sorted("leak%d.bin" % i for i in range(len(forms))))
+        self.assertNotIn("clean.txt", out)
+        self.assert_no_mac(out)
+        rc, out = self.run_main("check", str(d / "clean.txt"))
+        self.assertEqual(rc, 0)
+
+
+class ProxyScript(unittest.TestCase):
+    SRC = (ROOT / "tools/wifi_bt/proxy_bcm_refdownload.py").read_text()
+
+    def test_mac_only_feeds_nvram_and_redaction(self):
+        uses = [l.strip() for l in self.SRC.splitlines() if "wlan_mac" in l and "wlan_mac =" not in l]
+        for l in uses:
+            self.assertRegex(l, r"nvram_image\(|redact_mac\(", l)
+
+    def test_v7_decode_variant(self):
+        self.assertRegex(self.SRC, r'"V7": dict\(seed=True, footer=True, end_rtlv=False, macaddr=True, decode=True')
+        self.assertIn("R4_OFFLINE_PARSE", self.SRC)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -47,6 +47,9 @@ VARIANTS = {
                why="no seed, no footer: same failure as V1 => the seed is not seen"),
     "V6": dict(seed=True, footer=True, end_rtlv=False, macaddr=True,
                why="V1 + macaddr= from the ADT local-mac-address, as Asahi brcmfmac appends it"),
+    "V7": dict(seed=True, footer=True, end_rtlv=False, macaddr=True, decode=True,
+               why="V6 + read-only decode of the shared area, ring info, ring descriptors and "
+                   "the firmware console (MAC-redacted), checked against the probe's R4 parse"),
     "V3": dict(seed=True, footer=True, end_rtlv=True,
                why="only if V1 == V2: seed rTLV followed by an END rTLV (the trailer form "
                    "Asahi writes for signed firmwares), no signature/memmap"),
@@ -317,10 +320,54 @@ def main():
             return data
         tail = dump("tail64k", RAMBASE + ramsize - 0x10000, 0x10000)
         dump("arena_40ded8", 0x40DED8 & ~3, 0x7F80)
-        texts = [t.decode() for t in __import__("re").findall(rb"[\x20-\x7e\n]{8,}", tail) if b"=" not in t[:40]]
+        tail_red, _ = r.redact_mac(tail, wlan_mac)
+        texts = [t.decode() for t in __import__("re").findall(rb"[\x20-\x7e\n]{8,}", tail_red) if b"=" not in t[:40]]
         vres["console_like_text"] = texts[:40]
         if ok:
             dump("shared256", shared, 0x100)
+        if ok and var.get("decode"):
+            # read-only: what AppleBcmProbe ProbeMsgbufUp will parse (R4), no TCM writes
+            rd = lambda a: p.read32(tcm + a)  # noqa: E731
+            sh = r.decode_shared(rd, shared)
+            ri = r.decode_ringinfo(rd, sh["ring_info_addr"]) if sh["ring_info_addr"] and \
+                sh["ring_info_addr"] + 64 <= s2 else None
+            rings = []
+            if ri and ri["ringmem"] and ri["ringmem"] + 80 <= s2:
+                for i in range(5):
+                    d = ri["ringmem"] + 16 * i
+                    w4, base_lo, base_hi = rd(d + 4), rd(d + 8), rd(d + 12)
+                    rings.append({"max_item": w4 & 0xFFFF, "len_items": w4 >> 16,
+                                  "base": hex(base_hi << 32 | base_lo)})
+            idx = {}
+            if ri:
+                for k in ("h2d_w_idx_ptr", "h2d_r_idx_ptr", "d2h_w_idx_ptr", "d2h_r_idx_ptr"):
+                    if ri[k] and ri[k] + 12 <= s2:
+                        idx[k] = [rd(ri[k] + 4 * j) & 0xFFFF for j in range(3)]
+            con = {}
+            ca = sh["console_addr"]
+            if ca and ca + 20 <= s2:
+                cbuf, csize, cwidx = rd(ca + 8), rd(ca + 12), rd(ca + 16)
+                con = {"buf": hex(cbuf), "size": csize, "widx": cwidx}
+                if 0 < csize <= 0x10000 and cwidx < csize and cbuf + csize <= s2:
+                    p.memcpy32(buf, tcm + cbuf, (csize + 3) & ~3)
+                    ring = iface.readmem(buf, (csize + 3) & ~3)[:csize]   # redacted before saving
+                    text = ring[cwidx:] + ring[:cwidx]
+                    text, hits = r.redact_mac(text, wlan_mac)
+                    (vout / "console.txt").write_bytes(text)
+                    con["mac_redactions"] = hits
+                    con["tail"] = [l for l in text.decode("ascii", "replace").split("\n") if l.strip()][-25:]
+            bad = r.check_r4(sh, ri, s2)
+            step("decode", version=sh["version"], flags=hex(sh["flags"]), flag_names=sh["flag_names"],
+                 dma_idx_sz=sh["dma_idx_sz"], mb_via_ctl=sh["mb_via_ctl"],
+                 max_rxbufpost=sh["max_rxbufpost"], ring_info=hex(sh["ring_info_addr"]),
+                 flags2=hex(sh["flags2"]), flags3=hex(sh["flags3"]),
+                 ringinfo={k: (hex(v) if "ptr" in k or k == "ringmem" else v) for k, v in (ri or {}).items()},
+                 rings=rings, indices=idx, console={k: v for k, v in con.items() if k != "tail"})
+            vres["decode"] = {"shared": {k: v for k, v in sh.items()}, "ringinfo": ri, "rings": rings,
+                              "indices": idx, "console": con, "r4_parse_failures": bad}
+            for line in con.get("tail", []):
+                print("REF_CONSOLE:", line, flush=True)
+            print("R4_OFFLINE_PARSE %s %s" % ("OK" if not bad else "FAIL", bad), flush=True)
 
         # quiet: reset the chip again (firmware stopped), decode off
         v = (rd32(cc.base + r.CC_WATCHDOG) & ~r.WD_ENABLE_MASK) | r.WD_F0_EN

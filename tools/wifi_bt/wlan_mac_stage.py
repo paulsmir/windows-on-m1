@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Bench helper: carry the J313 Wi-Fi MAC from the ADT to the guest probe without echoing it.
+
+EXP2513 V6: firmware 18.90.5.0.7.8.177 boots only with "macaddr=" in its NVRAM.  Until Mu
+publishes the address to Windows (docs/drivers/wifi-bt/MAC_ADDRESS_PATH.md), the bench:
+
+  1. read   - at "Running proxy", BEFORE run_uefi: reads /arm-io/wlan local-mac-address
+              through the proxy and stores the 6 bytes in a 0600 host file outside the
+              repository (default ~/.config/agx-bench/wlan-mac.bin, env WLAN_MAC_FILE).
+  2. stage  - after guest SSH is up: writes Services\\AppleBcmProbe\\Parameters\\MacAddress
+              (REG_BINARY, 6 bytes) in the guest.  The address travels only on ssh stdin,
+              never in a command line; the guest echoes only "ok/len".
+  3. check  - redaction gate: scans files/directories (evidence, receipts, logs, ledger
+              text) for the address as raw bytes or text (":"/"-"/no separator, any case,
+              ASCII and UTF-16LE); exit 1 names the files, never the match.
+  4. clear  - rollback: removes the guest value.
+
+Output never contains the address, a hash of it (a 48-bit space with a known OUI is
+brute-forceable), or a partial form.  Exit codes: 0 ok, 1 check found the address,
+2 usage/validation/transport error.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_FILE = Path.home() / ".config/agx-bench/wlan-mac.bin"
+REPO_ROOTS = (Path("/Volumes/pwdev/public_windows"), Path(__file__).resolve().parents[2])
+PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\AppleBcmProbe\Parameters"
+
+
+def valid_mac(mac: bytes) -> bool:
+    """6 bytes, unicast (I/G bit clear), not all-zero, not broadcast: the probe's rule."""
+    return len(mac) == 6 and any(mac) and not (mac[0] & 1)
+
+
+def mac_file() -> Path:
+    path = Path(os.environ.get("WLAN_MAC_FILE", str(DEFAULT_FILE))).expanduser().resolve()
+    for root in REPO_ROOTS:
+        try:
+            path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        raise SystemExit("WLAN_MAC_ERROR file inside the repository refused")
+    return path
+
+
+def save(mac: bytes) -> Path:
+    if not valid_mac(mac):
+        raise SystemExit("WLAN_MAC_ERROR invalid address in the ADT (len/unicast/zero)")
+    path = mac_file()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(mac)
+    os.chmod(path, 0o600)
+    return path
+
+
+def load() -> bytes:
+    path = mac_file()
+    try:
+        mac = path.read_bytes()
+    except OSError:
+        raise SystemExit("WLAN_MAC_ERROR no host file; run 'read' at Running proxy first")
+    if not valid_mac(mac):
+        raise SystemExit("WLAN_MAC_ERROR host file is not a valid 6-byte unicast address")
+    return mac
+
+
+def patterns(mac: bytes) -> list[bytes]:
+    out = [mac]
+    for sep in (":", "-", ""):
+        for txt in (sep.join("%02x" % c for c in mac), sep.join("%02X" % c for c in mac)):
+            out += [txt.encode(), txt.encode("utf-16-le")]
+    return out
+
+
+def scan(paths: list[str], mac: bytes) -> list[str]:
+    """Files containing the address in any form (case-insensitive text match)."""
+    pats = patterns(mac)
+    lowered = {p.lower() for p in pats[1:]}
+    hits = []
+    files = []
+    for p in map(Path, paths):
+        files += [f for f in p.rglob("*") if f.is_file()] if p.is_dir() else [p]
+    for f in files:
+        try:
+            data = f.read_bytes()
+        except OSError:
+            continue
+        low = data.lower()
+        if mac in data or any(t in low for t in lowered):
+            hits.append(str(f))
+    return hits
+
+
+def stage_script(mac: bytes) -> str:
+    lit = ",".join("0x%02x" % c for c in mac)
+    return "\n".join([
+        "$ErrorActionPreference='Stop'",
+        f"$k='{PARAM_KEY}'",
+        "if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }",
+        f"$b=[byte[]]({lit})",
+        "New-ItemProperty -Path $k -Name MacAddress -PropertyType Binary -Value $b -Force | Out-Null",
+        "$r=[byte[]](Get-ItemProperty -Path $k -Name MacAddress).MacAddress",
+        "$same=$true; for ($i=0; $i -lt 6; $i++) { if ($r[$i] -ne $b[$i]) { $same=$false } }",
+        "'MAC_STAGED ok=' + ($same -and $r.Length -eq 6) + ' len=' + $r.Length",
+        "",
+    ])
+
+
+CLEAR_SCRIPT = "\n".join([
+    f"$k='{PARAM_KEY}'",
+    "Remove-ItemProperty -Path $k -Name MacAddress -ErrorAction SilentlyContinue",
+    "'MAC_CLEARED present=' + [bool](Get-ItemProperty -Path $k -Name MacAddress -ErrorAction SilentlyContinue)",
+    "",
+])
+
+
+def guest(script: str, timeout: int) -> str:
+    target = os.environ.get("AGX_GUEST_SSH")
+    if not target:
+        raise SystemExit("WLAN_MAC_ERROR AGX_GUEST_SSH not set (source ~/.config/agx-bench.env)")
+    ssh = os.environ.get("WLAN_MAC_SSH", "ssh")
+    argv = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
+            "powershell -NoProfile -NonInteractive -Command -"]
+    try:
+        res = subprocess.run(argv, input=script.encode(), capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SystemExit("WLAN_MAC_ERROR ssh failed: %s" % type(e).__name__)
+    return res.stdout.decode("utf-8", "replace")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("read", help="at Running proxy, before run_uefi")
+    sub.add_parser("stage", help="after guest SSH is up")
+    sub.add_parser("clear", help="rollback: remove the guest value")
+    c = sub.add_parser("check", help="redaction gate over files/directories")
+    c.add_argument("paths", nargs="+")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "read":
+        from m1n1.setup import u  # noqa: E402  (bench proxyclient on PYTHONPATH)
+        raw = bytes(getattr(u.adt["/arm-io/wlan"], "local_mac_address", b""))
+        save(raw[:6])
+        print("WLAN_MAC_READ ok len=6 source=/arm-io/wlan/local-mac-address", flush=True)
+        return 0
+    if a.cmd == "stage":
+        out = guest(stage_script(load()), 60)
+        line = next((l for l in out.splitlines() if l.startswith("MAC_STAGED")), "")
+        if line.strip() != "MAC_STAGED ok=True len=6":
+            print("WLAN_MAC_STAGE_FAIL guest reply not ok", flush=True)
+            return 2
+        print("WLAN_MAC_STAGED ok len=6 value=Parameters\\MacAddress", flush=True)
+        return 0
+    if a.cmd == "clear":
+        out = guest(CLEAR_SCRIPT, 60)
+        ok = "MAC_CLEARED present=False" in out
+        print("WLAN_MAC_CLEARED" if ok else "WLAN_MAC_CLEAR_FAIL", flush=True)
+        return 0 if ok else 2
+    hits = scan(a.paths, load())
+    for f in hits:
+        print("WLAN_MAC_LEAK %s" % f, flush=True)
+    print("WLAN_MAC_CHECK %s files_with_address=%d" % ("FAIL" if hits else "OK", len(hits)), flush=True)
+    return 1 if hits else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

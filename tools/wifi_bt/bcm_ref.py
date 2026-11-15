@@ -219,3 +219,84 @@ def dl_plan(rambase: int, ramsize: int, tcm_len: int, fw_len: int, nv_len: int) 
 
 def seed_footer() -> bytes:
     return struct.pack("<II", SEED_LEN, SEED_MAGIC)
+
+
+# --- platform MAC redaction (bcm_redact_mac in bcm_fw.c) -----------------------------------
+
+def redact_mac(buf: bytes, mac: bytes | None) -> tuple[bytes, int]:
+    """Raw 6-byte occurrences -> zeros, "hh:hh:hh:hh:hh:hh" (either case) -> "xx:..."."""
+    if not mac:
+        return bytes(buf), 0
+    b = bytearray(buf)
+    text = ":".join("%02x" % c for c in mac).encode()
+    hits, i = 0, 0
+    while i + 6 <= len(b):
+        if b[i:i + 6] == mac:
+            b[i:i + 6] = b"\0" * 6
+            hits += 1
+            i += 6
+            continue
+        if i + 17 <= len(b) and bytes(b[i:i + 17]).lower() == text:
+            b[i:i + 17] = b"xx:xx:xx:xx:xx:xx"
+            hits += 1
+            i += 17
+            continue
+        i += 1
+    return bytes(b), hits
+
+
+# --- msgbuf shared area / ring info (brcmfmac pcie.c offsets, as bcm_msgbuf.h) ---------------
+
+SH_FLAG_BITS = {0x10000: "DMA_INDEX", 0x100000: "DMA_2B_IDX", 0x2000000: "USE_MAILBOX",
+                0x8000000: "TIMESTAMP_DB0", 0x10000000: "HOSTRDY_DB1", 0x20000000: "NO_OOB_DW",
+                0x40000000: "INBAND_DS", 0x80000000: "DAR"}
+# bcm_msgbuf.c ring_max_item / item sizes (v7) for CTRL_SUBMIT, RXPOST, CTRL_CPL, TX_CPL, RX_CPL
+HOST_RING_MAX_ITEM = (64, 2048, 64, 1024, 2048)
+HOST_RING_ITEM_V7 = (40, 32, 24, 24, 40)
+
+
+def decode_shared(rd32, sh: int) -> dict:
+    flags = rd32(sh + 0)
+    w34 = rd32(sh + 32)
+    d = {"flags": flags, "version": flags & 0xFF,
+         "flag_names": [n for bit, n in SH_FLAG_BITS.items() if flags & bit],
+         "console_addr": rd32(sh + 20), "fwid": rd32(sh + 28),
+         "max_rxbufpost": (w34 >> 16) & 0xFFFF, "rx_dataoffset": rd32(sh + 36),
+         "htod_mb_data_addr": rd32(sh + 40), "dtoh_mb_data_addr": rd32(sh + 44),
+         "ring_info_addr": rd32(sh + 48), "dma_scratch_len": rd32(sh + 52),
+         "dma_ringupd_len": rd32(sh + 64), "flags2": rd32(sh + 80), "host_cap": rd32(sh + 84),
+         "flags3": rd32(sh + 108), "host_cap2": rd32(sh + 112)}
+    d["dma_idx_sz"] = (2 if flags & 0x100000 else 4) if flags & 0x10000 else 0
+    d["mb_via_ctl"] = not (flags & 0x2000000)
+    return d
+
+
+def decode_ringinfo(rd32, ri: int) -> dict:
+    w52, w56 = rd32(ri + 52), rd32(ri + 56)
+    return {"ringmem": rd32(ri + 0), "h2d_w_idx_ptr": rd32(ri + 4), "h2d_r_idx_ptr": rd32(ri + 8),
+            "d2h_w_idx_ptr": rd32(ri + 12), "d2h_r_idx_ptr": rd32(ri + 16),
+            "max_flowrings": w52 & 0xFFFF, "max_submissionrings": (w52 >> 16) & 0xFFFF,
+            "max_completionrings": w56 & 0xFFFF}
+
+
+def check_r4(sh: dict, ri: dict | None, tcm_len: int) -> list[str]:
+    """The conditions AppleBcmProbe ProbeMsgbufUp relies on (MsgbufStatus 2/4/5 and the TCM
+    index layout); empty list = the probe's parse would accept this firmware."""
+    bad = []
+    if not 5 <= sh["version"] <= 7:
+        bad.append("version %d outside 5..7 (MsgbufStatus 2)" % sh["version"])
+    if not sh["ring_info_addr"] or sh["ring_info_addr"] + 64 > tcm_len:
+        bad.append("ring_info_addr out of TCM (MsgbufStatus 4)")
+        return bad
+    if ri is None:
+        return bad + ["ring info not read"]
+    if not ri["ringmem"] or ri["ringmem"] + 5 * 16 > tcm_len:
+        bad.append("ringmem out of TCM (MsgbufStatus 5)")
+    for k in ("h2d_w_idx_ptr", "h2d_r_idx_ptr", "d2h_w_idx_ptr", "d2h_r_idx_ptr"):
+        if not ri[k] or ri[k] + 4 * 3 > tcm_len:
+            bad.append("%s out of TCM (TCM indices unusable)" % k)
+    if sh["version"] >= 6 and (ri["max_submissionrings"] < 2 or ri["max_completionrings"] < 3):
+        bad.append("fewer common rings than 2 H2D + 3 D2H")
+    if ri["max_flowrings"] > 512:
+        bad.append("max_flowrings > 512 (brcmfmac rejects)")
+    return bad
