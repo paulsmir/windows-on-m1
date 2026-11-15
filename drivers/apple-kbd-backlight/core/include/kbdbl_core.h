@@ -160,6 +160,25 @@ int kbdbl_pmgr_ps_target_write(uint32_t raw, uint32_t target, uint32_t *value);
  * ACTUAL nibble agrees.  Anything else must leave the driver inert. */
 int kbdbl_power_ok(uint32_t psta, int raw_known, uint32_t raw);
 
+/* ---- exit receipt ------------------------------------------------------ */
+
+/* D0Exit to D3Final (shutdown, restart, device disable, rebalance) records
+ * what it did in the device key, so the next boot can tell whether the lamp
+ * was stopped and the leaf domain gated before the reset (item 3). */
+#define KBDBL_EXIT_WAS_LIT       0x01u  /* a non-zero level was on the wire */
+#define KBDBL_EXIT_STOP_WRITTEN  0x02u  /* CONTROL stop written in this exit */
+#define KBDBL_EXIT_DRIVER_POWER  0x04u  /* driver gates the domain itself */
+#define KBDBL_EXIT_GATED         0x08u  /* ACTUAL read back PWRGATE */
+#define KBDBL_EXIT_FAULT         0x10u  /* inert start: no MMIO at all */
+#define KBDBL_EXIT_READ_ONLY     0x20u  /* OutputEnable 0: never wrote PWM */
+
+uint32_t kbdbl_exit_receipt(int was_lit, int stop_written, int driver_power,
+                            int gated, int fault, int read_only);
+
+/* 1 when the receipt proves no light was left on the wire: either nothing
+ * was lit or the stop was written, and a driver-owned domain was gated. */
+int kbdbl_exit_receipt_dark(uint32_t receipt);
+
 /* ---- level state machine -------------------------------------------- */
 
 enum kbdbl_display { KBDBL_DISPLAY_ON = 0, KBDBL_DISPLAY_DIMMED, KBDBL_DISPLAY_OFF };

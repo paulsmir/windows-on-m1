@@ -491,25 +491,68 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Final-exit receipt: D3Final means shutdown, restart, disable or rebalance
+ * (WDF_POWER_DEVICE_STATE).  Written to the device key and flushed so the
+ * next boot shows whether this exit left the lamp dark.  Rare by design: S0
+ * idle exits (D3, not D3Final) never touch the registry.  PASSIVE_LEVEL.
+ */
+static VOID KbdblRecordFinalExit(PKBDBL_DEVICE_CONTEXT Context, ULONG Receipt,
+                                 ULONG PsAfter)
+{
+    static const WCHAR receiptName[] = L"FinalExitReceipt";
+    static const WCHAR psName[] = L"FinalExitPs";
+    static const WCHAR countName[] = L"FinalExitCount";
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG count = 0;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DEVICE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, countName);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &count)))
+        count = 0;
+    (VOID)WdfRegistryAssignULong(key, &name, count + 1);
+    RtlInitUnicodeString(&name, receiptName);
+    (VOID)WdfRegistryAssignULong(key, &name, Receipt);
+    RtlInitUnicodeString(&name, psName);
+    (VOID)WdfRegistryAssignULong(key, &name, PsAfter);
+    /* At shutdown the lazy flush may never come; a failure here (hive
+     * already closed) only loses the receipt. */
+    (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+    WdfRegistryClose(key);
+}
+
 NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+    BOOLEAN wasLit, stopWritten = FALSE, fault, gated = FALSE;
+    BOOLEAN driverPower;
+    ULONG before = KBDBL_PS_INVALID, after = 0xFFFFFFFFu;
 
-    UNREFERENCED_PARAMETER(TargetState);
-    /* Non-paged: takes the spin lock. */
-    /* Stop the PWM while the block is still powered; _PS3 follows. */
+    /* PASSIVE_LEVEL (EVT_WDF_DEVICE_D0_EXIT); non-paged: takes the spin lock. */
+    /* Stop the PWM while the block is still powered; the gate follows.  Same
+     * path for every exit: S0 idle (D3), sleep, and D3Final. */
     WdfSpinLockAcquire(context->Lock);
-    if (context->Fpwm && !context->HardwareFault && context->ProgrammedLevel != 0)
+    fault = context->HardwareFault;
+    wasLit = context->ProgrammedLevel != 0;
+    if (context->Fpwm && !fault && wasLit && context->OutputEnable) {
         KbdblStopLocked(context);
+        stopWritten = TRUE;
+    }
     context->ProgrammedLevel = 0;
     context->State.in_d0 = 0;
     WdfSpinLockRelease(context->Lock);
     /* Driver-owned power: gate the leaf domain after the PWM stopped. */
-    if (context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER &&
-        context->PsReg && !context->HardwareFault) {
-        ULONG before, after;
-        (VOID)KbdblDriverPowerSet(context, KBDBL_PMGR_PS_PWRGATE, &before, &after);
-    }
+    driverPower = context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER;
+    if (driverPower && context->PsReg && !fault)
+        gated = KbdblDriverPowerSet(context, KBDBL_PMGR_PS_PWRGATE, &before, &after);
+    if (TargetState == WdfPowerDeviceD3Final)
+        KbdblRecordFinalExit(context,
+                             kbdbl_exit_receipt(wasLit, stopWritten, driverPower, gated,
+                                                fault, !context->OutputEnable),
+                             after);
     return STATUS_SUCCESS;
 }
 

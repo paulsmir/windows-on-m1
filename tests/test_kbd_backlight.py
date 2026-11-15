@@ -296,6 +296,20 @@ class WindowsPackageTests(unittest.TestCase):
         for name in ("PSB0", "PSA0", "PS0N", "PSRW"):
             self.assertIn(f"Store ({name}, Index (Local0,", psth)
 
+    def test_every_exit_stops_then_gates_and_final_exit_is_receipted(self):
+        """Item 3: shutdown/restart/disable reach D0Exit with D3Final; the lamp
+        must be stopped before the gate, and only D3Final writes the registry."""
+        device = (DRIVER / "windows/src/device.c").read_text()
+        exit_ = device[device.index("NTSTATUS KbdblEvtD0Exit("):]
+        exit_ = exit_[:exit_.index("\n}\n")]
+        self.assertLess(exit_.index("KbdblStopLocked"), exit_.index("KBDBL_PMGR_PS_PWRGATE"))
+        self.assertLess(exit_.index("KBDBL_PMGR_PS_PWRGATE"), exit_.index("KbdblRecordFinalExit"))
+        self.assertIn("if (TargetState == WdfPowerDeviceD3Final)", exit_)
+        record = device[device.index("static VOID KbdblRecordFinalExit("):]
+        record = record[:record.index("\n}\n")]
+        self.assertIn("ZwFlushKey", record)
+        self.assertNotIn("WdfSpinLock", record)   # registry at PASSIVE, no lock held
+
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):
             text = source.read_text()

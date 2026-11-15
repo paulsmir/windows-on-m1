@@ -385,6 +385,25 @@ static void test_reports(void)
     CHECK(kbdbl_rgbi_to_level(10, 200, 30, 255) == 200);     /* colour -> brightest */
 }
 
+static void test_exit_receipt(void)
+{
+    /* Lit lamp, stop written, driver gate confirmed: dark. */
+    CHECK(kbdbl_exit_receipt(1, 1, 1, 1, 0, 0) == 0x0Fu);
+    CHECK(kbdbl_exit_receipt_dark(0x0Fu));
+    /* Lit and no stop written: light left on the wire. */
+    CHECK(!kbdbl_exit_receipt_dark(kbdbl_exit_receipt(1, 0, 1, 1, 0, 0)));
+    /* Stopped but the driver-owned gate did not read back PWRGATE. */
+    CHECK(!kbdbl_exit_receipt_dark(kbdbl_exit_receipt(1, 1, 1, 0, 0, 0)));
+    /* Dark already (level 0 in D0), gate confirmed. */
+    CHECK(kbdbl_exit_receipt_dark(kbdbl_exit_receipt(0, 0, 1, 1, 0, 0)));
+    /* ACPI-owned power: _PS3 gates, the driver only proves the stop. */
+    CHECK(kbdbl_exit_receipt_dark(kbdbl_exit_receipt(1, 1, 0, 0, 0, 0)));
+    /* Inert and read-only starts never lit the lamp. */
+    CHECK(kbdbl_exit_receipt(0, 0, 1, 0, 1, 0) == 0x14u);
+    CHECK(kbdbl_exit_receipt_dark(0x14u));
+    CHECK(kbdbl_exit_receipt_dark(kbdbl_exit_receipt(0, 0, 1, 0, 0, 1)));
+}
+
 int main(void)
 {
     test_config();
@@ -396,6 +415,7 @@ int main(void)
     test_ip_and_kcfg();
     test_descriptor();
     test_reports();
+    test_exit_receipt();
     if (failures) {
         fprintf(stderr, "kbdbl_core_test: %d failure(s)\n", failures);
         return 1;

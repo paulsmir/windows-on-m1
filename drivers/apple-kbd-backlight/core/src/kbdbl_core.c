@@ -29,6 +29,29 @@ int kbdbl_control_readback_ok(uint32_t programmed, uint32_t live)
     return live == (programmed & ~KBDBL_FPWM_CTRL_UPDATE);
 }
 
+uint32_t kbdbl_exit_receipt(int was_lit, int stop_written, int driver_power,
+                            int gated, int fault, int read_only)
+{
+    return (was_lit ? KBDBL_EXIT_WAS_LIT : 0u) |
+           (stop_written ? KBDBL_EXIT_STOP_WRITTEN : 0u) |
+           (driver_power ? KBDBL_EXIT_DRIVER_POWER : 0u) |
+           (gated ? KBDBL_EXIT_GATED : 0u) |
+           (fault ? KBDBL_EXIT_FAULT : 0u) |
+           (read_only ? KBDBL_EXIT_READ_ONLY : 0u);
+}
+
+int kbdbl_exit_receipt_dark(uint32_t r)
+{
+    if ((r & KBDBL_EXIT_WAS_LIT) && !(r & KBDBL_EXIT_STOP_WRITTEN))
+        return 0;
+    /* A faulted or read-only start never lit the lamp and writes no PS. */
+    if (r & (KBDBL_EXIT_FAULT | KBDBL_EXIT_READ_ONLY))
+        return !(r & KBDBL_EXIT_WAS_LIT);
+    if ((r & KBDBL_EXIT_DRIVER_POWER) && !(r & KBDBL_EXIT_GATED))
+        return 0;
+    return 1;
+}
+
 /* ---- configuration and register values -------------------------------- */
 
 int kbdbl_config_validate(const struct kbdbl_config *c)
