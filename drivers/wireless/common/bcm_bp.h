@@ -107,9 +107,15 @@ uint16_t bcm_bp_coreid(bcm_core core);
 #define BCM_BP_CORE_UP       1u
 #define BCM_BP_CORE_IN_RESET 2u
 unsigned bcm_bp_core_state(const bcm_bp *bp, const bcm_bp_core *c);
+/* A core's own registers may be touched only with its clock enabled and out of reset
+ * (EXP2499: CR4 bank registers read before set_passive -> bus error -> SError).  Cores
+ * without an agent (wrap == 0, e.g. GCI on some chips) are always-on and accessible. */
+int bcm_bp_core_accessible(const bcm_bp *bp, const bcm_bp_core *c);
+uint32_t bcm_bp_core_resetctl(const bcm_bp *bp, const bcm_bp_core *c);
 uint32_t bcm_bp_core_ioctl(const bcm_bp *bp, const bcm_bp_core *c);
 
-/* ARM CR4 TCM size in bytes from its bank registers; 0 when undeterminable. */
+/* ARM CR4 TCM size in bytes from its bank registers; 0 when undeterminable or when the
+ * core is not accessible (call bcm_bp_cr4_set_passive first, as brcmfmac does). */
 uint32_t bcm_bp_cr4_ramsize(const bcm_bp *bp, const bcm_bp_core *cr4);
 
 /* Reads chip->wlan_otp.words 16-bit words of the OTP shadow into buf (size >= 2 * words)

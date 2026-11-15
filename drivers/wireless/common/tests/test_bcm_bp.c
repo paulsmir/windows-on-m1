@@ -134,6 +134,18 @@ int main(void)
     set(cr4->wrap + BCM_AI_RESET_CTL, 1);
     assert(bcm_bp_core_state(&BP, cr4) == (BCM_BP_CORE_UP | BCM_BP_CORE_IN_RESET));
 
+    /* EXP2499 regression: CR4 in reset (as after power-up) -> its bank registers must
+     * not be touched at all */
+    set(cr4->wrap + BCM_AI_IOCTL, 0);
+    set(cr4->wrap + BCM_AI_RESET_CTL, 1);
+    nlog = 0;
+    assert(!bcm_bp_core_accessible(&BP, cr4));
+    assert(bcm_bp_cr4_ramsize(&BP, cr4) == 0);
+    assert(nlog == 0);
+    set(cr4->wrap + BCM_AI_IOCTL, BCM_AI_IOCTL_CLK | BCM_CR4_IOCTL_CPUHALT);
+    set(cr4->wrap + BCM_AI_RESET_CTL, 0);
+    assert(bcm_bp_core_accessible(&BP, cr4));
+
     /* CR4 TCM: 2 A banks + 1 B bank, 8K blocks; one 1K-block bank */
     cr4_base = cr4->base;
     set(cr4->base + BCM_CR4_REG_CAP, (1u << 4) | 2u);
@@ -176,6 +188,11 @@ int main(void)
                     (uint32_t)otp[i + 3] << 24);
         for (uint32_t i = sizeof(otp); i < 2u * chip->wlan_otp.words; i += 4)
             set(gci->base + chip->wlan_otp.base + i, 0);
+        /* GCI agent: all-ones (no answer) is not accessible; clock on + out of reset is */
+        assert(bcm_bp_otp_read(&BP, chip, &cores, (uint8_t[2 * 0x170]){0}, 2 * 0x170, &info) ==
+               BCM_BP_ERR_NO_CORE);
+        set(gci->wrap + BCM_AI_IOCTL, BCM_AI_IOCTL_CLK);
+        set(gci->wrap + BCM_AI_RESET_CTL, 0);
         uint8_t buf[2 * 0x170];
         assert(bcm_bp_otp_read(&BP, chip, &cores, buf, sizeof(buf), &info) == BCM_BP_OK);
         assert(!strcmp(info.vendor, "u") && !strcmp(info.module, "RASP"));
@@ -183,6 +200,9 @@ int main(void)
     }
 
     /* watchdog reset, ChipCommon rev 69 / PCIe2 rev 70: F0 only, counter 4, 10 ms */
+    assert(bcm_bp_watchdog_reset(&BP, &cores) == BCM_BP_ERR_NO_CORE); /* cc agent unanswered */
+    set(cc->wrap + BCM_AI_IOCTL, BCM_AI_IOCTL_CLK);
+    set(cc->wrap + BCM_AI_RESET_CTL, 0);
     set(cc->base + BCM_CC_REG_WATCHDOG, 0);
     set(cc->base + BCM_CC_REG_INTSTATUS, 0x1u);
     nlog = 0;

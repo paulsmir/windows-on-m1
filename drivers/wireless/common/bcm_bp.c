@@ -196,8 +196,23 @@ unsigned bcm_bp_core_state(const bcm_bp *bp, const bcm_bp_core *c)
     return s;
 }
 
+int bcm_bp_core_accessible(const bcm_bp *bp, const bcm_bp_core *c)
+{
+    if (!c->wrap)
+        return 1;
+    return (bp->rd32(bp->ctx, c->wrap + BCM_AI_IOCTL) & BCM_AI_IOCTL_CLK) &&
+           !(bp->rd32(bp->ctx, c->wrap + BCM_AI_RESET_CTL) & BCM_AI_RESET_CTL_RESET);
+}
+
+uint32_t bcm_bp_core_resetctl(const bcm_bp *bp, const bcm_bp_core *c)
+{
+    return c->wrap ? bp->rd32(bp->ctx, c->wrap + BCM_AI_RESET_CTL) : 0xffffffffu;
+}
+
 uint32_t bcm_bp_cr4_ramsize(const bcm_bp *bp, const bcm_bp_core *cr4)
 {
+    if (!bcm_bp_core_accessible(bp, cr4))
+        return 0;
     uint32_t cap = bp->rd32(bp->ctx, cr4->base + BCM_CR4_REG_CAP);
     uint32_t banks = (cap & CR4_TCBANB_MASK) + ((cap & CR4_TCBBNB_MASK) >> CR4_TCBBNB_SHIFT);
     uint32_t size = 0;
@@ -222,6 +237,8 @@ int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_co
         return BCM_BP_ERR_NO_CORE;
     if (!words || size < 2u * words)
         return BCM_BP_ERR_RANGE;
+    if (!bcm_bp_core_accessible(bp, c))
+        return BCM_BP_ERR_NO_CORE;
     for (uint32_t i = 0; i < words; i++) {
         uint16_t w = bp->rd16(bp->ctx, c->base + chip->wlan_otp.base + 2u * i);
         buf[2u * i] = (uint8_t)(w & 0xffu);
@@ -234,7 +251,7 @@ int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores)
 {
     const bcm_bp_core *cc = bcm_bp_find(cores, BCM_COREID_CHIPCOMMON);
     const bcm_bp_core *pcie = bcm_bp_find(cores, BCM_COREID_PCIE2);
-    if (!cc)
+    if (!cc || !bcm_bp_core_accessible(bp, cc))
         return BCM_BP_ERR_NO_CORE;
     if (cc->rev >= 65) {
         uint32_t mask = BCM_CC_WD_SSRESET_PCIE_F0_EN, val;

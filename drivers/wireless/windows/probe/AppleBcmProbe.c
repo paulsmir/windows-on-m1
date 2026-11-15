@@ -32,7 +32,23 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 
-#define PROBE_VERSION 6u
+#define PROBE_VERSION 7u
+/* Rev 7 (after EXP2499): staged, crash-attributable bring-up in one package.  The service
+ * Parameters value StageMask enables stages one at a time (default 0x01 = EROM + agent
+ * states only); before each stage a "Stage" marker is written and the device key is
+ * flushed (ZwFlushKey), so a crash names its step.  No core register is touched before
+ * its agent shows clock on and out of reset (EXP2499: CR4 bank registers read while the
+ * core was still in reset -> SError storm).
+ *   0x01 EROM walk, agent states, PCIe capability      0x02 CR4 passive, TCM size
+ *   0x04 OTP                                           0x08 watchdog reset round trip
+ *   0x10 firmware download (needs 0x02|0x08)           0x20 msgbuf: first INTx/DMA, "ver"
+ */
+#define STAGE_EROM     0x01u
+#define STAGE_PASSIVE  0x02u
+#define STAGE_OTP      0x04u
+#define STAGE_WDRESET  0x08u
+#define STAGE_DOWNLOAD 0x10u
+#define STAGE_MSGBUF   0x20u
 /* Rev 6 (R4 = G4-3/G4-4): after the firmware is up, the msgbuf host side: shared-area
  * parse + host capabilities, a firmware console snapshot, one 32-bit WDF common buffer
  * holding the five common rings (TCM indices), scratch/ring-update buffers, the line
@@ -123,6 +139,7 @@ typedef struct PROBE_CONTEXT {
     volatile LONG OtherItems;
     KEVENT IoctlDone;
     bcm_mb_completion Ioctl;
+    ULONG StageMask;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -155,6 +172,36 @@ static VOID ProbeWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULON
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+}
+
+/* Stage marker: written and the device key flushed, so a crash leaves the step on disk
+ * together with every receipt written before it. */
+static VOID ProbeStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE | KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (VOID)WdfRegistryAssignULong(key, &name, Value);
+    (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+    WdfRegistryClose(key);
+}
+
+static ULONG ProbeStageMask(_In_ WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = STAGE_EROM;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                                      WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        RtlInitUnicodeString(&name, L"StageMask");
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
+            v = STAGE_EROM;
+        WdfRegistryClose(key);
+    }
+    return v | STAGE_EROM;
 }
 
 static NTSTATUS ProbeConfigWrite32(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _In_ ULONG Value)
@@ -277,6 +324,10 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
     bp.delay_us = ProbeBpDelay;
     Ctx->WindowCached = ~0u;
 
+    Ctx->StageMask = ProbeStageMask(Device);
+    ProbeWriteReceipt(Device, L"StageMaskUsed", Ctx->StageMask);
+    ProbeStage(Device, L"StageDone", 0);
+    ProbeStage(Device, L"Stage", STAGE_EROM);
     cores = (bcm_bp_cores *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cores), PROBE_TAG);
     if (!cores) {
         ProbeWriteReceipt(Device, L"EromStatus", (ULONG)BCM_BP_ERR_RANGE);
@@ -286,26 +337,58 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
     ProbeWriteReceipt(Device, L"EromStatus", (ULONG)r);
     ProbeWriteReceipt(Device, L"CoreCount", cores->count);
     if (r == BCM_BP_OK) {
-        static const struct { uint16_t id; PCWSTR rev; PCWSTR base; } named[] = {
-            {BCM_COREID_CHIPCOMMON, L"CoreChipCommonRev", L"CoreChipCommonBase"},
-            {BCM_COREID_PCIE2, L"CorePcie2Rev", L"CorePcie2Base"},
-            {BCM_COREID_ARM_CR4, L"CoreArmCr4Rev", L"CoreArmCr4Base"},
-            {BCM_COREID_80211, L"Core80211Rev", L"Core80211Base"},
-            {BCM_COREID_GCI, L"CoreGciRev", L"CoreGciBase"},
+        /* identity and agent (wrapper) state only: no core's own registers here */
+        static const struct { uint16_t id; PCWSTR rev; PCWSTR base; PCWSTR ioctl; PCWSTR rst; } named[] = {
+            {BCM_COREID_CHIPCOMMON, L"CoreChipCommonRev", L"CoreChipCommonBase", L"CoreChipCommonIoctl", L"CoreChipCommonResetCtl"},
+            {BCM_COREID_PCIE2, L"CorePcie2Rev", L"CorePcie2Base", L"CorePcie2Ioctl", L"CorePcie2ResetCtl"},
+            {BCM_COREID_ARM_CR4, L"CoreArmCr4Rev", L"CoreArmCr4Base", L"CoreArmCr4Ioctl", L"CoreArmCr4ResetCtl"},
+            {BCM_COREID_80211, L"Core80211Rev", L"Core80211Base", L"Core80211Ioctl", L"Core80211ResetCtl"},
+            {BCM_COREID_GCI, L"CoreGciRev", L"CoreGciBase", L"CoreGciIoctl", L"CoreGciResetCtl"},
         };
         ULONG i;
         for (i = 0; i < RTL_NUMBER_OF(named); i++) {
             c = bcm_bp_find(cores, named[i].id);
             ProbeWriteReceipt(Device, named[i].rev, c ? c->rev : 0xffffffffu);
             ProbeWriteReceipt(Device, named[i].base, c ? c->base : 0);
+            if (c && c->wrap) {
+                ProbeWriteReceipt(Device, named[i].ioctl, bcm_bp_core_ioctl(&bp, c));
+                ProbeWriteReceipt(Device, named[i].rst, bcm_bp_core_resetctl(&bp, c));
+            }
         }
-        cr4 = bcm_bp_find(cores, BCM_COREID_ARM_CR4);
-        if (cr4) {
-            ProbeWriteReceipt(Device, L"Cr4State", bcm_bp_core_state(&bp, cr4));
-            ProbeWriteReceipt(Device, L"Cr4Ioctl", bcm_bp_core_ioctl(&bp, cr4));
-            ProbeWriteReceipt(Device, L"TcmRamSize", bcm_bp_cr4_ramsize(&bp, cr4));
-            ProbeWriteReceipt(Device, L"TcmRamBase", Desc->tcm_rambase);
-        }
+    }
+    ProbeStage(Device, L"StageDone", STAGE_EROM);
+
+    cap = ProbeFindCap(Ctx, PCI_CAP_ID_EXP);
+    ProbeWriteReceipt(Device, L"PcieCap", cap);
+    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 4, &v)))
+        ProbeWriteReceipt(Device, L"DevCapFlr", (v & PCI_EXP_DEVCAP_FLR) ? 1u : 0u);
+    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 8, &v)))
+        ProbeWriteReceipt(Device, L"DevCtlSta", v);
+    if (r != BCM_BP_OK) {
+        ExFreePoolWithTag(cores, PROBE_TAG);
+        return;
+    }
+    cr4 = bcm_bp_find(cores, BCM_COREID_ARM_CR4);
+    Ctx->Cores = cores; /* kept for the release-time reset */
+
+    /* 0x02: CR4 halted out of reset with its clock on (brcmf_chip_set_passive), then the
+     * TCM size from its bank registers - only once its agent shows it accessible */
+    if ((Ctx->StageMask & STAGE_PASSIVE) && cr4) {
+        ProbeStage(Device, L"Stage", STAGE_PASSIVE);
+        (VOID)bcm_bp_cr4_set_passive(&bp, cores);
+        ProbeWriteReceipt(Device, L"Cr4IoctlPassive", bcm_bp_core_ioctl(&bp, cr4));
+        ProbeWriteReceipt(Device, L"Cr4ResetCtlPassive", bcm_bp_core_resetctl(&bp, cr4));
+        ProbeWriteReceipt(Device, L"Cr4Accessible", (ULONG)bcm_bp_core_accessible(&bp, cr4));
+        ProbeStage(Device, L"Stage", STAGE_PASSIVE | 0x100u); /* bank registers next */
+        Ctx->RamSize = bcm_bp_cr4_ramsize(&bp, cr4);
+        ProbeWriteReceipt(Device, L"TcmRamSize", Ctx->RamSize);
+        ProbeWriteReceipt(Device, L"TcmRamBase", Desc->tcm_rambase);
+        ProbeStage(Device, L"StageDone", STAGE_PASSIVE);
+    }
+
+    /* 0x04: OTP from the table's core, only when that core is accessible */
+    if (Ctx->StageMask & STAGE_OTP) {
+        ProbeStage(Device, L"Stage", STAGE_OTP);
         otpbuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2u * Desc->wlan_otp.words, PROBE_TAG);
         if (otpbuf) {
             r = bcm_bp_otp_read(&bp, Desc, cores, otpbuf, 2u * Desc->wlan_otp.words, &otp);
@@ -317,37 +400,44 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
             }
             ExFreePoolWithTag(otpbuf, PROBE_TAG);
         }
+        ProbeStage(Device, L"StageDone", STAGE_OTP);
     }
 
-    cap = ProbeFindCap(Ctx, PCI_CAP_ID_EXP);
-    ProbeWriteReceipt(Device, L"PcieCap", cap);
-    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 4, &v)))
-        ProbeWriteReceipt(Device, L"DevCapFlr", (v & PCI_EXP_DEVCAP_FLR) ? 1u : 0u);
-    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 8, &v)))
-        ProbeWriteReceipt(Device, L"DevCtlSta", v);
-
-    /* R3: per-load reset + firmware download (cores kept for the release-time reset). */
-    if (cores->count) {
+    /* 0x08: whole-chip watchdog reset round trip (ASPM off around it), CR4 passive again */
+    if (Ctx->StageMask & STAGE_WDRESET) {
+        ProbeStage(Device, L"Stage", STAGE_WDRESET);
         if (cap)
             (VOID)ProbeConfigRead32(Ctx, cap + 0x10, &lnkctl);
         ProbeWriteReceipt(Device, L"LinkCtlBefore", lnkctl);
         if (cap)
             (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & ~PCI_EXP_LNKCTL_ASPM & 0xffffu));
-        Ctx->Cores = cores;
-        ProbeWriteReceipt(Device, L"DownloadStatus", (ULONG)ProbeDownload(Device, Ctx, Desc, &bp));
+        r = bcm_bp_watchdog_reset(&bp, cores);
+        ProbeWriteReceipt(Device, L"WdResetStatus", (ULONG)r);
+        Ctx->WindowCached = ~0u;
         if (cap)
             (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & 0xffffu));
         (VOID)ProbeConfigRead32(Ctx, 0x04, &cmd);
         ProbeWriteReceipt(Device, L"CmdStatusAfterReset", cmd);
         (VOID)ProbeConfigRead32(Ctx, 0x10, &v);
         ProbeWriteReceipt(Device, L"Bar0AfterReset", v);
-        Ctx->WindowCached = ~0u;
+        ProbeStage(Device, L"Stage", STAGE_WDRESET | 0x100u); /* first backplane read after reset */
         chipAfter = ProbeBpRd32(Ctx, Desc->enum_base + BCM_CC_REG_CHIPID);
         ProbeWriteReceipt(Device, L"ChipIdAfterReset", chipAfter);
         ProbeWriteReceipt(Device, L"WdResetChipOk", bcm_chipid_check(Desc, chipAfter) == 0 ? 1u : 0u);
-        return;
+        if (cr4 && bcm_chipid_check(Desc, chipAfter) == 0) {
+            (VOID)bcm_bp_cr4_set_passive(&bp, cores);
+            ProbeWriteReceipt(Device, L"Cr4AccessibleAfterReset", (ULONG)bcm_bp_core_accessible(&bp, cr4));
+        }
+        ProbeStage(Device, L"StageDone", STAGE_WDRESET);
     }
-    ExFreePoolWithTag(cores, PROBE_TAG);
+
+    /* 0x10: firmware download (needs the CR4 passive state and a fresh reset) */
+    if ((Ctx->StageMask & (STAGE_DOWNLOAD | STAGE_PASSIVE | STAGE_WDRESET)) ==
+        (STAGE_DOWNLOAD | STAGE_PASSIVE | STAGE_WDRESET)) {
+        ProbeStage(Device, L"Stage", STAGE_DOWNLOAD);
+        ProbeWriteReceipt(Device, L"DownloadStatus", (ULONG)ProbeDownload(Device, Ctx, Desc, &bp));
+        ProbeStage(Device, L"StageDone", STAGE_DOWNLOAD);
+    }
 }
 
 static ULONG ProbePcie2Rd(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Reg)
@@ -489,11 +579,7 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     if (!Ctx->Tcm || Ctx->Bar0Length < BCM_PCIE_BAR0_MIN_MAP)
         return DlNoTcmBar;
 
-    /* per-load reset path (always, also without staged files = the R2 round trip): whole-chip watchdog reset, then ARM halted and D11 disabled */
-    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
-    (VOID)bcm_bp_watchdog_reset(Bp, Ctx->Cores);
-    Ctx->WindowCached = ~0u;
-    (VOID)bcm_bp_cr4_set_passive(Bp, Ctx->Cores);
+    /* the reset round trip and the CR4 passive state come from stages 0x08 / 0x02 */
     if (pcie->rev >= 64) {
         mbInt = BCM_PCIE2_64_MAILBOXINT;
         mbMask = BCM_PCIE2_64_MAILBOXMASK;
@@ -935,8 +1021,12 @@ ProbeEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVIC
     PAGED_CODE();
     if (ctx->Interrupt && ctx->Timer && ctx->TimerShot == 0)
         (VOID)WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_SEC(10));
-    if (ctx->Interrupt && ctx->SharedAddr && ctx->Tcm && !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
+    if ((ctx->StageMask & STAGE_MSGBUF) && ctx->Interrupt && ctx->SharedAddr && ctx->Tcm &&
+        !InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
+        ProbeStage(Device, L"Stage", STAGE_MSGBUF);
         ProbeMsgbufUp(Device, ctx);
+        ProbeStage(Device, L"StageDone", STAGE_MSGBUF);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1038,6 +1128,7 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         (VOID)ProbeConfigRead32(ctx, 0x04, &cmdsts);
         ProbeWriteReceipt(Device, L"CmdStatus", cmdsts);
         ProbeWriteReceipt(Device, L"ProbeStatus", ProbeBluetoothFunction);
+        ProbeStage(Device, L"StageDone", 0);
         ProbeConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);
         return STATUS_SUCCESS;
     }
