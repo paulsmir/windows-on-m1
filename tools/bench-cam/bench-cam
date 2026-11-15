@@ -1,0 +1,4 @@
+#!/bin/bash
+# Bench camera command line: snap, status, caps, install, bind, region, config, prune.
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+exec python3 "$here/bench_cam.py" "$@"
