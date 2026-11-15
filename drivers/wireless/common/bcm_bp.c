@@ -41,8 +41,6 @@
 #define CR4_BLK_1K_MASK  0x200u
 #define CR4_MAX_RAMSIZE  (8u * 1024u * 1024u)
 
-#define OTP_SYS_VENDOR   0x15u
-#define OTP_VENDOR_HDR   0x00000008u
 
 typedef struct erom_cursor {
     const bcm_bp *bp;
@@ -215,79 +213,8 @@ uint32_t bcm_bp_cr4_ramsize(const bcm_bp *bp, const bcm_bp_core *cr4)
     return (size && size <= CR4_MAX_RAMSIZE) ? size : 0;
 }
 
-static size_t bounded_strlen(const uint8_t *s, size_t max)
-{
-    size_t n = 0;
-    while (n < max && s[n])
-        n++;
-    return n;
-}
-
-static int otp_sys_vendor(const uint8_t *d, size_t size, bcm_otp_info *out)
-{
-    size_t idx = 4;
-    if (size < 6)
-        return BCM_BP_ERR_OTP;
-    if (((uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24) !=
-        OTP_VENDOR_HDR)
-        return BCM_BP_ERR_OTP;
-    idx += bounded_strlen(d + idx, size - idx) + 1; /* chip params */
-    if (idx >= size)
-        return BCM_BP_ERR_OTP;
-    size_t end = idx + bounded_strlen(d + idx, size - idx); /* board params */
-    if (end >= size)
-        return BCM_BP_ERR_OTP;
-
-    out->module[0] = out->vendor[0] = out->version[0] = 0;
-    size_t p = idx;
-    while (p < end && d[p] == ' ')
-        p++;
-    while (p < end) {
-        uint8_t tag = d[p++];
-        size_t q, len;
-        char *dst = NULL;
-        if (p >= end || d[p++] != '=')
-            return BCM_BP_ERR_OTP;
-        for (q = p; q < end && d[q] != ' '; q++) {
-        }
-        len = q - p;
-        if (len > BCM_OTP_PARAM_LEN - 1)
-            return BCM_BP_ERR_OTP;
-        if (tag == 'M')
-            dst = out->module;
-        else if (tag == 'V')
-            dst = out->vendor;
-        else if (tag == 'm')
-            dst = out->version;
-        if (dst) {
-            for (size_t i = 0; i < len; i++)
-                dst[i] = (char)d[p + i];
-            dst[len] = 0;
-        }
-        p = q;
-        while (p < end && d[p] == ' ')
-            p++;
-    }
-    return (out->module[0] && out->vendor[0] && out->version[0]) ? BCM_BP_OK : BCM_BP_ERR_OTP;
-}
-
-int bcm_otp_parse(const uint8_t *otp, size_t size, bcm_otp_info *out)
-{
-    size_t p = 0;
-    int ret = BCM_BP_ERR_OTP;
-    while (size >= 2 && p < size - 1) {
-        uint8_t type = otp[p], len = otp[p + 1];
-        if (type == 0 || p + 2u + len > size)
-            break;
-        if (type == OTP_SYS_VENDOR)
-            ret = otp_sys_vendor(otp + p + 2, len, out);
-        p += 2u + len;
-    }
-    return ret;
-}
-
 int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_cores *cores,
-                    uint8_t *buf, size_t size, bcm_otp_info *out)
+                    uint8_t *buf, size_t size, bcm_otp_ids *out)
 {
     const bcm_bp_core *c = bcm_bp_find(cores, bcm_bp_coreid(chip->wlan_otp.core));
     uint32_t words = chip->wlan_otp.words;
@@ -300,7 +227,7 @@ int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_co
         buf[2u * i] = (uint8_t)(w & 0xffu);
         buf[2u * i + 1u] = (uint8_t)(w >> 8);
     }
-    return bcm_otp_parse(buf, 2u * words, out);
+    return bcm_otp_parse(buf, 2u * words, out) == 0 ? BCM_BP_OK : BCM_BP_ERR_OTP;
 }
 
 int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores)

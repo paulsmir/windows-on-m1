@@ -132,13 +132,13 @@ static VOID ProbeWriteReceiptString(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In
 {
     WDFKEY key = NULL;
     UNICODE_STRING name, value;
-    WCHAR wide[BCM_OTP_PARAM_LEN];
+    WCHAR wide[BCM_OTP_PARAM_MAX];
     ULONG i;
     NTSTATUS status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
                                                WDF_NO_OBJECT_ATTRIBUTES, &key);
     if (!NT_SUCCESS(status))
         return;
-    for (i = 0; i + 1 < BCM_OTP_PARAM_LEN && Ascii[i]; i++)
+    for (i = 0; i + 1 < BCM_OTP_PARAM_MAX && Ascii[i]; i++)
         wide[i] = (WCHAR)(UCHAR)Ascii[i];
     wide[i] = L'\0';
     RtlInitUnicodeString(&name, Name);
@@ -210,7 +210,7 @@ static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
     bcm_bp bp;
     bcm_bp_cores *cores;
     const bcm_bp_core *cr4, *c;
-    bcm_otp_info otp;
+    bcm_otp_ids otp;
     UCHAR *otpbuf;
     ULONG cap, v = 0, lnkctl = 0, cmd = 0, chipAfter;
     int r;

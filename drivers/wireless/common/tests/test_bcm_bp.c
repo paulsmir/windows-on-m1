@@ -158,15 +158,15 @@ int main(void)
         otp[p++] = 8; otp[p++] = 0; otp[p++] = 0; otp[p++] = 0;
         otp[p++] = 0; /* empty chip params */
         memcpy(otp + p, board, sizeof(board));
-        bcm_otp_info info;
-        assert(bcm_otp_parse(otp, sizeof(otp), &info) == BCM_BP_OK);
+        bcm_otp_ids info;
+        assert(bcm_otp_parse(otp, sizeof(otp), &info) == 0);
         assert(!strcmp(info.module, "RASP") && !strcmp(info.vendor, "u") &&
                !strcmp(info.version, "6.1"));
         otp[6] = 9; /* bad header */
-        assert(bcm_otp_parse(otp, sizeof(otp), &info) == BCM_BP_ERR_OTP);
+        assert(bcm_otp_parse(otp, sizeof(otp), &info) != 0);
         otp[6] = 8;
         otp[5] = 60; /* tuple runs past the end */
-        assert(bcm_otp_parse(otp, sizeof(otp), &info) == BCM_BP_ERR_OTP);
+        assert(bcm_otp_parse(otp, sizeof(otp), &info) != 0);
         otp[5] = (uint8_t)(4 + 1 + sizeof(board));
 
         /* read through the backplane: words at GCI base + 0x1120 */

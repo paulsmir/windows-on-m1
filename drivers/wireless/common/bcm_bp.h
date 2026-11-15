@@ -8,7 +8,7 @@
  *
  * Behaviour reference (ported, not copied): brcmfmac chip.c / pcie.c (ISC, Broadcom +
  * Asahi Linux), sections brcmf_chip_dmp_erom_scan, brcmf_chip_ai_coredisable/resetcore,
- * brcmf_chip_tcm_ramsize, brcmf_pcie_read_otp/parse_otp, brcmf_pcie_reset_device.
+ * brcmf_chip_tcm_ramsize, brcmf_pcie_read_otp, brcmf_pcie_reset_device.
  * Generic constants: Linux include/linux/bcma/bcma.h + bcma_regs.h (core IDs, agent
  * registers) and brcm80211 include/chipcommon.h (register offsets, CC_WD_* masks).
  */
@@ -16,6 +16,7 @@
 #define BCM_BP_H
 
 #include "bcm_chip.h"
+#include "bcm_fw.h"
 
 /* Agent (wrapper) registers, common to every AI core: bcma_regs.h */
 #define BCM_AI_IOCTL            0x0408u
@@ -93,17 +94,10 @@ uint32_t bcm_bp_core_ioctl(const bcm_bp *bp, const bcm_bp_core *c);
 /* ARM CR4 TCM size in bytes from its bank registers; 0 when undeterminable. */
 uint32_t bcm_bp_cr4_ramsize(const bcm_bp *bp, const bcm_bp_core *cr4);
 
-/* OTP shadow -> SYS_VENDOR board parameters (M=module V=vendor m=version). */
-#define BCM_OTP_PARAM_LEN 16u
-typedef struct bcm_otp_info {
-    char module[BCM_OTP_PARAM_LEN];
-    char vendor[BCM_OTP_PARAM_LEN];
-    char version[BCM_OTP_PARAM_LEN];
-} bcm_otp_info;
-int bcm_otp_parse(const uint8_t *otp, size_t size, bcm_otp_info *out);
-/* Reads chip->wlan_otp.words 16-bit words into buf (size >= 2 * words) and parses. */
+/* Reads chip->wlan_otp.words 16-bit words of the OTP shadow into buf (size >= 2 * words)
+ * and parses the SYS_VENDOR record with bcm_otp_parse (bcm_fw.c). */
 int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_cores *cores,
-                    uint8_t *buf, size_t size, bcm_otp_info *out);
+                    uint8_t *buf, size_t size, bcm_otp_ids *out);
 
 /*
  * Whole-chip watchdog reset as brcmfmac does it (ChipCommon rev >= 65: PCIe function-0
