@@ -144,6 +144,9 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         Driver, L"PublishTrackpad");
     /* Backlight hotkeys/activity are on unless explicitly disabled. */
     context->BacklightHotkeys = !AiReadParameterIsZero(Driver, L"BacklightHotkeys");
+    /* Independent of the hotkeys: the backlight's idle-off needs keyboard
+     * activity even when Fn+F5/F6 are disabled. */
+    context->BacklightActivity = !AiReadParameterIsZero(Driver, L"BacklightActivity");
     status = AiBacklightLinkStart(context, WdfDriverWdmGetDriverObject(Driver));
     if (!NT_SUCCESS(status))
         return status;

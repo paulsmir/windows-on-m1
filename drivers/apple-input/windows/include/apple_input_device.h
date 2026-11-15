@@ -82,7 +82,8 @@ typedef struct _AI_DEVICE_CONTEXT {
     BOOLEAN PublishTrackpad;
     BOOLEAN TrackpadPublicationFailed;
     /* Keyboard backlight link (backlight_link.c) */
-    BOOLEAN BacklightHotkeys;
+    BOOLEAN BacklightHotkeys;       /* Fn+F5/F6 filter + step IOCTLs */
+    BOOLEAN BacklightActivity;      /* keyboard-activity IOCTL (idle policy) */
     BOOLEAN HotkeyMapComputed;
     int HotkeyMapStatus;
     struct ai_hotkey_map HotkeyMap;

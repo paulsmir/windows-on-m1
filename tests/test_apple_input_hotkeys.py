@@ -66,6 +66,19 @@ class AppleInputHotkeyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("fn=1 report_id=1 bit_offset=65", result.stdout)
 
+    def test_activity_link_is_independent_of_hotkeys(self):
+        """Item 5b must not depend on the Fn question (EXP2494)."""
+        device = (WINDOWS / "src" / "device.c").read_text()
+        self.assertIn('L"BacklightActivity"', device)
+        link = (WINDOWS / "src" / "backlight_link.c").read_text()
+        filt = link[link.index("const UCHAR *AiBacklightFilterKeyboard("):]
+        filt = filt[:filt.index("\n}\n")]
+        # Activity is sent before, and regardless of, the hotkey switch.
+        self.assertLess(filt.index("IOCTL_KBDBL_KEYBOARD_ACTIVITY"),
+                        filt.index("!Context->BacklightHotkeys"))
+        self.assertIn("if (Context->BacklightActivity)", filt)
+        self.assertIn("!Context->BacklightHotkeys && !Context->BacklightActivity", link)
+
     def test_descriptor_dump_tool_matches_driver_parser(self):
         """KB3 step A: the dumped keyboard descriptor is parsed offline with
         the parser the driver runs (protocol/tools/apple_kbd_hotkeys_map.c)."""

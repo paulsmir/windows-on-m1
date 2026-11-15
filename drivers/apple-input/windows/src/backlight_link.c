@@ -9,8 +9,10 @@
  *   - any keyboard report sends IOCTL_KBDBL_KEYBOARD_ACTIVITY, at most once
  *     per AI_BACKLIGHT_ACTIVITY_INTERVAL, for the idle-off policy.
  * The backlight device is optional: without it nothing is sent and reports
- * pass unchanged.  Registry Parameters\BacklightHotkeys = 0 disables both
- * the hotkeys and the report filter.
+ * pass unchanged.  Two independent switches (absent = on):
+ *   Parameters\BacklightHotkeys = 0  no Fn+F5/F6, reports never filtered;
+ *   Parameters\BacklightActivity = 0 no keyboard-activity IOCTL.
+ * With both 0 the link is not started at all.
  */
 
 #ifdef ALLOC_PRAGMA
@@ -183,8 +185,16 @@ const UCHAR *AiBacklightFilterKeyboard(PAI_DEVICE_CONTEXT Context,
     LONGLONG now;
     int step;
 
-    if (!Context->BacklightHotkeys || !Report || Length == 0 ||
-        Length > AI_HOTKEY_MAX_REPORT)
+    if (!Report || Length == 0)
+        return Report;
+    if (Context->BacklightActivity) {
+        now = (LONGLONG)KeQueryInterruptTime();
+        if (now - Context->BacklightLastActivity >= AI_BACKLIGHT_ACTIVITY_INTERVAL) {
+            Context->BacklightLastActivity = now;
+            AiBacklightSend(Context, IOCTL_KBDBL_KEYBOARD_ACTIVITY, 0);
+        }
+    }
+    if (!Context->BacklightHotkeys || Length > AI_HOTKEY_MAX_REPORT)
         return Report;
     if (!Context->HotkeyMapComputed) {
         descriptor = ai_descriptor_store_get(&Context->Descriptors, 1);
@@ -194,17 +204,11 @@ const UCHAR *AiBacklightFilterKeyboard(PAI_DEVICE_CONTEXT Context,
             descriptor->bytes, descriptor->length, &Context->HotkeyMap);
         Context->HotkeyMapComputed = TRUE;
     }
-
+    /* An invalid map passes reports unchanged (ai_hotkey_process copies). */
     step = ai_hotkey_process(&Context->HotkeyMap, &Context->HotkeyState,
                              Report, Length, Filtered);
     if (step)
         AiBacklightSend(Context, IOCTL_KBDBL_STEP_LEVEL, step);
-
-    now = (LONGLONG)KeQueryInterruptTime();
-    if (now - Context->BacklightLastActivity >= AI_BACKLIGHT_ACTIVITY_INTERVAL) {
-        Context->BacklightLastActivity = now;
-        AiBacklightSend(Context, IOCTL_KBDBL_KEYBOARD_ACTIVITY, 0);
-    }
     return Filtered;
 }
 
@@ -226,7 +230,7 @@ NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver)
     status = WdfWorkItemCreate(&work, &attributes, &Context->BacklightOpenWork);
     if (!NT_SUCCESS(status))
         return status;
-    if (!Context->BacklightHotkeys)
+    if (!Context->BacklightHotkeys && !Context->BacklightActivity)
         return STATUS_SUCCESS;
     /* The link is optional: a failure here must not stop the keyboard. */
     if (!NT_SUCCESS(IoRegisterPlugPlayNotification(
