@@ -20,16 +20,25 @@
  *     GUID_BUS_INTERFACE_STANDARD) at PASSIVE_LEVEL;
  *   - BAR mapping with MmMapIoSpaceEx(PAGE_READWRITE | PAGE_NOCACHE) from the
  *     translated CmResourceTypeMemory descriptor, unmapped in ReleaseHardware.
- * NOT BUILT, NOT RUN: written offline; see BUILD.md for the builder recipe.
+ * Rev 4: NOT BUILT, NOT RUN when written; see BUILD.md for the builder recipe.
  */
 #include <ntddk.h>
 #include <wdf.h>
 #include <initguid.h>
 #include <wdmguid.h>
 
+#include "bcm_bp.h"
 #include "bcm_chip.h"
 
-#define PROBE_VERSION 3u
+#define PROBE_VERSION 4u
+/* Rev 4 (G4-0 / BT-1, docs/drivers/wifi-bt/G4_FIRMWARE_AND_BT.md): after the chip ID, walk
+ * the enumeration ROM, read the ARM CR4 state and TCM size, parse the OTP module string,
+ * read DevCap.FLR, then do one brcmfmac-style watchdog reset round trip (ASPM off around
+ * it) and re-read the chip ID.  Still no DMA and no firmware.  The Bluetooth function
+ * binds too: receipts and its line interrupt only, no BAR access. */
+#define PCI_CAP_ID_EXP 0x10u
+#define PCI_EXP_DEVCAP_FLR (1u << 28)
+#define PCI_EXP_LNKCTL_ASPM 0x3u
 /* G3b: shared level INTx connected, never claimed (no firmware -> the chip is silent);
  * more than this many ISR entries means a stuck line, and a DPC on another CPU sets
  * PCI Command.InterruptDisable (bit 10) to stop it. */
@@ -47,6 +56,7 @@ typedef enum PROBE_STATUS {
     ProbeWindowMismatch = 5,
     ProbeUnexpectedChip = 6,
     ProbeUnknownDevice = 7,
+    ProbeBluetoothFunction = 8,
 } PROBE_STATUS;
 
 typedef struct PROBE_CONTEXT {
@@ -61,6 +71,7 @@ typedef struct PROBE_CONTEXT {
     volatile LONG StormGuard;
     volatile LONG GuardQueued;
     KDPC GuardDpc[2];          /* [0] targets CPU 0, [1] targets CPU 1 */
+    ULONG WindowCached;        /* BAR0 window register value, ~0 = unknown */
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PROBE_CONTEXT, ProbeGetContext)
@@ -115,6 +126,172 @@ static NTSTATUS ProbeConfigWrite16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Offset, _
     ULONG done = Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, Offset,
                                      sizeof(Value));
     return done == sizeof(Value) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
+}
+
+static VOID ProbeWriteReceiptString(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ PCSTR Ascii)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name, value;
+    WCHAR wide[BCM_OTP_PARAM_LEN];
+    ULONG i;
+    NTSTATUS status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                               WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return;
+    for (i = 0; i + 1 < BCM_OTP_PARAM_LEN && Ascii[i]; i++)
+        wide[i] = (WCHAR)(UCHAR)Ascii[i];
+    wide[i] = L'\0';
+    RtlInitUnicodeString(&name, Name);
+    RtlInitUnicodeString(&value, wide);
+    (VOID)WdfRegistryAssignUnicodeString(key, &name, &value);
+    WdfRegistryClose(key);
+}
+
+/* Offset of a capability in the function's config space (bounded walk), 0 if absent. */
+static ULONG ProbeFindCap(_In_ PPROBE_CONTEXT Ctx, _In_ UCHAR Id)
+{
+    ULONG v = 0, ptr, guard;
+    if (!NT_SUCCESS(ProbeConfigRead32(Ctx, 0x04, &v)) || !((v >> 16) & 0x10u))
+        return 0;
+    if (!NT_SUCCESS(ProbeConfigRead32(Ctx, 0x34, &v)))
+        return 0;
+    ptr = v & 0xfcu;
+    for (guard = 0; ptr >= 0x40u && ptr < 0x100u && guard < 48; guard++) {
+        if (!NT_SUCCESS(ProbeConfigRead32(Ctx, ptr, &v)))
+            return 0;
+        if ((v & 0xffu) == Id)
+            return ptr;
+        ptr = (v >> 8) & 0xfcu;
+    }
+    return 0;
+}
+
+/* Backplane accessor for bcm_bp.c: BAR0 window (config 0x80) + the 4 KiB BAR0 view.
+ * PASSIVE_LEVEL only (config access through the bus interface). */
+static VOID ProbeSetWindow(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr)
+{
+    ULONG win = Addr & ~(BCM_PCIE_BAR0_WINDOW_SIZE - 1u);
+    if (Ctx->WindowCached != win) {
+        (VOID)ProbeConfigWrite32(Ctx, BCM_PCIE_CFG_BAR0_WINDOW, win);
+        Ctx->WindowCached = win;
+    }
+}
+static uint32_t ProbeBpRd32(void *C, uint32_t Addr)
+{
+    PPROBE_CONTEXT ctx = (PPROBE_CONTEXT)C;
+    ProbeSetWindow(ctx, Addr);
+    return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + (Addr & (BCM_PCIE_BAR0_WINDOW_SIZE - 4u))));
+}
+static uint16_t ProbeBpRd16(void *C, uint32_t Addr)
+{
+    PPROBE_CONTEXT ctx = (PPROBE_CONTEXT)C;
+    ProbeSetWindow(ctx, Addr);
+    return READ_REGISTER_USHORT((volatile USHORT *)((PUCHAR)ctx->Bar0 + (Addr & (BCM_PCIE_BAR0_WINDOW_SIZE - 2u))));
+}
+static void ProbeBpWr32(void *C, uint32_t Addr, uint32_t Value)
+{
+    PPROBE_CONTEXT ctx = (PPROBE_CONTEXT)C;
+    ProbeSetWindow(ctx, Addr);
+    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + (Addr & (BCM_PCIE_BAR0_WINDOW_SIZE - 4u))), Value);
+}
+static void ProbeBpDelay(void *C, uint32_t Us)
+{
+    LARGE_INTEGER t;
+    UNREFERENCED_PARAMETER(C);
+    t.QuadPart = -(LONGLONG)Us * 10;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+/* G4-0: inventory of the chip behind the BAR0 window, then one watchdog reset round
+ * trip.  Every value goes to the receipt; nothing here can enable DMA. */
+static VOID ProbeChipInventory(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx,
+                               _In_ const bcm_chip_desc *Desc)
+{
+    bcm_bp bp;
+    bcm_bp_cores *cores;
+    const bcm_bp_core *cr4, *c;
+    bcm_otp_info otp;
+    UCHAR *otpbuf;
+    ULONG cap, v = 0, lnkctl = 0, cmd = 0, chipAfter;
+    int r;
+
+    bp.ctx = Ctx;
+    bp.rd32 = ProbeBpRd32;
+    bp.wr32 = ProbeBpWr32;
+    bp.rd16 = ProbeBpRd16;
+    bp.delay_us = ProbeBpDelay;
+    Ctx->WindowCached = ~0u;
+
+    cores = (bcm_bp_cores *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cores), PROBE_TAG);
+    if (!cores) {
+        ProbeWriteReceipt(Device, L"EromStatus", (ULONG)BCM_BP_ERR_RANGE);
+        return;
+    }
+    r = bcm_bp_erom_scan(&bp, Desc->enum_base, cores);
+    ProbeWriteReceipt(Device, L"EromStatus", (ULONG)r);
+    ProbeWriteReceipt(Device, L"CoreCount", cores->count);
+    if (r == BCM_BP_OK) {
+        static const struct { uint16_t id; PCWSTR rev; PCWSTR base; } named[] = {
+            {BCM_COREID_CHIPCOMMON, L"CoreChipCommonRev", L"CoreChipCommonBase"},
+            {BCM_COREID_PCIE2, L"CorePcie2Rev", L"CorePcie2Base"},
+            {BCM_COREID_ARM_CR4, L"CoreArmCr4Rev", L"CoreArmCr4Base"},
+            {BCM_COREID_80211, L"Core80211Rev", L"Core80211Base"},
+            {BCM_COREID_GCI, L"CoreGciRev", L"CoreGciBase"},
+        };
+        ULONG i;
+        for (i = 0; i < RTL_NUMBER_OF(named); i++) {
+            c = bcm_bp_find(cores, named[i].id);
+            ProbeWriteReceipt(Device, named[i].rev, c ? c->rev : 0xffffffffu);
+            ProbeWriteReceipt(Device, named[i].base, c ? c->base : 0);
+        }
+        cr4 = bcm_bp_find(cores, BCM_COREID_ARM_CR4);
+        if (cr4) {
+            ProbeWriteReceipt(Device, L"Cr4State", bcm_bp_core_state(&bp, cr4));
+            ProbeWriteReceipt(Device, L"Cr4Ioctl", bcm_bp_core_ioctl(&bp, cr4));
+            ProbeWriteReceipt(Device, L"TcmRamSize", bcm_bp_cr4_ramsize(&bp, cr4));
+            ProbeWriteReceipt(Device, L"TcmRamBase", Desc->tcm_rambase);
+        }
+        otpbuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2u * Desc->wlan_otp.words, PROBE_TAG);
+        if (otpbuf) {
+            r = bcm_bp_otp_read(&bp, Desc, cores, otpbuf, 2u * Desc->wlan_otp.words, &otp);
+            ProbeWriteReceipt(Device, L"OtpStatus", (ULONG)r);
+            if (r == BCM_BP_OK) {
+                ProbeWriteReceiptString(Device, L"OtpModule", otp.module);
+                ProbeWriteReceiptString(Device, L"OtpVendor", otp.vendor);
+                ProbeWriteReceiptString(Device, L"OtpVersion", otp.version);
+            }
+            ExFreePoolWithTag(otpbuf, PROBE_TAG);
+        }
+    }
+
+    cap = ProbeFindCap(Ctx, PCI_CAP_ID_EXP);
+    ProbeWriteReceipt(Device, L"PcieCap", cap);
+    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 4, &v)))
+        ProbeWriteReceipt(Device, L"DevCapFlr", (v & PCI_EXP_DEVCAP_FLR) ? 1u : 0u);
+    if (cap && NT_SUCCESS(ProbeConfigRead32(Ctx, cap + 8, &v)))
+        ProbeWriteReceipt(Device, L"DevCtlSta", v);
+
+    /* Watchdog reset round trip (the reboot-free reset path). */
+    if (cores->count) {
+        if (cap)
+            (VOID)ProbeConfigRead32(Ctx, cap + 0x10, &lnkctl);
+        ProbeWriteReceipt(Device, L"LinkCtlBefore", lnkctl);
+        if (cap)
+            (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & ~PCI_EXP_LNKCTL_ASPM & 0xffffu));
+        r = bcm_bp_watchdog_reset(&bp, cores);
+        ProbeWriteReceipt(Device, L"WdResetStatus", (ULONG)r);
+        if (cap)
+            (VOID)ProbeConfigWrite16(Ctx, cap + 0x10, (USHORT)(lnkctl & 0xffffu));
+        Ctx->WindowCached = ~0u;
+        (VOID)ProbeConfigRead32(Ctx, 0x04, &cmd);
+        ProbeWriteReceipt(Device, L"CmdStatusAfterReset", cmd);
+        (VOID)ProbeConfigRead32(Ctx, 0x10, &v);
+        ProbeWriteReceipt(Device, L"Bar0AfterReset", v);
+        chipAfter = ProbeBpRd32(Ctx, Desc->enum_base + BCM_CC_REG_CHIPID);
+        ProbeWriteReceipt(Device, L"ChipIdAfterReset", chipAfter);
+        ProbeWriteReceipt(Device, L"WdResetChipOk", bcm_chipid_check(Desc, chipAfter) == 0 ? 1u : 0u);
+    }
+    ExFreePoolWithTag(cores, PROBE_TAG);
 }
 
 /* DIRQL.  The chip has no firmware, so nothing of ours can be pending: never claim. */
@@ -256,6 +433,18 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     }
     ctx->BusValid = TRUE;
 
+    /* BT-1: the Bluetooth function binds for its receipt and line interrupt only. */
+    if (NT_SUCCESS(ProbeConfigRead32(ctx, 0, &ids)) && (ids & 0xffffu) == BCM_PCI_VENDOR_BROADCOM &&
+        bcm_chip_by_bt_device((uint16_t)(ids >> 16)) != NULL) {
+        ULONG cmdsts = 0;
+        ProbeWriteReceipt(Device, L"PciDevice", ids);
+        (VOID)ProbeConfigRead32(ctx, 0x04, &cmdsts);
+        ProbeWriteReceipt(Device, L"CmdStatus", cmdsts);
+        ProbeWriteReceipt(Device, L"ProbeStatus", ProbeBluetoothFunction);
+        ProbeConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);
+        return STATUS_SUCCESS;
+    }
+
     /* Vendor (low 16) and device (high 16) ID select the chip-table row. */
     if (!NT_SUCCESS(ProbeConfigRead32(ctx, 0, &ids)) ||
         (ids & 0xffffu) != BCM_PCI_VENDOR_BROADCOM ||
@@ -297,6 +486,8 @@ ProbeEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     ProbeWriteReceipt(Device, L"ChipRev", chip.rev);
     ProbeWriteReceipt(Device, L"SteppingKnown", bcm_chip_stepping(desc, chip.rev) != NULL);
     ProbeWriteReceipt(Device, L"ProbeStatus", verdict);
+    if (verdict == ProbeOk)
+        ProbeChipInventory(Device, ctx, desc);
     ProbeConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);
     return STATUS_SUCCESS;
 }

@@ -175,11 +175,12 @@ def chip_rows():
 class Portability(unittest.TestCase):
     """Chip and machine data live only in bcm_chips.c and config/wireless-machines.json."""
 
-    def test_inf_lists_exactly_the_table_wlan_devices(self):
+    def test_inf_lists_exactly_the_table_wlan_and_bt_devices(self):
+        # probe rev 4 (BT-1) binds the Bluetooth function as well
         import re
         inf = (ROOT / "drivers/wireless/windows/probe/AppleBcmProbe.inf").read_text()
         ids = set(re.findall(r"PCI\\VEN_14E4&DEV_([0-9A-F]{4})", inf))
-        self.assertEqual(ids, {w.upper() for _, w, _ in chip_rows()})
+        self.assertEqual(ids, {d.upper() for _, w, b in chip_rows() for d in (w, b)})
 
     def test_no_machine_or_chip_constants_in_driver_logic(self):
         import re

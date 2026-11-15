@@ -40,6 +40,8 @@
     <FilesToPackage Include="$(TargetPath)" />
     <ClCompile Include="AppleBcmProbe.c" />
     <ClCompile Include="..\..\common\bcm_chips.c" />
+    <ClCompile Include="..\..\common\bcm_bp.c" />
+    <ClInclude Include="..\..\common\bcm_bp.h" />
     <ClInclude Include="..\..\common\bcm_chip.h" />
     <Inf Include="AppleBcmProbe.inf" />
   </ItemGroup>

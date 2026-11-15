@@ -10,7 +10,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=11/14/2026,0.0.3.0
+DriverVer=11/15/2026,0.0.4.0
 CatalogFile=AppleBcmProbe.cat
 PnpLockdown=1
 
@@ -26,12 +26,16 @@ AppleBcmProbe.sys = 1,,
 [Manufacturer]
 %ProviderName%=AppleBcmProbeModels,NTarm64.10.0...22000
 
-; Wi-Fi functions only (chip table rows 0x4378, 0x4387, 0x4388); the Bluetooth
-; functions stay driverless.  tests/test_wifi_bt_firmware.py checks this list.
+; Wi-Fi and (rev 4, BT-1) Bluetooth functions of the chip table rows 0x4378, 0x4387,
+; 0x4388.  The Bluetooth function gets receipts and its line interrupt only, no BAR
+; access.  tests/test_wifi_bt_firmware.py checks this list.
 [AppleBcmProbeModels.NTarm64.10.0...22000]
 %AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4425
 %AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4433
 %AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4434
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F69
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F71
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F72
 
 [AppleBcmProbe_Install.NT]
 CopyFiles=AppleBcmProbe_CopyFiles
@@ -59,4 +63,5 @@ KmdfLibraryVersion=1.33
 ProviderName="public_windows"
 DiskName="AppleBcmProbe Installation Disk"
 AppleBcmProbe.DeviceDesc="Apple Broadcom Wi-Fi (identification probe)"
+AppleBcmProbe.BtDeviceDesc="Apple Broadcom Bluetooth (identification probe)"
 AppleBcmProbe.ServiceDesc="Apple Broadcom Wi-Fi identification probe"
