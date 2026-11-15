@@ -483,13 +483,16 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
         goto out;
     }
     if (bcm_nvram_build_image((const char *)nvText, nvTextLen, nvImage, cap, &nvLen) != BCM_NVRAM_OK ||
-        nvLen < 4) {
+        nvLen < 4 || nvLen > cap) {
         st = DlNvramError;
         goto out;
     }
     ProbeWriteReceipt(Device, L"NvramImageLength", (ULONG)nvLen);
-    ProbeWriteReceipt(Device, L"NvramToken", (ULONG)nvImage[nvLen - 4] | ((ULONG)nvImage[nvLen - 3] << 8) |
-                                                 ((ULONG)nvImage[nvLen - 2] << 16) | ((ULONG)nvImage[nvLen - 1] << 24));
+    {
+        ULONG token = 0;
+        RtlCopyMemory(&token, nvImage + (nvLen - sizeof(token)), sizeof(token)); /* little-endian */
+        ProbeWriteReceipt(Device, L"NvramToken", token);
+    }
     if (!NT_SUCCESS(BCryptGenRandom(NULL, seed, sizeof(seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
         st = DlRngError;
         goto out;
@@ -523,6 +526,8 @@ static DOWNLOAD_STATUS ProbeDownload(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT 
     /* firmware, last word cleared, NVRAM at the top, seed footer + seed below it */
     ProbeTcmWrite(Ctx, plan.fw_addr, fw, fwLen);
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + plan.last_word), 0);
+    /* C6385 false positive: nvLen <= cap is checked after bcm_nvram_build_image */
+#pragma warning(suppress : 6385)
     ProbeTcmWrite(Ctx, plan.nvram_addr, nvImage, (ULONG)nvLen);
     footer[0] = (UCHAR)(BCM_DL_SEED_LEN & 0xffu);
     footer[1] = (UCHAR)((BCM_DL_SEED_LEN >> 8) & 0xffu);

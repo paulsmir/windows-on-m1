@@ -177,12 +177,20 @@ static int parse_bt(const char *name, bcm_fw_name *out)
     /* token 0: BCM + 4 digits + stepping */
     if (strlen(tok[0]) != 9u || strncmp(tok[0], "BCM", 3) != 0)
         return -1;
+#ifdef _MSC_VER
+    /* C6385 false positives: strlen(tok[0]) == 9 is checked just above */
+#pragma warning(push)
+#pragma warning(disable : 6385)
+#endif
     for (i = 3; i < 7; i++)
         if (!is_digit(tok[0][i]))
             return -1;
     if (!is_upper(tok[0][7]) || !is_digit(tok[0][8]))
         return -1;
     memcpy(out->chip, tok[0] + 3, 4);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     out->chip[4] = '\0';
     out->chiprev[0] = tok[0][7];
     out->chiprev[1] = tok[0][8];
