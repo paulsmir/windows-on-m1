@@ -304,11 +304,22 @@ class WindowsPackageTests(unittest.TestCase):
         exit_ = exit_[:exit_.index("\n}\n")]
         self.assertLess(exit_.index("KbdblStopLocked"), exit_.index("KBDBL_PMGR_PS_PWRGATE"))
         self.assertLess(exit_.index("KBDBL_PMGR_PS_PWRGATE"), exit_.index("KbdblRecordFinalExit"))
-        self.assertIn("if (TargetState == WdfPowerDeviceD3Final)", exit_)
+        self.assertIn("if (KbdblIsFinalExit(TargetState, action))", exit_)
+        final = device[device.index("static BOOLEAN KbdblIsFinalExit("):]
+        final = final[:final.index("\n}\n")]
+        for term in ("WdfPowerDeviceD3Final", "PowerActionShutdown ",
+                     "PowerActionShutdownReset", "PowerActionShutdownOff"):
+            self.assertIn(term.strip(), final)
         record = device[device.index("static VOID KbdblRecordFinalExit("):]
         record = record[:record.index("\n}\n")]
         self.assertIn("ZwFlushKey", record)
         self.assertNotIn("WdfSpinLock", record)   # registry at PASSIVE, no lock held
+        # EXP2491: removal deletes Device Parameters; the receipt lives in the
+        # service Parameters key, which the INF creates.
+        self.assertIn("WdfDriverOpenParametersRegistryKey", record)
+        self.assertNotIn("PLUGPLAY_REGKEY_DEVICE", record)
+        inf = (DRIVER / "windows/AppleKbdBacklight.inf").read_text()
+        self.assertIn("HKR,Parameters,,0x00000010", inf)
 
     def test_driver_never_touches_pmgr(self):
         for source in (DRIVER / "windows" / "src").glob("*.c"):

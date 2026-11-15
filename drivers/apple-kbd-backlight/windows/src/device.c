@@ -492,11 +492,22 @@ NTSTATUS KbdblEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 }
 
 /*
- * Final-exit receipt: D3Final means shutdown, restart, disable or rebalance
- * (WDF_POWER_DEVICE_STATE).  Written to the device key and flushed so the
- * next boot shows whether this exit left the lamp dark.  Rare by design: S0
- * idle exits (D3, not D3Final) never touch the registry.  PASSIVE_LEVEL.
+ * Final-exit receipt.  Written for D3Final (removal, restart-device, disable,
+ * rebalance; WDF_POWER_DEVICE_STATE) and for any exit whose system power
+ * action is shutdown/restart/off (WdfDeviceGetSystemPowerAction), because a
+ * system shutdown may reach D0Exit as plain D3.  S0-idle exits (action None,
+ * D3) never touch the registry.  Stored in the driver's service key
+ * (Services\AppleKbdBacklight\Parameters): a devnode removal deletes the
+ * device key together with anything written there (EXP2491 L3).  PASSIVE.
+ *   FinalExitReceipt = kbdbl_exit_receipt bits | POWER_ACTION << 8 |
+ *                      WDF_POWER_DEVICE_STATE << 16
  */
+static BOOLEAN KbdblIsFinalExit(WDF_POWER_DEVICE_STATE TargetState, POWER_ACTION Action)
+{
+    return TargetState == WdfPowerDeviceD3Final || Action == PowerActionShutdown ||
+           Action == PowerActionShutdownReset || Action == PowerActionShutdownOff;
+}
+
 static VOID KbdblRecordFinalExit(PKBDBL_DEVICE_CONTEXT Context, ULONG Receipt,
                                  ULONG PsAfter)
 {
@@ -507,7 +518,7 @@ static VOID KbdblRecordFinalExit(PKBDBL_DEVICE_CONTEXT Context, ULONG Receipt,
     UNICODE_STRING name;
     ULONG count = 0;
 
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DEVICE,
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Context->Device),
             KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
     RtlInitUnicodeString(&name, countName);
@@ -530,10 +541,11 @@ NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     BOOLEAN wasLit, stopWritten = FALSE, fault, gated = FALSE;
     BOOLEAN driverPower;
     ULONG before = KBDBL_PS_INVALID, after = 0xFFFFFFFFu;
+    POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
 
     /* PASSIVE_LEVEL (EVT_WDF_DEVICE_D0_EXIT); non-paged: takes the spin lock. */
     /* Stop the PWM while the block is still powered; the gate follows.  Same
-     * path for every exit: S0 idle (D3), sleep, and D3Final. */
+     * path for every exit: S0 idle (D3), sleep, shutdown and D3Final. */
     WdfSpinLockAcquire(context->Lock);
     fault = context->HardwareFault;
     wasLit = context->ProgrammedLevel != 0;
@@ -548,10 +560,12 @@ NTSTATUS KbdblEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     driverPower = context->Config.power_owner == KBDBL_POWER_OWNER_DRIVER;
     if (driverPower && context->PsReg && !fault)
         gated = KbdblDriverPowerSet(context, KBDBL_PMGR_PS_PWRGATE, &before, &after);
-    if (TargetState == WdfPowerDeviceD3Final)
+    if (KbdblIsFinalExit(TargetState, action))
         KbdblRecordFinalExit(context,
                              kbdbl_exit_receipt(wasLit, stopWritten, driverPower, gated,
-                                                fault, !context->OutputEnable),
+                                                fault, !context->OutputEnable) |
+                                 (((ULONG)action & 0xFFu) << 8) |
+                                 (((ULONG)TargetState & 0xFFu) << 16),
                              after);
     return STATUS_SUCCESS;
 }
