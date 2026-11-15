@@ -63,6 +63,9 @@ def main():
     ap.add_argument("--nvram", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--variants", default="V1,V2", help="comma list from VARIANTS")
+    ap.add_argument("--perst-first", action="store_true",
+                    help="V4: m1n1 asserts PERST# before switching the wlan rail at pcie_init "
+                         "(Asahi order; needs m1n1 wifi/bench-int 257d408e or later, fresh proxy)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -83,6 +86,9 @@ def main():
     step("inputs", fw_len=len(fw), nv_len=len(nv), token=res["nvram_token"])
 
     # --- link up through m1n1 (same code path as the guest boot) ---
+    if a.perst_first:
+        p.wlan_perst_first(True)
+        res["perst_first"] = True
     rc = p.pcie_init()
     step("pcie_init", rc=rc)
     if rc != 0:
