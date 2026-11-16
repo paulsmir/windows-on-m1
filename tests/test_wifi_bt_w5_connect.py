@@ -330,7 +330,6 @@ class W5Connect(unittest.TestCase):
         mb = dpc[dpc.index("BCM_MSG_D2H_MAILBOX_DATA"):]
         mb = mb[:mb.index("} else {")]
         self.assertIn("bcm_mbdata_count(&ctx->MbData, d.mb_data)", mb)
-        self.assertNotIn("bcm_mb_encode_h2d_mb_data", BUS)       # receipts only in 0.1.25.0
         dd = body(BUS, "static VOID BcmDataDrain(")
         self.assertIn("LastRxMs", dd)
         self.assertIn("LastTxStatusMs", dd)
@@ -347,6 +346,19 @@ class W5Connect(unittest.TestCase):
         # PM is read, never set
         self.assertIn("BcmBusGetPm(bus, &pm, &pfw)", MP)
         self.assertNotIn("86u /* BRCMF_C_SET_PM", BUS)
+
+    def test_ds_enter_req_acked_as_brcmfmac(self):
+        # 0.1.26.0: brcmf_pcie_handle_mb_data answers DEEP SLEEP REQ with H2D_HOST_DS_ACK
+        # (mb_via_ctl: an H2D_MAILBOX_DATA item on the control-submit ring), from the DPC
+        dpc = body(BUS, "BcmEvtDpc(")
+        mb = dpc[dpc.index("BCM_MSG_D2H_MAILBOX_DATA"):]
+        mb = mb[:mb.index("} else {")]
+        self.assertLess(mb.index("bcm_mbdata_count("), mb.index("BcmPostMbData(ctx, BCM_H2D_HOST_DS_ACK)"))
+        pm = body(BUS, "static BOOLEAN BcmPostMbData(")
+        self.assertIn("KeAcquireSpinLock(&Ctx->CtrlLock", pm)
+        self.assertLess(pm.index("bcm_mb_encode_h2d_mb_data("), pm.index("BcmRingBell(Ctx, cs)"))
+        for r in ("MbDsAckSent", "MbDsAckFail"):
+            self.assertIn(f'L"{r}"', BUS)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")

@@ -1947,6 +1947,8 @@ VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"MbLast", Ctx->MbData.last);
     BcmWriteReceipt(Device, L"MbDsEnterFirstMs", Ctx->MbDsEnterFirstMs);
     BcmWriteReceipt(Device, L"MbDsEnterLastMs", Ctx->MbDsEnterLastMs);
+    BcmWriteReceipt(Device, L"MbDsAckSent", (ULONG)InterlockedCompareExchange(&Ctx->MbDsAckSent, 0, 0));
+    BcmWriteReceipt(Device, L"MbDsAckFail", (ULONG)InterlockedCompareExchange(&Ctx->MbDsAckFail, 0, 0));
     BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
     BcmWriteReceipt(Device, L"StallOutAtSnap", Ctx->Stall.out_at_snap);
     BcmWriteReceipt(Device, L"StallSnapAtMs", Ctx->StallSnap[0] ? Ctx->StallSnapAtMs : 0xffffffffu);
@@ -2100,6 +2102,27 @@ static VOID BcmNoTxCheck(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmDataWriteReceipts(Device, Ctx);
 }
 
+/* <= DISPATCH, 0.1.26.0: one H2D mailbox-data word as brcmf_msgbuf_h2d_mb_write (the
+ * mb_via_ctl form of brcmf_pcie_send_mb_data): an H2D_MAILBOX_DATA item on the
+ * control-submit ring under CtrlLock, then the bell.  FALSE when the ring is full. */
+static BOOLEAN BcmPostMbData(_In_ PBCM_BUS Ctx, _In_ ULONG Data)
+{
+    bcm_mb_ring *cs = &Ctx->Mb.ring[BCM_RING_CTRL_SUBMIT];
+    BOOLEAN ok = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->CtrlLock, &irql);
+    cs->r = BcmIdxRd16(Ctx, cs->r_idx_addr);
+    if (cs->r < cs->max_item && bcm_mb_ring_space(cs)) {
+        bcm_mb_encode_h2d_mb_data(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, Data);
+        bcm_mb_ring_commit(cs, 1);
+        KeMemoryBarrier();
+        BcmRingBell(Ctx, cs);
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->CtrlLock, irql);
+    return ok;
+}
+
 /* DISPATCH_LEVEL: acknowledge MAILBOXINT, drain the control-complete ring, unmask. */
 VOID
 BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
@@ -2137,12 +2160,17 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
             InterlockedIncrement(&ctx->OtherItems);
         } else if (d.msgtype == BCM_MSG_D2H_MAILBOX_DATA) {
             /* 0.1.25.0: mailbox data via the control ring (USE_MAILBOX clear), counted by
-             * class as brcmf_pcie_handle_mb_data tests it; no reply in this version */
+             * class as brcmf_pcie_handle_mb_data tests it.  0.1.26.0: DEEP SLEEP REQ is
+             * answered with H2D_HOST_DS_ACK, as brcmfmac does */
             if (bcm_mbdata_count(&ctx->MbData, d.mb_data)) {
                 ULONG ms = BcmTraceMs(ctx);
                 if (ctx->MbDsEnterFirstMs == 0xffffffffu)
                     ctx->MbDsEnterFirstMs = ms;
                 ctx->MbDsEnterLastMs = ms;
+                if (BcmPostMbData(ctx, BCM_H2D_HOST_DS_ACK))
+                    InterlockedIncrement(&ctx->MbDsAckSent);
+                else
+                    InterlockedIncrement(&ctx->MbDsAckFail);
             }
             InterlockedIncrement(&ctx->OtherItems);
         } else {

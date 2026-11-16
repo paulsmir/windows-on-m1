@@ -267,6 +267,7 @@ typedef struct BCM_BUS {
     ULONG MbDsEnterFirstMs, MbDsEnterLastMs;
     volatile LONG LastTxStatusMs, LastRxMs;
     volatile LONG DpcCount;
+    volatile LONG MbDsAckSent, MbDsAckFail;    /* 0.1.26.0 */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;
