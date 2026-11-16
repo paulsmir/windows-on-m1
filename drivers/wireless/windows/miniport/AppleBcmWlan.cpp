@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 19u
+#define WLAN_VERSION 20u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -122,6 +122,7 @@ typedef struct WLAN_CONNECT_BSS {
     UCHAR Bssid[6];
     UINT32 Channel;
     WDI_BAND_ID Band;
+    INT32 Rssi;                      /* 0.1.20.0: the entry's SignalInfo.RSSI (join order input) */
     ULONG FrameLen;                  /* beacon / probe response as Windows handed it back */
     UCHAR Frame[WLAN_FRAME_MAX];
 } WLAN_CONNECT_BSS;
@@ -132,6 +133,8 @@ typedef struct WLAN_CONNECT {
     BOOLEAN Psk;                     /* RSNA_PSK + CCMP/CCMP; FALSE = open, no cipher */
     BOOLEAN Supported;               /* the algorithms are ones the capabilities claim */
     ULONG NBss;
+    ULONG HostCount;                 /* 0.1.20.0: entries in Windows' list (first WLAN_CONNECT_BSS_MAX kept) */
+    UCHAR Order[WLAN_CONNECT_BSS_MAX];   /* try order (bcm_join_order), host indexes */
     WLAN_CONNECT_BSS Bss[WLAN_CONNECT_BSS_MAX];
 } WLAN_CONNECT, *PWLAN_CONNECT;
 
@@ -223,6 +226,9 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
+    volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
+    UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
+    volatile LONG ConnListLen;
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
     volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
@@ -790,6 +796,14 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
     BcmWriteReceipt(Device, L"WlanConnBtm", (ULONG)w->ConnBtm);
+    BcmWriteReceipt(Device, L"WlanConnHostBss", (ULONG)w->ConnHostBss);
+    BcmWriteReceipt(Device, L"WlanConnN2g", (ULONG)w->ConnN2g);
+    BcmWriteReceipt(Device, L"WlanConnN5g", (ULONG)w->ConnN5g);
+    BcmWriteReceipt(Device, L"WlanConnN6g", (ULONG)w->ConnN6g);
+    BcmWriteReceipt(Device, L"WlanConnFirst", (ULONG)w->ConnFirst);
+    BcmWriteReceipt(Device, L"WlanConnJoinedIdx", (ULONG)w->ConnJoinedIdx);
+    if (w->ConnListLen)
+        BcmWriteReceiptBinary(Device, L"WlanConnList", (PVOID)w->ConnList, (ULONG)w->ConnListLen);
     BcmWriteReceipt(Device, L"WlanAssocExtCapBtm", (ULONG)w->AssocExtCapBtm);
     BcmWriteReceipt(Device, L"WlanChanspecLast", (ULONG)w->ChanspecLast);
     BcmWriteReceipt(Device, L"WlanChanspecChanged", (ULONG)w->ChanspecChanged);
@@ -840,6 +854,48 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
         InterlockedExchange(&w->Associated, 0);      /* TX stops at once */
         WlanQueueWork(device, WLAN_WORK_LINKDOWN, Ev->event_type, NULL);
     }
+}
+
+/* 0.1.20.0 (EXP2551): reprioritise the host's entries.  Learn, OID_WDI_TASK_CONNECT: "The host
+ * sorts the networks by RSSI, but the IHV component can use its own order for connection" and
+ * "The port can reprioritize the entries if needed"; only host entries are used.  The order is
+ * brcmfmac's default join preference (RSSI + 8 dB for 5 GHz), which is also where the
+ * firmware moved by itself in EXP2549/2551.  Receipts: counts, bands, channels, RSSI only. */
+static VOID WlanConnectOrder(_In_ PWLAN_CONTEXT w, _Inout_ PWLAN_CONNECT c)
+{
+    int32_t rssi[WLAN_CONNECT_BSS_MAX];
+    uint32_t band[WLAN_CONNECT_BSS_MAX];
+    ULONG i, n2 = 0, n5 = 0, n6 = 0;
+    for (i = 0; i < c->NBss; i++) {
+        rssi[i] = c->Bss[i].Rssi;
+        band[i] = c->Bss[i].Band == WDI_BAND_ID_5000 ? BCM_JB_5G : c->Bss[i].Band == WDI_BAND_ID_6000 ? BCM_JB_6G : BCM_JB_2G;
+        if (band[i] == BCM_JB_5G)
+            n5++;
+        else if (band[i] == BCM_JB_6G)
+            n6++;
+        else
+            n2++;
+        c->Order[i] = (UCHAR)i;
+    }
+    if (c->NBss && bcm_join_order(rssi, band, c->NBss, c->Order, sizeof(c->Order)) != c->NBss)
+        for (i = 0; i < c->NBss; i++)
+            c->Order[i] = (UCHAR)i;                        /* host order */
+    InterlockedExchange(&w->ConnHostBss, (LONG)c->HostCount);
+    InterlockedExchange(&w->ConnN2g, (LONG)n2);
+    InterlockedExchange(&w->ConnN5g, (LONG)n5);
+    InterlockedExchange(&w->ConnN6g, (LONG)n6);
+    InterlockedExchange(&w->ConnFirst, c->NBss ? (LONG)c->Order[0] : 0xff);
+    for (i = 0; i < c->NBss; i++) {
+        ULONG k, rank = 0;
+        for (k = 0; k < c->NBss; k++)
+            if (c->Order[k] == i)
+                rank = k;
+        w->ConnList[i * 4 + 0] = (UCHAR)band[i];
+        w->ConnList[i * 4 + 1] = (UCHAR)c->Bss[i].Channel;
+        w->ConnList[i * 4 + 2] = (UCHAR)(INT8)(rssi[i] < -128 ? -128 : rssi[i] > 127 ? 127 : rssi[i]);
+        w->ConnList[i * 4 + 3] = (UCHAR)rank;
+    }
+    InterlockedExchange(&w->ConnListLen, (LONG)(c->NBss * 4));
 }
 
 /* PASSIVE (worker), 0.1.18.0: the firmware's current chanspec after a roam-class event
@@ -1083,8 +1139,9 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     NDIS_STATUS done = NDIS_STATUS_FAILURE;
     ULONG i;
     InterlockedExchange(&w->ConnTransaction, (LONG)Work->Hdr.TransactionId);
+    InterlockedExchange(&w->ConnJoinedIdx, 0xff);
     for (i = 0; c && i < c->NBss; i++) {
-        WLAN_CONNECT_BSS *b = &c->Bss[i];
+        WLAN_CONNECT_BSS *b = &c->Bss[c->Order[i]];     /* 0.1.20.0: reprioritised host entries */
         WDI_ASSOC_STATUS as = WDI_ASSOC_STATUS_FAILURE;
         ULONG ihv = 0, step = 0, reqLen = 0, respLen = 0;
         LONG fw = 0, cls;
@@ -1160,6 +1217,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             WlanSetLink(w->Adapter, TRUE, w);                   /* media connected, then TX gate */
             InterlockedExchange(&w->Associated, 1);            /* W4 TX gate (W3 still applies) */
             WlanRxKick(w);                                      /* held EAPOL, after the result */
+            InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
             done = NDIS_STATUS_SUCCESS;
             break;
         }
@@ -1588,11 +1646,14 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             RtlCopyMemory(b->Bssid, e->BSSID.Address, 6);
             b->Channel = e->ChannelInfo.ChannelNumber;
             b->Band = e->ChannelInfo.BandId;
+            b->Rssi = e->SignalInfo.RSSI;
             if (f && f->ElementCount <= WLAN_FRAME_MAX) {
                 b->FrameLen = f->ElementCount;
                 RtlCopyMemory(b->Frame, f->pElements, b->FrameLen);
             }
         }
+        c->HostCount = params.PreferredBSSEntryList.ElementCount;
+        WlanConnectOrder(w, c);                       /* 0.1.20.0: brcmfmac join preference */
         CleanupParsedWdiTaskConnectToIhv(&params);
         WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
         if (!WlanQueueWorkData(Device, WLAN_WORK_CONNECT, 0, &req, c, NULL)) {

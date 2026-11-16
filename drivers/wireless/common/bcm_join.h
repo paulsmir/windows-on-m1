@@ -197,4 +197,13 @@ int bcm_event_is_roam(uint32_t ev);
  * capability octet 2 bit 3) of an IE list: 0 no element, 1 clear (or field too short), 2 set */
 int bcm_extcap_btm(const uint8_t *ies, size_t len);
 
+/* 0.1.20.0 (EXP2551): order in which to try the host's BSS entries.  Learn (OID_WDI_TASK_CONNECT):
+ * "The host sorts the networks by RSSI, but the IHV component can use its own order"; only host
+ * entries are used.  The order is brcmfmac's default join preference
+ * (brcmf_c_set_joinpref_default: RSSI_DELTA +8 dB for 5 GHz, then RSSI), stable for ties.
+ * band: BCM_JB_*.  Writes n indexes into order; returns n, or 0 when cap < n or n > 255. */
+enum { BCM_JB_2G = 2, BCM_JB_5G = 5, BCM_JB_6G = 6 };
+#define BCM_JOINPREF_5G_BOOST 8   /* BRCMF_JOIN_PREF_RSSI_BOOST, band WLC_BAND_5G */
+size_t bcm_join_order(const int32_t *rssi, const uint32_t *band, size_t n, uint8_t *order, size_t cap);
+
 #endif

@@ -381,6 +381,24 @@ int main(void)
         assert(bcm_extcap_btm(none, sizeof(none)) == 0 && bcm_extcap_btm(NULL, 0) == 0);
     }
 
+    /* 0.1.20.0 (EXP2551): reprioritise the host's BSS list as brcmfmac's default join_pref
+     * (brcmf_c_set_joinpref_default: RSSI_DELTA +8 dB for 5 GHz, then RSSI); stable */
+    {
+        uint8_t ord[8];
+        const int32_t r1[2] = {-55, -60};            /* 2.4 GHz first by RSSI (Windows' order) */
+        const uint32_t b1[2] = {BCM_JB_2G, BCM_JB_5G};
+        const int32_t r2[2] = {-50, -60};            /* 10 dB gap: 2.4 GHz stays first */
+        const int32_t r3[3] = {-60, -52, -52};       /* ties keep the host order */
+        const uint32_t b3[3] = {BCM_JB_2G, BCM_JB_5G, BCM_JB_5G};
+        const uint32_t b4[2] = {BCM_JB_2G, BCM_JB_6G}; /* 6 GHz: no boost in the default */
+        assert(bcm_join_order(r1, b1, 2, ord, sizeof(ord)) == 2 && ord[0] == 1 && ord[1] == 0);
+        assert(bcm_join_order(r2, b1, 2, ord, sizeof(ord)) == 2 && ord[0] == 0 && ord[1] == 1);
+        assert(bcm_join_order(r3, b3, 3, ord, sizeof(ord)) == 3 && ord[0] == 1 && ord[1] == 2 && ord[2] == 0);
+        assert(bcm_join_order(r1, b4, 2, ord, sizeof(ord)) == 2 && ord[0] == 0 && ord[1] == 1);
+        assert(bcm_join_order(r1, b1, 2, ord, 1) == 0);     /* order buffer too small */
+        assert(BCM_JOINPREF_5G_BOOST == 8);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

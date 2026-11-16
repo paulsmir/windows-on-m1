@@ -469,3 +469,23 @@ int bcm_extcap_btm(const uint8_t *ies, size_t len)
         return 1;
     return (e[2 + 2] & 0x08u) ? 2 : 1;
 }
+
+size_t bcm_join_order(const int32_t *rssi, const uint32_t *band, size_t n, uint8_t *order, size_t cap)
+{
+    size_t i, j;
+    if (!rssi || !band || !order || n > cap || n > 255u)
+        return 0;
+    for (i = 0; i < n; i++) {
+        uint8_t v = (uint8_t)i;
+        int32_t sv = rssi[i] + (band[i] == BCM_JB_5G ? BCM_JOINPREF_5G_BOOST : 0);
+        for (j = i; j > 0; j--) {
+            uint8_t p = order[j - 1];
+            int32_t sp = rssi[p] + (band[p] == BCM_JB_5G ? BCM_JOINPREF_5G_BOOST : 0);
+            if (sp >= sv)
+                break;                       /* stable: equal scores keep the host order */
+            order[j] = p;
+        }
+        order[j] = v;
+    }
+    return n;
+}

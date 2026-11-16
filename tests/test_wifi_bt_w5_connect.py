@@ -269,6 +269,21 @@ class W5Connect(unittest.TestCase):
         self.assertIn("bcm_extcap_btm(req, reqLen)", MP)
         self.assertIn("cp->ConnectionSettings.BSSTransitionSupported", MP)
 
+    def test_connect_order_brcmfmac_joinpref(self):
+        # 0.1.20.0 (EXP2551): host entries reprioritised (Learn: the IHV "can use its own order"),
+        # only host entries, fixed-BSSID join per entry as before
+        co = body(MP, "static VOID WlanConnectOrder(")
+        self.assertIn("bcm_join_order(rssi, band, c->NBss, c->Order, sizeof(c->Order))", co)
+        self.assertIn("c->Order[i] = (UCHAR)i;                        /* host order */", co)
+        dc = body(MP, "static VOID WlanDoConnect(")
+        self.assertIn("WLAN_CONNECT_BSS *b = &c->Bss[c->Order[i]];", dc)
+        self.assertNotIn("c->Bss[i]", dc)
+        self.assertIn("BcmBusConnect(Device, bus, c->Ssid, c->SsidLen, b->Bssid, cs, c->Psk, &step, &fw)", dc)
+        self.assertIn("b->Rssi = e->SignalInfo.RSSI;", MP)
+        # receipts: counts, bands, channels, RSSI, ranks -- never the address
+        for line in co.splitlines():
+            self.assertNotIn("Bssid", line)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
