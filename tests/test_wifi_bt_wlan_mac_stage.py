@@ -150,6 +150,30 @@ class Stage(unittest.TestCase):
         self.assertIn("leak.bin", out)
         self.assertNotIn("ok.bin", out)
 
+    def test_read_adt_dump(self):
+        import struct
+        def node(props, children=()):
+            b = struct.pack("<II", len(props), len(children))
+            for k, v in props:
+                b += k.encode().ljust(32, b"\0") + struct.pack("<I", len(v)) + v + b"\0" * (-len(v) % 4)
+            return b + b"".join(children)
+        cal = bytes(range(200)) * 3
+        wlan = node([("name", b"wlan\0"), ("local-mac-address", MAC), ("wifi-calibration-msf", cal)])
+        armio = node([("name", b"arm-io\0")], [wlan])
+        chosen = node([("name", b"chosen\0"), ("mac-address-wifi0", MAC)])
+        root = node([("name", b"device-tree\0")], [chosen, armio])
+        dump = self.t / "adt.bin"
+        dump.write_bytes(root)
+        rc, out = self.run_main("read-adt", str(dump))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cal_len=600", out)
+        self.assertEqual(w.load(), MAC)
+        self.assertEqual(w.load_cal(), cal)
+        self.assert_no_mac(out)
+        w.save(bytes([2, 0, 0, 0, 0, 9]))
+        rc, out = self.run_main("read-adt", str(dump))
+        self.assertIn("another machine", str(rc))
+
     def test_stage_requires_blob_files(self):
         w.save(MAC)
         os.environ["FAKE_BLOBS"] = "BLOBFILES clm=False txcap=True"

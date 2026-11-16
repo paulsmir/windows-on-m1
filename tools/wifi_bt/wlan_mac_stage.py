@@ -252,10 +252,35 @@ def guest(script: str, timeout: int) -> str:
     return res.stdout.decode("utf-8", "replace")
 
 
+def read_adt(path: Path) -> int:
+    """Offline twin of 'read' for a booted guest: the MAC and calibration blob from a
+    local ADT dump.  If a host MAC file exists it must hold the same address (same
+    machine), else the dump is refused."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import adt_raw  # noqa: E402
+    nodes = adt_raw.parse(path.read_bytes())
+    chosen = nodes.get("/chosen", {}).get("mac-address-wifi0", b"")[:6]
+    node = nodes.get("/arm-io/wlan", {}).get("local-mac-address", b"")[:6]
+    same = pick(chosen, node)
+    try:
+        old = mac_file().read_bytes()
+    except OSError:
+        old = b""
+    if old and old != chosen:
+        raise SystemExit("WLAN_MAC_ERROR ADT dump is from another machine (MAC differs)")
+    save(chosen)
+    cal = nodes.get("/arm-io/wlan", {}).get("wifi-calibration-msf", b"")
+    save_cal(cal)
+    print("WLAN_MAC_READ ok len=6 source=adt-dump wlan_node_equal=%d cal_len=%d" % (same, len(cal)), flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("read", help="at Running proxy, before run_uefi")
+    r2 = sub.add_parser("read-adt", help="same as read, from a local ADT dump of this machine")
+    r2.add_argument("adt")
     sub.add_parser("stage", help="after guest SSH is up")
     sub.add_parser("clear", help="rollback: remove the guest value")
     c = sub.add_parser("check", help="redaction gate over files/directories")
@@ -275,6 +300,8 @@ def main(argv=None) -> int:
         print("WLAN_MAC_READ ok len=6 source=/chosen/mac-address-wifi0 wlan_node_equal=%d cal_len=%d"
               % (same, len(cal)), flush=True)
         return 0
+    if a.cmd == "read-adt":
+        return read_adt(Path(a.adt))
     if a.cmd == "stage":
         cal = load_cal()
         out = guest(stage_script(load(), cal), 60)
