@@ -1,0 +1,75 @@
+;
+; AppleBcmWlan.inf - WiFiCx miniport, rung W1 (docs/drivers/wifi-bt/W1_WIFICX_SKELETON.md).
+; Binds the Wi-Fi function only (the Bluetooth function stays with its own driver).
+; Mutually exclusive with AppleBcmProbe on the bench: install one at a time.
+; Native 802.11 keys from Microsoft's "Develop a WiFiCx client driver" page
+; (*IfType 71, *MediaType 16, *PhysicalMediaType 9, Characteristics 0x84, BusType 5).
+; TO CONFIRM against the WDK WiFiCx sample when it is available: the Ndi\Interfaces
+; ranges and whether a NetAdapterCx client needs any further section.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=11/16/2026,0.1.1.0
+CatalogFile=AppleBcmWlan.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmWlan.sys = 1,,
+
+[Manufacturer]
+%ProviderName%=AppleBcmWlanModels,NTarm64.10.0...22000
+
+; Wi-Fi functions of the chip table rows 0x4378, 0x4387, 0x4388 (bcm_chips.c)
+[AppleBcmWlanModels.NTarm64.10.0...22000]
+%AppleBcmWlan.DeviceDesc%=AppleBcmWlan_Install,PCI\VEN_14E4&DEV_4425
+%AppleBcmWlan.DeviceDesc%=AppleBcmWlan_Install,PCI\VEN_14E4&DEV_4433
+%AppleBcmWlan.DeviceDesc%=AppleBcmWlan_Install,PCI\VEN_14E4&DEV_4434
+
+[AppleBcmWlan_Install.NT]
+Characteristics=0x84   ; NCF_PHYSICAL | NCF_HAS_UI
+BusType=5              ; PCIBus
+CopyFiles=AppleBcmWlan_CopyFiles
+AddReg=AppleBcmWlan_Ndi
+
+[AppleBcmWlan_CopyFiles]
+AppleBcmWlan.sys
+
+[AppleBcmWlan_Ndi]
+HKR, Ndi,            Service,     0, "AppleBcmWlan"
+HKR, Ndi\Interfaces, UpperRange,  0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange,  0, "wlan,ethernet"
+HKR,,                *IfType,            0x00010001, 71   ; IF_TYPE_IEEE80211
+HKR,,                *MediaType,         0x00010001, 16   ; NdisMediumNative802_11
+HKR,,                *PhysicalMediaType, 0x00010001, 9    ; NdisPhysicalMediumNative802_11
+HKR,,                NumberOfNetworkInterfaces, 0x00010001, 1
+
+[AppleBcmWlan_Install.NT.Services]
+AddService=AppleBcmWlan,0x00000002,AppleBcmWlan_Service
+
+[AppleBcmWlan_Service]
+DisplayName=%AppleBcmWlan.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleBcmWlan.sys
+
+[AppleBcmWlan_Install.NT.Wdf]
+KmdfService=AppleBcmWlan,AppleBcmWlan_WdfSection
+
+[AppleBcmWlan_WdfSection]
+KmdfLibraryVersion=1.33
+
+[Strings]
+ProviderName="public_windows"
+DiskName="AppleBcmWlan Installation Disk"
+AppleBcmWlan.DeviceDesc="Apple Broadcom Wi-Fi (WiFiCx, W1)"
+AppleBcmWlan.ServiceDesc="Apple Broadcom Wi-Fi WiFiCx miniport"
