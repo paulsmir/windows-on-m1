@@ -1010,7 +1010,7 @@ static VOID BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG L
     }
 }
 
-static VOID BtDrainFifo(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type)
+static VOID BtDrainFifo(_Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type)
 {
     while (F->Count) {
         BT_PKT *p = &F->Pkt[F->Head];
@@ -1027,8 +1027,8 @@ static VOID BtTick(_In_ WDFTIMER Timer)
     InterlockedIncrement(&ctx->Ticks);
     WdfSpinLockAcquire(ctx->Lock);
     if (ctx->RingsOpen) {
-        BtDrainFifo(ctx, ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT);
-        BtDrainFifo(ctx, ctx->AclFifo, ctx->AclQ, BTHX_TYPE_ACL);
+        BtDrainFifo(ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT);
+        BtDrainFifo(ctx->AclFifo, ctx->AclQ, BTHX_TYPE_ACL);
         (VOID)BtService(ctx, BtDeliverRuntime, NULL, NULL);
     }
     WdfSpinLockRelease(ctx->Lock);
