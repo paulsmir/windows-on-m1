@@ -87,18 +87,39 @@ size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *e
 int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev)
 {
     if (!buf || !ev || len < BCM_EVENT_HDR_LEN)
-        return -1;
+        return BCM_EVPARSE_SHORT;
     if (buf[19] != 0x00 || buf[20] != 0x10 || buf[21] != 0x18 || be16(buf + 22) != 1u)
-        return -1;
+        return BCM_EVPARSE_OUI;
     ev->ethertype = be16(buf + 12);
     ev->event_type = be32(buf + 28);
     ev->status = be32(buf + 32);
     ev->reason = be32(buf + 36);
     ev->datalen = be32(buf + 44);
     if (ev->datalen > len - BCM_EVENT_HDR_LEN)
-        return -1;
+        return BCM_EVPARSE_DATALEN;
     ev->data = buf + BCM_EVENT_HDR_LEN;
     return 0;
+}
+
+void bcm_escan_result_shape(const uint8_t *data, size_t datalen, bcm_escan_shape *sh)
+{
+    if (!sh)
+        return;
+    memset(sh, 0, sizeof(*sh));
+    if (!data)
+        return;
+    if (datalen >= 4u) {
+        sh->buflen = le32(data);
+        sh->have = 1;
+    }
+    if (datalen >= 12u) {
+        sh->bss_count = le16(data + 10);
+        sh->have = 2;
+    }
+    if (datalen >= BCM_ESCAN_RESULT_FIXED + 8u) {
+        sh->bilen = le32(data + BCM_ESCAN_RESULT_FIXED + 4);
+        sh->have = 3;
+    }
 }
 
 int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
@@ -107,16 +128,16 @@ int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
     const uint8_t *bi;
     uint16_t bnd;
     if (!data || !out || datalen < BCM_ESCAN_RESULT_FIXED + BCM_BSS_INFO_LEN)
-        return -1;
+        return BCM_RESPARSE_SHORT;
     buflen = le32(data);
     if (buflen > datalen || buflen < BCM_ESCAN_RESULT_FIXED + BCM_BSS_INFO_LEN)
-        return -1;
+        return BCM_RESPARSE_BUFLEN;
     if (le16(data + 10) != 1u)
-        return -1;
+        return BCM_RESPARSE_COUNT;
     bi = data + BCM_ESCAN_RESULT_FIXED;
     bilen = le32(bi + 4);
     if (bilen != buflen - BCM_ESCAN_RESULT_FIXED)
-        return -1;
+        return BCM_RESPARSE_BILEN;
     memcpy(out->bssid, bi + 8, 6);
     out->ssid_len = bi[18] > 32u ? 32u : bi[18];
     memset(out->ssid, 0, sizeof(out->ssid));
@@ -178,10 +199,12 @@ size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver)
     if (!out || scan_ver < 1u || scan_ver > 4u)
         return 0;
     l = &lay[scan_ver];
-    len = scan_ver == 1u ? l->end : l->end + 2u;
-    if (l->end + 2u > cap)
+    /* offsetof(params, channel_list) + sizeof(u16) for every version (scan_param.c v2..v4;
+     * v1 the same: without the u16 the firmware answers BCME_BUFTOOSHORT, EXP2523) */
+    len = l->end + 2u;
+    if (len > cap)
         return 0;
-    memset(out, 0, l->end + 2u);
+    memset(out, 0, len);
     if (scan_ver >= 2u) {
         put16(out, scan_ver);
         put16(out + 2, (uint32_t)len);

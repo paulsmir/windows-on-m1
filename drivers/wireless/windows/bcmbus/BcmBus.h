@@ -246,6 +246,13 @@ typedef struct BCM_BUS {
     volatile LONG ScanActive;
     KEVENT ScanDone;
     ULONG ScanFinal, ScanRecords, ScanEvents, ScanParseErrors, ScanEtherType, BssCount;
+    /* EXP2523: per-rule rejection counters for the whole load (not reset per scan):
+     * [1..3] = -BCM_EVPARSE_*, [4..7] = 3 - BCM_RESPARSE_*; plus the non-identifying shape
+     * of the first rejected event (no MAC/BSSID/SSID bytes). */
+    ULONG ScanParseRule[8];
+    ULONG ScanParseFirstRule, ScanParseFirstLen, ScanParseFirstEvType, ScanParseFirstStatus;
+    ULONG ScanParseFirstDataLen, ScanParseFirstBufLen, ScanParseFirstBssCount, ScanParseFirstBiLen;
+    ULONG ScanParseFirstOui;  /* bytes 19,20,21 + usr_subtype 23 of the event header */
     PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
     PFN_BCM_SCAN_HOOK ScanHook;  /* NULL for the probe */
     PVOID ScanHookCtx;
@@ -275,6 +282,7 @@ ULONG BcmStageMask(_In_ WDFDEVICE Device);
 NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Value);
 VOID BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
 NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG *Ver);
+VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,

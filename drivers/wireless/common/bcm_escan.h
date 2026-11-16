@@ -48,7 +48,11 @@ typedef struct bcm_event {
     uint32_t event_type, status, reason, datalen;
     const uint8_t *data;        /* datalen bytes after the 72-byte header */
 } bcm_event;
-/* 0 when buf holds a Broadcom event (OUI 00:10:18, usr_subtype 1) with data inside len. */
+/* 0 when buf holds a Broadcom event (OUI 00:10:18, usr_subtype 1) with data inside len.
+ * Otherwise the negative rule that rejected it (one counter per rule in the bus). */
+#define BCM_EVPARSE_SHORT  (-1)     /* NULL or len < 72-byte header */
+#define BCM_EVPARSE_OUI    (-2)     /* not OUI 00:10:18 / usr_subtype 1 */
+#define BCM_EVPARSE_DATALEN (-3)    /* datalen beyond len */
 int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev);
 
 typedef struct bcm_bss {
@@ -67,6 +71,18 @@ typedef struct bcm_bss {
 /* One partial escan result as brcmf_cfg80211_escan_handler accepts it: buflen inside
  * datalen and >= the fixed result, bss_count == 1, bss length == buflen - 12. */
 int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out);
+#define BCM_RESPARSE_SHORT   (-1)   /* NULL or datalen < fixed result + bss_info */
+#define BCM_RESPARSE_BUFLEN  (-2)   /* buflen beyond datalen or below fixed + bss_info */
+#define BCM_RESPARSE_COUNT   (-3)   /* bss_count != 1 */
+#define BCM_RESPARSE_BILEN   (-4)   /* bss_info length != buflen - 12 */
+
+/* Non-identifying shape of an escan result for diagnostics (no BSSID/SSID): the header
+ * words where present, else 0.  have = number of fields read (0..3). */
+typedef struct bcm_escan_shape {
+    uint32_t buflen, bss_count, bilen;
+    unsigned have;
+} bcm_escan_shape;
+void bcm_escan_result_shape(const uint8_t *data, size_t datalen, bcm_escan_shape *sh);
 
 /* W2: an 802.11 beacon frame for a WDI BSS entry (WDI_TLV_BEACON_FRAME) from one parsed
  * escan result: with_header = 1 gives the 24-byte management header (FC beacon, DA
@@ -78,8 +94,8 @@ size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *
 
 /* Scan abort payload for BRCMF_C_SCAN (cmd 50), as brcmf_notify_escan_complete's
  * fw_abort: the scan params of version scan_ver built for no request (defaults,
- * channel_num 1, channel_list[0] = 0xffff).  v1 keeps length = offsetof(channel_list);
- * v2..v4 add the u16 and set .length.  Returns the length or 0. */
+ * channel_num 1, channel_list[0] = 0xffff).  length = offsetof(channel_list) + 2 for every
+ * version (v1 too, EXP2523); v2..v4 also set .length.  Returns the length or 0. */
 #define BCM_C_SCAN 50u
 size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver);
 

@@ -35,6 +35,30 @@ class SharedBus(unittest.TestCase):
         clr = text[text.index("static VOID BcmClearReceipts("):]
         self.assertIn("vi->Name[0] == L'W' && vi->Name[1] == L'd' && vi->Name[2] == L'f'", clr)
 
+    def test_scan_parse_rejections_counted_per_rule(self):
+        """EXP2523: ScanParseErrors 1 of 12 without a name; each rule now has its own counter
+        and the first rejection's shape is recorded without address or bss_info bytes."""
+        text = (WIN / "bcmbus/BcmBus.c").read_text()
+        ev = text[text.index("static VOID BcmScanEvent("):]
+        ev = ev[:ev.index("\n}\n")]
+        self.assertIn("BcmScanParseReject(Ctx, (ULONG)(-rc), Buf, Len, NULL, NULL, 0);", ev)
+        self.assertIn("BcmScanParseReject(Ctx, (ULONG)(3 - rc), Buf, Len, &ev, ev.data, ev.datalen);", ev)
+        rej = text[text.index("static VOID BcmScanParseReject("):]
+        rej = rej[:rej.index("\n}\n")]
+        # only header bytes 19..23 (OUI/subtype) are read from the raw buffer: never 0..11 (DA/SA)
+        idx = sorted(set(int(i) for i in re.findall(r"Buf\[(\d+)\]", rej)))
+        self.assertEqual(idx, [19, 20, 21, 23])
+        self.assertNotIn("bssid", rej.lower())
+        self.assertNotIn("ssid", rej.lower())
+        wr = text[text.index("VOID BcmBusWriteScanParseReceipts("):]
+        for name in ["ScanParseEvShort", "ScanParseEvOui", "ScanParseEvDatalen", "ScanParseResShort",
+                     "ScanParseResBuflen", "ScanParseResCount", "ScanParseResBilen", "ScanParseFirstRule"]:
+            self.assertIn(f'L"{name}"', wr)
+        scan = text[text.index("static VOID BcmScan("):]
+        self.assertIn("BcmBusWriteScanParseReceipts(Device, Ctx);", scan)
+        mp = (WIN / "miniport/AppleBcmWlan.cpp").read_text()
+        self.assertIn("BcmBusWriteScanParseReceipts(device, bus);", mp)
+
     def test_bus_functions_live_in_bcmbus(self):
         text = (WIN / "bcmbus/BcmBus.c").read_text()
         for fn in BUS_FUNCS:

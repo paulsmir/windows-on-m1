@@ -875,15 +875,69 @@ static VOID BcmIdxWr16(_In_ PBCM_BUS Ctx, _In_ ULONG Addr, _In_ USHORT V)
     BcmTcmWr16(Ctx, Addr, V);
 }
 
+/* DISPATCH_LEVEL: count one rejected scan event by rule (EXP2523: ScanParseErrors 1 of 12
+ * without a name).  Rule 1..3 = event header rules, 4..7 = escan result rules.  The first
+ * rejection's shape is kept: lengths, event type/status, the OUI/subtype bytes and the
+ * escan header words - never the address bytes 0..11 or any bss_info content. */
+static VOID BcmScanParseReject(_In_ PBCM_BUS Ctx, _In_ ULONG Rule, _In_reads_bytes_(Len) const UCHAR *Buf,
+                               _In_ ULONG Len, _In_opt_ const bcm_event *Ev,
+                               _In_reads_bytes_opt_(DataLen) const UCHAR *Data, _In_ ULONG DataLen)
+{
+    bcm_escan_shape sh;
+    if (Rule == 0 || Rule >= RTL_NUMBER_OF(Ctx->ScanParseRule))
+        Rule = 0;
+    Ctx->ScanParseRule[Rule]++;
+    if (Ctx->ScanParseFirstRule)
+        return;
+    Ctx->ScanParseFirstRule = Rule ? Rule : 0xffu;
+    Ctx->ScanParseFirstLen = Len;
+    if (Buf && Len >= 24)
+        Ctx->ScanParseFirstOui = (ULONG)Buf[19] << 24 | (ULONG)Buf[20] << 16 | (ULONG)Buf[21] << 8 | Buf[23];
+    if (Ev) {
+        Ctx->ScanParseFirstEvType = Ev->event_type;
+        Ctx->ScanParseFirstStatus = Ev->status;
+        Ctx->ScanParseFirstDataLen = Ev->datalen;
+    }
+    if (Data) {
+        bcm_escan_result_shape(Data, DataLen, &sh);
+        Ctx->ScanParseFirstBufLen = sh.buflen;
+        Ctx->ScanParseFirstBssCount = sh.bss_count;
+        Ctx->ScanParseFirstBiLen = sh.bilen;
+    }
+}
+
+/* PASSIVE: the per-rule counters and the first rejection's shape (counts and lengths only). */
+VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    static const PCWSTR names[8] = {
+        L"ScanParseRuleOther", L"ScanParseEvShort", L"ScanParseEvOui", L"ScanParseEvDatalen",
+        L"ScanParseResShort", L"ScanParseResBuflen", L"ScanParseResCount", L"ScanParseResBilen"};
+    ULONG i;
+    for (i = 0; i < RTL_NUMBER_OF(names); i++)
+        BcmWriteReceipt(Device, names[i], Ctx->ScanParseRule[i]);
+    BcmWriteReceipt(Device, L"ScanParseFirstRule", Ctx->ScanParseFirstRule);
+    BcmWriteReceipt(Device, L"ScanParseFirstLen", Ctx->ScanParseFirstLen);
+    BcmWriteReceipt(Device, L"ScanParseFirstOui", Ctx->ScanParseFirstOui);
+    BcmWriteReceipt(Device, L"ScanParseFirstEvType", Ctx->ScanParseFirstEvType);
+    BcmWriteReceipt(Device, L"ScanParseFirstStatus", Ctx->ScanParseFirstStatus);
+    BcmWriteReceipt(Device, L"ScanParseFirstDataLen", Ctx->ScanParseFirstDataLen);
+    BcmWriteReceipt(Device, L"ScanParseFirstBufLen", Ctx->ScanParseFirstBufLen);
+    BcmWriteReceipt(Device, L"ScanParseFirstBssCount", Ctx->ScanParseFirstBssCount);
+    BcmWriteReceipt(Device, L"ScanParseFirstBiLen", Ctx->ScanParseFirstBiLen);
+}
+
 /* DISPATCH_LEVEL (DPC): one firmware event while the R6 scan runs. */
 static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *Buf, _In_ ULONG Len)
 {
     bcm_event ev;
     bcm_bss b;
     ULONG i;
+    int rc;
     Ctx->ScanEvents++;
-    if (bcm_event_parse(Buf, Len, &ev) != 0) {
+    rc = bcm_event_parse(Buf, Len, &ev);
+    if (rc != 0) {
         Ctx->ScanParseErrors++;
+        BcmScanParseReject(Ctx, (ULONG)(-rc), Buf, Len, NULL, NULL, 0);
         return;
     }
     if (!Ctx->ScanEtherType)
@@ -896,8 +950,10 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
         KeSetEvent(&Ctx->ScanDone, IO_NO_INCREMENT, FALSE);
         return;
     }
-    if (bcm_escan_result_parse(ev.data, ev.datalen, &b) != 0) {
+    rc = bcm_escan_result_parse(ev.data, ev.datalen, &b);
+    if (rc != 0) {
         Ctx->ScanParseErrors++;
+        BcmScanParseReject(Ctx, (ULONG)(3 - rc), Buf, Len, &ev, ev.data, ev.datalen);
         return;
     }
     Ctx->ScanRecords++;
@@ -1440,6 +1496,7 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"ScanFinalStatus", Ctx->ScanFinal);
     BcmWriteReceipt(Device, L"ScanEvents", Ctx->ScanEvents);
     BcmWriteReceipt(Device, L"ScanParseErrors", Ctx->ScanParseErrors);
+    BcmBusWriteScanParseReceipts(Device, Ctx);
     BcmWriteReceipt(Device, L"ScanEtherType", Ctx->ScanEtherType);
     BcmWriteReceipt(Device, L"BssRecords", Ctx->ScanRecords);
     BcmWriteReceipt(Device, L"BssUnique", Ctx->BssCount);

@@ -62,7 +62,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 4u
+#define WLAN_VERSION 5u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -673,6 +673,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 WlanFlushBss(device, TRUE);
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
+            BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
             WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE, &work->Hdr,
