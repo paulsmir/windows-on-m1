@@ -88,4 +88,30 @@ void bcm_eapol_init(bcm_eapol_pend *p);
 int bcm_eapol_on_post(bcm_eapol_pend *p, uint16_t ethertype);
 void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol);
 
+/* Beacon / probe response as reported to Windows (with the 24-byte MAC header when has_hdr):
+ * capability (fixed field at body offset 10) and the IE span after the 12 fixed bytes.
+ * 0 or -1 when too short. */
+int bcm_beacon_fixed(const uint8_t *frame, size_t len, int has_hdr, uint16_t *capability,
+                     const uint8_t **ies, size_t *ies_len);
+/* First IE with this id (whole element incl. header) or NULL; malformed tail stops the walk. */
+const uint8_t *bcm_ie_find(const uint8_t *ies, size_t len, uint8_t id);
+/* Highest PHY the association response IEs show: 10 HE (ext 35), 8 VHT (191), 7 HT (45),
+ * else 4 OFDM for 5 GHz / 6 ERP for 2.4 GHz (WDI_PHY_TYPE values). */
+uint32_t bcm_phy_from_ies(const uint8_t *ies, size_t len, int band_5g);
+/* WDI frame bodies (no MAC header; Learn "does not include the 802.11 MAC header"):
+ * request = capability, listen interval, IEs; response = capability, status 0, AID, IEs.
+ * Fixed fields the firmware does not report are documented by the caller.  Returns the
+ * length or 0. */
+size_t bcm_assoc_req_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t listen,
+                          const uint8_t *ies, size_t ies_len);
+size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t aid,
+                           const uint8_t *ies, size_t ies_len);
+
+/* WDI cipher key -> wsec_key plan.  ccmp: the key is CCMP; key_type 1 pairwise / 2 group
+ * (WDI_CIPHER_KEY_TYPE); has_peer: PeerMacAddress present; key_id: CipherKeyID (group).
+ * Pairwise: index 0, flags PRIMARY_KEY, needs the peer.  Group: index = key_id (1..3), no
+ * peer.  Key length must be 16.  0 = plan filled, -1 = refuse. */
+int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
+                 uint32_t *index, uint32_t *flags);
+
 #endif

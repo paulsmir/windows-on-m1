@@ -59,6 +59,7 @@ size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *e
 typedef struct bcm_event {
     uint16_t ethertype;         /* recorded, not required (ETH_P_LINK_CTL not in the tree) */
     uint32_t event_type, status, reason, datalen;
+    uint32_t flags;             /* brcmf_event_msg.flags (BRCMF_EVENT_MSG_LINK 0x01), W5 */
     const uint8_t *data;        /* datalen bytes after the 72-byte header */
 } bcm_event;
 /* 0 when buf holds a Broadcom event (OUI 00:10:18, usr_subtype 1) with data inside len.

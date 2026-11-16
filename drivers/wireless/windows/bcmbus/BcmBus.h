@@ -22,6 +22,7 @@
 #include "bcm_flow.h"
 #include "bcm_pktid.h"
 #include "bcm_reg.h"
+#include "bcm_join.h"
 
 /* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
  * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
@@ -269,6 +270,13 @@ typedef struct BCM_BUS {
     char CountryIso[2];
     volatile LONG TxCountryRefused;
     volatile LONG ScanActiveRuns, ScanActiveRefused;
+    /* W5: association (bus side).  EAPOL drain under FlowLock; key bytes never stored here */
+    bcm_eapol_pend Eapol;
+    UCHAR TxEapol[BCM_TX_POOL];      /* slot carries an EAPOL frame (TX_STATUS -> drain) */
+    LONG JoinVer;                    /* -2 not queried, -1 unknown (refused), 0 / 1 */
+    BOOLEAN EventMsgsExt;            /* BcmBusScanPrepare's choice, reused for the link mask */
+    volatile LONG ConnectRuns, ConnectRefused, KeysSet, KeysFailed, EapolDrainTimeouts;
+    LONG ConnectStepLast, ConnectFwLast, KeyFwLast, DisassocFwLast;
     /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
     volatile LONG ScanActive;
     KEVENT ScanDone;
@@ -408,6 +416,26 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
  * it is the passive scan above (counted in ScanActiveRefused). */
 ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                        _In_ BOOLEAN Active, _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
+/* W5 (W5_CONNECT.md 2), PASSIVE, on the miniport's worker.  Every transmit-capable call
+ * refuses with STATUS_INVALID_DEVICE_STATE unless BcmBusCountryApplied.
+ * LinkEvents: event mask {IF, ESCAN_RESULT} + SET_SSID, AUTH, DEAUTH, DEAUTH_IND, ASSOC,
+ * REASSOC, DISASSOC_IND, LINK (after BcmBusScanPrepare).
+ * Connect: wpaie, auth 0, wsec, wpa_auth, mfp 0, sup_wpa 0, join (C_SET_SSID fallback for
+ * join version 0); Psk FALSE = open network.  *Step = the failing step (0 = all accepted).
+ * SetKey: waits for the EAPOL TX drain (<= 1 s), sends wsec_key, then zeroes its own buffers
+ * and the shared ioctl request/response buffers.  Key: a built brcmf_wsec_key_le (164 B),
+ * zeroed by the caller.
+ * Disconnect: C_DISASSOC {reason, peer}.  DeleteFlows: every open flowring.
+ * AssocIes: assoc_info, assoc_req_ies, assoc_resp_ies (IEs only). */
+NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
+                       _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
+                       _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw);
+NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw);
+NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw);
+VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
+NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
+                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen);
 /* W3 gate: TRUE only when the configured country was SET and read back exactly. */
 BOOLEAN BcmBusCountryApplied(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,

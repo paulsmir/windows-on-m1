@@ -91,6 +91,12 @@ int main(void)
         bi[78] = 0xc4; bi[79] = 0xff;         /* -60 dBm */
         assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0);
         assert(ev.event_type == 69 && ev.status == 8 && ev.datalen == buflen && ev.ethertype == 0x886c);
+        assert(ev.flags == 0);
+        e[27] = 0x01;                         /* brcmf_event_msg.flags (be16 at 26) = LINK */
+        assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0 && ev.flags == 1);
+        e[26] = 0x80;
+        assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0 && ev.flags == 0x8001);
+        e[26] = 0; e[27] = 0;
         assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) == 0);
         assert(bss.channel == 36 && bss.band == BCM_BAND_5G && bss.rssi == -60 && bss.ssid_len == 4);
         bi[88] = 40;                           /* ctl_ch wins */

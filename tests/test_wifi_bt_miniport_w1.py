@@ -25,7 +25,9 @@ class MiniportW1(unittest.TestCase):
     def test_no_transmit_capable_or_country_action(self):
         # W2: scans only through the shared passive escan (BcmBusEscanRun, bcm_escan_build is
         # passive by construction); still no connect, no keys, no country (gate)
-        for forbidden in ['"country"', "STAGE_SCAN", "WDI_TASK_CONNECT:", "C_SET_SSID", '"join"', '"wsec_key"',
+        # W5: TASK_CONNECT is handled, but every firmware association/key command lives in the
+        # bus behind the country gate (test_wifi_bt_w5_connect); none is issued from here
+        for forbidden in ['"country"', "STAGE_SCAN", "C_SET_SSID", '"join"', '"wsec_key"',
                           "BCM_SCANTYPE_ACTIVE", "bcm_escan_build("]:
             self.assertNotIn(forbidden, SRC, forbidden)
         # W3: the request type is passed; the bus honours "active" only with the country applied

@@ -200,6 +200,52 @@ int main(void)
         assert(p.underflow == 1);
     }
 
+    /* beacon fixed fields: with and without the MAC header */
+    {
+        uint8_t fr[24 + 12 + 4];
+        uint16_t capv;
+        const uint8_t *ies;
+        size_t il;
+        memset(fr, 0, sizeof(fr));
+        fr[24 + 10] = 0x11; fr[24 + 11] = 0x04;      /* capability 0x0411 */
+        fr[36] = 0; fr[37] = 2; fr[38] = 'a'; fr[39] = 'b';
+        assert(bcm_beacon_fixed(fr, sizeof(fr), 1, &capv, &ies, &il) == 0 && capv == 0x0411 && ies == fr + 36 && il == 4);
+        assert(bcm_beacon_fixed(fr + 24, sizeof(fr) - 24, 0, &capv, &ies, &il) == 0 && capv == 0x0411 && il == 4);
+        assert(bcm_beacon_fixed(fr, 35, 1, &capv, &ies, &il) == -1);
+    }
+    /* IE walk and PHY selection */
+    {
+        static const uint8_t ht[] = {1, 1, 0x82, 45, 2, 0, 0};
+        static const uint8_t vht[] = {45, 1, 0, 191, 1, 0};
+        static const uint8_t he[] = {45, 1, 0, 191, 1, 0, 255, 2, 35, 0};
+        static const uint8_t bad[] = {1, 9, 0};
+        assert(bcm_ie_find(ht, sizeof(ht), 45) == ht + 3 && bcm_ie_find(ht, sizeof(ht), 191) == NULL);
+        assert(bcm_ie_find(bad, sizeof(bad), 1) == NULL);
+        assert(bcm_phy_from_ies(ht, sizeof(ht), 0) == 7 && bcm_phy_from_ies(vht, sizeof(vht), 1) == 8);
+        assert(bcm_phy_from_ies(he, sizeof(he), 1) == 10);
+        assert(bcm_phy_from_ies(ht, 3, 0) == 6 && bcm_phy_from_ies(NULL, 0, 1) == 4);
+    }
+    /* association frame bodies */
+    {
+        static const uint8_t ie[4] = {0x30, 2, 1, 0};
+        n = bcm_assoc_req_body(b, sizeof(b), 0x0411, 10, ie, 4);
+        assert(n == 8 && rd16(b) == 0x0411 && rd16(b + 2) == 10 && memcmp(b + 4, ie, 4) == 0);
+        n = bcm_assoc_resp_body(b, sizeof(b), 0x0411, 0, ie, 4);
+        assert(n == 10 && rd16(b + 2) == 0 && memcmp(b + 6, ie, 4) == 0);
+        assert(bcm_assoc_req_body(b, 7, 0, 0, ie, 4) == 0 && bcm_assoc_resp_body(b, 9, 0, 0, ie, 4) == 0);
+    }
+    /* key plan */
+    {
+        uint32_t idx, fl;
+        assert(bcm_key_plan(1, 1, 1, 0, 16, &idx, &fl) == 0 && idx == 0 && fl == BCM_KEY_PRIMARY);
+        assert(bcm_key_plan(1, 1, 0, 0, 16, &idx, &fl) == -1);          /* pairwise needs the peer */
+        assert(bcm_key_plan(1, 2, 0, 1, 16, &idx, &fl) == 0 && idx == 1 && fl == 0);
+        assert(bcm_key_plan(1, 2, 0, 0, 16, &idx, &fl) == -1 && bcm_key_plan(1, 2, 0, 4, 16, &idx, &fl) == -1);
+        assert(bcm_key_plan(0, 1, 1, 0, 16, &idx, &fl) == -1);          /* not CCMP */
+        assert(bcm_key_plan(1, 1, 1, 0, 32, &idx, &fl) == -1);          /* not a CCMP-128 length */
+        assert(bcm_key_plan(1, 3, 1, 0, 16, &idx, &fl) == -1);          /* other key types */
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

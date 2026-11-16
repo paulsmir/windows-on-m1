@@ -1132,6 +1132,9 @@ NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"DataStatus", 2);
         return STATUS_INVALID_ADDRESS;
     }
+    Ctx->JoinVer = -2;                 /* W5: a fresh firmware download each D0 */
+    bcm_eapol_init(&Ctx->Eapol);
+    RtlZeroMemory(Ctx->TxEapol, sizeof(Ctx->TxEapol));
     Ctx->MaxRxBufPost = BcmTcmRd16(Ctx, Ctx->SharedAddr + BCM_SH_MAX_RXBUFPOST);
     Ctx->RxDataOffset = BcmTcmRd32(Ctx, Ctx->SharedAddr + BCM_SH_RX_DATAOFFSET);
     if (!Ctx->MaxRxBufPost || Ctx->MaxRxBufPost > BCM_RX_POOL)
@@ -1248,6 +1251,10 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
             {
                 uint64_t slot = 0;
                 rc = d.request_id ? bcm_pktid_take(&Ctx->TxIds, d.request_id - 1u, &pkt, &slot, NULL) : -1;
+                if (rc == 0 && slot < BCM_TX_POOL) {
+                    bcm_eapol_on_done(&Ctx->Eapol, Ctx->TxEapol[slot]);
+                    Ctx->TxEapol[slot] = 0;
+                }
                 if (rc == 0 && slot < BCM_TX_POOL && Ctx->TxFreeTop < BCM_TX_POOL)
                     Ctx->TxFree[Ctx->TxFreeTop++] = (USHORT)slot;   /* the bounce slot comes back */
             }
@@ -1439,6 +1446,8 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
         InterlockedIncrement(&Ctx->TxRingFull);
         return STATUS_DEVICE_BUSY;
     }
+    /* W5: EAPOL in flight is drained before any key install (brcmf pend_8021x_cnt) */
+    Ctx->TxEapol[Slot] = (UCHAR)bcm_eapol_on_post(&Ctx->Eapol, (uint16_t)(((unsigned)EthHdr[12] << 8) | EthHdr[13]));
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit(fr, 1);
@@ -1450,8 +1459,262 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     return STATUS_SUCCESS;
 }
 
+/* ------------------------------------------------------------------ W5 association -- */
+
+static VOID BcmStepReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR WaitName, _In_ PCWSTR FwName,
+                           _In_ NTSTATUS Wait, _In_ LONG Fw);
+
+static NTSTATUS BcmSetVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_reads_bytes_opt_(Len) const VOID *Data,
+                             _In_ ULONG Len, _Out_ LONG *Fw)
+{
+    UCHAR io[BCM_MB_IOCTL_REQ_LEN];
+    ULONG rl = 0;
+    NTSTATUS st;
+    SIZE_T n = bcm_iovar_build(io, sizeof(io), Name, Data, Len);
+    *Fw = 0;
+    if (!n)
+        return STATUS_BUFFER_TOO_SMALL;
+    st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, Fw, &rl);
+    RtlSecureZeroMemory(io, n);
+    return st;
+}
+
+static NTSTATUS BcmSetVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ ULONG Value, _Out_ LONG *Fw)
+{
+    UCHAR v[4];
+    v[0] = (UCHAR)Value; v[1] = (UCHAR)(Value >> 8); v[2] = (UCHAR)(Value >> 16); v[3] = (UCHAR)(Value >> 24);
+    return BcmSetVarBuf(Ctx, Name, v, 4, Fw);
+}
+
+static NTSTATUS BcmGetVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _Out_writes_bytes_(Len) UCHAR *Out,
+                             _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen)
+{
+    static const UCHAR zero[512] = {0};
+    UCHAR io[64 + 512];
+    SIZE_T n;
+    *Fw = 0;
+    *RespLen = 0;
+    if (Len > 512)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Out, Len);
+    n = bcm_iovar_build(io, sizeof(io), Name, zero, Len);
+    if (!n)
+        return STATUS_BUFFER_TOO_SMALL;
+    return BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, Out, Len, Fw, RespLen);
+}
+
+/* the shared ioctl request buffer and the posted response buffers after a key ioctl:
+ * ioctls are serialized on the one worker, so no other request is in flight */
+static VOID BcmScrubIoctlBuffers(_In_ PBCM_BUS Ctx)
+{
+    ULONG i;
+    RtlSecureZeroMemory(Ctx->CbVa + Ctx->Mb.ioctl_req_off, BCM_MB_IOCTL_REQ_LEN);
+    for (i = 0; i < BCM_MB_POSTED_IOCTL; i++)
+        RtlSecureZeroMemory(Ctx->CbVa + Ctx->Mb.ioctl_buf_off[i], BCM_MB_CTRL_BUF_LEN);
+}
+
+NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    static const uint32_t events[10] = {BCM_E_IF, BCM_E_ESCAN_RESULT, BCM_E_SET_SSID, BCM_E_AUTH, BCM_E_DEAUTH,
+                                        BCM_E_DEAUTH_IND, BCM_E_ASSOC, BCM_E_REASSOC, BCM_E_DISASSOC_IND, BCM_E_LINK};
+    UCHAR mask[4 + BCM_WCC_EVENT_MASK_LEN];
+    SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 10);
+    LONG fw = 0;
+    NTSTATUS st = ml ? BcmSetVarBuf(Ctx, Ctx->EventMsgsExt ? "event_msgs_ext" : "event_msgs", mask, (ULONG)ml, &fw)
+                     : STATUS_INVALID_PARAMETER;
+    BcmStepReceipt(Device, L"LinkEventsWait", L"LinkEventsFw", st, fw);
+    return (st == STATUS_SUCCESS && fw == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static LONG BcmJoinVersion(_In_ PBCM_BUS Ctx)
+{
+    UCHAR out[16];
+    LONG fw = 0;
+    ULONG rl = 0;
+    int hasJ = 0, hasW = 0;
+    uint32_t jmaj = 0, wmaj = 0, wmin = 0;
+    if (Ctx->JoinVer != -2)
+        return Ctx->JoinVer;
+    /* feature.c: struct brcmf_join_version_le {version, length, join_ver_major, pad} */
+    if (BcmGetVarBuf(Ctx, "join_ver", out, 8, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 6) {
+        hasJ = 1;
+        jmaj = (uint32_t)out[4] | ((uint32_t)out[5] << 8);
+    } else if (BcmGetVarBuf(Ctx, "wlc_ver", out, 16, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 16) {
+        /* struct brcmf_wlc_version_le: wlc_ver_major at 12, minor at 14 */
+        hasW = 1;
+        wmaj = (uint32_t)out[12] | ((uint32_t)out[13] << 8);
+        wmin = (uint32_t)out[14] | ((uint32_t)out[15] << 8);
+    }
+    Ctx->JoinVer = bcm_join_version(hasJ, jmaj, hasW, wmaj, wmin);
+    return Ctx->JoinVer;
+}
+
+NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
+                       _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
+                       _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw)
+{
+    UCHAR ie[32], jp[BCM_EXTJOIN1_BASE + 2], fb[BCM_JOIN1_BASE + 2];
+    SIZE_T iel = 0, jl, fl;
+    LONG ver;
+    NTSTATUS st;
+    *Step = 0;
+    *Fw = 0;
+    if (!BcmBusCountryApplied(Ctx)) {
+        InterlockedIncrement(&Ctx->ConnectRefused);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    InterlockedIncrement(&Ctx->ConnectRuns);
+    ver = BcmJoinVersion(Ctx);
+    BcmWriteReceipt(Device, L"JoinVersion", (ULONG)ver);
+    if (ver < 0) {
+        *Step = 1;
+        goto out;
+    }
+    jl = bcm_extjoin_build(jp, sizeof(jp), (uint32_t)ver, Ssid, SsidLen, Bssid, Chanspec);
+    if (!jl) {
+        *Step = 2;
+        goto out;
+    }
+    if (Psk)
+        iel = bcm_rsn_ie_psk_ccmp(ie, sizeof(ie));
+    /* brcmf_cfg80211_connect order */
+    st = BcmSetVarBuf(Ctx, "wpaie", iel ? ie : NULL, (ULONG)iel, Fw);
+    if (st != STATUS_SUCCESS || *Fw) { *Step = 3; goto out; }
+    st = BcmSetVarU32(Ctx, "auth", 0, Fw);                                  /* open system */
+    if (st != STATUS_SUCCESS || *Fw) { *Step = 4; goto out; }
+    st = BcmSetVarU32(Ctx, "wsec", Psk ? 0x4u : 0u, Fw);                    /* AES_ENABLED */
+    if (st != STATUS_SUCCESS || *Fw) { *Step = 5; goto out; }
+    st = BcmSetVarU32(Ctx, "wpa_auth", Psk ? 0x80u : 0u, Fw);               /* WPA2_AUTH_PSK */
+    if (st != STATUS_SUCCESS || *Fw) { *Step = 6; goto out; }
+    st = BcmSetVarU32(Ctx, "mfp", 0, Fw);                                   /* MFPCapable 0 */
+    if (st != STATUS_SUCCESS || (*Fw && *Fw != BCM_FW_UNSUPPORTED)) { *Step = 7; goto out; }
+    st = BcmSetVarU32(Ctx, "sup_wpa", 0, Fw);                               /* host supplicant */
+    if (st != STATUS_SUCCESS || (*Fw && *Fw != BCM_FW_UNSUPPORTED)) { *Step = 8; goto out; }
+    st = BcmSetVarBuf(Ctx, "join", jp, (ULONG)jl, Fw);
+    if (st == STATUS_SUCCESS && *Fw == 0)
+        goto out;
+    if (ver >= 1) {                                                         /* brcmfmac: no fallback */
+        *Step = 9;
+        goto out;
+    }
+    fl = bcm_join_from_ext(fb, sizeof(fb), (uint32_t)ver, jp, jl);
+    if (!fl) {
+        *Step = 10;
+        goto out;
+    }
+    {
+        ULONG rl = 0;
+        st = BcmIoctl(Ctx, 26u /* BRCMF_C_SET_SSID */, fb, (ULONG)fl, NULL, 0, Fw, &rl);
+    }
+    if (st != STATUS_SUCCESS || *Fw)
+        *Step = 11;
+out:
+    RtlSecureZeroMemory(jp, sizeof(jp));
+    RtlSecureZeroMemory(fb, sizeof(fb));
+    Ctx->ConnectStepLast = (LONG)*Step;
+    Ctx->ConnectFwLast = *Fw;
+    BcmWriteReceipt(Device, L"ConnectStepLast", *Step);
+    BcmWriteReceipt(Device, L"ConnectFwLast", (ULONG)*Fw);
+    return *Step ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+
+NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw)
+{
+    LARGE_INTEGER d;
+    ULONG ms;
+    KIRQL irql;
+    NTSTATUS st;
+    *Fw = 0;
+    if (!BcmBusCountryApplied(Ctx)) {
+        InterlockedIncrement(&Ctx->KeysFailed);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    /* send_key_to_dongle: brcmf_netdev_wait_pend8021x first (EAPOL 4/4 must leave unencrypted) */
+    d.QuadPart = -10LL * 10000;
+    for (ms = 0;; ms += 10) {
+        uint32_t pend;
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        pend = Ctx->Eapol.pending;
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        if (!pend)
+            break;
+        if (ms >= 1000) {
+            InterlockedIncrement(&Ctx->EapolDrainTimeouts);
+            break;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    }
+    st = BcmSetVarBuf(Ctx, "wsec_key", Key, BCM_WSEC_KEY_LEN, Fw);
+    BcmScrubIoctlBuffers(Ctx);
+    Ctx->KeyFwLast = *Fw;
+    if (st == STATUS_SUCCESS && *Fw == 0)
+        InterlockedIncrement(&Ctx->KeysSet);
+    else
+        InterlockedIncrement(&Ctx->KeysFailed);
+    return (st == STATUS_SUCCESS && *Fw == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw)
+{
+    UCHAR scb[12];                  /* struct brcmf_scb_val_le {le32 val; u8 ea[6]} padded */
+    ULONG rl = 0;
+    NTSTATUS st;
+    RtlZeroMemory(scb, sizeof(scb));
+    scb[0] = (UCHAR)Reason; scb[1] = (UCHAR)(Reason >> 8); scb[2] = (UCHAR)(Reason >> 16); scb[3] = (UCHAR)(Reason >> 24);
+    RtlCopyMemory(scb + 4, Bssid, 6);
+    st = BcmIoctl(Ctx, 52u /* BRCMF_C_DISASSOC */, scb, sizeof(scb), NULL, 0, Fw, &rl);
+    RtlSecureZeroMemory(scb, sizeof(scb));
+    Ctx->DisassocFwLast = *Fw;
+    return st;
+}
+
+VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
+{
+    USHORT f;
+    for (f = 0; f < BCM_FLOW_MAX; f++) {
+        KIRQL irql;
+        BOOLEAN open;
+        LONG fw = 0;
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        open = bcm_flow_is_open(&Ctx->Flows, f) ? TRUE : FALSE;
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        if (open)
+            (VOID)BcmFlowDelete(Ctx, f, &fw);
+    }
+}
+
+NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
+                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen)
+{
+    UCHAR ai[8];
+    uint32_t rq = 0, rs = 0;
+    LONG fw = 0;
+    ULONG rl = 0;
+    *ReqLen = *RespLen = 0;
+    if (BcmGetVarBuf(Ctx, "assoc_info", ai, 8, &fw, &rl) != STATUS_SUCCESS || fw || rl < 8 ||
+        bcm_assoc_info_parse(ai, 8, ReqCap < RespCap ? ReqCap : RespCap, &rq, &rs) != 0)
+        return STATUS_UNSUCCESSFUL;
+    if (rq && (BcmGetVarBuf(Ctx, "assoc_req_ies", Req, rq, &fw, &rl) != STATUS_SUCCESS || fw))
+        return STATUS_UNSUCCESSFUL;
+    if (rs && (BcmGetVarBuf(Ctx, "assoc_resp_ies", Resp, rs, &fw, &rl) != STATUS_SUCCESS || fw))
+        return STATUS_UNSUCCESSFUL;
+    *ReqLen = rq;
+    *RespLen = rs;
+    return STATUS_SUCCESS;
+}
+
 VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
+    BcmWriteReceipt(Device, L"ConnectRuns", (ULONG)Ctx->ConnectRuns);
+    BcmWriteReceipt(Device, L"ConnectRefused", (ULONG)Ctx->ConnectRefused);
+    BcmWriteReceipt(Device, L"KeysSet", (ULONG)Ctx->KeysSet);
+    BcmWriteReceipt(Device, L"KeysFailed", (ULONG)Ctx->KeysFailed);
+    BcmWriteReceipt(Device, L"KeyFwLast", (ULONG)Ctx->KeyFwLast);
+    BcmWriteReceipt(Device, L"DisassocFwLast", (ULONG)Ctx->DisassocFwLast);
+    BcmWriteReceipt(Device, L"EapolTxPosted", Ctx->Eapol.posted);
+    BcmWriteReceipt(Device, L"EapolTxDone", Ctx->Eapol.done);
+    BcmWriteReceipt(Device, L"EapolTxUnderflow", Ctx->Eapol.underflow);
+    BcmWriteReceipt(Device, L"EapolDrainTimeouts", (ULONG)Ctx->EapolDrainTimeouts);
     /* counts only: no frame bytes, no addresses */
     BcmWriteReceipt(Device, L"CountryState", (ULONG)InterlockedCompareExchange(&Ctx->CountryState, 0, 0));
     BcmWriteReceipt(Device, L"TxCountryRefused", (ULONG)InterlockedCompareExchange(&Ctx->TxCountryRefused, 0, 0));
@@ -2139,6 +2402,7 @@ NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG
     st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 4, &fw, &rl);
     ext = (st == STATUS_SUCCESS && fw != BCM_FW_UNSUPPORTED);
     BcmWriteReceipt(Device, L"EventMsgsExt", ext ? 1u : 0u);
+    Ctx->EventMsgsExt = ext;
     {
         UCHAR mask[4 + BCM_WCC_EVENT_MASK_LEN];
         SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), ext, events, 2);
@@ -2860,6 +3124,8 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
 {
     ULONG cpu;
     bcm_scan_sm_init(&Ctx->ScanSm);
+    Ctx->JoinVer = -2;
+    bcm_eapol_init(&Ctx->Eapol);
     KeInitializeSpinLock(&Ctx->CtrlLock);
     KeInitializeSpinLock(&Ctx->RxLock);
     KeInitializeSpinLock(&Ctx->FlowLock);

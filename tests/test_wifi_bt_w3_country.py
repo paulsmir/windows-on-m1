@@ -89,7 +89,7 @@ class W3Country(unittest.TestCase):
         self.assertLess(gate, tx.index("BcmTxPost("))
         self.assertLess(gate, tx.index("WlanWantFlow("))
         # still no association code (W5) and no country iovar in the miniport
-        for forbidden in ('"country"', "WDI_TASK_CONNECT:", '"join"', '"wsec_key"'):
+        for forbidden in ('"country"', '"join"', '"wsec_key"'):
             self.assertNotIn(forbidden, MP)
 
     def test_receipts_no_identifiers(self):

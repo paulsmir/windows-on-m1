@@ -16,8 +16,11 @@ def body(sig):
 
 class W4Miniport(unittest.TestCase):
     def test_no_tx_before_association(self):
-        # nothing in W4 ever sets Associated: TX cannot reach BcmTxPost
-        self.assertIsNone(re.search(r"InterlockedExchange\(&w->Associated, 1\)|->Associated\s*=\s*1", SRC))
+        # W5: Associated becomes 1 at exactly one place, after a successful association result
+        sets = re.findall(r"InterlockedExchange\(&w->Associated, 1\)|->Associated\s*=\s*1", SRC)
+        self.assertEqual(len(sets), 1)
+        dc = body("static VOID WlanDoConnect(")
+        self.assertLess(dc.index("if (as == WDI_ASSOC_STATUS_SUCCESS) {"), dc.index("InterlockedExchange(&w->Associated, 1);"))
         tx = body("static VOID WlanTxAdvance(")
         gate = tx.index("if (!InterlockedCompareExchange(&w->Associated, 0, 0) || !BcmBusCountryApplied(bus))")
         self.assertLess(gate, tx.index("BcmTxSlotAlloc("))

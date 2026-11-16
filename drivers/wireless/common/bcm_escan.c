@@ -122,6 +122,7 @@ int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev)
     if (buf[19] != 0x00 || buf[20] != 0x10 || buf[21] != 0x18 || be16(buf + 22) != 1u)
         return BCM_EVPARSE_OUI;
     ev->ethertype = be16(buf + 12);
+    ev->flags = be16(buf + 26);
     ev->event_type = be32(buf + 28);
     ev->status = be32(buf + 32);
     ev->reason = be32(buf + 36);

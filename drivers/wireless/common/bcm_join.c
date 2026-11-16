@@ -200,6 +200,105 @@ int bcm_assoc_info_parse(const uint8_t *buf, size_t len, uint32_t max, uint32_t 
     return 0;
 }
 
+int bcm_beacon_fixed(const uint8_t *frame, size_t len, int has_hdr, uint16_t *capability,
+                     const uint8_t **ies, size_t *ies_len)
+{
+    size_t b = has_hdr ? 24u : 0u;
+    if (!frame || len < b + 12u)
+        return -1;
+    if (capability)
+        *capability = (uint16_t)((unsigned)frame[b + 10] | (unsigned)frame[b + 11] << 8);
+    if (ies)
+        *ies = frame + b + 12u;
+    if (ies_len)
+        *ies_len = len - b - 12u;
+    return 0;
+}
+
+const uint8_t *bcm_ie_find(const uint8_t *ies, size_t len, uint8_t id)
+{
+    size_t off = 0;
+    if (!ies)
+        return NULL;
+    while (off + 2u <= len) {
+        size_t l = ies[off + 1];
+        if (off + 2u + l > len)
+            return NULL;
+        if (ies[off] == id)
+            return ies + off;
+        off += 2u + l;
+    }
+    return NULL;
+}
+
+uint32_t bcm_phy_from_ies(const uint8_t *ies, size_t len, int band_5g)
+{
+    size_t off = 0;
+    int he = 0;
+    while (ies && off + 2u <= len) {
+        size_t l = ies[off + 1];
+        if (off + 2u + l > len)
+            break;
+        if (ies[off] == 255u && l >= 1u && ies[off + 2] == 35u)
+            he = 1;
+        off += 2u + l;
+    }
+    if (he)
+        return 10u;
+    if (bcm_ie_find(ies, len, 191u))
+        return 8u;
+    if (bcm_ie_find(ies, len, 45u))
+        return 7u;
+    return band_5g ? 4u : 6u;
+}
+
+size_t bcm_assoc_req_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t listen,
+                          const uint8_t *ies, size_t ies_len)
+{
+    if (!out || (ies_len && !ies) || 4u + ies_len > cap)
+        return 0;
+    put16(out, capability);
+    put16(out + 2, listen);
+    if (ies_len)
+        memcpy(out + 4, ies, ies_len);
+    return 4u + ies_len;
+}
+
+size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t aid,
+                           const uint8_t *ies, size_t ies_len)
+{
+    if (!out || (ies_len && !ies) || 6u + ies_len > cap)
+        return 0;
+    put16(out, capability);
+    put16(out + 2, 0);                        /* status: success (the link is up) */
+    put16(out + 4, aid);
+    if (ies_len)
+        memcpy(out + 6, ies, ies_len);
+    return 6u + ies_len;
+}
+
+int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
+                 uint32_t *index, uint32_t *flags)
+{
+    if (!ccmp || key_len != 16u || !index || !flags)
+        return -1;
+    if (key_type == 1u) {
+        if (!has_peer)
+            return -1;
+        *index = 0;
+        *flags = BCM_KEY_PRIMARY;
+        return 0;
+    }
+    if (key_type == 2u) {
+        if (key_id < 1u || key_id > 3u)
+            return -1;
+        *index = key_id;
+        *flags = 0;
+        return 0;
+    }
+    return -1;
+}
+
 void bcm_eapol_init(bcm_eapol_pend *p)
 {
     if (p)
