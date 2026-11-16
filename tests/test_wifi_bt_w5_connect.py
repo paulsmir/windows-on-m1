@@ -152,8 +152,10 @@ class W5Connect(unittest.TestCase):
         # 0.1.14.0: WlanBeaconHeader 0 body / 1 full (default) / 2 IEs only; one form for
         # the BSS entry, the connect MFP check and the association result
         add = body(MP, "NTSTATUS WlanEvtDeviceAdd(")
-        self.assertIn("ULONG v = 1;", add)
-        self.assertIn("w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_FULL;", add)
+        # default 0 = body (measured EXP2537/2538: header form -> only "Hidden Network")
+        self.assertIn("ULONG v = BCM_BEACON_BODY;", add)
+        self.assertIn("v = BCM_BEACON_BODY;\n", add[add.index('L"WlanBeaconHeader"'):])
+        self.assertIn("w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;", add)
         self.assertNotIn("w->BeaconHeader ? 1 : 0", MP)
         self.assertNotIn("w->BeaconHeader ? 24", MP)
         self.assertEqual(MP.count("(int)w->BeaconHeader"), 3)

@@ -50,12 +50,17 @@ GET_STATISTICS ×1 and SET_ADAPTER_CONFIGURATION ×1, with no SET_RADIO_STATE.
 - channel = `ctl_ch`, else the chanspec channel; band from the D11AC bits;
 - the beacon frame.
 
-**Beacon frame.** The docs do not say whether the blob starts at the 802.11 header.
-- Default: the full frame.  24-byte header (FC beacon, DA broadcast, SA = BSSID = the BSS,
-  seq 0), then timestamp 0, beacon interval, capability, and the firmware's IEs.
-- Parameters `WlanBeaconHeader` = 0 switches to the body only.
-- This is the one undocumented choice.  The run decides it in one boot with one restart
-  (checkpoint table).  The sample would settle it if approved.
+**Beacon frame.** The docs do not say whether the blob starts at the 802.11 header (Learn
+WDI_TLV_BEACON_FRAME: only "specifies the beacon frame").  **Measured: the frame BODY.**
+- EXP2537 (0.1.13.0, form 1 = 24-byte header + body): 13-23 BSS per scan reported with 0
+  indication errors, yet the Windows flyout listed only two "Hidden Network" entries.
+- EXP2538 (same boot, Parameters `WlanBeaconHeader` = 0, restart-device): named networks
+  (9-10 entries, one hidden left, which is a genuinely hidden network).
+- So Windows parses the blob as timestamp, beacon interval, capability, then IEs.  The same
+  form is what Windows hands back in TASK_CONNECT and what the association result carries.
+- Default 0 from 0.1.15.0; the switch stays: 0 body, 1 full frame, 2 IEs only (0.1.14.0
+  contingency, parked: not needed after EXP2538).
+- Location Deny does not hide the flyout list on this guest (it restricts netsh/API reads).
 
 **Scan type while the country gate is closed:**
 - Every performed scan is passive: the shared escan sends no probe requests.

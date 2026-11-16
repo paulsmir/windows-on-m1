@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 14u
+#define WLAN_VERSION 15u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -178,7 +178,7 @@ typedef struct WLAN_CONTEXT {
     BOOLEAN CapsSet;
     BOOLEAN Prepared;                /* event mask, C_UP, SET_INFRA done this D0 */
     ULONG ScanVer;
-    ULONG BeaconHeader;              /* Parameters WlanBeaconHeader: 1 (default) full frame, 0 body, 2 IEs only */
+    ULONG BeaconHeader;              /* Parameters WlanBeaconHeader: 0 (default, EXP2538) body, 1 full frame, 2 IEs only */
     WDFWORKITEM Work;
     KSPIN_LOCK Lock;
     LIST_ENTRY Pending;              /* WLAN_WORK */
@@ -2204,7 +2204,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         WDF_OBJECT_ATTRIBUTES wa;
         WDFKEY key = NULL;
         UNICODE_STRING name;
-        ULONG v = 1;
+        ULONG v = BCM_BEACON_BODY;
         KeInitializeSpinLock(&w->Lock);
         KeInitializeSpinLock(&w->RxPendLock);
         KeInitializeEvent(&w->LinkEvent, NotificationEvent, FALSE);
@@ -2219,15 +2219,16 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         status = WdfWorkItemCreate(&wc, &wa, &w->Work);
         if (!NT_SUCCESS(status))
             return status;
-        /* Parameters WlanBeaconHeader: the WDI beacon blob with (1, default) or without (0)
-         * the 802.11 header, or the IEs only (2); the docs do not specify ("specifies the
-         * beacon frame"), the bench decides (one boot, restart).  Anything else -> 1. */
+        /* Parameters WlanBeaconHeader: the WDI beacon blob as the frame body (0, default), with
+         * the 802.11 header (1) or the IEs only (2).  The docs only say "specifies the beacon
+         * frame"; measured EXP2537/2538: form 1 -> Windows lists only "Hidden Network", form 0
+         * -> named networks.  Anything else -> 0. */
         if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(device), KEY_READ,
                                                          WDF_NO_OBJECT_ATTRIBUTES, &key))) {
             ULONG tf = 0, rf = 0;
             RtlInitUnicodeString(&name, L"WlanBeaconHeader");
             if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
-                v = 1;
+                v = BCM_BEACON_BODY;
             /* 0.1.12.0 fallback switches (default 0 = the W4 frame-format assumption):
              * WlanTxFormat 0 802.11+SNAP only, 1 auto by classification, 2 Ethernet only;
              * WlanRxFormat 0 802.11+SNAP rewrite (Layer2 802.11), 1 Ethernet as received */
@@ -2241,7 +2242,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
             w->RxFormat = rf;
             WdfRegistryClose(key);
         }
-        w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_FULL;
+        w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,
