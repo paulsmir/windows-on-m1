@@ -9,6 +9,9 @@
 #define AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE 512u
 #define AI_TRACKPAD_CAPTURE_TRIGGER_ANY 0u
 #define AI_TRACKPAD_CAPTURE_TRIGGER_RELEASE 1u
+/* Raw device-1 (keyboard) reports as received, before the Fn filter; the
+ * blob digest is then the keyboard descriptor digest. */
+#define AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD 2u
 #define AI_TRACKPAD_DESCRIPTOR_CAPTURE_VERSION 1u
 #define AI_TRACKPAD_DESCRIPTOR_CAPTURE_MAX_SIZE 512u
 

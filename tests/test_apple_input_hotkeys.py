@@ -133,5 +133,58 @@ class AppleInputHotkeyTests(unittest.TestCase):
         tool = (WINDOWS / "tools" / "AppleInputCapture" / "main.c").read_text()
         self.assertIn('L"keyboard-descriptor"', tool)
 
+    def test_capture_build_records_raw_keyboard_reports(self):
+        """KB3 v2 fallback: if Fn+F6 gives no step on hardware, capture the raw
+        keyboard reports (before the Fn filter) and decode them on the host."""
+        header = (WINDOWS / "include" / "apple_input_capture.h").read_text()
+        self.assertIn("#define AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD 2u", header)
+        capture = (WINDOWS / "src" / "trackpad_capture.c").read_text()
+        self.assertIn("AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD ? 1u : 2u", capture)
+        transport = (WINDOWS / "src" / "transport.c").read_text()
+        kb = transport[transport.index("wire.device == 1u) {"):]
+        kb = kb[:kb.index("wire.device == 2u")]
+        self.assertIn("AiTrackpadCaptureRecord(Context, 1u,", kb)
+        self.assertLess(kb.index("AiTrackpadCaptureRecord(Context, 1u,"),
+                        kb.index("AiBacklightFilterKeyboard("))
+        tool = (WINDOWS / "tools" / "AppleInputCapture" / "main.c").read_text()
+        self.assertIn('L"capture-keyboard"', tool)
+
+    def test_host_tool_decodes_a_keyboard_capture_with_the_driver_parser(self):
+        import struct
+        fixture = ROOT / "tests" / "fixtures" / "j313-keyboard-hid-descriptor.bin"
+        # Synthetic report-1 frames in the descriptor's layout: id, modifiers,
+        # reserved, 6 key slots, then Eject (bit 0) + Fn field (bits 1..7).
+        reports = [bytes([1, 0, 0, 0x3F, 0, 0, 0, 0, 0, 0x02]),   # Fn + F6
+                   bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]),      # release
+                   bytes([1, 0, 0, 0x3F, 0, 0, 0, 0, 0, 0x01])]   # Eject + F6
+        blob = struct.pack("<9I", 2, 68 + 16 * 516, 0, 1, 16, 512, len(reports), 0, 2)
+        blob += bytes(32)
+        for index in range(16):
+            data = reports[index] if index < len(reports) else b""
+            blob += struct.pack("<I", len(data)) + data.ljust(512, b"\0")
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "map"
+            subprocess.run([
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wconversion",
+                "-I", str(PROTOCOL / "include"),
+                str(PROTOCOL / "tools" / "apple_kbd_hotkeys_map.c"),
+                str(PROTOCOL / "src" / "apple_kbd_hotkeys.c"),
+                "-o", str(tool)], check=True, cwd=ROOT)
+            path = Path(directory) / "capture.bin"
+            path.write_bytes(blob)
+            result = subprocess.run([str(tool), str(fixture), "--capture", str(path)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [l for l in result.stdout.splitlines() if l.startswith("report ")]
+            self.assertEqual(len(lines), 3, result.stdout)
+            self.assertIn("fn_field=0x01 fn=1 f5=0 f6=1 step=+1", lines[0])
+            self.assertIn("fn_field=0x00 fn=0 f5=0 f6=0 step=0", lines[1])
+            self.assertIn("fn_field=0x00 fn=0 f5=0 f6=1 step=0", lines[2])
+            self.assertIn("fn_seen=1", result.stdout)
+            path.write_bytes(blob[:100])
+            result = subprocess.run([str(tool), str(fixture), "--capture", str(path)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 4)
+
 if __name__ == "__main__":
     unittest.main()

@@ -354,6 +354,11 @@ static NTSTATUS AiTransportProcessPacket(PAI_DEVICE_CONTEXT Context)
             }
         } else if (wire.flags == AI_PACKET_READ && wire.device == 1u) {
             AiCounterIncrement(&Context->Diagnostics.KeyboardReportCount);
+#if AI_ENABLE_TRACKPAD_CAPTURE
+            /* Raw report before validation and the Fn filter (KB3 fallback). */
+            AiTrackpadCaptureRecord(Context, 1u, message.payload,
+                                    message.payload_length);
+#endif
             if (!ai_hid_input_report_valid(
                     &Context->KeyboardInputContract, message.payload,
                     message.payload_length, NULL)) {

@@ -55,6 +55,12 @@ enum ai_hotkey_parse_status {
 int ai_hotkey_map_from_descriptor(const uint8_t *descriptor, size_t length,
                                   struct ai_hotkey_map *map);
 
+/* Raw value of a located field (1..8 bits) in one report; -1 when the field is
+ * absent, the report id differs or the report is too short.  Used by the
+ * driver's Fn test and by the host capture decoder. */
+int ai_hotkey_field_value(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
+                          const uint8_t *report, size_t length);
+
 struct ai_hotkey_state {
     bool f5_down;             /* as seen in the raw report */
     bool f6_down;

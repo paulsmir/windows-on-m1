@@ -33,12 +33,15 @@ VOID AiTrackpadCaptureRecord(PAI_DEVICE_CONTEXT Context, UCHAR Device,
 {
     PAI_TRACKPAD_CAPTURE_RECORD record;
 
-    if (!Context || !Context->CaptureLock || !Report || Device != 2u ||
+    if (!Context || !Context->CaptureLock || !Report ||
+        (Device != 1u && Device != 2u) ||
         Length == 0 || Length > AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE)
         return;
     if (!NT_SUCCESS(WdfWaitLockAcquire(Context->CaptureLock, NULL)))
         return;
-    if (!Context->TrackpadCapture.Armed) {
+    if (!Context->TrackpadCapture.Armed ||
+        Device != (Context->TrackpadCapture.Trigger ==
+                   AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD ? 1u : 2u)) {
         WdfWaitLockRelease(Context->CaptureLock);
         return;
     }
@@ -75,6 +78,7 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
                                      WDFREQUEST Request)
 {
     PAI_TRACKPAD_CAPTURE_ARM_REQUEST input = NULL;
+    BOOLEAN keyboard;
     NTSTATUS status;
 
     status = WdfRequestRetrieveInputBuffer(
@@ -86,10 +90,12 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
         input->ReportLimit > AI_TRACKPAD_CAPTURE_MAX_REPORTS ||
         input->ReportSizeLimit == 0 ||
         input->ReportSizeLimit > AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE ||
-        input->Trigger > AI_TRACKPAD_CAPTURE_TRIGGER_RELEASE)
+        input->Trigger > AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD)
         return STATUS_INVALID_PARAMETER;
+    keyboard = input->Trigger == AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD;
     if (Context->Discovery.phase != AI_DISCOVERY_READY ||
-        !Context->Descriptors.trackpad.valid)
+        !(keyboard ? Context->Descriptors.keyboard.valid
+                   : Context->Descriptors.trackpad.valid))
         return STATUS_DEVICE_NOT_READY;
     status = WdfWaitLockAcquire(Context->CaptureLock, NULL);
     if (!NT_SUCCESS(status))
@@ -99,7 +105,8 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
     Context->TrackpadCapture.ReportSizeLimit = input->ReportSizeLimit;
     Context->TrackpadCapture.Trigger = input->Trigger;
     RtlCopyMemory(Context->TrackpadCapture.TrackpadDescriptorSha256,
-                  Context->Diagnostics.TrackpadDescriptorSha256,
+                  keyboard ? Context->Diagnostics.KeyboardDescriptorSha256
+                           : Context->Diagnostics.TrackpadDescriptorSha256,
                   AI_SHA256_DIGEST_SIZE);
     Context->TrackpadCapture.Armed = TRUE;
     WdfWaitLockRelease(Context->CaptureLock);

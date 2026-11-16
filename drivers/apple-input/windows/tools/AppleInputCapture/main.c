@@ -94,19 +94,22 @@ int wmain(int argc, wchar_t **argv)
     HANDLE handle;
     int count = 0;
     int release_only;
+    int keyboard_capture;
     int descriptor_only;
     int keyboard_descriptor;
     int index;
     int result = 1;
 
     release_only = argc >= 2 && wcscmp(argv[1], L"capture-release") == 0;
+    keyboard_capture = argc >= 2 && wcscmp(argv[1], L"capture-keyboard") == 0;
     keyboard_descriptor = argc >= 2 && wcscmp(argv[1], L"keyboard-descriptor") == 0;
     descriptor_only = keyboard_descriptor ||
                       (argc >= 2 && wcscmp(argv[1], L"descriptor") == 0);
-    if (argc < 4 || (!release_only && !descriptor_only &&
+    if (argc < 4 || (!release_only && !descriptor_only && !keyboard_capture &&
                      wcscmp(argv[1], L"capture") != 0)) {
         fwprintf(stderr, L"usage: AppleInputCapture.exe capture --count N --output PATH [--timeout SECONDS]\n"
                          L"       AppleInputCapture.exe capture-release --output PATH [--timeout SECONDS]\n"
+                         L"       AppleInputCapture.exe capture-keyboard --count N --output PATH [--timeout SECONDS]\n"
                          L"       AppleInputCapture.exe descriptor --output PATH\n"
                          L"       AppleInputCapture.exe keyboard-descriptor --output PATH\n");
         return 2;
@@ -135,6 +138,8 @@ int wmain(int argc, wchar_t **argv)
         }
         count = 1;
         request.Trigger = AI_TRACKPAD_CAPTURE_TRIGGER_RELEASE;
+    } else if (keyboard_capture) {
+        request.Trigger = AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD;
     }
     if (!output || (!descriptor_only &&
         (count < 1 || count > AI_TRACKPAD_CAPTURE_MAX_REPORTS ||
@@ -188,6 +193,9 @@ int wmain(int argc, wchar_t **argv)
     }
     if (release_only)
         printf("armed for one device-2 release candidate; lift the held contact\n");
+    else if (keyboard_capture)
+        printf("armed for %d raw keyboard reports; press only the agreed keys\n",
+               count);
     else
         printf("armed for %d device-2 reports; perform exactly one controlled gesture\n",
                count);

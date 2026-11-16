@@ -186,24 +186,31 @@ static bool report_matches(const struct ai_hotkey_map *map, uint8_t id,
     return length > 0 && report[0] == id;
 }
 
-/* Field value (width 1..8 bits, may straddle a byte) != 0. */
-static bool read_bit(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
-                     const uint8_t *report, size_t length)
+int ai_hotkey_field_value(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
+                          const uint8_t *report, size_t length)
 {
     uint32_t width, shift, word;
     size_t index;
 
-    if (!bit->present || !report_matches(map, bit->report_id, report, length))
-        return false;
+    if (!map || !bit || !report || !bit->present ||
+        !report_matches(map, bit->report_id, report, length))
+        return -1;
     width = bit->bit_width ? bit->bit_width : 1u;
     index = data_index(map, bit->bit_offset / 8u);
     shift = bit->bit_offset % 8u;
     if (index >= length)
-        return false;
+        return -1;
     word = report[index];
     if (shift + width > 8u && index + 1 < length)
         word |= (uint32_t)report[index + 1] << 8;
-    return ((word >> shift) & ((1u << width) - 1u)) != 0;
+    return (int)((word >> shift) & ((1u << width) - 1u));
+}
+
+/* Field value (width 1..8 bits, may straddle a byte) != 0. */
+static bool read_bit(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
+                     const uint8_t *report, size_t length)
+{
+    return ai_hotkey_field_value(map, bit, report, length) > 0;
 }
 
 static void clear_bit(const struct ai_hotkey_map *map, const struct ai_hotkey_bit *bit,
