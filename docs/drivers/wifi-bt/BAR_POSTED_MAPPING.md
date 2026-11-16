@@ -42,10 +42,12 @@ stage-2 fault and is replayed by EL2 through m1n1's own Device-nGnRE mapping.
 | **C. Trap only BAR0 (64 KiB registers); BAR2/TCM direct** | m1n1 | stage-2: BAR0 trapped, BAR2 identity-mapped | Fewer traps | Direct TCM **writes** would still be nGnRnE → SError (the posted requirement covers the whole window).  It only works if runtime TCM writes are zero, and the download still needs the trap |
 | **D. Reads direct, writes trapped**: stage-2 maps the whole BAR window **read-only**; write permission faults are replayed posted by EL2 | m1n1 | stage-2 permission bits on the existing mapping; the write-forward path already exists (53e85469) | Reads, which outnumber writes at runtime (ISR MAILBOXINT polls, console) and are safe non-posted, cost nothing; writes keep today's proven posted path; no change to Windows, GPU or ANS mappings | Writes still trap.  The runtime write rate (doorbells and acks) must be measured to know the cost |
 
-## Recommendation
+## Decision (architect, 2026-11-16) and status
 
-**D as the production path now; A investigated in parallel and adopted only if it is
-measured to exist and the m1n1 stage-2 audit is clean.**
+**D is approved as the next step after the full trap. It is not the production end
+state.**  Every doorbell and interrupt acknowledgement remains a trap under D.  The end
+state (D, or A) is decided on the numbers from the measurement plan below.  The read of
+ID_AA64MMFR2_EL1.FWB at the next proxy session is approved (read-only).
 
 - D keeps the layer ownership right.  Stage 2 belongs to m1n1, and Windows keeps
   ordinary nGnRnE MMIO for reads.
@@ -53,7 +55,42 @@ measured to exist and the m1n1 stage-2 audit is clean.**
 - B is excluded by the MAIR measurement.
 - C is a subset of D that fails on any TCM write.
 
-## Measurements needed before implementing
+## Measurement plan (decides D versus A)
+
+Each measurement is opt-in and changes no behaviour.
+
+| # | What | How | Output |
+|---|---|---|---|
+| M1 | FEAT_S2FWB present? | proxy `mrs ID_AA64MMFR2_EL1`, field [43:40] (approved, read-only) | 0 = A impossible on M1, stop; non-zero = the A audit (below) is worth doing |
+| M2 | cost of one trapped access | probe diagnostic: 10 000 ChipId reads and 10 000 same-value writes of MAILBOXMASK (rings masked), timed with KeQueryPerformanceCounter, under the full trap and under D | ns per trapped read / write; ns per direct read under D |
+| M3 | trap count per TX kick and per RX interrupt | m1n1 "BAR trap reads/writes" counters sampled with the driver's own TX-submit and RX-interrupt counters (miniport receipts); ratio = traps per kick / per interrupt | reads and writes per kick and per interrupt, under D and under the full trap |
+| M4 | rate under load | iperf-class TCP TX and RX after association (W5+), 30 s each, both counters per second, CPU time of the HV trap path from the m1n1 stats line | traps/s and HV CPU share at line rate |
+| M5 | interrupt coalescing effect | repeat M4 with the firmware's default and one coarser coalescing setting (brcmfmac exposes none; measure the default only first) | sensitivity of M4 to the interrupt rate |
+
+**Decision rule** (to be confirmed by the architect when the numbers exist): D stays if
+M4's HV trap share at line rate is small enough not to limit throughput (target: below a
+few percent of one core); otherwise A is pursued if M1 permits.
+
+## Option A audit list (only if M1 shows FWB)
+
+With HCR_EL2.FWB = 1, the stage-2 MemAttr field changes meaning for **every** mapping, so
+before any code:
+
+1. **Enumerate every stage-2 mapping m1n1 creates for the guest** (hv_vm.c and its
+   callers): guest RAM (low alias and high), emulated NVMe/ANS windows, the GPU and
+   display windows, MMIO pass-through ranges (USB, SPI, I2C, SMC, AIC/vGIC), the APCIE
+   ECAM filter range, the wireless BAR window, and carve-outs.
+2. **For each mapping:** its current S2 MemAttr encoding, the stage-1 type the guest
+   uses, the resulting type today, and the FWB encoding that gives the same resulting
+   type (Arm ARM: stage 2 memory attributes with FWB).  Normal RAM must keep "stage 1
+   decides" semantics; device ranges must not become more permissive than today.
+3. **Cache maintenance:** FWB changes when the guest's cacheable view wins.  List every
+   m1n1 path that relies on guest cache maintenance (DMA buffers shared with DARTs, the
+   framebuffer, the emulated NVMe queues).
+4. **Validation set:** GPU smoke, ANS boot disk, display scanout, USB input, Wi-Fi R4,
+   one full GravityMark run, with no regression against the bench baseline.
+
+## Measurements before implementing D (subset of the plan above)
 
 1. **FEAT_S2FWB present?** Read ID_AA64MMFR2_EL1 bits [43:40] on the J313 through the
    proxy (`mrs`).  This is read-only with zero risk.  It decides whether A is possible at
