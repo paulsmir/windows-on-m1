@@ -16,6 +16,9 @@
 #define BCM_ESCAN_ACTION_START    1u      /* WL_ESCAN_ACTION_START */
 #define BCM_ESCAN_SYNC_ID         0x1234u /* brcmf_run_escan */
 #define BCM_SCANTYPE_PASSIVE      1u
+#define BCM_SCANTYPE_ACTIVE       0u
+#define BCM_SCAN_NSSID_SHIFT      16u     /* BRCMF_SCAN_PARAMS_NSSID_SHIFT */
+#define BCM_SSID_LE_LEN           36u     /* struct brcmf_ssid_le {le32 len; u8 SSID[32]} */
 #define BCM_BSSTYPE_ANY           2u
 #define BCM_E_IF                  54u
 #define BCM_E_ESCAN_RESULT        69u
@@ -40,6 +43,14 @@ enum { BCM_BAND_2G = 0, BCM_BAND_5G = 1, BCM_BAND_6G = 2, BCM_BAND_OTHER = 3 };
 size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver);
 /* the same with an explicit sync_id (W2 rev 4: one unique id per scan) */
 size_t bcm_escan_build_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id);
+
+/* W3 (country applied only): the active form, as brcmfmac builds it for a cfg80211
+ * request with no channels and one wildcard SSID: scan_type ACTIVE, channel_num =
+ * 1 << NSSID_SHIFT, one zero-length brcmf_ssid_le after the (empty) channel list,
+ * length = offsetof(channel_list) + 36.  Per-channel passive (DFS / CLM-passive) is
+ * left to the firmware: brcmfmac has a single scan_type per request.  Returns the
+ * length or 0. */
+size_t bcm_escan_build_active_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id);
 
 /* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
  * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */

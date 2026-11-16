@@ -47,6 +47,7 @@
     <ClCompile Include="..\..\common\bcm_msgbuf.c" />
     <ClCompile Include="..\..\common\bcm_iovar.c" />
     <ClCompile Include="..\..\common\bcm_escan.c" />
+    <ClCompile Include="..\..\common\bcm_reg.c" />
     <ClCompile Include="..\..\common\bcm_flow.c" />
     <ClCompile Include="..\..\common\bcm_pktid.c" />
     <ClCompile Include="..\..\common\bcm_frame.c" />

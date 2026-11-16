@@ -321,6 +321,43 @@ int main(void)
         }
 #undef SETID
     }
+    /* W3: active form (brcmfmac v1..v4 with one wildcard SSID, no channels) */
+    {
+        static const uint32_t end[5] = {0, 64, 72, 72, 76}, st[5] = {0, 43, 48, 48, 48}, cn[5] = {0, 60, 68, 68, 72};
+        uint8_t ap[256], pp[256];
+        uint32_t v;
+        for (v = 1; v <= 4; v++) {
+            size_t an, pn = bcm_escan_build_id(pp, sizeof(pp), v, 0x8001);
+            memset(ap, 0xa5, sizeof(ap));
+            an = bcm_escan_build_active_id(ap, sizeof(ap), v, 0x8001);
+            assert(pn == 8 + end[v] && an == pn + 36);
+            /* scan type ACTIVE, nssid 1, no channels */
+            if (v == 1)
+                assert(ap[8 + st[v]] == 0);
+            else
+                assert(rd32(ap + 8 + st[v]) == 0 && rd16(ap + 10) == end[v] + 36 && rd16(ap + 8) == v);
+            assert(rd32(ap + 8 + cn[v]) == (1u << 16));
+            /* zero-length SSID right after the channel list */
+            {
+                unsigned z;
+                for (z = 0; z < 36; z++)
+                    assert(ap[8 + end[v] + z] == 0);
+            }
+            /* every other byte equals the passive form (bssid, bss_type, -1 times, sync id) */
+            {
+                unsigned z;
+                for (z = 0; z < pn; z++) {
+                    int skip = (z >= 8 + st[v] && z < 8 + st[v] + (v == 1 ? 1u : 4u)) ||
+                               (z >= 8 + cn[v] && z < 8 + cn[v] + 4) || (v >= 2 && z >= 10 && z < 12);
+                    if (!skip)
+                        assert(ap[z] == pp[z]);
+                }
+            }
+            assert(bcm_escan_build_active_id(ap, an - 1, v, 1) == 0);
+        }
+        assert(bcm_escan_build_active_id(ap, sizeof(ap), 5, 1) == 0);
+        assert(bcm_escan_build_active_id(NULL, sizeof(ap), 2, 1) == 0);
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

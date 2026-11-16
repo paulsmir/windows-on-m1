@@ -69,6 +69,32 @@ size_t bcm_escan_build_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t 
     return 8u + l->end;
 }
 
+size_t bcm_escan_build_active_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id)
+{
+    const layout *l;
+    uint8_t *p;
+    size_t n;
+    if (!out || scan_ver < 1u || scan_ver > 4u)
+        return 0;
+    l = &lay[scan_ver];
+    if (8u + l->end + BCM_SSID_LE_LEN > cap)
+        return 0;
+    n = bcm_escan_build_id(out, cap, scan_ver, sync_id);
+    if (n != 8u + l->end)
+        return 0;
+    p = out + 8;
+    /* the SSID array starts at roundup(offsetof(channel_list) + 0 * 2, 4) = end */
+    memset(p + l->end, 0, BCM_SSID_LE_LEN);
+    if (scan_ver >= 2u)
+        put16(p + 2, l->end + BCM_SSID_LE_LEN);
+    if (l->scan_type_size == 1u)
+        p[l->scan_type] = BCM_SCANTYPE_ACTIVE;
+    else
+        put32(p + l->scan_type, BCM_SCANTYPE_ACTIVE);
+    put32(p + l->channel_num, 1u << BCM_SCAN_NSSID_SHIFT);
+    return 8u + l->end + BCM_SSID_LE_LEN;
+}
+
 size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n)
 {
     size_t hdr = ext ? 4u : 0u, i;

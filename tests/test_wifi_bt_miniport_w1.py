@@ -28,10 +28,12 @@ class MiniportW1(unittest.TestCase):
         for forbidden in ['"country"', "STAGE_SCAN", "WDI_TASK_CONNECT:", "C_SET_SSID", '"join"', '"wsec_key"',
                           "BCM_SCANTYPE_ACTIVE", "bcm_escan_build("]:
             self.assertNotIn(forbidden, SRC, forbidden)
-        self.assertIn("BcmBusEscanRun(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS, WlanScanPump, device)", SRC)
+        # W3: the request type is passed; the bus honours "active" only with the country applied
+        self.assertIn("BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,\n                                             work->Arg ? TRUE : FALSE, WlanScanPump, device)", SRC)
         # W4 4b adds only STAGE_RXPOST (0x2000: RX buffer posts, proven no-transmit in EXP2527);
-        # never STAGE_FLOWRING (the probe's create/delete test) or STAGE_SCAN
-        self.assertEqual(re.search(r"#define WLAN_BUS_STAGES (0x[0-9A-Fa-f]+)u", SRC).group(1).upper(), "0X2DFF")
+        # W3 adds STAGE_COUNTRY (0x8000); never STAGE_FLOWRING (the probe's create/delete test)
+        # or STAGE_SCAN
+        self.assertEqual(re.search(r"#define WLAN_BUS_STAGES (0x[0-9A-Fa-f]+)u", SRC).group(1).upper(), "0XADFF")
 
     def test_unsupported_commands_counted_and_refused(self):
         self.assertIn("WlanCompleteM3(Request, NDIS_STATUS_NOT_SUPPORTED);", SRC)

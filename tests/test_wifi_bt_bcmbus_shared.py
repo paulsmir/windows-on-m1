@@ -63,7 +63,7 @@ class SharedBus(unittest.TestCase):
         """EXP2524: after an accepted abort, later escans ended at once.  Each escan now
         carries its own sync_id; an earlier scan's events are dropped, idle events counted."""
         text = (WIN / "bcmbus/BcmBus.c").read_text()
-        run = text[text.index("ULONG BcmBusEscanRun("):]
+        run = text[text.index("ULONG BcmBusEscanRunEx("):]
         run = run[:run.index("\n}\n")]
         self.assertNotIn("bcm_escan_build(prm", run)
         self.assertIn("bcm_escan_build_id(prm, sizeof(prm), ver, syncId)", run)
@@ -91,7 +91,7 @@ class SharedBus(unittest.TestCase):
         """EXP2525: the aborted scan waited out the 15 s host timeout.  rev 5 drops the
         request first, then sends the firmware abort, then returns (brcmfmac order)."""
         text = (WIN / "bcmbus/BcmBus.c").read_text()
-        run = text[text.index("ULONG BcmBusEscanRun("):]
+        run = text[text.index("ULONG BcmBusEscanRunEx("):]
         run = run[:run.index("\n}\n")]
         ab = run[run.index("if (InterlockedExchange(&Ctx->ScanAbortReq, 0))"):]
         ab = ab[:ab.index("break;")]

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 9u
+#define WLAN_VERSION 10u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -81,8 +81,9 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
  * brought up at D0 (we report SoftwareRadioState on, and Windows sends SET_RADIO_STATE only
  * on a host toggle); TASK_SCAN -> the shared passive escan with BSS-entry live updates and
  * SCAN_COMPLETE; TASK_DOT11_RESET -> M3 + DOT11_RESET_COMPLETE; GET_STATISTICS -> one empty
- * PHY statistics entry, no peers.  Scans are PASSIVE whatever AllowedScanType asks while the
- * country gate is closed: WDI's TASK_SCAN rule "the adapter must not violate regulatory
+ * PHY statistics entry, no peers.  W3: with the CountryCode property applied and read back
+ * (BcmBusCountryApplied) a scan Windows allows to probe is ACTIVE; otherwise scans are
+ * PASSIVE whatever AllowedScanType asks, because the country gate is closed: WDI's TASK_SCAN rule "the adapter must not violate regulatory
  * restrictions" with no known country means passive (no probe requests); results are
  * reported normally, capabilities claim nothing about active scanning; the request type is
  * counted in receipts. */
@@ -92,7 +93,10 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 #define WLAN_CAPS_BUFFER_SIZE 768u
 /* Bus stages for the miniport: everything EXP2518 (R5b) proved, no scan:
  * EROM|PASSIVE|OTP|WDRESET|DOWNLOAD|MSGBUF|LINKPM_OFF|OTP_LINUX|DMA_IDX|PREINIT|BLOBS */
-#define WLAN_BUS_STAGES 0x2DFFu   /* W4 4b: + STAGE_RXPOST (data buffer allocated at download) */
+/* W3: + STAGE_COUNTRY (0x8000): the bus applies the CountryCode property after the CLM and
+ * reads it back; BcmBusCountryApplied is the only key to active scan and to TX posts.  With
+ * the property Not set the behaviour is exactly 0.1.9.0 (passive scans, no TX). */
+#define WLAN_BUS_STAGES 0xADFFu   /* W4 4b: + STAGE_RXPOST (data buffer allocated at download) */
 #define WLAN_MSGID_SLOTS 256u
 
 #define WLAN_SCAN_TIMEOUT_MS 10000u
@@ -105,7 +109,7 @@ enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_F
 typedef struct WLAN_WORK {
     LIST_ENTRY Link;
     ULONG Kind;
-    ULONG Arg;                       /* RADIO: 1 on / 0 off */
+    ULONG Arg;                       /* RADIO: 1 on / 0 off; SCAN: 1 = Windows allows active */
     WDI_MESSAGE_HEADER Hdr;          /* request PortId / TransactionId for the M4 */
 } WLAN_WORK, *PWLAN_WORK;
 
@@ -138,6 +142,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG Unsupported;
     volatile LONG PerId[WLAN_MSGID_SLOTS]; /* commands received, by WDI message ID */
     volatile LONG ScanTasks, ScanReqActive, ScanReqPassive, ScanReqAuto, ScanFinalLast;
+    volatile LONG ScanDoneActive, ScanDonePassive;   /* W3: what the bus actually ran */
     volatile LONG BssReported, BssDropped, BssNoFrame, BssIndications, BssIndicationErrors;
     volatile LONG ResetTasks, StatsGets, RadioTasks;
     volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
@@ -615,7 +620,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanScanReqActive", (ULONG)w->ScanReqActive);
     BcmWriteReceipt(Device, L"WlanScanReqPassive", (ULONG)w->ScanReqPassive);
     BcmWriteReceipt(Device, L"WlanScanReqAuto", (ULONG)w->ScanReqAuto);
-    BcmWriteReceipt(Device, L"WlanScanPerformedPassive", (ULONG)w->ScanTasks); /* every scan is passive (gate) */
+    BcmWriteReceipt(Device, L"WlanScanPerformedPassive", (ULONG)w->ScanDonePassive);
+    BcmWriteReceipt(Device, L"WlanScanPerformedActive", (ULONG)w->ScanDoneActive);  /* W3: country applied only */
     BcmWriteReceipt(Device, L"WlanScanFinalLast", (ULONG)w->ScanFinalLast);
     BcmWriteReceipt(Device, L"WlanBssReported", (ULONG)w->BssReported);
     BcmWriteReceipt(Device, L"WlanBssIndications", (ULONG)w->BssIndications);
@@ -703,7 +709,18 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
                 bus->ScanHookCtx = device;
                 bus->ScanHook = WlanScanHook;
-                final = BcmBusEscanRun(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS, WlanScanPump, device);
+                {
+                    /* W3: Arg = Windows allowed probing (ACTIVE_ONLY / AUTO); the bus honours it
+                     * only with the country applied; DFS / CLM-passive channels stay passive
+                     * in the firmware (brcmfmac: one scan_type per request) */
+                    LONG a0 = InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0);
+                    final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
+                                             work->Arg ? TRUE : FALSE, WlanScanPump, device);
+                    if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
+                        InterlockedIncrement(&w->ScanDoneActive);
+                    else
+                        InterlockedIncrement(&w->ScanDonePassive);
+                }
                 bus->ScanHook = NULL;
                 bus->ScanHookCtx = NULL;
                 aborted = InterlockedExchange((volatile LONG *)&w->ScanTransaction, 0) == -1;
@@ -873,9 +890,12 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             InterlockedIncrement(&w->ScanReqPassive);
         else
             InterlockedIncrement(&w->ScanReqAuto);
-        CleanupParsedWdiTaskScanToIhv(&params);
-        WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
-        WlanQueueWork(Device, WLAN_WORK_SCAN, 0, &req);
+        {
+            ULONG wantActive = params.ScanModeParameters.AllowedScanType != WDI_SCAN_TYPE_PASSIVE_ONLY ? 1u : 0u;
+            CleanupParsedWdiTaskScanToIhv(&params);
+            WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
+            WlanQueueWork(Device, WLAN_WORK_SCAN, wantActive, &req);
+        }
         return;
     }
     case WDI_TASK_DOT11_RESET: {
@@ -1093,8 +1113,9 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
             if (ex < 3)
                 InterlockedIncrement(&w->TxExempt[ex]);  /* recorded; the firmware's wsec decides */
         }
-        if (!InterlockedCompareExchange(&w->Associated, 0, 0)) {
-            /* the country gate and W5: nothing is posted before an association exists */
+        if (!InterlockedCompareExchange(&w->Associated, 0, 0) || !BcmBusCountryApplied(bus)) {
+            /* the country gate (W3) and W5: nothing is posted before an association exists,
+             * and never without an applied country (BcmTxPost refuses it as well) */
             InterlockedIncrement(&w->TxNotAssoc);
             Q->Done[idx] = 1;
             pr->NextIndex = NetRingIncrementIndex(pr, idx);

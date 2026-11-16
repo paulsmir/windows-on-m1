@@ -21,6 +21,7 @@
 #include "bcm_escan.h"
 #include "bcm_flow.h"
 #include "bcm_pktid.h"
+#include "bcm_reg.h"
 
 /* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
  * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
@@ -40,6 +41,12 @@
  * and one flowring CREATE/DELETE pair (no TX_POST is ever written by the probe). */
 #define STAGE_RXPOST   0x2000u
 #define STAGE_FLOWRING 0x4000u
+/* W3 (manual country, variant 2; user decision 2026-11-16 "Да, Франция вручную"): after the
+ * CLM, read the adapter property CountryCode (driver key, REG_SZ, "0"/absent = Not set),
+ * SET `country` {ISO, 0, ISO}, GET it back; census of `chanspecs` + per_chan_info before
+ * and after.  CountryState (BCM_CC_*) is the only key to active scan (BcmBusEscanRunEx)
+ * and BcmTxPost.  Miniport only; the probe never sets a country. */
+#define STAGE_COUNTRY  0x8000u
 #define PROBE_BSS_MAX 128u
 #define PROBE_CHAN_MAX 64u
 typedef struct PROBE_BSS_ENTRY {
@@ -257,6 +264,11 @@ typedef struct BCM_BUS {
     ULONG TransId;
     volatile LONG EventRepost;  /* bit n: event buffer 0x100 + n consumed */
     volatile LONG WlEvents;
+    /* W3: BCM_CC_* after BcmPreinit; written once at D0 before any scan or TX path runs */
+    volatile LONG CountryState;
+    char CountryIso[2];
+    volatile LONG TxCountryRefused;
+    volatile LONG ScanActiveRuns, ScanActiveRefused;
     /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
     volatile LONG ScanActive;
     KEVENT ScanDone;
@@ -392,6 +404,12 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 #define BCM_SCAN_FINAL_HOST_ABORT 0xfffffffeu
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
+/* W3: Active is a request; the scan is active only when BcmBusCountryApplied, otherwise
+ * it is the passive scan above (counted in ScanActiveRefused). */
+ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
+                       _In_ BOOLEAN Active, _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
+/* W3 gate: TRUE only when the configured country was SET and read back exactly. */
+BOOLEAN BcmBusCountryApplied(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
                   _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,
                   _Out_ LONG *FwStatus, _Out_ ULONG *RespLen);

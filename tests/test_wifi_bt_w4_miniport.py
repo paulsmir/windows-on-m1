@@ -19,7 +19,7 @@ class W4Miniport(unittest.TestCase):
         # nothing in W4 ever sets Associated: TX cannot reach BcmTxPost
         self.assertIsNone(re.search(r"InterlockedExchange\(&w->Associated, 1\)|->Associated\s*=\s*1", SRC))
         tx = body("static VOID WlanTxAdvance(")
-        gate = tx.index("if (!InterlockedCompareExchange(&w->Associated, 0, 0))")
+        gate = tx.index("if (!InterlockedCompareExchange(&w->Associated, 0, 0) || !BcmBusCountryApplied(bus))")
         self.assertLess(gate, tx.index("BcmTxSlotAlloc("))
         self.assertLess(gate, tx.index("BcmTxPost("))
         self.assertLess(gate, tx.index("WlanWantFlow("))

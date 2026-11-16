@@ -15,7 +15,7 @@ def body(sig):
 class Rev17(unittest.TestCase):
     def test_order(self):
         # W2 split the scan into the shared primitives BcmBusScanPrepare + BcmBusEscanRun
-        b = body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRun(_In_ WDFDEVICE")
+        b = body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRunEx(_In_ WDFDEVICE")
         seq = ['"scan_ver"', '"event_msgs_ext", zero, 4', "BCM_C_UP", "BCM_C_SET_INFRA",
                '"mpc", 0', '"escan"', "BcmRepostDeferred(Ctx, 0)", '"mpc", 1']
         pos = [b.index(t) for t in seq]
@@ -26,7 +26,7 @@ class Rev17(unittest.TestCase):
 
     def test_receipts_counts_only(self):
         b = (body("static VOID BcmScan(") + body("static VOID BcmScanEvent(") +
-             body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRun(_In_ WDFDEVICE"))
+             body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRunEx(_In_ WDFDEVICE"))
         for line in b.splitlines():
             if "BcmWriteReceipt" in line:
                 self.assertNotRegex(line, r"[Ss]sid|Bssid|bssid|ev\.data|\bb\.", line)
@@ -40,7 +40,14 @@ class Rev17(unittest.TestCase):
         self.assertLess(z, r)
 
     def test_no_country_set(self):
-        self.assertNotRegex(SRC, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
+        # W3: the only country SET is in BcmCountryStep, reachable only from the miniport
+        # (StageMaskFixed) with STAGE_COUNTRY; the probe never sets a country
+        step = body("static VOID BcmCountryStep(")
+        rest = SRC.replace(step, "")
+        self.assertNotRegex(rest, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
+        self.assertRegex(step, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
+        self.assertEqual(SRC.count("BcmCountryStep(Device, Ctx)"), 1)
+        self.assertIn("if ((Ctx->StageMask & STAGE_COUNTRY) && Ctx->StageMaskFixed)   /* miniport only */\n        BcmCountryStep(Device, Ctx);", SRC)
 
 
 if __name__ == "__main__":

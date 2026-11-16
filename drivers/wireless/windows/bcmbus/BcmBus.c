@@ -1414,6 +1414,11 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     bcm_mb_ring *fr;
     uint32_t id;
     ULONGLONG la;
+    /* W3 gate: nothing is transmitted before the configured country is applied and read back */
+    if (!BcmBusCountryApplied(Ctx)) {
+        InterlockedIncrement(&Ctx->TxCountryRefused);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     if (Slot >= BCM_TX_POOL || Off > BCM_RX_BUF_LEN || DataLen > BCM_RX_BUF_LEN - Off)
         return STATUS_INVALID_PARAMETER;
     la = Ctx->DataLa + BCM_DATA_TX_OFF + (ULONGLONG)Slot * BCM_RX_BUF_LEN + Off;
@@ -1448,6 +1453,10 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
 VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     /* counts only: no frame bytes, no addresses */
+    BcmWriteReceipt(Device, L"CountryState", (ULONG)InterlockedCompareExchange(&Ctx->CountryState, 0, 0));
+    BcmWriteReceipt(Device, L"TxCountryRefused", (ULONG)InterlockedCompareExchange(&Ctx->TxCountryRefused, 0, 0));
+    BcmWriteReceipt(Device, L"ScanActiveRuns", (ULONG)InterlockedCompareExchange(&Ctx->ScanActiveRuns, 0, 0));
+    BcmWriteReceipt(Device, L"ScanActiveRefused", (ULONG)InterlockedCompareExchange(&Ctx->ScanActiveRefused, 0, 0));
     BcmWriteReceipt(Device, L"DataRxPosted", Ctx->RxPost.posted);
     BcmWriteReceipt(Device, L"DataRxPostUnderflow", Ctx->RxPost.underflow);
     BcmWriteReceipt(Device, L"DataRxPoolFree", Ctx->RxFreeTop);
@@ -1817,6 +1826,155 @@ static VOID BcmFileBlob(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ UCHAR *Io
 }
 
 /* R5: brcmf_c_preinit_dcmds after the proven "ver" (see the rev 16 note). */
+BOOLEAN BcmBusCountryApplied(_In_ PBCM_BUS Ctx)
+{
+    return InterlockedCompareExchange(&Ctx->CountryState, 0, 0) == (LONG)BCM_CC_APPLIED;
+}
+
+/* W3: the firmware's own channel list (brcmf_construct_chaninfo): GET "chanspecs" (1536-byte
+ * reply, BRCMF_DCMD_MEDLEN), then GET "per_chan_info" for each distinct 20 MHz chanspec.
+ * Read-only.  Receipts Chan<Before|After>*: counts per band, passive/radar counts, the
+ * regulatory markers (2.4 GHz 12/13 and 14, 5 GHz DFS 52..144, U-NII-3 149..165, 144) and
+ * the two-byte-per-channel list (bcm_chan_receipt).  Channel numbers are not private. */
+#define BCM_CHANSPECS_LEN 1536u
+typedef struct BCM_CENSUS_WORK {
+    UCHAR io[16 + BCM_CHANSPECS_LEN];
+    UCHAR reply[BCM_CHANSPECS_LEN];
+    UINT16 cs[BCM_CHAN_MAX];
+    UINT32 flags[BCM_CHAN_MAX];
+    UCHAR known[BCM_CHAN_MAX];
+    UCHAR rcp[2 * BCM_CHAN_MAX];
+} BCM_CENSUS_WORK;
+
+static VOID BcmChanCensus(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG After)
+{
+    static const PCWSTR nm[2][16] = {
+        {L"ChanBeforeWait", L"ChanBeforeFw", L"ChanBeforeTotal", L"ChanBefore2g", L"ChanBefore5g",
+         L"ChanBefore6g", L"ChanBeforePassive2g", L"ChanBeforePassive5g", L"ChanBeforeRadar5g",
+         L"ChanBeforeFlagsKnown", L"ChanBeforeCh12_13", L"ChanBeforeCh14", L"ChanBeforeDfs5",
+         L"ChanBeforeUnii3", L"ChanBeforeCh144", L"ChanBeforeList"},
+        {L"ChanAfterWait", L"ChanAfterFw", L"ChanAfterTotal", L"ChanAfter2g", L"ChanAfter5g",
+         L"ChanAfter6g", L"ChanAfterPassive2g", L"ChanAfterPassive5g", L"ChanAfterRadar5g",
+         L"ChanAfterFlagsKnown", L"ChanAfterCh12_13", L"ChanAfterCh14", L"ChanAfterDfs5",
+         L"ChanAfterUnii3", L"ChanAfterCh144", L"ChanAfterList"}};
+    const PCWSTR *k = nm[After ? 1 : 0];
+    BCM_CENSUS_WORK *w = (BCM_CENSUS_WORK *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(BCM_CENSUS_WORK), BCM_TAG);
+    bcm_chan_census c;
+    LONG fw = 0;
+    ULONG rl = 0, total = 0;
+    NTSTATUS st;
+    SIZE_T n, i, len;
+    if (!w)
+        return;
+    /* "chanspecs\0" + 1536 zero bytes (chanspec 0, country "": the current country) */
+    len = bcm_iovar_build(w->io, sizeof(w->io), "chanspecs", w->reply, BCM_CHANSPECS_LEN);
+    st = BcmIoctl(Ctx, BCM_C_GET_VAR, w->io, (ULONG)len, w->reply, BCM_CHANSPECS_LEN, &fw, &rl);
+    BcmStepReceipt(Device, k[0], k[1], st, fw);
+    if (st != STATUS_SUCCESS || fw != 0) {
+        ExFreePoolWithTag(w, BCM_TAG);
+        return;
+    }
+    n = bcm_chanspecs_20(w->reply, rl < BCM_CHANSPECS_LEN ? rl : BCM_CHANSPECS_LEN, w->cs, BCM_CHAN_MAX, (uint32_t *)&total);
+    for (i = 0; i < n; i++) {
+        UCHAR q[16 + 4], a[4];
+        UINT32 arg = w->cs[i];
+        SIZE_T ql = bcm_iovar_build(q, sizeof(q), "per_chan_info", &arg, 4);
+        LONG pfw = 0;
+        ULONG prl = 0;
+        RtlZeroMemory(a, sizeof(a));
+        st = BcmIoctl(Ctx, BCM_C_GET_VAR, q, (ULONG)ql, a, 4, &pfw, &prl);
+        w->known[i] = (UCHAR)((st == STATUS_SUCCESS && pfw == 0 && prl >= 4) ? 1 : 0);
+        w->flags[i] = (UINT32)a[0] | ((UINT32)a[1] << 8) | ((UINT32)a[2] << 16) | ((UINT32)a[3] << 24);
+    }
+    bcm_chan_census_build(w->cs, w->flags, w->known, n, &c);
+    BcmWriteReceipt(Device, k[2], total);
+    BcmWriteReceipt(Device, k[3], c.n[BCM_RB_2G]);
+    BcmWriteReceipt(Device, k[4], c.n[BCM_RB_5G]);
+    BcmWriteReceipt(Device, k[5], c.n[BCM_RB_6G]);
+    BcmWriteReceipt(Device, k[6], c.passive[BCM_RB_2G]);
+    BcmWriteReceipt(Device, k[7], c.passive[BCM_RB_5G]);
+    BcmWriteReceipt(Device, k[8], c.radar[BCM_RB_5G]);
+    BcmWriteReceipt(Device, k[9], c.flags_known);
+    BcmWriteReceipt(Device, k[10], c.ch12_13);
+    BcmWriteReceipt(Device, k[11], c.ch14);
+    BcmWriteReceipt(Device, k[12], c.dfs5);
+    BcmWriteReceipt(Device, k[13], c.unii3);
+    BcmWriteReceipt(Device, k[14], c.ch144);
+    len = bcm_chan_receipt(w->cs, w->flags, w->known, n, w->rcp, sizeof(w->rcp));
+    if (len)
+        BcmWriteReceiptBinary(Device, k[15], w->rcp, (ULONG)len);
+    ExFreePoolWithTag(w, BCM_TAG);
+}
+
+/* W3 country step (STAGE_COUNTRY, after the CLM upload).  The property CountryCode lives in
+ * the device's driver (software) key, where NDIS advanced keywords are stored.  Receipts:
+ * CountryConfig (BCM_CC_NOT_SET / APPLIED = a code is configured / BAD_CONFIG),
+ * CountryConfigured, CountrySet*, CountryGet*, CountryReadback{Abbrev,Ccode,Rev},
+ * CountryState (the verdict that is the gate) and CountryApplied (the code, only when
+ * applied).  Country codes are not private. */
+static VOID BcmCountryStep(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    WCHAR val[8];
+    ULONG len = 0, type = 0, cfg = BCM_CC_NOT_SET, state;
+    char iso[2] = {0, 0};
+    UCHAR io[32], out[12], pay[12];
+    LONG fw = 0;
+    ULONG rl = 0;
+    NTSTATUS st, qs = STATUS_OBJECT_NAME_NOT_FOUND;
+    SIZE_T n;
+    int setOk = 0, getOk = 0;
+    bcm_country c;
+    RtlZeroMemory(&c, sizeof(c));
+    RtlZeroMemory(val, sizeof(val));
+    InterlockedExchange(&Ctx->CountryState, (LONG)BCM_CC_NOT_SET);
+    Ctx->CountryIso[0] = Ctx->CountryIso[1] = 0;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        RtlInitUnicodeString(&name, L"CountryCode");
+        qs = WdfRegistryQueryValue(key, &name, sizeof(val) - sizeof(WCHAR), val, &len, &type);
+        WdfRegistryClose(key);
+    }
+    if (NT_SUCCESS(qs) && type == REG_SZ)
+        cfg = bcm_country_config_parse((const uint16_t *)val, len / sizeof(WCHAR), iso);
+    else if (NT_SUCCESS(qs) || qs == STATUS_BUFFER_OVERFLOW)
+        cfg = BCM_CC_BAD_CONFIG;   /* wrong type or too long: never "Not set" by accident */
+    BcmWriteReceipt(Device, L"CountryConfig", cfg);
+    if (cfg == BCM_CC_APPLIED)
+        BcmWriteReceiptText(Device, L"CountryConfigured", (const UCHAR *)iso, 2);
+    BcmChanCensus(Device, Ctx, 0);
+    if (cfg == BCM_CC_APPLIED) {
+        n = bcm_iovar_build(io, sizeof(io), "country", pay, bcm_country_build(pay, sizeof(pay), iso));
+        st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+        BcmStepReceipt(Device, L"CountrySetWait", L"CountrySetFw", st, fw);
+        setOk = (st == STATUS_SUCCESS && fw == 0);
+        RtlZeroMemory(pay, sizeof(pay));
+        RtlZeroMemory(out, sizeof(out));
+        n = bcm_iovar_build(io, sizeof(io), "country", pay, sizeof(pay));
+        st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, sizeof(out), &fw, &rl);
+        BcmStepReceipt(Device, L"CountryGetWait", L"CountryGetFw", st, fw);
+        getOk = (st == STATUS_SUCCESS && fw == 0 && rl >= sizeof(out) && bcm_country_parse(out, sizeof(out), &c) == 0);
+        if (getOk) {
+            BcmWriteReceiptText(Device, L"CountryReadbackAbbrev", (const UCHAR *)c.abbrev, 4);
+            BcmWriteReceiptText(Device, L"CountryReadbackCcode", (const UCHAR *)c.ccode, 4);
+            BcmWriteReceipt(Device, L"CountryReadbackRev", (ULONG)c.rev);
+        }
+        state = bcm_country_verdict(iso, setOk, getOk, &c);
+        BcmChanCensus(Device, Ctx, 1);   /* what the firmware holds now, applied or not */
+    } else {
+        state = cfg;
+    }
+    if (state == BCM_CC_APPLIED) {
+        Ctx->CountryIso[0] = iso[0];
+        Ctx->CountryIso[1] = iso[1];
+        BcmWriteReceiptText(Device, L"CountryApplied", (const UCHAR *)iso, 2);
+    }
+    KeMemoryBarrier();
+    InterlockedExchange(&Ctx->CountryState, (LONG)state);
+    BcmWriteReceipt(Device, L"CountryState", state);
+}
+
 static VOID BcmPreinit(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
@@ -1931,6 +2089,8 @@ static VOID BcmPreinit(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             BcmWriteReceipt(Device, L"CountryRev", (ULONG)c.rev);
         }
     }
+    if ((Ctx->StageMask & STAGE_COUNTRY) && Ctx->StageMaskFixed)   /* miniport only */
+        BcmCountryStep(Device, Ctx);
     n = bcm_iovar_build(io, cap, "event_msgs", zero, 32);
     st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 32, &fw, &rl);
     BcmStepReceipt(Device, L"EventMsgsWait", L"EventMsgsFw", st, fw);
@@ -2006,6 +2166,15 @@ NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx)
 {
+    return BcmBusEscanRunEx(Device, Ctx, Ver, TimeoutMs, FALSE, Pump, PumpCtx);
+}
+
+/* W3: Active asks for the brcmfmac active form (one wildcard SSID); it is honoured only
+ * while BcmBusCountryApplied.  Per-channel passive (DFS, CLM-passive) stays with the
+ * firmware, as with brcmfmac's single scan_type per request. */
+ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
+                       _In_ BOOLEAN Active, _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx)
+{
     const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
     UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, BCM_TAG);
     ULONG ver = Ver, ms = 0, rl = 0, sinceAbort, stale0, other0, abortAt;
@@ -2041,8 +2210,16 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
     KeMemoryBarrier();
     InterlockedExchange(&Ctx->ScanActive, 1);
     {
-        UCHAR prm[8 + 76];
-        SIZE_T pl = bcm_escan_build_id(prm, sizeof(prm), ver, syncId);
+        UCHAR prm[8 + 76 + BCM_SSID_LE_LEN];
+        BOOLEAN active = Active && BcmBusCountryApplied(Ctx);
+        SIZE_T pl;
+        if (Active && !active)
+            InterlockedIncrement(&Ctx->ScanActiveRefused);
+        if (active)
+            InterlockedIncrement(&Ctx->ScanActiveRuns);
+        BcmWriteReceipt(Device, L"ScanLastActive", active ? 1u : 0u);
+        pl = active ? bcm_escan_build_active_id(prm, sizeof(prm), ver, syncId)
+                    : bcm_escan_build_id(prm, sizeof(prm), ver, syncId);
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
     }
     t0 = KeQueryPerformanceCounter(NULL);
