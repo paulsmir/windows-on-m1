@@ -18,8 +18,11 @@
  *   1 B1  receipts only: config header, resources; no BAR access
  *   2 B2  + FLR, vendor config windows, BAR map, OTP and boot-register read
  *   3 B3  + firmware DMA boot, RTI 1/2 with the IPC context
- *   4 B4  + rings, vendor setup (calibration, PTB), Read_BD_ADDR, Read_Local_Version
- *   5 B5  + BthX child PDO (Windows Bluetooth stack), poll timer
+ *   4 B4  + rings, then ONE HCI command (Read_Local_Version_Information) and its event
+ *   5 B4b + vendor setup: calibration, PTB, Read_BD_ADDR, BD address
+ *   6 B5  + BthX child PDO (Windows Bluetooth stack), poll timer
+ * No stage below 6 starts the Windows Bluetooth stack; no stage sends a command that
+ * makes the radio transmit.
  * Receipts: REG_DWORD under the devnode's Device Parameters; never an address or blob.
  */
 #include <ntddk.h>
@@ -32,7 +35,7 @@
 #include "bcmbt_boot.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.1.0"
+#define BT_VERSION_STR L"0.0.2.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -51,7 +54,7 @@ enum {
     BTS_START = 1, BTS_RESOURCES = 2, BTS_FLR = 3, BTS_CFG = 4, BTS_MAP = 5, BTS_OTP = 6,
     BTS_PRECHECK = 7, BTS_PARAMS = 8, BTS_FILES = 9, BTS_DMA = 10, BTS_BOOT = 11,
     BTS_RTI1 = 12, BTS_RTI2 = 13, BTS_RINGS = 14, BTS_SETUP = 15, BTS_BDADDR = 16,
-    BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20,
+    BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20, BTS_RESUME = 21,
 };
 
 #define FIFO_N 64u
@@ -84,6 +87,8 @@ typedef struct BT_DEV {
     bcmbt_mem_plan Plan;
     bcmbt_rings Rings;
     BOOLEAN RingsOpen, Booted, MasterOn;
+    BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
+                                * rings may be touched (written under Lock) */
 
     WDFSPINLOCK Lock;          /* rings, FIFOs, counters */
     WDFTIMER Timer;
@@ -92,7 +97,8 @@ typedef struct BT_DEV {
     BT_FIFO *EvFifo, *AclFifo;
     WDFDEVICE Child;
 
-    LONG CmdTx, AclTx, EvRx, AclRx, Bad, Drops, TxFull, Ticks;
+    LONG CmdTx, AclTx, EvRx, AclRx, Bad, TxFull, Ticks, NotReady, Backpressure, ReadTooSmall;
+    LONG ReadEvMax, ReadAclMax;   /* largest READ_HCI output buffers seen (BthX sizing) */
 } BT_DEV, *PBT_DEV;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BT_DEV, BtGet)
 
@@ -457,12 +463,12 @@ static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMR
     if (Ctx->Stage < 2)
         return STATUS_SUCCESS;
     Ctx->Bar0 = (PUCHAR)MmMapIoSpaceEx(bar[0], len[0], PAGE_READWRITE | PAGE_NOCACHE);
+    if (Ctx->Bar0)
+        Ctx->Bar0Len = len[0];
     Ctx->Bar2 = (PUCHAR)MmMapIoSpaceEx(bar[1], len[1], PAGE_READWRITE | PAGE_NOCACHE);
-    if (!Ctx->Bar0 || !Ctx->Bar2)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    Ctx->Bar0Len = len[0];
-    Ctx->Bar2Len = len[1];
-    return STATUS_SUCCESS;
+    if (Ctx->Bar2)
+        Ctx->Bar2Len = len[1];
+    return (Ctx->Bar0 && Ctx->Bar2) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 static VOID BtConfigReceipts(_In_ PBT_DEV Ctx)
@@ -567,6 +573,8 @@ static NTSTATUS BtWindowCheck(_In_ PBT_DEV Ctx, _In_ ULONGLONG La, _In_ SIZE_T L
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS BtBindRings(_In_ PBT_DEV Ctx);
+
 static NTSTATUS BtDmaSetup(_In_ PBT_DEV Ctx)
 {
     WDF_DMA_ENABLER_CONFIG cfg;
@@ -591,8 +599,20 @@ static NTSTATUS BtDmaSetup(_In_ PBT_DEV Ctx)
     st = BtWindowCheck(Ctx, Ctx->CbLa, Ctx->Plan.total);
     if (!NT_SUCCESS(st))
         return st;
-    if (bcmbt_mem_plan_bind(&Ctx->Rings, bcmbt_layout_v1(), &Ctx->Plan, Ctx->CbVa, Ctx->CbLa) != BCMBT_OK)
-        return STATUS_CONFLICTING_ADDRESSES;
+    return BtBindRings(Ctx);
+}
+
+/* Fresh ring memory and IPC context (first boot and every re-boot).  Caller guarantees
+ * the device is not bus-mastering (BME off or before the first boot). */
+static NTSTATUS BtBindRings(_In_ PBT_DEV Ctx)
+{
+    NTSTATUS st;
+    WdfSpinLockAcquire(Ctx->Lock);
+    st = bcmbt_mem_plan_bind(&Ctx->Rings, bcmbt_layout_v1(), &Ctx->Plan, Ctx->CbVa, Ctx->CbLa) == BCMBT_OK
+             ? STATUS_SUCCESS : STATUS_CONFLICTING_ADDRESSES;
+    WdfSpinLockRelease(Ctx->Lock);
+    if (!NT_SUCCESS(st))
+        return st;
     /* poison the peripheral-info page: a change proves a device DMA write (B3 receipt) */
     RtlFillMemory(Ctx->CbVa + Ctx->Plan.periph, BCMBT_PERIPHERAL_INFO_SIZE, 0xa5);
     return bcmbt_context_build(&Ctx->Rings, Ctx->CbLa + Ctx->Plan.periph, Ctx->CbVa + Ctx->Plan.ctx) == BCMBT_OK
@@ -695,15 +715,20 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
         BtFail(Ctx, BTS_RTI2, rc);
         return STATUS_IO_TIMEOUT;
     }
+    WdfSpinLockAcquire(Ctx->Lock);
     bcmbt_control_ready(&Ctx->Rings);
     Ctx->Booted = TRUE;
+    Ctx->Live = TRUE;
+    WdfSpinLockRelease(Ctx->Lock);
     return STATUS_SUCCESS;
 }
 
 /* ---------------------------------------------------------------- B4: rings, setup */
 /* Drains every completion ring once.  Events are handed to Deliver (or dropped when
  * NULL); returns the number of entries consumed.  Caller holds Lock. */
-typedef VOID (*BT_DELIVER)(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg);
+/* Returns FALSE when the packet cannot be taken now: the entry stays on the ring and
+ * the device gets no credit back (backpressure instead of a silent drop). */
+typedef BOOLEAN (*BT_DELIVER)(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg);
 
 static ULONG BtService(_In_ PBT_DEV Ctx, _In_opt_ BT_DELIVER Deliver, _In_opt_ PVOID Arg,
                        _Out_opt_ PUCHAR LastAckRing)
@@ -726,19 +751,25 @@ static ULONG BtService(_In_ PBT_DEV Ctx, _In_opt_ BT_DELIVER Deliver, _In_opt_ P
                 c->enabled = 0;     /* corrupt shared index: stop touching the ring */
                 break;
             }
-            n++;
             if (ev.kind == BCMBT_EV_DATA && Deliver) {
                 UCHAR t = (UCHAR)(ev.xfer_ring == BCMBT_XFER_ACL_D2H ? BTHX_TYPE_ACL :
                                   ev.xfer_ring == BCMBT_XFER_HCI_D2H ? BTHX_TYPE_EVENT : 0u);
-                if (t && bcmbt_d2h_validate(t, ev.data, ev.len) == BCMBT_OK)
-                    Deliver(Ctx, t, ev.data, ev.len, Arg);
-                else if (t)
+                if (t && bcmbt_d2h_validate(t, ev.data, ev.len) == BCMBT_OK) {
+                    /* a DATA entry is decoded without side effects, so leaving it on
+                     * the ring and decoding it again next time is safe */
+                    if (!Deliver(Ctx, t, ev.data, ev.len, Arg)) {
+                        InterlockedIncrement(&Ctx->Backpressure);
+                        break;
+                    }
+                } else if (t) {
                     InterlockedIncrement(&Ctx->Bad);
+                }
             } else if (ev.kind == BCMBT_EV_BAD) {
                 InterlockedIncrement(&Ctx->Bad);
             } else if (ev.kind == BCMBT_EV_ACK && LastAckRing) {
                 *LastAckRing = ev.xfer_ring;
             }
+            n++;
             bcmbt_event_done(&Ctx->Rings, c, &ev, &k);
             BtKick(Ctx, &k);
         }
@@ -746,11 +777,18 @@ static ULONG BtService(_In_ PBT_DEV Ctx, _In_opt_ BT_DELIVER Deliver, _In_opt_ P
     return n;
 }
 
-static NTSTATUS BtSend(_In_ PBT_DEV Ctx, _In_ UCHAR XferRing, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+/* Bthx: a request from the Windows stack, allowed only with the rings open. */
+static NTSTATUS BtSend(_In_ PBT_DEV Ctx, _In_ UCHAR XferRing, _In_reads_bytes_(Len) const UCHAR *Data,
+                       _In_ ULONG Len, _In_ BOOLEAN Bthx)
 {
     bcmbt_kick k;
     int rc;
     WdfSpinLockAcquire(Ctx->Lock);
+    if (!Ctx->Live || (Bthx && !Ctx->RingsOpen)) {
+        WdfSpinLockRelease(Ctx->Lock);
+        InterlockedIncrement(&Ctx->NotReady);
+        return STATUS_DEVICE_NOT_READY;
+    }
     rc = bcmbt_xfer_enqueue(&Ctx->Rings, bcmbt_xfer_by_id(&Ctx->Rings, XferRing), Data, Len, &k);
     if (rc == BCMBT_OK) {
         BtWr(Ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_AWAKE);
@@ -766,7 +804,7 @@ static NTSTATUS BtControl(_In_ PBT_DEV Ctx, _In_reads_bytes_(BCMBT_CONTROL_MSG_S
 {
     ULONGLONG t0;
     UCHAR last = 0xff;
-    NTSTATUS st = BtSend(Ctx, BCMBT_XFER_CONTROL, Msg, BCMBT_CONTROL_MSG_SIZE);
+    NTSTATUS st = BtSend(Ctx, BCMBT_XFER_CONTROL, Msg, BCMBT_CONTROL_MSG_SIZE, FALSE);
     if (!NT_SUCCESS(st))
         return st;
     t0 = KeQueryInterruptTime();
@@ -811,7 +849,9 @@ static NTSTATUS BtOpenRings(_In_ PBT_DEV Ctx)
         }
         BtReceipt(Ctx->Device, L"RingsOpened", i + (NT_SUCCESS(st) ? 1u : 0u));
     }
+    WdfSpinLockAcquire(Ctx->Lock);
     Ctx->RingsOpen = NT_SUCCESS(st);
+    WdfSpinLockRelease(Ctx->Lock);
     return st;
 }
 
@@ -824,7 +864,7 @@ typedef struct BT_CMD_WAIT {
     ULONG Other;
 } BT_CMD_WAIT;
 
-static VOID BtDeliverSetup(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
+static BOOLEAN BtDeliverSetup(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
 {
     BT_CMD_WAIT *w = (BT_CMD_WAIT *)Arg;
     bcmbt_cmd_status s;
@@ -835,9 +875,10 @@ static VOID BtDeliverSetup(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len
         w->RetLen = (UCHAR)min(s.ret_len, sizeof(w->Ret));
         if (w->RetLen)
             RtlCopyMemory(w->Ret, s.ret, w->RetLen);
-        return;
+        return TRUE;
     }
     w->Other++;
+    return TRUE;
 }
 
 /* one HCI command during setup, synchronous (before the Windows stack exists) */
@@ -848,7 +889,7 @@ static NTSTATUS BtHciSync(_In_ PBT_DEV Ctx, _In_reads_bytes_(Len) const UCHAR *C
     NTSTATUS st;
     RtlZeroMemory(W, sizeof(*W));
     W->Opcode = Opcode;
-    st = BtSend(Ctx, BCMBT_XFER_HCI_H2D, Cmd, Len);
+    st = BtSend(Ctx, BCMBT_XFER_HCI_H2D, Cmd, Len, FALSE);
     if (!NT_SUCCESS(st))
         return st;
     InterlockedIncrement(&Ctx->CmdTx);
@@ -864,7 +905,42 @@ static NTSTATUS BtHciSync(_In_ PBT_DEV Ctx, _In_reads_bytes_(Len) const UCHAR *C
     return STATUS_IO_TIMEOUT;
 }
 
+/* B4: rings, then exactly one HCI command and its Command Complete. */
 static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
+{
+    UCHAR cmd[8];
+    BT_CMD_WAIT w;
+    NTSTATUS st;
+    int n;
+
+    RtlZeroMemory(&w, sizeof(w));
+    BtReached(Ctx, BTS_RINGS);
+    st = BtOpenRings(Ctx);
+    if (!NT_SUCCESS(st)) {
+        BtFail(Ctx, BTS_RINGS, st);
+        return st;
+    }
+    BtReached(Ctx, BTS_VERSION);
+    n = bcmbt_hci_cmd(cmd, sizeof(cmd), 0x1001, NULL, 0);   /* Read_Local_Version_Information */
+    st = n > 0 ? BtHciSync(Ctx, cmd, (ULONG)n, 0x1001, &w) : STATUS_INTERNAL_ERROR;
+    BtReceipt(Ctx->Device, L"HciCommandsSent", (ULONG)Ctx->CmdTx);
+    BtReceipt(Ctx->Device, L"VersionHciStatus", NT_SUCCESS(st) ? w.Status : 0xffu);
+    BtReceipt(Ctx->Device, L"UnexpectedEventsB4", w.Other);
+    if (NT_SUCCESS(st) && w.Status == 0 && w.RetLen >= 8) {
+        BtReceipt(Ctx->Device, L"HciVersion", w.Ret[0] | ((ULONG)w.Ret[1] << 8) | ((ULONG)w.Ret[2] << 16));
+        BtReceipt(Ctx->Device, L"LmpVersion", w.Ret[3]);
+        BtReceipt(Ctx->Device, L"Manufacturer", w.Ret[4] | ((ULONG)w.Ret[5] << 8));
+        BtReceipt(Ctx->Device, L"LmpSubversion", w.Ret[6] | ((ULONG)w.Ret[7] << 8));
+        return STATUS_SUCCESS;
+    }
+    if (NT_SUCCESS(st))
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
+    BtFail(Ctx, BTS_VERSION, st);
+    return st;
+}
+
+/* B4b: vendor setup (calibration, PTB, Read_BD_ADDR, BD address). */
+static NTSTATUS BtStage5(_In_ PBT_DEV Ctx)
 {
     PUCHAR ptb = NULL, cal = NULL, calBf = NULL, bdaddr = NULL;
     ULONG ptbLen = 0, calLen = 0, calBfLen = 0, bdLen = 0;
@@ -879,13 +955,6 @@ static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
     RtlZeroMemory(&w, sizeof(w));
     RtlZeroMemory(&plan, sizeof(plan));
     steps = 0;
-
-    BtReached(Ctx, BTS_RINGS);
-    st = BtOpenRings(Ctx);
-    if (!NT_SUCCESS(st)) {
-        BtFail(Ctx, BTS_RINGS, st);
-        return st;
-    }
 
     BtReached(Ctx, BTS_SETUP);
     st = BtLoadVerified(Ctx, L"PtbPath", L"PtbSha256", ".ptb", 64u * 1024u, L"PtbVerdict", &ptb, &ptbLen);
@@ -928,6 +997,7 @@ static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
             UCHAR wire[6];
             bcmbt_bdaddr_from_adt(bdaddr, wire);
             BtReceipt(Ctx->Device, L"BdAddrMatchesPlatform", RtlCompareMemory(wire, w.Ret, 6) == 6 ? 1u : 0u);
+            RtlSecureZeroMemory(wire, sizeof(wire));
         }
         if (rc == 1) {
             st = BtHciSync(Ctx, cmd, (ULONG)cmdLen, BCMBT_HCI_OP_VS_SET_BDADDR, &w);
@@ -942,22 +1012,9 @@ static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
     } else {
         BtFail(Ctx, BTS_SETUP, st);
     }
-    if (NT_SUCCESS(st)) {
-        BtReached(Ctx, BTS_VERSION);
-        n = bcmbt_hci_cmd(cmd, sizeof(cmd), 0x1001, NULL, 0);   /* Read_Local_Version_Information */
-        st = BtHciSync(Ctx, cmd, (ULONG)n, 0x1001, &w);
-        if (NT_SUCCESS(st) && w.Status == 0 && w.RetLen >= 8) {
-            BtReceipt(Ctx->Device, L"HciVersion", w.Ret[0] | ((ULONG)w.Ret[1] << 8) | ((ULONG)w.Ret[2] << 16));
-            BtReceipt(Ctx->Device, L"LmpVersion", w.Ret[3]);
-            BtReceipt(Ctx->Device, L"Manufacturer", w.Ret[4] | ((ULONG)w.Ret[5] << 8));
-            BtReceipt(Ctx->Device, L"LmpSubversion", w.Ret[6] | ((ULONG)w.Ret[7] << 8));
-        } else {
-            BtFail(Ctx, BTS_VERSION, NT_SUCCESS(st) ? (LONG)w.Status : st);
-            if (NT_SUCCESS(st))
-                st = STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-    }
     BtReceipt(Ctx->Device, L"UnexpectedEventsDuringSetup", w.Other);
+    BtReceipt(Ctx->Device, L"HciCommandsSent", (ULONG)Ctx->CmdTx);
+    RtlSecureZeroMemory(cmd, sizeof(cmd));
     if (ptb) ExFreePoolWithTag(ptb, BT_TAG);
     if (cal) ExFreePoolWithTag(cal, BT_TAG);
     if (calBf) ExFreePoolWithTag(calBf, BT_TAG);
@@ -971,17 +1028,16 @@ static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
 }
 
 /* ---------------------------------------------------------------- runtime (B5) */
-static VOID BtFifoPut(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+static BOOLEAN BtFifoPut(_Inout_ BT_FIFO *F, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
 {
     BT_PKT *p;
-    if (F->Count == FIFO_N || Len > sizeof(p->Data)) {
-        InterlockedIncrement(&Ctx->Drops);
-        return;
-    }
+    if (F->Count == FIFO_N || Len > sizeof(p->Data))
+        return FALSE;
     p = &F->Pkt[(F->Head + F->Count) % FIFO_N];
     p->Len = Len;
     RtlCopyMemory(p->Data, Data, Len);
     F->Count++;
+    return TRUE;
 }
 
 /* Output buffer of a pended READ_HCI (METHOD_NEITHER from a kernel-mode caller). */
@@ -995,59 +1051,72 @@ static BOOLEAN BtReadBuffer(_In_ WDFREQUEST Req, _Out_ PUCHAR *Out, _Out_ PULONG
     return WdfRequestGetRequestorMode(Req) == KernelMode && *Out != NULL;
 }
 
-static BOOLEAN BtCompleteRead(_In_ WDFQUEUE Q, _In_ UCHAR Type, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+/* Runtime delivery: every packet goes through the FIFO (no request is completed under
+ * the lock).  A full FIFO refuses the packet -> backpressure on the ring. */
+static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
 {
-    WDFREQUEST req;
-    PUCHAR out;
-    ULONG cap;
-    int n;
-    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Q, &req)))
+    UNREFERENCED_PARAMETER(Arg);
+    if (!BtFifoPut(Type == BTHX_TYPE_EVENT ? Ctx->EvFifo : Ctx->AclFifo, Data, Len))
         return FALSE;
-    if (!BtReadBuffer(req, &out, &cap) || (n = bthx_read_fill(out, cap, Type, Data, Len)) < 0) {
-        /* BthPort sizes reads for the largest packet; anything else is a contract breach */
-        WdfRequestCompleteWithInformation(req, STATUS_BUFFER_TOO_SMALL, 0);
-        return TRUE;
-    }
-    WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, (ULONG_PTR)n);
+    InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
 }
 
-static VOID BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
-{
-    UNREFERENCED_PARAMETER(Arg);
-    if (Type == BTHX_TYPE_EVENT) {
-        InterlockedIncrement(&Ctx->EvRx);
-        if (Ctx->EvFifo->Count || !BtCompleteRead(Ctx->EventQ, Type, Data, Len))
-            BtFifoPut(Ctx, Ctx->EvFifo, Data, Len);
-    } else {
-        InterlockedIncrement(&Ctx->AclRx);
-        if (Ctx->AclFifo->Count || !BtCompleteRead(Ctx->AclQ, Type, Data, Len))
-            BtFifoPut(Ctx, Ctx->AclFifo, Data, Len);
-    }
-}
+#define BT_DONE_MAX 32u
+typedef struct BT_DONE {
+    WDFREQUEST Req;
+    NTSTATUS Status;
+    ULONG_PTR Info;
+} BT_DONE;
 
-static VOID BtDrainFifo(_Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type)
+/* Under Lock: pair FIFO packets with pending reads; the requests are completed by the
+ * caller after the lock is released. */
+static ULONG BtPairFifo(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type,
+                        _Out_writes_(Max) BT_DONE *Done, _In_ ULONG Max)
 {
-    while (F->Count) {
+    ULONG n = 0;
+    while (F->Count && n < Max) {
         BT_PKT *p = &F->Pkt[F->Head];
-        if (!BtCompleteRead(Q, Type, p->Data, p->Len))
+        WDFREQUEST req;
+        PUCHAR out;
+        ULONG cap;
+        int len;
+        if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Q, &req)))
             break;
+        Done[n].Req = req;
+        if (!BtReadBuffer(req, &out, &cap) || (len = bthx_read_fill(out, cap, Type, p->Data, p->Len)) < 0) {
+            /* the packet stays queued for a correctly sized read */
+            InterlockedIncrement(&Ctx->ReadTooSmall);
+            Done[n].Status = STATUS_BUFFER_TOO_SMALL;
+            Done[n].Info = 0;
+            n++;
+            continue;
+        }
+        Done[n].Status = STATUS_SUCCESS;
+        Done[n].Info = (ULONG_PTR)len;
+        n++;
         F->Head = (F->Head + 1) % FIFO_N;
         F->Count--;
     }
+    return n;
 }
 
 static VOID BtTick(_In_ WDFTIMER Timer)
 {
     PBT_DEV ctx = BtGet(WdfTimerGetParentObject(Timer));
+    BT_DONE done[BT_DONE_MAX];
+    ULONG n = 0, i;
+
     InterlockedIncrement(&ctx->Ticks);
     WdfSpinLockAcquire(ctx->Lock);
-    if (ctx->RingsOpen) {
-        BtDrainFifo(ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT);
-        BtDrainFifo(ctx->AclFifo, ctx->AclQ, BTHX_TYPE_ACL);
+    if (ctx->Live && ctx->RingsOpen) {
         (VOID)BtService(ctx, BtDeliverRuntime, NULL, NULL);
+        n = BtPairFifo(ctx, ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT, done, BT_DONE_MAX);
+        n += BtPairFifo(ctx, ctx->AclFifo, ctx->AclQ, BTHX_TYPE_ACL, done + n, BT_DONE_MAX - n);
     }
     WdfSpinLockRelease(ctx->Lock);
+    for (i = 0; i < n; i++)
+        WdfRequestCompleteWithInformation(done[i].Req, done[i].Status, done[i].Info);
 }
 
 static VOID BtReadCanceled(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request)
@@ -1112,7 +1181,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
             st = STATUS_INVALID_PARAMETER;
             break;
         }
-        st = BtSend(ctx, (UCHAR)(type == BTHX_TYPE_COMMAND ? BCMBT_XFER_HCI_H2D : BCMBT_XFER_ACL_H2D), pkt, len);
+        st = BtSend(ctx, (UCHAR)(type == BTHX_TYPE_COMMAND ? BCMBT_XFER_HCI_H2D : BCMBT_XFER_ACL_H2D), pkt, len, TRUE);
         if (NT_SUCCESS(st)) {
             InterlockedIncrement(type == BTHX_TYPE_COMMAND ? &ctx->CmdTx : &ctx->AclTx);
             *(PULONG)out = len;
@@ -1132,6 +1201,16 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
         if (t != BTHX_TYPE_EVENT && t != BTHX_TYPE_ACL) {
             st = STATUS_INVALID_PARAMETER;
             break;
+        }
+        {   /* receipt: the read sizes BthMini really uses (MaxAclTransferInSize check) */
+            LONG *mx = t == BTHX_TYPE_EVENT ? &ctx->ReadEvMax : &ctx->ReadAclMax;
+            LONG cur = *mx;
+            while ((LONG)OutLen > cur) {
+                LONG prev = InterlockedCompareExchange(mx, (LONG)OutLen, cur);
+                if (prev == cur)
+                    break;
+                cur = prev;
+            }
         }
         st = WdfRequestForwardToIoQueue(Request, t == BTHX_TYPE_EVENT ? ctx->EventQ : ctx->AclQ);
         if (NT_SUCCESS(st))
@@ -1269,23 +1348,42 @@ static NTSTATUS BtPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDF
     return STATUS_SUCCESS;
 }
 
-static VOID BtTeardown(_In_ PBT_DEV Ctx)
+/* Host side off: nothing touches the rings after this returns (BthX writes get
+ * STATUS_DEVICE_NOT_READY, the poll does nothing). */
+static VOID BtHostStop(_In_ PBT_DEV Ctx)
 {
     if (Ctx->TimerOn) {
         WdfTimerStop(Ctx->Timer, TRUE);
         Ctx->TimerOn = FALSE;
     }
-    /* Whenever bus mastering was ever enabled (boot may have failed half way and the
-     * firmware may still run): no DMA after this point, then FLR, and only then may the
-     * caller free the DMA memory. */
+    WdfSpinLockAcquire(Ctx->Lock);
+    Ctx->Live = FALSE;
+    Ctx->RingsOpen = FALSE;
+    WdfSpinLockRelease(Ctx->Lock);
+}
+
+/* Whenever bus mastering was ever enabled (boot may have failed half way and the
+ * firmware may still run): no DMA after this point, then FLR.  Only after this may DMA
+ * memory be freed or rebound.  Called in D0 when possible (D0Exit to D3Final, resume). */
+static VOID BtDeviceStop(_In_ PBT_DEV Ctx)
+{
+    BtHostStop(Ctx);
     if (Ctx->MasterOn && Ctx->HaveBus) {
         BtCommand(Ctx, FALSE);
-        Ctx->RingsOpen = FALSE;
         Ctx->Booted = FALSE;
         if (Ctx->FlrMode)
             (VOID)BtFlr(Ctx);    /* leave the chip in ROM state for the next start */
         Ctx->MasterOn = FALSE;
     }
+    Ctx->Booted = FALSE;
+}
+
+static VOID BtTeardown(_In_ PBT_DEV Ctx)
+{
+    BtDeviceStop(Ctx);           /* normally already done in D0Exit(D3Final) */
+    WdfSpinLockAcquire(Ctx->Lock);
+    RtlZeroMemory(&Ctx->Rings, sizeof(Ctx->Rings));   /* no pointer into memory about to be freed */
+    WdfSpinLockRelease(Ctx->Lock);
 }
 
 static NTSTATUS BtRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Xlat)
@@ -1313,19 +1411,38 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
 
     if (ctx->Failed || ctx->Stage < 3 || !ctx->Bar0)
         return STATUS_SUCCESS;
-    if (ctx->Booted) {   /* return from a low-power state: wake the firmware */
-        BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_UNQUIESCE);
-        if (ctx->TimerOn == FALSE && ctx->Stage >= 5) {
-            ctx->TimerOn = TRUE;
-            WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
-        }
-        return STATUS_SUCCESS;
-    }
     UNREFERENCED_PARAMETER(Prev);
+    if (ctx->Booted) {   /* return from a low-power state */
+        ULONG bs = BtBootstage(ctx), rti = BtRti(ctx);
+        if (bs == BCMBT_BOOTSTAGE_RUNNING && rti == 2) {
+            BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_UNQUIESCE);
+            WdfSpinLockAcquire(ctx->Lock);
+            ctx->Live = TRUE;
+            ctx->RingsOpen = ctx->Stage >= 4;
+            WdfSpinLockRelease(ctx->Lock);
+            if (ctx->TimerOn == FALSE && ctx->Stage >= 6) {
+                ctx->TimerOn = TRUE;
+                WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
+            }
+            return STATUS_SUCCESS;
+        }
+        /* power was lost: firmware back in ROM, ring indices stale -> full re-boot */
+        BtReceipt(Device, L"ResumeLostFirmware", (bs << 8) | rti);
+        BtDeviceStop(ctx);       /* BME off, FLR */
+        st = BtStage2(ctx);      /* FLR resets the vendor config windows: program them again */
+        if (NT_SUCCESS(st))
+            st = BtBindRings(ctx);
+        if (!NT_SUCCESS(st)) {
+            BtFail(ctx, BTS_RESUME, st);
+            return STATUS_SUCCESS;
+        }
+    }
     st = BtStage3(ctx);
     if (NT_SUCCESS(st) && ctx->Stage >= 4)
         st = BtStage4(ctx);
-    if (NT_SUCCESS(st) && ctx->Stage >= 5) {
+    if (NT_SUCCESS(st) && ctx->Stage >= 5)
+        st = BtStage5(ctx);
+    if (NT_SUCCESS(st) && ctx->Stage >= 6) {
         ctx->TimerOn = TRUE;
         WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
     }
@@ -1340,15 +1457,24 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
         WdfTimerStop(ctx->Timer, TRUE);
         ctx->TimerOn = FALSE;
     }
-    if (ctx->Booted && Target != WdfPowerDeviceD3Final)
-        BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_QUIESCE);
+    if (Target == WdfPowerDeviceD3Final) {
+        BtDeviceStop(ctx);       /* still in D0: BME off and FLR before pci.sys powers down */
+    } else {
+        BtHostStop(ctx);
+        if (ctx->Booted)
+            BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_QUIESCE);
+    }
     BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
+    BtReceipt(Device, L"NotReadyWrites", (ULONG)ctx->NotReady);
+    BtReceipt(Device, L"RxBackpressure", (ULONG)ctx->Backpressure);
+    BtReceipt(Device, L"ReadTooSmall", (ULONG)ctx->ReadTooSmall);
+    BtReceipt(Device, L"ReadEventMaxLength", (ULONG)ctx->ReadEvMax);
+    BtReceipt(Device, L"ReadAclMaxLength", (ULONG)ctx->ReadAclMax);
     BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
     BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
     BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
     BtReceipt(Device, L"AclRx", (ULONG)ctx->AclRx);
     BtReceipt(Device, L"BadEntries", (ULONG)ctx->Bad);
-    BtReceipt(Device, L"FifoDrops", (ULONG)ctx->Drops);
     BtReceipt(Device, L"TxRingFull", (ULONG)ctx->TxFull);
     return STATUS_SUCCESS;
 }
@@ -1357,7 +1483,7 @@ static NTSTATUS BtSelfIoInit(_In_ WDFDEVICE Device)
 {
     PBT_DEV ctx = BtGet(Device);
     NTSTATUS st;
-    if (ctx->Stage < 5 || ctx->Failed || !ctx->RingsOpen)
+    if (ctx->Stage < 6 || ctx->Failed || !ctx->RingsOpen)
         return STATUS_SUCCESS;
     BtReached(ctx, BTS_CHILD);
     st = BtCreateChild(ctx);
@@ -1394,7 +1520,7 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     ctx = BtGet(dev);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = dev;
-    if (!BtParamUlong(dev, L"Stage", &ctx->Stage) || ctx->Stage == 0 || ctx->Stage > 5)
+    if (!BtParamUlong(dev, L"Stage", &ctx->Stage) || ctx->Stage == 0 || ctx->Stage > 6)
         ctx->Stage = 1;
     if (!BtParamUlong(dev, L"PollMs", &ctx->PollMs) || ctx->PollMs == 0 || ctx->PollMs > 100)
         ctx->PollMs = 2;

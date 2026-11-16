@@ -101,7 +101,7 @@ class Stager(unittest.TestCase):
         echo = [l for l in s.splitlines() if l.startswith("'")]
         self.assertTrue(all("0x" not in l for l in echo))
         with self.assertRaises(st.StageError):
-            st.stage_script(d, 6, (0, 1))
+            st.stage_script(d, 7, (0, 1))
 
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}

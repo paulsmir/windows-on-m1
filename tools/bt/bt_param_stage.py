@@ -12,7 +12,7 @@ data"), the bench stages the service Parameters the driver reads:
   Board      REG_SZ         /arm-io/wlan module-instance ("shikoku")
   FirmwarePath/PtbPath REG_SZ, FirmwareSha256/PtbSha256 REG_BINARY 32 (manifest)
   DmaWindowBase/DmaWindowLength REG_DWORD (the G3c window, WOM1_WIFI_PCIE_DMA_WINDOW)
-  Stage      REG_DWORD      bring-up stage 1..5 (one per run sheet)
+  Stage      REG_DWORD      bring-up stage 1..6 (one per run sheet)
 
 Subcommands:
   extract --adt DUMP  read a local ADT dump; store the three secrets in 0600 files under
@@ -105,8 +105,8 @@ def _bytes(name: str, data: bytes) -> list[str]:
 def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int]) -> str:
     """PowerShell for the guest; it travels on ssh stdin only.  The guest prints lengths
     and booleans, never values."""
-    if not 1 <= stage <= 5:
-        raise StageError("stage must be 1..5")
+    if not 1 <= stage <= 6:
+        raise StageError("stage must be 1..6")
     for h in (FW_SHA, PTB_SHA):
         if len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
             raise StageError("firmware hash must be 64 lower-case hex digits")
