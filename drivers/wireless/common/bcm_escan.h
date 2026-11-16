@@ -59,9 +59,24 @@ typedef struct bcm_bss {
     uint8_t channel;            /* ctl_ch, else chanspec channel */
     uint8_t band;               /* BCM_BAND_* from the D11AC chanspec band bits */
     int16_t rssi;
+    uint16_t beacon_period;     /* TU */
+    uint16_t capability;        /* 802.11 capability information */
+    uint32_t ie_off, ie_len;    /* IE range inside the bss_info record */
+    uint8_t ie_valid;           /* 0: range outside the record, ie_off/ie_len zeroed */
 } bcm_bss;
 /* One partial escan result as brcmf_cfg80211_escan_handler accepts it: buflen inside
  * datalen and >= the fixed result, bss_count == 1, bss length == buflen - 12. */
 int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out);
+
+/* W2: an 802.11 beacon frame for a WDI BSS entry (WDI_TLV_BEACON_FRAME) from one parsed
+ * escan result: with_header = 1 gives the 24-byte management header (FC beacon, DA
+ * broadcast, SA = BSSID = the BSS, seq 0) + timestamp 0 + beacon interval + capability +
+ * the firmware's IEs; with_header = 0 the frame body only.  Returns the length, 0 if it
+ * does not fit or the IE range was invalid. */
+size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *bss, uint8_t *out,
+                            size_t cap, int with_header);
+
+/* Link quality 0..100 from RSSI (dBm): 2 x (RSSI + 100), clamped. */
+uint32_t bcm_rssi_to_quality(int32_t rssi);
 
 #endif

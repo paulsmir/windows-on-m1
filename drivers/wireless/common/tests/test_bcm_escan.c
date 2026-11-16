@@ -106,6 +106,48 @@ int main(void)
         e[20] = 0x10;
         assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen - 1, &ev) != 0);
     }
+    /* W2: fixed fields, IE range and the 802.11 beacon frame built for WDI BSS entries */
+    assert(offsetof(struct bss_info, beacon) == 14 && offsetof(struct bss_info, cap) == 16);
+    assert(offsetof(struct bss_info, ie_offset) == 116 && offsetof(struct bss_info, ie_length) == 120);
+    {
+        uint8_t d[12 + BCM_BSS_INFO_LEN + 16], *bi = d + 12, f[256];
+        static const uint8_t ies[9] = {0, 4, 't', 'e', 's', 't', 3, 1, 36};
+        uint32_t buflen = 12 + BCM_BSS_INFO_LEN + sizeof(ies);
+        bcm_bss bss;
+        size_t fl;
+        memset(d, 0, sizeof(d));
+        d[0] = (uint8_t)buflen; d[10] = 1;
+        bi[4] = (uint8_t)(buflen - 12);
+        memcpy(bi + 8, "\x02\x11\x22\x33\x44\x55", 6);
+        bi[14] = 100; bi[16] = 0x31; bi[17] = 0x04;      /* beacon 100 TU, cap 0x0431 */
+        bi[18] = 4; memcpy(bi + 19, "test", 4);
+        bi[72] = 36; bi[73] = 0xd0; bi[78] = 0xc4; bi[79] = 0xff;
+        bi[116] = BCM_BSS_INFO_LEN;                     /* IEs right after the fixed part */
+        bi[120] = sizeof(ies);
+        memcpy(bi + BCM_BSS_INFO_LEN, ies, sizeof(ies));
+        assert(bcm_escan_result_parse(d, buflen, &bss) == 0);
+        assert(bss.beacon_period == 100 && bss.capability == 0x0431);
+        assert(bss.ie_valid && bss.ie_off == BCM_BSS_INFO_LEN && bss.ie_len == sizeof(ies));
+        /* full frame: FC beacon, broadcast DA, SA = BSSID = bss, then fixed fields + IEs */
+        fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), 1);
+        assert(fl == 24 + 12 + sizeof(ies));
+        assert(f[0] == 0x80 && f[1] == 0 && f[4] == 0xff && f[9] == 0xff);
+        assert(memcmp(f + 10, "\x02\x11\x22\x33\x44\x55", 6) == 0 && memcmp(f + 16, f + 10, 6) == 0);
+        assert(f[24 + 8] == 100 && f[24 + 10] == 0x31 && f[24 + 11] == 0x04);
+        assert(memcmp(f + 36, ies, sizeof(ies)) == 0);
+        /* body only */
+        fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), 0);
+        assert(fl == 12 + sizeof(ies) && f[8] == 100 && memcmp(f + 12, ies, sizeof(ies)) == 0);
+        /* IE range outside the record: the result still counts, but no frame is built */
+        bi[120] = 200;
+        assert(bcm_escan_result_parse(d, buflen, &bss) == 0 && !bss.ie_valid && bss.ie_len == 0);
+        assert(bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), 1) == 0);
+        bi[120] = sizeof(ies);
+        assert(bcm_escan_result_parse(d, buflen, &bss) == 0);
+        assert(bcm_bss_beacon_frame(d, buflen, &bss, f, 20, 1) == 0);
+        /* link quality mapping (common 2 x (RSSI + 100), clamped) */
+        assert(bcm_rssi_to_quality(-60) == 80 && bcm_rssi_to_quality(-20) == 100 && bcm_rssi_to_quality(-110) == 0);
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

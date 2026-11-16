@@ -165,6 +165,11 @@ typedef struct PROBE_BSS_ENTRY {
 #define BCM_TAG 'pmcB'
 #define PROBE_STORM_LIMIT 64
 
+/* W2: per-result hook (DISPATCH_LEVEL, from the DPC) with the escan result data of one
+ * accepted PARTIAL event; and a PASSIVE pump called every 20 ms while an escan runs. */
+typedef VOID (*PFN_BCM_SCAN_HOOK)(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCHAR *EscanData, _In_ ULONG Len);
+typedef VOID (*PFN_BCM_SCAN_PUMP)(_In_opt_ PVOID PumpCtx);
+
 typedef enum PROBE_STATUS {
     BcmNotRun = 0,
     BcmOk = 1,
@@ -242,6 +247,8 @@ typedef struct BCM_BUS {
     KEVENT ScanDone;
     ULONG ScanFinal, ScanRecords, ScanEvents, ScanParseErrors, ScanEtherType, BssCount;
     PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
+    PFN_BCM_SCAN_HOOK ScanHook;  /* NULL for the probe */
+    PVOID ScanHookCtx;
     UCHAR IntLineSaved;
     BOOLEAN IntLineValid;
 } BCM_BUS, *PBCM_BUS;
@@ -267,6 +274,9 @@ VOID BcmStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
 ULONG BcmStageMask(_In_ WDFDEVICE Device);
 NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Value);
 VOID BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
+NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG *Ver);
+ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
+                     _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
                   _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,
                   _Out_ LONG *FwStatus, _Out_ ULONG *RespLen);

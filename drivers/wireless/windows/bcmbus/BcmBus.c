@@ -901,6 +901,8 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
         return;
     }
     Ctx->ScanRecords++;
+    if (Ctx->ScanHook) /* W2: the miniport's BSS entry builder (copies, at DISPATCH) */
+        Ctx->ScanHook(Ctx->ScanHookCtx, ev.data, ev.datalen);
     for (i = 0; i < Ctx->BssCount; i++) {
         if (Ctx->Bss[i].Band == b.band && RtlCompareMemory(Ctx->Bss[i].Bssid, b.bssid, 6) == 6) {
             if (b.rssi > Ctx->Bss[i].Rssi)
@@ -1314,7 +1316,10 @@ done:
 }
 
 /* R6: one passive escan (see the rev 17 note).  Receipts are counts only. */
-static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+/* R6 / W2 shared scan primitives (extracted unchanged from rev 17 BcmScan).
+ * Prepare: scan_ver, event mask {IF, ESCAN_RESULT}, C_UP 0, SET_INFRA 1 (brcmf_feat_attach,
+ * brcmf_fweh_activate_events, brcmf_config_dongle).  *Ver = scan_ver major (1 if unsupported). */
+NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG *Ver)
 {
     const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
     UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, BCM_TAG);
@@ -1322,15 +1327,13 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     static const UCHAR zero[8] = {0};
     static const uint32_t events[2] = {BCM_E_IF, BCM_E_ESCAN_RESULT};
     LONG fw = 0;
-    ULONG rl = 0, ver = 1, ms = 0, i, k;
+    ULONG rl = 0, ver = 1;
     BOOLEAN ext;
     NTSTATUS st;
     SIZE_T n;
-    LARGE_INTEGER t0, delay, zeroWait;
-    if (!io) {
-        BcmWriteReceipt(Device, L"ScanStatus", 2);
-        return;
-    }
+    *Ver = 1;
+    if (!io)
+        return STATUS_INSUFFICIENT_RESOURCES;
     /* scan_ver (brcmf_feat_attach): struct {le16 version, le16 length, le16 major} */
     n = bcm_iovar_build(io, cap, "scan_ver", zero, 6);
     st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 6, &fw, &rl);
@@ -1357,10 +1360,28 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     io[0] = 1; io[1] = io[2] = io[3] = 0;
     st = BcmIoctl(Ctx, BCM_C_SET_INFRA, io, 4, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"InfraWait", L"InfraFw", st, fw);
-    if (ver < 1 || ver > 4) {
-        BcmWriteReceipt(Device, L"ScanStatus", 3); /* unknown scan_ver: no scan */
-        goto done;
-    }
+    *Ver = ver;
+    RtlSecureZeroMemory(io, cap);
+    ExFreePoolWithTag(io, BCM_TAG);
+    return (ver >= 1 && ver <= 4) ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+/* Run: mpc 0, passive all-channel escan (scan_ver Ver), event buffers re-posted every
+ * 20 ms until the final ESCAN_RESULT status or TimeoutMs, then mpc 1 (brcmf_do_escan).
+ * Pump (optional, PASSIVE) is called on every 20 ms tick, e.g. to flush live updates.
+ * Returns the final status (0xffffffff on timeout). */
+ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
+                     _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx)
+{
+    const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
+    UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, BCM_TAG);
+    ULONG ver = Ver, ms = 0, rl = 0;
+    LONG fw = 0;
+    NTSTATUS st;
+    SIZE_T n;
+    LARGE_INTEGER t0, delay, zeroWait;
+    if (!io)
+        return 0xffffffffu;
     /* brcmf_do_escan: mpc 0, escan, mpc 1 after the final status */
     n = bcm_iovar_build_u32(io, cap, "mpc", 0);
     st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
@@ -1379,8 +1400,10 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
     if (st == STATUS_SUCCESS && fw == 0) {
         zeroWait.QuadPart = 0;
-        for (ms = 0; ms < 15000; ms += 20) {
+        for (ms = 0; ms < TimeoutMs; ms += 20) {
             BcmPostBuffers(Ctx, 0, (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
+            if (Pump)
+                Pump(PumpCtx);
             if (KeWaitForSingleObject(&Ctx->ScanDone, Executive, KernelMode, FALSE, &zeroWait) == STATUS_SUCCESS)
                 break;
             delay.QuadPart = -20LL * 10000;
@@ -1394,6 +1417,24 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     n = bcm_iovar_build_u32(io, cap, "mpc", 1);
     st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"MpcOnWait", L"MpcOnFw", st, fw);
+
+    RtlSecureZeroMemory(io, cap);
+    ExFreePoolWithTag(io, BCM_TAG);
+    return Ctx->ScanFinal;
+}
+
+static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG ver = 1, i, k;
+    {
+        NTSTATUS pst = BcmBusScanPrepare(Device, Ctx, &ver);
+        if (pst != STATUS_SUCCESS) {
+            /* 2: no memory (as rev 17); 3: unknown scan_ver, no scan */
+            BcmWriteReceipt(Device, L"ScanStatus", pst == STATUS_INSUFFICIENT_RESOURCES ? 2u : 3u);
+            goto done;
+        }
+    }
+    (VOID)BcmBusEscanRun(Device, Ctx, ver, 15000, NULL, NULL);
 
     /* counts only */
     BcmWriteReceipt(Device, L"ScanFinalStatus", Ctx->ScanFinal);
@@ -1437,8 +1478,6 @@ static VOID BcmScan(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 done:
     RtlSecureZeroMemory(Ctx->Bss, sizeof(Ctx->Bss));
     Ctx->BssCount = 0;
-    RtlSecureZeroMemory(io, cap);
-    ExFreePoolWithTag(io, BCM_TAG);
 }
 
 /* PASSIVE_LEVEL (D0EntryPostInterruptsEnabled): the msgbuf host side, then GET_VAR "ver". */

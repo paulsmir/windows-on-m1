@@ -23,9 +23,12 @@ class MiniportW1(unittest.TestCase):
         self.assertEqual(pos, sorted(pos))
 
     def test_no_transmit_capable_or_country_action(self):
-        for forbidden in ['"escan"', '"country"', "BcmScan", "STAGE_SCAN", "WDI_TASK_SCAN:", "WDI_TASK_CONNECT:",
-                          "C_SET_SSID", '"join"', '"wsec_key"']:
+        # W2: scans only through the shared passive escan (BcmBusEscanRun, bcm_escan_build is
+        # passive by construction); still no connect, no keys, no country (gate)
+        for forbidden in ['"country"', "STAGE_SCAN", "WDI_TASK_CONNECT:", "C_SET_SSID", '"join"', '"wsec_key"',
+                          "BCM_SCANTYPE_ACTIVE", "bcm_escan_build("]:
             self.assertNotIn(forbidden, SRC, forbidden)
+        self.assertIn("BcmBusEscanRun(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS, WlanScanPump, device)", SRC)
         self.assertEqual(re.search(r"#define WLAN_BUS_STAGES (0x[0-9A-Fa-f]+)u", SRC).group(1).upper(), "0XDFF")
 
     def test_unsupported_commands_counted_and_refused(self):
@@ -35,6 +38,25 @@ class MiniportW1(unittest.TestCase):
     def test_sae_capability_recorded_not_claimed(self):
         self.assertIn('strstr((const char *)out, "sae_ext")', SRC)
         self.assertIn("dev.SAEAuthenticationSupported = FALSE;", SRC)
+
+    def test_w2_scan_contract(self):
+        # SendCommand never blocks: firmware work runs on the passive worker
+        sc = SRC[SRC.index("VOID WlanEvtSendCommand("):SRC.index("\n}\n", SRC.index("VOID WlanEvtSendCommand("))]
+        self.assertNotIn("BcmIoctl(", sc)
+        self.assertNotIn("BcmBusEscanRun(", sc)
+        for k in ("WLAN_WORK_SCAN", "WLAN_WORK_RESET", "WLAN_WORK_RADIO"):
+            self.assertIn("WlanQueueWork(Device, " + k, sc)
+        # every requested scan type is counted, and the performed scan is passive
+        for k in ("ScanReqActive", "ScanReqPassive", "ScanReqAuto", 'L"WlanScanPerformedPassive"'):
+            self.assertIn(k, SRC)
+        # live updates are unsolicited, then SCAN_COMPLETE; DOT11_RESET_COMPLETE after reset
+        self.assertIn("m->TransactionId = 0; /* unsolicited */", SRC)
+        self.assertIn("WDI_INDICATION_SCAN_COMPLETE", SRC)
+        self.assertIn("WDI_INDICATION_DOT11_RESET_COMPLETE", SRC)
+        # no SSID/BSSID ever reaches a receipt
+        for line in SRC.splitlines():
+            if "BcmWriteReceipt" in line:
+                self.assertNotRegex(line, r"->Bssid|->Frame\b|\.ssid|\.bssid|batch\[|entries\[", line)
 
     def test_mac_never_a_receipt(self):
         for line in SRC.splitlines():

@@ -121,6 +121,15 @@ int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
     out->ssid_len = bi[18] > 32u ? 32u : bi[18];
     memset(out->ssid, 0, sizeof(out->ssid));
     memcpy(out->ssid, bi + 19, out->ssid_len);
+    out->beacon_period = le16(bi + 14);
+    out->capability = le16(bi + 16);
+    out->ie_off = le16(bi + 116);
+    out->ie_len = le32(bi + 120);
+    /* an IE range outside the record is not an error for the scan count (rev 17
+     * behaviour unchanged); it only means no IEs can be passed on */
+    out->ie_valid = !(out->ie_off < BCM_BSS_INFO_LEN || out->ie_off > bilen || out->ie_len > bilen - out->ie_off);
+    if (!out->ie_valid)
+        out->ie_off = out->ie_len = 0;
     out->chanspec = le16(bi + 72);
     out->rssi = (int16_t)le16(bi + 78);
     out->channel = bi[88] ? bi[88] : (uint8_t)(out->chanspec & 0xffu);
@@ -128,4 +137,35 @@ int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
     out->band = bnd == 0x0000u ? BCM_BAND_2G : bnd == 0xc000u ? BCM_BAND_5G
               : bnd == 0x4000u ? BCM_BAND_6G : BCM_BAND_OTHER;
     return 0;
+}
+
+size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *bss, uint8_t *out,
+                            size_t cap, int with_header)
+{
+    size_t hdr = with_header ? 24u : 0u, n;
+    const uint8_t *bi;
+    if (!data || !bss || !out || !bss->ie_valid ||
+        datalen < BCM_ESCAN_RESULT_FIXED + (size_t)bss->ie_off + bss->ie_len)
+        return 0;
+    n = hdr + 12u + bss->ie_len;
+    if (n > cap)
+        return 0;
+    bi = data + BCM_ESCAN_RESULT_FIXED;
+    memset(out, 0, hdr + 12u);
+    if (with_header) {
+        out[0] = 0x80;                      /* type management, subtype beacon */
+        memset(out + 4, 0xff, 6);           /* DA broadcast */
+        memcpy(out + 10, bss->bssid, 6);    /* SA */
+        memcpy(out + 16, bss->bssid, 6);    /* BSSID */
+    }
+    put16(out + hdr + 8, bss->beacon_period);
+    put16(out + hdr + 10, bss->capability);
+    memcpy(out + hdr + 12, bi + bss->ie_off, bss->ie_len);
+    return n;
+}
+
+uint32_t bcm_rssi_to_quality(int32_t rssi)
+{
+    int32_t q = 2 * (rssi + 100);
+    return (uint32_t)(q < 0 ? 0 : q > 100 ? 100 : q);
 }

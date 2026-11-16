@@ -8,21 +8,25 @@ SRC = "".join((Path(__file__).resolve().parents[1] / "drivers/wireless/windows/b
 
 
 def body(sig):
-    i = SRC.index(sig)
+    i = SRC.index(sig, SRC.index("BcmBus implementation"))
     return SRC[i:SRC.index("\n}\n", i)]
 
 
 class Rev17(unittest.TestCase):
     def test_order(self):
-        b = body("static VOID BcmScan(")
+        # W2 split the scan into the shared primitives BcmBusScanPrepare + BcmBusEscanRun
+        b = body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRun(_In_ WDFDEVICE")
         seq = ['"scan_ver"', '"event_msgs_ext", zero, 4', "BCM_C_UP", "BCM_C_SET_INFRA",
                '"mpc", 0', '"escan"', "BcmPostBuffers(Ctx, 0", '"mpc", 1']
         pos = [b.index(t) for t in seq]
         self.assertEqual(pos, sorted(pos))
         self.assertNotIn('"country"', b.split('"escan"')[0].split("scan_ver")[1])
+        self.assertIn("BcmBusScanPrepare(Device, Ctx, &ver)", body("static VOID BcmScan("))
+        self.assertIn("BcmBusEscanRun(Device, Ctx, ver, 15000, NULL, NULL)", body("static VOID BcmScan("))
 
     def test_receipts_counts_only(self):
-        b = body("static VOID BcmScan(") + body("static VOID BcmScanEvent(")
+        b = (body("static VOID BcmScan(") + body("static VOID BcmScanEvent(") +
+             body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRun(_In_ WDFDEVICE"))
         for line in b.splitlines():
             if "BcmWriteReceipt" in line:
                 self.assertNotRegex(line, r"[Ss]sid|Bssid|bssid|ev\.data|\bb\.", line)
