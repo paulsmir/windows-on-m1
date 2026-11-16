@@ -1074,7 +1074,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
     while (pr->NextIndex != pr->EndIndex) {
         UINT32 idx = pr->NextIndex;
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, idx);
-        bcm_tx_frame t;
+        bcm_tx_frame t = {};
         PUCHAR bounce;
         ULONG slot, total = 0, k;
         BOOLEAN open, tooBig = FALSE;
