@@ -101,6 +101,29 @@ class AppleIspContract(unittest.TestCase):
             with self.assertRaises(KeyError):
                 gen.patch_aml(aml, {}, c["_sentinels"])
 
+    def test_mu_patch_carries_current_shared_files(self):
+        """drivers/webcam/mu/mu-camera-isp.patch adds copies of shared code and
+        the generated ASL; they must equal the repository files."""
+        patch = (WEBCAM / "mu/mu-camera-isp.patch").read_text()
+        added, current = {}, None
+        for line in patch.splitlines():
+            if line.startswith("+++ "):
+                current = line.split()[1].split("/")[-1]
+                added[current] = []
+            elif current and line.startswith("+") and not line.startswith("+++"):
+                added[current].append(line[1:])
+        wanted = {
+            "apple_isp.h": WEBCAM / "protocol/include/apple_isp.h",
+            "aisp_types.h": WEBCAM / "protocol/include/aisp_types.h",
+            "aisp_internal.h": WEBCAM / "protocol/src/aisp_internal.h",
+            "aisp_icfg.c": WEBCAM / "protocol/src/aisp_icfg.c",
+            "aisp_fwabi.c": WEBCAM / "protocol/src/aisp_fwabi.c",
+            "J313AppleIsp.asl.inc": WEBCAM / "acpi/J313AppleIsp.asl.inc",
+        }
+        for name, path in wanted.items():
+            self.assertIn(name, added, name)
+            self.assertEqual("\n".join(added[name]), path.read_text().rstrip("\n"), name)
+
     def test_loader_rejects_bad_tables(self):
         base = json.loads(self.paths[0].read_text())
         cases = []

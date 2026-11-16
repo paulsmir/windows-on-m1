@@ -220,6 +220,8 @@ uint32_t aisp_ps_offset(const struct aisp_soc *soc, uint32_t n);
 /* Every layout that changes with the OS firmware version (src/aisp_fwabi.c). */
 int aisp_fw_heap_top(const struct aisp_soc *soc, enum aisp_os_fw fw, uint64_t *heap_top);
 bool aisp_fw_setfile_load64(enum aisp_os_fw fw);
+/* ADT /chosen "firmware-version" (iBoot build string) -> OS firmware. */
+int aisp_fw_from_iboot(const char *iboot, enum aisp_os_fw *fw);
 
 /* --------------------------------------------------- sensor tables ----- */
 struct aisp_preset {
@@ -274,6 +276,13 @@ struct aisp_machine {
 /* Rejects a bad magic/version, any surviving sentinel, unaligned or
  * overlapping segments, segments inside guest RAM, unknown versions. */
 int aisp_machine_decode(const uint8_t *buf, size_t len, struct aisp_machine *out);
+
+/* Platform-firmware side (src/aisp_icfg.c): fill the seven boot fields of
+ * the ICFG buffer inside an AML table, all or nothing. */
+#define AISP_ADT_SEGMENT_SIZE        32u
+#define AISP_ICFG_BOOT_FIELDS        7u
+int aisp_adt_segments(const uint8_t *prop, size_t len, struct aisp_segment seg[2]);
+int aisp_icfg_patch(uint8_t *aml, size_t len, const struct aisp_segment seg[2], enum aisp_os_fw fw);
 
 /* ------------------------------------------------------------ IOVA plan -- */
 /* Values the firmware publishes in GPIO0..4 after stage 1. */

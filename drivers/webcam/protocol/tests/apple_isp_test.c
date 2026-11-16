@@ -228,6 +228,58 @@ static void test_machine_contract(void)
     CHECK(aisp_soc_lookup(0x6000) == NULL); /* unported SoC: fail closed */
 }
 
+static void test_icfg_patch(void)
+{
+    /* An AML-like blob: junk, the generated ICFG buffer, junk. */
+    const uint8_t gen[AISP_MACHINE_SIZE] = TEST_MACHINE_ICFG;
+    uint8_t aml[0x200], copy[0x200];
+    for (size_t i = 0; i < sizeof(aml); i++)
+        aml[i] = (uint8_t)(i * 7 + 3);
+    memcpy(aml + 0x40, gen, sizeof(gen));
+    memcpy(copy, aml, sizeof(aml));
+
+    /* ADT segment-ranges as iBoot writes them (m1n1 struct adt_segment_ranges). */
+    uint8_t adt[2 * AISP_ADT_SEGMENT_SIZE] = {0};
+    for (unsigned i = 0; i < 2; i++) {
+        put64(adt + 32 * i, ref_seg[i].phys);
+        put64(adt + 32 * i + 8, ref_seg[i].iova);
+        put64(adt + 32 * i + 16, 0);
+        for (int k = 0; k < 4; k++)
+            adt[32 * i + 24 + k] = (uint8_t)(ref_seg[i].size >> (8 * k));
+    }
+    struct aisp_segment seg[2];
+    CHECK(aisp_adt_segments(adt, sizeof(adt), seg) == AISP_OK);
+    CHECK(seg[0].phys == ref_seg[0].phys && seg[1].iova == ref_seg[1].iova && seg[1].size == ref_seg[1].size);
+    CHECK(aisp_adt_segments(adt, 32, seg) == AISP_E_FORMAT);
+    CHECK(aisp_adt_segments(adt, sizeof(adt) - 4, seg) == AISP_E_FORMAT);
+
+    enum aisp_os_fw fw;
+    CHECK(aisp_fw_from_iboot("iBoot-8422.141.2", &fw) == AISP_OK && fw == AISP_OS_FW_13_5);
+    CHECK(aisp_fw_from_iboot("iBoot-8422.141.2.700.1", &fw) == AISP_OK && fw == AISP_OS_FW_13_5);
+    CHECK(aisp_fw_from_iboot("iBoot-7459.101.3", &fw) == AISP_OK && fw == AISP_OS_FW_12_3);
+    CHECK(aisp_fw_from_iboot("iBoot-7459.121.3", &fw) == AISP_OK && fw == AISP_OS_FW_12_4);
+    CHECK(aisp_fw_from_iboot("iBoot-8422.141", &fw) == AISP_E_REVISION);   /* prefix only */
+    CHECK(aisp_fw_from_iboot("iBoot-8422.141.2x", &fw) == AISP_E_REVISION);
+    CHECK(aisp_fw_from_iboot("iBoot-11881.1.1", &fw) == AISP_E_REVISION);  /* 15.0: no ISP ABI data */
+
+    CHECK(aisp_icfg_patch(aml, sizeof(aml), seg, AISP_OS_FW_13_5) == AISP_OK);
+    struct aisp_machine m;
+    CHECK(aisp_machine_decode(aml + 0x40, AISP_MACHINE_SIZE, &m) == AISP_OK);
+    CHECK(m.seg[0].phys == ref_seg[0].phys && m.seg[1].size == ref_seg[1].size && m.fw == AISP_OS_FW_13_5);
+    CHECK(memcmp(aml, copy, 0x40) == 0 && memcmp(aml + 0xc8, copy + 0xc8, sizeof(aml) - 0xc8) == 0);
+    /* Already patched: nothing left to patch, table unchanged. */
+    memcpy(copy, aml, sizeof(aml));
+    CHECK(aisp_icfg_patch(aml, sizeof(aml), seg, AISP_OS_FW_13_5) == AISP_E_FORMAT);
+    CHECK(memcmp(aml, copy, sizeof(aml)) == 0);
+    /* A duplicated sentinel: all or nothing, the first copy stays a sentinel. */
+    memcpy(aml + 0x40, gen, sizeof(gen));
+    memcpy(aml + 0x140, gen + 0x50, 8);
+    memcpy(copy, aml, sizeof(aml));
+    CHECK(aisp_icfg_patch(aml, sizeof(aml), seg, AISP_OS_FW_13_5) == AISP_E_FORMAT);
+    CHECK(memcmp(aml, copy, sizeof(aml)) == 0);
+    CHECK(aisp_icfg_patch(aml, sizeof(aml), seg, AISP_OS_FW_UNKNOWN) == AISP_E_ARG);
+}
+
 static void test_allocator_and_sharedmalloc(void)
 {
     struct aisp_iova_alloc a;
@@ -827,6 +879,7 @@ int main(void)
     test_chan_table();
     test_plan_and_bootargs();
     test_machine_contract();
+    test_icfg_patch();
     test_allocator_and_sharedmalloc();
     test_buffers_and_frames();
     test_commands();
