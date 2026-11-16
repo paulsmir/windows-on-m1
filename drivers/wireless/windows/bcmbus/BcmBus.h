@@ -279,11 +279,18 @@ typedef struct BCM_BUS {
     volatile LONG ScanActiveRuns, ScanActiveRefused;
     /* W5: association (bus side).  EAPOL drain under FlowLock; key bytes never stored here */
     bcm_eapol_pend Eapol;
-    UCHAR TxEapol[BCM_TX_POOL];      /* slot carries an EAPOL frame (TX_STATUS -> drain) */
+    UCHAR TxEapol[BCM_TX_POOL];      /* 0, or 0x80 | EAPOL-Key class (TX_STATUS -> drain, trace) */
     LONG JoinVer;                    /* -2 not queried, -1 unknown (refused), 0 / 1 */
     BOOLEAN EventMsgsExt;            /* BcmBusScanPrepare's choice, reused for the link mask */
     volatile LONG ConnectRuns, ConnectRefused, KeysSet, KeysFailed, EapolDrainTimeouts;
     LONG ConnectStepLast, ConnectFwLast, KeyFwLast, DisassocFwLast;
+    /* 0.1.17.0 (EXP2545): handshake state (under FlowLock) and the ordered handshake trace
+     * (KTraceLock, always taken last); classes, codes and milliseconds only */
+    bcm_hs Hs;
+    bcm_ktrace KTrace;
+    KSPIN_LOCK KTraceLock;
+    ULONGLONG KTraceT0;
+    volatile LONG KDataTx, KDataRxU, KDataRxM, M4Holds, M4HoldTimeouts, TxStatusNonZero;
     /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
     volatile LONG ScanActive;
     KEVENT ScanDone;
@@ -437,6 +444,15 @@ NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
                        _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
                        _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw);
 NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw);
+/* 0.1.17.0 (EXP2545).  Trace: IRQL <= DISPATCH, one event (BCM_KT_*).  TraceReset: at the
+ * start of every connect (trace, handshake state, first-data flags).  M4Hold: PASSIVE,
+ * before a pairwise key: when message 3 was received and its message 4 not yet posted,
+ * wait (<= BCM_M4_HOLD_MS, inside the 1 s OID_WDI_SET_ADD_CIPHER_KEYS budget together with
+ * the EAPOL drain) for that post; 0 not needed, 1 released by the M4 post, 2 timeout. */
+#define BCM_M4_HOLD_MS 400u
+VOID BcmBusTrace(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Cls, _In_ USHORT Aux);
+VOID BcmBusTraceReset(_In_ PBCM_BUS Ctx);
+ULONG BcmBusM4Hold(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw);
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
 /* the firmware's current chanspec (GET "chanspec"): after link-up, the bandwidth it negotiated */

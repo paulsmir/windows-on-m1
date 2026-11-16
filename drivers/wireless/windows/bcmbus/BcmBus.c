@@ -1197,6 +1197,53 @@ USHORT BcmFlowFind(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _Out_ B
     return f;
 }
 
+/* 0.1.17.0: ordered handshake trace (classes, codes, ms since the connect only) */
+VOID BcmBusTrace(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Cls, _In_ USHORT Aux)
+{
+    KIRQL irql;
+    ULONGLONG ms;
+    KeAcquireSpinLock(&Ctx->KTraceLock, &irql);
+    ms = (KeQueryInterruptTime() - Ctx->KTraceT0) / 10000ull;
+    bcm_ktrace_add(&Ctx->KTrace, Kind, Cls, Aux, ms > 0xffffffffull ? 0xffffffffu : (uint32_t)ms);
+    KeReleaseSpinLock(&Ctx->KTraceLock, irql);
+}
+
+VOID BcmBusTraceReset(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    bcm_hs_init(&Ctx->Hs);
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    KeAcquireSpinLock(&Ctx->KTraceLock, &irql);
+    bcm_ktrace_init(&Ctx->KTrace);
+    Ctx->KTraceT0 = KeQueryInterruptTime();
+    KeReleaseSpinLock(&Ctx->KTraceLock, irql);
+    InterlockedExchange(&Ctx->KDataTx, 0);
+    InterlockedExchange(&Ctx->KDataRxU, 0);
+    InterlockedExchange(&Ctx->KDataRxM, 0);
+}
+
+/* DPC: one received 802.3 frame -> EAPOL-Key class (handshake state + trace), or the first
+ * unicast / multicast data frame of the connect */
+static VOID BcmTraceRx(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *Va, _In_ ULONG Len)
+{
+    if (Len < BCM_ETH_HLEN)
+        return;
+    if (Va[12] == 0x88 && Va[13] == 0x8e) {
+        ULONG cls = bcm_eapol_key_class(Va + BCM_ETH_HLEN, Len - BCM_ETH_HLEN);
+        KIRQL irql;
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        bcm_hs_on_rx(&Ctx->Hs, cls);
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        BcmBusTrace(Ctx, BCM_KT_RX_EAPOL, cls, 0);
+    } else if (Va[0] & 1u) {
+        if (InterlockedCompareExchange(&Ctx->KDataRxM, 1, 0) == 0)
+            BcmBusTrace(Ctx, BCM_KT_DATA_RX, 2, 0);
+    } else if (InterlockedCompareExchange(&Ctx->KDataRxU, 1, 0) == 0) {
+        BcmBusTrace(Ctx, BCM_KT_DATA_RX, 1, 0);
+    }
+}
+
 /* DPC: one D2H data ring (RX_COMPLETE or TX_COMPLETE) */
 static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
 {
@@ -1230,6 +1277,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                     InterlockedIncrement(&Ctx->RxMonitor);     /* monitor frames: not configured */
                 } else {
                     InterlockedAdd64(&Ctx->RxBytes, d.data_len);
+                    BcmTraceRx(Ctx, Ctx->DataVa + (SIZE_T)buf * BCM_RX_BUF_LEN + BCM_RX_HEADROOM + off, d.data_len);
                     if (Ctx->RxHook)
                         keep = Ctx->RxHook(Ctx->DataHookCtx, buf,
                                            Ctx->DataVa + (SIZE_T)buf * BCM_RX_BUF_LEN + BCM_RX_HEADROOM + off,
@@ -1246,12 +1294,14 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
             void *pkt = NULL;
             KIRQL irql;
             int rc;
+            UCHAR ek = 0;
             USHORT flow = bcm_flow_from_ring_id(&Ctx->Flows, d.flow_ring_id);
             KeAcquireSpinLock(&Ctx->FlowLock, &irql);
             {
                 uint64_t slot = 0;
                 rc = d.request_id ? bcm_pktid_take(&Ctx->TxIds, d.request_id - 1u, &pkt, &slot, NULL) : -1;
                 if (rc == 0 && slot < BCM_TX_POOL) {
+                    ek = Ctx->TxEapol[slot];
                     bcm_eapol_on_done(&Ctx->Eapol, Ctx->TxEapol[slot]);
                     Ctx->TxEapol[slot] = 0;
                 }
@@ -1263,6 +1313,10 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 InterlockedIncrement(&Ctx->TxBadId);
             } else {
                 InterlockedIncrement(&Ctx->TxStatus);
+                if (d.tx_status)
+                    InterlockedIncrement(&Ctx->TxStatusNonZero);
+                if (ek)
+                    BcmBusTrace(Ctx, BCM_KT_TX_STATUS, ek & 0x7fu, d.tx_status);
                 if (Ctx->TxStatusHook)
                     Ctx->TxStatusHook(Ctx->DataHookCtx, pkt, flow, d.tx_status);
             }
@@ -1421,6 +1475,8 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     bcm_mb_ring *fr;
     uint32_t id;
     ULONGLONG la;
+    ULONG ekls = 0;
+    int eapol;
     /* W3 gate: nothing is transmitted before the configured country is applied and read back */
     if (!BcmBusCountryApplied(Ctx)) {
         InterlockedIncrement(&Ctx->TxCountryRefused);
@@ -1447,7 +1503,13 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
         return STATUS_DEVICE_BUSY;
     }
     /* W5: EAPOL in flight is drained before any key install (brcmf pend_8021x_cnt) */
-    Ctx->TxEapol[Slot] = (UCHAR)bcm_eapol_on_post(&Ctx->Eapol, (uint16_t)(((unsigned)EthHdr[12] << 8) | EthHdr[13]));
+    eapol = bcm_eapol_on_post(&Ctx->Eapol, (uint16_t)(((unsigned)EthHdr[12] << 8) | EthHdr[13]));
+    if (eapol) {
+        /* 0.1.17.0: the class of the frame (payload starts at the 802.1X header) */
+        ekls = bcm_eapol_key_class(Ctx->DataVa + BCM_DATA_TX_OFF + (SIZE_T)Slot * BCM_RX_BUF_LEN + Off, DataLen);
+        bcm_hs_on_tx(&Ctx->Hs, ekls);
+    }
+    Ctx->TxEapol[Slot] = eapol ? (UCHAR)(0x80u | ekls) : 0;
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit(fr, 1);
@@ -1456,6 +1518,10 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     InterlockedIncrement(&Ctx->TxPosted);
+    if (eapol)
+        BcmBusTrace(Ctx, BCM_KT_TX_EAPOL, ekls, 0);
+    else if (InterlockedCompareExchange(&Ctx->KDataTx, 1, 0) == 0)
+        BcmBusTrace(Ctx, BCM_KT_DATA_TX, 0, 0);
     return STATUS_SUCCESS;
 }
 
@@ -1564,6 +1630,7 @@ NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
         return STATUS_INVALID_DEVICE_STATE;
     }
     InterlockedIncrement(&Ctx->ConnectRuns);
+    BcmBusTraceReset(Ctx);
     ver = BcmJoinVersion(Ctx);
     BcmWriteReceipt(Device, L"JoinVersion", (ULONG)ver);
     if (ver < 0) {
@@ -1621,9 +1688,10 @@ out:
 NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw)
 {
     LARGE_INTEGER d;
-    ULONG ms;
+    ULONG ms, kind = bcm_wsec_key_kind(Key, BCM_WSEC_KEY_LEN);
     KIRQL irql;
     NTSTATUS st;
+    BOOLEAN drainTimeout = FALSE, ok;
     *Fw = 0;
     if (!BcmBusCountryApplied(Ctx)) {
         InterlockedIncrement(&Ctx->KeysFailed);
@@ -1640,6 +1708,7 @@ NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN)
             break;
         if (ms >= 1000) {
             InterlockedIncrement(&Ctx->EapolDrainTimeouts);
+            drainTimeout = TRUE;
             break;
         }
         KeDelayExecutionThread(KernelMode, FALSE, &d);
@@ -1647,11 +1716,45 @@ NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN)
     st = BcmSetVarBuf(Ctx, "wsec_key", Key, BCM_WSEC_KEY_LEN, Fw);
     BcmScrubIoctlBuffers(Ctx);
     Ctx->KeyFwLast = *Fw;
-    if (st == STATUS_SUCCESS && *Fw == 0)
+    ok = st == STATUS_SUCCESS && *Fw == 0;
+    if (ok)
         InterlockedIncrement(&Ctx->KeysSet);
     else
         InterlockedIncrement(&Ctx->KeysFailed);
-    return (st == STATUS_SUCCESS && *Fw == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    /* aux: drain ms (<= 0x3fff) | 0x4000 drain timeout | 0x8000 refused by the firmware */
+    BcmBusTrace(Ctx, BCM_KT_KEY, kind,
+                (USHORT)((ms > 0x3fffu ? 0x3fffu : ms) | (drainTimeout ? 0x4000u : 0u) | (ok ? 0u : 0x8000u)));
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+ULONG BcmBusM4Hold(_In_ PBCM_BUS Ctx)
+{
+    LARGE_INTEGER d;
+    ULONG ms;
+    KIRQL irql;
+    int hold;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    hold = bcm_hs_hold_pairwise(&Ctx->Hs);
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    if (!hold)
+        return 0;
+    InterlockedIncrement(&Ctx->M4Holds);
+    d.QuadPart = -10LL * 10000;
+    for (ms = 0;; ms += 10) {
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        hold = bcm_hs_hold_pairwise(&Ctx->Hs);
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        if (!hold) {
+            BcmBusTrace(Ctx, BCM_KT_HOLD, 1, (USHORT)(ms + 10));
+            return 1;
+        }
+        if (ms + 10 >= BCM_M4_HOLD_MS) {
+            InterlockedIncrement(&Ctx->M4HoldTimeouts);
+            BcmBusTrace(Ctx, BCM_KT_HOLD, 2, (USHORT)(ms + 10));
+            return 2;
+        }
+    }
 }
 
 NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw)
@@ -1734,6 +1837,24 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"EapolTxDone", Ctx->Eapol.done);
     BcmWriteReceipt(Device, L"EapolTxUnderflow", Ctx->Eapol.underflow);
     BcmWriteReceipt(Device, L"EapolDrainTimeouts", (ULONG)Ctx->EapolDrainTimeouts);
+    BcmWriteReceipt(Device, L"M4Holds", (ULONG)Ctx->M4Holds);
+    BcmWriteReceipt(Device, L"M4HoldTimeouts", (ULONG)Ctx->M4HoldTimeouts);
+    BcmWriteReceipt(Device, L"TxStatusNonZero", (ULONG)Ctx->TxStatusNonZero);
+    {
+        /* 8 bytes per event {kind, class, aux, ms}: classes and codes only */
+        bcm_ktrace_ent e[BCM_KTRACE_MAX];
+        ULONG n, dropped;
+        KIRQL irql;
+        KeAcquireSpinLock(&Ctx->KTraceLock, &irql);
+        n = Ctx->KTrace.n;
+        dropped = Ctx->KTrace.dropped;
+        RtlCopyMemory(e, Ctx->KTrace.e, sizeof(e));
+        KeReleaseSpinLock(&Ctx->KTraceLock, irql);
+        BcmWriteReceipt(Device, L"EapolTraceN", n);
+        BcmWriteReceipt(Device, L"EapolTraceDropped", dropped);
+        if (n)
+            BcmWriteReceiptBinary(Device, L"EapolTrace", (PVOID)e, n * (ULONG)sizeof(e[0]));
+    }
     /* counts only: no frame bytes, no addresses */
     BcmWriteReceipt(Device, L"CountryState", (ULONG)InterlockedCompareExchange(&Ctx->CountryState, 0, 0));
     BcmWriteReceipt(Device, L"TxCountryRefused", (ULONG)InterlockedCompareExchange(&Ctx->TxCountryRefused, 0, 0));
@@ -3148,6 +3269,9 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
     KeInitializeSpinLock(&Ctx->CtrlLock);
     KeInitializeSpinLock(&Ctx->RxLock);
     KeInitializeSpinLock(&Ctx->FlowLock);
+    KeInitializeSpinLock(&Ctx->KTraceLock);
+    bcm_hs_init(&Ctx->Hs);
+    bcm_ktrace_init(&Ctx->KTrace);
     KeInitializeEvent(&Ctx->FlowDone, NotificationEvent, FALSE);
     for (cpu = 0; cpu < 2; cpu++) {
         KeInitializeDpc(&Ctx->GuardDpc[cpu], BcmGuardDpc, Ctx);

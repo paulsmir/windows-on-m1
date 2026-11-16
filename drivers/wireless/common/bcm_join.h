@@ -127,4 +127,49 @@ enum { BCM_RX_DROP = 0, BCM_RX_HOLD = 1, BCM_RX_DELIVER = 2 };
 uint32_t bcm_rx_gate(int associated, int early_open, uint32_t pending, uint32_t hold_max);
 int bcm_rx_may_indicate(int associated);
 
+/* 0.1.17.0 (EXP2545).  EAPOL-Key class of a frame that starts at the 802.1X header
+ * (version, type 3 = Key, length, descriptor, key information).  Key-information bits
+ * (IEEE 802.11-2020 12.7.2): Pairwise 0x0008, Ack 0x0080, MIC 0x0100, Secure 0x0200.
+ * Pairwise: Ack without MIC = M1, Ack with MIC = M3, MIC without Ack = M4 when Secure is set
+ * or the key data is empty (16-byte MIC layout, length at offset 97), otherwise M2.
+ * Group: Ack = G1, else G2.  Classification only: no byte of the frame is kept. */
+enum { BCM_EK_NONE = 0, BCM_EK_M1 = 1, BCM_EK_M2 = 2, BCM_EK_M3 = 3, BCM_EK_M4 = 4,
+       BCM_EK_G1 = 5, BCM_EK_G2 = 6, BCM_EK_OTHER = 7 };
+uint32_t bcm_eapol_key_class(const uint8_t *p, size_t len);
+
+/* M4 hold: the pairwise key must not reach the firmware between message 3 and the post of
+ * message 4 (the firmware encrypts every unicast frame once the pairwise key is set, and
+ * the msgbuf TX post has no per-frame exemption in brcmfmac).  M1/M3 re-arm, M4 posts
+ * release; a group class (G1) ends the pairwise phase. */
+typedef struct bcm_hs {
+    uint32_t last_rx, m4_posted;
+} bcm_hs;
+void bcm_hs_init(bcm_hs *h);
+void bcm_hs_on_rx(bcm_hs *h, uint32_t cls);
+void bcm_hs_on_tx(bcm_hs *h, uint32_t cls);
+int bcm_hs_hold_pairwise(const bcm_hs *h);
+
+/* Ordered handshake trace: the first BCM_KTRACE_MAX events after a connect (counts, classes,
+ * codes and milliseconds only). */
+enum { BCM_KT_LINK_UP = 1, BCM_KT_RX_EAPOL = 2, BCM_KT_TX_EAPOL = 3, BCM_KT_TX_EXEMPT = 4,
+       BCM_KT_TX_STATUS = 5, BCM_KT_KEY = 6, BCM_KT_HOLD = 7, BCM_KT_DATA_TX = 8,
+       BCM_KT_DATA_RX = 9, BCM_KT_LINK_DOWN = 10, BCM_KT_ASSOC_RESULT = 11 };
+/* BCM_KT_KEY cls */
+enum { BCM_KT_KEY_PAIRWISE = 1, BCM_KT_KEY_GROUP = 2, BCM_KT_KEY_DELETE = 3 };
+#define BCM_KTRACE_MAX 32u
+typedef struct bcm_ktrace_ent {
+    uint8_t kind, cls;
+    uint16_t aux;
+    uint32_t ms;
+} bcm_ktrace_ent;
+typedef struct bcm_ktrace {
+    uint32_t n, dropped;
+    bcm_ktrace_ent e[BCM_KTRACE_MAX];
+} bcm_ktrace;
+void bcm_ktrace_init(bcm_ktrace *t);
+void bcm_ktrace_add(bcm_ktrace *t, uint32_t kind, uint32_t cls, uint16_t aux, uint32_t ms);
+/* kind of a built brcmf_wsec_key_le: BCM_KT_KEY_DELETE (len 0), _PAIRWISE (ea set), _GROUP;
+ * 0 when too short */
+uint32_t bcm_wsec_key_kind(const uint8_t *k, size_t len);
+
 #endif

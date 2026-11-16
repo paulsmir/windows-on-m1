@@ -42,7 +42,8 @@ class W5Connect(unittest.TestCase):
         sv = body(BUS, "static NTSTATUS BcmSetVarBuf(")
         self.assertIn("RtlSecureZeroMemory(io, n);", sv)
         # EAPOL tagged per slot at post, released at TX_STATUS
-        self.assertIn("Ctx->TxEapol[Slot] = (UCHAR)bcm_eapol_on_post(", BUS)
+        self.assertIn("eapol = bcm_eapol_on_post(", BUS)
+        self.assertIn("Ctx->TxEapol[Slot] = eapol ? (UCHAR)(0x80u | ekls) : 0;", BUS)
         self.assertIn("bcm_eapol_on_done(&Ctx->Eapol, Ctx->TxEapol[slot]);", BUS)
 
     def test_key_material_paths(self):
@@ -194,6 +195,30 @@ class W5Connect(unittest.TestCase):
         self.assertIn("#define BCM_ASSOC_INFO_MAX 512u", BUS)
         self.assertIn('L"WlanAssocIesStep"', MP)
         self.assertIn('L"WlanAssocIesFw"', MP)
+
+    def test_m4_hold_and_trace(self):
+        # 0.1.17.0 (EXP2545): the pairwise key waits for the M4 post (bounded), then the drain
+        dk = body(MP, "static VOID WlanDoKeys(")
+        self.assertLess(dk.index("BcmBusM4Hold(bus);"), dk.index("BcmBusSetKey(bus, kb, &fw)"))
+        self.assertIn("if (!k->K[i].Delete && k->K[i].HasPeer) {", dk)
+        self.assertEqual(MP.count("BcmBusM4Hold("), 1)
+        hold = body(BUS, "ULONG BcmBusM4Hold(")
+        self.assertIn("bcm_hs_hold_pairwise(&Ctx->Hs)", hold)
+        self.assertIn("ms + 10 >= BCM_M4_HOLD_MS", hold)
+        self.assertRegex((W / "windows/bcmbus/BcmBus.h").read_text(), r"#define BCM_M4_HOLD_MS 400u")
+        # handshake state follows the frames: RX in the DPC, TX at post (under FlowLock)
+        tx = body(BUS, "NTSTATUS BcmTxPost(")
+        self.assertLess(tx.index("KeAcquireSpinLock(&Ctx->FlowLock"), tx.index("bcm_hs_on_tx(&Ctx->Hs, ekls);"))
+        self.assertLess(tx.index("bcm_hs_on_tx(&Ctx->Hs, ekls);"), tx.index("BcmRingBell(") if "BcmRingBell(" in tx else tx.index("BcmPcie2Wr("))
+        rx = body(BUS, "static VOID BcmTraceRx(")
+        self.assertIn("bcm_hs_on_rx(&Ctx->Hs, cls);", rx)
+        self.assertIn("BcmBusTraceReset(Ctx);", body(BUS, "NTSTATUS BcmBusConnect("))
+        # trace points: key (with drain result), TX status (code), exemption, link, result
+        self.assertIn("BcmBusTrace(Ctx, BCM_KT_KEY, kind,", body(BUS, "NTSTATUS BcmBusSetKey("))
+        self.assertIn("BcmBusTrace(Ctx, BCM_KT_TX_STATUS, ek & 0x7fu, d.tx_status);", BUS)
+        self.assertIn("BCM_KT_TX_EXEMPT", MP)
+        self.assertIn("BCM_KT_ASSOC_RESULT", MP)
+        self.assertIn('BcmWriteReceiptBinary(Device, L"EapolTrace", (PVOID)e, n * (ULONG)sizeof(e[0]));', BUS)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")

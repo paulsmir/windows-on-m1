@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 16u
+#define WLAN_VERSION 17u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -811,6 +811,8 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
     InterlockedExchange(&w->LinkEventType, (LONG)Ev->event_type);
     InterlockedExchange(&w->LinkStatus, (LONG)Ev->status);
     InterlockedExchange(&w->LinkReason, (LONG)Ev->reason);
+    BcmBusTrace(BcmBusGetContext(device), cls == BCM_LINK_UP ? BCM_KT_LINK_UP : BCM_KT_LINK_DOWN,
+                (ULONG)Ev->event_type, (USHORT)Ev->reason);
     st = InterlockedCompareExchange(&w->ConnState, 0, 0);
     if (st == WLAN_CONN_CONNECTING || st == WLAN_CONN_DISCONNECTING) {
         if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)
@@ -1120,6 +1122,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         }
         WlanIndicateAssocResult(Device, Work->Hdr.PortId, b, c->Psk, as, ihv,
                                 reqLen ? req : NULL, reqLen, respLen ? resp : NULL, respLen);
+        BcmBusTrace(bus, BCM_KT_ASSOC_RESULT, (ULONG)as, 0);
         if (as == WDI_ASSOC_STATUS_SUCCESS) {
             InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);
             WlanSetLink(w->Adapter, TRUE, w);                   /* media connected, then TX gate */
@@ -1158,6 +1161,14 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     ULONG i;
     if (!k || k->Refused)
         st = NDIS_STATUS_NOT_SUPPORTED;
+    /* 0.1.17.0 (EXP2545): a pairwise key never reaches the firmware between message 3 and
+     * the post of message 4 (the firmware would encrypt M4); bounded, see BcmBusM4Hold */
+    for (i = 0; k && st == NDIS_STATUS_SUCCESS && i < k->N; i++) {
+        if (!k->K[i].Delete && k->K[i].HasPeer) {
+            BcmBusM4Hold(bus);
+            break;
+        }
+    }
     for (i = 0; k && st == NDIS_STATUS_SUCCESS && i < k->N; i++) {
         WLAN_KEY *e = &k->K[i];
         LONG fw = 0;
@@ -1866,6 +1877,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
         USHORT flow;
         int rc, cls;
         NTSTATUS st;
+        UINT8 exAction = 0xff;
         InterlockedIncrement(&w->TxSeen);
         if (pkt->Ignore) {
             InterlockedIncrement(&w->TxIgnored);
@@ -1875,6 +1887,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
         }
         if (Q->ExemptExt.Enabled) {
             UINT8 ex = WifiExtensionGetExemptionAction(&Q->ExemptExt, idx)->ExemptionAction;
+            exAction = ex;
             if (ex < 3)
                 InterlockedIncrement(&w->TxExempt[ex]);  /* recorded; the firmware's wsec decides */
         }
@@ -1943,6 +1956,9 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
             Q->Done[idx] = 1;
         } else {
             InterlockedIncrement(&w->TxPosted);
+            /* 0.1.17.0: Windows' exemption action of every EAPOL frame, in handshake order */
+            if (t.eth[12] == 0x88 && t.eth[13] == 0x8e)
+                BcmBusTrace(bus, BCM_KT_TX_EXEMPT, bcm_eapol_key_class(bounce + t.payload_off, t.payload_len), exAction);
         }
         pr->NextIndex = NetRingIncrementIndex(pr, idx);
     }

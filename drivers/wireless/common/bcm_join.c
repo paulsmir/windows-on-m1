@@ -356,3 +356,88 @@ void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol)
     p->pending--;
     p->done++;
 }
+
+uint32_t bcm_eapol_key_class(const uint8_t *p, size_t len)
+{
+    unsigned ki;
+    int ack, mic;
+    if (!p || len < 7u)
+        return BCM_EK_NONE;
+    if (p[1] != 3u)
+        return BCM_EK_OTHER;                       /* not EAPOL-Key */
+    ki = (unsigned)p[5] << 8 | p[6];
+    ack = (ki & 0x0080u) != 0;
+    mic = (ki & 0x0100u) != 0;
+    if (!(ki & 0x0008u))
+        return ack ? BCM_EK_G1 : (mic ? BCM_EK_G2 : BCM_EK_OTHER);
+    if (ack)
+        return mic ? BCM_EK_M3 : BCM_EK_M1;
+    if (!mic)
+        return BCM_EK_OTHER;
+    if (ki & 0x0200u)
+        return BCM_EK_M4;
+    if (len >= 99u && p[97] == 0 && p[98] == 0)
+        return BCM_EK_M4;                          /* no key data: message 4 */
+    return BCM_EK_M2;
+}
+
+void bcm_hs_init(bcm_hs *h)
+{
+    if (h)
+        memset(h, 0, sizeof(*h));
+}
+
+void bcm_hs_on_rx(bcm_hs *h, uint32_t cls)
+{
+    if (!h || cls == BCM_EK_NONE || cls == BCM_EK_OTHER)
+        return;
+    h->last_rx = cls;
+    if (cls == BCM_EK_M1 || cls == BCM_EK_M3)
+        h->m4_posted = 0;
+}
+
+void bcm_hs_on_tx(bcm_hs *h, uint32_t cls)
+{
+    if (h && cls == BCM_EK_M4)
+        h->m4_posted = 1;
+}
+
+int bcm_hs_hold_pairwise(const bcm_hs *h)
+{
+    return h && h->last_rx == BCM_EK_M3 && !h->m4_posted;
+}
+
+void bcm_ktrace_init(bcm_ktrace *t)
+{
+    if (t)
+        memset(t, 0, sizeof(*t));
+}
+
+void bcm_ktrace_add(bcm_ktrace *t, uint32_t kind, uint32_t cls, uint16_t aux, uint32_t ms)
+{
+    bcm_ktrace_ent *e;
+    if (!t)
+        return;
+    if (t->n >= BCM_KTRACE_MAX) {
+        t->dropped++;
+        return;
+    }
+    e = &t->e[t->n++];
+    e->kind = (uint8_t)kind;
+    e->cls = (uint8_t)cls;
+    e->aux = aux;
+    e->ms = ms;
+}
+
+uint32_t bcm_wsec_key_kind(const uint8_t *k, size_t len)
+{
+    size_t i;
+    if (!k || len < BCM_WSEC_KEY_LEN)
+        return 0;
+    if (le32(k + 4) == 0u)
+        return BCM_KT_KEY_DELETE;
+    for (i = 156; i < 162; i++)
+        if (k[i])
+            return BCM_KT_KEY_PAIRWISE;
+    return BCM_KT_KEY_GROUP;
+}

@@ -285,6 +285,69 @@ int main(void)
         }
     }
 
+    /* 0.1.17.0 (EXP2545): EAPOL-Key class from the key-information bits only */
+    {
+        uint8_t e[120];
+#define EK(ki, kdl) (memset(e, 0, sizeof(e)), e[0] = 2, e[1] = 3, e[4] = 2, \
+                     e[5] = (uint8_t)((ki) >> 8), e[6] = (uint8_t)(ki), e[98] = (uint8_t)(kdl))
+        EK(0x008a, 0);  assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_M1);   /* pw|ack */
+        EK(0x010a, 22); assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_M2);   /* pw|mic, RSN IE */
+        EK(0x13ca, 56); assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_M3);   /* pw|ins|ack|mic|sec|encd */
+        EK(0x030a, 0);  assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_M4);   /* pw|mic|secure */
+        EK(0x010a, 0);  assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_M4);   /* no Secure, no key data */
+        EK(0x1382, 32); assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_G1);   /* group: ack|mic|sec */
+        EK(0x0302, 0);  assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_G2);
+        EK(0x000a, 0);  assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_OTHER); /* pw, no ack, no mic */
+        EK(0x010a, 22); assert(bcm_eapol_key_class(e, 98) == BCM_EK_M2);           /* short: no Secure = M2 */
+        e[1] = 0;       assert(bcm_eapol_key_class(e, sizeof(e)) == BCM_EK_OTHER); /* EAP packet */
+        assert(bcm_eapol_key_class(e, 6) == BCM_EK_NONE && bcm_eapol_key_class(NULL, 100) == BCM_EK_NONE);
+#undef EK
+    }
+    /* M4 hold: a pairwise key that arrives after message 3 and before its message 4 was
+     * posted is held; a key after M4 (or with no M3) is not */
+    {
+        bcm_hs h;
+        bcm_hs_init(&h);
+        assert(!bcm_hs_hold_pairwise(&h));
+        bcm_hs_on_rx(&h, BCM_EK_M1);
+        bcm_hs_on_tx(&h, BCM_EK_M2);
+        assert(!bcm_hs_hold_pairwise(&h));
+        bcm_hs_on_rx(&h, BCM_EK_M3);
+        assert(bcm_hs_hold_pairwise(&h));                 /* key before M4: hold */
+        bcm_hs_on_tx(&h, BCM_EK_M2);
+        assert(bcm_hs_hold_pairwise(&h));                 /* only M4 releases */
+        bcm_hs_on_tx(&h, BCM_EK_M4);
+        assert(!bcm_hs_hold_pairwise(&h));                /* Windows' M4 first: no hold */
+        bcm_hs_on_rx(&h, BCM_EK_M3);                      /* AP retry re-arms */
+        assert(bcm_hs_hold_pairwise(&h));
+        bcm_hs_on_rx(&h, BCM_EK_G1);                      /* group handshake: no pairwise hold */
+        assert(!bcm_hs_hold_pairwise(&h));
+        bcm_hs_on_rx(&h, BCM_EK_OTHER);                   /* not a key class: state unchanged */
+        assert(!bcm_hs_hold_pairwise(&h));
+    }
+    /* trace: the first BCM_KTRACE_MAX events are kept, later ones only counted */
+    {
+        bcm_ktrace t;
+        uint32_t i;
+        bcm_ktrace_init(&t);
+        for (i = 0; i < BCM_KTRACE_MAX + 3u; i++)
+            bcm_ktrace_add(&t, BCM_KT_RX_EAPOL, BCM_EK_M1, (uint16_t)i, i * 10u);
+        assert(t.n == BCM_KTRACE_MAX && t.dropped == 3u);
+        assert(t.e[0].kind == BCM_KT_RX_EAPOL && t.e[0].cls == BCM_EK_M1 && t.e[5].aux == 5u && t.e[5].ms == 50u);
+        assert(sizeof(bcm_ktrace_ent) == 8u);
+    }
+    /* wsec_key kind: delete (len 0), pairwise (peer ea), group */
+    {
+        uint8_t b[BCM_WSEC_KEY_LEN], key[16] = {1}, ea[6] = {2, 0, 0, 0, 0, 1};
+        assert(bcm_wsec_key_build(b, sizeof(b), 0, key, 16, 4, 0, ea, 0, 0, 0) == BCM_WSEC_KEY_LEN);
+        assert(bcm_wsec_key_kind(b, sizeof(b)) == BCM_KT_KEY_PAIRWISE);
+        assert(bcm_wsec_key_build(b, sizeof(b), 1, key, 16, 4, 0, NULL, 0, 0, 0) == BCM_WSEC_KEY_LEN);
+        assert(bcm_wsec_key_kind(b, sizeof(b)) == BCM_KT_KEY_GROUP);
+        assert(bcm_wsec_key_build(b, sizeof(b), 0, NULL, 0, 0, 0, ea, 0, 0, 0) == BCM_WSEC_KEY_LEN);
+        assert(bcm_wsec_key_kind(b, sizeof(b)) == BCM_KT_KEY_DELETE);
+        assert(bcm_wsec_key_kind(b, 10) == 0);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }
