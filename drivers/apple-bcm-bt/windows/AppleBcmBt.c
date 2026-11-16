@@ -1,0 +1,1433 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * AppleBcmBt - Bluetooth transport bus driver for the Broadcom BCM4377-family Bluetooth
+ * PCIe function of Apple machines (J313: BCM4378, PCI 14e4:5f69).
+ *
+ * Windows architecture (docs/drivers/wifi-bt/BT1_DESIGN.md): this driver is the FDO on
+ * the PCI function and the bus driver of one child PDO whose compatible ID is
+ * MS_BTHX_BTHMINI; in-box bth.inf loads BthMini on the child and BthPort talks to us
+ * through the BthX IOCTLs (bthxddi.h), forwarded from the child to this FDO.
+ *
+ * Hardware protocol from Asahi hci_bcm4377.c (MIT option), in ../common.
+ *
+ * The function's INTx cannot be acknowledged (its status/mask registers are unknown;
+ * Linux uses MSI only) and the J313 platform has no MSI: the line is kept disabled
+ * (PCI Command bit 10) and the rings are polled.  See BT1_DESIGN.md "Interrupts".
+ *
+ * Bring-up stages (service Parameters\Stage, one hardware checkpoint each):
+ *   1 B1  receipts only: config header, resources; no BAR access
+ *   2 B2  + FLR, vendor config windows, BAR map, OTP and boot-register read
+ *   3 B3  + firmware DMA boot, RTI 1/2 with the IPC context
+ *   4 B4  + rings, vendor setup (calibration, PTB), Read_BD_ADDR, Read_Local_Version
+ *   5 B5  + BthX child PDO (Windows Bluetooth stack), poll timer
+ * Receipts: REG_DWORD under the devnode's Device Parameters; never an address or blob.
+ */
+#include <ntddk.h>
+#include <wdf.h>
+#include <initguid.h>
+#include <wdmguid.h>
+#include <bcrypt.h>
+#include <bthxddi.h>
+
+#include "bcmbt_boot.h"
+
+#define BT_TAG 'tBcA'
+#define BT_VERSION_STR L"0.0.1.0"
+
+/* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
+ * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
+#define BT_CONTAINERID_INTERNAL L"{00000000-0000-0000-ffff-ffffffffffff}"
+
+#define PCI_CFG_COMMAND        0x04u
+#define PCI_CMD_MEMORY         0x0002u
+#define PCI_CMD_BUS_MASTER     0x0004u
+#define PCI_CMD_INTX_DISABLE   0x0400u
+#define PCI_CFG_CAP_PTR        0x34u
+#define PCI_CFG_INT_PIN        0x3du
+#define PCI_CAP_ID_EXP         0x10u
+
+/* BtStatus receipt: last step reached or the step that failed (first failure wins) */
+enum {
+    BTS_START = 1, BTS_RESOURCES = 2, BTS_FLR = 3, BTS_CFG = 4, BTS_MAP = 5, BTS_OTP = 6,
+    BTS_PRECHECK = 7, BTS_PARAMS = 8, BTS_FILES = 9, BTS_DMA = 10, BTS_BOOT = 11,
+    BTS_RTI1 = 12, BTS_RTI2 = 13, BTS_RINGS = 14, BTS_SETUP = 15, BTS_BDADDR = 16,
+    BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20,
+};
+
+#define FIFO_N 64u
+typedef struct BT_PKT {
+    ULONG Len;
+    UCHAR Data[BCMBT_HCI_MAX_ACL];
+} BT_PKT;
+typedef struct BT_FIFO {
+    ULONG Head, Count;
+    BT_PKT Pkt[FIFO_N];
+} BT_FIFO;
+
+typedef struct BT_DEV {
+    WDFDEVICE Device;
+    ULONG Stage, PollMs, FlrMode;
+    BUS_INTERFACE_STANDARD Bus;
+    BOOLEAN HaveBus;
+    DEVICE_RESET_INTERFACE_STANDARD Reset;
+    BOOLEAN HaveReset;
+    const bcmbt_chip *Chip;
+    bcmbt_otp Otp;
+    PUCHAR Bar0, Bar2;
+    SIZE_T Bar0Len, Bar2Len;
+    ULONG Failed;              /* first failing BTS_* */
+
+    WDFDMAENABLER Dma;
+    WDFCOMMONBUFFER Cb, FwCb;
+    PUCHAR CbVa;
+    ULONGLONG CbLa;
+    bcmbt_mem_plan Plan;
+    bcmbt_rings Rings;
+    BOOLEAN RingsOpen, Booted;
+
+    WDFSPINLOCK Lock;          /* rings, FIFOs, counters */
+    WDFTIMER Timer;
+    BOOLEAN TimerOn;
+    WDFQUEUE BthxQ, EventQ, AclQ;
+    BT_FIFO *EvFifo, *AclFifo;
+    WDFDEVICE Child;
+
+    LONG CmdTx, AclTx, EvRx, AclRx, Bad, Drops, TxFull, Ticks;
+} BT_DEV, *PBT_DEV;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BT_DEV, BtGet)
+
+typedef struct BT_CHILD {
+    WDFDEVICE Parent;
+} BT_CHILD, *PBT_CHILD;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BT_CHILD, BtChildGet)
+
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD BtAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE BtPrepare;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE BtRelease;
+static EVT_WDF_DEVICE_D0_ENTRY BtD0Entry;
+static EVT_WDF_DEVICE_D0_EXIT BtD0Exit;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT BtSelfIoInit;
+static EVT_WDF_TIMER BtTick;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtBthxIoctl;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtChildIoctl;
+static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE BtReadCanceled;
+
+/* ---------------------------------------------------------------- receipts / params */
+static VOID BtReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (VOID)WdfRegistryAssignULong(key, &name, Value);
+    WdfRegistryClose(key);
+}
+
+static VOID BtFail(_In_ PBT_DEV Ctx, _In_ ULONG Step, _In_ LONG Code)
+{
+    if (!Ctx->Failed) {
+        Ctx->Failed = Step;
+        BtReceipt(Ctx->Device, L"BtFailStep", Step);
+        BtReceipt(Ctx->Device, L"BtFailCode", (ULONG)Code);
+    }
+}
+
+static VOID BtReached(_In_ PBT_DEV Ctx, _In_ ULONG Step)
+{
+    BtReceipt(Ctx->Device, L"BtStatus", Step);
+}
+
+static ULONG BtMsSince(_In_ ULONGLONG T0)
+{
+    return (ULONG)((KeQueryInterruptTime() - T0) / 10000ull);
+}
+
+static VOID BtSleepMs(_In_ ULONG Ms)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = -(LONGLONG)Ms * 10000;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+static BOOLEAN BtParamUlong(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _Out_ PULONG Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS st;
+    *Value = 0;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&name, Name);
+    st = WdfRegistryQueryULong(key, &name, Value);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(st);
+}
+
+/* REG_BINARY / REG_SZ into a pool buffer (caller frees); *Len in bytes */
+static NTSTATUS BtParamBlob(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG MaxLen,
+                            _Outptr_result_bytebuffer_(*Len) PUCHAR *Out, _Out_ PULONG Len)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS st;
+    ULONG type = 0, need = 0;
+    PUCHAR buf;
+
+    *Out = NULL;
+    *Len = 0;
+    st = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(st))
+        return st;
+    RtlInitUnicodeString(&name, Name);
+    st = WdfRegistryQueryValue(key, &name, 0, NULL, &need, &type);
+    if (st != STATUS_BUFFER_OVERFLOW && !NT_SUCCESS(st)) {
+        WdfRegistryClose(key);
+        return st;
+    }
+    if (need == 0 || need > MaxLen) {
+        WdfRegistryClose(key);
+        return STATUS_INVALID_PARAMETER;
+    }
+    buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, need + sizeof(WCHAR), BT_TAG);
+    if (!buf) {
+        WdfRegistryClose(key);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    st = WdfRegistryQueryValue(key, &name, need, buf, &need, &type);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(st)) {
+        ExFreePoolWithTag(buf, BT_TAG);
+        return st;
+    }
+    buf[need] = 0;
+    buf[need + 1] = 0;
+    *Out = buf;
+    *Len = need;
+    return STATUS_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- config space */
+static ULONG BtCfgRead(_In_ PBT_DEV Ctx, _In_ ULONG Off, _In_ ULONG Len)
+{
+    ULONG v = 0;
+    if (Ctx->HaveBus)
+        (VOID)Ctx->Bus.GetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &v, Off, Len);
+    return v;
+}
+
+static BOOLEAN BtCfgWrite32(_In_ PBT_DEV Ctx, _In_ ULONG Off, _In_ ULONG V)
+{
+    return Ctx->HaveBus &&
+           Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &V, Off, 4) == 4;
+}
+
+static BOOLEAN BtCfgWrite16(_In_ PBT_DEV Ctx, _In_ ULONG Off, _In_ USHORT V)
+{
+    return Ctx->HaveBus &&
+           Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &V, Off, 2) == 2;
+}
+
+static ULONG BtFindCap(_In_ PBT_DEV Ctx, _In_ UCHAR Id)
+{
+    ULONG p = BtCfgRead(Ctx, PCI_CFG_CAP_PTR, 1) & 0xfcu, n = 0;
+    while (p >= 0x40u && n++ < 48u) {
+        ULONG h = BtCfgRead(Ctx, p, 2);
+        if ((h & 0xffu) == Id)
+            return p;
+        p = (h >> 8) & 0xfcu;
+    }
+    return 0;
+}
+
+/* Memory decode + bus master + INTx disabled: the line is never used (see header). */
+static VOID BtCommand(_In_ PBT_DEV Ctx, _In_ BOOLEAN Master)
+{
+    USHORT cmd = (USHORT)BtCfgRead(Ctx, PCI_CFG_COMMAND, 2);
+    cmd = (USHORT)(cmd | PCI_CMD_MEMORY | PCI_CMD_INTX_DISABLE);
+    if (Master)
+        cmd = (USHORT)(cmd | PCI_CMD_BUS_MASTER);
+    else
+        cmd = (USHORT)(cmd & ~PCI_CMD_BUS_MASTER);
+    (VOID)BtCfgWrite16(Ctx, PCI_CFG_COMMAND, cmd);
+    BtReceipt(Ctx->Device, L"PciCommand", BtCfgRead(Ctx, PCI_CFG_COMMAND, 2));
+}
+
+/* ---------------------------------------------------------------- MMIO */
+static ULONG BtRd(_In_ PBT_DEV Ctx, _In_ UCHAR Bar, _In_ ULONG Off)
+{
+    PUCHAR b = Bar ? Ctx->Bar2 : Ctx->Bar0;
+    SIZE_T n = Bar ? Ctx->Bar2Len : Ctx->Bar0Len;
+    if (!b || (SIZE_T)Off + 4u > n)
+        return 0xffffffffu;
+    return READ_REGISTER_ULONG((volatile ULONG *)(b + Off));
+}
+
+static VOID BtWr(_In_ PBT_DEV Ctx, _In_ UCHAR Bar, _In_ ULONG Off, _In_ ULONG V)
+{
+    PUCHAR b = Bar ? Ctx->Bar2 : Ctx->Bar0;
+    SIZE_T n = Bar ? Ctx->Bar2Len : Ctx->Bar0Len;
+    if (!b || (SIZE_T)Off + 4u > n)
+        return;
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)(b + Off), V);
+}
+
+static VOID BtApply(_In_ PBT_DEV Ctx, _In_reads_(N) const bcmbt_mmio_write *W, _In_ int N)
+{
+    int i;
+    for (i = 0; i < N; i++)
+        BtWr(Ctx, W[i].bar ? 2 : 0, W[i].offset, W[i].value);
+}
+
+static ULONG BtBootstage(_In_ PBT_DEV Ctx)
+{
+    return BtRd(Ctx, 2, Ctx->Chip->bar2_offset + BCMBT_BAR2_BOOTSTAGE);
+}
+
+static ULONG BtRti(_In_ PBT_DEV Ctx)
+{
+    return BtRd(Ctx, 2, Ctx->Chip->bar2_offset + BCMBT_BAR2_RTI_STATUS);
+}
+
+static VOID BtKick(_In_ PBT_DEV Ctx, _In_ const bcmbt_kick *K)
+{
+    if (K->ring_doorbell)
+        BtWr(Ctx, 0, BCMBT_BAR0_DOORBELL, K->doorbell_reg);
+}
+
+/* ---------------------------------------------------------------- files */
+static NTSTATUS BtReadFile(_In_ PCWSTR Path, _In_ ULONG MaxLen,
+                           _Outptr_result_bytebuffer_(*Len) PUCHAR *Data, _Out_ PULONG Len)
+{
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    FILE_STANDARD_INFORMATION info;
+    HANDLE h = NULL;
+    NTSTATUS st;
+
+    *Data = NULL;
+    *Len = 0;
+    RtlInitUnicodeString(&us, Path);
+    InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                      NULL, 0);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = ZwQueryInformationFile(h, &io, &info, sizeof(info), FileStandardInformation);
+    if (NT_SUCCESS(st) && (info.EndOfFile.QuadPart <= 0 || info.EndOfFile.QuadPart > MaxLen))
+        st = STATUS_FILE_TOO_LARGE;
+    if (NT_SUCCESS(st)) {
+        *Data = (PUCHAR)ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)info.EndOfFile.QuadPart, BT_TAG);
+        if (!*Data)
+            st = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (NT_SUCCESS(st)) {
+        st = ZwReadFile(h, NULL, NULL, NULL, &io, *Data, (ULONG)info.EndOfFile.QuadPart, NULL, NULL);
+        if (NT_SUCCESS(st) && io.Information != (ULONG_PTR)info.EndOfFile.QuadPart)
+            st = STATUS_END_OF_FILE;
+    }
+    if (NT_SUCCESS(st))
+        *Len = (ULONG)info.EndOfFile.QuadPart;
+    else if (*Data) {
+        ExFreePoolWithTag(*Data, BT_TAG);
+        *Data = NULL;
+    }
+    ZwClose(h);
+    return st;
+}
+
+static BOOLEAN BtSha256Equal(_In_reads_bytes_(Len) PUCHAR Data, _In_ ULONG Len,
+                             _In_reads_bytes_(32) PUCHAR Want)
+{
+    UCHAR got[32];
+    if (!NT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, Data, Len, got, sizeof(got))))
+        return FALSE;
+    return RtlCompareMemory(got, Want, 32) == 32;
+}
+
+/* Loads a parameter-named file and checks its name against the OTP and its SHA-256
+ * against the staged manifest value.  Fail closed. */
+static NTSTATUS BtLoadVerified(_In_ PBT_DEV Ctx, _In_ PCWSTR PathParam, _In_ PCWSTR HashParam,
+                               _In_ const char *Ext, _In_ ULONG MaxLen, _In_ PCWSTR ReceiptName,
+                               _Outptr_result_bytebuffer_(*Len) PUCHAR *Data, _Out_ PULONG Len)
+{
+    PUCHAR path = NULL, hash = NULL, board = NULL;
+    ULONG pathLen = 0, hashLen = 0, boardLen = 0, i;
+    char base[160], brd[32];
+    PCWSTR w, slash;
+    NTSTATUS st;
+    ULONG verdict = 0;   /* 1 name, 2 hash: bits that passed */
+
+    *Data = NULL;
+    *Len = 0;
+    st = BtParamBlob(Ctx->Device, PathParam, 1024, &path, &pathLen);
+    if (NT_SUCCESS(st))
+        st = BtParamBlob(Ctx->Device, HashParam, 32, &hash, &hashLen);
+    if (NT_SUCCESS(st))
+        st = BtParamBlob(Ctx->Device, L"Board", 64, &board, &boardLen);
+    if (NT_SUCCESS(st) && hashLen != 32)
+        st = STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(st))
+        goto out;
+
+    /* base name and board as ASCII for the common name check */
+    w = (PCWSTR)path;
+    slash = w;
+    for (i = 0; i < pathLen / sizeof(WCHAR) && w[i]; i++)
+        if (w[i] == L'\\')
+            slash = w + i + 1;
+    for (i = 0; i + 1 < sizeof(base) && slash[i]; i++)
+        base[i] = (slash[i] < 0x80) ? (char)slash[i] : '?';
+    base[i] = 0;
+    for (i = 0; i + 1 < sizeof(brd) && i < boardLen / sizeof(WCHAR) && ((PCWSTR)board)[i]; i++)
+        brd[i] = (((PCWSTR)board)[i] < 0x80) ? (char)((PCWSTR)board)[i] : '?';
+    brd[i] = 0;
+    if (bcmbt_fw_name_matches(base, Ctx->Chip->id, Ctx->Otp.stepping, brd, Ctx->Otp.vendor, Ext) != BCMBT_OK) {
+        st = STATUS_OBJECT_NAME_NOT_FOUND;
+        goto out;
+    }
+    verdict |= 1;
+    st = BtReadFile((PCWSTR)path, MaxLen, Data, Len);
+    if (!NT_SUCCESS(st))
+        goto out;
+    if (!BtSha256Equal(*Data, *Len, hash)) {
+        st = STATUS_INVALID_IMAGE_HASH;
+        ExFreePoolWithTag(*Data, BT_TAG);
+        *Data = NULL;
+        *Len = 0;
+        goto out;
+    }
+    verdict |= 2;
+out:
+    BtReceipt(Ctx->Device, ReceiptName, verdict);
+    if (path) ExFreePoolWithTag(path, BT_TAG);
+    if (hash) ExFreePoolWithTag(hash, BT_TAG);
+    if (board) ExFreePoolWithTag(board, BT_TAG);
+    return st;
+}
+
+/* ---------------------------------------------------------------- B1 / B2 */
+static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Xlat)
+{
+    ULONG i, n = WdfCmResourceListGetCount(Xlat), mem = 0;
+    PHYSICAL_ADDRESS bar[2] = { { 0 }, { 0 } };
+    SIZE_T len[2] = { 0, 0 };
+    UNREFERENCED_PARAMETER(Raw);
+
+    for (i = 0; i < n; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Xlat, i);
+        if (!d)
+            continue;
+        if (d->Type == CmResourceTypeMemory && mem < 2) {
+            bar[mem] = d->u.Memory.Start;
+            len[mem] = d->u.Memory.Length;
+            mem++;
+        } else if (d->Type == CmResourceTypeInterrupt) {
+            BtReceipt(Ctx->Device, L"IntVector", d->u.Interrupt.Vector);
+            BtReceipt(Ctx->Device, L"IntFlags", d->Flags);
+            BtReceipt(Ctx->Device, L"IntShare", d->ShareDisposition);
+        }
+    }
+    BtReceipt(Ctx->Device, L"MemResources", mem);
+    /* BAR0 is the small window (32 KiB on J313), BAR2 the large one (4 MiB); Windows
+     * lists them in BAR order. */
+    BtReceipt(Ctx->Device, L"Bar0Length", (ULONG)len[0]);
+    BtReceipt(Ctx->Device, L"Bar2Length", (ULONG)len[1]);
+    if (mem != 2 || len[0] < 0x1000u || len[1] < Ctx->Chip->bar2_offset + BCMBT_BAR2_RTI_WINDOW_SIZE + 4u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (Ctx->Stage < 2)
+        return STATUS_SUCCESS;
+    Ctx->Bar0 = (PUCHAR)MmMapIoSpaceEx(bar[0], len[0], PAGE_READWRITE | PAGE_NOCACHE);
+    Ctx->Bar2 = (PUCHAR)MmMapIoSpaceEx(bar[1], len[1], PAGE_READWRITE | PAGE_NOCACHE);
+    if (!Ctx->Bar0 || !Ctx->Bar2)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Ctx->Bar0Len = len[0];
+    Ctx->Bar2Len = len[1];
+    return STATUS_SUCCESS;
+}
+
+static VOID BtConfigReceipts(_In_ PBT_DEV Ctx)
+{
+    ULONG exp = BtFindCap(Ctx, PCI_CAP_ID_EXP);
+    BtReceipt(Ctx->Device, L"PciVenDev", BtCfgRead(Ctx, 0x00, 4));
+    BtReceipt(Ctx->Device, L"PciClassRev", BtCfgRead(Ctx, 0x08, 4));
+    BtReceipt(Ctx->Device, L"PciCommandStatus", BtCfgRead(Ctx, 0x04, 4));
+    BtReceipt(Ctx->Device, L"PciIntPin", BtCfgRead(Ctx, PCI_CFG_INT_PIN, 1));
+    BtReceipt(Ctx->Device, L"PcieCap", exp);
+    if (exp) {
+        BtReceipt(Ctx->Device, L"PcieDevCap", BtCfgRead(Ctx, exp + 4, 4));
+        BtReceipt(Ctx->Device, L"PcieDevCtlSts", BtCfgRead(Ctx, exp + 8, 4));
+        BtReceipt(Ctx->Device, L"PcieLinkCtlSts", BtCfgRead(Ctx, exp + 0x10, 4));
+    }
+}
+
+static NTSTATUS BtFlr(_In_ PBT_DEV Ctx)
+{
+    NTSTATUS st = STATUS_NOT_SUPPORTED;
+    if (Ctx->FlrMode == 0)
+        return STATUS_SUCCESS;
+    if (Ctx->HaveReset && Ctx->Reset.DeviceReset &&
+        (Ctx->Reset.SupportedResetTypes & (1u << FunctionLevelDeviceReset)))
+        st = Ctx->Reset.DeviceReset(Ctx->Reset.Context, FunctionLevelDeviceReset, 0, NULL);
+    BtReceipt(Ctx->Device, L"FlrSupported", Ctx->HaveReset ? Ctx->Reset.SupportedResetTypes : 0xffffffffu);
+    BtReceipt(Ctx->Device, L"FlrStatus", (ULONG)st);
+    BtSleepMs(BCMBT_FLR_SETTLE_MS);   /* BAR access sooner than ~50 ms crashes the chip */
+    return st;
+}
+
+static NTSTATUS BtStage2(_In_ PBT_DEV Ctx)
+{
+    bcmbt_cfg_write w[5];
+    unsigned n, i;
+    UCHAR otp[BCMBT_OTP_SIZE];
+    ULONG ok = 1, bs, rti;
+    int rc;
+    NTSTATUS st;
+
+    BtReached(Ctx, BTS_FLR);
+    st = BtFlr(Ctx);
+    if (!NT_SUCCESS(st)) {
+        BtFail(Ctx, BTS_FLR, st);
+        return st;
+    }
+    BtReached(Ctx, BTS_CFG);
+    n = bcmbt_cfg_windows(Ctx->Chip, w);
+    for (i = 0; i < n; i++)
+        ok &= BtCfgWrite32(Ctx, w[i].offset, w[i].value) ? 1u : 0u;
+    ok &= BtCfgWrite32(Ctx, BCMBT_PCIECFG_SUBSYSTEM_CTRL,
+                       bcmbt_subsys_ctrl(Ctx->Chip, BtCfgRead(Ctx, BCMBT_PCIECFG_SUBSYSTEM_CTRL, 4))) ? 1u : 0u;
+    BtReceipt(Ctx->Device, L"CfgWindowWrites", ok);
+    BtReceipt(Ctx->Device, L"CfgBar0Window1", BtCfgRead(Ctx, BCMBT_PCIECFG_BAR0_WINDOW1, 4));
+    BtReceipt(Ctx->Device, L"CfgSubsysCtrl", BtCfgRead(Ctx, BCMBT_PCIECFG_SUBSYSTEM_CTRL, 4));
+    BtCommand(Ctx, FALSE);
+    if (!ok) {
+        BtFail(Ctx, BTS_CFG, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    BtReached(Ctx, BTS_OTP);
+    if ((SIZE_T)Ctx->Chip->otp_offset + BCMBT_OTP_SIZE > Ctx->Bar0Len) {
+        BtFail(Ctx, BTS_OTP, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (i = 0; i < BCMBT_OTP_SIZE; i++)
+        otp[i] = READ_REGISTER_UCHAR(Ctx->Bar0 + Ctx->Chip->otp_offset + i);
+    rc = bcmbt_otp_parse(otp, sizeof(otp), &Ctx->Otp);
+    BtReceipt(Ctx->Device, L"OtpStatus", (ULONG)rc);
+    BtReceipt(Ctx->Device, L"OtpHeadWord", ((ULONG)otp[0]) | ((ULONG)otp[1] << 8));
+    if (rc == BCMBT_OK) {
+        BtReceipt(Ctx->Device, L"OtpStepping", ((ULONG)(UCHAR)Ctx->Otp.stepping[0]) |
+                                                ((ULONG)(UCHAR)Ctx->Otp.stepping[1] << 8));
+        BtReceipt(Ctx->Device, L"OtpVendor", (ULONG)(UCHAR)Ctx->Otp.vendor[0]);
+    }
+    bs = BtBootstage(Ctx);
+    rti = BtRti(Ctx);
+    BtReceipt(Ctx->Device, L"Bootstage0", bs);
+    BtReceipt(Ctx->Device, L"Rti0", rti);
+    if (rc != BCMBT_OK) {
+        BtFail(Ctx, BTS_OTP, rc);
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+    BtReached(Ctx, BTS_PRECHECK);
+    if (bcmbt_boot_precheck(bs, rti) != BCMBT_OK) {
+        BtFail(Ctx, BTS_PRECHECK, (LONG)bs);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- B3 */
+static NTSTATUS BtWindowCheck(_In_ PBT_DEV Ctx, _In_ ULONGLONG La, _In_ SIZE_T Len)
+{
+    ULONG wb = 0, wl = 0;
+    if (!BtParamUlong(Ctx->Device, L"DmaWindowBase", &wb) ||
+        !BtParamUlong(Ctx->Device, L"DmaWindowLength", &wl) || !wl)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (La < wb || La + Len > (ULONGLONG)wb + wl || !bcmbt_dma_ok(La, Len))
+        return STATUS_CONFLICTING_ADDRESSES;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtDmaSetup(_In_ PBT_DEV Ctx)
+{
+    WDF_DMA_ENABLER_CONFIG cfg;
+    NTSTATUS st;
+
+    if (bcmbt_mem_plan_make(bcmbt_layout_v1(), &Ctx->Plan) != BCMBT_OK)
+        return STATUS_INTERNAL_ERROR;
+    WdfDeviceSetAlignmentRequirement(Ctx->Device, BCMBT_MEM_ALIGN - 1);
+    WDF_DMA_ENABLER_CONFIG_INIT(&cfg, WdfDmaProfileScatterGather, BCMBT_HCI_MAX_ACL);
+    st = WdfDmaEnablerCreate(Ctx->Device, &cfg, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Dma);
+    if (NT_SUCCESS(st))
+        st = WdfCommonBufferCreate(Ctx->Dma, Ctx->Plan.total, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Cb);
+    BtReceipt(Ctx->Device, L"CommonBufferStatus", (ULONG)st);
+    if (!NT_SUCCESS(st))
+        return st;
+    Ctx->CbVa = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(Ctx->Cb);
+    Ctx->CbLa = (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(Ctx->Cb).QuadPart;
+    BtReceipt(Ctx->Device, L"CommonBufferLa", (ULONG)Ctx->CbLa);
+    BtReceipt(Ctx->Device, L"CommonBufferLaHigh", (ULONG)(Ctx->CbLa >> 32));
+    BtReceipt(Ctx->Device, L"CommonBufferLength", (ULONG)Ctx->Plan.total);
+    st = BtWindowCheck(Ctx, Ctx->CbLa, Ctx->Plan.total);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (bcmbt_mem_plan_bind(&Ctx->Rings, bcmbt_layout_v1(), &Ctx->Plan, Ctx->CbVa, Ctx->CbLa) != BCMBT_OK)
+        return STATUS_CONFLICTING_ADDRESSES;
+    /* poison the peripheral-info page: a change proves a device DMA write (B3 receipt) */
+    RtlFillMemory(Ctx->CbVa + Ctx->Plan.periph, BCMBT_PERIPHERAL_INFO_SIZE, 0xa5);
+    return bcmbt_context_build(&Ctx->Rings, Ctx->CbLa + Ctx->Plan.periph, Ctx->CbVa + Ctx->Plan.ctx) == BCMBT_OK
+               ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
+}
+
+typedef int (*BT_VERDICT)(PBT_DEV Ctx, ULONG Ms, ULONG Want);
+static int BtVBoot(PBT_DEV Ctx, ULONG Ms, ULONG Want)
+{
+    UNREFERENCED_PARAMETER(Want);
+    return bcmbt_wait_bootstage(BtBootstage(Ctx), Ms);
+}
+static int BtVRti(PBT_DEV Ctx, ULONG Ms, ULONG Want)
+{
+    return bcmbt_wait_rti(BtRti(Ctx), Want, Ms);
+}
+
+static int BtWait(_In_ PBT_DEV Ctx, _In_ BT_VERDICT V, _In_ ULONG Want, _Out_ PULONG Ms)
+{
+    ULONGLONG t0 = KeQueryInterruptTime();
+    int rc;
+    for (;;) {
+        *Ms = BtMsSince(t0);
+        rc = V(Ctx, *Ms, Want);
+        if (rc != 0)
+            return rc;
+        BtSleepMs(1);
+    }
+}
+
+static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
+{
+    PUCHAR fw = NULL;
+    ULONG fwLen = 0, ms = 0, i, changed = 0;
+    bcmbt_mmio_write w[BCMBT_MAX_WRITES];
+    PUCHAR fva;
+    ULONGLONG fla;
+    int n, rc;
+    NTSTATUS st;
+
+    BtReached(Ctx, BTS_FILES);
+    st = BtLoadVerified(Ctx, L"FirmwarePath", L"FirmwareSha256", ".bin", 4u << 20, L"FirmwareVerdict", &fw, &fwLen);
+    if (!NT_SUCCESS(st)) {
+        BtFail(Ctx, BTS_FILES, st);
+        return st;
+    }
+    BtReached(Ctx, BTS_DMA);
+    st = BtDmaSetup(Ctx);
+    if (NT_SUCCESS(st))
+        st = WdfCommonBufferCreate(Ctx->Dma, fwLen, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->FwCb);
+    if (NT_SUCCESS(st)) {
+        fva = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(Ctx->FwCb);
+        fla = (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(Ctx->FwCb).QuadPart;
+        st = BtWindowCheck(Ctx, fla, fwLen);
+        if (NT_SUCCESS(st)) {
+            RtlCopyMemory(fva, fw, fwLen);
+            n = bcmbt_fw_load_writes(Ctx->Chip, fla, fwLen, w);
+            st = n > 0 ? STATUS_SUCCESS : STATUS_CONFLICTING_ADDRESSES;
+        }
+    }
+    ExFreePoolWithTag(fw, BT_TAG);
+    if (!NT_SUCCESS(st)) {
+        BtFail(Ctx, BTS_DMA, st);
+        return st;
+    }
+
+    BtReached(Ctx, BTS_BOOT);
+    BtCommand(Ctx, TRUE);   /* bus master only once memory is in place */
+    BtApply(Ctx, w, n);
+    rc = BtWait(Ctx, BtVBoot, 0, &ms);
+    BtReceipt(Ctx->Device, L"BootMs", ms);
+    BtReceipt(Ctx->Device, L"Bootstage1", BtBootstage(Ctx));
+    /* the firmware image is copied by the chip; the buffer is no longer needed */
+    WdfObjectDelete(Ctx->FwCb);
+    Ctx->FwCb = NULL;
+    if (rc != BCMBT_OK) {
+        BtFail(Ctx, BTS_BOOT, rc);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    BtReached(Ctx, BTS_RTI1);
+    n = bcmbt_rti1_writes(w);
+    BtApply(Ctx, w, n);
+    rc = BtWait(Ctx, BtVRti, 1, &ms);
+    BtReceipt(Ctx->Device, L"Rti1Ms", ms);
+    if (rc != BCMBT_OK) {
+        BtFail(Ctx, BTS_RTI1, rc);
+        return STATUS_IO_TIMEOUT;
+    }
+    BtReached(Ctx, BTS_RTI2);
+    n = bcmbt_rti2_writes(Ctx->Chip, Ctx->CbLa + Ctx->Plan.ctx, w);
+    BtApply(Ctx, w, n);
+    rc = BtWait(Ctx, BtVRti, 2, &ms);
+    BtReceipt(Ctx->Device, L"Rti2Ms", ms);
+    for (i = 0; i < BCMBT_PERIPHERAL_INFO_SIZE; i++)
+        changed += Ctx->CbVa[Ctx->Plan.periph + i] != 0xa5 ? 1u : 0u;
+    BtReceipt(Ctx->Device, L"PeripheralInfoBytesWritten", changed);
+    if (rc != BCMBT_OK) {
+        BtFail(Ctx, BTS_RTI2, rc);
+        return STATUS_IO_TIMEOUT;
+    }
+    bcmbt_control_ready(&Ctx->Rings);
+    Ctx->Booted = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- B4: rings, setup */
+/* Drains every completion ring once.  Events are handed to Deliver (or dropped when
+ * NULL); returns the number of entries consumed.  Caller holds Lock. */
+typedef VOID (*BT_DELIVER)(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg);
+
+static ULONG BtService(_In_ PBT_DEV Ctx, _In_opt_ BT_DELIVER Deliver, _In_opt_ PVOID Arg,
+                       _Out_opt_ PUCHAR LastAckRing)
+{
+    static const UCHAR order[5] = { BCMBT_COMP_ACK_CONTROL, BCMBT_COMP_EVENT_HCI_ACL,
+                                    BCMBT_COMP_ACK_HCI_ACL, BCMBT_COMP_ACK_SCO, BCMBT_COMP_EVENT_SCO };
+    ULONG i, n = 0, guard;
+    if (LastAckRing)
+        *LastAckRing = 0xff;
+    for (i = 0; i < 5; i++) {
+        bcmbt_comp_ring *c = bcmbt_comp_by_id(&Ctx->Rings, order[i]);
+        for (guard = 0; guard < 512; guard++) {
+            bcmbt_event ev;
+            bcmbt_kick k;
+            int rc = bcmbt_comp_next(&Ctx->Rings, c, &ev);
+            if (rc == 0)
+                break;
+            if (rc < 0) {
+                InterlockedIncrement(&Ctx->Bad);
+                c->enabled = 0;     /* corrupt shared index: stop touching the ring */
+                break;
+            }
+            n++;
+            if (ev.kind == BCMBT_EV_DATA && Deliver) {
+                UCHAR t = (UCHAR)(ev.xfer_ring == BCMBT_XFER_ACL_D2H ? BTHX_TYPE_ACL :
+                                  ev.xfer_ring == BCMBT_XFER_HCI_D2H ? BTHX_TYPE_EVENT : 0u);
+                if (t && bcmbt_d2h_validate(t, ev.data, ev.len) == BCMBT_OK)
+                    Deliver(Ctx, t, ev.data, ev.len, Arg);
+                else if (t)
+                    InterlockedIncrement(&Ctx->Bad);
+            } else if (ev.kind == BCMBT_EV_BAD) {
+                InterlockedIncrement(&Ctx->Bad);
+            } else if (ev.kind == BCMBT_EV_ACK && LastAckRing) {
+                *LastAckRing = ev.xfer_ring;
+            }
+            bcmbt_event_done(&Ctx->Rings, c, &ev, &k);
+            BtKick(Ctx, &k);
+        }
+    }
+    return n;
+}
+
+static NTSTATUS BtSend(_In_ PBT_DEV Ctx, _In_ UCHAR XferRing, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+{
+    bcmbt_kick k;
+    int rc;
+    WdfSpinLockAcquire(Ctx->Lock);
+    rc = bcmbt_xfer_enqueue(&Ctx->Rings, bcmbt_xfer_by_id(&Ctx->Rings, XferRing), Data, Len, &k);
+    if (rc == BCMBT_OK) {
+        BtWr(Ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_AWAKE);
+        BtKick(Ctx, &k);
+    }
+    WdfSpinLockRelease(Ctx->Lock);
+    return rc == BCMBT_OK ? STATUS_SUCCESS : rc == BCMBT_E_FULL ? STATUS_INSUFFICIENT_RESOURCES
+                                                                : STATUS_INVALID_PARAMETER;
+}
+
+/* control message -> wait for its ack (polled, PASSIVE) */
+static NTSTATUS BtControl(_In_ PBT_DEV Ctx, _In_reads_bytes_(BCMBT_CONTROL_MSG_SIZE) const UCHAR *Msg)
+{
+    ULONGLONG t0;
+    UCHAR last = 0xff;
+    NTSTATUS st = BtSend(Ctx, BCMBT_XFER_CONTROL, Msg, BCMBT_CONTROL_MSG_SIZE);
+    if (!NT_SUCCESS(st))
+        return st;
+    t0 = KeQueryInterruptTime();
+    while (BtMsSince(t0) < BCMBT_TIMEOUT_MS) {
+        WdfSpinLockAcquire(Ctx->Lock);
+        (VOID)BtService(Ctx, NULL, NULL, &last);
+        WdfSpinLockRelease(Ctx->Lock);
+        if (bcmbt_xfer_in_flight(bcmbt_xfer_by_id(&Ctx->Rings, BCMBT_XFER_CONTROL)) == 0)
+            return STATUS_SUCCESS;
+        BtSleepMs(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS BtOpenRings(_In_ PBT_DEV Ctx)
+{
+    const bcmbt_ring_ref *o = bcmbt_open_order();
+    UCHAR msg[BCMBT_CONTROL_MSG_SIZE];
+    ULONG i;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    for (i = 0; i < BCMBT_OPEN_STEPS && NT_SUCCESS(st); i++) {
+        if (o[i].is_comp) {
+            bcmbt_comp_ring *c = bcmbt_comp_by_id(&Ctx->Rings, o[i].ring_id);
+            bcmbt_msg_create_comp(c, msg);
+            st = BtControl(Ctx, msg);
+            if (NT_SUCCESS(st))
+                c->enabled = 1;
+        } else {
+            bcmbt_xfer_ring *x = bcmbt_xfer_by_id(&Ctx->Rings, o[i].ring_id);
+            bcmbt_kick k;
+            WdfSpinLockAcquire(Ctx->Lock);
+            bcmbt_msg_create_xfer(&Ctx->Rings, x, msg);
+            WdfSpinLockRelease(Ctx->Lock);
+            st = BtControl(Ctx, msg);
+            if (NT_SUCCESS(st)) {
+                WdfSpinLockAcquire(Ctx->Lock);
+                bcmbt_xfer_created(&Ctx->Rings, x, &k);
+                BtKick(Ctx, &k);
+                WdfSpinLockRelease(Ctx->Lock);
+            }
+        }
+        BtReceipt(Ctx->Device, L"RingsOpened", i + (NT_SUCCESS(st) ? 1u : 0u));
+    }
+    Ctx->RingsOpen = NT_SUCCESS(st);
+    return st;
+}
+
+typedef struct BT_CMD_WAIT {
+    USHORT Opcode;
+    BOOLEAN Done;
+    UCHAR Status;
+    UCHAR Ret[64];
+    UCHAR RetLen;
+    ULONG Other;
+} BT_CMD_WAIT;
+
+static VOID BtDeliverSetup(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
+{
+    BT_CMD_WAIT *w = (BT_CMD_WAIT *)Arg;
+    bcmbt_cmd_status s;
+    UNREFERENCED_PARAMETER(Ctx);
+    if (Type == BTHX_TYPE_EVENT && bcmbt_hci_parse_cmd_event(Data, Len, &s) == 1 && s.opcode == w->Opcode) {
+        w->Done = TRUE;
+        w->Status = s.status;
+        w->RetLen = (UCHAR)min(s.ret_len, sizeof(w->Ret));
+        if (w->RetLen)
+            RtlCopyMemory(w->Ret, s.ret, w->RetLen);
+        return;
+    }
+    w->Other++;
+}
+
+/* one HCI command during setup, synchronous (before the Windows stack exists) */
+static NTSTATUS BtHciSync(_In_ PBT_DEV Ctx, _In_reads_bytes_(Len) const UCHAR *Cmd, _In_ ULONG Len,
+                          _In_ USHORT Opcode, _Out_ BT_CMD_WAIT *W)
+{
+    ULONGLONG t0;
+    NTSTATUS st;
+    RtlZeroMemory(W, sizeof(*W));
+    W->Opcode = Opcode;
+    st = BtSend(Ctx, BCMBT_XFER_HCI_H2D, Cmd, Len);
+    if (!NT_SUCCESS(st))
+        return st;
+    InterlockedIncrement(&Ctx->CmdTx);
+    t0 = KeQueryInterruptTime();
+    while (BtMsSince(t0) < BCMBT_BOOT_TIMEOUT_MS) {
+        WdfSpinLockAcquire(Ctx->Lock);
+        (VOID)BtService(Ctx, BtDeliverSetup, W, NULL);
+        WdfSpinLockRelease(Ctx->Lock);
+        if (W->Done)
+            return STATUS_SUCCESS;
+        BtSleepMs(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
+{
+    PUCHAR ptb = NULL, cal = NULL, calBf = NULL, bdaddr = NULL;
+    ULONG ptbLen = 0, calLen = 0, calBfLen = 0, bdLen = 0;
+    bcmbt_setup_plan plan;
+    UCHAR cmd[300];
+    BT_CMD_WAIT w;
+    SIZE_T i, steps;
+    NTSTATUS st;
+    int n, rc, fatal = 1, cmdLen = 0;
+    USHORT op = 0;
+
+    RtlZeroMemory(&w, sizeof(w));
+
+    BtReached(Ctx, BTS_RINGS);
+    st = BtOpenRings(Ctx);
+    if (!NT_SUCCESS(st)) {
+        BtFail(Ctx, BTS_RINGS, st);
+        return st;
+    }
+
+    BtReached(Ctx, BTS_SETUP);
+    st = BtLoadVerified(Ctx, L"PtbPath", L"PtbSha256", ".ptb", 64u * 1024u, L"PtbVerdict", &ptb, &ptbLen);
+    (VOID)BtParamBlob(Ctx->Device, L"CalBlob", 64u * 1024u, &cal, &calLen);
+    (VOID)BtParamBlob(Ctx->Device, L"CalBfBlob", 64u * 1024u, &calBf, &calBfLen);
+    (VOID)BtParamBlob(Ctx->Device, L"BdAddr", 6, &bdaddr, &bdLen);
+    BtReceipt(Ctx->Device, L"CalBlobLength", calLen);
+    BtReceipt(Ctx->Device, L"CalBfBlobLength", calBfLen);
+    if (NT_SUCCESS(st)) {
+        rc = bcmbt_setup_plan_init(&plan, Ctx->Chip, Ctx->Otp.stepping, cal, calLen, calBf, calBfLen, ptb, ptbLen);
+        BtReceipt(Ctx->Device, L"SetupPlanStatus", (ULONG)rc);
+        BtReceipt(Ctx->Device, L"SetupCalBf", (ULONG)bcmbt_cal_select(Ctx->Chip, Ctx->Otp.stepping));
+        if (rc != BCMBT_OK)
+            st = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (NT_SUCCESS(st)) {
+        steps = bcmbt_setup_steps(&plan);
+        BtReceipt(Ctx->Device, L"SetupSteps", (ULONG)steps);
+        for (i = 0; i < steps && NT_SUCCESS(st); i++) {
+            n = bcmbt_setup_cmd(&plan, i, cmd, sizeof(cmd), &op, &fatal);
+            if (n < 0) {
+                st = STATUS_INTERNAL_ERROR;
+                break;
+            }
+            st = BtHciSync(Ctx, cmd, (ULONG)n, op, &w);
+            BtReceipt(Ctx->Device, L"SetupStep", (ULONG)i);
+            BtReceipt(Ctx->Device, L"SetupLastOpcode", op);
+            BtReceipt(Ctx->Device, L"SetupLastHciStatus", NT_SUCCESS(st) ? w.Status : 0xffu);
+            if (NT_SUCCESS(st) && w.Status != 0 && fatal)
+                st = STATUS_DEVICE_PROTOCOL_ERROR;
+            else if (NT_SUCCESS(st) && w.Status != 0)
+                BtReceipt(Ctx->Device, L"SetupToleratedFailures", 1);
+        }
+    }
+    if (NT_SUCCESS(st)) {
+        BtReached(Ctx, BTS_BDADDR);
+        rc = bcmbt_bdaddr_decide(Ctx->Chip, w.Ret, w.RetLen, bdLen == 6 ? bdaddr : NULL, cmd, sizeof(cmd), &cmdLen);
+        BtReceipt(Ctx->Device, L"BdAddrDecision", (ULONG)rc);   /* 0 kept, 1 set, <0 refused */
+        if (bdLen == 6 && w.RetLen == 6) {
+            UCHAR wire[6];
+            bcmbt_bdaddr_from_adt(bdaddr, wire);
+            BtReceipt(Ctx->Device, L"BdAddrMatchesPlatform", RtlCompareMemory(wire, w.Ret, 6) == 6 ? 1u : 0u);
+        }
+        if (rc == 1) {
+            st = BtHciSync(Ctx, cmd, (ULONG)cmdLen, BCMBT_HCI_OP_VS_SET_BDADDR, &w);
+            BtReceipt(Ctx->Device, L"BdAddrSetHciStatus", NT_SUCCESS(st) ? w.Status : 0xffu);
+            if (NT_SUCCESS(st) && w.Status)
+                st = STATUS_DEVICE_PROTOCOL_ERROR;
+        } else if (rc < 0) {
+            st = STATUS_INVALID_DEVICE_STATE;
+        }
+        if (!NT_SUCCESS(st))
+            BtFail(Ctx, BTS_BDADDR, st);
+    } else {
+        BtFail(Ctx, BTS_SETUP, st);
+    }
+    if (NT_SUCCESS(st)) {
+        BtReached(Ctx, BTS_VERSION);
+        n = bcmbt_hci_cmd(cmd, sizeof(cmd), 0x1001, NULL, 0);   /* Read_Local_Version_Information */
+        st = BtHciSync(Ctx, cmd, (ULONG)n, 0x1001, &w);
+        if (NT_SUCCESS(st) && w.Status == 0 && w.RetLen >= 8) {
+            BtReceipt(Ctx->Device, L"HciVersion", w.Ret[0] | ((ULONG)w.Ret[1] << 8) | ((ULONG)w.Ret[2] << 16));
+            BtReceipt(Ctx->Device, L"LmpVersion", w.Ret[3]);
+            BtReceipt(Ctx->Device, L"Manufacturer", w.Ret[4] | ((ULONG)w.Ret[5] << 8));
+            BtReceipt(Ctx->Device, L"LmpSubversion", w.Ret[6] | ((ULONG)w.Ret[7] << 8));
+        } else {
+            BtFail(Ctx, BTS_VERSION, NT_SUCCESS(st) ? (LONG)w.Status : st);
+            if (NT_SUCCESS(st))
+                st = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+    }
+    BtReceipt(Ctx->Device, L"UnexpectedEventsDuringSetup", w.Other);
+    if (ptb) ExFreePoolWithTag(ptb, BT_TAG);
+    if (cal) ExFreePoolWithTag(cal, BT_TAG);
+    if (calBf) ExFreePoolWithTag(calBf, BT_TAG);
+    if (bdaddr) {
+        RtlSecureZeroMemory(bdaddr, bdLen);
+        ExFreePoolWithTag(bdaddr, BT_TAG);
+    }
+    if (NT_SUCCESS(st))
+        BtReached(Ctx, BTS_READY);
+    return st;
+}
+
+/* ---------------------------------------------------------------- runtime (B5) */
+static VOID BtFifoPut(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+{
+    BT_PKT *p;
+    if (F->Count == FIFO_N || Len > sizeof(p->Data)) {
+        InterlockedIncrement(&Ctx->Drops);
+        return;
+    }
+    p = &F->Pkt[(F->Head + F->Count) % FIFO_N];
+    p->Len = Len;
+    RtlCopyMemory(p->Data, Data, Len);
+    F->Count++;
+}
+
+/* Output buffer of a pended READ_HCI (METHOD_NEITHER from a kernel-mode caller). */
+static BOOLEAN BtReadBuffer(_In_ WDFREQUEST Req, _Out_ PUCHAR *Out, _Out_ PULONG Cap)
+{
+    WDF_REQUEST_PARAMETERS prm;
+    WDF_REQUEST_PARAMETERS_INIT(&prm);
+    WdfRequestGetParameters(Req, &prm);
+    *Out = (PUCHAR)WdfRequestWdmGetIrp(Req)->UserBuffer;
+    *Cap = (ULONG)prm.Parameters.DeviceIoControl.OutputBufferLength;
+    return WdfRequestGetRequestorMode(Req) == KernelMode && *Out != NULL;
+}
+
+static BOOLEAN BtCompleteRead(_In_ WDFQUEUE Q, _In_ UCHAR Type, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
+{
+    WDFREQUEST req;
+    PUCHAR out;
+    ULONG cap;
+    int n;
+    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Q, &req)))
+        return FALSE;
+    if (!BtReadBuffer(req, &out, &cap) || (n = bthx_read_fill(out, cap, Type, Data, Len)) < 0) {
+        /* BthPort sizes reads for the largest packet; anything else is a contract breach */
+        WdfRequestCompleteWithInformation(req, STATUS_BUFFER_TOO_SMALL, 0);
+        return TRUE;
+    }
+    WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, (ULONG_PTR)n);
+    return TRUE;
+}
+
+static VOID BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULONG Len, PVOID Arg)
+{
+    UNREFERENCED_PARAMETER(Arg);
+    if (Type == BTHX_TYPE_EVENT) {
+        InterlockedIncrement(&Ctx->EvRx);
+        if (Ctx->EvFifo->Count || !BtCompleteRead(Ctx->EventQ, Type, Data, Len))
+            BtFifoPut(Ctx, Ctx->EvFifo, Data, Len);
+    } else {
+        InterlockedIncrement(&Ctx->AclRx);
+        if (Ctx->AclFifo->Count || !BtCompleteRead(Ctx->AclQ, Type, Data, Len))
+            BtFifoPut(Ctx, Ctx->AclFifo, Data, Len);
+    }
+}
+
+static VOID BtDrainFifo(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type)
+{
+    while (F->Count) {
+        BT_PKT *p = &F->Pkt[F->Head];
+        if (!BtCompleteRead(Q, Type, p->Data, p->Len))
+            break;
+        F->Head = (F->Head + 1) % FIFO_N;
+        F->Count--;
+    }
+}
+
+static VOID BtTick(_In_ WDFTIMER Timer)
+{
+    PBT_DEV ctx = BtGet(WdfTimerGetParentObject(Timer));
+    InterlockedIncrement(&ctx->Ticks);
+    WdfSpinLockAcquire(ctx->Lock);
+    if (ctx->RingsOpen) {
+        BtDrainFifo(ctx, ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT);
+        BtDrainFifo(ctx, ctx->AclFifo, ctx->AclQ, BTHX_TYPE_ACL);
+        (VOID)BtService(ctx, BtDeliverRuntime, NULL, NULL);
+    }
+    WdfSpinLockRelease(ctx->Lock);
+}
+
+static VOID BtReadCanceled(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request)
+{
+    UNREFERENCED_PARAMETER(Queue);
+    WdfRequestCompleteWithInformation(Request, STATUS_CANCELLED, 0);
+}
+
+static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t OutLen,
+                        _In_ size_t InLen, _In_ ULONG Code)
+{
+    PBT_DEV ctx = BtGet(WdfIoQueueGetDevice(Queue));
+    WDF_REQUEST_PARAMETERS prm;
+    PUCHAR in, out;
+    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+
+    WDF_REQUEST_PARAMETERS_INIT(&prm);
+    WdfRequestGetParameters(Request, &prm);
+    /* METHOD_NEITHER from a kernel-mode caller: raw system addresses */
+    in = (PUCHAR)prm.Parameters.DeviceIoControl.Type3InputBuffer;
+    out = (PUCHAR)WdfRequestWdmGetIrp(Request)->UserBuffer;
+    if (WdfRequestGetRequestorMode(Request) != KernelMode) {   /* BthX is kernel-to-kernel only */
+        WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
+        return;
+    }
+    switch (Code) {
+    case IOCTL_BTHX_GET_VERSION:
+        if (out && OutLen >= sizeof(BTHX_VERSION)) {
+            ((PBTHX_VERSION)out)->Version = BTHX_DDI_VERSION_1;
+            info = sizeof(BTHX_VERSION);
+            st = STATUS_SUCCESS;
+        } else {
+            st = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    case IOCTL_BTHX_SET_VERSION:
+        st = (in && InLen >= sizeof(BTHX_VERSION) && ((PBTHX_VERSION)in)->Version == BTHX_DDI_VERSION_1)
+                 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+        break;
+    case IOCTL_BTHX_QUERY_CAPABILITIES:
+        if (out && OutLen >= sizeof(BTHX_CAPABILITIES)) {
+            PBTHX_CAPABILITIES c = (PBTHX_CAPABILITIES)out;
+            RtlZeroMemory(c, sizeof(*c));
+            c->MaxAclTransferInSize = BCMBT_MAX_ACL_IN;
+            c->ScoSupport = ScoSupportHCIBypass;   /* required value; no SCO over this transport */
+            c->MaxScoChannels = 1;
+            c->IsDeviceIdleCapable = FALSE;        /* polled transport: no wake source yet */
+            c->IsDeviceWakeCapable = FALSE;
+            info = sizeof(*c);
+            st = STATUS_SUCCESS;
+        } else {
+            st = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    case IOCTL_BTHX_WRITE_HCI: {
+        UCHAR type = 0;
+        const uint8_t *pkt = NULL;
+        uint32_t len = 0;
+        if (!in || !out || OutLen < sizeof(ULONG) ||
+            bthx_write_parse(in, InLen, &type, &pkt, &len) != BCMBT_OK) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        st = BtSend(ctx, (UCHAR)(type == BTHX_TYPE_COMMAND ? BCMBT_XFER_HCI_H2D : BCMBT_XFER_ACL_H2D), pkt, len);
+        if (NT_SUCCESS(st)) {
+            InterlockedIncrement(type == BTHX_TYPE_COMMAND ? &ctx->CmdTx : &ctx->AclTx);
+            *(PULONG)out = len;
+            info = sizeof(ULONG);
+        } else {
+            InterlockedIncrement(&ctx->TxFull);
+        }
+        break;
+    }
+    case IOCTL_BTHX_READ_HCI: {
+        ULONG t = 0;
+        if (!in || !out || (InLen != sizeof(UCHAR) && InLen != sizeof(ULONG))) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        t = InLen == sizeof(UCHAR) ? *in : *(PULONG)in;
+        if (t != BTHX_TYPE_EVENT && t != BTHX_TYPE_ACL) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        st = WdfRequestForwardToIoQueue(Request, t == BTHX_TYPE_EVENT ? ctx->EventQ : ctx->AclQ);
+        if (NT_SUCCESS(st))
+            return;   /* completed by the poll timer, or cancelled */
+        break;
+    }
+    default:
+        break;
+    }
+    WdfRequestCompleteWithInformation(Request, st, info);
+}
+
+/* child PDO: forward every BthX request to the parent's BthX queue */
+static VOID BtChildIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t OutLen,
+                         _In_ size_t InLen, _In_ ULONG Code)
+{
+    PBT_CHILD c = BtChildGet(WdfIoQueueGetDevice(Queue));
+    PBT_DEV p = BtGet(c->Parent);
+    WDF_REQUEST_FORWARD_OPTIONS fo;
+    NTSTATUS st;
+    UNREFERENCED_PARAMETER(OutLen);
+    UNREFERENCED_PARAMETER(InLen);
+    UNREFERENCED_PARAMETER(Code);
+    WDF_REQUEST_FORWARD_OPTIONS_INIT(&fo);
+    st = WdfRequestForwardToParentDeviceIoQueue(Request, p->BthxQ, &fo);
+    if (!NT_SUCCESS(st))
+        WdfRequestComplete(Request, st);
+}
+
+static NTSTATUS BtCreateChild(_In_ PBT_DEV Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(hwId, L"AppleBcmBt\\BthxTransport");
+    DECLARE_CONST_UNICODE_STRING(compatId, L"MS_BTHX_BTHMINI");
+    DECLARE_CONST_UNICODE_STRING(instId, L"0");
+    DECLARE_CONST_UNICODE_STRING(desc, L"Apple Broadcom Bluetooth radio");
+    DECLARE_CONST_UNICODE_STRING(containerId, BT_CONTAINERID_INTERNAL);
+    PWDFDEVICE_INIT init;
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_IO_QUEUE_CONFIG qc;
+    WDF_DEVICE_PNP_CAPABILITIES pnp;
+    WDFDEVICE child = NULL;
+    NTSTATUS st;
+
+    init = WdfPdoInitAllocate(Ctx->Device);
+    if (!init)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    st = WdfPdoInitAssignDeviceID(init, &hwId);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAddHardwareID(init, &hwId);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAddCompatibleID(init, &compatId);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAssignInstanceID(init, &instId);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAddDeviceText(init, &desc, &desc, 0x409);
+    if (NT_SUCCESS(st)) {
+        WdfPdoInitSetDefaultLocale(init, 0x409);
+        WdfPdoInitAllowForwardingRequestToParent(init);
+        st = WdfPdoInitAssignContainerID(init, &containerId);
+    }
+    if (!NT_SUCCESS(st)) {
+        WdfDeviceInitFree(init);
+        return st;
+    }
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BT_CHILD);
+    st = WdfDeviceCreate(&init, &attr, &child);
+    if (!NT_SUCCESS(st)) {
+        WdfDeviceInitFree(init);
+        return st;
+    }
+    BtChildGet(child)->Parent = Ctx->Device;
+    WDF_DEVICE_PNP_CAPABILITIES_INIT(&pnp);
+    pnp.Removable = WdfFalse;
+    pnp.SurpriseRemovalOK = WdfFalse;
+    pnp.UniqueID = WdfTrue;
+    WdfDeviceSetPnpCapabilities(child, &pnp);
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qc, WdfIoQueueDispatchParallel);
+    qc.EvtIoDeviceControl = BtChildIoctl;
+    qc.EvtIoInternalDeviceControl = BtChildIoctl;
+    qc.PowerManaged = WdfFalse;   /* version/capability IOCTLs arrive before D0 */
+    st = WdfIoQueueCreate(child, &qc, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    if (NT_SUCCESS(st))
+        st = WdfFdoAddStaticChild(Ctx->Device, child);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(child);
+        return st;
+    }
+    Ctx->Child = child;
+    return STATUS_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- PnP / power */
+static NTSTATUS BtPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Xlat)
+{
+    PBT_DEV ctx = BtGet(Device);
+    USHORT devId;
+    NTSTATUS st;
+
+    ctx->Failed = 0;
+    BtReceipt(Device, L"BtFailStep", 0);
+    BtReceipt(Device, L"BtStage", ctx->Stage);
+    BtReached(ctx, BTS_START);
+    st = WdfFdoQueryForInterface(Device, &GUID_BUS_INTERFACE_STANDARD, (PINTERFACE)&ctx->Bus,
+                                 sizeof(ctx->Bus), 1, NULL);
+    ctx->HaveBus = NT_SUCCESS(st);
+    BtReceipt(Device, L"BusInterfaceStatus", (ULONG)st);
+    if (!ctx->HaveBus)
+        return st;
+    devId = (USHORT)(BtCfgRead(ctx, 0x00, 4) >> 16);
+    ctx->Chip = bcmbt_chip_by_pci(devId);
+    if (!ctx->Chip) {
+        BtFail(ctx, BTS_START, devId);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    st = WdfFdoQueryForInterface(Device, &GUID_DEVICE_RESET_INTERFACE_STANDARD, (PINTERFACE)&ctx->Reset,
+                                 sizeof(ctx->Reset), DEVICE_RESET_INTERFACE_VERSION, NULL);
+    ctx->HaveReset = NT_SUCCESS(st);
+    BtReceipt(Device, L"ResetInterfaceStatus", (ULONG)st);
+    BtConfigReceipts(ctx);
+
+    BtReached(ctx, BTS_RESOURCES);
+    st = BtResources(ctx, Raw, Xlat);
+    if (!NT_SUCCESS(st)) {
+        BtFail(ctx, BTS_RESOURCES, st);
+        return st;
+    }
+    /* From here on the line stays disabled whatever the stage (B1 included). */
+    BtCommand(ctx, FALSE);
+    if (ctx->Stage >= 2)
+        st = BtStage2(ctx);
+    /* A failed bring-up step leaves the devnode started with receipts readable: the
+     * checkpoint is the receipt, not a Code 10. */
+    return STATUS_SUCCESS;
+}
+
+static VOID BtTeardown(_In_ PBT_DEV Ctx)
+{
+    if (Ctx->TimerOn) {
+        WdfTimerStop(Ctx->Timer, TRUE);
+        Ctx->TimerOn = FALSE;
+    }
+    if (Ctx->Booted && Ctx->Bar0) {
+        BtCommand(Ctx, FALSE);   /* no DMA after this point */
+        Ctx->RingsOpen = FALSE;
+        Ctx->Booted = FALSE;
+        if (Ctx->FlrMode)
+            (VOID)BtFlr(Ctx);    /* leave the chip in ROM state for the next start */
+    }
+}
+
+static NTSTATUS BtRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Xlat)
+{
+    PBT_DEV ctx = BtGet(Device);
+    UNREFERENCED_PARAMETER(Xlat);
+    BtTeardown(ctx);
+    if (ctx->FwCb) { WdfObjectDelete(ctx->FwCb); ctx->FwCb = NULL; }
+    if (ctx->Cb) { WdfObjectDelete(ctx->Cb); ctx->Cb = NULL; }
+    if (ctx->Dma) { WdfObjectDelete(ctx->Dma); ctx->Dma = NULL; }
+    if (ctx->Bar0) { MmUnmapIoSpace(ctx->Bar0, ctx->Bar0Len); ctx->Bar0 = NULL; }
+    if (ctx->Bar2) { MmUnmapIoSpace(ctx->Bar2, ctx->Bar2Len); ctx->Bar2 = NULL; }
+    if (ctx->HaveReset && ctx->Reset.InterfaceDereference)
+        ctx->Reset.InterfaceDereference(ctx->Reset.Context);
+    if (ctx->HaveBus && ctx->Bus.InterfaceDereference)
+        ctx->Bus.InterfaceDereference(ctx->Bus.Context);
+    ctx->HaveReset = ctx->HaveBus = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Prev)
+{
+    PBT_DEV ctx = BtGet(Device);
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (ctx->Failed || ctx->Stage < 3 || !ctx->Bar0)
+        return STATUS_SUCCESS;
+    if (ctx->Booted) {   /* return from a low-power state: wake the firmware */
+        BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_UNQUIESCE);
+        if (ctx->TimerOn == FALSE && ctx->Stage >= 5) {
+            ctx->TimerOn = TRUE;
+            WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
+        }
+        return STATUS_SUCCESS;
+    }
+    UNREFERENCED_PARAMETER(Prev);
+    st = BtStage3(ctx);
+    if (NT_SUCCESS(st) && ctx->Stage >= 4)
+        st = BtStage4(ctx);
+    if (NT_SUCCESS(st) && ctx->Stage >= 5) {
+        ctx->TimerOn = TRUE;
+        WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
+    }
+    /* failures are receipts (see BtPrepare); the devnode stays up for collection */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
+{
+    PBT_DEV ctx = BtGet(Device);
+    if (ctx->TimerOn) {
+        WdfTimerStop(ctx->Timer, TRUE);
+        ctx->TimerOn = FALSE;
+    }
+    if (ctx->Booted && Target != WdfPowerDeviceD3Final)
+        BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_QUIESCE);
+    BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
+    BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
+    BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
+    BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
+    BtReceipt(Device, L"AclRx", (ULONG)ctx->AclRx);
+    BtReceipt(Device, L"BadEntries", (ULONG)ctx->Bad);
+    BtReceipt(Device, L"FifoDrops", (ULONG)ctx->Drops);
+    BtReceipt(Device, L"TxRingFull", (ULONG)ctx->TxFull);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtSelfIoInit(_In_ WDFDEVICE Device)
+{
+    PBT_DEV ctx = BtGet(Device);
+    NTSTATUS st;
+    if (ctx->Stage < 5 || ctx->Failed || !ctx->RingsOpen)
+        return STATUS_SUCCESS;
+    BtReached(ctx, BTS_CHILD);
+    st = BtCreateChild(ctx);
+    BtReceipt(Device, L"ChildStatus", (ULONG)st);
+    if (NT_SUCCESS(st))
+        BtReached(ctx, BTS_RUNNING);
+    else
+        BtFail(ctx, BTS_CHILD, st);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_IO_QUEUE_CONFIG qc;
+    WDF_TIMER_CONFIG tc;
+    WDFDEVICE dev;
+    PBT_DEV ctx;
+    NTSTATUS st;
+    UNREFERENCED_PARAMETER(Driver);
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = BtPrepare;
+    pnp.EvtDeviceReleaseHardware = BtRelease;
+    pnp.EvtDeviceD0Entry = BtD0Entry;
+    pnp.EvtDeviceD0Exit = BtD0Exit;
+    pnp.EvtDeviceSelfManagedIoInit = BtSelfIoInit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(Init, &pnp);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BT_DEV);
+    st = WdfDeviceCreate(&Init, &attr, &dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    ctx = BtGet(dev);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Device = dev;
+    if (!BtParamUlong(dev, L"Stage", &ctx->Stage) || ctx->Stage == 0 || ctx->Stage > 5)
+        ctx->Stage = 1;
+    if (!BtParamUlong(dev, L"PollMs", &ctx->PollMs) || ctx->PollMs == 0 || ctx->PollMs > 100)
+        ctx->PollMs = 2;
+    if (!BtParamUlong(dev, L"FlrMode", &ctx->FlrMode) || ctx->FlrMode > 1)
+        ctx->FlrMode = 1;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+    attr.ParentObject = dev;
+    st = WdfSpinLockCreate(&attr, &ctx->Lock);
+    if (!NT_SUCCESS(st))
+        return st;
+    {   /* FIFOs live as long as the device (WDF memory parented to it) */
+        WDFMEMORY m;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = dev;
+        st = WdfMemoryCreate(&attr, NonPagedPoolNx, BT_TAG, sizeof(BT_FIFO), &m, (PVOID *)&ctx->EvFifo);
+        if (!NT_SUCCESS(st))
+            return st;
+        st = WdfMemoryCreate(&attr, NonPagedPoolNx, BT_TAG, sizeof(BT_FIFO), &m, (PVOID *)&ctx->AclFifo);
+        if (!NT_SUCCESS(st))
+            return st;
+        RtlZeroMemory(ctx->EvFifo, sizeof(BT_FIFO));
+        RtlZeroMemory(ctx->AclFifo, sizeof(BT_FIFO));
+    }
+
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BtTick, ctx->PollMs);
+    tc.UseHighResolutionTimer = WdfTrue;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+    attr.ParentObject = dev;
+    st = WdfTimerCreate(&tc, &attr, &ctx->Timer);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    WDF_IO_QUEUE_CONFIG_INIT(&qc, WdfIoQueueDispatchParallel);
+    qc.EvtIoDeviceControl = BtBthxIoctl;
+    qc.EvtIoInternalDeviceControl = BtBthxIoctl;
+    qc.PowerManaged = WdfFalse;
+    st = WdfIoQueueCreate(dev, &qc, WDF_NO_OBJECT_ATTRIBUTES, &ctx->BthxQ);
+    if (!NT_SUCCESS(st))
+        return st;
+    WDF_IO_QUEUE_CONFIG_INIT(&qc, WdfIoQueueDispatchManual);
+    qc.EvtIoCanceledOnQueue = BtReadCanceled;
+    qc.PowerManaged = WdfFalse;
+    st = WdfIoQueueCreate(dev, &qc, WDF_NO_OBJECT_ATTRIBUTES, &ctx->EventQ);
+    if (NT_SUCCESS(st))
+        st = WdfIoQueueCreate(dev, &qc, WDF_NO_OBJECT_ATTRIBUTES, &ctx->AclQ);
+    return st;
+}
+
+static VOID BtUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG cfg;
+    WDF_DRIVER_CONFIG_INIT(&cfg, BtAdd);
+    cfg.EvtDriverUnload = BtUnload;
+    cfg.DriverPoolTag = BT_TAG;
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+}
