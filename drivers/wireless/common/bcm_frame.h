@@ -46,6 +46,10 @@ typedef struct bcm_tx_frame {
 /* 802.11 data frame from Windows -> firmware TX_POST fields; 0 or a BCM_FRAME_E* code */
 int bcm_frame_tx_from_80211(const uint8_t *f, size_t len, bcm_tx_frame *out);
 
+/* Ethernet II / 802.3 frame from Windows (fallback switch WlanTxFormat) -> TX_POST fields:
+ * the 14-byte header as is, payload after it, priority 0.  0 or a BCM_FRAME_E* code. */
+int bcm_frame_tx_from_eth(const uint8_t *f, size_t len, bcm_tx_frame *out);
+
 /* 802.11 data header (+ SNAP) for one received Ethernet frame: 32 bytes for an Ethernet II
  * type, 24 for an 802.3 length frame; 0 if it does not fit in cap. */
 size_t bcm_frame_rx_80211_hdr(const uint8_t eth[14], const uint8_t bssid[6], uint8_t *out, size_t cap);

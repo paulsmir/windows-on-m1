@@ -242,6 +242,21 @@ int main(void)
     test_pktid();
     test_rxpost();
     test_frame();
+    /* W5 fallback switch WlanTxFormat: Ethernet II input (EXP2532 bench review) */
+    {
+        uint8_t ef[14 + 60];
+        bcm_tx_frame et;
+        memset(ef, 0, sizeof(ef));
+        memcpy(ef, "\x02\xaa\xbb\xcc\xdd\xee\x02\x11\x22\x33\x44\x55", 12);
+        ef[12] = 0x88; ef[13] = 0x8e;
+        assert(bcm_frame_tx_from_eth(ef, sizeof(ef), &et) == 0);
+        assert(memcmp(et.eth, ef, 14) == 0 && et.payload_off == 14 && et.payload_len == 60 && et.prio == 0 &&
+               et.snap == 1 && et.ethertype == 0x888e);
+        ef[12] = 0x00; ef[13] = 60;                    /* 802.3 length frame */
+        assert(bcm_frame_tx_from_eth(ef, sizeof(ef), &et) == 0 && et.snap == 0 && et.ethertype == 0);
+        assert(bcm_frame_tx_from_eth(ef, 13, &et) == BCM_FRAME_ESHORT);
+        assert(bcm_frame_tx_from_eth(NULL, 20, &et) == BCM_FRAME_ESHORT);
+    }
     printf("test_bcm_w4: all tests passed\n");
     return 0;
 }

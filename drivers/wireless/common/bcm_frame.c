@@ -47,6 +47,23 @@ static int snap_kind(const uint8_t *llc, size_t avail, uint16_t *type)
     return 0;
 }
 
+int bcm_frame_tx_from_eth(const uint8_t *f, size_t len, bcm_tx_frame *out)
+{
+    uint16_t t;
+    if (!f || !out || len < 14u)
+        return BCM_FRAME_ESHORT;
+    if (len - 14u > BCM_FRAME_TX_MAX_PAYLOAD)
+        return BCM_FRAME_ETOOBIG;
+    cp(out->eth, f, 14);
+    t = (uint16_t)(((unsigned)f[12] << 8) | f[13]);
+    out->snap = t >= 0x0600u ? 1u : 0u;
+    out->ethertype = t >= 0x0600u ? t : 0u;
+    out->prio = 0;
+    out->payload_off = 14u;
+    out->payload_len = (uint32_t)(len - 14u);
+    return 0;
+}
+
 int bcm_frame_tx_from_80211(const uint8_t *f, size_t len, bcm_tx_frame *out)
 {
     size_t h;

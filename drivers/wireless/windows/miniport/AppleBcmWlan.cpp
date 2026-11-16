@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 11u
+#define WLAN_VERSION 12u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -115,6 +115,7 @@ enum { WLAN_CONN_IDLE = 0, WLAN_CONN_CONNECTING = 1, WLAN_CONN_ASSOCIATED = 2, W
 #define WLAN_DISCONNECT_TIMEOUT_MS 2000u
 #define WLAN_ASSOC_IES_MAX 512u
 #define WLAN_LISTEN_INTERVAL 10u      /* not reported by the firmware; documented in the W5 note */
+#define WLAN_RX_HOLD_MAX 16u          /* 0.1.12.0: frames held between link-up and the association result */
 
 typedef struct WLAN_CONNECT_BSS {
     UCHAR Bssid[6];
@@ -218,6 +219,10 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ConnectTasks, ConnectOk, ConnectFail, AssocResults, AssocLastStatus, AssocLastIhv;
     volatile LONG AssocIndicationErrors, KeysAdd, KeysAddFail, KeysRefused, KeysDel, DisconnectTasks;
     volatile LONG Disassociations, LinkDownEvents, RxEapol, ConnectAborts;
+    volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
+    volatile LONG RxHeld, RxEarlyFlushed;
+    ULONG TxFormat;                  /* Parameters WlanTxFormat: 0 802.11 (default), 1 auto, 2 Ethernet */
+    ULONG RxFormat;                  /* Parameters WlanRxFormat: 0 802.11+SNAP (default), 1 Ethernet */
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_CONTEXT, WlanGetContext)
 
@@ -769,6 +774,10 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanLinkLastStatus", (ULONG)w->LinkStatus);
     BcmWriteReceipt(Device, L"WlanLinkLastReason", (ULONG)w->LinkReason);
     BcmWriteReceipt(Device, L"WlanRxEapol", (ULONG)w->RxEapol);
+    BcmWriteReceipt(Device, L"WlanRxHeld", (ULONG)w->RxHeld);
+    BcmWriteReceipt(Device, L"WlanRxEarlyFlushed", (ULONG)w->RxEarlyFlushed);
+    BcmWriteReceipt(Device, L"WlanTxFormat", w->TxFormat);
+    BcmWriteReceipt(Device, L"WlanRxFormat", w->RxFormat);
     BcmDataWriteReceipts(Device, BcmBusGetContext(Device));
 }
 
@@ -793,6 +802,8 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
     InterlockedExchange(&w->LinkReason, (LONG)Ev->reason);
     st = InterlockedCompareExchange(&w->ConnState, 0, 0);
     if (st == WLAN_CONN_CONNECTING || st == WLAN_CONN_DISCONNECTING) {
+        if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)
+            InterlockedExchange(&w->RxEarly, 1);      /* hold the AP's first EAPOL (bench review a) */
         InterlockedExchange(&w->LinkClass, (LONG)cls);
         KeSetEvent(&w->LinkEvent, IO_NO_INCREMENT, FALSE);
     } else if (st == WLAN_CONN_ASSOCIATED && cls == BCM_LINK_DOWN) {
@@ -908,6 +919,37 @@ static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _
     InterlockedExchange(&w->AssocLastIhv, (LONG)Ihv);
 }
 
+/* frames held for a connect that failed (or a peer that left) go back to the pool; the
+ * buffers are returned outside RxPendLock (the bus DPC calls the RX hook under its own lock) */
+static VOID WlanRxFlushPending(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    USHORT bufs[BCM_RX_POOL];
+    ULONG n = 0, i;
+    KIRQL irql;
+    InterlockedExchange(&w->RxEarly, 0);
+    KeAcquireSpinLock(&w->RxPendLock, &irql);
+    while (w->RxPendCount && n < BCM_RX_POOL) {
+        bufs[n++] = w->RxPend[w->RxPendHead].Buf;
+        w->RxPendHead = (w->RxPendHead + 1u) % BCM_RX_POOL;
+        w->RxPendCount--;
+    }
+    KeReleaseSpinLock(&w->RxPendLock, irql);
+    for (i = 0; i < n; i++)
+        BcmDataReturnRx(bus, bufs[i]);
+    InterlockedAdd(&w->RxEarlyFlushed, (LONG)n);
+}
+
+/* held frames: indicate them now that Associated is set (after ASSOCIATION_RESULT) */
+static VOID WlanRxKick(_In_ PWLAN_CONTEXT w)
+{
+    InterlockedExchange(&w->RxEarly, 0);
+    if (w->RxQueue && w->RxPendCount &&
+        InterlockedCompareExchange(&WlanQueueGetContext(w->RxQueue)->Notify, 0, 1) == 1)
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(w->RxQueue);
+}
+
 /* PASSIVE: remove the peer's state (W5 note 2): keys, flowrings, the TX gate */
 static VOID WlanDropPeer(_In_ WDFDEVICE Device)
 {
@@ -917,6 +959,7 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     LONG fw = 0;
     ULONG i;
     InterlockedExchange(&w->Associated, 0);
+    WlanRxFlushPending(Device);
     if (BcmBusCountryApplied(bus)) {
         /* pairwise (peer) and the group slots 1..3: wsec_key with length 0 */
         if (bcm_wsec_key_build(kb, sizeof(kb), 0, NULL, 0, 0, BCM_KEY_PRIMARY, w->Bssid, 0, 0, 0))
@@ -1022,6 +1065,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                 LONG dfw = 0;
                 (VOID)BcmBusDisconnect(bus, b->Bssid, 3u, &dfw);   /* stop the firmware attempt */
                 InterlockedExchange(&w->ConnState, WLAN_CONN_IDLE);
+                WlanRxFlushPending(Device);                         /* held frames of this attempt */
             }
         }
         WlanIndicateAssocResult(Device, Work->Hdr.PortId, b, c->Psk, as, ihv,
@@ -1029,6 +1073,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         if (as == WDI_ASSOC_STATUS_SUCCESS) {
             InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);
             InterlockedExchange(&w->Associated, 1);            /* W4 TX gate (W3 still applies) */
+            WlanRxKick(w);                                      /* held EAPOL, after the result */
             done = NDIS_STATUS_SUCCESS;
             break;
         }
@@ -1503,6 +1548,25 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 }
                 k->N++;
             }
+            /* hygiene (c): the parser's copy of every key blob is zeroed by us before the
+             * generated cleanup releases it (the parsed elements are writable driver memory) */
+            for (i = 0; i < params.SetCipherKey.ElementCount; i++) {
+                WDI_SET_ADD_CIPHER_KEYS_CONTAINER *z = &params.SetCipherKey.pElements[i];
+                if (z->Optional.CCMPKey_IsPresent && z->CCMPKey.pElements)
+                    RtlSecureZeroMemory(z->CCMPKey.pElements, z->CCMPKey.ElementCount);
+                if (z->Optional.GCMPKey_IsPresent && z->GCMPKey.pElements)
+                    RtlSecureZeroMemory(z->GCMPKey.pElements, z->GCMPKey.ElementCount);
+                if (z->Optional.GCMP_256Key_IsPresent && z->GCMP_256Key.pElements)
+                    RtlSecureZeroMemory(z->GCMP_256Key.pElements, z->GCMP_256Key.ElementCount);
+                if (z->Optional.BIPKey_IsPresent && z->BIPKey.pElements)
+                    RtlSecureZeroMemory(z->BIPKey.pElements, z->BIPKey.ElementCount);
+                if (z->Optional.BIP_GMAC_256Key_IsPresent && z->BIP_GMAC_256Key.pElements)
+                    RtlSecureZeroMemory(z->BIP_GMAC_256Key.pElements, z->BIP_GMAC_256Key.ElementCount);
+                if (z->Optional.WEPKey_IsPresent && z->WEPKey.pElements)
+                    RtlSecureZeroMemory(z->WEPKey.pElements, z->WEPKey.ElementCount);
+                if (z->Optional.IHVKey_IsPresent && z->IHVKey.pElements)
+                    RtlSecureZeroMemory(z->IHVKey.pElements, z->IHVKey.ElementCount);
+            }
             CleanupParsedWdiSetAddCipherKeysToIhv(&params);
         } else {
             WDI_SET_DELETE_CIPHER_KEYS_PARAMETERS params;
@@ -1624,6 +1688,7 @@ static BOOLEAN WlanRxHook(_In_opt_ PVOID HookCtx, _In_ ULONG Buf, _In_reads_byte
     size_t off, len;
     KIRQL irql;
     BOOLEAN queued = FALSE, notify = FALSE;
+    uint32_t gate;
     UNREFERENCED_PARAMETER(Flags);
     UNREFERENCED_PARAMETER(IfIdx);
     if (!device)
@@ -1631,14 +1696,23 @@ static BOOLEAN WlanRxHook(_In_opt_ PVOID HookCtx, _In_ ULONG Buf, _In_reads_byte
     w = WlanGetContext(device);
     bus = BcmBusGetContext(device);
     InterlockedIncrement(&w->RxSeen);
-    if (!InterlockedCompareExchange(&w->Associated, 0, 0) || !w->RxQueue) {
+    gate = bcm_rx_gate(InterlockedCompareExchange(&w->Associated, 0, 0) != 0,
+                       InterlockedCompareExchange(&w->RxEarly, 0, 0) != 0, w->RxPendCount, WLAN_RX_HOLD_MAX);
+    if (gate == BCM_RX_DROP || !w->RxQueue) {
         InterlockedIncrement(&w->RxNotAssoc);
         return FALSE;
     }
     if (Len >= 14 && Va[12] == 0x88 && Va[13] == 0x8e)
         InterlockedIncrement(&w->RxEapol);           /* a count only: no EAPOL byte is kept */
     base = BcmRxBufVa(bus, Buf);
-    if (!base || Va < base || bcm_frame_rx_rewrite(base, BCM_RX_BUF_LEN, (size_t)(Va - base), Len, w->Bssid, &off, &len) != 0) {
+    if (!base || Va < base) {
+        InterlockedIncrement(&w->RxConvErr);
+        return FALSE;
+    }
+    if (w->RxFormat == 1) {
+        off = (size_t)(Va - base);                   /* fallback: the firmware's Ethernet frame */
+        len = Len;
+    } else if (bcm_frame_rx_rewrite(base, BCM_RX_BUF_LEN, (size_t)(Va - base), Len, w->Bssid, &off, &len) != 0) {
         InterlockedIncrement(&w->RxConvErr);
         return FALSE;
     }
@@ -1655,6 +1729,10 @@ static BOOLEAN WlanRxHook(_In_opt_ PVOID HookCtx, _In_ ULONG Buf, _In_reads_byte
     if (!queued) {
         InterlockedIncrement(&w->RxPendFull);
         return FALSE;
+    }
+    if (gate == BCM_RX_HOLD) {
+        InterlockedIncrement(&w->RxHeld);            /* indicated after the association result */
+        return TRUE;
     }
     notify = InterlockedCompareExchange(&WlanQueueGetContext(w->RxQueue)->Notify, 0, 1) == 1;
     if (notify)
@@ -1679,6 +1757,9 @@ static VOID WlanRxAdvance(_In_ PWLAN_QUEUE Q)
     NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(Q->Rings);
     KIRQL irql;
+    /* 0.1.12.0: nothing is indicated before the association result (held frames wait) */
+    if (!bcm_rx_may_indicate(InterlockedCompareExchange(&w->Associated, 0, 0) != 0))
+        return;
     KeAcquireSpinLock(&w->RxPendLock, &irql);
     while (w->RxPendCount && pr->BeginIndex != pr->EndIndex && fr->BeginIndex != fr->EndIndex) {
         ULONG i = w->RxPendHead;
@@ -1693,7 +1774,7 @@ static VOID WlanRxAdvance(_In_ PWLAN_QUEUE Q)
         NetExtensionGetFragmentReturnContext(&Q->RcExt, fi)->Handle =
             (NET_FRAGMENT_RETURN_CONTEXT_HANDLE)(ULONG_PTR)(w->RxPend[i].Buf + 1u);
         RtlZeroMemory(&pkt->Layout, sizeof(pkt->Layout));
-        pkt->Layout.Layer2Type = (UINT8)NetPacketLayer2TypeIeee80211;
+        pkt->Layout.Layer2Type = (UINT8)(w->RxFormat == 1 ? NetPacketLayer2TypeEthernet : NetPacketLayer2TypeIeee80211);
         pkt->FragmentIndex = fi;
         pkt->FragmentCount = 1;
         pkt->Ignore = 0;
@@ -1775,7 +1856,13 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
         InterlockedIncrement(&w->TxClass[cls & 3]);
         if (!tooBig && bcm_frame_has_snap(bounce, total))
             InterlockedIncrement(&w->TxSnap);
-        rc = tooBig ? BCM_FRAME_ETOOBIG : bcm_frame_tx_from_80211(bounce, total, &t);
+        /* Parameters WlanTxFormat (fallback, default 0 = the W4 assumption) */
+        if (tooBig)
+            rc = BCM_FRAME_ETOOBIG;
+        else if (w->TxFormat == 2 || (w->TxFormat == 1 && cls == BCM_FC_ETHERNET))
+            rc = bcm_frame_tx_from_eth(bounce, total, &t);
+        else
+            rc = bcm_frame_tx_from_80211(bounce, total, &t);
         if (rc != 0) {
             InterlockedIncrement(&w->TxConvErr[(-rc) < 6 ? -rc : 0]);
             if (tooBig)
@@ -2119,9 +2206,21 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
          * the 802.11 header; the docs do not specify, the W2 run decides (one boot, restart) */
         if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(device), KEY_READ,
                                                          WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            ULONG tf = 0, rf = 0;
             RtlInitUnicodeString(&name, L"WlanBeaconHeader");
             if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
                 v = 1;
+            /* 0.1.12.0 fallback switches (default 0 = the W4 frame-format assumption):
+             * WlanTxFormat 0 802.11+SNAP only, 1 auto by classification, 2 Ethernet only;
+             * WlanRxFormat 0 802.11+SNAP rewrite (Layer2 802.11), 1 Ethernet as received */
+            RtlInitUnicodeString(&name, L"WlanTxFormat");
+            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &tf)) || tf > 2)
+                tf = 0;
+            RtlInitUnicodeString(&name, L"WlanRxFormat");
+            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &rf)) || rf > 1)
+                rf = 0;
+            w->TxFormat = tf;
+            w->RxFormat = rf;
             WdfRegistryClose(key);
         }
         w->BeaconHeader = v ? 1u : 0u;

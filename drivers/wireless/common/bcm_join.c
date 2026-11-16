@@ -299,6 +299,20 @@ int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, siz
     return -1;
 }
 
+uint32_t bcm_rx_gate(int associated, int early_open, uint32_t pending, uint32_t hold_max)
+{
+    if (associated)
+        return BCM_RX_DELIVER;
+    if (early_open && pending < hold_max)
+        return BCM_RX_HOLD;
+    return BCM_RX_DROP;
+}
+
+int bcm_rx_may_indicate(int associated)
+{
+    return associated ? 1 : 0;
+}
+
 void bcm_eapol_init(bcm_eapol_pend *p)
 {
     if (p)

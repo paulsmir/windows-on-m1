@@ -114,4 +114,11 @@ size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16
 int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
                  uint32_t *index, uint32_t *flags);
 
+/* RX gate (0.1.12.0): associated -> deliver; between link-up and the association result
+ * (early_open) hold up to hold_max frames; otherwise drop.  Held frames are indicated only
+ * once bcm_rx_may_indicate (Associated) is true. */
+enum { BCM_RX_DROP = 0, BCM_RX_HOLD = 1, BCM_RX_DELIVER = 2 };
+uint32_t bcm_rx_gate(int associated, int early_open, uint32_t pending, uint32_t hold_max);
+int bcm_rx_may_indicate(int associated);
+
 #endif

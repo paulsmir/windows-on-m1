@@ -246,6 +246,33 @@ int main(void)
         assert(bcm_key_plan(1, 3, 1, 0, 16, &idx, &fl) == -1);          /* other key types */
     }
 
+    /* RX gate (0.1.12.0, bench review a): frames between link-up and the association
+     * result are held, delivered only once Associated; never more than hold_max held */
+    {
+        assert(bcm_rx_gate(1, 0, 500, 16) == BCM_RX_DELIVER);
+        assert(bcm_rx_gate(1, 1, 0, 16) == BCM_RX_DELIVER);
+        assert(bcm_rx_gate(0, 1, 0, 16) == BCM_RX_HOLD);
+        assert(bcm_rx_gate(0, 1, 15, 16) == BCM_RX_HOLD);
+        assert(bcm_rx_gate(0, 1, 16, 16) == BCM_RX_DROP);
+        assert(bcm_rx_gate(0, 0, 0, 16) == BCM_RX_DROP);
+        /* ordering: link-up -> EAPOL 1 -> association result -> delivery */
+        {
+            int assoc = 0, early = 0, delivered = 0;
+            uint32_t pending = 0;
+            early = 1;                                           /* E_SET_SSID status 0 */
+            if (bcm_rx_gate(assoc, early, pending, 16) == BCM_RX_HOLD)
+                pending++;                                       /* message 1 arrives */
+            assert(pending == 1 && !bcm_rx_may_indicate(assoc));
+            assoc = 1;                                           /* after ASSOCIATION_RESULT */
+            early = 0;
+            if (bcm_rx_may_indicate(assoc)) {
+                delivered += (int)pending;
+                pending = 0;
+            }
+            assert(delivered == 1 && pending == 0);
+        }
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

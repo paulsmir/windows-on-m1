@@ -48,7 +48,12 @@ class W5Connect(unittest.TestCase):
     def test_key_material_paths(self):
         h = MP[MP.index("case WDI_SET_ADD_CIPHER_KEYS:"):MP.index("case WDI_TASK_DISCONNECT: {")]
         # the CCMP bytes are copied only into the WLAN_KEY entry
-        self.assertEqual(len(re.findall(r"CCMPKey\.pElements", MP)), 1)
+        self.assertEqual(len(re.findall(r"RtlCopyMemory\([^;]*CCMPKey\.pElements", MP)), 1)
+        for m in re.finditer(r"[^\n]*CCMPKey\.pElements[^\n]*", MP):
+            line = m.group(0)
+            self.assertTrue("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);" in line or
+                            "RtlSecureZeroMemory(z->CCMPKey.pElements" in line or
+                            "z->CCMPKey.pElements)" in line, line)
         self.assertIn("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);", h)
         self.assertIn("RtlSecureZeroMemory(k, sizeof(*k));", h)
         dk = body(MP, "static VOID WlanDoKeys(")
@@ -91,6 +96,48 @@ class W5Connect(unittest.TestCase):
         # never a driver-initiated roam
         self.assertNotIn("WDI_INDICATION_ROAMING_NEEDED", MP)
         self.assertNotIn("BCM_E_ROAM", MP + BUS)
+
+    def test_rx_hold_until_association_result(self):
+        """0.1.12.0 (bench review a): frames from link-up are held, never indicated before
+        ASSOCIATION_RESULT; held frames are flushed when the attempt fails."""
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        self.assertIn("if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)\n            InterlockedExchange(&w->RxEarly, 1);", hook)
+        rx = body(MP, "static BOOLEAN WlanRxHook(")
+        self.assertLess(rx.index("gate = bcm_rx_gate("), rx.index("BcmRxBufVa("))
+        self.assertLess(rx.index("if (gate == BCM_RX_HOLD) {"), rx.index("NetRxQueueNotifyMoreReceivedPacketsAvailable"))
+        adv = body(MP, "static VOID WlanRxAdvance(")
+        self.assertLess(adv.index("if (!bcm_rx_may_indicate(InterlockedCompareExchange(&w->Associated, 0, 0) != 0))"),
+                        adv.index("KeAcquireSpinLock(&w->RxPendLock"))
+        dc = body(MP, "static VOID WlanDoConnect(")
+        res = dc.index("WlanIndicateAssocResult(")
+        self.assertLess(res, dc.index("InterlockedExchange(&w->Associated, 1);"))
+        self.assertLess(dc.index("InterlockedExchange(&w->Associated, 1);"), dc.index("WlanRxKick(w);"))
+        self.assertIn("WlanRxFlushPending(Device);                         /* held frames of this attempt */", dc)
+        fl = body(MP, "static VOID WlanRxFlushPending(")
+        # buffers go back outside RxPendLock (lock order with the bus DPC)
+        self.assertLess(fl.index("KeReleaseSpinLock(&w->RxPendLock, irql);"), fl.index("BcmDataReturnRx(bus, bufs[i]);"))
+        self.assertIn("WlanRxFlushPending(Device);", body(MP, "static VOID WlanDropPeer("))
+
+    def test_parsed_keys_zeroed_before_cleanup(self):
+        h = MP[MP.index("case WDI_SET_ADD_CIPHER_KEYS:"):MP.index("case WDI_TASK_DISCONNECT: {")]
+        z = h.index("RtlSecureZeroMemory(z->CCMPKey.pElements, z->CCMPKey.ElementCount);")
+        self.assertLess(h.index("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);"), z)
+        self.assertLess(z, h.index("CleanupParsedWdiSetAddCipherKeysToIhv(&params);"))
+        for blob in ("GCMPKey", "GCMP_256Key", "BIPKey", "BIP_GMAC_256Key", "WEPKey", "IHVKey"):
+            self.assertIn("RtlSecureZeroMemory(z->%s.pElements" % blob, h)
+
+    def test_format_switches_default_current(self):
+        add = body(MP, "NTSTATUS WlanEvtDeviceAdd(")
+        self.assertIn('L"WlanTxFormat"', add)
+        self.assertIn('L"WlanRxFormat"', add)
+        self.assertIn("ULONG tf = 0, rf = 0;", add)
+        self.assertIn("|| tf > 2)\n                tf = 0;", add)
+        self.assertIn("|| rf > 1)\n                rf = 0;", add)
+        tx = body(MP, "static VOID WlanTxAdvance(")
+        self.assertIn("else if (w->TxFormat == 2 || (w->TxFormat == 1 && cls == BCM_FC_ETHERNET))", tx)
+        self.assertIn("rc = bcm_frame_tx_from_80211(bounce, total, &t);", tx)
+        adv = body(MP, "static VOID WlanRxAdvance(")
+        self.assertIn("w->RxFormat == 1 ? NetPacketLayer2TypeEthernet : NetPacketLayer2TypeIeee80211", adv)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
