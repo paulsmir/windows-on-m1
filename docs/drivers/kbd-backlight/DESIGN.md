@@ -138,18 +138,45 @@ gave colour (0,144,254) with Intensity 25…213). While Windows owns the lamp an
 user never chose a level, the base level is 255 (F2, 77408fec), so the slider spans the
 whole range; a chosen level (kbdblctl/hotkeys) scales it. Updates are ignored while
 AutonomousMode is on. User level
-persists in the device key (`UserLevel`). Hotkey ladder: 17 steps 0…255.
+persists in the service key `Services\AppleKbdBacklight\Parameters\UserLevel`
+(9c930a8f; copied once from the old device-key value), so it survives a driver update and
+`remove-device`. Hotkey ladder: 17 steps 0…255.
 
 Hotkeys (AppleInput, `drivers/apple-input/windows/src/backlight_link.c`): the J313 has
 no backlight keys (F5 = Dictation, F6 = Do Not Disturb; macOS uses Control Centre), so
 Fn+F5 dims and Fn+F6 brightens (the classic MacBook positions; user decision 2026-11-12).
 AppleInput parses the keyboard HID descriptor it already receives from the device to
-locate the Fn bit (vendor usage 0x0003 on page 0x00FF or 0xFF00) and F5/F6 (array or
-bitmap); while Fn is held those keys are removed from the report so Windows does not
-see F5 (refresh). Without a recognisable Fn bit nothing changes. It opens the
-backlight's device interface when it appears and sends `IOCTL_KBDBL_STEP_LEVEL` and,
-at most once a second, `IOCTL_KBDBL_KEYBOARD_ACTIVITY`. `Parameters\\BacklightHotkeys = 0`
-disables the whole link.
+locate the Fn field (Apple top-case usage 0x0003 on page 0x00FF or 0xFF00, 1 to 8 bits
+wide; "down" = non-zero) and F5/F6 (array or bitmap); while Fn is held those keys are
+removed from the report so Windows does not see F5 (refresh). Without a recognisable Fn
+field nothing changes. It opens the backlight's device interface when it appears and
+sends `IOCTL_KBDBL_STEP_LEVEL` and, at most once a second,
+`IOCTL_KBDBL_KEYBOARD_ACTIVITY`. Two independent switches in
+`Services\AppleInput\Parameters` (absent = on): `BacklightActivity` (the activity link
+that idle dimming needs) and `BacklightHotkeys` (the Fn filter and steps); the link
+stays closed only when both are 0 (a857e6df).
+
+**Where the keys come from on J313 (EXP2494 descriptor, 182 bytes, fixture
+`tests/fixtures/j313-keyboard-hid-descriptor.bin`).** Report 1 = modifiers, reserved byte,
+LED output, six key slots (keyboard page 0x00–0xFF), Consumer Eject (1 bit, bit 64), and the
+Apple Fn usage (page 0xFF usage 0x03) as one 7-bit field at bits 65–71. Report 0x52
+(Consumer) carries only Play/Pause, Fast Forward, Rewind, Next and Previous track. The
+descriptor has **no** Consumer keyboard-brightness usages (0x79/0x7A/0x7C), no Voice
+Command and no Do-Not-Disturb usage. So the keyboard reports F5 and F6 as plain keyboard
+usages plus the Fn state, and the Dictation/Do-Not-Disturb meaning is host software
+(macOS). Nothing on J313 produces a brightness key; Fn+F5/F6 is our own mapping and the
+Windows Dynamic Lighting slider is the platform control that matches macOS Control
+Centre. End state: the slider is the primary control (done, F1/F2); the hotkeys are an
+optional convenience (switch `BacklightHotkeys`); idle and display-off policy work in
+both cases. The old parser accepted Fn only as 1 bit, so EXP2494 reported no Fn
+(8870dc6d accepts the 7-bit field). Not provable offline: that the keyboard sets the
+field while Fn is held; KB3 v2 shows it on the first Fn+F6.
+
+**Lid.** No `_LID`/PNP0C0D device exists in the Mu ACPI tables, and the lid state lives
+in the SMC (Asahi DT `smc@23e400000`; the SMC lid key is an unverified hypothesis here),
+so Windows does not see the lid close. The driver already darkens the lamp on display
+off; a closed lid only darkens it after the display timeout. A lid device is a platform
+item (SMC + ACPI), not a backlight-driver change.
 
 Differences between the layers:
 
@@ -167,23 +194,29 @@ Differences between the layers:
 - **Windows** expects a HID LampArray for OS-level control; there is no keyboard
   backlight setting outside Dynamic Lighting, so the private IOCTL path covers hotkeys.
 
-## Hardware status and done-list (2026-11-15)
+## Hardware status and done-list (2026-11-17)
 
 | Item | State | Evidence / run sheet |
 |---|---|---|
 | Lamp lit, level set from Windows | done | EXP2452 |
 | Every standard boot | done | EXP2454 (MUKBD003 2ef00a13 + package 6648f764) |
-| Slider gradual (F1) | accepted | operator 2026-11-15, receipts colour (0,144,254) Intensity 25…213 |
-| Full slider range (F2) | built, look pending | 77408fec |
-| Off at shutdown/restart/disable | built, KB-OFF pending | dbbc4f39, `.local/handoff/kbd-backlight/box4-off/ITEM3.md` |
-| Fn+F5/F6 + activity link | built, KB3 pending | AppleInput b5d6bcef, `box4-keys/KB3.md` (descriptor dump first) |
-| Display off/dim, idle, D3 cycling, sleep, verifier | run sheets | `box4-runsheets/ITEMS5-7.md` |
-| Recovery profile | needs Mu rebuild | below |
+| Slider gradual (F1) | done | operator 2026-11-15, EXP2484/EXP2492 |
+| Full slider range (F2) | done | operator 2026-11-15; white @100 % = 255,255,255,255 (EXP2494 S1) |
+| Off at disable/remove/restart | done | EXP2493 (receipt 0x0005000F; KBD-PS trace W 0x2f0 before PSCI reset) |
+| Display off → dark | done | EXP2494 S4 (no dim stage on the bench power scheme) |
+| User level survives update/remove | built, run sheet | 9c930a8f, signed package `box4-std/STD-9c930a8f-signed` |
+| Fn+F5/F6 hotkeys | built (8870dc6d), KB3 v2 pending | `box4-keys2/KB3v2.md`, package B-release-b9f76183 |
+| Idle timeout (activity link) | built (a857e6df), run sheet | combined sheet `box4-night/OPERATOR-SITTING.md` |
+| D3 cycling, sleep, verifier | run sheets | `box4-runsheets/ITEMS5-7.md`; verifier needs the user's yes |
+| Recovery profile | done | RECANS001 carries the KBDL device (FOCUS 2026-11-15) |
+| Lid close | platform item | no ACPI lid device; see "Lid" above |
 
 **Standard package.** One INF/sys from the newest accepted commit, with the every-boot
-line `HKR,,OutputEnable,0x00010001,1` (overwrites). Candidate: OFF-dbbc4f39 (= F2 +
-final-exit receipt), once F2's look and KB-OFF pass; otherwise F1 4e01e43d + dbbc4f39
-rebased.
+line `HKR,,OutputEnable,0x00010001,1` (overwrites). Today: OFF2-e98288c9 installed; the
+next standard package is 9c930a8f (= OFF2 + user level in the service key), signed
+with the bench test signer: `.local/handoff/kbd-backlight/box4-std/STD-9c930a8f-signed/`
+(sys cb15f78d…, same build as the unsigned LVL-9c930a8f 2b1e3706…). It becomes
+standard after its run sheet (LVL steps in the combined sitting).
 
 **Recovery / idle profile.** recover.sh boots m1n1 882985fb + Mu G2 7c283fb1
 (`J313_EFI-gpu-ans-direct-G2.fd`, snapshot `gpu-G2`, profile `AGX_G2=FALSE
@@ -199,9 +232,11 @@ the recovery launcher only after one validation boot. The guest needs no change 
 driver package is already in the shared driver store). The Wi-Fi Mu tree needs a merged
 patch (its DSC/FDF hunks do not apply).
 
-**Signing and DriverVer.** Packages are built unsigned and signed with the bench test
-signer, which stays in Root/TrustedPublisher (persistent trust, told to the user). The
-WDK stamps `DriverVer` with the build time (e.g. `11/15/2026,18.31.35.158`), so a newer
+**Signing and DriverVer.** Packages are built unsigned and then signed on the builder
+with the bench test signer 35F48BAE… (signtool the .sys → `Inf2Cat /os:10_NI_ARM64` →
+signtool the .cat; the builder's own `signtool verify` stops at the untrusted test root,
+which is expected). The signer stays in Root/TrustedPublisher (persistent trust, told
+to the user). The WDK stamps `DriverVer` with the build time (e.g. `11/15/2026,18.31.35.158`), so a newer
 build always outranks an older one: a rollback must `pnputil /delete-driver <new oem>.inf
 /uninstall /force` before re-adding the old INF. A driver loading without test trust
 needs Microsoft attestation signing (Partner Center, EV certificate); not available
@@ -225,10 +260,10 @@ here.
    shows a slider, but with a FixedColor lamp it sends only Intensity 0/255; the
    programmable lamp (F1) gives a gradual slider. Geometry (280 × 115 mm deck) is an
    estimate.
-6. **Fn usage on the J313 keyboard.** Page 0x00FF/0xFF00 usage 0x0003 is the Linux
-   hid-apple convention; the real descriptor is checked at KB3 (AppleInputDiag
-   descriptor dump in the capture build, b5d6bcef, parsed on the host by
-   `protocol/tools/apple_kbd_hotkeys_map.c`). A mismatch only disables the hotkeys.
+6. **Fn usage on the J313 keyboard** — resolved offline from the EXP2494 dump: a 7-bit
+   Apple Fn field (page 0xFF usage 0x03) at bits 65–71 of report 1; parsed by 8870dc6d
+   and pinned by the descriptor fixture test. Open on hardware: that the field is set
+   while Fn is held (KB3 v2).
 7. **`WdfDeviceStopIdle(FALSE)` from VHF callbacks at DISPATCH_LEVEL** — allowed by the
    WDK contract as understood; to be confirmed by Static Driver Verifier on the builder.
 8. **SError risk.** Any MMIO to a power-gated Apple block is fatal; the driver guards on
@@ -306,6 +341,14 @@ entered driver logic (`test_driver_logic_has_no_machine_or_soc_constants` still 
 **AppleInput hotkeys.** Fn+F5/F6 depends only on the keyboard's HID descriptor, which
 AppleInput parses at runtime. No current Apple silicon laptop has dedicated backlight keys,
 so the same choice applies to all of them. The Fn usage is confirmed per machine at its first run.
+Reviewed 2026-11-17: the Fn field width is read from the descriptor (1 to 8 bits; J313 =
+7 bits), not assumed, and each machine's real descriptor becomes a fixture
+(`tests/fixtures/<machine>-keyboard-hid-descriptor.bin`) checked with
+`protocol/tools/apple_kbd_hotkeys_map.c` (exit 0 = valid map). The publication switches
+(`TransportOnly`/`PublishKeyboard`/`PublishTrackpad`) are INF NOCLOBBER defaults and
+the backlight switches are not written by the INF (absent = on), so an update never
+changes a machine's chosen values. The lid
+needs a per-machine SMC/ACPI source and is a platform item.
 
 ## Mu integration recipe (not done here: the `mu` gitlink is not touched)
 
