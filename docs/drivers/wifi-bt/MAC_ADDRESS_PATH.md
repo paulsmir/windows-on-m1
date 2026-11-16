@@ -38,11 +38,26 @@ a convenience.  A production driver cannot depend on a host script.  It needs:
 | Calibration | ADT `wifi-calibration-msf` | Mu: `_DSM` function returning a Buffer (too large for a `_DSD` integer package) | `calload` iovar after boot |
 | BT address | ADT `/chosen mac-address-bluetooth0` (byte-reversed for HCI) | Mu: `_DSD` on `PCI1.RP00.BLTH` (fn 1) | BT driver `HCI_VS_Write_BD_ADDR` |
 | BT calibration | ADT `/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}` | Mu: `_DSM` Buffer | BT driver |
+| Module / vendor / version (`M-`/`V-`/`m-` of the NVRAM name) | **chip OTP** (GCI record 0x15), not the ADT | none: the driver reads OTP itself (`bcm_otp_parse`, brcmfmac `brcmf_pcie_read_otp`) | firmware/NVRAM file selection |
+| DMA window (the IOVA range the HV maps for the device) | m1n1 G3c window (`WOM1_WIFI_PCIE_DMA_WINDOW`) = the guest low-memory alias | Mu: `_DMA` on PCI1 (ACPI DMA range of the bridge) or a `_DSD` property; must equal what m1n1 installs | the driver's DMA bound (probe rev 16 refuses outside it) |
+| Firmware set (trx, NVRAM, clmb, txcb) | Apple's files, licence-bound, never redistributed | **not** firmware: installed from the user's own macOS partition by a setup step (as asahi-installer does) into the driver's directory | the driver loads them by the selected names |
 
 **Not owned by m1n1.**
 - m1n1 passes the ADT through unchanged and has no Windows-facing interface for it.
 - An m1n1 proxy op or a guest-memory window for this data would conceal a missing
   firmware contract.
+
+## Bench values and their production source
+
+Tonight the bench stages these as `Services\AppleBcmProbe\Parameters` values
+(`tools/wifi_bt/wlan_mac_stage.py`).  Each one has a production owner:
+
+| Parameters value | Production source |
+|---|---|
+| MacAddress | `_DSD local-mac-address` |
+| CalBlob | `_DSM` Buffer (wifi-calibration-msf) |
+| ClmFile / TxcapFile / FirmwareFile / NvramFile | names derived by the driver from module-instance + antenna SKU (`_DSD`) and OTP M/V/m; files from the install step |
+| DmaWindowBase / DmaWindowLength | `_DMA` (or `_DSD`) published by Mu from the same layout m1n1 uses |
 
 ## Interface
 
@@ -122,3 +137,17 @@ placeholder MAC.
     download detail, not part of this channel.
 - Byte order is defined at the source.  The BT reversal stays in the driver (HCI is
   little-endian), as in m1n1, so Mu publishes the ADT bytes as stored.
+- **Module, vendor and version** come from each chip's OTP, so they port automatically.
+  - The OTP record layout (GCI core, record 0x15) is per chip generation.
+  - It lives in the common chip table (`bcm_chips.c`), next to the TCM rambase and the
+    OTP base/size.
+- **DMA window:**
+  - The HV's window equals the guest's low-memory alias from
+    `config/j313-guest-layout.json`.
+  - On another board it is generated from that board's layout file.
+  - Mu publishes it from the same source, so the driver never hard-codes it.
+- **Firmware files:**
+  - The install step selects them by board (module-instance), antenna SKU and the OTP
+    M/V/m.
+  - This is Apple's own name scheme (`P-<board>[-<ant>]_M-<module>_V-<vendor>__m-<ver>`),
+    the same on every Apple Wi-Fi chip with a macOS firmware set.
