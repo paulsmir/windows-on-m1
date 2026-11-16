@@ -535,6 +535,20 @@ class W5Connect(unittest.TestCase):
             self.assertIn(f'L"{r}"', MP)
         self.assertIn("Ctx->WnmBefore = before;", BUS)
 
+    def test_firmware_set_one_variable(self):
+        # 0.1.39.0: Parameters FirmwareSet N selects FirmwareFileN/NvramFileN/ClmFileN/TxcapFileN,
+        # 0 = the old names; a missing suffixed path fails, never mixes sets; receipt FirmwareSet
+        fs = body(BUS, "static ULONG BcmFirmwareSet(")
+        self.assertIn('L"FirmwareSet"', fs)
+        self.assertIn("v > 9", fs)
+        pp = body(BUS, "static NTSTATUS BcmParamPath(")
+        self.assertIn("ULONG set = BcmFirmwareSet(Driver);", pp)
+        self.assertIn("(WCHAR)(L'0' + set)", pp)
+        self.assertNotIn("RtlInitUnicodeString(&name, Name);\n        if (!NT_SUCCESS(status)) {\n            RtlInitUnicodeString", pp)
+        self.assertIn('BcmWriteReceipt(Device, L"FirmwareSet",', BUS)
+        for n in ('L"FirmwareFile"', 'L"NvramFile"', 'L"ClmFile"', 'L"TxcapFile"'):
+            self.assertIn(n, BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

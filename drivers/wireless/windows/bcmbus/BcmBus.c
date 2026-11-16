@@ -469,10 +469,30 @@ static NTSTATUS BcmReadFile(_In_ PCUNICODE_STRING Path, UCHAR **Data, _Out_ ULON
     return status;
 }
 
+/* 0.1.39.0: Parameters FirmwareSet (DWORD 0..9, read at each device start): 0 or absent =
+ * the paths as before; N = the same names with the digit N appended (FirmwareFileN,
+ * NvramFileN, ClmFileN, TxcapFileN), so a second staged firmware set is one variable.  A
+ * missing suffixed path fails like a missing path (never a silent mix of two sets). */
+static ULONG BcmFirmwareSet(_In_ WDFDRIVER Driver)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = 0;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return 0;
+    RtlInitUnicodeString(&name, L"FirmwareSet");
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > 9)
+        v = 0;
+    WdfRegistryClose(key);
+    return v;
+}
+
 static NTSTATUS BcmParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WDFSTRING *Out)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
+    WCHAR nameBuf[40];
+    ULONG set = BcmFirmwareSet(Driver);
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
     *Out = NULL;
     if (!NT_SUCCESS(status))
@@ -480,6 +500,15 @@ static NTSTATUS BcmParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WDFS
     status = WdfStringCreate(NULL, WDF_NO_OBJECT_ATTRIBUTES, Out);
     if (NT_SUCCESS(status)) {
         RtlInitUnicodeString(&name, Name);
+        if (set) {
+            RtlInitEmptyUnicodeString(&name, nameBuf, sizeof(nameBuf));
+            if (NT_SUCCESS(RtlAppendUnicodeToString(&name, Name)) && name.Length + 2 * sizeof(WCHAR) <= name.MaximumLength) {
+                nameBuf[name.Length / sizeof(WCHAR)] = (WCHAR)(L'0' + set);
+                name.Length += sizeof(WCHAR);
+            } else {
+                RtlInitUnicodeString(&name, L"FirmwareSetNameTooLong");   /* fails the lookup */
+            }
+        }
         status = WdfRegistryQueryString(key, &name, *Out);
         if (!NT_SUCCESS(status)) {
             WdfObjectDelete(*Out);
@@ -581,6 +610,7 @@ static DOWNLOAD_STATUS BcmDownload(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx,
         st = DlNoFiles;
         goto out;
     }
+    BcmWriteReceipt(Device, L"FirmwareSet", BcmFirmwareSet(WdfDeviceGetDriver(Device)));   /* 0.1.39.0 */
     /* EXP2513: without the platform MAC this firmware stops at ~83 ms; refuse instead */
     Ctx->MacValid = BcmParamMac(WdfDeviceGetDriver(Device), Ctx->Mac);
     BcmWriteReceipt(Device, L"MacPresent", Ctx->MacValid ? 1u : 0u);
