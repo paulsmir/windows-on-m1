@@ -429,6 +429,18 @@ int main(void)
         }
         assert(bcm_escan_build_list(lp, sizeof(lp), 2, 1, 1, cs, 0x10000u) == 0);   /* count mask */
     }
+    /* night (3): guard G1+G2 plan per scan (key, associated, ScanAssocMode, WDI trigger) */
+    {
+        assert(bcm_guard_scan_plan(0, 1, 0, 2) == BCM_GUARD_AS_IS);        /* key off */
+        assert(bcm_guard_scan_plan(1, 0, 0, 2) == BCM_GUARD_AS_IS);        /* not associated */
+        assert(bcm_guard_scan_plan(1, 1, 2, 2) == BCM_GUARD_AS_IS);        /* a diagnostic mode rules */
+        assert(bcm_guard_scan_plan(1, 1, 0, 2) == BCM_GUARD_HOME);         /* BACKGROUND */
+        assert(bcm_guard_scan_plan(1, 1, 0, 0) == BCM_GUARD_HOME);         /* no trigger given */
+        assert(bcm_guard_scan_plan(1, 1, 0, 1) == BCM_GUARD_FULL_REFRESH); /* MANUAL */
+        assert(bcm_guard_scan_plan(1, 1, 0, 3) == BCM_GUARD_FULL_REFRESH); /* ROAM */
+        assert(bcm_guard_scan_plan(1, 1, 0, 6) == BCM_GUARD_FULL_REFRESH); /* FAST_ROAM */
+        assert(bcm_guard_scan_plan(1, 1, 0, 4) == BCM_GUARD_FULL_REFRESH); /* CONNECT */
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

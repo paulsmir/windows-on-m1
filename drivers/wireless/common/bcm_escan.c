@@ -386,3 +386,12 @@ int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, siz
         sm->abort_ends++;
     return BCM_SCAN_EV_END;
 }
+
+int bcm_guard_scan_plan(uint32_t key, int associated, uint32_t assoc_mode, uint32_t trigger)
+{
+    if (key != 1u || !associated || assoc_mode != 0u)
+        return BCM_GUARD_AS_IS;
+    if (trigger == 0u || trigger == 2u)
+        return BCM_GUARD_HOME;
+    return BCM_GUARD_FULL_REFRESH;
+}

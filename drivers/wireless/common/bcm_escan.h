@@ -175,4 +175,12 @@ uint32_t bcm_scan_sm_take_abort_ms(bcm_scan_sm *sm, int64_t now, int64_t freq);
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id);
 
+/* Night (3), guard G1+G2 (WIFI-T2-EXP2565-FLOWRING-BINDING section 6).  While associated,
+ * with the key on and no diagnostic ScanAssocMode: a BACKGROUND (2) scan, or one with no
+ * trigger, scans the home channel only (G1, proven 5/5 in EXP2565-69); every other
+ * trigger (MANUAL 1, ROAM 3, CONNECT 4, ANQP 5, FAST_ROAM 6, ...) scans in full and the
+ * station flowrings are recreated right after it (G2).  Otherwise as before. */
+enum { BCM_GUARD_AS_IS = 0, BCM_GUARD_HOME = 1, BCM_GUARD_FULL_REFRESH = 2 };
+int bcm_guard_scan_plan(uint32_t key, int associated, uint32_t assoc_mode, uint32_t trigger);
+
 #endif

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 35u
+#define WLAN_VERSION 36u
 #define WLAN_RESET_DIAG_LEN 4096u       /* night (2): >= 12 + snap + 5 + 2 x 64 words */
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
@@ -251,6 +251,9 @@ typedef struct WLAN_CONTEXT {
     /* night (2): platform-level reset (NetAdapterCx); diagnostics buffer preallocated */
     PUCHAR ResetDiag;
     volatile LONG ResetRequested, ResetDiagCollected;
+    /* night (3) guard */
+    ULONG VarGuardAssocScan;
+    volatile LONG ScanTriggerLast, ScanTriggerHist[10], GuardHomeScans, GuardRefreshes;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -885,6 +888,11 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanLinkQRssiSrc", (ULONG)w->LinkQRssiSrc);
     BcmWriteReceipt(Device, L"WlanLinkQRssi", (ULONG)w->LinkQRssi);
     BcmWriteReceipt(Device, L"WlanLinkQLast", (ULONG)w->LinkQLast);
+    BcmWriteReceipt(Device, L"WlanVarGuardAssocScan", w->VarGuardAssocScan);
+    BcmWriteReceipt(Device, L"WlanScanTriggerLast", (ULONG)w->ScanTriggerLast);
+    BcmWriteReceiptBinary(Device, L"WlanScanTriggerHist", (PVOID)w->ScanTriggerHist, (ULONG)sizeof(w->ScanTriggerHist));
+    BcmWriteReceipt(Device, L"WlanGuardHomeScans", (ULONG)w->GuardHomeScans);
+    BcmWriteReceipt(Device, L"WlanGuardRefreshes", (ULONG)w->GuardRefreshes);
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -1864,15 +1872,27 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
              * 1 no escan, SCAN_COMPLETE with no new entries (Windows keeps its own list);
              * 2 the home channel only; 3 passive; 4 brcmf_dongle_scantime passive time */
             ULONG mode = assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0;
-            BOOLEAN probe = work->Arg && mode != 3 ? TRUE : FALSE;
+            BOOLEAN probe = (work->Arg & 1u) && mode != 3 ? TRUE : FALSE;
+            /* night (3) guard key GuardAssocScan (0 = as before): G1 home channel for a
+             * background scan while associated, G2 flowring refresh after any other */
+            ULONG trig = (work->Arg >> 8) & 0xffu;
+            ULONG guard = assoc0 ? WlanReadVar(device, L"GuardAssocScan", 1) : 0;
+            int plan = bcm_guard_scan_plan(guard, assoc0 ? 1 : 0, mode, trig);
+            BOOLEAN escanRan = FALSE;
             w->VarScanAssocMode = mode;
+            w->VarGuardAssocScan = guard;
+            InterlockedExchange(&w->ScanTriggerLast, (LONG)trig);
+            InterlockedIncrement(&w->ScanTriggerHist[trig < 9u ? trig : 9u]);
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
                 WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE);
             if (mode == 1) {
                 final = 0;
                 InterlockedIncrement((volatile LONG *)&w->ScanSkippedAssoc);
             } else if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
-                bus->ScanOneCs = mode == 2 ? (USHORT)bcm_chanspec_20(
+                escanRan = TRUE;
+                if (plan == BCM_GUARD_HOME)
+                    InterlockedIncrement(&w->GuardHomeScans);
+                bus->ScanOneCs = (mode == 2 || plan == BCM_GUARD_HOME) ? (USHORT)bcm_chanspec_20(
                     w->JoinBand == WDI_BAND_ID_5000 ? BCM_RB_5G : w->JoinBand == WDI_BAND_ID_6000 ? BCM_RB_6G : BCM_RB_2G,
                     (uint32_t)w->JoinChannel) : (USHORT)0;
                 w->ScanOneCsLast = bus->ScanOneCs;
@@ -1920,7 +1940,16 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 if (w->TxQueue)
                     NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance posts them */
             }
-            WlanScanRecord(w, bus, assoc0, (work->Arg ? 1u : 0u) | mode << 8, final, txp0, txs0);
+            if (plan == BCM_GUARD_FULL_REFRESH && escanRan &&
+                InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+                /* night (3) G2: the off-channel dwell leaves the pre-scan ring unfetched
+                 * (EXP2565-73); recreate it now instead of after the 3 s stall detector */
+                BcmBusDeleteFlows(bus);
+                InterlockedIncrement(&w->GuardRefreshes);
+                if (w->TxQueue)
+                    NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance asks for a flow */
+            }
+            WlanScanRecord(w, bus, assoc0, (work->Arg & 1u) | mode << 8, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
@@ -2141,6 +2170,8 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             InterlockedIncrement(&w->ScanReqAuto);
         {
             ULONG wantActive = params.ScanModeParameters.AllowedScanType != WDI_SCAN_TYPE_PASSIVE_ONLY ? 1u : 0u;
+            /* night (3): the WDI scan trigger rides in Arg bits 8..15 (guard G1/G2) */
+            wantActive |= ((ULONG)params.ScanModeParameters.ScanTrigger & 0xffu) << 8;
             CleanupParsedWdiTaskScanToIhv(&params);
             WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
             WlanQueueWork(Device, WLAN_WORK_SCAN, wantActive, &req);

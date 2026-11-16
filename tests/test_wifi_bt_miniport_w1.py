@@ -33,7 +33,7 @@ class MiniportW1(unittest.TestCase):
         # W3: the request type is passed; the bus honours "active" only with the country applied
         # 0.1.29.0: probing still only when Windows allowed it (work->Arg), never forced on
         self.assertIn("BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,\n                                             probe, WlanScanPump, device)", SRC)
-        self.assertIn("BOOLEAN probe = work->Arg && mode != 3 ? TRUE : FALSE;", SRC)
+        self.assertIn("BOOLEAN probe = (work->Arg & 1u) && mode != 3 ? TRUE : FALSE;", SRC)
         # W4 4b adds only STAGE_RXPOST (0x2000: RX buffer posts, proven no-transmit in EXP2527);
         # W3 adds STAGE_COUNTRY (0x8000); never STAGE_FLOWRING (the probe's create/delete test)
         # or STAGE_SCAN

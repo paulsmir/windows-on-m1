@@ -405,8 +405,8 @@ class W5Connect(unittest.TestCase):
         scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
         self.assertIn('assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0', scan)
         self.assertLess(scan.index("if (mode == 1) {"), scan.index("BcmBusEscanRunEx("))
-        self.assertIn("mode == 2 ? (USHORT)bcm_chanspec_20(", scan)
-        self.assertIn("work->Arg && mode != 3", scan)
+        self.assertIn("(mode == 2 || plan == BCM_GUARD_HOME) ? (USHORT)bcm_chanspec_20(", scan)
+        self.assertIn("(work->Arg & 1u) && mode != 3", scan)
         self.assertIn("WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE)", scan)
         pt = body(MP, "static VOID WlanScanPassiveTime(")
         self.assertLess(pt.index("BCM_C_GET_SCAN_PASSIVE_TIME"), pt.index("BCM_C_SET_SCAN_PASSIVE_TIME"))
@@ -578,6 +578,26 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedExchange(&w->ResetRequested, why);", tm)
         self.assertIn("InterlockedIncrement(&Ctx->IoctlTimeoutRun);", BUS)
         self.assertIn("InterlockedExchange(&Ctx->IoctlTimeoutRun, 0);", BUS)
+
+    def test_guard_assoc_scan(self):
+        # night (3): G1 home channel for background scans while associated, G2 flowring refresh
+        # after a full associated scan; key GuardAssocScan, absent = as before
+        oid = MP[MP.index("case WDI_TASK_SCAN: {"):MP.index("case WDI_TASK_DOT11_RESET: {")]
+        self.assertIn("params.ScanModeParameters.ScanTrigger & 0xffu) << 8", oid)
+        work = body(MP, "VOID WlanEvtWork(")
+        scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
+        self.assertIn('assoc0 ? WlanReadVar(device, L"GuardAssocScan", 1) : 0', scan)
+        self.assertIn("bcm_guard_scan_plan(guard, assoc0 ? 1 : 0, mode, trig)", scan)
+        self.assertIn("(mode == 2 || plan == BCM_GUARD_HOME) ? (USHORT)bcm_chanspec_20(", scan)
+        g2 = scan.index("plan == BCM_GUARD_FULL_REFRESH && escanRan")
+        self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), g2)
+        self.assertLess(scan.index("InterlockedExchange(&w->TxHold, 0)"), g2)
+        self.assertLess(g2, scan.index("WDI_INDICATION_SCAN_COMPLETE"))
+        self.assertIn("BcmBusDeleteFlows(bus);", scan[g2:])
+        self.assertIn("(work->Arg & 1u) && mode != 3", scan)
+        for r in ("WlanVarGuardAssocScan", "WlanScanTriggerLast", "WlanScanTriggerHist", "WlanGuardHomeScans",
+                  "WlanGuardRefreshes"):
+            self.assertIn(f'L"{r}"', MP)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
