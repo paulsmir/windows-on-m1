@@ -621,11 +621,12 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     PUCHAR fw = NULL;
     ULONG fwLen = 0, ms = 0, i, changed = 0;
     bcmbt_mmio_write w[BCMBT_MAX_WRITES];
-    PUCHAR fva;
-    ULONGLONG fla;
-    int n, rc;
+    PUCHAR fva = NULL;
+    ULONGLONG fla = 0;
+    int n = 0, rc;
     NTSTATUS st;
 
+    RtlZeroMemory(w, sizeof(w));
     BtReached(Ctx, BTS_FILES);
     st = BtLoadVerified(Ctx, L"FirmwarePath", L"FirmwareSha256", ".bin", 4u << 20, L"FirmwareVerdict", &fw, &fwLen);
     if (!NT_SUCCESS(st)) {
@@ -869,6 +870,8 @@ static NTSTATUS BtStage4(_In_ PBT_DEV Ctx)
     USHORT op = 0;
 
     RtlZeroMemory(&w, sizeof(w));
+    RtlZeroMemory(&plan, sizeof(plan));
+    steps = 0;
 
     BtReached(Ctx, BTS_RINGS);
     st = BtOpenRings(Ctx);
