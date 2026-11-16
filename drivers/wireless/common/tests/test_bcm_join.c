@@ -494,6 +494,18 @@ int main(void)
         assert(lq.tx == 30000 && lq.indicated == 3);
     }
 
+    /* W6 R1: the O2 loop bound, at most BCM_O2_MAX actions per BCM_O2_WINDOW_MS */
+    {
+        bcm_o2 o;
+        memset(&o, 0, sizeof o);
+        assert(bcm_o2_allow(&o, 1000) == 1);
+        assert(bcm_o2_allow(&o, 2000) == 1);
+        assert(bcm_o2_allow(&o, 3000) == 1);
+        assert(bcm_o2_allow(&o, 4000) == 0 && o.suppressed == 1);   /* 4th inside 5 min */
+        assert(bcm_o2_allow(&o, 1000 + BCM_O2_WINDOW_MS) == 1);       /* the first one aged out */
+        assert(o.allowed == 4);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

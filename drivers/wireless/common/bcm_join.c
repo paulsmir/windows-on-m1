@@ -634,3 +634,19 @@ int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbp
     l->indicated++;
     return 1;
 }
+
+int bcm_o2_allow(bcm_o2 *o, uint32_t now_ms)
+{
+    uint32_t i, recent = 0;
+    for (i = 0; i < BCM_O2_MAX; i++)
+        if (o->at[i] && now_ms - o->at[i] < BCM_O2_WINDOW_MS)
+            recent++;
+    if (recent >= BCM_O2_MAX) {
+        o->suppressed++;
+        return 0;
+    }
+    o->at[o->next] = now_ms ? now_ms : 1u;
+    o->next = (o->next + 1u) % BCM_O2_MAX;
+    o->allowed++;
+    return 1;
+}

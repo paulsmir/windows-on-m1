@@ -609,6 +609,22 @@ class W5Connect(unittest.TestCase):
         self.assertIn('L"TxLatHist"', lt)
         self.assertIn('L"RxGapHist"', lt)
 
+    def test_o2_guard(self):
+        # W6 R1: a firmware move to another BSS is decided on the worker; key O2Guard 1 =
+        # C_DISASSOC, peer cleared, DISASSOCIATION ROAMING_BETTER_AP_FOUND, loop-bounded
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        self.assertIn("WlanQueueWork(device, WLAN_WORK_O2, 0, NULL);", hook)
+        self.assertNotIn("BcmBusDisconnect", hook)                 # no ioctl at DISPATCH
+        work = body(MP, "VOID WlanEvtWork(")
+        o2 = work[work.index("case WLAN_WORK_O2:"):]
+        o2 = o2[:o2.index("break;\n        case") if "break;\n        case" in o2 else len(o2)]
+        self.assertIn('WlanReadVar(device, L"O2Guard", 1)', o2)
+        self.assertIn("bcm_o2_allow(&w->O2,", o2)
+        self.assertLess(o2.index("BcmBusDisconnect(bus, w->Bssid, 3u, &fw);"), o2.index("WlanDropPeer(device);"))
+        self.assertLess(o2.index("WlanDropPeer(device);"), o2.index("WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND"))
+        for r in ("WlanVarO2Guard", "WlanO2Queued", "WlanO2Acted", "WlanO2Suppressed", "WlanO2NotAssoc"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

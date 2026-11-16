@@ -260,4 +260,14 @@ typedef struct bcm_linkq {
 void bcm_linkq_reset(bcm_linkq *l);
 int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbps);
 
+/* W6 R1 (W6_IMPLEMENTATION_PLAN.md): O2 acts on a firmware move to another BSS at most
+ * BCM_O2_MAX times per BCM_O2_WINDOW_MS (a loop bound if Windows rejoins the BSS the
+ * firmware leaves again).  1 = act now (recorded), 0 = suppressed (counted). */
+#define BCM_O2_MAX       3u
+#define BCM_O2_WINDOW_MS 300000u
+typedef struct bcm_o2 {
+    uint32_t at[BCM_O2_MAX], next, allowed, suppressed;
+} bcm_o2;
+int bcm_o2_allow(bcm_o2 *o, uint32_t now_ms);
+
 #endif

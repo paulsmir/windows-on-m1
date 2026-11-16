@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 37u
+#define WLAN_VERSION 38u
 #define WLAN_RESET_DIAG_LEN 4096u       /* night (2): >= 12 + snap + 5 + 2 x 64 words */
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
@@ -107,7 +107,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 
 enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4,
        WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
-       WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10, WLAN_WORK_LINKQ = 11 };
+       WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10, WLAN_WORK_LINKQ = 11, WLAN_WORK_O2 = 12 };
 
 /* W5 (docs/drivers/wifi-bt/W5_CONNECT.md).  Connection state, owned by the worker; the DPC
  * event hook only reads it and signals LinkEvent / queues LINKDOWN. */
@@ -254,6 +254,10 @@ typedef struct WLAN_CONTEXT {
     /* night (3) guard */
     ULONG VarGuardAssocScan;
     volatile LONG ScanTriggerLast, ScanTriggerHist[10], GuardHomeScans, GuardRefreshes;
+    /* W6 R1: O2 guard (key O2Guard, default 0 until its checkpoint) */
+    bcm_o2 O2;
+    ULONG VarO2Guard;
+    volatile LONG O2Queued, O2Acted, O2NotAssoc;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -893,6 +897,11 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceiptBinary(Device, L"WlanScanTriggerHist", (PVOID)w->ScanTriggerHist, (ULONG)sizeof(w->ScanTriggerHist));
     BcmWriteReceipt(Device, L"WlanGuardHomeScans", (ULONG)w->GuardHomeScans);
     BcmWriteReceipt(Device, L"WlanGuardRefreshes", (ULONG)w->GuardRefreshes);
+    BcmWriteReceipt(Device, L"WlanVarO2Guard", w->VarO2Guard);
+    BcmWriteReceipt(Device, L"WlanO2Queued", (ULONG)w->O2Queued);
+    BcmWriteReceipt(Device, L"WlanO2Acted", (ULONG)w->O2Acted);
+    BcmWriteReceipt(Device, L"WlanO2Suppressed", w->O2.suppressed);
+    BcmWriteReceipt(Device, L"WlanO2NotAssoc", (ULONG)w->O2NotAssoc);
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -946,8 +955,13 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
         if (st == WLAN_CONN_ASSOCIATED) {             /* 0.1.33.0: firmware-initiated moves */
             int mv = bcm_fw_move_class(Ev->event_type, Ev->status);
             if (mv == 1) {
+                BOOLEAN other = bcm_bss_differs(Ev->addr, w->Bssid) ? TRUE : FALSE;
                 InterlockedIncrement(&w->FwMoves);
-                InterlockedIncrement(bcm_bss_differs(Ev->addr, w->Bssid) ? &w->FwMoveOther : &w->FwMoveSame);
+                InterlockedIncrement(other ? &w->FwMoveOther : &w->FwMoveSame);
+                if (other) {                              /* W6 R1: decided on the worker */
+                    InterlockedIncrement(&w->O2Queued);
+                    WlanQueueWork(device, WLAN_WORK_O2, 0, NULL);
+                }
             } else if (mv == 2) {
                 InterlockedIncrement(&w->FwRoamAttempts);
             }
@@ -2017,6 +2031,23 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             break;
         case WLAN_WORK_LINKQ:
             WlanLinkSample(device);                  /* night (1) */
+            break;
+        case WLAN_WORK_O2:
+            /* W6 R1 (O2): the firmware moved to another BSS on its own, which the port must
+             * not do (Learn, DISASSOCIATION).  Disassociate the firmware, clear the peer, and
+             * report ROAMING_BETTER_AP_FOUND; Windows' reconnect policy decides.  Bounded by
+             * bcm_o2_allow; key O2Guard 0 = receipts only. */
+            w->VarO2Guard = WlanReadVar(device, L"O2Guard", 1);
+            if (InterlockedCompareExchange(&w->ConnState, 0, 0) != WLAN_CONN_ASSOCIATED) {
+                InterlockedIncrement(&w->O2NotAssoc);
+            } else if (w->VarO2Guard == 1 &&
+                       bcm_o2_allow(&w->O2, (uint32_t)(KeQueryInterruptTime() / 10000ull))) {
+                LONG fw = 0;
+                (VOID)BcmBusDisconnect(bus, w->Bssid, 3u, &fw);
+                WlanDropPeer(device);
+                WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND);
+                InterlockedIncrement(&w->O2Acted);
+            }
             break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
