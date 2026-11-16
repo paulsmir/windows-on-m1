@@ -650,3 +650,29 @@ int bcm_o2_allow(bcm_o2 *o, uint32_t now_ms)
     o->allowed++;
     return 1;
 }
+
+int bcm_roamneed_sample(bcm_roamneed *r, int32_t rssi, uint32_t tx, uint32_t failed, uint32_t now_ms)
+{
+    uint32_t i, sum_tx = 0, sum_fail = 0;
+    int why = BCM_ROAMNEED_NONE;
+    r->low_run = rssi < BCM_ROAMNEED_RSSI_DBM ? r->low_run + 1u : 0u;
+    r->tx[r->next] = tx;
+    r->fail[r->next] = failed;
+    r->next = (r->next + 1u) % BCM_ROAMNEED_SAMPLES;
+    for (i = 0; i < BCM_ROAMNEED_SAMPLES; i++) {
+        sum_tx += r->tx[i];
+        sum_fail += r->fail[i];
+    }
+    if (r->low_run >= BCM_ROAMNEED_SAMPLES)
+        why = BCM_ROAMNEED_RSSI;
+    else if (sum_tx >= BCM_ROAMNEED_MIN_TX && (uint64_t)sum_fail * 2u > (uint64_t)sum_tx)
+        why = BCM_ROAMNEED_TXFAIL;
+    if (why == BCM_ROAMNEED_NONE)
+        return BCM_ROAMNEED_NONE;
+    if (r->fired && now_ms - r->last_at < BCM_ROAMNEED_HOLD_MS)
+        return BCM_ROAMNEED_NONE;
+    r->fired = 1;
+    r->last_at = now_ms;
+    r->indicated++;
+    return why;
+}

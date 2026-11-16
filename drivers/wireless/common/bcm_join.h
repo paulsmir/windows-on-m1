@@ -270,4 +270,21 @@ typedef struct bcm_o2 {
 } bcm_o2;
 int bcm_o2_allow(bcm_o2 *o, uint32_t now_ms);
 
+/* W6 R2 (W6_IMPLEMENTATION_PLAN.md): ROAMING_NEEDED from the 2 s link samples.  Due when
+ * the RSSI is below BCM_ROAMNEED_RSSI_DBM (brcmfmac WL_ROAM_TRIGGER_LEVEL, already sent as
+ * ROAM_TRIGGER) for BCM_ROAMNEED_SAMPLES samples in a row, or when more than half of at
+ * least BCM_ROAMNEED_MIN_TX frames failed over the last BCM_ROAMNEED_SAMPLES samples; at
+ * most once per BCM_ROAMNEED_HOLD_MS.  Thresholds are first values, to be fixed from bench
+ * receipts.  Inputs are per-sample deltas. */
+#define BCM_ROAMNEED_RSSI_DBM  (-75)
+#define BCM_ROAMNEED_SAMPLES   3u
+#define BCM_ROAMNEED_MIN_TX    20u
+#define BCM_ROAMNEED_HOLD_MS   30000u
+enum { BCM_ROAMNEED_NONE = 0, BCM_ROAMNEED_RSSI = 1, BCM_ROAMNEED_TXFAIL = 2 };
+typedef struct bcm_roamneed {
+    uint32_t low_run, tx[BCM_ROAMNEED_SAMPLES], fail[BCM_ROAMNEED_SAMPLES], next;
+    uint32_t fired, last_at, indicated;
+} bcm_roamneed;
+int bcm_roamneed_sample(bcm_roamneed *r, int32_t rssi, uint32_t tx, uint32_t failed, uint32_t now_ms);
+
 #endif

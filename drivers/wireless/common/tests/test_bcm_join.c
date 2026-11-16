@@ -506,6 +506,35 @@ int main(void)
         assert(o.allowed == 4);
     }
 
+    /* W6 R2: ROAMING_NEEDED rule over the 2 s link samples */
+    {
+        bcm_roamneed r;
+        memset(&r, 0, sizeof r);
+        assert(bcm_roamneed_sample(&r, -80, 10, 0, 1000) == 0);      /* 1st low sample */
+        assert(bcm_roamneed_sample(&r, -80, 10, 0, 3000) == 0);      /* 2nd */
+        assert(bcm_roamneed_sample(&r, -80, 10, 0, 5000) == BCM_ROAMNEED_RSSI);
+        assert(bcm_roamneed_sample(&r, -80, 10, 0, 7000) == 0);      /* rate limit 30 s */
+        assert(bcm_roamneed_sample(&r, -60, 10, 0, 9000) == 0 && r.low_run == 0);
+        /* TX failures: > 50 % of >= 20 frames over the last 3 samples */
+        memset(&r, 0, sizeof r);
+        assert(bcm_roamneed_sample(&r, -60, 8, 5, 1000) == 0);
+        assert(bcm_roamneed_sample(&r, -60, 8, 5, 3000) == 0);       /* 16 frames: too few */
+        assert(bcm_roamneed_sample(&r, -60, 8, 5, 5000) == BCM_ROAMNEED_TXFAIL);  /* 24, 15 failed */
+        memset(&r, 0, sizeof r);
+        assert(bcm_roamneed_sample(&r, -60, 10, 5, 1000) == 0);
+        assert(bcm_roamneed_sample(&r, -60, 10, 5, 3000) == 0);
+        assert(bcm_roamneed_sample(&r, -60, 10, 5, 5000) == 0);      /* exactly 50 %: no */
+        /* after 30 s the rule may fire again */
+        memset(&r, 0, sizeof r);
+        r.low_run = 2;
+        assert(bcm_roamneed_sample(&r, -90, 0, 0, 40000) == BCM_ROAMNEED_RSSI);
+        r.low_run = 2;
+        assert(bcm_roamneed_sample(&r, -90, 0, 0, 69999) == 0);
+        r.low_run = 2;
+        assert(bcm_roamneed_sample(&r, -90, 0, 0, 70000) == BCM_ROAMNEED_RSSI);
+        assert(r.indicated == 2);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }
