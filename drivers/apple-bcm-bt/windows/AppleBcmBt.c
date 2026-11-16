@@ -347,9 +347,15 @@ static BOOLEAN BtSha256Equal(_In_reads_bytes_(Len) PUCHAR Data, _In_ ULONG Len,
                              _In_reads_bytes_(32) PUCHAR Want)
 {
     UCHAR got[32];
-    if (!NT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, Data, Len, got, sizeof(got))))
-        return FALSE;
-    return RtlCompareMemory(got, Want, 32) == 32;
+    BCRYPT_HASH_HANDLE h = NULL;
+    NTSTATUS st = BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &h, NULL, 0, NULL, 0, 0);
+    if (NT_SUCCESS(st))
+        st = BCryptHashData(h, Data, Len, 0);
+    if (NT_SUCCESS(st))
+        st = BCryptFinishHash(h, got, sizeof(got), 0);
+    if (h)
+        (VOID)BCryptDestroyHash(h);
+    return NT_SUCCESS(st) && RtlCompareMemory(got, Want, 32) == 32;
 }
 
 /* Loads a parameter-named file and checks its name against the OTP and its SHA-256
