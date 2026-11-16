@@ -61,7 +61,8 @@
       "provenance": "Does not exist. The working profile is an assisted-only launch: m1n1 e6ac18bb (closedv5) chainloaded over USB, then run_uefi.py + proxyclient/m1n1/hv configure the guest from the host (EXP2347 full-owner2347.sh).",
       "hardware_validation": "none for standalone",
       "blocker": "m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/CPPC capacity scale/expanded-RAM/AGX power-broker/two-layer scanout configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py) and the bench pair m1n1 6a9c2435 + Mu MUCPC001 is launched assisted only. See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.",
-      "files": []
+      "files": [],
+      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot."
     },
     "reference_assisted_working_profile": {
       "status": "available",

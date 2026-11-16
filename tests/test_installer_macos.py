@@ -106,6 +106,11 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("BounceEnable=1", bench["storage_driver"]["current"]["parameters"])
         self.assertNotIn("wifi", " ".join(groups).lower())
 
+    def test_working_profile_group_documents_its_interface(self):
+        group = inst.load_manifest()["groups"]["boot_working_profile"]
+        self.assertIn("boot/working-profile", group["interface"])
+        self.assertIn("boot_working_profile", inst.BUNDLE_LAYOUT)
+
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = json.loads(inst.MANIFEST_PATH.read_text())
@@ -442,6 +447,22 @@ class ShellInstallerTests(unittest.TestCase):
         self.assertIn("atomic replace", out)
         self.assertIn("WRITE-ESP-disk0s5", out)
         self.assertEqual(s.writes(), "")
+
+    def test_working_profile_image_is_an_interface(self):
+        s = self.sh()
+        rc, out = s.run("stage-esp", "--esp", "disk0s5", "--profile", "working-profile")
+        self.assertEqual(rc, 2)
+        self.assertIn("no working-profile image", out)
+        (s.bundle / "boot" / "working-profile").mkdir()
+        (s.bundle / "boot" / "working-profile" / "boot.bin").write_bytes(b"working image")
+        s.write_sums()
+        rc, out = s.run("stage-esp", "--esp", "disk0s5", "--profile", "working-profile")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("boot/working-profile/boot.bin", out)
+        self.assertIn(hashlib.sha256(b"working image").hexdigest(), out)
+        self.assertEqual(s.writes(), "")
+        rc, out = s.run("stage-esp", "--esp", "disk0s5", "--profile", "bogus")
+        self.assertEqual(rc, 2)
 
     def test_media_refuses_internal_disk(self):
         s = self.sh(usb={"disk0": {"Internal": True, "Removable": False, "Ejectable": False, "Size": 500 * GIB}})

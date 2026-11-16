@@ -228,6 +228,7 @@ BUNDLE_LAYOUT = {
     "driver_appleagx": "drivers/AppleAgx",
     "driver_appleinput": "drivers/AppleInput",
     "driver_applekbdbacklight": "drivers/AppleKbdBacklight",
+    "boot_working_profile": "boot/working-profile",
 }
 PAYLOAD_SCRIPTS = [
     (HERE / "winpe" / "deploy.cmd", "deploy.cmd"),
@@ -252,7 +253,11 @@ def catalog_signer_der(ex: Executor, catalog: Path) -> bytes:
 
 def cmd_bundle(args, manifest, ex: Executor) -> int:
     ex.say("Phase A: bundle (writes only into a new directory; no disk, partition or boot change)")
-    checks = require_groups(manifest, args.artifact_root, BUNDLE_GROUPS)
+    groups = BUNDLE_GROUPS + (["boot_working_profile"]
+                              if manifest["groups"]["boot_working_profile"]["status"] == "available" else [])
+    ex.say("  working-profile image: " + ("included" if len(groups) > len(BUNDLE_GROUPS)
+                                           else "not available (" + manifest["groups"]["boot_working_profile"]["status"] + ")"))
+    checks = require_groups(manifest, args.artifact_root, groups)
     ex.say(f"  verified {len(checks)} artifact files")
     out = args.out.resolve()
     if out.exists() and any(out.iterdir()):

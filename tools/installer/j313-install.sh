@@ -175,10 +175,14 @@ preflight() {
 
 stage_esp() {
     esp=${1:-$ASAHI_ESP}
-    say "Phase E: stage-esp (replace <Asahi ESP>/m1n1/boot.bin with the install-vehicle image)"
+    say "Phase E: stage-esp (replace <Asahi ESP>/m1n1/boot.bin with the $PROFILE image)"
     case "$esp" in disk[0-9]*s[0-9]*) ;; *) refuse "--esp must look like diskXsY" ;; esac
-    image="$BUNDLE/boot/install-vehicle/boot.bin"
-    [ -f "$image" ] || refuse "the bundle has no boot/install-vehicle/boot.bin"
+    image="$BUNDLE/boot/$PROFILE/boot.bin"
+    if [ ! -f "$image" ]; then
+        [ "$PROFILE" = working-profile ] &&
+            refuse "this bundle has no working-profile image (native SSD + GPU); it is built by the m1n1 standalone line and must have a hardware cold-boot verdict before a bundle carries it"
+        refuse "the bundle has no boot/$PROFILE/boot.bin"
+    fi
     require_j313
     want=$(sha256 "$image")
     need_token "WRITE-ESP-$esp"
@@ -676,6 +680,7 @@ PHASE=
 ESP_ARG=
 WINDOWS_GIB=0
 WIM_ARG=
+PROFILE=install-vehicle
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --execute) EXECUTE=1; shift ;;
@@ -695,6 +700,7 @@ while [ "$#" -gt 0 ]; do
         --edition) EDITION=${2:-}; shift 2 ;;
         --edition-index) EDITION_INDEX=${2:-}; shift 2 ;;
         --wim) WIM_ARG=${2:-}; shift 2 ;;
+        --profile) case "${2:-}" in install-vehicle|working-profile) PROFILE=$2 ;; *) refuse "--profile is install-vehicle or working-profile" ;; esac; shift 2 ;;
         plan|preflight|stage-esp|restore-esp|partition|windows-iso|media|guided|uninstall|editions|install|asahi-package) PHASE=$1; shift ;;
         -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
         *) refuse "unknown argument: $1" ;;

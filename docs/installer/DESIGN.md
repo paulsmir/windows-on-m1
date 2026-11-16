@@ -109,8 +109,22 @@ smallest falsifiable checkpoint is one standalone cold boot of a packed
 `6a9c2435-source + MUCPC001` image with the bench's assisted rollback in place. Success means
 the installed Windows reaches the desktop on native AppleAns, with APPL0002 at Code 0
 after `working-profile.ps1` and one reboot. The installer encodes this gap as
-`boot_working_profile.status = "missing"`. `stage-esp --profile working` refuses and
-prints the blocker.
+`boot_working_profile.status = "missing"`.
+
+**Interface** (2026-11-17). The session m1n1-standalone-boot-of builds this image; the
+installer does not duplicate that work. When the image exists with a cold-boot verdict:
+
+1. Its `dist` files (`boot.bin`, `MANIFEST.json`, `BUILD-METADATA.json`, `SHA256SUMS`) are
+   pinned in `boot_working_profile` and its status is set to `available`.
+2. The bundle tool ships them as `boot/working-profile/`.
+3. After Windows is installed with the install vehicle,
+   `sh j313-install.sh --execute --confirm WRITE-ESP-<esp> stage-esp --profile working-profile --esp <esp>`
+   swaps the image. WinPE itself needs the bridge storage: stock WinPE has no AppleAns.
+   `stage-esp` keeps the previous `boot.bin` as its one-time backup.
+4. Under the new image, `working-profile.ps1` installs the backlight and stages and arms the
+   GPU. One more reboot binds the GPU.
+
+Without the image, `stage-esp --profile working-profile` refuses with this explanation.
 
 ## 4. What the installer does
 

@@ -144,12 +144,37 @@ Recovery that works at every point, in this order:
     image. Clear `StartOverride` (see the memory note startoverride-0x7b) via the guard, or
     boot WinPE from the stick and repair offline.
 
+## INST-R5: working profile (only once its image exists; about 3 boots)
+
+Precondition: `boot_working_profile` is `available`, with the cold-boot verdict of the m1n1
+standalone line, and INST-R4 has passed.
+
+- **Hypothesis:** the installed Windows boots the working-profile image on native AppleAns
+  (the dual-boot guard keeps both boot-start drivers usable). `working-profile.ps1` installs
+  the backlight and stages and arms the GPU. After one reboot, APPL0002 is at Code 0 and
+  DWM runs on AppleAgx.
+- **Single variable:** the ESP image (install vehicle → working profile).
+- **Steps:**
+  1. In macOS:
+     `sh j313-install.sh --execute --confirm WRITE-ESP-<esp> stage-esp --profile working-profile --esp <esp>`.
+  2. Boot Windows, then run `powershell -ExecutionPolicy Bypass -File C:\ProgramData\J313\firstboot\working-profile.ps1`
+     elevated.
+  3. Reboot.
+- **Expected:**
+  - `KBDBACKLIGHT_INSTALLED`, then `GPU_STAGED_AND_ARMED_FOR_NEXT_BOOT oemNN.inf`.
+  - After the reboot: APPL0002 problem 0, and `Wom1*` receipts absent (no switches set).
+- **Failure:**
+  - 0x7B: StartOverride; see the memory note startoverride-0x7b.
+  - A GPU bugcheck: the arm is one-shot, so the next boot comes up without the GPU.
+    Collect the dump, then `pnputil /delete-driver <oem> /uninstall`.
+- **Recovery:** from macOS, restore the previous image:
+  `sh j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>`.
+
 ## Not in this sheet
 
-The working profile (native SSD and GPU, `working-profile.ps1`) needs a standalone image of
-m1n1 6a9c2435 + MUCPC001 that does not exist (DESIGN.md section 3, H7). Until that image
-exists, the GPU and the keyboard backlight can only be checked on the bench through the
-assisted launcher, which belongs to the bench lines.
+Building and qualifying the working-profile image itself (DESIGN.md section 3, H7) belongs to
+the m1n1 standalone line. Until it exists, the GPU and the keyboard backlight can only be
+checked on the bench through the assisted launcher.
 
 Estimated total: INST-R0 0 boots, INST-R1 0, INST-R2 1 shutdown (+1 optional inspection
 boot), INST-R3 2, INST-R4 1–2. That is about 5 operator power-button actions and roughly
