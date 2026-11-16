@@ -24,6 +24,13 @@
 #include "bcm_reg.h"
 #include "bcm_join.h"
 
+/* W4 4b data path pool sizes (also used inside BCM_BUS) */
+#define BCM_RX_POOL    640u     /* >= max_rxbufpost (575, EXP2515) + slack */
+#define BCM_RX_BUF_LEN 2048u    /* BRCMF_MSGBUF_MAX_PKT_SIZE */
+#define BCM_FLOW_SLOTS 4u
+#define BCM_TX_POOL    512u
+#define BCM_RX_HEADROOM 64u     /* before the posted RX address: room for the 802.11 header */
+
 /* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
  * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
  * is set).  Order from brcmfmac: GET scan_ver (feature attach; version 1 if unsupported),
@@ -379,11 +386,7 @@ VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx);
 /* <= DISPATCH: ask the running BcmBusEscanRun to abort (host-side completion) */
 VOID BcmBusRequestScanAbort(_In_ PBCM_BUS Ctx);
 /* W4 4b data path */
-#define BCM_RX_POOL    640u     /* >= max_rxbufpost (575, EXP2515) + slack */
-#define BCM_RX_BUF_LEN 2048u    /* BRCMF_MSGBUF_MAX_PKT_SIZE */
-#define BCM_FLOW_SLOTS 4u
-#define BCM_TX_POOL    512u
-#define BCM_RX_HEADROOM 64u     /* before the posted RX address: room for the 802.11 header */
+/* (pool sizes: defined at the top, BCM_BUS uses BCM_TX_POOL) */
 NTSTATUS BcmDataAlloc(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* PrepareHardware */
 NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* after RingsUp: pool + RX fill */
 VOID BcmDataStop(_In_ PBCM_BUS Ctx);
