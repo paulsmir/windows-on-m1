@@ -95,7 +95,7 @@ typedef struct bcm_mb_ring {
 #define BCM_MB_SCRATCH_LEN       8u
 #define BCM_MB_RINGUPD_LEN       1024u
 #define BCM_MB_POSTED_IOCTL      4u
-#define BCM_MB_POSTED_EVENT      4u
+#define BCM_MB_POSTED_EVENT      8u   /* BRCMF_MSGBUF_MAX_EVENTBUF_POST */
 #define BCM_MB_IDX_LEN           8192u  /* host index region: (514 + 3) rings x 4 B x 2 fits */
 typedef struct bcm_mb_layout {
     bcm_mb_ring ring[BCM_RING_COUNT];

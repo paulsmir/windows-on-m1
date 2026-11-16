@@ -32,8 +32,31 @@
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
 #include "bcm_iovar.h"
+#include "bcm_escan.h"
 
-#define PROBE_VERSION 16u
+#define PROBE_VERSION 17u
+/* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
+ * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
+ * is set).  Order from brcmfmac: GET scan_ver (feature attach; version 1 if unsupported),
+ * event_msgs_ext probe and SET mask {E_IF, E_ESCAN_RESULT} (27-byte WCC mask, plain
+ * event_msgs if ext is unsupported), C_UP 0, SET_INFRA 1 (brcmf_config_dongle), mpc 0,
+ * "escan" (scan_param v1..v4 per scan_ver, brcmf_run_escan), event buffers re-posted
+ * while results stream, mpc 1 after the final status.  8 event buffers
+ * (BRCMF_MSGBUF_MAX_EVENTBUF_POST).  Results are parsed in the DPC exactly as
+ * brcmf_cfg80211_escan_handler accepts them; receipts are counts only: records, unique
+ * BSS (by BSSID + band, in a transient table that is zeroed afterwards), per band, a
+ * channel histogram and RSSI min/max.  No SSID or BSSID is ever written anywhere, the
+ * parsed event buffer is zeroed before it is re-posted, and no console snapshot is
+ * taken after the scan. */
+#define STAGE_SCAN 0x1000u
+#define PROBE_BSS_MAX 128u
+#define PROBE_CHAN_MAX 64u
+typedef struct PROBE_BSS_ENTRY {
+    UCHAR Bssid[6];
+    UCHAR Band;
+    UCHAR Channel;
+    SHORT Rssi;
+} PROBE_BSS_ENTRY;
 /* Rev 16 (after EXP2516: GET "ver" answered).  R5 = identity and regulatory data, no radio
  * activity, after the proven "ver" ioctl, as brcmf_c_preinit_dcmds (Asahi common.c):
  *   0x400 STAGE_PREINIT: GET cur_etheraddr (MacNvramApplied), SET cur_etheraddr (the
@@ -234,6 +257,11 @@ typedef struct PROBE_CONTEXT {
     ULONG TransId;
     volatile LONG EventRepost;  /* bit n: event buffer 0x100 + n consumed */
     volatile LONG WlEvents;
+    /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
+    volatile LONG ScanActive;
+    KEVENT ScanDone;
+    ULONG ScanFinal, ScanRecords, ScanEvents, ScanParseErrors, ScanEtherType, BssCount;
+    PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
     UCHAR IntLineSaved;
     BOOLEAN IntLineValid;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
@@ -1114,6 +1142,49 @@ static VOID ProbeIdxWr16(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Addr, _In_ USHORT V
     ProbeTcmWr16(Ctx, Addr, V);
 }
 
+/* DISPATCH_LEVEL (DPC): one firmware event while the R6 scan runs. */
+static VOID ProbeScanEvent(_In_ PPROBE_CONTEXT Ctx, _In_reads_bytes_(Len) const UCHAR *Buf, _In_ ULONG Len)
+{
+    bcm_event ev;
+    bcm_bss b;
+    ULONG i;
+    Ctx->ScanEvents++;
+    if (bcm_event_parse(Buf, Len, &ev) != 0) {
+        Ctx->ScanParseErrors++;
+        return;
+    }
+    if (!Ctx->ScanEtherType)
+        Ctx->ScanEtherType = ev.ethertype;
+    if (ev.event_type != BCM_E_ESCAN_RESULT)
+        return;
+    if (ev.status != BCM_E_STATUS_PARTIAL) {
+        Ctx->ScanFinal = ev.status;
+        InterlockedExchange(&Ctx->ScanActive, 0);
+        KeSetEvent(&Ctx->ScanDone, IO_NO_INCREMENT, FALSE);
+        return;
+    }
+    if (bcm_escan_result_parse(ev.data, ev.datalen, &b) != 0) {
+        Ctx->ScanParseErrors++;
+        return;
+    }
+    Ctx->ScanRecords++;
+    for (i = 0; i < Ctx->BssCount; i++) {
+        if (Ctx->Bss[i].Band == b.band && RtlCompareMemory(Ctx->Bss[i].Bssid, b.bssid, 6) == 6) {
+            if (b.rssi > Ctx->Bss[i].Rssi)
+                Ctx->Bss[i].Rssi = b.rssi;
+            break;
+        }
+    }
+    if (i == Ctx->BssCount && Ctx->BssCount < PROBE_BSS_MAX) {
+        RtlCopyMemory(Ctx->Bss[i].Bssid, b.bssid, 6);
+        Ctx->Bss[i].Band = b.band;
+        Ctx->Bss[i].Channel = b.channel;
+        Ctx->Bss[i].Rssi = b.rssi;
+        Ctx->BssCount++;
+    }
+    RtlSecureZeroMemory(&b, sizeof(b));
+}
+
 /* DISPATCH_LEVEL: acknowledge MAILBOXINT, drain the control-complete ring, unmask. */
 VOID
 ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
@@ -1138,8 +1209,13 @@ ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
             ctx->Ioctl = d;
             KeSetEvent(&ctx->IoctlDone, IO_NO_INCREMENT, FALSE);
         } else if (d.msgtype == BCM_MSG_WL_EVENT) {
-            if (d.request_id >= 0x100u && d.request_id < 0x100u + BCM_MB_POSTED_EVENT)
+            if (d.request_id >= 0x100u && d.request_id < 0x100u + BCM_MB_POSTED_EVENT) {
+                PUCHAR eb = ctx->CbVa + ctx->Mb.event_buf_off[d.request_id - 0x100u];
+                if (InterlockedCompareExchange(&ctx->ScanActive, 0, 0))
+                    ProbeScanEvent(ctx, eb, d.event_len < BCM_MB_CTRL_BUF_LEN ? d.event_len : BCM_MB_CTRL_BUF_LEN);
+                RtlZeroMemory(eb, BCM_MB_CTRL_BUF_LEN); /* no SSID/BSSID lingers in a re-posted buffer */
                 InterlockedOr(&ctx->EventRepost, (LONG)(1u << (d.request_id - 0x100u)));
+            }
             InterlockedIncrement(&ctx->WlEvents);
             InterlockedIncrement(&ctx->OtherItems);
         } else {
@@ -1504,6 +1580,134 @@ done:
     }
 }
 
+/* R6: one passive escan (see the rev 17 note).  Receipts are counts only. */
+static VOID ProbeScan(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
+{
+    const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
+    UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, PROBE_TAG);
+    UCHAR out[8];
+    static const UCHAR zero[8] = {0};
+    static const uint32_t events[2] = {BCM_E_IF, BCM_E_ESCAN_RESULT};
+    LONG fw = 0;
+    ULONG rl = 0, ver = 1, ms = 0, i, k;
+    BOOLEAN ext;
+    NTSTATUS st;
+    SIZE_T n;
+    LARGE_INTEGER t0, delay, zeroWait;
+    if (!io) {
+        ProbeWriteReceipt(Device, L"ScanStatus", 2);
+        return;
+    }
+    /* scan_ver (brcmf_feat_attach): struct {le16 version, le16 length, le16 major} */
+    n = bcm_iovar_build(io, cap, "scan_ver", zero, 6);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 6, &fw, &rl);
+    ProbeStepReceipt(Device, L"ScanVerWait", L"ScanVerFw", st, fw);
+    if (st == STATUS_SUCCESS && fw == 0 && rl >= 6)
+        ver = (ULONG)out[4] | ((ULONG)out[5] << 8);
+    ProbeWriteReceipt(Device, L"ScanVerMajor", ver);
+    /* event mask: event_msgs_ext when the firmware does not call it unsupported */
+    n = bcm_iovar_build(io, cap, "event_msgs_ext", zero, 4);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 4, &fw, &rl);
+    ext = (st == STATUS_SUCCESS && fw != BCM_FW_UNSUPPORTED);
+    ProbeWriteReceipt(Device, L"EventMsgsExt", ext ? 1u : 0u);
+    {
+        UCHAR mask[4 + BCM_WCC_EVENT_MASK_LEN];
+        SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), ext, events, 2);
+        n = bcm_iovar_build(io, cap, ext ? "event_msgs_ext" : "event_msgs", mask, ml);
+    }
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"EventMaskWait", L"EventMaskFw", st, fw);
+    /* brcmf_config_dongle: C_UP 0 ... SET_INFRA 1 */
+    RtlZeroMemory(io, 4);
+    st = ProbeIoctl(Ctx, BCM_C_UP, io, 4, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"UpWait", L"UpFw", st, fw);
+    io[0] = 1; io[1] = io[2] = io[3] = 0;
+    st = ProbeIoctl(Ctx, BCM_C_SET_INFRA, io, 4, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"InfraWait", L"InfraFw", st, fw);
+    if (ver < 1 || ver > 4) {
+        ProbeWriteReceipt(Device, L"ScanStatus", 3); /* unknown scan_ver: no scan */
+        goto done;
+    }
+    /* brcmf_do_escan: mpc 0, escan, mpc 1 after the final status */
+    n = bcm_iovar_build_u32(io, cap, "mpc", 0);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"MpcOffWait", L"MpcOffFw", st, fw);
+    Ctx->ScanFinal = 0xffffffffu;
+    Ctx->ScanRecords = Ctx->ScanEvents = Ctx->ScanParseErrors = Ctx->ScanEtherType = Ctx->BssCount = 0;
+    KeInitializeEvent(&Ctx->ScanDone, NotificationEvent, FALSE);
+    InterlockedExchange(&Ctx->ScanActive, 1);
+    {
+        UCHAR prm[8 + 76];
+        SIZE_T pl = bcm_escan_build(prm, sizeof(prm), ver);
+        n = bcm_iovar_build(io, cap, "escan", prm, pl);
+    }
+    t0 = KeQueryPerformanceCounter(NULL);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
+    if (st == STATUS_SUCCESS && fw == 0) {
+        zeroWait.QuadPart = 0;
+        for (ms = 0; ms < 15000; ms += 20) {
+            ProbePostBuffers(Ctx, 0, (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
+            if (KeWaitForSingleObject(&Ctx->ScanDone, Executive, KernelMode, FALSE, &zeroWait) == STATUS_SUCCESS)
+                break;
+            delay.QuadPart = -20LL * 10000;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+    InterlockedExchange(&Ctx->ScanActive, 0);
+    KeMemoryBarrier();
+    ProbeWriteReceipt(Device, L"ScanMs", ProbeMsSince(t0));
+    ProbePostBuffers(Ctx, 0, (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
+    n = bcm_iovar_build_u32(io, cap, "mpc", 1);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"MpcOnWait", L"MpcOnFw", st, fw);
+
+    /* counts only */
+    ProbeWriteReceipt(Device, L"ScanFinalStatus", Ctx->ScanFinal);
+    ProbeWriteReceipt(Device, L"ScanEvents", Ctx->ScanEvents);
+    ProbeWriteReceipt(Device, L"ScanParseErrors", Ctx->ScanParseErrors);
+    ProbeWriteReceipt(Device, L"ScanEtherType", Ctx->ScanEtherType);
+    ProbeWriteReceipt(Device, L"BssRecords", Ctx->ScanRecords);
+    ProbeWriteReceipt(Device, L"BssUnique", Ctx->BssCount);
+    {
+        ULONG band[4] = {0, 0, 0, 0};
+        LONG rmin = 0, rmax = 0;
+        USHORT hist[PROBE_CHAN_MAX * 2];
+        ULONG nh = 0;
+        RtlZeroMemory(hist, sizeof(hist));
+        for (i = 0; i < Ctx->BssCount; i++) {
+            PROBE_BSS_ENTRY *e = &Ctx->Bss[i];
+            USHORT key = (USHORT)(((USHORT)e->Band << 8) | e->Channel);
+            band[e->Band & 3]++;
+            if (i == 0 || e->Rssi < rmin)
+                rmin = e->Rssi;
+            if (i == 0 || e->Rssi > rmax)
+                rmax = e->Rssi;
+            for (k = 0; k < nh && hist[2 * k] != key; k++)
+                ;
+            if (k == nh && nh < PROBE_CHAN_MAX)
+                hist[2 * nh++] = key;
+            if (k < nh)
+                hist[2 * k + 1]++;
+        }
+        ProbeWriteReceipt(Device, L"Bss2G", band[BCM_BAND_2G]);
+        ProbeWriteReceipt(Device, L"Bss5G", band[BCM_BAND_5G]);
+        ProbeWriteReceipt(Device, L"Bss6G", band[BCM_BAND_6G]);
+        ProbeWriteReceipt(Device, L"BssOtherBand", band[BCM_BAND_OTHER]);
+        ProbeWriteReceipt(Device, L"RssiMin", (ULONG)rmin);
+        ProbeWriteReceipt(Device, L"RssiMax", (ULONG)rmax);
+        ProbeWriteReceipt(Device, L"ChanHistEntries", nh);
+        if (nh) /* pairs {band << 8 | channel, unique BSS count} */
+            ProbeWriteReceiptBinary(Device, L"ChanHist", hist, nh * 2 * sizeof(USHORT));
+    }
+    ProbeWriteReceipt(Device, L"ScanStatus", 1);
+done:
+    RtlSecureZeroMemory(Ctx->Bss, sizeof(Ctx->Bss));
+    Ctx->BssCount = 0;
+    RtlSecureZeroMemory(io, cap);
+    ExFreePoolWithTag(io, PROBE_TAG);
+}
+
 /* PASSIVE_LEVEL (D0EntryPostInterruptsEnabled): the msgbuf host side, then GET_VAR "ver". */
 static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
 {
@@ -1702,8 +1906,11 @@ static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
             ProbeWriteReceiptText(Device, L"FwVersion", Ctx->CbVa + Ctx->Mb.ioctl_buf_off[id - 1], len);
         }
         Ctx->TransId = 1; /* "ver" used transaction 1 */
-        if ((Ctx->StageMask & STAGE_PREINIT) && Ctx->Ioctl.status == 0 && Ctx->Ioctl.trans_id == 1)
+        if ((Ctx->StageMask & STAGE_PREINIT) && Ctx->Ioctl.status == 0 && Ctx->Ioctl.trans_id == 1) {
             ProbePreinit(Device, Ctx);
+            if (Ctx->StageMask & STAGE_SCAN)
+                ProbeScan(Device, Ctx);
+        }
     } else {
         /* no interrupt: did the dongle complete anyway?  Separates INTx from firmware. */
         ProbeWriteReceipt(Device, L"CtrlCompleteWAfterTimeout",

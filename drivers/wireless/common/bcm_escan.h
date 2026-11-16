@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Broadcom passive escan request, firmware event header and escan result parsing,
+ * OS-independent and host-tested.  Behaviour reference (ported, not copied): brcmfmac
+ * scan_param.c (escan params v1..v4 for a request with no channels and no SSIDs:
+ * passive, all channels), cfg80211.c brcmf_run_escan / brcmf_cfg80211_escan_handler
+ * (result checks), fweh.h (struct brcmf_event: ethhdr + brcm_ethhdr + brcmf_event_msg_be),
+ * fwil_types.h, brcmu_d11.h, ISC licence, Broadcom + Asahi Linux (Daniel Berlin for the
+ * versioned scan parameters).
+ */
+#ifndef BCM_ESCAN_H
+#define BCM_ESCAN_H
+
+#include "bcm_types.h"
+
+#define BCM_ESCAN_ACTION_START    1u      /* WL_ESCAN_ACTION_START */
+#define BCM_ESCAN_SYNC_ID         0x1234u /* brcmf_run_escan */
+#define BCM_SCANTYPE_PASSIVE      1u
+#define BCM_BSSTYPE_ANY           2u
+#define BCM_E_IF                  54u
+#define BCM_E_ESCAN_RESULT        69u
+#define BCM_E_STATUS_SUCCESS      0u
+#define BCM_E_STATUS_ABORT        4u
+#define BCM_E_STATUS_PARTIAL      8u
+#define BCM_WCC_EVENT_MASK_LEN    27u     /* DIV_ROUND_UP(BRCMF_WCC_E_LAST 213, 8) */
+#define BCM_EVENTMSGS_VER         1u
+#define BCM_EVENTMSGS_SET_MASK    3u
+#define BCM_FW_UNSUPPORTED        (-23)   /* -BRCMF_FW_UNSUPPORTED */
+#define BCM_C_SET_INFRA           20u
+
+#define BCM_EVENT_HDR_LEN         72u     /* 14 + 10 + 48 */
+#define BCM_ESCAN_RESULT_FIXED    12u     /* WL_ESCAN_RESULTS_FIXED_SIZE */
+#define BCM_BSS_INFO_LEN          132u    /* sizeof(struct brcmf_bss_info_le) */
+
+enum { BCM_BAND_2G = 0, BCM_BAND_5G = 1, BCM_BAND_6G = 2, BCM_BAND_OTHER = 3 };
+
+/* escan iovar payload (without "escan\0"): {le32 version, le16 action, le16 sync_id}
+ * + scan params of scan_ver 1..4, passive, all channels, no SSID.  Returns the length
+ * (brcmf_run_escan params_size) or 0 for an unknown version / no room. */
+size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver);
+
+/* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
+ * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */
+size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n);
+
+typedef struct bcm_event {
+    uint16_t ethertype;         /* recorded, not required (ETH_P_LINK_CTL not in the tree) */
+    uint32_t event_type, status, reason, datalen;
+    const uint8_t *data;        /* datalen bytes after the 72-byte header */
+} bcm_event;
+/* 0 when buf holds a Broadcom event (OUI 00:10:18, usr_subtype 1) with data inside len. */
+int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev);
+
+typedef struct bcm_bss {
+    uint8_t bssid[6];
+    uint8_t ssid_len;
+    uint8_t ssid[32];
+    uint16_t chanspec;
+    uint8_t channel;            /* ctl_ch, else chanspec channel */
+    uint8_t band;               /* BCM_BAND_* from the D11AC chanspec band bits */
+    int16_t rssi;
+} bcm_bss;
+/* One partial escan result as brcmf_cfg80211_escan_handler accepts it: buflen inside
+ * datalen and >= the fixed result, bss_count == 1, bss length == buflen - 12. */
+int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out);
+
+#endif

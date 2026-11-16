@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: MIT */
+/* See bcm_escan.h for contracts and behaviour references. */
+#include "bcm_escan.h"
+
+#include <string.h>
+
+static void put16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, v & 0xffffu);
+    put16(p + 2, v >> 16);
+}
+static uint16_t le16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
+static uint32_t le32(const uint8_t *p) { return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16; }
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] << 8 | (unsigned)p[1]); }
+static uint32_t be32(const uint8_t *p) { return (uint32_t)be16(p) << 16 | (uint32_t)be16(p + 2); }
+
+/* Offsets of the scan params fields for each version (natural alignment, as the
+ * firmware structures): {ssid, bssid, bss_type, scan_type, nprobes, channel_num, end}.
+ * v1 scan_type is a u8; v2..v4 a le32; v4 adds scan_type_ext before nprobes. */
+typedef struct { uint32_t ssid, bssid, bss_type, scan_type, scan_type_size, nprobes, channel_num, end; } layout;
+static const layout lay[5] = {
+    {0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 36, 42, 43, 1, 44, 60, 64},
+    {4, 40, 46, 48, 4, 52, 68, 72},
+    {4, 40, 46, 48, 4, 52, 68, 72},
+    {4, 40, 46, 48, 4, 56, 72, 76},
+};
+
+size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver)
+{
+    const layout *l;
+    uint8_t *p;
+    unsigned i;
+    if (!out || scan_ver < 1u || scan_ver > 4u)
+        return 0;
+    l = &lay[scan_ver];
+    if (8u + l->end > cap)
+        return 0;
+    memset(out, 0, 8u + l->end);
+    put32(out, scan_ver);
+    put16(out + 4, BCM_ESCAN_ACTION_START);
+    put16(out + 6, BCM_ESCAN_SYNC_ID);
+    p = out + 8;
+    if (scan_ver >= 2u) {
+        put16(p, scan_ver);           /* version */
+        put16(p + 2, l->end);         /* length = offsetof(channel_list), no tail */
+    }
+    /* brcmf_scan_param_set_defaults: broadcast BSSID, any BSS type, -1 times/probes */
+    memset(p + l->bssid, 0xff, 6);
+    p[l->bss_type] = BCM_BSSTYPE_ANY;
+    for (i = 0; i < 4; i++)
+        put32(p + l->nprobes + 4u * i, 0xffffffffu);
+    /* no SSIDs -> passive; channel_num = (0 << 16) | 0 -> all channels */
+    if (l->scan_type_size == 1u)
+        p[l->scan_type] = BCM_SCANTYPE_PASSIVE;
+    else
+        put32(p + l->scan_type, BCM_SCANTYPE_PASSIVE);
+    put32(p + l->channel_num, 0);
+    return 8u + l->end;
+}
+
+size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n)
+{
+    size_t hdr = ext ? 4u : 0u, i;
+    if (!out || hdr + BCM_WCC_EVENT_MASK_LEN > cap || (n && !events))
+        return 0;
+    memset(out, 0, hdr + BCM_WCC_EVENT_MASK_LEN);
+    if (ext) {
+        out[0] = BCM_EVENTMSGS_VER;
+        out[1] = BCM_EVENTMSGS_SET_MASK;
+        out[2] = BCM_WCC_EVENT_MASK_LEN;
+        out[3] = 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (events[i] >= 8u * BCM_WCC_EVENT_MASK_LEN)
+            return 0;
+        out[hdr + events[i] / 8u] |= (uint8_t)(1u << (events[i] % 8u));
+    }
+    return hdr + BCM_WCC_EVENT_MASK_LEN;
+}
+
+int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev)
+{
+    if (!buf || !ev || len < BCM_EVENT_HDR_LEN)
+        return -1;
+    if (buf[19] != 0x00 || buf[20] != 0x10 || buf[21] != 0x18 || be16(buf + 22) != 1u)
+        return -1;
+    ev->ethertype = be16(buf + 12);
+    ev->event_type = be32(buf + 28);
+    ev->status = be32(buf + 32);
+    ev->reason = be32(buf + 36);
+    ev->datalen = be32(buf + 44);
+    if (ev->datalen > len - BCM_EVENT_HDR_LEN)
+        return -1;
+    ev->data = buf + BCM_EVENT_HDR_LEN;
+    return 0;
+}
+
+int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
+{
+    uint32_t buflen, bilen;
+    const uint8_t *bi;
+    uint16_t bnd;
+    if (!data || !out || datalen < BCM_ESCAN_RESULT_FIXED + BCM_BSS_INFO_LEN)
+        return -1;
+    buflen = le32(data);
+    if (buflen > datalen || buflen < BCM_ESCAN_RESULT_FIXED + BCM_BSS_INFO_LEN)
+        return -1;
+    if (le16(data + 10) != 1u)
+        return -1;
+    bi = data + BCM_ESCAN_RESULT_FIXED;
+    bilen = le32(bi + 4);
+    if (bilen != buflen - BCM_ESCAN_RESULT_FIXED)
+        return -1;
+    memcpy(out->bssid, bi + 8, 6);
+    out->ssid_len = bi[18] > 32u ? 32u : bi[18];
+    memset(out->ssid, 0, sizeof(out->ssid));
+    memcpy(out->ssid, bi + 19, out->ssid_len);
+    out->chanspec = le16(bi + 72);
+    out->rssi = (int16_t)le16(bi + 78);
+    out->channel = bi[88] ? bi[88] : (uint8_t)(out->chanspec & 0xffu);
+    bnd = (uint16_t)(out->chanspec & 0xc000u);
+    out->band = bnd == 0x0000u ? BCM_BAND_2G : bnd == 0xc000u ? BCM_BAND_5G
+              : bnd == 0x4000u ? BCM_BAND_6G : BCM_BAND_OTHER;
+    return 0;
+}

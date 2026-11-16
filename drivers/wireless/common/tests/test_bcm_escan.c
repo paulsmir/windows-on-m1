@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT */
+/* Host test of bcm_escan.c.  The structure layouts below mirror brcmfmac fwil_types.h /
+ * fweh.h (ISC, Broadcom + Asahi Linux) field for field; offsetof() on them proves the
+ * byte offsets bcm_escan.c uses (natural alignment, as the firmware's own structures). */
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../bcm_escan.h"
+
+struct ssid_le { uint32_t len; unsigned char ssid[32]; };
+struct sp_v1 { struct ssid_le ssid; uint8_t bssid[6]; int8_t bss_type; uint8_t scan_type;
+               uint32_t nprobes, active, passive, home, channel_num; uint16_t channel_list[]; };
+struct sp_v2 { uint16_t version, length; struct ssid_le ssid; uint8_t bssid[6]; int8_t bss_type;
+               uint8_t pad; uint32_t scan_type, nprobes, active, passive, home, channel_num;
+               uint16_t channel_list[]; };
+struct sp_v4 { uint16_t version, length; struct ssid_le ssid; uint8_t bssid[6]; int8_t bss_type;
+               uint8_t ssid_type; uint32_t scan_type, scan_type_ext, nprobes, active, passive, home,
+               channel_num; uint16_t channel_list[]; };
+struct bss_info { uint32_t version, length; uint8_t bssid[6]; uint16_t beacon, cap; uint8_t ssid_len;
+                  uint8_t ssid[32]; uint8_t bcnflags; struct { uint32_t count; uint8_t rates[16]; } rateset;
+                  uint16_t chanspec, atim; uint8_t dtim, accessnet; uint16_t rssi; int8_t noise;
+                  uint8_t n_cap, he_cap, load; uint32_t nbss_cap; uint8_t ctl_ch, r1[3];
+                  uint16_t vrx, vtx; uint8_t flags, vht_cap, r2[2], basic_mcs[16];
+                  uint16_t ie_offset; uint8_t r3[2]; uint32_t ie_length; uint16_t snr, m1, m2, m3; };
+
+static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
+
+int main(void)
+{
+    uint8_t b[256];
+    size_t n;
+
+    /* layout proofs */
+    assert(offsetof(struct sp_v1, scan_type) == 43 && offsetof(struct sp_v1, nprobes) == 44);
+    assert(offsetof(struct sp_v1, channel_num) == 60 && offsetof(struct sp_v1, channel_list) == 64);
+    assert(offsetof(struct sp_v2, scan_type) == 48 && offsetof(struct sp_v2, channel_list) == 72);
+    assert(offsetof(struct sp_v4, nprobes) == 56 && offsetof(struct sp_v4, channel_list) == 76);
+    assert(offsetof(struct bss_info, chanspec) == 72 && offsetof(struct bss_info, rssi) == 78);
+    assert(offsetof(struct bss_info, ctl_ch) == 88 && offsetof(struct bss_info, ssid) == 19);
+    assert(sizeof(struct bss_info) == BCM_BSS_INFO_LEN);
+
+    /* v2 passive all-channel escan: header + 72 */
+    n = bcm_escan_build(b, sizeof(b), 2);
+    assert(n == 8 + 72);
+    assert(rd32(b) == 2 && rd16(b + 4) == 1 && rd16(b + 6) == 0x1234);
+    assert(rd16(b + 8) == 2 && rd16(b + 10) == 72);
+    assert(b[8 + 40] == 0xff && b[8 + 45] == 0xff && b[8 + 46] == 2);
+    assert(rd32(b + 8 + 48) == 1 && rd32(b + 8 + 52) == 0xffffffffu && rd32(b + 8 + 64) == 0xffffffffu);
+    assert(rd32(b + 8 + 68) == 0 && rd32(b + 8 + 4) == 0);
+    /* v1: no version/length, u8 scan type */
+    n = bcm_escan_build(b, sizeof(b), 1);
+    assert(n == 8 + 64 && b[8 + 43] == 1 && b[8 + 42] == 2 && rd32(b + 8 + 44) == 0xffffffffu);
+    /* v4: scan_type_ext stays 0 */
+    n = bcm_escan_build(b, sizeof(b), 4);
+    assert(n == 8 + 76 && rd16(b + 10) == 76 && rd32(b + 8 + 52) == 0 && rd32(b + 8 + 56) == 0xffffffffu);
+    assert(bcm_escan_build(b, sizeof(b), 5) == 0 && bcm_escan_build(b, 40, 2) == 0);
+
+    /* event masks */
+    {
+        static const uint32_t ev[2] = {BCM_E_IF, BCM_E_ESCAN_RESULT};
+        n = bcm_event_mask_build(b, sizeof(b), 1, ev, 2);
+        assert(n == 4 + 27 && b[0] == 1 && b[1] == 3 && b[2] == 27 && b[3] == 0);
+        assert(b[4 + 6] == 0x40 && b[4 + 8] == 0x20); /* 54 = byte 6 bit 6; 69 = byte 8 bit 5 */
+        n = bcm_event_mask_build(b, sizeof(b), 0, ev, 2);
+        assert(n == 27 && b[6] == 0x40 && b[8] == 0x20);
+    }
+
+    /* event + escan result */
+    {
+        uint8_t e[BCM_EVENT_HDR_LEN + 200];
+        bcm_event ev;
+        bcm_bss bss;
+        uint8_t *d = e + BCM_EVENT_HDR_LEN, *bi = d + 12;
+        uint32_t buflen = 12 + BCM_BSS_INFO_LEN + 4; /* 4 bytes of IEs */
+        memset(e, 0, sizeof(e));
+        e[12] = 0x88; e[13] = 0x6c;
+        e[19] = 0x00; e[20] = 0x10; e[21] = 0x18; e[23] = 1;
+        e[31] = 69; e[35] = 8; /* PARTIAL */
+        e[46] = (uint8_t)(buflen >> 8); e[47] = (uint8_t)buflen;
+        d[0] = (uint8_t)buflen; d[1] = (uint8_t)(buflen >> 8); d[10] = 1;
+        bi[4] = (uint8_t)(buflen - 12); bi[5] = (uint8_t)((buflen - 12) >> 8);
+        memcpy(bi + 8, "\x02\x11\x22\x33\x44\x55", 6);
+        bi[18] = 4; memcpy(bi + 19, "test", 4);
+        bi[72] = 36; bi[73] = 0xd0;           /* 5 GHz, 20 MHz, ch 36 (D11AC 0xd024) */
+        bi[78] = 0xc4; bi[79] = 0xff;         /* -60 dBm */
+        assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0);
+        assert(ev.event_type == 69 && ev.status == 8 && ev.datalen == buflen && ev.ethertype == 0x886c);
+        assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) == 0);
+        assert(bss.channel == 36 && bss.band == BCM_BAND_5G && bss.rssi == -60 && bss.ssid_len == 4);
+        bi[88] = 40;                           /* ctl_ch wins */
+        assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) == 0 && bss.channel == 40);
+        bi[73] = 0x10; bi[72] = 6; bi[88] = 0;  /* 2.4 GHz ch 6 */
+        assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) == 0 && bss.band == BCM_BAND_2G && bss.channel == 6);
+        /* brcmfmac rejections */
+        d[10] = 2;
+        assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) != 0);
+        d[10] = 1; bi[4]++;
+        assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) != 0);
+        bi[4]--;
+        assert(bcm_escan_result_parse(ev.data, buflen - 1, &bss) != 0);
+        e[20] = 0x11;
+        assert(bcm_event_parse(e, sizeof(e), &ev) != 0);
+        e[20] = 0x10;
+        assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen - 1, &ev) != 0);
+    }
+    printf("test_bcm_escan: all tests passed\n");
+    return 0;
+}
