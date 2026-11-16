@@ -43,9 +43,16 @@ class MiniportW1(unittest.TestCase):
 
     def test_inf_native_80211_and_versions(self):
         self.assertIn("Class=Net", INF)
-        for k in ("*IfType,            0x00010001, 71", "*MediaType,         0x00010001, 16",
-                  "*PhysicalMediaType, 0x00010001, 9", "Characteristics=0x84", "BusType=5"):
-            self.assertIn(k, INF, k)
+        # NetAdapterCx form (Microsoft in-box rtucx21x64.inf): the eight NDIS interface
+        # keywords are install-section directives, never HKR values (EXP2520 0xC000000D)
+        directives = {"*IfType": 71, "*MediaType": 16, "*PhysicalMediaType": 9, "*IfConnectorPresent": 1,
+                      "*ConnectionType": 1, "*DirectionType": 0, "*AccessType": 2, "*HardwareLoopback": 0,
+                      "Characteristics": "0x84", "BusType": 5}
+        install = INF[INF.index("[AppleBcmWlan_Install.NT]"):INF.index("[AppleBcmWlan_CopyFiles]")]
+        for k, v in directives.items():
+            self.assertRegex(install, r"(?m)^" + re.escape(k) + r"\s*=\s*" + str(v) + r"\b", k)
+        self.assertNotRegex(INF, r"(?m)^HKR,.*\*(IfType|MediaType|PhysicalMediaType)")
+        self.assertIn("LoadOrderGroup=NDIS", INF)
         self.assertNotRegex(INF, r"DEV_5F6|DEV_5F7")  # the Bluetooth function is not bound
         ver = re.search(r"DriverVer=[^,]+,(\S+)", INF).group(1)
         self.assertIn("<TimeStamp>%s</TimeStamp>" % ver, PROJ)

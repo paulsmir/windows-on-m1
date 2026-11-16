@@ -40,7 +40,11 @@ void __cdecl operator delete(void *Ptr) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 1u
+#define WLAN_VERSION 2u
+/* W1 rev 2 (after EXP2520): "cap" read with brcmfmac's MAX_CAPS_BUFFER_SIZE (768, feature.c)
+ * instead of 199 bytes (EXP2520: BCME_BUFTOOSHORT -14); INF interface keywords moved to
+ * NetAdapterCx install-section directives (see AppleBcmWlan.inf). */
+#define WLAN_CAPS_BUFFER_SIZE 768u
 /* Bus stages for the miniport: everything EXP2518 (R5b) proved, no scan:
  * EROM|PASSIVE|OTP|WDRESET|DOWNLOAD|MSGBUF|LINKPM_OFF|OTP_LINUX|DMA_IDX|PREINIT|BLOBS */
 #define WLAN_BUS_STAGES 0xDFFu
@@ -208,18 +212,22 @@ static NTSTATUS WlanSetCapabilities(_In_ WDFDEVICE Device)
 static LONG WlanGetVar(_In_ PBCM_BUS Bus, _In_ const char *Name, _Out_writes_bytes_(OutLen) UCHAR *Out,
                        _In_ ULONG OutLen, _Out_ ULONG *RespLen)
 {
-    UCHAR io[256];
+    UCHAR *io;
     SIZE_T n;
     LONG fw = 0;
     NTSTATUS st;
     *RespLen = 0;
-    RtlZeroMemory(io, sizeof(io));
     RtlZeroMemory(Out, OutLen);
     n = strlen(Name) + 1;
-    if (n + OutLen > sizeof(io))
+    if (n + OutLen > BCM_MB_IOCTL_REQ_LEN)
         return (LONG)STATUS_BUFFER_TOO_SMALL;
+    /* brcmf_fil_iovar_data_get: "name\0" + a zeroed data area of the full output size */
+    io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, n + OutLen, 'vgWB');
+    if (!io)
+        return (LONG)STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(io, Name, n);
     st = BcmIoctl(Bus, BCM_C_GET_VAR, io, (ULONG)(n + OutLen), Out, OutLen, &fw, RespLen);
+    ExFreePool(io);
     return st == STATUS_SUCCESS ? fw : (LONG)st;
 }
 
@@ -227,14 +235,17 @@ static LONG WlanGetVar(_In_ PBCM_BUS Bus, _In_ const char *Name, _Out_writes_byt
 static VOID WlanQueryFirmware(_In_ WDFDEVICE Device)
 {
     PBCM_BUS bus = BcmBusGetContext(Device);
-    UCHAR out[200];
+    UCHAR *out = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, WLAN_CAPS_BUFFER_SIZE + 1, 'pcWB');
     ULONG rl = 0;
     LONG fw;
 
-    fw = WlanGetVar(bus, "cap", out, sizeof(out) - 1, &rl);
+    if (!out)
+        return;
+    fw = WlanGetVar(bus, "cap", out, WLAN_CAPS_BUFFER_SIZE, &rl);
     BcmWriteReceipt(Device, L"WlanCapFw", (ULONG)fw);
+    BcmWriteReceipt(Device, L"WlanCapRespLen", rl);
     if (fw == 0) {
-        out[sizeof(out) - 1] = 0;
+        out[WLAN_CAPS_BUFFER_SIZE] = 0;
         BcmWriteReceiptText(Device, L"WlanFwCap", out, (ULONG)strlen((const char *)out));
         /* brcmfmac feature.c brcmf_fwcap_map: "sae " = SAE in firmware, "sae_ext" = SAE
          * frames handled by the host supplicant (what WiFiCx's host-side SAE needs) */
@@ -249,6 +260,7 @@ static VOID WlanQueryFirmware(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanRxChainFw", (ULONG)fw);
     if (fw == 0)
         BcmWriteReceipt(Device, L"WlanRxChain", (ULONG)out[0] | ((ULONG)out[1] << 8));
+    ExFreePool(out);
 }
 
 /* C_UP / C_DOWN: firmware radio state (no scan, no association follows by itself). */

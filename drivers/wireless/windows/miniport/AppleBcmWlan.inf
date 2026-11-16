@@ -2,17 +2,19 @@
 ; AppleBcmWlan.inf - WiFiCx miniport, rung W1 (docs/drivers/wifi-bt/W1_WIFICX_SKELETON.md).
 ; Binds the Wi-Fi function only (the Bluetooth function stays with its own driver).
 ; Mutually exclusive with AppleBcmProbe on the bench: install one at a time.
-; Native 802.11 keys from Microsoft's "Develop a WiFiCx client driver" page
-; (*IfType 71, *MediaType 16, *PhysicalMediaType 9, Characteristics 0x84, BusType 5).
-; TO CONFIRM against the WDK WiFiCx sample when it is available: the Ndi\Interfaces
-; ranges and whether a NetAdapterCx client needs any further section.
+; Native 802.11 values from Microsoft's "Develop a WiFiCx client driver" page (*IfType 71,
+; *MediaType 16, *PhysicalMediaType 9, Characteristics 0x84, BusType 5).  Form taken from
+; Microsoft's in-box NetAdapterCx client INF (rtucx21x64.inf, Windows 11): the eight NDIS
+; interface keywords are install-section DIRECTIVES, not HKR values (W1 rev 1 had three of
+; them as AddReg and NetAdapterCreate failed with 0xC000000D, EXP2520), plus
+; Ndi\Interfaces/Ndi Service via AddReg and LoadOrderGroup NDIS.
 ;
 [Version]
 Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=11/16/2026,0.1.1.0
+DriverVer=11/16/2026,0.1.2.0
 CatalogFile=AppleBcmWlan.cat
 PnpLockdown=1
 
@@ -35,10 +37,19 @@ AppleBcmWlan.sys = 1,,
 %AppleBcmWlan.DeviceDesc%=AppleBcmWlan_Install,PCI\VEN_14E4&DEV_4434
 
 [AppleBcmWlan_Install.NT]
-Characteristics=0x84   ; NCF_PHYSICAL | NCF_HAS_UI
-BusType=5              ; PCIBus
-CopyFiles=AppleBcmWlan_CopyFiles
-AddReg=AppleBcmWlan_Ndi
+AddReg             = AppleBcmWlan_Ndi
+Characteristics    = 0x84          ; NCF_PHYSICAL | NCF_HAS_UI
+BusType            = 5             ; PCIBus
+CopyFiles          = AppleBcmWlan_CopyFiles
+*IfType            = 71            ; IF_TYPE_IEEE80211
+*MediaType         = 16            ; NdisMediumNative802_11
+*PhysicalMediaType = 9             ; NdisPhysicalMediumNative802_11
+
+*IfConnectorPresent = 1            ; true
+*ConnectionType     = 1            ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0            ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2            ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0            ; false
 
 [AppleBcmWlan_CopyFiles]
 AppleBcmWlan.sys
@@ -47,9 +58,6 @@ AppleBcmWlan.sys
 HKR, Ndi,            Service,     0, "AppleBcmWlan"
 HKR, Ndi\Interfaces, UpperRange,  0, "ndis5"
 HKR, Ndi\Interfaces, LowerRange,  0, "wlan,ethernet"
-HKR,,                *IfType,            0x00010001, 71   ; IF_TYPE_IEEE80211
-HKR,,                *MediaType,         0x00010001, 16   ; NdisMediumNative802_11
-HKR,,                *PhysicalMediaType, 0x00010001, 9    ; NdisPhysicalMediumNative802_11
 HKR,,                NumberOfNetworkInterfaces, 0x00010001, 1
 
 [AppleBcmWlan_Install.NT.Services]
@@ -61,6 +69,7 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\AppleBcmWlan.sys
+LoadOrderGroup=NDIS
 
 [AppleBcmWlan_Install.NT.Wdf]
 KmdfService=AppleBcmWlan,AppleBcmWlan_WdfSection
