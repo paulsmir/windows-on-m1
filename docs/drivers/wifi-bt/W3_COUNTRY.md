@@ -1,10 +1,47 @@
 # W3: country / regulatory (two variant sketches for the decision)
 
-**Status:** sketch.  No code until the user picks a variant.
+**Status:** variant 2 implemented (AppleBcmWlan 0.1.10.0, commit 7a92a3a9f), no hardware
+run yet.  User decision 2026-11-16 (via the architect): "Да, Франция вручную": manual adapter
+property, value FR on this machine; variant 1 is the later automatic layer.
 
-**Until then:** every scan is passive and no transmit path is reachable.
-- W2 runs passive scans only.
-- W4 drops TX before association.
+## Implemented (variant 2)
+
+- **Property.** INF `Ndi\params\CountryCode`, enum = "0" (Not set, default) + the 219 ISO
+  codes of the loaded CLM's country table; nothing is written at install.
+- **Bus step** (`BcmCountryStep`, STAGE_COUNTRY 0x8000, miniport only, after the CLM):
+  1. read the property from the driver key;
+  2. census `chanspecs` + `per_chan_info`;
+  3. SET `country` {ISO, 0, ISO};
+  4. GET;
+  5. verdict (`bcm_country_verdict`: applied / set refused / no read-back / mismatch / bad config);
+  6. census again.
+- **Gate.** `CountryState == BCM_CC_APPLIED` is the only key:
+  - `BcmBusEscanRunEx` builds the active form (`bcm_escan_build_active_id`, one wildcard SSID)
+    only then;
+  - `BcmTxPost` refuses otherwise;
+  - the miniport TX path checks it next to `Associated`.
+  - Not set / refused / mismatch = exactly the passive 0.1.9.0 behaviour.
+- **Tests:** host `test_bcm_reg.c` and the active-escan cases in `test_bcm_escan.c`; static
+  `tests/test_wifi_bt_w3_country.py` (removing any of the three gates fails it).
+
+### Facts established for it
+
+- **CLM** (`shikoku-X3.clmb`, sha256 00a1d0cf…):
+  - a sorted table of 222 nine-byte records {cc[2], rev, 6 locale bytes};
+  - every rev is 0, so FR/0 exists and no other regrev does;
+  - FR's locale bytes equal DE and GB, and differ from US;
+  - the layout is a reading of a closed format; the hardware read-back is the proof.
+- **Asahi** does not set a country on J313:
+  - no `brcm,ccode-map[-trivial]` in the DT and none added by m1n1;
+  - 4378 is not in the ISO-fallback chip list;
+  - so brcmfmac's translate returns -EINVAL and the firmware stays at the CLM default (US).
+- **Per-channel passive** is enforced by the firmware: brcmfmac sends one `scan_type` per
+  escan over all channels, including NO_IR and radar ones, and only reads the per-channel
+  flags.  This is inference from source; the census shows the flags.
+
+First transmitting checkpoint: T1 sheet `WIFI-W3-T1-RUNSHEET.md` (handoff and shared notes).
+
+## Before the decision (sketch, kept for the record)
 
 ## Common facts (sources)
 
