@@ -52,6 +52,15 @@ size_t bcm_escan_build_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t 
  * length or 0. */
 size_t bcm_escan_build_active_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id);
 
+/* 0.1.28.0: the same request with an explicit chanspec list, as cfg80211 always passes
+ * one to brcmfmac (brcmf_scan_param_get_prepped_struct_v1..v4): n chanspecs at
+ * channel_list, then (active) one zero-length SSID at roundup(offsetof + 2n, 4);
+ * channel_num = nssid << 16 | n; v2+ length = offsetof + roundup(2n, 4) + 36 * nssid.
+ * n = 0 gives exactly bcm_escan_build_id / bcm_escan_build_active_id.  Returns the
+ * length or 0 (unknown version, no room, n > 0xffff). */
+size_t bcm_escan_build_list(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id, int active,
+                            const uint16_t *cs, size_t n);
+
 /* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
  * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */
 size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n);

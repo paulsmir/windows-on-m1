@@ -58,7 +58,7 @@
 #define PROBE_BSS_MAX 128u
 #define PROBE_CHAN_MAX 64u
 /* 0.1.25.0 StallSnap layout (ULONG words): see BcmStallSnapshot */
-#define BCM_STALL_SNAP_WORDS 52u
+#define BCM_STALL_SNAP_WORDS 56u
 #define BCM_EV_HIST 96u
 
 typedef struct PROBE_BSS_ENTRY {
@@ -275,6 +275,10 @@ typedef struct BCM_BUS {
     volatile LONG CtrlTypeHist[32];
     volatile LONG DataOtherTypes, DataOtherTypeLast;
     volatile LONG EvTypeHist[BCM_EV_HIST];
+    /* 0.1.28.0: escan channel list (census after the country step), TX doorbells */
+    UINT16 ScanCs[BCM_CHAN_MAX];
+    ULONG ScanCsN, ScanListLast;
+    volatile LONG TxBells;
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;

@@ -389,6 +389,46 @@ int main(void)
         assert(bcm_escan_build_active_id(ap, sizeof(ap), 5, 1) == 0);
         assert(bcm_escan_build_active_id(NULL, sizeof(ap), 2, 1) == 0);
     }
+    /* 0.1.28.0: the explicit channel list, as cfg80211 always passes one to brcmfmac
+     * (brcmf_scan_param_get_prepped_struct_v1..v4): chanspecs at channel_list, the SSID
+     * array at roundup(offsetof(channel_list) + 2n, 4), channel_num = nssid << 16 | n,
+     * v2+ length = offsetof(channel_list) + roundup(2n, 4) + 36 * nssid */
+    {
+        static const uint32_t end[5] = {0, 64, 72, 72, 76}, cn[5] = {0, 60, 68, 68, 72};
+        static const uint16_t cs[3] = {0x1001, 0x1006, 0xd024};
+        uint8_t lp[512], ap[256], pp[256];
+        uint32_t v;
+        for (v = 1; v <= 4; v++) {
+            size_t ln, an, pn;
+            uint32_t ro = (3u * 2u + 3u) & ~3u;      /* roundup(6, 4) = 8 */
+            /* n = 0 equals the existing forms byte for byte */
+            an = bcm_escan_build_active_id(ap, sizeof(ap), v, 0x8002);
+            ln = bcm_escan_build_list(lp, sizeof(lp), v, 0x8002, 1, NULL, 0);
+            assert(ln == an && memcmp(lp, ap, an) == 0);
+            pn = bcm_escan_build_id(pp, sizeof(pp), v, 0x8002);
+            ln = bcm_escan_build_list(lp, sizeof(lp), v, 0x8002, 0, NULL, 0);
+            assert(ln == pn && memcmp(lp, pp, pn) == 0);
+            /* active with 3 channels */
+            memset(lp, 0xa5, sizeof(lp));
+            ln = bcm_escan_build_list(lp, sizeof(lp), v, 0x8002, 1, cs, 3);
+            assert(ln == 8 + end[v] + ro + 36);
+            assert(rd16(lp + 8 + end[v]) == 0x1001 && rd16(lp + 8 + end[v] + 4) == 0xd024);
+            assert(rd16(lp + 8 + end[v] + 6) == 0);                  /* pad */
+            assert(rd32(lp + 8 + cn[v]) == (1u << 16 | 3u));
+            if (v >= 2)
+                assert(rd16(lp + 10) == end[v] + ro + 36);
+            {
+                unsigned z;
+                for (z = 0; z < 36; z++)
+                    assert(lp[8 + end[v] + ro + z] == 0);
+            }
+            /* passive with 3 channels: no SSID array */
+            ln = bcm_escan_build_list(lp, sizeof(lp), v, 0x8002, 0, cs, 3);
+            assert(ln == 8 + end[v] + ro && rd32(lp + 8 + cn[v]) == 3u);
+            assert(bcm_escan_build_list(lp, 8 + end[v] + ro + 35, v, 1, 1, cs, 3) == 0);
+        }
+        assert(bcm_escan_build_list(lp, sizeof(lp), 2, 1, 1, cs, 0x10000u) == 0);   /* count mask */
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

@@ -95,6 +95,38 @@ size_t bcm_escan_build_active_id(uint8_t *out, size_t cap, uint32_t scan_ver, ui
     return 8u + l->end + BCM_SSID_LE_LEN;
 }
 
+size_t bcm_escan_build_list(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id, int active,
+                            const uint16_t *cs, size_t n)
+{
+    const layout *l;
+    uint8_t *p;
+    size_t base, ro, total, i;
+    if (!out || scan_ver < 1u || scan_ver > 4u || n > 0xffffu || (n && !cs))
+        return 0;
+    l = &lay[scan_ver];
+    ro = (2u * n + 3u) & ~(size_t)3u;
+    total = 8u + l->end + ro + (active ? BCM_SSID_LE_LEN : 0u);
+    if (total > cap)
+        return 0;
+    base = bcm_escan_build_id(out, cap, scan_ver, sync_id);
+    if (base != 8u + l->end)
+        return 0;
+    p = out + 8;
+    memset(p + l->end, 0, ro + (active ? BCM_SSID_LE_LEN : 0u));
+    for (i = 0; i < n; i++)
+        put16(p + l->end + 2u * i, cs[i]);
+    if (scan_ver >= 2u)
+        put16(p + 2, (uint16_t)(l->end + ro + (active ? BCM_SSID_LE_LEN : 0u)));
+    if (active) {
+        if (l->scan_type_size == 1u)
+            p[l->scan_type] = BCM_SCANTYPE_ACTIVE;
+        else
+            put32(p + l->scan_type, BCM_SCANTYPE_ACTIVE);
+    }
+    put32(p + l->channel_num, (uint32_t)((active ? 1u : 0u) << BCM_SCAN_NSSID_SHIFT) | (uint32_t)n);
+    return total;
+}
+
 size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n)
 {
     size_t hdr = ext ? 4u : 0u, i;

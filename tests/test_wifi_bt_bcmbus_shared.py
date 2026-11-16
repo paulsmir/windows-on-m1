@@ -66,7 +66,8 @@ class SharedBus(unittest.TestCase):
         run = text[text.index("ULONG BcmBusEscanRunEx("):]
         run = run[:run.index("\n}\n")]
         self.assertNotIn("bcm_escan_build(prm", run)
-        self.assertIn("bcm_escan_build_id(prm, sizeof(prm), ver, syncId)", run)
+        # 0.1.28.0: the list form carries the same per-scan sync_id
+        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId,", run)
         self.assertLess(run.index("syncId = bcm_scan_sm_arm(&Ctx->ScanSm);"),
                         run.index("InterlockedExchange(&Ctx->ScanActive, 1);"))
         self.assertLess(run.index("InterlockedExchange(&Ctx->ScanActive, 0);"),

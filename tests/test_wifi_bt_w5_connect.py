@@ -382,6 +382,19 @@ class W5Connect(unittest.TestCase):
         self.assertIn("WlanScanRecord(", MP)
         self.assertIn('L"WlanScanRec"', MP)
 
+    def test_escan_explicit_channel_list(self):
+        # 0.1.28.0 (EXP2563): cfg80211 always hands brcmfmac its enabled channels, so the
+        # escan carries an explicit chanspec list; ours comes from the post-country census
+        run = body(BUS, "ULONG BcmBusEscanRunEx(")
+        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, Ctx->ScanCs, ncs)", run)
+        self.assertIn("BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0", run)
+        cen = body(BUS, "static VOID BcmChanCensus(")
+        self.assertLess(cen.index("bcm_chan_census_build("), cen.index("Ctx->ScanCsN = (ULONG)n;"))
+        tx = body(BUS, "NTSTATUS BcmTxPost(")
+        self.assertLess(tx.index("BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);"), tx.index("InterlockedIncrement(&Ctx->TxBells);"))
+        lt = body(BUS, "VOID BcmBusLiveTick(")
+        self.assertLess(lt.index("BcmStallSnapshot(Ctx)"), lt.index('BcmConsoleTail(Device, Ctx, L"FwConsoleStall")'))
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

@@ -1544,6 +1544,7 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     KeMemoryBarrier();
     BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
     BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
+    InterlockedIncrement(&Ctx->TxBells);              /* 0.1.28.0 */
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     InterlockedIncrement(&Ctx->TxPosted);
     if (eapol)
@@ -1885,13 +1886,15 @@ NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw)
  * 12 D2hItems; 13 MbData items; 14 MbData last; 15 RX ids in use;
  * 16..35 common rings 0..4 x {host w, host r, device-visible w, device-visible r};
  * 36..51 flow slots 0..3 x {state << 16 | open, host w, device-visible r, device-visible w}
- * (0xffffffff when the slot is not open). */
+ * (0xffffffff when the slot is not open); layout 2 (0.1.28.0): 52 TX doorbells written,
+ * 53 H2D mailbox 0 read back, 54 channels in the last escan request, 55 escans run. */
+static VOID BcmConsoleTail(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ PCWSTR Name);
 static VOID BcmStallSnapshot(_In_ PBCM_BUS Ctx)
 {
     ULONG *o = Ctx->StallSnap, i;
     KIRQL irql;
     RtlFillMemory(o, sizeof(Ctx->StallSnap), 0xff);
-    o[0] = 1;
+    o[0] = 2;                                   /* 0.1.28.0: words 52..55 added */
     o[1] = BcmTraceMs(Ctx);
     o[2] = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     o[3] = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
@@ -1931,6 +1934,10 @@ static VOID BcmStallSnapshot(_In_ PBCM_BUS Ctx)
         o[38 + 4 * i] = BcmIdxRd16(Ctx, fr.r_idx_addr);
         o[39 + 4 * i] = BcmIdxRd16(Ctx, fr.w_idx_addr);
     }
+    o[52] = (ULONG)InterlockedCompareExchange(&Ctx->TxBells, 0, 0);
+    o[53] = BcmPcie2Rd(Ctx, Ctx->H2dMb0);       /* H2D mailbox 0 as read back */
+    o[54] = Ctx->ScanListLast;
+    o[55] = Ctx->ScanNumber;
     Ctx->StallSnapAtMs = o[1];
 }
 
@@ -1944,6 +1951,7 @@ VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
         BcmStallSnapshot(Ctx);
         BcmWriteReceiptBinary(Device, L"StallSnap", (PVOID)Ctx->StallSnap, (ULONG)sizeof(Ctx->StallSnap));
+        BcmConsoleTail(Device, Ctx, L"FwConsoleStall");   /* 0.1.28.0: redacted text */
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
@@ -1972,6 +1980,9 @@ VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceiptBinary(Device, L"EvTypeHist", (PVOID)Ctx->EvTypeHist, (ULONG)sizeof(Ctx->EvTypeHist));
     BcmWriteReceipt(Device, L"DataOtherTypes", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypes, 0, 0));
     BcmWriteReceipt(Device, L"DataOtherTypeLast", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypeLast, 0, 0));
+    BcmWriteReceipt(Device, L"LiveTxBells", (ULONG)InterlockedCompareExchange(&Ctx->TxBells, 0, 0));
+    BcmWriteReceipt(Device, L"ScanListLast", Ctx->ScanListLast);
+    BcmWriteReceipt(Device, L"ScanCsN", Ctx->ScanCsN);
     BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
     BcmWriteReceipt(Device, L"StallOutAtSnap", Ctx->Stall.out_at_snap);
     BcmWriteReceipt(Device, L"StallSnapAtMs", Ctx->StallSnap[0] ? Ctx->StallSnapAtMs : 0xffffffffu);
@@ -2532,6 +2543,12 @@ static VOID BcmChanCensus(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG A
         w->flags[i] = (UINT32)a[0] | ((UINT32)a[1] << 8) | ((UINT32)a[2] << 16) | ((UINT32)a[3] << 24);
     }
     bcm_chan_census_build(w->cs, w->flags, w->known, n, &c);
+    if (After) {
+        /* 0.1.28.0: the firmware's 20 MHz chanspecs under the current country become the
+         * escan channel list (cfg80211 always passes its enabled channels to brcmfmac) */
+        RtlCopyMemory(Ctx->ScanCs, w->cs, n * sizeof(w->cs[0]));
+        Ctx->ScanCsN = (ULONG)n;
+    }
     BcmWriteReceipt(Device, k[2], total);
     BcmWriteReceipt(Device, k[3], c.n[BCM_RB_2G]);
     BcmWriteReceipt(Device, k[4], c.n[BCM_RB_5G]);
@@ -2875,7 +2892,8 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
     KeMemoryBarrier();
     InterlockedExchange(&Ctx->ScanActive, 1);
     {
-        UCHAR prm[8 + 76 + BCM_SSID_LE_LEN];
+        UCHAR prm[8 + 76 + 2 * BCM_CHAN_MAX + BCM_SSID_LE_LEN];
+        ULONG ncs = BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0;
         BOOLEAN active = Active && BcmBusCountryApplied(Ctx);
         SIZE_T pl;
         if (Active && !active)
@@ -2883,8 +2901,10 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         if (active)
             InterlockedIncrement(&Ctx->ScanActiveRuns);
         BcmWriteReceipt(Device, L"ScanLastActive", active ? 1u : 0u);
-        pl = active ? bcm_escan_build_active_id(prm, sizeof(prm), ver, syncId)
-                    : bcm_escan_build_id(prm, sizeof(prm), ver, syncId);
+        /* 0.1.28.0 (EXP2563): an explicit chanspec list as brcmfmac always sends; the
+         * "all channels" form (n = 0) only before the country is applied */
+        pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, Ctx->ScanCs, ncs);
+        Ctx->ScanListLast = ncs;
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
     }
     t0 = KeQueryPerformanceCounter(NULL);

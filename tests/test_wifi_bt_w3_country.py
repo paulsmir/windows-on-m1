@@ -75,8 +75,10 @@ class W3Country(unittest.TestCase):
     def test_active_scan_gate(self):
         run = body(BUS, "ULONG BcmBusEscanRunEx(")
         self.assertIn("BOOLEAN active = Active && BcmBusCountryApplied(Ctx);", run)
-        self.assertIn("pl = active ? bcm_escan_build_active_id(prm, sizeof(prm), ver, syncId)", run)
-        self.assertEqual(BUS.count("bcm_escan_build_active_id("), 1)
+        # 0.1.28.0: one builder; probing (nssid 1) only when active, and the channel list
+        # only with the country applied
+        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0,", run)
+        self.assertEqual(BUS.count("bcm_escan_build_active_id("), 0)
         self.assertIn("return BcmBusEscanRunEx(Device, Ctx, Ver, TimeoutMs, FALSE, Pump, PumpCtx);",
                       body(BUS, "ULONG BcmBusEscanRun("))
         # the miniport asks for active only when Windows allows probing
