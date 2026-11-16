@@ -96,8 +96,12 @@ int bcm_assoc_info_parse(const uint8_t *buf, size_t len, uint32_t max, uint32_t 
 /* EAPOL TX drain (brcmfmac pend_8021x_cnt): posts of EtherType 0x888E and their completions. */
 typedef struct bcm_eapol_pend {
     uint32_t pending, posted, done, underflow;
+    uint32_t resets;                 /* 0.1.24.0: clears that dropped a non-zero pending count */
 } bcm_eapol_pend;
 void bcm_eapol_init(bcm_eapol_pend *p);
+/* 0.1.24.0: pending = 0 (drain timeout, flow delete), as brcmfmac core.c / flowring delete.
+ * The caller clears its per-slot EAPOL marks so a late TX_STATUS is a no-op. */
+void bcm_eapol_reset(bcm_eapol_pend *p);
 /* returns 1 when the post was EAPOL (the caller tags the packet so its TX status calls done) */
 int bcm_eapol_on_post(bcm_eapol_pend *p, uint16_t ethertype);
 void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol);

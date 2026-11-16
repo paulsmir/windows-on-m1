@@ -313,6 +313,16 @@ class W5Connect(unittest.TestCase):
         self.assertIn("st == WLAN_CONN_CONNECTING && bcm_rx_hold_opens(", hook)
         self.assertIn('L"WlanRxHoldOpenEv"', MP)
 
+    def test_eapol_drain_reset(self):
+        # 0.1.24.0: cleared on drain timeout and after flow delete, with the per-slot marks
+        k = body(BUS, "NTSTATUS BcmBusSetKey(")
+        t = k[k.index("if (ms >= 1000) {"):k.index('"wsec_key"')]
+        self.assertIn("bcm_eapol_reset(&Ctx->Eapol);", t)
+        self.assertIn("RtlZeroMemory(Ctx->TxEapol, sizeof(Ctx->TxEapol));", t)
+        df = body(BUS, "VOID BcmBusDeleteFlows(")
+        self.assertLess(df.index("BcmFlowDelete("), df.index("bcm_eapol_reset(&Ctx->Eapol);"))
+        self.assertIn('L"EapolResets"', BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

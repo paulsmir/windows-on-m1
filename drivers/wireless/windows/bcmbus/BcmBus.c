@@ -1757,6 +1757,11 @@ NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN)
         if (ms >= 1000) {
             InterlockedIncrement(&Ctx->EapolDrainTimeouts);
             drainTimeout = TRUE;
+            /* 0.1.24.0: brcmf_netdev_wait_pend8021x clears the count on timeout (core.c:1583) */
+            KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+            bcm_eapol_reset(&Ctx->Eapol);
+            RtlZeroMemory(Ctx->TxEapol, sizeof(Ctx->TxEapol));
+            KeReleaseSpinLock(&Ctx->FlowLock, irql);
             break;
         }
         KeDelayExecutionThread(KernelMode, FALSE, &d);
@@ -1847,6 +1852,15 @@ VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
         if (open)
             (VOID)BcmFlowDelete(Ctx, f, &fw);
     }
+    {
+        /* 0.1.24.0: EAPOL frames still in a deleted flowring never get a TX_STATUS that
+         * counts; brcmfmac finalises them at flowring delete (flowring.c:251) */
+        KIRQL irql;
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        bcm_eapol_reset(&Ctx->Eapol);
+        RtlZeroMemory(Ctx->TxEapol, sizeof(Ctx->TxEapol));
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    }
 }
 
 #define BCM_ASSOC_INFO_MAX 512u   /* WL_ASSOC_INFO_MAX: the firmware's assoc_info is larger than {req_len, resp_len} */
@@ -1888,6 +1902,7 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"EapolTxDone", Ctx->Eapol.done);
     BcmWriteReceipt(Device, L"EapolTxUnderflow", Ctx->Eapol.underflow);
     BcmWriteReceipt(Device, L"EapolDrainTimeouts", (ULONG)Ctx->EapolDrainTimeouts);
+    BcmWriteReceipt(Device, L"EapolResets", Ctx->Eapol.resets);
     BcmWriteReceipt(Device, L"M4Holds", (ULONG)Ctx->M4Holds);
     BcmWriteReceipt(Device, L"M4HoldTimeouts", (ULONG)Ctx->M4HoldTimeouts);
     BcmWriteReceipt(Device, L"TxStatusNonZero", (ULONG)Ctx->TxStatusNonZero);

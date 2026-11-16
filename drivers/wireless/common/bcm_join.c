@@ -511,3 +511,11 @@ int bcm_rx_hold_opens(uint32_t event, uint32_t status, uint32_t flags)
         return 0;
     return event == BCM_E_ASSOC || event == BCM_E_REASSOC || event == BCM_E_SET_SSID;
 }
+
+void bcm_eapol_reset(bcm_eapol_pend *p)
+{
+    if (!p || p->pending == 0u)
+        return;
+    p->pending = 0;
+    p->resets++;
+}

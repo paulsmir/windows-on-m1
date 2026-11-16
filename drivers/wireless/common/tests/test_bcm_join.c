@@ -423,6 +423,21 @@ int main(void)
         assert(!bcm_rx_hold_opens(BCM_E_DEAUTH_IND, 0, 0));
     }
 
+    /* 0.1.24.0 (EXP2545-2554: 4 x 1 s drain timeouts per teardown): the pending EAPOL count
+     * is cleared on a drain timeout and at flow delete, as brcmfmac (core.c:1583, flowring
+     * delete -> brcmf_txfinalize) */
+    {
+        bcm_eapol_pend e;
+        bcm_eapol_init(&e);
+        assert(bcm_eapol_on_post(&e, 0x888e) == 1 && e.pending == 1);
+        bcm_eapol_reset(&e);
+        assert(e.pending == 0 && e.resets == 1 && e.posted == 1);
+        bcm_eapol_on_done(&e, 0);                 /* late status of a cleared slot: no-op */
+        assert(e.pending == 0 && e.underflow == 0);
+        bcm_eapol_reset(&e);
+        assert(e.resets == 1);                    /* nothing pending: not counted */
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }
