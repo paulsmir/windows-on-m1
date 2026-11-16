@@ -269,6 +269,21 @@ int main(void)
         assert(bcm_flow_da_class(mc, ap) == BCM_DA_GROUP);
     }
 
+    /* 0.1.31.0 FlowPrioMap: the create tid per FIFO - AC mode the FIFO (brcmfmac), TID mode
+     * the representative TID macOS sends (BE 0, BK 1, VI 5, VO 6) */
+    {
+        static const uint8_t tid[4] = {0, 1, 5, 6};
+        uint8_t f;
+        for (f = 0; f < 4; f++) {
+            assert(bcm_flow_create_tid(f, 0) == f);
+            assert(bcm_flow_create_tid(f, 1) == tid[f]);
+        }
+        assert(bcm_flow_create_tid(bcm_prio2fifo[0], 1) == 0);   /* BE ping: unchanged */
+        assert(bcm_flow_create_tid(bcm_prio2fifo[5], 1) == 5);
+        assert(bcm_flow_create_tid(bcm_prio2fifo[7], 1) == 6);
+        assert(bcm_flow_create_tid(9, 1) == 9 && bcm_flow_create_tid(9, 0) == 9); /* out of range: as given */
+    }
+
     printf("test_bcm_w4: all tests passed\n");
     return 0;
 }

@@ -58,4 +58,9 @@ uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id);
 enum { BCM_DA_NONE = 0u, BCM_DA_AP = 1u, BCM_DA_GROUP = 2u, BCM_DA_OTHER = 3u };
 uint8_t bcm_flow_da_class(const uint8_t da[6], const uint8_t bssid[6]);
 
+/* 0.1.31.0 FlowPrioMap: FLOW_RING_CREATE tid for a FIFO.  tid_mode 0 (firmware AC mapping,
+ * brcmfmac): the FIFO itself; 1 (bus:fl_prio_map 1, as the macOS driver sets): the
+ * representative TID it sends per AC - BE 0, BK 1, VI 5, VO 6.  Out of range: unchanged. */
+uint8_t bcm_flow_create_tid(uint8_t fifo, int tid_mode);
+
 #endif

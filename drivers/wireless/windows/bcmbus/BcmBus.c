@@ -1535,7 +1535,9 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
     if (flow == BCM_FLOW_INVALID)
         return STATUS_INSUFFICIENT_RESOURCES;
     *FlowId = flow;
-    st = BcmFlowRequest(Ctx, TRUE, flow, IfIdx, Da, bcm_prio2fifo[Prio & 7u], FwStatus);
+    /* 0.1.31.0: tid = the FIFO (AC mode, brcmfmac) unless FlowPrioMap applied TID mode */
+    st = BcmFlowRequest(Ctx, TRUE, flow, IfIdx, Da,
+                        bcm_flow_create_tid(bcm_prio2fifo[Prio & 7u], Ctx->FlowTidMode ? 1 : 0), FwStatus);
     if (st == STATUS_IO_TIMEOUT) {
         /* no completion: the firmware may still own the ring memory - never reuse the slot */
         KeAcquireSpinLock(&Ctx->FlowLock, &irql);
@@ -1981,6 +1983,36 @@ NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw)
 }
 
 /* 0.1.29.0: integer ioctls for the run-time variants (brcmf_fil_cmd_int_get/set) */
+/* 0.1.31.0: one u32 iovar (variants FlowPrioMap / H2dIdxD2hDma read, write and read back) */
+NTSTATUS BcmBusVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set, _Inout_ ULONG *Value,
+                      _Out_ LONG *Fw)
+{
+    UCHAR v[4];
+    ULONG rl = 0;
+    NTSTATUS st;
+    if (Set)
+        return BcmSetVarU32(Ctx, Name, *Value, Fw);
+    st = BcmGetVarBuf(Ctx, Name, v, 4, Fw, &rl);
+    if (st == STATUS_SUCCESS && !*Fw && rl >= 4)
+        *Value = (ULONG)v[0] | ((ULONG)v[1] << 8) | ((ULONG)v[2] << 16) | ((ULONG)v[3] << 24);
+    else if (st == STATUS_SUCCESS && !*Fw)
+        st = STATUS_INFO_LENGTH_MISMATCH;
+    return st;
+}
+
+BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    ULONG i;
+    BOOLEAN any = FALSE;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    for (i = 0; i < Ctx->Flows.n; i++)
+        if (Ctx->Flows.f[i].state != BCM_FLOW_FREE && Ctx->Flows.f[i].state != BCM_FLOW_LEAKED)
+            any = TRUE;
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    return any;
+}
+
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw)
 {
     UCHAR v[4];

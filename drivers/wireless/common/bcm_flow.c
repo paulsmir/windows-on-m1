@@ -120,3 +120,11 @@ uint8_t bcm_flow_da_class(const uint8_t da[6], const uint8_t bssid[6])
             return BCM_DA_OTHER;
     return BCM_DA_AP;
 }
+
+uint8_t bcm_flow_create_tid(uint8_t fifo, int tid_mode)
+{
+    static const uint8_t tid[4] = {0, 1, 5, 6};
+    if (!tid_mode || fifo > 3u)
+        return fifo;
+    return tid[fifo];
+}

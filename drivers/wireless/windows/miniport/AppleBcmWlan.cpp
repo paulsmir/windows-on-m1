@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 30u
+#define WLAN_VERSION 31u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -230,6 +230,8 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxHoldOpenEv;      /* 0.1.23.0: event type that opened the last hold (0xff none) */
     volatile LONG64 LinkUpTime;      /* 0.1.30.0: interrupt time of the last connect's LINK up */
     ULONG FlowBind[4][2];            /* 0.1.30.0: per slot {creates << 8 | first-DA class, ms since LINK} */
+    ULONG VarFlPrioMap[12];          /* 0.1.31.0: WlanBusVarStep record (bus:fl_prio_map) */
+    ULONG VarH2dIdx[12];             /* 0.1.31.0: WlanBusVarStep record (bus:h2dindx_w_d2hdma) */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -831,6 +833,9 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanScanSkippedAssoc", w->ScanSkippedAssoc);
     BcmWriteReceipt(Device, L"WlanStallRecoverRuns", (ULONG)w->RecoverRuns);
     BcmWriteReceiptBinary(Device, L"WlanFlowBind", (PVOID)w->FlowBind, (ULONG)sizeof(w->FlowBind));
+    BcmWriteReceiptBinary(Device, L"WlanFlPrioMap", (PVOID)w->VarFlPrioMap, (ULONG)sizeof(w->VarFlPrioMap));
+    BcmWriteReceiptBinary(Device, L"WlanH2dIdxD2hDma", (PVOID)w->VarH2dIdx, (ULONG)sizeof(w->VarH2dIdx));
+    BcmWriteReceipt(Device, L"WlanFlowTidMode", (ULONG)BcmBusGetContext(Device)->FlowTidMode);
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -1186,6 +1191,53 @@ static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId
 }
 
 /* PASSIVE worker: TASK_CONNECT (W5 note 2) */
+/* 0.1.31.0: one bus u32 iovar variant at connect (macOS writes both after C_UP with no ring).
+ * R: [0] key value  [1] first GET of this load  [2] its status  [3] GET at this connect
+ *    [4] its status  [5] SET status (0xffffffff none)  [6] read-back  [7] its status
+ *    [8] applied (key 1, SET accepted, read back 1)  [9] skipped, a ring open  [10] value we
+ *    wrote last (0xffffffff none)  [11] connects.  Status = NTSTATUS when not success, else
+ *    the firmware's.  Key 0 writes nothing unless an earlier 1 is to be undone (restores the
+ *    first value read); a refused SET leaves the current behaviour.  TRUE = applied. */
+static BOOLEAN WlanBusVarStep(_In_ WDFDEVICE Device, _In_ PBCM_BUS bus, _In_ PCWSTR Key, _In_ const char *Iovar,
+                              _Inout_updates_(12) ULONG *R)
+{
+    ULONG v = WlanReadVar(Device, Key, 1), cur = 0xffffffffu, val, rb = 0xffffffffu;
+    LONG fw = 0;
+    NTSTATUS st;
+    R[0] = v;
+    R[8] = 0;
+    R[11]++;
+    st = BcmBusVarU32(bus, Iovar, FALSE, &cur, &fw);
+    R[4] = (ULONG)(st != STATUS_SUCCESS ? (LONG)st : fw);
+    R[3] = (st == STATUS_SUCCESS && fw == 0) ? cur : 0xffffffffu;
+    if (R[2] == 0xffffffffu) {                        /* the firmware default, once per load */
+        R[1] = R[3];
+        R[2] = R[4];
+    }
+    if (v == 1)
+        val = 1;
+    else if (R[10] != 0xffffffffu && R[1] != 0xffffffffu && R[3] != R[1])
+        val = R[1];                                   /* undo an earlier variant write */
+    else
+        return FALSE;                                 /* current behaviour: nothing written */
+    if (BcmBusAnyFlowOpen(bus)) {
+        R[9]++;                                       /* macOS sets it before any ring exists */
+        return FALSE;
+    }
+    fw = 0;
+    st = BcmBusVarU32(bus, Iovar, TRUE, &val, &fw);
+    R[5] = (ULONG)(st != STATUS_SUCCESS ? (LONG)st : fw);
+    if (st != STATUS_SUCCESS || fw != 0)
+        return FALSE;                                 /* refused: current behaviour, status kept */
+    R[10] = val;
+    fw = 0;
+    st = BcmBusVarU32(bus, Iovar, FALSE, &rb, &fw);
+    R[7] = (ULONG)(st != STATUS_SUCCESS ? (LONG)st : fw);
+    R[6] = (st == STATUS_SUCCESS && fw == 0) ? rb : 0xffffffffu;
+    R[8] = (v == 1 && R[6] == 1u) ? 1u : 0u;
+    return R[8] ? TRUE : FALSE;
+}
+
 static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
@@ -1197,6 +1249,15 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     ULONG i;
     InterlockedExchange(&w->ConnTransaction, (LONG)Work->Hdr.TransactionId);
     InterlockedExchange(&w->ConnJoinedIdx, 0xff);
+    /* 0.1.31.0 variants, macOS order (setupFirmware: h2dindx_w_d2hdma, then fl_prio_map), both
+     * before the join with no ring open; key absent = 0 = 0.1.30.0 behaviour */
+    (VOID)WlanBusVarStep(Device, bus, L"H2dIdxD2hDma", "bus:h2dindx_w_d2hdma", w->VarH2dIdx);
+    {
+        ULONG skips = w->VarFlPrioMap[9];
+        BOOLEAN tid = WlanBusVarStep(Device, bus, L"FlowPrioMap", "bus:fl_prio_map", w->VarFlPrioMap);
+        if (w->VarFlPrioMap[9] == skips)              /* a skipped step changed nothing: keep */
+            bus->FlowTidMode = tid ? 1 : 0;
+    }
     {
         /* 0.1.29.0 variant C (JoinPm): 2 = PM_FAST before the join, as brcmf_config_dongle
          * (cfg80211.c 8037-8038); 0 = CAM, written only to undo an earlier 2 so the
@@ -2666,6 +2727,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
                 w->FlowBind[k][0] = 0;                /* BCM_DA_NONE, no create */
                 w->FlowBind[k][1] = 0x7fffffffu;      /* no LINK */
             }
+            for (k = 0; k < 12; k++)                  /* 0.1.31.0: nothing read or written yet */
+                w->VarFlPrioMap[k] = w->VarH2dIdx[k] = (k == 0 || k == 8 || k == 9 || k == 11) ? 0 : 0xffffffffu;
         }
         w->JoinPm = w->JoinPmFw = -1;             /* 0.1.25.0: not read yet */
         w->PmWritten = -1;                        /* 0.1.29.0 */

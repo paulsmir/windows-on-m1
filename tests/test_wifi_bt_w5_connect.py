@@ -465,6 +465,25 @@ class W5Connect(unittest.TestCase):
             for bad in ("BcmIdxWr16", "BcmPcie2Wr", "BcmIoctl", "BcmFlowDelete"):
                 self.assertNotIn(bad, b)
 
+    def test_bus_var_variants_inert_by_default(self):
+        # 0.1.31.0: FlowPrioMap / H2dIdxD2hDma read at connect; 0 writes nothing (GET only),
+        # 1 writes with no ring open, read back; a refused SET keeps the current behaviour
+        st = body(MP, "static BOOLEAN WlanBusVarStep(")
+        self.assertIn("WlanReadVar(Device, Key, 1)", st)
+        self.assertLess(st.index("BcmBusVarU32(bus, Iovar, FALSE, &cur, &fw)"), st.index("if (v == 1)"))
+        self.assertIn("return FALSE;                                 /* current behaviour: nothing written */", st)
+        self.assertLess(st.index("BcmBusAnyFlowOpen(bus)"), st.index("BcmBusVarU32(bus, Iovar, TRUE, &val, &fw)"))
+        self.assertIn("if (st != STATUS_SUCCESS || fw != 0)\n        return FALSE;", st)
+        self.assertIn("R[8] = (v == 1 && R[6] == 1u) ? 1u : 0u;", st)
+        con = body(MP, "static VOID WlanDoConnect(")
+        self.assertLess(con.index('"bus:h2dindx_w_d2hdma"'), con.index('"bus:fl_prio_map"'))  # macOS order
+        self.assertLess(con.index('"bus:fl_prio_map"'), con.index("BcmBusConnect("))
+        self.assertIn("bus->FlowTidMode = tid ? 1 : 0;", con)
+        fc = body(BUS, "NTSTATUS BcmFlowCreate(")
+        self.assertIn("bcm_flow_create_tid(bcm_prio2fifo[Prio & 7u], Ctx->FlowTidMode ? 1 : 0)", fc)
+        for r in ("WlanFlPrioMap", "WlanH2dIdxD2hDma", "WlanFlowTidMode"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
