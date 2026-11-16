@@ -97,10 +97,15 @@ static NTSTATUS PinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
     PAISP_DEVICE dev = PinDevice(Pin);
     /* The sensor channel runs only from ACQUIRE to STOP; leaving it powers
      * the ISP down (firmware, sensor clock, ISP power domains). */
-    if (From == KSSTATE_STOP && To == KSSTATE_ACQUIRE)
-        return AispHwStartStream(dev);
-    if (To == KSSTATE_STOP)
+    if (From == KSSTATE_STOP && To == KSSTATE_ACQUIRE) {
+        NTSTATUS status = AispHwStartStream(dev);
+        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-started" : L"stream-start", status);
+        return status;
+    }
+    if (To == KSSTATE_STOP) {
         AispHwStopStream(dev);
+        AispWriteReceipt(dev, L"stream-stopped", STATUS_SUCCESS);
+    }
     return STATUS_SUCCESS;
 }
 

@@ -106,10 +106,18 @@ typedef struct _AISP_DEVICE {
     LONG ReadyFrame;          /* staging index of the newest frame, -1 none */
     ULONG FirmwareBoots;      /* telemetry: Asahi boots per stream */
     ULONG FramesDelivered, FramesDropped;
+
+    /* Receipt (Device Parameters, written at PASSIVE_LEVEL): what the last
+     * start/stream reached, for the hardware run sheets. */
+    LONG IspIrqs;
+    ULONG LastCmdOpcode;      /* last command that timed out, 0 none */
+    NTSTATUS LastCmdStatus;
+    struct aisp_config_info Config;
 } AISP_DEVICE, *PAISP_DEVICE;
 
 /* driver.c */
 extern const KSDEVICE_DESCRIPTOR AispDeviceDescriptor;
+VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status);
 
 /* hw.c */
 NTSTATUS AispHwCheckWindows(PAISP_DEVICE Dev);

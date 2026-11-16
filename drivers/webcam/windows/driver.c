@@ -92,6 +92,62 @@ static NTSTATUS ParseResources(PAISP_DEVICE Dev, PCM_RESOURCE_LIST Translated)
     return AispHwCheckWindows(Dev);
 }
 
+/* Receipt in the device's "Device Parameters" key:
+ *   reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
+ * Best effort; never changes the device state. */
+static VOID PutDword(HANDLE Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING n;
+    RtlInitUnicodeString(&n, Name);
+    (void)ZwSetValueKey(Key, &n, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static VOID PutQword(HANDLE Key, PCWSTR Name, ULONG64 Value)
+{
+    UNICODE_STRING n;
+    RtlInitUnicodeString(&n, Name);
+    (void)ZwSetValueKey(Key, &n, 0, REG_QWORD, &Value, sizeof(Value));
+}
+
+VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
+{
+    HANDLE key;
+    UNICODE_STRING n;
+    WCHAR sn[24] = {0};
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(IoOpenDeviceRegistryKey(Dev->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&n, L"AispStep");
+    (void)ZwSetValueKey(key, &n, 0, REG_SZ, (PVOID)Step, (ULONG)((wcslen(Step) + 1) * sizeof(WCHAR)));
+    PutDword(key, L"AispStage", AISP_STAGE);
+    PutDword(key, L"AispStatus", (ULONG)Status);
+    PutDword(key, L"AispSocId", Dev->Machine.soc_id);
+    PutDword(key, L"AispOsFirmware", (ULONG)Dev->Machine.fw);
+    PutQword(key, L"AispFwTextPhys", Dev->Machine.seg[0].phys);
+    PutQword(key, L"AispFwDataPhys", Dev->Machine.seg[1].phys);
+    PutDword(key, L"AispBootPhase", (ULONG)Dev->Boot.phase);
+    PutDword(key, L"AispBootError", (ULONG)Dev->Boot.error);
+    PutDword(key, L"AispRevision", Dev->Boot.revision);
+    PutDword(key, L"AispChanCount", Dev->Boot.stage1.chan_count);
+    PutDword(key, L"AispArgsOffset", Dev->Boot.stage1.args_offset);
+    PutDword(key, L"AispExtraSize", Dev->Boot.stage1.extra_size);
+    PutQword(key, L"AispTableIova", Dev->Boot.table_iova);
+    PutDword(key, L"AispLastCmdOpcode", Dev->LastCmdOpcode);
+    PutDword(key, L"AispLastCmdStatus", (ULONG)Dev->LastCmdStatus);
+    PutDword(key, L"AispChannels", Dev->Config.num_channels);
+    PutDword(key, L"AispSensorVersion", Dev->Sensor.version);
+    for (ULONG i = 0; i < 20 && Dev->Sensor.module_sn[i]; i++)
+        sn[i] = (WCHAR)(UCHAR)Dev->Sensor.module_sn[i];
+    RtlInitUnicodeString(&n, L"AispSensorSerial");
+    (void)ZwSetValueKey(key, &n, 0, REG_SZ, sn, (ULONG)((wcslen(sn) + 1) * sizeof(WCHAR)));
+    PutDword(key, L"AispFirmwareBoots", Dev->FirmwareBoots);
+    PutDword(key, L"AispIspIrqs", (ULONG)Dev->IspIrqs);
+    PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);
+    PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
+    PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
+    ZwClose(key);
+}
+
 static NTSTATUS AispAdd(PKSDEVICE Device)
 {
     PAISP_DEVICE dev = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dev), AISP_POOL_TAG);
@@ -122,12 +178,17 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     UNREFERENCED_PARAMETER(Untranslated);
 
     status = ReadMachineContract(dev);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AispWriteReceipt(dev, L"contract", status);
         return status;
+    }
     status = ParseResources(dev, Translated);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AispWriteReceipt(dev, L"resources", status);
         return status;
+    }
 #if AISP_STAGE == 0
+    AispWriteReceipt(dev, L"stage0-ok", STATUS_SUCCESS);
     return STATUS_SUCCESS; /* stage 0: contract only, no MMIO */
 #else
     {
@@ -136,8 +197,10 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
         UINT64 ps = 0;
         ULONG got = 0;
         status = EvalObject(Device->NextDeviceObject, "PSTA", ACPI_METHOD_ARGUMENT_INTEGER, &ps, sizeof(ps), &got);
-        if (!NT_SUCCESS(status) || !aisp_pmgr_ps_active((uint32_t)ps))
+        if (!NT_SUCCESS(status) || !aisp_pmgr_ps_active((uint32_t)ps)) {
+            AispWriteReceipt(dev, L"parent-power", STATUS_DEVICE_POWER_FAILURE);
             return STATUS_DEVICE_POWER_FAILURE;
+        }
     }
     status = AispHwMapWindows(dev);
     if (!NT_SUCCESS(status))
@@ -146,6 +209,7 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     /* Boot, prove the firmware answers and the sensor has a table entry, then
      * suspend and power down (Asahi apple_isp_detect_camera at probe). */
     status = AispHwDetect(dev);
+    AispWriteReceipt(dev, NT_SUCCESS(status) ? L"detect-ok" : L"detect", status);
 #if AISP_STAGE >= 2
     if (NT_SUCCESS(status))
         status = AispCreateFilter(dev); /* formats from the sensor presets */
@@ -160,6 +224,7 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
         p.LineBased.ServiceRoutine = AispIsr;
         p.LineBased.ServiceContext = dev;
         status = IoConnectInterruptEx(&p);
+        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stage2-ready" : L"interrupt", status);
     }
 #endif
     if (!NT_SUCCESS(status))

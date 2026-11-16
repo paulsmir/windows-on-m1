@@ -345,6 +345,10 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
         ServiceTerminal(Dev);
         OpStall(Dev, 1000);
     }
+    if (!NT_SUCCESS(status)) {
+        Dev->LastCmdOpcode = Cmd->opcode;
+        Dev->LastCmdStatus = status;
+    }
     if (NT_SUCCESS(status)) {
         aisp_ring_advance(io); /* Asahi advances only on success */
         if (Cmd->outsize != 0)
@@ -458,14 +462,13 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
 NTSTATUS AispHwDetect(PAISP_DEVICE Dev)
 {
     struct aisp_cmd c, stop[2];
-    struct aisp_config_info cfg;
     uint32_t n;
     NTSTATUS status = AispHwPowerUpAndBoot(Dev);
     if (!NT_SUCCESS(status))
         return status;
     status = STATUS_DEVICE_CONFIGURATION_ERROR;
     if (aisp_cmd_config_get(&c) == AISP_OK && NT_SUCCESS(AispHwSendCommand(Dev, &c)) &&
-        aisp_config_decode(c.buf, c.outsize, &cfg) == AISP_OK && aisp_cmd_ch_info_get(0, &c) == AISP_OK &&
+        aisp_config_decode(c.buf, c.outsize, &Dev->Config) == AISP_OK && aisp_cmd_ch_info_get(0, &c) == AISP_OK &&
         NT_SUCCESS(AispHwSendCommand(Dev, &c)) && aisp_ch_info_decode(c.buf, c.outsize, &Dev->Sensor) == AISP_OK &&
         (Dev->SensorTable = aisp_sensor_lookup(Dev->Sensor.version)) != NULL)
         status = STATUS_SUCCESS; /* an unknown sensor has no presets: fail closed */
@@ -516,6 +519,7 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
     if (pending == 0)
         return FALSE;
     OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
+    InterlockedIncrement(&Dev->IspIrqs);
     KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
     return TRUE;
 }
