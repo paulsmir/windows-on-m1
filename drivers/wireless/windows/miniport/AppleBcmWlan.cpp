@@ -62,7 +62,15 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 3u
+#define WLAN_VERSION 4u
+/* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
+ * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
+ * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
+ * (BRCMF_C_SCAN with the request-less params), a queued scan dropped; the aborted scan's
+ * SCAN_COMPLETE carries NDIS_STATUS_REQUEST_ABORTED, a status the docs do not name);
+ * WDI_SET_LOCATION_PRIVACY (138) accepted and recorded (the driver performs no location
+ * operations, 802.11mc/FTM is not implemented); the per-ID table covers every WDI ID
+ * (0..255); bcmbus now clears the previous load's receipts. */
 /* W2 (after EXP2521: adapter up; Windows sent TASK_SCAN x5, TASK_DOT11_RESET x2,
  * GET_STATISTICS, SET_ADAPTER_CONFIGURATION; no SET_RADIO_STATE): a PASSIVE command worker
  * (SendCommand runs at <= DISPATCH and must not block on firmware ioctls); the radio is
@@ -81,7 +89,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 /* Bus stages for the miniport: everything EXP2518 (R5b) proved, no scan:
  * EROM|PASSIVE|OTP|WDRESET|DOWNLOAD|MSGBUF|LINKPM_OFF|OTP_LINUX|DMA_IDX|PREINIT|BLOBS */
 #define WLAN_BUS_STAGES 0xDFFu
-#define WLAN_MSGID_SLOTS 128u
+#define WLAN_MSGID_SLOTS 256u
 
 #define WLAN_SCAN_TIMEOUT_MS 10000u
 #define WLAN_BSS_BATCH 16u          /* entries per BSS_ENTRY_LIST indication */
@@ -121,12 +129,17 @@ typedef struct WLAN_CONTEXT {
     ULONG BssQueued;
     LONGLONG BssFirstTicks;
     USHORT ScanPort;
+    UINT32 ScanTransaction;          /* TransactionId of the running scan task, 0 = none */
+    volatile LONG ScanAbortRequested;
     volatile LONG Commands;
     volatile LONG Unsupported;
     volatile LONG PerId[WLAN_MSGID_SLOTS]; /* commands received, by WDI message ID */
     volatile LONG ScanTasks, ScanReqActive, ScanReqPassive, ScanReqAuto, ScanFinalLast;
     volatile LONG BssReported, BssDropped, BssNoFrame, BssIndications, BssIndicationErrors;
     volatile LONG ResetTasks, StatsGets, RadioTasks;
+    volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
+    volatile LONG LocationPrivacy;   /* last WDI_SET_LOCATION_PRIVACY value, -1 = never set */
+    volatile LONG IdsBeyondTable;
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_CONTEXT, WlanGetContext)
 
@@ -533,8 +546,23 @@ static VOID WlanFlushBss(_In_ WDFDEVICE Device, _In_ BOOLEAN Force)
 
 static VOID WlanScanPump(_In_opt_ PVOID PumpCtx)
 {
-    if (PumpCtx)
-        WlanFlushBss((WDFDEVICE)PumpCtx, FALSE);
+    WDFDEVICE device = (WDFDEVICE)PumpCtx;
+    PWLAN_CONTEXT w;
+    if (!device)
+        return;
+    w = WlanGetContext(device);
+    if (InterlockedExchange(&w->ScanAbortRequested, 0)) {
+        /* brcmf_notify_escan_complete(fw_abort): BRCMF_C_SCAN with the request-less params;
+         * the firmware then ends the escan with a final status (ABORT 4) */
+        UCHAR prm[96];
+        LONG fw = 0;
+        ULONG rl = 0;
+        size_t n = bcm_scan_abort_build(prm, sizeof(prm), w->ScanVer);
+        NTSTATUS st = n ? BcmIoctl(BcmBusGetContext(device), BCM_C_SCAN, prm, (ULONG)n, NULL, 0, &fw, &rl)
+                        : STATUS_INVALID_PARAMETER;
+        InterlockedExchange(&w->AbortScanFw, st == STATUS_SUCCESS ? fw : (LONG)st);
+    }
+    WlanFlushBss(device, FALSE);
 }
 
 /* PASSIVE: radio on = the R6-proven sequence (scan_ver, event mask, C_UP, SET_INFRA). */
@@ -584,6 +612,14 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanStatsGets", (ULONG)w->StatsGets);
     BcmWriteReceipt(Device, L"WlanRadioTasks", (ULONG)w->RadioTasks);
     BcmWriteReceipt(Device, L"WlanRadioOn", w->RadioOn ? 1u : 0u);
+    BcmWriteReceipt(Device, L"WlanAborts", (ULONG)w->Aborts);
+    BcmWriteReceipt(Device, L"WlanAbortsRunning", (ULONG)w->AbortsRunning);
+    BcmWriteReceipt(Device, L"WlanAbortsQueued", (ULONG)w->AbortsQueued);
+    BcmWriteReceipt(Device, L"WlanAbortsNoTarget", (ULONG)w->AbortsNoTarget);
+    BcmWriteReceipt(Device, L"WlanAbortTargetId", (ULONG)w->AbortTargetId);
+    BcmWriteReceipt(Device, L"WlanAbortScanFw", (ULONG)w->AbortScanFw);
+    BcmWriteReceipt(Device, L"WlanLocationPrivacy", (ULONG)w->LocationPrivacy);
+    BcmWriteReceipt(Device, L"WlanIdsBeyondTable", (ULONG)w->IdsBeyondTable);
 }
 
 /* PASSIVE worker: tasks in arrival order; counters after every run. */
@@ -623,20 +659,25 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
         }
         case WLAN_WORK_SCAN: {
             ULONG final = 0xffffffffu;
+            BOOLEAN aborted = FALSE;
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
                 w->ScanPort = work->Hdr.PortId;
+                InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
                 bus->ScanHookCtx = device;
                 bus->ScanHook = WlanScanHook;
                 final = BcmBusEscanRun(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS, WlanScanPump, device);
                 bus->ScanHook = NULL;
                 bus->ScanHookCtx = NULL;
+                aborted = InterlockedExchange((volatile LONG *)&w->ScanTransaction, 0) == -1;
+                InterlockedExchange(&w->ScanAbortRequested, 0);
                 WlanFlushBss(device, TRUE);
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
-             * ESCAN_RESULT (0 = success) */
+             * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
             WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE, &work->Hdr,
-                               final == 0 ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
+                               aborted ? NDIS_STATUS_REQUEST_ABORTED
+                                       : final == 0 ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
             break;
         }
         case WLAN_WORK_RESET:
@@ -663,12 +704,78 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
     InterlockedIncrement(&w->Commands);
     if (id < WLAN_MSGID_SLOTS)
         InterlockedIncrement(&w->PerId[id]);
+    else
+        InterlockedIncrement(&w->IdsBeyondTable);
     if (!hdr || inLen < sizeof(WDI_MESSAGE_HEADER)) {
         WifiRequestComplete(Request, STATUS_INVALID_PARAMETER, 0);
         return;
     }
 
     switch (id) {
+    case WDI_ABORT_TASK: {
+        /* OID_WDI_ABORT_TASK: "a signal ... completed independently of task completion";
+         * the IHV "must then attempt to complete the pending task as soon as possible" */
+        WDI_TASK_ABORT_PARAMETERS params;
+        NDIS_STATUS ps = ParseWdiAbortTaskToIhv(inLen - sizeof(WDI_MESSAGE_HEADER),
+                                                (UINT8 const *)(hdr + 1), &ctx, &params);
+        InterlockedIncrement(&w->Aborts);
+        if (ps == NDIS_STATUS_SUCCESS) {
+            UINT32 txid = params.CancelParameters.OriginalTransactionId;
+            UINT16 target = (UINT16)(params.CancelParameters.OriginalTaskOID & 0xffffu);
+            BOOLEAN found = FALSE;
+            KIRQL irql;
+            InterlockedExchange(&w->AbortTargetId, (LONG)target);
+            if (target == WDI_TASK_SCAN) {
+                /* a running scan: mark it and let the worker's pump send the firmware abort */
+                if (txid && InterlockedCompareExchange((volatile LONG *)&w->ScanTransaction, -1, (LONG)txid) == (LONG)txid) {
+                    InterlockedExchange(&w->ScanAbortRequested, 1);
+                    InterlockedIncrement(&w->AbortsRunning);
+                    found = TRUE;
+                } else {
+                    /* a queued scan: drop it and complete it as aborted */
+                    PWLAN_WORK hit = NULL;
+                    PLIST_ENTRY le;
+                    KeAcquireSpinLock(&w->Lock, &irql);
+                    for (le = w->Pending.Flink; le != &w->Pending; le = le->Flink) {
+                        PWLAN_WORK cand = CONTAINING_RECORD(le, WLAN_WORK, Link);
+                        if (cand->Kind == WLAN_WORK_SCAN && cand->Hdr.TransactionId == txid) {
+                            RemoveEntryList(le);
+                            hit = cand;
+                            break;
+                        }
+                    }
+                    KeReleaseSpinLock(&w->Lock, irql);
+                    if (hit) {
+                        WlanIndicateHeader(Device, WDI_INDICATION_SCAN_COMPLETE, &hit->Hdr, NDIS_STATUS_REQUEST_ABORTED);
+                        ExFreePool(hit);
+                        InterlockedIncrement(&w->AbortsQueued);
+                        found = TRUE;
+                    }
+                }
+            }
+            if (!found)
+                InterlockedIncrement(&w->AbortsNoTarget); /* already complete, or not abortable */
+            CleanupParsedWdiAbortTaskToIhv(&params);
+        }
+        WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "a status of NDIS_STATUS_SUCCESS" */
+        WdfWorkItemEnqueue(w->Work);
+        return;
+    }
+    case WDI_SET_LOCATION_PRIVACY: {
+        /* restricts privacy-sensitive location operations (802.11mc); the driver performs
+         * none, so the setting is accepted and recorded */
+        WDI_SET_LOCATION_PRIVACY_PARAMETERS params;
+        LONG v = -1;
+        if (ParseWdiSetLocationPrivacyToIhv(inLen - sizeof(WDI_MESSAGE_HEADER), (UINT8 const *)(hdr + 1),
+                                            &ctx, &params) == NDIS_STATUS_SUCCESS) {
+            v = params.LocationAllowed;
+            CleanupParsedWdiSetLocationPrivacyToIhv(&params);
+        }
+        InterlockedExchange(&w->LocationPrivacy, v);
+        WlanCompleteM3(Request, NDIS_STATUS_SUCCESS);
+        WdfWorkItemEnqueue(w->Work);
+        return;
+    }
     case WDI_SET_ADAPTER_CONFIGURATION:
         WlanCompleteM3(Request, NDIS_STATUS_SUCCESS);
         WdfWorkItemEnqueue(w->Work);
@@ -956,6 +1063,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         UNICODE_STRING name;
         ULONG v = 1;
         KeInitializeSpinLock(&w->Lock);
+        w->LocationPrivacy = -1;
         InitializeListHead(&w->Pending);
         InitializeListHead(&w->BssQueue);
         WDF_WORKITEM_CONFIG_INIT(&wc, WlanEvtWork);

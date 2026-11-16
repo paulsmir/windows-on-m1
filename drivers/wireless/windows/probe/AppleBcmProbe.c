@@ -34,7 +34,9 @@
 /* Rev 19 (W2): bcmbus scan split into the shared primitives BcmBusScanPrepare /
  * BcmBusEscanRun (used by the miniport) and a per-result hook (NULL here); the probe's
  * scan sequence, timings and receipt names are unchanged. */
-#define PROBE_VERSION 19u
+/* Rev 20: bcmbus clears the previous load's receipts at every PrepareHardware (receipt
+ * ReceiptsCleared); everything else unchanged. */
+#define PROBE_VERSION 20u
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD ProbeEvtDeviceAdd;

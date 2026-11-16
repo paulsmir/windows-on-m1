@@ -148,6 +148,20 @@ int main(void)
         /* link quality mapping (common 2 x (RSSI + 100), clamped) */
         assert(bcm_rssi_to_quality(-60) == 80 && bcm_rssi_to_quality(-20) == 100 && bcm_rssi_to_quality(-110) == 0);
     }
+    /* scan abort (brcmf_notify_escan_complete fw_abort): BRCMF_C_SCAN with the request-less
+     * scan params - defaults, channel_num 1, channel_list[0] = 0xffff; v1 length stays
+     * offsetof(channel_list) (scan_param.c v1), v2+ add the u16 and set .length */
+    {
+        uint8_t a[128];
+        size_t al = bcm_scan_abort_build(a, sizeof(a), 1);
+        assert(al == 64 && a[42] == 2 && a[36] == 0xff && rd32(a + 44) == 0xffffffffu);
+        assert(rd32(a + 60) == 1 && a[43] == 0);
+        al = bcm_scan_abort_build(a, sizeof(a), 2);
+        assert(al == 74 && rd16(a) == 2 && rd16(a + 2) == 74 && rd32(a + 68) == 1 && rd16(a + 72) == 0xffff);
+        al = bcm_scan_abort_build(a, sizeof(a), 4);
+        assert(al == 78 && rd16(a + 2) == 78 && rd32(a + 72) == 1 && rd16(a + 76) == 0xffff);
+        assert(bcm_scan_abort_build(a, 60, 1) == 0 && bcm_scan_abort_build(a, sizeof(a), 5) == 0);
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

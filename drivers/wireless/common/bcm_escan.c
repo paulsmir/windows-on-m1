@@ -169,3 +169,28 @@ uint32_t bcm_rssi_to_quality(int32_t rssi)
     int32_t q = 2 * (rssi + 100);
     return (uint32_t)(q < 0 ? 0 : q > 100 ? 100 : q);
 }
+
+size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver)
+{
+    const layout *l;
+    size_t len;
+    unsigned i;
+    if (!out || scan_ver < 1u || scan_ver > 4u)
+        return 0;
+    l = &lay[scan_ver];
+    len = scan_ver == 1u ? l->end : l->end + 2u;
+    if (l->end + 2u > cap)
+        return 0;
+    memset(out, 0, l->end + 2u);
+    if (scan_ver >= 2u) {
+        put16(out, scan_ver);
+        put16(out + 2, (uint32_t)len);
+    }
+    memset(out + l->bssid, 0xff, 6);
+    out[l->bss_type] = BCM_BSSTYPE_ANY;
+    for (i = 0; i < 4; i++)
+        put32(out + l->nprobes + 4u * i, 0xffffffffu);
+    put32(out + l->channel_num, 1);
+    put16(out + l->end, 0xffffu);
+    return len;
+}

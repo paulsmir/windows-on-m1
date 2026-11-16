@@ -76,6 +76,13 @@ int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out);
 size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *bss, uint8_t *out,
                             size_t cap, int with_header);
 
+/* Scan abort payload for BRCMF_C_SCAN (cmd 50), as brcmf_notify_escan_complete's
+ * fw_abort: the scan params of version scan_ver built for no request (defaults,
+ * channel_num 1, channel_list[0] = 0xffff).  v1 keeps length = offsetof(channel_list);
+ * v2..v4 add the u16 and set .length.  Returns the length or 0. */
+#define BCM_C_SCAN 50u
+size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver);
+
 /* Link quality 0..100 from RSSI (dBm): 2 x (RSSI + 100), clamped. */
 uint32_t bcm_rssi_to_quality(int32_t rssi);
 

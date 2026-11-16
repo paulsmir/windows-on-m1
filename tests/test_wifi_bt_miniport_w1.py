@@ -58,6 +58,17 @@ class MiniportW1(unittest.TestCase):
             if "BcmWriteReceipt" in line:
                 self.assertNotRegex(line, r"->Bssid|->Frame\b|\.ssid|\.bssid|batch\[|entries\[", line)
 
+    def test_w2r2_abort_location_ids(self):
+        self.assertIn("#define WLAN_MSGID_SLOTS 256u", SRC)
+        self.assertIn("ParseWdiAbortTaskToIhv(", SRC)
+        ab = SRC[SRC.index("case WDI_ABORT_TASK:"):SRC.index("case WDI_SET_LOCATION_PRIVACY:")]
+        self.assertIn('WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "a status of NDIS_STATUS_SUCCESS" */', ab)
+        self.assertIn("NDIS_STATUS_REQUEST_ABORTED", ab)
+        self.assertNotIn("BcmIoctl(", ab)  # the firmware abort runs on the worker (pump)
+        self.assertIn("bcm_scan_abort_build(prm, sizeof(prm), w->ScanVer)", SRC)
+        self.assertIn("BCM_C_SCAN", SRC)
+        self.assertIn("ParseWdiSetLocationPrivacyToIhv(", SRC)
+
     def test_mac_never_a_receipt(self):
         for line in SRC.splitlines():
             if "BcmWriteReceipt" in line:

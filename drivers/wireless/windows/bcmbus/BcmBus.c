@@ -1751,6 +1751,42 @@ static VOID BcmConnectInterrupt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx,
     BcmWriteReceipt(Device, L"InterruptConnected", NT_SUCCESS(status) ? 1u : 0u);
 }
 
+/* Receipts are conditional (e.g. *AfterTimeout only on a timeout), so values from an earlier
+ * load in the same boot could look current (EXP2519).  At every load all values of the
+ * device's hardware key are deleted first; names starting with "Wdf" (framework) and all
+ * subkeys are kept.  PASSIVE_LEVEL. */
+static VOID BcmClearReceipts(_In_ WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    HANDLE h;
+    ULONG cleared = 0, index = 0, guard;
+    UCHAR buf[sizeof(KEY_VALUE_BASIC_INFORMATION) + 256 * sizeof(WCHAR)];
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    h = WdfRegistryWdmGetHandle(key);
+    for (guard = 0; guard < 4096; guard++) {
+        PKEY_VALUE_BASIC_INFORMATION vi = (PKEY_VALUE_BASIC_INFORMATION)buf;
+        ULONG got = 0;
+        UNICODE_STRING name;
+        if (!NT_SUCCESS(ZwEnumerateValueKey(h, index, KeyValueBasicInformation, buf, sizeof(buf) - sizeof(WCHAR), &got)))
+            break;
+        name.Buffer = vi->Name;
+        name.Length = name.MaximumLength = (USHORT)vi->NameLength;
+        if (vi->NameLength >= 3 * sizeof(WCHAR) && vi->Name[0] == L'W' && vi->Name[1] == L'd' && vi->Name[2] == L'f') {
+            index++;
+            continue;
+        }
+        if (NT_SUCCESS(ZwDeleteValueKey(h, &name)))
+            cleared++;
+        else
+            index++;
+    }
+    (VOID)ZwFlushKey(h);
+    WdfRegistryClose(key);
+    BcmWriteReceipt(Device, L"ReceiptsCleared", cleared);
+}
+
 NTSTATUS
 BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
                         _In_ WDFCMRESLIST ResourcesTranslated)
@@ -1765,6 +1801,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
 
     /* PASSIVE_LEVEL: the client's EvtDevicePrepareHardware (paged there) calls this */
 
+    BcmClearReceipts(Device);
     BcmWriteReceipt(Device, L"ProbeVersion", ctx->ClientVersion);
     BcmWriteReceipt(Device, L"ChipTableVersion", BCM_CHIP_TABLE_VERSION);
 

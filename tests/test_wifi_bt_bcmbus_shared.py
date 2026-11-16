@@ -28,6 +28,13 @@ class SharedBus(unittest.TestCase):
                 for fn in BUS_FUNCS:
                     self.assertNotRegex(text, r"\n(static\s+)?\w+\s+" + fn + r"\s*\(", f"{src.name}: {fn}")
 
+    def test_receipts_cleared_first_at_load(self):
+        text = (WIN / "bcmbus/BcmBus.c").read_text()
+        prep = text[text.index("NTSTATUS\nBcmBusPrepareHardware("):]
+        self.assertLess(prep.index("BcmClearReceipts(Device);"), prep.index('BcmWriteReceipt(Device, L"ProbeVersion"'))
+        clr = text[text.index("static VOID BcmClearReceipts("):]
+        self.assertIn("vi->Name[0] == L'W' && vi->Name[1] == L'd' && vi->Name[2] == L'f'", clr)
+
     def test_bus_functions_live_in_bcmbus(self):
         text = (WIN / "bcmbus/BcmBus.c").read_text()
         for fn in BUS_FUNCS:
