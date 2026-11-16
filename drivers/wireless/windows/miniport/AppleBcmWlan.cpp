@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 17u
+#define WLAN_VERSION 18u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -105,7 +105,8 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 #define WLAN_FRAME_MAX 2048u
 
 enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4,
-       WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8 };
+       WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
+       WLAN_WORK_CHANSPEC = 9 };
 
 /* W5 (docs/drivers/wifi-bt/W5_CONNECT.md).  Connection state, owned by the worker; the DPC
  * event hook only reads it and signals LinkEvent / queues LINKDOWN. */
@@ -222,6 +223,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
+    volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
     volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
     volatile LONG AssocIesStep, AssocIesFw;
     ULONG TxFormat;                  /* Parameters WlanTxFormat: 0 802.11 (default), 1 auto, 2 Ethernet */
@@ -687,6 +689,7 @@ static NTSTATUS WlanRadioUp(_In_ WDFDEVICE Device)
         bus->EventHookCtx = Device;
         bus->EventHook = WlanEventHook;
         (VOID)BcmBusLinkEvents(Device, bus);
+        (VOID)BcmBusRoamOff(Device, bus);          /* 0.1.18.0: Windows owns roaming (WDI) */
     }
     w->Prepared = (st == STATUS_SUCCESS);
     w->RadioOn = w->Prepared;
@@ -784,6 +787,9 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
+    BcmWriteReceipt(Device, L"WlanChanspecLast", (ULONG)w->ChanspecLast);
+    BcmWriteReceipt(Device, L"WlanChanspecChanged", (ULONG)w->ChanspecChanged);
+    BcmWriteReceipt(Device, L"WlanChanspecReads", (ULONG)w->ChanspecReads);
     BcmWriteReceipt(Device, L"WlanAssocIesStep", (ULONG)w->AssocIesStep);
     BcmWriteReceipt(Device, L"WlanAssocIesFw", (ULONG)w->AssocIesFw);
     BcmWriteReceipt(Device, L"WlanRxEarlyFlushed", (ULONG)w->RxEarlyFlushed);
@@ -805,15 +811,21 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
     if (!device || !Ev)
         return;
     w = WlanGetContext(device);
+    st = InterlockedCompareExchange(&w->ConnState, 0, 0);
+    /* 0.1.18.0: every firmware event of a connect, in order: type, status, reason and whether
+     * its address is a BSS other than the joined one (no address is kept) */
+    if (st != WLAN_CONN_IDLE && Ev->event_type != BCM_E_ESCAN_RESULT && Ev->event_type != BCM_E_IF) {
+        BcmBusTrace(BcmBusGetContext(device), BCM_KT_FW_EVENT, Ev->event_type,
+                    bcm_fw_event_aux(Ev->status, Ev->reason, bcm_bss_differs(Ev->addr, w->Bssid)));
+        if (st == WLAN_CONN_ASSOCIATED && bcm_event_is_roam(Ev->event_type))
+            WlanQueueWork(device, WLAN_WORK_CHANSPEC, 1, NULL);
+    }
     cls = bcm_link_class(Ev->event_type, Ev->status, Ev->flags);
     if (cls == BCM_LINK_OTHER)
         return;
     InterlockedExchange(&w->LinkEventType, (LONG)Ev->event_type);
     InterlockedExchange(&w->LinkStatus, (LONG)Ev->status);
     InterlockedExchange(&w->LinkReason, (LONG)Ev->reason);
-    BcmBusTrace(BcmBusGetContext(device), cls == BCM_LINK_UP ? BCM_KT_LINK_UP : BCM_KT_LINK_DOWN,
-                (ULONG)Ev->event_type, (USHORT)Ev->reason);
-    st = InterlockedCompareExchange(&w->ConnState, 0, 0);
     if (st == WLAN_CONN_CONNECTING || st == WLAN_CONN_DISCONNECTING) {
         if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)
             InterlockedExchange(&w->RxEarly, 1);      /* hold the AP's first EAPOL (bench review a) */
@@ -824,6 +836,21 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
         InterlockedExchange(&w->Associated, 0);      /* TX stops at once */
         WlanQueueWork(device, WLAN_WORK_LINKDOWN, Ev->event_type, NULL);
     }
+}
+
+/* PASSIVE (worker), 0.1.18.0: the firmware's current chanspec after a roam-class event
+ * (Why 1) or at link down (Why 2), compared with the chanspec read at the join */
+static VOID WlanReadChanspec(_In_ WDFDEVICE Device, _In_ ULONG Why)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    ULONG cs = 0;
+    if (BcmBusGetChanspec(BcmBusGetContext(Device), &cs) != STATUS_SUCCESS)
+        cs = 0xffffffffu;
+    InterlockedIncrement(&w->ChanspecReads);
+    InterlockedExchange(&w->ChanspecLast, (LONG)cs);
+    if (cs != 0xffffffffu && w->JoinChanspec && (LONG)(cs & 0xffffu) != (w->JoinChanspec & 0xffff))
+        InterlockedIncrement(&w->ChanspecChanged);
+    BcmBusTrace(BcmBusGetContext(Device), BCM_KT_CHANSPEC, Why, (USHORT)cs);
 }
 
 /* PASSIVE: wait for a link class (or an abort); 0 on timeout */
@@ -1315,8 +1342,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             }
             WlanIndicateHeader(device, WDI_INDICATION_DISCONNECT_COMPLETE, &work->Hdr, NDIS_STATUS_SUCCESS);
             break;
+        case WLAN_WORK_CHANSPEC:
+            WlanReadChanspec(device, work->Arg);
+            break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
+            WlanReadChanspec(device, 2);                   /* 0.1.18.0: the channel at the drop */
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
                 WlanDropPeer(device);
                 WlanIndicateDisassociation(device, 0,

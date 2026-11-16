@@ -96,7 +96,11 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedExchange(&w->Associated, 0);      /* TX stops at once */", hook)
         # never a driver-initiated roam
         self.assertNotIn("WDI_INDICATION_ROAMING_NEEDED", MP)
-        self.assertNotIn("BCM_E_ROAM", MP + BUS)
+        # 0.1.18.0: roam events are only reported (event mask -> trace); no driver code acts on
+        # one, and the firmware's roam engine is off (BcmBusRoamOff)
+        self.assertNotIn("BCM_E_ROAM", MP)
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
+        self.assertEqual(BUS.count("BCM_E_ROAM"), le.count("BCM_E_ROAM"))
 
     def test_rx_hold_until_association_result(self):
         """0.1.12.0 (bench review a): frames from link-up are held, never indicated before
@@ -219,6 +223,32 @@ class W5Connect(unittest.TestCase):
         self.assertIn("BCM_KT_TX_EXEMPT", MP)
         self.assertIn("BCM_KT_ASSOC_RESULT", MP)
         self.assertIn('BcmWriteReceiptBinary(Device, L"EapolTrace", (PVOID)e, n * (ULONG)sizeof(e[0]));', BUS)
+
+    def test_roam_off_and_event_trace(self):
+        # 0.1.18.0 (EXP2547): brcmf_dongle_roam with roamoff 1, after C_UP (ScanPrepare)
+        ro = body(BUS, "NTSTATUS BcmBusRoamOff(")
+        order = ['"bcn_timeout", BCM_ROAMOFF_BCN_TIMEOUT', '"roam_off", 1u', "BCM_C_SET_ROAM_TRIGGER",
+                 "BCM_C_SET_ROAM_DELTA", 'BcmGetVarBuf(Ctx, "roam_off"']
+        pos = [ro.index(t) for t in order]
+        self.assertEqual(pos, sorted(pos))
+        up = body(MP, "static NTSTATUS WlanRadioUp(")
+        self.assertLess(up.index("BcmBusScanPrepare("), up.index("BcmBusRoamOff(Device, bus);"))
+        self.assertEqual(MP.count("BcmBusRoamOff("), 1)
+        # roam events are reported, not acted on: only traced, plus a chanspec re-read
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
+        for e in ("BCM_E_ROAM,", "BCM_E_PRUNE", "BCM_E_BCNLOST_MSG", "BCM_E_ROAM_PREP", "BCM_E_ROAM_START", "BCM_E_PSK_SUP"):
+            self.assertIn(e, le)
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        self.assertLess(hook.index("BCM_KT_FW_EVENT"), hook.index("bcm_link_class("))
+        self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid)", hook)
+        self.assertIn("WlanQueueWork(device, WLAN_WORK_CHANSPEC, 1, NULL);", hook)
+        rc = body(MP, "static VOID WlanReadChanspec(")
+        self.assertIn("BcmBusTrace(BcmBusGetContext(Device), BCM_KT_CHANSPEC, Why, (USHORT)cs);", rc)
+        self.assertIn("WlanReadChanspec(device, 2);", MP)
+        # the event address is compared only: never copied or written to a receipt
+        for line in MP.splitlines():
+            if "Ev->addr" in line:
+                self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid)", line)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")

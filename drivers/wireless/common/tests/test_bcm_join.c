@@ -348,6 +348,26 @@ int main(void)
         assert(bcm_wsec_key_kind(b, 10) == 0);
     }
 
+    /* 0.1.18.0 (EXP2547): firmware events in the trace, roam classes, BSS comparison,
+     * brcmf_dongle_roam constants for an OS-controlled station (roamoff 1) */
+    {
+        const uint8_t joined[6] = {2, 0, 0, 0, 0, 1}, same[6] = {2, 0, 0, 0, 0, 1};
+        const uint8_t other[6] = {2, 0, 0, 0, 0, 2}, zero[6] = {0};
+        assert(bcm_bss_differs(same, joined) == 0 && bcm_bss_differs(other, joined) == 1);
+        assert(bcm_bss_differs(zero, joined) == 0 && bcm_bss_differs(NULL, joined) == 0);
+        assert(bcm_fw_event_aux(0, 15, 0) == 15u);
+        assert(bcm_fw_event_aux(3, 0x1ff, 1) == (0x8000u | 0x0300u | 0xffu));   /* reason clipped */
+        assert(bcm_fw_event_aux(0x99, 1, 0) == (0x1900u | 1u));                 /* status 7 bits */
+        assert(bcm_event_is_roam(BCM_E_REASSOC) && bcm_event_is_roam(BCM_E_ROAM) &&
+               bcm_event_is_roam(BCM_E_ROAM_PREP) && bcm_event_is_roam(BCM_E_ROAM_START));
+        assert(!bcm_event_is_roam(BCM_E_LINK) && !bcm_event_is_roam(BCM_E_DEAUTH_IND));
+        assert(BCM_E_ROAM == 19u && BCM_E_PRUNE == 23u && BCM_E_BCNLOST_MSG == 31u &&
+               BCM_E_ROAM_PREP == 32u && BCM_E_ROAM_START == 37u && BCM_E_PSK_SUP == 46u);
+        assert(BCM_ROAMOFF_BCN_TIMEOUT == 4u && BCM_ROAM_TRIGGER_LEVEL == -75 && BCM_ROAM_DELTA == 20 &&
+               BCM_BAND_ALL == 3u && BCM_C_SET_ROAM_TRIGGER == 55u && BCM_C_SET_ROAM_DELTA == 57u);
+        assert(BCM_KTRACE_MAX == 64u && BCM_KT_FW_EVENT == 12 && BCM_KT_CHANSPEC == 13);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

@@ -1581,15 +1581,63 @@ static VOID BcmScrubIoctlBuffers(_In_ PBCM_BUS Ctx)
 
 NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
-    static const uint32_t events[10] = {BCM_E_IF, BCM_E_ESCAN_RESULT, BCM_E_SET_SSID, BCM_E_AUTH, BCM_E_DEAUTH,
-                                        BCM_E_DEAUTH_IND, BCM_E_ASSOC, BCM_E_REASSOC, BCM_E_DISASSOC_IND, BCM_E_LINK};
+    /* 0.1.18.0: plus ROAM, PRUNE, BCNLOST_MSG, ROAM_PREP, ROAM_START, PSK_SUP (trace only) */
+    static const uint32_t events[16] = {BCM_E_IF, BCM_E_ESCAN_RESULT, BCM_E_SET_SSID, BCM_E_AUTH, BCM_E_DEAUTH,
+                                        BCM_E_DEAUTH_IND, BCM_E_ASSOC, BCM_E_REASSOC, BCM_E_DISASSOC_IND, BCM_E_LINK,
+                                        BCM_E_ROAM, BCM_E_PRUNE, BCM_E_BCNLOST_MSG, BCM_E_ROAM_PREP,
+                                        BCM_E_ROAM_START, BCM_E_PSK_SUP};
     UCHAR mask[4 + BCM_WCC_EVENT_MASK_LEN];
-    SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 10);
+    SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 16);
     LONG fw = 0;
     NTSTATUS st = ml ? BcmSetVarBuf(Ctx, Ctx->EventMsgsExt ? "event_msgs_ext" : "event_msgs", mask, (ULONG)ml, &fw)
                      : STATUS_INVALID_PARAMETER;
     BcmStepReceipt(Device, L"LinkEventsWait", L"LinkEventsFw", st, fw);
     return (st == STATUS_SUCCESS && fw == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+/* 0.1.18.0 (EXP2547): brcmf_dongle_roam with roamoff 1 -- Windows owns roaming under WDI
+ * (ROAMING_NEEDED indication, OID_WDI_TASK_ROAM), so the firmware's own roam engine is off:
+ * bcn_timeout 4 (ROAM_OFF), roam_off 1, then SET_ROAM_TRIGGER {-75, all bands} and
+ * SET_ROAM_DELTA {20, all bands} as brcmfmac sends them in either mode.  After C_UP. */
+NTSTATUS BcmBusRoamOff(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    UCHAR v[8];
+    LONG fw = 0, fwAll = 0;
+    ULONG rl = 0;
+    NTSTATUS st, first = STATUS_SUCCESS;
+    st = BcmSetVarU32(Ctx, "bcn_timeout", BCM_ROAMOFF_BCN_TIMEOUT, &fw);
+    BcmStepReceipt(Device, L"BcnTimeoutWait", L"BcnTimeoutFw", st, fw);
+    if (st != STATUS_SUCCESS || fw != 0) {
+        first = STATUS_UNSUCCESSFUL;
+        fwAll = fw;
+    }
+    if (first == STATUS_SUCCESS) {         /* brcmfmac: a bcn_timeout error skips the rest */
+        st = BcmSetVarU32(Ctx, "roam_off", 1u, &fw);
+        BcmStepReceipt(Device, L"RoamOffWait", L"RoamOffFw", st, fw);
+        if (st != STATUS_SUCCESS || fw != 0) {
+            first = STATUS_UNSUCCESSFUL;
+            fwAll = fw;
+        }
+    }
+    if (first == STATUS_SUCCESS) {
+        ULONG t = (ULONG)(LONG)BCM_ROAM_TRIGGER_LEVEL, d = (ULONG)BCM_ROAM_DELTA;
+        v[0] = (UCHAR)t; v[1] = (UCHAR)(t >> 8); v[2] = (UCHAR)(t >> 16); v[3] = (UCHAR)(t >> 24);
+        v[4] = (UCHAR)BCM_BAND_ALL; v[5] = v[6] = v[7] = 0;
+        st = BcmIoctl(Ctx, BCM_C_SET_ROAM_TRIGGER, v, 8, NULL, 0, &fw, &rl);
+        BcmStepReceipt(Device, L"RoamTriggerWait", L"RoamTriggerFw", st, fw);   /* logged only, as brcmfmac */
+        v[0] = (UCHAR)d; v[1] = (UCHAR)(d >> 8); v[2] = (UCHAR)(d >> 16); v[3] = (UCHAR)(d >> 24);
+        st = BcmIoctl(Ctx, BCM_C_SET_ROAM_DELTA, v, 8, NULL, 0, &fw, &rl);
+        BcmStepReceipt(Device, L"RoamDeltaWait", L"RoamDeltaFw", st, fw);
+        /* read back: the value the firmware now holds (0xffffffff = GET failed) */
+        RtlZeroMemory(v, sizeof(v));
+        st = BcmGetVarBuf(Ctx, "roam_off", v, 4, &fw, &rl);
+        BcmWriteReceipt(Device, L"RoamOffReadback",
+                        (st == STATUS_SUCCESS && fw == 0 && rl >= 4) ? ((ULONG)v[0] | (ULONG)v[1] << 8 |
+                                                                        (ULONG)v[2] << 16 | (ULONG)v[3] << 24)
+                                                                     : 0xffffffffu);
+    }
+    BcmWriteReceipt(Device, L"RoamOffStatus", first == STATUS_SUCCESS ? 0u : (ULONG)fwAll | 0x80000000u);
+    return first;
 }
 
 static LONG BcmJoinVersion(_In_ PBCM_BUS Ctx)

@@ -441,3 +441,21 @@ uint32_t bcm_wsec_key_kind(const uint8_t *k, size_t len)
             return BCM_KT_KEY_PAIRWISE;
     return BCM_KT_KEY_GROUP;
 }
+
+uint16_t bcm_fw_event_aux(uint32_t status, uint32_t reason, int bss_differs)
+{
+    return (uint16_t)((reason & 0xffu) | ((status & 0x7fu) << 8) | (bss_differs ? 0x8000u : 0u));
+}
+
+int bcm_bss_differs(const uint8_t *addr, const uint8_t joined[6])
+{
+    static const uint8_t zero[6] = {0};
+    if (!addr || !joined || !memcmp(addr, zero, 6))
+        return 0;
+    return memcmp(addr, joined, 6) != 0;
+}
+
+int bcm_event_is_roam(uint32_t ev)
+{
+    return ev == BCM_E_REASSOC || ev == BCM_E_ROAM || ev == BCM_E_ROAM_PREP || ev == BCM_E_ROAM_START;
+}

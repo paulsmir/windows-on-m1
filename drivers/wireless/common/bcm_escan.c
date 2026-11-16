@@ -130,6 +130,7 @@ int bcm_event_parse(const uint8_t *buf, size_t len, bcm_event *ev)
     if (ev->datalen > len - BCM_EVENT_HDR_LEN)
         return BCM_EVPARSE_DATALEN;
     ev->data = buf + BCM_EVENT_HDR_LEN;
+    ev->addr = buf + 48;
     return 0;
 }
 

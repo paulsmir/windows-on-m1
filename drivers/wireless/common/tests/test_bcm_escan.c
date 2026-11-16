@@ -98,6 +98,9 @@ int main(void)
         e[26] = 0x80;
         assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0 && ev.flags == 0x8001);
         e[26] = 0; e[27] = 0;
+        /* 0.1.18.0: brcmf_event_msg.addr at 48 (pointer into the event; compared, never kept) */
+        e[48] = 0x02; e[53] = 0x07;
+        assert(bcm_event_parse(e, BCM_EVENT_HDR_LEN + buflen, &ev) == 0 && ev.addr == e + 48);
         assert(bcm_escan_result_parse(ev.data, ev.datalen, &bss) == 0);
         assert(bss.channel == 36 && bss.band == BCM_BAND_5G && bss.rssi == -60 && bss.ssid_len == 4);
         bi[88] = 40;                           /* ctl_ch wins */

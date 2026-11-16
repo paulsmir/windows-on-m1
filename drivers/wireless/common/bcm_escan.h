@@ -61,6 +61,7 @@ typedef struct bcm_event {
     uint32_t event_type, status, reason, datalen;
     uint32_t flags;             /* brcmf_event_msg.flags (BRCMF_EVENT_MSG_LINK 0x01), W5 */
     const uint8_t *data;        /* datalen bytes after the 72-byte header */
+    const uint8_t *addr;        /* brcmf_event_msg.addr (6 bytes at 48): compared, never kept */
 } bcm_event;
 /* 0 when buf holds a Broadcom event (OUI 00:10:18, usr_subtype 1) with data inside len.
  * Otherwise the negative rule that rejected it (one counter per rule in the bus). */

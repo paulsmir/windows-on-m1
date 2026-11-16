@@ -440,6 +440,8 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
  * assoc_req_ies, assoc_resp_ies (IEs only); Step 1/2/3 = which GET failed (0 ok), Fw its
  * firmware status. */
 NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+/* 0.1.18.0: firmware roam engine off (brcmf_dongle_roam, roamoff 1), after C_UP, PASSIVE */
+NTSTATUS BcmBusRoamOff(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
                        _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
                        _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw);

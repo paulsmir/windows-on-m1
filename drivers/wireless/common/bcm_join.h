@@ -42,6 +42,20 @@
 #define BCM_E_DISASSOC_IND      12u
 #define BCM_E_LINK              16u
 #define BCM_EVENT_MSG_LINK      0x01u
+/* 0.1.18.0: roam-related events (fweh.h), traced only */
+#define BCM_E_ROAM              19u
+#define BCM_E_PRUNE             23u
+#define BCM_E_BCNLOST_MSG       31u
+#define BCM_E_ROAM_PREP         32u
+#define BCM_E_ROAM_START        37u
+#define BCM_E_PSK_SUP           46u
+/* brcmf_dongle_roam with roamoff 1 (OS-controlled roaming, cfg80211.c / cfg80211.h / defs.h) */
+#define BCM_ROAMOFF_BCN_TIMEOUT 4u    /* BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_OFF */
+#define BCM_ROAM_TRIGGER_LEVEL  (-75) /* WL_ROAM_TRIGGER_LEVEL */
+#define BCM_ROAM_DELTA          20    /* WL_ROAM_DELTA */
+#define BCM_BAND_ALL            3u    /* BRCM_BAND_ALL */
+#define BCM_C_SET_ROAM_TRIGGER  55u
+#define BCM_C_SET_ROAM_DELTA    57u
 #define BCM_E_STATUS_NO_NETWORKS 3u
 
 /* ext join (the "join" iovar payload) for version 0 or 1: SSID, BSSID (NULL = broadcast),
@@ -153,10 +167,11 @@ int bcm_hs_hold_pairwise(const bcm_hs *h);
  * codes and milliseconds only). */
 enum { BCM_KT_LINK_UP = 1, BCM_KT_RX_EAPOL = 2, BCM_KT_TX_EAPOL = 3, BCM_KT_TX_EXEMPT = 4,
        BCM_KT_TX_STATUS = 5, BCM_KT_KEY = 6, BCM_KT_HOLD = 7, BCM_KT_DATA_TX = 8,
-       BCM_KT_DATA_RX = 9, BCM_KT_LINK_DOWN = 10, BCM_KT_ASSOC_RESULT = 11 };
+       BCM_KT_DATA_RX = 9, BCM_KT_LINK_DOWN = 10, BCM_KT_ASSOC_RESULT = 11,
+       BCM_KT_FW_EVENT = 12, BCM_KT_CHANSPEC = 13 };
 /* BCM_KT_KEY cls */
 enum { BCM_KT_KEY_PAIRWISE = 1, BCM_KT_KEY_GROUP = 2, BCM_KT_KEY_DELETE = 3 };
-#define BCM_KTRACE_MAX 32u
+#define BCM_KTRACE_MAX 64u
 typedef struct bcm_ktrace_ent {
     uint8_t kind, cls;
     uint16_t aux;
@@ -171,5 +186,12 @@ void bcm_ktrace_add(bcm_ktrace *t, uint32_t kind, uint32_t cls, uint16_t aux, ui
 /* kind of a built brcmf_wsec_key_le: BCM_KT_KEY_DELETE (len 0), _PAIRWISE (ea set), _GROUP;
  * 0 when too short */
 uint32_t bcm_wsec_key_kind(const uint8_t *k, size_t len);
+/* 0.1.18.0: BCM_KT_FW_EVENT aux = reason (8 bits) | status (7 bits) << 8 | 0x8000 when the
+ * event's address is a BSS other than the joined one */
+uint16_t bcm_fw_event_aux(uint32_t status, uint32_t reason, int bss_differs);
+/* 1 when addr is non-zero and differs from joined; NULL / all-zero addr = 0 */
+int bcm_bss_differs(const uint8_t *addr, const uint8_t joined[6]);
+/* REASSOC, ROAM, ROAM_PREP, ROAM_START */
+int bcm_event_is_roam(uint32_t ev);
 
 #endif
