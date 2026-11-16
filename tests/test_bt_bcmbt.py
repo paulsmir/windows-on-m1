@@ -1,0 +1,140 @@
+"""AppleBcmBt (BCM4378 Bluetooth over PCIe): host contracts, offline and synthetic only.
+
+Catches: a wire-layout or ring-engine regression (C harness, ASan/UBSan); the INF, the
+vcxproj and the driver disagreeing on the version (Code 31 rule) or on the chip list;
+vendor firmware or per-machine data landing in the tree; the bench stager leaking the
+BD address or calibration into its output, or accepting inconsistent ADT data.
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BT = ROOT / "drivers/apple-bcm-bt"
+sys.path.insert(0, str(ROOT / "tools/bt"))
+import bt_param_stage as st  # noqa: E402
+
+
+def adt_node(props: dict[str, bytes], children: list[bytes]) -> bytes:
+    out = struct.pack("<II", len(props), len(children))
+    for k, v in props.items():
+        out += k.encode().ljust(32, b"\0") + struct.pack("<I", len(v)) + v + b"\0" * ((-len(v)) % 4)
+    return out + b"".join(children)
+
+
+ADDR = bytes([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])   # synthetic, locally administered
+CAL = bytes((i * 37 + 11) & 0xFF for i in range(4688))
+CALBF = bytes((i * 53 + 7) & 0xFF for i in range(4688))
+
+
+def synthetic_adt(addr=ADDR, local=ADDR, board=b"shikoku\0") -> bytes:
+    bt_props = {"name": b"bluetooth\0", "bluetooth-taurus-calibration": CAL,
+                "bluetooth-taurus-calibration-bf": CALBF}
+    if local is not None:
+        bt_props["local-mac-address"] = local
+    bt = adt_node(bt_props, [])
+    wlan = adt_node({"name": b"wlan\0", "module-instance": board}, [])
+    armio = adt_node({"name": b"arm-io\0"}, [bt, wlan])
+    chosen = adt_node({"name": b"chosen\0", "mac-address-bluetooth0": addr}, [])
+    return adt_node({"name": b"device-tree\0"}, [chosen, armio])
+
+
+class HostC(unittest.TestCase):
+    def test_c_harness(self):
+        r = subprocess.run(["sh", str(BT / "common/tests/run.sh")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("bcmbt: all tests passed", r.stdout)
+
+
+class Package(unittest.TestCase):
+    def test_version_agrees(self):
+        inf = (BT / "windows/AppleBcmBt.inf").read_text()
+        proj = (BT / "windows/AppleBcmBt.vcxproj").read_text()
+        src = (BT / "windows/AppleBcmBt.c").read_text()
+        ver = re.search(r"DriverVer=[\d/]+,([\d.]+)", inf).group(1)
+        self.assertIn(f"<TimeStamp>{ver}</TimeStamp>", proj)
+        self.assertIn(f'BT_VERSION_STR L"{ver}"', src)
+        self.assertNotIn("VERSIONINFO", src)
+
+    def test_inf_ids_match_chip_table(self):
+        inf = (BT / "windows/AppleBcmBt.inf").read_text()
+        table = (BT / "common/bcmbt_hci.c").read_text()
+        inf_ids = set(re.findall(r"PCI\\VEN_14E4&DEV_([0-9A-F]{4})&CC_0280", inf))
+        table_ids = {m.upper() for m in re.findall(r"\{ 0x(5f[0-9a-f]{2}), 0x43", table)}
+        # the 4377 is a T2-era Intel Mac chip: in the table for completeness, not packaged
+        self.assertEqual(inf_ids, table_ids - {"5FA0"})
+
+    def test_no_vendor_data_in_tree(self):
+        for p in BT.rglob("*"):
+            if p.is_file():
+                self.assertNotIn(p.suffix.lower(), {".bin", ".ptb", ".trx", ".clmb", ".txcb", ".hcd"}, p)
+                self.assertLess(p.stat().st_size, 256 * 1024, p)
+
+
+class Stager(unittest.TestCase):
+    def test_extract(self):
+        import adt_raw
+        d = st.extract(adt_raw.parse(synthetic_adt()))
+        self.assertEqual((d["bdaddr"], d["cal"], d["cal_bf"], d["board"]), (ADDR, CAL, CALBF, b"shikoku"))
+        d = st.extract(adt_raw.parse(synthetic_adt(local=None)))
+        self.assertEqual(d["bdaddr"], ADDR)
+
+    def test_extract_refuses(self):
+        import adt_raw
+        for kw in ({"local": bytes(6)}, {"addr": bytes(6), "local": None},
+                   {"addr": b"\x01" + ADDR[1:], "local": None}, {"board": b"\0"}, {"board": b"shi koku\0"}):
+            with self.assertRaises(st.StageError, msg=kw):
+                st.extract(adt_raw.parse(synthetic_adt(**kw)))
+
+    def test_stage_script(self):
+        d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
+        s = st.stage_script(d, 3, (0x100000, 0x3FF00000))
+        self.assertIn("Name Stage -PropertyType DWord -Value 3", s)
+        self.assertIn("DmaWindowLength -PropertyType DWord -Value 1072693248", s)
+        self.assertIn(r"\??\C:\ProgramData\AppleBcm\firmware\bluetooth\BCM4378B1_22.5.539.3932", s)
+        # the guest echo carries lengths only
+        echo = [l for l in s.splitlines() if l.startswith("'")]
+        self.assertTrue(all("0x" not in l for l in echo))
+        with self.assertRaises(st.StageError):
+            st.stage_script(d, 6, (0, 1))
+
+    def test_redaction_gate(self):
+        d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
+        with tempfile.TemporaryDirectory() as t:
+            tp = Path(t)
+            (tp / "clean.txt").write_text("BdAddrDecision 1\n")
+            (tp / "hci.bin").write_bytes(b"xx" + ADDR[::-1] + b"yy")            # HCI order
+            (tp / "text.log").write_text("addr 02:11:22:33:44:55\n")
+            (tp / "cal.reg").write_bytes(b"z" + CALBF[512:600])
+            hits = {Path(h).name for h in st.secrets_found([t], d)}
+        self.assertEqual(hits, {"hci.bin", "text.log", "cal.reg"})
+
+    def test_private_files_roundtrip(self):
+        d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
+        with tempfile.TemporaryDirectory() as t:
+            st.save(d, Path(t))
+            self.assertEqual(st.load(Path(t)), d)
+            self.assertEqual(os.stat(Path(t) / st.F_ADDR).st_mode & 0o777, 0o600)
+
+    def test_cli_prints_no_secret(self):
+        with tempfile.TemporaryDirectory() as t:
+            adt = Path(t) / "adt.bin"
+            adt.write_bytes(synthetic_adt())
+            env = dict(os.environ, BT_PRIVATE_DIR=str(Path(t) / "priv"))
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/bt/bt_param_stage.py"),
+                                "extract", "--adt", str(adt)], capture_output=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = r.stdout + r.stderr
+            self.assertNotIn(ADDR, out)
+            self.assertNotIn(b"02:11:22", out.lower())
+            self.assertNotIn(b"021122", out.lower())
+            self.assertIn(b"BT_EXTRACT ok addr=6 cal=4688 calbf=4688 board=shikoku", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

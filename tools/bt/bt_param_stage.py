@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Bench helper: carry the J313 Bluetooth per-machine data from the ADT to AppleBcmBt.
+
+Until Mu publishes it through ACPI (docs/drivers/wifi-bt/BT1_DESIGN.md, "Per-machine
+data"), the bench stages the service Parameters the driver reads:
+
+  BdAddr     REG_BINARY 6   /chosen mac-address-bluetooth0 (display order; must equal
+                            /arm-io/bluetooth local-mac-address when that exists)
+  CalBlob    REG_BINARY     /arm-io/bluetooth bluetooth-taurus-calibration
+  CalBfBlob  REG_BINARY     /arm-io/bluetooth bluetooth-taurus-calibration-bf
+  Board      REG_SZ         /arm-io/wlan module-instance ("shikoku")
+  FirmwarePath/PtbPath REG_SZ, FirmwareSha256/PtbSha256 REG_BINARY 32 (manifest)
+  DmaWindowBase/DmaWindowLength REG_DWORD (the G3c window, WOM1_WIFI_PCIE_DMA_WINDOW)
+  Stage      REG_DWORD      bring-up stage 1..5 (one per run sheet)
+
+Subcommands:
+  extract --adt DUMP  read a local ADT dump; store the three secrets in 0600 files under
+                      ~/.config/agx-bench (never in the repository); print lengths only.
+  stage --stage N     write the Parameters in the guest over the pinned ssh (stdin only).
+  check PATH...       redaction gate: exit 1 when a file holds the address (either byte
+                      order, any text form) or a calibration slice; names files only.
+  clear               remove the secret values from the guest.
+
+Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
+0 ok, 1 check found a secret, 2 usage/validation/transport error.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "wifi_bt"))
+import adt_raw  # noqa: E402
+import wlan_mac_stage as wms  # noqa: E402  (shared bench ssh + redaction helpers)
+
+PRIVATE = Path(os.environ.get("BT_PRIVATE_DIR", str(Path.home() / ".config/agx-bench"))).expanduser()
+F_ADDR, F_CAL, F_CALBF, F_BOARD = "bt-bdaddr.bin", "bt-cal.bin", "bt-cal-bf.bin", "bt-board.txt"
+PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\AppleBcmBt\Parameters"
+FW_DIR = os.environ.get("BT_FW_DIR", r"C:\ProgramData\AppleBcm\firmware\bluetooth")
+# The J313's own macOS 15.7.8 set (decision D-1, G4_FIRMWARE_AND_BT.md): USI module.
+FW_NAME = os.environ.get("BT_FW_NAME", "BCM4378B1_22.5.539.3932_PCIE_macOS_Shikoku_OS_USI_20241009.bin")
+FW_SHA = os.environ.get("BT_FW_SHA256", "dedccf08310d709f27a98311fbe27c1042927ac5186025d96ff333b05d47bc87")
+PTB_NAME = os.environ.get("BT_PTB_NAME", "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb")
+PTB_SHA = os.environ.get("BT_PTB_SHA256", "01f059c62863ab3b2a1a85712451e67b2d921864d0f85529c1de664734c11645")
+CAL_MAX = 64 * 1024
+
+
+class StageError(Exception):
+    pass
+
+
+def extract(nodes: dict[str, dict[str, bytes]]) -> dict[str, bytes]:
+    """Per-machine Bluetooth data from parsed ADT nodes; raises StageError."""
+    chosen = nodes.get("/chosen", {})
+    bt = nodes.get("/arm-io/bluetooth")
+    wlan = nodes.get("/arm-io/wlan", {})
+    if bt is None:
+        raise StageError("no /arm-io/bluetooth node")
+    addr = chosen.get("mac-address-bluetooth0")
+    if addr is None or not wms.valid_mac(addr):
+        raise StageError("mac-address-bluetooth0 missing or not a unicast address")
+    local = bt.get("local-mac-address")
+    if local is not None and local != addr:
+        raise StageError("/chosen and /arm-io/bluetooth addresses differ")
+    out = {"bdaddr": bytes(addr)}
+    for key, prop in (("cal", "bluetooth-taurus-calibration"), ("cal_bf", "bluetooth-taurus-calibration-bf")):
+        v = bt.get(prop)
+        if not v or len(v) > CAL_MAX:
+            raise StageError(f"{prop} missing or oversized")
+        out[key] = bytes(v)
+    board = wlan.get("module-instance", b"").split(b"\0")[0]
+    if not board or not board.isalnum() or len(board) > 31:
+        raise StageError("/arm-io/wlan module-instance missing or malformed")
+    out["board"] = board.lower()
+    return out
+
+
+def save(data: dict[str, bytes], where: Path = PRIVATE) -> None:
+    wms.write_private(where / F_ADDR, data["bdaddr"])
+    wms.write_private(where / F_CAL, data["cal"])
+    wms.write_private(where / F_CALBF, data["cal_bf"])
+    wms.write_private(where / F_BOARD, data["board"])
+
+
+def load(where: Path = PRIVATE) -> dict[str, bytes]:
+    try:
+        d = {"bdaddr": (where / F_ADDR).read_bytes(), "cal": (where / F_CAL).read_bytes(),
+             "cal_bf": (where / F_CALBF).read_bytes(), "board": (where / F_BOARD).read_bytes()}
+    except OSError:
+        raise StageError("private files missing: run extract first")
+    if not wms.valid_mac(d["bdaddr"]):
+        raise StageError("stored address invalid")
+    return d
+
+
+def _bytes(name: str, data: bytes) -> list[str]:
+    return [f"$v=[byte[]](" + ",".join("0x%02x" % c for c in data) + ")",
+            f"New-ItemProperty -Path $k -Name {name} -PropertyType Binary -Value $v -Force | Out-Null"]
+
+
+def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int]) -> str:
+    """PowerShell for the guest; it travels on ssh stdin only.  The guest prints lengths
+    and booleans, never values."""
+    if not 1 <= stage <= 5:
+        raise StageError("stage must be 1..5")
+    for h in (FW_SHA, PTB_SHA):
+        if len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
+            raise StageError("firmware hash must be 64 lower-case hex digits")
+    fw = FW_DIR + "\\" + FW_NAME
+    ptb = FW_DIR + "\\" + PTB_NAME
+    lines = ["$ErrorActionPreference='Stop'", f"$k='{PARAM_KEY}'",
+             "if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }",
+             f"New-ItemProperty -Path $k -Name Stage -PropertyType DWord -Value {stage} -Force | Out-Null",
+             f"New-ItemProperty -Path $k -Name DmaWindowBase -PropertyType DWord -Value {window[0]} -Force | Out-Null",
+             f"New-ItemProperty -Path $k -Name DmaWindowLength -PropertyType DWord -Value {window[1]} -Force | Out-Null",
+             f"New-ItemProperty -Path $k -Name Board -PropertyType String -Value '{d['board'].decode()}' -Force | Out-Null",
+             f"New-ItemProperty -Path $k -Name FirmwarePath -PropertyType String -Value '\\??\\{fw}' -Force | Out-Null",
+             f"New-ItemProperty -Path $k -Name PtbPath -PropertyType String -Value '\\??\\{ptb}' -Force | Out-Null"]
+    lines += _bytes("FirmwareSha256", bytes.fromhex(FW_SHA))
+    lines += _bytes("PtbSha256", bytes.fromhex(PTB_SHA))
+    lines += _bytes("BdAddr", d["bdaddr"])
+    lines += _bytes("CalBlob", d["cal"])
+    lines += _bytes("CalBfBlob", d["cal_bf"])
+    lines += [f"'FILES fw=' + (Test-Path '{fw}') + ' ptb=' + (Test-Path '{ptb}')",
+              "$p=Get-ItemProperty -Path $k",
+              "'BT_STAGED stage=' + $p.Stage + ' addr=' + $p.BdAddr.Length + ' cal=' + $p.CalBlob.Length"
+              " + ' calbf=' + $p.CalBfBlob.Length", ""]
+    return "\n".join(lines)
+
+
+CLEAR_SCRIPT = "\n".join([
+    f"$k='{PARAM_KEY}'",
+    "foreach ($n in 'BdAddr','CalBlob','CalBfBlob') { Remove-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue }",
+    "'BT_CLEARED addr=' + [bool](Get-ItemProperty -Path $k -Name BdAddr -ErrorAction SilentlyContinue)",
+    "",
+])
+
+
+def secrets_found(paths: list[str], d: dict[str, bytes]) -> list[str]:
+    """Files holding the address in display or HCI (reversed) order, or a cal slice."""
+    hits = set(wms.scan(paths, d["bdaddr"], d["cal"], bssid_text=False))
+    hits |= set(wms.scan(paths, d["bdaddr"][::-1], d["cal_bf"], bssid_text=False))
+    return sorted(hits)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("extract")
+    e.add_argument("--adt", type=Path, required=True)
+    s = sub.add_parser("stage")
+    s.add_argument("--stage", type=int, required=True)
+    c = sub.add_parser("check")
+    c.add_argument("paths", nargs="+")
+    sub.add_parser("clear")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "extract":
+            d = extract(adt_raw.parse(a.adt.read_bytes()))
+            save(d)
+            print(f"BT_EXTRACT ok addr=6 cal={len(d['cal'])} calbf={len(d['cal_bf'])} board={d['board'].decode()}")
+            return 0
+        d = load()
+        if a.cmd == "check":
+            hits = secrets_found(a.paths, d)
+            for h in hits:
+                print("BT_SECRET_IN", h)
+            return 1 if hits else 0
+        if a.cmd == "stage":
+            print(wms.guest(stage_script(d, a.stage, wms.dma_window()), 60).strip())
+            return 0
+        print(wms.guest(CLEAR_SCRIPT, 60).strip())
+        return 0
+    except (StageError, ValueError, OSError) as ex:
+        print("BT_STAGE_ERROR", ex)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
