@@ -10,15 +10,15 @@ entry (ID assigned by the bench owner when it runs), written before and after th
 609a98bc), Mu **MUCPCWIFI001** (FD fd94b781…), AppleBcmWlan as the Wi-Fi line left it.
 No new m1n1 or Mu image.  BT steps run only when the Wi-Fi line yields the guest.
 
-**Package.**  `AppleBcmBt 0.0.1.0`, commit f9da83f63, builder
-`APPLE AGX\active\wifibt-build\btbt-20261116T232933Z-r5`, local copy
-`.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.1.0-f9da83f63/` (unsigned):
+**Package.**  `AppleBcmBt 0.0.1.0`, commit 2b383c25a, builder
+`APPLE AGX\active\wifibt-build\btbt-20261116T233721Z-r6`, local copy
+`.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.1.0-2b383c25a/` (unsigned):
 
 | File | SHA-256 |
 |---|---|
-| AppleBcmBt.sys | 78074416c8776e1cf420254b99479175b18c833e4481f12379aa7d817d0716dc |
+| AppleBcmBt.sys | fae28dcf2cf576b1a3846ebfc91c47aa27f4b403272166c8520a1890d5b29c37 |
 | AppleBcmBt.inf | cc8e95cdd3bab17e1c5f5beab4f8bd3a2c361661d90470609d4c063c128af607 |
-| applebcmbt.cat | df02ec3e0091b7fa57ff391cf766be6b37ab0fe36ebe2261e596623479396a18 |
+| applebcmbt.cat | eb93860d8d28ef1429faf938b5ca5bf179cd00da7b803a9b5a53d1a0c3a38aab |
 
 Sign with the bench test certificate 35F48BAE (same procedure as the Wi-Fi packages,
 re-run inf2cat first); record the signed hashes in the experiment entry.

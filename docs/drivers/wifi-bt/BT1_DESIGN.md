@@ -217,5 +217,5 @@ scan, advertising, paging and pairing transmit → B7 needs the user's yes.
 - WDF common buffer landing inside the 1 GiB identity window (Wi-Fi's did).
 - Which bootstage values precede 2 (driver accepts 1 as in-progress).
 - BthX read input as UCHAR vs ULONG (both accepted).
-- The kernel build was compiled and linked only (r5, 0 errors, 2 analyzer warnings on
-  bounded WCHAR copies); no line of it has executed.
+- The kernel build was compiled and linked only (r6, commit 2b383c25a, 0 errors, 2
+  analyzer warnings on bounded WCHAR copies); no line of it has executed.
