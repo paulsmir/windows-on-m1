@@ -2,9 +2,7 @@
 ; AppleTypeCPort - UrsCx client for an Apple USB-C port (ACPI\APPL0007).
 ; docs/drivers/usb/DESIGN.md sections 4.1 / 5.4.  NOT YET BUILT OR VERIFIED (InfVerif pending).
 ;
-; OPEN (must be read from the WDK 26100 / inbox INFs on the builder before the first build,
-; not guessed): the section names that the host child URS\APPL0007&HOST includes from the
-; inbox usbxhci.inf (Include/Needs), see [AppleTypeCPort_Host.NT].
+; OPEN: the host child URS\APPL0007&HOST line (see the note before [Strings]).
 
 [Version]
 Signature   = "$WINDOWS NT$"
@@ -25,11 +23,10 @@ DefaultDestDir = 13
 AppleTypeCPort.sys = 1
 
 [Manufacturer]
-%ProviderName% = AppleTypeC, NTarm64
+%ProviderName% = AppleTypeC, NTarm64.10.0...26100
 
-[AppleTypeC.NTarm64]
+[AppleTypeC.NTarm64.10.0...26100]
 %PortDesc% = AppleTypeCPort_Install, ACPI\APPL0007
-%HostDesc% = AppleTypeCPort_Host, URS\APPL0007&HOST
 
 [AppleTypeCPort_Install.NT]
 CopyFiles = AppleTypeCPort_CopyFiles
@@ -53,12 +50,11 @@ KmdfService = AppleTypeCPort, AppleTypeCPort_WdfSection
 [AppleTypeCPort_WdfSection]
 KmdfLibraryVersion = $KMDFVERSION$
 
-; Host child enumerated by UrsCx: the inbox xHCI driver.  OPEN: Include/Needs section names.
-[AppleTypeCPort_Host.NT]
-Include = usbxhci.inf
+; Host child URS\APPL0007&HOST (inbox xHCI): NOT in this INF yet.  InfVerif (error 1296)
+; requires a service for it; the inbox usbxhci.inf Include/Needs section names must be read
+; from the builder's C:\Windows\INF\usbxhci.inf (open item, not guessed).
 
 [Strings]
 ProviderName = "public_windows"
 DiskName     = "AppleTypeCPort install disk"
 PortDesc     = "Apple USB-C port (role switch)"
-HostDesc     = "Apple USB-C port xHCI host"
