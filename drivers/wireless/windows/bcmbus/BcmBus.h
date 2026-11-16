@@ -168,6 +168,8 @@ typedef struct PROBE_BSS_ENTRY {
 /* W2: per-result hook (DISPATCH_LEVEL, from the DPC) with the escan result data of one
  * accepted PARTIAL event; and a PASSIVE pump called every 20 ms while an escan runs. */
 typedef VOID (*PFN_BCM_SCAN_HOOK)(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCHAR *EscanData, _In_ ULONG Len);
+/* DISPATCH_LEVEL: one parsed firmware event (any type, scan armed or not) */
+typedef VOID (*PFN_BCM_EVENT_HOOK)(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev);
 typedef VOID (*PFN_BCM_SCAN_PUMP)(_In_opt_ PVOID PumpCtx);
 
 typedef enum PROBE_STATUS {
@@ -264,8 +266,22 @@ typedef struct BCM_BUS {
     ULONG ScanEndId, ScanEndDataLen, ScanNumber;
     LARGE_INTEGER AbortQpc;
     volatile LONG AbortPending;
+    /* W2 rev 5 change A: host-side scan abort (brcmf_notify_escan_complete order) */
+    volatile LONG ScanAbortReq;
+    LARGE_INTEGER ScanT0;
+    ULONG ScanStaleStatus, ScanStaleMs;
+    ULONG ScanAbortHost, ScanAbortFwLast, ScanAbortAtMsLast;
+    /* W2 rev 5 change B: event buffers re-posted from the DPC (brcmf_msgbuf_process_event
+     * -> brcmf_msgbuf_rxbuf_event_post); CtrlLock serialises every control-submit ring
+     * writer (DPC re-post, BcmPostBuffers, BcmIoctl; W4 flowring requests). */
+    KSPIN_LOCK CtrlLock;
+    volatile LONG EvRepostDpc, EvRepostPassive, EvWhileIdle, EvIdleLastType;
+    PFN_BCM_EVENT_HOOK EventHook;  /* W4: every parsed firmware event at DISPATCH (NULL now) */
+    PVOID EventHookCtx;
 #define BCM_SCAN_RING 16u
-#define BCM_SCAN_RING_W 10u
+#define BCM_SCAN_RING_W 13u   /* rev 5: [10] status of the first stale event (0xffffffff none),
+                                 * [11] ms from scan start to it, [12] ms from scan start to a
+                                 * host abort (0xffffffff none) */
     ULONG ScanRing[BCM_SCAN_RING][BCM_SCAN_RING_W];
     PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
     PFN_BCM_SCAN_HOOK ScanHook;  /* NULL for the probe */
@@ -294,11 +310,15 @@ VOID BcmWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_byte
 VOID BcmStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
 ULONG BcmStageMask(_In_ WDFDEVICE Device);
 NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Value);
-VOID BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
+/* <= DISPATCH, under CtrlLock; returns the event-buffer mask actually posted */
+ULONG BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
 NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG *Ver);
 VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 /* the caller sent a BRCMF_C_SCAN abort: the next escan records the time since it */
 VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx);
+/* <= DISPATCH: ask the running BcmBusEscanRun to abort (host-side completion) */
+VOID BcmBusRequestScanAbort(_In_ PBCM_BUS Ctx);
+#define BCM_SCAN_FINAL_HOST_ABORT 0xfffffffeu
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,

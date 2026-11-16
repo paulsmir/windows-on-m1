@@ -254,6 +254,25 @@ int main(void)
         bcm_scan_sm_disarm(&sm);
         assert(bcm_scan_sm_arm(&sm) == 0x8000);
         assert(bcm_scan_sm_arm(&sm) == 0x8001);
+        /* W2 rev 5: host-side abort - dropped before the firmware abort; late events of
+         * the aborted id are idle-counted, then stale once the next scan is armed */
+        {
+            uint16_t x, y;
+            bcm_scan_sm_init(&sm);
+            assert(bcm_scan_sm_abort(&sm) == 0 && sm.host_aborts == 0);   /* nothing armed */
+            x = bcm_scan_sm_arm(&sm);
+            assert(bcm_scan_sm_abort(&sm) == x && sm.cur == 0 && sm.host_aborts == 1);
+            SETID(x);
+            assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_ABORT, ev, 12, &id) == BCM_SCAN_EV_IDLE);
+            assert(sm.idle_final == 1 && sm.idle_last_id == x && sm.idle_last_status == 4 && sm.abort_ends == 0);
+            y = bcm_scan_sm_arm(&sm);                                     /* immediate rescan */
+            assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_STALE);
+            assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_STALE && sm.stale == 2);
+            SETID(y);
+            assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_PARTIAL);
+            assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_END);
+            assert(bcm_scan_sm_abort(&sm) == y && sm.host_aborts == 2);    /* abort after its end: harmless */
+        }
 #undef SETID
     }
     printf("test_bcm_escan: all tests passed\n");

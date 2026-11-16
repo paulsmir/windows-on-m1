@@ -64,9 +64,8 @@ class MiniportW1(unittest.TestCase):
         ab = SRC[SRC.index("case WDI_ABORT_TASK:"):SRC.index("case WDI_SET_LOCATION_PRIVACY:")]
         self.assertIn('WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "a status of NDIS_STATUS_SUCCESS" */', ab)
         self.assertIn("NDIS_STATUS_REQUEST_ABORTED", ab)
-        self.assertNotIn("BcmIoctl(", ab)  # the firmware abort runs on the worker (pump)
-        self.assertIn("bcm_scan_abort_build(prm, sizeof(prm), w->ScanVer)", SRC)
-        self.assertIn("BCM_C_SCAN", SRC)
+        self.assertNotIn("BcmIoctl(", ab)  # the firmware abort runs in the bus scan loop (rev 5)
+        self.assertIn("BcmBusRequestScanAbort(", ab)
         self.assertIn("ParseWdiSetLocationPrivacyToIhv(", SRC)
 
     def test_mac_never_a_receipt(self):

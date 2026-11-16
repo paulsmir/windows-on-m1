@@ -109,6 +109,21 @@ tests prove every offset with `offsetof` on mirrored structs, as for escan.
 - Flowring create/delete go to the passive worker, like brcmfmac's flowring_work.
 - Doorbells are posted writes through the trap, counted for measurement M3/M4.
 
+**Firmware events, independent of scans** (W2 rev 5; EXP2525 showed an event delivered only
+inside the next scan):
+- Event buffers (8, `BCM_MB_POSTED_EVENT`) go back to the firmware from the DPC that consumed
+  them, as brcmfmac's completion path does (`brcmf_msgbuf_process_event` →
+  `brcmf_msgbuf_rxbuf_event_post`).  Before rev 5 they went back only on the next ioctl or
+  inside a scan loop, so after 8 events with no ioctl the firmware had nowhere to put
+  events: link, disconnect and scan results would wait for the next command.
+- Every control-submit ring writer holds `CtrlLock` (spin lock): the DPC re-post,
+  `BcmPostBuffers`, `BcmIoctl`, and the W4 flowring create/delete requests.  If the ring is
+  full in the DPC, the leftover mask is deferred to the next passive re-post (counted).
+- Dispatch: every parsed event goes to `EventHook` (DISPATCH, NULL until W4/W5).  The scan
+  machine (`bcm_scan_sm`) is one consumer; W5 will add link/disconnect/auth.  The hook copies
+  what it needs; the buffer is zeroed and re-posted right after.
+- Receipts: EvRepostDpc, EvRepostPassive, EvWhileIdle, EvIdleLastType.
+
 ## 4. Differences
 
 | Topic | brcmfmac | W4 |

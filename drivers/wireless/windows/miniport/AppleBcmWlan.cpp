@@ -62,7 +62,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 6u
+#define WLAN_VERSION 7u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -130,7 +130,6 @@ typedef struct WLAN_CONTEXT {
     LONGLONG BssFirstTicks;
     USHORT ScanPort;
     UINT32 ScanTransaction;          /* TransactionId of the running scan task, 0 = none */
-    volatile LONG ScanAbortRequested;
     volatile LONG Commands;
     volatile LONG Unsupported;
     volatile LONG PerId[WLAN_MSGID_SLOTS]; /* commands received, by WDI message ID */
@@ -551,18 +550,6 @@ static VOID WlanScanPump(_In_opt_ PVOID PumpCtx)
     if (!device)
         return;
     w = WlanGetContext(device);
-    if (InterlockedExchange(&w->ScanAbortRequested, 0)) {
-        /* brcmf_notify_escan_complete(fw_abort): BRCMF_C_SCAN with the request-less params;
-         * the firmware then ends the escan with a final status (ABORT 4) */
-        UCHAR prm[96];
-        LONG fw = 0;
-        ULONG rl = 0;
-        size_t n = bcm_scan_abort_build(prm, sizeof(prm), w->ScanVer);
-        NTSTATUS st = n ? BcmIoctl(BcmBusGetContext(device), BCM_C_SCAN, prm, (ULONG)n, NULL, 0, &fw, &rl)
-                        : STATUS_INVALID_PARAMETER;
-        InterlockedExchange(&w->AbortScanFw, st == STATUS_SUCCESS ? fw : (LONG)st);
-        BcmBusNoteScanAbort(BcmBusGetContext(device)); /* W2 rev 4: abort -> next escan timing */
-    }
     WlanFlushBss(device, FALSE);
 }
 
@@ -663,6 +650,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             BOOLEAN aborted = FALSE;
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
                 w->ScanPort = work->Hdr.PortId;
+                InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */
                 InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
                 bus->ScanHookCtx = device;
                 bus->ScanHook = WlanScanHook;
@@ -670,7 +658,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 bus->ScanHook = NULL;
                 bus->ScanHookCtx = NULL;
                 aborted = InterlockedExchange((volatile LONG *)&w->ScanTransaction, 0) == -1;
-                InterlockedExchange(&w->ScanAbortRequested, 0);
+                InterlockedExchange(&bus->ScanAbortReq, 0);  /* an abort that missed the run */
+                if (final == BCM_SCAN_FINAL_HOST_ABORT)
+                    InterlockedExchange(&w->AbortScanFw, (LONG)bus->ScanAbortFwLast);
                 WlanFlushBss(device, TRUE);
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
@@ -728,9 +718,10 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             KIRQL irql;
             InterlockedExchange(&w->AbortTargetId, (LONG)target);
             if (target == WDI_TASK_SCAN) {
-                /* a running scan: mark it and let the worker's pump send the firmware abort */
+                /* a running scan: mark it; the bus drops the request, sends the firmware
+                 * abort and returns at once (rev 5, brcmf_notify_escan_complete order) */
                 if (txid && InterlockedCompareExchange((volatile LONG *)&w->ScanTransaction, -1, (LONG)txid) == (LONG)txid) {
-                    InterlockedExchange(&w->ScanAbortRequested, 1);
+                    BcmBusRequestScanAbort(BcmBusGetContext(Device));
                     InterlockedIncrement(&w->AbortsRunning);
                     found = TRUE;
                 } else {

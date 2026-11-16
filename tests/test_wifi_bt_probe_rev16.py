@@ -48,7 +48,9 @@ class Rev16(unittest.TestCase):
 
     def test_ioctl_reposts_consumed_buffers(self):
         b = body("\nNTSTATUS BcmIoctl(")
-        self.assertIn("BcmPostBuffers(Ctx, 1u << (id - 1), (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));", b)
+        # W2 rev 5: the consumed response buffer and any deferred event buffers go back
+        # through BcmRepostDeferred (BcmPostBuffers under CtrlLock)
+        self.assertIn("BcmRepostDeferred(Ctx, 1u << (id - 1));", b)
         self.assertIn("KeClearEvent(&Ctx->IoctlDone);", b)
 
 

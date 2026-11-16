@@ -247,6 +247,16 @@ void bcm_scan_sm_disarm(bcm_scan_sm *sm)
     sm->cur = 0;
 }
 
+uint16_t bcm_scan_sm_abort(bcm_scan_sm *sm)
+{
+    uint16_t id = sm->cur;
+    if (!id)
+        return 0;
+    sm->host_aborts++;
+    bcm_scan_sm_disarm(sm);
+    return id;
+}
+
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id)
 {

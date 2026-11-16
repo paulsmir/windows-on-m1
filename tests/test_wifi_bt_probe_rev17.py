@@ -17,7 +17,7 @@ class Rev17(unittest.TestCase):
         # W2 split the scan into the shared primitives BcmBusScanPrepare + BcmBusEscanRun
         b = body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRun(_In_ WDFDEVICE")
         seq = ['"scan_ver"', '"event_msgs_ext", zero, 4', "BCM_C_UP", "BCM_C_SET_INFRA",
-               '"mpc", 0', '"escan"', "BcmPostBuffers(Ctx, 0", '"mpc", 1']
+               '"mpc", 0', '"escan"', "BcmRepostDeferred(Ctx, 0)", '"mpc", 1']
         pos = [b.index(t) for t in seq]
         self.assertEqual(pos, sorted(pos))
         self.assertNotIn('"country"', b.split('"escan"')[0].split("scan_ver")[1])
