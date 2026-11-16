@@ -2951,8 +2951,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
                 w->FlowBind[k][1] = 0x7fffffffu;      /* no LINK */
             }
             for (k = 0; k < 8; k++) {                 /* 0.1.33.0: nothing attempted yet */
-                ULONG v = (k == 0 || k == 1 || k == 7) ? 0u : 0xffffffffu;
-                w->KRoam[k] = w->KWnm[k] = w->KArpNd[k] = w->KFakeFrag[k] = w->KJoinPref[k] = w->KWsecGtk[k] = v;
+                ULONG kinit = (k == 0 || k == 1 || k == 7) ? 0u : 0xffffffffu;
+                w->KRoam[k] = w->KWnm[k] = w->KArpNd[k] = w->KFakeFrag[k] = w->KJoinPref[k] = w->KWsecGtk[k] = kinit;
             }
             w->JoinPrefFirstLen = 0xffffffffu;
             for (k = 0; k < 12; k++)                  /* 0.1.31.0: nothing read or written yet */
