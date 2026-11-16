@@ -1880,6 +1880,19 @@ NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw)
     return STATUS_SUCCESS;
 }
 
+/* 0.1.29.0: integer ioctls for the run-time variants (brcmf_fil_cmd_int_get/set) */
+NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw)
+{
+    UCHAR v[4];
+    ULONG rl = 0;
+    NTSTATUS st;
+    v[0] = (UCHAR)*Value; v[1] = (UCHAR)(*Value >> 8); v[2] = (UCHAR)(*Value >> 16); v[3] = (UCHAR)(*Value >> 24);
+    st = BcmIoctl(Ctx, Cmd, v, 4, Set ? NULL : v, Set ? 0 : 4, Fw, &rl);
+    if (!Set && st == STATUS_SUCCESS && !*Fw && rl >= 4)
+        *Value = (ULONG)v[0] | ((ULONG)v[1] << 8) | ((ULONG)v[2] << 16) | ((ULONG)v[3] << 24);
+    return st;
+}
+
 /* 0.1.25.0, PASSIVE: one snapshot per stall episode, indices and counts only.
  * Words: 0 layout 1; 1 ms; 2 TxPosted; 3 TxStatus; 4 RxCmplt; 5 LastTxStatusMs;
  * 6 LastRxMs; 7 Claims; 8 IsrCount (unclaimed); 9 DpcCount; 10 MAILBOXINT; 11 MAILBOXMASK;
@@ -1941,17 +1954,25 @@ static VOID BcmStallSnapshot(_In_ PBCM_BUS Ctx)
     Ctx->StallSnapAtMs = o[1];
 }
 
-VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG posted, status;
+    BOOLEAN episode = FALSE;
     if (!InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
-        return;
+        return FALSE;
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
+        episode = TRUE;
         BcmStallSnapshot(Ctx);
-        BcmWriteReceiptBinary(Device, L"StallSnap", (PVOID)Ctx->StallSnap, (ULONG)sizeof(Ctx->StallSnap));
-        BcmConsoleTail(Device, Ctx, L"FwConsoleStall");   /* 0.1.28.0: redacted text */
+        /* 0.1.29.0: the first episode keeps StallSnap; later ones (after a recovery) go to
+         * StallSnap2, so both survive */
+        BcmWriteReceiptBinary(Device, Ctx->Stall.episodes > 1 ? L"StallSnap2" : L"StallSnap",
+                              (PVOID)Ctx->StallSnap, (ULONG)sizeof(Ctx->StallSnap));
+        BcmConsoleTail(Device, Ctx, Ctx->Stall.episodes > 1 ? L"FwConsoleStall2" : L"FwConsoleStall");
+        Ctx->ConsoleLater = 5;                             /* +5 s tail */
+    } else if (Ctx->ConsoleLater && --Ctx->ConsoleLater == 0) {
+        BcmConsoleTail(Device, Ctx, Ctx->Stall.episodes > 1 ? L"FwConsoleStall2Plus5" : L"FwConsoleStallPlus5");
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
@@ -1986,6 +2007,7 @@ VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
     BcmWriteReceipt(Device, L"StallOutAtSnap", Ctx->Stall.out_at_snap);
     BcmWriteReceipt(Device, L"StallSnapAtMs", Ctx->StallSnap[0] ? Ctx->StallSnapAtMs : 0xffffffffu);
+    return episode;
 }
 
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
@@ -2894,6 +2916,11 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
     {
         UCHAR prm[8 + 76 + 2 * BCM_CHAN_MAX + BCM_SSID_LE_LEN];
         ULONG ncs = BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0;
+        const UINT16 *csl = Ctx->ScanCs;
+        if (ncs && Ctx->ScanOneCs) {
+            csl = &Ctx->ScanOneCs;                /* 0.1.29.0 variant A2: home channel only */
+            ncs = 1;
+        }
         BOOLEAN active = Active && BcmBusCountryApplied(Ctx);
         SIZE_T pl;
         if (Active && !active)
@@ -2903,7 +2930,7 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         BcmWriteReceipt(Device, L"ScanLastActive", active ? 1u : 0u);
         /* 0.1.28.0 (EXP2563): an explicit chanspec list as brcmfmac always sends; the
          * "all channels" form (n = 0) only before the country is applied */
-        pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, Ctx->ScanCs, ncs);
+        pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs);
         Ctx->ScanListLast = ncs;
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
     }

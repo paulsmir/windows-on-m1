@@ -279,6 +279,8 @@ typedef struct BCM_BUS {
     UINT16 ScanCs[BCM_CHAN_MAX];
     ULONG ScanCsN, ScanListLast;
     volatile LONG TxBells;
+    UINT16 ScanOneCs;                  /* 0.1.29.0: non-zero = escan this chanspec only */
+    ULONG ConsoleLater;                /* 0.1.29.0: ticks until the +5 s console tail */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;
@@ -490,7 +492,12 @@ NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec);
 /* 0.1.25.0: read-only WLC_GET_PM (85) */
 NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw);
 /* 0.1.25.0, PASSIVE, once per second: stall detector, snapshot, live receipts */
-VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
+/* 0.1.29.0: one integer ioctl, GET (Set FALSE, *Value out) or SET */
+NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);
+#define BCM_C_GET_SCAN_PASSIVE_TIME 257u   /* brcmf fwil.h */
+#define BCM_C_SET_SCAN_PASSIVE_TIME 258u
+#define BCM_C_SET_PM_IOCTL          86u
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
                         _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
                         _Out_ ULONG *Step, _Out_ LONG *Fw);

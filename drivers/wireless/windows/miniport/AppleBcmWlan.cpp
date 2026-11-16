@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 28u
+#define WLAN_VERSION 29u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -106,7 +106,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 
 enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4,
        WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
-       WLAN_WORK_CHANSPEC = 9 };
+       WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10 };
 
 /* W5 (docs/drivers/wifi-bt/W5_CONNECT.md).  Connection state, owned by the worker; the DPC
  * event hook only reads it and signals LinkEvent / queues LINKDOWN. */
@@ -234,6 +234,14 @@ typedef struct WLAN_CONTEXT {
      * allowed, firmware final, TX posted / statuses before, TX posted / statuses after */
     ULONG ScanRec[8][8];
     volatile LONG ScanAssocRuns;
+    /* 0.1.29.0 run-time variants (device key, read at each scan / connect / stall) */
+    ULONG VarScanAssocMode, VarStallRecover, VarJoinPm;
+    LONG PmWritten;                   /* -1: never written (firmware default) */
+    ULONG PassiveTimeOrig, PassiveTimeSet; /* 0xffffffff: not read / not set */
+    LONG PassiveTimeFw, JoinPmSetFw;
+    ULONG ScanOneCsLast, ScanSkippedAssoc;
+    volatile LONG RecoverRuns, RecoverProbeTicks;
+    ULONG RecoverProbe[8];            /* posted/statuses before, after delete, at +5 s; flow */
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
     volatile LONG ConnListLen;
@@ -514,6 +522,8 @@ static VOID WlanIndicateHeader(_In_ WDFDEVICE Device, _In_ UINT16 IndicationId,
     WifiDeviceReceiveIndication(Device, IndicationId, mem);
     WdfObjectDelete(mem);
 }
+
+static ULONG WlanReadVar(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Max);   /* 0.1.29.0 */
 
 static VOID WlanQueueWork(_In_ WDFDEVICE Device, _In_ ULONG Kind, _In_ ULONG Arg, _In_opt_ const WDI_MESSAGE_HEADER *Hdr)
 {
@@ -807,6 +817,18 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinPmFw", (ULONG)w->JoinPmFw);
     BcmWriteReceiptBinary(Device, L"WlanScanRec", (PVOID)w->ScanRec, (ULONG)sizeof(w->ScanRec));
     BcmWriteReceipt(Device, L"WlanScanAssocRuns", (ULONG)w->ScanAssocRuns);
+    BcmWriteReceipt(Device, L"WlanVarScanAssocMode", w->VarScanAssocMode);
+    BcmWriteReceipt(Device, L"WlanVarStallRecover", w->VarStallRecover);
+    BcmWriteReceipt(Device, L"WlanVarJoinPm", w->VarJoinPm);
+    BcmWriteReceipt(Device, L"WlanPmWritten", (ULONG)w->PmWritten);
+    BcmWriteReceipt(Device, L"WlanJoinPmSetFw", (ULONG)w->JoinPmSetFw);
+    BcmWriteReceipt(Device, L"WlanScanPassiveTimeOrig", w->PassiveTimeOrig);
+    BcmWriteReceipt(Device, L"WlanScanPassiveTimeSet", w->PassiveTimeSet);
+    BcmWriteReceipt(Device, L"WlanScanPassiveTimeFw", (ULONG)w->PassiveTimeFw);
+    BcmWriteReceipt(Device, L"WlanScanOneCsLast", w->ScanOneCsLast);
+    BcmWriteReceipt(Device, L"WlanScanSkippedAssoc", w->ScanSkippedAssoc);
+    BcmWriteReceipt(Device, L"WlanStallRecoverRuns", (ULONG)w->RecoverRuns);
+    BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
@@ -1170,6 +1192,22 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     ULONG i;
     InterlockedExchange(&w->ConnTransaction, (LONG)Work->Hdr.TransactionId);
     InterlockedExchange(&w->ConnJoinedIdx, 0xff);
+    {
+        /* 0.1.29.0 variant C (JoinPm): 2 = PM_FAST before the join, as brcmf_config_dongle
+         * (cfg80211.c 8037-8038); 0 = CAM, written only to undo an earlier 2 so the
+         * default stays the firmware's own (measured 0) */
+        ULONG pm = WlanReadVar(Device, L"JoinPm", 2);
+        if (pm == 1)
+            pm = 0;
+        w->VarJoinPm = pm;
+        if (pm == 2 || (pm == 0 && w->PmWritten == 2)) {
+            LONG pfw = 0;
+            (VOID)BcmBusIntIoctl(bus, BCM_C_SET_PM_IOCTL, TRUE, &pm, &pfw);
+            w->JoinPmSetFw = pfw;
+            if (pfw == 0)
+                w->PmWritten = (LONG)pm;
+        }
+    }
     for (i = 0; c && i < c->NBss; i++) {
         WLAN_CONNECT_BSS *b = &c->Bss[c->Order[i]];     /* 0.1.20.0: reprioritised host entries */
         WDI_ASSOC_STATUS as = WDI_ASSOC_STATUS_FAILURE;
@@ -1322,6 +1360,65 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     WlanCompleteM3(Work->Request, st);
 }
 
+/* PASSIVE, 0.1.29.0: one run-time variant from the device key (where the receipts are),
+ * read at each use so several variants run in one boot; Default when absent or > Max */
+static ULONG WlanReadVar(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Max)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = 0;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return 0;
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > Max)
+        v = 0;
+    WdfRegistryClose(key);
+    return v;
+}
+
+/* PASSIVE (worker), 0.1.29.0 variant A4: the scan times as brcmf_dongle_scantime
+ * (cfg80211.c 6928-6957: CHANNEL 40, UNASSOC 40, PASSIVE 120; we already set the first
+ * two at preinit).  The firmware's own passive time is read once and restored when the
+ * variant is off again, so one boot can alternate. */
+static VOID WlanScanPassiveTime(_In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus, _In_ BOOLEAN Want)
+{
+    ULONG v;
+    LONG fw = 0;
+    if (w->PassiveTimeOrig == 0xffffffffu) {
+        v = 0;
+        if (BcmBusIntIoctl(bus, BCM_C_GET_SCAN_PASSIVE_TIME, FALSE, &v, &fw) == STATUS_SUCCESS && fw == 0)
+            w->PassiveTimeOrig = v;
+        else
+            return;
+    }
+    v = Want ? 120u : w->PassiveTimeOrig;
+    if ((Want && w->PassiveTimeSet == 120u) || (!Want && w->PassiveTimeSet == 0xffffffffu))
+        return;
+    (VOID)BcmBusIntIoctl(bus, BCM_C_SET_SCAN_PASSIVE_TIME, TRUE, &v, &fw);
+    w->PassiveTimeFw = fw;
+    if (fw == 0)
+        w->PassiveTimeSet = Want ? 120u : 0xffffffffu;
+}
+
+/* PASSIVE (worker), 0.1.29.0 variant B: on a stall episode delete the station flowring(s);
+ * the next TX frame asks for a new one (WlanWantFlow), so the probe at +5 s tells whether
+ * a fresh ring is fetched (ring-specific) or not (the whole TX path stopped) */
+static VOID WlanStallRecover(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    RtlFillMemory(w->RecoverProbe, sizeof(w->RecoverProbe), 0xff);
+    w->RecoverProbe[0] = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
+    w->RecoverProbe[1] = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
+    BcmBusDeleteFlows(bus);
+    w->RecoverProbe[2] = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
+    w->RecoverProbe[3] = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
+    InterlockedIncrement(&w->RecoverRuns);
+    InterlockedExchange(&w->RecoverProbeTicks, 5);
+    if (w->TxQueue)
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance asks for a flow */
+}
+
 /* PASSIVE (worker), 0.1.27.0: one record per WDI scan task (counts only) */
 static VOID WlanScanRecord(_In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus, _In_ BOOLEAN Assoc, _In_ ULONG Probe,
                            _In_ ULONG Final, _In_ ULONG TxPosted0, _In_ ULONG TxStatus0)
@@ -1381,7 +1478,22 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             ULONG txp0 = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
             ULONG txs0 = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
             BOOLEAN assoc0 = InterlockedCompareExchange(&w->Associated, 0, 0) != 0;
-            if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
+            /* 0.1.29.0 variant A (ScanAssocMode, only while associated): 0 as before;
+             * 1 no escan, SCAN_COMPLETE with no new entries (Windows keeps its own list);
+             * 2 the home channel only; 3 passive; 4 brcmf_dongle_scantime passive time */
+            ULONG mode = assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0;
+            BOOLEAN probe = work->Arg && mode != 3 ? TRUE : FALSE;
+            w->VarScanAssocMode = mode;
+            if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
+                WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE);
+            if (mode == 1) {
+                final = 0;
+                InterlockedIncrement((volatile LONG *)&w->ScanSkippedAssoc);
+            } else if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
+                bus->ScanOneCs = mode == 2 ? (USHORT)bcm_chanspec_20(
+                    w->JoinBand == WDI_BAND_ID_5000 ? BCM_RB_5G : w->JoinBand == WDI_BAND_ID_6000 ? BCM_RB_6G : BCM_RB_2G,
+                    (uint32_t)w->JoinChannel) : (USHORT)0;
+                w->ScanOneCsLast = bus->ScanOneCs;
                 w->ScanPort = work->Hdr.PortId;
                 InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */
                 InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
@@ -1393,7 +1505,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                      * in the firmware (brcmfmac: one scan_type per request) */
                     LONG a0 = InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0);
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
-                                             work->Arg ? TRUE : FALSE, WlanScanPump, device);
+                                             probe, WlanScanPump, device);
                     if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
                         InterlockedIncrement(&w->ScanDoneActive);
                     else
@@ -1406,9 +1518,10 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 if (final == BCM_SCAN_FINAL_HOST_ABORT)
                     InterlockedExchange(&w->AbortScanFw, (LONG)bus->ScanAbortFwLast);
                 WlanFlushBss(device, TRUE);
+                bus->ScanOneCs = 0;
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
-            WlanScanRecord(w, bus, assoc0, work->Arg ? 1u : 0u, final, txp0, txs0);
+            WlanScanRecord(w, bus, assoc0, (work->Arg ? 1u : 0u) | mode << 8, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
@@ -1468,6 +1581,10 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             break;
         case WLAN_WORK_CHANSPEC:
             WlanReadChanspec(device, work->Arg);
+            break;
+        case WLAN_WORK_RECOVER:
+            if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+                WlanStallRecover(device);
             break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
@@ -2333,7 +2450,33 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
     PWLAN_CONTEXT w = WlanGetContext(device);
     if (InterlockedCompareExchange(&w->LiveStop, 0, 0))
         return;
-    BcmBusLiveTick(device, BcmBusGetContext(device));
+    {
+        PBCM_BUS bus = BcmBusGetContext(device);
+        /* 0.1.29.0 variant B (StallRecover 1): a new stall episode on the associated link
+         * goes to the worker (flow delete waits: PASSIVE, serialised with the tasks) */
+        if (BcmBusLiveTick(device, bus)) {
+            w->VarStallRecover = WlanReadVar(device, L"StallRecover", 1);
+            if (w->VarStallRecover == 1 &&
+                InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+                WlanQueueWork(device, WLAN_WORK_RECOVER, 0, NULL);
+        }
+        if (InterlockedCompareExchange(&w->RecoverProbeTicks, 0, 0) > 0 &&
+            InterlockedDecrement(&w->RecoverProbeTicks) == 0) {
+            KIRQL irql;
+            USHORT f;
+            w->RecoverProbe[4] = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
+            w->RecoverProbe[5] = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
+            KeAcquireSpinLock(&bus->FlowLock, &irql);
+            for (f = 0; f < BCM_FLOW_SLOTS; f++) {
+                if (bcm_flow_is_open(&bus->Flows, f)) {
+                    w->RecoverProbe[6] = f;
+                    w->RecoverProbe[7] = bus->FlowRing[f].w;  /* host w of the new ring */
+                    break;
+                }
+            }
+            KeReleaseSpinLock(&bus->FlowLock, irql);
+        }
+    }
     WlanWriteCounters(device);
     if (!InterlockedCompareExchange(&w->LiveStop, 0, 0))
         (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000));
@@ -2494,6 +2637,9 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         w->JoinPm = w->JoinPmFw = -1;             /* 0.1.25.0: not read yet */
+        w->PmWritten = -1;                        /* 0.1.29.0 */
+        w->PassiveTimeOrig = w->PassiveTimeSet = 0xffffffffu;
+        RtlFillMemory(w->RecoverProbe, sizeof(w->RecoverProbe), 0xff);
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

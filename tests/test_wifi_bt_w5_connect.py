@@ -333,12 +333,12 @@ class W5Connect(unittest.TestCase):
         dd = body(BUS, "static VOID BcmDataDrain(")
         self.assertIn("LastRxMs", dd)
         self.assertIn("LastTxStatusMs", dd)
-        lt = body(BUS, "VOID BcmBusLiveTick(")
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
         self.assertLess(lt.index("bcm_stall_tick("), lt.index("BcmStallSnapshot(Ctx)"))
         for r in ("StallSnap", "MbDsEnterReq", "MbFwHalt", "LastTxStatusMs", "LastRxMs", "LiveDpcCount"):
             self.assertIn(f'L"{r}"', lt)
         cb = body(MP, "VOID WlanEvtLiveTimer(")
-        self.assertIn("BcmBusLiveTick(", cb)
+        self.assertIn("BcmBusLiveTick(device, bus)", cb)
         self.assertIn("WDF_REL_TIMEOUT_IN_MS(1000)", cb)
         self.assertIn("ta.ExecutionLevel = WdfExecutionLevelPassive;", MP)
         rh = body(MP, "NTSTATUS WlanEvtReleaseHardware(")
@@ -375,7 +375,7 @@ class W5Connect(unittest.TestCase):
         self.assertIn("Ctx->TxStatusHist[", dd)
         dpc = body(BUS, "BcmEvtDpc(")
         self.assertIn("ctx->CtrlTypeHist[", dpc)
-        lt = body(BUS, "VOID BcmBusLiveTick(")
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
         for r in ("TxStatusHist", "TxStatusLastNz", "CtrlTypeHist", "EvTypeHist", "DataOtherTypes"):
             self.assertIn(f'L"{r}"', lt)
         self.assertIn("BcmEvHist(Ctx, ev.event_type)", body(BUS, "static VOID BcmScanEvent("))
@@ -386,14 +386,48 @@ class W5Connect(unittest.TestCase):
         # 0.1.28.0 (EXP2563): cfg80211 always hands brcmfmac its enabled channels, so the
         # escan carries an explicit chanspec list; ours comes from the post-country census
         run = body(BUS, "ULONG BcmBusEscanRunEx(")
-        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, Ctx->ScanCs, ncs)", run)
+        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs)", run)
+        self.assertIn("const UINT16 *csl = Ctx->ScanCs;", run)
         self.assertIn("BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0", run)
         cen = body(BUS, "static VOID BcmChanCensus(")
         self.assertLess(cen.index("bcm_chan_census_build("), cen.index("Ctx->ScanCsN = (ULONG)n;"))
         tx = body(BUS, "NTSTATUS BcmTxPost(")
         self.assertLess(tx.index("BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);"), tx.index("InterlockedIncrement(&Ctx->TxBells);"))
-        lt = body(BUS, "VOID BcmBusLiveTick(")
-        self.assertLess(lt.index("BcmStallSnapshot(Ctx)"), lt.index('BcmConsoleTail(Device, Ctx, L"FwConsoleStall")'))
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertLess(lt.index("BcmStallSnapshot(Ctx)"), lt.index('L"FwConsoleStall")'))
+
+    def test_runtime_variants_inert_by_default(self):
+        # 0.1.29.0: variants read from the device key at each use; absent = 0 = as before
+        rv = body(MP, "static ULONG WlanReadVar(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Max)\n{")
+        self.assertIn("PLUGPLAY_REGKEY_DEVICE, KEY_READ", rv)
+        self.assertIn("v = 0;", rv)
+        work = body(MP, "VOID WlanEvtWork(")
+        scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
+        self.assertIn('assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0', scan)
+        self.assertLess(scan.index("if (mode == 1) {"), scan.index("BcmBusEscanRunEx("))
+        self.assertIn("mode == 2 ? (USHORT)bcm_chanspec_20(", scan)
+        self.assertIn("work->Arg && mode != 3", scan)
+        self.assertIn("WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE)", scan)
+        pt = body(MP, "static VOID WlanScanPassiveTime(")
+        self.assertLess(pt.index("BCM_C_GET_SCAN_PASSIVE_TIME"), pt.index("BCM_C_SET_SCAN_PASSIVE_TIME"))
+        self.assertIn("120u", pt)
+        con = body(MP, "static VOID WlanDoConnect(")
+        self.assertIn('WlanReadVar(Device, L"JoinPm", 2)', con)
+        self.assertIn("pm == 2 || (pm == 0 && w->PmWritten == 2)", con)
+        self.assertLess(con.index("BCM_C_SET_PM_IOCTL"), con.index("BcmBusConnect("))
+        cb = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn('WlanReadVar(device, L"StallRecover", 1)', cb)
+        self.assertIn("WLAN_WORK_RECOVER", cb)
+        rc = body(MP, "static VOID WlanStallRecover(")
+        self.assertIn("BcmBusDeleteFlows(bus);", rc)
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertIn('L"StallSnap2"', lt)
+        self.assertIn("Ctx->ConsoleLater = 5;", lt)
+        run = body(BUS, "ULONG BcmBusEscanRunEx(")
+        self.assertIn("csl = &Ctx->ScanOneCs;", run)
+        for r in ("WlanVarScanAssocMode", "WlanVarStallRecover", "WlanVarJoinPm", "WlanStallRecoverProbe",
+                  "WlanScanPassiveTimeOrig", "WlanScanOneCsLast"):
+            self.assertIn(f'L"{r}"', MP)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
