@@ -1,0 +1,36 @@
+// Candidate (not wired into any build): production per-machine data for AppleBcmBt.
+// Follows MAC_ADDRESS_PATH.md "Interface" (Device (BLTH), _ADR 1, _DSD + _DSM); the address
+// property uses the Linux binding name local-bd-address (the doc says local-mac-address).
+// Owner: Mu.  Mu reads the ADT at boot (AppleDTLib) and patches the placeholders:
+//   ADDR  <- /chosen mac-address-bluetooth0 (6 bytes, display order; Windows driver
+//            reverses for HCI).  Must equal /arm-io/bluetooth local-mac-address.
+//   CAL0  <- /arm-io/bluetooth bluetooth-taurus-calibration
+//   CAL1  <- /arm-io/bluetooth bluetooth-taurus-calibration-bf
+//   BOARD <- /arm-io/wlan module-instance
+// Absent ADT data = the property is omitted, never zero-filled (the driver then refuses
+// the radio when the controller reports the chip default address).
+// _DSM UUID is a proposal (fresh uuid4, 2026-11-17); fix it in the shared ACPI HID/UUID
+// registry before Mu uses it.  Not an m1n1 concern (MAC_ADDRESS_PATH.md "Not owned by m1n1").
+
+Scope (\_SB.PCI1.RP00) {
+    Device (BLTH) {
+        Name (_ADR, 0x00000001)                       // bus 1, device 0, function 1
+        Name (_DSD, Package () {
+            ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+            Package () {
+                Package () { "local-bd-address", Package () { 0, 0, 0, 0, 0, 0 } },   // ADDR
+                Package () { "apple,module-instance", "shikoku" },                  // BOARD
+            }
+        })
+        Name (CAL0, Buffer (4688) {})                 // size patched by Mu
+        Name (CAL1, Buffer (4688) {})
+        Method (_DSM, 4, Serialized) {
+            If (Arg0 == ToUUID ("b68c7637-f6a1-4709-9a67-9f23364e6be9")) {
+                If (Arg2 == 0) { Return (Buffer () { 0x07 }) }   // functions 0, 1, 2
+                If (Arg2 == 1) { Return (CAL0) }
+                If (Arg2 == 2) { Return (CAL1) }
+            }
+            Return (Buffer () { 0 })
+        }
+    }
+}
