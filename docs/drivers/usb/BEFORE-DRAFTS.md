@@ -74,15 +74,18 @@ WHY THIS HYPOTHESIS:
 - Hypothesis: with one bus action per `hv_tick` call (start a read, or poll the one in
   flight) the same observation costs at most a few tens of µs per call and leaves the
   CS gate and the display deadline counter at the control values.
-- Single variable vs the current bench m1n1 (RQ-2 line `gpu/rq2-latch-deadline`
-  `4215928f`, 772d2ee7): m1n1 branch `usb/u1b-observe-bench` @ `5974c399` =
-  `4215928f` + six USB commits (state machine/DMA policy, guest policy, AP GPIO filter
-  (not linked), observer, portability, non-blocking observer) + the 0x20 read; no
-  atcphy import, no tps6598x fix.  Built with the bench flags plus
-  `USB_TYPEC_OBSERVE=1`.  Shared files: `Makefile` (flag + 4 objects), `src/hv.c`
-  (include; `hv_usb_observe_prepare()` in `hv_init()` after `usb_hpm_restore_irqs(0)`;
-  `hv_usb_observe_tick()` in `hv_tick()` after `hv_ans_tick()`, both under `#ifdef`),
-  `tests/run_host_tests.sh`.  `tps6598x.c` is untouched.
+- Single variable vs the current bench m1n1 (BENCH-M1N1.json 2026-11-15: `gpu/bench-int`
+  `54c329a4`, macho `6a9c2435`): m1n1 branch `usb/u1b-benchint` @ `ce2861eb` =
+  `54c329a4` + seven USB commits (state machine/DMA policy, guest policy, AP GPIO filter
+  (not linked), observer, portability, non-blocking observer, 0x20 read); no atcphy
+  import, no tps6598x fix.  Built image (night 2026-11-17):
+  `.local/usb-builds/U1b-c98b334c/m1n1-benchint-u1b-c98b334c.macho` sha256
+  `c98b334ce4018add51635bc0bffe6b6152746ae359554613400dd070586299bc`, flags = bench flags
+  + `USB_TYPEC_OBSERVE=1`.  The same tree with the flag off rebuilds the bench macho
+  `6a9c2435` bit for bit, so the image differs from the bench only by the observer.
+  Shared files: `Makefile` (flag + 4 objects), `src/hv.c` (include; `hv_usb_observe_prepare()`
+  in `hv_init()` after `usb_hpm_restore_irqs(0)`; `hv_usb_observe_tick()` in `hv_tick()`
+  after `hv_ans_tick()`, both under `#ifdef`), `tests/run_host_tests.sh`.
 - Worst case per `hv_tick` call (stated before the run): a start = 7 register accesses
   on the I2C block; a poll while busy = 1; the completing poll = 1 + 1 + len (≤ 11, for
   INT_EVENT1); plus the pure-CPU shadow policy on a port's last register.  Expected
@@ -96,8 +99,8 @@ WHY THIS HYPOTHESIS:
   counter equal to the control boots (0).
 - Failure: `call_us max` > 100 µs; any transfer error; any gate miss; a rise of the
   missed-deadline counter; loss of input or network.
-- Recovery: the bench known-good m1n1 + FD (BENCH-M1N1.json `772d2ee7`), nothing else
-  changed.
+- Recovery: the bench pair m1n1 `6a9c2435` + Mu MUCPC001 (BENCH-M1N1.json), nothing
+  else changed.
 
 ## TBX-S0c (owned by USB) — one SSPS 0 to port 1's controller at the proxy
 
