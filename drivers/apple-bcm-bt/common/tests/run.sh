@@ -1,0 +1,18 @@
+#!/bin/sh
+# Host tests of the OS-independent Bluetooth code (drivers/apple-bcm-bt/common).
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+build=$(mktemp -d "${TMPDIR:-/tmp}/bcmbt.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT HUP INT TERM
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -Wno-gnu-zero-variadic-macro-arguments -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    "$here/../bcmbt_ring.c" "$here/../bcmbt_hci.c" "$here/../bcmbt_boot.c" "$here/test_bcmbt.c" \
+    -o "$build/test_bcmbt"
+"$build/test_bcmbt" &
+pid=$!
+( sleep 30; kill -9 "$pid" 2>/dev/null ) &
+watchdog=$!
+status=0
+wait "$pid" || status=$?
+kill "$watchdog" 2>/dev/null || true
+exit "$status"
