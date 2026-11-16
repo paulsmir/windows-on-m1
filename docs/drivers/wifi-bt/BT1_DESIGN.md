@@ -218,8 +218,40 @@ scan, advertising, paging and pairing transmit → B7 needs the user's yes.
 - WDF common buffer landing inside the 1 GiB identity window (Wi-Fi's did).
 - Which bootstage values precede 2 (driver accepts 1 as in-progress).
 - BthX read input as UCHAR vs ULONG (both accepted).
+- HCI opcode table of `bcmbt_policy.c` (Core spec as recalled; not wired).
 - The kernel build was compiled and linked only (r7, 0.0.2.0, commit 2a677cbbb, 0 errors,
   3 analyzer warnings: C6385 ×2 on bounded WCHAR copies, C6101 on a SAL annotation);
   no line of it has executed.  An independent review's findings 1–6 and 8 are fixed in
   0.0.2.0; finding 7 (4378 quirks: filter LE Extended Advertising Report PHY fields,
   suppress MWS Transport Configuration and LE Coded commands, as Linux) is B5 work.
+
+## 13. B5+ design (offline; nothing below is in the 0.0.2.0 package)
+
+**Radio policy (host-tested, not wired).**  `common/bcmbt_policy.c`: in `RECEIVE_ONLY`
+mode every HCI command that transmits or makes the controller answer (inquiry, periodic
+inquiry, page/inquiry scan via Write_Scan_Enable, BR/EDR and LE connection creation,
+remote name request, synchronous connections, legacy/extended/periodic advertising
+enable, active legacy/extended LE scanning, CIS/BIG creation) is refused before the ring
+and BthPort receives the Core-spec response for a refused command (status 0x0C Command
+Disallowed, in Command Status or Command Complete as the command defines).  Disable
+commands and passive LE scanning pass.  Wiring point: `BtBthxIoctl` WRITE_HCI → policy;
+a refusal completes the write successfully and queues the synthesized event in the event
+FIFO.  New `Parameters\RadioPolicy` (default 1 = receive-only until the user's decision
+on transmission); B5 then needs no transmit decision, and B6 (LE passive) runs inside it.
+The opcode table is from the Core specification as recalled → verify before wiring.
+
+**4378 quirks (review finding 7).**  Linux sets `BROKEN_MWS_TRANSPORT_CONFIG`,
+`BROKEN_LE_CODED`, `FIXUP_LE_EXT_ADV_REPORT_PHY` for this chip.  Their exact effect lives in
+Linux `net/bluetooth/hci_event.c` / `hci_sync.c`, which are not in the local tree → listed
+under DOWNLOADS WANTED; implement as an event/command filter next to the policy, with host
+tests built from the Core-spec event layout.
+
+**Adaptive polling.**  `PollMs` 2 fixed now.  Next: 1 ms while any read completed or a
+write was queued in the last 100 ms, 8 ms otherwise; receipts: ticks per state.  Production
+still wants an interrupt (§5).
+
+**Reset recovery.**  Expose `GUID_DEVICE_RESET_INTERFACE_STANDARD` on the child with
+driver-implemented `PlatformLevelDeviceReset` = `BtDeviceStop` (BME off, FLR) + Stage 2–5
+again, so BthPort's radio error recovery works without ACPI `_RST/_PRR`.
+
+**Idle/wake.**  Stays `IsDeviceIdleCapable = FALSE` while polled: there is no wake signal.
