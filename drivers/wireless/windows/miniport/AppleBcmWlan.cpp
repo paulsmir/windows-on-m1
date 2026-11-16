@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 22u
+#define WLAN_VERSION 23u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -225,6 +225,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG Disassociations, LinkDownEvents, RxEapol, ConnectAborts;
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
+    volatile LONG RxHoldOpenEv;      /* 0.1.23.0: event type that opened the last hold (0xff none) */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
@@ -816,6 +817,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanAssocIesStep", (ULONG)w->AssocIesStep);
     BcmWriteReceipt(Device, L"WlanAssocIesFw", (ULONG)w->AssocIesFw);
     BcmWriteReceipt(Device, L"WlanRxEarlyFlushed", (ULONG)w->RxEarlyFlushed);
+    BcmWriteReceipt(Device, L"WlanRxHoldOpenEv", (ULONG)w->RxHoldOpenEv);
     BcmWriteReceipt(Device, L"WlanTxFormat", w->TxFormat);
     BcmWriteReceipt(Device, L"WlanRxFormat", w->RxFormat);
     BcmDataWriteReceipts(Device, BcmBusGetContext(Device));
@@ -843,6 +845,11 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
         if (st == WLAN_CONN_ASSOCIATED && bcm_event_is_roam(Ev->event_type))
             WlanQueueWork(device, WLAN_WORK_CHANSPEC, 1, NULL);
     }
+    /* 0.1.23.0: hold the AP's first EAPOL from the attempt's first association event (the AP
+     * sends M1 before the firmware's SET_SSID; it was dropped by the gate before) */
+    if (st == WLAN_CONN_CONNECTING && bcm_rx_hold_opens(Ev->event_type, Ev->status, Ev->flags) &&
+        InterlockedCompareExchange(&w->RxEarly, 1, 0) == 0)
+        InterlockedExchange(&w->RxHoldOpenEv, (LONG)Ev->event_type);
     cls = bcm_link_class(Ev->event_type, Ev->status, Ev->flags);
     if (cls == BCM_LINK_OTHER)
         return;
@@ -2407,6 +2414,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
+        w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

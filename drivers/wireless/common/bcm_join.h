@@ -215,4 +215,10 @@ size_t bcm_join_order(const int32_t *rssi, const uint32_t *band, size_t n, uint8
 #define BCM_KEY_SLOT_PEER 0x100u
 size_t bcm_teardown_key_slots(int peer_present, uint32_t *slots, size_t cap);
 
+/* 0.1.23.0: the RX hold of a connect attempt opens at its first successful association event
+ * -- ASSOC / REASSOC status 0, LINK with the LINK flag, or SET_SSID status 0 (the old point).
+ * The AP sends EAPOL 1 right after its association response, before the firmware's SET_SSID
+ * (EXP2551: M1 at 94 ms, SET_SSID at 142 ms).  AUTH alone does not open it. */
+int bcm_rx_hold_opens(uint32_t event, uint32_t status, uint32_t flags);
+
 #endif

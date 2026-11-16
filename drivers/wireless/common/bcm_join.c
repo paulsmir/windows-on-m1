@@ -502,3 +502,12 @@ size_t bcm_teardown_key_slots(int peer_present, uint32_t *slots, size_t cap)
         slots[n++] = i;
     return n;
 }
+
+int bcm_rx_hold_opens(uint32_t event, uint32_t status, uint32_t flags)
+{
+    if (event == BCM_E_LINK)
+        return (flags & BCM_EVENT_MSG_LINK) != 0;
+    if (status != 0u)
+        return 0;
+    return event == BCM_E_ASSOC || event == BCM_E_REASSOC || event == BCM_E_SET_SSID;
+}

@@ -305,6 +305,14 @@ class W5Connect(unittest.TestCase):
         self.assertIn('L"WlanKeyFlagsPw"', MP)
         self.assertIn('L"WlanKeyFlagsGrp"', MP)
 
+    def test_rx_hold_from_first_assoc_event(self):
+        # 0.1.23.0: the hold opens before bcm_link_class, at the attempt's first association event
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        i = hook.index("bcm_rx_hold_opens(Ev->event_type, Ev->status, Ev->flags)")
+        self.assertLess(i, hook.index("cls = bcm_link_class("))
+        self.assertIn("st == WLAN_CONN_CONNECTING && bcm_rx_hold_opens(", hook)
+        self.assertIn('L"WlanRxHoldOpenEv"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

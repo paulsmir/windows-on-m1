@@ -411,6 +411,18 @@ int main(void)
         assert(bcm_teardown_key_slots(0, sl, 2) == 0);
     }
 
+    /* 0.1.23.0 (EXP2551: RX M1 at 94 ms, SET_SSID at 142 ms): the RX hold opens at the first
+     * successful association event of the attempt, not only at SET_SSID */
+    {
+        assert(bcm_rx_hold_opens(BCM_E_ASSOC, 0, 0) && bcm_rx_hold_opens(BCM_E_REASSOC, 0, 0));
+        assert(bcm_rx_hold_opens(BCM_E_LINK, 0, BCM_EVENT_MSG_LINK));
+        assert(bcm_rx_hold_opens(BCM_E_SET_SSID, 0, 0));                  /* the old point stays */
+        assert(!bcm_rx_hold_opens(BCM_E_ASSOC, 1, 0) && !bcm_rx_hold_opens(BCM_E_SET_SSID, 3, 0));
+        assert(!bcm_rx_hold_opens(BCM_E_LINK, 0, 0));                      /* link down */
+        assert(!bcm_rx_hold_opens(BCM_E_AUTH, 0, 0));                      /* not associated yet */
+        assert(!bcm_rx_hold_opens(BCM_E_DEAUTH_IND, 0, 0));
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }
