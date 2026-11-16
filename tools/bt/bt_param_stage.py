@@ -122,9 +122,10 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int]) -> st
              f"New-ItemProperty -Path $k -Name PtbPath -PropertyType String -Value '\\??\\{ptb}' -Force | Out-Null"]
     lines += _bytes("FirmwareSha256", bytes.fromhex(FW_SHA))
     lines += _bytes("PtbSha256", bytes.fromhex(PTB_SHA))
-    lines += _bytes("BdAddr", d["bdaddr"])
-    lines += _bytes("CalBlob", d["cal"])
-    lines += _bytes("CalBfBlob", d["cal_bf"])
+    if "bdaddr" in d:   # stages <= 4 never read them; --no-secrets omits them
+        lines += _bytes("BdAddr", d["bdaddr"])
+        lines += _bytes("CalBlob", d["cal"])
+        lines += _bytes("CalBfBlob", d["cal_bf"])
     lines += [f"'FILES fw=' + (Test-Path '{fw}') + ' ptb=' + (Test-Path '{ptb}')",
               "$p=Get-ItemProperty -Path $k",
               "'BT_STAGED stage=' + $p.Stage + ' addr=' + $p.BdAddr.Length + ' cal=' + $p.CalBlob.Length"
@@ -154,6 +155,9 @@ def main(argv=None) -> int:
     e.add_argument("--adt", type=Path, required=True)
     s = sub.add_parser("stage")
     s.add_argument("--stage", type=int, required=True)
+    s.add_argument("--no-secrets", action="store_true",
+                   help="stage only Stage/DMA window/firmware/board (enough for stages 1-4)")
+    s.add_argument("--board", default="shikoku", help="board for --no-secrets (ADT module-instance)")
     c = sub.add_parser("check")
     c.add_argument("paths", nargs="+")
     sub.add_parser("clear")
@@ -163,6 +167,14 @@ def main(argv=None) -> int:
             d = extract(adt_raw.parse(a.adt.read_bytes()))
             save(d)
             print(f"BT_EXTRACT ok addr=6 cal={len(d['cal'])} calbf={len(d['cal_bf'])} board={d['board'].decode()}")
+            return 0
+        if a.cmd == "stage" and a.no_secrets:
+            if a.stage > 4:
+                raise StageError("stages 5-6 need the ADT data: run extract and stage without --no-secrets")
+            board = a.board.encode()
+            if not board.isalnum():
+                raise StageError("board must be alphanumeric")
+            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window()), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":

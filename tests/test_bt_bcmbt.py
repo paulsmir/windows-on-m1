@@ -102,6 +102,10 @@ class Stager(unittest.TestCase):
         self.assertTrue(all("0x" not in l for l in echo))
         with self.assertRaises(st.StageError):
             st.stage_script(d, 7, (0, 1))
+        bare = st.stage_script({"board": b"shikoku"}, 4, (0x100000, 0x3FF00000))
+        self.assertNotIn("BdAddr -PropertyType", bare)
+        self.assertNotIn("CalBlob -PropertyType", bare)
+        self.assertIn("Name Board -PropertyType String -Value 'shikoku'", bare)
 
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}

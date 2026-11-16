@@ -178,10 +178,11 @@ failed step leaves the device started with receipts (`BtStatus`, `BtFailStep`,
 | B1 function visible | 1 | MUCPCWIFI001 gives fn1 two memory resources (32 KiB, 4 MiB) and a GSIV-695 line; config reads work | AppleBcmBt installed on fn1 (no BAR access) | `BtStatus` 2, `MemResources` 2, `Bar0Length` 0x8000, `Bar2Length` 0x400000, `PciVenDev` 0x5f6914e4, `PciIntPin` 2, `IntVector` = 695's vector, Wi-Fi unchanged | Code 12/28/10, wrong lengths, no interrupt resource | `pnputil /remove-device` + `/delete-driver`; no reboot |
 | B2 BAR + config | 2 | FLR, vendor config windows and posted BAR reads work for fn1; OTP reads `s=B1`, `V=u` | Stage 1 → 2 | `FlrStatus` 0, `CfgWindowWrites` 1, `OtpStatus` 0, `OtpStepping` 'b1', `OtpVendor` 'u', `Bootstage0` 0, `Rti0` 0, Wi-Fi unchanged | SError/bugcheck, all-ones reads, OTP malformed, Wi-Fi drop | Stage 1 + restart device; bugcheck → one reboot of the same profile |
 | B3 firmware load | 3 | fn1 DMA through SID 1 works: the chip fetches the image and boots, then reads the context | Stage 2 → 3 (+ firmware files staged) | `FirmwareVerdict` 3, `BootMs` < 5000, `Rti1Ms`, `Rti2Ms` < 1000, `PeripheralInfoBytesWritten` > 0, DART error 0 | timeout, bootstage ≠ 2, DART fault, buffer outside window | Stage 2 + restart (FLR on release) |
-| B4 first HCI | 4 | rings open and the vendor setup is accepted | Stage 3 → 4 (+ ptb, calibration, address staged) | `RingsOpened` 10, `SetupSteps` 25, `SetupLastHciStatus` 0, `BdAddrDecision` 0/1, `HciVersion`, `Manufacturer` 15 (Broadcom) | control ack timeout, HCI status ≠ 0, address refused | Stage 3 + restart |
-| B5 radio visible | 5 | BthPort/BthMini load on the child and see a radio | Stage 4 → 5 | child Code 0 (bth.inf), Settings shows Bluetooth, `ChildStatus` 0, `PollTicks` grows, `BadEntries` 0 | child Code 28/10, BthPort fails init (HCI errors in receipts) | Stage 4 + restart |
-| B6 receive | 5 | LE passive scan receives advertisements | Windows LE passive watcher (no transmit) | `EventsRx` grows, advertisement count > 0 | no reports | none needed |
-| B7 pairing | 5 | a paired LE device exchanges ACL | user decision (first transmit) | pairing completes, `AclRx/AclTx` grow | | |
+| B4 first HCI | 4 | rings open and the booted firmware answers one HCI command | Stage 3 → 4 | `RingsOpened` 10, `HciCommandsSent` 1, `VersionHciStatus` 0, `Manufacturer` 15 | control ack timeout, no Command Complete | Stage 3 + restart |
+| B4b vendor setup | 5 | the chip accepts calibration, PTB and the platform address | Stage 4 → 5 (+ ptb, calibration, address staged) | `SetupSteps` 25, `SetupLastHciStatus` 0, `BdAddrDecision` 0/1 | HCI status ≠ 0, address refused | Stage 4 + restart |
+| B5 radio visible | 6 | BthPort/BthMini load on the child and see a radio | Stage 5 → 6 | child Code 0 (bth.inf), Settings shows Bluetooth, `ChildStatus` 0, `PollTicks` grows, `BadEntries` 0 | child Code 28/10, BthPort fails init (HCI errors in receipts) | Stage 5 + restart |
+| B6 receive | 6 | LE passive scan receives advertisements | Windows LE passive watcher (no transmit) | `EventsRx` grows, advertisement count > 0 | no reports | none needed |
+| B7 pairing | 6 | a paired LE device exchanges ACL | user decision (first transmit) | pairing completes, `AclRx/AclTx` grow | | |
 
 B1–B4 run in one guest session with `pnputil /restart-device` between stages: **0 extra
 boots** if done in the Wi-Fi bench guest; a bugcheck costs one bounded reboot.
@@ -217,5 +218,8 @@ scan, advertising, paging and pairing transmit → B7 needs the user's yes.
 - WDF common buffer landing inside the 1 GiB identity window (Wi-Fi's did).
 - Which bootstage values precede 2 (driver accepts 1 as in-progress).
 - BthX read input as UCHAR vs ULONG (both accepted).
-- The kernel build was compiled and linked only (r6, commit 2b383c25a, 0 errors, 2
-  analyzer warnings on bounded WCHAR copies); no line of it has executed.
+- The kernel build was compiled and linked only (r7, 0.0.2.0, commit 2a677cbbb, 0 errors,
+  3 analyzer warnings: C6385 ×2 on bounded WCHAR copies, C6101 on a SAL annotation);
+  no line of it has executed.  An independent review's findings 1–6 and 8 are fixed in
+  0.0.2.0; finding 7 (4378 quirks: filter LE Extended Advertising Report PHY fields,
+  suppress MWS Transport Configuration and LE Coded commands, as Linux) is B5 work.

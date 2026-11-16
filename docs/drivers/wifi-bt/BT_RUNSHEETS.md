@@ -10,18 +10,22 @@ entry (ID assigned by the bench owner when it runs), written before and after th
 609a98bc), Mu **MUCPCWIFI001** (FD fd94b781…), AppleBcmWlan as the Wi-Fi line left it.
 No new m1n1 or Mu image.  BT steps run only when the Wi-Fi line yields the guest.
 
-**Package.**  `AppleBcmBt 0.0.1.0`, commit 2b383c25a, builder
-`APPLE AGX\active\wifibt-build\btbt-20261116T233721Z-r6`, local copy
-`.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.1.0-2b383c25a/` (unsigned):
+**Package.**  `AppleBcmBt 0.0.2.0`, commit 2a677cbbb, builder
+`APPLE AGX\active\wifibt-build\btbt-20261116T234626Z-r7`, local copy
+`.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.2.0-2a677cbbb/` (unsigned):
 
 | File | SHA-256 |
 |---|---|
-| AppleBcmBt.sys | fae28dcf2cf576b1a3846ebfc91c47aa27f4b403272166c8520a1890d5b29c37 |
-| AppleBcmBt.inf | cc8e95cdd3bab17e1c5f5beab4f8bd3a2c361661d90470609d4c063c128af607 |
-| applebcmbt.cat | eb93860d8d28ef1429faf938b5ca5bf179cd00da7b803a9b5a53d1a0c3a38aab |
+| AppleBcmBt.sys | 9148e0282bfb6d2281ea2aa2670522989d41c18a7437cb25a4abb33c5dc5dab2 |
+| AppleBcmBt.inf | 31b5f918b0de08bd7e44e6cb99df5b1ccfb6e966922bfe5bae9456af161dbb19 |
+| applebcmbt.cat | 97723b56a8fcaa371585fc8e93054e1513af748266ad596d208a5b18f5f63786 |
 
 Sign with the bench test certificate 35F48BAE (same procedure as the Wi-Fi packages,
 re-run inf2cat first); record the signed hashes in the experiment entry.
+
+**Stages of 0.0.2.0** (`Parameters\Stage`): 1 = B1, 2 = B2, 3 = B3, 4 = B4 (rings + one HCI
+command), 5 = B4b vendor setup (not tonight), 6 = Windows stack (B5, not tonight).  The
+bench sets at most Stage 4 tonight.
 
 **Commands (guest, elevated SSH).**
 ```
@@ -34,18 +38,38 @@ Stage and data: `tools/bt/bt_param_stage.py extract --adt <dump>` once on the Ma
 then `bt_param_stage.py stage --stage N` (ssh stdin only).  After every run:
 `bt_param_stage.py check <evidence dir>` must exit 0 before anything is committed.
 
-**Wi-Fi unchanged check (every sheet).**  The Wi-Fi line's standard post-step check:
-association state and one ping to the gateway, Wi-Fi receipts unchanged, m1n1 log with no
-new SError / DART error lines.
+**Bench conditions (architect, 2026-11-17).**  Runs after the current Wi-Fi series, with
+Wi-Fi **disconnected** (AppleBcmWlan loaded, not associated).  AppleBcmProbe is **not**
+staged together with AppleBcmBt, so nothing else matches `DEV_5F69`.
 
-**Precondition for B1.**  If `pnputil /enum-devices` shows AppleBcmProbe bound to fn1
-after AppleBcmBt is added, AppleBcmBt's `CC_0280` hardware ID did not outrank it
-(BT1_DESIGN §12): stop, record it, and ask the Wi-Fi line to stage a probe INF without
-`DEV_5F69` (do not edit their package here).
+**Wi-Fi function check (every sheet, before and after).**  fn0 devnode Code 0 with the same
+driver and package; AppleBcmWlan receipts unchanged apart from counters; m1n1 log with no
+new SError, DART error or APCIE link/PERST lines; `RID2SID` and the DMA-window line unchanged.
 
-**Rollback (every sheet).**  `pnputil /remove-device "<instance>"`, `pnputil /delete-driver
-oemNN.inf /uninstall`, `bt_param_stage.py clear`, rescan.  fn1 returns to Code 28 /
-probe.  Nothing persistent outside the BT service key.  Bugcheck → collect the dump first,
+**RISK — what must NOT happen to the Wi-Fi function (shared chip, port and DART).**
+- No reset of the common PCIe port: no PERST#, no secondary-bus reset, no link retrain, no
+  root-port config write.  AppleBcmBt writes only fn1's own config space; its only reset is
+  an FLR of fn1 (Stage ≥ 2), requested from pci.sys.
+- No shared-DART teardown or remap: AppleBcmBt never touches the DART, RID2SID, the DMA
+  window or the APCIE port registers (all m1n1-owned).
+- No interrupt on the shared line: fn1 INTx stays disabled (Command bit 10) in every stage,
+  so GSIV 695 carries fn0 only.
+- Abort criterion: if fn0 changes state (Code ≠ 0, a Wi-Fi receipt reports a bus error) or
+  m1n1 logs any of the lines above, stop at once, collect evidence, roll back AppleBcmBt and
+  return the bench to the launch-wifi boot.
+
+**No transmission in any stage.**  B1–B3 send no HCI at all.  B4 is the first and only HCI
+exchange tonight; nothing in B1–B4 sends inquiry, page, LE scan (passive or active),
+advertising or a connection command, and the Windows Bluetooth stack is not started
+(Stage ≤ 4 creates no child device).  See B4 for its exact command list.
+
+**Precondition for B1.**  `pnputil /enum-devices /deviceid "PCI\VEN_14E4&DEV_5F69" /drivers`
+must show no driver other than AppleBcmBt for fn1.  If AppleBcmProbe is bound, stop and
+record it (BT1_DESIGN §12); do not edit the Wi-Fi package here.
+
+**Rollback (every sheet).**  `pnputil /remove-device "<instance>"` (release turns bus
+mastering off and FLRs fn1 when DMA was ever enabled), `pnputil /delete-driver
+oemNN.inf /uninstall`, `bt_param_stage.py clear`, rescan.  fn1 returns to Code 28.  Nothing persistent outside the BT service key.  Bugcheck → collect the dump first,
 then one bounded reboot of the same profile (AGENTS R60 rule for the series).
 
 ---
@@ -107,29 +131,34 @@ WHY THIS HYPOTHESIS:
 - **Recovery:** Stage 2 + restart (release does bus-master off + FLR).
 - **Next if pass:** B4.
 
-## B4 — rings and first HCI (Stage 4)
+## B4 — rings and one HCI command (Stage 4)
 
 WHY THIS HYPOTHESIS:
 1. B3's RTI 2 means the control ring is live (Asahi: "control ring is ready").
 2. Ring layouts equal Asahi's packed structs byte for byte (host test with a packed mirror)
-   and the open order is Asahi's.
-3. The calibration blobs and PTB are the ones this chip ran under macOS.
+   and the open order is Asahi's (4 completion rings, then 6 transfer rings).
+3. Read_Local_Version_Information needs no patch or calibration: a firmware that has
+   booted answers it, so the reply isolates the transport from the vendor setup.
 
-- **Prerequisite:** `bt_param_stage.py stage --stage 4` (adds BdAddr, CalBlob, CalBfBlob).
 - **Single variable:** `Stage` 3 → 4, restart fn1.
-- **Expected:** `RingsOpened` 10, `SetupPlanStatus` 0, `SetupCalBf` 1, `SetupSteps` 25,
-  `SetupLastHciStatus` 0, `BdAddrDecision` 0 or 1 (+ `BdAddrMatchesPlatform`),
-  `HciVersion`, `LmpSubversion`, `Manufacturer` 15, `BtStatus` 18, `BadEntries` 0.  No
-  radio transmission: setup, address and version commands do not transmit.
-- **Failure:** `BtFailStep` 14 (a control ack timed out: record `RingsOpened`), 15 (vendor
-  command rejected: `SetupStep`, `SetupLastOpcode`, `SetupLastHciStatus`), 16 (address
-  refused), 17.
-- **Recovery:** Stage 3 + restart.
-- **Next if pass:** B5 (Stage 5, Windows stack) — needs the decision on page scan (report,
-  USER DECISIONS).
+- **Exactly what is sent:** 10 control-ring messages (create ring; not HCI), then **one** HCI
+  command, `Read_Local_Version_Information` (opcode 0x1001, no parameters), and its Command
+  Complete event.  No calibration, PTB, address, reset, scan, inquiry, page, advertising or
+  connection command; the Windows Bluetooth stack is not started.
+- **Expected:** `RingsOpened` 10, `HciCommandsSent` 1, `VersionHciStatus` 0, `HciVersion`,
+  `LmpVersion`, `LmpSubversion` recorded, `Manufacturer` 15 (Broadcom), `BtStatus` 17,
+  `BtFailStep` 0, `UnexpectedEventsB4` recorded.  Wi-Fi function check passes.
+- **Failure:** `BtFailStep` 14 (a control ack timed out: record `RingsOpened`), 17 (no
+  Command Complete within 5 s or status ≠ 0), `BadEntries` > 0, any RISK line.
+- **Recovery:** Stage 3 + restart, or the rollback.
+- **Next if pass:** B4b (Stage 5: calibration 21 commands, PTB 3, Read_BD_ADDR, address) —
+  a later session; still no transmission.
 
 ## Boot and operator estimate
 
 B1→B4: one guest session, four `restart-device` cycles, ~20 min, **0 extra boots** and no
-operator action if the Wi-Fi guest is up with pinned SSH.  Worst case one bugcheck reboot
+operator action if the Wi-Fi guest is up with pinned SSH.  Stages 1–4 use only the BT
+firmware files (B3) and no ADT data: stage them with
+`bt_param_stage.py stage --stage N --no-secrets --board shikoku` (no ADT extract, no
+address or calibration enters the guest tonight).  Worst case one bugcheck reboot
 per failing step (B2 posted path, B3 DMA are the plausible ones).
