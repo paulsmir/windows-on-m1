@@ -1696,21 +1696,27 @@ VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
     }
 }
 
+#define BCM_ASSOC_INFO_MAX 512u   /* WL_ASSOC_INFO_MAX: the firmware's assoc_info is larger than {req_len, resp_len} */
+
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
-                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen)
+                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
+                        _Out_ ULONG *Step, _Out_ LONG *Fw)
 {
-    UCHAR ai[8];
+    UCHAR ai[BCM_ASSOC_INFO_MAX];
     uint32_t rq = 0, rs = 0;
-    LONG fw = 0;
     ULONG rl = 0;
     *ReqLen = *RespLen = 0;
-    if (BcmGetVarBuf(Ctx, "assoc_info", ai, 8, &fw, &rl) != STATUS_SUCCESS || fw || rl < 8 ||
+    *Step = 1;
+    if (BcmGetVarBuf(Ctx, "assoc_info", ai, sizeof(ai), Fw, &rl) != STATUS_SUCCESS || *Fw || rl < 8 ||
         bcm_assoc_info_parse(ai, 8, ReqCap < RespCap ? ReqCap : RespCap, &rq, &rs) != 0)
         return STATUS_UNSUCCESSFUL;
-    if (rq && (BcmGetVarBuf(Ctx, "assoc_req_ies", Req, rq, &fw, &rl) != STATUS_SUCCESS || fw))
+    *Step = 2;
+    if (rq && (BcmGetVarBuf(Ctx, "assoc_req_ies", Req, rq, Fw, &rl) != STATUS_SUCCESS || *Fw))
         return STATUS_UNSUCCESSFUL;
-    if (rs && (BcmGetVarBuf(Ctx, "assoc_resp_ies", Resp, rs, &fw, &rl) != STATUS_SUCCESS || fw))
+    *Step = 3;
+    if (rs && (BcmGetVarBuf(Ctx, "assoc_resp_ies", Resp, rs, Fw, &rl) != STATUS_SUCCESS || *Fw))
         return STATUS_UNSUCCESSFUL;
+    *Step = 0;
     *ReqLen = rq;
     *RespLen = rs;
     return STATUS_SUCCESS;

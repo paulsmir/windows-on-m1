@@ -163,6 +163,38 @@ class W5Connect(unittest.TestCase):
         self.assertIn("ULONG skip = w->BeaconHeader == BCM_BEACON_FULL ? 24u : 0u;", a)
         self.assertIn("&capInfo, &bies, &bieLen) >= 0;", a)
 
+    def test_adapter_link_state(self):
+        # EXP2539: association succeeded, M1 delivered, Windows never queued a TX packet; the
+        # miniport had never called NetAdapterSetLinkState ("calls NetAdapterSetLinkState when
+        # starting a net adapter, before it calls NetAdapterStart", Learn).  0.1.16.0:
+        # disconnected before start, connected after a successful association result,
+        # disconnected when the peer is dropped.
+        ca = body(MP, "NTSTATUS WlanEvtCreateAdapter(")
+        self.assertLess(ca.index("WlanSetLink(adapter, FALSE"), ca.index("status = NetAdapterStart(adapter);"))
+        cn = body(MP, "static VOID WlanDoConnect(")
+        i = cn.index("InterlockedExchange(&w->Associated, 1);")
+        self.assertLess(cn.index("WlanIndicateAssocResult(Device"), cn.index("WlanSetLink(w->Adapter, TRUE"))
+        self.assertLess(cn.index("WlanSetLink(w->Adapter, TRUE"), i)
+        dp = body(MP, "static VOID WlanDropPeer(")
+        self.assertIn("WlanSetLink(w->Adapter, FALSE", dp)
+        sl = body(MP, "static VOID WlanSetLink(")
+        self.assertIn("NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&ls);", sl)
+        self.assertIn("MediaConnectStateConnected", sl)
+        self.assertIn("NetAdapterSetLinkState(Adapter, &ls);", sl)
+        self.assertEqual(MP.count("NetAdapterSetLinkState("), 1)
+        self.assertIn('L"WlanLinkState"', MP)
+
+    def test_assoc_info_buffer(self):
+        # brcmf_get_assoc_ies reads assoc_info into WL_ASSOC_INFO_MAX (512); the firmware's
+        # assoc_info is larger than {req_len, resp_len}, so an 8-byte GET is refused
+        # (EXP2539: no response IEs, WlanJoinPhyIes 4)
+        a = body(BUS, "NTSTATUS BcmBusAssocIes(")
+        self.assertIn("UCHAR ai[BCM_ASSOC_INFO_MAX];", a)
+        self.assertIn('BcmGetVarBuf(Ctx, "assoc_info", ai, sizeof(ai), Fw, &rl)', a)
+        self.assertIn("#define BCM_ASSOC_INFO_MAX 512u", BUS)
+        self.assertIn('L"WlanAssocIesStep"', MP)
+        self.assertIn('L"WlanAssocIesFw"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

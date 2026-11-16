@@ -429,7 +429,9 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
  * and the shared ioctl request/response buffers.  Key: a built brcmf_wsec_key_le (164 B),
  * zeroed by the caller.
  * Disconnect: C_DISASSOC {reason, peer}.  DeleteFlows: every open flowring.
- * AssocIes: assoc_info, assoc_req_ies, assoc_resp_ies (IEs only). */
+ * AssocIes: assoc_info (into a 512-byte buffer as brcmfmac, WL_ASSOC_INFO_MAX),
+ * assoc_req_ies, assoc_resp_ies (IEs only); Step 1/2/3 = which GET failed (0 ok), Fw its
+ * firmware status. */
 NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
                        _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
@@ -440,7 +442,8 @@ VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
 /* the firmware's current chanspec (GET "chanspec"): after link-up, the bandwidth it negotiated */
 NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec);
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
-                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen);
+                        _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
+                        _Out_ ULONG *Step, _Out_ LONG *Fw);
 /* W3 gate: TRUE only when the configured country was SET and read back exactly. */
 BOOLEAN BcmBusCountryApplied(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 15u
+#define WLAN_VERSION 16u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -222,6 +222,8 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
+    volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
+    volatile LONG AssocIesStep, AssocIesFw;
     ULONG TxFormat;                  /* Parameters WlanTxFormat: 0 802.11 (default), 1 auto, 2 Ethernet */
     ULONG RxFormat;                  /* Parameters WlanRxFormat: 0 802.11+SNAP (default), 1 Ethernet */
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
@@ -780,6 +782,10 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinBand", (ULONG)w->JoinBand);
     BcmWriteReceipt(Device, L"WlanJoinChanspec", (ULONG)w->JoinChanspec);
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
+    BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
+    BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
+    BcmWriteReceipt(Device, L"WlanAssocIesStep", (ULONG)w->AssocIesStep);
+    BcmWriteReceipt(Device, L"WlanAssocIesFw", (ULONG)w->AssocIesFw);
     BcmWriteReceipt(Device, L"WlanRxEarlyFlushed", (ULONG)w->RxEarlyFlushed);
     BcmWriteReceipt(Device, L"WlanTxFormat", w->TxFormat);
     BcmWriteReceipt(Device, L"WlanRxFormat", w->RxFormat);
@@ -960,6 +966,26 @@ static VOID WlanRxKick(_In_ PWLAN_CONTEXT w)
         NetRxQueueNotifyMoreReceivedPacketsAvailable(w->RxQueue);
 }
 
+/* PASSIVE: the NetAdapter media state.  Learn (NetAdapterSetLinkState): the client "calls
+ * NetAdapterSetLinkState when starting a net adapter, before it calls NetAdapterStart" and
+ * again when the link changes.  Disconnected at start, connected after a successful
+ * association result, disconnected when the peer is dropped (EXP2539: never set -> M1
+ * delivered, Windows queued no TX). */
+static VOID WlanSetLink(_In_opt_ NETADAPTER Adapter, _In_ BOOLEAN Connected, _In_ PWLAN_CONTEXT w)
+{
+    NET_ADAPTER_LINK_STATE ls;
+    if (!Adapter)
+        return;
+    if (Connected)
+        NET_ADAPTER_LINK_STATE_INIT(&ls, 866700000ull, MediaConnectStateConnected, MediaDuplexStateFull,
+                                    NetAdapterPauseFunctionTypeUnsupported, NetAdapterAutoNegotiationFlagNone);
+    else
+        NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&ls);
+    NetAdapterSetLinkState(Adapter, &ls);
+    InterlockedExchange(&w->LinkState, Connected ? 2 : 1);
+    InterlockedIncrement(&w->LinkSets);
+}
+
 /* PASSIVE: remove the peer's state (W5 note 2): keys, flowrings, the TX gate */
 static VOID WlanDropPeer(_In_ WDFDEVICE Device)
 {
@@ -969,6 +995,7 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     LONG fw = 0;
     ULONG i;
     InterlockedExchange(&w->Associated, 0);
+    WlanSetLink(w->Adapter, FALSE, w);
     WlanRxFlushPending(Device);
     if (BcmBusCountryApplied(bus)) {
         /* pairwise (peer) and the group slots 1..3: wsec_key with length 0 */
@@ -1071,8 +1098,14 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                     InterlockedExchange(&w->JoinBand, (LONG)b->Band);
                     if (BcmBusGetChanspec(bus, &fcs) == STATUS_SUCCESS)
                         InterlockedExchange(&w->JoinChanspec, (LONG)fcs);
-                    if (req && resp)
-                        (VOID)BcmBusAssocIes(bus, req, WLAN_ASSOC_IES_MAX, &reqLen, resp, WLAN_ASSOC_IES_MAX, &respLen);
+                    if (req && resp) {
+                        ULONG aiStep = 0;
+                        LONG aiFw = 0;
+                        (VOID)BcmBusAssocIes(bus, req, WLAN_ASSOC_IES_MAX, &reqLen, resp, WLAN_ASSOC_IES_MAX, &respLen,
+                                             &aiStep, &aiFw);
+                        InterlockedExchange(&w->AssocIesStep, (LONG)aiStep);
+                        InterlockedExchange(&w->AssocIesFw, aiFw);
+                    }
                 } else {
                     as = cls == BCM_LINK_NONET ? WDI_ASSOC_STATUS_UNREACHABLE : WDI_ASSOC_STATUS_FAILURE;
                     ihv = 0x200 | (ULONG)cls;                   /* 0x200 = timeout / abort */
@@ -1089,6 +1122,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                                 reqLen ? req : NULL, reqLen, respLen ? resp : NULL, respLen);
         if (as == WDI_ASSOC_STATUS_SUCCESS) {
             InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);
+            WlanSetLink(w->Adapter, TRUE, w);                   /* media connected, then TX gate */
             InterlockedExchange(&w->Associated, 1);            /* W4 TX gate (W3 still applies) */
             WlanRxKick(w);                                      /* held EAPOL, after the result */
             done = NDIS_STATUS_SUCCESS;
@@ -2079,6 +2113,7 @@ NTSTATUS WlanEvtCreateAdapter(_In_ WDFDEVICE Device, _Inout_ NETADAPTER_INIT *Ad
     BcmWriteReceipt(Device, L"WlanAdapterInit", (ULONG)status);
     if (!NT_SUCCESS(status))
         return status;
+    WlanSetLink(adapter, FALSE, w);                          /* before NetAdapterStart */
     status = NetAdapterStart(adapter);
     BcmWriteReceipt(Device, L"WlanAdapterStart", (ULONG)status);
     if (NT_SUCCESS(status))
