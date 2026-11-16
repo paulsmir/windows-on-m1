@@ -272,7 +272,7 @@ the stage-2 verdict.
 
 Every stage: preregistered `investigation/EXPERIMENTS.md` entry, single
 variable, hash-recorded artifacts, known-good recovery (current Mu/m1n1 and
-no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`.
+no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`; filled run sheets with artifact hashes: `RUNSHEETS.md`.
 
 | Stage | Change | Smallest falsifiable checkpoint | Recovery |
 | --- | --- | --- | --- |

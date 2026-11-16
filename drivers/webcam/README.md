@@ -1,15 +1,19 @@
 # AppleIsp — Apple ISP built-in camera (offline; first machine J313)
 
-Design: `docs/drivers/webcam/DESIGN.md`. Experiments: `docs/drivers/webcam/EXPERIMENTS_BEFORE.md`.
-**Nothing here has been built with the WDK or run on hardware.**
+Design: `docs/drivers/webcam/DESIGN.md`. Hardware run order with artifact
+hashes: `docs/drivers/webcam/RUNSHEETS.md` (drafts: `EXPERIMENTS_BEFORE.md`).
+**Built and signed (stages 0/1/2), never run on hardware.**
 
 | Path | Status |
 | --- | --- |
-| `protocol/` | portable C11, host-tested (`tests/test_apple_isp_protocol.py`) |
-| `acpi/<MACHINE>AppleIsp.asl.inc` | generated per machine, iasl-clean, not included by Mu yet |
-| `windows/` | AVStream skeleton, never compiled |
+| `protocol/` | portable C11, host-tested (`tests/test_apple_isp_protocol.py`), also compiled into the driver and the Mu DXE |
+| `acpi/<MACHINE>AppleIsp.asl.inc` | generated per machine, iasl-clean, built into the Mu candidate `MUISP001` |
+| `m1n1/hv_camera_isp_<machine>.generated.h` | generated route/ADT-check header for the m1n1 candidate |
+| `mu/mu-camera-isp.patch` | Mu candidate (`AispCameraAcpiDxe`, `J313_CAMERA_ISP` flag, default off) |
+| `windows/` | AVStream driver, WDK 26100 ARM64 build, 0 warnings incl. code analysis |
+| `tools/aisp_capture.cpp` | Media Foundation capture probe for CAM-E4 |
 
-Regenerate the ACPI devices after editing any `config/<machine>-isp.json`:
+Regenerate the ACPI/m1n1/test contract after editing any `config/<machine>-isp.json`:
 
 ```bash
 python3 tools/generate_isp_contract.py
@@ -19,31 +23,38 @@ python3 tools/generate_isp_contract.py
 cd tests && python3 -m unittest test_apple_isp_protocol test_apple_isp_contract
 ```
 
-## Build recipe (builder PC, not run)
+## Build recipe (builder PC)
 
 Pinned WDK 10.0.26100 with the ARM64 `WindowsKernelModeDriver10.0` toolset,
-same as AppleAns. Persistent tree, changed files only (builder layout
-`C:\Users\pauls\APB12E~1\active`), then on the builder:
+same as AppleAns. Copy the changed files into the persistent tree (builder
+layout `C:\Users\pauls\APB12E~1\active`; tar with `COPYFILE_DISABLE=1`), then:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File drivers\webcam\windows\build-offline.ps1 -Stage 0
 ```
 
-Outputs `drivers\webcam\windows\out\stage<N>\ARM64\Release\AppleIsp.{sys,inf,cat}`
-and prints their SHA-256. Signing: the existing project signer, as for AppleAns
-(`drivers/storage/appleans/windows/sign-offline.ps1` pattern); never a new
-certificate. Expected first-build risks: MSVC `/W4 /WX` on C11 designated
-initializers in `pin.c` and non-constant aggregate initializers in `hw.c`
-(C4204), `KSDATARANGE` being a union under `_MSC_VER`.
+Stages 1 and 2 use `-Stage 1|2`. Each stage gets its own DriverVer
+`0.1.<stage>.0`, which matches the `.sys` VERSIONINFO. Sign the `.sys` and
+the Inf2Cat `10_NI_ARM64` catalog with the trusted AppleAns test certificate
+`35F48BAE`; never create a new certificate. After WSL use, run
+`sudo fstrim -av`. The capture probe is built in a `vcvarsamd64_arm64.bat`
+shell:
+
+```bat
+cl /nologo /W4 /WX /EHsc /O2 /DUNICODE /D_UNICODE aisp_capture.cpp /Fe:aisp-capture.exe
+```
+
+Current signed set: `.local/experiments/webcam-pkg-37ad361a/` (SHA256SUMS).
 
 ## Install recipe (bench guest, after the GPU gate, per preregistered run)
 
-Prerequisites per stage (DESIGN.md §6): stage 0 needs the Mu image with the
-ACPI include and boot patch; stage 2 needs the m1n1 AIC 246/251 routes.
+Prerequisites per stage: stage 0 and above need the Mu camera image.
+Stage 2 interrupts need the m1n1 routes image (A).
 
 ```powershell
 pnputil /add-driver AppleIsp.inf /install
 pnputil /enum-devices /instanceid "ACPI\APPL0004\0" /properties
+reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
 ```
 
 Rollback (exact package):
@@ -53,27 +64,32 @@ pnputil /remove-device "ACPI\APPL0004\0"
 pnputil /delete-driver oem<N>.inf /uninstall /force
 ```
 
-## Mu integration (not done here; Mu is a separate repository)
+## Mu candidate (MUISP001)
 
-1. `DSDT.asl`: `Include ("J313AppleIsp.asl.inc")` once, inside `\_SB`, copied
-   from `drivers/webcam/acpi/` by the build (never hand-edited).
-2. Boot patch before installing the DSDT: read `/arm-io/isp`
-   `segment-ranges` (two entries: phys, iova, remap, size) and the system
-   firmware version with `AppleDTLib`; replace each `IPAT` sentinel QWord
-   exactly once inside the `ICFG` buffer (`patch_aml` in `tools/generate_isp_contract.py` is the
-   reference algorithm and its test); if the ISP node is absent, leave the
-   sentinels — the driver then fails closed.
-3. The binary DSDT gate should assert one `APPL0004` and zero surviving
-   sentinels, like `tools/verify_apple_input_acpi_aml.py`.
+Apply `mu/mu-camera-isp.patch` to a MUCPC001 clone with
+`sed 's#MUCPC001/work/mu/##; s#MUISP001/work/mu/##' | patch -p0`. The patch adds:
 
-## m1n1 integration (not done here)
+- the `AispCameraAcpiDxe` driver. At ReadyToBoot it finds the camera SSDT
+  through `EFI_ACPI_SDT_PROTOCOL`, reads `/arm-io/isp` `segment-ranges` and
+  `/chosen` `firmware-version`, fills the seven ICFG sentinels with
+  `aisp_icfg_patch` (all-or-nothing), and reinstalls the table;
+- the `J313_CAMERA_ISP` flag;
+- the SSDT entry in the Kbd-Cam table INF.
 
-1. Stage 2 prerequisite: register `{.hw_irq = 246, .vintid = 246, .level = true}`
-   and `{.hw_irq = 251, .vintid = 251, .level = true}` for the Windows launch
-   (`src/hv_irq_routes.c`), with a host test like the AGX G2 routes.
-2. Stage 1a, only if stage 1 shows DART faults or a silent firmware: call
-   `dapf_init("/arm-io/dart-isp", 5)` on the Windows launch path, as
-   `kboot_boot` does for Linux (the Asahi driver relies on it).
+`AcpiPlatformDxe` is not touched. With the flag off, the build is
+byte-identical to bench MUCPC001 (`d9fe3a34`). Build-info:
+`.local/experiments/MUISP001/mu-build-info.json`.
+
+## m1n1 candidate (cec68a61, base 54c329a4)
+
+- `HV_CAMERA_ISP=1` checks the ADT `interrupts` of `/arm-io/isp` and
+  `/arm-io/dart-isp` against the generated contract and routes AIC 246/251
+  (level) to the same vINTIDs.
+- `HV_CAMERA_ISP_DAPF=1` calls `dapf_init("/arm-io/dart-isp", 5)`, as
+  `kboot_boot` does for Linux.
+
+Both flags are off by default. Host test: `hv_camera_isp_test`. Build-info:
+`.local/experiments/m1n1-webcam-cec68a61/m1n1-build-info.json`.
 
 ## Calibration file (optional, stage 4)
 
