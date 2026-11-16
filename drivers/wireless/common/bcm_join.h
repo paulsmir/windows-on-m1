@@ -287,4 +287,9 @@ typedef struct bcm_roamneed {
 } bcm_roamneed;
 int bcm_roamneed_sample(bcm_roamneed *r, int32_t rssi, uint32_t tx, uint32_t failed, uint32_t now_ms);
 
+/* The key counter of one SET_ADD / SET_DELETE_CIPHER_KEYS element: a delete counts as a
+ * delete whatever its result; an add counts as an add or an add failure. */
+enum { BCM_KEYOUT_DEL = 0, BCM_KEYOUT_ADD = 1, BCM_KEYOUT_ADD_FAIL = 2 };
+int bcm_key_outcome(int is_delete, int ok);
+
 #endif

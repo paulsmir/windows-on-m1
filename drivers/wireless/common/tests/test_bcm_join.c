@@ -535,6 +535,14 @@ int main(void)
         assert(r.indicated == 2);
     }
 
+    /* review fix: which key counter a key operation increments (KeysAddFail = failed adds only) */
+    {
+        assert(bcm_key_outcome(1, 1) == BCM_KEYOUT_DEL);
+        assert(bcm_key_outcome(1, 0) == BCM_KEYOUT_DEL);       /* a delete is never an add failure */
+        assert(bcm_key_outcome(0, 1) == BCM_KEYOUT_ADD);
+        assert(bcm_key_outcome(0, 0) == BCM_KEYOUT_ADD_FAIL);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

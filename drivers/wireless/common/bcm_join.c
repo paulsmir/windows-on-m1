@@ -676,3 +676,10 @@ int bcm_roamneed_sample(bcm_roamneed *r, int32_t rssi, uint32_t tx, uint32_t fai
     r->indicated++;
     return why;
 }
+
+int bcm_key_outcome(int is_delete, int ok)
+{
+    if (is_delete)
+        return BCM_KEYOUT_DEL;
+    return ok ? BCM_KEYOUT_ADD : BCM_KEYOUT_ADD_FAIL;
+}

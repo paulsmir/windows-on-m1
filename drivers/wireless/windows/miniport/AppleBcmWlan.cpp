@@ -1726,10 +1726,20 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             BcmBusSetKey(bus, kb, &fw) != STATUS_SUCCESS)
             st = NDIS_STATUS_FAILURE;
         RtlSecureZeroMemory(kb, sizeof(kb));
-        if (e->Delete)
+        /* review fix (0.1.33.0 dangling else): the counter comes from bcm_key_outcome, so
+         * KeysAddFail counts failed adds only */
+        switch (bcm_key_outcome(e->Delete ? 1 : 0, st == NDIS_STATUS_SUCCESS ? 1 : 0)) {
+        case BCM_KEYOUT_DEL:
             InterlockedIncrement(&w->KeysDel);
-        else if (st == NDIS_STATUS_SUCCESS)
+            break;
+        case BCM_KEYOUT_ADD:
             InterlockedIncrement(&w->KeysAdd);
+            break;
+        case BCM_KEYOUT_ADD_FAIL:
+        default:
+            InterlockedIncrement(&w->KeysAddFail);
+            break;
+        }
         if (!e->Delete && !e->HasPeer && st == NDIS_STATUS_SUCCESS && w->VarWsecAfterGtk == 1) {
             /* 0.1.33.0 D6, brcmf_cfg80211_add_key for a non-ext key: GET wsec, SET wsec | AES */
             ULONG ws = WlanGetU32(bus, "wsec");
@@ -1738,8 +1748,6 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             if (ws != 0xffffffffu && WlanSetU32(bus, "wsec", ws | 0x4u, &w->KWsecGtk[2]))
                 w->KWsecGtk[7]++;
         }
-        else
-            InterlockedIncrement(&w->KeysAddFail);
     }
     if (k) {
         RtlSecureZeroMemory(k, sizeof(*k));
