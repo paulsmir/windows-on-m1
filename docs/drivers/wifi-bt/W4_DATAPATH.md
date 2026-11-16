@@ -94,14 +94,23 @@ tests prove every offset with `offsetof` on mirrored structs, as for escan.
 | NetAdapter TX/RX queues, demux, packet return order, exemption handling, frame conversion calls | miniport | logic via common pieces |
 | backpressure | flow queue HIGH/LOW (1024 / 768) as brcmfmac; ring full → stop Advance and wait for TX_STATUS; NetAdapter notification re-armed on completion | common counters + miniport |
 
-**DMA.**
-- TX fragments: the NetAdapter logical addresses, with the TX DMA capability from our WDF
-  DMA enabler (32-bit profile).  Each address is checked against the G3c window before
-  posting; a fragment outside it is dropped and counted, never posted.
-- RX buffers: driver-managed, from a dedicated pool common buffer, for example 768 × 2 KiB
-  (1.5 MiB) inside the window, so no RX address can be outside it.
-- Peak DMA memory: about 1.5 MiB RX + 96 KiB flowrings + the existing 0x49000.  The window
-  is 1 GiB.
+**DMA** (corrected in 4b, 448dcd918):
+- **TX is copied.** The first design used NetAdapter fragment logical addresses with a
+  window check. But the guest has 6.88 GB of RAM and the DART window is 1 GiB, so most OS
+  packet buffers would lie outside it and be dropped. Instead, every frame is copied into a
+  bounce slot (512 × 2 KiB) inside the data buffer, and the slot address is window-checked
+  again in `BcmTxPost`. This needs no DMA mapping, and the 802.11 header is parsed from
+  contiguous memory.
+- **RX buffers are driver-managed**, from the pool (640 × 2 KiB) inside the window. They are
+  posted 64 bytes into each buffer, so the 802.3 → 802.11 + SNAP rewrite happens in place in
+  that headroom. They come back through `EvtReturnRxBuffer` (return context = buffer + 1).
+- Data buffer: RX pool + 4 flowring slots + TX pool ≈ 2.4 MiB, one 32-bit common buffer,
+  bounded to the staged window at start (EXP2527: inside it at 0x3FC80000).
+- Frame format: the WDK packet layout has `NetPacketLayer2TypeIeee80211`, which supports
+  native 802.11 on the WiFiCx data path. RX packets are marked with it; TX frame-class
+  counters confirm the format on the first data boot.
+- **No transmission before association:** TX is dropped, never posted, while `Associated` is
+  0. Only W5 sets it; static test `test_wifi_bt_w4_miniport`.
 
 **IRQL.**
 - TX Advance (NetAdapter) runs at DISPATCH and writes TX_POSTs under a per-flow spinlock.
