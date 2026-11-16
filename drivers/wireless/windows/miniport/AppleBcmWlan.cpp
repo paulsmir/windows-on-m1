@@ -171,6 +171,7 @@ typedef struct WLAN_QUEUE {
     volatile LONG Notify;
 } WLAN_QUEUE, *PWLAN_QUEUE;
 static WDFDEVICE g_WlanDevice;       /* one device (EvtReturnRxBuffer gets only the adapter) */
+static const UCHAR g_Fifo2Prio[4] = {0, 1, 4, 6};   /* a priority that maps to each FIFO (prio2fifo) */
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_QUEUE, WlanQueueGetContext)
 
 extern "C" DRIVER_INITIALIZE DriverEntry;
@@ -934,8 +935,6 @@ static VOID WlanReturnAll(_In_ PWLAN_QUEUE Q, _In_ BOOLEAN Ignore)
     pr->BeginIndex = pr->NextIndex = pr->EndIndex;
     fr->BeginIndex = fr->NextIndex = fr->EndIndex;
 }
-
-static const UCHAR g_Fifo2Prio[4] = {0, 1, 4, 6};
 
 /* DISPATCH (bus DPC): one TX_STATUS; PktCtx = gen << 16 | (packet index + 1) */
 static VOID WlanTxStatusHook(_In_opt_ PVOID HookCtx, _In_opt_ PVOID PktCtx, _In_ USHORT FlowId, _In_ USHORT Status)
