@@ -360,6 +360,28 @@ class W5Connect(unittest.TestCase):
         for r in ("MbDsAckSent", "MbDsAckFail"):
             self.assertIn(f'L"{r}"', BUS)
 
+    def test_scan_writes_no_mpc_as_brcmfmac(self):
+        # 0.1.27.0 (EXP2562): brcmf_do_escan / brcmf_notify_escan_complete touch mpc only via
+        # brcmf_scan_config_mpc, i.e. with BRCMF_FEAT_QUIRK_NEED_MPC (feature.c: chip 4329);
+        # an escan on the associated interface must not toggle mpc 0 -> 1
+        run = body(BUS, "ULONG BcmBusEscanRunEx(")
+        self.assertNotIn('"mpc"', run)
+        self.assertIn('"escan"', run)
+
+    def test_scan_stall_receipts(self):
+        # 0.1.27.0: TX status value histogram, control-ring message types, event types,
+        # and one record per WDI scan task with the associated flag and TX counters
+        dd = body(BUS, "static VOID BcmDataDrain(")
+        self.assertIn("Ctx->TxStatusHist[", dd)
+        dpc = body(BUS, "BcmEvtDpc(")
+        self.assertIn("ctx->CtrlTypeHist[", dpc)
+        lt = body(BUS, "VOID BcmBusLiveTick(")
+        for r in ("TxStatusHist", "TxStatusLastNz", "CtrlTypeHist", "EvTypeHist", "DataOtherTypes"):
+            self.assertIn(f'L"{r}"', lt)
+        self.assertIn("BcmEvHist(Ctx, ev.event_type)", body(BUS, "static VOID BcmScanEvent("))
+        self.assertIn("WlanScanRecord(", MP)
+        self.assertIn('L"WlanScanRec"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

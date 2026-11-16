@@ -16,8 +16,9 @@ class Rev17(unittest.TestCase):
     def test_order(self):
         # W2 split the scan into the shared primitives BcmBusScanPrepare + BcmBusEscanRun
         b = body("NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE") + body("ULONG BcmBusEscanRunEx(_In_ WDFDEVICE")
+        # 0.1.27.0: no mpc around the escan (brcmf_scan_config_mpc: NEED_MPC quirk, 4329 only)
         seq = ['"scan_ver"', '"event_msgs_ext", zero, 4', "BCM_C_UP", "BCM_C_SET_INFRA",
-               '"mpc", 0', '"escan"', "BcmRepostDeferred(Ctx, 0)", '"mpc", 1']
+               '"escan"', "BcmRepostDeferred(Ctx, 0)"]
         pos = [b.index(t) for t in seq]
         self.assertEqual(pos, sorted(pos))
         self.assertNotIn('"country"', b.split('"escan"')[0].split("scan_ver")[1])

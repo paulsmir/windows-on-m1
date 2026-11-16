@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 26u
+#define WLAN_VERSION 27u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -230,6 +230,10 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxHoldOpenEv;      /* 0.1.23.0: event type that opened the last hold (0xff none) */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
+    /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
+     * allowed, firmware final, TX posted / statuses before, TX posted / statuses after */
+    ULONG ScanRec[8][8];
+    volatile LONG ScanAssocRuns;
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
     volatile LONG ConnListLen;
@@ -801,6 +805,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinChanspec", (ULONG)w->JoinChanspec);
     BcmWriteReceipt(Device, L"WlanJoinPm", (ULONG)w->JoinPm);
     BcmWriteReceipt(Device, L"WlanJoinPmFw", (ULONG)w->JoinPmFw);
+    BcmWriteReceiptBinary(Device, L"WlanScanRec", (PVOID)w->ScanRec, (ULONG)sizeof(w->ScanRec));
+    BcmWriteReceipt(Device, L"WlanScanAssocRuns", (ULONG)w->ScanAssocRuns);
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
@@ -1316,6 +1322,24 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
     WlanCompleteM3(Work->Request, st);
 }
 
+/* PASSIVE (worker), 0.1.27.0: one record per WDI scan task (counts only) */
+static VOID WlanScanRecord(_In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus, _In_ BOOLEAN Assoc, _In_ ULONG Probe,
+                           _In_ ULONG Final, _In_ ULONG TxPosted0, _In_ ULONG TxStatus0)
+{
+    ULONG n = (ULONG)InterlockedCompareExchange(&w->ScanTasks, 0, 0);
+    ULONG *e = w->ScanRec[n % 8u];
+    e[0] = n;
+    e[1] = Assoc ? 1u : 0u;
+    e[2] = Probe;
+    e[3] = Final;
+    e[4] = TxPosted0;
+    e[5] = TxStatus0;
+    e[6] = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
+    e[7] = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
+    if (Assoc)
+        InterlockedIncrement(&w->ScanAssocRuns);
+}
+
 /* PASSIVE worker: tasks in arrival order; counters after every run. */
 VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
 {
@@ -1354,6 +1378,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
         case WLAN_WORK_SCAN: {
             ULONG final = 0xffffffffu;
             BOOLEAN aborted = FALSE;
+            ULONG txp0 = (ULONG)InterlockedCompareExchange(&bus->TxPosted, 0, 0);
+            ULONG txs0 = (ULONG)InterlockedCompareExchange(&bus->TxStatus, 0, 0);
+            BOOLEAN assoc0 = InterlockedCompareExchange(&w->Associated, 0, 0) != 0;
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
                 w->ScanPort = work->Hdr.PortId;
                 InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */
@@ -1381,6 +1408,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 WlanFlushBss(device, TRUE);
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
+            WlanScanRecord(w, bus, assoc0, work->Arg ? 1u : 0u, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */

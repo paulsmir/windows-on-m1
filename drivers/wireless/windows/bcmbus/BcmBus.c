@@ -966,6 +966,12 @@ VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx)
 /* DISPATCH_LEVEL (DPC): every firmware event.  While no escan is armed an
  * ESCAN_RESULT is only counted (bcm_scan_sm idle path, as brcmfmac's "scan not ready");
  * while armed, an event carrying an earlier scan's sync_id is dropped (W2 rev 4). */
+/* 0.1.27.0: every parsed firmware event by type (BCM_EV_HIST - 1 = that type or above) */
+static VOID BcmEvHist(_In_ PBCM_BUS Ctx, _In_ ULONG Type)
+{
+    InterlockedIncrement(&Ctx->EvTypeHist[Type < BCM_EV_HIST - 1u ? Type : BCM_EV_HIST - 1u]);
+}
+
 static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *Buf, _In_ ULONG Len)
 {
     bcm_event ev;
@@ -975,6 +981,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     int rc, act;
     if (!InterlockedCompareExchange(&Ctx->ScanActive, 0, 0)) {
         if (bcm_event_parse(Buf, Len, &ev) == 0) {
+            BcmEvHist(Ctx, ev.event_type);
             InterlockedIncrement(&Ctx->EvWhileIdle);
             InterlockedExchange(&Ctx->EvIdleLastType, (LONG)ev.event_type);
             if (Ctx->EventHook)
@@ -986,6 +993,8 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     }
     Ctx->ScanEvents++;
     rc = bcm_event_parse(Buf, Len, &ev);
+    if (rc == 0)
+        BcmEvHist(Ctx, ev.event_type);
     if (rc != 0) {
         Ctx->ScanParseErrors++;
         BcmScanParseReject(Ctx, (ULONG)(-rc), Buf, Len, NULL, NULL, 0);
@@ -1300,7 +1309,11 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 else
                     BcmDataReturnRx(Ctx, buf);
             }
-        } else if (d.msgtype == BCM_MSG_TX_STATUS) {
+        } else if (d.msgtype != BCM_MSG_TX_STATUS) {
+            InterlockedIncrement(&Ctx->DataOtherTypes);          /* 0.1.27.0 */
+            InterlockedExchange(&Ctx->DataOtherTypeLast, (LONG)d.msgtype);
+        }
+        if (d.msgtype == BCM_MSG_TX_STATUS) {
             void *pkt = NULL;
             KIRQL irql;
             int rc;
@@ -1324,8 +1337,12 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
             } else {
                 InterlockedIncrement(&Ctx->TxStatus);
                 InterlockedExchange(&Ctx->LastTxStatusMs, (LONG)BcmTraceMs(Ctx));
-                if (d.tx_status)
+                if (d.tx_status) {
                     InterlockedIncrement(&Ctx->TxStatusNonZero);
+                    /* 0.1.27.0: the value brcmfmac ignores, as a histogram (15 = >= 15) */
+                    InterlockedIncrement(&Ctx->TxStatusHist[d.tx_status < 15u ? d.tx_status : 15u]);
+                    InterlockedExchange(&Ctx->TxStatusLastNz, (LONG)d.tx_status);
+                }
                 if (ek)
                     BcmBusTrace(Ctx, BCM_KT_TX_STATUS, ek & 0x7fu, d.tx_status);
                 if (Ctx->TxStatusHook)
@@ -1949,6 +1966,12 @@ VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"MbDsEnterLastMs", Ctx->MbDsEnterLastMs);
     BcmWriteReceipt(Device, L"MbDsAckSent", (ULONG)InterlockedCompareExchange(&Ctx->MbDsAckSent, 0, 0));
     BcmWriteReceipt(Device, L"MbDsAckFail", (ULONG)InterlockedCompareExchange(&Ctx->MbDsAckFail, 0, 0));
+    BcmWriteReceiptBinary(Device, L"TxStatusHist", (PVOID)Ctx->TxStatusHist, (ULONG)sizeof(Ctx->TxStatusHist));
+    BcmWriteReceipt(Device, L"TxStatusLastNz", (ULONG)InterlockedCompareExchange(&Ctx->TxStatusLastNz, 0, 0));
+    BcmWriteReceiptBinary(Device, L"CtrlTypeHist", (PVOID)Ctx->CtrlTypeHist, (ULONG)sizeof(Ctx->CtrlTypeHist));
+    BcmWriteReceiptBinary(Device, L"EvTypeHist", (PVOID)Ctx->EvTypeHist, (ULONG)sizeof(Ctx->EvTypeHist));
+    BcmWriteReceipt(Device, L"DataOtherTypes", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypes, 0, 0));
+    BcmWriteReceipt(Device, L"DataOtherTypeLast", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypeLast, 0, 0));
     BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
     BcmWriteReceipt(Device, L"StallOutAtSnap", Ctx->Stall.out_at_snap);
     BcmWriteReceipt(Device, L"StallSnapAtMs", Ctx->StallSnap[0] ? Ctx->StallSnapAtMs : 0xffffffffu);
@@ -2144,6 +2167,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         bcm_mb_completion d;
         bcm_mb_decode(ctx->CbVa + bcm_mb_ring_read_slot(cc), &d);
         InterlockedIncrement(&ctx->D2hItems);
+        InterlockedIncrement(&ctx->CtrlTypeHist[d.msgtype < 31u ? d.msgtype : 31u]);   /* 0.1.27.0 */
         if (d.msgtype == BCM_MSG_IOCTL_CMPLT) {
             ctx->Ioctl = d;
             KeSetEvent(&ctx->IoctlDone, IO_NO_INCREMENT, FALSE);
@@ -2827,10 +2851,9 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
     LARGE_INTEGER t0, delay, zeroWait;
     if (!io)
         return 0xffffffffu;
-    /* brcmf_do_escan: mpc 0, escan, mpc 1 after the final status */
-    n = bcm_iovar_build_u32(io, cap, "mpc", 0);
-    st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
-    BcmStepReceipt(Device, L"MpcOffWait", L"MpcOffFw", st, fw);
+    /* 0.1.27.0 (EXP2562): no mpc around the escan.  brcmf_do_escan and
+     * brcmf_notify_escan_complete go through brcmf_scan_config_mpc, which writes mpc only
+     * with BRCMF_FEAT_QUIRK_NEED_MPC (feature.c: chip 4329); mpc 1 stays from preinit */
     Ctx->ScanFinal = 0xffffffffu;
     Ctx->ScanEndId = 0xffffffffu;
     Ctx->ScanEndDataLen = 0;
@@ -2923,9 +2946,6 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
     }
     BcmWriteReceipt(Device, L"ScanMs", BcmMsSince(t0));
     BcmRepostDeferred(Ctx, 0);
-    n = bcm_iovar_build_u32(io, cap, "mpc", 1);
-    st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
-    BcmStepReceipt(Device, L"MpcOnWait", L"MpcOnFw", st, fw);
 
     RtlSecureZeroMemory(io, cap);
     ExFreePoolWithTag(io, BCM_TAG);
