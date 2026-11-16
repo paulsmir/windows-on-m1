@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * W5 association primitives, OS-independent and host-tested.  Behaviour reference (ported,
+ * not copied; ISC licence, Broadcom + Asahi Linux / Daniel Berlin for the versioned join):
+ *   join_param.c  brcmf_get_struct_for_connect_v0/v1, brcmf_joinscan_set_common_v0v1_params,
+ *                 brcmf_get_join_from_ext_join_v0/v1 (BRCMF_C_SET_SSID fallback);
+ *   feature.c     join_ver / wlc_ver -> join version;
+ *   fwil_types.h  brcmf_ssid_le, brcmf_join_scan_params_le, brcmf_assoc_params[_v1]_le,
+ *                 brcmf_ext_join_params[_v1]_le, brcmf_join_params[_v1], brcmf_wsec_key_le;
+ *   cfg80211.c    brcmf_is_linkup / brcmf_is_linkdown / brcmf_is_nonetwork (in that order),
+ *                 brcmf_get_assoc_ies (assoc_info), send_key_to_dongle (pend_8021x drain),
+ *                 brcmf_set_key_mgmt (RSN MFPR/MFPC).
+ */
+#ifndef BCM_JOIN_H
+#define BCM_JOIN_H
+
+#include "bcm_types.h"
+
+#define BCM_SSID_MAX            32u
+#define BCM_ASSOC0_BASE         12u   /* offsetof(brcmf_assoc_params_le, chanspec_list) */
+#define BCM_ASSOC1_BASE         16u   /* offsetof(brcmf_assoc_params_v1_le, chanspec_list) */
+#define BCM_EXTJOIN0_BASE       68u   /* ssid 36 + join scan 20 + assoc 12 */
+#define BCM_EXTJOIN1_BASE       76u   /* version/pad 4 + ssid 36 + scan 20 + assoc v1 16 */
+#define BCM_JOIN0_BASE          48u   /* ssid 36 + assoc 12 */
+#define BCM_JOIN1_BASE          52u   /* ssid 36 + assoc v1 16 */
+#define BCM_JOIN_ACTIVE_MS      320u  /* BRCMF_SCAN_JOIN_ACTIVE_DWELL_TIME_MS */
+#define BCM_JOIN_PASSIVE_MS     400u
+#define BCM_JOIN_PROBE_MS       20u
+
+#define BCM_WSEC_KEY_LEN        164u  /* sizeof(struct brcmf_wsec_key_le) */
+#define BCM_WSEC_KEY_MAX        32u   /* WLAN_MAX_KEY_LEN */
+#define BCM_CRYPTO_ALGO_AES_CCM 4u
+#define BCM_KEY_PRIMARY         (1u << 1)   /* BRCMF_PRIMARY_KEY */
+
+/* firmware event codes (fweh.h) */
+#define BCM_E_SET_SSID          0u
+#define BCM_E_AUTH              3u
+#define BCM_E_DEAUTH            5u
+#define BCM_E_DEAUTH_IND        6u
+#define BCM_E_ASSOC             7u
+#define BCM_E_REASSOC           9u
+#define BCM_E_DISASSOC_IND      12u
+#define BCM_E_LINK              16u
+#define BCM_EVENT_MSG_LINK      0x01u
+#define BCM_E_STATUS_NO_NETWORKS 3u
+
+/* ext join (the "join" iovar payload) for version 0 or 1: SSID, BSSID (NULL = broadcast),
+ * one chanspec (0 = none: default dwell, chanspec_num 0).  Returns the length or 0. */
+size_t bcm_extjoin_build(uint8_t *out, size_t cap, uint32_t ver, const uint8_t *ssid, size_t ssid_len,
+                         const uint8_t bssid[6], uint16_t chanspec);
+/* BRCMF_C_SET_SSID params {ssid, assoc} copied from an ext join of the same version.
+ * Note: brcmfmac's v1 fallback copies only the v0 assoc size; this copies the v1 struct. */
+size_t bcm_join_from_ext(uint8_t *out, size_t cap, uint32_t ver, const uint8_t *ext, size_t ext_len);
+/* has_join_ver: the join_ver iovar answered (major = its join_ver_major); otherwise
+ * has_wlc: wlc_ver answered with wlc major/minor.  Returns 0 / 1, or -1 for an unknown
+ * join_ver major (refuse; never guess a layout). */
+int bcm_join_version(int has_join_ver, uint32_t join_major, int has_wlc, uint32_t wlc_major, uint32_t wlc_minor);
+
+/* struct brcmf_wsec_key_le.  key NULL / len 0 = delete.  ea NULL = zero (group / default
+ * key).  Returns BCM_WSEC_KEY_LEN or 0.  The caller zeroes out after the ioctl. */
+size_t bcm_wsec_key_build(uint8_t *out, size_t cap, uint32_t index, const uint8_t *key, size_t len,
+                          uint32_t algo, uint32_t flags, const uint8_t ea[6], uint32_t rxiv_hi,
+                          uint16_t rxiv_lo, uint32_t iv_initialized);
+/* WDI receive sequence count (little-endian PN bytes, >= 6) -> rxiv {hi = PN[47:16], lo =
+ * PN[15:0]}; anything shorter -> 0/0. */
+void bcm_rsc_split(const uint8_t *rsc, size_t len, uint32_t *hi, uint16_t *lo);
+
+/* RSN IE for WPA2-PSK, group CCMP, pairwise CCMP, capabilities 0 (no MFP).  22 bytes or 0. */
+size_t bcm_rsn_ie_psk_ccmp(uint8_t *out, size_t cap);
+/* MFP of an RSN IE (element id 0x30 included): 0 none, 1 capable (MFPC), 2 required (MFPR),
+ * -1 malformed / truncated before the capabilities. */
+int bcm_rsn_mfp(const uint8_t *ie, size_t len);
+
+enum { BCM_LINK_OTHER = 0, BCM_LINK_UP = 1, BCM_LINK_DOWN = 2, BCM_LINK_NONET = 3 };
+/* brcmfmac order: linkup (SET_SSID status 0), linkdown (DEAUTH, DEAUTH_IND, DISASSOC_IND,
+ * LINK without the LINK flag), nonetwork (LINK + NO_NETWORKS, SET_SSID status != 0). */
+uint32_t bcm_link_class(uint32_t event, uint32_t status, uint32_t flags);
+
+/* assoc_info {le32 req_len, le32 resp_len}: 0 with both <= max, else -1. */
+int bcm_assoc_info_parse(const uint8_t *buf, size_t len, uint32_t max, uint32_t *req_len, uint32_t *resp_len);
+
+/* EAPOL TX drain (brcmfmac pend_8021x_cnt): posts of EtherType 0x888E and their completions. */
+typedef struct bcm_eapol_pend {
+    uint32_t pending, posted, done, underflow;
+} bcm_eapol_pend;
+void bcm_eapol_init(bcm_eapol_pend *p);
+/* returns 1 when the post was EAPOL (the caller tags the packet so its TX status calls done) */
+int bcm_eapol_on_post(bcm_eapol_pend *p, uint16_t ethertype);
+void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol);
+
+#endif

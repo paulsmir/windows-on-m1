@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: MIT */
+/* Host test of bcm_join.c (W5 rung 5a): join parameter layouts v0/v1 and the SET_SSID
+ * fallback, wsec_key, the PSK-CCMP RSN IE, brcmfmac's link-event classification, assoc_info,
+ * join version selection, the EAPOL pending counter.  Layouts are checked against mirrors
+ * of fwil_types.h with offsetof. */
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../bcm_join.h"
+
+/* fwil_types.h mirrors (natural alignment, as the firmware's) */
+struct m_ssid { uint32_t len; uint8_t ssid[32]; };
+struct m_scan { uint8_t scan_type; uint8_t pad[3]; uint32_t nprobes, active, passive, home; };
+struct m_assoc0 { uint8_t bssid[6]; uint16_t bssid_cnt; uint32_t chanspec_num; uint16_t list[1]; };
+struct m_assoc1 { uint16_t version, flags; uint8_t bssid[6]; uint16_t bssid_cnt; uint32_t chanspec_num; uint16_t list[1]; };
+struct m_ext0 { struct m_ssid ssid; struct m_scan scan; struct m_assoc0 assoc; };
+struct m_ext1 { uint16_t version; uint16_t pad; struct m_ssid ssid; struct m_scan scan; struct m_assoc1 assoc; };
+struct m_join0 { struct m_ssid ssid; struct m_assoc0 assoc; };
+struct m_join1 { struct m_ssid ssid; struct m_assoc1 assoc; };
+struct m_key {
+    uint32_t index, len; uint8_t data[32]; uint32_t pad_1[18]; uint32_t algo, flags; uint32_t pad_2[3];
+    uint32_t iv_initialized, pad_3; struct { uint32_t hi; uint16_t lo; } rxiv; uint32_t pad_4[2]; uint8_t ea[6];
+};
+
+static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
+
+int main(void)
+{
+    static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
+    static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    uint8_t b[512], f[512];
+    size_t n, m;
+
+    /* sizes and offsets from the mirrors */
+    assert(sizeof(struct m_ssid) == 36 && sizeof(struct m_scan) == 20);
+    assert(offsetof(struct m_assoc0, list) == BCM_ASSOC0_BASE && offsetof(struct m_assoc1, list) == BCM_ASSOC1_BASE);
+    assert(offsetof(struct m_ext0, assoc) + BCM_ASSOC0_BASE == BCM_EXTJOIN0_BASE);
+    assert(offsetof(struct m_ext1, assoc) + BCM_ASSOC1_BASE == BCM_EXTJOIN1_BASE);
+    assert(offsetof(struct m_join0, assoc) + BCM_ASSOC0_BASE == BCM_JOIN0_BASE);
+    assert(offsetof(struct m_join1, assoc) + BCM_ASSOC1_BASE == BCM_JOIN1_BASE);
+    assert(offsetof(struct m_key, ea) + 6 <= BCM_WSEC_KEY_LEN && sizeof(struct m_key) == BCM_WSEC_KEY_LEN);
+
+    /* ext join v0, one chanspec (brcmf_get_struct_for_connect_v0) */
+    memset(b, 0xa5, sizeof(b));
+    n = bcm_extjoin_build(b, sizeof(b), 0, ssid, 5, bssid, 0xd024);
+    assert(n == BCM_EXTJOIN0_BASE + 2);
+    assert(rd32(b) == 5 && memcmp(b + 4, ssid, 5) == 0 && b[4 + 5] == 0 && b[35] == 0);
+    {
+        const uint8_t *s = b + offsetof(struct m_ext0, scan);
+        assert(s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0);
+        assert(rd32(s + 4) == 320 / 20 && rd32(s + 8) == 320 && rd32(s + 12) == 400 && rd32(s + 16) == 0xffffffffu);
+    }
+    {
+        const uint8_t *a = b + offsetof(struct m_ext0, assoc);
+        assert(memcmp(a, bssid, 6) == 0 && rd16(a + 6) == 0 && rd32(a + 8) == 1 && rd16(a + 12) == 0xd024);
+    }
+    /* no channel: -1 times, chanspec_num 0, base size; broadcast BSSID when none */
+    n = bcm_extjoin_build(b, sizeof(b), 0, ssid, 5, NULL, 0);
+    assert(n == BCM_EXTJOIN0_BASE);
+    {
+        const uint8_t *s = b + offsetof(struct m_ext0, scan), *a = b + offsetof(struct m_ext0, assoc);
+        static const uint8_t bc[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        assert(rd32(s + 4) == 0xffffffffu && rd32(s + 8) == 0xffffffffu && rd32(s + 12) == 0xffffffffu);
+        assert(memcmp(a, bc, 6) == 0 && rd32(a + 8) == 0);
+    }
+    /* ext join v1 */
+    n = bcm_extjoin_build(b, sizeof(b), 1, ssid, 5, bssid, 0xd024);
+    assert(n == BCM_EXTJOIN1_BASE + 2);
+    assert(rd16(b) == 1 && rd32(b + 4) == 5 && memcmp(b + 8, ssid, 5) == 0);
+    {
+        const uint8_t *a = b + offsetof(struct m_ext1, assoc);
+        assert(rd16(a) == 1 && rd16(a + 2) == 0 && memcmp(a + 4, bssid, 6) == 0 && rd32(a + 12) == 1 && rd16(a + 16) == 0xd024);
+    }
+    /* fallback SET_SSID params from the ext form (brcmf_get_join_from_ext_join_v0/v1) */
+    n = bcm_extjoin_build(b, sizeof(b), 0, ssid, 5, bssid, 0xd024);
+    m = bcm_join_from_ext(f, sizeof(f), 0, b, n);
+    assert(m == BCM_JOIN0_BASE + 2 && memcmp(f, b, 36) == 0 &&
+           memcmp(f + offsetof(struct m_join0, assoc), b + offsetof(struct m_ext0, assoc), BCM_ASSOC0_BASE + 2) == 0);
+    n = bcm_extjoin_build(b, sizeof(b), 1, ssid, 5, bssid, 0xd024);
+    m = bcm_join_from_ext(f, sizeof(f), 1, b, n);
+    assert(m == BCM_JOIN1_BASE + 2 && memcmp(f, b + 4, 36) == 0 &&
+           memcmp(f + offsetof(struct m_join1, assoc), b + offsetof(struct m_ext1, assoc), BCM_ASSOC1_BASE + 2) == 0);
+    /* refusals: unknown version, SSID too long / empty, no room */
+    assert(bcm_extjoin_build(b, sizeof(b), 2, ssid, 5, bssid, 0) == 0);
+    assert(bcm_extjoin_build(b, sizeof(b), 0, ssid, 33, bssid, 0) == 0);
+    assert(bcm_extjoin_build(b, sizeof(b), 0, ssid, 0, bssid, 0) == 0);
+    assert(bcm_extjoin_build(b, BCM_EXTJOIN0_BASE + 1, 0, ssid, 5, bssid, 0xd024) == 0);
+    assert(bcm_join_from_ext(f, sizeof(f), 0, b, 10) == 0);
+
+    /* join version (feature.c): join_ver major, else wlc_ver rules */
+    assert(bcm_join_version(1, 1, 0, 0, 0) == 1 && bcm_join_version(1, 0, 0, 0, 0) == 0);
+    assert(bcm_join_version(0, 0, 1, 17, 0) == 1);
+    assert(bcm_join_version(0, 0, 1, 16, 1) == 1 && bcm_join_version(0, 0, 1, 16, 0) == 0);
+    assert(bcm_join_version(0, 0, 1, 14, 2) == 1 && bcm_join_version(0, 0, 1, 14, 4) == 1 &&
+           bcm_join_version(0, 0, 1, 14, 3) == 0);
+    assert(bcm_join_version(0, 0, 0, 0, 0) == 0);
+    assert(bcm_join_version(1, 7, 0, 0, 0) == -1);   /* unknown major: refuse, never guess */
+
+    /* wsec_key: pairwise CCMP and group CCMP with RSC; delete */
+    {
+        uint8_t key[16];
+        unsigned i;
+        for (i = 0; i < 16; i++)
+            key[i] = (uint8_t)(0x40 + i);
+        memset(b, 0xa5, sizeof(b));
+        n = bcm_wsec_key_build(b, sizeof(b), 0, key, 16, BCM_CRYPTO_ALGO_AES_CCM, BCM_KEY_PRIMARY, bssid, 0, 0, 0);
+        assert(n == BCM_WSEC_KEY_LEN);
+        assert(rd32(b + offsetof(struct m_key, index)) == 0 && rd32(b + offsetof(struct m_key, len)) == 16);
+        assert(memcmp(b + offsetof(struct m_key, data), key, 16) == 0 && b[offsetof(struct m_key, data) + 16] == 0);
+        assert(rd32(b + offsetof(struct m_key, algo)) == 4 && rd32(b + offsetof(struct m_key, flags)) == 2);
+        assert(rd32(b + offsetof(struct m_key, iv_initialized)) == 0);
+        assert(memcmp(b + offsetof(struct m_key, ea), bssid, 6) == 0);
+        /* group: index 1, no peer, RSC 48-bit PN 0x0000_1122_3344 -> hi 0x1122? lo 0x3344 */
+        n = bcm_wsec_key_build(b, sizeof(b), 1, key, 16, BCM_CRYPTO_ALGO_AES_CCM, 0, NULL, 0x00001122u, 0x3344u, 1);
+        assert(n == BCM_WSEC_KEY_LEN && rd32(b) == 1 && rd32(b + offsetof(struct m_key, flags)) == 0);
+        assert(rd32(b + offsetof(struct m_key, rxiv.hi)) == 0x1122u && rd16(b + offsetof(struct m_key, rxiv.lo)) == 0x3344u);
+        assert(rd32(b + offsetof(struct m_key, iv_initialized)) == 1);
+        {
+            static const uint8_t z[6] = {0};
+            assert(memcmp(b + offsetof(struct m_key, ea), z, 6) == 0);
+        }
+        /* delete: len 0, no data */
+        n = bcm_wsec_key_build(b, sizeof(b), 0, NULL, 0, 0, BCM_KEY_PRIMARY, bssid, 0, 0, 0);
+        assert(n == BCM_WSEC_KEY_LEN && rd32(b + 4) == 0);
+        /* refusals: too long, no room, data without length */
+        assert(bcm_wsec_key_build(b, sizeof(b), 0, key, 33, 4, 0, NULL, 0, 0, 0) == 0);
+        assert(bcm_wsec_key_build(b, BCM_WSEC_KEY_LEN - 1, 0, key, 16, 4, 0, NULL, 0, 0, 0) == 0);
+        /* RSC from the WDI 8-byte little-endian PN */
+        {
+            static const uint8_t rsc[8] = {0x44, 0x33, 0x22, 0x11, 0x00, 0x00, 0, 0};
+            uint32_t hi;
+            uint16_t lo;
+            bcm_rsc_split(rsc, 8, &hi, &lo);
+            assert(hi == 0x00001122u && lo == 0x3344u);
+            bcm_rsc_split(rsc, 3, &hi, &lo);
+            assert(hi == 0 && lo == 0);   /* malformed: zero, never a partial read */
+        }
+    }
+
+    /* RSN IE for WPA2-PSK, CCMP/CCMP, no MFP */
+    {
+        static const uint8_t want[22] = {0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+                                         1, 0, 0x00, 0x0f, 0xac, 2, 0, 0};
+        n = bcm_rsn_ie_psk_ccmp(b, sizeof(b));
+        assert(n == 22 && memcmp(b, want, 22) == 0);
+        assert(bcm_rsn_ie_psk_ccmp(b, 21) == 0);
+    }
+    /* RSN capabilities of a BSS IE: MFPR / MFPC (brcmfmac RSN_CAP_MFPR/MFPC) */
+    {
+        uint8_t ie[22];
+        assert(bcm_rsn_ie_psk_ccmp(ie, sizeof(ie)) == 22);
+        assert(bcm_rsn_mfp(ie, 22) == 0);
+        ie[20] = 0x80;
+        assert(bcm_rsn_mfp(ie, 22) == 1);       /* capable */
+        ie[20] = 0xc0;
+        assert(bcm_rsn_mfp(ie, 22) == 2);       /* required */
+        assert(bcm_rsn_mfp(ie, 10) == -1);      /* truncated */
+    }
+
+    /* link classification: brcmfmac order linkup, linkdown, nonetwork */
+    assert(bcm_link_class(BCM_E_SET_SSID, 0, 0) == BCM_LINK_UP);
+    assert(bcm_link_class(BCM_E_SET_SSID, 1, 0) == BCM_LINK_NONET);
+    assert(bcm_link_class(BCM_E_LINK, 0, 1) == BCM_LINK_OTHER);       /* link up flag: not linkup in brcmfmac (SET_SSID is) */
+    assert(bcm_link_class(BCM_E_LINK, 0, 0) == BCM_LINK_DOWN);
+    assert(bcm_link_class(BCM_E_LINK, 3, 0) == BCM_LINK_DOWN);        /* linkdown is tested before nonetwork */
+    assert(bcm_link_class(BCM_E_LINK, 3, 1) == BCM_LINK_NONET);
+    assert(bcm_link_class(BCM_E_DEAUTH, 0, 0) == BCM_LINK_DOWN);
+    assert(bcm_link_class(BCM_E_DEAUTH_IND, 0, 0) == BCM_LINK_DOWN);
+    assert(bcm_link_class(BCM_E_DISASSOC_IND, 0, 0) == BCM_LINK_DOWN);
+    assert(bcm_link_class(BCM_E_ASSOC, 0, 0) == BCM_LINK_OTHER);
+    assert(bcm_link_class(BCM_E_AUTH, 1, 0) == BCM_LINK_OTHER);
+
+    /* assoc_info {req_len, resp_len}: clamps */
+    {
+        uint8_t ai[8];
+        uint32_t rq, rs;
+        ai[0] = 40; ai[1] = ai[2] = ai[3] = 0;
+        ai[4] = 60; ai[5] = ai[6] = ai[7] = 0;
+        assert(bcm_assoc_info_parse(ai, 8, 512, &rq, &rs) == 0 && rq == 40 && rs == 60);
+        ai[4] = 0; ai[5] = 0x10;    /* 4096 > max */
+        assert(bcm_assoc_info_parse(ai, 8, 512, &rq, &rs) == -1);
+        assert(bcm_assoc_info_parse(ai, 7, 512, &rq, &rs) == -1);
+    }
+
+    /* EAPOL pending: increment on a 0x888E post, decrement on its TX status, never below 0 */
+    {
+        bcm_eapol_pend p;
+        bcm_eapol_init(&p);
+        assert(bcm_eapol_on_post(&p, 0x888e) == 1 && bcm_eapol_on_post(&p, 0x0800) == 0);
+        assert(p.pending == 1 && p.posted == 1);
+        bcm_eapol_on_done(&p, 1);
+        assert(p.pending == 0 && p.done == 1);
+        bcm_eapol_on_done(&p, 1);
+        assert(p.pending == 0 && p.underflow == 1);
+        bcm_eapol_on_done(&p, 0);
+        assert(p.underflow == 1);
+    }
+
+    printf("test_bcm_join: ok\n");
+    return 0;
+}

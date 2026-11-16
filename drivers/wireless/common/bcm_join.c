@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: MIT */
+/* See bcm_join.h for contracts and behaviour references. */
+#include "bcm_join.h"
+
+#include <string.h>
+
+static void put16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, v & 0xffffu);
+    put16(p + 2, v >> 16);
+}
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+size_t bcm_extjoin_build(uint8_t *out, size_t cap, uint32_t ver, const uint8_t *ssid, size_t ssid_len,
+                         const uint8_t bssid[6], uint16_t chanspec)
+{
+    size_t base, n, ssid_off, scan_off, assoc_off, bssid_off;
+    uint8_t *s, *a;
+    if (!out || !ssid || ssid_len == 0 || ssid_len > BCM_SSID_MAX || ver > 1u)
+        return 0;
+    base = ver ? BCM_EXTJOIN1_BASE : BCM_EXTJOIN0_BASE;
+    n = base + (chanspec ? 2u : 0u);
+    if (n > cap)
+        return 0;
+    memset(out, 0, n);
+    ssid_off = ver ? 4u : 0u;
+    scan_off = ssid_off + 36u;
+    assoc_off = scan_off + 20u;
+    if (ver)
+        put16(out, 1);                       /* ext_v1->version */
+    put32(out + ssid_off, (uint32_t)ssid_len);
+    memcpy(out + ssid_off + 4u, ssid, ssid_len);
+    /* brcmf_joinscan_set_common_v0v1_params */
+    s = out + scan_off;
+    s[0] = 0;                                /* scan_type: default */
+    if (chanspec) {
+        put32(s + 4, BCM_JOIN_ACTIVE_MS / BCM_JOIN_PROBE_MS);
+        put32(s + 8, BCM_JOIN_ACTIVE_MS);
+        put32(s + 12, BCM_JOIN_PASSIVE_MS);
+    } else {
+        put32(s + 4, 0xffffffffu);
+        put32(s + 8, 0xffffffffu);
+        put32(s + 12, 0xffffffffu);
+    }
+    put32(s + 16, 0xffffffffu);              /* home_time */
+    a = out + assoc_off;
+    if (ver)
+        put16(a, 1);                         /* assoc_le.version */
+    bssid_off = ver ? 4u : 0u;
+    if (bssid)
+        memcpy(a + bssid_off, bssid, 6);
+    else
+        memset(a + bssid_off, 0xff, 6);
+    if (chanspec) {
+        put32(a + bssid_off + 8u, 1);        /* chanspec_num */
+        put16(a + (ver ? BCM_ASSOC1_BASE : BCM_ASSOC0_BASE), chanspec);
+    }
+    return n;
+}
+
+size_t bcm_join_from_ext(uint8_t *out, size_t cap, uint32_t ver, const uint8_t *ext, size_t ext_len)
+{
+    size_t ebase, abase, assoc_off, num_off, alen, n;
+    uint32_t num;
+    if (!out || !ext || ver > 1u)
+        return 0;
+    ebase = ver ? BCM_EXTJOIN1_BASE : BCM_EXTJOIN0_BASE;
+    abase = ver ? BCM_ASSOC1_BASE : BCM_ASSOC0_BASE;
+    if (ext_len < ebase)
+        return 0;
+    assoc_off = ebase - abase;
+    num_off = assoc_off + abase - 4u;
+    num = le32(ext + num_off);
+    if (num > (ext_len - ebase) / 2u)
+        return 0;
+    alen = abase + 2u * num;
+    n = 36u + alen;
+    if (n > cap)
+        return 0;
+    memcpy(out, ext + (ver ? 4u : 0u), 36u);
+    memcpy(out + 36u, ext + assoc_off, alen);
+    return n;
+}
+
+int bcm_join_version(int has_join_ver, uint32_t join_major, int has_wlc, uint32_t wlc_major, uint32_t wlc_minor)
+{
+    if (has_join_ver)
+        return join_major <= 1u ? (int)join_major : -1;
+    if (has_wlc && ((wlc_major == 14u && (wlc_minor == 2u || wlc_minor == 4u)) ||
+                    (wlc_major == 16u && wlc_minor >= 1u) || wlc_major >= 17u))
+        return 1;
+    return 0;
+}
+
+size_t bcm_wsec_key_build(uint8_t *out, size_t cap, uint32_t index, const uint8_t *key, size_t len,
+                          uint32_t algo, uint32_t flags, const uint8_t ea[6], uint32_t rxiv_hi,
+                          uint16_t rxiv_lo, uint32_t iv_initialized)
+{
+    if (!out || cap < BCM_WSEC_KEY_LEN || len > BCM_WSEC_KEY_MAX || (len && !key))
+        return 0;
+    memset(out, 0, BCM_WSEC_KEY_LEN);
+    put32(out + 0, index);
+    put32(out + 4, (uint32_t)len);
+    if (len)
+        memcpy(out + 8, key, len);
+    put32(out + 112, algo);
+    put32(out + 116, flags);
+    put32(out + 132, iv_initialized);
+    put32(out + 140, rxiv_hi);
+    put16(out + 144, rxiv_lo);
+    if (ea)
+        memcpy(out + 156, ea, 6);
+    return BCM_WSEC_KEY_LEN;
+}
+
+void bcm_rsc_split(const uint8_t *rsc, size_t len, uint32_t *hi, uint16_t *lo)
+{
+    uint32_t h = 0;
+    uint16_t l = 0;
+    if (rsc && len >= 6u) {
+        l = (uint16_t)((unsigned)rsc[0] | (unsigned)rsc[1] << 8);
+        h = le32(rsc + 2);
+    }
+    if (hi)
+        *hi = h;
+    if (lo)
+        *lo = l;
+}
+
+size_t bcm_rsn_ie_psk_ccmp(uint8_t *out, size_t cap)
+{
+    static const uint8_t ie[22] = {0x30, 20, 1, 0,
+                                   0x00, 0x0f, 0xac, 4,          /* group CCMP */
+                                   1, 0, 0x00, 0x0f, 0xac, 4,    /* pairwise CCMP */
+                                   1, 0, 0x00, 0x0f, 0xac, 2,    /* AKM PSK */
+                                   0, 0};                        /* capabilities: no MFP */
+    if (!out || cap < sizeof(ie))
+        return 0;
+    memcpy(out, ie, sizeof(ie));
+    return sizeof(ie);
+}
+
+int bcm_rsn_mfp(const uint8_t *ie, size_t len)
+{
+    size_t off, end, cnt;
+    if (!ie || len < 2u || ie[0] != 0x30u || (size_t)ie[1] + 2u > len)
+        return -1;
+    end = (size_t)ie[1] + 2u;
+    off = 2u + 2u + 4u;                       /* version, group cipher */
+    if (off + 2u > end)
+        return -1;
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 4u * cnt;                     /* pairwise list */
+    if (off + 2u > end)
+        return -1;
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 4u * cnt;                     /* AKM list */
+    if (off + 2u > end)
+        return -1;
+    if (ie[off] & 0x40u)                      /* MFPR */
+        return 2;
+    if (ie[off] & 0x80u)                      /* MFPC */
+        return 1;
+    return 0;
+}
+
+uint32_t bcm_link_class(uint32_t event, uint32_t status, uint32_t flags)
+{
+    if (event == BCM_E_SET_SSID && status == 0u)
+        return BCM_LINK_UP;
+    if (event == BCM_E_DEAUTH || event == BCM_E_DEAUTH_IND || event == BCM_E_DISASSOC_IND ||
+        (event == BCM_E_LINK && !(flags & BCM_EVENT_MSG_LINK)))
+        return BCM_LINK_DOWN;
+    if ((event == BCM_E_LINK && status == BCM_E_STATUS_NO_NETWORKS) || (event == BCM_E_SET_SSID && status != 0u))
+        return BCM_LINK_NONET;
+    return BCM_LINK_OTHER;
+}
+
+int bcm_assoc_info_parse(const uint8_t *buf, size_t len, uint32_t max, uint32_t *req_len, uint32_t *resp_len)
+{
+    uint32_t rq, rs;
+    if (!buf || len < 8u)
+        return -1;
+    rq = le32(buf);
+    rs = le32(buf + 4);
+    if (rq > max || rs > max)
+        return -1;
+    if (req_len)
+        *req_len = rq;
+    if (resp_len)
+        *resp_len = rs;
+    return 0;
+}
+
+void bcm_eapol_init(bcm_eapol_pend *p)
+{
+    if (p)
+        memset(p, 0, sizeof(*p));
+}
+
+int bcm_eapol_on_post(bcm_eapol_pend *p, uint16_t ethertype)
+{
+    if (!p || ethertype != 0x888eu)
+        return 0;
+    p->pending++;
+    p->posted++;
+    return 1;
+}
+
+void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol)
+{
+    if (!p || !was_eapol)
+        return;
+    if (p->pending == 0u) {
+        p->underflow++;
+        return;
+    }
+    p->pending--;
+    p->done++;
+}
