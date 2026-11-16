@@ -172,7 +172,7 @@ VOID AaJackPollTimer(_In_ WDFTIMER Timer)
     if (inserted != ctx->JackInserted) {
         ctx->JackInserted = inserted;
         if (ctx->Jack)
-            AcxJackChangeStateNotification(ctx->Jack); /* VERIFY(acx): signature */
+            AcxJackChangeStateNotification(ctx->Jack);
     }
     }
 #else

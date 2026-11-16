@@ -6,17 +6,22 @@
  * AcxCircuitInitSetCircuitType, AcxCircuitCreate, AcxDeviceAddCircuit,
  * AcxPinCreate, AcxJackCreate, AcxRtStreamCreate, ACX_RT_STREAM_CALLBACKS
  * members, EVT_ACX_STREAM_PREPARE_HARDWARE/RUN/PAUSE/RELEASE_HARDWARE,
- * AcxRtStreamNotifyPacketComplete.  Lines marked VERIFY(acx) use field or
- * helper names that were not confirmed offline; the first builder compile
- * against the pinned WDK headers is the gate (DESIGN.md 7, step B1).
+ * AcxRtStreamNotifyPacketComplete.  All names and struct fields checked
+ * against the WDK 10.0.26100 ACX 1.1 headers (km/acx/km/1.1) on 2026-11-17.
  *
  * Exactly one circuit exists: there is no speaker circuit in stage 1, so
  * no Windows component can open a stream towards MCA ports 0/1.
  */
 #include "apple_audio_device.h"
-#include <ksmedia.h>
 
-static EVT_ACX_CIRCUIT_CREATE_STREAM AaEvtCreateStream;              /* VERIFY(acx) typedef name */
+/* Local GUID objects from the ksmedia STATIC_ initializers (no ksguid.lib). */
+static const GUID g_KsTypeAudio = {STATIC_KSDATAFORMAT_TYPE_AUDIO};
+static const GUID g_KsSubtypePcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
+static const GUID g_KsSpecifierWfx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+static const GUID g_KsCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
+static const GUID g_KsNodeHeadphones = {STATIC_KSNODETYPE_HEADPHONES};
+
+static EVT_ACX_CIRCUIT_CREATE_STREAM AaEvtCreateStream;
 static EVT_ACX_STREAM_PREPARE_HARDWARE AaEvtStreamPrepareHardware;
 static EVT_ACX_STREAM_RELEASE_HARDWARE AaEvtStreamReleaseHardware;
 static EVT_ACX_STREAM_RUN AaEvtStreamRun;
@@ -50,13 +55,15 @@ static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin)
     for (i = 0; i < ARRAYSIZE(rates); i++) {
         KSDATAFORMAT_WAVEFORMATEXTENSIBLE f;
         ACXDATAFORMAT fmt;
+        ACX_DATAFORMAT_CONFIG cfg;
+        WDF_OBJECT_ATTRIBUTES attr;
         NTSTATUS status;
 
         RtlZeroMemory(&f, sizeof(f));
         f.DataFormat.FormatSize = sizeof(f);
-        f.DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
-        f.DataFormat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-        f.DataFormat.Specifier = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
+        f.DataFormat.MajorFormat = g_KsTypeAudio;
+        f.DataFormat.SubFormat = g_KsSubtypePcm;
+        f.DataFormat.Specifier = g_KsSpecifierWfx;
         f.WaveFormatExt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
         f.WaveFormatExt.Format.nChannels = 2;
         f.WaveFormatExt.Format.nSamplesPerSec = rates[i];
@@ -66,14 +73,16 @@ static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin)
         f.WaveFormatExt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
         f.WaveFormatExt.Samples.wValidBitsPerSample = 24;
         f.WaveFormatExt.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
-        f.WaveFormatExt.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+        f.WaveFormatExt.SubFormat = g_KsSubtypePcm;
         f.DataFormat.SampleSize = AA_FRAME_BYTES;
 
-        status = AcxDataFormatCreate(Device, WDF_NO_OBJECT_ATTRIBUTES,
-                                     (PKSDATAFORMAT)&f, AcxDataFormatWaveFormatExtensible, &fmt); /* VERIFY(acx) */
+        ACX_DATAFORMAT_CONFIG_INIT_KS(&cfg, &f);
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = Pin;
+        status = AcxDataFormatCreate(Device, &attr, &cfg, &fmt);
         if (!NT_SUCCESS(status))
             return status;
-        status = AcxDataFormatListAddDataFormat(list, fmt); /* VERIFY(acx) */
+        status = AcxDataFormatListAddDataFormat(list, fmt);
         if (!NT_SUCCESS(status))
             return status;
     }
@@ -95,10 +104,10 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     if (!init)
         return STATUS_INSUFFICIENT_RESOURCES;
     AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender);
-    status = AcxCircuitInitAssignName(init, &name);                       /* VERIFY(acx) */
+    status = AcxCircuitInitAssignName(init, &name);
     if (!NT_SUCCESS(status))
         return status;
-    status = AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream); /* VERIFY(acx) */
+    status = AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -110,9 +119,9 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
 
     /* Host (sink) pin: the streaming pin. */
     ACX_PIN_CONFIG_INIT(&pinCfg);
-    pinCfg.Type = AcxPinTypeSink;                                         /* VERIFY(acx) field names */
+    pinCfg.Type = AcxPinTypeSink;
     pinCfg.Communication = AcxPinCommunicationSink;
-    pinCfg.Category = &KSCATEGORY_AUDIO;
+    pinCfg.Category = &g_KsCategoryAudio;
     status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]);
     if (!NT_SUCCESS(status))
         return status;
@@ -124,15 +133,15 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Type = AcxPinTypeSource;
     pinCfg.Communication = AcxPinCommunicationNone;
-    pinCfg.Category = &KSNODETYPE_HEADPHONES;
+    pinCfg.Category = &g_KsNodeHeadphones;
     status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]);
     if (!NT_SUCCESS(status))
         return status;
 
-    ACX_JACK_CONFIG_INIT(&jackCfg);                                       /* VERIFY(acx) */
+    ACX_JACK_CONFIG_INIT(&jackCfg);
     jackCfg.Description.ChannelMapping = KSAUDIO_SPEAKER_STEREO;
     jackCfg.Description.Color = 0;
-    jackCfg.Description.ConnectionType = AcxConnTypeAtapiInternal;        /* VERIFY: 3.5 mm jack type */
+    jackCfg.Description.ConnectionType = AcxConnType3Point5mm;
     jackCfg.Description.GeoLocation = AcxGeoLocLeft;
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
@@ -162,7 +171,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     if (dev->Stream)
         return STATUS_DEVICE_BUSY; /* one render stream; the audio engine mixes */
 
-    ACX_STREAM_CALLBACKS_INIT(&sc);                                       /* VERIFY(acx) */
+    ACX_STREAM_CALLBACKS_INIT(&sc);
     sc.EvtAcxStreamPrepareHardware = AaEvtStreamPrepareHardware;
     sc.EvtAcxStreamReleaseHardware = AaEvtStreamReleaseHardware;
     sc.EvtAcxStreamRun = AaEvtStreamRun;
@@ -171,7 +180,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     if (!NT_SUCCESS(status))
         return status;
 
-    ACX_RT_STREAM_CALLBACKS_INIT(&rc);                                    /* VERIFY(acx) */
+    ACX_RT_STREAM_CALLBACKS_INIT(&rc);
     rc.EvtAcxStreamGetHwLatency = AaEvtGetHwLatency;
     rc.EvtAcxStreamAllocateRtPackets = AaEvtAllocateRtPackets;
     rc.EvtAcxStreamFreeRtPackets = AaEvtFreeRtPackets;
@@ -187,7 +196,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     if (!NT_SUCCESS(status))
         return status;
     AaGetStreamContext(stream)->Dev = dev;
-    dev->SampleRate = AcxDataFormatGetSampleRate(Format);                 /* VERIFY(acx) */
+    dev->SampleRate = AcxDataFormatGetSampleRate(Format);
     dev->Stream = stream;
     return STATUS_SUCCESS;
 }
@@ -229,8 +238,8 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
         }
         MmBuildMdlForNonPagedPool(b->Mdl);
         status = AaDmaBrokerMap(dev, b); /* fails closed until the m1n1 broker exists */
-        ACX_RTPACKET_INIT(&packets[i]);                                   /* VERIFY(acx) */
-        packets[i].RtPacketBuffer = b->Mdl;
+        ACX_RTPACKET_INIT(&packets[i]);
+        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)bytes);
         packets[i].RtPacketOffset = 0;
         packets[i].RtPacketSize = PacketSize;
     }
@@ -289,12 +298,13 @@ static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
     return STATUS_SUCCESS;
 }
 
-static VOID AaEvtGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
+static NTSTATUS AaEvtGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
 {
     UNREFERENCED_PARAMETER(Stream);
     /* ADMAC FIFO limit 0x30 words of 4 bytes (apple_audio_hw.c). */
     *FifoSize = 0x30u * 4u;
     *Delay = 0;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AaEvtSetRenderPacket(ACXSTREAM Stream, ULONG Packet, ULONG Flags, ULONG EosPacketLength)

@@ -401,14 +401,15 @@ actually preregistered).
 1. **Offline gates (Mac):**
    `python3 tools/generate_audio_contract.py --check` and
    `cd tests && python3 run_against_baseline.py test_apple_audio_core test_audio_contract test_apple_audio_windows_package`.
-2. **B1 compile (builder, WDK 26100 pinned):** copy `drivers/audio/` to the
-   builder tree; `pwsh drivers/audio/windows/scripts/build-driver.ps1 -Configuration Release`.
-   Resolve every `VERIFY(acx)` against `km/acx/1.1/*.h` and the ACX sample
-   (`Windows-driver-samples/audio/Acx/Samples`); fix the ACX import library
-   name in the vcxproj. Expected: 0 warnings at /W4 /WX.
-3. **Package:** `Inf2Cat /os:10_NT_ARM64` (or the repo's packaging script used
-   for AppleInput), sign with the project test signer used for AppleAns,
-   record SHA-256 of `.sys/.inf/.cat` in the BEFORE text.
+2. **B1 build + package (builder):** extract the source tree (with the repo
+   `Directory.Build.props`) on the builder and run
+   `powershell -ExecutionPolicy Bypass -File drivers\audio\windows\scripts\package-driver.ps1 -Packages "C:\Users\pauls\APPLE AGX\active\packages" -Out <dir>`.
+   Toolchain: pinned NuGet WDK/SDK 10.0.28000.2526, MSBuild 18 (VS 18; the
+   WDK tasks are *.18.0.dll), ACX 1.1 (`ACX_VERSION_MAJOR/MINOR`, KMDF 1.33,
+   `acxstub.lib`). First clean build: 2026-11-17, /W4 /WX, 0 warnings.
+3. **Package:** done by the same script: `Inf2Cat /os:10_NI_ARM64`, `.sys`
+   and `.cat` signed with the bench test signer 35F48BAE… (trusted by the
+   guest); record the printed SHA-256 lines in the BEFORE text.
 4. **Mu:** copy `drivers/audio/acpi/J313AppleAudio.asl.inc` to
    `mu/Platform/MacBookAirMid2020Pkg/AcpiTables/`, add
    `Include ("J313AppleAudio.asl.inc")` once in `DSDT.asl` inside `\_SB`,

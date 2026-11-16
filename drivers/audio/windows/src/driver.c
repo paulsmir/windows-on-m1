@@ -14,7 +14,6 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     if (!NT_SUCCESS(status))
         return status;
 
-    /* VERIFY(acx): ACX_DRIVER_CONFIG_INIT / AcxDriverInitialize signature (acxdriver.h). */
     ACX_DRIVER_CONFIG_INIT(&acxConfig);
     return AcxDriverInitialize(driver, &acxConfig);
 }

@@ -11,12 +11,11 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset></PropertyGroup>
+  <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR><KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR><TargetVersion>Windows10</TargetVersion></PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
-    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(KM_IncludePath)acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
-    <!-- VERIFY(acx): ACX import library name/path in the pinned WDK (e.g. acxstub.lib). -->
-    <Link><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
+    <Link><AdditionalLibraryDirectories>$(WDKContentRoot)\Lib\$(TargetPlatformVersion)\km\$(Platform)\acx\km\1.1;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\driver.c" />
@@ -39,7 +38,7 @@
     <ClInclude Include="..\common\include\apple_audio_codecs.h" />
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="AppleAudio.inf" />
+    <None Include="AppleAudio.inf" /> <!-- INF stamped/verified/catalogued by scripts/package-driver.ps1 -->
     <FilesToPackage Include="$(TargetPath)" Condition="'$(ConfigurationType)'=='Driver'" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -47,6 +47,20 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("apple_audio_machines.generated.c", proj)
         self.assertIn("apple_audio_machine.c", proj)
 
+    def test_acx_build_contract(self):
+        # Checked against WDK 10.0.28000 ACX 1.1 headers; first builder build 2026-11-17.
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1", proj)
+        self.assertIn("<KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>", proj)
+        self.assertIn("km\\acx\\km\\1.1", proj)
+        self.assertIn("acxstub.lib", proj)
+        self.assertIn("KmdfLibraryVersion=1.33", (WIN / "AppleAudio.inf").read_text())
+        for src in SOURCES + list((WIN / "include").glob("*.h")):
+            self.assertNotIn("VERIFY(acx)", src.read_text(), src.name)
+        pkg = (WIN / "scripts" / "package-driver.ps1").read_text()
+        self.assertIn("/os:10_NI_ARM64", pkg)
+        self.assertIn("35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B", pkg)
+
     def test_only_one_circuit_is_created(self):
         text = "\n".join(s.read_text() for s in SOURCES)
         self.assertEqual(len(re.findall(r"\bAcxCircuitCreate\s*\(", text)), 1)

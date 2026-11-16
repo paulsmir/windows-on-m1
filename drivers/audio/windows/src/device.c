@@ -5,8 +5,9 @@
 
 /*
  * Evaluate the ACPI object AMID (machine id string, generated per machine)
- * on our own device.  VERIFY(acpi): IOCTL_ACPI_EVAL_METHOD on a Name object
- * through the default I/O target (acpiioct.h).
+ * on our own device via IOCTL_ACPI_EVAL_METHOD (acpiioct.h, WDK 10.0.26100)
+ * through the default I/O target.  Runtime behaviour on a Name object is
+ * confirmed only at checkpoint H1.
  */
 static NTSTATUS AaQueryMachine(_In_ WDFDEVICE Device, _Out_ const struct aa_machine **Machine)
 {

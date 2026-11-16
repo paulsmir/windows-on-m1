@@ -13,6 +13,11 @@
 
 #define AA_KERNEL_MODE 1
 #include <ntddk.h>
+#include <windef.h>
+#define NOBITMAP
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <wdf.h>
 #include <acx.h>
 
