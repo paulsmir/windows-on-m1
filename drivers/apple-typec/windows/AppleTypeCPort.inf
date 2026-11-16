@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: MIT
+; AppleTypeCPort - UrsCx client for an Apple USB-C port (ACPI\APPL0007).
+; docs/drivers/usb/DESIGN.md sections 4.1 / 5.4.  NOT YET BUILT OR VERIFIED (InfVerif pending).
+;
+; OPEN (must be read from the WDK 26100 / inbox INFs on the builder before the first build,
+; not guessed): the section names that the host child URS\APPL0007&HOST includes from the
+; inbox usbxhci.inf (Include/Needs), see [AppleTypeCPort_Host.NT].
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = USB
+ClassGuid   = {36FC9E60-C465-11CF-8056-444553540000}
+Provider    = %ProviderName%
+CatalogFile = AppleTypeCPort.cat
+DriverVer   = 11/17/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+AppleTypeCPort.sys = 1
+
+[Manufacturer]
+%ProviderName% = AppleTypeC, NTarm64
+
+[AppleTypeC.NTarm64]
+%PortDesc% = AppleTypeCPort_Install, ACPI\APPL0007
+%HostDesc% = AppleTypeCPort_Host, URS\APPL0007&HOST
+
+[AppleTypeCPort_Install.NT]
+CopyFiles = AppleTypeCPort_CopyFiles
+
+[AppleTypeCPort_CopyFiles]
+AppleTypeCPort.sys
+
+[AppleTypeCPort_Install.NT.Services]
+AddService = AppleTypeCPort, 0x00000002, AppleTypeCPort_Service
+
+[AppleTypeCPort_Service]
+DisplayName   = %PortDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleTypeCPort.sys
+
+[AppleTypeCPort_Install.NT.Wdf]
+KmdfService = AppleTypeCPort, AppleTypeCPort_WdfSection
+
+[AppleTypeCPort_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+; Host child enumerated by UrsCx: the inbox xHCI driver.  OPEN: Include/Needs section names.
+[AppleTypeCPort_Host.NT]
+Include = usbxhci.inf
+
+[Strings]
+ProviderName = "public_windows"
+DiskName     = "AppleTypeCPort install disk"
+PortDesc     = "Apple USB-C port (role switch)"
+HostDesc     = "Apple USB-C port xHCI host"
