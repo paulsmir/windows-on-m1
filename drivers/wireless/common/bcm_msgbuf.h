@@ -270,6 +270,13 @@ void bcm_phase_complete(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
 /* 1 MOVE stored, 2 NOMOVE stored, 0 still waiting, -1 not waiting */
 int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
 
+/* Night (2): NetDeviceRequestReset is the only recovery NetAdapterCx offers (platform-level
+ * reset, Learn "platform-level-device-reset"); asked once, on a firmware halt (D2H mailbox
+ * FWHALT, brcmf_pcie_handle_mb_data) or BCM_FAULT_IOCTL_RUN ioctl timeouts in a row. */
+#define BCM_FAULT_IOCTL_RUN 3u
+enum { BCM_FAULT_NONE = 0, BCM_FAULT_FWHALT = 1, BCM_FAULT_IOCTL = 2 };
+int bcm_fault_reset_due(uint32_t fwhalts, uint32_t ioctl_timeout_run, uint32_t already);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

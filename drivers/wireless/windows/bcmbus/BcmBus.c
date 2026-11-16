@@ -2615,8 +2615,12 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
     KeReleaseSpinLock(&Ctx->CtrlLock, irql);
     timeout.QuadPart = -2000LL * 10000;
     status = KeWaitForSingleObject(&Ctx->IoctlDone, Executive, KernelMode, FALSE, &timeout);
-    if (status != STATUS_SUCCESS)
+    if (status != STATUS_SUCCESS) {
+        InterlockedIncrement(&Ctx->IoctlTimeouts);         /* night (2) */
+        InterlockedIncrement(&Ctx->IoctlTimeoutRun);
         return STATUS_IO_TIMEOUT;
+    }
+    InterlockedExchange(&Ctx->IoctlTimeoutRun, 0);
     id = Ctx->Ioctl.request_id;
     len = Ctx->Ioctl.resp_len;
     *FwStatus = Ctx->Ioctl.status;

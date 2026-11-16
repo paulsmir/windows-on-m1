@@ -358,6 +358,17 @@ int main(void)
         assert(d.status == -2 && d.flow_ring_id == 3);
     }
 
+    /* night (2): a driver-requested platform reset is due on a firmware halt or on
+     * BCM_FAULT_IOCTL_RUN consecutive ioctl timeouts; never twice */
+    {
+        assert(bcm_fault_reset_due(0, 0, 0) == 0);
+        assert(bcm_fault_reset_due(0, BCM_FAULT_IOCTL_RUN - 1u, 0) == 0);
+        assert(bcm_fault_reset_due(0, BCM_FAULT_IOCTL_RUN, 0) == BCM_FAULT_IOCTL);
+        assert(bcm_fault_reset_due(1, 0, 0) == BCM_FAULT_FWHALT);
+        assert(bcm_fault_reset_due(1, BCM_FAULT_IOCTL_RUN, 0) == BCM_FAULT_FWHALT);   /* halt first */
+        assert(bcm_fault_reset_due(1, 9, 1) == 0);                                   /* already asked */
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

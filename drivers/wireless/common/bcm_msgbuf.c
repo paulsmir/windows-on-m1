@@ -440,3 +440,14 @@ int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w)
     }
     return 0;
 }
+
+int bcm_fault_reset_due(uint32_t fwhalts, uint32_t ioctl_timeout_run, uint32_t already)
+{
+    if (already)
+        return BCM_FAULT_NONE;
+    if (fwhalts)
+        return BCM_FAULT_FWHALT;
+    if (ioctl_timeout_run >= BCM_FAULT_IOCTL_RUN)
+        return BCM_FAULT_IOCTL;
+    return BCM_FAULT_NONE;
+}

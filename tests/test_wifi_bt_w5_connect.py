@@ -561,6 +561,24 @@ class W5Connect(unittest.TestCase):
                   "WlanLinkQRssi", "WlanLinkQLast"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_platform_reset_contract(self):
+        # night (2): NetAdapterCx recovers only by PLDR (Learn); diagnostics callback registered
+        # before WdfDeviceCreate, no hardware access in it, buffer preallocated; the driver asks
+        # for the reset only with ResetOnFwFault 1, once
+        add = body(MP, "NTSTATUS WlanEvtDeviceAdd(")
+        self.assertLess(add.index("NetDeviceInitSetResetCapabilities(DeviceInit, &rc);"), add.index("WdfDeviceCreate("))
+        self.assertLess(add.index("WifiDeviceInitConfig(DeviceInit)"), add.index("NetDeviceInitSetResetCapabilities"))
+        self.assertIn("WdfMemoryCreate(&da, NonPagedPoolNx", add)
+        cb = body(MP, "VOID WlanEvtCollectResetDiagnostics(_In_ WDFDEVICE Device)\n{")
+        for bad in ("BcmIoctl", "BcmBusVar", "BcmPcie", "BcmIdx", "ExAllocate", "BcmConsoleTail"):
+            self.assertNotIn(bad, cb)
+        self.assertIn("NetDeviceStoreResetDiagnostics(Device,", cb)
+        tm = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertLess(tm.index('WlanReadVar(device, L"ResetOnFwFault", 1) == 1'), tm.index("NetDeviceRequestReset(device);"))
+        self.assertIn("InterlockedExchange(&w->ResetRequested, why);", tm)
+        self.assertIn("InterlockedIncrement(&Ctx->IoctlTimeoutRun);", BUS)
+        self.assertIn("InterlockedExchange(&Ctx->IoctlTimeoutRun, 0);", BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

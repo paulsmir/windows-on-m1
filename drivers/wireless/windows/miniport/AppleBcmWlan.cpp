@@ -66,7 +66,8 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 34u
+#define WLAN_VERSION 35u
+#define WLAN_RESET_DIAG_LEN 4096u       /* night (2): >= 12 + snap + 5 + 2 x 64 words */
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -247,6 +248,9 @@ typedef struct WLAN_CONTEXT {
     USHORT ConnPort;                 /* the port of the successful connect */
     volatile LONG LinkQPending, LinkQTicks;
     volatile LONG LinkQSamples, LinkQIndications, LinkQStaFw, LinkQRssiSrc, LinkQRssi, LinkQLast;
+    /* night (2): platform-level reset (NetAdapterCx); diagnostics buffer preallocated */
+    PUCHAR ResetDiag;
+    volatile LONG ResetRequested, ResetDiagCollected;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -298,6 +302,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_QUEUE, WlanQueueGetContext)
 extern "C" DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WlanEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE WlanEvtPrepareHardware;
+EVT_NET_DEVICE_COLLECT_RESET_DIAGNOSTICS WlanEvtCollectResetDiagnostics;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WlanEvtReleaseHardware;
 EVT_WDF_TIMER WlanEvtLiveTimer;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED WlanEvtD0EntryPostInterruptsEnabled;
@@ -2873,6 +2878,48 @@ NTSTATUS WlanEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _I
     return status;
 }
 
+/* Night (2), PASSIVE, before NetAdapterCx power-cycles the device: what the driver already
+ * holds (no hardware access: the device may be failed), as one versioned record.
+ * Words: 0 'BWRD', 1 layout 1, 2 driver version, 3 reset reason, 4 ioctl timeouts, 5 in a
+ * row, 6 FWHALT count, 7 MbData last, 8 TxPosted, 9 TxStatus, 10 RxCmplt, 11 stall
+ * episodes, 12..12+S StallSnap, then PhaseHdr (5) and PhaseRec (2 x n) of the last scan. */
+VOID WlanEvtCollectResetDiagnostics(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    ULONG *d = (ULONG *)w->ResetDiag;
+    ULONG n = 0, k, ph;
+    if (!d)
+        return;
+    RtlZeroMemory(d, WLAN_RESET_DIAG_LEN);
+    d[n++] = 0x44525742u;                             /* 'BWRD' */
+    d[n++] = 1;
+    d[n++] = WLAN_VERSION;
+    d[n++] = (ULONG)w->ResetRequested;
+    d[n++] = (ULONG)bus->IoctlTimeouts;
+    d[n++] = (ULONG)bus->IoctlTimeoutRun;
+    d[n++] = bus->MbData.fwhalt;
+    d[n++] = bus->MbData.last;
+    d[n++] = (ULONG)bus->TxPosted;
+    d[n++] = (ULONG)bus->TxStatus;
+    d[n++] = (ULONG)bus->RxCmplt;
+    d[n++] = bus->Stall.episodes;
+    for (k = 0; k < BCM_STALL_SNAP_WORDS; k++)
+        d[n++] = bus->StallSnap[k];
+    d[n++] = bus->Phase.scan;
+    d[n++] = bus->Phase.armed;
+    d[n++] = ph = bus->Phase.n;
+    d[n++] = bus->Phase.dropped;
+    d[n++] = bus->Phase.txposts;
+    for (k = 0; k < ph && k < BCM_PHASE_MAX; k++) {
+        d[n++] = bus->Phase.s[k][0];
+        d[n++] = bus->Phase.s[k][1];
+    }
+    NetDeviceStoreResetDiagnostics(Device, (SIZE_T)n * sizeof(ULONG), (const UINT8 *)d);
+    InterlockedIncrement(&w->ResetDiagCollected);
+    BcmWriteReceipt(Device, L"WlanResetDiagCollected", (ULONG)w->ResetDiagCollected);
+}
+
 /* 0.1.25.0, PASSIVE: the bus's live receipts and stall detector, then every counter, once
  * per second, so the bench's per-second view is the driver's; re-armed until release */
 VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
@@ -2907,6 +2954,23 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             }
             KeReleaseSpinLock(&bus->FlowLock, irql);
         }
+    }
+    {
+        /* night (2): key ResetOnFwFault 1 = ask NetAdapterCx for the platform-level reset once
+         * on a firmware halt or 3 ioctl timeouts in a row (0 = receipts only).  It needs an
+         * ACPI _PRR/_RST or _PR3 for the device (Mu/m1n1), absent today. */
+        PBCM_BUS bus = BcmBusGetContext(device);
+        int why = bcm_fault_reset_due(bus->MbData.fwhalt, (ULONG)InterlockedCompareExchange(&bus->IoctlTimeoutRun, 0, 0),
+                                      (ULONG)InterlockedCompareExchange(&w->ResetRequested, 0, 0));
+        if (why != BCM_FAULT_NONE) {
+            BcmWriteReceipt(device, L"WlanResetDue", (ULONG)why);
+            if (WlanReadVar(device, L"ResetOnFwFault", 1) == 1) {
+                InterlockedExchange(&w->ResetRequested, why);
+                BcmWriteReceipt(device, L"WlanResetRequested", (ULONG)why);
+                NetDeviceRequestReset(device);
+            }
+        }
+        BcmWriteReceipt(device, L"WlanIoctlTimeouts", (ULONG)InterlockedCompareExchange(&bus->IoctlTimeouts, 0, 0));
     }
     /* night (1): a link sample every 2 s while associated, one at a time on the worker */
     if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
@@ -2995,6 +3059,14 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     status = WifiDeviceInitConfig(DeviceInit);
     if (!NT_SUCCESS(status))
         return status;
+    {
+        /* night (2): NetAdapterCx recovers only by platform-level reset; register the
+         * diagnostics callback (runs before the stack is torn down, <= 3 s, no hardware) */
+        static const GUID diag = {0xaf5367ae, 0x4429, 0x49f1, {0xb5, 0x56, 0x74, 0xe2, 0xa3, 0x25, 0x42, 0x92}};
+        NET_DEVICE_RESET_CAPABILITIES rc;
+        NET_DEVICE_RESET_CAPABILITIES_INIT(&rc, diag, WlanEvtCollectResetDiagnostics);
+        NetDeviceInitSetResetCapabilities(DeviceInit, &rc);
+    }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = WlanEvtPrepareHardware;
@@ -3032,6 +3104,18 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         status = WdfWorkItemCreate(&wc, &wa, &w->Work);
         if (!NT_SUCCESS(status))
             return status;
+        {
+            /* night (2): the reset diagnostics buffer, allocated now (Learn: avoid allocating
+             * during a reset), freed with the device */
+            WDFMEMORY dm = NULL;
+            WDF_OBJECT_ATTRIBUTES da;
+            WDF_OBJECT_ATTRIBUTES_INIT(&da);
+            da.ParentObject = device;
+            if (NT_SUCCESS(WdfMemoryCreate(&da, NonPagedPoolNx, 'drWB', WLAN_RESET_DIAG_LEN, &dm, (PVOID *)&w->ResetDiag)))
+                RtlZeroMemory(w->ResetDiag, WLAN_RESET_DIAG_LEN);
+            else
+                w->ResetDiag = NULL;
+        }
         {
             /* 0.1.25.0: passive one-shot timer (a passive timer cannot be periodic) */
             WDF_TIMER_CONFIG tc;
