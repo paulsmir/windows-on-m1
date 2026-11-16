@@ -76,8 +76,10 @@ The Asahi installer source was read on 2026-11-11 with the user's permission (se
 
 - **Assisted**: another Mac drives the J313 over USB. `chainload.py` loads an m1n1 macho
   and `run_uefi.py` configures the guest from host Python. Every GPU and ANS-DIRECT result
-  is assisted. The newest is EXP2341 (2026-11-11T13:57Z, package fd410f54c, m1n1 closedv5
-  e6ac18bb, Mu MUANSCPPC002), and EXP2343/EXP2347 used the same pair.
+  is assisted. Since 2026-11-15 the bench standard (`.local/experiments/BENCH-M1N1.json`) is
+  m1n1 6a9c2435 (54c329a4, gpu/bench-int) + Mu MUCPC001 d9fe3a34 + GPU package line pkg/next
+  04fe217c2 + AppleAns 0.4.8.9 (BounceEnable=1) + AppleKbdBacklight LVL-9c930a8f, validated by
+  EXP2480/2481/2491/2492. (Until 2026-11-11 it was closedv5 e6ac18bb + MUANSCPPC002.)
 - **Standalone**: iBoot starts the Asahi stage 1, which starts `<ESP>/m1n1/boot.bin`.
   That file is the two-stage m1n1 with Mu embedded. Then Mu starts the internal
   `\EFI\BOOT\BOOTAA64.EFI`. The installer targets this contract. The last recorded
@@ -97,16 +99,16 @@ recipe alone. The m1n1 autonomous runtime first needs the host-side configuratio
 | Host knob (assisted) | Standalone equivalent needed in m1n1 autonomous runtime |
 |---|---|
 | `--storage-mode ANS_NATIVE --ans-direct`, `WOM1_ANS_CONTRACT` | ANS-DIRECT stage instead of `HV_AUTONOMOUS_STAGE_PCI_NVME` |
-| `WOM1_AGX_G2_POWER_BROKER=1` + make flags `AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT` | AGX G2 full-owner broker enabled at autonomous boot |
+| `WOM1_AGX_G2_POWER_BROKER=1` + make flags `AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE` | AGX G2 full-owner broker, two-layer scanout and CPPC capacity scale enabled at autonomous boot |
 | `WOM1_CPPC=1`, `WOM1_PCPU_PSTATE=12`, `WOM1_DRAMCFG_FOLLOW_PSTATE=1` | the same CPPC / p-state / DRAM config |
 | `--guest-ram-profile expanded`, `--low-mem` | the expanded guest layout in the generated layout |
-| Mu `MUANSCPPC002` (APPL0002 + APPL0003 + CPPC) | `build-standalone.sh` packing that FD with a matching layout version |
+| Mu `MUCPC001` (APPL0002 + APPL0003 + APPL0005 KBDL + CPPC capacity) | `build-standalone.sh` packing that FD with a matching layout version |
 
 Owner: m1n1 (the autonomous runtime) and `build-standalone.sh`, not the installer. The
 smallest falsifiable checkpoint is one standalone cold boot of a packed
-`closedv5 + MUANSCPPC002` image with the bench's assisted rollback in place. Success means
+`6a9c2435-source + MUCPC001` image with the bench's assisted rollback in place. Success means
 the installed Windows reaches the desktop on native AppleAns, with APPL0002 at Code 0
-after `arm-gpu-once.ps1`. The installer encodes this gap as
+after `working-profile.ps1` and one reboot. The installer encodes this gap as
 `boot_working_profile.status = "missing"`. `stage-esp --profile working` refuses and
 prints the blocker.
 
@@ -118,12 +120,16 @@ Inputs:
    and verified against Microsoft's published SHA-256 (section 4a). Its edition comes from `--edition`
    (resolved from the WIM XML, read-only) or from `--edition-index`.
 2. Driver packages pinned in `tools/installer/artifacts.json`, each with its SHA-256:
-   - AppleAgx 30.0.2341.0 from fd410f54c (EXP2341), signer E9BE15BD…
-   - AppleAns 0.4.8.0 (ANSBUS1), signer 35F48BAE…
-   - AppleInput (CI 33113494073), the same bytes as the guarded-reinstall payload.
+   - AppleAgx 30.0.2481.0 from pkg/next 04fe217c2 (EXP2481), signer E9BE15BD…;
+   - AppleAns 0.4.8.9 (ANSBUILD029-AA) with its install scripts from the same pkg/next
+     commit (the `git` root in `artifacts.json`), signer 35F48BAE…;
+   - AppleInput (CI 33113494073), the installed bench bytes (sys 15FBB42E);
+   - AppleKbdBacklight LVL-9c930a8f, signer 35F48BAE….
+   A test cross-checks these pins against `BENCH-M1N1.json` when that file is present.
+   Wi-Fi and Bluetooth are not included; they are still in development.
 3. Boot artifacts: the standalone release image `dist/j313/release/*` as the install
-   vehicle. The assisted working pair (m1n1 closedv5 e6ac18bb, Mu ce17dea8) is recorded
-   only as a reference.
+   vehicle. The assisted bench pair (m1n1 6a9c2435, Mu MUCPC001 d9fe3a34) is recorded only
+   as a reference.
 
 No Python, git, Xcode tools or Homebrew are needed on the J313 (user decision
 2026-11-11: "easy to install from any computer"). The end-user installer is
@@ -156,7 +162,7 @@ typed tokens):
 | G | J313 macOS | `media --usb diskN --iso … --install-id …` | erases one external USB | yes, token `ERASE-USB-diskN` |
 | H | J313 WinPE | `autounattend.xml` → `j313\deploy.cmd` | formats the 2 marked volumes, applies the image, writes boot files | unattended, after the user boots the stick |
 | I | J313 Windows | `SetupComplete.cmd` → `firstboot.ps1` | installs drivers | unattended; the user creates the account in OOBE |
-| J | J313 | working-profile `boot.bin`, `arm-gpu-once.ps1` | — | **blocked** (section 3) |
+| J | J313 | working-profile `boot.bin`, `working-profile.ps1` | — | **blocked** (section 3) |
 
 Disk layout and protection of macOS data:
 
@@ -182,15 +188,27 @@ Driver injection and first boot:
 - The installer uses no offline DISM driver injection. Microsoft does not document the
   ARM64, test-signed or boot-critical cases. Instead, `firstboot.ps1` runs from
   `SetupComplete.cmd` as SYSTEM and uses the online install paths the bench has proven
-  (pnputil, and `install-appleans.ps1` from ANS013-R1).
+  (pnputil, and `install-appleans.ps1` from pkg/next, which also sets BusType 0x11).
+- AppleInput: after `pnputil /add-driver /install`, `firstboot.ps1` writes the bench
+  publication values `TransportOnly=0`, `PublishKeyboard=1` and `PublishTrackpad=1` and
+  reads them back. The INF writes 1/0/0, which hides the built-in keyboard and trackpad
+  (EXP-144).
 - Storage on first boot: the install vehicle boots through the vNVMe bridge, so Windows
   uses the in-box stornvme. AppleAns is installed boot-start, with records, the devnode and
   the StartOverride guard (`ans-dual-boot.ps1`). That keeps both bridge and native boots
-  working, which is what makes the later switch to native ANS possible.
-- GPU: the AppleAgx package is staged only. The signer is trusted and `pnputil /add-driver`
-  runs. APPL0002 exists only with a working-profile image. `arm-gpu-once.ps1` sets
-  `G3Armed=1` and `DisableDDisplay=1` for the next boot, as stage2341.ps1 does. No `Wom1*`
-  switch is set. A test asserts that.
+  working, which is what makes the later switch to native ANS possible. Then
+  `Parameters\Device BounceEnable=1` is written and read back, the bench configuration of
+  0.4.8.9 (the bounce path fixes the 0.4.8.3 unaligned-write stall).
+- GPU and keyboard backlight: both packages are copied to `C:\ProgramData\J313\drivers`
+  but not staged at first boot. A GPU package staged under a profile without the full-owner
+  m1n1 bugchecked the bench (0x133, 2026-11-15), and `firstboot.ps1` refuses if one is
+  staged. Their devices (APPL0002 and APPL0005) exist only with a working-profile image.
+  Under that image, `working-profile.ps1`:
+  - refuses unless both devices are present and the payload hashes match;
+  - installs the backlight;
+  - verifies and trusts the GPU signer, then stages the GPU package;
+  - arms `G3Armed=1` and `DisableDDisplay=1` for the next boot, as stage2481.ps1 does.
+  No `Wom1*` switch is set; a test asserts that.
 - Test signing: `deploy.cmd` runs `bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default}
   testsigning on`. All three driver signers are test certificates.
 - OOBE: there is no `oobeSystem` pass and no stored password. The user creates the local
@@ -386,10 +404,10 @@ New checkpoints:
 ## 7. Decisions open for the user
 
 1. Ship the bench "normal switch set" (`Wom1JobDiagnostics`, `Wom1CrossProcessPairs`,
-   `Wom1SubmitRequeue` = 1, under which EXP2341 was measured), or nothing (the current
+   `Wom1SubmitRequeue` = 1, the bench switch set of the EXP2481 measurements), or nothing (the current
    default)?
 2. GPU arm policy for daily use. The KMD needs `G3Armed=1` before every boot. The options
-   are a manual `arm-gpu-once.ps1`, a re-arm after each healthy boot, or a release KMD
+   are a manual `working-profile.ps1`-style arm, a re-arm after each healthy boot, or a release KMD
    build without the one-shot gate.
 3. Who builds the working-profile image (section 3), and whether to refresh the install
    vehicle first: `scripts/build-standalone.sh --release --display physical --debug off`

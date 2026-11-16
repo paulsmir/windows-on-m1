@@ -20,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,8 +59,10 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
         for item in group["files"]:
             if not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
                 raise InstallerError(f"group {name}: bad sha256 for {item['path']}")
-            if item["root"] not in ("artifacts", "repo"):
+            if item["root"] not in ("artifacts", "repo", "git"):
                 raise InstallerError(f"group {name}: bad root for {item['path']}")
+            if item["root"] == "git" and not re.fullmatch(r"[0-9a-f]{40}", item.get("ref", "")):
+                raise InstallerError(f"group {name}: a git item pins a 40-hex commit ref ({item['path']})")
     return data
 
 
@@ -82,7 +85,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+GIT_CACHE = Path(tempfile.gettempdir()) / "j313-installer-git"
+
+
 def resolve(item: dict, artifact_root: Path) -> Path:
+    """Local path of a manifest item; a 'git' item is materialised read-only from <ref>:<path>."""
+    if item["root"] == "git":
+        dest = GIT_CACHE / item["ref"][:12] / item["path"]
+        if not dest.is_file():
+            try:
+                blob = subprocess.run(["git", "-C", str(REPO), "show", f"{item['ref']}:{item['path']}"],
+                                      check=True, capture_output=True).stdout
+            except (OSError, subprocess.CalledProcessError):
+                return dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob)
+        return dest
     base = artifact_root if item["root"] == "artifacts" else REPO
     return base / item["path"]
 
@@ -171,8 +189,8 @@ PHASES = [
     ("W", "J313 macOS", "sh j313-install.sh windows-iso", "Windows 11 Arm64 ISO from Microsoft, hash-checked"),
     ("G", "J313 macOS", "sh j313-install.sh media", "erase USB; ISO + payload + autounattend.xml + deploy.cfg"),
     ("H", "J313 WinPE, unattended", "deploy.cmd", "format marked volumes; DISM apply; bcdboot; testsigning; power off"),
-    ("I", "J313 Windows first boot", "SetupComplete", "AppleInput; AppleAns (install-appleans.ps1); AppleAgx staged"),
-    ("J", "J313 (blocked)", "working-profile boot.bin + arm-gpu-once.ps1",
+    ("I", "J313 Windows first boot", "SetupComplete", "AppleInput (0/1/1); AppleAns 0.4.8.9 (BounceEnable=1); GPU + backlight copied only"),
+    ("J", "J313 (blocked)", "working-profile boot.bin + working-profile.ps1",
      "BLOCKED: no standalone working-profile boot.bin exists (native ANS + GPU)"),
 ]
 
@@ -202,18 +220,20 @@ def cmd_plan(args, manifest, ex: Executor) -> int:
     return 0 if not failures else 1
 
 
-BUNDLE_GROUPS = ["boot_install_vehicle", "driver_appleans", "driver_appleagx", "driver_appleinput"]
+BUNDLE_GROUPS = ["boot_install_vehicle", "driver_appleans", "driver_appleagx", "driver_appleinput",
+                 "driver_applekbdbacklight"]
 BUNDLE_LAYOUT = {
     "boot_install_vehicle": "boot/install-vehicle",
     "driver_appleans": "drivers/AppleAns",
     "driver_appleagx": "drivers/AppleAgx",
     "driver_appleinput": "drivers/AppleInput",
+    "driver_applekbdbacklight": "drivers/AppleKbdBacklight",
 }
 PAYLOAD_SCRIPTS = [
     (HERE / "winpe" / "deploy.cmd", "deploy.cmd"),
     (HERE / "firstboot" / "SetupComplete.cmd", "firstboot/SetupComplete.cmd"),
     (HERE / "firstboot" / "firstboot.ps1", "firstboot/firstboot.ps1"),
-    (HERE / "firstboot" / "arm-gpu-once.ps1", "firstboot/arm-gpu-once.ps1"),
+    (HERE / "firstboot" / "working-profile.ps1", "firstboot/working-profile.ps1"),
     (HERE / "winpe" / "autounattend.xml", "autounattend.xml"),
     (HERE / "j313-install.sh", "j313-install.sh"),
     (HERE / "bootstrap.sh", "bootstrap.sh"),

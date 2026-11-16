@@ -67,6 +67,45 @@ class ManifestTests(unittest.TestCase):
                 if item["root"] == "repo":
                     self.assertEqual(inst.sha256_file(ROOT / item["path"]), item["sha256"], item["path"])
 
+    def test_git_pins_match_their_objects(self):
+        manifest = inst.load_manifest()
+        items = [i for g in manifest["groups"].values() for i in g["files"] if i["root"] == "git"]
+        self.assertTrue(items)
+        for item in items:
+            proc = subprocess.run(["git", "-C", str(ROOT), "show", f"{item['ref']}:{item['path']}"],
+                                  capture_output=True)
+            if proc.returncode:
+                self.skipTest(f"{item['ref'][:12]} not in this clone")
+            self.assertEqual(hashlib.sha256(proc.stdout).hexdigest(), item["sha256"], item["path"])
+
+    def test_git_item_needs_a_full_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(inst.MANIFEST_PATH.read_text())
+            data["groups"]["driver_appleans"]["files"][3]["ref"] = "pkg/next"
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(inst.InstallerError, "40-hex"):
+                inst.load_manifest(path)
+
+    def test_manifest_matches_the_bench_standard(self):
+        bench_path = inst.default_artifact_root() / ".local" / "experiments" / "BENCH-M1N1.json"
+        if not bench_path.is_file():
+            self.skipTest("BENCH-M1N1.json not on this host")
+        bench = json.loads(bench_path.read_text())
+        groups = inst.load_manifest()["groups"]
+        pins = {i["sha256"] for g in groups.values() for i in g["files"]}
+        self.assertIn(bench["accepted"]["sha256"], pins)                 # m1n1 reference
+        self.assertIn(bench["standard_mu"]["sha256"], pins)              # Mu reference
+        self.assertIn(bench["storage_driver"]["current"]["sys_sha256"], pins)
+        for key in ("sys", "inf", "cat"):
+            self.assertIn(bench["keyboard_guest_package"][key], pins)
+        commit = bench["package_line"]["commit"]
+        self.assertIn(commit[:12], groups["driver_appleagx"]["provenance"])
+        self.assertTrue(all(i["ref"] == commit for g in groups.values() for i in g["files"] if i["root"] == "git"))
+        self.assertEqual(groups["driver_appleans"]["device_parameters"], {"BounceEnable": 1})
+        self.assertIn("BounceEnable=1", bench["storage_driver"]["current"]["parameters"])
+        self.assertNotIn("wifi", " ".join(groups).lower())
+
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = json.loads(inst.MANIFEST_PATH.read_text())
@@ -139,11 +178,32 @@ class WinPeScriptTests(unittest.TestCase):
             data = path.read_bytes()
             self.assertEqual(data.count(b"\n"), data.count(b"\r\n"), path)
 
+    def test_firstboot_sets_the_bench_parameters(self):
+        text = (ROOT / "tools" / "installer" / "firstboot" / "firstboot.ps1").read_text()
+        self.assertIn("TransportOnly = 0; PublishKeyboard = 1; PublishTrackpad = 1", text)
+        self.assertIn("Services\\AppleAns\\Parameters\\Device' ([ordered]@{ BounceEnable = 1 })", text)
+        self.assertIn("readback", text)
+
+    def test_firstboot_never_stages_gpu_or_backlight(self):
+        text = (ROOT / "tools" / "installer" / "firstboot" / "firstboot.ps1").read_text()
+        for line in text.splitlines():
+            if "pnputil" in line and "add-driver" in line:
+                self.assertNotRegex(line, r"AppleAgx|AppleKbdBacklight")
+        self.assertIn("refusing to leave it under the install-vehicle profile", text)
+
+    def test_working_profile_script_order(self):
+        text = (ROOT / "tools" / "installer" / "firstboot" / "working-profile.ps1").read_text()
+        body = text.split("#>", 1)[1]
+        order = [body.index(k) for k in ("APPL0002", "payload hash mismatch", "AppleKbdBacklight.inf",
+                                         "E9BE15BD2A184BFABA0C8035B3C620C58037A241",
+                                         "AppleAgxRenderAdmission.inf", "-Name G3Armed")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("is not present: boot the working-profile image first", body)
+
     def test_firstboot_does_not_arm_gpu(self):
         text = (ROOT / "tools" / "installer" / "firstboot" / "firstboot.ps1").read_text()
-        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("#", "<#")))
-        self.assertNotIn("New-ItemProperty", code.split("#>", 1)[-1])
-        self.assertNotIn("-Name G3Armed", text)
+        self.assertNotIn("G3Armed", text)
+        self.assertNotIn("DisableDDisplay", text)
 
 
 class BundleToolTests(unittest.TestCase):
@@ -162,7 +222,8 @@ class BundleToolTests(unittest.TestCase):
 
     def test_bundle_carries_the_shell_installer(self):
         rels = [rel for _, rel in inst.PAYLOAD_SCRIPTS]
-        for needed in ("j313-install.sh", "autounattend.xml", "deploy.cmd", "firstboot/SetupComplete.cmd"):
+        for needed in ("j313-install.sh", "bootstrap.sh", "autounattend.xml", "deploy.cmd",
+                       "firstboot/SetupComplete.cmd", "firstboot/firstboot.ps1", "firstboot/working-profile.ps1"):
             self.assertIn(needed, rels)
 
 

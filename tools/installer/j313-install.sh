@@ -644,15 +644,17 @@ plan() {
     verify_bundle
     [ -f "$BUNDLE/release.txt" ] && sed 's/^/  /' "$BUNDLE/release.txt"
     say "Phases:"
-    say "  B. [you, J313 macOS] official Asahi installer: 'UEFI environment only', leave the Windows space free"
-    say "  C. [you, J313 1TR]   'Finish Installation': boot policy + m1n1 stage 1 (Apple security)"
+    say "  install (no Asahi entry yet): W + G below, then A1 our OS entry for the Asahi installer,"
+    say "    A2 the official Asahi installer with that entry (you answer it; it shuts down),"
+    say "    then you finish its step in 1TR; the Mac boots our image and WinPE installs Windows."
+    say "  guided (existing Asahi 'UEFI environment only' entry): D, E, F, W, G:"
     say "  D. preflight          J313 identity, Asahi stub + ESP, free extent after the ESP"
     say "  E. stage-esp          back up and replace <ESP>/m1n1/boot.bin"
     say "  F. partition          WINESP (FAT32 512 MiB) + WINDOWS (ExFAT placeholder) in the free extent"
     say "  W. windows-iso        Windows 11 Arm64 ISO from Microsoft in your language, hash-checked"
     say "  G. media              erase a USB stick; ISO + payload + autounattend.xml"
     say "  H. [J313 WinPE]       deploy.cmd: format the marked volumes, apply, bcdboot, testsigning; power off"
-    say "  I. [J313 first boot]  SetupComplete: AppleInput, AppleAns, AppleAgx staged"
+    say "  I. [J313 first boot]  SetupComplete: AppleInput (0/1/1), AppleAns 0.4.8.9 (BounceEnable=1); GPU + backlight copied only"
     say "  J. [blocked]          working-profile boot.bin (native SSD + GPU) does not exist yet"
 }
 
