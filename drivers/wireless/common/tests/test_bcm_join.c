@@ -368,6 +368,19 @@ int main(void)
         assert(BCM_KTRACE_MAX == 64u && BCM_KT_FW_EVENT == 12 && BCM_KT_CHANSPEC == 13);
     }
 
+    /* 0.1.19.0 (EXP2549): BSS Transition bit (Extended Capabilities, bit 19 = octet 2 bit 3)
+     * of our own association request IEs: 0 no IE, 1 clear, 2 set */
+    {
+        const uint8_t set[] = {0x30, 2, 1, 0, 127, 8, 0x04, 0x00, 0x08, 0x00, 0x01, 0x40, 0, 0x40};
+        const uint8_t clr[] = {127, 8, 0x04, 0x00, 0x00, 0x00, 0x01, 0x40, 0, 0x40};
+        const uint8_t shrt[] = {127, 2, 0x04, 0x00};
+        const uint8_t none[] = {0x30, 2, 1, 0};
+        assert(bcm_extcap_btm(set, sizeof(set)) == 2);
+        assert(bcm_extcap_btm(clr, sizeof(clr)) == 1);
+        assert(bcm_extcap_btm(shrt, sizeof(shrt)) == 1);    /* field shorter than octet 2: bit clear */
+        assert(bcm_extcap_btm(none, sizeof(none)) == 0 && bcm_extcap_btm(NULL, 0) == 0);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

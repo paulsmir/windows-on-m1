@@ -291,6 +291,9 @@ typedef struct BCM_BUS {
     KSPIN_LOCK KTraceLock;
     ULONGLONG KTraceT0;
     volatile LONG KDataTx, KDataRxU, KDataRxM, M4Holds, M4HoldTimeouts, TxStatusNonZero;
+    /* 0.1.19.0 (EXP2549): set by the miniport only (the probe never sets it): ScanPrepare turns
+     * the firmware's WNM (802.11v, incl. BSS transition) off before C_UP */
+    BOOLEAN WnmOff;
     /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
     volatile LONG ScanActive;
     KEVENT ScanDone;

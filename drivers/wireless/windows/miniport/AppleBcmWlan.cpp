@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 18u
+#define WLAN_VERSION 19u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -223,6 +223,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
+    volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
     volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
     volatile LONG AssocIesStep, AssocIesFw;
@@ -683,6 +684,7 @@ static NTSTATUS WlanRadioUp(_In_ WDFDEVICE Device)
     NTSTATUS st;
     if (!InterlockedCompareExchange(&bus->RingsUp, 0, 0))
         return STATUS_DEVICE_NOT_READY;
+    bus->WnmOff = TRUE;                           /* 0.1.19.0: the firmware's 802.11v off (WDI owns it) */
     st = BcmBusScanPrepare(Device, bus, &w->ScanVer);
     if (st == STATUS_SUCCESS) {
         /* W5: link events to the connect state machine (receive-only; transmits nothing) */
@@ -787,6 +789,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
+    BcmWriteReceipt(Device, L"WlanConnBtm", (ULONG)w->ConnBtm);
+    BcmWriteReceipt(Device, L"WlanAssocExtCapBtm", (ULONG)w->AssocExtCapBtm);
     BcmWriteReceipt(Device, L"WlanChanspecLast", (ULONG)w->ChanspecLast);
     BcmWriteReceipt(Device, L"WlanChanspecChanged", (ULONG)w->ChanspecChanged);
     BcmWriteReceipt(Device, L"WlanChanspecReads", (ULONG)w->ChanspecReads);
@@ -1133,6 +1137,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                         (VOID)BcmBusAssocIes(bus, req, WLAN_ASSOC_IES_MAX, &reqLen, resp, WLAN_ASSOC_IES_MAX, &respLen,
                                              &aiStep, &aiFw);
                         InterlockedExchange(&w->AssocIesStep, (LONG)aiStep);
+                        InterlockedExchange(&w->AssocExtCapBtm, aiStep == 0 ? bcm_extcap_btm(req, reqLen) : 0);
                         InterlockedExchange(&w->AssocIesFw, aiFw);
                     }
                 } else {
@@ -1565,6 +1570,7 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 mc = mc || cp->MulticastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_CCMP;
                 mcNone = mcNone || cp->MulticastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_NONE;
             }
+            InterlockedExchange(&w->ConnBtm, cp->ConnectionSettings.BSSTransitionSupported ? 1 : 0);
             c->Psk = (psk && uc && mc) ? TRUE : FALSE;
             c->Supported = (c->Psk || (open && ucNone && mcNone)) ? TRUE : FALSE;
             if (cp->SSIDList.ElementCount >= 1 && cp->SSIDList.pElements[0].ElementCount <= 32) {
@@ -2325,6 +2331,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
             WdfRegistryClose(key);
         }
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
+        w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

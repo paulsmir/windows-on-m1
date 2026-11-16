@@ -193,5 +193,8 @@ uint16_t bcm_fw_event_aux(uint32_t status, uint32_t reason, int bss_differs);
 int bcm_bss_differs(const uint8_t *addr, const uint8_t joined[6]);
 /* REASSOC, ROAM, ROAM_PREP, ROAM_START */
 int bcm_event_is_roam(uint32_t ev);
+/* 0.1.19.0: the BSS Transition bit (IEEE 802.11 Extended Capabilities, element 127, bit 19 =
+ * capability octet 2 bit 3) of an IE list: 0 no element, 1 clear (or field too short), 2 set */
+int bcm_extcap_btm(const uint8_t *ies, size_t len);
 
 #endif

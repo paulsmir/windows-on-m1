@@ -2598,6 +2598,26 @@ NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG
     }
     st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"EventMaskWait", L"EventMaskFw", st, fw);
+    if (Ctx->WnmOff) {
+        /* 0.1.19.0 (EXP2549): WiFiCx/WDI owns 802.11v -- the interface capability
+         * BSSTransitionSupported stays FALSE and the connect's BSSTransitionSupported decides
+         * whether the station advertises bit 19 (TlvGenerated_.hpp), so the firmware must not
+         * advertise or act on BSS transition by itself.  "wnm" 0 = every WNM feature off
+         * (bcmdhd bitmask convention: HYPOTHESIS, no local header); set while down, read back,
+         * and checked in our association request (receipt WlanAssocExtCapBtm). */
+        ULONG before = 0xffffffffu, after = 0xffffffffu;
+        n = bcm_iovar_build(io, cap, "wnm", zero, 4);
+        if (BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 4, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 4)
+            before = (ULONG)out[0] | (ULONG)out[1] << 8 | (ULONG)out[2] << 16 | (ULONG)out[3] << 24;
+        BcmWriteReceipt(Device, L"WnmBefore", before);
+        n = bcm_iovar_build(io, cap, "wnm", zero, 4);
+        st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+        BcmStepReceipt(Device, L"WnmSetWait", L"WnmSetFw", st, fw);
+        n = bcm_iovar_build(io, cap, "wnm", zero, 4);
+        if (BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 4, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 4)
+            after = (ULONG)out[0] | (ULONG)out[1] << 8 | (ULONG)out[2] << 16 | (ULONG)out[3] << 24;
+        BcmWriteReceipt(Device, L"WnmReadback", after);
+    }
     /* brcmf_config_dongle: C_UP 0 ... SET_INFRA 1 */
     RtlZeroMemory(io, 4);
     st = BcmIoctl(Ctx, BCM_C_UP, io, 4, NULL, 0, &fw, &rl);

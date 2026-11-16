@@ -459,3 +459,13 @@ int bcm_event_is_roam(uint32_t ev)
 {
     return ev == BCM_E_REASSOC || ev == BCM_E_ROAM || ev == BCM_E_ROAM_PREP || ev == BCM_E_ROAM_START;
 }
+
+int bcm_extcap_btm(const uint8_t *ies, size_t len)
+{
+    const uint8_t *e = ies ? bcm_ie_find(ies, len, 127u) : NULL;
+    if (!e)
+        return 0;
+    if (e[1] < 3u)
+        return 1;
+    return (e[2 + 2] & 0x08u) ? 2 : 1;
+}

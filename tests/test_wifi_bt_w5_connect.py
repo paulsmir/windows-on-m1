@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 W = ROOT / "drivers/wireless"
 BUS = (W / "windows/bcmbus/BcmBus.c").read_text()
 MP = (W / "windows/miniport/AppleBcmWlan.cpp").read_text()
+PROBE_SRC = (W / "windows/probe/AppleBcmProbe.c").read_text()
 
 
 def body(src, sig):
@@ -249,6 +250,24 @@ class W5Connect(unittest.TestCase):
         for line in MP.splitlines():
             if "Ev->addr" in line:
                 self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid)", line)
+
+    def test_wnm_off_before_up(self):
+        # 0.1.19.0 (EXP2549): WDI owns 802.11v; the firmware's WNM off before C_UP, miniport only
+        sp = body(BUS, "NTSTATUS BcmBusScanPrepare(")
+        self.assertLess(sp.index("if (Ctx->WnmOff) {"), sp.index("BCM_C_UP"))
+        w = sp[sp.index("if (Ctx->WnmOff) {"):sp.index("BCM_C_UP")]
+        order = ['L"WnmBefore"', "BCM_C_SET_VAR", 'L"WnmSetWait", L"WnmSetFw"', 'L"WnmReadback"']
+        pos = [w.index(t) for t in order]
+        self.assertEqual(pos, sorted(pos))
+        self.assertEqual(BUS.count("Ctx->WnmOff"), 1)
+        up = body(MP, "static NTSTATUS WlanRadioUp(")
+        self.assertLess(up.index("bus->WnmOff = TRUE;"), up.index("BcmBusScanPrepare("))
+        self.assertNotIn("WnmOff", PROBE_SRC)
+        # we never claim BSS transition support to Windows
+        self.assertNotIn("BSSTransitionSupported = TRUE", MP)
+        self.assertNotIn("BSSTransitionSupported = 1", MP)
+        self.assertIn("bcm_extcap_btm(req, reqLen)", MP)
+        self.assertIn("cp->ConnectionSettings.BSSTransitionSupported", MP)
 
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
