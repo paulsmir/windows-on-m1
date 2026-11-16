@@ -172,6 +172,74 @@ void bcm_mb_encode_ioctl(uint8_t *slot, uint32_t item_size, uint32_t cmd, uint16
     put32(slot + 28, (uint32_t)(req_addr >> 32));
 }
 
+static void put_addr(uint8_t *p, uint64_t a)
+{
+    put32(p, (uint32_t)(a & 0xffffffffu));
+    put32(p + 4, (uint32_t)(a >> 32));
+}
+
+/* struct msgbuf_tx_msghdr: hdr(8) txhdr(14) flags(1) seg_cnt(1) metadata_buf_addr(8)
+ * data_buf_addr(8) metadata_buf_len(2) data_len(2) rsvd(4) = 48 */
+void bcm_mb_encode_tx_post(uint8_t *slot, uint32_t item_size, uint8_t ifidx, uint32_t pktid,
+                           uint8_t prio, const uint8_t eth_hdr[14], uint64_t data_addr,
+                           uint16_t data_len)
+{
+    unsigned i;
+    clear(slot, item_size);
+    slot[0] = BCM_MSG_TX_POST;
+    slot[1] = ifidx;
+    put32(slot + 4, pktid + 1u);
+    for (i = 0; i < BCM_ETH_HLEN; i++)
+        slot[8 + i] = eth_hdr[i];
+    slot[22] = (uint8_t)(BCM_PKT_FLAGS_FRAME_802_3 | (uint8_t)((prio & 7u) << BCM_PKT_FLAGS_PRIO_SHIFT));
+    slot[23] = 1;
+    put_addr(slot + 32, data_addr);
+    put16(slot + 42, data_len);
+}
+
+/* struct msgbuf_rx_bufpost: hdr(8) metadata_buf_len(2) data_buf_len(2) rsvd(4)
+ * metadata_buf_addr(8) data_buf_addr(8) = 32 */
+void bcm_mb_encode_rxbuf_post(uint8_t *slot, uint32_t item_size, uint32_t pktid,
+                              uint64_t addr, uint16_t len)
+{
+    clear(slot, item_size);
+    slot[0] = BCM_MSG_RXBUF_POST;
+    put32(slot + 4, pktid);
+    put16(slot + 10, len);
+    put_addr(slot + 24, addr);
+}
+
+/* struct msgbuf_tx_flowring_create_req: hdr(8) da(6) sa(6) tid(1) if_flags(1)
+ * flow_ring_id(2) tc(1) priority(1) int_vector(2) max_items(2) len_item(2)
+ * flow_ring_addr(8) = 40 */
+void bcm_mb_encode_flow_create(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
+                               uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
+                               uint8_t tid, uint64_t ring_addr)
+{
+    unsigned i;
+    clear(slot, item_size);
+    slot[0] = BCM_MSG_FLOW_RING_CREATE;
+    slot[1] = ifidx;
+    for (i = 0; i < 6; i++) {
+        slot[8 + i] = da[i];
+        slot[14 + i] = sa[i];
+    }
+    slot[20] = tid;
+    put16(slot + 22, (uint16_t)(flowid + BCM_FLOWRING_IDSTART));
+    put16(slot + 28, BCM_FLOWRING_MAX_ITEM);
+    put16(slot + 30, BCM_FLOWRING_ITEMSIZE);
+    put_addr(slot + 32, ring_addr);
+}
+
+/* struct msgbuf_tx_flowring_delete_req: hdr(8) flow_ring_id(2) reason(2) rsvd(28) = 40 */
+void bcm_mb_encode_flow_delete(uint8_t *slot, uint32_t item_size, uint8_t ifidx, uint16_t flowid)
+{
+    clear(slot, item_size);
+    slot[0] = BCM_MSG_FLOW_RING_DELETE;
+    slot[1] = ifidx;
+    put16(slot + 8, (uint16_t)(flowid + BCM_FLOWRING_IDSTART));
+}
+
 /* Completions: hdr(8) status(2) flow_ring_id(2) then per type (msgbuf.c structs). */
 void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
 {
@@ -180,6 +248,7 @@ void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
     out->request_id = get32(item + 4);
     out->status = (int16_t)get16(item + 8);
     out->resp_len = out->trans_id = out->event_len = 0;
+    out->flow_ring_id = out->tx_status = out->data_len = out->data_offset = out->flags = 0;
     out->cmd = 0;
     if (out->msgtype == BCM_MSG_IOCTL_CMPLT) {
         out->resp_len = get16(item + 12);
@@ -187,6 +256,17 @@ void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
         out->cmd = get32(item + 16);
     } else if (out->msgtype == BCM_MSG_WL_EVENT) {
         out->event_len = get16(item + 12);
+    } else if (out->msgtype == BCM_MSG_TX_STATUS) {
+        out->flow_ring_id = get16(item + 10);
+        out->tx_status = get16(item + 14);
+    } else if (out->msgtype == BCM_MSG_RX_CMPLT) {
+        out->flow_ring_id = get16(item + 10);
+        out->data_len = get16(item + 14);
+        out->data_offset = get16(item + 16);
+        out->flags = get16(item + 18);
+    } else if (out->msgtype == BCM_MSG_FLOW_RING_CREATE_CMPLT ||
+               out->msgtype == BCM_MSG_FLOW_RING_DELETE_CMPLT) {
+        out->flow_ring_id = get16(item + 10);
     }
 }
 

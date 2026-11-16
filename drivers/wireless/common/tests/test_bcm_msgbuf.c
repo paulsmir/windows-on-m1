@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Host test of bcm_msgbuf.c: layout, ring index rules, message encodings. */
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,8 +10,106 @@
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
 
+/* W4: msgbuf.c data-path structs mirrored field for field (natural alignment, as the
+ * kernel structs carry no __packed); offsetof() proves the encoder/decoder offsets. */
+struct m_hdr { uint8_t msgtype, ifidx, flags, rsvd0; uint32_t request_id; };
+struct m_addr { uint32_t low, high; };
+struct m_compl { uint16_t status, flow_ring_id; };
+struct m_tx_msghdr { struct m_hdr msg; uint8_t txhdr[14]; uint8_t flags, seg_cnt;
+                     struct m_addr metadata_buf_addr, data_buf_addr;
+                     uint16_t metadata_buf_len, data_len; uint32_t rsvd0; };
+struct m_rx_bufpost { struct m_hdr msg; uint16_t metadata_buf_len, data_buf_len; uint32_t rsvd0;
+                      struct m_addr metadata_buf_addr, data_buf_addr; };
+struct m_tx_status { struct m_hdr msg; struct m_compl compl_hdr; uint16_t metadata_len, tx_status; };
+struct m_rx_complete { struct m_hdr msg; struct m_compl compl_hdr; uint16_t metadata_len, data_len,
+                       data_offset, flags; uint32_t rx_status_0, rx_status_1, rsvd0; };
+struct m_flow_create { struct m_hdr msg; uint8_t da[6], sa[6]; uint8_t tid, if_flags;
+                       uint16_t flow_ring_id; uint8_t tc, priority; uint16_t int_vector,
+                       max_items, len_item; struct m_addr flow_ring_addr; };
+struct m_flow_delete { struct m_hdr msg; uint16_t flow_ring_id, reason; uint32_t rsvd0[7]; };
+struct m_flow_resp { struct m_hdr msg; struct m_compl compl_hdr; uint32_t rsvd0[3]; };
+
+static void test_w4_codecs(void)
+{
+    uint8_t s[64], eth[14];
+    bcm_mb_completion c;
+    unsigned i;
+    /* sizes as the doc table (W4_DATAPATH.md 2) */
+    assert(sizeof(struct m_tx_msghdr) == 48 && sizeof(struct m_rx_bufpost) == 32);
+    assert(sizeof(struct m_tx_status) == 16 && sizeof(struct m_rx_complete) == 32);
+    assert(sizeof(struct m_flow_create) == 40 && sizeof(struct m_flow_delete) == 40);
+    assert(sizeof(struct m_flow_resp) == 24);
+
+    for (i = 0; i < 14; i++)
+        eth[i] = (uint8_t)(0xa0 + i);
+    memset(s, 0x5a, sizeof(s));
+    bcm_mb_encode_tx_post(s, BCM_FLOWRING_ITEMSIZE, 0, 41, 6, eth, 0x123456789abcull, 1486);
+    assert(s[offsetof(struct m_tx_msghdr, msg.msgtype)] == 0x0f && s[1] == 0);
+    assert(rd32(s + offsetof(struct m_tx_msghdr, msg.request_id)) == 42);      /* pktid + 1 */
+    assert(memcmp(s + offsetof(struct m_tx_msghdr, txhdr), eth, 14) == 0);
+    assert(s[offsetof(struct m_tx_msghdr, flags)] == (0x01 | 6 << 5));
+    assert(s[offsetof(struct m_tx_msghdr, seg_cnt)] == 1);
+    assert(rd32(s + offsetof(struct m_tx_msghdr, data_buf_addr.low)) == 0x56789abcu);
+    assert(rd32(s + offsetof(struct m_tx_msghdr, data_buf_addr.high)) == 0x1234u);
+    assert(rd16(s + offsetof(struct m_tx_msghdr, data_len)) == 1486);
+    assert(rd32(s + offsetof(struct m_tx_msghdr, metadata_buf_addr.low)) == 0);
+    assert(rd16(s + offsetof(struct m_tx_msghdr, metadata_buf_len)) == 0);
+    assert(s[48] == 0x5a);                                                       /* item bound */
+    bcm_mb_encode_tx_post(s, 48, 1, 7, 9, eth, 0, 0);                            /* prio masked to 3 bits */
+    assert(s[22] == (0x01 | 1 << 5) && s[1] == 1);
+
+    memset(s, 0x5a, sizeof(s));
+    bcm_mb_encode_rxbuf_post(s, 32, 2047, 0xfedc00001000ull, 2048);
+    assert(s[0] == 0x11 && rd32(s + offsetof(struct m_rx_bufpost, msg.request_id)) == 2047);
+    assert(rd16(s + offsetof(struct m_rx_bufpost, data_buf_len)) == 2048);
+    assert(rd32(s + offsetof(struct m_rx_bufpost, data_buf_addr.low)) == 0x1000u);
+    assert(rd32(s + offsetof(struct m_rx_bufpost, data_buf_addr.high)) == 0xfedcu);
+    assert(rd16(s + offsetof(struct m_rx_bufpost, metadata_buf_len)) == 0 && s[32] == 0x5a);
+
+    memset(s, 0x5a, sizeof(s));
+    bcm_mb_encode_flow_create(s, 40, 0, 3, eth, eth + 6, 2, 0x80001000ull);
+    assert(s[0] == 0x03 && rd32(s + 4) == 0);
+    assert(memcmp(s + offsetof(struct m_flow_create, da), eth, 6) == 0);
+    assert(memcmp(s + offsetof(struct m_flow_create, sa), eth + 6, 6) == 0);
+    assert(s[offsetof(struct m_flow_create, tid)] == 2 && s[offsetof(struct m_flow_create, if_flags)] == 0);
+    assert(rd16(s + offsetof(struct m_flow_create, flow_ring_id)) == 5);        /* flowid + 2 */
+    assert(rd16(s + offsetof(struct m_flow_create, max_items)) == 512);
+    assert(rd16(s + offsetof(struct m_flow_create, len_item)) == 48);
+    assert(rd32(s + offsetof(struct m_flow_create, flow_ring_addr.low)) == 0x80001000u);
+    assert(rd16(s + offsetof(struct m_flow_create, int_vector)) == 0 && s[40] == 0x5a);
+
+    memset(s, 0x5a, sizeof(s));
+    bcm_mb_encode_flow_delete(s, 40, 0, 3);
+    assert(s[0] == 0x05 && rd16(s + offsetof(struct m_flow_delete, flow_ring_id)) == 5);
+    assert(rd16(s + offsetof(struct m_flow_delete, reason)) == 0 && s[39] == 0 && s[40] == 0x5a);
+
+    /* completions */
+    memset(s, 0, sizeof(s));
+    s[0] = 0x10; s[1] = 0; s[4] = 42;                                           /* request_id = pktid + 1 */
+    s[offsetof(struct m_tx_status, compl_hdr.flow_ring_id)] = 5;
+    s[offsetof(struct m_tx_status, tx_status)] = 3;
+    bcm_mb_decode(s, &c);
+    assert(c.msgtype == 0x10 && c.request_id == 42 && c.flow_ring_id == 5 && c.tx_status == 3 && c.status == 0);
+    memset(s, 0, sizeof(s));
+    s[0] = 0x12; s[4] = 0x34; s[5] = 0x02;
+    s[offsetof(struct m_rx_complete, data_len)] = 0xdc; s[offsetof(struct m_rx_complete, data_len) + 1] = 0x05;
+    s[offsetof(struct m_rx_complete, data_offset)] = 4;
+    s[offsetof(struct m_rx_complete, flags)] = 0x01;
+    bcm_mb_decode(s, &c);
+    assert(c.request_id == 0x234 && c.data_len == 1500 && c.data_offset == 4 && c.flags == 1 && c.tx_status == 0);
+    memset(s, 0, sizeof(s));
+    s[0] = 0x04; s[offsetof(struct m_flow_resp, compl_hdr.status)] = 0xfe; s[9] = 0xff;
+    s[offsetof(struct m_flow_resp, compl_hdr.flow_ring_id)] = 6;
+    bcm_mb_decode(s, &c);
+    assert(c.status == -2 && c.flow_ring_id == 6);
+    s[0] = 0x06; s[8] = 0; s[9] = 0;
+    bcm_mb_decode(s, &c);
+    assert(c.status == 0 && c.flow_ring_id == 6 && c.data_len == 0);
+}
+
 int main(void)
 {
+    test_w4_codecs();
     bcm_mb_layout l;
     assert(bcm_mb_make_layout(4, &l) != 0);
     assert(bcm_mb_make_layout(8, &l) != 0);

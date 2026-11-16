@@ -1,6 +1,8 @@
 # W4: data path - flowrings, TX, RX pool, completions (design note)
 
-**Status:** design.  Code follows in host-testable pieces first.
+**Status:** 4a done (common code with host tests): `bcm_msgbuf` data-path codecs with offsetof
+proofs, `bcm_flow.c`, `bcm_pktid.c` (+ RX post accounting), `bcm_frame.c`, test
+`common/tests/test_bcm_w4.c`.  Not yet compiled with MSVC: the files join a vcxproj in 4b.
 
 **Hardware gate:** the first W4 boot transmits, so it waits for the country decision (W3).
 Before that, it runs only:
@@ -85,7 +87,7 @@ tests prove every offset with `offsetof` on mirrored structs, as for escan.
 | flowring table: hash, prio2fifo, state machine CLOSED→(create sent)→OPEN→CLOSING→removed, the create-failure path, lookup | common `bcm_flow.c` (new) | yes |
 | pktid maps (TX 2048 / RX 2048): alloc/free, generation-checked lookup, leak counters | common `bcm_pktid.c` (new) | yes |
 | RX pool accounting: posted, max, threshold refill count | common (with pktid) | yes |
-| 802.11+SNAP ↔ 802.3 converters (DA/SA/BSSID per ToDS/FromDS for STA; SNAP/RFC1042 and bridge-tunnel; drop non-SNAP) | common `bcm_frame.c` (new) | yes |
+| 802.11+SNAP ↔ 802.3 converters (DA/SA/BSSID per ToDS/FromDS for STA; RFC1042 and bridge-tunnel stripped, RFC1042 IPX/AARP and non-SNAP kept as 802.3 length frames, as Linux `ieee80211_data_to_8023`; TX zero-copy: payload stays in the fragment at an offset) | common `bcm_frame.c` (new) | yes |
 | per-flow ring memory (512 × 48 = 24 KiB each, up to 4 in STA) | bcmbus: a second common buffer, flowring slab inside the window, explicit bound | build + hardware |
 | flowring index slots (2 + flowid) in the DMA index block | bcmbus (`bcm_mb` index helpers already address any ring id) | yes (index offsets) |
 | TX/RX completion dispatch in the DPC (TX_COMPLETE and RX_COMPLETE rings, read today only for ctrl) | bcmbus DPC: generic D2H ring drain with per-type callbacks | partly |

@@ -143,6 +143,25 @@ void bcm_mb_ring_consume(bcm_mb_ring *ring, uint32_t n);
 #define BCM_MSG_EVENT_BUF_POST      0x0du
 #define BCM_MSG_WL_EVENT            0x0eu
 #define BCM_MSG_D2H_MAILBOX_DATA    0x24u
+/* W4 data path (msgbuf.c MSGBUF_TYPE_*) */
+#define BCM_MSG_FLOW_RING_CREATE        0x03u
+#define BCM_MSG_FLOW_RING_CREATE_CMPLT  0x04u
+#define BCM_MSG_FLOW_RING_DELETE        0x05u
+#define BCM_MSG_FLOW_RING_DELETE_CMPLT  0x06u
+#define BCM_MSG_TX_POST                 0x0fu
+#define BCM_MSG_TX_STATUS               0x10u
+#define BCM_MSG_RXBUF_POST              0x11u
+#define BCM_MSG_RX_CMPLT                0x12u
+#define BCM_PKT_FLAGS_FRAME_802_3       0x01u
+#define BCM_PKT_FLAGS_FRAME_802_11      0x02u   /* monitor frames only */
+#define BCM_PKT_FLAGS_FRAME_MASK        0x07u
+#define BCM_PKT_FLAGS_PRIO_SHIFT        5u
+#define BCM_FLOWRING_IDSTART            2u      /* BRCMF_H2D_MSGRING_FLOWRING_IDSTART */
+#define BCM_FLOWRING_MAX_ITEM           512u    /* BRCMF_H2D_TXFLOWRING_MAX_ITEM */
+#define BCM_FLOWRING_ITEMSIZE           48u     /* BRCMF_H2D_TXFLOWRING_ITEMSIZE */
+#define BCM_ETH_HLEN                    14u
+#define BCM_MSGBUF_MAX_PKT_SIZE         2048u
+#define BCM_RXBUFPOST_THRESHOLD         32u
 #define BCM_IOCTL_REQ_PKTID         0xfffeu
 #define BCM_C_GET_VAR               262u
 
@@ -152,6 +171,23 @@ void bcm_mb_encode_buf_post(uint8_t *slot, uint32_t item_size, int event, uint32
 void bcm_mb_encode_ioctl(uint8_t *slot, uint32_t item_size, uint32_t cmd, uint16_t trans_id,
                          uint16_t in_len, uint16_t out_len, uint64_t req_addr);
 
+/* W4 H2D data items (msgbuf.c structs, natural alignment; offsets proven in the test).
+ * TX_POST (48 B, per-flow ring): request_id = pktid + 1, flags = 802.3 | prio << 5,
+ * seg_cnt 1, txhdr = the 14-byte Ethernet header, data = the payload after it. */
+void bcm_mb_encode_tx_post(uint8_t *slot, uint32_t item_size, uint8_t ifidx, uint32_t pktid,
+                           uint8_t prio, const uint8_t eth_hdr[14], uint64_t data_addr,
+                           uint16_t data_len);
+/* RXBUF_POST (32 B, RXPOST ring): request_id = pktid, data buffer address/length. */
+void bcm_mb_encode_rxbuf_post(uint8_t *slot, uint32_t item_size, uint32_t pktid,
+                              uint64_t addr, uint16_t len);
+/* FLOW_RING_CREATE (40 B, control ring): request_id 0, flow_ring_id = flowid + 2,
+ * tid = the flow's FIFO (brcmf_flowring_tid), 512 x 48 items at ring_addr. */
+void bcm_mb_encode_flow_create(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
+                               uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
+                               uint8_t tid, uint64_t ring_addr);
+/* FLOW_RING_DELETE (40 B, control ring): flow_ring_id = flowid + 2, reason 0. */
+void bcm_mb_encode_flow_delete(uint8_t *slot, uint32_t item_size, uint8_t ifidx, uint16_t flowid);
+
 typedef struct bcm_mb_completion {
     uint8_t msgtype, ifidx;
     uint32_t request_id;
@@ -160,6 +196,11 @@ typedef struct bcm_mb_completion {
     uint16_t trans_id;          /* IOCTL_CMPLT */
     uint32_t cmd;               /* IOCTL_CMPLT */
     uint16_t event_len;         /* WL_EVENT */
+    uint16_t flow_ring_id;      /* completion header word 2 (TX_STATUS, FLOW_RING_*_CMPLT) */
+    uint16_t tx_status;         /* TX_STATUS */
+    uint16_t data_len;          /* RX_CMPLT */
+    uint16_t data_offset;       /* RX_CMPLT (0: use the shared rx_dataoffset) */
+    uint16_t flags;             /* RX_CMPLT */
 } bcm_mb_completion;
 void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out);
 

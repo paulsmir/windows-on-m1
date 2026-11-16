@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT */
+/* See bcm_flow.h for contracts and behaviour references. */
+#include "bcm_flow.h"
+#include "bcm_msgbuf.h"
+
+const uint8_t bcm_prio2fifo[8] = {0, 1, 1, 0, 2, 2, 3, 3};
+
+void bcm_flow_init(bcm_flow_table *t, uint32_t n)
+{
+    uint32_t i;
+    uint8_t *p = (uint8_t *)t;
+    for (i = 0; i < sizeof(*t); i++)
+        p[i] = 0;
+    t->n = n > BCM_FLOW_MAX ? BCM_FLOW_MAX : n;
+}
+
+uint16_t bcm_flow_lookup(const bcm_flow_table *t, uint8_t prio, uint8_t ifidx)
+{
+    uint32_t i;
+    uint8_t fifo;
+    if (prio > 7u)
+        return BCM_FLOW_INVALID;
+    fifo = bcm_prio2fifo[prio];
+    for (i = 0; i < t->n; i++) {
+        const bcm_flow *f = &t->f[i];
+        if (f->state != BCM_FLOW_FREE && f->state != BCM_FLOW_LEAKED && f->fifo == fifo &&
+            f->ifidx == ifidx)
+            return (uint16_t)i;
+    }
+    return BCM_FLOW_INVALID;
+}
+
+uint16_t bcm_flow_create(bcm_flow_table *t, uint8_t prio, uint8_t ifidx, const uint8_t da[6])
+{
+    uint32_t i, k;
+    if (prio > 7u || bcm_flow_lookup(t, prio, ifidx) != BCM_FLOW_INVALID)
+        return BCM_FLOW_INVALID;
+    for (i = 0; i < t->n; i++) {
+        bcm_flow *f = &t->f[i];
+        if (f->state != BCM_FLOW_FREE)
+            continue;
+        f->state = BCM_FLOW_CREATING;
+        f->fifo = bcm_prio2fifo[prio];
+        f->ifidx = ifidx;
+        for (k = 0; k < 6; k++)
+            f->da[k] = da[k];
+        t->creates++;
+        return (uint16_t)i;
+    }
+    t->full++;
+    return BCM_FLOW_INVALID;
+}
+
+static bcm_flow *slot(bcm_flow_table *t, uint16_t flowid, uint8_t want)
+{
+    if (flowid >= t->n || t->f[flowid].state != want) {
+        t->bad_resp++;
+        return NULL;
+    }
+    return &t->f[flowid];
+}
+
+int bcm_flow_create_done(bcm_flow_table *t, uint16_t flowid, int16_t status)
+{
+    bcm_flow *f = slot(t, flowid, BCM_FLOW_CREATING);
+    if (!f)
+        return -1;
+    if (status != 0) {
+        t->create_fail++;
+        f->state = BCM_FLOW_FREE;
+        return 1;
+    }
+    t->opens++;
+    f->state = BCM_FLOW_OPEN;
+    return 0;
+}
+
+int bcm_flow_delete_begin(bcm_flow_table *t, uint16_t flowid)
+{
+    if (flowid >= t->n || (t->f[flowid].state != BCM_FLOW_OPEN && t->f[flowid].state != BCM_FLOW_CREATING))
+        return -1;
+    t->f[flowid].state = BCM_FLOW_CLOSING;
+    t->deletes++;
+    return 0;
+}
+
+int bcm_flow_delete_done(bcm_flow_table *t, uint16_t flowid, int16_t status)
+{
+    bcm_flow *f = slot(t, flowid, BCM_FLOW_CLOSING);
+    if (!f)
+        return -1;
+    if (status != 0) {
+        t->delete_fail++;
+        f->state = BCM_FLOW_LEAKED;
+        return 1;
+    }
+    f->state = BCM_FLOW_FREE;
+    return 0;
+}
+
+int bcm_flow_is_open(const bcm_flow_table *t, uint16_t flowid)
+{
+    return flowid < t->n && t->f[flowid].state == BCM_FLOW_OPEN;
+}
+
+uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id)
+{
+    if (ring_id < BCM_FLOWRING_IDSTART || (uint32_t)(ring_id - BCM_FLOWRING_IDSTART) >= t->n)
+        return BCM_FLOW_INVALID;
+    return (uint16_t)(ring_id - BCM_FLOWRING_IDSTART);
+}

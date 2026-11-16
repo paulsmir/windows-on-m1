@@ -1,0 +1,247 @@
+/* SPDX-License-Identifier: MIT */
+/* Host test of the W4 common pieces: flowring table, pktid maps, RX post accounting,
+ * frame converters.  Addresses below are synthetic test values. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../bcm_flow.h"
+#include "../bcm_frame.h"
+#include "../bcm_msgbuf.h"
+#include "../bcm_pktid.h"
+
+static const uint8_t AP[6] = {0x02, 0, 0, 0, 0, 0x01};
+static const uint8_t ME[6] = {0x02, 0, 0, 0, 0, 0x02};
+static const uint8_t DST[6] = {0x02, 0, 0, 0, 0, 0x03};
+
+static void test_flow(void)
+{
+    bcm_flow_table t;
+    uint16_t a, b, c, d;
+    unsigned p;
+    bcm_flow_init(&t, 99);
+    assert(t.n == BCM_FLOW_MAX);
+    bcm_flow_init(&t, 4);
+    /* prio2fifo as brcmfmac flowring.c */
+    static const uint8_t want[8] = {0, 1, 1, 0, 2, 2, 3, 3};
+    assert(memcmp(bcm_prio2fifo, want, 8) == 0);
+    assert(bcm_flow_lookup(&t, 0, 0) == BCM_FLOW_INVALID);
+    a = bcm_flow_create(&t, 0, 0, AP);
+    assert(a == 0 && t.f[0].state == BCM_FLOW_CREATING && t.f[0].fifo == 0 && memcmp(t.f[0].da, AP, 6) == 0);
+    /* station keying: prio 3 shares FIFO 0 with prio 0 -> same flow, no second create */
+    assert(bcm_flow_lookup(&t, 3, 0) == a && bcm_flow_create(&t, 3, 0, AP) == BCM_FLOW_INVALID);
+    b = bcm_flow_create(&t, 1, 0, AP);
+    assert(b == 1 && bcm_flow_lookup(&t, 2, 0) == b && t.f[1].fifo == 1);
+    assert(bcm_flow_create(&t, 8, 0, AP) == BCM_FLOW_INVALID && bcm_flow_lookup(&t, 8, 0) == BCM_FLOW_INVALID);
+    assert(!bcm_flow_is_open(&t, a));
+    assert(bcm_flow_create_done(&t, a, 0) == 0 && bcm_flow_is_open(&t, a));
+    assert(bcm_flow_create_done(&t, a, 0) == -1 && t.bad_resp == 1);     /* duplicate completion */
+    assert(bcm_flow_create_done(&t, b, -3) == 1 && t.f[b].state == BCM_FLOW_FREE && t.create_fail == 1);
+    assert(bcm_flow_lookup(&t, 1, 0) == BCM_FLOW_INVALID);
+    /* fill: FIFOs 1,2,3 -> slots 1,2,3, then full */
+    b = bcm_flow_create(&t, 1, 0, AP);
+    c = bcm_flow_create(&t, 4, 0, AP);
+    d = bcm_flow_create(&t, 6, 0, AP);
+    assert(b == 1 && c == 2 && d == 3);
+    assert(bcm_flow_create(&t, 0, 1, AP) == BCM_FLOW_INVALID && t.full == 1);  /* ifidx 1, table full */
+    /* delete paths */
+    assert(bcm_flow_delete_done(&t, a, 0) == -1);                          /* not CLOSING */
+    assert(bcm_flow_delete_begin(&t, a) == 0 && t.f[a].state == BCM_FLOW_CLOSING && !bcm_flow_is_open(&t, a));
+    assert(bcm_flow_lookup(&t, 0, 0) == a);                                /* still owns the key */
+    assert(bcm_flow_delete_done(&t, a, 0) == 0 && t.f[a].state == BCM_FLOW_FREE);
+    assert(bcm_flow_delete_begin(&t, b) == 0 && bcm_flow_delete_done(&t, b, 5) == 1);
+    assert(t.f[b].state == BCM_FLOW_LEAKED && t.delete_fail == 1);
+    assert(bcm_flow_lookup(&t, 1, 0) == BCM_FLOW_INVALID);                 /* key released */
+    a = bcm_flow_create(&t, 1, 0, AP);
+    assert(a == 0);                                                         /* never the leaked slot */
+    assert(bcm_flow_create(&t, 0, 0, AP) == BCM_FLOW_INVALID);              /* slots 0,2,3 used, 1 leaked */
+    assert(bcm_flow_delete_begin(&t, 7) == -1 && bcm_flow_delete_begin(&t, b) == -1);
+    /* ring id mapping */
+    assert(bcm_flow_from_ring_id(&t, 2) == 0 && bcm_flow_from_ring_id(&t, 5) == 3);
+    assert(bcm_flow_from_ring_id(&t, 1) == BCM_FLOW_INVALID && bcm_flow_from_ring_id(&t, 6) == BCM_FLOW_INVALID);
+    for (p = 0; p < 8; p++)
+        (void)bcm_flow_lookup(&t, (uint8_t)p, 0);
+}
+
+static unsigned drained;
+static void drain_cb(void *arg, void *ctx, uint64_t addr, uint32_t len)
+{
+    (void)arg; (void)ctx; (void)addr; (void)len;
+    drained++;
+}
+
+static void test_pktid(void)
+{
+    bcm_pktid_entry e[4];
+    bcm_pktid_map m;
+    uint32_t id[5], len;
+    uint64_t addr;
+    void *ctx;
+    int x = 1, y = 2;
+    assert(bcm_pktid_init(&m, e, 0) == -1);
+    assert(bcm_pktid_init(&m, e, 4) == 0);
+    assert(bcm_pktid_alloc(&m, &x, 0x1000, 2048, &id[0]) == 0 && id[0] == 0);
+    assert(bcm_pktid_alloc(&m, &y, 0x2000, 100, &id[1]) == 0 && id[1] == 1);
+    assert(bcm_pktid_alloc(&m, NULL, 0x3000, 1, &id[2]) == 0);
+    assert(bcm_pktid_alloc(&m, NULL, 0x4000, 1, &id[3]) == 0);
+    assert(bcm_pktid_alloc(&m, NULL, 0, 0, &id[4]) == -1 && m.alloc_fail == 1);
+    assert(m.in_use == 4 && m.high_water == 4);
+    assert(bcm_pktid_take(&m, 1, &ctx, &addr, &len) == 0 && ctx == &y && addr == 0x2000 && len == 100);
+    assert(bcm_pktid_take(&m, 1, &ctx, &addr, &len) == -2 && m.not_in_use == 1);   /* duplicate */
+    assert(bcm_pktid_take(&m, 4, NULL, NULL, NULL) == -1 && m.bad_id == 1);
+    assert(bcm_pktid_take(&m, 0xffffffffu, NULL, NULL, NULL) == -1 && m.bad_id == 2);
+    assert(bcm_pktid_take(&m, 0, &ctx, NULL, NULL) == 0 && ctx == &x);
+    /* FIFO reuse: freed 1 then 0 -> next allocations 1 then 0 */
+    assert(bcm_pktid_alloc(&m, NULL, 0, 0, &id[4]) == 0 && id[4] == 1);
+    assert(bcm_pktid_alloc(&m, NULL, 0, 0, &id[4]) == 0 && id[4] == 0);
+    assert(m.in_use == 4);
+    /* TX wire id is id + 1 (bcm_mb_encode_tx_post); a TX_STATUS request_id 0 is invalid */
+    {
+        uint8_t s[48], eth[14] = {0};
+        bcm_mb_completion c;
+        bcm_mb_encode_tx_post(s, 48, 0, 3, 0, eth, 0, 0);
+        bcm_mb_decode(s, &c);
+        assert(c.request_id - 1u == 3);
+    }
+    assert(bcm_pktid_drain(&m, drain_cb, NULL) == 4 && drained == 4 && m.in_use == 0);
+    assert(bcm_pktid_alloc(&m, NULL, 0, 0, &id[0]) == 0);
+}
+
+static void test_rxpost(void)
+{
+    bcm_rxpost r;
+    bcm_rxpost_init(&r, 575, BCM_RXBUFPOST_THRESHOLD);
+    assert(bcm_rxpost_need(&r) == 575);
+    bcm_rxpost_posted(&r, 575);
+    assert(bcm_rxpost_need(&r) == 0);
+    bcm_rxpost_completed(&r, 31);
+    assert(bcm_rxpost_need(&r) == 0);                     /* 544 > 575 - 32 */
+    bcm_rxpost_completed(&r, 1);
+    assert(bcm_rxpost_need(&r) == 32);                    /* 543 <= 543 */
+    bcm_rxpost_posted(&r, 10);                            /* a partial post (no pktids) */
+    assert(bcm_rxpost_need(&r) == 0);                     /* 553 > 543 */
+    bcm_rxpost_completed(&r, 600);
+    assert(r.posted == 0 && r.underflow == 47 && bcm_rxpost_need(&r) == 575);
+    bcm_rxpost_init(&r, 8, 32);
+    assert(r.threshold == 8 && bcm_rxpost_need(&r) == 8);
+}
+
+static size_t mk80211(uint8_t *f, int qos, const uint8_t *snap_oui, uint16_t type, size_t payload)
+{
+    size_t h = qos ? 26 : 24, i;
+    memset(f, 0, 64);
+    f[0] = qos ? 0x88 : 0x08;
+    f[1] = 0x01;                     /* ToDS */
+    memcpy(f + 4, AP, 6);
+    memcpy(f + 10, ME, 6);
+    memcpy(f + 16, DST, 6);
+    if (qos)
+        f[24] = 6;                   /* TID 6 */
+    if (snap_oui) {
+        f[h] = 0xaa; f[h + 1] = 0xaa; f[h + 2] = 0x03;
+        memcpy(f + h + 3, snap_oui, 3);
+        f[h + 6] = (uint8_t)(type >> 8); f[h + 7] = (uint8_t)type;
+        h += 8;
+    }
+    for (i = 0; i < payload; i++)
+        f[h + i] = (uint8_t)i;
+    return h + payload;
+}
+
+static void test_frame(void)
+{
+    static const uint8_t rfc1042[3] = {0, 0, 0}, tunnel[3] = {0, 0, 0xf8}, other[3] = {0, 0x10, 0x18};
+    uint8_t f[2200], buf[256];
+    bcm_tx_frame t;
+    size_t n, off, len;
+    /* non-QoS RFC 1042 IPv4 */
+    n = mk80211(f, 0, rfc1042, 0x0800, 40);
+    assert(bcm_frame_classify(f, n) == BCM_FC_80211_DATA && bcm_frame_has_snap(f, n));
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0);
+    assert(memcmp(t.eth, DST, 6) == 0 && memcmp(t.eth + 6, ME, 6) == 0 && t.eth[12] == 0x08 && t.eth[13] == 0);
+    assert(t.payload_off == 32 && t.payload_len == 40 && t.prio == 0 && t.snap == 1 && f[t.payload_off + 5] == 5);
+    /* QoS EAPOL: prio from TID, header 26 */
+    n = mk80211(f, 1, rfc1042, BCM_ETHERTYPE_EAPOL, 99);
+    assert(bcm_frame_classify(f, n) == BCM_FC_80211_QOS);
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.prio == 6 && t.payload_off == 34 && t.ethertype == 0x888e);
+    /* QoS + Order: HT control adds 4 */
+    memmove(f + 30, f + 26, n - 26);
+    memset(f + 26, 0, 4);
+    n += 4;
+    f[1] |= 0x80;
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.payload_off == 38 && t.snap == 1 && t.payload_len == 99);
+    /* bridge tunnel stripped; RFC 1042 IPX/AARP kept as 802.3 length frames */
+    n = mk80211(f, 0, tunnel, BCM_ETHERTYPE_IPX, 20);
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.snap == 1 && t.ethertype == 0x8137 && t.payload_off == 32);
+    n = mk80211(f, 0, rfc1042, BCM_ETHERTYPE_AARP, 20);
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.snap == 0 && t.payload_off == 24);
+    assert(t.eth[12] == 0 && t.eth[13] == 28);                           /* LLC 8 + 20 */
+    n = mk80211(f, 0, other, 0x1234, 20);                                 /* SNAP, other OUI */
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.snap == 0 && t.eth[13] == 28);
+    n = mk80211(f, 0, NULL, 0, 10);                                       /* no LLC/SNAP */
+    assert(!bcm_frame_has_snap(f, n));
+    assert(bcm_frame_tx_from_80211(f, n, &t) == 0 && t.snap == 0 && t.payload_off == 24 && t.payload_len == 10);
+    /* rejections */
+    n = mk80211(f, 0, rfc1042, 0x0800, 40);
+    assert(bcm_frame_tx_from_80211(f, 23, &t) == BCM_FRAME_ESHORT);
+    f[1] = 0x02;
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_EDS);           /* FromDS */
+    f[1] = 0x03;
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_EDS);           /* 4-address */
+    f[1] = 0x41;
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_EPROTECTED);
+    f[1] = 0x01; f[0] = 0x48;                                             /* null data */
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_ENOTDATA);
+    f[0] = 0x80;                                                          /* beacon */
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_ENOTDATA && bcm_frame_classify(f, n) != BCM_FC_80211_DATA);
+    n = mk80211(f, 0, rfc1042, 0x0800, 2048 - 14 + 1);
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_ETOOBIG);
+    n = mk80211(f, 0, NULL, 0, 1501);
+    assert(bcm_frame_tx_from_80211(f, n, &t) == BCM_FRAME_ETOOBIG);
+    /* an Ethernet frame on the TX queue classifies as Ethernet */
+    memcpy(f, DST, 6); memcpy(f + 6, ME, 6); f[12] = 0x08; f[13] = 0x00;
+    assert(bcm_frame_classify(f, 60) == BCM_FC_ETHERNET && bcm_frame_classify(f, 13) == BCM_FC_UNKNOWN);
+
+    /* RX: Ethernet II -> FromDS data + RFC 1042, in place, ending at the same byte */
+    memset(buf, 0xee, sizeof(buf));
+    off = 64;
+    memcpy(buf + off, ME, 6); memcpy(buf + off + 6, DST, 6); buf[off + 12] = 0x86; buf[off + 13] = 0xdd;
+    memset(buf + off + 14, 0x77, 50);
+    assert(bcm_frame_rx_rewrite(buf, sizeof(buf), off, 64, AP, &off, &len) == 0);
+    assert(off == 64 + 14 - 32 && len == 50 + 32);
+    assert(buf[off] == 0x08 && buf[off + 1] == 0x02);
+    assert(memcmp(buf + off + 4, ME, 6) == 0 && memcmp(buf + off + 10, AP, 6) == 0 && memcmp(buf + off + 16, DST, 6) == 0);
+    assert(buf[off + 24] == 0xaa && buf[off + 27] == 0 && buf[off + 29] == 0 && buf[off + 30] == 0x86 && buf[off + 31] == 0xdd);
+    assert(buf[off + 32] == 0x77 && buf[off + len - 1] == 0x77 && buf[off - 1] == 0xee);
+    /* round trip through the TX converter after flipping to ToDS */
+    {
+        uint8_t g[128];
+        memcpy(g, buf + off, len);
+        g[1] = 0x01;
+        assert(bcm_frame_tx_from_80211(g, len, &t) == 0 && t.ethertype == 0x86dd && t.payload_len == 50);
+    }
+    /* IPX from Ethernet -> bridge tunnel; 802.3 length frame -> no SNAP, 24-byte header */
+    {
+        uint8_t eth[14], h[32];
+        memcpy(eth, ME, 6); memcpy(eth + 6, DST, 6); eth[12] = 0x81; eth[13] = 0x37;
+        assert(bcm_frame_rx_80211_hdr(eth, AP, h, sizeof(h)) == 32 && h[29] == 0xf8);
+        assert(bcm_frame_rx_80211_hdr(eth, AP, h, 31) == 0);
+        eth[12] = 0x00; eth[13] = 0x40;
+        assert(bcm_frame_rx_80211_hdr(eth, AP, h, sizeof(h)) == 24);
+    }
+    /* headroom and bounds */
+    assert(bcm_frame_rx_rewrite(buf, sizeof(buf), 17, 64, AP, &off, &len) == -1);  /* 17 + 14 < 32 */
+    assert(bcm_frame_rx_rewrite(buf, sizeof(buf), BCM_FRAME_RX_HEADROOM, 64, AP, &off, &len) == 0 && off == 0);
+    assert(bcm_frame_rx_rewrite(buf, sizeof(buf), 200, 64, AP, &off, &len) == -1);  /* beyond buf */
+    assert(bcm_frame_rx_rewrite(buf, sizeof(buf), 64, 13, AP, &off, &len) == -1);
+}
+
+int main(void)
+{
+    test_flow();
+    test_pktid();
+    test_rxpost();
+    test_frame();
+    printf("test_bcm_w4: all tests passed\n");
+    return 0;
+}
