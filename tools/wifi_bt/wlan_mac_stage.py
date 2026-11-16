@@ -36,11 +36,34 @@ PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\AppleBcmProbe\Parameters"
 # with the address (EXP2514 bench note).  Paths are not sensitive.
 FW_FILE = os.environ.get("WLAN_FW_FILE", r"C:\ProgramData\AppleBcm\firmware\shikoku.trx")
 NV_FILE = os.environ.get("WLAN_NV_FILE", r"C:\ProgramData\AppleBcm\firmware\nvram-u.txt")
-# Bench ssh contract (scripts/supervise-assisted.sh): the air key and the pinned
-# known_hosts in .local/air-ssh; a stale default known_hosts broke the first stage.
+CLM_FILE = os.environ.get("WLAN_CLM_FILE", r"C:\ProgramData\AppleBcm\firmware\shikoku-X3.clmb")
+TXCAP_FILE = os.environ.get("WLAN_TXCAP_FILE", r"C:\ProgramData\AppleBcm\firmware\shikoku-X3.txcb")
+DEFAULT_CAL_FILE = Path.home() / ".config/agx-bench/wlan-cal.bin"
+# The G3c window the HV installs (proxyclient hv/__init__.py, same env and default); the
+# probe refuses the msgbuf stage unless its common buffer lies inside it (rev 16).
+DMA_WINDOW = os.environ.get("WOM1_WIFI_PCIE_DMA_WINDOW", "0x100000:0x3ff00000")
+# Bench ssh contract: the air key (scripts/supervise-assisted.sh) and the same pinned
+# known_hosts airssh uses, AGX_GUEST_KNOWN_HOSTS from .local/agx-lab.env (EXP2514: the
+# default and a private copy were both stale).
 SSH_KEY = Path(os.environ.get("WLAN_MAC_SSH_KEY", str(Path.home() / ".ssh/air"))).expanduser()
-KNOWN_HOSTS = Path(os.environ.get("WLAN_MAC_KNOWN_HOSTS",
-                                  "/Volumes/pwdev/public_windows/.local/air-ssh/known_hosts"))
+AGX_LAB_ENV = Path("/Volumes/pwdev/public_windows/.local/agx-lab.env")
+
+
+def bench_known_hosts(env=os.environ, lab_env: Path = AGX_LAB_ENV) -> Path | None:
+    """WLAN_MAC_KNOWN_HOSTS, else AGX_GUEST_KNOWN_HOSTS (environment, then agx-lab.env)."""
+    for key in ("WLAN_MAC_KNOWN_HOSTS", "AGX_GUEST_KNOWN_HOSTS"):
+        if env.get(key):
+            return Path(env[key]).expanduser()
+    try:
+        for line in lab_env.read_text().splitlines():
+            if line.startswith("AGX_GUEST_KNOWN_HOSTS="):
+                return Path(line.split("=", 1)[1].strip().strip('"')).expanduser()
+    except OSError:
+        pass
+    return None
+
+
+KNOWN_HOSTS = bench_known_hosts()
 
 
 def valid_mac(mac: bytes) -> bool:
@@ -57,6 +80,50 @@ def mac_file() -> Path:
             continue
         raise SystemExit("WLAN_MAC_ERROR file inside the repository refused")
     return path
+
+
+def private_path(env: str, default: Path) -> Path:
+    path = Path(os.environ.get(env, str(default))).expanduser().resolve()
+    for root in REPO_ROOTS:
+        try:
+            path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        raise SystemExit("WLAN_MAC_ERROR file inside the repository refused")
+    return path
+
+
+def write_private(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o600)
+
+
+def save_cal(cal: bytes) -> Path | None:
+    """ADT wifi-calibration-msf (Asahi: brcm,cal-blob -> calload); device-unique."""
+    if not cal:
+        return None
+    if len(cal) > 8192:
+        raise SystemExit("WLAN_MAC_ERROR calibration blob larger than the probe's 8 KiB")
+    path = private_path("WLAN_CAL_FILE", DEFAULT_CAL_FILE)
+    write_private(path, cal)
+    return path
+
+
+def load_cal() -> bytes:
+    try:
+        return private_path("WLAN_CAL_FILE", DEFAULT_CAL_FILE).read_bytes()
+    except OSError:
+        return b""
+
+
+def dma_window() -> tuple[int, int]:
+    base, size = (int(x, 0) for x in DMA_WINDOW.split(":"))
+    if not (0 < size and base + size <= 0x7FFFFFFF):
+        raise SystemExit("WLAN_MAC_ERROR DMA window outside the REG_DWORD range")
+    return base, size
 
 
 def save(mac: bytes) -> Path:
@@ -100,9 +167,16 @@ def patterns(mac: bytes) -> list[bytes]:
     return out
 
 
-def scan(paths: list[str], mac: bytes) -> list[str]:
-    """Files containing the address in any form (case-insensitive text match)."""
+def cal_slices(cal: bytes) -> list[bytes]:
+    """32-byte windows every 256 bytes: any of them in a file means the blob leaked."""
+    return [cal[i:i + 32] for i in range(0, max(len(cal) - 31, 0), 256)]
+
+
+def scan(paths: list[str], mac: bytes, cal: bytes = b"") -> list[str]:
+    """Files containing the address in any form (case-insensitive text match) or a slice
+    of the calibration blob."""
     pats = patterns(mac)
+    slices = cal_slices(cal)
     lowered = {p.lower() for p in pats[1:]}
     hits = []
     files = []
@@ -114,13 +188,27 @@ def scan(paths: list[str], mac: bytes) -> list[str]:
         except OSError:
             continue
         low = data.lower()
-        if mac in data or any(t in low for t in lowered):
+        if mac in data or any(t in low for t in lowered) or any(sl in data for sl in slices):
             hits.append(str(f))
     return hits
 
 
-def stage_script(mac: bytes) -> str:
+def stage_script(mac: bytes, cal: bytes = b"") -> str:
     lit = ",".join("0x%02x" % c for c in mac)
+    wb, wl = dma_window()
+    extra = [
+        f"New-ItemProperty -Path $k -Name ClmFile -PropertyType String -Value '\\??\\{CLM_FILE}' -Force | Out-Null",
+        f"New-ItemProperty -Path $k -Name TxcapFile -PropertyType String -Value '\\??\\{TXCAP_FILE}' -Force | Out-Null",
+        f"New-ItemProperty -Path $k -Name DmaWindowBase -PropertyType DWord -Value {wb} -Force | Out-Null",
+        f"New-ItemProperty -Path $k -Name DmaWindowLength -PropertyType DWord -Value {wl} -Force | Out-Null",
+        f"'BLOBFILES clm=' + (Test-Path '{CLM_FILE}') + ' txcap=' + (Test-Path '{TXCAP_FILE}')",
+    ]
+    if cal:
+        extra += [
+            "$c=[byte[]](" + ",".join("0x%02x" % c for c in cal) + ")",
+            "New-ItemProperty -Path $k -Name CalBlob -PropertyType Binary -Value $c -Force | Out-Null",
+            "'CAL_STAGED len=' + ([byte[]](Get-ItemProperty -Path $k -Name CalBlob).CalBlob).Length",
+        ]
     return "\n".join([
         "$ErrorActionPreference='Stop'",
         f"$k='{PARAM_KEY}'",
@@ -133,13 +221,13 @@ def stage_script(mac: bytes) -> str:
         "$r=[byte[]](Get-ItemProperty -Path $k -Name MacAddress).MacAddress",
         "$same=$true; for ($i=0; $i -lt 6; $i++) { if ($r[$i] -ne $b[$i]) { $same=$false } }",
         "'MAC_STAGED ok=' + ($same -and $r.Length -eq 6) + ' len=' + $r.Length",
-        "",
-    ])
+    ] + extra + [""])
 
 
 CLEAR_SCRIPT = "\n".join([
     f"$k='{PARAM_KEY}'",
     "Remove-ItemProperty -Path $k -Name MacAddress -ErrorAction SilentlyContinue",
+    "Remove-ItemProperty -Path $k -Name CalBlob -ErrorAction SilentlyContinue",
     "'MAC_CLEARED present=' + [bool](Get-ItemProperty -Path $k -Name MacAddress -ErrorAction SilentlyContinue)",
     "",
 ])
@@ -153,10 +241,9 @@ def guest(script: str, timeout: int) -> str:
     argv = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
     if SSH_KEY.exists():
         argv += ["-i", str(SSH_KEY)]
-    if KNOWN_HOSTS.exists():
-        argv += ["-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=yes"]
-    else:
-        argv += ["-o", "StrictHostKeyChecking=accept-new"]
+    if KNOWN_HOSTS is None or not KNOWN_HOSTS.exists():
+        raise SystemExit("WLAN_MAC_ERROR no pinned known_hosts (AGX_GUEST_KNOWN_HOSTS / agx-lab.env)")
+    argv += ["-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=yes"]
     argv += [target, "powershell -NoProfile -NonInteractive -Command -"]
     try:
         res = subprocess.run(argv, input=script.encode(), capture_output=True, timeout=timeout)
@@ -183,14 +270,23 @@ def main(argv=None) -> int:
         node = bytes(getattr(u.adt["/arm-io/wlan"], "local_mac_address", b""))[:6]
         same = pick(chosen, node)
         save(chosen)
-        print("WLAN_MAC_READ ok len=6 source=/chosen/mac-address-wifi0 wlan_node_equal=%d" % same, flush=True)
+        cal = bytes(getattr(u.adt["/arm-io/wlan"], "wifi_calibration_msf", b""))
+        save_cal(cal)
+        print("WLAN_MAC_READ ok len=6 source=/chosen/mac-address-wifi0 wlan_node_equal=%d cal_len=%d"
+              % (same, len(cal)), flush=True)
         return 0
     if a.cmd == "stage":
-        out = guest(stage_script(load()), 60)
+        cal = load_cal()
+        out = guest(stage_script(load(), cal), 60)
         line = next((l for l in out.splitlines() if l.startswith("MAC_STAGED")), "")
         files = next((l.strip() for l in out.splitlines() if l.startswith("FILES ")), "FILES ?")
         print("WLAN_PARAMS %s (FirmwareFile/NvramFile re-staged)" % files, flush=True)
-        if line.strip() != "MAC_STAGED ok=True len=6" or files != "FILES fw=True nv=True":
+        blobs = next((l.strip() for l in out.splitlines() if l.startswith("BLOBFILES ")), "BLOBFILES ?")
+        calr = next((l.strip() for l in out.splitlines() if l.startswith("CAL_STAGED")), "")
+        print("WLAN_PARAMS %s; cal %s" % (blobs, calr or "not staged (no host file)"), flush=True)
+        if (line.strip() != "MAC_STAGED ok=True len=6" or files != "FILES fw=True nv=True"
+                or blobs != "BLOBFILES clm=True txcap=True"
+                or (cal and calr != "CAL_STAGED len=%d" % len(cal))):
             print("WLAN_MAC_STAGE_FAIL guest reply not ok", flush=True)
             return 2
         print("WLAN_MAC_STAGED ok len=6 value=Parameters\\MacAddress", flush=True)
@@ -200,7 +296,7 @@ def main(argv=None) -> int:
         ok = "MAC_CLEARED present=False" in out
         print("WLAN_MAC_CLEARED" if ok else "WLAN_MAC_CLEAR_FAIL", flush=True)
         return 0 if ok else 2
-    hits = scan(a.paths, load())
+    hits = scan(a.paths, load(), load_cal())
     for f in hits:
         print("WLAN_MAC_LEAK %s" % f, flush=True)
     print("WLAN_MAC_CHECK %s files_with_address=%d" % ("FAIL" if hits else "OK", len(hits)), flush=True)

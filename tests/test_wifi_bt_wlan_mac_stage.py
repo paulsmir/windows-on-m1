@@ -21,6 +21,8 @@ FAKE_SSH = r'''#!/bin/sh
 printf '%s\n' "$@" > "$CAP_ARGV"
 cat > "$CAP_STDIN"
 echo "${FAKE_FILES:-FILES fw=True nv=True}"
+echo "${FAKE_BLOBS:-BLOBFILES clm=True txcap=True}"
+if [ -n "$FAKE_CAL" ]; then echo "$FAKE_CAL"; fi
 echo "${FAKE_REPLY:-MAC_STAGED ok=True len=6}"
 '''
 
@@ -29,6 +31,9 @@ class Stage(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
         os.environ["WLAN_MAC_FILE"] = str(self.t / "cfg/wlan-mac.bin")
+        os.environ["WLAN_CAL_FILE"] = str(self.t / "cfg/wlan-cal.bin")
+        for k in ("FAKE_CAL", "FAKE_BLOBS"):
+            os.environ.pop(k, None)
         ssh = self.t / "ssh"
         ssh.write_text(FAKE_SSH)
         ssh.chmod(0o755)
@@ -101,6 +106,54 @@ class Stage(unittest.TestCase):
         self.assertIn("WLAN_PARAMS FILES fw=True nv=True", out)
         os.environ["FAKE_FILES"] = "FILES fw=False nv=True"
         rc, out = self.run_main("stage")
+        self.assertEqual(rc, 2)
+
+    def test_known_hosts_is_the_airssh_file(self):
+        lab = self.t / "agx-lab.env"
+        lab.write_text("X=1\nAGX_GUEST_KNOWN_HOSTS=/x/EXP641-standard-present/air_known_hosts\n")
+        self.assertEqual(w.bench_known_hosts({}, lab), Path("/x/EXP641-standard-present/air_known_hosts"))
+        self.assertEqual(w.bench_known_hosts({"AGX_GUEST_KNOWN_HOSTS": "/e"}, lab), Path("/e"))
+        self.assertEqual(w.bench_known_hosts({"WLAN_MAC_KNOWN_HOSTS": "/w", "AGX_GUEST_KNOWN_HOSTS": "/e"}, lab), Path("/w"))
+        self.assertIsNone(w.bench_known_hosts({}, self.t / "missing.env"))
+
+    def test_stage_refuses_without_pinned_known_hosts(self):
+        w.save(MAC)
+        w.KNOWN_HOSTS = self.t / "nope"
+        rc, _ = self.run_main("stage")
+        self.assertIn("no pinned known_hosts", str(rc))
+        self.assertFalse((self.t / "argv").exists())
+
+    def test_cal_blob_staged_by_stdin_checked_and_gated(self):
+        cal = bytes((i * 7 + 3) & 0xFF for i in range(2112))
+        w.save(MAC)
+        w.save_cal(cal)
+        self.assertEqual(stat.S_IMODE(Path(os.environ["WLAN_CAL_FILE"]).stat().st_mode), 0o600)
+        os.environ["FAKE_CAL"] = "CAL_STAGED len=2112"
+        rc, out = self.run_main("stage")
+        self.assertEqual(rc, 0, out)
+        script = (self.t / "stdin").read_text()
+        self.assertIn("-Name CalBlob -PropertyType Binary", script)
+        self.assertIn("-Name DmaWindowBase -PropertyType DWord -Value 1048576", script)
+        self.assertIn("-Name DmaWindowLength -PropertyType DWord -Value 1072693248", script)
+        self.assertIn("-Name ClmFile", script)
+        self.assertNotIn("0x03,0x0a", (self.t / "argv").read_text())
+        self.assertNotIn("0x", out)
+        os.environ["FAKE_CAL"] = "CAL_STAGED len=12"
+        rc, _ = self.run_main("stage")
+        self.assertEqual(rc, 2)
+        d = self.t / "ev2"
+        d.mkdir()
+        (d / "leak.bin").write_bytes(b"x" * 9 + cal[512:600])
+        (d / "ok.bin").write_bytes(b"CalLen 2112\n")
+        rc, out = self.run_main("check", str(d))
+        self.assertEqual(rc, 1)
+        self.assertIn("leak.bin", out)
+        self.assertNotIn("ok.bin", out)
+
+    def test_stage_requires_blob_files(self):
+        w.save(MAC)
+        os.environ["FAKE_BLOBS"] = "BLOBFILES clm=False txcap=True"
+        rc, _ = self.run_main("stage")
         self.assertEqual(rc, 2)
 
     def test_stage_fails_closed_on_bad_reply(self):
