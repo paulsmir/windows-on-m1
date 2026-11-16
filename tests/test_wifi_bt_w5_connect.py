@@ -599,6 +599,16 @@ class W5Connect(unittest.TestCase):
                   "WlanGuardRefreshes"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_latency_receipts_only(self):
+        # night (5): TX post -> TX_STATUS latency per bounce slot and RX inter-arrival, receipts only
+        tx = body(BUS, "NTSTATUS BcmTxPost(")
+        self.assertIn("Ctx->TxPostMs[Slot] = BcmTraceMs(Ctx);", tx)
+        self.assertIn("bcm_lat_add(&Ctx->TxLat, now >= at ? now - at : 0, now);", BUS)
+        self.assertIn("bcm_lat_add(&Ctx->RxGap, now - (ULONG)prev, now);", BUS)
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertIn('L"TxLatHist"', lt)
+        self.assertIn('L"RxGapHist"', lt)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

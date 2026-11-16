@@ -277,6 +277,14 @@ int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
 enum { BCM_FAULT_NONE = 0, BCM_FAULT_FWHALT = 1, BCM_FAULT_IOCTL = 2 };
 int bcm_fault_reset_due(uint32_t fwhalts, uint32_t ioctl_timeout_run, uint32_t already);
 
+/* Night (5): a latency histogram (ms) with edges 10/50/200/1000/3000 -> 6 buckets, the
+ * maximum and when it happened (ms on the trace clock).  Receipts only. */
+#define BCM_LAT_BUCKETS 6u
+typedef struct bcm_lat {
+    uint32_t b[BCM_LAT_BUCKETS], n, max, max_at;
+} bcm_lat;
+void bcm_lat_add(bcm_lat *h, uint32_t ms, uint32_t now);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

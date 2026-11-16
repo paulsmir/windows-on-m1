@@ -369,6 +369,21 @@ int main(void)
         assert(bcm_fault_reset_due(1, 9, 1) == 0);                                   /* already asked */
     }
 
+    /* night (5): latency histogram (TX post -> TX_STATUS, RX inter-arrival), bucket edges
+     * 10/50/200/1000/3000 ms, max and the time of the max */
+    {
+        bcm_lat h;
+        memset(&h, 0, sizeof h);
+        bcm_lat_add(&h, 3, 100);
+        bcm_lat_add(&h, 10, 110);       /* edge goes up */
+        bcm_lat_add(&h, 199, 120);
+        bcm_lat_add(&h, 1500, 5000);
+        bcm_lat_add(&h, 9000, 7000);
+        bcm_lat_add(&h, 40, 8000);
+        assert(h.b[0] == 1 && h.b[1] == 2 && h.b[2] == 1 && h.b[3] == 0 && h.b[4] == 1 && h.b[5] == 1);
+        assert(h.n == 6 && h.max == 9000 && h.max_at == 7000);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

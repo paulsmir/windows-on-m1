@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 36u
+#define WLAN_VERSION 37u
 #define WLAN_RESET_DIAG_LEN 4096u       /* night (2): >= 12 + snap + 5 + 2 x 64 words */
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target

@@ -292,6 +292,8 @@ typedef struct BCM_BUS {
     UCHAR FlowTidMode;                 /* 0.1.31.0: 1 = bus:fl_prio_map 1 applied (create tid per macOS) */
     ULONG WnmBefore;                   /* 0.1.33.0: firmware wnm read at ScanPrepare (0xffffffff none) */
     volatile LONG IoctlTimeouts, IoctlTimeoutRun;   /* night (2): total, and in a row */
+    ULONG TxPostMs[BCM_TX_POOL];       /* night (5): trace ms of the post, per bounce slot */
+    bcm_lat TxLat, RxGap;              /* night (5): post -> TX_STATUS; RX inter-arrival (DPC) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;

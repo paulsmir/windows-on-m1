@@ -451,3 +451,17 @@ int bcm_fault_reset_due(uint32_t fwhalts, uint32_t ioctl_timeout_run, uint32_t a
         return BCM_FAULT_IOCTL;
     return BCM_FAULT_NONE;
 }
+
+void bcm_lat_add(bcm_lat *h, uint32_t ms, uint32_t now)
+{
+    static const uint32_t edge[BCM_LAT_BUCKETS - 1u] = {10u, 50u, 200u, 1000u, 3000u};
+    uint32_t i = 0;
+    while (i < BCM_LAT_BUCKETS - 1u && ms >= edge[i])
+        i++;
+    h->b[i]++;
+    h->n++;
+    if (ms > h->max) {
+        h->max = ms;
+        h->max_at = now;
+    }
+}

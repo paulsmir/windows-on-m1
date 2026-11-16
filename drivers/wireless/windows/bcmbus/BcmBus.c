@@ -1382,7 +1382,13 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 ULONG off = d.data_offset ? d.data_offset : Ctx->RxDataOffset;
                 BOOLEAN keep = FALSE;
                 InterlockedIncrement(&Ctx->RxCmplt);
-                InterlockedExchange(&Ctx->LastRxMs, (LONG)BcmTraceMs(Ctx));
+                {
+                    /* night (5): RX inter-arrival while data is up (receipt only) */
+                    ULONG now = BcmTraceMs(Ctx);
+                    LONG prev = InterlockedExchange(&Ctx->LastRxMs, (LONG)now);
+                    if (prev >= 0 && (ULONG)prev <= now)
+                        bcm_lat_add(&Ctx->RxGap, now - (ULONG)prev, now);
+                }
                 if (off > BCM_RX_BUF_LEN - BCM_RX_HEADROOM || d.data_len > BCM_RX_BUF_LEN - BCM_RX_HEADROOM - off ||
                     d.data_len < BCM_ETH_HLEN) {
                     InterlockedIncrement(&Ctx->RxBadLen);
@@ -1423,6 +1429,10 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                     ek = Ctx->TxEapol[slot];
                     bcm_eapol_on_done(&Ctx->Eapol, Ctx->TxEapol[slot]);
                     Ctx->TxEapol[slot] = 0;
+                }
+                if (rc == 0 && slot < BCM_TX_POOL) {
+                    ULONG now = BcmTraceMs(Ctx), at = Ctx->TxPostMs[(SIZE_T)slot];
+                    bcm_lat_add(&Ctx->TxLat, now >= at ? now - at : 0, now);   /* night (5) */
                 }
                 if (rc == 0 && slot < BCM_TX_POOL && Ctx->TxFreeTop < BCM_TX_POOL)
                     Ctx->TxFree[Ctx->TxFreeTop++] = (USHORT)slot;   /* the bounce slot comes back */
@@ -1636,6 +1646,7 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
         bcm_hs_on_tx(&Ctx->Hs, ekls);
     }
     Ctx->TxEapol[Slot] = eapol ? (UCHAR)(0x80u | ekls) : 0;
+    Ctx->TxPostMs[Slot] = BcmTraceMs(Ctx);            /* night (5) */
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit(fr, 1);
@@ -2165,6 +2176,9 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         if (n)
             BcmWriteReceiptBinary(Device, L"PhaseRec", rec, n * 2u * (ULONG)sizeof(ULONG));
         BcmWriteReceipt(Device, L"RingStatusCount", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusN, 0, 0));
+        /* night (5): {6 buckets <10, <50, <200, <1000, <3000, >=3000 ms, n, max, max_at} */
+        BcmWriteReceiptBinary(Device, L"TxLatHist", (PVOID)&Ctx->TxLat, (ULONG)sizeof(Ctx->TxLat));
+        BcmWriteReceiptBinary(Device, L"RxGapHist", (PVOID)&Ctx->RxGap, (ULONG)sizeof(Ctx->RxGap));
         BcmWriteReceipt(Device, L"RingStatusLast", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusLast, 0, 0));
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
