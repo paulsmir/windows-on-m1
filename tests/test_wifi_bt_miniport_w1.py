@@ -29,7 +29,9 @@ class MiniportW1(unittest.TestCase):
                           "BCM_SCANTYPE_ACTIVE", "bcm_escan_build("]:
             self.assertNotIn(forbidden, SRC, forbidden)
         self.assertIn("BcmBusEscanRun(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS, WlanScanPump, device)", SRC)
-        self.assertEqual(re.search(r"#define WLAN_BUS_STAGES (0x[0-9A-Fa-f]+)u", SRC).group(1).upper(), "0XDFF")
+        # W4 4b adds only STAGE_RXPOST (0x2000: RX buffer posts, proven no-transmit in EXP2527);
+        # never STAGE_FLOWRING (the probe's create/delete test) or STAGE_SCAN
+        self.assertEqual(re.search(r"#define WLAN_BUS_STAGES (0x[0-9A-Fa-f]+)u", SRC).group(1).upper(), "0X2DFF")
 
     def test_unsupported_commands_counted_and_refused(self):
         self.assertIn("WlanCompleteM3(Request, NDIS_STATUS_NOT_SUPPORTED);", SRC)

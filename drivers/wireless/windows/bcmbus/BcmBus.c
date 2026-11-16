@@ -943,6 +943,8 @@ VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"ScanAbortAtMsLast", Ctx->ScanAbortAtMsLast);
     BcmWriteReceipt(Device, L"ScanAbortNotes", Ctx->ScanSm.abort_notes);
     BcmWriteReceipt(Device, L"ScanAbortTaken", Ctx->ScanSm.abort_taken);
+    BcmWriteReceipt(Device, L"ScanAbortSinceMsLast", Ctx->ScanAbortSinceMsLast);
+    BcmWriteReceipt(Device, L"ScanRingStride", BCM_SCAN_RING_W);
     /* rev 5 change B */
     BcmWriteReceipt(Device, L"EvRepostDpc", (ULONG)Ctx->EvRepostDpc);
     BcmWriteReceipt(Device, L"EvRepostPassive", (ULONG)Ctx->EvRepostPassive);
@@ -1049,7 +1051,8 @@ static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring);
 
 #define BCM_DATA_FLOW_OFF  (BCM_RX_POOL * BCM_RX_BUF_LEN)
 #define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_MAX_ITEM * BCM_FLOWRING_ITEMSIZE)
-#define BCM_DATA_LEN       (BCM_DATA_FLOW_OFF + BCM_FLOW_SLOTS * BCM_DATA_FLOW_LEN)
+#define BCM_DATA_TX_OFF    (BCM_DATA_FLOW_OFF + BCM_FLOW_SLOTS * BCM_DATA_FLOW_LEN)
+#define BCM_DATA_LEN       (BCM_DATA_TX_OFF + BCM_TX_POOL * BCM_RX_BUF_LEN)
 
 static BOOLEAN BcmInWindow(_In_ PBCM_BUS Ctx, _In_ ULONGLONG La, _In_ ULONGLONG Len)
 {
@@ -1076,7 +1079,8 @@ NTSTATUS BcmDataAlloc(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     Ctx->RxIdMem = (bcm_pktid_entry *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(bcm_pktid_entry) * BCM_RX_POOL, BCM_TAG);
     Ctx->TxIdMem = (bcm_pktid_entry *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(bcm_pktid_entry) * 2048u, BCM_TAG);
     Ctx->RxFree = (USHORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(USHORT) * BCM_RX_POOL, BCM_TAG);
-    if (!Ctx->RxIdMem || !Ctx->TxIdMem || !Ctx->RxFree)
+    Ctx->TxFree = (USHORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(USHORT) * BCM_TX_POOL, BCM_TAG);
+    if (!Ctx->RxIdMem || !Ctx->TxIdMem || !Ctx->RxFree || !Ctx->TxFree)
         return STATUS_INSUFFICIENT_RESOURCES;
     BcmWriteReceipt(Device, L"DataBufferLa", (ULONG)Ctx->DataLa);
     BcmWriteReceipt(Device, L"DataBufferLaHigh", (ULONG)(Ctx->DataLa >> 32));
@@ -1096,15 +1100,15 @@ static ULONG BcmRxFillLocked(_In_ PBCM_BUS Ctx)
         return 0;
     while (done < want && bcm_mb_ring_space(rp) && Ctx->RxFreeTop) {
         ULONG buf = Ctx->RxFree[Ctx->RxFreeTop - 1];
-        ULONGLONG la = Ctx->DataLa + (ULONGLONG)buf * BCM_RX_BUF_LEN;
+        ULONGLONG la = Ctx->DataLa + (ULONGLONG)buf * BCM_RX_BUF_LEN + BCM_RX_HEADROOM;
         uint32_t id;
-        if (bcm_pktid_alloc(&Ctx->RxIds, (void *)(ULONG_PTR)buf, la, BCM_RX_BUF_LEN, &id) != 0) {
+        if (bcm_pktid_alloc(&Ctx->RxIds, (void *)(ULONG_PTR)buf, la, BCM_RX_BUF_LEN - BCM_RX_HEADROOM, &id) != 0) {
             InterlockedIncrement(&Ctx->RxPostFail);
             break;
         }
         Ctx->RxFreeTop--;
         bcm_mb_encode_rxbuf_post(Ctx->CbVa + bcm_mb_ring_write_slot(rp), rp->item_size, id, la,
-                                 (uint16_t)BCM_RX_BUF_LEN);
+                                 (uint16_t)(BCM_RX_BUF_LEN - BCM_RX_HEADROOM));
         bcm_mb_ring_commit(rp, 1);
         done++;
     }
@@ -1146,6 +1150,9 @@ NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     KeReleaseSpinLock(&Ctx->RxLock, irql);
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
     (VOID)bcm_pktid_init(&Ctx->TxIds, Ctx->TxIdMem, 2048u);
+    for (i = 0; i < BCM_TX_POOL; i++)
+        Ctx->TxFree[i] = (USHORT)(BCM_TX_POOL - 1u - i);
+    Ctx->TxFreeTop = BCM_TX_POOL;
     bcm_flow_init(&Ctx->Flows, BCM_FLOW_SLOTS < Ctx->Mb.max_flow ? BCM_FLOW_SLOTS : Ctx->Mb.max_flow);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     BcmWriteReceipt(Device, L"DataRxPostedInitial", posted);
@@ -1169,6 +1176,22 @@ VOID BcmDataReturnRx(_In_ PBCM_BUS Ctx, _In_ ULONG Buf)
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0))
         (VOID)BcmRxFillLocked(Ctx);
     KeReleaseSpinLock(&Ctx->RxLock, irql);
+}
+
+PUCHAR BcmRxBufVa(_In_ PBCM_BUS Ctx, _In_ ULONG Buf)
+{
+    return Buf < BCM_RX_POOL && Ctx->DataVa ? Ctx->DataVa + (SIZE_T)Buf * BCM_RX_BUF_LEN : NULL;
+}
+
+USHORT BcmFlowFind(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _Out_ BOOLEAN *Open)
+{
+    KIRQL irql;
+    USHORT f;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    f = bcm_flow_lookup(&Ctx->Flows, Prio, IfIdx);
+    *Open = f != BCM_FLOW_INVALID && bcm_flow_is_open(&Ctx->Flows, f);
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    return f;
 }
 
 /* DPC: one D2H data ring (RX_COMPLETE or TX_COMPLETE) */
@@ -1197,14 +1220,16 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 ULONG off = d.data_offset ? d.data_offset : Ctx->RxDataOffset;
                 BOOLEAN keep = FALSE;
                 InterlockedIncrement(&Ctx->RxCmplt);
-                if (off > BCM_RX_BUF_LEN || d.data_len > BCM_RX_BUF_LEN - off || d.data_len < BCM_ETH_HLEN) {
+                if (off > BCM_RX_BUF_LEN - BCM_RX_HEADROOM || d.data_len > BCM_RX_BUF_LEN - BCM_RX_HEADROOM - off ||
+                    d.data_len < BCM_ETH_HLEN) {
                     InterlockedIncrement(&Ctx->RxBadLen);
                 } else if ((d.flags & BCM_PKT_FLAGS_FRAME_MASK) == BCM_PKT_FLAGS_FRAME_802_11) {
                     InterlockedIncrement(&Ctx->RxMonitor);     /* monitor frames: not configured */
                 } else {
                     InterlockedAdd64(&Ctx->RxBytes, d.data_len);
                     if (Ctx->RxHook)
-                        keep = Ctx->RxHook(Ctx->DataHookCtx, buf, Ctx->DataVa + (SIZE_T)buf * BCM_RX_BUF_LEN + off,
+                        keep = Ctx->RxHook(Ctx->DataHookCtx, buf,
+                                           Ctx->DataVa + (SIZE_T)buf * BCM_RX_BUF_LEN + BCM_RX_HEADROOM + off,
                                            d.data_len, d.flags, d.ifidx);
                     else
                         InterlockedIncrement(&Ctx->RxDropped);  /* no consumer (probe) */
@@ -1220,7 +1245,12 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
             int rc;
             USHORT flow = bcm_flow_from_ring_id(&Ctx->Flows, d.flow_ring_id);
             KeAcquireSpinLock(&Ctx->FlowLock, &irql);
-            rc = d.request_id ? bcm_pktid_take(&Ctx->TxIds, d.request_id - 1u, &pkt, NULL, NULL) : -1;
+            {
+                uint64_t slot = 0;
+                rc = d.request_id ? bcm_pktid_take(&Ctx->TxIds, d.request_id - 1u, &pkt, &slot, NULL) : -1;
+                if (rc == 0 && slot < BCM_TX_POOL && Ctx->TxFreeTop < BCM_TX_POOL)
+                    Ctx->TxFree[Ctx->TxFreeTop++] = (USHORT)slot;   /* the bounce slot comes back */
+            }
             KeReleaseSpinLock(&Ctx->FlowLock, irql);
             if (rc != 0) {
                 InterlockedIncrement(&Ctx->TxBadId);
@@ -1350,13 +1380,44 @@ NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStat
     return st;
 }
 
+PUCHAR BcmTxSlotAlloc(_In_ PBCM_BUS Ctx, _Out_ ULONG *Slot)
+{
+    KIRQL irql;
+    ULONG slot = BCM_TX_POOL;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && Ctx->TxFreeTop)
+        slot = Ctx->TxFree[--Ctx->TxFreeTop];
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    *Slot = slot;
+    if (slot >= BCM_TX_POOL) {
+        InterlockedIncrement(&Ctx->TxRingFull);
+        return NULL;
+    }
+    return Ctx->DataVa + BCM_DATA_TX_OFF + (SIZE_T)slot * BCM_RX_BUF_LEN;
+}
+
+VOID BcmTxSlotFree(_In_ PBCM_BUS Ctx, _In_ ULONG Slot)
+{
+    KIRQL irql;
+    if (Slot >= BCM_TX_POOL)
+        return;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (Ctx->TxFreeTop < BCM_TX_POOL)
+        Ctx->TxFree[Ctx->TxFreeTop++] = (USHORT)Slot;
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+}
+
 NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const UCHAR *EthHdr,
-                   _In_ ULONGLONG DataLa, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx)
+                   _In_ ULONG Slot, _In_ ULONG Off, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx)
 {
     KIRQL irql;
     bcm_mb_ring *fr;
     uint32_t id;
-    if (!BcmInWindow(Ctx, DataLa, DataLen)) {
+    ULONGLONG la;
+    if (Slot >= BCM_TX_POOL || Off > BCM_RX_BUF_LEN || DataLen > BCM_RX_BUF_LEN - Off)
+        return STATUS_INVALID_PARAMETER;
+    la = Ctx->DataLa + BCM_DATA_TX_OFF + (ULONGLONG)Slot * BCM_RX_BUF_LEN + Off;
+    if (!BcmInWindow(Ctx, la, DataLen)) {
         InterlockedIncrement(&Ctx->TxOutOfWindow);   /* never posted */
         return STATUS_INVALID_ADDRESS;
     }
@@ -1368,13 +1429,13 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     fr = &Ctx->FlowRing[FlowId];
     fr->r = BcmIdxRd16(Ctx, fr->r_idx_addr);
     if (fr->r >= fr->max_item || !bcm_mb_ring_space(fr) ||
-        bcm_pktid_alloc(&Ctx->TxIds, PktCtx, DataLa, DataLen, &id) != 0) {
+        bcm_pktid_alloc(&Ctx->TxIds, PktCtx, Slot, DataLen, &id) != 0) {
         KeReleaseSpinLock(&Ctx->FlowLock, irql);
         InterlockedIncrement(&Ctx->TxRingFull);
         return STATUS_DEVICE_BUSY;
     }
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
-                          Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, DataLa, DataLen);
+                          Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit(fr, 1);
     KeMemoryBarrier();
     BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
@@ -1399,6 +1460,7 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"DataRxDropped", (ULONG)Ctx->RxDropped);
     BcmWriteReceipt(Device, L"DataRxKept", (ULONG)Ctx->RxKept);
     BcmWriteReceipt(Device, L"DataRxPostFail", (ULONG)Ctx->RxPostFail);
+    BcmWriteReceipt(Device, L"DataTxSlotsFree", Ctx->TxFreeTop);
     BcmWriteReceipt(Device, L"DataTxPosted", (ULONG)Ctx->TxPosted);
     BcmWriteReceipt(Device, L"DataTxStatus", (ULONG)Ctx->TxStatus);
     BcmWriteReceipt(Device, L"DataTxBadId", (ULONG)Ctx->TxBadId);
@@ -1964,11 +2026,11 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
     Ctx->ScanRecords = Ctx->ScanEvents = Ctx->ScanParseErrors = Ctx->ScanEtherType = Ctx->BssCount = 0;
     KeInitializeEvent(&Ctx->ScanDone, NotificationEvent, FALSE);
     {
-        LARGE_INTEGER f, now = KeQueryPerformanceCounter(&f);
-        uint64_t since;
-        sinceAbort = 0xffffffffu;
-        if (bcm_scan_sm_take_abort(&Ctx->ScanSm, (uint64_t)now.QuadPart, &since) && f.QuadPart)
-            sinceAbort = (ULONG)((since * 1000u) / (uint64_t)f.QuadPart);
+        LARGE_INTEGER f, now;
+        now = KeQueryPerformanceCounter(&f);
+        sinceAbort = bcm_scan_sm_take_abort_ms(&Ctx->ScanSm, now.QuadPart, f.QuadPart);
+        if (sinceAbort != 0xffffffffu)
+            Ctx->ScanAbortSinceMsLast = sinceAbort;   /* the value as computed, for the receipt */
     }
     stale0 = Ctx->ScanSm.stale;
     other0 = Ctx->ScanSm.unknown + Ctx->ScanSm.noid;
@@ -2319,8 +2381,8 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             BcmPreinit(Device, Ctx);
             if (Ctx->StageMask & STAGE_SCAN)
                 BcmScan(Device, Ctx);
-            if (Ctx->StageMask & (STAGE_RXPOST | STAGE_FLOWRING))
-                BcmNoTxCheck(Device, Ctx);
+            if ((Ctx->StageMask & (STAGE_RXPOST | STAGE_FLOWRING)) && !Ctx->StageMaskFixed)
+                BcmNoTxCheck(Device, Ctx);   /* probe only; the miniport starts its data path itself */
         }
     } else {
         /* no interrupt: did the dongle complete anyway?  Separates INTx from firmware. */
@@ -2571,6 +2633,7 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
     if (ctx->RxIdMem) { ExFreePoolWithTag(ctx->RxIdMem, BCM_TAG); ctx->RxIdMem = NULL; }
     if (ctx->TxIdMem) { ExFreePoolWithTag(ctx->TxIdMem, BCM_TAG); ctx->TxIdMem = NULL; }
     if (ctx->RxFree) { ExFreePoolWithTag(ctx->RxFree, BCM_TAG); ctx->RxFree = NULL; }
+    if (ctx->TxFree) { ExFreePoolWithTag(ctx->TxFree, BCM_TAG); ctx->TxFree = NULL; }
     if (ctx->CommonBuffer) {
         WdfObjectDelete(ctx->CommonBuffer);
         ctx->CommonBuffer = NULL;

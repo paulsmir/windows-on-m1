@@ -29,6 +29,7 @@ class W4Bus(unittest.TestCase):
         calls = [m.start() for m in re.finditer(r"BcmTxPost\(", BUS)]
         self.assertEqual(len(calls), 1)  # the definition only
         self.assertNotIn("BcmTxPost(", PROBE)
+        self.assertNotIn("BcmTxSlotAlloc(", PROBE)
         chk = body("static VOID BcmNoTxCheck(")
         for forbidden in ["BcmTxPost", "tx_post", "join", "BCM_C_SET_SSID", '"wsec', '"wpa']:
             self.assertNotIn(forbidden, chk)
@@ -43,7 +44,9 @@ class W4Bus(unittest.TestCase):
         start = body("NTSTATUS BcmDataStart(")
         self.assertLess(start.index("BcmInWindow(Ctx, Ctx->DataLa, Ctx->DataLen)"), start.index("BcmRxFillLocked(Ctx)"))
         tx = body("NTSTATUS BcmTxPost(")
-        self.assertLess(tx.index("BcmInWindow(Ctx, DataLa, DataLen)"), tx.index("bcm_mb_encode_tx_post("))
+        self.assertLess(tx.index("BcmInWindow(Ctx, la, DataLen)"), tx.index("bcm_mb_encode_tx_post("))
+        # TX always from the bounce pool inside the data buffer (OS memory may be outside the window)
+        self.assertIn("la = Ctx->DataLa + BCM_DATA_TX_OFF + (ULONGLONG)Slot * BCM_RX_BUF_LEN + Off;", tx)
         self.assertIn("Ctx->WinBase = wb;", BUS)
 
     def test_dpc_drains_data_rings_without_nested_locks(self):
@@ -56,7 +59,8 @@ class W4Bus(unittest.TestCase):
         rx = drain[drain.index("BCM_MSG_RX_CMPLT"):drain.index("BCM_MSG_TX_STATUS")]
         self.assertLess(rx.index("KeReleaseSpinLock(&Ctx->RxLock, irql);"), rx.index("Ctx->RxHook("))
         self.assertLess(rx.index("KeReleaseSpinLock(&Ctx->RxLock, irql);"), rx.index("BcmDataReturnRx(Ctx, buf);"))
-        self.assertIn("d.data_len > BCM_RX_BUF_LEN - off", rx)
+        self.assertIn("d.data_len > BCM_RX_BUF_LEN - BCM_RX_HEADROOM - off", rx)
+        self.assertIn("BCM_RX_BUF_LEN + BCM_RX_HEADROOM;", body("static ULONG BcmRxFillLocked("))
 
     def test_flow_timeout_never_reuses_ring(self):
         for sig in ["NTSTATUS BcmFlowCreate(", "NTSTATUS BcmFlowDelete("]:

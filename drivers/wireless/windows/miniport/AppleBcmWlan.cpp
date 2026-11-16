@@ -21,9 +21,13 @@
 #include <netadaptercx.h>
 #include <wificx.h>
 #include <TlvGeneratorParser.hpp>
+#include <net/virtualaddress.h>
+#include <net/returncontext.h>
+#include <net/wifi/exemptionaction.h>
 
 extern "C" {
 #include "BcmBus.h"
+#include "bcm_frame.h"
 }
 
 /* Allocator hooks the WDK TLV library (WificxTLVGenParse.lib) links against: the second
@@ -62,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 8u
+#define WLAN_VERSION 9u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -88,7 +92,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 #define WLAN_CAPS_BUFFER_SIZE 768u
 /* Bus stages for the miniport: everything EXP2518 (R5b) proved, no scan:
  * EROM|PASSIVE|OTP|WDRESET|DOWNLOAD|MSGBUF|LINKPM_OFF|OTP_LINUX|DMA_IDX|PREINIT|BLOBS */
-#define WLAN_BUS_STAGES 0xDFFu
+#define WLAN_BUS_STAGES 0x2DFFu   /* W4 4b: + STAGE_RXPOST (data buffer allocated at download) */
 #define WLAN_MSGID_SLOTS 256u
 
 #define WLAN_SCAN_TIMEOUT_MS 10000u
@@ -96,7 +100,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 #define WLAN_BSS_QUEUE_MAX 256u     /* pending entries; more are dropped and counted */
 #define WLAN_FRAME_MAX 2048u
 
-enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3 };
+enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4 };
 
 typedef struct WLAN_WORK {
     LIST_ENTRY Link;
@@ -139,13 +143,34 @@ typedef struct WLAN_CONTEXT {
     volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
     volatile LONG LocationPrivacy;   /* last WDI_SET_LOCATION_PRIVACY value, -1 = never set */
     volatile LONG IdsBeyondTable;
+    /* W4 4b data path */
+    NETPACKETQUEUE TxQueue, RxQueue;
+    volatile LONG Associated;        /* set by W5 association only; 0: TX dropped, never posted */
+    UCHAR Bssid[6];                  /* the AP (W5); RX frames are built FromDS with it */
+    KSPIN_LOCK RxPendLock;
+    struct { USHORT Buf, Off, Len; } RxPend[BCM_RX_POOL];
+    ULONG RxPendHead, RxPendCount;
+    UCHAR FlowDa[4][6];              /* first DA seen per FIFO, for the create request */
+    volatile LONG FlowWanted;        /* bit per FIFO: create requested */
+    volatile LONG TxSeen, TxNotAssoc, TxIgnored, TxPosted, TxCompleted, TxBusy, TxNoFlow, TxTooBig;
+    volatile LONG TxClass[4];        /* bcm_frame_classify: unknown, 802.11 data, 802.11 QoS, Ethernet */
+    volatile LONG TxSnap, TxConvErr[6], TxExempt[3];
+    volatile LONG RxSeen, RxNotAssoc, RxIndicated, RxPendFull, RxConvErr, RxReturned;
+    volatile LONG FlowCreates, FlowCreateFail;
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_CONTEXT, WlanGetContext)
 
 typedef struct WLAN_QUEUE {
     NET_RING_COLLECTION const *Rings;
     BOOLEAN Rx;
+    NETPACKETQUEUE Queue;
+    WDFDEVICE Device;
+    NET_EXTENSION VaExt, RcExt, ExemptExt;
+    volatile UCHAR *Done;            /* TX: per packet-ring index, TX_STATUS seen */
+    volatile LONG Gen;               /* TX: bumped at cancel; stale TX_STATUS ignored */
+    volatile LONG Notify;
 } WLAN_QUEUE, *PWLAN_QUEUE;
+static WDFDEVICE g_WlanDevice;       /* one device (EvtReturnRxBuffer gets only the adapter) */
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_QUEUE, WlanQueueGetContext)
 
 extern "C" DRIVER_INITIALIZE DriverEntry;
@@ -158,6 +183,7 @@ EVT_WIFI_DEVICE_CREATE_ADAPTER WlanEvtCreateAdapter;
 EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE WlanEvtCreateWifiDirectDevice;
 EVT_NET_ADAPTER_CREATE_TXQUEUE WlanEvtCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE WlanEvtCreateRxQueue;
+EVT_NET_ADAPTER_RETURN_RX_BUFFER WlanEvtReturnRxBuffer;
 EVT_PACKET_QUEUE_ADVANCE WlanEvtQueueAdvance;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED WlanEvtQueueSetNotificationEnabled;
 EVT_PACKET_QUEUE_CANCEL WlanEvtQueueCancel;
@@ -608,6 +634,28 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanAbortScanFw", (ULONG)w->AbortScanFw);
     BcmWriteReceipt(Device, L"WlanLocationPrivacy", (ULONG)w->LocationPrivacy);
     BcmWriteReceipt(Device, L"WlanIdsBeyondTable", (ULONG)w->IdsBeyondTable);
+    /* W4 4b data path: counts only (no frame bytes, no addresses) */
+    BcmWriteReceipt(Device, L"WlanTxSeen", (ULONG)w->TxSeen);
+    BcmWriteReceipt(Device, L"WlanTxNotAssoc", (ULONG)w->TxNotAssoc);
+    BcmWriteReceipt(Device, L"WlanTxIgnored", (ULONG)w->TxIgnored);
+    BcmWriteReceipt(Device, L"WlanTxPosted", (ULONG)w->TxPosted);
+    BcmWriteReceipt(Device, L"WlanTxCompleted", (ULONG)w->TxCompleted);
+    BcmWriteReceipt(Device, L"WlanTxBusy", (ULONG)w->TxBusy);
+    BcmWriteReceipt(Device, L"WlanTxNoFlow", (ULONG)w->TxNoFlow);
+    BcmWriteReceipt(Device, L"WlanTxSnap", (ULONG)w->TxSnap);
+    BcmWriteReceiptBinary(Device, L"WlanTxClass", (PVOID)w->TxClass, (ULONG)sizeof(w->TxClass));
+    BcmWriteReceiptBinary(Device, L"WlanTxConvErr", (PVOID)w->TxConvErr, (ULONG)sizeof(w->TxConvErr));
+    BcmWriteReceiptBinary(Device, L"WlanTxExempt", (PVOID)w->TxExempt, (ULONG)sizeof(w->TxExempt));
+    BcmWriteReceipt(Device, L"WlanRxSeen", (ULONG)w->RxSeen);
+    BcmWriteReceipt(Device, L"WlanRxNotAssoc", (ULONG)w->RxNotAssoc);
+    BcmWriteReceipt(Device, L"WlanRxIndicated", (ULONG)w->RxIndicated);
+    BcmWriteReceipt(Device, L"WlanRxReturned", (ULONG)w->RxReturned);
+    BcmWriteReceipt(Device, L"WlanRxPendFull", (ULONG)w->RxPendFull);
+    BcmWriteReceipt(Device, L"WlanRxConvErr", (ULONG)w->RxConvErr);
+    BcmWriteReceipt(Device, L"WlanFlowCreates", (ULONG)w->FlowCreates);
+    BcmWriteReceipt(Device, L"WlanFlowCreateFail", (ULONG)w->FlowCreateFail);
+    BcmWriteReceipt(Device, L"WlanAssociated", (ULONG)w->Associated);
+    BcmDataWriteReceipts(Device, BcmBusGetContext(Device));
 }
 
 /* PASSIVE worker: tasks in arrival order; counters after every run. */
@@ -670,6 +718,26 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE, &work->Hdr,
                                aborted ? NDIS_STATUS_REQUEST_ABORTED
                                        : final == 0 ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
+            break;
+        }
+        case WLAN_WORK_FLOW: {
+            /* W4: flowrings on demand (brcmf_msgbuf_flowring_create_worker), one per FIFO */
+            LONG want = InterlockedExchange(&w->FlowWanted, 0);
+            ULONG f;
+            for (f = 0; f < 4; f++) {
+                USHORT id;
+                LONG fw = 0;
+                NTSTATUS fs;
+                if (!(want & (1L << f)))
+                    continue;
+                fs = BcmFlowCreate(bus, g_Fifo2Prio[f], 0, w->FlowDa[f], &id, &fw);
+                if (fs == STATUS_SUCCESS && fw == 0)
+                    InterlockedIncrement(&w->FlowCreates);
+                else
+                    InterlockedIncrement(&w->FlowCreateFail);
+            }
+            if (w->TxQueue)
+                NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance retries */
             break;
         }
         case WLAN_WORK_RESET:
@@ -848,6 +916,13 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
 
 /* ------------------------------------------------------- adapter and queues -- */
 
+/* W4 4b (W4_DATAPATH.md 3).  Windows frames on the data path are native 802.11 + LLC/SNAP
+ * (NetPacketLayer2TypeIeee80211 in the WDK packet layout; classification counters confirm on
+ * the first data boot); the firmware's are 802.3 (bcm_frame converts).  TX is always copied
+ * into a bounce slot inside the DMA window (BcmTxSlotAlloc): OS packet memory may lie outside
+ * it.  TX is dropped, never posted, until W5 sets Associated - no transmission is reachable
+ * in W4.  Packets return to NetAdapter in ring order (Done flags per packet index). */
+
 static VOID WlanReturnAll(_In_ PWLAN_QUEUE Q, _In_ BOOLEAN Ignore)
 {
     NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
@@ -856,58 +931,358 @@ static VOID WlanReturnAll(_In_ PWLAN_QUEUE Q, _In_ BOOLEAN Ignore)
     if (Ignore)
         for (i = pr->BeginIndex; i != pr->EndIndex; i = NetRingIncrementIndex(pr, i))
             NetRingGetPacketAtIndex(pr, i)->Ignore = 1;
-    pr->BeginIndex = pr->EndIndex;
-    fr->BeginIndex = fr->EndIndex;
+    pr->BeginIndex = pr->NextIndex = pr->EndIndex;
+    fr->BeginIndex = fr->NextIndex = fr->EndIndex;
+}
+
+static const UCHAR g_Fifo2Prio[4] = {0, 1, 4, 6};
+
+/* DISPATCH (bus DPC): one TX_STATUS; PktCtx = gen << 16 | (packet index + 1) */
+static VOID WlanTxStatusHook(_In_opt_ PVOID HookCtx, _In_opt_ PVOID PktCtx, _In_ USHORT FlowId, _In_ USHORT Status)
+{
+    WDFDEVICE device = (WDFDEVICE)HookCtx;
+    PWLAN_CONTEXT w;
+    PWLAN_QUEUE q;
+    ULONG v = (ULONG)(ULONG_PTR)PktCtx, idx;
+    UNREFERENCED_PARAMETER(FlowId);
+    UNREFERENCED_PARAMETER(Status);
+    if (!device)
+        return;
+    w = WlanGetContext(device);
+    if (!w->TxQueue)
+        return;
+    q = WlanQueueGetContext(w->TxQueue);
+    idx = (v & 0xffffu) - 1u;
+    if ((LONG)(v >> 16) != (q->Gen & 0x7fff) || !q->Done ||
+        idx >= NetRingCollectionGetPacketRing(q->Rings)->NumberOfElements)
+        return;                                      /* stale: the queue was cancelled */
+    q->Done[idx] = 1;
+    InterlockedIncrement(&w->TxCompleted);
+    if (InterlockedCompareExchange(&q->Notify, 0, 1) == 1)
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);
+}
+
+/* DISPATCH (bus DPC): one received 802.3 frame at Va inside pool buffer Buf (>= 64 bytes of
+ * headroom before it): rewritten in place to 802.11 FromDS + SNAP and queued for the RX ring */
+static BOOLEAN WlanRxHook(_In_opt_ PVOID HookCtx, _In_ ULONG Buf, _In_reads_bytes_(Len) PUCHAR Va,
+                          _In_ ULONG Len, _In_ USHORT Flags, _In_ UCHAR IfIdx)
+{
+    WDFDEVICE device = (WDFDEVICE)HookCtx;
+    PWLAN_CONTEXT w;
+    PBCM_BUS bus;
+    PUCHAR base;
+    size_t off, len;
+    KIRQL irql;
+    BOOLEAN queued = FALSE, notify = FALSE;
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(IfIdx);
+    if (!device)
+        return FALSE;
+    w = WlanGetContext(device);
+    bus = BcmBusGetContext(device);
+    InterlockedIncrement(&w->RxSeen);
+    if (!InterlockedCompareExchange(&w->Associated, 0, 0) || !w->RxQueue) {
+        InterlockedIncrement(&w->RxNotAssoc);
+        return FALSE;
+    }
+    base = BcmRxBufVa(bus, Buf);
+    if (!base || Va < base || bcm_frame_rx_rewrite(base, BCM_RX_BUF_LEN, (size_t)(Va - base), Len, w->Bssid, &off, &len) != 0) {
+        InterlockedIncrement(&w->RxConvErr);
+        return FALSE;
+    }
+    KeAcquireSpinLock(&w->RxPendLock, &irql);
+    if (w->RxPendCount < BCM_RX_POOL) {
+        ULONG i = (w->RxPendHead + w->RxPendCount) % BCM_RX_POOL;
+        w->RxPend[i].Buf = (USHORT)Buf;
+        w->RxPend[i].Off = (USHORT)off;
+        w->RxPend[i].Len = (USHORT)len;
+        w->RxPendCount++;
+        queued = TRUE;
+    }
+    KeReleaseSpinLock(&w->RxPendLock, irql);
+    if (!queued) {
+        InterlockedIncrement(&w->RxPendFull);
+        return FALSE;
+    }
+    notify = InterlockedCompareExchange(&WlanQueueGetContext(w->RxQueue)->Notify, 0, 1) == 1;
+    if (notify)
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(w->RxQueue);
+    return TRUE;                                     /* kept until EvtReturnRxBuffer */
+}
+
+VOID WlanEvtReturnRxBuffer(_In_ NETADAPTER Adapter, _In_ NET_FRAGMENT_RETURN_CONTEXT_HANDLE RxReturnContext)
+{
+    ULONG buf = (ULONG)(ULONG_PTR)RxReturnContext;
+    UNREFERENCED_PARAMETER(Adapter);
+    if (!g_WlanDevice || !buf)
+        return;
+    InterlockedIncrement(&WlanGetContext(g_WlanDevice)->RxReturned);
+    BcmDataReturnRx(BcmBusGetContext(g_WlanDevice), buf - 1u);
+}
+
+static VOID WlanRxAdvance(_In_ PWLAN_QUEUE Q)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Q->Device);
+    PBCM_BUS bus = BcmBusGetContext(Q->Device);
+    NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
+    NET_RING *fr = NetRingCollectionGetFragmentRing(Q->Rings);
+    KIRQL irql;
+    KeAcquireSpinLock(&w->RxPendLock, &irql);
+    while (w->RxPendCount && pr->BeginIndex != pr->EndIndex && fr->BeginIndex != fr->EndIndex) {
+        ULONG i = w->RxPendHead;
+        UINT32 fi = fr->BeginIndex;
+        NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fi);
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+        frag->Capacity = w->RxPend[i].Len;
+        frag->ValidLength = w->RxPend[i].Len;
+        frag->Offset = 0;
+        NetExtensionGetFragmentVirtualAddress(&Q->VaExt, fi)->VirtualAddress =
+            BcmRxBufVa(bus, w->RxPend[i].Buf) + w->RxPend[i].Off;
+        NetExtensionGetFragmentReturnContext(&Q->RcExt, fi)->Handle =
+            (NET_FRAGMENT_RETURN_CONTEXT_HANDLE)(ULONG_PTR)(w->RxPend[i].Buf + 1u);
+        RtlZeroMemory(&pkt->Layout, sizeof(pkt->Layout));
+        pkt->Layout.Layer2Type = (UINT8)NetPacketLayer2TypeIeee80211;
+        pkt->FragmentIndex = fi;
+        pkt->FragmentCount = 1;
+        pkt->Ignore = 0;
+        fr->BeginIndex = NetRingIncrementIndex(fr, fi);
+        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+        w->RxPendHead = (w->RxPendHead + 1u) % BCM_RX_POOL;
+        w->RxPendCount--;
+        InterlockedIncrement(&w->RxIndicated);
+    }
+    KeReleaseSpinLock(&w->RxPendLock, irql);
+}
+
+/* ask the worker to create the flowring for this FIFO (FLOW_RING_CREATE waits: PASSIVE) */
+static VOID WlanWantFlow(_In_ PWLAN_QUEUE Q, _In_ UCHAR Fifo, _In_reads_(6) const UCHAR *Da)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Q->Device);
+    LONG bit = 1L << (Fifo & 3u);
+    if (InterlockedOr(&w->FlowWanted, bit) & bit)
+        return;
+    RtlCopyMemory(w->FlowDa[Fifo & 3u], Da, 6);
+    WlanQueueWork(Q->Device, WLAN_WORK_FLOW, 0, NULL);
+}
+
+static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Q->Device);
+    PBCM_BUS bus = BcmBusGetContext(Q->Device);
+    NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
+    NET_RING *fr = NetRingCollectionGetFragmentRing(Q->Rings);
+    LONG gen = Q->Gen & 0x7fff;
+    while (pr->NextIndex != pr->EndIndex) {
+        UINT32 idx = pr->NextIndex;
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, idx);
+        bcm_tx_frame t;
+        PUCHAR bounce;
+        ULONG slot, total = 0, k;
+        BOOLEAN open, tooBig = FALSE;
+        USHORT flow;
+        int rc, cls;
+        NTSTATUS st;
+        InterlockedIncrement(&w->TxSeen);
+        if (pkt->Ignore) {
+            InterlockedIncrement(&w->TxIgnored);
+            Q->Done[idx] = 1;
+            pr->NextIndex = NetRingIncrementIndex(pr, idx);
+            continue;
+        }
+        if (Q->ExemptExt.Enabled) {
+            UINT8 ex = WifiExtensionGetExemptionAction(&Q->ExemptExt, idx)->ExemptionAction;
+            if (ex < 3)
+                InterlockedIncrement(&w->TxExempt[ex]);  /* recorded; the firmware's wsec decides */
+        }
+        if (!InterlockedCompareExchange(&w->Associated, 0, 0)) {
+            /* the country gate and W5: nothing is posted before an association exists */
+            InterlockedIncrement(&w->TxNotAssoc);
+            Q->Done[idx] = 1;
+            pr->NextIndex = NetRingIncrementIndex(pr, idx);
+            continue;
+        }
+        bounce = BcmTxSlotAlloc(bus, &slot);
+        if (!bounce) {
+            InterlockedIncrement(&w->TxBusy);
+            break;                                   /* backpressure: retried at TX_STATUS */
+        }
+        for (k = 0; k < pkt->FragmentCount; k++) {
+            UINT32 fi = NetRingAdvanceIndex(fr, pkt->FragmentIndex, k);
+            NET_FRAGMENT const *frag = NetRingGetFragmentAtIndex(fr, fi);
+            PUCHAR va = (PUCHAR)NetExtensionGetFragmentVirtualAddress(&Q->VaExt, fi)->VirtualAddress + frag->Offset;
+            ULONG len = (ULONG)frag->ValidLength;
+            if (len > BCM_RX_BUF_LEN - total) {
+                tooBig = TRUE;
+                break;
+            }
+            RtlCopyMemory(bounce + total, va, len);
+            total += len;
+        }
+        cls = tooBig ? BCM_FC_UNKNOWN : bcm_frame_classify(bounce, total);
+        InterlockedIncrement(&w->TxClass[cls & 3]);
+        if (!tooBig && bcm_frame_has_snap(bounce, total))
+            InterlockedIncrement(&w->TxSnap);
+        rc = tooBig ? BCM_FRAME_ETOOBIG : bcm_frame_tx_from_80211(bounce, total, &t);
+        if (rc != 0) {
+            InterlockedIncrement(&w->TxConvErr[(-rc) < 6 ? -rc : 0]);
+            if (tooBig)
+                InterlockedIncrement(&w->TxTooBig);
+            BcmTxSlotFree(bus, slot);
+            Q->Done[idx] = 1;
+            pr->NextIndex = NetRingIncrementIndex(pr, idx);
+            continue;
+        }
+        flow = BcmFlowFind(bus, t.prio, 0, &open);
+        if (flow == BCM_FLOW_INVALID || !open) {
+            if (flow == BCM_FLOW_INVALID)
+                WlanWantFlow(Q, bcm_prio2fifo[t.prio & 7u], t.eth);
+            InterlockedIncrement(&w->TxNoFlow);
+            BcmTxSlotFree(bus, slot);
+            break;                                   /* waits for the flowring (worker notifies) */
+        }
+        st = BcmTxPost(bus, flow, t.eth, slot, t.payload_off, (USHORT)t.payload_len, t.prio,
+                       (PVOID)(ULONG_PTR)(((ULONG)gen << 16) | (idx + 1u)));
+        if (st == STATUS_DEVICE_BUSY) {
+            BcmTxSlotFree(bus, slot);
+            InterlockedIncrement(&w->TxBusy);
+            break;
+        }
+        if (!NT_SUCCESS(st)) {
+            BcmTxSlotFree(bus, slot);
+            Q->Done[idx] = 1;
+        } else {
+            InterlockedIncrement(&w->TxPosted);
+        }
+        pr->NextIndex = NetRingIncrementIndex(pr, idx);
+    }
+    /* in-order return of completed packets */
+    while (pr->BeginIndex != pr->NextIndex && Q->Done[pr->BeginIndex]) {
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+        Q->Done[pr->BeginIndex] = 0;
+        if (pkt->FragmentCount)
+            fr->BeginIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, pkt->FragmentCount);
+        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+    }
 }
 
 VOID WlanEvtQueueAdvance(_In_ NETPACKETQUEUE Queue)
 {
     PWLAN_QUEUE q = WlanQueueGetContext(Queue);
-    /* W1: TX packets are returned (dropped, no data path until W4); RX buffers are kept
-     * until cancel, nothing is ever indicated */
-    if (!q->Rx)
-        WlanReturnAll(q, FALSE);
+    if (q->Rx)
+        WlanRxAdvance(q);
+    else
+        WlanTxAdvance(q);
 }
 
 VOID WlanEvtQueueSetNotificationEnabled(_In_ NETPACKETQUEUE Queue, _In_ BOOLEAN Enabled)
 {
-    UNREFERENCED_PARAMETER(Queue);
-    UNREFERENCED_PARAMETER(Enabled);
+    PWLAN_QUEUE q = WlanQueueGetContext(Queue);
+    InterlockedExchange(&q->Notify, Enabled ? 1 : 0);
+    if (Enabled && q->Rx && WlanGetContext(q->Device)->RxPendCount &&
+        InterlockedCompareExchange(&q->Notify, 0, 1) == 1)
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(Queue);
 }
 
 VOID WlanEvtQueueCancel(_In_ NETPACKETQUEUE Queue)
 {
     PWLAN_QUEUE q = WlanQueueGetContext(Queue);
+    PWLAN_CONTEXT w = WlanGetContext(q->Device);
+    if (q->Rx) {
+        KIRQL irql;
+        KeAcquireSpinLock(&w->RxPendLock, &irql);
+        while (w->RxPendCount) {
+            BcmDataReturnRx(BcmBusGetContext(q->Device), w->RxPend[w->RxPendHead].Buf);
+            w->RxPendHead = (w->RxPendHead + 1u) % BCM_RX_POOL;
+            w->RxPendCount--;
+        }
+        KeReleaseSpinLock(&w->RxPendLock, irql);
+    } else {
+        NET_RING *pr = NetRingCollectionGetPacketRing(q->Rings);
+        InterlockedIncrement(&q->Gen);               /* later TX_STATUS for these is stale */
+        if (q->Done)
+            RtlZeroMemory((PVOID)q->Done, pr->NumberOfElements);
+    }
     WlanReturnAll(q, q->Rx);
 }
 
-static NTSTATUS WlanCreateQueue(_In_ BOOLEAN Rx, _Inout_ PVOID Init)
+static VOID WlanEvtQueueDestroy(_In_ WDFOBJECT Object)
+{
+    PWLAN_QUEUE q = WlanQueueGetContext((NETPACKETQUEUE)Object);
+    if (q->Device) {
+        PWLAN_CONTEXT w = WlanGetContext(q->Device);
+        if (q->Rx && w->RxQueue == q->Queue)
+            w->RxQueue = NULL;
+        if (!q->Rx && w->TxQueue == q->Queue)
+            w->TxQueue = NULL;
+    }
+    if (q->Done) {
+        ExFreePoolWithTag((PVOID)q->Done, 'qWcB');
+        q->Done = NULL;
+    }
+}
+
+static NTSTATUS WlanCreateQueue(_In_ NETADAPTER Adapter, _In_ BOOLEAN Rx, _Inout_ PVOID Init)
 {
     WDF_OBJECT_ATTRIBUTES attr;
     NET_PACKET_QUEUE_CONFIG cfg;
+    NET_EXTENSION_QUERY qy;
     NETPACKETQUEUE queue;
+    PWLAN_QUEUE q;
     NTSTATUS status;
+    UNREFERENCED_PARAMETER(Adapter);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, WLAN_QUEUE);
+    attr.EvtDestroyCallback = WlanEvtQueueDestroy;
     NET_PACKET_QUEUE_CONFIG_INIT(&cfg, WlanEvtQueueAdvance, WlanEvtQueueSetNotificationEnabled, WlanEvtQueueCancel);
     status = Rx ? NetRxQueueCreate((NETRXQUEUE_INIT *)Init, &attr, &cfg, &queue)
                 : NetTxQueueCreate((NETTXQUEUE_INIT *)Init, &attr, &cfg, &queue);
     if (!NT_SUCCESS(status))
         return status;
-    WlanQueueGetContext(queue)->Rx = Rx;
-    WlanQueueGetContext(queue)->Rings = Rx ? NetRxQueueGetRingCollection(queue) : NetTxQueueGetRingCollection(queue);
+    q = WlanQueueGetContext(queue);
+    q->Rx = Rx;
+    q->Queue = queue;
+    q->Device = g_WlanDevice;
+    q->Rings = Rx ? NetRxQueueGetRingCollection(queue) : NetTxQueueGetRingCollection(queue);
+    NET_EXTENSION_QUERY_INIT(&qy, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
+    if (Rx)
+        NetRxQueueGetExtension(queue, &qy, &q->VaExt);
+    else
+        NetTxQueueGetExtension(queue, &qy, &q->VaExt);
+    if (Rx) {
+        NET_EXTENSION_QUERY_INIT(&qy, NET_FRAGMENT_EXTENSION_RETURN_CONTEXT_NAME,
+                                 NET_FRAGMENT_EXTENSION_RETURN_CONTEXT_VERSION_1, NetExtensionTypeFragment);
+        NetRxQueueGetExtension(queue, &qy, &q->RcExt);
+        if (!q->VaExt.Enabled || !q->RcExt.Enabled)
+            return STATUS_NOT_SUPPORTED;
+        WlanGetContext(q->Device)->RxQueue = queue;
+    } else {
+        NET_EXTENSION_QUERY_INIT(&qy, NET_PACKET_EXTENSION_WIFI_EXEMPTION_ACTION_NAME,
+                                 NET_PACKET_EXTENSION_WIFI_EXEMPTION_ACTION_VERSION_1, NetExtensionTypePacket);
+        NetTxQueueGetExtension(queue, &qy, &q->ExemptExt);
+        if (!q->VaExt.Enabled)
+            return STATUS_NOT_SUPPORTED;
+        q->Done = (volatile UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                    NetRingCollectionGetPacketRing(q->Rings)->NumberOfElements, 'qWcB');
+        if (!q->Done)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        WlanGetContext(q->Device)->TxQueue = queue;
+    }
+    BcmWriteReceipt(q->Device, Rx ? L"WlanRxQueueCreated" : L"WlanTxQueueCreated", 1);
+    BcmWriteReceipt(q->Device, Rx ? L"WlanRxRingElements" : L"WlanTxRingElements",
+                    NetRingCollectionGetPacketRing(q->Rings)->NumberOfElements);
+    if (!Rx)
+        BcmWriteReceipt(q->Device, L"WlanTxExemptExt", q->ExemptExt.Enabled ? 1u : 0u);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS WlanEvtCreateTxQueue(_In_ NETADAPTER Adapter, _Inout_ NETTXQUEUE_INIT *TxQueueInit)
 {
-    UNREFERENCED_PARAMETER(Adapter);
-    return WlanCreateQueue(FALSE, TxQueueInit);
+    return WlanCreateQueue(Adapter, FALSE, TxQueueInit);
 }
 
 NTSTATUS WlanEvtCreateRxQueue(_In_ NETADAPTER Adapter, _Inout_ NETRXQUEUE_INIT *RxQueueInit)
 {
-    UNREFERENCED_PARAMETER(Adapter);
-    return WlanCreateQueue(TRUE, RxQueueInit);
+    return WlanCreateQueue(Adapter, TRUE, RxQueueInit);
 }
 
 NTSTATUS WlanEvtCreateAdapter(_In_ WDFDEVICE Device, _Inout_ NETADAPTER_INIT *AdapterInit)
@@ -939,8 +1314,8 @@ NTSTATUS WlanEvtCreateAdapter(_In_ WDFDEVICE Device, _Inout_ NETADAPTER_INIT *Ad
         RtlSecureZeroMemory(&addr, sizeof(addr));
     }
     BcmWriteReceipt(Device, L"WlanMacPresent", bus->MacValid ? 1u : 0u);
-    NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1);
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, 2048, 1);
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1);             /* fragments by virtual address: copied */
+    NET_ADAPTER_RX_CAPABILITIES_INIT_DRIVER_MANAGED(&rx, WlanEvtReturnRxBuffer, BCM_RX_BUF_LEN, 1);
     NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
 
     status = WifiAdapterInitialize(adapter);
@@ -989,6 +1364,16 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
         WlanQueryFirmware(Device);
         /* SoftwareRadioState is reported on: the radio is up when the adapter is (R6 sequence) */
         (VOID)WlanRadioUp(Device);
+        {
+            /* W4 4b: data path hooks, then the RX pool (proven no-transmit in EXP2527) */
+            PBCM_BUS bus = BcmBusGetContext(Device);
+            NTSTATUS ds;
+            bus->DataHookCtx = Device;
+            bus->RxHook = WlanRxHook;
+            bus->TxStatusHook = WlanTxStatusHook;
+            ds = BcmDataStart(Device, bus);
+            BcmWriteReceipt(Device, L"WlanDataStart", (ULONG)ds);
+        }
     }
     WlanWriteCounters(Device);
     return STATUS_SUCCESS;
@@ -1003,6 +1388,11 @@ NTSTATUS WlanEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Transla
         WdfWorkItemFlush(w->Work); /* no task runs below */
     bus->ScanHook = NULL;
     bus->ScanHookCtx = NULL;
+    BcmDataStop(bus);
+    bus->RxHook = NULL;
+    bus->TxStatusHook = NULL;
+    bus->DataHookCtx = NULL;
+    InterlockedExchange(&w->Associated, 0);
     KeAcquireSpinLock(&w->Lock, &irql);
     while (!IsListEmpty(&w->BssQueue)) {
         PWLAN_BSS e = CONTAINING_RECORD(RemoveHeadList(&w->BssQueue), WLAN_BSS, Link);
@@ -1056,6 +1446,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         UNICODE_STRING name;
         ULONG v = 1;
         KeInitializeSpinLock(&w->Lock);
+        KeInitializeSpinLock(&w->RxPendLock);
+        g_WlanDevice = device;
         w->LocationPrivacy = -1;
         InitializeListHead(&w->Pending);
         InitializeListHead(&w->BssQueue);

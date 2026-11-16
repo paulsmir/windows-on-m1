@@ -288,6 +288,37 @@ int main(void)
             bcm_scan_sm_note_abort(&sm, 2000);
             assert(bcm_scan_sm_take_abort(&sm, 1999, &since) == 1 && since == 0);  /* clock skew clamps */
         }
+        /* EXP2526/2527 ring [9]: note -> take -> store with the bus's real types: QPC values
+         * as int64 (LARGE_INTEGER.QuadPart), 32-bit ring cell, ARM64 QPC 24 MHz / 10 MHz */
+        {
+            static const int64_t freqs[3] = {24000000, 10000000, 1000000000};
+            uint32_t ring9;
+            for (unsigned fi = 0; fi < 3; fi++) {
+                int64_t f = freqs[fi], t_abort = 0x00001234567890abLL;
+                bcm_scan_sm_init(&sm);
+                ring9 = bcm_scan_sm_take_abort_ms(&sm, t_abort, f);      /* scan 1 start: none */
+                assert(ring9 == 0xffffffffu);
+                (void)bcm_scan_sm_arm(&sm);
+                (void)bcm_scan_sm_abort(&sm);
+                bcm_scan_sm_note_abort(&sm, (uint64_t)t_abort);          /* abort at 1 ms */
+                bcm_scan_sm_disarm(&sm);
+                ring9 = bcm_scan_sm_take_abort_ms(&sm, t_abort + f * 3 / 2, f);  /* scan 2 starts 1.5 s later */
+                assert(ring9 == 1500u);
+                assert(sm.abort_notes == 1 && sm.abort_taken == 1);
+                assert(bcm_scan_sm_take_abort_ms(&sm, t_abort + f * 5, f) == 0xffffffffu); /* scan 3: none */
+            }
+            /* near the top of the QPC range: no overflow in the conversion */
+            bcm_scan_sm_init(&sm);
+            bcm_scan_sm_note_abort(&sm, (uint64_t)0x0000000100000000LL);   /* ~1e11 s later: clamps */
+            assert(bcm_scan_sm_take_abort_ms(&sm, 0x7fffffff00000000LL, 24000000) == 0xfffffffeu);
+            bcm_scan_sm_note_abort(&sm, (uint64_t)0x7ffffff000000000LL);
+            assert(bcm_scan_sm_take_abort_ms(&sm, 0x7ffffff000000000LL + 24000000LL * 7, 24000000) == 7000u);
+            /* a real value is never the sentinel; freq 0 and negative now handled */
+            bcm_scan_sm_note_abort(&sm, 5);
+            assert(bcm_scan_sm_take_abort_ms(&sm, 6, 0) == 0xffffffffu && sm.abort_pending == 0);
+            bcm_scan_sm_note_abort(&sm, 5);
+            assert(bcm_scan_sm_take_abort_ms(&sm, -1, 24000000) == 0u);
+        }
 #undef SETID
     }
     printf("test_bcm_escan: all tests passed\n");

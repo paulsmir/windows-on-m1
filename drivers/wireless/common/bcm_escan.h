@@ -141,6 +141,9 @@ void bcm_scan_sm_note_abort(bcm_scan_sm *sm, uint64_t ts);
 /* at the next escan start: ticks since the last noted abort in *since (consumed); 0 when
  * no abort is pending */
 int bcm_scan_sm_take_abort(bcm_scan_sm *sm, uint64_t now, uint64_t *since);
+/* the ring [9] value: ms since the last noted abort, consumed; 0xffffffff when none is
+ * pending or freq is 0; clamped to 0xfffffffe so a real value never equals "none" */
+uint32_t bcm_scan_sm_take_abort_ms(bcm_scan_sm *sm, int64_t now, int64_t freq);
 /* one ESCAN_RESULT: what to do with it; *id = its sync_id or 0xffffffff without one */
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id);

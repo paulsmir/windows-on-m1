@@ -274,6 +274,17 @@ int bcm_scan_sm_take_abort(bcm_scan_sm *sm, uint64_t now, uint64_t *since)
     return 1;
 }
 
+uint32_t bcm_scan_sm_take_abort_ms(bcm_scan_sm *sm, int64_t now, int64_t freq)
+{
+    uint64_t since, ms;
+    if (!bcm_scan_sm_take_abort(sm, now < 0 ? 0u : (uint64_t)now, &since))
+        return 0xffffffffu;
+    if (freq <= 0)
+        return 0xffffffffu;
+    ms = since / (uint64_t)freq * 1000u + (since % (uint64_t)freq) * 1000u / (uint64_t)freq;
+    return ms >= 0xffffffffu ? 0xfffffffeu : (uint32_t)ms;
+}
+
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id)
 {

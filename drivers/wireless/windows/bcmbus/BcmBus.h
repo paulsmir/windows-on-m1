@@ -281,7 +281,7 @@ typedef struct BCM_BUS {
     volatile LONG ScanAbortReq;
     LARGE_INTEGER ScanT0;
     ULONG ScanStaleStatus, ScanStaleMs;
-    ULONG ScanAbortHost, ScanAbortFwLast, ScanAbortAtMsLast;
+    ULONG ScanAbortHost, ScanAbortFwLast, ScanAbortAtMsLast, ScanAbortSinceMsLast;
     /* W2 rev 5 change B: event buffers re-posted from the DPC (brcmf_msgbuf_process_event
      * -> brcmf_msgbuf_rxbuf_event_post); CtrlLock serialises every control-submit ring
      * writer (DPC re-post, BcmPostBuffers, BcmIoctl; W4 flowring requests). */
@@ -310,6 +310,8 @@ typedef struct BCM_BUS {
     bcm_pktid_entry *RxIdMem, *TxIdMem;
     USHORT *RxFree;                     /* pool buffer free stack */
     ULONG RxFreeTop;
+    USHORT *TxFree;                     /* TX bounce slot free stack (FlowLock) */
+    ULONG TxFreeTop;
     bcm_rxpost RxPost;
     bcm_flow_table Flows;
     bcm_mb_ring FlowRing[4];            /* BCM_FLOW_SLOTS: station = one flow per FIFO */
@@ -360,18 +362,32 @@ VOID BcmBusRequestScanAbort(_In_ PBCM_BUS Ctx);
 #define BCM_RX_POOL    640u     /* >= max_rxbufpost (575, EXP2515) + slack */
 #define BCM_RX_BUF_LEN 2048u    /* BRCMF_MSGBUF_MAX_PKT_SIZE */
 #define BCM_FLOW_SLOTS 4u
+#define BCM_TX_POOL    512u
+#define BCM_RX_HEADROOM 64u     /* before the posted RX address: room for the 802.11 header */
 NTSTATUS BcmDataAlloc(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* PrepareHardware */
 NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* after RingsUp: pool + RX fill */
 VOID BcmDataStop(_In_ PBCM_BUS Ctx);
 VOID BcmDataReturnRx(_In_ PBCM_BUS Ctx, _In_ ULONG Buf);           /* <= DISPATCH */
+PUCHAR BcmRxBufVa(_In_ PBCM_BUS Ctx, _In_ ULONG Buf);              /* start of pool buffer Buf */
+/* <= DISPATCH: the station flow for Prio on IfIdx: its id (BCM_FLOW_INVALID if none) and
+ * whether it is open */
+USHORT BcmFlowFind(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _Out_ BOOLEAN *Open);
 /* PASSIVE: FLOW_RING_CREATE / DELETE and wait (2 s) for the completion; *FwStatus = its status */
 NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In_reads_(6) const UCHAR *Da,
                        _Out_ USHORT *FlowId, _Out_ LONG *FwStatus);
 NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStatus);
 /* <= DISPATCH: one TX_POST on an open flowring (the 14-byte header inline, payload by
  * logical address, which must lie inside the DMA window).  Only the W4 miniport calls it. */
+/* <= DISPATCH, TX bounce pool (BCM_TX_POOL x 2048 inside the window; OS packet memory can
+ * lie anywhere in guest RAM, outside the DART window, so frames are always copied):
+ * BcmTxSlotAlloc gives a slot's virtual address (NULL when none is free); BcmTxPost sends
+ * Len bytes at Off in that slot as one TX_POST and owns the slot from then on (freed at
+ * TX_STATUS); on failure the caller frees it with BcmTxSlotFree.  Only the W4 miniport
+ * calls these. */
+PUCHAR BcmTxSlotAlloc(_In_ PBCM_BUS Ctx, _Out_ ULONG *Slot);
+VOID BcmTxSlotFree(_In_ PBCM_BUS Ctx, _In_ ULONG Slot);
 NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const UCHAR *EthHdr,
-                   _In_ ULONGLONG DataLa, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx);
+                   _In_ ULONG Slot, _In_ ULONG Off, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx);
 VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 #define BCM_SCAN_FINAL_HOST_ABORT 0xfffffffeu
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,

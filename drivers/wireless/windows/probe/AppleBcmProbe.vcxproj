@@ -33,8 +33,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;..\bcmbus;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.0.24.0 (probe rev 24); the driver has no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.0.24.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.0.25.0 (probe rev 25); the driver has no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.0.25.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
