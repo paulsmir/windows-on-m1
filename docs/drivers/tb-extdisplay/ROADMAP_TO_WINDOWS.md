@@ -290,6 +290,14 @@ The USB line published an ownership contract (`drv-usb.md`, night
   1. Publish per port the DATA_STATUS DP bits (8, 10-11, 5) in the
      snapshot. The cold plug's plan rule reads exactly these (EXP2477/2484
      values in `tbx_coldplug_plan_test`).
+     **Done on the USB side (their answer, 2026-11-17).**
+     * Where: all 32 bits are in `hv_tipd_snapshot.data_status`
+       (`hv_usb_typec.h`). Port[K].last keeps them, and
+       `hv_usb_mbox_publish_pc` publishes them.
+     * Names: `HV_TIPD_DATA_USB3` (bit 5) and `HV_TIPD_DATA_DP` (bit 8).
+       Bits 10-11 have no name yet, so mask the raw bits until they are
+       added.
+     * The USB line agreed to the merge order U1b, then TBX.
   2. Keep the reason-4 adoption as agreed. The cold plug on
      `tbx/benchint-atc` does not publish it yet; that needs the U1b series
      (`usb/u1b-benchint`) on the same base.
