@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 12u
+#define WLAN_VERSION 13u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -221,6 +221,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG Disassociations, LinkDownEvents, RxEapol, ConnectAborts;
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
+    volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     ULONG TxFormat;                  /* Parameters WlanTxFormat: 0 802.11 (default), 1 auto, 2 Ethernet */
     ULONG RxFormat;                  /* Parameters WlanRxFormat: 0 802.11+SNAP (default), 1 Ethernet */
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
@@ -775,6 +776,10 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanLinkLastReason", (ULONG)w->LinkReason);
     BcmWriteReceipt(Device, L"WlanRxEapol", (ULONG)w->RxEapol);
     BcmWriteReceipt(Device, L"WlanRxHeld", (ULONG)w->RxHeld);
+    BcmWriteReceipt(Device, L"WlanJoinChannel", (ULONG)w->JoinChannel);
+    BcmWriteReceipt(Device, L"WlanJoinBand", (ULONG)w->JoinBand);
+    BcmWriteReceipt(Device, L"WlanJoinChanspec", (ULONG)w->JoinChanspec);
+    BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanRxEarlyFlushed", (ULONG)w->RxEarlyFlushed);
     BcmWriteReceipt(Device, L"WlanTxFormat", w->TxFormat);
     BcmWriteReceipt(Device, L"WlanRxFormat", w->RxFormat);
@@ -853,7 +858,11 @@ static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _
     r.AssociationResultParameters.FourAddressSupported = FALSE;
     /* PSK: the host still runs the 4-way handshake and authorizes the port afterwards */
     r.AssociationResultParameters.PortAuthorized = Psk ? FALSE : TRUE;
+    /* 0.1.13.0: the IEs may show HE (802.11ax AP); Windows only knows the PHYs the capabilities
+     * advertise (2.4: up to HT, 5: up to VHT), so the reported PHY is clamped to those */
     phy = (WDI_PHY_TYPE)bcm_phy_from_ies(RespIes, RespLen, B->Band == WDI_BAND_ID_5000 ? 1 : 0);
+    InterlockedExchange(&w->JoinPhyIes, (LONG)phy);
+    phy = (WDI_PHY_TYPE)bcm_phy_clamp((uint32_t)phy, B->Band == WDI_BAND_ID_2400 ? 0 : 1);
     r.AssociationResultParameters.WMMQoSEnabled = (phy >= WDI_PHY_TYPE_HT) ? TRUE : FALSE;
     r.AssociationResultParameters.BandID = B->Band;
     r.AssociationResultParameters.IHVAssociationStatus = Ihv;
@@ -1053,7 +1062,14 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                 if (InterlockedCompareExchange(&w->ConnTransaction, 0, 0) == -1)
                     cls = BCM_LINK_OTHER;
                 if (cls == BCM_LINK_UP) {
+                    ULONG fcs = 0;
                     as = WDI_ASSOC_STATUS_SUCCESS;
+                    /* which BSS was joined: channel and band of the entry, the firmware's
+                     * negotiated chanspec (bandwidth) - never the address */
+                    InterlockedExchange(&w->JoinChannel, (LONG)b->Channel);
+                    InterlockedExchange(&w->JoinBand, (LONG)b->Band);
+                    if (BcmBusGetChanspec(bus, &fcs) == STATUS_SUCCESS)
+                        InterlockedExchange(&w->JoinChanspec, (LONG)fcs);
                     if (req && resp)
                         (VOID)BcmBusAssocIes(bus, req, WLAN_ASSOC_IES_MAX, &reqLen, resp, WLAN_ASSOC_IES_MAX, &respLen);
                 } else {

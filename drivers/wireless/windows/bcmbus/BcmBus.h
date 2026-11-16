@@ -437,6 +437,8 @@ NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
 NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw);
 NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw);
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
+/* the firmware's current chanspec (GET "chanspec"): after link-up, the bandwidth it negotiated */
+NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec);
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
                         _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen);
 /* W3 gate: TRUE only when the configured country was SET and read back exactly. */

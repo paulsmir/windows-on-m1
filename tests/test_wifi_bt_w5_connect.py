@@ -139,6 +139,15 @@ class W5Connect(unittest.TestCase):
         adv = body(MP, "static VOID WlanRxAdvance(")
         self.assertIn("w->RxFormat == 1 ? NetPacketLayer2TypeEthernet : NetPacketLayer2TypeIeee80211", adv)
 
+    def test_phy_clamped_and_join_receipts(self):
+        a = body(MP, "static VOID WlanIndicateAssocResult(")
+        self.assertLess(a.index("bcm_phy_from_ies("), a.index("bcm_phy_clamp("))
+        self.assertLess(a.index("bcm_phy_clamp("), a.index("r.ActivePhyTypeList.SimpleAssign(&phy, 1);"))
+        self.assertIn("static WDI_PHY_TYPE g_Phy5[] = {WDI_PHY_TYPE_OFDM, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT};", MP)
+        self.assertIn("static WDI_PHY_TYPE g_Phy24[] = {WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT};", MP)
+        for r in ("WlanJoinChannel", "WlanJoinBand", "WlanJoinChanspec"):
+            self.assertIn('L"%s"' % r, MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

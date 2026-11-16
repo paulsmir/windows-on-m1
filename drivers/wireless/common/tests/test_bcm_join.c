@@ -225,6 +225,10 @@ int main(void)
         assert(bcm_phy_from_ies(he, sizeof(he), 1) == 10);
         assert(bcm_phy_from_ies(ht, 3, 0) == 6 && bcm_phy_from_ies(NULL, 0, 1) == 4);
     }
+    /* PHY clamp to the advertised capabilities: an 802.11ax AP is reported as VHT (5 GHz) / HT (2.4 GHz) */
+    assert(bcm_phy_clamp(10, 1) == 8 && bcm_phy_clamp(10, 0) == 7);
+    assert(bcm_phy_clamp(8, 1) == 8 && bcm_phy_clamp(8, 0) == 7);
+    assert(bcm_phy_clamp(4, 1) == 4 && bcm_phy_clamp(6, 0) == 6);
     /* association frame bodies */
     {
         static const uint8_t ie[4] = {0x30, 2, 1, 0};

@@ -102,6 +102,9 @@ uint32_t bcm_phy_from_ies(const uint8_t *ies, size_t len, int band_5g);
  * request = capability, listen interval, IEs; response = capability, status 0, AID, IEs.
  * Fixed fields the firmware does not report are documented by the caller.  Returns the
  * length or 0. */
+/* The PHY reported to Windows never exceeds what the capabilities advertise
+ * (AppleBcmWlan: 2.4 GHz up to HT 7, 5/6 GHz up to VHT 8; no HE claimed). */
+uint32_t bcm_phy_clamp(uint32_t phy, int band_5g);
 size_t bcm_assoc_req_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t listen,
                           const uint8_t *ies, size_t ies_len);
 size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t aid,

@@ -252,6 +252,12 @@ uint32_t bcm_phy_from_ies(const uint8_t *ies, size_t len, int band_5g)
     return band_5g ? 4u : 6u;
 }
 
+uint32_t bcm_phy_clamp(uint32_t phy, int band_5g)
+{
+    uint32_t top = band_5g ? 8u : 7u;
+    return phy > top ? top : phy;
+}
+
 size_t bcm_assoc_req_body(uint8_t *out, size_t cap, uint16_t capability, uint16_t listen,
                           const uint8_t *ies, size_t ies_len)
 {

@@ -1668,6 +1668,19 @@ NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _
     return st;
 }
 
+NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec)
+{
+    UCHAR v[4];
+    LONG fw = 0;
+    ULONG rl = 0;
+    NTSTATUS st = BcmGetVarBuf(Ctx, "chanspec", v, 4, &fw, &rl);
+    *Chanspec = 0;
+    if (st != STATUS_SUCCESS || fw || rl < 4)
+        return STATUS_UNSUCCESSFUL;
+    *Chanspec = (ULONG)v[0] | ((ULONG)v[1] << 8) | ((ULONG)v[2] << 16) | ((ULONG)v[3] << 24);
+    return STATUS_SUCCESS;
+}
+
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
 {
     USHORT f;
