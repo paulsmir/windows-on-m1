@@ -1,92 +1,84 @@
-# J313 audio — prepared BEFORE texts (not yet run)
+# Audio — preregistered run sheets (built 2026-11-17, NOT yet run)
 
-These are drafts for `investigation/EXPERIMENTS.md`. Copy one only when the
-run is actually scheduled: assign the next free EXP id, take the UTC time with
-`date -u`, and fill every `<…>` from the real build (hashes from tool output,
-never typed by hand). Hardware audio work is gated on the GPU result (within
-5 % of macOS, announced by the architect session). All checkpoints are defined
-in `DESIGN.md` section 6; the speakers cannot be energized by any of them.
+Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually
+scheduled: next free EXP id, `date -u`, real m1n1/Mu/package hashes from the
+files (recorded below from tool output). Hardware audio work is gated on the
+GPU result and on the bench owner. No sheet here can energize the speakers:
+SDZ is driven low by m1n1 from M0 on, no speaker code exists in the driver.
 
-Common to all: repository `public_windows`, branch `claude/driver-audio-63dee2`
-(or its merge), root commit `<git rev-parse HEAD>`, m1n1 `<commit>`, Mu
-`<commit>`, dirty-state diff hash `<git diff | shasum -a 256>`; recovery
-artifact = the current working GPU profile (m1n1 + Mu from the manifest named
-in `slc-enabled-m1n1` memory) with its SHA-256 from the manifest.
+Order and boots (one operator-free launcher boot each, recovery = bench pair):
+
+| # | Sheet | Single variable vs previous | Boots |
+|---|---|---|---|
+| 1 | AUDIO-A0 | none (read-only proxy script) | 0 (at `Running proxy`, before the M0 launch) |
+| 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 39eaef6d | 1 |
+| 3 | AUDIO-A1 | m1n1 M0 -> A1 cb012359 | 1 |
+| 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD001 e104c59c (m1n1 A1) | 1 |
+| 5 | AUDIO-H1 | install AppleAudio 1caadb20 in the H0 boot | 0 (live install) |
+| 6 | AUDIO-H2 | m1n1 + driver DART broker (not built yet) | 1 |
+
+Artifacts (`/Volumes/pwdev/public_windows/.local/handoff/night-20261117/`):
+- m1n1 (`drv-audio-m1n1/`, branch audio/platform-init af98fc78 on bench 54c329a4; build
+  procedure reproduces bench 6a9c2435 bit for bit):
+  - M0 `m1n1-audio-m0-af98fc78.macho` 39eaef6db7485a3b0e928d37ccf9ecd2ff513951a2883afc6dd9578af31ebd27
+  - A1 `m1n1-audio-a1-af98fc78.macho` cb012359788c4af974ea4f2357bec32e21dc5679f8d2355d8ba5b6f62c40ffc5
+- Mu (`drv-audio-mu/`): MUAUD001 `J313_EFI-muaud001.fd` e104c59c4cdccd25ce9082d98b63081bcaf9e42ca3e6421738d18a3869923a57
+  (= MUCPC001 + Device AUDI only; DSDT diff verified)
+- Package (`drv-audio-pkg-1caadb20/`, signed 35F48BAE):
+  AppleAudio.sys ad6b2e466e20776c62ec4e177c19acdd3dcc7d463778eb17b3ced59cb618615b,
+  AppleAudio.inf 50a9551d2a0bc38d1eb51318694b6a18d13d7ba69b89ae2e44851d36daca5124,
+  appleaudio.cat 60a83313e81a1ee47e96525fb8654893648cb2c6ab7b55cbdff2273ce7fa14d6
+
+Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
+(BENCH-M1N1.json); with a package installed first
+`pnputil /disable-device "ACPI\APPL0006\0"` then `pnputil /delete-driver <oemNN.inf> /uninstall`.
+**Never boot MUAUD001 with the AppleAudio package installed on an m1n1 other than A1** (the
+driver's first I2C access would hit unmapped/unpowered MMIO).
 
 ---
 
-## EXP<next> AUDIO-A0 — read-only audio ADT/PMGR inventory
+## AUDIO-A0 — read-only ADT/PMGR inventory
+- WHY THIS HYPOTHESIS: (1) every audio address/IRQ in config/j313-audio.json comes from the
+  Asahi DT, not this machine's ADT; (2) the power-gate list used by A1 (mca-switch, admac-sio,
+  dart-sio, i2c3) is inferred, not observed; (3) the NCO reference (900 MHz) is the DT value.
+- Hypothesis: live ADT equals the contract; gates and PS values are recorded.
+- Variable: none. Command at `Running proxy`:
+  `PYTHONPATH=<m1n1>/proxyclient python3 tools/audio_a0_inventory.py --machine j313 --out .local/experiments/EXP<n>-audio-a0/a0.json`
+- Expected: `A0_MISMATCHES 0`, `A0_DONE`. Failure: any mismatch -> fix config, regenerate,
+  rebuild A1/MUAUD001 before A1. The script reads only ADT + PMGR PS registers.
 
-- UTC: `<date -u>`
-- WHY THIS HYPOTHESIS: (1) every audio address/IRQ in `config/j313-audio.json`
-  comes from the Asahi DT, not from this machine's ADT; (2) the repository has
-  no live capture of `/arm-io/mca-switch`, `admac-sio`, `nco`, `i2c3`,
-  `dart-sio`; (3) m1n1 sets MCA muxes only in `kboot_boot`, so the mux state
-  on our path is unknown.
-- Hypothesis: the live ADT matches the contract (bases, sizes, IRQs, NCO
-  reference 900 MHz) and the audio power domains are off at proxy time.
-- Single variable: none (read-only proxy session; no writes).
-- Command: proxyclient script reading the listed ADT nodes, `/arm-io`
-  `clock-frequencies`, the PMGR PS registers of `ps_audio_p`, `ps_mca0..5`,
-  `ps_sio_adma`, `ps_sio_cpu`, `ps_i2c1`, `ps_i2c3`, and the `mca-switch`
-  reg[2] mux words; output JSON to `.local/experiments/EXP<n>-audio-a0/`.
-- Expected: exact equality with the contract; mux words recorded.
-- Failure criterion: any mismatch → update the contract, no hardware writes.
-- Recovery: none needed (read-only); machine stays at `Running proxy`.
+## AUDIO-M0 — m1n1 holds the speaker SDZ line low
+- WHY: (1) both amps share SDZ = AP GPIO 181; (2) the protection design needs a guard below
+  Windows (DESIGN.md 4.2); (3) M0 is inert for everything else (host test: one action).
+- Variable: m1n1 6a9c2435 -> M0 39eaef6d; Mu MUCPC001; packages unchanged.
+- Expected: log `HV: audio platform flags=1 actions=1 failed_mask=0x0 SDZ(pin 181)=0`; Windows,
+  SSH, input, GPU as before; post-exp-gate PASS.
+- Failure: missing/other log line, boot change or perf drop > 2 % -> recovery bench pair.
 
-## EXP<next> AUDIO-M0 — m1n1 holds speaker SDZ low at launch
+## AUDIO-A1 — m1n1 audio platform init
+- WHY: (1) A0 confirmed the nodes; (2) audio blocks need ps_audio_p etc. before any access;
+  (3) MCA muxes are set only on the Linux kboot path today (clk.c), not on our HV path.
+- Variable: m1n1 M0 -> A1 cb012359.
+- Expected: `HV: audio platform flags=3 actions=14 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
+  optional proxy read after A0-style session: PS registers of the gates read "on".
+- Failure: failed_mask != 0 (bit = action index) -> recovery, record which domain; hang -> recovery.
 
-- WHY THIS HYPOTHESIS: (1) both amps share SDZ = AP GPIO 181 (t8103-j313.dts);
-  (2) the protection design requires a guard below Windows (DESIGN.md 4.2);
-  (3) AppleInput already proves AP GPIO MMIO is reachable on the HV path.
-- Hypothesis: driving pin 181 output-low at launch does not change any other
-  guest behaviour.
-- Single variable: m1n1 commit `<M3>` (adds the SDZ write; nothing else).
-- Build: standard m1n1 build of the working GPU profile with only M3 added;
-  artifact `<path>` SHA-256 `<hash>`, manifest `<profile>`.
-- Expected: m1n1 log line with pin 181 value (data bit 0, output mode);
-  Windows boots, SSH up, GPU perf gate unchanged (post-exp-gate.sh PASS).
-- Failure: any boot/perf regression → recovery m1n1.
-- Evidence: full.log, gate report, `.local/experiments/EXP<n>-audio-m0/`.
+## AUDIO-H0 — ACPI device only
+- WHY: (1) MUAUD001 differs from MUCPC001 only by Device AUDI (iasl diff); (2) AUDI memory does not
+  overlap APPL0001's ranges; (3) no driver binds APPL0006 yet.
+- Variable: Mu MUCPC001 -> MUAUD001 (m1n1 A1).
+- Expected: `ACPI\APPL0006\0` present, Code 28; `pnputil /enum-devices` otherwise identical.
+- Failure: resource conflict / boot change -> MUCPC001.
 
-## EXP<next> AUDIO-A1 — m1n1 audio platform init (power, muxes, codec reset)
+## AUDIO-H1 — AppleAudio installed (DMA broker closed)
+- WHY: (1) H0 passed; (2) driver fails closed on any `_CRS`/AMID deviation and cannot start DMA
+  without the broker; (3) probe only reads DEVID and writes the codec init/mute plan.
+- Variable: install package 1caadb20 (live, in the H0 boot).
+- Expected: device started (no problem code), endpoint "Headphones" listed; playing a sound
+  fails cleanly (no audio, no bugcheck); setupapi shows the signed package.
+- Failure: Code 10/31 -> setupapi.dev.log + `Get-PnpDeviceProperty` problem status; bugcheck ->
+  dump first, then recovery (disable devnode, delete driver).
 
-- WHY THIS HYPOTHESIS: (1) A0 recorded the domain and mux state; (2) MCA/NCO
-  registers are inaccessible while `ps_audio_p` is off (Asahi powers it before
-  any access); (3) CS42L83 needs nub GPIO 11 high before I2C works.
-- Single variable: m1n1 commit `<M1+M2+M4>`.
-- Expected: proxy reads after launch: mux words 5+min(i,4); NCO CTRL readable;
-  I2C3 transaction to 0x48 returns DEVID 0x42 0xA8 0x3x.
-- Failure: bus error/hang → recovery m1n1; record which domain failed.
-
-## EXP<next> AUDIO-H0 — ACPI device only
-
-- WHY THIS HYPOTHESIS: (1) the generated `AUDI` device compiles with iasl and
-  matches the contract (tests); (2) its memory ranges do not overlap
-  AppleInput's GPIO/SPI ranges; (3) no driver binds `APPL0006` yet.
-- Single variable: Mu with `J313AppleAudio.asl.inc` included.
-- Expected: `ACPI\APPL0006\0` present with Code 28; device set otherwise
-  identical to the previous boot (diff of `pnputil /enum-devices`).
-- Failure: resource conflict or boot change → previous Mu.
-
-## EXP<next> AUDIO-H1 — AppleAudio installed, DMA broker closed
-
-- WHY THIS HYPOTHESIS: (1) H0 passed; (2) the driver fails closed on any
-  resource mismatch and cannot start DMA without the broker; (3) codec probe
-  only reads DEVID and writes the init/mute plan.
-- Single variable: driver package `<sha256 sys/inf/cat>`.
-- Expected: device started, endpoint "Headphones" listed; opening a stream
-  fails with STATUS_NOT_SUPPORTED; no bugcheck, no DART fault (IRQ 635 count 0).
-- Failure: Code 10 → collect setupapi.dev.log + WPP; bugcheck → dump first;
-  recovery `pnputil /disable-device "ACPI\APPL0006\0"` and delete the package.
-
-## EXP<next> AUDIO-H2 — first sound on headphones
-
-- WHY THIS HYPOTHESIS: (1) H1 passed; (2) m1n1 broker + routes `<M5+M6>`
-  validated by host tests; (3) plans match the Asahi sequence (host tests).
-- Single variable: m1n1 `<M5+M6>`; driver rebuilt only with
-  `AA_DMA_BROKER_DEFINED` wired to that ABI `<sha256>`.
-- Expected: 10 s 1 kHz tone at −20 dBFS audible on wired headphones at
-  Windows volume 20 %; ADMAC interrupts ≈ 100/s; speakers silent (SDZ low).
-- Failure: silence → read back MCA/NCO/ADMAC registers via SSH diag;
-  noise → check slot width/pad; recovery as H1 + previous m1n1.
+## AUDIO-H2 — first sound on headphones (needs M5 broker, not built)
+- Expected: 10 s 1 kHz tone at -20 dBFS on wired headphones at 20 % volume; ADMAC IRQ ~100/s;
+  speakers silent (SDZ low). Sheet completed when the broker artifacts exist.
