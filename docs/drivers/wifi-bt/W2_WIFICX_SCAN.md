@@ -143,6 +143,39 @@ That is a firmware-set decision for the user.
   4. a GeoID service.
 - **W3 is sized after the decision:** 1–2 days for (1) or (3); 3–4 days for (2).
 
-## 7. Checkpoint sheet
+## 7. Location privacy (message 138, EXP2523)
+
+**Sources:** Microsoft Learn netcx `oid-wdi-set-location-privacy` and `wdi-tlv-location-privacy`
+(read 2026-11-16; the legacy `network/` variants are 404).  TLV 0x171, one UINT8, minimum
+Windows 11.
+
+**What the docs define:**
+- Purpose: the setting "allows the device to control privacy-sensitive location operations
+  such as those in 802.11mc", and its primary purpose is "to disable such features, revoking
+  consent".
+- The only restriction: when false, the adapter is "not permitted to perform
+  privacy-sensitive location operations, such as sharing the device's precise location".
+- Two "should" statements: true is not unconditional consent; with other location settings
+  the most privacy-conscious outcome applies.
+- **Nothing** about scanning, BSS entry reporting, caching, or logging BSSIDs.  No M3 or
+  completion rule beyond the normal set/property framing.
+
+**Consequence for AppleBcmWlan:**
+- The obligation covers 802.11mc-class operations (FTM / round-trip-time ranging, sharing
+  precise location).  The driver implements none and advertises none, so EXP2523's
+  `WlanLocationPrivacy 0` requires **no behaviour change**.  Scans and BSS reporting
+  continue as documented for TASK_SCAN.
+- Recorded as a contract: if FTM/RTT or any location offload is ever added, it must be
+  gated on the last received value (default: not permitted until a 1 arrives).
+- The value stays recorded (receipt `WlanLocationPrivacy`).
+
+**The Windows-side list under Deny:** the driver is not expected to behave differently, so
+an empty `netsh wlan show networks` while the driver reports BSS entries is the OS's own
+filtering of what apps and tools may see.  Hypothesis, not read in a primary source in this
+pass: Windows 11 24H2 requires Location permission for the WLAN APIs that list networks.
+The checkpoint therefore needs Location allowed for the reading tool, or a read that does
+not go through those APIs.
+
+## 8. Checkpoint sheet
 
 See WIFI-W2-RUNSHEET.md (shared notes).
