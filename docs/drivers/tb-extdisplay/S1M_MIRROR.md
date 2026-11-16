@@ -34,6 +34,7 @@ change: Windows does not know the monitor exists.
 |---|---|
 | ab8e9482 | Cold plug waits up to 10 s for DP alternate mode (EXP2484); record v2 adds `hpm_reads`, `hpm_wait_us`; `tbx_coldplug_ext()` |
 | 9c91c693 | `TBX_MIRROR=1`: `tbx_mirror.c` (runtime), `tbx_mirror_plan.c` (pure rules), hook in `hv_agx_scanout_service_run_once` |
+| 71a80f85 | `TBX_MIRROR_NOSCALE=1`: R3's fallback, the panel placed 1:1, centred and cropped (`tbx_mirror_place_1to1`) |
 
 ### Ownership
 
@@ -97,10 +98,18 @@ validated (llvm 22.1.8, `USE_CLANG=1`, rust-fatfs 4eccb50d, drivers from
 | `m1n1-tbx-s1m-off-9c91c693.macho` | – | 71f0ba4c565124e0a14a53cc92b78703966d363142a2e2bdb6caea8c6a075cb8 |
 | `m1n1-tbx-s1m-coldplug-9c91c693.macho` | `TBX_COLDPLUG=1` | 5ac400abb95b28cc2e8978a0d3cae577689585ad069aea0456153a0952704a7c |
 | `m1n1-tbx-s1m-mirror-9c91c693.macho` | `TBX_COLDPLUG=1 TBX_MIRROR=1` | bb87422a695cb907cd7afbeb4c8d10fd79d7a2ed6808092524587566eb2f1c11 |
+| `m1n1-tbx-s1m-mirror-71a80f85.macho` (**R3**) | `TBX_COLDPLUG=1 TBX_MIRROR=1` | 9e6d27c062ffe7448bf2acc20b83255e0a1d0af848deee957b5797e961ce0dab |
+| `m1n1-tbx-s1m-noscale-71a80f85.macho` (R3 fallback) | `+ TBX_MIRROR_NOSCALE=1` | 527e0df41a983cbac71478b43cd0c497c1306c982dcd95d8ac3a2612d8648dba |
+
+The coldplug image built from 71a80f85 has the same sha256, 5ac400ab…, as the
+9c91c693 build. R3 uses the 71a80f85 mirror image, so the fallback differs
+from it by one object.
 
 ELF images (symbols for crash triage):
 - coldplug: 3c1852e9015a19217862c1ad07cb541025ffde776dd5b477c5cbc9f343ab3164
-- mirror: 563e4d4cd441b6e29de76085c84f5b08e76459b091c247438bec37aa3cb1ba2b
+- mirror 9c91c693: 563e4d4cd441b6e29de76085c84f5b08e76459b091c247438bec37aa3cb1ba2b
+- mirror 71a80f85: 162bd780851321c6422cdea24ef5d98a9e8df9b9ef2a2ee078eed3c31b7115d2
+- noscale 71a80f85: 765905e74f44244c4ac68a8b37255b19027c50116ef142820adf8d7ac2bbd8ae
 
 ### Object identity (`llvm-objdump -dr --no-show-raw-insn`, per object)
 
@@ -108,7 +117,9 @@ ELF images (symbols for crash triage):
 |---|---|---|
 | base vs off | 197 | The 20 TBX-line objects, as in the S1f-b proof. `display.o`, `dcp.o`, `main.o` and every `hv_*.o` are identical. |
 | off vs coldplug | 215 | `main.o`, `proxy.o`, `tbx_coldplug.o`, `tbx_coldplug_plan.o` |
-| coldplug vs mirror | 218 | `hv_agx_power_mmio.o` (the `#ifdef` call), `tbx_mirror.o`, `tbx_mirror_plan.o` |
+| coldplug vs mirror (both commits) | 218 | `hv_agx_power_mmio.o` (the `#ifdef` call), `tbx_mirror.o`, `tbx_mirror_plan.o` |
+| mirror vs noscale (71a80f85) | 220 | `tbx_mirror.o` |
+| coldplug 9c91c693 vs 71a80f85 | 219 | none |
 
 **Host tests on 9c91c693:** 89 pass. The same 4 fail as on the base (host
 compiler warnings): asc_tx_gate, hv_autonomous_manifest,
@@ -230,7 +241,7 @@ WHY THIS HYPOTHESIS:
    `#ifdef` call) and the two mirror objects.
 
 * Single variable: `TBX_MIRROR=1` (image
-  `m1n1-tbx-s1m-mirror-9c91c693.macho` vs R2's).
+  `m1n1-tbx-s1m-mirror-71a80f85.macho`, 9e6d27c0, vs R2's).
 * Expected, in the HV log:
   - `TBX mirror: on, external 3440x1440, panel 2560x1600 fitted at 568,0 2304x1440`;
   - `TBX mirror: GOP pa=... -> ext dva ...`;
@@ -250,9 +261,11 @@ WHY THIS HYPOTHESIS:
   - the monitor back on the GOP surface.
 * Failure branches:
   - `swap begin refused` or `swap failed` on the first GOP swap: the iBoot
-    service refuses the scaled pair. Next variable (one rebuild):
-    `TBX_MIRROR_NOSCALE`, source rectangle = destination size, a centred
-    1:1 crop of the panel (not built yet).
+    service refuses the scaled pair. Next variable: the already-built
+    `m1n1-tbx-s1m-noscale-71a80f85.macho` (527e0df4). Source size equals
+    destination size, the panel is centred 1:1 (440 px bars, 80 lines
+    cropped top and bottom), and only `tbx_mirror.o` differs. Expected
+    line: `TBX mirror: NOSCALE`.
   - `TBX mirror: stopped, error -5` (pump): dcpext firmware stopped. Record
     the time; the R2 result decides whether it happens without the mirror
     too.

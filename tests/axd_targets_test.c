@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "axd_coldplug.h"
+#include "axd_dptx.h"
+#include "axd_extconn.h"
 #include "axd_targets.h"
 
 #define CHECK(c)                                                                                   \
@@ -149,12 +152,70 @@ static void test_preferred_ties_and_caps(void)
     CHECK(!axd_targets_target_ok(&s, AXD_TARGETS_MAX));
 }
 
+static uint32_t reg(const AXD_EXTCONN *c, uint32_t off)
+{
+    uint32_t v = 0;
+    CHECK(AxdExtConnRead(c, off, &v));
+    return v;
+}
+
+/* S1p-a: the connector block from the EXP2477-shaped cold-plug record, then
+ * the KMD table reading it as target 1 */
+static void test_coldplug_connector(void)
+{
+    AXD_EXTCONN c;
+    AXD_COLDPLUG_VIEW v = {AXD_COLDPLUG_STAGE_DONE, 1, 'D', 2, 5400, 32, 3440, 1440, 0x3bf8fd, 32};
+
+    CHECK(AxdColdplugRefreshMilliHz(0x3bf8fd) == 59973);
+    CHECK(AxdColdplugRefreshMilliHz(60u << 16) == 60000);
+    CHECK(AxdColdplugRateCode(5400) == AXD_DP_LINK_HBR2 && AxdColdplugRateCode(1234) == 0);
+
+    CHECK(AxdExtConnInit(&c, 1, 2, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+    CHECK(AxdExtConnFromColdplug(&c, &v));
+    CHECK(reg(&c, AXD_EXTCONN_REG_STATE) == AxdConnConnected);
+    CHECK(reg(&c, AXD_EXTCONN_REG_LINK) == (1u | ('D' << 8) | (2u << 16) | (AXD_DP_LINK_HBR2 << 24)));
+    CHECK(reg(&c, AXD_EXTCONN_REG_MODE_COUNT) == 1);
+    CHECK(reg(&c, AXD_EXTCONN_REG_ACTIVE_MODE) == 0);
+    CHECK(reg(&c, AXD_EXTCONN_REG_EDID_LENGTH) == 0);
+    /* an external instance is hot-pluggable by type, even though S1p-a raises no event */
+    CHECK(reg(&c, AXD_EXTCONN_REG_FLAGS) == AXD_EXTCONN_FLAG_HOTPLUG);
+    CHECK(c.Modes[0].Width == 3440 && c.Modes[0].Height == 1440 &&
+          c.Modes[0].RefreshMilliHz == 59973 && c.Modes[0].Bpc == 8 && c.Modes[0].DcpId == 32 &&
+          (c.Modes[0].Flags & AXD_EXTCONN_MODE_FLAG_PREFERRED));
+
+    /* the KMD table built from that block */
+    struct axd_targets s;
+    struct axd_targets_config on = {true, 2, false};
+    struct axd_mode m = {c.Modes[0].Width, c.Modes[0].Height, c.Modes[0].RefreshMilliHz}, pref;
+    axd_targets_init(&s, &on, &panel);
+    CHECK(axd_targets_connector(&s, 1, reg(&c, AXD_EXTCONN_REG_STATE) == AxdConnConnected,
+                                reg(&c, AXD_EXTCONN_REG_MODE_LIST_SEQ), &m, 1));
+    CHECK(axd_targets_preferred(&s, 1, &pref) && pref.refresh_mhz == 59973);
+    CHECK(axd_targets_commit(&s, 1, 1, &pref));
+
+    /* records that did not reach DONE, or with an unknown rate, leave the block alone */
+    AXD_EXTCONN d;
+    CHECK(AxdExtConnInit(&d, 1, 2, AXD_EXTCONN_CONNECTOR_DISPLAYPORT));
+    AXD_COLDPLUG_VIEW skip = v;
+    skip.Stage = 2; /* PLAN: EXP2484 */
+    CHECK(!AxdExtConnFromColdplug(&d, &skip));
+    CHECK(reg(&d, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected);
+    AXD_COLDPLUG_VIEW odd = v;
+    odd.RateMbps = 3240;
+    CHECK(!AxdExtConnFromColdplug(&d, &odd));
+    odd = v;
+    odd.TimingIndex = -1;
+    CHECK(!AxdExtConnFromColdplug(&d, &odd));
+    CHECK(reg(&d, AXD_EXTCONN_REG_STATE) == AxdConnDisconnected);
+}
+
 int main(void)
 {
     test_default_is_today();
     test_two_targets();
     test_clone();
     test_preferred_ties_and_caps();
+    test_coldplug_connector();
     printf("axd_targets_test: OK\n");
     return 0;
 }

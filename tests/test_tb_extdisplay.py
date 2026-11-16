@@ -67,14 +67,15 @@ class HostCTests(unittest.TestCase):
                             "-Wconversion", "-Wsign-conversion",
                             "-fsanitize=address,undefined", "-I", str(COMMON / "include"),
                             str(ROOT / "tests/axd_targets_test.c"),
-                            str(COMMON / "src/axd_targets.c"), "-o", str(binary)], check=True)
+                            *[str(p) for p in sorted((COMMON / "src").glob("*.c"))],
+                            "-o", str(binary)], check=True)
             run = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("OK", run.stdout)
 
     def test_common_sources_are_freestanding(self):
         allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h",
-                   "axd_extconn.h", "axd_targets.h"}
+                   "axd_extconn.h", "axd_targets.h", "axd_coldplug.h"}
         for path in list((COMMON / "src").glob("*.c")) + list((COMMON / "include").glob("*.h")):
             for line in path.read_text().splitlines():
                 if line.startswith("#include"):

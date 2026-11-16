@@ -192,8 +192,13 @@ variable.
   * LINK = port | 'D' << 8 | lanes << 16 | rate;
   * one MODE_RECORD (the active timing, refresh in mHz from the 16.16
     value, ColorId and bpc from the chosen colour mode);
-  * ACTIVE_MODE 0, CONNECTOR 2, FLAGS 0 (no hot plug in this step),
-    EDID_LENGTH 0.
+  * ACTIVE_MODE 0, CONNECTOR 2, EDID_LENGTH 0.
+  * FLAGS HOTPLUG. Correction 2026-11-17: the model sets it for every
+    external instance. S1p-a raises no hot-plug event, but the flag tells
+    the KMD that the target can change.
+  * Implemented as host model `axd_coldplug.c` (`AxdExtConnFromColdplug`).
+    The iBoot list has no totals, so HTotal/VTotal are the active size (the
+    model's lower bound) and PixelClockKHz is 0 (unknown).
 * Present commands on instance 1 return INVALID_COMMAND.
 * Model: the `axd_extconn.c` host model, with a new host test that feeds
   it the cold-plug record and compares the page bytes.
