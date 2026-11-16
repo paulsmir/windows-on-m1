@@ -1368,3 +1368,22 @@ WHY THIS HYPOTHESIS:
 * Evidence: receipts, ETL, dumps per the GPU experiment workflow.
 * Recovery: GPU-development recovery profile (ordinary Code28), remove the
   exact experiment devnode/package; m1n1 back to the last-good image.
+
+## TBX-S1f-b result (EXP2484, 2026-11-15 14:21Z, image 7eed75f1; reported by the architect)
+
+* Record v1: outcome SKIPPED, stage PLAN, reason NO_DP.
+  - STATUS 0x108240ef: attached, we are host. PP_5V0 (bits 9:8) was 0 and
+    PP_CABLE (bits 15:14) was 1, against 2 and 2 in EXP2477.
+  - DATA_STATUS 0x00000071: no DP connection, no pin.
+  - Nothing beyond the read ran; `t_done_us` 11279.
+* Verdict: **REJECTED as run**. At m1n1 start after a chainload, the port
+  controller had not finished power and alternate-mode negotiation.
+* Evidence: `.local/experiments/EXP2484-tbxs1fb/` (coldplug.json, tty43.log).
+* Next: the bounded wait (m1n1 ab8e9482). Run sheet R1 (TBX-S1f-b2) in
+  `S1M_MIRROR.md`, followed by R2 (guest) and R3 (mirror).
+
+## TBX-S1m - mirror in m1n1 (night 2026-11-17)
+
+* Design, images, object-identity proof and the three run sheets:
+  `S1M_MIRROR.md`.
+* KMD second-target design: `KMD_SECOND_TARGET.md`.

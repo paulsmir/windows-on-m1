@@ -257,3 +257,47 @@ N-displays items, with this machine's N = 2 as data:
 Not needed for S2a: hot plug, SET_MODE, EDID, HDR/10 bpc, MPO on the
 external target, DisplayPort link info (UpdateMonitorLinkInfo answers for
 target 1 as for target 0).
+
+## 7. Hot-plug ownership with the USB line (2026-11-17)
+
+The USB line published an ownership contract (`drv-usb.md`, night
+2026-11-17). The TBX line accepts it.
+
+* **Port controller (CD321x via i2c0, IRQ GPIO 106): USB owns it.**
+  * TBX reads it only before guest entry: the cold plug's reads, and
+    proxy ops.
+  * After guest entry TBX consumes the USB engine's published snapshot and
+    latched events. TBX never accesses the bus at runtime, and S1m and
+    S1p-b do not touch it.
+* **ATC PHY mode.**
+  * Before the guest: the cold plug (TBX), with the port's DWC3 down,
+    never on the proxy port. It then reports the mode to the USB policy
+    (PHY_PLAN reason 4, `hv_typec_port_adopt`).
+  * After guest entry: only the USB executor changes the mode. TBX may set
+    DP-only parameters that leave the mode unchanged.
+* **Hot-plug flow** (the alt-mode policy in m1n1, on the USB snapshot
+  stream):
+  * **Plug.** A DP alt-mode event with pin C/D/E arrives. The policy
+    queues a PHY_PLAN; the USB executor applies it. On PHY_RESULT ok, TBX
+    routes the crossbar, connects dcpext, reads modes, fills the connector
+    block, and raises the instance's connector-change. The KMD then calls
+    IndicateChildStatus, Windows commits, and the instance presents.
+  * **Unplug.** Display teardown comes first: the instance swaps to its own
+    surface and the pool is unmapped from the pipe. dcpext then
+    disconnects, connector STATE goes to disconnected, the KMD notifies,
+    and only after that does the PHY_PLAN to USB-only run.
+* **Requests to the USB line.**
+  1. Publish per port the DATA_STATUS DP bits (8, 10-11, 5) in the
+     snapshot. The cold plug's plan rule reads exactly these (EXP2477/2484
+     values in `tbx_coldplug_plan_test`).
+  2. Keep the reason-4 adoption as agreed. The cold plug on
+     `tbx/benchint-atc` does not publish it yet; that needs the U1b series
+     (`usb/u1b-benchint`) on the same base.
+* **Request from the USB line, accepted.** The cold-plug HPM read should
+  use their ADT discovery (`hv_usb_pc`) instead of the `/arm-io/i2c0` path
+  and the `hpm-iic-addr` lookup in `tbx_coldplug.c`. This is a follow-up
+  once both series share a base. The behaviour is the same: read only,
+  same registers.
+* **Open decision for the user/architect.** Merge order of the two m1n1
+  series on bench-int: U1b first (its own hardware step is ready), then
+  TBX on top. The hot-plug work cannot start before both are on one base.

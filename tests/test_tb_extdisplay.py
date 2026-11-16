@@ -58,8 +58,23 @@ class HostCTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("OK", run.stdout)
 
+    def test_kmd_target_table_under_sanitizers(self):
+        cc = shutil.which("clang") or shutil.which("cc")
+        self.assertIsNotNone(cc, "a C compiler is required")
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "axdt"
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+                            "-Wconversion", "-Wsign-conversion",
+                            "-fsanitize=address,undefined", "-I", str(COMMON / "include"),
+                            str(ROOT / "tests/axd_targets_test.c"),
+                            str(COMMON / "src/axd_targets.c"), "-o", str(binary)], check=True)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("OK", run.stdout)
+
     def test_common_sources_are_freestanding(self):
-        allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h", "axd_extconn.h"}
+        allowed = {"stdbool.h", "stddef.h", "stdint.h", "axd_hpm.h", "axd_dptx.h", "axd_altmode.h",
+                   "axd_extconn.h", "axd_targets.h"}
         for path in list((COMMON / "src").glob("*.c")) + list((COMMON / "include").glob("*.h")):
             for line in path.read_text().splitlines():
                 if line.startswith("#include"):
@@ -868,7 +883,7 @@ class Stage1fbColdplugTests(unittest.TestCase):
     def _raw(**kv):
         from tb_extdisplay import stage1fb_coldplug_result as cp
         vals = {n: 0 for n in cp.FIELDS}
-        vals.update(version=1, port=1, timing_index=-1)
+        vals.update(version=2, port=1, timing_index=-1)
         vals.update(kv)
         return struct.pack("<%di" % len(cp.FIELDS), *[vals[n] for n in cp.FIELDS])
 
@@ -893,6 +908,21 @@ class Stage1fbColdplugTests(unittest.TestCase):
         r = cp.decode(self._raw(stage=10, error=-110, set_mode_ret=-110))
         self.assertEqual(cp.verdict(r), ("FAIL", ["stopped at SET_MODE (error -110)"]))
 
+    def test_v2_wait_fields_and_v1_record(self):
+        from tb_extdisplay import stage1fb_coldplug_result as cp
+        # EXP2484 shape after the wait: still NO_DP after 10 s of reads
+        r = cp.decode(self._raw(stage=2, plan_reason=2, hpm_status=0x108240ef,
+                                hpm_data_status=0x71, hpm_reads=200, hpm_wait_us=10004000))
+        self.assertEqual((r["hpm_reads"], r["hpm_wait_us"]), (200, 10004000))
+        self.assertEqual(cp.verdict(r), ("SKIPPED", ["port plan NO_DP"]))
+        # the EXP2484 record itself (v1) still decodes, without the v2 fields
+        vals = {n: 0 for n in cp.FIELDS}
+        vals.update(version=1, port=1, stage=2, plan_reason=2, timing_index=-1)
+        raw = struct.pack("<%di" % len(cp.FIELDS), *[vals[n] for n in cp.FIELDS])
+        r = cp.decode(raw)
+        self.assertNotIn("hpm_reads", r)
+        self.assertEqual(cp.verdict(r)[0], "SKIPPED")
+
     def test_op_failure_is_reported_not_decoded(self):
         from tb_extdisplay import stage1fb_coldplug_result as cp
         out = cp.run(lambda *a: (1 << 64) - 2, lambda a, n: b"", lambda n: 0x1000)
@@ -903,7 +933,7 @@ class Stage1fbColdplugTests(unittest.TestCase):
         if not self.HEADER.exists():
             self.skipTest("m1n1 worktree is not on a branch with the cold plug")
         text = self.HEADER.read_text()
-        self.assertIn("== 41 * 4", text)
+        self.assertIn("== 43 * 4", text)
         stages = re.findall(r"TBX_CP_ST_(\w+) = (\d+)", text)
         self.assertEqual([n for n, _ in stages], list(cp.STAGES))
         body = text[text.index("struct tbx_coldplug_result {"):text.index("};", text.index("struct tbx_coldplug_result {"))]

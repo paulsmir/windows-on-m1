@@ -8,7 +8,8 @@ sent to the hardware.  Run after `Running proxy` on the cold-plug image:
     PYTHONPATH=<tbx m1n1>/proxyclient python3 tools/tb_extdisplay/stage1fb_coldplug_result.py \\
         -o .local/tbx/TBX-S1f-b/coldplug.json
 
-Layout: m1n1 src/tbx_coldplug.h struct tbx_coldplug_result (41 words, v1).
+Layout: m1n1 src/tbx_coldplug.h struct tbx_coldplug_result (v2: 43 words,
+adds hpm_reads/hpm_wait_us, m1n1 ab8e9482; v1: the first 41 words).
 """
 
 from __future__ import annotations
@@ -21,27 +22,30 @@ import sys
 from pathlib import Path
 
 P_TBX_COLDPLUG_RESULT = 0x1406
-RESULT_VERSION = 1
-FIELDS = ("version", "stage", "error", "port", "hpm_status", "hpm_data_status", "plan_reason",
+RESULT_VERSIONS = (1, 2)
+RESULT_VERSION = 2
+FIELDS_V1 = ("version", "stage", "error", "port", "hpm_status", "hpm_data_status", "plan_reason",
           "phy_mode", "flipped", "pin", "phy_ret", "route_stage", "ext_stage", "ext_error",
           "hpd_ret", "timing_cnt", "color_cnt", "lanes", "rate_mbps", "link_kbps", "timing_index",
           "width", "height", "fps", "colour_bpp", "need_kbps", "power_ret", "set_mode_ret",
           "set_mode_us", "calls_served", "fb_pa_lo", "fb_pa_hi", "fb_iova", "fb_size",
           "surface_ret", "t_phy_us", "t_boot_us", "t_connect_us", "t_hpd_us", "t_mode_us",
           "t_done_us")
+FIELDS = FIELDS_V1 + ("hpm_reads", "hpm_wait_us")
 SIGNED = {"error", "phy_ret", "ext_error", "hpd_ret", "timing_cnt", "color_cnt", "timing_index",
           "power_ret", "set_mode_ret", "surface_ret"}
 RESULT_SIZE = 4 * len(FIELDS)
 STAGES = ("NONE", "HPM", "PLAN", "PHY", "ROUTE", "BOOT", "CONNECT", "HPD", "MODES", "POWER",
           "SET_MODE", "FB", "SHOW", "DONE")
 REASONS = ("DP", "NOT_ATTACHED", "NO_DP", "PIN", "NOT_HOST")
-assert len(FIELDS) == 41
+assert len(FIELDS_V1) == 41 and len(FIELDS) == 43
 
 
 def decode(raw: bytes) -> dict:
     w = struct.unpack("<%dI" % len(FIELDS), raw[:RESULT_SIZE])
+    names = FIELDS_V1 if w[0] == 1 else FIELDS  # a v1 image leaves the last words unset
     r = {}
-    for name, v in zip(FIELDS, w):
+    for name, v in zip(names, w):
         r[name] = v - (1 << 32) if name in SIGNED and v >= 1 << 31 else v
     r["stage_name"] = STAGES[r["stage"]] if r["stage"] < len(STAGES) else "?"
     r["plan_reason_name"] = REASONS[r["plan_reason"]] if r["plan_reason"] < len(REASONS) else "?"
@@ -55,7 +59,7 @@ def decode(raw: bytes) -> dict:
 
 def verdict(r: dict) -> tuple:
     """(outcome, problems).  SKIPPED is not a failure: no DP sink with us as host."""
-    if r["version"] != RESULT_VERSION:
+    if r["version"] not in RESULT_VERSIONS:
         return "FAIL", ["result version %d" % r["version"]]
     if r["stage_name"] == "PLAN":
         return "SKIPPED", ["port plan %s" % r["plan_reason_name"]]

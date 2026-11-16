@@ -246,3 +246,53 @@ variable.
 * The `bpp × 3/4` wire rule is a DCP colour-mode fact measured on
   t8103/dcpext (EXP2477). It must be re-measured on other DCP firmware
   before reuse.
+
+### 8.5 Per-pipe broker contract after S1m (2026-11-17)
+
+S1m (`S1M_MIRROR.md`) built most of what an external broker instance
+needs on the m1n1 side. This section fixes the contract so that the S1p-b
+instance reuses those pieces rather than duplicating them.
+
+* **One owner per pipe, one tick.**
+  * Everything for external pipe k runs from the scanout-service tick,
+    inside the broker lock, after the panel service step.
+  * Per tick it does at most:
+    * one AFK poll, or one swap poll plus the DPTX port's pending calls;
+    * one 2 MiB map or unmap per DART pair;
+    * one swap start.
+  * Nothing runs in the MMIO trap path.
+  * The panel's service state is only read.
+* **Ops of instance k** (S1p-b `ext_scanout_ops`, `opaque` = the pipe's
+  `dcp_ext_t *`):
+
+  | Op | S1m piece |
+  |---|---|
+  | `reserve_iova` | `find_iova`: one range free in both DARTs |
+  | `map` / `unmap` | `map_both` / `unmap_both` (dart-dispext0 first on map, last on unmap) |
+  | `present_begin` / `present_poll` | `swap_start` / `swap_poll` (iBoot async, DPTX calls served while pending) |
+  | `present_latch_poll` | "applied" (iBoot has no D589 latch; see 8.2) |
+  | `quiesce_begin` / `quiesce_poll` | swap to the pipe's own surface (GOP or the cold-plug frame), then unmap after it applied |
+  | pump | `afk_epic_work` while no command is in flight |
+
+* **Pool sharing between instances.** An instance may map the panel's
+  registered pool (clone / mirror) or its own pool (extend). In both cases:
+  * it maps only after the owning service finished mapping;
+  * it unmaps only when neither its shown nor its in-flight surface lies in
+    that pool.
+* **Release and emergency per pipe.**
+  * RELEASE and A1 EMERGENCY of the panel service move every external
+    instance to its own surface.
+  * The panel's PD-1/A1 code does not change. The external instances
+    follow the panel service's state, which they read and never write.
+  * This answers open point 3 of 8.3 without touching `display.c`: no
+    per-pipe state is added to PD-1.
+* **Failure.** A pump error stops instance k for good:
+  * no unmap (firmware may still scan);
+  * no swap;
+  * connector STATE moves to an error value, so the KMD reports the target
+    disconnected;
+  * recovery is a reboot.
+* **Still open.**
+  * 8.3 point 1 (instance page IPA).
+  * The vINTID choice (KMD_SECOND_TARGET.md §8, recommendation: shared line
+    with an instance mask).
