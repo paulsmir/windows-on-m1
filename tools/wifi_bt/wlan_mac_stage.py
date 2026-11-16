@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -167,12 +168,45 @@ def patterns(mac: bytes) -> list[bytes]:
     return out
 
 
+# R6 scan results: any MAC-shaped text (":" or "-" separated, either case, ASCII or
+# UTF-16LE) other than the redaction placeholder, all-zero or broadcast is treated as a
+# possible BSSID; SSIDs come from an optional local list (never committed).
+_HEX = rb"[0-9A-Fa-f]{2}"
+BSSID_RE = re.compile(rb"(?<![0-9A-Fa-f:-])" + _HEX + rb"([:-])" + _HEX + rb"(?:\1" + _HEX + rb"){4}(?![0-9A-Fa-f:-])")
+_BENIGN = {b"000000000000", b"ffffffffffff"}
+
+
+def bssid_like(data: bytes) -> bool:
+    texts = [data]
+    try:
+        texts.append(data.decode("utf-16-le", "ignore").encode("ascii", "ignore"))
+    except Exception:
+        pass
+    for t in texts:
+        for m in BSSID_RE.finditer(t):
+            flat = re.sub(rb"[:-]", b"", m.group(0)).lower()
+            if flat not in _BENIGN:
+                return True
+    return False
+
+
+def ssid_patterns(path: Path | None) -> list[bytes]:
+    if not path:
+        return []
+    out = []
+    for line in path.read_bytes().splitlines():
+        if len(line) >= 4:  # shorter names would match ordinary text
+            out += [line, line.decode("utf-8", "ignore").encode("utf-16-le")]
+    return out
+
+
 def cal_slices(cal: bytes) -> list[bytes]:
     """32-byte windows every 256 bytes: any of them in a file means the blob leaked."""
     return [cal[i:i + 32] for i in range(0, max(len(cal) - 31, 0), 256)]
 
 
-def scan(paths: list[str], mac: bytes, cal: bytes = b"") -> list[str]:
+def scan(paths: list[str], mac: bytes, cal: bytes = b"", ssids: list[bytes] = (),
+         bssid_text: bool = True) -> list[str]:
     """Files containing the address in any form (case-insensitive text match) or a slice
     of the calibration blob."""
     pats = patterns(mac)
@@ -188,7 +222,8 @@ def scan(paths: list[str], mac: bytes, cal: bytes = b"") -> list[str]:
         except OSError:
             continue
         low = data.lower()
-        if mac in data or any(t in low for t in lowered) or any(sl in data for sl in slices):
+        if (mac in data or any(t in low for t in lowered) or any(sl in data for sl in slices)
+                or any(x in data for x in ssids) or (bssid_text and bssid_like(data))):
             hits.append(str(f))
     return hits
 
@@ -285,6 +320,8 @@ def main(argv=None) -> int:
     sub.add_parser("clear", help="rollback: remove the guest value")
     c = sub.add_parser("check", help="redaction gate over files/directories")
     c.add_argument("paths", nargs="+")
+    c.add_argument("--ssid-list", type=Path, help="local file, one SSID per line (never committed)")
+    c.add_argument("--no-bssid-text", action="store_true", help="skip the generic BSSID-shaped text rule")
     a = ap.parse_args(argv)
 
     if a.cmd == "read":
@@ -323,7 +360,7 @@ def main(argv=None) -> int:
         ok = "MAC_CLEARED present=False" in out
         print("WLAN_MAC_CLEARED" if ok else "WLAN_MAC_CLEAR_FAIL", flush=True)
         return 0 if ok else 2
-    hits = scan(a.paths, load(), load_cal())
+    hits = scan(a.paths, load(), load_cal(), ssid_patterns(a.ssid_list), not a.no_bssid_text)
     for f in hits:
         print("WLAN_MAC_LEAK %s" % f, flush=True)
     print("WLAN_MAC_CHECK %s files_with_address=%d" % ("FAIL" if hits else "OK", len(hits)), flush=True)

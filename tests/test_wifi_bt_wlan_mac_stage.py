@@ -174,6 +174,22 @@ class Stage(unittest.TestCase):
         rc, out = self.run_main("read-adt", str(dump))
         self.assertIn("another machine", str(rc))
 
+    def test_gate_flags_bssid_text_and_listed_ssids(self):
+        w.save(MAC)
+        d = self.t / "ev3"
+        d.mkdir()
+        (d / "bssid.txt").write_text("seen 3c:22:fb:01:02:0A on ch 36\n")
+        (d / "bssid16.txt").write_bytes("AA-BB-CC-DD-EE-01".encode("utf-16-le"))
+        (d / "placeholder.txt").write_text("macaddr=xx:xx:xx:xx:xx:xx 00:00:00:00:00:00 ff:ff:ff:ff:ff:ff\n")
+        (d / "receipt.txt").write_text("BssUnique 17 Bss5G 9 RssiMax -41 ChanHistEntries 6 0x10034378\n")
+        (d / "ssid.txt").write_text("network HomeNet5 found\n")
+        ssids = self.t / "ssids.local"
+        ssids.write_text("HomeNet5\nab\n")
+        rc, out = self.run_main("check", str(d), "--ssid-list", str(ssids))
+        self.assertEqual(rc, 1)
+        leaks = sorted(re.findall(r"WLAN_MAC_LEAK \S+/(\S+)", out))
+        self.assertEqual(leaks, ["bssid.txt", "bssid16.txt", "ssid.txt"])
+
     def test_stage_requires_blob_files(self):
         w.save(MAC)
         os.environ["FAKE_BLOBS"] = "BLOBFILES clm=False txcap=True"
