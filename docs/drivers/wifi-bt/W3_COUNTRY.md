@@ -1,7 +1,7 @@
 # W3: country / regulatory (two variant sketches for the decision)
 
-**Status:** variant 2 implemented (AppleBcmWlan 0.1.10.0, commit 7a92a3a9f), no hardware
-run yet.  User decision 2026-11-16 (via the architect): "Да, Франция вручную": manual adapter
+**Status:** variant 2 implemented (AppleBcmWlan 0.1.10.0, commit 7a92a3a9f) and
+**hardware-validated by T1** (EXP2530/EXP2531, see "T1 measured").  User decision 2026-11-16 (via the architect): "Да, Франция вручную": manual adapter
 property, value FR on this machine; variant 1 is the later automatic layer.
 
 ## Implemented (variant 2)
@@ -40,6 +40,46 @@ property, value FR on this machine; variant 1 is the later automatic layer.
   flags.  This is inference from source; the census shows the flags.
 
 First transmitting checkpoint: T1 sheet `WIFI-W3-T1-RUNSHEET.md` (handoff and shared notes).
+
+### T1 measured: VALIDATED (manual variant)
+
+EXP2530 (phase A) and EXP2531 (phase B), one boot, m1n1 609a98bc with BAR_TRAP, AppleBcmWlan
+0.1.10.0.  Both PASS.
+
+**Phase A, property Not set:**
+- CountryState 0; firmware default US/US/0.
+- 9 scans, all requested AUTO by Windows, all run passive (ScanActiveRefused 9).
+- Records per scan: 12/12/11/12/14/16/18/16, mean 13.9; about 2.9 s per scan.
+- TX 0. DART unchanged.
+
+**Phase B, FR set through the advanced property and re-read with `pnputil /restart-device`
+(no reboot needed):**
+- CountrySetFw 0, CountryGetFw 0; read-back FR/FR/0; CountryState 1.
+- 8 scans, all active.
+- Records per scan: 11/25/22/21/23/14/19, mean 19.3 (+39 % over A); about 2.1 s per scan.
+- TxCountryRefused 0, all TX 0, Associated 0. DART unchanged.
+- Radio on with FR for 6 min 24 s.
+- **Back to Not set:** passive again, ScanActiveRefused 3.
+
+**Census, firmware `chanspecs` + `per_chan_info`, US → FR:**
+
+| Marker | US (CLM default) | FR |
+|---|---|---|
+| chanspecs total | 86 | 79 |
+| 2.4 GHz channels | 13 (12/13 **passive**) | 13 (12/13 **active**) |
+| channel 14 | 0 | 0 |
+| 5 GHz channels | 25 | 24 |
+| DFS 52..144 present | 16 | 15 |
+| radar-flagged 5 GHz | 16 | 15 |
+| passive 5 GHz | 16 | 15 |
+| channel 144 | 1 | 0 |
+| U-NII-3 149..165 | 5, active | 5, active, no passive/radar flag |
+
+**Corrections to the predictions of the T1 sheet:**
+- The US column has 13 channels on 2.4 GHz, with 12 and 13 passive, not "11 / 0".
+- The open U-NII-3 cell is answered: this CLM's FR locale allows 149–165 as active channels.
+- The firmware marks DFS channels radar and passive by itself, which is what the
+  per-channel-passive inference expected.
 
 ## Before the decision (sketch, kept for the record)
 
