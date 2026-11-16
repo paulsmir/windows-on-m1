@@ -2,6 +2,8 @@
 /* See bcm_msgbuf.h for contracts and behaviour references. */
 #include "bcm_msgbuf.h"
 
+#include <string.h>
+
 static const uint32_t ring_max_item[BCM_RING_COUNT] = {64u, 2048u, 64u, 1024u, 2048u};
 static const uint32_t ring_item_v7[BCM_RING_COUNT] = {40u, 32u, 24u, 24u, 40u};
 static const uint32_t ring_item_pre_v7[BCM_RING_COUNT] = {40u, 32u, 24u, 16u, 32u};
@@ -278,7 +280,10 @@ void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
     out->resp_len = out->trans_id = out->event_len = 0;
     out->flow_ring_id = out->tx_status = out->data_len = out->data_offset = out->flags = 0;
     out->cmd = 0;
-    if (out->msgtype == BCM_MSG_IOCTL_CMPLT) {
+    out->mb_data = 0;
+    if (out->msgtype == BCM_MSG_D2H_MAILBOX_DATA) {
+        out->mb_data = get32(item + 12);
+    } else if (out->msgtype == BCM_MSG_IOCTL_CMPLT) {
         out->resp_len = get16(item + 12);
         out->trans_id = get16(item + 14);
         out->cmd = get32(item + 16);
@@ -296,6 +301,67 @@ void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
                out->msgtype == BCM_MSG_FLOW_RING_DELETE_CMPLT) {
         out->flow_ring_id = get16(item + 10);
     }
+}
+
+void bcm_mb_encode_h2d_mb_data(uint8_t *slot, uint32_t item_size, uint32_t data)
+{
+    memset(slot, 0, item_size);
+    slot[0] = (uint8_t)BCM_MSG_H2D_MAILBOX_DATA;
+    slot[1] = 0xffu;                    /* ifidx -1 */
+    put32(slot + 8, data);
+}
+
+int bcm_mbdata_count(bcm_mbdata_counts *c, uint32_t data)
+{
+    const uint32_t known = BCM_D2H_DEV_D3_ACK | BCM_D2H_DEV_DS_ENTER_REQ | BCM_D2H_DEV_DS_EXIT_NOTE |
+                           BCM_D2H_DEV_FWHALT;
+    c->items++;
+    if (!data)
+        c->zero++;
+    else
+        c->last = data;               /* the last non-zero value */
+    if (data & BCM_D2H_DEV_DS_ENTER_REQ)
+        c->ds_enter++;
+    if (data & BCM_D2H_DEV_DS_EXIT_NOTE)
+        c->ds_exit++;
+    if (data & BCM_D2H_DEV_D3_ACK)
+        c->d3_ack++;
+    if (data & BCM_D2H_DEV_FWHALT)
+        c->fwhalt++;
+    if (data & ~known)
+        c->other++;
+    return (data & BCM_D2H_DEV_DS_ENTER_REQ) ? 1 : 0;
+}
+
+void bcm_stall_init(bcm_stall *s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+int bcm_stall_tick(bcm_stall *s, uint32_t posted, uint32_t status)
+{
+    uint32_t out = posted - status;
+    int over = posted >= status && out > BCM_STALL_MIN_OUT;
+    if (!s->primed || status != s->last_status) {
+        s->primed = 1;
+        s->last_status = status;
+        s->fired = 0;
+        s->stuck = over ? 1u : 0u;
+        return 0;
+    }
+    if (!over) {
+        s->stuck = 0;
+        return 0;
+    }
+    if (s->stuck < BCM_STALL_TICKS)
+        s->stuck++;
+    if (s->stuck >= BCM_STALL_TICKS && !s->fired) {
+        s->fired = 1;
+        s->episodes++;
+        s->out_at_snap = out;
+        return 1;
+    }
+    return 0;
 }
 
 uint32_t bcm_mb_host_cap(uint32_t flags)

@@ -1197,6 +1197,13 @@ USHORT BcmFlowFind(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _Out_ B
     return f;
 }
 
+/* 0.1.25.0: ms since the connect (the trace's base), saturated below 0xffffffff */
+static ULONG BcmTraceMs(_In_ PBCM_BUS Ctx)
+{
+    ULONGLONG ms = (KeQueryInterruptTime() - Ctx->KTraceT0) / 10000ull;
+    return ms >= 0xffffffffull ? 0xfffffffeu : (ULONG)ms;
+}
+
 /* 0.1.17.0: ordered handshake trace (classes, codes, ms since the connect only) */
 VOID BcmBusTrace(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Cls, _In_ USHORT Aux)
 {
@@ -1218,6 +1225,8 @@ VOID BcmBusTraceReset(_In_ PBCM_BUS Ctx)
     bcm_ktrace_init(&Ctx->KTrace);
     Ctx->KTraceT0 = KeQueryInterruptTime();
     KeReleaseSpinLock(&Ctx->KTraceLock, irql);
+    InterlockedExchange(&Ctx->LastTxStatusMs, -1);   /* 0.1.25.0: per connect */
+    InterlockedExchange(&Ctx->LastRxMs, -1);
     InterlockedExchange(&Ctx->KDataTx, 0);
     InterlockedExchange(&Ctx->KDataRxU, 0);
     InterlockedExchange(&Ctx->KDataRxM, 0);
@@ -1270,6 +1279,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 ULONG off = d.data_offset ? d.data_offset : Ctx->RxDataOffset;
                 BOOLEAN keep = FALSE;
                 InterlockedIncrement(&Ctx->RxCmplt);
+                InterlockedExchange(&Ctx->LastRxMs, (LONG)BcmTraceMs(Ctx));
                 if (off > BCM_RX_BUF_LEN - BCM_RX_HEADROOM || d.data_len > BCM_RX_BUF_LEN - BCM_RX_HEADROOM - off ||
                     d.data_len < BCM_ETH_HLEN) {
                     InterlockedIncrement(&Ctx->RxBadLen);
@@ -1313,6 +1323,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 InterlockedIncrement(&Ctx->TxBadId);
             } else {
                 InterlockedIncrement(&Ctx->TxStatus);
+                InterlockedExchange(&Ctx->LastTxStatusMs, (LONG)BcmTraceMs(Ctx));
                 if (d.tx_status)
                     InterlockedIncrement(&Ctx->TxStatusNonZero);
                 if (ek)
@@ -1839,6 +1850,108 @@ NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw)
+{
+    UCHAR v[4] = {0, 0, 0, 0};
+    ULONG rl = 0;
+    NTSTATUS st = BcmIoctl(Ctx, 85u /* BRCMF_C_GET_PM */, v, 4, v, 4, Fw, &rl);
+    *Pm = 0xffffffffu;
+    if (st != STATUS_SUCCESS || *Fw || rl < 4)
+        return STATUS_UNSUCCESSFUL;
+    *Pm = (ULONG)v[0] | ((ULONG)v[1] << 8) | ((ULONG)v[2] << 16) | ((ULONG)v[3] << 24);
+    return STATUS_SUCCESS;
+}
+
+/* 0.1.25.0, PASSIVE: one snapshot per stall episode, indices and counts only.
+ * Words: 0 layout 1; 1 ms; 2 TxPosted; 3 TxStatus; 4 RxCmplt; 5 LastTxStatusMs;
+ * 6 LastRxMs; 7 Claims; 8 IsrCount (unclaimed); 9 DpcCount; 10 MAILBOXINT; 11 MAILBOXMASK;
+ * 12 D2hItems; 13 MbData items; 14 MbData last; 15 RX ids in use;
+ * 16..35 common rings 0..4 x {host w, host r, device-visible w, device-visible r};
+ * 36..51 flow slots 0..3 x {state << 16 | open, host w, device-visible r, device-visible w}
+ * (0xffffffff when the slot is not open). */
+static VOID BcmStallSnapshot(_In_ PBCM_BUS Ctx)
+{
+    ULONG *o = Ctx->StallSnap, i;
+    KIRQL irql;
+    RtlFillMemory(o, sizeof(Ctx->StallSnap), 0xff);
+    o[0] = 1;
+    o[1] = BcmTraceMs(Ctx);
+    o[2] = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
+    o[3] = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
+    o[4] = (ULONG)InterlockedCompareExchange(&Ctx->RxCmplt, 0, 0);
+    o[5] = (ULONG)InterlockedCompareExchange(&Ctx->LastTxStatusMs, 0, 0);
+    o[6] = (ULONG)InterlockedCompareExchange(&Ctx->LastRxMs, 0, 0);
+    o[7] = (ULONG)InterlockedCompareExchange(&Ctx->Claims, 0, 0);
+    o[8] = (ULONG)InterlockedCompareExchange(&Ctx->IsrCount, 0, 0);
+    o[9] = (ULONG)InterlockedCompareExchange(&Ctx->DpcCount, 0, 0);
+    o[10] = BcmPcie2Rd(Ctx, Ctx->MbIntReg);
+    o[11] = BcmPcie2Rd(Ctx, Ctx->MbMaskReg);
+    o[12] = (ULONG)InterlockedCompareExchange(&Ctx->D2hItems, 0, 0);
+    o[13] = Ctx->MbData.items;
+    o[14] = Ctx->MbData.last;
+    o[15] = Ctx->RxIds.in_use;
+    for (i = 0; i < BCM_RING_COUNT; i++) {
+        bcm_mb_ring *r = &Ctx->Mb.ring[i];
+        o[16 + 4 * i] = r->w;
+        o[17 + 4 * i] = r->r;
+        o[18 + 4 * i] = BcmIdxRd16(Ctx, r->w_idx_addr);
+        o[19 + 4 * i] = BcmIdxRd16(Ctx, r->r_idx_addr);
+    }
+    for (i = 0; i < BCM_FLOW_SLOTS; i++) {
+        BOOLEAN open;
+        ULONG state, hw;
+        bcm_mb_ring fr;
+        KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+        open = bcm_flow_is_open(&Ctx->Flows, (uint16_t)i) ? TRUE : FALSE;
+        state = Ctx->Flows.f[i].state;
+        fr = Ctx->FlowRing[i];
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        if (!open)
+            continue;
+        hw = fr.w;
+        o[36 + 4 * i] = state << 16 | 1u;
+        o[37 + 4 * i] = hw;
+        o[38 + 4 * i] = BcmIdxRd16(Ctx, fr.r_idx_addr);
+        o[39 + 4 * i] = BcmIdxRd16(Ctx, fr.w_idx_addr);
+    }
+    Ctx->StallSnapAtMs = o[1];
+}
+
+VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG posted, status;
+    if (!InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
+        return;
+    posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
+    status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
+    if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
+        BcmStallSnapshot(Ctx);
+        BcmWriteReceiptBinary(Device, L"StallSnap", (PVOID)Ctx->StallSnap, (ULONG)sizeof(Ctx->StallSnap));
+    }
+    BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
+    BcmWriteReceipt(Device, L"LiveTxPosted", posted);
+    BcmWriteReceipt(Device, L"LiveTxStatus", status);
+    BcmWriteReceipt(Device, L"LiveRxCmplt", (ULONG)InterlockedCompareExchange(&Ctx->RxCmplt, 0, 0));
+    BcmWriteReceipt(Device, L"LastTxStatusMs", (ULONG)InterlockedCompareExchange(&Ctx->LastTxStatusMs, 0, 0));
+    BcmWriteReceipt(Device, L"LastRxMs", (ULONG)InterlockedCompareExchange(&Ctx->LastRxMs, 0, 0));
+    BcmWriteReceipt(Device, L"LiveClaims", (ULONG)InterlockedCompareExchange(&Ctx->Claims, 0, 0));
+    BcmWriteReceipt(Device, L"LiveIsrCount", (ULONG)InterlockedCompareExchange(&Ctx->IsrCount, 0, 0));
+    BcmWriteReceipt(Device, L"LiveDpcCount", (ULONG)InterlockedCompareExchange(&Ctx->DpcCount, 0, 0));
+    BcmWriteReceipt(Device, L"MbDataItems", Ctx->MbData.items);
+    BcmWriteReceipt(Device, L"MbDsEnterReq", Ctx->MbData.ds_enter);
+    BcmWriteReceipt(Device, L"MbDsExitNote", Ctx->MbData.ds_exit);
+    BcmWriteReceipt(Device, L"MbD3Ack", Ctx->MbData.d3_ack);
+    BcmWriteReceipt(Device, L"MbFwHalt", Ctx->MbData.fwhalt);
+    BcmWriteReceipt(Device, L"MbOther", Ctx->MbData.other);
+    BcmWriteReceipt(Device, L"MbZero", Ctx->MbData.zero);
+    BcmWriteReceipt(Device, L"MbLast", Ctx->MbData.last);
+    BcmWriteReceipt(Device, L"MbDsEnterFirstMs", Ctx->MbDsEnterFirstMs);
+    BcmWriteReceipt(Device, L"MbDsEnterLastMs", Ctx->MbDsEnterLastMs);
+    BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
+    BcmWriteReceipt(Device, L"StallOutAtSnap", Ctx->Stall.out_at_snap);
+    BcmWriteReceipt(Device, L"StallSnapAtMs", Ctx->StallSnap[0] ? Ctx->StallSnapAtMs : 0xffffffffu);
+}
+
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
 {
     USHORT f;
@@ -1997,6 +2110,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
     UNREFERENCED_PARAMETER(AssociatedObject);
     if (!InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
         return;
+    InterlockedIncrement(&ctx->DpcCount);
     st = BcmPcie2Rd(ctx, ctx->MbIntReg);
     if (st && st != 0xffffffffu)
         BcmPcie2Wr(ctx, ctx->MbIntReg, st);
@@ -2020,6 +2134,16 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
                 evMask |= 1u << (d.request_id - 0x100u);
             }
             InterlockedIncrement(&ctx->WlEvents);
+            InterlockedIncrement(&ctx->OtherItems);
+        } else if (d.msgtype == BCM_MSG_D2H_MAILBOX_DATA) {
+            /* 0.1.25.0: mailbox data via the control ring (USE_MAILBOX clear), counted by
+             * class as brcmf_pcie_handle_mb_data tests it; no reply in this version */
+            if (bcm_mbdata_count(&ctx->MbData, d.mb_data)) {
+                ULONG ms = BcmTraceMs(ctx);
+                if (ctx->MbDsEnterFirstMs == 0xffffffffu)
+                    ctx->MbDsEnterFirstMs = ms;
+                ctx->MbDsEnterLastMs = ms;
+            }
             InterlockedIncrement(&ctx->OtherItems);
         } else {
             InterlockedIncrement(&ctx->OtherItems);
@@ -3358,6 +3482,9 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
     KeInitializeSpinLock(&Ctx->KTraceLock);
     bcm_hs_init(&Ctx->Hs);
     bcm_ktrace_init(&Ctx->KTrace);
+    bcm_stall_init(&Ctx->Stall);
+    Ctx->MbDsEnterFirstMs = Ctx->MbDsEnterLastMs = 0xffffffffu;
+    Ctx->LastTxStatusMs = Ctx->LastRxMs = -1;
     KeInitializeEvent(&Ctx->FlowDone, NotificationEvent, FALSE);
     for (cpu = 0; cpu < 2; cpu++) {
         KeInitializeDpc(&Ctx->GuardDpc[cpu], BcmGuardDpc, Ctx);

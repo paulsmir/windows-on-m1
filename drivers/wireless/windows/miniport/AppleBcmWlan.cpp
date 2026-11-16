@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 24u
+#define WLAN_VERSION 25u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -184,6 +184,8 @@ typedef struct WLAN_CONTEXT {
     ULONG ScanVer;
     ULONG BeaconHeader;              /* Parameters WlanBeaconHeader: 0 (default, EXP2538) body, 1 full frame, 2 IEs only */
     WDFWORKITEM Work;
+    WDFTIMER Live;                    /* 0.1.25.0: 1 s receipts (one-shot, re-armed) */
+    volatile LONG LiveStop;
     KSPIN_LOCK Lock;
     LIST_ENTRY Pending;              /* WLAN_WORK */
     LIST_ENTRY BssQueue;             /* WLAN_BSS, filled by the DPC hook */
@@ -227,6 +229,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG RxHoldOpenEv;      /* 0.1.23.0: event type that opened the last hold (0xff none) */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
+    volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
     volatile LONG ConnListLen;
@@ -259,6 +262,7 @@ extern "C" DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WlanEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE WlanEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WlanEvtReleaseHardware;
+EVT_WDF_TIMER WlanEvtLiveTimer;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED WlanEvtD0EntryPostInterruptsEnabled;
 EVT_WIFI_DEVICE_SEND_COMMAND WlanEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER WlanEvtCreateAdapter;
@@ -795,6 +799,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinChannel", (ULONG)w->JoinChannel);
     BcmWriteReceipt(Device, L"WlanJoinBand", (ULONG)w->JoinBand);
     BcmWriteReceipt(Device, L"WlanJoinChanspec", (ULONG)w->JoinChanspec);
+    BcmWriteReceipt(Device, L"WlanJoinPm", (ULONG)w->JoinPm);
+    BcmWriteReceipt(Device, L"WlanJoinPmFw", (ULONG)w->JoinPmFw);
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
@@ -1206,6 +1212,15 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                     InterlockedExchange(&w->JoinBand, (LONG)b->Band);
                     if (BcmBusGetChanspec(bus, &fcs) == STATUS_SUCCESS)
                         InterlockedExchange(&w->JoinChanspec, (LONG)fcs);
+                    {
+                        /* 0.1.25.0: the firmware's power-save mode as left after the join
+                         * (we never set PM; brcmfmac sets PM_FAST after C_UP) */
+                        ULONG pm = 0xffffffffu;
+                        LONG pfw = 0;
+                        (VOID)BcmBusGetPm(bus, &pm, &pfw);
+                        InterlockedExchange(&w->JoinPm, (LONG)pm);
+                        InterlockedExchange(&w->JoinPmFw, pfw);
+                    }
                     if (req && resp) {
                         ULONG aiStep = 0;
                         LONG aiFw = 0;
@@ -2282,6 +2297,20 @@ NTSTATUS WlanEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _I
     return status;
 }
 
+/* 0.1.25.0, PASSIVE: the bus's live receipts and stall detector, then every counter, once
+ * per second, so the bench's per-second view is the driver's; re-armed until release */
+VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PWLAN_CONTEXT w = WlanGetContext(device);
+    if (InterlockedCompareExchange(&w->LiveStop, 0, 0))
+        return;
+    BcmBusLiveTick(device, BcmBusGetContext(device));
+    WlanWriteCounters(device);
+    if (!InterlockedCompareExchange(&w->LiveStop, 0, 0))
+        (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000));
+}
+
 NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     UNREFERENCED_PARAMETER(PreviousState);
@@ -2302,6 +2331,10 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
         }
     }
     WlanWriteCounters(Device);
+    if (WlanGetContext(Device)->Live) {
+        InterlockedExchange(&WlanGetContext(Device)->LiveStop, 0);
+        (VOID)WdfTimerStart(WlanGetContext(Device)->Live, WDF_REL_TIMEOUT_IN_MS(1000));
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2310,6 +2343,10 @@ NTSTATUS WlanEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Transla
     PWLAN_CONTEXT w = WlanGetContext(Device);
     PBCM_BUS bus = BcmBusGetContext(Device);
     KIRQL irql;
+    if (w->Live) {
+        InterlockedExchange(&w->LiveStop, 1);
+        (VOID)WdfTimerStop(w->Live, TRUE);   /* no tick reads the bus below */
+    }
     if (w->Work)
         WdfWorkItemFlush(w->Work); /* no task runs below */
     bus->ScanHook = NULL;
@@ -2388,6 +2425,19 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         status = WdfWorkItemCreate(&wc, &wa, &w->Work);
         if (!NT_SUCCESS(status))
             return status;
+        {
+            /* 0.1.25.0: passive one-shot timer (a passive timer cannot be periodic) */
+            WDF_TIMER_CONFIG tc;
+            WDF_OBJECT_ATTRIBUTES ta;
+            WDF_TIMER_CONFIG_INIT(&tc, WlanEvtLiveTimer);
+            tc.AutomaticSerialization = FALSE;
+            WDF_OBJECT_ATTRIBUTES_INIT(&ta);
+            ta.ParentObject = device;
+            ta.ExecutionLevel = WdfExecutionLevelPassive;
+            status = WdfTimerCreate(&tc, &ta, &w->Live);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
         /* Parameters WlanBeaconHeader: the WDI beacon blob as the frame body (0, default), with
          * the 802.11 header (1) or the IEs only (2).  The docs only say "specifies the beacon
          * frame"; measured EXP2537/2538: form 1 -> Windows lists only "Hidden Network", form 0
@@ -2415,6 +2465,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
+        w->JoinPm = w->JoinPmFw = -1;             /* 0.1.25.0: not read yet */
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

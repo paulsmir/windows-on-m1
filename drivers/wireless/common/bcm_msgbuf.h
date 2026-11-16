@@ -151,6 +151,16 @@ void bcm_mb_ring_consume(bcm_mb_ring *ring, uint32_t n);
 #define BCM_MSG_EVENT_BUF_POST      0x0du
 #define BCM_MSG_WL_EVENT            0x0eu
 #define BCM_MSG_D2H_MAILBOX_DATA    0x24u
+#define BCM_MSG_H2D_MAILBOX_DATA    0x23u
+
+/* Mailbox data bits (brcmfmac pcie.c BRCMF_D2H_DEV_* / BRCMF_H2D_HOST_*).  With shared
+ * flag USE_MAILBOX clear (as on the BCM4378 firmware measured) they travel as control-ring
+ * messages (mb_via_ctl): D2H_MAILBOX_DATA in, H2D_MAILBOX_DATA out. */
+#define BCM_D2H_DEV_D3_ACK          0x00000001u
+#define BCM_D2H_DEV_DS_ENTER_REQ    0x00000002u
+#define BCM_D2H_DEV_DS_EXIT_NOTE    0x00000004u
+#define BCM_D2H_DEV_FWHALT          0x10000000u
+#define BCM_H2D_HOST_DS_ACK         0x00000002u
 /* W4 data path (msgbuf.c MSGBUF_TYPE_*) */
 #define BCM_MSG_FLOW_RING_CREATE        0x03u
 #define BCM_MSG_FLOW_RING_CREATE_CMPLT  0x04u
@@ -209,8 +219,32 @@ typedef struct bcm_mb_completion {
     uint16_t data_len;          /* RX_CMPLT */
     uint16_t data_offset;       /* RX_CMPLT (0: use the shared rx_dataoffset) */
     uint16_t flags;             /* RX_CMPLT */
+    uint32_t mb_data;           /* D2H_MAILBOX_DATA */
 } bcm_mb_completion;
 void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out);
+
+/* H2D_MAILBOX_DATA (40 B, control ring; brcmf_msgbuf_h2d_mb_write): ifidx -1,
+ * request_id 0, data at 8. */
+void bcm_mb_encode_h2d_mb_data(uint8_t *slot, uint32_t item_size, uint32_t data);
+
+/* D2H mailbox-data classes as brcmf_pcie_handle_mb_data tests them (each bit on its
+ * own; last = the last non-zero value).  Returns 1 when the value carries DS_ENTER_REQ, which brcmfmac answers with
+ * H2D_HOST_DS_ACK. */
+typedef struct bcm_mbdata_counts {
+    uint32_t items, ds_enter, ds_exit, d3_ack, fwhalt, other, zero, last;
+} bcm_mbdata_counts;
+int bcm_mbdata_count(bcm_mbdata_counts *c, uint32_t data);
+
+/* TX stall detector, ticked once per second: an episode is BCM_STALL_TICKS consecutive
+ * ticks with posted - statuses > BCM_STALL_MIN_OUT and no new status after the first
+ * (>= 2 s without a completion).  bcm_stall_tick returns 1 once per episode. */
+#define BCM_STALL_MIN_OUT 8u
+#define BCM_STALL_TICKS   3u
+typedef struct bcm_stall {
+    uint32_t last_status, stuck, fired, episodes, out_at_snap, primed;
+} bcm_stall;
+void bcm_stall_init(bcm_stall *s);
+int bcm_stall_tick(bcm_stall *s, uint32_t posted, uint32_t status);
 
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);

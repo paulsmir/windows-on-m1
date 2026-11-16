@@ -250,6 +250,60 @@ int main(void)
     assert(bcm_mb_host_cap(0x7u | BCM_SH_HOSTRDY_DB1 | BCM_SH_DAR) ==
            (0x7u | BCM_HOSTCAP_H2D_ENABLE_HOSTRDY | BCM_HOSTCAP_H2D_DAR | BCM_HOSTCAP_DS_NO_OOB_DW));
 
+    /* W5 stall: D2H_MAILBOX_DATA (msgbuf.c msgbuf_d2h_mailbox_data: common hdr 8,
+     * completion hdr 4, data at 12) and the H2D reply (msgbuf_h2d_mailbox_data: data at 8) */
+    {
+        struct m_d2h_mb { struct m_hdr msg; struct m_compl compl; uint32_t data; uint32_t rsvd0[2]; };
+        struct m_h2d_mb { struct m_hdr msg; uint32_t data; uint32_t rsvd0[7]; };
+        uint8_t m[40];
+        bcm_mbdata_counts mc;
+        assert(offsetof(struct m_d2h_mb, data) == 12 && offsetof(struct m_h2d_mb, data) == 8);
+        assert(sizeof(struct m_h2d_mb) == 40);
+        memset(m, 0, sizeof(m));
+        m[0] = BCM_MSG_D2H_MAILBOX_DATA;
+        m[12] = 0x02;
+        m[15] = 0x10;                      /* DS_ENTER_REQ | FWHALT */
+        bcm_mb_decode(m, &d);
+        assert(d.msgtype == BCM_MSG_D2H_MAILBOX_DATA && d.mb_data == 0x10000002u);
+        c[0] = BCM_MSG_WL_EVENT;
+        bcm_mb_decode(c, &d);
+        assert(d.mb_data == 0);            /* only the mailbox message carries it */
+        memset(m, 0xaa, sizeof(m));
+        bcm_mb_encode_h2d_mb_data(m, 40, BCM_H2D_HOST_DS_ACK);
+        assert(m[0] == BCM_MSG_H2D_MAILBOX_DATA && m[1] == 0xff && m[2] == 0 && rd32(m + 4) == 0);
+        assert(rd32(m + 8) == 2u && m[3] == 0 && m[39] == 0);
+        /* classes: brcmf_pcie_handle_mb_data tests each bit independently */
+        memset(&mc, 0, sizeof(mc));
+        assert(bcm_mbdata_count(&mc, 0x10000002u) == 1);   /* DS_ENTER_REQ needs the ACK */
+        assert(bcm_mbdata_count(&mc, BCM_D2H_DEV_DS_EXIT_NOTE) == 0);
+        assert(bcm_mbdata_count(&mc, BCM_D2H_DEV_D3_ACK) == 0);
+        assert(bcm_mbdata_count(&mc, 0x40u) == 0);
+        assert(bcm_mbdata_count(&mc, 0) == 0);
+        assert(mc.items == 5 && mc.ds_enter == 1 && mc.ds_exit == 1 && mc.d3_ack == 1);
+        assert(mc.fwhalt == 1 && mc.other == 1 && mc.zero == 1 && mc.last == 0x40u);
+    }
+
+    /* W5 stall detector: posted - statuses > BCM_STALL_MIN_OUT with no new status for
+     * BCM_STALL_TICKS ticks (1 s each) -> one snapshot per episode; a status re-arms it */
+    {
+        bcm_stall st;
+        bcm_stall_init(&st);
+        assert(bcm_stall_tick(&st, 100, 100) == 0);
+        assert(bcm_stall_tick(&st, 105, 100) == 0);          /* 5 out: below the bar */
+        assert(bcm_stall_tick(&st, 120, 100) == 0);          /* 20 out: tick 1 */
+        assert(bcm_stall_tick(&st, 130, 100) == 0);          /* tick 2 (1 s, no status) */
+        assert(bcm_stall_tick(&st, 135, 100) == 1);          /* tick 3 (2 s): snap */
+        assert(st.episodes == 1 && st.out_at_snap == 35);
+        assert(bcm_stall_tick(&st, 140, 100) == 0);          /* same episode: once */
+        assert(bcm_stall_tick(&st, 140, 140) == 0);          /* drained: re-armed */
+        assert(bcm_stall_tick(&st, 160, 141) == 0);          /* a status this tick: tick 1 */
+        assert(bcm_stall_tick(&st, 160, 141) == 0);
+        assert(bcm_stall_tick(&st, 160, 141) == 1 && st.episodes == 2);
+        assert(bcm_stall_tick(&st, 10, 0) == 0);             /* counters reset (new connect) */
+        assert(bcm_stall_tick(&st, 10, 0) == 0);
+        assert(bcm_stall_tick(&st, 10, 0) == 1 && st.episodes == 3);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

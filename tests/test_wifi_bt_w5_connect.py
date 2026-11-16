@@ -323,6 +323,31 @@ class W5Connect(unittest.TestCase):
         self.assertLess(df.index("BcmFlowDelete("), df.index("bcm_eapol_reset(&Ctx->Eapol);"))
         self.assertIn('L"EapolResets"', BUS)
 
+    def test_stall_receipts(self):
+        # 0.1.25.0: D2H mailbox data counted by class in the control-complete DPC (no reply
+        # yet), last data completions, a 1 s passive timer with the stall snapshot
+        dpc = body(BUS, "BcmEvtDpc(")
+        mb = dpc[dpc.index("BCM_MSG_D2H_MAILBOX_DATA"):]
+        mb = mb[:mb.index("} else {")]
+        self.assertIn("bcm_mbdata_count(&ctx->MbData, d.mb_data)", mb)
+        self.assertNotIn("bcm_mb_encode_h2d_mb_data", BUS)       # receipts only in 0.1.25.0
+        dd = body(BUS, "static VOID BcmDataDrain(")
+        self.assertIn("LastRxMs", dd)
+        self.assertIn("LastTxStatusMs", dd)
+        lt = body(BUS, "VOID BcmBusLiveTick(")
+        self.assertLess(lt.index("bcm_stall_tick("), lt.index("BcmStallSnapshot(Ctx)"))
+        for r in ("StallSnap", "MbDsEnterReq", "MbFwHalt", "LastTxStatusMs", "LastRxMs", "LiveDpcCount"):
+            self.assertIn(f'L"{r}"', lt)
+        cb = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn("BcmBusLiveTick(", cb)
+        self.assertIn("WDF_REL_TIMEOUT_IN_MS(1000)", cb)
+        self.assertIn("ta.ExecutionLevel = WdfExecutionLevelPassive;", MP)
+        rh = body(MP, "NTSTATUS WlanEvtReleaseHardware(")
+        self.assertLess(rh.index("WdfTimerStop(w->Live, TRUE)"), rh.index("BcmBusReleaseHardware("))
+        # PM is read, never set
+        self.assertIn("BcmBusGetPm(bus, &pm, &pfw)", MP)
+        self.assertNotIn("86u /* BRCMF_C_SET_PM", BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

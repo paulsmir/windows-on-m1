@@ -57,6 +57,9 @@
 #define STAGE_COUNTRY  0x8000u
 #define PROBE_BSS_MAX 128u
 #define PROBE_CHAN_MAX 64u
+/* 0.1.25.0 StallSnap layout (ULONG words): see BcmStallSnapshot */
+#define BCM_STALL_SNAP_WORDS 52u
+
 typedef struct PROBE_BSS_ENTRY {
     UCHAR Bssid[6];
     UCHAR Band;
@@ -258,6 +261,15 @@ typedef struct BCM_BUS {
     volatile LONG Claims;
     volatile LONG D2hItems;
     volatile LONG OtherItems;
+    /* 0.1.25.0 (W5 stall receipts): D2H mailbox data (DPC only), last data completions
+     * (ms since the connect, 0xffffffff none), the 1 s stall detector and its snapshot */
+    bcm_mbdata_counts MbData;
+    ULONG MbDsEnterFirstMs, MbDsEnterLastMs;
+    volatile LONG LastTxStatusMs, LastRxMs;
+    volatile LONG DpcCount;
+    bcm_stall Stall;
+    ULONG StallSnap[BCM_STALL_SNAP_WORDS];
+    ULONG StallSnapAtMs;
     KEVENT IoctlDone;
     bcm_mb_completion Ioctl;
     ULONG StageMask;
@@ -463,6 +475,10 @@ NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
 /* the firmware's current chanspec (GET "chanspec"): after link-up, the bandwidth it negotiated */
 NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec);
+/* 0.1.25.0: read-only WLC_GET_PM (85) */
+NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw);
+/* 0.1.25.0, PASSIVE, once per second: stall detector, snapshot, live receipts */
+VOID BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
                         _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
                         _Out_ ULONG *Step, _Out_ LONG *Fw);
