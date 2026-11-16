@@ -33,6 +33,11 @@ static const layout lay[5] = {
 
 size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver)
 {
+    return bcm_escan_build_id(out, cap, scan_ver, BCM_ESCAN_SYNC_ID);
+}
+
+size_t bcm_escan_build_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id)
+{
     const layout *l;
     uint8_t *p;
     unsigned i;
@@ -44,7 +49,7 @@ size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver)
     memset(out, 0, 8u + l->end);
     put32(out, scan_ver);
     put16(out + 4, BCM_ESCAN_ACTION_START);
-    put16(out + 6, BCM_ESCAN_SYNC_ID);
+    put16(out + 6, sync_id);
     p = out + 8;
     if (scan_ver >= 2u) {
         put16(p, scan_ver);           /* version */
@@ -216,4 +221,63 @@ size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver)
     put32(out + l->channel_num, 1);
     put16(out + l->end, 0xffffu);
     return len;
+}
+
+void bcm_scan_sm_init(bcm_scan_sm *sm)
+{
+    memset(sm, 0, sizeof(*sm));
+    sm->idle_last_id = 0xffffffffu;
+}
+
+uint16_t bcm_scan_sm_arm(bcm_scan_sm *sm)
+{
+    if (sm->cur)
+        bcm_scan_sm_disarm(sm);
+    sm->seq = (uint16_t)((sm->seq + 1u) & 0x7fffu);
+    sm->cur = (uint16_t)(0x8000u | sm->seq);
+    return sm->cur;
+}
+
+void bcm_scan_sm_disarm(bcm_scan_sm *sm)
+{
+    if (!sm->cur)
+        return;
+    sm->recent[sm->ri % BCM_SCAN_RECENT] = sm->cur;
+    sm->ri++;
+    sm->cur = 0;
+}
+
+int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
+                      uint32_t *id)
+{
+    uint32_t k, sid = 0xffffffffu;
+    if (data && datalen >= BCM_ESCAN_SYNC_OFF + 2u)
+        sid = le16(data + BCM_ESCAN_SYNC_OFF);
+    if (id)
+        *id = sid;
+    if (!sm->cur) {
+        if (status == BCM_E_STATUS_PARTIAL)
+            sm->idle_partial++;
+        else
+            sm->idle_final++;
+        sm->idle_last_status = status;
+        sm->idle_last_id = sid;
+        return BCM_SCAN_EV_IDLE;
+    }
+    if (sid == 0xffffffffu) {
+        sm->noid++;
+    } else if (sid != sm->cur) {
+        for (k = 0; k < BCM_SCAN_RECENT; k++) {
+            if (sm->recent[k] && sm->recent[k] == sid) {
+                sm->stale++;
+                return BCM_SCAN_EV_STALE;
+            }
+        }
+        sm->unknown++;
+    }
+    if (status == BCM_E_STATUS_PARTIAL)
+        return BCM_SCAN_EV_PARTIAL;
+    if (status == BCM_E_STATUS_ABORT)
+        sm->abort_ends++;
+    return BCM_SCAN_EV_END;
 }

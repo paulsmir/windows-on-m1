@@ -253,6 +253,20 @@ typedef struct BCM_BUS {
     ULONG ScanParseFirstRule, ScanParseFirstLen, ScanParseFirstEvType, ScanParseFirstStatus;
     ULONG ScanParseFirstDataLen, ScanParseFirstBufLen, ScanParseFirstBssCount, ScanParseFirstBiLen;
     ULONG ScanParseFirstOui;  /* bytes 19,20,21 + usr_subtype 23 of the event header */
+    /* W2 rev 4 (EXP2524): unique sync_id per escan; stale ids dropped (bcm_scan_sm);
+     * per-scan ring of the last BCM_SCAN_RING scans, BCM_SCAN_RING_W ULONGs each:
+     * [0] scan number, [1] sync_id, [2] ScanMs, [3] partial records accepted,
+     * [4] final status (0xffffffff: timeout), [5] sync_id of the ending event
+     * (0xffffffff: none / no id), [6] data length of the ending event, [7] stale events
+     * dropped during the scan, [8] events with no / unknown id accepted,
+     * [9] ms from the last scan abort to this escan start (0xffffffff: no abort before) */
+    bcm_scan_sm ScanSm;
+    ULONG ScanEndId, ScanEndDataLen, ScanNumber;
+    LARGE_INTEGER AbortQpc;
+    volatile LONG AbortPending;
+#define BCM_SCAN_RING 16u
+#define BCM_SCAN_RING_W 10u
+    ULONG ScanRing[BCM_SCAN_RING][BCM_SCAN_RING_W];
     PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
     PFN_BCM_SCAN_HOOK ScanHook;  /* NULL for the probe */
     PVOID ScanHookCtx;
@@ -283,6 +297,8 @@ NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Valu
 VOID BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
 NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG *Ver);
 VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+/* the caller sent a BRCMF_C_SCAN abort: the next escan records the time since it */
+VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx);
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,

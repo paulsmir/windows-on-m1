@@ -59,6 +59,37 @@ class SharedBus(unittest.TestCase):
         mp = (WIN / "miniport/AppleBcmWlan.cpp").read_text()
         self.assertIn("BcmBusWriteScanParseReceipts(device, bus);", mp)
 
+    def test_escan_owned_by_unique_sync_id(self):
+        """EXP2524: after an accepted abort, later escans ended at once.  Each escan now
+        carries its own sync_id; an earlier scan's events are dropped, idle events counted."""
+        text = (WIN / "bcmbus/BcmBus.c").read_text()
+        run = text[text.index("ULONG BcmBusEscanRun("):]
+        run = run[:run.index("\n}\n")]
+        self.assertNotIn("bcm_escan_build(prm", run)
+        self.assertIn("bcm_escan_build_id(prm, sizeof(prm), ver, syncId)", run)
+        self.assertLess(run.index("syncId = bcm_scan_sm_arm(&Ctx->ScanSm);"),
+                        run.index("InterlockedExchange(&Ctx->ScanActive, 1);"))
+        self.assertLess(run.index("InterlockedExchange(&Ctx->ScanActive, 0);"),
+                        run.index("bcm_scan_sm_disarm(&Ctx->ScanSm);"))
+        ev = text[text.index("static VOID BcmScanEvent("):]
+        ev = ev[:ev.index("\n}\n")]
+        idle = ev[:ev.index("Ctx->ScanEvents++;")]
+        self.assertIn("bcm_scan_sm_event(&Ctx->ScanSm", idle)
+        self.assertNotIn("ScanHook", idle)
+        self.assertNotIn("ScanDone", idle)
+        self.assertIn("if (act == BCM_SCAN_EV_STALE || act == BCM_SCAN_EV_IDLE)\n        return;", ev)
+        self.assertLess(ev.index("BCM_SCAN_EV_STALE"), ev.index("Ctx->ScanFinal = ev.status;"))
+        dpc = text[text.index("BcmEvtDpc(_In_ WDFINTERRUPT"):]
+        self.assertNotIn("if (InterlockedCompareExchange(&ctx->ScanActive, 0, 0))\n                    BcmScanEvent", dpc)
+        wr = text[text.index("VOID BcmBusWriteScanParseReceipts("):]
+        for name in ["ScanIdStale", "ScanIdUnknown", "ScanIdNone", "ScanIdleFinals", "ScanIdleLastId", "ScanRing"]:
+            self.assertIn(f'L"{name}"', wr)
+        self.assertIn("bcm_scan_sm_init(&Ctx->ScanSm);", text)
+        mp = (WIN / "miniport/AppleBcmWlan.cpp").read_text()
+        pump = mp[mp.index("static VOID WlanScanPump("):]
+        pump = pump[:pump.index("\n}\n")]
+        self.assertIn("BcmBusNoteScanAbort(", pump)
+
     def test_bus_functions_live_in_bcmbus(self):
         text = (WIN / "bcmbus/BcmBus.c").read_text()
         for fn in BUS_FUNCS:

@@ -14,7 +14,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=11/16/2026,0.1.5.0
+DriverVer=11/16/2026,0.1.6.0
 CatalogFile=AppleBcmWlan.cat
 PnpLockdown=1
 

@@ -62,7 +62,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 5u
+#define WLAN_VERSION 6u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -561,6 +561,7 @@ static VOID WlanScanPump(_In_opt_ PVOID PumpCtx)
         NTSTATUS st = n ? BcmIoctl(BcmBusGetContext(device), BCM_C_SCAN, prm, (ULONG)n, NULL, 0, &fw, &rl)
                         : STATUS_INVALID_PARAMETER;
         InterlockedExchange(&w->AbortScanFw, st == STATUS_SUCCESS ? fw : (LONG)st);
+        BcmBusNoteScanAbort(BcmBusGetContext(device)); /* W2 rev 4: abort -> next escan timing */
     }
     WlanFlushBss(device, FALSE);
 }

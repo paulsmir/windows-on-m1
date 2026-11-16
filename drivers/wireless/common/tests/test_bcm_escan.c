@@ -197,6 +197,65 @@ int main(void)
         assert(bcm_scan_abort_build(a, 65, 1) == 0 && bcm_scan_abort_build(a, 66, 1) == 66);
         assert(bcm_scan_abort_build(a, sizeof(a), 5) == 0 && bcm_scan_abort_build(a, sizeof(a), 0) == 0);
     }
+    /* W2 rev 4 (EXP2524): unique sync_id per scan, stale events dropped */
+    {
+        bcm_scan_sm sm;
+        uint8_t ev[12];
+        uint32_t id;
+        uint16_t a, b, c;
+        uint8_t prm[8 + 80];
+        memset(ev, 0, sizeof(ev));
+        bcm_scan_sm_init(&sm);
+        /* escan params carry the armed id at offset 6 (brcmf_escan_params_le.sync_id) */
+        a = bcm_scan_sm_arm(&sm);
+        assert(a == 0x8001 && sm.cur == a);
+        assert(bcm_escan_build_id(prm, sizeof(prm), 2, a) == 8 + 72 && rd16(prm + 6) == a);
+        assert(bcm_escan_build(prm, sizeof(prm), 2) == 8 + 72 && rd16(prm + 6) == 0x1234);
+#define SETID(x) (ev[8] = (uint8_t)(x), ev[9] = (uint8_t)((x) >> 8))
+        SETID(a);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_PARTIAL && id == a);
+        /* abort while running: the firmware's ABORT final for the current id ends it */
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_ABORT, ev, 12, &id) == BCM_SCAN_EV_END && sm.abort_ends == 1);
+        bcm_scan_sm_disarm(&sm);
+        /* late events of the aborted scan while idle: counted, never acted on */
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_IDLE);
+        assert(sm.idle_final == 1 && sm.idle_last_id == a && sm.idle_last_status == 0);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_IDLE && sm.idle_partial == 1);
+        /* abort then immediate scan: a late final / partial of the old id is dropped */
+        b = bcm_scan_sm_arm(&sm);
+        assert(b == 0x8002 && b != a);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_STALE && id == a);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_STALE && sm.stale == 2);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_ABORT, ev, 12, &id) == BCM_SCAN_EV_STALE && sm.abort_ends == 1);
+        SETID(b);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_PARTIAL);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_END && id == b);
+        /* no id (short data) or an id never issued: accepted and counted, never dropped */
+        c = bcm_scan_sm_arm(&sm);        /* arm without disarm: b becomes an earlier id */
+        assert(c == 0x8003 && sm.recent[1] == b);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 9, &id) == BCM_SCAN_EV_END && id == 0xffffffffu && sm.noid == 1);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, NULL, 0, &id) == BCM_SCAN_EV_PARTIAL && sm.noid == 2);
+        SETID(0x1234);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_END && sm.unknown == 1);
+        SETID(0);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_PARTIAL && sm.unknown == 2);
+        SETID(b);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_STALE);
+        /* only the last BCM_SCAN_RECENT ids are remembered; ids wrap within 0x8001..0xffff */
+        bcm_scan_sm_disarm(&sm);
+        for (unsigned k = 0; k < 4; k++) {
+            (void)bcm_scan_sm_arm(&sm);
+            bcm_scan_sm_disarm(&sm);
+        }
+        (void)bcm_scan_sm_arm(&sm);
+        SETID(a);
+        assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_PARTIAL, ev, 12, &id) == BCM_SCAN_EV_PARTIAL);
+        sm.seq = 0x7fff;
+        bcm_scan_sm_disarm(&sm);
+        assert(bcm_scan_sm_arm(&sm) == 0x8000);
+        assert(bcm_scan_sm_arm(&sm) == 0x8001);
+#undef SETID
+    }
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

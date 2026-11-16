@@ -924,15 +924,40 @@ VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"ScanParseFirstBufLen", Ctx->ScanParseFirstBufLen);
     BcmWriteReceipt(Device, L"ScanParseFirstBssCount", Ctx->ScanParseFirstBssCount);
     BcmWriteReceipt(Device, L"ScanParseFirstBiLen", Ctx->ScanParseFirstBiLen);
+    /* W2 rev 4: scan ownership by sync_id (counts, ids and timings only) */
+    BcmWriteReceipt(Device, L"ScanNumber", Ctx->ScanNumber);
+    BcmWriteReceipt(Device, L"ScanIdStale", Ctx->ScanSm.stale);
+    BcmWriteReceipt(Device, L"ScanIdUnknown", Ctx->ScanSm.unknown);
+    BcmWriteReceipt(Device, L"ScanIdNone", Ctx->ScanSm.noid);
+    BcmWriteReceipt(Device, L"ScanAbortStatusEnds", Ctx->ScanSm.abort_ends);
+    BcmWriteReceipt(Device, L"ScanIdleFinals", Ctx->ScanSm.idle_final);
+    BcmWriteReceipt(Device, L"ScanIdlePartials", Ctx->ScanSm.idle_partial);
+    BcmWriteReceipt(Device, L"ScanIdleLastId", Ctx->ScanSm.idle_last_id);
+    BcmWriteReceipt(Device, L"ScanIdleLastStatus", Ctx->ScanSm.idle_last_status);
+    BcmWriteReceiptBinary(Device, L"ScanRing", Ctx->ScanRing, (ULONG)sizeof(Ctx->ScanRing));
 }
 
-/* DISPATCH_LEVEL (DPC): one firmware event while the R6 scan runs. */
+VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx)
+{
+    Ctx->AbortQpc = KeQueryPerformanceCounter(NULL);
+    InterlockedExchange(&Ctx->AbortPending, 1);
+}
+
+/* DISPATCH_LEVEL (DPC): every firmware event.  While no escan is armed an
+ * ESCAN_RESULT is only counted (bcm_scan_sm idle path, as brcmfmac's "scan not ready");
+ * while armed, an event carrying an earlier scan's sync_id is dropped (W2 rev 4). */
 static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *Buf, _In_ ULONG Len)
 {
     bcm_event ev;
     bcm_bss b;
     ULONG i;
-    int rc;
+    uint32_t sid;
+    int rc, act;
+    if (!InterlockedCompareExchange(&Ctx->ScanActive, 0, 0)) {
+        if (bcm_event_parse(Buf, Len, &ev) == 0 && ev.event_type == BCM_E_ESCAN_RESULT)
+            (VOID)bcm_scan_sm_event(&Ctx->ScanSm, ev.status, ev.data, ev.datalen, &sid);
+        return;
+    }
     Ctx->ScanEvents++;
     rc = bcm_event_parse(Buf, Len, &ev);
     if (rc != 0) {
@@ -944,8 +969,13 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
         Ctx->ScanEtherType = ev.ethertype;
     if (ev.event_type != BCM_E_ESCAN_RESULT)
         return;
-    if (ev.status != BCM_E_STATUS_PARTIAL) {
+    act = bcm_scan_sm_event(&Ctx->ScanSm, ev.status, ev.data, ev.datalen, &sid);
+    if (act == BCM_SCAN_EV_STALE || act == BCM_SCAN_EV_IDLE)
+        return;
+    if (act == BCM_SCAN_EV_END) {
         Ctx->ScanFinal = ev.status;
+        Ctx->ScanEndId = sid;
+        Ctx->ScanEndDataLen = ev.datalen;
         InterlockedExchange(&Ctx->ScanActive, 0);
         KeSetEvent(&Ctx->ScanDone, IO_NO_INCREMENT, FALSE);
         return;
@@ -1002,8 +1032,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         } else if (d.msgtype == BCM_MSG_WL_EVENT) {
             if (d.request_id >= 0x100u && d.request_id < 0x100u + BCM_MB_POSTED_EVENT) {
                 PUCHAR eb = ctx->CbVa + ctx->Mb.event_buf_off[d.request_id - 0x100u];
-                if (InterlockedCompareExchange(&ctx->ScanActive, 0, 0))
-                    BcmScanEvent(ctx, eb, d.event_len < BCM_MB_CTRL_BUF_LEN ? d.event_len : BCM_MB_CTRL_BUF_LEN);
+                BcmScanEvent(ctx, eb, d.event_len < BCM_MB_CTRL_BUF_LEN ? d.event_len : BCM_MB_CTRL_BUF_LEN);
                 RtlZeroMemory(eb, BCM_MB_CTRL_BUF_LEN); /* no SSID/BSSID lingers in a re-posted buffer */
                 InterlockedOr(&ctx->EventRepost, (LONG)(1u << (d.request_id - 0x100u)));
             }
@@ -1431,10 +1460,11 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
 {
     const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
     UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, BCM_TAG);
-    ULONG ver = Ver, ms = 0, rl = 0;
+    ULONG ver = Ver, ms = 0, rl = 0, sinceAbort, stale0, other0;
     LONG fw = 0;
     NTSTATUS st;
     SIZE_T n;
+    USHORT syncId;
     LARGE_INTEGER t0, delay, zeroWait;
     if (!io)
         return 0xffffffffu;
@@ -1443,12 +1473,19 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
     st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"MpcOffWait", L"MpcOffFw", st, fw);
     Ctx->ScanFinal = 0xffffffffu;
+    Ctx->ScanEndId = 0xffffffffu;
+    Ctx->ScanEndDataLen = 0;
     Ctx->ScanRecords = Ctx->ScanEvents = Ctx->ScanParseErrors = Ctx->ScanEtherType = Ctx->BssCount = 0;
     KeInitializeEvent(&Ctx->ScanDone, NotificationEvent, FALSE);
+    sinceAbort = InterlockedExchange(&Ctx->AbortPending, 0) ? BcmMsSince(Ctx->AbortQpc) : 0xffffffffu;
+    stale0 = Ctx->ScanSm.stale;
+    other0 = Ctx->ScanSm.unknown + Ctx->ScanSm.noid;
+    syncId = bcm_scan_sm_arm(&Ctx->ScanSm);   /* before ScanActive: the DPC reads cur after it */
+    KeMemoryBarrier();
     InterlockedExchange(&Ctx->ScanActive, 1);
     {
         UCHAR prm[8 + 76];
-        SIZE_T pl = bcm_escan_build(prm, sizeof(prm), ver);
+        SIZE_T pl = bcm_escan_build_id(prm, sizeof(prm), ver, syncId);
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
     }
     t0 = KeQueryPerformanceCounter(NULL);
@@ -1468,6 +1505,21 @@ ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _
     }
     InterlockedExchange(&Ctx->ScanActive, 0);
     KeMemoryBarrier();
+    bcm_scan_sm_disarm(&Ctx->ScanSm);
+    {
+        ULONG *e = Ctx->ScanRing[Ctx->ScanNumber % BCM_SCAN_RING];
+        e[0] = Ctx->ScanNumber + 1u;
+        e[1] = syncId;
+        e[2] = BcmMsSince(t0);
+        e[3] = Ctx->ScanRecords;
+        e[4] = Ctx->ScanFinal;
+        e[5] = Ctx->ScanEndId;
+        e[6] = Ctx->ScanEndDataLen;
+        e[7] = Ctx->ScanSm.stale - stale0;
+        e[8] = Ctx->ScanSm.unknown + Ctx->ScanSm.noid - other0;
+        e[9] = sinceAbort;
+        Ctx->ScanNumber++;
+    }
     BcmWriteReceipt(Device, L"ScanMs", BcmMsSince(t0));
     BcmPostBuffers(Ctx, 0, (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
     n = bcm_iovar_build_u32(io, cap, "mpc", 1);
@@ -2028,6 +2080,7 @@ VOID BcmBusD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device)
 VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
 {
     ULONG cpu;
+    bcm_scan_sm_init(&Ctx->ScanSm);
     for (cpu = 0; cpu < 2; cpu++) {
         KeInitializeDpc(&Ctx->GuardDpc[cpu], BcmGuardDpc, Ctx);
         KeSetImportanceDpc(&Ctx->GuardDpc[cpu], HighImportance);

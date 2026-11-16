@@ -38,6 +38,8 @@ enum { BCM_BAND_2G = 0, BCM_BAND_5G = 1, BCM_BAND_6G = 2, BCM_BAND_OTHER = 3 };
  * + scan params of scan_ver 1..4, passive, all channels, no SSID.  Returns the length
  * (brcmf_run_escan params_size) or 0 for an unknown version / no room. */
 size_t bcm_escan_build(uint8_t *out, size_t cap, uint32_t scan_ver);
+/* the same with an explicit sync_id (W2 rev 4: one unique id per scan) */
+size_t bcm_escan_build_id(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id);
 
 /* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
  * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */
@@ -101,5 +103,32 @@ size_t bcm_scan_abort_build(uint8_t *out, size_t cap, uint32_t scan_ver);
 
 /* Link quality 0..100 from RSSI (dBm): 2 x (RSSI + 100), clamped. */
 uint32_t bcm_rssi_to_quality(int32_t rssi);
+
+/* W2 rev 4 (EXP2524): escan ownership by sync_id.
+ * brcmfmac sends a constant 0x1234 and never compares it; it guards a running scan
+ * against an aborted scan's late events by dropping ESCAN_RESULT status ABORT and by
+ * rejecting events while no scan is armed (brcmf_cfg80211_escan_handler).  Here every
+ * scan gets its own id (0x8000 | seq), and an event carrying the id of an earlier scan
+ * (one of the last BCM_SCAN_RECENT) is dropped instead of ending or feeding the current
+ * one.  An event without an id (data shorter than the escan_result header) or with an
+ * id never issued is accepted and counted: the rule can only drop provably stale events.
+ * Events while idle are counted, never acted on (as brcmfmac's "scan not ready"). */
+#define BCM_SCAN_RECENT 4u
+#define BCM_ESCAN_SYNC_OFF 8u   /* brcmf_escan_result_le.sync_id */
+typedef struct bcm_scan_sm {
+    uint16_t seq, cur;                  /* cur = id of the armed scan, 0 when idle */
+    uint16_t recent[BCM_SCAN_RECENT];   /* ids of earlier scans */
+    uint32_t ri;
+    uint32_t stale, unknown, noid, abort_ends;
+    uint32_t idle_final, idle_partial, idle_last_status;
+    uint32_t idle_last_id;              /* 0xffffffff when the idle event had no id */
+} bcm_scan_sm;
+enum { BCM_SCAN_EV_IDLE = 0, BCM_SCAN_EV_STALE, BCM_SCAN_EV_PARTIAL, BCM_SCAN_EV_END };
+void bcm_scan_sm_init(bcm_scan_sm *sm);
+uint16_t bcm_scan_sm_arm(bcm_scan_sm *sm);       /* new unique id, armed */
+void bcm_scan_sm_disarm(bcm_scan_sm *sm);        /* the armed id becomes an earlier id */
+/* one ESCAN_RESULT: what to do with it; *id = its sync_id or 0xffffffff without one */
+int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
+                      uint32_t *id);
 
 #endif
