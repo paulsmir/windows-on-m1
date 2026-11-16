@@ -53,4 +53,9 @@ int bcm_flow_is_open(const bcm_flow_table *t, uint16_t flowid);
 /* completion flow_ring_id -> flowid, BCM_FLOW_INVALID when outside the table */
 uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id);
 
+/* 0.1.30.0 M1: class of a ring's first DA against the joined BSSID (receipts carry the
+ * class, never the address) */
+enum { BCM_DA_NONE = 0u, BCM_DA_AP = 1u, BCM_DA_GROUP = 2u, BCM_DA_OTHER = 3u };
+uint8_t bcm_flow_da_class(const uint8_t da[6], const uint8_t bssid[6]);
+
 #endif

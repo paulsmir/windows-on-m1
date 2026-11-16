@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 29u
+#define WLAN_VERSION 30u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -228,6 +228,8 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RxEarly;           /* 0.1.12.0: link up, association result not yet indicated */
     volatile LONG RxHeld, RxEarlyFlushed;
     volatile LONG RxHoldOpenEv;      /* 0.1.23.0: event type that opened the last hold (0xff none) */
+    volatile LONG64 LinkUpTime;      /* 0.1.30.0: interrupt time of the last connect's LINK up */
+    ULONG FlowBind[4][2];            /* 0.1.30.0: per slot {creates << 8 | first-DA class, ms since LINK} */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -828,6 +830,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanScanOneCsLast", w->ScanOneCsLast);
     BcmWriteReceipt(Device, L"WlanScanSkippedAssoc", w->ScanSkippedAssoc);
     BcmWriteReceipt(Device, L"WlanStallRecoverRuns", (ULONG)w->RecoverRuns);
+    BcmWriteReceiptBinary(Device, L"WlanFlowBind", (PVOID)w->FlowBind, (ULONG)sizeof(w->FlowBind));
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -893,6 +896,8 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
     if (st == WLAN_CONN_CONNECTING || st == WLAN_CONN_DISCONNECTING) {
         if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)
             InterlockedExchange(&w->RxEarly, 1);      /* hold the AP's first EAPOL (bench review a) */
+        if (st == WLAN_CONN_CONNECTING && cls == BCM_LINK_UP)   /* 0.1.30.0 M1: flow create times */
+            InterlockedExchange64(&w->LinkUpTime, (LONG64)KeQueryInterruptTime());
         InterlockedExchange(&w->LinkClass, (LONG)cls);
         KeSetEvent(&w->LinkEvent, IO_NO_INCREMENT, FALSE);
     } else if (st == WLAN_CONN_ASSOCIATED && cls == BCM_LINK_DOWN) {
@@ -1419,6 +1424,21 @@ static VOID WlanStallRecover(_In_ WDFDEVICE Device)
         NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance asks for a flow */
 }
 
+/* 0.1.30.0 M1: a created flowring's first-DA class (never the address) and its create time
+ * relative to the last connect's LINK up (signed ms; 0x7fffffff when no LINK was seen) */
+static VOID WlanFlowBindRecord(_In_ PWLAN_CONTEXT w, _In_ USHORT Id, _In_reads_(6) const UCHAR *Da)
+{
+    LONG64 link = InterlockedCompareExchange64(&w->LinkUpTime, 0, 0);
+    LONG64 ms;
+    if (Id >= 4)
+        return;
+    ms = link ? ((LONG64)KeQueryInterruptTime() - link) / 10000 : 0x7fffffffLL;
+    if (ms > 0x7fffffffLL)
+        ms = 0x7fffffffLL;
+    w->FlowBind[Id][0] = ((w->FlowBind[Id][0] >> 8) + 1u) << 8 | bcm_flow_da_class(Da, w->Bssid);
+    w->FlowBind[Id][1] = (ULONG)(LONG)ms;
+}
+
 /* PASSIVE (worker), 0.1.27.0: one record per WDI scan task (counts only) */
 static VOID WlanScanRecord(_In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus, _In_ BOOLEAN Assoc, _In_ ULONG Probe,
                            _In_ ULONG Final, _In_ ULONG TxPosted0, _In_ ULONG TxStatus0)
@@ -1504,6 +1524,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                      * only with the country applied; DFS / CLM-passive channels stay passive
                      * in the firmware (brcmfmac: one scan_type per request) */
                     LONG a0 = InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0);
+                    if (assoc0)
+                        BcmBusPhaseArm(bus);           /* 0.1.30.0 M1: record this escan */
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
                                              probe, WlanScanPump, device);
                     if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
@@ -1521,6 +1543,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 bus->ScanOneCs = 0;
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
+            BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */
             WlanScanRecord(w, bus, assoc0, (work->Arg ? 1u : 0u) | mode << 8, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
@@ -1541,9 +1564,10 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 if (!(want & (1L << f)))
                     continue;
                 fs = BcmFlowCreate(bus, g_Fifo2Prio[f], 0, w->FlowDa[f], &id, &fw);
-                if (fs == STATUS_SUCCESS && fw == 0)
+                if (fs == STATUS_SUCCESS && fw == 0) {
                     InterlockedIncrement(&w->FlowCreates);
-                else
+                    WlanFlowBindRecord(w, id, w->FlowDa[f]);  /* 0.1.30.0 M1 */
+                } else
                     InterlockedIncrement(&w->FlowCreateFail);
             }
             if (w->TxQueue)
@@ -2636,6 +2660,13 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
+        {
+            ULONG k;
+            for (k = 0; k < 4; k++) {
+                w->FlowBind[k][0] = 0;                /* BCM_DA_NONE, no create */
+                w->FlowBind[k][1] = 0x7fffffffu;      /* no LINK */
+            }
+        }
         w->JoinPm = w->JoinPmFw = -1;             /* 0.1.25.0: not read yet */
         w->PmWritten = -1;                        /* 0.1.29.0 */
         w->PassiveTimeOrig = w->PassiveTimeSet = 0xffffffffu;

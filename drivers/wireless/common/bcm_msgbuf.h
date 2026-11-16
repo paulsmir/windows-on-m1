@@ -246,6 +246,30 @@ typedef struct bcm_stall {
 void bcm_stall_init(bcm_stall *s);
 int bcm_stall_tick(bcm_stall *s, uint32_t posted, uint32_t status);
 
+/* 0.1.30.0 M1: phase record of the last associated scan.  Up to BCM_PHASE_MAX samples
+ * {kind << 24 | arg << 16 | ms (since the escan IOCTL, saturated at 0xffff), r << 16 | w}
+ * of flowring slot 0 (r device-visible, w host).  PARTIAL is kept only when its channel
+ * differs from the previous PARTIAL; PARTIAL and TXPOST stop BCM_PHASE_RESERVE samples
+ * short so FINAL, COMPLETE and MOVE/NOMOVE always fit.  After COMPLETE the record waits
+ * for the first r change (MOVE, ms = when observed) or 1000 ms without one (NOMOVE). */
+#define BCM_PHASE_MAX     64u
+#define BCM_PHASE_RESERVE 4u
+#define BCM_PHASE_WAIT_MS 1000u
+enum { BCM_PH_IOCTL = 1u, BCM_PH_PARTIAL = 2u, BCM_PH_FINAL = 3u, BCM_PH_COMPLETE = 4u,
+       BCM_PH_TXPOST = 5u, BCM_PH_MOVE = 6u, BCM_PH_NOMOVE = 7u };
+typedef struct bcm_phase {
+    uint32_t armed;          /* 0 closed, 1 recording, 2 waiting for the first r move */
+    uint32_t scan;           /* associated scans recorded; the record holds the last */
+    uint32_t n, dropped, txposts, last_chan, r_done, t_done;
+    uint32_t s[BCM_PHASE_MAX][2];
+} bcm_phase;
+void bcm_phase_begin(bcm_phase *p);
+/* 0 stored, 1 skipped (repeated channel), -1 not armed or no room (dropped counted) */
+int bcm_phase_add(bcm_phase *p, uint32_t kind, uint32_t arg, uint32_t ms, uint32_t r, uint32_t w);
+void bcm_phase_complete(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
+/* 1 MOVE stored, 2 NOMOVE stored, 0 still waiting, -1 not waiting */
+int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

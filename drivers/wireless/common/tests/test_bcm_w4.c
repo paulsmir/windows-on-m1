@@ -257,6 +257,18 @@ int main(void)
         assert(bcm_frame_tx_from_eth(ef, 13, &et) == BCM_FRAME_ESHORT);
         assert(bcm_frame_tx_from_eth(NULL, 20, &et) == BCM_FRAME_ESHORT);
     }
+    /* 0.1.30.0 M1: class of a ring's first DA (never the address itself) */
+    {
+        const uint8_t ap[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+        const uint8_t gw[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x56};
+        const uint8_t bc[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const uint8_t mc[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x01};
+        assert(bcm_flow_da_class(ap, ap) == BCM_DA_AP);
+        assert(bcm_flow_da_class(gw, ap) == BCM_DA_OTHER);
+        assert(bcm_flow_da_class(bc, ap) == BCM_DA_GROUP);
+        assert(bcm_flow_da_class(mc, ap) == BCM_DA_GROUP);
+    }
+
     printf("test_bcm_w4: all tests passed\n");
     return 0;
 }

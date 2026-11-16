@@ -429,6 +429,42 @@ class W5Connect(unittest.TestCase):
                   "WlanScanPassiveTimeOrig", "WlanScanOneCsLast"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_scan_phase_receipts_only(self):
+        # 0.1.30.0 M1: receipts only - armed for associated escans, IOCTL/partials/final in the
+        # bus, COMPLETE before SCAN_COMPLETE, first r move polled in the DPC and the 1 s tick
+        work = body(MP, "VOID WlanEvtWork(")
+        scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
+        self.assertIn("if (assoc0)\n                        BcmBusPhaseArm(bus);", scan)
+        self.assertLess(scan.index("BcmBusPhaseArm(bus);"), scan.index("BcmBusEscanRunEx("))
+        self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("WDI_INDICATION_SCAN_COMPLETE"))
+        run = body(BUS, "ULONG BcmBusEscanRunEx(")
+        self.assertLess(run.index("BcmPhaseBegin(Ctx);"), run.index("BcmIoctl(Ctx, BCM_C_SET_VAR, io"))
+        ev = body(BUS, "static VOID BcmScanEvent(")
+        self.assertIn("BcmPhaseAddSlot0(Ctx, BCM_PH_PARTIAL, b.channel);", ev)
+        self.assertIn("BcmPhaseAddSlot0(Ctx, BCM_PH_FINAL,", ev)
+        tx = body(BUS, "NTSTATUS BcmTxPost(")
+        # recorded after FlowLock is released: PhaseLock is a leaf
+        self.assertLess(tx.index("KeReleaseSpinLock(&Ctx->FlowLock, irql);\n        BcmPhaseAdd("),
+                        tx.index("InterlockedIncrement(&Ctx->TxPosted);"))
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        for r in ("PhaseHdr", "PhaseRec", "RingStatusCount", "RingStatusLast"):
+            self.assertIn(f'L"{r}"', lt)
+        self.assertIn("BcmPhasePoll(Ctx);", lt)
+        self.assertIn("BcmRingStatus(ctx, &d);", BUS)
+        self.assertIn("BcmRingStatus(Ctx, &d);", BUS)
+        fl = work[work.index("case WLAN_WORK_FLOW: {"):]
+        self.assertIn("WlanFlowBindRecord(w, id, w->FlowDa[f]);", fl)
+        fb = body(MP, "static VOID WlanFlowBindRecord(")
+        self.assertIn("bcm_flow_da_class(Da, w->Bssid)", fb)
+        self.assertNotIn("Da[", fb)                     # the class only, never address bytes
+        self.assertIn('L"WlanFlowBind"', MP)
+        # no behaviour change: the phase helpers only read indices and write the record
+        for fn in ("static VOID BcmPhaseAdd(", "static VOID BcmPhasePoll(", "static VOID BcmPhaseBegin(",
+                   "VOID BcmBusPhaseComplete("):
+            b = body(BUS, fn)
+            for bad in ("BcmIdxWr16", "BcmPcie2Wr", "BcmIoctl", "BcmFlowDelete"):
+                self.assertNotIn(bad, b)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

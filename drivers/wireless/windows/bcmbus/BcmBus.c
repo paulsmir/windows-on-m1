@@ -963,6 +963,98 @@ VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx)
     bcm_scan_sm_note_abort(&Ctx->ScanSm, (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart);
 }
 
+/* 0.1.30.0 M1: phase record of the last associated scan (bcm_phase).  PhaseLock is a
+ * leaf: callers hold no other bus lock.  Slot 0's r is the device-visible index. */
+static ULONG BcmPhaseMs(_In_ PBCM_BUS Ctx)
+{
+    ULONGLONG ms = (KeQueryInterruptTime() - Ctx->PhaseT0) / 10000ull;
+    return ms >= 0xffffffffull ? 0xfffffffeu : (ULONG)ms;
+}
+
+static VOID BcmPhaseSlot0(_In_ PBCM_BUS Ctx, _Out_ ULONG *R, _Out_ ULONG *W)
+{
+    *R = 0xffffu;
+    *W = 0xffffu;
+    if (Ctx->Flows.n && bcm_flow_is_open(&Ctx->Flows, 0)) {
+        *R = BcmIdxRd16(Ctx, Ctx->FlowRing[0].r_idx_addr);
+        *W = Ctx->FlowRing[0].w;
+    }
+}
+
+static VOID BcmPhaseAdd(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Arg, _In_ ULONG R, _In_ ULONG W)
+{
+    KIRQL irql;
+    if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
+        return;
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    (VOID)bcm_phase_add(&Ctx->Phase, Kind, Arg, BcmPhaseMs(Ctx), R, W);
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+}
+
+static VOID BcmPhaseAddSlot0(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Arg)
+{
+    ULONG r, w;
+    if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
+        return;
+    BcmPhaseSlot0(Ctx, &r, &w);
+    BcmPhaseAdd(Ctx, Kind, Arg, r, w);
+}
+
+/* DPC and live tick: the first slot-0 r change after SCAN_COMPLETE, or none in 1 s */
+static VOID BcmPhasePoll(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    ULONG r, w;
+    if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
+        return;
+    BcmPhaseSlot0(Ctx, &r, &w);
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    if (bcm_phase_poll(&Ctx->Phase, BcmPhaseMs(Ctx), r, w) > 0)
+        InterlockedExchange(&Ctx->PhaseOn, 0);
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+}
+
+VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx)
+{
+    InterlockedExchange(&Ctx->PhaseWant, 1);
+}
+
+/* PASSIVE (scan worker), at the escan IOCTL: a fresh record when the miniport armed one */
+static VOID BcmPhaseBegin(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    ULONG r, w;
+    if (!InterlockedExchange(&Ctx->PhaseWant, 0))
+        return;
+    BcmPhaseSlot0(Ctx, &r, &w);
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    Ctx->PhaseT0 = KeQueryInterruptTime();
+    bcm_phase_begin(&Ctx->Phase);
+    (VOID)bcm_phase_add(&Ctx->Phase, BCM_PH_IOCTL, 0, 0, r, w);
+    InterlockedExchange(&Ctx->PhaseOn, 1);
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+}
+
+VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    ULONG r, w;
+    InterlockedExchange(&Ctx->PhaseWant, 0);   /* armed but no escan ran (variant A1) */
+    if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
+        return;
+    BcmPhaseSlot0(Ctx, &r, &w);
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    bcm_phase_complete(&Ctx->Phase, BcmPhaseMs(Ctx), r, w);
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+}
+
+/* 0.1.30.0: MSGBUF_TYPE_RING_STATUS (brcmf_msgbuf_process_ring_status logs a non-zero one) */
+static VOID BcmRingStatus(_In_ PBCM_BUS Ctx, _In_ const bcm_mb_completion *D)
+{
+    InterlockedIncrement(&Ctx->RingStatusN);
+    InterlockedExchange(&Ctx->RingStatusLast, (LONG)(((ULONG)(USHORT)D->status << 16) | D->flow_ring_id));
+}
+
 /* DISPATCH_LEVEL (DPC): every firmware event.  While no escan is armed an
  * ESCAN_RESULT is only counted (bcm_scan_sm idle path, as brcmfmac's "scan not ready");
  * while armed, an event carrying an earlier scan's sync_id is dropped (W2 rev 4). */
@@ -1014,6 +1106,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     if (act == BCM_SCAN_EV_STALE || act == BCM_SCAN_EV_IDLE)
         return;
     if (act == BCM_SCAN_EV_END) {
+        BcmPhaseAddSlot0(Ctx, BCM_PH_FINAL, ev.status & 0xffu);   /* 0.1.30.0 */
         Ctx->ScanFinal = ev.status;
         Ctx->ScanEndId = sid;
         Ctx->ScanEndDataLen = ev.datalen;
@@ -1028,6 +1121,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
         return;
     }
     Ctx->ScanRecords++;
+    BcmPhaseAddSlot0(Ctx, BCM_PH_PARTIAL, b.channel);   /* 0.1.30.0: the result's channel */
     if (Ctx->ScanHook) /* W2: the miniport's BSS entry builder (copies, at DISPATCH) */
         Ctx->ScanHook(Ctx->ScanHookCtx, ev.data, ev.datalen);
     for (i = 0; i < Ctx->BssCount; i++) {
@@ -1310,6 +1404,8 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                     BcmDataReturnRx(Ctx, buf);
             }
         } else if (d.msgtype != BCM_MSG_TX_STATUS) {
+            if (d.msgtype == BCM_MSG_RING_STATUS)
+                BcmRingStatus(Ctx, &d);                          /* 0.1.30.0 */
             InterlockedIncrement(&Ctx->DataOtherTypes);          /* 0.1.27.0 */
             InterlockedExchange(&Ctx->DataOtherTypeLast, (LONG)d.msgtype);
         }
@@ -1545,7 +1641,11 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
     BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
     InterlockedIncrement(&Ctx->TxBells);              /* 0.1.28.0 */
-    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    {
+        ULONG pr = BcmIdxRd16(Ctx, fr->r_idx_addr), pw = fr->w;
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        BcmPhaseAdd(Ctx, BCM_PH_TXPOST, FlowId, pr, pw);  /* 0.1.30.0: this flow's r/w */
+    }
     InterlockedIncrement(&Ctx->TxPosted);
     if (eapol)
         BcmBusTrace(Ctx, BCM_KT_TX_EAPOL, ekls, 0);
@@ -1974,6 +2074,30 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     } else if (Ctx->ConsoleLater && --Ctx->ConsoleLater == 0) {
         BcmConsoleTail(Device, Ctx, Ctx->Stall.episodes > 1 ? L"FwConsoleStall2Plus5" : L"FwConsoleStallPlus5");
     }
+    BcmPhasePoll(Ctx);                                     /* 0.1.30.0: the 1 s NOMOVE bound */
+    {
+        /* 0.1.30.0 M1: PhaseHdr {scan, armed, n, dropped, txposts}, PhaseRec n x {a, b} */
+        ULONG hdr[5];
+        ULONG rec[BCM_PHASE_MAX * 2];
+        KIRQL irql;
+        ULONG k, n;
+        KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+        hdr[0] = Ctx->Phase.scan;
+        hdr[1] = Ctx->Phase.armed;
+        hdr[2] = n = Ctx->Phase.n;
+        hdr[3] = Ctx->Phase.dropped;
+        hdr[4] = Ctx->Phase.txposts;
+        for (k = 0; k < n && k < BCM_PHASE_MAX; k++) {
+            rec[2 * k] = Ctx->Phase.s[k][0];
+            rec[2 * k + 1] = Ctx->Phase.s[k][1];
+        }
+        KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+        BcmWriteReceiptBinary(Device, L"PhaseHdr", hdr, (ULONG)sizeof(hdr));
+        if (n)
+            BcmWriteReceiptBinary(Device, L"PhaseRec", rec, n * 2u * (ULONG)sizeof(ULONG));
+        BcmWriteReceipt(Device, L"RingStatusCount", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusN, 0, 0));
+        BcmWriteReceipt(Device, L"RingStatusLast", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusLast, 0, 0));
+    }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
     BcmWriteReceipt(Device, L"LiveTxStatus", status);
@@ -2231,6 +2355,8 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
             }
             InterlockedIncrement(&ctx->OtherItems);
         } else {
+            if (d.msgtype == BCM_MSG_RING_STATUS)
+                BcmRingStatus(ctx, &d);                          /* 0.1.30.0 */
             InterlockedIncrement(&ctx->OtherItems);
         }
         bcm_mb_ring_consume(cc, 1);
@@ -2241,6 +2367,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         BcmDataDrain(ctx, BCM_RING_RX_COMPLETE);
         BcmDataDrain(ctx, BCM_RING_TX_COMPLETE);
     }
+    BcmPhasePoll(ctx);                        /* 0.1.30.0 M1: first r move after the scan */
     if (evMask) {
         /* rev 5 change B: event buffers go back at once, scan or no scan, as brcmfmac's
          * completion path does; what does not fit waits for the next passive re-post */
@@ -2935,6 +3062,7 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
     }
     t0 = KeQueryPerformanceCounter(NULL);
+    BcmPhaseBegin(Ctx);                       /* 0.1.30.0 M1: only when the miniport armed it */
     st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
     if (st == STATUS_SUCCESS && fw == 0) {
@@ -3575,6 +3703,7 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
     KeInitializeSpinLock(&Ctx->RxLock);
     KeInitializeSpinLock(&Ctx->FlowLock);
     KeInitializeSpinLock(&Ctx->KTraceLock);
+    KeInitializeSpinLock(&Ctx->PhaseLock);    /* 0.1.30.0 */
     bcm_hs_init(&Ctx->Hs);
     bcm_ktrace_init(&Ctx->KTrace);
     bcm_stall_init(&Ctx->Stall);

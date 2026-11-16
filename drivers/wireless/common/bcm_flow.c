@@ -109,3 +109,14 @@ uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id)
         return BCM_FLOW_INVALID;
     return (uint16_t)(ring_id - BCM_FLOWRING_IDSTART);
 }
+
+uint8_t bcm_flow_da_class(const uint8_t da[6], const uint8_t bssid[6])
+{
+    unsigned i;
+    if (da[0] & 1u)
+        return BCM_DA_GROUP;
+    for (i = 0; i < 6; i++)
+        if (da[i] != bssid[i])
+            return BCM_DA_OTHER;
+    return BCM_DA_AP;
+}

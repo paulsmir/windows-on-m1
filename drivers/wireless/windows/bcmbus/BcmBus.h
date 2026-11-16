@@ -281,6 +281,14 @@ typedef struct BCM_BUS {
     volatile LONG TxBells;
     UINT16 ScanOneCs;                  /* 0.1.29.0: non-zero = escan this chanspec only */
     ULONG ConsoleLater;                /* 0.1.29.0: ticks until the +5 s console tail */
+    /* 0.1.30.0 M1: phase record of the last associated scan (leaf lock, never nested) */
+    KSPIN_LOCK PhaseLock;
+    bcm_phase Phase;
+    ULONGLONG PhaseT0;                 /* interrupt time at the escan IOCTL */
+    volatile LONG PhaseWant;           /* set by the miniport before an associated escan */
+    volatile LONG PhaseOn;             /* Phase.armed != 0 */
+    volatile LONG RingStatusN;         /* MSGBUF_TYPE_RING_STATUS items, any D2H ring */
+    volatile LONG RingStatusLast;      /* status << 16 | ring id of the last one */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;
@@ -492,6 +500,8 @@ NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec);
 /* 0.1.25.0: read-only WLC_GET_PM (85) */
 NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw);
 /* 0.1.25.0, PASSIVE, once per second: stall detector, snapshot, live receipts */
+VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx);        /* 0.1.30.0: record the next escan */
+VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx);   /* 0.1.30.0: SCAN_COMPLETE indicated */
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
 /* 0.1.29.0: one integer ioctl, GET (Set FALSE, *Value out) or SET */
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);

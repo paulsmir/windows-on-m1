@@ -298,7 +298,8 @@ void bcm_mb_decode(const uint8_t *item, bcm_mb_completion *out)
         out->data_offset = get16(item + 16);
         out->flags = get16(item + 18);
     } else if (out->msgtype == BCM_MSG_FLOW_RING_CREATE_CMPLT ||
-               out->msgtype == BCM_MSG_FLOW_RING_DELETE_CMPLT) {
+               out->msgtype == BCM_MSG_FLOW_RING_DELETE_CMPLT ||
+               out->msgtype == BCM_MSG_RING_STATUS) {   /* msgbuf_ring_status: same place */
         out->flow_ring_id = get16(item + 10);
     }
 }
@@ -373,4 +374,69 @@ uint32_t bcm_mb_host_cap(uint32_t flags)
         cap |= BCM_HOSTCAP_H2D_DAR;
     cap |= BCM_HOSTCAP_DS_NO_OOB_DW;
     return cap;
+}
+
+void bcm_phase_begin(bcm_phase *p)
+{
+    uint32_t scan = p->scan + 1u;
+    memset(p, 0, sizeof(*p));
+    p->scan = scan;
+    p->armed = 1;
+    p->last_chan = 0xffffffffu;
+}
+
+static void phase_store(bcm_phase *p, uint32_t kind, uint32_t arg, uint32_t ms, uint32_t r, uint32_t w)
+{
+    p->s[p->n][0] = (kind & 0xffu) << 24 | (arg & 0xffu) << 16 | (ms < 0xffffu ? ms : 0xffffu);
+    p->s[p->n][1] = (r & 0xffffu) << 16 | (w & 0xffffu);
+    p->n++;
+}
+
+int bcm_phase_add(bcm_phase *p, uint32_t kind, uint32_t arg, uint32_t ms, uint32_t r, uint32_t w)
+{
+    int bulk = kind == BCM_PH_PARTIAL || kind == BCM_PH_TXPOST;
+    if (!p->armed)
+        return -1;
+    if (kind == BCM_PH_TXPOST)
+        p->txposts++;
+    if (kind == BCM_PH_PARTIAL) {
+        if (arg == p->last_chan)
+            return 1;
+        p->last_chan = arg;
+    }
+    if (p->n >= (bulk ? BCM_PHASE_MAX - BCM_PHASE_RESERVE : BCM_PHASE_MAX)) {
+        p->dropped++;
+        return -1;
+    }
+    phase_store(p, kind, arg, ms, r, w);
+    return 0;
+}
+
+void bcm_phase_complete(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w)
+{
+    if (p->armed != 1)
+        return;
+    (void)bcm_phase_add(p, BCM_PH_COMPLETE, 0, ms, r, w);
+    p->armed = 2;
+    p->r_done = r;
+    p->t_done = ms;
+}
+
+int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w)
+{
+    if (p->armed != 2)
+        return -1;
+    if (r != p->r_done) {
+        p->armed = 1;
+        (void)bcm_phase_add(p, BCM_PH_MOVE, 0, ms, r, w);
+        p->armed = 0;
+        return 1;
+    }
+    if (ms - p->t_done >= BCM_PHASE_WAIT_MS) {
+        p->armed = 1;
+        (void)bcm_phase_add(p, BCM_PH_NOMOVE, 0, ms, r, w);
+        p->armed = 0;
+        return 2;
+    }
+    return 0;
 }

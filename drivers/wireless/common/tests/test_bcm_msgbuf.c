@@ -304,6 +304,60 @@ int main(void)
         assert(bcm_stall_tick(&st, 10, 0) == 1 && st.episodes == 3);
     }
 
+    /* 0.1.30.0 M1: phase record of the last associated scan (bounded, fixed size) */
+    {
+        bcm_phase ph;
+        uint32_t i;
+        memset(&ph, 0, sizeof ph);
+        assert(bcm_phase_add(&ph, BCM_PH_TXPOST, 0, 1, 5, 6) == -1);     /* not armed */
+        bcm_phase_begin(&ph);
+        assert(ph.armed == 1 && ph.scan == 1 && ph.n == 0);
+        assert(bcm_phase_add(&ph, BCM_PH_IOCTL, 0, 0, 10, 12) == 0);
+        assert(ph.s[0][0] == (BCM_PH_IOCTL << 24) && ph.s[0][1] == (10u << 16 | 12u));
+        assert(bcm_phase_add(&ph, BCM_PH_PARTIAL, 1, 40, 10, 12) == 0);
+        assert(bcm_phase_add(&ph, BCM_PH_PARTIAL, 1, 45, 10, 12) == 1);  /* same channel: skipped */
+        assert(bcm_phase_add(&ph, BCM_PH_PARTIAL, 6, 90, 10, 12) == 0);
+        assert(ph.n == 3 && ph.dropped == 0);
+        assert(ph.s[2][0] == (BCM_PH_PARTIAL << 24 | 6u << 16 | 90u));
+        assert(bcm_phase_add(&ph, BCM_PH_TXPOST, 0, 0x12345, 10, 13) == 0);
+        assert((ph.s[3][0] & 0xffffu) == 0xffffu);                      /* ms saturates */
+        /* posts fill up to the reserve; FINAL/COMPLETE/MOVE still fit */
+        for (i = 0; i < 100; i++)
+            (void)bcm_phase_add(&ph, BCM_PH_TXPOST, 0, 100 + i, 10, 14);
+        assert(ph.n == BCM_PHASE_MAX - BCM_PHASE_RESERVE && ph.txposts == 101);
+        assert(ph.dropped == 101 - (BCM_PHASE_MAX - BCM_PHASE_RESERVE - 3));
+        assert(bcm_phase_add(&ph, BCM_PH_FINAL, 0, 3000, 10, 14) == 0);
+        bcm_phase_complete(&ph, 3010, 10, 14);
+        assert(ph.armed == 2 && ph.r_done == 10 && ph.t_done == 3010);
+        assert(bcm_phase_poll(&ph, 3500, 10, 15) == 0);                  /* r unchanged */
+        assert(bcm_phase_poll(&ph, 3600, 11, 15) == 1 && ph.armed == 0); /* first move */
+        assert(ph.s[ph.n - 1][0] == (BCM_PH_MOVE << 24 | 3600u) && ph.s[ph.n - 1][1] == (11u << 16 | 15u));
+        assert(bcm_phase_poll(&ph, 9000, 12, 15) == -1);                 /* closed */
+        /* a new scan starts a fresh record; no move within 1 s -> NOMOVE */
+        bcm_phase_begin(&ph);
+        assert(ph.scan == 2 && ph.n == 0 && ph.dropped == 0 && ph.txposts == 0);
+        bcm_phase_complete(&ph, 200, 7, 9);
+        assert(bcm_phase_poll(&ph, 1199, 7, 9) == 0);
+        assert(bcm_phase_poll(&ph, 1200, 7, 9) == 2 && ph.armed == 0);
+        assert(ph.s[ph.n - 1][0] == (BCM_PH_NOMOVE << 24 | 1200u));
+        /* complete without an armed record is ignored */
+        memset(&ph, 0, sizeof ph);
+        bcm_phase_complete(&ph, 5, 1, 1);
+        assert(ph.armed == 0 && ph.n == 0);
+    }
+
+    /* 0.1.30.0: RING_STATUS carries the ring id like the flowring completions */
+    {
+        uint8_t it[32];
+        bcm_mb_completion d;
+        memset(it, 0, sizeof it);
+        it[0] = BCM_MSG_RING_STATUS;
+        it[8] = 0xfe; it[9] = 0xff;      /* status -2 */
+        it[10] = 3; it[11] = 0;          /* ring id 3 */
+        bcm_mb_decode(it, &d);
+        assert(d.status == -2 && d.flow_ring_id == 3);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }
