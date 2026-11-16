@@ -303,14 +303,14 @@ int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, siz
         if (!has_peer)
             return -1;
         *index = 0;
-        *flags = BCM_KEY_PRIMARY;
+        *flags = 0;                        /* ext (peer) key: no PRIMARY (brcmf_cfg80211_add_key) */
         return 0;
     }
     if (key_type == 2u) {
         if (key_id < 1u || key_id > 3u)
             return -1;
         *index = key_id;
-        *flags = 0;
+        *flags = BCM_KEY_PRIMARY;          /* !ext_key -> BRCMF_PRIMARY_KEY */
         return 0;
     }
     return -1;

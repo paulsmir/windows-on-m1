@@ -129,8 +129,9 @@ size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16
 
 /* WDI cipher key -> wsec_key plan.  ccmp: the key is CCMP; key_type 1 pairwise / 2 group
  * (WDI_CIPHER_KEY_TYPE); has_peer: PeerMacAddress present; key_id: CipherKeyID (group).
- * Pairwise: index 0, flags PRIMARY_KEY, needs the peer.  Group: index = key_id (1..3), no
- * peer.  Key length must be 16.  0 = plan filled, -1 = refuse. */
+ * Flags as brcmf_cfg80211_add_key (0.1.22.0): `if (!ext_key) key->flags = BRCMF_PRIMARY_KEY`.
+ * Pairwise: index 0, flags 0, needs the peer (ext key).  Group: index = key_id (1..3), flags
+ * PRIMARY_KEY, no peer.  Key length must be 16.  0 = plan filled, -1 = refuse. */
 int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
                  uint32_t *index, uint32_t *flags);
 

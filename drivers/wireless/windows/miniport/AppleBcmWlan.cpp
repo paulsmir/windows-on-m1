@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 21u
+#define WLAN_VERSION 22u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -229,6 +229,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
     volatile LONG ConnListLen;
+    volatile LONG KeyFlagsPw, KeyFlagsGrp;  /* 0.1.22.0: wsec_key flags of the last pairwise / group add (0xff none) */
     volatile LONG TeardownKeyDeletes;        /* 0.1.21.0: group-slot deletes at teardown (3 per teardown) */
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
@@ -797,6 +798,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
     BcmWriteReceipt(Device, L"WlanTeardownKeyDeletes", (ULONG)w->TeardownKeyDeletes);
+    BcmWriteReceipt(Device, L"WlanKeyFlagsPw", (ULONG)w->KeyFlagsPw);
+    BcmWriteReceipt(Device, L"WlanKeyFlagsGrp", (ULONG)w->KeyFlagsGrp);
     BcmWriteReceipt(Device, L"WlanConnBtm", (ULONG)w->ConnBtm);
     BcmWriteReceipt(Device, L"WlanConnHostBss", (ULONG)w->ConnHostBss);
     BcmWriteReceipt(Device, L"WlanConnN2g", (ULONG)w->ConnN2g);
@@ -1706,6 +1709,8 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                     continue;
                 }
                 RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);
+                InterlockedExchange(e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY ? &w->KeyFlagsPw : &w->KeyFlagsGrp,
+                                    (LONG)d->Flags);                  /* 0.1.22.0: flags as sent */
                 if (e->Optional.PeerMacAddress_IsPresent && e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
                     d->HasPeer = TRUE;
                     RtlCopyMemory(d->Peer, e->PeerMacAddress.Address, 6);
@@ -2401,6 +2406,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         }
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
+        w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

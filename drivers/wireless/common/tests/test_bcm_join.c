@@ -249,9 +249,11 @@ int main(void)
     /* key plan */
     {
         uint32_t idx, fl;
-        assert(bcm_key_plan(1, 1, 1, 0, 16, &idx, &fl) == 0 && idx == 0 && fl == BCM_KEY_PRIMARY);
+        /* 0.1.22.0: as brcmf_cfg80211_add_key -- `if (!ext_key) key->flags = BRCMF_PRIMARY_KEY`:
+         * the pairwise (peer, ext) key 0, the group key PRIMARY */
+        assert(bcm_key_plan(1, 1, 1, 0, 16, &idx, &fl) == 0 && idx == 0 && fl == 0);
         assert(bcm_key_plan(1, 1, 0, 0, 16, &idx, &fl) == -1);          /* pairwise needs the peer */
-        assert(bcm_key_plan(1, 2, 0, 1, 16, &idx, &fl) == 0 && idx == 1 && fl == 0);
+        assert(bcm_key_plan(1, 2, 0, 1, 16, &idx, &fl) == 0 && idx == 1 && fl == BCM_KEY_PRIMARY);
         assert(bcm_key_plan(1, 2, 0, 0, 16, &idx, &fl) == -1 && bcm_key_plan(1, 2, 0, 4, 16, &idx, &fl) == -1);
         assert(bcm_key_plan(0, 1, 1, 0, 16, &idx, &fl) == -1);          /* not CCMP */
         assert(bcm_key_plan(1, 1, 1, 0, 32, &idx, &fl) == -1);          /* not a CCMP-128 length */

@@ -294,6 +294,17 @@ class W5Connect(unittest.TestCase):
             self.assertLess(seg.index("BcmBusDisconnect("), seg.index("WlanDropPeer(device);"))
         self.assertIn('L"KeyFwRefusedLast"', BUS)
 
+    def test_key_flags_as_brcmfmac_add_key(self):
+        # 0.1.22.0: brcmf_cfg80211_add_key `if (!ext_key) key->flags = BRCMF_PRIMARY_KEY`
+        J = (W / "common/bcm_join.c").read_text()
+        kp = body(J, "int bcm_key_plan(")
+        pw = kp[kp.index("if (key_type == 1u) {"):kp.index("if (key_type == 2u) {")]
+        gr = kp[kp.index("if (key_type == 2u) {"):]
+        self.assertIn("*flags = 0;", pw)
+        self.assertIn("*flags = BCM_KEY_PRIMARY;", gr)
+        self.assertIn('L"WlanKeyFlagsPw"', MP)
+        self.assertIn('L"WlanKeyFlagsGrp"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
