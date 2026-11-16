@@ -148,6 +148,19 @@ class W5Connect(unittest.TestCase):
         for r in ("WlanJoinChannel", "WlanJoinBand", "WlanJoinChanspec"):
             self.assertIn('L"%s"' % r, MP)
 
+    def test_beacon_form_switch(self):
+        # 0.1.14.0: WlanBeaconHeader 0 body / 1 full (default) / 2 IEs only; one form for
+        # the BSS entry, the connect MFP check and the association result
+        add = body(MP, "NTSTATUS WlanEvtDeviceAdd(")
+        self.assertIn("ULONG v = 1;", add)
+        self.assertIn("w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_FULL;", add)
+        self.assertNotIn("w->BeaconHeader ? 1 : 0", MP)
+        self.assertNotIn("w->BeaconHeader ? 24", MP)
+        self.assertEqual(MP.count("(int)w->BeaconHeader"), 3)
+        a = body(MP, "static VOID WlanIndicateAssocResult(")
+        self.assertIn("ULONG skip = w->BeaconHeader == BCM_BEACON_FULL ? 24u : 0u;", a)
+        self.assertIn("&capInfo, &bies, &bieLen) >= 0;", a)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

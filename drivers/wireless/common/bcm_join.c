@@ -200,11 +200,22 @@ int bcm_assoc_info_parse(const uint8_t *buf, size_t len, uint32_t max, uint32_t 
     return 0;
 }
 
-int bcm_beacon_fixed(const uint8_t *frame, size_t len, int has_hdr, uint16_t *capability,
+int bcm_beacon_fixed(const uint8_t *frame, size_t len, int form, uint16_t *capability,
                      const uint8_t **ies, size_t *ies_len)
 {
-    size_t b = has_hdr ? 24u : 0u;
-    if (!frame || len < b + 12u)
+    size_t b = form == 1 ? 24u : 0u;
+    if (!frame || form < 0 || form > 2)
+        return -1;
+    if (form == 2) {
+        if (capability)
+            *capability = (uint16_t)(0x0001u | (bcm_ie_find(frame, len, 0x30) ? 0x0010u : 0u));
+        if (ies)
+            *ies = frame;
+        if (ies_len)
+            *ies_len = len;
+        return 1;
+    }
+    if (len < b + 12u)
         return -1;
     if (capability)
         *capability = (uint16_t)((unsigned)frame[b + 10] | (unsigned)frame[b + 11] << 8);

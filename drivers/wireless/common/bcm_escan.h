@@ -98,13 +98,18 @@ typedef struct bcm_escan_shape {
 } bcm_escan_shape;
 void bcm_escan_result_shape(const uint8_t *data, size_t datalen, bcm_escan_shape *sh);
 
-/* W2: an 802.11 beacon frame for a WDI BSS entry (WDI_TLV_BEACON_FRAME) from one parsed
- * escan result: with_header = 1 gives the 24-byte management header (FC beacon, DA
- * broadcast, SA = BSSID = the BSS, seq 0) + timestamp 0 + beacon interval + capability +
- * the firmware's IEs; with_header = 0 the frame body only.  Returns the length, 0 if it
- * does not fit or the IE range was invalid. */
+/* W2: the WDI_TLV_BEACON_FRAME blob from one parsed escan result.  The WDI docs only say
+ * "specifies the beacon frame", so the form is a Parameters switch (WlanBeaconHeader):
+ *   BCM_BEACON_FULL 1: 24-byte management header (FC beacon, DA broadcast, SA = BSSID = the
+ *                      BSS, seq 0) + timestamp 0 + beacon interval + capability + IEs;
+ *   BCM_BEACON_BODY 0: the same without the header;
+ *   BCM_BEACON_IES  2: the firmware's IEs only (bss_info ie_offset/ie_length span).
+ * Returns the length, 0 if it does not fit, the IE range was invalid or form is unknown. */
+#define BCM_BEACON_BODY 0
+#define BCM_BEACON_FULL 1
+#define BCM_BEACON_IES  2
 size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *bss, uint8_t *out,
-                            size_t cap, int with_header);
+                            size_t cap, int form);
 
 /* Scan abort payload for BRCMF_C_SCAN (cmd 50), as brcmf_notify_escan_complete's
  * fw_abort: the scan params of version scan_ver built for no request (defaults,

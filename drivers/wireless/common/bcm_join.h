@@ -88,10 +88,13 @@ void bcm_eapol_init(bcm_eapol_pend *p);
 int bcm_eapol_on_post(bcm_eapol_pend *p, uint16_t ethertype);
 void bcm_eapol_on_done(bcm_eapol_pend *p, int was_eapol);
 
-/* Beacon / probe response as reported to Windows (with the 24-byte MAC header when has_hdr):
- * capability (fixed field at body offset 10) and the IE span after the 12 fixed bytes.
- * 0 or -1 when too short. */
-int bcm_beacon_fixed(const uint8_t *frame, size_t len, int has_hdr, uint16_t *capability,
+/* Beacon / probe response as reported to Windows, in the WlanBeaconHeader form (0 body,
+ * 1 with the 24-byte MAC header, 2 IEs only): capability (fixed field at body offset 10)
+ * and the IE span after the 12 fixed bytes.  0, or -1 when too short / unknown form.
+ * Form 2 carries no fixed fields: returns 1 with the whole blob as IEs and a derived
+ * capability ESS (bit 0) | Privacy (bit 4) when an RSN IE is present -- a labelled
+ * reconstruction for the association-request body, not a firmware value. */
+int bcm_beacon_fixed(const uint8_t *frame, size_t len, int form, uint16_t *capability,
                      const uint8_t **ies, size_t *ies_len);
 /* First IE with this id (whole element incl. header) or NULL; malformed tail stops the walk. */
 const uint8_t *bcm_ie_find(const uint8_t *ies, size_t len, uint8_t id);

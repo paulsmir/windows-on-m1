@@ -212,6 +212,14 @@ int main(void)
         assert(bcm_beacon_fixed(fr, sizeof(fr), 1, &capv, &ies, &il) == 0 && capv == 0x0411 && ies == fr + 36 && il == 4);
         assert(bcm_beacon_fixed(fr + 24, sizeof(fr) - 24, 0, &capv, &ies, &il) == 0 && capv == 0x0411 && il == 4);
         assert(bcm_beacon_fixed(fr, 35, 1, &capv, &ies, &il) == -1);
+        /* IEs only: no fixed fields; capability derived = ESS | privacy when an RSN IE is present */
+        {
+            static const uint8_t rsnies[6] = {0, 0, 0x30, 2, 1, 0};
+            assert(bcm_beacon_fixed(rsnies, sizeof(rsnies), 2, &capv, &ies, &il) == 1 &&
+                   capv == 0x0011 && ies == rsnies && il == 6);
+            assert(bcm_beacon_fixed(rsnies, 2, 2, &capv, &ies, &il) == 1 && capv == 0x0001 && il == 2);
+            assert(bcm_beacon_fixed(rsnies, 6, 3, &capv, &ies, &il) == -1);
+        }
     }
     /* IE walk and PHY selection */
     {

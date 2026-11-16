@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 13u
+#define WLAN_VERSION 14u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -178,7 +178,7 @@ typedef struct WLAN_CONTEXT {
     BOOLEAN CapsSet;
     BOOLEAN Prepared;                /* event mask, C_UP, SET_INFRA done this D0 */
     ULONG ScanVer;
-    ULONG BeaconHeader;              /* Parameters WlanBeaconHeader: 1 (default) full frame, 0 body */
+    ULONG BeaconHeader;              /* Parameters WlanBeaconHeader: 1 (default) full frame, 0 body, 2 IEs only */
     WDFWORKITEM Work;
     KSPIN_LOCK Lock;
     LIST_ENTRY Pending;              /* WLAN_WORK */
@@ -556,7 +556,7 @@ static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCH
         InterlockedIncrement(&w->BssDropped);
         return;
     }
-    fl = bcm_bss_beacon_frame(Data, Len, &bss, e->Frame, WLAN_FRAME_MAX, w->BeaconHeader ? 1 : 0);
+    fl = bcm_bss_beacon_frame(Data, Len, &bss, e->Frame, WLAN_FRAME_MAX, (int)w->BeaconHeader);
     if (!fl) {
         ExFreePool(e);
         InterlockedIncrement(&w->BssNoFrame);
@@ -846,7 +846,7 @@ static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _
     uint16_t capInfo = 0;
     const uint8_t *bies = NULL;
     size_t bieLen = 0;
-    BOOLEAN hasBeacon = bcm_beacon_fixed(B->Frame, B->FrameLen, w->BeaconHeader ? 1 : 0, &capInfo, &bies, &bieLen) == 0;
+    BOOLEAN hasBeacon = bcm_beacon_fixed(B->Frame, B->FrameLen, (int)w->BeaconHeader, &capInfo, &bies, &bieLen) >= 0;
     RtlCopyMemory(r.BSSID.Address, B->Bssid, 6);
     r.AssociationResultParameters.AssociationStatus = Status;
     r.AssociationResultParameters.StatusCode = 0;
@@ -884,9 +884,10 @@ static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _
         }
     }
     if (hasBeacon) {
-        const UCHAR *body = B->Frame + (w->BeaconHeader ? 24 : 0);
+        /* the same form as the BSS entry, minus the MAC header (form 2 is IEs only as is) */
+        ULONG skip = w->BeaconHeader == BCM_BEACON_FULL ? 24u : 0u;
         r.Optional.BeaconProbeResponse_IsPresent = 1;
-        r.BeaconProbeResponse.SimpleAssign((UINT8 *)body, (UINT32)(B->FrameLen - (w->BeaconHeader ? 24 : 0)));
+        r.BeaconProbeResponse.SimpleAssign((UINT8 *)(B->Frame + skip), (UINT32)(B->FrameLen - skip));
     }
     list.AssociationResults.SimpleAssign(&r, 1);
     gs = GenerateWdiIndicationAssociationResultFromIhv(&list, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf);
@@ -1037,7 +1038,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             done = NDIS_STATUS_REQUEST_ABORTED;
             break;
         }
-        if (bcm_beacon_fixed(b->Frame, b->FrameLen, w->BeaconHeader ? 1 : 0, &capInfo, &bies, &bieLen) == 0 &&
+        if (bcm_beacon_fixed(b->Frame, b->FrameLen, (int)w->BeaconHeader, &capInfo, &bies, &bieLen) >= 0 &&
             (rsn = bcm_ie_find(bies, bieLen, 0x30)) != NULL)
             mfp = bcm_rsn_mfp(rsn, 2u + (size_t)rsn[1]);
         if (!c->Supported) {
@@ -2219,7 +2220,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         if (!NT_SUCCESS(status))
             return status;
         /* Parameters WlanBeaconHeader: the WDI beacon blob with (1, default) or without (0)
-         * the 802.11 header; the docs do not specify, the W2 run decides (one boot, restart) */
+         * the 802.11 header, or the IEs only (2); the docs do not specify ("specifies the
+         * beacon frame"), the bench decides (one boot, restart).  Anything else -> 1. */
         if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(device), KEY_READ,
                                                          WDF_NO_OBJECT_ATTRIBUTES, &key))) {
             ULONG tf = 0, rf = 0;
@@ -2239,7 +2241,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
             w->RxFormat = rf;
             WdfRegistryClose(key);
         }
-        w->BeaconHeader = v ? 1u : 0u;
+        w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_FULL;
     }
 
     WIFI_DEVICE_CONFIG_INIT(&cfg, WDI_VERSION_LATEST, WlanEvtSendCommand, WlanEvtCreateAdapter,

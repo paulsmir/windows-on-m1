@@ -193,17 +193,24 @@ int bcm_escan_result_parse(const uint8_t *data, size_t datalen, bcm_bss *out)
 }
 
 size_t bcm_bss_beacon_frame(const uint8_t *data, size_t datalen, const bcm_bss *bss, uint8_t *out,
-                            size_t cap, int with_header)
+                            size_t cap, int form)
 {
+    int with_header = form == BCM_BEACON_FULL;
     size_t hdr = with_header ? 24u : 0u, n;
     const uint8_t *bi;
-    if (!data || !bss || !out || !bss->ie_valid ||
+    if (!data || !bss || !out || !bss->ie_valid || form < BCM_BEACON_BODY || form > BCM_BEACON_IES ||
         datalen < BCM_ESCAN_RESULT_FIXED + (size_t)bss->ie_off + bss->ie_len)
         return 0;
+    bi = data + BCM_ESCAN_RESULT_FIXED;
+    if (form == BCM_BEACON_IES) {
+        if (bss->ie_len > cap)
+            return 0;
+        memcpy(out, bi + bss->ie_off, bss->ie_len);
+        return bss->ie_len;
+    }
     n = hdr + 12u + bss->ie_len;
     if (n > cap)
         return 0;
-    bi = data + BCM_ESCAN_RESULT_FIXED;
     memset(out, 0, hdr + 12u);
     if (with_header) {
         out[0] = 0x80;                      /* type management, subtype beacon */

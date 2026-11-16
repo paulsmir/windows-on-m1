@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "../bcm_escan.h"
+#include "../bcm_join.h"
 
 struct ssid_le { uint32_t len; unsigned char ssid[32]; };
 struct sp_v1 { struct ssid_le ssid; uint8_t bssid[6]; int8_t bss_type; uint8_t scan_type;
@@ -166,6 +167,27 @@ int main(void)
         /* body only */
         fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), 0);
         assert(fl == 12 + sizeof(ies) && f[8] == 100 && memcmp(f + 12, ies, sizeof(ies)) == 0);
+        /* IEs only (WlanBeaconHeader 2) */
+        fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), BCM_BEACON_IES);
+        assert(fl == sizeof(ies) && memcmp(f, ies, sizeof(ies)) == 0);
+        assert(bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), 3) == 0);
+        /* each form, parsed the way its interpretation reads it, yields the SSID "test";
+         * the body form read as IEs only yields a zero-length SSID (the 'Hidden' symptom) */
+        {
+            static const int forms[3] = {BCM_BEACON_BODY, BCM_BEACON_FULL, BCM_BEACON_IES};
+            const uint8_t *ie, *ssid;
+            size_t il, k;
+            uint16_t capv;
+            for (k = 0; k < 3; k++) {
+                fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), forms[k]);
+                assert(bcm_beacon_fixed(f, fl, forms[k], &capv, &ie, &il) >= 0);
+                ssid = bcm_ie_find(ie, il, 0);
+                assert(ssid && ssid[1] == 4 && memcmp(ssid + 2, "test", 4) == 0);
+            }
+            fl = bcm_bss_beacon_frame(d, buflen, &bss, f, sizeof(f), BCM_BEACON_BODY);
+            ssid = bcm_ie_find(f, fl, 0);
+            assert(ssid == f && ssid[1] == 0);
+        }
         /* IE range outside the record: the result still counts, but no frame is built */
         bi[120] = 200;
         assert(bcm_escan_result_parse(d, buflen, &bss) == 0 && !bss.ie_valid && bss.ie_len == 0);

@@ -17,7 +17,7 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
     "$here/../bcm_iovar.c" "$here/test_bcm_iovar.c" -o "$build/test_bcm_iovar"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
-    "$here/../bcm_escan.c" "$here/test_bcm_escan.c" -o "$build/test_bcm_escan"
+    "$here/../bcm_escan.c" "$here/../bcm_join.c" "$here/test_bcm_escan.c" -o "$build/test_bcm_escan"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     "$here/../bcm_flow.c" "$here/../bcm_pktid.c" "$here/../bcm_frame.c" "$here/../bcm_msgbuf.c" \
