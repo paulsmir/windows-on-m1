@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 31u
+#define WLAN_VERSION 32u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -240,6 +240,12 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ScanAssocRuns;
     /* 0.1.29.0 run-time variants (device key, read at each scan / connect / stall) */
     ULONG VarScanAssocMode, VarStallRecover, VarJoinPm;
+    /* 0.1.32.0 variant TxHoldScan: no TX post from the escan to SCAN_COMPLETE while associated;
+     * frames wait in the NetAdapter packet ring (in order, bounded by it, none dropped here) */
+    ULONG VarTxHoldScan;
+    volatile LONG TxHold;            /* 1 while an associated escan runs with the variant */
+    volatile LONG TxHeldNow;         /* packets waiting at the last deferred Advance */
+    volatile LONG TxHoldRuns, TxHoldDeferrals, TxHeldMax, TxHeldReleased, TxHeldReleasedLast;
     LONG PmWritten;                   /* -1: never written (firmware default) */
     ULONG PassiveTimeOrig, PassiveTimeSet; /* 0xffffffff: not read / not set */
     LONG PassiveTimeFw, JoinPmSetFw;
@@ -824,6 +830,12 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanVarScanAssocMode", w->VarScanAssocMode);
     BcmWriteReceipt(Device, L"WlanVarStallRecover", w->VarStallRecover);
     BcmWriteReceipt(Device, L"WlanVarJoinPm", w->VarJoinPm);
+    BcmWriteReceipt(Device, L"WlanVarTxHoldScan", w->VarTxHoldScan);
+    BcmWriteReceipt(Device, L"WlanTxHoldRuns", (ULONG)w->TxHoldRuns);
+    BcmWriteReceipt(Device, L"WlanTxHoldDeferrals", (ULONG)w->TxHoldDeferrals);
+    BcmWriteReceipt(Device, L"WlanTxHeldMax", (ULONG)w->TxHeldMax);
+    BcmWriteReceipt(Device, L"WlanTxHeldReleased", (ULONG)w->TxHeldReleased);
+    BcmWriteReceipt(Device, L"WlanTxHeldReleasedLast", (ULONG)w->TxHeldReleasedLast);
     BcmWriteReceipt(Device, L"WlanPmWritten", (ULONG)w->PmWritten);
     BcmWriteReceipt(Device, L"WlanJoinPmSetFw", (ULONG)w->JoinPmSetFw);
     BcmWriteReceipt(Device, L"WlanScanPassiveTimeOrig", w->PassiveTimeOrig);
@@ -1580,6 +1592,13 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
                 bus->ScanHookCtx = device;
                 bus->ScanHook = WlanScanHook;
+                /* 0.1.32.0 variant TxHoldScan, read at each associated scan (0 = as before) */
+                w->VarTxHoldScan = assoc0 ? WlanReadVar(device, L"TxHoldScan", 1) : 0;
+                if (w->VarTxHoldScan == 1) {
+                    InterlockedExchange(&w->TxHeldNow, 0);
+                    InterlockedExchange(&w->TxHold, 1);
+                    InterlockedIncrement(&w->TxHoldRuns);
+                }
                 {
                     /* W3: Arg = Windows allowed probing (ACTIVE_ONLY / AUTO); the bus honours it
                      * only with the country applied; DFS / CLM-passive channels stay passive
@@ -1605,6 +1624,13 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */
+            if (InterlockedExchange(&w->TxHold, 0)) {   /* 0.1.32.0: release after COMPLETE */
+                LONG held = InterlockedExchange(&w->TxHeldNow, 0);
+                InterlockedExchange(&w->TxHeldReleasedLast, held);
+                InterlockedExchangeAdd(&w->TxHeldReleased, held);
+                if (w->TxQueue)
+                    NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance posts them */
+            }
             WlanScanRecord(w, bus, assoc0, (work->Arg ? 1u : 0u) | mode << 8, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
@@ -2232,7 +2258,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
     LONG gen = Q->Gen & 0x7fff;
     while (pr->NextIndex != pr->EndIndex) {
         UINT32 idx = pr->NextIndex;
-        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, idx);
+        NET_PACKET *pkt;
         bcm_tx_frame t = {};
         PUCHAR bounce;
         ULONG slot, total = 0, k;
@@ -2241,6 +2267,19 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
         int rc, cls;
         NTSTATUS st;
         UINT8 exAction = 0xff;
+        if (InterlockedCompareExchange(&w->TxHold, 0, 0)) {
+            /* 0.1.32.0 TxHoldScan: nothing posted, no bell; the packets stay in the ring in
+             * order and Advance resumes when the scan task releases the hold */
+            LONG held = (LONG)((pr->EndIndex - idx) & pr->ElementIndexMask);
+            LONG mx;
+            InterlockedIncrement(&w->TxHoldDeferrals);
+            InterlockedExchange(&w->TxHeldNow, held);
+            while ((mx = InterlockedCompareExchange(&w->TxHeldMax, 0, 0)) < held &&
+                   InterlockedCompareExchange(&w->TxHeldMax, held, mx) != mx)
+                ;
+            break;
+        }
+        pkt = NetRingGetPacketAtIndex(pr, idx);
         InterlockedIncrement(&w->TxSeen);
         if (pkt->Ignore) {
             InterlockedIncrement(&w->TxIgnored);

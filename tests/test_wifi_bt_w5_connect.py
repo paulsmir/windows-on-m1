@@ -484,6 +484,28 @@ class W5Connect(unittest.TestCase):
         for r in ("WlanFlPrioMap", "WlanH2dIdxD2hDma", "WlanFlowTidMode"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_tx_hold_scan_variant(self):
+        # 0.1.32.0 TxHoldScan: read per associated scan (0 = as before), set before the escan,
+        # released after the M1 COMPLETE sample; Advance posts nothing while held
+        work = body(MP, "VOID WlanEvtWork(")
+        scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
+        self.assertIn('assoc0 ? WlanReadVar(device, L"TxHoldScan", 1) : 0', scan)
+        self.assertLess(scan.index("InterlockedExchange(&w->TxHold, 1);"), scan.index("BcmBusEscanRunEx("))
+        self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("InterlockedExchange(&w->TxHold, 0)"))
+        self.assertLess(scan.index("InterlockedExchange(&w->TxHold, 0)"), scan.index("WDI_INDICATION_SCAN_COMPLETE"))
+        self.assertLess(scan.index("if (mode == 1) {"), scan.index("InterlockedExchange(&w->TxHold, 1);"))
+        adv = body(MP, "static VOID WlanTxAdvance(")
+        hold = adv.index("if (InterlockedCompareExchange(&w->TxHold, 0, 0)) {")
+        self.assertLess(hold, adv.index("BcmTxSlotAlloc("))
+        self.assertLess(hold, adv.index("BcmTxPost("))
+        self.assertLess(hold, adv.index("InterlockedIncrement(&w->TxSeen);"))
+        blk = adv[hold:adv.index("pkt = NetRingGetPacketAtIndex(pr, idx);")]
+        self.assertIn("break;", blk)
+        self.assertNotIn("Done[", blk)                        # held, never completed or dropped
+        for r in ("WlanVarTxHoldScan", "WlanTxHoldRuns", "WlanTxHoldDeferrals", "WlanTxHeldMax",
+                  "WlanTxHeldReleased", "WlanTxHeldReleasedLast"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
