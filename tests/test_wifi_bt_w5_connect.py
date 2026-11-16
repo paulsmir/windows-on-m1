@@ -506,6 +506,35 @@ class W5Connect(unittest.TestCase):
                   "WlanTxHeldReleased", "WlanTxHeldReleasedLast"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_brcmfmac_difference_keys(self):
+        # 0.1.33.0: six keys + AllAsBrcmfmac read at connect before the join; absent = 0 writes
+        # nothing; a refused apply undoes its partial writes; WsecAfterGtk after a group key
+        k = body(MP, "static VOID WlanBrcmfmacKeys(")
+        self.assertIn('WlanReadVar(Device, L"AllAsBrcmfmac", 1)', k)
+        for key in ("RoamEngine", "WnmDefault", "ArpNdOffload", "FakeFrag", "JoinPrefDefault", "WsecAfterGtk"):
+            self.assertIn(f'all ? 1u : WlanReadVar(Device, L"{key}", 1)', k)
+        self.assertIn('{"bcn_timeout", 2u, BCM_ROAMOFF_BCN_TIMEOUT}, {"roam_off", 0u, 1u}', k)
+        self.assertIn('{"arp_ol", 0x9u, 0u}, {"arpoe", 1u, 0u}, {"ndoe", 1u, 0u}', k)
+        self.assertIn("BCM_C_SET_FAKEFRAG_IOCTL", k)
+        self.assertIn("bcm_join_pref_default(jp, sizeof(jp))", k)
+        kv = body(MP, "static VOID WlanKvKey(")
+        self.assertIn("if (a == BCM_VAR_NONE)\n        return;", kv)
+        kw = body(MP, "static BOOLEAN WlanKvWrite(")
+        self.assertIn("(VOID)WlanSetU32(bus, Kv[j].Name, Kv[j].Off, &dummy);", kw)
+        con = body(MP, "static VOID WlanDoConnect(")
+        self.assertLess(con.index("WlanBrcmfmacKeys(Device, w, bus);"), con.index("BcmBusConnect("))
+        keys = body(MP, "static VOID WlanDoKeys(")
+        g = keys.index("!e->Delete && !e->HasPeer && st == NDIS_STATUS_SUCCESS && w->VarWsecAfterGtk == 1")
+        self.assertIn('WlanSetU32(bus, "wsec", ws | 0x4u', keys[g:])
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        self.assertIn("bcm_fw_move_class(Ev->event_type, Ev->status)", hook)
+        self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid) ? &w->FwMoveOther : &w->FwMoveSame", hook)
+        for r in ("WlanVarAllAsBrcmfmac", "WlanRoamEngine", "WlanWnmDefault", "WlanArpNd", "WlanFakeFrag",
+                  "WlanJoinPref", "WlanWsecAfterGtk", "WlanFwMoves", "WlanFwMoveSame", "WlanFwMoveOther",
+                  "WlanFwRoamAttempts"):
+            self.assertIn(f'L"{r}"', MP)
+        self.assertIn("Ctx->WnmBefore = before;", BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

@@ -2000,6 +2000,15 @@ NTSTATUS BcmBusVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set
     return st;
 }
 
+NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
+                      _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen)
+{
+    *RespLen = 0;
+    if (Set)
+        return BcmSetVarBuf(Ctx, Name, Buf, Len, Fw);
+    return BcmGetVarBuf(Ctx, Name, Buf, Len, Fw, RespLen);
+}
+
 BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx)
 {
     KIRQL irql;
@@ -3002,6 +3011,7 @@ NTSTATUS BcmBusScanPrepare(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _Out_ ULONG
         if (BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 4, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 4)
             before = (ULONG)out[0] | (ULONG)out[1] << 8 | (ULONG)out[2] << 16 | (ULONG)out[3] << 24;
         BcmWriteReceipt(Device, L"WnmBefore", before);
+        Ctx->WnmBefore = before;                          /* 0.1.33.0: WnmDefault restores it */
         n = bcm_iovar_build(io, cap, "wnm", zero, 4);
         st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
         BcmStepReceipt(Device, L"WnmSetWait", L"WnmSetFw", st, fw);
@@ -3730,6 +3740,7 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
     ULONG cpu;
     bcm_scan_sm_init(&Ctx->ScanSm);
     Ctx->JoinVer = -2;
+    Ctx->WnmBefore = 0xffffffffu;             /* 0.1.33.0: not read yet */
     bcm_eapol_init(&Ctx->Eapol);
     KeInitializeSpinLock(&Ctx->CtrlLock);
     KeInitializeSpinLock(&Ctx->RxLock);

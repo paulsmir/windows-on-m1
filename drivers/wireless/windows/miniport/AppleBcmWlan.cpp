@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 32u
+#define WLAN_VERSION 33u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -232,6 +232,15 @@ typedef struct WLAN_CONTEXT {
     ULONG FlowBind[4][2];            /* 0.1.30.0: per slot {creates << 8 | first-DA class, ms since LINK} */
     ULONG VarFlPrioMap[12];          /* 0.1.31.0: WlanBusVarStep record (bus:fl_prio_map) */
     ULONG VarH2dIdx[12];             /* 0.1.31.0: WlanBusVarStep record (bus:h2dindx_w_d2hdma) */
+    /* 0.1.33.0 brcmfmac-difference keys, each a WLAN_KREC record: [0] key [1] action (0 none,
+     * 1 apply, 2 restore, 3 skipped) [2..5] statuses of the writes in order (0xffffffff not
+     * attempted) [6] read-back (0xffffffff none) [7] successful applies */
+    ULONG KRoam[8], KWnm[8], KArpNd[8], KFakeFrag[8], KJoinPref[8], KWsecGtk[8];
+    uint32_t WrRoam, WrWnm, WrArpNd, WrFakeFrag, WrJoinPref;
+    ULONG VarAllAsBrcmfmac, VarWsecAfterGtk;
+    UCHAR JoinPrefFirst[16];
+    ULONG JoinPrefFirstLen;          /* 0xffffffff = not read yet */
+    volatile LONG FwMoves, FwMoveSame, FwMoveOther, FwRoamAttempts;  /* 0.1.33.0, no address kept */
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -848,6 +857,17 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceiptBinary(Device, L"WlanFlPrioMap", (PVOID)w->VarFlPrioMap, (ULONG)sizeof(w->VarFlPrioMap));
     BcmWriteReceiptBinary(Device, L"WlanH2dIdxD2hDma", (PVOID)w->VarH2dIdx, (ULONG)sizeof(w->VarH2dIdx));
     BcmWriteReceipt(Device, L"WlanFlowTidMode", (ULONG)BcmBusGetContext(Device)->FlowTidMode);
+    BcmWriteReceipt(Device, L"WlanVarAllAsBrcmfmac", w->VarAllAsBrcmfmac);
+    BcmWriteReceiptBinary(Device, L"WlanRoamEngine", (PVOID)w->KRoam, (ULONG)sizeof(w->KRoam));
+    BcmWriteReceiptBinary(Device, L"WlanWnmDefault", (PVOID)w->KWnm, (ULONG)sizeof(w->KWnm));
+    BcmWriteReceiptBinary(Device, L"WlanArpNd", (PVOID)w->KArpNd, (ULONG)sizeof(w->KArpNd));
+    BcmWriteReceiptBinary(Device, L"WlanFakeFrag", (PVOID)w->KFakeFrag, (ULONG)sizeof(w->KFakeFrag));
+    BcmWriteReceiptBinary(Device, L"WlanJoinPref", (PVOID)w->KJoinPref, (ULONG)sizeof(w->KJoinPref));
+    BcmWriteReceiptBinary(Device, L"WlanWsecAfterGtk", (PVOID)w->KWsecGtk, (ULONG)sizeof(w->KWsecGtk));
+    BcmWriteReceipt(Device, L"WlanFwMoves", (ULONG)w->FwMoves);
+    BcmWriteReceipt(Device, L"WlanFwMoveSame", (ULONG)w->FwMoveSame);
+    BcmWriteReceipt(Device, L"WlanFwMoveOther", (ULONG)w->FwMoveOther);
+    BcmWriteReceipt(Device, L"WlanFwRoamAttempts", (ULONG)w->FwRoamAttempts);
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -898,6 +918,15 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
                     bcm_fw_event_aux(Ev->status, Ev->reason, bcm_bss_differs(Ev->addr, w->Bssid)));
         if (st == WLAN_CONN_ASSOCIATED && bcm_event_is_roam(Ev->event_type))
             WlanQueueWork(device, WLAN_WORK_CHANSPEC, 1, NULL);
+        if (st == WLAN_CONN_ASSOCIATED) {             /* 0.1.33.0: firmware-initiated moves */
+            int mv = bcm_fw_move_class(Ev->event_type, Ev->status);
+            if (mv == 1) {
+                InterlockedIncrement(&w->FwMoves);
+                InterlockedIncrement(bcm_bss_differs(Ev->addr, w->Bssid) ? &w->FwMoveOther : &w->FwMoveSame);
+            } else if (mv == 2) {
+                InterlockedIncrement(&w->FwRoamAttempts);
+            }
+        }
     }
     /* 0.1.23.0: hold the AP's first EAPOL from the attempt's first association event (the AP
      * sends M1 before the firmware's SET_SSID; it was dropped by the gate before) */
@@ -1203,6 +1232,152 @@ static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId
 }
 
 /* PASSIVE worker: TASK_CONNECT (W5 note 2) */
+/* 0.1.33.0: status word of one write (NTSTATUS when not success, else the firmware's) */
+static ULONG WlanStatusWord(_In_ NTSTATUS St, _In_ LONG Fw)
+{
+    return (ULONG)(St != STATUS_SUCCESS ? (LONG)St : Fw);
+}
+
+static BOOLEAN WlanSetU32(_In_ PBCM_BUS bus, _In_ const char *Name, _In_ ULONG Value, _Out_ ULONG *Status)
+{
+    LONG fw = 0;
+    ULONG v = Value;
+    NTSTATUS st = BcmBusVarU32(bus, Name, TRUE, &v, &fw);
+    *Status = WlanStatusWord(st, fw);
+    return st == STATUS_SUCCESS && fw == 0;
+}
+
+static ULONG WlanGetU32(_In_ PBCM_BUS bus, _In_ const char *Name)
+{
+    LONG fw = 0;
+    ULONG v = 0xffffffffu;
+    NTSTATUS st = BcmBusVarU32(bus, Name, FALSE, &v, &fw);
+    return (st == STATUS_SUCCESS && fw == 0) ? v : 0xffffffffu;
+}
+
+typedef struct _WLAN_KV { const char *Name; ULONG On; ULONG Off; } WLAN_KV;
+
+/* 0.1.33.0: write a list of u32 iovars (On or Off values) in order, statuses to R[2..];
+ * an apply that is refused part-way undoes the writes that succeeded, so a refused key
+ * keeps the current behaviour */
+static BOOLEAN WlanKvWrite(_In_ PBCM_BUS bus, _In_reads_(N) const WLAN_KV *Kv, _In_ ULONG N, _In_ BOOLEAN On,
+                           _Inout_updates_(8) ULONG *R)
+{
+    ULONG i, j, dummy;
+    for (i = 0; i < N && i < 4; i++) {
+        if (!WlanSetU32(bus, Kv[i].Name, On ? Kv[i].On : Kv[i].Off, &R[2 + i])) {
+            if (On)
+                for (j = 0; j < i; j++)
+                    (VOID)WlanSetU32(bus, Kv[j].Name, Kv[j].Off, &dummy);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* 0.1.33.0: one list-of-iovars key: bcm_var_step decides apply / restore / none */
+static VOID WlanKvKey(_In_ PBCM_BUS bus, _In_ ULONG Key, _Inout_ uint32_t *Written,
+                      _In_reads_(N) const WLAN_KV *Kv, _In_ ULONG N, _In_opt_ const char *Readback,
+                      _Inout_updates_(8) ULONG *R)
+{
+    int a = bcm_var_step(Key, Written);
+    R[0] = Key;
+    R[1] = (ULONG)a;
+    if (a == BCM_VAR_NONE)
+        return;
+    if (!WlanKvWrite(bus, Kv, N, a == BCM_VAR_APPLY ? TRUE : FALSE, R)) {
+        if (a == BCM_VAR_APPLY)
+            *Written = 0;                             /* refused: nothing stays applied */
+    } else if (a == BCM_VAR_APPLY) {
+        R[7]++;
+    }
+    if (Readback)
+        R[6] = WlanGetU32(bus, Readback);
+}
+
+/* 0.1.33.0, connect before the join: the brcmfmac differences of WIFI-T2-EXP2573 as run-time
+ * keys (absent = 0 = 0.1.32.0), AllAsBrcmfmac = all six at once (bisect discriminator,
+ * ATOMIC CONTRACT: none) */
+static VOID WlanBrcmfmacKeys(_In_ WDFDEVICE Device, _In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus)
+{
+    static const WLAN_KV roam[2] = {{"bcn_timeout", 2u, BCM_ROAMOFF_BCN_TIMEOUT}, {"roam_off", 0u, 1u}};
+    static const WLAN_KV arpnd[3] = {{"arp_ol", 0x9u, 0u}, {"arpoe", 1u, 0u}, {"ndoe", 1u, 0u}};
+    ULONG all = WlanReadVar(Device, L"AllAsBrcmfmac", 1);
+    ULONG v;
+    int a;
+    w->VarAllAsBrcmfmac = all;
+    /* D1: brcmf_dongle_roam with roamoff 0 (bcn_timeout ROAM_ON 2, roam_off 0) */
+    WlanKvKey(bus, all ? 1u : WlanReadVar(Device, L"RoamEngine", 1), &w->WrRoam, roam, 2, "roam_off", w->KRoam);
+    /* D2: wnm back to the firmware value read at ScanPrepare (0 = ours) */
+    v = all ? 1u : WlanReadVar(Device, L"WnmDefault", 1);
+    if (v == 1 && bus->WnmBefore == 0xffffffffu) {
+        w->KWnm[0] = v;
+        w->KWnm[1] = 3;                               /* skipped: the firmware value is unknown */
+    } else {
+        WLAN_KV wnm[1] = {{"wnm", bus->WnmBefore, 0u}};
+        WlanKvKey(bus, v, &w->WrWnm, wnm, 1, "wnm", w->KWnm);
+    }
+    /* D3: brcmf_configure_arp_nd_offload(true): AGENT | PEER_AUTO_REPLY, arpoe, ndoe */
+    WlanKvKey(bus, all ? 1u : WlanReadVar(Device, L"ArpNdOffload", 1), &w->WrArpNd, arpnd, 3, "arpoe", w->KArpNd);
+    /* D4: BRCMF_C_SET_FAKEFRAG 1 (an ioctl; no read-back) */
+    v = all ? 1u : WlanReadVar(Device, L"FakeFrag", 1);
+    a = bcm_var_step(v, &w->WrFakeFrag);
+    w->KFakeFrag[0] = v;
+    w->KFakeFrag[1] = (ULONG)a;
+    if (a != BCM_VAR_NONE) {
+        ULONG val = a == BCM_VAR_APPLY ? 1u : 0u;
+        LONG fw = 0;
+        NTSTATUS st = BcmBusIntIoctl(bus, BCM_C_SET_FAKEFRAG_IOCTL, TRUE, &val, &fw);
+        w->KFakeFrag[2] = WlanStatusWord(st, fw);
+        if (st == STATUS_SUCCESS && fw == 0 && a == BCM_VAR_APPLY)
+            w->KFakeFrag[7]++;
+        else if (a == BCM_VAR_APPLY)
+            w->WrFakeFrag = 0;
+    }
+    /* D5: brcmf_c_set_joinpref_default; the firmware's own join_pref is read once and is
+     * what a later 0 writes back */
+    v = all ? 1u : WlanReadVar(Device, L"JoinPrefDefault", 1);
+    if (w->JoinPrefFirstLen == 0xffffffffu) {
+        LONG fw = 0;
+        ULONG rl = 0;
+        if (BcmBusVarBuf(bus, "join_pref", FALSE, w->JoinPrefFirst, sizeof(w->JoinPrefFirst), &fw, &rl) ==
+                STATUS_SUCCESS && fw == 0)
+            w->JoinPrefFirstLen = rl < sizeof(w->JoinPrefFirst) ? rl : (ULONG)sizeof(w->JoinPrefFirst);
+        else
+            w->JoinPrefFirstLen = 0;                  /* unreadable: a restore is skipped */
+    }
+    a = bcm_var_step(v, &w->WrJoinPref);
+    w->KJoinPref[0] = v;
+    w->KJoinPref[1] = (ULONG)a;
+    if (a == BCM_VAR_RESTORE && w->JoinPrefFirstLen == 0) {
+        w->KJoinPref[1] = 3;
+    } else if (a != BCM_VAR_NONE) {
+        UCHAR jp[16];
+        ULONG len, rl = 0;
+        LONG fw = 0;
+        NTSTATUS st;
+        if (a == BCM_VAR_APPLY) {
+            len = (ULONG)bcm_join_pref_default(jp, sizeof(jp));
+        } else {
+            len = w->JoinPrefFirstLen;
+            RtlCopyMemory(jp, w->JoinPrefFirst, len);
+        }
+        st = BcmBusVarBuf(bus, "join_pref", TRUE, jp, len, &fw, &rl);
+        w->KJoinPref[2] = WlanStatusWord(st, fw);
+        if (st == STATUS_SUCCESS && fw == 0 && a == BCM_VAR_APPLY)
+            w->KJoinPref[7]++;
+        else if (a == BCM_VAR_APPLY)
+            w->WrJoinPref = 0;
+        fw = 0;
+        RtlZeroMemory(jp, sizeof(jp));
+        if (BcmBusVarBuf(bus, "join_pref", FALSE, jp, 4, &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 4)
+            w->KJoinPref[6] = (ULONG)jp[0] | (ULONG)jp[1] << 8 | (ULONG)jp[2] << 16 | (ULONG)jp[3] << 24;
+    }
+    /* D6: applied in WlanDoKeys after a group key */
+    w->VarWsecAfterGtk = all ? 1u : WlanReadVar(Device, L"WsecAfterGtk", 1);
+    w->KWsecGtk[0] = w->VarWsecAfterGtk;
+}
+
 /* 0.1.31.0: one bus u32 iovar variant at connect (macOS writes both after C_UP with no ring).
  * R: [0] key value  [1] first GET of this load  [2] its status  [3] GET at this connect
  *    [4] its status  [5] SET status (0xffffffff none)  [6] read-back  [7] its status
@@ -1270,6 +1445,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         if (w->VarFlPrioMap[9] == skips)              /* a skipped step changed nothing: keep */
             bus->FlowTidMode = tid ? 1 : 0;
     }
+    WlanBrcmfmacKeys(Device, w, bus);                 /* 0.1.33.0 */
     {
         /* 0.1.29.0 variant C (JoinPm): 2 = PM_FAST before the join, as brcmf_config_dongle
          * (cfg80211.c 8037-8038); 0 = CAM, written only to undo an earlier 2 so the
@@ -1427,6 +1603,14 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             InterlockedIncrement(&w->KeysDel);
         else if (st == NDIS_STATUS_SUCCESS)
             InterlockedIncrement(&w->KeysAdd);
+        if (!e->Delete && !e->HasPeer && st == NDIS_STATUS_SUCCESS && w->VarWsecAfterGtk == 1) {
+            /* 0.1.33.0 D6, brcmf_cfg80211_add_key for a non-ext key: GET wsec, SET wsec | AES */
+            ULONG ws = WlanGetU32(bus, "wsec");
+            w->KWsecGtk[1] = BCM_VAR_APPLY;
+            w->KWsecGtk[6] = ws;
+            if (ws != 0xffffffffu && WlanSetU32(bus, "wsec", ws | 0x4u, &w->KWsecGtk[2]))
+                w->KWsecGtk[7]++;
+        }
         else
             InterlockedIncrement(&w->KeysAddFail);
     }
@@ -2766,6 +2950,11 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
                 w->FlowBind[k][0] = 0;                /* BCM_DA_NONE, no create */
                 w->FlowBind[k][1] = 0x7fffffffu;      /* no LINK */
             }
+            for (k = 0; k < 8; k++) {                 /* 0.1.33.0: nothing attempted yet */
+                ULONG v = (k == 0 || k == 1 || k == 7) ? 0u : 0xffffffffu;
+                w->KRoam[k] = w->KWnm[k] = w->KArpNd[k] = w->KFakeFrag[k] = w->KJoinPref[k] = w->KWsecGtk[k] = v;
+            }
+            w->JoinPrefFirstLen = 0xffffffffu;
             for (k = 0; k < 12; k++)                  /* 0.1.31.0: nothing read or written yet */
                 w->VarFlPrioMap[k] = w->VarH2dIdx[k] = (k == 0 || k == 8 || k == 9 || k == 11) ? 0 : 0xffffffffu;
         }

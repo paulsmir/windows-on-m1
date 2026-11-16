@@ -225,4 +225,16 @@ size_t bcm_teardown_key_slots(int peer_present, uint32_t *slots, size_t cap);
  * (EXP2551: M1 at 94 ms, SET_SSID at 142 ms).  AUTH alone does not open it. */
 int bcm_rx_hold_opens(uint32_t event, uint32_t status, uint32_t flags);
 
+/* 0.1.33.0: brcmf_c_set_joinpref_default (common.c 81-101): two brcmf_join_pref_params
+ * {type, len, rssi_gain, band} = {RSSI_DELTA 4, 2, BRCMF_JOIN_PREF_RSSI_BOOST 8,
+ * WLC_BAND_5G 1}, {RSSI 1, 2, 0, 0}.  Returns 8, or 0 when cap is short. */
+size_t bcm_join_pref_default(uint8_t *out, size_t cap);
+/* 0.1.33.0 run-time variants: key 1 = apply (remembered), key 0 after an applied 1 =
+ * restore the earlier setting once, else none */
+enum { BCM_VAR_NONE = 0, BCM_VAR_APPLY = 1, BCM_VAR_RESTORE = 2 };
+int bcm_var_step(uint32_t key, uint32_t *written);
+/* 0.1.33.0: a firmware-initiated move while associated: 1 = a completed move (ROAM or
+ * REASSOC with status 0), 2 = an attempt (ROAM_PREP / ROAM_START), 0 = other */
+int bcm_fw_move_class(uint32_t ev, uint32_t status);
+
 #endif

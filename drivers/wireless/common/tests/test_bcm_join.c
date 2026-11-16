@@ -438,6 +438,25 @@ int main(void)
         assert(e.resets == 1);                    /* nothing pending: not counted */
     }
 
+    /* 0.1.33.0: brcmf_c_set_joinpref_default bytes; variant step (apply / restore / none);
+     * a firmware-initiated move counted as same or other BSS */
+    {
+        uint8_t jp[8], small[7];
+        uint32_t written = 0;
+        static const uint8_t want[8] = {4, 2, 8, 1, 1, 2, 0, 0};
+        assert(bcm_join_pref_default(jp, sizeof jp) == 8 && memcmp(jp, want, 8) == 0);
+        assert(bcm_join_pref_default(small, sizeof small) == 0);
+        assert(bcm_var_step(0, &written) == BCM_VAR_NONE && written == 0);
+        assert(bcm_var_step(1, &written) == BCM_VAR_APPLY && written == 1);
+        assert(bcm_var_step(1, &written) == BCM_VAR_APPLY && written == 1);
+        assert(bcm_var_step(0, &written) == BCM_VAR_RESTORE && written == 0);
+        assert(bcm_var_step(0, &written) == BCM_VAR_NONE);
+        assert(bcm_fw_move_class(BCM_E_ROAM, 0) == 1 && bcm_fw_move_class(BCM_E_REASSOC, 0) == 1);
+        assert(bcm_fw_move_class(BCM_E_ROAM, 1) == 0);               /* failed: no move */
+        assert(bcm_fw_move_class(BCM_E_ROAM_START, 0) == 2 && bcm_fw_move_class(BCM_E_ROAM_PREP, 0) == 2);
+        assert(bcm_fw_move_class(BCM_E_LINK, 0) == 0);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

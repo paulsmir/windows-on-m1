@@ -290,6 +290,7 @@ typedef struct BCM_BUS {
     volatile LONG RingStatusN;         /* MSGBUF_TYPE_RING_STATUS items, any D2H ring */
     volatile LONG RingStatusLast;      /* status << 16 | ring id of the last one */
     UCHAR FlowTidMode;                 /* 0.1.31.0: 1 = bus:fl_prio_map 1 applied (create tid per macOS) */
+    ULONG WnmBefore;                   /* 0.1.33.0: firmware wnm read at ScanPrepare (0xffffffff none) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;
@@ -504,7 +505,10 @@ NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw);
 /* 0.1.31.0: u32 iovar GET (Set FALSE, *Value out) or SET (*Value in); PASSIVE */
 NTSTATUS BcmBusVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set, _Inout_ ULONG *Value,
                       _Out_ LONG *Fw);
-BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx);  /* 0.1.31.0: any flowring slot not free */
+BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx);
+/* 0.1.33.0: buffer iovar GET (Set FALSE; *RespLen out) or SET; PASSIVE */
+NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
+                      _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen);  /* 0.1.31.0: any flowring slot not free */
 VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx);        /* 0.1.30.0: record the next escan */
 VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx);   /* 0.1.30.0: SCAN_COMPLETE indicated */
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
@@ -513,6 +517,7 @@ NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _In
 #define BCM_C_GET_SCAN_PASSIVE_TIME 257u   /* brcmf fwil.h */
 #define BCM_C_SET_SCAN_PASSIVE_TIME 258u
 #define BCM_C_SET_PM_IOCTL          86u
+#define BCM_C_SET_FAKEFRAG_IOCTL    219u   /* 0.1.33.0: BRCMF_C_SET_FAKEFRAG */
 NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req, _In_ ULONG ReqCap, _Out_ ULONG *ReqLen,
                         _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
                         _Out_ ULONG *Step, _Out_ LONG *Fw);

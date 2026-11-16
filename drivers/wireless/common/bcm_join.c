@@ -519,3 +519,34 @@ void bcm_eapol_reset(bcm_eapol_pend *p)
     p->pending = 0;
     p->resets++;
 }
+
+size_t bcm_join_pref_default(uint8_t *out, size_t cap)
+{
+    static const uint8_t jp[8] = {4u, 2u, 8u, 1u, 1u, 2u, 0u, 0u};
+    if (!out || cap < sizeof(jp))
+        return 0;
+    memcpy(out, jp, sizeof(jp));
+    return sizeof(jp);
+}
+
+int bcm_var_step(uint32_t key, uint32_t *written)
+{
+    if (key == 1u) {
+        *written = 1u;
+        return BCM_VAR_APPLY;
+    }
+    if (*written) {
+        *written = 0u;
+        return BCM_VAR_RESTORE;
+    }
+    return BCM_VAR_NONE;
+}
+
+int bcm_fw_move_class(uint32_t ev, uint32_t status)
+{
+    if ((ev == BCM_E_ROAM || ev == BCM_E_REASSOC) && status == 0u)
+        return 1;
+    if (ev == BCM_E_ROAM_PREP || ev == BCM_E_ROAM_START)
+        return 2;
+    return 0;
+}
