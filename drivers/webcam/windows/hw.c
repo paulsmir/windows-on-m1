@@ -294,12 +294,13 @@ static VOID ServiceTerminal(PAISP_DEVICE Dev)
     }
 }
 
-/* SHAREDMALLOC needs contiguous allocations: PASSIVE_LEVEL only. */
+/* SHAREDMALLOC needs contiguous allocations: at most APC_LEVEL (called with
+ * the command fast mutex held or from the PASSIVE work item). */
 static VOID ServiceSharedMalloc(PAISP_DEVICE Dev)
 {
     struct aisp_ring *r = &Dev->Boot.chans.ring[AISP_CHAN_SHAREDMALLOC];
     struct aisp_msg req, rsp;
-    PAGED_CODE();
+    NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     while (ReadSlot(Dev, r, r->cursor, &req) && aisp_t2h_pending(&req)) {
         struct aisp_sm_request sm;
         if (aisp_sm_decode(&req, &sm) != AISP_OK)
@@ -509,7 +510,7 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
 {
     PAISP_DEVICE Dev = Context;
     UNREFERENCED_PARAMETER(Interrupt);
-    if (Dev->Boot.phase != AISP_PHASE_READY)
+    if (Dev == NULL || Dev->Boot.phase != AISP_PHASE_READY)
         return FALSE;
     ULONG pending = OpRead32(Dev, Dev->Soc->reg.mbox_irq_status);
     if (pending == 0)
@@ -652,6 +653,8 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
     PAISP_DEVICE Dev = Context;
     UNREFERENCED_PARAMETER(DeviceObject);
+    if (Dev == NULL)
+        return;
     InterlockedExchange(&Dev->ServiceQueued, 0);
     if (Dev->Boot.phase != AISP_PHASE_READY)
         return;

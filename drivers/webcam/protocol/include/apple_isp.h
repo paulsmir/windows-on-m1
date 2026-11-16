@@ -27,9 +27,7 @@
 #ifndef APPLE_ISP_H
 #define APPLE_ISP_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "aisp_types.h"
 
 /* ------------------------------------------------ generic PMGR word -- */
 /* PMGR power-state word: TARGET[3:0], ACTUAL[7:4] (m1n1 src/pmgr.c). */

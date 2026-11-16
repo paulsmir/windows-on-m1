@@ -1,7 +1,7 @@
 #ifndef AISP_INTERNAL_H
 #define AISP_INTERNAL_H
 
-#include <stdint.h>
+#include "aisp_types.h"
 
 void aisp_put32(uint8_t *p, uint32_t v);
 void aisp_put64(uint8_t *p, uint64_t v);

@@ -7,7 +7,7 @@ param(
 # installs, or contacts a device (same contract as AppleAns build-offline.ps1).
 $ErrorActionPreference = 'Stop'
 $kit = '10.0.26100.0'
-foreach ($h in @('km\ntddk.h', 'shared\ks.h', 'shared\ksmedia.h', 'km\acpiioct.h')) {
+foreach ($h in @('km\ntddk.h', 'shared\ks.h', 'shared\ksmedia.h', 'shared\acpiioct.h')) {
     if (-not (Test-Path (Join-Path $WdkRoot "Include\$kit\$h"))) { throw "Pinned WDK $kit header $h is missing" }
 }
 if ([string]::IsNullOrWhiteSpace($VisualStudioRoot)) {

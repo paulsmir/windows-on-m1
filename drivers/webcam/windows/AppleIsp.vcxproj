@@ -39,7 +39,7 @@
       <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><AdditionalDependencies>ks.lib;ksguid.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
-    <Inf><TimeStamp>0.1.0.0</TimeStamp></Inf>
+    <Inf><TimeStamp>0.1.$(AppleIspStage).0</TimeStamp></Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
@@ -50,11 +50,13 @@
     <ClCompile Include="..\protocol\src\aisp_cmd.c" />
     <ClCompile Include="..\protocol\src\aisp_boot.c" />
     <ClCompile Include="..\protocol\src\aisp_fwabi.c" />
+    <ClCompile Include="..\protocol\src\aisp_dart_tables.c" />
     <ClCompile Include="..\protocol\src\aisp_machine.c" />
     <ClCompile Include="..\protocol\src\aisp_soc_tables.c" />
     <ClCompile Include="..\protocol\src\aisp_sensor_tables.c" />
     <ClInclude Include="appleisp.h" />
     <ClInclude Include="..\protocol\include\apple_isp.h" />
+    <ClInclude Include="..\protocol\include\aisp_types.h" />
     <Inf Include="AppleIsp.inf" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
