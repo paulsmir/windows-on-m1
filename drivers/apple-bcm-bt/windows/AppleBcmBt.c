@@ -367,7 +367,7 @@ static NTSTATUS BtLoadVerified(_In_ PBT_DEV Ctx, _In_ PCWSTR PathParam, _In_ PCW
     PUCHAR path = NULL, hash = NULL, board = NULL;
     ULONG pathLen = 0, hashLen = 0, boardLen = 0, i;
     char base[160], brd[32];
-    PCWSTR w, slash;
+    PCWSTR w;
     NTSTATUS st;
     ULONG verdict = 0;   /* 1 name, 2 hash: bits that passed */
 
@@ -384,17 +384,21 @@ static NTSTATUS BtLoadVerified(_In_ PBT_DEV Ctx, _In_ PCWSTR PathParam, _In_ PCW
         goto out;
 
     /* base name and board as ASCII for the common name check */
-    w = (PCWSTR)path;
-    slash = w;
-    for (i = 0; i < pathLen / sizeof(WCHAR) && w[i]; i++)
-        if (w[i] == L'\\')
-            slash = w + i + 1;
-    for (i = 0; i + 1 < sizeof(base) && slash[i]; i++)
-        base[i] = (slash[i] < 0x80) ? (char)slash[i] : '?';
-    base[i] = 0;
-    for (i = 0; i + 1 < sizeof(brd) && i < boardLen / sizeof(WCHAR) && ((PCWSTR)board)[i]; i++)
-        brd[i] = (((PCWSTR)board)[i] < 0x80) ? (char)((PCWSTR)board)[i] : '?';
-    brd[i] = 0;
+    {
+        ULONG wn = pathLen / sizeof(WCHAR), start = 0, j;
+        PCWSTR bw = (PCWSTR)board;
+        w = (PCWSTR)path;
+        for (i = 0; i < wn && w[i]; i++)
+            if (w[i] == L'\\')
+                start = i + 1;
+        for (j = 0, i = start; i < wn && w[i] && j + 1 < sizeof(base); i++, j++)
+            base[j] = (w[i] < 0x80) ? (char)w[i] : '?';
+        base[j] = 0;
+        wn = boardLen / sizeof(WCHAR);
+        for (j = 0; j < wn && bw[j] && j + 1 < sizeof(brd); j++)
+            brd[j] = (bw[j] < 0x80) ? (char)bw[j] : '?';
+        brd[j] = 0;
+    }
     if (bcmbt_fw_name_matches(base, Ctx->Chip->id, Ctx->Otp.stepping, brd, Ctx->Otp.vendor, Ext) != BCMBT_OK) {
         st = STATUS_OBJECT_NAME_NOT_FOUND;
         goto out;
