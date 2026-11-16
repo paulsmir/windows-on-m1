@@ -83,7 +83,7 @@ typedef struct BT_DEV {
     ULONGLONG CbLa;
     bcmbt_mem_plan Plan;
     bcmbt_rings Rings;
-    BOOLEAN RingsOpen, Booted;
+    BOOLEAN RingsOpen, Booted, MasterOn;
 
     WDFSPINLOCK Lock;          /* rings, FIFOs, counters */
     WDFTIMER Timer;
@@ -254,6 +254,8 @@ static VOID BtCommand(_In_ PBT_DEV Ctx, _In_ BOOLEAN Master)
     else
         cmd = (USHORT)(cmd & ~PCI_CMD_BUS_MASTER);
     (VOID)BtCfgWrite16(Ctx, PCI_CFG_COMMAND, cmd);
+    if (Master)
+        Ctx->MasterOn = TRUE;   /* cleared only by teardown, after FLR */
     BtReceipt(Ctx->Device, L"PciCommand", BtCfgRead(Ctx, PCI_CFG_COMMAND, 2));
 }
 
@@ -573,7 +575,8 @@ static NTSTATUS BtDmaSetup(_In_ PBT_DEV Ctx)
     if (bcmbt_mem_plan_make(bcmbt_layout_v1(), &Ctx->Plan) != BCMBT_OK)
         return STATUS_INTERNAL_ERROR;
     WdfDeviceSetAlignmentRequirement(Ctx->Device, BCMBT_MEM_ALIGN - 1);
-    WDF_DMA_ENABLER_CONFIG_INIT(&cfg, WdfDmaProfileScatterGather, BCMBT_HCI_MAX_ACL);
+    /* 32-bit packet profile, as AppleBcmWlan (hardware-proven common buffers in the window) */
+    WDF_DMA_ENABLER_CONFIG_INIT(&cfg, WdfDmaProfilePacket, Ctx->Plan.total);
     st = WdfDmaEnablerCreate(Ctx->Device, &cfg, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Dma);
     if (NT_SUCCESS(st))
         st = WdfCommonBufferCreate(Ctx->Dma, Ctx->Plan.total, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Cb);
@@ -638,7 +641,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
         return st;
     }
     BtReached(Ctx, BTS_DMA);
-    st = BtDmaSetup(Ctx);
+    st = Ctx->Cb ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;   /* BtDmaSetup ran in PrepareHardware */
     if (NT_SUCCESS(st))
         st = WdfCommonBufferCreate(Ctx->Dma, fwLen, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->FwCb);
     if (NT_SUCCESS(st)) {
@@ -1255,6 +1258,12 @@ static NTSTATUS BtPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDF
     BtCommand(ctx, FALSE);
     if (ctx->Stage >= 2)
         st = BtStage2(ctx);
+    if (NT_SUCCESS(st) && ctx->Stage >= 3 && !ctx->Failed) {
+        /* PrepareHardware, as AppleBcmWlan: enabler + common buffer + window check */
+        st = BtDmaSetup(ctx);
+        if (!NT_SUCCESS(st))
+            BtFail(ctx, BTS_DMA, st);
+    }
     /* A failed bring-up step leaves the devnode started with receipts readable: the
      * checkpoint is the receipt, not a Code 10. */
     return STATUS_SUCCESS;
@@ -1266,12 +1275,16 @@ static VOID BtTeardown(_In_ PBT_DEV Ctx)
         WdfTimerStop(Ctx->Timer, TRUE);
         Ctx->TimerOn = FALSE;
     }
-    if (Ctx->Booted && Ctx->Bar0) {
-        BtCommand(Ctx, FALSE);   /* no DMA after this point */
+    /* Whenever bus mastering was ever enabled (boot may have failed half way and the
+     * firmware may still run): no DMA after this point, then FLR, and only then may the
+     * caller free the DMA memory. */
+    if (Ctx->MasterOn && Ctx->HaveBus) {
+        BtCommand(Ctx, FALSE);
         Ctx->RingsOpen = FALSE;
         Ctx->Booted = FALSE;
         if (Ctx->FlrMode)
             (VOID)BtFlr(Ctx);    /* leave the chip in ROM state for the next start */
+        Ctx->MasterOn = FALSE;
     }
 }
 
