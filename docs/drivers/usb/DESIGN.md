@@ -581,6 +581,41 @@ bench input and network.  Also open: Mu's DWC3 soft reset pulses `GUSB3PIPECTL.P
 with the ATC PHY already in USB3+DP — not covered by the Asahi sequence; to be observed
 in the first guest step.
 
+## 9d. Executor and guest interface building blocks (night 2026-11-17)
+
+Everything below is host-tested and not linked into the hypervisor yet (m1n1 `usb/port-dev`).
+
+* **`hv_mmio_seq`** (`6577aacf`): a bring-up is recorded as WRITE / MASK (read-modify-write
+  at replay time) / DELAY / POLL operations and replayed from `hv_tick` with a per-call
+  register-access budget; delays are deadlines, polls are re-checked on later calls, a
+  poll timeout stops before any later write.  This is how the runtime rule (9b) is kept
+  for sequences that are blocking in Linux (`udelay`, `readl_poll_timeout`).
+* **`hv_usb_dwc3_seq`** (`5a550108`): DWC3 core init (host) / exit as recordings: device-side
+  soft reset (bounded poll), GCTL setup, Apple CIO registers, PRTCAP host, SUSPHY — order of
+  Asahi `dwc3_apple_init`; the xHCI block is reset by the guest's xHCI driver (HCRST).
+* **ATC PHY recording — request to TBX (owner of `atcphy.c`)**: all 18 `readl_poll_timeout`
+  conditions in the import are `reg & BIT` or `!(reg & BIT)`, i.e. mask/value polls, but the
+  macro takes an arbitrary C expression and cannot be recorded.  Proposed mechanical change:
+  `atcphy_poll_bits(addr, mask, set_or_clear, sleep_us, timeout_us)` at those 18 sites, plus a
+  compat mode in which `writel`/`mask32`/`set32`/`clear32`/`udelay`/`atcphy_poll_bits` record
+  into an `hv_mmio_seq` (direct `readl` stays a live read; 5 sites).  Until then the PHY
+  steps can only run pre-guest (cold plug) or blocking, which the runtime rule forbids.
+* **`hv_usb_mailbox`** (`174bc361`): the 5.4 register model as code (refusal codes, plan
+  mismatch, reason 4 = boot, epoch after guest reset, level line while EVENT_SEQ != ACK_SEQ).
+* **ACPI generator** `tools/usb/gen_usb_acpi.py` (root `6b7ac0e8`): one `APPL0007` device per
+  guest port from the machine contract; `_CRS` order [xHCI window, xHCI interrupt, mailbox
+  window, mailbox interrupt] is the contract with the port driver; mailbox IPA and GSIV are
+  m1n1 launch-contract parameters (not chosen yet); `iasl` compiles it clean.
+* **`AppleTypeCPort`** (root `755fef1e`, `drivers/apple-typec/`): KMDF + UrsCx source for the
+  EL2-managed mode (P4); KMDF-independent logic host-tested; mailbox ABI header checked
+  against m1n1 by `tests/test_apple_typec.py`.  Not compiled (builder copy needs the user's
+  permission); INF host-child `Include`/`Needs` section names of `usbxhci.inf` are open.
+
+Still to integrate for an image (P3/P4): the per-port glue (observer snapshot → policy →
+plan → mailbox; mailbox trap via `hv_map_hook` on a 16 KiB page; virtual SPI injection for
+the mailbox line; executor driving `hv_mmio_seq` recordings per step), and the choice of
+mailbox IPA and GSIV in the m1n1 launch contract.
+
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
 Rule applied to everything new and to existing code when touched: no machine or SoC
