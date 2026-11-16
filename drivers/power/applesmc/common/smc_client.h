@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef APPLE_SMC_CLIENT_H
+#define APPLE_SMC_CLIENT_H
+/*
+ * Polled SMC client: ASC mailbox I/O + RTKit state machine + SMC commands + battery poll.
+ * Mailbox layout: m1n1 src/asc.c (MIT, this tree): A2I_CONTROL 0x110 (bit16 FULL),
+ * I2A_CONTROL 0x114 (bit17 EMPTY), A2I SEND0/1 0x800/0x808, I2A RECV0/1 0x830/0x838,
+ * msg1 = endpoint. Register access, the shared buffer and time come from the platform
+ * (KMDF glue or the host test simulator). v1 never builds a key write (smc_policy_read_only).
+ */
+#include "smc_proto.h"
+#include "smc_rtkit.h"
+#include "smc_battery.h"
+#include "smc_events.h"
+
+#define SMC_MBOX_A2I_CONTROL 0x110u
+#define SMC_MBOX_I2A_CONTROL 0x114u
+#define SMC_MBOX_FULL (1u << 16)
+#define SMC_MBOX_EMPTY (1u << 17)
+#define SMC_MBOX_A2I_SEND0 0x800u
+#define SMC_MBOX_A2I_SEND1 0x808u
+#define SMC_MBOX_I2A_RECV0 0x830u
+#define SMC_MBOX_I2A_RECV1 0x838u
+
+struct smc_platform {
+    void *ctx;
+    smc_u32 (*read32)(void *ctx, smc_u32 off);
+    smc_u64 (*read64)(void *ctx, smc_u32 off);
+    void (*write64)(void *ctx, smc_u32 off, smc_u64 v);
+    /* Copies len bytes from the shared buffer (SRAM PA `pa`) into buf. */
+    void (*shmem_read)(void *ctx, smc_u64 pa, smc_u8 *buf, smc_u32 len);
+    smc_u64 (*now_us)(void *ctx);
+    void (*stall_us)(void *ctx, smc_u32 us);
+};
+
+#define SMC_EVENT_RING 16u
+struct smc_client_stats {
+    smc_u32 commands, timeouts, errors, id_mismatch, mbox_full, notifications, events_dropped;
+    smc_u32 keys_checked, keys_usable, keys_mismatch;
+};
+
+struct smc_client {
+    struct smc_platform p;
+    struct rtk_state rtk;
+    struct smc_ids ids;
+    const struct smc_write_policy *policy;
+    smc_u32 cmd_timeout_us;
+    struct smc_client_stats stats;
+    smc_u32 ev[SMC_EVENT_RING];
+    smc_u32 ev_head, ev_count;
+    smc_u64 reply;               /* last SMC command reply (one command outstanding) */
+    smc_u8 reply_valid;
+    smc_u8 consecutive_timeouts;
+    /* battery key probe */
+    smc_u32 battery_usable;      /* bit per enum smc_bkey */
+    smc_u8 bcf0_size;
+    smc_u32 key_count;
+};
+
+void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64 sram_base,
+                     smc_u64 sram_size);
+/* Wake the SMC and wait for the shared buffer. SMC_OK when RTK_READY. */
+enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us);
+enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, smc_u32 size);
+enum smc_status smc_client_key_info(struct smc_client *c, smc_key key, struct smc_key_info *info);
+enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count);
+/* Drain pending mailbox messages (system endpoints, notifications). */
+void smc_client_service(struct smc_client *c, smc_u32 budget);
+int smc_client_pop_event(struct smc_client *c, smc_u32 *id);
+enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 timeout_us);
+
+/* GET_KEY_INFO for every battery key once; fills battery_usable and bcf0_size. */
+enum smc_status smc_client_probe_battery(struct smc_client *c);
+/* Read every usable battery key into raw (raw->present marks what was read). */
+enum smc_status smc_client_poll_battery(struct smc_client *c, struct smc_battery_raw *raw);
+
+#endif

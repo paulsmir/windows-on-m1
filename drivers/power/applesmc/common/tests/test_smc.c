@@ -1,0 +1,566 @@
+/* SPDX-License-Identifier: MIT */
+/* Host tests for the AppleSmc common core (PWR1_DESIGN.md sections 1-3). */
+#include "../smc_proto.h"
+#include "../smc_value.h"
+#include "../smc_battery.h"
+#include "../smc_events.h"
+#include "../smc_rtkit.h"
+#include "../smc_client.h"
+#include "sim_smc.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(c)                                                                 \
+    do {                                                                         \
+        if (!(c)) {                                                              \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); \
+            failures++;                                                          \
+        }                                                                        \
+    } while (0)
+
+#define SRAM_BASE 0x23fe00000ull
+#define SRAM_SIZE 0x100000ull
+
+static void test_keys(void)
+{
+    char s[5];
+    CHECK(smc_key_from_str("NTAP") == 0x4e544150u); /* Asahi macsmc.h example */
+    CHECK(SMC_KEY4('N', 'T', 'A', 'P') == 0x4e544150u);
+    smc_key_to_str(smc_key_from_str("AC-i"), s);
+    CHECK(strcmp(s, "AC-i") == 0);
+    CHECK(smc_key_from_str("AB\x01Z") == 0);
+    CHECK(smc_key_from_str("ab") == 0);
+    CHECK(smc_key_from_index_reply(0x50415441u) == 0x41544150u);
+    smc_key_to_str(0x41000042u, s);
+    CHECK(strcmp(s, "A??B") == 0);
+}
+
+static void test_messages(void)
+{
+    smc_u64 m = smc_msg_read(5, smc_key_from_str("B0AV"), 2);
+    CHECK(smc_msg_cmd(m) == SMC_MSG_READ_KEY);
+    CHECK(smc_msg_id(m) == 5);
+    CHECK(smc_msg_size(m) == 2);
+    CHECK(smc_msg_wsize(m) == 0);
+    CHECK(smc_msg_arg(m) == smc_key_from_str("B0AV"));
+    CHECK(smc_msg_read(0, 1, 0) == 0);
+    CHECK(smc_msg_read(0, 1, 256) == 0);
+    CHECK(smc_msg_read(16, 1, 2) == 0);
+    CHECK(smc_msg_initialize(0) == 0x17u);
+    m = smc_msg_key_by_index(3, 7);
+    CHECK(smc_msg_cmd(m) == SMC_MSG_GET_KEY_BY_INDEX && smc_msg_arg(m) == 7 && smc_msg_id(m) == 3);
+}
+
+/* Safety invariant (PWR1 3.3): the v1 policy can never produce a key write. */
+static void test_write_policy(void)
+{
+    static const char *keys[] = { "NTAP", "CHTE", "CH0C", "CH0I", "CH0K", "CH0B", "CHWA",
+                                  "CHLS", "MBSE", "gP0d", "B0AV" };
+    smc_key allow[1];
+    struct smc_write_policy one = { allow, 1 };
+    enum smc_status st;
+    size_t i;
+    for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        smc_key k = smc_key_from_str(keys[i]);
+        CHECK(!smc_policy_allows(&smc_policy_read_only, k));
+        CHECK(smc_msg_write(&smc_policy_read_only, 1, k, 1, &st) == 0 && st == SMC_E_POLICY);
+        CHECK(smc_msg_rw(&smc_policy_read_only, 1, k, 1, 1, &st) == 0 && st == SMC_E_POLICY);
+    }
+    CHECK(smc_policy_read_only.count == 0);
+    /* a non-empty policy is honoured exactly */
+    allow[0] = smc_key_from_str("NTAP");
+    CHECK(smc_msg_write(&one, 2, allow[0], 1, &st) != 0 && st == SMC_OK);
+    CHECK(smc_msg_write(&one, 2, smc_key_from_str("CHWA"), 1, &st) == 0 && st == SMC_E_POLICY);
+    CHECK(smc_msg_write(&one, 2, allow[0], 0, &st) == 0 && st == SMC_E_INVAL);
+}
+
+static void test_reply(void)
+{
+    smc_u8 d[4] = { 0 };
+    smc_u64 ok = 0 | (3ull << 12) | (2ull << 16) | (0x30a2ull << 32);
+    CHECK(smc_reply_check(ok, 3, 2, d, 4) == SMC_OK && d[0] == 0xa2 && d[1] == 0x30);
+    CHECK(smc_reply_check(ok, 4, 2, d, 4) == SMC_E_ID);
+    CHECK(smc_reply_check(ok, 3, 4, d, 4) == SMC_E_SIZE);
+    CHECK(smc_reply_check(ok | 0x84u, 3, 2, d, 4) == SMC_E_RESULT);
+    CHECK(smc_reply_check(0x18u | (0x72010101ull << 32), 3, 2, d, 4) == SMC_E_NOT_REPLY);
+    CHECK(smc_reply_check(ok, 3, 2, d, 1) == SMC_E_INVAL);
+    /* bits [31:24] are not part of the size (Asahi field width) */
+    CHECK(smc_reply_check(ok | (0x55ull << 24), 3, 2, d, 4) == SMC_OK);
+}
+
+static void test_ids(void)
+{
+    struct smc_ids ids = { 1, 0 };
+    smc_u8 id, seen[16] = { 0 };
+    int i;
+    for (i = 0; i < 16; i++) {
+        CHECK(smc_id_alloc(&ids, &id));
+        CHECK(!seen[id]);
+        seen[id] = 1;
+    }
+    CHECK(!smc_id_alloc(&ids, &id));
+    smc_id_release(&ids, 9);
+    CHECK(smc_id_alloc(&ids, &id) && id == 9);
+}
+
+static smc_u32 fbits(float f)
+{
+    smc_u32 b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+
+static void test_float(void)
+{
+    static const float vals[] = { 0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 3.75f, 12.345f, -7.8125f,
+                                  1e-3f, 1e-20f, 65535.9f, 2147483.0f, 1e9f, -1e9f, 3.4e38f,
+                                  1.17549435e-38f, 1.0e-45f, 123456.789f };
+    static const smc_s32 scales[] = { 1, 10, 1000, 1000000 };
+    size_t i, j;
+    smc_s32 out;
+    for (i = 0; i < sizeof(vals) / sizeof(vals[0]); i++)
+        for (j = 0; j < sizeof(scales) / sizeof(scales[0]); j++) {
+            double want = (double)vals[i] * scales[j];
+            double t = want < 0 ? ceil(want) : floor(want);
+            if (t > 2147483647.0)
+                t = 2147483647.0;
+            if (t < -2147483648.0)
+                t = -2147483648.0;
+            CHECK(smc_f32_scaled(fbits(vals[i]), scales[j], &out) == SMC_OK);
+            if ((double)out != t)
+                fprintf(stderr, "float %g * %d: got %d want %.0f\n", vals[i], scales[j], out, t);
+            CHECK((double)out == t);
+        }
+    CHECK(smc_f32_scaled(0x7f800000u, 1, &out) == SMC_OK && out == 2147483647);
+    CHECK(smc_f32_scaled(0xff800000u, 1, &out) == SMC_OK && out == (-2147483647 - 1));
+    CHECK(smc_f32_scaled(0x7fc00000u, 1, &out) == SMC_E_INVAL);
+    CHECK(smc_f32_scaled(fbits(1.0f), 0, &out) == SMC_E_INVAL);
+    /* randomized against the host FPU */
+    srand(1234);
+    for (i = 0; i < 200000; i++) {
+        smc_u32 b = ((smc_u32)rand() << 16) ^ (smc_u32)rand();
+        float f;
+        double want, t;
+        memcpy(&f, &b, 4);
+        if (isnan(f))
+            continue;
+        want = (double)f * 1000.0;
+        t = want < 0 ? ceil(want) : floor(want);
+        if (t > 2147483647.0)
+            t = 2147483647.0;
+        if (t < -2147483648.0)
+            t = -2147483648.0;
+        CHECK(smc_f32_scaled(b, 1000, &out) == SMC_OK);
+        if ((double)out != t) {
+            fprintf(stderr, "random 0x%08x: got %d want %.0f\n", b, out, t);
+            failures++;
+            break;
+        }
+    }
+}
+
+static void test_decode(void)
+{
+    smc_u8 b[8] = { 0xff, 0xfe, 0, 0, 0, 0, 0, 0x80 };
+    smc_s64 s;
+    smc_u64 u;
+    CHECK(smc_decode_s(b, 2, &s) == SMC_OK && s == -257);
+    CHECK(smc_decode_s(b, 1, &s) == SMC_OK && s == -1);
+    CHECK(smc_decode_u(b, 2, &u) == SMC_OK && u == 0xfeffu);
+    CHECK(smc_decode_u(b, 3, &u) == SMC_E_INVAL);
+    CHECK(smc_decode_s(b, 8, &s) == SMC_OK && s < 0);
+}
+
+static void put(struct smc_battery_raw *r, enum smc_bkey k, smc_s64 v)
+{
+    r->v[k] = v;
+    r->present |= 1u << k;
+}
+
+static void base_battery(struct smc_battery_raw *r, int on_ac)
+{
+    memset(r, 0, sizeof(*r));
+    r->bcf0_size = 1;
+    put(r, SMC_BK_B0AV, 12450);
+    put(r, SMC_BK_B0AC, on_ac ? 1500 : -800);
+    put(r, SMC_BK_B0AP, on_ac ? 18000 : -9960);
+    put(r, SMC_BK_BUIC, 50);
+    put(r, SMC_BK_B0RM, 2100);
+    put(r, SMC_BK_B0FC, 4200);
+    put(r, SMC_BK_B0DC, 4380);
+    put(r, SMC_BK_B0AT, 3031);
+    put(r, SMC_BK_B0CT, 123);
+    put(r, SMC_BK_B0TE, 300);
+    put(r, SMC_BK_BNCB, 3);
+    put(r, SMC_BK_BITV, 9000);
+    put(r, SMC_BK_BBAD, 0);
+    put(r, SMC_BK_BSFC, 0);
+    put(r, SMC_BK_BCF0, 0);
+    put(r, SMC_BK_CHCE, on_ac);
+    put(r, SMC_BK_CHCC, on_ac);
+    put(r, SMC_BK_CHIS, on_ac);
+    put(r, SMC_BK_CHNC, 0);
+    put(r, SMC_BK_CH0R, 0);
+}
+
+static void test_battery(void)
+{
+    struct smc_battery_raw r;
+    struct smc_battery_view v, w;
+
+    /* on battery */
+    base_battery(&r, 0);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_DISCHARGING);
+    CHECK(v.power_state == SMC_BATT_DISCHARGING);
+    CHECK(v.capabilities == SMC_BATT_SYSTEM_BATTERY);
+    CHECK(v.designed_capacity == 4380u * 11400u / 1000u); /* 49932 mWh: J313 label 49.9 Wh */
+    CHECK(v.full_charged_capacity == 47880u);
+    CHECK(v.capacity == 23940u);
+    CHECK(v.voltage == 12450u);
+    CHECK(v.rate == -9960);
+    CHECK(v.temperature_dK == 3031u);
+    CHECK(v.estimated_time_s == 300u * 60u);
+    CHECK(v.cycle_count == 123u && v.percent == 50 && v.healthy);
+
+    /* rate sign follows the state, not the SMC sign convention */
+    put(&r, SMC_BK_B0AP, 9960);
+    smc_battery_derive(&r, &w);
+    CHECK(w.rate == -9960);
+
+    /* charging on AC */
+    base_battery(&r, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_CHARGING);
+    CHECK(v.power_state == (SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING));
+    CHECK(v.rate == 18000);
+    CHECK(v.estimated_time_s == SMC_BATT_UNKNOWN_TIME);
+    put(&r, SMC_BK_B0AP, -18000);
+    smc_battery_derive(&r, &w);
+    CHECK(w.rate == 18000);
+
+    /* full */
+    put(&r, SMC_BK_BSFC, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_FULL && v.power_state == SMC_BATT_POWER_ON_LINE && v.rate == 0);
+
+    /* inhibited by the 80 % limit: on AC, not charging */
+    base_battery(&r, 1);
+    put(&r, SMC_BK_BUIC, 80);
+    put(&r, SMC_BK_CHWA, 1);
+    put(&r, SMC_BK_CHNC, 1ll << 24);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_NOT_CHARGING && v.charge_limit_pct == 80);
+    CHECK(v.power_state == SMC_BATT_POWER_ON_LINE && v.rate == 0);
+    /* BMS busy alone counts as charging when not limited */
+    put(&r, SMC_BK_BUIC, 50);
+    put(&r, SMC_BK_CHNC, 1ll << 23);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_CHARGING);
+    /* power input inhibited (CH0R low flags) -> discharging even on AC */
+    put(&r, SMC_BK_CH0R, 1 << 4);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_DISCHARGING && (v.power_state & SMC_BATT_POWER_ON_LINE));
+    /* ... except BMS busy */
+    put(&r, SMC_BK_CH0R, 1 << 8);
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_CHARGING);
+
+    /* critical by BCF0 and by voltage below BITV */
+    base_battery(&r, 0);
+    put(&r, SMC_BK_BCF0, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.power_state & SMC_BATT_CRITICAL);
+    base_battery(&r, 0);
+    put(&r, SMC_BK_B0AV, 8999);
+    smc_battery_derive(&r, &v);
+    CHECK(v.power_state & SMC_BATT_CRITICAL);
+
+    /* B0RM byte order chosen by the BCF0 size; unknown layout -> relative, never guessed */
+    base_battery(&r, 0);
+    r.bcf0_size = 4;
+    put(&r, SMC_BK_B0RM, 0x3408); /* 0x0834 = 2100 big-endian on the wire */
+    smc_battery_derive(&r, &v);
+    CHECK(v.capacity == 23940u);
+    r.bcf0_size = 0;
+    smc_battery_derive(&r, &v);
+    CHECK(v.capabilities & SMC_BATT_CAPACITY_RELATIVE);
+    CHECK(v.capacity == 50u && v.full_charged_capacity == 100u);
+
+    /* no cell count -> relative */
+    base_battery(&r, 0);
+    r.present &= ~(1u << SMC_BK_BNCB);
+    smc_battery_derive(&r, &v);
+    CHECK((v.capabilities & SMC_BATT_CAPACITY_RELATIVE) && v.capacity == 50u);
+
+    /* nothing known -> unknown everything, no invented values */
+    memset(&r, 0, sizeof(r));
+    smc_battery_derive(&r, &v);
+    CHECK(v.state == SMC_CHG_UNKNOWN && v.voltage == SMC_BATT_UNKNOWN_VOLTAGE);
+    CHECK(v.capacity == SMC_BATT_UNKNOWN_CAPACITY && v.rate == (smc_s32)SMC_BATT_UNKNOWN_RATE);
+    CHECK(v.power_state == 0 && v.temperature_dK == 0);
+
+    /* change detection */
+    base_battery(&r, 0);
+    smc_battery_derive(&r, &v);
+    w = v;
+    CHECK(!smc_battery_status_changed(&v, &w));
+    w.capacity = v.capacity - 100u; /* < 1 % of 47880 */
+    CHECK(!smc_battery_status_changed(&v, &w));
+    w.capacity = v.capacity - 479u;
+    CHECK(smc_battery_status_changed(&v, &w));
+    w = v;
+    w.power_state |= SMC_BATT_POWER_ON_LINE;
+    CHECK(smc_battery_status_changed(&v, &w));
+
+    /* manufacture date */
+    {
+        smc_u16 y;
+        smc_u8 mo, d;
+        CHECK(smc_battery_parse_date("280615", 6, &y, &mo, &d) && y == 2020 && mo == 6 && d == 15);
+        CHECK(!smc_battery_parse_date("28061", 5, &y, &mo, &d));
+        CHECK(!smc_battery_parse_date("281315", 6, &y, &mo, &d));
+    }
+
+    /* store rejects a payload of the wrong size */
+    memset(&r, 0, sizeof(r));
+    {
+        smc_u8 p[4] = { 1, 2, 3, 4 };
+        CHECK(smc_battery_store(&r, SMC_BK_B0AV, p, 4) == SMC_E_SIZE);
+        CHECK(smc_battery_store(&r, SMC_BK_BCF0, p, 1) == SMC_E_SIZE); /* layout unknown */
+        r.bcf0_size = 4;
+        CHECK(smc_battery_store(&r, SMC_BK_BCF0, p, 4) == SMC_OK && r.v[SMC_BK_BCF0] == 0x04030201);
+        CHECK(smc_battery_store(&r, SMC_BK_B0AC, (const smc_u8 *)"\x00\x80", 2) == SMC_OK &&
+              r.v[SMC_BK_B0AC] == -32768);
+    }
+}
+
+static void test_events(void)
+{
+    struct smc_event e;
+    struct smc_lid_tracker t = { 0, 0 };
+    smc_event_decode(0x72010601u, &e);
+    CHECK(e.kind == SMC_EV_POWER_BUTTON && e.pressed == 1);
+    smc_event_decode(0x72010100u, &e);
+    CHECK(e.kind == SMC_EV_POWER_BUTTON && e.pressed == 0);
+    smc_event_decode(0x7201fe01u, &e);
+    CHECK(e.kind == SMC_EV_POWER_HELD_SHORT);
+    smc_event_decode(0x72010001u, &e);
+    CHECK(e.kind == SMC_EV_POWER_HELD_LONG && e.pressed);
+    smc_event_decode(0x72030100u, &e);
+    CHECK(e.kind == SMC_EV_LID && e.lid_closed);
+    smc_event_decode(0x72030000u, &e);
+    CHECK(e.kind == SMC_EV_LID && !e.lid_closed);
+    smc_event_decode(0x71010123u, &e);
+    CHECK(e.kind == SMC_EV_SUPPLY_CHANGED);
+    smc_event_decode(0x71060001u, &e);
+    CHECK(e.kind == SMC_EV_SUPPLY_CHANGED);
+    smc_event_decode(0x71130002u, &e);
+    CHECK(e.kind == SMC_EV_SUPPLY_CHANGED);
+    smc_event_decode(0x71020000u, &e);
+    CHECK(e.kind == SMC_EV_BATTERY_CRITICAL);
+    smc_event_decode(0x71020001u, &e);
+    CHECK(e.kind == SMC_EV_UNKNOWN);
+    smc_event_decode(0x72990000u, &e);
+    CHECK(e.kind == SMC_EV_UNKNOWN);
+
+    CHECK(smc_lid_initial(&t, 0) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_INITIAL | SMC_SYS_BUTTON_LID_OPEN));
+    CHECK(smc_lid_event(&t, 0) == 0);
+    CHECK(smc_lid_event(&t, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_CLOSED));
+    CHECK(smc_lid_event(&t, 1) == 0);
+    CHECK(smc_power_button_event(1, 0) == SMC_SYS_BUTTON_POWER);
+    CHECK(smc_power_button_event(1, 1) == SMC_SYS_BUTTON_WAKE);
+    CHECK(smc_power_button_event(0, 0) == 0);
+}
+
+static int no_writes(const struct sim_smc *s)
+{
+    smc_u32 i;
+    for (i = 0; i < s->nlog; i++)
+        if (s->log[i].ep == SMC_ENDPOINT && smc_msg_is_write(s->log[i].msg))
+            return 0;
+    return 1;
+}
+
+static void setup(struct sim_smc *s, struct smc_client *c)
+{
+    struct smc_platform p;
+    sim_init(s, SRAM_BASE);
+    sim_platform(s, &p);
+    smc_client_init(c, &p, SRAM_BASE, SRAM_SIZE);
+}
+
+static void test_rtkit_wake(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    setup(&s, &c);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(c.rtk.phase == RTK_READY);
+    CHECK(c.rtk.version == 12);
+    CHECK(c.rtk.flags & RTK_F_HELLO);
+    CHECK(c.rtk.flags & RTK_F_EPMAP);
+    CHECK(c.rtk.flags & RTK_F_SYSLOG_BUF);
+    CHECK(c.rtk.flags & RTK_F_CRASHLOG_BUF);
+    CHECK(c.rtk.shmem == SRAM_BASE + 0x1000u);
+    CHECK(rtk_has_endpoint(&c.rtk, 0x20) && rtk_has_endpoint(&c.rtk, 2) && !rtk_has_endpoint(&c.rtk, 3));
+    /* first AP message is IOP power INIT; system endpoints 1,2,4 started; then AP ON */
+    CHECK(s.log[0].ep == 0 && rtk_mgmt_type(s.log[0].msg) == RTK_MGMT_SET_IOP_PWR &&
+          (s.log[0].msg & 0xffff) == RTK_PWR_INIT);
+    {
+        smc_u32 i, starts = 0, ap_on = 0, init = 0;
+        for (i = 0; i < s.nlog; i++) {
+            if (s.log[i].ep == 0 && rtk_mgmt_type(s.log[i].msg) == RTK_MGMT_STARTEP)
+                starts++;
+            if (s.log[i].ep == 0 && rtk_mgmt_type(s.log[i].msg) == RTK_MGMT_SET_AP_PWR)
+                ap_on++;
+            if (s.log[i].ep == 0x20 && smc_msg_cmd(s.log[i].msg) == SMC_MSG_INITIALIZE)
+                init++;
+        }
+        CHECK(starts == 4); /* 1, 2, 4 and 0x20 */
+        CHECK(ap_on == 1 && init == 1);
+    }
+    /* syslog LOG must be echoed, ioreport 0x8 too */
+    sim_push(&s, RTK_EP_SYSLOG, (5ull << 52) | 3);
+    sim_push(&s, RTK_EP_IOREPORT, (8ull << 52) | 1);
+    {
+        smc_u32 before = s.nlog;
+        smc_client_service(&c, 8);
+        CHECK(s.nlog == before + 2);
+        CHECK(s.log[before].ep == RTK_EP_SYSLOG && s.log[before].msg == ((5ull << 52) | 3));
+        CHECK(c.rtk.syslog_acks == 1 && c.rtk.ioreport_acks == 1);
+    }
+    /* notification is queued as an event */
+    sim_push(&s, SMC_ENDPOINT, 0x18u | (0x72030100ull << 32));
+    smc_client_service(&c, 4);
+    {
+        smc_u32 id;
+        CHECK(smc_client_pop_event(&c, &id) && id == 0x72030100u);
+        CHECK(!smc_client_pop_event(&c, &id));
+    }
+    /* quiesce */
+    CHECK(smc_client_quiesce(&c, 100000) == SMC_OK && c.rtk.phase == RTK_QUIESCED);
+    CHECK(no_writes(&s));
+}
+
+static void test_rtkit_variants(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+
+    /* already-running session: ack ON without HELLO */
+    setup(&s, &c);
+    s.hello = 0;
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(c.rtk.flags & RTK_F_NO_HELLO);
+
+    /* firmware too new */
+    setup(&s, &c);
+    s.hello_min = 13;
+    s.hello_max = 14;
+    CHECK(smc_client_start(&c, 1000000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_VERSION);
+
+    /* shared buffer outside SRAM */
+    setup(&s, &c);
+    s.shmem_override = 0x800000000ull;
+    CHECK(smc_client_start(&c, 1000000) != SMC_OK);
+    CHECK(c.rtk.fault == RTK_FAULT_SHMEM);
+    setup(&s, &c);
+    s.shmem_override = SRAM_BASE + SRAM_SIZE - 0x800u; /* 4 KiB would cross the end */
+    CHECK(smc_client_start(&c, 1000000) != SMC_OK && c.rtk.fault == RTK_FAULT_SHMEM);
+
+    /* nobody answers: bounded failure, latched TIMEOUT */
+    setup(&s, &c);
+    s.mute = 1;
+    CHECK(smc_client_start(&c, 5000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_TIMEOUT);
+
+    /* crash after the first command */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.crash_after_commands = 1;
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    {
+        smc_u8 b[2];
+        CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) != SMC_OK);
+        CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_CRASHED);
+    }
+}
+
+static void test_client_battery(int layout27)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    setup(&s, &c);
+    sim_battery_keys(&s, layout27, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.key_count == 0x500u);
+    CHECK(c.bcf0_size == (layout27 ? 1 : 4));
+    /* AC-i, CHLS absent; everything else usable */
+    CHECK(!(c.battery_usable & (1u << SMC_BK_ACI)) && !(c.battery_usable & (1u << SMC_BK_CHLS)));
+    CHECK(c.battery_usable & (1u << SMC_BK_B0RM));
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capacity == 23940u && v.full_charged_capacity == 47880u);
+    CHECK(v.voltage == 12450u && v.rate == -9960 && v.state == SMC_CHG_DISCHARGING);
+    CHECK(no_writes(&s));
+}
+
+static void test_client_timeout(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    smc_u8 b[2];
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.drop_next_reply = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) == SMC_E_RESULT);
+    CHECK(c.stats.timeouts == 1);
+    /* the late reply arrives now; the next command must not take it */
+    sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.id_mismatch == 1);
+    /* three consecutive timeouts latch the client faulted */
+    s.drop_next_reply = 1;
+    smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    s.drop_next_reply = 1;
+    smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    s.drop_next_reply = 1;
+    smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_TIMEOUT);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) != SMC_OK);
+}
+
+int main(void)
+{
+    test_keys();
+    test_messages();
+    test_write_policy();
+    test_reply();
+    test_ids();
+    test_float();
+    test_decode();
+    test_battery();
+    test_events();
+    test_rtkit_wake();
+    test_rtkit_variants();
+    test_client_battery(1);
+    test_client_battery(0);
+    test_client_timeout();
+    if (failures) {
+        fprintf(stderr, "test_smc: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("test_smc: OK\n");
+    return 0;
+}

@@ -1,0 +1,54 @@
+; AppleSmc v1 - Apple SMC battery (read-only, polled). PWR1_DESIGN.md section 3.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Battery
+ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+Provider=%ProviderName%
+DriverVer=11/17/2026,0.1.0.0
+CatalogFile=AppleSmc.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleSmcModels,NTarm64.10.0...22000
+
+[AppleSmcModels.NTarm64.10.0...22000]
+%AppleSmc.DeviceDesc%=AppleSmc_Install,ACPI\APPL0008
+
+[AppleSmc_Install.NT]
+CopyFiles=AppleSmc_CopyFiles
+Include=battery.inf
+Needs=Battery_Inst
+
+[AppleSmc_CopyFiles]
+AppleSmc.sys
+
+[AppleSmc_Install.NT.Services]
+AddService=AppleSmc,0x00000002,AppleSmc_Service
+
+[AppleSmc_Service]
+DisplayName=%AppleSmc.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleSmc.sys
+
+[AppleSmc_Install.NT.Wdf]
+KmdfService=AppleSmc,AppleSmc_Wdf
+
+[AppleSmc_Wdf]
+KmdfLibraryVersion=1.33
+
+[SourceDisksFiles]
+AppleSmc.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Windows on M1 Project"
+DiskName="Apple SMC Driver"
+AppleSmc.DeviceDesc="Apple SMC Battery"
+AppleSmc.ServiceDesc="Apple SMC (battery, read-only)"

@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef APPLE_SMC_BATTERY_H
+#define APPLE_SMC_BATTERY_H
+/*
+ * SMC battery/AC readings -> Windows battery class units (batclass.h / poclass.h:
+ * capacities mWh, rate mW signed, voltage mV, temperature 0.1 K, time s).
+ * Key set and status-derivation order follow the observable behaviour of Asahi
+ * drivers/power/supply/macsmc-power.c (GPL-2.0-only OR MIT; MIT option,
+ * Copyright The Asahi Linux Contributors). Design: PWR1_DESIGN.md section 3.
+ * Read-only: nothing here produces an SMC write.
+ */
+#include "smc_proto.h"
+
+/* Index of every key the battery path reads. Order is the read order. */
+enum smc_bkey {
+    SMC_BK_B0AV, SMC_BK_B0AC, SMC_BK_B0AP, SMC_BK_BUIC, SMC_BK_B0RM, SMC_BK_B0FC,
+    SMC_BK_B0DC, SMC_BK_B0AT, SMC_BK_B0CT, SMC_BK_B0TE, SMC_BK_B0TF, SMC_BK_BNCB,
+    SMC_BK_BITV, SMC_BK_BBAD, SMC_BK_BSFC, SMC_BK_BCF0, SMC_BK_CHCE, SMC_BK_CHCC,
+    SMC_BK_CHIS, SMC_BK_CHNC, SMC_BK_CH0R, SMC_BK_ACST, SMC_BK_ACI, SMC_BK_ACPW,
+    SMC_BK_CHWA, SMC_BK_CHLS,
+    SMC_BK_COUNT
+};
+
+struct smc_bkey_desc {
+    smc_key key;
+    smc_u8 size;      /* expected payload size; 0 = variable (BCF0: 1 or 4) */
+    smc_u8 is_signed;
+};
+extern const struct smc_bkey_desc smc_bkey_table[SMC_BK_COUNT];
+
+/* One poll's raw readings. present bit i set <=> key i was read with the right size. */
+struct smc_battery_raw {
+    smc_u32 present;
+    smc_u8 bcf0_size; /* from GET_KEY_INFO at start: 1 => firmware layout >= 27, 4 => older */
+    smc_s64 v[SMC_BK_COUNT];
+};
+#define SMC_BRAW_HAS(r, k) (((r)->present >> (k)) & 1u)
+
+/* Store a raw little-endian payload of `size` bytes into raw->v[k] (checks the table). */
+enum smc_status smc_battery_store(struct smc_battery_raw *raw, enum smc_bkey k,
+                                  const smc_u8 *payload, smc_u32 size);
+
+enum smc_charge_state {
+    SMC_CHG_UNKNOWN = 0,
+    SMC_CHG_DISCHARGING,
+    SMC_CHG_CHARGING,
+    SMC_CHG_NOT_CHARGING, /* on AC, inhibited (limit, BMS, temperature ...) */
+    SMC_CHG_FULL
+};
+
+/* Mirrors of the batclass values (poclass.h) so the core needs no WDK. */
+#define SMC_BATT_POWER_ON_LINE 0x00000001u
+#define SMC_BATT_DISCHARGING 0x00000002u
+#define SMC_BATT_CHARGING 0x00000004u
+#define SMC_BATT_CRITICAL 0x00000008u
+#define SMC_BATT_CAPACITY_RELATIVE 0x40000000u
+#define SMC_BATT_SYSTEM_BATTERY 0x80000000u
+#define SMC_BATT_UNKNOWN_CAPACITY 0xFFFFFFFFu
+#define SMC_BATT_UNKNOWN_VOLTAGE 0xFFFFFFFFu
+#define SMC_BATT_UNKNOWN_RATE 0x80000000u
+#define SMC_BATT_UNKNOWN_TIME 0xFFFFFFFFu
+#define SMC_NOMINAL_CELL_MV 3800u /* Asahi MACSMC_NOMINAL_CELL_VOLTAGE_MV (empirical) */
+
+struct smc_battery_view {
+    /* BATTERY_INFORMATION */
+    smc_u32 capabilities;       /* SYSTEM_BATTERY [| CAPACITY_RELATIVE] */
+    smc_u32 designed_capacity;  /* mWh, or 100 when relative */
+    smc_u32 full_charged_capacity;
+    smc_u32 default_alert1;     /* low: 7 % of full (Windows default warning) */
+    smc_u32 default_alert2;     /* critical: 4 % of full */
+    smc_u32 cycle_count;
+    /* BATTERY_STATUS */
+    smc_u32 power_state;
+    smc_u32 capacity;           /* mWh, relative %, or UNKNOWN */
+    smc_u32 voltage;            /* mV or UNKNOWN */
+    smc_s32 rate;               /* mW, <0 discharging, or (s32)UNKNOWN_RATE */
+    /* Extra queries */
+    smc_u32 temperature_dK;     /* 0.1 K, 0 = unknown */
+    smc_u32 estimated_time_s;   /* or UNKNOWN_TIME */
+    smc_u8 percent;             /* BUIC, 0xff unknown */
+    smc_u8 healthy;             /* !BBAD */
+    smc_u8 charge_limit_pct;    /* 0 = none/unknown, else end threshold (read only) */
+    enum smc_charge_state state;
+};
+
+/* Pure function of the raw snapshot. Never invents a value: anything that cannot be derived
+ * from present keys is reported UNKNOWN (or relative when only BUIC is known). */
+enum smc_charge_state smc_battery_charge_state(const struct smc_battery_raw *raw, int *on_ac);
+void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_view *out);
+
+/* Has anything Windows must be told about changed? (BatteryClassStatusNotify trigger) */
+int smc_battery_status_changed(const struct smc_battery_view *a, const struct smc_battery_view *b);
+
+/* Manufacture date string BMDT "YYMMDD..." with YY = years since 1992 -> y/m/d. */
+int smc_battery_parse_date(const char *s, smc_u32 len, smc_u16 *year, smc_u8 *month, smc_u8 *day);
+
+#endif

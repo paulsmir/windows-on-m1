@@ -1,0 +1,18 @@
+{
+  "schema": "apple-smc-machine/1",
+  "machine": "j313",
+  "soc": "t8103",
+  "source": "Asahi t8103.dtsi smc@23e400000 / smc_mbox@23e408000 (local reference 77cb8f24); live ADT check = PWR-R1",
+  "acpi": {"hid": "APPL0008", "uid": 0, "name": "SMC0"},
+  "asc_cpu_control": {"base": "0x23e400000", "size": "0x4000", "guest_visible_to_driver": false},
+  "mailbox": {"base": "0x23e408000", "size": "0x4000"},
+  "sram": {"base": "0x23fe00000", "size": "0x100000"},
+  "mailbox_irqs_aic": {"send_empty": 400, "send_not_empty": 401, "recv_empty": 402, "recv_not_empty": 403, "trigger": "level-high"},
+  "guest_gsiv": null,
+  "endpoint": 32,
+  "rtkit_versions": [11, 12],
+  "poll_ms": 5000,
+  "nominal_cell_mv": 3800,
+  "key_table_version": 1,
+  "write_policy": []
+}

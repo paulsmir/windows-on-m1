@@ -1,0 +1,366 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Battery class miniport (batclass.h). Values come from the cached SMC view; every
+ * conversion lives in common/smc_battery.c (host-tested). Read-only: SetInformation
+ * refuses every level (no charge control from Windows in v1).
+ */
+#include "applesmc_device.h"
+
+static BCLASS_QUERY_TAG_CALLBACK QueryTag;
+static BCLASS_QUERY_INFORMATION_CALLBACK QueryInformation;
+static BCLASS_QUERY_STATUS_CALLBACK QueryStatus;
+static BCLASS_SET_STATUS_NOTIFY_CALLBACK SetStatusNotify;
+static BCLASS_DISABLE_STATUS_NOTIFY_CALLBACK DisableStatusNotify;
+static BCLASS_SET_INFORMATION_CALLBACK SetInformation;
+
+static const WCHAR DeviceNameFallback[] = L"Apple Internal Battery";
+static const WCHAR ManufacturerName[] = L"Apple";
+
+_Use_decl_annotations_
+BOOLEAN AppleSmcBatteryRefreshLocked(PAPPLESMC_DEVICE Ctx)
+{
+    struct smc_battery_view v;
+    BOOLEAN changed;
+    if (!Ctx->Probed || Ctx->Client.rtk.phase != RTK_READY) {
+        changed = Ctx->BatteryTag != BATTERY_TAG_INVALID;
+        Ctx->BatteryTag = BATTERY_TAG_INVALID;
+        Ctx->ViewValid = FALSE;
+        return changed;
+    }
+    if (smc_client_poll_battery(&Ctx->Client, &Ctx->Raw) != SMC_OK ||
+        !SMC_BRAW_HAS(&Ctx->Raw, SMC_BK_B0AV)) {
+        /* Asahi: B0AV is fundamental; without it there is no battery. */
+        changed = Ctx->BatteryTag != BATTERY_TAG_INVALID;
+        Ctx->BatteryTag = BATTERY_TAG_INVALID;
+        Ctx->ViewValid = FALSE;
+        AppleSmcWriteTelemetry(Ctx);
+        return changed;
+    }
+    smc_battery_derive(&Ctx->Raw, &v);
+    Ctx->Polls++;
+    changed = !Ctx->ViewValid || smc_battery_status_changed(&Ctx->View, &v);
+    if (Ctx->BatteryTag == BATTERY_TAG_INVALID) {
+        Ctx->BatteryTag = Ctx->NextTag++;
+        if (Ctx->NextTag == BATTERY_TAG_INVALID)
+            Ctx->NextTag = 1;
+        changed = TRUE;
+    }
+    Ctx->View = v;
+    Ctx->ViewValid = TRUE;
+    if (changed)
+        AppleSmcWriteTelemetry(Ctx);
+    return changed;
+}
+
+static NTSTATUS CopyOut(PVOID Buffer, ULONG BufferLength, const void *Src, ULONG Size,
+                        PULONG Returned)
+{
+    *Returned = Size;
+    if (Size > BufferLength)
+        return STATUS_BUFFER_TOO_SMALL;
+    RtlCopyMemory(Buffer, Src, Size);
+    return STATUS_SUCCESS;
+}
+
+/* ch8* key into a NUL-terminated wide string; 0 when the key is absent/unreadable. */
+static ULONG ReadStringKey(PAPPLESMC_DEVICE Ctx, const char *Key, WCHAR *Out, ULONG OutChars)
+{
+    struct smc_key_info info;
+    smc_u8 raw[64];
+    ULONG i, n;
+    smc_key k = smc_key_from_str(Key);
+    if (OutChars == 0 || smc_client_key_info(&Ctx->Client, k, &info) != SMC_OK ||
+        !(info.flags & SMC_KEYFLAG_READ) || (info.flags & SMC_KEYFLAG_FUNCTION) ||
+        info.size == 0 || info.size > sizeof(raw))
+        return 0;
+    if (smc_client_read(&Ctx->Client, k, raw, info.size) != SMC_OK)
+        return 0;
+    n = 0;
+    for (i = 0; i < info.size && raw[i] && n + 1 < OutChars; i++)
+        if (raw[i] >= 0x20 && raw[i] < 0x7f)
+            Out[n++] = (WCHAR)raw[i];
+    Out[n] = 0;
+    return n;
+}
+
+static NTSTATUS CheckTag(PAPPLESMC_DEVICE Ctx, ULONG Tag)
+{
+    if (Tag == BATTERY_TAG_INVALID || Tag != Ctx->BatteryTag || !Ctx->ViewValid)
+        return STATUS_NO_SUCH_DEVICE;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS QueryTag(PVOID Context, PULONG BatteryTag)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
+    NTSTATUS status = STATUS_NO_SUCH_DEVICE;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->BatteryTag == BATTERY_TAG_INVALID)
+        (void)AppleSmcBatteryRefreshLocked(ctx);
+    *BatteryTag = ctx->BatteryTag;
+    if (ctx->BatteryTag != BATTERY_TAG_INVALID)
+        status = STATUS_SUCCESS;
+    WdfWaitLockRelease(ctx->Lock);
+    return status;
+}
+
+_Use_decl_annotations_
+static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
+                                 BATTERY_QUERY_INFORMATION_LEVEL Level, LONG AtRate,
+                                 PVOID Buffer, ULONG BufferLength, PULONG ReturnedLength)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
+    NTSTATUS status;
+    UNREFERENCED_PARAMETER(AtRate);
+    *ReturnedLength = 0;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    status = CheckTag(ctx, BatteryTag);
+    if (!NT_SUCCESS(status))
+        goto out;
+    switch (Level) {
+    case BatteryInformation: {
+        BATTERY_INFORMATION bi;
+        RtlZeroMemory(&bi, sizeof(bi));
+        bi.Capabilities = ctx->View.capabilities;
+        bi.Technology = 1; /* rechargeable */
+        RtlCopyMemory(bi.Chemistry, "LION", 4);
+        bi.DesignedCapacity = ctx->View.designed_capacity;
+        bi.FullChargedCapacity = ctx->View.full_charged_capacity;
+        bi.DefaultAlert1 = ctx->View.default_alert1;
+        bi.DefaultAlert2 = ctx->View.default_alert2;
+        bi.CriticalBias = 0;
+        bi.CycleCount = ctx->View.cycle_count;
+        status = CopyOut(Buffer, BufferLength, &bi, sizeof(bi), ReturnedLength);
+        break;
+    }
+    case BatteryGranularityInformation: {
+        BATTERY_REPORTING_SCALE scale;
+        scale.Granularity = (ctx->View.capabilities & BATTERY_CAPACITY_RELATIVE) ? 1u : 10u;
+        scale.Capacity = ctx->View.designed_capacity;
+        status = CopyOut(Buffer, BufferLength, &scale, sizeof(scale), ReturnedLength);
+        break;
+    }
+    case BatteryTemperature:
+        if (!ctx->View.temperature_dK) {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+        }
+        status = CopyOut(Buffer, BufferLength, &ctx->View.temperature_dK, sizeof(ULONG),
+                         ReturnedLength);
+        break;
+    case BatteryEstimatedTime:
+        status = CopyOut(Buffer, BufferLength, &ctx->View.estimated_time_s, sizeof(ULONG),
+                         ReturnedLength);
+        break;
+    case BatteryDeviceName: {
+        WCHAR name[33];
+        ULONG n = ReadStringKey(ctx, "BMDN", name, RTL_NUMBER_OF(name));
+        if (!n) {
+            status = CopyOut(Buffer, BufferLength, DeviceNameFallback, sizeof(DeviceNameFallback),
+                             ReturnedLength);
+            break;
+        }
+        status = CopyOut(Buffer, BufferLength, name, (n + 1) * sizeof(WCHAR), ReturnedLength);
+        break;
+    }
+    case BatterySerialNumber:
+    case BatteryUniqueID: {
+        WCHAR serial[33];
+        ULONG n = ReadStringKey(ctx, "BMSN", serial, RTL_NUMBER_OF(serial));
+        if (!n) {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+        }
+        status = CopyOut(Buffer, BufferLength, serial, (n + 1) * sizeof(WCHAR), ReturnedLength);
+        break;
+    }
+    case BatteryManufactureName:
+        status = CopyOut(Buffer, BufferLength, ManufacturerName, sizeof(ManufacturerName),
+                         ReturnedLength);
+        break;
+    case BatteryManufactureDate: {
+        WCHAR w[17];
+        char d[17];
+        ULONG n = ReadStringKey(ctx, "BMDT", w, RTL_NUMBER_OF(w)), i;
+        BATTERY_MANUFACTURE_DATE md;
+        smc_u16 y;
+        smc_u8 m, day;
+        for (i = 0; i < n; i++)
+            d[i] = (char)w[i];
+        if (!n || !smc_battery_parse_date(d, n, &y, &m, &day)) {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+        }
+        md.Day = day;
+        md.Month = m;
+        md.Year = y;
+        status = CopyOut(Buffer, BufferLength, &md, sizeof(md), ReturnedLength);
+        break;
+    }
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+out:
+    WdfWaitLockRelease(ctx->Lock);
+    return status;
+}
+
+_Use_decl_annotations_
+static NTSTATUS QueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS BatteryStatus)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
+    NTSTATUS status;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    (void)AppleSmcBatteryRefreshLocked(ctx); /* a query is a fresh reading */
+    status = CheckTag(ctx, BatteryTag);
+    if (NT_SUCCESS(status)) {
+        BatteryStatus->PowerState = ctx->View.power_state;
+        BatteryStatus->Capacity = ctx->View.capacity;
+        BatteryStatus->Voltage = ctx->View.voltage;
+        BatteryStatus->Rate = ctx->View.rate;
+    }
+    WdfWaitLockRelease(ctx->Lock);
+    return status;
+}
+
+/* v1 has no event source (NTAP not enabled): the 5 s poll calls BatteryClassStatusNotify on
+ * any change, which satisfies every notify request; the thresholds are recorded only. */
+_Use_decl_annotations_
+static NTSTATUS SetStatusNotify(PVOID Context, ULONG BatteryTag, PBATTERY_NOTIFY BatteryNotify)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
+    NTSTATUS status;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    status = CheckTag(ctx, BatteryTag);
+    if (NT_SUCCESS(status)) {
+        ctx->Notify = *BatteryNotify;
+        ctx->NotifyArmed = TRUE;
+    }
+    WdfWaitLockRelease(ctx->Lock);
+    return status;
+}
+
+_Use_decl_annotations_
+static NTSTATUS DisableStatusNotify(PVOID Context)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    ctx->NotifyArmed = FALSE;
+    WdfWaitLockRelease(ctx->Lock);
+    return STATUS_SUCCESS;
+}
+
+/* Charge / discharge / critical-bias / charger levels would be SMC writes: refused (v1). */
+_Use_decl_annotations_
+static NTSTATUS SetInformation(PVOID Context, ULONG BatteryTag,
+                               BATTERY_SET_INFORMATION_LEVEL Level, PVOID Buffer)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(BatteryTag);
+    UNREFERENCED_PARAMETER(Level);
+    UNREFERENCED_PARAMETER(Buffer);
+    return STATUS_NOT_SUPPORTED;
+}
+
+_Use_decl_annotations_
+NTSTATUS AppleSmcBatteryRegister(PAPPLESMC_DEVICE Ctx)
+{
+    BATTERY_MINIPORT_INFO_V1_1 info;
+    NTSTATUS status;
+    RtlZeroMemory(&info, sizeof(info));
+    info.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
+    info.MinorVersion = BATTERY_CLASS_MINOR_VERSION_1;
+    info.Context = Ctx;
+    info.QueryTag = QueryTag;
+    info.QueryInformation = QueryInformation;
+    info.SetInformation = SetInformation;
+    info.QueryStatus = QueryStatus;
+    info.SetStatusNotify = SetStatusNotify;
+    info.DisableStatusNotify = DisableStatusNotify;
+    info.Pdo = WdfDeviceWdmGetPhysicalDevice(Ctx->Device);
+    info.DeviceName = NULL;
+    info.Fdo = WdfDeviceWdmGetDeviceObject(Ctx->Device);
+    WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    status = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&info, &Ctx->ClassHandle);
+    if (!NT_SUCCESS(status))
+        Ctx->ClassHandle = NULL;
+    WdfWaitLockRelease(Ctx->ClassLock);
+    return status;
+}
+
+_Use_decl_annotations_
+void AppleSmcBatteryUnregister(PAPPLESMC_DEVICE Ctx)
+{
+    WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    if (Ctx->ClassHandle)
+        (void)BatteryClassUnload(Ctx->ClassHandle);
+    Ctx->ClassHandle = NULL;
+    WdfWaitLockRelease(Ctx->ClassLock);
+}
+
+_Use_decl_annotations_
+void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
+{
+    const struct smc_client *c = &Ctx->Client;
+    ULONG i;
+    RtlZeroMemory(T, sizeof(*T));
+    T->Magic = APPLESMC_TELEMETRY_MAGIC;
+    T->Version = APPLESMC_TELEMETRY_VERSION;
+    T->LastStartStatus = Ctx->LastStartStatus;
+    T->RtkPhase = (unsigned)c->rtk.phase;
+    T->RtkFault = (unsigned)c->rtk.fault;
+    T->RtkFlags = c->rtk.flags;
+    T->RtkVersion = c->rtk.version;
+    T->Shmem = c->rtk.shmem;
+    T->KeyCount = c->key_count;
+    T->BatteryUsable = c->battery_usable;
+    T->Bcf0Size = c->bcf0_size;
+    T->Polls = Ctx->Polls;
+    T->Commands = c->stats.commands;
+    T->Timeouts = c->stats.timeouts;
+    T->Errors = c->stats.errors;
+    T->IdMismatch = c->stats.id_mismatch;
+    T->MboxFull = c->stats.mbox_full;
+    T->Notifications = c->stats.notifications;
+    T->KeysChecked = c->stats.keys_checked;
+    T->KeysUsable = c->stats.keys_usable;
+    T->KeysMismatch = c->stats.keys_mismatch;
+    T->SyslogAcks = c->rtk.syslog_acks;
+    T->IoreportAcks = c->rtk.ioreport_acks;
+    T->UnknownMsgs = c->rtk.unknown_msgs;
+    T->BatteryTag = Ctx->BatteryTag;
+    if (Ctx->ViewValid) {
+        T->PowerState = Ctx->View.power_state;
+        T->Capacity = Ctx->View.capacity;
+        T->FullCapacity = Ctx->View.full_charged_capacity;
+        T->DesignCapacity = Ctx->View.designed_capacity;
+        T->Voltage = Ctx->View.voltage;
+        T->Rate = Ctx->View.rate;
+        T->TemperatureDk = Ctx->View.temperature_dK;
+        T->EstimatedTimeS = Ctx->View.estimated_time_s;
+        T->CycleCount = Ctx->View.cycle_count;
+        T->Percent = Ctx->View.percent;
+        T->ChargeState = (unsigned)Ctx->View.state;
+        T->ChargeLimitPct = Ctx->View.charge_limit_pct;
+        T->Healthy = Ctx->View.healthy;
+    }
+    T->RawPresent = Ctx->Raw.present;
+    for (i = 0; i < SMC_BK_COUNT; i++)
+        T->Raw[i] = Ctx->Raw.v[i];
+}
+
+_Use_decl_annotations_
+void AppleSmcWriteTelemetry(PAPPLESMC_DEVICE Ctx)
+{
+    APPLESMC_TELEMETRY t;
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(name, L"SmcTelemetry");
+    AppleSmcFillTelemetry(Ctx, &t);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(t), &t);
+    WdfRegistryClose(key);
+}
