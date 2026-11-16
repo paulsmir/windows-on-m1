@@ -273,6 +273,21 @@ int main(void)
             assert(bcm_scan_sm_event(&sm, BCM_E_STATUS_SUCCESS, ev, 12, &id) == BCM_SCAN_EV_END);
             assert(bcm_scan_sm_abort(&sm) == y && sm.host_aborts == 2);    /* abort after its end: harmless */
         }
+        /* rev 6: abort -> next escan timing (EXP2526 ring [9] read "none" after an abort) */
+        {
+            uint64_t since = 0;
+            bcm_scan_sm_init(&sm);
+            assert(bcm_scan_sm_take_abort(&sm, 100, &since) == 0);
+            (void)bcm_scan_sm_arm(&sm);
+            (void)bcm_scan_sm_abort(&sm);
+            bcm_scan_sm_note_abort(&sm, 1000);
+            (void)bcm_scan_sm_arm(&sm);                      /* arm does not consume it */
+            assert(bcm_scan_sm_take_abort(&sm, 1750, &since) == 1 && since == 750);
+            assert(sm.abort_notes == 1 && sm.abort_taken == 1);
+            assert(bcm_scan_sm_take_abort(&sm, 1800, &since) == 0);   /* consumed once */
+            bcm_scan_sm_note_abort(&sm, 2000);
+            assert(bcm_scan_sm_take_abort(&sm, 1999, &since) == 1 && since == 0);  /* clock skew clamps */
+        }
 #undef SETID
     }
     printf("test_bcm_escan: all tests passed\n");

@@ -19,6 +19,8 @@
 #include "bcm_msgbuf.h"
 #include "bcm_iovar.h"
 #include "bcm_escan.h"
+#include "bcm_flow.h"
+#include "bcm_pktid.h"
 
 /* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
  * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
@@ -34,6 +36,10 @@
  * parsed event buffer is zeroed before it is re-posted, and no console snapshot is
  * taken after the scan. */
 #define STAGE_SCAN 0x1000u
+/* W4 4b, no transmission (WIFI-W4-NOTX-RUNSHEET.md): RX buffer posts from the driver pool,
+ * and one flowring CREATE/DELETE pair (no TX_POST is ever written by the probe). */
+#define STAGE_RXPOST   0x2000u
+#define STAGE_FLOWRING 0x4000u
 #define PROBE_BSS_MAX 128u
 #define PROBE_CHAN_MAX 64u
 typedef struct PROBE_BSS_ENTRY {
@@ -170,6 +176,13 @@ typedef struct PROBE_BSS_ENTRY {
 typedef VOID (*PFN_BCM_SCAN_HOOK)(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCHAR *EscanData, _In_ ULONG Len);
 /* DISPATCH_LEVEL: one parsed firmware event (any type, scan armed or not) */
 typedef VOID (*PFN_BCM_EVENT_HOOK)(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev);
+/* DISPATCH: one received 802.3 frame in pool buffer Buf (Va/Len inside it).  Return TRUE
+ * to keep the buffer (give it back later with BcmDataReturnRx), FALSE to return it now. */
+typedef BOOLEAN (*PFN_BCM_RX_HOOK)(_In_opt_ PVOID HookCtx, _In_ ULONG Buf, _In_reads_bytes_(Len) PUCHAR Va,
+                                   _In_ ULONG Len, _In_ USHORT Flags, _In_ UCHAR IfIdx);
+/* DISPATCH: one TX_STATUS for the packet posted with Ctx */
+typedef VOID (*PFN_BCM_TXSTATUS_HOOK)(_In_opt_ PVOID HookCtx, _In_opt_ PVOID PktCtx, _In_ USHORT FlowId,
+                                      _In_ USHORT Status);
 typedef VOID (*PFN_BCM_SCAN_PUMP)(_In_opt_ PVOID PumpCtx);
 
 typedef enum PROBE_STATUS {
@@ -264,8 +277,6 @@ typedef struct BCM_BUS {
      * [9] ms from the last scan abort to this escan start (0xffffffff: no abort before) */
     bcm_scan_sm ScanSm;
     ULONG ScanEndId, ScanEndDataLen, ScanNumber;
-    LARGE_INTEGER AbortQpc;
-    volatile LONG AbortPending;
     /* W2 rev 5 change A: host-side scan abort (brcmf_notify_escan_complete order) */
     volatile LONG ScanAbortReq;
     LARGE_INTEGER ScanT0;
@@ -284,6 +295,33 @@ typedef struct BCM_BUS {
                                  * host abort (0xffffffff none) */
     ULONG ScanRing[BCM_SCAN_RING][BCM_SCAN_RING_W];
     PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
+    /* W4 4b data path (BcmData*): one more 32-bit common buffer inside the G3c window =
+     * RX pool (BCM_RX_POOL x 2048) + flowring slab (BCM_FLOW_SLOTS x 512 x 48) */
+    WDFCOMMONBUFFER DataCb;
+    PUCHAR DataVa;
+    ULONGLONG DataLa;
+    ULONG DataLen;
+    ULONG WinBase, WinLen;              /* the staged DMA window, cached at msgbuf up */
+    volatile LONG DataUp;
+    ULONG MaxRxBufPost, RxDataOffset;
+    KSPIN_LOCK RxLock;                  /* RXPOST submit ring, RX pool, RX pktids */
+    KSPIN_LOCK FlowLock;                /* flow table, flowring rings, TX pktids */
+    bcm_pktid_map RxIds, TxIds;
+    bcm_pktid_entry *RxIdMem, *TxIdMem;
+    USHORT *RxFree;                     /* pool buffer free stack */
+    ULONG RxFreeTop;
+    bcm_rxpost RxPost;
+    bcm_flow_table Flows;
+    bcm_mb_ring FlowRing[4];            /* BCM_FLOW_SLOTS: station = one flow per FIFO */
+    KEVENT FlowDone;
+    LONG FlowDoneStatus;
+    USHORT FlowDoneId;
+    volatile LONG RxCmplt, RxBadId, RxBadLen, RxMonitor, RxKept, RxDropped, RxPostFail;
+    volatile LONG TxStatus, TxBadId, TxPosted, TxOutOfWindow, TxRingFull, FlowResp, FlowBadResp;
+    volatile LONG64 RxBytes;
+    PFN_BCM_RX_HOOK RxHook;             /* W4 miniport; NULL: buffer returned at once */
+    PFN_BCM_TXSTATUS_HOOK TxStatusHook;
+    PVOID DataHookCtx;
     PFN_BCM_SCAN_HOOK ScanHook;  /* NULL for the probe */
     PVOID ScanHookCtx;
     UCHAR IntLineSaved;
@@ -318,6 +356,23 @@ VOID BcmBusWriteScanParseReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusNoteScanAbort(_In_ PBCM_BUS Ctx);
 /* <= DISPATCH: ask the running BcmBusEscanRun to abort (host-side completion) */
 VOID BcmBusRequestScanAbort(_In_ PBCM_BUS Ctx);
+/* W4 4b data path */
+#define BCM_RX_POOL    640u     /* >= max_rxbufpost (575, EXP2515) + slack */
+#define BCM_RX_BUF_LEN 2048u    /* BRCMF_MSGBUF_MAX_PKT_SIZE */
+#define BCM_FLOW_SLOTS 4u
+NTSTATUS BcmDataAlloc(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* PrepareHardware */
+NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* after RingsUp: pool + RX fill */
+VOID BcmDataStop(_In_ PBCM_BUS Ctx);
+VOID BcmDataReturnRx(_In_ PBCM_BUS Ctx, _In_ ULONG Buf);           /* <= DISPATCH */
+/* PASSIVE: FLOW_RING_CREATE / DELETE and wait (2 s) for the completion; *FwStatus = its status */
+NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In_reads_(6) const UCHAR *Da,
+                       _Out_ USHORT *FlowId, _Out_ LONG *FwStatus);
+NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStatus);
+/* <= DISPATCH: one TX_POST on an open flowring (the 14-byte header inline, payload by
+ * logical address, which must lie inside the DMA window).  Only the W4 miniport calls it. */
+NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const UCHAR *EthHdr,
+                   _In_ ULONGLONG DataLa, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx);
+VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 #define BCM_SCAN_FINAL_HOST_ABORT 0xfffffffeu
 ULONG BcmBusEscanRun(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver, _In_ ULONG TimeoutMs,
                      _In_opt_ PFN_BCM_SCAN_PUMP Pump, _In_opt_ PVOID PumpCtx);

@@ -120,6 +120,10 @@ typedef struct bcm_scan_sm {
     uint16_t recent[BCM_SCAN_RECENT];   /* ids of earlier scans */
     uint32_t ri;
     uint32_t stale, unknown, noid, abort_ends, host_aborts;
+    /* abort -> next scan timing (rev 6): set by bcm_scan_sm_note_abort, consumed by the next
+     * bcm_scan_sm_take_abort; counters prove both sides ran */
+    uint64_t abort_ts;
+    uint32_t abort_pending, abort_notes, abort_taken;
     uint32_t idle_final, idle_partial, idle_last_status;
     uint32_t idle_last_id;              /* 0xffffffff when the idle event had no id */
 } bcm_scan_sm;
@@ -132,6 +136,11 @@ void bcm_scan_sm_disarm(bcm_scan_sm *sm);        /* the armed id becomes an earl
  * are idle-counted or, once the next scan is armed, dropped as stale.  Returns the aborted
  * id, 0 when nothing was armed. */
 uint16_t bcm_scan_sm_abort(bcm_scan_sm *sm);
+/* record that a firmware abort was sent at ts (any monotonic tick) */
+void bcm_scan_sm_note_abort(bcm_scan_sm *sm, uint64_t ts);
+/* at the next escan start: ticks since the last noted abort in *since (consumed); 0 when
+ * no abort is pending */
+int bcm_scan_sm_take_abort(bcm_scan_sm *sm, uint64_t now, uint64_t *since);
 /* one ESCAN_RESULT: what to do with it; *id = its sync_id or 0xffffffff without one */
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id);

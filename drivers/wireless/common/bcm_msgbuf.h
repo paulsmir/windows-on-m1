@@ -107,6 +107,10 @@ typedef struct bcm_mb_layout {
     uint32_t idx_len;           /* bytes used: (max_sub + max_compl) * idx_sz * 2 */
     uint32_t idx_h2d_w, idx_h2d_r, idx_d2h_w, idx_d2h_r; /* block offsets in the region */
     uint32_t total;             /* bytes, 4 KiB multiple */
+    /* W4: where the H2D index slots continue for the flowrings (brcmf_pcie_init_ringbuffers:
+     * flowring i uses slot BCM_FLOWRING_IDSTART + i of the H2D w/r blocks) */
+    uint32_t idx_sz, max_sub, max_flow;
+    uint32_t h2d_w_base, h2d_r_base;
 } bcm_mb_layout;
 
 /* Ring geometry for the shared-area version (item sizes changed at version 7). */
@@ -124,6 +128,10 @@ int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_comp
                            uint32_t idx_sz);
 
 /* H2D ring: free slots given the device's read index. */
+/* W4: a TX flowring's geometry (512 x 48 at buf_off of the data buffer) and its index
+ * slots; -1 when flowid is outside max_flow or its slot outside the H2D block. */
+int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, bcm_mb_ring *out);
+void bcm_mb_set_max_flow(bcm_mb_layout *l, uint32_t max_flow);
 uint32_t bcm_mb_ring_space(const bcm_mb_ring *ring);
 /* Byte offset (in the host buffer) of the next write slot; advance with commit. */
 uint32_t bcm_mb_ring_write_slot(const bcm_mb_ring *ring);

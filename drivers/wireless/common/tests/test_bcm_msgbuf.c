@@ -107,9 +107,38 @@ static void test_w4_codecs(void)
     assert(c.status == 0 && c.flow_ring_id == 6 && c.data_len == 0);
 }
 
+static void test_w4_flowring_geometry(void)
+{
+    bcm_mb_layout l;
+    bcm_mb_ring f;
+    assert(bcm_mb_make_layout(7, &l) == 0);
+    assert(bcm_mb_flowring_init(&l, 0, 0, &f) == -1);            /* no index mode yet */
+    /* EXP2516: max_flow 40, max_sub 43, max_compl 6, 4-byte DMA indices */
+    assert(bcm_mb_set_dma_indices(&l, 43, 6, 4) == 0);
+    bcm_mb_set_max_flow(&l, 40);
+    assert(bcm_mb_flowring_init(&l, 0, 0x1000, &f) == 0);
+    /* flowring 0 = slot 2, after CTRL_SUBMIT (0) and RXPOST_SUBMIT (1) */
+    assert(l.ring[BCM_RING_CTRL_SUBMIT].w_idx_addr == 0 && l.ring[BCM_RING_RXPOST_SUBMIT].w_idx_addr == 4);
+    assert(f.w_idx_addr == 8 && f.r_idx_addr == 43 * 4 + 8);
+    assert(f.max_item == 512 && f.item_size == 48 && f.buf_off == 0x1000 && f.w == 0 && f.r == 0);
+    assert(bcm_mb_flowring_init(&l, 39, 0, &f) == 0 && f.w_idx_addr == 41 * 4);
+    assert(bcm_mb_flowring_init(&l, 40, 0, &f) == -1);            /* beyond max_flow */
+    bcm_mb_set_max_flow(&l, 41);
+    assert(bcm_mb_flowring_init(&l, 40, 0, &f) == 0);             /* slot 42 < 43 */
+    bcm_mb_set_max_flow(&l, 42);
+    assert(bcm_mb_flowring_init(&l, 41, 0, &f) == -1);            /* slot 43 outside the block */
+    /* the D2H blocks follow the H2D ones and do not overlap flowring slots */
+    assert(l.idx_d2h_w == 2 * 43 * 4);
+    /* TCM indices: 4 bytes per slot from the TCM block pointers */
+    bcm_mb_set_tcm_indices(&l, 0x1000, 0x2000, 0x3000, 0x4000);
+    bcm_mb_set_max_flow(&l, 40);
+    assert(bcm_mb_flowring_init(&l, 3, 0, &f) == 0 && f.w_idx_addr == 0x1000 + 4 * 5 && f.r_idx_addr == 0x2000 + 20);
+}
+
 int main(void)
 {
     test_w4_codecs();
+    test_w4_flowring_geometry();
     bcm_mb_layout l;
     assert(bcm_mb_make_layout(4, &l) != 0);
     assert(bcm_mb_make_layout(8, &l) != 0);

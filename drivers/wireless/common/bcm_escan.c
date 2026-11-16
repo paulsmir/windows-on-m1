@@ -257,6 +257,23 @@ uint16_t bcm_scan_sm_abort(bcm_scan_sm *sm)
     return id;
 }
 
+void bcm_scan_sm_note_abort(bcm_scan_sm *sm, uint64_t ts)
+{
+    sm->abort_ts = ts;
+    sm->abort_pending = 1;
+    sm->abort_notes++;
+}
+
+int bcm_scan_sm_take_abort(bcm_scan_sm *sm, uint64_t now, uint64_t *since)
+{
+    if (!sm->abort_pending)
+        return 0;
+    sm->abort_pending = 0;
+    sm->abort_taken++;
+    *since = now >= sm->abort_ts ? now - sm->abort_ts : 0;
+    return 1;
+}
+
 int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, size_t datalen,
                       uint32_t *id)
 {

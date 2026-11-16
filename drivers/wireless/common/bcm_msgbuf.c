@@ -42,6 +42,7 @@ int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out)
     out->idx_host = 0;
     out->idx_len = 0;
     out->idx_h2d_w = out->idx_h2d_r = out->idx_d2h_w = out->idx_d2h_r = 0;
+    out->idx_sz = out->max_sub = out->max_flow = out->h2d_w_base = out->h2d_r_base = 0;
     off += BCM_MB_IDX_LEN;
     out->total = PAGE4K(off);
     return 0;
@@ -69,6 +70,10 @@ int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_comp
     }
     l->idx_len = len;
     l->idx_host = 1;
+    l->idx_sz = idx_sz;
+    l->max_sub = max_sub;
+    l->h2d_w_base = l->idx_h2d_w;
+    l->h2d_r_base = l->idx_h2d_r;
     return 0;
 }
 
@@ -82,6 +87,29 @@ void bcm_mb_set_tcm_indices(bcm_mb_layout *l, uint32_t h2d_w, uint32_t h2d_r, ui
         l->ring[i].r_idx_addr = (i < BCM_RING_H2D_COUNT ? h2d_r : d2h_r) + 4u * k;
     }
     l->idx_host = 0;
+    l->idx_sz = 4u;
+    l->max_sub = 0;           /* TCM blocks: bounded by max_flow only */
+    l->h2d_w_base = h2d_w;
+    l->h2d_r_base = h2d_r;
+}
+
+void bcm_mb_set_max_flow(bcm_mb_layout *l, uint32_t max_flow)
+{
+    l->max_flow = max_flow;
+}
+
+int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, bcm_mb_ring *out)
+{
+    uint32_t slot = BCM_FLOWRING_IDSTART + flowid;
+    if (!l->idx_sz || flowid >= l->max_flow || (l->max_sub && slot >= l->max_sub))
+        return -1;
+    out->max_item = BCM_FLOWRING_MAX_ITEM;
+    out->item_size = BCM_FLOWRING_ITEMSIZE;
+    out->w = out->r = 0;
+    out->w_idx_addr = l->h2d_w_base + l->idx_sz * slot;
+    out->r_idx_addr = l->h2d_r_base + l->idx_sz * slot;
+    out->buf_off = buf_off;
+    return 0;
 }
 
 /* One slot stays free so that w == r always means empty (commonring.c). */

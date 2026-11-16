@@ -36,7 +36,7 @@
  * scan sequence, timings and receipt names are unchanged. */
 /* Rev 20: bcmbus clears the previous load's receipts at every PrepareHardware (receipt
  * ReceiptsCleared); everything else unchanged. */
-#define PROBE_VERSION 23u
+#define PROBE_VERSION 24u
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD ProbeEvtDeviceAdd;
