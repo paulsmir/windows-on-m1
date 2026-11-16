@@ -31,8 +31,30 @@
 #include "bcm_bp.h"
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
+#include "bcm_iovar.h"
 
-#define PROBE_VERSION 15u
+#define PROBE_VERSION 16u
+/* Rev 16 (after EXP2516: GET "ver" answered).  R5 = identity and regulatory data, no radio
+ * activity, after the proven "ver" ioctl, as brcmf_c_preinit_dcmds (Asahi common.c):
+ *   0x400 STAGE_PREINIT: GET cur_etheraddr (MacNvramApplied), SET cur_etheraddr (the
+ *         platform address, as brcmfmac does when it has one), GET again (MacMatches),
+ *         GET revinfo (dcmd 98), GET clmver, SET mpc 1, SET_SCAN_CHANNEL_TIME and
+ *         SET_SCAN_UNASSOC_TIME 40 ms, txbf 1 (errors ignored, as brcmfmac), and two
+ *         read-only answers for R6: GET country, GET event_msgs.
+ *   0x800 STAGE_BLOBS (with 0x400): clmload, txcapload and calload between revinfo and
+ *         clmver, exactly brcmf_c_download_blob (1400-byte dload chunks, *_status read on
+ *         failure).  Files: Parameters ClmFile / TxcapFile; calibration: Parameters CalBlob
+ *         (REG_BINARY, device-unique, staged like the MAC; only its length is recorded).
+ *         A missing CalBlob is skipped, as brcmfmac skips a missing cal blob.
+ * Every ioctl re-posts the response buffer it consumed and any consumed event buffer
+ * (brcmf_msgbuf_process_ioctl_complete / process_event).  The address is never a
+ * receipt: MacNvramApplied / MacMatches are 0/1.
+ * Explicit DMA bound (EXP2516 bench note): Parameters DmaWindowBase / DmaWindowLength
+ * (the G3c window the HV uses, staged with the address); without them the msgbuf stage
+ * refuses (MsgbufStatus 7), and a common buffer outside them refuses (MsgbufStatus 8),
+ * both before any ring is described to the dongle. */
+#define STAGE_PREINIT 0x400u
+#define STAGE_BLOBS   0x800u
 /* Rev 15 (after EXP2515: rings up, one INTx claimed, but the dongle never consumed the
  * control submit ring, no completion, no DMA at all).  Two StageMask behaviour bits, each
  * one brcmfmac contract the probe did not follow, selectable per restart in one package:
@@ -209,6 +231,9 @@ typedef struct PROBE_CONTEXT {
     volatile LONG FirstMbInt;
     volatile LONG MbIntLogN;
     ULONG MbIntLog[8];
+    ULONG TransId;
+    volatile LONG EventRepost;  /* bit n: event buffer 0x100 + n consumed */
+    volatile LONG WlEvents;
     UCHAR IntLineSaved;
     BOOLEAN IntLineValid;
 } PROBE_CONTEXT, *PPROBE_CONTEXT;
@@ -1112,6 +1137,11 @@ ProbeEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         if (d.msgtype == BCM_MSG_IOCTL_CMPLT) {
             ctx->Ioctl = d;
             KeSetEvent(&ctx->IoctlDone, IO_NO_INCREMENT, FALSE);
+        } else if (d.msgtype == BCM_MSG_WL_EVENT) {
+            if (d.request_id >= 0x100u && d.request_id < 0x100u + BCM_MB_POSTED_EVENT)
+                InterlockedOr(&ctx->EventRepost, (LONG)(1u << (d.request_id - 0x100u)));
+            InterlockedIncrement(&ctx->WlEvents);
+            InterlockedIncrement(&ctx->OtherItems);
         } else {
             InterlockedIncrement(&ctx->OtherItems);
         }
@@ -1185,6 +1215,295 @@ static VOID ProbeConsoleTail(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx, _In
     ExFreePoolWithTag(txt, PROBE_TAG);
 }
 
+static BOOLEAN ProbeParamUlong(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ ULONG *Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    *Value = 0;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&name, Name);
+    status = WdfRegistryQueryULong(key, &name, Value);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(status);
+}
+
+/* PASSIVE: (re-)post ioctl-response buffers (bit n = pktid n + 1) and event buffers
+ * (bit n = pktid 0x100 + n) on the control submit ring, one bell for all. */
+static VOID ProbePostBuffers(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask)
+{
+    bcm_mb_ring *cs = &Ctx->Mb.ring[BCM_RING_CTRL_SUBMIT];
+    ULONG i, posted = 0;
+    cs->r = ProbeIdxRd16(Ctx, cs->r_idx_addr);
+    if (cs->r >= cs->max_item)
+        return;
+    for (i = 0; i < BCM_MB_POSTED_IOCTL + BCM_MB_POSTED_EVENT && bcm_mb_ring_space(cs); i++) {
+        BOOLEAN ev = i >= BCM_MB_POSTED_IOCTL;
+        ULONG k = ev ? i - BCM_MB_POSTED_IOCTL : i;
+        if (!((ev ? EventMask : IoctlMask) & (1u << k)))
+            continue;
+        bcm_mb_encode_buf_post(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, ev,
+                               ev ? 0x100u + k : 1u + k,
+                               Ctx->CbLa + (ev ? Ctx->Mb.event_buf_off[k] : Ctx->Mb.ioctl_buf_off[k]),
+                               (uint16_t)BCM_MB_CTRL_BUF_LEN);
+        bcm_mb_ring_commit(cs, 1);
+        posted++;
+    }
+    if (posted) {
+        KeMemoryBarrier();
+        ProbeRingBell(Ctx, cs);
+    }
+}
+
+/* PASSIVE: one ioctl as brcmf_msgbuf_tx_ioctl + query_dcmd (input = output length = Len,
+ * input capped at the request buffer), then the consumed response buffer and any consumed
+ * event buffers are re-posted.  Returns STATUS_SUCCESS only for a completion with the
+ * matching transaction id; *FwStatus is the dongle's status (0 = OK). */
+static NTSTATUS ProbeIoctl(_In_ PPROBE_CONTEXT Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
+                           _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,
+                           _Out_ LONG *FwStatus, _Out_ ULONG *RespLen)
+{
+    bcm_mb_ring *cs = &Ctx->Mb.ring[BCM_RING_CTRL_SUBMIT];
+    PUCHAR req = Ctx->CbVa + Ctx->Mb.ioctl_req_off;
+    ULONG inLen = Len < BCM_MB_IOCTL_REQ_LEN ? Len : BCM_MB_IOCTL_REQ_LEN, id, len;
+    USHORT trans;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    *FwStatus = 0;
+    *RespLen = 0;
+    if (Len > 0xffffu)
+        return STATUS_INVALID_PARAMETER;
+    cs->r = ProbeIdxRd16(Ctx, cs->r_idx_addr);
+    if (cs->r >= cs->max_item || bcm_mb_ring_space(cs) < 1)
+        return STATUS_DEVICE_BUSY;
+    trans = (USHORT)(++Ctx->TransId & 0xffffu);
+    RtlZeroMemory(req, BCM_MB_IOCTL_REQ_LEN);
+    RtlCopyMemory(req, Buf, inLen);
+    KeClearEvent(&Ctx->IoctlDone);
+    bcm_mb_encode_ioctl(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, Cmd, trans,
+                        (uint16_t)inLen, (uint16_t)Len, Ctx->CbLa + Ctx->Mb.ioctl_req_off);
+    bcm_mb_ring_commit(cs, 1);
+    KeMemoryBarrier();
+    ProbeRingBell(Ctx, cs);
+    timeout.QuadPart = -2000LL * 10000;
+    status = KeWaitForSingleObject(&Ctx->IoctlDone, Executive, KernelMode, FALSE, &timeout);
+    if (status != STATUS_SUCCESS)
+        return STATUS_IO_TIMEOUT;
+    id = Ctx->Ioctl.request_id;
+    len = Ctx->Ioctl.resp_len;
+    *FwStatus = Ctx->Ioctl.status;
+    *RespLen = len;
+    if (id >= 1 && id <= BCM_MB_POSTED_IOCTL) {
+        if (Out && OutCap) {
+            ULONG take = len < OutCap ? len : OutCap;
+            if (take > BCM_MB_CTRL_BUF_LEN)
+                take = BCM_MB_CTRL_BUF_LEN;
+            RtlCopyMemory(Out, Ctx->CbVa + Ctx->Mb.ioctl_buf_off[id - 1], take);
+        }
+        ProbePostBuffers(Ctx, 1u << (id - 1), (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
+    }
+    return Ctx->Ioctl.trans_id == trans ? STATUS_SUCCESS : STATUS_REQUEST_ABORTED;
+}
+
+/* Receipts <Name>Wait (NTSTATUS) and <Name>Fw (dongle status). */
+static VOID ProbeStepReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR WaitName, _In_ PCWSTR FwName,
+                             _In_ NTSTATUS Wait, _In_ LONG Fw)
+{
+    ProbeWriteReceipt(Device, WaitName, (ULONG)Wait);
+    ProbeWriteReceipt(Device, FwName, (ULONG)Fw);
+}
+
+/* brcmf_c_download_blob: 1400-byte chunks; on a failure read <statvar>. */
+static VOID ProbeBlob(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx, _In_ UCHAR *Io, _In_ ULONG IoCap,
+                      _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len, _In_ const char *LoadVar,
+                      _In_ const char *StatVar, _In_ PCWSTR ChunksName, _In_ PCWSTR FwName,
+                      _In_ PCWSTR StatusName)
+{
+    ULONG off = 0, chunks = 0, rl = 0;
+    uint32_t clen = 0;
+    LONG fw = 0;
+    USHORT flag = 0;
+    NTSTATUS st = STATUS_SUCCESS;
+    while (off < Len && bcm_dload_next(Len, off, &flag, &clen) == 0) {
+        SIZE_T n = bcm_dload_build(Io, IoCap, LoadVar, flag, Data + off, clen);
+        if (!n) {
+            st = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+        st = ProbeIoctl(Ctx, BCM_C_SET_VAR, Io, (ULONG)n, NULL, 0, &fw, &rl);
+        chunks++;
+        if (st != STATUS_SUCCESS || fw != 0)
+            break;
+        off += clen;
+    }
+    ProbeWriteReceipt(Device, ChunksName, chunks);
+    ProbeWriteReceipt(Device, FwName, st == STATUS_SUCCESS ? (ULONG)fw : (ULONG)st);
+    if (st != STATUS_SUCCESS || fw != 0) {
+        UCHAR v[4] = {0, 0, 0, 0};
+        LONG fw2 = 0;
+        SIZE_T n = bcm_iovar_build(Io, IoCap, StatVar, v, sizeof(v));
+        if (n && ProbeIoctl(Ctx, BCM_C_GET_VAR, Io, (ULONG)n, v, sizeof(v), &fw2, &rl) == STATUS_SUCCESS && fw2 == 0)
+            ProbeWriteReceipt(Device, StatusName, (ULONG)v[0] | ((ULONG)v[1] << 8) | ((ULONG)v[2] << 16) | ((ULONG)v[3] << 24));
+    }
+}
+
+static VOID ProbeFileBlob(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx, _In_ UCHAR *Io, _In_ ULONG IoCap,
+                          _In_ PCWSTR Param, _In_ const char *LoadVar, _In_ const char *StatVar,
+                          _In_ PCWSTR LenName, _In_ PCWSTR ChunksName, _In_ PCWSTR FwName, _In_ PCWSTR StatusName)
+{
+    WDFSTRING path = NULL;
+    UNICODE_STRING us;
+    UCHAR *data = NULL;
+    ULONG len = 0;
+    if (!NT_SUCCESS(ProbeParamPath(WdfDeviceGetDriver(Device), Param, &path))) {
+        ProbeWriteReceipt(Device, LenName, 0);
+        return;
+    }
+    WdfStringGetUnicodeString(path, &us);
+    if (NT_SUCCESS(ProbeReadFile(&us, &data, &len)) && data && len) {
+        ProbeWriteReceipt(Device, LenName, len);
+        ProbeBlob(Device, Ctx, Io, IoCap, data, len, LoadVar, StatVar, ChunksName, FwName, StatusName);
+    } else {
+        ProbeWriteReceipt(Device, LenName, 0xffffffffu); /* configured but unreadable */
+    }
+    if (data)
+        ExFreePoolWithTag(data, PROBE_TAG);
+    WdfObjectDelete(path);
+}
+
+/* R5: brcmf_c_preinit_dcmds after the proven "ver" (see the rev 16 note). */
+static VOID ProbePreinit(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
+{
+    const ULONG cap = BCM_MB_IOCTL_REQ_LEN;
+    UCHAR *io = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, PROBE_TAG);
+    UCHAR *out = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 512, PROBE_TAG);
+    static const UCHAR zero[68] = {0};
+    LONG fw = 0;
+    ULONG rl = 0, k;
+    NTSTATUS st;
+    SIZE_T n;
+    if (!io || !out) {
+        ProbeWriteReceipt(Device, L"PreinitStatus", 2);
+        goto done;
+    }
+    /* the response buffer "ver" consumed goes back first */
+    if (Ctx->Ioctl.request_id >= 1 && Ctx->Ioctl.request_id <= BCM_MB_POSTED_IOCTL)
+        ProbePostBuffers(Ctx, 1u << (Ctx->Ioctl.request_id - 1), (ULONG)InterlockedExchange(&Ctx->EventRepost, 0));
+
+    /* identity: what the NVRAM gave, then the platform address set as brcmfmac does */
+    n = bcm_iovar_build(io, cap, "cur_etheraddr", zero, 6);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 6, &fw, &rl);
+    ProbeStepReceipt(Device, L"EtherGetWait", L"EtherGetFw", st, fw);
+    ProbeWriteReceipt(Device, L"MacNvramApplied",
+                      (st == STATUS_SUCCESS && fw == 0 && rl >= 6 && RtlCompareMemory(out, Ctx->Mac, 6) == 6) ? 1u : 0u);
+    RtlSecureZeroMemory(out, 6);
+    n = bcm_iovar_build(io, cap, "cur_etheraddr", Ctx->Mac, 6);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"EtherSetWait", L"EtherSetFw", st, fw);
+    n = bcm_iovar_build(io, cap, "cur_etheraddr", zero, 6);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 6, &fw, &rl);
+    ProbeWriteReceipt(Device, L"MacMatches",
+                      (st == STATUS_SUCCESS && fw == 0 && rl >= 6 && RtlCompareMemory(out, Ctx->Mac, 6) == 6) ? 1u : 0u);
+    RtlSecureZeroMemory(out, 6);
+    RtlSecureZeroMemory(io, cap);
+
+    /* revinfo (struct brcmf_rev_info_le, 17 x le32) */
+    RtlZeroMemory(io, sizeof(zero));
+    st = ProbeIoctl(Ctx, BCM_C_GET_REVINFO, io, sizeof(zero), out, sizeof(zero), &fw, &rl);
+    ProbeStepReceipt(Device, L"RevinfoWait", L"RevinfoFw", st, fw);
+    if (st == STATUS_SUCCESS && fw == 0 && rl >= sizeof(zero)) {
+        static const PCWSTR names[17] = {L"RevVendorId", L"RevDeviceId", L"RevRadioRev", L"RevChipRev",
+            L"RevCoreRev", L"RevBoardId", L"RevBoardVendor", L"RevBoardRev", L"RevDriverRev",
+            L"RevUcodeRev", L"RevBus", L"RevChipNum", L"RevPhyType", L"RevPhyRev", L"RevAnaRev",
+            L"RevChipPkg", L"RevNvramRev"};
+        for (k = 0; k < 17; k++)
+            ProbeWriteReceipt(Device, names[k], (ULONG)out[4 * k] | ((ULONG)out[4 * k + 1] << 8) |
+                                                ((ULONG)out[4 * k + 2] << 16) | ((ULONG)out[4 * k + 3] << 24));
+    }
+
+    if (Ctx->StageMask & STAGE_BLOBS) {
+        ProbeFileBlob(Device, Ctx, io, cap, L"ClmFile", "clmload", "clmload_status",
+                      L"ClmLen", L"ClmChunks", L"ClmFw", L"ClmLoadStatus");
+        ProbeFileBlob(Device, Ctx, io, cap, L"TxcapFile", "txcapload", "txcapload_status",
+                      L"TxcapLen", L"TxcapChunks", L"TxcapFw", L"TxcapLoadStatus");
+        {
+            /* calibration: device-unique, Parameters CalBlob, only its length is recorded */
+            WDFKEY key = NULL;
+            UNICODE_STRING name;
+            ULONG len = 0, type = 0;
+            UCHAR *cal = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, 8192, PROBE_TAG);
+            if (cal && NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                                                    WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+                RtlInitUnicodeString(&name, L"CalBlob");
+                if (!NT_SUCCESS(WdfRegistryQueryValue(key, &name, 8192, cal, &len, &type)) || type != REG_BINARY)
+                    len = 0;
+                WdfRegistryClose(key);
+            }
+            ProbeWriteReceipt(Device, L"CalLen", len);
+            if (cal && len)
+                ProbeBlob(Device, Ctx, io, cap, cal, len, "calload", "calload_status",
+                          L"CalChunks", L"CalFw", L"CalLoadStatus");
+            if (cal) {
+                RtlSecureZeroMemory(cal, 8192);
+                ExFreePoolWithTag(cal, PROBE_TAG);
+            }
+            RtlSecureZeroMemory(io, cap);
+        }
+    }
+
+    /* clmver (text) */
+    RtlZeroMemory(io, 256);
+    (VOID)bcm_iovar_build(io, cap, "clmver", zero, 0);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, 256, out, 256, &fw, &rl);
+    ProbeStepReceipt(Device, L"ClmVerWait", L"ClmVerFw", st, fw);
+    if (st == STATUS_SUCCESS && fw == 0 && rl) {
+        out[255] = 0;
+        ProbeWriteReceiptText(Device, L"ClmVer", out, rl < 255 ? rl : 255);
+    }
+    /* mpc 1, scan channel / unassoc time 40 ms, txbf 1 (errors ignored by brcmfmac) */
+    n = bcm_iovar_build_u32(io, cap, "mpc", 1);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"MpcWait", L"MpcFw", st, fw);
+    io[0] = (UCHAR)BCM_DEFAULT_SCAN_TIME; io[1] = io[2] = io[3] = 0;
+    st = ProbeIoctl(Ctx, BCM_C_SET_SCAN_CHANNEL_TIME, io, 4, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"ScanChTimeWait", L"ScanChTimeFw", st, fw);
+    io[0] = (UCHAR)BCM_DEFAULT_SCAN_TIME; io[1] = io[2] = io[3] = 0;
+    st = ProbeIoctl(Ctx, BCM_C_SET_SCAN_UNASSOC_TIME, io, 4, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"ScanUnassocTimeWait", L"ScanUnassocTimeFw", st, fw);
+    n = bcm_iovar_build_u32(io, cap, "txbf", 1);
+    st = ProbeIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    ProbeStepReceipt(Device, L"TxbfWait", L"TxbfFw", st, fw);
+
+    /* read-only answers for R6: country state after the CLM, event mask size */
+    n = bcm_iovar_build(io, cap, "country", zero, 12);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 12, &fw, &rl);
+    ProbeStepReceipt(Device, L"CountryWait", L"CountryFw", st, fw);
+    if (st == STATUS_SUCCESS && fw == 0) {
+        bcm_country c;
+        if (bcm_country_parse(out, 12, &c) == 0) {
+            ProbeWriteReceiptText(Device, L"CountryAbbrev", (const UCHAR *)c.abbrev, 4);
+            ProbeWriteReceiptText(Device, L"CountryCcode", (const UCHAR *)c.ccode, 4);
+            ProbeWriteReceipt(Device, L"CountryRev", (ULONG)c.rev);
+        }
+    }
+    n = bcm_iovar_build(io, cap, "event_msgs", zero, 32);
+    st = ProbeIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, 32, &fw, &rl);
+    ProbeStepReceipt(Device, L"EventMsgsWait", L"EventMsgsFw", st, fw);
+    ProbeWriteReceipt(Device, L"EventMsgsRespLen", rl);
+    ProbeWriteReceipt(Device, L"WlEvents", (ULONG)InterlockedCompareExchange(&Ctx->WlEvents, 0, 0));
+    ProbeWriteReceipt(Device, L"PreinitStatus", 1);
+done:
+    if (io) {
+        RtlSecureZeroMemory(io, cap);
+        ExFreePoolWithTag(io, PROBE_TAG);
+    }
+    if (out) {
+        RtlSecureZeroMemory(out, 512);
+        ExFreePoolWithTag(out, PROBE_TAG);
+    }
+}
+
 /* PASSIVE_LEVEL (D0EntryPostInterruptsEnabled): the msgbuf host side, then GET_VAR "ver". */
 static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
 {
@@ -1220,6 +1539,23 @@ static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
     ProbeWriteReceipt(Device, L"CommonBufferLa", (ULONG)Ctx->CbLa);
     ProbeWriteReceipt(Device, L"CommonBufferLaHigh", (ULONG)(Ctx->CbLa >> 32));
     ProbeWriteReceipt(Device, L"CommonBufferLength", Ctx->Mb.total);
+    {
+        /* explicit DMA bound: the G3c window the HV installed (staged by the bench);
+         * nothing is described to the dongle unless the whole buffer lies inside it */
+        ULONG wb = 0, wl = 0;
+        BOOLEAN have = ProbeParamUlong(WdfDeviceGetDriver(Device), L"DmaWindowBase", &wb) &&
+                       ProbeParamUlong(WdfDeviceGetDriver(Device), L"DmaWindowLength", &wl) && wl;
+        ProbeWriteReceipt(Device, L"DmaWindowBase", wb);
+        ProbeWriteReceipt(Device, L"DmaWindowLength", wl);
+        if (!have) {
+            ProbeWriteReceipt(Device, L"MsgbufStatus", 7);
+            return;
+        }
+        if (Ctx->CbLa < wb || Ctx->CbLa + Ctx->Mb.total > (ULONGLONG)wb + wl) {
+            ProbeWriteReceipt(Device, L"MsgbufStatus", 8);
+            return;
+        }
+    }
 
     /* ring info: ring memory descriptors and TCM-resident indices */
     ri = ProbeTcmRd32(Ctx, sh + BCM_SH_RING_INFO_ADDR);
@@ -1365,6 +1701,9 @@ static VOID ProbeMsgbufUp(_In_ WDFDEVICE Device, _In_ PPROBE_CONTEXT Ctx)
                 len = 255;
             ProbeWriteReceiptText(Device, L"FwVersion", Ctx->CbVa + Ctx->Mb.ioctl_buf_off[id - 1], len);
         }
+        Ctx->TransId = 1; /* "ver" used transaction 1 */
+        if ((Ctx->StageMask & STAGE_PREINIT) && Ctx->Ioctl.status == 0 && Ctx->Ioctl.trans_id == 1)
+            ProbePreinit(Device, Ctx);
     } else {
         /* no interrupt: did the dongle complete anyway?  Separates INTx from firmware. */
         ProbeWriteReceipt(Device, L"CtrlCompleteWAfterTimeout",

@@ -33,8 +33,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.0.15.0 (probe rev 15); the driver has no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.0.15.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.0.16.0 (probe rev 16); the driver has no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.0.16.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -44,6 +44,7 @@
     <ClCompile Include="..\..\common\bcm_bp.c" />
     <ClCompile Include="..\..\common\bcm_fw.c" />
     <ClCompile Include="..\..\common\bcm_msgbuf.c" />
+    <ClCompile Include="..\..\common\bcm_iovar.c" />
     <ClInclude Include="..\..\common\bcm_msgbuf.h" />
     <ClInclude Include="..\..\common\bcm_fw.h" />
     <ClInclude Include="..\..\common\bcm_types.h" />
