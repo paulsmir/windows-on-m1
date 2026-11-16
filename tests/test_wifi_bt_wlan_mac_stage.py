@@ -190,6 +190,16 @@ class Stage(unittest.TestCase):
         leaks = sorted(re.findall(r"WLAN_MAC_LEAK \S+/(\S+)", out))
         self.assertEqual(leaks, ["bssid.txt", "bssid16.txt", "ssid.txt"])
 
+    def test_param_service_switch(self):
+        import importlib, subprocess
+        env = dict(os.environ, WLAN_PARAM_SERVICE="AppleBcmWlan", PYTHONPATH=str(ROOT / "tools/wifi_bt"))
+        out = subprocess.run([sys.executable, "-c", "import wlan_mac_stage as w; print(w.PARAM_KEY)"],
+                             env=env, capture_output=True, text=True).stdout
+        self.assertIn(r"Services\AppleBcmWlan\Parameters", out)
+        env["WLAN_PARAM_SERVICE"] = "Other"
+        rc = subprocess.run([sys.executable, "-c", "import wlan_mac_stage"], env=env, capture_output=True).returncode
+        self.assertNotEqual(rc, 0)
+
     def test_stage_requires_blob_files(self):
         w.save(MAC)
         os.environ["FAKE_BLOBS"] = "BLOBFILES clm=False txcap=True"

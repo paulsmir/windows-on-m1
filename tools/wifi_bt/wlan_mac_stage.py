@@ -32,7 +32,11 @@ from pathlib import Path
 
 DEFAULT_FILE = Path.home() / ".config/agx-bench/wlan-mac.bin"
 REPO_ROOTS = (Path("/Volumes/pwdev/public_windows"), Path(__file__).resolve().parents[2])
-PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\AppleBcmProbe\Parameters"
+# Service whose Parameters the driver reads: AppleBcmProbe (probe) or AppleBcmWlan (WiFiCx W1+).
+PARAM_SERVICE = os.environ.get("WLAN_PARAM_SERVICE", "AppleBcmProbe")
+if PARAM_SERVICE not in ("AppleBcmProbe", "AppleBcmWlan"):
+    raise SystemExit("WLAN_MAC_ERROR WLAN_PARAM_SERVICE must be AppleBcmProbe or AppleBcmWlan")
+PARAM_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Services\%s\Parameters" % PARAM_SERVICE
 # The boot-end package removal deletes the service key, so every boot re-stages these
 # with the address (EXP2514 bench note).  Paths are not sensitive.
 FW_FILE = os.environ.get("WLAN_FW_FILE", r"C:\ProgramData\AppleBcm\firmware\shikoku.trx")
