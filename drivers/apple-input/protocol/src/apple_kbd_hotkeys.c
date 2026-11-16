@@ -3,9 +3,9 @@
 /*
  * Fn is reported by Apple keyboards as vendor usage 0x0003 on page 0x00FF
  * (Apple "top case") or 0xFF00; Linux hid-apple matches the same two pages.
- * The field need not be one bit: the J313 internal keyboard declares it as a
- * single 7-bit variable field after the Consumer Eject bit (EXP2494 descriptor
- * dump, 182 bytes, sha256 5ad48fba...).  Fn is "down" when the field is
+ * The field need not be one bit: an internal keyboard may declare it as a
+ * single 7-bit variable field after the Consumer Eject bit (see the real
+ * descriptor fixture in tests/fixtures).  Fn is "down" when the field is
  * non-zero.  Fields wider than 8 bits are not accepted.
  */
 static bool is_fn_usage(uint32_t page, uint32_t usage)
