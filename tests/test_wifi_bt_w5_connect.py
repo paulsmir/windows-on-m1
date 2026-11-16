@@ -528,7 +528,8 @@ class W5Connect(unittest.TestCase):
         self.assertIn('WlanSetU32(bus, "wsec", ws | 0x4u', keys[g:])
         hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
         self.assertIn("bcm_fw_move_class(Ev->event_type, Ev->status)", hook)
-        self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid) ? &w->FwMoveOther : &w->FwMoveSame", hook)
+        self.assertIn("BOOLEAN other = bcm_bss_differs(Ev->addr, w->Bssid) ? TRUE : FALSE;", hook)
+        self.assertIn("InterlockedIncrement(other ? &w->FwMoveOther : &w->FwMoveSame);", hook)
         for r in ("WlanVarAllAsBrcmfmac", "WlanRoamEngine", "WlanWnmDefault", "WlanArpNd", "WlanFakeFrag",
                   "WlanJoinPref", "WlanWsecAfterGtk", "WlanFwMoves", "WlanFwMoveSame", "WlanFwMoveOther",
                   "WlanFwRoamAttempts"):
