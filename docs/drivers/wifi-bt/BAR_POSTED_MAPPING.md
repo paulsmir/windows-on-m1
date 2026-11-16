@@ -106,6 +106,40 @@ before any code:
 4. **Gate for A:** a full list of m1n1 stage-2 descriptor encodings and their FWB
    equivalents (Arm ARM, stage-2 memory attributes with FWB), reviewed before any code.
 
+## Implementation status (D)
+
+**Code:** m1n1 branch `wifi/bar-ro` (based on `wifi/bench-int` 6468a0ae), commits 40a35be0 and
+bb05566f9fdbea9bbbb7099ef12fb3fafcec7e08.
+- `src/apcie_bar_ro.c/.h`: pure decisions with host test `tests/apcie_bar_ro_test.c`:
+  - stage-2 leaf with S2AP read-only and MemAttr "unchanged";
+  - window check;
+  - DFSC permission fault;
+  - classification: NOT_OURS / REPLAY_WRITE / UNEXPECTED.
+- `hv_vm.c` (under `PCIE_WLAN_DMA`): `hv_map_hw_ro`, `hv_vm_set_ro_window`, and
+  `hv_ro_window_fault` in the hardware-page branch of `hv_handle_dabort`, before the "race"
+  retry.
+  - A write permission fault inside the window is decoded with `emulate_store` and handed to
+    the existing posted hook (53e85469). The caller steps over the store.
+  - Anything else inside the window is refused and counted, with the first 4 printed.
+  - Faults outside the window keep their path.
+- `hv_apcie_ecam.c`: `hv_apcie_bar_ro_init`, proxy op `P_HV_APCIE_BAR_RO` 0xc47.
+  - The stats line reads "APCIE BAR read-only reads=… writes=… unexpected=…".
+  - In D, reads must stay 0.
+- Python: `WOM1_WIFI_PCIE_BAR_RO=1`, exclusive with `WOM1_WIFI_PCIE_BAR_TRAP`.
+- FWB read helper (M1): `proxyclient/tools/wifi_fwb_probe.py`. It reads ID_AA64MMFR2_EL1
+  [43:40] at the proxy and writes nothing.
+
+**Builds:**
+- Default build: byte-identical to the bench m1n1, **6a9c2435**, verified by building
+  bb05566f.
+  - `#line` directives after each inserted block keep every `__LINE__` that asserts embed.
+  - The first attempt without them differed in 32 bytes.
+- Wireless build (`WIFI_PCIE_LINK=1`): m1n1.macho sha256
+  6d9b9a4dafc9f9e8fb6dde4beb9fd6f23b92e38c117657d8307e4cf4c54d7a3f. Copy in
+  `.local/handoff/wifi-bt/m1n1-barro-bb05566f-wifi.macho`.
+
+**Static test:** public_windows `tests/test_wifi_bt_bar_ro.py`.
+
 ## Smallest falsifiable checkpoint (D)
 
 - An m1n1 opt-in `WOM1_WIFI_PCIE_BAR_RO=1`: the BAR window is stage-2 read-only, writes
