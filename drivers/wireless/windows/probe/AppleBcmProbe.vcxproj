@@ -32,14 +32,15 @@
     <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
   </PropertyGroup>
   <ItemDefinitionGroup>
-    <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.0.17.0 (probe rev 17); the driver has no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.0.17.0</TimeStamp></Inf>
+    <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;..\bcmbus;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <!-- INF DriverVer is 0.0.18.0 (probe rev 18); the driver has no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.0.18.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
     <ClCompile Include="AppleBcmProbe.c" />
+    <ClCompile Include="..\bcmbus\BcmBus.c" />
     <ClCompile Include="..\..\common\bcm_chips.c" />
     <ClCompile Include="..\..\common\bcm_bp.c" />
     <ClCompile Include="..\..\common\bcm_fw.c" />

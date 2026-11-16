@@ -4,7 +4,7 @@ import re
 import unittest
 from pathlib import Path
 
-SRC = (Path(__file__).resolve().parents[1] / "drivers/wireless/windows/probe/AppleBcmProbe.c").read_text()
+SRC = "".join((Path(__file__).resolve().parents[1] / "drivers/wireless/windows/bcmbus" / f).read_text() for f in ("BcmBus.h", "BcmBus.c"))
 
 
 def body(sig):
@@ -14,29 +14,29 @@ def body(sig):
 
 class Rev17(unittest.TestCase):
     def test_order(self):
-        b = body("static VOID ProbeScan(")
+        b = body("static VOID BcmScan(")
         seq = ['"scan_ver"', '"event_msgs_ext", zero, 4', "BCM_C_UP", "BCM_C_SET_INFRA",
-               '"mpc", 0', '"escan"', "ProbePostBuffers(Ctx, 0", '"mpc", 1']
+               '"mpc", 0', '"escan"', "BcmPostBuffers(Ctx, 0", '"mpc", 1']
         pos = [b.index(t) for t in seq]
         self.assertEqual(pos, sorted(pos))
         self.assertNotIn('"country"', b.split('"escan"')[0].split("scan_ver")[1])
 
     def test_receipts_counts_only(self):
-        b = body("static VOID ProbeScan(") + body("static VOID ProbeScanEvent(")
+        b = body("static VOID BcmScan(") + body("static VOID BcmScanEvent(")
         for line in b.splitlines():
-            if "ProbeWriteReceipt" in line:
+            if "BcmWriteReceipt" in line:
                 self.assertNotRegex(line, r"[Ss]sid|Bssid|bssid|ev\.data|\bb\.", line)
-        self.assertNotIn("ProbeConsoleTail", body("static VOID ProbeScan("))
-        self.assertIn("RtlSecureZeroMemory(Ctx->Bss, sizeof(Ctx->Bss));", body("static VOID ProbeScan("))
+        self.assertNotIn("BcmConsoleTail", body("static VOID BcmScan("))
+        self.assertIn("RtlSecureZeroMemory(Ctx->Bss, sizeof(Ctx->Bss));", body("static VOID BcmScan("))
 
     def test_event_buffer_scrubbed_before_repost(self):
-        dpc = body("ProbeEvtDpc(_In_")
+        dpc = body("BcmEvtDpc(_In_")
         z = dpc.index("RtlZeroMemory(eb, BCM_MB_CTRL_BUF_LEN);")
         r = dpc.index("InterlockedOr(&ctx->EventRepost")
         self.assertLess(z, r)
 
     def test_no_country_set(self):
-        self.assertNotRegex(SRC, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = ProbeIoctl\(Ctx, BCM_C_SET_VAR')
+        self.assertNotRegex(SRC, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
 
 
 if __name__ == "__main__":

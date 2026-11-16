@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * BcmBus: the KMDF bus/firmware layer shared by AppleBcmProbe (the bench regression tool)
+ * and the AppleBcmWlan WiFiCx miniport.  Extracted unchanged from AppleBcmProbe rev 17
+ * (W1a, docs/drivers/wifi-bt/W1_WIFICX_SKELETON.md): BAR/TCM access, chip inventory and
+ * reset, firmware download with the platform MAC, msgbuf host side with DMA indices, the
+ * shared INTx ISR/DPC, ioctl/iovar, blob upload, preinit and passive escan.  Receipts keep
+ * their names (registry, MAC/calibration redacted) so probe runs stay comparable.
+ * OS-independent logic lives in drivers/wireless/common (host-tested).
+ */
+#ifndef BCM_BUS_H
+#define BCM_BUS_H
+
+#include <ntddk.h>
+#include <wdf.h>
+
+#include "bcm_bp.h"
+#include "bcm_chip.h"
+#include "bcm_msgbuf.h"
+#include "bcm_iovar.h"
+#include "bcm_escan.h"
+
+/* Rev 17 (R6, first scan): StageMask 0x1000 (after 0x400) runs one PASSIVE escan, all
+ * channels, no SSID, with the regulatory state the firmware holds after R5 (no country
+ * is set).  Order from brcmfmac: GET scan_ver (feature attach; version 1 if unsupported),
+ * event_msgs_ext probe and SET mask {E_IF, E_ESCAN_RESULT} (27-byte WCC mask, plain
+ * event_msgs if ext is unsupported), C_UP 0, SET_INFRA 1 (brcmf_config_dongle), mpc 0,
+ * "escan" (scan_param v1..v4 per scan_ver, brcmf_run_escan), event buffers re-posted
+ * while results stream, mpc 1 after the final status.  8 event buffers
+ * (BRCMF_MSGBUF_MAX_EVENTBUF_POST).  Results are parsed in the DPC exactly as
+ * brcmf_cfg80211_escan_handler accepts them; receipts are counts only: records, unique
+ * BSS (by BSSID + band, in a transient table that is zeroed afterwards), per band, a
+ * channel histogram and RSSI min/max.  No SSID or BSSID is ever written anywhere, the
+ * parsed event buffer is zeroed before it is re-posted, and no console snapshot is
+ * taken after the scan. */
+#define STAGE_SCAN 0x1000u
+#define PROBE_BSS_MAX 128u
+#define PROBE_CHAN_MAX 64u
+typedef struct PROBE_BSS_ENTRY {
+    UCHAR Bssid[6];
+    UCHAR Band;
+    UCHAR Channel;
+    SHORT Rssi;
+} PROBE_BSS_ENTRY;
+/* Rev 16 (after EXP2516: GET "ver" answered).  R5 = identity and regulatory data, no radio
+ * activity, after the proven "ver" ioctl, as brcmf_c_preinit_dcmds (Asahi common.c):
+ *   0x400 STAGE_PREINIT: GET cur_etheraddr (MacNvramApplied), SET cur_etheraddr (the
+ *         platform address, as brcmfmac does when it has one), GET again (MacMatches),
+ *         GET revinfo (dcmd 98), GET clmver, SET mpc 1, SET_SCAN_CHANNEL_TIME and
+ *         SET_SCAN_UNASSOC_TIME 40 ms, txbf 1 (errors ignored, as brcmfmac), and two
+ *         read-only answers for R6: GET country, GET event_msgs.
+ *   0x800 STAGE_BLOBS (with 0x400): clmload, txcapload and calload between revinfo and
+ *         clmver, exactly brcmf_c_download_blob (1400-byte dload chunks, *_status read on
+ *         failure).  Files: Parameters ClmFile / TxcapFile; calibration: Parameters CalBlob
+ *         (REG_BINARY, device-unique, staged like the MAC; only its length is recorded).
+ *         A missing CalBlob is skipped, as brcmfmac skips a missing cal blob.
+ * Every ioctl re-posts the response buffer it consumed and any consumed event buffer
+ * (brcmf_msgbuf_process_ioctl_complete / process_event).  The address is never a
+ * receipt: MacNvramApplied / MacMatches are 0/1.
+ * Explicit DMA bound (EXP2516 bench note): Parameters DmaWindowBase / DmaWindowLength
+ * (the G3c window the HV uses, staged with the address); without them the msgbuf stage
+ * refuses (MsgbufStatus 7), and a common buffer outside them refuses (MsgbufStatus 8),
+ * both before any ring is described to the dongle. */
+#define STAGE_PREINIT 0x400u
+#define STAGE_BLOBS   0x800u
+/* Rev 15 (after EXP2515: rings up, one INTx claimed, but the dongle never consumed the
+ * control submit ring, no completion, no DMA at all).  Two StageMask behaviour bits, each
+ * one brcmfmac contract the probe did not follow, selectable per restart in one package:
+ *   0x100 STAGE_DMA_IDX: when the shared flags carry DMA_INDEX, ring indices live in host
+ *         memory exactly as brcmf_pcie_init_ringbuffers: a block of
+ *         (max_sub + max_compl) x idx_sz x 2 in the common buffer, its four block
+ *         addresses written to ring info +20/+28/+36/+44, 16-bit index values in
+ *         idx_sz-byte slots (4 when DMA_2B_IDX is clear).
+ *   0x200 STAGE_PREINIT_ORDER: brcmfmac order - post the ioctl-response and event buffers
+ *         (bell rung) BEFORE enabling the mailbox mask and THEN hostready
+ *         (brcmf_msgbuf attach -> brcmf_pcie_preinit: intr_enable, hostready).
+ * Diagnostics (no behaviour change): the first MAILBOXINT values the ISR claims
+ * (FirstMbInt, MbIntLog), raw ring info (RingInfoRaw, RiMax*), shared trap address and
+ * a second console snapshot after the ioctl wait (FwConsoleAfter), console text up to
+ * 4 KiB. */
+#define STAGE_DMA_IDX        0x100u
+#define STAGE_PREINIT_ORDER  0x200u
+#define PROBE_TEXT_MAX       4096u
+/* Rev 14 (after EXP2513: the proxy reference download boots this firmware only with the
+ * platform MAC appended, V6): the NVRAM image gets "macaddr=%pM" exactly as brcmfmac's
+ * brcmf_fw_add_macaddr (any macaddr line of the file is dropped).  The address comes from
+ * the service Parameters value MacAddress (REG_BINARY, 6 bytes) that the bench stages
+ * from the ADT /arm-io/wlan local-mac-address at run time; it is never written to a
+ * receipt.  Without a valid value the download stage refuses (DownloadStatus 12 =
+ * DlNoMac) instead of booting the firmware into the 83-ms stop.  Every binary/text
+ * receipt that carries dongle memory is passed through bcm_redact_mac first (raw bytes
+ * zeroed, text form "xx:..."); the receipt MacRedactions counts the hits.  The production
+ * source of the address is firmware (Mu/ACPI), see docs/drivers/wifi-bt/MAC_ADDRESS_PATH.md. */
+/* Rev 13: StageMask bit 0x80 = read the OTP AFTER the watchdog reset round trip, just
+ * before the download (brcmf_pcie_probe order: chip attach/reset, then
+ * brcmf_pcie_read_otp, then the download); with 0x80 the early 0x04 position is skipped. */
+#define STAGE_OTP_LINUX_ORDER 0x80u
+/* Rev 12 (behaviour variable after EXP2508): StageMask bit 0x40 keeps the function's link
+ * power management OFF across the firmware boot: LinkCtl ASPM (bits 1:0) and Enable Clock
+ * PM (bit 8, CLKREQ#) cleared before the download and not restored.  Windows enabled them
+ * on the endpoint (LinkCtl 0x0142) while its writes to the root port's LinkCtl are dropped
+ * by the m1n1 filter, so endpoint and root port disagree during the boot - a state Linux
+ * does not have.  DevCtl2 / LinkCtl2 are recorded for the next step. */
+#define STAGE_LINKPM_OFF 0x40u
+#define PCI_EXP_LNKCTL_CLKPM 0x100u
+/* Rev 11 (after EXP2508: guard re-seeded to 0x00BED12F, not an image constant): the 256
+ * seed bytes written below the NVRAM (BCryptGenRandom entropy) are also recorded as the
+ * REG_BINARY receipt SeedBytes, so the firmware's guard can be compared with them.
+ * Diagnostic only: remove once the seed path is settled. */
+/* Rev 10 (after EXP2507: firmware console "RO overwritten 003728df" at 83 ms): read-only
+ * post-timeout image diff.  After the poll every image word is compared with the file:
+ * total changed words, a per-64-KiB histogram, the first 128 changes (address, file
+ * value, TCM value) and TCM 0..0xFF (the reset-vector area) as REG_BINARY receipts. */
+/* Rev 9 (after EXP2506, R3 timeout): read-only download diagnostics.  Before releasing
+ * the CR4, every firmware word, the NVRAM image, the seed footer and the last word are
+ * read back from TCM and compared (mismatch count, first offset, expected/actual); the
+ * write and verify phases are timed.  After release the CR4 agent IOCTL/RESET_CTL are
+ * read back; on a timeout the last 64 KiB of RAM and the first 4 KiB after the image are
+ * stored as REG_BINARY receipts (firmware console text / trap data are expected there). */
+/* Rev 8 (after EXP2501): registry markers did not survive the HV panic, so every stage
+ * marker is also written as one byte to the function's config 0x3C (Interrupt Line, a
+ * software scratch byte); the m1n1 ECAM filter prints it on the vUART ("guest marker"),
+ * which survives any guest or HV failure.  At load start the guest MAIR_EL1 is sent the
+ * same way (0xA0, eight bytes low first, 0xA1) and recorded: it tells which Device memory
+ * types Windows has available for MmMapIoSpaceEx(PAGE_NOCACHE), without a fault.  The
+ * original 0x3C value is restored at ReleaseHardware. */
+#define CFG_INTLINE 0x3c
+/* Rev 7 (after EXP2499): staged, crash-attributable bring-up in one package.  The service
+ * Parameters value StageMask enables stages one at a time (default 0x01 = EROM + agent
+ * states only); before each stage a "Stage" marker is written and the device key is
+ * flushed (ZwFlushKey), so a crash names its step.  No core register is touched before
+ * its agent shows clock on and out of reset (EXP2499: CR4 bank registers read while the
+ * core was still in reset -> SError storm).
+ *   0x01 EROM walk, agent states, PCIe capability      0x02 CR4 passive, TCM size
+ *   0x04 OTP                                           0x08 watchdog reset round trip
+ *   0x10 firmware download (needs 0x02|0x08)           0x20 msgbuf: first INTx/DMA, "ver"
+ */
+#define STAGE_EROM     0x01u
+#define STAGE_PASSIVE  0x02u
+#define STAGE_OTP      0x04u
+#define STAGE_WDRESET  0x08u
+#define STAGE_DOWNLOAD 0x10u
+#define STAGE_MSGBUF   0x20u
+/* Rev 6 (R4 = G4-3/G4-4): after the firmware is up, the msgbuf host side: shared-area
+ * parse + host capabilities, a firmware console snapshot, one 32-bit WDF common buffer
+ * holding the five common rings (TCM indices), scratch/ring-update buffers, the line
+ * interrupt claimed on PCIe2 MAILBOXINT with a DPC draining the control-complete ring,
+ * hostready, ioctl-response and event buffer posts, and one ioctl GET_VAR "ver".  First
+ * real INTx (the claim count) and first real DMA (the completion and the version string
+ * written by the dongle into host memory). */
+/* Rev 5 (R3 = G4-1/G4-2): after the rev-4 inventory, the per-load reset path (watchdog
+ * reset, CR4 halted, D11 disabled), then the brcmfmac PCIe download: firmware at rambase,
+ * NVRAM image at the top of RAM with the Apple random-seed footer below it, reset vector
+ * to TCM 0, CR4 released, and the last RAM word polled for the shared-area address.
+ * Mailbox interrupts stay masked and no ring exists, so the dongle has nothing to DMA.
+ * Files: service Parameters FirmwareFile / NvramFile (NT paths, set by the bench).  Without
+ * them the load stops after the reset round trip (DownloadStatus 2): the R2 rung.
+ * ReleaseHardware resets the chip again when firmware was started. */
+/* Rev 4 (G4-0 / BT-1, docs/drivers/wifi-bt/G4_FIRMWARE_AND_BT.md): after the chip ID, walk
+ * the enumeration ROM, read the ARM CR4 state and TCM size, parse the OTP module string,
+ * read DevCap.FLR, then do one brcmfmac-style watchdog reset round trip (ASPM off around
+ * it) and re-read the chip ID.  Still no DMA and no firmware.  The Bluetooth function
+ * binds too: receipts and its line interrupt only, no BAR access. */
+
+#define BCM_TAG 'pmcB'
+#define PROBE_STORM_LIMIT 64
+
+typedef enum PROBE_STATUS {
+    BcmNotRun = 0,
+    BcmOk = 1,
+    BcmNoBar0 = 2,
+    BcmMapFailed = 3,
+    BcmNoBusInterface = 4,
+    BcmWindowMismatch = 5,
+    BcmUnexpectedChip = 6,
+    BcmUnknownDevice = 7,
+    BcmBluetoothFunction = 8,
+} PROBE_STATUS;
+
+typedef enum DOWNLOAD_STATUS {
+    DlNotRun = 0,
+    DlSharedOk = 1,
+    DlNoFiles = 2,
+    DlFileError = 3,
+    DlNoTcmBar = 4,
+    DlPlanError = 5,
+    DlTimeout = 6,
+    DlBadShared = 7,
+    DlNvramError = 8,
+    DlRngError = 9,
+    DlNoCore = 10,
+    DlNoMemory = 11,
+    DlNoMac = 12,
+} DOWNLOAD_STATUS;
+
+typedef struct BCM_BUS {
+    PVOID Bar0;
+    SIZE_T Bar0Length;
+    BUS_INTERFACE_STANDARD Bus;
+    BOOLEAN BusValid;
+    WDFINTERRUPT Interrupt;
+    WDFTIMER Timer;
+    ULONG TimerShot;
+    volatile LONG IsrCount;
+    volatile LONG StormGuard;
+    volatile LONG GuardQueued;
+    KDPC GuardDpc[2];          /* [0] targets CPU 0, [1] targets CPU 1 */
+    ULONG WindowCached;        /* BAR0 window register value, ~0 = unknown */
+    PVOID Tcm;                 /* second memory BAR: TCM */
+    SIZE_T TcmLength;
+    BOOLEAN FwStarted;
+    bcm_bp_cores *Cores;       /* EROM result, kept for the release-time reset */
+    ULONG Pcie2Rev;
+    /* rev 6: msgbuf host side */
+    ULONG SharedAddr, ShFlags, RamSize;
+    WDFDMAENABLER DmaEnabler;
+    WDFCOMMONBUFFER CommonBuffer;
+    PUCHAR CbVa;
+    ULONGLONG CbLa;
+    bcm_mb_layout Mb;
+    ULONG MbIntReg, MbMaskReg, MbIntBits, H2dMb0, H2dMb1;
+    volatile LONG RingsUp;
+    volatile LONG Claims;
+    volatile LONG D2hItems;
+    volatile LONG OtherItems;
+    KEVENT IoctlDone;
+    bcm_mb_completion Ioctl;
+    ULONG StageMask;
+    ULONG StageMaskFixed;      /* non-zero: the driver's own mask (miniport); 0: registry */
+    ULONG ClientVersion;       /* the client driver's revision (receipt ProbeVersion) */
+    UCHAR Mac[6];              /* platform address (Parameters MacAddress); never a receipt */
+    BOOLEAN MacValid;
+    volatile LONG MacRedactions;
+    volatile LONG FirstMbInt;
+    volatile LONG MbIntLogN;
+    ULONG MbIntLog[8];
+    ULONG TransId;
+    volatile LONG EventRepost;  /* bit n: event buffer 0x100 + n consumed */
+    volatile LONG WlEvents;
+    /* R6 scan state: written by the DPC while ScanActive, read after ScanDone */
+    volatile LONG ScanActive;
+    KEVENT ScanDone;
+    ULONG ScanFinal, ScanRecords, ScanEvents, ScanParseErrors, ScanEtherType, BssCount;
+    PROBE_BSS_ENTRY Bss[PROBE_BSS_MAX];
+    UCHAR IntLineSaved;
+    BOOLEAN IntLineValid;
+} BCM_BUS, *PBCM_BUS;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BCM_BUS, BcmBusGetContext)
+
+EVT_WDF_INTERRUPT_ISR BcmEvtIsr;
+EVT_WDF_INTERRUPT_DPC BcmEvtDpc;
+KDEFERRED_ROUTINE BcmGuardDpc;
+
+/* driver event helpers */
+VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx);
+NTSTATUS BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
+                               _In_ WDFCMRESLIST ResourcesTranslated);
+VOID BcmBusD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device);
+NTSTATUS BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated);
+
+/* services for the client drivers */
+VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
+VOID BcmWriteReceiptBinary(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) PVOID Data, _In_ ULONG Len);
+VOID BcmWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const UCHAR *SrcRaw, _In_ ULONG Len);
+VOID BcmStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
+ULONG BcmStageMask(_In_ WDFDEVICE Device);
+NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Value);
+VOID BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);
+NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
+                  _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,
+                  _Out_ LONG *FwStatus, _Out_ ULONG *RespLen);
+
+#endif
