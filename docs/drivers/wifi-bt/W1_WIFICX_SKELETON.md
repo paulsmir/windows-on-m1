@@ -182,11 +182,11 @@ at a time.
   - Then capabilities from firmware queries, all recorded as receipts:
     - `txchain`/`rxchain` → stream counts;
     - `chanspecs` → channel lists per band;
-    - `cap` → feature string, plus **CapExtSae** 0/1 (decision 4: if 0, WPA3 is reported
+    - `cap` → feature string, plus **WlanCapSaeExt** 0/1 (brcmfmac token `sae_ext`; `sae ` = firmware SAE as WlanCapSae) (decision 4: if 0, WPA3 is reported
       to the user before W6).
 - **Capability setters, conservative:**
   - device: radio states, streams, `ActionFramesSupported` 0, `NumRadios` 1,
-    `SAEAuthenticationSupported` = CapExtSae;
+    `SAEAuthenticationSupported` FALSE in W1 (set from WlanCapSaeExt in W6);
   - band: 2.4 and 5 GHz only, channels from `chanspecs`;
   - PHY: 11b/g/a/n/ac rate tables; 11ax later;
   - station: open and WPA2-PSK CCMP pairs only, list sizes from brcmfmac's limits.
@@ -217,7 +217,7 @@ at a time.
 | Step | Pass | Stop / recovery |
 |---|---|---|
 | W1a probe rev 18, StageMask 0x1DFF, same boot as a fresh launch | every EXP2519 receipt reproduced: DownloadStatus 1, MacMatches 1, Clm/Txcap/Cal 0, ScanFinalStatus 0, BssUnique > 0; DART unchanged | any difference → the refactor is wrong; remove; probe rev 17 is the known-good |
-| W1b install | the device binds AppleBcmWlan, no Code 31/39/10; DownloadStatus 1; `ver` receipt; CapExtSae recorded; capability receipts | a Code → INF or capability set (then the sample is needed); remove the package, reinstall the probe |
+| W1b install | the device binds AppleBcmWlan, no Code 31/39/10; DownloadStatus 1; `ver` receipt; WlanCapSaeExt recorded; capability receipts | a Code → INF or capability set (then the sample is needed); remove the package, reinstall the probe |
 | W1b adapter | `netsh wlan show drivers` lists the adapter (WiFiCx/WDI driver, radio types); `netsh wlan show interfaces` shows it disconnected | adapter missing → the message-ID receipts show which command failed |
 | W1b radio | toggling Wi-Fi in Settings sends SET_RADIO_STATE; receipts count the M3/M4; firmware C_UP/C_DOWN status 0 | — |
 | all | no SError, DART unchanged, StormGuard 0, redaction gate OK | DART stop rule as always |
@@ -230,3 +230,28 @@ at a time.
 
 **Size:** W1a 2 days, W1b 4–5 days (as planned: W1 4–5 days, plus the refactor that
 the shared-layer rule requires).
+
+## 7. As built (2026-11-16)
+
+- **W1a** `82a041353`: shared `drivers/wireless/windows/bcmbus` (BcmBus.c/.h).
+  - Probe rev 18 is a thin client.
+  - A rename-normalised diff against rev 17 shows only the wrapper, static,
+    StageMaskFixed and ClientVersion changes.
+  - Guard test: `tests/test_wifi_bt_bcmbus_shared.py`.
+- **W1b** `289cb2d18`: `drivers/wireless/windows/miniport` (AppleBcmWlan.cpp/.inf/.vcxproj).
+  - **Build facts** found on the builder's WDK:
+    - `NetAdapterDriver` and `WifiDriver` must be set in the Globals group, before
+      `Microsoft.Cpp.Default.props`; CX.Default.props evaluates the NetAdapter group
+      before the WiFi group.
+    - `ndis.h` needs no manual NDIS macros under `NETCX_ADAPTER_2`.
+    - The TLV library (`wlan\2.0\WificxTLVGenParse.lib`) is linked by hand and needs the
+      client's `operator new(size_t, size_t)` / `operator delete(void*)`.
+  - **Receipts the run must read** (same registry key as the probe):
+    - ProbeVersion 0x10001;
+    - the bus receipts as in R5b;
+    - WlanDevCaps / Sta / Band / PhyCapsStatus;
+    - WlanAdapterCreate / Init / Start;
+    - WlanMacPresent;
+    - WlanFwCap, WlanCapSae, WlanCapSaeExt, WlanTxChain / RxChain;
+    - WlanRadioParse / Requested / Fw;
+    - WlanCommands, WlanUnsupported, WlanCmdIds (pairs {WDI id, count}).
