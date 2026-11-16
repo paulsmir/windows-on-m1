@@ -535,6 +535,32 @@ class W5Connect(unittest.TestCase):
             self.assertIn(f'L"{r}"', MP)
         self.assertIn("Ctx->WnmBefore = before;", BUS)
 
+    def test_link_quality_and_statistics(self):
+        # night (1): LINK_STATE_CHANGE after association (Learn: on a speed change or a quality
+        # change > 5), samples on the worker only, GET_STATISTICS from the last sample
+        smp = body(MP, "static VOID WlanLinkSample(")
+        self.assertIn('BcmBusGetVarIn(bus, "sta_info", w->Bssid, 6, out, sizeof(out), &fw, &rl)', smp)
+        self.assertIn("BCM_C_GET_RSSI_IOCTL", smp)
+        self.assertLess(smp.index("bcm_sta_info_parse("), smp.index("BCM_C_GET_RSSI_IOCTL"))
+        self.assertIn("bcm_linkq_update(&w->LinkQ, q, si.tx_kbps, si.rx_kbps)", smp)
+        self.assertIn("if (!haveRssi)\n        return;", smp)
+        ind = body(MP, "static VOID WlanIndicateLinkState(")
+        self.assertIn("RtlCopyMemory(d.LinkStateChangeParameters.PeerMACAddress.Address, w->Bssid, 6);", ind)
+        self.assertIn("WDI_INDICATION_LINK_STATE_CHANGE", ind)
+        con = body(MP, "static VOID WlanDoConnect(")
+        ok = con.index("InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);")
+        self.assertLess(ok, con.index("WlanQueueWork(Device, WLAN_WORK_LINKQ, 0, NULL);"))
+        tm = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn("InterlockedCompareExchange(&w->LinkQPending, 1, 0) == 0", tm)
+        self.assertNotIn("BcmBusGetVarIn", tm)                   # never an ioctl from the timer
+        self.assertNotIn("BcmBusIoctlGet", tm)
+        oid = MP[MP.index("case WDI_GET_STATISTICS: {"):MP.index("case WDI_TASK_CONNECT: {")]
+        self.assertIn("stats.PeerMACStatistics.SimpleAssign(&mac, 1);", oid)
+        self.assertNotIn("BcmBus", oid)                           # the OID never waits on the firmware
+        for r in ("WlanLinkQSamples", "WlanLinkQIndications", "WlanLinkQStaFw", "WlanLinkQRssiSrc",
+                  "WlanLinkQRssi", "WlanLinkQLast"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

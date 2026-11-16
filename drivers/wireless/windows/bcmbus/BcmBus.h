@@ -506,6 +506,15 @@ NTSTATUS BcmBusGetPm(_In_ PBCM_BUS Ctx, _Out_ ULONG *Pm, _Out_ LONG *Fw);
 NTSTATUS BcmBusVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set, _Inout_ ULONG *Value,
                       _Out_ LONG *Fw);
 BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx);
+/* Night (1): iovar GET whose request carries input (sta_info: the peer address first), and
+ * a raw ioctl with a buffer (GET_RSSI scb_val); PASSIVE, serialised with every other ioctl
+ * on the worker */
+NTSTATUS BcmBusGetVarIn(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_reads_bytes_(InLen) const UCHAR *In,
+                        _In_ ULONG InLen, _Out_writes_bytes_(OutLen) UCHAR *Out, _In_ ULONG OutLen, _Out_ LONG *Fw,
+                        _Out_ ULONG *RespLen);
+NTSTATUS BcmBusIoctlGet(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len,
+                        _Out_ LONG *Fw, _Out_ ULONG *RespLen);
+#define BCM_C_GET_RSSI_IOCTL        127u   /* BRCMF_C_GET_RSSI, scb_val {le32 val, ea[6]} */
 /* 0.1.33.0: buffer iovar GET (Set FALSE; *RespLen out) or SET; PASSIVE */
 NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
                       _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen);  /* 0.1.31.0: any flowring slot not free */

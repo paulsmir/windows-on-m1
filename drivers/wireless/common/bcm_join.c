@@ -550,3 +550,87 @@ int bcm_fw_move_class(uint32_t ev, uint32_t status)
         return 2;
     return 0;
 }
+
+static uint32_t sta_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+int bcm_sta_info_parse(const uint8_t *b, size_t len, bcm_sta_info *o)
+{
+    size_t have;
+    memset(o, 0, sizeof(*o));
+    if (!b || len < 52u)
+        return -1;
+    o->ver = (uint32_t)b[0] | (uint32_t)b[1] << 8;
+    have = (size_t)((uint32_t)b[2] | (uint32_t)b[3] << 8);
+    if (have > len)
+        have = len;
+    o->assoc = (sta_le32(b + 8) & 0x10u) ? 1u : 0u;
+    o->stats = 0;
+    if (o->ver >= 3u && have >= 84u) {
+        o->stats = 1;
+        o->tx_pkts = sta_le32(b + 52);
+        o->tx_failures = sta_le32(b + 56);
+        o->rx_ucast = sta_le32(b + 60);
+        o->rx_mcast = sta_le32(b + 64);
+        o->tx_kbps = sta_le32(b + 68);
+        o->rx_kbps = sta_le32(b + 72);
+        o->decrypt_ok = sta_le32(b + 76);
+        o->decrypt_fail = sta_le32(b + 80);
+    }
+    if (o->ver >= 4u && have >= 96u) {
+        o->tx_tot = sta_le32(b + 84);
+        o->rx_tot = sta_le32(b + 88);
+        o->tx_mcast = sta_le32(b + 92);
+    }
+    if (o->ver >= 4u && have >= 148u) {
+        int32_t sum = 0, n = 0;
+        unsigned i;
+        for (i = 0; i < 4u; i++) {
+            int32_t r = (int32_t)(int8_t)b[144u + i];
+            if (r != 0) {
+                sum += r;
+                n++;
+            }
+        }
+        if (n) {
+            o->has_rssi = 1;
+            o->rssi = sum / n;
+        }
+    }
+    return 0;
+}
+
+void bcm_linkq_reset(bcm_linkq *l)
+{
+    memset(l, 0, sizeof(*l));
+}
+
+static int speed_moved(uint32_t was, uint32_t now)
+{
+    uint32_t d;
+    if (now == 0u || now == was)
+        return 0;
+    if (was == 0u)
+        return 1;
+    d = now > was ? now - was : was - now;
+    return (uint64_t)d * 10u >= (uint64_t)was;
+}
+
+int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbps)
+{
+    int due;
+    uint32_t dq = q > l->q ? q - l->q : l->q - q;
+    due = !l->primed || dq > 5u || speed_moved(l->tx, tx_kbps) || speed_moved(l->rx, rx_kbps);
+    if (!due)
+        return 0;
+    l->primed = 1;
+    l->q = q;
+    if (tx_kbps)
+        l->tx = tx_kbps;
+    if (rx_kbps)
+        l->rx = rx_kbps;
+    l->indicated++;
+    return 1;
+}

@@ -237,4 +237,27 @@ int bcm_var_step(uint32_t key, uint32_t *written);
  * REASSOC with status 0), 2 = an attempt (ROAM_PREP / ROAM_START), 0 = other */
 int bcm_fw_move_class(uint32_t ev, uint32_t status);
 
+/* Night queue (1), link quality.  brcmf_sta_info_le (fwil_types.h 828-) in its natural
+ * layout: ver 0, len 2, flags 8, then for ver >= 3 tx_pkts 52, tx_failures 56, rx_ucast 60,
+ * rx_mcast 64, tx_rate 68, rx_rate 72 (kbps: brcmfmac divides by 100 for 100 kbit/s
+ * units), decrypt ok 76 / fail 80; ver >= 4 tx_tot 84, rx_tot 88, tx_mcast 92, rssi[4] 144.
+ * A field is used only when ver allows it and len covers it.  rssi = mean of the non-zero
+ * chains (brcmf_cfg80211_get_station). */
+typedef struct bcm_sta_info {
+    uint32_t ver, assoc, stats, has_rssi;
+    uint32_t tx_pkts, tx_failures, rx_ucast, rx_mcast, tx_kbps, rx_kbps, decrypt_ok, decrypt_fail;
+    uint32_t tx_tot, rx_tot, tx_mcast;
+    int32_t rssi;
+} bcm_sta_info;
+int bcm_sta_info_parse(const uint8_t *b, size_t len, bcm_sta_info *o);
+/* NDIS_STATUS_WDI_INDICATION_LINK_STATE_CHANGE (Learn): on a link speed change or a link
+ * quality change of more than a threshold (5; 1 only for the low-latency hint, not
+ * offered).  Speed hysteresis (ours): a change of >= 10 %; 0 = unknown, ignored.  Returns
+ * 1 when an indication is due (and records the values), else 0. */
+typedef struct bcm_linkq {
+    uint32_t primed, q, tx, rx, indicated;
+} bcm_linkq;
+void bcm_linkq_reset(bcm_linkq *l);
+int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbps);
+
 #endif
