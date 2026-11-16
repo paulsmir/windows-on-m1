@@ -1767,8 +1767,10 @@ NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN)
     ok = st == STATUS_SUCCESS && *Fw == 0;
     if (ok)
         InterlockedIncrement(&Ctx->KeysSet);
-    else
+    else {
         InterlockedIncrement(&Ctx->KeysFailed);
+        InterlockedExchange(&Ctx->KeyFwRefusedLast, st == STATUS_SUCCESS ? *Fw : (LONG)st);  /* 0.1.21.0 */
+    }
     /* aux: drain ms (<= 0x3fff) | 0x4000 drain timeout | 0x8000 refused by the firmware */
     BcmBusTrace(Ctx, BCM_KT_KEY, kind,
                 (USHORT)((ms > 0x3fffu ? 0x3fffu : ms) | (drainTimeout ? 0x4000u : 0u) | (ok ? 0u : 0x8000u)));
@@ -1880,6 +1882,7 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"KeysSet", (ULONG)Ctx->KeysSet);
     BcmWriteReceipt(Device, L"KeysFailed", (ULONG)Ctx->KeysFailed);
     BcmWriteReceipt(Device, L"KeyFwLast", (ULONG)Ctx->KeyFwLast);
+    BcmWriteReceipt(Device, L"KeyFwRefusedLast", (ULONG)Ctx->KeyFwRefusedLast);
     BcmWriteReceipt(Device, L"DisassocFwLast", (ULONG)Ctx->DisassocFwLast);
     BcmWriteReceipt(Device, L"EapolTxPosted", Ctx->Eapol.posted);
     BcmWriteReceipt(Device, L"EapolTxDone", Ctx->Eapol.done);

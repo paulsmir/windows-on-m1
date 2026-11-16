@@ -399,6 +399,16 @@ int main(void)
         assert(BCM_JOINPREF_5G_BOOST == 8);
     }
 
+    /* 0.1.21.0 (EXP2553/2554): teardown key deletes.  Every caller runs after the
+     * disassociation, when the firmware has already dropped the peer and its pairwise key
+     * (brcmf_link_down deletes no key); only the default/group slots 1..3 are cleared */
+    {
+        uint32_t sl[8];
+        assert(bcm_teardown_key_slots(0, sl, 8) == 3 && sl[0] == 1 && sl[1] == 2 && sl[2] == 3);
+        assert(bcm_teardown_key_slots(1, sl, 8) == 4 && sl[0] == BCM_KEY_SLOT_PEER && sl[1] == 1 && sl[3] == 3);
+        assert(bcm_teardown_key_slots(0, sl, 2) == 0);
+    }
+
     printf("test_bcm_join: ok\n");
     return 0;
 }

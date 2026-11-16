@@ -489,3 +489,16 @@ size_t bcm_join_order(const int32_t *rssi, const uint32_t *band, size_t n, uint8
     }
     return n;
 }
+
+size_t bcm_teardown_key_slots(int peer_present, uint32_t *slots, size_t cap)
+{
+    size_t n = 0, need = peer_present ? 4u : 3u;
+    uint32_t i;
+    if (!slots || cap < need)
+        return 0;
+    if (peer_present)
+        slots[n++] = BCM_KEY_SLOT_PEER;
+    for (i = 1; i <= 3u; i++)
+        slots[n++] = i;
+    return n;
+}

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 20u
+#define WLAN_VERSION 21u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -229,6 +229,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ConnHostBss, ConnN2g, ConnN5g, ConnN6g, ConnFirst, ConnJoinedIdx;  /* 0.1.20.0: counts / indexes only */
     UCHAR ConnList[WLAN_CONNECT_BSS_MAX * 4];   /* per kept entry {band 2/5/6, channel, RSSI int8, try rank} */
     volatile LONG ConnListLen;
+    volatile LONG TeardownKeyDeletes;        /* 0.1.21.0: group-slot deletes at teardown (3 per teardown) */
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
     volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
@@ -795,6 +796,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
     BcmWriteReceipt(Device, L"WlanLinkSets", (ULONG)w->LinkSets);
+    BcmWriteReceipt(Device, L"WlanTeardownKeyDeletes", (ULONG)w->TeardownKeyDeletes);
     BcmWriteReceipt(Device, L"WlanConnBtm", (ULONG)w->ConnBtm);
     BcmWriteReceipt(Device, L"WlanConnHostBss", (ULONG)w->ConnHostBss);
     BcmWriteReceipt(Device, L"WlanConnN2g", (ULONG)w->ConnN2g);
@@ -1087,12 +1089,18 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     WlanSetLink(w->Adapter, FALSE, w);
     WlanRxFlushPending(Device);
     if (BcmBusCountryApplied(bus)) {
-        /* pairwise (peer) and the group slots 1..3: wsec_key with length 0 */
-        if (bcm_wsec_key_build(kb, sizeof(kb), 0, NULL, 0, 0, BCM_KEY_PRIMARY, w->Bssid, 0, 0, 0))
-            (VOID)BcmBusSetKey(bus, kb, &fw);
-        for (i = 1; i <= 3; i++)
-            if (bcm_wsec_key_build(kb, sizeof(kb), i, NULL, 0, 0, 0, NULL, 0, 0, 0))
+        /* 0.1.21.0: every caller runs after the disassociation, so the firmware has already
+         * dropped the peer and its pairwise key (the delete by peer address was refused at
+         * every teardown, EXP2545-2554); only the default/group slots are cleared */
+        uint32_t slots[4];
+        size_t n = bcm_teardown_key_slots(0, slots, 4);
+        for (i = 0; i < n; i++) {
+            BOOLEAN peer = slots[i] == BCM_KEY_SLOT_PEER;
+            if (bcm_wsec_key_build(kb, sizeof(kb), peer ? 0 : slots[i], NULL, 0, 0, peer ? BCM_KEY_PRIMARY : 0,
+                                   peer ? w->Bssid : NULL, 0, 0, 0))
                 (VOID)BcmBusSetKey(bus, kb, &fw);
+        }
+        InterlockedAdd(&w->TeardownKeyDeletes, (LONG)n);
         RtlSecureZeroMemory(kb, sizeof(kb));
     }
     BcmBusDeleteFlows(bus);

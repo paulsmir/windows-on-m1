@@ -206,4 +206,12 @@ enum { BCM_JB_2G = 2, BCM_JB_5G = 5, BCM_JB_6G = 6 };
 #define BCM_JOINPREF_5G_BOOST 8   /* BRCMF_JOIN_PREF_RSSI_BOOST, band WLC_BAND_5G */
 size_t bcm_join_order(const int32_t *rssi, const uint32_t *band, size_t n, uint8_t *order, size_t cap);
 
+/* 0.1.21.0 (EXP2553/2554): the key slots to clear at teardown.  peer_present 0 (every
+ * current caller: after DISASSOC or a link-down event) = only the default/group slots 1..3;
+ * the firmware drops the peer's pairwise key with the association and refuses a delete by
+ * peer address (seen at every teardown); brcmf_link_down deletes no key at all.
+ * BCM_KEY_SLOT_PEER = the pairwise (peer) key.  Returns the count, 0 when cap is short. */
+#define BCM_KEY_SLOT_PEER 0x100u
+size_t bcm_teardown_key_slots(int peer_present, uint32_t *slots, size_t cap);
+
 #endif

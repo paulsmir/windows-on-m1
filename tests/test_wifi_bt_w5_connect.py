@@ -284,6 +284,16 @@ class W5Connect(unittest.TestCase):
         for line in co.splitlines():
             self.assertNotIn("Bssid", line)
 
+    def test_teardown_clears_group_slots_only(self):
+        # 0.1.21.0: callers run after the disassociation; no delete by peer address
+        dp = body(MP, "static VOID WlanDropPeer(")
+        self.assertIn("bcm_teardown_key_slots(0, slots, 4)", dp)
+        self.assertNotIn("BCM_KEY_PRIMARY, w->Bssid, 0, 0, 0))\n            (VOID)BcmBusSetKey", dp)
+        for case in ("case WLAN_WORK_RESET:", "case WLAN_WORK_DISCONNECT:"):
+            seg = MP[MP.index(case):MP.index("break;", MP.index(case))]
+            self.assertLess(seg.index("BcmBusDisconnect("), seg.index("WlanDropPeer(device);"))
+        self.assertIn('L"KeyFwRefusedLast"', BUS)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

@@ -284,6 +284,7 @@ typedef struct BCM_BUS {
     BOOLEAN EventMsgsExt;            /* BcmBusScanPrepare's choice, reused for the link mask */
     volatile LONG ConnectRuns, ConnectRefused, KeysSet, KeysFailed, EapolDrainTimeouts;
     LONG ConnectStepLast, ConnectFwLast, KeyFwLast, DisassocFwLast;
+    volatile LONG KeyFwRefusedLast;  /* 0.1.21.0: code of the last refused wsec_key (fw code or NTSTATUS) */
     /* 0.1.17.0 (EXP2545): handshake state (under FlowLock) and the ordered handshake trace
      * (KTraceLock, always taken last); classes, codes and milliseconds only */
     bcm_hs Hs;
