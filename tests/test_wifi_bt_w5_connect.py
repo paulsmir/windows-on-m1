@@ -569,6 +569,21 @@ class W5Connect(unittest.TestCase):
         self.assertIn('WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u', MP)
         self.assertIn('L"FirmwareSet"', BUS)                                  # carried from 0.1.39.0
 
+    def test_key_counters_no_dangling_else(self):
+        # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
+        # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen
+        # by bcm_key_outcome (host-tested) and a switch; KeysAddFail is reached only through
+        # BCM_KEYOUT_ADD_FAIL, never through a bare else.
+        keys = body(MP, "static VOID WlanDoKeys(")
+        self.assertIn("switch (bcm_key_outcome(e->Delete ? 1 : 0, st == NDIS_STATUS_SUCCESS ? 1 : 0)) {", keys)
+        i = keys.index("InterlockedIncrement(&w->KeysAddFail);")
+        self.assertIn("case BCM_KEYOUT_ADD_FAIL:", keys[max(0, i - 80):i])
+        self.assertEqual(keys.count("InterlockedIncrement(&w->KeysAddFail);"), 1)
+        import re
+        self.assertIsNone(re.search(r"\}\s*else\s*\n\s*InterlockedIncrement\(&w->KeysAddFail\)", keys))
+        d6 = keys.index("w->VarWsecAfterGtk == 1")
+        self.assertGreater(d6, keys.index("switch (bcm_key_outcome("))   # D6 after the counters
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

@@ -550,3 +550,10 @@ int bcm_fw_move_class(uint32_t ev, uint32_t status)
         return 2;
     return 0;
 }
+
+int bcm_key_outcome(int is_delete, int ok)
+{
+    if (is_delete)
+        return BCM_KEYOUT_DEL;
+    return ok ? BCM_KEYOUT_ADD : BCM_KEYOUT_ADD_FAIL;
+}

@@ -237,4 +237,9 @@ int bcm_var_step(uint32_t key, uint32_t *written);
  * REASSOC with status 0), 2 = an attempt (ROAM_PREP / ROAM_START), 0 = other */
 int bcm_fw_move_class(uint32_t ev, uint32_t status);
 
+/* The key counter of one SET_ADD / SET_DELETE_CIPHER_KEYS element: a delete counts as a
+ * delete whatever its result; an add counts as an add or an add failure. */
+enum { BCM_KEYOUT_DEL = 0, BCM_KEYOUT_ADD = 1, BCM_KEYOUT_ADD_FAIL = 2 };
+int bcm_key_outcome(int is_delete, int ok);
+
 #endif
