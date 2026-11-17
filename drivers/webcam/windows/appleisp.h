@@ -149,6 +149,13 @@ typedef struct _AISP_DEVICE {
     ULONG LastCmdOpcode;      /* last command that timed out or was refused, 0 none */
     NTSTATUS LastCmdStatus;
     struct aisp_config_info Config;
+
+    /* ISP DART address filter (DAPF.md option A): this boot's entries (IDAP),
+     * programmed after every power-up, before the DART and the ASC. */
+    struct aisp_dapf Dapf;
+    ULONG DapfError;          /* receipt: decode rc / status, then 0x100 + slot of a read-back mismatch */
+    ULONG DapfProgrammed;     /* receipt: boots that programmed and verified the filter */
+    ULONG DapfReadback[2][6]; /* receipt: slots 0-1 after programming: r0, r4, start lo/hi, end lo/hi */
 #if AISP_DIAG
     struct aisp_diag Diag;    /* core snapshot at the failing boot step */
     ULONG64 DiagBootStart;    /* KeQueryInterruptTime at the boot start (100 ns) */

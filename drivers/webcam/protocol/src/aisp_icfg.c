@@ -69,3 +69,31 @@ int aisp_icfg_patch(uint8_t *aml, size_t len, const struct aisp_segment seg[2], 
         aisp_put64(aml + at[i], value[i]);
     return AISP_OK;
 }
+
+/* IDAP (apple_isp.h "ISP DART address filter"): copy the ADT DART node's
+ * "filter-data-instance-0" into the generated buffer.  Checks everything
+ * before the first byte changes; writes the entries, then count last. */
+int aisp_idap_patch(uint8_t *aml, size_t len, const uint8_t *prop, size_t prop_len)
+{
+    uint8_t magic[8];
+    int count;
+    if (!aml || !prop)
+        return AISP_E_ARG;
+    aisp_put64(magic, AISP_IDAP_MAGIC);
+    size_t at = find_once(aml, len, magic, &count);
+    if (count != 1 || len - at < AISP_IDAP_HEADER)
+        return AISP_E_FORMAT;
+    uint8_t *b = aml + at;
+    uint32_t entry = aisp_get32(b + 0x10), cap = aisp_get32(b + 0x14);
+    if (aisp_get32(b + 0x08) != AISP_IDAP_VERSION || aisp_get32(b + 0x0c) != AISP_DAPF_FORMAT_T8020 ||
+        entry != AISP_DAPF_T8020_ENTRY || cap != AISP_IDAP_CAPACITY || len - at < AISP_IDAP_SIZE(entry))
+        return AISP_E_FORMAT;
+    if (aisp_get64(b + 0x18) != (((uint64_t)AISP_SENTINEL_TAG << 32) | AISP_IDAP_SENTINEL_ID))
+        return AISP_E_FORMAT; /* already filled, or not a generated buffer */
+    if (prop_len == 0 || prop_len % entry != 0 || prop_len / entry > cap)
+        return AISP_E_FORMAT;
+    for (size_t i = 0; i < (size_t)cap * entry; i++)
+        b[AISP_IDAP_HEADER + i] = i < prop_len ? prop[i] : 0;
+    aisp_put64(b + 0x18, (uint64_t)(prop_len / entry));
+    return AISP_OK;
+}

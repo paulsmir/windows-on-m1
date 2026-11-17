@@ -1526,6 +1526,113 @@ static void test_boot_diag_snapshot(void)
     fake_free(&e);
 }
 
+/* DAPF (DAPF.md option A): "filter-data-instance-0" of /arm-io/dart-isp in the
+ * recorded J313 ADT (EXP2417 and EXP2426, identical; 16 x 24 bytes).  Entry 0
+ * is this boot's firmware __TEXT (segment-ranges text phys + size). */
+static const char recorded_dapf_hex[] =
+    "00c0b00008000000ffff5201080000000001010001000000"
+    "000000000f000000ffffffff0f0000000003030001000000"
+    "0040703b020000006340703b020000000003010001000000"
+    "0080733b02000000ffbf733b020000000003010001000000"
+    "0000263c020000006b00263c020000000003010001000000"
+    "0000283c02000000b330283c020000000003010001000000"
+    "0000293c02000000b330293c020000000003010001000000"
+    "00002a3c02000000b3302a3c020000000003010001000000"
+    "00c0c33b0200000003c0c33b020000000003010001000000"
+    "00c0424a0200000003c0424a020000000003010001000000"
+    "0080444a020000000380444a020000000003010001000000"
+    "0000466b020000000300466b020000000003010001000000"
+    "0040010002000000fb630100020000000003010001000000"
+    "0040050002000000fb630500020000000003010001000000"
+    "0040090002000000fb630900020000000003010001000000"
+    "00400d0002000000fb630d00020000000003010001000000";
+
+static size_t unhex(const char *h, uint8_t *out, size_t cap)
+{
+    size_t n = 0;
+    for (; h[0] && h[1] && n < cap; h += 2) {
+        unsigned v;
+        CHECK(sscanf(h, "%2x", &v) == 1);
+        out[n++] = (uint8_t)v;
+    }
+    return n;
+}
+
+static void test_dapf_idap(void)
+{
+    uint8_t prop[AISP_IDAP_CAPACITY * AISP_DAPF_T8020_ENTRY + 24];
+    size_t plen = unhex(recorded_dapf_hex, prop, sizeof(prop));
+    CHECK(plen == 384);
+    /* A fake AML table: some bytes, the generated IDAP buffer, more bytes. */
+    static const uint8_t head[0x28] = TEST_MACHINE_IDAP_HEADER;
+    uint8_t aml[0x40 + TEST_MACHINE_IDAP_SIZE + 0x20];
+    memset(aml, 0xa5, sizeof(aml));
+    memcpy(aml + 0x40, head, sizeof(head));
+    memset(aml + 0x40 + 0x28, 0, TEST_MACHINE_IDAP_SIZE - 0x28);
+    struct aisp_dapf d;
+    CHECK(aisp_idap_decode(aml + 0x40, TEST_MACHINE_IDAP_SIZE, &d) == AISP_E_STATE); /* unfilled: fail closed */
+
+    /* Refusals leave the table untouched. */
+    uint8_t keep[sizeof(aml)];
+    memcpy(keep, aml, sizeof(aml));
+    CHECK(aisp_idap_patch(aml, sizeof(aml), prop, plen - 1) == AISP_E_FORMAT);  /* not whole entries */
+    CHECK(aisp_idap_patch(aml, sizeof(aml), prop, 0) == AISP_E_FORMAT);
+    {
+        static uint8_t big[(AISP_IDAP_CAPACITY + 1) * AISP_DAPF_T8020_ENTRY];
+        CHECK(aisp_idap_patch(aml, sizeof(aml), big, sizeof(big)) == AISP_E_FORMAT); /* above capacity */
+    }
+    CHECK(aisp_idap_patch(aml, 0x40 + 0x100, prop, plen) == AISP_E_FORMAT);   /* buffer cut short */
+    CHECK(memcmp(aml, keep, sizeof(aml)) == 0);
+    {
+        uint8_t two[2 * sizeof(aml)];
+        memcpy(two, aml, sizeof(aml));
+        memcpy(two + sizeof(aml), aml, sizeof(aml));
+        CHECK(aisp_idap_patch(two, sizeof(two), prop, plen) == AISP_E_FORMAT); /* magic twice */
+    }
+
+    CHECK(aisp_idap_patch(aml, sizeof(aml), prop, plen) == AISP_OK);
+    CHECK(aisp_idap_patch(aml, sizeof(aml), prop, plen) == AISP_E_FORMAT);   /* exactly once */
+    CHECK(aml[0x3f] == 0xa5 && aml[0x40 + TEST_MACHINE_IDAP_SIZE] == 0xa5);    /* nothing outside */
+    CHECK(aisp_idap_decode(aml + 0x40, TEST_MACHINE_IDAP_SIZE, &d) == AISP_OK);
+    CHECK(d.count == 16 && d.format == AISP_DAPF_FORMAT_T8020 && d.base == 0x20ec000);
+    CHECK(d.entry[0].start == 0x800b0c000ull && d.entry[0].end == 0x80152ffffull && d.entry[0].r0 == 0x11 &&
+          d.entry[0].r4 == 1);
+    /* entry 0 = the firmware text segment of the measured boot */
+    CHECK(d.entry[0].start == 0x800b0c000ull && d.entry[0].end + 1 - d.entry[0].start == 0xa24000);
+    CHECK(d.entry[1].start == 0xf00000000ull && d.entry[1].end == 0xfffffffffull && d.entry[1].r0 == 0x33);
+    for (uint32_t i = 2; i < 16; i++)
+        CHECK(d.entry[i].r0 == 0x31 && d.entry[i].r4 == 1);
+
+    /* The plan: m1n1 dapf_init_t8020 order per slot, r0 last, stride 0x40. */
+    struct aisp_dapf_write w[AISP_IDAP_CAPACITY * AISP_DAPF_WRITES_PER_ENTRY];
+    uint32_t n = 0;
+    CHECK(aisp_dapf_plan(&d, w, 63, &n) == AISP_E_RANGE);
+    CHECK(aisp_dapf_plan(&d, w, AISP_IDAP_CAPACITY * AISP_DAPF_WRITES_PER_ENTRY, &n) == AISP_OK && n == 64);
+    CHECK(w[0].offset == 0x20ec004 && w[0].value == 1 && w[0].width == 32);
+    CHECK(w[1].offset == 0x20ec008 && w[1].value == 0x800b0c000ull && w[1].width == 64);
+    CHECK(w[2].offset == 0x20ec010 && w[2].value == 0x80152ffffull && w[2].width == 64);
+    CHECK(w[3].offset == 0x20ec000 && w[3].value == 0x11 && w[3].width == 32);
+    CHECK(w[4].offset == 0x20ec044 && w[7].offset == 0x20ec040 && w[7].value == 0x33);
+    CHECK(w[63].offset == 0x20ec000 + 15 * 0x40 && w[63].value == 0x31);
+    for (uint32_t i = 0; i < n; i++)
+        CHECK(w[i].offset >= d.base && w[i].offset < d.base + 0x4000); /* inside the one dapf page */
+    CHECK(aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c000ull, 0x80152ffffull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0, 0, 0, 0)); /* E2d's read-back */
+
+    /* Decode rejects tampering after count and a bad nibble. */
+    uint8_t bad[TEST_MACHINE_IDAP_SIZE];
+    memcpy(bad, aml + 0x40, sizeof(bad));
+    bad[0x28 + 16 * 24] = 1;
+    CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == AISP_E_FORMAT);
+    memcpy(bad, aml + 0x40, sizeof(bad));
+    bad[0x28 + 17] = 0x10;
+    CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == AISP_E_FORMAT);
+    memcpy(bad, aml + 0x40, sizeof(bad));
+    bad[0x28 + 8] = 0; bad[0x28 + 9] = 0; bad[0x28 + 10] = 0; bad[0x28 + 11] = 0; bad[0x28 + 12] = 0;
+    CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == AISP_E_FORMAT); /* end < start */
+    CHECK(aisp_idap_decode(aml + 0x40, TEST_MACHINE_IDAP_SIZE - 1, &d) == AISP_E_FORMAT);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1545,6 +1652,7 @@ int main(void)
     test_acpi_windows_cover_registers();
     test_boot_handshake();
     test_boot_diag_snapshot();
+    test_dapf_idap();
     test_stream_exhaustive();
     test_plan_invariants();
     test_iova_allocator_property();

@@ -29,13 +29,17 @@
     {"role": "registers",    "name": "power-unk-0", "base": "0x22c0e0000", "size": "0x4000",    "source": "page of coproc+0x20e0080 (m1n1 ISP_POWER_UNK_0)"},
     {"role": "registers",    "name": "power-unk-1", "base": "0x22c0f0000", "size": "0x4000",    "source": "page of coproc+0x20f0020 (ISP_POWER_UNK_1)"},
     {"role": "registers",    "name": "power-unk-2", "base": "0x22c0f8000", "size": "0x4000",    "source": "page of coproc+0x20f8020 (ISP_POWER_UNK_2)"},
+    {"role": "registers",    "name": "dapf",        "base": "0x22c0ec000", "size": "0x4000",    "source": "ADT /arm-io/dart-isp reg[5], the ISP DART address filter (recorded EXP2417/EXP2426; m1n1 dapf.c index 5); written by the driver (DAPF.md option A)"},
     {"role": "registers",    "name": "mbox-gpio",   "base": "0x22c104000", "size": "0x4000",    "source": "page holding Asahi isp reg mbox/gpio/mbox2"},
     {"role": "registers",    "name": "dpe-0",       "base": "0x22c504000", "size": "0x4000",    "source": "page of coproc+0x2504000 (ISP_DPE_UNK_0)"},
     {"role": "registers",    "name": "dpe-1",       "base": "0x22c508000", "size": "0x4000",    "source": "page of coproc+0x2508000 (ISP_DPE_UNK_1)"}
   ],
-  "diagnostic_reads": {
-    "dapf": "0x22c0ec000",
-    "source": "ADT /arm-io/dart-isp reg[5] (recorded EXP2417/EXP2426); read only by the AISP_DIAG build (drivers/webcam/protocol/src/aisp_diag_tables.c)"
+  "dapf": {
+    "format": "t8020",
+    "adt_node": "/arm-io/dart-isp",
+    "adt_property": "filter-data-instance-0",
+    "window": "dapf",
+    "source": "m1n1 src/dapf.c dapf_entries {/arm-io/dart-isp, 5}; recorded J313 ADT: dart,t8020, 16 entries of 24 bytes"
   },
   "interrupts": [
     {"name": "isp",  "aic": 246, "guest_vintid": 246, "level": true, "source": "Asahi t8103.dtsi isp interrupts"},

@@ -95,7 +95,14 @@ class AppleIspContract(unittest.TestCase):
             self.assertIn(b"AISPCFG1", aml)
             values = {name: 0x1000 + i for i, name in enumerate(c["_sentinels"])}
             patched = gen.patch_aml(aml, values, c["_sentinels"])
-            self.assertNotIn(gen.SENTINEL_TAG.to_bytes(4, "little"), patched)
+            # only the IDAP count sentinel is left (Mu fills it separately)
+            self.assertEqual(patched.count(gen.SENTINEL_TAG.to_bytes(4, "little")), 1)
+            at = patched.find(b"AISPDAP1")
+            self.assertGreaterEqual(at, 0)
+            self.assertEqual(patched.find(b"AISPDAP1", at + 1), -1)
+            idap = gen.idap_bytes(c)
+            # iasl keeps every byte of the buffer, so Mu can patch the entries in place
+            self.assertEqual(patched[at:at + len(idap)], idap)
             with self.assertRaises(ValueError):
                 gen.patch_aml(patched, values, c["_sentinels"])  # already patched
             with self.assertRaises(KeyError):
@@ -162,13 +169,39 @@ class AppleIspContract(unittest.TestCase):
         src = (WEBCAM / "protocol/src/aisp_diag_tables.c").read_text()
         field = lambda n: int(re.search(r"\." + n + r" = (0x[0-9a-f]+)", src).group(1), 16)
         self.assertEqual(field("soc_id"), int(c["soc_id"], 16))
-        self.assertEqual(field("dapf_pa"), int(c["diagnostic_reads"]["dapf"], 16))
+        dapf = [w for w in c["mmio_windows"] if w["name"] == c["dapf"]["window"]]
+        self.assertEqual(field("dapf_pa"), int(dapf[0]["base"], 16))
         self.assertEqual(field("pmgr_pa"), int(c["pmgr_base"], 16))
         self.assertEqual(field("ps_isp_sys"), int(c["pmgr_parent_domains"]["ps_isp_sys"], 16))
         self.assertEqual(field("ps_rmx"), int(c["pmgr_parent_domains"]["ps_rmx"], 16))
         darts = [int(w["base"], 16) for w in c["mmio_windows"] if w["role"] == "dart"]
         # the DAPF page sits inside the ISP DART block, next to dart0
         self.assertTrue(min(darts) < field("dapf_pa") < max(darts))
+
+    def test_inf_driver_version_equals_versioninfo(self):
+        """Code 31 lesson: INF DriverVer (vcxproj TimeStamp) must equal the .sys
+        VERSIONINFO (AppleIsp.rc) for every stage/diag combination."""
+        proj = (WEBCAM / "windows/AppleIsp.vcxproj").read_text()
+        rc = (WEBCAM / "windows/AppleIsp.rc").read_text()
+        ts = re.search(r"<TimeStamp>0\.(\d+)\.\$\(AppleIspStage\)\.\$\(AppleIspDiag\)</TimeStamp>", proj)
+        minor = re.search(r"#define AISP_MINOR (\d+)", rc)
+        self.assertTrue(ts and minor)
+        self.assertEqual(ts.group(1), minor.group(1))
+        for src in ("aisp_dapf.c", "aisp_diag_tables.c", "aisp_boot.c", "aisp_machine.c"):
+            self.assertIn(f"..\\protocol\\src\\{src}", proj)
+
+    def test_idap_layout(self):
+        """IDAP header (apple_isp.h): magic, version, t8020 format, 24-byte
+        entries, capacity 32, count sentinel, DAPF base relative to coproc."""
+        c = self.c["j313-isp.json"]
+        raw = gen.idap_bytes(c)
+        self.assertEqual(len(raw), 0x28 + 32 * 24)
+        self.assertEqual(raw[:8], b"AISPDAP1")
+        self.assertEqual(int.from_bytes(raw[0x1c:0x20], "little"), gen.SENTINEL_TAG)
+        coproc = int(c["mmio_windows"][0]["base"], 16)
+        dapf = [int(w["base"], 16) for w in c["mmio_windows"] if w["name"] == "dapf"][0]
+        self.assertEqual(int.from_bytes(raw[0x20:0x28], "little"), dapf - coproc)
+        self.assertEqual(raw[0x28:], bytes(32 * 24))
 
     def test_loader_rejects_bad_tables(self):
         base = json.loads(self.paths[0].read_text())

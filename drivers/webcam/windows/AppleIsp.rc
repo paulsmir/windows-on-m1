@@ -1,4 +1,4 @@
-// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.1.<AISP_STAGE>.<AISP_DIAG>, the same
+// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.<AISP_MINOR>.<AISP_STAGE>.<AISP_DIAG>, the same
 // value the INF DriverVer gets from <Inf><TimeStamp> (AppleIsp.vcxproj).
 #include <winver.h>
 
@@ -10,11 +10,13 @@
 #endif
 #define AISP_STR2(x) #x
 #define AISP_STR(x) AISP_STR2(x)
-#define AISP_VER_STR "0.1." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_DIAG)
+/* Minor = driver line: 1 = up to the CAM-E2d diagnostics, 2 = + driver-owned DAPF. */
+#define AISP_MINOR 2
+#define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_DIAG)
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0, 1, AISP_STAGE, AISP_DIAG
-PRODUCTVERSION 0, 1, AISP_STAGE, AISP_DIAG
+FILEVERSION 0, AISP_MINOR, AISP_STAGE, AISP_DIAG
+PRODUCTVERSION 0, AISP_MINOR, AISP_STAGE, AISP_DIAG
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32

@@ -67,6 +67,15 @@ NTSTATUS AispHwCheckWindows(PAISP_DEVICE Dev)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Dev->WindowSize[WIN_PS(Dev)] < aisp_ps_offset(soc, soc->ps_count - 1) + 4)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* Every DAPF slot the IDAP names lies in a declared window (the "dapf"
+     * _CRS window): first and last byte of each slot's registers. */
+    for (ULONG i = 0; i < Dev->Dapf.count; i++) {
+        UINT64 slot = Dev->Dapf.base + (UINT64)AISP_DAPF_SLOT * i;
+        UINT64 o1, o2;
+        int w1 = Resolve(Dev, slot, &o1), w2 = Resolve(Dev, slot + 0x17, &o2);
+        if (w1 < 0 || w1 != w2)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -81,6 +90,13 @@ static volatile ULONG *Reg(PAISP_DEVICE Dev, UINT64 IspOffset)
 }
 
 static uint32_t OpRead32(void *ctx, uint64_t off) { return READ_REGISTER_ULONG(Reg(ctx, off)); }
+static volatile ULONG64 *Reg64(PAISP_DEVICE Dev, UINT64 IspOffset)
+{
+    if (IspOffset & 7)
+        KeBugCheckEx(DRIVER_VIOLATION, 0x15C2, (ULONG_PTR)IspOffset, 0, 0);
+    (void)Reg(Dev, IspOffset + 4); /* both halves inside one checked window */
+    return (volatile ULONG64 *)Reg(Dev, IspOffset);
+}
 static void OpWrite32(void *ctx, uint64_t off, uint32_t v) { WRITE_REGISTER_ULONG(Reg(ctx, off), v); }
 
 static volatile ULONG *PmgrReg(PAISP_DEVICE Dev, uint32_t PmgrOffset)
@@ -498,6 +514,46 @@ static NTSTATUS SendPlan(PAISP_DEVICE Dev, struct aisp_cmd *Cmds, uint32_t Count
     return STATUS_SUCCESS;
 }
 
+/* DAPF (DAPF.md option A).  Called with ps_isp_sys on (Mu _PS0) and the
+ * ISP-local domains on, before DartInit and before the ASC leaves reset, on
+ * every boot: a _PS3 in between may have cleared the filter.  Writes the
+ * core plan (m1n1 dapf_init_t8020 order, r0 last per slot), then reads every
+ * slot back; a mismatch fails the boot before any firmware runs. */
+static NTSTATUS DapfProgram(PAISP_DEVICE Dev)
+{
+    struct aisp_dapf_write w[AISP_IDAP_CAPACITY * AISP_DAPF_WRITES_PER_ENTRY];
+    uint32_t n = 0;
+    if (aisp_dapf_plan(&Dev->Dapf, w, RTL_NUMBER_OF(w), &n) != AISP_OK) {
+        Dev->DapfError = 0xfe;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (w[i].width == 64)
+            WRITE_REGISTER_ULONG64(Reg64(Dev, w[i].offset), w[i].value);
+        else
+            WRITE_REGISTER_ULONG(Reg(Dev, w[i].offset), (ULONG)w[i].value);
+    }
+    KeMemoryBarrier();
+    RtlZeroMemory(Dev->DapfReadback, sizeof(Dev->DapfReadback));
+    for (ULONG i = 0; i < Dev->Dapf.count; i++) {
+        UINT64 slot = Dev->Dapf.base + (UINT64)AISP_DAPF_SLOT * i;
+        ULONG r0 = READ_REGISTER_ULONG(Reg(Dev, slot)), r4 = READ_REGISTER_ULONG(Reg(Dev, slot + 4));
+        ULONG64 start = READ_REGISTER_ULONG64(Reg64(Dev, slot + 8)), end = READ_REGISTER_ULONG64(Reg64(Dev, slot + 0x10));
+        if (i < 2) {
+            ULONG *r = Dev->DapfReadback[i];
+            r[0] = r0, r[1] = r4, r[2] = (ULONG)start, r[3] = (ULONG)(start >> 32), r[4] = (ULONG)end,
+            r[5] = (ULONG)(end >> 32);
+        }
+        if (!aisp_dapf_slot_ok(&Dev->Dapf.entry[i], r0, r4, start, end)) {
+            Dev->DapfError = 0x100 + i;
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+    Dev->DapfError = 0;
+    Dev->DapfProgrammed++;
+    return STATUS_SUCCESS;
+}
+
 #if AISP_DIAG
 /* Called by aisp_diag_snapshot at the failing step, ASC still running.
  * Reads only (AISP_DIAG in appleisp.h). */
@@ -574,6 +630,9 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
             return STATUS_INVALID_DEVICE_STATE;
         InterlockedExchange(&Dev->Halting, 0);
     }
+    status = DapfProgram(Dev);
+    if (!NT_SUCCESS(status))
+        goto fail;
     status = DartInit(Dev);
     if (!NT_SUCCESS(status))
         goto fail;

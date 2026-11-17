@@ -19,6 +19,10 @@ The driver compiles in no machine values.  It reads:
         and the boot-time values (iBoot firmware segments, OS firmware) as
         "IPAT" sentinels that Mu replaces before installing the DSDT
         (reference algorithm: patch_aml);
+  IDAP  the ISP DART address filter (DAPF): header from the machine table, the
+        entries copied by Mu from the ADT DART node at boot (layout in
+        apple_isp.h, "ISP DART address filter"); the "dapf" _CRS window
+        holds the registers;
   PSTA  the parent power-domain word, checked before any MMIO.
 """
 
@@ -38,6 +42,11 @@ LAYOUT_VERSION = 1
 SENTINEL_TAG = 0x49504154  # "IPAT"
 ROLE_ORDER = ("coproc", "dart", "power-states", "registers")
 # Boot-patched fields of the ICFG buffer, in layout order from offset 0x50.
+IDAP_MAGIC = 0x3150414450534941  # "AISPDAP1"
+IDAP_VERSION = 1
+IDAP_CAPACITY = 32
+IDAP_SENTINEL_ID = 0x10
+DAPF_FORMATS = {"t8020": (1, 24)}  # format id, entry size (m1n1 dapf.c)
 BOOT_FIELDS = ("fw-text-phys", "fw-text-iova", "fw-text-size",
                "fw-data-phys", "fw-data-iova", "fw-data-size", "os-firmware")
 
@@ -69,6 +78,16 @@ def load(path):
             raise ValueError("guest vINTID must be a GIC SPI")
     if c["temporal_filter"] not in (0, 1):
         raise ValueError("temporal_filter is 0 or 1")
+    d = c["dapf"]
+    if d["format"] not in DAPF_FORMATS:
+        raise ValueError(f"unknown DAPF format {d['format']}")
+    dw = [w for w in windows if w[1] == d["window"]]
+    if len(dw) != 1 or dw[0][0] != "registers":
+        raise ValueError("the dapf window must be exactly one registers window")
+    coproc = windows[0]
+    if dw[0][2] <= coproc[2]:
+        raise ValueError("the dapf window must lie above the coproc base (coproc-relative offset)")
+    c["_dapf_offset"] = dw[0][2] - coproc[2]
     c["_windows"] = windows
     c["_dart_count"] = roles.count("dart")
     c["_sentinels"] = {name: (SENTINEL_TAG << 32) | (i + 1) for i, name in enumerate(BOOT_FIELDS)}
@@ -84,6 +103,14 @@ def icfg_bytes(c):
     raw = b"".join(struct.pack("<Q", f) for f in fields)
     assert len(raw) == 0x88
     return raw
+
+
+def idap_bytes(c):
+    fmt, entry = DAPF_FORMATS[c["dapf"]["format"]]
+    head = struct.pack("<QIIIIQQ", IDAP_MAGIC, IDAP_VERSION, fmt, entry, IDAP_CAPACITY,
+                       (SENTINEL_TAG << 32) | IDAP_SENTINEL_ID, c["_dapf_offset"])
+    assert len(head) == 0x28
+    return head + bytes(IDAP_CAPACITY * entry)
 
 
 def render_asl(c):
@@ -125,6 +152,20 @@ def render_asl(c):
         chunk = ", ".join(f"0x{b:02X}" for b in raw[i:i + 8])
         comma = "," if i + 8 < len(raw) else ""
         out.append(f"        {chunk}{comma} // 0x{i:02X}")
+    out += ["    })"]
+    idap = idap_bytes(c)
+    out += ["    // ISP DART address filter, layout version 1 (apple_isp.h).  Mu copies the",
+            f"    // ADT {c['dapf']['adt_node']} {c['dapf']['adt_property']} entries in at boot;",
+            "    // count (0x18) is an IPAT sentinel until then.",
+            f"    Name (IDAP, Buffer (0x{len(idap):02X})", "    {"]
+    for i in range(0, 0x28, 8):
+        chunk = ", ".join(f"0x{b:02X}" for b in idap[i:i + 8])
+        out.append(f"        {chunk}, // 0x{i:02X}")
+    rest = len(idap) - 0x28
+    for i in range(0x28, len(idap), 16):
+        chunk = ", ".join("0x00" for _ in idap[i:i + 16])
+        comma = "," if i + 16 < len(idap) else ""
+        out.append(f"        {chunk}{comma}" + (f" // 0x{i:02X}: {rest} bytes of entries" if i == 0x28 else ""))
     out += ["    })"]
     pmgr = int(c["pmgr_base"], 16)
     rmx = int(c["pmgr_parent_domains"]["ps_rmx"], 16)
@@ -176,6 +217,12 @@ def render_test_header(c):
     out.append("#define TEST_MACHINE_ICFG { \\")
     for i in range(0, len(raw), 8):
         out.append("    " + ", ".join(f"0x{b:02x}" for b in raw[i:i + 8]) + ", \\")
+    out.append("}")
+    idap = idap_bytes(c)
+    out.append(f"#define TEST_MACHINE_IDAP_SIZE 0x{len(idap):x}u")
+    out.append("#define TEST_MACHINE_IDAP_HEADER { \\")
+    for i in range(0, 0x28, 8):
+        out.append("    " + ", ".join(f"0x{b:02x}" for b in idap[i:i + 8]) + ", \\")
     out += ["}", "", f"#endif /* {g} */", ""]
     return "\n".join(out)
 

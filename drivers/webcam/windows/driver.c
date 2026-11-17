@@ -13,36 +13,48 @@ static NTSTATUS EvalObject(PDEVICE_OBJECT Lower, const char Name[4], USHORT Want
                            ULONG OutSize, ULONG *Got)
 {
     ACPI_EVAL_INPUT_BUFFER in = {0};
-    UCHAR outRaw[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + 256] = {0};
-    PACPI_EVAL_OUTPUT_BUFFER out = (PACPI_EVAL_OUTPUT_BUFFER)outRaw;
+    /* Room for the largest object (IDAP, 0x328 bytes) and the headers. */
+    const ULONG rawSize = (ULONG)sizeof(ACPI_EVAL_OUTPUT_BUFFER) + 0x400;
+    PUCHAR outRaw;
+    PACPI_EVAL_OUTPUT_BUFFER out;
     IO_STATUS_BLOCK iosb;
     KEVENT done;
     PIRP irp;
     NTSTATUS status;
 
+    if (OutSize > 0x400)
+        return STATUS_INVALID_PARAMETER;
+    outRaw = ExAllocatePool2(POOL_FLAG_NON_PAGED, rawSize, AISP_POOL_TAG);
+    if (outRaw == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    out = (PACPI_EVAL_OUTPUT_BUFFER)outRaw;
     in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
     RtlCopyMemory(&in.MethodNameAsUlong, Name, 4);
     KeInitializeEvent(&done, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(IOCTL_ACPI_EVAL_METHOD, Lower, &in, sizeof(in), outRaw,
-                                        sizeof(outRaw), FALSE, &done, &iosb);
-    if (irp == NULL)
+    irp = IoBuildDeviceIoControlRequest(IOCTL_ACPI_EVAL_METHOD, Lower, &in, sizeof(in), outRaw, rawSize, FALSE,
+                                        &done, &iosb);
+    if (irp == NULL) {
+        ExFreePoolWithTag(outRaw, AISP_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     status = IoCallDriver(Lower, irp);
     if (status == STATUS_PENDING) {
         KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
         status = iosb.Status;
     }
-    if (!NT_SUCCESS(status))
-        return status;
-    if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count != 1 ||
-        out->Argument[0].Type != WantType || out->Argument[0].DataLength > OutSize ||
-        FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data) + (SIZE_T)out->Argument[0].DataLength >
-            sizeof(outRaw) - FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument))
-        return STATUS_ACPI_INVALID_DATA;
-    RtlZeroMemory(Out, OutSize);
-    RtlCopyMemory(Out, out->Argument[0].Data, out->Argument[0].DataLength);
-    *Got = out->Argument[0].DataLength;
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status) &&
+        (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count != 1 ||
+         out->Argument[0].Type != WantType || out->Argument[0].DataLength > OutSize ||
+         FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data) + (SIZE_T)out->Argument[0].DataLength >
+             rawSize - FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)))
+        status = STATUS_ACPI_INVALID_DATA;
+    if (NT_SUCCESS(status)) {
+        RtlZeroMemory(Out, OutSize);
+        RtlCopyMemory(Out, out->Argument[0].Data, out->Argument[0].DataLength);
+        *Got = out->Argument[0].DataLength;
+    }
+    ExFreePoolWithTag(outRaw, AISP_POOL_TAG);
+    return status;
 }
 
 /* Fail closed before any MMIO: unpatched sentinel, unknown layout version,
@@ -62,6 +74,22 @@ static NTSTATUS ReadMachineContract(PAISP_DEVICE Dev)
         return STATUS_NOT_SUPPORTED;
     if (aisp_fw_heap_top(Dev->Soc, Dev->Machine.fw, &Dev->HeapTop) != AISP_OK)
         return STATUS_NOT_SUPPORTED;
+    /* ISP DART address filter of this boot (IDAP, filled by Mu from the
+     * ADT).  Unfilled or malformed: fail closed, like ICFG. */
+    {
+        PUCHAR idap = ExAllocatePool2(POOL_FLAG_NON_PAGED, AISP_IDAP_SIZE(AISP_DAPF_T8020_ENTRY), AISP_POOL_TAG);
+        if (idap == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        status = EvalObject(Dev->KsDevice->NextDeviceObject, "IDAP", ACPI_METHOD_ARGUMENT_BUFFER, idap,
+                            AISP_IDAP_SIZE(AISP_DAPF_T8020_ENTRY), &got);
+        int rc = NT_SUCCESS(status) ? aisp_idap_decode(idap, got, &Dev->Dapf) : AISP_E_ARG;
+        ExFreePoolWithTag(idap, AISP_POOL_TAG);
+        Dev->DapfError = NT_SUCCESS(status) ? (ULONG)rc : (ULONG)status;
+        if (!NT_SUCCESS(status))
+            return status;
+        if (rc != AISP_OK)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -115,14 +143,12 @@ static VOID PutQword(HANDLE Key, PCWSTR Name, ULONG64 Value)
     (void)ZwSetValueKey(Key, &n, 0, REG_QWORD, &Value, sizeof(Value));
 }
 
-#if AISP_DIAG
 static VOID PutBinary(HANDLE Key, PCWSTR Name, const VOID *Data, ULONG Size)
 {
     UNICODE_STRING n;
     RtlInitUnicodeString(&n, Name);
     (void)ZwSetValueKey(Key, &n, 0, REG_BINARY, (PVOID)Data, Size);
 }
-#endif
 
 VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
 {
@@ -162,6 +188,12 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
+    /* DAPF (DAPF.md option A): entries of this boot, the step's result and the
+     * read-back of slots 0 and 1 (r0, r4, start lo/hi, end lo/hi). */
+    PutDword(key, L"AispDapfEntries", Dev->Dapf.count);
+    PutDword(key, L"AispDapfError", Dev->DapfError);
+    PutDword(key, L"AispDapfProgrammed", Dev->DapfProgrammed);
+    PutBinary(key, L"AispDapfReadback", Dev->DapfReadback, sizeof(Dev->DapfReadback));
 #if AISP_DIAG
     /* Boot-failure snapshot (appleisp.h AISP_DIAG); all zero when no step failed. */
     PutDword(key, L"AispDiagTaken", Dev->Diag.taken);

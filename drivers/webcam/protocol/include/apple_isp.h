@@ -284,6 +284,61 @@ int aisp_machine_decode(const uint8_t *buf, size_t len, struct aisp_machine *out
 int aisp_adt_segments(const uint8_t *prop, size_t len, struct aisp_segment seg[2]);
 int aisp_icfg_patch(uint8_t *aml, size_t len, const struct aisp_segment seg[2], enum aisp_os_fw fw);
 
+/* ------------------------------------------- ISP DART address filter --- */
+/* DAPF (docs/drivers/webcam/DAPF.md option A).  A second ACPI buffer "IDAP"
+ * per machine, generated from config/<machine>-isp.json; Mu copies the ADT
+ * DART node's "filter-data-instance-0" into it at boot (this boot's firmware
+ * placement is entry 0).  Little-endian, layout version 1:
+ *   0x00 magic "AISPDAP1"     0x08 u32 version      0x0c u32 format
+ *   0x10 u32 entry size       0x14 u32 capacity     0x18 u64 count
+ *   0x20 u64 DAPF base, coproc-relative (a "dapf" _CRS window)
+ *   0x28 capacity x entry size bytes: the ADT entries, zero after count
+ * count carries the IPAT sentinel (tag | AISP_IDAP_SENTINEL_ID) until Mu
+ * fills it; Mu writes the entries first and count last, all or nothing. */
+#define AISP_IDAP_MAGIC              0x3150414450534941ull /* "AISPDAP1" */
+#define AISP_IDAP_VERSION            1u
+#define AISP_IDAP_HEADER             0x28u
+#define AISP_IDAP_CAPACITY           32u
+#define AISP_IDAP_SENTINEL_ID        0x10u
+#define AISP_DAPF_FORMAT_T8020       1u   /* m1n1 dapf.c struct dapf_t8020_config, 24 bytes */
+#define AISP_DAPF_T8020_ENTRY        24u
+#define AISP_DAPF_SLOT               0x40u
+#define AISP_IDAP_SIZE(entry)        (AISP_IDAP_HEADER + AISP_IDAP_CAPACITY * (entry))
+/* Mu side (src/aisp_icfg.c, no libc): fill IDAP inside an AML table from the
+ * ADT property.  AISP_E_FORMAT: magic not exactly once, header mismatch, no
+ * sentinel, property not a whole number of entries or above capacity. */
+int aisp_idap_patch(uint8_t *aml, size_t len, const uint8_t *prop, size_t prop_len);
+
+struct aisp_dapf_entry {
+    uint64_t start, end;  /* inclusive physical range */
+    uint32_t r4;
+    uint8_t r0;           /* (r0_hi << 4) | r0_lo, written last */
+};
+struct aisp_dapf {
+    uint32_t format, count;
+    uint64_t base;        /* coproc-relative */
+    struct aisp_dapf_entry entry[AISP_IDAP_CAPACITY];
+};
+/* Driver side: rejects a bad magic/version/format/entry size, a surviving
+ * sentinel, count 0 or above capacity, start > end, r0 nibbles > 0xf, a
+ * misaligned base, and non-zero bytes after count (fail closed). */
+int aisp_idap_decode(const uint8_t *buf, size_t len, struct aisp_dapf *out);
+
+/* The exact register writes (m1n1 dapf_init_t8020, per entry i at
+ * base + 0x40 * i): +0x04 = r4 (32), +0x08 = start (64), +0x10 = end (64),
+ * +0x00 = r0 (32) last. */
+struct aisp_dapf_write {
+    uint64_t offset;      /* coproc-relative */
+    uint64_t value;
+    uint8_t width;        /* 32 or 64 */
+};
+#define AISP_DAPF_WRITES_PER_ENTRY   4u
+int aisp_dapf_plan(const struct aisp_dapf *d, struct aisp_dapf_write *w, uint32_t cap, uint32_t *n);
+/* Read-back check of one slot after the plan ran: r0 (+0x00, low byte),
+ * r4, start, end must equal the entry. */
+bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,
+                       uint64_t end);
+
 /* ------------------------------------------------------------ IOVA plan -- */
 /* Values the firmware publishes in GPIO0..4 after stage 1. */
 struct aisp_stage1_report {
