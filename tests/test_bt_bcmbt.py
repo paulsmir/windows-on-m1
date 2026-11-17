@@ -113,6 +113,12 @@ class Stager(unittest.TestCase):
         self.assertIn("PostedBarWindowBase -PropertyType DWord -Value 3221225472", win)
         self.assertIn("PostedBarWindowLength -PropertyType DWord -Value 16777216", win)
         self.assertIsNone(st.posted_window(""))
+        # one-shot arm: explicit only, never for read-only stages
+        self.assertIn("Name Arm -PropertyType DWord -Value 0", bare)
+        armed = st.stage_script({"board": b"shikoku"}, 3, (0x100000, 0x3FF00000), None, True)
+        self.assertIn("Name Arm -PropertyType DWord -Value 1", armed)
+        with self.assertRaises(st.StageError):
+            st.stage_script({"board": b"shikoku"}, 2, (0x100000, 0x3FF00000), None, True)
         for bad in ("0xC0000000", "0xFFFF0000:0x20000", "x:y"):
             with self.assertRaises(st.StageError):
                 st.posted_window(bad)

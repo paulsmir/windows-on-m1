@@ -57,6 +57,7 @@ enum {
     BTS_PRECHECK = 7, BTS_PARAMS = 8, BTS_FILES = 9, BTS_DMA = 10, BTS_BOOT = 11,
     BTS_RTI1 = 12, BTS_RTI2 = 13, BTS_RINGS = 14, BTS_SETUP = 15, BTS_BDADDR = 16,
     BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20, BTS_RESUME = 21,
+    BTS_ARM = 22,
 };
 
 #define FIFO_N 64u
@@ -135,6 +136,44 @@ static VOID BtReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+}
+
+/* Breadcrumb receipt that survives a hang and a forced guest restart: the value is
+ * written and the hive flushed to disk (ZwFlushKey) before this returns, i.e. before the
+ * access it announces.  Costly; used only on the B3 path. */
+static VOID BtCrumb(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    if (NT_SUCCESS(WdfRegistryAssignULong(key, &name, Value)))
+        (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+    WdfRegistryClose(key);
+}
+
+/* One-shot arm for stages that write to the chip: Parameters\Arm must be 1; it is set
+ * to 0 and flushed BEFORE the first BAR write, and read back.  A reboot after a hang
+ * therefore cannot run the same stage again.  Returns TRUE when armed and consumed. */
+static BOOLEAN BtConsumeArm(_In_ WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = 0;
+    BOOLEAN ok = FALSE;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ | KEY_WRITE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&name, L"Arm");
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v == 1 &&
+        NT_SUCCESS(WdfRegistryAssignULong(key, &name, 0)) &&
+        NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))) &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v == 0)
+        ok = TRUE;
+    WdfRegistryClose(key);
+    return ok;
 }
 
 static VOID BtFail(_In_ PBT_DEV Ctx, _In_ ULONG Step, _In_ LONG Code)
@@ -304,10 +343,10 @@ static VOID BtApplyTraced(_In_ PBT_DEV Ctx, _In_reads_(N) const bcmbt_mmio_write
 {
     int i;
     for (i = 0; i < N; i++) {
-        BtReceipt(Ctx->Device, L"FwLoadAccess", (ULONG)((i + 1) | (W[i].bar << 8) | (W[i].offset << 12)));
+        BtCrumb(Ctx->Device, L"FwLoadAccess", (ULONG)((i + 1) | (W[i].bar << 8) | (W[i].offset << 12)));
         BtWr(Ctx, W[i].bar ? 2 : 0, W[i].offset, W[i].value);
     }
-    BtReceipt(Ctx->Device, L"FwLoadAccess", 0xff);   /* all writes returned */
+    BtCrumb(Ctx->Device, L"FwLoadAccess", 0xff);   /* all writes returned */
 }
 
 static ULONG BtBootstage(_In_ PBT_DEV Ctx)
@@ -692,6 +731,13 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
         BtFail(Ctx, BTS_MAP, STATUS_DEVICE_CONFIGURATION_ERROR);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    if (!BtConsumeArm(Ctx->Device)) {
+        /* not armed (or the arm could not be consumed durably): no chip write */
+        BtCrumb(Ctx->Device, L"ArmConsumed", 0);
+        BtFail(Ctx, BTS_ARM, STATUS_DEVICE_NOT_READY);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    BtCrumb(Ctx->Device, L"ArmConsumed", 1);
     st = BtLoadVerified(Ctx, L"FirmwarePath", L"FirmwareSha256", ".bin", 4u << 20, L"FirmwareVerdict", &fw, &fwLen);
     if (!NT_SUCCESS(st)) {
         BtFail(Ctx, BTS_FILES, st);
@@ -717,9 +763,9 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
         return st;
     }
 
-    BtReached(Ctx, BTS_BOOT);
-    BtReceipt(Ctx->Device, L"BootPollMode", Ctx->BootPoll);
-    BtReceipt(Ctx->Device, L"StatusBeforeDoorbell", BtCfgRead(Ctx, PCI_CFG_STATUS, 2));
+    BtCrumb(Ctx->Device, L"BtStatus", BTS_BOOT);
+    BtCrumb(Ctx->Device, L"BootPollMode", Ctx->BootPoll);
+    BtCrumb(Ctx->Device, L"StatusBeforeDoorbell", BtCfgRead(Ctx, PCI_CFG_STATUS, 2));
     BtCommand(Ctx, TRUE);   /* bus master only once memory is in place */
     BtApplyTraced(Ctx, w, n);
     if (Ctx->BootPoll == 1) {
@@ -741,8 +787,9 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
             return STATUS_IO_TIMEOUT;   /* no BAR read was issued */
         }
     }
-    BtReceipt(Ctx->Device, L"FwLoadAccess", 0x100);  /* first BAR2 boot-register read next */
+    BtCrumb(Ctx->Device, L"FwLoadAccess", 0x100);  /* first BAR2 boot-register read next */
     rc = BtWait(Ctx, BtVBoot, 0, &ms);
+    BtCrumb(Ctx->Device, L"FwLoadAccess", 0x101);  /* boot-register reads returned */
     BtReceipt(Ctx->Device, L"BootMs", ms);
     BtReceipt(Ctx->Device, L"Bootstage1", BtBootstage(Ctx));
     /* the firmware image is copied by the chip; the buffer is no longer needed */
@@ -755,6 +802,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
 
     BtReached(Ctx, BTS_RTI1);
     n = bcmbt_rti1_writes(w);
+    BtCrumb(Ctx->Device, L"FwLoadAccess", 0x200);  /* RTI 1 write next */
     BtApply(Ctx, w, n);
     rc = BtWait(Ctx, BtVRti, 1, &ms);
     BtReceipt(Ctx->Device, L"Rti1Ms", ms);
@@ -764,6 +812,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     }
     BtReached(Ctx, BTS_RTI2);
     n = bcmbt_rti2_writes(Ctx->Chip, Ctx->CbLa + Ctx->Plan.ctx, w);
+    BtCrumb(Ctx->Device, L"FwLoadAccess", 0x300);  /* RTI 2 writes next */
     BtApply(Ctx, w, n);
     rc = BtWait(Ctx, BtVRti, 2, &ms);
     BtReceipt(Ctx->Device, L"Rti2Ms", ms);
