@@ -8,8 +8,8 @@ $ sh j313-install.sh plan
 J313 Windows installer -- plan (dry run)
 bundle: $BUNDLE
   bundle verified (40 files)
-  source commit: d9fb324b954b4d3c814ff12f5e677fa3bddb7f54
-  artifacts.json sha256: 7c131d6fa95cb37645ee2fc00ef80e19e25594d6f14aab240fc13ccca4bab4ba
+  source commit: f91e4268e2cbabacf006bee5656d0a54d3005dc8
+  artifacts.json sha256: f03c92deabc2be8615c381e67432d59638cb1480caf4b673c1a9fc63f5fe8a36
   boot_install_vehicle: dist/j313/release built 2026-08-13: root 0a7abb65a0ed, m1n1_windows dda293c5d9bf, Mu 63942398cccb, clang 22.1.8
   driver_appleans: AppleAns 0.4.8.9 (ANSBUILD029-AA, experiment dir ANSBOUNCE1/pkg-0489), signer CN=J313 AppleAns Storage Driver Test Signing, SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B; install scripts from pkg/next 04fe217c26f7
   driver_appleagx: package 30.0.2481.0 built from pkg/next 04fe217c26f7, experiment dir EXP2481-benchint; signer WDKTestCert pauls, SHA-1 E9BE15BD2A184BFABA0C8035B3C620C58037A241
@@ -54,7 +54,7 @@ $ sh j313-install.sh install --language ru --usb disk4    [SIMULATED J313: fake 
 Full install (J313 macOS): Windows ISO -> USB stick -> Asahi installer with our OS entry -> one reboot via 1TR
   bundle verified (40 files)
   host: MacBookAir10,1 / J313 (J313 confirmed)
-  INSTALL_ID=3DBAED465CDB
+  INSTALL_ID=71979E8553EB
 Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Setup/OOBE.
@@ -80,8 +80,8 @@ Phase G: media (erases one external USB disk; the internal disk is never touched
   [dry-run] re-verify the payload on the USB against SHA256SUMS
   [dry-run] hdiutil detach /Volumes/J313ISO    # unmount ISO
   [dry-run] diskutil eject disk4    # flush and eject
-Phase A1: our OS entry for the Asahi installer (INSTALL_ID 3DBAED465CDB)
-  [dry-run] write <sim>/home/j313-windows/asahi/installer_data.json and os/j313-windows-3DBAED465CDB.zip (boot.bin 94852ee9e1a8265c...)
+Phase A1: our OS entry for the Asahi installer (INSTALL_ID 71979E8553EB)
+  [dry-run] write <sim>/home/j313-windows/asahi/installer_data.json and os/j313-windows-71979E8553EB.zip (boot.bin 94852ee9e1a8265c...)
 Phase A2: official Asahi installer with our OS entry (you answer its questions; it ends with a shutdown)
   In the Asahi installer:
     - 'Resize an existing partition' first if there is no free space (you choose the macOS size);
@@ -137,7 +137,7 @@ Phase F: partition (only inside the free extent after the Asahi ESP)
   [dry-run] write /Volumes/WINESP/J313-TARGET.txt    # deploy.cmd formats a volume only when this marker matches
   [dry-run] write /Volumes/WINDOWS/J313-TARGET.txt    # deploy.cmd formats a volume only when this marker matches
   [dry-run] write <sim>/home/Library/Application Support/j313-windows-installer/receipt.json    # install receipt
-  INSTALL_ID=0EF823D409DD (media needs it: --install-id 0EF823D409DD)
+  INSTALL_ID=5BCAF9902E30 (media needs it: --install-id 5BCAF9902E30)
 Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Setup/OOBE.
@@ -187,7 +187,7 @@ $ sh j313-install.sh --execute install --language ru --usb disk4    [SIMULATED J
 Full install (J313 macOS): Windows ISO -> USB stick -> Asahi installer with our OS entry -> one reboot via 1TR
   bundle verified (40 files)
   host: MacBookAir10,1 / J313 (J313 confirmed)
-  INSTALL_ID=E2A1DE94E6C0
+  INSTALL_ID=231607823933
 Phase W: Windows 11 ARM64 ISO from Microsoft (Russian, method api)
   Microsoft states the download is governed by its Terms of Use: https://www.microsoft.com/en-us/legal/terms-of-use
   Windows itself is licensed by the Microsoft Software License Terms shown in Setup/OOBE.
@@ -195,13 +195,20 @@ REFUSED: read the terms and pass --accept-microsoft-terms yourself (this script 
 (exit 2; disk/USB writes attempted: none)
 
 $ sh j313-install.sh uninstall
-Rollback / uninstall plan (printed only; never executed)
-  1. Boot macOS (hold power -> Startup Options -> Macintosh HD).
-  2. Restore the Asahi stage 2: sh $BUNDLE/j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>
-  3. Remove Windows: diskutil eraseVolume free none <WINDOWS id>; diskutil eraseVolume free none <WINESP id>
-     (identifiers from 'diskutil list'; receipt: ~/Library/Application Support/j313-windows-installer/receipt.json)
-  4. Remove the Asahi stub and ESP with the Asahi uninstall procedure and give the space back to macOS
-     (diskutil apfs resizeContainer <macOS container> 0). macOS and its Recovery are never modified here.
+Rollback / uninstall plan (printed only; this installer never runs it). All steps in macOS:
+hold power -> Startup Options -> Macintosh HD. macOS and its Recovery are never modified.
+  - only bundle/USB written: rm -rf ~/j313-windows; reformat the stick
+  - asahi-package written: rm -rf ~/j313-windows/asahi
+  - Asahi installer ran (stub + ESP + WINESP + WINDOWS), with or without 1TR / Windows (back up Windows data first):
+      diskutil eraseVolume free none <WINDOWS - ... id>; diskutil eraseVolume free none <WINESP - ... id>
+      remove the Asahi stub + ESP with the Asahi uninstall procedure, then
+      diskutil apfs resizeContainer <macOS container> 0   (the boot entry goes with the stub)
+  - ESP swapped (working-profile or guided stage-esp): sh $BUNDLE/j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>
+      (one-time backup in /var/backups/m1n1-windows/<esp>.boot.bin.original)
+  - GPU trouble: the arm is one-shot, the next boot has no GPU; pnputil /delete-driver <oemNN.inf> /uninstall in Windows
+  - 0x7B after an image change: clear Services\stornvme\StartOverride and Services\AppleAns\StartOverride
+      (AnsStartOverrideGuard does it at boot; offline from WinPE), or restore the previous ESP image
+  receipts: ~/Library/Application Support/j313-windows-installer/receipt.json (partition path), docs/installer/DESIGN.md section 10
 (exit 0)
 
 $ sh bootstrap.sh --language Russian --usb disk4 --bundle $BUNDLE

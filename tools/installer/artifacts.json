@@ -53,7 +53,13 @@
           "path": "dist/j313/release/SHA256SUMS",
           "sha256": "b55b264857540cfc981570aeece63a85d278c6fca187fc2aa550065c52d4a156"
         }
-      ]
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [],
+        "default": "on",
+        "note": "standalone cold boot of installed Windows recorded in documentation/RUN.md (Aug 2026); no EXPERIMENTS.md id"
+      }
     },
     "boot_working_profile": {
       "status": "missing",
@@ -62,7 +68,13 @@
       "hardware_validation": "none for standalone",
       "blocker": "m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/CPPC capacity scale/expanded-RAM/AGX power-broker/two-layer scanout configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py) and the bench pair m1n1 6a9c2435 + Mu MUCPC001 is launched assisted only. See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.",
       "files": [],
-      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot."
+      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot.",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off",
+        "note": "candidate dist/working of the m1n1 standalone line (boot.bin 37309f5c..., MANIFEST 595e3254...); stays 'missing' here until run SA-1 is CONFIRMED"
+      }
     },
     "reference_assisted_working_profile": {
       "status": "available",
@@ -85,7 +97,17 @@
           "path": ".local/experiments/MUCPC001-d9fe3a34/J313_EFI-mucpc001.fd",
           "sha256": "d9fe3a3483663f355e341c79f52f5a7a6eca25d6e726b9bce9138552765e8238"
         }
-      ]
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2481",
+          "EXP2491",
+          "EXP2492"
+        ],
+        "default": "off",
+        "note": "reference only, never installed"
+      }
     },
     "driver_appleans": {
       "status": "available",
@@ -125,7 +147,15 @@
           "path": "drivers/storage/appleans/tools/ans-dual-boot.ps1",
           "sha256": "ec9fdedaa3862852d6b2ce043f3bffb4eefa0d9c5dd6ea6bc2f77351df945500"
         }
-      ]
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2482",
+          "EXP2488"
+        ],
+        "default": "on"
+      }
     },
     "driver_appleagx": {
       "status": "available",
@@ -181,7 +211,16 @@
           "path": ".local/experiments/EXP2481-benchint/pinned.cer",
           "sha256": "97145866a1530003077eacd8457f1a7a644d662423278fd94e450f903c85cbda"
         }
-      ]
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2480",
+          "EXP2481"
+        ],
+        "default": "on",
+        "note": "installed only by working-profile.ps1 under a working-profile image"
+      }
     },
     "driver_appleinput": {
       "status": "available",
@@ -214,6 +253,14 @@
         "TransportOnly": 0,
         "PublishKeyboard": 1,
         "PublishTrackpad": 1
+      },
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP-144 (publication values)",
+          "bench oem2 every boot"
+        ],
+        "default": "on"
       }
     },
     "driver_applekbdbacklight": {
@@ -242,6 +289,136 @@
           "root": "artifacts",
           "path": ".local/experiments/KBD-LVL-9c930a8f-signed/kbdblctl.exe",
           "sha256": "8dad83ec5b78ee654827d449eb8bc569d0a195ce5e9ec2e74a8fae1880024d0d"
+        }
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2452",
+          "EXP2454",
+          "EXP2493",
+          "EXP2494",
+          "EXP2495"
+        ],
+        "default": "on",
+        "note": "installed only by working-profile.ps1 (APPL0005 needs Mu MUCPC001/MUKBD003)"
+      }
+    },
+    "driver_applebcmwlan": {
+      "status": "available",
+      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx). Optional; not installed by firstboot or working-profile.ps1.",
+      "provenance": "AppleBcmWlan 0.1.33.0, source d2bc02348080, experiment dir BCMWLAN-W533-d2bc02348-signed (signed 35F48BAE)",
+      "hardware_validation": "in development: bench runs of the Wi-Fi line (association works; open root cause EXP2573: station flowring dies at the first off-channel dwell); needs m1n1 WIFI_PCIE_LINK + Mu MUCPCWIFI001, not part of the bench standard",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off",
+        "note": "Wi-Fi is excluded from the bench standard of 2026-11-15"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W533-d2bc02348-signed/AppleBcmWlan.inf",
+          "sha256": "dfae7d7ef1885322cdf909e943a01fc171790d46e25b30c65547e439d6cafcec"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W533-d2bc02348-signed/AppleBcmWlan.sys",
+          "sha256": "f7fb9e6bd7639a8767b8d6bd495e35a8f29beadff60bec5c91aff8a03ca3414f"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W533-d2bc02348-signed/applebcmwlan.cat",
+          "sha256": "320f6ed90c940af0ddd15f03f9d6256dfd3e9eb9f60b42ad3ef36a786ead690e"
+        }
+      ]
+    },
+    "driver_applebcmbt": {
+      "status": "available",
+      "purpose": "Bluetooth BCM4378 fn1. Optional; not installed by firstboot or working-profile.ps1.",
+      "provenance": "AppleBcmBt 0.0.6.0, commit 84c126ca2ad2, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2 (UNSIGNED as built; the bench signs with 35F48BAE)",
+      "hardware_validation": "stages B4b EXP2593, B5 EXP2594 (stack up), B6a EXP2595 (passive LE scan) on the Wi-Fi Mu; unsigned package, needs MUCPCWIFI001",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [
+          "EXP2593",
+          "EXP2594",
+          "EXP2595"
+        ],
+        "default": "off",
+        "note": "stage-validated only; unsigned; Wi-Fi Mu required"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2/AppleBcmBt.inf",
+          "sha256": "949537a62901121c9bdd8281c9ecbbd0eb48bdce4243188fbcc2e428b47a0d90"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2/AppleBcmBt.sys",
+          "sha256": "1764ff90ff68a144536f8f04916cbb5281274c9cc832018631088f2a33c3cee6"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2/applebcmbt.cat",
+          "sha256": "cafd49cf4d580ec2e868579bbcf4d8fe862ecda21e4f2f951aa4a0ef90a0bda7"
+        }
+      ]
+    },
+    "driver_appleaudio": {
+      "status": "available",
+      "purpose": "Audio (ACX, headphone render only; DMA broker fails closed). Optional; never installed by the installer scripts.",
+      "provenance": "AppleAudio package 1caadb20 (ACX 1.1), signed 35F48BAE, handoff/night-20261117/drv-audio-pkg-1caadb20",
+      "hardware_validation": "none (never run on hardware; needs m1n1 M1-M6 and a Mu include)",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/AppleAudio.inf",
+          "sha256": "50a9551d2a0bc38d1eb51318694b6a18d13d7ba69b89ae2e44851d36daca5124"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/AppleAudio.sys",
+          "sha256": "ad6b2e466e20776c62ec4e177c19acdd3dcc7d463778eb17b3ced59cb618615b"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/appleaudio.cat",
+          "sha256": "60a83313e81a1ee47e96525fb8654893648cb2c6ab7b55cbdff2273ce7fa14d6"
+        }
+      ]
+    },
+    "driver_appleisp": {
+      "status": "available",
+      "purpose": "Webcam (AVStream ISP), stage-2 package. Optional; never installed by the installer scripts.",
+      "provenance": "webcam-pkg-37ad361a stage2, signed 35F48BAE",
+      "hardware_validation": "none (never run on hardware; needs Mu MUISP001 and m1n1 ISP routes)",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.inf",
+          "sha256": "cb99d26b0b7cef4a9f31f8a65e4f2e531321baf25f7d3ff9129c75993d7254c6"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.sys",
+          "sha256": "68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/webcam-pkg-37ad361a/stage2/appleisp.cat",
+          "sha256": "c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0"
         }
       ]
     }

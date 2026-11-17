@@ -52,6 +52,11 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     if data.get("schema") != 1:
         raise InstallerError(f"unsupported manifest schema in {path}")
     for name, group in data["groups"].items():
+        v = group.get("validation")
+        if not v or v.get("state") not in ("validated", "not_validated") or v.get("default") not in ("on", "off"):
+            raise InstallerError(f"group {name}: needs validation.state validated|not_validated and default on|off")
+        if v["default"] == "on" and (v["state"] != "validated" or group["status"] != "available"):
+            raise InstallerError(f"group {name}: only a validated, available group may be default-on")
         if group["status"] not in ("available", "missing"):
             raise InstallerError(f"group {name}: bad status {group['status']}")
         if group["status"] == "missing" and (group["files"] or not group.get("blocker")):
@@ -220,6 +225,7 @@ def cmd_plan(args, manifest, ex: Executor) -> int:
     return 0 if not failures else 1
 
 
+# Default-on groups; load_manifest guarantees that each is validated (test: test_bundle_groups_are_the_default_on_set)
 BUNDLE_GROUPS = ["boot_install_vehicle", "driver_appleans", "driver_appleagx", "driver_appleinput",
                  "driver_applekbdbacklight"]
 BUNDLE_LAYOUT = {
@@ -257,6 +263,12 @@ def cmd_bundle(args, manifest, ex: Executor) -> int:
                               if manifest["groups"]["boot_working_profile"]["status"] == "available" else [])
     ex.say("  working-profile image: " + ("included" if len(groups) > len(BUNDLE_GROUPS)
                                            else "not available (" + manifest["groups"]["boot_working_profile"]["status"] + ")"))
+    for name in args.include or []:
+        group = manifest["groups"].get(name)
+        if group is None or name in groups or not name.startswith("driver_"):
+            raise InstallerError(f"--include takes an optional driver group, not '{name}'")
+        ex.say(f"  optional (not installed by any script, {group['validation']['state']}): {name}")
+        groups.append(name)
     checks = require_groups(manifest, args.artifact_root, groups)
     ex.say(f"  verified {len(checks)} artifact files")
     out = args.out.resolve()
@@ -264,7 +276,8 @@ def cmd_bundle(args, manifest, ex: Executor) -> int:
         raise InstallerError(f"bundle directory {out} exists and is not empty")
     payload = {"schema": 1, "files": {}}
     for check in checks:
-        rel = f"{BUNDLE_LAYOUT[check.group]}/{check.path.name}"
+        layout = BUNDLE_LAYOUT.get(check.group) or "drivers/optional/" + check.group.removeprefix("driver_")
+        rel = f"{layout}/{check.path.name}"
         ex.copy_file(check.path, out / rel, check.expected, f"{check.group}")
         payload["files"][rel] = check.expected
     for source, rel in PAYLOAD_SCRIPTS:
@@ -313,6 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("plan")
     bundle = sub.add_parser("bundle")
     bundle.add_argument("--out", type=Path, required=True)
+    bundle.add_argument("--include", action="append", metavar="GROUP",
+                        help="also carry a default-off driver group under drivers/optional/ (never installed by the scripts)")
     return parser
 
 

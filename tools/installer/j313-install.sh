@@ -663,13 +663,20 @@ plan() {
 }
 
 uninstall() {
-    say "Rollback / uninstall plan (printed only; never executed)"
-    say "  1. Boot macOS (hold power -> Startup Options -> Macintosh HD)."
-    say "  2. Restore the Asahi stage 2: sh $0 --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>"
-    say "  3. Remove Windows: diskutil eraseVolume free none <WINDOWS id>; diskutil eraseVolume free none <WINESP id>"
-    say "     (identifiers from 'diskutil list'; receipt: $STATE_DIR/receipt.json)"
-    say "  4. Remove the Asahi stub and ESP with the Asahi uninstall procedure and give the space back to macOS"
-    say "     (diskutil apfs resizeContainer <macOS container> 0). macOS and its Recovery are never modified here."
+    say "Rollback / uninstall plan (printed only; this installer never runs it). All steps in macOS:"
+    say "hold power -> Startup Options -> Macintosh HD. macOS and its Recovery are never modified."
+    say "  - only bundle/USB written: rm -rf ~/j313-windows; reformat the stick"
+    say "  - asahi-package written: rm -rf ~/j313-windows/asahi"
+    say "  - Asahi installer ran (stub + ESP + WINESP + WINDOWS), with or without 1TR / Windows (back up Windows data first):"
+    say "      diskutil eraseVolume free none <WINDOWS - ... id>; diskutil eraseVolume free none <WINESP - ... id>"
+    say "      remove the Asahi stub + ESP with the Asahi uninstall procedure, then"
+    say "      diskutil apfs resizeContainer <macOS container> 0   (the boot entry goes with the stub)"
+    say "  - ESP swapped (working-profile or guided stage-esp): sh $0 --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>"
+    say "      (one-time backup in /var/backups/m1n1-windows/<esp>.boot.bin.original)"
+    say "  - GPU trouble: the arm is one-shot, the next boot has no GPU; pnputil /delete-driver <oemNN.inf> /uninstall in Windows"
+    say "  - 0x7B after an image change: clear Services\\stornvme\\StartOverride and Services\\AppleAns\\StartOverride"
+    say "      (AnsStartOverrideGuard does it at boot; offline from WinPE), or restore the previous ESP image"
+    say "  receipts: $STATE_DIR/receipt.json (partition path), docs/installer/DESIGN.md section 10"
 }
 
 # ------------------------------------------------------------------ arguments

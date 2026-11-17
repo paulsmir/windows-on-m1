@@ -111,6 +111,29 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("boot/working-profile", group["interface"])
         self.assertIn("boot_working_profile", inst.BUNDLE_LAYOUT)
 
+    def test_bundle_groups_are_the_default_on_set(self):
+        groups = inst.load_manifest()["groups"]
+        on = {n for n, g in groups.items() if g["validation"]["default"] == "on"}
+        self.assertEqual(on, set(inst.BUNDLE_GROUPS))
+        for name in ("driver_applebcmwlan", "driver_applebcmbt", "driver_appleaudio", "driver_appleisp"):
+            self.assertEqual(groups[name]["validation"], {**groups[name]["validation"], "state": "not_validated", "default": "off"})
+
+    def test_unvalidated_group_cannot_be_default_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(inst.MANIFEST_PATH.read_text())
+            data["groups"]["driver_applebcmwlan"]["validation"]["default"] = "on"
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(inst.InstallerError, "only a validated"):
+                inst.load_manifest(path)
+
+    def test_installer_scripts_never_touch_boot_policy_or_nvram(self):
+        for name in ("j313-install.sh", "bootstrap.sh", "winpe/deploy.cmd",
+                     "firstboot/firstboot.ps1", "firstboot/working-profile.ps1"):
+            text = (INSTALLER / name).read_text(errors="replace")
+            code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(("#", "rem ", "say ")))
+            self.assertIsNone(re.search(r"\b(bless|bputil|kmutil|nvram|csrutil|bcdedit /set \{bootmgr\})\b", code), name)
+
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = json.loads(inst.MANIFEST_PATH.read_text())
@@ -259,6 +282,16 @@ esac''',
     "hdiutil": r'''echo "WRITE hdiutil $*" >>"$FAKE/writes"; exit 1''',
     "sudo": r'''echo "WRITE sudo $*" >>"$FAKE/writes"; exit 1''',
     "python3": r'''echo "FORBIDDEN python3 $*" >>"$FAKE/writes"; exit 1''',
+    # boot-policy, NVRAM and raw-disk tools must never run from the installer at all
+    "bless": r'''echo "FORBIDDEN bless $*" >>"$FAKE/writes"; exit 1''',
+    "bputil": r'''echo "FORBIDDEN bputil $*" >>"$FAKE/writes"; exit 1''',
+    "kmutil": r'''echo "FORBIDDEN kmutil $*" >>"$FAKE/writes"; exit 1''',
+    "nvram": r'''echo "FORBIDDEN nvram $*" >>"$FAKE/writes"; exit 1''',
+    "csrutil": r'''echo "FORBIDDEN csrutil $*" >>"$FAKE/writes"; exit 1''',
+    "newfs_msdos": r'''echo "WRITE newfs_msdos $*" >>"$FAKE/writes"; exit 1''',
+    "dd": r'''echo "WRITE dd $*" >>"$FAKE/writes"; exit 1''',
+    "asr": r'''echo "WRITE asr $*" >>"$FAKE/writes"; exit 1''',
+    "caffeinate": r'''echo "WRITE caffeinate $*" >>"$FAKE/writes"; exit 1''',
     "git": r'''echo "FORBIDDEN git $*" >>"$FAKE/writes"; exit 1''',
 }
 
@@ -463,6 +496,48 @@ class ShellInstallerTests(unittest.TestCase):
         self.assertEqual(s.writes(), "")
         rc, out = s.run("stage-esp", "--esp", "disk0s5", "--profile", "bogus")
         self.assertEqual(rc, 2)
+
+    def snapshot(self, s):
+        state = {}
+        for path in sorted(s.tmp.rglob("*")):
+            rel = path.relative_to(s.tmp)
+            if rel.parts[:1] == ("fake",) and rel.name == "calls":
+                continue        # the fakes' own read log
+            if path.is_dir():
+                state[str(rel)] = "dir"      # directory mtimes move when the script's own temp dir comes and goes
+            else:
+                st = path.lstat()
+                state[str(rel)] = (st.st_size, st.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest())
+        return state
+
+    def test_every_dry_run_writes_nothing_anywhere(self):
+        usb = {"disk4": {"Internal": False, "Removable": True, "Ejectable": True, "Size": 32 * GIB}}
+        boot = INSTALLER / "bootstrap.sh"
+        cases = [
+            (dict(layout=j313_layout(esp=False)), ("install", "--language", "ru", "--usb", "disk4"), None),
+            (dict(), ("guided", "--language", "ru", "--usb", "disk4"), None),
+            (dict(), ("stage-esp", "--esp", "disk0s5"), None),
+            (dict(), ("restore-esp", "--esp", "disk0s5"), None),
+            (dict(), ("partition",), None),
+            (dict(), ("windows-iso", "--language", "ru"), None),
+            (dict(), ("media", "--usb", "disk4", "--install-id", "ABCDEF123456", "--iso", "/x.iso"), None),
+            (dict(), ("asahi-package", "--install-id", "ABCDEF123456"), None),
+            (dict(), ("plan",), None),
+            (dict(), ("uninstall",), None),
+            (dict(layout=j313_layout(esp=False)), ("--language", "ru", "--usb", "disk4", "--bundle", "{bundle}"), boot),
+            (dict(), ("--language", "ru", "--usb", "disk4", "--bundle", "{bundle}"), boot),
+        ]
+        for kw, args, script in cases:
+            with self.subTest(args=args):
+                s = Shell(tempfile.mkdtemp(dir=self._tmp.name), usb=usb, **kw)
+                args = tuple(a.replace("{bundle}", str(s.bundle)) for a in args)
+                before = self.snapshot(s)
+                rc, out = s.run(*args, script=script)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(s.writes(), "")
+                self.assertNotIn("[execute]", out)
+                self.assertEqual(self.snapshot(s), before, "a dry run changed files")
+                self.assertNotRegex(s.calls(), r"(?m)^(curl|open) ")
 
     def test_media_refuses_internal_disk(self):
         s = self.sh(usb={"disk0": {"Internal": True, "Removable": False, "Ejectable": False, "Size": 500 * GIB}})

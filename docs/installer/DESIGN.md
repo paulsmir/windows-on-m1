@@ -452,3 +452,76 @@ Additional checkpoints for the bootstrap:
   It prints the file name, the redacted link, the expiry and Microsoft's hash, then
   `H10 PASS` (exit 0) or `H10 FAIL` (exit 1, meaning the installer would fall back to the
   browser).
+
+## 8. Driver payload manifest (2026-11-17)
+
+Source of truth: `tools/installer/artifacts.json`. Every group carries a `validation` block
+with three fields: `state` (`validated` or `not_validated`), `experiments`, and `default`
+(`on` or `off`). `load_manifest` refuses a default-on group that is not validated and
+available. `bundle` ships exactly the default-on set. `bundle --include <group>` adds a
+default-off driver under `drivers/optional/<name>/`; no installer script installs from there.
+
+| Group | Package | Hashes (sys) | Validated by | Default | Installed by |
+|---|---|---|---|---|---|
+| boot_install_vehicle | release boot.bin 2026-08-13 (bridge storage) | 94852ee9… | RUN.md cold boot (no EXP id) | on | Asahi entry / `stage-esp` |
+| boot_working_profile | candidate dist/working boot.bin 37309f5c… (m1n1 ef1f9698 + MUCPC001) | — (status missing) | SA-1 pending | off | `stage-esp --profile working-profile` |
+| driver_appleans | AppleAns 0.4.8.9 ANSBUILD029-AA + pkg/next scripts | 5acda2a3… | EXP2482, EXP2488 | on | firstboot (+BounceEnable=1) |
+| driver_appleinput | AppleInput irq-gate 33113494073 | 15fbb42e… | bench oem2; EXP-144 values | on | firstboot (+0/1/1) |
+| driver_appleagx | AppleAgx 30.0.2481.0 (pkg/next 04fe217c2) | e20e622f… | EXP2480, EXP2481 | on | working-profile.ps1 |
+| driver_applekbdbacklight | AppleKbdBacklight LVL-9c930a8f | 2b1e3706… | EXP2452/2454/2493/2494/2495 | on | working-profile.ps1 |
+| driver_applebcmwlan | AppleBcmWlan 0.1.33.0 (d2bc02348) | f7fb9e6b… | not validated (EXP2573 open; Wi-Fi Mu) | off | none |
+| driver_applebcmbt | AppleBcmBt 0.0.6.0 (84c126ca2), unsigned | 1764ff90… | stages EXP2593–2595 only | off | none |
+| driver_appleaudio | AppleAudio 1caadb20 (ACX) | ad6b2e46… | never on hardware | off | none |
+| driver_appleisp | AppleIsp webcam stage 2 (37ad361a) | 68137e64… | never on hardware | off | none |
+
+Wi-Fi, Bluetooth, audio and webcam also need m1n1/Mu support (MUCPCWIFI001, audio
+M1–M6, MUISP001) that the standard and working-profile images do not carry. They stay
+default-off until their lines name a validating experiment and the matching image.
+
+## 9. Standalone hand-off with the m1n1 standalone line
+
+The other line's report is `.local/handoff/night-20261117/m1n1-standalone-working.md`, and
+its note to this line is `installer-boot-working-profile.md`. The candidate is
+`.local/experiments/m1n1-standalone-working/dist/working/`:
+- boot.bin 37309f5c…, flags 0xc1e1: physical display, debug off, ANS-DIRECT, AGX G2, CPPC,
+  expanded RAM, P12;
+- MANIFEST.json 595e3254…: profile debug, capability working-profile;
+- embedded Mu MUCPC001 d9fe3a34, m1n1 `standalone/working-profile` ef1f9698.
+
+`boot_working_profile` stays `missing` until their run SA-1 is CONFIRMED. Then this line:
+1. pins boot.bin, MANIFEST.json, BUILD-METADATA.json and SHA256SUMS in
+   `boot_working_profile`, sets status `available` and `validation` to
+   `{validated, [SA-1 EXP id], off}`, and adds the m1n1/Mu provenance;
+2. ships it as `boot/working-profile/` in the bundle (automatic once it is available).
+
+What the installer places, and what stays manual:
+
+| Step | Who | Notes |
+|---|---|---|
+| APFS resize, Asahi stub, ESP, WINESP and WINDOWS partitions | Asahi installer, run by our `install` after the typed token `RUN-ASAHI`; the user answers its prompts | The ESP gets the install vehicle, never the working image: WinPE has no AppleAns, and the working image has no bridge storage |
+| 1TR "Finish Installation" (bputil, kmutil) | **user** (Apple security) | The installer never calls bless, bputil, kmutil or nvram; a test asserts this |
+| Windows install | WinPE `deploy.cmd` (unattended) | |
+| AppleAns + BounceEnable, AppleInput 0/1/1 | `firstboot.ps1` | Required **before** the working image: storage is native AppleAns from its first boot |
+| ESP swap to the working image | `sh j313-install.sh --execute --confirm WRITE-ESP-<esp> stage-esp --profile working-profile --esp <esp>`, run in macOS | Needs a macOS boot: Startup Options is the user's action. The previous image is kept as the one-time backup |
+| GPU stage + arm, backlight install | **user** runs `working-profile.ps1` elevated, then reboots | Refuses unless APPL0002 and APPL0005 are present |
+| Daily GPU arm | **open decision** (§7.2) | The KMD consumes `G3Armed` each boot |
+
+Not placed by the installer: the m1n1 standalone build itself; a proxy-capable stage 2 for
+development (the working image is quiet: physical display, debug off); the monitor variant
+`working-monitor` (SA-1b, diagnostics only).
+
+## 10. Rollback and uninstall, by how far the install got
+
+`sh j313-install.sh uninstall` prints this; the installer never runs it. Every step runs in
+macOS, reached with the power button → Startup Options → Macintosh HD. macOS and its
+Recovery are never modified.
+
+| Reached | Undo |
+|---|---|
+| Only the bundle or the USB stick written | Delete `~/j313-windows`; reformat the stick |
+| `asahi-package` written | `rm -rf ~/j313-windows/asahi` |
+| Asahi installer ran (stub, ESP, WINESP and WINDOWS exist), before or after 1TR | Remove the WINDOWS and WINESP volumes: `diskutil eraseVolume free none <id>`, ids from `diskutil list` with labels `WINDOWS - …` and `WINESP - …`. Remove the stub and ESP with the Asahi uninstall procedure (delete the stub APFS container, free the ESP). Give the space back with `diskutil apfs resizeContainer <macOS container> 0`. The boot entry disappears with the stub |
+| Windows installed (install vehicle) | As above. Windows data on WINDOWS is lost: back it up first |
+| ESP swapped to the working image | `sh j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>` restores the backup taken by the first `stage-esp`. If the GPU misbehaves, the next boot comes up without it (one-shot arm). Remove it in Windows with `pnputil /delete-driver <oemNN.inf> /uninstall` |
+| Guided path (existing Asahi entry): `stage-esp` ran | `restore-esp` returns the stock Asahi stage 2 kept in `/var/backups/m1n1-windows/<esp>.boot.bin.original` |
+| Boot-start storage problem (0x7B) after an image change | Clear `Services\stornvme\StartOverride` and `Services\AppleAns\StartOverride`. The AnsStartOverrideGuard task does this at boot, or do it offline from WinPE on the stick. Or restore the previous ESP image |
