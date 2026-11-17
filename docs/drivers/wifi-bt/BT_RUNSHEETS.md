@@ -1407,3 +1407,18 @@ The present, started BTHLE devnodes weaken (c) a little: the stack's GATT side i
 - The click-timed cold-start run on 0.0.16.0 (or 0.0.17.0 one-shot) splits (a) from (b) with `LesConnNondisc` / `LesConnAddr2` / `LesCreate`.
 - P2 (0.0.17.0 persistent, radio present from boot) removes (c) as a variable.
 - Both need Pavel: the click, and for P2 the tier-3 persistence yes.
+
+---
+
+## EXP2681 (0.0.16.0 tier-1 regression PASS) — reading of the unattended `Les*` values
+
+- **Bench read:** `LesDistinct` 28, `LesDistinctConn` 8, `LesFromPeer` 0, one minute after an unattended start.
+- **Correction on the reading:** `LesFromPeer` 0 is **not evidence** that the mouse is asleep.
+  - `FromPeer` matches the peer of an LE connection completed in the **same driver instance**.
+  - At a cold start there has been none, so `FromPeer` is 0 by construction.  The same holds for `FromCreate`: no direct create yet.
+- The 8 connectable advertisers may include the mouse.
+- (a) is still the leading hypothesis, but it is not shown.  The split is the click-timed run: a **new** connectable advertiser after the click (`LesDistinctConn` / `LesDistinctNondisc` / `LesConnAddr*` deltas), with or without `LesCreate`.
+- To read without Pavel, the deltas at rest over 1–2 min would at least show a stable background set:
+  - `LesDistinctNondisc`;
+  - `LesConnAddr1` (static random);
+  - `LesConnAddr2` (resolvable).
