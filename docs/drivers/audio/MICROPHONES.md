@@ -62,7 +62,7 @@ detection `Cs42l83PlanHsTypeDetectStart/Finish`, `Cs42l83PlanHsBiasOff`,
 2.7 V, HSDET automatic, poll sticky HSDET_AUTO_DONE; CTIA/OMTP = mic present).
 J313 DT sets no `cirrus,*` bias overrides, so the binding defaults apply
 (ramp rate SLOW, thresholds 15/8/4/1 used only for buttons).
-Implemented 2026-11-17 (AppleAudio 0.1.4.0, commits b7cb77302 + 324e214f;
+Implemented 2026-11-17 (AppleAudio 0.1.4.0, commits b7cb77302 + 324e214f; bench package 0.1.6.0 eaad5616 after the audit;
 sheets AUDIO-M1..M3 in BEFORE_TEXTS.md, after H2):
 - "Headset Microphone" ACX capture circuit (host pin source/sink-communication,
   bridge pin KSNODETYPE_MICROPHONE, jack presence = tip sense AND CTIA/OMTP);

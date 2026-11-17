@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (built 2026-11-17 rev 5, NOT yet run)
+# Audio — preregistered run sheets (built 2026-11-17 rev 6, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually
 scheduled: next free EXP id, `date -u`, real m1n1/Mu/package hashes from the
@@ -14,7 +14,7 @@ Order and boots (one operator-free launcher boot each, recovery = bench pair):
 | 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 bb538bf3 | 1 |
 | 3 | AUDIO-A1 | m1n1 M0 -> A1 0f58acd4 | 1 |
 | 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD002 5a4fffc1 (m1n1 A1) | 1 |
-| 5 | AUDIO-H1 | install AppleAudio 0.1.4.0 (324e214f) in the H0 boot, no playback; plug/unplug jack | 0 (live install) |
+| 5 | AUDIO-H1 | install AppleAudio 0.1.6.0 (eaad5616) in the H0 boot, no playback; plug/unplug jack | 0 (live install) |
 | 6 | AUDIO-H2 | play a 10 s 1 kHz -20 dBFS tone (tools/audio/audio_tone.ps1) | 0 (same boot) |
 | 7 | AUDIO-M1 | plug a 4-pole headset instead of plain headphones (headset type detection) | 0 (same boot) |
 | 8 | AUDIO-M2 | record 10 s from "Headset Microphone" (tools/audio/audio_record.ps1) | 0 (same boot) |
@@ -28,17 +28,16 @@ MUAUD001 / 1caadb20 in the base checkout's `.local/handoff/night-20261117/` are 
   - A1 `m1n1-audio-a1-50c0afe7.macho` 0f58acd4f06a01fd21f6122dcf829c684ade5ec4b225016acdb222e4384b8485 (A1 also turns DART stream 2 off at entry)
 - Mu `drv-audio-mu-muaud002/`: MUAUD002 `J313_EFI-muaud002.fd`
   5a4fffc114fd152384eee402f1ff2ebacb63bf9392b02b93b573e10c6d469a67 (= MUCPC001 + Device AUDI only)
-- Package `drv-audio-pkg-324e214f/` (AppleAudio 0.1.4.0, commit 324e214f: driver-owned DART
-  stream 2, tip-sense jack detection, headset type detection + "Headset Microphone" capture circuit
-  over the shared headphone link, DMA descriptor length = ACX packet size; /W4 /WX clean; signed
-  35F48BAE, Inf2Cat 10_NI_ARM64 0 errors/0 warnings; git archive tar
-  51f88fbe3618509b01c0425353b1c6469449cf720ea387432ddf774130238caf):
-  AppleAudio.sys d3453277f05e05a6d824fe0225e61311b7e4589008976f79bb338a4e501a1073,
-  AppleAudio.inf a32b3b231c188baf8ff684823a4ddb2f02f3415cb9090f675bab3f3893cb1ae2,
-  appleaudio.cat 33a55f532316651b7f76a9025374f72ec68a40f0ee0f51ab945caba0e62fafc2
-  (superseded, do not install: 0.1.2.0 / 231acc11 - its ADMAC descriptors used the 16 KiB-rounded
-  buffer length instead of the ACX packet size, so H2 would have played stale buffer tails at the
-  wrong rate; 0.1.3.0 / b7cb7730 never staged; 0.1.1.0 / 90f38450)
+- Package `drv-audio-pkg-eaad5616/` (AppleAudio 0.1.6.0, commit eaad5616: everything in 0.1.4.0
+  plus the pre-bench audit fixes F1-F4 in docs/drivers/audio/AUDIT_0.1.x.md - mixer mute until a
+  ramp in render Run capped at hp_max_db -20 dB, packet sequence across Pause->Run, ADMAC start
+  under StreamLock, probe mutes the mixer; /W4 /WX clean; signed 35F48BAE, Inf2Cat 10_NI_ARM64
+  0 errors/0 warnings; git archive tar 237dd5a7e41714b84d83b52296c7a49eae324e2e24b16c2f95bbf45f0b851be8):
+  AppleAudio.sys 85a89100621360de44a54678d2f37164aa814e9e6e0b4db43025c4a571b88a7c,
+  AppleAudio.inf 17574670e4daac80a312c324cf6d0f0575056c7d70390335e8077b7250664ef2,
+  appleaudio.cat 96bd4e44c13fd580919ec8174dad9e8ce91248c840941cf83f008f578f38f13f
+  (superseded, do not install: 0.1.5.0 / 72cefb50, 0.1.4.0 / 324e214f - mixer pinned at mute, H2
+  silent; 0.1.3.0 / b7cb7730; 0.1.2.0 / 231acc11 - 16 KiB DMA length; 0.1.1.0 / 90f38450)
 
 Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
 (BENCH-M1N1.json); with a package installed first
@@ -82,11 +81,11 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 - Expected: `ACPI\APPL0006\0` present, Code 28; `pnputil /enum-devices` otherwise identical.
 - Failure: resource conflict / boot change -> MUCPC001.
 
-## AUDIO-H1 — AppleAudio 0.1.4.0 installed, no playback, jack detection
+## AUDIO-H1 — AppleAudio 0.1.6.0 installed, no playback, jack detection
 - WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
   buffer outside identity RAM; (3) start only reads the codec DEVID and writes the init/mute plan; no
   DMA happens before a stream runs.
-- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 324e214f), live in the H0 boot.
+- Variable: `pnputil /add-driver AppleAudio.inf /install` (package eaad5616), live in the H0 boot.
 - Expected: `ACPI\APPL0006\0` started (no problem code), endpoint "Headphones" listed (Get-PnpDevice
   -Class AudioEndpoint); m1n1 log silent (no DART/SError lines). Jack: nothing plugged -> endpoint
   "unplugged"; operator plugs wired headphones -> "active" within ~1 s (500 ms poll); unplug ->
@@ -101,9 +100,12 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 - WHY: (1) H1 passed (device + endpoint up); (2) DART stream 2 encodings and enable plan match m1n1
   dart.c (host oracle); (3) MCA/NCO/ADMAC/CS42L83 plans match the Asahi sequences (host tests).
 - Variable: run `tools/audio/audio_tone.ps1` in the interactive user session (arm-task wrapper);
-  wired headphones plugged in by the operator BEFORE the run, Windows volume <= 20 %.
-- Expected: `AUDIO_H2_PLAYED ~10`, tone audible in the headphones; device still Started; speakers
-  silent (SDZ low, no speaker path).
+  wired headphones plugged in by the operator BEFORE the run, Windows endpoint volume 50 %,
+  headphones held a few cm off the ear for the first second. Level by construction
+  (AUDIT_0.1.x.md section 2): mixer at mute until data flows, then a 3 dB / 2 ms ramp to the
+  machine ceiling -20 dB; tone -20 dBFS -> -40 dBFS at the DAC before the Windows volume.
+- Expected: `AUDIO_H2_PLAYED ~10`, tone audible (moderate, not loud) in the headphones, no click at
+  start/stop; device still Started; speakers silent (SDZ low, no speaker path).
 - Failure classes: silence + PLAYED -> dump MCA/NCO/ADMAC registers (debug follow-up); DART fault or
   SError in the m1n1 log -> DART not ownable (locked or other stream state) -> recovery, record;
   PLAY_FAILED -> stream creation status from the ACX trace.
@@ -114,7 +116,7 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
   is cs42l42_init/process_hs_type_detect with the field layout of the local cirrus header, host-tested;
   (3) the only new inputs are the HSBIAS 2.7 V ramp and the polled sticky HSDET_AUTO_DONE.
 - Variable: operator unplugs the plain headphones and plugs a 4-pole CTIA headset (e.g. wired
-  phone earbuds with a mic), same boot, 0.1.4.0 installed.
+  phone earbuds with a mic), same boot, 0.1.6.0 installed.
 - Expected: within ~2 s endpoint "Headset Microphone" -> active, "Headphones" stays active;
   `Device Parameters` of `ACPI\APPL0006\0`: HsDetResult 0, HsMic 1, HsDetStatus & 3 = 0 (CTIA) or 1
   (OMTP). Re-plug plain headphones -> mic endpoint unplugged, HsMic 0, HsDetStatus & 3 = 2.
@@ -148,7 +150,7 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
   render joining unmutes the HP output, the last user tears the link down (host-checked source
   rules); (3) both ADMAC channels share one IRQ line, the ISR acknowledges both.
 - Variable: `tools/audio/audio_record.ps1 -PlayTone` (the H2 tone WAV plays on "Headphones" while
-  recording from "Headset Microphone"), headset on the operator's ears or on the desk, volume <= 20 %.
+  recording from "Headset Microphone"), headset on the desk (not on the ears), Windows volume 50 %.
 - Expected: tone audible for ~10 s, `AUDIO_M_DONE`, both halves non-silent (rms > -70 dBFS:
   acoustic/electrical crosstalk of the tone), device Started; after the run both endpoints idle
   and a second H2 tone still plays (link torn down and rebuilt cleanly).
