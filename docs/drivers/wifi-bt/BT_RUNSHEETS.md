@@ -1422,3 +1422,72 @@ The present, started BTHLE devnodes weaken (c) a little: the stack's GATT side i
   - `LesDistinctNondisc`;
   - `LesConnAddr1` (static random);
   - `LesConnAddr2` (resolvable).
+
+---
+
+## 0.0.18.0 — persistent start after cross-review B1–B6 (supersedes the 0.0.17.0 P1/P2 values; 0.0.17.0 was never staged)
+
+**Package** (driver commit a547d97d0, stager 666a9ad2f, builder r23 `btbt-20261117T212624Z-r23`, RC 0, 0 errors, C6385 ×2):
+
+| | Path | sys | inf | cat |
+|---|---|---|---|---|
+| unsigned | `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.18.0-a547d97d0/` | `9bf8b0390dac986b2279f667cb70d60a6fd092b24bf928e9f6851b34fffd6fd2` | `11c4c8754c7e1977d583fb6ee0f5dd9798d6f80f5dc2438d1ea0ec8f7a70f438` | `3d13502cee8ac8e100cc8cee8d44427f66d32531ebebb96753c655e13042c310` |
+| signed (35F48BAE) | `.local/experiments/BTBCM-B120-a547d97d0-signed/` | `052a9530f4c06e09a786cc8d6bd5138ddcad88c7c5f9b21fda5f4e65766bf508` | as above | `6cb12424d3c8932daa2ec5b670b52f23996fe58a00f0b981eb269cb84f7e4f10` |
+
+**Not to be staged until the re-review passes.**  One-shot staging (`stage`) behaves exactly as 0.0.16.0.  Design: `BT_PERSISTENT_START.md` §13.
+
+### P1 — persistent start at tier 1; step 1 is the B4 measurement
+
+**WHY THIS HYPOTHESIS:**
+1. The one-shot arm is the only reason Bluetooth needs the bench after a boot.
+2. Chip bring-up to `BtStatus` 20 is proven at tier 1 (EXP2681 on 0.0.16.0).
+3. The open inputs are the system-shutdown D0Exit write (B4), the power action in that D0Exit, and file availability at boot.  Each shows in one receipt below.
+
+**Preconditions:**
+- A 0.0.18.0 tier-1 regression PASS in one-shot mode.
+- `stage --stage 6` (tier 1) with address and calibration.
+- Recovery: 0.0.16.0 signed (`BTBCM-B100-3f4378936-signed`), `persist --off`.
+
+**Steps:**
+1. Run `bt_param_stage.py persist --version 0.0.18.0` (ClearAtShutdown not set = 0).  Expected echo: `BT_PERSIST mode=1 version=0.0.18.0 … arm=0 bad= live= … radio=1 addr=6`.
+2. **Boot A:** an ordinary guest restart, no arm.  Read after 2 min:
+   - device key: `BtStatus`, `StartDecision`, `StartWriteOk`, `StartBadBoots`, `StartPrevExit`, `StartLiveSeq`, `ShutdownRegistered`, `ArmConsumed`, `StartModeUnreadable`, `ReceiptGen`, `StartDecisionGen`;
+   - Parameters: `StartLive`, `BadBoots`, `LiveSeq`, `ShutdownSeq`, `ExitClearSeq`, `QuarantinedSinceGen`, `Arm`.
+3. **Boot B (the B4 measurement):** one ordinary `shutdown /r`.  It cannot quarantine: at worst `BadBoots` becomes 1 < K = 2.  Read the same values.
+4. **Boot C** (orderly restart again), only if boot B said orderly.
+5. Series end: `persist --off` (nothing removed; Arm 0).
+
+| Boot | `BtStatus` | `StartDecision` | `StartPrevExit` | Other |
+|---|---|---|---|---|
+| A | 20 | `0x2201` (start, persistent, counters' version new) | 0 (no earlier live period) | `ArmConsumed` 2, `ShutdownRegistered` 1, `StartLive` 1, `BadBoots` 0, `LiveSeq` 1 |
+| B, orderly clear reached the disk | 20 | **`0x32001`** | 3 | `BadBoots` 0.  **B4 rejected** |
+| B, **B4 confirmed** | 20 (still starts) | **`0x52801`** | 5 | flag `0x0800`, `BadBoots` 1 |
+| B, neither write reached the disk, or the power action is not "shutdown" | 20 | `0x42801` | 4 | `BadBoots` 1 |
+| C | 20 | `0x32001` | 3 | `BadBoots` 0 |
+
+**If B4 is confirmed (PrevExit 5):**
+1. Stop the series.
+2. Run `persist --version 0.0.18.0 --reset-failures --clear-at-shutdown 1`.  `ClearAtShutdown` is read at device add, so the next boot uses it.
+3. Repeat boots B and C.  Expected PrevExit 3, `BadBoots` 0.
+
+If PrevExit is 4 after an orderly restart: stop.  That is a finding about the shutdown order or the power action (§13 not verified), not a pass.
+
+**Failure criteria:**
+
+| Observation | Meaning |
+|---|---|
+| `BtFailStep` 9 | firmware file not readable at boot |
+| `BtFailStep` 25 | registry write or read-back failed, or StartDecision code 6 (unreadable) |
+| `BtStatus` 23 | quarantine |
+| `ShutdownRegistered` 0 | the shutdown notification was not registered |
+| any `BtStatus` other than 20 | failed start |
+| bugcheck or hang | — |
+
+**Recovery:**
+- `persist --off`.
+- After a hang, the next boot counts it.  Two bad boots → quarantine on the third, by design.
+- Then rollback to 0.0.16.0.
+
+### P2 — the paired mouse after a reboot (tier 3), only with Pavel's yes (R2)
+
+As before, with 0.0.18.0 and `persist --version 0.0.18.0` (plus `--clear-at-shutdown 1` if P1 confirmed B4).  The radio comes up by itself at boot, with no fn1 restart and no arm.  Reads, the click and the `Les*` split are as in the 0.0.16.0 click-timed run.

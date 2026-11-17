@@ -316,3 +316,58 @@ function and to M2–M5 chips, whose rows are in the chip table.
   - `stage` (experiments) always writes `StartMode` 0.
   - `clear` writes `StartMode` 0 and deletes `PersistentForVersion` as well as the
     secrets.  A cleared guest can never start persistently with no address.
+
+## 13. Cross-review B1–B6 (drv-usb, 2026-11-17) → 0.0.18.0
+
+0.0.17.0 (48c620549) was **never staged** (NO-GO).  0.0.18.0 replaces its state machine; one-shot mode is unchanged throughout (decision test A2, every input).
+
+**The safety property (one invariant over boots):** in persistent mode, the number of consecutive chip-writing boots that did not end in an orderly exit never exceeds **K = 2**.  The third boot after two bad ones is quarantined.
+
+**Model (`common/bcmbt_start.c`):**
+- **Persisted values:** `StartLive`, `BadBoots`, `LiveSeq`, `ShutdownSeq`, `ExitClearSeq`.
+- **Decision.**
+  - A decision that finds `StartLive` set counts one bad boot.
+  - A START writes `StartLive` = 1 and a new `LiveSeq`.  These are flushed and read back **before the first chip write** (B1: no window between READY and RUNNING any more).
+  - A re-decision in the same boot (a resume that re-boots the chip) does not count the boot's own live period, and keeps the live marker (B2).
+- **Orderly end of the boot's live period** = a D0Exit to D3Final (device removal, stop, restart) or with a system shutdown/restart power action.  It sets `StartLive` 0 and `ExitClearSeq` = `LiveSeq`.
+  - `BadBoots` goes to 0 only if this start reached READY without a clean failure.
+  - Otherwise this boot counts as bad, once.
+  - Sleep, hibernate, radio off and resume write nothing.  The boot is not over, and a later crash in it is counted at the next boot (B3).
+- **One counter for every failure place (B3):** pre-READY hangs, post-READY crashes and clean failures all add to `BadBoots`.  Only the orderly end of a healthy boot clears it.
+
+**B4 (D0Exit's write at system shutdown may be lost):**
+- The driver registers `IoRegisterShutdownNotification` only for persistent starts.
+- `IRP_MJ_SHUTDOWN` writes `ShutdownSeq` = `LiveSeq` (flushed).
+- The next decision reports **PrevExit** (StartDecision bits 16..18, device receipt `StartPrevExit`), built from bit 0 shutdown persisted, bit 1 exit clear persisted, bit 2 still live:
+
+| PrevExit | Meaning |
+|---|---|
+| 3 | orderly |
+| 4 | no exit (crash or power loss) |
+| 5 | the shutdown notification reached the disk but D0Exit's clear did not: B4 (or a crash between the two) |
+
+- **Fallback, one flag:** `Parameters\ClearAtShutdown` = 1 (`persist --version V --clear-at-shutdown 1`).
+  - The shutdown notification first stops the chip exactly as D0Exit(D3Final) does (host off, bus master off, FLR), then ends the live period there.
+  - After the notification the chip does nothing, so the boot counts as orderly.  The walk models this.
+
+**B5:**
+- Every persistent decision consumes a stale `Arm` (flushed, read back), with StartDecision flag `0x0400`.
+- `persist` writes `Arm` = 0 in both forms.
+
+**B6:**
+- A start-state value (`Arm`, `SkipNextStart`, `ResetFailures`, the five state values) that is present but unreadable or of another type is **unknown**.
+- In persistent mode that means no start and nothing written: StartDecision code 6, `BtFailStep` 25.
+- Absence still reads as 0.  An unreadable `StartMode` is one-shot (`StartModeUnreadable` receipt).
+
+**Tests:**
+- `test_start.c` checks the decision exhaustively over 36 864 inputs (A1–A9) and walks the points from every state, every point sequence up to length 6.
+- `test_start_walk.c` checks the invariant over every sequence of up to 7 boots of 13 outcomes, for ClearAtShutdown 0 and 1.
+  - The outcomes cover every crash window: after the decision flush, during the firmware load, clean failure with orderly and crashing ends, after READY, after RUNNING, after the shutdown notification, after D0Exit's clear, sleep plus resume alive plus crash, and resume with a re-boot (crash or orderly).
+  - The B4 environment event (D0Exit write lost) is included.
+  - Under ClearAtShutdown 0: I1 the safety property; I2 healthy orderly histories always start; I3 PrevExit names the previous end.  Under ClearAtShutdown 1, o8 is also healthy.
+  - 15 073 268 boots walked; depth 8 (134 M boots) also passes.
+- **RED on 0.0.17.0.**  `start_walk_red_v017.sh` builds the same walk against 48c620549's module with that version's driver order (`start_glue_v017.c`).  The walk fails I1 there with K = 2 and with that version's own limit of 3, and replays the reviewer's sequence (o6 o2 o6 o2 → I1 at the 4th boot).  `run.sh` runs it in every host test.
+
+**Not verified:**
+- `WdfDeviceGetSystemPowerAction` reports PowerActionShutdown/ShutdownReset/ShutdownOff in the D0Exit of a system shutdown (recall).  If it reports `PowerActionNone`, an orderly reboot shows PrevExit 4 or 5.  The first P1 restart measures this together with B4.
+- The order of `IRP_MJ_SHUTDOWN` versus the registry shutdown (recall: before).  If the notification's write is also lost, PrevExit is 4 after an orderly restart.  The fallback does not help then, and the next variant is a last-chance notification with a file instead of the registry.
