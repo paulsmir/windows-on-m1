@@ -84,6 +84,13 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("c->plan_hs_bias_off(&plan)", hp)
         circ = (WIN / "src" / "circuit.c").read_text()
         self.assertIn("*IsConnected = dev->JackInserted && dev->HeadsetMic;", circ)
+        # Detection receipt read by AUDIO-M1 (H-J2a: timeout vs type).
+        self.assertIn("HsReceipt(Ctx, status);", hp)
+        for v in ("HsDetStatus", "HsDetResult", "HsMic"):
+            self.assertIn(f'L"{v}"', hp)
+        rec = (ROOT / "tools" / "audio" / "audio_record.ps1").read_text()
+        for marker in ("AUDIO_M_FIRST_HALF", "AUDIO_M_SECOND_HALF", "AUDIO_M_DONE", "HsDetResult", "-PlayTone"):
+            self.assertIn(marker.lstrip("-"), rec)
 
     def test_dma_length_is_the_acx_packet_size(self):
         # Regression: descriptors and positions used the 16 KiB-rounded allocation.

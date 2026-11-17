@@ -256,6 +256,25 @@ VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx)
 
 /* ------------------------------------------------------- jack / headset -- */
 
+/* Receipt of the last headset detection under the devnode's Device Parameters
+ * key (HsDetStatus = raw HS_DET_STATUS, HsDetResult = NTSTATUS, HsMic = 0/1).
+ * Same in every build; read by the AUDIO-M1 sheet. */
+static VOID HsReceipt(PAA_DEVICE_CONTEXT Ctx, NTSTATUS Result)
+{
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(vStatus, L"HsDetStatus");
+    DECLARE_CONST_UNICODE_STRING(vResult, L"HsDetResult");
+    DECLARE_CONST_UNICODE_STRING(vMic, L"HsMic");
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignULong(key, &vStatus, Ctx->HsDetStatus);
+    (VOID)WdfRegistryAssignULong(key, &vResult, (ULONG)Result);
+    (VOID)WdfRegistryAssignULong(key, &vMic, Ctx->HeadsetMic ? 1u : 0u);
+    WdfRegistryClose(key);
+}
+
 /* Headset type detection on plug (LinkLock held).  Fail closed: any error or
  * a timeout means no microphone; headphone playback is unaffected. */
 static VOID HsDetect(PAA_DEVICE_CONTEXT Ctx)
@@ -279,6 +298,7 @@ static VOID HsDetect(PAA_DEVICE_CONTEXT Ctx)
     } else if (!c->plan_hs_bias_off(&plan)) {
         (VOID)AaRunPlan(Ctx, &plan);
     }
+    HsReceipt(Ctx, status);
 }
 
 static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
