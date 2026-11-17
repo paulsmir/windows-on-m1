@@ -1001,3 +1001,100 @@ sys `f065b4a0fdde16cce590f6c02f926f58d10d164ea871305d67dba392b5cc9d07`,
 inf `8d50ff2d307615db757897b78173e5178db2c45ced573eefc59c521e2c5bc73d`,
 cat `6579172074dfd7e38d3d1ba53c98ed3a0c9cf88e3a3598adf4619764b616a6f9`.
 Difference to 0.0.12.0 (tier-1 validated): the two opcodes' refusal event type and a host test — nothing on the tier-1 path.  B7 package: 0.0.13.0 (0.0.12.0 remains valid for B7 if the bench prefers the validated binary: only a sniff request from the peer would differ).
+
+---
+
+## B7-mouse — mouse pairing through tier 3 → 0.0.14.0
+
+Bench: 0.0.13.0 tier-1 PASS (EXP2616) and unchanged in every later Wi-Fi/BT regression; bench m1n1 for the Wi-Fi profile f22f2186, Wi-Fi driver 0.1.53.0.  **OBSERVED** = in the EXP2598 open-policy log or the tier-1 runs EXP2596–2616; everything else is Core-specification / HID-profile recall, **UNVERIFIED**.
+
+### (a) Bluetooth LE mouse (HID over GATT), Windows central
+
+| # | Step | HCI command / event | Tier 3 | Basis |
+|---|---|---|---|---|
+| 1 | Add device lists LE devices | 200B Set Scan Parameters → CC, 200C enable/disable; LE Advertising Report events (legacy) | admitted | OBSERVED (EXP2598 used legacy 200B/200C, not 2041/2042) |
+| 2 | Connect | 200D LE Create Connection (CS) or 2043 Extended → LE (Enhanced) Connection Complete | admitted | UNVERIFIED which form; receipt LeExtCmds says |
+| 3 | Link setup | 2016 Read Remote Features (CS), 2022 Set Data Length, 2030/2032 PHY, controller-initiated Data Length / PHY Update events | admitted | UNVERIFIED |
+| 4 | Pairing (mouse has no display): Just Works, legacy or LE Secure Connections | SMP over ACL (CID 6); host crypto via 2017 LE Encrypt / 2018 LE Rand (tier 1) or 2025/2026 P-256/DHKey (tier 3) | admitted / ACL | UNVERIFIED |
+| 5 | Encrypt | 2019 LE Start Encryption (CS) → Encryption Change | admitted | UNVERIFIED |
+| 6 | Keys, privacy | LTK/IRK/CSRK over ACL; 2027 resolving list, 202D/202E, 2011 accept list, 204E privacy mode | admitted (tier 1) | UNVERIFIED |
+| 7 | HID service | GATT discovery, Report Map, CCCD writes, HID notifications = ATT over ACL | not filtered | — |
+| 8 | Mouse asks for other connection parameters | LE Remote Connection Parameter Request event → 2020 reply / 2021 negative reply (CC); or L2CAP Connection Parameter Update over ACL → host 2013 LE Connection Update (CS) | admitted | UNVERIFIED |
+| 9 | Reconnection (after stack/guest restart) | Windows: 2010/2011 accept list, 200D with filter policy (background connect) or scan + 200D; 2019 with the stored LTK | admitted | UNVERIFIED |
+
+### (b) Classic BR/EDR mouse (HID profile)
+
+| # | Step | HCI command / event | Tier 3 | Basis |
+|---|---|---|---|---|
+| 1 | Discovery | 0C59, 0401 Inquiry → Inquiry Result events | admitted | OBSERVED (0C59→0401, status 0) |
+| 2 | Windows discoverable? | 0C1A value 0 or 2 | admitted (2 only at tier 3) | OBSERVED: EXP2611 asked 0 and 2, never 1/3 |
+| 3 | Name | 0419 Remote Name Request (CS) | admitted | UNVERIFIED |
+| 4 | Connect | 0405 Create Connection (CS) → Connection Complete | admitted | UNVERIFIED |
+| 5 | Link setup | 041B/041C/041D features/version, 040F packet type, 0809 role discovery, 080D link policy | admitted | UNVERIFIED |
+| 6 | Pairing: SSP Just Works (mouse NoInputNoOutput) | 0411 Authentication Requested → Link Key Request → 040C negative reply → IO Capability Request → 042B → User Confirmation Request → host auto-accepts with 042C → Simple Pairing Complete, Link Key Notification | admitted | UNVERIFIED |
+| 6' | Pre-2.1 mouse (PIN "0000") | PIN Code Request → 040D reply | admitted | UNVERIFIED |
+| 7 | Encrypt | 0413 (CS) → Encryption Change → 1408 key size | admitted | UNVERIFIED |
+| 8 | HID channels | L2CAP PSM 0x11 control + 0x13 interrupt, SDP — ACL data | not filtered | — |
+| 9 | Host-initiated power mode | 0803 Sniff Mode (CS) / 0804 Exit / 0811 Sniff Subrating (CC) → Mode Change event | **admitted since 0.0.14.0** (was refused) | UNVERIFIED that Windows sends them |
+| 10 | Mouse-initiated sniff (LMP) | no HCI command: the controller accepts per Link Policy Settings (080D/080F, admitted) and reports Mode Change | event only | UNVERIFIED; receipt ModeSniff counts it |
+| 11 | Link timeouts | 0C37 Write Link Supervision Timeout, 0C28 Write Automatic Flush Timeout (CC) | **admitted since 0.0.14.0** | UNVERIFIED |
+| 12 | Role-switch attempts | mouse-initiated: LMP, allowed by Link Policy (no HCI command) → Role Change event; host-initiated: 080B Switch Role (CS) | 080B **admitted since 0.0.14.0** | UNVERIFIED |
+| 13 | Reconnection | mouse pages (HIDReconnectInitiate) → Connection Request (ACL) → 0409 Accept (CS, ACL-only rule) → Link Key Request → 040B reply with the stored key → 0413 | admitted (needs page scan = 0C1A 2, OBSERVED asked) | UNVERIFIED |
+
+0x0831/0x0832 (Accept/Reject Sniff Request, SDK names, not standard HCI as recalled) stay refused, with Command Status since 0.0.13.0; a refusal answers only that command, the link stays usable in active mode.
+
+### Lists (tier 3, 0.0.14.0)
+
+**Admitted, mouse-relevant:** 0401 0402 0C59 0C1A(0/2) 0419 041A 0405 0408 0406 0409(ACL) 040A 040B 040C 040D 040E 040F 0411 0413 041B 041C 041D 041F 042B–042F 0430 0433 0434 0445 0803 0804 0809 080B 080C 080D 0811 0C27 0C28 0C36 0C37 1408 200B 200C 2041 2042 200D 200E 2043 2010 2011 2012 2013 2016 2017 2018 2019 201A 201B 2020 2021 2022 2025 2026 2027–2029 202D 202E 2030–2032 204E, plus the 62 stack-start commands except the refused ones below (OBSERVED).
+
+**Refused, expected:**
+
+| Opcode(s) | What | Windows does | Basis |
+|---|---|---|---|
+| 2006 2008 2009 200A 2036–2040 | its own LE advertising | carries on | OBSERVED (every tier-1 run) |
+| 0C1A 1/3 | discoverable | not asked (EXP2611) | OBSERVED |
+| 0801 0805 0806 0807 0810 | hold / park / QoS / flow spec | not used by HID | UNVERIFIED |
+| 0428 0429 043D 043E 042A | SCO/eSCO | not used by a mouse | by design |
+| 0831 0832 | Accept/Reject Sniff Request | link stays active | UNVERIFIED |
+| 1405 | Read RSSI | no signal value in UI | UNVERIFIED |
+| 0xFC00–0xFFFF | vendor | none sent so far | OBSERVED |
+
+**Finding fixed in 0.0.14.0:** a connected HID link is where Windows would send sniff (0803/0804/0811), timeouts (0C37/0C28) and possibly 080B; 0.0.13.0 refused them.  Nothing in pairing needs them, but a mouse stays connected, so the refusal paths of BthPort would be exercised for the whole session — never observed, and a stack that treats a failed Sniff Mode / Write LSTO as a link error could drop the mouse.  They act only on a link the user created and start no new air procedure, so tier 3 now admits them (exhaustive per-tier test updated; tiers 1/2 still refuse them).
+
+### LE quirk exposure (question 2)
+
+- **Coded PHY** (Linux `broken_le_coded` on 4378; the controller reports the LE Coded feature, CapsLeFeatures byte 1 = 0x79 → bit 11, UNVERIFIED bit map): tier 3 admits 2041/2043/2031/2032 with any PHY mask today.  A mouse pairing hits it only if Windows asks for Coded (extended scan/create connection with bit 2, or default PHY preferences including Coded).  EXP2598 shows Windows used the **legacy** scan commands, so legacy 200D is the likely connect path, which has no PHY parameter (1M only).  New receipt **LeCodedAsked** counts every admitted command that asks for Coded; **LeExtCmds** counts 2041/2042/2043.  If a pairing fails with LeCodedAsked > 0, that is the first suspect (fix candidate: strip/refuse Coded — not done without evidence).
+- **Extended advertising report PHY** (Linux fixup: reserved bits in Primary/Secondary_PHY of LE Extended Advertising Report): only reachable if Windows scans with 2041/2042; legacy scanning produces legacy reports, unaffected.  New receipt **LeExtAdvReports**.  A mouse found via legacy scan cannot hit it.
+
+### Reconnection (question 3)
+
+- Classic mouse: **the mouse initiates** (pages the host); tier 3 admits it because Windows asks 0C1A = 2 (page scan, OBSERVED EXP2611) and the pending-connection table admits 0409 for the ACL request.  Then 040B Link Key Request Reply with the host-stored key, 0413 encryption.
+- LE mouse: **Windows initiates** (background connect to the bonded address via the accept list / resolving list, 200D or 2043) when the mouse advertises.
+- The bond lives on the host: BTHPORT\Parameters\Keys\<radio address>\<device> (registry, SYSTEM).  BthMini 18 says Windows does not store keys in the controller; StackBdAddrSame = reads (EXP2602+) shows the radio address — the key path — is the same every start, so the bond is found after a restart.
+- Receipts proving "reconnected by itself" (counts since the last stack start): classic — **ConnReqAcl ≥ 1, AcceptAdmitted ≥ 1, ConnCompleteOk ≥ 1** with no user action and no 0405 in StackCmd; LE — **LeConnCompleteOk ≥ 1** after the stack restart with no Add-device step.  Plus AclRx > 0 when the pointer moves.
+
+### Operator card (tonight)
+
+1. Bench stages 0.0.14.0 with `--radio-tier pairing` and confirms "Bluetooth" is on in Windows.
+2. **Pavel:** put the mouse in pairing mode (mouse's own button/switch).
+3. **Pavel, in Windows:** Settings → Bluetooth & devices → **Add device** → **Bluetooth** → click the mouse when it appears.  If Windows shows a "Connect"/"Allow" button, click it.
+4. **Works means:** the mouse shows "Connected" and the pointer moves; receipts show AclRx rising, LeConnCompleteOk or ConnCompleteOk ≥ 1, no new refusal outside the list, PolicyRefusalDropped 0, CmdSendFailed 0, AclRxOversize 0.
+5. **Reconnect check:** Bluetooth off → on in Quick settings; move the mouse (classic: click a button) — pointer moves again within ~10 s.  Then restart the guest once and repeat.
+6. **Undo:** Settings → Bluetooth & devices → the mouse → **Remove device**.  If the mouse keeps a list of hosts, clear it the mouse's own way.  The bench then resets the radio settings.
+Records: counts and status only — no device name, no address, no screenshot in tracked files.
+
+### Run sheet B7-mouse
+
+- Package **0.0.14.0**; single variable against the tier-1 baseline EXP2616 (0.0.13.0, tier 1): **RadioPolicy 1 → 3**.  The package step 0.0.13.0 → 0.0.14.0 changes only tier-3 admission and receipts (the tier-1 path is identical: no new tier-1 entries, receipts only); if the bench wants it strictly isolated, one tier-1 run of 0.0.14.0 first (~5 min).
+- Gate: Pavel's explicit yes for pairing in the bench session; Wi-Fi profile m1n1 f22f2186 and Wi-Fi 0.1.53.0 untouched; country unchanged.
+- Before: BtStatus 20, RadioPolicy 3, BthMini 17 absent; counts of BTHENUM/BTHLE devices and Keys subkeys.
+- PASS: pairing completes; pointer moves (AclRx rising); no refusal outside the list; no BthMini 17; reconnection after the Bluetooth toggle and after one guest restart (receipts above); Keys subkey count +1; Wi-Fi LinkState unchanged; no bugcheck.
+- STOP: a refused opcode not in the list (name it; no tier change in the same run); BthMini 17; pairing not finished within 60 s; pointer does not move within 30 s after "Connected"; bugcheck/hang; Wi-Fi link lost; LeCodedAsked > 0 together with a failed LE connection (collect, roll back).
+- Collect: B5 set + StackCmd00..63, StackFail, PolicyRefused, ScanEnableReq0..3, ConnReqSco/Acl/Esco/Other, ConnCompleteOk, LeConnCompleteOk, AcceptAdmitted, ModeActive/Hold/Sniff/Other, LeCodedAsked, LeExtCmds, LeExtAdvReports, AclTx, AclRx, AclRxOversize, CmdSendFailed, Ctl/Le/HostAcl sizes.
+- Rollback: Remove device + recount (devices, Keys subkeys back to before); mouse host list (Pavel); `bt_param_stage.py clear` (RadioPolicy 1, PassiveScanAllowed 0) and read back; package rollback to 0.0.13.0 on failure.
+
+**0.0.14.0** (commit 7346aa5cf, builder r19 `btbt-20261117T143722Z-r19`, RC 0, 0 errors, C6385 ×2 unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.14.0-7346aa5cf/`:
+sys `56724a9b149a68d6344e7257735a4ed23823459af72befce0f2e107c8c3e3dc2`,
+inf `10a7baebea7b0536291ae65251caddea37ec769e76108920bdb6a086649fa68c`,
+cat `5f5044b85ea8343c906c0d72c6ba6640ee1b8ddd70d528623da1640f59e48023`.
+Tier sizes 97 / +2 / +58.
