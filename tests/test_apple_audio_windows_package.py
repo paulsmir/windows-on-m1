@@ -108,6 +108,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         link = hp[hp.index("static NTSTATUS LinkAcquire"):hp.index("static VOID LinkRelease")]
         self.assertLess(link.index("AaHeadphoneMixerMute"), link.index("plan_unmute"))      # mute before HP power
         self.assertIn("hp_max_db", hp)
+        probe = hp[hp.index("NTSTATUS AaHeadphoneProbe"):hp.index("/* ---------------------------------------------------------------- link")]
+        self.assertLess(probe.index("plan_init"), probe.index("AaHeadphoneMixerMute(Ctx)"))
 
     def test_packet_sequence_and_dpc_race(self):
         hp = (WIN / "src" / "headphone.c").read_text()

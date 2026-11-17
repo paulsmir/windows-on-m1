@@ -49,6 +49,8 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->CodecPresent = TRUE;
     /* Known state: global power on, blocks off, ASP format, headphone muted. */
     status = RunBuilt(Ctx, c->plan_init(&plan), &plan);
+    if (NT_SUCCESS(status))
+        status = AaHeadphoneMixerMute(Ctx); /* do not rely on the reset default (warm reboot) */
     if (!NT_SUCCESS(status))
         return status;
     /* Tip-sense plug detection (machine table ts_inv), then the initial state
