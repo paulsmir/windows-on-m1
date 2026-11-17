@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -278,13 +278,44 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
 
+## AUDIO-H1d — D0Entry diagnosis, unattended (rev 18g)
+- Same boot and steps as H1s (e0b245a2 + MUAUD004; gate first, **one gate run per boot**), package **0.1.12.3**
+  `drv-audio-pkg-4cdb0f47` (audio/h1-pkg 4cdb0f47 = 0.1.12.2 + D0 receipts only): sys
+  2f1bce76cef70322852c733b23302acc2712f90db0573fb717274468edab53a0, inf d3ff46074b0397a8b403974ddc3f00262e81915900365454d742818c5a0024b7,
+  cat 9ec5b46c347105c8ce3419e6150fd6d2c0e1320be775356fe8632ad612b9f5e8; gate script b0126eb3..., decoder
+  `d0-receipt-decode.ps1` 211bb8a5... (both in the package directory). Run the decoder before removal.
+- New hardware accesses vs 0.1.12.2: reads only - I2C3 CTL, SMSTA, IMASK, REV (0x28), XFSTA (0x0c) after AaI2cInit
+  and one SMSTA read per transfer (Linux pasemi reads REV at probe too). No write added.
+- EXP2686 decoded: ModelEvents PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 0; ModelState res 1, res_wanted 1, hw_ok 1, power 1,
+  **probed 1**, dart_tables 0, dart_on 0, mixer_muted 1, in_restore 1. D0_ENTRY is counted only after AaI2cInit
+  returned success (device.c AaEvtD0Entry) and probed=1 means the PROBE action ran (apple_audio_dev_model.c
+  AaModelDone): **the failure is inside AaHeadphoneProbe**. 0xC000009E is KMDF's: the initial-start power-up
+  failure path sets STATUS_DEVICE_POWER_FAILURE (Windows-Driver-Frameworks pnpstatemachine.cpp
+  PnpEventHardwareAvailablePowerPolicyFailed); the driver's own status is lost. AppleAudio never returns 0xC000009E.
+- Expected readings per candidate. The first transfer is the page-select WRITE to 0x48 [0x00, 0x10], then READ 0x01.
+  | Candidate | I2cRegsInit | first transfer | D0Step / D0Status |
+  |---|---|---|---|
+  | I2C3 block unpowered or unclocked | CTL != 0x0000070f (0 or all ones) | no XEN, wait ~100000 us | 410 / 0xC00000B5 |
+  | controller disabled: REV >= 6 needs CTL_EN (Linux pasemi_reset sets it for rev >= 6; ours never) | CTL 0x70f, REV >= 6 | no XEN, ~100000 us | 410 / 0xC00000B5 |
+  | SDA/SCL not in the I2C function (AP GPIO 72/73 periph 1 in Linux; nobody sets it here) | CTL 0x70f | MTA/MTO/JAM, or no XEN | 410 / 0xC0000186 or 0xC00000B5 |
+  | no ACK at 0x48 (codec held in reset, unpowered, wrong address) | CTL 0x70f | XEN + MTN (bit 21), wait well under 100 ms | 410 / 0xC0000186 |
+  | ACK but wrong DEVID | clean | clean; DevId not AB=0x42 CD=0xA8 E=0x3x | 413 / 0xC0000182 |
+  | our transfer logic (RX empty after XEN) | clean | XEN, no error, rx bit 8 set | 410-412 / 0xC0000186 |
+  | a later step | clean | clean, DevId 0x42a83x | 420-423 / that plan's status |
+  | start succeeds | clean | clean | 499 / 0, device started |
+- The single splitting observation: SMSTA at the end of the first transfer (XEN? and which error bit) together with
+  its wait time; I2cRegsInit CTL/REV then separates "unpowered" from "disabled (CTL_EN)".
+- Stop conditions, removal and the MUAUD004 rule: as H1s.
+
 ## AUDIO-H1s — start only, unattended (rev 18f)
 - Boot m1n1 A1 **e0b245a2** + Mu MUAUD004 (H0 profile). Package **0.1.12.2** `drv-audio-pkg-0427dbd8` (audio/h1-pkg
   0427dbd8 = 0.1.12.1 f3ef251d + the INF Interfaces section only): sys a55e3e7def4a66071cc9b627ef4d2af07954492a28ecda101f128ef4a3db5f21,
   inf 4f80294171c4c6e6956f3f9e8b14c2553977716c17befe82043b2db98de3e8df, cat 58cc70dbe0e8b170fb7ce155467ca36344b81e6b1e8c89829c029d8d64bab252
   (signer 35F48BAE, FileVersion 0.1.12.2, infverif /w VALID). Gate script addpath-gate.ps1 8ac64d8a... (c6efa070e).
 - Order: (0) `addpath-gate.ps1` on 0.1.12.2 with the real devnode disabled -> GATE_PASS, else stop;
-  (1) `pnputil /add-driver AppleAudio.inf /install`, `pnputil /enable-device "ACPI\APPL0006\0"`; (2) wait 30 s, read;
+  (1) `pnputil /add-driver AppleAudio.inf /install` (the install starts the device; `pnputil /enable-device` is
+  "not supported on this OS product" on the guest, EXP2686; a disabled devnode: `Enable-PnpDevice -InstanceId
+  'ACPI\APPL0006\0' -Confirm:$false`); (2) wait 30 s, read;
   (3) `pnputil /disable-device "ACPI\APPL0006\0"`, `pnputil /delete-driver <oemNN> /uninstall /force`; (4) back to the armed pair.
 - **Why 0.1.12.2 (W17):** AcxCircuitInitAssignName (MS Learn): "The CircuitName string must match the INF string that
   identifies the audio interface"; the only ACX sample INF (AudioCodec.inf) has an Interfaces section. Without it
@@ -364,7 +395,8 @@ No PMGR, clock, MCA, ADMAC or DART access on this path (PMGR/muxes/DART stream o
 - Variable: `pnputil /add-driver AppleAudio.inf /install` (package `drv-audio-pkg-f3ef251d`: branch
   audio/h1-pkg f3ef251d = 0.1.11.0 41038e54 + receipts + ACX-sample circuits + pin attributes; sys
   a1b9c53417466d647e9b337e19787fba5429bde606198e1ae635db0eb5537899, inf 219c85f7..., cat 0997f87a...),
-  then **`pnputil /enable-device "ACPI\APPL0006\0"`** (a device disabled by an earlier rollback stays
+  then, only if the devnode is disabled, **`Enable-PnpDevice -InstanceId 'ACPI\APPL0006\0' -Confirm:$false`** (pnputil
+  /enable-device is not supported on the guest, EXP2686; a device disabled by an earlier rollback stays
   disabled across reboots, EXP2677).
 - Expected receipt first: `Services\AppleAudio\Parameters` **AddStep 301, AddStatus 0** (EvtDeviceAdd writes
   999, then PrepareHardware writes 300 and 301). A failure names its step (10-21 driver, 101-113 render,
