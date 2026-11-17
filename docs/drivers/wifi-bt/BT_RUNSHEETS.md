@@ -833,3 +833,47 @@ inf `7a1fd8332955c9f1d3505d2c0b7db6658924294c49b737fc0decb67611407635`,
 cat `79daa47f4a4a93e92ab2b24036d99b076f2fdc0df0daf71248d4f503201dbf43`.
 Tier sizes: tier 1 97, discovery +2, pairing +49.  B7 package: 0.0.10.0 at tier 3, preceded by a
 tier-1 regression of 0.0.10.0 (B4b/B5).
+
+---
+
+## Re-review of 0.0.10.0 → 0.0.11.0
+
+Re-review (`review-applebcmbt-0090.md`, "RE-REVIEW 0.0.10.0"): 5 FIXED, 2 FIXED BUT NEW DEFECT; both
+new defects reproduced first against the 0.0.10.0 code (RED: ACL→reject→SCO→accept admitted;
+SCO→ACL accept refused; credit 0 after an admitted, unsent command).
+
+- **1a credit after a failed send.**  An admitted command takes a credit epoch (number of
+  Command Complete/Status events so far) under the lock; when `BtSend` fails, the driver takes the
+  lock again and `bcmbt_policy_send_failed` un-counts exactly that command if no controller credit
+  event arrived in between (an intervening event already reset the count without it; commands
+  admitted after the event stay counted).  D0Exit resets the credit to the post-setup 1 and empties
+  the connection table (`bcmbt_policy_power_reset`).  Receipt `CmdSendFailed`.
+- **3a pending connections** — `bcmbt_conn`, a state table with one entry per peer address (the
+  newest request):
+
+  | input | entry of that address |
+  |---|---|
+  | Connection Request (event 0x04), Link_Type T | replaced by T |
+  | Accept_Connection_Request | passes only while the entry is ACL; entry unchanged |
+  | Reject_Connection_Request admitted | cleared |
+  | Connection Complete (0x03) — success, failure, accept timeout | cleared |
+  | Synchronous Connection Complete (0x2C) | cleared |
+  | Reset admitted, D0Exit | all cleared |
+  | table full (4) | oldest entry of any address evicted → its Accept refused |
+
+  Host test: a reference model (per address: none / newest request type) checked over every
+  sequence of 5 inputs from {request A ACL/SCO/eSCO, request B ACL/SCO, accept A/B, reject A/B,
+  complete A/B, sync complete A/B, reset, D0Exit} — 759 375 sequences, each followed by an Accept
+  for both addresses — plus reject-then-SCO, timeout-then-SCO, stale-SCO-then-ACL, overflow and
+  malformed-event cases.  Event layouts as recalled from the Core spec (labelled in `bcmbt_conn.h`).
+- **Cosmetic, kept:** `PolicyRefused` counts refusal decisions (D0Exit); `PolicyRefusalDropped`
+  counts the subset whose synthesized event could not be queued (WRITE_HCI failed, not in the
+  command log).  Delivered refusals = PolicyRefused − PolicyRefusalDropped = PolicyRefusedTotal.
+
+**0.0.11.0** (commit 885be0a37, builder r16 `btbt-20261117T104440Z-r16`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.11.0-885be0a37/`:
+sys `dfe14d0e22ba5b97d99d6ecb58122dc40d28dee744f8f9532abaa559788d805f`,
+inf `f0b7bec691ee96e059d08577b2887a819e6bef9a47bc531cd49d474bf01fe4c9`,
+cat `8fe5e879d1b1f8814a960d03ce11dd81c6d6ede0e25aee672948b97bba5d48c0`.
+B7 package: 0.0.11.0 at tier 3.  The tier-1 regression of 0.0.10.0 stays valid for tier 1 (the
+0.0.11.0 changes touch only tier-3 accept logic, the failed-send path and D0Exit).
