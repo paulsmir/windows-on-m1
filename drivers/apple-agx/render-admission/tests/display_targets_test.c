@@ -315,6 +315,16 @@ static void TestReviewFixes(void) {
   CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 1u, 2560u, 1600u)); /* the panel's size */
   CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 0u, 2560u, 1600u)); /* source 0 is the panel's path */
   CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 2u, 3440u, 1440u)); /* past Count */
+
+  /* overlay check of an external plane: only the committed full-screen primary */
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 1u, 0u, 3440u, 1440u, 0, 0, 3440u, 1440u, 1u)); /* not committed */
+  CHECK(AdmissionDisplayTargetsCommit(&t, 1u, 1u, &Pipe[0])); /* 3440x1440@59.973 */
+  CHECK(AdmissionDisplayExternalPlaneOk(&t, 1u, 0u, 3440u, 1440u, 0, 0, 3440u, 1440u, 1u));
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 1u, 1u, 3440u, 1440u, 0, 0, 3440u, 1440u, 1u)); /* layer 1 */
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 1u, 0u, 1920u, 1080u, 0, 0, 3440u, 1440u, 1u)); /* scaled */
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 1u, 0u, 3440u, 1440u, 10, 0, 3440u, 1440u, 1u)); /* moved */
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 1u, 0u, 3440u, 1440u, 0, 0, 3440u, 1440u, 0u)); /* rotated */
+  CHECK(!AdmissionDisplayExternalPlaneOk(&t, 0u, 0u, 2560u, 1600u, 0, 0, 2560u, 1600u, 1u)); /* panel: not here */
 }
 
 int main(void) {

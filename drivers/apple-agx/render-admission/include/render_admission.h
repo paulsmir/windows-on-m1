@@ -2744,6 +2744,12 @@ NTSTATUS AdmissionDisplayExternalSet3(
     _In_ ADMISSION_CONTEXT *Context,
     _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
 VOID AdmissionDisplayInstancesArm(_In_ ADMISSION_CONTEXT *Context);
+VOID AdmissionDisplayExternalVisibilityAll(_In_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Visible);
+BOOLEAN AdmissionDisplayExternalCheckPlanes(
+    _In_ ADMISSION_CONTEXT *Context, _In_ CONST DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *Args,
+    _Out_writes_(PanelCapacity) DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 **PanelPlanes,
+    _In_ UINT PanelCapacity, _Out_ UINT *PanelCount, _Out_ BOOLEAN *ExternalOk,
+    _Out_ UINT *FailingPlane);
 VOID AdmissionDisplayInstancesQuiesce(_In_ ADMISSION_CONTEXT *Context);
 #endif
 /* TBX-S2a review finding 4: quiesce (interrupts connected) then unmap

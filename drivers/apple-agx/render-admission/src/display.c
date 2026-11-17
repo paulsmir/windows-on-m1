@@ -24,7 +24,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateMonitorLinkInfo(
     CONST HANDLE Adapter, DXGKARG_UPDATEMONITORLINKINFO *Args) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
   if (context == NULL || !context->Started || Args == NULL ||
-      Args->VideoPresentTargetId != 0u)
+      (Args->VideoPresentTargetId != 0u
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+       /* TBX-S2a: an external target gets the same answer as the panel */
+       && !(AdmissionDisplayMultiTarget(context) &&
+            AdmissionDisplayTargetsTargetOk(&context->DisplayTargets,
+                                            Args->VideoPresentTargetId))
+#endif
+       ))
     return STATUS_INVALID_PARAMETER;
   /* Answer the connection-lifetime query without advertising optional link
    * features. UsageHints are OS input, not capability bits to echo back. */
@@ -130,7 +137,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPointerPosition(
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
   if (context == NULL || !context->Started || SetPointerPosition == NULL ||
-      SetPointerPosition->VidPnSourceId != 0)
+      (SetPointerPosition->VidPnSourceId != 0
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+       /* TBX-S2a: no hardware pointer on an external source either */
+       && !(AdmissionDisplayMultiTarget(context) &&
+            AdmissionDisplayTargetsSourceOk(&context->DisplayTargets,
+                                            SetPointerPosition->VidPnSourceId))
+#endif
+       ))
     return STATUS_INVALID_PARAMETER;
   if (!context->DisplayActive || !SetPointerPosition->Flags.Visible)
     return STATUS_SUCCESS;
@@ -143,7 +157,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPointerShape(
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
   if (context == NULL || !context->Started || SetPointerShape == NULL ||
-      SetPointerShape->VidPnSourceId != 0)
+      (SetPointerShape->VidPnSourceId != 0
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+       && !(AdmissionDisplayMultiTarget(context) &&
+            AdmissionDisplayTargetsSourceOk(&context->DisplayTargets,
+                                            SetPointerShape->VidPnSourceId))
+#endif
+       ))
     return STATUS_INVALID_PARAMETER;
   return STATUS_NOT_SUPPORTED;
 }
@@ -838,6 +858,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
       (SetVidPnSourceVisibility->VidPnSourceId != 0 &&
        SetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL))
     return STATUS_INVALID_PARAMETER;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  if (SetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL &&
+      AdmissionDisplayMultiTarget(context))
+    AdmissionDisplayExternalVisibilityAll(
+        context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE);
+#endif
   AdmissionDisplayRingRecord(context, 1u, 0u,
       SetVidPnSourceVisibility->Visible ? 1u : 0u, 0ULL, 0ULL);
   if (!NT_SUCCESS(AdmissionScanoutSetVisible(
@@ -957,6 +983,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
     status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     goto Exit;
   }
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a callback-order check: with other paths in the topology the
+   * panel's path is not necessarily the first one. */
+  if (AdmissionDisplayMultiTarget(context)) {
+    status = AdmissionDisplayAcquirePanelPath(topologyInterface, topology, &path);
+    if (NT_SUCCESS(status) && path == NULL)
+      status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+  } else
+#endif
   status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
   if (!NT_SUCCESS(status))
     goto Exit;
@@ -1198,7 +1233,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiGetScanLine(
   NTSTATUS status = STATUS_NOT_SUPPORTED;
 
   if (context == NULL || GetScanLine == NULL ||
-      GetScanLine->VidPnTargetId != 0)
+      (GetScanLine->VidPnTargetId != 0
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+       /* TBX-S2a: as the panel, no scan line for an external target */
+       && !(AdmissionDisplayMultiTarget(context) &&
+            AdmissionDisplayTargetsTargetOk(&context->DisplayTargets,
+                                            GetScanLine->VidPnTargetId))
+#endif
+       ))
     return STATUS_INVALID_PARAMETER;
   InterlockedExchange(&context->ScanLineStage, 1);
   RtlZeroMemory(GetScanLine, sizeof(*GetScanLine));
