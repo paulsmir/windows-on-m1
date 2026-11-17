@@ -59,6 +59,63 @@ default build and the default registry behave as 04fe217c2.
    with the flag. Child, topology, commit, present and vsync of target 1
    are one invariant for dxgkrnl (§3.3).
 
+### WDK compile gate (builder, 2026-11-17)
+
+**Setup.**
+- Builder directory: `APPLE AGX\active\tbx-kmd-gate`. pkg/next and the
+  bench package directories were not touched.
+- Sources: `render-admission` plus `shared` from `git archive`.
+- Build: KMD project only, `Release|ARM64`, pinned WDK
+  (`/p:WindowsTargetPlatformVersion=10.0.26100.0`, the build-driver.ps1
+  SDK properties), `RunCodeAnalysis=true`, G3 qualification on, page
+  profile 16. The project's own `/W4 /WX` were confirmed in the compiler
+  command logs on all 137 translation units.
+- The UMD was not built. The only build errors are the packaging step's
+  copies of the UMD DLLs, the same in every tree including the base. No
+  package for the bench.
+
+**Results.**
+
+| Tree | External-display define in the tlogs | Compile + link | `.sys` bytes |
+|---|---|---|---|
+| base 04fe217c2 | 0 | pass | 704,696 |
+| 376f4c706, flag off | 0 | pass, no warning | 708,792 |
+| 376f4c706, flag on (define added to the builder copy only) | 137 / 274 | pass, no warning | 718,592 |
+
+**Two gate mistakes, found and corrected during the run.**
+- `CL=/D…` in the environment does not reach MSBuild's CL task.
+- A `Directory.Build.props` that I had placed in the gate's root directory
+  applied the define to every tree below it. The compiler command logs
+  showed both, so the flag-off build was redone in a clean tree.
+- Release objects here are LTCG (`/GL`), so `dumpbin` cannot disassemble
+  or list them. An object-by-object identity proof is therefore not
+  available.
+
+**Equivalence with `Wom1ExternalDisplays` absent (how it was checked).**
+1. **3a/3b compiled out.** The flag-off tlogs carry no
+   `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN`, so none of 3a/3b is in the binary.
+   The size difference to the base is 4 KiB, which is patches 1 and 2.
+2. **Patch 2 at runtime.** The registry read fails → SwitchOn 0 → Count 1.
+   Then the code paths below return exactly what 04fe217c2 returns. The
+   host test `TestDefaultIsToday` covers the table's side, and the
+   remaining glue was checked by reading the code.
+   - StartDevice reports 1 and 1.
+   - QueryChildRelations: buffer check (1 + 1) × size; child 0 with
+     TypeVideoOutput, HpdAwarenessInterruptible, VOT_INTERNAL, MOA_NONE,
+     no SDTV modes, AcpiUid 0, ChildUid 0.
+   - QueryChildStatus: ChildUid ≠ 0 → INVALID_PARAMETER; a type other than
+     StatusConnection → NOT_SUPPORTED; otherwise Connected = TRUE.
+   - QueryDeviceDescriptor: ChildUid 0 →
+     STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED; ChildUid ≠ 0 →
+     INVALID_PARAMETER.
+   - StopDevice: the unmap is a no-op.
+   - Added work only: one registry query and `KeInitializeSpinLock` at
+     StartDevice, and a spin-lock acquire in QueryChildStatus.
+3. **Field offsets.** The new context fields are at the end of
+   `ADMISSION_CONTEXT` (376f4c706), so no existing field offset moved.
+4. **Host and text tests.** The display test set and 52 wider KMD tests
+   fail exactly as on 04fe217c2.
+
 ### Self-review of 3a/3b against the pinned WDK 26100 headers (2026-11-17)
 
 Every structure and callback the new code fills or calls, checked against
