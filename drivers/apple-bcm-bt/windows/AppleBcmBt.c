@@ -35,13 +35,15 @@
 #include "bcmbt_boot.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.2.0"
+#define BT_VERSION_STR L"0.0.3.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
 #define BT_CONTAINERID_INTERNAL L"{00000000-0000-0000-ffff-ffffffffffff}"
 
 #define PCI_CFG_COMMAND        0x04u
+#define PCI_CFG_STATUS         0x06u
+#define PCI_STS_INT_STATUS     0x0008u
 #define PCI_CMD_MEMORY         0x0002u
 #define PCI_CMD_BUS_MASTER     0x0004u
 #define PCI_CMD_INTX_DISABLE   0x0400u
@@ -70,6 +72,8 @@ typedef struct BT_FIFO {
 typedef struct BT_DEV {
     WDFDEVICE Device;
     ULONG Stage, PollMs, FlrMode;
+    ULONG BootPoll;            /* 0: poll BAR2 at once (0.0.2.0); 1: wait for config
+                                * Status.InterruptStatus first, as Linux waits for the IRQ */
     BUS_INTERFACE_STANDARD Bus;
     BOOLEAN HaveBus;
     DEVICE_RESET_INTERFACE_STANDARD Reset;
@@ -292,6 +296,19 @@ static VOID BtApply(_In_ PBT_DEV Ctx, _In_reads_(N) const bcmbt_mmio_write *W, _
         BtWr(Ctx, W[i].bar ? 2 : 0, W[i].offset, W[i].value);
 }
 
+/* Diagnostic twin of BtApply for the firmware-load list (EXP2579 stalled somewhere between
+ * the PCI Command write and the first boot-register read): a receipt before every access
+ * names the access that never returned. */
+static VOID BtApplyTraced(_In_ PBT_DEV Ctx, _In_reads_(N) const bcmbt_mmio_write *W, _In_ int N)
+{
+    int i;
+    for (i = 0; i < N; i++) {
+        BtReceipt(Ctx->Device, L"FwLoadAccess", (ULONG)((i + 1) | (W[i].bar << 8) | (W[i].offset << 12)));
+        BtWr(Ctx, W[i].bar ? 2 : 0, W[i].offset, W[i].value);
+    }
+    BtReceipt(Ctx->Device, L"FwLoadAccess", 0xff);   /* all writes returned */
+}
+
 static ULONG BtBootstage(_In_ PBT_DEV Ctx)
 {
     return BtRd(Ctx, 2, Ctx->Chip->bar2_offset + BCMBT_BAR2_BOOTSTAGE);
@@ -458,6 +475,11 @@ static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMR
      * lists them in BAR order. */
     BtReceipt(Ctx->Device, L"Bar0Length", (ULONG)len[0]);
     BtReceipt(Ctx->Device, L"Bar2Length", (ULONG)len[1]);
+    /* guest addresses: must lie inside the m1n1 BAR trap window (0xC0000000 + 16 MiB) */
+    BtReceipt(Ctx->Device, L"Bar0Start", bar[0].LowPart);
+    BtReceipt(Ctx->Device, L"Bar0StartHigh", (ULONG)bar[0].HighPart);
+    BtReceipt(Ctx->Device, L"Bar2Start", bar[1].LowPart);
+    BtReceipt(Ctx->Device, L"Bar2StartHigh", (ULONG)bar[1].HighPart);
     if (mem != 2 || len[0] < 0x1000u || len[1] < Ctx->Chip->bar2_offset + BCMBT_BAR2_RTI_WINDOW_SIZE + 4u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Ctx->Stage < 2)
@@ -681,8 +703,30 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     }
 
     BtReached(Ctx, BTS_BOOT);
+    BtReceipt(Ctx->Device, L"BootPollMode", Ctx->BootPoll);
+    BtReceipt(Ctx->Device, L"StatusBeforeDoorbell", BtCfgRead(Ctx, PCI_CFG_STATUS, 2));
     BtCommand(Ctx, TRUE);   /* bus master only once memory is in place */
-    BtApply(Ctx, w, n);
+    BtApplyTraced(Ctx, w, n);
+    if (Ctx->BootPoll == 1) {
+        /* Linux reads BAR2 only in its IRQ handler after the doorbell.  Without MSI the
+         * chip's interrupt still shows in config Status bit 3 (set even with INTx
+         * disabled).  Config reads go through the ECAM filter, not the BAR window. */
+        ULONGLONG t0 = KeQueryInterruptTime();
+        ULONG st16 = 0;
+        for (;;) {
+            st16 = BtCfgRead(Ctx, PCI_CFG_STATUS, 2);
+            if ((st16 & PCI_STS_INT_STATUS) || BtMsSince(t0) >= BCMBT_BOOT_TIMEOUT_MS)
+                break;
+            BtSleepMs(1);
+        }
+        BtReceipt(Ctx->Device, L"BootIrqStatusMs", BtMsSince(t0));
+        BtReceipt(Ctx->Device, L"StatusAfterDoorbell", st16);
+        if (!(st16 & PCI_STS_INT_STATUS)) {
+            BtFail(Ctx, BTS_BOOT, BCMBT_E_TIMEOUT);
+            return STATUS_IO_TIMEOUT;   /* no BAR read was issued */
+        }
+    }
+    BtReceipt(Ctx->Device, L"FwLoadAccess", 0x100);  /* first BAR2 boot-register read next */
     rc = BtWait(Ctx, BtVBoot, 0, &ms);
     BtReceipt(Ctx->Device, L"BootMs", ms);
     BtReceipt(Ctx->Device, L"Bootstage1", BtBootstage(Ctx));
@@ -1526,6 +1570,8 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
         ctx->PollMs = 2;
     if (!BtParamUlong(dev, L"FlrMode", &ctx->FlrMode) || ctx->FlrMode > 1)
         ctx->FlrMode = 1;
+    if (!BtParamUlong(dev, L"BootPoll", &ctx->BootPoll) || ctx->BootPoll > 1)
+        ctx->BootPoll = 0;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = dev;

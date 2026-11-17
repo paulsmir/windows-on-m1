@@ -162,3 +162,45 @@ firmware files (B3) and no ADT data: stage them with
 `bt_param_stage.py stage --stage N --no-secrets --board shikoku` (no ADT extract, no
 address or calibration enters the guest tonight).  Worst case one bugcheck reboot
 per failing step (B2 posted path, B3 DMA are the plausible ones).
+
+---
+
+## After EXP2579 (B3 FAIL, 0.0.2.0): analysis and preregistered follow-up (0.0.3.0, not built)
+
+Observed: restart-device never returned; receipts frozen at `BtStatus` 11, `PciCommand`
+0x406, no `BootMs`; two guest CPUs at 100 %; m1n1 no SError, no DART change.
+
+Offline analysis of the path `BTS_BOOT → BtCommand → BtApply → BtWait`:
+- No unbounded software loop: `BtApply` = 7 single writes; `BtWait` is bounded by
+  `KeQueryInterruptTime` (5 s) with 1 ms sleeps; an all-ones read gives `E_PROTO` at once,
+  a zero read times out at 5 s — both write `BootMs`.  Its absence means **one MMIO access
+  did not return** (a stalled read or write), which no driver timeout can bound.
+- fn1's BARs are inside the m1n1 trap window: the hook covers guest `0xC0000000` + 16 MiB
+  (`APCIE_GUEST_BAR_SIZE = 0x1000000`, proxyclient `map_apcie_ecam`; `hv_apcie_bar_hook`),
+  and Mu's `PCI1._CRS` gives Windows only that window; B2's OTP reads went through it.  So
+  writes were forwarded posted by EL2 — no trap-range extension is indicated by the source.
+- The one behavioural difference from Asahi: after the firmware doorbell Linux touches
+  BAR2 only in its MSI handler; 0.0.2.0 reads BAR2 bootstage immediately, while the chip is
+  fetching and starting firmware.
+
+0.0.3.0 (commit below, not built until the guest PC evidence is read):
+- Diagnostics, always on: `FwLoadAccess` receipt before every firmware-load access
+  (index | bar << 8 | offset << 12; 0xff = all writes returned; 0x100 = first BAR2 read
+  next), `StatusBeforeDoorbell`, `Bar0Start/Bar2Start` (window coverage, measured).
+- Variant `Parameters\BootPoll` = 1: after the doorbell wait (≤ 5 s, 1 ms config reads
+  through the ECAM filter) for config Status bit 3 (Interrupt Status — set by the device
+  even with INTx disabled, PCI spec) before the first BAR2 read; receipts
+  `BootIrqStatusMs`, `StatusAfterDoorbell`.  `BootPoll` 0 = 0.0.2.0 behaviour.
+
+Preregistered order (one variable each), only after the PC samples say which access hung:
+- **B3-D** (0.0.3.0, `BootPoll` 0): diagnostics only.  Expected: the last `FwLoadAccess`
+  names the stalled access (≤ 7 = a write, 0x100 = the bootstage read).
+- **B3-I** (0.0.3.0, `BootPoll` 1): if B3-D (or the PCs) point at the bootstage read.
+  Expected: `StatusAfterDoorbell` bit 3 within 5 s, then `Bootstage1` 2.  Failure: bit 3
+  never sets (`BtFailStep` 11, no BAR read issued — the guest stays alive).
+- If the PCs point at one of the 7 writes: stop; m1n1 question (below), no driver run.
+
+Ask to the Wi-Fi/m1n1 line (no change requested yet): with `WOM1_WIFI_PCIE_BAR_TRAP`, what
+does `hv_pa_rw` do when the device does not complete a read (completion timeout): does the
+vCPU stall in EL2, and is there a CTO/abort counter to print?  The bench PC sample showing
+the vCPU in EL2 inside `hv_apcie_bar_hook` would answer it.
