@@ -603,6 +603,7 @@ NTSTATUS AdmissionDisplayExternalVisibility(ADMISSION_CONTEXT *Context, ULONG So
 #define ADMISSION_INSTANCE_IRQ_NO_SWAP (1u << 4) /* AXD_IRQ_NO_SWAP: set with LATCHED */
 #define ADMISSION_INSTANCE_IRQ_EXTRA (ADMISSION_INSTANCE_IRQ_HOTPLUG | ADMISSION_INSTANCE_IRQ_NO_SWAP)
 #define ADMISSION_INSTANCE_RELEASE_MS 1000ULL
+#define ADMISSION_INSTANCE_RETRIES 3u /* of one flip after IRQ_ERROR (the panel's RQ-1 idea) */
 #define ADMISSION_INSTANCE_MAX_POLLS 40000u
 #define ADMISSION_INSTANCE_REGISTER_MS 2000ULL
 
@@ -769,6 +770,7 @@ static APPLE_AGX_SCANOUT_RESULT InstanceQueueAtDirql(struct _ADMISSION_DISPLAY_I
   APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
   APPLE_AGX_SCANOUT_RESULT r = AppleAgxScanoutQueuePresent(&I->Client, Offset, &sequence);
   if (r == AppleAgxScanoutOk) {
+    I->PendingOffset = Offset;
     I->PendingAddress = Address;
     I->PendingMpo = Mpo;
     I->PendingPresentId = PresentId;
@@ -957,65 +959,88 @@ BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
     APPLE_AGX_SCANOUT_U32 raw = 0u, status = 0u;
     APPLE_AGX_SCANOUT_U64 latched = 0ULL;
     APPLE_AGX_SCANOUT_RESULT r;
-    BOOLEAN finished = FALSE, vblank = FALSE;
+    BOOLEAN failed = FALSE, latchedNow = FALSE, vblank = FALSE;
+    ULONG target = AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k);
 
     i->Adapter = Context;
     i->Instance = k;
     if (!InstanceRead32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS, &raw))
       continue;
-    if ((raw & ADMISSION_INSTANCE_IRQ_EXTRA) != 0u) {
+    if ((raw & ADMISSION_INSTANCE_IRQ_HOTPLUG) != 0u) {
       (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
-                            raw & ADMISSION_INSTANCE_IRQ_EXTRA);
-      handled = TRUE;
-      if ((raw & ADMISSION_INSTANCE_IRQ_HOTPLUG) != 0u) {
-        InterlockedExchange(&Context->DisplayHotplugPending, 1);
-        dpc = TRUE;
-      }
+                            ADMISSION_INSTANCE_IRQ_HOTPLUG);
+      InterlockedExchange(&Context->DisplayHotplugPending, 1);
+      handled = dpc = TRUE;
     }
-    if (!i->Ready)
+    if (!i->Ready) {
+      /* NO_SWAP belongs to a flip; without a started client just clear it */
+      if ((raw & ADMISSION_INSTANCE_IRQ_NO_SWAP) != 0u)
+        (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
+                              ADMISSION_INSTANCE_IRQ_NO_SWAP);
       continue;
+    }
     r = AppleAgxScanoutConsumeInterrupt(&i->Client, &status, &latched);
     if (r != AppleAgxScanoutOk)
       continue;
     handled = TRUE;
     if ((status & APPLE_AGX_SCANOUT_IRQ_ERROR) != 0u) {
-      APPLE_AGX_SCANOUT_U64 failed = 0ULL;
+      APPLE_AGX_SCANOUT_U64 failedSequence = 0ULL;
       APPLE_AGX_SCANOUT_U32 broker = 0u;
-      if (AppleAgxScanoutTakePresentFailure(&i->Client, &failed, &broker) == AppleAgxScanoutOk) {
+      if (AppleAgxScanoutTakePresentFailure(&i->Client, &failedSequence, &broker) ==
+          AppleAgxScanoutOk) {
         i->FailedFlips++;
-        finished = TRUE; /* dropped frame: completed, the old surface stays */
+        failed = TRUE;
       }
     }
     if ((status & APPLE_AGX_SCANOUT_IRQ_LATCHED) != 0u && i->PendingAddress != 0ULL) {
+      APPLE_AGX_SCANOUT_U32 again = 0u;
       if (i->Client.PresentPending) {
         /* a latch that is not the pending sequence: protocol slip; release
          * the client so the instance does not stay busy for good */
         i->Client.PresentPending = APPLE_AGX_SCANOUT_FALSE;
         i->Client.PendingPresentSequence = 0ULL;
       }
-      finished = TRUE;
-      vblank = (raw & ADMISSION_INSTANCE_IRQ_NO_SWAP) == 0u;
+      latchedNow = TRUE;
+      /* NO_SWAP is set with LATCHED; it may have appeared after <raw> */
+      (void)InstanceRead32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
+                           &again);
+      vblank = ((raw | again) & ADMISSION_INSTANCE_IRQ_NO_SWAP) == 0u;
+      if (!vblank)
+        (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
+                              ADMISSION_INSTANCE_IRQ_NO_SWAP);
       if (vblank)
         i->ActiveAddress = i->PendingAddress;
     }
-    if (finished) {
-      if (vblank || i->PendingMpo)
-        InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
-                       vblank ? i->ActiveAddress : i->PendingAddress, i->PendingMpo,
-                       i->PendingPresentId);
-      else
-        InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
-                       i->PendingAddress, FALSE, 0ULL);
+    /* finding 3, second pass: a failed flip that nothing newer replaces is
+     * queued again (bounded), so a legacy flip is not left unreported. */
+    if (failed && !latchedNow && !i->DeferredValid && i->Retries < ADMISSION_INSTANCE_RETRIES) {
+      i->Retries++;
+      if (InstanceQueueAtDirql(i, i->PendingOffset, i->PendingAddress, i->PendingMpo,
+                               i->PendingPresentId) == AppleAgxScanoutOk)
+        continue;
+    }
+    if (failed || latchedNow) {
+      /* What dxgkrnl is told:
+       *  - a real latch: the vsync of the flip;
+       *  - NO_SWAP (finding 9) or a dropped flip: an MPO flip reports its
+       *    PresentId (the flip queue must drain), a legacy flip reports
+       *    nothing unless it was dropped for good with nothing newer queued. */
+      BOOLEAN report = (latchedNow && vblank) || i->PendingMpo ||
+                       (failed && !latchedNow && !i->DeferredValid);
+      if (report)
+        InstanceNotify(Context, target, latchedNow && vblank ? i->ActiveAddress : i->PendingAddress,
+                       i->PendingMpo, i->PendingPresentId);
       i->PendingAddress = 0ULL;
+      i->PendingOffset = 0ULL;
       i->PendingMpo = FALSE;
       i->PendingPresentId = 0ULL;
+      i->Retries = 0u;
       dpc = TRUE;
       if (i->DeferredValid) {
         i->DeferredValid = FALSE;
         if (InstanceQueueAtDirql(i, i->DeferredOffset, i->DeferredAddress, i->DeferredMpo,
                                  i->DeferredPresentId) != AppleAgxScanoutOk)
-          InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
-                         i->DeferredAddress, i->DeferredMpo, i->DeferredPresentId);
+          InstanceNotify(Context, target, i->DeferredAddress, i->DeferredMpo, i->DeferredPresentId);
       }
     }
   }
