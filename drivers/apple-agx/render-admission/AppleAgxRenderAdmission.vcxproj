@@ -165,6 +165,7 @@
     <ClCompile Include="src\render_completed_output.c" />
     <ClCompile Include="src\render_qualification.c" />
     <ClCompile Include="src\mpo_contract.c" />
+    <ClCompile Include="src\display_targets.c" />
     <ClCompile Include="src\mpo_layers.c" />
     <ClCompile Include="src\mpo_hold.c" />
     <ClCompile Include="src\mpo_windows.c" />

@@ -1,0 +1,52 @@
+"""TBX-S2a: display targets as data, EDID modes and the pipe/link merge.
+
+WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+A default (Wom1ExternalDisplays off, or one broker instance) that is not the
+single-display driver; a second target Windows could commit while
+disconnected or with a mode its EDID, the pipe or the trained link cannot
+carry; a hot-plug that dxgkrnl is not told about; EDID decoding errors.
+See drivers/apple-agx/render-admission/include/display_targets.h.
+"""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "drivers/apple-agx/render-admission"
+
+
+class RenderDisplayTargetsTests(unittest.TestCase):
+    def test_display_targets_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "display_targets_test"
+            # -Wconversion/-Wsign-conversion stand in for MSVC C4242/C4244.
+            subprocess.run([
+                os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
+                "-Werror", "-Wconversion", "-Wsign-conversion", "-pedantic",
+                "-fsanitize=address,undefined",
+                "-I", str(DRIVER / "include"),
+                str(DRIVER / "tests/display_targets_test.c"),
+                str(DRIVER / "src/display_targets.c"),
+                "-o", str(binary),
+            ], cwd=ROOT, check=True)
+            run = subprocess.run([str(binary)], cwd=ROOT, capture_output=True,
+                                 text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("display_targets_test: OK", run.stdout)
+
+    def test_module_is_pure_and_built(self):
+        source = (DRIVER / "src/display_targets.c").read_text()
+        header = (DRIVER / "include/display_targets.h").read_text()
+        for text in (source, header):
+            for line in text.splitlines():
+                if line.startswith("#include"):
+                    self.assertIn("display_targets.h", line)
+        project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
+        self.assertIn(r'<ClCompile Include="src\display_targets.c" />', project)
+
+
+if __name__ == "__main__":
+    unittest.main()
