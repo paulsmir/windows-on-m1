@@ -64,6 +64,16 @@ class RenderDisplayTargetsTests(unittest.TestCase):
                 before = display[:display.index(call + chunk[:40])]
                 self.assertGreater(before.rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
                                    before.rfind("#endif"), call)
+        display_calls = ("AdmissionDisplayExternalPresent(",)
+        for call in display_calls:
+            i = display.index(call)
+            self.assertGreater(display[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                               display[:i].rfind("#endif"), call)
+        interrupt = (DRIVER / "src/interrupt.c").read_text()
+        for call in ("AdmissionDisplayInstancesInterrupt(", "AdmissionDisplayInstancesDpc("):
+            i = interrupt.index(call)
+            self.assertGreater(interrupt[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                               interrupt[:i].rfind("#endif"), call)
         targets = (DRIVER / "src/display_targets_windows.c").read_text()
         self.assertIn("#if !defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)\n", targets)
         project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()

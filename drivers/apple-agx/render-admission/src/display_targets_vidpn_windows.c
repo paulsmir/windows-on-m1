@@ -12,7 +12,10 @@
  *     modes of the target's sizes, identity scaling and rotation only,
  *   - IsSupportedVidPn for external paths,
  *   - CommitVidPn of an external source,
- *   - RecommendMonitorModes of an external target.
+ *   - RecommendMonitorModes of an external target,
+ *   - 3b: SetVidPnSourceAddress of source k through a broker client on
+ *     instance page k, its LATCHED interrupt as CrtcVsync of target k, the
+ *     instance's HOTPLUG bit as a DPC that calls IndicateChildStatus.
  * Deterministic parts are in display_targets.c (host test
  * display_targets_test).  NOT COMPILED WITH THE WDK on the TBX line. */
 #include "render_admission.h"
@@ -513,6 +516,249 @@ NTSTATUS AdmissionDisplayExternalVisibility(ADMISSION_CONTEXT *Context, ULONG So
   Context->DisplayTargets.Target[Source].Visible = Visible ? 1u : 0u;
   KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
   return STATUS_SUCCESS;
+}
+
+
+/* ---- 3b: per-instance broker clients ----
+ *
+ * The instance page's present block (offset 0x000-0x1ff) has the panel
+ * broker's register layout; the shared client adds
+ * APPLE_AGX_SCANOUT_MMIO_OFFSET to every register, so the Io subtracts it.
+ * Instance k's client registers the same pool as the panel (one guest
+ * pool, mapped by m1n1 into the external pipe's DARTs, BROKER_EXT_ABI
+ * 8.5) and presents the flips of source k. */
+
+#define ADMISSION_INSTANCE_STRIDE 0x4000u
+#define ADMISSION_INSTANCE_BLOCK 0x200u
+#define ADMISSION_INSTANCE_IRQ_HOTPLUG (1u << 2) /* AXD_IRQ_HOTPLUG */
+#define ADMISSION_INSTANCE_MAX_POLLS 40000u
+#define ADMISSION_INSTANCE_REGISTER_MS 2000ULL
+
+static volatile UCHAR *InstanceBlock(struct _ADMISSION_DISPLAY_INSTANCE *I) {
+  return I->Adapter->DisplayInstancePages + (SIZE_T)(I->Instance - 1u) * ADMISSION_INSTANCE_STRIDE;
+}
+
+static BOOLEAN InstanceOffset(APPLE_AGX_SCANOUT_U32 Offset, APPLE_AGX_SCANOUT_U32 Width,
+                              ULONG *Out) {
+  if (Offset < APPLE_AGX_SCANOUT_MMIO_OFFSET)
+    return FALSE;
+  Offset -= APPLE_AGX_SCANOUT_MMIO_OFFSET;
+  if (Width == 0u || Offset > ADMISSION_INSTANCE_BLOCK || Width > ADMISSION_INSTANCE_BLOCK - Offset)
+    return FALSE;
+  *Out = Offset;
+  return TRUE;
+}
+
+static APPLE_AGX_SCANOUT_U64 InstanceNow(void *Context) {
+  UNREFERENCED_PARAMETER(Context);
+  return (APPLE_AGX_SCANOUT_U64)(KeQueryInterruptTime() / 10000ULL);
+}
+
+static APPLE_AGX_SCANOUT_BOOL InstanceRead32(void *Context, APPLE_AGX_SCANOUT_U32 Offset,
+                                             APPLE_AGX_SCANOUT_U32 *Value) {
+  struct _ADMISSION_DISPLAY_INSTANCE *i = Context;
+  ULONG at;
+  if (i == NULL || Value == NULL || i->Adapter->DisplayInstancePages == NULL ||
+      !InstanceOffset(Offset, sizeof(*Value), &at))
+    return APPLE_AGX_SCANOUT_FALSE;
+  *Value = READ_REGISTER_ULONG((volatile ULONG *)(InstanceBlock(i) + at));
+  return APPLE_AGX_SCANOUT_TRUE;
+}
+
+static APPLE_AGX_SCANOUT_BOOL InstanceRead64(void *Context, APPLE_AGX_SCANOUT_U32 Offset,
+                                             APPLE_AGX_SCANOUT_U64 *Value) {
+  struct _ADMISSION_DISPLAY_INSTANCE *i = Context;
+  ULONG at;
+  if (i == NULL || Value == NULL || i->Adapter->DisplayInstancePages == NULL ||
+      !InstanceOffset(Offset, sizeof(*Value), &at))
+    return APPLE_AGX_SCANOUT_FALSE;
+  *Value = READ_REGISTER_ULONG64((volatile ULONG64 *)(InstanceBlock(i) + at));
+  return APPLE_AGX_SCANOUT_TRUE;
+}
+
+static APPLE_AGX_SCANOUT_BOOL InstanceWrite32(void *Context, APPLE_AGX_SCANOUT_U32 Offset,
+                                              APPLE_AGX_SCANOUT_U32 Value) {
+  struct _ADMISSION_DISPLAY_INSTANCE *i = Context;
+  ULONG at;
+  if (i == NULL || i->Adapter->DisplayInstancePages == NULL ||
+      !InstanceOffset(Offset, sizeof(Value), &at))
+    return APPLE_AGX_SCANOUT_FALSE;
+  WRITE_REGISTER_ULONG((volatile ULONG *)(InstanceBlock(i) + at), Value);
+  return APPLE_AGX_SCANOUT_TRUE;
+}
+
+static APPLE_AGX_SCANOUT_BOOL InstanceWrite64(void *Context, APPLE_AGX_SCANOUT_U32 Offset,
+                                              APPLE_AGX_SCANOUT_U64 Value) {
+  struct _ADMISSION_DISPLAY_INSTANCE *i = Context;
+  ULONG at;
+  if (i == NULL || i->Adapter->DisplayInstancePages == NULL ||
+      !InstanceOffset(Offset, sizeof(Value), &at))
+    return APPLE_AGX_SCANOUT_FALSE;
+  WRITE_REGISTER_ULONG64((volatile ULONG64 *)(InstanceBlock(i) + at), Value);
+  return APPLE_AGX_SCANOUT_TRUE;
+}
+
+static APPLE_AGX_SCANOUT_BOOL InstancePause(void *Context) {
+  LARGE_INTEGER interval;
+  UNREFERENCED_PARAMETER(Context);
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return APPLE_AGX_SCANOUT_FALSE;
+  interval.QuadPart = -10000LL;
+  return NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &interval))
+             ? APPLE_AGX_SCANOUT_TRUE : APPLE_AGX_SCANOUT_FALSE;
+}
+
+/* PASSIVE (first flip of source k after its commit): qualify instance k,
+ * register the panel's pool on it and enable its interrupts. */
+static NTSTATUS InstanceStart(ADMISSION_CONTEXT *Context, ULONG Instance) {
+  struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[Instance];
+  ADMISSION_SCANOUT_MEMORY_VIEW window;
+  APPLE_AGX_SCANOUT_IO io;
+
+  if (i->Ready)
+    return STATUS_SUCCESS;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || Context->DisplayInstancePages == NULL)
+    return STATUS_INVALID_DEVICE_STATE;
+  if (!NT_SUCCESS(AdmissionMemoryRuntimeScanoutView(Context, &window)))
+    return STATUS_INVALID_DEVICE_STATE;
+  i->Adapter = Context;
+  i->Instance = Instance;
+  RtlZeroMemory(&io, sizeof(io));
+  io.Context = i;
+  io.NowMs = InstanceNow;
+  io.Read32 = InstanceRead32;
+  io.Read64 = InstanceRead64;
+  io.Write32 = InstanceWrite32;
+  io.Write64 = InstanceWrite64;
+  io.Pause = InstancePause;
+  if (AppleAgxScanoutInitialize(&i->Client, &io, 1ULL, ADMISSION_INSTANCE_MAX_POLLS) !=
+          AppleAgxScanoutOk ||
+      AppleAgxScanoutQualify(&i->Client) != AppleAgxScanoutOk ||
+      AppleAgxScanoutRegisterPool(&i->Client, window.GuestIpaAddress, window.Bytes,
+                                  InstanceNow(NULL) + ADMISSION_INSTANCE_REGISTER_MS) !=
+          AppleAgxScanoutOk ||
+      AppleAgxScanoutEnableInterrupts(&i->Client) != AppleAgxScanoutOk)
+    return STATUS_DEVICE_HARDWARE_ERROR;
+  i->Ready = TRUE;
+  return STATUS_SUCCESS;
+}
+
+/* SetVidPnSourceAddress of source k >= 1: one PRESENT on instance k with
+ * the committed target mode's geometry (identity: source = target size). */
+NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
+                                         CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args) {
+  ULONG source = Args->VidPnSourceId;
+  struct _ADMISSION_DISPLAY_INSTANCE *i;
+  ADMISSION_ALLOCATION_HANDLE *allocation;
+  ADMISSION_SCANOUT_MEMORY_VIEW window;
+  ADMISSION_DISPLAY_MODE mode;
+  APPLE_AGX_U64 offset = 0ULL;
+  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+  ULONGLONG bytes;
+  ULONG format;
+  BOOLEAN committed;
+  KIRQL irql;
+  NTSTATUS status;
+
+  if (source == 0u || !AdmissionDisplayTargetsSourceOk(&Context->DisplayTargets, source) ||
+      Args->hAllocation == NULL || Args->PrimarySegment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
+      Args->PrimaryAddress.QuadPart <= 0)
+    return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&Context->DisplayTargetsLock, &irql);
+  committed = Context->DisplayTargets.Target[source].Committed &&
+              Context->DisplayTargets.Target[source].Connected &&
+              Context->DisplayTargets.Target[source].Source == source;
+  mode = Context->DisplayTargets.Target[source].Mode;
+  KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
+  if (!committed)
+    return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+  status = InstanceStart(Context, source);
+  if (!NT_SUCCESS(status))
+    return status;
+  i = &Context->DisplayInstance[source];
+  allocation = (ADMISSION_ALLOCATION_HANDLE *)Args->hAllocation;
+  if (allocation->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC)
+    return STATUS_INVALID_HANDLE;
+  if (allocation->Object.Description.Width != mode.Width ||
+      allocation->Object.Description.Height != mode.Height)
+    return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE; /* identity only */
+  format = AdmissionScanoutFormatCode(Context,
+                                      (D3DDDIFORMAT)allocation->Object.Description.Format);
+  if (format == 0u)
+    return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+  if (!NT_SUCCESS(AdmissionMemoryRuntimeScanoutView(Context, &window)))
+    return STATUS_INVALID_ADDRESS;
+  bytes = (ULONGLONG)allocation->Object.Description.Pitch * mode.Height;
+  if (AppleAgxLocalSegmentAddressToGpuVa(
+          ADMISSION_MEMORY_LOCAL_SEGMENT, Args->PrimarySegment,
+          Context->Memory.Topology.Local.Base, window.Bytes, 0ULL,
+          (APPLE_AGX_U64)Args->PrimaryAddress.QuadPart,
+          (bytes + (APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL)) & ~(APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL),
+          0ULL, &offset) != AppleAgxLocalSegmentAddressOk)
+    return STATUS_INVALID_ADDRESS;
+  if (i->Client.PresentPending)
+    return STATUS_DEVICE_BUSY; /* one flip outstanding per instance */
+  i->Client.PresentFormat = format;
+  i->Client.PresentWidth = mode.Width;
+  i->Client.PresentHeight = mode.Height;
+  i->Client.PresentStride = allocation->Object.Description.Pitch;
+  i->Client.PresentSurfaceBytes = bytes;
+  i->Client.PresentDestOrigin = 0u;
+  i->Client.PresentDestSize = mode.Width | (mode.Height << 16);
+  if (AppleAgxScanoutQueuePresent(&i->Client, offset, &sequence) != AppleAgxScanoutOk)
+    return STATUS_DEVICE_HARDWARE_ERROR;
+  i->PendingAddress = (ULONGLONG)Args->PrimaryAddress.QuadPart;
+  return STATUS_SUCCESS;
+}
+
+/* ISR (DIRQL), shared scanout vINTID: each ready instance's LATCHED ->
+ * CrtcVsync of target k; its HOTPLUG bit -> DPC.  TRUE when any instance
+ * had a cause. */
+BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
+  ULONG k;
+  BOOLEAN handled = FALSE, dpc = FALSE;
+
+  if (Context->DisplayInstancePages == NULL)
+    return FALSE;
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
+    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
+    APPLE_AGX_SCANOUT_U32 raw = 0u, status = 0u;
+    APPLE_AGX_SCANOUT_U64 latched = 0ULL;
+
+    i->Adapter = Context;
+    i->Instance = k;
+    if (InstanceRead32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS, &raw) &&
+        (raw & ADMISSION_INSTANCE_IRQ_HOTPLUG) != 0u) {
+      (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
+                            ADMISSION_INSTANCE_IRQ_HOTPLUG);
+      InterlockedExchange(&Context->DisplayHotplugPending, 1);
+      handled = dpc = TRUE;
+    }
+    if (!i->Ready)
+      continue;
+    if (AppleAgxScanoutConsumeInterrupt(&i->Client, &status, &latched) != AppleAgxScanoutOk)
+      continue;
+    handled = TRUE;
+    if ((status & APPLE_AGX_SCANOUT_IRQ_LATCHED) != 0u && i->PendingAddress != 0ULL) {
+      DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+      i->ActiveAddress = i->PendingAddress;
+      RtlZeroMemory(&data, sizeof(data));
+      data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+      data.CrtcVsync.VidPnTargetId = AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k);
+      data.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)i->ActiveAddress;
+      Context->Interface.DxgkCbNotifyInterrupt(Context->Interface.DeviceHandle, &data);
+      dpc = TRUE;
+    }
+  }
+  if (dpc)
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
+  return handled;
+}
+
+/* DPC: hot-plug refresh and IndicateChildStatus (display_targets_windows.c). */
+VOID AdmissionDisplayInstancesDpc(ADMISSION_CONTEXT *Context) {
+  if (InterlockedExchange(&Context->DisplayHotplugPending, 0) != 0)
+    AdmissionDisplayTargetsHotplug(Context);
 }
 
 #endif /* APPLE_AGX_EXTERNAL_DISPLAY_VIDPN */
