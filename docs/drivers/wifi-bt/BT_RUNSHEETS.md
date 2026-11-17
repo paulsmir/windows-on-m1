@@ -877,3 +877,106 @@ inf `f0b7bec691ee96e059d08577b2887a819e6bef9a47bc531cd49d474bf01fe4c9`,
 cat `8fe5e879d1b1f8814a960d03ce11dd81c6d6ede0e25aee672948b97bba5d48c0`.
 B7 package: 0.0.11.0 at tier 3.  The tier-1 regression of 0.0.10.0 stays valid for tier 1 (the
 0.0.11.0 changes touch only tier-3 accept logic, the failed-send path and D0Exit).
+
+---
+
+## B7 preparation — two pairings walked through tier 3, ACL path, final run sheet (0.0.12.0)
+
+Sources: **LOG** = the bench's EXP2598 open-policy stack log (`.local/experiments/EXP2585-wifirest/evidence/w2/t7-*-stk.txt`: 62 stack commands at start, inquiry, LE active scan) and the tier-1 runs EXP2596/2599/2602/2605 (same refused set, adapter healthy).  **SDK** = IOBluetooth `Bluetooth.h` names.  Everything else is the Bluetooth Core specification's sequence as recalled and is marked **UNVERIFIED**; the B7 command log (StackCmd00..63, StackFail, PolicyRefused) checks it.
+
+### Stack start at tier 3 (LOG, 62 commands)
+
+`0C03 1009 1002 1005 1001 1003 100C 0C56 0C20 0C7A 0C01 0C58 0C18 0C1C 0C47 0C1E 0C43 0C45 0C24 0C52 0C33 0C13 2003 201C 2002 200F 202F 2024 0C6D 2007 2001 100B 0C1A … 0C52/0C24 … 2006 2008 200A 2005 200A … 0C59 0401 200B 200C 200C … 200A 2008 … 0C03`.
+At tier 3 every one passes except **2006, 2008, 200A** (the stack's own LE advertising) and a **non-zero 0C1A** if it asks for inquiry scan.  The same set was refused at tier 1 in EXP2596/2599/2602/2605 and the stack carried on (BthMini 17 absent, scans worked) — observed, not inferred.
+
+### Walk 1 — classic device, Secure Simple Pairing numeric comparison, Windows initiates
+
+| # | Step | Command (dir) / event | Tier 3 | Basis |
+|---|---|---|---|---|
+| 1 | Add device: discovery | 0C59 Write Inquiry Response Tx Power, 0401 Inquiry (CS) → Inquiry Result / Extended Inquiry Result events, Inquiry Complete; 0402 cancel | admitted | LOG (0C59→0401), cancel UNVERIFIED |
+| 2 | Windows discoverable while the page is open | 0C1A value 3 (or 1) | **refused**, Command Complete 0x0C | tier-1 runs refused one non-zero 0C1A, stack continued; value receipted now (ScanEnableReq*) |
+| 3 | Name in the list | 0419 Remote Name Request (CS) → Remote Name Request Complete; 041A cancel | admitted | UNVERIFIED (EXP2598 inquiry issued none) |
+| 4 | Connect | 0405 Create Connection (CS) → Connection Complete (ev 0x03) | admitted; pending table untouched (outgoing) | UNVERIFIED |
+| 5 | Link setup | 041B/041C remote features, 041D version, 041F clock offset, 040F packet type, 0809 role discovery, 080D Write Link Policy | admitted | UNVERIFIED |
+| 6 | Link maintenance | 0C37 Write Link Supervision Timeout, 0C28 Write Automatic Flush Timeout, 0803/0811 sniff, 1405 RSSI | **refused** (CC for 0C37/0C28/0811/1405, CS for 0803 since 0.0.12.0) | UNVERIFIED that Windows sends them; failure only of that setting |
+| 7 | Authenticate | 0411 Authentication Requested (CS) → Link Key Request ev → **040C** Link Key Request Negative Reply (CC) | admitted | UNVERIFIED |
+| 8 | SSP IO capabilities | IO Capability Request ev → **042B** IO Capability Request Reply (CC) → IO Capability Response ev | admitted | UNVERIFIED |
+| 9 | Numeric comparison | User Confirmation Request ev → **Pavel clicks on both sides** → **042C** User Confirmation Request Reply (CC); a "No" → 042D | admitted | UNVERIFIED |
+| 10 | Keys | Simple Pairing Complete ev, Link Key Notification ev (host stores the key in BTHPORT\…\Keys), Authentication Complete ev | events only | UNVERIFIED |
+| 11 | Encrypt | 0413 Set Connection Encryption (CS) → Encryption Change ev → **1408** Read Encryption Key Size (CC) | admitted | 1408 hypothesis (0.0.9.0) |
+| 12 | Services | L2CAP signalling, SDP, then HID (PSM 0x11/0x13) or A2DP/AVDTP (PSM 0x19) — all ACL data | ACL is not filtered | — |
+| 13 | Audio (HFP/HSP only) | 0428/0429/043D/043E (e)SCO setup | **refused** (CS) | by design; the profile fails, pairing does not |
+| 14 | Reconnection by the device | Connection Request ev (ACL) → 0409 Accept (CS) → Connection Complete clears the entry | admitted only for the newest ACL request (bcmbt_conn); needs page scan = 0C1A value 2 | UNVERIFIED whether Windows asks for 2 or only 3 — ScanEnableReq2/3 answer it |
+| 15 | Remove device | 0406 Disconnect (CS); 0C12 Delete Stored Link Key if the stack uses controller storage | admitted (tier 3) | UNVERIFIED (never seen) |
+
+### Walk 2 — LE device, LE Secure Connections, Windows central
+
+| # | Step | Command / event | Tier 3 | Basis |
+|---|---|---|---|---|
+| 1 | Scan | 200B Set Scan Parameters (active or passive) → CC, 200C enable / disable | admitted (tier ≥ 2: any type) | LOG (200B/200C, legacy form — Windows did not use 2041/2042) |
+| 2 | Connect | 200D LE Create Connection or 2043 Extended (CS) → LE (Enhanced) Connection Complete meta ev; 200E cancel | admitted | UNVERIFIED which form |
+| 3 | Link setup | 2016 Read Remote Used Features (CS), 2022 Set Data Length (CC), 2030/2032 PHY, 2013 Connection Update (CS), 2020/2021 remote parameter replies | admitted | UNVERIFIED |
+| 4 | SMP pairing | Pairing Request/Response, public keys, confirm/random, DHKey check — all over ACL (L2CAP CID 0x0006); crypto via 2017 LE Encrypt / 2018 LE Rand (tier 1) and, if the host uses the controller for ECDH, 2025 Read Local P-256 Public Key / 2026 Generate DHKey (CS, tier 3) | admitted / ACL | UNVERIFIED |
+| 5 | Numeric comparison | displayed by both sides, Pavel confirms — no HCI command (host-side SMP) | — | UNVERIFIED |
+| 6 | Encrypt | 2019 LE Start Encryption (CS) → Encryption Change ev | admitted | UNVERIFIED |
+| 7 | Key distribution, privacy | IRK/LTK over ACL; 2027 Add Device To Resolving List, 202D/202E address resolution, 2011 white list, 204E privacy mode | admitted (tier 1) | UNVERIFIED |
+| 8 | GATT | ATT over ACL | not filtered | — |
+| 9 | Advertising (peripheral role) | 2006/2008/2009/200A, 2036–2039 | **refused** | not needed for central pairing; tolerated (tier-1 runs) |
+
+**4378 quirk exposure (LE):** the controller reports LE Coded PHY (CapsLeFeatures `ff79…`, byte 1 = 0x79 → bit 11 set) and Linux marks the 4378 `broken_le_coded`.  If Windows initiates with 2043 including the coded PHY, the connection may fail — LE is therefore the second target.
+
+### Expected lists (tier 3, both walks)
+
+**Admitted (pairing-relevant):** 0401 0402 0C59 0419 041A 0405 0408 0406 0409 040A 040B 040C 040D 040E 040F 0411 0413 041B 041C 041D 041F 042B 042C 042D 042E 042F 0430 0433 0434 0445 0809 080C 080D 0C0D 0C11 0C12 0C35 0C60 1408 200B 200C 2041 2042 200D 200E 2043 2013 2016 2017 2018 2019 201A 201B 2020 2021 2022 2025 2026 2027 2028 2029 202D 202E 2030 2031 2032 2011 2012 2010 204E, plus every tier-1 command of the stack start (LOG).
+
+**Refused (expected, each named by the log):**
+
+| Opcode(s) | What | Event | What Windows does (basis) |
+|---|---|---|---|
+| 2006 2008 2009 200A, 2036–2040 | LE advertising (stack-initiated) | CC 0x0C | retries 200A, carries on — observed EXP2596/2599/2602/2605 |
+| 0C1A = 1 or 3 | inquiry scan (discoverable) | CC 0x0C | carries on — observed (one refusal per start at tier 1) |
+| 0803 0804 0811 0805 0801 | sniff / park / hold | CS 0x0C (0.0.12.0) | link stays in active mode — UNVERIFIED |
+| 0C37 0C28 | link supervision / flush timeout | CC 0x0C | defaults stay — UNVERIFIED |
+| 0428 0429 043D 043E 042A | SCO/eSCO | CS 0x0C (accept/setup) | HFP/HSP audio fails; pairing unaffected — by design |
+| 1405 | Read RSSI | CC 0x0C | no signal value in the UI — UNVERIFIED |
+| 080B | Switch Role | CS 0x0C | role stays as created — UNVERIFIED |
+| 0xFC00–0xFFFF | vendor | CC 0x0C | none sent by the stack so far (LOG) |
+
+**Findings of the walk-through (fixed in 0.0.12.0, host-tested):**
+1. Refusal event type — 0.0.11.0 refused every Link Policy command (Sniff Mode, Hold, Park, QoS, Switch Role, Flow Specification) and Refresh Encryption Key with a Command Complete, although they are Command-Status commands; a stack that waits for the Command Status could time out (→ adapter failed).  Now a per-opcode Command-Status list; Link Control cancels/replies (040B/040C/042B/042C/041A…) are Command Complete.
+2. Host_Number_Of_Completed_Packets 0x0C35 — tier 1 admits Set_Controller_To_Host_Flow_Control (0x0C31); if the stack ever enabled it, every received ACL packet must be acknowledged with 0x0C35 or the controller stops sending data.  LOG shows no 0C31, so it is a precaution; 0x0C35 is in tier 3 and holds no command credit (it gets no Command Complete).
+3. Oversize D2H ACL — BthMini reads ACL with 5 + 1024 bytes (ReadAclMaxLength 1029, EXP2587); a controller packet of 1025–1032 bytes passed validation but could never be read and blocked the ACL FIFO for good.  Now rejected at validation, counted (`AclRxOversize`), dropped.  Expected 0: the stack's Host_Buffer_Size (now receipted, `HostAclLen`) bounds the controller.
+**Refusing is right (no change):** 0C1A 1/3 (discoverable = transmits inquiry responses to anyone; outgoing pairing does not need it), SCO (audio is out of B7's scope), advertising (central pairing does not need it), sniff/LSTO/RSSI (link parameters, not pairing).  Open risk: if Windows asks only for 0C1A = 3 and never 2, device-initiated reconnection (step 14) cannot work at tier 3 — B7 measures it (ScanEnableReq2/3) before any change.
+
+### ACL data path
+
+- WRITE_HCI: only `BTHX_TYPE_COMMAND` goes through `bcmbt_policy_check`; ACL goes straight to the ACL H2D ring (`bthx_write_parse`: length consistent, ≤ 1032).  Nothing in an ACL payload is inspected or logged.
+- D2H: ACL from the ACL D2H ring is validated (header length matches, whole packet ≤ 1024) and queued to the ACL FIFO; backpressure leaves it on the ring.
+- Receipts: `AclTx`, `AclRx` (packet counts; also written live since 0.0.12.0 when they move), `AclRxOversize`, `CtlAclLen/Pkts` (Read_Buffer_Size), `CtlLeAclLen/Pkts` (LE_Read_Buffer_Size), `HostAclLen/Pkts` (the stack's Host_Buffer_Size).  No payload, handle or address is written anywhere.
+- Source test: `bcmbt_policy_check` appears once in WRITE_HCI, inside the command branch; no binary receipt is fed from the FIFOs.
+
+### Final B7 run sheet
+
+**First target: a classic BR/EDR phone (Pavel's own), Secure Simple Pairing numeric comparison, initiated from Windows.**  Why the safer first target: the whole pairing is outgoing (no dependency on page scan or the pending-connection table), every step in walk 1 is admitted, numeric comparison makes Pavel's click the consent step, audio (SCO) is not needed to pair, and it avoids the LE-coded-PHY quirk.  LE (walk 2) is the second run.
+
+- Package **0.0.12.0**, single variable versus the 0.0.10.0 tier-1 run EXP2605: RadioPolicy 1 → 3 (`bt_param_stage.py stage --stage 6 --radio-tier pairing`), package 0.0.10.0 → 0.0.12.0 (tier-1-relevant change: refusal event types and two receipts only).  If the architect wants strict single variable, first a tier-1 run of 0.0.12.0 (B4b/B5, ~5 min).
+- Gate: Pavel's explicit yes for pairing given in the bench session; Wi-Fi fn0 untouched; country unchanged.
+- Steps:
+  1. Stage tier 3, boot; check `RadioPolicy 3`, `BtStatus 20`, BthMini 17 absent, PolicyRefused set = {2006, 2008, 200A, non-zero 0C1A}.
+  2. Snapshot counts: paired Bluetooth devices (`Get-PnpDevice` BTHENUM/BTHLE count, no instance ids), BTHPORT\Parameters\Keys subkey count (SYSTEM context, count only).
+  3. Phone: Bluetooth settings open (discoverable).
+  4. Guest: Settings → Bluetooth & devices → Add device → Bluetooth; wait for the phone (≤ 30 s).
+  5. Select it; both screens show the same 6-digit number; **Pavel** confirms on the phone and clicks Connect on the guest.  Operator never confirms.
+  6. Wait ≤ 60 s for "Paired"/"Connected".  Then 60 s idle; then Bluetooth off/on in the guest's quick settings (stack restart) and check the phone is still listed as paired.
+- PASS: paired and the link encrypted (step 10/11 receipts: StackCmd has 0411/042B/042C/0413/1408 with status 0, StackFailTotal 0 for those), no refusal outside the expected list, no BthMini 17, Keys subkey count +1, AclTx/AclRx > 0, AclRxOversize 0, PolicyRefusalDropped 0, CmdSendFailed 0, Wi-Fi link unchanged, no bugcheck.
+- FAIL (stop, collect, roll back): a pairing-relevant refusal (name it from PolicyRefused/StackCmd; no tier change in the same run); BthMini 17; pairing dialog absent after 60 s; bugcheck/hang; Wi-Fi link lost.
+- Receipts to collect: everything of B5 plus ScanEnableReq0..3, CtlAclLen/Pkts, CtlLeAclLen/Pkts, HostAclLen/Pkts, AclTx, AclRx, AclRxOversize, CmdSendFailed, StackBdAddr*, LogWrites/LogSkips.  Counts and status only; screenshots stay out of tracked files.
+- Rollback, in order: (a) guest Settings → Bluetooth & devices → phone → **Remove device**; recount devices and Keys subkeys (back to the step-2 values); (b) phone: forget the guest (Pavel); (c) `bt_param_stage.py clear` (RadioPolicy 1, PassiveScanAllowed 0, secrets removed) and read back; (d) on failure, package rollback as B5.  If Remove device fails: `pnputil /remove-device` on the counted BTHENUM instances (ids only in the shell), reboot, recount.
+
+**0.0.12.0** (commit f18d875a8, builder r17 `btbt-20261117T105611Z-r17`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8/`:
+sys `1570296ef032d3861be37b69d5e10693c25e54cf6674e58769023c36fab932d2`,
+inf `1eb2c45dc90b0fd42ba39f6cc44a5825af4416899babafe2d63a94be988fa6d1`,
+cat `ad8a11d9fdbad9d91a6a24eacaec2e7d45e1a72b5e3f9cc0a1ad0b2988634082`.
+0.0.11.0 (885be0a37, sys `dfe14d0e22ba5b97d99d6ecb58122dc40d28dee744f8f9532abaa559788d805f`) is
+superseded for B7 by 0.0.12.0; tier sizes 97 / +2 / +50.
