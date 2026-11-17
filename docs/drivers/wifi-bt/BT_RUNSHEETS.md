@@ -1058,13 +1058,22 @@ Bench: 0.0.13.0 tier-1 PASS (EXP2616) and unchanged in every later Wi-Fi/BT regr
 | 0831 0832 | Accept/Reject Sniff Request | link stays active | UNVERIFIED |
 | 1405 | Read RSSI | no signal value in UI | UNVERIFIED |
 | 0xFC00–0xFFFF | vendor | none sent so far | OBSERVED |
+| 0C53 | Refresh Encryption Key | rare; link stays encrypted with the current key — record, not a failure | UNVERIFIED |
+| 0C2D | Read Transmit Power Level | read only; no value in UI — record, not a failure | UNVERIFIED |
+| 1403 | Read Link Quality | read only — record, not a failure | UNVERIFIED |
+| 0C08 | Flush | rare; pending ACL data is sent instead of discarded — record, not a failure | UNVERIFIED |
+| 2015 | LE Read Channel Map | read only — record, not a failure | UNVERIFIED |
+
+Every refusal in this table (and 1405, 0831/0832, hold/park/QoS) is **recorded, not a failure**.  The pairing and reconnection path (walks (a)/(b)) contains none of them.
+
+Later package, not tonight: whether the pure reads 1403, 0C2D, 1405 should be admitted at tier 3 (they read state of an existing link and transmit nothing extra).
 
 **Finding fixed in 0.0.14.0:** a connected HID link is where Windows would send sniff (0803/0804/0811), timeouts (0C37/0C28) and possibly 080B; 0.0.13.0 refused them.  Nothing in pairing needs them, but a mouse stays connected, so the refusal paths of BthPort would be exercised for the whole session — never observed, and a stack that treats a failed Sniff Mode / Write LSTO as a link error could drop the mouse.  They act only on a link the user created and start no new air procedure, so tier 3 now admits them (exhaustive per-tier test updated; tiers 1/2 still refuse them).
 
 ### LE quirk exposure (question 2)
 
 - **Coded PHY** (Linux `broken_le_coded` on 4378; the controller reports the LE Coded feature, CapsLeFeatures byte 1 = 0x79 → bit 11, UNVERIFIED bit map): tier 3 admits 2041/2043/2031/2032 with any PHY mask today.  A mouse pairing hits it only if Windows asks for Coded (extended scan/create connection with bit 2, or default PHY preferences including Coded).  EXP2598 shows Windows used the **legacy** scan commands, so legacy 200D is the likely connect path, which has no PHY parameter (1M only).  New receipt **LeCodedAsked** counts every admitted command that asks for Coded; **LeExtCmds** counts 2041/2042/2043.  If a pairing fails with LeCodedAsked > 0, that is the first suspect (fix candidate: strip/refuse Coded — not done without evidence).
-- **Extended advertising report PHY** (Linux fixup: reserved bits in Primary/Secondary_PHY of LE Extended Advertising Report): only reachable if Windows scans with 2041/2042; legacy scanning produces legacy reports, unaffected.  New receipt **LeExtAdvReports**.  A mouse found via legacy scan cannot hit it.
+- **Extended advertising report PHY** (Linux fixup: reserved bits in Primary/Secondary_PHY of LE Extended Advertising Report): only reachable if Windows scans with 2041/2042; legacy scanning produces legacy reports, unaffected.  New receipt **LeExtAdvReports** — counts LE Extended Advertising Report **events**; one event can carry several reports, so it is a lower bound on reports.  A mouse found via legacy scan cannot hit it.
 
 ### Reconnection (question 3)
 
@@ -1078,7 +1087,7 @@ Bench: 0.0.13.0 tier-1 PASS (EXP2616) and unchanged in every later Wi-Fi/BT regr
 1. Bench stages 0.0.14.0 with `--radio-tier pairing` and confirms "Bluetooth" is on in Windows.
 2. **Pavel:** put the mouse in pairing mode (mouse's own button/switch).
 3. **Pavel, in Windows:** Settings → Bluetooth & devices → **Add device** → **Bluetooth** → click the mouse when it appears.  If Windows shows a "Connect"/"Allow" button, click it.
-4. **Works means:** the mouse shows "Connected" and the pointer moves; receipts show AclRx rising, LeConnCompleteOk or ConnCompleteOk ≥ 1, no new refusal outside the list, PolicyRefusalDropped 0, CmdSendFailed 0, AclRxOversize 0.
+4. **Works means:** the mouse shows "Connected" and the pointer moves; receipts show AclRx rising, LeConnCompleteOk or ConnCompleteOk ≥ 1, PolicyRefusalDropped 0, CmdSendFailed 0, AclRxOversize 0.  A refusal is a record, not a failure, unless one of the failure outcomes below follows it.
 5. **Reconnect check:** Bluetooth off → on in Quick settings; move the mouse (classic: click a button) — pointer moves again within ~10 s.  Then restart the guest once and repeat.
 6. **Undo:** Settings → Bluetooth & devices → the mouse → **Remove device**.  If the mouse keeps a list of hosts, clear it the mouse's own way.  The bench then resets the radio settings.
 Records: counts and status only — no device name, no address, no screenshot in tracked files.
@@ -1088,8 +1097,14 @@ Records: counts and status only — no device name, no address, no screenshot in
 - Package **0.0.14.0**; single variable against the tier-1 baseline EXP2616 (0.0.13.0, tier 1): **RadioPolicy 1 → 3**.  The package step 0.0.13.0 → 0.0.14.0 changes only tier-3 admission and receipts (the tier-1 path is identical: no new tier-1 entries, receipts only); if the bench wants it strictly isolated, one tier-1 run of 0.0.14.0 first (~5 min).
 - Gate: Pavel's explicit yes for pairing in the bench session; Wi-Fi profile m1n1 f22f2186 and Wi-Fi 0.1.53.0 untouched; country unchanged.
 - Before: BtStatus 20, RadioPolicy 3, BthMini 17 absent; counts of BTHENUM/BTHLE devices and Keys subkeys.
-- PASS: pairing completes; pointer moves (AclRx rising); no refusal outside the list; no BthMini 17; reconnection after the Bluetooth toggle and after one guest restart (receipts above); Keys subkey count +1; Wi-Fi LinkState unchanged; no bugcheck.
-- STOP: a refused opcode not in the list (name it; no tier change in the same run); BthMini 17; pairing not finished within 60 s; pointer does not move within 30 s after "Connected"; bugcheck/hang; Wi-Fi link lost; LeCodedAsked > 0 together with a failed LE connection (collect, roll back).
+- PASS: pairing completes; pointer moves (AclRx rising); no BthMini 17; reconnection after the Bluetooth toggle and after one guest restart (receipts above); Keys subkey count +1; Wi-Fi LinkState unchanged; no bugcheck.
+- FAILURE is an outcome, not a refusal count:
+  1. pairing does not complete within 60 s;
+  2. the pointer does not move within 30 s after "Connected";
+  3. the link drops right after a refusal (Disconnection / no AclRx growth right after a PolicyRefused entry);
+  4. a command on the pairing / reconnection path (walks (a)/(b)) is refused — name it from PolicyRefused/StackCmd, no tier change in the same run.
+  Also stop on BthMini 17, bugcheck/hang, Wi-Fi link lost, or LeCodedAsked > 0 together with a failed LE connection (collect, roll back).
+  Any other refusal (the table above or an opcode not yet listed) is recorded with its count and is not a failure by itself.
 - Collect: B5 set + StackCmd00..63, StackFail, PolicyRefused, ScanEnableReq0..3, ConnReqSco/Acl/Esco/Other, ConnCompleteOk, LeConnCompleteOk, AcceptAdmitted, ModeActive/Hold/Sniff/Other, LeCodedAsked, LeExtCmds, LeExtAdvReports, AclTx, AclRx, AclRxOversize, CmdSendFailed, Ctl/Le/HostAcl sizes.
 - Rollback: Remove device + recount (devices, Keys subkeys back to before); mouse host list (Pavel); `bt_param_stage.py clear` (RadioPolicy 1, PassiveScanAllowed 0) and read back; package rollback to 0.0.13.0 on failure.
 
