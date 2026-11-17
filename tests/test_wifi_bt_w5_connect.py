@@ -616,6 +616,29 @@ class W5Connect(unittest.TestCase):
         # pkt lifetime is not a key: macOS writes it only for packets with a deadline
         self.assertNotIn('L"PktLifetime"', BUS)
 
+    def test_offchannel_host_keys_0142(self):
+        # 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): GET-only receipts at radio up (no SET there);
+        # ScanHomeAwayMs SETs only when non-zero and only on an associated scan; ScanEndDoorbell
+        # only when 1, after SCAN_COMPLETE, under FlowLock, one doorbell per scan.
+        rv = body(BUS, "VOID BcmBusScanVarsReceipt(")
+        self.assertIn("BcmGetVarBuf(Ctx, bcm_scanvar_names[i]", rv)
+        self.assertNotIn("BcmSetVar", rv)
+        self.assertIn('L"FwScanVars"', rv)
+        ha = body(BUS, "VOID BcmBusScanHomeAway(")
+        self.assertLess(ha.index("if (!Ctx->ScanHomeAwayMs)"), ha.index("BcmSetVarU32("))
+        self.assertIn('L"ScanHomeAwayReadBack"', ha)
+        db = body(BUS, "VOID BcmBusScanEndDoorbell(")
+        self.assertLess(db.index("if (Ctx->ScanEndDoorbell != 1)"), db.index("KeAcquireSpinLock(&Ctx->FlowLock"))
+        self.assertEqual(db.count("BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);"), 1)
+        self.assertIn('bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs"', BUS)
+        self.assertIn('BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);', BUS)
+        scan = body(MP, "case WLAN_WORK_SCAN: {")
+        self.assertIn("if (assoc0)\n                        BcmBusScanHomeAway(device, bus);", scan)
+        self.assertLess(scan.index("BcmBusScanHomeAway("), scan.index("BcmBusEscanRunEx("))
+        self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("BcmBusScanEndDoorbell(bus);"))
+        self.assertIn("if (assoc0)\n                BcmBusScanEndDoorbell(bus);", scan)
+        self.assertEqual(MP.count("BcmBusScanVarsReceipt(Device, bus);"), 1)
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 41u
+#define WLAN_VERSION 42u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -738,6 +738,7 @@ static NTSTATUS WlanRadioUp(_In_ WDFDEVICE Device)
         bus->EventHook = WlanEventHook;
         (VOID)BcmBusLinkEvents(Device, bus);
         (VOID)BcmBusRoamOff(Device, bus);          /* 0.1.18.0: Windows owns roaming (WDI) */
+        BcmBusScanVarsReceipt(Device, bus);         /* 0.1.42.0: GET-only firmware scan iovars */
     }
     w->Prepared = (st == STATUS_SUCCESS);
     w->RadioOn = w->Prepared;
@@ -1799,6 +1800,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     /* 0.1.40.0: EscanParamsVer read at each scan (0 = the scan_ver form) */
                     bus->EscanVerWant = WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u;
                     if (assoc0)
+                        BcmBusScanHomeAway(device, bus);   /* 0.1.42.0: key ScanHomeAwayMs (0 = no set) */
+                    if (assoc0)
                         BcmBusPhaseArm(bus, (ULONG)w->JoinChannel); /* 0.1.30.0 M1; 0.1.41.0 home */
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
                                              probe, WlanScanPump, device);
@@ -1818,6 +1821,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */
+            if (assoc0)
+                BcmBusScanEndDoorbell(bus);            /* 0.1.42.0: key ScanEndDoorbell (discriminator) */
             if (InterlockedExchange(&w->TxHold, 0)) {   /* 0.1.32.0: release after COMPLETE */
                 LONG held = InterlockedExchange(&w->TxHeldNow, 0);
                 InterlockedExchange(&w->TxHeldReleasedLast, held);

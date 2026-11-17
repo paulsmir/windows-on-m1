@@ -2150,6 +2150,75 @@ NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set
     return BcmGetVarBuf(Ctx, Name, Buf, Len, Fw, RespLen);
 }
 
+/* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): the firmware's scan timing / power iovars, GET only.
+ * FwScanVars = 8 x {value, status} (bcm_scanvar_record, names bcm_scanvar_names); a refused
+ * or unsupported name is recorded, never fatal. */
+static const PCWSTR BcmScanVarRcpt[BCM_SCANVAR_N] = {
+    L"FwScanHomeAwayTime", L"FwScanHomeTime", L"FwScanAssocTime", L"FwScanUnassocTime",
+    L"FwScanPassiveTime", L"FwScanNprobes", L"FwScanPs", L"FwOclEnable"};
+
+VOID BcmBusScanVarsReceipt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG rec[BCM_SCANVAR_N * 2];
+    ULONG i;
+    for (i = 0; i < BCM_SCANVAR_N; i++) {
+        UCHAR v[4] = {0, 0, 0, 0};
+        ULONG rl = 0;
+        LONG fw = 0;
+        uint32_t o[2];
+        NTSTATUS st = BcmGetVarBuf(Ctx, bcm_scanvar_names[i], v, 4, &fw, &rl);
+        bcm_scanvar_record(o, (st == STATUS_SUCCESS || fw != 0) ? 1 : 0, (int32_t)fw, rl >= 4 ? 1 : 0,
+                           (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24);
+        rec[2 * i] = o[0];
+        rec[2 * i + 1] = o[1];
+        BcmWriteReceipt(Device, BcmScanVarRcpt[i], o[0]);
+    }
+    BcmWriteReceiptBinary(Device, L"FwScanVars", rec, (ULONG)sizeof(rec));
+}
+
+/* 0.1.42.0 key ScanHomeAwayMs (PASSIVE, scan worker, associated only): SET then read back */
+VOID BcmBusScanHomeAway(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    LONG fw = 0;
+    ULONG v = 0xffffffffu;
+    NTSTATUS st;
+    if (!Ctx->ScanHomeAwayMs)
+        return;
+    st = BcmSetVarU32(Ctx, "scan_home_away_time", Ctx->ScanHomeAwayMs, &fw);
+    BcmWriteReceipt(Device, L"ScanHomeAwaySetSt", (ULONG)st);
+    BcmWriteReceipt(Device, L"ScanHomeAwaySetFw", (ULONG)fw);
+    BcmWriteReceipt(Device, L"ScanHomeAwaySets", (ULONG)InterlockedIncrement(&Ctx->ScanHomeAwaySets));
+    fw = 0;
+    st = BcmBusVarU32(Ctx, "scan_home_away_time", FALSE, &v, &fw);
+    BcmWriteReceipt(Device, L"ScanHomeAwayReadBack", (st == STATUS_SUCCESS && fw == 0) ? v : 0xffffffffu);
+    BcmWriteReceipt(Device, L"ScanHomeAwayReadBackFw", (ULONG)fw);
+}
+
+/* 0.1.42.0 key ScanEndDoorbell: a discriminator, not macOS behaviour (macOS never re-kicks a
+ * flowring after a scan, WIFI-T2-OFFCHANNEL-HOST item 2).  Re-write each open flowring's w
+ * index and ring the H2D doorbell once, as the TX post does. */
+VOID BcmBusScanEndDoorbell(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    ULONG i, n = 0;
+    if (Ctx->ScanEndDoorbell != 1)
+        return;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    for (i = 0; i < 4u && i < Ctx->Flows.n; i++) {
+        if (bcm_flow_is_open(&Ctx->Flows, (uint16_t)i)) {
+            BcmIdxWr16(Ctx, Ctx->FlowRing[i].w_idx_addr, (USHORT)Ctx->FlowRing[i].w);
+            n++;
+        }
+    }
+    if (n) {
+        KeMemoryBarrier();
+        BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
+    }
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    if (n)
+        InterlockedIncrement(&Ctx->ScanEndBells);
+}
+
 BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx)
 {
     KIRQL irql;
@@ -2306,6 +2375,7 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"TxStatusTailLast", (ULONG)InterlockedCompareExchange(&Ctx->TxsTailLast, 0, 0));
         BcmWriteReceipt(Device, L"EventsOther", (ULONG)InterlockedCompareExchange(&Ctx->EvOther, 0, 0));
         BcmWriteReceipt(Device, L"EventsOtherLast", (ULONG)InterlockedCompareExchange(&Ctx->EvOtherLast, 0, 0));
+        BcmWriteReceipt(Device, L"ScanEndBells", (ULONG)InterlockedCompareExchange(&Ctx->ScanEndBells, 0, 0));
         {
             /* RingSnap {scan, home, frozen, 4 x {valid, ms, chan, 9 x {a, b}}} (bcm_rsnap) */
             ULONG rs[3 + BCM_RSNAP_POINTS * (3 + BCM_RSNAP_RINGS * 2)];
@@ -3481,6 +3551,12 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"PktTxStatus", Ctx->PktTxStatus);
         BcmWriteReceipt(Device, L"DsInbandDw", Ctx->DsInbandDw);
         BcmWriteReceipt(Device, L"EventMaskMac", Ctx->EventMaskMac);
+        /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): ScanHomeAwayMs 1..1000 = SET scan_home_away_time
+         * before each associated escan; ScanEndDoorbell 1 = re-kick flowrings after a scan */
+        Ctx->ScanHomeAwayMs = bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs", 0xffffffffu));
+        Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
+        BcmWriteReceipt(Device, L"ScanHomeAwayMs", Ctx->ScanHomeAwayMs);
+        BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);
     }
     if (ver >= 6) {
         ULONG f2 = BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2);

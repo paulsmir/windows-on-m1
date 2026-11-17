@@ -409,3 +409,27 @@ size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events
     return 4u + BCM_EVENT_MASK_MAC_BODY;
 }
 
+const char *const bcm_scanvar_names[BCM_SCANVAR_N] = {
+    "scan_home_away_time", "scan_home_time", "scan_assoc_time", "scan_unassoc_time",
+    "scan_passive_time", "scan_nprobes", "scan_ps", "ocl_enable"};
+
+void bcm_scanvar_record(uint32_t out[2], int bus_ok, int32_t fw, int len_ok, uint32_t value)
+{
+    out[0] = 0xffffffffu;
+    if (!bus_ok)
+        out[1] = BCM_SCANVAR_ST_BUS;
+    else if (fw != 0)
+        out[1] = (uint32_t)fw;
+    else if (!len_ok)
+        out[1] = BCM_SCANVAR_ST_SHORT;
+    else {
+        out[0] = value;
+        out[1] = 0;
+    }
+}
+
+uint32_t bcm_scan_home_away_key(uint32_t raw)
+{
+    return raw <= BCM_SCAN_HOME_AWAY_MAX ? raw : 0u;
+}
+

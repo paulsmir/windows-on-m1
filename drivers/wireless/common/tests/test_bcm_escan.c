@@ -448,6 +448,26 @@ int main(void)
         assert(bcm_event_mask_build_mac(m, sizeof(m), &bad, 1) == 0);
     }
 
+    /* 0.1.42.0: scan iovar records and the ScanHomeAwayMs key */
+    {
+        uint32_t r[2];
+        assert(strcmp(bcm_scanvar_names[0], "scan_home_away_time") == 0);
+        assert(strcmp(bcm_scanvar_names[BCM_SCANVAR_N - 1], "ocl_enable") == 0);
+        bcm_scanvar_record(r, 1, 0, 1, 45);
+        assert(r[0] == 45 && r[1] == 0);
+        bcm_scanvar_record(r, 1, -23, 1, 45);
+        assert(r[0] == 0xffffffffu && r[1] == 0xffffffe9u);
+        bcm_scanvar_record(r, 0, 0, 1, 45);
+        assert(r[0] == 0xffffffffu && r[1] == BCM_SCANVAR_ST_BUS);
+        bcm_scanvar_record(r, 1, 0, 0, 45);
+        assert(r[0] == 0xffffffffu && r[1] == BCM_SCANVAR_ST_SHORT);
+        assert(bcm_scan_home_away_key(0) == 0);
+        assert(bcm_scan_home_away_key(40) == 40);
+        assert(bcm_scan_home_away_key(1000) == 1000);
+        assert(bcm_scan_home_away_key(1001) == 0);
+        assert(bcm_scan_home_away_key(0xffffffffu) == 0);
+    }
+
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

@@ -298,6 +298,9 @@ typedef struct BCM_BUS {
     /* 0.1.41.0 dialect keys (Parameters, read at device start; 0 = as before) */
     ULONG PktTxStatus, DsInbandDw, EventMaskMac;
     volatile LONG TxsTailNz, TxsTailLast, EvOther, EvOtherLast;
+    /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST; Parameters, read at device start; 0 = off) */
+    ULONG ScanHomeAwayMs, ScanEndDoorbell;
+    volatile LONG ScanHomeAwaySets, ScanEndBells;
     ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
@@ -522,6 +525,12 @@ VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx);   /* 0.1.30.0: SCAN_COMPLETE indica
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
 /* 0.1.29.0: one integer ioctl, GET (Set FALSE, *Value out) or SET */
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);
+/* 0.1.42.0: GET-only receipts of the firmware scan iovars (radio up, PASSIVE); the
+ * ScanHomeAwayMs SET before an associated escan (PASSIVE); the ScanEndDoorbell discriminator
+ * after SCAN_COMPLETE (any IRQL <= DISPATCH) */
+VOID BcmBusScanVarsReceipt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+VOID BcmBusScanHomeAway(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+VOID BcmBusScanEndDoorbell(_In_ PBCM_BUS Ctx);
 #define BCM_C_GET_SCAN_PASSIVE_TIME 257u   /* brcmf fwil.h */
 #define BCM_C_SET_SCAN_PASSIVE_TIME 258u
 #define BCM_C_SET_PM_IOCTL          86u

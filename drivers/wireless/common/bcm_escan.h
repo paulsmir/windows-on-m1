@@ -74,6 +74,20 @@ size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *e
 extern const uint32_t bcm_event_mask_mac[BCM_EVENT_MASK_MAC_N];
 size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events, size_t n);
 
+/* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): firmware scan timing / power iovars read (GET only) at
+ * radio up.  Record per name: {value, status}; status 0 = value valid; a firmware error is
+ * its negative status as u32 (e.g. -23 unsupported = 0xffffffe9) with value 0xffffffff;
+ * BCM_SCANVAR_ST_BUS = the ioctl did not complete; BCM_SCANVAR_ST_SHORT = reply < 4 bytes. */
+#define BCM_SCANVAR_N         8u
+#define BCM_SCANVAR_ST_BUS    0xc0000000u
+#define BCM_SCANVAR_ST_SHORT  0xc0000001u
+extern const char *const bcm_scanvar_names[BCM_SCANVAR_N];
+void bcm_scanvar_record(uint32_t out[2], int bus_ok, int32_t fw, int len_ok, uint32_t value);
+/* ScanHomeAwayMs key: 0 = off; 1..BCM_SCAN_HOME_AWAY_MAX ms = SET before each associated
+ * escan; larger values are refused (0) */
+#define BCM_SCAN_HOME_AWAY_MAX 1000u
+uint32_t bcm_scan_home_away_key(uint32_t raw);
+
 typedef struct bcm_event {
     uint16_t ethertype;         /* recorded, not required (ETH_P_LINK_CTL not in the tree) */
     uint32_t event_type, status, reason, datalen;
