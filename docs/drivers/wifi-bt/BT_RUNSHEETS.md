@@ -504,3 +504,57 @@ cat `cafd49cf4d580ec2e868579bbcf4d8fe862ecda21e4f2f951aa4a0ef90a0bda7`.
 - B5 retry: same staging as B5 (`--stage 6 --arm`, RadioPolicy 1, PassiveScanAllowed 0);
   expected: radio stays up, or the log names every refused opcode and any command the chip
   answered with an error (e.g. a link-key store command → event 18).
+
+---
+
+## 0.0.6.0 validated (EXP2593 B4b, EXP2594 B5, EXP2595 B6a) → 0.0.7.0
+
+Bench results (architect): B4b PASS (EXP2593), B5 PASS (EXP2594), B6a passive LE scan PASS
+(EXP2595: 944 advertising reports from 26 sources, refusals unchanged).  One BthMini 18
+(link keys) at every stack start; its source lies among stack commands 32-55, beyond the
+0.0.6.0 32-entry log.
+
+**0.0.7.0** (commit e2a25a9c3, builder r12 `btbt-20261117T080130Z-r12`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.7.0-e2a25a9c3/`:
+sys `7813ddfdcb4ba90ac8653008bbd10019493e5435978e39f7d8a493d9079e756c`,
+inf `184463a791a6a708bb3cd2b9e9c051e7ea089adccb953e7f6cf6f88f6b36136e`,
+cat `25ed8155eb2397f42f4d401e1e4a1565552ceceecede1128588849b8b78a6371`.
+
+- **Scan type from the controller.**  An admitted LE Set Scan Parameters (0x200B) or LE Set
+  Extended Scan Parameters (0x2041) is only *pending*; the type (passive/active) is recorded
+  when the controller answers it with Command Complete status 0.  A non-zero status (Command
+  Complete or Command Status) ends the pending command and keeps the previous type; a
+  refused or malformed parameter command never reaches the chip and changes nothing.  Two
+  outstanding parameter commands record the conservative OR (active wins).  A completion
+  nobody admitted makes the type unknown.  An admitted Reset (0x0C03) makes both types
+  unknown.
+- **Enable without a confirmed type is refused.**  Source search for the controller's
+  default LE scan type on this host: the IOBluetooth SDK header `Bluetooth.h` defines
+  `BluetoothLEScanTypePassive = 0x00` / `Active = 0x01` but states no default; the Asahi
+  tree in `.local/reference/asahi-wireless/linux` has no `net/bluetooth` or
+  `include/net/bluetooth` scan code; the Core specification is not on this host
+  (DOWNLOADS WANTED).  No local source cites the default as passive → LE Set (Extended)
+  Scan Enable with enable=1 is refused until a parameter command with the passive type has
+  been confirmed.  Disable is always allowed.  Expected effect on B6a: none if the Windows
+  stack sends parameters before every enable (EXP2595 suggests it does: refusals were
+  unchanged); otherwise PolicyRefused names 0x200C/0x2042 and no scan runs (fail-closed).
+- **Stack command log 64 entries** (`StackCmd00..63`, same encoding) and a **failure log**:
+  `StackFailTotal`, `StackFail00..15` = op | status << 16 | sequence index << 24 (index
+  0xFF = beyond the 64-entry sequence or no matching pending command), every controller
+  Command Complete/Status with a non-zero status in arrival order.  Policy refusals never
+  enter it.  The B5 run names the BthMini 18 source wherever it lies.
+- **`bt_param_stage.py clear`** now also writes PassiveScanAllowed 0 and RadioPolicy 1 and
+  echoes them (`BT_CLEARED addr=False passive=0 radio=1`).
+
+Host tests: `test_policy` (exhaustive default deny unchanged; confirmation contract: not
+confirmed → refused, confirmed passive → allowed, failed active keeps passive, Command
+Status failure, refused parameters, stray completion, two outstanding, completion without
+a status byte, Reset, extended path, determinism), `test_cmdlog` (entries 32-63, failure
+log with index, beyond-sequence failure, 16-entry cap), `tests/test_bt_bcmbt.py` 12 passed.
+
+**Re-run for 0.0.7.0** (single variable: package 0.0.6.0 → 0.0.7.0, stage and parameters
+as EXP2594/EXP2595): B5 receipts `StackFailTotal`, `StackFail00..15`, `StackCmd32..63`; B6a
+expected unchanged (adverts > 0, PolicyRefused as EXP2595).  Failure criterion: B6a with
+PolicyRefused containing 0x200C/0x2042 → the stack enables without a confirmed passive
+parameter command; report and stop, no policy relaxation without the Core spec source.
+RISK and rollback as B5/B6a.  No transmit; B6b/B7 remain gated on the user's yes.
