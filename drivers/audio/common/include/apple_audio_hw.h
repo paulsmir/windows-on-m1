@@ -79,7 +79,8 @@ enum aa_block {
     AA_BLOCK_NCO = 3,         /* offset relative to the NCO block base */
     AA_BLOCK_CODEC = 4,       /* 16-bit paged codec register over I2C */
     AA_BLOCK_ADMAC = 5,       /* offset relative to the ADMAC base */
-    AA_BLOCK_DART = 6         /* offset relative to the audio DART base */
+    AA_BLOCK_DART = 6,        /* offset relative to the audio DART base */
+    AA_BLOCK_AMP = 7          /* 8-bit amplifier register over I2C, unit = amp index */
 };
 
 struct aa_op {

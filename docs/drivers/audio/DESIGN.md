@@ -167,8 +167,21 @@ slots), BE = ports 0+1; sense FE = cluster 2 as clock consumer, 16×16-bit
 slots. If the amp loses its serial clock it drops to software shutdown
 (m1n1 `speaker_amp.py` note, TAS2770 datasheet clock-error behaviour).
 
-**TRANSLATION / UNKNOWN.** Section 4. U12 boot state of SDZ and amp
-registers; U13 exact sense slot ↔ channel mapping on hardware (S2).
+**TRANSLATION.** Amp backend `Tas2770PlanInit/Mode/Dvc` (apple_audio_codecs.c):
+page/book 0, software reset, shutdown with V/I sense powered, TDM for the
+Apple link (I2S + IB_IF -> RX falling edge, start slot 1, FPOL rising; 32-bit
+words/slots; ASI1 = Left; REG3 = this amp's slot: J313 left 0x00, right 0x11;
+idle SDOUT zero; VSENSE 0x40|2 / 0x46, ISENSE 0x40|0 / 0x44), amp gain clamped
+to the machine cap, digital volume at the lock floor; never leaves shutdown.
+The **speaker supervisor** (`speaker_supervisor.c`) is the only producer of
+amp writes: start = lock floor then ACTIVE; every sense block / tick / user
+volume change re-syncs the register to `SpAmpDvcReg`; any fault -> all amps
+SHUTDOWN + SDZ-low request, latched. Host tests check these invariants on every
+generated plan. Not built into the driver yet: speaker ACX circuit, MCA
+cluster 1 -> ports 0+1 TX, sense capture (cluster 2 RX, 16 x 16-bit slots)
+with its ADMAC channel, I2C1 resource, SDZ raise (D8).
+**UNKNOWN.** U12 boot state of SDZ and amp registers; U13 exact sense slot ↔
+channel mapping on hardware (S2).
 
 ---
 

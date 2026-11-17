@@ -13,6 +13,7 @@
 #include "speaker_protection.h"
 #include "apple_audio_machine.h"
 #include "apple_dart.h"
+#include "speaker_supervisor.h"
 
 static int g_failures;
 
@@ -603,6 +604,127 @@ static void TestProtectionSyntheticProperties(void)
     }
 }
 
+/* ---------------------------------------------------------- speaker path */
+
+static const struct aa_op *FindAmp(const struct aa_plan *p, uint8_t amp, uint32_t reg)
+{
+    uint32_t i;
+    for (i = 0; i < p->count; i++)
+        if (p->ops[i].block == AA_BLOCK_AMP && p->ops[i].unit == amp && p->ops[i].offset == reg)
+            return &p->ops[i];
+    return NULL;
+}
+
+/* Every amp write in a plan respects the supervisor invariants. */
+static void CheckPlanInvariants(const struct ss_ctx *ss, const struct aa_plan *p)
+{
+    uint32_t i;
+    for (i = 0; i < p->count; i++) {
+        const struct aa_op *op = &p->ops[i];
+        if (op->block != AA_BLOCK_AMP)
+            continue;
+        if (op->offset == TAS2770_REG_PLAY_CFG2) {
+            uint32_t allowed = SpAmpDvcReg(&ss->prot, ss->amp, ss->user_gain_cdb);
+            CHECK(op->value == allowed || op->value == ss->amp->dvc_lock_floor);
+        }
+        if (op->offset == TAS2770_REG_PWR_CTRL && (op->value & TAS2770_PWR_CTRL_MASK) == TAS2770_PWR_CTRL_ACTIVE)
+            CHECK(ss->state == SS_RUNNING && ss->prot.state != SP_STATE_FAULT);
+        if (op->offset == TAS2770_REG_PLAY_CFG0)
+            CHECK(op->value <= 10u);
+    }
+}
+
+static void TestSpeakerPath(void)
+{
+    const struct aa_machine *m = M();
+    struct tas2770_link_cfg left = {0, 2, 0, 20, 10, 48000}, right = {1, 6, 4, 20, 10, 48000};
+    struct aa_plan plan;
+    struct ss_ctx ss;
+    const struct aa_op *op;
+    uint64_t now = MS(5000), pt = (uint64_t)BLOCK * 10000000ull / 48000u;
+    uint32_t i, first_dvc = 99, first_mode = 99;
+    int b;
+
+    /* Amp bring-up: J313 left/right per the DT (imon 0/4, vmon 2/6), capped gain. */
+    CHECK(Tas2770PlanInit(&left, 0, &plan) == 0);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG3)) && op->value == 0x00u);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG5)) && op->value == 0x42u);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG6)) && op->value == 0x40u);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG0)) && op->value == 10u);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG1)) && op->value == 0x03u && op->mask == 0x3fu);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG2)) && op->value == 0x1eu);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG0)) && op->value == 0x06u);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG4)) && op->mask == 0x30u && op->value == 0x20u);
+    for (i = 0; i < plan.count; i++) {
+        if (plan.ops[i].offset == TAS2770_REG_PLAY_CFG2 && first_dvc == 99) first_dvc = i;
+        if (plan.ops[i].offset == TAS2770_REG_PWR_CTRL) {
+            CHECK(plan.ops[i].value == TAS2770_PWR_CTRL_SHUTDOWN); /* init never leaves shutdown */
+            if (first_mode == 99) first_mode = i;
+        }
+    }
+    CHECK(FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG2)->value == 0xc8u);
+    CHECK(Tas2770PlanInit(&right, 1, &plan) == 0);
+    CHECK((op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG3)) && op->value == 0x11u);
+    CHECK((op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG5)) && op->value == 0x46u);
+    CHECK((op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG6)) && op->value == 0x44u);
+    right.sample_rate = 96000;
+    CHECK(Tas2770PlanInit(&right, 1, &plan) != 0);
+    CHECK(Tas2770LatchedFault(0x01, 0) && Tas2770LatchedFault(0, 0x02) && !Tas2770LatchedFault(0x80, 0x01));
+
+    /* Supervisor: locked at start, opens only on sense, watchdog re-locks. */
+    CHECK(SsInit(&ss, m, 1) == SS_OFF && ss.amp_count == 2);
+    CHECK(SsSetUserVolume(&ss, -2000, &plan) == 0 && plan.count == 0);
+    CHECK(SsStart(&ss, now, &plan) == 0);
+    CheckPlanInvariants(&ss, &plan);
+    CHECK(plan.ops[0].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[0].value == 0xc8u);
+    CHECK(plan.ops[1].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[1].unit == 1);
+    CHECK(plan.ops[2].offset == TAS2770_REG_PWR_CTRL && plan.ops[2].value == TAS2770_PWR_CTRL_ACTIVE);
+    FillSense(0, 0);
+    for (b = 0; b < 3; b++) {
+        now += pt;
+        CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0);
+        CheckPlanInvariants(&ss, &plan);
+        if (b == 0)
+            CHECK(plan.count == 2 && plan.ops[0].value == 40u); /* -20 dB once protected */
+        else
+            CHECK(plan.count == 0); /* unchanged -> no traffic */
+    }
+    CHECK(SsTick(&ss, now + MS(300), &plan) == 0);
+    CheckPlanInvariants(&ss, &plan);
+    CHECK(plan.count == 2 && plan.ops[0].value == 0xc8u); /* watchdog lock */
+
+    /* Overload -> latched fault: both amps shut down, SDZ low requested, no restart. */
+    FillSense(8192, 8192);
+    for (b = 0; b < 2000 && ss.state != SS_FAULT; b++) {
+        now += pt;
+        CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0);
+        CheckPlanInvariants(&ss, &plan);
+    }
+    CHECK(ss.state == SS_FAULT && ss.sdz_low_requested);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PWR_CTRL)) && op->value == TAS2770_PWR_CTRL_SHUTDOWN);
+    CHECK((op = FindAmp(&plan, 1, TAS2770_REG_PWR_CTRL)) && op->value == TAS2770_PWR_CTRL_SHUTDOWN);
+    CHECK(SsStart(&ss, now, &plan) != 0 && plan.count == 0);
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0 && plan.count == 0);
+
+    /* Amp latched OTE -> same shutdown path. */
+    CHECK(SsInit(&ss, m, 1) == SS_OFF && SsStart(&ss, now, &plan) == 0);
+    CHECK(SsAmpLatched(&ss, 1, 0x01, 0, &plan) == 0 && ss.state == SS_FAULT && plan.count == 2);
+    CheckPlanInvariants(&ss, &plan);
+
+    /* Stop: floor + shutdown, state OFF; no fault. */
+    CHECK(SsInit(&ss, m, 0) == SS_OFF && SsStart(&ss, now, &plan) == 0);
+    CHECK(SsStop(&ss, now, &plan) == 0 && ss.state == SS_OFF && plan.count == 4);
+    CHECK(plan.ops[0].value == 0xc8u && plan.ops[1].value == TAS2770_PWR_CTRL_SHUTDOWN);
+
+    /* Missing protection -> fail closed. */
+    {
+        struct aa_machine bad = *m;
+        bad.protection = NULL;
+        CHECK(SsInit(&ss, &bad, 1) == SS_FAULT && ss.sdz_low_requested);
+        CHECK(SsStart(&ss, now, &plan) != 0);
+    }
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -615,6 +737,7 @@ int main(void)
     TestTasCaps();
     TestProtection();
     TestProtectionSyntheticProperties();
+    TestSpeakerPath();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

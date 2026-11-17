@@ -209,3 +209,85 @@ uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e)
 {
     return ((uint32_t)ab << 12) | ((uint32_t)cd << 4) | ((uint32_t)e >> 4);
 }
+
+/* ------------------------------------------------------ TAS2770 plans -- */
+
+static int AmpPush(struct aa_plan *plan, uint8_t amp, uint8_t kind, uint32_t reg, uint32_t mask, uint32_t value)
+{
+    struct aa_op *op;
+
+    if (plan->count >= AA_PLAN_MAX_OPS)
+        return -1;
+    op = &plan->ops[plan->count++];
+    op->kind = kind;
+    op->block = kind == AA_OP_DELAY_US ? 0 : AA_BLOCK_AMP;
+    op->unit = amp;
+    op->reserved = 0;
+    op->offset = reg;
+    op->mask = mask;
+    op->value = value;
+    return 0;
+}
+
+int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_plan *plan)
+{
+    uint32_t rate_bits;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!cfg || cfg->rx_slot > 15u || cfg->vsense_slot > 63u || cfg->isense_slot > 63u ||
+        cfg->vsense_slot == cfg->isense_slot)
+        return -1;
+    switch (cfg->sample_rate) {
+    case 48000: rate_bits = 0x06u; break; /* SMP 48k family, 44.1/48 ramp */
+    case 44100: rate_bits = 0x26u; break;
+    default: return -1;
+    }
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PAGE, 0xffu, 0);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_BOOK, 0xffu, 0);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_SW_RST, 0xffu, 0x01u);
+    r |= AmpPush(plan, amp, AA_OP_DELAY_US, 0, 0, 2000u);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PAGE, 0xffu, 0);
+    /* Shutdown, sense powered (sense power changes need a trip through shutdown). */
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PWR_CTRL, 0x0fu, TAS2770_PWR_CTRL_SHUTDOWN);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PLAY_CFG0, 0x1fu,
+                 Tas2770AmpGainReg(cfg->gain_step, cfg->gain_cap));
+    /* I2S + IB_IF: RX on falling edge, start slot 1; FPOL rising; 32-bit words/slots;
+     * ASI1 source = Left; this amp's slot; idle SDOUT driven to zero; sense slots. */
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG0, 0x2fu, rate_bits);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG1, 0x3fu, 0x03u);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG2, 0x3fu, 0x1eu);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG3, 0xffu, ((uint32_t)cfg->rx_slot << 4) | cfg->rx_slot);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG4, 0x30u, 0x20u);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG5, 0x7fu, 0x40u | cfg->vsense_slot);
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG6, 0x7fu, 0x40u | cfg->isense_slot);
+    return r ? -1 : 0;
+}
+
+int Tas2770PlanMode(uint8_t amp, uint32_t mode, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (mode != TAS2770_PWR_CTRL_ACTIVE && mode != TAS2770_PWR_CTRL_MUTE && mode != TAS2770_PWR_CTRL_SHUTDOWN)
+        return -1;
+    return AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PWR_CTRL, TAS2770_PWR_CTRL_MASK, mode);
+}
+
+int Tas2770PlanDvc(uint8_t amp, uint32_t reg, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (reg > TAS2770_DVC_MAX_ATTEN)
+        return -1;
+    return AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PLAY_CFG2, 0xffu, reg);
+}
+
+int Tas2770LatchedFault(uint8_t lat0, uint8_t lat1)
+{
+    return (lat0 & TAS2770_LAT0_FAULTS) || (lat1 & TAS2770_LAT1_FAULTS);
+}

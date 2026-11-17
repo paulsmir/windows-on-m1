@@ -141,6 +141,44 @@ uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
 #define TAS2770_AMP_GAIN_MAX_STEP 0x14u
 #define TAS2770_DVC_LOCK_FLOOR 0xc8u /* control value 1 = -100 dB: "locked" */
 
+#define TAS2770_REG_PAGE 0x00u
+#define TAS2770_REG_SW_RST 0x01u
+#define TAS2770_REG_TDM_CFG0 0x0au
+#define TAS2770_REG_TDM_CFG1 0x0bu
+#define TAS2770_REG_TDM_CFG2 0x0cu
+#define TAS2770_REG_TDM_CFG3 0x0du
+#define TAS2770_REG_TDM_CFG4 0x0eu
+#define TAS2770_REG_TDM_CFG5 0x0fu /* VSENSE slot + enable */
+#define TAS2770_REG_TDM_CFG6 0x10u /* ISENSE slot + enable */
+#define TAS2770_REG_BOOK 0x7fu
+#define TAS2770_PWR_SENSE_OFF 0x0cu /* bits 3 (I) / 2 (V): 1 = powered down */
+#define TAS2770_LAT0_FAULTS 0x03u   /* OCE | OTE */
+#define TAS2770_LAT1_FAULTS 0x0eu   /* VBAT OV | VBAT UV | brownout */
+
+/* One amplifier on an Apple speaker link (machine table data). */
+struct tas2770_link_cfg {
+    uint8_t rx_slot;      /* audio slot this amp plays (ASI1 "Left" = REG3[3:0]) */
+    uint8_t vsense_slot;  /* 8-bit TX slot units */
+    uint8_t isense_slot;
+    uint8_t gain_step;    /* requested amp gain step (clamped to cap) */
+    uint8_t gain_cap;     /* machine cap */
+    uint32_t sample_rate;
+};
+
+/*
+ * Amp bring-up after SDZ high: page/book 0, software reset, shutdown with
+ * V/I sense powered, TDM format for the Apple link (I2S, IB_IF, 32-bit slots,
+ * ASI1 = Left, idle-zero SDOUT), sense slots, capped amp gain, digital volume
+ * at the lock floor.  Never leaves shutdown.
+ */
+int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_plan *plan);
+/* PWR_CTRL mode bits only (ACTIVE / MUTE / SHUTDOWN), sense stays powered. */
+int Tas2770PlanMode(uint8_t amp, uint32_t mode, struct aa_plan *plan);
+/* Digital volume register write (the value must come from SpAmpDvcReg). */
+int Tas2770PlanDvc(uint8_t amp, uint32_t reg, struct aa_plan *plan);
+/* Latched fault decode: non-zero if the amp must be considered failed. */
+int Tas2770LatchedFault(uint8_t lat0, uint8_t lat1);
+
 /* Register value for the amp digital volume given an attenuation in
  * hundredths of a dB (<= 0).  Rounds toward MORE attenuation; clamps at the
  * -100 dB lock floor. */
