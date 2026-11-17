@@ -697,7 +697,8 @@ class W5Connect(unittest.TestCase):
         self.assertLess(pre.index("WlanStopClientReaders(w);"), pre.index("BcmBusStopReaders(Device, bus);"))
         self.assertNotIn("BcmBusQuiesceChip", pre)
         d0x = body(MP, "NTSTATUS WlanEvtD0Exit(")
-        self.assertLess(d0x.index("BcmBusQuiesceChip(Device, bus);"), d0x.index("bus->DxDone = TRUE;"))
+        self.assertLess(d0x.index("if (TargetState == WdfPowerDeviceD3Final)\n        BcmBusQuiesceChip(Device, bus);"),
+                        d0x.index("bus->DxDone = TRUE;"))   # chip-wide reset only at removal (fn1 shares the chip)
         sr = body(BUS, "VOID BcmBusStopReaders(")
         order = ["InterlockedExchange(&Ctx->HwStopped, 1);", "InterlockedExchange(&Ctx->DataUp, 0);",
                  "InterlockedExchange(&Ctx->RingsUp, 0)", "WdfInterruptSynchronize(Ctx->Interrupt, BcmIsrBarrier, Ctx);",

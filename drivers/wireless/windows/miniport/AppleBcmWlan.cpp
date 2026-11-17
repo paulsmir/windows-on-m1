@@ -2864,8 +2864,12 @@ NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWE
 NTSTATUS WlanEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PBCM_BUS bus = BcmBusGetContext(Device);
-    UNREFERENCED_PARAMETER(TargetState);
-    BcmBusQuiesceChip(Device, bus);          /* the last chip access: still D0, interrupts off */
+    /* The whole-chip watchdog reset also resets the Bluetooth function (fn1), so it runs
+     * only when this function is being removed or disabled (D3Final, as ReleaseHardware did
+     * before), never at a system restart/shutdown or a low-power Dx, where 0.1.43.0 did no
+     * reset either.  Either way this is the last chip access. */
+    if (TargetState == WdfPowerDeviceD3Final)
+        BcmBusQuiesceChip(Device, bus);      /* still D0, interrupts off */
     bus->DxDone = TRUE;
     WlanWriteCounters(Device);
     return STATUS_SUCCESS;
