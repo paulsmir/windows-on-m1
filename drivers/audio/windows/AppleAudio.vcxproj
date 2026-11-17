@@ -11,10 +11,16 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <!-- Speaker stage 3 build flag (SPEAKER_STAGE3.md): default false = no speaker code in the binary.
+       /p:AaSpeakerProtection=true compiles it in; the INF switch still decides at run time. -->
+  <PropertyGroup>
+    <AaSpeakerProtection Condition="'$(AaSpeakerProtection)' == ''">false</AaSpeakerProtection>
+    <AaSpeakerDefines Condition="'$(AaSpeakerProtection)' == 'true'">AA_SPEAKER_PROTECTION=1;</AaSpeakerDefines>
+  </PropertyGroup>
   <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR><KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR><TargetVersion>Windows10</TargetVersion></PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
-    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
+    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;$(AaSpeakerDefines)%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
     <Link><AdditionalLibraryDirectories>$(WDKContentRoot)\Lib\$(TargetPlatformVersion)\km\$(Platform)\acx\km\1.1;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -33,6 +39,12 @@
     <ClCompile Include="..\common\src\apple_audio_dev_model.c" />
     <ClCompile Include="..\common\src\apple_dart.c" />
     <ClCompile Include="..\common\src\apple_audio_machines.generated.c" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AaSpeakerProtection)' == 'true'">
+    <ClCompile Include="src\speaker.c" />
+    <ClCompile Include="..\common\src\speaker_protection.c" />
+    <ClCompile Include="..\common\src\speaker_supervisor.c" />
+    <ClCompile Include="..\common\src\apple_audio_spk_model.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\apple_audio_device.h" />

@@ -112,6 +112,12 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
             return status;
     }
 
+#ifdef AA_SPEAKER_PROTECTION
+    status = AaSpeakerCreate(device, ctx);
+    if (!NT_SUCCESS(status))
+        return status;
+#endif
+
     status = AaCreateRenderCircuit(device, ctx);
     if (!NT_SUCCESS(status))
         return status;

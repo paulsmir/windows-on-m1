@@ -90,6 +90,9 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             return STATUS_INSUFFICIENT_RESOURCES;
     }
     ctx->ResourcesValid = TRUE;
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerPrepare(ctx); /* INF switch; disabled = no speaker action, ever */
+#endif
     return AaModelSubmit(ctx, AA_ME_PREPARE_HW, AA_RT_RENDER, 0);
 }
 
@@ -124,6 +127,10 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
         WdfWorkItemFlush(ctx->CleanupWork); /* review X1: no deferred unmap after this */
         /* Teardown even without a preceding D0Exit (surprise removal: ordering
          * undocumented); the last action unmaps the MMIO. */
+#ifdef AA_SPEAKER_PROTECTION
+        WdfTimerStop(ctx->SpkTimer, TRUE);
+        AaSpeakerEvent(ctx, AA_SE_RELEASE_HW); /* SDZ low before the MMIO goes */
+#endif
         (VOID)AaModelSubmit(ctx, AA_ME_RELEASE_HW, AA_RT_RENDER, 0);
     }
     AaUnmapResources(ctx); /* no-op after RES_UNMAP; covers a failed PrepareHardware */
@@ -146,6 +153,9 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
      * kept tables, re-map, re-prepare what ACX holds.  Never a START here: the
      * DMA interrupt is connected only after this callback returns. */
     status = AaModelSubmit(ctx, AA_ME_D0_ENTRY, AA_RT_RENDER, 0);
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerEvent(ctx, AA_SE_D0_ENTRY);
+#endif
     AaJackPollStart(ctx);
     return status;
 }
@@ -154,12 +164,18 @@ NTSTATUS AaEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER
 {
     UNREFERENCED_PARAMETER(PreviousState);
     (VOID)AaModelSubmit(AaGetDeviceContext(Device), AA_ME_POST_IRQ, AA_RT_RENDER, 0); /* the only START edge */
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerEvent(AaGetDeviceContext(Device), AA_SE_POST_IRQ);
+#endif
     return STATUS_SUCCESS;
 }
 
 NTSTATUS AaEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     UNREFERENCED_PARAMETER(TargetState);
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerEvent(AaGetDeviceContext(Device), AA_SE_PRE_IRQ); /* amps to the floor and shut first */
+#endif
     (VOID)AaModelSubmit(AaGetDeviceContext(Device), AA_ME_PRE_IRQ, AA_RT_RENDER, 0); /* stop (muted) with the IRQ alive */
     return STATUS_SUCCESS;
 }
@@ -174,6 +190,9 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
     WdfWorkItemFlush(ctx->CleanupWork); /* nor a deferred cleanup (review X1) */
     /* Model D0_EXIT: directions down, translation off, tables/PTEs and the
      * logical stream state kept for the ACX restore; HW_OFF ends access. */
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerEvent(ctx, AA_SE_D0_EXIT); /* SDZ low, sense off, speaker link down */
+#endif
     (VOID)AaModelSubmit(ctx, AA_ME_D0_EXIT, AA_RT_RENDER, 0);
     return STATUS_SUCCESS;
 }

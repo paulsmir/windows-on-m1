@@ -1,4 +1,10 @@
-"""Static gates for the stage-1 AppleAudio package (speakers muted by construction)."""
+"""Static gates for the AppleAudio package.
+
+Speakers: stage 3 code exists but is unreachable by default (SPEAKER_STAGE3.md): it compiles
+only with the build flag AaSpeakerProtection (default false), and even then only the INF switch
+SpeakerProtection (written 0 at every install) can enable the speaker model.  Outside
+src/speaker.c, speaker code exists only inside #ifdef AA_SPEAKER_PROTECTION blocks.
+"""
 from pathlib import Path
 import re
 import unittest
@@ -6,6 +12,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WIN = ROOT / "drivers" / "audio" / "windows"
 SOURCES = sorted((WIN / "src").glob("*.c"))
+SPEAKER_GLUE = WIN / "src" / "speaker.c"
+FLAG_BLOCK = re.compile(r"#ifdef AA_SPEAKER_PROTECTION\n.*?#endif[^\n]*\n", re.S)
+
+
+def without_speaker_blocks(text):
+    """Default-build view of a source: the flag-guarded blocks removed."""
+    return FLAG_BLOCK.sub("", text)
 
 
 class AppleAudioWindowsPackageTests(unittest.TestCase):
@@ -15,13 +28,24 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("Class=MEDIA", inf)
         self.assertIn("NTarm64", inf)
         body = "\n".join(l for l in inf.splitlines() if not l.lstrip().startswith(";"))
-        self.assertNotRegex(body, r"(?i)speaker")
+        # The one speaker token: the stage 3 switch, written 0 (no NOCLOBBER: a reinstall resets it).
+        self.assertEqual(re.findall(r"(?im)^.*speaker.*$", body), ["HKR,,SpeakerProtection,0x00010001,0"])
 
     def test_project_compiles_every_driver_source_and_no_speaker_module(self):
         proj = (WIN / "AppleAudio.vcxproj").read_text()
         for src in SOURCES:
             self.assertIn(f"src\\{src.name}", proj)
-        self.assertNotIn("speaker_protection", proj)
+        # Speaker modules only in the flag's ItemGroup; the flag defaults to false.
+        self.assertIn("<AaSpeakerProtection Condition=\"'$(AaSpeakerProtection)' == ''\">false</AaSpeakerProtection>", proj)
+        self.assertIn("<AaSpeakerDefines Condition=\"'$(AaSpeakerProtection)' == 'true'\">AA_SPEAKER_PROTECTION=1;</AaSpeakerDefines>", proj)
+        gated = re.search(r"<ItemGroup Condition=\"'\$\(AaSpeakerProtection\)' == 'true'\">(.*?)</ItemGroup>", proj, re.S)
+        self.assertTrue(gated)
+        default_proj = proj.replace(gated.group(0), "")
+        for mod in ("speaker", "spk_model", "AA_SPEAKER_PROTECTION=1"):
+            self.assertNotIn(mod, default_proj.replace("AaSpeakerProtection", "").replace("AaSpeakerDefines", "")
+                             .split("<ItemDefinitionGroup>")[1], mod)
+        for mod in ("src\\speaker.c", "speaker_protection.c", "speaker_supervisor.c", "apple_audio_spk_model.c"):
+            self.assertIn(mod, gated.group(1))
         self.assertNotIn("AA_DMA_BROKER_DEFINED", proj)
         self.assertNotIn("AA_JACK_DETECT_VERIFIED", proj)
 
@@ -30,10 +54,51 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             r"TAS5770_", r"TAS2770_", r"SPEAKER_SDZ", r"AaGpio", r"\bbe_port\s*=",
             r"forbidden_port_mask\s*=", r"AaAmpOps", r"speakers\.", r"Sp[A-Z]\w*\(",
         ]
-        for src in SOURCES + [WIN / "include" / "apple_audio_device.h"]:
-            text = src.read_text()
+        for src in [s for s in SOURCES if s != SPEAKER_GLUE] + [WIN / "include" / "apple_audio_device.h"]:
+            text = without_speaker_blocks(src.read_text())
             for pattern in forbidden:
                 self.assertNotRegex(text, pattern, f"{src.name}: {pattern}")
+
+    def test_speaker_stage3_present_but_unreachable(self):
+        glue = SPEAKER_GLUE.read_text()
+        # The whole glue file is the flag's.
+        code = re.sub(r"/\*.*?\*/", "", glue, flags=re.S).strip()
+        self.assertTrue(code.startswith('#include "apple_audio_device.h"\n\n#ifdef AA_SPEAKER_PROTECTION'))
+        self.assertTrue(code.endswith("#endif"))
+        # The switch: device hardware key, default 0, enabled only on exactly 1.
+        prep = glue[glue.index("VOID AaSpeakerPrepare"):glue.index("/* Protection watchdog")]
+        self.assertIn('L"SpeakerProtection"', prep)
+        self.assertIn("ULONG on = 0;", prep)
+        self.assertIn("on = 0;", prep.split("WdfRegistryQueryULong")[1])
+        self.assertIn("SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0)", prep)
+        self.assertEqual(glue.count("SsPrepare("), 1)
+        # Every hook outside the glue is flag-guarded and only submits model events.
+        for f in SOURCES + [WIN / "include" / "apple_audio_device.h"]:
+            if f == SPEAKER_GLUE:
+                continue
+            text = f.read_text()
+            self.assertNotRegex(without_speaker_blocks(text), r"AaSpeaker|SpkTimer|ss_ctx|AA_SE_|AaSpk", f.name)
+        dev = (WIN / "src" / "device.c").read_text()
+        for ev in ("AA_SE_D0_ENTRY", "AA_SE_POST_IRQ", "AA_SE_PRE_IRQ", "AA_SE_D0_EXIT", "AA_SE_RELEASE_HW"):
+            self.assertIn(f"AaSpeakerEvent(", dev[dev.index(ev) - 80:dev.index(ev)], ev)
+        # Speaker teardown precedes the headphone model's, and the timer stops before release.
+        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry(")]
+        self.assertLess(rel.index("WdfTimerStop(ctx->SpkTimer, TRUE)"), rel.index("AA_SE_RELEASE_HW"))
+        self.assertLess(rel.index("AA_SE_RELEASE_HW"), rel.index("AA_ME_RELEASE_HW"))
+        pre = dev[dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled"):dev.index("NTSTATUS AaEvtD0Exit(")]
+        self.assertLess(pre.index("AA_SE_PRE_IRQ"), pre.index("AA_ME_PRE_IRQ"))
+        # The glue never writes amp registers except through supervisor plans, and the only
+        # digital-volume source is SsAmpPlan (SpAmpDvcReg).
+        self.assertNotRegex(glue, r"TAS2770_REG|Tas2770Plan|PLAY_CFG2|dvc_lock_floor")
+        self.assertIn("SsAmpPlan(&Ctx->Spk, A, &plan)", glue)
+        # Platform prerequisites not present yet: every hardware executor fails closed.
+        for fn in ("static NTSTATUS SdzRequest", "static NTSTATUS AmpRun", "static NTSTATUS LinkAction"):
+            body = glue[glue.index(fn):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
+        # A failed SDZ bring-up drops SDZ before reporting.
+        rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_LOW:")]
+        self.assertIn("(VOID)SdzRequest(Ctx, FALSE);", rel_exec)
 
     def test_driver_has_no_machine_or_soc_constants(self):
         # Portability rule: machine data only in config/*-audio.json and the
@@ -63,8 +128,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
 
     def test_only_headphone_link_circuits_exist(self):
         # Exactly the headphone render circuit and the headset-mic capture circuit;
-        # no speaker circuit can exist in this build.
-        text = "\n".join(s.read_text() for s in SOURCES)
+        # no speaker circuit can exist in the default build (stage 3 adds none yet either).
+        text = "\n".join(without_speaker_blocks(s.read_text()) for s in SOURCES if s != SPEAKER_GLUE)
+        self.assertNotIn("AcxCircuitCreate", SPEAKER_GLUE.read_text())
         self.assertEqual(len(re.findall(r"\bAcxCircuitCreate\s*\(", text)), 2)
         self.assertEqual(len(re.findall(r"\bAcxDeviceAddCircuit\s*\(", text)), 2)
         self.assertEqual(text.count("AcxCircuitSetCircuitType") + text.count("AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender)"), 1)

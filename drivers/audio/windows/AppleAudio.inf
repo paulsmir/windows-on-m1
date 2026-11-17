@@ -32,6 +32,14 @@ CopyFiles=AppleAudio_CopyFiles
 [AppleAudio_CopyFiles]
 AppleAudio.sys
 
+[AppleAudio_Install.NT.HW]
+AddReg=AppleAudio_HwAddReg
+
+[AppleAudio_HwAddReg]
+; Speaker stage 3 switch (SPEAKER_STAGE3.md): read only by builds with AA_SPEAKER_PROTECTION;
+; written 0 at every install (no NOCLOBBER), so a reinstall always turns it off.
+HKR,,SpeakerProtection,0x00010001,0
+
 [AppleAudio_Install.NT.Services]
 Include=ks.inf,wdmaudio.inf
 Needs=KS.Registration.Services,WDMAUDIO.Registration.Services

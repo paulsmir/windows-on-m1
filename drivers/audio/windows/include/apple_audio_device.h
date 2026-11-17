@@ -26,6 +26,9 @@
 #include "apple_dart.h"
 #include "apple_audio_machine.h"
 #include "apple_audio_dev_model.h"
+#ifdef AA_SPEAKER_PROTECTION
+#include "speaker_supervisor.h" /* stage 3, build flag only (SPEAKER_STAGE3.md) */
+#endif
 
 #define AA_POOL_TAG 'oduA'
 
@@ -126,6 +129,15 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFSPINLOCK StreamLock;
     AA_STREAM_STATE Strm[AA_RT_DIRS];
     AA_DART_TABLES Dart;
+
+#ifdef AA_SPEAKER_PROTECTION
+    /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both
+     * default off).  The model decides, the supervisor executes; LinkLock serialises both. */
+    struct ss_ctx Spk;
+    WDFTIMER SpkTimer;        /* protection watchdog (SS tick), passive, periodic */
+    ULONG SpkSenseSeq;        /* sense block sequence (DMA completions) */
+    NTSTATUS SpkLastStatus;   /* receipt: last failed speaker action */
+#endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_DEVICE_CONTEXT, AaGetDeviceContext)
@@ -189,3 +201,11 @@ VOID AaPacketsFree(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 
 /* device.c */
 VOID AaUnmapResources(_In_ PAA_DEVICE_CONTEXT Ctx);
+
+#ifdef AA_SPEAKER_PROTECTION
+/* speaker.c (stage 3) */
+NTSTATUS AaSpeakerCreate(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
+EVT_WDF_TIMER AaSpeakerTimer;
+#endif
