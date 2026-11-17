@@ -207,7 +207,9 @@ NTSTATUS AispHwMapWindows(PAISP_DEVICE Dev);
 VOID AispHwUnmapWindows(PAISP_DEVICE Dev);
 VOID AispHwInitOps(PAISP_DEVICE Dev);
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
-/* PASSIVE.  STATUS_SUCCESS when Mu's PSTA reports ps_isp_sys active. */
+/* PASSIVE.  STATUS_SUCCESS when Mu's PSTA reports ps_isp_sys active.  A
+ * synchronous ACPI IRP: never call it with CommandLock (FAST_MUTEX) held or
+ * at APC_LEVEL, where the completing special APC is blocked (re-check (a)). */
 NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);

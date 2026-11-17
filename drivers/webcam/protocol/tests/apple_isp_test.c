@@ -1687,6 +1687,10 @@ static void test_dapf_idap(void)
     r = d;
     r.entry[3].start = 0x817ffc000ull, r.entry[3].end = 0x817ffffffull; /* ends just below RAM */
     CHECK(aisp_dapf_check_machine(&r, &m) == AISP_OK);
+    r.entry[3].start = 0x9fffff000ull, r.entry[3].end = 0xa00003fffull; /* covers the last RAM byte */
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_E_RANGE);
+    r.entry[3].start = 0xa00000000ull, r.entry[3].end = 0xa00003fffull; /* starts at ram_end (exclusive) */
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_OK);
     m.dma.ram_base = 0x900000000ull; /* low window backing checked on its own */
     r.entry[3].start = 0x8a0100000ull, r.entry[3].end = 0x8a0103fffull;
     CHECK(aisp_dapf_check_machine(&r, &m) == AISP_E_RANGE);
