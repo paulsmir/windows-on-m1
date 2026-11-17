@@ -404,6 +404,163 @@ static void test_exit_receipt(void)
     CHECK(kbdbl_exit_receipt_dark(kbdbl_exit_receipt(0, 0, 1, 0, 0, 1)));
 }
 
+/* Persistence: the service key wins; a valid device-key value is migrated
+ * once; neither valid -> "never chose" sentinel (F2). */
+static void test_user_level_select(void)
+{
+    const uint32_t none = KBDBL_LEVEL_MAX + 1u;
+    int migrate;
+
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(1, 120, 1, 60, &migrate) == 120 && migrate == 0);
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(0, 0, 1, 60, &migrate) == 60 && migrate == 1);
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(1, 300, 1, 60, &migrate) == 60 && migrate == 1);
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(0, 0, 0, 0, &migrate) == none && migrate == 0);
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(1, 256, 1, 256, &migrate) == none && migrate == 0);
+    migrate = -1;
+    CHECK(kbdbl_user_level_select(1, 0, 1, 200, &migrate) == 0 && migrate == 0); /* 0 is a choice */
+    CHECK(kbdbl_user_level_select(1, 255, 0, 0, NULL) == 255);
+}
+
+/* Exhaustive properties of the level math over the whole 0..255 domain. */
+static void test_level_properties(void)
+{
+    struct kbdbl_config c = sample();
+    struct kbdbl_state s;
+    struct kbdbl_cycles cy, prev;
+    uint32_t u, h, e, last, period;
+    size_t i;
+
+    kbdbl_state_init(&s, &c);
+    s.in_d0 = 1;
+    s.user_level_explicit = 1;
+    s.host_controlled = 1;
+    for (u = 0; u <= KBDBL_LEVEL_MAX; u++) {
+        last = 0;
+        for (h = 0; h <= KBDBL_LEVEL_MAX; h++) {
+            s.user_level = u;
+            s.host_level = h;
+            s.display = KBDBL_DISPLAY_ON;
+            e = kbdbl_effective_level(&s, &c);
+            CHECK(e <= u && e <= h);                 /* host scales, never boosts */
+            CHECK(e >= last);                        /* monotonic in host level */
+            if (h == KBDBL_LEVEL_MAX)
+                CHECK(e == u);                       /* full host = user level */
+            last = e;
+            s.display = KBDBL_DISPLAY_DIMMED;
+            CHECK(kbdbl_effective_level(&s, &c) <= e);
+            s.display = KBDBL_DISPLAY_OFF;
+            CHECK(kbdbl_effective_level(&s, &c) == 0);
+        }
+    }
+    /* Symmetric: scaling user by host equals host by user. */
+    s.display = KBDBL_DISPLAY_ON;
+    s.user_level = 37; s.host_level = 211;
+    e = kbdbl_effective_level(&s, &c);
+    s.user_level = 211; s.host_level = 37;
+    CHECK(kbdbl_effective_level(&s, &c) == e);
+
+    /* Wire mapping: on-cycles monotonic, never above the cap, 0 = no light,
+     * any non-zero level emits light; on + off = period. */
+    c.max_duty_permille = 700u;
+    period = kbdbl_period_cycles(&c);
+    CHECK(period == 960u);
+    memset(&prev, 0, sizeof(prev));
+    for (u = 0; u <= KBDBL_LEVEL_MAX; u++) {
+        CHECK(kbdbl_level_to_cycles(&c, u, &cy) == KBDBL_OK);
+        CHECK(cy.on + cy.off == period);
+        CHECK(cy.on <= (period * 700u + 500u) / 1000u);
+        CHECK(u == 0 ? cy.on == 0 : cy.on >= 1);
+        if (u)
+            CHECK(cy.on >= prev.on);
+        prev = cy;
+    }
+    CHECK(prev.on == 672u);                          /* EXP2494: 255 -> on 672 */
+    CHECK(kbdbl_level_to_cycles(&c, 256, &cy) == KBDBL_ERANGE);
+
+    /* Dynamic Lighting colour/intensity: bounded, monotonic in intensity,
+     * white at full = 255, accent #0078D4 normalised (0,144,254) @213 -> 212. */
+    CHECK(kbdbl_rgbi_to_level(255, 255, 255, 255) == 255);
+    CHECK(kbdbl_rgbi_to_level(0, 144, 254, 213) == 212);
+    CHECK(kbdbl_rgbi_to_level(0, 0, 0, 255) == 0);
+    for (u = 0; u <= KBDBL_LEVEL_MAX; u++) {
+        last = 0;
+        for (h = 0; h <= KBDBL_LEVEL_MAX; h++) {
+            e = kbdbl_rgbi_to_level((uint8_t)u, 0, 0, (uint8_t)h);
+            CHECK(e <= u && e >= last);
+            last = e;
+        }
+    }
+
+    /* Hotkey ladder: every value reaches 255 in at most 16 steps up and 0 in
+     * at most 16 down; a step always moves unless at the end; step up then
+     * down from a ladder value returns to it. */
+    for (u = 0; u <= KBDBL_LEVEL_MAX; u++) {
+        uint32_t v = u, n = 0;
+        while (v < KBDBL_LEVEL_MAX && n < 20) {
+            uint32_t next = kbdbl_step_level(v, +1);
+            CHECK(next > v);
+            v = next; n++;
+        }
+        CHECK(v == KBDBL_LEVEL_MAX && n <= 16);
+        v = u; n = 0;
+        while (v > 0 && n < 20) {
+            uint32_t next = kbdbl_step_level(v, -1);
+            CHECK(next < v);
+            v = next; n++;
+        }
+        CHECK(v == 0 && n <= 16);
+    }
+    for (i = 0, u = 0; i < 16; i++) {
+        uint32_t up = kbdbl_step_level(u, +1);
+        CHECK(kbdbl_step_level(up, -1) == u);
+        u = up;
+    }
+}
+
+/* Event sequences through the state the driver keeps (D0, display, idle,
+ * Windows takeover, user steps): the lamp is dark exactly when policy says. */
+static void test_state_sequences(void)
+{
+    struct kbdbl_config c = sample();
+    struct kbdbl_state s;
+
+    kbdbl_state_init(&s, &c);
+    CHECK(kbdbl_effective_level(&s, &c) == 0);             /* before D0 */
+    s.in_d0 = 1;                                          /* start: default 90 */
+    CHECK(kbdbl_effective_level(&s, &c) == 90);
+    s.host_controlled = 1; s.host_level = 213;            /* Windows takes over (accent) */
+    CHECK(kbdbl_effective_level(&s, &c) == 213);          /* F2: never chose */
+    s.user_level = kbdbl_step_level(s.user_level, +1);    /* Fn+F6: explicit 122 */
+    s.user_level_explicit = 1;
+    CHECK(s.user_level == 122);
+    CHECK(kbdbl_effective_level(&s, &c) == 102);          /* round(122*213/255) */
+    s.keyboard_idle = 1;                                  /* idle timer fired */
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    s.keyboard_idle = 0;                                  /* key press */
+    CHECK(kbdbl_effective_level(&s, &c) == 102);
+    s.display = KBDBL_DISPLAY_DIMMED;
+    CHECK(kbdbl_effective_level(&s, &c) == 51);
+    s.display = KBDBL_DISPLAY_OFF;                        /* standby / display off */
+    s.keyboard_idle = 1;
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    s.display = KBDBL_DISPLAY_ON;                         /* resume, still idle */
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    s.keyboard_idle = 0;
+    CHECK(kbdbl_effective_level(&s, &c) == 102);
+    s.host_controlled = 0;                                /* autonomous mode */
+    CHECK(kbdbl_effective_level(&s, &c) == 122);
+    s.in_d0 = 0;                                          /* D0Exit */
+    CHECK(kbdbl_effective_level(&s, &c) == 0);
+    c.idle_timeout_s = 0;                                 /* contract default: never */
+    s.in_d0 = 1; s.keyboard_idle = 1;
+    CHECK(kbdbl_effective_level(&s, &c) == 122);
+}
+
 int main(void)
 {
     test_config();
@@ -416,6 +573,9 @@ int main(void)
     test_descriptor();
     test_reports();
     test_exit_receipt();
+    test_user_level_select();
+    test_level_properties();
+    test_state_sequences();
     if (failures) {
         fprintf(stderr, "kbdbl_core_test: %d failure(s)\n", failures);
         return 1;

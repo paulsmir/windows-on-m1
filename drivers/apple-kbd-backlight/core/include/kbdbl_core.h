@@ -204,6 +204,14 @@ void kbdbl_state_init(struct kbdbl_state *state, const struct kbdbl_config *conf
 uint32_t kbdbl_effective_level(const struct kbdbl_state *state,
                                const struct kbdbl_config *config);
 
+/* Persisted user level (9c930a8f): the service Parameters value wins; when it
+ * is absent or out of range, a valid device-key value is used and *migrate is
+ * set so the caller copies it to the service key once.  Returns
+ * KBDBL_LEVEL_MAX + 1 when neither is valid ("user never chose", F2). */
+uint32_t kbdbl_user_level_select(int service_present, uint32_t service_value,
+                                 int device_present, uint32_t device_value,
+                                 int *migrate);
+
 /* Hotkey / IOCTL step: +delta or -delta, clamped; returns new user level.
  * Steps follow a 16-step ladder so repeated presses reach 0 and 255. */
 uint32_t kbdbl_step_level(uint32_t level, int direction);

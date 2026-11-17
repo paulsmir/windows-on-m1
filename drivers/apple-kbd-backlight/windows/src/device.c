@@ -180,24 +180,26 @@ static ULONG KbdblLoadDeviceValue(WDFDEVICE Device, PCWSTR Name, ULONG Default,
  */
 static ULONG KbdblLoadUserLevel(WDFDEVICE Device)
 {
-    WDFKEY key;
+    WDFKEY key = NULL;
     UNICODE_STRING name;
-    ULONG value = KBDBL_LEVEL_MAX + 1u;
+    ULONG service = 0, device;
+    int service_present = 0, migrate = 0;
+    uint32_t level;
 
     RtlInitUnicodeString(&name, KbdblLevelValueName);
-    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
             KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return KbdblLoadDeviceValue(Device, KbdblLevelValueName,
-                                    KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)) ||
-        value > KBDBL_LEVEL_MAX) {
-        value = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
-                                     KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
-        if (value <= KBDBL_LEVEL_MAX)
-            (VOID)WdfRegistryAssignULong(key, &name, value);
+        service_present = NT_SUCCESS(WdfRegistryQueryULong(key, &name, &service));
+    device = KbdblLoadDeviceValue(Device, KbdblLevelValueName,
+                                  KBDBL_LEVEL_MAX + 1u, KBDBL_LEVEL_MAX);
+    level = kbdbl_user_level_select(service_present, service,
+                                    device <= KBDBL_LEVEL_MAX, device, &migrate);
+    if (key) {
+        if (migrate)
+            (VOID)WdfRegistryAssignULong(key, &name, level);
+        WdfRegistryClose(key);
     }
-    WdfRegistryClose(key);
-    return value;
+    return level;
 }
 
 VOID KbdblKeyboardActivity(PKBDBL_DEVICE_CONTEXT Context)

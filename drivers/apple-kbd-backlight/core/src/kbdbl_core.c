@@ -207,6 +207,22 @@ uint32_t kbdbl_effective_level(const struct kbdbl_state *s,
     return level;
 }
 
+uint32_t kbdbl_user_level_select(int service_present, uint32_t service_value,
+                                 int device_present, uint32_t device_value,
+                                 int *migrate)
+{
+    if (migrate)
+        *migrate = 0;
+    if (service_present && service_value <= KBDBL_LEVEL_MAX)
+        return service_value;
+    if (device_present && device_value <= KBDBL_LEVEL_MAX) {
+        if (migrate)
+            *migrate = 1;
+        return device_value;
+    }
+    return KBDBL_LEVEL_MAX + 1u;
+}
+
 /* 0,1 then roughly geometric up to 255: 17 entries, 16 steps. */
 static const uint8_t kbdbl_ladder[] = {
     0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 48, 66, 90, 122, 160, 205, 255
