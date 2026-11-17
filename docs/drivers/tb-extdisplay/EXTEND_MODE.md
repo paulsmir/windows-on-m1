@@ -116,6 +116,31 @@ default build and the default registry behave as 04fe217c2.
 4. **Host and text tests.** The display test set and 52 wider KMD tests
    fail exactly as on 04fe217c2.
 
+### Cross-review verdicts and fixes (review by tdr-stage-2b, 2026-11-17; fixes in aaa58de41)
+
+| # | Review finding | Verdict | What changed |
+|---|---|---|---|
+| 1 | External source has no primary surface and cannot flip through MPO3 | **ACCEPTED, fixed** | `allocation_windows.c` accepts the shared primary of source k at a target-mode size (`AdmissionDisplayExternalPrimaryOk`, host-tested). The MPO3 DDI routes source k to `AdmissionDisplayExternalSet3` (one plane, layer 0; PresentId completes through CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2; a plane-off completes at once). `CheckMultiPlaneOverlaySupport3` still refuses a call that includes an external plane, so DWM composes and does not use overlays while extended. That is a performance limit, not a correctness one. |
+| 2 | Hot-plug never enabled | **ACCEPTED, fixed** | `AdmissionDisplayInstancesArm` enables HOTPLUG and NO_SWAP on every external instance at StartDevice, connected or not. `InstanceStart` keeps them on after the shared client's LATCHED/ERROR enable. The m1n1 side (S1p-b) must raise HOTPLUG only while it is enabled. |
+| 3 | One failed present freezes the target | **ACCEPTED, fixed** | IRQ_ERROR → `AppleAgxScanoutTakePresentFailure`, and the flip completes as a dropped frame. A latch of another sequence releases the client. |
+| 4 | Stop unmaps under a live ISR, instances keep running | **ACCEPTED, fixed** | `AdmissionDisplayTargetsQuiesce` (disable interrupts, RELEASE on each started instance, reset its state) runs after G3 stop while the interrupt is still connected. The unmap moved after `AdmissionInterruptStop`. A gating test pins the order. |
+| 5 | Flip DDI failures (busy, after unplug, the 2 s start inside the flip) | **ACCEPTED, fixed** | The instance starts at the commit of its source. A flip while one is pending becomes the deferred flip, queued by the ISR at the latch (a replaced MPO flip still completes). A flip on an unplugged or uncommitted target completes at once inside `DxgkCbSynchronizeExecution`. |
+| 6 | No vsync for a target without flips | **ACCEPTED, open** | Needs a per-instance vblank source: either an m1n1 periodic "vblank" bit in the instance IRQ_STATUS, or a KMD timer while `ControlInterrupt(CRTC_VSYNC)` is on, like the panel's VsyncTimer. That is a design item for S1p-b, not written yet. |
+| 7 | Cofunctional target modes not pruned by a pinned source | **ACCEPTED, fixed** | `AdmissionDisplayTargetModeFitsSource` (host-tested) filters the target set. |
+| 8 | No NULL guard after AcquireFirstPathInfo | **ACCEPTED, fixed** | Path loops stop on a NULL path. `AcquirePanelPath` reports NO_MORE_ELEMENTS on a success-class end without a path, so display.c never sees a NULL path with a success status. |
+| 9 | LATCHED or NO_SWAP reported as a vblank | **ACCEPTED, fixed** | NO_SWAP is read from the raw status. The flip completes without counting as a vblank. |
+
+**Rejected:** none.
+
+**Compile gate after the fixes** (same procedure as below, tree aaa58de41):
+
+| Tree | Define in tlogs | Result | `.sys` bytes |
+|---|---|---|---|
+| flag off | 0 | pass, no warning | 708,792 (unchanged from 376f4c706) |
+| flag on | 137 | pass, no warning | 720,680 |
+
+**Flag-off equivalence, restated for aaa58de41.** The evidence of the gate section below still holds. The only change visible without the flag is that `AdmissionDisplayTargetsStop` moved after `AdmissionInterruptStop`. With the switch absent it only unmaps a NULL page pointer, so it is a no-op. `AdmissionDisplayTargetsQuiesce` is empty without the flag. The display test set fails exactly as on 04fe217c2.
+
 ### Self-review of 3a/3b against the pinned WDK 26100 headers (2026-11-17)
 
 Every structure and callback the new code fills or calls, checked against
