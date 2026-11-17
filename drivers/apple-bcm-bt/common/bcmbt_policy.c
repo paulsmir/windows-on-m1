@@ -166,6 +166,19 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x02, 0x0009), BCMBT_ALLOW, "RoleDiscovery" },
     { OP(0x02, 0x000C), BCMBT_ALLOW, "ReadLinkPolicySettings" },
     { OP(0x02, 0x000D), BCMBT_ALLOW, "WriteLinkPolicySettings" },
+    /* 0.0.14.0 (B7-mouse): maintenance of a connection the user created.  A HID link is
+     * normally put in sniff by the host (power), its supervision / flush timeouts set and
+     * its role fixed; all act only on an existing link and start no new air procedure.
+     * Refusing them leaves the link active but drives BthPort through refusal paths that
+     * were never exercised (UNVERIFIED how it reacts), so the pairing tier admits them. */
+    { OP(0x02, 0x0003), BCMBT_ALLOW, "SniffMode" },
+    { OP(0x02, 0x0004), BCMBT_ALLOW, "ExitSniffMode" },
+    { OP(0x02, 0x0011), BCMBT_ALLOW, "SniffSubrating" },
+    { OP(0x02, 0x000B), BCMBT_ALLOW, "SwitchRole" },
+    { OP(0x03, 0x0027), BCMBT_ALLOW, "ReadAutomaticFlushTimeout" },
+    { OP(0x03, 0x0028), BCMBT_ALLOW, "WriteAutomaticFlushTimeout" },
+    { OP(0x03, 0x0036), BCMBT_ALLOW, "ReadLinkSupervisionTimeout" },
+    { OP(0x03, 0x0037), BCMBT_ALLOW, "WriteLinkSupervisionTimeout" },
     /* 0.0.10.0 (review finding 6): key material written into the controller (possibly
      * non-volatile) is not a receive-only action; EXP2596/EXP2599 show the stack never sent
      * either at tier 1 */
@@ -342,6 +355,19 @@ void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len)
     bcmbt_cmd_status s;
     if (!p || !ev)
         return;
+    /* receipts (0.0.14.0, B7-mouse reconnection and LE PHY questions); counts only */
+    if (len >= 3 && (size_t)ev[1] + 2u == len) {
+        if (ev[0] == 0x04 && len == 12)                       /* Connection Request */
+            p->diag.conn_req[ev[11] < 3u ? ev[11] : 3u]++;
+        else if (ev[0] == 0x03 && len == 13 && ev[2] == 0)    /* Connection Complete, ok */
+            p->diag.conn_complete_ok++;
+        else if (ev[0] == 0x3e && (ev[2] == 0x01 || ev[2] == 0x0a) && len >= 4 && ev[3] == 0)
+            p->diag.le_conn_complete_ok++;                    /* LE (Enhanced) Conn. Complete */
+        else if (ev[0] == 0x3e && ev[2] == 0x0d)
+            p->diag.le_ext_adv_reports++;                     /* LE Extended Advertising Report */
+        else if (ev[0] == 0x14 && len == 8)                   /* Mode Change: 0 active, 2 sniff */
+            p->diag.mode_change[ev[5] < 3u ? ev[5] : 3u]++;
+    }
     /* Connection Request / (Synchronous) Connection Complete: pending-connection table */
     if (bcmbt_conn_event(&p->conn, ev, len))
         return;
@@ -491,6 +517,26 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
         return r;
     if (p->sent_since != 0xffu && bcmbt_get16(cmd) != OP(0x03, 0x0035))
         p->sent_since++;   /* one more command holding a controller credit (0x0C35 holds none) */
+    /* receipts: admitted Accept, and LE commands that ask for the Coded PHY (bit 2), which
+     * Linux marks broken on the 4378 (layouts UNVERIFIED recall: 2041 Scanning_PHYs at
+     * param 2, 2043 Initiating_PHYs at param 9, 2031 TX/RX at 1/2, 2032 TX/RX at 3/4) */
+    {
+        uint16_t op = bcmbt_get16(cmd);
+        const uint8_t *pr = cmd + 3;
+        size_t plen = len - 3u;
+        if (op == OP(0x01, 0x0009))
+            p->diag.accept_admitted++;
+        else if (op == OP(0x08, 0x0041) && plen >= 3 && (pr[2] & 0x04u))
+            p->diag.le_coded_asked++;
+        else if (op == OP(0x08, 0x0043) && plen >= 10 && (pr[9] & 0x04u))
+            p->diag.le_coded_asked++;
+        else if (op == OP(0x08, 0x0031) && plen >= 3 && ((pr[1] | pr[2]) & 0x04u))
+            p->diag.le_coded_asked++;
+        else if (op == OP(0x08, 0x0032) && plen >= 5 && ((pr[3] | pr[4]) & 0x04u))
+            p->diag.le_coded_asked++;
+        if (op == OP(0x08, 0x0041) || op == OP(0x08, 0x0042) || op == OP(0x08, 0x0043))
+            p->diag.le_ext_cmds++;
+    }
     /* admitted commands that end a pending connection request or all of them */
     if (bcmbt_get16(cmd) == OP(0x01, 0x000A) && len == 10)
         bcmbt_conn_clear(&p->conn, cmd + 3);

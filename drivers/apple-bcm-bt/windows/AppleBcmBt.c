@@ -37,9 +37,10 @@
 #include "bcmbt_policy.h"
 #include "bcmbt_cmdlog.h"
 #include "bcmbt_caps.h"
+C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.13.0"
+#define BT_VERSION_STR L"0.0.14.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -1692,12 +1693,18 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     WCHAR name[24];
     unsigned i;
     ULONG h, refused, dropped, scanEn[4];
+    ULONG dg[sizeof(Ctx->Policy.diag) / sizeof(ULONG)];
+    static const PCWSTR dgName[sizeof(Ctx->Policy.diag) / sizeof(ULONG)] = {
+        L"ConnReqSco", L"ConnReqAcl", L"ConnReqEsco", L"ConnReqOther", L"ConnCompleteOk",
+        L"LeConnCompleteOk", L"AcceptAdmitted", L"ModeActive", L"ModeHold", L"ModeSniff",
+        L"ModeOther", L"LeCodedAsked", L"LeExtCmds", L"LeExtAdvReports" };
     WdfSpinLockAcquire(Ctx->Lock);
     snap = Ctx->CmdLog;
     caps = Ctx->Caps;
     refused = Ctx->Policy.refused;
     for (i = 0; i < 4; i++)
         scanEn[i] = Ctx->Policy.scan_en_req[i];
+    RtlCopyMemory(dg, &Ctx->Policy.diag, sizeof(dg));
     WdfSpinLockRelease(Ctx->Lock);
     dropped = (ULONG)InterlockedCompareExchange(&Ctx->RefusalDropped, 0, 0);
     h = BtHashBytes(2166136261u, &snap, sizeof(snap));
@@ -1705,6 +1712,7 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     h = BtHashBytes(h, &refused, sizeof(refused));
     h = BtHashBytes(h, &dropped, sizeof(dropped));
     h = BtHashBytes(h, scanEn, sizeof(scanEn));
+    h = BtHashBytes(h, dg, sizeof(dg));
     {   /* 0.0.12.0: ACL packet counters readable while a link is up (counts only, two
          * values, written only when they moved) */
         ULONG tx = (ULONG)Ctx->AclTx, rx = (ULONG)Ctx->AclRx;
@@ -1731,6 +1739,9 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     BtReceipt(Ctx->Device, L"ScanEnableReq1", scanEn[1]);
     BtReceipt(Ctx->Device, L"ScanEnableReq2", scanEn[2]);
     BtReceipt(Ctx->Device, L"ScanEnableReq3", scanEn[3]);
+    /* 0.0.14.0: reconnection and LE PHY receipts (counts only, bcmbt_policy diag) */
+    for (i = 0; i < sizeof(dg) / sizeof(dg[0]); i++)
+        BtReceipt(Ctx->Device, dgName[i], dg[i]);
     if (caps.have_ctl_buf) {
         BtReceipt(Ctx->Device, L"CtlAclLen", caps.ctl_acl_len);
         BtReceipt(Ctx->Device, L"CtlAclPkts", caps.ctl_acl_pkts);

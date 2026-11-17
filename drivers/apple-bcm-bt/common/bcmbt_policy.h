@@ -38,6 +38,8 @@
  *                     connection, connection update, start encryption, LTK replies,
  *                     P-256/DHKey (SMP), data length, PHY, Read Encryption Key Size;
  *                     Write/Delete Stored Link Key, Send Keypress Notification;
+ *                     sniff / exit sniff / sniff subrating, switch role, link supervision and
+ *                     automatic flush timeouts of an existing link (0.0.14.0);
  *                     Accept_Connection_Request only for a pending ACL request (0.0.10.0); Write_Scan_Enable 0 or 2
  *                     (page scan: connectable, not discoverable); still no advertising,
  *                     no inquiry scan, no SCO/eSCO, no vendor command
@@ -71,6 +73,14 @@ typedef struct bcmbt_policy {
     uint32_t ev_gen;              /* Command Complete/Status events seen (credit epochs) */
     uint32_t scan_en_req[4];      /* Write_Scan_Enable requests by value (receipt, 0.0.12.0) */
     bcmbt_conn conn;              /* pending incoming connection requests (bcmbt_conn.h) */
+    struct {                      /* receipts (0.0.14.0), counts only */
+        uint32_t conn_req[4];     /* Connection Request events by Link_Type: SCO, ACL, eSCO, other */
+        uint32_t conn_complete_ok, le_conn_complete_ok, accept_admitted;
+        uint32_t mode_change[4];  /* Mode Change events by Current_Mode: active, hold, sniff, other */
+        uint32_t le_coded_asked;  /* admitted LE commands asking for the Coded PHY */
+        uint32_t le_ext_cmds;     /* admitted LE extended scan / create connection commands */
+        uint32_t le_ext_adv_reports; /* LE Extended Advertising Report events */
+    } diag;
 } bcmbt_policy;
 uint8_t bcmbt_policy_credit(const bcmbt_policy *p);
 /* Credit epoch of an admitted command: take it under the same lock as bcmbt_policy_check,

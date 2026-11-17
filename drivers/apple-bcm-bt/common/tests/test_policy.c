@@ -341,7 +341,7 @@ int main(void)
         static const uint16_t never[] = { 0x2006, 0x2008, 0x2009, 0x200A, 0x2035, 0x2036, 0x2037,
                                           0x2038, 0x2039, 0x203E, 0x203F, 0x2040, 0x201D, 0x201E,
                                           0x201F, 0x2033, 0x2034, 0x0407, 0x0428, 0x0429, 0x043D,
-                                          0x043E, 0x0441, 0x0443, 0x0403, 0x043F, 0x0801, 0x0803,
+                                          0x043E, 0x0441, 0x0443, 0x0403, 0x043F, 0x0801, 0x0805,
                                           0x0805, 0x1405, 0x1801, 0xFC01, 0xFD97, 0xFE0D, 0xFFFF };
         int t;
         for (t = 0; t < 2; t++) {
@@ -579,8 +579,10 @@ int main(void)
             CHECK(!bcmbt_policy_refusal_is_status(is_cc[i]));
         /* tier 3 refuses Sniff Mode with a Command Status, Write LSTO with a Command Complete */
         bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
-        CHECK(run(&q, 0x0803, params, 10, r, &rl) == 0 && r[0] == 0x0f && r[2] == 0x0c);
-        CHECK(run(&q, 0x0c37, params, 4, r, &rl) == 0 && r[0] == 0x0e && r[5] == 0x0c);
+        /* (0.0.14.0: Sniff Mode and Write LSTO are admitted at tier 3; Hold Mode / Read RSSI
+         * keep the two refusal shapes) */
+        CHECK(run(&q, 0x0801, params, 6, r, &rl) == 0 && r[0] == 0x0f && r[2] == 0x0c);
+        CHECK(run(&q, 0x1405, params, 2, r, &rl) == 0 && r[0] == 0x0e && r[5] == 0x0c);
         /* Host_Number_Of_Completed_Packets: tier 3 only, and it holds no command credit */
         CHECK(bcmbt_policy_credit(&q) == 1);
         CHECK(run(&q, 0x0c35, params, 5, r, &rl) == 1 && bcmbt_policy_credit(&q) == 1);
@@ -592,6 +594,62 @@ int main(void)
         run(&q, 0x0c1a, zero, 1, r, &rl); run(&q, 0x0c1a, two, 1, r, &rl);
         run(&q, 0x0c1a, three, 1, r, &rl); run(&q, 0x0c1a, three, 1, r, &rl);
         CHECK(q.scan_en_req[0] == 1 && q.scan_en_req[1] == 0 && q.scan_en_req[2] == 1 && q.scan_en_req[3] == 2);
+    }
+
+    /* 9 (0.0.14.0, B7-mouse): link maintenance in tier 3 only; reconnection/PHY receipts */
+    {
+        bcmbt_policy q;
+        static const uint16_t maint[] = { 0x0803, 0x0804, 0x0811, 0x080b, 0x0c27, 0x0c28, 0x0c36, 0x0c37 };
+        static const bcmbt_policy_mode lower[2] = { BCMBT_POLICY_RECEIVE_ONLY, BCMBT_POLICY_DISCOVERY };
+        int t;
+        for (i = 0; i < sizeof(maint) / sizeof(maint[0]); i++) {
+            for (t = 0; t < 2; t++) {
+                bcmbt_policy_init(&q, lower[t], 1);
+                CHECK(run(&q, maint[i], params, 10, r, &rl) == 0);
+            }
+            bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+            CHECK(run(&q, maint[i], params, 10, r, &rl) == 1);
+        }
+        /* events: requests by type, completes, LE completes, ext reports, mode changes */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        ev_req(&q, 0, 1); ev_req(&q, 1, 0); ev_req(&q, 0, 2);
+        CHECK(q.diag.conn_req[1] == 1 && q.diag.conn_req[0] == 1 && q.diag.conn_req[2] == 1);
+        CHECK(cmd_addr(&q, 0x0409, 0) == 0 && q.diag.accept_admitted == 0);   /* eSCO newest */
+        ev_req(&q, 0, 1);
+        CHECK(cmd_addr(&q, 0x0409, 0) == 1 && q.diag.accept_admitted == 1);
+        ev_cc(&q, 0, 0);                                    /* status 0 */
+        CHECK(q.diag.conn_complete_ok == 1);
+        {
+            uint8_t e[13] = { 0x03, 11, 0x08 };             /* failed (timeout): not counted */
+            bcmbt_policy_event(&q, e, 13);
+            CHECK(q.diag.conn_complete_ok == 1);
+        }
+        {
+            uint8_t le[21] = { 0x3e, 19, 0x01, 0x00 }, lef[21] = { 0x3e, 19, 0x01, 0x3e };
+            uint8_t enh[33] = { 0x3e, 31, 0x0a, 0x00 }, xr[12] = { 0x3e, 10, 0x0d, 1 };
+            uint8_t mc[8] = { 0x14, 6, 0, 1, 0, 2, 0x20, 0 };
+            bcmbt_policy_event(&q, le, 21); bcmbt_policy_event(&q, lef, 21);
+            bcmbt_policy_event(&q, enh, 33); bcmbt_policy_event(&q, xr, 12);
+            bcmbt_policy_event(&q, mc, 8);
+            mc[5] = 0; bcmbt_policy_event(&q, mc, 8);
+            CHECK(q.diag.le_conn_complete_ok == 2 && q.diag.le_ext_adv_reports == 1);
+            CHECK(q.diag.mode_change[2] == 1 && q.diag.mode_change[0] == 1);
+        }
+        /* coded PHY asked: 2041 bit 2 of Scanning_PHYs, 2043 Initiating_PHYs, 2031, 2032 */
+        {
+            uint8_t x1[8] = { 0, 0, 0x01, 0, 0x10, 0, 0x10, 0 }, x5[13] = { 0, 0, 0x05, 0, 0x10, 0, 0x10, 0, 0, 0x10, 0, 0x10, 0 };
+            uint8_t c43[26], d31[3] = { 0, 0x03, 0x03 }, d31c[3] = { 0, 0x07, 0x03 }, s32[7] = { 1, 0, 0, 0x02, 0x04, 0, 0 };
+            memset(c43, 0, sizeof(c43));
+            c43[9] = 0x01;
+            CHECK(run(&q, 0x2041, x1, 8, r, &rl) == 1 && q.diag.le_coded_asked == 0 && q.diag.le_ext_cmds == 1);
+            CHECK(run(&q, 0x2041, x5, 13, r, &rl) == 1 && q.diag.le_coded_asked == 1);
+            CHECK(run(&q, 0x2043, c43, 26, r, &rl) == 1 && q.diag.le_coded_asked == 1);
+            c43[9] = 0x05;
+            CHECK(run(&q, 0x2043, c43, 26, r, &rl) == 1 && q.diag.le_coded_asked == 2 && q.diag.le_ext_cmds == 4);
+            CHECK(run(&q, 0x2031, d31, 3, r, &rl) == 1 && q.diag.le_coded_asked == 2);
+            CHECK(run(&q, 0x2031, d31c, 3, r, &rl) == 1 && q.diag.le_coded_asked == 3);
+            CHECK(run(&q, 0x2032, s32, 7, r, &rl) == 1 && q.diag.le_coded_asked == 4);
+        }
     }
 
     /* 4: OPEN passes everything */
