@@ -1374,3 +1374,36 @@ Read at boot plus 60 s.  Then Pavel clicks; read at plus 100 s.  Then, if needed
 
 - **The requirement** (mouse works after a reboot with nobody arming) is met when `LesConnOk` ≥ 1 and the mouse moves the pointer without any action other than the click.
 - The `Les*` receipts split (a)/(e)/(b)/(c) as in the 0.0.16.0 section.  With the radio present from boot, (c) "late radio" is removed as a variable.
+
+---
+
+## EXP2676 hypothesis (e) — REJECTED (bench read, architect, 2026-11-17)
+
+The bench read these values in the EXP2670 pairing boot, in EXP2676 and in the current EXP2679 boot:
+
+| Receipt | Value |
+|---|---|
+| `BdAddrDecision` | 1 |
+| `BdAddrMatchesPlatform` | 0 |
+| `StackBdAddrReads/Same/Diff` | 1/1/0 (2/2/0 after the toggle) |
+
+- **The driver set the same platform address every start, and Windows read it back.**  `BdAddrMatchesPlatform` 0 is expected with decision 1: it compares the controller's *default* address before the set, not the address after it.
+- No `bt_param_stage clear` ran between the pairing and the later boots.  The only one tonight ran before the 0.0.15.0 staging.
+- Guest counts:
+  - `BTHPORT\Parameters\Devices`: 1 subkey;
+  - the mouse's 7 BTHLE devnodes are present and OK, and its HID devnode is OK;
+  - `LeConnCompleteOk` 0 in this boot.
+
+**Verdict:** the bond is intact under the same local address.  Windows knows the device and its GATT devnodes are started, but it issues no connect after a restart.
+
+**Remaining, in order:**
+- **(a)** the mouse is not advertising;
+- **(b)** an unresolved private address;
+- **(c)** the late radio.
+
+The present, started BTHLE devnodes weaken (c) a little: the stack's GATT side is up in the cold start too.  It does not exclude (c), because what issues the connect is not observable without the `Les*` receipts.
+
+**Next runs:**
+- The click-timed cold-start run on 0.0.16.0 (or 0.0.17.0 one-shot) splits (a) from (b) with `LesConnNondisc` / `LesConnAddr2` / `LesCreate`.
+- P2 (0.0.17.0 persistent, radio present from boot) removes (c) as a variable.
+- Both need Pavel: the click, and for P2 the tier-3 persistence yes.
