@@ -68,6 +68,37 @@ class ReadOnlySMC:
         return getattr(self._ep, name)
 
 
+# PMU NVMEM cells (Asahi t8103.dtsi nub_spmi pmic@f, fixed layout): read-only, informational for
+# the RTC read path (PWR2) and the power-off contract (does a watchdog reset count as a panic?).
+PMU_CELLS = {
+    "boot_stage": (0x9f01, 1),
+    "error_counts": (0x9f02, 1),   # bits 0-3 boot_error_count, 4-7 panic_count
+    "boot_error_stage": (0x9f03, 1),
+    "shutdown_flag_byte": (0x9f0f, 1),  # bit 3 = shutdown_flag
+    "pm_setting": (0xd001, 1),
+    "rtc_offset": (0xd100, 6),
+}
+
+
+def rtc_seconds(clkm_le6, offset_le6):
+    """Asahi rtc-macsmc: seconds = sign_extend48(CLKM + offset) >> 15."""
+    v = (int.from_bytes(clkm_le6, "little") + int.from_bytes(offset_le6, "little")) & ((1 << 48) - 1)
+    if v & (1 << 47):
+        v -= 1 << 48
+    return v >> 15
+
+
+def pmu_cells(read):
+    """read(addr, size) -> bytes; only reads, never writes."""
+    out = {}
+    for name, (addr, size) in PMU_CELLS.items():
+        try:
+            out[name] = read(addr, size).hex()
+        except Exception as e:
+            out[name] = f"error: {e}"
+    return out
+
+
 def census(smcep, log=print):
     keys = []
     count = struct.unpack(">I", smcep.read("#KEY", 4))[0]
@@ -120,6 +151,20 @@ def run(args):
     receipt["key_count"], receipt["keys"] = census(ep)
     smc.stop()  # AP QUIESCED, then IOP QUIESCED (0x10); not shutdown
     receipt["asc_cpu_control_after"] = hex(smc.asc.CPU_CONTROL.val)
+    # PMU NVMEM over SPMI, reads only (proxyclient PMU/SPMI, MIT).
+    try:
+        from m1n1.hw.pmu import PMU  # noqa: E402
+        pmu = PMU(u)
+        receipt["pmu_adt"] = pmu.adt_path
+        receipt["pmu"] = pmu_cells(lambda a, n: pmu.spmi.read(pmu.reg, a, n))
+        clkm = next((k.get("value_hex") for k in receipt["keys"] if k["key"] == "CLKM"), None)
+        off = receipt["pmu"].get("rtc_offset", "")
+        if clkm and len(off) == 12:
+            secs = rtc_seconds(bytes.fromhex(clkm)[:6], bytes.fromhex(off))
+            receipt["rtc_unix_s"] = secs
+            receipt["host_unix_s"] = int(time.time())
+    except Exception as e:
+        receipt["pmu_error"] = str(e)
     receipt["elapsed_s"] = round(time.time() - t0, 3)
     data = json.dumps(receipt, indent=1, sort_keys=True).encode()
     Path(args.out).write_bytes(data)
@@ -163,6 +208,13 @@ def selftest():
     assert keys[0]["value_hex"] == "a230"
     assert "value_hex" not in keys[2] and "value_hex" not in keys[3]
     assert not value_allowed("MBSE", 4, 0xd0)
+    # RTC arithmetic (Asahi rtc-macsmc): 2^15 ticks per second, 48-bit sign extension
+    t = 1763340000
+    off = (t << 15) - 123456
+    assert rtc_seconds((123456).to_bytes(6, "little"), (off & ((1 << 48) - 1)).to_bytes(6, "little")) == t
+    reads = []
+    cells = pmu_cells(lambda a, n: reads.append((a, n)) or bytes(n))
+    assert cells["rtc_offset"] == "00" * 6 and (0xd100, 6) in reads and len(reads) == len(PMU_CELLS)
     print("smc_census selftest: OK")
 
 

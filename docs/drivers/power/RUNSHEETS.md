@@ -10,7 +10,15 @@ from branch `claude/driver-power-934be9` (CHANGES row PWR1-APPLESMC-V1.2):
 AppleSmc.sys `6ab09454bffc4844cbe5112d83c418f864128ab3578597809f99b36b3326ec56`,
 AppleSmc.inf `23530f3228b7727c2d17fe7f2c38202426d3cedab5631a4d2423eeb2f9d1c635`,
 applesmc.cat `a6ab528a4632840690c96179762672c0102a6fbc4e8de4d0e356e09b9b69e18a`,
-signer 35F48BAE, DriverVer 0.1.0.2. 0.1.0.0 and 0.1.0.1 are superseded (review findings:
+signer 35F48BAE, DriverVer 0.1.0.2.
+
+Images: m1n1 = the bench standard 6a9c2435 (`54c329a4`) **unchanged** for R1-R3 (SMC mailbox and
+SRAM are inside the `/arm-io` pass-through, `add_tracer(..., TraceMode.OFF)` / `map_arm_io_ranges`;
+v1 needs no IRQ route). Mu for R2/R3 = **MUSMC001** `J313_EFI-musmc001.fd`
+`9eb5958b289898536f8ee47dd51b59fe4c4477cc784207982207241bc7ae62ae` (= MUCPC001 + Device SMC0 only;
+DSDT disassembly diff adds SMC0 and removes nothing; build record
+`MUSMC001/BUILD-INFO.txt` in the Mac offload directory (path in the night report)). R1 uses the bench
+MUCPC001. Recovery for everything: bench pair 6a9c2435 + MUCPC001. 0.1.0.0 and 0.1.0.1 are superseded (review findings:
 battc IRP handed over behind KMDF, id leak, voltage-based CRITICAL, unstable tag).
 
 ---
@@ -50,6 +58,9 @@ WHY THIS HYPOTHESIS:
   `p.reboot()` from the proxyclient. If the launcher refuses because of proxy marker state:
   proxy reboot, then launch (memory: re-chainload needs a proxy reboot).
 - **Evidence.** `.local/experiments/PWR-R1/smc-census.json` (+ sha256), proxy log, launch log.
+- **Optional R1-bis (same sitting, 0 extra boots).** After the normal launch reaches SSH, do the
+  usual Windows restart (watchdog path) and run the census again at the proxy: the delta of PMU
+  `error_counts` says whether a watchdog restart is logged as a panic (PWR2 §1.2).
 - **Decides.** Key table / sizes for v1 (edit `smc_bkey_table` only if the census disagrees, with a
   RED test first), whether NTAP is already 1 (events may already flow), BCF0 layout.
 
@@ -66,19 +77,14 @@ WHY THIS HYPOTHESIS:
 
 - **Hypothesis.** With `ACPI\APPL0008` in the DSDT and AppleSmc 0.1.0.2 bound, the driver reaches
   `RTK_READY`, probes the battery keys, and Windows shows a battery whose percentage matches BUIC.
-- **Single variable.** The Mu FD (bench standard + `Include ("J313AppleSmc.asl.inc")`). The package
+- **Single variable.** The Mu FD: MUSMC001 instead of MUCPC001 (built, hash above). The package
   is staged in the previous boot and is inert without the devnode (checked).
-- **Build prerequisite (Mu owner / architect).** Copy
-  `drivers/power/applesmc/acpi/J313AppleSmc.asl.inc` into
-  `Platform/MacBookAirMid2020Pkg/AcpiTables/` and add `Include ("J313AppleSmc.asl.inc")` in
-  `Scope (\_SB)` of `DSDT.asl` next to `J313AppleInput.asl.inc`, on top of the bench-standard Mu
-  source (MUCPC001). Record the FD SHA-256. No other Mu change.
 - **Stage (previous normal boot, SSH):**
   ```powershell
   pnputil /add-driver C:\stage\PWR-SMC-0.1.0.2\AppleSmc.inf /install
   Get-PnpDevice -InstanceId 'ACPI\APPL0008*' -ErrorAction SilentlyContinue   # expect nothing
   ```
-- **Run.** Reboot with the SMC0 FD (launcher with the new `AGX_MU_FD`). Then over SSH:
+- **Run.** Reboot with MUSMC001 (`AGX_MU_FD` = `J313_EFI-musmc001.fd`, m1n1 unchanged). Then over SSH:
   ```powershell
   Get-PnpDevice -InstanceId 'ACPI\APPL0008*' | Format-List Status,Problem,Class,FriendlyName
   reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" /v SmcTelemetry
