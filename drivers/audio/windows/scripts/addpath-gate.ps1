@@ -25,31 +25,35 @@ Get-ChildItem $PackageDir -File | ForEach-Object {
 }
 
 $add = & pnputil /add-driver (Join-Path $PackageDir 'AppleAudio.inf') 2>&1
-$add | ForEach-Object { "PNPUTIL $_" }
+$add | ForEach-Object { 'PNPUTIL ' + [string]$_ }
 $oem = ($add | Select-String -Pattern '(oem\d+\.inf)' | Select-Object -First 1).Matches.Groups[1].Value
 if (-not $oem) { "GATE_FAIL no published oem inf"; exit 3 }
 
 $id = $null
 try {
     $gen = & $Devgen /add /hardwareid 'ACPI\APPL0006' 2>&1
-    $gen | ForEach-Object { "DEVGEN $_" }
+    $gen | ForEach-Object { 'DEVGEN ' + [string]$_ }
     $id = ($gen | Select-String -Pattern '(SWD\\DEVGEN\\\S+)' | Select-Object -First 1).Matches.Groups[1].Value
     if (-not $id) { "GATE_FAIL devgen gave no instance id"; exit 4 }
 
     Start-Sleep -Seconds $WaitSeconds
     $p = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleAudio\Parameters' -ErrorAction SilentlyContinue
-    $step = if ($p) { [uint32]$p.AddStep } else { 0 }
-    $st = if ($p) { [uint32]$p.AddStatus } else { 0 }
+    # REG_DWORD reads back as Int32 (0xC000000D is negative): mask, never cast to uint32.
+    $step = if ($p -and $null -ne $p.AddStep) { [int64]$p.AddStep -band 0xffffffffL } else { 0 }
+    $st = if ($p -and $null -ne $p.AddStatus) { [int64]$p.AddStatus -band 0xffffffffL } else { 0 }
     $code = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data
     $pst = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_ProblemStatus -ErrorAction SilentlyContinue).Data
     $svc = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue).Data
     $ver = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
-    "DEVNODE $id service=$svc driver=$ver problem=$code status=0x{0:x8}" -f [uint32]$pst
-    "ADDSTEP $step ADDSTATUS 0x{0:x8}" -f $st
-    if ($step -eq 999) { "GATE_PASS EvtDeviceAdd returned success (PrepareHardware may fail on a software devnode)" }
-    else { "GATE_FAIL AddStep $step" }
+    # No -f on strings that carry the instance id (SWD ids contain braces, EXP2680): hex via ToString.
+    $pstHex = if ($null -eq $pst) { 'none' } else { ([int64]$pst -band 0xffffffffL).ToString('x8') }
+    'DEVNODE ' + [string]$id + ' service=' + [string]$svc + ' driver=' + [string]$ver
+    'PREPAREHW problem=' + [string]$code + ' status=0x' + $pstHex + ' (a software devnode is expected to fail PrepareHardware at AMID)'
+    'ADDSTEP ' + [string]$step + ' ADDSTATUS 0x' + ([int64]$st).ToString('x8')
+    if ($step -eq 999) { 'GATE_PASS EvtDeviceAdd returned success' }
+    else { 'GATE_FAIL AddStep ' + [string]$step }
 }
 finally {
-    if ($id) { & $Devgen /remove $id 2>&1 | ForEach-Object { "DEVGEN_REMOVE $_" } }
-    & pnputil /delete-driver $oem /uninstall /force 2>&1 | ForEach-Object { "PNPUTIL_DEL $_" }
+    if ($id) { & $Devgen /remove $id 2>&1 | ForEach-Object { 'DEVGEN_REMOVE ' + [string]$_ } }
+    & pnputil /delete-driver $oem /uninstall /force 2>&1 | ForEach-Object { 'PNPUTIL_DEL ' + [string]$_ }
 }
