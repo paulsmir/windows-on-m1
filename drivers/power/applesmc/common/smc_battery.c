@@ -196,9 +196,9 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         o->power_state |= SMC_BATT_DISCHARGING;
     else if (o->state == SMC_CHG_CHARGING)
         o->power_state |= SMC_BATT_CHARGING;
-    if ((HAS(SMC_BK_BCF0) && V(SMC_BK_BCF0)) ||
-        (HAS(SMC_BK_BITV) && HAS(SMC_BK_B0AV) && V(SMC_BK_BITV) > 0 &&
-         V(SMC_BK_B0AV) < V(SMC_BK_BITV)))
+    /* Asahi's critical signal is BCF0 only; BITV is the design minimum, and a load sag
+     * below it must not trigger Windows' critical-battery action. */
+    if (HAS(SMC_BK_BCF0) && V(SMC_BK_BCF0))
         o->power_state |= SMC_BATT_CRITICAL;
 
     /* Rate: magnitude from the SMC, sign from the derived state (PWR1 3.2). */

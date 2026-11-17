@@ -81,3 +81,15 @@ int smc_key_info_matches(const struct smc_key_info *info, smc_u8 size, smc_u32 t
         return 0;
     return info->size == size && info->type == type;
 }
+
+int smc_type_is_integer(smc_u32 type, smc_u8 is_signed)
+{
+    smc_u32 prefix = type >> 16;
+    if (type == SMC_TYPE_FLAG || type == SMC_TYPE_HEX)
+        return 1;
+    if (prefix == ((smc_u32)'u' << 8 | 'i'))
+        return 1; /* Asahi reads B0AC/B0AP as signed whatever the declared type */
+    if (prefix == ((smc_u32)'s' << 8 | 'i'))
+        return is_signed;
+    return 0;
+}

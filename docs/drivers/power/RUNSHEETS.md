@@ -5,12 +5,13 @@ charging, never touch NVRAM / PMU NVMEM. Each run gets an `investigation/EXPERIM
 BEFORE entry (ID, UTC, hashes) from the bench owner at run time; these sheets carry the
 hypothesis, single variable, checkpoint, failure criterion and recovery.
 
-Package: `.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.1/` in this worktree, built
-from branch `claude/driver-power-934be9` (commit in CHANGES.csv row PWR1-APPLESMC-V1.1):
-AppleSmc.sys `315257614ff2ebb1d1cf702698ef212380434602c3bd36040adf6561202f11c5`,
-AppleSmc.inf `d36ff9d7b2956f48ccfa8d3ce8a04d9be5abe6e94e5d855ed39f3b4d72578547`,
-applesmc.cat `c016e3c7aea568d2152cd77a8628c0b6f58be79312f491e37434ca6783c9007e`,
-signer 35F48BAE, DriverVer 0.1.0.1. (0.1.0.0 is superseded: it polled while out of D0.)
+Package: `.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.2/` in this worktree, built
+from branch `claude/driver-power-934be9` (CHANGES row PWR1-APPLESMC-V1.2):
+AppleSmc.sys `6ab09454bffc4844cbe5112d83c418f864128ab3578597809f99b36b3326ec56`,
+AppleSmc.inf `23530f3228b7727c2d17fe7f2c38202426d3cedab5631a4d2423eeb2f9d1c635`,
+applesmc.cat `a6ab528a4632840690c96179762672c0102a6fbc4e8de4d0e356e09b9b69e18a`,
+signer 35F48BAE, DriverVer 0.1.0.2. 0.1.0.0 and 0.1.0.1 are superseded (review findings:
+battc IRP handed over behind KMDF, id leak, voltage-based CRITICAL, unstable tag).
 
 ---
 
@@ -63,7 +64,7 @@ WHY THIS HYPOTHESIS:
    proxyclient `map_hw` of `/arm-io` ranges), so the mailbox page and SRAM in SMC0 `_CRS` are
    guest-accessible without any m1n1 change.
 
-- **Hypothesis.** With `ACPI\APPL0008` in the DSDT and AppleSmc 0.1.0.1 bound, the driver reaches
+- **Hypothesis.** With `ACPI\APPL0008` in the DSDT and AppleSmc 0.1.0.2 bound, the driver reaches
   `RTK_READY`, probes the battery keys, and Windows shows a battery whose percentage matches BUIC.
 - **Single variable.** The Mu FD (bench standard + `Include ("J313AppleSmc.asl.inc")`). The package
   is staged in the previous boot and is inert without the devnode (checked).
@@ -74,7 +75,7 @@ WHY THIS HYPOTHESIS:
   source (MUCPC001). Record the FD SHA-256. No other Mu change.
 - **Stage (previous normal boot, SSH):**
   ```powershell
-  pnputil /add-driver C:\stage\PWR-SMC-0.1.0.1\AppleSmc.inf /install
+  pnputil /add-driver C:\stage\PWR-SMC-0.1.0.2\AppleSmc.inf /install
   Get-PnpDevice -InstanceId 'ACPI\APPL0008*' -ErrorAction SilentlyContinue   # expect nothing
   ```
 - **Run.** Reboot with the SMC0 FD (launcher with the new `AGX_MU_FD`). Then over SSH:

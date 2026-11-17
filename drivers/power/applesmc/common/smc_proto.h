@@ -143,6 +143,7 @@ void smc_key_info_decode(const smc_u8 buf[6], struct smc_key_info *info);
 struct smc_ids {
     smc_u8 next;
     smc_u16 outstanding; /* bitmap */
+    smc_u16 timed_out;   /* outstanding ids whose command timed out */
 };
 int smc_id_alloc(struct smc_ids *ids, smc_u8 *id); /* 0 when all 16 are outstanding */
 void smc_id_release(struct smc_ids *ids, smc_u8 id);

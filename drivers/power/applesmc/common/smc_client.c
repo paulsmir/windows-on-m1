@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Polled SMC client; see smc_client.h for sources. */
 #include "smc_client.h"
+#include "smc_value.h"
 
 #define SMC_DEFAULT_TIMEOUT_US 500000u /* Asahi SMC_TIMEOUT_MS */
 #define SMC_POLL_STALL_US 20u
@@ -54,15 +55,24 @@ static int pump_one(struct smc_client *c, smc_u64 deadline)
     m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
     m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
     o.count = 0;
-    if (m1 < 0x100u && rtk_receive(&c->rtk, (smc_u8)m1, m0, &o)) {
+    if (m1 >= 0x100u)
+        c->stats.mbox_ep_high++; /* Asahi/m1n1 truncate msg1 to u8 */
+    if (rtk_receive(&c->rtk, (smc_u8)m1, m0, &o)) {
         if (smc_reply_is_notification(m0))
             push_event(c, (smc_u32)(m0 >> 32));
-        else {
+        else if (c->ids.timed_out & (1u << smc_msg_id(m0))) {
+            /* late reply of a timed-out command, wherever it arrives: free its id */
+            smc_u8 rid = smc_msg_id(m0);
+            c->stats.id_mismatch++;
+            c->ids.timed_out = (smc_u16)(c->ids.timed_out & ~(1u << rid));
+            smc_id_release(&c->ids, rid);
+        } else {
             c->reply = m0;
             c->reply_valid = 1;
         }
     }
-    flush_out(c, &o, deadline);
+    if (!flush_out(c, &o, deadline))
+        c->stats.send_dropped++;
     return 1;
 }
 
@@ -118,31 +128,48 @@ int smc_client_pop_event(struct smc_client *c, smc_u32 *id)
     return 1;
 }
 
-/* Sends one SMC command and waits for the reply carrying its id. */
+static int command_allowed(smc_u64 msg)
+{
+    smc_u8 cmd = smc_msg_cmd(msg);
+    /* Allow-list (v1 is read-only); a builder's 0 for invalid arguments is refused too. */
+    return msg != 0 && (cmd == SMC_MSG_READ_KEY || cmd == SMC_MSG_GET_KEY_INFO ||
+                        cmd == SMC_MSG_GET_KEY_BY_INDEX);
+}
+
+/* Sends one SMC command and waits for the reply carrying its id. The id is released on every
+ * path except a time-out; a timed-out id is released when its late reply arrives. */
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply)
 {
     smc_u64 deadline;
-    if (c->rtk.phase != RTK_READY)
-        return SMC_E_RESULT;
-    if (smc_msg_is_write(msg) && !smc_policy_allows(c->policy, smc_msg_arg(msg)))
-        return SMC_E_POLICY; /* defence in depth: builders already refuse */
+    if (c->rtk.phase != RTK_READY || !command_allowed(msg)) {
+        smc_id_release(&c->ids, id);
+        return c->rtk.phase != RTK_READY ? SMC_E_RESULT : SMC_E_POLICY;
+    }
     deadline = now(c) + c->cmd_timeout_us;
     c->reply_valid = 0;
     c->stats.commands++;
     if (!mbox_send(c, (smc_u8)SMC_ENDPOINT, msg, deadline))
         goto timeout;
     for (;;) {
-        if (c->rtk.phase == RTK_FAULT)
+        if (c->rtk.phase == RTK_FAULT) {
+            smc_id_release(&c->ids, id);
             return SMC_E_RESULT;
+        }
         if (c->reply_valid) {
+            smc_u8 rid = smc_msg_id(c->reply);
             c->reply_valid = 0;
-            if (smc_msg_id(c->reply) == id) {
+            if (rid == id) {
                 *reply = c->reply;
                 smc_id_release(&c->ids, id);
                 c->consecutive_timeouts = 0;
                 return SMC_OK;
             }
-            c->stats.id_mismatch++; /* late reply of a timed-out command */
+            /* late reply of a timed-out command: its id becomes reusable now */
+            c->stats.id_mismatch++;
+            if (c->ids.timed_out & (1u << rid)) {
+                c->ids.timed_out = (smc_u16)(c->ids.timed_out & ~(1u << rid));
+                smc_id_release(&c->ids, rid);
+            }
         }
         if (now(c) >= deadline)
             goto timeout;
@@ -151,10 +178,20 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
     }
 timeout:
     /* The id stays outstanding so a late reply can never match a new command. */
+    c->ids.timed_out = (smc_u16)(c->ids.timed_out | (1u << id));
     c->stats.timeouts++;
     if (++c->consecutive_timeouts >= SMC_MAX_CONSECUTIVE_TIMEOUTS)
         rtk_timeout(&c->rtk);
     return SMC_E_RESULT;
+}
+
+/* No free id means 16 replies never came back: the session is not trustworthy. */
+static int alloc_id(struct smc_client *c, smc_u8 *id)
+{
+    if (smc_id_alloc(&c->ids, id))
+        return 1;
+    rtk_timeout(&c->rtk);
+    return 0;
 }
 
 enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, smc_u32 size)
@@ -164,7 +201,7 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
     enum smc_status st;
     if (!buf || !size || size > SMC_MAX_DATA)
         return SMC_E_INVAL;
-    if (!smc_id_alloc(&c->ids, &id))
+    if (!alloc_id(c, &id))
         return SMC_E_ID;
     msg = smc_msg_read(id, key, size);
     st = command(c, msg, id, &reply);
@@ -184,7 +221,7 @@ enum smc_status smc_client_key_info(struct smc_client *c, smc_key key, struct sm
     smc_u8 id, b[6];
     smc_u64 reply;
     enum smc_status st;
-    if (!smc_id_alloc(&c->ids, &id))
+    if (!alloc_id(c, &id))
         return SMC_E_ID;
     st = command(c, smc_msg_key_info(id, key), id, &reply);
     if (st == SMC_OK)
@@ -235,16 +272,17 @@ enum smc_status smc_client_probe_battery(struct smc_client *c)
         const struct smc_bkey_desc *d = &smc_bkey_table[k];
         int size_ok;
         c->stats.keys_checked++;
-        if (smc_client_key_info(c, d->key, &info) != SMC_OK)
+        if (smc_client_key_info(c, d->key, &info) != SMC_OK) {
+            if (c->rtk.phase != RTK_READY)
+                return SMC_E_RESULT;
             continue; /* absent on this firmware */
-        if (c->rtk.phase != RTK_READY)
-            return SMC_E_RESULT;
+        }
         if (!(info.flags & SMC_KEYFLAG_READ) || (info.flags & SMC_KEYFLAG_FUNCTION)) {
             c->stats.keys_mismatch++;
             continue;
         }
         size_ok = d->size ? info.size == d->size : (info.size == 1 || info.size == 4);
-        if (!size_ok) {
+        if (!size_ok || !smc_type_is_integer(info.type, d->is_signed)) {
             c->stats.keys_mismatch++;
             continue;
         }

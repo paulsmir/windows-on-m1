@@ -37,6 +37,7 @@ struct smc_platform {
 struct smc_client_stats {
     smc_u32 commands, timeouts, errors, id_mismatch, mbox_full, notifications, events_dropped;
     smc_u32 keys_checked, keys_usable, keys_mismatch;
+    smc_u32 mbox_ep_high, send_dropped;
 };
 
 struct smc_client {

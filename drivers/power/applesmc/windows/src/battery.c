@@ -21,6 +21,8 @@ BOOLEAN AppleSmcBatteryRefreshLocked(PAPPLESMC_DEVICE Ctx)
 {
     struct smc_battery_view v;
     BOOLEAN changed;
+    if (!Ctx->InD0)
+        return FALSE; /* out of D0: serve the cached view, keep the tag */
     if (!Ctx->Probed || Ctx->Client.rtk.phase != RTK_READY) {
         changed = Ctx->BatteryTag != BATTERY_TAG_INVALID;
         Ctx->BatteryTag = BATTERY_TAG_INVALID;
@@ -112,7 +114,6 @@ static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
 {
     PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)Context;
     NTSTATUS status;
-    UNREFERENCED_PARAMETER(AtRate);
     *ReturnedLength = 0;
     WdfWaitLockAcquire(ctx->Lock, NULL);
     status = CheckTag(ctx, BatteryTag);
@@ -149,10 +150,18 @@ static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
         status = CopyOut(Buffer, BufferLength, &ctx->View.temperature_dK, sizeof(ULONG),
                          ReturnedLength);
         break;
-    case BatteryEstimatedTime:
-        status = CopyOut(Buffer, BufferLength, &ctx->View.estimated_time_s, sizeof(ULONG),
-                         ReturnedLength);
+    case BatteryEstimatedTime: {
+        /* AtRate != 0 asks for the time at that (negative = discharge) rate. */
+        ULONG t = ctx->View.estimated_time_s;
+        if (AtRate != 0) {
+            t = BATTERY_UNKNOWN_TIME;
+            if (AtRate < 0 && !(ctx->View.capabilities & BATTERY_CAPACITY_RELATIVE) &&
+                ctx->View.capacity != BATTERY_UNKNOWN_CAPACITY)
+                t = (ULONG)((ULONGLONG)ctx->View.capacity * 3600u / (ULONGLONG)(-(LONGLONG)AtRate));
+        }
+        status = CopyOut(Buffer, BufferLength, &t, sizeof(ULONG), ReturnedLength);
         break;
+    }
     case BatteryDeviceName: {
         WCHAR name[33];
         ULONG n = ReadStringKey(ctx, "BMDN", name, RTL_NUMBER_OF(name));
@@ -261,7 +270,8 @@ static NTSTATUS SetInformation(PVOID Context, ULONG BatteryTag,
     UNREFERENCED_PARAMETER(BatteryTag);
     UNREFERENCED_PARAMETER(Level);
     UNREFERENCED_PARAMETER(Buffer);
-    return STATUS_NOT_SUPPORTED;
+    /* Not STATUS_NOT_SUPPORTED: that value means "not a battery IOCTL" to the dispatch path. */
+    return STATUS_INVALID_DEVICE_REQUEST;
 }
 
 _Use_decl_annotations_

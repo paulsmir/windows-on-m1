@@ -93,7 +93,7 @@ static void test_reply(void)
 
 static void test_ids(void)
 {
-    struct smc_ids ids = { 1, 0 };
+    struct smc_ids ids = { 1, 0, 0 };
     smc_u8 id, seen[16] = { 0 };
     int i;
     for (i = 0; i < 16; i++) {
@@ -274,10 +274,11 @@ static void test_battery(void)
     put(&r, SMC_BK_BCF0, 1);
     smc_battery_derive(&r, &v);
     CHECK(v.power_state & SMC_BATT_CRITICAL);
+    /* a voltage sag below BITV alone is not critical (Asahi: BCF0 only) */
     base_battery(&r, 0);
     put(&r, SMC_BK_B0AV, 8999);
     smc_battery_derive(&r, &v);
-    CHECK(v.power_state & SMC_BATT_CRITICAL);
+    CHECK(!(v.power_state & SMC_BATT_CRITICAL));
 
     /* B0RM byte order chosen by the BCF0 size; unknown layout -> relative, never guessed */
     base_battery(&r, 0);
@@ -541,6 +542,70 @@ static void test_client_timeout(void)
     CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) != SMC_OK);
 }
 
+/* Review findings 2, 3, 9, 11 (RED before the fix). */
+static void test_review_fixes(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    smc_u8 b[2];
+    int i;
+    smc_u32 x;
+    /* 2: sixteen non-consecutive timeouts whose late replies arrive must not exhaust ids */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    for (i = 0; i < 40; i++) {
+        s.drop_next_reply = 1;
+        CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) != SMC_OK);
+        sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+        CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    }
+    CHECK(c.rtk.phase == RTK_READY && c.ids.outstanding == 0);
+    /* 3: a float-typed key with the right size is not used as an integer */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    for (x = 0; x < s.nkeys; x++)
+        if (s.keys[x].key == smc_key_from_str("B0AP"))
+            s.keys[x].type = smc_key_from_str("flt ");
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(!(c.battery_usable & (1u << SMC_BK_B0AP)) && (c.battery_usable & (1u << SMC_BK_B0AV)));
+    CHECK(smc_type_is_integer(SMC_TYPE_UI16, 0) && smc_type_is_integer(SMC_TYPE_HEX, 0));
+    CHECK(!smc_type_is_integer(SMC_TYPE_SI16, 0) && smc_type_is_integer(SMC_TYPE_SI16, 1));
+    CHECK(!smc_type_is_integer(SMC_TYPE_FLT, 1) && !smc_type_is_integer(SMC_TYPE_CH8, 0));
+    /* 9: a refused crashlog buffer request repeated is not a crash */
+    {
+        struct rtk_state st;
+        struct rtk_out o;
+        rtk_init(&st, SRAM_BASE, SRAM_SIZE);
+        st.phase = RTK_READY;
+        o.count = 0;
+        rtk_receive(&st, RTK_EP_CRASHLOG, (1ull << 52), &o);
+        rtk_receive(&st, RTK_EP_CRASHLOG, (1ull << 52), &o);
+        CHECK(st.phase == RTK_READY);
+        rtk_receive(&st, RTK_EP_CRASHLOG, (1ull << 52) | (1ull << 44) | (SRAM_BASE + 0x8000u), &o);
+        CHECK(st.phase == RTK_READY);
+        rtk_receive(&st, RTK_EP_CRASHLOG, (1ull << 52), &o);
+        CHECK(st.phase == RTK_FAULT && st.fault == RTK_FAULT_CRASHED);
+    }
+    /* 8: a fault in the middle of the probe is reported */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.crash_after_commands = 3;
+    CHECK(smc_client_probe_battery(&c) != SMC_OK);
+    /* 12: msg1 above 0xff is truncated like Asahi, not dropped */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.drop_next_reply = 1;
+    smc_client_read(&c, smc_key_from_str("BUIC"), b, 1);
+    sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+    s.i2a1[(s.i2a_head + s.i2a_count - 1) % SIM_Q] |= 0x100u;
+    smc_client_service(&c, 4);
+    CHECK(c.stats.mbox_ep_high == 1 && c.stats.id_mismatch == 1 && c.ids.outstanding == 0);
+}
+
 int main(void)
 {
     test_keys();
@@ -557,6 +622,7 @@ int main(void)
     test_client_battery(1);
     test_client_battery(0);
     test_client_timeout();
+    test_review_fixes();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

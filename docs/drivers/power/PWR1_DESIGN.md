@@ -144,8 +144,10 @@ Windows interfaces (end state):
   FPU), `smc_battery` (snapshot → batclass units and status flags), `smc_events` (notification
   decode → button/lid/power events). Asahi-derived constants are attributed (MIT option).
 - `windows/` KMDF glue: maps the two `_CRS` memory ranges, runs the RTKit state machine by
-  polling (no interrupt in v1), serves battery class callbacks from a cached snapshot refreshed
-  every 5 s (and on query), `BatteryClassStatusNotify` on change.
+  polling (no interrupt in v1): a 100 ms tick services the mailbox (syslog/ioreport acks), the
+  battery is refreshed every 5 s (and on query), `BatteryClassStatusNotify` on change and after
+  D0 restart; battery IOCTLs reach battc through a WDM preprocess callback (battc owns the IRP);
+  the battery tag is stable across D0 cycles.
 
 v1 is a single device (`ACPI\APPL0008`, Class=Battery) that is SMC owner and battery
 miniport at once. Missing vs end state: bus split (BUTTONS/THERMAL children), mailbox IRQ,
@@ -156,12 +158,15 @@ m1n1.
 
 - Energy: `mWh = mAh × V_nom / 1000`, `V_nom = 3800 mV × cells` (BNCB; cells 0 → fall back to
   `BATTERY_CAPACITY_RELATIVE` with `Capacity = BUIC`, full = 100).
+- Key use requires GET_KEY_INFO: readable, not FUNCTION, expected size, integer-like type (uiNN,
+  siNN for signed keys, flag, hex_); a `flt `/`ch8*` key of the same size is not used.
 - `Rate`: magnitude from B0AP (mW) — or `|B0AC| × B0AV / 1000` when B0AP is absent — and the
   sign from the derived state: discharging → negative, charging → positive, else 0. This keeps
   the Windows sign right whatever sign convention the SMC uses (to be observed in PWR-R2).
 - `PowerState`: ON_LINE ⇔ CHIS ≠ 0 (fallback CHCE); CHARGING / DISCHARGING per the Asahi
   status order (CH0R inhibit → discharging; no charger → discharging; full → neither;
-  CHNC flags → not charging; else charging); CRITICAL ⇔ BCF0 ≠ 0 or voltage < BITV.
+  CHNC flags → not charging; else charging); CRITICAL ⇔ BCF0 ≠ 0 (Asahi's only signal; a load
+  sag below BITV must not trigger Windows' critical action).
 - Temperature: B0AT already 0.1 K → `BatteryTemperature` unchanged; 0 → unknown.
 - B0RM byte order selected by BCF0 key size (1 → LE, 4 → swap) — never guessed; unknown size
   → driver reports capacities unknown, not wrong numbers.

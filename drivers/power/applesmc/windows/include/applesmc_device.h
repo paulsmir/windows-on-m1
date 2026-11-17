@@ -15,7 +15,8 @@
 #define APPLESMC_POOL_TAG 'cmSA'
 #define APPLESMC_START_TIMEOUT_US 1000000u
 #define APPLESMC_QUIESCE_TIMEOUT_US 200000u
-#define APPLESMC_POLL_MS 5000
+#define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
+#define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
 
 typedef struct _APPLESMC_DEVICE {
     WDFDEVICE Device;
@@ -32,6 +33,8 @@ typedef struct _APPLESMC_DEVICE {
     struct smc_battery_view View;
     BOOLEAN ViewValid;
     BOOLEAN Probed;
+    BOOLEAN InD0;
+    ULONG Ticks;
     ULONG BatteryTag;          /* BATTERY_TAG_INVALID (0) while no valid reading */
     ULONG NextTag;
     NTSTATUS LastStartStatus;
@@ -58,6 +61,7 @@ EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND AppleSmcEvtSelfManagedIoSuspend;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART AppleSmcEvtSelfManagedIoRestart;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleSmcEvtIoDeviceControl;
 EVT_WDF_TIMER AppleSmcEvtPollTimer;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcWdmDeviceControl;
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);

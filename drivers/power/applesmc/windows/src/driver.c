@@ -41,6 +41,12 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDeviceSelfManagedIoSuspend = AppleSmcEvtSelfManagedIoSuspend;
     pnp.EvtDeviceSelfManagedIoRestart = AppleSmcEvtSelfManagedIoRestart;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+    /* Battery class IOCTLs go to battc as WDM IRPs before KMDF sees them (battc completes or
+     * pends them itself); everything else continues to the framework queue. */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, AppleSmcWdmDeviceControl,
+                                                         IRP_MJ_DEVICE_CONTROL, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLESMC_DEVICE);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
@@ -60,11 +66,13 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
     queue.EvtIoDeviceControl = AppleSmcEvtIoDeviceControl;
+    queue.PowerManaged = WdfFalse; /* telemetry only; never holds a power transition */
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status))
         return status;
 
-    /* One-shot passive-level timer, re-armed by its callback (SMC I/O runs at PASSIVE). */
+    /* One-shot passive-level tick, re-armed by its callback (SMC I/O runs at PASSIVE): services
+     * the mailbox every tick (syslog/ioreport acks), refreshes the battery every N ticks. */
     WDF_TIMER_CONFIG_INIT(&timer, AppleSmcEvtPollTimer);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
@@ -140,8 +148,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     smc_client_init(&ctx->Client, &platform, (smc_u64)ctx->SramPhysical.QuadPart,
                     (smc_u64)ctx->SramLength);
     ctx->Probed = FALSE;
-    ctx->ViewValid = FALSE;
-    ctx->BatteryTag = BATTERY_TAG_INVALID;
+    ctx->InD0 = TRUE;
+    /* The battery tag survives D0 cycles (same battery); it is dropped only when a read fails. */
     if (smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US) != SMC_OK) {
         ctx->LastStartStatus = STATUS_IO_TIMEOUT;
     } else if (smc_client_probe_battery(&ctx->Client) != SMC_OK) {
@@ -166,7 +174,7 @@ NTSTATUS AppleSmcEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     if (ctx->Client.rtk.phase == RTK_READY)
         (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_TIMEOUT_US);
     ctx->Probed = FALSE;
-    ctx->BatteryTag = BATTERY_TAG_INVALID;
+    ctx->InD0 = FALSE; /* battc queries are served from the cached view until D0 */
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);
     return STATUS_SUCCESS;
@@ -179,8 +187,10 @@ NTSTATUS AppleSmcEvtSelfManagedIoInit(WDFDEVICE Device)
     NTSTATUS status = AppleSmcBatteryRegister(ctx);
     if (!NT_SUCCESS(status))
         return status;
+    WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = FALSE;
-    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_POLL_MS));
+    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_TICK_MS));
+    WdfWaitLockRelease(ctx->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -188,7 +198,9 @@ _Use_decl_annotations_
 VOID AppleSmcEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = TRUE;
+    WdfWaitLockRelease(ctx->Lock);
     WdfTimerStop(ctx->PollTimer, TRUE);
     AppleSmcBatteryUnregister(ctx);
 }
@@ -198,7 +210,9 @@ _Use_decl_annotations_
 NTSTATUS AppleSmcEvtSelfManagedIoSuspend(WDFDEVICE Device)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = TRUE;
+    WdfWaitLockRelease(ctx->Lock);
     WdfTimerStop(ctx->PollTimer, TRUE);
     return STATUS_SUCCESS;
 }
@@ -207,8 +221,15 @@ _Use_decl_annotations_
 NTSTATUS AppleSmcEvtSelfManagedIoRestart(WDFDEVICE Device)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = FALSE;
-    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_POLL_MS));
+    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_TICK_MS));
+    WdfWaitLockRelease(ctx->Lock);
+    /* Back in D0: let Windows re-query (state may have changed while suspended). */
+    WdfWaitLockAcquire(ctx->ClassLock, NULL);
+    if (ctx->ClassHandle)
+        (void)BatteryClassStatusNotify(ctx->ClassHandle);
+    WdfWaitLockRelease(ctx->ClassLock);
     return STATUS_SUCCESS;
 }
 
@@ -216,12 +237,15 @@ _Use_decl_annotations_
 VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice((WDFDEVICE)WdfTimerGetParentObject(Timer));
-    BOOLEAN notify;
+    BOOLEAN notify = FALSE;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     if (ctx->Client.rtk.phase == RTK_READY)
-        smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks between polls */
-    notify = AppleSmcBatteryRefreshLocked(ctx);
+        smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks */
+    if (++ctx->Ticks >= APPLESMC_POLL_TICKS) {
+        ctx->Ticks = 0;
+        notify = AppleSmcBatteryRefreshLocked(ctx);
+    }
     WdfWaitLockRelease(ctx->Lock);
 
     if (notify) {
@@ -230,8 +254,29 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
             (void)BatteryClassStatusNotify(ctx->ClassHandle);
         WdfWaitLockRelease(ctx->ClassLock);
     }
+    WdfWaitLockAcquire(ctx->Lock, NULL);
     if (!ctx->PollStop)
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_POLL_MS));
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_TICK_MS));
+    WdfWaitLockRelease(ctx->Lock);
+}
+
+_Use_decl_annotations_
+NTSTATUS AppleSmcWdmDeviceControl(WDFDEVICE Device, PIRP Irp)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    if (stack->Parameters.DeviceIoControl.IoControlCode != IOCTL_APPLESMC_TELEMETRY) {
+        WdfWaitLockAcquire(ctx->ClassLock, NULL);
+        if (ctx->ClassHandle)
+            status = BatteryClassIoctl(ctx->ClassHandle, Irp);
+        WdfWaitLockRelease(ctx->ClassLock);
+        if (status != STATUS_NOT_SUPPORTED)
+            return status; /* battc completed or pended the IRP */
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 }
 
 _Use_decl_annotations_
@@ -239,7 +284,7 @@ VOID AppleSmcEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
                                 size_t InputLength, ULONG IoControlCode)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(WdfIoQueueGetDevice(Queue));
-    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    NTSTATUS status;
     UNREFERENCED_PARAMETER(InputLength);
 
     if (IoControlCode == IOCTL_APPLESMC_TELEMETRY) {
@@ -260,12 +305,5 @@ VOID AppleSmcEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         return;
     }
 
-    /* Battery class IOCTLs: the class driver completes the IRP itself when it handles it
-     * (battery class miniport contract); only STATUS_NOT_SUPPORTED comes back to us. */
-    WdfWaitLockAcquire(ctx->ClassLock, NULL);
-    if (ctx->ClassHandle)
-        status = BatteryClassIoctl(ctx->ClassHandle, WdfRequestWdmGetIrp(Request));
-    WdfWaitLockRelease(ctx->ClassLock);
-    if (status == STATUS_NOT_SUPPORTED)
-        WdfRequestComplete(Request, status);
+    WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
 }

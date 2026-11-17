@@ -195,8 +195,11 @@ static void system_rx(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_ou
         }
         if (!s->crashlog_iova) {
             /* First CRASH-type message is the buffer request; any later one is a crash. */
-            s->crashlog_iova = BUF_IOVA(msg) ? BUF_IOVA(msg) : 1ull;
+            /* Asahi keys crash detection on an accepted buffer: a refused request may be
+             * repeated and is not a crash. */
             buffer_request(s, BUF_IOVA(msg), BUF_SIZE(msg), RTK_F_CRASHLOG_BUF);
+            if (s->flags & RTK_F_CRASHLOG_BUF)
+                s->crashlog_iova = BUF_IOVA(msg);
             return;
         }
         fault(s, RTK_FAULT_CRASHED);
