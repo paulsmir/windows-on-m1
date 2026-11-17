@@ -69,6 +69,7 @@ typedef struct bcmbt_policy {
      * controller and the commands admitted to it since; a refusal echoes the difference */
     uint8_t ncmd_last, sent_since;
     uint32_t ev_gen;              /* Command Complete/Status events seen (credit epochs) */
+    uint32_t scan_en_req[4];      /* Write_Scan_Enable requests by value (receipt, 0.0.12.0) */
     bcmbt_conn conn;              /* pending incoming connection requests (bcmbt_conn.h) */
 } bcmbt_policy;
 uint8_t bcmbt_policy_credit(const bcmbt_policy *p);

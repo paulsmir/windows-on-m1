@@ -448,7 +448,11 @@ int bcmbt_d2h_validate(uint8_t type, const uint8_t *pkt, uint32_t len)
     if (type == BTHX_TYPE_EVENT)
         return (len >= 2 && (uint32_t)pkt[1] + 2u == len) ? BCMBT_OK : BCMBT_E_PROTO;
     if (type == BTHX_TYPE_ACL)
+        /* 0.0.12.0: the whole packet must fit the reader's buffer.  BthMini reads ACL
+         * with 5 + MaxAclTransferInSize bytes (ReadAclMaxLength 1029, EXP2587), so a packet
+         * longer than BCMBT_MAX_ACL_IN could never be read and would block every later
+         * one; it is rejected here (counted, dropped) instead. */
         return (len >= 4 && (uint32_t)bcmbt_get16(pkt + 2) + 4u == len &&
-                len - 4u <= BCMBT_MAX_ACL_IN) ? BCMBT_OK : BCMBT_E_PROTO;
+                len <= BCMBT_MAX_ACL_IN) ? BCMBT_OK : BCMBT_E_PROTO;
     return BCMBT_E_PROTO;
 }

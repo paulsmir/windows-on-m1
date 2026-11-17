@@ -106,6 +106,13 @@ class Package(unittest.TestCase):
         self.assertIn("bcmbt_policy_power_reset(&ctx->Policy)", src)
         proj = (BT / "windows/AppleBcmBt.vcxproj").read_text()
         self.assertIn("bcmbt_conn.c", proj)
+        # 0.0.12.0: ACL data is never passed to the policy (commands only) and is receipted
+        # as packet counts; an oversize D2H ACL packet is counted and dropped
+        self.assertLess(w.index("if (type == BTHX_TYPE_COMMAND) {"), w.index("bcmbt_policy_check("))
+        self.assertEqual(w.count("bcmbt_policy_check("), 1)
+        self.assertIn("BCMBT_XFER_ACL_H2D", w)
+        self.assertIn("InterlockedIncrement(&Ctx->AclRxOversize)", src)
+        self.assertNotRegex(src, r'BtReceiptBin\([^;]*(AclFifo|p->Data|Pkt\[)')
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)

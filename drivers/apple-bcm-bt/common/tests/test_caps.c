@@ -80,6 +80,21 @@ int main(void)
         }
         CHECK(c.bdaddr_reads == 3 && c.bdaddr_same == 1 && c.bdaddr_diff == 1 && c.updates == 0);
     }
+    /* buffer sizes: controller replies and the stack's Host_Buffer_Size (0.0.12.0) */
+    {
+        static const uint8_t rb[7] = { 0xfd, 0x03, 0x40, 0x08, 0x00, 0x01, 0x00 };   /* 1021, 8 */
+        static const uint8_t lb[3] = { 0xfb, 0x00, 0x0f };                           /* 251, 15 */
+        uint8_t hb[10] = { 0x33, 0x0c, 7, 0xfc, 0x03, 0xff, 0x14, 0x00, 0x00, 0x00 }; /* 1020, 20 */
+        bcmbt_caps_init(&c);
+        CHECK(cc(&c, 0x1005, 0, rb, 6) == 0 && cc(&c, 0x1005, 1, rb, 7) == 0 && !c.have_ctl_buf);
+        CHECK(cc(&c, 0x1005, 0, rb, 7) == 1 && c.have_ctl_buf && c.ctl_acl_len == 1021 && c.ctl_acl_pkts == 8);
+        CHECK(cc(&c, 0x2002, 0, lb, 2) == 0);
+        CHECK(cc(&c, 0x2002, 0, lb, 3) == 1 && c.have_le_buf && c.le_acl_len == 251 && c.le_acl_pkts == 15);
+        CHECK(bcmbt_caps_command(&c, hb, 9) == 0 && !c.have_host_buf);
+        CHECK(bcmbt_caps_command(&c, hb, 10) == 1 && c.host_acl_len == 1020 && c.host_acl_pkts == 20);
+        hb[0] = 0x31;
+        CHECK(bcmbt_caps_command(&c, hb, 10) == 0);
+    }
     printf("bcmbt_caps: all tests passed\n");
     return 0;
 }

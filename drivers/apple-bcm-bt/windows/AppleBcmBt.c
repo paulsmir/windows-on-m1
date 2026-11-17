@@ -39,7 +39,7 @@
 #include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.11.0"
+#define BT_VERSION_STR L"0.0.12.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -100,8 +100,9 @@ typedef struct BT_DEV {
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
     volatile LONG RefusalDropped;
+    volatile LONG AclRxOversize;   /* D2H ACL packet > MaxAclTransferInSize: dropped (0.0.12.0) */
     volatile LONG CmdSendFailed;   /* admitted command, BtSend failed: credit given back (0.0.11.0) */  /* refusal decided but EvFifo full: WRITE_HCI failed, not logged */
-    ULONG LogHash, LogRuns, LogWrites, LogSkips;   /* receipt writer: change detection (work item) */
+    ULONG LogHash, LogRuns, LogWrites, LogSkips, LogAclTx, LogAclRx;   /* receipt writer: change detection (work item) */
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
@@ -899,6 +900,10 @@ static ULONG BtService(_In_ PBT_DEV Ctx, _In_opt_ BT_DELIVER Deliver, _In_opt_ P
                     }
                 } else if (t) {
                     InterlockedIncrement(&Ctx->Bad);
+                    /* 0.0.12.0: an ACL packet longer than the reader can take is dropped
+                     * here (it would otherwise block the ACL FIFO for good) */
+                    if (t == BTHX_TYPE_ACL && ev.len > BCMBT_MAX_ACL_IN)
+                        InterlockedIncrement(&Ctx->AclRxOversize);
                 }
             } else if (ev.kind == BCMBT_EV_BAD) {
                 InterlockedIncrement(&Ctx->Bad);
@@ -1372,6 +1377,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
                 }
             } else if (pc == 1) {
                 epoch = bcmbt_policy_credit_epoch(&ctx->Policy);
+                (VOID)bcmbt_caps_command(&ctx->Caps, pkt, len);   /* Host_Buffer_Size sizes */
                 bcmbt_cmdlog_sent(&ctx->CmdLog, bcmbt_get16(pkt));
             }
             WdfSpinLockRelease(ctx->Lock);
@@ -1685,17 +1691,30 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     bcmbt_caps caps;
     WCHAR name[24];
     unsigned i;
-    ULONG h, refused, dropped;
+    ULONG h, refused, dropped, scanEn[4];
     WdfSpinLockAcquire(Ctx->Lock);
     snap = Ctx->CmdLog;
     caps = Ctx->Caps;
     refused = Ctx->Policy.refused;
+    for (i = 0; i < 4; i++)
+        scanEn[i] = Ctx->Policy.scan_en_req[i];
     WdfSpinLockRelease(Ctx->Lock);
     dropped = (ULONG)InterlockedCompareExchange(&Ctx->RefusalDropped, 0, 0);
     h = BtHashBytes(2166136261u, &snap, sizeof(snap));
     h = BtHashBytes(h, &caps, sizeof(caps));
     h = BtHashBytes(h, &refused, sizeof(refused));
     h = BtHashBytes(h, &dropped, sizeof(dropped));
+    h = BtHashBytes(h, scanEn, sizeof(scanEn));
+    {   /* 0.0.12.0: ACL packet counters readable while a link is up (counts only, two
+         * values, written only when they moved) */
+        ULONG tx = (ULONG)Ctx->AclTx, rx = (ULONG)Ctx->AclRx;
+        if (Force || tx != Ctx->LogAclTx || rx != Ctx->LogAclRx) {
+            Ctx->LogAclTx = tx;
+            Ctx->LogAclRx = rx;
+            BtReceipt(Ctx->Device, L"AclTx", tx);
+            BtReceipt(Ctx->Device, L"AclRx", rx);
+        }
+    }
     Ctx->LogRuns++;
     if (!Force && h == Ctx->LogHash && (Ctx->LogRuns % 30u) != 0) {
         Ctx->LogSkips++;
@@ -1706,6 +1725,24 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     BtReceipt(Ctx->Device, L"LogWrites", Ctx->LogWrites);
     BtReceipt(Ctx->Device, L"LogSkips", Ctx->LogSkips);
     BtReceipt(Ctx->Device, L"PolicyRefusalDropped", dropped);
+    /* 0.0.12.0: Write_Scan_Enable values the stack asked for (0 none, 1 inquiry scan,
+     * 2 page scan, 3 both), admitted or refused; buffer sizes for the ACL path */
+    BtReceipt(Ctx->Device, L"ScanEnableReq0", scanEn[0]);
+    BtReceipt(Ctx->Device, L"ScanEnableReq1", scanEn[1]);
+    BtReceipt(Ctx->Device, L"ScanEnableReq2", scanEn[2]);
+    BtReceipt(Ctx->Device, L"ScanEnableReq3", scanEn[3]);
+    if (caps.have_ctl_buf) {
+        BtReceipt(Ctx->Device, L"CtlAclLen", caps.ctl_acl_len);
+        BtReceipt(Ctx->Device, L"CtlAclPkts", caps.ctl_acl_pkts);
+    }
+    if (caps.have_le_buf) {
+        BtReceipt(Ctx->Device, L"CtlLeAclLen", caps.le_acl_len);
+        BtReceipt(Ctx->Device, L"CtlLeAclPkts", caps.le_acl_pkts);
+    }
+    if (caps.have_host_buf) {
+        BtReceipt(Ctx->Device, L"HostAclLen", caps.host_acl_len);
+        BtReceipt(Ctx->Device, L"HostAclPkts", caps.host_acl_pkts);
+    }
     BtReceipt(Ctx->Device, L"CapsUpdates", caps.updates);
     /* BthMini 18 lead: does the stack read back the address set at setup (same fixed
      * platform address every start)?  Counts only. */
@@ -1772,6 +1809,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     bcmbt_policy_power_reset(&ctx->Policy);
     WdfSpinLockRelease(ctx->Lock);
     BtReceipt(Device, L"CmdSendFailed", (ULONG)ctx->CmdSendFailed);
+    BtReceipt(Device, L"AclRxOversize", (ULONG)ctx->AclRxOversize);
     BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
     BtReceipt(Device, L"NotReadyWrites", (ULONG)ctx->NotReady);
     BtReceipt(Device, L"RxBackpressure", (ULONG)ctx->Backpressure);

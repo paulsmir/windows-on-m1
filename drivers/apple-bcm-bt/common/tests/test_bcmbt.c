@@ -618,6 +618,24 @@ static void test_bthx(void)
         CHECK(bcmbt_d2h_validate(BTHX_TYPE_ACL, acl, 7) == BCMBT_E_PROTO);
         CHECK(bcmbt_d2h_validate(3, acl, 8) == BCMBT_E_PROTO);
     }
+    {
+        /* 0.0.12.0: an ACL packet is accepted only if the whole packet fits a
+         * 5 + BCMBT_MAX_ACL_IN read (what BthMini uses); one byte more is rejected at
+         * validation, so it can never sit unreadable at the head of the FIFO */
+        static uint8_t big[BCMBT_HCI_MAX_ACL], rd[5 + BCMBT_MAX_ACL_IN];
+        uint32_t len = BCMBT_MAX_ACL_IN;                      /* 4 + 1020 */
+        memset(big, 0, sizeof(big));
+        bcmbt_put16(big + 2, (uint16_t)(len - 4u));
+        CHECK(bcmbt_d2h_validate(BTHX_TYPE_ACL, big, len) == BCMBT_OK);
+        CHECK(bthx_read_fill(rd, sizeof(rd), BTHX_TYPE_ACL, big, len) == (int)(5u + len));
+        len = BCMBT_MAX_ACL_IN + 1u;
+        bcmbt_put16(big + 2, (uint16_t)(len - 4u));
+        CHECK(bcmbt_d2h_validate(BTHX_TYPE_ACL, big, len) == BCMBT_E_PROTO);
+        CHECK(bthx_read_fill(rd, sizeof(rd), BTHX_TYPE_ACL, big, len) == BCMBT_E_TOOBIG);
+        len = BCMBT_HCI_MAX_ACL;
+        bcmbt_put16(big + 2, (uint16_t)(len - 4u));
+        CHECK(bcmbt_d2h_validate(BTHX_TYPE_ACL, big, len) == BCMBT_E_PROTO);
+    }
 }
 
 static void test_bdaddr(void)

@@ -562,6 +562,38 @@ int main(void)
         }
     }
 
+    /* 8 (0.0.12.0, B7 walk-through): refusal event types, 0x0C35, scan-enable histogram */
+    {
+        bcmbt_policy q;
+        static const uint8_t two[1] = { 2 };
+        /* Command Status only for commands that complete with a later event */
+        static const uint16_t is_st[] = { 0x0401, 0x0405, 0x0406, 0x0409, 0x040a, 0x0411, 0x0413, 0x0419,
+                                          0x041b, 0x0428, 0x043d, 0x0803, 0x0804, 0x0807, 0x080b, 0x200d,
+                                          0x2019, 0x2025, 0x2026, 0x2043 };
+        static const uint16_t is_cc[] = { 0x0402, 0x0408, 0x040b, 0x040c, 0x041a, 0x042b, 0x042c, 0x0809,
+                                          0x080d, 0x0811, 0x0c1a, 0x0c28, 0x0c37, 0x1405, 0x1408, 0x2006,
+                                          0x200a, 0x200c, 0x2022, 0xfc01 };
+        for (i = 0; i < sizeof(is_st) / sizeof(is_st[0]); i++)
+            CHECK(bcmbt_policy_refusal_is_status(is_st[i]));
+        for (i = 0; i < sizeof(is_cc) / sizeof(is_cc[0]); i++)
+            CHECK(!bcmbt_policy_refusal_is_status(is_cc[i]));
+        /* tier 3 refuses Sniff Mode with a Command Status, Write LSTO with a Command Complete */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        CHECK(run(&q, 0x0803, params, 10, r, &rl) == 0 && r[0] == 0x0f && r[2] == 0x0c);
+        CHECK(run(&q, 0x0c37, params, 4, r, &rl) == 0 && r[0] == 0x0e && r[5] == 0x0c);
+        /* Host_Number_Of_Completed_Packets: tier 3 only, and it holds no command credit */
+        CHECK(bcmbt_policy_credit(&q) == 1);
+        CHECK(run(&q, 0x0c35, params, 5, r, &rl) == 1 && bcmbt_policy_credit(&q) == 1);
+        CHECK(run(&q, 0x1001, NULL, 0, r, &rl) == 1 && bcmbt_policy_credit(&q) == 0);
+        bcmbt_policy_init(&q, BCMBT_POLICY_DISCOVERY, 0);
+        CHECK(run(&q, 0x0c35, params, 5, r, &rl) == 0);
+        /* Write_Scan_Enable requests by value, admitted or refused */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        run(&q, 0x0c1a, zero, 1, r, &rl); run(&q, 0x0c1a, two, 1, r, &rl);
+        run(&q, 0x0c1a, three, 1, r, &rl); run(&q, 0x0c1a, three, 1, r, &rl);
+        CHECK(q.scan_en_req[0] == 1 && q.scan_en_req[1] == 0 && q.scan_en_req[2] == 1 && q.scan_en_req[3] == 2);
+    }
+
     /* 4: OPEN passes everything */
     bcmbt_policy_init(&p, BCMBT_POLICY_OPEN, 0);
     CHECK(run(&p, 0x0401, params, 5, r, &rl) == 1);

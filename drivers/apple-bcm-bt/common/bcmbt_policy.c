@@ -175,6 +175,12 @@ static const bcmbt_allow allow_pairing[] = {
      * 0x0060 = 0x0C60): SSP passkey entry keypress notifications to the peer during a
      * pairing exchange */
     { OP(0x03, 0x0060), BCMBT_ALLOW, "SendKeypressNotification" },
+    /* 0.0.12.0 (B7 walk-through): host-to-controller flow control accounting for received
+     * ACL data.  Tier 1 admits Set_Controller_To_Host_Flow_Control (0x0C31); a stack that
+     * enables it must send this for every received packet or the controller stops sending
+     * data.  EXP2598 shows BthPort sends Host_Buffer_Size but not 0x0C31, so this is not
+     * expected; it has no Command Complete and holds no command credit. */
+    { OP(0x03, 0x0035), BCMBT_ALLOW, "HostNumberOfCompletedPackets" },
     /* Status group, read of a connection's key size (0.0.9.0, review before B7): a host
      * checks it after encryption is enabled (key-size downgrade defence); refusing it
      * could make the stack drop a just-paired link.  Hypothesis from the command's name
@@ -232,20 +238,33 @@ const bcmbt_allow *bcmbt_policy_allow_list(size_t *count)
     return allow;
 }
 
-/* Refusal event: Link Control commands and the LE commands that start a procedure answer
- * with Command Status; everything else with Command Complete.  (Inference from the SDK
- * command names; a host treats either with a non-zero status as the command's failure.) */
+/* Refusal event (0.0.12.0): a command that the controller answers with Command Status
+ * (it starts a procedure and completes with a later event) is refused with Command Status,
+ * every other one with Command Complete.  The list is the Core specification's as recalled
+ * (not on this host, UNVERIFIED): until 0.0.11.0 the whole Link Control group was treated
+ * as Command Status and Link Policy as Command Complete, wrong for the cancels/replies and
+ * for Sniff/QoS/Switch Role, which the stack may send at the pairing tier. */
 int bcmbt_policy_refusal_is_status(uint16_t op)
 {
-    static const uint16_t le_status[] = {
+    static const uint16_t st[] = {
+        /* Link Control */
+        OP(0x01, 0x0001), OP(0x01, 0x0005), OP(0x01, 0x0006), OP(0x01, 0x0007), OP(0x01, 0x0009),
+        OP(0x01, 0x000A), OP(0x01, 0x000F), OP(0x01, 0x0011), OP(0x01, 0x0013), OP(0x01, 0x0015),
+        OP(0x01, 0x0017), OP(0x01, 0x0019), OP(0x01, 0x001B), OP(0x01, 0x001C), OP(0x01, 0x001D),
+        OP(0x01, 0x001F), OP(0x01, 0x0028), OP(0x01, 0x0029), OP(0x01, 0x002A), OP(0x01, 0x003D),
+        OP(0x01, 0x003E), OP(0x01, 0x003F), OP(0x01, 0x0043), OP(0x01, 0x0044),
+        /* Link Policy */
+        OP(0x02, 0x0001), OP(0x02, 0x0003), OP(0x02, 0x0004), OP(0x02, 0x0005), OP(0x02, 0x0006),
+        OP(0x02, 0x0007), OP(0x02, 0x000B), OP(0x02, 0x0010),
+        /* Host Controller & Baseband */
+        OP(0x03, 0x0053), OP(0x03, 0x005F),
+        /* Low Energy */
         OP(0x08, 0x000D), OP(0x08, 0x0013), OP(0x08, 0x0016), OP(0x08, 0x0019), OP(0x08, 0x0025),
         OP(0x08, 0x0026), OP(0x08, 0x0032), OP(0x08, 0x0043), OP(0x08, 0x0044),
     };
     size_t i;
-    if ((op >> 10) == 0x01)
-        return 1;
-    for (i = 0; i < sizeof(le_status) / sizeof(le_status[0]); i++)
-        if (le_status[i] == op)
+    for (i = 0; i < sizeof(st) / sizeof(st[0]); i++)
+        if (st[i] == op)
             return 1;
     return 0;
 }
@@ -426,6 +445,10 @@ static int check_inner(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     if (p->mode == BCMBT_POLICY_OPEN)
         return 1;
 
+    /* receipt: which Write_Scan_Enable values the stack asks for (0 none, 1 inquiry scan,
+     * 2 page scan, 3 both), admitted or not */
+    if (op == OP(0x03, 0x001A) && plen == 1 && pr[0] < 4u)
+        p->scan_en_req[pr[0]]++;
     a = lookup(p->mode, op);
     if (!a)
         return refuse(p, op, resp, cap, resp_len);   /* default deny, vendor range included */
@@ -465,8 +488,8 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     int r = check_inner(p, cmd, len, resp, cap, resp_len);
     if (r != 1)
         return r;
-    if (p->sent_since != 0xffu)
-        p->sent_since++;   /* one more command holding a controller credit */
+    if (p->sent_since != 0xffu && bcmbt_get16(cmd) != OP(0x03, 0x0035))
+        p->sent_since++;   /* one more command holding a controller credit (0x0C35 holds none) */
     /* admitted commands that end a pending connection request or all of them */
     if (bcmbt_get16(cmd) == OP(0x01, 0x000A) && len == 10)
         bcmbt_conn_clear(&p->conn, cmd + 3);

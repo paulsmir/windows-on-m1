@@ -130,9 +130,11 @@ int bthx_read_fill(uint8_t *out, size_t cap, uint8_t type, const uint8_t *pkt, u
  * must match, an ACL header's length must match.  BCMBT_OK or BCMBT_E_PROTO. */
 int bcmbt_d2h_validate(uint8_t type, const uint8_t *pkt, uint32_t len);
 
-/* BthX MaxAclTransferInSize (BthPort puts it in HCI_Host_Buffer_Size): the ACL payload
- * the controller may send in one packet.  The receive buffer is 1032 bytes (Linux
- * HCI_MAX_FRAME_SIZE + header); 1024 keeps the standard maximum with margin. */
+/* BthX MaxAclTransferInSize.  Measured (EXP2587): BthMini reads ACL with 5 + 1024 bytes,
+ * i.e. the value bounds the whole HCI ACL packet (header + payload) it can take; what
+ * BthPort derives from it for HCI_Host_Buffer_Size is receipted since 0.0.12.0
+ * (HostAclLen).  The device-side receive buffer is 1032 bytes (Linux HCI_MAX_FRAME_SIZE +
+ * header). */
 #define BCMBT_MAX_ACL_IN  1024u
 
 #endif
