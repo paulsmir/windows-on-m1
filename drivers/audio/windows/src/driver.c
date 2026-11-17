@@ -35,6 +35,8 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     pnp.EvtDeviceReleaseHardware = AaEvtReleaseHardware;
     pnp.EvtDeviceD0Entry = AaEvtD0Entry;
     pnp.EvtDeviceD0Exit = AaEvtD0Exit;
+    pnp.EvtDeviceD0EntryPostInterruptsEnabled = AaEvtD0EntryPostInterruptsEnabled;
+    pnp.EvtDeviceD0ExitPreInterruptsDisabled = AaEvtD0ExitPreInterruptsDisabled;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     /* ACX: must run before WdfDeviceCreate (acxdevice.h, MS docs). */
@@ -52,6 +54,8 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     ctx->CodecPage = 0xff;
+    AaFsmInit(&ctx->Fsm[AA_RT_RENDER]);
+    AaFsmInit(&ctx->Fsm[AA_RT_CAPTURE]);
     ctx->VolumeDbX100 = -2000; /* level request; the machine ceiling caps it (hp_max_db) */
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock);
@@ -73,6 +77,10 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
         WDF_OBJECT_ATTRIBUTES_INIT(&wa);
         wa.ParentObject = device;
         status = WdfWorkItemCreate(&wc, &wa, &ctx->FaultWork);
+        if (!NT_SUCCESS(status))
+            return status;
+        WDF_WORKITEM_CONFIG_INIT(&wc, AaCleanupWork);
+        status = WdfWorkItemCreate(&wc, &wa, &ctx->CleanupWork);
         if (!NT_SUCCESS(status))
             return status;
     }

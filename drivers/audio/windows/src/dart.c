@@ -168,7 +168,18 @@ VOID AaDartSuspend(_In_ PAA_DEVICE_CONTEXT Ctx)
 /* D0Entry: re-enable translation over the kept tables (no-op without tables). */
 NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    return Ctx->Dart.Raw ? DartEnable(Ctx) : STATUS_SUCCESS;
+    NTSTATUS status = Ctx->Dart.Raw ? DartEnable(Ctx) : STATUS_SUCCESS;
+    ULONG d, i;
+
+    /* After a ReleaseHardware/PrepareHardware cycle (rebalance) with a stream still
+     * open the tables were freed: map every live packet again (same IOVA slots). */
+    for (d = 0; d < AA_RT_DIRS && NT_SUCCESS(status); d++)
+        for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++) {
+            AA_RT_BUFFER *b = &Ctx->Strm[d].Packets[i];
+            if (b->Va && !b->Mapped)
+                status = AaDmaMap(Ctx, b, (enum aa_rt_dir)d, i);
+        }
+    return status;
 }
 
 /* ReleaseHardware only: translation off and the tables freed. */
@@ -183,4 +194,13 @@ VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (Ctx->Dart.Raw)
         MmFreeContiguousMemory(Ctx->Dart.Raw);
     RtlZeroMemory(&Ctx->Dart, sizeof(Ctx->Dart));
+    {
+        ULONG d, i;
+        /* No table, no mapping: live packets are mapped again by AaDartResume. */
+        for (d = 0; d < AA_RT_DIRS; d++)
+            for (i = 0; i < AA_RT_PACKETS; i++) {
+                Ctx->Strm[d].Packets[i].Mapped = FALSE;
+                Ctx->Strm[d].Packets[i].Iova = 0;
+            }
+    }
 }

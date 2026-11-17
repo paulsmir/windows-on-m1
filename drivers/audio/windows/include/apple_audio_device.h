@@ -25,6 +25,7 @@
 #include "apple_audio_codecs.h"
 #include "apple_dart.h"
 #include "apple_audio_machine.h"
+#include "apple_audio_stream_fsm.h"
 
 #define AA_POOL_TAG 'oduA'
 
@@ -71,9 +72,11 @@ typedef struct _AA_STREAM_STATE {
     BOOLEAN Running;
     ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
+    PVOID RtArray;            /* the ACX_RTPACKET array handed to ACX for these buffers */
+    BOOLEAN CleanupPending;   /* owner deleted above PASSIVE_LEVEL: AaCleanupWork finishes it */
     ULONGLONG CompletedPackets;   /* reset in Prepare only; continues across Pause -> Run */
-    BOOLEAN ResumeRunning;    /* was running when D0Exit suspended the hardware */
-    BOOLEAN Faulted;          /* ADMAC channel error: data stopped, mixer muted */
+    ULONG Rate;               /* stream rate (from the ACX format at CreateStream) */
+    BOOLEAN Faulted;          /* DPC saw an ADMAC error and stopped the data; consumed by TakeFault */
     volatile LONG ErrPending; /* ISR -> DPC: CHAN_INTSTATUS error bits */
     ULONG AdmacErrors;        /* receipt: AdmacErrTx / AdmacErrRx */
     ULONGLONG LastCompletionQpc;
@@ -107,10 +110,11 @@ typedef struct _AA_DEVICE_CONTEXT {
     /* Link (FE/BE/NCO + codec clocks) shared by both directions. */
     WDFWAITLOCK LinkLock;     /* link users, headset detection */
     ULONG LinkUsers;          /* bit per enum aa_rt_dir (logical; kept across Dx) */
-    BOOLEAN LinkSuspended;    /* D0Exit took the link hardware down; D0Entry restores it */
+    struct aa_stream_fsm Fsm[AA_RT_DIRS]; /* the only stream/power state (LinkLock) */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
     BOOLEAN JackPollEnabled;
     WDFWORKITEM FaultWork;    /* passive follow-up of an ADMAC error (mute + receipt) */
+    WDFWORKITEM CleanupWork;  /* passive stream teardown when cleanup ran above PASSIVE_LEVEL */
     ULONG SampleRate;         /* link rate while LinkUsers != 0 */
 
     /* Stream state, one stream per direction. */
@@ -130,6 +134,8 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE AaEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AaEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AaEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AaEvtD0Exit;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED AaEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED AaEvtD0ExitPreInterruptsDisabled;
 
 /* hw_exec.c */
 NTSTATUS AaRunPlan(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan);
@@ -161,13 +167,8 @@ NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx);
 
 /* headphone.c */
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG SampleRate);
-NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
-VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
-VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
-VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx);
-VOID AaHeadphoneSuspend(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaHeadphoneResume(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ enum aa_stream_event Ev);
+VOID AaStreamPowerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_stream_event Ev);
 VOID AaJackPollStop(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaJackPollStart(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_WORKITEM AaFaultWork;
@@ -177,3 +178,4 @@ EVT_WDF_TIMER AaJackPollTimer;
 /* circuit.c */
 NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
+EVT_WDF_WORKITEM AaCleanupWork;

@@ -10,6 +10,7 @@
 
 #include "apple_audio_codecs.h"
 #include "apple_audio_hw.h"
+#include "apple_audio_stream_fsm.h"
 #include "speaker_protection.h"
 #include "apple_audio_machine.h"
 #include "apple_dart.h"
@@ -1017,6 +1018,156 @@ static void TestStreamDerivations(void)
     }
 }
 
+/* ---------------------------------------------------------- stream FSM -- */
+static unsigned FsmKey(const struct aa_stream_fsm *f)
+{
+    return (((((unsigned)f->acx * 3u + f->power) * 3u + f->hw) * 2u + f->faulted) * 2u) + f->owned;
+}
+#define FSM_KEYS (3u * 3u * 3u * 2u * 2u)
+
+/* Settles with every action succeeding (fail_mask bit n: n-th action fails);
+ * checks the per-action invariants; returns the number of actions. */
+static unsigned FsmSettle(struct aa_stream_fsm *f, unsigned fail_mask, uint32_t *seq)
+{
+    unsigned n = 0;
+    uint32_t a;
+
+    while ((a = AaFsmNextAction(f)) != 0) {
+        int ok = !((fail_mask >> n) & 1u);
+        CHECK(n < 4u);
+        if (n >= 4u)
+            break;
+        if (seq)
+            seq[n] = a;
+        /* Edge preconditions. */
+        if (a == AA_ACT_PREPARE)
+            CHECK(f->hw == AA_HW_OFF && f->acx != AA_ACX_STOP && f->power != AA_PWR_DX);
+        if (a == AA_ACT_START)  /* N1: never streams before the DMA interrupt is enabled */
+            CHECK(f->hw == AA_HW_PREPARED && f->acx == AA_ACX_RUN && f->power == AA_PWR_D0 && !f->faulted);
+        if (a == AA_ACT_STOP)
+            CHECK(f->hw == AA_HW_STREAMING);
+        if (a == AA_ACT_UNPREPARE)
+            CHECK(f->hw == AA_HW_PREPARED);
+        AaFsmActionDone(f, a, ok);
+        n++;
+    }
+    /* Settled invariants. */
+    CHECK(f->hw == AaFsmDesired(f));
+    if (f->hw != AA_HW_OFF)
+        CHECK(f->power != AA_PWR_DX && f->acx != AA_ACX_STOP);
+    if (f->hw == AA_HW_STREAMING)
+        CHECK(f->power == AA_PWR_D0 && f->acx == AA_ACX_RUN && !f->faulted);
+    if (AaFsmHsDetectAllowed(f))
+        CHECK(f->hw == AA_HW_OFF);
+    return n;
+}
+
+static void TestStreamFsm(void)
+{
+    static unsigned char seen[FSM_KEYS];
+    struct aa_stream_fsm queue[FSM_KEYS], f, g;
+    unsigned head = 0, tail = 0, ev, fm, visited = 0;
+    uint32_t seq[4];
+
+    /* Exhaustive: BFS over every settled state reachable from init, every event,
+     * every action-failure pattern; invariants checked inside FsmSettle. */
+    AaFsmInit(&f);
+    seen[FsmKey(&f)] = 1;
+    queue[tail++] = f;
+    while (head < tail) {
+        struct aa_stream_fsm cur = queue[head++];
+        visited++;
+        for (ev = 0; ev < AA_EV_COUNT; ev++) {
+            for (fm = 0; fm < 4u; fm++) {
+                g = cur;
+                if (AaFsmEvent(&g, (enum aa_stream_event)ev)) {
+                    CHECK(memcmp(&g, &cur, sizeof(g)) == 0); /* refused: unchanged */
+                    continue;
+                }
+                (void)FsmSettle(&g, fm, NULL);
+                /* Teardown always reaches OFF from anywhere, failures or not. */
+                {
+                    struct aa_stream_fsm h = g;
+                    CHECK(AaFsmEvent(&h, AA_EV_RELEASE) == 0);
+                    (void)FsmSettle(&h, 0xfu, NULL);
+                    CHECK(h.hw == AA_HW_OFF);
+                    h = g;
+                    CHECK(AaFsmEvent(&h, AA_EV_D0_EXIT) == 0);
+                    (void)FsmSettle(&h, 0xfu, NULL);
+                    CHECK(h.hw == AA_HW_OFF);
+                }
+                if (!seen[FsmKey(&g)]) {
+                    seen[FsmKey(&g)] = 1;
+                    queue[tail++] = g;
+                }
+            }
+        }
+    }
+    /* Reachable settled states, counted by hand: unowned => STOP (3 power states);
+     * owned: STOP x3, PAUSE x3 + faulted in D0/D0_NOIRQ x2, RUN x3 + faulted x2 = 16. */
+    CHECK(visited == 16u);
+
+    /* Ownership. */
+    AaFsmInit(&f);
+    CHECK(AaFsmEvent(&f, AA_EV_PREPARE) != 0);              /* no owner */
+    CHECK(AaFsmEvent(&f, AA_EV_CREATE) == 0 && AaFsmEvent(&f, AA_EV_CREATE) != 0);
+
+    /* Normal life + N1 resume order. */
+    CHECK(AaFsmEvent(&f, AA_EV_D0_ENTRY) == 0 && FsmSettle(&f, 0, NULL) == 0);
+    CHECK(AaFsmEvent(&f, AA_EV_POST_IRQ_ENABLED) == 0 && FsmSettle(&f, 0, NULL) == 0);
+    CHECK(AaFsmEvent(&f, AA_EV_PREPARE) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_PREPARE);
+    CHECK(AaFsmEvent(&f, AA_EV_RUN) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_START);
+    /* N2: Run of a running stream does nothing. */
+    CHECK(AaFsmEvent(&f, AA_EV_RUN) == 0 && FsmSettle(&f, 0, NULL) == 0 && f.hw == AA_HW_STREAMING);
+    /* Sleep: stop before interrupts go, unprepare at D0Exit. */
+    CHECK(AaFsmEvent(&f, AA_EV_PRE_IRQ_DISABLE) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_STOP);
+    CHECK(AaFsmEvent(&f, AA_EV_D0_EXIT) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_UNPREPARE);
+    CHECK(f.acx == AA_ACX_RUN); /* logical state kept for the ACX restore */
+    /* N1: D0Entry prepares only; the stream starts after the interrupt is enabled. */
+    CHECK(AaFsmEvent(&f, AA_EV_D0_ENTRY) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_PREPARE);
+    CHECK(f.hw == AA_HW_PREPARED);
+    CHECK(AaFsmEvent(&f, AA_EV_POST_IRQ_ENABLED) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_START);
+    /* ACX restore Run after our restart: no second start. */
+    CHECK(AaFsmEvent(&f, AA_EV_RUN) == 0 && FsmSettle(&f, 0, NULL) == 0);
+
+    /* Fault: stop muted, stay stopped through power events, Run restarts. */
+    CHECK(AaFsmEvent(&f, AA_EV_ADMAC_ERROR) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_STOP);
+    CHECK(AaFsmEvent(&f, AA_EV_POST_IRQ_ENABLED) == 0 && FsmSettle(&f, 0, NULL) == 0 && f.hw == AA_HW_PREPARED);
+    CHECK(AaFsmEvent(&f, AA_EV_PAUSE) == 0 && FsmSettle(&f, 0, NULL) == 0);
+    CHECK(AaFsmEvent(&f, AA_EV_RUN) == 0 && FsmSettle(&f, 0, seq) == 1 && seq[0] == AA_ACT_START);
+    /* Error while not streaming is ignored. */
+    g = f;
+    CHECK(AaFsmEvent(&g, AA_EV_PAUSE) == 0 && FsmSettle(&g, 0, NULL) == 1);
+    CHECK(AaFsmEvent(&g, AA_EV_ADMAC_ERROR) == 0 && !g.faulted);
+
+    /* Failure handling: START failing faults (no retry loop), PREPARE failing refuses. */
+    g = f;
+    CHECK(AaFsmEvent(&g, AA_EV_PAUSE) == 0 && FsmSettle(&g, 0, NULL) == 1);
+    CHECK(AaFsmEvent(&g, AA_EV_RUN) == 0 && FsmSettle(&g, 1u, NULL) == 1 && g.faulted && g.hw == AA_HW_PREPARED);
+    CHECK(AaFsmEvent(&g, AA_EV_RELEASE) == 0 && FsmSettle(&g, 0, NULL) == 1 && g.hw == AA_HW_OFF);
+    CHECK(AaFsmEvent(&g, AA_EV_PREPARE) == 0 && FsmSettle(&g, 1u, NULL) == 1 && g.acx == AA_ACX_STOP && g.hw == AA_HW_OFF);
+
+    /* A failed ACX Run is followed by PAUSE (glue rule): a power cycle must not start it. */
+    g = f;
+    CHECK(AaFsmEvent(&g, AA_EV_PAUSE) == 0 && FsmSettle(&g, 0, NULL) == 1);
+    CHECK(AaFsmEvent(&g, AA_EV_RUN) == 0 && FsmSettle(&g, 1u, NULL) == 1 && g.faulted);
+    CHECK(AaFsmEvent(&g, AA_EV_PAUSE) == 0 && FsmSettle(&g, 0, NULL) == 0);
+    CHECK(AaFsmEvent(&g, AA_EV_PRE_IRQ_DISABLE) == 0 && FsmSettle(&g, 0, NULL) == 0);
+    CHECK(AaFsmEvent(&g, AA_EV_D0_EXIT) == 0 && FsmSettle(&g, 0, NULL) == 1);
+    CHECK(AaFsmEvent(&g, AA_EV_D0_ENTRY) == 0 && FsmSettle(&g, 0, NULL) == 1);
+    CHECK(AaFsmEvent(&g, AA_EV_POST_IRQ_ENABLED) == 0 && FsmSettle(&g, 0, NULL) == 0 && g.hw == AA_HW_PREPARED);
+
+    /* N5: headset detection only while capture is fully released. */
+    g = f;
+    CHECK(!AaFsmHsDetectAllowed(&g));
+    CHECK(AaFsmEvent(&g, AA_EV_PAUSE) == 0 && FsmSettle(&g, 0, NULL) == 1 && !AaFsmHsDetectAllowed(&g));
+    CHECK(AaFsmEvent(&g, AA_EV_RELEASE) == 0 && FsmSettle(&g, 0, NULL) == 1 && AaFsmHsDetectAllowed(&g));
+    /* Cleanup without Release still tears down and frees the slot. */
+    g = f;
+    CHECK(AaFsmEvent(&g, AA_EV_CLEANUP) == 0 && FsmSettle(&g, 0, NULL) == 2 && g.hw == AA_HW_OFF && !g.owned);
+    CHECK(AaFsmEvent(&g, AA_EV_CREATE) == 0);
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -1037,6 +1188,7 @@ int main(void)
     TestLinkSharingPlans();
     TestHearingSafety();
     TestStreamDerivations();
+    TestStreamFsm();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

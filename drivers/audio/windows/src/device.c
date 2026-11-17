@@ -104,7 +104,9 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
      * Translation off before the DART MMIO is unmapped. */
     if (ctx->Machine) {
         AaJackPollStop(ctx);
-        AaHeadphoneQuiesce(ctx);
+        WdfWorkItemFlush(ctx->FaultWork);
+        if (ctx->ResourcesValid)
+            AaStreamPowerEvent(ctx, AA_EV_D0_EXIT); /* idempotent: settles every direction to OFF */
         AaDartShutdown(ctx);
     }
     ctx->ResourcesValid = FALSE;
@@ -133,12 +135,28 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
     status = AaHeadphoneProbe(ctx);
     if (!NT_SUCCESS(status))
         return status;
-    /* Translation back over the kept tables, then the link/streams kept across Dx. */
+    /* Translation back over the kept tables, then re-prepare the directions ACX
+     * still holds.  Streams start only in PostInterruptsEnabled (FSM: no START
+     * without the DMA interrupt). */
     status = AaDartResume(ctx);
     if (NT_SUCCESS(status))
-        (VOID)AaHeadphoneResume(ctx);
+        AaStreamPowerEvent(ctx, AA_EV_D0_ENTRY);
     AaJackPollStart(ctx);
     return status;
+}
+
+NTSTATUS AaEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(PreviousState);
+    AaStreamPowerEvent(AaGetDeviceContext(Device), AA_EV_POST_IRQ_ENABLED); /* restart running streams */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AaEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(TargetState);
+    AaStreamPowerEvent(AaGetDeviceContext(Device), AA_EV_PRE_IRQ_DISABLE); /* stop (muted) while the IRQ still works */
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
@@ -147,10 +165,11 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
 
     UNREFERENCED_PARAMETER(TargetState);
     AaJackPollStop(ctx);
-    /* Mute codec, stop DMA and clocks; logical stream state and the RT packet
-     * mappings are kept for the ACX restore after D0Entry.  Sleep/hibernate/
-     * shutdown all pass here. */
-    AaHeadphoneSuspend(ctx);
+    WdfWorkItemFlush(ctx->FaultWork); /* no fault work runs in Dx (review N4) */
+    /* Streams were stopped in PreInterruptsDisabled; now the directions' hardware
+     * goes down.  Logical stream state and the RT packet mappings are kept for the
+     * ACX restore after D0Entry.  Sleep/hibernate/shutdown all pass here. */
+    AaStreamPowerEvent(ctx, AA_EV_D0_EXIT);
     AaDartSuspend(ctx); /* translation off (never bypass); tables kept */
     return STATUS_SUCCESS;
 }

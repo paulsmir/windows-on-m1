@@ -29,6 +29,7 @@
     <ClCompile Include="..\common\src\apple_audio_hw.c" />
     <ClCompile Include="..\common\src\apple_audio_codecs.c" />
     <ClCompile Include="..\common\src\apple_audio_machine.c" />
+    <ClCompile Include="..\common\src\apple_audio_stream_fsm.c" />
     <ClCompile Include="..\common\src\apple_dart.c" />
     <ClCompile Include="..\common\src\apple_audio_machines.generated.c" />
   </ItemGroup>

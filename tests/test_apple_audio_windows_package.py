@@ -100,16 +100,20 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertNotIn("Muted", srcs)
         self.assertNotIn("mixer_reg(", srcs.replace("plan_mixer_ramp", ""))  # only the ramp plan writes the mixer
         self.assertEqual(hp.count("MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx)"), 1)
-        run = hp[hp.index("NTSTATUS AaHeadphoneStreamRun"):hp.index("VOID AaHeadphoneStreamPause")]
-        self.assertLess(run.index("AaMcaPlanTxRun"), run.index("HpTargetDb(Ctx)"))      # after data flows
-        self.assertIn("!rx", run[run.index("HpTargetDb") - 120:run.index("HpTargetDb")])
-        pause = hp[hp.index("VOID AaHeadphoneStreamPause"):hp.index("VOID AaHeadphoneStreamRelease")]
-        self.assertLess(pause.index("AaHeadphoneMixerMute"), pause.index("AaMcaPlanTxStop"))  # mute first
+        start = hp[hp.index("static NTSTATUS HwStart"):hp.index("/* LinkLock held.  Executes")]
+        self.assertLess(start.index("AaMcaPlanTxRun"), start.index("HpTargetDb(Ctx)"))  # after data flows
+        self.assertIn("!rx", start[start.index("HpTargetDb") - 120:start.index("HpTargetDb")])
+        stop = hp[hp.index("static VOID HwStop"):hp.index("static NTSTATUS HwStart")]
+        self.assertLess(stop.index("AaHeadphoneMixerMute"), stop.index("AaMcaPlanTxStop"))  # mute first
         link = hp[hp.index("static NTSTATUS LinkAcquire"):hp.index("static VOID LinkRelease")]
-        self.assertLess(link.index("AaHeadphoneMixerMute"), link.index("plan_unmute"))      # mute before HP power
+        self.assertLess(link.index("AaHeadphoneMixerMute"), link.index("plan_unmute"))  # mute before HP power
         self.assertIn("hp_max_db", hp)
         probe = hp[hp.index("NTSTATUS AaHeadphoneProbe"):hp.index("/* ---------------------------------------------------------------- link")]
         self.assertLess(probe.index("plan_init"), probe.index("AaHeadphoneMixerMute(Ctx)"))
+        # The only path to START is the FSM executor (which issues it only with the IRQ enabled).
+        self.assertEqual(hp.count("HwStart(Ctx, Dir)"), 1)
+        settle = hp[hp.index("static NTSTATUS Settle"):hp.index("/* LinkLock held: a channel error")]
+        self.assertIn("case AA_ACT_START:", settle)
 
     def test_packet_sequence_and_dpc_race(self):
         hp = (WIN / "src" / "headphone.c").read_text()
@@ -117,38 +121,46 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # Regression: Pause -> Run reset the ACX packet counter to 0.
         self.assertNotIn("CompletedPackets = 0", ad)
         self.assertEqual("\n".join(p.read_text() for p in SOURCES).count("CompletedPackets = 0"), 1)
+        self.assertIn("Ev == AA_EV_PREPARE && Ctx->Fsm[Dir].acx == AA_ACX_STOP", hp)  # reset only Stop -> Pause
         self.assertIn("AdPushDescriptor(Ctx, S, AaRtPacketIndex(S->CompletedPackets))", ad)
         # Regression: Running was set before the descriptors were pushed, outside the lock.
-        run = hp[hp.index("NTSTATUS AaHeadphoneStreamRun"):hp.index("VOID AaHeadphoneStreamPause")]
-        locked = run[run.index("WdfSpinLockAcquire"):run.index("WdfSpinLockRelease")]
+        start = hp[hp.index("static NTSTATUS HwStart"):hp.index("/* LinkLock held.  Executes")]
+        locked = start[start.index("WdfSpinLockAcquire"):start.index("WdfSpinLockRelease")]
         self.assertIn("AaAdmacStart(Ctx, s)", locked)
         self.assertIn("s->Running = NT_SUCCESS(status)", locked)
-        pause = hp[hp.index("VOID AaHeadphoneStreamPause"):hp.index("VOID AaHeadphoneStreamRelease")]
-        self.assertLess(pause.index("s->Running = FALSE"), pause.index("AaAdmacStop"))
+        stop = hp[hp.index("static VOID HwStop"):hp.index("static NTSTATUS HwStart")]
+        self.assertLess(stop.index("s->Running = FALSE"), stop.index("AaAdmacStop"))
 
     def test_review_0160_dx_keeps_streams_and_mappings(self):
-        # #1/#4: D0Exit must not free DART tables or drop logical stream state behind ACX.
+        # #1/#4 and re-review N1: D0Exit keeps tables and logical state; streams stop before
+        # the interrupt goes and restart only after it is enabled again.
         dev = (WIN / "src" / "device.c").read_text()
-        d0exit = dev[dev.index("NTSTATUS AaEvtD0Exit"):]
+        d0exit = dev[dev.index("NTSTATUS AaEvtD0Exit("):]
         self.assertIn("AaDartSuspend(ctx)", d0exit)
         self.assertNotIn("AaDartShutdown", d0exit)
-        self.assertNotIn("AaHeadphoneQuiesce", d0exit)
-        self.assertIn("AaHeadphoneSuspend(ctx)", d0exit)
-        d0entry = dev[dev.index("NTSTATUS AaEvtD0Entry"):dev.index("NTSTATUS AaEvtD0Exit")]
+        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", d0exit)
+        self.assertIn("WdfWorkItemFlush(ctx->FaultWork)", d0exit)
+        d0entry = dev[dev.index("NTSTATUS AaEvtD0Entry("):dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled")]
         self.assertLess(d0entry.index("AaHeadphoneProbe"), d0entry.index("AaDartResume"))
-        self.assertLess(d0entry.index("AaDartResume"), d0entry.index("AaHeadphoneResume"))
-        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry")]
+        self.assertLess(d0entry.index("AaDartResume"), d0entry.index("AaStreamPowerEvent(ctx, AA_EV_D0_ENTRY)"))
+        self.assertNotIn("AA_EV_POST_IRQ_ENABLED", d0entry)
+        post = dev[dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled"):dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled")]
+        self.assertIn("AA_EV_POST_IRQ_ENABLED", post)
+        pre = dev[dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled"):dev.index("NTSTATUS AaEvtD0Exit(")]
+        self.assertIn("AA_EV_PRE_IRQ_DISABLE", pre)
+        drv = (WIN / "src" / "driver.c").read_text()
+        self.assertIn("pnp.EvtDeviceD0EntryPostInterruptsEnabled = AaEvtD0EntryPostInterruptsEnabled;", drv)
+        self.assertIn("pnp.EvtDeviceD0ExitPreInterruptsDisabled = AaEvtD0ExitPreInterruptsDisabled;", drv)
+        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry(")]
         self.assertIn("AaDartShutdown(ctx)", rel)  # tables freed only at ReleaseHardware
         dart = (WIN / "src" / "dart.c").read_text()
         susp = dart[dart.index("VOID AaDartSuspend"):dart.index("NTSTATUS AaDartResume")]
         self.assertNotIn("MmFreeContiguousMemory", susp)
         self.assertNotIn("RtlZeroMemory", susp)
-        hp = (WIN / "src" / "headphone.c").read_text()
-        susp = hp[hp.index("VOID AaHeadphoneSuspend"):hp.index("NTSTATUS AaHeadphoneResume")]
-        self.assertNotIn("Prepared = FALSE", susp)
-        self.assertNotIn("LinkUsers = 0", susp)
-        self.assertIn("ResumeRunning = TRUE", susp)
-        self.assertIn("if (Ctx->LinkSuspended)\n        return;", hp)  # release during Dx: no hardware
+        # No stream state outside the FSM.
+        srcs = "\n".join(p.read_text() for p in SOURCES)
+        for gone in ("ResumeRunning", "LinkSuspended", "->Prepared", ".Prepared"):
+            self.assertNotIn(gone, srcs)
 
     def test_review_0160_jack_timer_cannot_rearm_after_stop(self):
         hp = (WIN / "src" / "headphone.c").read_text()
@@ -169,9 +181,21 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("attr.EvtCleanupCallback = AaEvtStreamCleanup;", circ)
         rel = circ[circ.index("static NTSTATUS AaEvtStreamReleaseHardware"):circ.index("static NTSTATUS AaEvtStreamRun")]
         self.assertNotIn("Stream = NULL", rel)
-        self.assertIn("if (st->Stream != Stream || st->Packets[0].Raw || st->Packets[1].Raw)", circ)
-        free = circ[circ.index("static VOID AaEvtFreeRtPackets"):]
-        self.assertLess(free.index("if (st->Stream != Stream)"), free.index("AaDmaUnmap"))
+        self.assertIn("status = AaStreamEvent(dev, dir, AA_EV_CREATE);", circ)
+        # Re-review N3: owner tokens in the stream context; whichever of FreeRtPackets/cleanup
+        # runs first frees, the other finds the token clear; cleanup above PASSIVE is deferred.
+        free = circ[circ.index("static VOID AaEvtFreeRtPackets"):circ.index("static VOID SlotTeardown")]
+        self.assertLess(free.index("if (!sc->OwnsPackets)\n        return;"), free.index("FreeSlotPackets"))
+        self.assertLess(free.index("sc->OwnsPackets = FALSE;"), free.index("FreeSlotPackets"))
+        clean = circ[circ.index("static VOID AaEvtStreamCleanup"):circ.index("VOID AaCleanupWork")]
+        self.assertLess(clean.index("sc->OwnsPackets = FALSE;"), clean.index("SlotTeardown(dev, sc->Dir, packets)"))
+        self.assertIn("WdfWorkItemEnqueue(dev->CleanupWork)", clean)
+        tear = circ[circ.index("static VOID SlotTeardown"):circ.index("static VOID AaEvtStreamCleanup")]
+        self.assertLess(tear.index("AA_EV_RELEASE"), tear.index("FreeSlotPackets"))
+        self.assertLess(tear.index("FreeSlotPackets"), tear.index("AA_EV_CLEANUP"))
+        dart = (WIN / "src" / "dart.c").read_text()
+        resume = dart[dart.index("NTSTATUS AaDartResume"):dart.index("/* ReleaseHardware only")]
+        self.assertIn("if (b->Va && !b->Mapped)", resume)  # rebalance with an open stream: remap
 
     def test_review_0160_admac_error_stops_muted_and_counts(self):
         ad = (WIN / "src" / "admac.c").read_text()
@@ -182,8 +206,19 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("WdfWorkItemEnqueue(ctx->FaultWork)", ad)
         hp = (WIN / "src" / "headphone.c").read_text()
         work = hp[hp.index("VOID AaFaultWork"):]
-        self.assertIn("AaHeadphoneMixerMute(ctx)", work)
+        # Re-review N4: the fault becomes an FSM event under LinkLock (mute via the STOP action).
+        self.assertIn("WdfWaitLockAcquire(ctx->LinkLock", work)
+        self.assertIn("TakeFault(ctx,", work)
         self.assertIn('L"AdmacErrTx"', work)
+        take = hp[hp.index("static VOID TakeFault"):hp.index("/* One event for one direction")]
+        self.assertIn("AA_EV_ADMAC_ERROR", take)
+        ev = hp[hp.index("NTSTATUS AaStreamEvent"):hp.index("/* One device power event")]
+        self.assertLess(ev.index("TakeFault(Ctx, Dir)"), ev.index("AaFsmEvent(&Ctx->Fsm[Dir], Ev)"))
+
+    def test_review_0170_hsdetect_only_without_prepared_capture(self):
+        hp = (WIN / "src" / "headphone.c").read_text()
+        self.assertIn("Ctx->JackInserted && AaFsmHsDetectAllowed(&Ctx->Fsm[AA_RT_CAPTURE])", hp)
+        self.assertEqual(hp.count("HsDetect(Ctx);"), 1)
 
     def test_format_constants_have_one_source(self):
         srcs = "\n".join(p.read_text() for p in SOURCES)
@@ -223,11 +258,11 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
 
     def test_power_down_paths_quiesce(self):
         device = (WIN / "src" / "device.c").read_text()
-        d0exit = device.split("NTSTATUS AaEvtD0Exit", 1)[1]
+        d0exit = device.split("NTSTATUS AaEvtD0Exit(", 1)[1]
         # Hardware is always quiesced at D0Exit (mute, DMA, clocks); logical state is kept (review 0160).
-        self.assertIn("AaHeadphoneSuspend(ctx)", d0exit)
-        rel = device[device.index("NTSTATUS AaEvtReleaseHardware"):device.index("NTSTATUS AaEvtD0Entry")]
-        self.assertIn("AaHeadphoneQuiesce(ctx)", rel)
+        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", d0exit)
+        rel = device[device.index("NTSTATUS AaEvtReleaseHardware"):device.index("NTSTATUS AaEvtD0Entry(")]
+        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", rel)
 
 
 if __name__ == "__main__":
