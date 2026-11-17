@@ -1168,3 +1168,123 @@ Walk of every SDK-named opcode through the 0.0.15.0 policy (tier 3 and tier 1, z
 
 - **Could not size from local sources** (variable or AMP-era, no local definition): 1409 ReadLocalAMPInfo, 140A ReadLocalAMPASSOC (variable fragment), 140C GetMWSTransportLayerConfiguration (variable).  They stay status-only; none has been sent by the stack in any log.
 - Correctly status-only (checked): the advertising set 2006 2008 2009 200A 2035 2037–2040, periodic 2045–2049, 204D, 0403, 0C05, 0C0B, 0C1A, 0C22/0C2A/0C2C/0C2F/0C3A/0C3C/0C3E/0C3F/0C49/0C62/0C65/0C67/0C6A/0C6B/0C6E–0C73/0C79/0C7F/0C81 (writes and sets), 140D, 1802–1809, 201D/201E/2033/2034, and at tier 1 additionally 0C35, 0C59, 200E.
+
+---
+
+## EXP2670 PASS / EXP2676 reconnect FAIL → 0.0.16.0 (receipts)
+
+**EXP2670** (0.0.15.0, tier 3): the LE mouse paired and works; hypothesis 1 of the 0.0.15.0 sheet confirmed (2015 admitted, status 0; 2016, 2019, 2013 ×3 follow; 2017/2018 never sent; AclRx 415 = AclReadsDone 415).  A Quick-settings radio toggle disconnected it (DiscReason 0x16, local host) and it came back by itself about 30 s after the on, with no Add-device step.
+**EXP2676** (same pair, after three other boots; bench re-armed tier 3 and restarted fn1, BtStatus 20): in 4+ minutes no LE connection.  The scan ran (LeMeta02 +61 in 20 s: legacy reports), no 0x0B and no extended reports.  The stack sent no command in a 20 s window, and none of 200D/2010/2011/2027/202D in its 54 start commands.  PolicyRefused 4 (advertising side).  Pavel's mouse observation is missing.
+
+### Why no reconnect after a restart (ranked; labels: **E** evidence, **R** recall UNVERIFIED, **H** hypothesis)
+
+Correction first: **the absence of LeMeta0B says nothing about directed advertising.**  (R) A legacy ADV_DIRECT_IND addressed to our identity address arrives as an ordinary LE Advertising Report (subevent 0x02) with Event_Type 1.  Subevent 0x0B only appears when the scan uses an extended filter policy (2/3) and the target is an unresolved RPA.  0.0.16.0 counts Event_Type 1 (`LesEvt1`).
+
+1. **(a) The mouse was not advertising** — strongest.
+   - **E:** the toggle reconnect came ~30 s after the link was lost.  EXP2676 came after three boots, i.e. minutes or more after the last link.
+   - **R:** a HOGP mouse that loses its link advertises for reconnection for a limited time, possibly a short directed burst then undirected, connectable and *not* discoverable.  After that it sleeps and advertises again only on a click or move.  A dual-mode Logitech may also have gone back to its own receiver mode.
+   - **E:** the stack's behaviour is consistent with host-side matching.  No 2011 means no controller white list, so the stack can only connect after it hears and recognises an advert, as in EXP2670's pairing 200D.  The 61 reports in 20 s can all be other devices.
+   - **Split:** `LesConnNondisc`, `LesHidConnNondisc`, `LesDistinctNondisc` and `LesConnAddr*`, read before and 20–30 s after the operator clicks or moves the mouse.
+     - A new connectable, non-discoverable advertiser (HID-shaped or not) appears on the click, and the stack still sends no 200D within ~10 s → (a) excluded, go to (b)/(e)/(c).
+     - Nothing new appears → the mouse is not advertising to us (asleep or in receiver mode): (a) confirmed, and its own behaviour is the cause.
+2. **(e) The bond is not visible to the stack in this start** — new, cheap to exclude with existing receipts.
+   - **R:** BthPort keys bonds by the local radio address (registry `BTHPORT\Parameters\Keys\<local address>\<peer>`).  The local address is the one the driver sets at setup from `Parameters\BdAddr`.
+   - **E:** `bt_param_stage.py clear` removes `BdAddr`.
+   - **Split:**
+     - Existing receipts, EXP2670 vs EXP2676: `BdAddrDecision` (must be 1 both times), `BdAddrMatchesPlatform`, `StackBdAddrSame`/`StackBdAddrDiff`.
+     - Bench, counts only (no address printed): the number of peer subkeys under the current radio's Keys subkey; the BTHLE devnodes of the mouse present and started (`Get-PnpDevice -InstanceId 'BTHLE*'`, count by Status).
+     - Any difference → (e) is the cause; fix it in staging (BdAddr must survive `clear` for a paired setup).
+3. **(b) The mouse uses a resolvable private address that the stack does not resolve in this boot.**
+   - **R:** Windows resolves RPAs in the host with the bond's IRK.  No 2027/202D means the controller's resolving list is unused, which is normal for host resolution.
+   - **Split:** `LesConnPeerMask` at pairing gives the identity class.  Bit 1 = static random means a static address: (b) excluded.  Bit 0 = public also excludes it.
+   - `LesConnAddr2` rising on the click (connectable resolvable reports) with no 200D, while (e) is excluded → (b) is live.
+4. **(c) The stack's reconnect logic was not armed because of how the radio appeared.**
+   - **E:** the radio appears minutes after boot through a device restart of fn1, and the BTHLE devnodes come from the bond.
+   - **H:** that path is the same as plugging a USB radio in after boot, which reconnects paired devices normally, so it ranks below (a)/(e)/(b).
+   - **Split:**
+     - Same instance: after the toggle, `LesCreate`/`LesCreateLast` (filter policy, peer class) and `LesFromPeer` show which command reconnected and whether the last peer was heard.
+     - Cold start: `StackLastCmdMs` and `ScanOnFirstMs` show when the stack went quiet.  Devnode state is a bench read.
+     - If (a)/(e)/(b) are excluded (the advert is heard on the click, the bond is visible, a static address) and the stack still sends no 200D, (c) is the remaining cause.
+5. **(d) Something the driver reports differently at a cold start** — least likely.
+   - **E:** the start sequence equals EXP2664's up to the scan, and PolicyRefused holds advertising opcodes only.
+   - **Split:** `LesScanPrm` (scan type, filter policy, own address type) and `LesScanIntWin`, cold start vs. after the toggle; `CapsValid`; the refused set.  A difference in filter policy or own address type between the two starts would point here.
+
+### Smallest discriminating run (one variable: the operator's click, timed)
+
+Proposed for the architect, not ordered.  Package 0.0.16.0, same tier 3, same pair, cold start as in EXP2676.
+
+| Step | Action | What to read |
+|---|---|---|
+| T0 | Bench arm + fn1 restart | — |
+| T0+60 s | `ReceiptNow` n=1 | Baseline |
+| T0+70 s | Pavel clicks the mouse once and moves it; says whether its light shows Bluetooth | — |
+| T0+100 s | `ReceiptNow` n=2 | — |
+| T0+110 s | If still not connected: radio off, then on after 10 s | — |
+| T0+180 s | `ReceiptNow` n=3 | — |
+
+Read, per snapshot:
+- `ReceiptGen`, and `LogGen` = `ReceiptGen`
+- `Les*`, `StackTail*`, `StackLastCmdMs`, `ScanOnFirstMs`, `DiscReason*`
+- `BdAddrDecision` / `BdAddrMatchesPlatform`
+- The two bench counts from (e)
+
+Outcomes:
+
+| n=1 → n=2 | Verdict |
+|---|---|
+| New connectable non-discoverable advertiser and `LesCreate` +1 | Reconnect works on wake: (a) confirmed (mouse asleep) |
+| New advertiser, no `LesCreate` | (a) excluded.  `LesConnAddr2`/`LesConnPeerMask` decide (b) vs. (e)/(c) |
+| Nothing new | Mouse not advertising to us: (a) confirmed, or it is in receiver mode (Pavel's light observation) |
+
+n=3 tells how the toggle path reconnects: `LesCreateLast` filter policy, `LesWlAdd`, `LesFromPeer`.
+
+### 0.0.16.0 (commit 3f4378936, builder r21 `btbt-20261117T203731Z-r21`, RC 0, 0 errors, C6385 ×2)
+
+- unsigned `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.16.0-3f4378936/`:
+  - sys `e1edfb5ffceac9294721dc97209331b52f7b578d8084542314aaec7dc7d73b37`
+  - inf `5b34a3571f729644925d0fb9948771d764ba601d04c782ff9b1e285a67bd4803`
+  - cat `545e4cc20bd699066afc1b27e9e778e5b49d194e50e41ec0cf23e2c2be3f18e7`
+- signed (35F48BAE) `.local/experiments/BTBCM-B100-3f4378936-signed/`:
+  - sys `00283a5ae904a7eaeee0d20f0574a9cdbf53fea6ac242390273fdea1da96a565`
+  - inf as above
+  - cat `beee38e67e872a468b3b8f9d030d7edc46173bacc73fcdfdaed3c1e543385f18`
+
+**No behaviour change on the radio path.**  The policy verdicts are identical to 0.0.15.0.  The only change a stack can see is the refusal lengths below.
+
+1. **Reconnection receipts** (`bcmbt_lescan.c`, counts only).  Addresses are matched by salted 32-bit hashes kept in memory for this instance; no address, hash or advertising data is ever written.  All values are prefixed `Les`.
+
+   | Receipt | Meaning |
+   |---|---|
+   | `Reports` | Legacy + extended + directed reports |
+   | `ExtReports` / `DirectReports` / `BadReports` | Report counts by kind; bad = malformed |
+   | `Evt0..5` | ADV_IND, ADV_DIRECT_IND, ADV_SCAN_IND, ADV_NONCONN_IND, SCAN_RSP, other; extended reports are mapped from their bits |
+   | `Addr0..6` / `ConnAddr0..6` | All / connectable reports by address class: 0 public, 1 static random, 2 resolvable, 3 non-resolvable, 4 reserved, 5 controller-resolved identity, 6 other |
+   | `ConnNondisc` | Connectable report without the LE Limited/General Discoverable flag (the shape of a bonded reconnect) |
+   | `HidConnDisc` / `HidConnNondisc` / `HidOther` | Reports with UUID 0x1812 or a HID appearance |
+   | `HidAddrMask` | Address classes seen in HID reports |
+   | `Distinct`, `DistinctConn`, `DistinctNondisc`, `DistinctHid`, `DistinctOver` | Distinct advertisers (64 slots) |
+   | `WlSize`, `WlOver` | White-list size and overflow |
+   | `FromWl` / `FromCreate` / `FromPeer` / `FromPeerConn` | Reports from a white-listed peer / from the peer of the last direct create / from the peer of the last LE connection (connectable) |
+   | `ScanPrm` | Last 200B/2041: scan type \| filter policy << 8 \| own address type << 16 \| source << 24 (1 legacy, 2 extended); 0 = none |
+   | `ScanIntWin` | Interval \| window << 16 |
+   | `ScanOn` / `ScanOff` / `ScanDupLast` | Scan enable requests |
+   | `Create` / `CreateExt` / `CreateCancel` | 200D/2043 and 200E counts |
+   | `CreateLast` | Filter policy \| peer address type << 8 \| own address type << 16 \| peer class << 24 (0xFF with the white list) |
+   | `WlClear` / `WlAdd` / `WlRemove` / `WlAddMask` | White-list commands |
+   | `RlAdd` / `RlRemove` / `RlClear` / `RlEnableLast` | Resolving-list commands (0xFF = never) |
+   | `RpaTimeout`, `PrivacyMode`, `RandAddr` | Privacy-related commands |
+   | `ConnOk`, `ConnFail`, `ConnPeerMask`, `ConnRoleMask`, `ConnFromWl` | LE Connection Complete / Enhanced |
+
+   Also `StackFirstCmdMs`, `StackLastCmdMs`, `ScanOnFirstMs` (ms after child creation; 0xFFFFFFFF = never).  Layouts are from the Core specification as recalled, UNVERIFIED; the host test covers every truncation of every shape.
+2. **Receipt hygiene:**
+   - `ReceiptGen` is incremented at every device start, before any other receipt.
+   - Each group ends with its stamp: `LogGen` (command log + Les + caps), `CountersGen` (D0Exit/ReceiptNow counters), `SetupGen`, `FailGen`, `ResumeGen`.  **A group whose stamp ≠ `ReceiptGen` is from an earlier start.**  Old values are kept on purpose, so a hung start's evidence survives the reboot.
+   - `LeMeta00..15` are written every time, zeros included.
+   - `CapsValid` (bit 0 commands, 1 features, 2 LE features, 3 CtlAcl*, 4 CtlLeAcl*, 5 HostAcl*) says which conditional capability receipts are this start's.
+   - Setup's conditional values start as "not reached" in every setup: `BdAddrMatchesPlatform` and `BdAddrSetHciStatus` = 0xFFFFFFFF, `SetupToleratedFailures` = 0.
+   - Crumbs (`FwLoadAccess`, `ArmConsumed`, `BootPollMode`, `StatusBeforeDoorbell`) are cross-boot by design and carry no stamp.
+3. **Refusal layouts:**
+   - The 30 gap opcodes of the walk are added, plus 203A (+2) and 203B (+1), which are refused only when malformed.
+   - 1409/140A/140C stay status-only.
+   - Sizes are recall, UNVERIFIED.
+   - Shape test: 392 537 refusals, 364 of them with return parameters.
