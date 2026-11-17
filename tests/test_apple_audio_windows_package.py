@@ -388,5 +388,25 @@ class AppleAudioAcxAttributesTests(unittest.TestCase):
         self.assertGreaterEqual(calls, 10)
 
 
+class AppleAudioInfInterfaceTests(unittest.TestCase):
+    """W17: ACX ties a circuit to its INF interface by name (AcxCircuitInitAssignName: the CircuitName must match
+    the INF string that identifies the audio interface).  Every circuit name has AUDIO + RENDER/CAPTURE + REALTIME
+    AddInterface lines with that reference string, as the ACX AudioCodec sample INF does."""
+
+    def test_circuit_names_match_inf_interfaces(self):
+        inf = (WIN / "AppleAudio.inf").read_text()
+        cir = (WIN / "src" / "circuit.c").read_text()
+        names = re.findall(r'DECLARE_CONST_UNICODE_STRING\(name, L"([^"]+)"\)', cir)
+        self.assertEqual(sorted(names), ["Headphones", "HeadsetMicrophone"])
+        strings = dict(re.findall(r'^(\w[\w.]*)\s*=\s*"([^"]*)"', inf, re.M))
+        iface = re.findall(r"^AddInterface=%(\w+)%,%(\w+)%,", inf, re.M)
+        by_ref = {}
+        for cat, ref in iface:
+            by_ref.setdefault(strings[ref], set()).add(cat)
+        self.assertEqual(by_ref.get("Headphones"), {"KSCATEGORY_AUDIO", "KSCATEGORY_RENDER", "KSCATEGORY_REALTIME"})
+        self.assertEqual(by_ref.get("HeadsetMicrophone"), {"KSCATEGORY_AUDIO", "KSCATEGORY_CAPTURE", "KSCATEGORY_REALTIME"})
+        self.assertIn("[AppleAudio_Install.NT.Interfaces]", inf)
+
+
 if __name__ == "__main__":
     unittest.main()
