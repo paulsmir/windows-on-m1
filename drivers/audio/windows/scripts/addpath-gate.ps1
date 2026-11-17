@@ -19,6 +19,11 @@ $ErrorActionPreference = "Stop"
 $real = Get-PnpDevice -InstanceId 'ACPI\APPL0006\0' -ErrorAction SilentlyContinue
 if ($real -and $real.Status -eq 'OK') { "GATE_REFUSED ACPI\APPL0006\0 is started; disable it first"; exit 2 }
 "REAL_DEVNODE " + $(if ($real) { $real.Status } else { 'absent' })
+# EXP2684: a second gate run in the same boot read problem 14 (NEED_RESTART): the AppleAudio image of the
+# earlier run was still loaded, so AddDevice may have run the OLD binary.  One gate run per boot.
+$svcState = (Get-CimInstance Win32_SystemDriver -Filter "Name='AppleAudio'" -ErrorAction SilentlyContinue).State
+'SERVICE_STATE ' + [string]$svcState
+if ($svcState -eq 'Running') { 'GATE_REFUSED AppleAudio image still loaded in this boot; reboot first'; exit 5 }
 
 Get-ChildItem $PackageDir -File | ForEach-Object {
     "SHA256 " + (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name
@@ -50,7 +55,8 @@ try {
     'DEVNODE ' + [string]$id + ' service=' + [string]$svc + ' driver=' + [string]$ver
     'PREPAREHW problem=' + [string]$code + ' status=0x' + $pstHex + ' (a software devnode is expected to fail PrepareHardware at AMID)'
     'ADDSTEP ' + [string]$step + ' ADDSTATUS 0x' + ([int64]$st).ToString('x8')
-    if ($step -eq 999) { 'GATE_PASS EvtDeviceAdd returned success' }
+    if ($code -eq 14) { 'GATE_INCONCLUSIVE problem 14 NEED_RESTART: a stale AppleAudio image ran AddDevice; reboot and rerun' }
+    elseif ($step -eq 999) { 'GATE_PASS EvtDeviceAdd returned success' }
     else { 'GATE_FAIL AddStep ' + [string]$step }
 }
 finally {
