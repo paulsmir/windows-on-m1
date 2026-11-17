@@ -99,7 +99,11 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
         # A failed SDZ bring-up drops SDZ before reporting.
         rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_RENEW:")]
-        self.assertIn("(VOID)SdzRequest(Ctx, 0u, 0u);", rel_exec)
+        self.assertIn("(VOID)SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u);", rel_exec)
+        # re-review N1: RENEW is its own opcode (never a re-grant), RELEASE only from SDZ_RELEASE.
+        renew = glue[glue.index("case AA_SA_SDZ_RENEW:"):glue.index("case AA_SA_SDZ_LOW:")]
+        self.assertIn("SdzRequest(Ctx, AA_SDZ_CTRL_RENEW,", renew)
+        self.assertEqual(glue.count("SdzRequest(Ctx, AA_SDZ_CTRL_RELEASE,"), 1)
         # Cross-review 2026-11-17:
         code = re.sub(r"/\*.*?\*/", "", glue, flags=re.S)
         # finding 3: the speaker model's own lock - no headphone lock anywhere in the glue's code;
@@ -107,7 +111,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertGreaterEqual(code.count("WdfWaitLockAcquire(Ctx->SpkLock") + code.count("WdfWaitLockAcquire(ctx->SpkLock"), 3)
         # finding 4: a failed SDZ drop is reported as failed (no unconditional success);
         low = code[code.index("case AA_SA_SDZ_LOW:"):code.index("case AA_SA_AMP_DVC:")]
-        self.assertIn("status = SdzRequest(Ctx, 0u, 0u);", low)
+        self.assertIn("status = SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u);", low)
         self.assertNotIn("return TRUE", low)
         # finding 8: one-shot passive timer re-armed in its callback (the jack timer's pattern);
         self.assertNotIn("WDF_TIMER_CONFIG_INIT_PERIODIC", code)

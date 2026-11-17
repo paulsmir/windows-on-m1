@@ -133,9 +133,22 @@ timer of the shipped 0.1.11.0 (finding 8: no periodic passive timer).
 | Offset | Register | Meaning |
 |---|---|---|
 | 0x00 | ID (RO) | 'SDZG' + layout version |
-| 0x04 | CTRL (WO) | 1 = request/renew with LEASE_MS; 0 = drop now |
+| 0x04 | CTRL (WO) | 0 = DROP now. 1 = RELEASE: a new grant, only from LOW; the amps power up at reset defaults; generation + 1. 2 = RENEW: valid only while GRANTED and before the deadline, sets the new deadline; a RENEW that lands at or after the deadline, or after a revoke, is refused as REVOKED and SDZ stays low. It never re-grants (re-review N1). |
 | 0x08 | LEASE_MS (RW) | 1..250 (m1n1 refuses more: finding 6). It is set only by the model's `SDZ_RELEASE` (250 at the floor) and `SDZ_RENEW` actions. While the volume is open the lease is at most the remaining freshness (≤ 200 ms), measured to the model's period boundary. Renewal happens only when the model wants SDZ: never during a lock, a fault or a teardown. |
-| 0x0c | STATUS (RO) | GRANTED / DENIED(reason) / REVOKED(reason) / LOW; revoke counter; last revoke reason |
+| 0x0c | STATUS (RO) | GRANTED / DENIED(reason) / REVOKED(reason) / LOW; revoke counter; last revoke reason; grant generation (diagnostic: the driver records it at RELEASE, and a different value at RENEW means an unseen re-grant, reported as a fault) |
+
+**Why RENEW is a separate opcode (re-review N1):** with one opcode for "request" and "renew", a
+renewal issued just before the model's period boundary and landing just after m1n1's deadline is a
+new request. m1n1 would grant again, the amps would come up at their reset defaults (software
+shutdown, 0 dB volume), and the model would still believe its old state. A later AMP_ACTIVE would then
+run with the floor unwritten.
+
+The loop test reproduces this. Its legacy page mode (CTRL = 1 for both) gives 44 invariant
+violations in one 200k-step run: H2 (ACTIVE with the volume unwritten), H1, H6 and the lease belief.
+With the RENEW opcode, all six runs are clean, with 4-16 late renewals each. On the model side, the
+only way the model gets SDZ is `SDZ_RELEASE`, which always sets the amps to "freshly reset"
+(software shutdown, volume unknown, so the floor comes first). A refused `SDZ_RENEW` makes the model
+drop SDZ next.
 
 ### 4.3 Who may raise SDZ, and when (R1)
 

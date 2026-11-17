@@ -40,7 +40,12 @@ static ULONGLONG Now100ns(VOID)
     return (ULONGLONG)KeQueryInterruptTime();
 }
 
-/* P2: m1n1 audio guard page (not in _CRS yet): every request is refused. */
+/* P2: m1n1 audio guard page (not in _CRS yet): every request is refused.
+ * CTRL: 0 = drop, 1 = RELEASE (a new grant: the amps come up at reset defaults), 2 = RENEW (valid
+ * only while GRANTED and before the deadline, else REVOKED with SDZ left low - re-review N1). */
+#define AA_SDZ_CTRL_DROP 0u
+#define AA_SDZ_CTRL_RELEASE 1u
+#define AA_SDZ_CTRL_RENEW 2u
 static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
 {
     UNREFERENCED_PARAMETER(Ctx);
@@ -74,20 +79,21 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
 
     switch (A.kind) {
     case AA_SA_SDZ_RELEASE:
-        status = SdzRequest(Ctx, 1u, SsLeaseMs(&Ctx->Spk, A, Now));
+        status = SdzRequest(Ctx, AA_SDZ_CTRL_RELEASE, SsLeaseMs(&Ctx->Spk, A, Now));
         if (!NT_SUCCESS(status))
             break;
         /* Amps powered at their defaults: bring-up (reset, link config, no volume write). */
         for (i = 0; i < Ctx->Spk.amp_count && NT_SUCCESS(status); i++)
             status = SsAmpInitPlan(&Ctx->Spk, i, &plan) ? STATUS_INVALID_PARAMETER : AmpRun(Ctx, &plan);
         if (!NT_SUCCESS(status))
-            (VOID)SdzRequest(Ctx, 0u, 0u); /* a failed bring-up leaves SDZ low before reporting */
+            (VOID)SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u); /* a failed bring-up leaves SDZ low before reporting */
         break;
     case AA_SA_SDZ_RENEW:
-        status = SdzRequest(Ctx, 1u, SsLeaseMs(&Ctx->Spk, A, Now));
+        /* Never re-grants: a late renewal is REVOKED and the model drops SDZ next. */
+        status = SdzRequest(Ctx, AA_SDZ_CTRL_RENEW, SsLeaseMs(&Ctx->Spk, A, Now));
         break;
     case AA_SA_SDZ_LOW:
-        status = SdzRequest(Ctx, 0u, 0u); /* a failure is reported: SDZ may still be high */
+        status = SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u); /* a failure is reported: SDZ may still be high */
         break;
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:

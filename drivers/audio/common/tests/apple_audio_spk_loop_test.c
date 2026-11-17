@@ -29,9 +29,9 @@
 #include <string.h>
 #include "speaker_supervisor.h"
 
-static int g_fail;
+static int g_fail, g_quiet;
 static unsigned long g_step;
-#define CHECK(c) do { if (!(c)) { if (g_fail++ < 20) fprintf(stderr, "%s:%d: CHECK failed: %s (step %lu)\n", __FILE__, __LINE__, #c, g_step); } } while (0)
+#define CHECK(c) do { if (!(c)) { if (g_fail++ < 20 && !g_quiet) fprintf(stderr, "%s:%d: CHECK failed: %s (step %lu)\n", __FILE__, __LINE__, #c, g_step); } } while (0)
 
 #define MS(x) ((uint64_t)(x) * 10000ull)
 #define BLOCK 480u                 /* 10 ms of sense at 48 kHz */
@@ -65,10 +65,11 @@ struct sim {
     int active_seen;
     int level;
     uint32_t i2c_fail_pct, grant_fail_pct, drop_fail_pct, tick_slip_pct;
+    int legacy_renew;               /* re-review N1: CTRL=1 both requests and renews (today's design) */
     uint64_t next_tick, timer_blocked_until, sense_stall_until;
     struct cap q[SENSE_Q];
     uint32_t qn;
-    unsigned long opens, limits, faults, revokes, drops_failed, late_ticks, lease_drops, stalls;
+    unsigned long opens, limits, faults, revokes, drops_failed, late_ticks, lease_drops, stalls, late_renews;
 };
 
 static int16_t g_frames[BLOCK * 4];
@@ -140,11 +141,28 @@ static int Exec(struct sim *s, struct aa_spk_act a)
             }
         }
         return 1;
-    case AA_SA_SDZ_RENEW:
-        if (!s->sdz || Rnd(100) < s->grant_fail_pct)
-            return 0; /* REVOKED / refused */
+    case AA_SA_SDZ_RENEW: {
+        /* The page write lands up to 15 ms after the timer issued it. */
+        uint64_t land = s->now + MS(Rnd(16));
+        if (!s->sdz || land >= s->lease_end) {
+            s->late_renews++;
+            if (s->legacy_renew) {
+                /* CTRL=1 cannot tell a renewal from a request: m1n1 grants again, the amps come
+                 * up at their reset defaults behind the model's back. */
+                PowerDown(s);
+                s->sdz = 1;
+                s->lease_end = land + MS(SsLeaseMs(&s->ss, a, s->now));
+                return 1;
+            }
+            if (s->sdz)
+                PowerDown(s); /* the lease ran out before the write landed */
+            return 0;         /* RENEW opcode: only while GRANTED, else REVOKED */
+        }
+        if (Rnd(100) < s->grant_fail_pct)
+            return 0;
         s->lease_end = s->now + MS(SsLeaseMs(&s->ss, a, s->now));
         return 1;
+    }
     case AA_SA_SDZ_LOW:
         if (s->sdz && Rnd(100) < s->drop_fail_pct) {
             s->drops_failed++;
@@ -345,7 +363,7 @@ static void Prepare(struct sim *s, int enabled)
 }
 
 static void Run(uint64_t seed, unsigned long steps, uint32_t i2c, uint32_t grant, uint32_t drop, uint32_t slip,
-                unsigned long *opens, unsigned long *limits)
+                unsigned long *opens, unsigned long *limits, int legacy)
 {
     static struct sim s;
     unsigned long k;
@@ -359,6 +377,7 @@ static void Run(uint64_t seed, unsigned long steps, uint32_t i2c, uint32_t grant
     s.grant_fail_pct = grant;
     s.drop_fail_pct = drop;
     s.tick_slip_pct = slip;
+    s.legacy_renew = legacy;
     PowerDown(&s);
     AaSpkInit(&s.ss.model);
     Prepare(&s, 1);
@@ -407,21 +426,34 @@ static void Run(uint64_t seed, unsigned long steps, uint32_t i2c, uint32_t grant
     *opens += s.opens;
     *limits += s.limits;
     printf("seed %llx i2c %u%% grant %u%% drop %u%% slip %u%%: opens %lu limit-rewrites %lu faults %lu revokes %lu "
-           "drops-failed %lu late-ticks %lu sense-stalls %lu lease-drops %lu\n",
+           "drops-failed %lu late-ticks %lu sense-stalls %lu lease-drops %lu late-renews %lu%s\n",
            (unsigned long long)seed, i2c, grant, drop, slip, s.opens, s.limits, s.faults, s.revokes, s.drops_failed,
-           s.late_ticks, s.stalls, s.lease_drops);
+           s.late_ticks, s.stalls, s.lease_drops, s.late_renews, legacy ? " (legacy CTRL=1 renew)" : "");
 }
 
 int main(void)
 {
-    unsigned long opens = 0, limits = 0;
+    unsigned long opens = 0, limits = 0, lo = 0, ll = 0;
+    int before, legacy_violations;
 
     CHECK(g_aa_machines[0]->protection->lock_timeout_ms + SS_TICK_MS <= ASAHI_LOCK_MS); /* never looser than Asahi */
-    Run(0x9e3779b97f4a7c15ull, 200000ul, 0u, 0u, 0u, 0u, &opens, &limits);
-    Run(0x452821e638d01377ull, 200000ul, 0u, 0u, 0u, 60u, &opens, &limits); /* timer and sense unreliable only */
-    Run(0x243f6a8885a308d3ull, 200000ul, 2u, 5u, 5u, 5u, &opens, &limits);
-    Run(0x13198a2e03707344ull, 200000ul, 10u, 20u, 30u, 20u, &opens, &limits);
-    Run(0xa4093822299f31d0ull, 200000ul, 0u, 0u, 50u, 40u, &opens, &limits);
+    /* Re-review N1: with today's page design (CTRL=1 = request and renew) a renewal landing after
+     * m1n1's deadline re-grants SDZ with the amps at reset defaults; the invariants must catch it. */
+    before = g_fail;
+    g_quiet = 1;
+    Run(0x5be0cd19137e2179ull, 200000ul, 0u, 0u, 0u, 40u, &lo, &ll, 1);
+    legacy_violations = g_fail - before;
+    g_fail = before;
+    g_quiet = 0;
+    printf("legacy CTRL=1 renew: %d invariant violations (expected > 0)\n", legacy_violations);
+    CHECK(legacy_violations > 0);
+    /* The proposed page: RENEW only while GRANTED, a late renewal is REVOKED. */
+    Run(0x9e3779b97f4a7c15ull, 200000ul, 0u, 0u, 0u, 0u, &opens, &limits, 0);
+    Run(0x452821e638d01377ull, 200000ul, 0u, 0u, 0u, 60u, &opens, &limits, 0); /* timer and sense unreliable only */
+    Run(0x243f6a8885a308d3ull, 200000ul, 2u, 5u, 5u, 5u, &opens, &limits, 0);
+    Run(0x13198a2e03707344ull, 200000ul, 10u, 20u, 30u, 20u, &opens, &limits, 0);
+    Run(0xa4093822299f31d0ull, 200000ul, 0u, 0u, 50u, 40u, &opens, &limits, 0);
+    Run(0x5be0cd19137e2179ull, 200000ul, 0u, 0u, 0u, 40u, &opens, &limits, 0); /* the legacy seed, proposed page */
     CHECK(opens > 1000ul && limits > 100ul); /* H5: the volume opens and graded limiting reaches the amps */
 
     if (g_fail) {
