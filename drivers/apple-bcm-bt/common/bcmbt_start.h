@@ -39,6 +39,7 @@ enum {
 };
 #define BCMBT_SD_F_RESET       0x0100u  /* ResetFailures consumed: BadBoots 0 */
 #define BCMBT_SD_F_VERSION     0x0200u  /* counters from another package version: reset */
+#define BCMBT_SD_F_STALE_ARM   0x0400u  /* B5: Arm = 1 found in persistent mode: consumed, not used */
 #define BCMBT_SD_F_UNCLEAN     0x0800u  /* the last live period had no orderly exit: BadBoots + 1 */
 #define BCMBT_SD_F_UNPROVEN    0x1000u  /* StartMode 1 but PersistentForVersion != this version: decided as mode 0 */
 #define BCMBT_SD_F_PERSISTENT  0x2000u  /* decided as mode 1 */

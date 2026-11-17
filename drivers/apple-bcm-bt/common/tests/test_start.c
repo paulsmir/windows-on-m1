@@ -7,7 +7,8 @@
  *        consumed exactly then, nothing else written);
  *     A3 no start in quarantine; a persistent start always writes StartLive = 1 and a new
  *        LiveSeq (B1: the live period begins before the first chip write);
- *     A4 one-shots consumed exactly when acted upon;
+ *     A4 one-shots consumed exactly when acted upon; a stale Arm is consumed by every
+ *        persistent decision (cross-review B5);
  *     A5 a skip never changes BadBoots beyond the counting of StartLive;
  *     A6 ResetFailures or a version change are the only way out of quarantine;
  *     A7 a re-decision in the same boot never counts that boot's own StartLive;
@@ -80,7 +81,9 @@ static void part_a(void)
             continue;
         }
         CHECK(o.decision & BCMBT_SD_F_PERSISTENT);
-        CHECK(!o.arm_w);
+        /* B5: a stale Arm is consumed by every persistent decision (it never started the
+         * chip here, so it must not survive to start an unproven version later) */
+        CHECK(o.arm_w == arm && ((o.decision & BCMBT_SD_F_STALE_ARM) != 0) == (arm != 0));
         CHECK(o.skip_w == skip && o.reset_w == reset);                    /* A4 */
         CHECK(o.version_w == !vmatch);
         if (live && !same)                                                /* A7 */

@@ -207,10 +207,14 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
     removed; the guest prints booleans and lengths only."""
     lines = ["$ErrorActionPreference='Stop'", f"$k='{PARAM_KEY}'",
              "$p=Get-ItemProperty -Path $k -ErrorAction SilentlyContinue"]
+    # cross-review B5: no stale one-shot Arm may outlive a switch of mode (it would start
+    # an unproven version after an in-place update); written after the refusal check below
+    disarm = "New-ItemProperty -Path $k -Name Arm -PropertyType DWord -Value 0 -Force | Out-Null"
     if version is None:
         if skip_next or reset_failures:
             raise StageError("--skip-next-start/--reset-failures need a persistent version")
         lines.append("New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 0 -Force | Out-Null")
+        lines.append(disarm)
     else:
         if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
             raise StageError("version must be four dot-separated numbers (the validated package)")
@@ -218,15 +222,17 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
         lines += ["if (-not $p -or $p.Stage -ne 6 -or $p.BdAddr.Length -ne 6 -or -not $p.CalBlob -or -not $p.CalBfBlob) {",
                   "  'BT_PERSIST_REFUSED stage=' + $p.Stage + ' addr=' + $p.BdAddr.Length + ' cal=' + $p.CalBlob.Length; exit 3 }",
                   f"New-ItemProperty -Path $k -Name PersistentForVersion -PropertyType String -Value '{version}' -Force | Out-Null",
-                  "New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 1 -Force | Out-Null"]
+                  "New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 1 -Force | Out-Null",
+                  disarm]
         if skip_next:
             lines.append("New-ItemProperty -Path $k -Name SkipNextStart -PropertyType DWord -Value 1 -Force | Out-Null")
         if reset_failures:
             lines.append("New-ItemProperty -Path $k -Name ResetFailures -PropertyType DWord -Value 1 -Force | Out-Null")
     lines += ["$p=Get-ItemProperty -Path $k",
               "'BT_PERSIST mode=' + $p.StartMode + ' version=' + $p.PersistentForVersion + ' skip=' + $p.SkipNextStart"
-              " + ' reset=' + $p.ResetFailures + ' failed=' + $p.FailedStarts + ' unclean=' + $p.UncleanExits"
-              " + ' pending=' + $p.StartPending + ' live=' + $p.LiveUnclean + ' quarantined=' + $p.QuarantinedSinceGen"
+              " + ' reset=' + $p.ResetFailures + ' arm=' + $p.Arm + ' bad=' + $p.BadBoots + ' live=' + $p.StartLive"
+              " + ' seq=' + $p.LiveSeq + ' shut=' + $p.ShutdownSeq + ' exit=' + $p.ExitClearSeq"
+              " + ' clearatshutdown=' + $p.ClearAtShutdown + ' quarantined=' + $p.QuarantinedSinceGen"
               " + ' radio=' + $p.RadioPolicy + ' addr=' + $p.BdAddr.Length", ""]
     return "\n".join(lines)
 

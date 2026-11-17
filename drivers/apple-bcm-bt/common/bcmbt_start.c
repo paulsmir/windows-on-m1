@@ -44,6 +44,10 @@ void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
         return;
     }
     out->decision |= BCMBT_SD_F_PERSISTENT;
+    if (in->arm) {   /* B5: a stale one-shot Arm never survives a persistent decision */
+        out->arm_w = 1;
+        out->decision |= BCMBT_SD_F_STALE_ARM;
+    }
     if (in->st.seq != 0 && !in->same_boot) {   /* PrevExit: how the last live period ended, as persisted */
         uint32_t prev = (in->st.shut == in->st.seq ? 1u : 0u) | (in->st.exit == in->st.seq ? 2u : 0u) |
                         (in->st.live ? 4u : 0u);

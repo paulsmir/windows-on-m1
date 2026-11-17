@@ -293,6 +293,9 @@ class Stager(unittest.TestCase):
         self.assertIn("ResetFailures -PropertyType DWord -Value 1", st.persist_script("0.0.17.0", reset_failures=True))
         off = st.persist_script(None)
         self.assertIn("Name StartMode -PropertyType DWord -Value 0", off)
+        # cross-review B5: both forms disarm a stale one-shot Arm
+        for q in (p, off):
+            self.assertIn("Name Arm -PropertyType DWord -Value 0", q)
         self.assertNotIn("PersistentForVersion -PropertyType", off)
         for bad in ("0.0.17", "0.0.17.0; rm", "", "1.2.3.4.5"):
             with self.assertRaises(st.StageError):
