@@ -1,0 +1,38 @@
+// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.1.<AISP_STAGE>.0, the same
+// value the INF DriverVer gets from <Inf><TimeStamp> (AppleIsp.vcxproj).
+#include <winver.h>
+
+#ifndef AISP_STAGE
+#define AISP_STAGE 0
+#endif
+#define AISP_STR2(x) #x
+#define AISP_STR(x) AISP_STR2(x)
+#define AISP_VER_STR "0.1." AISP_STR(AISP_STAGE) ".0"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0, 1, AISP_STAGE, 0
+PRODUCTVERSION 0, 1, AISP_STAGE, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DRV
+FILESUBTYPE VFT2_DRV_SYSTEM
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Apple silicon Windows Project"
+            VALUE "FileDescription", "Apple ISP AVStream camera driver"
+            VALUE "FileVersion", AISP_VER_STR
+            VALUE "InternalName", "AppleIsp.sys"
+            VALUE "OriginalFilename", "AppleIsp.sys"
+            VALUE "ProductName", "Apple ISP built-in camera"
+            VALUE "ProductVersion", AISP_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

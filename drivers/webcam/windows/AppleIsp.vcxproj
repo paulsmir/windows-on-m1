@@ -40,6 +40,7 @@
     </ClCompile>
     <Link><AdditionalDependencies>ks.lib;ksguid.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
     <Inf><TimeStamp>0.1.$(AppleIspStage).0</TimeStamp></Inf>
+    <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
@@ -59,6 +60,7 @@
     <ClInclude Include="..\protocol\include\apple_isp.h" />
     <ClInclude Include="..\protocol\include\aisp_types.h" />
     <Inf Include="AppleIsp.inf" />
+    <ResourceCompile Include="AppleIsp.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
