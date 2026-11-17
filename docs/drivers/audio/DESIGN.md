@@ -551,6 +551,8 @@ and `tests/test_apple_audio_windows_package.py::test_driver_has_no_machine_or_so
 | SoC block facts: NCO reference, I2C reference, MCA cluster count, cluster→NCO wiring, ADMAC channel count and AP interrupt output | `soc` object in the JSON → `struct aa_soc_desc` (shared by machines on the same SoC) | link builder, I2C init, ADMAC |
 | MCA routing: headphone FE cluster/port, speaker FE cluster/ports, sense FE, BCLK ratios, slot widths, ADMAC channel numbers | `headphone` / `speakers` in the JSON → `struct aa_link_desc` | `AaMachineHeadphoneLink()` (the only producer of `aa_link_config`) |
 | Codec part, bus address, tip-sense polarity | `headphone.codec`, `codec_i2c_addr`, `codec_ts_inv` (DT `cirrus,ts-inv`) → `struct aa_codec_desc` + backend `aa_hp_codec_ops` (init, clocks, jack init/decode, capture) | `headphone.c`, `hw_exec.c` |
+| Headset bias settling and auto-detect bound | `headphone.hsbias_ramp_ms`, `hsdet_timeout_ms` + mandatory `hsbias_timing_source` note (J313 values are NOT FROM SOURCE conservative bounds, U-J2a) → `aa_codec_desc` | `headphone.c` headset detection |
+| RT packet slots (render 0..1, capture 2..3, each window/4) | derived from `dma.window_bytes` by `AaRtSlotBytes`/`AaRtIovaOffset` (no per-machine code) | `dart.c`, `circuit.c` |
 | DART generation, stream, IOVA window, identity-RAM and alias ranges | `soc.dart_type`, `dma.*` → `aa_soc_desc.dart_type`, `aa_dma_desc` | `dart.c`, m1n1 A1 |
 | Amp TDM slots, sense slots, gain cap | `speakers.amps[]`, `amp_gain_cap_step` → `tas2770_link_cfg` (built by the speaker module) | speaker supervisor |
 | Amplifier part, count, gain cap, SDZ/IRQ pins, sense slots | `speakers.*` → `struct aa_amp_desc` + backend `aa_amp_ops` | speaker module (stage 3), m1n1 SDZ guard |

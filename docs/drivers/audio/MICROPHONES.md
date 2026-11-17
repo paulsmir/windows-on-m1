@@ -62,20 +62,31 @@ detection `Cs42l83PlanHsTypeDetectStart/Finish`, `Cs42l83PlanHsBiasOff`,
 2.7 V, HSDET automatic, poll sticky HSDET_AUTO_DONE; CTIA/OMTP = mic present).
 J313 DT sets no `cirrus,*` bias overrides, so the binding defaults apply
 (ramp rate SLOW, thresholds 15/8/4/1 used only for buttons).
-Still missing before a capture sheet:
-- U-J2a: the RAMP_SLOW settling time (`hs_bias_ramp_time`, named constant in the
-  absent dt-bindings header) and the auto-detect timeout -> machine-table
-  parameters; the plan refuses 0, there is no code default.
-- H-J2a hypothesis: the sticky HSDET_AUTO_DONE latches while its interrupt is
-  masked (the driver polls); first headset checkpoint confirms or rejects.
-- manual-detect fallback for HEADPHONE/INVALID results (cs42l42_manual_hs_type_detect);
-  without it such plugs are treated as no-mic (fail-closed, headphones still play).
-- ACX capture circuit and the ADMAC RX channel path in the driver.
-CS42L83 ADC -> MCA port 2 -> FE cluster 0 RXB -> ADMAC channel 3 (machine table
-`headphone.admac_rx_channel`). Needs: codec capture plan (ASP TX, ADC power,
-headset type detection = U-J2), MCA RX plan (RXB conf incl. NO_DATA_FEEDBACK,
-`RX_SERDES_PORT` = portmask), ACX capture circuit with the jack. No new firmware.
-
+Implemented 2026-11-17 (AppleAudio 0.1.4.0, commits b7cb77302 + 324e214f;
+sheets AUDIO-M1..M3 in BEFORE_TEXTS.md, after H2):
+- "Headset Microphone" ACX capture circuit (host pin source/sink-communication,
+  bridge pin KSNODETYPE_MICROPHONE, jack presence = tip sense AND CTIA/OMTP);
+  capture prepare is refused (STATUS_DEVICE_NOT_CONNECTED) without a detected mic.
+- Shared headphone link with a per-direction refcount: the first user brings up
+  MCA FE/BE/NCO + codec PLL; capture alone keeps the HP output muted; a second
+  user must use the same rate; the last user tears the link down.
+- ADMAC RX channel 3 (odd = RX, RX SRAM block 0), capture packets in IOVA slots
+  2..3; both channels on one IRQ line, the ISR acknowledges both.
+- Detection on plug in the passive jack timer; receipt HsDetStatus/HsDetResult/
+  HsMic under the devnode's Device Parameters key.
+- Defect found and fixed on the way (render too): ADMAC descriptors and the ACX
+  position used the 16 KiB-rounded allocation instead of the ACX packet size.
+Still open:
+- U-J2a: RAMP_SLOW settling time. The machine table carries 250 ms (ramp) and
+  500 ms (detect bound) marked NOT FROM SOURCE (`hsbias_timing_source`): chosen
+  above the longest plausible ramp so detection never starts on a rising bias;
+  replace with the dt-bindings header values when available.
+- H-J2a: the sticky HSDET_AUTO_DONE latches while masked (M1 separates it: a
+  timeout shows as HsDetResult 0xC00000B5).
+- U-J2b: manual-detect fallback for HEADPHONE/INVALID results; until then such
+  plugs are "no mic" (fail closed, playback unaffected). No button detection.
+- Capture format: stereo 32-bit container (ASP TX ch1/ch2), mono mic content;
+  a mono endpoint format is a later quality item.
 ## 6. PORTABILITY
 Machine/SoC-specific: AOP MMIO/IRQs, AOP DART stream, aop_admac channel, mic count
 and geometry, decimator coefficient set (two variants already exist), EPIC device
