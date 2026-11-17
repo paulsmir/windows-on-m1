@@ -29,6 +29,36 @@ def _dt_dir():
     return None
 
 
+def _registry_path():
+    """The architect-owned registry lives in the main checkout's untracked .local."""
+    cands = [ROOT / ".local" / "handoff" / "IPA-GSIV-REGISTRY.md"]
+    try:
+        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True,
+                                capture_output=True, check=True).stdout.strip()
+        cands.append((ROOT / common).resolve().parent / ".local" / "handoff" / "IPA-GSIV-REGISTRY.md")
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    for c in cands:
+        if c.exists():
+            return c
+    return None
+
+
+def _live_registry_gsivs():
+    """GSIV column of every registry table row: (owned by other lines, owned by audio)."""
+    p = _registry_path()
+    taken, audio = set(), set()
+    if p is None:
+        return taken, audio
+    for line in p.read_text().splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or not line.lstrip().startswith("|") or cells[1] in ("GSIV", "---"):
+            continue
+        nums = {int(n) for n in re.findall(r"\b(\d{2,4})\b", cells[1])}
+        (audio if cells[2].lower().startswith("audio") else taken).update(nums)
+    return taken, audio
+
+
 class J313AudioContractTests(unittest.TestCase):
     def setUp(self):
         self.path = gen.CONFIG_DIR / "j313-audio.json"
@@ -77,10 +107,36 @@ class J313AudioContractTests(unittest.TestCase):
         self.assertIn("0u, /* speakers_enabled: never set by the generator */", gen.render_c([self.c]))
 
     def test_hid_and_vintids_do_not_collide_with_existing_contracts(self):
+        # Regression: the audio routes used 889, the AGX scanout vINTID, because the old
+        # check used a hand-written set (it assumed AGX at 880-888).  Now: the vINTIDs must
+        # be audio's own registry reservation and collide with nothing owned by another line.
         self.assertEqual(self.c["acpi_hid"], "APPL0006")
-        used = {857, 865, 64} | set(range(880, 889))  # usb-drd1, input, NVMe synth, AGX G2
-        for irq in self.c["interrupts"].values():
-            self.assertNotIn(irq["guest_vintid"], used)
+        snap = json.loads((ROOT / "config" / "gsiv-registry-snapshot.json").read_text())
+        taken = {int(k) for k in snap["taken"]}
+        live_taken, live_audio = _live_registry_gsivs()
+        vints = [irq["guest_vintid"] for irq in self.c["interrupts"].values()]
+        self.assertEqual(len(set(vints)), len(vints))
+        for v in vints:
+            self.assertNotIn(v, taken, f"GSIV {v} is owned by another line ({snap['taken'].get(str(v))})")
+            self.assertNotIn(v, live_taken, f"GSIV {v} is owned by another line in the live registry")
+            self.assertIn(v, snap["audio_reserved"], f"GSIV {v} is not an audio reservation")
+            if live_audio:
+                self.assertIn(v, live_audio, f"GSIV {v} is not reserved for audio in the live registry")
+        # The generated ACPI include and m1n1 header carry exactly these numbers.
+        asl = (ROOT / "drivers" / "audio" / "acpi" / "J313AppleAudio.asl.inc").read_text()
+        hdr = (ROOT / "drivers" / "audio" / "m1n1" / "hv_apple_audio_j313.generated.h").read_text()
+        asl_irqs = {int(x, 16) for x in re.findall(r"Interrupt \([^)]*\)\s*\{\s*0x([0-9A-Fa-f]+)", asl)}
+        self.assertEqual(asl_irqs, set(vints))
+        for v in vints:
+            self.assertIn("0x%x" % v, hdr.lower())
+        self.assertFalse(asl_irqs & (taken | live_taken))
+
+    def test_registry_parser_sees_known_rows(self):
+        live_taken, live_audio = _live_registry_gsivs()
+        if not live_taken and not live_audio:
+            self.skipTest("live registry not reachable from this checkout")
+        self.assertIn(961, live_taken)
+        self.assertEqual({963, 964} & live_audio, {963, 964})
 
     def test_resources_match_asahi_device_tree(self):
         dt = _dt_dir()

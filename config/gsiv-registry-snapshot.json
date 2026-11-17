@@ -1,0 +1,22 @@
+{
+  "_comment": "Snapshot of synthetic guest GSIVs owned by OTHER lines, from the architect registry .local/handoff/IPA-GSIV-REGISTRY.md (rows + 2026-11-17 corrections) and the Mu integration coexistence table (mu-integration.md, 'GSIVs in use after a full merge'). The audio contract test fails if an audio vINTID equals any of these, and also parses the live registry when it is reachable. Audio's own reservation is listed under audio_reserved.",
+  "taken": {
+    "64": "NVMe (ANS) synthetic, Mu",
+    "246": "camera CAM0",
+    "251": "camera CAM0",
+    "695": "Wi-Fi PCI1",
+    "857": "XHC1 (USB) per registry note 11:02Z; first row said AGX",
+    "865": "ANS / input (as reported)",
+    "887": "AGX mailbox IRQ (level)",
+    "889": "AGX scanout vINTID (edge), HV_AGX_ABI_ADMISSION_SYNTHETIC_SCANOUT_GUEST_INTID",
+    "960": "CPPC (as reported)",
+    "961": "USB Type-C port mailbox (APPL0007)",
+    "962": "SMC mailbox IRQ (power line)",
+    "1097": "COM0 debug UART"
+  },
+  "audio_reserved": [
+    963,
+    964
+  ],
+  "audio_reserved_source": "IPA-GSIV-REGISTRY.md row 2026-11-17T10:56:56Z (architect)"
+}

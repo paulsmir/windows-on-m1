@@ -66,13 +66,13 @@
   "interrupts": {
     "admac": {
       "aic": 626,
-      "guest_vintid": 889,
+      "guest_vintid": 963,
       "level": true,
       "irq_index": 1
     },
     "codec_i2c": {
       "aic": 630,
-      "guest_vintid": 890,
+      "guest_vintid": 964,
       "level": true
     }
   },

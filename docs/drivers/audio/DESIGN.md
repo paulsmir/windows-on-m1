@@ -53,8 +53,8 @@ the owner's licence review (decision D7).
 **WINDOWS CONTRACT.** One ACPI device `ACPI\APPL0006` (HID claimed in the shared
 side-session registry) with `Name (AMID, "<machine>")`; the driver looks the
 string up in the generated machine table and fails closed for unknown ids. `_CRS` in fixed order: memory 0 MCA clusters, 1 MCA
-switch, 2 ADMAC, 3 NCO, 4 I2C3; interrupts 0 ADMAC (vINTID 889), 1 I2C3
-(vINTID 890), level, active-high. `_CCA = 0` (non-coherent DMA). The driver
+switch, 2 ADMAC, 3 NCO, 4 I2C3; interrupts 0 ADMAC (GSIV/vINTID 963), 1 I2C3
+(GSIV/vINTID 964; registry .local/handoff/IPA-GSIV-REGISTRY.md, 889/890 until 2026-11-17 collided with the AGX scanout vINTID 889), level, active-high. `_CCA = 0` (non-coherent DMA). The driver
 validates every base/size against the generated header and fails
 `PrepareHardware` on any deviation.
 
@@ -196,7 +196,7 @@ channel mapping on hardware (S2).
 | Speaker SDZ (GPIO 181) | **owns**: drive low at launch and on every guest reset/bugcheck/PSCI off (M3) | — | stage 3 only, through the reviewed speaker module |
 | Codec reset (nub GPIO 11) | **owns**: release at launch (M4) | — | — |
 | SIO DART | **owns** tables; maps only driver-submitted pages (broker M5) | — | requests map/unmap |
-| AIC → vGIC routes 626→889, 630→890 | **owns** (M6) | publishes vINTIDs | connects ADMAC ISR |
+| AIC → vGIC routes 626→963, 630→964 | **owns** (M6) | publishes vINTIDs | connects ADMAC ISR |
 | MCA FE0/BE2, NCO0, ADMAC ch0, I2C3 init/runtime | passthrough mapping of the MMIO pages | `_CRS` | **owns** |
 | Interrupts (ADMAC) | routes | `_CRS` | ISR/DPC |
 | DMA buffers | validates + maps | `_CCA=0` | allocates (system memory, non-cached) |
@@ -219,7 +219,7 @@ channel mapping on hardware (S2).
 ### 3.3 Interrupts
 
 AIC 626 (ADMAC output 1) and 630 (I2C3) get explicit routes in m1n1
-(`hv_irq_route_register`) to vINTIDs 889/890 (unused: 857 usb, 865 input,
+(`hv_irq_route_register`) to vINTIDs 963/964 (registry reservation; formerly 889/890, which collided with AGX scanout 889) (unused: 857 usb, 865 input,
 880–888 AGX G2, 64 NVMe synthetic). I2C3 is polled in stage 1 (codec traffic is
 small); the resource is reserved. Level semantics follow the reviewed input
 route pattern.

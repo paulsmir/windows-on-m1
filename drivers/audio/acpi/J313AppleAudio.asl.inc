@@ -39,11 +39,11 @@ Device (AUDI)
                 0x0000000000004000, ,, , AddressRangeMemory, TypeStatic)
         Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
         {
-            0x00000379
+            0x000003C3
         }
         Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
         {
-            0x0000037A
+            0x000003C4
         }
     })
     Name (_DSD, Package ()
