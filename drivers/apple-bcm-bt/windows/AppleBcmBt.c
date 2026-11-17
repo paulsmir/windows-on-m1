@@ -36,7 +36,7 @@
 #include "bcmbt_policy.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.4.0"
+#define BT_VERSION_STR L"0.0.5.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -1610,6 +1610,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     BtReceipt(Device, L"ReadEventMaxLength", (ULONG)ctx->ReadEvMax);
     BtReceipt(Device, L"ReadAclMaxLength", (ULONG)ctx->ReadAclMax);
     BtReceipt(Device, L"RadioPolicy", (ULONG)ctx->Policy.mode);
+    BtReceipt(Device, L"PassiveScanAllowed", ctx->Policy.passive_scan_allowed);
     BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
     BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
     BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
@@ -1671,10 +1672,13 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     if (!BtParamUlong(dev, L"BootPoll", &ctx->BootPoll) || ctx->BootPoll > 1)
         ctx->BootPoll = 0;
     {   /* radio off by default: only an explicit RadioPolicy 0 lets the stack transmit */
-        ULONG rp = 1;
+        ULONG rp = 1, ps = 0;
         if (!BtParamUlong(dev, L"RadioPolicy", &rp) || rp != 0)
             rp = 1;
-        bcmbt_policy_init(&ctx->Policy, rp == 0 ? BCMBT_POLICY_OPEN : BCMBT_POLICY_RECEIVE_ONLY);
+        /* B6a: passive LE scan only with the user's yes staged */
+        if (!BtParamUlong(dev, L"PassiveScanAllowed", &ps) || ps != 1)
+            ps = 0;
+        bcmbt_policy_init(&ctx->Policy, rp == 0 ? BCMBT_POLICY_OPEN : BCMBT_POLICY_RECEIVE_ONLY, (int)ps);
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);

@@ -79,6 +79,33 @@ class Package(unittest.TestCase):
         opened = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 0", opened)
 
+    def test_allow_list_matches_sdk(self):
+        """Every allowed opcode carries the name Apple's IOBluetooth SDK header gives that
+        (group, command); skipped when the SDK is not installed."""
+        hdr = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/System/Library/Frameworks/"
+                   "IOBluetooth.framework/Versions/A/Headers/Bluetooth.h")
+        if not hdr.exists():
+            self.skipTest("IOBluetooth SDK header not present")
+        text = hdr.read_text(errors="replace")
+        start = text.index("kBluetoothHCIOpCodeNoOp")
+        groups, names, group = {}, {}, None
+        for line in text[start:start + 40000].splitlines():
+            m = re.match(r"\s*kBluetoothHCICommandGroup(\w+)\s*=\s*(0x[0-9A-Fa-f]+)", line)
+            if m:
+                group = int(m.group(2), 16)
+                if m.group(1) == "Max":
+                    break
+                continue
+            m = re.match(r"\s*kBluetoothHCICommand(\w+)\s*=\s*(0x[0-9A-Fa-f]+)", line)
+            if m and group is not None:
+                names[(group << 10) | int(m.group(2), 16)] = m.group(1)
+        src = (BT / "common/bcmbt_policy.c").read_text()
+        entries = re.findall(r'\{ OP\(0x([0-9A-F]{2}), 0x([0-9A-F]{4})\), BCMBT_\w+, "(\w+)" \}', src)
+        self.assertGreater(len(entries), 50)
+        for g, c, name in entries:
+            op = (int(g, 16) << 10) | int(c, 16)
+            self.assertEqual(names.get(op), name, hex(op))
+
     def test_no_vendor_data_in_tree(self):
         for p in BT.rglob("*"):
             if p.is_file():

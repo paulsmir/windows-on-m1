@@ -1,17 +1,22 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Radio transmit policy for HCI commands written by the host stack (BthX WRITE_HCI).
+ * Radio policy for HCI commands written by the host stack (BthX WRITE_HCI) — DEFAULT DENY.
  *
- * Purpose: let the Windows Bluetooth stack own the controller (B5/B6) while the radio
- * may not transmit (user decision pending).  In RECEIVE_ONLY mode every command that
- * starts a transmission, or makes the controller answer others (inquiry/page scan),
- * is refused before it reaches the chip and the stack gets the response the Core
- * specification defines for a refused command: status 0x0C "Command Disallowed",
- * in a Command Status event for commands answered by Command Status, else in a
- * Command Complete event.  Opcode values: Bluetooth Core specification, Vol 4 Part E §7.
+ * In RECEIVE_ONLY mode a stack command reaches the chip only if its opcode is on the
+ * allow-list (bcmbt_policy.c) and, for the few conditional entries, its parameters pass:
+ *   - Write_Scan_Enable only with value 0 (no inquiry/page scan),
+ *   - LE scan enable (legacy/extended) only to disable, or to enable a PASSIVE scan when
+ *     the user's B6a yes is staged (passive_scan_allowed),
+ *   - LE scan parameters are tracked (passive/active) and pass.
+ * Every other opcode — all of Link Control except the two cancels, Link Policy except the
+ * local defaults, Status, Testing, every command addressed to a connection, every
+ * advertising/inquiry/paging/connection command and the whole vendor range 0xFC00-0xFFFF —
+ * is answered locally with status 0x0C Command Disallowed and never reaches the chip.
+ * The driver's own vendor setup (calibration, PTB, BD address) does not pass through here.
  *
- * Stateful only for scanning: LE scan enable is allowed when the last scan parameters
- * chose passive scanning on every PHY.
+ * Opcode numbers: Apple IOBluetooth SDK header Bluetooth.h (macOS 15.5 SDK on the build
+ * host), kBluetoothHCICommand* = BluetoothHCIMakeCommandOpCode(group, command); checked
+ * by tests/test_bt_bcmbt.py against that header when it is present.
  */
 #ifndef BCMBT_POLICY_H
 #define BCMBT_POLICY_H
@@ -22,20 +27,41 @@ typedef enum { BCMBT_POLICY_OPEN = 0, BCMBT_POLICY_RECEIVE_ONLY = 1 } bcmbt_poli
 
 typedef struct bcmbt_policy {
     bcmbt_policy_mode mode;
+    uint8_t passive_scan_allowed; /* user's B6a yes: passive LE scan may be enabled */
     uint8_t legacy_scan_active;   /* last LE Set Scan Parameters: 1 = active */
     uint8_t ext_scan_active;      /* last LE Set Extended Scan Parameters: any PHY active */
     uint32_t refused;             /* commands refused (receipt) */
 } bcmbt_policy;
 
-void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode);
+/* Rule of an allow-list entry. */
+enum {
+    BCMBT_ALLOW = 0,          /* passes unconditionally */
+    BCMBT_ALLOW_SCAN_OFF,     /* Write_Scan_Enable: value 0 only */
+    BCMBT_ALLOW_LE_SCAN_EN,   /* LE Set Scan Enable: disable, or passive with the B6a yes */
+    BCMBT_ALLOW_LE_XSCAN_EN,  /* LE Set Extended Scan Enable: same */
+    BCMBT_ALLOW_LE_SCAN_PRM,  /* LE Set Scan Parameters: tracked */
+    BCMBT_ALLOW_LE_XSCAN_PRM, /* LE Set Extended Scan Parameters: tracked, must parse */
+};
+
+typedef struct bcmbt_allow {
+    uint16_t opcode;
+    uint8_t rule;
+    const char *sdk_name;     /* kBluetoothHCICommand<name> in IOBluetooth Bluetooth.h */
+} bcmbt_allow;
+
+const bcmbt_allow *bcmbt_policy_allow_list(size_t *count);
+
+void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode, int passive_scan_allowed);
 
 /* Inspects one raw HCI command (opcode le16, plen, params).  Returns 1 = send it,
  * 0 = refused: *resp (cap >= 6) holds the synthesized event (raw, no H4 byte) and
- * *resp_len its length; BCMBT_E_INVAL for a malformed command.  Malformed commands
- * are refused in RECEIVE_ONLY mode as well (a parameter we cannot read could enable
- * transmission). */
+ * *resp_len its length; BCMBT_E_INVAL when *resp cannot be built.  A malformed command
+ * is refused in RECEIVE_ONLY mode. */
 int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
                        uint8_t *resp, size_t cap, size_t *resp_len);
+
+/* Which event a refusal uses: 1 = Command Status, 0 = Command Complete. */
+int bcmbt_policy_refusal_is_status(uint16_t opcode);
 
 #define BCMBT_HCI_STATUS_COMMAND_DISALLOWED 0x0cu
 
