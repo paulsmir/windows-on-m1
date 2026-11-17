@@ -26,7 +26,7 @@ the user's explicit yes.
 | Power key held ≈ 10 s | SMC firmware forced off | Mac off; power key boots it again → proxy | operator only |
 
 Device ordering is Windows' job (each line's D3/S5 callbacks; the AppleAns SHN ordering is the
-critical one and is fixed). The SMC session of AppleSmc is quiesced in its `D0Exit` (no key write).
+critical one and is fixed). AppleSmc sends no SMC message at D0Exit/shutdown/restart (live attach; RUNSHEETS rev. 2).
 
 ### 1.2 Contract options for `SYSTEM_OFF` (owner: m1n1)
 
@@ -40,8 +40,9 @@ Rules for `off`:
 - The only persistent write is the PMU `shutdown_flag`; it is written immediately before `off1`
   and cleared again on the fall-back path, so a failed power-off can never leave the Mac set to
   "reboot into off".
-- The guest's AppleSmc session must be quiesced first (its `D0Exit`); m1n1 then wakes the SMC
-  itself (same handshake as PWR-R1, which proves wake-after-quiesce).
+- The guest is stopped (all CPUs in EL2) before m1n1 touches the SMC; m1n1 then talks to endpoint
+  0x20 live if PWR-R1 shows it answers without a handshake, otherwise with its `smc.c` wake (the
+  dcp.c desktop precedent) — the machine is powering off, so no later session is affected.
 - Restart stays on the watchdog (proven, prints BUGCHECK). Asahi's `MBSE=phra` restart is not
   needed; PWR-R1 records PMU `error_counts` before and after a watchdog restart to check that a
   watchdog reset is not counted as a panic (if it is, restart moves to `rest/phra`, also W2).
@@ -81,7 +82,7 @@ first choice because it puts SMC polling into EL2 (PWR1 §2).
   normal recipient.
 - Risk: notifications arriving with nobody draining the mailbox (driver crashed or unloaded
   without quiesce) could fill the I2A FIFO; the SMC's behaviour then is unknown. Mitigation: the
-  100 ms tick drains; `D0Exit` writes `NTAP=0` before quiesce; PWR-R1 records the initial NTAP
+  100 ms tick drains; device removal writes `NTAP=0`; PWR-R1 records the initial NTAP
   value (if iBoot leaves it 1, notifications already flow today and B2 costs no new state).
 - Not affected: charging, power rails, thermal policy.
 - Recommendation: YES after PWR-R2/R3 pass.
@@ -99,11 +100,15 @@ first choice because it puts SMC polling into EL2 (PWR1 §2).
   - m1n1 already owns pre-guest hardware state and passes data to Mu through the launch
     descriptor (`tools/j313_launch_descriptor.py`, `guest_layout.py`).
 - Path: m1n1 (assisted: proxyclient before chainload; standalone: C `smc.c` + a small SPMI read)
-  reads CLKM and `rtc_offset`, quiesces the SMC, and passes `{rtc_unix_s, cntpct_at_read}` to Mu.
+  reads CLKM and `rtc_offset`, leaves the SMC as found, and passes `{rtc_unix_s, cntpct_at_read}` to Mu.
   Mu `VirtualRealTimeClockLib` returns `rtc_unix_s + (CNTPCT − cntpct_at_read)/CNTFRQ` instead of
   uptime. Read-only end to end.
 - Windows `SetTime` (NTP): stays `EFI_UNSUPPORTED`; Windows keeps its own correction. A real
   `SetTime` writes PMU `rtc_offset` (W4).
+- Open point: CLKM is 6 bytes, so it cannot come back in a reply; reading it needs the shared
+  buffer, i.e. an SMC `INITIALIZE` on endpoint 0x20 (not an RTKit management message, but a
+  session-level request whose effect on an iBoot-left session is unverified). Decision R-INIT after
+  PWR-R1; until then the RTC path stays design only.
 - Wake alarms (`ACPI000E`, SMC wake timer): not before sleep exists (§4); W4.
 
 ## 4. Sleep — staged design (no code)

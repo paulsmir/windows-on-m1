@@ -143,7 +143,9 @@ Windows interfaces (end state):
   validation against SRAM), `smc_value` (typed decode incl. IEEE-754 float → fixed point without
   FPU), `smc_battery` (snapshot → batclass units and status flags), `smc_events` (notification
   decode → button/lid/power events). Asahi-derived constants are attributed (MIT option).
-- `windows/` KMDF glue: maps the two `_CRS` memory ranges, runs the RTKit state machine by
+- `windows/` KMDF glue (0.1.0.3): maps the two `_CRS` memory ranges; attaches **live** first (one
+  `READ_KEY #KEY`, no RTKit management message; reads ≤ 4 bytes, no shared buffer); only with
+  `AllowRtkitWake=1` it falls back to the RTKit wake state machine,
   polling (no interrupt in v1): a 100 ms tick services the mailbox (syslog/ioreport acks), the
   battery is refreshed every 5 s (and on query), `BatteryClassStatusNotify` on change and after
   D0 restart; battery IOCTLs reach battc through a WDM preprocess callback (battc owns the IRP);
@@ -194,7 +196,7 @@ additional, earlier, OS-level action.
 
 | Item | Init | Runtime | Interrupts | DMA | Power | Recovery | Owner |
 |---|---|---|---|---|---|---|---|
-| SMC transport | iBoot boots the SMC; m1n1 must not leave an RTKit session open before the guest (quiesce if it used one, e.g. Wi-Fi `pwren`) | AppleSmc (Windows) | v1 polled; v2 AIC 403 → GSIV (registry) level route in m1n1 | none (SRAM shared buffer, no DART) | AppleSmc quiesces RTKit on D3/remove (no NTAP write in v1) | SMC crash → machine reboot (firmware); driver latches FAULTED, never reboots the IOP | Windows driver (+ m1n1 for routing) |
+| SMC transport | iBoot boots the SMC; m1n1 must not leave an RTKit session open before the guest (quiesce if it used one, e.g. Wi-Fi `pwren`) | AppleSmc (Windows) | v1 polled; v2 AIC 403 → GSIV (registry) level route in m1n1 | none (SRAM shared buffer, no DART) | default live attach: no RTKit management message at all; quiesce only on removal of a session AppleSmc woke itself (`AllowRtkitWake=1`); no NTAP write (RUNSHEETS "What touches the SMC") | SMC crash → machine reboot (firmware); driver latches FAULTED, never reboots the IOP | Windows driver (+ m1n1 for routing) |
 | Battery / AC | — | AppleSmc battery miniport | v2: NTAP events → `BatteryClassStatusNotify` | — | — | refresh on resume | Windows driver |
 | Buttons / lid | — | AppleSmc BUTTONS child | needs NTAP (write) | — | wake: SMC event IRQ must stay enabled in standby | — | Windows driver |
 | Shutdown / restart | — | — | — | — | PSCI SYSTEM_OFF/RESET | m1n1 BUGCHECK print kept | m1n1 (final SMC/PMU step), Windows only orders devices |
@@ -222,7 +224,7 @@ idle, RTC.
 Today: Windows shutdown → watchdog reboot → iBoot → m1n1 proxy → Mac stays on.
 End state: Windows orders device D3 (each line's own callbacks; the AppleAns SHN ordering is
 already fixed) → PSCI SYSTEM_OFF → m1n1 rendezvous (all guest CPUs out) → m1n1 SMC session
-(guest's AppleSmc already quiesced in its S5 IRP) → PMU `shutdown_flag=1` + `boot_stage=0`
+(guest AppleSmc sends nothing at S5; m1n1 opens its own session, see PWR2 §1.2) → PMU `shutdown_flag=1` + `boot_stage=0`
 (SPMI NVMEM write) → `MBSE=off1`. Restart: `MBSE=rest/phra` vs watchdog — the watchdog reboot
 is acceptable for restart (proven, prints BUGCHECK); only power-off needs SMC.
 Needs: USER DECISION (PMU NVMEM + SMC write), m1n1 SPMI client (none in m1n1 src today),
@@ -282,7 +284,8 @@ control would be a write (decision per machine). Firmware keeps its own thermal 
 ## 7. Interfaces to other driver lines
 
 - **Wi-Fi/BT**: SMC GPIO 13 (`pwren`) for the Wi-Fi port. If m1n1 drives it before the guest,
-  m1n1 must quiesce its RTKit session before Windows starts (AppleSmc wakes the SMC itself). At
+  m1n1 should leave the session as it found it (or quiesce as `dcp.c` does on desktops; then
+  AppleSmc needs `AllowRtkitWake=1` to wake it). At
   runtime only AppleSmc talks to the SMC; a future D3cold of the Wi-Fi port asks AppleSmc for
   the GPIO through a driver interface (`GUID_APPLESMC_GPIO`, v4).
 - **USB / Type-C (CD321x)**: the PD controller negotiates the charger contract; the SMC reports

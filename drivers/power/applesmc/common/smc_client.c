@@ -90,6 +90,36 @@ void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64
     c->cmd_timeout_us = SMC_DEFAULT_TIMEOUT_US;
 }
 
+#define SMC_LIVE_PROBE_ID 15u
+
+static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply);
+
+enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
+{
+    smc_u8 b[4];
+    smc_u64 reply;
+    enum smc_status st;
+    smc_u32 saved = c->cmd_timeout_us;
+    if (c->rtk.phase != RTK_IDLE)
+        return SMC_E_RESULT;
+    c->rtk.phase = RTK_READY; /* let endpoint-0x20 replies through rtk_receive */
+    c->rtk.shmem = 0;
+    c->ids.outstanding = (smc_u16)(c->ids.outstanding | (1u << SMC_LIVE_PROBE_ID));
+    c->cmd_timeout_us = timeout_us;
+    st = command(c, smc_msg_read(SMC_LIVE_PROBE_ID, SMC_KEY_COUNT_KEY, 4), SMC_LIVE_PROBE_ID, &reply);
+    c->cmd_timeout_us = saved;
+    if (st == SMC_OK)
+        st = smc_reply_check(reply, SMC_LIVE_PROBE_ID, 4, b, 4);
+    if (st != SMC_OK) {
+        c->consecutive_timeouts = 0;
+        c->rtk.phase = RTK_IDLE; /* nothing else was sent */
+        return SMC_E_RESULT;
+    }
+    c->key_count = ((smc_u32)b[0] << 24) | ((smc_u32)b[1] << 16) | ((smc_u32)b[2] << 8) | b[3];
+    c->rtk.flags |= RTK_F_LIVE;
+    return SMC_OK;
+}
+
 enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
 {
     struct rtk_out o;
@@ -201,6 +231,8 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
     enum smc_status st;
     if (!buf || !size || size > SMC_MAX_DATA)
         return SMC_E_INVAL;
+    if (size > 4 && !c->rtk.shmem)
+        return SMC_E_INVAL; /* live mode: no shared buffer */
     if (!alloc_id(c, &id))
         return SMC_E_ID;
     msg = smc_msg_read(id, key, size);
@@ -221,6 +253,8 @@ enum smc_status smc_client_key_info(struct smc_client *c, smc_key key, struct sm
     smc_u8 id, b[6];
     smc_u64 reply;
     enum smc_status st;
+    if (!c->rtk.shmem)
+        return SMC_E_INVAL; /* key-info lands in the shared buffer */
     if (!alloc_id(c, &id))
         return SMC_E_ID;
     st = command(c, smc_msg_key_info(id, key), id, &reply);
@@ -247,6 +281,8 @@ enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 timeout_us)
     struct rtk_out o;
     smc_u64 deadline = now(c) + timeout_us;
     o.count = 0;
+    if (!(c->rtk.flags & RTK_F_WOKEN))
+        return SMC_OK; /* never quiesce a session this AP did not wake (live mode) */
     if (!rtk_start_quiesce(&c->rtk, &o))
         return SMC_E_RESULT;
     if (!flush_out(c, &o, deadline))
@@ -260,11 +296,44 @@ enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 timeout_us)
     return c->rtk.phase == RTK_QUIESCED ? SMC_OK : SMC_E_RESULT;
 }
 
+/* Live mode: no key-info. A key is usable when a read of the table size succeeds (the SMC
+ * refuses a wrong size); BCF0 tries 1 then 4 bytes; keys wider than 4 bytes are not usable. */
+static enum smc_status probe_battery_live(struct smc_client *c)
+{
+    smc_u32 k;
+    smc_u8 b[4];
+    for (k = 0; k < SMC_BK_COUNT; k++) {
+        const struct smc_bkey_desc *d = &smc_bkey_table[k];
+        c->stats.keys_checked++;
+        if (d->size > 4)
+            continue;
+        if (d->size == 0) {
+            if (smc_client_read(c, d->key, b, 1) == SMC_OK)
+                c->bcf0_size = 1;
+            else if (c->rtk.phase == RTK_READY && smc_client_read(c, d->key, b, 4) == SMC_OK)
+                c->bcf0_size = 4;
+        } else if (smc_client_read(c, d->key, b, d->size) != SMC_OK) {
+            if (c->rtk.phase != RTK_READY)
+                return SMC_E_RESULT;
+            continue;
+        }
+        if (c->rtk.phase != RTK_READY)
+            return SMC_E_RESULT;
+        if (d->size == 0 && !c->bcf0_size)
+            continue;
+        c->battery_usable |= 1u << k;
+        c->stats.keys_usable++;
+    }
+    return SMC_OK;
+}
+
 enum smc_status smc_client_probe_battery(struct smc_client *c)
 {
     smc_u32 k;
     c->battery_usable = 0;
     c->bcf0_size = 0;
+    if (smc_client_is_live(c))
+        return probe_battery_live(c);
     if (smc_client_key_count(c, &c->key_count) != SMC_OK)
         return SMC_E_RESULT;
     for (k = 0; k < SMC_BK_COUNT; k++) {

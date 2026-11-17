@@ -341,6 +341,8 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->IoreportAcks = c->rtk.ioreport_acks;
     T->UnknownMsgs = c->rtk.unknown_msgs;
     T->BatteryTag = Ctx->BatteryTag;
+    T->AllowRtkitWake = Ctx->AllowRtkitWake;
+    T->InD0 = Ctx->InD0;
     if (Ctx->ViewValid) {
         T->PowerState = Ctx->View.power_state;
         T->Capacity = Ctx->View.capacity;

@@ -88,21 +88,70 @@ class ReadOnlyPolicy(unittest.TestCase):
             self.assertNotIn("smc_msg_rw(", text, p)
         self.assertIn("&smc_policy_read_only", (DRV / "common/smc_client.c").read_text())
 
-    def test_census_never_writes(self):
-        self.assertFalse(smc_census.value_allowed("MBSE", 4, 0xd0))
-        self.assertFalse(smc_census.value_allowed("NTAP", 1, 0x40))
-        self.assertTrue(smc_census.value_allowed("NTAP", 1, 0xc0))
-        self.assertNotIn("MBSE", smc_census.VALUE_KEYS)
-        ro = smc_census.ReadOnlySMC(object())
-        for m in smc_census.ReadOnlySMC.WRITE_METHODS:
+    def test_census_transport_sends_only_reads(self):
+        """PWR-R1 v2 (architect review 2026-11-17): no RTKit management message, no power state,
+        no write opcode, no INITIALIZE, no stop; every message is READ_KEY <= 4 bytes on ep 0x20."""
+        for live, stale in ((True, 3), (False, 0)):
+            f = smc_census.FakeSmc(live=live, stale=stale)
+            mb = smc_census.Mailbox(f.base, f.read32, f.read64, f.write64, now=f.now)
+            out = smc_census.census(mb, log=lambda *_: None)
+            self.assertTrue(mb.sent)
+            for ep, m in mb.sent:
+                self.assertEqual(ep, 0x20)
+                self.assertEqual(m & 0xFF, 0x10)
+                self.assertTrue(1 <= (m >> 16) & 0xFF <= 4)
+            self.assertTrue(all(off in (smc_census.A2I_SEND0, smc_census.A2I_SEND1)
+                                for off, _ in f.writes))
+            if live:
+                self.assertTrue(out["end_check_ok"])
+            else:
+                self.assertEqual(len(mb.sent), 1)
+        mb = smc_census.Mailbox(0, lambda a: 0, lambda a: 0, lambda a, v: None)
+        for ep, m in ((0, (6 << 52) | 0x220), (0, (0xB << 52) | 0x10), (0x20, 0x11 | (1 << 16)),
+                      (0x20, 0x20 | (1 << 16) | (1 << 24)), (0x20, 0x17), (0x20, 0x13)):
             with self.assertRaises(PermissionError):
-                getattr(ro, m)
+                mb.send(ep, m)
+
+    def test_census_source_has_no_state_changing_calls(self):
+        src = (ROOT / "tools/smc_census.py").read_text()
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        for banned in ("import m1n1.setup", "from m1n1.setup", "m1n1.fw.smc", "m1n1.fw.asc",
+                       ".stop(", "reset_panic_counter(", "spmi.write", "CPU_CONTROL.set", ".boot("):
+            self.assertNotIn(banned, code, banned)
 
     def test_inf_binds_only_appl0008_as_battery(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
         self.assertIn("Class=Battery", inf)
         self.assertIn("{72631E54-78A4-11D0-BCF7-00AA00B7B32A}", inf)
         self.assertEqual(re.findall(r"ACPI\\\\?APPL\d{4}", inf), ["ACPI\\APPL0008"])
+
+
+class DriverMessagePolicy(unittest.TestCase):
+    """Architect review: no quiesce on Dx/shutdown; quiesce only on removal of a session the
+    driver woke itself; the Asahi wake only behind AllowRtkitWake=1."""
+
+    def body(self, name):
+        src = (DRV / "windows/src/driver.c").read_text()
+        i = src.index(f"NTSTATUS {name}(")
+        return src[i:src.index("\n}\n", i)]
+
+    def test_d0exit_sends_nothing(self):
+        b = self.body("AppleSmcEvtD0Exit")
+        self.assertNotIn("smc_client_", b)
+
+    def test_quiesce_only_on_release_of_woken_session(self):
+        src = (DRV / "windows/src/driver.c").read_text()
+        self.assertEqual(src.count("smc_client_quiesce("), 1)
+        b = self.body("AppleSmcEvtReleaseHardware")
+        self.assertIn("smc_client_quiesce(", b)
+        self.assertIn("RTK_F_WOKEN", b)
+
+    def test_wake_is_opt_in(self):
+        b = self.body("AppleSmcEvtD0Entry")
+        self.assertLess(b.index("smc_client_attach_live("), b.index("smc_client_start("))
+        self.assertIn("ctx->AllowRtkitWake", b)
+        self.assertIn("AllowRtkitWake = v == 1", (DRV / "windows/src/driver.c").read_text())
+        self.assertNotIn("AllowRtkitWake", (DRV / "windows/AppleSmc.inf").read_text())
 
 
 class HostCore(unittest.TestCase):

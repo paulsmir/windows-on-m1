@@ -34,6 +34,8 @@ struct sim_smc {
     int crash_after_commands;  /* >0: send a crashlog after this many SMC commands */
     smc_u32 smc_commands;
     int ntap;                  /* NTAP value (notifications) */
+    int require_wake;          /* endpoint 0x20 silent until an IOP power INIT */
+    int awake;
     int mute;                  /* never answer anything */
     /* observed AP -> IOP traffic */
     struct rtk_msg log[SIM_LOG];

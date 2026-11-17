@@ -242,6 +242,18 @@ static void test_battery(void)
     smc_battery_derive(&r, &w);
     CHECK(w.rate == 18000);
 
+    /* no CHNC (live mode): CHSC decides, as Asahi's fallback */
+    r.present &= ~(1u << SMC_BK_CHNC);
+    put(&r, SMC_BK_CHSC, 1);
+    smc_battery_derive(&r, &w);
+    CHECK(w.state == SMC_CHG_CHARGING);
+    put(&r, SMC_BK_CHSC, 0);
+    smc_battery_derive(&r, &w);
+    CHECK(w.state == SMC_CHG_NOT_CHARGING);
+    r.present &= ~(1u << SMC_BK_CHSC);
+    smc_battery_derive(&r, &w);
+    CHECK(w.state == SMC_CHG_UNKNOWN);
+    put(&r, SMC_BK_CHNC, 0);
     /* full */
     put(&r, SMC_BK_BSFC, 1);
     smc_battery_derive(&r, &v);
@@ -606,6 +618,57 @@ static void test_review_fixes(void)
     CHECK(c.stats.mbox_ep_high == 1 && c.stats.id_mismatch == 1 && c.ids.outstanding == 0);
 }
 
+/* Live attach (architect review): only SMC reads, never an RTKit management message. */
+static int mgmt_messages(const struct sim_smc *s)
+{
+    smc_u32 i, n = 0;
+    for (i = 0; i < s->nlog; i++)
+        if (s->log[i].ep != SMC_ENDPOINT || smc_msg_cmd(s->log[i].msg) != SMC_MSG_READ_KEY)
+            n++;
+    return (int)n;
+}
+
+static void test_live_attach(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    smc_u8 b[8];
+    struct smc_key_info info;
+    /* live endpoint: battery readable with reads only, no mgmt, no INITIALIZE, no quiesce */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_attach_live(&c, 500000) == SMC_OK);
+    CHECK(smc_client_is_live(&c) && c.key_count == 0x500u && c.rtk.shmem == 0);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.bcf0_size == 1);
+    CHECK(c.battery_usable & (1u << SMC_BK_B0AV));
+    CHECK(!(c.battery_usable & (1u << SMC_BK_CHNC))); /* 8 bytes: needs the shared buffer */
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capacity == 23940u && v.state == SMC_CHG_DISCHARGING);
+    CHECK(smc_client_read(&c, smc_key_from_str("CHNC"), b, 8) == SMC_E_INVAL);
+    CHECK(smc_client_key_info(&c, smc_key_from_str("B0AV"), &info) == SMC_E_INVAL);
+    CHECK(smc_client_quiesce(&c, 100000) == SMC_OK); /* no-op: not our session */
+    CHECK(mgmt_messages(&s) == 0);
+    CHECK(no_writes(&s));
+    /* older layout: BCF0 is 4 bytes, found by the second read */
+    setup(&s, &c);
+    sim_battery_keys(&s, 0, 1, 1);
+    CHECK(smc_client_attach_live(&c, 500000) == SMC_OK && smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.bcf0_size == 4 && mgmt_messages(&s) == 0);
+    /* not live: exactly one READ was sent, phase back to IDLE, nothing else */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.require_wake = 1;
+    CHECK(smc_client_attach_live(&c, 500000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_IDLE && s.nlog == 1 && mgmt_messages(&s) == 0);
+    /* a full wake afterwards still works, and only a woken session is quiesced */
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK && (c.rtk.flags & RTK_F_WOKEN));
+    CHECK(smc_client_quiesce(&c, 100000) == SMC_OK && c.rtk.phase == RTK_QUIESCED);
+}
+
 int main(void)
 {
     test_keys();
@@ -623,6 +686,7 @@ int main(void)
     test_client_battery(0);
     test_client_timeout();
     test_review_fixes();
+    test_live_attach();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

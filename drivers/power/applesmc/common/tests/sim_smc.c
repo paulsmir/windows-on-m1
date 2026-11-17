@@ -61,6 +61,8 @@ static void smc_cmd(struct sim_smc *s, smc_u64 m)
     smc_u32 size = smc_msg_size(m), arg = smc_msg_arg(m);
     struct sim_key *k;
     smc_u8 *sh = &s->sram[s->shmem - s->sram_base];
+    if (s->require_wake && !s->awake)
+        return; /* not live from the AP side */
     if (cmd == SMC_MSG_INITIALIZE) {
         sim_push(s, SMC_ENDPOINT, s->shmem_override ? s->shmem_override : s->shmem);
         return;
@@ -122,6 +124,7 @@ static void mgmt(struct sim_smc *s, smc_u64 m)
     switch (type) {
     case RTK_MGMT_SET_IOP_PWR:
         if ((m & 0xffffu) == RTK_PWR_INIT) {
+            s->awake = 1;
             if (s->hello)
                 sim_push(s, RTK_EP_MGMT,
                          rtk_mgmt(RTK_MGMT_HELLO, s->hello_min | ((smc_u64)s->hello_max << 16)));
@@ -258,6 +261,7 @@ void sim_battery_keys(struct sim_smc *s, int layout27, int on_ac, int charging)
     sim_add_key(s, "ACSt", "hex_", 4, R, &acst);
     sim_add_key(s, "ACPW", "ui32", 4, R, &zero32);
     sim_add_key(s, "CHWA", "flag", 1, RW, &zero);
+    sim_add_key(s, "CHSC", "flag", 1, R, &chce);
     sim_add_key(s, "NTAP", "flag", 1, SMC_KEYFLAG_WRITE, &zero);
     sim_add_key(s, "MBSE", "ch8*", 4, SMC_KEYFLAG_WRITE | SMC_KEYFLAG_FUNCTION, 0);
     (void)one;

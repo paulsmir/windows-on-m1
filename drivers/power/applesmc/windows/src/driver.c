@@ -114,6 +114,18 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
                                                  PAGE_READONLY | PAGE_NOCACHE);
     if (!ctx->Mbox || !ctx->Sram)
         return STATUS_INSUFFICIENT_RESOURCES;
+    {
+        WDFKEY key;
+        ULONG v = 0;
+        DECLARE_CONST_UNICODE_STRING(name, L"AllowRtkitWake");
+        ctx->AllowRtkitWake = FALSE;
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
+                ctx->AllowRtkitWake = v == 1;
+            WdfRegistryClose(key);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -122,6 +134,14 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
+    /* Device removal (not system shutdown, not Dx): hand back a session this driver woke, as
+     * Asahi macsmc does on unbind (apple_smc_rtkit_shutdown -> apple_rtkit_quiesce) and m1n1
+     * smc_shutdown does after its own use. A live-attached session is left exactly as found. */
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Mbox && ctx->Client.rtk.phase == RTK_READY && (ctx->Client.rtk.flags & RTK_F_WOKEN))
+        (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_TIMEOUT_US);
+    AppleSmcWriteTelemetry(ctx);
+    WdfWaitLockRelease(ctx->Lock);
     if (ctx->Mbox)
         MmUnmapIoSpace((PVOID)ctx->Mbox, ctx->MboxLength);
     if (ctx->Sram)
@@ -144,14 +164,28 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    ctx->InD0 = TRUE;
+    if (ctx->Client.rtk.phase == RTK_READY && ctx->Probed) {
+        /* Back from Dx with the session untouched (D0Exit sends nothing): no messages. */
+        (void)AppleSmcBatteryRefreshLocked(ctx);
+        AppleSmcWriteTelemetry(ctx);
+        WdfWaitLockRelease(ctx->Lock);
+        return STATUS_SUCCESS;
+    }
     AppleSmcPlatformInit(ctx, &platform);
     smc_client_init(&ctx->Client, &platform, (smc_u64)ctx->SramPhysical.QuadPart,
                     (smc_u64)ctx->SramLength);
     ctx->Probed = FALSE;
-    ctx->InD0 = TRUE;
-    /* The battery tag survives D0 cycles (same battery); it is dropped only when a read fails. */
-    if (smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US) != SMC_OK) {
-        ctx->LastStartStatus = STATUS_IO_TIMEOUT;
+    /*
+     * 1. Live attach: one SMC READ_KEY "#KEY", no RTKit management message.
+     * 2. Only if that gets no answer AND the device key has AllowRtkitWake=1: the Asahi wake
+     *    (IOP power INIT ... AP power ON, STARTEP 0x20, INITIALIZE). Default 0 (PWR-R2).
+     * The battery tag survives D0 cycles (same battery); it is dropped only when a read fails.
+     */
+    if (smc_client_attach_live(&ctx->Client, APPLESMC_LIVE_TIMEOUT_US) != SMC_OK &&
+        (!ctx->AllowRtkitWake ||
+         smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US) != SMC_OK)) {
+        ctx->LastStartStatus = ctx->AllowRtkitWake ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_CONNECTED;
     } else if (smc_client_probe_battery(&ctx->Client) != SMC_OK) {
         ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
     } else {
@@ -170,10 +204,10 @@ NTSTATUS AppleSmcEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     UNREFERENCED_PARAMETER(TargetState);
+    /* Dx / system shutdown / restart: no SMC message (Asahi macsmc has no suspend or shutdown
+     * callback; the SMC keeps running). The poll tick is already stopped (self-managed I/O
+     * suspend); the session stays as it is for the next D0Entry. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Client.rtk.phase == RTK_READY)
-        (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_TIMEOUT_US);
-    ctx->Probed = FALSE;
     ctx->InD0 = FALSE; /* battc queries are served from the cached view until D0 */
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);

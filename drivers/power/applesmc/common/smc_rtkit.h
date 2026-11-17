@@ -69,6 +69,8 @@ enum rtk_fault {
 #define RTK_F_IOREPORT_BUF 0x20u
 #define RTK_F_OSLOG_BUF 0x40u
 #define RTK_F_UNKNOWN_MSG 0x80u
+#define RTK_F_LIVE 0x200u         /* endpoint 0x20 answered without any RTKit handshake */
+#define RTK_F_WOKEN 0x400u        /* this AP sent the IOP power INIT (owns the session) */
 
 struct rtk_msg {
     smc_u8 ep;

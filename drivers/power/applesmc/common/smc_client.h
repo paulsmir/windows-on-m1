@@ -61,7 +61,16 @@ struct smc_client {
 void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64 sram_base,
                      smc_u64 sram_size);
 /* Wake the SMC and wait for the shared buffer. SMC_OK when RTK_READY. */
+/*
+ * Live attach (default): sends exactly one SMC READ_KEY "#KEY" (id 15) and NO RTKit management
+ * message. If the endpoint answers, the client is READY in live mode: reads of <= 4 bytes only
+ * (no shared buffer, no key-info, no INITIALIZE). Otherwise the phase returns to IDLE.
+ */
+enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us);
+/* Full RTKit wake (Asahi apple_rtkit_wake): IOP power INIT, HELLO reply, EPMAP replies, system
+ * STARTEPs, AP power ON, STARTEP 0x20, SMC INITIALIZE. Only when the platform allows it. */
 enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us);
+SMC_INLINE int smc_client_is_live(const struct smc_client *c) { return (c->rtk.flags & RTK_F_LIVE) != 0; }
 enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, smc_u32 size);
 enum smc_status smc_client_key_info(struct smc_client *c, smc_key key, struct smc_key_info *info);
 enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count);

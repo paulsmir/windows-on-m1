@@ -79,6 +79,7 @@ void rtk_start_wake(struct rtk_state *s, struct rtk_out *out)
     if (s->phase != RTK_IDLE && s->phase != RTK_QUIESCED)
         return;
     s->phase = RTK_WAKE_SENT;
+    s->flags |= RTK_F_WOKEN;
     emit(out, RTK_EP_MGMT, rtk_mgmt(RTK_MGMT_SET_IOP_PWR, RTK_PWR_INIT));
 }
 

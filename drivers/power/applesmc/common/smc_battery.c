@@ -31,6 +31,7 @@ const struct smc_bkey_desc smc_bkey_table[SMC_BK_COUNT] = {
     [SMC_BK_ACPW] = { K('A', 'C', 'P', 'W'), 4, 0 },
     [SMC_BK_CHWA] = { K('C', 'H', 'W', 'A'), 1, 0 },
     [SMC_BK_CHLS] = { K('C', 'H', 'L', 'S'), 2, 0 },
+    [SMC_BK_CHSC] = { K('C', 'H', 'S', 'C'), 1, 0 },
 };
 #undef K
 
@@ -135,6 +136,10 @@ enum smc_charge_state smc_battery_charge_state(const struct smc_battery_raw *raw
             return SMC_CHG_NOT_CHARGING;
         return SMC_CHG_CHARGING;
     }
+    /* Asahi fallback: system charging flag (also the only source in live mode, where the
+     * 8-byte CHNC cannot be read without the shared buffer). */
+    if (HAS(SMC_BK_CHSC))
+        return V(SMC_BK_CHSC) ? SMC_CHG_CHARGING : SMC_CHG_NOT_CHARGING;
     return SMC_CHG_UNKNOWN;
 }
 

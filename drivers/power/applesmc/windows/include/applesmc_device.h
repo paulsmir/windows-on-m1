@@ -14,6 +14,7 @@
 
 #define APPLESMC_POOL_TAG 'cmSA'
 #define APPLESMC_START_TIMEOUT_US 1000000u
+#define APPLESMC_LIVE_TIMEOUT_US 500000u
 #define APPLESMC_QUIESCE_TIMEOUT_US 200000u
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
@@ -34,6 +35,7 @@ typedef struct _APPLESMC_DEVICE {
     BOOLEAN ViewValid;
     BOOLEAN Probed;
     BOOLEAN InD0;
+    BOOLEAN AllowRtkitWake;  /* device key AllowRtkitWake=1; default FALSE */
     ULONG Ticks;
     ULONG BatteryTag;          /* BATTERY_TAG_INVALID (0) while no valid reading */
     ULONG NextTag;

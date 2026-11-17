@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 1u
+#define APPLESMC_TELEMETRY_VERSION 2u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -17,6 +17,7 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int KeysChecked, KeysUsable, KeysMismatch;
     unsigned int SyslogAcks, IoreportAcks, UnknownMsgs;
     unsigned int BatteryTag;
+    unsigned int AllowRtkitWake, InD0;
     /* last derived view (batclass units) */
     unsigned int PowerState, Capacity, FullCapacity, DesignCapacity, Voltage;
     int Rate;
@@ -24,7 +25,7 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int Percent, ChargeState, ChargeLimitPct, Healthy;
     /* raw readings, indexed by enum smc_bkey; RawPresent bit i = key i read */
     unsigned int RawPresent;
-    long long Raw[26];
+    long long Raw[27];
 } APPLESMC_TELEMETRY;
 
 #define FILE_DEVICE_APPLESMC 0x8a53u
