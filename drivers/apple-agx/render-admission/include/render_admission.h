@@ -1388,6 +1388,8 @@ typedef struct _ADMISSION_CONTEXT {
     ULONGLONG DeferredAddress;
     ULONGLONG DeferredPresentId;
     ULONG FailedFlips;
+    ULONGLONG PendingOffset;  /* pool offset of the queued flip (retry) */
+    ULONG Retries;            /* of the queued flip after IRQ_ERROR */
   } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
   volatile LONG DisplayHotplugPending;
 #endif
