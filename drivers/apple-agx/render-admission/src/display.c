@@ -61,7 +61,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildRelations(
                             STATUS_PENDING);
   if (!context->Started || ChildRelations == NULL)
     status = STATUS_INVALID_PARAMETER;
-  else if (ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR))
+  else if (ChildRelationsSize < (context->DisplayTargets.Count + 1u) *
+                                    sizeof(DXGK_CHILD_DESCRIPTOR))
     status = STATUS_BUFFER_TOO_SMALL;
   if (!NT_SUCCESS(status)) {
     AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
@@ -70,22 +71,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildRelations(
     return status;
   }
 
-  RtlZeroMemory(ChildRelations, ChildRelationsSize);
-  ChildRelations[0].ChildDeviceType = TypeVideoOutput;
-  ChildRelations[0].ChildCapabilities.HpdAwareness =
-      /* J313 is a portable computer.  The integrated panel follows the
-       * documented portable-laptop contract: dxgkrnl may query connection
-       * status through DxgkDdiQueryChildStatus. */
-      HpdAwarenessInterruptible;
-  ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-      D3DKMDT_VOT_INTERNAL;
-  ChildRelations[0]
-      .ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
-      D3DKMDT_MOA_NONE;
-  ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes =
-      FALSE;
-  ChildRelations[0].AcpiUid = 0;
-  ChildRelations[0].ChildUid = 0;
+  /* TBX-S2a: child 0 keeps the documented portable-panel contract
+   * (HpdAwarenessInterruptible, VOT_INTERNAL, AcpiUid 0, ChildUid 0);
+   * further children only with Wom1ExternalDisplays and broker instances. */
+  status = AdmissionDisplayTargetsChildRelations(context, ChildRelations,
+                                                 ChildRelationsSize);
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildRelations, 2u,
                             status);
@@ -104,12 +94,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryChildStatus(
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildStatus, 1u,
                             STATUS_PENDING);
-  if (!context->Started || ChildStatus == NULL || ChildStatus->ChildUid != 0)
+  if (!context->Started || ChildStatus == NULL)
     status = STATUS_INVALID_PARAMETER;
-  else if (ChildStatus->Type != StatusConnection)
-    status = STATUS_NOT_SUPPORTED;
   else
-    ChildStatus->HotPlug.Connected = TRUE;
+    status = AdmissionDisplayTargetsChildStatus(context, ChildStatus);
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryChildStatus, 2u, status);
   return status;
@@ -126,10 +114,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryDeviceDescriptor(
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryDeviceDescriptor, 1u,
                             STATUS_PENDING);
-  if (!context->Started || DeviceDescriptor == NULL || ChildUid != 0)
+  if (!context->Started || DeviceDescriptor == NULL)
     status = STATUS_INVALID_PARAMETER;
   else
-    status = STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
+    status = AdmissionDisplayTargetsDescriptor(context, ChildUid, DeviceDescriptor);
   AdmissionRecordDisplayDdi(context->PhysicalDeviceObject,
                             AdmissionDisplayDdiQueryDeviceDescriptor, 2u,
                             status);
