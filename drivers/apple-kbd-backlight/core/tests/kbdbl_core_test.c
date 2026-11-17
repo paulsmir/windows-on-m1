@@ -615,6 +615,20 @@ static void test_power_ref(void)
     CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_RELEASE);
     CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_NONE);
 
+    /* Removal while an acquire is in flight (review of d34245a9): cleanup's
+     * decide sees the acquire and does nothing; the driver then forces
+     * wanted = 0 (Removing) so the acquirer releases its own reference on the
+     * re-decide; nothing is left held after cleanup. */
+    memset(&r, 0, sizeof(r));
+    count = 0;
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_ACQUIRE);   /* IOCTL thread */
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_NONE);      /* cleanup, Removing set */
+    count++;                                                       /* StopIdle returns */
+    CHECK(kbdbl_power_ref_acquired(&r, 1) == 1);
+    CHECK(kbdbl_power_ref_decide(&r, 0 /* Removing forces 0 */, 0) == KBDBL_PREF_RELEASE);
+    count--;
+    CHECK(count == 0 && !r.holding && !r.acquiring);
+
     /* Exhaustive two-caller interleavings of decide/call/complete for every
      * pair of wanted values: count stays in 0..1 and converges. */
     for (a = 0; a < 2; a++) {

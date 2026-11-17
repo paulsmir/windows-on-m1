@@ -101,7 +101,8 @@ VOID KbdblUpdatePowerReference(PKBDBL_DEVICE_CONTEXT Context)
         wanted = Context->State;
         wanted.in_d0 = 1;
         action = kbdbl_power_ref_decide(&Context->PowerRef,
-            kbdbl_effective_level(&wanted, &Context->Config) != 0,
+            !Context->Removing &&
+                kbdbl_effective_level(&wanted, &Context->Config) != 0,
             Context->HardwareFault);
         WdfSpinLockRelease(lock);
 
@@ -634,6 +635,10 @@ VOID KbdblEvtSelfManagedIoCleanup(WDFDEVICE Device)
     /* Timer, display callback and VHF are stopped; the queue is purged at
      * removal.  Release a held reference through the same decision. */
     WdfSpinLockAcquire(context->Lock);
+    /* An IOCTL may still be inside StopIdle (the queue is not power-managed):
+     * from now on no light is wanted, so that acquirer releases on its
+     * re-decide. */
+    context->Removing = TRUE;
     release = kbdbl_power_ref_decide(&context->PowerRef, 0, 0) == KBDBL_PREF_RELEASE;
     WdfSpinLockRelease(context->Lock);
     if (release)

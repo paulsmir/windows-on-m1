@@ -343,5 +343,21 @@ class WindowsPackageTests(unittest.TestCase):
             self.assertNotRegex(text, r"(?i)0x23b7", source.name)
 
 
+
+class PowerReferenceRemovalTests(unittest.TestCase):
+    def test_removing_forces_no_light_wanted(self):
+        """Review of d34245a9: an acquire in flight at SelfManagedIoCleanup must
+        release on its re-decide; cleanup sets Removing under the lock and the
+        decision then wants no light."""
+        src = (DRIVER / "windows" / "src" / "device.c").read_text()
+        upd = src[src.index("VOID KbdblUpdatePowerReference("):]
+        upd = upd[:upd.index("\n}\n")]
+        self.assertIn("!Context->Removing &&", upd)
+        cleanup = src[src.index("VOID KbdblEvtSelfManagedIoCleanup("):]
+        cleanup = cleanup[:cleanup.index("\n}\n")]
+        self.assertLess(cleanup.index("context->Removing = TRUE;"),
+                        cleanup.index("kbdbl_power_ref_decide("))
+
+
 if __name__ == "__main__":
     unittest.main()

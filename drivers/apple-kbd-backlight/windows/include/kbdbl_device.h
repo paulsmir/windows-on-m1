@@ -37,6 +37,7 @@ typedef struct _KBDBL_DEVICE_CONTEXT {
     BOOLEAN ObservedValid;          /* registers read at the last D0 entry */
     ULONG ObservedControl, ObservedOff, ObservedOn;
     struct kbdbl_power_ref PowerRef;  /* WdfDeviceStopIdle outstanding (core) */
+    BOOLEAN Removing;               /* set in SelfManagedIoCleanup: no light wanted */
     BOOLEAN ActivitySourceSeen;     /* idle policy armed */
     BOOLEAN PersistPending;
 
