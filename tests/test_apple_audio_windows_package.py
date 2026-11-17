@@ -152,7 +152,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             body = body[:body.index("\n}\n")]
             self.assertIn("AaModelSubmit(", body, cb)
             self.assertIn(ev, body, cb)
-        self.assertIn("return AaModelSubmit(ctx, AA_ME_PREPARE_HW", dev)
+        self.assertIn("status = AaModelSubmit(ctx, AA_ME_PREPARE_HW", dev)
         for gone in ("AaHeadphoneProbe", "AaDartSuspend", "AaDartEnable", "AaDmaMap", "AaDmaUnmap",
                      "HwStart", "HwStop", "LinkAcquire"):
             self.assertNotIn(gone, dev, gone)
@@ -341,10 +341,26 @@ class AppleAudioAddPathReceiptTests(unittest.TestCase):
         steps = re.findall(r"AA_ADD_STEP\((\d+),", add + circ)
         self.assertEqual(len(steps), len(set(steps)))
         for call in ("AcxDeviceInitInitialize", "WdfDeviceCreate", "AcxDeviceInitialize", "WdfInterruptCreate",
-                     "WdfTimerCreate", "AcxCircuitCreate", "AcxPinCreate", "AcxJackCreate", "AcxDeviceAddCircuit",
-                     "AcxDataFormatCreate"):
+                     "WdfTimerCreate", "AcxCircuitCreate", "AcxPinCreate", "AcxJackCreate", "AcxPinAddJacks",
+                     "AcxCircuitAddPins", "AcxDataFormatCreate"):
             self.assertRegex(add + circ, r"AA_ADD_STEP\([^;]*" + call + r"\(")
         self.assertIn("AaAddReceipt(999, STATUS_SUCCESS)", add)
+
+    def test_circuits_follow_the_acx_sample(self):
+        """ACX AudioCodec sample: component id set, jacks added to the bridge pin, pins added to the
+        circuit, circuits added to the device in PrepareHardware and removed in ReleaseHardware."""
+        cir = (WIN / "src" / "circuit.c").read_text()
+        dev = (WIN / "src" / "device.c").read_text()
+        for name in ("AaCreateRenderCircuit", "AaCreateCaptureCircuit"):
+            body = cir[cir.index("NTSTATUS " + name + "("):]
+            body = body[:body.index("\n}\n")]
+            for call in ("AcxCircuitInitSetComponentId(", "AcxPinAddJacks(", "AcxCircuitAddPins(circuit, pins, ARRAYSIZE(pins))"):
+                self.assertIn(call, body, name)
+            self.assertNotIn("AcxDeviceAddCircuit", body)
+        prep = dev[dev.index("NTSTATUS AaEvtPrepareHardware("):dev.index("VOID AaUnmapResources(")]
+        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware("):dev.index("NTSTATUS AaEvtD0Entry(")]
+        self.assertEqual(prep.count("AcxDeviceAddCircuit("), 2)
+        self.assertEqual(rel.count("AcxDeviceRemoveCircuit("), 2)
 
     def test_version_resource_matches_driverver(self):
         inf = (WIN / "AppleAudio.inf").read_text()
