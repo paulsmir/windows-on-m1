@@ -92,5 +92,8 @@ int aisp_dapf_check_machine(const struct aisp_dapf *d, const struct aisp_machine
 bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,
                        uint64_t end)
 {
-    return e && (r0_word & 0xffu) == e->r0 && r4_word == e->r4 && start == e->start && end == e->end;
+    /* The END register stores bits 63:2 only: EXP2687 wrote 0x80152ffff and
+     * read 0x80152fffc in every slot.  START, r0 and r4 read back exactly. */
+    return e && (r0_word & 0xffu) == e->r0 && r4_word == e->r4 && start == e->start &&
+           (end & ~(uint64_t)AISP_DAPF_END_IGNORED) == (e->end & ~(uint64_t)AISP_DAPF_END_IGNORED);
 }
