@@ -64,6 +64,18 @@ class J313AudioContractTests(unittest.TestCase):
         self.path = gen.CONFIG_DIR / "j313-audio.json"
         self.c = gen.load_contract(self.path)
 
+    def test_speaker_parameter_attribution(self):
+        # D7 (2026-11-17): the J313 protection numbers come from speakersafetyd; the commit, the
+        # file, its hash and the licence are recorded in the config, the generated table and the notices.
+        commit = "a87e6da5627150edd3ac45c622739c5998ebc3a1"
+        file_sha = "d406bafc24c42179980db2ea6cb39d8d31aa1c503363a48e8412cc27adf3c890"
+        src = json.loads((ROOT / "config" / "j313-audio.json").read_text())["speakers"]["protection"]["source"]
+        gen = (ROOT / "drivers" / "audio" / "common" / "src" / "apple_audio_machines.generated.c").read_text()
+        notices = (ROOT / "drivers" / "audio" / "THIRD_PARTY_NOTICES.md").read_text()
+        for text in (src, gen, notices):
+            for needle in (commit, file_sha, "GPL-2.0-only", "D7"):
+                self.assertIn(needle, text)
+
     def test_generated_outputs_are_current(self):
         _, rendered = gen.outputs()
         for path, text in rendered.items():

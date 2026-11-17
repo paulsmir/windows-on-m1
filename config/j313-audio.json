@@ -141,7 +141,7 @@
       }
     ],
     "protection": {
-      "source": "AsahiLinux speakersafetyd conf/apple/j313.conf (GPL-2.0-only file; numeric facts, licence review D7) + macaudio j313 cfg",
+      "source": "AsahiLinux speakersafetyd a87e6da5627150edd3ac45c622739c5998ebc3a1 conf/apple/j313.conf (sha256 d406bafc24c42179980db2ea6cb39d8d31aa1c503363a48e8412cc27adf3c890; SPDX GPL-2.0-only, Copyright The Asahi Linux Contributors; numeric parameters only, use granted by the project owner 2026-11-17 as decision D7; drivers/audio/THIRD_PARTY_NOTICES.md) + macaudio j313 cfg",
       "sense_channels": 4,
       "sense_rate": 48000,
       "t_ambient_c": 50.0,

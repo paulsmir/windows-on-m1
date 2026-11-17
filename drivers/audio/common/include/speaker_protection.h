@@ -6,7 +6,9 @@
  * "speakersafetyd (user space)", re-implemented in integer arithmetic so that
  * it runs inside the Windows kernel driver that owns the amplifiers.  The
  * equations are documented in docs/drivers/audio/DESIGN.md section 4; no code
- * was copied (speakersafetyd is GPL-2.0-only after 2.0.2).
+ * was copied (speakersafetyd is GPL-2.0-only after 2.0.2).  Per-machine parameter
+ * values and their sources (upstream commit, file, licence, permission) are in
+ * the generated machine table comment and drivers/audio/THIRD_PARTY_NOTICES.md.
  *
  * Units: temperatures in nano-degrees Celsius (int64), power in microwatts,
  * gains in hundredths of a dB (centi-dB, <= 0), time in 100 ns ticks.

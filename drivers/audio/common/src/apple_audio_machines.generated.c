@@ -6,7 +6,7 @@ static const struct aa_soc_desc g_soc_t8103 = {
     {0, 1, 2, 3, 4, 4}, 24u, 1u, AA_DART_GEN1,
 };
 
-/* j313: protection parameters - AsahiLinux speakersafetyd conf/apple/j313.conf (GPL-2.0-only file; numeric facts, licence review D7) + macaudio j313 cfg */
+/* j313: protection parameters - AsahiLinux speakersafetyd a87e6da5627150edd3ac45c622739c5998ebc3a1 conf/apple/j313.conf (sha256 d406bafc24c42179980db2ea6cb39d8d31aa1c503363a48e8412cc27adf3c890; SPDX GPL-2.0-only, Copyright The Asahi Linux Contributors; numeric parameters only, use granted by the project owner 2026-11-17 as decision D7; drivers/audio/THIRD_PARTY_NOTICES.md) + macaudio j313 cfg */
 static const struct sp_model_params g_prot_j313 = {
     1u, 2u, 4u, 48000u,
     50000, 5000, 20000,
