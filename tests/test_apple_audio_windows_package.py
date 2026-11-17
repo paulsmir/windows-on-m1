@@ -372,5 +372,21 @@ class AppleAudioAddPathReceiptTests(unittest.TestCase):
         self.assertIn("HKR,Parameters,AddStep,0x00010001,0", inf)
 
 
+class AppleAudioAcxAttributesTests(unittest.TestCase):
+    """EXP2677/2678: AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, ...) failed with 0xC000000D (AddStep 105).
+    Every ACX creator in the pinned WDK ACX 1.1 headers declares Attributes as _In_ (not _In_opt_), so no
+    Acx*Create call may receive WDF_NO_OBJECT_ATTRIBUTES or NULL."""
+
+    def test_no_acx_creator_gets_null_attributes(self):
+        calls = 0
+        for src in (WIN / "src").glob("*.c"):
+            text = src.read_text()
+            for m in re.finditer(r"\bAcx\w*Create\(([^;]*)\);", text):
+                calls += 1
+                self.assertNotIn("WDF_NO_OBJECT_ATTRIBUTES", m.group(1), src.name)
+                self.assertNotRegex(m.group(1), r",\s*NULL\s*,", src.name)
+        self.assertGreaterEqual(calls, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

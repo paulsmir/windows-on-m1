@@ -142,6 +142,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     ACX_JACK_CONFIG jackCfg;
     ACX_JACK_CALLBACKS jackCb;
     WDF_OBJECT_ATTRIBUTES jackAttr;
+    WDF_OBJECT_ATTRIBUTES pinAttr;
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(name, L"Headphones");
 
@@ -158,6 +159,11 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
     AA_ADD_STEP(104, AcxCircuitCreate(Device, &attr, &init, &circuit));
+    /* ACX object creators take non-optional attributes (acxpin.h AcxPinCreate: _In_ PWDF_OBJECT_ATTRIBUTES;
+     * EXP2677/2678: WDF_NO_OBJECT_ATTRIBUTES -> 0xC000000D at the first pin).  Parent = circuit, as the ACX
+     * AudioCodec sample (Common/RenderCircuit.cpp) does. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&pinAttr);
+    pinAttr.ParentObject = circuit;
     AaGetCircuitContext(circuit)->Dev = Ctx;
     AaGetCircuitContext(circuit)->Dir = AA_RT_RENDER;
 
@@ -166,7 +172,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     pinCfg.Type = AcxPinTypeSink;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
-    AA_ADD_STEP(105, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]));
+    AA_ADD_STEP(105, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]));
     status = AaAddFormats(Device, pins[0], 110); /* steps 110-113 */
     if (!NT_SUCCESS(status))
         return status;
@@ -176,7 +182,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     pinCfg.Type = AcxPinTypeSource;
     pinCfg.Communication = AcxPinCommunicationNone;
     pinCfg.Category = &g_KsNodeHeadphones;
-    AA_ADD_STEP(106, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]));
+    AA_ADD_STEP(106, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[1]));
 
     ACX_JACK_CALLBACKS_INIT(&jackCb);
     jackCb.EvtAcxJackRetrievePresenceState = AaEvtJackPresence;
@@ -190,6 +196,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
+    jackAttr.ParentObject = pins[1]; /* the bridge pin, as the ACX AudioCodec sample */
     AA_ADD_STEP(107, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->Jack));
     AaGetJackContext(Ctx->Jack)->Dev = Ctx;
     AA_ADD_STEP(108, AcxPinAddJacks(pins[1], &Ctx->Jack, 1));
@@ -211,6 +218,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     ACX_JACK_CONFIG jackCfg;
     ACX_JACK_CALLBACKS jackCb;
     WDF_OBJECT_ATTRIBUTES jackAttr;
+    WDF_OBJECT_ATTRIBUTES pinAttr;
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(name, L"HeadsetMicrophone");
 
@@ -227,6 +235,11 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
     AA_ADD_STEP(204, AcxCircuitCreate(Device, &attr, &init, &circuit));
+    /* ACX object creators take non-optional attributes (acxpin.h AcxPinCreate: _In_ PWDF_OBJECT_ATTRIBUTES;
+     * EXP2677/2678: WDF_NO_OBJECT_ATTRIBUTES -> 0xC000000D at the first pin).  Parent = circuit, as the ACX
+     * AudioCodec sample (Common/RenderCircuit.cpp) does. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&pinAttr);
+    pinAttr.ParentObject = circuit;
     AaGetCircuitContext(circuit)->Dev = Ctx;
     AaGetCircuitContext(circuit)->Dir = AA_RT_CAPTURE;
 
@@ -235,7 +248,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     pinCfg.Type = AcxPinTypeSource;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
-    AA_ADD_STEP(205, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]));
+    AA_ADD_STEP(205, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]));
     status = AaAddFormats(Device, pins[0], 210); /* steps 210-213 */
     if (!NT_SUCCESS(status))
         return status;
@@ -245,7 +258,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     pinCfg.Type = AcxPinTypeSink;
     pinCfg.Communication = AcxPinCommunicationNone;
     pinCfg.Category = &g_KsNodeMicrophone;
-    AA_ADD_STEP(206, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]));
+    AA_ADD_STEP(206, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[1]));
 
     ACX_JACK_CALLBACKS_INIT(&jackCb);
     jackCb.EvtAcxJackRetrievePresenceState = AaEvtMicJackPresence;
@@ -259,6 +272,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
+    jackAttr.ParentObject = pins[1]; /* the bridge pin, as the ACX AudioCodec sample */
     AA_ADD_STEP(207, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->MicJack));
     AaGetJackContext(Ctx->MicJack)->Dev = Ctx;
     AA_ADD_STEP(208, AcxPinAddJacks(pins[1], &Ctx->MicJack, 1));
