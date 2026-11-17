@@ -1380,6 +1380,22 @@ static void test_svc_model(void)
     CHECK(aisp_svc_remove(&s) == AISP_E_STATE); /* leak the context under the live item */
 }
 
+/* Measured J313 ADT (recorded EXP2417/EXP2426 blobs, read by tools/aisp_e0_adt.py):
+ * macOS 13.5 firmware segments plan cleanly with the 13.5 heap top. */
+static void test_measured_j313_segments(void)
+{
+    const struct aisp_segment seg[2] = {{0x800b0c000ull, 0x0, 0x800b0c000ull, 0xa24000},
+                                        {0x801b54000ull, 0xa24000, 0, 0x430000}};
+    uint64_t top;
+    struct aisp_iova_plan p;
+    enum aisp_os_fw fw;
+    CHECK(aisp_fw_from_iboot("iBoot-8422.141.2", &fw) == AISP_OK && fw == AISP_OS_FW_13_5);
+    CHECK(aisp_fw_heap_top(S, fw, &top) == AISP_OK);
+    CHECK(aisp_plan_static(seg, top, &p) == AISP_OK && p.heap_iova == 0xe54000 && p.heap_size == 0x1ac000);
+    struct aisp_stage1_report rep = {7, 0xef40, 1, 0x2200000, 0};
+    CHECK(aisp_plan_after_stage1(&rep, S->dart_vm_size, &p) == AISP_OK && p.ipc_iova == 0x1004000);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1405,6 +1421,7 @@ int main(void)
     test_privacy_gate_and_formats();
     test_dart_map_precheck();
     test_svc_model();
+    test_measured_j313_segments();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
