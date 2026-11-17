@@ -96,7 +96,6 @@ void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64
     c->cmd_timeout_us = SMC_DEFAULT_TIMEOUT_US;
 }
 
-#define SMC_LIVE_PROBE_ID 15u
 
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply);
 
@@ -189,10 +188,19 @@ enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
     return SMC_OK;
 }
 
-enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
+/*
+ * Opt-in RTKit wake. Budgets per stage as the references (wake review D4): Asahi waits 1 s for
+ * the EPMAP, 1 s for the IOP ack and 1 s for the AP ack (rtkit.c:725-737, :827-838) and 500 ms
+ * for the INITIALIZE reply (macsmc.c:45, :452). `stage_us` is the per-stage budget; the
+ * deadline restarts at every stage boundary. A failure once RTKit runs (IOP and AP ON) is
+ * followed at once by the quiesce, as Asahi's devm action on a failed probe (macsmc.c:436).
+ */
+enum smc_status smc_client_start(struct smc_client *c, smc_u32 stage_us)
 {
     struct rtk_out o;
-    smc_u64 deadline = now(c) + timeout_us;
+    smc_u64 deadline = now(c) + stage_us;
+    enum rtk_phase seen;
+    smc_u32 seen_flags;
     o.count = 0;
     if (c->rtk.phase == RTK_IDLE)
         sweep_pending(c, deadline);
@@ -203,7 +211,14 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
         rtk_timeout(&c->rtk);
         return SMC_E_RESULT;
     }
+    seen = c->rtk.phase;
+    seen_flags = c->rtk.flags & RTK_F_EPMAP;
     while (c->rtk.phase != RTK_READY && c->rtk.phase != RTK_FAULT) {
+        if (c->rtk.phase != seen || (c->rtk.flags & RTK_F_EPMAP) != seen_flags) {
+            seen = c->rtk.phase;
+            seen_flags = c->rtk.flags & RTK_F_EPMAP;
+            deadline = now(c) + (seen == RTK_INIT_SENT ? SMC_INIT_BUDGET_US : stage_us);
+        }
         if (now(c) >= deadline) {
             rtk_timeout(&c->rtk);
             break;
@@ -211,7 +226,11 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
         if (!pump_one(c, deadline))
             c->p.stall_us(c->p.ctx, SMC_POLL_STALL_US);
     }
-    return c->rtk.phase == RTK_READY ? SMC_OK : SMC_E_RESULT;
+    if (c->rtk.phase == RTK_READY)
+        return SMC_OK;
+    if (rtk_running(&c->rtk))
+        (void)smc_client_quiesce(c, SMC_QUIESCE_ACK_US);
+    return SMC_E_RESULT;
 }
 
 void smc_client_service(struct smc_client *c, smc_u32 budget)
@@ -349,18 +368,29 @@ enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count)
     return st;
 }
 
-enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 timeout_us)
+/* AP QUIESCED then IOP QUIESCED, `ack_us` for each ack (Asahi apple_rtkit_quiesce: 1 s per
+ * ack, rtkit.c:896-918). Only a session this AP woke (live mode: never); allowed from READY and
+ * from a non-crash fault while RTKit runs (wake review D1). */
+enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 ack_us)
 {
     struct rtk_out o;
-    smc_u64 deadline = now(c) + timeout_us;
+    smc_u64 deadline = now(c) + ack_us;
+    enum rtk_phase seen;
     o.count = 0;
     if (!(c->rtk.flags & RTK_F_WOKEN))
         return SMC_OK; /* never quiesce a session this AP did not wake (live mode) */
+    if (c->rtk.phase == RTK_QUIESCED)
+        return SMC_OK;
     if (!rtk_start_quiesce(&c->rtk, &o))
         return SMC_E_RESULT;
     if (!flush_out(c, &o, deadline))
         return SMC_E_RESULT;
+    seen = c->rtk.phase;
     while (c->rtk.phase != RTK_QUIESCED && c->rtk.phase != RTK_FAULT) {
+        if (c->rtk.phase != seen) {
+            seen = c->rtk.phase;
+            deadline = now(c) + ack_us;
+        }
         if (now(c) >= deadline)
             return SMC_E_RESULT;
         if (!pump_one(c, deadline))
@@ -453,4 +483,29 @@ enum smc_status smc_client_poll_battery(struct smc_client *c, struct smc_battery
             return SMC_E_RESULT;
     }
     return SMC_OK;
+}
+
+/* A session this AP woke that is not (yet) quiesced and has not crashed: the driver must keep
+ * servicing it and quiesce it at teardown, and must not re-initialise the client over it. */
+int smc_client_owns_session(const struct smc_client *c)
+{
+    return (c->rtk.flags & RTK_F_WOKEN) && c->rtk.phase != RTK_IDLE &&
+           c->rtk.phase != RTK_QUIESCED &&
+           !(c->rtk.phase == RTK_FAULT && c->rtk.fault == RTK_FAULT_CRASHED);
+}
+
+/* Mailbox servicing (acks, drains) is due in READY, during a quiesce, and in any non-crash fault
+ * (wake review D1). */
+int smc_client_needs_service(const struct smc_client *c)
+{
+    switch (c->rtk.phase) {
+    case RTK_READY:
+    case RTK_QUIESCE_AP:
+    case RTK_QUIESCE_IOP:
+        return 1;
+    case RTK_FAULT:
+        return c->rtk.fault != RTK_FAULT_CRASHED;
+    default:
+        return 0;
+    }
 }

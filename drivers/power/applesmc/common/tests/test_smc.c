@@ -739,11 +739,15 @@ static void test_rtkit_variants(void)
     static struct sim_smc s;
     static struct smc_client c;
 
-    /* already-running session: ack ON without HELLO */
+    /* wake-path review D3: IOP power ack ON without a completed EPMAP. Asahi apple_rtkit_boot
+     * fails (-ETIME) and never sends AP ON / STARTEP / INITIALIZE; m1n1 rtkit_boot requires
+     * HELLO first. Abort: fault, record NO_HELLO, send nothing after the INIT. */
     setup(&s, &c);
     s.hello = 0;
-    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_start(&c, 1000000) != SMC_OK);
     CHECK(c.rtk.flags & RTK_F_NO_HELLO);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_NO_EPMAP);
+    CHECK(s.nlog == 1); /* only SET_IOP_PWR(INIT) */
 
     /* firmware too new */
     setup(&s, &c);
@@ -1176,6 +1180,100 @@ static void test_sweep_fault_not_masked(void)
     CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_CRASHED && s.nlog == 0);
 }
 
+/* wake-path review D1: a session this driver woke is never left awake and unserviced. */
+static int sent_mgmt(const struct sim_smc *s, smc_u32 type, smc_u32 state)
+{
+    smc_u32 i;
+    int n = 0;
+    for (i = 0; i < s->nlog; i++)
+        if (s->log[i].ep == RTK_EP_MGMT && rtk_mgmt_type(s->log[i].msg) == type &&
+            (s->log[i].msg & 0xffffu) == state)
+            n++;
+    return n;
+}
+
+static void test_woken_session_never_abandoned(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    const smc_u64 log_req = ((smc_u64)5 << 52) | 0x03u;
+    smc_u8 b[4];
+    int i;
+    /* (a) INITIALIZE fails after AP ON (shared buffer outside SRAM): quiesce at once, as Asahi's
+     * devm action does on a failed probe after the wake (macsmc.c:394-401, :436); the fault
+     * stays recorded. */
+    setup(&s, &c);
+    s.shmem_override = 0x800000000ull;
+    CHECK(smc_client_start(&c, 1000000) != SMC_OK);
+    CHECK(c.rtk.fault == RTK_FAULT_SHMEM);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_AP_PWR, RTK_PWR_QUIESCED) == 1);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_QUIESCED) == 1);
+    CHECK(c.rtk.phase == RTK_QUIESCED && !smc_client_owns_session(&c));
+    /* (b) a client fault after a good wake (three command time-outs): syslog/ioreport keep being
+     * acked (Asahi rtkit.c:489, :412-415 have no SMC-state condition), service continues, and
+     * the teardown quiesce works from the fault. */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.mute = 1;
+    for (i = 0; i < 3; i++)
+        (void)smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_TIMEOUT);
+    CHECK(smc_client_owns_session(&c) && smc_client_needs_service(&c));
+    s.mute = 0;
+    sim_push(&s, RTK_EP_SYSLOG, log_req);
+    smc_client_service(&c, 8);
+    CHECK(echoes(&s, RTK_EP_SYSLOG, log_req) == 1);
+    CHECK(smc_client_quiesce(&c, 1000000) == SMC_OK && c.rtk.phase == RTK_QUIESCED);
+    CHECK(c.rtk.fault == RTK_FAULT_TIMEOUT); /* still visible after the quiesce */
+    /* (c) after a crash nothing is sent any more (the SMC reboots the machine itself) */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.crash_after_commands = 1;
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    (void)smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    smc_client_service(&c, 8);
+    CHECK(c.rtk.fault == RTK_FAULT_CRASHED && !smc_client_needs_service(&c));
+    CHECK(smc_client_quiesce(&c, 100000) != SMC_OK);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_AP_PWR, RTK_PWR_QUIESCED) == 0);
+}
+
+/* wake-path review D2: a late reply to an earlier live probe (id 15, not an SRAM address) that
+ * arrives after STARTEP(0x20) is not the INITIALIZE buffer address. */
+static void test_late_probe_reply_not_shmem(void)
+{
+    struct rtk_state st;
+    struct rtk_out o;
+    const smc_u64 probe_reply = ((smc_u64)0x00000500u << 32) | (4u << 16) | (15u << 12);
+    rtk_init(&st, SRAM_BASE, SRAM_SIZE);
+    st.phase = RTK_INIT_SENT;
+    o.count = 0;
+    CHECK(rtk_receive(&st, 0x20, probe_reply, &o) == 0);
+    CHECK(st.phase == RTK_INIT_SENT && (st.flags & RTK_F_STALE_PROBE) && o.count == 0);
+    CHECK(rtk_receive(&st, 0x20, SRAM_BASE + 0x1000u, &o) == 0);
+    CHECK(st.phase == RTK_READY && st.shmem == SRAM_BASE + 0x1000u);
+    /* anything else outside SRAM still faults */
+    rtk_init(&st, SRAM_BASE, SRAM_SIZE);
+    st.phase = RTK_INIT_SENT;
+    CHECK(rtk_receive(&st, 0x20, 0x800000000ull, &o) == 0 && st.fault == RTK_FAULT_SHMEM);
+}
+
+/* wake-path review D4: budgets per stage as the references (Asahi rtkit.c 1 s per EPMAP / IOP
+ * ack / AP ack, macsmc.c 500 ms for INITIALIZE; quiesce 1 s per ack). A slow but complete
+ * handshake of ~2.4 s succeeds; one stage over 1 s fails. */
+static void test_wake_budgets(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.reply_delay_us = 300000; /* every firmware message 0.3 s late: ~1.8 s for the wake */
+    CHECK(smc_client_start(&c, SMC_WAKE_STAGE_US) == SMC_OK);
+    setup(&s, &c);
+    s.reply_delay_us = 1200000; /* a stage over 1 s */
+    CHECK(smc_client_start(&c, SMC_WAKE_STAGE_US) != SMC_OK && c.rtk.fault == RTK_FAULT_TIMEOUT);
+}
+
 int main(void)
 {
     test_keys();
@@ -1202,6 +1300,9 @@ int main(void)
     test_stale_reply_discarded();
     test_pending_system_requests_acked();
     test_sweep_fault_not_masked();
+    test_woken_session_never_abandoned();
+    test_late_probe_reply_not_shmem();
+    test_wake_budgets();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

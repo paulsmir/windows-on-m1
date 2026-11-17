@@ -203,13 +203,24 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertEqual(src.count("smc_client_quiesce("), 1)
         b = self.body("AppleSmcEvtReleaseHardware")
         self.assertIn("smc_client_quiesce(", b)
-        self.assertIn("RTK_F_WOKEN", b)
+        # 0.1.0.9: ownership = woken by this AP, not quiesced, not crashed (wake review D1)
+        self.assertIn("smc_client_owns_session(&ctx->Client)", b)
+        core = (DRV / "common/smc_client.c").read_text()
+        own = core[core.index("int smc_client_owns_session"):]
+        self.assertIn("RTK_F_WOKEN", own[:own.index("\n}\n")])
+        q = core[core.index("enum smc_status smc_client_quiesce"):]
+        self.assertIn("if (!(c->rtk.flags & RTK_F_WOKEN))", q[:q.index("\n}\n")])
 
     def test_wake_is_opt_in(self):
+        # 0.1.0.9: the wake runs only on the one-shot armed branch (AllowRtkitWake=1 read at
+        # Prepare); the default branch is the live attach (wake review D2/D5)
         b = self.body("AppleSmcEvtD0Entry")
-        self.assertLess(b.index("smc_client_attach_live("), b.index("smc_client_start("))
-        self.assertIn("ctx->AllowRtkitWake", b)
-        self.assertIn("AllowRtkitWake = v == 1", (DRV / "windows/src/driver.c").read_text())
+        armed = b[b.index("if (ctx->WakeArmed)"):b.index("} else if (smc_client_attach_live(")]
+        self.assertEqual(b.count("smc_client_start("), 1)
+        self.assertIn("smc_client_start(", armed)
+        src = (DRV / "windows/src/driver.c").read_text()
+        self.assertIn("AllowRtkitWake = v == 1", src)
+        self.assertIn("ctx->WakeArmed = ctx->AllowRtkitWake", src)
         self.assertNotIn("AllowRtkitWake", (DRV / "windows/AppleSmc.inf").read_text())
 
 
@@ -305,6 +316,42 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertIn("rtk_receive(&c->rtk, (smc_u8)m1, m0, &o)", sw)
         self.assertIn("flush_out(c, &o, deadline)", sw)
         self.assertNotIn("smc_ring_init", (DRV / "windows/src/driver.c").read_text())
+
+
+    def test_wake_path_review_glue(self):
+        """Wake-path review (0.1.0.9): D1 servicing/quiesce independent of READY, D2 no live probe
+        in a wake attempt, D5 one-shot arm consumed in the registry before the first management
+        message, a receipt after every attempt, no client re-init over an owned session."""
+        drv = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/driver.c").read_text(), flags=re.S)
+        ev = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/events.c").read_text(), flags=re.S)
+        d0 = drv[drv.index("NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE"):]
+        d0 = d0[:d0.index("\n}\n")]
+        # D5: owned session -> no re-init
+        own = d0.index("smc_client_owns_session(&ctx->Client)")
+        self.assertLess(own, d0.index("smc_client_init("))
+        # D5: arm consumed (registry write) before the wake; D2: no attach_live on the wake branch
+        wake = d0[d0.index("if (ctx->WakeArmed)"):]
+        wake_branch = wake[:wake.index("} else if (smc_client_attach_live(")]
+        self.assertIn("AppleSmcConsumeWakeArm(ctx)", wake_branch)
+        self.assertLess(wake_branch.index("AppleSmcConsumeWakeArm(ctx)"), wake_branch.index("smc_client_start("))
+        self.assertNotIn("smc_client_attach_live", wake_branch)
+        self.assertIn("AppleSmcWriteWakeReceipt(ctx", wake_branch)
+        consume = drv[drv.index("static BOOLEAN AppleSmcConsumeWakeArm"):]
+        consume = consume[:consume.index("\n}\n")]
+        self.assertIn('L"AllowRtkitWake"', consume)
+        self.assertIn("WdfRegistryAssignULong(key, &name, 0)", consume)
+        # D1: servicing and the teardown quiesce do not depend on READY
+        rel = drv[drv.index("NTSTATUS AppleSmcEvtReleaseHardware"):]
+        rel = rel[:rel.index("\n}\n")]
+        self.assertIn("smc_client_owns_session(&ctx->Client)", rel)
+        self.assertIn("APPLESMC_QUIESCE_ACK_US", rel)
+        timer = drv[drv.index("VOID AppleSmcEvtPollTimer"):]
+        timer = timer[:timer.index("\n}\n")]
+        self.assertIn("smc_client_needs_service(&ctx->Client)", timer)
+        work = ev[ev.index("VOID AppleSmcEvtEventWork"):]
+        self.assertIn("smc_client_needs_service(&ctx->Client)", work)
+        self.assertNotIn("RTK_READY", work[:work.index("\n}\n")])
+        self.assertNotIn("AllowRtkitWake", (DRV / "windows/AppleSmc.inf").read_text())
 
 
 class HostCore(unittest.TestCase):

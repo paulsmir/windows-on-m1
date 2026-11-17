@@ -32,6 +32,7 @@ void sim_push(struct sim_smc *s, smc_u8 ep, smc_u64 msg)
     assert(s->i2a_count < SIM_Q);
     s->i2a0[i] = msg;
     s->i2a1[i] = ep;
+    s->i2a_vis[i] = s->now + s->reply_delay_us;
     s->i2a_count++;
 }
 
@@ -160,7 +161,7 @@ static smc_u32 r32(void *ctx, smc_u32 off)
 {
     struct sim_smc *s = ctx;
     if (off == SMC_MBOX_I2A_CONTROL)
-        return s->i2a_count ? 0 : SMC_MBOX_EMPTY;
+        return (s->i2a_count && s->i2a_vis[s->i2a_head] <= s->now) ? 0 : SMC_MBOX_EMPTY;
     if (off == SMC_MBOX_A2I_CONTROL)
         return 0;
     assert(!"unexpected read32");

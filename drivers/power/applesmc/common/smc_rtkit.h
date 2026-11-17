@@ -57,7 +57,8 @@ enum rtk_fault {
     RTK_FAULT_SHMEM,          /* SMC shared buffer outside SRAM */
     RTK_FAULT_NO_SMC_EP,      /* EPMAP complete without endpoint 0x20 */
     RTK_FAULT_UNEXPECTED,     /* message that this phase cannot accept */
-    RTK_FAULT_TIMEOUT         /* set by the caller */
+    RTK_FAULT_TIMEOUT,        /* set by the caller */
+    RTK_FAULT_NO_EPMAP        /* IOP power ack ON before a complete EPMAP (wake review D3) */
 };
 
 /* Flags recorded for telemetry: what the firmware actually did. */
@@ -71,6 +72,7 @@ enum rtk_fault {
 #define RTK_F_UNKNOWN_MSG 0x80u
 #define RTK_F_LIVE 0x200u         /* endpoint 0x20 answered without any RTKit handshake */
 #define RTK_F_WOKEN 0x400u        /* this AP sent the IOP power INIT (owns the session) */
+#define RTK_F_STALE_PROBE 0x800u  /* a late live-probe reply seen in INIT_SENT and ignored */
 
 struct rtk_msg {
     smc_u8 ep;
@@ -109,6 +111,8 @@ int rtk_receive(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_out *out
 int rtk_start_quiesce(struct rtk_state *s, struct rtk_out *out);
 void rtk_timeout(struct rtk_state *s);
 int rtk_has_endpoint(const struct rtk_state *s, smc_u32 ep);
+int rtk_running(const struct rtk_state *s);
+#define SMC_LIVE_PROBE_ID 15u /* id of the live-attach READ_KEY "#KEY" */
 
 /* Builders exposed for tests. */
 smc_u64 rtk_mgmt(smc_u32 type, smc_u64 payload);

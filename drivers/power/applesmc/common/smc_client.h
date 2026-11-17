@@ -83,6 +83,11 @@ enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count);
 void smc_client_service(struct smc_client *c, smc_u32 budget);
 int smc_client_pop_event(struct smc_client *c, smc_u32 *id);
 enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 timeout_us);
+int smc_client_owns_session(const struct smc_client *c);
+int smc_client_needs_service(const struct smc_client *c);
+#define SMC_WAKE_STAGE_US 1000000u   /* Asahi rtkit.c: 1 s per EPMAP / IOP ack / AP ack */
+#define SMC_INIT_BUDGET_US 500000u   /* Asahi macsmc.c: 500 ms for the INITIALIZE reply */
+#define SMC_QUIESCE_ACK_US 1000000u  /* Asahi apple_rtkit_quiesce: 1 s per ack */
 
 /* GET_KEY_INFO for every battery key once; fills battery_usable and bcf0_size. */
 enum smc_status smc_client_probe_battery(struct smc_client *c);

@@ -143,9 +143,13 @@ static void mgmt_rx(struct rtk_state *s, smc_u64 msg, struct rtk_out *out)
         s->iop_state = PWR_STATE(msg);
         if (s->phase == RTK_WAKE_SENT && (s->iop_state & 0xffu) == RTK_PWR_ON) {
             if (!(s->flags & RTK_F_EPMAP)) {
-                /* Running session without HELLO/EPMAP: proceed, record it (PWR1 9.1). */
+                /* IOP ON without a completed HELLO/EPMAP (wake review D3): abort. Asahi
+                 * apple_rtkit_boot waits for the EPMAP completion and fails with -ETIME
+                 * (rtkit.c:827-829); m1n1 rtkit_boot requires HELLO first (rtkit.c:740-756).
+                 * Neither sends AP ON / STARTEP / INITIALIZE here; neither do we. */
                 s->flags |= RTK_F_NO_HELLO;
-                s->endpoints[SMC_ENDPOINT / 32u] |= 1u << (SMC_ENDPOINT % 32u);
+                fault(s, RTK_FAULT_NO_EPMAP);
+                return;
             }
             s->phase = RTK_AP_ON_SENT;
             emit(out, RTK_EP_MGMT, rtk_mgmt(RTK_MGMT_SET_AP_PWR, RTK_PWR_ON));
@@ -203,7 +207,9 @@ static void system_rx(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_ou
                 s->crashlog_iova = BUF_IOVA(msg);
             return;
         }
-        fault(s, RTK_FAULT_CRASHED);
+        /* A crash supersedes any earlier fault: nothing is sent to a crashed SMC. */
+        s->phase = RTK_FAULT;
+        s->fault = RTK_FAULT_CRASHED;
         return;
     case RTK_EP_SYSLOG:
         if (SYS_TYPE(msg) == BUFFER_REQUEST)
@@ -238,10 +244,38 @@ static void system_rx(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_ou
     }
 }
 
+/* Asahi apple_rtkit_is_running: IOP and AP both ON. */
+int rtk_running(const struct rtk_state *s)
+{
+    return (s->iop_state & 0xffu) == RTK_PWR_ON && (s->ap_state & 0xffu) == RTK_PWR_ON;
+}
+
 int rtk_receive(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_out *out)
 {
-    if (s->phase == RTK_FAULT)
+    if (s->phase == RTK_FAULT) {
+        /* Wake review D1: a fault of the SMC client (or of the handshake) must not stop the
+         * RTKit duties. Asahi acks syslog/ioreport with no SMC-state condition (rtkit.c:489,
+         * :412-415; "must be ACKed or the co-processor will hang" :411). So: keep echoing,
+         * keep recording power acks (needed by the teardown quiesce), answer nothing else.
+         * After a crash nothing is sent at all. */
+        if (s->fault == RTK_FAULT_CRASHED)
+            return 0;
+        if (ep == RTK_EP_MGMT) {
+            smc_u32 type = rtk_mgmt_type(msg);
+            if (type == RTK_MGMT_IOP_PWR_ACK)
+                s->iop_state = PWR_STATE(msg);
+            else if (type == RTK_MGMT_SET_AP_PWR)
+                s->ap_state = PWR_STATE(msg);
+            else
+                s->unknown_msgs++;
+            return 0;
+        }
+        if (ep < SMC_ENDPOINT)
+            system_rx(s, ep, msg, out);
+        else
+            s->unknown_msgs++;
         return 0;
+    }
     if (ep == RTK_EP_MGMT) {
         mgmt_rx(s, msg, out);
         return 0;
@@ -256,6 +290,18 @@ int rtk_receive(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_out *out
         return 0;
     }
     if (s->phase == RTK_INIT_SENT) {
+        smc_u32 size = (smc_u32)((msg >> 16) & 0xffu);
+        if (!in_sram(s, msg, SMC_SHMEM_SIZE) && smc_msg_id(msg) == SMC_LIVE_PROBE_ID &&
+            (msg & 0xff000f00ull) == 0 && (size == 4u || size == 0u) &&
+            (msg & 0xffu) != SMC_MSG_NOTIFICATION) {
+            /* reply shape: result [7:0], id [15:12], size [23:16], value [63:32]; an SRAM-range
+             * address has bits [31:24] set (0x23f.....), so it can never match */
+            /* Wake review D2: a late reply to an earlier live probe (READ_KEY "#KEY", id 15)
+             * that the firmware answers once 0x20 is started is not the buffer address. */
+            s->flags |= RTK_F_STALE_PROBE;
+            s->unknown_msgs++;
+            return 0;
+        }
         if (!in_sram(s, msg, SMC_SHMEM_SIZE)) {
             fault(s, RTK_FAULT_SHMEM);
             return 0;
@@ -276,8 +322,15 @@ int rtk_receive(struct rtk_state *s, smc_u8 ep, smc_u64 msg, struct rtk_out *out
 
 int rtk_start_quiesce(struct rtk_state *s, struct rtk_out *out)
 {
-    if (s->phase != RTK_READY)
+    /* From READY, or from a fault of a session this AP woke while RTKit is still running
+     * (Asahi apple_smc_rtkit_shutdown: quiesce if apple_rtkit_is_running, macsmc.c:394-401,
+     * registered at :436). Never after a crash. The fault code stays recorded. */
+    if (s->phase == RTK_FAULT) {
+        if (s->fault == RTK_FAULT_CRASHED || !(s->flags & RTK_F_WOKEN) || !rtk_running(s))
+            return 0;
+    } else if (s->phase != RTK_READY) {
         return 0;
+    }
     s->phase = RTK_QUIESCE_AP;
     emit(out, RTK_EP_MGMT, rtk_mgmt(RTK_MGMT_SET_AP_PWR, RTK_PWR_QUIESCED));
     return 1;

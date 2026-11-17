@@ -171,6 +171,9 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
                                                 WDF_NO_OBJECT_ATTRIBUTES, &key))) {
             if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
                 ctx->AllowRtkitWake = v == 1;
+            /* One-shot (wake review D5): armed only by a 1 present now; consumed (written 0)
+             * before the first management message; never re-armed by the driver. */
+            ctx->WakeArmed = ctx->AllowRtkitWake && !smc_client_owns_session(&ctx->Client);
             WdfRegistryClose(key);
         }
     }
@@ -186,8 +189,10 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
      * Asahi macsmc does on unbind (apple_smc_rtkit_shutdown -> apple_rtkit_quiesce) and m1n1
      * smc_shutdown does after its own use. A live-attached session is left exactly as found. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Mbox && ctx->Client.rtk.phase == RTK_READY && (ctx->Client.rtk.flags & RTK_F_WOKEN))
-        (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_TIMEOUT_US);
+    /* Wake review D1: whenever the session was woken by this driver and is still running, also
+     * after a client or handshake fault (Asahi macsmc.c:394-401: quiesce if RTKit is running). */
+    if (ctx->Mbox && smc_client_owns_session(&ctx->Client))
+        (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_ACK_US);
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);
     /* The framework deletes a Prepare-created interrupt right after this callback. */
@@ -207,6 +212,38 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
  * recorded (telemetry) but does not fail D0: the device stays loaded so the receipt is
  * readable, and the battery reports "no battery" (QueryTag fails) instead of wrong data.
  */
+/* Wake review D5: consume the one-shot arm before the first management message. Returns FALSE
+ * (and nothing is sent) if the registry cannot be written, so a failing write can never turn
+ * into a wake on every boot. */
+static BOOLEAN AppleSmcConsumeWakeArm(PAPPLESMC_DEVICE ctx)
+{
+    WDFKEY key;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(name, L"AllowRtkitWake");
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    status = WdfRegistryAssignULong(key, &name, 0);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(status);
+}
+
+/* One receipt per wake attempt: the telemetry snapshot right after it, plus the client status. */
+static void AppleSmcWriteWakeReceipt(PAPPLESMC_DEVICE ctx, enum smc_status ws)
+{
+    APPLESMC_TELEMETRY t;
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(name, L"RtkitWakeReceipt");
+    DECLARE_CONST_UNICODE_STRING(st, L"RtkitWakeStatus");
+    AppleSmcFillTelemetry(ctx, &t);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(t), &t);
+    (void)WdfRegistryAssignULong(key, &st, (ULONG)ws);
+    WdfRegistryClose(key);
+}
+
 _Use_decl_annotations_
 NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
@@ -230,27 +267,54 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         WdfWaitLockRelease(ctx->Lock);
         return STATUS_SUCCESS;
     }
+    /* Wake review D5: a session this driver woke (faulted, not yet quiesced) is never
+     * re-initialised: the client keeps servicing it and ReleaseHardware quiesces it. No new
+     * attach or wake in this boot. */
+    if (smc_client_owns_session(&ctx->Client)) {
+        AppleSmcPlatformSetRecv(ctx, &ctx->Client.p);
+        if (ctx->Interrupt)
+            ctx->InD0 = FALSE;
+        AppleSmcWriteTelemetry(ctx);
+        WdfWaitLockRelease(ctx->Lock);
+        return STATUS_SUCCESS;
+    }
     AppleSmcPlatformInit(ctx, &platform);
     smc_client_init(&ctx->Client, &platform, (smc_u64)ctx->SramPhysical.QuadPart,
                     (smc_u64)ctx->SramLength);
     ctx->Probed = FALSE;
     /*
-     * 1. Live attach: one SMC READ_KEY "#KEY", no RTKit management message.
-     * 2. Only if that gets no answer AND the device key has AllowRtkitWake=1: the Asahi wake
-     *    (IOP power INIT ... AP power ON, STARTEP 0x20, INITIALIZE). Default 0 (PWR-R2).
+     * Default (not armed): live attach only, one SMC READ_KEY "#KEY", no management message.
+     * Armed (device key AllowRtkitWake=1, one-shot): the Asahi wake directly, without a live
+     * probe first (wake review D2: Asahi never sends to an unstarted endpoint, rtkit.c:618-623,
+     * and a late probe reply could be taken for the INITIALIZE buffer address). The arm is
+     * consumed in the registry before the first management message; a receipt is written
+     * after the attempt, success or failure; the driver never retries by itself.
      * The battery tag survives D0 cycles (same battery); it is dropped only when a read fails.
      */
-    if (smc_client_attach_live(&ctx->Client, APPLESMC_LIVE_TIMEOUT_US) != SMC_OK &&
-        (!ctx->AllowRtkitWake ||
-         smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US) != SMC_OK)) {
+    if (ctx->WakeArmed) {
+        enum smc_status ws = SMC_E_RESULT;
+        ctx->WakeArmed = FALSE;
+        if (AppleSmcConsumeWakeArm(ctx))
+            ws = smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US);
+        if (ws != SMC_OK)
+            ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_IDLE ? STATUS_ACCESS_DENIED
+                                   : STATUS_DEVICE_HARDWARE_ERROR;
+        else if (smc_client_probe_battery(&ctx->Client) != SMC_OK)
+            ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
+        else
+            ctx->LastStartStatus = STATUS_SUCCESS;
+        AppleSmcWriteWakeReceipt(ctx, ws);
+    } else if (smc_client_attach_live(&ctx->Client, APPLESMC_LIVE_TIMEOUT_US) != SMC_OK) {
         /* A crash report waiting before the session faults it (re-review N1a): report that,
          * not a time-out; RtkFault in the telemetry says which fault. */
-        ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_FAULT ? STATUS_DEVICE_HARDWARE_ERROR :
-                               ctx->AllowRtkitWake ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_CONNECTED;
+        ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_FAULT ? STATUS_DEVICE_HARDWARE_ERROR
+                                                                   : STATUS_DEVICE_NOT_CONNECTED;
     } else if (smc_client_probe_battery(&ctx->Client) != SMC_OK) {
         ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
     } else {
         ctx->LastStartStatus = STATUS_SUCCESS;
+    }
+    if (ctx->LastStartStatus == STATUS_SUCCESS) {
         ctx->Probed = TRUE;
         (void)AppleSmcBatteryRefreshLocked(ctx);
         AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
@@ -295,7 +359,8 @@ NTSTATUS AppleSmcEvtD0ExitPreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVI
     return STATUS_SUCCESS;
 }
 
-/* Leave the SMC quiesced (Asahi apple_rtkit_quiesce at remove), never key writes. */
+/* D0Exit sends nothing (no quiesce, no key write); a session this driver woke is quiesced
+ * only at removal (ReleaseHardware). */
 _Use_decl_annotations_
 NTSTATUS AppleSmcEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
@@ -337,7 +402,7 @@ VOID AppleSmcEvtSelfManagedIoCleanup(WDFDEVICE Device)
     AppleSmcBatteryUnregister(ctx);
 }
 
-/* No SMC traffic while the device is out of D0 (the RTKit session is quiesced). */
+/* No SMC traffic while the device is out of D0 (the session itself is left as it is). */
 _Use_decl_annotations_
 NTSTATUS AppleSmcEvtSelfManagedIoSuspend(WDFDEVICE Device)
 {
@@ -372,10 +437,12 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
     BOOLEAN notify = FALSE;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->InD0 && ctx->Client.rtk.phase == RTK_READY) {
+    /* Wake review D1: acks/drain whenever the session needs it, also in a non-crash fault. */
+    if (ctx->InD0 && smc_client_needs_service(&ctx->Client)) {
         smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks */
         notify = AppleSmcDrainEventsLocked(ctx);   /* none unless NTAP=1 (W1) */
-        AppleSmcButtonsPollLocked(ctx);            /* ButtonsEnabled=1 only */
+        if (ctx->Client.rtk.phase == RTK_READY)
+            AppleSmcButtonsPollLocked(ctx);        /* ButtonsEnabled=1 only */
     }
     if (++ctx->Ticks >= APPLESMC_POLL_TICKS) {
         ctx->Ticks = 0;

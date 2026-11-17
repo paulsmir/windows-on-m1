@@ -256,7 +256,7 @@ VOID AppleSmcEvtEventWork(WDFWORKITEM WorkItem)
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice((WDFDEVICE)WdfWorkItemGetParentObject(WorkItem));
     BOOLEAN notify = FALSE;
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->InD0 && ctx->Client.rtk.phase == RTK_READY) {
+    if (ctx->InD0 && smc_client_needs_service(&ctx->Client)) { /* wake review D1 */
         smc_client_service(&ctx->Client, 32);
         notify = AppleSmcDrainEventsLocked(ctx);
     }

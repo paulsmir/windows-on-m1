@@ -17,9 +17,9 @@
 #include "applesmc_ioctl.h"
 
 #define APPLESMC_POOL_TAG 'cmSA'
-#define APPLESMC_START_TIMEOUT_US 1000000u
+#define APPLESMC_START_TIMEOUT_US SMC_WAKE_STAGE_US /* per stage; Asahi rtkit.c 1 s, INITIALIZE 500 ms */
 #define APPLESMC_LIVE_TIMEOUT_US 500000u
-#define APPLESMC_QUIESCE_TIMEOUT_US 200000u
+#define APPLESMC_QUIESCE_ACK_US SMC_QUIESCE_ACK_US /* per ack; Asahi apple_rtkit_quiesce 1 s */
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
 
@@ -39,7 +39,8 @@ typedef struct _APPLESMC_DEVICE {
     BOOLEAN ViewValid;
     BOOLEAN Probed;
     BOOLEAN InD0;
-    BOOLEAN AllowRtkitWake;  /* device key AllowRtkitWake=1; default FALSE */
+    BOOLEAN AllowRtkitWake;  /* telemetry: the arm was present at the last PrepareHardware */
+    BOOLEAN WakeArmed;       /* one-shot: AllowRtkitWake=1 read, not yet consumed (wake review D5) */
     ULONG Ticks;
     ULONG BatteryTag;          /* BATTERY_TAG_INVALID (0) while no valid reading */
     ULONG NextTag;

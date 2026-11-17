@@ -18,6 +18,8 @@ struct sim_key {
 struct sim_smc {
     /* mailbox */
     smc_u64 i2a0[SIM_Q], i2a1[SIM_Q];
+    smc_u64 i2a_vis[SIM_Q];    /* time the message becomes visible (reply latency) */
+    smc_u64 reply_delay_us;    /* latency of every firmware message */
     smc_u32 i2a_head, i2a_count;
     smc_u64 pending_send0;
     /* firmware */
