@@ -316,6 +316,57 @@ enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status)
     }
 }
 
+#define HSDET_CTL2(ctrl) (((ctrl) << 6) | (2u << 4) | (0u << 3) | 3u)
+
+int Cs42l83PlanHsTypeDetectStart(uint32_t ramp_us, uint32_t detect_timeout_us, struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!ramp_us || !detect_timeout_us)
+        return -1; /* no unmeasured default */
+    r |= C_M(CS42L83_DET_INT2_MASK, 0xc7u, 0xc7u);            /* TF FT HSBIAS_HIZ SHORT_RLS SHORT_DET masked */
+    r |= C_M(CS42L83_CODEC_INT_MASK, 0x03u, 0x03u);           /* polled: keep PDN_DONE/AUTO_DONE masked */
+    r |= C_M(CS42L83_HS_BIAS_CTL, 0x03u, CS42L83_HSBIAS_RAMP_SLOW);
+    r |= C_M(CS42L83_MISC_DET_CTL, 0x07u, (1u << 1) | 1u);    /* HSBIAS grounded, mic level detect off */
+    r |= C_M(CS42L83_HSBIAS_SC_AUTOCTL, 0xe7u, 3u);
+    r |= C_M(CS42L83_HSDET_CTL2, 0xfbu, HSDET_CTL2(0u));      /* manual, disabled */
+    r |= C_M(CS42L83_DAC_CTL2, 0xffu, (8u << 4) | (1u << 2) | (1u << 1) | 1u);
+    r |= C_M(CS42L83_MISC_DET_CTL, 0x07u, (3u << 1) | 1u);    /* HSBIAS 2.7 V */
+    r |= C_DELAY(ramp_us);
+    r |= C_M(CS42L83_HSDET_CTL2, 0xfbu, HSDET_CTL2(3u));      /* automatic, enabled */
+    r |= C_POLL(CS42L83_CODEC_STATUS, CS42L83_HSDET_AUTO_DONE, detect_timeout_us);
+    return r ? -1 : 0;
+}
+
+int Cs42l83PlanHsTypeDetectFinish(struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    return C_M(CS42L83_HSDET_CTL2, 0xfbu, HSDET_CTL2(2u)) ? -1 : 0; /* automatic, disabled */
+}
+
+int Cs42l83PlanHsBiasOff(struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    return C_M(CS42L83_MISC_DET_CTL, 0x07u, (1u << 1) | 1u) ? -1 : 0;
+}
+
+enum cs42l83_hs_type Cs42l83HsTypeDecode(uint8_t hs_det_status)
+{
+    return (enum cs42l83_hs_type)(hs_det_status & 0x03u);
+}
+
+int Cs42l83HsTypeHasMic(enum cs42l83_hs_type t)
+{
+    return t == CS42L83_HS_CTIA || t == CS42L83_HS_OMTP;
+}
+
 int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan)
 {
     uint32_t i, w;

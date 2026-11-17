@@ -34,6 +34,17 @@ extern "C" {
 #define CS42L83_TIPSENSE_CTL 0x1b73u
 #define CS42L83_MISC_DET_CTL 0x1b74u
 #define CS42L83_MIC_DET_CTL1 0x1b75u
+/* Headset bias / type detection (include/sound/cs42l42.h field layout). */
+#define CS42L83_HSDET_CTL2 0x1120u        /* CTRL[7:6] SET[5:4] HSBIAS_REF[3] AUTO_TIME[1:0] */
+#define CS42L83_HS_DET_STATUS 0x1124u     /* TYPE[1:0] */
+#define CS42L83_CODEC_STATUS 0x1308u      /* sticky: PDN_DONE[0] HSDET_AUTO_DONE[1] */
+#define CS42L83_CODEC_INT_MASK 0x131bu
+#define CS42L83_HSDET_AUTO_DONE 0x02u
+#define CS42L83_HSBIAS_SC_AUTOCTL 0x1b70u /* SENSE_EN[7] AUTO_HIZ[6] TIP_SENSE_EN[5] TRIP[2:0] */
+#define CS42L83_DET_INT2_MASK 0x1b7au
+#define CS42L83_HS_BIAS_CTL 0x1c03u       /* RAMP[1:0] */
+#define CS42L83_DAC_CTL2 0x1f06u          /* PULLDOWN[7:4] LOAD[3] CLAMP[2] HPF[1] MON[0] */
+#define CS42L83_HSBIAS_RAMP_SLOW 2u       /* binding default (no DT override on current machines) */
 
 enum cs42l83_jack {
     CS42L83_JACK_UNPLUGGED = 0,
@@ -152,9 +163,27 @@ enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status);
  * the low LRCLK phase, channel 2 high, resolution from sample_bytes, plus the
  * same PLL/LRCLK/ASRC configuration as playback; power-up = SCLK enable, ASP
  * DAO + ADC on (20 ms), ASP TX enable, SDOUT1/2 enable.  The PLL start lives
- * in the unmute plan and is shared with playback.  NOT included (U-J2): the
- * headset bias and type detection the mic needs to produce signal.
+ * in the unmute plan and is shared with playback.
+ *
+ * Headset type detection (cs42l42_init_hs_type_detect / _process_hs_type_detect,
+ * polled): button-detect interrupts masked, HSBIAS grounded, auto HS-bias
+ * defaults (trip 3), HSDET manual/disabled, DAC_CTL2 pulldown 8 + clamp + HPF +
+ * mon, HSBIAS 2.7 V, wait ramp_us, HSDET automatic, then poll the sticky
+ * HSDET_AUTO_DONE for at most detect_timeout_us.  The CODEC_INT_MASK bit stays
+ * masked: the driver polls (hypothesis H-J2a: the sticky bit latches while
+ * masked; checked at the headset checkpoint).  ramp_us is the RAMP_SLOW
+ * settling time; its value is a machine-table parameter, not a code constant.
+ * Finish: HSDET automatic/disabled.  Bias-off (unplug/release): HSBIAS grounded.
  */
+int Cs42l83PlanHsTypeDetectStart(uint32_t ramp_us, uint32_t detect_timeout_us, struct aa_plan *plan);
+int Cs42l83PlanHsTypeDetectFinish(struct aa_plan *plan);
+int Cs42l83PlanHsBiasOff(struct aa_plan *plan);
+enum cs42l83_hs_type { CS42L83_HS_CTIA = 0, CS42L83_HS_OMTP = 1, CS42L83_HS_HEADPHONE = 2, CS42L83_HS_INVALID = 3 };
+/* HS_DET_STATUS -> type; HEADPHONE/INVALID need the manual fallback (not planned yet). */
+enum cs42l83_hs_type Cs42l83HsTypeDecode(uint8_t hs_det_status);
+/* 1 when the type carries a microphone usable by the capture path. */
+int Cs42l83HsTypeHasMic(enum cs42l83_hs_type t);
+
 int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan);
 int Cs42l83PlanCapturePowerUp(struct aa_plan *plan);
 int Cs42l83PlanCapturePowerDown(struct aa_plan *plan);

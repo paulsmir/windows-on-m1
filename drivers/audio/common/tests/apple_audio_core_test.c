@@ -804,6 +804,42 @@ static void TestHeadsetCapturePlans(void)
     CHECK(Cs42l83PlanCapturePowerDown(&plan) == 0 && plan.ops[2].value == 0x84u);
 }
 
+static void TestHeadsetTypeDetect(void)
+{
+    struct aa_plan plan;
+    uint32_t i, bias_on = 0, auto_on = 0, delay = 0, poll = 0;
+
+    /* No unmeasured default: ramp and timeout must come from the machine table. */
+    CHECK(Cs42l83PlanHsTypeDetectStart(0, 100000u, &plan) != 0);
+    CHECK(Cs42l83PlanHsTypeDetectStart(90000u, 0, &plan) != 0);
+    CHECK(Cs42l83PlanHsTypeDetectStart(90000u, 100000u, &plan) == 0);
+    for (i = 0; i < plan.count; i++) {
+        const struct aa_op *o = &plan.ops[i];
+        if (o->offset == CS42L83_MISC_DET_CTL && o->value == 0x07u) bias_on = i;
+        if (o->offset == CS42L83_HSDET_CTL2 && o->value == 0xe3u) auto_on = i;
+        if (o->kind == AA_OP_DELAY_US) delay = i;
+        if (o->kind == AA_OP_POLL_SET) poll = i;
+        /* Polled design: the auto-done interrupt is never unmasked. */
+        if (o->offset == CS42L83_CODEC_INT_MASK) CHECK(o->value == 0x03u);
+    }
+    /* Sequence: bias grounded + manual first, 2.7 V, ramp wait, automatic, poll sticky done. */
+    CHECK(plan.ops[3].offset == CS42L83_MISC_DET_CTL && plan.ops[3].value == 0x03u);
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_HSDET_CTL2, 0)->value == 0x23u);
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_DAC_CTL2, 0)->value == 0x87u);
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_HSBIAS_SC_AUTOCTL, 0)->value == 0x03u);
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_HS_BIAS_CTL, 0)->value == CS42L83_HSBIAS_RAMP_SLOW);
+    CHECK(bias_on && bias_on < delay && delay < auto_on && auto_on < poll && poll == plan.count - 1);
+    CHECK(plan.ops[delay].value == 90000u);
+    CHECK(plan.ops[poll].offset == CS42L83_CODEC_STATUS && plan.ops[poll].mask == CS42L83_HSDET_AUTO_DONE &&
+          plan.ops[poll].value == 100000u);
+    CHECK(Cs42l83PlanHsTypeDetectFinish(&plan) == 0 && plan.count == 1 && plan.ops[0].value == 0xa3u);
+    CHECK(Cs42l83PlanHsBiasOff(&plan) == 0 && plan.ops[0].value == 0x03u && plan.ops[0].mask == 0x07u);
+    /* Decode: only CTIA/OMTP carry a mic; the type field is bits 1:0. */
+    CHECK(Cs42l83HsTypeDecode(0xc0u) == CS42L83_HS_CTIA && Cs42l83HsTypeHasMic(CS42L83_HS_CTIA));
+    CHECK(Cs42l83HsTypeDecode(0x41u) == CS42L83_HS_OMTP && Cs42l83HsTypeHasMic(CS42L83_HS_OMTP));
+    CHECK(!Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(0x02u)) && !Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(0x03u)));
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -819,6 +855,7 @@ int main(void)
     TestSpeakerPath();
     TestJackAndFormats();
     TestHeadsetCapturePlans();
+    TestHeadsetTypeDetect();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

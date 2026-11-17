@@ -56,10 +56,21 @@ Status 2026-11-17: deterministic plans exist and are host-tested —
 `AaMcaPlanRxConfigure/Arm/Run/Stop` (RXB, NO_DATA_FEEDBACK, RX port = BE port,
 DMA adapter B; RX port value 4 for port 2 matches m1n1 `audio_capture.py`) and
 `Cs42l83PlanCaptureConfigure/PowerUp/PowerDown` (ASP TX 0x4f, ADC + ASP DAO
-power, TX enable, SDOUT1/2). Missing before a capture sheet: headset bias +
-type detection (U-J2: `cs42l42_init_hs_type_detect`, HSBIAS/HSDET registers and
-the threshold values from the binding header), the ACX capture circuit, the
-ADMAC RX channel path in the driver.
+power, TX enable, SDOUT1/2) and, since 2026-11-17, headset type
+detection `Cs42l83PlanHsTypeDetectStart/Finish`, `Cs42l83PlanHsBiasOff`,
+`Cs42l83HsTypeDecode` (cs42l42_init/process_hs_type_detect, polled: HSBIAS
+2.7 V, HSDET automatic, poll sticky HSDET_AUTO_DONE; CTIA/OMTP = mic present).
+J313 DT sets no `cirrus,*` bias overrides, so the binding defaults apply
+(ramp rate SLOW, thresholds 15/8/4/1 used only for buttons).
+Still missing before a capture sheet:
+- U-J2a: the RAMP_SLOW settling time (`hs_bias_ramp_time`, named constant in the
+  absent dt-bindings header) and the auto-detect timeout -> machine-table
+  parameters; the plan refuses 0, there is no code default.
+- H-J2a hypothesis: the sticky HSDET_AUTO_DONE latches while its interrupt is
+  masked (the driver polls); first headset checkpoint confirms or rejects.
+- manual-detect fallback for HEADPHONE/INVALID results (cs42l42_manual_hs_type_detect);
+  without it such plugs are treated as no-mic (fail-closed, headphones still play).
+- ACX capture circuit and the ADMAC RX channel path in the driver.
 CS42L83 ADC -> MCA port 2 -> FE cluster 0 RXB -> ADMAC channel 3 (machine table
 `headphone.admac_rx_channel`). Needs: codec capture plan (ASP TX, ADC power,
 headset type detection = U-J2), MCA RX plan (RXB conf incl. NO_DATA_FEEDBACK,
