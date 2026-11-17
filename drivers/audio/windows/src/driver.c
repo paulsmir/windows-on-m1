@@ -54,8 +54,7 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     ctx->CodecPage = 0xff;
-    AaFsmInit(&ctx->Fsm[AA_RT_RENDER]);
-    AaFsmInit(&ctx->Fsm[AA_RT_CAPTURE]);
+    AaModelInit(&ctx->Model);
     ctx->VolumeDbX100 = -2000; /* level request; the machine ceiling caps it (hp_max_db) */
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock);

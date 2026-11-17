@@ -44,11 +44,8 @@ typedef struct _AA_STREAM_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
     enum aa_rt_dir Dir;
     ULONG Rate;
-    /* Owner tokens (review N3): this ACXSTREAM holds the direction slot (FSM owned)
-     * and/or the slot's packet buffers.  Whichever of FreeRtPackets / cleanup runs
-     * first frees the buffers; the other finds the token clear. */
-    BOOLEAN OwnsSlot;
-    BOOLEAN OwnsPackets;
+    ULONG Id;          /* the model's stream object id (ownership and packet token live in the model) */
+    BOOLEAN OwnsSlot;  /* this object was created through the model (CLEANUP owed) */
 } AA_STREAM_CONTEXT, *PAA_STREAM_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_STREAM_CONTEXT, AaGetStreamContext)
@@ -292,13 +289,15 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     WDF_OBJECT_ATTRIBUTES attr;
     ACXSTREAM stream;
     NTSTATUS status;
+    ULONG id;
 
     UNREFERENCED_PARAMETER(Pin);
     UNREFERENCED_PARAMETER(SignalProcessingMode);
     UNREFERENCED_PARAMETER(VarArguments);
 
-    /* One ACXSTREAM per direction until the previous one is deleted (FSM ownership). */
-    status = AaStreamEvent(dev, dir, AA_EV_CREATE);
+    /* One ACXSTREAM per direction until the previous one is deleted (model ownership). */
+    id = dev->Strm[dir].NextId;
+    status = AaModelSubmit(dev, AA_ME_CREATE, dir, id);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -336,40 +335,55 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     AaGetStreamContext(stream)->Dev = dev;
     AaGetStreamContext(stream)->Dir = dir;
     AaGetStreamContext(stream)->Rate = rate;
+    AaGetStreamContext(stream)->Id = id;
     AaGetStreamContext(stream)->OwnsSlot = TRUE;
     dev->Strm[dir].Rate = rate;
+    dev->Strm[dir].NextId = (id + 1u) % AA_MODEL_STREAM_IDS;
     WdfSpinLockAcquire(dev->StreamLock);
     dev->Strm[dir].Stream = stream;
     WdfSpinLockRelease(dev->StreamLock);
     return STATUS_SUCCESS;
 undo:
-    (VOID)AaStreamEvent(dev, dir, AA_EV_CLEANUP); /* give the slot back */
+    (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, dir, id); /* give the slot back */
     return status;
 }
 
-static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULONG PacketSize,
-                                       PACX_RTPACKET *Packets)
+/* Model action PK_FREE: the direction's buffers and their ACX array (memory only). */
+VOID AaPacketsFree(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
 {
-    PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    AA_STREAM_STATE *st = StrmOf(Stream);
-    PACX_RTPACKET packets;
+    AA_STREAM_STATE *st = &Ctx->Strm[Dir];
     ULONG i;
-    NTSTATUS status = STATUS_SUCCESS;
 
-    if (PacketCount != AA_RT_PACKETS || !AaRtPacketValid(PacketSize, AA_FRAME_BYTES, dev->Machine->dma_window_bytes))
-        return STATUS_INVALID_PARAMETER;
-    if (!AaGetStreamContext(Stream)->OwnsSlot || AaGetStreamContext(Stream)->OwnsPackets ||
-        st->Packets[0].Raw || st->Packets[1].Raw)
-        return STATUS_DEVICE_BUSY; /* only the owning stream, only once */
-    st->PacketBytes = PacketSize;
-    packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * PacketCount, AA_POOL_TAG);
+    for (i = 0; i < AA_RT_PACKETS; i++) {
+        AA_RT_BUFFER *b = &st->Packets[i];
+        AaDmaUnmap(Ctx, b, FALSE); /* already unmapped by the model's UNMAP; bookkeeping only */
+        if (b->Mdl) {
+            IoFreeMdl(b->Mdl);
+            b->Mdl = NULL;
+        }
+        AaDmaFree(b);
+    }
+    if (st->RtArray)
+        ExFreePoolWithTag(st->RtArray, AA_POOL_TAG);
+    st->RtArray = NULL;
+}
+
+/* Model action PK_ALLOC: buffers for st->PacketBytes (system memory, non-cached
+ * because _CCA = 0, identity-RAM range, 16 KiB aligned for the DART) + the array. */
+NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
+{
+    AA_STREAM_STATE *st = &Ctx->Strm[Dir];
+    PACX_RTPACKET packets;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG i;
+
+    packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * AA_RT_PACKETS, AA_POOL_TAG);
     if (!packets)
         return STATUS_INSUFFICIENT_RESOURCES;
-    for (i = 0; i < PacketCount && NT_SUCCESS(status); i++) {
+    st->RtArray = packets;
+    for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++) {
         AA_RT_BUFFER *b = &st->Packets[i];
-        /* System memory (ACX rebalance rule), non-cached because _CCA = 0, in
-         * the identity-RAM range, 16 KiB aligned for the DART (dart.c). */
-        status = AaDmaAllocate(dev, PacketSize, b);
+        status = AaDmaAllocate(Ctx, st->PacketBytes, b);
         if (!NT_SUCCESS(status))
             break;
         b->Mdl = IoAllocateMdl(b->Va, (ULONG)b->Bytes, FALSE, FALSE, NULL);
@@ -378,95 +392,76 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
             break;
         }
         MmBuildMdlForNonPagedPool(b->Mdl);
-        status = AaDmaMap(dev, b, st->Dir, i);
         ACX_RTPACKET_INIT(&packets[i]);
         WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)b->Bytes);
         packets[i].RtPacketOffset = 0;
-        packets[i].RtPacketSize = PacketSize;
+        packets[i].RtPacketSize = st->PacketBytes;
     }
-    AaGetStreamContext(Stream)->OwnsPackets = TRUE;
-    st->RtArray = packets;
+    if (!NT_SUCCESS(status))
+        AaPacketsFree(Ctx, Dir); /* the model drops the token on failure */
+    return status;
+}
+
+/* Model ALLOC: token + PK_ALLOC, MAP now if the DART is available (else at D0Entry). */
+static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULONG PacketSize,
+                                       PACX_RTPACKET *Packets)
+{
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    AA_STREAM_STATE *st = StrmOf(Stream);
+    NTSTATUS status;
+
+    if (PacketCount != AA_RT_PACKETS || !AaRtPacketValid(PacketSize, AA_FRAME_BYTES, sc->Dev->Machine->dma_window_bytes))
+        return STATUS_INVALID_PARAMETER;
+    if (st->RtArray || st->Packets[0].Raw || st->Packets[1].Raw)
+        return STATUS_DEVICE_BUSY; /* the model refuses too; keeps PacketBytes untouched */
+    st->PacketBytes = PacketSize;
+    status = AaModelSubmit(sc->Dev, AA_ME_ALLOC, sc->Dir, sc->Id);
     if (!NT_SUCCESS(status)) {
-        AaEvtFreeRtPackets(Stream, packets, PacketCount);
+        (VOID)AaModelSubmit(sc->Dev, AA_ME_FREE, sc->Dir, sc->Id); /* undo: unmap + free */
         return status;
     }
-    *Packets = packets;
+    *Packets = (PACX_RTPACKET)st->RtArray;
     return STATUS_SUCCESS;
 }
 
-/* Frees a direction's buffers and their ACX array; idempotent.  PASSIVE_LEVEL. */
-static VOID FreeSlotPackets(PAA_DEVICE_CONTEXT Dev, AA_STREAM_STATE *St)
-{
-    ULONG i;
-
-    for (i = 0; i < AA_RT_PACKETS; i++) {
-        AA_RT_BUFFER *b = &St->Packets[i];
-        AaDmaUnmap(Dev, b);
-        if (b->Mdl) {
-            IoFreeMdl(b->Mdl);
-            b->Mdl = NULL;
-        }
-        AaDmaFree(b);
-    }
-    St->PacketBytes = 0;
-    if (St->RtArray)
-        ExFreePoolWithTag(St->RtArray, AA_POOL_TAG);
-    St->RtArray = NULL;
-}
-
-/* Only the token holder frees, exactly once; a call after cleanup already took
- * the token (or for another stream) touches nothing (review N3). */
+/* Model FREE: drop the token (STOP, UNMAP, PK_FREE follow).  Legal in any order
+ * with cleanup and with device ReleaseHardware (memory-only then). */
 static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG PacketCount)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
 
     UNREFERENCED_PARAMETER(Packets);
     UNREFERENCED_PARAMETER(PacketCount);
-    if (!sc->OwnsPackets)
-        return;
-    sc->OwnsPackets = FALSE;
-    FreeSlotPackets(sc->Dev, StrmOf(Stream));
-}
-
-/* Stop/unprepare through the FSM if ACX did not release, free buffers still
- * held, give the slot back.  LinkLock inside AaStreamEvent; PASSIVE_LEVEL. */
-static VOID SlotTeardown(PAA_DEVICE_CONTEXT Dev, enum aa_rt_dir Dir, BOOLEAN FreePackets)
-{
-    (VOID)AaStreamEvent(Dev, Dir, AA_EV_RELEASE);
-    if (FreePackets)
-        FreeSlotPackets(Dev, &Dev->Strm[Dir]);
-    (VOID)AaStreamEvent(Dev, Dir, AA_EV_CLEANUP);
+    (VOID)AaModelSubmit(sc->Dev, AA_ME_FREE, sc->Dir, sc->Id);
 }
 
 /*
- * Order-independent end of ownership (review N3): whichever of FreeRtPackets
- * and this callback runs first frees the buffers; the tokens live in the
- * stream context.  The DPC stops notifying this object at once; the rest needs
- * PASSIVE_LEVEL and is deferred to AaCleanupWork if this runs above it (the
- * slot stays owned - CreateStream BUSY - until the work item has run).
+ * Model CLEANUP (order-independent: releases if ACX did not, drops the packet
+ * token if FreeRtPackets has not come).  Needs PASSIVE_LEVEL for LinkLock; if
+ * ACX deletes the object above it, the model event is deferred to
+ * AaCleanupWork and the slot stays BUSY until then.  The DPC stops notifying
+ * this object at once.
  */
 static VOID AaEvtStreamCleanup(WDFOBJECT Object)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext((ACXSTREAM)Object);
     PAA_DEVICE_CONTEXT dev = sc->Dev;
     AA_STREAM_STATE *st;
-    BOOLEAN packets;
 
     if (!dev || !sc->OwnsSlot)
         return; /* create failed before the context was filled */
-    st = &dev->Strm[sc->Dir];
-    packets = sc->OwnsPackets;
     sc->OwnsSlot = FALSE;
-    sc->OwnsPackets = FALSE;
+    st = &dev->Strm[sc->Dir];
     WdfSpinLockAcquire(dev->StreamLock);
     if (st->Stream == (ACXSTREAM)Object)
         st->Stream = NULL;
     WdfSpinLockRelease(dev->StreamLock);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        SlotTeardown(dev, sc->Dir, packets);
+        (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, sc->Dir, sc->Id);
     } else {
         WdfSpinLockAcquire(dev->StreamLock);
-        st->CleanupPending = TRUE; /* buffers (if any) belong to the slot now */
+        st->CleanupId = sc->Id;
+        st->CleanupPending = TRUE;
         WdfSpinLockRelease(dev->StreamLock);
         WdfWorkItemEnqueue(dev->CleanupWork);
     }
@@ -479,38 +474,40 @@ VOID AaCleanupWork(_In_ WDFWORKITEM WorkItem)
 
     for (d = 0; d < AA_RT_DIRS; d++) {
         BOOLEAN pending;
+        ULONG id;
         WdfSpinLockAcquire(dev->StreamLock);
         pending = dev->Strm[d].CleanupPending;
+        id = dev->Strm[d].CleanupId;
         dev->Strm[d].CleanupPending = FALSE;
         WdfSpinLockRelease(dev->StreamLock);
         if (pending)
-            SlotTeardown(dev, (enum aa_rt_dir)d, TRUE); /* no owner left: free whatever the slot holds */
+            (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, (enum aa_rt_dir)d, id);
     }
 }
 
 static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    return AaStreamEvent(sc->Dev, sc->Dir, AA_EV_PREPARE);
+    return AaModelSubmit(sc->Dev, AA_ME_PREPARE, sc->Dir, sc->Id);
 }
 
 static NTSTATUS AaEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    (VOID)AaStreamEvent(sc->Dev, sc->Dir, AA_EV_RELEASE);
+    (VOID)AaModelSubmit(sc->Dev, AA_ME_RELEASE, sc->Dir, sc->Id);
     return STATUS_SUCCESS; /* the slot stays owned until AaEvtStreamCleanup */
 }
 
 static NTSTATUS AaEvtStreamRun(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    return AaStreamEvent(sc->Dev, sc->Dir, AA_EV_RUN); /* idempotent; starts once the IRQ is enabled */
+    return AaModelSubmit(sc->Dev, AA_ME_RUN, sc->Dir, sc->Id); /* idempotent; starts with IRQ + mapped DMA */
 }
 
 static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    (VOID)AaStreamEvent(sc->Dev, sc->Dir, AA_EV_PAUSE);
+    (VOID)AaModelSubmit(sc->Dev, AA_ME_PAUSE, sc->Dir, sc->Id);
     return STATUS_SUCCESS;
 }
 

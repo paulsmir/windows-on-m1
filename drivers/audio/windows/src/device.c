@@ -90,32 +90,43 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             return STATUS_INSUFFICIENT_RESOURCES;
     }
     ctx->ResourcesValid = TRUE;
-    return STATUS_SUCCESS;
+    return AaModelSubmit(ctx, AA_ME_PREPARE_HW, AA_RT_RENDER, 0);
 }
 
+/* Model action RES_UNMAP (and ReleaseHardware's fallback): MMIO unmapped. */
+VOID AaUnmapResources(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    ULONG i;
+
+    Ctx->ResourcesValid = FALSE;
+    for (i = 0; i < AA_MEM_COUNT; i++) {
+        if (Ctx->Mem[i].Virtual) {
+            MmUnmapIoSpace((PVOID)Ctx->Mem[i].Virtual, Ctx->Mem[i].Length);
+            Ctx->Mem[i].Virtual = NULL;
+        }
+    }
+}
+
+/*
+ * Every PnP/power callback = one model event (apple_audio_dev_model, ordering
+ * table in AUDIT_0.1.x.md addendum 3) + the actions it lists.  The work items
+ * are flushed first, without LinkLock held: they take LinkLock themselves, and
+ * WdfWorkItemFlush waits for a running one (MS Learn), so no deadlock.
+ */
 NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(Device);
-    ULONG i;
 
     UNREFERENCED_PARAMETER(Translated);
-    /* Surprise removal / stop: KMDF runs D0Exit first when the device was in
-     * D0; this second, idempotent teardown covers the paths where it was not.
-     * Translation off before the DART MMIO is unmapped. */
     if (ctx->Machine) {
         AaJackPollStop(ctx);
         WdfWorkItemFlush(ctx->FaultWork);
-        if (ctx->ResourcesValid)
-            AaStreamPowerEvent(ctx, AA_EV_D0_EXIT); /* idempotent: settles every direction to OFF */
-        AaDartShutdown(ctx);
+        WdfWorkItemFlush(ctx->CleanupWork); /* review X1: no deferred unmap after this */
+        /* Teardown even without a preceding D0Exit (surprise removal: ordering
+         * undocumented); the last action unmaps the MMIO. */
+        (VOID)AaModelSubmit(ctx, AA_ME_RELEASE_HW, AA_RT_RENDER, 0);
     }
-    ctx->ResourcesValid = FALSE;
-    for (i = 0; i < AA_MEM_COUNT; i++) {
-        if (ctx->Mem[i].Virtual) {
-            MmUnmapIoSpace((PVOID)ctx->Mem[i].Virtual, ctx->Mem[i].Length);
-            ctx->Mem[i].Virtual = NULL;
-        }
-    }
+    AaUnmapResources(ctx); /* no-op after RES_UNMAP; covers a failed PrepareHardware */
     return STATUS_SUCCESS;
 }
 
@@ -131,16 +142,10 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
     if (!NT_SUCCESS(status))
         return status;
     ctx->CodecPage = 0xff;
-    /* Identity check + headphone forced muted; a missing codec fails the device. */
-    status = AaHeadphoneProbe(ctx);
-    if (!NT_SUCCESS(status))
-        return status;
-    /* Translation back over the kept tables, then re-prepare the directions ACX
-     * still holds.  Streams start only in PostInterruptsEnabled (FSM: no START
-     * without the DMA interrupt). */
-    status = AaDartResume(ctx);
-    if (NT_SUCCESS(status))
-        AaStreamPowerEvent(ctx, AA_EV_D0_ENTRY);
+    /* Model D0_ENTRY: probe (identity, init, mixer mute, jack), DART back over the
+     * kept tables, re-map, re-prepare what ACX holds.  Never a START here: the
+     * DMA interrupt is connected only after this callback returns. */
+    status = AaModelSubmit(ctx, AA_ME_D0_ENTRY, AA_RT_RENDER, 0);
     AaJackPollStart(ctx);
     return status;
 }
@@ -148,14 +153,14 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
 NTSTATUS AaEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     UNREFERENCED_PARAMETER(PreviousState);
-    AaStreamPowerEvent(AaGetDeviceContext(Device), AA_EV_POST_IRQ_ENABLED); /* restart running streams */
+    (VOID)AaModelSubmit(AaGetDeviceContext(Device), AA_ME_POST_IRQ, AA_RT_RENDER, 0); /* the only START edge */
     return STATUS_SUCCESS;
 }
 
 NTSTATUS AaEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     UNREFERENCED_PARAMETER(TargetState);
-    AaStreamPowerEvent(AaGetDeviceContext(Device), AA_EV_PRE_IRQ_DISABLE); /* stop (muted) while the IRQ still works */
+    (VOID)AaModelSubmit(AaGetDeviceContext(Device), AA_ME_PRE_IRQ, AA_RT_RENDER, 0); /* stop (muted) with the IRQ alive */
     return STATUS_SUCCESS;
 }
 
@@ -165,11 +170,10 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
 
     UNREFERENCED_PARAMETER(TargetState);
     AaJackPollStop(ctx);
-    WdfWorkItemFlush(ctx->FaultWork); /* no fault work runs in Dx (review N4) */
-    /* Streams were stopped in PreInterruptsDisabled; now the directions' hardware
-     * goes down.  Logical stream state and the RT packet mappings are kept for the
-     * ACX restore after D0Entry.  Sleep/hibernate/shutdown all pass here. */
-    AaStreamPowerEvent(ctx, AA_EV_D0_EXIT);
-    AaDartSuspend(ctx); /* translation off (never bypass); tables kept */
+    WdfWorkItemFlush(ctx->FaultWork);   /* no fault work runs in Dx (review N4) */
+    WdfWorkItemFlush(ctx->CleanupWork); /* nor a deferred cleanup (review X1) */
+    /* Model D0_EXIT: directions down, translation off, tables/PTEs and the
+     * logical stream state kept for the ACX restore; HW_OFF ends access. */
+    (VOID)AaModelSubmit(ctx, AA_ME_D0_EXIT, AA_RT_RENDER, 0);
     return STATUS_SUCCESS;
 }

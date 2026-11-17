@@ -27,7 +27,7 @@ static NTSTATUS RunBuilt(PAA_DEVICE_CONTEXT Ctx, int Built, const struct aa_plan
     return Built ? STATUS_NOT_SUPPORTED : AaRunPlan(Ctx, Plan);
 }
 
-static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify);
+static ULONG JackUpdateLocked(PAA_DEVICE_CONTEXT Ctx);
 
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
@@ -56,11 +56,11 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     /* Tip-sense plug detection (machine table ts_inv), then the initial state
      * (a plugged jack runs headset type detection here). */
     Ctx->JackInserted = FALSE; /* re-read below; HeadsetMic kept while capture is prepared */
-    if (AaFsmHsDetectAllowed(&Ctx->Fsm[AA_RT_CAPTURE]))
+    if (AaModelHsDetectAllowed(&Ctx->Model))
         Ctx->HeadsetMic = FALSE;
     status = RunBuilt(Ctx, c->plan_jack_init(Ctx->Machine->hp_codec.ts_inv, &plan), &plan);
     if (NT_SUCCESS(status))
-        AaJackRead(Ctx, FALSE);
+        (VOID)JackUpdateLocked(Ctx); /* PROBE runs under LinkLock: lock-held variant */
     return status;
 }
 
@@ -170,11 +170,13 @@ static VOID LinkRelease(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 
 /* ------------------------------------------------------------- streams -- */
 /*
- * Every stream and power transition goes through the per-direction state
- * machine (common/apple_audio_stream_fsm.[ch], exhaustively host-tested) under
- * LinkLock: an event changes the logical state, then the actions it returns
- * are executed one by one here, and each result is reported back.  Nothing
- * else starts, stops, prepares or releases stream hardware.
+ * Every PnP, power, ACX and work-item callback is one model event
+ * (common/apple_audio_dev_model.[ch], exhaustively host-tested) followed by
+ * the actions the model lists, executed here under LinkLock one at a time
+ * with their results reported back.  Nothing else touches stream hardware,
+ * the DART or packet memory - except the DPC, which (at DISPATCH) only stops
+ * the data of a faulted channel and flags it; that flag becomes the model's
+ * DPC_FAULT event at the next lock acquisition (an edge the test covers).
  */
 
 /* Capture side of the link: MCA RX port/SERDES, codec ASP TX format, ADC power. */
@@ -195,7 +197,7 @@ static NTSTATUS CaptureHwUp(PAA_DEVICE_CONTEXT Ctx, ULONG Rate)
     return status;
 }
 
-/* AA_ACT_STOP: render mixer to mute first, DPC off, SERDES stop, channel stop. */
+/* FSM STOP: render mixer to mute first, DPC off, SERDES stop, channel stop. */
 static VOID HwStop(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 {
     AA_STREAM_STATE *s = &Ctx->Strm[Dir];
@@ -212,7 +214,7 @@ static VOID HwStop(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     AaAdmacStop(Ctx, s);
 }
 
-/* AA_ACT_START (the FSM issues it only with the DMA interrupt enabled). */
+/* FSM START (the model issues it only with the IRQ enabled and the packets mapped). */
 static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 {
     AA_STREAM_STATE *s = &Ctx->Strm[Dir];
@@ -238,138 +240,188 @@ static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     if (NT_SUCCESS(status) && !rx)
         status = MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx), 3u, 2000u);
     if (!NT_SUCCESS(status))
-        HwStop(Ctx, Dir); /* the FSM records START failed -> faulted, stays PREPARED */
+        HwStop(Ctx, Dir); /* the model records START failed -> faulted, stays PREPARED */
     return status;
 }
 
-/* LinkLock held.  Executes the FSM's actions until settled; returns the first failure. */
-static NTSTATUS Settle(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
+static VOID Receipt(PAA_DEVICE_CONTEXT Ctx, PCUNICODE_STRING Name, ULONG Value)
 {
-    struct aa_stream_fsm *f = &Ctx->Fsm[Dir];
-    NTSTATUS first = STATUS_SUCCESS, status;
-    uint32_t act;
-    struct aa_plan plan;
+    WDFKEY key;
 
-    while ((act = AaFsmNextAction(f)) != 0) {
-        status = STATUS_SUCCESS;
-        switch (act) {
-        case AA_ACT_PREPARE:
-            status = LinkAcquire(Ctx, Dir, Ctx->Strm[Dir].Rate);
-            if (NT_SUCCESS(status) && Dir == AA_RT_CAPTURE) {
-                status = CaptureHwUp(Ctx, Ctx->Strm[Dir].Rate);
-                if (!NT_SUCCESS(status))
-                    LinkRelease(Ctx, Dir);
-            }
-            break;
-        case AA_ACT_START:
-            status = HwStart(Ctx, Dir);
-            break;
-        case AA_ACT_STOP:
-            HwStop(Ctx, Dir);
-            break;
-        case AA_ACT_UNPREPARE:
-            if (Dir == AA_RT_CAPTURE && !Ctx->Codec->plan_capture_power_down(&plan))
-                (VOID)AaRunPlan(Ctx, &plan);
-            LinkRelease(Ctx, Dir);
-            break;
-        default:
-            status = STATUS_INTERNAL_ERROR;
-            break;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignULong(key, Name, Value);
+    WdfRegistryClose(key);
+}
+
+/* Executes one model action.  LinkLock held, PASSIVE_LEVEL. */
+static NTSTATUS Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_model_act A)
+{
+    enum aa_rt_dir dir = (enum aa_rt_dir)A.dir;
+    AA_STREAM_STATE *s = &Ctx->Strm[dir < AA_RT_DIRS ? dir : 0];
+    struct aa_plan plan;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG i;
+    DECLARE_CONST_UNICODE_STRING(vRestTx, L"RestoreFailTx");
+    DECLARE_CONST_UNICODE_STRING(vRestRx, L"RestoreFailRx");
+
+    switch (A.kind) {
+    case AA_MA_PROBE:
+        return AaHeadphoneProbe(Ctx);
+    case AA_MA_DART_ENABLE:
+        return AaDartEnable(Ctx);
+    case AA_MA_DART_DISABLE:
+        AaDartSuspend(Ctx);
+        return STATUS_SUCCESS;
+    case AA_MA_DART_FREE:
+        AaDartFreeTables(Ctx);
+        return STATUS_SUCCESS;
+    case AA_MA_MAP:
+        for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++)
+            status = AaDmaMap(Ctx, &s->Packets[i], dir, i);
+        if (!NT_SUCCESS(status))
+            for (i = 0; i < AA_RT_PACKETS; i++)
+                AaDmaUnmap(Ctx, &s->Packets[i], TRUE); /* no half-mapped direction (model: unmapped) */
+        return status;
+    case AA_MA_UNMAP: {
+        BOOLEAN mmio = AaModelActionIsMmio(&Ctx->Model, A) ? TRUE : FALSE;
+        for (i = 0; i < AA_RT_PACKETS; i++)
+            AaDmaUnmap(Ctx, &s->Packets[i], mmio);
+        return STATUS_SUCCESS;
+    }
+    case AA_MA_PK_ALLOC:
+        return AaPacketsAllocate(Ctx, dir);
+    case AA_MA_PK_FREE:
+        AaPacketsFree(Ctx, dir);
+        return STATUS_SUCCESS;
+    case AA_MA_FSM_PREPARE:
+        status = LinkAcquire(Ctx, dir, s->Rate);
+        if (NT_SUCCESS(status) && dir == AA_RT_CAPTURE) {
+            status = CaptureHwUp(Ctx, s->Rate);
+            if (!NT_SUCCESS(status))
+                LinkRelease(Ctx, dir);
         }
-        AaFsmActionDone(f, act, NT_SUCCESS(status));
+        return status;
+    case AA_MA_FSM_START:
+        return HwStart(Ctx, dir);
+    case AA_MA_FSM_STOP:
+        HwStop(Ctx, dir);
+        return STATUS_SUCCESS;
+    case AA_MA_FSM_UNPREPARE:
+        if (dir == AA_RT_CAPTURE && !Ctx->Codec->plan_capture_power_down(&plan))
+            (VOID)AaRunPlan(Ctx, &plan);
+        LinkRelease(Ctx, dir);
+        return STATUS_SUCCESS;
+    case AA_MA_HW_OFF:
+        return STATUS_SUCCESS; /* bookkeeping: no hardware access after this */
+    case AA_MA_RES_UNMAP:
+        AaUnmapResources(Ctx);
+        return STATUS_SUCCESS;
+    case AA_MA_RECEIPT_RESTORE:
+        s->RestoreFailures++;
+        Receipt(Ctx, dir == AA_RT_RENDER ? &vRestTx : &vRestRx, s->RestoreFailures);
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_INTERNAL_ERROR;
+    }
+}
+
+/* LinkLock held: executes the model's actions until settled; returns the first failure. */
+static NTSTATUS Drain(PAA_DEVICE_CONTEXT Ctx)
+{
+    NTSTATUS first = STATUS_SUCCESS, status;
+    struct aa_model_act a;
+    ULONG guard = 0;
+
+    while ((a = AaModelNext(&Ctx->Model)).kind != AA_MA_NONE && guard++ < 64u) {
+        status = Execute(Ctx, a);
+        AaModelDone(&Ctx->Model, a, NT_SUCCESS(status));
         if (!NT_SUCCESS(status) && NT_SUCCESS(first))
             first = status;
     }
-    return first;
+    return guard >= 64u ? STATUS_INTERNAL_ERROR : first;
 }
 
-/* LinkLock held: a channel error the DPC stopped becomes an FSM event first, so
- * no later event can see a stale "streaming" (fault work and Run serialise here). */
-static VOID TakeFault(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
+/* LinkLock held: channel errors the DPC flagged become model events (the DPC
+ * already stopped the data; the model's STOP mutes and stops again, idempotent). */
+static VOID TakeDpcFaults(PAA_DEVICE_CONTEXT Ctx)
 {
-    AA_STREAM_STATE *s = &Ctx->Strm[Dir];
-    BOOLEAN fault;
+    struct aa_model_ev e;
+    ULONG d;
 
-    WdfSpinLockAcquire(Ctx->StreamLock);
-    fault = s->Faulted;
-    s->Faulted = FALSE;
-    WdfSpinLockRelease(Ctx->StreamLock);
-    if (fault) {
-        (VOID)AaFsmEvent(&Ctx->Fsm[Dir], AA_EV_ADMAC_ERROR);
-        (VOID)Settle(Ctx, Dir);
+    for (d = 0; d < AA_RT_DIRS; d++) {
+        BOOLEAN fault;
+        WdfSpinLockAcquire(Ctx->StreamLock);
+        fault = Ctx->Strm[d].Faulted;
+        Ctx->Strm[d].Faulted = FALSE;
+        WdfSpinLockRelease(Ctx->StreamLock);
+        if (fault) {
+            e.kind = AA_ME_DPC_FAULT;
+            e.dir = (uint8_t)d;
+            e.id = 0;
+            (VOID)AaModelEvent(&Ctx->Model, &e);
+        }
     }
 }
 
-/* One event for one direction (ACX callbacks, cleanup).  PASSIVE_LEVEL. */
-NTSTATUS AaStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ enum aa_stream_event Ev)
+/* LinkLock held.  One event: refused -> STATUS_INVALID_DEVICE_STATE (BUSY for
+ * CREATE/ALLOC); a taken DPC fault is drained and the event resubmitted. */
+static NTSTATUS ModelEventLocked(PAA_DEVICE_CONTEXT Ctx, enum aa_model_event Kind, enum aa_rt_dir Dir, ULONG Id)
+{
+    struct aa_model_ev e;
+    NTSTATUS status = STATUS_SUCCESS;
+    int r, guard = 0;
+
+    e.kind = (uint8_t)Kind;
+    e.dir = (uint8_t)Dir;
+    e.id = (uint8_t)Id;
+    TakeDpcFaults(Ctx);
+    while ((r = AaModelEvent(&Ctx->Model, &e)) == 1 && guard++ < 4)
+        (VOID)Drain(Ctx);
+    if (r != 0)
+        return (Kind == AA_ME_CREATE || Kind == AA_ME_ALLOC) ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_STATE;
+    status = Drain(Ctx);
+    return status;
+}
+
+/* The one entry point for every callback.  PASSIVE_LEVEL. */
+NTSTATUS AaModelSubmit(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_model_event Kind, _In_ enum aa_rt_dir Dir,
+                       _In_ ULONG Id)
 {
     NTSTATUS status;
 
     WdfWaitLockAcquire(Ctx->LinkLock, NULL);
-    TakeFault(Ctx, Dir);
-    if (Ev == AA_EV_PREPARE && Dir == AA_RT_CAPTURE && !(Ctx->JackInserted && Ctx->HeadsetMic)) {
+    if (Kind == AA_ME_PREPARE && Dir == AA_RT_CAPTURE && !(Ctx->JackInserted && Ctx->HeadsetMic)) {
         WdfWaitLockRelease(Ctx->LinkLock);
         return STATUS_DEVICE_NOT_CONNECTED; /* no headset microphone detected */
     }
-    if (Ev == AA_EV_PREPARE && Ctx->Fsm[Dir].acx == AA_ACX_STOP) {
+    if (Kind == AA_ME_PREPARE && Ctx->Model.d[Dir].fsm.acx == AA_ACX_STOP) {
         /* Packet numbering restarts only here (Stop -> Pause), never on Pause -> Run. */
         Ctx->Strm[Dir].CompletedPackets = 0;
         Ctx->Strm[Dir].LastCompletionQpc = 0;
     }
-    if (AaFsmEvent(&Ctx->Fsm[Dir], Ev)) {
-        WdfWaitLockRelease(Ctx->LinkLock);
-        return Ev == AA_EV_CREATE ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_STATE;
-    }
-    status = Settle(Ctx, Dir);
-    if (Ev == AA_EV_RUN && !NT_SUCCESS(status)) {
+    status = ModelEventLocked(Ctx, Kind, Dir, Id);
+    if (Kind == AA_ME_RUN && !NT_SUCCESS(status)) {
         /* ACX keeps the stream in PAUSE when Run fails: follow it, so a later
          * power cycle cannot start a stream ACX believes paused. */
-        (VOID)AaFsmEvent(&Ctx->Fsm[Dir], AA_EV_PAUSE);
-        (VOID)Settle(Ctx, Dir);
+        (VOID)ModelEventLocked(Ctx, AA_ME_PAUSE, Dir, Id);
     }
     WdfWaitLockRelease(Ctx->LinkLock);
     return status;
 }
 
-/* One device power event for both directions: stop/teardown capture first, bring
- * up render first (render may own the link's HP unmute). */
-VOID AaStreamPowerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_stream_event Ev)
-{
-    BOOLEAN down = Ev == AA_EV_PRE_IRQ_DISABLE || Ev == AA_EV_D0_EXIT;
-    ULONG i;
-
-    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
-    for (i = 0; i < AA_RT_DIRS; i++) {
-        enum aa_rt_dir d = (enum aa_rt_dir)(down ? AA_RT_DIRS - 1u - i : i);
-        TakeFault(Ctx, d);
-        (VOID)AaFsmEvent(&Ctx->Fsm[d], Ev);
-        (VOID)Settle(Ctx, d);
-    }
-    WdfWaitLockRelease(Ctx->LinkLock);
-}
-
-/* Passive follow-up of an ADMAC channel error (the DPC already stopped the data):
- * the FSM error event (mixer mute + stop, serialised under LinkLock) and a receipt
- * AdmacErrTx/AdmacErrRx under Device Parameters. */
+/* Passive follow-up of an ADMAC channel error: the model event (mute + stop under
+ * LinkLock) and the receipt AdmacErrTx/AdmacErrRx under Device Parameters. */
 VOID AaFaultWork(_In_ WDFWORKITEM WorkItem)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
-    WDFKEY key;
-    ULONG d;
     DECLARE_CONST_UNICODE_STRING(vTx, L"AdmacErrTx");
     DECLARE_CONST_UNICODE_STRING(vRx, L"AdmacErrRx");
 
-    WdfWaitLockAcquire(ctx->LinkLock, NULL);
-    if (ctx->ResourcesValid)
-        for (d = 0; d < AA_RT_DIRS; d++)
-            TakeFault(ctx, (enum aa_rt_dir)d);
-    WdfWaitLockRelease(ctx->LinkLock);
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return;
-    (VOID)WdfRegistryAssignULong(key, &vTx, ctx->Strm[AA_RT_RENDER].AdmacErrors);
-    (VOID)WdfRegistryAssignULong(key, &vRx, ctx->Strm[AA_RT_CAPTURE].AdmacErrors);
-    WdfRegistryClose(key);
+    (VOID)AaModelSubmit(ctx, AA_ME_FAULT_WORK, AA_RT_RENDER, 0);
+    Receipt(ctx, &vTx, ctx->Strm[AA_RT_RENDER].AdmacErrors);
+    Receipt(ctx, &vRx, ctx->Strm[AA_RT_CAPTURE].AdmacErrors);
 }
 
 /* ------------------------------------------------------- jack / headset -- */
@@ -419,23 +471,23 @@ static VOID HsDetect(PAA_DEVICE_CONTEXT Ctx)
     HsReceipt(Ctx, status);
 }
 
-static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
+/* LinkLock held.  Returns bit 0: jack state changed, bit 1: mic presence changed. */
+static ULONG JackUpdateLocked(PAA_DEVICE_CONTEXT Ctx)
 {
     UCHAR status = 0;
     BOOLEAN mic;
     int state;
 
     if (!Ctx->Codec || !NT_SUCCESS(AaCodecRead(Ctx, Ctx->Codec->jack_status_reg, &status)))
-        return;
+        return 0;
     state = Ctx->Codec->jack_state(status);
     if (state < 0)
-        return; /* transition: keep the last stable state */
+        return 0; /* transition: keep the last stable state */
     if ((state != 0) == (Ctx->JackInserted != FALSE))
-        return;
-    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+        return 0;
     mic = Ctx->HeadsetMic;
     Ctx->JackInserted = state ? TRUE : FALSE;
-    if (Ctx->JackInserted && AaFsmHsDetectAllowed(&Ctx->Fsm[AA_RT_CAPTURE])) {
+    if (Ctx->JackInserted && AaModelHsDetectAllowed(&Ctx->Model)) {
         HsDetect(Ctx);
     } else if (Ctx->JackInserted) {
         /* Capture prepared (also across Dx): keep the last detection, do not
@@ -446,10 +498,20 @@ static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
         if (!Ctx->Codec->plan_hs_bias_off(&plan))
             (VOID)AaRunPlan(Ctx, &plan);
     }
+    return 1u | (mic != Ctx->HeadsetMic ? 2u : 0u);
+}
+
+static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx)
+{
+    ULONG changed;
+
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    /* Only with hardware accessible (the model's D0 window). */
+    changed = (Ctx->Model.res && Ctx->Model.hw_ok) ? JackUpdateLocked(Ctx) : 0;
     WdfWaitLockRelease(Ctx->LinkLock);
-    if (Notify && Ctx->Jack)
+    if ((changed & 1u) && Ctx->Jack)
         AcxJackChangeStateNotification(Ctx->Jack);
-    if (Notify && Ctx->MicJack && mic != Ctx->HeadsetMic)
+    if ((changed & 2u) && Ctx->MicJack)
         AcxJackChangeStateNotification(Ctx->MicJack);
 }
 
@@ -464,7 +526,7 @@ VOID AaJackPollTimer(_In_ WDFTIMER Timer)
 
     if (!ctx->Machine || !ctx->JackPollEnabled)
         return;
-    AaJackRead(ctx, TRUE);
+    AaJackRead(ctx);
     WdfWaitLockAcquire(ctx->JackLock, NULL);
     if (ctx->JackPollEnabled)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));

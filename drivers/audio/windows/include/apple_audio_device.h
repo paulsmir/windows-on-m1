@@ -25,7 +25,7 @@
 #include "apple_audio_codecs.h"
 #include "apple_dart.h"
 #include "apple_audio_machine.h"
-#include "apple_audio_stream_fsm.h"
+#include "apple_audio_dev_model.h"
 
 #define AA_POOL_TAG 'oduA'
 
@@ -73,7 +73,10 @@ typedef struct _AA_STREAM_STATE {
     ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
     PVOID RtArray;            /* the ACX_RTPACKET array handed to ACX for these buffers */
-    BOOLEAN CleanupPending;   /* owner deleted above PASSIVE_LEVEL: AaCleanupWork finishes it */
+    BOOLEAN CleanupPending;   /* owner deleted above PASSIVE_LEVEL: AaCleanupWork submits CLEANUP */
+    ULONG CleanupId;          /* model stream id of that owner */
+    ULONG NextId;             /* model stream id for the next ACXSTREAM of this direction */
+    ULONG RestoreFailures;    /* receipt RestoreFailTx/Rx */
     ULONGLONG CompletedPackets;   /* reset in Prepare only; continues across Pause -> Run */
     ULONG Rate;               /* stream rate (from the ACX format at CreateStream) */
     BOOLEAN Faulted;          /* DPC saw an ADMAC error and stopped the data; consumed by TakeFault */
@@ -110,7 +113,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     /* Link (FE/BE/NCO + codec clocks) shared by both directions. */
     WDFWAITLOCK LinkLock;     /* link users, headset detection */
     ULONG LinkUsers;          /* bit per enum aa_rt_dir (logical; kept across Dx) */
-    struct aa_stream_fsm Fsm[AA_RT_DIRS]; /* the only stream/power state (LinkLock) */
+    struct aa_dev_model Model; /* the only stream/power/DMA state (LinkLock) */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
     BOOLEAN JackPollEnabled;
     WDFWORKITEM FaultWork;    /* passive follow-up of an ADMAC error (mute + receipt) */
@@ -160,15 +163,15 @@ NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_
 VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer);
 NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ enum aa_rt_dir Dir,
                   _In_ ULONG Index);
-VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
-VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ BOOLEAN Invalidate);
+NTSTATUS AaDartEnable(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaDartFreeTables(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaDartSuspend(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx);
 
 /* headphone.c */
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ enum aa_stream_event Ev);
-VOID AaStreamPowerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_stream_event Ev);
+NTSTATUS AaModelSubmit(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_model_event Kind, _In_ enum aa_rt_dir Dir,
+                       _In_ ULONG Id);
 VOID AaJackPollStop(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaJackPollStart(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_WORKITEM AaFaultWork;
@@ -179,3 +182,8 @@ EVT_WDF_TIMER AaJackPollTimer;
 NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_WORKITEM AaCleanupWork;
+NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
+VOID AaPacketsFree(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
+
+/* device.c */
+VOID AaUnmapResources(_In_ PAA_DEVICE_CONTEXT Ctx);

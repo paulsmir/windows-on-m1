@@ -47,7 +47,7 @@ static NTSTATUS AllocAligned(PAA_DEVICE_CONTEXT Ctx, SIZE_T Bytes, PVOID *Raw, P
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DartEnable(PAA_DEVICE_CONTEXT Ctx)
+NTSTATUS AaDartEnable(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     AA_DART_TABLES *t = &Ctx->Dart;
     struct aa_plan plan;
@@ -106,7 +106,7 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
     if (!Buffer->Va || AaRtIovaOffset(Dir, Index, Ctx->Machine->dma_window_bytes, &slot_off) ||
         Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
-    status = DartEnable(Ctx);
+    status = AaDartEnable(Ctx);
     if (!NT_SUCCESS(status))
         return status;
     iova = Ctx->Machine->dma.iova_base + slot_off;
@@ -127,23 +127,22 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
     return STATUS_SUCCESS;
 }
 
-VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer)
+/* PTEs cleared; the TLB invalidate only when the model says hardware is
+ * accessible and translation is on (otherwise the next enable invalidates). */
+VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ BOOLEAN Invalidate)
 {
     struct aa_plan plan;
     ULONGLONG off;
 
     if (!Buffer->Mapped)
         return;
-    if (!Ctx->Dart.L2) {
-        Buffer->Mapped = FALSE; /* tables already gone (ReleaseHardware): nothing to clear */
-        Buffer->Iova = 0;
-        return;
+    if (Ctx->Dart.L2) {
+        for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE)
+            Ctx->Dart.L2[AaDartL2Index(Buffer->Iova + off)] = 0;
+        KeMemoryBarrier();
+        if (Invalidate && !AaDartPlanInvalidate(Ctx->Machine->dma.dart_stream, &plan))
+            (VOID)AaRunPlan(Ctx, &plan);
     }
-    for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE)
-        Ctx->Dart.L2[AaDartL2Index(Buffer->Iova + off)] = 0;
-    KeMemoryBarrier();
-    if (!AaDartPlanInvalidate(Ctx->Machine->dma.dart_stream, &plan))
-        (VOID)AaRunPlan(Ctx, &plan);
     Buffer->Mapped = FALSE;
     Buffer->Iova = 0;
 }
@@ -165,42 +164,18 @@ VOID AaDartSuspend(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->Dart.StreamEnabled = FALSE;
 }
 
-/* D0Entry: re-enable translation over the kept tables (no-op without tables). */
-NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx)
+/* Model action DART_FREE (ReleaseHardware, after DART_DISABLE): tables freed,
+ * every packet unmapped (memory only; translation is already off). */
+VOID AaDartFreeTables(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
-    NTSTATUS status = Ctx->Dart.Raw ? DartEnable(Ctx) : STATUS_SUCCESS;
     ULONG d, i;
 
-    /* After a ReleaseHardware/PrepareHardware cycle (rebalance) with a stream still
-     * open the tables were freed: map every live packet again (same IOVA slots). */
-    for (d = 0; d < AA_RT_DIRS && NT_SUCCESS(status); d++)
-        for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++) {
-            AA_RT_BUFFER *b = &Ctx->Strm[d].Packets[i];
-            if (b->Va && !b->Mapped)
-                status = AaDmaMap(Ctx, b, (enum aa_rt_dir)d, i);
-        }
-    return status;
-}
-
-/* ReleaseHardware only: translation off and the tables freed. */
-VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx)
-{
-    struct aa_plan plan;
-
-    if (Ctx->Dart.StreamEnabled && Ctx->Mem[AA_MMIO_DART].Virtual &&
-        !AaDartPlanStreamDisable(Ctx->Machine->dma.dart_stream, &plan))
-        (VOID)AaRunPlan(Ctx, &plan);
-    Ctx->Dart.StreamEnabled = FALSE;
     if (Ctx->Dart.Raw)
         MmFreeContiguousMemory(Ctx->Dart.Raw);
     RtlZeroMemory(&Ctx->Dart, sizeof(Ctx->Dart));
-    {
-        ULONG d, i;
-        /* No table, no mapping: live packets are mapped again by AaDartResume. */
-        for (d = 0; d < AA_RT_DIRS; d++)
-            for (i = 0; i < AA_RT_PACKETS; i++) {
-                Ctx->Strm[d].Packets[i].Mapped = FALSE;
-                Ctx->Strm[d].Packets[i].Iova = 0;
-            }
-    }
+    for (d = 0; d < AA_RT_DIRS; d++)
+        for (i = 0; i < AA_RT_PACKETS; i++) {
+            Ctx->Strm[d].Packets[i].Mapped = FALSE;
+            Ctx->Strm[d].Packets[i].Iova = 0;
+        }
 }

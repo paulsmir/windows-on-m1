@@ -92,75 +92,124 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         for marker in ("AUDIO_M_FIRST_HALF", "AUDIO_M_SECOND_HALF", "AUDIO_M_DONE", "HsDetResult", "-PlayTone"):
             self.assertIn(marker.lstrip("-"), rec)
 
+    def _hp(self):
+        return (WIN / "src" / "headphone.c").read_text()
+
+    def _section(self, text, start, end):
+        return text[text.index(start):text.index(end)]
+
     def test_mixer_leaves_mute_only_by_ramp_in_render_run(self):
         # Regression: the mixer was pinned at mute (no ACX volume element cleared `Muted`),
         # so H2 would have been silent; and nothing ramped.  Rules now:
-        hp = (WIN / "src" / "headphone.c").read_text()
+        hp = self._hp()
         srcs = "\n".join(p.read_text() for p in SOURCES)
         self.assertNotIn("Muted", srcs)
         self.assertNotIn("mixer_reg(", srcs.replace("plan_mixer_ramp", ""))  # only the ramp plan writes the mixer
         self.assertEqual(hp.count("MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx)"), 1)
-        start = hp[hp.index("static NTSTATUS HwStart"):hp.index("/* LinkLock held.  Executes")]
+        start = self._section(hp, "static NTSTATUS HwStart", "static VOID Receipt")
         self.assertLess(start.index("AaMcaPlanTxRun"), start.index("HpTargetDb(Ctx)"))  # after data flows
         self.assertIn("!rx", start[start.index("HpTargetDb") - 120:start.index("HpTargetDb")])
-        stop = hp[hp.index("static VOID HwStop"):hp.index("static NTSTATUS HwStart")]
+        stop = self._section(hp, "static VOID HwStop", "static NTSTATUS HwStart")
         self.assertLess(stop.index("AaHeadphoneMixerMute"), stop.index("AaMcaPlanTxStop"))  # mute first
-        link = hp[hp.index("static NTSTATUS LinkAcquire"):hp.index("static VOID LinkRelease")]
+        link = self._section(hp, "static NTSTATUS LinkAcquire", "static VOID LinkRelease")
         self.assertLess(link.index("AaHeadphoneMixerMute"), link.index("plan_unmute"))  # mute before HP power
         self.assertIn("hp_max_db", hp)
-        probe = hp[hp.index("NTSTATUS AaHeadphoneProbe"):hp.index("/* ---------------------------------------------------------------- link")]
+        probe = self._section(hp, "NTSTATUS AaHeadphoneProbe", "/* ---------------------------------------------------------------- link")
         self.assertLess(probe.index("plan_init"), probe.index("AaHeadphoneMixerMute(Ctx)"))
-        # The only path to START is the FSM executor (which issues it only with the IRQ enabled).
-        self.assertEqual(hp.count("HwStart(Ctx, Dir)"), 1)
-        settle = hp[hp.index("static NTSTATUS Settle"):hp.index("/* LinkLock held: a channel error")]
-        self.assertIn("case AA_ACT_START:", settle)
+        # The only path to START is the model executor (the model issues it only with IRQ + mapped DMA).
+        self.assertEqual(hp.count("HwStart(Ctx, dir)"), 1)
+        execute = self._section(hp, "static NTSTATUS Execute", "/* LinkLock held: executes the model")
+        self.assertIn("case AA_MA_FSM_START:\n        return HwStart(Ctx, dir);", execute)
 
     def test_packet_sequence_and_dpc_race(self):
-        hp = (WIN / "src" / "headphone.c").read_text()
+        hp = self._hp()
         ad = (WIN / "src" / "admac.c").read_text()
         # Regression: Pause -> Run reset the ACX packet counter to 0.
         self.assertNotIn("CompletedPackets = 0", ad)
         self.assertEqual("\n".join(p.read_text() for p in SOURCES).count("CompletedPackets = 0"), 1)
-        self.assertIn("Ev == AA_EV_PREPARE && Ctx->Fsm[Dir].acx == AA_ACX_STOP", hp)  # reset only Stop -> Pause
+        self.assertIn("Kind == AA_ME_PREPARE && Ctx->Model.d[Dir].fsm.acx == AA_ACX_STOP", hp)
         self.assertIn("AdPushDescriptor(Ctx, S, AaRtPacketIndex(S->CompletedPackets))", ad)
         # Regression: Running was set before the descriptors were pushed, outside the lock.
-        start = hp[hp.index("static NTSTATUS HwStart"):hp.index("/* LinkLock held.  Executes")]
+        start = self._section(hp, "static NTSTATUS HwStart", "static VOID Receipt")
         locked = start[start.index("WdfSpinLockAcquire"):start.index("WdfSpinLockRelease")]
         self.assertIn("AaAdmacStart(Ctx, s)", locked)
         self.assertIn("s->Running = NT_SUCCESS(status)", locked)
-        stop = hp[hp.index("static VOID HwStop"):hp.index("static NTSTATUS HwStart")]
+        stop = self._section(hp, "static VOID HwStop", "static NTSTATUS HwStart")
         self.assertLess(stop.index("s->Running = FALSE"), stop.index("AaAdmacStop"))
 
-    def test_review_0160_dx_keeps_streams_and_mappings(self):
-        # #1/#4 and re-review N1: D0Exit keeps tables and logical state; streams stop before
-        # the interrupt goes and restart only after it is enabled again.
+    def test_every_callback_is_a_model_event(self):
+        # 0.1.9.0: PnP/power/ACX/work-item callbacks only submit model events; the
+        # executor is the only place that touches stream hardware, the DART or packet memory.
         dev = (WIN / "src" / "device.c").read_text()
-        d0exit = dev[dev.index("NTSTATUS AaEvtD0Exit("):]
-        self.assertIn("AaDartSuspend(ctx)", d0exit)
-        self.assertNotIn("AaDartShutdown", d0exit)
-        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", d0exit)
-        self.assertIn("WdfWorkItemFlush(ctx->FaultWork)", d0exit)
-        d0entry = dev[dev.index("NTSTATUS AaEvtD0Entry("):dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled")]
-        self.assertLess(d0entry.index("AaHeadphoneProbe"), d0entry.index("AaDartResume"))
-        self.assertLess(d0entry.index("AaDartResume"), d0entry.index("AaStreamPowerEvent(ctx, AA_EV_D0_ENTRY)"))
-        self.assertNotIn("AA_EV_POST_IRQ_ENABLED", d0entry)
-        post = dev[dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled"):dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled")]
-        self.assertIn("AA_EV_POST_IRQ_ENABLED", post)
-        pre = dev[dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled"):dev.index("NTSTATUS AaEvtD0Exit(")]
-        self.assertIn("AA_EV_PRE_IRQ_DISABLE", pre)
+        circ = (WIN / "src" / "circuit.c").read_text()
+        hp = self._hp()
+        for cb, ev in (("NTSTATUS AaEvtD0Entry(", "AA_ME_D0_ENTRY"),
+                       ("NTSTATUS AaEvtD0EntryPostInterruptsEnabled", "AA_ME_POST_IRQ"),
+                       ("NTSTATUS AaEvtD0ExitPreInterruptsDisabled", "AA_ME_PRE_IRQ"),
+                       ("NTSTATUS AaEvtD0Exit(", "AA_ME_D0_EXIT"),
+                       ("NTSTATUS AaEvtReleaseHardware", "AA_ME_RELEASE_HW")):
+            body = dev[dev.index(cb):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("AaModelSubmit(", body, cb)
+            self.assertIn(ev, body, cb)
+        self.assertIn("return AaModelSubmit(ctx, AA_ME_PREPARE_HW", dev)
+        for gone in ("AaHeadphoneProbe", "AaDartSuspend", "AaDartEnable", "AaDmaMap", "AaDmaUnmap",
+                     "HwStart", "HwStop", "LinkAcquire"):
+            self.assertNotIn(gone, dev, gone)
+        for cb, ev in (("static NTSTATUS AaEvtStreamPrepareHardware", "AA_ME_PREPARE"),
+                       ("static NTSTATUS AaEvtStreamReleaseHardware", "AA_ME_RELEASE"),
+                       ("static NTSTATUS AaEvtStreamRun", "AA_ME_RUN"),
+                       ("static NTSTATUS AaEvtStreamPause", "AA_ME_PAUSE"),
+                       ("static VOID AaEvtFreeRtPackets", "AA_ME_FREE"),
+                       ("static NTSTATUS AaEvtAllocateRtPackets", "AA_ME_ALLOC"),
+                       ("static VOID AaEvtStreamCleanup", "AA_ME_CLEANUP")):
+            body = circ[circ.index(cb):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("AaModelSubmit(", body, cb)
+            self.assertIn(ev, body, cb)
+        self.assertIn("AaModelSubmit(dev, AA_ME_CREATE, dir, id)", circ)
+        # X2: DART map/unmap and packet memory only inside the executor (LinkLock held).
+        execute = self._section(hp, "static NTSTATUS Execute", "/* LinkLock held: executes the model")
+        self.assertIn("AaDmaMap(Ctx,", execute)
+        self.assertEqual(hp.count("AaDmaMap("), 1)
+        self.assertNotIn("AaDmaMap(", circ)
+        self.assertEqual(circ.count("AaDmaUnmap(Ctx, b, FALSE)"), 1)  # bookkeeping inside PK_FREE
+        self.assertNotIn("AaPacketsAllocate(", circ.replace("NTSTATUS AaPacketsAllocate(", ""))
+        self.assertNotIn("AaPacketsFree(", circ.replace("VOID AaPacketsFree(", "").replace("AaPacketsFree(Ctx, Dir); /* the model", ""))
+        for act in ("AA_MA_PK_ALLOC", "AA_MA_PK_FREE", "AA_MA_MAP", "AA_MA_UNMAP", "AA_MA_DART_ENABLE",
+                    "AA_MA_DART_DISABLE", "AA_MA_DART_FREE", "AA_MA_PROBE", "AA_MA_RES_UNMAP",
+                    "AA_MA_RECEIPT_RESTORE"):
+            self.assertIn("case " + act + ":", execute, act)
+        submit = self._section(hp, "NTSTATUS AaModelSubmit", "/* Passive follow-up of an ADMAC")
+        self.assertLess(submit.index("WdfWaitLockAcquire(Ctx->LinkLock"), submit.index("ModelEventLocked"))
+        # A taken DPC fault is drained and the event resubmitted (model returns 1).
+        locked = self._section(hp, "static NTSTATUS ModelEventLocked", "/* The one entry point")
+        self.assertLess(locked.index("TakeDpcFaults(Ctx)"), locked.index("AaModelEvent(&Ctx->Model, &e)"))
+        self.assertIn("== 1 && guard++ < 4)\n        (VOID)Drain(Ctx);", locked)
+
+    def test_review_x1_work_items_flushed_before_teardown(self):
+        dev = (WIN / "src" / "device.c").read_text()
+        for cb, ev in (("NTSTATUS AaEvtD0Exit(", "AA_ME_D0_EXIT"), ("NTSTATUS AaEvtReleaseHardware", "AA_ME_RELEASE_HW")):
+            body = dev[dev.index(cb):]
+            body = body[:body.index("\n}\n")]
+            self.assertLess(body.index("WdfWorkItemFlush(ctx->CleanupWork)"), body.index(ev), cb)
+            self.assertLess(body.index("WdfWorkItemFlush(ctx->FaultWork)"), body.index(ev), cb)
+            self.assertNotIn("LinkLock", body)  # flush without the lock the work items take
+
+    def test_review_0160_dx_keeps_streams_and_mappings(self):
+        # Tables freed only at ReleaseHardware (model DART_FREE); Dx only disables translation.
+        dart = (WIN / "src" / "dart.c").read_text()
+        susp = self._section(dart, "VOID AaDartSuspend", "/* Model action DART_FREE")
+        self.assertNotIn("MmFreeContiguousMemory", susp)
+        self.assertNotIn("RtlZeroMemory", susp)
+        srcs = "\n".join(p.read_text() for p in SOURCES)
+        for gone in ("ResumeRunning", "LinkSuspended", "->Prepared", ".Prepared", "Fsm[", "AaStreamEvent",
+                     "AaDartResume", "AaDartShutdown"):
+            self.assertNotIn(gone, srcs, gone)
         drv = (WIN / "src" / "driver.c").read_text()
         self.assertIn("pnp.EvtDeviceD0EntryPostInterruptsEnabled = AaEvtD0EntryPostInterruptsEnabled;", drv)
         self.assertIn("pnp.EvtDeviceD0ExitPreInterruptsDisabled = AaEvtD0ExitPreInterruptsDisabled;", drv)
-        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry(")]
-        self.assertIn("AaDartShutdown(ctx)", rel)  # tables freed only at ReleaseHardware
-        dart = (WIN / "src" / "dart.c").read_text()
-        susp = dart[dart.index("VOID AaDartSuspend"):dart.index("NTSTATUS AaDartResume")]
-        self.assertNotIn("MmFreeContiguousMemory", susp)
-        self.assertNotIn("RtlZeroMemory", susp)
-        # No stream state outside the FSM.
-        srcs = "\n".join(p.read_text() for p in SOURCES)
-        for gone in ("ResumeRunning", "LinkSuspended", "->Prepared", ".Prepared"):
-            self.assertNotIn(gone, srcs)
+        self.assertIn("AaModelInit(&ctx->Model);", drv)
 
     def test_review_0160_jack_timer_cannot_rearm_after_stop(self):
         hp = (WIN / "src" / "headphone.c").read_text()
@@ -179,46 +228,44 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
     def test_review_0160_stream_slot_owned_until_cleanup(self):
         circ = (WIN / "src" / "circuit.c").read_text()
         self.assertIn("attr.EvtCleanupCallback = AaEvtStreamCleanup;", circ)
-        rel = circ[circ.index("static NTSTATUS AaEvtStreamReleaseHardware"):circ.index("static NTSTATUS AaEvtStreamRun")]
+        rel = self._section(circ, "static NTSTATUS AaEvtStreamReleaseHardware", "static NTSTATUS AaEvtStreamRun")
         self.assertNotIn("Stream = NULL", rel)
-        self.assertIn("status = AaStreamEvent(dev, dir, AA_EV_CREATE);", circ)
-        # Re-review N3: owner tokens in the stream context; whichever of FreeRtPackets/cleanup
-        # runs first frees, the other finds the token clear; cleanup above PASSIVE is deferred.
-        free = circ[circ.index("static VOID AaEvtFreeRtPackets"):circ.index("static VOID SlotTeardown")]
-        self.assertLess(free.index("if (!sc->OwnsPackets)\n        return;"), free.index("FreeSlotPackets"))
-        self.assertLess(free.index("sc->OwnsPackets = FALSE;"), free.index("FreeSlotPackets"))
-        clean = circ[circ.index("static VOID AaEvtStreamCleanup"):circ.index("VOID AaCleanupWork")]
-        self.assertLess(clean.index("sc->OwnsPackets = FALSE;"), clean.index("SlotTeardown(dev, sc->Dir, packets)"))
+        clean = self._section(circ, "static VOID AaEvtStreamCleanup", "VOID AaCleanupWork")
+        self.assertIn("KeGetCurrentIrql() == PASSIVE_LEVEL", clean)
         self.assertIn("WdfWorkItemEnqueue(dev->CleanupWork)", clean)
-        tear = circ[circ.index("static VOID SlotTeardown"):circ.index("static VOID AaEvtStreamCleanup")]
-        self.assertLess(tear.index("AA_EV_RELEASE"), tear.index("FreeSlotPackets"))
-        self.assertLess(tear.index("FreeSlotPackets"), tear.index("AA_EV_CLEANUP"))
-        dart = (WIN / "src" / "dart.c").read_text()
-        resume = dart[dart.index("NTSTATUS AaDartResume"):dart.index("/* ReleaseHardware only")]
-        self.assertIn("if (b->Va && !b->Mapped)", resume)  # rebalance with an open stream: remap
+        work = circ[circ.index("VOID AaCleanupWork"):]
+        self.assertIn("AaModelSubmit(dev, AA_ME_CLEANUP", work)
 
     def test_review_0160_admac_error_stops_muted_and_counts(self):
         ad = (WIN / "src" / "admac.c").read_text()
         self.assertIn("InterlockedOr(&S->ErrPending", ad)
-        fault = ad[ad.index("static BOOLEAN AdFault"):ad.index("/* Drain one report")]
+        fault = self._section(ad, "static BOOLEAN AdFault", "/* Drain one report")
         for needle in ("S->Running = FALSE", "S->Faulted = TRUE", "S->AdmacErrors++", "AaAdmacStop(Ctx, S)"):
             self.assertIn(needle, fault)
         self.assertIn("WdfWorkItemEnqueue(ctx->FaultWork)", ad)
-        hp = (WIN / "src" / "headphone.c").read_text()
+        hp = self._hp()
         work = hp[hp.index("VOID AaFaultWork"):]
-        # Re-review N4: the fault becomes an FSM event under LinkLock (mute via the STOP action).
-        self.assertIn("WdfWaitLockAcquire(ctx->LinkLock", work)
-        self.assertIn("TakeFault(ctx,", work)
+        self.assertIn("AaModelSubmit(ctx, AA_ME_FAULT_WORK", work)
         self.assertIn('L"AdmacErrTx"', work)
-        take = hp[hp.index("static VOID TakeFault"):hp.index("/* One event for one direction")]
-        self.assertIn("AA_EV_ADMAC_ERROR", take)
-        ev = hp[hp.index("NTSTATUS AaStreamEvent"):hp.index("/* One device power event")]
-        self.assertLess(ev.index("TakeFault(Ctx, Dir)"), ev.index("AaFsmEvent(&Ctx->Fsm[Dir], Ev)"))
+        take = self._section(hp, "static VOID TakeDpcFaults", "/* LinkLock held.  One event")
+        self.assertIn("AA_ME_DPC_FAULT", take)
 
     def test_review_0170_hsdetect_only_without_prepared_capture(self):
-        hp = (WIN / "src" / "headphone.c").read_text()
-        self.assertIn("Ctx->JackInserted && AaFsmHsDetectAllowed(&Ctx->Fsm[AA_RT_CAPTURE])", hp)
+        hp = self._hp()
+        self.assertIn("Ctx->JackInserted && AaModelHsDetectAllowed(&Ctx->Model)", hp)
         self.assertEqual(hp.count("HsDetect(Ctx);"), 1)
+        probe = self._section(hp, "NTSTATUS AaHeadphoneProbe", "/* ---------------------------------------------------------------- link")
+        self.assertIn("JackUpdateLocked(Ctx)", probe)  # PROBE runs under LinkLock: no self-deadlock
+        reader = self._section(hp, "static VOID AaJackRead", "/*\n * Jack poll timer")
+        self.assertIn("Ctx->Model.res && Ctx->Model.hw_ok", reader)  # no codec access outside D0
+
+    def test_failed_restore_writes_a_receipt(self):
+        hp = self._hp()
+        execute = self._section(hp, "static NTSTATUS Execute", "/* LinkLock held: executes the model")
+        rec = execute[execute.index("case AA_MA_RECEIPT_RESTORE:"):]
+        self.assertIn("vRestTx", rec[:300])
+        self.assertIn('L"RestoreFailTx"', hp)
+        self.assertIn('L"RestoreFailRx"', hp)
 
     def test_format_constants_have_one_source(self):
         srcs = "\n".join(p.read_text() for p in SOURCES)
@@ -244,7 +291,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("AaDmaRangeAllowed(", dart)
         self.assertIn("ram_identity_base", dart)
         self.assertNotIn("BYPASS", dart.replace("never set to bypass", ""))
-        self.assertIn("AaDartShutdown(ctx)", (WIN / "src" / "device.c").read_text())
+        self.assertIn("case AA_MA_DART_FREE:", (WIN / "src" / "headphone.c").read_text())
         # only the plan builders write DART registers (offsets checked in the C tests)
         self.assertEqual(dart.count("WRITE_REGISTER_ULONG"), 0)
 
@@ -259,10 +306,10 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
     def test_power_down_paths_quiesce(self):
         device = (WIN / "src" / "device.c").read_text()
         d0exit = device.split("NTSTATUS AaEvtD0Exit(", 1)[1]
-        # Hardware is always quiesced at D0Exit (mute, DMA, clocks); logical state is kept (review 0160).
-        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", d0exit)
+        # Hardware is always quiesced at D0Exit (model D0_EXIT: mute, DMA, clocks, DART off).
+        self.assertIn("AaModelSubmit(ctx, AA_ME_D0_EXIT", d0exit)
         rel = device[device.index("NTSTATUS AaEvtReleaseHardware"):device.index("NTSTATUS AaEvtD0Entry(")]
-        self.assertIn("AaStreamPowerEvent(ctx, AA_EV_D0_EXIT)", rel)
+        self.assertIn("AaModelSubmit(ctx, AA_ME_RELEASE_HW", rel)
 
 
 if __name__ == "__main__":
