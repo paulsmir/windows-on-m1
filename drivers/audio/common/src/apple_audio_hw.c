@@ -354,16 +354,19 @@ uint32_t AaGpioOutputValue(uint32_t current, int high)
 
 /* ---------------------------------------------------------------- I2C -- */
 
-uint32_t AaI2cCtlValue(uint32_t ref_hz, uint32_t bus_hz)
+uint32_t AaI2cCtlValue(uint32_t ref_hz, uint32_t bus_hz, uint32_t rev)
 {
-    uint32_t div;
+    uint32_t div, ctl;
 
     if (bus_hz == 0 || ref_hz == 0)
         return 0;
     div = (ref_hz + 16u * bus_hz - 1u) / (16u * bus_hz);
     if (div < 4u || div > 0xffu)
         return 0;
-    return AA_I2C_CTL_MTR | AA_I2C_CTL_MRR | AA_I2C_CTL_UJM | div;
+    ctl = AA_I2C_CTL_MTR | AA_I2C_CTL_MRR | AA_I2C_CTL_UJM | div;
+    if (rev >= AA_I2C_REV_NEEDS_EN)
+        ctl |= AA_I2C_CTL_EN; /* EXP2691: REV 6 without EN never starts a transfer */
+    return ctl;
 }
 
 uint32_t AaI2cEncodeWrite(uint8_t addr7, const uint8_t *data, uint32_t len, uint32_t *words,

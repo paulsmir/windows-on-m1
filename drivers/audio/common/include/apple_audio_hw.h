@@ -325,13 +325,18 @@ uint64_t AaRtPacketStartQpc(uint64_t completion_qpc, uint32_t packet_bytes, uint
 #define AA_I2C_SMSTA_XIP 0x10000000u
 #define AA_I2C_SMSTA_XEN 0x08000000u
 #define AA_I2C_SMSTA_ERRORS 0x03e00000u /* JMD JAM MTO MTA MTN */
+#define AA_I2C_CTL_EN 0x800u   /* Linux i2c-pasemi-core.c CTL_EN BIT(11), set for REG_REV >= 6 */
 #define AA_I2C_CTL_MRR 0x400u
 #define AA_I2C_CTL_MTR 0x200u
 #define AA_I2C_CTL_UJM 0x100u
+#define AA_I2C_REG_REV 0x28u   /* Linux REG_REV: hw_rev, read once at init */
+#define AA_I2C_REV_NEEDS_EN 6u
 #define AA_I2C_MAX_WRITE 16u
 
 /* Controller reset/configure value, 0 if bus_hz is out of range. */
-uint32_t AaI2cCtlValue(uint32_t ref_hz, uint32_t bus_hz);
+/* CTL for the clock divider ceil(ref / (16 * bus)) and the controller revision `rev` (REG_REV):
+ * MTR | MRR | UJM | div, plus CTL_EN when rev >= 6 (Linux pasemi_reset).  0 = divider out of range. */
+uint32_t AaI2cCtlValue(uint32_t ref_hz, uint32_t bus_hz, uint32_t rev);
 /* FIFO words for one write transaction (START|addr<<1, data..., last|STOP).
  * Returns the number of words, 0 on invalid input. */
 uint32_t AaI2cEncodeWrite(uint8_t addr7, const uint8_t *data, uint32_t len, uint32_t *words,

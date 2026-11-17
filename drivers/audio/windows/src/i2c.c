@@ -9,9 +9,8 @@
 
 #define AA_I2C_TIMEOUT_US 100000u /* 100 ms, as the Asahi/m1n1 controllers */
 #define AA_I2C_POLL_US 10u
-/* Read-only diagnostic registers (Linux i2c-pasemi-core.c REG_XFSTA 0x0c, REG_REV 0x28). */
+/* Read-only diagnostic register (Linux i2c-pasemi-core.c REG_XFSTA 0x0c). */
 #define AA_I2C_REG_XFSTA_DIAG 0x0cu
-#define AA_I2C_REG_REV_DIAG 0x28u
 
 VOID AaI2cTraceReset(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
@@ -42,8 +41,12 @@ NTSTATUS AaI2cInit(_In_ PAA_DEVICE_CONTEXT Ctx)
 
     if (!Ctx->Machine)
         return STATUS_DEVICE_NOT_READY;
-    ctl = AaI2cCtlValue(Ctx->Machine->soc->i2c_ref_hz, Ctx->Machine->hp_codec.i2c_bus_hz);
-    if (!ctl || !Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)
+    if (!Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* The revision decides CTL_EN (Linux pasemi_i2c_common_probe reads REG_REV, pasemi_reset sets EN for >= 6). */
+    ctl = AaI2cCtlValue(Ctx->Machine->soc->i2c_ref_hz, Ctx->Machine->hp_codec.i2c_bus_hz,
+                        READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_REV)));
+    if (!ctl)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     WRITE_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_IMASK), 0);
     WRITE_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_CTL), ctl);
@@ -52,7 +55,7 @@ NTSTATUS AaI2cInit(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->I2cRegs[0] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_CTL));
     Ctx->I2cRegs[1] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_SMSTA));
     Ctx->I2cRegs[2] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_IMASK));
-    Ctx->I2cRegs[3] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_REV_DIAG));
+    Ctx->I2cRegs[3] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_REV));
     Ctx->I2cRegs[4] = READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_XFSTA_DIAG));
     return STATUS_SUCCESS;
 }
