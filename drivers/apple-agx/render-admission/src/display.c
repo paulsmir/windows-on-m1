@@ -1220,6 +1220,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceAddress(
 
   if (context == NULL)
     return status;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3b: a flip of an external source goes to its broker instance. */
+  if (SetVidPnSourceAddress != NULL && SetVidPnSourceAddress->VidPnSourceId != 0 &&
+      AdmissionDisplayMultiTarget(context))
+    return AdmissionDisplayExternalPresent(context, SetVidPnSourceAddress);
+#endif
   if (SetVidPnSourceAddress != NULL)
     AdmissionDisplayRingRecord(context, 3u, SetVidPnSourceAddress->Flags.Value,
         SetVidPnSourceAddress->PrimarySegment,
