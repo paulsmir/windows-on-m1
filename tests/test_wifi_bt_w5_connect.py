@@ -1095,5 +1095,11 @@ class W5Connect(unittest.TestCase):
         self.assertIn("#define BCM_HOSTTRAP_FWHALT 0x10000000u", (W / "common/bcm_msgbuf.h").read_text())
         self.assertIn("if (use && (hostword & BCM_HOSTTRAP_FWHALT))", (W / "common/bcm_msgbuf.c").read_text())
 
+    def test_flowring_768_slot_0162(self):
+        # 0.1.62.0: macOS shikoku PlatformConfig wlan.tx.ring.size 768 -> setTxRingSize ->
+        # flowring create max_items; the key accepts 768 and every flowring slot has room for it
+        self.assertIn("#define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_CAP_ITEM * BCM_FLOWRING_ITEMSIZE)", BUS)
+        self.assertIn("Ctx->FlowMaxItems ? Ctx->FlowMaxItems : BCM_FLOWRING_MAX_ITEM", BUS)   # default 512
+
 if __name__ == "__main__":
     unittest.main()

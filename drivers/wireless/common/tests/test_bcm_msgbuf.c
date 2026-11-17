@@ -950,6 +950,9 @@ int main(void)
         uint8_t eth[12] = {0};
         assert(bcm_flow_max_items_key(0) == 512 && bcm_flow_max_items_key(256) == 256);
         assert(bcm_flow_max_items_key(128) == 512 && bcm_flow_max_items_key(1024) == 512);
+        /* 0.1.62.0: 768 = macOS PlatformConfig wlan.tx.ring.size -> setTxRingSize */
+        assert(bcm_flow_max_items_key(768) == 768 && bcm_flow_max_items_key(767) == 512);
+        assert(BCM_FLOWRING_CAP_ITEM == 768u);
         bcm_mb_encode_flow_create_n(c, 40, 0, 3, eth, eth + 6, 0, 0x1000ull, 256);
         assert(c[28] == 0x00 && c[29] == 0x01);
         bcm_mb_encode_flow_create(c, 40, 0, 3, eth, eth + 6, 0, 0x1000ull);
@@ -958,6 +961,8 @@ int main(void)
         l2.idx_sz = 4; l2.max_flow = 8;
         assert(bcm_mb_flowring_init_n(&l2, 0, 0, 256, &f2) == 0 && f2.max_item == 256);
         assert(bcm_mb_flowring_init_n(&l2, 0, 0, 1024, &f2) == -1);
+        assert(bcm_mb_flowring_init_n(&l2, 0, 0, 768, &f2) == 0 && f2.max_item == 768);
+        assert(bcm_mb_flowring_init_n(&l2, 0, 0, 769, &f2) == -1);
         assert(bcm_mb_flowring_init(&l2, 0, 0, &f2) == 0 && f2.max_item == 512);
     }
 

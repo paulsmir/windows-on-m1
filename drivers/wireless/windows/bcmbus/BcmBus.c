@@ -1393,7 +1393,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
 static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring);
 
 #define BCM_DATA_FLOW_OFF  (BCM_RX_POOL * BCM_RX_BUF_LEN)
-#define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_MAX_ITEM * BCM_FLOWRING_ITEMSIZE)
+#define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_CAP_ITEM * BCM_FLOWRING_ITEMSIZE)   /* 0.1.62.0: room for 768 */
 #define BCM_DATA_TX_OFF    (BCM_DATA_FLOW_OFF + BCM_FLOW_SLOTS * BCM_DATA_FLOW_LEN)
 #define BCM_DATA_LEN       (BCM_DATA_TX_OFF + BCM_TX_POOL * BCM_RX_BUF_LEN)
 

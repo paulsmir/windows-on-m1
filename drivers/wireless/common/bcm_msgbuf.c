@@ -110,7 +110,7 @@ int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_o
 
 uint32_t bcm_flow_max_items_key(uint32_t raw)
 {
-    return raw == 256u ? 256u : BCM_FLOWRING_MAX_ITEM;
+    return raw == 256u ? 256u : raw == BCM_FLOWRING_CAP_ITEM ? BCM_FLOWRING_CAP_ITEM : BCM_FLOWRING_MAX_ITEM;
 }
 
 int bcm_mb_flowring_init_n(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, uint32_t max_items,
@@ -119,8 +119,8 @@ int bcm_mb_flowring_init_n(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf
     uint32_t slot = BCM_FLOWRING_IDSTART + flowid;
     if (!l->idx_sz || flowid >= l->max_flow || (l->max_sub && slot >= l->max_sub))
         return -1;
-    if (max_items == 0 || max_items > BCM_FLOWRING_MAX_ITEM)
-        return -1;                              /* the host buffer is sized for 512 */
+    if (max_items == 0 || max_items > BCM_FLOWRING_CAP_ITEM)
+        return -1;                              /* the host slot is sized for BCM_FLOWRING_CAP_ITEM */
     out->max_item = max_items;
     out->item_size = BCM_FLOWRING_ITEMSIZE;
     out->w = out->r = 0;

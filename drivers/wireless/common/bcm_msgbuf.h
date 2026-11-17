@@ -139,7 +139,9 @@ int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_comp
  * slots; -1 when flowid is outside max_flow or its slot outside the H2D block. */
 int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, bcm_mb_ring *out);
 /* 0.1.54.0: the same with an explicit ring size (key FlowCreateMaxItems: 512 default,
- * 256 = the macOS createFlow default); bcm_flow_max_items_key maps the raw key value */
+ * 256 = the macOS fallback when its platform config has no ring size; 0.1.62.0: 768 = the
+ * macOS per-board PlatformConfig wlan.tx.ring.size on this machine, which Core::fetchAndUpdateRingParameters
+ * hands to BusInterfacePCIe::setTxRingSize); bcm_flow_max_items_key maps the raw key value */
 int bcm_mb_flowring_init_n(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, uint32_t max_items,
                            bcm_mb_ring *out);
 uint32_t bcm_flow_max_items_key(uint32_t raw);
@@ -188,6 +190,7 @@ void bcm_mb_ring_consume(bcm_mb_ring *ring, uint32_t n);
 #define BCM_PKT_FLAGS_PRIO_SHIFT        5u
 #define BCM_FLOWRING_IDSTART            2u      /* BRCMF_H2D_MSGRING_FLOWRING_IDSTART */
 #define BCM_FLOWRING_MAX_ITEM           512u    /* BRCMF_H2D_TXFLOWRING_MAX_ITEM */
+#define BCM_FLOWRING_CAP_ITEM           768u    /* 0.1.62.0: largest ring a key may ask for (macOS per-board PlatformConfig wlan.tx.ring.size) */
 #define BCM_FLOWRING_ITEMSIZE           48u     /* BRCMF_H2D_TXFLOWRING_ITEMSIZE */
 #define BCM_ETH_HLEN                    14u
 #define BCM_MSGBUF_MAX_PKT_SIZE         2048u
