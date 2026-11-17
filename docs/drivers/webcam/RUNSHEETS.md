@@ -26,14 +26,28 @@ the standard in `.local/experiments/BENCH-M1N1.json`.
 | AppleIsp stage 2 (0.1.2.0), **superseded for hardware** | `webcam-pkg-37ad361a/stage2/` sys / cat | `68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b` / `c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0` |
 | capture probe | `webcam-pkg-37ad361a/aisp-capture.exe` | `8961f542c11a62242bd8d90ba510d298744b8d87ce9371c9a63b1f3ee55b1abb` |
 
-**Packages for hardware.** The `webcam-pkg-37ad361a` set predates the core
-privacy gate. The packages for these runs are built and signed from
-`2a72392f` (or a later commit recorded here) only after the Mu/m1n1
-approvals exist. The unsigned compile check of `2a72392f` (WDK 26100, `/W4
-/WX`, code analysis, pinned `WindowsTargetPlatformVersion`) gave these `.sys`
-hashes: stage0 `56ff0730…8222`, stage1 `aeecd6bb…d831`, stage2
-`65cd2fb1…9a01`. The signed hashes replace them in the preregistration.
-Stage 2 offers exactly one format (1280×720 NV12, `AISP_FIXED_FORMAT=1`).
+**Packages for hardware.** The packages for these runs are built and signed
+from `b143e08e` (or a later commit recorded here), and only after the Mu/m1n1
+approvals exist. Neither the `webcam-pkg-37ad361a` set nor any `2a72392f`
+build may be staged:
+
+- `37ad361a` predates the core privacy gate;
+- `2a72392f` predates the cross-review fixes (quiesce before the DMA is
+  freed, the `OffsetOut` copy, the DART check-then-commit, restart-safe
+  PnP).
+
+The unsigned compile check of `b143e08e` (WDK 26100, `/W4 /WX`, code
+analysis, pinned `WindowsTargetPlatformVersion`, 0 warnings) gave these
+`.sys` hashes:
+
+| Stage | SHA-256 |
+|---|---|
+| 0 | `80340d9551dc656931fd0f9fa91e63c086a5dc86d9ac65c404edcc1ed8608ec7` |
+| 1 | `c6492171a6d45ae5a33b9ecf58f2ce0da14554d2aa45cbf7639f81a154975017` |
+| 2 | `0c558e9b5d2abe0d43faa0ebd85afee3490f307c48779748d464344656d25566` |
+
+The signed hashes replace these in the preregistration. Stage 2 offers
+exactly one format (1280×720 NV12, `AISP_FIXED_FORMAT=1`).
 
 All m1n1 images are built from m1n1 `cec68a61` (base `54c329a4` = bench
 branch) with the bench flags `AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1
@@ -175,6 +189,9 @@ E4 (on while streaming, off after).
   `first_frame_bytes` = 1382400, and `timestamp_fps` ≥ 25. The `.pgm` shows
   a plausible picture. After the run: `AispStep=stream-stopped`,
   `AispIspIrqs` > 0, `AispFramesDelivered` ≥ 300, `AispFirmwareBoots` = 2.
+  Stopping the stream returns cleanly: no bugcheck, and the next
+  `aisp-capture` run streams again. This checks the quiesce before the DMA
+  is freed.
   LED on only while streaming (operator photo during and after the run). A
   second run in the same boot also streams (U5).
 - Failure: frames with the LED off means a privacy stop. `stream-start`

@@ -401,7 +401,7 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`; filled run sheets w
 | U5 | narrowed: Asahi re-boots the firmware on the same iBoot segments at every stream; unobserved here | S3 (tenth stream) |
 | U6 | whether the dart-isp DAPF is already programmed by iBoot on the Windows path or needs m1n1 `dapf_init` (Linux path does it); fabric/DART tunables are not needed per Asahi | S1 / S1a |
 | U7 | camera LED wiring. Hypothesis (§2.5): sensor supply switched by the firmware at CH_START; alternatives: follows ISP power, or a host GPIO (none in the Asahi DT) | CAM-E2 (must stay off at detection) / CAM-E4 (on only while streaming) |
-| U8 | teardown on remove: DART L1/L2 pages are kept for the device lifetime and a queued repost work item / DPC is not drained yet (must be fixed before stage 2) | implementation |
+| U8 | ~~DPC/work item not drained~~ fixed in `b143e08e`: every shutdown (stop, close, Dx, remove) quiesces (Halting, IRQ mask, ISR sync, DPC flush, work-item drain) before freeing DMA; DART L1/L2 pages are still kept for the device lifetime (by design) | — |
 | U9 | ~~DataLength of 64-bit integers~~ avoided: the contract is one buffer (`ICFG`); only `PSTA` is an integer and fits in 32 bits | — |
 | U10 | DART fault interrupt handling (line shared into the ISR) | S1b |
 | U11 | macOS location of the IMX248 setfile (`isp_1820_01XX.dat` identity, magic and size known from Asahi) and which module revision this J313 has | user's own macOS (Asahi installer extraction logic not read) |
