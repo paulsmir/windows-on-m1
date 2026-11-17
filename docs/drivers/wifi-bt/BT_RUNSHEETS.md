@@ -1132,3 +1132,39 @@ Tier sizes 97 / +2 / +58.
 4. **ACL receive path (read once):** pass-through — each D2H ACL entry is validated (header length matches, packet ≤ 1024) and queued whole to the ACL FIFO as BthX type 2; no reassembly, no flag rewrite; H2D credits come from the controller's Number Of Completed Packets events, passed through.  What could make BthPort ignore the two received packets: (a) events and ACL use separate FIFOs and read queues, so the LE Connection Complete and the first ACL of the link can reach BthPort in either order (unknown handle → dropped); (b) BthPort stalled behind the unanswered 2015 (hypothesis); (c) a packet received but never handed to a read.  Counters: `AclRxCh2` (SMP received) vs `AclReadsDone` separates (c); `StackTail` shows whether 2017/2018/2019 were issued; `DiscReason` shows how each attempt ended.
 
 **B7-mouse retry** — one variable against EXP2664: tier-3 admission of the four reads (refusal shape: inert on that path; receipts: no behaviour).  Same operator card and failure outcomes.  Hypothesis (1) confirmed if 2015 now completes (StackTail status 0) and 2019 LE Start Encryption follows within seconds with no BthMini 5/29; if BthMini 29 recurs with 2015 completed, (1) is excluded and the ACL path (AclRxCh2, AclReadsDone, LeMeta, DiscReason) is next.  Rollback as before (Remove device, clear, package rollback to 0.0.13.0 tier-1 baseline).
+
+### Follow-up for the next package (no rebuild now): refusal-layout gaps
+
+Walk of every SDK-named opcode through the 0.0.15.0 policy (tier 3 and tier 1, zero-length parameters, `bcmbt_policy_refusal_layout`):
+
+- **203A / 203B are not in the refused set**: both are tier-1 allow-list entries (`LEReadMaximumAdvertisingDataLength`, `LEReadNumberofSupportedAdvertisingSets`); they are refused only when malformed.  Add them to the table anyway (Status + 2, Status + 1) so even that refusal has full length.
+- Refused today with a status-only Command Complete although the opcode returns more (Core specification as recalled, UNVERIFIED):
+
+| Opcode | SDK name | Return after Status (recall) | Echo |
+|---|---|---|---|
+| 0441 | SetConnectionlessPeripheralBroadcast | LT_ADDR 1, Interval 2 → +3 | — |
+| 0442 | SetConnectionlessPeripheralBroadcastReceive | BD_ADDR 6, LT_ADDR 1 → +7 | BD_ADDR |
+| 0C21 | ReadEncryptionMode (deprecated) | +1 | — |
+| 0C29 | ReadNumberOfBroadcastRetransmissions | +1 | — |
+| 0C2B | ReadHoldModeActivity | +1 | — |
+| 0C2E | ReadSCOFlowControlEnable | +1 | — |
+| 0C3B / 0C3D | ReadPageScanPeriodMode / ReadPageScanMode (deprecated) | +1 | — |
+| 0C48 | ReadAFHChannelAssessmentMode | +1 | — |
+| 0C61 | ReadLogicalLinkAcceptTimeout | +2 | — |
+| 0C64 | ReadLocationData | +5 | — |
+| 0C66 | ReadFlowControlMode | +1 | — |
+| 0C68 | ReadEnhancedTransmitPowerLevel | handle 2 + 3 power bytes → +5 | handle |
+| 0C69 | ReadBestEffortFlushTimeout | +4 | — |
+| 0C74 / 0C75 / 0C76 | Set/DeleteReservedLTADDR, SetConnectionlessPeripheralBroadcastData | LT_ADDR → +1 | — |
+| 0C77 | ReadSynchronizationTrainParameters | +7 | — |
+| 0C78 | WriteSynchronizationTrainParameters | +2 | — |
+| 0C7B | ReadAuthenticatedPayloadTimeout | handle 2, timeout 2 → +4 | handle |
+| 0C7C | WriteAuthenticatedPayloadTimeout | handle → +2 | handle |
+| 0C7E / 0C80 | ReadExtendedPageTimeout / ReadExtendedInquiryLength | +2 | — |
+| 140B | WriteRemoteAMPASSOC | physical link handle → +1 | — |
+| 1801 | ReadLoopbackMode | +1 | — |
+| 201F | LETestEnd | packet count → +2 | — |
+| 202B / 202C | LEReadPeer/LocalResolvableAddress | address → +6 (zeros; not an echo) | — |
+
+- **Could not size from local sources** (variable or AMP-era, no local definition): 1409 ReadLocalAMPInfo, 140A ReadLocalAMPASSOC (variable fragment), 140C GetMWSTransportLayerConfiguration (variable).  They stay status-only; none has been sent by the stack in any log.
+- Correctly status-only (checked): the advertising set 2006 2008 2009 200A 2035 2037–2040, periodic 2045–2049, 204D, 0403, 0C05, 0C0B, 0C1A, 0C22/0C2A/0C2C/0C2F/0C3A/0C3C/0C3E/0C3F/0C49/0C62/0C65/0C67/0C6A/0C6B/0C6E–0C73/0C79/0C7F/0C81 (writes and sets), 140D, 1802–1809, 201D/201E/2033/2034, and at tier 1 additionally 0C35, 0C59, 200E.
