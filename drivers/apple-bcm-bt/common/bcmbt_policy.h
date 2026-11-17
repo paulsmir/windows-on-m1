@@ -7,7 +7,11 @@
  *   - Write_Scan_Enable only with value 0 (no inquiry/page scan),
  *   - LE scan enable (legacy/extended) only to disable, or to enable a PASSIVE scan when
  *     the user's B6a yes is staged (passive_scan_allowed),
- *   - LE scan parameters are tracked (passive/active) and pass.
+ *   - LE scan parameters pass; their scan type (passive/active) is recorded only when the
+ *     controller answers the parameter command with Command Complete status 0 (fed through
+ *     bcmbt_policy_event); a failed or refused parameter command leaves the previous type.
+ *     Until a type is confirmed (at start and after an admitted Reset) an LE scan enable is
+ *     refused: no local source states the controller default as passive (0.0.7.0).
  * Every other opcode — all of Link Control except the two cancels, Link Policy except the
  * local defaults, Status, Testing, every command addressed to a connection, every
  * advertising/inquiry/paging/connection command and the whole vendor range 0xFC00-0xFFFF —
@@ -28,8 +32,12 @@ typedef enum { BCMBT_POLICY_OPEN = 0, BCMBT_POLICY_RECEIVE_ONLY = 1 } bcmbt_poli
 typedef struct bcmbt_policy {
     bcmbt_policy_mode mode;
     uint8_t passive_scan_allowed; /* user's B6a yes: passive LE scan may be enabled */
-    uint8_t legacy_scan_active;   /* last LE Set Scan Parameters: 1 = active */
-    uint8_t ext_scan_active;      /* last LE Set Extended Scan Parameters: any PHY active */
+    /* LE scan type, legacy (0x200B) and extended (0x2041): known = confirmed by the
+     * controller (Command Complete status 0); active = confirmed type is active;
+     * pend_n = admitted parameter commands without a Command Complete yet;
+     * pend_active = any of them asked for an active scan (conservative OR). */
+    uint8_t legacy_known, legacy_active, legacy_pend_n, legacy_pend_active;
+    uint8_t ext_known, ext_active, ext_pend_n, ext_pend_active;
     uint32_t refused;             /* commands refused (receipt) */
 } bcmbt_policy;
 
@@ -60,6 +68,10 @@ void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode, int passive_scan
  * is refused in RECEIVE_ONLY mode. */
 int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
                        uint8_t *resp, size_t cap, size_t *resp_len);
+
+/* An event from the controller (raw, no H4 byte; never a synthesized refusal): a Command
+ * Complete of LE Set (Extended) Scan Parameters records the scan type on status 0. */
+void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len);
 
 /* Which event a refusal uses: 1 = Command Status, 0 = Command Complete. */
 int bcmbt_policy_refusal_is_status(uint16_t opcode);

@@ -8,6 +8,7 @@
  * (column 3); the per-command air semantics are the Bluetooth Core specification's,
  * which is not on this host (DOWNLOADS WANTED) - the list is deliberately narrow. */
 #include "bcmbt_policy.h"
+#include "bcmbt_hci.h"
 
 #include <string.h>
 
@@ -189,6 +190,40 @@ static int ext_scan_active(const uint8_t *pr, size_t plen)
     return 0;
 }
 
+static void pend(uint8_t *n, uint8_t *act, int active)
+{
+    if (*n != 0xffu)
+        (*n)++;
+    if (active)
+        *act = 1;
+}
+
+static void confirm(uint8_t *known, uint8_t *act, uint8_t *n, uint8_t *pact, uint8_t status)
+{
+    if (status == 0) {
+        /* a completion nobody admitted (n == 0) leaves the type unknown */
+        *known = *n != 0;
+        *act = *n != 0 ? *pact : 0;
+    }
+    if (*n != 0 && --(*n) == 0)
+        *pact = 0;
+}
+
+void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len)
+{
+    bcmbt_cmd_status s;
+    if (!p || !ev || bcmbt_hci_parse_cmd_event(ev, len, &s) != 1)
+        return;
+    /* only a Command Complete carrying a status byte confirms; a Command Status can only
+     * report a failure (it ends that pending command, the recorded type stays) */
+    if (s.is_complete ? len < 6 : s.status == 0)
+        return;
+    if (s.opcode == OP(0x08, 0x000B))
+        confirm(&p->legacy_known, &p->legacy_active, &p->legacy_pend_n, &p->legacy_pend_active, s.status);
+    else if (s.opcode == OP(0x08, 0x0041))
+        confirm(&p->ext_known, &p->ext_active, &p->ext_pend_n, &p->ext_pend_active, s.status);
+}
+
 static const bcmbt_allow *lookup(uint16_t op)
 {
     size_t i;
@@ -222,15 +257,22 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     plen = cmd[2];
     pr = cmd + 3;
 
-    /* scan type is tracked in both modes, so a mode change stays exact */
-    if (op == OP(0x08, 0x000B) && plen == 7)
-        p->legacy_scan_active = pr[0] != 0;
+    /* scan type: an admitted parameter command only becomes pending; the controller's
+     * Command Complete (bcmbt_policy_event) confirms it.  Tracked in both modes. */
     if (op == OP(0x08, 0x0041)) {
         r = ext_scan_active(pr, plen);
-        if (r >= 0)
-            p->ext_scan_active = (uint8_t)r;
-        else if (p->mode == BCMBT_POLICY_RECEIVE_ONLY)
-            return refuse(p, op, resp, cap, resp_len);
+        if (r < 0) {
+            if (p->mode == BCMBT_POLICY_RECEIVE_ONLY)
+                return refuse(p, op, resp, cap, resp_len);
+        } else {
+            pend(&p->ext_pend_n, &p->ext_pend_active, r);
+        }
+    } else if (op == OP(0x08, 0x000B) && plen == 7) {
+        pend(&p->legacy_pend_n, &p->legacy_pend_active, pr[0] != 0);
+    } else if (op == OP(0x03, 0x0003)) {
+        /* Reset returns the scan parameters to the controller default: unknown again */
+        p->legacy_known = p->legacy_active = p->legacy_pend_n = p->legacy_pend_active = 0;
+        p->ext_known = p->ext_active = p->ext_pend_n = p->ext_pend_active = 0;
     }
     if (p->mode == BCMBT_POLICY_OPEN)
         return 1;
@@ -247,11 +289,11 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     case BCMBT_ALLOW_SCAN_OFF:
         return (plen == 1 && pr[0] == 0) ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_LE_SCAN_EN:
-        if (plen == 2 && (pr[0] == 0 || (p->passive_scan_allowed && !p->legacy_scan_active)))
+        if (plen == 2 && (pr[0] == 0 || (p->passive_scan_allowed && p->legacy_known && !p->legacy_active)))
             return 1;
         return refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_LE_XSCAN_EN:
-        if (plen == 6 && (pr[0] == 0 || (p->passive_scan_allowed && !p->ext_scan_active)))
+        if (plen == 6 && (pr[0] == 0 || (p->passive_scan_allowed && p->ext_known && !p->ext_active)))
             return 1;
         return refuse(p, op, resp, cap, resp_len);
     default:

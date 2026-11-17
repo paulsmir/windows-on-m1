@@ -6,6 +6,9 @@
  *     cancels are refused;
  *  3. conditional entries: Write_Scan_Enable only 0, LE scan enable only off or passive
  *     with the B6a yes; malformed commands are refused;
+ *  3a. (0.0.7.0) the scan type is the one the controller confirmed with Command Complete
+ *     status 0; a failed/refused parameter command keeps the previous type; with no
+ *     confirmed type (start, after Reset) an enable is refused;
  *  4. OPEN mode passes everything (after the user's transmit yes). */
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +25,13 @@ static int run(bcmbt_policy *p, uint16_t op, const uint8_t *pr, uint8_t plen, ui
     if (plen)
         memcpy(c + 3, pr, plen);
     return bcmbt_policy_check(p, c, 3u + plen, resp, 16, rl);
+}
+
+/* controller answer to a command: Command Complete with a status byte */
+static void cc(bcmbt_policy *p, uint16_t op, uint8_t status)
+{
+    uint8_t e[6] = { 0x0e, 4, 1, (uint8_t)op, (uint8_t)(op >> 8), status };
+    bcmbt_policy_event(p, e, sizeof(e));
 }
 
 static const bcmbt_allow *find(uint16_t op)
@@ -109,24 +119,98 @@ int main(void)
     CHECK(run(&p, 0x0c1a, three, 1, r, &rl) == 0 && r[0] == 0x0e);
     CHECK(run(&p, 0x0c1a, one, 1, r, &rl) == 0);
     CHECK(run(&p, 0x200b, passive, 7, r, &rl) == 1);
+    cc(&p, 0x200b, 0);
     CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);          /* no B6a yes: even passive refused */
     CHECK(run(&p, 0x200c, dis, 2, r, &rl) == 1);
     CHECK(run(&p, 0x2041, ext_p, 8, r, &rl) == 1);
+    cc(&p, 0x2041, 0);
     CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 0);
     CHECK(run(&p, 0x2042, xdis, 6, r, &rl) == 1);
+
+    /* 3a: no confirmed type -> enable refused (default is not cited from a local source) */
     bcmbt_policy_init(&p, BCMBT_POLICY_RECEIVE_ONLY, 1);  /* B6a yes */
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);
+    CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 0);
+    CHECK(run(&p, 0x200c, dis, 2, r, &rl) == 1 && run(&p, 0x2042, xdis, 6, r, &rl) == 1);
+    /* admitted but not yet confirmed: still refused */
     CHECK(run(&p, 0x200b, passive, 7, r, &rl) == 1);
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);
+    cc(&p, 0x200b, 0);                                    /* controller confirms passive */
     CHECK(run(&p, 0x200c, en, 2, r, &rl) == 1);
-    CHECK(run(&p, 0x200b, active, 7, r, &rl) == 1);       /* parameters alone send nothing */
-    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);           /* active scan: refused */
+    /* active parameters admitted, controller fails them: the passive type stays */
+    CHECK(run(&p, 0x200b, active, 7, r, &rl) == 1);
+    cc(&p, 0x200b, 0x12);
+    CHECK(p.legacy_known && !p.legacy_active && p.legacy_pend_n == 0);
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 1);
+    /* failure reported by Command Status also ends the pending command */
+    CHECK(run(&p, 0x200b, active, 7, r, &rl) == 1);
+    {
+        uint8_t cs[6] = { 0x0f, 4, 0x0c, 1, 0x0b, 0x20 };
+        bcmbt_policy_event(&p, cs, sizeof(cs));
+    }
+    CHECK(p.legacy_pend_n == 0 && run(&p, 0x200c, en, 2, r, &rl) == 1);
+    /* active parameters confirmed: refused */
+    CHECK(run(&p, 0x200b, active, 7, r, &rl) == 1);
+    cc(&p, 0x200b, 0);
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);
+    /* a refused (malformed) parameter command never reaches the chip: type unchanged */
+    CHECK(run(&p, 0x200b, passive, 6, r, &rl) == 0);
+    CHECK(p.legacy_pend_n == 0 && p.legacy_active);
+    /* two outstanding (passive, active): the first success records the conservative OR */
+    cc(&p, 0x200b, 0); /* stray completion with nothing pending: type becomes unknown */
+    CHECK(!p.legacy_known);
+    CHECK(run(&p, 0x200b, passive, 7, r, &rl) == 1 && run(&p, 0x200b, active, 7, r, &rl) == 1);
+    cc(&p, 0x200b, 0);
+    CHECK(p.legacy_known && p.legacy_active && run(&p, 0x200c, en, 2, r, &rl) == 0);
+    cc(&p, 0x200b, 0);
+    CHECK(p.legacy_pend_n == 0 && p.legacy_pend_active == 0);
+    /* a Command Complete without a status byte confirms nothing */
+    CHECK(run(&p, 0x200b, passive, 7, r, &rl) == 1);
+    {
+        uint8_t e5[5] = { 0x0e, 3, 1, 0x0b, 0x20 };
+        bcmbt_policy_event(&p, e5, sizeof(e5));
+    }
+    CHECK(p.legacy_pend_n == 1 && p.legacy_active);
+    cc(&p, 0x200b, 0);
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 1);
+    /* Reset makes the type unknown again */
+    CHECK(run(&p, 0x0c03, NULL, 0, r, &rl) == 1);
+    CHECK(run(&p, 0x200c, en, 2, r, &rl) == 0);
+    /* extended: same contract */
     CHECK(run(&p, 0x2041, ext_p, 8, r, &rl) == 1);
+    CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 0);
+    cc(&p, 0x2041, 0);
     CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 1);
     CHECK(run(&p, 0x2041, ext_a, 13, r, &rl) == 1);
+    cc(&p, 0x2041, 0x11);                                 /* failed: passive stays */
+    CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 1);
+    CHECK(run(&p, 0x2041, ext_a, 13, r, &rl) == 1);
+    cc(&p, 0x2041, 0);
     CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 0);
     CHECK(run(&p, 0x2041, ext_p, 7, r, &rl) == 0);        /* malformed parameters */
+    CHECK(p.ext_pend_n == 0 && p.ext_active);
+    /* legacy and extended types are separate */
+    CHECK(!p.legacy_known);
     {
         uint8_t c[4] = { 0x03, 0x0c, 5, 0 };              /* Reset with a lying length */
         CHECK(bcmbt_policy_check(&p, c, 4, r, 16, &rl) == 0);
+    }
+    /* deterministic: the same command/answer sequence gives the same verdicts */
+    {
+        int v1[4], v2[4], k;
+        for (k = 0; k < 2; k++) {
+            int *v = k ? v2 : v1;
+            bcmbt_policy_init(&p, BCMBT_POLICY_RECEIVE_ONLY, 1);
+            v[0] = run(&p, 0x200c, en, 2, r, &rl);
+            run(&p, 0x200b, passive, 7, r, &rl); cc(&p, 0x200b, 0);
+            v[1] = run(&p, 0x200c, en, 2, r, &rl);
+            run(&p, 0x200b, active, 7, r, &rl); cc(&p, 0x200b, 3);
+            v[2] = run(&p, 0x200c, en, 2, r, &rl);
+            run(&p, 0x200b, active, 7, r, &rl); cc(&p, 0x200b, 0);
+            v[3] = run(&p, 0x200c, en, 2, r, &rl);
+        }
+        CHECK(v1[0] == 0 && v1[1] == 1 && v1[2] == 1 && v1[3] == 0);
+        CHECK(memcmp(v1, v2, sizeof(v1)) == 0);
     }
 
     /* 4: OPEN passes everything */

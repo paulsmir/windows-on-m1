@@ -78,6 +78,12 @@ class Package(unittest.TestCase):
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", bare)
         opened = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 0", opened)
+        # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
+        self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
+        self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)
+        self.assertNotIn("-Value 0 -Force | Out-Null }", st.CLEAR_SCRIPT.split("RadioPolicy")[1])
+        # the controller's Command Complete feeds the policy (scan type confirmed, not admitted)
+        self.assertIn("bcmbt_policy_event(&Ctx->Policy, Data, Len)", src)
 
     def test_allow_list_matches_sdk(self):
         """Every allowed opcode carries the name Apple's IOBluetooth SDK header gives that

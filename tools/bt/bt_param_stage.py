@@ -20,7 +20,7 @@ Subcommands:
   stage --stage N     write the Parameters in the guest over the pinned ssh (stdin only).
   check PATH...       redaction gate: exit 1 when a file holds the address (either byte
                       order, any text form) or a calibration slice; names files only.
-  clear               remove the secret values from the guest.
+  clear               remove the secret values from the guest; reset PassiveScanAllowed 0, RadioPolicy 1.
 
 Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
 0 ok, 1 check found a secret, 2 usage/validation/transport error.
@@ -168,7 +168,11 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
 CLEAR_SCRIPT = "\n".join([
     f"$k='{PARAM_KEY}'",
     "foreach ($n in 'BdAddr','CalBlob','CalBfBlob') { Remove-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue }",
-    "'BT_CLEARED addr=' + [bool](Get-ItemProperty -Path $k -Name BdAddr -ErrorAction SilentlyContinue)",
+    # back to the radio-off defaults: no passive scan, receive-only (bench reset it by hand after B6a)
+    "if (Test-Path $k) { New-ItemProperty -Path $k -Name PassiveScanAllowed -PropertyType DWord -Value 0 -Force | Out-Null;"
+    " New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value 1 -Force | Out-Null }",
+    "$p=Get-ItemProperty -Path $k -ErrorAction SilentlyContinue",
+    "'BT_CLEARED addr=' + [bool]$p.BdAddr + ' passive=' + $p.PassiveScanAllowed + ' radio=' + $p.RadioPolicy",
     "",
 ])
 

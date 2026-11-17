@@ -38,7 +38,7 @@
 #include "bcmbt_cmdlog.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.6.0"
+#define BT_VERSION_STR L"0.0.7.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -1173,8 +1173,11 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
     UNREFERENCED_PARAMETER(Arg);
     if (!BtFifoPut(Type == BTHX_TYPE_EVENT ? Ctx->EvFifo : Ctx->AclFifo, Data, Len))
         return FALSE;
-    if (Type == BTHX_TYPE_EVENT)
+    if (Type == BTHX_TYPE_EVENT) {
         bcmbt_cmdlog_event(&Ctx->CmdLog, Data, Len);
+        /* LE scan type is recorded only from the controller's Command Complete (0.0.7.0) */
+        bcmbt_policy_event(&Ctx->Policy, Data, Len);
+    }
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
 }
@@ -1621,6 +1624,12 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
         if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"StackCmd%02u", i)))
             continue;
         BtReceipt(Ctx->Device, name, bcmbt_cmdlog_seq_word(&snap, i));
+    }
+    BtReceipt(Ctx->Device, L"StackFailTotal", snap.fail_total);
+    for (i = 0; i < BCMBT_LOG_FAIL; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"StackFail%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, bcmbt_cmdlog_fail_word(&snap, i));
     }
 }
 
