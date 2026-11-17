@@ -445,6 +445,8 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->ButtonReadErrors = Ctx->ButtonReadErrors;
     T->LidReported = Ctx->LidReported;
     T->PwrReported = Ctx->PwrReported;
+    T->SweepDiscarded = c->stats.discarded;
+    T->SweepMgmt = c->stats.sweep_mgmt;
 }
 
 _Use_decl_annotations_

@@ -32,6 +32,7 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int ButtonsEnabled, LidPresent, PwrPresent, LidClosed, LidChanges, PwrPresses;
     unsigned int ButtonPolls, ButtonReadErrors;
     unsigned int LidReported, PwrReported; /* IOCTL_GET_SYS_BUTTON_EVENT completed with a word */
+    unsigned int SweepDiscarded, SweepMgmt; /* before a session: stale SMC replies, mgmt (count only) */
 } APPLESMC_TELEMETRY;
 
 #define FILE_DEVICE_APPLESMC 0x8a53u

@@ -111,6 +111,15 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
  *    is Asahi rtkit.c apple_rtkit_syslog_rx_log / apple_rtkit_ioreport_rx ("must be ACKed or
  *    the co-processor will hang") and m1n1 rtkit.c asc_try_send of the received message.
  *    The ack is not an SMC key operation (the SMC is endpoint 0x20).
+ *  - An RTKit management message (endpoint 0) is counted and otherwise ignored (re-review N1a).
+ *    Before a session's first command no management message belongs to this session: the only
+ *    management exchange is this driver's own opt-in wake, which starts after the sweep. So a
+ *    waiting HELLO/EPMAP is the late reply of an earlier, abandoned wake. Answering it would
+ *    send a management message, which live mode never does. Faulting on it would block every
+ *    later attach. m1n1 rtkit.c (strict_shutdown) likewise accepts only power-state acks
+ *    outside its own handshake and rejects other management traffic.
+ *  - A crash report (crashlog) still goes through rtk_receive and can FAULT the session. The
+ *    callers then refuse to continue and keep the fault visible.
  */
 #define SMC_SWEEP_MAX 64u
 static void sweep_pending(struct smc_client *c, smc_u64 deadline)
@@ -138,6 +147,10 @@ static void sweep_pending(struct smc_client *c, smc_u64 deadline)
                 c->stats.discarded++;
             continue;
         }
+        if ((smc_u8)m1 == RTK_EP_MGMT) {
+            c->stats.sweep_mgmt++;
+            continue;
+        }
         o.count = 0;
         (void)rtk_receive(&c->rtk, (smc_u8)m1, m0, &o);
         if (!flush_out(c, &o, deadline))
@@ -155,6 +168,8 @@ enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
     if (c->rtk.phase != RTK_IDLE)
         return SMC_E_RESULT;
     sweep_pending(c, now(c) + timeout_us);
+    if (c->rtk.phase != RTK_IDLE)
+        return SMC_E_RESULT; /* a waiting crash report faulted the session: keep it visible */
     c->rtk.phase = RTK_READY; /* let endpoint-0x20 replies through rtk_receive */
     c->rtk.shmem = 0;
     c->ids.outstanding = (smc_u16)(c->ids.outstanding | (1u << SMC_LIVE_PROBE_ID));
@@ -165,7 +180,8 @@ enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
         st = smc_reply_check(reply, SMC_LIVE_PROBE_ID, 4, b, 4);
     if (st != SMC_OK) {
         c->consecutive_timeouts = 0;
-        c->rtk.phase = RTK_IDLE; /* nothing else was sent */
+        if (c->rtk.phase != RTK_FAULT)
+            c->rtk.phase = RTK_IDLE; /* nothing else was sent; a fault stays visible */
         return SMC_E_RESULT;
     }
     c->key_count = ((smc_u32)b[0] << 24) | ((smc_u32)b[1] << 16) | ((smc_u32)b[2] << 8) | b[3];
@@ -180,6 +196,8 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
     o.count = 0;
     if (c->rtk.phase == RTK_IDLE)
         sweep_pending(c, deadline);
+    if (c->rtk.phase != RTK_IDLE)
+        return SMC_E_RESULT; /* FAULT (kept) or a session already in progress: send nothing */
     rtk_start_wake(&c->rtk, &o);
     if (!flush_out(c, &o, deadline)) {
         rtk_timeout(&c->rtk);

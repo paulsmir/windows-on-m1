@@ -243,7 +243,10 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     if (smc_client_attach_live(&ctx->Client, APPLESMC_LIVE_TIMEOUT_US) != SMC_OK &&
         (!ctx->AllowRtkitWake ||
          smc_client_start(&ctx->Client, APPLESMC_START_TIMEOUT_US) != SMC_OK)) {
-        ctx->LastStartStatus = ctx->AllowRtkitWake ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_CONNECTED;
+        /* A crash report waiting before the session faults it (re-review N1a): report that,
+         * not a time-out; RtkFault in the telemetry says which fault. */
+        ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_FAULT ? STATUS_DEVICE_HARDWARE_ERROR :
+                               ctx->AllowRtkitWake ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_CONNECTED;
     } else if (smc_client_probe_battery(&ctx->Client) != SMC_OK) {
         ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
     } else {

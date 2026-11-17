@@ -42,6 +42,7 @@ struct smc_client_stats {
     smc_u32 keys_checked, keys_usable, keys_mismatch;
     smc_u32 mbox_ep_high, send_dropped;
     smc_u32 discarded;           /* stale SMC-endpoint replies dropped before a session's first command */
+    smc_u32 sweep_mgmt;          /* RTKit management messages seen before a session: count only */
 };
 
 struct smc_client {

@@ -1139,6 +1139,43 @@ static void test_pending_system_requests_acked(void)
     }
 }
 
+/* re-review 0.1.0.7 N1a: a fault raised by a message waiting before the session must not be
+ * masked by attach_live; a stale MGMT message (e.g. the late HELLO of an earlier timed-out
+ * wake) is not this session's and is count-only. */
+static void test_sweep_fault_not_masked(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    const smc_u64 crash = ((smc_u64)1 << 52) | ((smc_u64)1 << 44) | (SRAM_BASE + 0x4000u);
+    /* stale HELLO waiting: ignored (counted), live attach proceeds, no fault, no reply sent */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sim_push(&s, RTK_EP_MGMT, rtk_mgmt(RTK_MGMT_HELLO, 11u | (12u << 16)));
+    CHECK(smc_client_attach_live(&c, 500000) == SMC_OK);
+    CHECK(c.rtk.fault == RTK_FAULT_NONE && c.stats.sweep_mgmt == 1);
+    CHECK(mgmt_messages(&s) == 0);
+    /* crashlog buffer + crash waiting: attach refuses and the fault stays visible */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sim_push(&s, RTK_EP_CRASHLOG, crash);
+    sim_push(&s, RTK_EP_CRASHLOG, crash);
+    CHECK(smc_client_attach_live(&c, 500000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_CRASHED);
+    CHECK(s.nlog == 0); /* not even the probe was sent */
+    /* a crash during the probe wait is not overwritten by the failure path either */
+    setup(&s, &c);
+    s.require_wake = 1; /* probe unanswered */
+    sim_push(&s, RTK_EP_CRASHLOG, crash); /* buffer only: no fault in the sweep */
+    CHECK(smc_client_attach_live(&c, 200000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_IDLE); /* plain timeout: back to IDLE as before */
+    /* the wake path refuses after a faulting sweep with the fault kept */
+    setup(&s, &c);
+    sim_push(&s, RTK_EP_CRASHLOG, crash);
+    sim_push(&s, RTK_EP_CRASHLOG, crash);
+    CHECK(smc_client_start(&c, 200000) != SMC_OK);
+    CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_CRASHED && s.nlog == 0);
+}
+
 int main(void)
 {
     test_keys();
@@ -1164,6 +1201,7 @@ int main(void)
     test_buttons();
     test_stale_reply_discarded();
     test_pending_system_requests_acked();
+    test_sweep_fault_not_masked();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

@@ -17,8 +17,12 @@ proxyclient ASC/RTKit/SMC client objects, so nothing is sent implicitly). It
   5. reads PMU NVMEM cells over SPMI (reads only; the tool never imports m1n1.setup, whose import
      resets the PMU panic counter);
   6. writes a JSON receipt with the exact list of messages sent.
-Every message the tool can send is READ_KEY (0x10) on endpoint 0x20 with size 1..4; nothing else
-is constructible here (send() asserts it). It never writes ASC CPU_CONTROL.
+Messages the tool can send (rev 3):
+  - READ_KEY (0x10) on endpoint 0x20, size 1..4: send() raises for anything else;
+  - the RTKit system ack, through a separate gate (_ack): the message just received, echoed
+    unchanged, only for SYSLOG_LOG on endpoint 2 or IOREPORT type 0x8/0xc on endpoint 4.
+Nothing else is constructible: no RTKit management message (endpoint 0), no SMC key write.
+It never writes ASC CPU_CONTROL.
 
 Usage (bench, preregistered run only):
   M1N1DEVICE=<proxy tty> python3 tools/smc_census.py --out <receipt.json>
