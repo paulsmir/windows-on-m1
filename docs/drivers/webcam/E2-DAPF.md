@@ -215,3 +215,49 @@ Outcomes:
 - PACED/STORM.
 
 On any of these, remove the package. Recovery is m1n1 `f22f2186` + Mu `fd94b781`.
+
+## 5. Cross-review of ea912140 (drv-usb, `review-camera-dapf.md`) and the run package
+
+**Run package (replaces 0.2.1.1 for the bench).**
+
+| | |
+|---|---|
+| Driver | **0.5.1.1** (stage 1, `AISP_DIAG=1`) |
+| Commit | `e8f411706f76a1ed313165da76e15a60961283a0` on branch `claude/driver-webcam-dapf-run` = ea912140 + this section's F1/F3/F4/tests only |
+| Excluded | The DART-error-baseline (2e283e42) and deadline-wait (7ab29044) lines are **not** in it |
+| Location | `.local/experiments/webcam-pkg-dapfrun-e8f41170/stage1-diag/` |
+| Build | Signer 35F48BAE (sys and cat); DriverVer = FileVersion = 0.5.1.1; infverif VALID; WDK 26100 `/W4 /WX` + code analysis clean |
+| `AppleIsp.sys` | `f06cb458114bc52ec574fdf9abf3a8a181c93e209cb35db19d7ea27c369a36f1` |
+| `AppleIsp.inf` | `4bab0035fb8a5a64310855923ac25c63e1198088e49f22fd35206f1453014241` |
+| `appleisp.cat` | `3e4eaf290eea3c0f97b5411a76fc03a97e659130d5fd656e0db0f803d9b5b0cb` |
+| Mu | unchanged: **MUCAMWIFI002-cam `abadb7e3…`**. The run branch's header copy is synced into the patch; a rebuild of MUCAMWIFI002 with that header is bit-identical (`J313_EFI-mucamwifi002-cam-hdrcheck-run.fd` = abadb7e3). The main-branch header was checked the same way. |
+| m1n1 | u-bench `f22f2186` |
+
+**Variable against EXP2675:** still exactly one, "DAPF programmed by the driver from this boot's ADT" (Mu `abadb7e3` + driver 0.5.1.1, together). F1, F3 and F4 add receipts and refusals only:
+
+- F1 records more read-back;
+- F3 refuses a power-up with ps_isp_sys off, which on the expected path is on (`AispParentPowerRefusals` 0);
+- F4 refuses an IDAP that disagrees with ICFG, which on the expected path agrees.
+
+None of them changes a register write on the expected path.
+
+**Findings.**
+
+| # | Verdict | Change |
+|---|---|---|
+| F1 | **CONFIRMED, fixed** (e8f41170; main 3886b44c) | Every slot is read back and recorded before the verdict. `AispDapfReadback` = count × 6 dwords (r0, r4, start lo/hi, end lo/hi). `AispDapfError` = `0x100 + first mismatching slot`. A coarse-bounds DAPF (slots 2–15 have non-page-aligned ends) now shows what it stores in one run. |
+| F2 | **CONFIRMED, fixed on main only** (e9963999); precedes any stage-2 package; not in the run package (stage 1 fits, about 13.5 KB) | Plans and the DAPF write table move to a per-device `AISP_SCRATCH` (nonpaged, StateLock). Build-time bound: `AppleIsp.ruleset` (WDK DriverMinimumRules + C6262 = error) with `/analyze:stacksize4096`. RED on the old tree: C6262 at `AispHwStartStream` 9856 B and `AispHwPowerUpAndBoot` 9512 B. GREEN at stage 0/1/2. The contract test `test_stack_frame_bound_is_enforced` keeps it. |
+| F3 | **PLAUSIBLE, fixed** (e8f41170; main 3886b44c) | `AispHwPowerUpAndBoot` re-evaluates PSTA at every power-up before the first ISP-domain access. On refusal it returns `STATUS_DEVICE_POWER_FAILURE` with nothing powered, and counts `AispParentPowerRefusals`. |
+| F4 | **Fixed** (e8f41170; main 3886b44c) | `aisp_dapf_check_machine` runs in the contract: entry 0 must equal ICFG text segment 0 (start and inclusive end), and no entry may overlap identity guest RAM or the low window's backing PA. `AispDapfError` = `0x200 - rc` (`0x206` entry 0 differs, `0x207` RAM overlap); start refused before any MMIO. Host tests cover the accept case, text moved or resized, an entry inside RAM, touching the first RAM byte, ending just below RAM, and the low window. |
+| F5 | **Accepted as documented, no change now** | If `InstallAcpiTable` fails after `UninstallAcpiTable`, the camera SSDT is gone for that boot. Windows then has no `APPL0004` device: no driver load, no MMIO, no camera. That is fail-safe, not silent on the bench: the Mu vUART line `AISP: camera SSDT replaced: <status>` shows the error, and the E1-style check (problem code / device present) catches it. A rollback (reinstall the saved original copy on failure) is a small Mu follow-up, not needed for the run. |
+| Tests | **Added** (e8f41170) | Decode refusals for count 0, count 33, base 0, base not 16 KiB aligned, version 2, format 2, entry size 48, capacity 31, wrong magic; the unmodified copy still decodes. Host suite on the run branch: 1514 checks; on main, with the other lines: 1709. |
+
+**Expected receipts, revised for 0.5.1.1:**
+
+- `AispDapfEntries` 16; `AispDapfError` 0; `AispDapfProgrammed` 1; `AispParentPowerRefusals` 0.
+- `AispDapfReadback` = 96 dwords:
+  - slot 0 = `0x11, 1, 0x00b0c000, 0x8, 0x0152ffff, 0x8`;
+  - slot 1 = `0x33, 1, 0x0, 0xf, 0xffffffff, 0xf`;
+  - slots 2–15 = the ADT entries with r0 `0x31` and r4 1.
+- Slot 0 follows the run's own ADT (firmware placement), so F4 already ties it to that boot's ICFG text.
+- Everything else as in section 4.
