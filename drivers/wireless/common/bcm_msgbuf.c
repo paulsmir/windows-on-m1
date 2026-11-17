@@ -498,3 +498,68 @@ uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits)
         return cap | 0x100u;
     return cap;
 }
+
+void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan)
+{
+    uint32_t scan = s->scan + 1u;
+    memset(s, 0, sizeof(*s));
+    s->scan = scan;
+    s->home = home_chan;
+}
+
+void bcm_rsnap_pack(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
+                    uint32_t out[2])
+{
+    uint32_t mis, wr;
+    if (!open || !ring) {
+        out[0] = 0xffffffffu;
+        out[1] = 0;
+        return;
+    }
+    mis = ring->phase_mismatch > 0x3fffu ? 0x3fffu : ring->phase_mismatch;
+    wr = ring->wraps > 0xffffu ? 0xffffu : ring->wraps;
+    out[0] = (dev_idx & 0xffffu) << 16 | (host_idx & 0xffffu);
+    out[1] = (ring->phase ? 0x80000000u : 0u) | 0x40000000u | mis << 16 | wr;
+}
+
+int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan)
+{
+    if (!s->p[BCM_RS_START].valid || s->p[BCM_RS_EXIT].valid)
+        return 0;
+    return chan != 0u && chan != s->home;
+}
+
+void bcm_rsnap_store(bcm_rsnap *s, uint32_t point, uint32_t ms, uint32_t chan,
+                     const uint32_t e[BCM_RSNAP_RINGS][2])
+{
+    bcm_rsnap_point *p;
+    if (point >= BCM_RSNAP_POINTS)
+        return;
+    if (point != BCM_RS_START && !s->p[BCM_RS_START].valid)
+        return;
+    p = &s->p[point];
+    if (p->valid)
+        return;                                 /* first sight of each point only */
+    p->valid = 1;
+    p->ms = ms;
+    p->chan = chan;
+    memcpy(p->e, e, sizeof(p->e));
+}
+
+uint32_t bcm_rsnap_frozen(const bcm_rsnap *s)
+{
+    const bcm_rsnap_point *a = &s->p[BCM_RS_AFTER];
+    const bcm_rsnap_point *x = s->p[BCM_RS_EXIT].valid ? &s->p[BCM_RS_EXIT] : &s->p[BCM_RS_START];
+    uint32_t i, mask = 0;
+    if (!a->valid || !x->valid)
+        return 0;
+    for (i = 0; i < BCM_RSNAP_H2D; i++) {
+        uint32_t ea = a->e[i][0], ex = x->e[i][0];
+        if (ea == 0xffffffffu || ex == 0xffffffffu)
+            continue;
+        if ((ea >> 16) != (ea & 0xffffu) && (ea >> 16) == (ex >> 16))
+            mask |= 1u << i;
+    }
+    return mask;
+}
+

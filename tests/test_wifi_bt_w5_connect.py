@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 W = ROOT / "drivers/wireless"
 BUS = (W / "windows/bcmbus/BcmBus.c").read_text()
 MP = (W / "windows/miniport/AppleBcmWlan.cpp").read_text()
+MSGBUF_C = (W / "common/bcm_msgbuf.c").read_text()
 PROBE_SRC = (W / "windows/probe/AppleBcmProbe.c").read_text()
 
 
@@ -434,8 +435,8 @@ class W5Connect(unittest.TestCase):
         # bus, COMPLETE before SCAN_COMPLETE, first r move polled in the DPC and the 1 s tick
         work = body(MP, "VOID WlanEvtWork(")
         scan = work[work.index("case WLAN_WORK_SCAN: {"):work.index("case WLAN_WORK_FLOW: {")]
-        self.assertIn("if (assoc0)\n                        BcmBusPhaseArm(bus);", scan)
-        self.assertLess(scan.index("BcmBusPhaseArm(bus);"), scan.index("BcmBusEscanRunEx("))
+        self.assertIn("if (assoc0)\n                        BcmBusPhaseArm(bus, (ULONG)w->JoinChannel);", scan)
+        self.assertLess(scan.index("BcmBusPhaseArm(bus, "), scan.index("BcmBusEscanRunEx("))
         self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("WDI_INDICATION_SCAN_COMPLETE"))
         run = body(BUS, "ULONG BcmBusEscanRunEx(")
         self.assertLess(run.index("BcmPhaseBegin(Ctx);"), run.index("BcmIoctl(Ctx, BCM_C_SET_VAR, io"))
@@ -568,6 +569,28 @@ class W5Connect(unittest.TestCase):
         self.assertIn("Ctx->EscanVerUsed = ver;", run)                       # refused -> scan_ver form
         self.assertIn('WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u', MP)
         self.assertIn('L"FirmwareSet"', BUS)                                  # carried from 0.1.39.0
+
+    def test_per_ring_scan_snapshot(self):
+        # 0.1.41.0 (EXP2588-92: H2dRingWraps was a sum): per-ring wraps / mismatches and a
+        # snapshot of every ring at START / EXIT / FINAL / AFTER of the associated scan, so one
+        # scan names the ring that freezes.  Receipts only: no ring is written by the snapshot.
+        snap = body(BUS, "static VOID BcmRingSnap(")
+        self.assertNotIn("BcmIdxWr16", snap)
+        self.assertNotIn("commit", snap)
+        self.assertIn("BCM_RING_H2D_COUNT", snap)
+        self.assertIn("Ctx->FlowRing[i]", snap)
+        self.assertIn("BCM_RING_CTRL_COMPLETE + i", snap)
+        self.assertIn("bcm_rsnap_exit_due(", snap)
+        self.assertIn("BcmRingSnap(Ctx, BCM_RS_START, Ctx->PhaseHome);", BUS)
+        self.assertIn("BcmRingSnapOn(Ctx, BCM_RS_EXIT, b.channel);", BUS)
+        self.assertIn("BcmRingSnapOn(Ctx, BCM_RS_FINAL,", BUS)
+        poll = body(BUS, "static VOID BcmPhasePoll(")
+        self.assertLess(poll.index("BcmRingSnap(Ctx, BCM_RS_AFTER, 0);"), poll.index("InterlockedExchange(&Ctx->PhaseOn, 0);"))
+        for r in ("H2dWrapsCtrlSubmit", "H2dWrapsRxPost", "H2dWrapsFlow0", "H2dWrapsFlow3",
+                  "D2hMismatchCtrl", "D2hMismatchTx", "D2hMismatchRx", "RingSnap", "RingSnapScan",
+                  "RingFrozenMask"):
+            self.assertIn(f'L"{r}"', BUS)
+        self.assertIn("int bcm_rsnap_exit_due(", MSGBUF_C)
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

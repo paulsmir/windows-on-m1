@@ -1045,22 +1045,69 @@ static VOID BcmPhaseAddSlot0(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Arg)
     BcmPhaseAdd(Ctx, Kind, Arg, r, w);
 }
 
+/* 0.1.41.0: per-ring snapshot (bcm_rsnap) at START / EXIT / FINAL / AFTER.  Index reads
+ * outside PhaseLock (receipts only, racy by design); the first sight of each point is kept. */
+static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Point, _In_ ULONG Chan)
+{
+    uint32_t e[BCM_RSNAP_RINGS][2];
+    ULONG i;
+    KIRQL irql;
+    bcm_mb_ring *rg;
+    if (Point == BCM_RS_EXIT) {
+        int due;
+        KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+        due = bcm_rsnap_exit_due(&Ctx->RSnap, Chan);
+        KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+        if (!due)
+            return;
+    }
+    for (i = 0; i < BCM_RING_H2D_COUNT; i++) {
+        rg = &Ctx->Mb.ring[i];
+        bcm_rsnap_pack(rg, rg->max_item != 0, rg->w,
+                       rg->max_item ? BcmIdxRd16(Ctx, rg->r_idx_addr) : 0, e[i]);
+    }
+    for (i = 0; i < 4u; i++) {
+        int open = i < Ctx->Flows.n && bcm_flow_is_open(&Ctx->Flows, (uint16_t)i);
+        rg = &Ctx->FlowRing[i];
+        bcm_rsnap_pack(rg, open, rg->w, open ? BcmIdxRd16(Ctx, rg->r_idx_addr) : 0, e[2 + i]);
+    }
+    for (i = 0; i < 3u; i++) {
+        rg = &Ctx->Mb.ring[BCM_RING_CTRL_COMPLETE + i];
+        bcm_rsnap_pack(rg, rg->max_item != 0, rg->r,
+                       rg->max_item ? BcmIdxRd16(Ctx, rg->w_idx_addr) : 0, e[BCM_RSNAP_H2D + i]);
+    }
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    bcm_rsnap_store(&Ctx->RSnap, Point, BcmPhaseMs(Ctx), Chan, (const uint32_t (*)[2])e);
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+}
+
+static VOID BcmRingSnapOn(_In_ PBCM_BUS Ctx, _In_ ULONG Point, _In_ ULONG Chan)
+{
+    if (InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
+        BcmRingSnap(Ctx, Point, Chan);
+}
+
 /* DPC and live tick: the first slot-0 r change after SCAN_COMPLETE, or none in 1 s */
 static VOID BcmPhasePoll(_In_ PBCM_BUS Ctx)
 {
     KIRQL irql;
     ULONG r, w;
+    int done;
     if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
         return;
     BcmPhaseSlot0(Ctx, &r, &w);
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
-    if (bcm_phase_poll(&Ctx->Phase, BcmPhaseMs(Ctx), r, w) > 0)
-        InterlockedExchange(&Ctx->PhaseOn, 0);
+    done = bcm_phase_poll(&Ctx->Phase, BcmPhaseMs(Ctx), r, w) > 0;
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    if (done) {
+        BcmRingSnap(Ctx, BCM_RS_AFTER, 0);           /* 0.1.41.0: with the MOVE/NOMOVE sample */
+        InterlockedExchange(&Ctx->PhaseOn, 0);
+    }
 }
 
-VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx)
+VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx, _In_ ULONG HomeChan)
 {
+    Ctx->PhaseHome = HomeChan;
     InterlockedExchange(&Ctx->PhaseWant, 1);
 }
 
@@ -1076,8 +1123,10 @@ static VOID BcmPhaseBegin(_In_ PBCM_BUS Ctx)
     Ctx->PhaseT0 = KeQueryInterruptTime();
     bcm_phase_begin(&Ctx->Phase);
     (VOID)bcm_phase_add(&Ctx->Phase, BCM_PH_IOCTL, 0, 0, r, w);
+    bcm_rsnap_begin(&Ctx->RSnap, Ctx->PhaseHome);   /* 0.1.41.0 */
     InterlockedExchange(&Ctx->PhaseOn, 1);
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    BcmRingSnap(Ctx, BCM_RS_START, Ctx->PhaseHome);
 }
 
 VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx)
@@ -1152,6 +1201,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
         return;
     if (act == BCM_SCAN_EV_END) {
         BcmPhaseAddSlot0(Ctx, BCM_PH_FINAL, ev.status & 0xffu);   /* 0.1.30.0 */
+        BcmRingSnapOn(Ctx, BCM_RS_FINAL, ev.status & 0xffu);      /* 0.1.41.0 */
         Ctx->ScanFinal = ev.status;
         Ctx->ScanEndId = sid;
         Ctx->ScanEndDataLen = ev.datalen;
@@ -1167,6 +1217,7 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     }
     Ctx->ScanRecords++;
     BcmPhaseAddSlot0(Ctx, BCM_PH_PARTIAL, b.channel);   /* 0.1.30.0: the result's channel */
+    BcmRingSnapOn(Ctx, BCM_RS_EXIT, b.channel);          /* 0.1.41.0: first off-home result */
     if (Ctx->ScanHook) /* W2: the miniport's BSS entry builder (copies, at DISPATCH) */
         Ctx->ScanHook(Ctx->ScanHookCtx, ev.data, ev.datalen);
     for (i = 0; i < Ctx->BssCount; i++) {
@@ -2200,6 +2251,41 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         }
         BcmWriteReceipt(Device, L"D2hPhaseMismatch", mis);
         BcmWriteReceipt(Device, L"H2dRingWraps", wraps);
+        /* 0.1.41.0: the same per ring (wraps of a flowring count since its last create) */
+        BcmWriteReceipt(Device, L"H2dWrapsCtrlSubmit", Ctx->Mb.ring[BCM_RING_CTRL_SUBMIT].wraps);
+        BcmWriteReceipt(Device, L"H2dWrapsRxPost", Ctx->Mb.ring[BCM_RING_RXPOST_SUBMIT].wraps);
+        BcmWriteReceipt(Device, L"H2dWrapsFlow0", Ctx->FlowRing[0].wraps);
+        BcmWriteReceipt(Device, L"H2dWrapsFlow1", Ctx->FlowRing[1].wraps);
+        BcmWriteReceipt(Device, L"H2dWrapsFlow2", Ctx->FlowRing[2].wraps);
+        BcmWriteReceipt(Device, L"H2dWrapsFlow3", Ctx->FlowRing[3].wraps);
+        BcmWriteReceipt(Device, L"D2hMismatchCtrl", Ctx->Mb.ring[BCM_RING_CTRL_COMPLETE].phase_mismatch);
+        BcmWriteReceipt(Device, L"D2hMismatchTx", Ctx->Mb.ring[BCM_RING_TX_COMPLETE].phase_mismatch);
+        BcmWriteReceipt(Device, L"D2hMismatchRx", Ctx->Mb.ring[BCM_RING_RX_COMPLETE].phase_mismatch);
+        {
+            /* RingSnap {scan, home, frozen, 4 x {valid, ms, chan, 9 x {a, b}}} (bcm_rsnap) */
+            ULONG rs[3 + BCM_RSNAP_POINTS * (3 + BCM_RSNAP_RINGS * 2)];
+            KIRQL ri;
+            ULONG pt, rn, o = 3;
+            KeAcquireSpinLock(&Ctx->PhaseLock, &ri);
+            rs[0] = Ctx->RSnap.scan;
+            rs[1] = Ctx->RSnap.home;
+            rs[2] = bcm_rsnap_frozen(&Ctx->RSnap);
+            for (pt = 0; pt < BCM_RSNAP_POINTS; pt++) {
+                rs[o++] = Ctx->RSnap.p[pt].valid;
+                rs[o++] = Ctx->RSnap.p[pt].ms;
+                rs[o++] = Ctx->RSnap.p[pt].chan;
+                for (rn = 0; rn < BCM_RSNAP_RINGS; rn++) {
+                    rs[o++] = Ctx->RSnap.p[pt].e[rn][0];
+                    rs[o++] = Ctx->RSnap.p[pt].e[rn][1];
+                }
+            }
+            KeReleaseSpinLock(&Ctx->PhaseLock, ri);
+            if (rs[0]) {
+                BcmWriteReceiptBinary(Device, L"RingSnap", rs, (ULONG)sizeof(rs));
+                BcmWriteReceipt(Device, L"RingSnapScan", rs[0]);
+                BcmWriteReceipt(Device, L"RingFrozenMask", rs[2]);
+            }
+        }
         BcmWriteReceipt(Device, L"LiveShTrapAddr", trap);
         if ((trap || Ctx->MbData.fwhalt) && !Ctx->TrapSeen) {
             Ctx->TrapSeen = 1;

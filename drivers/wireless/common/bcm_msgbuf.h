@@ -289,6 +289,37 @@ int bcm_mb_ring_check_phase(bcm_mb_ring *ring, const uint8_t *item);
 void bcm_mb_ring_consume_checked(bcm_mb_ring *ring, uint32_t n);
 uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits);
 
+/* 0.1.41.0: per-ring snapshot of the associated scan (WIFI-T2 per-ring receipts).  Rings:
+ * 0 control submit, 1 RX buffer post, 2..5 TX flowring slots 0..3 (H2D, BCM_RSNAP_H2D), then
+ * 6 control complete, 7 TX complete, 8 RX complete (D2H).  Points: START (escan IOCTL), EXIT
+ * (first result on a channel other than the home channel), FINAL (scan-end event), AFTER (the
+ * record's MOVE/NOMOVE, <= 1 s after SCAN_COMPLETE).  Per ring two words: a = device index
+ * << 16 | host index (H2D: device r, host w; D2H: device w, host r; 0xffffffff = not open);
+ * b = phase << 31 | open << 30 | min(mismatch, 0x3fff) << 16 | min(wraps, 0xffff).  The host
+ * checks the phase of D2H items only; an H2D phase error is the firmware's (a trap).  frozen:
+ * H2D rings with items pending at AFTER (device r != host w) whose device r did not change
+ * since EXIT (START when EXIT is missing). */
+#define BCM_RSNAP_RINGS  9u
+#define BCM_RSNAP_H2D    6u
+#define BCM_RSNAP_POINTS 4u
+enum { BCM_RS_START = 0u, BCM_RS_EXIT = 1u, BCM_RS_FINAL = 2u, BCM_RS_AFTER = 3u };
+typedef struct bcm_rsnap_point {
+    uint32_t valid, ms, chan;
+    uint32_t e[BCM_RSNAP_RINGS][2];
+} bcm_rsnap_point;
+typedef struct bcm_rsnap {
+    uint32_t scan, home;
+    bcm_rsnap_point p[BCM_RSNAP_POINTS];
+} bcm_rsnap;
+void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan);
+void bcm_rsnap_pack(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
+                    uint32_t out[2]);
+/* 1 when a result on chan is the scan's first one off the home channel (EXIT not yet taken) */
+int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan);
+void bcm_rsnap_store(bcm_rsnap *s, uint32_t point, uint32_t ms, uint32_t chan,
+                     const uint32_t e[BCM_RSNAP_RINGS][2]);
+uint32_t bcm_rsnap_frozen(const bcm_rsnap *s);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

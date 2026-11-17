@@ -287,6 +287,8 @@ typedef struct BCM_BUS {
     ULONGLONG PhaseT0;                 /* interrupt time at the escan IOCTL */
     volatile LONG PhaseWant;           /* set by the miniport before an associated escan */
     volatile LONG PhaseOn;             /* Phase.armed != 0 */
+    bcm_rsnap RSnap;                   /* 0.1.41.0: per-ring snapshot, under PhaseLock */
+    ULONG PhaseHome;                   /* 0.1.41.0: home channel given at arm time */
     volatile LONG RingStatusN;         /* MSGBUF_TYPE_RING_STATUS items, any D2H ring */
     volatile LONG RingStatusLast;      /* status << 16 | ring id of the last one */
     UCHAR FlowTidMode;                 /* 0.1.31.0: 1 = bus:fl_prio_map 1 applied (create tid per macOS) */
@@ -512,7 +514,7 @@ BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx);
 /* 0.1.33.0: buffer iovar GET (Set FALSE; *RespLen out) or SET; PASSIVE */
 NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
                       _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen);  /* 0.1.31.0: any flowring slot not free */
-VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx);        /* 0.1.30.0: record the next escan */
+VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx, _In_ ULONG HomeChan); /* 0.1.30.0: record the next escan */
 VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx);   /* 0.1.30.0: SCAN_COMPLETE indicated */
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
 /* 0.1.29.0: one integer ioctl, GET (Set FALSE, *Value out) or SET */

@@ -1799,7 +1799,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     /* 0.1.40.0: EscanParamsVer read at each scan (0 = the scan_ver form) */
                     bus->EscanVerWant = WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u;
                     if (assoc0)
-                        BcmBusPhaseArm(bus);           /* 0.1.30.0 M1: record this escan */
+                        BcmBusPhaseArm(bus, (ULONG)w->JoinChannel); /* 0.1.30.0 M1; 0.1.41.0 home */
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
                                              probe, WlanScanPump, device);
                     if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
