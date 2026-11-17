@@ -343,6 +343,16 @@ Guarantees implemented by design, independent of the wiring:
    command that starts the sensor channel. Frame messages in any other state
    are returned to the firmware without reading the buffers (DPC and
    `AispCopyReadyFrame` both check under the stream lock). Unit-tested.
+1a. **CH_START only for an acquired client (core gate).**
+   `aisp_cmd_allowed` admits `CH_START` only in `CONFIGURED` and only while a
+   KS client holds the pin (STOP→ACQUIRE sets the flag; STOP and pin close
+   clear it). The Windows command path asks the core before anything reaches
+   the ISP and records a refusal in the receipt. Detection and session-start
+   plans are tested to contain no `CH_START`; the gate is tested over every
+   state, client flag and opcode. Every frame returned by the firmware goes
+   through `aisp_frame_disposition` (deliver only when rendered and in
+   STREAMING). Because the gate lives in the portable core, a later OS or
+   SoC port inherits it.
 2. **No sensor power outside a pin run.** The ISP (firmware, sensor clock,
    ISP domains) is powered only between pin ACQUIRE and STOP; D3, pin close,
    stop, surprise removal and every failure path halt the ASC and power off.

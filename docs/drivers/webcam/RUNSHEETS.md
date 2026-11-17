@@ -21,10 +21,19 @@ the standard in `.local/experiments/BENCH-M1N1.json`.
 | m1n1 A (routes) | `m1n1-webcam-cec68a61/m1n1-webcam-cec68a61-A.macho` | `a0d8df060f2c584ee0a82913a8d733b574b032fb1cddc29115ab3b6380ba72e4` |
 | m1n1 B (DAPF) | `m1n1-webcam-cec68a61/m1n1-webcam-cec68a61-B.macho` | `f3b79c455b41fb39c6697876fbc9cbf9a8057c94a6211efb3e8b4d622ccbb4cd` |
 | m1n1 ctl (no camera flag) | `m1n1-webcam-cec68a61/m1n1-webcam-cec68a61-ctl.macho` | `21cf31aae92e377ea706f8921b4f1a1bcb7a486f1c05c2d3993f0936be2ba9fd` |
-| AppleIsp stage 0 (0.1.0.0) | `webcam-pkg-37ad361a/stage0/` sys / cat | `9762e3115895f2eecaf1d44472f632e5e63a5f9ad893c94de34fbb68fe4dd3c4` / `876308e647b5a9aeee1bfc50dacbb7c6160d81956bf7fe1a15cb6bec0c543404` |
-| AppleIsp stage 1 (0.1.1.0) | `webcam-pkg-37ad361a/stage1/` sys / cat | `f785d7c95e44416367cca628ead8f2fe45d185171b57cdfec151e26ba06a32c9` / `72ae2ca0022f485a91def04ab1b2a4e87a03b574d4e421b09e4dec343cb8a293` |
-| AppleIsp stage 2 (0.1.2.0) | `webcam-pkg-37ad361a/stage2/` sys / cat | `68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b` / `c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0` |
+| AppleIsp stage 0 (0.1.0.0), **superseded for hardware** | `webcam-pkg-37ad361a/stage0/` sys / cat | `9762e3115895f2eecaf1d44472f632e5e63a5f9ad893c94de34fbb68fe4dd3c4` / `876308e647b5a9aeee1bfc50dacbb7c6160d81956bf7fe1a15cb6bec0c543404` |
+| AppleIsp stage 1 (0.1.1.0), **superseded for hardware** | `webcam-pkg-37ad361a/stage1/` sys / cat | `f785d7c95e44416367cca628ead8f2fe45d185171b57cdfec151e26ba06a32c9` / `72ae2ca0022f485a91def04ab1b2a4e87a03b574d4e421b09e4dec343cb8a293` |
+| AppleIsp stage 2 (0.1.2.0), **superseded for hardware** | `webcam-pkg-37ad361a/stage2/` sys / cat | `68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b` / `c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0` |
 | capture probe | `webcam-pkg-37ad361a/aisp-capture.exe` | `8961f542c11a62242bd8d90ba510d298744b8d87ce9371c9a63b1f3ee55b1abb` |
+
+**Packages for hardware.** The `webcam-pkg-37ad361a` set predates the core
+privacy gate. The packages for these runs are built and signed from
+`2a72392f` (or a later commit recorded here) only after the Mu/m1n1
+approvals exist. The unsigned compile check of `2a72392f` (WDK 26100, `/W4
+/WX`, code analysis, pinned `WindowsTargetPlatformVersion`) gave these `.sys`
+hashes: stage0 `56ff0730…8222`, stage1 `aeecd6bb…d831`, stage2
+`65cd2fb1…9a01`. The signed hashes replace them in the preregistration.
+Stage 2 offers exactly one format (1280×720 NV12, `AISP_FIXED_FORMAT=1`).
 
 All m1n1 images are built from m1n1 `cec68a61` (base `54c329a4` = bench
 branch) with the bench flags `AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1
@@ -49,14 +58,27 @@ oemNN.inf /uninstall`). If the guest hangs, use the guest watchdog and the
 normal `recover.sh`. If the image is at fault, go back to the bench pair
 m1n1 `6a9c2435` + Mu `d9fe3a34`. No run touches NVRAM, SPI or boot policy.
 
-Estimated boots: CAM-E0+E1 1, E2 0 (same guest), E2a +1 only if needed,
-E3 1, E4 0 (same guest). That is 2–3 boots plus one recovery boot back to
+Estimated boots: CAM-E0 0 (read at proxy, same chainload as E1), E1 1,
+E2 0 (same guest), E2a +1 only if needed, E3 1, E4 0 (same guest). That is 2–3 boots plus one recovery boot back to
 the bench pair. Operator actions: one LED photo each in E2 (must be off) and
 E4 (on while streaming, off after).
 
 ---
 
-## 1. CAM-E0 + CAM-E1 — ACPI device and boot values (power-up, no MMIO)
+## 0. CAM-E0 — live ADT and PMGR read (measurement, no variable)
+
+- Read-only at `Running proxy`, before the CAM-E1 chainload. Dump
+  `/arm-io/isp` and `/arm-io/dart-isp` (`reg`, `interrupts`,
+  `segment-ranges`) and `/chosen/firmware-version`; read PMGR
+  `0x23b700350`/`0x23b700400`. Do not import `m1n1.setup` (it writes the PMU
+  panic counter).
+- Expected: the `config/j313-isp.json` values, AIC 246/251, two segments
+  outside guest RAM, firmware iBoot-8422.141.2(.700.1) → 13.5, `ps_isp_sys`
+  off.
+- Failure: any difference stops the line. Fix the config, regenerate,
+  rebuild, then preregister CAM-E1 again.
+
+## 1. CAM-E1 — ACPI device and boot values (power-up, no MMIO)
 
 - WHY THIS HYPOTHESIS: (1) the camera SSDT built into `muisp001-cam` passed
   the offline gate: `APPL0004` appears once, ICFG equals the generated
@@ -64,13 +86,6 @@ E4 (on while streaming, off after).
   them, and the DSDT is identical to the bench build; (2) `aisp_icfg_patch`
   is all-or-nothing and is covered by the host test (606 checks); (3) a
   stage-0 driver maps no MMIO, so only the ACPI description is tested.
-- CAM-E0 (part of the same boot, read-only at `Running proxy` before
-  chainload): dump `/arm-io/isp`, `/arm-io/dart-isp` (`reg`, `interrupts`,
-  `segment-ranges`) and `/chosen/firmware-version`; read PMGR
-  `0x23b700350`/`0x23b700400`. Expected: config values, AIC 246/251, two
-  segments outside guest RAM, firmware iBoot-8422.141.2(.700.1) → 13.5.
-  If any value differs, stop, fix `config/j313-isp.json`, regenerate and
-  rebuild.
 - Single variable: Mu `d9fe3a34` → `b9ad298e` (m1n1 = bench `6a9c2435`).
   The stage-0 package is installed in the bench guest beforehand (inert
   without the ACPI device).
@@ -100,7 +115,9 @@ E4 (on while streaming, off after).
   CAM-E1 guest. Images unchanged.
 - Expected receipt: `AispStep=detect-ok`, `AispStage=1`, `AispRevision=0xb0090`,
   `AispChanCount=7`, `AispSensorVersion=0x248`, `AispSensorSerial`≠0,
-  `AispFirmwareBoots=1`, `AispLastCmdOpcode=0`. The device stays Started.
+  `AispFirmwareBoots=1`, `AispLastCmdOpcode=0` (no command timed out or
+  was refused; a refused CH_START would show `0x100` with
+  `STATUS_ACCESS_DENIED`, which stage 1 must never produce). The device stays Started.
   **The LED stays off** (no CH_START is ever sent). The operator photographs
   it during the install.
 - Failure: `AispStep=parent-power` (PSTA: the `_PS0` parent domain is off)
