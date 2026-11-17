@@ -33,6 +33,10 @@
     {"role": "registers",    "name": "dpe-0",       "base": "0x22c504000", "size": "0x4000",    "source": "page of coproc+0x2504000 (ISP_DPE_UNK_0)"},
     {"role": "registers",    "name": "dpe-1",       "base": "0x22c508000", "size": "0x4000",    "source": "page of coproc+0x2508000 (ISP_DPE_UNK_1)"}
   ],
+  "diagnostic_reads": {
+    "dapf": "0x22c0ec000",
+    "source": "ADT /arm-io/dart-isp reg[5] (recorded EXP2417/EXP2426); read only by the AISP_DIAG build (drivers/webcam/protocol/src/aisp_diag_tables.c)"
+  },
   "interrupts": [
     {"name": "isp",  "aic": 246, "guest_vintid": 246, "level": true, "source": "Asahi t8103.dtsi isp interrupts"},
     {"name": "dart", "aic": 251, "guest_vintid": 251, "level": true, "source": "Asahi t8103.dtsi isp_dart0..2 interrupts (shared)"}

@@ -3,6 +3,7 @@
  * proxyclient/m1n1/fw/isp/{isp_base,isp_cmd,isp_vid,__init__}.py (t8103,
  * macOS 12.3 firmware) and the Asahi t8103/isp-imx248 device tree. */
 #include "apple_isp.h"
+#include "apple_isp_diag.h"
 #include "j313_isp_machine.generated.h"
 
 #include <assert.h>
@@ -660,6 +661,8 @@ struct fake {
     bool suspended;
     uint64_t stalls;
     uint8_t bootargs_seen[AISP_BOOTARGS_SIZE];
+    uint64_t whash; /* FNV-1a over every (offset, value) written: the write sequence */
+    uint32_t wcount, writes_at_extra, control_at_extra, extra_calls;
 };
 
 static uint8_t *fake_at(struct fake *f, uint64_t iova, size_t len)
@@ -752,12 +755,23 @@ static uint32_t f_read32(void *ctx, uint64_t off)
         return f->busy818 ? f->busy818-- : 0;
     if (off == S->reg.revision)
         return f->revision;
+    if (off == S->reg.control)
+        return f->asc_control;
+    if (off == S->reg.mbox_irq_enable)
+        return f->irq_enable;
     return 0;
 }
 
 static void f_write32(void *ctx, uint64_t off, uint32_t v)
 {
     struct fake *f = ctx;
+    uint64_t w[2] = {off, v};
+    const uint8_t *b = (const uint8_t *)w;
+    if (f->whash == 0)
+        f->whash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof(w); i++)
+        f->whash = (f->whash ^ b[i]) * 0x100000001b3ull;
+    f->wcount++;
     if (off >= aisp_reg_gpio(S, 0) && off <= aisp_reg_gpio(S, 7))
         f->gpio[(off - aisp_reg_gpio(S, 0)) / 4] = v;
     else if (off == S->reg.control)
@@ -1435,7 +1449,7 @@ static void test_svc_model(void)
 static void test_measured_j313_segments(void)
 {
     const struct aisp_segment seg[2] = {{0x800b0c000ull, 0x0, 0x800b0c000ull, 0xa24000},
-                                        {0x801b54000ull, 0xa24000, 0, 0x430000}};
+                                        {0x801b50000ull, 0xa24000, 0xf00a24000ull, 0x430000}};
     uint64_t top;
     struct aisp_iova_plan p;
     enum aisp_os_fw fw;
@@ -1444,6 +1458,72 @@ static void test_measured_j313_segments(void)
     CHECK(aisp_plan_static(seg, top, &p) == AISP_OK && p.heap_iova == 0xe54000 && p.heap_size == 0x1ac000);
     struct aisp_stage1_report rep = {7, 0xef40, 1, 0x2200000, 0};
     CHECK(aisp_plan_after_stage1(&rep, S->dart_vm_size, &p) == AISP_OK && p.ipc_iova == 0x1004000);
+}
+
+/* CAM-E2 diagnostics: the snapshot is taken at the failing step before the
+ * halt, reads only, and leaves the write sequence of the boot unchanged. */
+static void diag_extra(void *ctx)
+{
+    struct fake *f = ctx;
+    f->extra_calls++;
+    f->writes_at_extra = f->wcount;
+    f->control_at_extra = f->asc_control;
+}
+
+static void test_boot_diag_snapshot(void)
+{
+    struct aisp_boot st;
+    for (int stage = 1; stage <= 3; stage++) {
+        struct fake a = {0}, b = {0};
+        a.revision = b.revision = S->revision;
+        a.asc_status = b.asc_status = 0x22;
+        a.fail_at = b.fail_at = stage;
+        struct aisp_ops oa = ops_for(&a), ob = ops_for(&b);
+        CHECK(f_map_new(&a, 0x0, 0x9b4000) == 0 && f_map_new(&a, 0x9b4000, 0x41c000) == 0);
+        CHECK(f_map_new(&b, 0x0, 0x9b4000) == 0 && f_map_new(&b, 0x9b4000, 0x41c000) == 0);
+        struct aisp_diag d = {0};
+        d.extra = diag_extra;
+        CHECK(aisp_boot_firmware(&oa, ref_seg, 0x1800000, 1, &st) == AISP_E_TIMEOUT);
+        CHECK(aisp_boot_firmware_diag(&ob, ref_seg, 0x1800000, 1, &st, &d) == AISP_E_TIMEOUT);
+        CHECK(a.whash == b.whash && a.wcount == b.wcount); /* no behaviour change */
+        CHECK(d.taken == 1 && d.fail_error == AISP_E_TIMEOUT && st.phase == AISP_PHASE_FAILED);
+        CHECK(d.fail_phase == (uint32_t)(stage == 1 ? AISP_PHASE_STAGE1 : stage == 2 ? AISP_PHASE_STAGE2
+                                                                               : AISP_PHASE_STAGE3));
+        /* taken while the ASC still runs: before IRQ-off + CONTROL = 0 */
+        CHECK(b.extra_calls == 1 && b.control_at_extra == AISP_ASC_CONTROL_RUN && d.control == AISP_ASC_CONTROL_RUN);
+        CHECK(b.writes_at_extra + 2 == b.wcount);
+        CHECK(d.status == 0x22 && d.ps_count == S->ps_count);
+        if (stage == 1)
+            CHECK(d.gpio[7] == 0 && d.gpio[0] == 0); /* E2's receipt shape: no first answer */
+        else
+            CHECK(d.gpio[7] == (stage == 2 ? AISP_STAGE2_KICK : AISP_FW_ACK_MAGIC));
+        fake_free(&a);
+        fake_free(&b);
+    }
+    /* Diagnostic read table: known SoC, unknown SoC skipped. */
+    const struct aisp_diag_addrs *da = aisp_diag_addrs_lookup(S->soc_id);
+    CHECK(da && da->dapf_pa && da->pmgr_pa && da->dart_error == 0x40 && da->dart_addr_lo == 0x50);
+    CHECK(aisp_diag_addrs_lookup(0x1234) == NULL);
+    /* A successful boot never snapshots. */
+    struct fake c = {0};
+    c.revision = S->revision;
+    c.asc_status = 0x2a;
+    struct aisp_ops oc = ops_for(&c);
+    CHECK(f_map_new(&c, 0x0, 0x9b4000) == 0 && f_map_new(&c, 0x9b4000, 0x41c000) == 0);
+    struct aisp_diag d = {0};
+    d.extra = diag_extra;
+    CHECK(aisp_boot_firmware_diag(&oc, ref_seg, 0x1800000, 1, &st, &d) == AISP_OK);
+    CHECK(d.taken == 0 && c.extra_calls == 0);
+    fake_free(&c);
+    /* ASC never reaches WFI: snapshot at ASC reset with phase POWERED. */
+    struct fake e = {0};
+    e.revision = S->revision;
+    e.asc_status = 0x28;
+    struct aisp_ops oe = ops_for(&e);
+    struct aisp_diag de = {0};
+    CHECK(aisp_boot_firmware_diag(&oe, ref_seg, 0x1800000, 1, &st, &de) == AISP_E_STATE);
+    CHECK(de.taken && de.fail_phase == AISP_PHASE_POWERED && de.status == 0x28);
+    fake_free(&e);
 }
 
 int main(void)
@@ -1464,6 +1544,7 @@ int main(void)
     test_dart_and_dma();
     test_acpi_windows_cover_registers();
     test_boot_handshake();
+    test_boot_diag_snapshot();
     test_stream_exhaustive();
     test_plan_invariants();
     test_iova_allocator_property();

@@ -23,9 +23,29 @@
 #include <ksmedia.h>
 
 #include "apple_isp.h"
+#include "apple_isp_diag.h"
 
 #ifndef AISP_STAGE
 #define AISP_STAGE 0
+#endif
+
+/* AISP_DIAG = 1: receipts-only boot-failure diagnostics (CAM-E2 follow-up,
+ * docs/drivers/webcam/E2-ANALYSIS.md).  At the failing boot step, before the
+ * ASC is halted, the driver additionally READS the core registers
+ * (aisp_diag_snapshot), the ISP DARTs' error/translation registers, the ISP
+ * DART address filter (DAPF) and the two parent power states, and writes them
+ * to the receipt.  No write is added and no step changes.
+ *
+ * The DAPF and parent power-state pages are outside _CRS: a diagnostic-only,
+ * read-only exception, mapped for the snapshot and unmapped again.  Their
+ * addresses come from the SoC table aisp_diag_tables.c. */
+#ifndef AISP_DIAG
+#define AISP_DIAG 0
+#endif
+#if AISP_DIAG
+#define AISP_DIAG_DAPF_SLOTS 2u                /* entries 0 (fw __TEXT) and 1 (remap window) */
+#define AISP_DIAG_DAPF_WORDS 6u                /* +0x00 r0, +0x04 r4, +0x08/0x0c start, +0x10/0x14 end */
+#define AISP_DIAG_DARTS 3u
 #endif
 
 /* First bring-up exposes one format: the sensor preset with the largest
@@ -129,6 +149,16 @@ typedef struct _AISP_DEVICE {
     ULONG LastCmdOpcode;      /* last command that timed out or was refused, 0 none */
     NTSTATUS LastCmdStatus;
     struct aisp_config_info Config;
+#if AISP_DIAG
+    struct aisp_diag Diag;    /* core snapshot at the failing boot step */
+    ULONG64 DiagBootStart;    /* KeQueryInterruptTime at the boot start (100 ns) */
+    ULONG DiagElapsedUs;      /* boot start -> snapshot */
+    ULONG DiagDart[AISP_DIAG_DARTS][5]; /* ERROR, ADDR_LO, ADDR_HI, TCR(sid), TTBR0(sid) */
+    ULONG DiagDapfMapped;     /* 1 = the DAPF page was mapped and read */
+    ULONG DiagDapf[AISP_DIAG_DAPF_SLOTS * AISP_DIAG_DAPF_WORDS];
+    ULONG DiagPmgrMapped;
+    ULONG DiagPsIspSys, DiagPsRmx;
+#endif
 } AISP_DEVICE, *PAISP_DEVICE;
 
 /* StateLock: start/stop/power/PnP paths run one at a time (PASSIVE; a KMUTEX

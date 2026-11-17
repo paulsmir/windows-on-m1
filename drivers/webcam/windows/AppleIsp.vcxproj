@@ -21,8 +21,11 @@
   <PropertyGroup>
     <TargetName>AppleIsp</TargetName>
     <AppleIspStage Condition="'$(AppleIspStage)'==''">0</AppleIspStage>
-    <OutDir>$(ProjectDir)out\stage$(AppleIspStage)\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(ProjectDir)out\obj\stage$(AppleIspStage)\$(Platform)\$(Configuration)\</IntDir>
+    <AppleIspDiag Condition="'$(AppleIspDiag)'==''">0</AppleIspDiag>
+    <AppleIspOutName>stage$(AppleIspStage)</AppleIspOutName>
+    <AppleIspOutName Condition="'$(AppleIspDiag)'!='0'">stage$(AppleIspStage)-diag</AppleIspOutName>
+    <OutDir>$(ProjectDir)out\$(AppleIspOutName)\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)out\obj\$(AppleIspOutName)\$(Platform)\$(Configuration)\</IntDir>
     <RunCodeAnalysis>true</RunCodeAnalysis>
     <SignMode>Off</SignMode>
     <EnableInf2cat>true</EnableInf2cat>
@@ -36,11 +39,11 @@
       <TreatWarningAsError>true</TreatWarningAsError>
       <Optimization>MaxSpeed</Optimization>
       <AdditionalIncludeDirectories>..\protocol\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><AdditionalDependencies>ks.lib;ksguid.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
-    <Inf><TimeStamp>0.1.$(AppleIspStage).0</TimeStamp></Inf>
-    <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
+    <Inf><TimeStamp>0.1.$(AppleIspStage).$(AppleIspDiag)</TimeStamp></Inf>
+    <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
@@ -56,8 +59,10 @@
     <ClCompile Include="..\protocol\src\aisp_machine.c" />
     <ClCompile Include="..\protocol\src\aisp_soc_tables.c" />
     <ClCompile Include="..\protocol\src\aisp_sensor_tables.c" />
+    <ClCompile Include="..\protocol\src\aisp_diag_tables.c" />
     <ClInclude Include="appleisp.h" />
     <ClInclude Include="..\protocol\include\apple_isp.h" />
+    <ClInclude Include="..\protocol\include\apple_isp_diag.h" />
     <ClInclude Include="..\protocol\include\aisp_types.h" />
     <Inf Include="AppleIsp.inf" />
     <ResourceCompile Include="AppleIsp.rc" />

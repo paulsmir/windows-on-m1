@@ -102,7 +102,7 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
     - interrupts 246–249 (the driver uses 246);
     - DART regs `0x22c0e8000/0f4000/0fc000` (+3 more), interrupt 251, `filter-data-instance-0` present;
     - firmware iBoot-8422.141.2 → 13.5;
-    - segments text `0x800b0c000+0xa24000`, data `0x801b54000+0x430000`, both outside guest RAM;
+    - segments text `0x800b0c000+0xa24000`, data `0x801b50000+0x430000` (corrected 2026-11-17: the recorded and live ADT both say 0x801b50000; 0x801b54000 was a transcription error, never used by the driver, SSDT or Mu), both outside guest RAM;
     - `pre-loaded = 1`.
 - **Variable.** None.
 - **Expected.** Exit 0, the same values, and PMGR `ps_isp_sys` actual = 0

@@ -155,6 +155,21 @@ class AppleIspContract(unittest.TestCase):
         gen_vintids = {int(v) for v in re.findall(r"VINTID\s+(\d+)u?", header)}
         self.assertEqual(gen_vintids, {i["guest_vintid"] for i in self.c["j313-isp.json"]["interrupts"]})
 
+    def test_diag_addresses_match_the_contract(self):
+        """The AISP_DIAG build reads two pages outside _CRS; their addresses in
+        the SoC diag table must be the machine contract's."""
+        c = json.loads((ROOT / "config/j313-isp.json").read_text())
+        src = (WEBCAM / "protocol/src/aisp_diag_tables.c").read_text()
+        field = lambda n: int(re.search(r"\." + n + r" = (0x[0-9a-f]+)", src).group(1), 16)
+        self.assertEqual(field("soc_id"), int(c["soc_id"], 16))
+        self.assertEqual(field("dapf_pa"), int(c["diagnostic_reads"]["dapf"], 16))
+        self.assertEqual(field("pmgr_pa"), int(c["pmgr_base"], 16))
+        self.assertEqual(field("ps_isp_sys"), int(c["pmgr_parent_domains"]["ps_isp_sys"], 16))
+        self.assertEqual(field("ps_rmx"), int(c["pmgr_parent_domains"]["ps_rmx"], 16))
+        darts = [int(w["base"], 16) for w in c["mmio_windows"] if w["role"] == "dart"]
+        # the DAPF page sits inside the ISP DART block, next to dart0
+        self.assertTrue(min(darts) < field("dapf_pa") < max(darts))
+
     def test_loader_rejects_bad_tables(self):
         base = json.loads(self.paths[0].read_text())
         cases = []

@@ -1,17 +1,20 @@
-// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.1.<AISP_STAGE>.0, the same
+// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.1.<AISP_STAGE>.<AISP_DIAG>, the same
 // value the INF DriverVer gets from <Inf><TimeStamp> (AppleIsp.vcxproj).
 #include <winver.h>
 
 #ifndef AISP_STAGE
 #define AISP_STAGE 0
 #endif
+#ifndef AISP_DIAG
+#define AISP_DIAG 0
+#endif
 #define AISP_STR2(x) #x
 #define AISP_STR(x) AISP_STR2(x)
-#define AISP_VER_STR "0.1." AISP_STR(AISP_STAGE) ".0"
+#define AISP_VER_STR "0.1." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_DIAG)
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0, 1, AISP_STAGE, 0
-PRODUCTVERSION 0, 1, AISP_STAGE, 0
+FILEVERSION 0, 1, AISP_STAGE, AISP_DIAG
+PRODUCTVERSION 0, 1, AISP_STAGE, AISP_DIAG
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32

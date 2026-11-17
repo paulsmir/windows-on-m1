@@ -498,6 +498,54 @@ static NTSTATUS SendPlan(PAISP_DEVICE Dev, struct aisp_cmd *Cmds, uint32_t Count
     return STATUS_SUCCESS;
 }
 
+#if AISP_DIAG
+/* Called by aisp_diag_snapshot at the failing step, ASC still running.
+ * Reads only (AISP_DIAG in appleisp.h). */
+static VOID DiagExtra(void *Ctx)
+{
+    PAISP_DEVICE Dev = Ctx;
+    const struct aisp_dart_format *f = aisp_dart_format(Dev->Soc->dart_gen);
+    const struct aisp_diag_addrs *a = aisp_diag_addrs_lookup(Dev->Soc->soc_id);
+    const UINT32 sid = Dev->Soc->dart_sid;
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *va;
+
+    Dev->DiagElapsedUs = (ULONG)((KeQueryInterruptTime() - Dev->DiagBootStart) / 10);
+    if (a == NULL || f == NULL)
+        return;
+    for (ULONG i = 0; i < Dev->Soc->dart_count && i < AISP_DIAG_DARTS; i++) {
+        volatile UCHAR *d = Dev->WindowVa[WIN_DART(i)];
+        Dev->DiagDart[i][0] = READ_REGISTER_ULONG(DREG(d, a->dart_error));
+        Dev->DiagDart[i][1] = READ_REGISTER_ULONG(DREG(d, a->dart_addr_lo));
+        Dev->DiagDart[i][2] = READ_REGISTER_ULONG(DREG(d, a->dart_addr_hi));
+        Dev->DiagDart[i][3] = READ_REGISTER_ULONG(DREG(d, aisp_dart_tcr_reg(f, sid)));
+        Dev->DiagDart[i][4] = READ_REGISTER_ULONG(DREG(d, aisp_dart_ttbr_reg(f, sid, 0)));
+    }
+    if (a->dapf_pa != 0) {
+        pa.QuadPart = (LONGLONG)a->dapf_pa;
+        va = MmMapIoSpaceEx(pa, AISP_PAGE, PAGE_READONLY | PAGE_NOCACHE);
+        if (va != NULL) {
+            for (ULONG s = 0; s < AISP_DIAG_DAPF_SLOTS; s++)
+                for (ULONG w = 0; w < AISP_DIAG_DAPF_WORDS; w++)
+                    Dev->DiagDapf[s * AISP_DIAG_DAPF_WORDS + w] =
+                        READ_REGISTER_ULONG(DREG(va, 0x40u * s + 4u * w));
+            Dev->DiagDapfMapped = 1;
+            MmUnmapIoSpace((PVOID)va, AISP_PAGE);
+        }
+    }
+    if (a->pmgr_pa != 0) {
+        pa.QuadPart = (LONGLONG)a->pmgr_pa;
+        va = MmMapIoSpaceEx(pa, AISP_PAGE, PAGE_READONLY | PAGE_NOCACHE);
+        if (va != NULL) {
+            Dev->DiagPsIspSys = READ_REGISTER_ULONG(DREG(va, a->ps_isp_sys));
+            Dev->DiagPsRmx = READ_REGISTER_ULONG(DREG(va, a->ps_rmx));
+            Dev->DiagPmgrMapped = 1;
+            MmUnmapIoSpace((PVOID)va, AISP_PAGE);
+        }
+    }
+}
+#endif
+
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
 {
     NTSTATUS status;
@@ -512,6 +560,9 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
         if (phase != AISP_SVC_OFF)
             return STATUS_INVALID_DEVICE_STATE;
     }
+#if AISP_DIAG
+    Dev->DiagBootStart = KeQueryInterruptTime();
+#endif
     if (aisp_power_on(&Dev->Ops) != AISP_OK)
         return STATUS_DEVICE_POWER_FAILURE;
     {
@@ -536,8 +587,15 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
         if (!NT_SUCCESS(status))
             goto fail;
     }
+#if AISP_DIAG
+    RtlZeroMemory(&Dev->Diag, sizeof(Dev->Diag));
+    Dev->Diag.extra = DiagExtra;
+    if (aisp_boot_firmware_diag(&Dev->Ops, Dev->Machine.seg, Dev->HeapTop, Dev->Machine.platform_id, &Dev->Boot,
+                                &Dev->Diag) != AISP_OK) {
+#else
     if (aisp_boot_firmware(&Dev->Ops, Dev->Machine.seg, Dev->HeapTop, Dev->Machine.platform_id, &Dev->Boot) !=
         AISP_OK) {
+#endif
         status = STATUS_DEVICE_NOT_READY;
         goto fail;
     }

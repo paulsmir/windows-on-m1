@@ -115,6 +115,15 @@ static VOID PutQword(HANDLE Key, PCWSTR Name, ULONG64 Value)
     (void)ZwSetValueKey(Key, &n, 0, REG_QWORD, &Value, sizeof(Value));
 }
 
+#if AISP_DIAG
+static VOID PutBinary(HANDLE Key, PCWSTR Name, const VOID *Data, ULONG Size)
+{
+    UNICODE_STRING n;
+    RtlInitUnicodeString(&n, Name);
+    (void)ZwSetValueKey(Key, &n, 0, REG_BINARY, (PVOID)Data, Size);
+}
+#endif
+
 VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
 {
     HANDLE key;
@@ -153,6 +162,28 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
+#if AISP_DIAG
+    /* Boot-failure snapshot (appleisp.h AISP_DIAG); all zero when no step failed. */
+    PutDword(key, L"AispDiagTaken", Dev->Diag.taken);
+    PutDword(key, L"AispDiagPhase", Dev->Diag.fail_phase);
+    PutDword(key, L"AispDiagError", (ULONG)Dev->Diag.fail_error);
+    PutDword(key, L"AispDiagElapsedUs", Dev->DiagElapsedUs);
+    PutDword(key, L"AispDiagControl", Dev->Diag.control);
+    PutDword(key, L"AispDiagStatus", Dev->Diag.status);
+    PutBinary(key, L"AispDiagGpio", Dev->Diag.gpio, sizeof(Dev->Diag.gpio));
+    PutDword(key, L"AispDiagBusy0", Dev->Diag.busy[0]);
+    PutDword(key, L"AispDiagBusy1", Dev->Diag.busy[1]);
+    PutDword(key, L"AispDiagMboxIrqStatus", Dev->Diag.mbox_irq_status);
+    PutDword(key, L"AispDiagMboxIrqEnable", Dev->Diag.mbox_irq_enable);
+    PutDword(key, L"AispDiagSensorClockEn", Dev->Diag.sensor_clock_en);
+    PutBinary(key, L"AispDiagPs", Dev->Diag.ps, Dev->Diag.ps_count * (ULONG)sizeof(Dev->Diag.ps[0]));
+    PutBinary(key, L"AispDiagDart", Dev->DiagDart, sizeof(Dev->DiagDart));
+    PutDword(key, L"AispDiagDapfMapped", Dev->DiagDapfMapped);
+    PutBinary(key, L"AispDiagDapf", Dev->DiagDapf, sizeof(Dev->DiagDapf));
+    PutDword(key, L"AispDiagPmgrMapped", Dev->DiagPmgrMapped);
+    PutDword(key, L"AispDiagPsIspSys", Dev->DiagPsIspSys);
+    PutDword(key, L"AispDiagPsRmx", Dev->DiagPsRmx);
+#endif
     ZwClose(key);
 }
 
