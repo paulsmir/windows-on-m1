@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 12, 2026-11-17, NOT yet run)
+# Audio — preregistered run sheets (rev 13, 2026-11-17, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -11,14 +11,14 @@ node) PASSed but ended with a shutdown hang on a Wi-Fi BAR read abort (correctio
 the audio sheets start from INT-0a, not INT-0b.
 **Recovery for every sheet:** the INT-0a pair (dcf1b9b8 + fd94b781). With AppleAudio installed,
 first `pnputil /disable-device "ACPI\APPL0006\0"`, then `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 9b705c0a**: the
+**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 c46cdc0f**: the
 driver's first I2C or DART access would hit unmapped or unpowered MMIO.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
-| 1 | AUDIO-A0 rev 2 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
-| 2 | AUDIO-M0 | m1n1 dcf1b9b8 -> M0 `audiosdz` f6906d70 (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
-| 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` 9b705c0a (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964) | 1 | no |
+| 1 | AUDIO-A0 rev 3 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
+| 2 | AUDIO-M0 | m1n1 dcf1b9b8 -> M0 `audiosdz` 8db52c08 (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
+| 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` c46cdc0f (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964) | 1 | no |
 | 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | no |
 | 5 | AUDIO-H1 | install AppleAudio 0.1.11.0 (41038e54), live, no stream | 0 | yes: plug, then unplug headphones |
 | 6 | AUDIO-H2 | play one 10 s tone | 0 | yes: listening (hearing precondition) |
@@ -31,13 +31,16 @@ Artifacts (this worktree, `.local/handoff/night-20261117/`; every hash is from t
 
 | Role | File | SHA-256 | Provenance |
 |---|---|---|---|
-| m1n1 M0 | `drv-audio-m1n1-adtpin-aec2c700/m1n1-audio-aec2c700-audiosdz.macho` | f6906d7032a46aadf178a246e807ce4c4ec06bdce9e7dd233f1ba49a7c3e2f58 | branch audio/int-gsiv963 aec2c700 = integration 628318e7 + GSIV move (f3c052b3, 28b6ab09) + ADT pin proof (aec2c700): the plan drives SDZ 181 only if the live ADT's `/arm-io/i2c1/audio-tas5770L-spkr-l` `function-reset` names GPIO 181 on the controller with /arm-io/gpio's phandle (else no action, failure 5); integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1 |
-| m1n1 A1 | `.../m1n1-audio-aec2c700-audioplat.macho` | 9b705c0a59696c0fc5487a18136421585f97ed720581aaff09d22e67824337a5 | same + APPLE_AUDIO_PLATFORM=1; codec reset 11 only if `/arm-io/i2c3/audio-codec-output` `function-reset` names nub-GPIO 11 (else failure 6) |
-| m1n1 flags-off proof | `.../m1n1-audio-aec2c700-off-untagged.macho` | 55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 | = integration flags-off untagged, bit for bit (dcf1b9b8 is the same source, tagged) |
+| m1n1 M0 | `drv-audio-m1n1-power-fe840915/m1n1-audio-fe840915-audiosdz.macho` | 8db52c0896d391438dc58893991f21ee9f0b98f3ee9c841b7b7dcf37179faa46 | branch audio/int-gsiv963 fe840915 = integration 628318e7 + GSIV move (f3c052b3, 28b6ab09) + ADT pin proof (aec2c700) + independent-review fixes (bbf7506b test, fe840915): the plan drives SDZ 181 only if the live ADT's `/arm-io/i2c1/audio-tas5770L-spkr-l` `function-reset` names GPIO 181 on the controller with /arm-io/gpio's phandle (else no action, failure 5); the write clears PERIPH [6:5] with MODE/DATA and the log prints the pin word before and after; integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1 |
+| m1n1 A1 | `.../m1n1-audio-fe840915-audioplat.macho` | c46cdc0f133caca1c65a9c4d19322819cb88d743799b49d15f83e43691519332 | same + APPLE_AUDIO_PLATFORM=1. A1 facts proven from the live ADT: codec reset nub-GPIO 11 (failure 6), the six MMIO ranges (3), the DART stream via admac-sio `iommu-parent` -> dart-sio mapper reg 2 (7), AIC 626/630 in the live interrupts (8); any A1 refusal falls back to SDZ only. Each action names its power domain and is skipped when that domain failed |
+| m1n1 flags-off proof | `.../m1n1-audio-fe840915-off-untagged.macho` | 55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 | = integration flags-off untagged, bit for bit (dcf1b9b8 is the same source, tagged) |
 | Mu H0 | `drv-audio-mu-muaud004/J313_EFI-muaud004.fd` | d9be25cbbaa811ad6af00f3794a7053980de58c3e1d08aaef8914782e17f4e3f | APFS clone of MUCPCWIFI-verify (the tree that rebuilds fd94b781) + the audio include/define; integration docker command with KBD + WIFI_PCIE flags. DSDT vs MUCPCWIFI001: + Device (AUDI) only (3 disassembly header lines); Wi-Fi PCI1 and AGX SSDTs byte-identical; DSDT aml eef14438 |
 | AppleAudio | `drv-audio-pkg-41038e54/` | sys 87952cf45afc6fb0482b5892dc8aea08c7e41667341eeeac0ca8adc875352410, inf d9ef3d82caa7143f9cb544bf66b0b8d72d0759b5913afe636f49dad6beea489d, cat 7a545d026b9fb1b4cdcc98c40cd30ff4e81d6b5f12c84ba529da824c4b08d5c9; tar 259e253af8517884af9b1abd4e26944ba03091c36cd199ed060276968da7201a | 0.1.11.0, commit 41038e54: device model + GSIV 963/964 machine table + H3 receipts; /W4 /WX 0 warnings; Inf2Cat 10_NI_ARM64 0/0; signed 35F48BAE |
 
 **NOT to be staged:**
+- m1n1 audio/int-gsiv963 aec2c700 builds (M0 f6906d70, A1 9b705c0a): superseded by fe840915
+  (independent review: A1 accesses after a failed power action, SDZ dropped on an A1 refusal,
+  PERIPH bits kept, DART stream and AIC numbers not proven at run time).
 - m1n1 audio/int-gsiv963 28b6ab09 builds (M0 9603622a, A1 7acbf57f): superseded by aec2c700 (pins
   were constants without the ADT proof).
 - MUAUD001, MUAUD002 and MUAUD003. MUAUD003 is correct but based on MUCPC001, so it is not one
@@ -54,12 +57,14 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 
 ---
 
-## AUDIO-A0 rev 2 — read-only proof of every constant M0/A1 write
+## AUDIO-A0 rev 3 — read-only proof of every constant M0/A1 write
 - WHY THIS HYPOTHESIS:
   - (1) M0/A1 write without looking: the SDZ pin, the codec reset pin, six MMIO ranges, the mux
     block, two AIC routes and four nodes' power gates;
   - (2) rev 1 only recorded the GPIO controllers, passed nodes without an interrupts list, and
-    imported m1n1.setup (a PMU NVMEM write);
+    imported m1n1.setup (a PMU NVMEM write); rev 2 compared the DART only against the dart-sio
+    phandle (the live ADMAC names the mapper, 145) and its collect() would have raised
+    KeyError on `dt["/"]` and compared `/device-tree/...` paths;
   - (3) the offline J313 ADT dump (EXP2417) already shows `function-reset` = GPIO 181 on the left
     amp (none on the right) and nub GPIO 11 on the codec. A0 confirms this on the machine that
     will run M0.
@@ -76,23 +81,30 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - SDZ: the union of AP-GPIO function pins over both amp nodes = {181}, on /arm-io/gpio, inside
     its range;
   - codec reset: the codec node's nub-GPIO pins = {11};
+  - DART stream: admac-sio `iommu-parent` names exactly one mapper child of dart-sio, its reg is
+    [2], and no other node names that mapper (J313 dump: mapper-admac 145 reg [2]; sio -> 143,
+    aes -> 144);
   - audio-DART users only ADMAC/SIO.
 
   The receipt records every amp/codec function property, interrupt and gate PS value.
 - Expected: `A0_MISMATCHES 0`, `A0_RECEIPT <path> sha256 <h>`, `A0_DONE`.
 - Failure: any mismatch -> no M0. Fix the contract, regenerate, rebuild m1n1/Mu, and re-run A0.
-- Host tests: tests/test_audio_a0_inventory.py. A fixture with every property missing or wrong
-  fails; the rule passes on the values extracted from the live J313 ADT; no audio tool imports
-  m1n1.setup.
+- Host tests: tests/test_audio_a0_inventory.py (14). A fixture with every property missing or
+  wrong fails; the rules pass on the values extracted from the live J313 ADT; collect() runs on an
+  adt.py-shaped tree behind a LazyADT with a proxy that can only read (rev 2's collect() fails
+  there with KeyError ''); no audio tool imports m1n1.setup.
 
 ## AUDIO-M0 — m1n1 holds the speaker SDZ line low
 - WHY: (1) both amps share SDZ = AP GPIO 181 (DT); (2) the protection design needs a guard below
   Windows (DESIGN.md 4.2); (3) M0 is inert otherwise: one plan action. Host test; the macho equals
   the integration audiosdz build except for the version tag.
-- Precondition: A0 rev 2 passed and the architect has read its receipt.
-- Variable: m1n1 dcf1b9b8 -> f6906d70 (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
+- Precondition: A0 rev 3 passed and the architect has read its receipt.
+- Variable: m1n1 dcf1b9b8 -> 8db52c08 (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
 - Expected:
-  - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 SDZ(pin 181)=0`;
+  - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x<before>->0x<after>`
+    with after = (before & ~0x6f) | 0x2: output mode, data 0, PERIPH [6:5] = 0 (GPIO function),
+    the other bits as before. The word is the register read back, not the pad; a different
+    after-word (e.g. LOCK bit 21 set and the write ignored) is a failure;
   - Windows, SSH, input, GPU, Wi-Fi gate as in EXP2612;
   - post-exp-gate PASS.
 - Refusal (safe, no pin written): `HV: audio platform disabled (flags=1 failure=5 sdz_fn=<valid>:<phandle>/<pin> ...)`
@@ -103,32 +115,49 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 ## AUDIO-A1 — m1n1 audio platform init
 - WHY: (1) A0 confirmed the nodes; (2) the audio blocks need their power domains before any access;
   (3) the MCA muxes are set only on the Linux kboot path today.
-- Variable: m1n1 f6906d70 -> 9b705c0a (+ APPLE_AUDIO_PLATFORM=1). Mu fd94b781; no package.
-- Expected: `HV: audio platform flags=3 actions=16 failed_mask=0x0 SDZ(pin 181)=0`. Plan index =
-  failed_mask bit:
-  - 0 SDZ;
-  - 1-4 power domains;
-  - 5 MCA muxes;
-  - 6 audio DART stream off;
-  - 7 codec reset release;
-  - 8-13 MMIO passthrough;
-  - 14 route 626->963;
-  - 15 route 630->964.
+- Variable: m1n1 8db52c08 -> c46cdc0f (+ APPLE_AUDIO_PLATFORM=1). Mu fd94b781; no package.
+- Expected: `HV: audio platform flags=3 actions=16 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x<before>->0x<after>`
+  (word rule as in M0). Plan index = failed_mask / skipped_mask bit, with the power action it
+  depends on:
+
+  | bit | action | needs power bit |
+  |---|---|---|
+  | 0 | SDZ low | - (AP GPIO, always on) |
+  | 1-4 | power mca-switch, admac-sio, dart-sio, i2c3 | - |
+  | 5 | MCA muxes (mca-switch reg[2]) | 1 |
+  | 6 | audio DART stream 2 off | 3 |
+  | 7 | codec reset release (nub GPIO, always on) | - |
+  | 8, 9 | map MCA cluster, MCA switch | 1 |
+  | 10 | map ADMAC | 2 |
+  | 11 | map NCO | - (not a plan domain) |
+  | 12 | map I2C3 | 4 |
+  | 13 | map audio DART | 3 |
+  | 14 | route 626->963 | 2 |
+  | 15 | route 630->964 | 4 |
 
   Boot otherwise as in M0; the AGX scanout (889) is unaffected.
-- Failure:
-  - bit 6 = audio DART locked at entry -> stop (no DMA model);
+- Failure (every case: record the line, no H0):
+  - `HV: audio platform refused (failure=N ...) -> SDZ only`, then `flags=3 actions=1 ... refused=N`:
+    an A1 fact differs from the live ADT (2 nub-gpio block, 3 MMIO range, 6 codec reset pin,
+    7 DART stream, 8 AIC line). SDZ is still held low; nothing else was written;
+  - a power bit 1-4 set: that domain did not come up. Its dependents carry both a failed_mask and
+    a skipped_mask bit and were not touched (no access to an unpowered block) -> recovery, record
+    which domain;
+  - bit 6 without skipped bit 6: the audio DART was locked at entry or the TLB invalidate timed
+    out. m1n1 leaves a locked DART exactly as found and the plan continues; that is the correct
+    behaviour (locking is the boot firmware's decision, the later actions do not use the DART,
+    and AppleAudio's dart.c refuses the device on CONFIG.LOCK). The series stops before H0: no
+    DMA model for a locked DART;
   - bit 14/15 = route registration refused (capacity or vINTID) -> recovery, record;
-  - `HV: audio platform disabled (flags=3 failure=6 ...)` = the codec's function-reset is not nub
-    GPIO 11 -> nothing written; record;
-  - any other bit -> recovery, record which domain;
+  - any other bit -> recovery, record (A1 continues after an action failure; it is a diagnostic
+    step, and only the plan validation stops everything);
   - hang -> recovery.
 
 ## AUDIO-H0 — ACPI device only
 - WHY: (1) MUAUD004 differs from MUCPCWIFI001 only by Device AUDI (iasl diff), so Wi-Fi, AGX and
   SMC nodes are unchanged; (2) the AUDI interrupts are the registry GSIVs 963/964 (contract test
   against the registry); (3) no driver binds APPL0006 yet.
-- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 9b705c0a; no package.
+- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 c46cdc0f; no package.
 - Expected:
   - `ACPI\APPL0006\0` present with Code 28;
   - its resources list IRQs 963 and 964, level;
@@ -161,7 +190,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - installed package = 0.1.11.0, sys 87952cf4 (mixer ceiling -20 dB, ramp from mute; AUDIT_0.1.x.md §2);
 - Windows endpoint volume set to 50 % beforehand;
 - the operator holds the headphones a few cm OFF the ear for the first second;
-- the speakers cannot sound (A1 log showed `SDZ(pin 181)=0`, no speaker code in the driver).
+- the speakers cannot sound (A1 log showed the SDZ word with bits [6:0] = 0x02, no speaker code in the driver).
 
 The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before the Windows volume.
 - WHY: (1) H1 passed (device + endpoint up); (2) DART stream 2 encodings and enable plan match m1n1
