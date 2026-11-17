@@ -256,6 +256,60 @@ nothing prevents it either.
   - H1/H2 still pass.
   Recovery: the A1 macho of tonight.
 
+## 5b. P3 proposal: speaker circuit, TX and V/I sense DMA (offline design; later step)
+
+### Sources read
+
+- Asahi `sound/soc/apple/macaudio.c`:
+  - FE links: the Secondary FE at bclk_ratio 256 for the speakers; "Speaker Sense" is capture-only,
+    `SND_SOC_DAIFMT_CBP_CFP | GATED | IB_IF`, with `snd_soc_dai_set_tdm_slot(cpu, 0, 0xffff, 16, 16)`;
+  - the codec TDM slot assignment: the i-th codec gets the i-th set bit of the link mask;
+  - "sense stream will not return data while playback is inactive".
+- Asahi `sound/soc/apple/mca.c`:
+  - `mca_fe_prepare` for a clock-consumer FE: `SYNCGEN_MCLK_SEL = port + 7`, with port = the first
+    port of the FE's port mask; then SYNCGEN enable;
+  - `mca_configure_serdes`: RX takes 16 slots x 16 bit, the mask cropped to the channel count, and the
+    port mask;
+  - `mca_be_startup` / `mca_be_prepare`: with a consumer FE the BE port gets no clock or data
+    selection of its own; the providing FE (speaker playback) drives the port clocks;
+  - `mca_fe_early_trigger`: the SERDES reset/resync sequence.
+- speakersafetyd `j313.conf` (D7): 4 channels, I/V = 0/1 left, 2/3 right.
+- `config/j313-audio.json`: speakers on FE cluster 1, ports 0+1, sense FE cluster 2, bclk 256,
+  slot width 32.
+
+### What P3 adds to AppleAudio (all behind the flag; the model already decides every step)
+
+| Part | Content | Owner |
+|---|---|---|
+| ACX circuit "Speakers" | render only, 2 channels, 48 kHz (the rate the protection alphas are computed for). Created only when the speaker model is enabled, so with the switch at 0 the endpoint does not exist. | circuit.c (new speaker circuit) |
+| TX link (`AA_SA_FSM_PREPARE/START/STOP/UNPREPARE`) | FE cluster 1 as clock provider, BE ports 0+1 (TX data select = cluster 1); 8 slots x 32 bit (bclk 256); the codec slots come from the machine table; the ADMAC TX channel of cluster 1 (machine table) | executor plans, reusing `AaMcaPlanTx*` with a speaker link config |
+| Sense RX (`AA_SA_SENSE_START/STOP`) | FE cluster 2 as clock consumer: `SYNCGEN_MCLK_SEL = 0 + 7`, SYNCGEN enable; RX SERDES of 16 slots x 16 bit, mask 0xf (4 channels), port mask 0x3; the ADMAC RX channel of cluster 2; packets as a cyclic ring | new `AaMcaPlanSenseRx*` builders, host-tested against the mca.c sequence |
+| Block delivery (finding 7) | ADMAC DPC: completion count = block sequence, capture start = completion time − block duration. A work item then calls `SsSenseBlock` under SpkLock. The latency counts in the block's age. | speaker.c |
+| Forbidden-port guard | Today `AaTxAllowed` refuses the speaker ports in every TX plan. P3 lets only the speaker executor's plans address them, and only as the model's FSM actions. The headphone link keeps refusing them. | apple_audio_hw.c + test |
+
+### N3 (re-review): one common short lock for shared MCA state
+
+- The speaker model runs under SpkLock and the headphone model under LinkLock; neither waits for the
+  other.
+- MCA state that both links can touch gets one common spin lock (`McaLock`), held only for a single
+  register read-modify-write and never across a wait or an I2C operation:
+  - the MCA switch block and its DMA adapters;
+  - the NCO channels;
+  - any read-modify-write word of a port that both a headphone and a speaker cluster address.
+- **Lock order** (enforced by a static test): `SpkLock` or `LinkLock` → `I2cLock` → `McaLock`.
+  `SpkLock` and `LinkLock` are never held together.
+- The amp on I2C3 shares the codec's `I2cLock`, so a codec I2C timeout can delay an amp write. That
+  is acceptable because the safety bound does not depend on it: the m1n1 lease drops SDZ by itself.
+
+### Still open (measure, do not guess)
+
+- **16-bit DMA packing:** the DMA adapter setting for 16-bit sense samples (`mca_fe_hw_params` path).
+  To read in full before the builders are written.
+- **The sense-slot map:** I/V order and the 8-bit-unit TX slots 0/2/4/6 mapping to 16-bit channels
+  0-3. S2 measures it.
+- **The ADMAC channels** of clusters 1 and 2: from the ADT (`dma-channels` of the MCA node), recorded
+  by A0 rev 6 next to the I2C1 facts.
+
 ## 6. Differences from Asahi
 
 - Asahi splits the work between the kernel (volume lock) and speakersafetyd (model). Here both run
