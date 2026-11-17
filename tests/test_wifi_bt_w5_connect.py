@@ -414,7 +414,7 @@ class W5Connect(unittest.TestCase):
         self.assertIn('assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0', scan)
         self.assertLess(scan.index("if (mode == 1) {"), scan.index("BcmBusEscanRunEx("))
         self.assertIn("mode == 2 ? (USHORT)bcm_chanspec_20(", scan)
-        self.assertIn("work->Arg && mode != 3", scan)
+        self.assertIn("(work->Arg & 1u) && mode != 3", scan)   # 0.1.59.0
         self.assertIn("WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE)", scan)
         pt = body(MP, "static VOID WlanScanPassiveTime(")
         self.assertLess(pt.index("BCM_C_GET_SCAN_PASSIVE_TIME"), pt.index("BCM_C_SET_SCAN_PASSIVE_TIME"))
@@ -1049,6 +1049,23 @@ class W5Connect(unittest.TestCase):
         dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
         self.assertLess(dead.index("if (ones && BcmCheckGone(Ctx, 4)) {"), dead.index("Ctx->FwTrapRecValid = 1;"))
         self.assertIn('L"FwTrapRecordGone"', dead)
+
+    def test_scan_self_trigger_0159(self):
+        # 0.1.59.0: bench trigger for unattended sessions (Windows 11 24H2 gates WlanScan behind
+        # the user's location consent; WlanConnect is not gated).  Device key ScanSelfNow 1 is
+        # consumed by the live tick (cleared, then queued) and runs the same WLAN_WORK_SCAN body
+        # with no WDI side: no BSS hook, no BSS flush, no SCAN_COMPLETE, transaction 0.
+        tick = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn('if (WlanReadVar(device, L"ScanSelfNow", 1) == 1) {', tick)
+        self.assertLess(tick.index('BcmWriteReceipt(device, L"ScanSelfNow", 0);'), tick.index("WlanQueueWork(device, WLAN_WORK_SCAN, WLAN_SCAN_SELF | 1u, NULL);"))
+        sw = MP[MP.index("case WLAN_WORK_SCAN: {"):MP.index("case WLAN_WORK_FLOW: {")]
+        self.assertIn("BOOLEAN self = (work->Arg & WLAN_SCAN_SELF) != 0;", sw)
+        self.assertIn("BOOLEAN probe = (work->Arg & 1u) && mode != 3 ? TRUE : FALSE;", sw)
+        self.assertIn("bus->ScanHook = self ? NULL : WlanScanHook;", sw)
+        self.assertIn("(LONG)(self ? 0u : work->Hdr.TransactionId)", sw)
+        self.assertIn("if (!self)\n                    WlanFlushBss(device, TRUE);", sw)
+        self.assertLess(sw.index("if (!self)\n                WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE"), len(sw))
+        self.assertIn('L"WlanSelfScans"', MP)
 
 if __name__ == "__main__":
     unittest.main()

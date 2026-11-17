@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 58u
+#define WLAN_VERSION 59u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -108,6 +108,8 @@ enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_F
        WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
        WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10,
        WLAN_WORK_FWTRAP = 11 };   /* 0.1.55.0 */
+/* 0.1.59.0: WLAN_WORK_SCAN Arg bit: a bench self-scan (device key ScanSelfNow), no WDI side */
+#define WLAN_SCAN_SELF 0x80000000u
 
 /* W5 (docs/drivers/wifi-bt/W5_CONNECT.md).  Connection state, owned by the worker; the DPC
  * event hook only reads it and signals LinkEvent / queues LINKDOWN. */
@@ -258,6 +260,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ScanEndRecreateAt;
     /* 0.1.55.0: firmware traps handled on this start, scans refused while trapped, last action */
     volatile LONG FwTraps, ScanRefusedFwDead;
+    volatile LONG SelfScans;              /* 0.1.59.0 */
     ULONG FwTrapActionLast;
     /* 0.1.32.0 variant TxHoldScan: no TX post from the escan to SCAN_COMPLETE while associated;
      * frames wait in the NetAdapter packet ring (in order, bounded by it, none dropped here) */
@@ -852,6 +855,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanVarScanAssocMode", w->VarScanAssocMode);
     BcmWriteReceipt(Device, L"WlanVarRecreateAtScanEnd", w->VarRecreateAtScanEnd);   /* 0.1.54.0 workaround */
     BcmWriteReceipt(Device, L"WlanFwTraps", (ULONG)InterlockedCompareExchange(&w->FwTraps, 0, 0));   /* 0.1.55.0 */
+    BcmWriteReceipt(Device, L"WlanSelfScans", (ULONG)InterlockedCompareExchange(&w->SelfScans, 0, 0));   /* 0.1.59.0 */
     BcmWriteReceipt(Device, L"WlanScanRefusedFwDead", (ULONG)InterlockedCompareExchange(&w->ScanRefusedFwDead, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreates", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreates, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreateMs", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreateMs, 0, 0));
@@ -1806,7 +1810,10 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
              * 1 no escan, SCAN_COMPLETE with no new entries (Windows keeps its own list);
              * 2 the home channel only; 3 passive; 4 brcmf_dongle_scantime passive time */
             ULONG mode = assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0;
-            BOOLEAN probe = work->Arg && mode != 3 ? TRUE : FALSE;
+            /* 0.1.59.0: a bench self-scan runs this body with no WDI side (no BSS hook, no
+             * flush, no SCAN_COMPLETE); Arg bit 0 = probing allowed, as Windows' wantActive */
+            BOOLEAN self = (work->Arg & WLAN_SCAN_SELF) != 0;
+            BOOLEAN probe = (work->Arg & 1u) && mode != 3 ? TRUE : FALSE;
             w->VarScanAssocMode = mode;
             w->VarRecreateAtScanEnd = 0;               /* 0.1.54.0: re-read below only for an escan */
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
@@ -1826,9 +1833,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 w->ScanOneCsLast = bus->ScanOneCs;
                 w->ScanPort = work->Hdr.PortId;
                 InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */
-                InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);
+                InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)(self ? 0u : work->Hdr.TransactionId));
                 bus->ScanHookCtx = device;
-                bus->ScanHook = WlanScanHook;
+                bus->ScanHook = self ? NULL : WlanScanHook;
                 /* 0.1.32.0 variant TxHoldScan, read at each associated scan (0 = as before) */
                 w->VarTxHoldScan = assoc0 ? WlanReadVar(device, L"TxHoldScan", 1) : 0;
                 if (w->VarTxHoldScan == 1) {
@@ -1869,7 +1876,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 InterlockedExchange(&bus->ScanAbortReq, 0);  /* an abort that missed the run */
                 if (final == BCM_SCAN_FINAL_HOST_ABORT)
                     InterlockedExchange(&w->AbortScanFw, (LONG)bus->ScanAbortFwLast);
-                WlanFlushBss(device, TRUE);
+                if (!self)
+                    WlanFlushBss(device, TRUE);
                 bus->ScanOneCs = 0;
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
@@ -1893,13 +1901,16 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 if (w->TxQueue)
                     NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance posts them */
             }
-            WlanScanRecord(w, bus, assoc0, (work->Arg ? 1u : 0u) | mode << 8, final, txp0, txs0);
+            WlanScanRecord(w, bus, assoc0, (probe ? 1u : 0u) | (self ? 0x10u : 0u) | mode << 8, final, txp0, txs0);
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
-            WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE, &work->Hdr,
-                               aborted ? NDIS_STATUS_REQUEST_ABORTED
-                                       : final == 0 ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
+            if (!self)
+                WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE, &work->Hdr,
+                                   aborted ? NDIS_STATUS_REQUEST_ABORTED
+                                           : final == 0 ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
+            else
+                InterlockedIncrement(&w->SelfScans);
             break;
         }
         case WLAN_WORK_FLOW: {
@@ -2859,6 +2870,12 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
         }
         if (BcmBusFwDeadTake(bus))
             WlanQueueWork(device, WLAN_WORK_FWTRAP, 0, NULL);   /* 0.1.55.0: once per start */
+        if (WlanReadVar(device, L"ScanSelfNow", 1) == 1) {
+            /* 0.1.59.0: bench trigger (24H2 gates WlanScan behind location consent): consumed
+             * here, one self-scan on the worker, serialised with Windows' own scans */
+            BcmWriteReceipt(device, L"ScanSelfNow", 0);
+            WlanQueueWork(device, WLAN_WORK_SCAN, WLAN_SCAN_SELF | 1u, NULL);
+        }
         {
             /* 0.1.54.0: time from the scan-end re-create to the first TX_STATUS after it */
             LONG at = InterlockedCompareExchange(&w->ScanEndRecreateAt, 0, 0);

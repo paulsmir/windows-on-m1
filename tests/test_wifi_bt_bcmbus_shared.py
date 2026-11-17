@@ -106,7 +106,7 @@ class SharedBus(unittest.TestCase):
         self.assertNotIn("BCM_C_SCAN", pump)
         self.assertIn("BcmBusRequestScanAbort(BcmBusGetContext(Device));", mp)
         self.assertLess(mp.index("InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */"),
-                        mp.index("InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)work->Hdr.TransactionId);"))
+                        mp.index("InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)(self ? 0u : work->Hdr.TransactionId));"))
 
     def test_event_buffers_reposted_from_dpc_under_lock(self):
         """rev 5 change B: event buffers go back from the DPC, as brcmfmac's completion path;
