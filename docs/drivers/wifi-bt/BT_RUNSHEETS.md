@@ -1491,3 +1491,12 @@ If PrevExit is 4 after an orderly restart: stop.  That is a finding about the sh
 ### P2 — the paired mouse after a reboot (tier 3), only with Pavel's yes (R2)
 
 As before, with 0.0.18.0 and `persist --version 0.0.18.0` (plus `--clear-at-shutdown 1` if P1 confirmed B4).  The radio comes up by itself at boot, with no fn1 restart and no arm.  Reads, the click and the `Les*` split are as in the 0.0.16.0 click-timed run.
+
+**R2 decided (2026-11-17 ~21:16Z).**
+- **Owner's answer:** "Да, когда проверен" ("Yes, once it is checked").
+- **P2 (tier-3 persistent mouse run) gate:**
+  - 0.0.18.0 re-review passed;
+  - P1 PASS on the same package.
+- **Guest scripts:** they may toggle the radio and start tests unattended.
+- **Unchanged:** the order of work, P1 before P2.
+- **Still attended:** the mouse click in P2.  Only the person can wake the mouse.

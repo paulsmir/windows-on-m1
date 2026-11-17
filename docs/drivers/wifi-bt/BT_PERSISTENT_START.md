@@ -371,3 +371,14 @@ function and to M2–M5 chips, whose rows are in the chip table.
 **Not verified:**
 - `WdfDeviceGetSystemPowerAction` reports PowerActionShutdown/ShutdownReset/ShutdownOff in the D0Exit of a system shutdown (recall).  If it reports `PowerActionNone`, an orderly reboot shows PrevExit 4 or 5.  The first P1 restart measures this together with B4.
 - The order of `IRP_MJ_SHUTDOWN` versus the registry shutdown (recall: before).  If the notification's write is also lost, PrevExit is 4 after an orderly restart.  The fallback does not help then, and the next variant is a last-chance notification with a file instead of the registry.
+
+## 14. R2 decided (owner, relayed by the architect, 2026-11-17 ~21:16Z)
+
+- **Decision:** "Да, когда проверен" ("Yes, once it is checked").
+- **What it allows:** a persistent Bluetooth start at tier 3, once the package has passed cross-review and its receive-only (tier-1) persistent run.
+- **Also allowed:** guest-side scripts may toggle the Bluetooth radio and start tests without Pavel at the machine.
+- **Order of work, unchanged:**
+  1. B1–B6 fixes with the reviewer's re-check (0.0.18.0, pending);
+  2. P1, tier-1 persistent;
+  3. P2, tier 3 with the mouse.
+- **Gate:** tier and persistence stay independent in code.  The P2 gate is now "P1 PASS on the same package and the re-review passed", no longer "Pavel's yes".
