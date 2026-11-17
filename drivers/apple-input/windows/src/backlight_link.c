@@ -18,6 +18,7 @@
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, AiBacklightLinkStart)
 #pragma alloc_text(PAGE, AiBacklightLinkStop)
+#pragma alloc_text(PAGE, AiBacklightLinkCreate)
 #endif
 
 #define AI_BACKLIGHT_ACTIVITY_INTERVAL (10LL * 1000 * 1000) /* 1 s in 100 ns */
@@ -55,7 +56,8 @@ static VOID AiBacklightOpenWork(WDFWORKITEM WorkItem)
     NTSTATUS status;
 
     WdfWaitLockAcquire(context->BacklightLock, NULL);
-    if (context->BacklightTarget || context->BacklightLinkName.Length == 0) {
+    if (context->BacklightLinkStopped || context->BacklightTarget ||
+        context->BacklightLinkName.Length == 0) {
         WdfWaitLockRelease(context->BacklightLock);
         return;
     }
@@ -81,7 +83,8 @@ static VOID AiBacklightOpenWork(WDFWORKITEM WorkItem)
         return;
     }
     WdfWaitLockAcquire(context->BacklightLock, NULL);
-    if (!context->BacklightTarget) {
+    /* The link may have been stopped while the target was being opened. */
+    if (!context->BacklightLinkStopped && !context->BacklightTarget) {
         context->BacklightTarget = target;
         target = NULL;
     }
@@ -104,6 +107,10 @@ static NTSTATUS AiBacklightInterfaceChange(PVOID Notification, PVOID Ctx)
         return STATUS_SUCCESS;
     /* Opening a target from this callback can deadlock: defer it. */
     WdfWaitLockAcquire(context->BacklightLock, NULL);
+    if (context->BacklightLinkStopped) {
+        WdfWaitLockRelease(context->BacklightLock);
+        return STATUS_SUCCESS;
+    }
     length = change->SymbolicLinkName->Length;
     if (!context->BacklightTarget &&
         length <= sizeof(context->BacklightLinkBuffer)) {
@@ -216,13 +223,17 @@ const UCHAR *AiBacklightFilterKeyboard(PAI_DEVICE_CONTEXT Context,
     return Filtered;
 }
 
-NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver)
+/* AddDevice: the link's objects (children of the device).  No registration
+ * here: a WDFDEVICE cleanup callback runs after the framework cleaned up these
+ * children, so the link lives between self-managed I/O init and cleanup. */
+NTSTATUS AiBacklightLinkCreate(PAI_DEVICE_CONTEXT Context)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_WORKITEM_CONFIG work;
     NTSTATUS status;
 
     PAGED_CODE();
+    Context->BacklightLinkStopped = TRUE;   /* until AiBacklightLinkStart */
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Context->Device;
     status = WdfWaitLockCreate(&attributes, &Context->BacklightLock);
@@ -231,12 +242,21 @@ NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver)
     WDF_WORKITEM_CONFIG_INIT(&work, AiBacklightOpenWork);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Context->Device;
-    status = WdfWorkItemCreate(&work, &attributes, &Context->BacklightOpenWork);
-    if (!NT_SUCCESS(status))
-        return status;
+    return WdfWorkItemCreate(&work, &attributes, &Context->BacklightOpenWork);
+}
+
+/* EvtDeviceSelfManagedIoInit (PASSIVE): register for the backlight's device
+ * interface.  The link is optional: a failure here must not stop the keyboard. */
+NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver)
+{
+    PAGED_CODE();
+    if (!Context->BacklightLock || !Context->BacklightOpenWork)
+        return STATUS_SUCCESS;
     if (!Context->BacklightHotkeys && !Context->BacklightActivity)
         return STATUS_SUCCESS;
-    /* The link is optional: a failure here must not stop the keyboard. */
+    WdfWaitLockAcquire(Context->BacklightLock, NULL);
+    Context->BacklightLinkStopped = FALSE;
+    WdfWaitLockRelease(Context->BacklightLock);
     if (!NT_SUCCESS(IoRegisterPlugPlayNotification(
             EventCategoryDeviceInterfaceChange,
             PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
@@ -247,15 +267,22 @@ NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver)
     return STATUS_SUCCESS;
 }
 
+/* EvtDeviceSelfManagedIoCleanup (PASSIVE, children still alive): stop first so
+ * a notification or open work item still running cannot publish a new target,
+ * then unregister, flush, and close the target. */
 VOID AiBacklightLinkStop(PAI_DEVICE_CONTEXT Context)
 {
     PAGED_CODE();
+    if (!Context->BacklightLock)
+        return;
+    WdfWaitLockAcquire(Context->BacklightLock, NULL);
+    Context->BacklightLinkStopped = TRUE;
+    WdfWaitLockRelease(Context->BacklightLock);
     if (Context->BacklightNotification) {
         (VOID)IoUnregisterPlugPlayNotificationEx(Context->BacklightNotification);
         Context->BacklightNotification = NULL;
     }
     if (Context->BacklightOpenWork)
         WdfWorkItemFlush(Context->BacklightOpenWork);
-    if (Context->BacklightLock)
-        AiBacklightCloseTarget(Context);
+    AiBacklightCloseTarget(Context);
 }

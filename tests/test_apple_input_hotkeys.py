@@ -228,5 +228,39 @@ class AppleInputHotkeyTests(unittest.TestCase):
         copy = diag.index("RtlCopyMemory(output, &context->Diagnostics, snapshot_size);")
         self.assertIn("if (snapshot_size > output_length)", diag[copy - 400:copy])
 
+    def test_backlight_link_lives_between_self_managed_io_init_and_cleanup(self):
+        """Review F11 (CONFIRMED): the WDFDEVICE EvtCleanupCallback runs after the
+        framework cleaned up the device's children (lock, work item, target), so
+        the link must be registered in EvtDeviceSelfManagedIoInit and torn down
+        in EvtDeviceSelfManagedIoCleanup, never from a cleanup callback."""
+        device = (WINDOWS / "src" / "device.c").read_text()
+        link = (WINDOWS / "src" / "backlight_link.c").read_text()
+        self.assertNotIn("EvtCleanupCallback", device)
+        self.assertIn("callbacks.EvtDeviceSelfManagedIoInit = AppleInputEvtDeviceSelfManagedIoInit;", device)
+        self.assertIn("callbacks.EvtDeviceSelfManagedIoCleanup = AppleInputEvtDeviceSelfManagedIoCleanup;", device)
+        init = self.body(device, "AppleInputEvtDeviceSelfManagedIoInit")
+        cleanup = self.body(device, "AppleInputEvtDeviceSelfManagedIoCleanup")
+        self.assertIn("AiBacklightLinkStart(", init)
+        self.assertIn("AiBacklightLinkStop(", cleanup)
+        create = self.body(device, "AppleInputCreateDevice")
+        self.assertNotIn("AiBacklightLinkStart(", create)
+        self.assertIn("AiBacklightLinkCreate(", create)
+        self.assertNotIn("IoRegisterPlugPlayNotification", self.body(link, "AiBacklightLinkCreate"))
+        # A callback or work item that races the stop never opens a new target.
+        stop = self.body(link, "AiBacklightLinkStop")
+        self.assertLess(stop.index("BacklightLinkStopped = TRUE"),
+                        stop.index("IoUnregisterPlugPlayNotificationEx"))
+        work = self.body(link, "AiBacklightOpenWork")
+        self.assertGreaterEqual(work.count("BacklightLinkStopped"), 2)
+        self.assertIn("BacklightLinkStopped", self.body(link, "AiBacklightInterfaceChange"))
+
+    @staticmethod
+    def body(text, name):
+        import re
+        m = re.search(r"^[A-Za-z][^;{}]*\b" + name + r"\([^;{]*\)\s*\{", text, re.M)
+        assert m, name
+        rest = text[m.end():]
+        return rest[:rest.index("\n}\n")]
+
 if __name__ == "__main__":
     unittest.main()

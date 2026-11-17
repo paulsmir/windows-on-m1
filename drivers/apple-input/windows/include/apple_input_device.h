@@ -92,6 +92,7 @@ typedef struct _AI_DEVICE_CONTEXT {
     WDFWORKITEM BacklightOpenWork;
     WDFIOTARGET BacklightTarget;
     PVOID BacklightNotification;
+    BOOLEAN BacklightLinkStopped;   /* under BacklightLock; set before teardown */
     UNICODE_STRING BacklightLinkName;
     WCHAR BacklightLinkBuffer[AI_BACKLIGHT_LINK_CHARS];
     LONGLONG BacklightLastActivity;
@@ -171,6 +172,7 @@ VOID AiTrackpadCaptureRecord(PAI_DEVICE_CONTEXT Context, UCHAR Device,
 BOOLEAN AiTrackpadCaptureIoctl(PAI_DEVICE_CONTEXT Context,
                                WDFREQUEST Request, ULONG IoControlCode);
 #endif
+NTSTATUS AiBacklightLinkCreate(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver);
 VOID AiBacklightLinkStop(PAI_DEVICE_CONTEXT Context);
 const UCHAR *AiBacklightFilterKeyboard(PAI_DEVICE_CONTEXT Context,

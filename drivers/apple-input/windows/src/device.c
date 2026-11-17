@@ -72,9 +72,17 @@ static BOOLEAN AiReadParameterIsZero(WDFDRIVER Driver, PCWSTR Name)
     return NT_SUCCESS(status) && value == 0;
 }
 
-static VOID AppleInputEvtDeviceCleanup(WDFOBJECT Object)
+/* The keyboard-backlight link lives between these two (PASSIVE; all device
+ * children still alive in both). */
+static NTSTATUS AppleInputEvtDeviceSelfManagedIoInit(WDFDEVICE Device)
 {
-    AiBacklightLinkStop(AiGetDeviceContext((WDFDEVICE)Object));
+    return AiBacklightLinkStart(AiGetDeviceContext(Device),
+        WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)));
+}
+
+static VOID AppleInputEvtDeviceSelfManagedIoCleanup(WDFDEVICE Device)
+{
+    AiBacklightLinkStop(AiGetDeviceContext(Device));
 }
 
 NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
@@ -97,6 +105,8 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         AppleInputEvtDeviceD0EntryPostInterruptsEnabled;
     callbacks.EvtDeviceD0ExitPreInterruptsDisabled =
         AppleInputEvtDeviceD0ExitPreInterruptsDisabled;
+    callbacks.EvtDeviceSelfManagedIoInit = AppleInputEvtDeviceSelfManagedIoInit;
+    callbacks.EvtDeviceSelfManagedIoCleanup = AppleInputEvtDeviceSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
 #if AI_ENABLE_TRACKPAD_CAPTURE
@@ -109,7 +119,6 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 #endif
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, AI_DEVICE_CONTEXT);
-    attributes.EvtCleanupCallback = AppleInputEvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -147,7 +156,7 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     /* Independent of the hotkeys: the backlight's idle-off needs keyboard
      * activity even when Fn+F5/F6 are disabled. */
     context->BacklightActivity = !AiReadParameterIsZero(Driver, L"BacklightActivity");
-    status = AiBacklightLinkStart(context, WdfDriverWdmGetDriverObject(Driver));
+    status = AiBacklightLinkCreate(context);
     if (!NT_SUCCESS(status))
         return status;
 
