@@ -47,6 +47,9 @@
     <ClCompile Include="..\common\src\apple_audio_spk_model.c" />
   </ItemGroup>
   <ItemGroup>
+    <ResourceCompile Include="AppleAudio.rc" />
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="include\apple_audio_device.h" />
     <ClInclude Include="..\common\include\apple_audio_machine.h" />
     <ClInclude Include="..\common\include\apple_audio_hw.h" />

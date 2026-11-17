@@ -86,14 +86,16 @@ typedef struct _AA_CIRCUIT_CONTEXT {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_CIRCUIT_CONTEXT, AaGetCircuitContext)
 
 /* 48 kHz / 44.1 kHz, stereo, 32-bit container with 24 valid bits. */
-static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin)
+static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin, ULONG StepBase)
 {
     static const ULONG rates[] = {48000, 44100};
     ACXDATAFORMATLIST list = AcxPinGetRawDataFormatList(Pin);
     ULONG i;
 
-    if (!list)
+    if (!list) {
+        AaAddReceipt(StepBase, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     for (i = 0; i < ARRAYSIZE(rates); i++) {
         KSDATAFORMAT_WAVEFORMATEXTENSIBLE f;
         ACXDATAFORMAT fmt;
@@ -121,12 +123,8 @@ static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin)
         ACX_DATAFORMAT_CONFIG_INIT_KS(&cfg, &f);
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ParentObject = Pin;
-        status = AcxDataFormatCreate(Device, &attr, &cfg, &fmt);
-        if (!NT_SUCCESS(status))
-            return status;
-        status = AcxDataFormatListAddDataFormat(list, fmt);
-        if (!NT_SUCCESS(status))
-            return status;
+        AA_ADD_STEP(StepBase + 2 * i, AcxDataFormatCreate(Device, &attr, &cfg, &fmt));
+        AA_ADD_STEP(StepBase + 2 * i + 1, AcxDataFormatListAddDataFormat(list, fmt));
     }
     return STATUS_SUCCESS;
 }
@@ -144,21 +142,18 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(name, L"Headphones");
 
+    AaAddReceipt(101, STATUS_SUCCESS);
     init = AcxCircuitInitAllocate(Device);
-    if (!init)
+    if (!init) {
+        AaAddReceipt(101, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender);
-    status = AcxCircuitInitAssignName(init, &name);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(102, AcxCircuitInitAssignName(init, &name));
+    AA_ADD_STEP(103, AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream));
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
-    status = AcxCircuitCreate(Device, &attr, &init, &circuit);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(104, AcxCircuitCreate(Device, &attr, &init, &circuit));
     AaGetCircuitContext(circuit)->Dev = Ctx;
     AaGetCircuitContext(circuit)->Dir = AA_RT_RENDER;
 
@@ -167,10 +162,8 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     pinCfg.Type = AcxPinTypeSink;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
-    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AaAddFormats(Device, pins[0]);
+    AA_ADD_STEP(105, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]));
+    status = AaAddFormats(Device, pins[0], 110); /* steps 110-113 */
     if (!NT_SUCCESS(status))
         return status;
 
@@ -179,9 +172,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     pinCfg.Type = AcxPinTypeSource;
     pinCfg.Communication = AcxPinCommunicationNone;
     pinCfg.Category = &g_KsNodeHeadphones;
-    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(106, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]));
 
     ACX_JACK_CALLBACKS_INIT(&jackCb);
     jackCb.EvtAcxJackRetrievePresenceState = AaEvtJackPresence;
@@ -195,13 +186,12 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
-    status = AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->Jack);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(107, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->Jack));
     AaGetJackContext(Ctx->Jack)->Dev = Ctx;
 
     Ctx->RenderCircuit = circuit;
-    return AcxDeviceAddCircuit(Device, circuit);
+    AA_ADD_STEP(120, AcxDeviceAddCircuit(Device, circuit));
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
@@ -217,21 +207,18 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(name, L"HeadsetMicrophone");
 
+    AaAddReceipt(201, STATUS_SUCCESS);
     init = AcxCircuitInitAllocate(Device);
-    if (!init)
+    if (!init) {
+        AaAddReceipt(201, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     AcxCircuitInitSetCircuitType(init, AcxCircuitTypeCapture);
-    status = AcxCircuitInitAssignName(init, &name);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(202, AcxCircuitInitAssignName(init, &name));
+    AA_ADD_STEP(203, AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream));
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
-    status = AcxCircuitCreate(Device, &attr, &init, &circuit);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(204, AcxCircuitCreate(Device, &attr, &init, &circuit));
     AaGetCircuitContext(circuit)->Dev = Ctx;
     AaGetCircuitContext(circuit)->Dir = AA_RT_CAPTURE;
 
@@ -240,10 +227,8 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     pinCfg.Type = AcxPinTypeSource;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
-    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AaAddFormats(Device, pins[0]);
+    AA_ADD_STEP(205, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]));
+    status = AaAddFormats(Device, pins[0], 210); /* steps 210-213 */
     if (!NT_SUCCESS(status))
         return status;
 
@@ -252,9 +237,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     pinCfg.Type = AcxPinTypeSink;
     pinCfg.Communication = AcxPinCommunicationNone;
     pinCfg.Category = &g_KsNodeMicrophone;
-    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(206, AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]));
 
     ACX_JACK_CALLBACKS_INIT(&jackCb);
     jackCb.EvtAcxJackRetrievePresenceState = AaEvtMicJackPresence;
@@ -268,13 +251,12 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
-    status = AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->MicJack);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(207, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->MicJack));
     AaGetJackContext(Ctx->MicJack)->Dev = Ctx;
 
     Ctx->CaptureCircuit = circuit;
-    return AcxDeviceAddCircuit(Device, circuit);
+    AA_ADD_STEP(220, AcxDeviceAddCircuit(Device, circuit));
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN Pin,

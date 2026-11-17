@@ -11,7 +11,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.1.11.0
+DriverVer=11/17/2026,0.1.11.1
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -51,6 +51,12 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\AppleAudio.sys
+AddReg=AppleAudio_Service_AddReg
+
+[AppleAudio_Service_AddReg]
+; Add-path receipts (apple_audio_device.h AaAddReceipt): 0/0 = DriverEntry not yet reached.
+HKR,Parameters,AddStep,0x00010001,0
+HKR,Parameters,AddStatus,0x00010001,0
 
 [AppleAudio_Install.NT.Wdf]
 KmdfService=AppleAudio,AppleAudio_Wdf

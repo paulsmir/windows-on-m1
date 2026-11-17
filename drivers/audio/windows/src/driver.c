@@ -15,7 +15,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         return status;
 
     ACX_DRIVER_CONFIG_INIT(&acxConfig);
-    return AcxDriverInitialize(driver, &acxConfig);
+    status = AcxDriverInitialize(driver, &acxConfig);
+    AaAddReceipt(1, status); /* DriverEntry reached its end (AddStep 1, AddStatus = AcxDriverInitialize) */
+    return status;
 }
 
 NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
@@ -41,14 +43,10 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
 
     /* ACX: must run before WdfDeviceCreate (acxdevice.h, MS docs). */
     ACX_DEVICEINIT_CONFIG_INIT(&devInitConfig);
-    status = AcxDeviceInitInitialize(DeviceInit, &devInitConfig);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(10, AcxDeviceInitInitialize(DeviceInit, &devInitConfig));
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, AA_DEVICE_CONTEXT);
-    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(11, WdfDeviceCreate(&DeviceInit, &attributes, &device));
 
     ctx = AaGetDeviceContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
@@ -57,45 +55,29 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     AaModelInit(&ctx->Model);
     ctx->VolumeDbX100 = -2000; /* level request; the machine ceiling caps it (hp_max_db) */
 
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StreamLock);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->LinkLock);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->JackLock);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(12, WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock));
+    AA_ADD_STEP(13, WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StreamLock));
+    AA_ADD_STEP(14, WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->LinkLock));
+    AA_ADD_STEP(15, WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->JackLock));
     {
         WDF_WORKITEM_CONFIG wc;
         WDF_OBJECT_ATTRIBUTES wa;
         WDF_WORKITEM_CONFIG_INIT(&wc, AaFaultWork);
         WDF_OBJECT_ATTRIBUTES_INIT(&wa);
         wa.ParentObject = device;
-        status = WdfWorkItemCreate(&wc, &wa, &ctx->FaultWork);
-        if (!NT_SUCCESS(status))
-            return status;
+        AA_ADD_STEP(16, WdfWorkItemCreate(&wc, &wa, &ctx->FaultWork));
         WDF_WORKITEM_CONFIG_INIT(&wc, AaCleanupWork);
-        status = WdfWorkItemCreate(&wc, &wa, &ctx->CleanupWork);
-        if (!NT_SUCCESS(status))
-            return status;
+        AA_ADD_STEP(17, WdfWorkItemCreate(&wc, &wa, &ctx->CleanupWork));
     }
 
     ACX_DEVICE_CONFIG_INIT(&devConfig);
-    status = AcxDeviceInitialize(device, &devConfig);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(18, AcxDeviceInitialize(device, &devConfig));
 
     {
         WDF_INTERRUPT_CONFIG ic;
         WDF_INTERRUPT_CONFIG_INIT(&ic, AaAdmacIsr, AaAdmacDpc);
         ic.InterruptTranslated = NULL; /* resources bound in PrepareHardware order */
-        status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt[AA_IRQ_ADMAC]);
-        if (!NT_SUCCESS(status))
-            return status;
+        AA_ADD_STEP(19, WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt[AA_IRQ_ADMAC]));
     }
 
     {
@@ -107,19 +89,31 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
         ta.ParentObject = device;
         ta.ExecutionLevel = WdfExecutionLevelPassive;
         tc.AutomaticSerialization = FALSE;
-        status = WdfTimerCreate(&tc, &ta, &ctx->JackTimer);
-        if (!NT_SUCCESS(status))
-            return status;
+        AA_ADD_STEP(20, WdfTimerCreate(&tc, &ta, &ctx->JackTimer));
     }
 
 #ifdef AA_SPEAKER_PROTECTION
-    status = AaSpeakerCreate(device, ctx);
-    if (!NT_SUCCESS(status))
-        return status;
+    AA_ADD_STEP(21, AaSpeakerCreate(device, ctx));
 #endif
 
-    status = AaCreateRenderCircuit(device, ctx);
+    status = AaCreateRenderCircuit(device, ctx);   /* steps 100-120 */
     if (!NT_SUCCESS(status))
         return status;
-    return AaCreateCaptureCircuit(device, ctx);
+    status = AaCreateCaptureCircuit(device, ctx);  /* steps 200-220 */
+    if (NT_SUCCESS(status))
+        AaAddReceipt(999, STATUS_SUCCESS);
+    return status;
+}
+
+VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status)
+{
+    DECLARE_CONST_UNICODE_STRING(vStep, L"AddStep");
+    DECLARE_CONST_UNICODE_STRING(vStatus, L"AddStatus");
+    WDFKEY key;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignULong(key, &vStep, Step);
+    (VOID)WdfRegistryAssignULong(key, &vStatus, (ULONG)Status);
+    WdfRegistryClose(key);
 }
