@@ -57,6 +57,8 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
             raise InstallerError(f"group {name}: needs validation.state validated|not_validated and default on|off")
         if v["default"] == "on" and (v["state"] != "validated" or group["status"] != "available"):
             raise InstallerError(f"group {name}: only a validated, available group may be default-on")
+        if name.startswith("driver_") and not (group.get("component") and group.get("version")):
+            raise InstallerError(f"group {name}: a driver group names its component and version")
         if group["status"] not in ("available", "missing"):
             raise InstallerError(f"group {name}: bad status {group['status']}")
         if group["status"] == "missing" and (group["files"] or not group.get("blocker")):
@@ -68,7 +70,53 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
                 raise InstallerError(f"group {name}: bad root for {item['path']}")
             if item["root"] == "git" and not re.fullmatch(r"[0-9a-f]{40}", item.get("ref", "")):
                 raise InstallerError(f"group {name}: a git item pins a 40-hex commit ref ({item['path']})")
+    check_not_to_be_staged(data)
     return data
+
+
+def _version(text: str) -> tuple[int, ...] | None:
+    return tuple(int(x) for x in text.split(".")) if re.fullmatch(r"\d+(\.\d+)*", text or "") else None
+
+
+def denied_reason(group: dict, data: dict) -> str | None:
+    """Why a manifest group matches the not_to_be_staged list, or None."""
+    deny = data.get("not_to_be_staged") or {}
+    hashes = {e["sha256"]: e.get("path", "") for e in deny.get("files", [])}
+    text = " ".join([group.get("provenance", ""), group.get("purpose", "")] +
+                    [f["path"] for f in group.get("files", [])]).lower()
+    for item in group.get("files", []):
+        if item["sha256"] in hashes:
+            return f"{item['path']} is the superseded file {hashes[item['sha256']]}"
+    version = _version(group.get("version", ""))
+    for rule in deny.get("rules", []):
+        reason = rule.get("reason", "")
+        if "component" in rule and rule["component"] != group.get("component"):
+            continue
+        if "max_version" in rule and version is not None and version <= _version(rule["max_version"]):
+            return f"{group['component']} {group['version']} <= {rule['max_version']}: {reason}"
+        if group.get("version") in rule.get("versions", []):
+            return f"{group['component']} {group['version']}: {reason}"
+        tags = rule.get("tags", []) + ([rule["tag"]] if "tag" in rule else [])
+        for tag in tags:
+            if tag.lower() in text:
+                return f"tag {tag}: {reason}"
+        prefix = rule.get("sha256_prefix")
+        if prefix and any(f["sha256"].startswith(prefix) for f in group.get("files", [])):
+            return f"sha256 {prefix}...: {reason}"
+    return None
+
+
+def check_not_to_be_staged(data: dict) -> None:
+    deny = data.get("not_to_be_staged")
+    if not deny or not deny.get("rules"):
+        raise InstallerError("manifest has no not_to_be_staged list")
+    for entry in deny.get("files", []):
+        if not re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")):
+            raise InstallerError(f"not_to_be_staged: bad sha256 {entry}")
+    for name, group in data["groups"].items():
+        reason = denied_reason(group, data)
+        if reason:
+            raise InstallerError(f"group {name} is on the not_to_be_staged list: {reason}")
 
 
 def default_artifact_root() -> Path:

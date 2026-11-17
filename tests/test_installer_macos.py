@@ -134,6 +134,66 @@ class ManifestTests(unittest.TestCase):
             code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(("#", "rem ", "say ")))
             self.assertIsNone(re.search(r"\b(bless|bputil|kmutil|nvram|csrutil|bcdedit /set \{bootmgr\})\b", code), name)
 
+    def _refused(self, mutate):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(inst.MANIFEST_PATH.read_text())
+            mutate(data)
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(inst.InstallerError, "not_to_be_staged"):
+                inst.load_manifest(path)
+
+    def test_not_to_be_staged_list_covers_the_architect_list(self):
+        deny = inst.load_manifest()["not_to_be_staged"]
+        rules = json.dumps(deny["rules"])
+        for needle in ('"AppleAudio", "max_version": "0.1.9.0"', '"0.1.0.5", "0.1.0.6"',
+                       '"AppleBcmBt", "max_version": "0.0.11.0"', "37ad361a", "B3-09949850",
+                       "PREF-d34245a9", "6447a295", "563b9817", "MUAUD001", "MUAUD002"):
+            self.assertIn(needle, rules)
+        self.assertTrue(deny["files"])
+
+    def test_superseded_entries_are_refused(self):
+        def version(group, ver):
+            return lambda d: d["groups"][group].__setitem__("version", ver)
+        self._refused(version("driver_appleaudio", "0.1.9.0"))
+        self._refused(version("driver_applesmc_0107", "0.1.0.5"))
+        self._refused(version("driver_applesmc_0107", "0.1.0.6"))
+        self._refused(version("driver_applebcmbt", "0.0.11.0"))
+        self._refused(version("driver_applebcmbt", "0.0.6.0"))
+
+        def path_tag(tag):
+            return lambda d: d["groups"]["driver_applekbdbacklight_next"]["files"][0].__setitem__(
+                "path", f".local/handoff/{tag}/AppleKbdBacklight.inf")
+        for tag in ("PREF-d34245a9", "B3-09949850", "MUAUD002", "MUAUD001"):
+            self._refused(path_tag(tag))
+
+        def isp_build(d):
+            g = d["groups"]["driver_appleisp"]
+            g.update(status="available", files=[{"root": "artifacts", "sha256": "1" * 64,
+                     "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.sys"}])
+        self._refused(isp_build)
+
+        def denied_file(d):
+            entry = d["not_to_be_staged"]["files"][0]
+            d["groups"]["driver_appleaudio"]["files"][1]["sha256"] = entry["sha256"]
+        self._refused(denied_file)
+
+        def macho(d):
+            d["groups"]["reference_assisted_working_profile"]["files"][0]["sha256"] = "6447a295" + "0" * 56
+        self._refused(macho)
+
+    def test_current_optional_set(self):
+        g = inst.load_manifest()["groups"]
+        expect = {"driver_applebcmwlan": "0.1.44.0", "driver_applebcmbt": "0.0.12.0", "driver_appleaudio": "0.1.10.0",
+                  "driver_applesmc_0104": "0.1.0.4", "driver_applesmc_0107": "0.1.0.7",
+                  "driver_appleisp": "b143e08e", "driver_applekbdbacklight_next": "11.32.13.372",
+                  "driver_appleinput_next": "11.32.20.182"}
+        for name, version in expect.items():
+            self.assertEqual(g[name]["version"], version, name)
+            self.assertEqual((g[name]["validation"]["state"], g[name]["validation"]["default"]),
+                             ("not_validated", "off"), name)
+        self.assertEqual(g["driver_appleisp"]["status"], "missing")
+
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = json.loads(inst.MANIFEST_PATH.read_text())
