@@ -1,4 +1,4 @@
-# Decode the AppleAudio 0.1.12.3 D0 receipts (Services\AppleAudio\Parameters) after a failed or good start.
+# Decode the AppleAudio 0.1.12.3+ D0 receipts (0.1.12.5: smsta_clear = SMSTA read by the clear step, waits from QPC) (Services\AppleAudio\Parameters) after a failed or good start.
 # Read-only.  Prints the steps, the controller read-back, each I2C transfer, and the candidate it points to.
 $ErrorActionPreference = 'Stop'
 $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleAudio\Parameters'
@@ -23,7 +23,7 @@ for ($i = 0; $t -and $i -lt [Math]::Min($cnt, 12); $i++) {
     $us = [BitConverter]::ToUInt32($t, $o + 12); $st = [BitConverter]::ToUInt32($t, $o + 16); $rx = [BitConverter]::ToUInt32($t, $o + 20)
     $kind = if ($op -band 1) { 'READ ' } else { 'WRITE' }
     'XFER ' + $i + ' ' + $kind + ' addr=0x' + (($op -shr 1) -band 0x7f).ToString('x2') + ' b0=0x' + (($op -shr 8) -band 0xff).ToString('x2') +
-        ' len=' + (($op -shr 16) -band 0xff) + ' smsta_before=0x' + $sb.ToString('x8') + ' smsta_after=0x' + $sa.ToString('x8') +
+        ' len=' + (($op -shr 16) -band 0xff) + ' smsta_clear=0x' + $sb.ToString('x8') + ' smsta_after=0x' + $sa.ToString('x8') +
         ' wait_us=' + $us + ' status=0x' + $st.ToString('x8') + ' rx=0x' + $rx.ToString('x8')
 }
 # Candidate (see BEFORE_TEXTS AUDIO-H1d): bits per Linux i2c-pasemi-core.c SMSTA_*.
