@@ -333,9 +333,15 @@ static void TestI2c(void)
     const uint8_t page[2] = {0x00, 0x20}; /* CS42L83 page select 0x20 */
     const uint8_t hp[2] = {0x01, 0x0c};   /* HP_CTL (0x2001) <- mute A/B */
 
-    CHECK(AaI2cCtlValue(24000000u, 100000u) == (0x700u | 15u));
-    CHECK(AaI2cCtlValue(24000000u, 400000u) == (0x700u | 4u));
-    CHECK(AaI2cCtlValue(24000000u, 1000000u) == 0u);
+    /* CTL by controller revision (Linux i2c-pasemi-core.c pasemi_reset: MTR | MRR | UJM | clk_div, and
+     * CTL_EN = BIT(11) when hw_rev = REG_REV >= 6).  EXP2691: J313 I2C3 REV 6, CTL 0x70f without EN
+     * never ran a transfer (no XEN, 104 ms). */
+    CHECK(AaI2cCtlValue(24000000u, 100000u, 6u) == (0x800u | 0x700u | 15u));
+    CHECK(AaI2cCtlValue(24000000u, 100000u, 7u) == (0x800u | 0x700u | 15u));
+    CHECK(AaI2cCtlValue(24000000u, 100000u, 5u) == (0x700u | 15u));
+    CHECK(AaI2cCtlValue(24000000u, 100000u, 0u) == (0x700u | 15u));
+    CHECK(AaI2cCtlValue(24000000u, 400000u, 6u) == (0x800u | 0x700u | 4u));
+    CHECK(AaI2cCtlValue(24000000u, 1000000u, 6u) == 0u);
     CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, page, 2, w, 8) == 3u);
     CHECK(w[0] == 0x190u && w[1] == 0x00u && w[2] == (0x200u | 0x20u));
     CHECK(AaI2cEncodeWrite(CS42L83_I2C_ADDR, hp, 2, w, 8) == 3u && w[2] == 0x20cu);
