@@ -299,3 +299,33 @@ None of them changes a register write on the expected path.
 - The boot then reaches the stage-1 handshake: BootPhase > 0, or a `AispDiag*` snapshot with `DiagTaken` 1 if GPIO7 still times out.
 
 **LED rule:** unchanged.
+
+## 7. LED in EXP2666, EXP2675 and EXP2687
+
+**Observation in all three runs:** not observed by the operator. Pavel, 2026-11-17: "не видел горел или нет". This is not "off". EXP2666 is in E2-ANALYSIS.md, "LED (EXP2666)".
+
+**EXP2675 (0.1.1.1, diag) — driver statement, not an observation.**
+- The path is the same as EXP2666:
+  - `ps_isp_sys` (Mu `_PS0`) and `isp_set0..12` were on;
+  - `SENSOR_CLOCK_0_EN = 1` was written;
+  - the coprocessor was started;
+  - GPIO7 timed out after about 16 s;
+  - then shutdown.
+- The diag snapshot at the timeout: `AispDiagControl` 0x10, all eight GPIO 0, `AispDiagSensorClockEn` 1, the 13 ISP-local domains on, `AispDiagPsIspSys` 0x20ff.
+- Never touched: any command (no channels, so no `CH_START`), `ispsens0..3`, any PMU, I2C or non-ISP GPIO.
+- Unknown: what the firmware did during those 16 s.
+
+**EXP2687 (0.5.1.1) — driver statement, not an observation.**
+- Order in `AispHwPowerUpAndBoot`:
+  1. `AispParentPowered` (`ps_isp_sys` on through Mu `_PS0`);
+  2. `aisp_power_on` (`isp_set0..12` on);
+  3. `aisp_svc_boot` (software only);
+  4. `DapfProgram` wrote the DAPF page and its read-back refused slot 0;
+  5. shutdown.
+- `aisp_boot_firmware` was never entered, so:
+  - `SENSOR_CLOCK_0_EN` was not written;
+  - the coprocessor was not started (`CONTROL` never 0x10) and no firmware instruction ran;
+  - no command was sent.
+- Not touched: the sensor clock, the coprocessor, `ispsens0..3`, any PMU, I2C or GPIO.
+- What was powered: `ps_isp_sys` and the ISP-local domains, for the duration of the DAPF writes and the read-back.
+- This run would light the LED only if the indicator follows ISP power rather than the sensor (U7 alternative).

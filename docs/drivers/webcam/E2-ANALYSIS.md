@@ -171,3 +171,24 @@ A faster falsifier would be one boot of the existing `b-camdapf` m1n1 image with
 
 - that image (`m1n1-int-628318e7-camdapf.macho`, `.local/experiments/m1n1-integration/artifact`) is built from integration commit 628318e7, not the u-bench line, so it changes more than the DAPF;
 - it changes the m1n1 variable, so it is the architect's call.
+
+## LED (EXP2666)
+
+**Observation:** not observed by the operator. Pavel, 2026-11-17: "не видел горел или нет". This is not "off".
+
+**Driver statement, not an observation.** Source: the stage-1 path at 64fbc53a, `AispHwPowerUpAndBoot` → `aisp_boot_firmware`.
+
+What the driver touched:
+- Mu `_PS0` raised `ps_isp_sys`.
+- The driver turned on the ISP-local domains `isp_set0..12` (`aisp_power_on`).
+- It wrote `SENSOR_CLOCK_0_EN = 1`.
+- It reset and started the ISP coprocessor (`CONTROL` 0 → 0x10).
+- It waited about 16 s for GPIO7, then shut down: `CONTROL = 0` and the domains off.
+
+What the driver never touched:
+- any command: the command channels exist only after the stage-1 answer, so no `CH_START` and no sensor query was possible;
+- the PMGR sensor domains `ispsens0..3` (main PMGR +0x180..+0x198);
+- any GPIO or pin outside the ISP's own eight GPIO mailbox registers;
+- any PMU or I2C.
+
+What the driver cannot state: what the firmware itself did on the coprocessor during those 16 s. The firmware owns the sensor supplies, reset and I2C (DESIGN.md §2.5).
