@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -32,7 +32,7 @@ Next: A1 -> H0 -> H1 -> H2 with Pavel, audio last in the evening order.
 **Recovery for every sheet:** the Wi-Fi profile pair (f22f2186 + fd94b781). With AppleAudio
 installed, first `pnputil /disable-device "ACPI\APPL0006\0"`, then
 `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2**: the
+**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2 or 3ed910f0** (audplat-fnset: the same A1 commits on the reviewed ECAM function-set filter revision): the
 driver's first I2C or DART access would hit unpowered MMIO.
 **Operator card for the evening:** `OPERATOR-CARD.md`. **H1/H2 self-check against the built
 driver:** `H1H2-SELFCHECK.md`.
@@ -279,7 +279,9 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   pair).
 
 ## AUDIO-H1s-2 — start with the I2C controller enabled, unattended (rev 18h)
-- Same boot as H1s/H1d (m1n1 e0b245a2 + Mu MUAUD004). Package **0.1.12.4** `drv-audio-pkg-9d879e5b` (audio/h1-pkg
+- Boot: m1n1 **audplat-fnset 3ed910f0** (= the A1 commits on the reviewed ECAM function-set filter revision; per the m1n1
+  line it differs from e0b245a2 only in the two ECAM objects, and its flag-off sibling reproduces e0b245a2) + Mu MUAUD004,
+  so the device start should no longer trap the Wi-Fi firmware (EXP2689); still record the Wi-Fi trap flags. Package **0.1.12.4** `drv-audio-pkg-9d879e5b` (audio/h1-pkg
   9d879e5b = 0.1.12.3 + CTL_EN for I2C REV >= 6 only): sys cf98caf844484ac69ada0b2fa1b48244a04fb087d8a408499c09e6078833c074,
   inf d670e863a0803c7b6be3da869c480d73e6b21009fcedff7044a05bc43e4ba708, cat 8a7168bd321a50a526c35add6b3c5817337b253cca63087239409b7c3b5d9e06
   (FileVersion 0.1.12.4, signer 35F48BAE); addpath-gate.ps1 b0126eb3..., d0-receipt-decode.ps1 211bb8a5... in the same directory.
@@ -433,7 +435,7 @@ No PMGR, clock, MCA, ADMAC or DART access on this path (PMGR/muxes/DART stream o
 ### 4. Before leaving the audio boot
 - `pnputil /disable-device "ACPI\APPL0006\0"`; `pnputil /delete-driver <oemNN> /uninstall /force`;
   `pnputil /enum-drivers` shows no appleaudio.inf. The gate's software devnode is removed by the script.
-- **Rule (restated): never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2.** Without
+- **Rule (restated): never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2 or 3ed910f0.** Without
   A1's power domains the first I2C access in D0Entry reaches unpowered MMIO.
 
 ## AUDIO-H1 — AppleAudio 0.1.12.1 installed, no stream, jack detection
