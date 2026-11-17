@@ -38,6 +38,8 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDeviceD0Exit = AppleSmcEvtD0Exit;
     pnp.EvtDeviceSelfManagedIoInit = AppleSmcEvtSelfManagedIoInit;
     pnp.EvtDeviceSelfManagedIoCleanup = AppleSmcEvtSelfManagedIoCleanup;
+    pnp.EvtDeviceSelfManagedIoSuspend = AppleSmcEvtSelfManagedIoSuspend;
+    pnp.EvtDeviceSelfManagedIoRestart = AppleSmcEvtSelfManagedIoRestart;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLESMC_DEVICE);
@@ -191,6 +193,25 @@ VOID AppleSmcEvtSelfManagedIoCleanup(WDFDEVICE Device)
     AppleSmcBatteryUnregister(ctx);
 }
 
+/* No SMC traffic while the device is out of D0 (the RTKit session is quiesced). */
+_Use_decl_annotations_
+NTSTATUS AppleSmcEvtSelfManagedIoSuspend(WDFDEVICE Device)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    ctx->PollStop = TRUE;
+    WdfTimerStop(ctx->PollTimer, TRUE);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AppleSmcEvtSelfManagedIoRestart(WDFDEVICE Device)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    ctx->PollStop = FALSE;
+    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_POLL_MS));
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
 {
@@ -198,7 +219,8 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
     BOOLEAN notify;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks between polls */
+    if (ctx->Client.rtk.phase == RTK_READY)
+        smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks between polls */
     notify = AppleSmcBatteryRefreshLocked(ctx);
     WdfWaitLockRelease(ctx->Lock);
 
