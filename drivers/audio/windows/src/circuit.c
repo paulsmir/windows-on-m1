@@ -462,6 +462,7 @@ static VOID AaEvtStreamCleanup(WDFOBJECT Object)
         WdfSpinLockAcquire(dev->StreamLock);
         st->CleanupId = sc->Id;
         st->CleanupPending = TRUE;
+        InterlockedIncrement(&dev->CleanupDeferred); /* receipt: H3 settles the cleanup IRQL */
         WdfSpinLockRelease(dev->StreamLock);
         WdfWorkItemEnqueue(dev->CleanupWork);
     }

@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "apple_audio_dev_model.h"
 
 static int g_fail;
@@ -288,6 +289,16 @@ int main(void)
     }
     printf("model states %u transitions %u\n", g_count, transitions);
     CHECK(g_count > 1000u);
+
+    /* ModelState receipt layout (AUDIO-H3 decodes these bytes): all uint8_t, no padding. */
+    CHECK(sizeof(struct aa_dev_model) == 9u + AA_RT_DIRS * 18u && sizeof(struct aa_dir_model) == 18u);
+    CHECK(offsetof(struct aa_dev_model, power) == 3u && offsetof(struct aa_dev_model, dart_on) == 6u &&
+          offsetof(struct aa_dev_model, mixer_muted) == 7u && offsetof(struct aa_dev_model, d) == 9u);
+    CHECK(offsetof(struct aa_dir_model, fsm) == 0u && sizeof(struct aa_stream_fsm) == 7u &&
+          offsetof(struct aa_dir_model, pk_mapped) == 13u && offsetof(struct aa_dir_model, dmarun) == 15u &&
+          offsetof(struct aa_dir_model, restore_failed) == 17u);
+    CHECK(AA_ME_D0_ENTRY == 2 && AA_ME_POST_IRQ == 3 && AA_ME_PRE_IRQ == 4 && AA_ME_D0_EXIT == 5 &&
+          AA_ME_CLEANUP == 13 && AA_ME_COUNT == 16);
 
     /* Named sequences. */
     {

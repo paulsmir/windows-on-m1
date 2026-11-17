@@ -259,6 +259,19 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         reader = self._section(hp, "static VOID AaJackRead", "/*\n * Jack poll timer")
         self.assertIn("Ctx->Model.res && Ctx->Model.hw_ok", reader)  # no codec access outside D0
 
+    def test_h3_receipts_exist(self):
+        # AUDIO-H3 reads these: per-event counts (PostInterruptsEnabled per D0 entry), model
+        # state bytes, deferred-cleanup count (cleanup IRQL).
+        hp = self._hp()
+        for v in ("ModelEvents", "ModelState", "CleanupDeferred"):
+            self.assertIn('L"%s"' % v, hp)
+        submit = self._section(hp, "NTSTATUS AaModelSubmit", "/* Passive follow-up of an ADMAC")
+        self.assertIn("ModelReceiptLocked(Ctx)", submit)
+        self.assertIn("AA_ME_POST_IRQ", submit)
+        circ = (WIN / "src" / "circuit.c").read_text()
+        clean = self._section(circ, "static VOID AaEvtStreamCleanup", "VOID AaCleanupWork")
+        self.assertIn("InterlockedIncrement(&dev->CleanupDeferred)", clean)
+
     def test_failed_restore_writes_a_receipt(self):
         hp = self._hp()
         execute = self._section(hp, "static NTSTATUS Execute", "/* LinkLock held: executes the model")

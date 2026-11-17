@@ -385,6 +385,29 @@ static NTSTATUS ModelEventLocked(PAA_DEVICE_CONTEXT Ctx, enum aa_model_event Kin
     return status;
 }
 
+/*
+ * Receipt for the sleep/resume sheet (AUDIO-H3), written at power and cleanup
+ * events (PASSIVE, LinkLock held) under Device Parameters:
+ *   ModelEvents     REG_BINARY ULONG[AA_ME_COUNT], accepted events by enum aa_model_event
+ *   ModelState      REG_BINARY struct aa_dev_model (byte layout pinned by the host test)
+ *   CleanupDeferred REG_DWORD  stream cleanups that ran above PASSIVE_LEVEL
+ */
+static VOID ModelReceiptLocked(PAA_DEVICE_CONTEXT Ctx)
+{
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(vEv, L"ModelEvents");
+    DECLARE_CONST_UNICODE_STRING(vSt, L"ModelState");
+    DECLARE_CONST_UNICODE_STRING(vCd, L"CleanupDeferred");
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &vEv, REG_BINARY, sizeof(Ctx->ModelEventCount), Ctx->ModelEventCount);
+    (VOID)WdfRegistryAssignValue(key, &vSt, REG_BINARY, sizeof(Ctx->Model), &Ctx->Model);
+    (VOID)WdfRegistryAssignULong(key, &vCd, (ULONG)Ctx->CleanupDeferred);
+    WdfRegistryClose(key);
+}
+
 /* The one entry point for every callback.  PASSIVE_LEVEL. */
 NTSTATUS AaModelSubmit(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_model_event Kind, _In_ enum aa_rt_dir Dir,
                        _In_ ULONG Id)
@@ -402,6 +425,11 @@ NTSTATUS AaModelSubmit(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_model_event Kin
         Ctx->Strm[Dir].LastCompletionQpc = 0;
     }
     status = ModelEventLocked(Ctx, Kind, Dir, Id);
+    if (status != STATUS_INVALID_DEVICE_STATE && status != STATUS_DEVICE_BUSY && (ULONG)Kind < AA_ME_COUNT)
+        Ctx->ModelEventCount[Kind]++;
+    if (Kind == AA_ME_D0_ENTRY || Kind == AA_ME_POST_IRQ || Kind == AA_ME_PRE_IRQ || Kind == AA_ME_D0_EXIT ||
+        Kind == AA_ME_CLEANUP || Kind == AA_ME_PREPARE_HW)
+        ModelReceiptLocked(Ctx);
     if (Kind == AA_ME_RUN && !NT_SUCCESS(status)) {
         /* ACX keeps the stream in PAUSE when Run fails: follow it, so a later
          * power cycle cannot start a stream ACX believes paused. */

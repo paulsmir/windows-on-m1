@@ -114,6 +114,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFWAITLOCK LinkLock;     /* link users, headset detection */
     ULONG LinkUsers;          /* bit per enum aa_rt_dir (logical; kept across Dx) */
     struct aa_dev_model Model; /* the only stream/power/DMA state (LinkLock) */
+    ULONG ModelEventCount[AA_ME_COUNT]; /* receipt ModelEvents (accepted events, LinkLock) */
+    volatile LONG CleanupDeferred;      /* receipt CleanupDeferred: cleanups that ran above PASSIVE */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
     BOOLEAN JackPollEnabled;
     WDFWORKITEM FaultWork;    /* passive follow-up of an ADMAC error (mute + receipt) */
