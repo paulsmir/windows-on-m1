@@ -14,6 +14,11 @@ MSGBUF_C = (W / "common/bcm_msgbuf.c").read_text()
 PROBE_SRC = (W / "windows/probe/AppleBcmProbe.c").read_text()
 
 
+# 0.1.41.0: the link event set moved to file scope (also used to count other events)
+_ls = BUS.index("static const uint32_t BcmLinkEventSet[16] = {")
+LINKSET = BUS[_ls:BUS.index("};", _ls) + 2]
+
+
 def body(src, sig):
     i = src.index(sig)
     return src[i:src.index("\n}\n", i)]
@@ -101,7 +106,7 @@ class W5Connect(unittest.TestCase):
         # 0.1.18.0: roam events are only reported (event mask -> trace); no driver code acts on
         # one, and the firmware's roam engine is off (BcmBusRoamOff)
         self.assertNotIn("BCM_E_ROAM", MP)
-        le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
         self.assertEqual(BUS.count("BCM_E_ROAM"), le.count("BCM_E_ROAM"))
 
     def test_rx_hold_until_association_result(self):
@@ -237,7 +242,7 @@ class W5Connect(unittest.TestCase):
         self.assertLess(up.index("BcmBusScanPrepare("), up.index("BcmBusRoamOff(Device, bus);"))
         self.assertEqual(MP.count("BcmBusRoamOff("), 1)
         # roam events are reported, not acted on: only traced, plus a chanspec re-read
-        le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
         for e in ("BCM_E_ROAM,", "BCM_E_PRUNE", "BCM_E_BCNLOST_MSG", "BCM_E_ROAM_PREP", "BCM_E_ROAM_START", "BCM_E_PSK_SUP"):
             self.assertIn(e, le)
         hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
@@ -592,6 +597,25 @@ class W5Connect(unittest.TestCase):
             self.assertIn(f'L"{r}"', BUS)
         self.assertIn("int bcm_rsnap_exit_due(", MSGBUF_C)
 
+    def test_dialect_keys_0141_default_off(self):
+        # 0.1.41.0 (WIFI-T2-NEWER-DIALECT (b) (c) (e)): one Parameters key each, max 1, read at
+        # device start; host_cap bits only through bcm_mb_host_cap_extra (the macOS gates);
+        # the macOS event set only with event_msgs_ext; receipts echo the live values.
+        for k in ("PktTxStatus", "DsInbandDw", "EventMaskMac"):
+            self.assertIn(f'BcmParamDword(WdfDeviceGetDriver(Device), L"{k}", 1);', BUS)
+            self.assertIn(f'BcmWriteReceipt(Device, L"{k}", Ctx->', BUS)
+        self.assertIn("bcm_mb_host_cap_extra(bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits),", BUS)
+        self.assertNotIn("BCM_HOSTCAP_PKT_TXSTATUS", BUS)       # never set directly
+        self.assertNotIn("BCM_HOSTCAP_DS_INBAND_DW", BUS)
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
+        self.assertIn("if (Ctx->EventMaskMac == 1 && Ctx->EventMsgsExt) {", le)
+        self.assertIn("bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 16);", le)
+        for r in ("HostCapRefused", "ShFlagsFw", "EventMaskMacUsed", "TxStatusTailNz", "TxStatusTailLast",
+                  "EventsOther", "EventsOtherLast"):
+            self.assertIn(f'L"{r}"', BUS)
+        # pkt lifetime is not a key: macOS writes it only for packets with a deadline
+        self.assertNotIn('L"PktLifetime"', BUS)
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen
@@ -608,7 +632,7 @@ class W5Connect(unittest.TestCase):
         self.assertGreater(d6, keys.index("switch (bcm_key_outcome("))   # D6 after the counters
 
     def test_link_events_receive_only(self):
-        le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
+        le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
             self.assertIn(e, le)
         self.assertNotIn("BCM_C_SET_SSID", le)

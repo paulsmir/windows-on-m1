@@ -563,3 +563,41 @@ uint32_t bcm_rsnap_frozen(const bcm_rsnap *s)
     return mask;
 }
 
+uint32_t bcm_mb_host_cap_extra(uint32_t cap, uint32_t sh_flags, uint32_t sh_flags2,
+                               uint32_t key_pkt_txstatus, uint32_t key_ds_inband,
+                               uint32_t *refused)
+{
+    uint32_t no = 0;
+    if (key_pkt_txstatus == 1u) {
+        if ((sh_flags & BCM_SH_VERSION_MASK) >= 7u && (sh_flags2 & BCM_SH2_PKT_TXSTATUS))
+            cap |= BCM_HOSTCAP_PKT_TXSTATUS;
+        else
+            no |= BCM_HOSTCAP_PKT_TXSTATUS;
+    }
+    if (key_ds_inband == 1u) {
+        if (sh_flags & BCM_SH_INBAND_DS)
+            cap |= BCM_HOSTCAP_DS_NO_OOB_DW | BCM_HOSTCAP_DS_INBAND_DW;
+        else
+            no |= BCM_HOSTCAP_DS_INBAND_DW;
+    }
+    if (refused)
+        *refused = no;
+    return cap;
+}
+
+int bcm_mb_txstatus_tail(const uint8_t *item, uint32_t item_size, uint32_t *lo)
+{
+    uint32_t i;
+    int nz = 0;
+    if (lo)
+        *lo = 0;
+    if (!item || item_size < 24u)
+        return 0;
+    for (i = 16u; i < 24u; i++)
+        if (item[i])
+            nz = 1;
+    if (lo)
+        *lo = (uint32_t)item[16] | (uint32_t)item[17] << 8 | (uint32_t)item[18] << 16 | (uint32_t)item[19] << 24;
+    return nz;
+}
+

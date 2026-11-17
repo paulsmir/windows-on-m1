@@ -64,6 +64,15 @@ size_t bcm_escan_build_list(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_
 /* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
  * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */
 size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n);
+/* 0.1.41.0 (WIFI-T2-NEWER-DIALECT (e)): the macOS event set, every addEventBit site of
+ * AppleBCMWLANCore::configureDefaultEvents (56 events, feature-flag-gated ones included), and
+ * the macOS event_msgs_ext SET form (writeEventBitField): {ver 1, cmd 3, len 33, 0} and a
+ * 64-byte mask body (events < 224).  Returns 68, or 0 on a bad argument / event. */
+#define BCM_EVENT_MASK_MAC_N     56u
+#define BCM_EVENT_MASK_MAC_LEN   33u
+#define BCM_EVENT_MASK_MAC_BODY  64u
+extern const uint32_t bcm_event_mask_mac[BCM_EVENT_MASK_MAC_N];
+size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events, size_t n);
 
 typedef struct bcm_event {
     uint16_t ethertype;         /* recorded, not required (ETH_P_LINK_CTL not in the tree) */

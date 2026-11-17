@@ -429,6 +429,25 @@ int main(void)
         }
         assert(bcm_escan_build_list(lp, sizeof(lp), 2, 1, 1, cs, 0x10000u) == 0);   /* count mask */
     }
+    /* 0.1.41.0: the macOS event set and event_msgs_ext form */
+    {
+        uint8_t m[80];
+        uint32_t i, j, bad = 300;
+        assert(BCM_EVENT_MASK_MAC_N == 56u);
+        for (i = 0; i < BCM_EVENT_MASK_MAC_N; i++)
+            for (j = i + 1; j < BCM_EVENT_MASK_MAC_N; j++)
+                assert(bcm_event_mask_mac[i] != bcm_event_mask_mac[j]);
+        assert(bcm_event_mask_build_mac(m, sizeof(m), bcm_event_mask_mac, BCM_EVENT_MASK_MAC_N) == 68u);
+        assert(m[0] == 1 && m[1] == 3 && m[2] == 33 && m[3] == 0);
+        assert(m[4 + 0] & 1u);                    /* SET_SSID 0 */
+        assert(m[4 + 220 / 8] & (1u << (220 % 8)));
+        assert(!(m[4 + 5 / 8] & (1u << 5)));      /* DEAUTH 5: not in the macOS set */
+        for (i = 4u + 28u; i < 68u; i++)
+            assert(m[i] == 0);
+        assert(bcm_event_mask_build_mac(m, 67, bcm_event_mask_mac, 1) == 0);
+        assert(bcm_event_mask_build_mac(m, sizeof(m), &bad, 1) == 0);
+    }
+
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

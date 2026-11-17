@@ -320,6 +320,23 @@ void bcm_rsnap_store(bcm_rsnap *s, uint32_t point, uint32_t ms, uint32_t chan,
                      const uint32_t e[BCM_RSNAP_RINGS][2]);
 uint32_t bcm_rsnap_frozen(const bcm_rsnap *s);
 
+/* 0.1.41.0 dialect, macOS createFirmwarePCIeIPC (WIFI-T2-NEWER-DIALECT (b), (c)).
+ * PKT_TXSTATUS 0x400000: macOS sets it when the shared version is >= 7 and flags2 bit 8
+ * (0x100) is set.  DS_INBAND_DW 0x2000 (next to DS_NO_OOB_DW 0x1000, which we already set):
+ * macOS sets the pair when the shared flags carry bit 30 (0x40000000, inband DS supported)
+ * and no boot-arg forces out-of-band wake.  host_cap_extra adds a bit only when its key is
+ * 1 and the firmware's gate holds; *refused gets the asked bits whose gate failed. */
+#define BCM_HOSTCAP_DS_INBAND_DW    0x00002000u
+#define BCM_HOSTCAP_PKT_TXSTATUS    0x00400000u
+#define BCM_SH_INBAND_DS            0x40000000u
+#define BCM_SH2_PKT_TXSTATUS        0x00000100u
+uint32_t bcm_mb_host_cap_extra(uint32_t cap, uint32_t sh_flags, uint32_t sh_flags2,
+                               uint32_t key_pkt_txstatus, uint32_t key_ds_inband,
+                               uint32_t *refused);
+/* 0.1.41.0: the v7 TX status item is 24 bytes; we decode bytes 0..15.  tail_nonzero: 1 when
+ * any of bytes 16..23 is non-zero (what PKT_TXSTATUS may fill); *lo gets bytes 16..19. */
+int bcm_mb_txstatus_tail(const uint8_t *item, uint32_t item_size, uint32_t *lo);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

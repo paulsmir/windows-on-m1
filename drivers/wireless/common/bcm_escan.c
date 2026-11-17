@@ -386,3 +386,26 @@ int bcm_scan_sm_event(bcm_scan_sm *sm, uint32_t status, const uint8_t *data, siz
         sm->abort_ends++;
     return BCM_SCAN_EV_END;
 }
+
+const uint32_t bcm_event_mask_mac[BCM_EVENT_MASK_MAC_N] = {
+    0, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 16, 17, 19, 23, 26, 32, 33, 37, 41, 46, 47, 52, 54, 60, 69,
+    70, 75, 80, 83, 103, 104, 109, 126, 150, 152, 171, 172, 180, 183, 186, 187, 188, 189, 190, 191,
+    193, 197, 199, 200, 201, 203, 207, 209, 212, 220};
+
+size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events, size_t n)
+{
+    size_t i;
+    if (!out || cap < 4u + BCM_EVENT_MASK_MAC_BODY || (n && !events))
+        return 0;
+    memset(out, 0, 4u + BCM_EVENT_MASK_MAC_BODY);
+    out[0] = BCM_EVENTMSGS_VER;
+    out[1] = BCM_EVENTMSGS_SET_MASK;
+    out[2] = BCM_EVENT_MASK_MAC_LEN;
+    for (i = 0; i < n; i++) {
+        if (events[i] >= 8u * 28u)
+            return 0;
+        out[4u + events[i] / 8u] |= (uint8_t)(1u << (events[i] % 8u));
+    }
+    return 4u + BCM_EVENT_MASK_MAC_BODY;
+}
+

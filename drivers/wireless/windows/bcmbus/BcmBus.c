@@ -1158,6 +1158,22 @@ static VOID BcmEvHist(_In_ PBCM_BUS Ctx, _In_ ULONG Type)
     InterlockedIncrement(&Ctx->EvTypeHist[Type < BCM_EV_HIST - 1u ? Type : BCM_EV_HIST - 1u]);
 }
 
+/* the link event set (BcmBusLinkEvents); 0.1.41.0: events outside it are counted when
+ * EventMaskMac adds the macOS set */
+static const uint32_t BcmLinkEventSet[16] = {BCM_E_IF, BCM_E_ESCAN_RESULT, BCM_E_SET_SSID, BCM_E_AUTH, BCM_E_DEAUTH,
+                                           BCM_E_DEAUTH_IND, BCM_E_ASSOC, BCM_E_REASSOC, BCM_E_DISASSOC_IND, BCM_E_LINK,
+                                           BCM_E_ROAM, BCM_E_PRUNE, BCM_E_BCNLOST_MSG, BCM_E_ROAM_PREP,
+                                           BCM_E_ROAM_START, BCM_E_PSK_SUP};
+
+static int bcm_event_is_link_set(uint32_t t)
+{
+    ULONG k;
+    for (k = 0; k < 16u; k++)
+        if (BcmLinkEventSet[k] == t)
+            return 1;
+    return 0;
+}
+
 static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *Buf, _In_ ULONG Len)
 {
     bcm_event ev;
@@ -1188,6 +1204,10 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     }
     if (!Ctx->ScanEtherType)
         Ctx->ScanEtherType = ev.ethertype;
+    if (Ctx->EventMaskMac == 1 && !bcm_event_is_link_set(ev.event_type)) {
+        InterlockedIncrement(&Ctx->EvOther);                 /* 0.1.41.0: an event only macOS asks for */
+        InterlockedExchange(&Ctx->EvOtherLast, (LONG)ev.event_type);
+    }
     if (Ctx->EventHook)
         Ctx->EventHook(Ctx->EventHookCtx, &ev);
     if (ev.event_type != BCM_E_ESCAN_RESULT)
@@ -1507,6 +1527,13 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
             InterlockedExchange(&Ctx->DataOtherTypeLast, (LONG)d.msgtype);
         }
         if (d.msgtype == BCM_MSG_TX_STATUS) {
+            uint32_t tl = 0;                                     /* 0.1.41.0: v7 tail (receipt) */
+            if (bcm_mb_txstatus_tail(Ctx->CbVa + bcm_mb_ring_read_slot(r), r->item_size, &tl)) {
+                InterlockedIncrement(&Ctx->TxsTailNz);
+                InterlockedExchange(&Ctx->TxsTailLast, (LONG)tl);
+            }
+        }
+        if (d.msgtype == BCM_MSG_TX_STATUS) {
             void *pkt = NULL;
             KIRQL irql;
             int rc;
@@ -1813,15 +1840,29 @@ static VOID BcmScrubIoctlBuffers(_In_ PBCM_BUS Ctx)
 NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     /* 0.1.18.0: plus ROAM, PRUNE, BCNLOST_MSG, ROAM_PREP, ROAM_START, PSK_SUP (trace only) */
-    static const uint32_t events[16] = {BCM_E_IF, BCM_E_ESCAN_RESULT, BCM_E_SET_SSID, BCM_E_AUTH, BCM_E_DEAUTH,
-                                        BCM_E_DEAUTH_IND, BCM_E_ASSOC, BCM_E_REASSOC, BCM_E_DISASSOC_IND, BCM_E_LINK,
-                                        BCM_E_ROAM, BCM_E_PRUNE, BCM_E_BCNLOST_MSG, BCM_E_ROAM_PREP,
-                                        BCM_E_ROAM_START, BCM_E_PSK_SUP};
-    UCHAR mask[4 + BCM_WCC_EVENT_MASK_LEN];
-    SIZE_T ml = bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 16);
+    const uint32_t *events = BcmLinkEventSet;
+
+    UCHAR mask[4 + BCM_EVENT_MASK_MAC_BODY];
+    uint32_t all[16 + BCM_EVENT_MASK_MAC_N];
+    SIZE_T ml;
     LONG fw = 0;
-    NTSTATUS st = ml ? BcmSetVarBuf(Ctx, Ctx->EventMsgsExt ? "event_msgs_ext" : "event_msgs", mask, (ULONG)ml, &fw)
-                     : STATUS_INVALID_PARAMETER;
+    NTSTATUS st;
+    ULONG k, mac = 0;
+    C_ASSERT(4 + BCM_EVENT_MASK_MAC_BODY >= 4 + BCM_WCC_EVENT_MASK_LEN);
+    if (Ctx->EventMaskMac == 1 && Ctx->EventMsgsExt) {
+        /* 0.1.41.0 EventMaskMac: ours plus the macOS set, in the macOS ext form */
+        for (k = 0; k < 16u; k++)
+            all[k] = events[k];
+        for (k = 0; k < BCM_EVENT_MASK_MAC_N; k++)
+            all[16 + k] = bcm_event_mask_mac[k];
+        ml = bcm_event_mask_build_mac(mask, sizeof(mask), all, 16 + BCM_EVENT_MASK_MAC_N);
+        mac = ml ? 1u : 0u;
+    } else {
+        ml = bcm_event_mask_build(mask, sizeof(mask), Ctx->EventMsgsExt ? 1 : 0, events, 16);
+    }
+    BcmWriteReceipt(Device, L"EventMaskMacUsed", Ctx->EventMaskMac == 1 ? (mac ? 1u : 2u) : 0u);  /* 2: no ext */
+    st = ml ? BcmSetVarBuf(Ctx, Ctx->EventMsgsExt ? "event_msgs_ext" : "event_msgs", mask, (ULONG)ml, &fw)
+            : STATUS_INVALID_PARAMETER;
     BcmStepReceipt(Device, L"LinkEventsWait", L"LinkEventsFw", st, fw);
     return (st == STATUS_SUCCESS && fw == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
@@ -2261,6 +2302,10 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"D2hMismatchCtrl", Ctx->Mb.ring[BCM_RING_CTRL_COMPLETE].phase_mismatch);
         BcmWriteReceipt(Device, L"D2hMismatchTx", Ctx->Mb.ring[BCM_RING_TX_COMPLETE].phase_mismatch);
         BcmWriteReceipt(Device, L"D2hMismatchRx", Ctx->Mb.ring[BCM_RING_RX_COMPLETE].phase_mismatch);
+        BcmWriteReceipt(Device, L"TxStatusTailNz", (ULONG)InterlockedCompareExchange(&Ctx->TxsTailNz, 0, 0));
+        BcmWriteReceipt(Device, L"TxStatusTailLast", (ULONG)InterlockedCompareExchange(&Ctx->TxsTailLast, 0, 0));
+        BcmWriteReceipt(Device, L"EventsOther", (ULONG)InterlockedCompareExchange(&Ctx->EvOther, 0, 0));
+        BcmWriteReceipt(Device, L"EventsOtherLast", (ULONG)InterlockedCompareExchange(&Ctx->EvOtherLast, 0, 0));
         {
             /* RingSnap {scan, home, frozen, 4 x {valid, ms, chan, 9 x {a, b}}} (bcm_rsnap) */
             ULONG rs[3 + BCM_RSNAP_POINTS * (3 + BCM_RSNAP_RINGS * 2)];
@@ -3425,10 +3470,25 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"PhaseBits", Ctx->PhaseBits);
         BcmWriteReceipt(Device, L"HdrFlagBit0", Ctx->HdrBit0);
         BcmWriteReceipt(Device, L"HdrMode", Ctx->HdrMode);
+        /* 0.1.41.0 dialect (WIFI-T2-NEWER-DIALECT (b) (c) (e)), one key per run:
+         * PktTxStatus 1 = host_cap PKT_TXSTATUS under the macOS gate (version >= 7, flags2
+         * bit 8); DsInbandDw 1 = DS_NO_OOB_DW | DS_INBAND_DW under the macOS gate (flags bit
+         * 30), host DS state machine NOT implemented (receipts only); EventMaskMac 1 = our
+         * link events plus the 56 macOS events in the macOS event_msgs_ext form */
+        Ctx->PktTxStatus = BcmParamDword(WdfDeviceGetDriver(Device), L"PktTxStatus", 1);
+        Ctx->DsInbandDw = BcmParamDword(WdfDeviceGetDriver(Device), L"DsInbandDw", 1);
+        Ctx->EventMaskMac = BcmParamDword(WdfDeviceGetDriver(Device), L"EventMaskMac", 1);
+        BcmWriteReceipt(Device, L"PktTxStatus", Ctx->PktTxStatus);
+        BcmWriteReceipt(Device, L"DsInbandDw", Ctx->DsInbandDw);
+        BcmWriteReceipt(Device, L"EventMaskMac", Ctx->EventMaskMac);
     }
     if (ver >= 6) {
-        ULONG hc = bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits);
-        BcmWriteReceipt(Device, L"ShFlags2", BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2));
+        ULONG f2 = BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2), refused = 0;
+        ULONG hc = bcm_mb_host_cap_extra(bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits),
+                                         Ctx->ShFlags, f2, Ctx->PktTxStatus, Ctx->DsInbandDw, &refused);
+        BcmWriteReceipt(Device, L"ShFlags2", f2);
+        BcmWriteReceipt(Device, L"ShFlagsFw", Ctx->ShFlags);
+        BcmWriteReceipt(Device, L"HostCapRefused", refused);   /* 0.1.41.0: a key whose gate failed */
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);
         BcmWriteReceipt(Device, L"HostCapWritten", hc);
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP2, 0);

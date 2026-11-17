@@ -472,6 +472,26 @@ int main(void)
         assert(rs.scan == 2 && !rs.p[BCM_RS_START].valid);
     }
 
+    /* 0.1.41.0: host_cap extra bits follow the macOS gates; v7 TX status tail */
+    {
+        uint32_t no = 0xffu, lo = 1;
+        uint8_t it[24];
+        assert(bcm_mb_host_cap_extra(0x1007u, 0x7u, 0x100u, 0, 0, &no) == 0x1007u && no == 0);
+        assert(bcm_mb_host_cap_extra(0x1007u, 0x7u, 0x100u, 1, 0, &no) == (0x1007u | BCM_HOSTCAP_PKT_TXSTATUS) && no == 0);
+        assert(bcm_mb_host_cap_extra(0x1006u, 0x6u, 0x100u, 1, 0, &no) == 0x1006u && no == BCM_HOSTCAP_PKT_TXSTATUS);
+        assert(bcm_mb_host_cap_extra(0x1007u, 0x7u, 0x0u, 1, 0, &no) == 0x1007u && no == BCM_HOSTCAP_PKT_TXSTATUS);
+        assert(bcm_mb_host_cap_extra(0x7u, 0x40000007u, 0, 0, 1, &no) == (0x7u | 0x3000u) && no == 0);
+        assert(bcm_mb_host_cap_extra(0x1007u, 0x7u, 0, 0, 1, &no) == 0x1007u && no == BCM_HOSTCAP_DS_INBAND_DW);
+        assert(bcm_mb_host_cap_extra(0x1007u, 0x7u, 0, 2, 2, &no) == 0x1007u && no == 0);  /* only 1 acts */
+        memset(it, 0, sizeof(it));
+        assert(bcm_mb_txstatus_tail(it, 24, &lo) == 0 && lo == 0);
+        it[23] = 1;
+        assert(bcm_mb_txstatus_tail(it, 24, &lo) == 1 && lo == 0);
+        it[16] = 0x78; it[19] = 0x12;
+        assert(bcm_mb_txstatus_tail(it, 24, &lo) == 1 && lo == 0x12000078u);
+        assert(bcm_mb_txstatus_tail(it, 16, &lo) == 0 && lo == 0);   /* pre-v7 item: no tail */
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

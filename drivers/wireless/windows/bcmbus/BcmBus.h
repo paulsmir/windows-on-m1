@@ -295,6 +295,9 @@ typedef struct BCM_BUS {
     ULONG WnmBefore;                   /* 0.1.33.0: firmware wnm read at ScanPrepare (0xffffffff none) */
     /* 0.1.40.0 dialect keys (Parameters, read at device start) and trap watch */
     ULONG PhaseBits, HdrBit0, HdrMode, TrapSeen;
+    /* 0.1.41.0 dialect keys (Parameters, read at device start; 0 = as before) */
+    ULONG PktTxStatus, DsInbandDw, EventMaskMac;
+    volatile LONG TxsTailNz, TxsTailLast, EvOther, EvOtherLast;
     ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
