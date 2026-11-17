@@ -31,6 +31,9 @@ struct smc_platform {
     void (*shmem_read)(void *ctx, smc_u64 pa, smc_u8 *buf, smc_u32 len);
     smc_u64 (*now_us)(void *ctx);
     void (*stall_us)(void *ctx, smc_u32 us);
+    /* Optional (interrupt mode): receive one message from the ISR ring instead of reading
+     * the I2A FIFO directly. Returns 1 with (m0, m1) or 0 when nothing is waiting. */
+    int (*recv)(void *ctx, smc_u64 *m0, smc_u64 *m1);
 };
 
 #define SMC_EVENT_RING 16u

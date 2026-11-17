@@ -50,6 +50,49 @@ static void StallUs(void *c, smc_u32 us)
     KeStallExecutionProcessor(us);
 }
 
+/* Interrupt mode: drain whatever the ISR has not yet taken, then pop, all under the interrupt
+ * lock so the ISR and the client never read the RECV0/RECV1 pair concurrently. */
+static int IrqRecv(void *c, smc_u64 *m0, smc_u64 *m1)
+{
+    PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)c;
+    int got;
+    WdfInterruptAcquireLock(ctx->Interrupt);
+    (void)smc_ring_drain_mbox(&ctx->Ring, ctx, MboxRead32, MboxRead64, SMC_RING_SIZE);
+    got = smc_ring_pop(&ctx->Ring, m0, m1);
+    WdfInterruptReleaseLock(ctx->Interrupt);
+    return got;
+}
+
+/* Level-triggered recv-not-empty: empty the I2A FIFO before returning (PWR4 B3). Runs at DIRQL
+ * under the interrupt lock; touches only the mailbox page and the ring. */
+_Use_decl_annotations_
+BOOLEAN AppleSmcEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(WdfInterruptGetDevice(Interrupt));
+    smc_u32 n;
+    UNREFERENCED_PARAMETER(MessageID);
+    ctx->IsrCalls++;
+    if (!ctx->Mbox)
+        return FALSE;
+    n = smc_ring_drain_mbox(&ctx->Ring, ctx, MboxRead32, MboxRead64, SMC_RING_SIZE);
+    if (n == 0) {
+        ctx->IsrSpurious++;
+        return FALSE;
+    }
+    ctx->IsrMessages += n;
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AppleSmcEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(AssociatedObject);
+    /* SMC transactions take the passive wait lock: hand over to the work item. */
+    WdfWorkItemEnqueue(ctx->EventWork);
+}
+
 _Use_decl_annotations_
 void AppleSmcPlatformInit(PAPPLESMC_DEVICE Ctx, struct smc_platform *P)
 {
@@ -60,4 +103,5 @@ void AppleSmcPlatformInit(PAPPLESMC_DEVICE Ctx, struct smc_platform *P)
     P->shmem_read = SramRead;
     P->now_us = NowUs;
     P->stall_us = StallUs;
+    P->recv = Ctx->Interrupt ? IrqRecv : NULL; /* interrupt mode: the ISR ring */
 }

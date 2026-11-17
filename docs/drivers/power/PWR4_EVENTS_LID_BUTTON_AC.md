@@ -95,6 +95,17 @@ If NTAP=1 is ever written (W1), the shutdown path must also write `NTAP=0` (Asah
 notification can arrive after the driver stopped draining the mailbox. This is part of the W1
 yes/no, not a separate write. Without W1 nothing is sent at shutdown (RUNSHEETS rev 2).
 
+## 6b. B3 implementation (2026-11-17, round 3; built, not run — run sheet PWR-E1)
+
+| Layer | What | Default |
+|---|---|---|
+| m1n1 `power/smc-irq-route` b251bc15 | `HV_SMC_IRQ_ROUTE=1`: live ADT `/arm-io/smc` `interrupts[3]` must be 403, then the level route 403 → vINTID 962 (existing mask-on-inject / unmask-at-EOI path); refused with a log line otherwise. No SMC access | off; flag-off image bit-identical to the bench `6a9c2435` |
+| Mu MUSMCIRQ001 | SMC0 = generated `J313AppleSmcIrq.asl.inc` (`--variant irq`): + `Interrupt (ResourceConsumer, Level, ActiveHigh, ExclusiveAndWake) { 962 }` under `J313_SMC_IRQ` | default DSDT = MUSMC001 |
+| AppleSmc 0.1.0.5 | interrupt object only when `_CRS` has one. ISR: drain the I2A FIFO into a 64-entry ring under the interrupt lock (the level line drops before the ISR returns) → DPC → passive work item: `smc_client_service`, event ring → `smc_event_actions`. The client's receive path pops the same ring (`smc_platform.recv`), so polled and interrupt modes share one queue (host-tested: `test_client_irq_mode`). Lid / power key: `MSLD`/`bHLD` reads per tick → `smc_buttons` (host-tested) → `GUID_DEVICE_LID` / `GUID_DEVICE_SYS_BUTTON` interfaces (reference strings `LID`/`PWRBTN`) with `IOCTL_GET_SYS_BUTTON_CAPS/EVENT` and manual wait queues | buttons only with device key `ButtonsEnabled=1` (INF does not set it) |
+
+Not implemented yet: arming the device for wake (KMDF S0-idle/Sx wake settings) and the
+`sleeping` input to `smc_buttons` (both belong to the PWR5 S0-idle step), and NTAP (W1).
+
 ## 7. WHAT IS STILL UNKNOWN
 
 - The initial NTAP value as iBoot leaves it (PWR-R1 reads it).

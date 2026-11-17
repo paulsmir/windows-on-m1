@@ -39,12 +39,15 @@
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\platform.c" />
     <ClCompile Include="src\battery.c" />
+    <ClCompile Include="src\events.c" />
     <ClCompile Include="..\common\smc_proto.c" />
     <ClCompile Include="..\common\smc_value.c" />
     <ClCompile Include="..\common\smc_battery.c" />
     <ClCompile Include="..\common\smc_events.c" />
     <ClCompile Include="..\common\smc_rtkit.c" />
     <ClCompile Include="..\common\smc_client.c" />
+    <ClCompile Include="..\common\smc_ring.c" />
+    <ClCompile Include="..\common\smc_buttons.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\applesmc_device.h" />

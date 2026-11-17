@@ -425,6 +425,23 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->RawPresent = Ctx->Raw.present;
     for (i = 0; i < SMC_BK_COUNT; i++)
         T->Raw[i] = Ctx->Raw.v[i];
+    T->InterruptPresent = Ctx->Interrupt != NULL;
+    T->IsrCalls = Ctx->IsrCalls;
+    T->IsrMessages = Ctx->IsrMessages;
+    T->IsrSpurious = Ctx->IsrSpurious;
+    T->RingDropped = Ctx->Ring.dropped;
+    T->EventsSeen = Ctx->EventsSeen;
+    T->EventsUnknown = Ctx->EventsUnknown;
+    T->ButtonsEnabled = Ctx->ButtonsEnabled;
+    T->LidPresent = Ctx->Buttons.lid_present;
+    T->PwrPresent = Ctx->Buttons.pwr_present;
+    T->LidClosed = Ctx->Buttons.lid.closed;
+    T->LidChanges = Ctx->Buttons.lid_changes;
+    T->PwrPresses = Ctx->Buttons.pwr_presses;
+    T->ButtonPolls = Ctx->Buttons.polls;
+    T->ButtonReadErrors = Ctx->ButtonReadErrors;
+    T->LidReported = Ctx->LidReported;
+    T->PwrReported = Ctx->PwrReported;
 }
 
 _Use_decl_annotations_

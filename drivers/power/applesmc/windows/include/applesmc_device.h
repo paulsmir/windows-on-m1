@@ -12,6 +12,8 @@
 #include <wmistr.h>
 #include <wmilib.h>
 #include "smc_client.h"
+#include "smc_ring.h"
+#include "smc_buttons.h"
 #include "applesmc_ioctl.h"
 
 #define APPLESMC_POOL_TAG 'cmSA'
@@ -56,6 +58,23 @@ typedef struct _APPLESMC_DEVICE {
     WMILIB_CONTEXT WmiLib;
     UNICODE_STRING WmiRegPath;
     BOOLEAN WmiRegistered;
+
+    /* PWR-E1 / B3: SMC mailbox recv-not-empty interrupt. Created only when _CRS carries it
+     * (Mu J313_SMC_IRQ variant); otherwise the driver polls exactly as 0.1.0.4. */
+    WDFINTERRUPT Interrupt;
+    struct smc_ring Ring;      /* producer: ISR; consumer: client recv; both under the interrupt lock */
+    ULONG IsrCalls, IsrMessages, IsrSpurious;
+    WDFWORKITEM EventWork;
+    ULONG EventsSeen, EventsUnknown;
+
+    /* Lid / power key (B1 poll of MSLD/bHLD, read-only). Device key ButtonsEnabled=1,
+     * read at AddDevice; default 0 = no interface, no extra SMC message. */
+    BOOLEAN ButtonsEnabled;
+    BOOLEAN ButtonsProbed;
+    struct smc_buttons Buttons; /* guarded by Lock */
+    ULONG ButtonReadErrors;
+    ULONG LidReported, PwrReported;
+    WDFQUEUE LidWaitQueue, PwrWaitQueue;
 } APPLESMC_DEVICE, *PAPPLESMC_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLESMC_DEVICE, AppleSmcGetDevice)
@@ -73,6 +92,21 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleSmcEvtIoDeviceControl;
 EVT_WDF_TIMER AppleSmcEvtPollTimer;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcWdmDeviceControl;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcWdmSystemControl;
+EVT_WDF_INTERRUPT_ISR AppleSmcEvtInterruptIsr;
+EVT_WDF_INTERRUPT_DPC AppleSmcEvtInterruptDpc;
+EVT_WDF_WORKITEM AppleSmcEvtEventWork;
+
+/* events.c */
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN AppleSmcDrainEventsLocked(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsProbeLocked(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsPollLocked(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcCompleteButtonWaits(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonIoctl(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ WDFREQUEST Request,
+                                                       _In_ ULONG IoControlCode);
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreate(_Inout_ PWDFDEVICE_INIT DeviceInit,
+                                                              _Out_ PBOOLEAN Enabled);
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreateObjects(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLESMC_DEVICE Ctx);
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);

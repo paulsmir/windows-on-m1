@@ -35,6 +35,24 @@ class GeneratedAcpi(unittest.TestCase):
         self.assertNotIn("Interrupt", text)          # no GSIV registered yet (v1 polled)
         self.assertIn('"APPL0008"', text)
 
+    def test_irq_variant_is_current_and_only_adds_the_wake_interrupt(self):
+        """PWR-E1: the Mu J313_SMC_IRQ variant = the default SMC0 + exactly one level,
+        wake-capable Interrupt on the reserved GSIV for the recv-not-empty line."""
+        irq = (DRV / "acpi/J313AppleSmcIrq.asl.inc").read_text()
+        self.assertEqual(irq, gen.render(self.c, "config/j313-smc.json", "irq"))
+        k = self.c["irq_candidate"]
+        self.assertEqual(k["gsiv"], 962)
+        self.assertEqual(k["physical_aic"], self.c["mailbox_irqs_aic"]["recv_not_empty"])
+        self.assertEqual(irq.count("Interrupt ("), 1)
+        self.assertIn("Interrupt (ResourceConsumer, Level, ActiveHigh, ExclusiveAndWake) { 962 }", irq)
+        base = [l for l in ASL.read_text().splitlines()[1:]]
+        rest = [l for l in irq.splitlines()[1:] if "Interrupt" not in l and "recv-not-empty AIC" not in l]
+        self.assertEqual(base, rest)
+        bad = copy.deepcopy(self.c)
+        bad["irq_candidate"]["physical_aic"] = 400   # send-empty: wrong line
+        with self.assertRaises(ValueError):
+            gen.validate(bad)
+
     def test_validation_refuses_unsafe_configs(self):
         bad = copy.deepcopy(self.c)
         bad["mailbox"]["base"] = bad["asc_cpu_control"]["base"]
@@ -182,6 +200,22 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertIn("ctx->AllowRtkitWake", b)
         self.assertIn("AllowRtkitWake = v == 1", (DRV / "windows/src/driver.c").read_text())
         self.assertNotIn("AllowRtkitWake", (DRV / "windows/AppleSmc.inf").read_text())
+
+
+    def test_events_and_buttons_stay_read_only_and_opt_in(self):
+        """PWR-E1: no NTAP (or any) key write; buttons only with ButtonsEnabled=1, which the
+        INF does not set; the interrupt object only from an interrupt resource."""
+        src = "".join((DRV / "windows/src" / f).read_text() for f in ("driver.c", "events.c", "platform.c"))
+        code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        self.assertNotIn("NTAP", code)
+        self.assertNotRegex(code, r"smc_(msg_write|write_key|client_write)")
+        self.assertNotIn("ButtonsEnabled", (DRV / "windows/AppleSmc.inf").read_text())
+        self.assertEqual(code.count("WdfInterruptCreate("), 1)
+        self.assertRegex(code, r"CmResourceTypeInterrupt(?:.*\n){0,14}.*WdfInterruptCreate\(")
+        ev = (DRV / "windows/src/events.c").read_text()
+        for needle in ("SMC_KEY_MSLD", "SMC_KEY_BHLD", "GUID_DEVICE_LID", "GUID_DEVICE_SYS_BUTTON",
+                       "smc_event_actions", "IOCTL_GET_SYS_BUTTON_CAPS"):
+            self.assertIn(needle, ev)
 
 
 class HostCore(unittest.TestCase):

@@ -6,6 +6,8 @@
 #include "../smc_events.h"
 #include "../smc_rtkit.h"
 #include "../smc_client.h"
+#include "../smc_ring.h"
+#include "../smc_buttons.h"
 #include "sim_smc.h"
 #include <math.h>
 #include <stdio.h>
@@ -940,6 +942,135 @@ static void test_live_attach(void)
     CHECK(smc_client_quiesce(&c, 100000) == SMC_OK && c.rtk.phase == RTK_QUIESCED);
 }
 
+/* ---- PWR-E1 / B3: interrupt-mode receive ring and lid/button state ---- */
+static struct smc_ring isr_ring;
+static struct sim_smc *isr_sim;
+static smc_u32 (*isr_r32)(void *, smc_u32);
+static smc_u64 (*isr_r64)(void *, smc_u32);
+static smc_u32 isr_runs;
+
+/* Emulates the Windows recv op: the ISR (drain under the interrupt lock) then a pop. */
+static int ring_recv(void *ctx, smc_u64 *m0, smc_u64 *m1)
+{
+    (void)ctx;
+    if (smc_ring_drain_mbox(&isr_ring, isr_sim, isr_r32, isr_r64, SMC_RING_SIZE))
+        isr_runs++;
+    return smc_ring_pop(&isr_ring, m0, m1);
+}
+
+static void setup_irq(struct sim_smc *s, struct smc_client *c)
+{
+    struct smc_platform p;
+    sim_init(s, SRAM_BASE);
+    sim_platform(s, &p);
+    isr_sim = s;
+    isr_r32 = p.read32;
+    isr_r64 = p.read64;
+    smc_ring_init(&isr_ring);
+    isr_runs = 0;
+    p.recv = ring_recv;
+    smc_client_init(c, &p, SRAM_BASE, SRAM_SIZE);
+}
+
+static void test_ring(void)
+{
+    struct smc_ring r;
+    smc_u64 a, b;
+    smc_u32 i;
+    smc_ring_init(&r);
+    CHECK(!smc_ring_pop(&r, &a, &b));
+    smc_ring_push(&r, 1, 0x20);
+    smc_ring_push(&r, 2, 0x20);
+    CHECK(smc_ring_pop(&r, &a, &b) && a == 1 && b == 0x20);
+    CHECK(smc_ring_pop(&r, &a, &b) && a == 2);
+    CHECK(!smc_ring_pop(&r, &a, &b));
+    /* full: the oldest is dropped and counted, order kept, never refuses (level line) */
+    for (i = 0; i < SMC_RING_SIZE + 3u; i++)
+        smc_ring_push(&r, i, 0);
+    CHECK(r.count == SMC_RING_SIZE && r.dropped == 3u);
+    CHECK(smc_ring_pop(&r, &a, &b) && a == 3u);
+}
+
+static void test_client_irq_mode(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    smc_u32 id;
+    /* identical results through the ISR ring: attach, probe, poll */
+    setup_irq(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_attach_live(&c, 500000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK && c.bcf0_size == 1);
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capacity == 23940u && v.state == SMC_CHG_DISCHARGING);
+    CHECK(isr_runs > 0 && isr_ring.dropped == 0 && isr_ring.count == 0);
+    CHECK(mgmt_messages(&s) == 0 && no_writes(&s));
+    /* a notification that arrives between commands reaches the event ring via the ISR ring */
+    sim_push(&s, 0x20, ((smc_u64)0x72030100u << 32) | SMC_MSG_NOTIFICATION);
+    smc_client_service(&c, 8);
+    CHECK(smc_client_pop_event(&c, &id) && id == 0x72030100u);
+}
+
+static void test_buttons(void)
+{
+    struct smc_buttons b;
+    struct smc_event ev;
+    /* caps follow key presence (desktop: power key only) */
+    smc_buttons_init(&b, 0, 1);
+    CHECK(smc_buttons_caps(&b, 1) == 0);
+    CHECK(smc_buttons_caps(&b, 0) == (SMC_SYS_BUTTON_POWER | SMC_SYS_BUTTON_WAKE));
+    smc_buttons_poll(&b, 1, 1, 1, 0, 0);
+    CHECK(smc_buttons_take(&b, 1) == 0); /* no lid: nothing reported */
+
+    smc_buttons_init(&b, 1, 1);
+    CHECK(smc_buttons_caps(&b, 1) == SMC_SYS_BUTTON_LID);
+    /* first poll: INITIAL lid word; the key held at start is a baseline, not a press */
+    smc_buttons_poll(&b, 1, 0, 1, 1, 0);
+    CHECK(smc_buttons_take(&b, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_INITIAL | SMC_SYS_BUTTON_LID_OPEN));
+    CHECK(smc_buttons_take(&b, 0) == 0);
+    CHECK(smc_buttons_take(&b, 1) == 0); /* taken once */
+    /* release, press: one POWER word on the rising edge */
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 1, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 1, 0); /* still held: no repeat */
+    CHECK(smc_buttons_take(&b, 0) == SMC_SYS_BUTTON_POWER && b.pwr_presses == 1);
+    /* lid close: CHANGED|CLOSED; a repeat of the same state is silent */
+    smc_buttons_poll(&b, 1, 1, 1, 1, 0);
+    smc_buttons_poll(&b, 1, 1, 1, 1, 0);
+    CHECK(smc_buttons_take(&b, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_CLOSED));
+    CHECK(b.lid_changes == 1);
+    /* a press while in low-power idle is a wake */
+    smc_buttons_poll(&b, 1, 1, 1, 0, 1);
+    smc_buttons_poll(&b, 1, 1, 1, 1, 1);
+    CHECK(smc_buttons_take(&b, 0) == SMC_SYS_BUTTON_WAKE);
+    /* a failed read changes nothing */
+    smc_buttons_poll(&b, 0, 0, 0, 0, 0);
+    CHECK(smc_buttons_take(&b, 1) == 0 && smc_buttons_take(&b, 0) == 0);
+    /* B2 events feed the same state: lid open event, power key down/up */
+    smc_event_decode(0x72030000u, &ev);
+    smc_buttons_event(&b, &ev, 0);
+    CHECK(smc_buttons_take(&b, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_OPEN));
+    smc_event_decode(0x72010100u, &ev); /* key up (state from the poll was "down") */
+    smc_buttons_event(&b, &ev, 0);
+    smc_event_decode(0x72010101u, &ev);
+    smc_buttons_event(&b, &ev, 0);
+    CHECK(smc_buttons_take(&b, 0) == SMC_SYS_BUTTON_POWER);
+    /* held-long (SMC forced off) and supply events do not touch button state */
+    smc_event_decode(0x72010001u, &ev);
+    smc_buttons_event(&b, &ev, 0);
+    smc_event_decode(0x71130001u, &ev);
+    smc_buttons_event(&b, &ev, 0);
+    CHECK(smc_buttons_take(&b, 0) == 0 && smc_buttons_take(&b, 1) == 0);
+    /* MSLD/bHLD are the keys Asahi macsmc-input reads */
+    CHECK(SMC_KEY_MSLD == smc_key_from_str("MSLD") && SMC_KEY_BHLD == smc_key_from_str("bHLD"));
+}
+
 int main(void)
 {
     test_keys();
@@ -960,6 +1091,9 @@ int main(void)
     test_client_timeout();
     test_review_fixes();
     test_live_attach();
+    test_ring();
+    test_client_irq_mode();
+    test_buttons();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

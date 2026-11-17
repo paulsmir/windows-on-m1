@@ -6,6 +6,6 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     "$here/../smc_proto.c" "$here/../smc_value.c" "$here/../smc_battery.c" \
-    "$here/../smc_events.c" "$here/../smc_rtkit.c" "$here/../smc_client.c" \
+    "$here/../smc_events.c" "$here/../smc_rtkit.c" "$here/../smc_client.c" "$here/../smc_ring.c" "$here/../smc_buttons.c" \
     "$here/sim_smc.c" "$here/test_smc.c" -lm -o "$build/test_smc"
 "$build/test_smc"

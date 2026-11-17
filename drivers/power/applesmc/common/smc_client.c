@@ -50,10 +50,16 @@ static int pump_one(struct smc_client *c, smc_u64 deadline)
     struct rtk_out o;
     smc_u64 m0;
     smc_u64 m1;
-    if (c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL) & SMC_MBOX_EMPTY)
-        return 0;
-    m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
-    m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
+    if (c->p.recv) {
+        if (!c->p.recv(c->p.ctx, &m0, &m1))
+            return 0;
+        m1 &= 0xffffffffull;
+    } else {
+        if (c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL) & SMC_MBOX_EMPTY)
+            return 0;
+        m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
+        m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
+    }
     o.count = 0;
     if (m1 >= 0x100u)
         c->stats.mbox_ep_high++; /* Asahi/m1n1 truncate msg1 to u8 */

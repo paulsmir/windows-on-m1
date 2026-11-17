@@ -9,6 +9,7 @@
   "sram": {"base": "0x23fe00000", "size": "0x100000"},
   "mailbox_irqs_aic": {"send_empty": 400, "send_not_empty": 401, "recv_empty": 402, "recv_not_empty": 403, "trigger": "level-high"},
   "guest_gsiv": null,
+  "irq_candidate": {"gsiv": 962, "physical_aic": 403, "trigger": "level-high", "define": "J313_SMC_IRQ", "m1n1_flag": "HV_SMC_IRQ_ROUTE=1"},
   "endpoint": 32,
   "rtkit_versions": [11, 12],
   "poll_ms": 5000,

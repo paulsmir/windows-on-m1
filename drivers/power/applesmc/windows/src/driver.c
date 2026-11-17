@@ -28,6 +28,7 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDFDEVICE device;
     PAPPLESMC_DEVICE ctx;
     NTSTATUS status;
+    BOOLEAN buttons = FALSE;
     UNREFERENCED_PARAMETER(Driver);
 
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BATTERY);
@@ -53,12 +54,16 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(status))
         return status;
 
+    status = AppleSmcButtonsCreate(DeviceInit, &buttons);
+    if (!NT_SUCCESS(status))
+        return status;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLESMC_DEVICE);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status))
         return status;
     ctx = AppleSmcGetDevice(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->ButtonsEnabled = buttons;
     ctx->Device = device;
     ctx->NextTag = 1;
     ctx->LastStartStatus = STATUS_DEVICE_NOT_READY;
@@ -85,6 +90,18 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfTimerCreate(&timer, &attrs, &ctx->PollTimer);
     if (!NT_SUCCESS(status))
         return status;
+    {
+        WDF_WORKITEM_CONFIG work;
+        WDF_WORKITEM_CONFIG_INIT(&work, AppleSmcEvtEventWork);
+        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+        attrs.ParentObject = device;
+        status = WdfWorkItemCreate(&work, &attrs, &ctx->EventWork);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    status = AppleSmcButtonsCreateObjects(ctx);
+    if (!NT_SUCCESS(status))
+        return status;
 
     return WdfDeviceCreateDeviceInterface(device, &GUID_DEVICE_BATTERY, NULL);
 }
@@ -93,11 +110,30 @@ _Use_decl_annotations_
 NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
-    ULONG i, memories = 0;
-    UNREFERENCED_PARAMETER(Raw);
+    ULONG i, memories = 0, interrupts = 0;
 
     for (i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
+        if (d && d->Type == CmResourceTypeInterrupt && interrupts++ == 0 && !ctx->Interrupt) {
+            /* PWR-E1: the Mu J313_SMC_IRQ variant adds the mailbox recv-not-empty line (GSIV
+             * 962, level). Created once; KMDF connects it after D0Entry. Without this resource
+             * the driver polls exactly as 0.1.0.4. */
+            WDF_INTERRUPT_CONFIG ic;
+            WDF_OBJECT_ATTRIBUTES ia;
+            NTSTATUS st;
+            WDF_INTERRUPT_CONFIG_INIT(&ic, AppleSmcEvtInterruptIsr, AppleSmcEvtInterruptDpc);
+            ic.InterruptRaw = WdfCmResourceListGetDescriptor(Raw, i);
+            ic.InterruptTranslated = d;
+            WDF_OBJECT_ATTRIBUTES_INIT(&ia);
+            ia.ParentObject = Device;
+            smc_ring_init(&ctx->Ring);
+            st = WdfInterruptCreate(Device, &ic, &ia, &ctx->Interrupt);
+            if (!NT_SUCCESS(st)) {
+                ctx->Interrupt = NULL;
+                return st;
+            }
+            continue;
+        }
         if (!d || d->Type != CmResourceTypeMemory)
             continue;
         if (memories == 0) {
@@ -197,6 +233,7 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         ctx->LastStartStatus = STATUS_SUCCESS;
         ctx->Probed = TRUE;
         (void)AppleSmcBatteryRefreshLocked(ctx);
+        AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
     }
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);
@@ -226,6 +263,7 @@ NTSTATUS AppleSmcEvtSelfManagedIoInit(WDFDEVICE Device)
     NTSTATUS status = AppleSmcBatteryRegister(ctx);
     if (!NT_SUCCESS(status))
         return status;
+    AppleSmcButtonsSetInterfaces(ctx);
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = FALSE;
     WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_TICK_MS));
@@ -279,13 +317,17 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
     BOOLEAN notify = FALSE;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Client.rtk.phase == RTK_READY)
+    if (ctx->Client.rtk.phase == RTK_READY) {
         smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks */
+        notify = AppleSmcDrainEventsLocked(ctx);   /* none unless NTAP=1 (W1) */
+        AppleSmcButtonsPollLocked(ctx);            /* ButtonsEnabled=1 only */
+    }
     if (++ctx->Ticks >= APPLESMC_POLL_TICKS) {
         ctx->Ticks = 0;
-        notify = AppleSmcBatteryRefreshLocked(ctx);
+        notify = AppleSmcBatteryRefreshLocked(ctx) || notify;
     }
     WdfWaitLockRelease(ctx->Lock);
+    AppleSmcCompleteButtonWaits(ctx);
 
     if (notify) {
         WdfWaitLockAcquire(ctx->ClassLock, NULL);
@@ -377,5 +419,10 @@ VOID AppleSmcEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         return;
     }
 
+    if (IoControlCode == IOCTL_GET_SYS_BUTTON_CAPS || IoControlCode == IOCTL_GET_SYS_BUTTON_EVENT) {
+        UNREFERENCED_PARAMETER(OutputLength);
+        AppleSmcButtonIoctl(ctx, Request, IoControlCode);
+        return;
+    }
     WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
 }

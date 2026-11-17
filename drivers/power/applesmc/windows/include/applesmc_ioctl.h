@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 2u
+#define APPLESMC_TELEMETRY_VERSION 3u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -26,6 +26,12 @@ typedef struct _APPLESMC_TELEMETRY {
     /* raw readings, indexed by enum smc_bkey; RawPresent bit i = key i read */
     unsigned int RawPresent;
     long long Raw[27];
+    /* v3 (0.1.0.5, PWR-E1): mailbox interrupt and lid / power key */
+    unsigned int InterruptPresent, IsrCalls, IsrMessages, IsrSpurious, RingDropped;
+    unsigned int EventsSeen, EventsUnknown;
+    unsigned int ButtonsEnabled, LidPresent, PwrPresent, LidClosed, LidChanges, PwrPresses;
+    unsigned int ButtonPolls, ButtonReadErrors;
+    unsigned int LidReported, PwrReported; /* IOCTL_GET_SYS_BUTTON_EVENT completed with a word */
 } APPLESMC_TELEMETRY;
 
 #define FILE_DEVICE_APPLESMC 0x8a53u

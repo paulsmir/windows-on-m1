@@ -219,6 +219,7 @@ void sim_platform(struct sim_smc *s, struct smc_platform *p)
     p->shmem_read = shmem_read;
     p->now_us = now_us;
     p->stall_us = stall;
+    p->recv = 0; /* direct FIFO reads; interrupt-mode tests install their own */
 }
 
 void sim_battery_keys(struct sim_smc *s, int layout27, int on_ac, int charging)
