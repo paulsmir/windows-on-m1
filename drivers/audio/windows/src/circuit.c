@@ -205,10 +205,8 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
                                        PACX_RTPACKET *Packets)
 {
     PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    PHYSICAL_ADDRESS low, high, boundary;
     PACX_RTPACKET packets;
     ULONG i;
-    SIZE_T bytes = ROUND_TO_PAGES(PacketSize);
     NTSTATUS status = STATUS_SUCCESS;
 
     if (PacketCount != AA_RT_PACKETS || PacketSize == 0 || PacketSize > dev->Machine->dma_window_bytes / 2)
@@ -216,30 +214,22 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * PacketCount, AA_POOL_TAG);
     if (!packets)
         return STATUS_INSUFFICIENT_RESOURCES;
-    low.QuadPart = 0;
-    high.QuadPart = -1;
-    boundary.QuadPart = 0;
     for (i = 0; i < PacketCount && NT_SUCCESS(status); i++) {
         AA_RT_BUFFER *b = &dev->Packets[i];
-        /* System memory (ACX rebalance rule), non-cached because _CCA = 0. */
-        b->Va = MmAllocateContiguousNodeMemory(bytes, low, high, boundary, PAGE_READWRITE | PAGE_NOCACHE,
-                                               MM_ANY_NODE_OK);
-        if (!b->Va) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
+        /* System memory (ACX rebalance rule), non-cached because _CCA = 0, in
+         * the identity-RAM range, 16 KiB aligned for the DART (dart.c). */
+        status = AaDmaAllocate(dev, PacketSize, b);
+        if (!NT_SUCCESS(status))
             break;
-        }
-        RtlZeroMemory(b->Va, bytes);
-        b->Bytes = bytes;
-        b->Pa = MmGetPhysicalAddress(b->Va);
-        b->Mdl = IoAllocateMdl(b->Va, (ULONG)bytes, FALSE, FALSE, NULL);
+        b->Mdl = IoAllocateMdl(b->Va, (ULONG)b->Bytes, FALSE, FALSE, NULL);
         if (!b->Mdl) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
         MmBuildMdlForNonPagedPool(b->Mdl);
-        status = AaDmaBrokerMap(dev, b); /* fails closed until the m1n1 broker exists */
+        status = AaDmaMap(dev, b, i);
         ACX_RTPACKET_INIT(&packets[i]);
-        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)bytes);
+        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)b->Bytes);
         packets[i].RtPacketOffset = 0;
         packets[i].RtPacketSize = PacketSize;
     }
@@ -259,15 +249,12 @@ static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG Pa
     UNREFERENCED_PARAMETER(PacketCount);
     for (i = 0; i < AA_RT_PACKETS; i++) {
         AA_RT_BUFFER *b = &dev->Packets[i];
-        AaDmaBrokerUnmap(dev, b);
+        AaDmaUnmap(dev, b);
         if (b->Mdl) {
             IoFreeMdl(b->Mdl);
             b->Mdl = NULL;
         }
-        if (b->Va) {
-            MmFreeContiguousMemory(b->Va);
-            b->Va = NULL;
-        }
+        AaDmaFree(b);
     }
     if (Packets)
         ExFreePoolWithTag(Packets, AA_POOL_TAG);

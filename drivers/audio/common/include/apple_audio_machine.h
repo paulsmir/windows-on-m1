@@ -25,7 +25,8 @@ enum aa_mmio_role {
     AA_MMIO_ADMAC = 2,
     AA_MMIO_NCO = 3,
     AA_MMIO_CODEC_I2C = 4,
-    AA_MMIO_COUNT = 5
+    AA_MMIO_DART = 5,
+    AA_MMIO_COUNT = 6
 };
 
 /* Interrupt roles in the order of the ACPI _CRS interrupt resources. */
@@ -45,6 +46,11 @@ enum aa_amp_kind {
     AA_AMP_TAS2770 = 1 /* TAS5770L uses the TAS2770 register map */
 };
 
+enum aa_dart_type {
+    AA_DART_NONE = 0,
+    AA_DART_GEN1 = 1 /* first-generation DART layout (m1n1 dart.c first-generation parameters) */
+};
+
 struct aa_mmio_desc {
     uint64_t base;
     uint64_t size;
@@ -58,6 +64,16 @@ struct aa_soc_desc {
     uint8_t nco_for_cluster[8];
     uint8_t admac_nchannels;
     uint8_t admac_irq_index;
+    enum aa_dart_type dart_type;
+};
+
+struct aa_dma_desc {
+    uint8_t dart_stream;
+    uint64_t iova_base;
+    uint64_t ram_identity_base; /* guest RAM range where IPA == PA */
+    uint64_t ram_identity_end;
+    uint64_t alias_pa;          /* PA range backing the low IPA window: never a DMA target */
+    uint64_t alias_size;
 };
 
 struct aa_link_desc {
@@ -99,6 +115,7 @@ struct aa_machine {
     const struct sp_model_params *protection; /* NULL: speakers never enabled */
     uint8_t speakers_enabled;
     uint32_t dma_window_bytes;
+    struct aa_dma_desc dma;
 };
 
 /* Generated table. */

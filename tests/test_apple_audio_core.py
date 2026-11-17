@@ -12,6 +12,7 @@
 from pathlib import Path
 import importlib.util
 import math
+import re
 import subprocess
 import tempfile
 import unittest
@@ -64,7 +65,7 @@ class AppleAudioCoreTests(unittest.TestCase):
             for cold in (1, 0):
                 text = subprocess.run([str(exe), str(cold)], check=True, text=True,
                                       capture_output=True).stdout
-                rows = [line.split() for line in text.splitlines() if not line.startswith("nco")]
+                rows = [line.split() for line in text.splitlines() if not line.startswith(("nco", "dart"))]
                 ref = _float_trace_both(cold)
                 self.assertEqual(len(rows), len(ref))
                 for got, exp in zip(rows, ref):
@@ -93,11 +94,41 @@ class AppleAudioCoreTests(unittest.TestCase):
             exe = _build(d, "sp_trace.c", "trace")
             text = subprocess.run([str(exe)], check=True, text=True, capture_output=True).stdout
         lines = [l.split()[1:] for l in text.splitlines() if l.startswith("nco")]
+        self._check_dart_against_m1n1(text, nco_py.parents[3] / "src" / "dart.c")
         self.assertEqual(len(lines), 5)
         for rate, div, inc1, inc2 in lines:
             ref = mod.NCO.calc_regvals(900_000_000, int(rate))
             self.assertEqual([int(div), int(inc1), int(inc2)], [ref[1], ref[2], ref[3]], rate)
             self.assertAlmostEqual(mod.NCO.calc_rate(900_000_000, ref), int(rate), delta=1)
+
+    def _check_dart_against_m1n1(self, text, dart_c):
+        """DART t8020 encodings vs the m1n1 dart.c (MIT) definitions."""
+        src = dart_c.read_text()
+        def mask(hi, lo):
+            return ((1 << (hi - lo + 1)) - 1) << lo
+        d = {}
+        for name, val in re.findall(r"#define (DART_\w+)\s+(.+)", src):
+            d[name] = val.strip()
+        def ev(name):
+            v = d[name]
+            m = re.fullmatch(r"GENMASK\((\d+), (\d+)\)", v)
+            if m:
+                return mask(int(m.group(1)), int(m.group(2)))
+            m = re.fullmatch(r"BIT\((\d+)\)", v)
+            if m:
+                return 1 << int(m.group(1))
+            return int(v, 0)
+        off_mask, valid = ev("DART_T8020_PTE_OFFSET"), ev("DART_PTE_VALID")
+        flags = (0xfff << 40) | ev("DART_T8020_PTE_DISABLE_SP") | valid  # SP_END=0xfff, SP_START=0
+        self.assertEqual(ev("DART_PTE_SP_END"), mask(51, 40))
+        rows = [l.split()[1:] for l in text.splitlines() if l.startswith("dart")]
+        self.assertEqual(len(rows), 3)
+        for pa, pte, l1, tcr, ttbr in rows:
+            pa = int(pa)
+            self.assertEqual(int(pte), ((pa >> 14 << 14) & off_mask) | flags)
+            self.assertEqual(int(l1), ((pa >> 14 << 14) & off_mask) | valid)
+            self.assertEqual(int(tcr), ev("DART_T8020_TCR_OFF") + 4 * 2)
+            self.assertEqual(int(ttbr), ev("DART_T8020_TTBR_OFF") + 4 * 4 * 2)
 
 
 def _float_trace_both(cold):

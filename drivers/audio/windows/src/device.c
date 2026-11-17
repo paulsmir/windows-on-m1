@@ -132,5 +132,6 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
     WdfTimerStop(ctx->JackTimer, TRUE);
     /* Mute codec, stop DMA and clocks.  Sleep/hibernate/shutdown all pass here. */
     AaHeadphoneQuiesce(ctx);
+    AaDartShutdown(ctx); /* translation off (never bypass); re-enabled on next map */
     return STATUS_SUCCESS;
 }

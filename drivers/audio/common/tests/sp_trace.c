@@ -12,6 +12,7 @@
 #include "apple_audio_hw.h"
 #include "speaker_protection.h"
 #include "apple_audio_machine.h"
+#include "apple_dart.h"
 
 #define BLOCK 4096u
 
@@ -29,6 +30,14 @@ int main(int argc, char **argv)
         struct aa_nco_regs r;
         if (AaNcoCompute(900000000ull, rates[f], &r) == 0)
             printf("nco %u %u %u %u\n", rates[f], r.div, r.inc1, r.inc2);
+    }
+
+    {
+        static const uint64_t pas[] = {0x830000000ull, 0x9ffffc000ull, 0x818004000ull};
+        for (f = 0; f < 3u; f++)
+            printf("dart %llu %llu %llu %u %u\n", (unsigned long long)pas[f],
+                   (unsigned long long)AaDartPte(pas[f]), (unsigned long long)AaDartL1Entry(pas[f]),
+                   AA_DART_REG_TCR(2), AA_DART_REG_TTBR(2, 0));
     }
 
     SpInit(&ctx, AaMachineFind("j313", 4)->protection, cold);

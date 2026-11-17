@@ -3,7 +3,7 @@
 
 static const struct aa_soc_desc g_soc_t8103 = {
     "t8103", 900000000ull, 24000000u, 6u,
-    {0, 1, 2, 3, 4, 4}, 24u, 1u,
+    {0, 1, 2, 3, 4, 4}, 24u, 1u, AA_DART_GEN1,
 };
 
 /* j313: protection parameters - AsahiLinux speakersafetyd conf/apple/j313.conf (GPL-2.0-only file; numeric facts, licence review D7) + macaudio j313 cfg */
@@ -19,7 +19,7 @@ static const struct sp_model_params g_prot_j313 = {
 
 static const struct aa_machine g_machine_j313 = {
     "j313", "APPL0006", 1u, &g_soc_t8103,
-    {{0x238400000ull, 0x18000ull}, {0x238300000ull, 0x30000ull}, {0x238200000ull, 0x34000ull}, {0x23b044000ull, 0x14000ull}, {0x23501c000ull, 0x4000ull}},
+    {{0x238400000ull, 0x18000ull}, {0x238300000ull, 0x30000ull}, {0x238200000ull, 0x34000ull}, {0x23b044000ull, 0x14000ull}, {0x23501c000ull, 0x4000ull}, {0x235004000ull, 0x4000ull}},
     {889u, 890u},
     {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},
     {AA_CODEC_CS42L83, 0x48u, 100000u, 500u},
@@ -28,6 +28,7 @@ static const struct aa_machine g_machine_j313 = {
     &g_prot_j313,
     0u, /* speakers_enabled: never set by the generator */
     0x100000u,
+    {2u, 0x100000ull, 0x818000000ull, 0xa00000000ull, 0x8a0100000ull, 0x3ff00000ull},
 };
 
 const struct aa_machine *const g_aa_machines[] = {&g_machine_j313};

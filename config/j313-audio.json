@@ -22,7 +22,8 @@
     ],
     "admac_nchannels": 24,
     "admac_irq_index": 1,
-    "admac_channel_rule": "4*cluster + {0 txa, 1 rxa, 2 txb, 3 rxb} (t8103.dtsi dma-names)"
+    "admac_channel_rule": "4*cluster + {0 txa, 1 rxa, 2 txb, 3 rxb} (t8103.dtsi dma-names)",
+    "dart_type": "t8020"
   },
   "mmio": {
     "mca_cluster": {
@@ -53,6 +54,12 @@
       "adt_path": "/arm-io/i2c3",
       "reg_index": 0,
       "base": "0x23501c000",
+      "size": "0x4000"
+    },
+    "dart": {
+      "adt_path": "/arm-io/dart-sio",
+      "reg_index": 0,
+      "base": "0x235004000",
       "size": "0x4000"
     }
   },
@@ -166,8 +173,14 @@
   "dma": {
     "dart": "/arm-io/dart-sio",
     "dart_stream": 2,
+    "owner": "AppleAudio driver owns stream 2 of the SIO DART (tables in identity guest RAM); m1n1 maps the DART MMIO only. Same model as AppleAns (ANS-DIRECT, no EL2 broker in the data path).",
+    "iova_base": "0x100000",
     "window_bytes": "0x100000",
-    "owner": "m1n1 maps exactly the driver's buffer pages on request (broker, DESIGN.md 3.4)"
+    "guest_ram_identity_base": "0x818000000",
+    "guest_ram_identity_end": "0xa00000000",
+    "alias_pa": "0x8a0100000",
+    "alias_size": "0x3ff00000",
+    "layout_source": "config/j313-guest-layout.json (low_mem_pa/low_mem_size, ram_end) + expanded RAM base 0x818000000 (drivers/storage/appleans/common/ans_direct.h)"
   },
   "m1n1_platform_init": {
     "power_domains": [

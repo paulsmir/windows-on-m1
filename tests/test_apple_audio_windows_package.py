@@ -68,11 +68,15 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("AcxCircuitTypeRender", text)
         self.assertNotIn("AcxCircuitTypeCapture", text)
 
-    def test_dma_broker_fails_closed_by_default(self):
-        broker = (WIN / "src" / "dma_broker.c").read_text()
-        default = broker.split("#else", 1)[1].split("#endif", 1)[0]
-        self.assertIn("return STATUS_NOT_SUPPORTED;", default)
-        self.assertIn("Buffer->Mapped = FALSE;", default)
+    def test_dart_ownership_fails_closed(self):
+        dart = (WIN / "src" / "dart.c").read_text()
+        self.assertIn("AaDartLocked(READ_REGISTER_ULONG(DartReg(Ctx, AA_DART_REG_CONFIG)))", dart)
+        self.assertIn("AaDmaRangeAllowed(", dart)
+        self.assertIn("ram_identity_base", dart)
+        self.assertNotIn("BYPASS", dart.replace("never set to bypass", ""))
+        self.assertIn("AaDartShutdown(ctx)", (WIN / "src" / "device.c").read_text())
+        # only the plan builders write DART registers (offsets checked in the C tests)
+        self.assertEqual(dart.count("WRITE_REGISTER_ULONG"), 0)
 
     def test_resources_are_validated_against_the_generated_contract(self):
         device = (WIN / "src" / "device.c").read_text()

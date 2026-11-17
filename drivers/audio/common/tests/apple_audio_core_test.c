@@ -12,6 +12,7 @@
 #include "apple_audio_hw.h"
 #include "speaker_protection.h"
 #include "apple_audio_machine.h"
+#include "apple_dart.h"
 
 static int g_failures;
 
@@ -250,6 +251,55 @@ static void TestCs42l83(void)
           Cs42l83MixerVolumeReg(-200) == 0x3fu && Cs42l83MixerVolumeReg(5) == 0);
 }
 
+static void TestDart(void)
+{
+    const struct aa_machine *m = M();
+    struct aa_plan plan;
+
+    CHECK(AaDartPte(0x830004000ull) == (0x830004000ull | 0x000fff0000000000ull | 0x3ull));
+    CHECK(AaDartPte(0x830002000ull) == 0); /* not 16 KiB aligned */
+    CHECK(AaDartPte(0x10000000000ull) == 0); /* above bit 39 */
+    CHECK(AaDartL1Entry(0x830008000ull) == 0x830008001ull);
+    CHECK(AaDartL1Index(0x100000ull) == 0 && AaDartL2Index(0x100000ull) == 0x40u);
+    CHECK(AaDartL1Index(0x2000000ull) == 1 && AaDartL2Index(0x2004000ull) == 1);
+
+    CHECK(AaDartPlanStreamEnable(2, 0x830000000ull, &plan) == 0);
+    CHECK(plan.ops[0].offset == 0xfcu && plan.ops[0].kind == AA_OP_MODIFY && plan.ops[0].mask == 4u &&
+          plan.ops[0].value == 4u);
+    CHECK(plan.ops[1].offset == 0x220u && plan.ops[1].value == (0x80000000u | 0x830000u));
+    CHECK(plan.ops[2].offset == 0x224u && plan.ops[4].offset == 0x22cu && plan.ops[4].value == 0);
+    CHECK(plan.ops[5].offset == 0x108u && plan.ops[5].value == 0x80u);
+    CHECK(plan.ops[6].offset == 0x34u && plan.ops[6].value == 4u);
+    CHECK(plan.ops[7].offset == 0x20u && plan.ops[7].value == 0x100000u);
+    CHECK(plan.ops[plan.count - 1].kind == AA_OP_EXPECT_CLEAR && plan.ops[plan.count - 1].mask == 4u);
+    {
+        uint32_t i;
+        for (i = 0; i < plan.count; i++) /* never bypass, never another stream's TCR/TTBR */
+            CHECK(!(plan.ops[i].offset == 0x108u && (plan.ops[i].value & AA_DART_TCR_BYPASS_MASK)) &&
+                  !(plan.ops[i].offset >= 0x100u && plan.ops[i].offset < 0x140u && plan.ops[i].offset != 0x108u) &&
+                  !(plan.ops[i].offset >= 0x200u && plan.ops[i].offset < 0x300u &&
+                    (plan.ops[i].offset < 0x220u || plan.ops[i].offset > 0x22cu)));
+    }
+    CHECK(AaDartPlanStreamEnable(2, 0x830002000ull, &plan) != 0);
+    CHECK(AaDartPlanStreamEnable(16, 0x830000000ull, &plan) != 0);
+    CHECK(AaDartPlanStreamDisable(2, &plan) == 0 && plan.ops[0].offset == 0x108u && plan.ops[0].value == 0);
+    CHECK(AaDartPlanInvalidate(2, &plan) == 0 && plan.count == 4);
+    CHECK(AaDartLocked(0x8000u) && !AaDartLocked(0x7fffu));
+
+    /* DMA range: identity RAM, outside the alias backing, 16 KiB aligned. */
+    CHECK(m->soc->dart_type == AA_DART_GEN1 && m->dma.dart_stream == 2);
+    CHECK(AaDmaRangeAllowed(0x830000000ull, 0x8000, m->dma.ram_identity_base, m->dma.ram_identity_end,
+                            m->dma.alias_pa, m->dma.alias_size));
+    CHECK(!AaDmaRangeAllowed(0x8a0100000ull, 0x4000, m->dma.ram_identity_base, m->dma.ram_identity_end,
+                             m->dma.alias_pa, m->dma.alias_size));
+    CHECK(!AaDmaRangeAllowed(0x100000ull, 0x4000, m->dma.ram_identity_base, m->dma.ram_identity_end,
+                             m->dma.alias_pa, m->dma.alias_size));
+    CHECK(!AaDmaRangeAllowed(0x830001000ull, 0x4000, m->dma.ram_identity_base, m->dma.ram_identity_end,
+                             m->dma.alias_pa, m->dma.alias_size));
+    CHECK(!AaDmaRangeAllowed(0x9fffff000ull, 0x4000, m->dma.ram_identity_base, m->dma.ram_identity_end,
+                             m->dma.alias_pa, m->dma.alias_size));
+}
+
 static void TestAdmac(void)
 {
     struct aa_plan plan;
@@ -461,6 +511,7 @@ int main(void)
     TestNco();
     TestMcaPlans();
     TestCs42l83();
+    TestDart();
     TestAdmac();
     TestI2c();
     TestTasCaps();

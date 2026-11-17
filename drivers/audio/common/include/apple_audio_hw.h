@@ -78,7 +78,8 @@ enum aa_block {
     AA_BLOCK_MCA_SWITCH = 2,  /* offset relative to the MCA switch base (reg[1]) */
     AA_BLOCK_NCO = 3,         /* offset relative to the NCO block base */
     AA_BLOCK_CODEC = 4,       /* 16-bit paged codec register over I2C */
-    AA_BLOCK_ADMAC = 5        /* offset relative to the ADMAC base */
+    AA_BLOCK_ADMAC = 5,       /* offset relative to the ADMAC base */
+    AA_BLOCK_DART = 6         /* offset relative to the audio DART base */
 };
 
 struct aa_op {

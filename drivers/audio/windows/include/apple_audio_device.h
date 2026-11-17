@@ -23,6 +23,7 @@
 
 #include "apple_audio_hw.h"
 #include "apple_audio_codecs.h"
+#include "apple_dart.h"
 #include "apple_audio_machine.h"
 
 #define AA_POOL_TAG 'oduA'
@@ -44,13 +45,24 @@ typedef struct _AA_MMIO {
 #define AA_FRAME_BYTES 8u     /* 2 x 32-bit container */
 
 typedef struct _AA_RT_BUFFER {
-    PVOID Va;
+    PVOID Raw;        /* allocation (over-allocated for 16 KiB alignment) */
+    PVOID Va;         /* 16 KiB aligned start inside Raw */
     PHYSICAL_ADDRESS Pa;
     PMDL Mdl;
-    SIZE_T Bytes;
-    ULONGLONG Iova;   /* SIO DART address returned by the m1n1 broker */
+    SIZE_T Bytes;     /* multiple of 16 KiB */
+    ULONGLONG Iova;   /* audio DART stream address */
     BOOLEAN Mapped;
 } AA_RT_BUFFER;
+
+/* Audio DART stream tables: one L1 + one L2 (the 1 MiB window sits in L1[0]). */
+typedef struct _AA_DART_TABLES {
+    PVOID Raw;
+    volatile ULONGLONG *L1;
+    volatile ULONGLONG *L2;
+    PHYSICAL_ADDRESS L1Pa;
+    PHYSICAL_ADDRESS L2Pa;
+    BOOLEAN StreamEnabled;
+} AA_DART_TABLES;
 
 typedef struct _AA_DEVICE_CONTEXT {
     WDFDEVICE Device;
@@ -79,6 +91,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     BOOLEAN StreamRunning;
     ULONG SampleRate;
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
+    AA_DART_TABLES Dart;
     ULONG CompletedPackets;
     ULONGLONG LastCompletionQpc;
     ACXSTREAM Stream;
@@ -114,9 +127,12 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_INTERRUPT_ISR AaAdmacIsr;
 EVT_WDF_INTERRUPT_DPC AaAdmacDpc;
 
-/* dma_broker.c */
-NTSTATUS AaDmaBrokerMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
-VOID AaDmaBrokerUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
+/* dart.c */
+NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_RT_BUFFER *Buffer);
+VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer);
+NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ ULONG Index);
+VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
+VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx);
 
 /* headphone.c */
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx);

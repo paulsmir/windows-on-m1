@@ -211,16 +211,32 @@ AIC 626 (ADMAC output 1) and 630 (I2C3) get explicit routes in m1n1
 small); the resource is reserved. Level semantics follow the reviewed input
 route pattern.
 
-### 3.4 DMA (SIO DART broker)
+### 3.4 DMA (driver-owned DART stream) — revised 2026-11-17
 
-ACX requires packets in system memory. AppleAudio allocates two
-page-aligned non-cached contiguous packets (≤ `window_bytes/2` each) and calls
-the m1n1 broker with their guest physical addresses. m1n1 checks: guest RAM,
-page aligned, total ≤ 1 MiB audio window, DART SIO stream 2 only; maps at
-IOVAs inside the window; returns the IOVA; unmaps on free and on guest reset.
-Until the broker exists (`AA_DMA_BROKER_DEFINED` unset) `AaDmaBrokerMap`
-returns `STATUS_NOT_SUPPORTED` and no stream can start — the DART is never
-put in bypass. The hypercall number is decision D3 (0xc21 is ANS).
+Superseded design: an m1n1 map/unmap broker (decision D3).  Chosen design,
+same model as AppleAns (ANS-DIRECT, user decision 2026-11-07: ordinary driver,
+no EL2 broker in the data path):
+
+- m1n1 only powers the SIO DART (dart-sio clock gates) and passes its MMIO
+  page through (sixth `_CRS` memory resource, A1 plan maps six regions).
+- AppleAudio owns exactly one stream (machine table `dma.dart_stream`, 2 on
+  J313): it allocates one L1 and one L2 table and the RT packets in
+  non-cached contiguous memory inside the identity guest-RAM range (IPA ==
+  PA; `dma.ram_identity_base/end`), never touching the alias backing of the
+  low IPA window (`dma.alias_pa/size`, from config/j313-guest-layout.json),
+  16 KiB aligned (DART page).
+- Stream bring-up (`AaDartPlanStreamEnable`): CONFIG.LOCK read first (locked
+  -> fail closed), enable the stream bit, TTBR[0] <- L1, TTBR[1..3] cleared,
+  TCR <- translate; TLB invalidate selects only this stream.  Bypass is never
+  set; teardown writes TCR 0 (faults, not bypass).  D0Exit tears down.
+- Packets are mapped at IOVA `dma.iova_base + index * 512 KiB` inside the
+  1 MiB window; ADMAC descriptors carry those IOVAs.
+- Encodings (`apple_dart.c`) are host-tested against the m1n1 dart.c (MIT)
+  first-generation definitions.  The DART generation is a machine-table field
+  (`soc.dart_type`); a later DART layout adds a backend, not a condition.
+- Unknown until hardware: whether the SIO DART is locked or already
+  translating stream 2 at guest entry (A0 records CONFIG via the A1 boot log
+  only indirectly; H2 is the first real use).
 
 ---
 
@@ -430,7 +446,7 @@ actually preregistered).
 |---|---|---|
 | D1 | Audio HID | APPL0006 (claimed in the shared registry) |
 | D2 | GPIO ownership for jack IRQ / SDZ | stage 1–2 avoid GPIO in Windows; later a GpioClx Apple GPIO controller driver shared with input (cross-session) |
-| D3 | m1n1 DART broker hypercall number/ABI | new op allocated in m1n1, not 0xc21 |
+| D3 | DMA translation owner | resolved 2026-11-17: driver owns DART stream 2 (section 3.4), no new HVC |
 | D4 | I2C model | AppleAudio owns I2C1/I2C3 directly (only audio parts on them); SpbCx controller only if another device appears there |
 | D5 | AOP ownership (mics) | Windows AOP client vs m1n1 proxy service — needs separate design |
 | D6 | Exposing 44.1 kHz | yes (PLL row exists); confirm audibly at H2 |

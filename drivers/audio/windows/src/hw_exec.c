@@ -26,6 +26,10 @@ static volatile ULONG *AaReg(PAA_DEVICE_CONTEXT Ctx, const struct aa_op *Op)
         mem = AA_MMIO_ADMAC;
         offset = Op->offset;
         break;
+    case AA_BLOCK_DART:
+        mem = AA_MMIO_DART;
+        offset = Op->offset;
+        break;
     default:
         return NULL;
     }
