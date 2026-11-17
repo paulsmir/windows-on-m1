@@ -41,7 +41,7 @@ typedef struct _AA_MMIO {
 
 /* One RT packet buffer pair per direction handed to ACX (ping-pong). */
 #define AA_RT_PACKETS AA_RT_RING_PACKETS
-#define AA_FRAME_BYTES 8u     /* 2 x 32-bit container */
+#define AA_FRAME_BYTES AA_HP_FRAME_BYTES /* one source: apple_audio_hw.h */
 
 typedef struct _AA_RT_BUFFER {
     PVOID Raw;        /* allocation (over-allocated for 16 KiB alignment) */
@@ -71,7 +71,7 @@ typedef struct _AA_STREAM_STATE {
     BOOLEAN Running;
     ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
-    ULONGLONG CompletedPackets;
+    ULONGLONG CompletedPackets;   /* reset in Prepare only; continues across Pause -> Run */
     ULONGLONG LastCompletionQpc;
     ACXSTREAM Stream;
 } AA_STREAM_STATE;
@@ -98,8 +98,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     UCHAR HsDetStatus;        /* raw HS_DET_STATUS of the last detection */
     ACXVOLUME Volume;
     ACXMUTE Mute;
-    LONG VolumeDbX100;        /* user volume (centi-dB, <= 0) */
-    BOOLEAN Muted;
+    LONG VolumeDbX100;        /* level request (centi-dB); capped by the machine hp_max_db */
 
     /* Link (FE/BE/NCO + codec clocks) shared by both directions. */
     WDFWAITLOCK LinkLock;     /* link users, headset detection */
@@ -157,7 +156,7 @@ NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir D
 VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaHeadphoneMixerMute(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_TIMER AaJackPollTimer;
 
 /* circuit.c */

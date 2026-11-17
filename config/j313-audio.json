@@ -97,6 +97,8 @@
     ],
     "jack_poll_ms": 500,
     "codec_ts_inv": 1,
+    "hp_max_db": -20,
+    "hp_max_db_source": "Bring-up hearing-safety ceiling for the codec mixer (no ACX volume element yet; Windows applies its endpoint volume in software below this). Raise only with a volume element and a user decision.",
     "hsbias_ramp_ms": 250,
     "hsdet_timeout_ms": 500,
     "hsbias_timing_source": "NOT FROM SOURCE: conservative bound. hs-bias-ramp-rate is SLOW (binding default, no DT override); its settling time is a named constant in the absent dt-bindings header (U-J2a). 250 ms is chosen above the longest plausible ramp (the slowest rate) so detection never starts on a rising bias; 500 ms bounds the polled HSDET auto-detect. Replace both with the header values when available."

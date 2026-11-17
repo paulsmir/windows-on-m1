@@ -425,8 +425,14 @@ int AaAdmacPlanChannelSetup(uint32_t ch, uint32_t word_bytes, uint32_t frame_wor
     r |= AD_W(AA_ADMAC_REG_CHAN_CTL(ch), 0);
     r |= AD_W(AA_ADMAC_REG_CARVEOUT(ch), (AA_ADMAC_SRAM_BLOCK << 16) | (carveout_block * AA_ADMAC_SRAM_BLOCK));
     r |= AaPush(plan, AA_OP_MODIFY, AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_BUS_WIDTH(ch), 0xffu, bw | frame);
-    r |= AD_W(AA_ADMAC_REG_FIFOCTL(ch), ((0x30u * word_bytes) << 16) | (0x18u * word_bytes));
+    r |= AD_W(AA_ADMAC_REG_FIFOCTL(ch), (AaAdmacFifoBytes(word_bytes) << 16) |
+                                        (AA_ADMAC_FIFO_THRESHOLD_WORDS * word_bytes));
     return r ? -1 : 0;
+}
+
+uint32_t AaAdmacFifoBytes(uint32_t word_bytes)
+{
+    return AA_ADMAC_FIFO_LIMIT_WORDS * word_bytes;
 }
 
 int AaAdmacPlanStart(uint32_t ch, uint32_t irq_index, struct aa_plan *plan)

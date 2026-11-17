@@ -31,6 +31,7 @@ static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULO
     return STATUS_SUCCESS;
 }
 
+/* Called with StreamLock held (DISPATCH_LEVEL): MMIO plans only, no delays. */
 NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
 {
     struct aa_plan plan;
@@ -42,13 +43,14 @@ NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
     if (rx != (S->Dir == AA_RT_CAPTURE))
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* machine table channel parity */
     sram = READ_REGISTER_ULONG(AdReg(Ctx, rx ? AA_ADMAC_REG_RX_SRAM_SIZE : AA_ADMAC_REG_TX_SRAM_SIZE));
-    if (AaAdmacPlanChannelSetup(ch, 4, 2, 0, sram, &plan))
+    if (AaAdmacPlanChannelSetup(ch, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 0, sram, &plan))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    S->CompletedPackets = 0;
-    status = AdPushDescriptor(Ctx, S, 0);
+    /* Continue the ACX packet sequence (reset only in Prepare): after a pause
+     * the next packet is CompletedPackets, in ring slot CompletedPackets % 2. */
+    status = AdPushDescriptor(Ctx, S, AaRtPacketIndex(S->CompletedPackets));
     if (!NT_SUCCESS(status))
         return status;
     if (AaAdmacPlanStart(ch, AA_ADMAC_IRQ_INDEX(Ctx), &plan))
@@ -56,7 +58,7 @@ NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    return AdPushDescriptor(Ctx, S, 1);
+    return AdPushDescriptor(Ctx, S, AaRtPacketIndex(S->CompletedPackets + 1u));
 }
 
 VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)

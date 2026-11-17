@@ -104,9 +104,9 @@ static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin)
         f.DataFormat.SubFormat = g_KsSubtypePcm;
         f.DataFormat.Specifier = g_KsSpecifierWfx;
         f.WaveFormatExt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-        f.WaveFormatExt.Format.nChannels = 2;
+        f.WaveFormatExt.Format.nChannels = AA_HP_CHANNELS;
         f.WaveFormatExt.Format.nSamplesPerSec = rates[i];
-        f.WaveFormatExt.Format.wBitsPerSample = 32;
+        f.WaveFormatExt.Format.wBitsPerSample = AA_HP_CONTAINER_BYTES * 8u;
         f.WaveFormatExt.Format.nBlockAlign = AA_FRAME_BYTES;
         f.WaveFormatExt.Format.nAvgBytesPerSec = rates[i] * AA_FRAME_BYTES;
         f.WaveFormatExt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
@@ -421,8 +421,8 @@ static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
 static NTSTATUS AaEvtGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
 {
     UNREFERENCED_PARAMETER(Stream);
-    /* ADMAC FIFO limit 0x30 words of 4 bytes (apple_audio_hw.c). */
-    *FifoSize = 0x30u * 4u;
+    /* The FIFO limit programmed by AaAdmacPlanChannelSetup (same derivation). */
+    *FifoSize = AaAdmacFifoBytes(AA_HP_CONTAINER_BYTES);
     *Delay = 0;
     return STATUS_SUCCESS;
 }

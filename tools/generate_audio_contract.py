@@ -74,6 +74,8 @@ def load_contract(path):
     hp = c["headphone"]
     if not (0 < hp["hsbias_ramp_ms"] <= 1000 and 0 < hp["hsdet_timeout_ms"] <= 2000):
         raise ValueError(f"{path}: headset bias/detect timing must be set (no code default)")
+    if not (-63 <= hp["hp_max_db"] <= 0) or not hp.get("hp_max_db_source"):
+        raise ValueError(f"{path}: headphone ceiling hp_max_db must be -63..0 dB with a source note")
     if not hp.get("hsbias_timing_source"):
         raise ValueError(f"{path}: headset timing needs a source note (value origin or NOT FROM SOURCE reason)")
     prot = spk["protection"]
@@ -155,7 +157,7 @@ def render_c(contracts):
                 f"{hp['admac_rx_channel']}u, {hp['slots']}u, {hp['slot_width']}u, {hp['bclk_ratio']}u, "
                 f"{hp['max_bclk_hz']}u}},",
                 f"    {{{CODECS[hp['codec']]}, 0x{_int(hp['codec_i2c_addr']):x}u, {hp['i2c_bus_hz']}u, "
-                f"{hp['jack_poll_ms']}u, {hp['codec_ts_inv']}u, {hp['hsbias_ramp_ms']}u, {hp['hsdet_timeout_ms']}u}},",
+                f"{hp['jack_poll_ms']}u, {hp['codec_ts_inv']}u, {hp['hsbias_ramp_ms']}u, {hp['hsdet_timeout_ms']}u, {hp['hp_max_db']}}},",
                 f"    {{1u, {spk['fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, 0u, 0u, "
                 f"{spk['bclk_ratio'] // spk['slot_width']}u, {spk['slot_width']}u, "
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",

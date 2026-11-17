@@ -96,7 +96,12 @@ struct aa_codec_desc {
     uint8_t ts_inv;          /* DT cirrus,ts-inv */
     uint32_t hsbias_ramp_ms;   /* headset bias settling before auto-detect (see config source note) */
     uint32_t hsdet_timeout_ms; /* bound on the polled auto-detect */
+    int32_t hp_max_db;         /* headphone mixer ceiling (dB, <= 0): no driver path exceeds it */
 };
+
+/* Headphone mixer target: user level (centi-dB, rounded toward attenuation)
+ * clamped to the machine ceiling; never above 0 dB. */
+int32_t AaHpTargetDb(int32_t user_cdb, int32_t ceiling_db);
 
 struct aa_amp_desc {
     enum aa_amp_kind kind;
@@ -166,6 +171,9 @@ struct aa_hp_codec_ops {
     int (*plan_capture_format)(uint32_t sample_bytes, struct aa_plan *plan);
     int (*plan_capture_power_up)(struct aa_plan *plan);
     int (*plan_capture_power_down)(struct aa_plan *plan);
+    /* Mixer level ramp from_db -> to_db (both <= 0) in step_db steps, step_us apart. */
+    int (*plan_mixer_ramp)(int32_t from_db, int32_t to_db, uint32_t step_db, uint32_t step_us,
+                           struct aa_plan *plan);
 };
 
 struct aa_amp_ops {

@@ -50,10 +50,10 @@ int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,
         if (hp->be_port_mask & (1u << i))
             out->be_port = (uint8_t)i;
     }
-    out->channels = 2;
+    out->channels = AA_HP_CHANNELS;
     out->slots = hp->slots;
     out->slot_width = hp->slot_width;
-    out->sample_width = 32; /* Windows 24-in-32 / 32-bit containers are MSB aligned */
+    out->sample_width = AA_HP_CONTAINER_BYTES * 8u; /* Windows 24-in-32 / 32-bit containers are MSB aligned */
     out->bclk_ratio = hp->bclk_ratio;
     out->sample_rate = sample_rate;
     out->slot_mask = (1u << hp->slots) - 1u;
@@ -65,6 +65,15 @@ int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,
     if (out->forbidden_port_mask & hp->be_port_mask)
         return -1; /* table error: headphone shares a speaker port */
     return AaMcaLinkValid(out) ? 0 : -1;
+}
+
+int32_t AaHpTargetDb(int32_t user_cdb, int32_t ceiling_db)
+{
+    int32_t db = user_cdb >= 0 ? 0 : -((-user_cdb + 99) / 100);
+
+    if (ceiling_db > 0)
+        ceiling_db = 0;
+    return db > ceiling_db ? ceiling_db : db;
 }
 
 /* ------------------------------------------------------------- backends -- */
@@ -110,6 +119,7 @@ static const struct aa_hp_codec_ops g_cs42l83_ops = {
     Cs42l83PlanCaptureFormat,
     Cs42l83PlanCapturePowerUp,
     Cs42l83PlanCapturePowerDown,
+    Cs42l83PlanMixerRamp,
 };
 
 static const struct aa_amp_ops g_tas2770_ops = {

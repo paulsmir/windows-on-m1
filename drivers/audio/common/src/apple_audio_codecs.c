@@ -168,6 +168,35 @@ int Cs42l83PlanPlaybackMute(struct aa_plan *plan)
     return r ? -1 : 0;
 }
 
+int Cs42l83PlanMixerRamp(int32_t from_db, int32_t to_db, uint32_t step_db, uint32_t step_us, struct aa_plan *plan)
+{
+    int32_t db;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (from_db > 0 || to_db > 0 || step_db == 0 || step_db > 63u)
+        return -1;
+    if (from_db < CS42L83_MIXER_MUTE_DB)
+        from_db = CS42L83_MIXER_MUTE_DB;
+    if (to_db < CS42L83_MIXER_MUTE_DB)
+        to_db = CS42L83_MIXER_MUTE_DB;
+    db = from_db;
+    for (;;) {
+        if (db < to_db)
+            db = (to_db - db > (int32_t)step_db) ? db + (int32_t)step_db : to_db;
+        else if (db > to_db)
+            db = (db - to_db > (int32_t)step_db) ? db - (int32_t)step_db : to_db;
+        r |= C_W(CS42L83_MIXER_CHA_VOL, Cs42l83MixerVolumeReg(db));
+        r |= C_W(CS42L83_MIXER_CHB_VOL, Cs42l83MixerVolumeReg(db));
+        if (r || db == to_db)
+            break;
+        r |= C_DELAY(step_us);
+    }
+    return r ? -1 : 0;
+}
+
 uint32_t Cs42l83MixerVolumeReg(int32_t gain_db)
 {
     if (gain_db >= 0)

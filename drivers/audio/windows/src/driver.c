@@ -52,8 +52,7 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     ctx->CodecPage = 0xff;
-    ctx->Muted = TRUE;
-    ctx->VolumeDbX100 = -2000; /* conservative initial headphone level: -20 dB */
+    ctx->VolumeDbX100 = -2000; /* level request; the machine ceiling caps it (hp_max_db) */
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock);
     if (!NT_SUCCESS(status))

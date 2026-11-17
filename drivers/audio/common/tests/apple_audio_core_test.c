@@ -920,6 +920,84 @@ static void TestLinkSharingPlans(void)
     CHECK(g_aa_machines[0]->hp_codec.hsdet_timeout_ms > 0);
 }
 
+static void TestHearingSafety(void)
+{
+    const struct aa_hp_codec_ops *c = AaHpCodecOps(AA_CODEC_CS42L83);
+    const struct aa_machine *m = g_aa_machines[0];
+    struct aa_plan plan;
+    uint32_t i, writes = 0, delays = 0;
+    int32_t prev = CS42L83_MIXER_MUTE_DB, db;
+
+    /* 0x3f is the mixer mute code; -63 dB and below map to it. */
+    CHECK(c->mixer_reg(CS42L83_MIXER_MUTE_DB) == 0x3fu && c->mixer_reg(-1000) == 0x3fu);
+    CHECK(c->mixer_reg(0) == 0 && c->mixer_reg(5) == 0 && c->mixer_reg(-20) == 20u);
+
+    /* Ceiling: machine value set, <= 0; target never above it, rounds toward attenuation. */
+    CHECK(m->hp_codec.hp_max_db <= 0 && m->hp_codec.hp_max_db >= -63);
+    CHECK(AaHpTargetDb(-2000, -20) == -20);
+    CHECK(AaHpTargetDb(0, -20) == -20);          /* user 0 dB still capped */
+    CHECK(AaHpTargetDb(5000, -20) == -20);
+    CHECK(AaHpTargetDb(-2001, -20) == -21);      /* toward attenuation */
+    CHECK(AaHpTargetDb(-3000, -20) == -30);
+    CHECK(AaHpTargetDb(-1000, 6) == -10);        /* positive ceiling treated as 0 dB */
+    CHECK(AaHpTargetDb(100, 6) == 0);
+
+    /* Ramp mute -> -20 dB: monotonic up, never above target, ends exactly at it,
+     * both channels per step, a delay between steps, fits one plan. */
+    CHECK(c->plan_mixer_ramp(CS42L83_MIXER_MUTE_DB, -20, 3u, 2000u, &plan) == 0);
+    for (i = 0; i < plan.count; i++) {
+        const struct aa_op *o = &plan.ops[i];
+        if (o->kind == AA_OP_DELAY_US) { delays++; CHECK(o->value == 2000u); continue; }
+        CHECK(o->kind == AA_OP_WRITE);
+        CHECK(o->offset == CS42L83_MIXER_CHA_VOL || o->offset == CS42L83_MIXER_CHB_VOL);
+        db = -(int32_t)o->value;
+        if (o->offset == CS42L83_MIXER_CHA_VOL) {
+            CHECK(db > prev && db - prev <= 3 && db <= -20);
+            CHECK(plan.ops[i + 1].offset == CS42L83_MIXER_CHB_VOL && plan.ops[i + 1].value == o->value);
+            prev = db;
+        }
+        writes++;
+    }
+    CHECK(prev == -20 && plan.ops[plan.count - 1].value == 20u && delays == writes / 2u - 1u);
+    /* First step is above mute by at most one step. */
+    CHECK(plan.ops[0].value == 60u);
+    /* Ramp down to mute (pause) and degenerate cases. */
+    CHECK(c->plan_mixer_ramp(-20, CS42L83_MIXER_MUTE_DB, 63u, 0u, &plan) == 0 && plan.count == 2 &&
+          plan.ops[0].value == 0x3fu);
+    CHECK(c->plan_mixer_ramp(-20, -20, 3u, 2000u, &plan) == 0 && plan.count == 2 && plan.ops[0].value == 20u);
+    CHECK(c->plan_mixer_ramp(-63, 1, 3u, 2000u, &plan) != 0);   /* gain above 0 dB refused */
+    CHECK(c->plan_mixer_ramp(-63, -20, 0u, 2000u, &plan) != 0);
+    CHECK(c->plan_mixer_ramp(-63, 0, 1u, 2000u, &plan) != 0);   /* too many steps: refused, not truncated */
+}
+
+static void TestStreamDerivations(void)
+{
+    struct aa_link_config l;
+    struct aa_plan plan;
+    const struct aa_op *op;
+
+    /* One frame-format source: link, ADMAC, codec agree with AA_HP_FRAME_BYTES. */
+    CHECK(AA_HP_FRAME_BYTES == 8u);
+    CHECK(AaMachineHeadphoneLink(g_aa_machines[0], 48000u, &l) == 0);
+    CHECK(l.channels * (l.sample_width / 8u) == AA_HP_FRAME_BYTES);
+    CHECK(l.slot_width >= l.sample_width || l.sample_width == 32u);
+    /* ADMAC bus width/frame for 4-byte words x 2 and the FIFO limit reported to ACX. */
+    CHECK(AaAdmacPlanChannelSetup(1u, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 0, 0x4000u, &plan) == 0);
+    CHECK((op = Find(&plan, AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_BUS_WIDTH(1u), 0)) && op->value == (0x2u | 0x10u));
+    CHECK((op = Find(&plan, AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_FIFOCTL(1u), 0)) &&
+          (op->value >> 16) == AaAdmacFifoBytes(AA_HP_CONTAINER_BYTES) && AaAdmacFifoBytes(4u) == 192u);
+    /* Codec ASP slot size from the container: 32-bit -> width code 3. */
+    CHECK(Cs42l83PlanCaptureFormat(AA_HP_CONTAINER_BYTES, &plan) == 0 && (plan.ops[0].value & 3u) == 3u);
+    /* Resume after pause continues the packet sequence (no reset to packet 0). */
+    CHECK(AaRtPacketIndex(3u) == 1u && AaRtPacketIndex(4u) == 0u);
+    /* ADMAC descriptor length = packet size exactly (3840 B, not 16 KiB). */
+    {
+        uint32_t w[4];
+        CHECK(AaAdmacDescriptor(0x100000u, 3840u, w) == 0 && w[2] == 3840u && w[3] == AA_ADMAC_DESC_NOTIFY);
+        CHECK(AaAdmacDescriptor(0x100000u, 3842u, w) != 0);
+    }
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -938,6 +1016,8 @@ int main(void)
     TestHeadsetTypeDetect();
     TestRtRing();
     TestLinkSharingPlans();
+    TestHearingSafety();
+    TestStreamDerivations();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

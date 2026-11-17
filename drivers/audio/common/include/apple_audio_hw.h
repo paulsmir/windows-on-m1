@@ -255,6 +255,12 @@ uint32_t AaGpioOutputValue(uint32_t current, int high);
 #define AA_ADMAC_DESC_NOTIFY 0x10000u
 #define AA_ADMAC_SRAM_BLOCK 2048u
 
+/* FIFO limit in bytes for a bus word size (the value programmed into
+ * FIFOCTL and reported to ACX as the hardware FIFO). */
+#define AA_ADMAC_FIFO_LIMIT_WORDS 0x30u
+#define AA_ADMAC_FIFO_THRESHOLD_WORDS 0x18u
+uint32_t AaAdmacFifoBytes(uint32_t word_bytes);
+
 /* Channel setup for a cyclic stream: rings reset, SRAM carveout block,
  * bus width (word bytes 1/2/4, frame words 1/2/4), FIFO limit/threshold. */
 int AaAdmacPlanChannelSetup(uint32_t ch, uint32_t word_bytes, uint32_t frame_words,
@@ -273,6 +279,12 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
  * allocation; positions count completed packets.
  * ------------------------------------------------------------------------ */
 #define AA_RT_RING_PACKETS 2u
+/* Headphone-link stream format: the one source for channels, container
+ * size and frame size (ACX formats, ADMAC bus width/frame, codec ASP slots,
+ * MCA sample_width all derive from these). */
+#define AA_HP_CHANNELS 2u
+#define AA_HP_CONTAINER_BYTES 4u
+#define AA_HP_FRAME_BYTES (AA_HP_CHANNELS * AA_HP_CONTAINER_BYTES)
 #define AA_RT_DIRS 2u
 enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1 };
 

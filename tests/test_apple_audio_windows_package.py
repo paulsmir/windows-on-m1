@@ -92,6 +92,44 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         for marker in ("AUDIO_M_FIRST_HALF", "AUDIO_M_SECOND_HALF", "AUDIO_M_DONE", "HsDetResult", "-PlayTone"):
             self.assertIn(marker.lstrip("-"), rec)
 
+    def test_mixer_leaves_mute_only_by_ramp_in_render_run(self):
+        # Regression: the mixer was pinned at mute (no ACX volume element cleared `Muted`),
+        # so H2 would have been silent; and nothing ramped.  Rules now:
+        hp = (WIN / "src" / "headphone.c").read_text()
+        srcs = "\n".join(p.read_text() for p in SOURCES)
+        self.assertNotIn("Muted", srcs)
+        self.assertNotIn("mixer_reg(", srcs.replace("plan_mixer_ramp", ""))  # only the ramp plan writes the mixer
+        self.assertEqual(hp.count("MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx)"), 1)
+        run = hp[hp.index("NTSTATUS AaHeadphoneStreamRun"):hp.index("VOID AaHeadphoneStreamPause")]
+        self.assertLess(run.index("AaMcaPlanTxRun"), run.index("HpTargetDb(Ctx)"))      # after data flows
+        self.assertIn("!rx", run[run.index("HpTargetDb") - 120:run.index("HpTargetDb")])
+        pause = hp[hp.index("VOID AaHeadphoneStreamPause"):hp.index("VOID AaHeadphoneStreamRelease")]
+        self.assertLess(pause.index("AaHeadphoneMixerMute"), pause.index("AaMcaPlanTxStop"))  # mute first
+        link = hp[hp.index("static NTSTATUS LinkAcquire"):hp.index("static VOID LinkRelease")]
+        self.assertLess(link.index("AaHeadphoneMixerMute"), link.index("plan_unmute"))      # mute before HP power
+        self.assertIn("hp_max_db", hp)
+
+    def test_packet_sequence_and_dpc_race(self):
+        hp = (WIN / "src" / "headphone.c").read_text()
+        ad = (WIN / "src" / "admac.c").read_text()
+        # Regression: Pause -> Run reset the ACX packet counter to 0.
+        self.assertNotIn("CompletedPackets = 0", ad)
+        self.assertEqual("\n".join(p.read_text() for p in SOURCES).count("CompletedPackets = 0"), 1)
+        self.assertIn("AdPushDescriptor(Ctx, S, AaRtPacketIndex(S->CompletedPackets))", ad)
+        # Regression: Running was set before the descriptors were pushed, outside the lock.
+        run = hp[hp.index("NTSTATUS AaHeadphoneStreamRun"):hp.index("VOID AaHeadphoneStreamPause")]
+        locked = run[run.index("WdfSpinLockAcquire"):run.index("WdfSpinLockRelease")]
+        self.assertIn("AaAdmacStart(Ctx, s)", locked)
+        self.assertIn("s->Running = NT_SUCCESS(status)", locked)
+        pause = hp[hp.index("VOID AaHeadphoneStreamPause"):hp.index("VOID AaHeadphoneStreamRelease")]
+        self.assertLess(pause.index("s->Running = FALSE"), pause.index("AaAdmacStop"))
+
+    def test_format_constants_have_one_source(self):
+        srcs = "\n".join(p.read_text() for p in SOURCES)
+        self.assertIn("AaAdmacFifoBytes(AA_HP_CONTAINER_BYTES)", srcs)
+        self.assertIn("AaAdmacPlanChannelSetup(ch, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS", srcs)
+        self.assertNotRegex(srcs, r"0x30u \* 4u|nChannels = 2;|wBitsPerSample = 32;|plan_configure\(sclk, Rate, 2, 4")
+
     def test_dma_length_is_the_acx_packet_size(self):
         # Regression: descriptors and positions used the 16 KiB-rounded allocation.
         ad = (WIN / "src" / "admac.c").read_text()

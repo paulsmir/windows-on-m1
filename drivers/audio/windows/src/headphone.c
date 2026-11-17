@@ -61,15 +61,28 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     return status;
 }
 
-NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx)
+/*
+ * Hearing safety (DESIGN.md 2.3a): the headphone mixer is at mute (code 0x3f)
+ * whenever no render stream runs.  It leaves mute only in render Run, after
+ * the TX SERDES carries DMA data, by a ramp to AaHpTargetDb(user, machine
+ * ceiling) and returns to mute first thing in render Pause.  No other code
+ * writes the mixer.
+ */
+static NTSTATUS MixerRamp(PAA_DEVICE_CONTEXT Ctx, int32_t FromDb, int32_t ToDb, uint32_t StepDb, uint32_t StepUs)
 {
-    LONG db = Ctx->VolumeDbX100 >= 0 ? 0 : -((-Ctx->VolumeDbX100 + 99) / 100); /* toward attenuation */
-    UCHAR reg = (UCHAR)Ctx->Codec->mixer_reg(Ctx->Muted ? -1000 : db);
-    NTSTATUS status = AaCodecWrite(Ctx, Ctx->Codec->mixer_regs[0], reg);
+    struct aa_plan plan;
 
-    if (NT_SUCCESS(status))
-        status = AaCodecWrite(Ctx, Ctx->Codec->mixer_regs[1], reg);
-    return status;
+    return RunBuilt(Ctx, Ctx->Codec->plan_mixer_ramp(FromDb, ToDb, StepDb, StepUs, &plan), &plan);
+}
+
+NTSTATUS AaHeadphoneMixerMute(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    return MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, CS42L83_MIXER_MUTE_DB, 1u, 0u);
+}
+
+static int32_t HpTargetDb(PAA_DEVICE_CONTEXT Ctx)
+{
+    return AaHpTargetDb(Ctx->VolumeDbX100, Ctx->Machine->hp_codec.hp_max_db);
 }
 
 /* ---------------------------------------------------------------- link -- */
@@ -101,7 +114,7 @@ static NTSTATUS LinkAcquire(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir, ULONG Ra
         if (Rate != Ctx->SampleRate)
             return STATUS_DEVICE_BUSY; /* one link rate for both directions */
         if (Dir == AA_RT_RENDER) {
-            status = AaHeadphoneApplyVolume(Ctx);
+            status = AaHeadphoneMixerMute(Ctx); /* the ramp in Run raises it */
             if (NT_SUCCESS(status))
                 status = RunBuilt(Ctx, c->plan_hp_mute(0, &plan), &plan);
             if (!NT_SUCCESS(status))
@@ -116,9 +129,9 @@ static NTSTATUS LinkAcquire(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir, ULONG Ra
     Ctx->SampleRate = Rate;
     status = RunBuilt(Ctx, AaMcaPlanTxConfigure(&link, &plan), &plan);
     if (NT_SUCCESS(status))
-        status = RunBuilt(Ctx, c->plan_configure(sclk, Rate, 2, 4, &plan), &plan);
+        status = RunBuilt(Ctx, c->plan_configure(sclk, Rate, AA_HP_CHANNELS, AA_HP_CONTAINER_BYTES, &plan), &plan);
     if (NT_SUCCESS(status))
-        status = AaHeadphoneApplyVolume(Ctx);
+        status = AaHeadphoneMixerMute(Ctx); /* before any HP power/unmute */
     if (NT_SUCCESS(status))
         status = RunBuilt(Ctx, AaMcaPlanClocksOn(&link, &plan), &plan);
     if (NT_SUCCESS(status))
@@ -144,8 +157,12 @@ static VOID LinkRelease(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     Ctx->LinkUsers &= ~(1u << Dir);
     if (!Ctx->LinkUsers)
         LinkDown(Ctx);
-    else if (Dir == AA_RT_RENDER && !Ctx->Codec->plan_hp_mute(1, &plan))
-        (VOID)AaRunPlan(Ctx, &plan); /* capture keeps the link; headphones go quiet */
+    else if (Dir == AA_RT_RENDER) {
+        /* Capture keeps the link; headphones go quiet. */
+        (VOID)AaHeadphoneMixerMute(Ctx);
+        if (!Ctx->Codec->plan_hp_mute(1, &plan))
+            (VOID)AaRunPlan(Ctx, &plan);
+    }
 }
 
 /* ------------------------------------------------------------- streams -- */
@@ -170,7 +187,7 @@ NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_d
         link = HpLink(Ctx, SampleRate);
         status = RunBuilt(Ctx, AaMcaPlanRxConfigure(&link, &plan), &plan);
         if (NT_SUCCESS(status))
-            status = RunBuilt(Ctx, c->plan_capture_format(4, &plan), &plan);
+            status = RunBuilt(Ctx, c->plan_capture_format(AA_HP_CONTAINER_BYTES, &plan), &plan);
         if (NT_SUCCESS(status))
             status = RunBuilt(Ctx, c->plan_capture_power_up(&plan), &plan);
         if (!NT_SUCCESS(status)) {
@@ -179,8 +196,12 @@ NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_d
             LinkRelease(Ctx, Dir);
         }
     }
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        /* Packet numbering restarts only here (Stop -> Pause), never on Pause -> Run. */
+        s->CompletedPackets = 0;
+        s->LastCompletionQpc = 0;
         s->Prepared = TRUE;
+    }
     WdfWaitLockRelease(Ctx->LinkLock);
     return status;
 }
@@ -198,12 +219,17 @@ NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir D
     status = RunBuilt(Ctx, rx ? AaMcaPlanRxArm(&link, &plan) : AaMcaPlanTxArm(&link, &plan), &plan);
     if (!NT_SUCCESS(status))
         return status;
+    /* Channel setup + both descriptor pushes under StreamLock: the DPC can
+     * neither drain nor push into a half-written descriptor FIFO. */
     WdfSpinLockAcquire(Ctx->StreamLock);
-    s->Running = TRUE;
-    WdfSpinLockRelease(Ctx->StreamLock);
     status = AaAdmacStart(Ctx, s);
+    s->Running = NT_SUCCESS(status);
+    WdfSpinLockRelease(Ctx->StreamLock);
     if (NT_SUCCESS(status))
         status = RunBuilt(Ctx, rx ? AaMcaPlanRxRun(&link, &plan) : AaMcaPlanTxRun(&link, &plan), &plan);
+    /* Render: leave mute only now that DMA data reaches the codec (3 dB / 2 ms). */
+    if (NT_SUCCESS(status) && !rx)
+        status = MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx), 3u, 2000u);
     if (!NT_SUCCESS(status))
         AaHeadphoneStreamPause(Ctx, Dir);
     return status;
@@ -214,14 +240,17 @@ VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir
     AA_STREAM_STATE *s = &Ctx->Strm[Dir];
     struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
-    int built = Dir == AA_RT_CAPTURE ? AaMcaPlanRxStop(&link, &plan) : AaMcaPlanTxStop(&link, &plan);
 
-    if (!built)
-        (VOID)AaRunPlan(Ctx, &plan);
-    AaAdmacStop(Ctx, s);
+    /* Render: mixer to mute before the data stops (no click, no stale level on the next Run). */
+    if (Dir == AA_RT_RENDER)
+        (VOID)AaHeadphoneMixerMute(Ctx);
+    /* DPC stops draining/pushing before the channel is torn down. */
     WdfSpinLockAcquire(Ctx->StreamLock);
     s->Running = FALSE;
     WdfSpinLockRelease(Ctx->StreamLock);
+    if (!(Dir == AA_RT_CAPTURE ? AaMcaPlanRxStop(&link, &plan) : AaMcaPlanTxStop(&link, &plan)))
+        (VOID)AaRunPlan(Ctx, &plan);
+    AaAdmacStop(Ctx, s);
 }
 
 VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
