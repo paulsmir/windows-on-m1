@@ -151,7 +151,7 @@ NTSTATUS AiTrackpadVhfStart(PAI_DEVICE_CONTEXT Context)
     VHFHANDLE handle = NULL;
     NTSTATUS status;
 
-    PAGED_CODE();
+    /* PASSIVE_LEVEL (worker, D0Exit, ReleaseHardware); non-paged. */
     if (!Context || !Context->Device)
         return STATUS_INVALID_PARAMETER;
     if (Context->TrackpadInit.phase != AI_TRACKPAD_INIT_READY)
@@ -244,7 +244,7 @@ VOID AiTrackpadVhfStop(PAI_DEVICE_CONTEXT Context)
 {
     VHFHANDLE handle;
 
-    PAGED_CODE();
+    /* PASSIVE_LEVEL (worker, D0Exit, ReleaseHardware); non-paged. */
     if (!Context)
         return;
     handle = Context->TrackpadVhf.Handle;

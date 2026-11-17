@@ -146,8 +146,12 @@ static VOID AiBacklightSend(PAI_DEVICE_CONTEXT Context, ULONG Ioctl, LONG Value)
     if (!target)
         return;
 
+    /* Parent: the device, not the target.  A backlight removal deletes the
+     * target (and would delete its children) while this worker may still be
+     * formatting or sending; the reference above keeps the target handle
+     * valid, the request is deleted here or by the completion routine. */
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = target;
+    attributes.ParentObject = Context->Device;
     status = WdfRequestCreate(&attributes, target, &request);
     if (NT_SUCCESS(status)) {
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);

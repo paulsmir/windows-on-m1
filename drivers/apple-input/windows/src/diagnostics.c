@@ -35,13 +35,17 @@ static NTSTATUS AiSha256(const UCHAR *Bytes, ULONG Length,
 NTSTATUS AiDiagnosticsInitialize(WDFDEVICE Device, PAI_DEVICE_CONTEXT Context)
 {
     WDF_IO_QUEUE_CONFIG queue_config;
+    WDF_OBJECT_ATTRIBUTES attributes;
     NTSTATUS status;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue_config,
                                             WdfIoQueueDispatchParallel);
     queue_config.EvtIoDeviceControl = AiDiagnosticsEvtIoDeviceControl;
-    status = WdfIoQueueCreate(Device, &queue_config,
-                              WDF_NO_OBJECT_ATTRIBUTES,
+    /* The capture IOCTLs take wait locks with a NULL timeout (PASSIVE only);
+     * without this the queue may dispatch at <= DISPATCH_LEVEL (audit F2). */
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(Device, &queue_config, &attributes,
                               &Context->DiagnosticQueue);
     if (!NT_SUCCESS(status))
         return status;
@@ -175,6 +179,10 @@ VOID AiDiagnosticsEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     } else {
         snapshot_size = sizeof(AI_DIAGNOSTIC_SNAPSHOT_V1);
         snapshot_version = AI_DIAGNOSTIC_SNAPSHOT_VERSION_1;
+    }
+    if (snapshot_size > output_length) {   /* cannot happen; bounds the copy */
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
     }
     AiDiagnosticsPublish(context);
     RtlCopyMemory(output, &context->Diagnostics, snapshot_size);

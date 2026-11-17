@@ -339,7 +339,10 @@ int main(void)
         self.assertIn("AI_PTP_REPORT_INPUT", submit)
         self.assertIn("VhfReadReportSubmit", submit)
         stop = self.c_function_body(source, "AiTrackpadVhfStop")
-        self.assertIn("PAGED_CODE", stop)
+        # PASSIVE-only (VhfDelete waits) but non-paged: Code Analysis C28172
+        # rejects PAGED_CODE outside alloc_text(PAGE) (IRQL audit F3).
+        self.assertIn("PASSIVE_LEVEL", stop)
+        self.assertNotIn("PAGED_CODE", stop)
         self.assertIn("VhfDelete(handle, TRUE)", stop)
 
         start_manager = self.c_function_body(frontend, "AiVhfFrontendStart")

@@ -186,5 +186,47 @@ class AppleInputHotkeyTests(unittest.TestCase):
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 4)
 
+    def test_backlight_request_is_not_a_child_of_the_io_target(self):
+        """IRQL/lock audit F10: a request parented to the I/O target is deleted
+        with it when the backlight device is removed while the worker is still
+        formatting/sending it.  Parent it to the device instead."""
+        link = (WINDOWS / "src" / "backlight_link.c").read_text()
+        send = link[link.index("static VOID AiBacklightSend("):]
+        send = send[:send.index("\n}\n")]
+        self.assertNotIn("attributes.ParentObject = target;", send)
+        self.assertIn("attributes.ParentObject = Context->Device;", send)
+
+    def test_diagnostic_queue_runs_at_passive(self):
+        """IRQL/lock audit F2: capture IOCTLs take wait locks with a NULL timeout
+        (PASSIVE only); the queue must not be dispatched above PASSIVE."""
+        diag = (WINDOWS / "src" / "diagnostics.c").read_text()
+        init = diag[diag.index("NTSTATUS AiDiagnosticsInitialize("):]
+        init = init[:init.index("\n}\n")]
+        self.assertIn("ExecutionLevel = WdfExecutionLevelPassive", init)
+        self.assertNotIn("WDF_NO_OBJECT_ATTRIBUTES,\n                              &Context->DiagnosticQueue", init)
+
+    def test_paged_code_only_in_paged_functions(self):
+        """Code Analysis C28172 (audit F3): PAGED_CODE() in a function that is
+        not in alloc_text(PAGE) is a false contract.  Applies to both drivers."""
+        import re
+        roots = [WINDOWS / "src",
+                 ROOT / "drivers" / "apple-kbd-backlight" / "windows" / "src"]
+        for root in roots:
+            for path in sorted(root.glob("*.c")):
+                text = path.read_text()
+                paged = set(re.findall(r"alloc_text\(PAGE,\s*(\w+)\)", text))
+                for match in re.finditer(r"^(?:NTSTATUS|VOID|static\s+\w+|\w+)\s+\**(\w+)\([^;{]*\)\s*\{", text, re.M):
+                    name = match.group(1)
+                    body = text[match.end():]
+                    end = body.find("\n}\n")
+                    if "PAGED_CODE()" in body[:end]:
+                        self.assertIn(name, paged, f"{path.name}: {name} has PAGED_CODE but is not paged")
+
+    def test_snapshot_copy_is_bounded_by_the_output_length(self):
+        """Code Analysis C6386 at the snapshot copy: an explicit bound."""
+        diag = (WINDOWS / "src" / "diagnostics.c").read_text()
+        copy = diag.index("RtlCopyMemory(output, &context->Diagnostics, snapshot_size);")
+        self.assertIn("if (snapshot_size > output_length)", diag[copy - 400:copy])
+
 if __name__ == "__main__":
     unittest.main()
