@@ -773,6 +773,22 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedExchange(&ctx->DevGone, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
         self.assertIn("BcmBusGoneReceipts(Device, BcmBusGetContext(Device));", MP)
 
+    def test_prev_stop_record_0147(self):
+        # 0.1.47.0 (EXP2627): the next start's receipt clear deleted the stop record of a restart.
+        # The four stop values are read before the delete loop and written back as Prev* after it;
+        # D0Exit compares the target state by name (D3Final = 5, D3 = 4), never by a number.
+        cl = body(BUS, "static VOID BcmClearReceipts(")
+        self.assertLess(cl.index("WdfRegistryQueryULong(key, &pn, &prev[k])"), cl.index("ZwDeleteValueKey(h, &name)"))
+        self.assertLess(cl.index('L"ReceiptsCleared"'), cl.index("BcmWriteReceipt(Device, BcmStopRecordPrev[k], prev[k]);"))
+        for n in ("WlanD0ExitTarget", "StopReaders", "QuiesceChip", "ReleaseAfterDx"):
+            self.assertIn(f'L"{n}"', BUS)
+            self.assertIn(f'L"Prev{n}"', BUS)
+        d0x = body(MP, "NTSTATUS WlanEvtD0Exit(")
+        self.assertIn("if (TargetState == WdfPowerDeviceD3Final)", d0x)
+        self.assertIsNone(__import__("re").search(r"TargetState\s*[=!<>]=?\s*\d", d0x))
+        self.assertLess(d0x.index("WlanWriteCounters(Device);"), d0x.index("BcmBusFlushReceipts(Device);"))
+        self.assertIn("BcmBusFlushReceipts(Device);", body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device"))
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

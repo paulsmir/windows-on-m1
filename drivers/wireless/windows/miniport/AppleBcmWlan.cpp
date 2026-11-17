@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 46u
+#define WLAN_VERSION 47u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -2875,10 +2875,13 @@ NTSTATUS WlanEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target
      * only when this function is being removed or disabled (D3Final, as ReleaseHardware did
      * before), never at a system restart/shutdown or a low-power Dx, where 0.1.43.0 did no
      * reset either.  Either way this is the last chip access. */
+    /* WDF_POWER_DEVICE_STATE: D3 = 4 (restart, shutdown, low power), D3Final = 5 (disable,
+     * remove); compared by name, never by number */
     if (TargetState == WdfPowerDeviceD3Final)
         BcmBusQuiesceChip(Device, bus);      /* still D0, interrupts off */
     bus->DxDone = TRUE;
     WlanWriteCounters(Device);
+    BcmBusFlushReceipts(Device);             /* 0.1.47.0: the stop record survives a restart */
     return STATUS_SUCCESS;
 }
 

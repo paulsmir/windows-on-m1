@@ -461,6 +461,7 @@ VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx);
 VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.46.0 */
+VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device);                      /* 0.1.47.0 */
 
 /* services for the client drivers */
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);

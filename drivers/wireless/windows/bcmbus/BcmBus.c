@@ -3962,15 +3962,27 @@ static VOID BcmConnectInterrupt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx,
  * load in the same boot could look current (EXP2519).  At every load all values of the
  * device's hardware key are deleted first; names starting with "Wdf" (framework) and all
  * subkeys are kept.  PASSIVE_LEVEL. */
+/* 0.1.47.0: the previous stop record (written at D0Exit / ReleaseHardware of the previous
+ * device start or boot) is kept across the clear as Prev<name>; 0xffffffff = absent */
+static const PCWSTR BcmStopRecord[4] = {L"WlanD0ExitTarget", L"StopReaders", L"QuiesceChip", L"ReleaseAfterDx"};
+static const PCWSTR BcmStopRecordPrev[4] = {L"PrevWlanD0ExitTarget", L"PrevStopReaders", L"PrevQuiesceChip",
+                                            L"PrevReleaseAfterDx"};
+
 static VOID BcmClearReceipts(_In_ WDFDEVICE Device)
 {
     WDFKEY key = NULL;
     HANDLE h;
-    ULONG cleared = 0, index = 0, guard;
+    ULONG cleared = 0, index = 0, guard, k, prev[4];
     UCHAR buf[sizeof(KEY_VALUE_BASIC_INFORMATION) + 256 * sizeof(WCHAR)];
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
+    for (k = 0; k < 4u; k++) {
+        UNICODE_STRING pn;
+        RtlInitUnicodeString(&pn, BcmStopRecord[k]);
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &pn, &prev[k])))
+            prev[k] = 0xffffffffu;
+    }
     h = WdfRegistryWdmGetHandle(key);
     for (guard = 0; guard < 4096; guard++) {
         PKEY_VALUE_BASIC_INFORMATION vi = (PKEY_VALUE_BASIC_INFORMATION)buf;
@@ -3992,6 +4004,21 @@ static VOID BcmClearReceipts(_In_ WDFDEVICE Device)
     (VOID)ZwFlushKey(h);
     WdfRegistryClose(key);
     BcmWriteReceipt(Device, L"ReceiptsCleared", cleared);
+    for (k = 0; k < 4u; k++)
+        BcmWriteReceipt(Device, BcmStopRecordPrev[k], prev[k]);   /* 0.1.47.0 */
+}
+
+/* 0.1.47.0: flush the device key after the stop record is written, so a shutdown or restart
+ * keeps it for the next boot's Prev* values (if the registry is already closed for writes at
+ * that point, the Prev* values read absent and the next boot shows it) */
+VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+        WdfRegistryClose(key);
+    }
 }
 
 NTSTATUS
@@ -4223,6 +4250,7 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
         InterlockedExchange(&ctx->RingsUp, 0);
     }
     BcmWriteReceipt(Device, L"ReleaseAfterDx", ctx->DxDone ? 1u : 0u);
+    BcmBusFlushReceipts(Device);                 /* 0.1.47.0 */
     if (ctx->IntLineValid && ctx->BusValid) {
         (VOID)ctx->Bus.SetBusData(ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &ctx->IntLineSaved, CFG_INTLINE, 1);
         ctx->IntLineValid = FALSE;
