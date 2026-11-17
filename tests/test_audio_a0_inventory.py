@@ -46,6 +46,14 @@ class AudioA0InventoryTests(unittest.TestCase):
         del bad["nodes"]["/arm-io/i2c3"]
         self.assertTrue(any("/arm-io/i2c3: missing" in p for p in a0.compare(bad, self.c)))
 
+    def test_dart_sharing_is_reported(self):
+        inv = matching_inventory(self.c)
+        inv["dart_phandle"] = 77
+        inv["dart_refs"] = {"/arm-io/admac-sio": {"iommu-parent": 77}, "/arm-io/sio": {"iommu-parent": 77}}
+        self.assertEqual(a0.compare(inv, self.c), [])
+        inv["dart_refs"]["/arm-io/dpaudio0"] = {"iommu-parent": 77}
+        self.assertTrue(any("shared with" in p and "dpaudio0" in p for p in a0.compare(inv, self.c)))
+
     def test_script_never_touches_audio_mmio(self):
         src = (ROOT / "tools" / "audio_a0_inventory.py").read_text()
         # the only read32 is the PMGR PS register read

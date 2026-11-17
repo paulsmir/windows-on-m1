@@ -505,6 +505,104 @@ static void TestProtection(void)
     CHECK(ctx.s[0].t_coil_ndeg == 99ll * SP_NDEG_PER_DEG);
 }
 
+/* ---------------------------------------------- synthetic-parameter properties */
+
+static uint32_t g_lcg = 12345u;
+static uint32_t Rand(void)
+{
+    g_lcg = g_lcg * 1664525u + 1013904223u;
+    return g_lcg >> 8;
+}
+
+static void TestProtectionSyntheticProperties(void)
+{
+    /* One speaker, fast time constants, low limits: not a real speaker. */
+    static const struct sp_model_params syn = {
+        1u, 1u, 2u, 48000u,
+        30000, 2000, 10000, /* ambient 30, hyst 2, window 10 degC */
+        5u, 8u, -900, 200u,
+        {
+            {40000, 20000, 500, 5000, 70000, 5000, 6000, 2000, 10000, 0u, 1u},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u},
+        },
+    };
+    static int16_t fr[1024 * 2];
+    struct sp_ctx ctx;
+    const struct aa_amp_ops *amp = AaAmpOps(AA_AMP_TAS2770);
+    uint64_t now = MS(1000), pt = 1024ull * 10000000ull / 48000u;
+    int32_t prev_gain = 0;
+    int64_t prev_temp = 0;
+    int run, b, f, faults = 0, protected_blocks = 0;
+
+    for (run = 0; run < 40; run++) {
+        int16_t level = (int16_t)(Rand() % 12000u);
+        int32_t user_cdb = -(int32_t)(Rand() % 6000u);
+        CHECK(SpInit(&ctx, &syn, (int)(Rand() & 1u)) == SP_STATE_LOCKED);
+        CHECK(SpAmpDvcReg(&ctx, amp, user_cdb) == amp->dvc_lock_floor); /* locked before sense */
+        SpSense(&ctx, 1, now);
+        SpPlayback(&ctx, 1, now);
+        prev_gain = 0;
+        prev_temp = 0;
+        for (b = 0; b < 300 && ctx.state != SP_STATE_FAULT; b++) {
+            int32_t g;
+            for (f = 0; f < 1024; f++) {
+                fr[f * 2 + 0] = level;
+                fr[f * 2 + 1] = level;
+            }
+            now += pt;
+            g = SpProcessBlock(&ctx, fr, 1024u, 48000u, now);
+            if (ctx.state == SP_STATE_FAULT)
+                break;
+            /* P1: gain is never positive and never below the -100 dB floor. */
+            CHECK(g <= 0 && g >= -10000);
+            /* P2: the limit is a non-increasing function of the hysteresis
+             * temperature: while that temperature does not fall, the limit
+             * never relaxes (1 cdB rounding slack).  Cooling may relax it. */
+            {
+                int64_t t = ctx.s[0].t_coil_hyst_ndeg > ctx.s[0].t_magnet_hyst_ndeg ? ctx.s[0].t_coil_hyst_ndeg
+                                                                                    : ctx.s[0].t_magnet_hyst_ndeg;
+                if (b > 0 && t >= prev_temp)
+                    CHECK(g <= prev_gain + 1);
+                prev_temp = t;
+            }
+            prev_gain = g;
+            /* P3: the register is never less attenuating than the user's request
+             * nor than the model's limit. */
+            if (ctx.state == SP_STATE_PROTECTED) {
+                uint32_t reg = SpAmpDvcReg(&ctx, amp, user_cdb);
+                protected_blocks++;
+                CHECK(reg >= amp->dvc_reg_for_cdb(user_cdb) && reg >= amp->dvc_reg_for_cdb(g));
+                CHECK(reg <= amp->dvc_lock_floor);
+            }
+            /* P4: below the reduction window the limit is exactly 0. */
+            if (ctx.s[0].t_coil_hyst_ndeg < 60ll * SP_NDEG_PER_DEG && ctx.s[0].t_magnet_hyst_ndeg < 60ll * SP_NDEG_PER_DEG)
+                CHECK(g == 0);
+        }
+        if (ctx.state == SP_STATE_FAULT) {
+            faults++;
+            /* P5: a fault is latched and maps to "amplifier off". */
+            CHECK(SpAmpDvcReg(&ctx, amp, 0) == 0xffffffffu);
+            SpSense(&ctx, 1, now);
+            SpTick(&ctx, now);
+            CHECK(ctx.state == SP_STATE_FAULT);
+        }
+        /* P6: watchdog - 201 ms without a block while playing locks the volume. */
+        if (ctx.state == SP_STATE_PROTECTED) {
+            SpTick(&ctx, now + MS(201));
+            CHECK(ctx.state == SP_STATE_LOCKED && SpAmpDvcReg(&ctx, amp, 0) == amp->dvc_lock_floor);
+        }
+    }
+    CHECK(faults > 0 && protected_blocks > 0); /* both regimes exercised */
+
+    /* P7: the machine cap is enforced by the backend and by the params check. */
+    CHECK(amp->amp_gain_reg(20u, syn.amp_gain_cap_step) == 8u);
+    {
+        struct sp_model_params bad = syn;
+        bad.amp_gain_step = 9u;
+        CHECK(SpInit(&ctx, &bad, 1) == SP_STATE_FAULT);
+    }
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -516,6 +614,7 @@ int main(void)
     TestI2c();
     TestTasCaps();
     TestProtection();
+    TestProtectionSyntheticProperties();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

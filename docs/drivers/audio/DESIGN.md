@@ -238,6 +238,33 @@ no EL2 broker in the data path):
   translating stream 2 at guest entry (A0 records CONFIG via the A1 boot log
   only indirectly; H2 is the first real use).
 
+**Architect conditions (accepted in principle 2026-11-17) and how they are met**
+
+1. *The stream is exclusively ours.* Asahi `t8103.dtsi`: `sio_dart` has exactly
+   two users, `sio` (`iommus = <&sio_dart 0>`, the SIO coprocessor, disabled in
+   the DT) and `admac` (`iommus = <&sio_dart 2>`); `dpaudio0/1` DMA goes through
+   the SIO coprocessor (`dmas = <&sio ...>`), i.e. stream 0, never stream 2.
+   Page tables are per stream (TTBR[sid][0..3]), so L1/L2 of stream 2 are
+   private to AppleAudio. Shared DART registers (ENABLED_STREAMS,
+   STREAM_SELECT/COMMAND, CONFIG) are touched only as read-modify of our bit
+   and a select mask of our stream (host-tested). Live confirmation: A0 records
+   every ADT property naming the DART phandle (`dart_refs`) and fails on any
+   user other than admac-sio / sio (`tools/audio_a0_inventory.py`, tested).
+2. *m1n1 leaves a defined state at guest entry.* A1 (m1n1 50c0afe7) turns
+   stream 2 off after powering the blocks: TCR 0 (no translation, no bypass),
+   TTBR[2][0..3] 0, TLB invalidate selected to stream 2; a locked DART is left
+   as found and reported in `failed_mask` (the driver then fails closed on the
+   same LOCK bit). The PSCI reset/off guard repeats it with the SDZ guard.
+3. *Teardown and recovery are specified.*
+   | Event | Driver action | Result |
+   |---|---|---|
+   | stream stop / pause | ADMAC channel stop, SERDES off | DART mappings stay, no DMA in flight |
+   | RT packet free | PTEs cleared, stream TLB invalidate | IOVAs unmapped |
+   | D0Exit (sleep, disable, shutdown) | quiesce + `AaDartShutdown` (TCR 0, TTBRs 0, invalidate, tables freed) | stream off; re-enabled on next map |
+   | surprise removal / stop | `ReleaseHardware` repeats quiesce + `AaDartShutdown` before unmapping MMIO (idempotent) | stream off even without D0Exit |
+   | driver crash / bugcheck | none possible | guest reset -> m1n1 PSCI guard: stream off, SDZ low; next launch A1 again |
+   | locked DART / bad buffer range | stream creation fails, device stays started | no DMA, endpoint reports error |
+
 ---
 
 ## 4. Speaker protection
@@ -355,6 +382,41 @@ across cold/warm/overload/negative/gap scenarios (tests in place);
 (S2); 5. ramp-up checkpoint S3 at ≤ −30 dB user volume with live model trace;
 6. fault injection S4 (stop sense capture during playback → lock ≤ 250 ms).
 
+### 4.3 Protection contract (what must run, how often, what happens when it stops)
+
+| Asahi element | Contract | Windows equivalent (AppleAudio) |
+|---|---|---|
+| kernel volume lock | amp digital volume pinned at the lock floor unless the model is alive | `SpAmpDvcReg` returns the floor in LOCKED; the speaker module writes only that value |
+| amp gain cap | amp gain register never above the model's cap (J313: 10 -> 16 dBV) | `Tas2770AmpGainReg(req, cap)`; cap from the machine table |
+| daemon heartbeat 250 ms while playing | no fresh model update for > 250 ms during playback -> lock | `SpTick` from a driver timer independent of the sense path (period <= 50 ms) |
+| model rate | every V/I sense period (Asahi: 4096 frames @ 48 kHz = 85 ms) | every sense DMA period (driver DPC; <= 85 ms blocks) |
+| daemon absent at start | volume stays locked | LOCKED until the first valid sense block after sense start |
+| daemon crash / restart | lock within 250 ms; restart assumes T = T_lim | timeout -> LOCKED + model restart at T_lim; driver restart same boot -> warm start (volatile registry marker) |
+| bad sense data / overtemperature | daemon panics -> lock | FAULT latched: PWR_CTRL shutdown + SDZ request, until device restart |
+| suspend | daemon reopens PCM | D0Exit: amps shut down; no cooling credit across sleep |
+
+**Placement decision: limiter inside the kernel driver, not an APO.**
+Microsoft's audio processing objects run in the audio engine graph as SFX/MFX/EFX
+effects on shared-mode streams; RAW signal-processing mode and exclusive-mode
+(and offloaded) streams are not guaranteed to pass through them, and an APO can
+be disabled per endpoint ("enhancements off") or fail to load. A protection
+that an application can route around is not fail-closed. The limiter therefore
+acts on the amplifier's own digital-volume register, written by the driver that
+owns the amplifiers, after every stream path. An APO may still be added later
+for EQ/loudness (asahi-audio equivalent) - quality only.
+(Citations to the Microsoft APO architecture / audio signal processing modes
+pages are to be refreshed when web access is available; the fetched pages this
+session confirmed only the offload APO keys - marked as a doc check, not a
+hardware unknown.)
+
+**Signal-path rule for any speaker run sheet:** a speaker checkpoint may exist
+only when (a) the speaker circuit's render path cannot start unless the
+protection context is PROTECTED, (b) the amp volume register is written only
+through `SpAmpDvcReg`, (c) the sense capture runs whenever the speaker render
+runs, and (d) m1n1 M0/A1 hold SDZ low until the driver's speaker module
+deliberately raises it. Today (a)-(c) are designed and partly host-tested, not
+built: no speaker sheet exists.
+
 Implementation status: `speaker_protection.[ch]` implemented and tested
 offline; **not compiled into the driver** (test gate
 `test_project_compiles_every_driver_source_and_no_speaker_module`).
@@ -451,6 +513,7 @@ actually preregistered).
 | D5 | AOP ownership (mics) | Windows AOP client vs m1n1 proxy service — needs separate design |
 | D6 | Exposing 44.1 kHz | yes (PLL row exists); confirm audibly at H2 |
 | D7 | Licence review of J313 speaker parameters copied from GPL `j313.conf` | owner decision before stage 3 |
+| D8 | Who raises the shared speaker SDZ line (AP GPIO 181) in stage 3 | m1n1 owns it today (held low). Options: (a) m1n1 raises it only on a driver request through the audio contract and drops it on any guest reset (keeps the hardware guard); (b) Windows owns one GPIO pin through a GpioClx controller (D2). Recommendation (a). |
 
 Unknowns: U1 live ADT; U2 MCA muxes on HV path; U3 power at guest entry; U4 HV
 route/EOI for 626/630; U5 SIO DART state; U6 codec reset state; U8 ADMAC SRAM

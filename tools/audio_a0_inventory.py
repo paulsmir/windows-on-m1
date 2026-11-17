@@ -76,7 +76,32 @@ def collect(u, p):
             gates.append(g)
         entry["clock_gates"] = gates
         inv["nodes"][path] = entry
+    # DART exclusivity evidence: every /arm-io node property that refers to the
+    # audio DART (by phandle) or mentions a DART, recorded raw for review.
+    dart_node = dt["/arm-io/dart-sio"]
+    dart_ph = dart_node._properties.get("AAPL,phandle")
+    inv["dart_phandle"] = dart_ph
+    refs = {}
+    for node in dt["/arm-io"]:
+        for name, val in node._properties.items():
+            if "iommu" in name or "dart" in name.lower():
+                refs.setdefault(node._path, {})[name] = repr(val)[:200]
+            elif isinstance(val, int) and dart_ph is not None and val == dart_ph and name != "AAPL,phandle":
+                refs.setdefault(node._path, {})[name] = val
+    inv["dart_refs"] = refs
     return inv
+
+
+def dart_users(inv):
+    """Pure: nodes whose properties name the audio DART phandle."""
+    ph = inv.get("dart_phandle")
+    users = []
+    for path, props in inv.get("dart_refs", {}).items():
+        for v in props.values():
+            if ph is not None and (v == ph or (isinstance(v, str) and str(ph) in v.split())):
+                users.append(path)
+                break
+    return sorted(set(users))
 
 
 def compare(inv, contract):
@@ -113,6 +138,10 @@ def compare(inv, contract):
         idx = ids[0] - 256
         if 0 <= idx < len(freqs) and freqs[idx] != contract["soc"]["nco_ref_hz"]:
             problems.append(f"nco ref: live {freqs[idx]} != contract {contract['soc']['nco_ref_hz']}")
+    allowed = {contract["mmio"]["admac"]["adt_path"], contract["dma"]["dart"], "/arm-io/sio"}
+    others = [u for u in dart_users(inv) if u not in allowed]
+    if others:
+        problems.append(f"audio DART shared with: {others}")
     return problems
 
 

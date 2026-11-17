@@ -94,6 +94,13 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
     ULONG i;
 
     UNREFERENCED_PARAMETER(Translated);
+    /* Surprise removal / stop: KMDF runs D0Exit first when the device was in
+     * D0; this second, idempotent teardown covers the paths where it was not.
+     * Translation off before the DART MMIO is unmapped. */
+    if (ctx->Machine) {
+        AaHeadphoneQuiesce(ctx);
+        AaDartShutdown(ctx);
+    }
     ctx->ResourcesValid = FALSE;
     for (i = 0; i < AA_MEM_COUNT; i++) {
         if (ctx->Mem[i].Virtual) {
