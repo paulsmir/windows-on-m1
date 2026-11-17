@@ -22,6 +22,8 @@ step.
   - `sound/soc/apple/macaudio.c`: codec TDM slot assignment, volume lock;
   - `sound/soc/codecs/tas2770.c`: TDM, sense slots, reset;
   - speakersafetyd `conf/apple/j313.conf` (parameters, D7) and its model description.
+- **Asahi `mca.c` and `macaudio.c` for P3** (section 5b): consumer FE prepare, SERDES configuration,
+  BE startup/prepare, the Speaker Sense link.
 - **m1n1 (integration v2, acd87ec0):**
   - `hv_exc.c` `hv_handle_smc`: every guest SMC goes to PSCI; no SiP IDs are in use;
   - `hv_map_hook` users (`hv_agx_power_mmio.c` power broker, `hv_ans_platform.c` broker page):
@@ -109,7 +111,7 @@ flag sys 8bf882c1…). Neither is packaged.
 **Timer:** the protection timer is one-shot and passive-level, re-armed in its callback, like the jack
 timer of the shipped 0.1.11.0 (finding 8: no periodic passive timer).
 
-## 4. SDZ release request (P2, proposal; not decided until the cross-review)
+## 4. SDZ release request (P2, proposal; re-reviewed 2026-11-17, N1 settled; not built until ordered)
 
 ### 4.1 Architect's requirements (2026-11-17)
 
@@ -216,6 +218,19 @@ nothing prevents it either.
 4. **Ownership:** the filter is the m1n1 line's work (USB-D1/D11 owner). This proposal only asks for
    pin 181 to stay off the allowlist and the guard page to be the one writer.
 
+### 4.6 P2 implementation list (m1n1 + Mu; sources)
+
+| Piece | Where | Pattern / source |
+|---|---|---|
+| Guard page (ID / CTRL / LEASE_MS / STATUS, opcodes 0/1/2) | new `hv_apple_audio_guard.c`, `hv_map_hook` on a free IPA page | AGX power broker (`hv_agx_power_mmio.c`), ANS broker (`hv_ans_platform.c`) |
+| Grant conditions | the A1 plan result (`failed_mask`, `refused`), `sdz_guard_armed` | `hv_apple_audio.c` |
+| Lease deadline + speaker TX SERDES check every HV tick | the HV tick path, only while GRANTED | `hv_tick_policy.c` (5 kHz runtime tick), MCA cluster 1 TX `SERDES_STATUS` |
+| Drop paths | guest DROP, lease expiry, SERDES off, PSCI hook (exists), A1 failure | `hv_psci.c` hook, `hv_apple_audio_speaker_guard` |
+| Raw AP GPIO closed (R3) | link `hv_apgpio_filter` with pin 181 off the allowlist, after the guest-user inventory and one counter boot | `hv_apgpio_filter.[ch]` (9275073e) |
+| Flag | `APPLE_AUDIO_SDZ_RELEASE` (default off, separate from PLATFORM) | Makefile flag pattern of the audio flags |
+| Mu | AUDI `_CRS` gains the guard page; the driver's `_CRS` contract gains `AA_MMIO_SDZ_GUARD` | generated ASL (`J313AppleAudio.asl.inc`) |
+| Host tests first | page semantics (late RENEW → REVOKED), lease expiry, SERDES-off drop, no GPIO path to pin 181 | the existing m1n1 host-test harness |
+
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |
@@ -307,8 +322,9 @@ nothing prevents it either.
   To read in full before the builders are written.
 - **The sense-slot map:** I/V order and the 8-bit-unit TX slots 0/2/4/6 mapping to 16-bit channels
   0-3. S2 measures it.
-- **The ADMAC channels** of clusters 1 and 2: from the ADT (`dma-channels` of the MCA node), recorded
-  by A0 rev 6 next to the I2C1 facts.
+- **The ADMAC channels** of clusters 1 and 2: from the device tree's MCA DMA references, cross-checked
+  against the live ADT. A0 rev 6 records them next to the I2C1 facts; the property is to be identified
+  in that pass, not assumed.
 
 ## 6. Differences from Asahi
 
