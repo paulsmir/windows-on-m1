@@ -1,0 +1,253 @@
+# Extend mode: second display in Windows, external pipe ownership, hot-plug
+
+Status 2026-11-17, offline. Nothing in this document has run on hardware.
+
+It builds on:
+- `KMD_SECOND_TARGET.md`: the table design;
+- `S1M_MIRROR.md`: the m1n1 external-pipe engine;
+- `BROKER_EXT_ABI.md` §7-8: instance pages;
+- `ROADMAP_TO_WINDOWS.md` §7: ownership agreed with the USB line.
+
+## Code so far
+
+**KMD patch series.** Branch `tbx/kmd-second-target`, in worktree
+`.local/kmd-wt` of this worktree, from pkg/next 04fe217c2. Not on the GPU
+branch.
+
+| Patch | Commit | What | Verified |
+|---|---|---|---|
+| 1/3 | 02d9d213f | `display_targets.{h,c}`: pure table, EDID DTD decoding, EDID ∩ pipe ∩ link merge | host test `display_targets_test` (ASan/UBSan, `-Wconversion`) |
+| 2/3 | 538eb5dc6 | `display_targets_windows.c`: StartDevice counts, the three child DDIs, instance-page reader, hot-plug → `DxgkCbIndicateChildStatus` | the display test set fails exactly as on 04fe217c2. **Not compiled with the WDK.** |
+| 3/3 | not written | VidPN DDIs, per-target present and vsync (see §3.3) | none |
+
+Patch 2 is inert until patch 3: without `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN`
+the instance count is forced to 1.
+
+## 1. WINDOWS CONTRACT
+
+**Classification (AGENTS.md):** FULL GRAPHICS. AppleAgx is a full WDDM 3.x
+driver. Per-target presentation is the flip path on the source the target
+is committed to. The display-only `DxgkDdiPresentDisplayOnly` (KMDOD) does
+not apply. The child and VidPN DDIs below are common to both models.
+
+Primary sources: the pinned WDK 26100 headers in
+`.local/reference/wdk26100` and `winsdk26100/shared`.
+
+**Child DDIs and hot-plug** (`dispmprt.h`):
+- `DXGK_CHILD_DESCRIPTOR` (ChildDeviceType, ChildCapabilities, AcpiUid,
+  ChildUid). dxgkrnl passes NumberOfChildren + 1 entries.
+- `DXGK_CHILD_STATUS`, `StatusConnection` → `HotPlug.Connected`.
+- `DXGK_DEVICE_DESCRIPTOR` (DescriptorOffset, DescriptorLength,
+  DescriptorBuffer): the monitor's EDID in 128-byte blocks.
+  - No more data: `STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA` (0xC01D0008).
+  - No EDID at all: `STATUS_MONITOR_NO_DESCRIPTOR` (0xC01D0001), both in
+    `ntstatus.h`.
+- `DXGKCB_INDICATE_CHILD_STATUS(DeviceHandle, PDXGK_CHILD_STATUS)`,
+  `_IRQL_requires_max_(DISPATCH_LEVEL)`. The KMD may call it from its DPC.
+- `D3DKMDT_VOT_DISPLAYPORT_EXTERNAL` = 10 and `D3DKMDT_VOT_INTERNAL` =
+  0x80000000 (`d3dkmdt.h`).
+
+**Vsync per target:** `DXGKARGCB_NOTIFY_INTERRUPT_DATA.CrtcVsync.VidPnTargetId`
+(and `CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId`) in `d3dkmddi.h`.
+
+**StartDevice:** `NumberOfVideoPresentSources` and `NumberOfChildren` are
+outputs. Today both are 1 (lifecycle.c:1037-1038 on 04fe217c2).
+
+**Release:** `DxgkDdiStopDeviceAndReleasePostDisplayOwnership(TargetId)`
+returns the POST display. On J313 that is always the internal panel
+(PD-1c). External pipes are not POST displays; m1n1 blanks them.
+
+**What Windows does with two children:**
+1. dxgkrnl queries status and the descriptor (EDID) of each child.
+2. It builds VidPN topologies:
+   - extend: source k → target k;
+   - duplicate: source 0 → targets 0 and 1, which needs the clone path in
+     the VidPN DDIs.
+3. It commits through `DxgkDdiCommitVidPn` and flips per source with
+   `SetVidPnSourceAddress*`.
+
+## 2. ASAHI CONTRACT
+
+Behaviour only; the files are GPL-2.0-only OR MIT. Read from
+`.local/reference/asahi-linux-dcp/drivers/gpu/drm/apple`.
+
+- **EDID.** `iomfb.c` reads it through the DCPAV service:
+  `dcpavserv_copy_edid` in `epic/dpavservep.c` is AFK service call
+  (group 1, command 7). Its command and reply carry max_size and used_size
+  (u64) and a 32 KiB buffer. The data has 8 leading bytes, then the EDID.
+  The block count is checked against byte 0x7E. So dcpext does expose raw
+  EDID; m1n1 only has to make that call.
+- **Hot-plug from the DCP.**
+  - `dcpep_cb_hotplug` (`iomfb_template.c`) receives the coprocessor's
+    "connected" callback.
+  - It is ignored on the main (built-in) display and during a modeset.
+  - A disconnect drops the mode and EDID, then schedules a connector
+    hot-plug event.
+  - A DCP crash also reports "disconnected" (`dcp.c`, `dcp_rtk_crashed`).
+- **HPD order for DP alt mode** (`dcp.c` 370-407, 411-449): connect, wait
+  for the link configuration, then `dptxport_set_hpd(true)`. On
+  disconnect: the HPD event first, then `dptxport_set_hpd(false)`.
+
+## 3. TRANSLATION
+
+### 3.1 External pipe ownership
+
+| Phase | Owner | What |
+|---|---|---|
+| Boot, before the guest | m1n1 cold plug (TBX) | PHY mode, crossbar, dcpext boot and connect, modes, SET_MODE, first frame (built) |
+| Guest running | m1n1 per-pipe engine (TBX), from the scanout-service tick | AFK/RTKit service, DARTs, swaps (S1m code), EDID copy, hot-plug callbacks → connector block |
+| Guest presentation | KMD target k | commit and flip on source k → broker instance k |
+| PHY mode after guest start | USB executor | plans with reason 1/2 (DP enter/exit) |
+| Release, reboot, bugcheck | m1n1 | instance k goes back to its own surface, unmaps, then teardown on exit |
+
+### 3.2 Hot-plug path (port controller → Windows child status)
+
+1. The CD3217 interrupt (GPIO 106) is handled by the USB engine. The new
+   STATUS/DATA_STATUS snapshot goes to `port[K].last` (USB-owned bus).
+2. The alt-mode policy in m1n1 decides from that snapshot:
+   - DATA_STATUS bit 8 and pin → DP enter;
+   - loss of the DP bit or detach → DP exit.
+3. **DP enter.**
+   1. The USB executor applies the PHY_PLAN (reason 1) and reports
+      PHY_RESULT done.
+   2. TBX routes the crossbar, then connects dcpext (boot it if it is not
+      running).
+   3. TBX waits for the link configuration, then sets HPD (Asahi order).
+   4. TBX reads the iBoot timing list and copies the EDID (DCPAV call).
+   5. TBX fills connector block k: STATE CONNECTED, LINK, MODE_RECORDs
+      after the EDID ∩ pipe ∩ link merge, EDID window, MODE_LIST_SEQ++.
+   6. TBX raises the instance-k bit in the scanout broker's IRQ_STATUS
+      (shared vINTID 889).
+4. **KMD.**
+   1. Its ISR sees the instance bit and queues the DPC.
+   2. `AdmissionDisplayTargetsHotplug` refreshes target k and calls
+      `DxgkCbIndicateChildStatus(Connected)` (patch 2).
+   3. dxgkrnl queries status and EDID, then recommends and commits modes
+      (patch 3).
+5. **DP exit or detach.**
+   1. TBX swaps instance k to its own surface and unmaps the pool.
+   2. TBX sets HPD false, disconnects dcpext, sets STATE DISCONNECTED,
+      bumps the sequence and raises the instance bit.
+   3. The KMD reports disconnected.
+   4. Only then does the USB executor run the reason-2 or reason-3 plan
+      (display teardown first: drv-usb contract).
+
+### 3.3 Patch 3/3 (not written): VidPN, present, vsync
+
+**VidPN DDIs** (display.c on 04fe217c2): each `!= 0` check consults the
+table instead.
+- 415 IsSupportedVidPn: `PathOk`, and `ModeOk` for the target's modes.
+- 541 EnumVidPnCofuncModality: the target-k mode set comes from the
+  table, not from the J313 constants at 252/268.
+- 923 CommitVidPn: `Commit`, with `CommittedWidth/Height/Stride` becoming
+  per-target fields.
+- 1027/1029 UpdateActiveVidPnPresentPath: `PathOk`.
+- 1056 RecommendMonitorModes: `Preferred` plus the target's list.
+- 1133 GetScanLine: instance k vblank.
+- 805/851: per-target visibility.
+- allocation_windows.c:288, mpo_windows.c:605/1052: `SourceOk`.
+
+**Present:**
+- `scanout_windows.c:1684` accepts source k.
+- The flip goes to every broker instance in `PresentMask(source)`, each
+  with its own destination rectangle in its target's mode.
+- Instance 0 is the panel broker as today.
+- Instance k is the instance page's present block (BROKER_EXT_ABI §7;
+  m1n1 ops from the S1m engine, §8.5).
+
+**Vsync:** `scanout_windows.c:2165/2172` report `VsyncTarget(instance)`.
+The instance bit tells which pipe latched.
+
+**UMD:** primaries take VidPnSourceId from the DDI (`umd_primary_backbuffer.h:66`,
+`umd_win32_screen.c:1010`).
+
+**ATOMIC CONTRACT** for the hardware step: StartDevice counts, child
+relations and the VidPN admission of target 1 must change together.
+dxgkrnl enumerates every reported child's target in its VidPN calls, so
+reporting a child whose target every VidPN DDI rejects is invalid
+(`dispmprt.h` child model; `d3dkmddi.h` VidPN DDIs). That is why patch 2
+is inert until patch 3.
+
+### 3.4 EDID and mode list
+
+- **m1n1** (to write, TBX): one DCPAV `copy_edid` call after HPD.
+  - It uses the same AFK service call shape as Asahi's: group 1,
+    command 7, 32 KiB buffer, 8-byte lead.
+  - Its result goes into the instance EDID window (≤ 1024 bytes = 8
+    blocks; a longer EDID is cut to whole blocks and its block-count byte
+    is not rewritten).
+  - On failure, EDID_LENGTH is 0.
+- **KMD** (patch 1): `AdmissionDisplayEdidModes` decodes base and CTA DTDs.
+  `AdmissionDisplayModesMerge` keeps the EDID modes that the pipe offers
+  (same size, refresh within 0.5 %) and that the trained link carries
+  (W×H×Hz×wire bits×1.12 ≤ lanes×rate×0.8). It takes the pipe's refresh
+  for SET_MODE and the EDID's totals and pixel clock. Without EDID it uses
+  the pipe's list filtered by the link. Host-tested on a synthetic
+  two-block EDID: 3440×1440@59.973 preferred, 2560×1440, an interlaced
+  DTD and a name descriptor skipped, CTA 1080p60 and 2160p60. 4K is
+  dropped on 2× HBR2 and kept on 4× HBR2.
+- **Where the merge runs** (open, see §4): in the KMD (as now) or in m1n1
+  before it fills MODE_RECORDs. Running it in both is safe: the result is
+  a fixed point.
+
+### 3.5 Instance page IPA (proposal for the registry)
+
+| IPA window | GSIV | Owner | Proposal |
+|---|---|---|---|
+| 0x300030000, size 0x10000 | none (shared scanout vINTID 889 with an instance bit in IRQ_STATUS) | TBX display instances | instance k (k ≥ 1) at 0x300030000 + (k − 1) × 0x4000, four instances. Each 16 KiB page holds the present block 0x000-0x1ff, the connector block 0x200-0x3ff and the EDID window 0x400-0x7ff. One ACPI `QWordMemory` on the GPU device (APPL0002) `_CRS`, after the existing ones. |
+
+**Registry note for the architect:** the registry lists GSIV 889 under
+CPPC "as reported, not checked". The KMD's generated ABI header names 889
+as `J313_AGX_ABI_ADMISSION_SYNTHETIC_SCANOUT_GUEST_INTID`
+(`include/j313_agx_abi_admission.generated.h:8` on 04fe217c2). Please
+re-check that row. If CPPC also uses 889, the two collide.
+
+## 4. WHAT IS STILL UNKNOWN
+
+1. **Whether dcpext's iBoot swap takes a scaled source rectangle.** R3
+   measures it; the NOSCALE fallback is built.
+2. **Whether the dcpext RTKit stays healthy with service only once per
+   scanout-service tick** (R2/R3).
+3. **dcpext hot-plug callback on the iBoot frontend.** Asahi gets
+   `cb_hotplug` on the IOMFB endpoint. m1n1's external pipe uses the
+   iBoot service and does not start IOMFB. Unknown whether iBoot reports
+   plug changes; the alternative is the port-controller event plus an
+   iBoot GET_HPD poll after it. Needs a proxy-op measurement (unplug at
+   the proxy), one bench step.
+4. **DCPAV copy_edid on this firmware** (13.5 layout): the group and
+   command numbers come from Asahi's supported firmware. Needs a read-only
+   proxy op, one step.
+5. **The KMD patches compile with the WDK.** Not built yet. MSVC /W4
+   traps to check: C4242 and the C4201 nameless union.
+6. **Where the mode merge runs** (m1n1 or KMD). Both are correct; the
+   choice affects only who has the link numbers. Recommendation: m1n1
+   fills MODE_RECORDs already filtered, and the KMD merge stays as the
+   guard.
+7. **Clone in hardware:** the same pool surface scanned by two DCPs at
+   once. Pool mapping for two pipes is designed (BROKER_EXT_ABI §8.5) but
+   not run.
+
+8. **Runtime link retraining.**
+   - The dcpext firmware's SET_LINK_RATE and SET_ACTIVE_LANE_COUNT AP calls
+     run `atcphy_dp_*`, which polls. That must not block the HV tick.
+   - It needs the USB executor's recorded "DP parameter" request
+     (`USB_CONTRACT_FOR_TBX.md` A8).
+   - Until then, a retrain while the guest runs fails the pipe (connector
+     LinkFailed). The cold plug trains before the guest.
+
+## 5. PORTABILITY
+
+- **KMD table.** No SoC data in the table. The instance count comes from
+  the broker page; the panel mode is an input; `ADMISSION_DISPLAY_TARGETS_MAX`
+  (4) is a table bound.
+  - M1 Pro/Max (2 dcpext) and M2/M3 (dcpext plus HDMI on some machines)
+    only raise the instance count.
+  - An HDMI connector needs one more output enum value
+    (`D3DKMDT_VOT_HDMI` = 5) chosen from the connector type that m1n1
+    publishes. The table already carries the output per child.
+- **EDID decoding** is standard VESA/CTA and independent of the SoC.
+- **Instance pages.** One stride and base. The IPA is launch-contract data
+  (the registry), not KMD logic beyond one constant.
+- **m1n1.** Pipe rows come from the ADT (`display_ext.c`). The DCPAV and
+  iBoot layouts are versioned in m1n1 (`os_firmware.version` checks), not
+  in the KMD.

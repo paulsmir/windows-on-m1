@@ -943,6 +943,16 @@ class Stage1fbColdplugTests(unittest.TestCase):
 
 
 class DocumentTests(unittest.TestCase):
+    def test_extend_mode_and_usb_contract_sections(self):
+        text = (ROOT / "docs/drivers/tb-extdisplay/EXTEND_MODE.md").read_text()
+        for heading in ("## 1. WINDOWS CONTRACT", "## 2. ASAHI CONTRACT", "## 3. TRANSLATION",
+                        "## 4. WHAT IS STILL UNKNOWN", "## 5. PORTABILITY", "ATOMIC CONTRACT",
+                        "0x300030000"):
+            self.assertIn(heading, text)
+        usb = (ROOT / "docs/drivers/tb-extdisplay/USB_CONTRACT_FOR_TBX.md").read_text()
+        for item in ("| A1 |", "| A5 |", "| A8 |", "| B1 |", "## PORTABILITY"):
+            self.assertIn(item, usb)
+
     def test_design_has_required_sections(self):
         text = (ROOT / "docs/drivers/tb-extdisplay/DESIGN.md").read_text()
         for heading in ("## 1. WINDOWS CONTRACT", "## 2. HARDWARE / ASAHI CONTRACT",
