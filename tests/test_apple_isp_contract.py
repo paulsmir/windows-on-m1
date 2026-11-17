@@ -124,6 +124,37 @@ class AppleIspContract(unittest.TestCase):
             self.assertIn(name, added, name)
             self.assertEqual("\n".join(added[name]), path.read_text().rstrip("\n"), name)
 
+    def test_guest_vintids_equal_the_registry(self):
+        """The camera's guest interrupt numbers must be the ones registered for it
+        in the architect's IPA/GSIV registry (untracked .local), and no other line
+        may claim them (the audio/GPU collision lesson)."""
+        cands = [ROOT / ".local/handoff/IPA-GSIV-REGISTRY.md"]
+        try:
+            common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True,
+                                    capture_output=True, check=True).stdout.strip()
+            cands.append((ROOT / common).resolve().parent / ".local/handoff/IPA-GSIV-REGISTRY.md")
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        reg = next((c for c in cands if c.exists()), None)
+        if reg is None:
+            self.skipTest("IPA-GSIV-REGISTRY.md not on this machine")
+        camera, others = set(), set()
+        for line in reg.read_text().splitlines():
+            if not line.lstrip().startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) < 3 or cells[1] in ("GSIV", "---") or set(cells[1]) <= set("-: "):
+                continue
+            nums = {int(n) for n in re.findall(r"\b(\d{2,4})\b", cells[1])}
+            (camera if cells[2].lower().startswith("camera") else others).update(nums)
+        for c in self.c.values():
+            ours = {i["guest_vintid"] for i in c["interrupts"]}
+            self.assertTrue(ours <= camera, f"not registered for the camera: {sorted(ours - camera)}")
+            self.assertFalse(ours & others, f"claimed by another line: {sorted(ours & others)}")
+        header = (WEBCAM / "m1n1/hv_camera_isp_j313.generated.h").read_text()
+        gen_vintids = {int(v) for v in re.findall(r"VINTID\s+(\d+)u?", header)}
+        self.assertEqual(gen_vintids, {i["guest_vintid"] for i in self.c["j313-isp.json"]["interrupts"]})
+
     def test_loader_rejects_bad_tables(self):
         base = json.loads(self.paths[0].read_text())
         cases = []

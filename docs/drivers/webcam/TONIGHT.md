@@ -68,8 +68,12 @@ applied. The "camera" part is the `AispCameraAcpiDxe` driver and the
 are set. The same tree built with the camera flag off reproduces `fd94b781…` (checked, bit for bit); it
 must equal fd94b781. Build-info: `.local/experiments/MUCAMWIFI001/`.
 
-Use MUCAMWIFI001-cam tonight. b9ad298e is based on MUCPC001 without Wi-Fi, so
-on today's bench it would change two things at once.
+Use MUCAMWIFI001-cam tonight. Compared with today's Wi-Fi Mu `fd94b781` it
+adds only the camera. The alternative b9ad298e is based on MUCPC001: it adds
+the camera **and removes the Wi-Fi devnode** (no PCIe Wi-Fi in that boot),
+so it changes two things at once and would need the Wi-Fi line's consent.
+The architect's pin named b9ad298e before MUCAMWIFI001 existed; the choice is
+in the "camera ready" message.
 
 **Recovery pair:** m1n1 `f22f2186` + Mu `fd94b781` (today's Wi-Fi profile).
 Fallback: bench standard m1n1 `6a9c2435` + Mu `d9fe3a34`. Remove the camera
@@ -132,23 +136,53 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
 - **Expected receipt.**
   - `AispStep=detect-ok`, `AispRevision=0xb0090`, `AispChanCount=7`, `AispSensorVersion=0x248`.
   - `AispFirmwareBoots=1`, `AispLastCmdOpcode=0`, `AispQuiesceTimeouts=0`.
-- **LED: must stay OFF the whole time.** Detection boots the ISP but never
-  starts the sensor channel. The operator looks at it during the restart.
+- **LED.** The driver never powers the sensor, and CH_START cannot be reached
+  at stage 1. The ISP firmware itself may still wake the sensor briefly over
+  I2C during its init or CH_INFO_GET, so **one short blink is a possible,
+  expected observation, not a failure.**
+  - The operator watches during the restart. Record it: blink yes/no, how
+    many times, roughly how long (under 1 s or longer), and when relative to
+    `pnputil /restart-device`.
+  - **Failure: the LED stays on**, i.e. still lit 3 s after the restart
+    completes or after `AispStep` is written, or it keeps blinking
+    repeatedly.
+- **Register writes beyond Asahi (recorded, not a stop).** At the
+  power-off after detect, the driver writes the two m1n1 DPE words
+  (`0x22c508000 <- 0x103`, `0x22c504000 <- 0xc03`, from m1n1
+  `proxyclient/m1n1/fw/isp/isp_base.py:284-285`). Both are inside the ISP's
+  own `reg[0]` per the live ADT. The POWER_UNK writes (`isp_base.py:189-191`)
+  are never issued: they have no caller.
 - **Stop.**
-  - **LED on: privacy finding, stop the line.**
+  - **LED stays on (or repeated blinking): privacy finding, stop the line**
+    and remove the package at once.
   - `AispStep=detect` with a boot phase or error: record it, then roll back.
     Do not retry with other settings tonight.
   - A guest hang or bugcheck: recovery.
 
 ### CAM-E3 — ISP interrupt routes (m1n1 camera flag)
 
-- **Boot.** m1n1 **`1f2dfaf2`** + Mu MUCAMWIFI001-cam, with the stage-1
-  package still installed.
+- **Boot.** m1n1 **`1f2dfaf2`** (the integration line's u-cam) + Mu
+  MUCAMWIFI001-cam, with the stage-1 package still installed.
+  - Do **not** use the old a0d8df06 (from cec68a61). That one links
+    `hv_camera_isp.o` and adds the two route slots even with the flag off,
+    so its flag-off control is not the bench image.
+  - For `1f2dfaf2`, the flag-off control is the bench image `f22f2186`
+    itself. The difference is `+ hv_camera_isp.o`, `hv.o`, and the route
+    capacity 12 → 14.
 - **Variable.** m1n1 (f22f2186 → 1f2dfaf2).
+- **Routes carry no traffic tonight.** Stage 1 connects no interrupt, the
+  ISP firmware is shut down after detect, and the ISP lines v246/v251 are
+  **not paced** (no measured peak yet). Abnormal, i.e. stop and recovery:
+  - any IRQSTAT count on v246 or v251;
+  - a STORM line for them;
+  - a PACED line anywhere.
+
+  Put the IRQSTAT lines into the report (bench gate rule).
 - **Expected.**
   - The m1n1 log shows `HV: camera ISP routes status=0 ISP AIC 246 -> vINTID 246, DART AIC 251 -> vINTID 251`.
   - The stage-1 receipt is the same as in E2.
-  - No PACED or STORM line (today's gate rule).
+  - No PACED or STORM line (today's gate rule). IRQSTAT shows 0 for
+    v246/v251.
   - Wi-Fi and the rest behave as in E1.
 - **Stop.**
   - `status≠0`: the ADT did not match.
@@ -205,7 +239,7 @@ light next to the camera when we ask**. Please don't cover the camera.
 |---|---|---|---|
 | E0 (afternoon) | nothing | nothing | — |
 | E1 (one restart) | nothing | the machine restarts into Windows as usual | Windows doesn't come back within ~5 min, or Wi-Fi/keyboard/trackpad stop working |
-| E2 | **watch the green light during the ~10 s we name** | **the light stays OFF** | **the light comes on at all** |
+| E2 | **watch the green light during the ~10 s we name** | **mostly OFF. One short blink is possible and fine; tell us if it blinked, how often and roughly how long** | **the light stays on**, or keeps blinking again and again |
 | E3 (one restart) | nothing | normal restart | as in E1 |
 | E4 | **watch the light while we capture (~15 s)**. Point the camera at something you don't mind being saved: one picture is stored for checking. | **light ON while capturing, OFF right after** | the light is off while we say we are capturing, stays on after we say "done", or the screen freezes |
 

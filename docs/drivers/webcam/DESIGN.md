@@ -62,8 +62,8 @@ Added by this change (offline):
 | --- | --- | --- |
 | ISP coprocessor (ASC + ISP fabric) | `0x22a000000`, 32 MiB | ASC control `+0x1400044`, status `+0x1400048`, revision `+0x1800000` |
 | ISP mailbox / GPIO / doorbell | `0x22c104000` page | IRQ status `+0x2104000`, enable `+0x2104004`, GPIO0..7 `+0x2104170..18c`, sensor clock enables `+0x2104190..198`, doorbell `+0x21043f0`, ack `+0x21043fc` (offsets relative to ISP base) |
-| power/unknown tunable regs | `+0x20e0080`, `+0x20f0020`, `+0x20f8020` | written by the m1n1 experiment only; Asahi does not (kept as an optional fallback) |
-| DPE | `+0x2504000`, `+0x2508000` | written at power-off |
+| power/unknown tunable regs | `+0x20e0080`, `+0x20f0020`, `+0x20f8020` | SRC m1n1 `proxyclient/m1n1/hw/isp.py:27-29` (`ISP_POWER_UNK_0..2`), written by `proxyclient/m1n1/fw/isp/isp_base.py:189-191` (values 0x1, 0x80000000, 0x80000000), **not** in `src/isp.c`. Asahi does not write them. The driver never writes them either: `aisp_apply_m1n1_tunables` has no caller; it is kept as a fallback. The `_CRS` pages exist only so the fallback could be enabled. |
+| DPE | `+0x2504000`, `+0x2508000` | SRC m1n1 `proxyclient/m1n1/hw/isp.py:67-68` (`ISP_DPE_UNK_0/1`), written at power-off by `fw/isp/isp_base.py:284-285` (`0x2508000 <- 0x103`, `0x2504000 <- 0xc03`). The driver writes the same pair last in `aisp_power_off` (`t8103_off_writes`); Asahi does not. Both offsets lie inside the ISP's own `reg[0]`: the live ADT gives `0x22a000000 + 0x4000000`, recorded EXP2417/EXP2426. So the writes stay within the ISP block, after the ASC halt and with the local domains already off. |
 | DART-ISP 0/1/2 | `0x22c0e8000`, `0x22c0f4000`, `0x22c0fc000` | t8020 format, one shared page table (TTBR mirrored), AIC 251 |
 | DAPF | ADT `dart-isp` reg[5] | programmed from `filter-data-instance-0` by m1n1 `dapf_init` (Linux path today; Windows path to add, U6) |
 | ISP-local power states | PMGR `0x23b704000..0x23b704060` | 13 domains, raised low→high, lowered high→low with intermediate states |
