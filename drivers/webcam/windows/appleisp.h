@@ -70,6 +70,18 @@ typedef struct _AISP_DMA_REGION {
 #define AISP_MAX_REGIONS 64u
 #define AISP_MAX_L2 8u /* 8 * 32 MiB = 256 MiB of IOVA */
 
+/* Large per-boot tables, kept off the 24 KiB kernel stack (cross-review F2;
+ * AppleIsp.ruleset makes any frame above 4 KiB a build error).  Every user
+ * runs under StateLock, which serializes start/stop/power, and the members
+ * do not overlap in time: PowerUpAndBoot (BootPlan, Dapf) is called inside
+ * StartStream (StreamPlan, StreamStart). */
+typedef struct _AISP_SCRATCH {
+    struct aisp_cmd BootPlan[AISP_PLAN_MAX];
+    struct aisp_cmd StreamPlan[AISP_PLAN_MAX];
+    struct aisp_cmd StreamStart;
+    struct aisp_dapf_write Dapf[AISP_IDAP_CAPACITY * AISP_DAPF_WRITES_PER_ENTRY];
+} AISP_SCRATCH;
+
 typedef struct _AISP_DEVICE {
     PKSDEVICE KsDevice;
     PDEVICE_OBJECT Pdo;
@@ -103,6 +115,7 @@ typedef struct _AISP_DEVICE {
 
     struct aisp_ops Ops;
     struct aisp_boot Boot;
+    AISP_SCRATCH *Scratch;    /* AispAdd .. context free; StateLock */
     FAST_MUTEX CommandLock;
 
     /* Formats (stage 2), built from the sensor table. */

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The WDK driver minimum rules (the project default) plus C6262: a function
+     frame above /analyze:stacksize (vcxproj, 4096) is a build error.  ARM64
+     kernel stacks are 24 KiB; cross-review F2 of the DAPF step. -->
+<RuleSet Name="AppleIsp driver rules" Description="DriverMinimumRules + C6262 stack frame bound" ToolsVersion="17.0">
+  <Include Path="DriverMinimumRules.ruleset" Action="Default" />
+  <Rules AnalyzerId="Microsoft.Analyzers.NativeCodeAnalysis" RuleNamespace="Microsoft.Rules.Native">
+    <Rule Id="C6262" Action="Error" />
+  </Rules>
+</RuleSet>

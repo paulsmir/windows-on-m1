@@ -552,9 +552,9 @@ static NTSTATUS SendPlan(PAISP_DEVICE Dev, struct aisp_cmd *Cmds, uint32_t Count
  * slot back; a mismatch fails the boot before any firmware runs. */
 static NTSTATUS DapfProgram(PAISP_DEVICE Dev)
 {
-    struct aisp_dapf_write w[AISP_IDAP_CAPACITY * AISP_DAPF_WRITES_PER_ENTRY];
+    struct aisp_dapf_write *w = Dev->Scratch->Dapf;
     uint32_t n = 0;
-    if (aisp_dapf_plan(&Dev->Dapf, w, RTL_NUMBER_OF(w), &n) != AISP_OK) {
+    if (aisp_dapf_plan(&Dev->Dapf, w, RTL_NUMBER_OF(Dev->Scratch->Dapf), &n) != AISP_OK) {
         Dev->DapfError = 0xfe;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -639,7 +639,7 @@ static VOID DiagExtra(void *Ctx)
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
 {
     NTSTATUS status;
-    struct aisp_cmd plan[AISP_PLAN_MAX];
+    struct aisp_cmd *plan = Dev->Scratch->BootPlan;
     uint32_t n;
 
     /* Parent domains (ps_rmx, ps_isp_sys) are raised by Mu _PS0 before D0. */
@@ -1032,7 +1032,7 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
 {
     struct aisp_stream_cfg cfg = {0};
-    struct aisp_cmd plan[AISP_PLAN_MAX], start;
+    struct aisp_cmd *plan = Dev->Scratch->StreamPlan, *start = &Dev->Scratch->StreamStart;
     uint32_t n;
     NTSTATUS status;
     KIRQL irql;
@@ -1087,8 +1087,8 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
     status = SubmitBuffers(Dev); /* metadata only: frames wait for STREAMING */
     if (!NT_SUCCESS(status))
         goto fail;
-    aisp_cmd_ch_start(0, &start);
-    status = AispHwSendCommand(Dev, &start);
+    aisp_cmd_ch_start(0, start);
+    status = AispHwSendCommand(Dev, start);
     if (!NT_SUCCESS(status))
         goto fail;
     KeAcquireSpinLock(&Dev->StreamLock, &irql);

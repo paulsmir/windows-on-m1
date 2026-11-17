@@ -190,6 +190,23 @@ class AppleIspContract(unittest.TestCase):
         for src in ("aisp_dapf.c", "aisp_diag_tables.c", "aisp_boot.c", "aisp_machine.c"):
             self.assertIn(f"..\\protocol\\src\\{src}", proj)
 
+    def test_stack_frame_bound_is_enforced(self):
+        """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must
+        use AppleIsp.ruleset (WDK driver minimum rules + C6262 as an error)
+        with /analyze:stacksize at most 4096, so a large local table fails
+        the build instead of overflowing the stack at stream start."""
+        proj = (WEBCAM / "windows/AppleIsp.vcxproj").read_text()
+        self.assertIn("<CodeAnalysisRuleSet>$(ProjectDir)AppleIsp.ruleset</CodeAnalysisRuleSet>", proj)
+        self.assertIn("<RunCodeAnalysis>true</RunCodeAnalysis>", proj)
+        size = re.search(r"/analyze:stacksize(\d+)", proj)
+        self.assertTrue(size and int(size.group(1)) <= 4096)
+        rules = (WEBCAM / "windows/AppleIsp.ruleset").read_text()
+        self.assertIn('<Include Path="DriverMinimumRules.ruleset" Action="Default" />', rules)
+        self.assertIn('<Rule Id="C6262" Action="Error" />', rules)
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        self.assertNotRegex(hw, r"struct aisp_cmd \w+\[AISP_PLAN_MAX\]")
+        self.assertNotRegex(hw, r"struct aisp_dapf_write \w+\[")
+
     def test_idap_layout(self):
         """IDAP header (apple_isp.h): magic, version, t8020 format, 24-byte
         entries, capacity 32, count sentinel, DAPF base relative to coproc."""

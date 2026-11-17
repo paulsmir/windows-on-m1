@@ -259,11 +259,14 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     dev->Halting = 1; /* nothing booted */
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->ResumeWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
-    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL) {
+    dev->Scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(AISP_SCRATCH), AISP_POOL_TAG);
+    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL || dev->Scratch == NULL) {
         if (dev->ServiceWork != NULL)
             IoFreeWorkItem(dev->ServiceWork);
         if (dev->ResumeWork != NULL)
             IoFreeWorkItem(dev->ResumeWork);
+        if (dev->Scratch != NULL)
+            ExFreePoolWithTag(dev->Scratch, AISP_POOL_TAG);
         ExFreePoolWithTag(dev, AISP_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -411,6 +414,7 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         for (ULONG i = 0; i < 2; i++)
             if (dev->Staging[i] != NULL)
                 ExFreePoolWithTag(dev->Staging[i], AISP_POOL_TAG);
+        ExFreePoolWithTag(dev->Scratch, AISP_POOL_TAG);
         ExFreePoolWithTag(Device->Context, AISP_POOL_TAG);
         Device->Context = NULL;
     }

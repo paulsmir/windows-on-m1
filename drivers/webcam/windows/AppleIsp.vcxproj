@@ -27,6 +27,8 @@
     <OutDir>$(ProjectDir)out\$(AppleIspOutName)\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)out\obj\$(AppleIspOutName)\$(Platform)\$(Configuration)\</IntDir>
     <RunCodeAnalysis>true</RunCodeAnalysis>
+    <CodeAnalysisRuleSet>$(ProjectDir)AppleIsp.ruleset</CodeAnalysisRuleSet>
+    <CodeAnalysisRuleSetDirectories>$(WDKContentRoot)CodeAnalysis;$(CodeAnalysisRuleSetDirectories)</CodeAnalysisRuleSetDirectories>
     <SignMode>Off</SignMode>
     <EnableInf2cat>true</EnableInf2cat>
     <Inf2CatWindowsVersionList>10_GE_ARM64</Inf2CatWindowsVersionList>
@@ -38,6 +40,10 @@
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <Optimization>MaxSpeed</Optimization>
+      <!-- Kernel stack is 24 KiB on ARM64 and the KS/PnP frames above us use
+           part of it: any function frame above 4 KiB fails the build
+           (C6262 under /WX; cross-review F2). -->
+      <AdditionalOptions>/analyze:stacksize4096 %(AdditionalOptions)</AdditionalOptions>
       <AdditionalIncludeDirectories>..\protocol\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
