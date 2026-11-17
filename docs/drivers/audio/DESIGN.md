@@ -368,7 +368,7 @@ hardware-level guard in m1n1.** Rationale:
 
 | State | Amp volume register | Entered when |
 |---|---|---|
-| LOCKED | 0xC8 (−100 dB) | init; sense stream not running; no sense block yet; no block for > 250 ms during playback (and the model then restarts at worst case T_lim) |
+| LOCKED | 0xC8 (−100 dB) | init; sense stream not running; no sense block yet; no block for > lock_timeout (200 ms; + the 50 ms driver timer = Asahi's 250 ms) during playback (and the model then restarts at worst case T_lim) |
 | PROTECTED | max(user attenuation, model attenuation) | sense running, fresh blocks, valid params, no fault |
 | FAULT (latched until device restart) | none: PWR_CTRL = shutdown, SDZ low | T > T_lim + headroom; average power < −0.01 W; bad rate/block; amp latched OCE/OTE/brown-out/VBAT; invalid params |
 
@@ -382,7 +382,7 @@ PLAY_CFG2; amp gain is always `Tas2770AmpGainReg()` (cap 10).
 | Firmware boot, before Windows | SDZ low (amps in hardware shutdown) | m1n1 M3 at launch |
 | Driver load | LOCKED; amp gain capped; volume −100 dB until sense flows | driver |
 | Cold vs warm start | volatile registry marker (`HKLM\...\AppleAudio\Volatile`, REG_OPTION_VOLATILE) absent → cold (T_lim − 21 °C), present → warm (T_lim). Equivalent of `/run/speakersafetyd.flag` | driver |
-| Sense capture stops/glitches | LOCKED within ≤ 250 ms (timer independent of the sense path), model restarts worst-case | driver timer `SpTick` |
+| Sense capture stops/glitches | LOCKED within ≤ 250 ms (200 ms timeout + 50 ms timer, independent of the sense path), model restarts worst-case | driver timer `SpTick` |
 | Driver unload / disable / D3 / surprise removal | PWR_CTRL shutdown, SDZ low via m1n1 request, MCA clocks off (amps auto-shutdown on clock loss) | driver + hardware |
 | Driver crash (bugcheck) or Windows hang | serial clocks stop → amp software shutdown; m1n1 drives SDZ low on bugcheck/PSCI reset/watchdog | hardware + m1n1 M3 |
 | Sleep / resume | D0Exit shuts amps down; on resume model keeps its pre-sleep temperatures (no credit for cooling during sleep: conservative) | driver |
@@ -410,7 +410,7 @@ across cold/warm/overload/negative/gap scenarios (tests in place);
 |---|---|---|
 | kernel volume lock | amp digital volume pinned at the lock floor unless the model is alive | `SpAmpDvcReg` returns the floor in LOCKED; the speaker module writes only that value |
 | amp gain cap | amp gain register never above the model's cap (J313: 10 -> 16 dBV) | `Tas2770AmpGainReg(req, cap)`; cap from the machine table |
-| daemon heartbeat 250 ms while playing | no fresh model update for > 250 ms during playback -> lock | `SpTick` from a driver timer independent of the sense path (period <= 50 ms) |
+| daemon heartbeat 250 ms while playing | no fresh model update for > 200 ms during playback -> lock at the next 50 ms timer tick, so no later than 250 ms | `SpTick` from a driver timer independent of the sense path (period 50 ms) |
 | model rate | every V/I sense period (Asahi: 4096 frames @ 48 kHz = 85 ms) | every sense DMA period (driver DPC; <= 85 ms blocks) |
 | daemon absent at start | volume stays locked | LOCKED until the first valid sense block after sense start |
 | daemon crash / restart | lock within 250 ms; restart assumes T = T_lim | timeout -> LOCKED + model restart at T_lim; driver restart same boot -> warm start (volatile registry marker) |

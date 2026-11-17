@@ -335,6 +335,7 @@ int main(void)
 {
     unsigned long opens = 0;
 
+    CHECK(g_aa_machines[0]->protection->lock_timeout_ms + TICK_MS <= 250u); /* never looser than Asahi */
     Run(0x9e3779b97f4a7c15ull, 200000ul, 0u, 0u, &opens);
     Run(0x243f6a8885a308d3ull, 200000ul, 2u, 5u, &opens);
     Run(0x13198a2e03707344ull, 200000ul, 10u, 20u, &opens);

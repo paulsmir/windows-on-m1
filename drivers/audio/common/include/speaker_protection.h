@@ -51,7 +51,7 @@ struct sp_model_params {
     uint32_t amp_gain_step;        /* amp gain register value the driver programs */
     uint32_t amp_gain_cap_step;    /* machine cap for that register */
     int32_t min_gain_cdb;          /* 10*log10(max_pwr/peak_pwr), from the generator */
-    uint32_t lock_timeout_ms;      /* sense/model watchdog while playing (250) */
+    uint32_t lock_timeout_ms;      /* sense/model watchdog while playing; + the driver timer <= 250 ms */
     struct sp_speaker_params spk[SP_MAX_SPEAKERS];
 };
 

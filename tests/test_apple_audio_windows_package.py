@@ -100,6 +100,15 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_LOW:")]
         self.assertIn("(VOID)SdzRequest(Ctx, FALSE);", rel_exec)
 
+    def test_speaker_lock_bound_never_looser_than_asahi(self):
+        # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
+        import json
+        tick = int(re.search(r"#define AA_SPK_TICK_MS (\d+)u", SPEAKER_GLUE.read_text()).group(1))
+        for cfg in sorted((ROOT / "config").glob("*-audio.json")):
+            prot = json.loads(cfg.read_text())["speakers"]["protection"]
+            self.assertLessEqual(prot["lock_timeout_ms"] + tick, 250, cfg.name)
+            self.assertIn("lock_timeout_source", prot)
+
     def test_driver_has_no_machine_or_soc_constants(self):
         # Portability rule: machine data only in config/*-audio.json and the
         # generated table; the driver selects it via ACPI AMID.

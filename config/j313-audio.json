@@ -149,7 +149,8 @@
       "t_window_c": 20.0,
       "amp_gain_dbv_base": 11.0,
       "amp_gain_dbv_step": 0.5,
-      "lock_timeout_ms": 250,
+      "lock_timeout_ms": 200,
+      "lock_timeout_source": "architect 2026-11-17: 200 ms + the driver protection timer (AA_SPK_TICK_MS 50) <= the Asahi kernel lock timeout of 250 ms, never looser than the reference",
       "speakers": [
         {
           "name": "Left",

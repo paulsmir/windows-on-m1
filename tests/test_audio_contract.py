@@ -97,7 +97,7 @@ class J313AudioContractTests(unittest.TestCase):
         self.assertEqual(gen.amp_gain_dbv(self.c), 16.0)
         self.assertEqual(gen.min_gain_cdb(self.c), -1179)
         table = gen.C_TABLE.read_text()
-        self.assertIn("10u, 10u, -1179, 250u", table)
+        self.assertIn("10u, 10u, -1179, 200u", table)  # lock 200 ms + 50 ms timer <= 250 (architect 2026-11-17)
 
     def test_common_code_has_no_machine_or_soc_names(self):
         common = ROOT / "drivers" / "audio" / "common"

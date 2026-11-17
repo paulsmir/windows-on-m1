@@ -409,9 +409,13 @@ static void TestProtection(void)
     CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), -600) == 12u);
     CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0u);
 
-    /* Watchdog: no sense block for > 250 ms while playing -> locked. */
+    /* Watchdog: no sense block for > lock_timeout (200 ms) while playing -> locked; with the
+     * driver's 50 ms timer the lock comes no later than Asahi's 250 ms. */
+    CHECK(M()->protection->lock_timeout_ms == 200u);
     SpTick(&ctx, now + MS(200));
     CHECK(ctx.state == SP_STATE_PROTECTED);
+    SpTick(&ctx, now + MS(201));
+    CHECK(ctx.state == SP_STATE_LOCKED && ctx.lock_reason == SP_LOCK_TIMEOUT);
     SpTick(&ctx, now + MS(300));
     CHECK(ctx.state == SP_STATE_LOCKED && ctx.lock_reason == SP_LOCK_TIMEOUT);
     CHECK(SpAmpDvcReg(&ctx, AaAmpOps(M()->amps.kind), 0) == 0xc8u);

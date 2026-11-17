@@ -89,17 +89,17 @@ the machine for S2 and later.
   - any LOCKED during playback: sense gap, record the block sequence;
   - FAULT: record the reason; recovery.
 
-## S4: sense-loss injection, lock within 300 ms
+## S4: sense-loss injection, lock within 250 ms
 
 - **WHY:** S3 passed. The main protection path, sense loss while playing, is so far proven only
   offline.
 - **Variable:** during an S3 playback, a debug-only injection stops the sense DMA (P3 tooling; flag
   build only).
 - **Expected:**
-  - AMP_DVC floor on both amps within lock_timeout 250 ms + the 50 ms timer period after the last
+  - AMP_DVC floor on both amps within 250 ms (lock_timeout 200 ms + the 50 ms timer period) after the last
     delivered block, measured from the glue's receipts (time of the last block, time of the floor
     write);
   - playback continues silently;
   - the volume reopens only after sense resumes and a block captured after the resume arrives.
-- **Failure:** later than 300 ms, or any non-floor write while sense is stopped -> stop the series.
+- **Failure:** later than 250 ms, or any non-floor write while sense is stopped -> stop the series.
   The m1n1 lease is the last line of defence; record whether it fired.
