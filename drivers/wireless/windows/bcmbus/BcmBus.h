@@ -270,6 +270,9 @@ typedef struct BCM_BUS {
      * the next PrepareHardware; IsrAllOnes counts unclaimed all-ones MAILBOXINT reads */
     volatile LONG DevGone, IsrAllOnes;
     ULONG DevGoneAtMs, DevGoneWhere;
+    bcm_stop_plan StopPlan;          /* 0.1.48.0: decided in BcmBusStopReaders, used by QuiesceChip */
+    ULONG StopD3Final;               /* 0.1.48.0: set by the client before BcmBusStopReaders */
+    volatile LONG GuardFires;        /* 0.1.48.0: storm-guard actions (re-armed per start) */
     volatile LONG Claims;
     volatile LONG D2hItems;
     volatile LONG OtherItems;

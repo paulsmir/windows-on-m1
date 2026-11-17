@@ -644,3 +644,12 @@ int bcm_dev_gone(uint32_t flags_first, uint32_t flags_second)
     return flags_first == 0xffffffffu && flags_second == 0xffffffffu;
 }
 
+void bcm_stop_plan_make(bcm_stop_plan *p, int dev_gone, uint32_t probe, int d3final, int fw_started)
+{
+    p->alive = !dev_gone || probe != 0xffffffffu;
+    p->recovered = dev_gone && p->alive;
+    p->mask = p->alive && fw_started;
+    p->reset = p->alive && fw_started && d3final;
+    p->bme_off = d3final || !p->alive;
+}
+

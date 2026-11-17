@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 47u
+#define WLAN_VERSION 48u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -2863,6 +2863,7 @@ NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWE
     PWLAN_CONTEXT w = WlanGetContext(Device);
     PBCM_BUS bus = BcmBusGetContext(Device);
     WlanStopClientReaders(w);
+    bus->StopD3Final = TargetState == WdfPowerDeviceD3Final ? 1u : 0u;   /* 0.1.48.0: for the stop plan */
     BcmBusStopReaders(Device, bus);
     BcmWriteReceipt(Device, L"WlanD0ExitTarget", (ULONG)TargetState);
     return STATUS_SUCCESS;

@@ -769,7 +769,8 @@ class W5Connect(unittest.TestCase):
         self.assertNotIn("BcmCheckGone", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))   # never TCM reads at DIRQL
         self.assertIn("InterlockedIncrement(&ctx->IsrAllOnes);", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
         q = body(BUS, "VOID BcmBusQuiesceChip(")
-        self.assertLess(q.index("if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0)) {"), q.index("bcm_bp_watchdog_reset"))
+        # 0.1.48.0: the skip follows the stop plan (re-probed), not the earlier gone flag
+        self.assertLess(q.index("if (!Ctx->StopPlan.alive) {"), q.index("bcm_bp_watchdog_reset"))
         self.assertIn("InterlockedExchange(&ctx->DevGone, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
         self.assertIn("BcmBusGoneReceipts(Device, BcmBusGetContext(Device));", MP)
 
@@ -788,6 +789,33 @@ class W5Connect(unittest.TestCase):
         self.assertIsNone(__import__("re").search(r"TargetState\s*[=!<>]=?\s*\d", d0x))
         self.assertLess(d0x.index("WlanWriteCounters(Device);"), d0x.index("BcmBusFlushReceipts(Device);"))
         self.assertIn("BcmBusFlushReceipts(Device);", body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device"))
+
+    def test_stop_after_gone_0148(self):
+        # 0.1.48.0 (EXP2633): gone -> memory space back -> disable left the firmware running with
+        # bus mastering on while the host DMA memory was freed; the storm guard was one-shot.
+        sr = body(BUS, "VOID BcmBusStopReaders(")
+        probe = sr.index("probe = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Ctx->SharedAddr + BCM_SH_FLAGS));")
+        plan = sr.index("bcm_stop_plan_make(&Ctx->StopPlan, gone ? 1 : 0, probe, Ctx->StopD3Final ? 1 : 0, Ctx->FwStarted ? 1 : 0);")
+        mask = sr.index("if (Ctx->StopPlan.mask && Ctx->Bar0 && Ctx->MbMaskReg)")
+        self.assertTrue(sr.index("KeFlushQueuedDpcs();") < probe < plan < mask)
+        self.assertIn("if (Ctx->StopPlan.recovered)\n            InterlockedExchange(&Ctx->DevGone, 0);", sr)
+        q = body(BUS, "VOID BcmBusQuiesceChip(")
+        self.assertIn("if (Ctx->StopPlan.reset && Ctx->FwStarted", q)
+        self.assertLess(q.index("bcm_bp_watchdog_reset"), q.index("if (Ctx->StopPlan.bme_off)\n        BcmBusMasterOff(Ctx);"))
+        self.assertIn("BcmBusMasterOff(Ctx);", body(BUS, "static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)\n{"))
+        pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
+        self.assertLess(pre.index("bus->StopD3Final = TargetState == WdfPowerDeviceD3Final ? 1u : 0u;"), pre.index("BcmBusStopReaders(Device, bus);"))
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
+        self.assertLess(rel.index("ctx->StopD3Final = 1;"), rel.index("BcmBusStopReaders(Device, ctx);"))
+        # storm guard: re-armed at every start and after every firing
+        prep = body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device")
+        for x in ("InterlockedExchange(&ctx->IsrCount, 0);", "InterlockedExchange(&ctx->GuardQueued, 0);",
+                  "InterlockedExchange(&ctx->StormGuard, 0);"):
+            self.assertIn(x, prep)
+        g = body(BUS, "BcmGuardDpc(_In_ PKDPC Dpc")
+        self.assertLess(g.index("PCI_CMD_INTX_DISABLE"), g.index("InterlockedExchange(&ctx->GuardQueued, 0);"))
+        self.assertIn('L"GuardFires"', BUS)
+        self.assertIn('L"StopPlan"', BUS)
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

@@ -42,8 +42,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>..\..\common;..\bcmbus;$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.1.47.0 (0.1.46.0 + previous stop record kept across the receipt clear as Prev*, key flushed at D0Exit/Release); no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.1.47.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.1.48.0 (0.1.47.0 + stop after gone: re-probe, mask/reset when the device answers, bus master off; storm guard re-armed per start and per firing); no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.1.48.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>

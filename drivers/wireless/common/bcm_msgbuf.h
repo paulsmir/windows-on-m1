@@ -359,6 +359,18 @@ int bcm_mb_txstatus_tail(const uint8_t *item, uint32_t item_size, uint32_t *lo);
  * mean "device gone": 1.  Any other value: 0. */
 int bcm_dev_gone(uint32_t flags_first, uint32_t flags_second);
 
+/* 0.1.48.0 (EXP2633: a "gone" device whose memory space came back was left running at the
+ * disable - no mask, no reset, bus master on - and its firmware kept DMAing into host memory
+ * freed at ReleaseHardware).  The stop sequence re-probes the shared flags instead of trusting
+ * an earlier "gone":
+ *   alive     = not gone, or the probe reads something other than all-ones;
+ *   recovered = it was gone and answers again;
+ *   mask      = alive and the firmware was started (mailbox masked, line low);
+ *   reset     = alive, firmware started, and the function is leaving for good (D3Final);
+ *   bme_off   = leaving for good, or not alive (no DMA into memory about to be freed). */
+typedef struct bcm_stop_plan { int alive, recovered, mask, reset, bme_off; } bcm_stop_plan;
+void bcm_stop_plan_make(bcm_stop_plan *p, int dev_gone, uint32_t probe, int d3final, int fw_started);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

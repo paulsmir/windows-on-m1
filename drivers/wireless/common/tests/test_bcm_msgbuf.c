@@ -537,6 +537,23 @@ int main(void)
         assert(bcm_dev_gone(0, 0) == 0);
     }
 
+    /* 0.1.48.0: stop plan - the EXP2633 sequence (gone, memory space back, disable) */
+    {
+        bcm_stop_plan sp;
+        bcm_stop_plan_make(&sp, 1, 0x00010007u, 1, 1);     /* gone, flags readable again, D3Final */
+        assert(sp.alive && sp.recovered && sp.mask && sp.reset && sp.bme_off);
+        bcm_stop_plan_make(&sp, 1, 0xffffffffu, 1, 1);     /* still gone at the disable */
+        assert(!sp.alive && !sp.mask && !sp.reset && sp.bme_off);
+        bcm_stop_plan_make(&sp, 1, 0xffffffffu, 0, 1);     /* still gone at a restart: DMA off too */
+        assert(!sp.mask && !sp.reset && sp.bme_off);
+        bcm_stop_plan_make(&sp, 0, 0xffffffffu, 0, 1);     /* normal restart (probe not used) */
+        assert(sp.alive && !sp.recovered && sp.mask && !sp.reset && !sp.bme_off);
+        bcm_stop_plan_make(&sp, 0, 0, 1, 1);               /* normal disable */
+        assert(sp.mask && sp.reset && sp.bme_off);
+        bcm_stop_plan_make(&sp, 0, 0, 1, 0);               /* firmware never started */
+        assert(!sp.mask && !sp.reset && sp.bme_off);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

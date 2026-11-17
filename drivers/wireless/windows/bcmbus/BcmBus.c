@@ -134,6 +134,24 @@ static NTSTATUS BcmConfigWrite16(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _In_ USHO
     return done == sizeof(Value) ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
 }
 
+/* 0.1.48.0, <= DISPATCH: clear Bus Master Enable in the Command register (config space works
+ * with memory space off), so a running dongle cannot DMA into host memory we are about to
+ * free.  pci.sys enables bus mastering again at the next start. */
+static VOID BcmBusMasterOff(_In_ PBCM_BUS Ctx)
+{
+    ULONG v = 0;
+    USHORT cmd;
+    if (!Ctx->BusValid)
+        return;
+    if (Ctx->Bus.GetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &v, 0x04, sizeof(USHORT)) != sizeof(USHORT))
+        return;
+    cmd = (USHORT)(v & 0xffffu);
+    if (cmd & 0x0004u) {
+        cmd = (USHORT)(cmd & ~0x0004u);
+        (VOID)BcmConfigWrite16(Ctx, 0x04, cmd);
+    }
+}
+
 static VOID BcmWriteReceiptString(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ PCSTR Ascii)
 {
     WDFKEY key = NULL;
@@ -3913,6 +3931,12 @@ BcmGuardDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt
     if (NT_SUCCESS(BcmConfigRead32(ctx, 0x04, &cmdsts)))
         (VOID)BcmConfigWrite16(ctx, 0x04, (USHORT)((cmdsts & 0xffffu) | PCI_CMD_INTX_DISABLE));
     InterlockedExchange(&ctx->StormGuard, 1);
+    InterlockedIncrement(&ctx->GuardFires);
+    /* 0.1.48.0: re-arm (it was one-shot per device object, with a cumulative IsrCount, so a
+     * storm after any earlier firing - or after pci.sys re-enabled INTx at a restart - went
+     * unguarded); the next PROBE_STORM_LIMIT unclaimed entries fire it again */
+    InterlockedExchange(&ctx->IsrCount, 0);
+    InterlockedExchange(&ctx->GuardQueued, 0);
 }
 
 /* PASSIVE_LEVEL one-shot: receipt after 10 s, then after 60 s. */
@@ -4037,6 +4061,11 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     InterlockedExchange(&ctx->HwStopped, 0);   /* 0.1.45.0: a fresh start, chip in D0 */
     InterlockedExchange(&ctx->DevGone, 0);     /* 0.1.46.0 */
     InterlockedExchange(&ctx->IsrAllOnes, 0);
+    InterlockedExchange(&ctx->IsrCount, 0);    /* 0.1.48.0: the storm guard is re-armed per start */
+    InterlockedExchange(&ctx->GuardQueued, 0);
+    InterlockedExchange(&ctx->StormGuard, 0);
+    RtlZeroMemory(&ctx->StopPlan, sizeof(ctx->StopPlan));
+    ctx->StopD3Final = 0;
     ctx->DxDone = FALSE;
 
     BcmClearReceipts(Device);
@@ -4164,6 +4193,7 @@ static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)
     InterlockedExchange(&Ctx->HwStopped, 1);
     InterlockedExchange(&Ctx->DataUp, 0);
     InterlockedExchange(&Ctx->RingsUp, 0);
+    BcmBusMasterOff(Ctx);                    /* 0.1.48.0: no DMA from a dongle we cannot reach */
     KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);   /* a waiting ioctl returns now */
     return TRUE;
 }
@@ -4194,9 +4224,22 @@ VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     KeReleaseSpinLock(&Ctx->RxLock, irql);
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);               /*    RingSnap store in flight done */
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
-    if (wasUp && Ctx->Bar0 && !InterlockedCompareExchange(&Ctx->DevGone, 0, 0))
-        BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);                 /* 6: the line stays low */
+    {
+        /* 0.1.48.0: decide from the device as it is now, not from an earlier "gone" */
+        BOOLEAN gone = InterlockedCompareExchange(&Ctx->DevGone, 0, 0) != 0;
+        ULONG probe = 0xffffffffu;
+        if (gone && Ctx->Tcm && Ctx->SharedAddr)
+            probe = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Ctx->SharedAddr + BCM_SH_FLAGS));
+        bcm_stop_plan_make(&Ctx->StopPlan, gone ? 1 : 0, probe, Ctx->StopD3Final ? 1 : 0, Ctx->FwStarted ? 1 : 0);
+        if (Ctx->StopPlan.recovered)
+            InterlockedExchange(&Ctx->DevGone, 0);           /* it answers again: a normal stop */
+    }
+    if (Ctx->StopPlan.mask && Ctx->Bar0 && Ctx->MbMaskReg)
+        BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);                 /* 6: the line stays low (rings up or not) */
     BcmWriteReceipt(Device, L"StopReaders", wasUp ? 1u : 2u);
+    BcmWriteReceipt(Device, L"StopPlan", (ULONG)(Ctx->StopPlan.alive | Ctx->StopPlan.recovered << 1 |
+                                                 Ctx->StopPlan.mask << 2 | Ctx->StopPlan.reset << 3 |
+                                                 Ctx->StopPlan.bme_off << 4));
 }
 
 /* 0.1.45.0, PASSIVE, device still in D0, after BcmBusStopReaders: leave a started dongle
@@ -4208,16 +4251,18 @@ VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"DeviceGoneWhere", Ctx->DevGoneWhere);
     BcmWriteReceipt(Device, L"DeviceGoneAtMs", Ctx->DevGoneAtMs);
     BcmWriteReceipt(Device, L"IsrAllOnes", (ULONG)InterlockedCompareExchange(&Ctx->IsrAllOnes, 0, 0));
+    BcmWriteReceipt(Device, L"GuardFires", (ULONG)InterlockedCompareExchange(&Ctx->GuardFires, 0, 0));   /* 0.1.48.0 */
 }
 
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG did = 0;
-    if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0)) {
+    if (!Ctx->StopPlan.alive) {
+        BcmBusMasterOff(Ctx);                          /* 0.1.48.0 */
         BcmWriteReceipt(Device, L"QuiesceChip", 2);   /* 0.1.46.0: gone - nothing to reset */
         return;
     }
-    if (Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid) {
+    if (Ctx->StopPlan.reset && Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid) {
         bcm_bp bp;
         bp.ctx = Ctx;
         bp.rd32 = BcmBpRd32;
@@ -4231,6 +4276,8 @@ VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         Ctx->FwStarted = FALSE;
         did = 1;
     }
+    if (Ctx->StopPlan.bme_off)
+        BcmBusMasterOff(Ctx);                          /* 0.1.48.0: after the reset, before memory is freed */
     BcmWriteReceipt(Device, L"QuiesceChip", did);
 }
 
@@ -4243,6 +4290,7 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
      * access here.  Without a D0Exit since PrepareHardware (a failed start, the probe) the
      * device is still in D0 and the stop sequence runs here, in the same order. */
     if (!ctx->DxDone) {
+        ctx->StopD3Final = 1;                    /* 0.1.48.0: a release is final */
         BcmBusStopReaders(Device, ctx);
         BcmBusQuiesceChip(Device, ctx);
     } else {
