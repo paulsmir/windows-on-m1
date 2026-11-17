@@ -117,6 +117,11 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
   package before the boot, or right after it with
   `pnputil /add-driver AppleIsp.inf /install`.
 - **Variable.** The Mu image (fd94b781 → camera).
+- **Starting state** (E0/EXP2654 at the proxy): `ps_rmx` 15/15 (on: display)
+  and `ps_isp_sys` 0/0 (off). This is the state E1 expects. The stage-0
+  driver touches no power. In E2, `_PS0` raises `ps_isp_sys` under the
+  active `ps_rmx` before StartDevice, and the driver's `PSTA` check confirms
+  it before any ISP access.
 - **Expected.**
   - The Mu log shows `AISP: ICFG fill rc=0 … fw 3` and `camera SSDT replaced: Success`.
   - `ACPI\APPL0004\0` is present with problem 0.
@@ -170,6 +175,20 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
     itself. The difference is `+ hv_camera_isp.o`, `hv.o`, and the route
     capacity 12 → 14.
 - **Variable.** m1n1 (f22f2186 → 1f2dfaf2).
+- **Why routing only 246 of the ISP's 246–249 is enough.**
+  - **Stage 1** connects no interrupt at all: the driver polls the mailbox,
+    so no ISP line needs a route.
+  - **Stage 2** needs only 246. This rests on the 2026-11-12 read, recorded
+    in DESIGN §0/§2.1 and not re-read today: the Asahi t8103 DT lists
+    exactly one ISP interrupt (AIC 246), and the Asahi driver streams on
+    t8103 with that line alone (mailbox/doorbell).
+  - The purpose of 247–249 is unknown. Hypothesis: further ISP sub-block or
+    mailbox outputs; the live ADT lists them, E0/EXP2654.
+  - Unrouted AIC lines stay masked: m1n1's vGIC unmasks only registered
+    routes. So 247–249 can neither reach the guest nor storm.
+  - If stage 2 shows missed doorbells with `AispIspIrqs` = 0 while frames
+    stall, the next step is to read the ISP mailbox status against 247–249,
+    not to route them blindly.
 - **Routes carry no traffic tonight.** Stage 1 connects no interrupt, the
   ISP firmware is shut down after detect, and the ISP lines v246/v251 are
   **not paced** (no measured peak yet). Abnormal, i.e. stop and recovery:
