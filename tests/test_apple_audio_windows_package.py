@@ -325,5 +325,36 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("AaModelSubmit(ctx, AA_ME_RELEASE_HW", rel)
 
 
+class AppleAudioAddPathReceiptTests(unittest.TestCase):
+    """H1 EXP2674: Code 31 / 0xC000000D from EvtDeviceAdd left no receipt.  Every status-returning
+    creator on the add path is wrapped in AA_ADD_STEP (unique step numbers), the INF resets the
+    receipts, and the VERSIONINFO FileVersion equals the INF DriverVer."""
+
+    def test_every_add_path_creator_is_a_step(self):
+        drv = (WIN / "src" / "driver.c").read_text()
+        cir = (WIN / "src" / "circuit.c").read_text()
+        add = drv[drv.index("NTSTATUS AaEvtDeviceAdd("):drv.index("VOID AaAddReceipt(")]
+        circ = cir[cir.index("static NTSTATUS AaAddFormats("):cir.index("static NTSTATUS AaEvtCreateStream(")]
+        for body in (add, circ):
+            # no bare "status = Wdf.../Acx...(" left: each one is an AA_ADD_STEP
+            self.assertEqual(re.findall(r"status = (?:Wdf|Acx)\w+\(", body), [])
+        steps = re.findall(r"AA_ADD_STEP\((\d+),", add + circ)
+        self.assertEqual(len(steps), len(set(steps)))
+        for call in ("AcxDeviceInitInitialize", "WdfDeviceCreate", "AcxDeviceInitialize", "WdfInterruptCreate",
+                     "WdfTimerCreate", "AcxCircuitCreate", "AcxPinCreate", "AcxJackCreate", "AcxDeviceAddCircuit",
+                     "AcxDataFormatCreate"):
+            self.assertRegex(add + circ, r"AA_ADD_STEP\([^;]*" + call + r"\(")
+        self.assertIn("AaAddReceipt(999, STATUS_SUCCESS)", add)
+
+    def test_version_resource_matches_driverver(self):
+        inf = (WIN / "AppleAudio.inf").read_text()
+        rc = (WIN / "AppleAudio.rc").read_text()
+        ver = re.search(r"^DriverVer=[0-9/]+,([0-9.]+)", inf, re.M).group(1)
+        self.assertIn(f'VALUE "FileVersion", "{ver}"', rc)
+        self.assertIn("FILEVERSION " + ver.replace(".", ","), rc)
+        self.assertIn('<ResourceCompile Include="AppleAudio.rc" />', (WIN / "AppleAudio.vcxproj").read_text())
+        self.assertIn("HKR,Parameters,AddStep,0x00010001,0", inf)
+
+
 if __name__ == "__main__":
     unittest.main()
