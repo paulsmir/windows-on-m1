@@ -134,7 +134,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both
      * default off).  The model decides, the supervisor executes; LinkLock serialises both. */
     struct ss_ctx Spk;
-    WDFTIMER SpkTimer;        /* protection watchdog (SS tick), passive, periodic */
+    WDFWAITLOCK SpkLock;      /* the speaker model's own lock: no headphone path holds it */
+    WDFTIMER SpkTimer;        /* protection timer (SS_TICK_MS), passive, one-shot re-armed */
     ULONG SpkSenseSeq;        /* sense block sequence (DMA completions) */
     NTSTATUS SpkLastStatus;   /* receipt: last failed speaker action */
 #endif

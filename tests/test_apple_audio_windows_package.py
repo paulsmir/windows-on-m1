@@ -66,11 +66,11 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertTrue(code.startswith('#include "apple_audio_device.h"\n\n#ifdef AA_SPEAKER_PROTECTION'))
         self.assertTrue(code.endswith("#endif"))
         # The switch: device hardware key, default 0, enabled only on exactly 1.
-        prep = glue[glue.index("VOID AaSpeakerPrepare"):glue.index("/* Protection watchdog")]
+        prep = glue[glue.index("VOID AaSpeakerPrepare"):glue.index("/* Protection timer")]
         self.assertIn('L"SpeakerProtection"', prep)
         self.assertIn("ULONG on = 0;", prep)
         self.assertIn("on = 0;", prep.split("WdfRegistryQueryULong")[1])
-        self.assertIn("SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0)", prep)
+        self.assertIn("SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0, Now100ns())", prep)
         self.assertEqual(glue.count("SsPrepare("), 1)
         # Every hook outside the glue is flag-guarded and only submits model events.
         for f in SOURCES + [WIN / "include" / "apple_audio_device.h"]:
@@ -81,9 +81,10 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         dev = (WIN / "src" / "device.c").read_text()
         for ev in ("AA_SE_D0_ENTRY", "AA_SE_POST_IRQ", "AA_SE_PRE_IRQ", "AA_SE_D0_EXIT", "AA_SE_RELEASE_HW"):
             self.assertIn(f"AaSpeakerEvent(", dev[dev.index(ev) - 80:dev.index(ev)], ev)
-        # Speaker teardown precedes the headphone model's, and the timer stops before release.
+        # Speaker teardown precedes the headphone model's; RELEASE_HW ends the timer's re-arm
+        # (res_wanted) before WdfTimerStop cancels a queued tick and waits for a running one.
         rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry(")]
-        self.assertLess(rel.index("WdfTimerStop(ctx->SpkTimer, TRUE)"), rel.index("AA_SE_RELEASE_HW"))
+        self.assertLess(rel.index("AA_SE_RELEASE_HW"), rel.index("WdfTimerStop(ctx->SpkTimer, TRUE)"))
         self.assertLess(rel.index("AA_SE_RELEASE_HW"), rel.index("AA_ME_RELEASE_HW"))
         pre = dev[dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled"):dev.index("NTSTATUS AaEvtD0Exit(")]
         self.assertLess(pre.index("AA_SE_PRE_IRQ"), pre.index("AA_ME_PRE_IRQ"))
@@ -97,13 +98,33 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             body = body[:body.index("\n}\n")]
             self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
         # A failed SDZ bring-up drops SDZ before reporting.
-        rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_LOW:")]
-        self.assertIn("(VOID)SdzRequest(Ctx, FALSE);", rel_exec)
+        rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_RENEW:")]
+        self.assertIn("(VOID)SdzRequest(Ctx, 0u, 0u);", rel_exec)
+        # Cross-review 2026-11-17:
+        code = re.sub(r"/\*.*?\*/", "", glue, flags=re.S)
+        # finding 3: the speaker model's own lock - no headphone lock anywhere in the glue's code;
+        self.assertNotIn("LinkLock", code)
+        self.assertGreaterEqual(code.count("WdfWaitLockAcquire(Ctx->SpkLock") + code.count("WdfWaitLockAcquire(ctx->SpkLock"), 3)
+        # finding 4: a failed SDZ drop is reported as failed (no unconditional success);
+        low = code[code.index("case AA_SA_SDZ_LOW:"):code.index("case AA_SA_AMP_DVC:")]
+        self.assertIn("status = SdzRequest(Ctx, 0u, 0u);", low)
+        self.assertNotIn("return TRUE", low)
+        # finding 8: one-shot passive timer re-armed in its callback (the jack timer's pattern);
+        self.assertNotIn("WDF_TIMER_CONFIG_INIT_PERIODIC", code)
+        timer = code[code.index("VOID AaSpeakerTimer"):code.index("NTSTATUS AaSpeakerCreate")]
+        self.assertIn("WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS))", timer)
+        # time before every event, limit moves after it; renewals and leases from the supervisor.
+        sub = code[code.index("static VOID SubmitLocked"):code.index("VOID AaSpeakerEvent")]
+        self.assertLess(sub.index("SsElapse("), sub.index("AaSpkEvent("))
+        self.assertIn("SsLimitEvent(&Ctx->Spk)", sub)
+        self.assertEqual(code.count("SsLeaseMs(&Ctx->Spk, A, Now)"), 2)
 
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
         import json
-        tick = int(re.search(r"#define AA_SPK_TICK_MS (\d+)u", SPEAKER_GLUE.read_text()).group(1))
+        sup = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_supervisor.h").read_text()
+        tick = int(re.search(r"#define SS_TICK_MS (\d+)u", sup).group(1))
+        self.assertIn("WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS)", SPEAKER_GLUE.read_text())
         for cfg in sorted((ROOT / "config").glob("*-audio.json")):
             prot = json.loads(cfg.read_text())["speakers"]["protection"]
             self.assertLessEqual(prot["lock_timeout_ms"] + tick, 250, cfg.name)

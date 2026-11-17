@@ -5,25 +5,35 @@
  * AaSpeakerProtection, default false).  Even then nothing is reachable unless the
  * INF switch SpeakerProtection (device hardware key, written 0 at every install)
  * is 1: with the switch at 0 the speaker model is disabled, which refuses every
- * speaker event and returns no action (exhaustively tested).
+ * speaker event and returns no action (exhaustively tested), and the timer is
+ * never started.
  *
  * Every speaker decision is the model's (apple_audio_spk_model.c); this file only
- * feeds it events under LinkLock and executes its actions one at a time:
+ * feeds it events and executes its actions one at a time:
+ *   - the speaker model has its own wait lock (SpkLock): no headphone path
+ *     (headset detection, mixer ramps, codec I2C timeouts under LinkLock) can
+ *     delay it (cross-review finding 3).  The time bound itself does not depend
+ *     on this driver at all: m1n1's lease, never longer than the evidence,
+ *     drops SDZ even if this code never runs again;
+ *   - before every event the elapsed timer periods are applied as the model's
+ *     TIME (SsElapse), and after it any limit move (SsLimitEvent);
  *   - amp actions: plans from the supervisor (SpAmpDvcReg is the only volume
  *     writer) run on the amps' I2C buses;
- *   - SDZ: requests to m1n1's audio guard page;
- *   - sense: the V/I capture of the speaker link.
+ *   - SDZ: release / renew / drop requests to m1n1's audio guard page; a failed
+ *     drop is reported as failed (finding 4);
+ *   - sense: the V/I capture of the speaker link.  P3 will deliver blocks from
+ *     the ADMAC DPC through a work item to SsSenseBlock under SpkLock (a DPC
+ *     cannot take a wait lock; finding 7) - that latency is part of the block's
+ *     age, which the model bounds.
  * Platform prerequisites that do not exist yet (SPEAKER_STAGE3.md section 5):
- * P1 the left amp's I2C1 in _CRS + the A1 plan, P2 the audio guard page, P3 the
- * speaker ACX circuit with its TX and sense DMA.  Until they exist the matching
- * executors fail closed (STATUS_NOT_SUPPORTED): an SDZ request is refused, so
- * the amps are never powered.
+ * P1 the left amp's I2C1, P2 the audio guard page, P3 the speaker circuit with
+ * its TX and sense DMA.  Until they exist the matching executors fail closed
+ * (STATUS_NOT_SUPPORTED): an SDZ request is refused, so the amps are never
+ * powered.
  */
 #include "apple_audio_device.h"
 
 #ifdef AA_SPEAKER_PROTECTION
-
-#define AA_SPK_TICK_MS 50u /* protection timer: lock latency <= lock_timeout + this */
 
 static ULONGLONG Now100ns(VOID)
 {
@@ -31,10 +41,11 @@ static ULONGLONG Now100ns(VOID)
 }
 
 /* P2: m1n1 audio guard page (not in _CRS yet): every request is refused. */
-static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Release)
+static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
 {
     UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Release);
+    UNREFERENCED_PARAMETER(Ctrl);
+    UNREFERENCED_PARAMETER(LeaseMs);
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -55,7 +66,7 @@ static NTSTATUS LinkAction(PAA_DEVICE_CONTEXT Ctx, UCHAR Kind)
 }
 
 /* Executes one model action; TRUE = done. */
-static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A)
+static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG Now)
 {
     struct aa_plan plan;
     NTSTATUS status = STATUS_SUCCESS;
@@ -63,18 +74,21 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A)
 
     switch (A.kind) {
     case AA_SA_SDZ_RELEASE:
-        status = SdzRequest(Ctx, TRUE);
+        status = SdzRequest(Ctx, 1u, SsLeaseMs(&Ctx->Spk, A, Now));
         if (!NT_SUCCESS(status))
             break;
         /* Amps powered at their defaults: bring-up (reset, link config, no volume write). */
         for (i = 0; i < Ctx->Spk.amp_count && NT_SUCCESS(status); i++)
             status = SsAmpInitPlan(&Ctx->Spk, i, &plan) ? STATUS_INVALID_PARAMETER : AmpRun(Ctx, &plan);
         if (!NT_SUCCESS(status))
-            (VOID)SdzRequest(Ctx, FALSE); /* a failed bring-up leaves SDZ low before reporting */
+            (VOID)SdzRequest(Ctx, 0u, 0u); /* a failed bring-up leaves SDZ low before reporting */
+        break;
+    case AA_SA_SDZ_RENEW:
+        status = SdzRequest(Ctx, 1u, SsLeaseMs(&Ctx->Spk, A, Now));
         break;
     case AA_SA_SDZ_LOW:
-        (VOID)SdzRequest(Ctx, FALSE); /* m1n1 never refuses a drop */
-        return TRUE;
+        status = SdzRequest(Ctx, 0u, 0u); /* a failure is reported: SDZ may still be high */
+        break;
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:
     case AA_SA_AMP_SHUTDOWN:
@@ -98,34 +112,46 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A)
     return NT_SUCCESS(status) ? TRUE : FALSE;
 }
 
-/* LinkLock held: one event, then every action it causes. */
-static VOID SubmitLocked(PAA_DEVICE_CONTEXT Ctx, UCHAR Kind, UCHAR Arg)
+static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
 {
-    struct aa_spk_ev ev;
     struct aa_spk_act a;
+    ULONGLONG now;
     ULONG guard = 0;
 
-    if (Kind != SS_NO_EVENT) {
-        ev.kind = Kind;
-        ev.arg = Arg;
-        if (AaSpkEvent(&Ctx->Spk.model, &ev))
-            return; /* refused (e.g. disabled): nothing to do */
+    while ((a = AaSpkNext(&Ctx->Spk.model)).kind != AA_SA_NONE && guard++ < 64u) {
+        now = Now100ns();
+        SsActionDone(&Ctx->Spk, a, Execute(Ctx, a, now) ? 1 : 0, now, Ctx->SpkSenseSeq);
     }
-    while ((a = AaSpkNext(&Ctx->Spk.model)).kind != AA_SA_NONE && guard++ < 64u)
-        SsActionDone(&Ctx->Spk, a, Execute(Ctx, a) ? 1 : 0, Now100ns(), Ctx->SpkSenseSeq);
+}
+
+/* SpkLock held: time first, then one event and every action it causes, then any limit move. */
+static VOID SubmitLocked(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_ev Ev)
+{
+    (VOID)SsElapse(&Ctx->Spk, Now100ns());
+    if (Ev.kind != SS_NO_EVENT)
+        (VOID)AaSpkEvent(&Ctx->Spk.model, &Ev); /* refused (e.g. disabled): nothing follows */
+    DrainLocked(Ctx);
+    Ev = SsLimitEvent(&Ctx->Spk);
+    if (Ev.kind != SS_NO_EVENT && !AaSpkEvent(&Ctx->Spk.model, &Ev))
+        DrainLocked(Ctx);
 }
 
 VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 {
-    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
-    SubmitLocked(Ctx, Kind, 0);
-    WdfWaitLockRelease(Ctx->LinkLock);
+    struct aa_spk_ev ev;
+
+    ev.kind = Kind;
+    ev.arg = 0;
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    SubmitLocked(Ctx, ev);
+    WdfWaitLockRelease(Ctx->SpkLock);
 }
 
 /* PrepareHardware: the INF switch decides whether the model is enabled at all. */
 VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     DECLARE_CONST_UNICODE_STRING(vSwitch, L"SpeakerProtection");
+    struct aa_spk_ev none = {SS_NO_EVENT, 0};
     WDFKEY key;
     ULONG on = 0;
 
@@ -135,32 +161,40 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
             on = 0;
         WdfRegistryClose(key);
     }
-    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     /* Cold-boot proof (volatile marker) is not implemented yet: always the warm, worst-case
      * start (coil at its limit), the conservative choice. */
-    (VOID)SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0);
-    SubmitLocked(Ctx, SS_NO_EVENT, 0);
-    WdfWaitLockRelease(Ctx->LinkLock);
+    (VOID)SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0, Now100ns());
+    SubmitLocked(Ctx, none);
+    WdfWaitLockRelease(Ctx->SpkLock);
     if (Ctx->Spk.model.enabled)
-        WdfTimerStart(Ctx->SpkTimer, WDF_REL_TIMEOUT_IN_MS(AA_SPK_TICK_MS));
+        WdfTimerStart(Ctx->SpkTimer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
 }
 
-/* Protection watchdog: independent of the sense path. */
+/* Protection timer: one-shot, re-armed here (the jack timer's pattern), passive level. */
 VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfTimerGetParentObject(Timer));
+    struct aa_spk_ev tick = {AA_SE_TICK, 0};
 
-    WdfWaitLockAcquire(ctx->LinkLock, NULL);
-    SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()), 0);
-    WdfWaitLockRelease(ctx->LinkLock);
+    WdfWaitLockAcquire(ctx->SpkLock, NULL);
+    SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()));
+    SubmitLocked(ctx, tick);
+    if (ctx->Spk.model.enabled && ctx->Spk.model.res_wanted)
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
+    WdfWaitLockRelease(ctx->SpkLock);
 }
 
 NTSTATUS AaSpeakerCreate(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
 {
     WDF_TIMER_CONFIG tc;
     WDF_OBJECT_ATTRIBUTES ta;
+    NTSTATUS status;
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, AaSpeakerTimer, AA_SPK_TICK_MS);
+    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &Ctx->SpkLock);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_TIMER_CONFIG_INIT(&tc, AaSpeakerTimer);
     WDF_OBJECT_ATTRIBUTES_INIT(&ta);
     ta.ParentObject = Device;
     ta.ExecutionLevel = WdfExecutionLevelPassive;

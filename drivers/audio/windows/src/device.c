@@ -128,8 +128,8 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
         /* Teardown even without a preceding D0Exit (surprise removal: ordering
          * undocumented); the last action unmaps the MMIO. */
 #ifdef AA_SPEAKER_PROTECTION
-        WdfTimerStop(ctx->SpkTimer, TRUE);
-        AaSpeakerEvent(ctx, AA_SE_RELEASE_HW); /* SDZ low before the MMIO goes */
+        AaSpeakerEvent(ctx, AA_SE_RELEASE_HW); /* SDZ low before the MMIO goes; ends the timer's re-arm */
+        WdfTimerStop(ctx->SpkTimer, TRUE);     /* cancels a queued tick, waits for a running one */
 #endif
         (VOID)AaModelSubmit(ctx, AA_ME_RELEASE_HW, AA_RT_RENDER, 0);
     }
