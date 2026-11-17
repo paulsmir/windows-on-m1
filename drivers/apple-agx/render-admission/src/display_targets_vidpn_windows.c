@@ -347,13 +347,21 @@ static NTSTATUS CofuncExternalPath(ADMISSION_CONTEXT *Context,
   {
     D3DKMDT_VIDPN_PRESENT_PATH updated = *Path;
     BOOLEAN changed = FALSE;
-    if (Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
+    /* d3dkmddi.h (EnumVidPnCofuncModality): with a scaling or rotation
+     * pivot on this path, that support is not to be updated */
+    BOOLEAN scalingPivot = Args->EnumPivotType == D3DKMDT_EPT_SCALING &&
+                           Args->EnumPivot.VidPnSourceId == Path->VidPnSourceId &&
+                           Args->EnumPivot.VidPnTargetId == Path->VidPnTargetId;
+    BOOLEAN rotationPivot = Args->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+                            Args->EnumPivot.VidPnSourceId == Path->VidPnSourceId &&
+                            Args->EnumPivot.VidPnTargetId == Path->VidPnTargetId;
+    if (!scalingPivot && Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
       RtlZeroMemory(&updated.ContentTransformation.ScalingSupport,
                     sizeof(updated.ContentTransformation.ScalingSupport));
       updated.ContentTransformation.ScalingSupport.Identity = 1;
       changed = TRUE;
     }
-    if (Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
+    if (!rotationPivot && Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
       RtlZeroMemory(&updated.ContentTransformation.RotationSupport,
                     sizeof(updated.ContentTransformation.RotationSupport));
       updated.ContentTransformation.RotationSupport.Identity = 1;
@@ -425,6 +433,7 @@ NTSTATUS AdmissionDisplayExternalCommit(ADMISSION_CONTEXT *Context,
   D3DDDI_VIDEO_PRESENT_TARGET_ID target = 0;
   SIZE_T paths = 0;
   ULONG source = CommitVidPn->AffectedVidPnSourceId;
+  BOOLEAN skipStart = FALSE;
   ADMISSION_DISPLAY_MODE mode;
   KIRQL irql;
   NTSTATUS status;
@@ -475,7 +484,17 @@ NTSTATUS AdmissionDisplayExternalCommit(ADMISSION_CONTEXT *Context,
     status = AdmissionDisplayTargetsCommit(&Context->DisplayTargets, source, (ULONG)target, &mode)
                  ? STATUS_SUCCESS
                  : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    /* d3dkmddi.h (CommitVidPn MonitorConnectivityChecks): with the checks
+     * ignored, a path to a target without a monitor is not an error; nothing
+     * is committed to hardware and its flips complete without a present. */
+    if (!NT_SUCCESS(status) &&
+        CommitVidPn->MonitorConnectivityChecks == D3DKMDT_MCC_IGNORE &&
+        !AdmissionDisplayTargetsConnected(&Context->DisplayTargets, (ULONG)target))
+      skipStart = TRUE;
     KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
+    if (skipStart) {
+      status = STATUS_SUCCESS;
+    } else
     /* finding 5: qualify and register the instance here (PASSIVE); a
      * deferred flip of the previous mode is completed, not queued with the
      * new geometry */
