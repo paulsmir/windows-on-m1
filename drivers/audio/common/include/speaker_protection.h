@@ -94,10 +94,12 @@ struct sp_speaker_state {
 struct sp_ctx {
     const struct sp_model_params *p;
     struct sp_speaker_state s[SP_MAX_SPEAKERS];
-    uint64_t alpha_coil_q32[SP_MAX_SPEAKERS];
-    uint64_t alpha_magnet_q32[SP_MAX_SPEAKERS];
-    uint64_t gap_alpha_coil_q32[SP_MAX_SPEAKERS];   /* 100 ms cooling step */
-    uint64_t gap_alpha_magnet_q32[SP_MAX_SPEAKERS];
+    /* Q32 step factors, each as [0] floor (used when the step cools) and [1] ceiling (used when
+     * it heats): every rounding goes toward the hotter, more attenuating side (re-review N2). */
+    uint64_t alpha_coil_q32[SP_MAX_SPEAKERS][2];
+    uint64_t alpha_magnet_q32[SP_MAX_SPEAKERS][2];
+    uint64_t gap_alpha_coil_q32[SP_MAX_SPEAKERS][2];   /* 100 ms cooling step */
+    uint64_t gap_alpha_magnet_q32[SP_MAX_SPEAKERS][2];
     enum sp_state state;
     enum sp_fault fault;
     enum sp_lock_reason lock_reason;

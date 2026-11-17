@@ -81,10 +81,11 @@ static int ParamsValid(const struct sp_model_params *p)
     return 1;
 }
 
-static uint64_t Alpha(uint64_t step_num, uint64_t step_den_times_tau_plus)
+static void Alpha(uint64_t step_num, uint64_t step_den_times_tau_plus, uint64_t out[2])
 {
-    /* alpha = step / (tau + step) in Q32. */
-    return (step_num << 32) / step_den_times_tau_plus;
+    /* alpha = step / (tau + step) in Q32: [0] rounded down, [1] rounded up. */
+    out[0] = (step_num << 32) / step_den_times_tau_plus;
+    out[1] = ((step_num << 32) + step_den_times_tau_plus - 1u) / step_den_times_tau_plus;
 }
 
 static void ComputeAlphas(struct sp_ctx *ctx, uint32_t rate)
@@ -93,10 +94,10 @@ static void ComputeAlphas(struct sp_ctx *ctx, uint32_t rate)
     for (i = 0; i < ctx->p->speaker_count; i++) {
         const struct sp_speaker_params *s = &ctx->p->spk[i];
         /* step = 1/rate s; tau in ms: alpha = 1000 / (rate*tau_ms + 1000). */
-        ctx->alpha_coil_q32[i] = Alpha(1000u, (uint64_t)rate * (uint64_t)s->tau_coil_ms + 1000u);
-        ctx->alpha_magnet_q32[i] = Alpha(1000u, (uint64_t)rate * (uint64_t)s->tau_magnet_ms + 1000u);
-        ctx->gap_alpha_coil_q32[i] = Alpha(SP_GAP_STEP_MS, (uint64_t)s->tau_coil_ms + SP_GAP_STEP_MS);
-        ctx->gap_alpha_magnet_q32[i] = Alpha(SP_GAP_STEP_MS, (uint64_t)s->tau_magnet_ms + SP_GAP_STEP_MS);
+        Alpha(1000u, (uint64_t)rate * (uint64_t)s->tau_coil_ms + 1000u, ctx->alpha_coil_q32[i]);
+        Alpha(1000u, (uint64_t)rate * (uint64_t)s->tau_magnet_ms + 1000u, ctx->alpha_magnet_q32[i]);
+        Alpha(SP_GAP_STEP_MS, (uint64_t)s->tau_coil_ms + SP_GAP_STEP_MS, ctx->gap_alpha_coil_q32[i]);
+        Alpha(SP_GAP_STEP_MS, (uint64_t)s->tau_magnet_ms + SP_GAP_STEP_MS, ctx->gap_alpha_magnet_q32[i]);
     }
 }
 
@@ -224,7 +225,7 @@ static int64_t MulQ32(uint64_t mag, uint64_t alpha_q32)
     return (int64_t)(hi * alpha_q32 + ((lo * alpha_q32) >> 32));
 }
 
-static int64_t Step(int64_t t, int64_t target, uint64_t alpha_q32)
+static int64_t Step(int64_t t, int64_t target, const uint64_t alpha_q32[2])
 {
     int64_t delta = target - t;
 
@@ -233,12 +234,12 @@ static int64_t Step(int64_t t, int64_t target, uint64_t alpha_q32)
     if (delta < -SP_DELTA_CLAMP)
         delta = -SP_DELTA_CLAMP;
     /* Conservative rounding (cross-review finding 2: the old int64 product overflowed for
-     * |delta| > ~53.7 degC at the gap alpha): heating = floor + 1 ndeg, cooling = floor (less
-     * cooling than exact). */
+     * |delta| > ~53.7 degC at the gap alpha): heating = ceil(alpha), floor + 1 ndeg; cooling =
+     * floor(alpha), floor (less cooling than exact) - re-review N2. */
     if (delta > 0)
-        return t + MulQ32((uint64_t)delta, alpha_q32) + 1;
+        return t + MulQ32((uint64_t)delta, alpha_q32[1]) + 1;
     if (delta < 0)
-        return t - MulQ32((uint64_t)(-delta), alpha_q32);
+        return t - MulQ32((uint64_t)(-delta), alpha_q32[0]);
     return t;
 }
 

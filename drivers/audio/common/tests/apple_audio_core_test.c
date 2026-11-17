@@ -619,6 +619,58 @@ static void TestCoolHighGap(void)
     CHECK(worst_ok);
 }
 
+/*
+ * Re-review N2: the per-sample heating alpha was floored, under-heating by up to delta/2^32 per
+ * sample (the less-attenuating direction).  Property: under sustained high power from a cold coil
+ * the integer coil and magnet are never cooler than an exact double replay, at every block.
+ */
+static void TestHeatingNeverCooler(void)
+{
+    const struct sp_model_params *p = M()->protection;
+    const struct sp_speaker_params *sp = &p->spk[0];
+    double a_c = 1000.0 / (48000.0 * sp->tau_coil_ms + 1000.0), a_m = 1000.0 / (48000.0 * sp->tau_magnet_ms + 1000.0);
+    double amb = p->t_ambient_mdeg / 1000.0, c, m, p_w;
+    int64_t scale = (int64_t)sp->vs_scale_milli * (int64_t)sp->is_scale_milli;
+    struct sp_ctx ctx;
+    uint64_t now = MS(1000);
+    uint32_t b, f, ok = 1;
+    int16_t v = 8000, i = 8000; /* ~3.1 W: a ~90 degC coil step, rounding error >> 1 ndeg per sample */
+
+    CHECK(SpInit(&ctx, p, 1) == SP_STATE_LOCKED);
+    SpSense(&ctx, 1, now);
+    SpPlayback(&ctx, 1, now);
+    c = (double)ctx.s[0].t_coil_ndeg / 1e9;
+    m = (double)ctx.s[0].t_magnet_ndeg / 1e9;
+    /* Power exactly as the integer model computes it (uW, truncated), so only alpha rounding differs. */
+    p_w = (double)((((int64_t)v * (int64_t)i * scale) >> 30)) / 1e6;
+    for (f = 0; f < 480u; f++) {
+        g_frames[f * 4 + 0] = i;
+        g_frames[f * 4 + 1] = v;
+        g_frames[f * 4 + 2] = i;
+        g_frames[f * 4 + 3] = v;
+    }
+    for (b = 0; b < 1500u && ctx.state != SP_STATE_FAULT; b++) {
+        now += MS(10);
+        (void)SpProcessBlock(&ctx, g_frames, 480u, 48000u, now);
+        for (f = 0; f < 480u; f++) {
+            double coil_t = m + p_w * sp->tr_coil_mdeg_per_w / 1000.0;
+            double mag_t = amb + p_w * sp->tr_magnet_mdeg_per_w / 1000.0;
+            c = c + (coil_t - c) * a_c;
+            m = m + (mag_t - m) * a_m;
+        }
+        if (ctx.state == SP_STATE_FAULT)
+            break; /* the over-temperature latch stops mid-block: no full-block comparison */
+        if ((double)ctx.s[0].t_coil_ndeg / 1e9 < c - 1e-9 || (double)ctx.s[0].t_magnet_ndeg / 1e9 < m - 1e-9) {
+            if (ok)
+                fprintf(stderr, "N2 block %u coil int %.9f oracle %.9f magnet int %.9f oracle %.9f\n", b,
+                        (double)ctx.s[0].t_coil_ndeg / 1e9, c, (double)ctx.s[0].t_magnet_ndeg / 1e9, m);
+            ok = 0;
+        }
+    }
+    CHECK(c > 130.0 && b > 100u); /* the ramp heats through the whole reduction window */
+    CHECK(ok);
+}
+
 static void TestProtectionSyntheticProperties(void)
 {
     /* One speaker, fast time constants, low limits: not a real speaker. */
@@ -1295,6 +1347,7 @@ int main(void)
     TestProtection();
     TestSenseGapWhilePlaying();
     TestCoolHighGap();
+    TestHeatingNeverCooler();
     TestProtectionSyntheticProperties();
     TestSpeakerPath();
     TestJackAndFormats();
