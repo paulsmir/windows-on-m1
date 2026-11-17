@@ -66,8 +66,8 @@ struct smc_battery_view {
     smc_u32 capabilities;       /* SYSTEM_BATTERY [| CAPACITY_RELATIVE] */
     smc_u32 designed_capacity;  /* mWh, or 100 when relative */
     smc_u32 full_charged_capacity;
-    smc_u32 default_alert1;     /* low: 7 % of full (Windows default warning) */
-    smc_u32 default_alert2;     /* critical: 4 % of full */
+    smc_u32 default_alert1;     /* low/critical: 4 % of full */
+    smc_u32 default_alert2;     /* warning/low: 7 % of full (higher than Alert1) */
     smc_u32 cycle_count;
     /* BATTERY_STATUS */
     smc_u32 power_state;

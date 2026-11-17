@@ -47,6 +47,11 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
                                                          IRP_MJ_DEVICE_CONTROL, NULL, 0);
     if (!NT_SUCCESS(status))
         return status;
+    /* Battery class WMI: battc owns these IRPs too (BatteryClassSystemControl). */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, AppleSmcWdmSystemControl,
+                                                         IRP_MJ_SYSTEM_CONTROL, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLESMC_DEVICE);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
@@ -308,6 +313,39 @@ NTSTATUS AppleSmcWdmDeviceControl(WDFDEVICE Device, PIRP Irp)
         WdfWaitLockRelease(ctx->ClassLock);
         if (status != STATUS_NOT_SUPPORTED)
             return status; /* battc completed or pended the IRP */
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
+_Use_decl_annotations_
+NTSTATUS AppleSmcWdmSystemControl(WDFDEVICE Device, PIRP Irp)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    SYSCTL_IRP_DISPOSITION disposition = IrpForward;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN handled = FALSE;
+
+    WdfWaitLockAcquire(ctx->ClassLock, NULL);
+    if (ctx->ClassHandle) {
+        status = BatteryClassSystemControl(ctx->ClassHandle, &ctx->WmiLib,
+                                           WdfDeviceWdmGetDeviceObject(Device), Irp,
+                                           &disposition);
+        handled = TRUE;
+    }
+    WdfWaitLockRelease(ctx->ClassLock);
+    if (handled) {
+        switch (disposition) {
+        case IrpProcessed:
+            return status; /* completed (or pended) by WMILIB */
+        case IrpNotCompleted:
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        case IrpForward:
+        case IrpNotWmi:
+        default:
+            break;
+        }
     }
     IoSkipCurrentIrpStackLocation(Irp);
     return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);

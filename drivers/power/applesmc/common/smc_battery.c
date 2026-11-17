@@ -190,8 +190,9 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         o->capacity = o->percent <= 100u ? o->percent : SMC_BATT_UNKNOWN_CAPACITY;
     }
     o->granularity = absolute ? (mv_nom + 999u) / 1000u : 1u;
-    o->default_alert1 = o->full_charged_capacity * 7u / 100u;
-    o->default_alert2 = o->full_charged_capacity * 4u / 100u;
+    /* Alert1 = low (critical), Alert2 = warning (low): Alert2 is the higher threshold. */
+    o->default_alert1 = o->full_charged_capacity * 4u / 100u;
+    o->default_alert2 = o->full_charged_capacity * 7u / 100u;
 
     o->voltage = HAS(SMC_BK_B0AV) ? (smc_u32)V(SMC_BK_B0AV) & 0xffffu : SMC_BATT_UNKNOWN_VOLTAGE;
 

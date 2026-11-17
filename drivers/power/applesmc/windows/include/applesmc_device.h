@@ -9,6 +9,8 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <batclass.h>
+#include <wmistr.h>
+#include <wmilib.h>
 #include "smc_client.h"
 #include "applesmc_ioctl.h"
 
@@ -48,6 +50,12 @@ typedef struct _APPLESMC_DEVICE {
     BOOLEAN PollStop;
     BOOLEAN NotifyArmed;
     BATTERY_NOTIFY Notify;
+    /* Battery class WMI (MS Learn: miniclass drivers must support WMI through
+     * BatteryClassSystemControl; the QueryWmiDataBlock callback must call
+     * BatteryClassQueryWmiDataBlock). */
+    WMILIB_CONTEXT WmiLib;
+    UNICODE_STRING WmiRegPath;
+    BOOLEAN WmiRegistered;
 } APPLESMC_DEVICE, *PAPPLESMC_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLESMC_DEVICE, AppleSmcGetDevice)
@@ -64,6 +72,7 @@ EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART AppleSmcEvtSelfManagedIoRestart;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleSmcEvtIoDeviceControl;
 EVT_WDF_TIMER AppleSmcEvtPollTimer;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcWdmDeviceControl;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcWdmSystemControl;
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);

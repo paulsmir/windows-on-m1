@@ -288,6 +288,44 @@ static NTSTATUS SetInformation(PVOID Context, ULONG BatteryTag,
     return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+static WMI_QUERY_REGINFO_CALLBACK WmiQueryRegInfo;
+static WMI_QUERY_DATABLOCK_CALLBACK WmiQueryDataBlock;
+
+_Use_decl_annotations_
+static NTSTATUS WmiQueryRegInfo(PDEVICE_OBJECT DeviceObject, PULONG RegFlags,
+                                PUNICODE_STRING InstanceName, PUNICODE_STRING *RegistryPath,
+                                PUNICODE_STRING MofResourceName, PDEVICE_OBJECT *Pdo)
+{
+    WDFDEVICE device = WdfWdmDeviceGetWdfDeviceHandle(DeviceObject);
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(device);
+    UNREFERENCED_PARAMETER(InstanceName);
+    UNREFERENCED_PARAMETER(MofResourceName);
+    *RegFlags = WMIREG_FLAG_INSTANCE_PDO;
+    *RegistryPath = &ctx->WmiRegPath;
+    *Pdo = WdfDeviceWdmGetPhysicalDevice(device);
+    return STATUS_SUCCESS;
+}
+
+/* Runs inside AppleSmcWdmSystemControl, which already holds ClassLock: no lock here. */
+_Use_decl_annotations_
+static NTSTATUS WmiQueryDataBlock(PDEVICE_OBJECT DeviceObject, PIRP Irp, ULONG GuidIndex,
+                                  ULONG InstanceIndex, ULONG InstanceCount,
+                                  PULONG InstanceLengthArray, ULONG BufferAvail, PUCHAR Buffer)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(WdfWdmDeviceGetWdfDeviceHandle(DeviceObject));
+    NTSTATUS status = STATUS_WMI_GUID_NOT_FOUND;
+    UNREFERENCED_PARAMETER(InstanceIndex);
+    UNREFERENCED_PARAMETER(InstanceCount);
+    if (ctx->ClassHandle && InstanceLengthArray)
+        status = BatteryClassQueryWmiDataBlock(ctx->ClassHandle, DeviceObject, Irp, GuidIndex,
+                                               InstanceLengthArray, BufferAvail, Buffer);
+    /* Any other status: battc handled and completed the request (MS Learn). */
+    if (status == STATUS_WMI_GUID_NOT_FOUND)
+        status = WmiCompleteRequest(DeviceObject, Irp, STATUS_WMI_GUID_NOT_FOUND, 0,
+                                    IO_NO_INCREMENT);
+    return status;
+}
+
 _Use_decl_annotations_
 NTSTATUS AppleSmcBatteryRegister(PAPPLESMC_DEVICE Ctx)
 {
@@ -307,9 +345,17 @@ NTSTATUS AppleSmcBatteryRegister(PAPPLESMC_DEVICE Ctx)
     info.DeviceName = NULL;
     info.Fdo = WdfDeviceWdmGetDeviceObject(Ctx->Device);
     WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    RtlZeroMemory(&Ctx->WmiLib, sizeof(Ctx->WmiLib));
+    Ctx->WmiLib.QueryWmiRegInfo = WmiQueryRegInfo;
+    Ctx->WmiLib.QueryWmiDataBlock = WmiQueryDataBlock;
+    RtlInitUnicodeString(&Ctx->WmiRegPath, WdfDriverGetRegistryPath(WdfGetDriver()));
     status = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&info, &Ctx->ClassHandle);
     if (!NT_SUCCESS(status))
         Ctx->ClassHandle = NULL;
+    else
+        /* Failure is not fatal: the battery IOCTL path does not depend on WMI. */
+        Ctx->WmiRegistered = NT_SUCCESS(IoWMIRegistrationControl(
+            WdfDeviceWdmGetDeviceObject(Ctx->Device), WMIREG_ACTION_REGISTER));
     WdfWaitLockRelease(Ctx->ClassLock);
     return status;
 }
@@ -318,6 +364,10 @@ _Use_decl_annotations_
 void AppleSmcBatteryUnregister(PAPPLESMC_DEVICE Ctx)
 {
     WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    if (Ctx->WmiRegistered)
+        (void)IoWMIRegistrationControl(WdfDeviceWdmGetDeviceObject(Ctx->Device),
+                                       WMIREG_ACTION_DEREGISTER);
+    Ctx->WmiRegistered = FALSE;
     if (Ctx->ClassHandle)
         (void)BatteryClassUnload(Ctx->ClassHandle);
     Ctx->ClassHandle = NULL;

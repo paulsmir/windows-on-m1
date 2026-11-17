@@ -9,21 +9,34 @@ contracts behind each stage. Nothing here is implemented or measured.
 - Asahi `drivers/cpuidle/cpuidle-apple.c`, `macsmc-input.c` (`wakeup_mode`), `macsmc.c`
   (`apple_smc_enter_atomic`).
 - Mu MUCPC001/MUSMC001: FADT flags; DSDT `_LPI` (commented out).
-- WDK `poclass.h` / `batclass.h` for the button/battery side. The Modern Standby and PEP
-  documentation was **not** read: it is not available offline (DOWNLOADS WANTED). Statements
-  about Windows below are marked either "header" (read) or "HYPOTHESIS" (from general
-  knowledge, to confirm).
+- WDK `poclass.h` / `batclass.h` for the button/battery side.
+- Microsoft Learn, read 2026-11-17 (round 2), cited as [MS-n]:
+  - [MS-1] https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/modern-standby
+  - [MS-2] .../device-experiences/modern-standby-vs-s3
+  - [MS-3] .../device-experiences/prepare-hardware-for-modern-standby
+  - [MS-4] .../device-experiences/modern-standby-wake-sources (updated 2025-04-15)
+  - [MS-5] .../device-experiences/modern-standby-sleepstudy
+  - [MS-6] .../device-experiences/modern-standby-firmware-notifications
+  - [MS-7] https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/overview-of-the-power-management-framework
+    and .../device-power-management-reference
+- Linux `drivers/acpi/processor_idle.c` (master): the LPI enter path accepts only FFH entry
+  methods.
+- Not reachable: the ACPI 6.5 spec on uefi.org (HTTP 403), Arm DEN0048 (FFH spec; the page
+  returned only a title), Linux `arch/arm64/kernel/cpuidle.c` (404/429). Statements still
+  resting on memory are labelled HYPOTHESIS.
 
 ## 1. WINDOWS CONTRACT
 
 | Item | Contract | Basis |
 |---|---|---|
-| Sleep model on ARM64 | Windows on ARM PCs use Modern Standby (S0 low-power idle). S3 is not offered. | HYPOTHESIS (general knowledge; confirm on MS Learn) |
-| Enabling | FADT `LOW_POWER_S0_IDLE_CAPABLE` (set in Mu today); `powercfg /a` then lists "Standby (S0 Low Power Idle)" if no other blocker | FADT read in Mu; `powercfg /a` output unknown (PWR-R2 records it) |
-| CPU idle | processor idle states from `_LPI` (ACPI 6.x) with PSCI `CPU_SUSPEND` power_state values as the entry method; Windows' processor driver selects by latency/residency | ACPI spec; Mu has `_LPI` commented out |
-| Platform idle (DRIPS) | a Power Engine Plug-in (PEP) tells Windows when the whole platform can enter its deepest idle state. Without a PEP, devices still go to D3 through their own drivers, but no platform-wide low-power state is reached | HYPOTHESIS |
+| Sleep model on ARM64 | Modern Standby "uses the S0 low power idle model" [MS-1]; wake-source behaviour is "consistent across all Modern Standby PCs, regardless of processor architecture (x86, x64 or Arm)" [MS-4]; on low battery, Windows "will hibernate (x86) or shut down (Arm)" [MS-1]. No page read says that Arm cannot use S3. | Modern Standby on Arm: **cited**. "Arm has no S3": still a HYPOTHESIS. The S3 rejection (§4) stands on the m1n1/hardware evidence alone |
+| Enabling | FADT `LOW_POWER_S0_IDLE_CAPABLE` (set in Mu today); `powercfg /a` then lists "Standby (S0 Low Power Idle)" if no other blocker. Switching between S3 and Modern Standby "cannot be done by changing a setting in the BIOS" [MS-1/2] | The FADT flag is not named on any MS page read (ACPI spec unreachable): flag from Mu source, Windows behaviour a HYPOTHESIS; `powercfg /a` recorded in PWR-R2 |
+| Firmware notifications | optional: a device with `_CID` "PNP0D80" and a `_DSM` receives display-off / sleep-entry notifications [MS-6] | needed only if firmware must act on entry/exit; not planned |
+| CPU idle | processor idle states from `_LPI` (ACPI 6.x) with FFH entry methods: PSCI `CPU_SUSPEND` power_state values, or 0xFFFFFFFF = WFI | Linux accepts only FFH LPI entry methods (`acpi_idle_lpi_enter`, cited). The WFI encoding and **Windows' use of `_LPI` on Arm** are HYPOTHESES: the only MS statement read is "Windows continually manages the power state of the CPUs" [MS-3]. PWR-S1 is the falsifying run |
+| Platform idle (DRIPS) | "The SoC vendor provides a power engine plug-in (PEP)"; "For Intel based SoCs, the PEP is provided inbox" [MS-3]. The lowest SoC power state is DRIPS [MS-3]. Device drivers are the power policy owners under PoFx, and a driver "can change performance states without assistance from the platform extension plug-in" [MS-7]. SleepStudy reports hardware DRIPS "on Intel and Qualcomm SoC-based Windows PCs only" [MS-5] | Cited: the PEP is SoC-vendor supplied, and only Intel's is inbox, so J313 has none. **Not stated anywhere**: that a PEP is mandatory for Modern Standby. Expected consequence (HYPOTHESIS): S0ix works without DRIPS accounting; SleepStudy shows software residency only |
 | Devices in standby | every device in D3 (or idle-capable D0) when the screen is off; wake sources = interrupts marked wake-capable in `_CRS`, armed by the driver | ACPI resource descriptors; KMDF S0-idle/wake settings |
-| Entry/exit triggers | lid close / power key / idle timeout → standby; power key / lid open / input → resume. The button interfaces are those in PWR4 §3 | `poclass.h` |
+| Entry/exit triggers | lid close / power key / idle timeout → standby; power key / lid open / input → resume. "All Modern Standby PCs must ensure the power button can always send a wake interrupt to the SoC" [MS-4]; lid switch types "are treated similarly by Windows" [MS-4]. No page read names a required ACPI ID (PNP0C0C/PNP0C0D/ACPI0011) or `GUID_DEVICE_LID` | Power-button wake is a **cited requirement**, so PWR4 B3 (SMC IRQ 962 wake-capable + NTAP) is mandatory for Modern Standby, not optional. The interface for a non-ACPI lid remains a HYPOTHESIS |
+| Measurement | `powercfg /sleepstudy` (HTML report: "% LOW POWER STATE TIME", drain rate) [MS-5] | cited; per-CPU idle counters (`% C1 Time`) are not documented on the pages read |
 | S4 (hibernate) | image written to disk, then system power-off; resume through the normal boot path | needs real power-off (PWR6) |
 
 ## 2. ASAHI CONTRACT (the evidence for what the hardware supports outside macOS)
@@ -61,7 +74,8 @@ in deep WFI, SMC IRQ armed. That corresponds to Windows' S0 low-power idle, not 
 
 What S0ix needs, in order (each step measurable on its own):
 1. **Mu `_LPI` with C1 only**: the state m1n1 already accepts. Falsifiable: Windows' idle
-   accounting shows C1 residency and nothing changes otherwise. Owner: Mu.
+   accounting shows C1 residency and nothing changes otherwise. Owner: Mu. **Built as
+   MULPI001; run sheet PWR-S1.**
 2. **m1n1 core power-down `CPU_SUSPEND`** (deep WFI) plus `_LPI` C2. Falsifiable: the SMC system-power
    key `PSTR` (a read) drops at idle versus step 1. Owner: m1n1 + Mu.
 3. **Device D3 per line**: GPU, display, NVMe (ANS), USB, Wi-Fi, keyboard. Each line's own
@@ -74,7 +88,10 @@ What S0ix needs, in order (each step measurable on its own):
 ## 5. WHAT IS STILL UNKNOWN
 
 - Whether Windows offers "Sleep" at all without a PEP on this platform: read `powercfg /a` in
-  PWR-R2. This needs no change.
+  PWR-R2. This needs no change. MS pages do not call the PEP mandatory; they also do not say
+  it is optional for Arm.
+- Whether Windows parses `_LPI` on Arm and whether 0xFFFFFFFF is the WFI encoding: PWR-S1
+  (Mu MULPI001, built: FD `6107715b…593c`) answers both with event 55 and the C1 counters.
 - The real exit latency and power of deep WFI under EL2 (the Asahi numbers are bare-metal).
 - How m1n1 keeps a guest's vtimer and IPI wake working for a powered-down core.
 - Which device lines can enter D3 and wake again today (owned by each line).

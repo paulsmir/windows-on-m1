@@ -51,8 +51,12 @@ translation and the ACPI/Mu side.
 | Critical battery | `BATTERY_CRITICAL` in `BATTERY_STATUS` → Windows' critical action | `0x71020000` → immediate re-read; the bit comes from BCF0, never from the event id |
 | Wake from S0 low-power idle | a wake-capable interrupt (`ExclusiveAndWake`/`SharedAndWake` in the `_CRS` Interrupt descriptor) plus the device armed for wake (KMDF `WdfDeviceAssignS0IdleSettings`/`WdfDeviceAssignSxWakeSettings`; in S0ix the device stays able to interrupt) | stage B3 only |
 
-Whether the power manager accepts a non-ACPI lid (no `PNP0C0D`) is still a **hypothesis**.
-B1 is the falsifying test, together with the MS Learn button/lid pages (DOWNLOADS WANTED).
+Microsoft Learn ("Modern Standby wake sources", read 2026-11-17): "All Modern Standby PCs
+must ensure the power button can always send a wake interrupt to the SoC", and lid switch types
+"are treated similarly by Windows". So B3 (SMC IRQ wake) is a **requirement** for Modern
+Standby, not an optional stage. The page names no ACPI ID and does not mention
+`GUID_DEVICE_LID`. Whether the power manager accepts a non-ACPI lid (no `PNP0C0D`) is still a
+**hypothesis**, and B1 is the falsifying test.
 
 ## 4. TRANSLATION — event → action (`smc_event_actions`, host-tested)
 

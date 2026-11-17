@@ -17,8 +17,21 @@ PWR-R1 (census) and the values by PWR-R2/R3 (RUNSHEETS.md).
 - This tree: `drivers/power/applesmc/common/smc_battery.[ch]`, `windows/src/battery.c`,
   PWR1_DESIGN.md §1.3/§3.
 
-Not available offline (DOWNLOADS WANTED, unchanged): MS Learn battery miniclass pages,
-CmBatt behaviour documentation, the `simbatt` sample.
+Microsoft Learn pages read on 2026-11-17 (round 2; quoted facts are marked [ML-n]):
+- [ML-1] https://learn.microsoft.com/en-us/windows/win32/power/battery-information-str
+- [ML-2] https://learn.microsoft.com/en-us/windows/win32/power/battery-status-str
+- [ML-3] https://learn.microsoft.com/en-us/windows/win32/power/battery-query-information-str
+  and .../ioctl-battery-query-information
+- [ML-4] https://learn.microsoft.com/en-us/windows-hardware/drivers/battery/dispatchsystemcontrol-routine-of-a-battery-miniclass-driver
+- [ML-5] https://learn.microsoft.com/en-us/windows/win32/api/batclass/nf-batclass-batteryclasssystemcontrol
+  and .../nf-batclass-batteryclassquerywmidatablock
+- [ML-6] https://learn.microsoft.com/en-us/windows/desktop/api/WinNT/ns-winnt-battery_reporting_scale
+- [ML-7] https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-system_power_status
+- [ML-8] https://learn.microsoft.com/en-us/windows-hardware/drivers/battery/overview-of-system-battery-management
+
+Still unreadable: the `simbatt` sample (every GitHub path returned 404) and the batclass DDI
+pages under `windows-hardware/drivers/ddi/batclass/` (404). The win32 copies [ML-5] were used
+instead.
 
 ## 1. CmBatt vs own miniport — decision: own battc miniport inside AppleSmc
 
@@ -37,10 +50,12 @@ miniport interface is the documented alternative for a non-ACPI battery. It is t
 interface CmBatt implements internally.
 
 No `ACPI0003` AC-adapter device is exposed. The AC state reaches Windows as
-`BATTERY_POWER_ON_LINE` in `BATTERY_STATUS.PowerState` (CHIS). **Hypothesis to verify in
-PWR-R3:** the power manager derives AC/DC from the composite battery's ON_LINE bit without
-an AC device. Check: `GetSystemPowerStatus().ACLineStatus` and the taskbar icon flip on
-unplug/replug.
+`BATTERY_POWER_ON_LINE` in `BATTERY_STATUS.PowerState` (CHIS). [ML-2] defines that bit as
+"the system has access to AC power", and the composite battery "tracks the status of all
+batteries" [ML-8]. Whether `SYSTEM_POWER_STATUS.ACLineStatus` (0 offline / 1 online /
+255 unknown, [ML-7]) is derived from it without an AC device is **still a HYPOTHESIS**: no
+page read says so. PWR-R2b checks `PowerLineStatus` against CHIS, and PWR-R3 checks the flip
+on unplug.
 
 ## 2. Miniport registration and callbacks
 
@@ -53,7 +68,7 @@ unplug/replug.
 | `QueryInformation` | 9 levels, table §3.3 |
 | `SetStatusNotify` / `DisableStatusNotify` | thresholds recorded; v1 has no SMC event source, so the 5 s poll calls `BatteryClassStatusNotify` on any change (`smc_battery_status_changed`) |
 | `SetInformation` | every level refused with `STATUS_INVALID_DEVICE_REQUEST`; no `BATTERY_SET_*_SUPPORTED` capability bit is advertised. `BatteryCharge`/`BatteryDischarge`/`BatteryChargingSource`/`BatteryChargerId`/`BatteryChargerStatus` would be SMC writes (W3 class) and `BatteryCriticalBias` has no SMC meaning |
-| WMI (`BatteryClassSystemControl`) | not wired in v1. Whether `powercfg /batteryreport` needs it is checked in PWR-R2. Still unknown |
+| WMI (`BatteryClassSystemControl`) | **required**: miniclass drivers "must support Windows Management Instrumentation (WMI)" [ML-4]; they "must call this routine instead of WmiSystemControl", and the QueryWmiDataBlock callback "must call the BatteryClassQueryWmiDataBlock routine" [ML-5]. 0.1.0.3 lacked it (a contract defect). **0.1.0.4**: `IRP_MJ_SYSTEM_CONTROL` WDM preprocess → `BatteryClassSystemControl` with `WMILIB_CONTEXT` {QueryWmiRegInfo: PDO instance + driver registry path; QueryWmiDataBlock → `BatteryClassQueryWmiDataBlock`; on `STATUS_WMI_GUID_NOT_FOUND`, `WmiCompleteRequest`}. Dispositions: `IrpProcessed` → return, `IrpNotCompleted` → `IoCompleteRequest`, `IrpForward`/`IrpNotWmi` → pass down. `IoWMIRegistrationControl` REGISTER after `BatteryClassInitializeDevice`, DEREGISTER before `BatteryClassUnload`. Pattern from the docs; not compared with simbatt (unreadable) |
 
 ## 3. Translation table
 
@@ -110,30 +125,35 @@ A mismatch makes the key absent, never reinterpreted.
 Invariants asserted for every case: `SYSTEM_BATTERY` is always set; CHARGING and
 DISCHARGING are never both set; no bit outside 0xf.
 
-Correction made tonight (RED → GREEN): in relative mode the driver reported `Rate` in mW
-against a `Capacity` in %. Windows' capacity/rate time estimate would then be off by a
-unit factor. The rate is now `BATTERY_UNKNOWN_RATE` in that mode. The new test fails on the
-0.1.0.3 core and passes now. This only affects the fallback mode (BNCB, B0FC, B0DC or B0RM
-missing, or the BCF0 layout unknown). It does not change the R2 package, which stays 0.1.0.3.
+Correction (RED → GREEN, packaged in 0.1.0.4): in relative mode the driver reported `Rate`
+in mW against a `Capacity` in %. [ML-2]: Rate is in mW "unless BATTERY_CAPACITY_RELATIVE is
+set", in which case it is in "arbitrary units per hour", the same units as Capacity. Without
+the absolute capacity the SMC's mW cannot be converted into %/h, so the rate is
+`BATTERY_UNKNOWN_RATE`, the documented "unavailable" value [ML-2]. The new test fails on the
+0.1.0.3 core and passes now. This affects only the fallback mode (BNCB, B0FC, B0DC or B0RM
+missing, or the BCF0 layout unknown). Sign convention confirmed: "A nonzero, positive rate
+indicates charging" [ML-2].
 
 ### 3.3 `QueryInformation` levels (poclass.h order)
 
 | Level | Value | Source / conversion | Unknown / refusal |
 |---|---|---|---|
-| `BatteryInformation` | `Capabilities` = `SYSTEM_BATTERY` (+ `CAPACITY_RELATIVE` without BNCB, B0FC, B0DC, B0RM or a known BCF0 layout); `Technology` = 1 (rechargeable); `Chemistry` = "LION"; `DesignedCapacity` = B0DC→mWh; `FullChargedCapacity` = B0FC→mWh; `DefaultAlert1` = 7 % of full; `DefaultAlert2` = 4 % of full; `CriticalBias` = 0; `CycleCount` = B0CT (16 bit) | relative: 100 / 100 / 7 / 4 | — |
-| `BatteryGranularityInformation` | one `BATTERY_REPORTING_SCALE`: `Granularity` = mWh per 1 mAh of B0RM, rounded up (`⌈3800 × BNCB / 1000⌉`, J313: 12 mWh); `Capacity` = DesignedCapacity | relative: granularity 1 (%) | — |
+| `BatteryInformation` | `Capabilities` = `SYSTEM_BATTERY` (+ `CAPACITY_RELATIVE` without BNCB, B0FC, B0DC, B0RM or a known BCF0 layout); `Technology` = 1 (rechargeable); `Chemistry` = "LION"; `DesignedCapacity` = B0DC→mWh; `FullChargedCapacity` = B0FC→mWh; `DefaultAlert1` = 4 % of full; `DefaultAlert2` = 7 % of full (0.1.0.4; was 7/4); `CriticalBias` = 0; `CycleCount` = B0CT (16 bit) | relative: 100 / 100 / 4 / 7 | — |
+| `BatteryGranularityInformation` | one `BATTERY_REPORTING_SCALE`: `Granularity` = mWh per 1 mAh of B0RM, rounded up (`⌈3800 × BNCB / 1000⌉`, J313: 12 mWh); `Capacity` = DesignedCapacity. [ML-6]: an array of up to four scales, granularity "in milliwatt-hours (mWh)", each valid up to its `Capacity`; one entry covering the whole range is valid | relative: granularity 1 (%) | — |
 | `BatteryTemperature` | B0AT, already 0.1 K | B0AT absent or 0 → `STATUS_INVALID_DEVICE_REQUEST` | — |
-| `BatteryEstimatedTime` | `AtRate = 0`: B0TE × 60 s while discharging. `AtRate < 0`: Capacity × 3600 / −AtRate, absolute mode only, clamped below UNKNOWN_TIME (`smc_battery_time_at`) | `BATTERY_UNKNOWN_TIME`: charging/full, B0TE 0 or 0xffff, AtRate > 0, AtRate = `BATTERY_UNKNOWN_RATE`, relative mode, unknown capacity | — |
+| `BatteryEstimatedTime` | [ML-3]: AtRate "must be a negative value to represent a battery discharge rate" (mW); UNKNOWN_TIME when not discharging and AtRate is 0. `AtRate = 0`: B0TE × 60 s while discharging. `AtRate < 0`: Capacity × 3600 / −AtRate, absolute mode only, clamped below UNKNOWN_TIME (`smc_battery_time_at`) | `BATTERY_UNKNOWN_TIME`: charging/full, B0TE 0 or 0xffff, AtRate > 0, AtRate = `BATTERY_UNKNOWN_RATE`, relative mode, unknown capacity | — |
 | `BatteryDeviceName` | `BMDN` (ch8*, printable ASCII → UTF-16) | "Apple Internal Battery" | needs a read > 4 B: woken session only (R-INIT) |
 | `BatteryManufactureDate` | `BMDT` "YYMMDD", YY = years since 1992 (`smc_battery_parse_date`) | refused | > 4 B: R-INIT |
 | `BatteryManufactureName` | constant "Apple" | — | — |
 | `BatteryUniqueID`, `BatterySerialNumber` | `BMSN` | refused | > 4 B: R-INIT |
 
-Open: the ordering of `DefaultAlert1` vs `DefaultAlert2`. The header does not say which is
-"low" and which is "warning". Windows' own power policy uses its percentages, so the effect
-is cosmetic. Confirm with the MS Learn `BATTERY_INFORMATION` page (DOWNLOADS WANTED).
-`BATTERY_SEALED` is not advertised. The header defines it but no source here shows Windows
-using it.
+Alert order, resolved by [ML-1] (correction in 0.1.0.4, RED → GREEN). The field definitions
+say Alert1 is the "low battery alert" and Alert2 the "warning battery alert"; the usage text
+on the same page says Alert1 is the critical alarm default and Alert2 the low alarm default.
+The page is inconsistent, but under both readings Alert2 is the higher threshold. 0.1.0.3
+had 7 %/4 %; 0.1.0.4 reports 4 %/7 % and a test asserts Alert2 ≥ Alert1.
+`BATTERY_SEALED` is not advertised: [ML-1] does not list it among the documented
+Capabilities (only SYSTEM_BATTERY, CAPACITY_RELATIVE, IS_SHORT_TERM and the SET_* bits).
 
 ### 3.4 Notify triggers (`smc_battery_status_changed`)
 
@@ -152,9 +172,9 @@ build. Compile-checked on the builder (WDK 10.0.26100, /W4 /WX, 0 warnings).
 
 - Real key sizes and types (R1), the B0AP/B0AC sign convention (R2; it is not used for the
   sign), and whether CHIS or CHCE both exist on J313 firmware.
-- Whether Windows derives AC/DC without an `ACPI0003` device (R3 unplug test).
-- Whether `powercfg /batteryreport` needs battc WMI (R2).
-- DefaultAlert1/2 semantics (documentation).
+- Whether Windows derives AC/DC without an `ACPI0003` device (R2b `PowerLineStatus`, R3 unplug).
+- Whether the WMI wiring is complete without comparing it with simbatt (R2b: the `root\wmi`
+  BatteryStatus/BatteryStaticData classes must be populated).
 
 ## PORTABILITY
 

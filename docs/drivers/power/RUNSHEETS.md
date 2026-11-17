@@ -163,6 +163,109 @@ power-state change (`smc_battery_status_changed`, host-tested); NTAP is not need
 - **Failure.** No flip after 15 s ⇒ CHIS/CHCE semantics differ (read the raw block); not a safety
   issue.
 
+## PWR-R2b — battery class complete: AppleSmc 0.1.0.4 (package swap + 1 reboot in the R2 profile, operator: none)
+
+WHY THIS HYPOTHESIS:
+1. MS Learn "DispatchSystemControl routine of a battery miniclass driver": miniclass drivers
+   "must support Windows Management Instrumentation (WMI)" through `BatteryClassSystemControl`,
+   and the QueryWmiDataBlock callback "must call the BatteryClassQueryWmiDataBlock routine"
+   (win32 batclass page). 0.1.0.3 does not, so `Win32_Battery` and `powercfg /batteryreport`
+   may come back empty even with a correct miniport. 0.1.0.4 does (PWR3 §2).
+2. MS Learn `BATTERY_INFORMATION`: Alert1 is the low/critical alert and Alert2 the warning/low
+   alert. Under either reading Alert2 is the higher threshold. 0.1.0.3 had them the other way
+   round (7 %/4 %); 0.1.0.4 reports 4 %/7 %.
+
+- **Precondition.** PWR-R2 ran on MUSMC001 with 0.1.0.3 and pinned SSH is alive in that boot.
+  R2b replaces only the package (the R54 series pattern: evidence first, then the next
+  hash-verified package). If R2 did not reach `RtkPhase 4`, R2b is not run (its variable cannot
+  be observed).
+- **Single variable.** AppleSmc 0.1.0.3 → 0.1.0.4. Mu stays MUSMC001 and m1n1 stays the bench
+  6a9c2435. 0.1.0.4 = 0.1.0.3 plus battery-class WMI, plus the alert order, plus `Rate` =
+  `BATTERY_UNKNOWN_RATE` in relative mode (inactive when BNCB/B0FC/B0DC/B0RM are read). The core
+  was moved into the tested common code with no behavioural change otherwise.
+- **SMC message set: identical to R2.** No new key, no write, no management message. WMI only
+  re-serves the cached view through battc.
+- **Package** `.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.4/` (built on the
+  builder, /W4 /WX + Code Analysis 0 warnings, InfVerif VALID, test-signed 35F48BAE):
+  - `AppleSmc.sys` `130049bc7e81f1cc296269dc18d31530f90d6e80b10ef00139139189e67152d2`
+  - `AppleSmc.inf` `3d8f70e4c9c90ca272a4359067be071f16ad302a2d880174e7fdca4de602db70` (DriverVer 0.1.0.4)
+  - `AppleSmc.cat` `cef020e3fcbf4ade4e5f87a137462d29f56b4c48f7dae955eead1a0f66bac6db`
+  - `AppleSmc.pdb` `9ad57b3365938c9475a4c322d2d028a3576f126b2c5870d72878175d21c0f27b`
+  Verify the hashes after copying to the guest, before installing.
+- **Run (SSH, R2 boot):** collect the R2 evidence first, then
+  ```powershell
+  pnputil /enum-drivers | Select-String -Context 0,6 AppleSmc     # note oemNN for 0.1.0.3
+  pnputil /delete-driver oemNN.inf /uninstall /force
+  Get-FileHash C:\stage\PWR-SMC-0.1.0.4\* -Algorithm SHA256
+  pnputil /add-driver C:\stage\PWR-SMC-0.1.0.4\AppleSmc.inf /install
+  Get-PnpDevice -InstanceId 'ACPI\APPL0008*' | Format-List Status,Problem,DriverVersion
+  ```
+  then reboot once on the same profile (MUSMC001), so that the driver starts at boot as in R2,
+  and run the R2 collection block again, plus:
+  ```powershell
+  Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus | Format-List *
+  Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Format-List *
+  Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus
+  ```
+- **Expected checkpoint (all must hold):**
+  - device Status OK, DriverVersion 0.1.0.4; telemetry as in R2 (READY, LIVE, not WOKEN);
+  - **percentage**: `Win32_Battery.EstimatedChargeRemaining` and
+    `PowerStatus.BatteryLifePercent × 100` = telemetry `Percent` (BUIC) ± 1;
+  - **rate**: `root\wmi BatteryStatus.DischargeRate` (mW) = |telemetry `Rate`| ± 5 %,
+    `Discharging` = 1 with `ChargeRate` = 0 on battery, and the converse on AC while charging;
+  - **AC state**: `PowerStatus.PowerLineStatus` = `Online` exactly when telemetry PowerState
+    bit 0 (CHIS) is set; `BatteryStatus.PowerOnline` agrees;
+  - `BatteryStaticData.DesignedCapacity` ≈ 49 932 mWh (B0DC × 3 × 3.8 V),
+    `DefaultAlert1` < `DefaultAlert2`;
+  - `powercfg /batteryreport` lists one battery with design/full capacity.
+- **Failure criteria.** Code 10/31, any bugcheck, the root\wmi classes empty while telemetry is
+  READY (WMI wiring defect: roll back to 0.1.0.3), a percentage mismatch > 1, an AC state that
+  disagrees with CHIS.
+- **Recovery.** As in R2 (remove devnode + `delete-driver`, bench FD). 0.1.0.3 stays in the
+  handoff directory as the previous package.
+- **Evidence.** The R2 block, the three WMI/PowerStatus dumps, the battery report, telemetry hex.
+
+## PWR-S1 — sleep step 1: CPU `_LPI` with one WFI state (Mu MULPI001, 1 boot, operator: none)
+
+WHY THIS HYPOTHESIS:
+1. The bench DSDT defines `PLPI`/`CLPI` but every `_LPI` method is commented out, and its WFI
+   entry method is a null SystemMemory register. Windows therefore gets no ACPI idle-state
+   description for any CPU (PWR5 §3).
+2. Linux `drivers/acpi/processor_idle.c` accepts only `ACPI_CSTATE_FFH` entry methods for LPI
+   states on Arm (`acpi_idle_lpi_enter` returns `-EINVAL` otherwise). MULPI001 uses
+   `Register (FFixedHW, 0x20, 0, 0xFFFFFFFF, 3)`: WFI in the Arm FFH convention. That convention
+   is from memory of Arm DEN0048; the spec page was not reachable tonight. As a plain WFI it
+   causes no PSCI call and needs no m1n1 change.
+
+- **Hypothesis.** With `_LPI` returning a single enabled WFI state, Windows' processor driver
+  takes ACPI LPI as its idle-state source for all 8 CPUs. Behaviour is otherwise unchanged:
+  same WFI trapped by m1n1, same residency.
+- **Single variable.** Mu FD MUCPC001 → MULPI001 (= MUCPC001 + `LPC1` package + 8 `_LPI`
+  methods, behind `J313_LPI_C1`). m1n1 stays the bench 6a9c2435; no driver package changes.
+  Independent of the SMC line (no SMC0 device in this FD).
+- **Baseline (now, any normal bench boot, read-only):**
+  ```powershell
+  Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Processor-Power';Id=55} -MaxEvents 8 | Format-List Message
+  typeperf "\Processor Information(*)\% C1 Time" "\Processor Information(*)\C1 Transitions/sec" "\Processor Information(*)\% C2 Time" -si 1 -sc 30 -o C:\stage\pwr-s1-base.csv
+  ```
+- **Run.** Boot MULPI001 through the normal launcher, then run the same two commands into
+  `pwr-s1-lpi.csv`, followed by the standard post-exp perf gate.
+- **Measurable criterion (all must hold):**
+  1. Event 55 for each CPU names an LPI/ACPI idle-state source with 1 state. Baseline: whatever
+     the bench prints today, recorded verbatim.
+  2. `C1 Transitions/sec` > 0 on every CPU at idle, and `% C1 Time` at idle ≥ the baseline − 5
+     points.
+  3. All 8 CPUs online, no bugcheck, perf gate within 2 % of the baseline.
+  A pass falsifies "Windows ignores ACPI `_LPI` on this platform". It enables S2 (deep WFI as a
+  second state, which needs m1n1 power-down `CPU_SUSPEND`).
+- **Failure criteria.** Any bugcheck (`ACPI_BIOS_ERROR`, processor driver) or a boot hang, so
+  the `_LPI` package is rejected. Event 55 unchanged, so Windows does not use `_LPI` here (that
+  is a result, not a failure: S2 would then need another mechanism, e.g. a PEP).
+- **Recovery.** Normal launcher with the MUCPC001 FD (BENCH-M1N1.json `standard_mu`).
+  MULPI001 changes no persistent state.
+- **Artifacts.** See `.local/handoff/night-20261117/drv-power.md` (MULPI001 FD + DSDT AML
+  hashes, build info).
+
 ---
 
 ## Later — need the user's explicit yes (not prepared to run)

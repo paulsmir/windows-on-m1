@@ -472,8 +472,11 @@ static void test_translation(void)
         CHECK(v.full_charged_capacity == 999u * 3800u * i / 1000u);
         CHECK(v.capacity == 3800u * i / 1000u);
         CHECK(v.granularity == (3800u * i + 999u) / 1000u);
-        CHECK(v.default_alert1 == v.full_charged_capacity * 7u / 100u);
-        CHECK(v.default_alert2 == v.full_charged_capacity * 4u / 100u);
+        /* MS Learn BATTERY_INFORMATION: Alert1 = low/critical, Alert2 = warning/low, i.e.
+         * Alert2 is the higher threshold under either reading of the page. */
+        CHECK(v.default_alert1 == v.full_charged_capacity * 4u / 100u);
+        CHECK(v.default_alert2 == v.full_charged_capacity * 7u / 100u);
+        CHECK(v.default_alert2 >= v.default_alert1);
     }
     /* J313: 3 cells -> 11.4 mWh per mAh -> granularity 12 mWh */
     base_battery(&r, 0);
@@ -490,7 +493,7 @@ static void test_translation(void)
     smc_battery_derive(&r, &v);
     CHECK(v.capabilities == (SMC_BATT_SYSTEM_BATTERY | SMC_BATT_CAPACITY_RELATIVE));
     CHECK(v.designed_capacity == 100u && v.full_charged_capacity == 100u && v.capacity == 50u);
-    CHECK(v.granularity == 1u && v.default_alert1 == 7u && v.default_alert2 == 4u);
+    CHECK(v.granularity == 1u && v.default_alert1 == 4u && v.default_alert2 == 7u);
     /* BUIC out of range -> percent unknown, relative capacity unknown */
     put(&r, SMC_BK_BUIC, 101);
     smc_battery_derive(&r, &v);

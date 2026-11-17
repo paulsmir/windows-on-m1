@@ -94,6 +94,17 @@ class Portability(unittest.TestCase):
             self.assertRegex(glue, r"C_ASSERT\(%s == %s\);" % (name, wdk), name)
 
 
+    def test_battery_class_wmi_is_wired(self):
+        """MS Learn: battery miniclass drivers must support WMI via BatteryClassSystemControl,
+        and their QueryWmiDataBlock callback must call BatteryClassQueryWmiDataBlock."""
+        drv = (DRV / "windows/src/driver.c").read_text()
+        bat = (DRV / "windows/src/battery.c").read_text()
+        self.assertRegex(drv, r"WdfDeviceInitAssignWdmIrpPreprocessCallback\(DeviceInit, AppleSmcWdmSystemControl,\s*IRP_MJ_SYSTEM_CONTROL")
+        self.assertIn("BatteryClassSystemControl(", drv)
+        self.assertIn("BatteryClassQueryWmiDataBlock(", bat)
+        self.assertIn("WMIREG_ACTION_DEREGISTER", bat)
+
+
 class ReadOnlyPolicy(unittest.TestCase):
     def test_no_write_builders_outside_policy(self):
         """Only smc_proto.c may encode WRITE_KEY/RW_KEY, and only behind the policy."""
