@@ -221,13 +221,20 @@ static VOID BtCrumb(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
  * bcmbt_start_decide; this layer reads its inputs from the service Parameters key and
  * writes its outputs back, flushed and read back, BEFORE the first BAR write.  Any failed
  * write or read-back means no start.  Mode 0 is the former one-shot Arm exactly. */
-static ULONG BtKeyU(_In_ WDFKEY Key, _In_ PCWSTR Name)
+/* A DWORD of the Parameters key; absent = 0.  B6: present but unreadable or of another
+ * type sets *Unknown (when given) - never silently 0 for the start state. */
+static ULONG BtKeyU(_In_ WDFKEY Key, _In_ PCWSTR Name, _Inout_opt_ PBOOLEAN Unknown)
 {
     UNICODE_STRING n;
     ULONG v = 0;
+    NTSTATUS st;
     RtlInitUnicodeString(&n, Name);
-    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)))
+    st = WdfRegistryQueryULong(Key, &n, &v);
+    if (!NT_SUCCESS(st)) {
         v = 0;
+        if (st != STATUS_OBJECT_NAME_NOT_FOUND && Unknown)
+            *Unknown = TRUE;
+    }
     return v;
 }
 
@@ -296,7 +303,7 @@ static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN 
     WDFKEY key = NULL;
     bcmbt_start_in in;
     bcmbt_start_out o;
-    BOOLEAN ok = TRUE;
+    BOOLEAN ok = TRUE, unk = FALSE;
     *Start = FALSE;
     Ctx->Persistent = FALSE;
     RtlZeroMemory(&in, sizeof(in));
@@ -306,20 +313,25 @@ static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN 
         BtReceipt(Ctx->Device, L"StartWriteOk", 0);
         return 0;
     }
-    in.mode = (uint8_t)(BtKeyU(key, L"StartMode") == 1);
+    {   /* an unreadable StartMode is one-shot: it can never start the chip by itself */
+        BOOLEAN mu = FALSE;
+        in.mode = (uint8_t)(BtKeyU(key, L"StartMode", &mu) == 1);
+        BtReceipt(Ctx->Device, L"StartModeUnreadable", mu ? 1u : 0u);
+    }
     in.proven = (uint8_t)(BtKeyStrIsVersion(key, L"PersistentForVersion") != FALSE);
     in.gates = (uint8_t)(Gates != FALSE);
-    in.arm = (uint8_t)(BtKeyU(key, L"Arm") == 1);
-    in.skip = (uint8_t)(BtKeyU(key, L"SkipNextStart") == 1);
-    in.reset = (uint8_t)(BtKeyU(key, L"ResetFailures") == 1);
+    in.arm = (uint8_t)(BtKeyU(key, L"Arm", &unk) == 1);
+    in.skip = (uint8_t)(BtKeyU(key, L"SkipNextStart", &unk) == 1);
+    in.reset = (uint8_t)(BtKeyU(key, L"ResetFailures", &unk) == 1);
     in.vmatch = (uint8_t)(BtKeyStrIsVersion(key, L"StartsVersion") != FALSE);
     /* a resume that re-boots the chip decides again; StartLive is then this boot's own */
     in.same_boot = Ctx->StartBoot.started;
-    in.st.live = (uint8_t)(BtKeyU(key, L"StartLive") == 1);
-    in.st.bad = BtKeyU(key, L"BadBoots");
-    in.st.seq = BtKeyU(key, L"LiveSeq");
-    in.st.shut = BtKeyU(key, L"ShutdownSeq");
-    in.st.exit = BtKeyU(key, L"ExitClearSeq");
+    in.st.live = (uint8_t)(BtKeyU(key, L"StartLive", &unk) == 1);
+    in.st.bad = BtKeyU(key, L"BadBoots", &unk);
+    in.st.seq = BtKeyU(key, L"LiveSeq", &unk);
+    in.st.shut = BtKeyU(key, L"ShutdownSeq", &unk);
+    in.st.exit = BtKeyU(key, L"ExitClearSeq", &unk);
+    in.unreadable = (uint8_t)(unk != FALSE);   /* B6: matters in persistent mode only */
     bcmbt_start_decide(&in, &o);
     if (o.arm_w)
         BtKeyPut(key, L"Arm", 0, &ok);
@@ -338,7 +350,7 @@ static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN 
         ok = FALSE;
     {   /* review point 3: the start that entered quarantine stays named until a start
          * happens again (never overwritten by a later quarantined boot) */
-        ULONG qg = BtKeyU(key, L"QuarantinedSinceGen");
+        ULONG qg = BtKeyU(key, L"QuarantinedSinceGen", NULL);
         if ((o.decision & 0xffu) == BCMBT_SD_QUARANTINE && qg == 0)
             BtKeyPut(key, L"QuarantinedSinceGen", Ctx->ReceiptGen ? Ctx->ReceiptGen : 1u, &ok);
         else if (o.start && qg != 0)
@@ -968,6 +980,9 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
         case BCMBT_SD_SKIPPED:
             BtReached(Ctx, BTS_SKIPPED);
             BtFail(Ctx, BTS_SKIPPED, STATUS_DEVICE_NOT_READY);
+            return STATUS_DEVICE_NOT_READY;
+        case BCMBT_SD_UNREADABLE:   /* B6: the start state cannot be trusted: no start */
+            BtFail(Ctx, BTS_PERSIST, STATUS_REGISTRY_CORRUPT);
             return STATUS_DEVICE_NOT_READY;
         case BCMBT_SD_QUARANTINE:
             BtReached(Ctx, BTS_QUARANTINE);

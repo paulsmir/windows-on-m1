@@ -36,6 +36,8 @@ enum {
     BCMBT_SD_QUARANTINE = 3,   /* persistent, BadBoots >= K: no start */
     BCMBT_SD_GATES = 4,        /* platform gates failed: no start, nothing read or consumed */
     BCMBT_SD_NOT_ARMED = 5,    /* one-shot mode without Arm = 1 (BTS_ARM, as before) */
+    BCMBT_SD_UNREADABLE = 6,   /* B6: persistent, an input present but unreadable / wrong type:
+                                * no start, nothing written */
 };
 #define BCMBT_SD_F_RESET       0x0100u  /* ResetFailures consumed: BadBoots 0 */
 #define BCMBT_SD_F_VERSION     0x0200u  /* counters from another package version: reset */
@@ -68,6 +70,8 @@ typedef struct bcmbt_start_in {
     uint8_t skip;      /* SkipNextStart == 1 */
     uint8_t reset;     /* ResetFailures == 1 */
     uint8_t vmatch;    /* StartsVersion == running version */
+    uint8_t unreadable;/* B6: Arm, SkipNextStart, ResetFailures or a state value exists but
+                        * could not be read as a DWORD (absent = 0 is fine) */
     uint8_t same_boot; /* a re-decision (resume with a chip re-boot) after a persistent start
                         * of this same boot: its StartLive is this boot's, not a crash */
     bcmbt_start_state st;

@@ -328,6 +328,13 @@ class Stager(unittest.TestCase):
         self.assertLess(dec.index("ZwFlushKey"), dec.index("BtStateCheck(key"))
         self.assertIn("if (o.start && ok)", dec)
         self.assertIn("in.same_boot = Ctx->StartBoot.started", dec)
+        # cross-review B6: every start-state read reports "unknown", only absence reads as 0
+        ku = body("static ULONG BtKeyU(")
+        self.assertIn("st != STATUS_OBJECT_NAME_NOT_FOUND && Unknown", ku)
+        for n in ("Arm", "SkipNextStart", "ResetFailures", "StartLive", "BadBoots", "LiveSeq", "ShutdownSeq", "ExitClearSeq"):
+            self.assertIn(f'BtKeyU(key, L"{n}", &unk)', dec)
+        self.assertIn("in.unreadable = (uint8_t)(unk != FALSE)", dec)
+        self.assertIn("case BCMBT_SD_UNREADABLE:", b3)
         self.assertLess(dec.index("if (Ctx->Persistent)"), dec.index("IoRegisterShutdownNotification"))
         put = body("static BOOLEAN BtStatePut(")
         for n in ("StartLive", "BadBoots", "LiveSeq", "ShutdownSeq", "ExitClearSeq"):

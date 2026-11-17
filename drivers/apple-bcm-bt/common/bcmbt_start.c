@@ -44,6 +44,10 @@ void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
         return;
     }
     out->decision |= BCMBT_SD_F_PERSISTENT;
+    if (in->unreadable) {    /* B6: unknown is never 0 - no start, touch nothing */
+        out->decision |= BCMBT_SD_UNREADABLE;
+        return;
+    }
     if (in->arm) {   /* B5: a stale one-shot Arm never survives a persistent decision */
         out->arm_w = 1;
         out->decision |= BCMBT_SD_F_STALE_ARM;

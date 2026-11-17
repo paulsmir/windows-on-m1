@@ -12,7 +12,10 @@
  *     A5 a skip never changes BadBoots beyond the counting of StartLive;
  *     A6 ResetFailures or a version change are the only way out of quarantine;
  *     A7 a re-decision in the same boot never counts that boot's own StartLive;
- *     A8 PrevExit encodes (shut == seq, exit == seq, live) of the persisted state.
+ *     A8 PrevExit encodes (shut == seq, exit == seq, live) of the persisted state;
+ *     A9 (cross-review B6) a persistent-mode input that is present but unreadable or of the
+ *        wrong type is "unknown": no start and no write at all in persistent mode; one-shot
+ *        mode is unaffected.
  *  B. points, from every state and every boot flag set, every point sequence up to length
  *     6: only EXIT/SHUTDOWN change the persisted state, EXIT/SHUTDOWN clear BadBoots only
  *     after READY without failure, a failed start is counted once, nothing happens without
@@ -36,7 +39,7 @@ static void part_a(void)
     static const uint32_t seqs[][3] = {   /* seq, shut, exit */
         { 0, 0, 0 }, { 5, 5, 5 }, { 5, 5, 4 }, { 5, 4, 5 }, { 5, 4, 4 }, { 0xffffffffu, 0xffffffffu, 1 },
     };
-    unsigned mode, proven, gates, arm, skip, reset, vmatch, same, live, bad, sq;
+    unsigned mode, proven, gates, arm, skip, reset, vmatch, same, live, bad, sq, unk;
     unsigned long n = 0, starts = 0;
     for (mode = 0; mode < 3; mode++)
     for (proven = 0; proven < 2; proven++)
@@ -48,7 +51,8 @@ static void part_a(void)
     for (same = 0; same < 2; same++)
     for (live = 0; live < 2; live++)
     for (bad = 0; bad <= K + 1; bad++)
-    for (sq = 0; sq < sizeof(seqs) / sizeof(seqs[0]); sq++) {
+    for (sq = 0; sq < sizeof(seqs) / sizeof(seqs[0]); sq++)
+    for (unk = 0; unk < 2; unk++) {
         bcmbt_start_in in;
         bcmbt_start_out o;
         int persistent = mode == 1 && proven, q_after;
@@ -57,7 +61,7 @@ static void part_a(void)
         memset(&in, 0, sizeof(in));
         in.mode = (uint8_t)mode; in.proven = (uint8_t)proven; in.gates = (uint8_t)gates;
         in.arm = (uint8_t)arm; in.skip = (uint8_t)skip; in.reset = (uint8_t)reset;
-        in.vmatch = (uint8_t)vmatch; in.same_boot = (uint8_t)same;
+        in.vmatch = (uint8_t)vmatch; in.same_boot = (uint8_t)same; in.unreadable = (uint8_t)unk;
         in.st.live = (uint8_t)live; in.st.bad = bad;
         in.st.seq = seqs[sq][0]; in.st.shut = seqs[sq][1]; in.st.exit = seqs[sq][2];
         memset(&o, 0xa5, sizeof(o));
@@ -81,6 +85,11 @@ static void part_a(void)
             continue;
         }
         CHECK(o.decision & BCMBT_SD_F_PERSISTENT);
+        if (unk) {                                                        /* A9 */
+            CHECK(!o.start && code == BCMBT_SD_UNREADABLE);
+            CHECK(!o.arm_w && !o.skip_w && !o.reset_w && !o.version_w && !o.state_w);
+            continue;
+        }
         /* B5: a stale Arm is consumed by every persistent decision (it never started the
          * chip here, so it must not survive to start an unproven version later) */
         CHECK(o.arm_w == arm && ((o.decision & BCMBT_SD_F_STALE_ARM) != 0) == (arm != 0));
