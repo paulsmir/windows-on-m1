@@ -1011,7 +1011,7 @@ class W5Connect(unittest.TestCase):
         # Key read at device start; host_cap 0x20000 only via bcm_hosttrap_plan (flags2 bit 0);
         # address published before host-ready, buffer zeroed first; nothing written at +0x4c.
         self.assertIn('Ctx->HostTrapBuf = BcmParamDword(WdfDeviceGetDriver(Device), L"HostTrapBuf", 1);', BUS)
-        self.assertIn("hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &Ctx->HostTrapUsed);", BUS)
+        self.assertIn("hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &used);", BUS)
         self.assertLess(BUS.index("hc |= bcm_hosttrap_plan("), BUS.index("BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);"))
         pub = BUS[BUS.index("if (Ctx->HostTrapUsed == 1) {\n        /* 0.1.57.0 HostTrapBuf"):]
         self.assertLess(pub.index("RtlZeroMemory(Ctx->CbVa + Ctx->Mb.trap_off, BCM_MB_TRAPBUF_LEN);"),

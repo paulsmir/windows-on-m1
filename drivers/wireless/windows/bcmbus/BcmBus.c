@@ -3838,7 +3838,11 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"ShFlags2", f2);
         BcmWriteReceipt(Device, L"ShFlagsFw", Ctx->ShFlags);
         BcmWriteReceipt(Device, L"HostCapRefused", refused);   /* 0.1.41.0: a key whose gate failed */
-        hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &Ctx->HostTrapUsed);   /* 0.1.57.0: as the dext */
+        {
+            uint32_t used = 0;                    /* C4057: uint32_t, not ULONG */
+            hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &used);   /* 0.1.57.0: as the dext */
+            Ctx->HostTrapUsed = used;
+        }
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);
         BcmWriteReceipt(Device, L"HostCapWritten", hc);
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP2, 0);
