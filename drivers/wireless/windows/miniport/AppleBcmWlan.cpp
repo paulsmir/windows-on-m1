@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 54u
+#define WLAN_VERSION 55u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -106,7 +106,8 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 
 enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4,
        WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
-       WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10 };
+       WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10,
+       WLAN_WORK_FWTRAP = 11 };   /* 0.1.55.0 */
 
 /* W5 (docs/drivers/wifi-bt/W5_CONNECT.md).  Connection state, owned by the worker; the DPC
  * event hook only reads it and signals LinkEvent / queues LINKDOWN. */
@@ -255,6 +256,9 @@ typedef struct WLAN_CONTEXT {
     ULONG VarRecreateAtScanEnd;
     volatile LONG ScanEndRecreates, StallRecoverSuppressedInScan, ScanEndRecreateMs;
     volatile LONG ScanEndRecreateAt;
+    /* 0.1.55.0: firmware traps handled on this start, scans refused while trapped, last action */
+    volatile LONG FwTraps, ScanRefusedFwDead;
+    ULONG FwTrapActionLast;
     /* 0.1.32.0 variant TxHoldScan: no TX post from the escan to SCAN_COMPLETE while associated;
      * frames wait in the NetAdapter packet ring (in order, bounded by it, none dropped here) */
     ULONG VarTxHoldScan;
@@ -847,6 +851,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanScanAssocRuns", (ULONG)w->ScanAssocRuns);
     BcmWriteReceipt(Device, L"WlanVarScanAssocMode", w->VarScanAssocMode);
     BcmWriteReceipt(Device, L"WlanVarRecreateAtScanEnd", w->VarRecreateAtScanEnd);   /* 0.1.54.0 workaround */
+    BcmWriteReceipt(Device, L"WlanFwTraps", (ULONG)InterlockedCompareExchange(&w->FwTraps, 0, 0));   /* 0.1.55.0 */
+    BcmWriteReceipt(Device, L"WlanScanRefusedFwDead", (ULONG)InterlockedCompareExchange(&w->ScanRefusedFwDead, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreates", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreates, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreateMs", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreateMs, 0, 0));
     BcmWriteReceipt(Device, L"StallRecoverSuppressedInScan",
@@ -1244,6 +1250,24 @@ static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId
     }
     if (buf)
         FreeGenerated(buf);
+}
+
+/* 0.1.55.0, PASSIVE on the worker (serialised with scans and connects): a trapped firmware
+ * (shared trap address or FWHALT).  An association is dropped and reported first, so Windows
+ * never keeps a connected adapter that moves nothing; then the bus decides: restart the
+ * function (WdfDeviceFailedAttemptRestart; at most FwTrapRestartMax per 30 min), give up
+ * (WdfDeviceFailedNoRestart: the adapter leaves the UI instead of listing no networks), or
+ * report only (Parameters FwTrapReportOnly 1, bench diagnosis: scans then fail visibly). */
+static VOID WlanFwTrapped(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    InterlockedIncrement(&w->FwTraps);
+    if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+        WlanDropPeer(Device);
+        WlanIndicateDisassociation(Device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
+    }
+    w->FwTrapActionLast = BcmBusFwTrapRecover(Device, bus);
 }
 
 /* PASSIVE worker: TASK_CONNECT (W5 note 2) */
@@ -1787,7 +1811,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             w->VarRecreateAtScanEnd = 0;               /* 0.1.54.0: re-read below only for an escan */
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
                 WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE);
-            if (mode == 1) {
+            if (BcmBusFwDead(bus)) {
+                /* 0.1.55.0: a trapped firmware scans nothing; report the failure, never an
+                 * empty success (EXP2686: "No Wi-Fi networks found" with tasks succeeding) */
+                final = 0xfffffffeu;
+                InterlockedIncrement(&w->ScanRefusedFwDead);
+            } else if (mode == 1) {
                 final = 0;
                 InterlockedIncrement((volatile LONG *)&w->ScanSkippedAssoc);
             } else if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
@@ -1929,6 +1958,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
         case WLAN_WORK_RECOVER:
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
                 WlanStallRecover(device);
+            break;
+        case WLAN_WORK_FWTRAP:
+            WlanFwTrapped(device);                         /* 0.1.55.0 */
             break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
@@ -2825,6 +2857,8 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
                 WlanQueueWork(device, WLAN_WORK_RECOVER, 0, NULL);
             }
         }
+        if (BcmBusFwDeadTake(bus))
+            WlanQueueWork(device, WLAN_WORK_FWTRAP, 0, NULL);   /* 0.1.55.0: once per start */
         {
             /* 0.1.54.0: time from the scan-end re-create to the first TX_STATUS after it */
             LONG at = InterlockedCompareExchange(&w->ScanEndRecreateAt, 0, 0);

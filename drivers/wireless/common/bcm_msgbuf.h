@@ -418,4 +418,28 @@ uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint);
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 
+/* 0.1.55.0: firmware health.  A trap shows as a non-zero shared-area trap address (offset 4)
+ * or a D2H FWHALT mailbox item (EXP2686/EXP2689: the address appeared, FWHALT never came).
+ * An all-ones read is the device-gone path (bcm_dev_gone), never a trap.  The tick reports
+ * the sources once, at the first sight. */
+enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u };
+typedef struct bcm_fwhealth {
+    uint32_t dead, source, trap_addr, at_ms;
+} bcm_fwhealth;
+uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms);
+/* the trap record (len bytes at the trap address) lies inside the TCM window and is aligned */
+int bcm_fw_trap_record_ok(uint32_t trap_addr, uint32_t tcm_len, uint32_t len);
+
+/* 0.1.55.0: what the driver does about a trapped firmware.  report_only (Parameters key
+ * FwTrapReportOnly 1, bench diagnosis) keeps the function as it is; otherwise up to max
+ * function restarts per window (times in 100 ns since boot, kept in a volatile key), then
+ * give up (the function stays failed).  A record whose start lies after now is from an
+ * earlier boot and is reset. */
+enum { BCM_FWR_REPORT_ONLY = 0u, BCM_FWR_RESTART = 1u, BCM_FWR_GIVE_UP = 2u };
+typedef struct bcm_fwr_budget {
+    uint32_t restarts;
+    uint64_t first_t;
+} bcm_fwr_budget;
+uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now);
+
 #endif

@@ -280,6 +280,11 @@ typedef struct BCM_BUS {
      * create ring size (Parameters FlowCreateMaxItems: 512 default, 256 = macOS) */
     ULONG FlowGen[4];
     ULONG FlowMaxItems;
+    /* 0.1.55.0: firmware trap (shared trap address or FWHALT), once per start: every ioctl,
+     * post and scan to the firmware stops; the miniport reports and restarts the function */
+    bcm_fwhealth FwHealth;
+    volatile LONG FwDead, FwDeadActed;
+    ULONG FwTrapRec[24], FwTrapRecValid;
     /* 0.1.51.0: first unclaimed entry with the device reachable: what else could hold the
      * line (MAILBOXINT/MASK of both layouts and PCIE2 INTSTATUS/INTMASK at 0x20/0x24) */
     volatile LONG UnclaimedSnapTaken;
@@ -492,6 +497,14 @@ VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value);
  * the station flowring (slot 0) with TX posted during the scan and its device r unchanged from
  * EXIT to FINAL with items pending at FINAL (same ring generation).  Any IRQL <= DISPATCH. */
 BOOLEAN BcmBusScanRingFrozenToFinal(_In_ PBCM_BUS Ctx);
+/* 0.1.55.0: TRUE while the firmware is trapped (this start) */
+BOOLEAN BcmBusFwDead(_In_ PBCM_BUS Ctx);
+/* 0.1.55.0: TRUE exactly once per start, after the trap was seen: the caller acts on it */
+BOOLEAN BcmBusFwDeadTake(_In_ PBCM_BUS Ctx);
+/* 0.1.55.0, PASSIVE: the bounded recovery (volatile key FwTrapRecovery under the device key:
+ * the trap record survives the restart, the budget survives until reboot).  Returns
+ * BCM_FWR_*; RESTART / GIVE_UP call WdfDeviceSetFailed (AttemptRestart / NoRestart). */
+ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 ULONG BcmBusNowMs(_In_ PBCM_BUS Ctx);
 VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.46.0 */
 VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device);                      /* 0.1.47.0 */

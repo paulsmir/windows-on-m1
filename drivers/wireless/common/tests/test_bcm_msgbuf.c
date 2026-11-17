@@ -135,8 +135,53 @@ static void test_w4_flowring_geometry(void)
     assert(bcm_mb_flowring_init(&l, 3, 0, &f) == 0 && f.w_idx_addr == 0x1000 + 4 * 5 && f.r_idx_addr == 0x2000 + 20);
 }
 
+/* 0.1.55.0: firmware trap detection and the bounded recovery decision (EXP2686/EXP2689:
+ * shared trap address 0x517eb8 appeared, FWHALT never sent, the miniport kept "succeeding") */
+static void test_fwhealth(void)
+{
+    bcm_fwhealth h;
+    bcm_fwr_budget b;
+    const uint64_t s = 10000000ull;                 /* 1 s in 100 ns */
+    memset(&h, 0, sizeof(h));
+    assert(bcm_fwhealth_tick(&h, 0, 0, 100) == 0);
+    assert(bcm_fwhealth_tick(&h, 0xffffffffu, 0, 200) == 0);   /* all-ones = gone path, not a trap */
+    assert(!h.dead);
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 39506) == BCM_FWH_TRAP_ADDR);
+    assert(h.dead && h.trap_addr == 0x517eb8u && h.at_ms == 39506 && h.source == BCM_FWH_TRAP_ADDR);
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 40506) == 0);   /* reported exactly once */
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 1, 41506) == 0);
+    memset(&h, 0, sizeof(h));
+    assert(bcm_fwhealth_tick(&h, 0, 1, 500) == BCM_FWH_FWHALT);  /* FWHALT alone */
+    memset(&h, 0, sizeof(h));
+    assert(bcm_fwhealth_tick(&h, 0x400u, 2, 600) == (BCM_FWH_TRAP_ADDR | BCM_FWH_FWHALT));
+
+    /* recovery: report-only key never touches the budget */
+    memset(&b, 0, sizeof(b));
+    assert(bcm_fwrecover_plan(1, 3, 1800 * s, &b, 100 * s) == BCM_FWR_REPORT_ONLY);
+    assert(b.restarts == 0);
+    /* three restarts inside the window, then give up */
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 100 * s) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 100 * s);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 160 * s) == BCM_FWR_RESTART && b.restarts == 2);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 220 * s) == BCM_FWR_RESTART && b.restarts == 3);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 280 * s) == BCM_FWR_GIVE_UP && b.restarts == 3);
+    /* a trap after the window is a new incident */
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 2000 * s) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 2000 * s);
+    /* a clock behind the record (new boot whose volatile key survived) restarts the count */
+    b.restarts = 3; b.first_t = 5000 * s;
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 10 * s) == BCM_FWR_RESTART && b.restarts == 1);
+    /* max 0 = never restart */
+    memset(&b, 0, sizeof(b));
+    assert(bcm_fwrecover_plan(0, 0, 1800 * s, &b, 10 * s) == BCM_FWR_GIVE_UP);
+    /* trap record window inside TCM only */
+    assert(bcm_fw_trap_record_ok(0x517eb8u, 0x800000u, 0x60u));
+    assert(!bcm_fw_trap_record_ok(0x7fffd0u, 0x800000u, 0x60u));
+    assert(!bcm_fw_trap_record_ok(0xffffffffu, 0x800000u, 0x60u));
+    assert(!bcm_fw_trap_record_ok(0x517eb9u, 0x800000u, 0x60u));   /* unaligned */
+}
+
 int main(void)
 {
+    test_fwhealth();
     test_w4_codecs();
     test_w4_flowring_geometry();
     bcm_mb_layout l;

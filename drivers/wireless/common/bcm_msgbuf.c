@@ -736,3 +736,41 @@ uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint)
     return rings_up ? BCM_ISR_CLAIM : BCM_ISR_EARLY;
 }
 
+uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms)
+{
+    uint32_t src = 0;
+    if (h->dead)
+        return 0;
+    if (trap_addr != 0 && trap_addr != 0xffffffffu)
+        src |= BCM_FWH_TRAP_ADDR;
+    if (fwhalt != 0)
+        src |= BCM_FWH_FWHALT;
+    if (!src)
+        return 0;
+    h->dead = 1;
+    h->source = src;
+    h->trap_addr = (src & BCM_FWH_TRAP_ADDR) ? trap_addr : 0;
+    h->at_ms = now_ms;
+    return src;
+}
+
+int bcm_fw_trap_record_ok(uint32_t trap_addr, uint32_t tcm_len, uint32_t len)
+{
+    if (trap_addr == 0 || trap_addr == 0xffffffffu || (trap_addr & 3u) != 0)
+        return 0;
+    return trap_addr < tcm_len && len <= tcm_len - trap_addr;
+}
+
+uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now)
+{
+    if (report_only)
+        return BCM_FWR_REPORT_ONLY;
+    if (b->restarts && (now < b->first_t || now - b->first_t > window))
+        b->restarts = 0;                         /* an earlier boot or an old incident */
+    if (b->restarts >= max)
+        return BCM_FWR_GIVE_UP;
+    if (b->restarts == 0)
+        b->first_t = now;
+    b->restarts++;
+    return BCM_FWR_RESTART;
+}

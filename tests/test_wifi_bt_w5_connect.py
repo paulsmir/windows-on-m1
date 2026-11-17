@@ -949,5 +949,46 @@ class W5Connect(unittest.TestCase):
         self.assertIn("bcm_mb_flowring_init_n(", body(BUS, "BcmFlowCreate("))
         self.assertIn("(uint16_t)Ctx->FlowRing[Flow].max_item", BUS)
 
+    def test_fw_trap_report_and_restart_0155(self):
+        # 0.1.55.0 (EXP2686/EXP2689: a firmware trap - shared trap address set, no FWHALT - left
+        # Wi-Fi silently dead for the boot).  Detection in the live tick (after the console tail),
+        # every firmware I/O stops, the link is reported down, then a bounded function restart.
+        tick = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertLess(tick.index('BcmConsoleTail(Device, Ctx, L"FwConsoleTrap");'),
+                        tick.index("bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, BcmTraceMs(Ctx))"))
+        dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        for x in ("InterlockedExchange(&Ctx->FwDead, 1);", "InterlockedExchange(&Ctx->DataUp, 0);",
+                  "InterlockedExchange(&Ctx->ScanAbortReq, 1);", "KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);",
+                  "bcm_fw_trap_record_ok(addr"):
+            self.assertIn(x, dead)
+        io = body(BUS, "NTSTATUS BcmIoctl(")
+        self.assertEqual(io.count("if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0))"), 2)
+        self.assertLess(io.index("if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0))"), io.index("bcm_mb_encode_ioctl("))
+        prep = body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device")
+        self.assertLess(prep.index("InterlockedExchange(&ctx->FwDead, 0);"), prep.index("BcmClearReceipts(Device);"))
+        self.assertLess(prep.index("BcmClearReceipts(Device);"), prep.index("BcmFwTrapPrevReceipts(Device);"))
+        rec = body(BUS, "ULONG BcmBusFwTrapRecover(")
+        self.assertIn("bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now)", rec)
+        self.assertIn("KeQueryInterruptTime()", rec)
+        self.assertLess(rec.index("ZwFlushKey"), rec.index("WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);"))
+        self.assertIn("WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);", rec)
+        self.assertIn("REG_OPTION_VOLATILE", body(BUS, "static NTSTATUS BcmFwTrapKey("))
+        self.assertIn('L"FwTrapReportOnly", 1)', rec)
+        self.assertIn('L"FwTrapRestartMax", 10, 3)', rec)
+        # miniport: once per start, on the worker; link reported down before the restart
+        timer = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn("if (BcmBusFwDeadTake(bus))\n            WlanQueueWork(device, WLAN_WORK_FWTRAP, 0, NULL);", timer)
+        fn = body(MP, "static VOID WlanFwTrapped(_In_ WDFDEVICE Device)\n{")
+        self.assertLess(fn.index("WlanIndicateDisassociation(Device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"),
+                        fn.index("BcmBusFwTrapRecover(Device, bus)"))
+        self.assertIn("case WLAN_WORK_FWTRAP:", MP)
+        sw = MP[MP.index("if (BcmBusFwDead(bus)) {"):]
+        self.assertLess(sw.index("final = 0xfffffffeu;"), sw.index("} else if (mode == 1) {"))
+        for r in ("FwTrap", "FwTrapSource", "FwTrapAtMs", "FwTrapAddr", "FwTrapRecord", "FwTrapAction", "FwTrapRestarts",
+                  "PrevFwTrapAddr", "PrevFwTrapAction", "FwTrapsThisBoot"):
+            self.assertIn(f'L"{r}"', BUS)
+        for r in ("WlanFwTraps", "WlanScanRefusedFwDead"):
+            self.assertIn(f'L"{r}"', MP)
+
 if __name__ == "__main__":
     unittest.main()

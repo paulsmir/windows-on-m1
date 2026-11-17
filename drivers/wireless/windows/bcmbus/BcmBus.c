@@ -477,6 +477,8 @@ static VOID BcmTcmZero(_In_ PBCM_BUS Ctx, _In_ ULONG From, _In_ ULONG To)
 static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx);   /* 0.1.45.0, defined with BcmEscanKeys */
 static VOID BcmSelectMbRegs(_In_ PBCM_BUS Ctx);    /* 0.1.51.0 */
 static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where);   /* 0.1.46.0 */
+static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.55.0 */
+static VOID BcmFwTrapPrevReceipts(_In_ WDFDEVICE Device);              /* 0.1.55.0 */
 static ULONG BcmTcmRd32(_In_ PBCM_BUS Ctx, _In_ ULONG Off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off));
@@ -551,6 +553,21 @@ static ULONG BcmParamDword(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG M
     RtlInitUnicodeString(&name, Name);
     if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > Max)
         v = 0;
+    WdfRegistryClose(key);
+    return v;
+}
+
+/* 0.1.55.0: as BcmParamDword, but an absent or out-of-range value reads Default */
+static ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = Default;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return Default;
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > Max)
+        v = Default;
     WdfRegistryClose(key);
     return v;
 }
@@ -2598,6 +2615,8 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             Ctx->TrapSeen = 1;
             BcmConsoleTail(Device, Ctx, L"FwConsoleTrap");
         }
+        if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, BcmTraceMs(Ctx)))
+            BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
@@ -3034,6 +3053,8 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
         return STATUS_INVALID_PARAMETER;
     if (!BcmBusHwOk(Ctx))
         return STATUS_DEVICE_NOT_READY;      /* 0.1.45.0 gate */
+    if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0))
+        return STATUS_DEVICE_NOT_READY;      /* 0.1.55.0: a trapped firmware answers nothing */
     trans = (USHORT)(++Ctx->TransId & 0xffffu);
     RtlZeroMemory(req, BCM_MB_IOCTL_REQ_LEN);
     RtlCopyMemory(req, Buf, inLen);
@@ -3054,6 +3075,8 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
     status = KeWaitForSingleObject(&Ctx->IoctlDone, Executive, KernelMode, FALSE, &timeout);
     if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0))
         return STATUS_DEVICE_REMOVED;        /* 0.1.46.0: released by BcmCheckGone */
+    if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0))
+        return STATUS_DEVICE_NOT_READY;      /* 0.1.55.0: released by BcmFwDeadEnter */
     if (status != STATUS_SUCCESS) {
         /* 0.1.46.0: a timeout on a device that answers all-ones is "gone", not a slow ioctl */
         if (BcmCheckGone(Ctx, 3))
@@ -4171,7 +4194,14 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     ctx->StopD3Final = 0;
     ctx->DxDone = FALSE;
 
+    RtlZeroMemory(&ctx->FwHealth, sizeof(ctx->FwHealth));   /* 0.1.55.0 */
+    InterlockedExchange(&ctx->FwDead, 0);
+    InterlockedExchange(&ctx->FwDeadActed, 0);
+    ctx->FwTrapRecValid = 0;
+    ctx->TrapSeen = 0;
+
     BcmClearReceipts(Device);
+    BcmFwTrapPrevReceipts(Device);            /* 0.1.55.0: the record of a trap-restart */
     BcmWriteReceipt(Device, L"ProbeVersion", ctx->ClientVersion);
     BcmWriteReceipt(Device, L"ChipTableVersion", BCM_CHIP_TABLE_VERSION);
 
@@ -4277,6 +4307,153 @@ BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx)
 /* 0.1.46.0, PASSIVE or DISPATCH (never from the ISR): confirm "device gone" with two reads of
  * the shared flags; on gone close the gate exactly as the stop sequence does (no waiting:
  * the caller may itself be one of the readers) and release an ioctl waiter.  TRUE = gone. */
+/* ---- 0.1.55.0: firmware trap -> report, bounded function restart --------------------- */
+
+#define BCM_FWTRAP_KEY        L"FwTrapRecovery"
+#define BCM_FWTRAP_WINDOW     (1800ull * 10000000ull)   /* 30 min, 100 ns units */
+
+static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG addr = Ctx->FwHealth.trap_addr, k;
+    InterlockedExchange(&Ctx->FwDead, 1);
+    InterlockedExchange(&Ctx->DataUp, 0);                 /* no TX post, no stall episodes */
+    InterlockedExchange(&Ctx->ScanAbortReq, 1);           /* a running escan ends now */
+    KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);  /* a waiting ioctl returns now */
+    BcmWriteReceipt(Device, L"FwTrap", 1);
+    BcmWriteReceipt(Device, L"FwTrapSource", Ctx->FwHealth.source);
+    BcmWriteReceipt(Device, L"FwTrapAtMs", Ctx->FwHealth.at_ms);
+    BcmWriteReceipt(Device, L"FwTrapAddr", addr);
+    if (bcm_fw_trap_record_ok(addr, Ctx->TcmLength > 0xffffffffu ? 0xffffffffu : (uint32_t)Ctx->TcmLength,
+                              (uint32_t)sizeof(Ctx->FwTrapRec))) {
+        for (k = 0; k < RTL_NUMBER_OF(Ctx->FwTrapRec); k++)
+            Ctx->FwTrapRec[k] = BcmTcmRd32(Ctx, addr + 4u * k);
+        Ctx->FwTrapRecValid = 1;
+        BcmWriteReceiptBinary(Device, L"FwTrapRecord", Ctx->FwTrapRec, (ULONG)sizeof(Ctx->FwTrapRec));
+    }
+}
+
+BOOLEAN BcmBusFwDead(_In_ PBCM_BUS Ctx)
+{
+    return InterlockedCompareExchange(&Ctx->FwDead, 0, 0) != 0;
+}
+
+BOOLEAN BcmBusFwDeadTake(_In_ PBCM_BUS Ctx)
+{
+    return BcmBusFwDead(Ctx) && InterlockedExchange(&Ctx->FwDeadActed, 1) == 0;
+}
+
+static NTSTATUS BcmFwTrapKey(_In_ WDFDEVICE Device, _In_ BOOLEAN Create, _Out_ WDFKEY *Sub)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS st;
+    *Sub = NULL;
+    st = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(st))
+        return st;
+    RtlInitUnicodeString(&name, BCM_FWTRAP_KEY);
+    st = Create ? WdfRegistryCreateKey(key, &name, KEY_READ | KEY_WRITE, REG_OPTION_VOLATILE, NULL,
+                                       WDF_NO_OBJECT_ATTRIBUTES, Sub)
+                : WdfRegistryOpenKey(key, &name, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, Sub);
+    WdfRegistryClose(key);
+    return st;
+}
+
+static ULONG BcmKeyULong(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Absent)
+{
+    UNICODE_STRING n;
+    ULONG v;
+    RtlInitUnicodeString(&n, Name);
+    return NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)) ? v : Absent;
+}
+
+static VOID BcmKeySetULong(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    UNICODE_STRING n;
+    RtlInitUnicodeString(&n, Name);
+    (VOID)WdfRegistryAssignULong(Key, &n, Value);
+}
+
+/* the console tail receipt (local text, never leaves the guest) is copied into the volatile
+ * key so it survives the receipt clear of the restarted start */
+static VOID BcmFwTrapCopyValue(_In_ WDFDEVICE Device, _In_ WDFKEY Sub, _In_ PCWSTR Name)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING n;
+    ULONG need = 0;
+    PKEY_VALUE_PARTIAL_INFORMATION vi;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&n, Name);
+    (VOID)ZwQueryValueKey(WdfRegistryWdmGetHandle(key), &n, KeyValuePartialInformation, NULL, 0, &need);
+    if (need && need <= 64u * 1024u) {
+        vi = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, need, BCM_TAG);
+        if (vi) {
+            if (NT_SUCCESS(ZwQueryValueKey(WdfRegistryWdmGetHandle(key), &n, KeyValuePartialInformation, vi, need, &need)))
+                (VOID)ZwSetValueKey(WdfRegistryWdmGetHandle(Sub), &n, 0, vi->Type, vi->Data, vi->DataLength);
+            ExFreePool(vi);
+        }
+    }
+    WdfRegistryClose(key);
+}
+
+ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    WDFKEY sub = NULL;
+    bcm_fwr_budget b;
+    ULONG action, reportOnly, max;
+    ULONGLONG now = KeQueryInterruptTime();       /* since boot: a new boot never matches */
+    reportOnly = BcmParamDword(WdfDeviceGetDriver(Device), L"FwTrapReportOnly", 1);
+    max = BcmParamDwordOr(WdfDeviceGetDriver(Device), L"FwTrapRestartMax", 10, 3);   /* 3 per 30 min */
+    RtlZeroMemory(&b, sizeof(b));
+    if (NT_SUCCESS(BcmFwTrapKey(Device, TRUE, &sub))) {
+        b.restarts = BcmKeyULong(sub, L"Restarts", 0);
+        b.first_t = ((ULONGLONG)BcmKeyULong(sub, L"FirstTHi", 0) << 32) | BcmKeyULong(sub, L"FirstTLo", 0);
+    }
+    action = bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now);
+    if (sub) {
+        BcmKeySetULong(sub, L"Restarts", b.restarts);
+        BcmKeySetULong(sub, L"FirstTLo", (ULONG)(b.first_t & 0xffffffffu));
+        BcmKeySetULong(sub, L"FirstTHi", (ULONG)(b.first_t >> 32));
+        BcmKeySetULong(sub, L"Traps", BcmKeyULong(sub, L"Traps", 0) + 1u);
+        BcmKeySetULong(sub, L"LastAddr", Ctx->FwHealth.trap_addr);
+        BcmKeySetULong(sub, L"LastSource", Ctx->FwHealth.source);
+        BcmKeySetULong(sub, L"LastAtMs", Ctx->FwHealth.at_ms);
+        BcmKeySetULong(sub, L"LastAction", action);
+        if (Ctx->FwTrapRecValid) {
+            UNICODE_STRING n;
+            RtlInitUnicodeString(&n, L"LastRecord");
+            (VOID)ZwSetValueKey(WdfRegistryWdmGetHandle(sub), &n, 0, REG_BINARY, Ctx->FwTrapRec, (ULONG)sizeof(Ctx->FwTrapRec));
+        }
+        BcmFwTrapCopyValue(Device, sub, L"FwConsoleTrap");
+        (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(sub));
+        WdfRegistryClose(sub);
+    }
+    BcmWriteReceipt(Device, L"FwTrapAction", action);
+    BcmWriteReceipt(Device, L"FwTrapRestarts", b.restarts);
+    BcmWriteReceipt(Device, L"FwTrapReportOnly", reportOnly);
+    if (action == BCM_FWR_RESTART)
+        WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+    else if (action == BCM_FWR_GIVE_UP)
+        WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
+    return action;
+}
+
+/* PASSIVE, PrepareHardware after the receipt clear: what the previous start's trap left */
+static VOID BcmFwTrapPrevReceipts(_In_ WDFDEVICE Device)
+{
+    WDFKEY sub = NULL;
+    if (!NT_SUCCESS(BcmFwTrapKey(Device, FALSE, &sub)))
+        return;
+    BcmWriteReceipt(Device, L"PrevFwTrapAddr", BcmKeyULong(sub, L"LastAddr", 0xffffffffu));
+    BcmWriteReceipt(Device, L"PrevFwTrapSource", BcmKeyULong(sub, L"LastSource", 0xffffffffu));
+    BcmWriteReceipt(Device, L"PrevFwTrapAtMs", BcmKeyULong(sub, L"LastAtMs", 0xffffffffu));
+    BcmWriteReceipt(Device, L"PrevFwTrapAction", BcmKeyULong(sub, L"LastAction", 0xffffffffu));
+    BcmWriteReceipt(Device, L"FwTrapRestarts", BcmKeyULong(sub, L"Restarts", 0));
+    BcmWriteReceipt(Device, L"FwTrapsThisBoot", BcmKeyULong(sub, L"Traps", 0));
+    WdfRegistryClose(sub);
+}
+
 static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)
 {
     ULONG f1, f2;
