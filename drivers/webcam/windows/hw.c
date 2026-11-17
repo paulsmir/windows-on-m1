@@ -565,20 +565,23 @@ static NTSTATUS DapfProgram(PAISP_DEVICE Dev)
             WRITE_REGISTER_ULONG(Reg(Dev, w[i].offset), (ULONG)w[i].value);
     }
     KeMemoryBarrier();
+    /* Every slot is read back and recorded before the verdict, so a mismatch
+     * shows what the hardware stores (cross-review F1). */
     RtlZeroMemory(Dev->DapfReadback, sizeof(Dev->DapfReadback));
+    ULONG bad = 0;
     for (ULONG i = 0; i < Dev->Dapf.count; i++) {
         UINT64 slot = Dev->Dapf.base + (UINT64)AISP_DAPF_SLOT * i;
         ULONG r0 = READ_REGISTER_ULONG(Reg(Dev, slot)), r4 = READ_REGISTER_ULONG(Reg(Dev, slot + 4));
         ULONG64 start = READ_REGISTER_ULONG64(Reg64(Dev, slot + 8)), end = READ_REGISTER_ULONG64(Reg64(Dev, slot + 0x10));
-        if (i < 2) {
-            ULONG *r = Dev->DapfReadback[i];
-            r[0] = r0, r[1] = r4, r[2] = (ULONG)start, r[3] = (ULONG)(start >> 32), r[4] = (ULONG)end,
-            r[5] = (ULONG)(end >> 32);
-        }
-        if (!aisp_dapf_slot_ok(&Dev->Dapf.entry[i], r0, r4, start, end)) {
-            Dev->DapfError = 0x100 + i;
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
+        ULONG *r = Dev->DapfReadback[i];
+        r[0] = r0, r[1] = r4, r[2] = (ULONG)start, r[3] = (ULONG)(start >> 32), r[4] = (ULONG)end,
+        r[5] = (ULONG)(end >> 32);
+        if (bad == 0 && !aisp_dapf_slot_ok(&Dev->Dapf.entry[i], r0, r4, start, end))
+            bad = 0x100 + i;
+    }
+    if (bad != 0) {
+        Dev->DapfError = bad;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Dev->DapfError = 0;
     Dev->DapfProgrammed++;
@@ -650,6 +653,13 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
 #if AISP_DIAG
     Dev->DiagBootStart = KeQueryInterruptTime();
 #endif
+    /* Every power-up: ps_isp_sys must be on (Mu _PS0 leaves it off when the
+     * fabric is off) before the first ISP-domain access, the DAPF write
+     * (cross-review F3).  Nothing is powered yet, so nothing to undo. */
+    if (!NT_SUCCESS(AispParentPowered(Dev))) {
+        Dev->ParentPowerRefusals++;
+        return STATUS_DEVICE_POWER_FAILURE;
+    }
     if (aisp_power_on(&Dev->Ops) != AISP_OK)
         return STATUS_DEVICE_POWER_FAILURE;
     {

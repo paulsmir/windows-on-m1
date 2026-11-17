@@ -57,6 +57,17 @@ static NTSTATUS EvalObject(PDEVICE_OBJECT Lower, const char Name[4], USHORT Want
     return status;
 }
 
+NTSTATUS AispParentPowered(PAISP_DEVICE Dev)
+{
+    UINT64 ps = 0;
+    ULONG got = 0;
+    NTSTATUS status =
+        EvalObject(Dev->KsDevice->NextDeviceObject, "PSTA", ACPI_METHOD_ARGUMENT_INTEGER, &ps, sizeof(ps), &got);
+    if (!NT_SUCCESS(status) || !aisp_pmgr_ps_active((uint32_t)ps))
+        return STATUS_DEVICE_POWER_FAILURE;
+    return STATUS_SUCCESS;
+}
+
 /* Fail closed before any MMIO: unpatched sentinel, unknown layout version,
  * firmware inside Windows RAM, unported SoC, unknown OS firmware. */
 static NTSTATUS ReadMachineContract(PAISP_DEVICE Dev)
@@ -89,6 +100,13 @@ static NTSTATUS ReadMachineContract(PAISP_DEVICE Dev)
             return status;
         if (rc != AISP_OK)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
+        /* Entry 0 = this boot's firmware text (ICFG segment 0); no entry in
+         * guest RAM (cross-review F4). */
+        rc = aisp_dapf_check_machine(&Dev->Dapf, &Dev->Machine);
+        if (rc != AISP_OK) {
+            Dev->DapfError = (ULONG)(0x200 - rc);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -193,7 +211,9 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispDapfEntries", Dev->Dapf.count);
     PutDword(key, L"AispDapfError", Dev->DapfError);
     PutDword(key, L"AispDapfProgrammed", Dev->DapfProgrammed);
-    PutBinary(key, L"AispDapfReadback", Dev->DapfReadback, sizeof(Dev->DapfReadback));
+    PutBinary(key, L"AispDapfReadback", Dev->DapfReadback,
+              Dev->Dapf.count * (ULONG)sizeof(Dev->DapfReadback[0])); /* slots 0..count-1 */
+    PutDword(key, L"AispParentPowerRefusals", Dev->ParentPowerRefusals);
     /* DART error registers as found at the last DartInit, before the clear. */
     PutBinary(key, L"AispDartErrorAtInit", Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
 #if AISP_DIAG
@@ -273,16 +293,12 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     AispWriteReceipt(dev, L"stage0-ok", STATUS_SUCCESS);
     return STATUS_SUCCESS; /* stage 0: contract only, no MMIO */
 #else
-    {
-        /* Mu _PS0 raised the parent domain on the way to D0; touching ISP
-         * MMIO with it off would fault the bus, so check it first. */
-        UINT64 ps = 0;
-        ULONG got = 0;
-        status = EvalObject(Device->NextDeviceObject, "PSTA", ACPI_METHOD_ARGUMENT_INTEGER, &ps, sizeof(ps), &got);
-        if (!NT_SUCCESS(status) || !aisp_pmgr_ps_active((uint32_t)ps)) {
-            AispWriteReceipt(dev, L"parent-power", STATUS_DEVICE_POWER_FAILURE);
-            return STATUS_DEVICE_POWER_FAILURE;
-        }
+    /* Mu _PS0 raised the parent domain on the way to D0; touching ISP MMIO
+     * with it off would fault the bus, so check it first (and again at every
+     * power-up, AispHwPowerUpAndBoot). */
+    if (!NT_SUCCESS(AispParentPowered(dev))) {
+        AispWriteReceipt(dev, L"parent-power", STATUS_DEVICE_POWER_FAILURE);
+        return STATUS_DEVICE_POWER_FAILURE;
     }
     status = AispHwMapWindows(dev);
     if (!NT_SUCCESS(status))

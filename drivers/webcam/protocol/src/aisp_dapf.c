@@ -67,6 +67,28 @@ int aisp_dapf_plan(const struct aisp_dapf *d, struct aisp_dapf_write *w, uint32_
     return AISP_OK;
 }
 
+static bool overlaps(uint64_t start, uint64_t end_incl, uint64_t base, uint64_t size)
+{
+    return size != 0 && start < base + size && end_incl >= base;
+}
+
+int aisp_dapf_check_machine(const struct aisp_dapf *d, const struct aisp_machine *m)
+{
+    if (!d || !m || d->count == 0 || d->count > AISP_IDAP_CAPACITY)
+        return AISP_E_ARG;
+    const struct aisp_segment *t = &m->seg[0];
+    if (t->size == 0 || d->entry[0].start != t->phys || d->entry[0].end != t->phys + t->size - 1)
+        return AISP_E_STATE;
+    const struct aisp_dma_view *v = &m->dma;
+    for (uint32_t i = 0; i < d->count; i++) {
+        const struct aisp_dapf_entry *e = &d->entry[i];
+        if (overlaps(e->start, e->end, v->ram_base, v->ram_end - v->ram_base) ||
+            overlaps(e->start, e->end, v->low_pa, v->low_size))
+            return AISP_E_RANGE;
+    }
+    return AISP_OK;
+}
+
 bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,
                        uint64_t end)
 {

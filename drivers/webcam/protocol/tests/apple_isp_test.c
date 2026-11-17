@@ -1642,6 +1642,54 @@ static void test_dapf_idap(void)
     bad[0x28 + 8] = 0; bad[0x28 + 9] = 0; bad[0x28 + 10] = 0; bad[0x28 + 11] = 0; bad[0x28 + 12] = 0;
     CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == AISP_E_FORMAT); /* end < start */
     CHECK(aisp_idap_decode(aml + 0x40, TEST_MACHINE_IDAP_SIZE - 1, &d) == AISP_E_FORMAT);
+
+    /* Header refusals (cross-review): each field alone breaks the decode. */
+    static const struct { uint32_t off, width; uint64_t value; int rc; } hdr[] = {
+        {0x18, 8, 0, AISP_E_FORMAT},                  /* count 0 */
+        {0x18, 8, AISP_IDAP_CAPACITY + 1, AISP_E_FORMAT}, /* count above capacity */
+        {0x20, 8, 0, AISP_E_FORMAT},                  /* base 0 */
+        {0x20, 8, 0x20ec040, AISP_E_FORMAT},          /* base not 16 KiB aligned */
+        {0x08, 4, 2, AISP_E_FORMAT},                  /* version */
+        {0x0c, 4, 2, AISP_E_FORMAT},                  /* format (t8110 not ported) */
+        {0x10, 4, 48, AISP_E_FORMAT},                 /* entry size */
+        {0x14, 4, 31, AISP_E_FORMAT},                 /* capacity */
+        {0x00, 8, 0x3250414450534941ull, AISP_E_FORMAT}, /* magic "AISPDAP2" */
+    };
+    for (size_t k = 0; k < sizeof(hdr) / sizeof(hdr[0]); k++) {
+        memcpy(bad, aml + 0x40, sizeof(bad));
+        for (uint32_t b = 0; b < hdr[k].width; b++)
+            bad[hdr[k].off + b] = (uint8_t)(hdr[k].value >> (8 * b));
+        CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == hdr[k].rc);
+    }
+    memcpy(bad, aml + 0x40, sizeof(bad));
+    CHECK(aisp_idap_decode(bad, sizeof(bad), &d) == AISP_OK); /* the unmodified copy still decodes */
+
+    /* F4: entry 0 = ICFG text segment of the same boot; nothing in guest RAM. */
+    struct aisp_machine m;
+    memset(&m, 0, sizeof(m));
+    m.seg[0].phys = 0x800b0c000ull, m.seg[0].size = 0xa24000;
+    m.seg[1].phys = 0x801b50000ull, m.seg[1].iova = 0xa24000, m.seg[1].size = 0x430000;
+    m.dma.ram_base = 0x818000000ull, m.dma.ram_end = 0xa00000000ull;
+    m.dma.low_ipa = 0x100000, m.dma.low_pa = 0x8a0100000ull, m.dma.low_size = 0x3ff00000;
+    CHECK(aisp_dapf_check_machine(&d, &m) == AISP_OK);
+    m.seg[0].size = 0xa20000;
+    CHECK(aisp_dapf_check_machine(&d, &m) == AISP_E_STATE); /* text moved / stale IDAP */
+    m.seg[0].size = 0xa24000;
+    m.seg[0].phys = 0x800b10000ull;
+    CHECK(aisp_dapf_check_machine(&d, &m) == AISP_E_STATE);
+    m.seg[0].phys = 0x800b0c000ull;
+    struct aisp_dapf r = d;
+    r.entry[7].start = 0x9ff000000ull, r.entry[7].end = 0x9ff003fffull; /* inside identity RAM */
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_E_RANGE);
+    r = d;
+    r.entry[3].start = 0x817ffc000ull, r.entry[3].end = 0x818000000ull; /* touches the first RAM byte */
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_E_RANGE);
+    r = d;
+    r.entry[3].start = 0x817ffc000ull, r.entry[3].end = 0x817ffffffull; /* ends just below RAM */
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_OK);
+    m.dma.ram_base = 0x900000000ull; /* low window backing checked on its own */
+    r.entry[3].start = 0x8a0100000ull, r.entry[3].end = 0x8a0103fffull;
+    CHECK(aisp_dapf_check_machine(&r, &m) == AISP_E_RANGE);
 }
 
 /* Deadline-based waits (CAM-E2d: 1000 x "1 ms" took 16 s on Windows). */
