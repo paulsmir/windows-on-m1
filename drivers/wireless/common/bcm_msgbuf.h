@@ -353,6 +353,12 @@ uint32_t bcm_mb_host_cap_extra(uint32_t cap, uint32_t sh_flags, uint32_t sh_flag
  * any of bytes 16..23 is non-zero (what PKT_TXSTATUS may fill); *lo gets bytes 16..19. */
 int bcm_mb_txstatus_tail(const uint8_t *item, uint32_t item_size, uint32_t *lo);
 
+/* 0.1.46.0: device gone.  With the function's memory space off (or the chip powered down)
+ * the platform returns all-ones for every BAR read.  The shared-area flags word can never be
+ * all-ones (its low byte is the shared version, 5..7), so two all-ones reads of it in a row
+ * mean "device gone": 1.  Any other value: 0. */
+int bcm_dev_gone(uint32_t flags_first, uint32_t flags_second);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

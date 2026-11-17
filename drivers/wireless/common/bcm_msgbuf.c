@@ -639,3 +639,8 @@ uint32_t bcm_rsnap_verdict(const bcm_rsnap *s)
     return BCM_RSV_IDLE;                      /* posts all fetched before EXIT: no evidence */
 }
 
+int bcm_dev_gone(uint32_t flags_first, uint32_t flags_second)
+{
+    return flags_first == 0xffffffffu && flags_second == 0xffffffffu;
+}
+

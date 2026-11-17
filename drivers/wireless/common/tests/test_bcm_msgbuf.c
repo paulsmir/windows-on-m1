@@ -528,6 +528,15 @@ int main(void)
         assert(bcm_rsnap_verdict(&v) == BCM_RSV_NA);
     }
 
+    /* 0.1.46.0: device gone only on two all-ones reads of the shared flags */
+    {
+        assert(bcm_dev_gone(0xffffffffu, 0xffffffffu) == 1);
+        assert(bcm_dev_gone(0xffffffffu, 0x00010007u) == 0);    /* one glitch is not gone */
+        assert(bcm_dev_gone(0x00010007u, 0xffffffffu) == 0);
+        assert(bcm_dev_gone(0x00010007u, 0x00010007u) == 0);
+        assert(bcm_dev_gone(0, 0) == 0);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

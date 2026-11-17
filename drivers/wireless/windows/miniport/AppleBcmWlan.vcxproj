@@ -42,8 +42,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>..\..\common;..\bcmbus;$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.1.45.0 (0.1.44.0 + stop ordering; scan keys per scan with the keys word in every scan record, RingSnap TX counters and verdict, event log); no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.1.45.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.1.46.0 (0.1.45.0 + device gone: two all-ones shared-flag reads close the gate, release ioctl waiters, no reset); no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.1.46.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>

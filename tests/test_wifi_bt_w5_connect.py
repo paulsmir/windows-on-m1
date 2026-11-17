@@ -748,6 +748,31 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedIncrement(&Ctx->EvOther);", ev)
         self.assertEqual(BUS.count("InterlockedIncrement(&Ctx->EvOther);"), 1)   # any time, one place
 
+    def test_device_gone_0146(self):
+        # 0.1.46.0 (EXP2617: memory space off -> every BAR read faults; with the m1n1 fix they
+        # return all-ones): two all-ones reads of the shared flags = gone; the gate closes as in
+        # the stop sequence, an ioctl waiter is released, no drain/unmask/reset afterwards.
+        g = body(BUS, "static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)\n{")
+        self.assertIn("bcm_dev_gone(f1, f2)", g)
+        order = ["InterlockedExchange(&Ctx->HwStopped, 1);", "InterlockedExchange(&Ctx->DataUp, 0);",
+                 "InterlockedExchange(&Ctx->RingsUp, 0);", "KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);"]
+        pos = [g.index(x) for x in order]
+        self.assertEqual(pos, sorted(pos))
+        self.assertNotIn("KeFlushQueuedDpcs", g)             # callable from a reader: no waiting
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertLess(lt.index("if (BcmCheckGone(Ctx, 1))"), lt.index("BcmTcmRd32(Ctx, Ctx->SharedAddr + 4)"))
+        dpc = body(BUS, "BcmEvtDpc(_In_ WDFINTERRUPT")
+        self.assertLess(dpc.index("if (st == 0xffffffffu && BcmCheckGone(ctx, 2))"), dpc.index("BcmPcie2Wr(ctx, ctx->MbIntReg, st);"))
+        io = body(BUS, "NTSTATUS BcmIoctl(")
+        self.assertIn("return STATUS_DEVICE_REMOVED;        /* 0.1.46.0: released by BcmCheckGone */", io)
+        self.assertIn("if (BcmCheckGone(Ctx, 3))", io)
+        self.assertNotIn("BcmCheckGone", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))   # never TCM reads at DIRQL
+        self.assertIn("InterlockedIncrement(&ctx->IsrAllOnes);", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
+        q = body(BUS, "VOID BcmBusQuiesceChip(")
+        self.assertLess(q.index("if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0)) {"), q.index("bcm_bp_watchdog_reset"))
+        self.assertIn("InterlockedExchange(&ctx->DevGone, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
+        self.assertIn("BcmBusGoneReceipts(Device, BcmBusGetContext(Device));", MP)
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

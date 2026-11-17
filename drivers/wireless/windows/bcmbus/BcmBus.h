@@ -265,6 +265,11 @@ typedef struct BCM_BUS {
      * still in D0 (D0Exit), so ReleaseHardware must not touch it again */
     volatile LONG HwStopped;
     BOOLEAN DxDone;
+    /* 0.1.46.0: 1 once the shared flags read all-ones twice (memory space off / chip gone):
+     * the gate closes, ioctl waiters are released, nothing touches the device again until
+     * the next PrepareHardware; IsrAllOnes counts unclaimed all-ones MAILBOXINT reads */
+    volatile LONG DevGone, IsrAllOnes;
+    ULONG DevGoneAtMs, DevGoneWhere;
     volatile LONG Claims;
     volatile LONG D2hItems;
     volatile LONG OtherItems;
@@ -455,6 +460,7 @@ NTSTATUS BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
 VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx);
+VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.46.0 */
 
 /* services for the client drivers */
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);

@@ -425,6 +425,7 @@ static VOID BcmTcmZero(_In_ PBCM_BUS Ctx, _In_ ULONG From, _In_ ULONG To)
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + a), 0);
 }
 static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx);   /* 0.1.45.0, defined with BcmEscanKeys */
+static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where);   /* 0.1.46.0 */
 static ULONG BcmTcmRd32(_In_ PBCM_BUS Ctx, _In_ ULONG Off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off));
@@ -869,6 +870,8 @@ BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     UNREFERENCED_PARAMETER(MessageID);
     if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
         ULONG st = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg));
+        if (st == 0xffffffffu)
+            InterlockedIncrement(&ctx->IsrAllOnes);   /* 0.1.46.0: the live tick confirms "gone" */
         if (st != 0 && st != 0xffffffffu) {
             LONG n;
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbMaskReg), 0);
@@ -2391,6 +2394,8 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BOOLEAN episode = FALSE;
     if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
         return FALSE;                         /* 0.1.45.0: never after the stop sequence */
+    if (BcmCheckGone(Ctx, 1))                 /* 0.1.46.0: memory space off / chip gone */
+        return FALSE;
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
@@ -2722,6 +2727,8 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         return;                               /* 0.1.45.0 gate */
     InterlockedIncrement(&ctx->DpcCount);
     st = BcmPcie2Rd(ctx, ctx->MbIntReg);
+    if (st == 0xffffffffu && BcmCheckGone(ctx, 2))
+        return;                               /* 0.1.46.0: no drain, no unmask on a gone device */
     if (st && st != 0xffffffffu)
         BcmPcie2Wr(ctx, ctx->MbIntReg, st);
     cc->w = BcmIdxRd16(ctx, cc->w_idx_addr);
@@ -2956,8 +2963,14 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
     KeReleaseSpinLock(&Ctx->CtrlLock, irql);
     timeout.QuadPart = -2000LL * 10000;
     status = KeWaitForSingleObject(&Ctx->IoctlDone, Executive, KernelMode, FALSE, &timeout);
-    if (status != STATUS_SUCCESS)
+    if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0))
+        return STATUS_DEVICE_REMOVED;        /* 0.1.46.0: released by BcmCheckGone */
+    if (status != STATUS_SUCCESS) {
+        /* 0.1.46.0: a timeout on a device that answers all-ones is "gone", not a slow ioctl */
+        if (BcmCheckGone(Ctx, 3))
+            return STATUS_DEVICE_REMOVED;
         return STATUS_IO_TIMEOUT;
+    }
     id = Ctx->Ioctl.request_id;
     len = Ctx->Ioctl.resp_len;
     *FwStatus = Ctx->Ioctl.status;
@@ -3995,6 +4008,8 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
 
     /* PASSIVE_LEVEL: the client's EvtDevicePrepareHardware (paged there) calls this */
     InterlockedExchange(&ctx->HwStopped, 0);   /* 0.1.45.0: a fresh start, chip in D0 */
+    InterlockedExchange(&ctx->DevGone, 0);     /* 0.1.46.0 */
+    InterlockedExchange(&ctx->IsrAllOnes, 0);
     ctx->DxDone = FALSE;
 
     BcmClearReceipts(Device);
@@ -4099,6 +4114,33 @@ BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx)
     return !InterlockedCompareExchange(&Ctx->HwStopped, 0, 0) && Ctx->Bar0 && Ctx->Tcm;
 }
 
+/* 0.1.46.0, PASSIVE or DISPATCH (never from the ISR): confirm "device gone" with two reads of
+ * the shared flags; on gone close the gate exactly as the stop sequence does (no waiting:
+ * the caller may itself be one of the readers) and release an ioctl waiter.  TRUE = gone. */
+static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)
+{
+    ULONG f1, f2;
+    if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0))
+        return TRUE;
+    if (!BcmBusHwOk(Ctx) || !Ctx->SharedAddr)
+        return FALSE;
+    f1 = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Ctx->SharedAddr + BCM_SH_FLAGS));
+    if (f1 != 0xffffffffu)
+        return FALSE;
+    f2 = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Ctx->SharedAddr + BCM_SH_FLAGS));
+    if (!bcm_dev_gone(f1, f2))
+        return FALSE;
+    if (InterlockedExchange(&Ctx->DevGone, 1) == 0) {
+        Ctx->DevGoneWhere = Where;
+        Ctx->DevGoneAtMs = BcmTraceMs(Ctx);
+    }
+    InterlockedExchange(&Ctx->HwStopped, 1);
+    InterlockedExchange(&Ctx->DataUp, 0);
+    InterlockedExchange(&Ctx->RingsUp, 0);
+    KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);   /* a waiting ioctl returns now */
+    return TRUE;
+}
+
 static BOOLEAN BcmIsrBarrier(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
 {
     UNREFERENCED_PARAMETER(Interrupt);
@@ -4125,16 +4167,29 @@ VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     KeReleaseSpinLock(&Ctx->RxLock, irql);
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);               /*    RingSnap store in flight done */
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
-    if (wasUp && Ctx->Bar0)
+    if (wasUp && Ctx->Bar0 && !InterlockedCompareExchange(&Ctx->DevGone, 0, 0))
         BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);                 /* 6: the line stays low */
     BcmWriteReceipt(Device, L"StopReaders", wasUp ? 1u : 2u);
 }
 
 /* 0.1.45.0, PASSIVE, device still in D0, after BcmBusStopReaders: leave a started dongle
  * quiet (whole-chip watchdog reset, ARM halted).  The last access to the chip. */
+/* 0.1.46.0: the device-gone receipts (registry only; callable any time at PASSIVE) */
+VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    BcmWriteReceipt(Device, L"DeviceGone", (ULONG)InterlockedCompareExchange(&Ctx->DevGone, 0, 0));
+    BcmWriteReceipt(Device, L"DeviceGoneWhere", Ctx->DevGoneWhere);
+    BcmWriteReceipt(Device, L"DeviceGoneAtMs", Ctx->DevGoneAtMs);
+    BcmWriteReceipt(Device, L"IsrAllOnes", (ULONG)InterlockedCompareExchange(&Ctx->IsrAllOnes, 0, 0));
+}
+
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG did = 0;
+    if (InterlockedCompareExchange(&Ctx->DevGone, 0, 0)) {
+        BcmWriteReceipt(Device, L"QuiesceChip", 2);   /* 0.1.46.0: gone - nothing to reset */
+        return;
+    }
     if (Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid) {
         bcm_bp bp;
         bp.ctx = Ctx;
