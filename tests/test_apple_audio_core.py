@@ -88,6 +88,22 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertIn("apple_audio_spk_loop_test: ok", out.stdout)
             self.assertEqual(len(re.findall(r"opens [1-9]\d* faults [1-9]\d* revokes [1-9]", out.stdout)), 3)
 
+    def test_c_suites_under_ubsan(self):
+        # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C
+        # suite also runs with UndefinedBehaviorSanitizer, aborting on the first report.
+        ub = ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
+        with tempfile.TemporaryDirectory() as d:
+            for main, marker in (("apple_audio_core_test.c", "apple_audio_core_test: ok"),
+                                 ("apple_audio_spk_model_test.c", "apple_audio_spk_model_test: ok"),
+                                 ("apple_audio_spk_loop_test.c", "apple_audio_spk_loop_test: ok"),
+                                 ("apple_audio_model_test.c", "apple_audio_model_test: ok")):
+                out_exe = Path(d) / ("ub_" + main[:-2])
+                subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
+                               check=True, cwd=ROOT)
+                out = subprocess.run([str(out_exe)], check=True, text=True, capture_output=True)
+                self.assertIn(marker, out.stdout)
+                self.assertNotIn("runtime error", out.stderr)
+
     def test_min_gain_constant_matches_equation(self):
         # -11.787 dB, rounded toward more attenuation to -11.79 dB (-1179 cdB).
         self.assertAlmostEqual(min_gain_db(), -11.7865, places=3)

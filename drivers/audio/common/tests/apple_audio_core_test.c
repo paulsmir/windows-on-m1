@@ -560,6 +560,65 @@ static void TestSenseGapWhilePlaying(void)
     CHECK(play.playback_active && play.state != SP_STATE_FAULT);
 }
 
+/*
+ * Cross-review finding 2: Step() multiplied delta by alpha in int64; the 100 ms gap step of the
+ * coil (alpha 0.04 ~ 1.7e8 in Q32) overflowed once coil - magnet exceeded ~53.7 degC.  Property:
+ * over the whole sub-latch range (coil up to 134 degC, magnet from ambient), an idle gap followed
+ * by one silent block matches an exact double replay of the same backward-Euler steps within
+ * 0.05 degC and is never cooler than it (the integer cooling step rounds toward less cooling).
+ */
+static double OracleStep(double t, double target, double alpha)
+{
+    return t + (target - t) * alpha;
+}
+
+static void TestCoolHighGap(void)
+{
+    const struct sp_model_params *p = M()->protection;
+    const struct sp_speaker_params *sp = &p->spk[0];
+    double amb = p->t_ambient_mdeg / 1000.0;
+    double ga_c = 100.0 / ((double)sp->tau_coil_ms + 100.0), ga_m = 100.0 / ((double)sp->tau_magnet_ms + 100.0);
+    double sa_c = 1000.0 / (48000.0 * sp->tau_coil_ms + 1000.0), sa_m = 1000.0 / (48000.0 * sp->tau_magnet_ms + 1000.0);
+    uint64_t t0 = MS(1000), gap = MS(1000) + MS(10);
+    int coil, mag, worst_ok = 1;
+    double worst = 0.0;
+
+    FillSense(0, 0);
+    for (coil = 51; coil <= 134; coil++) {
+        for (mag = 50; mag <= coil; mag += 3) {
+            struct sp_ctx ctx;
+            double c = coil, m = mag, got, steps;
+            uint32_t i, f;
+            CHECK(SpInit(&ctx, p, 1) == SP_STATE_LOCKED);
+            SpSense(&ctx, 1, t0);
+            ctx.last_block_ticks = t0;
+            for (i = 0; i < p->speaker_count; i++) {
+                ctx.s[i].t_coil_ndeg = (int64_t)coil * SP_NDEG_PER_DEG;
+                ctx.s[i].t_magnet_ndeg = (int64_t)mag * SP_NDEG_PER_DEG;
+                ctx.s[i].t_coil_hyst_ndeg = ctx.s[i].t_coil_ndeg;
+                ctx.s[i].t_magnet_hyst_ndeg = ctx.s[i].t_magnet_ndeg;
+            }
+            (void)SpProcessBlock(&ctx, g_frames, 480u, 48000u, t0 + gap);
+            /* Oracle: (gap - one block) / 100 ms cooling steps, then 480 silent samples. */
+            for (steps = 0; steps < 10.0; steps++) {
+                double nc = OracleStep(c, m, ga_c), nm = OracleStep(m, amb, ga_m);
+                c = nc;
+                m = nm;
+            }
+            for (f = 0; f < 480u; f++) {
+                c = OracleStep(c, m, sa_c);
+                m = OracleStep(m, amb, sa_m);
+            }
+            got = (double)ctx.s[0].t_coil_ndeg / 1e9;
+            if (got - c > worst)
+                worst = got - c;
+            if (!(got >= c - 1e-6 && got - c < 0.05))
+                worst_ok = 0;
+        }
+    }
+    CHECK(worst_ok);
+}
+
 static void TestProtectionSyntheticProperties(void)
 {
     /* One speaker, fast time constants, low limits: not a real speaker. */
@@ -1208,6 +1267,7 @@ int main(void)
     TestTasCaps();
     TestProtection();
     TestSenseGapWhilePlaying();
+    TestCoolHighGap();
     TestProtectionSyntheticProperties();
     TestSpeakerPath();
     TestJackAndFormats();

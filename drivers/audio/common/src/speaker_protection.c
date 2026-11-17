@@ -214,19 +214,32 @@ void SpSense(struct sp_ctx *ctx, int running, uint64_t now_ticks)
     Evaluate(ctx, now_ticks);
 }
 
+/* floor(mag * alpha / 2^32) without overflow: mag < 2^63, alpha_q32 < 2^32 (alpha < 1).
+ * mag = hi * 2^32 + lo -> hi * alpha + floor(lo * alpha / 2^32), exact; hi * alpha < 2^63 because
+ * |delta| is clamped to SP_DELTA_CLAMP (< 2^42), so hi < 2^10. */
+static int64_t MulQ32(uint64_t mag, uint64_t alpha_q32)
+{
+    uint64_t hi = mag >> 32, lo = mag & 0xffffffffull;
+
+    return (int64_t)(hi * alpha_q32 + ((lo * alpha_q32) >> 32));
+}
+
 static int64_t Step(int64_t t, int64_t target, uint64_t alpha_q32)
 {
     int64_t delta = target - t;
-    int64_t inc;
 
     if (delta > SP_DELTA_CLAMP)
         delta = SP_DELTA_CLAMP;
     if (delta < -SP_DELTA_CLAMP)
         delta = -SP_DELTA_CLAMP;
-    /* floor((delta*alpha)/2^32); +1 ndeg when heating keeps the error conservative. */
-    inc = (delta * (int64_t)alpha_q32);
-    inc = inc >= 0 ? (inc >> 32) + (delta > 0 ? 1 : 0) : -(((-inc) + 0xffffffffll) >> 32);
-    return t + inc;
+    /* Conservative rounding (cross-review finding 2: the old int64 product overflowed for
+     * |delta| > ~53.7 degC at the gap alpha): heating = floor + 1 ndeg, cooling = floor (less
+     * cooling than exact). */
+    if (delta > 0)
+        return t + MulQ32((uint64_t)delta, alpha_q32) + 1;
+    if (delta < 0)
+        return t - MulQ32((uint64_t)(-delta), alpha_q32);
+    return t;
 }
 
 static void Cool(struct sp_ctx *ctx, uint64_t gap_ticks)
