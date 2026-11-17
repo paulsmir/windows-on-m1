@@ -12,6 +12,10 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     "$here/../bcmbt_policy.c" "$here/test_policy.c" -o "$build/test_policy"
 "$build/test_policy"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    "$here/../bcmbt_cmdlog.c" "$here/../bcmbt_hci.c" "$here/test_cmdlog.c" -o "$build/test_cmdlog"
+"$build/test_cmdlog"
 "$build/test_bcmbt" &
 pid=$!
 ( sleep 30; kill -9 "$pid" 2>/dev/null ) &

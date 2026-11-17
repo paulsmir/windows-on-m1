@@ -80,6 +80,12 @@ static const bcmbt_allow allow[] = {
     { OP(0x04, 0x0009), BCMBT_ALLOW, "ReadDeviceAddress" },
     { OP(0x04, 0x000A), BCMBT_ALLOW, "ReadDataBlockSize" },
     { OP(0x04, 0x000B), BCMBT_ALLOW, "ReadLocalSupportedCodecs" },
+    { OP(0x04, 0x0007), BCMBT_ALLOW, "ReadCountryCode" },          /* deprecated, local read */
+    /* Not in the macOS 15.5 SDK header (newer than it).  Source: issued by the Windows
+     * stack at init in EXP2587 (first refused opcode, adapter failed without it); an
+     * Informational-group read of local pairing options; architect classification
+     * 2026-11-17.  A leading '-' marks a name absent from the SDK. */
+    { OP(0x04, 0x000C), BCMBT_ALLOW, "-ReadLocalSimplePairingOptions" },
     /* Low Energy (0x08): masks, local reads, local lists/keys/crypto, scan control */
     { OP(0x08, 0x0001), BCMBT_ALLOW, "LESetEventMask" },
     { OP(0x08, 0x0002), BCMBT_ALLOW, "LEReadBufferSize" },

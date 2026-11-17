@@ -46,7 +46,8 @@ enum {
 typedef struct bcmbt_allow {
     uint16_t opcode;
     uint8_t rule;
-    const char *sdk_name;     /* kBluetoothHCICommand<name> in IOBluetooth Bluetooth.h */
+    const char *sdk_name;     /* kBluetoothHCICommand<name> in IOBluetooth Bluetooth.h;
+                               * "-Name" = not in that header, source given at the entry */
 } bcmbt_allow;
 
 const bcmbt_allow *bcmbt_policy_allow_list(size_t *count);

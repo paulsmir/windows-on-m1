@@ -100,11 +100,19 @@ class Package(unittest.TestCase):
             if m and group is not None:
                 names[(group << 10) | int(m.group(2), 16)] = m.group(1)
         src = (BT / "common/bcmbt_policy.c").read_text()
-        entries = re.findall(r'\{ OP\(0x([0-9A-F]{2}), 0x([0-9A-F]{4})\), BCMBT_\w+, "(\w+)" \}', src)
+        entries = re.findall(r'\{ OP\(0x([0-9A-F]{2}), 0x([0-9A-F]{4})\), BCMBT_\w+, "(-?\w+)" \}', src)
         self.assertGreater(len(entries), 50)
+        # entries absent from the SDK header, each with a documented source at the entry
+        not_in_sdk = {0x100C: "ReadLocalSimplePairingOptions"}   # EXP2587 + architect classification
         for g, c, name in entries:
             op = (int(g, 16) << 10) | int(c, 16)
-            self.assertEqual(names.get(op), name, hex(op))
+            if name.startswith("-"):
+                self.assertNotIn(op, names, hex(op))
+                self.assertEqual(not_in_sdk.get(op), name[1:], hex(op))
+            else:
+                self.assertEqual(names.get(op), name, hex(op))
+        self.assertEqual({op for op in not_in_sdk},
+                         {(int(g, 16) << 10) | int(c, 16) for g, c, n in entries if n.startswith("-")})
 
     def test_no_vendor_data_in_tree(self):
         for p in BT.rglob("*"):

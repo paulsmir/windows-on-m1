@@ -31,12 +31,14 @@
 #include <wdmguid.h>
 #include <bcrypt.h>
 #include <bthxddi.h>
+#include <ntstrsafe.h>
 
 #include "bcmbt_boot.h"
 #include "bcmbt_policy.h"
+#include "bcmbt_cmdlog.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.5.0"
+#define BT_VERSION_STR L"0.0.6.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -96,6 +98,8 @@ typedef struct BT_DEV {
     BOOLEAN BarWritesAllowed;  /* posted-write gate passed (bcmbt_bar_posted_ok) */
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
+    bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
+    WDFWORKITEM LogWork;       /* PASSIVE writer of the log receipts */
     BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
                                 * rings may be touched (written under Lock) */
 
@@ -1169,6 +1173,8 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
     UNREFERENCED_PARAMETER(Arg);
     if (!BtFifoPut(Type == BTHX_TYPE_EVENT ? Ctx->EvFifo : Ctx->AclFifo, Data, Len))
         return FALSE;
+    if (Type == BTHX_TYPE_EVENT)
+        bcmbt_cmdlog_event(&Ctx->CmdLog, Data, Len);
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
 }
@@ -1218,7 +1224,8 @@ static VOID BtTick(_In_ WDFTIMER Timer)
     BT_DONE done[BT_DONE_MAX];
     ULONG n = 0, i;
 
-    InterlockedIncrement(&ctx->Ticks);
+    if ((InterlockedIncrement(&ctx->Ticks) % 1000) == 0 && ctx->LogWork)
+        WdfWorkItemEnqueue(ctx->LogWork);   /* receipts readable while the stack runs */
     WdfSpinLockAcquire(ctx->Lock);
     if (ctx->Live && ctx->RingsOpen) {
         (VOID)BtService(ctx, BtDeliverRuntime, NULL, NULL);
@@ -1305,6 +1312,9 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
                 queued = BtFifoPut(ctx->EvFifo, resp, (ULONG)rl);
                 if (!ctx->FirstRefusedOpcode)
                     ctx->FirstRefusedOpcode = bcmbt_get16(pkt);
+                bcmbt_cmdlog_refused(&ctx->CmdLog, bcmbt_get16(pkt));
+            } else if (pc == 1) {
+                bcmbt_cmdlog_sent(&ctx->CmdLog, bcmbt_get16(pkt));
             }
             WdfSpinLockRelease(ctx->Lock);
             if (pc == 0) {
@@ -1589,6 +1599,36 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
     return STATUS_SUCCESS;
 }
 
+/* PASSIVE: write the stack command log as DWORD receipts (opcodes and status only). */
+static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
+{
+    bcmbt_cmdlog snap;
+    WCHAR name[24];
+    unsigned i;
+    WdfSpinLockAcquire(Ctx->Lock);
+    snap = Ctx->CmdLog;
+    WdfSpinLockRelease(Ctx->Lock);
+    BtReceipt(Ctx->Device, L"PolicyRefusedTotal", snap.refused_total);
+    BtReceipt(Ctx->Device, L"PolicyRefusedDistinct", snap.refused_distinct);
+    BtReceipt(Ctx->Device, L"PolicyRefusedLast", snap.refused_last);
+    for (i = 0; i < BCMBT_LOG_REFUSED; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"PolicyRefused%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, bcmbt_cmdlog_refused_word(&snap, i));
+    }
+    BtReceipt(Ctx->Device, L"StackCmdCount", snap.seq_n);
+    for (i = 0; i < BCMBT_LOG_SEQ; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"StackCmd%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, bcmbt_cmdlog_seq_word(&snap, i));
+    }
+}
+
+static VOID BtLogWork(_In_ WDFWORKITEM Item)
+{
+    BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)));
+}
+
 static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
     PBT_DEV ctx = BtGet(Device);
@@ -1613,6 +1653,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     BtReceipt(Device, L"PassiveScanAllowed", ctx->Policy.passive_scan_allowed);
     BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
     BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
+    BtWriteCmdLog(ctx);
     BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
     BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
     BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
@@ -1700,6 +1741,16 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
         RtlZeroMemory(ctx->AclFifo, sizeof(BT_FIFO));
     }
 
+    {
+        WDF_WORKITEM_CONFIG wc;
+        WDF_WORKITEM_CONFIG_INIT(&wc, BtLogWork);
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = dev;
+        st = WdfWorkItemCreate(&wc, &attr, &ctx->LogWork);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    bcmbt_cmdlog_init(&ctx->CmdLog);
     WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BtTick, ctx->PollMs);
     tc.UseHighResolutionTimer = WdfTrue;
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
