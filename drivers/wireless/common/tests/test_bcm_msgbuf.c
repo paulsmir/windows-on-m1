@@ -135,6 +135,121 @@ static void test_w4_flowring_geometry(void)
     assert(bcm_mb_flowring_init(&l, 3, 0, &f) == 0 && f.w_idx_addr == 0x1000 + 4 * 5 && f.r_idx_addr == 0x2000 + 20);
 }
 
+/* 0.1.57.0 helper: the 0.1.56.0 detector inputs (no host trap word) */
+static uint32_t bcm_fwhealth_tick5(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms)
+{
+    return bcm_fwhealth_tick(h, trap_addr, fwhalt, 0, 0, now_ms);
+}
+
+/* 0.1.57.0: HostTrapBuf - the macOS host trap buffer (dext createFirmwarePCIeIPC: a 0x208-byte
+ * host DMA buffer at shared +0x58/+0x5c, host_cap 0x20000 under flags2 bit 0) */
+static void test_hosttrap(void)
+{
+    bcm_mb_layout l;
+    uint32_t key, f2, used, cap;
+    bcm_fwhealth h;
+    static const uint32_t tv[4] = {0u, 0xffffffffu, 0x517eb8u, 0x400u};
+    static const uint32_t wv[3] = {0u, 0x80000000u, 0x00200000u};
+    uint32_t use, len, code, total = 0;
+    /* the buffer sits after the ring-update area in its page: no other offset moves */
+    assert(bcm_mb_make_layout(7, &l) == 0);
+    assert(l.trap_off == l.ringupd_off + BCM_MB_RINGUPD_LEN);
+    assert((l.trap_off & 63u) == 0);
+    assert(l.trap_off + BCM_MB_TRAPBUF_LEN <= l.ioctl_req_off);
+    assert(l.ioctl_req_off == ((l.ringupd_off + BCM_MB_RINGUPD_LEN + 0xfffu) & ~0xfffu));
+    /* gate: key and the firmware's flags2 bit 0, both required; refusal is reported */
+    for (key = 0; key < 3; key++)
+        for (f2 = 0; f2 < 4; f2++) {
+            uint32_t flags2 = f2 == 3 ? 0x4C15A083u : f2;   /* bench value has bit 0 */
+            cap = bcm_hosttrap_plan(key, flags2, &used);
+            if (key == 1 && (flags2 & 1u)) {
+                assert(used == 1 && cap == BCM_HOSTCAP_EXT_TRAP);
+            } else {
+                assert(cap == 0);
+                assert(used == (key == 1 ? 2u : 0u));        /* 2 = asked, refused by the flags */
+            }
+        }
+    assert(BCM_HOSTCAP_EXT_TRAP == 0x20000u && BCM_MB_TRAPBUF_LEN == 0x208u);
+    /* word decode */
+    assert(bcm_hosttrap_word_flags(0) == 0);
+    assert(bcm_hosttrap_word_flags(0x80000000u) == 1u);
+    assert(bcm_hosttrap_word_flags(0x00200000u) == 2u);
+    assert(bcm_hosttrap_word_flags(0x00400000u) == 4u);
+    assert(bcm_hosttrap_word_flags(0x00800000u) == 8u);
+    assert(bcm_hosttrap_word_flags(0xffffffffu) == 15u);
+    /* detector with the third source, exhaustive over 1..4 ticks of trap x fwhalt x word, for
+     * use 0 and 1: the word's bit 31 counts at once, only when use is 1 */
+    for (use = 0; use < 2; use++)
+        for (len = 1; len <= 4; len++) {
+            uint32_t ncodes = 1, i;
+            for (i = 0; i < len; i++)
+                ncodes *= 24u;
+            for (code = 0; code < ncodes; code++) {
+                uint32_t t[4], f[4], w[4], c = code, k, ek = 99, es = 0, reports = 0;
+                for (i = 0; i < len; i++) {
+                    t[i] = tv[c % 4u];
+                    f[i] = (c / 4u) % 2u;
+                    w[i] = wv[(c / 8u) % 3u];
+                    c /= 24u;
+                }
+                for (k = 0; k < len && ek == 99; k++) {
+                    uint32_t valid = t[k] != 0 && t[k] != 0xffffffffu, src = 0;
+                    if (valid && k > 0 && t[k - 1] == t[k])
+                        src |= BCM_FWH_TRAP_ADDR;
+                    if (f[k])
+                        src |= BCM_FWH_FWHALT;
+                    if (use && (w[k] & 0x80000000u))
+                        src |= BCM_FWH_HOSTWORD;
+                    if (src) {
+                        ek = k;
+                        es = src;
+                    }
+                }
+                memset(&h, 0, sizeof(h));
+                for (k = 0; k < len; k++) {
+                    uint32_t r = bcm_fwhealth_tick(&h, t[k], f[k], w[k], use, 1000u * k);
+                    if (r) {
+                        reports++;
+                        assert(k == ek && r == es && h.source == es);
+                        assert(h.hostword == (use ? w[k] : 0u));
+                    }
+                    assert(h.dead == (k >= ek ? 1u : 0u));
+                }
+                assert(reports == (ek != 99 ? 1u : 0u));
+                total++;
+            }
+        }
+    assert(total == 2u * (24u + 576u + 13824u + 331776u));
+}
+
+/* 0.1.57.0: a host DMA buffer the firmware may write at any time is freed only when the
+ * firmware cannot run or cannot master: chip reset, bus master off, or never started.
+ * Exhaustive over the stop-path model (dev_gone, probe, d3final at D0Exit, fw_started, a
+ * D0Exit before the release or not): the release adds bus-master-off exactly when needed. */
+static void test_release_order(void)
+{
+    uint32_t gone, pr, d3f, fws, dx, n = 0;
+    static const uint32_t probes[2] = {0x00010007u, 0xffffffffu};
+    for (gone = 0; gone < 2; gone++)
+        for (pr = 0; pr < 2; pr++)
+            for (d3f = 0; d3f < 2; d3f++)
+                for (fws = 0; fws < 2; fws++)
+                    for (dx = 0; dx < 2; dx++) {
+                        bcm_stop_plan p;
+                        int need, safe;
+                        /* ReleaseHardware: without a D0Exit the stop runs there, as final */
+                        bcm_stop_plan_make(&p, (int)gone, probes[pr], dx ? (int)d3f : 1, (int)fws);
+                        need = bcm_release_needs_bme_off(&p, (int)fws);
+                        safe = !fws || p.reset || p.bme_off || need;
+                        assert(safe);
+                        assert(need == (fws && !p.reset && !p.bme_off));
+                        if (!dx || d3f)
+                            assert(!need);        /* final stops already reset or cut DMA */
+                        n++;
+                    }
+    assert(n == 32);
+}
+
 /* 0.1.55.0: firmware trap detection and the bounded recovery decision (EXP2686/EXP2689:
  * shared trap address 0x517eb8 appeared, FWHALT never sent, the miniport kept "succeeding") */
 static void test_fwhealth(void)
@@ -143,27 +258,27 @@ static void test_fwhealth(void)
     bcm_fwr_budget b;
     const uint64_t s = 10000000ull;                 /* 1 s in 100 ns */
     memset(&h, 0, sizeof(h));
-    assert(bcm_fwhealth_tick(&h, 0, 0, 100) == 0);
-    assert(bcm_fwhealth_tick(&h, 0xffffffffu, 0, 200) == 0);   /* all-ones = gone path, not a trap */
-    assert(bcm_fwhealth_tick(&h, 0xffffffffu, 0, 300) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0, 0, 100) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0xffffffffu, 0, 200) == 0);   /* all-ones = gone path, not a trap */
+    assert(bcm_fwhealth_tick5(&h, 0xffffffffu, 0, 300) == 0);
     assert(!h.dead);
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 39506) == 0);   /* first sight: candidate only */
+    assert(bcm_fwhealth_tick5(&h, 0x517eb8u, 0, 39506) == 0);   /* first sight: candidate only */
     assert(!h.dead);
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 40506) == BCM_FWH_TRAP_ADDR);
+    assert(bcm_fwhealth_tick5(&h, 0x517eb8u, 0, 40506) == BCM_FWH_TRAP_ADDR);
     assert(h.dead && h.trap_addr == 0x517eb8u && h.at_ms == 40506 && h.source == BCM_FWH_TRAP_ADDR);
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 41506) == 0);   /* reported exactly once */
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 1, 42506) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0x517eb8u, 0, 41506) == 0);   /* reported exactly once */
+    assert(bcm_fwhealth_tick5(&h, 0x517eb8u, 1, 42506) == 0);
     memset(&h, 0, sizeof(h));                                   /* a transient read never counts */
-    assert(bcm_fwhealth_tick(&h, 0x1234u, 0, 1) == 0);
-    assert(bcm_fwhealth_tick(&h, 0, 0, 2) == 0);
-    assert(bcm_fwhealth_tick(&h, 0x1234u, 0, 3) == 0);
-    assert(bcm_fwhealth_tick(&h, 0x5678u, 0, 4) == 0);          /* changed value restarts the debounce */
+    assert(bcm_fwhealth_tick5(&h, 0x1234u, 0, 1) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0, 0, 2) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0x1234u, 0, 3) == 0);
+    assert(bcm_fwhealth_tick5(&h, 0x5678u, 0, 4) == 0);          /* changed value restarts the debounce */
     assert(!h.dead);
     memset(&h, 0, sizeof(h));
-    assert(bcm_fwhealth_tick(&h, 0, 1, 500) == BCM_FWH_FWHALT);  /* FWHALT alone, at once */
+    assert(bcm_fwhealth_tick5(&h, 0, 1, 500) == BCM_FWH_FWHALT);  /* FWHALT alone, at once */
     assert(h.trap_addr == 0);
     memset(&h, 0, sizeof(h));
-    assert(bcm_fwhealth_tick(&h, 0x400u, 2, 600) == BCM_FWH_FWHALT && h.trap_addr == 0x400u);
+    assert(bcm_fwhealth_tick5(&h, 0x400u, 2, 600) == BCM_FWH_FWHALT && h.trap_addr == 0x400u);
     /* recovery: report-only key never touches the budget */
     memset(&b, 0, sizeof(b));
     assert(bcm_fwrecover_plan(1, 3, 1800 * s, &b, 100 * s) == BCM_FWR_REPORT_ONLY);
@@ -221,7 +336,7 @@ static void test_fwhealth_exhaustive(void)
             }
             memset(&h, 0, sizeof(h));
             for (k = 0; k < len; k++) {
-                uint32_t r = bcm_fwhealth_tick(&h, t[k], f[k], 1000u * k);
+                uint32_t r = bcm_fwhealth_tick5(&h, t[k], f[k], 1000u * k);
                 if (r) {
                     reports++;
                     assert(k == expect_k);
@@ -287,6 +402,8 @@ int main(void)
     test_fwhealth();
     test_fwhealth_exhaustive();
     test_fwrecover_exhaustive();
+    test_hosttrap();
+    test_release_order();
     test_w4_codecs();
     test_w4_flowring_geometry();
     bcm_mb_layout l;

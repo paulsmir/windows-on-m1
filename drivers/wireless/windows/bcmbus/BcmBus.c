@@ -2617,8 +2617,25 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             Ctx->TrapSeen = 1;
             BcmConsoleTail(Device, Ctx, L"FwConsoleTrap");
         }
-        if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, BcmTraceMs(Ctx)))
-            BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
+        {
+            /* 0.1.57.0: the host trap buffer's first word (HostTrapBuf in effect only) */
+            ULONG hw = 0;
+            if (Ctx->HostTrapUsed == 1 && Ctx->CbVa) {
+                KeMemoryBarrier();
+                hw = *(volatile ULONG *)(Ctx->CbVa + Ctx->Mb.trap_off);
+                if (hw && !Ctx->HostTrapDumped) {
+                    Ctx->HostTrapDumped = 1;
+                    BcmWriteReceipt(Device, L"HostTrapWordFirstMs", BcmTraceMs(Ctx));
+                    BcmWriteReceiptBinary(Device, L"HostTrapBufDump", Ctx->CbVa + Ctx->Mb.trap_off, BCM_MB_TRAPBUF_LEN);
+                }
+                Ctx->HostTrapWordLast = hw;
+                BcmWriteReceipt(Device, L"HostTrapWord", hw);
+                BcmWriteReceipt(Device, L"HostTrapWordFlags", bcm_hosttrap_word_flags(hw));
+            }
+            if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, hw, Ctx->HostTrapUsed == 1 ? 1u : 0u,
+                                  BcmTraceMs(Ctx)))
+                BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
+        }
         BcmWriteReceipt(Device, L"FwDeadBells", (ULONG)InterlockedCompareExchange(&Ctx->FwDeadBells, 0, 0));
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
@@ -3791,6 +3808,11 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         Ctx->PktTxStatus = BcmParamDword(WdfDeviceGetDriver(Device), L"PktTxStatus", 1);
         Ctx->DsInbandDw = BcmParamDword(WdfDeviceGetDriver(Device), L"DsInbandDw", 1);
         Ctx->EventMaskMac = BcmParamDword(WdfDeviceGetDriver(Device), L"EventMaskMac", 1);
+        Ctx->HostTrapBuf = BcmParamDword(WdfDeviceGetDriver(Device), L"HostTrapBuf", 1);   /* 0.1.57.0 */
+        Ctx->HostTrapUsed = Ctx->HostTrapBuf ? 2u : 0u;   /* refused unless flags2 says otherwise below */
+        Ctx->HostTrapWordLast = 0;
+        Ctx->HostTrapDumped = 0;
+        BcmWriteReceipt(Device, L"HostTrapBuf", Ctx->HostTrapBuf);
         BcmWriteReceipt(Device, L"PktTxStatus", Ctx->PktTxStatus);
         BcmWriteReceipt(Device, L"DsInbandDw", Ctx->DsInbandDw);
         BcmWriteReceipt(Device, L"EventMaskMac", Ctx->EventMaskMac);
@@ -3816,6 +3838,7 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"ShFlags2", f2);
         BcmWriteReceipt(Device, L"ShFlagsFw", Ctx->ShFlags);
         BcmWriteReceipt(Device, L"HostCapRefused", refused);   /* 0.1.41.0: a key whose gate failed */
+        hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &Ctx->HostTrapUsed);   /* 0.1.57.0: as the dext */
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);
         BcmWriteReceipt(Device, L"HostCapWritten", hc);
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP2, 0);
@@ -3918,6 +3941,20 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_ADDR, (ULONG)(Ctx->CbLa + Ctx->Mb.ringupd_off));
     BcmTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_ADDR + 4, (ULONG)((Ctx->CbLa + Ctx->Mb.ringupd_off) >> 32));
     BcmTcmWr32(Ctx, sh + BCM_SH_DMA_RINGUPD_LEN, BCM_MB_RINGUPD_LEN);
+    if (Ctx->HostTrapUsed == 1) {
+        /* 0.1.57.0 HostTrapBuf: the dext's non-health-check case - a 0x208-byte host buffer,
+         * first word zero, its bus address at shared +0x58/+0x5c; nothing at +0x4c (the dext
+         * writes the length word only in its health-check mode, 0x100194e78) */
+        ULONGLONG la = Ctx->CbLa + Ctx->Mb.trap_off;
+        RtlZeroMemory(Ctx->CbVa + Ctx->Mb.trap_off, BCM_MB_TRAPBUF_LEN);
+        KeMemoryBarrier();
+        BcmTcmWr32(Ctx, sh + BCM_SH_HOST_TRAP_ADDR, (ULONG)la);
+        BcmTcmWr32(Ctx, sh + BCM_SH_HOST_TRAP_ADDR + 4, (ULONG)(la >> 32));
+    }
+    BcmWriteReceipt(Device, L"HostTrapBufUsed", Ctx->HostTrapUsed == 1 ? 1u : 0u);
+    BcmWriteReceipt(Device, L"HostTrapBufRefused", Ctx->HostTrapUsed == 2 ? 1u : 0u);
+    BcmWriteReceipt(Device, L"HostTrapBufAddrSet", Ctx->HostTrapUsed == 1 ? 1u : 0u);
+    BcmWriteReceipt(Device, L"HostTrapBufLen", Ctx->HostTrapUsed == 1 ? BCM_MB_TRAPBUF_LEN : 0u);
 
     /* doorbells and mailbox interrupt bits (PCIe2 rev 64 moved them; DAR selects the
      * H2D mailbox pair) */
@@ -4331,6 +4368,7 @@ static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"FwTrapSource", Ctx->FwHealth.source);
     BcmWriteReceipt(Device, L"FwTrapAtMs", Ctx->FwHealth.at_ms);
     BcmWriteReceipt(Device, L"FwTrapAddr", addr);
+    BcmWriteReceipt(Device, L"FwTrapHostWord", Ctx->FwHealth.hostword);   /* 0.1.57.0 */
     if (bcm_fw_trap_record_ok(addr, Ctx->TcmLength > 0xffffffffu ? 0xffffffffu : (uint32_t)Ctx->TcmLength,
                               (uint32_t)sizeof(Ctx->FwTrapRec))) {
         for (k = 0; k < RTL_NUMBER_OF(Ctx->FwTrapRec); k++)
@@ -4596,6 +4634,15 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
     } else {
         InterlockedExchange(&ctx->HwStopped, 1);
         InterlockedExchange(&ctx->RingsUp, 0);
+    }
+    /* 0.1.57.0: host DMA memory (rings, scratch, the host trap buffer) is freed below; a
+     * firmware that may still run and master (a non-final D3 exit, no reset) loses bus
+     * mastering first (bcm_release_needs_bme_off, host-tested over the stop-path model) */
+    if (bcm_release_needs_bme_off(&ctx->StopPlan, ctx->FwStarted ? 1 : 0)) {
+        BcmBusMasterOff(ctx);
+        BcmWriteReceipt(Device, L"ReleaseBmeOff", 1);
+    } else {
+        BcmWriteReceipt(Device, L"ReleaseBmeOff", 0);
     }
     BcmWriteReceipt(Device, L"ReleaseAfterDx", ctx->DxDone ? 1u : 0u);
     BcmBusFlushReceipts(Device);                 /* 0.1.47.0 */

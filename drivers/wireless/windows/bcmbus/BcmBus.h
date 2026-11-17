@@ -285,6 +285,10 @@ typedef struct BCM_BUS {
     bcm_fwhealth FwHealth;
     volatile LONG FwDead, FwDeadActed, FwDeadBells;   /* FwDeadBells: 0.1.56.0, doorbells suppressed */
     ULONG FwTrapRec[24], FwTrapRecValid;
+    /* 0.1.57.0: HostTrapBuf (Parameters, device start): the macOS host trap buffer at
+     * Mb.trap_off of the common buffer, published at shared +0x58/+0x5c; HostTrapUsed 0 off,
+     * 1 in effect, 2 refused by the firmware flags; the live tick samples its first word */
+    ULONG HostTrapBuf, HostTrapUsed, HostTrapWordLast, HostTrapDumped;
     /* 0.1.51.0: first unclaimed entry with the device reachable: what else could hold the
      * line (MAILBOXINT/MASK of both layouts and PCIE2 INTSTATUS/INTMASK at 0x20/0x24) */
     volatile LONG UnclaimedSnapTaken;

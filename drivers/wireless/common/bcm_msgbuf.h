@@ -99,12 +99,14 @@ enum { BCM_HDR_NONE = 0, BCM_HDR_BIT0 = 1, BCM_HDR_PHASE = 2 };
 #define BCM_MB_IOCTL_REQ_LEN     1518u  /* BRCMF_TX_IOCTL_MAX_MSG_SIZE */
 #define BCM_MB_SCRATCH_LEN       8u
 #define BCM_MB_RINGUPD_LEN       1024u
+#define BCM_MB_TRAPBUF_LEN       0x208u  /* 0.1.57.0: host trap buffer (dext, flags2 bit 0 case) */
 #define BCM_MB_POSTED_IOCTL      4u
 #define BCM_MB_POSTED_EVENT      8u   /* BRCMF_MSGBUF_MAX_EVENTBUF_POST */
 #define BCM_MB_IDX_LEN           8192u  /* host index region: (514 + 3) rings x 4 B x 2 fits */
 typedef struct bcm_mb_layout {
     bcm_mb_ring ring[BCM_RING_COUNT];
     uint32_t scratch_off, ringupd_off, ioctl_req_off;
+    uint32_t trap_off;          /* 0.1.57.0: BCM_MB_TRAPBUF_LEN after the ring-update area, same page */
     uint32_t ioctl_buf_off[BCM_MB_POSTED_IOCTL];
     uint32_t event_buf_off[BCM_MB_POSTED_EVENT];
     uint32_t idx_off;           /* host index region (BCM_MB_IDX_LEN bytes) */
@@ -424,11 +426,28 @@ uint32_t bcm_mb_host_cap(uint32_t flags);
  * address counts only when two consecutive ticks read the same value (one transient read
  * never restarts the function); FWHALT is a discrete firmware message and counts at once.
  * The tick reports the sources once per start. */
-enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u };
+enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u, BCM_FWH_HOSTWORD = 4u };
 typedef struct bcm_fwhealth {
-    uint32_t dead, source, trap_addr, at_ms, cand;
+    uint32_t dead, source, trap_addr, at_ms, cand, hostword;
 } bcm_fwhealth;
-uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms);
+/* 0.1.57.0: hostword = the first word of the host trap buffer (use = HostTrapBuf in effect);
+ * its bit 31 (dext: the trap path) is a third source and counts at once (written by the
+ * firmware into memory we zeroed, not a bus read) */
+uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t hostword,
+                           uint32_t use, uint32_t now_ms);
+
+/* 0.1.57.0: HostTrapBuf (dext createFirmwarePCIeIPC 0x100194380): host_cap bit to add for the
+ * key and the firmware's shared flags2.  *used: 0 key off, 1 in effect, 2 asked but refused
+ * (flags2 bit 0 clear: the firmware does not advertise extended trap data). */
+#define BCM_HOSTCAP_EXT_TRAP    0x00020000u
+#define BCM_SH_HOST_TRAP_ADDR   0x58u        /* sh_addr_t, low then high */
+uint32_t bcm_hosttrap_plan(uint32_t key, uint32_t flags2, uint32_t *used);
+/* first-word decode: 1 bit 31 (trap), 2 bit 21 (fatal error indication), 4 bit 22 (coex CPU
+ * trap), 8 bit 23 (dext: before handleFWTrap) */
+uint32_t bcm_hosttrap_word_flags(uint32_t word);
+/* 0.1.57.0: at ReleaseHardware, before any host DMA memory is freed: TRUE when the firmware
+ * may still run and master (started, no chip reset, bus master still on) */
+int bcm_release_needs_bme_off(const bcm_stop_plan *p, int fw_started);
 /* the trap record (len bytes at the trap address) lies inside the TCM window and is aligned */
 int bcm_fw_trap_record_ok(uint32_t trap_addr, uint32_t tcm_len, uint32_t len);
 

@@ -955,7 +955,7 @@ class W5Connect(unittest.TestCase):
         # every firmware I/O stops, the link is reported down, then a bounded function restart.
         tick = body(BUS, "BOOLEAN BcmBusLiveTick(")
         self.assertLess(tick.index('BcmConsoleTail(Device, Ctx, L"FwConsoleTrap");'),
-                        tick.index("bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, BcmTraceMs(Ctx))"))
+                        tick.index("bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, hw,"))   # 0.1.57.0: + host word
         dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
         for x in ("InterlockedExchange(&Ctx->FwDead, 1);", "InterlockedExchange(&Ctx->DataUp, 0);",
                   "InterlockedExchange(&Ctx->ScanAbortReq, 1);", "KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);",
@@ -1005,6 +1005,33 @@ class W5Connect(unittest.TestCase):
         # the gone check stays ahead of the trap detector in the tick (gone wins)
         tick = body(BUS, "BOOLEAN BcmBusLiveTick(")
         self.assertLess(tick.index("if (BcmCheckGone(Ctx, 1))"), tick.index("bcm_fwhealth_tick("))
+
+    def test_host_trap_buf_0157(self):
+        # 0.1.57.0: HostTrapBuf (default 0 = 0.1.56.0 behaviour): the dext's host trap buffer.
+        # Key read at device start; host_cap 0x20000 only via bcm_hosttrap_plan (flags2 bit 0);
+        # address published before host-ready, buffer zeroed first; nothing written at +0x4c.
+        self.assertIn('Ctx->HostTrapBuf = BcmParamDword(WdfDeviceGetDriver(Device), L"HostTrapBuf", 1);', BUS)
+        self.assertIn("hc |= bcm_hosttrap_plan(Ctx->HostTrapBuf, f2, &Ctx->HostTrapUsed);", BUS)
+        self.assertLess(BUS.index("hc |= bcm_hosttrap_plan("), BUS.index("BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);"))
+        pub = BUS[BUS.index("if (Ctx->HostTrapUsed == 1) {\n        /* 0.1.57.0 HostTrapBuf"):]
+        self.assertLess(pub.index("RtlZeroMemory(Ctx->CbVa + Ctx->Mb.trap_off, BCM_MB_TRAPBUF_LEN);"),
+                        pub.index("BcmTcmWr32(Ctx, sh + BCM_SH_HOST_TRAP_ADDR, (ULONG)la);"))
+        self.assertLess(BUS.index("BcmTcmWr32(Ctx, sh + BCM_SH_HOST_TRAP_ADDR, (ULONG)la);"), BUS.index("BCM_SH_HOSTRDY_DB1)"))
+        self.assertNotIn("0x4c", pub[:pub.index("BcmWriteReceipt(Device, L\"HostTrapBufUsed\"")].lower().replace("+0x4c (the dext", ""))
+        self.assertEqual(BUS.count("BCM_SH_HOST_TRAP_ADDR"), 2)      # written in one place only
+        tick = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertIn("if (Ctx->HostTrapUsed == 1 && Ctx->CbVa) {", tick)
+        self.assertIn("Ctx->HostTrapUsed == 1 ? 1u : 0u", tick)
+        for r in ("HostTrapBuf", "HostTrapBufUsed", "HostTrapBufRefused", "HostTrapBufAddrSet", "HostTrapBufLen",
+                  "HostTrapWord", "HostTrapWordFlags", "HostTrapWordFirstMs", "HostTrapBufDump", "FwTrapHostWord",
+                  "ReleaseBmeOff"):
+            self.assertIn(f'L"{r}"', BUS)
+        # no receipt carries the bus address itself
+        self.assertNotIn('L"HostTrapBufAddr"', BUS)
+        # release: bus master off before any DMA memory is freed, when the model says so
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
+        self.assertLess(rel.index("bcm_release_needs_bme_off(&ctx->StopPlan"), rel.index("WdfObjectDelete(ctx->DataCb);"))
+        self.assertLess(rel.index("bcm_release_needs_bme_off(&ctx->StopPlan"), rel.index("WdfObjectDelete(ctx->CommonBuffer);"))
 
 if __name__ == "__main__":
     unittest.main()

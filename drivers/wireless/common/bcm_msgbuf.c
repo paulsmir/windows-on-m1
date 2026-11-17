@@ -30,7 +30,8 @@ int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out)
     out->scratch_off = off;
     off = PAGE4K(off + BCM_MB_SCRATCH_LEN);
     out->ringupd_off = off;
-    off = PAGE4K(off + BCM_MB_RINGUPD_LEN);
+    out->trap_off = off + BCM_MB_RINGUPD_LEN;   /* 0.1.57.0: same page, nothing moves */
+    off = PAGE4K(out->trap_off + BCM_MB_TRAPBUF_LEN);
     out->ioctl_req_off = off;
     off = PAGE4K(off + BCM_MB_IOCTL_REQ_LEN);
     for (i = 0; i < BCM_MB_POSTED_IOCTL; i++) {
@@ -736,7 +737,8 @@ uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint)
     return rings_up ? BCM_ISR_CLAIM : BCM_ISR_EARLY;
 }
 
-uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms)
+uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t hostword,
+                           uint32_t use, uint32_t now_ms)
 {
     uint32_t src = 0, valid = trap_addr != 0 && trap_addr != 0xffffffffu;
     if (h->dead)
@@ -746,9 +748,12 @@ uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt,
     h->cand = valid ? trap_addr : 0;
     if (fwhalt != 0)
         src |= BCM_FWH_FWHALT;
+    if (use && (hostword & 0x80000000u))
+        src |= BCM_FWH_HOSTWORD;
     if (!src)
         return 0;
     h->dead = 1;
+    h->hostword = use ? hostword : 0;
     h->source = src;
     h->trap_addr = valid ? trap_addr : 0;
     h->at_ms = now_ms;
@@ -774,4 +779,29 @@ uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window,
         b->first_t = now;
     b->restarts++;
     return BCM_FWR_RESTART;
+}
+
+uint32_t bcm_hosttrap_plan(uint32_t key, uint32_t flags2, uint32_t *used)
+{
+    if (key != 1u) {
+        *used = 0;
+        return 0;
+    }
+    if (!(flags2 & 1u)) {
+        *used = 2;
+        return 0;
+    }
+    *used = 1;
+    return BCM_HOSTCAP_EXT_TRAP;
+}
+
+uint32_t bcm_hosttrap_word_flags(uint32_t word)
+{
+    return ((word >> 31) & 1u) | (((word >> 21) & 1u) << 1) | (((word >> 22) & 1u) << 2) |
+           (((word >> 23) & 1u) << 3);
+}
+
+int bcm_release_needs_bme_off(const bcm_stop_plan *p, int fw_started)
+{
+    return fw_started && !p->reset && !p->bme_off;
 }
