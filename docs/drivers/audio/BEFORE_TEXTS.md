@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -278,6 +278,79 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
 
+## AUDIO-H1s-3 — 0.1.12.5 start only, unattended (rev 18j)
+- Boot, steps and removal exactly as H1s-2 (audplat-fnset 3ed910f0 + MUAUD004; gate first, one gate run per boot;
+  Enable-PnpDevice only if disabled; install; wait 30 s; decoder; removal). Package **0.1.12.5**
+  `drv-audio-pkg-51490df7` (audio/h1-i2c-err 51490df7 = 0.1.12.4 + I2C error handling as Linux + QPC wait timing):
+  sys 18e5a75b8b23d0e8e88ce33df6e33bb567cf53cfa9bc0a892edc16fef3b5eee8, inf c0b2aeb868e844e5024bff6c1e344e469c4ae2960854a37c6e4e685be6117d17,
+  cat 5653b01c2783e581194085ee699f16fadc1bf7ccf97cecb2643b4d5a9f07f8fa (FileVersion 0.1.12.5, signer 35F48BAE);
+  addpath-gate.ps1 b0126eb3..., d0-receipt-decode.ps1 94c91f5a... (labels the trace field smsta_clear) in that directory.
+- What changed against H1s-2 and what it shows: before every transfer the clear step (pasemi_smb_clear) - on the idle
+  state seen in EXP2705 (SMSTA 0x00010106: MTE set, no reset bits) it must NOT reset; TOM is an error; waits are timed
+  by the performance counter.
+- **EXP2705 notes:** (1) transfers 1 (READ DEVID AB, the first read after the page write) and 10 (READ ASP_FRM_CFG
+  0x1208 in the init plan) read 5196 / 3284 us while all others read 0: the 0.1.12.4 wait came from KeQueryInterruptTime,
+  which advances only at clock interrupts, so a wait reads 0 or a whole tick step - not the transfer time. The
+  transfers themselves were complete (XEN, status 0). 0.1.12.5 measures with QPC. (2) The capture endpoint is named
+  "Microphone", not "Headset Microphone": the endpoint name follows the bridge pin's node type (KSNODETYPE_MICROPHONE
+  -> "Microphone"; KSNODETYPE_HEADPHONES -> "Headphones", which is why render matched), while the INF interface
+  FriendlyName names the device interface (HYP from both observations; MMDevices shows both). The sheets now expect
+  "Microphone"; the INF is unchanged.
+- **Expected** (as H1s-2): ADDSTEP 301 / 0; D0STEP 499 / 0; DEVID 0x0042a83a; CTL 0x0000090f, REV 6; 12 transfers to
+  0x48, status 0, XEN set, every **smsta_clear 0x00010106-like with no reset** (MTE set, none of bits 6/19/21-25),
+  **wait_us 100-1000** each (page write 2 bytes ~0.3 ms, register read ~0.4 ms at 100 kHz); reads 0x42/0xa8/0x3a then
+  the init-plan values (EXP2705: 0xff, 0x00, 0x10); device started; ModelEvents [0] 1 [2] 1 [3] 1, no stream event;
+  dart_on 0; endpoints Render "Headphones" 0x8, Capture "Microphone" 0x8; v963/v964 none; no HV line; no Wi-Fi trap.
+- **Failure split:** a transfer with a reset (smsta_clear shows a reset bit or MTE clear) on an idle bus -> record;
+  status 0xC0000185 (STUCK) -> XIP/JAM did not clear; 0xC0000186 with TOM -> the newly enforced error; otherwise as
+  H1s-2. Any failure -> attended session stays on 0.1.12.4 (EXP2705) instead.
+
+## AUDIO-H1+H2 — attended: plug window, then the first tone (rev 18j)
+Package: the one that passed H1s-3 (0.1.12.5 `drv-audio-pkg-51490df7`), else 0.1.12.4 `drv-audio-pkg-9d879e5b` (EXP2705).
+Boot as H1s-2/H1s-3; gate; install; the start checks of H1s-3 must pass before any operator action.
+
+**HEARING-SAFETY PRECONDITION (from the code of both packages; abort if any check fails):**
+- the mixer is at mute (0x3f = -63 dB) whenever no render stream runs: init writes it (AaHeadphoneMixerMute in
+  AaHeadphoneProbe), render Pause returns to it first (headphone.c, "No other code writes the mixer");
+- it leaves mute only in render Run, after ADMAC data reaches the codec, by a ramp from mute in 3 dB steps every
+  2 ms (HwStart: `MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx), 3u, 2000u)`);
+- the target is `AaHpTargetDb(VolumeDbX100 = -2000, hp_max_db = -20)` = min(user, ceiling) = **-20 dB** (driver.c
+  sets -2000; apple_audio_machine.c AaHpTargetDb clamps to the machine ceiling -20 from config/j313-audio.json;
+  nothing raises it - there is no ACX volume element);
+- the tone tool writes 1 kHz at -20 dBFS (tools/audio/audio_tone.ps1 `0.1 * 32767`): -40 dBFS at the DAC before the
+  Windows endpoint volume, which is set to 50 % beforehand;
+- the speakers cannot sound: SDZ (AP GPIO 181) held low by m1n1, no speaker circuit in the driver;
+- the operator holds the headset a few cm OFF the ear for the first second of the tone and does not wear it before
+  the bench announces the tone (Windows sounds go to the active "Headphones" endpoint once plugged).
+
+**Operator card (timing protocol):** the bench reads the clock with `date`, announces each T at least 2 minutes ahead
+in local (Mac) time, sends the one-minute notice at T-60 s, and executes its own reads at the stated offsets. If the
+bench slips, it announces a new T. Pavel's actions, in order:
+| # | Time | Pavel does | Bench reads at |
+|---|---|---|---|
+| 1 | T1 | plug the 4-pole headset into the jack (do not wear it) | T1+2 s, T1+5 s, T1+10 s |
+| 2 | T1+15 s | unplug it | T1+17 s, T1+20 s |
+| 3 | T2 (>= T1+2 min) | plug the headset again and keep it in your hand, a few cm off the ear | T2+5 s |
+| 4 | T2+60 s | listen: the tone starts at T2+60 s for ~10 s (hold off-ear for the first second) | IRQSTAT around the tone |
+| 5 | T2+75 s | say: audible yes/no, level moderate yes/no, click at start/stop yes/no | - |
+| 6 | T2+90 s | unplug | T2+92 s |
+
+**Expected, plug window (M1 readings are observation only):**
+- T1+2 s: Render "Headphones" DeviceState 0x1 (ACTIVE) - jack polarity correct (500 ms poll + debounce);
+  0x8 at T1+5 s -> inverted tip sense: stop the session, record TSRS_PLUG_STATUS via D0 receipts;
+- Device Parameters HsDetResult 0, HsMic 1, HsDetStatus & 3 = 0 (CTIA) or 1 (OMTP); Capture "Microphone" 0x1 if HsMic
+  1 (observation: HsDetResult 0xC00000B5 or type 2/3 on a known headset -> M1 follow-up, not a stop);
+- after the unplug: both 0x8, HsMic 0; no v963/v964, no stream event, dart_on 0 throughout.
+**Expected, tone (H2):** before T2+60 s "Headphones" is ACTIVE and the default render device; `audio_tone.ps1`
+(arm-task wrapper, interactive session) prints `AUDIO_H2_PLAYED ~10`; tone audible, moderate, no click; v963 about
+100/s only while the tone plays (record the count and window), 0 before and after; v964 0; no PACED/STORM; ModelEvents
+CREATE/PREPARE/RUN/PAUSE/RELEASE/CLEANUP each +1 for render; after it dart_on as the model leaves it (tables kept),
+mixer_muted 1; `CleanupDeferred` 0 or 1 (IRQL answer); speakers silent.
+**Failure classes:** as AUDIO-H2 (silence + PLAYED -> AdmacErrTx/RestoreFailTx; DART fault or SError -> recovery;
+PLAY_FAILED -> stream status). A loud tone or any sound from the speakers: stop the tone (close the app), disable the
+device, remove the package, record - no retry tonight.
+**Removal and rule:** as H1s section 4; MUAUD004 + AppleAudio only on e0b245a2 or 3ed910f0.
+
 ## AUDIO-H1s-2 — start with the I2C controller enabled, unattended (rev 18h)
 - Boot: m1n1 **audplat-fnset 3ed910f0** (= the A1 commits on the reviewed ECAM function-set filter revision; per the m1n1
   line it differs from e0b245a2 only in the two ECAM objects, and its flag-off sibling reproduces e0b245a2) + Mu MUAUD004,
@@ -302,7 +375,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
     smsta_after bit 27 (XEN) set and none of bits 21-25 / 6, wait well under 1 ms (3-4 bytes at 100 kHz ~0.3-0.4 ms),
     rx bit 8 clear (0x42, 0xa8, 0x3x). Then the init/mute/jack transfers (12 recorded).
   - Device started; ModelEvents PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 1, no stream event; dart_on 0.
-  - Endpoints "Headphones" and "Headset Microphone" present, MMDevices DeviceState **0x8 UNPLUGGED** both.
+  - Endpoints Render "Headphones" and Capture "Microphone" (corrected in rev 18j, EXP2705) present, MMDevices DeviceState **0x8 UNPLUGGED** both.
   - IRQSTAT v963 0, v964 0 (v964 is not connected: polled I2C); no PACED/STORM, no DART/SError/HV line; no sound.
 - **Failure split:**
   - 410 / 0xC00000B5 no XEN again: EN not effective (record CTL/REV) - stop the series, m1n1 read-only print next;
