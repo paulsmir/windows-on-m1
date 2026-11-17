@@ -202,11 +202,13 @@ class ManifestTests(unittest.TestCase):
         self.assertNotIn("driver_applesmc_0107", g)
         self.assertEqual(g["driver_applebcmbt"]["validation"]["experiments"], ["EXP2611", "EXP2612", "EXP2613"])
         self.assertIn("pairing candidate", g["driver_applebcmbt_0013"]["validation"]["note"])
-        for name, exp in (("firmware_m1n1_integration_off", "EXP2612"), ("firmware_mu_muint001", "EXP2613")):
-            self.assertEqual(g[name]["validation"]["state"], "validated", name)
-            self.assertEqual(g[name]["validation"]["default"], "off", name)
-            self.assertEqual(g[name]["validation"]["experiments"], [exp])
-            self.assertIn("regression only, inert", g[name]["validation"]["note"])
+        m1n1 = g["firmware_m1n1_integration_off"]["validation"]
+        self.assertEqual((m1n1["state"], m1n1["default"], m1n1["experiments"]), ("validated", "off", ["EXP2612"]))
+        self.assertIn("regression only, inert", m1n1["note"])
+        mu = g["firmware_mu_muint001"]["validation"]
+        self.assertEqual((mu["state"], mu["default"], mu["experiments"]), ("not_validated", "off", ["EXP2613"]))
+        self.assertEqual(mu["note"], "EXP2613 inconclusive: hang at ordered restart, repeat needed")
+        for name in ("firmware_m1n1_integration_off", "firmware_mu_muint001"):
             self.assertNotIn(name, inst.BUNDLE_GROUPS)
 
     def test_missing_group_cannot_list_files(self):

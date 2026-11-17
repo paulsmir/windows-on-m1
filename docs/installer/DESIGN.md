@@ -476,7 +476,7 @@ default-off driver under `drivers/optional/<name>/`; no installer script install
 | driver_applesmc_0104 / _0108 | AppleSmc 0.1.0.4 / 0.1.0.8 (4e3cbc95) | 130049bc… / b53985ff… | none; SMC endpoint not live (EXP2607) | off | none |
 | driver_appleisp | AppleIsp fccc1c07 | — (status missing: no signed build yet) | never on hardware | off | none |
 | firmware_m1n1_integration_off | m1n1 integration/all-flags 628318e7, flags off (macho) | dcf1b9b8… | EXP2612: regression only, inert | off | never |
-| firmware_mu_muint001 | Mu MUINT001 | 40a8d7fd… | EXP2613: regression only, inert | off | never |
+| firmware_mu_muint001 | Mu MUINT001 | 40a8d7fd… | not validated: EXP2613 inconclusive (hang at ordered restart, EL2 abort on a Wi-Fi BAR read), repeat needed | off | never |
 | driver_applekbdbacklight_next | BL-dee0c2e0 | b51ebf5d… | no hardware run | off | none |
 | driver_appleinput_next | AI-068bbbfa | 4075dc0f… | no hardware run | off | none |
 

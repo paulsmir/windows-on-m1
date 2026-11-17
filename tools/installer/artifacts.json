@@ -144,14 +144,14 @@
       "status": "available",
       "purpose": "Firmware candidate: Mu MUINT001 (Wi-Fi Mu + inert SMC0). Never installed by the installer.",
       "provenance": "Mu MUINT001 J313_EFI-muint001.fd (.local/experiments/MUINT001), mu-build-info.json 4a794e3a",
-      "hardware_validation": "EXP2613 INT-0b: regression only, inert",
+      "hardware_validation": "EXP2613 INT-0b inconclusive: inert node appeared correctly, but the boot hung at the ordered guest restart on an EL2 abort of a Wi-Fi BAR read (cause not attributed, one occurrence)",
       "validation": {
-        "state": "validated",
+        "state": "not_validated",
         "experiments": [
           "EXP2613"
         ],
         "default": "off",
-        "note": "regression only, inert"
+        "note": "EXP2613 inconclusive: hang at ordered restart, repeat needed"
       },
       "files": [
         {
