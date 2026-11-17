@@ -12,17 +12,17 @@ Order and boots (one operator-free launcher boot each, recovery = bench pair):
 |---|---|---|---|
 | 1 | AUDIO-A0 | none (read-only proxy script) | 0 (at `Running proxy`, before the M0 launch) |
 | 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 bb538bf3 | 1 |
-| 3 | AUDIO-A1 | m1n1 M0 -> A1 4b9c82d3 | 1 |
+| 3 | AUDIO-A1 | m1n1 M0 -> A1 0f58acd4 | 1 |
 | 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD002 5a4fffc1 (m1n1 A1) | 1 |
 | 5 | AUDIO-H1 | install AppleAudio 0.1.1.0 (90f38450) in the H0 boot, no playback | 0 (live install) |
 | 6 | AUDIO-H2 | play a 10 s 1 kHz -20 dBFS tone (tools/audio/audio_tone.ps1) | 0 (same boot) |
 
 Artifacts (worktree `.local/handoff/night-20261117/`, rev 2; the rev-1 builds af98fc78 /
 MUAUD001 / 1caadb20 in the base checkout's `.local/handoff/night-20261117/` are superseded):
-- m1n1 `drv-audio-m1n1-3075a163/` (branch audio/platform-init 3075a163 on bench 54c329a4; build
+- m1n1 `drv-audio-m1n1-50c0afe7/` (branch audio/platform-init 50c0afe7 on bench 54c329a4; build
   procedure reproduces bench 6a9c2435 bit for bit):
-  - M0 `m1n1-audio-m0-3075a163.macho` bb538bf3e56abfb948b88ce5db73a727f3ee205eff3d9e0005fd01eee29cfcd1
-  - A1 `m1n1-audio-a1-3075a163.macho` 4b9c82d3e3e81fc28a83090172955c6aa085b4d0a03ce82627991a6a14d5ee99
+  - M0 `m1n1-audio-m0-50c0afe7.macho` bb538bf3e56abfb948b88ce5db73a727f3ee205eff3d9e0005fd01eee29cfcd1
+  - A1 `m1n1-audio-a1-50c0afe7.macho` 0f58acd4f06a01fd21f6122dcf829c684ade5ec4b225016acdb222e4384b8485 (A1 also turns DART stream 2 off at entry)
 - Mu `drv-audio-mu-muaud002/`: MUAUD002 `J313_EFI-muaud002.fd`
   5a4fffc114fd152384eee402f1ff2ebacb63bf9392b02b93b573e10c6d469a67 (= MUCPC001 + Device AUDI only)
 - Package `drv-audio-pkg-90f38450/` (AppleAudio 0.1.1.0, driver-owned DART stream 2, signed 35F48BAE,
@@ -34,7 +34,7 @@ MUAUD001 / 1caadb20 in the base checkout's `.local/handoff/night-20261117/` are 
 Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
 (BENCH-M1N1.json); with a package installed first
 `pnputil /disable-device "ACPI\APPL0006\0"` then `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD002 with AppleAudio installed on an m1n1 other than A1 3075a163** (the
+**Never boot MUAUD002 with AppleAudio installed on an m1n1 other than A1 50c0afe7** (the
 driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 
 ---
@@ -60,8 +60,9 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 ## AUDIO-A1 — m1n1 audio platform init
 - WHY: (1) A0 confirmed the nodes; (2) audio blocks need ps_audio_p etc. before any access;
   (3) MCA muxes are set only on the Linux kboot path today (clk.c), not on our HV path.
-- Variable: m1n1 M0 -> A1 4b9c82d3.
-- Expected: `HV: audio platform flags=3 actions=15 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
+- Variable: m1n1 M0 -> A1 0f58acd4.
+- Expected: `HV: audio platform flags=3 actions=16 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
+  failed_mask bit 6 = audio DART locked at entry -> stop here (H2 impossible with this DMA model);
   optional proxy read after A0-style session: PS registers of the gates read "on".
 - Failure: failed_mask != 0 (bit = action index) -> recovery, record which domain; hang -> recovery.
 
