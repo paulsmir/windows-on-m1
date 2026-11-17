@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (built 2026-11-17, NOT yet run)
+# Audio — preregistered run sheets (built 2026-11-17 rev 2, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually
 scheduled: next free EXP id, `date -u`, real m1n1/Mu/package hashes from the
@@ -11,29 +11,31 @@ Order and boots (one operator-free launcher boot each, recovery = bench pair):
 | # | Sheet | Single variable vs previous | Boots |
 |---|---|---|---|
 | 1 | AUDIO-A0 | none (read-only proxy script) | 0 (at `Running proxy`, before the M0 launch) |
-| 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 39eaef6d | 1 |
-| 3 | AUDIO-A1 | m1n1 M0 -> A1 cb012359 | 1 |
-| 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD001 e104c59c (m1n1 A1) | 1 |
-| 5 | AUDIO-H1 | install AppleAudio 1caadb20 in the H0 boot | 0 (live install) |
-| 6 | AUDIO-H2 | m1n1 + driver DART broker (not built yet) | 1 |
+| 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 bb538bf3 | 1 |
+| 3 | AUDIO-A1 | m1n1 M0 -> A1 4b9c82d3 | 1 |
+| 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD002 5a4fffc1 (m1n1 A1) | 1 |
+| 5 | AUDIO-H1 | install AppleAudio 0.1.1.0 (90f38450) in the H0 boot, no playback | 0 (live install) |
+| 6 | AUDIO-H2 | play a 10 s 1 kHz -20 dBFS tone (tools/audio/audio_tone.ps1) | 0 (same boot) |
 
-Artifacts (`/Volumes/pwdev/public_windows/.local/handoff/night-20261117/`):
-- m1n1 (`drv-audio-m1n1/`, branch audio/platform-init af98fc78 on bench 54c329a4; build
+Artifacts (worktree `.local/handoff/night-20261117/`, rev 2; the rev-1 builds af98fc78 /
+MUAUD001 / 1caadb20 in the base checkout's `.local/handoff/night-20261117/` are superseded):
+- m1n1 `drv-audio-m1n1-3075a163/` (branch audio/platform-init 3075a163 on bench 54c329a4; build
   procedure reproduces bench 6a9c2435 bit for bit):
-  - M0 `m1n1-audio-m0-af98fc78.macho` 39eaef6db7485a3b0e928d37ccf9ecd2ff513951a2883afc6dd9578af31ebd27
-  - A1 `m1n1-audio-a1-af98fc78.macho` cb012359788c4af974ea4f2357bec32e21dc5679f8d2355d8ba5b6f62c40ffc5
-- Mu (`drv-audio-mu/`): MUAUD001 `J313_EFI-muaud001.fd` e104c59c4cdccd25ce9082d98b63081bcaf9e42ca3e6421738d18a3869923a57
-  (= MUCPC001 + Device AUDI only; DSDT diff verified)
-- Package (`drv-audio-pkg-1caadb20/`, signed 35F48BAE):
-  AppleAudio.sys ad6b2e466e20776c62ec4e177c19acdd3dcc7d463778eb17b3ced59cb618615b,
-  AppleAudio.inf 50a9551d2a0bc38d1eb51318694b6a18d13d7ba69b89ae2e44851d36daca5124,
-  appleaudio.cat 60a83313e81a1ee47e96525fb8654893648cb2c6ab7b55cbdff2273ce7fa14d6
+  - M0 `m1n1-audio-m0-3075a163.macho` bb538bf3e56abfb948b88ce5db73a727f3ee205eff3d9e0005fd01eee29cfcd1
+  - A1 `m1n1-audio-a1-3075a163.macho` 4b9c82d3e3e81fc28a83090172955c6aa085b4d0a03ce82627991a6a14d5ee99
+- Mu `drv-audio-mu-muaud002/`: MUAUD002 `J313_EFI-muaud002.fd`
+  5a4fffc114fd152384eee402f1ff2ebacb63bf9392b02b93b573e10c6d469a67 (= MUCPC001 + Device AUDI only)
+- Package `drv-audio-pkg-90f38450/` (AppleAudio 0.1.1.0, driver-owned DART stream 2, signed 35F48BAE,
+  Inf2Cat 10_NI_ARM64 0 errors/0 warnings):
+  AppleAudio.sys 2113d18104e5d4d70564192d4cdb9edcf96dc766415f364c7cfa49808f176576,
+  AppleAudio.inf 09223a73ed531d05279d0dacb15031ed661abc4142bb27ccbe5c0cbec0f6a9f0,
+  appleaudio.cat 9769a1cda36f7b3a614b70e1d4e42a18f31ae906b76b571c370449732d61b1c3
 
 Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
 (BENCH-M1N1.json); with a package installed first
 `pnputil /disable-device "ACPI\APPL0006\0"` then `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD001 with the AppleAudio package installed on an m1n1 other than A1** (the
-driver's first I2C access would hit unmapped/unpowered MMIO).
+**Never boot MUAUD002 with AppleAudio installed on an m1n1 other than A1 3075a163** (the
+driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 
 ---
 
@@ -50,7 +52,7 @@ driver's first I2C access would hit unmapped/unpowered MMIO).
 ## AUDIO-M0 — m1n1 holds the speaker SDZ line low
 - WHY: (1) both amps share SDZ = AP GPIO 181; (2) the protection design needs a guard below
   Windows (DESIGN.md 4.2); (3) M0 is inert for everything else (host test: one action).
-- Variable: m1n1 6a9c2435 -> M0 39eaef6d; Mu MUCPC001; packages unchanged.
+- Variable: m1n1 6a9c2435 -> M0 bb538bf3; Mu MUCPC001; packages unchanged.
 - Expected: log `HV: audio platform flags=1 actions=1 failed_mask=0x0 SDZ(pin 181)=0`; Windows,
   SSH, input, GPU as before; post-exp-gate PASS.
 - Failure: missing/other log line, boot change or perf drop > 2 % -> recovery bench pair.
@@ -58,27 +60,36 @@ driver's first I2C access would hit unmapped/unpowered MMIO).
 ## AUDIO-A1 — m1n1 audio platform init
 - WHY: (1) A0 confirmed the nodes; (2) audio blocks need ps_audio_p etc. before any access;
   (3) MCA muxes are set only on the Linux kboot path today (clk.c), not on our HV path.
-- Variable: m1n1 M0 -> A1 cb012359.
-- Expected: `HV: audio platform flags=3 actions=14 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
+- Variable: m1n1 M0 -> A1 4b9c82d3.
+- Expected: `HV: audio platform flags=3 actions=15 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
   optional proxy read after A0-style session: PS registers of the gates read "on".
 - Failure: failed_mask != 0 (bit = action index) -> recovery, record which domain; hang -> recovery.
 
 ## AUDIO-H0 — ACPI device only
-- WHY: (1) MUAUD001 differs from MUCPC001 only by Device AUDI (iasl diff); (2) AUDI memory does not
+- WHY: (1) MUAUD002 differs from MUCPC001 only by Device AUDI (iasl diff); (2) AUDI memory does not
   overlap APPL0001's ranges; (3) no driver binds APPL0006 yet.
-- Variable: Mu MUCPC001 -> MUAUD001 (m1n1 A1).
+- Variable: Mu MUCPC001 -> MUAUD002 (m1n1 A1).
 - Expected: `ACPI\APPL0006\0` present, Code 28; `pnputil /enum-devices` otherwise identical.
 - Failure: resource conflict / boot change -> MUCPC001.
 
-## AUDIO-H1 — AppleAudio installed (DMA broker closed)
-- WHY: (1) H0 passed; (2) driver fails closed on any `_CRS`/AMID deviation and cannot start DMA
-  without the broker; (3) probe only reads DEVID and writes the codec init/mute plan.
-- Variable: install package 1caadb20 (live, in the H0 boot).
-- Expected: device started (no problem code), endpoint "Headphones" listed; playing a sound
-  fails cleanly (no audio, no bugcheck); setupapi shows the signed package.
-- Failure: Code 10/31 -> setupapi.dev.log + `Get-PnpDeviceProperty` problem status; bugcheck ->
-  dump first, then recovery (disable devnode, delete driver).
+## AUDIO-H1 — AppleAudio 0.1.1.0 installed, no playback
+- WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
+  buffer outside identity RAM; (3) start only reads the codec DEVID and writes the init/mute plan; no
+  DMA happens before a stream runs.
+- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 90f38450), live in the H0 boot.
+- Expected: `ACPI\APPL0006\0` started (no problem code), endpoint "Headphones" listed (Get-PnpDevice
+  -Class AudioEndpoint); m1n1 log silent (no DART/SError lines).
+- Failure: Code 10 -> setupapi.dev.log + problem status (codec DEVID mismatch / I2C timeout / AMID);
+  bugcheck -> dump first, then recovery.
 
-## AUDIO-H2 — first sound on headphones (needs M5 broker, not built)
-- Expected: 10 s 1 kHz tone at -20 dBFS on wired headphones at 20 % volume; ADMAC IRQ ~100/s;
-  speakers silent (SDZ low). Sheet completed when the broker artifacts exist.
+## AUDIO-H2 — first sound on wired headphones
+- WHY: (1) H1 passed (device + endpoint up); (2) DART stream 2 encodings and enable plan match m1n1
+  dart.c (host oracle); (3) MCA/NCO/ADMAC/CS42L83 plans match the Asahi sequences (host tests).
+- Variable: run `tools/audio/audio_tone.ps1` in the interactive user session (arm-task wrapper);
+  wired headphones plugged in by the operator BEFORE the run, Windows volume <= 20 %.
+- Expected: `AUDIO_H2_PLAYED ~10`, tone audible in the headphones; device still Started; speakers
+  silent (SDZ low, no speaker path).
+- Failure classes: silence + PLAYED -> dump MCA/NCO/ADMAC registers (debug follow-up); DART fault or
+  SError in the m1n1 log -> DART not ownable (locked or other stream state) -> recovery, record;
+  PLAY_FAILED -> stream creation status from the ACX trace.
+- Operator action: plug wired headphones, report audibility (one sentence).
