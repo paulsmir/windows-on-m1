@@ -64,6 +64,19 @@ class AppleAudioCoreTests(unittest.TestCase):
             states = int(re.search(r"model states (\d+)", out.stdout).group(1))
             self.assertGreater(states, 1000)
 
+    def test_speaker_model_exhaustive(self):
+        # Speaker stage 3: BFS over every reachable state of the speaker model x every event
+        # x failure patterns, invariants S1-S7 (apple_audio_spk_model_test.c): SDZ low or the
+        # amp volume at the lock floor unless fresh sense data and a valid model exist.
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_spk_model_test.c", "spk")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_model_test: ok", out.stdout)
+            m = re.search(r"spk model states (\d+) transitions (\d+) open (\d+) fault (\d+) disabled (\d+)", out.stdout)
+            self.assertGreater(int(m.group(1)), 100)
+            for g in (3, 4, 5):
+                self.assertGreater(int(m.group(g)), 0)
+
     def test_min_gain_constant_matches_equation(self):
         # -11.787 dB, rounded toward more attenuation to -11.79 dB (-1179 cdB).
         self.assertAlmostEqual(min_gain_db(), -11.7865, places=3)
