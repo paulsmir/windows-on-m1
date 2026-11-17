@@ -62,9 +62,88 @@ static void test_scb_authorize(void)
     assert(bcm_sta_info_flags(b, 16, &f, &ver, &len) == 1 && f == 0x18u && !(f & BCM_STA_AUTHO));
 }
 
+/* 0.1.63.0: production port authorization (EXP2700 X0: AUTHO never set with the host
+ * supplicant; EXP2701 C5: 121 sets AUTHO and the associated scan stays CLEAN).  Exhaustive
+ * over every event sequence of length 1..6, enabled 0/1, against the contract:
+ *  - nothing happens with the machine disabled;
+ *  - SEND_AUTH only in an association: at ASSOC_OPEN, or for a secured one once both keys
+ *    are in; at most twice per association (one retry), never after AUTH_OK;
+ *  - SEND_DEAUTH only at DISASSOC and only after an AUTH_OK of the same association;
+ *  - FALLBACK exactly when the second send of the association fails;
+ *  - a key after AUTH_OK (rekey) or any result outside a pending send changes nothing. */
+static void test_scb_machine(void)
+{
+    static const uint32_t evs[7] = {BCM_SCBE_ASSOC_OPEN, BCM_SCBE_ASSOC_SECURE, BCM_SCBE_KEY_PTK, BCM_SCBE_KEY_GTK,
+                                    BCM_SCBE_AUTH_OK, BCM_SCBE_AUTH_FAIL, BCM_SCBE_DISASSOC};
+    uint32_t len, code, en, total = 0;
+    for (en = 0; en < 2; en++)
+        for (len = 1; len <= 6; len++) {
+            uint32_t n = 1, i;
+            for (i = 0; i < len; i++)
+                n *= 7u;
+            for (code = 0; code < n; code++) {
+                bcm_scb m;
+                uint32_t c = code, k;
+                /* reference bookkeeping of the contract */
+                int inassoc = 0, secure = 0, p = 0, g = 0, sends = 0, pending = 0, authed = 0, fails = 0;
+                bcm_scb_init(&m, en);
+                for (k = 0; k < len; k++) {
+                    uint32_t ev = evs[c % 7u], a;
+                    c /= 7u;
+                    a = bcm_scb_event(&m, ev);
+                    if (!en) {
+                        assert(a == 0);
+                        continue;
+                    }
+                    switch (ev) {
+                    case BCM_SCBE_ASSOC_OPEN:
+                    case BCM_SCBE_ASSOC_SECURE:
+                        inassoc = 1; secure = ev == BCM_SCBE_ASSOC_SECURE; p = g = sends = authed = fails = 0;
+                        pending = !secure;
+                        assert(a == (secure ? 0u : BCM_SCBA_SEND_AUTH));
+                        sends = secure ? 0 : 1;
+                        break;
+                    case BCM_SCBE_KEY_PTK:
+                    case BCM_SCBE_KEY_GTK: {
+                        int due;
+                        if (ev == BCM_SCBE_KEY_PTK) p = 1; else g = 1;
+                        due = inassoc && secure && p && g && sends == 0 && !authed && fails == 0;
+                        assert(a == (due ? BCM_SCBA_SEND_AUTH : 0u));
+                        if (due) { sends = 1; pending = 1; }
+                        break;
+                    }
+                    case BCM_SCBE_AUTH_OK:
+                        if (pending) { assert(a == 0); pending = 0; authed = 1; }
+                        else assert(a == 0);
+                        break;
+                    case BCM_SCBE_AUTH_FAIL:
+                        if (pending) {
+                            fails++;
+                            if (sends < 2) { assert(a == BCM_SCBA_SEND_AUTH); sends++; }
+                            else { assert(a == BCM_SCBA_FALLBACK); pending = 0; }
+                        } else {
+                            assert(a == 0);
+                        }
+                        break;
+                    case BCM_SCBE_DISASSOC:
+                        assert(a == (authed ? BCM_SCBA_SEND_DEAUTH : 0u));
+                        inassoc = 0; p = g = sends = pending = authed = fails = 0;
+                        break;
+                    default:
+                        assert(0);
+                    }
+                    assert(m.authorized == (uint32_t)authed);
+                }
+                total++;
+            }
+        }
+    assert(total == 2u * (7u + 49u + 343u + 2401u + 16807u + 117649u));
+}
+
 int main(void)
 {
     test_scb_authorize();
+    test_scb_machine();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];

@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 62u
+#define WLAN_VERSION 63u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -265,6 +265,8 @@ typedef struct WLAN_CONTEXT {
      * peer's sta_info flags at association / keys / after each scan ([point][flags, ver, len,
      * fw]; flags 0xffffffff = no answer) */
     ULONG VarScbAuthorize, ScbKeyP, ScbKeyG, ScbSent;
+    bcm_scb Scb;                          /* 0.1.63.0: production machine (bcm_scb_event) */
+    ULONG ScbFallback;                    /* 0.1.63.0: authorize failed twice -> scan-end re-create */
     volatile LONG ScbAuthN, ScbAuthStatus, ScbAuthFw, ScbDeauthN, ScbDeauthStatus, ScbDeauthFw;
     ULONG StaInfo[3][4];
     volatile LONG StaInfoScanN;
@@ -870,6 +872,9 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"ScbDeauthSent", (ULONG)InterlockedCompareExchange(&w->ScbDeauthN, 0, 0));
     BcmWriteReceipt(Device, L"ScbDeauthStatus", (ULONG)InterlockedCompareExchange(&w->ScbDeauthStatus, 0, 0));
     BcmWriteReceipt(Device, L"ScbDeauthFw", (ULONG)InterlockedCompareExchange(&w->ScbDeauthFw, 0, 0));
+    BcmWriteReceipt(Device, L"ScbAuthorized", w->Scb.authorized);      /* 0.1.63.0 */
+    BcmWriteReceipt(Device, L"ScbAuthTries", w->Scb.sends);
+    BcmWriteReceipt(Device, L"ScbFallback", w->ScbFallback);
     BcmWriteReceipt(Device, L"StaInfoAssoc", w->StaInfo[0][0]);
     BcmWriteReceipt(Device, L"StaInfoKeys", w->StaInfo[1][0]);
     BcmWriteReceipt(Device, L"StaInfoScan", w->StaInfo[2][0]);
@@ -1216,6 +1221,22 @@ static VOID WlanSetLink(_In_opt_ NETADAPTER Adapter, _In_ BOOLEAN Connected, _In
     InterlockedIncrement(&w->LinkSets);
 }
 
+static ULONG WlanReadVar(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Max);
+/* 0.1.63.0: as WlanReadVar, but an absent value reads Default */
+static ULONG WlanReadVarOr(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = Default;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return Default;
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > Max)
+        v = Default;
+    WdfRegistryClose(key);
+    return v;
+}
+
 /* 0.1.60.0, PASSIVE (worker): the AP's sta_info flags (brcmfmac BRCMF_STA_*: AUTHO 0x20,
  * AUTHE 0x8, ASSOC 0x10, WME 0x2) at Point 0 association, 1 keys, 2 after a scan; no key */
 static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
@@ -1236,6 +1257,43 @@ static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
         InterlockedIncrement(&w->StaInfoScanN);
 }
 
+/* 0.1.63.0, PASSIVE (worker): carry out the port-authorization machine's actions.  An
+ * authorize counts as accepted when the ioctl succeeded and the peer's sta_info does not deny
+ * AUTHO (an unreadable sta_info does not deny); one retry, then the fallback. */
+static VOID WlanScbRun(_In_ WDFDEVICE Device, _In_ ULONG Actions)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    ULONG a = Actions, guard;
+    for (guard = 0; guard < 4 && a; guard++) {
+        ULONG next = 0;
+        if (a & BCM_SCBA_SEND_DEAUTH) {
+            LONG dfw = 0;
+            NTSTATUS ds = BcmBusScbAuthorize(bus, w->Bssid, FALSE, &dfw);
+            InterlockedIncrement(&w->ScbDeauthN);
+            InterlockedExchange(&w->ScbDeauthStatus, (LONG)ds);
+            InterlockedExchange(&w->ScbDeauthFw, dfw);
+        }
+        if (a & BCM_SCBA_FALLBACK)
+            w->ScbFallback = 1;
+        if (a & BCM_SCBA_SEND_AUTH) {
+            LONG afw = 0;
+            ULONG f = 0, v = 0, l = 0;
+            LONG sfw = 0;
+            NTSTATUS as = BcmBusScbAuthorize(bus, w->Bssid, TRUE, &afw);
+            BOOLEAN ok = as == STATUS_SUCCESS && afw == 0;
+            w->ScbSent = 1;
+            InterlockedIncrement(&w->ScbAuthN);
+            InterlockedExchange(&w->ScbAuthStatus, (LONG)as);
+            InterlockedExchange(&w->ScbAuthFw, afw);
+            if (ok && BcmBusStaInfo(bus, w->Bssid, &f, &v, &l, &sfw) && !(f & BCM_STA_AUTHO))
+                ok = FALSE;                                  /* the firmware says not authorized */
+            next = bcm_scb_event(&w->Scb, ok ? BCM_SCBE_AUTH_OK : BCM_SCBE_AUTH_FAIL);
+        }
+        a = next;
+    }
+}
+
 /* PASSIVE: remove the peer's state (W5 note 2): keys, flowrings, the TX gate */
 static VOID WlanDropPeer(_In_ WDFDEVICE Device)
 {
@@ -1247,14 +1305,9 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     InterlockedExchange(&w->Associated, 0);
     WlanSetLink(w->Adapter, FALSE, w);
     WlanRxFlushPending(Device);
-    if (bcm_scb_deauth_due(w->ScbSent)) {
-        /* 0.1.60.0: as brcmfmac when the port is cleared (wpa_supplicant at DISCONNECTED) */
-        LONG dfw = 0;
-        NTSTATUS ds = BcmBusScbAuthorize(bus, w->Bssid, FALSE, &dfw);
-        InterlockedIncrement(&w->ScbDeauthN);
-        InterlockedExchange(&w->ScbDeauthStatus, (LONG)ds);
-        InterlockedExchange(&w->ScbDeauthFw, dfw);
-    }
+    /* 0.1.63.0: as brcmfmac when the port is cleared (wpa_supplicant at DISCONNECTED):
+     * deauthorize after an accepted authorize of this association */
+    WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_DISASSOC));
     w->ScbSent = w->ScbKeyP = w->ScbKeyG = 0;
     if (BcmBusCountryApplied(bus)) {
         /* 0.1.21.0: every caller runs after the disassociation, so the firmware has already
@@ -1639,11 +1692,16 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             WlanSetLink(w->Adapter, TRUE, w);                   /* media connected, then TX gate */
             InterlockedExchange(&w->Associated, 1);            /* W4 TX gate (W3 still applies) */
             WlanRxKick(w);                                      /* held EAPOL, after the result */
-            /* 0.1.60.0: per association - the key, the key state, the peer's flags now */
-            w->VarScbAuthorize = WlanReadVar(Device, L"ScbAuthorize", 1);
+            /* 0.1.60.0: per association - the key, the key state, the peer's flags now.
+             * 0.1.63.0: ScbAuthorize on by default (device key 0 = off); an open association
+             * is authorized here, a secured one once both keys are in */
+            w->VarScbAuthorize = WlanReadVarOr(Device, L"ScbAuthorize", 1, 1);
             w->ScbSent = w->ScbKeyP = w->ScbKeyG = 0;
+            w->ScbFallback = 0;
             RtlFillMemory(w->StaInfo, sizeof(w->StaInfo), 0xff);
             WlanStaInfoRead(Device, 0);
+            bcm_scb_init(&w->Scb, w->VarScbAuthorize);
+            WlanScbRun(Device, bcm_scb_event(&w->Scb, c->Psk ? BCM_SCBE_ASSOC_SECURE : BCM_SCBE_ASSOC_OPEN));
             InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
             done = NDIS_STATUS_SUCCESS;
             break;
@@ -1729,15 +1787,9 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                     w->ScbKeyP = 1;
                 else
                     w->ScbKeyG = 1;
+                /* 0.1.63.0: the machine authorizes once both are in; a rekey does nothing */
+                WlanScbRun(Device, bcm_scb_event(&w->Scb, k->K[i].HasPeer ? BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK));
             }
-        }
-        if (bcm_scb_auth_due(w->VarScbAuthorize, w->ScbKeyP, w->ScbKeyG, w->ScbSent)) {
-            LONG afw = 0;
-            NTSTATUS as = BcmBusScbAuthorize(bus, w->Bssid, TRUE, &afw);
-            w->ScbSent = 1;
-            InterlockedIncrement(&w->ScbAuthN);
-            InterlockedExchange(&w->ScbAuthStatus, (LONG)as);
-            InterlockedExchange(&w->ScbAuthFw, afw);
         }
         if (!before && w->ScbKeyP && w->ScbKeyG)
             WlanStaInfoRead(Device, 1);
@@ -1959,7 +2011,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */
-            if (assoc0 && w->VarRecreateAtScanEnd == 1 &&
+            if (assoc0 && (w->VarRecreateAtScanEnd == 1 || w->ScbFallback) &&
                 InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
                 BcmBusScanRingFrozenToFinal(bus)) {
                 /* 0.1.54.0 WORKAROUND (not a fix): re-create the station flowring once, here,
@@ -2939,7 +2991,7 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
          * goes to the worker (flow delete waits: PASSIVE, serialised with the tasks) */
         if (BcmBusLiveTick(device, bus)) {
             w->VarStallRecover = WlanReadVar(device, L"StallRecover", 1);
-            if (w->VarRecreateAtScanEnd == 1 && InterlockedCompareExchange(&bus->ScanActive, 0, 0)) {
+            if ((w->VarRecreateAtScanEnd == 1 || w->ScbFallback) && InterlockedCompareExchange(&bus->ScanActive, 0, 0)) {
                 /* 0.1.54.0 workaround: no mid-scan re-create; the scan end does it once */
                 InterlockedIncrement(&w->StallRecoverSuppressedInScan);
             } else if (w->VarStallRecover == 1 &&

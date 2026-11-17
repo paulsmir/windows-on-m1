@@ -262,4 +262,20 @@ int bcm_scb_deauth_due(uint32_t sent);
  * brcmf_sta_info_le is not packed).  Returns 1 with the fields when len >= 12, else 0. */
 int bcm_sta_info_flags(const uint8_t *b, uint32_t n, uint32_t *flags, uint32_t *ver, uint32_t *len);
 
+/* 0.1.63.0: production port authorization per association (EXP2700/EXP2701).  Events from
+ * the miniport; actions back.  A secured association authorizes once both keys are in, an
+ * open one at the association (brcmfmac: wpa_supplicant reaches COMPLETED at once).  One
+ * retry; a second failure asks for the fallback (the scan-end ring re-create).  A rekey or a
+ * result outside a pending send changes nothing; the deauthorize goes out at the
+ * disassociation only after an accepted authorize.  The caller reports AUTH_OK only when the
+ * ioctl succeeded and the peer's sta_info does not deny AUTHO. */
+enum { BCM_SCBE_ASSOC_OPEN = 1u, BCM_SCBE_ASSOC_SECURE = 2u, BCM_SCBE_KEY_PTK = 3u, BCM_SCBE_KEY_GTK = 4u,
+       BCM_SCBE_AUTH_OK = 5u, BCM_SCBE_AUTH_FAIL = 6u, BCM_SCBE_DISASSOC = 7u };
+enum { BCM_SCBA_SEND_AUTH = 1u, BCM_SCBA_SEND_DEAUTH = 2u, BCM_SCBA_FALLBACK = 4u };
+typedef struct bcm_scb {
+    uint32_t enabled, inassoc, secure, ptk, gtk, sends, pending, authorized, fallback;
+} bcm_scb;
+void bcm_scb_init(bcm_scb *m, uint32_t enabled);
+uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev);
+
 #endif

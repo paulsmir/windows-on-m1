@@ -577,3 +577,62 @@ int bcm_sta_info_flags(const uint8_t *b, uint32_t n, uint32_t *flags, uint32_t *
     *flags = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
     return 1;
 }
+
+void bcm_scb_init(bcm_scb *m, uint32_t enabled)
+{
+    m->enabled = enabled ? 1u : 0u;
+    m->inassoc = m->secure = m->ptk = m->gtk = m->sends = m->pending = m->authorized = m->fallback = 0;
+}
+
+uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
+{
+    if (!m->enabled)
+        return 0;
+    switch (ev) {
+    case BCM_SCBE_ASSOC_OPEN:
+    case BCM_SCBE_ASSOC_SECURE:
+        bcm_scb_init(m, 1);
+        m->inassoc = 1;
+        m->secure = ev == BCM_SCBE_ASSOC_SECURE;
+        if (m->secure)
+            return 0;
+        m->sends = 1;
+        m->pending = 1;
+        return BCM_SCBA_SEND_AUTH;
+    case BCM_SCBE_KEY_PTK:
+    case BCM_SCBE_KEY_GTK:
+        if (ev == BCM_SCBE_KEY_PTK)
+            m->ptk = 1;
+        else
+            m->gtk = 1;
+        if (m->inassoc && m->secure && m->ptk && m->gtk && m->sends == 0 && !m->authorized && !m->fallback) {
+            m->sends = 1;
+            m->pending = 1;
+            return BCM_SCBA_SEND_AUTH;
+        }
+        return 0;
+    case BCM_SCBE_AUTH_OK:
+        if (m->pending) {
+            m->pending = 0;
+            m->authorized = 1;
+        }
+        return 0;
+    case BCM_SCBE_AUTH_FAIL:
+        if (!m->pending)
+            return 0;
+        if (m->sends < 2u) {
+            m->sends++;
+            return BCM_SCBA_SEND_AUTH;
+        }
+        m->pending = 0;
+        m->fallback = 1;
+        return BCM_SCBA_FALLBACK;
+    case BCM_SCBE_DISASSOC: {
+        uint32_t a = m->authorized ? BCM_SCBA_SEND_DEAUTH : 0u;
+        bcm_scb_init(m, 1);
+        return a;
+    }
+    default:
+        return 0;
+    }
+}

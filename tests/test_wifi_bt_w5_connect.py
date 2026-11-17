@@ -1068,24 +1068,38 @@ class W5Connect(unittest.TestCase):
         self.assertIn('L"WlanSelfScans"', MP)
 
     def test_scb_authorize_and_sta_info_0160(self):
-        # 0.1.60.0: brcmfmac (cfg80211.c brcmf_cfg80211_change_station) sends ioctl 121 with
-        # the peer address when the host supplicant authorizes the port and 122 when it is
-        # cleared; we sent neither.  WDI gives no port-authorized signal: both keys of the
-        # association are the trigger.  Device key ScbAuthorize (default 0), read at association.
+        # 0.1.60.0 / 0.1.63.0: brcmfmac (cfg80211.c brcmf_cfg80211_change_station) sends ioctl
+        # 121 with the peer address when the host supplicant authorizes the port and 122 when it
+        # is cleared.  WDI gives no port-authorized signal: both keys are the trigger.
         self.assertIn("return BcmIoctl(Ctx, Authorize ? BCM_C_SET_SCB_AUTHORIZE : BCM_C_SET_SCB_DEAUTHORIZE, mac, 6, NULL, 0, Fw, &rl);", BUS)
         self.assertIn('bcm_iovar_build(io, sizeof(io), "sta_info", param, sizeof(param));', BUS)
-        conn = MP[MP.index("InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);\n            WlanSetLink(w->Adapter, TRUE, w);"):]
-        self.assertLess(conn.index('w->VarScbAuthorize = WlanReadVar(Device, L"ScbAuthorize", 1);'), conn.index("WlanStaInfoRead(Device, 0);"))
-        keys = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
-        self.assertLess(keys.index("BcmBusSetKey(bus, kb, &fw)"), keys.index("bcm_scb_auth_due(w->VarScbAuthorize, w->ScbKeyP, w->ScbKeyG, w->ScbSent)"))
-        self.assertLess(keys.index("bcm_scb_auth_due("), keys.index("WlanCompleteM3(Work->Request, st);"))
-        self.assertIn("BcmBusScbAuthorize(bus, w->Bssid, TRUE, &afw);", keys)
-        drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
-        self.assertLess(drop.index("if (bcm_scb_deauth_due(w->ScbSent)) {"), drop.index("BcmBusDeleteFlows(bus);"))
-        self.assertIn("BcmBusScbAuthorize(bus, w->Bssid, FALSE, &dfw);", drop)
         self.assertIn("WlanStaInfoRead(device, 2);", MP)
         for r in ("WlanVarScbAuthorize", "ScbAuthSent", "ScbAuthStatus", "ScbAuthFw", "ScbDeauthSent", "StaInfoAssoc",
                   "StaInfoKeys", "StaInfoScan", "StaInfoScanN", "StaInfoRaw"):
+            self.assertIn(f'L"{r}"', MP)
+
+    def test_scb_production_0163(self):
+        # 0.1.63.0 (EXP2700 X0 AUTHO never set; EXP2701 C5 authorize -> CLEAN): on by default
+        # (device key ScbAuthorize 0 = off); open association authorized at the association,
+        # secured once both keys are in (machine bcm_scb_event, host-tested exhaustively); a
+        # rekey does nothing; deauthorize at disassociation after an accepted authorize; an
+        # authorize counts only when sta_info does not deny AUTHO; two failures -> fallback =
+        # the scan-end flowring re-create.
+        conn = MP[MP.index("InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);\n            WlanSetLink(w->Adapter, TRUE, w);"):]
+        conn = conn[:conn.index("break;")]
+        self.assertIn('w->VarScbAuthorize = WlanReadVarOr(Device, L"ScbAuthorize", 1, 1);', conn)
+        self.assertIn("bcm_scb_event(&w->Scb, c->Psk ? BCM_SCBE_ASSOC_SECURE : BCM_SCBE_ASSOC_OPEN)", conn)
+        keys = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
+        self.assertLess(keys.index("BcmBusSetKey(bus, kb, &fw)"), keys.index("BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK"))
+        self.assertLess(keys.index("BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK"), keys.index("WlanCompleteM3(Work->Request, st);"))
+        drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
+        self.assertLess(drop.index("bcm_scb_event(&w->Scb, BCM_SCBE_DISASSOC)"), drop.index("BcmBusDeleteFlows(bus);"))
+        run = body(MP, "static VOID WlanScbRun(_In_ WDFDEVICE Device, _In_ ULONG Actions)\n{")
+        self.assertIn("!(f & BCM_STA_AUTHO)", run)
+        self.assertIn("bcm_scb_event(&w->Scb, ok ? BCM_SCBE_AUTH_OK : BCM_SCBE_AUTH_FAIL)", run)
+        self.assertIn("w->ScbFallback = 1;", run)
+        self.assertIn("(w->VarRecreateAtScanEnd == 1 || w->ScbFallback) &&", MP)
+        for r in ("ScbAuthorized", "ScbAuthTries", "ScbFallback"):
             self.assertIn(f'L"{r}"', MP)
 
     def test_host_trap_word_is_mailbox_data_0161(self):
