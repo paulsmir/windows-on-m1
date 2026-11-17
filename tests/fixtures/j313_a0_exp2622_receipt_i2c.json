@@ -1,0 +1,85 @@
+{
+ "source": "EXP2622 bench receipt .local/experiments/EXP2622-audio-a0/a0.json (A0 rev 3, sha256 17660ad55d52a0cce8b712e9651ac2196c194b3c39d76d8aaf7c49d3f6ae9aa3), 2026-11-17; only the i2c children and the verdict kept",
+ "tool": "audio_a0_inventory rev 3",
+ "i2c_children": {
+  "i2c1": [
+   {
+    "path": "/arm-io/i2c1/audio-tas5770L-spkr-l",
+    "addr": 10737418240049,
+    "functions": {
+     "function-reset": {
+      "args": [
+       181,
+       65537
+      ],
+      "name": "GPIO",
+      "phandle": 106
+     }
+    }
+   }
+  ],
+  "i2c3": [
+   {
+    "path": "/arm-io/i2c3/audio-codec-output",
+    "addr": 10737418240072,
+    "functions": {
+     "function-codecinput_active": {
+      "args": [
+       1885957683
+      ],
+      "name": "i2sR",
+      "phandle": 236
+     },
+     "function-codecinput_master": {
+      "args": [
+       1634742883
+      ],
+      "name": "AUD1",
+      "phandle": 247
+     },
+     "function-reset": {
+      "args": [
+       11,
+       1
+      ],
+      "name": "GPIO",
+      "phandle": 108
+     }
+    }
+   },
+   {
+    "path": "/arm-io/i2c3/audio-tas5770L-spkr-r",
+    "addr": 10737418240052,
+    "functions": {}
+   }
+  ]
+ },
+ "gpio_controllers": {
+  "/arm-io/gpio": {
+   "phandle": 106,
+   "present": true,
+   "reg": [
+    [
+     "0x23c100000",
+     "0x100000"
+    ]
+   ]
+  },
+  "/arm-io/nub-gpio": {
+   "phandle": 108,
+   "present": true,
+   "reg": [
+    [
+     "0x23d1f0000",
+     "0x4000"
+    ]
+   ]
+  }
+ },
+ "verdict": [
+  "amp Left: no node at i2c1@0x31",
+  "amp Right: no node at i2c3@0x34",
+  "SDZ: AP-GPIO pin(s) declared by the amp nodes [] != contract 181 (per amp: {})",
+  "codec reset: no codec node at i2c3@0x48"
+ ]
+}

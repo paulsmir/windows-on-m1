@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checkpoint AUDIO-A0 rev 4: read-only audio inventory through the m1n1 proxy.
+"""Checkpoint AUDIO-A0 rev 5: read-only audio inventory through the m1n1 proxy.
 
 A0 must prove from the LIVE machine every constant the m1n1 M0/A1 plan then writes without
 looking (bench review 2026-11-17). Each constant has one comparison row in ``compare``, and a
@@ -20,6 +20,9 @@ missing property is a mismatch, never a pass:
     /arm-io/dart-sio whose reg is the contract stream (J313: mapper-admac, reg [2]), and no other
     node's iommu-parent names that mapper;
   - audio-DART sharing.
+
+I2C children are matched by address, decoded by the reg cell layout (bus #size-cells 3 -> one
+address cell, see _i2c_reg); the receipt records each child's path, raw reg bytes and cells.
 
 Read-only:
   - it reads the ADT and the PMGR PS registers only (PMGR is always powered; no audio MMIO);
@@ -118,18 +121,46 @@ def _function(v):
         return {"raw": repr(v)[:200]}
 
 
-def _i2c_addr(node):
-    """I2C child address.  The live J313 ADT gives i2c children an 8-byte reg <addr, 0x9c4>,
-    which adt.py decodes as one Int64ul (0x9c400000031); the address is the first u32."""
-    for name in ("reg", "i2c-address"):
-        v = node._properties.get(name)
-        if isinstance(v, int):
-            return v & 0xffffffff
-        if isinstance(v, (list, tuple)) and v and isinstance(v[0], int):
-            return v[0] & 0xffffffff
-        if isinstance(v, (bytes, bytearray)) and len(v) >= 4:
-            return int.from_bytes(v[:4], "little")
-    return None
+def _raw_prop(node, name):
+    """Exact property bytes: adt.py keeps the construct type it parsed each property with
+    (node._types[name] = (type, is_template)); building the decoded value with it gives the
+    original bytes (adt.py asserts that round trip itself).  None if not reconstructible."""
+    v = node._properties.get(name)
+    if v is None:
+        return None
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v)
+    t = (getattr(node, "_types", None) or {}).get(name, (None,))[0]
+    if t is None:
+        return None
+    try:
+        return bytes(t.build(v))
+    except Exception:
+        return None
+
+
+def _i2c_reg(node, bus_size_cells):
+    """I2C child reg decoded by its cell layout.
+
+    Live J313 ADT: the bus nodes (/arm-io/i2c*) carry #size-cells = 3 and no #address-cells; each
+    child's reg is 16 bytes = 4 u32 cells [addr, 0x9c4, 0, 0].  So the address part is
+    4 - #size-cells = 1 cell (the 7-bit I2C address: 0x31, 0x34, 0x48 here, the Asahi DT values),
+    and the 3-cell "size" part is [0x9c4, 0, 0] on every i2c child (2500; its meaning is not
+    defined by any source on hand and A0 does not use it).  adt.py has no cell-aware rule for these
+    nodes (the parent has no "ranges"), so it decodes the 16 bytes with its generic ADT2Tuple
+    fallback as two Int64ul, [0x9c400000031, 0]; using that first word as the address was the
+    EXP2622 defect.  Returns (addr or None, record)."""
+    raw = _raw_prop(node, "reg")
+    rec = {"reg_raw": raw.hex() if raw is not None else None, "reg_cells": None,
+           "bus_size_cells": bus_size_cells, "address_cells": None}
+    if raw is None or len(raw) % 4 or not isinstance(bus_size_cells, int):
+        return None, rec
+    cells = [int.from_bytes(raw[i:i + 4], "little") for i in range(0, len(raw), 4)]
+    rec["reg_cells"] = [_hex(c) for c in cells]
+    rec["address_cells"] = len(cells) - bus_size_cells
+    if rec["address_cells"] != 1:
+        return None, rec
+    return cells[0], rec
 
 
 def collect(u, p):
@@ -137,7 +168,7 @@ def collect(u, p):
     dt = u.adt
     pmgr = dt["/arm-io/pmgr"]
     dev_by_id = {dt.pmgr_dev_get_id(d): d for d in pmgr.devices}
-    inv = {"tool": "audio_a0_inventory rev 4",
+    inv = {"tool": "audio_a0_inventory rev 5",
            # dt is proxyutils.LazyADT: item/attribute access only (no iteration); the root's
            # properties via _properties (dt["/"] would look up a child named "").
            "target_type": dt._properties.get("target-type"),
@@ -184,9 +215,11 @@ def collect(u, p):
         except KeyError:
             inv["i2c_children"][bus] = children
             continue
+        bus_size_cells = busnode._properties.get("#size-cells")
         for child in busnode:
+            addr, reg_rec = _i2c_reg(child, bus_size_cells)
             children.append({
-                "path": _npath(child), "addr": _i2c_addr(child),
+                "path": _npath(child), "addr": addr, "reg": reg_rec,
                 "compatible": list(getattr(child, "compatible", []) or []),
                 "functions": {k: _function(v) for k, v in child._properties.items() if k.startswith("function-")},
                 "interrupts": list(getattr(child, "interrupts", []) or []),

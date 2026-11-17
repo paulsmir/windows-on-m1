@@ -70,9 +70,9 @@ class FakeNode:
     _path reads '/device-tree/arm-io/...'), item lookup that strips leading '/' and splits,
     attribute access with '_' -> '-', iteration over children, get_reg(idx)."""
 
-    def __init__(self, name, props=None, children=(), regs=(), parent_path="/"):
+    def __init__(self, name, props=None, children=(), regs=(), parent_path="/", types=None):
         self.__dict__.update(name=name, _properties=dict(props or {}), _regs=list(regs),
-                             _parent_path=parent_path, _children=[])
+                             _parent_path=parent_path, _children=[], _types=dict(types or {}))
         for c in children:
             c.__dict__["_parent_path"] = self._path + "/"
             c._reparent()
@@ -112,6 +112,20 @@ class FakeNode:
 
     def pmgr_dev_get_id(self, dev):
         return dev.id
+
+
+class Int64Array:
+    """The construct type adt.py falls back to for a 16-byte property with zero top bytes
+    (ADT2Tuple = Array(2, Hex(Int64ul))); build() as construct does."""
+
+    def build(self, v):
+        return b"".join(int(x).to_bytes(8, "little") for x in v)
+
+
+def live_i2c_reg(addr):
+    """An i2c child reg exactly as the live J313 ADT hands it over through adt.py
+    (EXP2622 listing: [0x9c400000031, 0] for 0x31): value and parse type."""
+    return {"reg": [(0x9c4 << 32) | addr, 0]}, {"reg": (Int64Array(), False)}
 
 
 class FakeLazyADT:
@@ -159,13 +173,13 @@ def fake_adt(c, mapper_admac_reg=None):
     hp, amps = c["headphone"], c["speakers"]["amps"]
     i2c_kids = {"i2c1": [], "i2c3": []}
     for i, amp in enumerate(amps):
-        # live shape: 8-byte reg <addr, 0x9c4>, decoded by adt.py as one Int64ul
-        props = {"reg": (0x9c4 << 32) | int(amp["addr"], 16)}
+        props, ptypes = live_i2c_reg(int(amp["addr"], 16))
         if i == 0:
             props["function-reset"] = fn(106, c["speakers"]["sdz_ap_gpio"], 0x10001)
-        i2c_kids[amp["i2c_bus"]].append(FakeNode(f"amp-{i}", props))
-    i2c_kids["i2c3"].append(FakeNode("codec", {"reg": (0x9c4 << 32) | int(hp["codec_i2c_addr"], 16),
-                                               "function-reset": fn(108, hp["codec_reset_nub_gpio"], 1)}))
+        i2c_kids[amp["i2c_bus"]].append(FakeNode(f"amp-{i}", props, types=ptypes))
+    props, ptypes = live_i2c_reg(int(hp["codec_i2c_addr"], 16))
+    props["function-reset"] = fn(108, hp["codec_reset_nub_gpio"], 1)
+    i2c_kids["i2c3"].append(FakeNode("codec", props, types=ptypes))
     devices = [types.SimpleNamespace(id=i + 1, name=f"ps_{i}", flags=types.SimpleNamespace(no_ps=False),
                                      psreg=0, psidx=i) for i in range(len(a0.POWER_PATHS))]
     pmgr = FakeNode("pmgr", {"devices": devices, "ps-regs": [types.SimpleNamespace(reg=0, offset=0x100)]},
@@ -181,6 +195,7 @@ def fake_adt(c, mapper_admac_reg=None):
             extra["AAPL,phandle"] = 142
             kids.append(leaf(path, extra, mappers))
         elif path.rsplit("/", 1)[-1] in i2c_kids:
+            extra["#size-cells"] = 3  # live J313 i2c bus nodes: #size-cells 3, no #address-cells
             kids.append(leaf(path, extra, i2c_kids[path.rsplit("/", 1)[-1]]))
         else:
             kids.append(leaf(path, extra))
@@ -427,6 +442,38 @@ class AudioA0InventoryTests(unittest.TestCase):
         self.assertEqual(receipt["target_type"], "J313")
         addrs = {c["addr"] for bus in receipt["i2c_children"].values() for c in bus}
         self.assertTrue({0x31, 0x34, 0x48} <= addrs, addrs)
+        for bus in receipt["i2c_children"].values():  # decoded by cell layout from the real bytes
+            for ch in bus:
+                self.assertEqual(ch["reg"]["address_cells"], 1, ch)
+                self.assertEqual(ch["reg"]["reg_cells"], [hex(ch["addr"]), "0x9c4", "0x0", "0x0"], ch)
+
+    def test_exp2622_receipt_reproduces_the_four_mismatches(self):
+        # The bench receipt of A0 rev 3: every child present at its path with the right
+        # function-reset, but "addr" = the whole first Int64 word (0x9c4 << 32 | addr).
+        rec = json.loads((ROOT / "tests" / "fixtures" / "j313_a0_exp2622_receipt_i2c.json").read_text())
+        inv = copy.deepcopy(self.ok)
+        inv["i2c_children"] = rec["i2c_children"]
+        inv["gpio_controllers"] = rec["gpio_controllers"]
+        self.assertEqual(a0.compare(inv, self.c), rec["verdict"])
+        self.assertEqual(len(rec["verdict"]), 4)
+        for kids in rec["i2c_children"].values():
+            for k in kids:
+                self.assertEqual(k["addr"] >> 32, 0x9c4, k)
+        want = {int(a["addr"], 16) for a in self.c["speakers"]["amps"]} | {int(self.c["headphone"]["codec_i2c_addr"], 16)}
+        self.assertEqual({k["addr"] & 0xffffffff for kids in rec["i2c_children"].values() for k in kids}, want)
+
+    def test_i2c_reg_is_decoded_by_cell_layout(self):
+        props, types = live_i2c_reg(0x31)
+        node = FakeNode("amp", props, types=types)
+        addr, rec = a0._i2c_reg(node, 3)
+        self.assertEqual(addr, 0x31)
+        self.assertEqual(rec["reg_raw"], "31000000c40900000000000000000000")
+        self.assertEqual(rec["reg_cells"], ["0x31", "0x9c4", "0x0", "0x0"])
+        self.assertEqual(rec["address_cells"], 1)
+        self.assertIsNone(a0._i2c_reg(node, 2)[0])     # two address cells: not an I2C address
+        self.assertIsNone(a0._i2c_reg(node, None)[0])  # bus without #size-cells: no layout
+        self.assertIsNone(a0._i2c_reg(FakeNode("amp", props), 3)[0])  # bytes not reconstructible
+        self.assertEqual(a0._i2c_reg(FakeNode("x", {"reg": b"\x48\0\0\0"}), 0)[0], 0x48)
 
     def test_dart_sharing_is_reported(self):
         inv = copy.deepcopy(self.ok)
