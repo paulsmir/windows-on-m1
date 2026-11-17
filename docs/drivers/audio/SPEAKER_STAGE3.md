@@ -36,13 +36,26 @@ step.
 Safety invariant (architect): **SDZ low, or the amp digital-volume register at the lock floor, unless
 fresh sense data and a valid model exist.**
 
+Rework after the cross-review (2026-11-17; review-audio-speaker-stage3.md findings 1-8):
+- **Held register:** the register the amps hold is state. While the volume is open it must always
+  equal `SpAmpDvcReg` now, so graded limiting reaches the amps; it is not just a 135 °C cut (finding 1).
+- **Time:** time is in the search. TIME (one timer period passes, no driver action) moves the
+  evidence age and m1n1's lease, so late, skipped or blocked ticks and stalled sense are covered
+  (findings 3, 5).
+- **Lease:** the m1n1 lease is state. Before the volume opens, the lease is shortened to the remaining
+  freshness, and every renewal is the model's `SDZ_RENEW` action. Even with no driver running at all,
+  SDZ drops no later than the evidence expires.
+- **Failed drop:** a failed `SDZ_LOW` keeps SDZ high and latches FAULT. The model then writes the I2C
+  floor and shutdown, retries the drop at the next event and takes the link down. Only when both
+  paths fail is the lease the bound, and those states are counted (finding 4).
+
 | Layer | Owns |
 |---|---|
 | m1n1 | The SDZ line. Held low from M0 on; low at every PSCI reset/off (hook under RST-1's 3 s arm). Proposed: released only to the driver's lease request (section 4). |
 | Speaker model `apple_audio_spk_model.c` | Every speaker decision: stream FSM, sense on/off, SDZ request/drop, amp floor/open/active/shutdown, teardown order, fault latch. |
 | Executor `speaker_supervisor.c` | Plans only for the model's amp actions. `SpAmpDvcReg` is the only volume source; the floor is `SpAmpDvcReg` at the lock level. Amp bring-up after an SDZ grant, with no volume write. Sense blocks and ticks become model events. |
 | Protection `speaker_protection.c` | The thermal model and LOCKED / PROTECTED / FAULT. The executor mirrors it into the model. |
-| Glue `windows/src/speaker.c` | Events under LinkLock; actions executed one at a time; the 50 ms protection timer; the INF switch. |
+| Glue `windows/src/speaker.c` | Events under its own SpkLock (no headphone path can delay it); TIME applied before every event; actions executed one at a time; the 50 ms one-shot protection timer; the INF switch. |
 
 **Bring-up order (model):** FSM_PREPARE (link and clocks), SENSE_START, SDZ_RELEASE (+ amp reset and
 config), AMP_DVC floor, FSM_START (data), AMP_ACTIVE at the floor, then on the first fresh block,
@@ -60,13 +73,23 @@ The link goes down only with the amps unpowered.
 **Lock latency:** at most lock_timeout (200 ms) plus one timer period (50 ms), so no later than the Asahi kernel's 250 ms. This is the architect's decision of 2026-11-17: never looser than the reference. A package test pins the sum at 250 ms or less.
 
 **Verification:**
-- `apple_audio_spk_model_test.c`: BFS over all reachable states (109 states, 22896 transitions,
-  every action-failure pattern). The invariant holds in every settled state, and a breaking event is
-  repaired by the very next action. Disabled means no action, ever.
-- `apple_audio_spk_loop_test.c`: closed loop with a TAS2770/SDZ register simulator over 600k random
-  steps. Sense delivery is delayed, a periodic timer runs, and I2C, m1n1 and sense faults are
-  injected. The invariant is checked on the simulated registers.
-- 9 safety mutants, each killed by at least one suite.
+- `apple_audio_spk_model_test.c`: BFS over all reachable states with time.
+  - Size: 3694 states, 1.1 M driver transitions, every action-failure pattern, plus a TIME step from
+    every state.
+  - The invariant holds in every settled state; a breaking driver event is repaired by the very next
+    action; TIME never breaks it.
+  - Disabled means no action, ever.
+  - Lease-bound (both drops failed) states are counted.
+- `apple_audio_spk_loop_test.c`: closed loop with a TAS2770/SDZ/m1n1-lease simulator.
+  - 1 M random steps.
+  - The timer is late, skipped or blocked for up to 300 ms; sense stalls for up to 500 ms; I2C,
+    grant and drop failures are injected.
+  - H1 on the simulated hardware: an ACTIVE amp with a non-floor register always has evidence
+    captured within the last 250 ms.
+  - H6: the held register is at least as attenuating as the current limit.
+- Overflow: `Step()` has no int64 overflow (finding 2). An exact-arithmetic sweep covers coil
+  51-134 °C, and all four C suites run under UBSan.
+- Mutants: 8 regression mutants killed by the model test (1 equivalent) and 6 by the loop alone.
 
 ## 3. Build flag and INF switch
 
@@ -80,8 +103,11 @@ The package test enforces "present but unreachable":
 - the INF has exactly that one speaker line;
 - the glue's single `SsPrepare` takes `on == 1u`.
 
-**Builder:** both configurations build clean at /W4 /WX: default sys b222f7de, flag sys 31db4805.
-Neither is packaged.
+**Builder:** both configurations build clean at /W4 /WX (after the rework: default sys 487b7dd2…,
+flag sys 8bf882c1…). Neither is packaged.
+
+**Timer:** the protection timer is one-shot and passive-level, re-armed in its callback, like the jack
+timer of the shipped 0.1.11.0 (finding 8: no periodic passive timer).
 
 ## 4. SDZ release request (P2, proposal; not decided until the cross-review)
 
@@ -108,7 +134,7 @@ Neither is packaged.
 |---|---|---|
 | 0x00 | ID (RO) | 'SDZG' + layout version |
 | 0x04 | CTRL (WO) | 1 = request/renew with LEASE_MS; 0 = drop now |
-| 0x08 | LEASE_MS (RW) | 20..100; the driver renews every protection timer tick (50 ms) while the model is not FAULT |
+| 0x08 | LEASE_MS (RW) | 1..250 (m1n1 refuses more: finding 6). It is set only by the model's `SDZ_RELEASE` (250 at the floor) and `SDZ_RENEW` actions. While the volume is open the lease is at most the remaining freshness (≤ 200 ms), measured to the model's period boundary. Renewal happens only when the model wants SDZ: never during a lock, a fault or a teardown. |
 | 0x0c | STATUS (RO) | GRANTED / DENIED(reason) / REVOKED(reason) / LOW; revoke counter; last revoke reason |
 
 ### 4.3 Who may raise SDZ, and when (R1)
@@ -121,18 +147,27 @@ low.
 - The speaker hardware conditions in 4.4 hold now.
 - No PSCI reset/off is in progress.
 
-**Lease:** at most 100 ms, checked every m1n1 HV tick. The runtime tick is 5 kHz
-(`hv_tick_policy.c`), so expiry is acted on within 0.2 ms.
+**Lease:** at most 250 ms at the floor, and at most the remaining evidence while open (≤ 200 ms).
+It is checked every m1n1 HV tick; the runtime tick is 5 kHz (`hv_tick_policy.c`), so expiry is acted
+on within 0.2 ms.
 
-**Honest limit on "our driver":** m1n1 cannot tell which guest kernel code writes the page. Any EL1
-code can map a physical address. EL0 cannot. The page narrows the trust to "guest kernel", the same
-as every other broker page. m1n1 cannot enforce more than that without guest cooperation.
+**Threat model, stated (finding 6): the guest kernel is trusted.**
+- Who can write: m1n1 cannot tell which guest kernel code writes the page. Any EL1 code can map a
+  physical address; EL0 cannot. So any kernel-mode component could raise and renew SDZ.
+- Why that is acceptable: the amps' I2C is pass-through to the guest as well. A hostile kernel
+  component could open the amp volume directly, with or without this page.
+- What the lease protects against: a dead, hung or buggy driver, and a guest that stopped
+  cooperating (reset, hung bugcheck, D3 without teardown). It does not protect against a malicious
+  kernel.
+- Closing that would need m1n1 to verify the amp DVC writes itself: trap the amp I2C, check each
+  write against its own copy of the protection state. That is a different design (protection in
+  EL2), not proposed here.
 
 ### 4.4 What drops SDZ without the guest (R2)
 
 | Trigger | How m1n1 sees it, without guest cooperation | Latency |
 |---|---|---|
-| Lease expiry | HV tick compares the deadline | ≤ lease (100 ms) + 0.2 ms |
+| Lease expiry | HV tick compares the deadline | ≤ the lease (≤ remaining evidence while open; ≤ 250 ms at the floor) + 0.2 ms |
 | Guest reset / power-off | PSCI SYSTEM_RESET / SYSTEM_OFF hook (exists; under RST-1's 3 s arm) | at the call |
 | Bugcheck | A bugcheck that resets goes through the PSCI hook. One that hangs (dump writing, a stuck CPU) stops renewing, so lease expiry. | ≤ the lease |
 | D-state change | m1n1 cannot see Windows D-states. It can see their hardware consequence: with SDZ high, every HV tick reads the speaker cluster's TX SERDES status (one MMIO read per tick; m1n1 owns the MCA power, so the guest cannot cut it) and drops SDZ the moment the speaker TX SERDES is not enabled. A D3 exit always stops the speaker link (model teardown). A guest that enters D3 without stopping it stops renewing, so lease expiry. | ≤ 0.2 ms (SERDES) or ≤ the lease |
