@@ -40,7 +40,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.14.0"
+#define BT_VERSION_STR L"0.0.15.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -101,6 +101,8 @@ typedef struct BT_DEV {
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
     volatile LONG RefusalDropped;
+    volatile LONG AclReadsDone, EvReadsDone;   /* packets handed to BthMini reads (0.0.15.0) */
+    ULONG ReceiptNowSeen;          /* live receipt trigger (Parameters\\ReceiptNow, 0.0.15.0) */
     volatile LONG AclRxOversize;   /* D2H ACL packet > MaxAclTransferInSize: dropped (0.0.12.0) */
     volatile LONG CmdSendFailed;   /* admitted command, BtSend failed: credit given back (0.0.11.0) */  /* refusal decided but EvFifo full: WRITE_HCI failed, not logged */
     ULONG LogHash, LogRuns, LogWrites, LogSkips, LogAclTx, LogAclRx;   /* receipt writer: change detection (work item) */
@@ -1223,6 +1225,8 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
         (VOID)bcmbt_caps_event(&Ctx->Caps, Data, Len);
         (VOID)bcmbt_caps_bdaddr_event(&Ctx->Caps, Ctx->HaveSetupBdAddr ? Ctx->SetupBdAddr : NULL, Data, Len);
     }
+    if (Type == BTHX_TYPE_ACL)
+        bcmbt_cmdlog_acl(&Ctx->CmdLog, 0, Data, Len);   /* by L2CAP channel, header only */
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
 }
@@ -1259,6 +1263,7 @@ static ULONG BtPairFifo(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _
         }
         Done[n].Status = STATUS_SUCCESS;
         Done[n].Info = (ULONG_PTR)len;
+        InterlockedIncrement(Type == BTHX_TYPE_ACL ? &Ctx->AclReadsDone : &Ctx->EvReadsDone);
         n++;
         F->Head = (F->Head + 1) % FIFO_N;
         F->Count--;
@@ -1355,7 +1360,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
              * 0.0.10.0 (review finding 2): the caller's METHOD_NEITHER buffer is read once
              * into cmdCopy; the policy checks and BtSend sends that copy, never the
              * caller's memory again. */
-            UCHAR resp[8];
+            UCHAR resp[BCMBT_POLICY_RESP_MAX];   /* full-length refusal (0.0.15.0) */
             size_t rl = 0;
             int pc;
             BOOLEAN queued = FALSE;
@@ -1395,7 +1400,18 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
                 break;
             }
         }
+        {   /* 0.0.15.0: ACL header copied once for the per-channel count (no payload kept) */
+            UCHAR hdr[8] = { 0 };
+            ULONG hl = len < sizeof(hdr) ? len : (ULONG)sizeof(hdr);
+            if (type == BTHX_TYPE_ACL)
+                RtlCopyMemory(hdr, pkt, hl);
         st = BtSend(ctx, (UCHAR)(type == BTHX_TYPE_COMMAND ? BCMBT_XFER_HCI_H2D : BCMBT_XFER_ACL_H2D), pkt, len, TRUE);
+            if (NT_SUCCESS(st) && type == BTHX_TYPE_ACL) {
+                WdfSpinLockAcquire(ctx->Lock);
+                bcmbt_cmdlog_acl(&ctx->CmdLog, 1, hdr, hl);
+                WdfSpinLockRelease(ctx->Lock);
+            }
+        }
         if (NT_SUCCESS(st)) {
             InterlockedIncrement(type == BTHX_TYPE_COMMAND ? &ctx->CmdTx : &ctx->AclTx);
             *(PULONG)out = len;
@@ -1713,6 +1729,10 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     h = BtHashBytes(h, &dropped, sizeof(dropped));
     h = BtHashBytes(h, scanEn, sizeof(scanEn));
     h = BtHashBytes(h, dg, sizeof(dg));
+    {
+        LONG rd[2] = { Ctx->AclReadsDone, Ctx->EvReadsDone };
+        h = BtHashBytes(h, rd, sizeof(rd));
+    }
     {   /* 0.0.12.0: ACL packet counters readable while a link is up (counts only, two
          * values, written only when they moved) */
         ULONG tx = (ULONG)Ctx->AclTx, rx = (ULONG)Ctx->AclRx;
@@ -1794,11 +1814,74 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
             continue;
         BtReceipt(Ctx->Device, name, bcmbt_cmdlog_fail_word(&snap, i));
     }
+    /* 0.0.15.0: last 16 commands, disconnection reasons, LE meta subevents, ACL by channel */
+    BtReceipt(Ctx->Device, L"StackTailCount", snap.tail_n);
+    for (i = 0; i < BCMBT_LOG_TAIL; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"StackTail%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, bcmbt_cmdlog_tail_word(&snap, i));
+    }
+    BtReceipt(Ctx->Device, L"DiscTotal", snap.disc_total);
+    for (i = 0; i < BCMBT_LOG_DISC; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"DiscReason%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, bcmbt_cmdlog_disc_word(&snap, i));
+    }
+    for (i = 0; i < 16; i++) {
+        if (!snap.le_meta[i] || !NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"LeMeta%02u", i)))
+            continue;
+        BtReceipt(Ctx->Device, name, snap.le_meta[i]);
+    }
+    for (i = 0; i < 6; i++) {
+        if (NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"AclRxCh%u", i)))
+            BtReceipt(Ctx->Device, name, snap.acl_rx[i]);
+        if (NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"AclTxCh%u", i)))
+            BtReceipt(Ctx->Device, name, snap.acl_tx[i]);
+    }
+    BtReceipt(Ctx->Device, L"AclReadsDone", (ULONG)Ctx->AclReadsDone);
+    BtReceipt(Ctx->Device, L"EvReadsDone", (ULONG)Ctx->EvReadsDone);
 }
 
+/* PASSIVE: the counters otherwise written only at D0Exit, plus the command log (forced).
+ * 0.0.15.0: also callable on a live device through the ReceiptNow trigger. */
+static VOID BtWriteCounters(_In_ PBT_DEV ctx)
+{
+    WDFDEVICE Device = ctx->Device;
+    BtReceipt(Device, L"CmdSendFailed", (ULONG)ctx->CmdSendFailed);
+    BtReceipt(Device, L"AclRxOversize", (ULONG)ctx->AclRxOversize);
+    BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
+    BtReceipt(Device, L"NotReadyWrites", (ULONG)ctx->NotReady);
+    BtReceipt(Device, L"RxBackpressure", (ULONG)ctx->Backpressure);
+    BtReceipt(Device, L"ReadTooSmall", (ULONG)ctx->ReadTooSmall);
+    BtReceipt(Device, L"ReadEventMaxLength", (ULONG)ctx->ReadEvMax);
+    BtReceipt(Device, L"ReadAclMaxLength", (ULONG)ctx->ReadAclMax);
+    BtReceipt(Device, L"RadioPolicy", (ULONG)ctx->Policy.mode);
+    BtReceipt(Device, L"PassiveScanAllowed", ctx->Policy.passive_scan_allowed);
+    BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
+    BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
+    BtWriteCmdLog(ctx, TRUE);
+    BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
+    BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
+    BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
+    BtReceipt(Device, L"AclRx", (ULONG)ctx->AclRx);
+    BtReceipt(Device, L"BadEntries", (ULONG)ctx->Bad);
+    BtReceipt(Device, L"TxRingFull", (ULONG)ctx->TxFull);
+}
+
+/* ~2 s work item: change-detected log receipts; a new value of Parameters\ReceiptNow
+ * (bench: reg add ... /v ReceiptNow /d <n>) writes every counter now, without a device
+ * stop, and is echoed as ReceiptNowSeen. */
 static VOID BtLogWork(_In_ WDFWORKITEM Item)
 {
-    BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)), FALSE);
+    PBT_DEV ctx = BtGet(WdfWorkItemGetParentObject(Item));
+    ULONG now = 0;
+    if (BtParamUlong(ctx->Device, L"ReceiptNow", &now) && now != 0 && now != ctx->ReceiptNowSeen) {
+        ctx->ReceiptNowSeen = now;
+        BtWriteCounters(ctx);
+        BtReceipt(ctx->Device, L"ReceiptNowSeen", now);
+        return;
+    }
+    BtWriteCmdLog(ctx, FALSE);
 }
 
 static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
@@ -1819,25 +1902,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     WdfSpinLockAcquire(ctx->Lock);
     bcmbt_policy_power_reset(&ctx->Policy);
     WdfSpinLockRelease(ctx->Lock);
-    BtReceipt(Device, L"CmdSendFailed", (ULONG)ctx->CmdSendFailed);
-    BtReceipt(Device, L"AclRxOversize", (ULONG)ctx->AclRxOversize);
-    BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
-    BtReceipt(Device, L"NotReadyWrites", (ULONG)ctx->NotReady);
-    BtReceipt(Device, L"RxBackpressure", (ULONG)ctx->Backpressure);
-    BtReceipt(Device, L"ReadTooSmall", (ULONG)ctx->ReadTooSmall);
-    BtReceipt(Device, L"ReadEventMaxLength", (ULONG)ctx->ReadEvMax);
-    BtReceipt(Device, L"ReadAclMaxLength", (ULONG)ctx->ReadAclMax);
-    BtReceipt(Device, L"RadioPolicy", (ULONG)ctx->Policy.mode);
-    BtReceipt(Device, L"PassiveScanAllowed", ctx->Policy.passive_scan_allowed);
-    BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
-    BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
-    BtWriteCmdLog(ctx, TRUE);
-    BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
-    BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
-    BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
-    BtReceipt(Device, L"AclRx", (ULONG)ctx->AclRx);
-    BtReceipt(Device, L"BadEntries", (ULONG)ctx->Bad);
-    BtReceipt(Device, L"TxRingFull", (ULONG)ctx->TxFull);
+    BtWriteCounters(ctx);
     return STATUS_SUCCESS;
 }
 

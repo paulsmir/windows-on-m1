@@ -15,6 +15,8 @@
 #define BCMBT_LOG_REFUSED 16u
 #define BCMBT_LOG_SEQ     64u
 #define BCMBT_LOG_FAIL    16u
+#define BCMBT_LOG_TAIL    16u   /* last stack commands (0.0.15.0) */
+#define BCMBT_LOG_DISC    8u    /* distinct Disconnection Complete reasons */
 #define BCMBT_LOG_PENDING 0xffu   /* sent to the chip, no Command Complete/Status yet */
 
 typedef struct bcmbt_cmdlog {
@@ -31,6 +33,17 @@ typedef struct bcmbt_cmdlog {
     uint8_t fail_status[BCMBT_LOG_FAIL];
     uint8_t fail_index[BCMBT_LOG_FAIL];  /* position in the sequence, 0xFF = none/beyond */
     uint32_t fail_total;
+    /* 0.0.15.0 (EXP2664: the first 64 commands did not reach the failing part) */
+    uint16_t tail_op[BCMBT_LOG_TAIL];    /* ring of the last commands, oldest at tail_n % N */
+    uint8_t tail_status[BCMBT_LOG_TAIL], tail_refused[BCMBT_LOG_TAIL];
+    uint32_t tail_n;                     /* commands entered (= seq_n) */
+    uint8_t disc_reason[BCMBT_LOG_DISC]; /* Disconnection Complete reasons, first 8 distinct */
+    uint16_t disc_count[BCMBT_LOG_DISC];
+    uint32_t disc_distinct, disc_total;
+    uint32_t le_meta[16];                /* LE Meta events by subevent (15 = 15 and above) */
+    /* ACL packets by L2CAP channel of a start fragment: 0 = CID 0004 (ATT), 1 = 0005 (LE
+     * signalling), 2 = 0006 (SMP), 3 = other CID, 4 = continuation fragment, 5 = too short */
+    uint32_t acl_rx[6], acl_tx[6];
 } bcmbt_cmdlog;
 
 void bcmbt_cmdlog_init(bcmbt_cmdlog *l);
@@ -46,5 +59,11 @@ void bcmbt_cmdlog_event(bcmbt_cmdlog *l, const uint8_t *ev, size_t len);
 uint32_t bcmbt_cmdlog_refused_word(const bcmbt_cmdlog *l, unsigned i);  /* op | count << 16 */
 uint32_t bcmbt_cmdlog_seq_word(const bcmbt_cmdlog *l, unsigned i);      /* op | status << 16 | refused << 24 | 1 << 31 */
 uint32_t bcmbt_cmdlog_fail_word(const bcmbt_cmdlog *l, unsigned i);     /* op | status << 16 | index << 24 */
+/* i-th of the last BCMBT_LOG_TAIL commands, oldest first; seq_word encoding; 0 = none */
+uint32_t bcmbt_cmdlog_tail_word(const bcmbt_cmdlog *l, unsigned i);
+uint32_t bcmbt_cmdlog_disc_word(const bcmbt_cmdlog *l, unsigned i);     /* reason | count << 16 */
+/* An ACL packet (raw HCI ACL, no H4 byte), dir 0 = received, 1 = sent: counted by channel.
+ * Only the header fields are read; nothing is stored. */
+void bcmbt_cmdlog_acl(bcmbt_cmdlog *l, int dir, const uint8_t *pkt, size_t len);
 
 #endif

@@ -28,7 +28,7 @@ static int run(bcmbt_policy *p, uint16_t op, const uint8_t *pr, uint8_t plen, ui
     c[0] = (uint8_t)op; c[1] = (uint8_t)(op >> 8); c[2] = plen;
     if (plen)
         memcpy(c + 3, pr, plen);
-    return bcmbt_policy_check(p, c, 3u + plen, resp, 16, rl);
+    return bcmbt_policy_check(p, c, 3u + plen, resp, BCMBT_POLICY_RESP_MAX, rl);
 }
 
 /* controller answer to a command: Command Complete with a status byte */
@@ -58,15 +58,24 @@ static const bcmbt_allow *find(uint16_t op)
     return NULL;
 }
 
+/* Refusal shape (0.0.15.0): Command Status of 6 bytes, or Command Complete of 6 + the
+ * opcode's return-parameter bytes, with the command's handle / address echoed after Status
+ * (the exhaustive loops pass zero parameters, so the echo is zero there; test 10 checks it
+ * with a pattern). */
 static void check_refusal(uint16_t op, const uint8_t *r, size_t rl)
 {
-    CHECK(rl == 6);
-    if (bcmbt_policy_refusal_is_status(op)) {
+    uint8_t extra, echo;
+    size_t i;
+    if (bcmbt_policy_refusal_layout(op, &extra, &echo)) {
+        CHECK(rl == 6);
         CHECK(r[0] == 0x0f && r[1] == 4 && r[2] == 0x0c && r[3] == 1);
         CHECK(r[4] == (uint8_t)op && r[5] == (uint8_t)(op >> 8));
     } else {
-        CHECK(r[0] == 0x0e && r[1] == 4 && r[2] == 1);
+        CHECK(rl == 6u + extra && extra <= BCMBT_POLICY_RESP_MAX - 6u);
+        CHECK(r[0] == 0x0e && r[1] == 4u + extra && r[2] == 1);
         CHECK(r[3] == (uint8_t)op && r[4] == (uint8_t)(op >> 8) && r[5] == 0x0c);
+        for (i = 6; i < rl; i++)
+            CHECK(r[i] == 0);
     }
 }
 
@@ -95,7 +104,7 @@ static void ev_cc(bcmbt_policy *p, int a, int sync)
 
 static int cmd_addr(bcmbt_policy *p, uint16_t op, int a)
 {
-    uint8_t pr[7], r[16];
+    uint8_t pr[7], r[BCMBT_POLICY_RESP_MAX];
     size_t rl;
     memcpy(pr, ADDR[a], 6);
     pr[6] = op == 0x040a ? 0x0f : 0x00;   /* Reject: reason; Accept: role */
@@ -105,7 +114,7 @@ static int cmd_addr(bcmbt_policy *p, uint16_t op, int a)
 /* model: pending[a] = -1 none, else the newest request's Link_Type; Accept passes iff ACL */
 static int step(bcmbt_policy *p, int pend[2], int sym)
 {
-    uint8_t r[16];
+    uint8_t r[BCMBT_POLICY_RESP_MAX];
     size_t rl;
     switch (sym) {
     case SY_REQ_A_ACL: ev_req(p, 0, 1); pend[0] = 1; return -1;
@@ -153,7 +162,7 @@ static void conn_exhaustive(void)
 int main(void)
 {
     bcmbt_policy p;
-    uint8_t r[16], params[255];
+    uint8_t r[BCMBT_POLICY_RESP_MAX], params[255];
     size_t rl, n, i;
     unsigned op;
     const bcmbt_allow *list = bcmbt_policy_allow_list(&n);
@@ -287,7 +296,7 @@ int main(void)
     CHECK(!p.legacy_known);
     {
         uint8_t c[4] = { 0x03, 0x0c, 5, 0 };              /* Reset with a lying length */
-        CHECK(bcmbt_policy_check(&p, c, 4, r, 16, &rl) == 0);
+        CHECK(bcmbt_policy_check(&p, c, 4, r, BCMBT_POLICY_RESP_MAX, &rl) == 0);
     }
     /* deterministic: the same command/answer sequence gives the same verdicts */
     {
@@ -342,7 +351,7 @@ int main(void)
                                           0x2038, 0x2039, 0x203E, 0x203F, 0x2040, 0x201D, 0x201E,
                                           0x201F, 0x2033, 0x2034, 0x0407, 0x0428, 0x0429, 0x043D,
                                           0x043E, 0x0441, 0x0443, 0x0403, 0x043F, 0x0801, 0x0805,
-                                          0x0805, 0x1405, 0x1801, 0xFC01, 0xFD97, 0xFE0D, 0xFFFF };
+                                          0x0805, 0x1801, 0xFC01, 0xFD97, 0xFE0D, 0xFFFF };
         int t;
         for (t = 0; t < 2; t++) {
             bcmbt_policy_mode m = tiers[t];
@@ -582,7 +591,7 @@ int main(void)
         /* (0.0.14.0: Sniff Mode and Write LSTO are admitted at tier 3; Hold Mode / Read RSSI
          * keep the two refusal shapes) */
         CHECK(run(&q, 0x0801, params, 6, r, &rl) == 0 && r[0] == 0x0f && r[2] == 0x0c);
-        CHECK(run(&q, 0x1405, params, 2, r, &rl) == 0 && r[0] == 0x0e && r[5] == 0x0c);
+        CHECK(run(&q, 0x1406, params, 2, r, &rl) == 0 && r[0] == 0x0e && r[5] == 0x0c);   /* 0.0.15.0: 1405 admitted */
         /* Host_Number_Of_Completed_Packets: tier 3 only, and it holds no command credit */
         CHECK(bcmbt_policy_credit(&q) == 1);
         CHECK(run(&q, 0x0c35, params, 5, r, &rl) == 1 && bcmbt_policy_credit(&q) == 1);
@@ -650,6 +659,61 @@ int main(void)
             CHECK(run(&q, 0x2031, d31c, 3, r, &rl) == 1 && q.diag.le_coded_asked == 3);
             CHECK(run(&q, 0x2032, s32, 7, r, &rl) == 1 && q.diag.le_coded_asked == 4);
         }
+    }
+
+    /* 10 (0.0.15.0, EXP2664): the pure link reads are tier 3 only; every refusal of a
+     * Command-Complete-class opcode has the full return length with the command's handle or
+     * address echoed - checked over the whole refusal set of every tier */
+    {
+        bcmbt_policy q;
+        static const uint16_t reads[] = { 0x2015, 0x1405, 0x1403, 0x0c2d };
+        static const bcmbt_policy_mode all4[3] = { BCMBT_POLICY_RECEIVE_ONLY, BCMBT_POLICY_DISCOVERY,
+                                                   BCMBT_POLICY_PAIRING };
+        uint8_t pat[255];
+        unsigned long nref = 0, nlong = 0;
+        int t;
+        for (i = 0; i < sizeof(pat); i++)
+            pat[i] = (uint8_t)(0xA0u + i);
+        for (i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+            for (t = 0; t < 3; t++) {
+                bcmbt_policy_init(&q, all4[t], 1);
+                CHECK(run(&q, reads[i], pat, 2, r, &rl) == (all4[t] == BCMBT_POLICY_PAIRING ? 1 : 0));
+            }
+        }
+        /* EXP2664 case at tier 1/2: LE Read Channel Map refused as 13 bytes, handle echoed */
+        bcmbt_policy_init(&q, BCMBT_POLICY_DISCOVERY, 0);
+        CHECK(run(&q, 0x2015, pat, 2, r, &rl) == 0 && rl == 13);
+        CHECK(r[0] == 0x0e && r[1] == 11 && r[3] == 0x15 && r[4] == 0x20 && r[5] == 0x0c);
+        CHECK(r[6] == pat[0] && r[7] == pat[1]);
+        for (i = 8; i < 13; i++)
+            CHECK(r[i] == 0);
+        /* status-only where the opcode returns only Status */
+        CHECK(run(&q, 0x200a, pat, 1, r, &rl) == 0 && rl == 6 && r[1] == 4);
+        /* every refused opcode of every tier, with a parameter pattern */
+        for (t = 0; t < 3; t++) {
+            for (op = 0; op <= 0xFFFF; op++) {
+                uint8_t extra, echo, plen;
+                size_t k, n;
+                bcmbt_policy_init(&q, all4[t], 0);
+                for (plen = 0; plen <= 8; plen = (uint8_t)(plen + 8)) {
+                    if (run(&q, (uint16_t)op, pat, plen, r, &rl) != 0)
+                        continue;
+                    nref++;
+                    if (bcmbt_policy_refusal_layout((uint16_t)op, &extra, &echo)) {
+                        CHECK(rl == 6 && r[0] == 0x0f);
+                        continue;
+                    }
+                    CHECK(rl == 6u + extra && r[0] == 0x0e && r[1] == 4u + extra && r[5] == 0x0c);
+                    n = echo == BCMBT_ECHO_HANDLE ? 2u : echo == BCMBT_ECHO_BDADDR ? 6u : 0u;
+                    CHECK(n <= extra);
+                    for (k = 0; k < extra; k++)
+                        CHECK(r[6 + k] == ((k < n && plen >= n) ? pat[k] : 0));
+                    if (extra)
+                        nlong++;
+                }
+            }
+        }
+        printf("bcmbt_policy: %lu refusals checked for shape (%lu with return parameters)\n", nref, nlong);
     }
 
     /* 4: OPEN passes everything */

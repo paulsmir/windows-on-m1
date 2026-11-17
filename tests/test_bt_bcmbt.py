@@ -99,7 +99,7 @@ class Package(unittest.TestCase):
         # a refusal is logged only when it was queued for the stack
         self.assertRegex(w, r"if \(queued\) \{[^}]*bcmbt_cmdlog_refused")
         # the periodic receipt writer skips unchanged state; D0Exit forces
-        self.assertIn("BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)), FALSE)", src)
+        self.assertIn("BtWriteCmdLog(ctx, FALSE)", src)
         self.assertIn("BtWriteCmdLog(ctx, TRUE)", src)
         # 0.0.11.0 (re-review 1a): a failed send of an admitted command gives the credit back
         self.assertRegex(w, r"TxFull\);\s*if \(type == BTHX_TYPE_COMMAND\) \{[^}]*bcmbt_policy_send_failed\(&ctx->Policy, epoch\)")
@@ -112,6 +112,10 @@ class Package(unittest.TestCase):
         self.assertEqual(w.count("bcmbt_policy_check("), 1)
         self.assertIn("BCMBT_XFER_ACL_H2D", w)
         self.assertIn("InterlockedIncrement(&Ctx->AclRxOversize)", src)
+        # 0.0.15.0: full-length refusals need a buffer of BCMBT_POLICY_RESP_MAX; live receipts
+        self.assertIn("UCHAR resp[BCMBT_POLICY_RESP_MAX]", w)
+        self.assertIn('BtParamUlong(ctx->Device, L"ReceiptNow", &now)', src)
+        self.assertIn("bcmbt_cmdlog_acl(&Ctx->CmdLog, 0, Data, Len)", src)
         self.assertNotRegex(src, r'BtReceiptBin\([^;]*(AclFifo|p->Data|Pkt\[)')
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)

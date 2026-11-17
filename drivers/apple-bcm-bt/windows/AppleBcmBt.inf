@@ -12,7 +12,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.0.14.0
+DriverVer=11/17/2026,0.0.15.0
 CatalogFile=AppleBcmBt.cat
 PnpLockdown=1
 

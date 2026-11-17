@@ -45,7 +45,10 @@
  *                     no inquiry scan, no SCO/eSCO, no vendor command
  *   0 OPEN          everything (vendor range and advertising included)
  * Every tier below OPEN: Set_Event_Filter never sets connection auto-accept; refusals echo
- * the controller's remaining command credit (0.0.10.0 cross-review).
+ * the controller's remaining command credit (0.0.10.0 cross-review) and, for a Command
+ * Complete, the opcode's full return-parameter length (0.0.15.0).
+ * PAIRING also admits the pure link reads LE Read Channel Map, Read RSSI, Get Link Quality,
+ * Read Transmit Power Level (0.0.15.0, EXP2664).
  * (0.0.8.0, architect order after EXP2596.) */
 typedef enum {
     BCMBT_POLICY_OPEN = 0,
@@ -71,6 +74,8 @@ typedef struct bcmbt_policy {
      * controller and the commands admitted to it since; a refusal echoes the difference */
     uint8_t ncmd_last, sent_since;
     uint32_t ev_gen;              /* Command Complete/Status events seen (credit epochs) */
+    const uint8_t *cur_cmd;       /* command under check (refusal echo), NULL outside */
+    size_t cur_len;
     uint32_t scan_en_req[4];      /* Write_Scan_Enable requests by value (receipt, 0.0.12.0) */
     bcmbt_conn conn;              /* pending incoming connection requests (bcmbt_conn.h) */
     struct {                      /* receipts (0.0.14.0), counts only */
@@ -119,11 +124,11 @@ const bcmbt_allow *bcmbt_policy_tier_list(bcmbt_policy_mode tier, size_t *count)
 void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode, int passive_scan_allowed);
 
 /* Inspects one raw HCI command (opcode le16, plen, params).  Returns 1 = send it,
- * 0 = refused: *resp (cap >= 6) holds the synthesized event (raw, no H4 byte) and
+ * 0 = refused: *resp (cap >= BCMBT_POLICY_RESP_MAX) holds the synthesized event (raw, no H4 byte) and
  * *resp_len its length; BCMBT_E_INVAL when *resp cannot be built.  A malformed command
  * is refused in RECEIVE_ONLY mode. */
 int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
-                       uint8_t *resp, size_t cap, size_t *resp_len);
+                       uint8_t *resp, size_t cap, size_t *resp_len);   /* cap >= BCMBT_POLICY_RESP_MAX */
 
 /* An event from the controller (raw, no H4 byte; never a synthesized refusal): a Command
  * Complete of LE Set (Extended) Scan Parameters records the scan type on status 0. */
@@ -131,6 +136,11 @@ void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len);
 
 /* Which event a refusal uses: 1 = Command Status, 0 = Command Complete. */
 int bcmbt_policy_refusal_is_status(uint16_t opcode);
+/* Shape of a refusal (0.0.15.0): returns 1 for Command Status; else 0 with *extra = return
+ * parameter bytes after Status and *echo = what of the command is copied right after it. */
+enum { BCMBT_ECHO_NONE = 0, BCMBT_ECHO_HANDLE = 1, BCMBT_ECHO_BDADDR = 2 };
+int bcmbt_policy_refusal_layout(uint16_t opcode, uint8_t *extra, uint8_t *echo);
+#define BCMBT_POLICY_RESP_MAX 32u   /* largest synthesized refusal event */
 
 #define BCMBT_HCI_STATUS_COMMAND_DISALLOWED 0x0cu
 

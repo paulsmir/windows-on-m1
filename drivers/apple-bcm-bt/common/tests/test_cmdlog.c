@@ -71,6 +71,64 @@ int main(void)
     for (i = 0; i < 20; i++)
         cc(&l, 0x2000, 0x11);
     CHECK(l.fail_total == 24 && bcmbt_cmdlog_fail_word(&l, 15) != 0 && bcmbt_cmdlog_fail_word(&l, 16) == 0);
+    /* 0.0.15.0: tail of the last 16 commands (the 65th.. are visible), status filled */
+    {
+        bcmbt_cmdlog t;
+        bcmbt_cmdlog_init(&t);
+        CHECK(bcmbt_cmdlog_tail_word(&t, 0) == 0);
+        for (i = 0; i < 89; i++)
+            bcmbt_cmdlog_sent(&t, (uint16_t)(0x2000 + i));
+        CHECK(t.seq_n == 89 && t.tail_n == 89);
+        CHECK(bcmbt_cmdlog_seq_word(&t, 64) == 0);                       /* beyond the head log */
+        CHECK((bcmbt_cmdlog_tail_word(&t, 0) & 0xffffu) == 0x2000u + 73u);   /* oldest of the tail */
+        CHECK((bcmbt_cmdlog_tail_word(&t, 15) & 0xffffu) == 0x2000u + 88u);  /* newest */
+        CHECK(bcmbt_cmdlog_tail_word(&t, 16) == 0);
+        cc(&t, (uint16_t)(0x2000 + 80), 0x1f);
+        CHECK(bcmbt_cmdlog_tail_word(&t, 7) == ((0x2000u + 80u) | (0x1fu << 16) | 0x80000000u));
+        bcmbt_cmdlog_refused(&t, 0x2015);
+        CHECK(bcmbt_cmdlog_tail_word(&t, 15) == (0x2015u | (0x0cu << 16) | (1u << 24) | 0x80000000u));
+        /* short log: the tail starts at the first command */
+        bcmbt_cmdlog_init(&t);
+        bcmbt_cmdlog_sent(&t, 0x0c03);
+        CHECK(bcmbt_cmdlog_tail_word(&t, 0) == (0x0c03u | (0xffu << 16) | 0x80000000u) && bcmbt_cmdlog_tail_word(&t, 1) == 0);
+        /* disconnection reasons: first 8 distinct with counts */
+        {
+            uint8_t d[6] = { 0x05, 4, 0x00, 0x40, 0x00, 0x13 };
+            bcmbt_cmdlog_event(&t, d, 6); bcmbt_cmdlog_event(&t, d, 6);
+            d[5] = 0x08; bcmbt_cmdlog_event(&t, d, 6);
+            for (i = 0; i < 10; i++) { d[5] = (uint8_t)(0x30 + i); bcmbt_cmdlog_event(&t, d, 6); }
+            CHECK(t.disc_total == 13 && t.disc_distinct == 12);
+            CHECK(bcmbt_cmdlog_disc_word(&t, 0) == (0x13u | (2u << 16)));
+            CHECK(bcmbt_cmdlog_disc_word(&t, 1) == (0x08u | (1u << 16)));
+            CHECK(bcmbt_cmdlog_disc_word(&t, 7) == (0x35u | (1u << 16)) && bcmbt_cmdlog_disc_word(&t, 8) == 0);
+            d[1] = 5;                                  /* malformed: ignored */
+            bcmbt_cmdlog_event(&t, d, 6);
+            CHECK(t.disc_total == 13);
+        }
+        /* LE meta subevent histogram */
+        {
+            uint8_t m[5] = { 0x3e, 3, 0x01, 0, 0 };
+            bcmbt_cmdlog_event(&t, m, 5);
+            m[2] = 0x0a; bcmbt_cmdlog_event(&t, m, 5);
+            m[2] = 0x22; bcmbt_cmdlog_event(&t, m, 5);
+            CHECK(t.le_meta[1] == 1 && t.le_meta[10] == 1 && t.le_meta[15] == 1);
+        }
+        /* ACL by L2CAP channel: start fragments by CID, continuations, short */
+        {
+            uint8_t att[9] = { 0x40, 0x20, 5, 0, 1, 0, 0x04, 0x00, 0x0a };
+            uint8_t smp[9] = { 0x40, 0x00, 5, 0, 1, 0, 0x06, 0x00, 0x01 };   /* PB 00 (host start) */
+            uint8_t sig[9] = { 0x40, 0x20, 5, 0, 1, 0, 0x05, 0x00, 0x12 };
+            uint8_t oth[9] = { 0x40, 0x20, 5, 0, 1, 0, 0x40, 0x00, 0x00 };
+            uint8_t cont[6] = { 0x40, 0x10, 2, 0, 0xaa, 0xbb };
+            bcmbt_cmdlog_acl(&t, 0, att, 9); bcmbt_cmdlog_acl(&t, 0, att, 9);
+            bcmbt_cmdlog_acl(&t, 1, smp, 9); bcmbt_cmdlog_acl(&t, 0, smp, 9);
+            bcmbt_cmdlog_acl(&t, 0, sig, 9); bcmbt_cmdlog_acl(&t, 0, oth, 9);
+            bcmbt_cmdlog_acl(&t, 0, cont, 6); bcmbt_cmdlog_acl(&t, 0, att, 6);
+            bcmbt_cmdlog_acl(&t, 0, NULL, 0);
+            CHECK(t.acl_rx[0] == 2 && t.acl_rx[1] == 1 && t.acl_rx[2] == 1 && t.acl_rx[3] == 1);
+            CHECK(t.acl_rx[4] == 1 && t.acl_rx[5] == 2 && t.acl_tx[2] == 1 && t.acl_tx[0] == 0);
+        }
+    }
     printf("bcmbt_cmdlog: all tests passed\n");
     return 0;
 }

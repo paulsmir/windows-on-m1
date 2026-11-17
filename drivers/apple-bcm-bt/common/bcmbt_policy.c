@@ -179,6 +179,13 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x03, 0x0028), BCMBT_ALLOW, "WriteAutomaticFlushTimeout" },
     { OP(0x03, 0x0036), BCMBT_ALLOW, "ReadLinkSupervisionTimeout" },
     { OP(0x03, 0x0037), BCMBT_ALLOW, "WriteLinkSupervisionTimeout" },
+    /* 0.0.15.0 (EXP2664): pure reads of an existing link's state, no air procedure.
+     * Windows sent LE Read Channel Map right after an LE connection; its refusal was
+     * followed by BthMini event 5 and an SMP time-out on both attempts. */
+    { OP(0x08, 0x0015), BCMBT_ALLOW, "LEReadChannelMap" },
+    { OP(0x05, 0x0005), BCMBT_ALLOW, "ReadRSSI" },
+    { OP(0x05, 0x0003), BCMBT_ALLOW, "GetLinkQuality" },
+    { OP(0x03, 0x002D), BCMBT_ALLOW, "ReadTransmitPowerLevel" },
     /* 0.0.10.0 (review finding 6): key material written into the controller (possibly
      * non-volatile) is not a receive-only action; EXP2596/EXP2599 show the stack never sent
      * either at tier 1 */
@@ -290,19 +297,111 @@ uint8_t bcmbt_policy_credit(const bcmbt_policy *p)
     return p->ncmd_last > p->sent_since ? (uint8_t)(p->ncmd_last - p->sent_since) : 0u;
 }
 
-static int synth(uint16_t opcode, uint8_t ncmd, uint8_t *resp, size_t cap, size_t *len)
+/* Return parameters after Status of a Command-Complete-class opcode, for a refusal of
+ * full length (0.0.15.0, EXP2664: BthMini event 5 "expected an HCI event with a certain
+ * size" after a status-only refusal of LE Read Channel Map).  extra = bytes after Status;
+ * echo = what follows Status and is copied from the command (Core specification rule for
+ * error returns as recalled: the Connection_Handle / BD_ADDR of the command is returned;
+ * everything else zero).  Sizes are the Core specification's as recalled, UNVERIFIED (not
+ * on this host).  Opcodes not listed return Status only. */
+typedef struct { uint16_t op; uint8_t extra; uint8_t echo; } ret_layout;
+static const ret_layout ret_tab[] = {
+    /* Link Control */
+    { OP(0x01, 0x0008), 6, BCMBT_ECHO_BDADDR },   /* Create Connection Cancel */
+    { OP(0x01, 0x000B), 6, BCMBT_ECHO_BDADDR },   /* Link Key Request Reply */
+    { OP(0x01, 0x000C), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x000D), 6, BCMBT_ECHO_BDADDR },   /* PIN Code Request Reply */
+    { OP(0x01, 0x000E), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x001A), 6, BCMBT_ECHO_BDADDR },   /* Remote Name Request Cancel */
+    { OP(0x01, 0x0020), 7, BCMBT_ECHO_HANDLE },   /* Read LMP Handle: handle, lmp handle, reserved(4) */
+    { OP(0x01, 0x002B), 6, BCMBT_ECHO_BDADDR },   /* IO Capability Request Reply */
+    { OP(0x01, 0x002C), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x002D), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x002E), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x002F), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x0030), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x0033), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x0034), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x0040), 6, BCMBT_ECHO_BDADDR },   /* Truncated Page Cancel */
+    { OP(0x01, 0x0045), 6, BCMBT_ECHO_BDADDR },
+    /* Link Policy */
+    { OP(0x02, 0x0009), 3, BCMBT_ECHO_HANDLE },   /* Role Discovery: handle, role */
+    { OP(0x02, 0x000C), 4, BCMBT_ECHO_HANDLE },   /* Read Link Policy: handle, settings(2) */
+    { OP(0x02, 0x000D), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x02, 0x000E), 2, BCMBT_ECHO_NONE },     /* Read Default Link Policy: settings(2) */
+    { OP(0x02, 0x0011), 2, BCMBT_ECHO_HANDLE },   /* Sniff Subrating */
+    /* Host Controller & Baseband */
+    { OP(0x03, 0x0008), 2, BCMBT_ECHO_HANDLE },   /* Flush */
+    { OP(0x03, 0x000D), 4, BCMBT_ECHO_NONE },     /* Read Stored Link Key: max(2), num(2) */
+    { OP(0x03, 0x0011), 1, BCMBT_ECHO_NONE },     /* Write Stored Link Key: num written */
+    { OP(0x03, 0x0012), 2, BCMBT_ECHO_NONE },     /* Delete Stored Link Key: num deleted */
+    { OP(0x03, 0x0027), 4, BCMBT_ECHO_HANDLE },   /* Read Automatic Flush Timeout */
+    { OP(0x03, 0x0028), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x03, 0x002D), 3, BCMBT_ECHO_HANDLE },   /* Read Transmit Power Level: handle, level */
+    { OP(0x03, 0x0036), 4, BCMBT_ECHO_HANDLE },   /* Read Link Supervision Timeout */
+    { OP(0x03, 0x0037), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x03, 0x0060), 6, BCMBT_ECHO_BDADDR },   /* Send Keypress Notification */
+    /* Status parameters */
+    { OP(0x05, 0x0001), 4, BCMBT_ECHO_HANDLE },   /* Read Failed Contact Counter */
+    { OP(0x05, 0x0002), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x05, 0x0003), 3, BCMBT_ECHO_HANDLE },   /* Read Link Quality: handle, quality */
+    { OP(0x05, 0x0005), 3, BCMBT_ECHO_HANDLE },   /* Read RSSI: handle, rssi */
+    { OP(0x05, 0x0006), 13, BCMBT_ECHO_HANDLE },  /* Read AFH Channel Map: handle, mode, map(10) */
+    { OP(0x05, 0x0007), 8, BCMBT_ECHO_HANDLE },   /* Read Clock: handle, clock(4), accuracy(2) */
+    { OP(0x05, 0x0008), 3, BCMBT_ECHO_HANDLE },   /* Read Encryption Key Size */
+    /* Low Energy */
+    { OP(0x08, 0x0015), 7, BCMBT_ECHO_HANDLE },   /* LE Read Channel Map: handle, map(5) */
+    { OP(0x08, 0x001A), 2, BCMBT_ECHO_HANDLE },   /* LE LTK Request Reply */
+    { OP(0x08, 0x001B), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x08, 0x0020), 2, BCMBT_ECHO_HANDLE },   /* LE Remote Conn Param Request Reply */
+    { OP(0x08, 0x0021), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x08, 0x0022), 2, BCMBT_ECHO_HANDLE },   /* LE Set Data Length */
+    { OP(0x08, 0x0030), 4, BCMBT_ECHO_HANDLE },   /* LE Read PHY: handle, tx, rx */
+    { OP(0x08, 0x0036), 1, BCMBT_ECHO_NONE },     /* LE Set Ext Adv Parameters: selected tx power */
+    { OP(0x08, 0x004B), 2, BCMBT_ECHO_NONE },     /* LE Read Transmit Power: min, max */
+};
+
+int bcmbt_policy_refusal_layout(uint16_t op, uint8_t *extra, uint8_t *echo)
 {
+    size_t i;
+    *extra = 0;
+    *echo = BCMBT_ECHO_NONE;
+    if (bcmbt_policy_refusal_is_status(op))
+        return 1;
+    for (i = 0; i < sizeof(ret_tab) / sizeof(ret_tab[0]); i++) {
+        if (ret_tab[i].op == op) {
+            *extra = ret_tab[i].extra;
+            *echo = ret_tab[i].echo;
+            break;
+        }
+    }
+    return 0;
+}
+
+static int synth(const uint8_t *cmd, size_t cmd_len, uint16_t opcode, uint8_t ncmd, uint8_t *resp,
+                 size_t cap, size_t *len)
+{
+    uint8_t extra, echo;
+    size_t n, have;
     if (!resp || !len || cap < 6)
         return BCMBT_E_INVAL;
-    if (bcmbt_policy_refusal_is_status(opcode)) {
+    if (bcmbt_policy_refusal_layout(opcode, &extra, &echo)) {
         resp[0] = 0x0f; resp[1] = 4; resp[2] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED; resp[3] = ncmd;
         bcmbt_put16(resp + 4, opcode);
-    } else {
-        resp[0] = 0x0e; resp[1] = 4; resp[2] = ncmd;
-        bcmbt_put16(resp + 3, opcode);
-        resp[5] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED;
+        *len = 6;
+        return 0;
     }
-    *len = 6;
+    if (cap < 6u + extra)
+        return BCMBT_E_INVAL;
+    resp[0] = 0x0e; resp[1] = (uint8_t)(4u + extra); resp[2] = ncmd;
+    bcmbt_put16(resp + 3, opcode);
+    resp[5] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED;
+    memset(resp + 6, 0, extra);
+    n = echo == BCMBT_ECHO_HANDLE ? 2u : echo == BCMBT_ECHO_BDADDR ? 6u : 0u;
+    have = cmd_len > 3u ? cmd_len - 3u : 0u;
+    if (n && have >= n)
+        memcpy(resp + 6, cmd + 3, n);   /* the command's own handle / address */
+    *len = 6u + extra;
     return 0;
 }
 
@@ -415,7 +514,7 @@ static int scan_tier(const bcmbt_policy *p)
 static int refuse(bcmbt_policy *p, uint16_t op, uint8_t *resp, size_t cap, size_t *len)
 {
     p->refused++;
-    return synth(op, bcmbt_policy_credit(p), resp, cap, len) == 0 ? 0 : BCMBT_E_INVAL;
+    return synth(p->cur_cmd, p->cur_len, op, bcmbt_policy_credit(p), resp, cap, len) == 0 ? 0 : BCMBT_E_INVAL;
 }
 
 /* Set_Event_Filter: Filter_Type 0x02 (connection setup) only with Auto_Accept_Flag 0x01 (do
@@ -512,7 +611,14 @@ static int check_inner(bcmbt_policy *p, const uint8_t *cmd, size_t len,
 int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
                        uint8_t *resp, size_t cap, size_t *resp_len)
 {
-    int r = check_inner(p, cmd, len, resp, cap, resp_len);
+    int r;
+    if (!p)
+        return BCMBT_E_INVAL;
+    p->cur_cmd = cmd;      /* for refuse(): handle / address echo */
+    p->cur_len = len;
+    r = check_inner(p, cmd, len, resp, cap, resp_len);
+    p->cur_cmd = NULL;
+    p->cur_len = 0;
     if (r != 1)
         return r;
     if (p->sent_since != 0xffu && bcmbt_get16(cmd) != OP(0x03, 0x0035))
