@@ -524,7 +524,10 @@ class AppleAudioD0ReceiptTests(unittest.TestCase):
             self.assertIn("AaD0Receipt(Ctx, " + step, probe)
         i2c = (WIN / "src" / "i2c.c").read_text()
         self.assertIn("READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_REV))", i2c)
-        self.assertEqual(i2c.count("I2cWaitDone(Ctx, t)"), 2)
+        # both transfer kinds go through the shared sequence (apple_audio_i2c.c) and record their trace slot
+        self.assertEqual(i2c.count("return Finish(Ctx, t, &info, r);"), 2)
+        self.assertIn("AaI2cXferWrite(&b,", i2c)
+        self.assertIn("AaI2cXferRead(&b,", i2c)
         inf = (WIN / "AppleAudio.inf").read_text()
         self.assertIn("HKR,Parameters,D0Step,0x00010001,0", inf)
 

@@ -132,6 +132,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONG ModelEventCount[AA_ME_COUNT]; /* receipt ModelEvents (accepted events, LinkLock) */
     /* D0 diagnostics (H1s EXP2686: Code 10 / 0xC000009E from D0Entry, cause not named).  Written by
      * AaD0Receipt only; no decision reads them. */
+    ULONG I2cCtl;                         /* CTL value for resets (AaI2cCtlValue with the read REV) */
     ULONG I2cRegs[5];                     /* after AaI2cInit: CTL, SMSTA, IMASK, REV (0x28), XFSTA (0x0c) */
     AA_I2C_TRACE I2cTrace[AA_I2C_TRACE_N]; /* the first AA_I2C_TRACE_N transfers since AaI2cTraceReset */
     ULONG I2cTraceCount;

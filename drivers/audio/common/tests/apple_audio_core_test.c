@@ -10,6 +10,7 @@
 
 #include "apple_audio_codecs.h"
 #include "apple_audio_hw.h"
+#include "apple_audio_i2c.h"
 #include "apple_audio_stream_fsm.h"
 #include "speaker_protection.h"
 #include "apple_audio_machine.h"
@@ -325,6 +326,129 @@ static void TestAdmac(void)
     CHECK(AaAdmacDescriptor(0x123456780ull, 0x1000, d) == 0);
     CHECK(d[0] == 0x23456780u && d[1] == 1u && d[2] == 0x1000u && d[3] == 0x10000u);
     CHECK(AaAdmacDescriptor(0x1000, 6, d) != 0);
+}
+
+
+/* ---- Apple I2C controller model for the transfer sequence (apple_audio_i2c.c) ----
+ * Register semantics from Linux i2c-pasemi-core.c: SMSTA W1C with MRNE = RX FIFO not empty and MTE = TX FIFO
+ * empty, CTL MRR/MTR flush the FIFOs (self-clearing), a TX word with STOP runs the transfer. */
+struct fake_i2c {
+    uint32_t ctl, smsta, imask;
+    uint32_t rx[16], rx_n, rx_head;
+    uint8_t dev[4];      /* bytes the device returns for a read */
+    uint32_t dev_n;
+    uint32_t end_bits;   /* extra SMSTA bits at the end of every transfer (e.g. TOM, MTN) */
+    int no_xen;          /* the transfer never ends */
+    int stuck_xip;       /* XIP never clears */
+    uint64_t t_us;
+    uint32_t resets;     /* CTL writes */
+};
+
+static uint32_t FakeRd(void *c, uint32_t off)
+{
+    struct fake_i2c *f = c;
+    if (off == AA_I2C_REG_SMSTA)
+        return f->smsta | (f->rx_n > f->rx_head ? AA_I2C_SMSTA_MRNE : 0) | AA_I2C_SMSTA_MTE |
+               (f->stuck_xip ? AA_I2C_SMSTA_XIP : 0);
+    if (off == AA_I2C_REG_MRXFIFO)
+        return f->rx_n > f->rx_head ? f->rx[f->rx_head++] : AA_I2C_RX_EMPTY;
+    if (off == AA_I2C_REG_CTL)
+        return f->ctl;
+    return 0;
+}
+
+static void FakeWr(void *c, uint32_t off, uint32_t v)
+{
+    struct fake_i2c *f = c;
+    uint32_t i;
+    if (off == AA_I2C_REG_CTL) {
+        if (v & AA_I2C_CTL_MRR)
+            f->rx_n = f->rx_head = 0;
+        f->ctl = v & ~(AA_I2C_CTL_MRR | AA_I2C_CTL_MTR);
+        f->resets++;
+    } else if (off == AA_I2C_REG_SMSTA) {
+        f->smsta &= ~v;
+    } else if (off == AA_I2C_REG_IMASK) {
+        f->imask = v;
+    } else if (off == AA_I2C_REG_MTXFIFO && (v & AA_I2C_TX_STOP) && !f->no_xen) {
+        f->smsta |= AA_I2C_SMSTA_XEN | f->end_bits;
+        if (v & AA_I2C_TX_READ)
+            for (i = 0; i < (v & 0xffu) && i < f->dev_n && f->rx_n < 16; i++)
+                f->rx[f->rx_n++] = f->dev[i];
+    }
+}
+
+static void FakeStall(void *c, uint32_t us) { ((struct fake_i2c *)c)->t_us += us; }
+static uint64_t FakeNow(void *c) { return ((struct fake_i2c *)c)->t_us; }
+
+static struct aa_i2c_bus FakeBus(struct fake_i2c *f)
+{
+    struct aa_i2c_bus b;
+    memset(f, 0, sizeof(*f));
+    b.ctx = f;
+    b.rd = FakeRd;
+    b.wr = FakeWr;
+    b.stall_us = FakeStall;
+    b.now_us = FakeNow;
+    b.ctl = AaI2cCtlValue(24000000u, 100000u, 6u);
+    return b;
+}
+
+/* Linux pasemi error handling (architect decision after H1s-2): TOM after a transfer is an error, and a
+ * stale RX byte left by an earlier transfer is flushed by the clear step, never returned as data. */
+static void TestI2cErrorHandling(void)
+{
+    struct fake_i2c f;
+    struct aa_i2c_bus b;
+    struct aa_i2c_info info;
+    const uint8_t page[2] = {0x00, 0x10};
+    uint8_t v = 0;
+
+    /* Clean idle bus: a write succeeds without a reset. */
+    b = FakeBus(&f);
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_OK && info.reset == 0 && f.resets == 0);
+    CHECK(info.smsta_after & AA_I2C_SMSTA_XEN);
+
+    /* A write that ends XEN + TOM fails (the former mask JMD/JAM/MTO/MTA/MTN reported success). */
+    b = FakeBus(&f);
+    f.end_bits = AA_I2C_SMSTA_TOM;
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_ERROR);
+    CHECK((info.smsta_after & AA_I2C_SMSTA_TOM) && f.resets == 1); /* failed transfer resets, as before */
+
+    /* A stale RX byte (0xEE, MRNE set) left by an earlier transfer: the clear step resets the controller,
+     * which flushes the FIFO, and the read returns the device's byte. */
+    b = FakeBus(&f);
+    f.rx[f.rx_n++] = 0xeeu;
+    f.dev[0] = 0x42;
+    f.dev_n = 1;
+    CHECK(AaI2cXferRead(&b, 0x48, 0x01, &v, 1, &info) == AA_I2CR_OK);
+    CHECK(v == 0x42 && info.reset == 1 && (info.smsta_clear & AA_I2C_SMSTA_MRNE));
+
+    /* An error bit left set from before (MTN) also resets before the next transfer. */
+    b = FakeBus(&f);
+    f.smsta = AA_I2C_SMSTA_MTN;
+    f.dev[0] = 0xa8;
+    f.dev_n = 1;
+    CHECK(AaI2cXferRead(&b, 0x48, 0x02, &v, 1, &info) == AA_I2CR_OK && v == 0xa8 && info.reset == 1);
+
+    /* NACK at the end: error. No XEN: timeout after the 100 ms bound. XIP stuck: STUCK, no TX word sent. */
+    b = FakeBus(&f);
+    f.end_bits = AA_I2C_SMSTA_MTN;
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_ERROR);
+    b = FakeBus(&f);
+    f.no_xen = 1;
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_TIMEOUT && info.wait_us >= AA_I2C_WAIT_US);
+    b = FakeBus(&f);
+    f.stuck_xip = 1;
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_STUCK);
+
+    /* Fewer bytes than asked: RX_EMPTY (unchanged). Unconfigured controller: BADARG. */
+    b = FakeBus(&f);
+    f.dev_n = 0;
+    CHECK(AaI2cXferRead(&b, 0x48, 0x01, &v, 1, &info) == AA_I2CR_RX_EMPTY);
+    b = FakeBus(&f);
+    b.ctl = 0;
+    CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_BADARG);
 }
 
 static void TestI2c(void)
@@ -1349,6 +1473,7 @@ int main(void)
     TestDart();
     TestAdmac();
     TestI2c();
+    TestI2cErrorHandling();
     TestTasCaps();
     TestProtection();
     TestSenseGapWhilePlaying();
