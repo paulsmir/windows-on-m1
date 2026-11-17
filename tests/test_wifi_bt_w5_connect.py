@@ -854,7 +854,8 @@ class W5Connect(unittest.TestCase):
         self.assertLess(early.index("ctx->MbMaskReg), 0);"), early.index("ctx->MbIntReg), st);"))
         self.assertIn("claimed = TRUE;", early)
         self.assertIn("BcmSelectMbRegs(Ctx);", body(BUS, "static VOID BcmMsgbufUp("))
-        for r in ("StartMbIntBefore", "StartMbIntAfter", "IsrEarly", "IsrEarlyLast"):
+        self.assertIn("InterlockedCompareExchange(&ctx->UnclaimedSnapTaken, 1, 0) == 0", isr)   # once per start
+        for r in ("StartMbIntBefore", "StartMbIntAfter", "IsrEarly", "IsrEarlyLast", "IsrUnclaimedSnap"):
             self.assertIn(f'L"{r}"', BUS)
 
     def test_key_counters_no_dangling_else(self):

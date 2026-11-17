@@ -903,6 +903,17 @@ BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
             InterlockedIncrement(&ctx->IsrEarly);
             InterlockedExchange(&ctx->IsrEarlyLast, (LONG)st);
             claimed = TRUE;
+        } else if (plan == BCM_ISR_NONE && st != 0xffffffffu &&
+                   InterlockedCompareExchange(&ctx->UnclaimedSnapTaken, 1, 0) == 0) {
+            /* 0.1.51.0: once per start - the line fired but our MAILBOXINT is clear */
+            PUCHAR p2 = (PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2;
+            ctx->UnclaimedSnap[0] = up ? 1u : 0u;
+            ctx->UnclaimedSnap[1] = st;
+            ctx->UnclaimedSnap[2] = READ_REGISTER_ULONG((volatile ULONG *)(p2 + 0x20u));   /* INTSTATUS */
+            ctx->UnclaimedSnap[3] = READ_REGISTER_ULONG((volatile ULONG *)(p2 + 0x24u));   /* INTMASK */
+            ctx->UnclaimedSnap[4] = READ_REGISTER_ULONG((volatile ULONG *)(p2 + BCM_PCIE2_MAILBOXINT));
+            ctx->UnclaimedSnap[5] = READ_REGISTER_ULONG((volatile ULONG *)(p2 + BCM_PCIE2_MAILBOXMASK));
+            ctx->UnclaimedSnap[6] = READ_REGISTER_ULONG((volatile ULONG *)(p2 + BCM_PCIE2_64_MAILBOXMASK));
         } else if (plan == BCM_ISR_CLAIM) {
             LONG n;
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbMaskReg), 0);
@@ -4111,6 +4122,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     InterlockedExchange(&ctx->IsrCount, 0);    /* 0.1.48.0: the storm guard is re-armed per start */
     bcm_storm_reset(&ctx->Storm);              /* 0.1.49.0 (no ISR connected yet at Prepare) */
     InterlockedExchange(&ctx->IsrEarly, 0);    /* 0.1.51.0 */
+    InterlockedExchange(&ctx->UnclaimedSnapTaken, 0);
     InterlockedExchange(&ctx->GuardQueued, 0);
     InterlockedExchange(&ctx->StormGuard, 0);
     RtlZeroMemory(&ctx->StopPlan, sizeof(ctx->StopPlan));
@@ -4306,6 +4318,8 @@ VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"GuardLastAtMs", (ULONG)InterlockedCompareExchange(&Ctx->GuardLastAtMs, 0, 0));
     BcmWriteReceipt(Device, L"IsrEarly", (ULONG)InterlockedCompareExchange(&Ctx->IsrEarly, 0, 0));          /* 0.1.51.0 */
     BcmWriteReceipt(Device, L"IsrEarlyLast", (ULONG)InterlockedCompareExchange(&Ctx->IsrEarlyLast, 0, 0));
+    if (InterlockedCompareExchange(&Ctx->UnclaimedSnapTaken, 0, 0))
+        BcmWriteReceiptBinary(Device, L"IsrUnclaimedSnap", Ctx->UnclaimedSnap, (ULONG)sizeof(Ctx->UnclaimedSnap));
 }
 
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)

@@ -276,6 +276,10 @@ typedef struct BCM_BUS {
     bcm_storm Storm;                 /* 0.1.49.0: every ISR entry, every state (under the ISR lock) */
     volatile LONG GuardLastReason, GuardLastAtMs;
     volatile LONG IsrEarly, IsrEarlyLast;   /* 0.1.51.0: start-window claims (ack + mask in the ISR) */
+    /* 0.1.51.0: first unclaimed entry with the device reachable: what else could hold the
+     * line (MAILBOXINT/MASK of both layouts and PCIE2 INTSTATUS/INTMASK at 0x20/0x24) */
+    volatile LONG UnclaimedSnapTaken;
+    ULONG UnclaimedSnap[7];
     volatile LONG Claims;
     volatile LONG D2hItems;
     volatile LONG OtherItems;
