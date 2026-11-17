@@ -1040,8 +1040,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
   AdmissionRecordStartStage(context, AdmissionStartComplete, STATUS_SUCCESS);
   context->MpoGate.StartExitQpc = AdmissionMpoGateQpc(context);
   AdmissionRecordMpoGate(context);
-  *NumberOfVideoPresentSources = 1;
-  *NumberOfChildren = 1;
+  /* TBX-S2a: 1 and 1 unless Wom1ExternalDisplays and broker instances
+   * (display_targets_windows.c). */
+  AdmissionDisplayTargetsStart(context, NumberOfVideoPresentSources, NumberOfChildren);
   AdmissionRecordDevice(context->PhysicalDeviceObject,
                         AdmissionReceiptStartSucceeded, STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -1074,6 +1075,7 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext,
                         STATUS_SUCCESS);
   if (context->ObjectAdapter.DeviceCount != 0u)
     STOP_REFUSE(ADMISSION_STOP_REFUSED_DEVICE_COUNT, STATUS_DEVICE_BUSY);
+  AdmissionDisplayTargetsStop(context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   status = AdmissionGpuvaG3Stop(context);
   if (!NT_SUCCESS(status)) STOP_REFUSE(ADMISSION_STOP_REFUSED_G3, status);
