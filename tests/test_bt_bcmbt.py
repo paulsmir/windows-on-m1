@@ -69,6 +69,16 @@ class Package(unittest.TestCase):
         # the 4377 is a T2-era Intel Mac chip: in the table for completeness, not packaged
         self.assertEqual(inf_ids, table_ids - {"5FA0"})
 
+    def test_radio_off_by_default(self):
+        inf = (BT / "windows/AppleBcmBt.inf").read_text()
+        self.assertRegex(inf, r"HKR,Parameters,RadioPolicy,0x00010003,1\b")
+        src = (BT / "windows/AppleBcmBt.c").read_text()
+        self.assertIn("bcmbt_policy_check(&ctx->Policy", src)
+        bare = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000))
+        self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", bare)
+        opened = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True)
+        self.assertIn("Name RadioPolicy -PropertyType DWord -Value 0", opened)
+
     def test_no_vendor_data_in_tree(self):
         for p in BT.rglob("*"):
             if p.is_file():

@@ -33,9 +33,10 @@
 #include <bthxddi.h>
 
 #include "bcmbt_boot.h"
+#include "bcmbt_policy.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.3.0"
+#define BT_VERSION_STR L"0.0.4.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -93,6 +94,8 @@ typedef struct BT_DEV {
     bcmbt_rings Rings;
     BOOLEAN RingsOpen, Booted, MasterOn;
     BOOLEAN BarWritesAllowed;  /* posted-write gate passed (bcmbt_bar_posted_ok) */
+    bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
+    ULONG FirstRefusedOpcode;
     BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
                                 * rings may be touched (written under Lock) */
 
@@ -1180,7 +1183,7 @@ typedef struct BT_DONE {
 /* Under Lock: pair FIFO packets with pending reads; the requests are completed by the
  * caller after the lock is released. */
 static ULONG BtPairFifo(_In_ PBT_DEV Ctx, _Inout_ BT_FIFO *F, _In_ WDFQUEUE Q, _In_ UCHAR Type,
-                        _Out_writes_(Max) BT_DONE *Done, _In_ ULONG Max)
+                        _Out_writes_to_(Max, return) BT_DONE *Done, _In_ ULONG Max)
 {
     ULONG n = 0;
     while (F->Count && n < Max) {
@@ -1288,6 +1291,34 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
             bthx_write_parse(in, InLen, &type, &pkt, &len) != BCMBT_OK) {
             st = STATUS_INVALID_PARAMETER;
             break;
+        }
+        if (type == BTHX_TYPE_COMMAND) {
+            /* radio policy: in receive-only mode a command that would transmit or answer
+             * over the air never reaches the chip; the stack gets Command Disallowed */
+            UCHAR resp[8];
+            size_t rl = 0;
+            int pc;
+            BOOLEAN queued = FALSE;
+            WdfSpinLockAcquire(ctx->Lock);
+            pc = bcmbt_policy_check(&ctx->Policy, pkt, len, resp, sizeof(resp), &rl);
+            if (pc == 0) {
+                queued = BtFifoPut(ctx->EvFifo, resp, (ULONG)rl);
+                if (!ctx->FirstRefusedOpcode)
+                    ctx->FirstRefusedOpcode = bcmbt_get16(pkt);
+            }
+            WdfSpinLockRelease(ctx->Lock);
+            if (pc == 0) {
+                st = queued ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+                if (queued) {
+                    *(PULONG)out = len;
+                    info = sizeof(ULONG);
+                }
+                break;
+            }
+            if (pc < 0) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
+            }
         }
         st = BtSend(ctx, (UCHAR)(type == BTHX_TYPE_COMMAND ? BCMBT_XFER_HCI_H2D : BCMBT_XFER_ACL_H2D), pkt, len, TRUE);
         if (NT_SUCCESS(st)) {
@@ -1578,6 +1609,9 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     BtReceipt(Device, L"ReadTooSmall", (ULONG)ctx->ReadTooSmall);
     BtReceipt(Device, L"ReadEventMaxLength", (ULONG)ctx->ReadEvMax);
     BtReceipt(Device, L"ReadAclMaxLength", (ULONG)ctx->ReadAclMax);
+    BtReceipt(Device, L"RadioPolicy", (ULONG)ctx->Policy.mode);
+    BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
+    BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
     BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
     BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
     BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);
@@ -1636,6 +1670,12 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
         ctx->FlrMode = 1;
     if (!BtParamUlong(dev, L"BootPoll", &ctx->BootPoll) || ctx->BootPoll > 1)
         ctx->BootPoll = 0;
+    {   /* radio off by default: only an explicit RadioPolicy 0 lets the stack transmit */
+        ULONG rp = 1;
+        if (!BtParamUlong(dev, L"RadioPolicy", &rp) || rp != 0)
+            rp = 1;
+        bcmbt_policy_init(&ctx->Policy, rp == 0 ? BCMBT_POLICY_OPEN : BCMBT_POLICY_RECEIVE_ONLY);
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = dev;

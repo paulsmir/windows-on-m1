@@ -120,7 +120,8 @@ def _bytes(name: str, data: bytes) -> list[str]:
 
 
 def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
-                 posted: tuple[int, int] | None = None, arm: bool = False) -> str:
+                 posted: tuple[int, int] | None = None, arm: bool = False,
+                 allow_transmit: bool = False) -> str:
     """PowerShell for the guest; it travels on ssh stdin only.  The guest prints lengths
     and booleans, never values."""
     if not 1 <= stage <= 6:
@@ -142,6 +143,8 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
     lines += _bytes("PtbSha256", bytes.fromhex(PTB_SHA))
     if arm and stage < 3:
         raise StageError("--arm applies to stages that write to the chip (3..6)")
+    # radio off by default: only an explicit --allow-transmit (after the user's yes) opens it
+    lines.append(f"New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value {0 if allow_transmit else 1} -Force | Out-Null")
     # one-shot: the driver sets Arm to 0 and flushes it before its first chip write
     lines.append(f"New-ItemProperty -Path $k -Name Arm -PropertyType DWord -Value {1 if arm else 0} -Force | Out-Null")
     if posted is not None:
@@ -186,6 +189,8 @@ def main(argv=None) -> int:
                    help="stage only Stage/DMA window/firmware/board (enough for stages 1-4)")
     s.add_argument("--board", default="shikoku", help="board for --no-secrets (ADT module-instance)")
     s.add_argument("--arm", action="store_true", help="one-shot arm for one chip-writing run (stage >= 3)")
+    s.add_argument("--allow-transmit", action="store_true",
+                   help="RadioPolicy 0: let the Windows stack transmit (only after the user's yes)")
     c = sub.add_parser("check")
     c.add_argument("paths", nargs="+")
     sub.add_parser("clear")
@@ -202,7 +207,8 @@ def main(argv=None) -> int:
             board = a.board.encode()
             if not board.isalnum():
                 raise StageError("board must be alphanumeric")
-            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(), a.arm), 60).strip())
+            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(), a.arm,
+                                         a.allow_transmit), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":
@@ -211,7 +217,8 @@ def main(argv=None) -> int:
                 print("BT_SECRET_IN", h)
             return 1 if hits else 0
         if a.cmd == "stage":
-            print(wms.guest(stage_script(d, a.stage, wms.dma_window(), posted_window(), a.arm), 60).strip())
+            print(wms.guest(stage_script(d, a.stage, wms.dma_window(), posted_window(), a.arm, a.allow_transmit),
+                            60).strip())
             return 0
         print(wms.guest(CLEAR_SCRIPT, 60).strip())
         return 0
