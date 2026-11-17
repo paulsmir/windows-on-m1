@@ -12,6 +12,8 @@
 
 enum {
     G_READY, G_CLEAN_FAIL, G_RUNNING, G_SLEEP, G_RESUME_ALIVE, G_SHUTDOWN, G_D0EXIT,
+    G_D0EXIT_STOP,   /* D0Exit begins stopping the chip (BME off, FLR / quiesce); a crash
+                      * here is a hang in the stop (cross-review N1) */
 };
 void g_init(int clear_at_shutdown);   /* empty registry, StartMode 1 proven for this version */
 int g_boot(void);                     /* new boot: memory = disk; 1 = the decision started the chip */

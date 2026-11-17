@@ -42,7 +42,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.18.0"
+#define BT_VERSION_STR L"0.0.19.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -2199,22 +2199,24 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
         WdfTimerStop(ctx->Timer, TRUE);
         ctx->TimerOn = FALSE;
     }
-    /* 0.0.18.0 (cross-review B3): only a D0Exit that ends the boot's live period is the
-     * orderly exit - device removal/stop/restart (D3Final) or system shutdown/restart.
-     * Sleep, hibernate and radio off change nothing: the boot is not over (a crash later
-     * in it is counted at the next boot). */
-    {
-        POWER_ACTION a = WdfDeviceGetSystemPowerAction(Device);
-        if (Target == WdfPowerDeviceD3Final || a == PowerActionShutdown || a == PowerActionShutdownReset ||
-            a == PowerActionShutdownOff)
-            (VOID)BtStartPoint(ctx, BCMBT_PT_EXIT);
-    }
     if (Target == WdfPowerDeviceD3Final) {
         BtDeviceStop(ctx);       /* still in D0: BME off and FLR before pci.sys powers down */
     } else {
         BtHostStop(ctx);
         if (ctx->Booted)
             BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_QUIESCE);
+    }
+    /* 0.0.18.0 (cross-review B3): only a D0Exit that ends the boot's live period is the
+     * orderly exit - device removal/stop/restart (D3Final) or system shutdown/restart.
+     * Sleep, hibernate and radio off change nothing: the boot is not over (a crash later
+     * in it is counted at the next boot).
+     * 0.0.19.0 (cross-review N1): written only AFTER the chip stop above, so a stop that
+     * stalls (EXP2579 class) leaves StartLive set and is counted at the next boot. */
+    {
+        POWER_ACTION a = WdfDeviceGetSystemPowerAction(Device);
+        if (Target == WdfPowerDeviceD3Final || a == PowerActionShutdown || a == PowerActionShutdownReset ||
+            a == PowerActionShutdownOff)
+            (VOID)BtStartPoint(ctx, BCMBT_PT_EXIT);
     }
     /* 0.0.11.0: no request is pending across a power transition; credit back to post-setup */
     WdfSpinLockAcquire(ctx->Lock);

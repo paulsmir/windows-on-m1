@@ -28,3 +28,13 @@ if WALK_K=3 WALK_SEQ=6,2,6,2,6 "$old/walk" 2> "$old/err"; then
 fi
 grep -q "FAIL .*I1" "$old/err" || { cat "$old/err"; exit 1; }
 echo "RED as required (reviewer's B3 sequence, K=3): $(cat "$old/err")"
+# cross-review N1: the current module with the 0.0.18.0 (a547d97d0) D0Exit order (exit
+# written before the chip stop) must fail on hangs in the stop (o14)
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g -DSTART_GLUE_EXIT_BEFORE_STOP -I"$here" \
+    "$here/../bcmbt_start.c" "$here/start_glue.c" "$here/test_start_walk.c" -o "$old/walk18"
+if WALK_NO_I3=1 WALK_SEQ=14,14,14 "$old/walk18" 2> "$old/err"; then
+    echo "UNEXPECTED: the 0.0.18.0 exit order passed a repeated hang in the chip stop"
+    exit 1
+fi
+grep -q "FAIL .*I1" "$old/err" || { cat "$old/err"; exit 1; }
+echo "RED as required (N1, 0.0.18.0 D0Exit order): $(cat "$old/err")"

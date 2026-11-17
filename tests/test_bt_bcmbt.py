@@ -350,8 +350,10 @@ class Stager(unittest.TestCase):
         self.assertNotIn("BtStartPoint", body("static NTSTATUS BtSelfIoInit("))
         x = body("static NTSTATUS BtD0Exit(")
         self.assertIn("Target == WdfPowerDeviceD3Final || a == PowerActionShutdown", x)
-        self.assertLess(x.index("BCMBT_PT_EXIT"), x.index("BtDeviceStop("))
-        self.assertLess(x.index("BCMBT_PT_EXIT"), x.index("BtHostStop("))
+        # cross-review N1: the orderly exit is written only after the chip stop (BME off,
+        # FLR, or the quiesce write), so a stalled stop stays counted
+        for stop in ("BtDeviceStop(", "BtHostStop(", "BCMBT_SLEEP_QUIESCE"):
+            self.assertLess(x.index(stop), x.index("BCMBT_PT_EXIT"), stop)
         sh = body("static NTSTATUS BtWdmShutdown(")
         self.assertLess(sh.index("BtDeviceStop(ctx)"), sh.index("BCMBT_PT_SHUTDOWN"))
         self.assertIn("ctx->ClearAtShutdown == 1", sh)

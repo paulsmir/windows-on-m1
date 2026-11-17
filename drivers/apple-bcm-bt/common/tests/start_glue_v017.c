@@ -59,7 +59,7 @@ void g_point(int pt)
     case G_CLEAN_FAIL: e = BCMBT_EV_CLEAN_FAIL; break;
     case G_RUNNING: e = BCMBT_EV_RUNNING; break;
     case G_RESUME_ALIVE: e = BCMBT_EV_RESUME; break;
-    case G_SLEEP: case G_D0EXIT: e = BCMBT_EV_D0EXIT; break;
+    case G_SLEEP: case G_D0EXIT: case G_D0EXIT_STOP: e = BCMBT_EV_D0EXIT; break;   /* exit before the stop */
     default: return;   /* no shutdown notification in 0.0.17.0 */
     }
     if (bcmbt_start_event(&g.mem, e))

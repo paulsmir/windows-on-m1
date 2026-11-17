@@ -60,7 +60,12 @@ void g_point(int pt)
     switch (pt) {
     case G_READY: p = BCMBT_PT_READY; break;
     case G_CLEAN_FAIL: p = BCMBT_PT_CLEAN_FAIL; break;
-    case G_D0EXIT: p = BCMBT_PT_EXIT; break;
+    case G_D0EXIT: p = BCMBT_PT_EXIT; break;   /* written after the chip stop (N1) */
+#ifdef START_GLUE_EXIT_BEFORE_STOP
+    /* 0.0.18.0 (a547d97d0) order, for start_walk_red_v017.sh only: the orderly exit was
+     * written before the chip stop */
+    case G_D0EXIT_STOP: p = BCMBT_PT_EXIT; break;
+#endif
     case G_SHUTDOWN: p = BCMBT_PT_SHUTDOWN; break;
     default: return;   /* RUNNING (B1), sleep and resume: nothing to write */
     }
