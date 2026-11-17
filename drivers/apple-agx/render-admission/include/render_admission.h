@@ -986,24 +986,6 @@ typedef struct _ADMISSION_CONTEXT {
   /* rc106: D3DKMDT_VPPS_* transform of the committed source to the panel. */
   ULONG CommittedScaling;
   ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
-  /* TBX-S2a: display targets (Wom1ExternalDisplays) and the m1n1 broker
-   * instance pages; one target and no pages by default. */
-  ADMISSION_DISPLAY_TARGETS DisplayTargets;
-  volatile UCHAR *DisplayInstancePages;
-  KSPIN_LOCK DisplayTargetsLock;
-#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
-  /* TBX-S2a 3b: one broker client per external instance page (the shared
-   * apple_agx_scanout.c client over the page's present block). */
-  struct _ADMISSION_DISPLAY_INSTANCE {
-    struct _ADMISSION_CONTEXT *Adapter;
-    ULONG Instance;
-    BOOLEAN Ready;
-    APPLE_AGX_SCANOUT_CLIENT Client;
-    ULONGLONG PendingAddress; /* PrimaryAddress of the queued flip */
-    ULONGLONG ActiveAddress;  /* of the last latched flip (vsync) */
-  } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
-  volatile LONG DisplayHotplugPending;
-#endif
   volatile LONG SourceAddressStage;
   volatile LONG SourceAddressStatus;
   volatile LONG SourceAddressReceiptState;
@@ -1387,6 +1369,25 @@ typedef struct _ADMISSION_CONTEXT {
   UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
   ADMISSION_START_POLICY_RUNTIME StartPolicy;
+  /* TBX-S2a: kept last so no existing field offset moves. */
+  /* TBX-S2a: display targets (Wom1ExternalDisplays) and the m1n1 broker
+   * instance pages; one target and no pages by default. */
+  ADMISSION_DISPLAY_TARGETS DisplayTargets;
+  volatile UCHAR *DisplayInstancePages;
+  KSPIN_LOCK DisplayTargetsLock;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3b: one broker client per external instance page (the shared
+   * apple_agx_scanout.c client over the page's present block). */
+  struct _ADMISSION_DISPLAY_INSTANCE {
+    struct _ADMISSION_CONTEXT *Adapter;
+    ULONG Instance;
+    BOOLEAN Ready;
+    APPLE_AGX_SCANOUT_CLIENT Client;
+    ULONGLONG PendingAddress; /* PrimaryAddress of the queued flip */
+    ULONGLONG ActiveAddress;  /* of the last latched flip (vsync) */
+  } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
+  volatile LONG DisplayHotplugPending;
+#endif
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
