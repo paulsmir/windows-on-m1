@@ -415,3 +415,20 @@ unsigned int AdmissionDisplayExternalPrimaryOk(const ADMISSION_DISPLAY_TARGETS *
       return 1u;
   return 0u;
 }
+
+unsigned int AdmissionDisplayExternalPlaneOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                             unsigned int Source, unsigned int LayerIndex,
+                                             unsigned int SrcWidth, unsigned int SrcHeight,
+                                             int DstLeft, int DstTop, unsigned int DstWidth,
+                                             unsigned int DstHeight, unsigned int RotationIdentity) {
+  const ADMISSION_DISPLAY_TARGET *t;
+
+  if (Source == 0u || !AdmissionDisplayTargetsConnected(Targets, Source))
+    return 0u;
+  t = &Targets->Target[Source];
+  if (!t->Committed || t->Source != Source || LayerIndex != 0u || !RotationIdentity)
+    return 0u;
+  return DstLeft == 0 && DstTop == 0 && SrcWidth == t->Mode.Width &&
+         SrcHeight == t->Mode.Height && DstWidth == t->Mode.Width &&
+         DstHeight == t->Mode.Height;
+}

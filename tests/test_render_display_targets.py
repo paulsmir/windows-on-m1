@@ -85,6 +85,10 @@ class RenderDisplayTargetsTests(unittest.TestCase):
                         lifecycle.index("AdmissionDisplayTargetsStop(context);"))
         self.assertLess(lifecycle.index("AdmissionDisplayTargetsQuiesce(context);"),
                         lifecycle.index("status = AdmissionScanoutStop(context);"))
+        mpo = (DRIVER / "src/mpo_windows.c").read_text()
+        i = mpo.index("AdmissionDisplayExternalCheckPlanes(")
+        self.assertGreater(mpo[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                           mpo[:i].rfind("#endif"))
         interrupt = (DRIVER / "src/interrupt.c").read_text()
         for call in ("AdmissionDisplayInstancesInterrupt(", "AdmissionDisplayInstancesDpc("):
             i = interrupt.index(call)

@@ -476,7 +476,9 @@ NTSTATUS AdmissionDisplayExternalCommit(ADMISSION_CONTEXT *Context,
                  ? STATUS_SUCCESS
                  : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
-    /* finding 5: qualify and register the instance here (PASSIVE) */
+    /* finding 5: qualify and register the instance here (PASSIVE); a
+     * deferred flip of the previous mode is completed, not queued with the
+     * new geometry */
     if (NT_SUCCESS(status))
       status = AdmissionDisplayInstanceStartAtCommit(Context, source);
   }
@@ -539,6 +541,17 @@ NTSTATUS AdmissionDisplayExternalMonitorModes(ADMISSION_CONTEXT *Context,
     }
   }
   return status;
+}
+
+/* SetVidPnSourceVisibility(D3DDDI_ID_ALL): every external source too. */
+VOID AdmissionDisplayExternalVisibilityAll(ADMISSION_CONTEXT *Context, BOOLEAN Visible) {
+  KIRQL irql;
+  ULONG k;
+
+  KeAcquireSpinLock(&Context->DisplayTargetsLock, &irql);
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k)
+    Context->DisplayTargets.Target[k].Visible = Visible ? 1u : 0u;
+  KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
 }
 
 /* SetVidPnSourceVisibility of source k >= 1: table state only (the
@@ -998,45 +1011,154 @@ VOID AdmissionDisplayInstancesDpc(ADMISSION_CONTEXT *Context) {
     AdmissionDisplayTargetsHotplug(Context);
 }
 
+/* Instance state changes that the ISR could observe run inside
+ * DxgkCbSynchronizeExecution (re-read 2026-11-17: zeroing an instance at
+ * PASSIVE raced the ISR's use of its Adapter pointer and client). */
+typedef struct _ADMISSION_INSTANCE_CONTROL {
+  ADMISSION_CONTEXT *Context;
+  ULONG Operation; /* 0 arm, 1 detach, 2 reset, 3 drop deferred of Source */
+  ULONG Source;
+  ULONG WasReady;  /* bit k: instance k was ready (detach) */
+} ADMISSION_INSTANCE_CONTROL;
+
+static KSYNCHRONIZE_ROUTINE InstanceControlSynchronized;
+
+static BOOLEAN InstanceControlSynchronized(PVOID SynchronizeContext) {
+  ADMISSION_INSTANCE_CONTROL *c = (ADMISSION_INSTANCE_CONTROL *)SynchronizeContext;
+  ADMISSION_CONTEXT *Context = c->Context;
+  ULONG k;
+
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
+    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
+    if (c->Operation == 3u) {
+      if (k != c->Source || !i->DeferredValid)
+        continue;
+      i->DeferredValid = FALSE;
+      if (i->DeferredMpo)
+        InstanceNotify(Context, k, i->DeferredAddress, TRUE, i->DeferredPresentId);
+      continue;
+    }
+    if (c->Operation == 1u) {
+      /* stop: no more client use by the ISR, no instance interrupt */
+      if (i->Ready)
+        c->WasReady |= 1u << k;
+      i->Ready = FALSE;
+      i->DeferredValid = FALSE;
+      i->PendingAddress = 0ULL;
+      i->Client.PresentPending = APPLE_AGX_SCANOUT_FALSE;
+      i->Client.PendingPresentSequence = 0ULL;
+      i->Adapter = Context;
+      i->Instance = k;
+      (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE, 0u);
+      continue;
+    }
+    RtlZeroMemory(i, sizeof(*i));
+    i->Adapter = Context;
+    i->Instance = k;
+    if (c->Operation == 0u)
+      (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE,
+                            ADMISSION_INSTANCE_IRQ_EXTRA);
+  }
+  return TRUE;
+}
+
+static ULONG InstanceControl(ADMISSION_CONTEXT *Context, ULONG Operation, ULONG Source) {
+  ADMISSION_INSTANCE_CONTROL c;
+  BOOLEAN done = FALSE;
+
+  c.Context = Context;
+  c.Operation = Operation;
+  c.Source = Source;
+  c.WasReady = 0u;
+  if (Context->Interface.DxgkCbSynchronizeExecution == NULL ||
+      !NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, InstanceControlSynchronized, &c, 0u, &done)) ||
+      !done)
+    return 0u;
+  return c.WasReady;
+}
+
 /* Finding 2: StartDevice, after the table: HOTPLUG and NO_SWAP enabled on
  * every external instance, connected or not, so a plug is reported. */
 VOID AdmissionDisplayInstancesArm(ADMISSION_CONTEXT *Context) {
-  ULONG k;
-  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
-    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
-    RtlZeroMemory(i, sizeof(*i));
-    i->Adapter = Context;
-    i->Instance = k;
-    (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE,
-                          ADMISSION_INSTANCE_IRQ_EXTRA);
-  }
+  (void)InstanceControl(Context, 0u, 0u);
 }
 
-/* Finding 4: StopDevice (PASSIVE, interrupts still connected): every
- * started instance releases its present block (m1n1 stops scanning the
- * pool) and all instance interrupts are disabled; the pages are unmapped
- * later, after the interrupt is disconnected (display_targets_windows.c). */
+/* Finding 4: StopDevice (PASSIVE, interrupts still connected): the ISR
+ * stops using the clients and every instance interrupt is disabled
+ * (synchronized), then every started instance releases its present block
+ * (m1n1 stops scanning the pool), then the state is reset.  The pages are
+ * unmapped later, after the interrupt is disconnected. */
 VOID AdmissionDisplayInstancesQuiesce(ADMISSION_CONTEXT *Context) {
-  ULONG k;
+  ULONG k, wasReady;
+
   if (Context->DisplayInstancePages == NULL)
     return;
-  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
-    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
-    i->Adapter = Context;
-    i->Instance = k;
-    if (i->Ready) {
-      (void)AppleAgxScanoutDisableInterrupts(&i->Client);
-      (void)AppleAgxScanoutRelease(&i->Client, InstanceNow(NULL) + ADMISSION_INSTANCE_RELEASE_MS);
-    }
-    (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE, 0u);
-    RtlZeroMemory(i, sizeof(*i));
-  }
+  wasReady = InstanceControl(Context, 1u, 0u);
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k)
+    if (wasReady & (1u << k))
+      (void)AppleAgxScanoutRelease(&Context->DisplayInstance[k].Client,
+                                   InstanceNow(NULL) + ADMISSION_INSTANCE_RELEASE_MS);
+  (void)InstanceControl(Context, 2u, 0u);
 }
 
 /* Finding 5: the instance is started at the commit of its source
  * (PASSIVE), never inside the flip DDI. */
 NTSTATUS AdmissionDisplayInstanceStartAtCommit(ADMISSION_CONTEXT *Context, ULONG Source) {
+  (void)InstanceControl(Context, 3u, Source);
   return InstanceStart(Context, Source);
+}
+
+/* DxgkDdiCheckMultiPlaneOverlaySupport3 with external planes (dxgkrnl
+ * merges every source's planes into one call).  Returns FALSE when no
+ * plane is external (the caller's rules apply unchanged).  Otherwise
+ * *PanelCount / PanelPlanes hold the panel's planes and *ExternalOk says
+ * whether every external plane is its source's committed full-screen
+ * primary, at most one per source. */
+BOOLEAN AdmissionDisplayExternalCheckPlanes(
+    ADMISSION_CONTEXT *Context, CONST DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *Args,
+    DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 **PanelPlanes, UINT PanelCapacity,
+    UINT *PanelCount, BOOLEAN *ExternalOk, UINT *FailingPlane) {
+  UINT index, external = 0u;
+  ULONG seen = 0u;
+  KIRQL irql;
+
+  *PanelCount = 0u;
+  *ExternalOk = TRUE;
+  *FailingPlane = 0u;
+  for (index = 0u; index < Args->PlaneCount; ++index) {
+    DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = Args->ppPlanes[index];
+    BOOLEAN ok;
+
+    if (plane == NULL || plane->VidPnSourceId == 0u) {
+      if (*PanelCount < PanelCapacity)
+        PanelPlanes[*PanelCount] = plane;
+      ++*PanelCount;
+      continue;
+    }
+    ++external;
+    ok = plane->VidPnSourceId < ADMISSION_DISPLAY_TARGETS_MAX &&
+         (seen & (1u << plane->VidPnSourceId)) == 0u;
+    if (ok) {
+      CONST RECT *sr = &plane->PlaneAttributes.SrcRect, *dr = &plane->PlaneAttributes.DstRect;
+      seen |= 1u << plane->VidPnSourceId;
+      KeAcquireSpinLock(&Context->DisplayTargetsLock, &irql);
+      ok = sr->right > sr->left && sr->bottom > sr->top && dr->right > dr->left &&
+           dr->bottom > dr->top &&
+           AdmissionDisplayExternalPlaneOk(
+               &Context->DisplayTargets, plane->VidPnSourceId, plane->LayerIndex,
+               (ULONG)(sr->right - sr->left), (ULONG)(sr->bottom - sr->top), dr->left, dr->top,
+               (ULONG)(dr->right - dr->left), (ULONG)(dr->bottom - dr->top),
+               plane->PlaneAttributes.Rotation == D3DDDI_ROTATION_IDENTITY ? 1u : 0u)
+               ? TRUE : FALSE;
+      KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
+    }
+    if (!ok && *ExternalOk) {
+      *ExternalOk = FALSE;
+      *FailingPlane = index;
+    }
+  }
+  return external != 0u ? TRUE : FALSE;
 }
 
 #endif /* APPLE_AGX_EXTERNAL_DISPLAY_VIDPN */
