@@ -609,6 +609,11 @@ VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx, _In_ ULONG HomeChan); /* 0.1.30.0: record
 VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx);   /* 0.1.30.0: SCAN_COMPLETE indicated */
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a new stall episode */
 /* 0.1.29.0: one integer ioctl, GET (Set FALSE, *Value out) or SET */
+/* 0.1.60.0: port authorization (ioctl 121/122) and the peer's sta_info flags */
+#define BCM_STA_INFO_BUF 320u
+NTSTATUS BcmBusScbAuthorize(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _In_ BOOLEAN Authorize, _Out_ LONG *Fw);
+BOOLEAN BcmBusStaInfo(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _Out_ ULONG *Flags, _Out_ ULONG *Ver,
+                      _Out_ ULONG *Len, _Out_ LONG *Fw);
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);
 /* 0.1.42.0: GET-only receipts of the firmware scan iovars (radio up, PASSIVE); the
  * ScanHomeAwayMs SET before an associated escan (PASSIVE); the ScanEndDoorbell discriminator

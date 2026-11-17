@@ -28,8 +28,43 @@ struct m_key {
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
 
+/* 0.1.60.0: port authorization with a host supplicant (brcmfmac change_station: ioctl 121
+ * SET_SCB_AUTHORIZE with the peer address when the port is authorized, 122 when cleared) and
+ * the sta_info flags (brcmfmac fwil_types.h: WME 0x2, AUTHE 0x8, ASSOC 0x10, AUTHO 0x20; flags
+ * at offset 8 of struct brcmf_sta_info_le: ver, len, cap, 2 bytes padding) */
+static void test_scb_authorize(void)
+{
+    unsigned char b[16];
+    uint32_t f = 0, ver = 0, len = 0;
+    uint32_t key, p, g, sent;
+    assert(BCM_C_SET_SCB_AUTHORIZE == 121u && BCM_C_SET_SCB_DEAUTHORIZE == 122u);
+    assert(BCM_STA_AUTHO == 0x20u && BCM_STA_AUTHE == 0x8u && BCM_STA_ASSOC == 0x10u && BCM_STA_WME == 0x2u);
+    /* exhaustive: authorize exactly once, only with the key on and both keys of the association in */
+    for (key = 0; key < 3; key++)
+        for (p = 0; p < 2; p++)
+            for (g = 0; g < 2; g++)
+                for (sent = 0; sent < 2; sent++)
+                    assert(bcm_scb_auth_due(key, p, g, sent) == (key == 1 && p && g && !sent ? 1 : 0));
+    /* deauthorize at disassociation only after an authorize of ours */
+    assert(bcm_scb_deauth_due(1) == 1 && bcm_scb_deauth_due(0) == 0);
+    /* sta_info decode */
+    memset(b, 0, sizeof(b));
+    b[0] = 4; b[1] = 0;            /* ver 4 */
+    b[2] = 0x2c; b[3] = 0x01;      /* len 300 */
+    b[4] = 0x11; b[5] = 0x04;      /* cap */
+    b[6] = 0xee; b[7] = 0xee;      /* padding: never part of flags */
+    b[8] = 0x3a; b[9] = 0x00; b[10] = 0x00; b[11] = 0x00;   /* WME|AUTHE|ASSOC|AUTHO */
+    assert(bcm_sta_info_flags(b, 12, &f, &ver, &len) == 1);
+    assert(f == 0x3au && ver == 4u && len == 300u);
+    assert((f & BCM_STA_AUTHO) && (f & BCM_STA_ASSOC) && (f & BCM_STA_AUTHE));
+    assert(bcm_sta_info_flags(b, 11, &f, &ver, &len) == 0);   /* short answer: no flags */
+    b[8] = 0x18;                                              /* AUTHE|ASSOC, not authorized */
+    assert(bcm_sta_info_flags(b, 16, &f, &ver, &len) == 1 && f == 0x18u && !(f & BCM_STA_AUTHO));
+}
+
 int main(void)
 {
+    test_scb_authorize();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];

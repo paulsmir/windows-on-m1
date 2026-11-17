@@ -2420,6 +2420,41 @@ BOOLEAN BcmBusAnyFlowOpen(_In_ PBCM_BUS Ctx)
     return any;
 }
 
+/* 0.1.60.0, PASSIVE: SET_SCB_AUTHORIZE (121) / SET_SCB_DEAUTHORIZE (122) with the peer
+ * address, as brcmf_cfg80211_change_station (6-byte payload, no answer) */
+NTSTATUS BcmBusScbAuthorize(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _In_ BOOLEAN Authorize, _Out_ LONG *Fw)
+{
+    UCHAR mac[6];
+    ULONG rl = 0;
+    RtlCopyMemory(mac, Peer, 6);
+    return BcmIoctl(Ctx, Authorize ? BCM_C_SET_SCB_AUTHORIZE : BCM_C_SET_SCB_DEAUTHORIZE, mac, 6, NULL, 0, Fw, &rl);
+}
+
+/* 0.1.60.0, PASSIVE: the "sta_info" iovar for one peer (input = the peer address in the
+ * first 6 bytes, as brcmf_cfg80211_get_station); *Flags etc. valid when TRUE is returned */
+BOOLEAN BcmBusStaInfo(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _Out_ ULONG *Flags, _Out_ ULONG *Ver,
+                      _Out_ ULONG *Len, _Out_ LONG *Fw)
+{
+    UCHAR param[BCM_STA_INFO_BUF], out[BCM_STA_INFO_BUF], io[64 + BCM_STA_INFO_BUF];
+    SIZE_T n;
+    ULONG rl = 0;
+    uint32_t f = 0, v = 0, l = 0;
+    *Flags = *Ver = *Len = 0;
+    *Fw = 0;
+    RtlZeroMemory(param, sizeof(param));
+    RtlZeroMemory(out, sizeof(out));
+    RtlCopyMemory(param, Peer, 6);
+    n = bcm_iovar_build(io, sizeof(io), "sta_info", param, sizeof(param));
+    if (!n || BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, sizeof(out), Fw, &rl) != STATUS_SUCCESS || *Fw)
+        return FALSE;
+    if (!bcm_sta_info_flags(out, rl < sizeof(out) ? rl : (ULONG)sizeof(out), &f, &v, &l))
+        return FALSE;
+    *Flags = f;
+    *Ver = v;
+    *Len = l;
+    return TRUE;
+}
+
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw)
 {
     UCHAR v[4];

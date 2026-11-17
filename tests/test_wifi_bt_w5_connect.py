@@ -1067,5 +1067,26 @@ class W5Connect(unittest.TestCase):
         self.assertLess(sw.index("if (!self)\n                WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE"), len(sw))
         self.assertIn('L"WlanSelfScans"', MP)
 
+    def test_scb_authorize_and_sta_info_0160(self):
+        # 0.1.60.0: brcmfmac (cfg80211.c brcmf_cfg80211_change_station) sends ioctl 121 with
+        # the peer address when the host supplicant authorizes the port and 122 when it is
+        # cleared; we sent neither.  WDI gives no port-authorized signal: both keys of the
+        # association are the trigger.  Device key ScbAuthorize (default 0), read at association.
+        self.assertIn("return BcmIoctl(Ctx, Authorize ? BCM_C_SET_SCB_AUTHORIZE : BCM_C_SET_SCB_DEAUTHORIZE, mac, 6, NULL, 0, Fw, &rl);", BUS)
+        self.assertIn('bcm_iovar_build(io, sizeof(io), "sta_info", param, sizeof(param));', BUS)
+        conn = MP[MP.index("InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);\n            WlanSetLink(w->Adapter, TRUE, w);"):]
+        self.assertLess(conn.index('w->VarScbAuthorize = WlanReadVar(Device, L"ScbAuthorize", 1);'), conn.index("WlanStaInfoRead(Device, 0);"))
+        keys = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
+        self.assertLess(keys.index("BcmBusSetKey(bus, kb, &fw)"), keys.index("bcm_scb_auth_due(w->VarScbAuthorize, w->ScbKeyP, w->ScbKeyG, w->ScbSent)"))
+        self.assertLess(keys.index("bcm_scb_auth_due("), keys.index("WlanCompleteM3(Work->Request, st);"))
+        self.assertIn("BcmBusScbAuthorize(bus, w->Bssid, TRUE, &afw);", keys)
+        drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
+        self.assertLess(drop.index("if (bcm_scb_deauth_due(w->ScbSent)) {"), drop.index("BcmBusDeleteFlows(bus);"))
+        self.assertIn("BcmBusScbAuthorize(bus, w->Bssid, FALSE, &dfw);", drop)
+        self.assertIn("WlanStaInfoRead(device, 2);", MP)
+        for r in ("WlanVarScbAuthorize", "ScbAuthSent", "ScbAuthStatus", "ScbAuthFw", "ScbDeauthSent", "StaInfoAssoc",
+                  "StaInfoKeys", "StaInfoScan", "StaInfoScanN", "StaInfoRaw"):
+            self.assertIn(f'L"{r}"', MP)
+
 if __name__ == "__main__":
     unittest.main()

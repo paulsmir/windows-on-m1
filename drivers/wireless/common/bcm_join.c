@@ -557,3 +557,23 @@ int bcm_key_outcome(int is_delete, int ok)
         return BCM_KEYOUT_DEL;
     return ok ? BCM_KEYOUT_ADD : BCM_KEYOUT_ADD_FAIL;
 }
+
+int bcm_scb_auth_due(uint32_t key, uint32_t pairwise, uint32_t group, uint32_t sent)
+{
+    return key == 1u && pairwise && group && !sent;
+}
+
+int bcm_scb_deauth_due(uint32_t sent)
+{
+    return sent ? 1 : 0;
+}
+
+int bcm_sta_info_flags(const uint8_t *b, uint32_t n, uint32_t *flags, uint32_t *ver, uint32_t *len)
+{
+    if (!b || n < 12u)
+        return 0;
+    *ver = (uint32_t)b[0] | (uint32_t)b[1] << 8;
+    *len = (uint32_t)b[2] | (uint32_t)b[3] << 8;
+    *flags = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
+    return 1;
+}

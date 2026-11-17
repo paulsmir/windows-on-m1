@@ -242,4 +242,24 @@ int bcm_fw_move_class(uint32_t ev, uint32_t status);
 enum { BCM_KEYOUT_DEL = 0, BCM_KEYOUT_ADD = 1, BCM_KEYOUT_ADD_FAIL = 2 };
 int bcm_key_outcome(int is_delete, int ok);
 
+/* 0.1.60.0: port authorization with a host supplicant.  brcmfmac (cfg80211.c,
+ * brcmf_cfg80211_change_station) sends SET_SCB_AUTHORIZE with the peer address when the
+ * supplicant marks the port authorized (wpa_supplicant: WPA_COMPLETED) and
+ * SET_SCB_DEAUTHORIZE when it is cleared; the macOS dext never does (its supplicant runs in
+ * the firmware, sup_wpa 1).  WDI gives the miniport no "port authorized" signal, only the
+ * keys (OID_WDI_SET_ADD_CIPHER_KEYS): authorize once both keys of the association are in. */
+#define BCM_C_SET_SCB_AUTHORIZE    121u   /* brcmfmac fwil.h */
+#define BCM_C_SET_SCB_DEAUTHORIZE  122u
+/* sta_info flags (brcmfmac fwil_types.h BRCMF_STA_*) */
+#define BCM_STA_WME    0x00000002u
+#define BCM_STA_AUTHE  0x00000008u
+#define BCM_STA_ASSOC  0x00000010u
+#define BCM_STA_AUTHO  0x00000020u
+/* key = ScbAuthorize (1 = on); pairwise/group = installed for this association; sent = done */
+int bcm_scb_auth_due(uint32_t key, uint32_t pairwise, uint32_t group, uint32_t sent);
+int bcm_scb_deauth_due(uint32_t sent);
+/* sta_info answer: ver (u16 @0), len (u16 @2), cap (u16 @4), padding, flags (u32 @8; struct
+ * brcmf_sta_info_le is not packed).  Returns 1 with the fields when len >= 12, else 0. */
+int bcm_sta_info_flags(const uint8_t *b, uint32_t n, uint32_t *flags, uint32_t *ver, uint32_t *len);
+
 #endif

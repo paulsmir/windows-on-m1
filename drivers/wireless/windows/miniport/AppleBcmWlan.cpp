@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 59u
+#define WLAN_VERSION 60u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -261,6 +261,13 @@ typedef struct WLAN_CONTEXT {
     /* 0.1.55.0: firmware traps handled on this start, scans refused while trapped, last action */
     volatile LONG FwTraps, ScanRefusedFwDead;
     volatile LONG SelfScans;              /* 0.1.59.0 */
+    /* 0.1.60.0: port authorization (device key ScbAuthorize, read at association) and the
+     * peer's sta_info flags at association / keys / after each scan ([point][flags, ver, len,
+     * fw]; flags 0xffffffff = no answer) */
+    ULONG VarScbAuthorize, ScbKeyP, ScbKeyG, ScbSent;
+    volatile LONG ScbAuthN, ScbAuthStatus, ScbAuthFw, ScbDeauthN, ScbDeauthStatus, ScbDeauthFw;
+    ULONG StaInfo[3][4];
+    volatile LONG StaInfoScanN;
     ULONG FwTrapActionLast;
     /* 0.1.32.0 variant TxHoldScan: no TX post from the escan to SCAN_COMPLETE while associated;
      * frames wait in the NetAdapter packet ring (in order, bounded by it, none dropped here) */
@@ -856,6 +863,18 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanVarRecreateAtScanEnd", w->VarRecreateAtScanEnd);   /* 0.1.54.0 workaround */
     BcmWriteReceipt(Device, L"WlanFwTraps", (ULONG)InterlockedCompareExchange(&w->FwTraps, 0, 0));   /* 0.1.55.0 */
     BcmWriteReceipt(Device, L"WlanSelfScans", (ULONG)InterlockedCompareExchange(&w->SelfScans, 0, 0));   /* 0.1.59.0 */
+    BcmWriteReceipt(Device, L"WlanVarScbAuthorize", w->VarScbAuthorize);                     /* 0.1.60.0 */
+    BcmWriteReceipt(Device, L"ScbAuthSent", (ULONG)InterlockedCompareExchange(&w->ScbAuthN, 0, 0));
+    BcmWriteReceipt(Device, L"ScbAuthStatus", (ULONG)InterlockedCompareExchange(&w->ScbAuthStatus, 0, 0));
+    BcmWriteReceipt(Device, L"ScbAuthFw", (ULONG)InterlockedCompareExchange(&w->ScbAuthFw, 0, 0));
+    BcmWriteReceipt(Device, L"ScbDeauthSent", (ULONG)InterlockedCompareExchange(&w->ScbDeauthN, 0, 0));
+    BcmWriteReceipt(Device, L"ScbDeauthStatus", (ULONG)InterlockedCompareExchange(&w->ScbDeauthStatus, 0, 0));
+    BcmWriteReceipt(Device, L"ScbDeauthFw", (ULONG)InterlockedCompareExchange(&w->ScbDeauthFw, 0, 0));
+    BcmWriteReceipt(Device, L"StaInfoAssoc", w->StaInfo[0][0]);
+    BcmWriteReceipt(Device, L"StaInfoKeys", w->StaInfo[1][0]);
+    BcmWriteReceipt(Device, L"StaInfoScan", w->StaInfo[2][0]);
+    BcmWriteReceipt(Device, L"StaInfoScanN", (ULONG)InterlockedCompareExchange(&w->StaInfoScanN, 0, 0));
+    BcmWriteReceiptBinary(Device, L"StaInfoRaw", (PVOID)w->StaInfo, (ULONG)sizeof(w->StaInfo));
     BcmWriteReceipt(Device, L"WlanScanRefusedFwDead", (ULONG)InterlockedCompareExchange(&w->ScanRefusedFwDead, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreates", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreates, 0, 0));
     BcmWriteReceipt(Device, L"ScanEndRecreateMs", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreateMs, 0, 0));
@@ -1197,6 +1216,26 @@ static VOID WlanSetLink(_In_opt_ NETADAPTER Adapter, _In_ BOOLEAN Connected, _In
     InterlockedIncrement(&w->LinkSets);
 }
 
+/* 0.1.60.0, PASSIVE (worker): the AP's sta_info flags (brcmfmac BRCMF_STA_*: AUTHO 0x20,
+ * AUTHE 0x8, ASSOC 0x10, WME 0x2) at Point 0 association, 1 keys, 2 after a scan; no key */
+static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    ULONG f = 0, v = 0, l = 0;
+    LONG fw = 0;
+    BOOLEAN ok;
+    if (Point > 2)
+        return;
+    ok = BcmBusStaInfo(bus, w->Bssid, &f, &v, &l, &fw);
+    w->StaInfo[Point][0] = ok ? f : 0xffffffffu;
+    w->StaInfo[Point][1] = v;
+    w->StaInfo[Point][2] = l;
+    w->StaInfo[Point][3] = (ULONG)fw;
+    if (Point == 2)
+        InterlockedIncrement(&w->StaInfoScanN);
+}
+
 /* PASSIVE: remove the peer's state (W5 note 2): keys, flowrings, the TX gate */
 static VOID WlanDropPeer(_In_ WDFDEVICE Device)
 {
@@ -1208,6 +1247,15 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     InterlockedExchange(&w->Associated, 0);
     WlanSetLink(w->Adapter, FALSE, w);
     WlanRxFlushPending(Device);
+    if (bcm_scb_deauth_due(w->ScbSent)) {
+        /* 0.1.60.0: as brcmfmac when the port is cleared (wpa_supplicant at DISCONNECTED) */
+        LONG dfw = 0;
+        NTSTATUS ds = BcmBusScbAuthorize(bus, w->Bssid, FALSE, &dfw);
+        InterlockedIncrement(&w->ScbDeauthN);
+        InterlockedExchange(&w->ScbDeauthStatus, (LONG)ds);
+        InterlockedExchange(&w->ScbDeauthFw, dfw);
+    }
+    w->ScbSent = w->ScbKeyP = w->ScbKeyG = 0;
     if (BcmBusCountryApplied(bus)) {
         /* 0.1.21.0: every caller runs after the disassociation, so the firmware has already
          * dropped the peer and its pairwise key (the delete by peer address was refused at
@@ -1591,6 +1639,11 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             WlanSetLink(w->Adapter, TRUE, w);                   /* media connected, then TX gate */
             InterlockedExchange(&w->Associated, 1);            /* W4 TX gate (W3 still applies) */
             WlanRxKick(w);                                      /* held EAPOL, after the result */
+            /* 0.1.60.0: per association - the key, the key state, the peer's flags now */
+            w->VarScbAuthorize = WlanReadVar(Device, L"ScbAuthorize", 1);
+            w->ScbSent = w->ScbKeyP = w->ScbKeyG = 0;
+            RtlFillMemory(w->StaInfo, sizeof(w->StaInfo), 0xff);
+            WlanStaInfoRead(Device, 0);
             InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
             done = NDIS_STATUS_SUCCESS;
             break;
@@ -1664,6 +1717,30 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             if (ws != 0xffffffffu && WlanSetU32(bus, "wsec", ws | 0x4u, &w->KWsecGtk[2]))
                 w->KWsecGtk[7]++;
         }
+    }
+    if (k && st == NDIS_STATUS_SUCCESS &&
+        InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+        /* 0.1.60.0: WDI gives no "port authorized"; the keys of the association are the
+         * signal.  Both in -> the peer's flags, and with ScbAuthorize 1 the authorize once */
+        BOOLEAN before = w->ScbKeyP && w->ScbKeyG;
+        for (i = 0; i < k->N; i++) {
+            if (!k->K[i].Delete) {
+                if (k->K[i].HasPeer)
+                    w->ScbKeyP = 1;
+                else
+                    w->ScbKeyG = 1;
+            }
+        }
+        if (bcm_scb_auth_due(w->VarScbAuthorize, w->ScbKeyP, w->ScbKeyG, w->ScbSent)) {
+            LONG afw = 0;
+            NTSTATUS as = BcmBusScbAuthorize(bus, w->Bssid, TRUE, &afw);
+            w->ScbSent = 1;
+            InterlockedIncrement(&w->ScbAuthN);
+            InterlockedExchange(&w->ScbAuthStatus, (LONG)as);
+            InterlockedExchange(&w->ScbAuthFw, afw);
+        }
+        if (!before && w->ScbKeyP && w->ScbKeyG)
+            WlanStaInfoRead(Device, 1);
     }
     if (k) {
         RtlSecureZeroMemory(k, sizeof(*k));
@@ -1902,6 +1979,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance posts them */
             }
             WlanScanRecord(w, bus, assoc0, (probe ? 1u : 0u) | (self ? 0x10u : 0u) | mode << 8, final, txp0, txs0);
+            if (assoc0 && InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+                WlanStaInfoRead(device, 2);                /* 0.1.60.0: the peer's flags after the scan */
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
             /* WDI: SCAN_COMPLETE after the last BSS entry; status from the firmware's final
              * ESCAN_RESULT (0 = success); an aborted scan reports NDIS_STATUS_REQUEST_ABORTED */
