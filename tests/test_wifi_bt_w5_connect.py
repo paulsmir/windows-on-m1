@@ -348,7 +348,9 @@ class W5Connect(unittest.TestCase):
         self.assertIn("WDF_REL_TIMEOUT_IN_MS(1000)", cb)
         self.assertIn("ta.ExecutionLevel = WdfExecutionLevelPassive;", MP)
         rh = body(MP, "NTSTATUS WlanEvtReleaseHardware(")
-        self.assertLess(rh.index("WdfTimerStop(w->Live, TRUE)"), rh.index("BcmBusReleaseHardware("))
+        # 0.1.45.0: the timer stop moved into WlanStopClientReaders, still before the bus release
+        self.assertLess(rh.index("WlanStopClientReaders(w);"), rh.index("BcmBusReleaseHardware("))
+        self.assertIn("WdfTimerStop(w->Live, TRUE);", body(MP, "static VOID WlanStopClientReaders("))
         # PM is read, never set
         self.assertIn("BcmBusGetPm(bus, &pm, &pfw)", MP)
         self.assertNotIn("86u /* BRCMF_C_SET_PM", BUS)
@@ -680,6 +682,49 @@ class W5Connect(unittest.TestCase):
         self.assertNotIn("BcmSetVar", rv)
         scan = body(MP, "case WLAN_WORK_SCAN: {")
         self.assertLess(scan.index("bus->ScanAssoc = assoc0;"), scan.index("BcmBusEscanRunEx("))
+
+    def test_stop_order_0145(self):
+        # 0.1.45.0 (EXP2613: BcmBusLiveTick read TCM after the function left D0; the live
+        # timer stopped only in ReleaseHardware, which an ordered restart never reaches).
+        # Order: client readers -> bus readers (gate, ISR barrier, DPC flush, locks, mask)
+        # in D0ExitPreInterruptsDisabled; chip reset in D0Exit; nothing after.
+        self.assertIn("pnp.EvtDeviceD0ExitPreInterruptsDisabled = WlanEvtD0ExitPreInterruptsDisabled;", MP)
+        self.assertIn("pnp.EvtDeviceD0Exit = WlanEvtD0Exit;", MP)
+        cr = body(MP, "static VOID WlanStopClientReaders(")
+        self.assertLess(cr.index("InterlockedExchange(&w->LiveStop, 1);"), cr.index("WdfTimerStop(w->Live, TRUE);"))
+        self.assertLess(cr.index("WdfTimerStop(w->Live, TRUE);"), cr.index("WdfWorkItemFlush(w->Work);"))
+        pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
+        self.assertLess(pre.index("WlanStopClientReaders(w);"), pre.index("BcmBusStopReaders(Device, bus);"))
+        self.assertNotIn("BcmBusQuiesceChip", pre)
+        d0x = body(MP, "NTSTATUS WlanEvtD0Exit(")
+        self.assertLess(d0x.index("BcmBusQuiesceChip(Device, bus);"), d0x.index("bus->DxDone = TRUE;"))
+        sr = body(BUS, "VOID BcmBusStopReaders(")
+        order = ["InterlockedExchange(&Ctx->HwStopped, 1);", "InterlockedExchange(&Ctx->DataUp, 0);",
+                 "InterlockedExchange(&Ctx->RingsUp, 0)", "WdfInterruptSynchronize(Ctx->Interrupt, BcmIsrBarrier, Ctx);",
+                 "KeFlushQueuedDpcs();", "KeAcquireSpinLock(&Ctx->FlowLock, &irql);",
+                 "KeAcquireSpinLock(&Ctx->RxLock, &irql);", "KeAcquireSpinLock(&Ctx->PhaseLock, &irql);",
+                 "BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);"]
+        pos = [sr.index(x) for x in order]
+        self.assertEqual(pos, sorted(pos))
+        self.assertNotIn("bcm_bp_watchdog_reset", sr)
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
+        self.assertIn("if (!ctx->DxDone) {", rel)
+        self.assertNotIn("bcm_bp_watchdog_reset", rel)          # only via BcmBusQuiesceChip
+        self.assertNotIn("BcmPcie2Wr(", rel)
+        self.assertEqual(BUS.count("bcm_bp_watchdog_reset(&bp, Ctx->Cores);") + BUS.count("bcm_bp_watchdog_reset(&bp, ctx->Cores);"), 1)
+        # every asynchronous reader is gated
+        self.assertIn("if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))", body(BUS, "BOOLEAN BcmBusLiveTick("))
+        self.assertIn("if (!BcmBusHwOk(ctx) || !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))", body(BUS, "BcmEvtDpc(_In_ WDFINTERRUPT"))
+        self.assertIn("!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
+        self.assertIn("if (!BcmBusHwOk(Ctx))\n        return STATUS_DEVICE_NOT_READY;", body(BUS, "NTSTATUS BcmIoctl("))
+        self.assertIn("if (!BcmBusHwOk(Ctx) || !bcm_flow_is_open(&Ctx->Flows, FlowId))", body(BUS, "NTSTATUS BcmTxPost("))
+        self.assertIn("if (!want || !BcmBusHwOk(Ctx))", body(BUS, "static ULONG BcmRxFillLocked("))
+        self.assertIn("if (!BcmBusHwOk(Ctx)) {", body(BUS, "VOID BcmBusScanEndDoorbell("))
+        # the gate opens only at PrepareHardware; a D0 re-entry after a quiesce stays closed
+        self.assertIn("InterlockedExchange(&ctx->HwStopped, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
+        self.assertEqual(BUS.count("InterlockedExchange(&ctx->HwStopped, 0);") + BUS.count("InterlockedExchange(&Ctx->HwStopped, 0);"), 1)
+        self.assertLess(body(BUS, "VOID BcmBusD0EntryPostInterruptsEnabled(").index("if (ctx->DxDone) {"),
+                        body(BUS, "VOID BcmBusD0EntryPostInterruptsEnabled(").index("BcmMsgbufUp(Device, ctx);"))
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

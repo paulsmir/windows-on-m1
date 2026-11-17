@@ -866,7 +866,7 @@ BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PBCM_BUS ctx = BcmBusGetContext(WdfInterruptGetDevice(Interrupt));
     UNREFERENCED_PARAMETER(MessageID);
-    if (InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
+    if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
         ULONG st = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg));
         if (st != 0 && st != 0xffffffffu) {
             LONG n;
@@ -1326,7 +1326,7 @@ static ULONG BcmRxFillLocked(_In_ PBCM_BUS Ctx)
 {
     bcm_mb_ring *rp = &Ctx->Mb.ring[BCM_RING_RXPOST_SUBMIT];
     ULONG want = bcm_rxpost_need(&Ctx->RxPost), done = 0;
-    if (!want)
+    if (!want || !BcmBusHwOk(Ctx))           /* 0.1.45.0 gate */
         return 0;
     rp->r = BcmIdxRd16(Ctx, rp->r_idx_addr);
     if (rp->r >= rp->max_item)
@@ -1757,7 +1757,7 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
         return STATUS_INVALID_ADDRESS;
     }
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
-    if (!bcm_flow_is_open(&Ctx->Flows, FlowId)) {
+    if (!BcmBusHwOk(Ctx) || !bcm_flow_is_open(&Ctx->Flows, FlowId)) {   /* 0.1.45.0 gate */
         KeReleaseSpinLock(&Ctx->FlowLock, irql);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -2265,6 +2265,10 @@ VOID BcmBusScanEndDoorbell(_In_ PBCM_BUS Ctx)
     if (Ctx->ScanEndDoorbell != 1)
         return;
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (!BcmBusHwOk(Ctx)) {                    /* 0.1.45.0 gate */
+        KeReleaseSpinLock(&Ctx->FlowLock, irql);
+        return;
+    }
     for (i = 0; i < 4u && i < Ctx->Flows.n; i++) {
         if (bcm_flow_is_open(&Ctx->Flows, (uint16_t)i)) {
             BcmIdxWr16(Ctx, Ctx->FlowRing[i].w_idx_addr, (USHORT)Ctx->FlowRing[i].w);
@@ -2370,8 +2374,8 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG posted, status;
     BOOLEAN episode = FALSE;
-    if (!InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
-        return FALSE;
+    if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
+        return FALSE;                         /* 0.1.45.0: never after the stop sequence */
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
@@ -2682,8 +2686,8 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
     bcm_mb_ring *cc = &ctx->Mb.ring[BCM_RING_CTRL_COMPLETE];
     ULONG st, n, evMask = 0;
     UNREFERENCED_PARAMETER(AssociatedObject);
-    if (!InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
-        return;
+    if (!BcmBusHwOk(ctx) || !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))
+        return;                               /* 0.1.45.0 gate */
     InterlockedIncrement(&ctx->DpcCount);
     st = BcmPcie2Rd(ctx, ctx->MbIntReg);
     if (st && st != 0xffffffffu)
@@ -2900,6 +2904,8 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
     *RespLen = 0;
     if (Len > 0xffffu)
         return STATUS_INVALID_PARAMETER;
+    if (!BcmBusHwOk(Ctx))
+        return STATUS_DEVICE_NOT_READY;      /* 0.1.45.0 gate */
     trans = (USHORT)(++Ctx->TransId & 0xffffu);
     RtlZeroMemory(req, BCM_MB_IOCTL_REQ_LEN);
     RtlCopyMemory(req, Buf, inLen);
@@ -3956,6 +3962,8 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     PROBE_STATUS verdict;
 
     /* PASSIVE_LEVEL: the client's EvtDevicePrepareHardware (paged there) calls this */
+    InterlockedExchange(&ctx->HwStopped, 0);   /* 0.1.45.0: a fresh start, chip in D0 */
+    ctx->DxDone = FALSE;
 
     BcmClearReceipts(Device);
     BcmWriteReceipt(Device, L"ProbeVersion", ctx->ClientVersion);
@@ -4053,28 +4061,81 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     return STATUS_SUCCESS;
 }
 
+/* 0.1.45.0: TRUE while BAR0/TCM may be touched (PrepareHardware .. stop sequence) */
+BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx)
+{
+    return !InterlockedCompareExchange(&Ctx->HwStopped, 0, 0) && Ctx->Bar0 && Ctx->Tcm;
+}
+
+static BOOLEAN BcmIsrBarrier(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;                              /* runs at DIRQL with the ISR lock: none in flight */
+}
+
+/* 0.1.45.0, PASSIVE, device still in D0 with interrupts connected (D0ExitPreInterruptsDisabled,
+ * or ReleaseHardware without a D0Exit).  After it no ISR claims, no DPC drains, no TX/RX
+ * post, ioctl, live tick or doorbell touches BAR0/TCM; the mailbox is masked last. */
+VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    BOOLEAN wasUp;
+    InterlockedExchange(&Ctx->HwStopped, 1);                 /* 1: every gate closes */
+    InterlockedExchange(&Ctx->DataUp, 0);
+    wasUp = InterlockedExchange(&Ctx->RingsUp, 0) != 0;      /* 2: the ISR stops claiming */
+    if (Ctx->Interrupt)
+        (VOID)WdfInterruptSynchronize(Ctx->Interrupt, BcmIsrBarrier, Ctx);   /* 3: ISR in flight done */
+    KeFlushQueuedDpcs();                                     /* 4: event DPC / guard DPC done */
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);                /* 5: TX post / doorbell in flight done */
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    KeAcquireSpinLock(&Ctx->RxLock, &irql);                  /*    RX refill in flight done */
+    KeReleaseSpinLock(&Ctx->RxLock, irql);
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);               /*    RingSnap store in flight done */
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    if (wasUp && Ctx->Bar0)
+        BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);                 /* 6: the line stays low */
+    BcmWriteReceipt(Device, L"StopReaders", wasUp ? 1u : 2u);
+}
+
+/* 0.1.45.0, PASSIVE, device still in D0, after BcmBusStopReaders: leave a started dongle
+ * quiet (whole-chip watchdog reset, ARM halted).  The last access to the chip. */
+VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG did = 0;
+    if (Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid) {
+        bcm_bp bp;
+        bp.ctx = Ctx;
+        bp.rd32 = BcmBpRd32;
+        bp.wr32 = BcmBpWr32;
+        bp.rd16 = BcmBpRd16;
+        bp.delay_us = BcmBpDelay;
+        Ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_watchdog_reset(&bp, Ctx->Cores);
+        Ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_cr4_set_passive(&bp, Ctx->Cores);
+        Ctx->FwStarted = FALSE;
+        did = 1;
+    }
+    BcmWriteReceipt(Device, L"QuiesceChip", did);
+}
+
 NTSTATUS
 BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
 {
     PBCM_BUS ctx = BcmBusGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    /* leave a started dongle quiet: mailbox masked, whole-chip watchdog reset, ARM
-     * halted; only then is the host DMA memory released */
-    if (InterlockedExchange(&ctx->RingsUp, 0) && ctx->Bar0)
-        BcmPcie2Wr(ctx, ctx->MbMaskReg, 0);
-    if (ctx->FwStarted && ctx->Cores && ctx->Bar0 && ctx->BusValid) {
-        bcm_bp bp;
-        bp.ctx = ctx;
-        bp.rd32 = BcmBpRd32;
-        bp.wr32 = BcmBpWr32;
-        bp.rd16 = BcmBpRd16;
-        bp.delay_us = BcmBpDelay;
-        ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_watchdog_reset(&bp, ctx->Cores);
-        ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_cr4_set_passive(&bp, ctx->Cores);
-        ctx->FwStarted = FALSE;
+    /* 0.1.45.0: after a D0Exit the function is no longer in D0 (D3hot/D3cold): no BAR0/TCM
+     * access here.  Without a D0Exit since PrepareHardware (a failed start, the probe) the
+     * device is still in D0 and the stop sequence runs here, in the same order. */
+    if (!ctx->DxDone) {
+        BcmBusStopReaders(Device, ctx);
+        BcmBusQuiesceChip(Device, ctx);
+    } else {
+        InterlockedExchange(&ctx->HwStopped, 1);
+        InterlockedExchange(&ctx->RingsUp, 0);
     }
+    BcmWriteReceipt(Device, L"ReleaseAfterDx", ctx->DxDone ? 1u : 0u);
     if (ctx->IntLineValid && ctx->BusValid) {
         (VOID)ctx->Bus.SetBusData(ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &ctx->IntLineSaved, CFG_INTLINE, 1);
         ctx->IntLineValid = FALSE;
@@ -4124,6 +4185,12 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
 VOID BcmBusD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device)
 {
     PBCM_BUS ctx = BcmBusGetContext(Device);
+    if (ctx->DxDone) {
+        /* 0.1.45.0: D0 again without a new PrepareHardware: the chip was reset at D0Exit and
+         * its firmware is gone; nothing touches it until the next PrepareHardware */
+        BcmWriteReceipt(Device, L"D0AfterQuiesce", 1);
+        return;
+    }
     if ((ctx->StageMask & STAGE_MSGBUF) && ctx->Interrupt && ctx->SharedAddr && ctx->Tcm &&
         !InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
         BcmStage(Device, L"Stage", STAGE_MSGBUF);

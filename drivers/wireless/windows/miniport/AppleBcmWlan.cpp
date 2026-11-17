@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 44u
+#define WLAN_VERSION 45u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -293,6 +293,8 @@ extern "C" DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WlanEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE WlanEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WlanEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED WlanEvtD0ExitPreInterruptsDisabled;   /* 0.1.45.0 */
+EVT_WDF_DEVICE_D0_EXIT WlanEvtD0Exit;
 EVT_WDF_TIMER WlanEvtLiveTimer;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED WlanEvtD0EntryPostInterruptsEnabled;
 EVT_WIFI_DEVICE_SEND_COMMAND WlanEvtSendCommand;
@@ -2834,17 +2836,47 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
     return STATUS_SUCCESS;
 }
 
+/* 0.1.45.0 (EXP2613: BcmBusLiveTick read TCM after the function left D0 at an ordered guest
+ * restart; the 1 s live timer was stopped only in ReleaseHardware, which a restart never
+ * reaches).  The client's readers stop and are waited for here, in D0 with interrupts still
+ * connected: live timer (wait), work item (flush), then the bus readers (ISR barrier, DPCs,
+ * post locks, mailbox mask).  The chip is reset in WlanEvtD0Exit, after interrupts are off. */
+static VOID WlanStopClientReaders(_In_ PWLAN_CONTEXT w)
+{
+    if (w->Live) {
+        InterlockedExchange(&w->LiveStop, 1);
+        (VOID)WdfTimerStop(w->Live, TRUE);   /* waits for a running tick */
+    }
+    if (w->Work)
+        WdfWorkItemFlush(w->Work);           /* waits for a running task */
+}
+
+NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    WlanStopClientReaders(w);
+    BcmBusStopReaders(Device, bus);
+    BcmWriteReceipt(Device, L"WlanD0ExitTarget", (ULONG)TargetState);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WlanEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    BcmBusQuiesceChip(Device, bus);          /* the last chip access: still D0, interrupts off */
+    bus->DxDone = TRUE;
+    WlanWriteCounters(Device);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS WlanEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
     PBCM_BUS bus = BcmBusGetContext(Device);
     KIRQL irql;
-    if (w->Live) {
-        InterlockedExchange(&w->LiveStop, 1);
-        (VOID)WdfTimerStop(w->Live, TRUE);   /* no tick reads the bus below */
-    }
-    if (w->Work)
-        WdfWorkItemFlush(w->Work); /* no task runs below */
+    WlanStopClientReaders(w);                /* no tick or task reads the bus below */
     bus->ScanHook = NULL;
     bus->ScanHookCtx = NULL;
     bus->EventHook = NULL;
@@ -2889,6 +2921,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     pnp.EvtDevicePrepareHardware = WlanEvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = WlanEvtReleaseHardware;
     pnp.EvtDeviceD0EntryPostInterruptsEnabled = WlanEvtD0EntryPostInterruptsEnabled;
+    pnp.EvtDeviceD0ExitPreInterruptsDisabled = WlanEvtD0ExitPreInterruptsDisabled;   /* 0.1.45.0 */
+    pnp.EvtDeviceD0Exit = WlanEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BCM_BUS);

@@ -259,6 +259,12 @@ typedef struct BCM_BUS {
     bcm_mb_layout Mb;
     ULONG MbIntReg, MbMaskReg, MbIntBits, H2dMb0, H2dMb1;
     volatile LONG RingsUp;
+    /* 0.1.45.0 (EXP2613: a LiveTick TCM read after the function left D0 took an error
+     * completion): HwStopped 1 = no path may touch BAR0/TCM (set first in the stop
+     * sequence, cleared only by PrepareHardware); DxDone 1 = the chip was quiesced while
+     * still in D0 (D0Exit), so ReleaseHardware must not touch it again */
+    volatile LONG HwStopped;
+    BOOLEAN DxDone;
     volatile LONG Claims;
     volatile LONG D2hItems;
     volatile LONG OtherItems;
@@ -436,6 +442,15 @@ NTSTATUS BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
                                _In_ WDFCMRESLIST ResourcesTranslated);
 VOID BcmBusD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device);
 NTSTATUS BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated);
+/* 0.1.45.0 stop sequence, in this order (WDF guarantees the device is in D0 throughout):
+ *  EvtDeviceD0ExitPreInterruptsDisabled: the client stops its own readers (timer, work
+ *    items), then BcmBusStopReaders: HwStopped, DataUp 0, RingsUp 0, ISR barrier
+ *    (WdfInterruptSynchronize), queued DPCs flushed, the post locks drained, mailbox masked;
+ *  EvtDeviceD0Exit: BcmBusQuiesceChip (watchdog reset, CR4 passive) - the last chip access.
+ * BcmBusReleaseHardware touches the chip only when no D0Exit ran since PrepareHardware. */
+VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx);
 
 /* services for the client drivers */
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
