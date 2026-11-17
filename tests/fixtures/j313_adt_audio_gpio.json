@@ -1,5 +1,5 @@
 {
- "source": "extracted read-only from the live J313 ADT dump .local/experiments/EXP2417-wbt000c/private/adt-WBT000c-E.bin (2026-11-14) by a raw ADT parser; only audio GPIO facts kept",
+ "source": "extracted read-only from the live J313 ADT dump .local/experiments/EXP2417-wbt000c/private/adt-WBT000c-E.bin (2026-11-14) by a raw ADT parser; only audio GPIO and audio-DART mapper facts kept",
  "target_type": "J313",
  "gpio_controllers": {
   "/arm-io/gpio": {
@@ -89,5 +89,37 @@
     "interrupt_parent": null
    }
   ]
- }
+ },
+ "dart_mappers": {
+  "/arm-io/dart-sio/mapper-sio": {
+   "phandle": 143,
+   "reg": [
+    0
+   ]
+  },
+  "/arm-io/dart-sio/mapper-aes": {
+   "phandle": 144,
+   "reg": [
+    1
+   ]
+  },
+  "/arm-io/dart-sio/mapper-admac": {
+   "phandle": 145,
+   "reg": [
+    2
+   ]
+  }
+ },
+ "iommu_parents": {
+  "/arm-io/aes": [
+   144
+  ],
+  "/arm-io/sio": [
+   143
+  ],
+  "/arm-io/admac-sio": [
+   145
+  ]
+ },
+ "iommu_parents_note": "every node whose iommu-parent names a dart-sio mapper (whole tree walked)"
 }

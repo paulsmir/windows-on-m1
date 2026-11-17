@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import sys
+import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,8 +55,140 @@ def matching_inventory(c):
     i2c["i2c3"].append({"path": "/arm-io/i2c3/codec", "addr": int(hp["codec_i2c_addr"], 16),
                         "functions": {"function-reset": gpio_fn(NUB_PH, hp["codec_reset_nub_gpio"]),
                                       "function-irq": gpio_fn(AP_PH, hp["codec_irq_ap_gpio"])}})
+    sid = c["dma"]["dart_stream"]
+    mappers = {f"{c['dma']['dart']}/mapper-{i}": {"phandle": 140 + i, "reg": [i]} for i in range(3) if i != sid}
+    mappers[f"{c['dma']['dart']}/mapper-admac"] = {"phandle": 150, "reg": [sid]}
+    parents = {c["mmio"]["admac"]["adt_path"]: [150], "/arm-io/sio": [140]}
     return {"target_type": "J313", "nodes": nodes, "gpio_controllers": gpio, "i2c_children": i2c,
-            "clock_frequencies": [0, 0, 0, c["soc"]["nco_ref_hz"]]}
+            "clock_frequencies": [0, 0, 0, c["soc"]["nco_ref_hz"]],
+            "dart_mappers": mappers, "iommu_parents": parents}
+
+
+class FakeNode:
+    """The m1n1 adt.py ADTNode surface collect() relies on: root named 'device-tree' (so a live
+    _path reads '/device-tree/arm-io/...'), item lookup that strips leading '/' and splits,
+    attribute access with '_' -> '-', iteration over children, get_reg(idx)."""
+
+    def __init__(self, name, props=None, children=(), regs=(), parent_path="/"):
+        self.__dict__.update(name=name, _properties=dict(props or {}), _regs=list(regs),
+                             _parent_path=parent_path, _children=[])
+        for c in children:
+            c.__dict__["_parent_path"] = self._path + "/"
+            c._reparent()
+            self._children.append(c)
+
+    def _reparent(self):
+        for c in self._children:
+            c.__dict__["_parent_path"] = self._path + "/"
+            c._reparent()
+
+    @property
+    def _path(self):
+        return self._parent_path + self.name
+
+    def __getitem__(self, item):
+        while item.startswith("/"):
+            item = item[1:]
+        if "/" in item:
+            a, b = item.split("/", 1)
+            return self[a][b]
+        for c in self._children:
+            if c.name == item:
+                return c
+        raise KeyError(item)
+
+    def __iter__(self):
+        return iter(self._children)
+
+    def __getattr__(self, attr):
+        attr = attr.replace("_", "-").replace("--", "_")
+        if attr in self._properties:
+            return self._properties[attr]
+        raise AttributeError(attr)
+
+    def get_reg(self, idx):
+        return self._regs[idx]
+
+    def pmgr_dev_get_id(self, dev):
+        return dev.id
+
+
+class FakeLazyADT:
+    """proxyutils.LazyADT: item and attribute access only (no __iter__)."""
+
+    def __init__(self, root):
+        self.__dict__["_adt"] = root
+
+    def __getitem__(self, item):
+        return self._adt[item]
+
+    def __getattr__(self, attr):
+        return getattr(self._adt, attr)
+
+
+def fake_adt(c, mapper_admac_reg=None):
+    """A live-shaped tree agreeing with the contract, mapper facts as in the live J313 ADT."""
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "j313_adt_audio_gpio.json").read_text())
+    regs, irqs = {}, {}
+    for role, m in c["mmio"].items():
+        r = regs.setdefault(m["adt_path"], [])
+        while len(r) <= m["reg_index"]:
+            r.append((0, 0))
+        r[m["reg_index"]] = (int(m["base"], 16), int(m["size"], 16))
+    mca = regs[c["mmio"]["mca_switch"]["adt_path"]]
+    while len(mca) < 3:
+        mca.append((0, 0))
+    mca[2] = (0x23b040000, 0x20)
+    for role, irq in c["interrupts"].items():
+        irqs.setdefault(c["mmio"][role]["adt_path"], []).append(irq["aic"])
+    gates = {path: [i + 1] for i, path in enumerate(a0.POWER_PATHS)}
+    fn = lambda ph, pin, flags: types.SimpleNamespace(phandle=ph, name="GPIO", args=[pin, flags])
+
+    def leaf(path, extra=None, children=()):
+        props = {"interrupts": irqs.get(path, []), "clock-gates": gates.get(path, [])}
+        props.update(extra or {})
+        return FakeNode(path.rsplit("/", 1)[-1], props, children, regs.get(path, [(0x1000, 0x1000)]))
+
+    mappers = []
+    for path, m in fixture["dart_mappers"].items():
+        reg = m["reg"][0]
+        if path.endswith("mapper-admac") and mapper_admac_reg is not None:
+            reg = mapper_admac_reg
+        mappers.append(FakeNode(path.rsplit("/", 1)[-1], {"AAPL,phandle": m["phandle"], "reg": reg}))
+    hp, amps = c["headphone"], c["speakers"]["amps"]
+    i2c_kids = {"i2c1": [], "i2c3": []}
+    for i, amp in enumerate(amps):
+        props = {"reg": int(amp["addr"], 16)}
+        if i == 0:
+            props["function-reset"] = fn(106, c["speakers"]["sdz_ap_gpio"], 0x10001)
+        i2c_kids[amp["i2c_bus"]].append(FakeNode(f"amp-{i}", props))
+    i2c_kids["i2c3"].append(FakeNode("codec", {"reg": int(hp["codec_i2c_addr"], 16),
+                                               "function-reset": fn(108, hp["codec_reset_nub_gpio"], 1)}))
+    devices = [types.SimpleNamespace(id=i + 1, name=f"ps_{i}", flags=types.SimpleNamespace(no_ps=False),
+                                     psreg=0, psidx=i) for i in range(len(a0.POWER_PATHS))]
+    pmgr = FakeNode("pmgr", {"devices": devices, "ps-regs": [types.SimpleNamespace(reg=0, offset=0x100)]},
+                    regs=[(0x23b700000, 0x14000)])
+    kids = [pmgr]
+    for path in dict.fromkeys(list(a0.NODES) + list(a0.POWER_PATHS)):
+        extra = {}
+        if path == c["mmio"]["admac"]["adt_path"]:
+            extra["iommu-parent"] = fixture["iommu_parents"][path][0]
+        if path == c["mmio"]["nco"]["adt_path"]:
+            extra["clock-ids"] = [256 + 3]
+        if path == c["dma"]["dart"]:
+            extra["AAPL,phandle"] = 142
+            kids.append(leaf(path, extra, mappers))
+        elif path.rsplit("/", 1)[-1] in i2c_kids:
+            kids.append(leaf(path, extra, i2c_kids[path.rsplit("/", 1)[-1]]))
+        else:
+            kids.append(leaf(path, extra))
+    kids.append(FakeNode("gpio", {"AAPL,phandle": 106}, regs=[(0x23c100000, 0x100000)]))
+    kids.append(FakeNode("nub-gpio", {"AAPL,phandle": 108}, regs=[(0x23d1f0000, 0x4000)]))
+    kids.append(FakeNode("sio", {"iommu-parent": 143}))
+    kids.append(FakeNode("aes", {"iommu-parent": 144}))
+    arm_io = FakeNode("arm-io", {"clock-frequencies": [0, 0, 0, c["soc"]["nco_ref_hz"]]}, kids)
+    root = FakeNode("device-tree", {"target-type": "J313"}, [arm_io])
+    return FakeLazyADT(root)
 
 
 class AudioA0InventoryTests(unittest.TestCase):
@@ -197,6 +330,60 @@ class AudioA0InventoryTests(unittest.TestCase):
         def nco_ref(inv):
             inv["clock_frequencies"][3] = 24000000
         self.bad(nco_ref, "nco ref")
+
+    def test_dart_stream_is_proven_from_the_mapper(self):
+        # A1 turns DART stream N off and AppleAudio owns it: the ADMAC node's iommu-parent must
+        # name exactly one mapper child of the audio DART whose reg is N, used by nobody else
+        # (live J313: admac-sio -> mapper-admac reg [2]; sio -> mapper-sio, aes -> mapper-aes).
+        admac = self.c["mmio"]["admac"]["adt_path"]
+
+        def no_parent(inv):
+            inv["iommu_parents"].pop(admac)
+        self.bad(no_parent, "dart sid")
+
+        def wrong_sid(inv):
+            inv["dart_mappers"][f"{self.c['dma']['dart']}/mapper-admac"]["reg"] = [1]
+        self.bad(wrong_sid, "dart sid")
+
+        def not_a_mapper(inv):
+            inv["iommu_parents"][admac] = [999]
+        self.bad(not_a_mapper, "dart sid")
+
+        def two_parents(inv):
+            inv["iommu_parents"][admac] = [150, 140]
+        self.bad(two_parents, "dart sid")
+
+        def ambiguous(inv):
+            inv["dart_mappers"]["/arm-io/dart-sio/mapper-x"] = {"phandle": 150, "reg": [2]}
+        self.bad(ambiguous, "dart sid")
+
+        def shared(inv):
+            inv["iommu_parents"]["/arm-io/dpaudio0"] = [150]
+        self.bad(shared, "shared with")
+
+        def no_mappers(inv):
+            inv.pop("dart_mappers")
+        self.bad(no_mappers, "dart sid")
+
+        live = json.loads((ROOT / "tests" / "fixtures" / "j313_adt_audio_gpio.json").read_text())
+        inv = copy.deepcopy(self.ok)
+        inv["dart_mappers"], inv["iommu_parents"] = live["dart_mappers"], live["iommu_parents"]
+        self.assertEqual([p for p in a0.compare(inv, self.c) if "dart" in p.lower()], [])
+
+    def test_collect_on_a_live_shaped_adt(self):
+        # collect() never ran before the bench (rev 2 used dt["/"], a KeyError in adt.py, and
+        # compared '/device-tree/...' paths against '/arm-io/...').  Run it on an adt.py-shaped
+        # tree behind a LazyADT, with a proxy that can only read.
+        reads = []
+        proxy = types.SimpleNamespace(read32=lambda addr: reads.append(addr) or 0xf)
+        inv = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c)), proxy)
+        self.assertEqual(inv["target_type"], "J313")
+        self.assertEqual(a0.compare(inv, self.c), [])
+        self.assertTrue(all(ch["path"].startswith("/arm-io/") for bus in inv["i2c_children"].values() for ch in bus))
+        self.assertIn(self.c["mmio"]["admac"]["adt_path"], inv["iommu_parents"])
+        self.assertEqual(len(reads), len(a0.POWER_PATHS))  # one PS read per gate, nothing else
+        bad = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c, mapper_admac_reg=1)), proxy)
+        self.assertTrue(any("dart sid" in p for p in a0.compare(bad, self.c)))
 
     def test_dart_sharing_is_reported(self):
         inv = copy.deepcopy(self.ok)

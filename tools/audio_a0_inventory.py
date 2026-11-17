@@ -68,6 +68,35 @@ def _regs(node):
     return regs
 
 
+def _u32_list(v):
+    """A u32 / u32-array ADT property as decoded by m1n1 adt.py (int, list or raw bytes)."""
+    if v is None:
+        return []
+    if isinstance(v, int):
+        return [v]
+    if isinstance(v, (bytes, bytearray)):
+        return [int.from_bytes(v[i:i + 4], "little") for i in range(0, len(v) - len(v) % 4, 4)]
+    try:
+        return [int(x) for x in v]
+    except Exception:
+        return []
+
+
+def _npath(node):
+    """Contract-style path of a live node: m1n1 adt.py names the root 'device-tree', so a live
+    _path reads '/device-tree/arm-io/...'; the contract and the compare() rules use '/arm-io/...'."""
+    path = node._path
+    if path.startswith("/device-tree"):
+        path = path[len("/device-tree"):] or "/"
+    return path
+
+
+def _walk(node):
+    yield node
+    for child in node:
+        yield from _walk(child)
+
+
 def _function(v):
     """ADT function-* property (m1n1 adt.Function: phandle, fourcc name, args) -> dict."""
     if v is None or isinstance(v, str):
@@ -95,14 +124,16 @@ def collect(u, p):
     dt = u.adt
     pmgr = dt["/arm-io/pmgr"]
     dev_by_id = {dt.pmgr_dev_get_id(d): d for d in pmgr.devices}
-    inv = {"tool": "audio_a0_inventory rev 2",
-           "target_type": getattr(dt["/"], "target_type", None) or dt["/"]._properties.get("target-type"),
+    inv = {"tool": "audio_a0_inventory rev 3",
+           # dt is proxyutils.LazyADT: item/attribute access only (no iteration); the root's
+           # properties via _properties (dt["/"] would look up a child named "").
+           "target_type": dt._properties.get("target-type"),
            "nodes": {}, "gpio_controllers": {}, "i2c_children": {},
            "clock_frequencies": list(getattr(dt["/arm-io"], "clock_frequencies", []) or [])}
     paths = list(dict.fromkeys(NODES + POWER_PATHS))
     for node in dt["/arm-io"]:
-        if node._path.startswith(AOP_PREFIXES) and node._path not in paths:
-            paths.append(node._path)
+        if _npath(node).startswith(AOP_PREFIXES) and _npath(node) not in paths:
+            paths.append(_npath(node))
     for path in paths:
         try:
             node = dt[path]
@@ -141,7 +172,7 @@ def collect(u, p):
             continue
         for child in busnode:
             children.append({
-                "path": child._path, "addr": _i2c_addr(child),
+                "path": _npath(child), "addr": _i2c_addr(child),
                 "compatible": list(getattr(child, "compatible", []) or []),
                 "functions": {k: _function(v) for k, v in child._properties.items() if k.startswith("function-")},
                 "interrupts": list(getattr(child, "interrupts", []) or []),
@@ -157,10 +188,24 @@ def collect(u, p):
     for node in dt["/arm-io"]:
         for name, val in node._properties.items():
             if "iommu" in name or "dart" in name.lower():
-                refs.setdefault(node._path, {})[name] = repr(val)[:200]
+                refs.setdefault(_npath(node), {})[name] = repr(val)[:200]
             elif isinstance(val, int) and dart_ph is not None and val == dart_ph and name != "AAPL,phandle":
-                refs.setdefault(node._path, {})[name] = val
+                refs.setdefault(_npath(node), {})[name] = val
     inv["dart_refs"] = refs
+    # DART stream evidence: mapper children of the audio DART (phandle, reg = stream id) and every
+    # node in the tree whose iommu-parent names one of them.
+    mappers = {}
+    for child in dart_node:
+        mappers[_npath(child)] = {"phandle": child._properties.get("AAPL,phandle"),
+                                "reg": _u32_list(child._properties.get("reg"))}
+    inv["dart_mappers"] = mappers
+    mapper_ph = {m["phandle"] for m in mappers.values() if m["phandle"] is not None}
+    parents = {}
+    for n in _walk(dt["/arm-io"]):
+        ip = _u32_list(n._properties.get("iommu-parent"))
+        if set(ip) & mapper_ph:
+            parents[_npath(n)] = ip
+    inv["iommu_parents"] = parents
     return inv
 
 
@@ -315,6 +360,29 @@ def compare(inv, contract):
                 problems.append(f"codec reset: nub-GPIO pin(s) {sorted(pins)} != contract {want_rst} ({pins})")
         if want_rst >= nub_size // 4:
             problems.append(f"codec reset: pin {want_rst} outside /arm-io/nub-gpio ({hex(nub_size)} bytes)")
+
+    # DART stream A1 turns off and AppleAudio owns: admac's iommu-parent names exactly one mapper
+    # child of the audio DART, its reg is the contract stream, and no other node uses that mapper.
+    want_sid = contract["dma"]["dart_stream"]
+    admac = mm["admac"]["adt_path"]
+    mappers = inv.get("dart_mappers")
+    parents = inv.get("iommu_parents") or {}
+    pp = parents.get(admac) or []
+    if not mappers:
+        problems.append(f"dart sid: no mapper children recorded for {contract['dma']['dart']}")
+    elif len(pp) != 1:
+        problems.append(f"dart sid: {admac} iommu-parent {pp} (need exactly one mapper)")
+    else:
+        hits = [path for path, m in mappers.items() if m.get("phandle") == pp[0]]
+        if len(hits) != 1:
+            problems.append(f"dart sid: iommu-parent {pp[0]} matches {len(hits)} mapper(s) of "
+                            f"{contract['dma']['dart']} {hits}")
+        elif mappers[hits[0]].get("reg") != [want_sid]:
+            problems.append(f"dart sid: {hits[0]} reg {mappers[hits[0]].get('reg')} != contract stream {want_sid}")
+        else:
+            sharers = sorted(n for n, ph in parents.items() if n != admac and pp[0] in ph)
+            if sharers:
+                problems.append(f"dart sid: stream {want_sid} ({hits[0]}) shared with {sharers}")
 
     # Audio DART used only by ADMAC (and its parent SIO).
     allowed = {mm["admac"]["adt_path"], contract["dma"]["dart"], "/arm-io/sio"}
