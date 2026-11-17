@@ -1,0 +1,51 @@
+# Audio line: what is still an assumption (2026-11-17, rev 1)
+
+Everything in the audio line that is not backed by a primary source or by a measurement. Nothing in
+the audio line has run on hardware. "Sheet" means the first sheet that settles the item
+(BEFORE_TEXTS.md rev 11).
+
+## Machine and m1n1 (A0, M0, A1)
+| # | Assumption | Basis today | Settled by |
+|---|---|---|---|
+| A1 | Every audio MMIO base and size, AIC 626/630, the NCO reference (900 MHz), SDZ = AP GPIO 181, the codec reset nub GPIO 11, CS42L83 at I2C3 0x48 and `cirrus,ts-inv` on this machine equal the Asahi DT | Asahi t8103/j313 DT (source), not this machine's ADT | A0 |
+| A2 | The A1 power list (four domains) is complete and sufficient for MCA, ADMAC, SIO DART and I2C3 | inferred from DT `power-domains` | A0 (PS read) + A1 failed_mask |
+| A3 | `clk_set_mca_muxes()` on the HV path sets the same muxes as kboot does for Linux | m1n1 source, but on another call path | A1 + H2 audible |
+| A4 | The SIO DART stream 2 is not locked at guest entry and is used only by ADMAC (DT users: sio stream 0, admac stream 2) | DT + m1n1 dart.c; lock state never observed | A0 (dart refs) + A1 bit 6 |
+| A5 | t8103 SIO DART uses the first-generation (t8020) register/PTE layout | Asahi DT `compatible`, oracle against m1n1 dart.c | H2 (no DART fault) |
+| A6 | Guest identity RAM 0x818000000-0xa00000000 and the alias backing excluded from it match the stage-2 map of the m1n1 that runs | config from the bench m1n1 source; not re-read for integration 628318e7 | H2 (no DART/SError) |
+| A7 | GSIV 963/964 are free in the running vGIC and route table | registry (provisional row), route-table host test, MUAUD004 AML | A1 bits 14/15 + H0 resources |
+
+## Codec and analog path (H1, H2, M1-M3)
+| # | Assumption | Basis | Settled by |
+|---|---|---|---|
+| C1 | The PLL rows, ASP and MCA formats for the 64-BCLK link produce correct audio, with Windows 24-in-32 MSB-aligned samples mapped through sample_width 32 / pad 0 | CS42L42 datasheet rows via Asahi; our own format derivation | H2 audible, correct pitch |
+| C2 | HP_CTL FULL_SCALE_VOL left at its reset value is the quieter or the safe setting | dB value not in the local sources | H2 level judgement (datasheet item) |
+| C3 | Codec soft ramp (SFTRAMP reset 0xA4) plus our 3 dB / 2 ms ramp give no click | source for the registers, not for audibility | H2 operator |
+| C4 | Tip-sense polarity and the two-bit decode report plug/unplug correctly | Asahi cs42l42 semantics | H1 |
+| C5 | HSBIAS settling 250 ms and detect bound 500 ms | **NOT FROM SOURCE** (conservative; dt-bindings header absent) | M1 (works or HsDetResult timeout) |
+| C6 | H-J2a: the sticky HSDET_AUTO_DONE latches while its interrupt is masked | hypothesis | M1 (HsDetResult 0xC00000B5 = rejected) |
+| C7 | Headset bias survives a Dx cycle while capture stays prepared (no re-detection then) | plan_init/jack_init do not touch HSBIAS (source); Dx behaviour of the codec unknown | M2b (H3 cycle during capture) |
+| C8 | Manual-detect fallback not needed for common headsets | no data | M1 |
+
+## Windows / ACX / KMDF (H1-H3)
+| # | Assumption | Basis | Settled by |
+|---|---|---|---|
+| W1 | ACX asks for exactly 2 RT packets of at most 256 KiB (anything else is refused) | ACX docs give the callback, not the count | H1/H2 (stream opens) |
+| W2 | ACX restores streams after D0Entry through callbacks the model accepts in any power state | MS Learn: streams are "moved to their previous state"; which callbacks is undocumented | H3 |
+| W3 | Whether ACX pauses or releases streams before D0Exit | undocumented; the model is safe for both | H3 (ModelEvents) |
+| W4 | EvtDeviceD0EntryPostInterruptsEnabled runs on every D0 entry | not stated on its page | H1 (first entry), H3 (resume) |
+| W5 | Modern Standby (S0 LPI, the only sleep state) sends AppleAudio to Dx | no S0-idle settings in the driver; probably **not** | H3 |
+| W6 | ACX deletes streams at PASSIVE_LEVEL | undocumented; a deferred work item covers the other case | H2/H3 `CleanupDeferred` |
+| W7 | FreeRtPackets vs cleanup order | undocumented; token makes both orders safe | not observable directly (host-tested) |
+| W8 | AMID evaluation through IOCTL_ACPI_EVAL_METHOD works on a Name object | compile-checked only | H1 (device starts) |
+| W9 | GetCapturePacket returning STATUS_DEVICE_NOT_READY before the first packet is tolerated | ACX header contract, not behaviour | M2 |
+| W10 | No documented ACX per-stream error notification exists (a failed restore is only a receipt) | absence in the pages read | — |
+| W11 | The driver runs clean under KMDF Verifier / Driver Verifier | never run | a verifier boot (not scheduled) |
+
+## Glue and process
+| # | Assumption | Basis | Settled by |
+|---|---|---|---|
+| P1 | The Windows glue follows the device model exactly | source-rule tests plus review, not execution | H1-H3 receipts (ModelState vs expectation) |
+| P2 | A failed probe in D0Entry, which still attempts the rest of the bring-up before D0Entry fails, is harmless | reasoning | not scheduled |
+| P3 | The ModelState byte layout is the same on ARM64 MSVC as on the host (all uint8_t) | host test pins the offsets; MSVC layout not checked | H1 (decoded receipt plausible) |
+| P4 | Speaker protection parameters (D7) and SDZ ownership (D8), microphone AOP ownership (D5) | user decisions pending | — (no speaker or AOP sheet exists) |

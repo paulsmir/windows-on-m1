@@ -1,58 +1,54 @@
-# Audio — preregistered run sheets (built 2026-11-17 rev 10, NOT yet run)
+# Audio — preregistered run sheets (rev 11, 2026-11-17, NOT yet run)
 
-Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually
-scheduled: next free EXP id, `date -u`, real m1n1/Mu/package hashes from the
-files (recorded below from tool output). Hardware audio work is gated on the
-GPU result and on the bench owner. No sheet here can energize the speakers:
-SDZ is driven low by m1n1 from M0 on, no speaker code exists in the driver.
+Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
+id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
+against the sheet before it. No sheet can energize the speakers: SDZ (AP GPIO 181) is driven low by
+m1n1 from M0 on, and the driver has no speaker code.
 
-Order and boots (one operator-free launcher boot each, recovery = bench pair):
+**Base (validated on the bench today):** INT-0a, EXP2612 PASS: m1n1 integration flags-off
+`m1n1-int-628318e7-off.macho` **dcf1b9b8** + Mu MUCPCWIFI001 **fd94b781**. INT-0b (EXP2613, + SMC0
+node) PASSed but ended with a shutdown hang on a Wi-Fi BAR read abort (correction to EXP2613), so
+the audio sheets start from INT-0a, not INT-0b.
+**Recovery for every sheet:** the INT-0a pair (dcf1b9b8 + fd94b781). With AppleAudio installed,
+first `pnputil /disable-device "ACPI\APPL0006\0"`, then `pnputil /delete-driver <oemNN.inf> /uninstall`.
+**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 7acbf57f**: the
+driver's first I2C or DART access would hit unmapped or unpowered MMIO.
 
-| # | Sheet | Single variable vs previous | Boots |
+| # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
+|---|---|---|---|---|
+| 1 | AUDIO-A0 | none (read-only proxy script) | 0 (at `Running proxy`) | no |
+| 2 | AUDIO-M0 | m1n1 dcf1b9b8 -> M0 `audiosdz` 9603622a (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
+| 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` 7acbf57f (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964) | 1 | no |
+| 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | no |
+| 5 | AUDIO-H1 | install AppleAudio 0.1.11.0 (41038e54), live, no stream | 0 | yes: plug, then unplug headphones |
+| 6 | AUDIO-H2 | play one 10 s tone | 0 | yes: listening (hearing precondition) |
+| 7 | AUDIO-H3 | one Modern Standby enter/exit with the tone stream closed | 0 | yes: wake the machine |
+| 8 | AUDIO-M1 | swap plain headphones for a 4-pole headset | 0 | yes |
+| 9 | AUDIO-M2 | record 10 s from "Headset Microphone" | 0 | yes: silent 5 s, then speak 5 s |
+| 10 | AUDIO-M3 | record while the tone plays | 0 | yes: listening |
+
+Artifacts (this worktree, `.local/handoff/night-20261117/`; every hash is from tool output):
+
+| Role | File | SHA-256 | Provenance |
 |---|---|---|---|
-| 1 | AUDIO-A0 | none (read-only proxy script) | 0 (at `Running proxy`, before the M0 launch) |
-| 2 | AUDIO-M0 | m1n1 integration flags-off (INT-0) -> M0 audiosdz 9603622a | 1 |
-| 3 | AUDIO-A1 | m1n1 M0 -> A1 audioplat 7acbf57f | 1 |
-| 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD003 22e6854d (m1n1 A1) | 1 |
-| 5 | AUDIO-H1 | install AppleAudio 0.1.10.0 (18619654) in the H0 boot, no playback; plug/unplug jack | 0 (live install) |
-| 6 | AUDIO-H2 | play a 10 s 1 kHz -20 dBFS tone (tools/audio/audio_tone.ps1) | 0 (same boot) |
-| 7 | AUDIO-M1 | plug a 4-pole headset instead of plain headphones (headset type detection) | 0 (same boot) |
-| 8 | AUDIO-M2 | record 10 s from "Headset Microphone" (tools/audio/audio_record.ps1) | 0 (same boot) |
-| 9 | AUDIO-M3 | record while the tone plays (full duplex on the shared link) | 0 (same boot) |
+| m1n1 M0 | `drv-audio-m1n1-gsiv963-28b6ab09/m1n1-audio-28b6ab09-audiosdz.macho` | 9603622a29f099e9d913b67ab14d626fb7220fd188f51577b67e302ad4d18d07 | branch audio/int-gsiv963 28b6ab09 = integration 628318e7 + GSIV move; integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1; versus the integration audiosdz 80279439 only the 16 version-tag bytes differ |
+| m1n1 A1 | `.../m1n1-audio-28b6ab09-audioplat.macho` | 7acbf57fa5da850131bc43ab87d5104d62e74ada0755425bf82571dde5b0c4eb | same + APPLE_AUDIO_PLATFORM=1; versus the integration audioplat cedae6c0: tag bytes + MOVZ 889->963, 890->964 only |
+| m1n1 flags-off proof | `.../m1n1-audio-28b6ab09-off-untagged.macho` | 55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 | = integration flags-off untagged, bit for bit (dcf1b9b8 is the same source, tagged) |
+| Mu H0 | `drv-audio-mu-muaud004/J313_EFI-muaud004.fd` | d9be25cbbaa811ad6af00f3794a7053980de58c3e1d08aaef8914782e17f4e3f | APFS clone of MUCPCWIFI-verify (the tree that rebuilds fd94b781) + the audio include/define; integration docker command with KBD + WIFI_PCIE flags. DSDT vs MUCPCWIFI001: + Device (AUDI) only (3 disassembly header lines); Wi-Fi PCI1 and AGX SSDTs byte-identical; DSDT aml eef14438 |
+| AppleAudio | `drv-audio-pkg-41038e54/` | sys 87952cf45afc6fb0482b5892dc8aea08c7e41667341eeeac0ca8adc875352410, inf d9ef3d82caa7143f9cb544bf66b0b8d72d0759b5913afe636f49dad6beea489d, cat 7a545d026b9fb1b4cdcc98c40cd30ff4e81d6b5f12c84ba529da824c4b08d5c9; tar 259e253af8517884af9b1abd4e26944ba03091c36cd199ed060276968da7201a | 0.1.11.0, commit 41038e54: device model + GSIV 963/964 machine table + H3 receipts; /W4 /WX 0 warnings; Inf2Cat 10_NI_ARM64 0/0; signed 35F48BAE |
 
-Artifacts (worktree `.local/handoff/night-20261117/`, rev 3 - GSIV move 2026-11-17: the audio
-routes and AUDI interrupts are 963/964 from the architect registry; 889 was the AGX scanout vINTID):
-- m1n1 `drv-audio-m1n1-gsiv963-28b6ab09/` (branch audio/int-gsiv963 28b6ab09 = integration/all-flags
-  628318e7 [audio hooks behind the flags, audio route-table rows] + the vINTID move; integration
-  build procedure and bench make flags):
-  - flags-off untagged `m1n1-audio-28b6ab09-off-untagged.macho`
-    55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 = the integration flags-off
-    build bit for bit (the move changes nothing without the flags)
-  - M0 `m1n1-audio-28b6ab09-audiosdz.macho` 9603622a29f099e9d913b67ab14d626fb7220fd188f51577b67e302ad4d18d07
-    (vs integration audiosdz 80279439: only the 16 version-tag bytes differ)
-  - A1 `m1n1-audio-28b6ab09-audioplat.macho` 7acbf57fa5da850131bc43ab87d5104d62e74ada0755425bf82571dde5b0c4eb
-    (vs integration audioplat cedae6c0: tag bytes + the two MOVZ immediates 889->963, 890->964)
-- Mu `drv-audio-mu-muaud003/`: MUAUD003 `J313_EFI-muaud003.fd`
-  22e6854d2f1bc66c9f1e027e3893069eaccdf270bb13a09f233798642dd27ce8 (= MUCPC001 + Device AUDI; DSDT vs
-  MUAUD002: only the two Interrupt values 0x379->0x3C3, 0x37A->0x3C4; DSDT aml eef14438)
-- NOT to be staged (889/890 collide with the AGX scanout vINTID 889 / AGX0 GSIV 889): MUAUD002
-  5a4fffc1, MUAUD001; m1n1 audio/platform-init builds M0 bb538bf3 and A1 0f58acd4 (and the earlier
-  3075a163/af98fc78 builds; that branch also called the audio object from always-linked code, so its
-  flags-off image was not the bench image); integration audioplat cedae6c0 (889 routes); AppleAudio
-  0.1.9.0 and earlier (machine table with 889/890).
-- Package `drv-audio-pkg-18619654/` (AppleAudio 0.1.10.0, commit 18619654: 0.1.9.0 + machine table
-  vINTIDs 963/964; /W4 /WX clean; signed 35F48BAE; Inf2Cat 0/0; git archive tar
-  83e4e4f47c14a60e1480746e00d9229267ec2218117bd008ae76b9b6fb4a2f9f):
-  AppleAudio.sys 3de1c9d2062222faa36dbdf4163f7576fec33415dedbf0e15572ddb98c1e06a3,
-  AppleAudio.inf d31db60ba45e13a00e4bd24e9aad623569d56e49646f63badaea0957a16f12ee,
-  appleaudio.cat 8969df4c1834f372d161cfe0f019dc22a9c3e583d05fef7b4b38ffd89dc44cdb
-- (superseded) `drv-audio-pkg-3ecf15a1/` AppleAudio 0.1.9.0 and every earlier package.
+**NOT to be staged:**
+- MUAUD001, MUAUD002 and MUAUD003. MUAUD003 is correct but based on MUCPC001, so it is not one
+  variable against INT-0a.
+- m1n1 audio/platform-init M0 bb538bf3, A1 0f58acd4 and the 3075a163 builds (GSIV 889; hooks in
+  always-linked code).
+- integration audioplat cedae6c0 (889 routes).
+- AppleAudio 0.1.10.0 and earlier.
 
-Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
-(BENCH-M1N1.json); with a package installed first
-`pnputil /disable-device "ACPI\APPL0006\0"` then `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD003 with AppleAudio installed on an m1n1 other than A1 7acbf57f** (the
-driver's first I2C/DART access would hit unmapped/unpowered MMIO).
+Each superseded directory carries a NOT-TO-STAGE.txt.
+
+Interrupt numbers everywhere: audio uses GSIV/vINTID **963** (ADMAC, AIC 626) and **964** (codec
+I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) unchanged.
 
 ---
 
@@ -64,50 +60,81 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 - Variable: none. Command at `Running proxy`:
   `PYTHONPATH=<m1n1>/proxyclient python3 tools/audio_a0_inventory.py --machine j313 --out .local/experiments/EXP<n>-audio-a0/a0.json`
 - Expected: `A0_MISMATCHES 0`, `A0_DONE`. Failure: any mismatch -> fix config, regenerate,
-  rebuild A1/MUAUD001 before A1. The script reads only ADT + PMGR PS registers.
+  rebuild A1/MUAUD004 before A1. The script reads only ADT + PMGR PS registers.
 
 ## AUDIO-M0 — m1n1 holds the speaker SDZ line low
-- WHY: (1) both amps share SDZ = AP GPIO 181; (2) the protection design needs a guard below
-  Windows (DESIGN.md 4.2); (3) M0 is inert for everything else (host test: one action).
-- Variable: m1n1 integration flags-off (INT-0) -> M0 audiosdz 9603622a; Mu MUCPC001; packages unchanged.
-- Expected: log `HV: audio platform flags=1 actions=1 failed_mask=0x0 SDZ(pin 181)=0`; Windows,
-  SSH, input, GPU as before; post-exp-gate PASS.
-- Failure: missing/other log line, boot change or perf drop > 2 % -> recovery bench pair.
+- WHY: (1) both amps share SDZ = AP GPIO 181 (DT); (2) the protection design needs a guard below
+  Windows (DESIGN.md 4.2); (3) M0 is inert otherwise: one plan action. Host test; the macho equals
+  the integration audiosdz build except for the version tag.
+- Variable: m1n1 dcf1b9b8 -> 9603622a (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
+- Expected:
+  - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 SDZ(pin 181)=0`;
+  - Windows, SSH, input, GPU, Wi-Fi gate as in EXP2612;
+  - post-exp-gate PASS.
+- Failure: the line is missing or different, the boot changes, or perf drops > 2 % -> recovery INT-0a.
 
 ## AUDIO-A1 — m1n1 audio platform init
-- WHY: (1) A0 confirmed the nodes; (2) audio blocks need ps_audio_p etc. before any access;
-  (3) MCA muxes are set only on the Linux kboot path today (clk.c), not on our HV path.
-- Variable: m1n1 M0 -> A1 audioplat 7acbf57f (routes 626->963, 630->964).
-- Expected: `HV: audio platform flags=3 actions=16 failed_mask=0x0 SDZ(pin 181)=0`; boot as M0;
-  failed_mask bit 6 = audio DART locked at entry -> stop here (H2 impossible with this DMA model);
-  optional proxy read after A0-style session: PS registers of the gates read "on".
-- Failure: failed_mask != 0 (bit = action index) -> recovery, record which domain; hang -> recovery.
+- WHY: (1) A0 confirmed the nodes; (2) the audio blocks need their power domains before any access;
+  (3) the MCA muxes are set only on the Linux kboot path today.
+- Variable: m1n1 9603622a -> 7acbf57f (+ APPLE_AUDIO_PLATFORM=1). Mu fd94b781; no package.
+- Expected: `HV: audio platform flags=3 actions=16 failed_mask=0x0 SDZ(pin 181)=0`. Plan index =
+  failed_mask bit:
+  - 0 SDZ;
+  - 1-4 power domains;
+  - 5 MCA muxes;
+  - 6 audio DART stream off;
+  - 7 codec reset release;
+  - 8-13 MMIO passthrough;
+  - 14 route 626->963;
+  - 15 route 630->964.
+
+  Boot otherwise as in M0; the AGX scanout (889) is unaffected.
+- Failure:
+  - bit 6 = audio DART locked at entry -> stop (no DMA model);
+  - bit 14/15 = route registration refused (capacity or vINTID) -> recovery, record;
+  - any other bit -> recovery, record which domain;
+  - hang -> recovery.
 
 ## AUDIO-H0 — ACPI device only
-- WHY: (1) MUAUD003 differs from MUCPC001 only by Device AUDI (iasl diff), whose interrupts are the
-  registry GSIVs 963/964 (no other line's GSIV, contract test); (2) AUDI memory does not
-  overlap APPL0001's ranges; (3) no driver binds APPL0006 yet.
-- Variable: Mu MUCPC001 -> MUAUD003 (m1n1 A1).
-- Expected: `ACPI\APPL0006\0` present, Code 28, its resources show IRQs 963/964; AGX0 keeps 889;
-  `pnputil /enum-devices` otherwise identical.
-- Failure: resource conflict / boot change -> MUCPC001.
+- WHY: (1) MUAUD004 differs from MUCPCWIFI001 only by Device AUDI (iasl diff), so Wi-Fi, AGX and
+  SMC nodes are unchanged; (2) the AUDI interrupts are the registry GSIVs 963/964 (contract test
+  against the registry); (3) no driver binds APPL0006 yet.
+- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 7acbf57f; no package.
+- Expected:
+  - `ACPI\APPL0006\0` present with Code 28;
+  - its resources list IRQs 963 and 964, level;
+  - AGX0 resources still list 889;
+  - PnP snapshot = A1's + exactly this one devnode (diff method of EXP2613);
+  - Wi-Fi gate as in EXP2612.
+- Failure: a resource conflict, any other PnP change or a boot change -> recovery INT-0a.
 
-## AUDIO-H1 — AppleAudio 0.1.10.0 installed, no playback, jack detection
+## AUDIO-H1 — AppleAudio 0.1.11.0 installed, no stream, jack detection
 - WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
   buffer outside identity RAM; (3) start only reads the codec DEVID and writes the init/mute plan; no
   DMA happens before a stream runs.
-- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 18619654), live in the H0 boot.
+- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 41038e54, sys 87952cf4), live in the H0 boot.
 - Expected: `ACPI\APPL0006\0` started (no problem code), endpoint "Headphones" listed (Get-PnpDevice
   -Class AudioEndpoint); m1n1 log silent (no DART/SError lines). Jack: nothing plugged -> endpoint
   "unplugged"; operator plugs wired headphones -> "active" within ~1 s (500 ms poll); unplug ->
   "unplugged" (Get-PnpDevice -Class AudioEndpoint status before/after). A second endpoint
   "Headset Microphone" exists and stays "unplugged" with plain 3-pole headphones.
+  Receipt `Device Parameters`: ModelEvents counts PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 1 (the
+  first answer to "PostInterruptsEnabled is called on D0 entry"), ModelState byte 6 (dart_on) 0
+  (no packets yet).
+- Operator (Pavel at the machine): plug wired headphones when asked, then unplug (two sentences).
 - Failure (jack): state never changes -> TSRS_PLUG_STATUS / ts-inv wrong; record, and run H2 only
   with headphones plugged and the endpoint "active".
 - Failure: Code 10 -> setupapi.dev.log + problem status (codec DEVID mismatch / I2C timeout / AMID);
   bugcheck -> dump first, then recovery.
 
 ## AUDIO-H2 — first sound on wired headphones
+**HEARING-SAFETY PRECONDITION (check before the run, abort if any fails):**
+- installed package = 0.1.11.0, sys 87952cf4 (mixer ceiling -20 dB, ramp from mute; AUDIT_0.1.x.md §2);
+- Windows endpoint volume set to 50 % beforehand;
+- the operator holds the headphones a few cm OFF the ear for the first second;
+- the speakers cannot sound (A1 log showed `SDZ(pin 181)=0`, no speaker code in the driver).
+
+The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before the Windows volume.
 - WHY: (1) H1 passed (device + endpoint up); (2) DART stream 2 encodings and enable plan match m1n1
   dart.c (host oracle); (3) MCA/NCO/ADMAC/CS42L83 plans match the Asahi sequences (host tests).
 - Variable: run `tools/audio/audio_tone.ps1` in the interactive user session (arm-task wrapper);
@@ -122,14 +149,57 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
   dump MCA/NCO/ADMAC registers (debug follow-up); DART fault or
   SError in the m1n1 log -> DART not ownable (locked or other stream state) -> recovery, record;
   PLAY_FAILED -> stream creation status from the ACX trace.
-- Operator action: plug wired headphones, report audibility (one sentence).
+- After the tone, the app closes the stream: ModelEvents CLEANUP +1; `CleanupDeferred` 0 or 1
+  answers "at which IRQL does ACX delete a stream" (0 = PASSIVE, the direct path).
+- Operator (Pavel at the machine): plug wired headphones, hold them off-ear for the first second,
+  then report: audible yes/no, level moderate yes/no, click at start/stop yes/no.
+
+## AUDIO-H3 — one Modern Standby cycle with AppleAudio loaded
+- WHY:
+  - (1) H2 passed: the render path works;
+  - (2) the restore path (D0Exit keeps tables/state, D0Entry re-prepares, START only after
+    PostInterruptsEnabled) is host-tested only;
+  - (3) the guest's only sleep state is S0 Low Power Idle (powercfg /a in the ledger, keyboard item 6).
+
+  Whether Modern Standby sends AppleAudio to Dx at all is **unknown**: the device has no S0-idle
+  settings.
+- Variable: one standby enter/exit, same boot, no stream open (H2's stream closed).
+  `rundll32.exe powrprof.dll,SetSuspendState 0,1,0` from the interactive session, or the
+  power button. After ~60 s Pavel wakes the machine with a key press.
+- Read before and after (Device Parameters of `ACPI\APPL0006\0`):
+  - `ModelEvents`: ULONG[16] by event index — 2 D0_ENTRY, 3 POST_IRQ, 4 PRE_IRQ, 5 D0_EXIT,
+    13 CLEANUP;
+  - `ModelState` (45 bytes): 3 power, 6 dart_on, 7 mixer_muted; render at 9.., capture at 27..;
+    per direction +0 acx, +2 hw, +3 faulted, +6 prep_failed, +13 pk_mapped, +15 dmarun;
+  - `RestoreFailTx/Rx`, `AdmacErrTx/Rx`, `CleanupDeferred`.
+- Then rerun the H2 tone (precondition as in H2): audible again.
+- Pass:
+  - Windows resumes; the device is Started; the tone is audible after resume;
+  - RestoreFail* and AdmacErr* unchanged (0);
+  - ModelState after resume: power = 2 (D0), mixer_muted = 1 with no stream.
+- What it settles (from the "not verified offline" list):
+  1. **Does Modern Standby power the device down?** D0_EXIT and D0_ENTRY each +1 = yes; both
+     unchanged = no. With "no", the Dx/restore path stays unverified on hardware, and the next step
+     is a sheet with S0-idle settings, not a code change here.
+  2. **PostInterruptsEnabled on every D0 entry:** POST_IRQ +1 for each D0_ENTRY +1; PRE_IRQ +1 for
+     each D0_EXIT +1.
+  3. **IRQL of stream deletion:** `CleanupDeferred` after H2 and after this run (0 = PASSIVE).
+  4. **Headset bias across Dx:** not settled here (no headset, no capture prepared). It is settled
+     only by repeating this cycle during M2 with capture prepared (follow-up sheet M2b).
+- Failure:
+  - no resume / bugcheck -> dump first, then recovery INT-0a;
+  - RestoreFail* > 0 -> record ModelState (prep_failed, which direction);
+  - tone silent after resume with AdmacErrTx > 0 -> the DART/DMA restore failed, record ModelState
+    bytes 6, 9+13, 9+15.
+- Operator (Pavel at the machine): wake the machine after ~60 s; then listen to the H2 tone, with
+  the same precondition.
 
 ## AUDIO-M1 — headset type detection (4-pole headset)
 - WHY: (1) H1/H2 passed: tip sense, codec I2C, link and render DMA work; (2) the detection sequence
   is cs42l42_init/process_hs_type_detect with the field layout of the local cirrus header, host-tested;
   (3) the only new inputs are the HSBIAS 2.7 V ramp and the polled sticky HSDET_AUTO_DONE.
 - Variable: operator unplugs the plain headphones and plugs a 4-pole CTIA headset (e.g. wired
-  phone earbuds with a mic), same boot, 0.1.10.0 installed.
+  phone earbuds with a mic), same boot, 0.1.11.0 installed.
 - Expected: within ~2 s endpoint "Headset Microphone" -> active, "Headphones" stays active;
   `Device Parameters` of `ACPI\APPL0006\0`: HsDetResult 0, HsMic 1, HsDetStatus & 3 = 0 (CTIA) or 1
   (OMTP). Re-plug plain headphones -> mic endpoint unplugged, HsMic 0, HsDetStatus & 3 = 2.
