@@ -27,26 +27,27 @@ the standard in `.local/experiments/BENCH-M1N1.json`.
 | capture probe | `webcam-pkg-37ad361a/aisp-capture.exe` | `8961f542c11a62242bd8d90ba510d298744b8d87ce9371c9a63b1f3ee55b1abb` |
 
 **Packages for hardware.** The packages for these runs are built and signed
-from `fccc1c07` (or a later commit recorded here), and only after the Mu/m1n1
-approvals exist. No `webcam-pkg-37ad361a`, `2a72392f` or `b143e08e` build may
-be staged:
+from `b42e7f71` (or a later commit recorded here), and only after the Mu/m1n1
+approvals exist. No `webcam-pkg-37ad361a`, `2a72392f`, `b143e08e` or
+`fccc1c07` build may be staged:
 
 - `37ad361a` predates the core privacy gate;
-- `2a72392f` predates the first cross-review fixes (quiesce before the DMA
-  is freed, the `OffsetOut` copy, the DART check-then-commit, restart-safe
-  PnP);
-- `b143e08e` predates the second-review fixes (single SHAREDMALLOC server,
-  resume restart off the D0 IRP, leak on a quiesce timeout, lock order).
+- `2a72392f` and `b143e08e` predate the review fixes;
+- `fccc1c07` has the lost SHAREDMALLOC wakeup and the teardown under a live
+  work item (third review N1/N2).
 
-The unsigned compile check of `fccc1c07` (WDK 26100, `/W4 /WX`, code
+In `b42e7f71`, service ownership and teardown follow the core model
+`aisp_svc`, which is checked breadth-first by `test_svc_model`.
+
+The unsigned compile check of `b42e7f71` (WDK 26100, `/W4 /WX`, code
 analysis, pinned `WindowsTargetPlatformVersion`, 0 warnings) gave these
 `.sys` hashes:
 
 | Stage | SHA-256 |
 |---|---|
-| 0 | `100266a2b27f165bba1ab22619291687f62495da3c4a609eaa7e163988df11f6` |
-| 1 | `1eb2c715d1237f01d28e0bbe351f6c6740dd2afa851c95f9110b41574024f2a7` |
-| 2 | `1d2db9b9a5340de5becfc3cbacc7f1c37dcf06eb87301eef5d4cdcc3839d15d6` |
+| 0 | `e743ad9fb8b7ce87fb0fdc85c4b7efc9ac7a417409c6c06095083626ef026896` |
+| 1 | `7b76aa537e179fa808a4c3c3728982a252fd5462c8ddbe2200880f5ac97d42a2` |
+| 2 | `bba7768007aad9d25c49b0bd1a8521bf30c391f80ab562e08585d950469a7ae2` |
 
 The CAM-E2/E4 receipts gain `AispQuiesceTimeouts` (expected 0).
 
