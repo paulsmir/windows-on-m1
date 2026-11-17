@@ -291,3 +291,27 @@ int Tas2770LatchedFault(uint8_t lat0, uint8_t lat1)
 {
     return (lat0 & TAS2770_LAT0_FAULTS) || (lat1 & TAS2770_LAT1_FAULTS);
 }
+
+int Cs42l83PlanJackDetectInit(int ts_inv, struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_MISC_DET_CTL, 0x18u, 0);                 /* DETECT_MODE = 0 */
+    r |= C_M(CS42L83_MIC_DET_CTL1, 0xc0u, 0x80u);             /* LATCH_TO_VP 1, EVENT_STAT_SEL 0 */
+    r |= C_M(CS42L83_HS_CLAMP_DISABLE, 0x01u, 0x01u);
+    r |= C_M(CS42L83_TSENSE_CTL, CS42L83_TSENSE_TS_INV, CS42L83_TSENSE_TS_INV);
+    r |= C_M(CS42L83_TIPSENSE_CTL, 0xe3u, (3u << 6) | ((ts_inv ? 0u : 1u) << 5) | 2u);
+    return r ? -1 : 0;
+}
+
+enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status)
+{
+    switch ((tsrs_plug_status & (CS42L83_TS_PLUG | CS42L83_TS_UNPLUG)) >> 2) {
+    case 3: return CS42L83_JACK_PLUGGED;
+    case 0: return CS42L83_JACK_UNPLUGGED;
+    default: return CS42L83_JACK_TRANSITION;
+    }
+}

@@ -150,7 +150,7 @@ def render_c(contracts):
                 f"{hp['admac_rx_channel']}u, {hp['slots']}u, {hp['slot_width']}u, {hp['bclk_ratio']}u, "
                 f"{hp['max_bclk_hz']}u}},",
                 f"    {{{CODECS[hp['codec']]}, 0x{_int(hp['codec_i2c_addr']):x}u, {hp['i2c_bus_hz']}u, "
-                f"{hp['jack_poll_ms']}u}},",
+                f"{hp['jack_poll_ms']}u, {hp['codec_ts_inv']}u}},",
                 f"    {{1u, {spk['fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, 0u, 0u, "
                 f"{spk['bclk_ratio'] // spk['slot_width']}u, {spk['slot_width']}u, "
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",

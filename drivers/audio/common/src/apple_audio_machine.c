@@ -74,6 +74,12 @@ static uint32_t Cs42l83Id(uint8_t a, uint8_t b, uint8_t c)
     return Cs42l83DeviceId(a, b, c);
 }
 
+static int Cs42l83Jack(uint8_t status)
+{
+    enum cs42l83_jack j = Cs42l83JackDecode(status);
+    return j == CS42L83_JACK_PLUGGED ? 1 : (j == CS42L83_JACK_UNPLUGGED ? 0 : -1);
+}
+
 static const struct aa_hp_codec_ops g_cs42l83_ops = {
     CS42L83_CHIP_ID,
     1u,
@@ -88,6 +94,8 @@ static const struct aa_hp_codec_ops g_cs42l83_ops = {
     Cs42l83PlanPlaybackUnmuteForClock,
     Cs42l83PlanPlaybackMute,
     Cs42l83MixerVolumeReg,
+    Cs42l83PlanJackDetectInit,
+    Cs42l83Jack,
 };
 
 static const struct aa_amp_ops g_tas2770_ops = {

@@ -28,6 +28,18 @@ extern "C" {
 #define CS42L83_TSRS_PLUG_STATUS 0x130fu
 #define CS42L83_TS_PLUG 0x04u
 #define CS42L83_TS_UNPLUG 0x08u
+#define CS42L83_TSENSE_CTL 0x1113u
+#define CS42L83_TSENSE_TS_INV 0x80u
+#define CS42L83_HS_CLAMP_DISABLE 0x1129u
+#define CS42L83_TIPSENSE_CTL 0x1b73u
+#define CS42L83_MISC_DET_CTL 0x1b74u
+#define CS42L83_MIC_DET_CTL1 0x1b75u
+
+enum cs42l83_jack {
+    CS42L83_JACK_UNPLUGGED = 0,
+    CS42L83_JACK_TRANSITION = 1,
+    CS42L83_JACK_PLUGGED = 3
+};
 #define CS42L83_MCLK_CTL 0x1009u
 #define CS42L83_MCLK_CTL_INTERNAL_FS 0x02u
 #define CS42L83_PWR_CTL1 0x1101u
@@ -118,6 +130,18 @@ int Cs42l83PlanPlaybackUnmute(const struct cs42l83_pll_row *row, struct aa_plan 
 /* Mute sequence (SCLK must still be running): HP mute, back to oscillator,
  * PLL disconnect, PLL stop, then playback blocks powered down. */
 int Cs42l83PlanPlaybackMute(struct aa_plan *plan);
+
+/*
+ * Tip-sense (plug) detection, cs42l42 setup_hs_type_detect semantics:
+ * DETECT_MODE 0 (HP and ADC are off), latch analog controls to VP, event
+ * status select 0, ground clamps removed, TSENSE TS_INV set, TIPSENSE ctrl 3,
+ * inversion = !ts_inv (machine/DT `cirrus,ts-inv`), debounce 2.  Headset-type
+ * thresholds and tip-sense debounce times are left at reset defaults (their
+ * named values live in a binding header not in the local sources).
+ */
+int Cs42l83PlanJackDetectInit(int ts_inv, struct aa_plan *plan);
+/* TSRS_PLUG_STATUS -> state ((reg & 0x0c) >> 2: 3 plugged, 0 unplugged, else transition). */
+enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status);
 
 /* Device id from DEVID_AB, DEVID_CD, DEVID_E (upper nibble). */
 uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e);

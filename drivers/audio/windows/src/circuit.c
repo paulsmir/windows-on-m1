@@ -38,6 +38,19 @@ typedef struct _AA_STREAM_CONTEXT {
 } AA_STREAM_CONTEXT, *PAA_STREAM_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_STREAM_CONTEXT, AaGetStreamContext)
 
+typedef struct _AA_JACK_CONTEXT {
+    PAA_DEVICE_CONTEXT Dev;
+} AA_JACK_CONTEXT, *PAA_JACK_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_JACK_CONTEXT, AaGetJackContext)
+
+static EVT_ACX_JACK_RETRIEVE_PRESENCE_STATE AaEvtJackPresence;
+
+static NTSTATUS AaEvtJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
+{
+    *IsConnected = AaGetJackContext(Jack)->Dev->JackInserted;
+    return STATUS_SUCCESS;
+}
+
 typedef struct _AA_CIRCUIT_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
 } AA_CIRCUIT_CONTEXT, *PAA_CIRCUIT_CONTEXT;
@@ -97,6 +110,8 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     ACX_PIN_CONFIG pinCfg;
     ACXPIN pins[2];
     ACX_JACK_CONFIG jackCfg;
+    ACX_JACK_CALLBACKS jackCb;
+    WDF_OBJECT_ATTRIBUTES jackAttr;
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(name, L"Headphones");
 
@@ -138,16 +153,22 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     if (!NT_SUCCESS(status))
         return status;
 
+    ACX_JACK_CALLBACKS_INIT(&jackCb);
+    jackCb.EvtAcxJackRetrievePresenceState = AaEvtJackPresence;
     ACX_JACK_CONFIG_INIT(&jackCfg);
+    jackCfg.Flags = AcxJackConfigJackDetection; /* presence from the codec tip sense */
+    jackCfg.Callbacks = &jackCb;
     jackCfg.Description.ChannelMapping = KSAUDIO_SPEAKER_STEREO;
     jackCfg.Description.Color = 0;
     jackCfg.Description.ConnectionType = AcxConnType3Point5mm;
     jackCfg.Description.GeoLocation = AcxGeoLocLeft;
     jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
     jackCfg.Description.PortConnection = AcxPortConnJack;
-    status = AcxJackCreate(pins[1], WDF_NO_OBJECT_ATTRIBUTES, &jackCfg, &Ctx->Jack);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
+    status = AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->Jack);
     if (!NT_SUCCESS(status))
         return status;
+    AaGetJackContext(Ctx->Jack)->Dev = Ctx;
 
     Ctx->RenderCircuit = circuit;
     return AcxDeviceAddCircuit(Device, circuit);

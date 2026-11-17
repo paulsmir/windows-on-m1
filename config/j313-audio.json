@@ -95,7 +95,8 @@
       44100,
       48000
     ],
-    "jack_poll_ms": 500
+    "jack_poll_ms": 500,
+    "codec_ts_inv": 1
   },
   "speakers": {
     "enabled": false,

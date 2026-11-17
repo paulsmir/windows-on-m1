@@ -93,6 +93,7 @@ struct aa_codec_desc {
     uint8_t i2c_addr;
     uint32_t i2c_bus_hz;
     uint32_t jack_poll_ms;
+    uint8_t ts_inv;          /* DT cirrus,ts-inv */
 };
 
 struct aa_amp_desc {
@@ -151,6 +152,8 @@ struct aa_hp_codec_ops {
     int (*plan_unmute)(uint32_t sclk_hz, uint32_t rate, struct aa_plan *plan);
     int (*plan_mute)(struct aa_plan *plan);
     uint32_t (*mixer_reg)(int32_t gain_db);
+    int (*plan_jack_init)(int ts_inv, struct aa_plan *plan);
+    int (*jack_state)(uint8_t status); /* 1 plugged, 0 unplugged, -1 transition */
 };
 
 struct aa_amp_ops {

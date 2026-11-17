@@ -725,6 +725,52 @@ static void TestSpeakerPath(void)
     }
 }
 
+static void TestJackAndFormats(void)
+{
+    const struct aa_machine *m = M();
+    const struct aa_hp_codec_ops *c = AaHpCodecOps(m->hp_codec.kind);
+    static const uint32_t rates[] = {44100u, 48000u}; /* the endpoint's format list (circuit.c) */
+    struct aa_plan plan;
+    const struct aa_op *op;
+    uint32_t i;
+
+    /* Tip sense, J313 ts-inv = 1 -> TIPSENSE inversion bit 0. */
+    CHECK(m->hp_codec.ts_inv == 1u);
+    CHECK(c->plan_jack_init(m->hp_codec.ts_inv, &plan) == 0 && plan.count == 5);
+    CHECK((op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_MISC_DET_CTL, 0)) && op->mask == 0x18u && op->value == 0);
+    CHECK((op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_MIC_DET_CTL1, 0)) && op->mask == 0xc0u && op->value == 0x80u);
+    CHECK((op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_HS_CLAMP_DISABLE, 0)) && op->value == 1u);
+    CHECK((op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_TSENSE_CTL, 0)) && op->mask == 0x80u && op->value == 0x80u);
+    CHECK((op = Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_TIPSENSE_CTL, 0)) && op->mask == 0xe3u && op->value == 0xc2u);
+    CHECK(c->plan_jack_init(0, &plan) == 0 && Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_TIPSENSE_CTL, 0)->value == 0xe2u);
+    /* Plug status is two bits: both set = plugged, none = unplugged, else transition. */
+    CHECK(c->jack_state(0x0c) == 1 && c->jack_state(0x00) == 0);
+    CHECK(c->jack_state(0x04) == -1 && c->jack_state(0x08) == -1);
+    CHECK(c->jack_state(0xf3) == 0 && c->jack_state(0xff) == 1); /* other bits ignored */
+    CHECK(c->jack_status_reg == CS42L83_TSRS_PLUG_STATUS);
+
+    /* Format negotiation: every advertised rate has a valid MCA link, an NCO
+     * setting within 1 Hz, a codec PLL row and a complete codec plan. */
+    for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        struct aa_link_config l;
+        struct aa_nco_regs n;
+        uint32_t sclk;
+        CHECK(AaMachineHeadphoneLink(m, rates[i], &l) == 0);
+        sclk = (uint32_t)l.bclk_ratio * rates[i];
+        CHECK(AaNcoCompute(l.nco_fin_hz, sclk, &n) == 0);
+        CHECK(AaNcoRate(l.nco_fin_hz, &n) + 1u >= sclk && AaNcoRate(l.nco_fin_hz, &n) <= sclk + 1u);
+        CHECK(Cs42l83FindPllRow(sclk, rates[i]) != NULL);
+        CHECK(c->plan_configure(sclk, rates[i], 2, 4, &plan) == 0);
+        CHECK(c->plan_unmute(sclk, rates[i], &plan) == 0);
+        CHECK(AaMcaPlanTxConfigure(&l, &plan) == 0);
+    }
+    /* Rates the endpoint does not advertise are refused somewhere in the chain. */
+    {
+        struct aa_link_config l;
+        CHECK(AaMachineHeadphoneLink(m, 32000u, &l) != 0 || Cs42l83FindPllRow(64u * 32000u, 32000u) == NULL);
+    }
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -738,6 +784,7 @@ int main(void)
     TestProtection();
     TestProtectionSyntheticProperties();
     TestSpeakerPath();
+    TestJackAndFormats();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

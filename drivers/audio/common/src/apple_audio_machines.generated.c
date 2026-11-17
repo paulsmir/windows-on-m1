@@ -22,7 +22,7 @@ static const struct aa_machine g_machine_j313 = {
     {{0x238400000ull, 0x18000ull}, {0x238300000ull, 0x30000ull}, {0x238200000ull, 0x34000ull}, {0x23b044000ull, 0x14000ull}, {0x23501c000ull, 0x4000ull}, {0x235004000ull, 0x4000ull}},
     {889u, 890u},
     {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},
-    {AA_CODEC_CS42L83, 0x48u, 100000u, 500u},
+    {AA_CODEC_CS42L83, 0x48u, 100000u, 500u, 1u},
     {1u, 1u, 0x3u, 0u, 0u, 8u, 32u, 256u, 24576000u},
     {AA_AMP_TAS2770, 2u, 10u},
     &g_prot_j313,

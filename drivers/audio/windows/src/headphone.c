@@ -18,6 +18,8 @@ static struct aa_link_config HpLink(PAA_DEVICE_CONTEXT Ctx, ULONG Rate)
     return l;
 }
 
+static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify);
+
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     UCHAR ab = 0, cd = 0, e = 0;
@@ -39,7 +41,16 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     /* Known state: global power on, blocks off, ASP format, headphone muted. */
     if (c->plan_init(&plan))
         return STATUS_INTERNAL_ERROR;
-    return AaRunPlan(Ctx, &plan);
+    status = AaRunPlan(Ctx, &plan);
+    if (!NT_SUCCESS(status))
+        return status;
+    /* Tip-sense plug detection (machine table ts_inv), then the initial state. */
+    if (c->plan_jack_init(Ctx->Machine->hp_codec.ts_inv, &plan))
+        return STATUS_INTERNAL_ERROR;
+    status = AaRunPlan(Ctx, &plan);
+    if (NT_SUCCESS(status))
+        AaJackRead(Ctx, FALSE);
+    return status;
 }
 
 NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx)
@@ -155,29 +166,29 @@ VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx)
         AaHeadphoneStreamRelease(Ctx);
 }
 
+static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
+{
+    UCHAR status = 0;
+    int state;
+
+    if (!Ctx->Codec || !NT_SUCCESS(AaCodecRead(Ctx, Ctx->Codec->jack_status_reg, &status)))
+        return;
+    state = Ctx->Codec->jack_state(status);
+    if (state < 0)
+        return; /* transition: keep the last stable state */
+    if ((state != 0) != (Ctx->JackInserted != FALSE)) {
+        Ctx->JackInserted = state ? TRUE : FALSE;
+        if (Notify && Ctx->Jack)
+            AcxJackChangeStateNotification(Ctx->Jack);
+    }
+}
+
 VOID AaJackPollTimer(_In_ WDFTIMER Timer)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfTimerGetParentObject(Timer));
 
-    if (ctx->Machine)
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
-#ifdef AA_JACK_DETECT_VERIFIED
-    {
-    UCHAR status = 0;
-    BOOLEAN inserted;
-
-    if (!NT_SUCCESS(AaCodecRead(ctx, ctx->Codec->jack_status_reg, &status)))
+    if (!ctx->Machine)
         return;
-    inserted = (status & ctx->Codec->jack_inserted_mask) ? TRUE : FALSE;
-    if (inserted != ctx->JackInserted) {
-        ctx->JackInserted = inserted;
-        if (ctx->Jack)
-            AcxJackChangeStateNotification(ctx->Jack);
-    }
-    }
-#else
-    /* Stage 1a: tip-sense enable sequence not yet derived (DESIGN.md U-J1);
-     * the endpoint is reported as always connected. */
-    ctx->JackInserted = TRUE;
-#endif
+    AaJackRead(ctx, TRUE);
+    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
 }

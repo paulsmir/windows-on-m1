@@ -122,6 +122,7 @@ class J313AudioContractTests(unittest.TestCase):
         self.assertIn("sound-dai = <&mca 2>", board)
         self.assertIn("sound-dai = <&mca 0>, <&mca 1>", board)
         self.assertIn("ti,imon-slot-no = <4>", board)
+        self.assertIn("cirrus,ts-inv = <%d>" % self.c["headphone"]["codec_ts_inv"], board)
         self.assertIn("clock-frequency = <900000000>", (dt / "t8103-jxxx.dtsi").read_text())
 
     def test_asl_compiles(self):
