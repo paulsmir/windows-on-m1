@@ -37,6 +37,8 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDeviceReleaseHardware = AppleSmcEvtReleaseHardware;
     pnp.EvtDeviceD0Entry = AppleSmcEvtD0Entry;
     pnp.EvtDeviceD0Exit = AppleSmcEvtD0Exit;
+    pnp.EvtDeviceD0EntryPostInterruptsEnabled = AppleSmcEvtD0EntryPostInterruptsEnabled;
+    pnp.EvtDeviceD0ExitPreInterruptsDisabled = AppleSmcEvtD0ExitPreInterruptsDisabled;
     pnp.EvtDeviceSelfManagedIoInit = AppleSmcEvtSelfManagedIoInit;
     pnp.EvtDeviceSelfManagedIoCleanup = AppleSmcEvtSelfManagedIoCleanup;
     pnp.EvtDeviceSelfManagedIoSuspend = AppleSmcEvtSelfManagedIoSuspend;
@@ -114,20 +116,22 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
 
     for (i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
-        if (d && d->Type == CmResourceTypeInterrupt && interrupts++ == 0 && !ctx->Interrupt) {
+        if (d && d->Type == CmResourceTypeInterrupt && interrupts++ == 0) {
             /* PWR-E1: the Mu J313_SMC_IRQ variant adds the mailbox recv-not-empty line (GSIV
              * 962, level). Created once; KMDF connects it after D0Entry. Without this resource
              * the driver polls exactly as 0.1.0.4. */
             WDF_INTERRUPT_CONFIG ic;
-            WDF_OBJECT_ATTRIBUTES ia;
             NTSTATUS st;
             WDF_INTERRUPT_CONFIG_INIT(&ic, AppleSmcEvtInterruptIsr, AppleSmcEvtInterruptDpc);
             ic.InterruptRaw = WdfCmResourceListGetDescriptor(Raw, i);
             ic.InterruptTranslated = d;
-            WDF_OBJECT_ATTRIBUTES_INIT(&ia);
-            ia.ParentObject = Device;
+            /* No attributes: MS Learn WdfInterruptCreate requires AutomaticSerialization=TRUE
+             * when a parent is given; the device is the parent anyway. Created in Prepare, so
+             * KMDF deletes it after ReleaseHardware (WDF FxInterrupt::OnPostReleaseHardware)
+             * and the next Prepare re-creates it with the new descriptors. */
             smc_ring_init(&ctx->Ring);
-            st = WdfInterruptCreate(Device, &ic, &ia, &ctx->Interrupt);
+            ctx->IrqLocked = FALSE;
+            st = WdfInterruptCreate(Device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
             if (!NT_SUCCESS(st)) {
                 ctx->Interrupt = NULL;
                 return st;
@@ -183,6 +187,9 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_TIMEOUT_US);
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);
+    /* The framework deletes a Prepare-created interrupt right after this callback. */
+    ctx->Interrupt = NULL;
+    ctx->IrqLocked = FALSE;
     if (ctx->Mbox)
         MmUnmapIoSpace((PVOID)ctx->Mbox, ctx->MboxLength);
     if (ctx->Sram)
@@ -205,10 +212,17 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    /* The interrupt is not connected yet: the receive path runs lock-free here. The ring is
+     * reset so nothing from before this D0 survives (review-applesmc-0105 #4). */
+    ctx->IrqLocked = FALSE;
+    smc_ring_init(&ctx->Ring);
     ctx->InD0 = TRUE;
     if (ctx->Client.rtk.phase == RTK_READY && ctx->Probed) {
         /* Back from Dx with the session untouched (D0Exit sends nothing): no messages. */
+        AppleSmcPlatformSetRecv(ctx, &ctx->Client.p);
         (void)AppleSmcBatteryRefreshLocked(ctx);
+        if (ctx->Interrupt)
+            ctx->InD0 = FALSE; /* SMC I/O resumes at D0EntryPostInterruptsEnabled */
         AppleSmcWriteTelemetry(ctx);
         WdfWaitLockRelease(ctx->Lock);
         return STATUS_SUCCESS;
@@ -235,7 +249,42 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         (void)AppleSmcBatteryRefreshLocked(ctx);
         AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
     }
+    if (ctx->Interrupt)
+        ctx->InD0 = FALSE; /* SMC I/O resumes at D0EntryPostInterruptsEnabled */
     AppleSmcWriteTelemetry(ctx);
+    WdfWaitLockRelease(ctx->Lock);
+    return STATUS_SUCCESS;
+}
+
+/* Interrupt connected and enabled (EvtInterruptEnable has run): from here until
+ * D0ExitPreInterruptsDisabled the receive path takes the interrupt lock. Without an interrupt
+ * nothing changes (InD0 was already set by D0Entry). */
+_Use_decl_annotations_
+NTSTATUS AppleSmcEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Interrupt) {
+        ctx->IrqLocked = TRUE;
+        ctx->InD0 = TRUE;
+    }
+    WdfWaitLockRelease(ctx->Lock);
+    return STATUS_SUCCESS;
+}
+
+/* Before EvtInterruptDisable: stop SMC I/O and lock use; a work item still queued by the last
+ * DPC sees InD0 == FALSE and does nothing. */
+_Use_decl_annotations_
+NTSTATUS AppleSmcEvtD0ExitPreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Interrupt) {
+        ctx->IrqLocked = FALSE;
+        ctx->InD0 = FALSE;
+    }
     WdfWaitLockRelease(ctx->Lock);
     return STATUS_SUCCESS;
 }
@@ -317,7 +366,7 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
     BOOLEAN notify = FALSE;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (ctx->Client.rtk.phase == RTK_READY) {
+    if (ctx->InD0 && ctx->Client.rtk.phase == RTK_READY) {
         smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks */
         notify = AppleSmcDrainEventsLocked(ctx);   /* none unless NTAP=1 (W1) */
         AppleSmcButtonsPollLocked(ctx);            /* ButtonsEnabled=1 only */

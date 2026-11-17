@@ -211,11 +211,41 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertNotRegex(code, r"smc_(msg_write|write_key|client_write)")
         self.assertNotIn("ButtonsEnabled", (DRV / "windows/AppleSmc.inf").read_text())
         self.assertEqual(code.count("WdfInterruptCreate("), 1)
-        self.assertRegex(code, r"CmResourceTypeInterrupt(?:.*\n){0,14}.*WdfInterruptCreate\(")
+        self.assertRegex(code, r"CmResourceTypeInterrupt(?:.*\n){0,30}.*WdfInterruptCreate\(")
         ev = (DRV / "windows/src/events.c").read_text()
         for needle in ("SMC_KEY_MSLD", "SMC_KEY_BHLD", "GUID_DEVICE_LID", "GUID_DEVICE_SYS_BUTTON",
                        "smc_event_actions", "IOCTL_GET_SYS_BUTTON_CAPS"):
             self.assertIn(needle, ev)
+
+
+    def test_interrupt_contract_review_0105(self):
+        """review-applesmc-0105 (verified on MS Learn / WDF source): (1) WdfInterruptAcquireLock only
+        while IrqLocked, which is set only in D0EntryPostInterruptsEnabled and cleared in
+        D0ExitPreInterruptsDisabled; (2) WdfInterruptCreate without a parent (else
+        AutomaticSerialization must be TRUE); (3) ReleaseHardware forgets the handle (KMDF deletes a
+        Prepare-created interrupt after ReleaseHardware); (5) no string-key I/O out of D0."""
+        drv = (DRV / "windows/src/driver.c").read_text()
+        plat = (DRV / "windows/src/platform.c").read_text()
+        bat = (DRV / "windows/src/battery.c").read_text()
+        recv = plat[plat.index("static int IrqRecv"):plat.index("void AppleSmcPlatformSetRecv")]
+        lockfree, locked = recv.split("WdfInterruptAcquireLock(ctx", 1)
+        self.assertIn("if (!ctx->IrqLocked || !ctx->Interrupt)", lockfree)
+        self.assertIn("return smc_ring_pop", lockfree)
+        self.assertEqual(plat.count("WdfInterruptAcquireLock("), 1)
+        sets = re.findall(r"IrqLocked = TRUE", drv)
+        self.assertEqual(len(sets), 1)
+        post = drv[drv.index("AppleSmcEvtD0EntryPostInterruptsEnabled(WDFDEVICE"):]
+        self.assertIn("IrqLocked = TRUE", post[:post.index("return STATUS_SUCCESS")])
+        pre = drv[drv.index("AppleSmcEvtD0ExitPreInterruptsDisabled(WDFDEVICE"):]
+        self.assertIn("IrqLocked = FALSE", pre[:pre.index("return STATUS_SUCCESS")])
+        self.assertIn("pnp.EvtDeviceD0EntryPostInterruptsEnabled", drv)
+        self.assertIn("pnp.EvtDeviceD0ExitPreInterruptsDisabled", drv)
+        self.assertRegex(drv, r"WdfInterruptCreate\(Device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt\)")
+        rel = drv[drv.index("NTSTATUS AppleSmcEvtReleaseHardware"):]
+        self.assertIn("ctx->Interrupt = NULL;", rel[:rel.index("return STATUS_SUCCESS")])
+        rsk = bat[bat.index("static ULONG ReadStringKey"):]
+        rsk = rsk[:rsk.index("smc_client_key_info")]
+        self.assertIn("if (!Ctx->InD0)", rsk)
 
 
 class HostCore(unittest.TestCase):

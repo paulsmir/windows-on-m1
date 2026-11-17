@@ -41,6 +41,7 @@ struct smc_client_stats {
     smc_u32 commands, timeouts, errors, id_mismatch, mbox_full, notifications, events_dropped;
     smc_u32 keys_checked, keys_usable, keys_mismatch;
     smc_u32 mbox_ep_high, send_dropped;
+    smc_u32 discarded;           /* messages waiting before a session's first command */
 };
 
 struct smc_client {

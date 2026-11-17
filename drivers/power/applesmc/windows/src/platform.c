@@ -56,11 +56,24 @@ static int IrqRecv(void *c, smc_u64 *m0, smc_u64 *m1)
 {
     PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)c;
     int got;
+    /* MS Learn WdfInterruptAcquireLock: not before EvtInterruptEnable, not after
+     * EvtInterruptDisable. IrqLocked is TRUE only inside that window (caller holds Lock). */
+    if (!ctx->IrqLocked || !ctx->Interrupt) {
+        (void)smc_ring_drain_mbox(&ctx->Ring, ctx, MboxRead32, MboxRead64, SMC_RING_SIZE);
+        return smc_ring_pop(&ctx->Ring, m0, m1);
+    }
     WdfInterruptAcquireLock(ctx->Interrupt);
     (void)smc_ring_drain_mbox(&ctx->Ring, ctx, MboxRead32, MboxRead64, SMC_RING_SIZE);
     got = smc_ring_pop(&ctx->Ring, m0, m1);
     WdfInterruptReleaseLock(ctx->Interrupt);
     return got;
+}
+
+/* After a (re)PrepareHardware the interrupt may have appeared or gone (rebalance). */
+_Use_decl_annotations_
+void AppleSmcPlatformSetRecv(PAPPLESMC_DEVICE Ctx, struct smc_platform *P)
+{
+    P->recv = Ctx->Interrupt ? IrqRecv : NULL;
 }
 
 /* Level-triggered recv-not-empty: empty the I2A FIFO before returning (PWR4 B3). Runs at DIRQL

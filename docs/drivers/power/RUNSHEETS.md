@@ -280,7 +280,7 @@ WHY THIS HYPOTHESIS:
    lid and key reporting can be proven without the NTAP write (W1). NTAP only makes the same
    events arrive without polling.
 
-**SMC messages added (all steps): none in E1-1…E1-3.** E1-4 adds `READ_KEY MSLD`/1 and
+**SMC messages added (all steps): none in E1-1…E1-3.** 0.1.0.6 discards up to 64 messages already waiting in the I2A FIFO before its first command (receive only, counted). That way a reply from an earlier session cannot match a reused id. E1-4 adds `READ_KEY MSLD`/1 and
 `READ_KEY bHLD`/4 per 100 ms tick (20 reads/s), only with `ButtonsEnabled=1`. Never a write,
 NTAP, a management message or INITIALIZE.
 
@@ -291,7 +291,8 @@ Artifacts (all hash-recorded, none run):
 | m1n1 flag on (`HV_SMC_IRQ_ROUTE=1`, branch `power/smc-irq-route` b251bc15) | `.local/experiments/m1n1-smcirq-b251bc15/m1n1-smcirq-on.macho` | `7d32800d2ba408d5594370fabc8ffed1a5904e4f1575975fc30b3e32e99511f2` |
 | m1n1 flag off (control) | `…/m1n1-smcirq-off.macho` | `6a9c2435…209f` = bench image, bit-identical |
 | Mu MUSMCIRQ001 (MUSMC001 + SMC0 `Interrupt (…, Level, ActiveHigh, ExclusiveAndWake) { 962 }`) | `pwdev-offload/MUSMCIRQ001/J313_EFI-musmcirq001.fd` | `ea496dc31b4fcb1551c4db7141e3458005839cdeb250008d499216bd04206c62` |
-| AppleSmc 0.1.0.5 sys / inf / cat | `.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.5/` | `f0c0423ce691879a907cf5772029c1a2c9ceb1d1623d337c0ae1ab8d13001d3f` / `2e2091f60a5bd3cd29b3f4ca7b77b8d8e3967d81940cfb862cff51844294beda` / `1116f0cd23a1ee533ad0a99fcebe8291e355788a4c7ef24bbda9653e51a46537` |
+| AppleSmc **0.1.0.6** sys / inf / cat | `.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.6/` | `f56c41cd7cb031bd610235eb5f096a18e039fc90663fef4a0fce2c4f1da5bf34` / `39bc5e6f54603d8764d92615fec9a7e04e28691185321dcb86c87b1b650f5d37` / `0167d627e256a5edb9bc35edcb5c879ebc7facb9541aac126bfad2ec3435f32d` |
+| ~~AppleSmc 0.1.0.5~~ | **do not stage** (cross-review review-applesmc-0105: interrupt lock before enable, interrupt attributes, stale handle after rebalance, stale ring, string I/O out of D0; all fixed in 0.1.0.6) | `f0c0423c…` |
 
 Starting state: PWR-R2b passed (bench m1n1 6a9c2435 + MUSMC001 + AppleSmc 0.1.0.4). One variable per step.
 Each step's recovery is the previous step's state.
@@ -299,7 +300,7 @@ Each step's recovery is the previous step's state.
 | Step | Single variable | Pass criteria | Failure → |
 |---|---|---|---|
 | **E1-1** | m1n1 `6a9c2435` → `7d32800d` (flag on) | 1. host log has `HV: SMC mailbox IRQ 403 -> vINTID 962`. If it shows `route refused stage=3 … irq3=<v>`, the live ADT differs from 403: record it and stop the line. 2. Nothing else changes: the R2b block passes, perf gate within 2 %. The guest does not enable 962 yet, so the line stays masked | bench m1n1 |
-| **E1-2** | AppleSmc 0.1.0.4 → 0.1.0.5 (`ButtonsEnabled` absent) | telemetry Version 3, `InterruptPresent 0`, `IsrCalls 0`, battery identical to R2b (same SMC message set) | 0.1.0.4 package |
+| **E1-2** | AppleSmc 0.1.0.4 → 0.1.0.6 (`ButtonsEnabled` absent) | telemetry Version 3, `InterruptPresent 0`, `IsrCalls 0`, battery identical to R2b (same SMC message set; `discarded` = messages already waiting at attach, normally 0) | 0.1.0.4 package |
 | **E1-3** | Mu MUSMC001 → MUSMCIRQ001 | 1. SMC0 resources list IRQ 962 and the device is OK. 2. `InterruptPresent 1`, `IsrCalls > 0`, `IsrMessages` within a few of `Commands`, `IsrSpurious` < 1 % of `IsrCalls`, `RingDropped 0`. 3. No interrupt storm: `IsrCalls` grows at most with the command rate (≈ 5 reads/s average) over 60 s idle. 4. The host m1n1 log shows no `dropping AIC IRQ`. 5. The R2b battery block passes and the perf gate is within 2 % | MUSMC001 |
 | **E1-4** | device key `ButtonsEnabled=1` + `pnputil /restart-device` | 1. `pnputil /enum-interfaces /class {4AFA3D52-74A7-11d0-be5e-00A0C9062857}` (lid) and `{4AFA3D53-…}` (sys button) each list one enabled AppleSmc interface. 2. Telemetry `LidPresent 1`, `PwrPresent 1`, `ButtonReadErrors 0`. 3. **Operator:** close the lid ~5 s, open, then a short power-key press. Expect `LidChanges` +2, `PwrPresses` +1, `LidReported` +2 and `PwrReported` +1, i.e. Windows consumed every report | remove `ButtonsEnabled`, restart device |
 | E1-5 | NTAP=1 (W1) | events without polling; wake from low-power idle | **not prepared: user decision W1** |
@@ -317,7 +318,7 @@ Each step's recovery is the previous step's state.
   ```
   Restore the recorded values afterwards. This is a guest power-plan change: it needs the
   bench owner's OK, like the WU pause.
-- **Stage** (E1-2): replace 0.1.0.4 with 0.1.0.5 as in R2b (hash check, `delete-driver`,
+- **Stage** (E1-2): replace 0.1.0.4 with 0.1.0.6 as in R2b (hash check, `delete-driver`,
   `add-driver /install`).
   **E1-4:** `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" /v ButtonsEnabled /t REG_DWORD /d 1 /f`
   then `pnputil /restart-device "ACPI\APPL0008\0"`.

@@ -100,14 +100,40 @@ void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64
 
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply);
 
+/*
+ * Before a session's first command: drop whatever is already waiting (FIFO and, in interrupt
+ * mode, the ISR ring). A reply left by an earlier session would otherwise match a reused id
+ * (ids restart after smc_client_init). Receive-side only: nothing is sent.
+ */
+#define SMC_DISCARD_MAX 64u
+static void discard_pending(struct smc_client *c)
+{
+    smc_u32 n;
+    smc_u64 m0, m1;
+    for (n = 0; n < SMC_DISCARD_MAX; n++) {
+        if (c->p.recv) {
+            if (!c->p.recv(c->p.ctx, &m0, &m1))
+                break;
+        } else {
+            if (c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL) & SMC_MBOX_EMPTY)
+                break;
+            (void)c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
+            (void)c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1);
+        }
+        c->stats.discarded++;
+    }
+}
+
 enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
 {
+
     smc_u8 b[4];
     smc_u64 reply;
     enum smc_status st;
     smc_u32 saved = c->cmd_timeout_us;
     if (c->rtk.phase != RTK_IDLE)
         return SMC_E_RESULT;
+    discard_pending(c);
     c->rtk.phase = RTK_READY; /* let endpoint-0x20 replies through rtk_receive */
     c->rtk.shmem = 0;
     c->ids.outstanding = (smc_u16)(c->ids.outstanding | (1u << SMC_LIVE_PROBE_ID));
@@ -131,6 +157,8 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
     struct rtk_out o;
     smc_u64 deadline = now(c) + timeout_us;
     o.count = 0;
+    if (c->rtk.phase == RTK_IDLE)
+        discard_pending(c);
     rtk_start_wake(&c->rtk, &o);
     if (!flush_out(c, &o, deadline)) {
         rtk_timeout(&c->rtk);

@@ -91,6 +91,9 @@ static ULONG ReadStringKey(PAPPLESMC_DEVICE Ctx, const char *Key, WCHAR *Out, UL
     smc_u8 raw[64];
     ULONG i, n;
     smc_key k = smc_key_from_str(Key);
+    /* No SMC I/O out of D0 (review-applesmc-0105 #5): fall back like a missing key. */
+    if (!Ctx->InD0)
+        return 0;
     if (OutChars == 0 || smc_client_key_info(&Ctx->Client, k, &info) != SMC_OK ||
         !(info.flags & SMC_KEYFLAG_READ) || (info.flags & SMC_KEYFLAG_FUNCTION) ||
         info.size == 0 || info.size > sizeof(raw))

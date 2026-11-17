@@ -1071,6 +1071,33 @@ static void test_buttons(void)
     CHECK(SMC_KEY_MSLD == smc_key_from_str("MSLD") && SMC_KEY_BHLD == smc_key_from_str("bHLD"));
 }
 
+/* review-applesmc-0105 #4: a reply left in the FIFO/ring by a previous session must not satisfy
+ * the first command of a new one (ids restart at 1 / 15 after smc_client_init). */
+static void test_stale_reply_discarded(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    /* a stale #KEY-shaped reply (id 15, size 4) waiting, endpoint silent now */
+    setup(&s, &c);
+    s.require_wake = 1;
+    sim_push(&s, 0x20, (smc_u64)0 | ((smc_u64)15 << 12) | ((smc_u64)4 << 16) | ((smc_u64)0x00000500u << 32));
+    CHECK(smc_client_attach_live(&c, 200000) != SMC_OK);   /* not a false live attach */
+    CHECK(c.rtk.phase == RTK_IDLE && !(c.rtk.flags & RTK_F_LIVE));
+    CHECK(c.stats.discarded == 1);
+    /* the same through the interrupt ring (left over by the ISR) */
+    setup_irq(&s, &c);
+    s.require_wake = 1;
+    smc_ring_push(&isr_ring, (smc_u64)0 | ((smc_u64)15 << 12) | ((smc_u64)4 << 16), 0x20);
+    CHECK(smc_client_attach_live(&c, 200000) != SMC_OK);
+    CHECK(c.stats.discarded == 1 && isr_ring.count == 0);
+    /* a healthy live endpoint still attaches after the discard */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sim_push(&s, 0x20, (smc_u64)0 | ((smc_u64)3 << 12) | ((smc_u64)4 << 16));
+    CHECK(smc_client_attach_live(&c, 500000) == SMC_OK && c.key_count == 0x500u);
+    CHECK(c.stats.discarded == 1 && mgmt_messages(&s) == 0 && no_writes(&s));
+}
+
 int main(void)
 {
     test_keys();
@@ -1094,6 +1121,7 @@ int main(void)
     test_ring();
     test_client_irq_mode();
     test_buttons();
+    test_stale_reply_discarded();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

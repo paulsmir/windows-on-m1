@@ -61,7 +61,12 @@ typedef struct _APPLESMC_DEVICE {
 
     /* PWR-E1 / B3: SMC mailbox recv-not-empty interrupt. Created only when _CRS carries it
      * (Mu J313_SMC_IRQ variant); otherwise the driver polls exactly as 0.1.0.4. */
-    WDFINTERRUPT Interrupt;
+    WDFINTERRUPT Interrupt;    /* deleted by KMDF after ReleaseHardware (created in Prepare) */
+    /* TRUE only between D0EntryPostInterruptsEnabled and D0ExitPreInterruptsDisabled (set
+     * under Lock): the only window in which WdfInterruptAcquireLock is allowed. Outside it the
+     * line is disabled or not connected, the ISR cannot run, and the receive path drains the
+     * FIFO without the interrupt lock. */
+    BOOLEAN IrqLocked;
     struct smc_ring Ring;      /* producer: ISR; consumer: client recv; both under the interrupt lock */
     ULONG IsrCalls, IsrMessages, IsrSpurious;
     WDFWORKITEM EventWork;
@@ -84,6 +89,8 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE AppleSmcEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleSmcEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleSmcEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleSmcEvtD0Exit;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED AppleSmcEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED AppleSmcEvtD0ExitPreInterruptsDisabled;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT AppleSmcEvtSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP AppleSmcEvtSelfManagedIoCleanup;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND AppleSmcEvtSelfManagedIoSuspend;
@@ -110,6 +117,7 @@ _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLES
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);
+void AppleSmcPlatformSetRecv(_In_ PAPPLESMC_DEVICE Ctx, _Inout_ struct smc_platform *Platform);
 /* battery.c */
 NTSTATUS AppleSmcBatteryRegister(_In_ PAPPLESMC_DEVICE Ctx);
 void AppleSmcBatteryUnregister(_In_ PAPPLESMC_DEVICE Ctx);
