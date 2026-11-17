@@ -9,7 +9,7 @@
  * (DRIVER_PRESENT stays 0): EL2 decides the PHY mode, this driver only follows PORT_STATE
  * and reports the host role release through GUEST_ROLE.
  *
- * NOT YET COMPILED (night 2026-11-17): the builder copy step needs the user's permission.
+ * Built on the builder 2026-11-17 (scripts/build-driver.ps1, Release ARM64 /W4 /WX).
  * KMDF/UrsCx calls follow the WDK 26100 headers km/urs/1.0/UrsDevice.h.
  */
 #include <ntddk.h>
@@ -203,7 +203,7 @@ BOOLEAN AtcEvtIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     if (!ctx->mbox)
         return FALSE;
     seq = AtcRead(ctx, ATC_MBOX_EVENT_SEQ);
-    if (seq == AtcRead(ctx, ATC_MBOX_ACK_SEQ))
+    if (!atc_isr_claim(seq, AtcRead(ctx, ATC_MBOX_ACK_SEQ)))
         return FALSE; /* level line not ours */
     AtcWrite(ctx, ATC_MBOX_ACK_SEQ, seq); /* lowers the level line */
     WdfInterruptQueueDpcForIsr(Interrupt);

@@ -34,6 +34,56 @@ int main(void)
     assert(atc_resource_goes_to_host(0, 1, 4) == -1); /* type mismatch */
     assert(atc_resource_goes_to_host(0, 0, 3) == -1); /* wrong count */
     assert(atc_resource_goes_to_host(4, 0, 4) == -1);
+    /* Partner decoding: hardware readings of the dock (EXP2477 0x8571, EXP2396 0x8573)
+     * and the external-display line's pin table (tbx_cp_plan_port "EFCDA?B?"). */
+    atc_partner a, b, none;
+    atc_decode_partner(0, 0, &none);
+    assert(!none.attached && none.dp_pin == '?');
+    atc_decode_partner(0x108282ffu, 0x8571u, &a);
+    assert(a.attached && a.flipped && a.we_are_host && a.usb2 && a.usb3 && a.dp);
+    assert(a.dp_pin == 'D' && a.hpd && !a.irq_hpd && !a.tbt);
+    atc_decode_partner(0x108282efu, 0x8573u, &b); /* same dock, other orientation */
+    assert(!b.flipped && b.dp_pin == 'D');
+    assert(atc_partner_changes(&a, &b) == ATC_CHANGE_ORIENTATION);
+    {
+        static const struct { atc_u32 data; char pin; } pin_cases[] = {
+            {0x0101u, 'E'}, {0x0121u, 'F'}, {0x0501u, 'C'}, {0x0521u, 'D'},
+            {0x0901u, 'A'}, {0x0d01u, 'B'}, {0x0921u, '?'}, {0x0d21u, '?'},
+        };
+        for (unsigned i = 0; i < sizeof(pin_cases) / sizeof(pin_cases[0]); i++) {
+            atc_partner p;
+            atc_decode_partner(0x41u, pin_cases[i].data, &p);
+            assert(p.dp && p.dp_pin == pin_cases[i].pin);
+        }
+    }
+    /* EXP2484: dock first reported 0x71 (no DP yet), then 0x8571: DP entry + HPD. */
+    atc_decode_partner(0x108282ffu, 0x71u, &b);
+    assert(b.attached && !b.dp && b.dp_pin == '?');
+    assert(atc_partner_changes(&b, &a) == (ATC_CHANGE_DP_ENTER | ATC_CHANGE_HPD));
+    assert(atc_partner_changes(&a, &b) == (ATC_CHANGE_DP_EXIT | ATC_CHANGE_HPD));
+    assert(atc_partner_changes(&none, &a) == (ATC_CHANGE_ATTACH | ATC_CHANGE_DP_ENTER | ATC_CHANGE_HPD));
+    assert(atc_partner_changes(&a, &none) == (ATC_CHANGE_DETACH | ATC_CHANGE_DP_EXIT | ATC_CHANGE_HPD));
+    assert(atc_partner_changes(&none, &none) == 0);
+    /* IRQ_HPD with an unchanged level is still an HPD event. */
+    atc_decode_partner(0x108282ffu, 0x8571u | (1u << 14), &b);
+    assert(b.irq_hpd && atc_partner_changes(&a, &b) == ATC_CHANGE_HPD);
+    /* The proxy cable: partner is the host, we are the device (DATA_STATUS bit 7). */
+    atc_decode_partner(0x41u, 0x91u, &b);
+    assert(b.attached && !b.we_are_host);
+    atc_decode_partner(0x01u, 0x11u, &b); /* STATUS bit 6 clear: UFP */
+    assert(!b.we_are_host);
+    /* Pin change inside DP (C -> D) and USB3 appearing. */
+    atc_decode_partner(0x41u, 0x0501u, &a);
+    atc_decode_partner(0x41u, 0x0521u, &b);
+    assert(atc_partner_changes(&a, &b) == (ATC_CHANGE_DP_PIN | ATC_CHANGE_USB_SPEED));
+    atc_decode_partner(0x41u, 0x0011u, &a);
+    atc_decode_partner(0x41u, 0x0031u, &b);
+    assert(atc_partner_changes(&a, &b) == ATC_CHANGE_USB_SPEED);
+    atc_decode_partner(0x01u, 0x0031u, &a);
+    assert(atc_partner_changes(&a, &b) == ATC_CHANGE_DATA_ROLE);
+
+    /* ISR claim on the level line, including sequence wrap. */
+    assert(!atc_isr_claim(5, 5) && atc_isr_claim(6, 5) && atc_isr_claim(0, 0xffffffffu));
     puts("apple_typec_logic_test: ok");
     return 0;
 }

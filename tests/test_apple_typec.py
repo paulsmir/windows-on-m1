@@ -28,6 +28,23 @@ class AppleTypeCTest(unittest.TestCase):
             r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             self.assertIn('apple_typec_logic_test: ok', r.stdout)
 
+    def test_hotplug_end_to_end(self):
+        """m1n1 port glue + AppleTypeCPort decisions + a UrsCx model (P4 contract)."""
+        src = M1N1_MBOX.parent
+        if not src.exists():
+            self.skipTest('m1n1 usb/port-dev worktree not present')
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / 'e2e'
+            subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-DHV_USB_TYPEC_HOST_TEST', '-DHV_USB_MAILBOX_HOST_TEST',
+                            '-I', str(src), '-I', str(TYPEC / 'windows' / 'include'), '-o', str(exe),
+                            str(TYPEC / 'tests' / 'hotplug_e2e_test.c'),
+                            str(src / 'hv_usb_port.c'), str(src / 'hv_usb_typec.c'),
+                            str(src / 'hv_usb_mailbox.c'),
+                            str(TYPEC / 'windows' / 'src' / 'apple_typec_logic.c')], check=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertIn('hotplug_e2e_test: ok', r.stdout)
+
     def test_mailbox_abi_matches_m1n1(self):
         win = defines((TYPEC / 'shared' / 'include' / 'apple_typec_mailbox.h').read_text(), 'ATC_MBOX_')
         if not M1N1_MBOX.exists():

@@ -46,4 +46,40 @@ atc_u32 atc_guest_role_for(int urs_role_host);
  * it stays, -1 when the list does not match the contract. */
 int atc_resource_goes_to_host(atc_u32 index, int is_interrupt, atc_u32 count);
 
+/* Port-controller view published raw in PC_STATUS / PC_DATA (tipd register model, CD321x
+ * variant; same decoding as the external-display line's tbx_cp_plan_port and Linux tipd):
+ * STATUS bit 0 plug present, bit 4 upside down, bit 6 data role (set = we are host/DFP);
+ * DATA_STATUS bit 0 data connection, 4 USB2, 5 USB3, 7 USB data role (set = we are the
+ * device), 8 DP, 11:10 pin assignment, 14 IRQ_HPD, 15 HPD level, 16 Thunderbolt.
+ * Information only for the guest: EL2 decides PHY mode and host role (stage P4). */
+typedef struct {
+    int attached;
+    int flipped;
+    int we_are_host;  /* STATUS bit 6 set and DATA_STATUS bit 7 clear */
+    int usb2;
+    int usb3;
+    int dp;
+    char dp_pin;      /* 'A'..'F'; '?' when not in DP alt mode or reserved code */
+    int hpd;          /* HPD level (DATA_STATUS bit 15) */
+    int irq_hpd;      /* IRQ_HPD (bit 14) */
+    int tbt;
+} atc_partner;
+
+void atc_decode_partner(atc_u32 pc_status, atc_u32 pc_data, atc_partner *out);
+
+/* What changed between two decoded views (bit set). */
+#define ATC_CHANGE_ATTACH      (1u << 0)
+#define ATC_CHANGE_DETACH      (1u << 1)
+#define ATC_CHANGE_ORIENTATION (1u << 2)
+#define ATC_CHANGE_DATA_ROLE   (1u << 3)
+#define ATC_CHANGE_DP_ENTER    (1u << 4)
+#define ATC_CHANGE_DP_EXIT     (1u << 5)
+#define ATC_CHANGE_DP_PIN      (1u << 6)
+#define ATC_CHANGE_HPD         (1u << 7)
+#define ATC_CHANGE_USB_SPEED   (1u << 8)
+atc_u32 atc_partner_changes(const atc_partner *prev, const atc_partner *next);
+
+/* ISR decision on the level-triggered mailbox line: claim when EVENT_SEQ != ACK_SEQ. */
+int atc_isr_claim(atc_u32 event_seq, atc_u32 ack_seq);
+
 #endif

@@ -40,3 +40,58 @@ int atc_resource_goes_to_host(atc_u32 index, int is_interrupt, atc_u32 count)
         return -1;
     return index < 2 ? 1 : 0;
 }
+
+void atc_decode_partner(atc_u32 pc_status, atc_u32 pc_data, atc_partner *out)
+{
+    /* spec letter index = (bits 11:10 << 1) | USB3 bit 5 (tipd; tbx_cp_plan_port) */
+    static const char pins[8] = {'E', 'F', 'C', 'D', 'A', '?', 'B', '?'};
+
+    if (!out)
+        return;
+    out->attached = (pc_status & 1u) != 0;
+    out->flipped = out->attached && (pc_status & (1u << 4)) != 0;
+    out->we_are_host = out->attached && (pc_status & (1u << 6)) && !(pc_data & (1u << 7));
+    out->usb2 = out->attached && (pc_data & (1u << 4)) != 0;
+    out->usb3 = out->attached && (pc_data & (1u << 5)) != 0;
+    out->dp = out->attached && (pc_data & (1u << 8)) != 0;
+    out->dp_pin = out->dp ? pins[(((pc_data >> 10) & 3u) << 1) | ((pc_data >> 5) & 1u)] : '?';
+    out->hpd = out->dp && (pc_data & (1u << 15)) != 0;
+    out->irq_hpd = out->dp && (pc_data & (1u << 14)) != 0;
+    out->tbt = out->attached && (pc_data & (1u << 16)) != 0;
+}
+
+atc_u32 atc_partner_changes(const atc_partner *prev, const atc_partner *next)
+{
+    atc_u32 c = 0;
+
+    if (!prev || !next)
+        return 0;
+    if (!prev->attached && next->attached)
+        return ATC_CHANGE_ATTACH | (next->dp ? ATC_CHANGE_DP_ENTER : 0) |
+               (next->hpd ? ATC_CHANGE_HPD : 0);
+    if (prev->attached && !next->attached)
+        return ATC_CHANGE_DETACH | (prev->dp ? ATC_CHANGE_DP_EXIT : 0) |
+               (prev->hpd ? ATC_CHANGE_HPD : 0);
+    if (!next->attached)
+        return 0;
+    if (prev->flipped != next->flipped)
+        c |= ATC_CHANGE_ORIENTATION;
+    if (prev->we_are_host != next->we_are_host)
+        c |= ATC_CHANGE_DATA_ROLE;
+    if (!prev->dp && next->dp)
+        c |= ATC_CHANGE_DP_ENTER;
+    if (prev->dp && !next->dp)
+        c |= ATC_CHANGE_DP_EXIT;
+    if (prev->dp && next->dp && prev->dp_pin != next->dp_pin)
+        c |= ATC_CHANGE_DP_PIN;
+    if (prev->hpd != next->hpd || next->irq_hpd)
+        c |= ATC_CHANGE_HPD;
+    if (prev->usb3 != next->usb3 || prev->usb2 != next->usb2)
+        c |= ATC_CHANGE_USB_SPEED;
+    return c;
+}
+
+int atc_isr_claim(atc_u32 event_seq, atc_u32 ack_seq)
+{
+    return event_seq != ack_seq;
+}
