@@ -688,6 +688,39 @@ Registry check of IPA `0x300020000` / GSIV 961 (provisional, `.local/handoff/IPA
 * Verdict: the reservation holds on the bench sources; re-check on the image actually staged
   for P4 (portability note: on other SoCs the forwarded AIC range must be re-checked, see 10).
 
+## 9f. m1n1 integration and the Mu node shape (2026-11-17)
+
+m1n1: `usb/port-dev` is rebased onto the shared `integration/all-flags` 628318e7 as branch
+`usb/port-int` (169c1776, local), with **one build flag, `USB_TYPEC_PORT`**.  The flag
+covers the mailbox, MMIO sequences, DWC3/xHCI sequences, per-port glue, the guest-request
+check, boot adoption, the USB3 PIPE step, `hv_tipd_dp_pin` and the tps6598x "!CMD" fix.
+Without the flag, no new object is built, and `hv_usb_typec.c` / `tps6598x.c` compile to
+the base text (`#ifdef`).  Proof, untagged builds with the Wi-Fi bench flags:
+* flag off: macho `55bc0f71` from both trees (= the integration's untagged flag-off build),
+  and all 187 objects are identical after `--strip-debug` (only debug info differs, because
+  it carries the build directory);
+* `USB_TYPEC_OBSERVE=1` (U1b on the integration base): `fbdd9dd1` from both trees;
+* `USB_TYPEC_PORT=1`: `458f2ebe`, 66 warnings (the pre-existing count, none in USB files).
+
+Left out: the atcphy import and its `kboot_atc.c` rewrite.  The external-display line owns
+that code, and no USB code calls it.  The policy is host-tested with and without the flag.
+
+Mu: the URS form (`APPL0007` parent carrying the xHCI window and GSIV 857) **replaces**
+`XHC1`.  Two ACPI devices with the same memory range and interrupt give a PnP resource
+conflict.  Two additive forms keep `XHC1` and can share a DSDT with the other lines' nodes:
+* **(A) port device without xHCI resources.**  `APPL0007` `_CRS` = mailbox window +
+  mailbox GSIV only; `XHC1` stays as today.  AppleTypeCPort then runs in an observe mode:
+  it reports partner, orientation, DP and HPD and answers PHY plans, but it does not own
+  the xHCI lifetime.  Usable before P4 and in integration images.  Hot plug is unchanged
+  (EL2 keeps the host up).
+* **(B) hot plug without a port driver.**  `XHC1._STA` is read from the mailbox page
+  (`OperationRegion SystemMemory`).  An ACPI Generic Event Device (`ACPI0013`, `_CRS` =
+  the mailbox GSIV, `_EVT` → `Notify(XHC1, 1)`) lets Windows remove and re-add `XHC1`
+  when EL2 changes the port state.  Not checked yet: whether Windows' usbxhci handles
+  `_STA` 0 on a static ACPI controller as a surprise removal without a bugcheck.  This
+  needs one experiment before (B) is planned.
+The URS replacement stays the end state (P4/P5) and lives in a USB-specific FD until then.
+
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
 Rule applied to everything new and to existing code when touched: no machine or SoC
