@@ -26,6 +26,10 @@ the standard in `.local/experiments/BENCH-M1N1.json`.
 | AppleIsp stage 2 (0.1.2.0), **superseded for hardware** | `webcam-pkg-37ad361a/stage2/` sys / cat | `68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b` / `c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0` |
 | capture probe | `webcam-pkg-37ad361a/aisp-capture.exe` | `8961f542c11a62242bd8d90ba510d298744b8d87ce9371c9a63b1f3ee55b1abb` |
 
+**Tonight (2026-11-17 evening): `TONIGHT.md` supersedes this section.**
+It has the signed packages from `64fbc53a`, today's bench base (m1n1
+`f22f2186`/`1f2dfaf2`, Mu MUCAMWIFI001) and the operator card.
+
 **Packages for hardware.** The packages for these runs are built and signed
 from `b42e7f71` (or a later commit recorded here), and only after the Mu/m1n1
 approvals exist. No `webcam-pkg-37ad361a`, `2a72392f`, `b143e08e` or
