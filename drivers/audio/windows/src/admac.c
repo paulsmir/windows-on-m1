@@ -75,14 +75,16 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
     WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_CTL(ch)), 0);
 }
 
-static BOOLEAN AdAck(PAA_DEVICE_CONTEXT Ctx, ULONG Ch)
+static BOOLEAN AdAck(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
 {
-    ULONG reg = AA_ADMAC_REG_CHAN_INTSTATUS(Ch, AA_ADMAC_IRQ_INDEX(Ctx));
+    ULONG reg = AA_ADMAC_REG_CHAN_INTSTATUS(S->AdmacChannel, AA_ADMAC_IRQ_INDEX(Ctx));
     ULONG cause = READ_REGISTER_ULONG(AdReg(Ctx, reg)) & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR);
 
     if (!cause)
         return FALSE;
     WRITE_REGISTER_ULONG(AdReg(Ctx, reg), cause);
+    if (cause & AA_ADMAC_STATUS_ERR)
+        InterlockedOr(&S->ErrPending, (LONG)AA_ADMAC_STATUS_ERR); /* handled in the DPC */
     return TRUE;
 }
 
@@ -96,10 +98,34 @@ BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     if (!ctx->Mem[AA_MMIO_ADMAC].Virtual || !ctx->Machine)
         return FALSE;
     for (d = 0; d < AA_RT_DIRS; d++)
-        mine |= AdAck(ctx, ctx->Strm[d].AdmacChannel);
+        mine |= AdAck(ctx, &ctx->Strm[d]);
     if (mine)
         WdfInterruptQueueDpcForIsr(Interrupt);
     return mine;
+}
+
+/*
+ * ADMAC channel error (review audio-0160 #6), StreamLock held, DISPATCH_LEVEL:
+ * stop the data now (SERDES off + channel stopped: the codec sees no samples),
+ * mark the stream Faulted, count it; the passive work item mutes the mixer and
+ * writes the receipt.  Positions stop; ACX Pause/Release proceed normally and
+ * the next Run clears the fault.
+ */
+static BOOLEAN AdFault(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
+{
+    struct aa_link_config link;
+    struct aa_plan plan;
+
+    if (!InterlockedExchange(&S->ErrPending, 0) || !S->Running)
+        return FALSE;
+    S->Running = FALSE;
+    S->Faulted = TRUE;
+    S->AdmacErrors++;
+    if (!AaMachineHeadphoneLink(Ctx->Machine, Ctx->SampleRate, &link) &&
+        !(S->Dir == AA_RT_CAPTURE ? AaMcaPlanRxStop(&link, &plan) : AaMcaPlanTxStop(&link, &plan)))
+        (VOID)AaRunPlan(Ctx, &plan); /* MCA MMIO only, no delays */
+    AaAdmacStop(Ctx, S);
+    return TRUE;
 }
 
 /* Drain one report (4 words) per completed period; re-queue that packet. */
@@ -132,9 +158,15 @@ VOID AaAdmacDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Associated)
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfInterruptGetDevice(Interrupt));
     ULONG d;
 
+    BOOLEAN fault = FALSE;
+
     UNREFERENCED_PARAMETER(Associated);
     WdfSpinLockAcquire(ctx->StreamLock);
-    for (d = 0; d < AA_RT_DIRS; d++)
+    for (d = 0; d < AA_RT_DIRS; d++) {
+        fault |= AdFault(ctx, &ctx->Strm[d]);
         AdDrain(ctx, &ctx->Strm[d]);
+    }
     WdfSpinLockRelease(ctx->StreamLock);
+    if (fault)
+        WdfWorkItemEnqueue(ctx->FaultWork);
 }

@@ -38,6 +38,7 @@ static EVT_ACX_STREAM_SET_RENDER_PACKET AaEvtSetRenderPacket;
 static EVT_ACX_STREAM_GET_CURRENT_PACKET AaEvtGetCurrentPacket;
 static EVT_ACX_STREAM_GET_PRESENTATION_POSITION AaEvtGetPresentationPosition;
 static EVT_ACX_STREAM_GET_CAPTURE_PACKET AaEvtGetCapturePacket;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP AaEvtStreamCleanup;
 
 typedef struct _AA_STREAM_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
@@ -291,8 +292,8 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     UNREFERENCED_PARAMETER(SignalProcessingMode);
     UNREFERENCED_PARAMETER(VarArguments);
 
-    if (dev->Strm[dir].Stream)
-        return STATUS_DEVICE_BUSY; /* one stream per direction; the audio engine mixes */
+    if (dev->Strm[dir].Stream || dev->Strm[dir].Packets[0].Raw || dev->Strm[dir].Packets[1].Raw)
+        return STATUS_DEVICE_BUSY; /* one stream per direction until the previous one is deleted */
 
     ACX_STREAM_CALLBACKS_INIT(&sc);
     sc.EvtAcxStreamPrepareHardware = AaEvtStreamPrepareHardware;
@@ -318,6 +319,10 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
         return status;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_STREAM_CONTEXT);
+    /* The direction slot (buffers, DART slots, counters) belongs to this ACXSTREAM
+     * until its cleanup callback (MS Learn acx-streaming: cleanup on handle close,
+     * not EvtDestroyCallback); ReleaseHardware does not end the ownership. */
+    attr.EvtCleanupCallback = AaEvtStreamCleanup;
     status = AcxRtStreamCreate(Device, Circuit, &attr, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;
@@ -339,6 +344,8 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
 
     if (PacketCount != AA_RT_PACKETS || !AaRtPacketValid(PacketSize, AA_FRAME_BYTES, dev->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
+    if (st->Stream != Stream || st->Packets[0].Raw || st->Packets[1].Raw)
+        return STATUS_DEVICE_BUSY; /* only the owning stream, only once */
     st->PacketBytes = PacketSize;
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * PacketCount, AA_POOL_TAG);
     if (!packets)
@@ -377,6 +384,12 @@ static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG Pa
     ULONG i;
 
     UNREFERENCED_PARAMETER(PacketCount);
+    if (st->Stream != Stream) {
+        /* Not the owner: never touch another stream's buffers (review audio-0160 #3). */
+        if (Packets)
+            ExFreePoolWithTag(Packets, AA_POOL_TAG);
+        return;
+    }
     for (i = 0; i < AA_RT_PACKETS; i++) {
         AA_RT_BUFFER *b = &st->Packets[i];
         AaDmaUnmap(dev, b);
@@ -391,6 +404,21 @@ static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG Pa
         ExFreePoolWithTag(Packets, AA_POOL_TAG);
 }
 
+static VOID AaEvtStreamCleanup(WDFOBJECT Object)
+{
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext((ACXSTREAM)Object);
+    AA_STREAM_STATE *st;
+
+    if (!sc->Dev)
+        return; /* create failed before the context was filled */
+    st = &sc->Dev->Strm[sc->Dir];
+    if (st->Stream == (ACXSTREAM)Object) {
+        WdfSpinLockAcquire(sc->Dev->StreamLock);
+        st->Stream = NULL; /* the DPC stops notifying this object */
+        WdfSpinLockRelease(sc->Dev->StreamLock);
+    }
+}
+
 static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
@@ -401,8 +429,7 @@ static NTSTATUS AaEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
     AaHeadphoneStreamRelease(sc->Dev, sc->Dir);
-    sc->Dev->Strm[sc->Dir].Stream = NULL;
-    return STATUS_SUCCESS;
+    return STATUS_SUCCESS; /* the slot stays owned until AaEvtStreamCleanup */
 }
 
 static NTSTATUS AaEvtStreamRun(ACXSTREAM Stream)

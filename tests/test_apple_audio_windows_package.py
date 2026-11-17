@@ -126,6 +126,65 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         pause = hp[hp.index("VOID AaHeadphoneStreamPause"):hp.index("VOID AaHeadphoneStreamRelease")]
         self.assertLess(pause.index("s->Running = FALSE"), pause.index("AaAdmacStop"))
 
+    def test_review_0160_dx_keeps_streams_and_mappings(self):
+        # #1/#4: D0Exit must not free DART tables or drop logical stream state behind ACX.
+        dev = (WIN / "src" / "device.c").read_text()
+        d0exit = dev[dev.index("NTSTATUS AaEvtD0Exit"):]
+        self.assertIn("AaDartSuspend(ctx)", d0exit)
+        self.assertNotIn("AaDartShutdown", d0exit)
+        self.assertNotIn("AaHeadphoneQuiesce", d0exit)
+        self.assertIn("AaHeadphoneSuspend(ctx)", d0exit)
+        d0entry = dev[dev.index("NTSTATUS AaEvtD0Entry"):dev.index("NTSTATUS AaEvtD0Exit")]
+        self.assertLess(d0entry.index("AaHeadphoneProbe"), d0entry.index("AaDartResume"))
+        self.assertLess(d0entry.index("AaDartResume"), d0entry.index("AaHeadphoneResume"))
+        rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware"):dev.index("NTSTATUS AaEvtD0Entry")]
+        self.assertIn("AaDartShutdown(ctx)", rel)  # tables freed only at ReleaseHardware
+        dart = (WIN / "src" / "dart.c").read_text()
+        susp = dart[dart.index("VOID AaDartSuspend"):dart.index("NTSTATUS AaDartResume")]
+        self.assertNotIn("MmFreeContiguousMemory", susp)
+        self.assertNotIn("RtlZeroMemory", susp)
+        hp = (WIN / "src" / "headphone.c").read_text()
+        susp = hp[hp.index("VOID AaHeadphoneSuspend"):hp.index("NTSTATUS AaHeadphoneResume")]
+        self.assertNotIn("Prepared = FALSE", susp)
+        self.assertNotIn("LinkUsers = 0", susp)
+        self.assertIn("ResumeRunning = TRUE", susp)
+        self.assertIn("if (Ctx->LinkSuspended)\n        return;", hp)  # release during Dx: no hardware
+
+    def test_review_0160_jack_timer_cannot_rearm_after_stop(self):
+        hp = (WIN / "src" / "headphone.c").read_text()
+        cb = hp[hp.index("VOID AaJackPollTimer"):hp.index("VOID AaJackPollStart")]
+        locked = cb[cb.index("WdfWaitLockAcquire(ctx->JackLock"):cb.index("WdfWaitLockRelease(ctx->JackLock")]
+        self.assertIn("if (ctx->JackPollEnabled)", locked)
+        self.assertIn("WdfTimerStart", locked)
+        stop = hp[hp.index("VOID AaJackPollStop"):]
+        self.assertLess(stop.index("JackPollEnabled = FALSE"), stop.index("WdfTimerStop(Ctx->JackTimer, TRUE)"))
+        dev = (WIN / "src" / "device.c").read_text()
+        self.assertNotIn("WdfTimerStart", dev)
+        self.assertEqual(dev.count("AaJackPollStop(ctx)"), 2)  # D0Exit and ReleaseHardware
+        i2c = (WIN / "src" / "i2c.c").read_text()
+        self.assertEqual(i2c.count("!Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)\n        return STATUS_DEVICE_NOT_READY"), 2)
+
+    def test_review_0160_stream_slot_owned_until_cleanup(self):
+        circ = (WIN / "src" / "circuit.c").read_text()
+        self.assertIn("attr.EvtCleanupCallback = AaEvtStreamCleanup;", circ)
+        rel = circ[circ.index("static NTSTATUS AaEvtStreamReleaseHardware"):circ.index("static NTSTATUS AaEvtStreamRun")]
+        self.assertNotIn("Stream = NULL", rel)
+        self.assertIn("if (st->Stream != Stream || st->Packets[0].Raw || st->Packets[1].Raw)", circ)
+        free = circ[circ.index("static VOID AaEvtFreeRtPackets"):]
+        self.assertLess(free.index("if (st->Stream != Stream)"), free.index("AaDmaUnmap"))
+
+    def test_review_0160_admac_error_stops_muted_and_counts(self):
+        ad = (WIN / "src" / "admac.c").read_text()
+        self.assertIn("InterlockedOr(&S->ErrPending", ad)
+        fault = ad[ad.index("static BOOLEAN AdFault"):ad.index("/* Drain one report")]
+        for needle in ("S->Running = FALSE", "S->Faulted = TRUE", "S->AdmacErrors++", "AaAdmacStop(Ctx, S)"):
+            self.assertIn(needle, fault)
+        self.assertIn("WdfWorkItemEnqueue(ctx->FaultWork)", ad)
+        hp = (WIN / "src" / "headphone.c").read_text()
+        work = hp[hp.index("VOID AaFaultWork"):]
+        self.assertIn("AaHeadphoneMixerMute(ctx)", work)
+        self.assertIn('L"AdmacErrTx"', work)
+
     def test_format_constants_have_one_source(self):
         srcs = "\n".join(p.read_text() for p in SOURCES)
         self.assertIn("AaAdmacFifoBytes(AA_HP_CONTAINER_BYTES)", srcs)
@@ -165,7 +224,10 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
     def test_power_down_paths_quiesce(self):
         device = (WIN / "src" / "device.c").read_text()
         d0exit = device.split("NTSTATUS AaEvtD0Exit", 1)[1]
-        self.assertIn("AaHeadphoneQuiesce(ctx)", d0exit)
+        # Hardware is always quiesced at D0Exit (mute, DMA, clocks); logical state is kept (review 0160).
+        self.assertIn("AaHeadphoneSuspend(ctx)", d0exit)
+        rel = device[device.index("NTSTATUS AaEvtReleaseHardware"):device.index("NTSTATUS AaEvtD0Entry")]
+        self.assertIn("AaHeadphoneQuiesce(ctx)", rel)
 
 
 if __name__ == "__main__":

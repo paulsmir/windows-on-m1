@@ -72,6 +72,10 @@ typedef struct _AA_STREAM_STATE {
     ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
     ULONGLONG CompletedPackets;   /* reset in Prepare only; continues across Pause -> Run */
+    BOOLEAN ResumeRunning;    /* was running when D0Exit suspended the hardware */
+    BOOLEAN Faulted;          /* ADMAC channel error: data stopped, mixer muted */
+    volatile LONG ErrPending; /* ISR -> DPC: CHAN_INTSTATUS error bits */
+    ULONG AdmacErrors;        /* receipt: AdmacErrTx / AdmacErrRx */
     ULONGLONG LastCompletionQpc;
     ACXSTREAM Stream;
 } AA_STREAM_STATE;
@@ -102,7 +106,11 @@ typedef struct _AA_DEVICE_CONTEXT {
 
     /* Link (FE/BE/NCO + codec clocks) shared by both directions. */
     WDFWAITLOCK LinkLock;     /* link users, headset detection */
-    ULONG LinkUsers;          /* bit per enum aa_rt_dir */
+    ULONG LinkUsers;          /* bit per enum aa_rt_dir (logical; kept across Dx) */
+    BOOLEAN LinkSuspended;    /* D0Exit took the link hardware down; D0Entry restores it */
+    WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
+    BOOLEAN JackPollEnabled;
+    WDFWORKITEM FaultWork;    /* passive follow-up of an ADMAC error (mute + receipt) */
     ULONG SampleRate;         /* link rate while LinkUsers != 0 */
 
     /* Stream state, one stream per direction. */
@@ -148,6 +156,8 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
                   _In_ ULONG Index);
 VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
 VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaDartSuspend(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx);
 
 /* headphone.c */
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx);
@@ -156,6 +166,11 @@ NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir D
 VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaHeadphoneSuspend(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaHeadphoneResume(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaJackPollStop(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaJackPollStart(_In_ PAA_DEVICE_CONTEXT Ctx);
+EVT_WDF_WORKITEM AaFaultWork;
 NTSTATUS AaHeadphoneMixerMute(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_TIMER AaJackPollTimer;
 

@@ -103,6 +103,7 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
      * D0; this second, idempotent teardown covers the paths where it was not.
      * Translation off before the DART MMIO is unmapped. */
     if (ctx->Machine) {
+        AaJackPollStop(ctx);
         AaHeadphoneQuiesce(ctx);
         AaDartShutdown(ctx);
     }
@@ -132,8 +133,12 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
     status = AaHeadphoneProbe(ctx);
     if (!NT_SUCCESS(status))
         return status;
-    WdfTimerStart(ctx->JackTimer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
-    return STATUS_SUCCESS;
+    /* Translation back over the kept tables, then the link/streams kept across Dx. */
+    status = AaDartResume(ctx);
+    if (NT_SUCCESS(status))
+        (VOID)AaHeadphoneResume(ctx);
+    AaJackPollStart(ctx);
+    return status;
 }
 
 NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
@@ -141,9 +146,11 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
-    WdfTimerStop(ctx->JackTimer, TRUE);
-    /* Mute codec, stop DMA and clocks.  Sleep/hibernate/shutdown all pass here. */
-    AaHeadphoneQuiesce(ctx);
-    AaDartShutdown(ctx); /* translation off (never bypass); re-enabled on next map */
+    AaJackPollStop(ctx);
+    /* Mute codec, stop DMA and clocks; logical stream state and the RT packet
+     * mappings are kept for the ACX restore after D0Entry.  Sleep/hibernate/
+     * shutdown all pass here. */
+    AaHeadphoneSuspend(ctx);
+    AaDartSuspend(ctx); /* translation off (never bypass); tables kept */
     return STATUS_SUCCESS;
 }

@@ -55,6 +55,8 @@ NTSTATUS AaI2cWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_reads_(Len
     ULONG words[AA_I2C_MAX_WRITE + 1];
     ULONG n, i;
 
+    if (!Ctx->ResourcesValid || !Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)
+        return STATUS_DEVICE_NOT_READY; /* never touch unmapped MMIO (review audio-0160 #2) */
     n = AaI2cEncodeWrite(Addr, Data, Len, (uint32_t *)words, AA_I2C_MAX_WRITE + 1);
     if (!n)
         return STATUS_INVALID_PARAMETER;
@@ -71,6 +73,8 @@ NTSTATUS AaI2cReadReg(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_ UCHAR R
     ULONG n, i;
     NTSTATUS status;
 
+    if (!Ctx->ResourcesValid || !Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)
+        return STATUS_DEVICE_NOT_READY;
     n = AaI2cEncodeRegRead(Addr, Reg, Len, (uint32_t *)words, 4);
     if (!n)
         return STATUS_INVALID_PARAMETER;

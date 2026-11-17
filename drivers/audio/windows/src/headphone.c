@@ -157,6 +157,8 @@ static VOID LinkRelease(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     if (!(Ctx->LinkUsers & (1u << Dir)))
         return;
     Ctx->LinkUsers &= ~(1u << Dir);
+    if (Ctx->LinkSuspended)
+        return; /* hardware already down (D0Exit); Resume restores only the remaining users */
     if (!Ctx->LinkUsers)
         LinkDown(Ctx);
     else if (Dir == AA_RT_RENDER) {
@@ -169,12 +171,27 @@ static VOID LinkRelease(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 
 /* ------------------------------------------------------------- streams -- */
 
+/* Capture side of the link: MCA RX port/SERDES, codec ASP TX format, ADC power. */
+static NTSTATUS CaptureHwUp(PAA_DEVICE_CONTEXT Ctx, ULONG Rate)
+{
+    const struct aa_hp_codec_ops *c = Ctx->Codec;
+    struct aa_link_config link = HpLink(Ctx, Rate);
+    struct aa_plan plan;
+    NTSTATUS status;
+
+    status = RunBuilt(Ctx, AaMcaPlanRxConfigure(&link, &plan), &plan);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, c->plan_capture_format(AA_HP_CONTAINER_BYTES, &plan), &plan);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, c->plan_capture_power_up(&plan), &plan);
+    if (!NT_SUCCESS(status) && !c->plan_capture_power_down(&plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    return status;
+}
+
 NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG SampleRate)
 {
     AA_STREAM_STATE *s = &Ctx->Strm[Dir];
-    const struct aa_hp_codec_ops *c = Ctx->Codec;
-    struct aa_link_config link;
-    struct aa_plan plan;
     NTSTATUS status;
 
     if (!Ctx->CodecPresent || s->Prepared)
@@ -184,24 +201,18 @@ NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_d
         WdfWaitLockRelease(Ctx->LinkLock);
         return STATUS_DEVICE_NOT_CONNECTED; /* no headset microphone detected */
     }
-    status = LinkAcquire(Ctx, Dir, SampleRate);
+    status = Ctx->LinkSuspended ? STATUS_DEVICE_NOT_READY : LinkAcquire(Ctx, Dir, SampleRate);
     if (NT_SUCCESS(status) && Dir == AA_RT_CAPTURE) {
-        link = HpLink(Ctx, SampleRate);
-        status = RunBuilt(Ctx, AaMcaPlanRxConfigure(&link, &plan), &plan);
-        if (NT_SUCCESS(status))
-            status = RunBuilt(Ctx, c->plan_capture_format(AA_HP_CONTAINER_BYTES, &plan), &plan);
-        if (NT_SUCCESS(status))
-            status = RunBuilt(Ctx, c->plan_capture_power_up(&plan), &plan);
-        if (!NT_SUCCESS(status)) {
-            if (!c->plan_capture_power_down(&plan))
-                (VOID)AaRunPlan(Ctx, &plan);
+        status = CaptureHwUp(Ctx, SampleRate);
+        if (!NT_SUCCESS(status))
             LinkRelease(Ctx, Dir);
-        }
     }
     if (NT_SUCCESS(status)) {
         /* Packet numbering restarts only here (Stop -> Pause), never on Pause -> Run. */
         s->CompletedPackets = 0;
         s->LastCompletionQpc = 0;
+        s->Faulted = FALSE;
+        s->ResumeRunning = FALSE;
         s->Prepared = TRUE;
     }
     WdfWaitLockRelease(Ctx->LinkLock);
@@ -224,6 +235,8 @@ NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir D
     /* Channel setup + both descriptor pushes under StreamLock: the DPC can
      * neither drain nor push into a half-written descriptor FIFO. */
     WdfSpinLockAcquire(Ctx->StreamLock);
+    InterlockedExchange(&s->ErrPending, 0);
+    s->Faulted = FALSE;
     status = AaAdmacStart(Ctx, s);
     s->Running = NT_SUCCESS(status);
     WdfSpinLockRelease(Ctx->StreamLock);
@@ -243,6 +256,7 @@ VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir
     struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
 
+    s->ResumeRunning = FALSE; /* an ACX Pause during Dx cancels the restore */
     /* Render: mixer to mute before the data stops (no click, no stale level on the next Run). */
     if (Dir == AA_RT_RENDER)
         (VOID)AaHeadphoneMixerMute(Ctx);
@@ -263,7 +277,8 @@ VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir D
     if (!s->Prepared)
         return;
     WdfWaitLockAcquire(Ctx->LinkLock, NULL);
-    if (Dir == AA_RT_CAPTURE && !Ctx->Codec->plan_capture_power_down(&plan))
+    s->ResumeRunning = FALSE;
+    if (Dir == AA_RT_CAPTURE && !Ctx->LinkSuspended && !Ctx->Codec->plan_capture_power_down(&plan))
         (VOID)AaRunPlan(Ctx, &plan);
     LinkRelease(Ctx, Dir);
     s->Prepared = FALSE;
@@ -283,6 +298,98 @@ VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx)
         if (Ctx->Strm[d].Prepared)
             AaHeadphoneStreamRelease(Ctx, (enum aa_rt_dir)d);
     }
+}
+
+/*
+ * D0Exit (review audio-0160 #1/#4): hardware off, logical stream state KEPT.
+ * MS Learn (acx-device-enumeration): after D0Entry "ACX Moves the streams (if
+ * any) to their previous state before the device was powered down"; the docs
+ * do not say whether ACX pauses/releases streams before D0Exit.  This works
+ * either way: streams ACX already paused/released are untouched here; streams
+ * still running/prepared are stopped in hardware now and restored by
+ * AaHeadphoneResume, so a later ACX Run/Pause/Release finds a consistent state.
+ */
+VOID AaHeadphoneSuspend(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    struct aa_plan plan;
+    ULONG d;
+
+    if (!Ctx->ResourcesValid)
+        return;
+    for (d = AA_RT_DIRS; d-- > 0;) {
+        if (Ctx->Strm[d].Running) {
+            AaHeadphoneStreamPause(Ctx, (enum aa_rt_dir)d); /* mutes the mixer first (render) */
+            Ctx->Strm[d].ResumeRunning = TRUE;
+        }
+    }
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    if (Ctx->LinkUsers && !Ctx->LinkSuspended) {
+        if ((Ctx->LinkUsers & (1u << AA_RT_CAPTURE)) && !Ctx->Codec->plan_capture_power_down(&plan))
+            (VOID)AaRunPlan(Ctx, &plan);
+        LinkDown(Ctx);
+        Ctx->LinkSuspended = TRUE;
+    }
+    WdfWaitLockRelease(Ctx->LinkLock);
+}
+
+/* D0Entry, after the probe: bring back the link for the kept users, then the
+ * streams that were running.  On failure the prepared state is dropped (ACX Run
+ * then fails cleanly instead of running on a dead link). */
+NTSTATUS AaHeadphoneResume(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG users, d;
+
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    users = Ctx->LinkSuspended ? Ctx->LinkUsers : 0;
+    Ctx->LinkSuspended = FALSE;
+    if (users) {
+        Ctx->LinkUsers = 0;
+        if (users & (1u << AA_RT_RENDER))
+            status = LinkAcquire(Ctx, AA_RT_RENDER, Ctx->SampleRate);
+        if (NT_SUCCESS(status) && (users & (1u << AA_RT_CAPTURE))) {
+            status = LinkAcquire(Ctx, AA_RT_CAPTURE, Ctx->SampleRate);
+            if (NT_SUCCESS(status))
+                status = CaptureHwUp(Ctx, Ctx->SampleRate);
+        }
+        if (!NT_SUCCESS(status)) {
+            if (Ctx->LinkUsers)
+                LinkDown(Ctx);
+            Ctx->LinkUsers = 0;
+            for (d = 0; d < AA_RT_DIRS; d++) {
+                Ctx->Strm[d].Prepared = FALSE;
+                Ctx->Strm[d].ResumeRunning = FALSE;
+            }
+        }
+    }
+    WdfWaitLockRelease(Ctx->LinkLock);
+    for (d = 0; d < AA_RT_DIRS; d++) {
+        if (Ctx->Strm[d].ResumeRunning) {
+            Ctx->Strm[d].ResumeRunning = FALSE;
+            if (Ctx->Strm[d].Prepared)
+                (VOID)AaHeadphoneStreamRun(Ctx, (enum aa_rt_dir)d); /* ramps from mute (render) */
+        }
+    }
+    return status;
+}
+
+/* Passive follow-up of an ADMAC channel error (the DPC already stopped the data):
+ * mixer to mute and a receipt AdmacErrTx/AdmacErrRx under Device Parameters. */
+VOID AaFaultWork(_In_ WDFWORKITEM WorkItem)
+{
+    PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(vTx, L"AdmacErrTx");
+    DECLARE_CONST_UNICODE_STRING(vRx, L"AdmacErrRx");
+
+    if (ctx->Strm[AA_RT_RENDER].Faulted)
+        (VOID)AaHeadphoneMixerMute(ctx);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignULong(key, &vTx, ctx->Strm[AA_RT_RENDER].AdmacErrors);
+    (VOID)WdfRegistryAssignULong(key, &vRx, ctx->Strm[AA_RT_CAPTURE].AdmacErrors);
+    WdfRegistryClose(key);
 }
 
 /* ------------------------------------------------------- jack / headset -- */
@@ -348,7 +455,7 @@ static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
     WdfWaitLockAcquire(Ctx->LinkLock, NULL);
     mic = Ctx->HeadsetMic;
     Ctx->JackInserted = state ? TRUE : FALSE;
-    if (Ctx->JackInserted && !Ctx->Strm[AA_RT_CAPTURE].Prepared) {
+    if (Ctx->JackInserted && !Ctx->Strm[AA_RT_CAPTURE].Running) {
         HsDetect(Ctx);
     } else if (!Ctx->JackInserted) {
         struct aa_plan plan;
@@ -363,12 +470,36 @@ static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
         AcxJackChangeStateNotification(Ctx->MicJack);
 }
 
+/*
+ * Jack poll timer (review audio-0160 #2): the callback re-arms itself only while
+ * JackPollEnabled, checked under JackLock, so AaJackPollStop (flag off under the
+ * same lock, then WdfTimerStop with wait) leaves no queued or running callback.
+ */
 VOID AaJackPollTimer(_In_ WDFTIMER Timer)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfTimerGetParentObject(Timer));
 
-    if (!ctx->Machine)
+    if (!ctx->Machine || !ctx->JackPollEnabled)
         return;
     AaJackRead(ctx, TRUE);
-    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
+    WdfWaitLockAcquire(ctx->JackLock, NULL);
+    if (ctx->JackPollEnabled)
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));
+    WdfWaitLockRelease(ctx->JackLock);
+}
+
+VOID AaJackPollStart(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    WdfWaitLockAcquire(Ctx->JackLock, NULL);
+    Ctx->JackPollEnabled = TRUE;
+    WdfTimerStart(Ctx->JackTimer, WDF_REL_TIMEOUT_IN_MS(Ctx->Machine->hp_codec.jack_poll_ms));
+    WdfWaitLockRelease(Ctx->JackLock);
+}
+
+VOID AaJackPollStop(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    WdfWaitLockAcquire(Ctx->JackLock, NULL);
+    Ctx->JackPollEnabled = FALSE;
+    WdfWaitLockRelease(Ctx->JackLock);
+    WdfTimerStop(Ctx->JackTimer, TRUE); /* cancels a queued re-arm, waits for a running callback */
 }

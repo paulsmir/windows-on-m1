@@ -63,6 +63,19 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->LinkLock);
     if (!NT_SUCCESS(status))
         return status;
+    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->JackLock);
+    if (!NT_SUCCESS(status))
+        return status;
+    {
+        WDF_WORKITEM_CONFIG wc;
+        WDF_OBJECT_ATTRIBUTES wa;
+        WDF_WORKITEM_CONFIG_INIT(&wc, AaFaultWork);
+        WDF_OBJECT_ATTRIBUTES_INIT(&wa);
+        wa.ParentObject = device;
+        status = WdfWorkItemCreate(&wc, &wa, &ctx->FaultWork);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     ACX_DEVICE_CONFIG_INIT(&devConfig);
     status = AcxDeviceInitialize(device, &devConfig);

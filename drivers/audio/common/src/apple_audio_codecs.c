@@ -168,9 +168,15 @@ int Cs42l83PlanPlaybackMute(struct aa_plan *plan)
     return r ? -1 : 0;
 }
 
+/* A ramp step costs 3 ops (two channel writes + delay), the last one 2: this many
+ * steps always fit one plan, so the full -63..0 dB range is always buildable. */
+#define CS42L83_RAMP_MAX_STEPS ((AA_PLAN_MAX_OPS + 1u) / 3u)
+typedef char cs42l83_ramp_fits_full_range[(CS42L83_RAMP_MAX_STEPS * 4u >= 63u) ? 1 : -1];
+
 int Cs42l83PlanMixerRamp(int32_t from_db, int32_t to_db, uint32_t step_db, uint32_t step_us, struct aa_plan *plan)
 {
-    int32_t db;
+    int32_t db, span;
+    uint32_t min_step;
     int r = 0;
 
     if (!plan)
@@ -182,6 +188,11 @@ int Cs42l83PlanMixerRamp(int32_t from_db, int32_t to_db, uint32_t step_db, uint3
         from_db = CS42L83_MIXER_MUTE_DB;
     if (to_db < CS42L83_MIXER_MUTE_DB)
         to_db = CS42L83_MIXER_MUTE_DB;
+    /* Widen the step only as far as needed to fit one plan (never a truncated ramp). */
+    span = from_db > to_db ? from_db - to_db : to_db - from_db;
+    min_step = ((uint32_t)span + CS42L83_RAMP_MAX_STEPS - 1u) / CS42L83_RAMP_MAX_STEPS;
+    if (step_db < min_step)
+        step_db = min_step;
     db = from_db;
     for (;;) {
         if (db < to_db)

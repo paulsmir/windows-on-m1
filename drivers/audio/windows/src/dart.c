@@ -132,8 +132,13 @@ VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer)
     struct aa_plan plan;
     ULONGLONG off;
 
-    if (!Buffer->Mapped || !Ctx->Dart.L2)
+    if (!Buffer->Mapped)
         return;
+    if (!Ctx->Dart.L2) {
+        Buffer->Mapped = FALSE; /* tables already gone (ReleaseHardware): nothing to clear */
+        Buffer->Iova = 0;
+        return;
+    }
     for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE)
         Ctx->Dart.L2[AaDartL2Index(Buffer->Iova + off)] = 0;
     KeMemoryBarrier();
@@ -143,6 +148,30 @@ VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer)
     Buffer->Iova = 0;
 }
 
+/*
+ * Dx (review audio-0160 #1): translation off, tables and PTEs KEPT.  The ACX RT
+ * packets belong to the client until it closes the stream ("release it only
+ * when the user mode client closes the stream's handle", MS Learn acx-streaming)
+ * and ACX restores streams to their previous state after D0Entry
+ * (acx-device-enumeration), so their IOVAs must stay valid across Dx.
+ */
+VOID AaDartSuspend(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    struct aa_plan plan;
+
+    if (Ctx->Dart.StreamEnabled && Ctx->Mem[AA_MMIO_DART].Virtual &&
+        !AaDartPlanStreamDisable(Ctx->Machine->dma.dart_stream, &plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    Ctx->Dart.StreamEnabled = FALSE;
+}
+
+/* D0Entry: re-enable translation over the kept tables (no-op without tables). */
+NTSTATUS AaDartResume(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    return Ctx->Dart.Raw ? DartEnable(Ctx) : STATUS_SUCCESS;
+}
+
+/* ReleaseHardware only: translation off and the tables freed. */
 VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     struct aa_plan plan;

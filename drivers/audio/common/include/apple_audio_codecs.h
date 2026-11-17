@@ -199,7 +199,9 @@ uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e);
  * Headphone mixer ramp (MIXER_CHA_VOL/CHB_VOL, 1 dB per code, 0x3f = mute per
  * the cs42l42 mixer TLV with its mute flag): writes both channels per step,
  * moves monotonically from from_db to to_db (both <= 0, -63 = mute) in at most
- * step_db per step, step_us between steps, and ends exactly at to_db.
+ * step_db per step, step_us between steps, and ends exactly at to_db.  The
+ * step is widened just enough for the whole ramp to fit one plan (at most
+ * ceil(63/16) = 4 dB for the full range), so every target in -63..0 builds.
  */
 int Cs42l83PlanMixerRamp(int32_t from_db, int32_t to_db, uint32_t step_db, uint32_t step_us, struct aa_plan *plan);
 #define CS42L83_MIXER_MUTE_DB (-63)

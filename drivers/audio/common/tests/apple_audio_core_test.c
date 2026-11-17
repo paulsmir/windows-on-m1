@@ -967,7 +967,26 @@ static void TestHearingSafety(void)
     CHECK(c->plan_mixer_ramp(-20, -20, 3u, 2000u, &plan) == 0 && plan.count == 2 && plan.ops[0].value == 20u);
     CHECK(c->plan_mixer_ramp(-63, 1, 3u, 2000u, &plan) != 0);   /* gain above 0 dB refused */
     CHECK(c->plan_mixer_ramp(-63, -20, 0u, 2000u, &plan) != 0);
-    CHECK(c->plan_mixer_ramp(-63, 0, 1u, 2000u, &plan) != 0);   /* too many steps: refused, not truncated */
+    /* Capacity (review audio-0160 #5): every target in -63..0 from mute builds, ends exactly
+     * there, rises monotonically in steps of at most max(3, ceil(span/16)) dB. */
+    {
+        int32_t target;
+        for (target = CS42L83_MIXER_MUTE_DB; target <= 0; target++) {
+            int32_t last = CS42L83_MIXER_MUTE_DB, span = target - CS42L83_MIXER_MUTE_DB;
+            int32_t maxstep = span > 48 ? (span + 15) / 16 : 3;
+            uint32_t k;
+            CHECK(c->plan_mixer_ramp(CS42L83_MIXER_MUTE_DB, target, 3u, 2000u, &plan) == 0);
+            for (k = 0; k < plan.count; k++) {
+                if (plan.ops[k].offset != CS42L83_MIXER_CHA_VOL)
+                    continue;
+                db = plan.ops[k].value == 0x3fu ? CS42L83_MIXER_MUTE_DB : -(int32_t)plan.ops[k].value;
+                CHECK(db >= last && db - last <= maxstep && db <= target);
+                last = db;
+            }
+            CHECK(last == target && plan.count <= AA_PLAN_MAX_OPS);
+        }
+        CHECK(c->plan_mixer_ramp(-63, 0, 1u, 2000u, &plan) == 0); /* widened, not refused */
+    }
 }
 
 static void TestStreamDerivations(void)
