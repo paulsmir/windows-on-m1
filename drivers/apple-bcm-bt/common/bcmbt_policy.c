@@ -24,12 +24,10 @@ static const bcmbt_allow allow[] = {
     /* Host Controller & Baseband (0x03): reset, masks, local reads, local parameters */
     { OP(0x03, 0x0001), BCMBT_ALLOW, "SetEventMask" },
     { OP(0x03, 0x0003), BCMBT_ALLOW, "Reset" },
-    { OP(0x03, 0x0005), BCMBT_ALLOW, "SetEventFilter" },
+    { OP(0x03, 0x0005), BCMBT_ALLOW_EVENT_FILTER, "SetEventFilter" },
     { OP(0x03, 0x0009), BCMBT_ALLOW, "ReadPINType" },
     { OP(0x03, 0x000A), BCMBT_ALLOW, "WritePINType" },
     { OP(0x03, 0x000D), BCMBT_ALLOW, "ReadStoredLinkKey" },
-    { OP(0x03, 0x0011), BCMBT_ALLOW, "WriteStoredLinkKey" },
-    { OP(0x03, 0x0012), BCMBT_ALLOW, "DeleteStoredLinkKey" },
     { OP(0x03, 0x0013), BCMBT_ALLOW, "ChangeLocalName" },
     { OP(0x03, 0x0014), BCMBT_ALLOW, "ReadLocalName" },
     { OP(0x03, 0x0015), BCMBT_ALLOW, "ReadConnectionAcceptTimeout" },
@@ -141,7 +139,7 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x01, 0x0005), BCMBT_ALLOW, "CreateConnection" },
     { OP(0x01, 0x0006), BCMBT_ALLOW, "Disconnect" },
     { OP(0x01, 0x0008), BCMBT_ALLOW, "CreateConnectionCancel" },
-    { OP(0x01, 0x0009), BCMBT_ALLOW, "AcceptConnectionRequest" },
+    { OP(0x01, 0x0009), BCMBT_ALLOW_ACCEPT_ACL, "AcceptConnectionRequest" },
     { OP(0x01, 0x000A), BCMBT_ALLOW, "RejectConnectionRequest" },
     { OP(0x01, 0x000B), BCMBT_ALLOW, "LinkKeyRequestReply" },
     { OP(0x01, 0x000C), BCMBT_ALLOW, "LinkKeyRequestNegativeReply" },
@@ -168,6 +166,15 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x02, 0x0009), BCMBT_ALLOW, "RoleDiscovery" },
     { OP(0x02, 0x000C), BCMBT_ALLOW, "ReadLinkPolicySettings" },
     { OP(0x02, 0x000D), BCMBT_ALLOW, "WriteLinkPolicySettings" },
+    /* 0.0.10.0 (review finding 6): key material written into the controller (possibly
+     * non-volatile) is not a receive-only action; EXP2596/EXP2599 show the stack never sent
+     * either at tier 1 */
+    { OP(0x03, 0x0011), BCMBT_ALLOW, "WriteStoredLinkKey" },
+    { OP(0x03, 0x0012), BCMBT_ALLOW, "DeleteStoredLinkKey" },
+    /* 0.0.10.0 (review finding 7, opcode corrected: SDK group HostController 0x03, command
+     * 0x0060 = 0x0C60): SSP passkey entry keypress notifications to the peer during a
+     * pairing exchange */
+    { OP(0x03, 0x0060), BCMBT_ALLOW, "SendKeypressNotification" },
     /* Status group, read of a connection's key size (0.0.9.0, review before B7): a host
      * checks it after encryption is enabled (key-size downgrade defence); refusing it
      * could make the stack drop a just-paired link.  Hypothesis from the command's name
@@ -243,15 +250,22 @@ int bcmbt_policy_refusal_is_status(uint16_t op)
     return 0;
 }
 
-static int synth(uint16_t opcode, uint8_t *resp, size_t cap, size_t *len)
+/* Num_HCI_Command_Packets for a synthesized refusal (0.0.10.0, review finding 1): the
+ * controller's last reported credit minus the commands admitted to it since, never more */
+uint8_t bcmbt_policy_credit(const bcmbt_policy *p)
+{
+    return p->ncmd_last > p->sent_since ? (uint8_t)(p->ncmd_last - p->sent_since) : 0u;
+}
+
+static int synth(uint16_t opcode, uint8_t ncmd, uint8_t *resp, size_t cap, size_t *len)
 {
     if (!resp || !len || cap < 6)
         return BCMBT_E_INVAL;
     if (bcmbt_policy_refusal_is_status(opcode)) {
-        resp[0] = 0x0f; resp[1] = 4; resp[2] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED; resp[3] = 1;
+        resp[0] = 0x0f; resp[1] = 4; resp[2] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED; resp[3] = ncmd;
         bcmbt_put16(resp + 4, opcode);
     } else {
-        resp[0] = 0x0e; resp[1] = 4; resp[2] = 1;
+        resp[0] = 0x0e; resp[1] = 4; resp[2] = ncmd;
         bcmbt_put16(resp + 3, opcode);
         resp[5] = BCMBT_HCI_STATUS_COMMAND_DISALLOWED;
     }
@@ -264,6 +278,7 @@ void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode, int passive_scan
     memset(p, 0, sizeof(*p));
     p->mode = mode;
     p->passive_scan_allowed = passive_scan_allowed ? 1u : 0u;
+    p->ncmd_last = 1;   /* the stack starts after setup with the controller idle */
 }
 
 /* LE Set Extended Scan Parameters: own_addr(1) filter(1) phys(1), then per set PHY:
@@ -305,8 +320,23 @@ static void confirm(uint8_t *known, uint8_t *act, uint8_t *n, uint8_t *pact, uin
 void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len)
 {
     bcmbt_cmd_status s;
-    if (!p || !ev || bcmbt_hci_parse_cmd_event(ev, len, &s) != 1)
+    if (!p || !ev)
         return;
+    /* Connection Request (0x04): BD_ADDR(6) CoD(3) Link_Type(1); remembered so that an
+     * Accept_Connection_Request is admitted for an ACL request only (finding 3) */
+    if (len == 12 && ev[0] == 0x04 && ev[1] == 10) {
+        uint32_t i = p->conn_next % BCMBT_POLICY_CONN_REQ;
+        memcpy(p->conn_addr[i], ev + 2, 6);
+        p->conn_type[i] = ev[11];
+        p->conn_valid[i] = 1;
+        p->conn_next = (uint8_t)(i + 1u);
+        return;
+    }
+    if (bcmbt_hci_parse_cmd_event(ev, len, &s) != 1)
+        return;
+    /* every Command Complete/Status (opcode 0 included) carries the controller's credit */
+    p->ncmd_last = s.ncmd;
+    p->sent_since = 0;
     /* only a Command Complete carrying a status byte confirms; a Command Status can only
      * report a failure (it ends that pending command, the recorded type stays) */
     if (s.is_complete ? len < 6 : s.status == 0)
@@ -345,10 +375,42 @@ static int scan_tier(const bcmbt_policy *p)
 static int refuse(bcmbt_policy *p, uint16_t op, uint8_t *resp, size_t cap, size_t *len)
 {
     p->refused++;
-    return synth(op, resp, cap, len) == 0 ? 0 : BCMBT_E_INVAL;
+    return synth(op, bcmbt_policy_credit(p), resp, cap, len) == 0 ? 0 : BCMBT_E_INVAL;
 }
 
-int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
+/* Accept_Connection_Request: admitted only for a remembered ACL Connection Request from
+ * the same address; the entry is consumed.  Unknown address or SCO/eSCO -> refused. */
+static int accept_is_acl(bcmbt_policy *p, const uint8_t *pr, uint8_t plen)
+{
+    uint32_t i;
+    if (plen != 7)
+        return 0;
+    for (i = 0; i < BCMBT_POLICY_CONN_REQ; i++) {
+        if (p->conn_valid[i] && memcmp(p->conn_addr[i], pr, 6) == 0) {
+            p->conn_valid[i] = 0;
+            return p->conn_type[i] == 0x01;   /* Link_Type ACL */
+        }
+    }
+    return 0;
+}
+
+/* Set_Event_Filter: Filter_Type 0x02 (connection setup) only with Auto_Accept_Flag 0x01 (do
+ * not auto-accept) and an exact length per condition type (0x00 all: 3, 0x01 class of
+ * device: 9, 0x02 address: 9); other filter types pass (clear, inquiry result). */
+static int event_filter_ok(const uint8_t *pr, uint8_t plen)
+{
+    if (plen < 1)
+        return 0;
+    if (pr[0] != 0x02)
+        return 1;
+    if (plen < 2)
+        return 0;
+    if (!((pr[1] == 0x00 && plen == 3) || ((pr[1] == 0x01 || pr[1] == 0x02) && plen == 9)))
+        return 0;
+    return pr[plen - 1] == 0x01;
+}
+
+static int check_inner(bcmbt_policy *p, const uint8_t *cmd, size_t len,
                        uint8_t *resp, size_t cap, size_t *resp_len)
 {
     const bcmbt_allow *a;
@@ -395,6 +457,10 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
         return 1;
     case BCMBT_ALLOW_LE_SCAN_PRM:
         return plen == 7 ? 1 : refuse(p, op, resp, cap, resp_len);
+    case BCMBT_ALLOW_EVENT_FILTER:
+        return event_filter_ok(pr, plen) ? 1 : refuse(p, op, resp, cap, resp_len);
+    case BCMBT_ALLOW_ACCEPT_ACL:
+        return accept_is_acl(p, pr, plen) ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_SCAN_OFF:
         /* 0 = no scan; PAIRING also 2 = page scan only (connectable, not discoverable) */
         return (plen == 1 && (pr[0] == 0 || (p->mode == BCMBT_POLICY_PAIRING && pr[0] == 2)))
@@ -413,4 +479,13 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     default:
         return refuse(p, op, resp, cap, resp_len);
     }
+}
+
+int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
+                       uint8_t *resp, size_t cap, size_t *resp_len)
+{
+    int r = check_inner(p, cmd, len, resp, cap, resp_len);
+    if (r == 1 && p->sent_since != 0xffu)
+        p->sent_since++;   /* one more command holding a controller credit */
+    return r;
 }

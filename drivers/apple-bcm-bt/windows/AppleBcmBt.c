@@ -39,7 +39,7 @@
 #include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.9.0"
+#define BT_VERSION_STR L"0.0.10.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -99,6 +99,8 @@ typedef struct BT_DEV {
     BOOLEAN BarWritesAllowed;  /* posted-write gate passed (bcmbt_bar_posted_ok) */
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
+    volatile LONG RefusalDropped;  /* refusal decided but EvFifo full: WRITE_HCI failed, not logged */
+    ULONG LogHash, LogRuns, LogWrites, LogSkips;   /* receipt writer: change detection (work item) */
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
@@ -1330,6 +1332,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
         }
         break;
     case IOCTL_BTHX_WRITE_HCI: {
+        UCHAR cmdCopy[3 + 255];   /* largest HCI command: header + 255 parameter bytes */
         UCHAR type = 0;
         const uint8_t *pkt = NULL;
         uint32_t len = 0;
@@ -1340,18 +1343,31 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
         }
         if (type == BTHX_TYPE_COMMAND) {
             /* radio policy: in receive-only mode a command that would transmit or answer
-             * over the air never reaches the chip; the stack gets Command Disallowed */
+             * over the air never reaches the chip; the stack gets Command Disallowed.
+             * 0.0.10.0 (review finding 2): the caller's METHOD_NEITHER buffer is read once
+             * into cmdCopy; the policy checks and BtSend sends that copy, never the
+             * caller's memory again. */
             UCHAR resp[8];
             size_t rl = 0;
             int pc;
             BOOLEAN queued = FALSE;
+            if (len > sizeof(cmdCopy)) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            RtlCopyMemory(cmdCopy, pkt, len);
+            pkt = cmdCopy;
             WdfSpinLockAcquire(ctx->Lock);
             pc = bcmbt_policy_check(&ctx->Policy, pkt, len, resp, sizeof(resp), &rl);
             if (pc == 0) {
                 queued = BtFifoPut(ctx->EvFifo, resp, (ULONG)rl);
-                if (!ctx->FirstRefusedOpcode)
-                    ctx->FirstRefusedOpcode = bcmbt_get16(pkt);
-                bcmbt_cmdlog_refused(&ctx->CmdLog, bcmbt_get16(pkt));
+                if (queued) {   /* 0.0.10.0 (finding 5): logged only when the stack gets it */
+                    if (!ctx->FirstRefusedOpcode)
+                        ctx->FirstRefusedOpcode = bcmbt_get16(pkt);
+                    bcmbt_cmdlog_refused(&ctx->CmdLog, bcmbt_get16(pkt));
+                } else {
+                    InterlockedIncrement(&ctx->RefusalDropped);
+                }
             } else if (pc == 1) {
                 bcmbt_cmdlog_sent(&ctx->CmdLog, bcmbt_get16(pkt));
             }
@@ -1638,17 +1654,47 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
     return STATUS_SUCCESS;
 }
 
-/* PASSIVE: write the stack command log as DWORD receipts (opcodes and status only). */
-static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
+/* FNV-1a over the receipt sources: change detection only */
+static ULONG BtHashBytes(_In_ ULONG H, _In_reads_bytes_(Len) const VOID *Data, _In_ SIZE_T Len)
+{
+    const UCHAR *b = (const UCHAR *)Data;
+    SIZE_T i;
+    for (i = 0; i < Len; i++)
+        H = (H ^ b[i]) * 16777619u;
+    return H;
+}
+
+/* PASSIVE: write the stack command log as DWORD receipts (opcodes and status only).
+ * 0.0.10.0 (review finding 4): from the ~2 s work item only when the log, capabilities or
+ * refusal counters changed since the last write, plus a heartbeat every 30 runs (~60 s);
+ * Force (D0Exit) always writes. */
+static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
 {
     bcmbt_cmdlog snap;
     bcmbt_caps caps;
     WCHAR name[24];
     unsigned i;
+    ULONG h, refused, dropped;
     WdfSpinLockAcquire(Ctx->Lock);
     snap = Ctx->CmdLog;
     caps = Ctx->Caps;
+    refused = Ctx->Policy.refused;
     WdfSpinLockRelease(Ctx->Lock);
+    dropped = (ULONG)InterlockedCompareExchange(&Ctx->RefusalDropped, 0, 0);
+    h = BtHashBytes(2166136261u, &snap, sizeof(snap));
+    h = BtHashBytes(h, &caps, sizeof(caps));
+    h = BtHashBytes(h, &refused, sizeof(refused));
+    h = BtHashBytes(h, &dropped, sizeof(dropped));
+    Ctx->LogRuns++;
+    if (!Force && h == Ctx->LogHash && (Ctx->LogRuns % 30u) != 0) {
+        Ctx->LogSkips++;
+        return;
+    }
+    Ctx->LogHash = h;
+    Ctx->LogWrites++;
+    BtReceipt(Ctx->Device, L"LogWrites", Ctx->LogWrites);
+    BtReceipt(Ctx->Device, L"LogSkips", Ctx->LogSkips);
+    BtReceipt(Ctx->Device, L"PolicyRefusalDropped", dropped);
     BtReceipt(Ctx->Device, L"CapsUpdates", caps.updates);
     /* BthMini 18 lead: does the stack read back the address set at setup (same fixed
      * platform address every start)?  Counts only. */
@@ -1693,7 +1739,7 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
 
 static VOID BtLogWork(_In_ WDFWORKITEM Item)
 {
-    BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)));
+    BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)), FALSE);
 }
 
 static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
@@ -1720,7 +1766,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
     BtReceipt(Device, L"PassiveScanAllowed", ctx->Policy.passive_scan_allowed);
     BtReceipt(Device, L"PolicyRefused", ctx->Policy.refused);
     BtReceipt(Device, L"PolicyFirstRefusedOpcode", ctx->FirstRefusedOpcode);
-    BtWriteCmdLog(ctx);
+    BtWriteCmdLog(ctx, TRUE);
     BtReceipt(Device, L"CmdTx", (ULONG)ctx->CmdTx);
     BtReceipt(Device, L"AclTx", (ULONG)ctx->AclTx);
     BtReceipt(Device, L"EventsRx", (ULONG)ctx->EvRx);

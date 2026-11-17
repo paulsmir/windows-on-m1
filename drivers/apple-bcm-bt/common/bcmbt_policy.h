@@ -35,10 +35,14 @@
  *                     authentication, encryption, link-key/PIN/SSP replies, remote name
  *                     and remote feature reads, link policy of a connection; LE create
  *                     connection, connection update, start encryption, LTK replies,
- *                     P-256/DHKey (SMP), data length, PHY, Read Encryption Key Size; Write_Scan_Enable 0 or 2
+ *                     P-256/DHKey (SMP), data length, PHY, Read Encryption Key Size;
+ *                     Write/Delete Stored Link Key, Send Keypress Notification;
+ *                     Accept_Connection_Request only for a pending ACL request (0.0.10.0); Write_Scan_Enable 0 or 2
  *                     (page scan: connectable, not discoverable); still no advertising,
  *                     no inquiry scan, no SCO/eSCO, no vendor command
  *   0 OPEN          everything (vendor range and advertising included)
+ * Every tier below OPEN: Set_Event_Filter never sets connection auto-accept; refusals echo
+ * the controller's remaining command credit (0.0.10.0 cross-review).
  * (0.0.8.0, architect order after EXP2596.) */
 typedef enum {
     BCMBT_POLICY_OPEN = 0,
@@ -50,6 +54,8 @@ typedef enum {
 /* Registry value -> mode; unknown values fall back to RECEIVE_ONLY. */
 bcmbt_policy_mode bcmbt_policy_mode_from_reg(uint32_t v);
 
+#define BCMBT_POLICY_CONN_REQ 4u
+
 typedef struct bcmbt_policy {
     bcmbt_policy_mode mode;
     uint8_t passive_scan_allowed; /* user's B6a yes: passive LE scan may be enabled */
@@ -60,7 +66,15 @@ typedef struct bcmbt_policy {
     uint8_t legacy_known, legacy_active, legacy_pend_n, legacy_pend_active;
     uint8_t ext_known, ext_active, ext_pend_n, ext_pend_active;
     uint32_t refused;             /* commands refused (receipt) */
+    /* HCI command flow control (0.0.10.0): last Num_HCI_Command_Packets from the
+     * controller and the commands admitted to it since; a refusal echoes the difference */
+    uint8_t ncmd_last, sent_since;
+    /* pending Connection Requests (0.0.10.0): address and Link_Type, memory only */
+    uint8_t conn_next;
+    uint8_t conn_valid[BCMBT_POLICY_CONN_REQ], conn_type[BCMBT_POLICY_CONN_REQ];
+    uint8_t conn_addr[BCMBT_POLICY_CONN_REQ][6];
 } bcmbt_policy;
+uint8_t bcmbt_policy_credit(const bcmbt_policy *p);
 
 /* Rule of an allow-list entry. */
 enum {
@@ -70,6 +84,8 @@ enum {
     BCMBT_ALLOW_LE_XSCAN_EN,  /* LE Set Extended Scan Enable: same */
     BCMBT_ALLOW_LE_SCAN_PRM,  /* LE Set Scan Parameters: tracked */
     BCMBT_ALLOW_LE_XSCAN_PRM, /* LE Set Extended Scan Parameters: tracked, must parse */
+    BCMBT_ALLOW_EVENT_FILTER, /* Set_Event_Filter: no connection auto-accept (0.0.10.0) */
+    BCMBT_ALLOW_ACCEPT_ACL,   /* Accept_Connection_Request: remembered ACL request only */
 };
 
 typedef struct bcmbt_allow {

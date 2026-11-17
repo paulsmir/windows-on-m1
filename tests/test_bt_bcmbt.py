@@ -91,6 +91,16 @@ class Package(unittest.TestCase):
         # 0.0.9.0: BD address read-back is receipted as counts only, never the value
         self.assertIn('L"StackBdAddrSame", caps.bdaddr_same', src)
         self.assertNotRegex(src, r'BtReceiptBin\([^;]*(SetupBdAddr|bdaddr)')
+        # 0.0.10.0 (cross-review): the command is copied once and the copy is checked and sent
+        w = src[src.index("case IOCTL_BTHX_WRITE_HCI"):src.index("case IOCTL_BTHX_READ_HCI")]
+        self.assertLess(w.index("RtlCopyMemory(cmdCopy, pkt, len)"), w.index("bcmbt_policy_check("))
+        self.assertIn("pkt = cmdCopy;", w)
+        self.assertLess(w.index("pkt = cmdCopy;"), w.index("BtSend("))
+        # a refusal is logged only when it was queued for the stack
+        self.assertRegex(w, r"if \(queued\) \{[^}]*bcmbt_cmdlog_refused")
+        # the periodic receipt writer skips unchanged state; D0Exit forces
+        self.assertIn("BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)), FALSE)", src)
+        self.assertIn("BtWriteCmdLog(ctx, TRUE)", src)
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)

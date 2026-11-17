@@ -244,7 +244,8 @@ int main(void)
         /* tier entries: unconditional, unique, not in a lower tier, never vendor */
         for (i = 0; i < nd + np; i++) {
             const bcmbt_allow *e = i < nd ? &ld[i] : &lp[i - nd];
-            CHECK(e->rule == BCMBT_ALLOW && e->opcode < 0xFC00 && e->sdk_name && e->sdk_name[0]);
+            CHECK((e->rule == BCMBT_ALLOW || (e->rule == BCMBT_ALLOW_ACCEPT_ACL && e->opcode == 0x0409)) &&
+                  e->opcode < 0xFC00 && e->sdk_name && e->sdk_name[0]);
             CHECK(!find(e->opcode));
             if (i >= nd)
                 CHECK(!find_tier(BCMBT_POLICY_DISCOVERY, e->opcode));
@@ -269,7 +270,8 @@ int main(void)
                 const bcmbt_allow *a = find((uint16_t)op);
                 const bcmbt_allow *d = find_tier(BCMBT_POLICY_DISCOVERY, (uint16_t)op);
                 const bcmbt_allow *q = find_tier(BCMBT_POLICY_PAIRING, (uint16_t)op);
-                int expect = (a && a->rule == BCMBT_ALLOW) || d || (m == BCMBT_POLICY_PAIRING && q);
+                int expect = (a && a->rule == BCMBT_ALLOW) || (d && d->rule == BCMBT_ALLOW) ||
+                             (m == BCMBT_POLICY_PAIRING && q && q->rule == BCMBT_ALLOW);
                 int in_tier = a || d || (m == BCMBT_POLICY_PAIRING && q);
                 int rc;
                 bcmbt_policy_init(&p, m, 0);
@@ -321,6 +323,91 @@ int main(void)
             static const uint8_t two[1] = { 2 };
             CHECK(run(&p, 0x0c1a, two, 1, r, &rl) == 0);
         }
+    }
+
+    /* 6 (0.0.10.0, cross-review): credits, event filter auto-accept, SCO accept, stored keys,
+     * keypress notification */
+    {
+        static const uint8_t f_clear[1] = { 0 }, f_all_no[3] = { 2, 0, 1 }, f_all_auto[3] = { 2, 0, 2 },
+                             f_all_auto3[3] = { 2, 0, 3 }, f_addr_no[9] = { 2, 2, 1, 2, 3, 4, 5, 6, 1 },
+                             f_addr_auto[9] = { 2, 2, 1, 2, 3, 4, 5, 6, 2 }, f_bad[4] = { 2, 0, 1, 0 },
+                             f_inq[2] = { 1, 0 };
+        static const uint8_t addr_a[7] = { 1, 2, 3, 4, 5, 6, 0 }, addr_b[7] = { 9, 9, 9, 9, 9, 9, 0 };
+        uint8_t req[12] = { 0x04, 10, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0x01 };
+        static const bcmbt_policy_mode all[3] = { BCMBT_POLICY_RECEIVE_ONLY, BCMBT_POLICY_DISCOVERY,
+                                                  BCMBT_POLICY_PAIRING };
+        int t;
+        /* credit: last controller ncmd minus commands admitted since; refusal echoes it */
+        bcmbt_policy_init(&p, BCMBT_POLICY_RECEIVE_ONLY, 0);
+        CHECK(bcmbt_policy_credit(&p) == 1);
+        CHECK(run(&p, 0x1001, NULL, 0, r, &rl) == 1);             /* C1 outstanding */
+        CHECK(bcmbt_policy_credit(&p) == 0);
+        CHECK(run(&p, 0xFC01, params, 6, r, &rl) == 0 && r[0] == 0x0e && r[2] == 0);   /* no credit given */
+        cc(&p, 0x1001, 0);                                        /* controller: ncmd 1 */
+        CHECK(bcmbt_policy_credit(&p) == 1);
+        CHECK(run(&p, 0xFC01, params, 6, r, &rl) == 0 && r[2] == 1);
+        CHECK(run(&p, 0x0401, params, 5, r, &rl) == 0 && r[0] == 0x0f && r[3] == 1);
+        {
+            uint8_t e[6] = { 0x0e, 4, 5, 0, 0, 0 };              /* NOP with ncmd 5 */
+            bcmbt_policy_event(&p, e, 6);
+        }
+        CHECK(bcmbt_policy_credit(&p) == 5);
+        CHECK(run(&p, 0x1001, NULL, 0, r, &rl) == 1 && run(&p, 0x1002, NULL, 0, r, &rl) == 1);
+        CHECK(run(&p, 0xFC01, params, 6, r, &rl) == 0 && r[2] == 3);
+        {
+            uint8_t e[6] = { 0x0f, 4, 0, 0, 0x01, 0x04 };          /* Command Status ncmd 0 */
+            bcmbt_policy_event(&p, e, 6);
+        }
+        CHECK(run(&p, 0xFC01, params, 6, r, &rl) == 0 && r[2] == 0);
+        for (t = 0; t < 3; t++) {
+            bcmbt_policy_mode m = all[t];
+            bcmbt_policy_init(&p, m, 0);
+            /* Set_Event_Filter: no connection-setup auto-accept in any tier below OPEN */
+            CHECK(run(&p, 0x0c05, f_clear, 1, r, &rl) == 1);
+            CHECK(run(&p, 0x0c05, f_inq, 2, r, &rl) == 1);
+            CHECK(run(&p, 0x0c05, f_all_no, 3, r, &rl) == 1);
+            CHECK(run(&p, 0x0c05, f_addr_no, 9, r, &rl) == 1);
+            CHECK(run(&p, 0x0c05, f_all_auto, 3, r, &rl) == 0);
+            CHECK(run(&p, 0x0c05, f_all_auto3, 3, r, &rl) == 0);
+            CHECK(run(&p, 0x0c05, f_addr_auto, 9, r, &rl) == 0);
+            CHECK(run(&p, 0x0c05, f_bad, 4, r, &rl) == 0);
+            CHECK(run(&p, 0x0c05, NULL, 0, r, &rl) == 0);
+            /* stored keys and keypress: PAIRING only; Read Stored Link Key stays tier 1 */
+            CHECK(run(&p, 0x0c11, params, 23, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(run(&p, 0x0c12, params, 7, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(run(&p, 0x0c60, params, 7, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(r[0] == 0x0e || m == BCMBT_POLICY_PAIRING);    /* Command Complete refusal */
+            CHECK(run(&p, 0x0c0d, params, 7, r, &rl) == 1);
+            /* Accept_Connection_Request: PAIRING, and only for a remembered ACL request */
+            CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);          /* nothing requested */
+            req[11] = 0x01;
+            bcmbt_policy_event(&p, req, 12);
+            CHECK(run(&p, 0x0409, addr_b, 7, r, &rl) == 0);          /* other address */
+            CHECK(run(&p, 0x0409, addr_a, 6, r, &rl) == 0);          /* malformed */
+            CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            if (m == BCMBT_POLICY_PAIRING)
+                CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);      /* consumed */
+            req[11] = 0x00;                                          /* SCO request */
+            bcmbt_policy_event(&p, req, 12);
+            CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);
+            req[11] = 0x02;                                          /* eSCO request */
+            bcmbt_policy_event(&p, req, 12);
+            CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);
+            /* Reject stays allowed for any request in PAIRING */
+            CHECK(run(&p, 0x040a, addr_a, 7, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+        }
+        /* table wraps: the 5th request evicts the oldest */
+        bcmbt_policy_init(&p, BCMBT_POLICY_PAIRING, 0);
+        for (t = 0; t < 5; t++) {
+            req[2] = (uint8_t)(0x10 + t); req[11] = 0x01;
+            bcmbt_policy_event(&p, req, 12);
+        }
+        {
+            uint8_t a0[7] = { 0x10, 2, 3, 4, 5, 6, 0 }, a4[7] = { 0x14, 2, 3, 4, 5, 6, 0 };
+            CHECK(run(&p, 0x0409, a0, 7, r, &rl) == 0 && run(&p, 0x0409, a4, 7, r, &rl) == 1);
+        }
+        bcmbt_policy_init(&p, BCMBT_POLICY_OPEN, 0);
+        CHECK(run(&p, 0x0c05, f_all_auto, 3, r, &rl) == 1 && run(&p, 0x0409, addr_b, 7, r, &rl) == 1);
     }
 
     /* 4: OPEN passes everything */
