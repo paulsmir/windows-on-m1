@@ -368,24 +368,33 @@ static VOID ServiceTerminal(PAISP_DEVICE Dev)
 
 /* SHAREDMALLOC needs contiguous allocations: at most APC_LEVEL (called with
  * the command fast mutex held or from the PASSIVE work item). */
-/* One serving pass (core aisp_svc: CMD or WORK role).  A refused enter means
- * another pass holds the ring/map token: skip; the core keeps "pending" and
- * the holder's exit re-queues the work item, so no request is lost. */
-static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Role)
+/* One serving pass (core aisp_svc: CMD or WORK role) over every host-served
+ * firmware ring: TERMINAL and SHAREDMALLOC, under the one token.  A refused
+ * enter means another pass holds it: skip; the core keeps "pending" and the
+ * holder's exit re-queues the work item, so no request is lost.  A request
+ * that cannot be served exits through aisp_svc_exit_failed (pending kept,
+ * bounded re-queue, then an explicit fault in the receipt). */
+static VOID ServiceRingsPass(PAISP_DEVICE Dev, uint32_t Role)
 {
     struct aisp_ring *r = &Dev->Boot.chans.ring[AISP_CHAN_SHAREDMALLOC];
     struct aisp_msg req, rsp;
+    BOOLEAN failed = FALSE;
     NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     if (!SvcEnter(Dev, Role))
         return;
+    ServiceTerminal(Dev);
     while (ReadSlot(Dev, r, r->cursor, &req) && aisp_t2h_pending(&req)) {
         struct aisp_sm_request sm;
-        if (aisp_sm_decode(&req, &sm) != AISP_OK)
+        if (aisp_sm_decode(&req, &sm) != AISP_OK) {
+            failed = TRUE;
             break;
+        }
         if (!sm.is_free) {
             UINT64 iova, size = (sm.size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
-            if (aisp_iova_alloc(&Dev->Dyn, size, 0, &iova) != AISP_OK || MapNewLocked(Dev, iova, size))
-                break; /* no reply: the waiting command times out and fails closed */
+            if (aisp_iova_alloc(&Dev->Dyn, size, 0, &iova) != AISP_OK || MapNewLocked(Dev, iova, size)) {
+                failed = TRUE; /* no reply yet: the request stays in the ring */
+                break;
+            }
             aisp_sm_malloc_reply(iova, 0, &rsp);
         } else {
             /* Asahi: the firmware keeps using "freed" surfaces; they stay
@@ -395,7 +404,17 @@ static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Role)
         WriteSlotAndRing(Dev, r, &rsp);
         aisp_ring_advance(r);
     }
-    SvcExit(Dev, Role);
+    if (!failed) {
+        SvcExit(Dev, Role);
+        return;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    uint32_t act = aisp_svc_exit_failed(&Dev->Svc, Role);
+    if (aisp_svc_faulted(&Dev->Svc))
+        Dev->SvcFaulted = TRUE; /* receipt AispSvcFaulted */
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    SvcQueue(Dev, act);
 }
 
 /* Send one command and wait for its acknowledgement (3 s, Asahi
@@ -426,8 +445,7 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev, AISP_SVC_CMD);
-        ServiceTerminal(Dev);
+        ServiceRingsPass(Dev, AISP_SVC_CMD);
         OpStall(Dev, 1000);
     }
     if (!NT_SUCCESS(status)) {
@@ -713,7 +731,8 @@ VOID AispHwServiceRings(PAISP_DEVICE Dev)
     UCHAR list[AISP_BUFX_HEADER_SIZE + AISP_BUFX_MAX_ENTRIES * AISP_BUFX_ENTRY_SIZE];
     KIRQL irql;
 
-    ServiceTerminal(Dev);
+    /* TERMINAL is served by the token-holding passes only (one owner, core
+     * aisp_svc); this DPC marks the service pending below. */
     while (ReadSlot(Dev, r, r->cursor, &req) && aisp_t2h_pending(&req)) {
         uint32_t count = 0;
         bool rendered = false;
@@ -804,7 +823,7 @@ static NTSTATUS SubmitBuffers(PAISP_DEVICE Dev)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev, AISP_SVC_CMD);
+        ServiceRingsPass(Dev, AISP_SVC_CMD);
         OpStall(Dev, 1000);
     }
     if (NT_SUCCESS(status))
@@ -839,7 +858,7 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     if (rc == AISP_OK) {
         /* WORK pass: skipped when another pass holds the token (pending stays,
          * that pass's exit re-queues); never waits, so it cannot deadlock. */
-        ServiceSharedMalloc(Dev, AISP_SVC_WORK);
+        ServiceRingsPass(Dev, AISP_SVC_WORK);
         if (aisp_stream_may_deliver(Dev->Stream))
             (void)SubmitBuffers(Dev);
     }

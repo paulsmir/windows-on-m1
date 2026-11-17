@@ -353,8 +353,16 @@ enum aisp_svc_phase {
 };
 enum aisp_svc_role { AISP_SVC_NONE = 0, AISP_SVC_CMD = 1, AISP_SVC_WORK = 2, AISP_SVC_HOST = 3 };
 #define AISP_SVC_QUEUE 1u /* action: queue the service work item */
+#define AISP_SVC_RETRY_MAX 3u /* failed serving passes re-queued before the session faults */
+/* The token covers every host-served firmware ring (SHAREDMALLOC and
+ * TERMINAL) plus the DMA map; a CMD/WORK pass serves both rings.  BUF_T2H has
+ * a single server (the DPC) and is not part of the token.  A pass that could
+ * not serve a request (allocation, map or decode failure) exits with
+ * aisp_svc_exit_failed: "pending" stays set and the work item is re-queued
+ * up to AISP_SVC_RETRY_MAX times, then the session is marked faulted (no
+ * silent stall: the glue records it and the stream fails visibly). */
 struct aisp_svc {
-    uint8_t phase, owner, pending, queued, wrun, leaked;
+    uint8_t phase, owner, pending, queued, wrun, leaked, retries, faulted;
 };
 void aisp_svc_init(struct aisp_svc *s);
 int aisp_svc_boot(struct aisp_svc *s);                     /* OFF -> RUN */
@@ -363,6 +371,8 @@ int aisp_svc_work_start(struct aisp_svc *s);               /* AISP_OK: serve; el
 void aisp_svc_work_end(struct aisp_svc *s);
 int aisp_svc_enter(struct aisp_svc *s, uint32_t role);     /* AISP_E_STATE: token busy / not allowed */
 uint32_t aisp_svc_exit(struct aisp_svc *s, uint32_t role); /* may return AISP_SVC_QUEUE */
+uint32_t aisp_svc_exit_failed(struct aisp_svc *s, uint32_t role); /* a request stayed unserved */
+bool aisp_svc_faulted(const struct aisp_svc *s);
 int aisp_svc_stop(struct aisp_svc *s);                     /* RUN -> QUIESCING; OFF: nothing to do */
 int aisp_svc_drain(struct aisp_svc *s);                    /* AISP_OK when nothing can run any more */
 void aisp_svc_timeout(struct aisp_svc *s);                 /* QUIESCING and busy -> WEDGED (leak) */

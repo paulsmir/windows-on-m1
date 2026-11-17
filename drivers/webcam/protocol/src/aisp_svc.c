@@ -7,7 +7,7 @@ void aisp_svc_init(struct aisp_svc *s)
     if (s) {
         s->phase = AISP_SVC_OFF;
         s->owner = AISP_SVC_NONE;
-        s->pending = s->queued = s->wrun = s->leaked = 0;
+        s->pending = s->queued = s->wrun = s->leaked = s->retries = s->faulted = 0;
     }
 }
 
@@ -24,6 +24,8 @@ int aisp_svc_boot(struct aisp_svc *s)
         return AISP_E_STATE; /* WEDGED never boots again (DMA leaked) */
     s->phase = AISP_SVC_RUN;
     s->pending = 0;
+    s->retries = 0;
+    s->faulted = 0;
     return AISP_OK;
 }
 
@@ -90,7 +92,28 @@ uint32_t aisp_svc_exit(struct aisp_svc *s, uint32_t role)
     if (!s || s->owner != role || role == AISP_SVC_NONE)
         return 0;
     s->owner = AISP_SVC_NONE;
+    if (role != AISP_SVC_HOST)
+        s->retries = 0; /* the rings were served to empty */
     return queue_if_pending(s); /* a request that arrived or was skipped meanwhile */
+}
+
+uint32_t aisp_svc_exit_failed(struct aisp_svc *s, uint32_t role)
+{
+    if (!s || s->owner != role || (role != AISP_SVC_CMD && role != AISP_SVC_WORK))
+        return 0;
+    s->owner = AISP_SVC_NONE;
+    s->pending = 1; /* the request is still in the ring */
+    if (s->retries >= AISP_SVC_RETRY_MAX) {
+        s->faulted = 1; /* explicit: the glue records it, nothing is silently lost */
+        return 0;
+    }
+    s->retries++;
+    return queue_if_pending(s);
+}
+
+bool aisp_svc_faulted(const struct aisp_svc *s)
+{
+    return s && s->faulted;
 }
 
 int aisp_svc_stop(struct aisp_svc *s)

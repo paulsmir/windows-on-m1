@@ -1118,12 +1118,15 @@ static void test_dart_map_precheck(void)
 struct world {
     struct aisp_svc s;
     uint8_t req, irq, dpc, wdone, freed, unmapped, ctx_freed, client, stream;
+    uint8_t treq, fail, dup; /* terminal request, failing pass, two terminal servers seen */
 };
 enum {
     W_FWREQ, W_IRQ, W_DPC, W_WSTART, W_WENTER, W_WEXIT, W_WEND, W_CENTER, W_CEXIT, W_HENTER, W_HEXIT,
     W_STOP, W_FLUSH, W_DRAIN, W_TIMEOUT, W_RELEASE, W_UNMAP, W_REMOVE, W_BOOT, W_ACQ, W_CSTOP, W_CONF,
-    W_CHSTART, W_COUNT
+    W_CHSTART, W_FWTERM, W_WENTER_F, W_CENTER_F, W_COUNT
 };
+/* legacy bits: 1 = fccc1c07 rules, 2 = DPC serves TERMINAL itself (b42e7f71),
+ * 4 = a failed pass exits like a served one (b42e7f71). */
 
 static uint32_t wkey(const struct world *w)
 {
@@ -1131,12 +1134,14 @@ static uint32_t wkey(const struct world *w)
     k = k * 4u + w->s.owner;
     k = k * 3u + w->stream;
     uint8_t bits[] = {w->s.pending, w->s.queued, w->s.wrun, w->s.leaked, w->req, w->irq, w->dpc,
-                      w->wdone, w->freed, w->unmapped, w->ctx_freed, w->client};
+                      w->wdone, w->freed, w->unmapped, w->ctx_freed, w->client, w->treq, w->fail, w->dup,
+                      w->s.faulted};
+    k = k * 4u + w->s.retries;
     for (size_t i = 0; i < sizeof(bits); i++)
         k = k * 2u + bits[i];
     return k;
 }
-#define WKEY_MAX (6u * 4u * 3u * 4096u)
+#define WKEY_MAX (6u * 4u * 3u * 65536u * 4u)
 
 /* Applies one event; returns 0 if it is not enabled in this state. */
 static int wstep(struct world *w, int ev, int legacy)
@@ -1160,6 +1165,11 @@ static int wstep(struct world *w, int ev, int legacy)
         if (!w->dpc)
             return 0;
         w->dpc = 0;
+        if ((legacy & 2) && w->treq) { /* b42e7f71: the DPC answered TERMINAL without the token */
+            if (s->owner == AISP_SVC_CMD || s->owner == AISP_SVC_WORK)
+                w->dup = 1;
+            w->treq = 0;
+        }
         (void)aisp_svc_dpc(s);
         return 1;
     case W_WSTART:
@@ -1172,20 +1182,37 @@ static int wstep(struct world *w, int ev, int legacy)
         if (!s->wrun || w->wdone || s->owner == AISP_SVC_WORK)
             return 0;
         if (aisp_svc_enter(s, AISP_SVC_WORK) == AISP_OK)
-            w->req = 0; /* served */
+            w->req = 0, w->treq = 0; /* served (both rings) */
         else {
             w->wdone = 1; /* skipped */
-            if (legacy)
+            if (legacy & 1)
                 s->pending = 0; /* fccc1c07: ServiceQueued already reset, nothing re-queues */
         }
+        return 1;
+    case W_WENTER_F: /* the pass enters but a request cannot be served */
+        if (!s->wrun || w->wdone || s->owner != AISP_SVC_NONE || !(w->req || w->treq))
+            return 0;
+        if (aisp_svc_enter(s, AISP_SVC_WORK) != AISP_OK)
+            return 0;
+        w->fail = 1;
+        return 1;
+    case W_CENTER_F:
+        if (s->owner != AISP_SVC_NONE || !(w->req || w->treq) || aisp_svc_enter(s, AISP_SVC_CMD) != AISP_OK)
+            return 0;
+        w->fail = 1;
+        return 1;
+    case W_FWTERM: /* firmware writes a TERMINAL log line */
+        if (w->treq || !(s->phase == AISP_SVC_RUN || s->phase == AISP_SVC_QUIESCING))
+            return 0;
+        w->treq = 1, w->irq = 1;
         return 1;
     case W_WEXIT:
         if (s->owner != AISP_SVC_WORK)
             return 0;
-        act = aisp_svc_exit(s, AISP_SVC_WORK);
-        if (legacy && (act & AISP_SVC_QUEUE))
+        act = (w->fail && !(legacy & 4)) ? aisp_svc_exit_failed(s, AISP_SVC_WORK) : aisp_svc_exit(s, AISP_SVC_WORK);
+        if ((legacy & 1) && (act & AISP_SVC_QUEUE))
             s->queued = 0;
-        w->wdone = 1;
+        w->wdone = 1, w->fail = 0;
         return 1;
     case W_WEND: /* the glue always attempts its pass when work_start said RUN */
         if (!s->wrun || s->owner == AISP_SVC_WORK || (!w->wdone && s->phase == AISP_SVC_RUN))
@@ -1196,13 +1223,16 @@ static int wstep(struct world *w, int ev, int legacy)
         if (s->owner != AISP_SVC_NONE || aisp_svc_enter(s, AISP_SVC_CMD) != AISP_OK)
             return 0;
         w->req = 0;
+        if (!(legacy & 2))
+            w->treq = 0; /* b42e7f71's command loop also served TERMINAL, outside the token */
         return 1;
     case W_CEXIT:
         if (s->owner != AISP_SVC_CMD)
             return 0;
-        act = aisp_svc_exit(s, AISP_SVC_CMD);
-        if (legacy && (act & AISP_SVC_QUEUE))
+        act = (w->fail && !(legacy & 4)) ? aisp_svc_exit_failed(s, AISP_SVC_CMD) : aisp_svc_exit(s, AISP_SVC_CMD);
+        if ((legacy & 1) && (act & AISP_SVC_QUEUE))
             s->queued = 0;
+        w->fail = 0;
         return 1;
     case W_HENTER:
         return s->owner == AISP_SVC_NONE && aisp_svc_enter(s, AISP_SVC_HOST) == AISP_OK;
@@ -1210,7 +1240,7 @@ static int wstep(struct world *w, int ev, int legacy)
         if (s->owner != AISP_SVC_HOST)
             return 0;
         act = aisp_svc_exit(s, AISP_SVC_HOST);
-        if (legacy && (act & AISP_SVC_QUEUE))
+        if ((legacy & 1) && (act & AISP_SVC_QUEUE))
             s->queued = 0;
         return 1;
     case W_STOP: /* also the privacy stop: the channel stops with the stream */
@@ -1244,12 +1274,12 @@ static int wstep(struct world *w, int ev, int legacy)
             return 0;
         if (aisp_svc_release(s) != AISP_OK)
             return 0;
-        w->freed = 1, w->req = 0; /* firmware halted, DMA freed */
+        w->freed = 1, w->req = 0, w->treq = 0; /* firmware halted, DMA freed */
         return 1;
     case W_UNMAP:
         if (w->unmapped || !(s->phase == AISP_SVC_OFF || s->phase == AISP_SVC_WEDGED))
             return 0;
-        if (legacy || aisp_svc_may_unmap(s)) {
+        if ((legacy & 1) || aisp_svc_may_unmap(s)) {
             w->unmapped = 1;
             return 1;
         }
@@ -1257,7 +1287,7 @@ static int wstep(struct world *w, int ev, int legacy)
     case W_REMOVE:
         if (w->ctx_freed || !(s->phase == AISP_SVC_OFF || s->phase == AISP_SVC_WEDGED))
             return 0;
-        if (aisp_svc_remove(s) == AISP_OK || legacy)
+        if (aisp_svc_remove(s) == AISP_OK || (legacy & 1))
             w->ctx_freed = 1;
         return 1;
     case W_BOOT:
@@ -1299,11 +1329,12 @@ static int wcheck(const struct world *w)
     /* I1 no lost wakeup: a request while running is covered by an interrupt,
      * a DPC, a queued item, a work item that has not passed yet, or a pass in
      * progress that will re-queue on exit. */
-    if (s->phase == AISP_SVC_RUN && w->req &&
-        !(w->irq || w->dpc || s->queued || (s->wrun && !w->wdone) || (s->owner != AISP_SVC_NONE && s->pending)))
+    if (s->phase == AISP_SVC_RUN && (w->req || w->treq) && !s->faulted &&
+        !(w->irq || w->dpc || s->queued || (s->wrun && !w->wdone) || (s->owner != AISP_SVC_NONE && s->pending) ||
+          (s->owner != AISP_SVC_NONE && w->fail)))
         v |= 1;
-    /* I2 single pass: encoded by one owner; a serving pass never coexists with another. */
-    if (s->owner > AISP_SVC_HOST)
+    /* I2 single server per ring: one token owner; TERMINAL never answered beside a pass. */
+    if (s->owner > AISP_SVC_HOST || w->dup)
         v |= 2;
     /* I3 nothing freed/unmapped while the work item or the DPC can run. */
     if ((w->freed || w->unmapped || w->ctx_freed) && (s->queued || s->wrun || w->dpc || s->owner != AISP_SVC_NONE))
@@ -1359,6 +1390,10 @@ static void test_svc_model(void)
      * work item (I3): the model detects both reviewed defects. */
     CHECK(svc_bfs(1, &n, &v) == 0);
     CHECK((v & 1) && (v & 4));
+    /* b42e7f71: the DPC answering TERMINAL beside a pass (two servers) and a
+     * failed pass exiting like a served one (silent stall) are both found. */
+    CHECK(svc_bfs(2, &n, &v) == 0 && (v & 2));
+    CHECK(svc_bfs(4, &n, &v) == 0 && (v & 1));
 
     /* Direct contract checks. */
     struct aisp_svc s;
@@ -1378,6 +1413,21 @@ static void test_svc_model(void)
     aisp_svc_timeout(&s);
     CHECK(s.phase == AISP_SVC_WEDGED && !aisp_svc_may_unmap(&s) && aisp_svc_boot(&s) == AISP_E_STATE);
     CHECK(aisp_svc_remove(&s) == AISP_E_STATE); /* leak the context under the live item */
+
+    /* Failed passes: re-queued AISP_SVC_RETRY_MAX times, then an explicit fault. */
+    aisp_svc_init(&s);
+    CHECK(aisp_svc_boot(&s) == AISP_OK);
+    for (uint32_t i = 0; i < AISP_SVC_RETRY_MAX; i++) {
+        CHECK(aisp_svc_enter(&s, AISP_SVC_CMD) == AISP_OK);
+        CHECK(aisp_svc_exit_failed(&s, AISP_SVC_CMD) == AISP_SVC_QUEUE && s.pending && !aisp_svc_faulted(&s));
+        CHECK(aisp_svc_work_start(&s) == AISP_OK);
+        aisp_svc_work_end(&s);
+    }
+    CHECK(aisp_svc_enter(&s, AISP_SVC_CMD) == AISP_OK);
+    CHECK(aisp_svc_exit_failed(&s, AISP_SVC_CMD) == 0 && aisp_svc_faulted(&s) && s.pending);
+    CHECK(aisp_svc_enter(&s, AISP_SVC_HOST) == AISP_OK && aisp_svc_exit_failed(&s, AISP_SVC_HOST) == 0); /* HOST never fails a serve */
+    CHECK(s.owner == AISP_SVC_HOST && aisp_svc_exit(&s, AISP_SVC_HOST) == AISP_SVC_QUEUE); /* pending still set */
+    CHECK(aisp_svc_enter(&s, AISP_SVC_CMD) == AISP_OK && aisp_svc_exit(&s, AISP_SVC_CMD) == 0 && s.retries == 0);
 }
 
 /* Measured J313 ADT (recorded EXP2417/EXP2426 blobs, read by tools/aisp_e0_adt.py):

@@ -109,6 +109,7 @@ typedef struct _AISP_DEVICE {
     PIO_WORKITEM ServiceWork; /* PASSIVE: SHAREDMALLOC + buffer resubmission */
     struct aisp_svc Svc;      /* core service/teardown model: ring+map token, work item, phase */
     KSPIN_LOCK SvcLock;       /* guards Svc; every aisp_svc_* call is made under it */
+    BOOLEAN SvcFaulted;       /* receipt: a ring request stayed unserved after the retries */
     volatile LONG Halting;    /* mirror of "not RUN" for the ISR (no lock at DIRQL): acks only */
     KMUTEX StateLock;         /* serializes start/stop/power/PnP paths (PASSIVE) */
     PIO_WORKITEM ResumeWork;  /* D0 restart off the power IRP (second review R2) */

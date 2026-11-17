@@ -152,6 +152,7 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
+    PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
     ZwClose(key);
 }
 
