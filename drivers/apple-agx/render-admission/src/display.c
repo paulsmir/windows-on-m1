@@ -1374,6 +1374,12 @@ AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(
   DXGKARG_SETVIDPNSOURCEADDRESS legacy;
   NTSTATUS status;
 
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a review finding 1: an external source flips through here too. */
+  if (context != NULL && Args != NULL && Args->VidPnSourceId != 0 &&
+      AdmissionDisplayMultiTarget(context))
+    return AdmissionDisplayExternalSet3(context, Args);
+#endif
   /* S2: two planes only while Wom1MpoTwoPlanes is effective; otherwise
    * everything below is unchanged. */
   if (context != NULL && Args != NULL &&
