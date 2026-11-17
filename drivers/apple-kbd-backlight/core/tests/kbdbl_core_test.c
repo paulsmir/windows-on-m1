@@ -561,6 +561,88 @@ static void test_state_sequences(void)
     CHECK(kbdbl_effective_level(&s, &c) == 122);
 }
 
+/* S0-idle power reference (WdfDeviceStopIdle/ResumeIdle) decided under the
+ * lock, called outside it.  Model: two racing callers; the framework count
+ * (StopIdle successes - ResumeIdle) must never go negative and must end equal
+ * to "light wanted". */
+static void test_power_ref(void)
+{
+    struct kbdbl_power_ref r;
+    int count = 0, a, b;
+
+    memset(&r, 0, sizeof(r));
+    /* Plain cycle. */
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_ACQUIRE);
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_NONE);   /* in flight */
+    CHECK(kbdbl_power_ref_acquired(&r, 1) == 1);                  /* re-decide */
+    count++;
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_NONE);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_RELEASE);
+    count--;
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_NONE);
+    CHECK(count == 0);
+
+    /* The race: A decides ACQUIRE and is preempted before StopIdle; B now
+     * wants no light.  B must not release (that ResumeIdle would precede the
+     * StopIdle it balances); A releases after its StopIdle returns. */
+    a = kbdbl_power_ref_decide(&r, 1, 0);
+    CHECK(a == KBDBL_PREF_ACQUIRE);
+    b = kbdbl_power_ref_decide(&r, 0, 0);
+    CHECK(b == KBDBL_PREF_NONE);
+    count++;                                   /* A's StopIdle succeeds */
+    CHECK(kbdbl_power_ref_acquired(&r, 1) == 1);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_RELEASE);
+    count--;
+    CHECK(count == 0 && !r.holding && !r.acquiring);
+
+    /* StopIdle failure: no reference held, nothing to release. */
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_ACQUIRE);
+    CHECK(kbdbl_power_ref_acquired(&r, 0) == 1);
+    CHECK(!r.holding);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_NONE);
+
+    /* A hardware fault only blocks taking a new reference (as before). */
+    CHECK(kbdbl_power_ref_decide(&r, 1, 1) == KBDBL_PREF_NONE);
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_ACQUIRE);
+    CHECK(kbdbl_power_ref_acquired(&r, 1) == 1);
+    CHECK(kbdbl_power_ref_decide(&r, 1, 1) == KBDBL_PREF_NONE);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 1) == KBDBL_PREF_RELEASE);
+    CHECK(!r.holding);
+
+    /* Cleanup with nothing in flight releases exactly a held reference. */
+    CHECK(kbdbl_power_ref_decide(&r, 1, 0) == KBDBL_PREF_ACQUIRE);
+    CHECK(kbdbl_power_ref_acquired(&r, 1) == 1);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_RELEASE);
+    CHECK(kbdbl_power_ref_decide(&r, 0, 0) == KBDBL_PREF_NONE);
+
+    /* Exhaustive two-caller interleavings of decide/call/complete for every
+     * pair of wanted values: count stays in 0..1 and converges. */
+    for (a = 0; a < 2; a++) {
+        for (b = 0; b < 2; b++) {
+            int wanted_after = b, act_a, act_b, k;
+            memset(&r, 0, sizeof(r));
+            count = 0;
+            act_a = kbdbl_power_ref_decide(&r, a, 0);
+            act_b = kbdbl_power_ref_decide(&r, b, 0);
+            /* B's call runs before A's (worst order). */
+            if (act_b == KBDBL_PREF_RELEASE) count--;
+            CHECK(count >= 0);
+            if (act_b == KBDBL_PREF_ACQUIRE) { count++; (void)kbdbl_power_ref_acquired(&r, 1); }
+            if (act_a == KBDBL_PREF_ACQUIRE) { count++; (void)kbdbl_power_ref_acquired(&r, 1); }
+            if (act_a == KBDBL_PREF_RELEASE) count--;
+            CHECK(count >= 0);
+            for (k = 0; k < 4; k++) {          /* re-decide loop */
+                int act = kbdbl_power_ref_decide(&r, wanted_after, 0);
+                if (act == KBDBL_PREF_ACQUIRE) { count++; (void)kbdbl_power_ref_acquired(&r, 1); }
+                else if (act == KBDBL_PREF_RELEASE) count--;
+                else break;
+                CHECK(count >= 0);
+            }
+            CHECK(count == wanted_after && r.holding == wanted_after);
+        }
+    }
+}
+
 int main(void)
 {
     test_config();
@@ -576,6 +658,7 @@ int main(void)
     test_user_level_select();
     test_level_properties();
     test_state_sequences();
+    test_power_ref();
     if (failures) {
         fprintf(stderr, "kbdbl_core_test: %d failure(s)\n", failures);
         return 1;

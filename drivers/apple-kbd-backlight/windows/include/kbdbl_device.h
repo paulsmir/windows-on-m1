@@ -36,7 +36,7 @@ typedef struct _KBDBL_DEVICE_CONTEXT {
     BOOLEAN OutputEnable;           /* 0 = read-only bring-up: no PWM writes */
     BOOLEAN ObservedValid;          /* registers read at the last D0 entry */
     ULONG ObservedControl, ObservedOff, ObservedOn;
-    BOOLEAN HoldingPowerReference;  /* WdfDeviceStopIdle outstanding */
+    struct kbdbl_power_ref PowerRef;  /* WdfDeviceStopIdle outstanding (core) */
     BOOLEAN ActivitySourceSeen;     /* idle policy armed */
     BOOLEAN PersistPending;
 

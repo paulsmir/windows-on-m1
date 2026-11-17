@@ -212,6 +212,27 @@ uint32_t kbdbl_user_level_select(int service_present, uint32_t service_value,
                                  int device_present, uint32_t device_value,
                                  int *migrate);
 
+/* S0-idle power reference (WdfDeviceStopIdle/ResumeIdle).  The decision is
+ * taken under the driver's lock and the framework call is made outside it.
+ * While an acquire is in flight no release is decided, so a ResumeIdle can
+ * never precede the StopIdle it balances; the acquirer re-decides after its
+ * StopIdle returns.  A hardware fault only blocks a new acquire. */
+struct kbdbl_power_ref {
+    int holding;              /* a StopIdle is (or is being) taken */
+    int acquiring;            /* StopIdle decided, not yet returned */
+};
+
+enum {
+    KBDBL_PREF_NONE = 0,
+    KBDBL_PREF_ACQUIRE = 1,   /* call WdfDeviceStopIdle(FALSE) */
+    KBDBL_PREF_RELEASE = 2    /* call WdfDeviceResumeIdle */
+};
+
+int kbdbl_power_ref_decide(struct kbdbl_power_ref *ref, int wanted, int fault);
+
+/* After StopIdle returned; success = NT_SUCCESS.  Returns 1: re-decide. */
+int kbdbl_power_ref_acquired(struct kbdbl_power_ref *ref, int success);
+
 /* Hotkey / IOCTL step: +delta or -delta, clamped; returns new user level.
  * Steps follow a 16-step ladder so repeated presses reach 0 and 255. */
 uint32_t kbdbl_step_level(uint32_t level, int direction);

@@ -223,6 +223,32 @@ uint32_t kbdbl_user_level_select(int service_present, uint32_t service_value,
     return KBDBL_LEVEL_MAX + 1u;
 }
 
+int kbdbl_power_ref_decide(struct kbdbl_power_ref *ref, int wanted, int fault)
+{
+    if (!ref || ref->acquiring)
+        return KBDBL_PREF_NONE;
+    if (wanted && !ref->holding && !fault) {
+        ref->holding = 1;
+        ref->acquiring = 1;
+        return KBDBL_PREF_ACQUIRE;
+    }
+    if (!wanted && ref->holding) {
+        ref->holding = 0;
+        return KBDBL_PREF_RELEASE;
+    }
+    return KBDBL_PREF_NONE;
+}
+
+int kbdbl_power_ref_acquired(struct kbdbl_power_ref *ref, int success)
+{
+    if (!ref)
+        return 0;
+    ref->acquiring = 0;
+    if (!success)
+        ref->holding = 0;
+    return 1;
+}
+
 /* 0,1 then roughly geometric up to 255: 17 entries, 16 steps. */
 static const uint8_t kbdbl_ladder[] = {
     0, 1, 2, 4, 6, 9, 13, 18, 25, 35, 48, 66, 90, 122, 160, 205, 255

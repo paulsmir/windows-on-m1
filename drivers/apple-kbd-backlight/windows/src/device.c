@@ -82,40 +82,40 @@ static VOID KbdblStopLocked(PKBDBL_DEVICE_CONTEXT Context)
 }
 
 /* Hold the device in D0 while any light is wanted; release otherwise.
- * Called without the lock: WdfDeviceStopIdle may start a D0 transition. */
+ * Called without the lock: WdfDeviceStopIdle may start a D0 transition.
+ * The decision is made under the lock by kbdbl_power_ref_decide, which never
+ * releases while an acquire is in flight; the acquirer re-decides after its
+ * StopIdle returns, so ResumeIdle never precedes the StopIdle it balances
+ * when VHF, IOCTL, timer and display callbacks race.  <= DISPATCH_LEVEL. */
 VOID KbdblUpdatePowerReference(PKBDBL_DEVICE_CONTEXT Context)
 {
     struct kbdbl_state wanted;
     WDFSPINLOCK lock = Context->Lock;
-    BOOLEAN acquire = FALSE, release = FALSE;
     NTSTATUS status;
+    int action, pass;
 
     if (!Context->OutputEnable)
         return;                 /* read-only: no S0 idle, device stays in D0 */
-    WdfSpinLockAcquire(lock);
-    wanted = Context->State;
-    wanted.in_d0 = 1;
-    if (kbdbl_effective_level(&wanted, &Context->Config) != 0) {
-        if (!Context->HoldingPowerReference && !Context->HardwareFault) {
-            Context->HoldingPowerReference = TRUE;
-            acquire = TRUE;
-        }
-    } else if (Context->HoldingPowerReference) {
-        Context->HoldingPowerReference = FALSE;
-        release = TRUE;
-    }
-    WdfSpinLockRelease(lock);
+    for (pass = 0; pass < 8; pass++) {
+        WdfSpinLockAcquire(lock);
+        wanted = Context->State;
+        wanted.in_d0 = 1;
+        action = kbdbl_power_ref_decide(&Context->PowerRef,
+            kbdbl_effective_level(&wanted, &Context->Config) != 0,
+            Context->HardwareFault);
+        WdfSpinLockRelease(lock);
 
-    if (acquire) {
-        status = WdfDeviceStopIdle(Context->Device, FALSE);
-        if (!NT_SUCCESS(status)) {
+        if (action == KBDBL_PREF_ACQUIRE) {
+            status = WdfDeviceStopIdle(Context->Device, FALSE);
             WdfSpinLockAcquire(lock);
-            Context->HoldingPowerReference = FALSE;
+            (VOID)kbdbl_power_ref_acquired(&Context->PowerRef, NT_SUCCESS(status));
             WdfSpinLockRelease(lock);
+            continue;           /* the wanted state may have changed meanwhile */
         }
+        if (action == KBDBL_PREF_RELEASE)
+            WdfDeviceResumeIdle(Context->Device);
+        break;
     }
-    if (release)
-        WdfDeviceResumeIdle(Context->Device);
 }
 
 VOID KbdblSchedulePersist(PKBDBL_DEVICE_CONTEXT Context)
@@ -622,6 +622,7 @@ NTSTATUS KbdblEvtSelfManagedIoInit(WDFDEVICE Device)
 VOID KbdblEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PKBDBL_DEVICE_CONTEXT context = KbdblGetContext(Device);
+    BOOLEAN release;
 
     /* Non-paged: takes the spin lock. */
     WdfTimerStop(context->IdleTimer, TRUE);
@@ -630,10 +631,13 @@ VOID KbdblEvtSelfManagedIoCleanup(WDFDEVICE Device)
         context->DisplayCallback = NULL;
     }
     KbdblLampArrayStop(context);
-    if (context->HoldingPowerReference) {
-        context->HoldingPowerReference = FALSE;
+    /* Timer, display callback and VHF are stopped; the queue is purged at
+     * removal.  Release a held reference through the same decision. */
+    WdfSpinLockAcquire(context->Lock);
+    release = kbdbl_power_ref_decide(&context->PowerRef, 0, 0) == KBDBL_PREF_RELEASE;
+    WdfSpinLockRelease(context->Lock);
+    if (release)
         WdfDeviceResumeIdle(Device);
-    }
 }
 
 VOID KbdblEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
