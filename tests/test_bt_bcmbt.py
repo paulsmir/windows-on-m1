@@ -106,6 +106,16 @@ class Stager(unittest.TestCase):
         self.assertNotIn("BdAddr -PropertyType", bare)
         self.assertNotIn("CalBlob -PropertyType", bare)
         self.assertIn("Name Board -PropertyType String -Value 'shikoku'", bare)
+        # posted window: removed unless explicitly given (EXP2579 fail-closed gate)
+        self.assertIn("Remove-ItemProperty -Path $k -Name $n", bare)
+        self.assertNotIn("PostedBarWindowBase -PropertyType", bare)
+        win = st.stage_script({"board": b"shikoku"}, 3, (0x100000, 0x3FF00000), st.posted_window("0xC0000000:0x1000000"))
+        self.assertIn("PostedBarWindowBase -PropertyType DWord -Value 3221225472", win)
+        self.assertIn("PostedBarWindowLength -PropertyType DWord -Value 16777216", win)
+        self.assertIsNone(st.posted_window(""))
+        for bad in ("0xC0000000", "0xFFFF0000:0x20000", "x:y"):
+            with self.assertRaises(st.StageError):
+                st.posted_window(bad)
 
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}

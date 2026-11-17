@@ -47,6 +47,23 @@ FW_SHA = os.environ.get("BT_FW_SHA256", "dedccf08310d709f27a98311fbe27c1042927ac
 PTB_NAME = os.environ.get("BT_PTB_NAME", "BCM4378B1_FinalV0_PCIE_macOS_Shikoku_OS_USI_K_R_20200902.ptb")
 PTB_SHA = os.environ.get("BT_PTB_SHA256", "01f059c62863ab3b2a1a85712451e67b2d921864d0f85529c1de664734c11645")
 CAL_MAX = 64 * 1024
+# The guest-physical window m1n1 forwards as POSTED writes (WOM1_WIFI_PCIE_BAR_TRAP or
+# _BAR_RO).  No default on purpose: set it only for an m1n1 build whose trap/read-only
+# window is known to cover fn1's BARs; without it AppleBcmBt issues no BAR write (EXP2579).
+POSTED_BAR_WINDOW = os.environ.get("BT_POSTED_BAR_WINDOW", "")
+
+
+def posted_window(text: str = None) -> tuple[int, int] | None:
+    text = POSTED_BAR_WINDOW if text is None else text
+    if not text:
+        return None
+    try:
+        base, size = (int(x, 0) for x in text.split(":"))
+    except ValueError:
+        raise StageError("BT_POSTED_BAR_WINDOW must be base:size")
+    if size <= 0 or base < 0 or base + size > 1 << 32:
+        raise StageError("BT_POSTED_BAR_WINDOW outside 32-bit space")
+    return base, size
 
 
 class StageError(Exception):
@@ -102,7 +119,8 @@ def _bytes(name: str, data: bytes) -> list[str]:
             f"New-ItemProperty -Path $k -Name {name} -PropertyType Binary -Value $v -Force | Out-Null"]
 
 
-def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int]) -> str:
+def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
+                 posted: tuple[int, int] | None = None) -> str:
     """PowerShell for the guest; it travels on ssh stdin only.  The guest prints lengths
     and booleans, never values."""
     if not 1 <= stage <= 6:
@@ -122,6 +140,11 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int]) -> st
              f"New-ItemProperty -Path $k -Name PtbPath -PropertyType String -Value '\\??\\{ptb}' -Force | Out-Null"]
     lines += _bytes("FirmwareSha256", bytes.fromhex(FW_SHA))
     lines += _bytes("PtbSha256", bytes.fromhex(PTB_SHA))
+    if posted is not None:
+        lines += [f"New-ItemProperty -Path $k -Name PostedBarWindowBase -PropertyType DWord -Value {posted[0]} -Force | Out-Null",
+                  f"New-ItemProperty -Path $k -Name PostedBarWindowLength -PropertyType DWord -Value {posted[1]} -Force | Out-Null"]
+    else:
+        lines += ["foreach ($n in 'PostedBarWindowBase','PostedBarWindowLength') { Remove-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue }"]
     if "bdaddr" in d:   # stages <= 4 never read them; --no-secrets omits them
         lines += _bytes("BdAddr", d["bdaddr"])
         lines += _bytes("CalBlob", d["cal"])
@@ -174,7 +197,7 @@ def main(argv=None) -> int:
             board = a.board.encode()
             if not board.isalnum():
                 raise StageError("board must be alphanumeric")
-            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window()), 60).strip())
+            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window()), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":
@@ -183,7 +206,7 @@ def main(argv=None) -> int:
                 print("BT_SECRET_IN", h)
             return 1 if hits else 0
         if a.cmd == "stage":
-            print(wms.guest(stage_script(d, a.stage, wms.dma_window()), 60).strip())
+            print(wms.guest(stage_script(d, a.stage, wms.dma_window(), posted_window()), 60).strip())
             return 0
         print(wms.guest(CLEAR_SCRIPT, 60).strip())
         return 0

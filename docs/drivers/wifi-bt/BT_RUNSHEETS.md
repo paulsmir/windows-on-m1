@@ -204,3 +204,74 @@ Ask to the Wi-Fi/m1n1 line (no change requested yet): with `WOM1_WIFI_PCIE_BAR_T
 does `hv_pa_rw` do when the device does not complete a read (completion timeout): does the
 vCPU stall in EL2, and is there a CTO/abort counter to print?  The bench PC sample showing
 the vCPU in EL2 inside `hv_apcie_bar_hook` would answer it.
+
+---
+
+## EXP2579 evidence round 2 (architect, 2026-11-17) — B3 BLOCKED on m1n1
+
+Bench evidence: no guest PC samples; m1n1 printed no BAR line for fn1 (only "APCIE guest
+marker fn1 0x00"), no SError, no DART or link change, HV abort/IRQ rates normal; CPU 4 at
+86–100 %, CPU 5 at 100 % until the end; `pnputil /remove-device` hung too → guest restart.
+
+### Driver fix (commit below, 0.0.3.0, not built)
+
+1. **Posted-write gate (fail closed).**  `bcmbt_bar_posted_ok` (host-tested): AppleBcmBt
+   issues **no BAR write** unless the service Parameters `PostedBarWindowBase/Length`
+   declare the window m1n1 forwards posted AND both fn1 BARs lie entirely inside it.
+   Otherwise Stage ≥ 3 fails at once with `BtFailStep` 5 and receipt `PostedBarGate`
+   (−7 no window, −4 BAR outside) — no hang.  `BtWr` itself refuses while the gate is
+   closed.  `bt_param_stage.py` stages the window only from `BT_POSTED_BAR_WINDOW`
+   (no default) and removes it otherwise.
+2. **Real defect found while proving the bound:** the wait verdict used 0 for both "keep
+   waiting" and "reached" (`BCMBT_OK` == 0), so `BtWait` would have ignored a successful
+   boot and failed every B3 at 5 s.  Now `BCMBT_WAIT_MORE` 0 / `BCMBT_WAIT_REACHED` 1; a
+   host test models the driver's wait loop (chip boots at 7 ms → reached at 7 ms) and the
+   old semantics fail it.
+3. **Every software wait is bounded** (host test `test_waits_bounded`: every register value,
+   including all-ones, ends the boot and RTI waits by their deadline).  Inventory of the
+   D0Entry path: `BtWait` (5 s / 1 s by interrupt time, 1 ms sleeps), `BtControl` (1 s),
+   `BtHciSync` (5 s), `BootPoll=1` Status wait (5 s), `BtFindCap` (48 steps), file and
+   registry reads (sized).  No spin under the spinlock, no WDF wait, no retry on a fixed
+   read value, no DPC or timer before Stage 6 — the driver had **no second thread** in B3.
+4. **Why two CPUs and why remove hung (not fixable in software).**  The missing `BootMs`
+   receipt and the bounded waits mean one BAR access never completed: the vCPU issuing it
+   is stalled in the bus access (in hardware, or in EL2 if the access was trapped), which
+   shows as 100 %.  The second busy CPU is outside the driver (no second driver thread
+   existed): most likely a Windows thread waiting for the stalled CPU (IPI / TLB
+   shootdown), unconfirmed without PCs.  PnP serialises remove behind the unfinished
+   D0Entry, so remove cannot complete while the start is stuck in a bus access — the only
+   safe fix is never to issue the access without the posted contract (item 1).
+
+### Ask to the Wi-Fi/m1n1 line (owner of the posted-write path)
+
+Source facts: in m1n1 257d408e (image 609a98bc) and 06208733, `map_apcie_ecam` sets up the
+BAR handling over guest `bus` .. `bus + APCIE_GUEST_BAR_SIZE` (0x1000000), with
+`WOM1_WIFI_PCIE_BAR_TRAP=1` as one `hv_map_hook` over that whole window; the hook does not
+print per access (only 06208733 prints totals at reset), so "no BAR line for fn1" does not
+by itself show fn1 was outside.  Mu `PCI1._CRS` hands Windows guest 0xC0000000–0xC0FFFFFF.
+
+Requested:
+1. From the EXP2579 launch log: the line `HV: APCIE BAR window trap-forwarded guest 0x… ->
+   phys 0x… size 0x…` (or the read-only variant), and the launch env values
+   `WOM1_WIFI_PCIE_BAR_TRAP` / `_BAR_RO`.  If the line says guest 0xC0000000 size 0x1000000,
+   fn1 was covered and the stall is a trapped access (→ item 3); if the line is missing,
+   fn1 (and fn0) ran on plain `map_hw` non-posted (→ item 2).
+2. If not covered: extend the posted path (trap or option-D read-only stage 2, same as fn0)
+   to fn1's BARs.  Exact guest-physical ranges: fn1 BAR0 (0x8000 = 32 KiB) and BAR2
+   (0x400000 = 4 MiB) as assigned by Windows — all inside guest 0xC0000000–0xC0FFFFFF.  The
+   addresses are not measured yet: read them now from the bench guest (Device Manager
+   resources, or `Get-PnpDeviceProperty -InstanceId <fn1> DEVPKEY_Device_…` / the
+   0.0.3.0 receipts `Bar0Start`/`Bar2Start`).  Simplest contract: the whole 16 MiB window
+   (it holds fn0 and fn1).
+3. If covered: what `hv_pa_rw` does when the device never completes a read
+   (completion timeout): stall in EL2?  A per-window counter of started/finished accesses,
+   printed by the proxy on demand, would turn the next hang into a measurement.
+
+Expected fn1 access counts for the B3 retry (0.0.3.0): writes — 7 firmware-load
+(3 BAR0, 3 BAR2, 1 BAR0 doorbell) + 1 RTI1 + 6 RTI2 = **14 writes**; reads — with
+`BootPoll` 1, **0 BAR reads** until config Status bit 3 is set, then ≤ 1 per ms for the
+bootstage/RTI waits (≤ 2 per ms during RTI, bounded by 5 s + 2 × 1 s); B2 adds 224 OTP byte
+reads + 2 dword reads.
+
+**Status: B3 BLOCKED** until (1) is answered and, if needed, (2) exists.  The retry then
+runs 0.0.3.0 with `BT_POSTED_BAR_WINDOW` set to the window m1n1 reports, `BootPoll` 1.

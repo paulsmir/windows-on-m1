@@ -63,7 +63,7 @@ int bcmbt_wait_bootstage(uint32_t bootstage, uint32_t elapsed_ms)
     /* Linux waits for any change, then demands 2.  Stage 1 is passed through on the
      * way; any other non-zero value that is not 1 or 2 is a failure. */
     if (bootstage == BCMBT_BOOTSTAGE_RUNNING)
-        return BCMBT_OK;
+        return BCMBT_WAIT_REACHED;
     if (bootstage > BCMBT_BOOTSTAGE_RUNNING)
         return BCMBT_E_PROTO;
     return elapsed_ms >= BCMBT_BOOT_TIMEOUT_MS ? BCMBT_E_TIMEOUT : 0;
@@ -72,7 +72,7 @@ int bcmbt_wait_bootstage(uint32_t bootstage, uint32_t elapsed_ms)
 int bcmbt_wait_rti(uint32_t rti, uint32_t want, uint32_t elapsed_ms)
 {
     if (rti == want)
-        return BCMBT_OK;
+        return BCMBT_WAIT_REACHED;
     if (rti > BCMBT_RTI_MAX_OK || rti > want)
         return BCMBT_E_PROTO;
     return elapsed_ms >= BCMBT_TIMEOUT_MS ? BCMBT_E_TIMEOUT : 0;
@@ -170,4 +170,21 @@ int bcmbt_bdaddr_decide(const bcmbt_chip *c, const uint8_t *ret, size_t ret_len,
         return n;
     *cmd_len = n;
     return 1;
+}
+
+static int inside(uint64_t b, uint64_t l, uint64_t a, uint64_t n)
+{
+    return n != 0 && a >= b && a - b <= l && n <= l - (a - b);
+}
+
+int bcmbt_bar_posted_ok(uint64_t win_base, uint64_t win_len, uint64_t bar0, uint64_t bar0_len,
+                        uint64_t bar2, uint64_t bar2_len)
+{
+    if (win_len == 0)
+        return BCMBT_E_NOENT;
+    if (win_base + win_len < win_base)
+        return BCMBT_E_INVAL;
+    if (!inside(win_base, win_len, bar0, bar0_len) || !inside(win_base, win_len, bar2, bar2_len))
+        return BCMBT_E_DMA;
+    return BCMBT_OK;
 }

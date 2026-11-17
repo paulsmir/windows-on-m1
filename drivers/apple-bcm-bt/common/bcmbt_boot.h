@@ -34,8 +34,12 @@ int bcmbt_rti1_writes(bcmbt_mmio_write out[BCMBT_MAX_WRITES]);
 int bcmbt_rti2_writes(const bcmbt_chip *c, uint64_t ctx_dma, bcmbt_mmio_write out[BCMBT_MAX_WRITES]);
 
 /* Wait verdicts (polled or interrupt driven alike):
- * 0 = keep waiting, BCMBT_OK = reached, BCMBT_E_PROTO = changed to a wrong value,
- * BCMBT_E_TIMEOUT = deadline passed. */
+ * BCMBT_WAIT_MORE (0) = keep waiting, BCMBT_WAIT_REACHED (1) = reached,
+ * BCMBT_E_PROTO = changed to a wrong value, BCMBT_E_TIMEOUT = deadline passed.
+ * (0.0.1.0-0.0.2.0 returned BCMBT_OK == 0 for "reached": indistinguishable from "keep
+ * waiting", so every successful boot would have timed out.) */
+#define BCMBT_WAIT_MORE    0
+#define BCMBT_WAIT_REACHED 1
 int bcmbt_wait_bootstage(uint32_t bootstage, uint32_t elapsed_ms);
 int bcmbt_wait_rti(uint32_t rti, uint32_t want, uint32_t elapsed_ms);
 
@@ -79,5 +83,15 @@ int bcmbt_setup_cmd(const bcmbt_setup_plan *p, size_t i, uint8_t *out, size_t ca
 int bcmbt_bdaddr_decide(const bcmbt_chip *c, const uint8_t *ret, size_t ret_len,
                         const uint8_t *adt_addr /* NULL when none */,
                         uint8_t *cmd, size_t cap, int *cmd_len);
+
+/* Posted-write contract gate.  On this platform a BAR write must reach the device as a
+ * posted write; Windows maps BARs non-posted, so only a hypervisor window that forwards
+ * writes posted makes them safe (m1n1 WOM1_WIFI_PCIE_BAR_TRAP / _BAR_RO).  A non-posted
+ * write can stall the CPU in hardware, where no driver timeout can recover (EXP2579).
+ * The driver issues no BAR write unless both BARs lie entirely inside the window the
+ * platform declares posted.  Returns BCMBT_OK, BCMBT_E_NOENT (no window declared) or
+ * BCMBT_E_DMA (a BAR outside it). */
+int bcmbt_bar_posted_ok(uint64_t win_base, uint64_t win_len, uint64_t bar0, uint64_t bar0_len,
+                        uint64_t bar2, uint64_t bar2_len);
 
 #endif

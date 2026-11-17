@@ -669,12 +669,12 @@ static void test_boot(void)
     CHECK(n == 6 && w[3].offset == 0x20048c && w[3].value == 0x12340 && w[4].offset == 0x200450);
     CHECK(w[5].offset == 0x144 && w[5].value == 2);
 
-    CHECK(bcmbt_wait_bootstage(0, 10) == 0);
-    CHECK(bcmbt_wait_bootstage(1, 10) == 0);
-    CHECK(bcmbt_wait_bootstage(2, 10) == BCMBT_OK);
+    CHECK(bcmbt_wait_bootstage(0, 10) == BCMBT_WAIT_MORE);
+    CHECK(bcmbt_wait_bootstage(1, 10) == BCMBT_WAIT_MORE);
+    CHECK(bcmbt_wait_bootstage(2, 10) == BCMBT_WAIT_REACHED);
     CHECK(bcmbt_wait_bootstage(3, 10) == BCMBT_E_PROTO);
     CHECK(bcmbt_wait_bootstage(0, 5000) == BCMBT_E_TIMEOUT);
-    CHECK(bcmbt_wait_rti(0, 1, 999) == 0 && bcmbt_wait_rti(1, 1, 0) == BCMBT_OK);
+    CHECK(bcmbt_wait_rti(0, 1, 999) == BCMBT_WAIT_MORE && bcmbt_wait_rti(1, 1, 0) == BCMBT_WAIT_REACHED);
     CHECK(bcmbt_wait_rti(1, 2, 1000) == BCMBT_E_TIMEOUT && bcmbt_wait_rti(3, 2, 0) == BCMBT_E_PROTO);
     CHECK(bcmbt_wait_rti(2, 1, 0) == BCMBT_E_PROTO);
 
@@ -717,6 +717,51 @@ static void test_setup_plan(void)
     CHECK(bcmbt_setup_plan_init(&p, bcmbt_chip_by_pci(0x5fa0), "b3", NULL, 0, NULL, 0, ptb, 100) == BCMBT_OK);
     CHECK(bcmbt_setup_steps(&p) == 2);
     CHECK(bcmbt_setup_cmd(&p, 0, out, sizeof(out), &op, &fatal) == 103 && op == 0xfd98 && !fatal);
+}
+
+static void test_posted_gate(void)
+{
+    /* EXP2579: no window declared -> no BAR write at all */
+    CHECK(bcmbt_bar_posted_ok(0, 0, 0xc0c10000ull, 0x8000, 0xc0800000ull, 0x400000) == BCMBT_E_NOENT);
+    CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x1000000, 0xc0c10000ull, 0x8000, 0xc0800000ull, 0x400000) == BCMBT_OK);
+    /* BAR2 straddles the window end */
+    CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x1000000, 0xc0c10000ull, 0x8000, 0xc0e00000ull, 0x400000) == BCMBT_E_DMA);
+    /* window covering only fn0's BARs */
+    CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x800000, 0xc0c10000ull, 0x8000, 0xc0000000ull, 0x400000) == BCMBT_E_DMA);
+    CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x1000000, 0xbfff8000ull, 0x8000, 0xc0800000ull, 0x400000) == BCMBT_E_DMA);
+    CHECK(bcmbt_bar_posted_ok(0xffffffffffff0000ull, 0x20000, 0, 1, 0, 1) == BCMBT_E_INVAL);
+    CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x1000000, 0xc0c10000ull, 0, 0xc0800000ull, 0x400000) == BCMBT_E_DMA);
+}
+
+/* Every boot wait ends: for any register value sequence the verdicts reach a non-zero
+ * result no later than the timeout (EXP2579 asked for this bound). */
+static void test_waits_bounded(void)
+{
+    static const uint32_t vals[] = { 0, 1, 2, 3, 0xffffffffu, 0x00000100u, 0x80000000u };
+    unsigned i, want;
+    for (i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        CHECK(bcmbt_wait_bootstage(vals[i], BCMBT_BOOT_TIMEOUT_MS) != BCMBT_WAIT_MORE);
+        for (want = 1; want <= 2; want++)
+            CHECK(bcmbt_wait_rti(vals[i], want, BCMBT_TIMEOUT_MS) != BCMBT_WAIT_MORE);
+    }
+    /* "reached" must differ from "keep waiting" (0.0.2.0 bug: both were 0) */
+    CHECK(BCMBT_WAIT_REACHED != BCMBT_WAIT_MORE);
+    /* model of AppleBcmBt BtWait (poll every ms until the verdict is not WAIT_MORE):
+     * a chip that boots at 7 ms must be seen as booted, not time out */
+    {
+        static const uint32_t seq[] = { 0, 0, 0, 1, 1, 1, 1, 2 };
+        uint32_t ms = 0;
+        int rc;
+        for (;;) {
+            uint32_t v = seq[ms < 7 ? ms : 7];
+            rc = bcmbt_wait_bootstage(v, ms);
+            if (rc != BCMBT_WAIT_MORE)
+                break;
+            ms++;
+        }
+        CHECK(rc == BCMBT_WAIT_REACHED && ms == 7);
+    }
+    CHECK(bcmbt_wait_bootstage(0xffffffffu, 0) == BCMBT_E_PROTO);   /* all-ones: immediate */
 }
 
 static void test_mem_plan(void)
@@ -780,6 +825,8 @@ int main(void)
     test_boot();
     test_setup_plan();
     test_mem_plan();
+    test_posted_gate();
+    test_waits_bounded();
     free(arena);
     printf("bcmbt: all tests passed\n");
     return 0;

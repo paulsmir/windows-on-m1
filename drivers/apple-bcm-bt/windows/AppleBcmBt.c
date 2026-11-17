@@ -91,6 +91,7 @@ typedef struct BT_DEV {
     bcmbt_mem_plan Plan;
     bcmbt_rings Rings;
     BOOLEAN RingsOpen, Booted, MasterOn;
+    BOOLEAN BarWritesAllowed;  /* posted-write gate passed (bcmbt_bar_posted_ok) */
     BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
                                 * rings may be touched (written under Lock) */
 
@@ -283,7 +284,7 @@ static VOID BtWr(_In_ PBT_DEV Ctx, _In_ UCHAR Bar, _In_ ULONG Off, _In_ ULONG V)
 {
     PUCHAR b = Bar ? Ctx->Bar2 : Ctx->Bar0;
     SIZE_T n = Bar ? Ctx->Bar2Len : Ctx->Bar0Len;
-    if (!b || (SIZE_T)Off + 4u > n)
+    if (!b || (SIZE_T)Off + 4u > n || !Ctx->BarWritesAllowed)
         return;
     KeMemoryBarrier();
     WRITE_REGISTER_ULONG((volatile ULONG *)(b + Off), V);
@@ -482,6 +483,15 @@ static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMR
     BtReceipt(Ctx->Device, L"Bar2StartHigh", (ULONG)bar[1].HighPart);
     if (mem != 2 || len[0] < 0x1000u || len[1] < Ctx->Chip->bar2_offset + BCMBT_BAR2_RTI_WINDOW_SIZE + 4u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    {   /* posted-write gate: BAR writes only inside the platform's posted window */
+        ULONG wb = 0, wl = 0;
+        int g;
+        (VOID)BtParamUlong(Ctx->Device, L"PostedBarWindowBase", &wb);
+        (VOID)BtParamUlong(Ctx->Device, L"PostedBarWindowLength", &wl);
+        g = bcmbt_bar_posted_ok(wb, wl, (ULONGLONG)bar[0].QuadPart, len[0], (ULONGLONG)bar[1].QuadPart, len[1]);
+        Ctx->BarWritesAllowed = g == BCMBT_OK;
+        BtReceipt(Ctx->Device, L"PostedBarGate", (ULONG)g);
+    }
     if (Ctx->Stage < 2)
         return STATUS_SUCCESS;
     Ctx->Bar0 = (PUCHAR)MmMapIoSpaceEx(bar[0], len[0], PAGE_READWRITE | PAGE_NOCACHE);
@@ -659,7 +669,7 @@ static int BtWait(_In_ PBT_DEV Ctx, _In_ BT_VERDICT V, _In_ ULONG Want, _Out_ PU
     for (;;) {
         *Ms = BtMsSince(t0);
         rc = V(Ctx, *Ms, Want);
-        if (rc != 0)
+        if (rc != BCMBT_WAIT_MORE)
             return rc;
         BtSleepMs(1);
     }
@@ -677,6 +687,11 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
 
     RtlZeroMemory(w, sizeof(w));
     BtReached(Ctx, BTS_FILES);
+    if (!Ctx->BarWritesAllowed) {
+        /* EXP2579: a non-posted BAR write can stall the CPU beyond any timeout */
+        BtFail(Ctx, BTS_MAP, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     st = BtLoadVerified(Ctx, L"FirmwarePath", L"FirmwareSha256", ".bin", 4u << 20, L"FirmwareVerdict", &fw, &fwLen);
     if (!NT_SUCCESS(st)) {
         BtFail(Ctx, BTS_FILES, st);
@@ -733,7 +748,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     /* the firmware image is copied by the chip; the buffer is no longer needed */
     WdfObjectDelete(Ctx->FwCb);
     Ctx->FwCb = NULL;
-    if (rc != BCMBT_OK) {
+    if (rc != BCMBT_WAIT_REACHED) {
         BtFail(Ctx, BTS_BOOT, rc);
         return STATUS_IO_TIMEOUT;
     }
@@ -743,7 +758,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     BtApply(Ctx, w, n);
     rc = BtWait(Ctx, BtVRti, 1, &ms);
     BtReceipt(Ctx->Device, L"Rti1Ms", ms);
-    if (rc != BCMBT_OK) {
+    if (rc != BCMBT_WAIT_REACHED) {
         BtFail(Ctx, BTS_RTI1, rc);
         return STATUS_IO_TIMEOUT;
     }
@@ -755,7 +770,7 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     for (i = 0; i < BCMBT_PERIPHERAL_INFO_SIZE; i++)
         changed += Ctx->CbVa[Ctx->Plan.periph + i] != 0xa5 ? 1u : 0u;
     BtReceipt(Ctx->Device, L"PeripheralInfoBytesWritten", changed);
-    if (rc != BCMBT_OK) {
+    if (rc != BCMBT_WAIT_REACHED) {
         BtFail(Ctx, BTS_RTI2, rc);
         return STATUS_IO_TIMEOUT;
     }
