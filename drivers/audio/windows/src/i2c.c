@@ -51,10 +51,19 @@ static void BusStall(void *C, uint32_t Us)
     KeStallExecutionProcessor(Us);
 }
 
+/* Microseconds from the performance counter.  EXP2705: KeQueryInterruptTime advances only at clock
+ * interrupts, so the 0.1.12.4 wait receipts read 0 us or a whole tick step (5196 / 3284 us), never the
+ * transfer time; the counter resolves it. */
 static uint64_t BusNowUs(void *C)
 {
+    LARGE_INTEGER freq;
+    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
+
     UNREFERENCED_PARAMETER(C);
-    return KeQueryInterruptTime() / 10u;
+    if (freq.QuadPart <= 0)
+        return KeQueryInterruptTime() / 10u;
+    return (uint64_t)((now.QuadPart / freq.QuadPart) * 1000000ll +
+                      ((now.QuadPart % freq.QuadPart) * 1000000ll) / freq.QuadPart);
 }
 
 static struct aa_i2c_bus Bus(PAA_DEVICE_CONTEXT Ctx)

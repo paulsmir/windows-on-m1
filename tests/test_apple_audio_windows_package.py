@@ -428,6 +428,8 @@ class AppleAudioD0ReceiptTests(unittest.TestCase):
         self.assertEqual(i2c.count("return Finish(Ctx, t, &info, r);"), 2)
         self.assertIn("AaI2cXferWrite(&b,", i2c)
         self.assertIn("AaI2cXferRead(&b,", i2c)
+        # EXP2705: interrupt time is tick-granular; the wait receipt comes from the performance counter
+        self.assertIn("KeQueryPerformanceCounter(&freq)", i2c)
         inf = (WIN / "AppleAudio.inf").read_text()
         self.assertIn("HKR,Parameters,D0Step,0x00010001,0", inf)
 
