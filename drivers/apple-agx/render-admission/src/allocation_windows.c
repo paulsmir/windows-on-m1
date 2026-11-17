@@ -285,6 +285,26 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
        local-segment allocation, not a new resource or platform owner. */
     /* rc106: any offered source mode (2560x1600 alone unless the broker
      * scales); its linear pitch is the mode stride. */
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+    /* TBX-S2a review finding 1: the shared primary of an external source
+     * has one of its target's sizes (identity), any panel format. */
+    if (primary != NULL && primary->VidPnSourceId != 0u &&
+        AdmissionDisplayMultiTarget((ADMISSION_CONTEXT *)Adapter)) {
+      KIRQL targetsIrql;
+      BOOLEAN fits;
+      KeAcquireSpinLock(&((ADMISSION_CONTEXT *)Adapter)->DisplayTargetsLock, &targetsIrql);
+      fits = AdmissionDisplayExternalPrimaryOk(
+                 &((ADMISSION_CONTEXT *)Adapter)->DisplayTargets, primary->VidPnSourceId,
+                 primary->Width, primary->Height) ? TRUE : FALSE;
+      KeReleaseSpinLock(&((ADMISSION_CONTEXT *)Adapter)->DisplayTargetsLock, targetsIrql);
+      if (!fits ||
+          !AdmissionScanoutFormatSupported((ADMISSION_CONTEXT *)Adapter, primary->Format) ||
+          !AdmissionAllocationDescribe(primary->Width, primary->Height, 4u,
+                                       (UINT)D3DKMDT_GDISURFACE_TEXTURE,
+                                       (UINT)primary->Format, 0u, &description))
+        return STATUS_INVALID_PARAMETER;
+    } else
+#endif
     if (primary == NULL || primary->VidPnSourceId != 0u ||
         !AdmissionScanoutFormatSupported((ADMISSION_CONTEXT *)Adapter,
                                          primary->Format) ||

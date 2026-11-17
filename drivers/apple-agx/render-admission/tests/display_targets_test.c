@@ -296,6 +296,27 @@ static void TestExternalPath(void) {
   CHECK(!AdmissionDisplayExternalPathOk(&t, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)); /* panel: not here */
 }
 
+/* Review findings 1 and 7: the external primary and the cofunctional
+ * target modes are identity-sized. */
+static void TestReviewFixes(void) {
+  ADMISSION_DISPLAY_TARGETS t;
+  ADMISSION_DISPLAY_MODE m4k = {3840u, 2160u, 60000u, 0u, 0u, 0u, 0u};
+  ADMISSION_DISPLAY_MODE m1080 = {1920u, 1080u, 60000u, 0u, 0u, 0u, 0u};
+
+  CHECK(AdmissionDisplayTargetModeFitsSource(&m4k, 0u, 0u, 0u));
+  CHECK(!AdmissionDisplayTargetModeFitsSource(&m4k, 1u, 1920u, 1080u));
+  CHECK(AdmissionDisplayTargetModeFitsSource(&m1080, 1u, 1920u, 1080u));
+
+  AdmissionDisplayTargetsInit(&t, 1u, 2u, 0u, &Panel);
+  CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 1u, 3440u, 1440u)); /* not connected */
+  CHECK(AdmissionDisplayTargetsConnector(&t, 1u, 1u, 1u, Pipe, PIPE_COUNT));
+  CHECK(AdmissionDisplayExternalPrimaryOk(&t, 1u, 3440u, 1440u));
+  CHECK(AdmissionDisplayExternalPrimaryOk(&t, 1u, 1920u, 1080u));
+  CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 1u, 2560u, 1600u)); /* the panel's size */
+  CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 0u, 2560u, 1600u)); /* source 0 is the panel's path */
+  CHECK(!AdmissionDisplayExternalPrimaryOk(&t, 2u, 3440u, 1440u)); /* past Count */
+}
+
 int main(void) {
   TestDefaultIsToday();
   TestEdid();
@@ -305,6 +326,7 @@ int main(void) {
   TestSignal();
   TestTopology();
   TestExternalPath();
+  TestReviewFixes();
   if (Failures) {
     fprintf(stderr, "display_targets_test: %u failures\n", Failures);
     return 1;

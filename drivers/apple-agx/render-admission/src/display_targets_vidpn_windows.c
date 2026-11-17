@@ -23,6 +23,8 @@
 
 #if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
 
+NTSTATUS AdmissionDisplayInstanceStartAtCommit(ADMISSION_CONTEXT *Context, ULONG Source);
+
 #define ADMISSION_DISPLAY_MAX_PATHS (ADMISSION_DISPLAY_TARGETS_MAX * ADMISSION_DISPLAY_TARGETS_MAX)
 
 static VOID FillSignal(D3DKMDT_VIDEO_SIGNAL_INFO *Signal, CONST ADMISSION_DISPLAY_SIGNAL *S) {
@@ -61,7 +63,8 @@ NTSTATUS AdmissionDisplayAcquirePanelPath(CONST DXGK_VIDPNTOPOLOGY_INTERFACE *To
   NTSTATUS status = TopologyInterface->pfnAcquireFirstPathInfo(Topology, &path);
 
   *Path = NULL;
-  while (NT_SUCCESS(status) && status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+  while (NT_SUCCESS(status) && status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET &&
+         path != NULL) {
     if (path->VidPnTargetId == 0u) {
       *Path = path;
       return STATUS_SUCCESS;
@@ -71,7 +74,8 @@ NTSTATUS AdmissionDisplayAcquirePanelPath(CONST DXGK_VIDPNTOPOLOGY_INTERFACE *To
     path = next;
     next = NULL;
   }
-  return status;
+  /* finding 8: a success-class end without a path is "no panel path" */
+  return NT_SUCCESS(status) ? STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET : status;
 }
 
 /* Every path of the topology as (source, target); FALSE when it does not
@@ -83,7 +87,8 @@ static NTSTATUS CollectPaths(CONST DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterfa
   NTSTATUS status = TopologyInterface->pfnAcquireFirstPathInfo(Topology, &path);
 
   *Count = 0u;
-  while (NT_SUCCESS(status) && status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+  while (NT_SUCCESS(status) && status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET &&
+         path != NULL) {
     if (*Count >= ADMISSION_DISPLAY_MAX_PATHS) {
       (void)TopologyInterface->pfnReleasePathInfo(Topology, path);
       return STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
@@ -274,10 +279,32 @@ static NTSTATUS CofuncExternalPath(ADMISSION_CONTEXT *Context,
     (void)VidPnInterface->pfnReleaseTargetModeSet(vidPn, targetSet);
     targetSet = 0;
     targetSetInterface = NULL;
+    ULONG pinnedSourceWidth = 0u, pinnedSourceHeight = 0u;
+    BOOLEAN haveSource = FALSE;
+    /* finding 7: a pinned source restricts the targets to its size
+     * (identity scaling only on external paths) */
+    {
+      CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *si = NULL;
+      CONST D3DKMDT_VIDPN_SOURCE_MODE *ps = NULL;
+      D3DKMDT_HVIDPNSOURCEMODESET ss = 0;
+      if (NT_SUCCESS(VidPnInterface->pfnAcquireSourceModeSet(vidPn, Path->VidPnSourceId, &ss, &si))) {
+        if (NT_SUCCESS(si->pfnAcquirePinnedModeInfo(ss, &ps)) && ps != NULL) {
+          haveSource = TRUE;
+          pinnedSourceWidth = (ULONG)ps->Format.Graphics.PrimSurfSize.cx;
+          pinnedSourceHeight = (ULONG)ps->Format.Graphics.PrimSurfSize.cy;
+          si->pfnReleaseModeInfo(ss, ps);
+        }
+        VidPnInterface->pfnReleaseSourceModeSet(vidPn, ss);
+      }
+    }
     status = VidPnInterface->pfnCreateNewTargetModeSet(vidPn, Path->VidPnTargetId, &targetSet,
                                                        &targetSetInterface);
-    for (i = 0u; NT_SUCCESS(status) && i < snapshot.ModeCount; ++i)
+    for (i = 0u; NT_SUCCESS(status) && i < snapshot.ModeCount; ++i) {
+      if (!AdmissionDisplayTargetModeFitsSource(&snapshot.Modes[i], haveSource ? 1u : 0u,
+                                                pinnedSourceWidth, pinnedSourceHeight))
+        continue;
       status = AddTargetMode(targetSetInterface, targetSet, &snapshot.Modes[i]);
+    }
     if (NT_SUCCESS(status))
       status = VidPnInterface->pfnAssignTargetModeSet(vidPn, Path->VidPnTargetId, targetSet);
     if (!NT_SUCCESS(status))
@@ -449,6 +476,9 @@ NTSTATUS AdmissionDisplayExternalCommit(ADMISSION_CONTEXT *Context,
                  ? STATUS_SUCCESS
                  : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
+    /* finding 5: qualify and register the instance here (PASSIVE) */
+    if (NT_SUCCESS(status))
+      status = AdmissionDisplayInstanceStartAtCommit(Context, source);
   }
   if (pinned != NULL)
     targetSetInterface->pfnReleaseModeInfo(targetSet, pinned);
@@ -538,6 +568,9 @@ NTSTATUS AdmissionDisplayExternalVisibility(ADMISSION_CONTEXT *Context, ULONG So
 #define ADMISSION_INSTANCE_STRIDE 0x4000u
 #define ADMISSION_INSTANCE_BLOCK 0x200u
 #define ADMISSION_INSTANCE_IRQ_HOTPLUG (1u << 2) /* AXD_IRQ_HOTPLUG */
+#define ADMISSION_INSTANCE_IRQ_NO_SWAP (1u << 4) /* AXD_IRQ_NO_SWAP: set with LATCHED */
+#define ADMISSION_INSTANCE_IRQ_EXTRA (ADMISSION_INSTANCE_IRQ_HOTPLUG | ADMISSION_INSTANCE_IRQ_NO_SWAP)
+#define ADMISSION_INSTANCE_RELEASE_MS 1000ULL
 #define ADMISSION_INSTANCE_MAX_POLLS 40000u
 #define ADMISSION_INSTANCE_REGISTER_MS 2000ULL
 
@@ -646,69 +679,145 @@ static NTSTATUS InstanceStart(ADMISSION_CONTEXT *Context, ULONG Instance) {
           AppleAgxScanoutOk ||
       AppleAgxScanoutEnableInterrupts(&i->Client) != AppleAgxScanoutOk)
     return STATUS_DEVICE_HARDWARE_ERROR;
+  /* Review finding 2: the shared client enables LATCHED | ERROR only;
+   * HOTPLUG (bit 2) and NO_SWAP (bit 4) of the instance's IRQ_ENABLE are
+   * kept on (they are already on from AdmissionDisplayInstancesArm). */
+  (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE,
+                        APPLE_AGX_SCANOUT_IRQ_MASK | ADMISSION_INSTANCE_IRQ_EXTRA);
   i->Ready = TRUE;
   return STATUS_SUCCESS;
 }
 
-/* The queue runs synchronized with the ISR (as the panel's,
- * DxgkCbSynchronizeExecution): the ISR consumes the same client's
- * PresentPending and the pending address. */
-typedef struct _ADMISSION_INSTANCE_QUEUE {
+/* ---- 3b flips: review fixes 2026-11-17 (findings 1, 3, 5, 9) ----
+ *
+ * One flip is outstanding per instance.  A flip that arrives while one is
+ * pending is kept as the instance's deferred flip (latest wins) and queued
+ * by the ISR when the pending one latches (or fails), so the flip DDI does
+ * not fail with BUSY.  A flip on a source whose target is not connected or
+ * not committed (unplug in progress) is completed at once with its vsync,
+ * because dxgkrnl removes the path only after the hot-plug notification. */
+
+typedef struct _ADMISSION_INSTANCE_FLIP {
   struct _ADMISSION_DISPLAY_INSTANCE *Instance;
+  ADMISSION_CONTEXT *Adapter;
   APPLE_AGX_U64 Offset;
   ULONGLONG Address;
+  ULONGLONG PresentId; /* MPO3 plane 0 PresentId, 0 for the legacy DDI */
+  BOOLEAN Mpo;
+  BOOLEAN Complete; /* no present: report the vsync now */
   APPLE_AGX_SCANOUT_RESULT Result;
-} ADMISSION_INSTANCE_QUEUE;
+} ADMISSION_INSTANCE_FLIP;
 
-static KSYNCHRONIZE_ROUTINE InstanceQueueSynchronized;
+static VOID InstanceNotify(ADMISSION_CONTEXT *Context, ULONG Target, ULONGLONG Address,
+                           BOOLEAN Mpo, ULONGLONG PresentId) {
+  DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+  DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 info;
 
-static BOOLEAN InstanceQueueSynchronized(PVOID SynchronizeContext) {
-  ADMISSION_INSTANCE_QUEUE *q = (ADMISSION_INSTANCE_QUEUE *)SynchronizeContext;
+  RtlZeroMemory(&data, sizeof(data));
+  RtlZeroMemory(&info, sizeof(info));
+  if (Mpo) {
+    info.LayerIndex = 0u;
+    info.PresentId = PresentId;
+    data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+    data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = Target;
+    data.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1u;
+    data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &info;
+  } else {
+    data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+    data.CrtcVsync.VidPnTargetId = Target;
+    data.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)Address;
+  }
+  Context->Interface.DxgkCbNotifyInterrupt(Context->Interface.DeviceHandle, &data);
+}
+
+/* At device IRQL (ISR or synchronized routine): queue Offset on instance k. */
+static APPLE_AGX_SCANOUT_RESULT InstanceQueueAtDirql(struct _ADMISSION_DISPLAY_INSTANCE *I,
+                                                     APPLE_AGX_U64 Offset, ULONGLONG Address,
+                                                     BOOLEAN Mpo, ULONGLONG PresentId) {
   APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+  APPLE_AGX_SCANOUT_RESULT r = AppleAgxScanoutQueuePresent(&I->Client, Offset, &sequence);
+  if (r == AppleAgxScanoutOk) {
+    I->PendingAddress = Address;
+    I->PendingMpo = Mpo;
+    I->PendingPresentId = PresentId;
+  }
+  return r;
+}
 
-  if (q->Instance->Client.PresentPending) {
-    q->Result = AppleAgxScanoutBusy; /* one flip outstanding per instance */
+static KSYNCHRONIZE_ROUTINE InstanceFlipSynchronized;
+
+static BOOLEAN InstanceFlipSynchronized(PVOID SynchronizeContext) {
+  ADMISSION_INSTANCE_FLIP *f = (ADMISSION_INSTANCE_FLIP *)SynchronizeContext;
+  struct _ADMISSION_DISPLAY_INSTANCE *i = f->Instance;
+
+  if (f->Complete) {
+    InstanceNotify(f->Adapter, i->Instance, f->Address, f->Mpo, f->PresentId);
+    (void)f->Adapter->Interface.DxgkCbQueueDpc(f->Adapter->Interface.DeviceHandle);
+    f->Result = AppleAgxScanoutOk;
     return TRUE;
   }
-  q->Result = AppleAgxScanoutQueuePresent(&q->Instance->Client, q->Offset, &sequence);
-  if (q->Result == AppleAgxScanoutOk)
-    q->Instance->PendingAddress = q->Address;
+  if (i->Client.PresentPending) {
+    /* finding 5: keep the newest flip; the ISR queues it at the latch */
+    if (i->DeferredValid && i->DeferredMpo) {
+      /* the replaced MPO flip still completes (dropped frame) */
+      InstanceNotify(f->Adapter, i->Instance, i->DeferredAddress, TRUE, i->DeferredPresentId);
+    }
+    i->DeferredValid = TRUE;
+    i->DeferredOffset = f->Offset;
+    i->DeferredAddress = f->Address;
+    i->DeferredMpo = f->Mpo;
+    i->DeferredPresentId = f->PresentId;
+    f->Result = AppleAgxScanoutOk;
+    return TRUE;
+  }
+  f->Result = InstanceQueueAtDirql(i, f->Offset, f->Address, f->Mpo, f->PresentId);
   return TRUE;
 }
 
-/* SetVidPnSourceAddress of source k >= 1: one PRESENT on instance k with
- * the committed target mode's geometry (identity: source = target size). */
-NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
-                                         CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args) {
-  ULONG source = Args->VidPnSourceId;
+/* The flip of source k >= 1 from either DDI.  hAllocation / segment /
+ * address as DXGKARG_SETVIDPNSOURCEADDRESS carries them. */
+static NTSTATUS ExternalFlip(ADMISSION_CONTEXT *Context, ULONG Source, HANDLE Allocation,
+                             UINT Segment, LONGLONG PrimaryAddress, BOOLEAN Mpo,
+                             ULONGLONG PresentId) {
   struct _ADMISSION_DISPLAY_INSTANCE *i;
   ADMISSION_ALLOCATION_HANDLE *allocation;
   ADMISSION_SCANOUT_MEMORY_VIEW window;
   ADMISSION_DISPLAY_MODE mode;
-  APPLE_AGX_U64 offset = 0ULL;
+  ADMISSION_INSTANCE_FLIP f;
   ULONGLONG bytes;
   ULONG format;
   BOOLEAN committed;
+  BOOLEAN done = FALSE;
   KIRQL irql;
   NTSTATUS status;
 
-  if (source == 0u || !AdmissionDisplayTargetsSourceOk(&Context->DisplayTargets, source) ||
-      Args->hAllocation == NULL || Args->PrimarySegment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
-      Args->PrimaryAddress.QuadPart <= 0)
+  if (Source == 0u || !AdmissionDisplayTargetsSourceOk(&Context->DisplayTargets, Source) ||
+      Allocation == NULL || Segment != ADMISSION_MEMORY_LOCAL_SEGMENT || PrimaryAddress <= 0)
     return STATUS_INVALID_PARAMETER;
+  i = &Context->DisplayInstance[Source];
+  RtlZeroMemory(&f, sizeof(f));
+  f.Instance = i;
+  f.Adapter = Context;
+  f.Address = (ULONGLONG)PrimaryAddress;
+  f.Mpo = Mpo;
+  f.PresentId = PresentId;
   KeAcquireSpinLock(&Context->DisplayTargetsLock, &irql);
-  committed = Context->DisplayTargets.Target[source].Committed &&
-              Context->DisplayTargets.Target[source].Connected &&
-              Context->DisplayTargets.Target[source].Source == source;
-  mode = Context->DisplayTargets.Target[source].Mode;
+  committed = Context->DisplayTargets.Target[Source].Committed &&
+              Context->DisplayTargets.Target[Source].Connected &&
+              Context->DisplayTargets.Target[Source].Source == Source;
+  mode = Context->DisplayTargets.Target[Source].Mode;
   KeReleaseSpinLock(&Context->DisplayTargetsLock, irql);
-  if (!committed)
-    return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
-  status = InstanceStart(Context, source);
-  if (!NT_SUCCESS(status))
-    return status;
-  i = &Context->DisplayInstance[source];
-  allocation = (ADMISSION_ALLOCATION_HANDLE *)Args->hAllocation;
+  i->Adapter = Context;
+  i->Instance = Source;
+  /* finding 5: an unplugged / uncommitted target or an instance that did
+   * not start completes the flip without a present. */
+  if (!committed || !i->Ready) {
+    f.Complete = TRUE;
+    status = Context->Interface.DxgkCbSynchronizeExecution(
+        Context->Interface.DeviceHandle, InstanceFlipSynchronized, &f, 0u, &done);
+    return NT_SUCCESS(status) && done ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+  }
+  allocation = (ADMISSION_ALLOCATION_HANDLE *)Allocation;
   if (allocation->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC)
     return STATUS_INVALID_HANDLE;
   if (allocation->Object.Description.Width != mode.Width ||
@@ -722,12 +831,13 @@ NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
     return STATUS_INVALID_ADDRESS;
   bytes = (ULONGLONG)allocation->Object.Description.Pitch * mode.Height;
   if (AppleAgxLocalSegmentAddressToGpuVa(
-          ADMISSION_MEMORY_LOCAL_SEGMENT, Args->PrimarySegment,
-          Context->Memory.Topology.Local.Base, window.Bytes, 0ULL,
-          (APPLE_AGX_U64)Args->PrimaryAddress.QuadPart,
+          ADMISSION_MEMORY_LOCAL_SEGMENT, Segment, Context->Memory.Topology.Local.Base,
+          window.Bytes, 0ULL, (APPLE_AGX_U64)PrimaryAddress,
           (bytes + (APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL)) & ~(APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL),
-          0ULL, &offset) != AppleAgxLocalSegmentAddressOk)
+          0ULL, &f.Offset) != AppleAgxLocalSegmentAddressOk)
     return STATUS_INVALID_ADDRESS;
+  /* geometry: written while no flip of this instance runs at DIRQL with a
+   * different mode (the mode changes only through CommitVidPn) */
   i->Client.PresentFormat = format;
   i->Client.PresentWidth = mode.Width;
   i->Client.PresentHeight = mode.Height;
@@ -735,28 +845,75 @@ NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
   i->Client.PresentSurfaceBytes = bytes;
   i->Client.PresentDestOrigin = 0u;
   i->Client.PresentDestSize = mode.Width | (mode.Height << 16);
-  {
-    ADMISSION_INSTANCE_QUEUE q;
-    BOOLEAN done = FALSE;
-    q.Instance = i;
-    q.Offset = offset;
-    q.Address = (ULONGLONG)Args->PrimaryAddress.QuadPart;
-    q.Result = AppleAgxScanoutTransportFailed;
-    status = Context->Interface.DxgkCbSynchronizeExecution(
-        Context->Interface.DeviceHandle, InstanceQueueSynchronized, &q, 0u, &done);
-    if (!NT_SUCCESS(status) || !done)
-      return STATUS_DEVICE_BUSY;
-    if (q.Result == AppleAgxScanoutBusy)
-      return STATUS_DEVICE_BUSY;
-    if (q.Result != AppleAgxScanoutOk)
-      return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-  return STATUS_SUCCESS;
+  f.Result = AppleAgxScanoutTransportFailed;
+  status = Context->Interface.DxgkCbSynchronizeExecution(
+      Context->Interface.DeviceHandle, InstanceFlipSynchronized, &f, 0u, &done);
+  if (!NT_SUCCESS(status) || !done)
+    return STATUS_DEVICE_BUSY;
+  return f.Result == AppleAgxScanoutOk ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
-/* ISR (DIRQL), shared scanout vINTID: each ready instance's LATCHED ->
- * CrtcVsync of target k; its HOTPLUG bit -> DPC.  TRUE when any instance
- * had a cause. */
+/* DxgkDdiSetVidPnSourceAddress of source k >= 1. */
+NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
+                                         CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args) {
+  return ExternalFlip(Context, Args->VidPnSourceId, Args->hAllocation, Args->PrimarySegment,
+                      Args->PrimaryAddress.QuadPart, FALSE, 0ULL);
+}
+
+/* Finding 1: DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 of source
+ * k >= 1 (dxgkrnl flips every source through it while MPO3 is reported).
+ * External targets show one plane: layer 0, enabled or off. */
+NTSTATUS AdmissionDisplayExternalSet3(ADMISSION_CONTEXT *Context,
+                                      DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args) {
+  DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane;
+  const DXGK_PRIMARYCONTEXTDATA *primary;
+
+  if (Args->PlaneCount > 1u || (Args->PlaneCount != 0u && Args->ppPlanes == NULL))
+    return STATUS_INVALID_PARAMETER;
+  Args->OutputFlags.Value = 0u;
+  if (Args->PlaneCount == 0u)
+    return STATUS_SUCCESS; /* nothing to show; the last surface stays */
+  plane = Args->ppPlanes[0];
+  if (plane == NULL || plane->LayerIndex != 0u)
+    return STATUS_INVALID_PARAMETER;
+  plane->OutputFlags.Value = 0u;
+  if (!plane->InputFlags.Enabled) {
+    /* plane off: complete its PresentId at once; the pipe keeps its frame */
+    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[Args->VidPnSourceId];
+    ADMISSION_INSTANCE_FLIP f;
+    BOOLEAN done = FALSE;
+    if (!AdmissionDisplayTargetsSourceOk(&Context->DisplayTargets, Args->VidPnSourceId))
+      return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&f, sizeof(f));
+    i->Adapter = Context;
+    i->Instance = Args->VidPnSourceId;
+    f.Instance = i;
+    f.Adapter = Context;
+    f.Address = i->ActiveAddress;
+    f.Mpo = TRUE;
+    f.PresentId = plane->PresentId;
+    f.Complete = TRUE;
+    return NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+               Context->Interface.DeviceHandle, InstanceFlipSynchronized, &f, 0u, &done)) &&
+                   done
+               ? STATUS_SUCCESS
+               : STATUS_DEVICE_BUSY;
+  }
+  if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
+      plane->ppContextData[0] == NULL)
+    return STATUS_INVALID_PARAMETER;
+  primary = plane->ppContextData[0];
+  return ExternalFlip(Context, Args->VidPnSourceId, primary->hAllocation, primary->SegmentId,
+                      primary->SegmentAddress.QuadPart, TRUE, plane->PresentId);
+}
+
+/* ISR (DIRQL), shared scanout vINTID.  Per external instance:
+ *   HOTPLUG  -> acknowledged, DPC refreshes the connector (finding 2);
+ *   ERROR    -> the failed flip is taken off the client and completed as a
+ *               dropped frame (finding 3);
+ *   LATCHED  -> vsync of target k, unless NO_SWAP (finding 9: a swap that
+ *               completed at unplug is not a vblank);
+ *   then the deferred flip, if any, is queued (finding 5). */
 BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
   ULONG k;
   BOOLEAN handled = FALSE, dpc = FALSE;
@@ -767,30 +924,67 @@ BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
     struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
     APPLE_AGX_SCANOUT_U32 raw = 0u, status = 0u;
     APPLE_AGX_SCANOUT_U64 latched = 0ULL;
+    APPLE_AGX_SCANOUT_RESULT r;
+    BOOLEAN finished = FALSE, vblank = FALSE;
 
     i->Adapter = Context;
     i->Instance = k;
-    if (InstanceRead32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS, &raw) &&
-        (raw & ADMISSION_INSTANCE_IRQ_HOTPLUG) != 0u) {
+    if (!InstanceRead32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS, &raw))
+      continue;
+    if ((raw & ADMISSION_INSTANCE_IRQ_EXTRA) != 0u) {
       (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
-                            ADMISSION_INSTANCE_IRQ_HOTPLUG);
-      InterlockedExchange(&Context->DisplayHotplugPending, 1);
-      handled = dpc = TRUE;
+                            raw & ADMISSION_INSTANCE_IRQ_EXTRA);
+      handled = TRUE;
+      if ((raw & ADMISSION_INSTANCE_IRQ_HOTPLUG) != 0u) {
+        InterlockedExchange(&Context->DisplayHotplugPending, 1);
+        dpc = TRUE;
+      }
     }
     if (!i->Ready)
       continue;
-    if (AppleAgxScanoutConsumeInterrupt(&i->Client, &status, &latched) != AppleAgxScanoutOk)
+    r = AppleAgxScanoutConsumeInterrupt(&i->Client, &status, &latched);
+    if (r != AppleAgxScanoutOk)
       continue;
     handled = TRUE;
+    if ((status & APPLE_AGX_SCANOUT_IRQ_ERROR) != 0u) {
+      APPLE_AGX_SCANOUT_U64 failed = 0ULL;
+      APPLE_AGX_SCANOUT_U32 broker = 0u;
+      if (AppleAgxScanoutTakePresentFailure(&i->Client, &failed, &broker) == AppleAgxScanoutOk) {
+        i->FailedFlips++;
+        finished = TRUE; /* dropped frame: completed, the old surface stays */
+      }
+    }
     if ((status & APPLE_AGX_SCANOUT_IRQ_LATCHED) != 0u && i->PendingAddress != 0ULL) {
-      DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
-      i->ActiveAddress = i->PendingAddress;
-      RtlZeroMemory(&data, sizeof(data));
-      data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-      data.CrtcVsync.VidPnTargetId = AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k);
-      data.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)i->ActiveAddress;
-      Context->Interface.DxgkCbNotifyInterrupt(Context->Interface.DeviceHandle, &data);
+      if (i->Client.PresentPending) {
+        /* a latch that is not the pending sequence: protocol slip; release
+         * the client so the instance does not stay busy for good */
+        i->Client.PresentPending = APPLE_AGX_SCANOUT_FALSE;
+        i->Client.PendingPresentSequence = 0ULL;
+      }
+      finished = TRUE;
+      vblank = (raw & ADMISSION_INSTANCE_IRQ_NO_SWAP) == 0u;
+      if (vblank)
+        i->ActiveAddress = i->PendingAddress;
+    }
+    if (finished) {
+      if (vblank || i->PendingMpo)
+        InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
+                       vblank ? i->ActiveAddress : i->PendingAddress, i->PendingMpo,
+                       i->PendingPresentId);
+      else
+        InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
+                       i->PendingAddress, FALSE, 0ULL);
+      i->PendingAddress = 0ULL;
+      i->PendingMpo = FALSE;
+      i->PendingPresentId = 0ULL;
       dpc = TRUE;
+      if (i->DeferredValid) {
+        i->DeferredValid = FALSE;
+        if (InstanceQueueAtDirql(i, i->DeferredOffset, i->DeferredAddress, i->DeferredMpo,
+                                 i->DeferredPresentId) != AppleAgxScanoutOk)
+          InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
+                         i->DeferredAddress, i->DeferredMpo, i->DeferredPresentId);
+      }
     }
   }
   if (dpc)
@@ -802,6 +996,47 @@ BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
 VOID AdmissionDisplayInstancesDpc(ADMISSION_CONTEXT *Context) {
   if (InterlockedExchange(&Context->DisplayHotplugPending, 0) != 0)
     AdmissionDisplayTargetsHotplug(Context);
+}
+
+/* Finding 2: StartDevice, after the table: HOTPLUG and NO_SWAP enabled on
+ * every external instance, connected or not, so a plug is reported. */
+VOID AdmissionDisplayInstancesArm(ADMISSION_CONTEXT *Context) {
+  ULONG k;
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
+    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
+    RtlZeroMemory(i, sizeof(*i));
+    i->Adapter = Context;
+    i->Instance = k;
+    (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE,
+                          ADMISSION_INSTANCE_IRQ_EXTRA);
+  }
+}
+
+/* Finding 4: StopDevice (PASSIVE, interrupts still connected): every
+ * started instance releases its present block (m1n1 stops scanning the
+ * pool) and all instance interrupts are disabled; the pages are unmapped
+ * later, after the interrupt is disconnected (display_targets_windows.c). */
+VOID AdmissionDisplayInstancesQuiesce(ADMISSION_CONTEXT *Context) {
+  ULONG k;
+  if (Context->DisplayInstancePages == NULL)
+    return;
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
+    struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
+    i->Adapter = Context;
+    i->Instance = k;
+    if (i->Ready) {
+      (void)AppleAgxScanoutDisableInterrupts(&i->Client);
+      (void)AppleAgxScanoutRelease(&i->Client, InstanceNow(NULL) + ADMISSION_INSTANCE_RELEASE_MS);
+    }
+    (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_ENABLE, 0u);
+    RtlZeroMemory(i, sizeof(*i));
+  }
+}
+
+/* Finding 5: the instance is started at the commit of its source
+ * (PASSIVE), never inside the flip DDI. */
+NTSTATUS AdmissionDisplayInstanceStartAtCommit(ADMISSION_CONTEXT *Context, ULONG Source) {
+  return InstanceStart(Context, Source);
 }
 
 #endif /* APPLE_AGX_EXTERNAL_DISPLAY_VIDPN */
