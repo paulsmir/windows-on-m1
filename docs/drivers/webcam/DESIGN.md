@@ -27,6 +27,7 @@ reference, **HYP** explicitly unproven hypothesis.
 | Mu `Platform/MacBookAirMid2020Pkg/AcpiTables/*` (main checkout, read-only) | existing HIDs APPL0001 input, APPL0002 GPU; APPL0003 is AppleAns; no camera device; ADT parser `AppleDTLib` exists |
 | SDK 10.0.26100 `ks.h`, `ksmedia.h` (local) | KS descriptors, `KSCATEGORY_CAPTURE/VIDEO/VIDEO_CAMERA`, `KS_DATARANGE_VIDEO`, `KSPROPERTY_CAMERACONTROL_PRIVACY` |
 | Microsoft Learn: `stream/avstream-overview`, `stream/uvc-camera-implementation-guide`, `stream/camera-privacy-controls`, `stream/privacy-shutter-notification` (read 2026-11-12) | AVStream minidrivers under ks.sys; custom (non-UVC, MIPI) camera stacks with Device MFT as the user-mode extension; colour cameras register under `KSCATEGORY_VIDEO_CAMERA`; HLK requires a visible LED on while the ISP captures sensor data; shutter/kill-switch state is hardware-level |
+| Microsoft Learn: `stream/dmft-design`, `stream/frame-server-custom-media-source`, `stream/camera-privacy-controls`, `stream/privacy-shutter-notification`, `stream/avstream-overview` (read again 2026-11-17) | decision record §3.1: AVStream is the standard model for MIPI cameras; DMFT is optional and bound to the KS pins; a custom media source still needs a stub driver package; NV12 is the recommended output; the LED rule; kill switch in ISP firmware |
 | Apple Platform Security, "Mac on-screen camera indicator light" (read 2026-11-12) | the hardware-interlocked indicator statement found there is scoped to a different product; **no Apple statement found for the J313 LED** |
 
 Missing primary input: a live J313 ADT dump of `/arm-io/isp`, `/arm-io/dart-isp`
@@ -165,6 +166,68 @@ first module revision for every IMX248.
   Windows launch path, as for Linux. Whether the ISP firmware works without
   it is unknown (U6); stage 1 is the check.
 
+### 2.5 Sensor power, reset and the LED (SRC Asahi driver read at `77cb8f24`, m1n1 `isp_base.py`; LED wiring HYPOTHESIS)
+
+The host never drives the sensor directly. The sensor's supplies, reset line,
+I2C/CCI configuration, MIPI receiver and per-module NVM read all belong to the
+ISP firmware. Neither the Asahi driver nor its device tree has a regulator,
+reset GPIO or I2C node for the sensor. The host-visible sequence is:
+
+| Step | Owner | Action | Source |
+| --- | --- | --- | --- |
+| 1 | Mu `_PS0` | raise `ps_isp_sys` (parent `ps_rmx` must already be active; display shares it) | Asahi genpd + DT power-domains; `PSTA` check in the driver |
+| 2 | driver | ISP-local domains `isp_set0..12` low→high, each polled to ACTUAL = TARGET | Asahi `isp-drv.c` runtime PM order, m1n1 PMGR writes |
+| 3 | driver | `SENSOR_CLOCK_0_EN = 1` (`+0x2104190`); clocks 1/2 stay off (single sensor) | m1n1 `isp_base.py`, Asahi `isp-fw.c` |
+| 4 | driver | ASC reset + boot handshake (§2.2); firmware probes the sensor | Asahi `isp-fw.c` |
+| 5 | firmware | sensor power-up and identification answer CONFIG_GET / CH_INFO_GET (`0x248`) **without** CH_START | m1n1 trace, Asahi detection at probe |
+| 6 | firmware | CH_START: sensor streams; CH_STOP: sensor stops | Asahi `isp-cam.c` |
+| 7 | driver | SUSPEND handshake, ASC halt, `CONTROL=0`, ISP-local domains high→low with intermediate states, DPE writes | Asahi `isp-fw.c` power-off |
+| 8 | Mu `_PS3` | lower `ps_isp_sys` | ACPI |
+
+LED: Asahi drives no LED, and the frames reach V4L2 only after CH_START, so
+on Linux the indicator follows the sensor stream without any host control.
+The working hypothesis (U7) is that the green LED is wired to the sensor
+supply that the firmware switches at CH_START/CH_STOP. That would make it a
+hardware indicator, which is what the Microsoft LED rule asks for (§3.1).
+Detection (step 5) is the falsifiable check: the LED must stay off through
+CAM-E2, because detection powers the ISP but sends no CH_START. If it lights
+at detection, the indicator follows ISP power rather than streaming. The
+driver's privacy rule still holds (frames only in STREAMING), but CAM-E2
+then records a privacy finding before any stream.
+
+### 2.6 DART and memory layout (SRC `aisp_plan_*`, host-tested; values for the m1n1 reference segments)
+
+One L1 table is shared by the three DART-ISP instances (t8020 format, 16 KiB
+pages, TTBR mirrored). L2 tables are allocated on demand. The driver owns at
+most 8 L2 tables = IOVA `[0, 0x10000000)`, which is exactly the firmware's
+shared window `[heap top, 0x10000000)` plus the segments below it. The DART
+VM is `0xa0000000`, but nothing above 256 MiB is mapped.
+
+| IOVA region | 12.3/12.4 (heap top `0x1800000`) | 13.5 (heap top `0x1000000`) | Backing |
+| --- | --- | --- | --- |
+| firmware text | `0x0 + 0x9b4000` | same | iBoot RAM-LOW pages (segment-ranges), never written |
+| firmware data | `0x9b4000 + 0x41c000` | same | iBoot RAM-LOW pages |
+| firmware heap | `0xdd0000 + 0xa30000` | `0xdd0000 + 0x230000` | driver contiguous memory, zeroed |
+| guard | 1 page | 1 page | unmapped |
+| IPC (rings, channel table, boot args at `+0xef80`, command scratch at boot args + 0x1c0) | `0x1804000 + 0x1c000` | `0x1004000 + 0x1c000` | driver contiguous |
+| extra heap (size from GPIO3 after stage 1, `0x2200000` in the trace) | `0x1824000 + extra` | `0x1024000 + extra` | driver contiguous |
+| guard | 1 page | 1 page | unmapped |
+| dynamic window (SHAREDMALLOC, metadata 16 × `0x4640`, NV12 frames, setfile surface) | `0x3a28000 .. 0x10000000` | `0x3228000 .. 0x10000000` | first-fit allocator, one guard page after every allocation |
+
+Physical side: every driver page comes from
+`MmAllocateContiguousMemorySpecifyCache` (cached; `_CCA=1`), and its guest
+physical address is translated to a bus address with `aisp_dma_translate`.
+That function accepts only guest RAM or the low identity window, so the DART
+can never be pointed at another device's MMIO. Budget at 1280×720: 4 NV12
+frames × 1.38 MB + 16 × 0x4640 metadata + 0x28000 setfile + firmware
+SHAREDMALLOC requests (LOG 0x18000 and others, ~tens of MiB at most per the
+m1n1 trace). This fits the ≥ 196 MiB dynamic window. A firmware request that
+does not fit is answered with a failure, not a crash. Invariants (alignment,
+disjointness, the boot args and command scratch inside IPC, the dynamic
+window above everything, the guard pages) are host-tested over every
+firmware heap top and a sweep of extra-heap sizes
+(`test_plan_invariants`, `test_iova_allocator_property`).
+
 ## 3. Windows contract (SPEC)
 
 - Model: **AVStream minidriver** under ks.sys (KS filter with one video
@@ -195,6 +258,38 @@ first module revision for every IMX248.
 - Packaging: Camera setup class, INF interfaces with the `GLOBAL` reference
   (`KSNAME_Filter`) and the KS proxy CLSID, pinned WDK 10.0.26100, own
   signer like AppleAns.
+
+### 3.1 Decision record: AVStream minidriver (+ optional DMFT) — not a DMFT or custom media source alone
+
+Microsoft sources read on 2026-11-17 (Learn pages, live). The overview and
+shutter URLs from the first draft returned 404; the nearest pages are cited.
+
+| Option | What Microsoft says | Fit |
+| --- | --- | --- |
+| AVStream (KS) minidriver | AVStream is the class driver; vendors write minidrivers under ks.sys (`stream/avstream-overview`). For MIPI cameras the vendor "needs to implement their own AV Stream miniport driver", the "standard camera driver model" (`stream/frame-server-custom-media-source`). PnP and power are "provided by the AV Stream framework" there. | **Chosen.** The ISP is a kernel-owned DMA engine with interrupts; KS gives Frame Server, DirectShow and MF without user-mode glue. |
+| Device MFT on top | "A camera device can optionally supply a DMFT" (`stream/dmft-design`). It is a user-mode extension, its input streams must equal the KS pins, and it is fed by Devproxy (MF↔AVStream). | Optional later (format conversion, effects). It **cannot** replace the kernel pin. Not needed for NV12, because Microsoft recommends NV12 DMFT output anyway. |
+| Custom media source + stub driver | A COM source hosted by Frame Server. The stub may be UMDF/KMDF/WDM and needs a certified package. It registers `KSCATEGORY_VIDEO_CAMERA` (+ VIDEO/CAPTURE for DirectShow) and `CustomCaptureSourceClsid` (`stream/frame-server-custom-media-source`). | Rejected for the ISP. DMA, the DART, interrupts and firmware IPC would still need a kernel driver, plus a private user↔kernel interface. That is two components where KS needs one. |
+| Inbox UVC | Serves UVC (USB video class) devices. | Not applicable (no USB). |
+
+Consequences for the driver:
+
+- Interfaces: `KSCATEGORY_VIDEO_CAMERA`, `KSCATEGORY_VIDEO` and
+  `KSCATEGORY_CAPTURE` (already in the INF).
+- Format: NV12 first (the DMFT page recommends NV12, then YUY2; MJPEG/RGB are
+  not recommended); YUY2 only if a legacy DirectShow client needs it.
+- Privacy: "HLK requires that a visible indicator LED be ON when the ISP is
+  capturing sensor data" (`stream/camera-privacy-controls`). A kill switch,
+  if any, belongs in ISP firmware, not in a driver.
+  `KSPROPERTY_CAMERACONTROL_PRIVACY` is Get-only and is needed only with a
+  shutter or kill switch. J313 has neither, so the property is not exposed.
+- Power: none of the pages read prescribes sensor-off-when-idle or KS
+  `SetPower` behaviour. The privacy pages assume the ISP is in D3 when idle.
+  The stream-scoped power design (§5) stays a project decision, and is
+  labelled as such.
+- Not settled by these pages: Windows Hello needs RGB+IR (J313 has no IR,
+  so no Hello face); `FSSensorGroupID` and Camera Profile V2 INF details
+  (U13); the Microsoft AVStream sample location (not linked from the pages
+  read).
 
 ## 4. Translation
 
@@ -295,13 +390,14 @@ no AppleIsp package). BEFORE texts: `EXPERIMENTS_BEFORE.md`; filled run sheets w
 | U4 | system firmware of this J313 (ADT fixtures say `V13_5`) | S0a |
 | U5 | narrowed: Asahi re-boots the firmware on the same iBoot segments at every stream; unobserved here | S3 (tenth stream) |
 | U6 | whether the dart-isp DAPF is already programmed by iBoot on the Windows path or needs m1n1 `dapf_init` (Linux path does it); fabric/DART tunables are not needed per Asahi | S1 / S1a |
-| U7 | camera LED wiring (sensor rail, ISP firmware GPIO, or AP GPIO) | S1 (must stay off) / S2 |
+| U7 | camera LED wiring. Hypothesis (§2.5): sensor supply switched by the firmware at CH_START; alternatives: follows ISP power, or a host GPIO (none in the Asahi DT) | CAM-E2 (must stay off at detection) / CAM-E4 (on only while streaming) |
 | U8 | teardown on remove: DART L1/L2 pages are kept for the device lifetime and a queued repost work item / DPC is not drained yet (must be fixed before stage 2) | implementation |
 | U9 | ~~DataLength of 64-bit integers~~ avoided: the contract is one buffer (`ICFG`); only `PSTA` is an integer and fits in 32 bits | — |
 | U10 | DART fault interrupt handling (line shared into the ISR) | S1b |
 | U11 | macOS location of the IMX248 setfile (`isp_1820_01XX.dat` identity, magic and size known from Asahi) and which module revision this J313 has | user's own macOS (Asahi installer extraction logic not read) |
 | U12 | ~~buffer-exchange size~~ resolved: message size is `max(0x280, list size)` | — |
 | U13 | Camera class GUID / Frame Server registration details | builder (`devguid.h`) + S2 |
+| U15 | dynamic IOVA window: whether the 13.5 firmware asks SHAREDMALLOC for more than the ≥ 196 MiB window (m1n1 12.3 trace: far less) | CAM-E2 receipt / CAM-E4 |
 | U14 | ~~Asahi ISP driver source~~ read 2026-11-12 at `77cb8f24` | — |
 
 ## 8. Portability (M2, M3, M4, M5)
@@ -338,6 +434,15 @@ table field `dsid_count = 1`); t6020/t8122 need `scl1` and `lpdp`; meta sizes
 are 0x4840 (t8112 generation) and 0x4a40 (t6031); m1n1 `isp.c` gives
 revisions 0xb3091 (t6000), 0xc1090 (t8112), 0xc3091 (t6020) and their heap
 tops. Each port still needs its own S0a–S2 hardware checkpoints.
+
+Sensor power and the LED are firmware-owned on every Apple ISP generation
+the Asahi driver supports (§2.5). A port therefore adds no power-sequencing
+code for the sensor, only the SoC's ISP domain list (already a table field)
+and a sensor table entry. The IOVA plan takes the heap top from the
+OS-firmware table and the DART VM size from the SoC table. The dynamic
+window ends at the firmware's 256 MiB shared limit on every SoC, so the L2
+budget (`AISP_MAX_L2`) needs no per-SoC change unless a firmware moves that
+limit (a host test would then fail on the boot-args rule).
 
 ## 9. Effort estimate (honest)
 

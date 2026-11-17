@@ -870,6 +870,182 @@ static void test_boot_handshake(void)
     fake_free(&h);
 }
 
+/* ------------------------------------------------ property / exhaustive -- */
+static uint64_t lcg_state = 0x9e3779b97f4a7c15ull;
+static uint64_t lcg(void)
+{
+    lcg_state = lcg_state * 6364136223846793005ull + 1442695040888963407ull;
+    return lcg_state >> 11;
+}
+
+/* Every (state, event) pair against the specification table written out
+ * independently of aisp_cmd.c (DESIGN.md "Privacy"): -1 = rejected. */
+static void test_stream_exhaustive(void)
+{
+    enum { I = AISP_STREAM_IDLE, C = AISP_STREAM_CONFIGURED, St = AISP_STREAM_STREAMING,
+           Sp = AISP_STREAM_STOPPING, F = AISP_STREAM_FAULT, X = -1 };
+    /* events: CONFIGURE, CH_START_ACK, STOP, CH_STOP_ACK, FAULT, RESET */
+    static const int spec[5][6] = {
+        /* IDLE       */ {C, X, X, X, F, I},
+        /* CONFIGURED */ {X, St, Sp, X, F, X},
+        /* STREAMING  */ {X, X, Sp, X, F, X},
+        /* STOPPING   */ {X, X, X, I, F, X},
+        /* FAULT      */ {X, X, X, X, F, I},
+    };
+    int bad = 0;
+    for (int s = 0; s < 5; s++)
+        for (int e = 0; e <= AISP_EV_RESET; e++) {
+            enum aisp_stream_state n = (enum aisp_stream_state)77;
+            int rc = aisp_stream_next((enum aisp_stream_state)s, (enum aisp_stream_event)e, &n);
+            if (spec[s][e] == X)
+                bad += rc != AISP_E_STATE || n != (enum aisp_stream_state)77; /* output untouched */
+            else
+                bad += rc != AISP_OK || (int)n != spec[s][e];
+        }
+    CHECK(bad == 0);
+    /* An unknown state accepts only FAULT. */
+    enum aisp_stream_state n;
+    CHECK(aisp_stream_next((enum aisp_stream_state)9, AISP_EV_CONFIGURE, &n) == AISP_E_STATE);
+    CHECK(aisp_stream_next((enum aisp_stream_state)9, AISP_EV_FAULT, &n) == AISP_OK && n == AISP_STREAM_FAULT);
+    for (int s = 0; s < 5; s++)
+        CHECK(aisp_stream_may_deliver((enum aisp_stream_state)s) == (s == AISP_STREAM_STREAMING));
+
+    /* Privacy reachability: over all event sequences up to length 8 from
+     * IDLE, a state that may deliver frames is reached only by a step
+     * CONFIGURED --CH_START_ACK--> STREAMING (the acknowledged CH_START). */
+    int violations = 0, deliveries = 0;
+    for (uint32_t code = 0; code < 1679616u; code++) { /* 6^8 */
+        enum aisp_stream_state s = AISP_STREAM_IDLE, prev;
+        uint32_t c = code;
+        for (int k = 0; k < 8; k++, c /= 6) {
+            enum aisp_stream_event ev = (enum aisp_stream_event)(c % 6);
+            prev = s;
+            if (aisp_stream_next(s, ev, &s) != AISP_OK)
+                continue;
+            if (aisp_stream_may_deliver(s) && !aisp_stream_may_deliver(prev)) {
+                deliveries++;
+                violations += !(prev == AISP_STREAM_CONFIGURED && ev == AISP_EV_CH_START_ACK);
+            }
+        }
+    }
+    CHECK(violations == 0 && deliveries > 0);
+}
+
+/* IOVA plan: for both heap tops in the fw table and any extra-heap size the
+ * firmware may report, every region is page aligned, inside the DART VM,
+ * disjoint from the others, and the dynamic window starts above them all. */
+static void test_plan_invariants(void)
+{
+    const enum aisp_os_fw fws[] = {AISP_OS_FW_12_3, AISP_OS_FW_12_4, AISP_OS_FW_13_5};
+    int bad = 0, plans = 0;
+    for (size_t f = 0; f < sizeof(fws) / sizeof(fws[0]); f++) {
+        uint64_t top;
+        CHECK(aisp_fw_heap_top(S, fws[f], &top) == AISP_OK);
+        for (uint64_t extra = AISP_PAGE; extra <= 0x8000000; extra += 0x3fc000) {
+            struct aisp_iova_plan p;
+            struct aisp_stage1_report rep = {7, 0xef40, 1, (uint32_t)extra, 0};
+            CHECK(aisp_plan_static(ref_seg, top, &p) == AISP_OK);
+            int rc = aisp_plan_after_stage1(&rep, S->dart_vm_size, &p);
+            if (rc != AISP_OK) {
+                bad += rc != AISP_E_RANGE; /* only "does not fit" is acceptable */
+                continue;
+            }
+            plans++;
+            const uint64_t r[][2] = {{p.text_iova, p.text_size}, {p.data_iova, p.data_size},
+                                     {p.heap_iova, p.heap_size}, {p.ipc_iova, p.ipc_size},
+                                     {p.extra_iova, p.extra_size}};
+            const size_t nr = sizeof(r) / sizeof(r[0]);
+            for (size_t i = 0; i < nr; i++) {
+                bad += (r[i][0] % AISP_PAGE) != 0 || (r[i][1] % AISP_PAGE) != 0 || r[i][1] == 0;
+                bad += r[i][0] + r[i][1] > S->dart_vm_size;
+                bad += r[i][0] + r[i][1] > p.dyn_base;
+                for (size_t j = i + 1; j < nr; j++)
+                    bad += r[i][0] < r[j][0] + r[j][1] && r[j][0] < r[i][0] + r[i][1];
+            }
+            bad += p.heap_iova + p.heap_size != top || p.ipc_iova < top;
+            bad += p.bootargs_iova < p.ipc_iova || p.bootargs_iova + AISP_BOOTARGS_SIZE > p.ipc_iova + p.ipc_size;
+            bad += p.cmd_iova < p.bootargs_iova + AISP_BOOTARGS_SIZE || p.cmd_iova >= p.ipc_iova + p.ipc_size;
+            bad += p.dyn_base % AISP_PAGE != 0 || p.dyn_limit > S->dart_vm_size || p.dyn_base >= p.dyn_limit;
+            struct aisp_bootargs ba;
+            aisp_bootargs_from_plan(&p, 1, &ba);
+            bad += ba.shared_base != top || ba.shared_base + ba.shared_size != 0x10000000;
+        }
+    }
+    CHECK(bad == 0 && plans > 20);
+}
+
+/* Allocator: a long pseudo-random alloc/free sequence never hands out an
+ * unaligned, out-of-window or overlapping range (guard page included), and
+ * free returns exactly what alloc recorded. */
+static void test_iova_allocator_property(void)
+{
+    static struct aisp_iova_alloc a;
+    struct { uint64_t iova, size; uint32_t tag; } live[AISP_IOVA_SLOTS];
+    uint32_t nlive = 0;
+    const uint64_t base = 0x3a28000, limit = 0x3a28000 + 0x2000000;
+    int bad = 0, allocs = 0, nomem = 0;
+    aisp_iova_init(&a, base, limit);
+    for (int step = 0; step < 50000; step++) {
+        if (nlive && (lcg() % 3 == 0 || nlive == AISP_IOVA_SLOTS)) {
+            uint32_t k = (uint32_t)(lcg() % nlive);
+            uint64_t sz = 0;
+            uint32_t tag = 0;
+            bad += aisp_iova_free(&a, live[k].iova, &sz, &tag) != AISP_OK;
+            bad += sz != ((live[k].size + AISP_PAGE - 1) & ~(uint64_t)(AISP_PAGE - 1)) || tag != live[k].tag;
+            live[k] = live[--nlive];
+            continue;
+        }
+        uint64_t size = 1 + lcg() % 0x300000, iova = 0;
+        uint32_t tag = (uint32_t)step;
+        int rc = aisp_iova_alloc(&a, size, tag, &iova);
+        if (rc == AISP_E_NOMEM) {
+            nomem++;
+            continue;
+        }
+        bad += rc != AISP_OK;
+        allocs++;
+        uint64_t rs = (size + AISP_PAGE - 1) & ~(uint64_t)(AISP_PAGE - 1);
+        bad += iova % AISP_PAGE != 0 || iova < base || iova + rs > limit;
+        for (uint32_t i = 0; i < nlive; i++) {
+            uint64_t ls = (live[i].size + AISP_PAGE - 1) & ~(uint64_t)(AISP_PAGE - 1);
+            bad += iova < live[i].iova + ls + AISP_GUARD && live[i].iova < iova + rs + AISP_GUARD;
+        }
+        live[nlive].iova = iova, live[nlive].size = size, live[nlive].tag = tag, nlive++;
+    }
+    while (nlive)
+        bad += aisp_iova_free(&a, live[--nlive].iova, NULL, NULL) != AISP_OK;
+    uint64_t first;
+    CHECK(bad == 0 && allocs > 1000 && nomem > 0);
+    CHECK(a.count == 0 && aisp_iova_alloc(&a, 1, 0, &first) == AISP_OK && first == base);
+}
+
+/* Messages: pack/unpack is the identity and little-endian on every word. */
+static void test_msg_roundtrip(void)
+{
+    int bad = 0;
+    for (int n = 0; n < 4096; n++) {
+        struct aisp_msg m, r;
+        uint8_t b[AISP_MSG_SIZE];
+        for (int i = 0; i < 8; i++)
+            m.arg[i] = lcg() ^ (lcg() << 53);
+        aisp_msg_pack(&m, b);
+        for (int i = 0; i < 8; i++)
+            for (int k = 0; k < 8; k++)
+                bad += b[8 * i + k] != (uint8_t)(m.arg[i] >> (8 * k));
+        aisp_msg_unpack(b, &r);
+        bad += memcmp(&m, &r, sizeof(m)) != 0;
+        /* A host-to-firmware request is acknowledged only by its own IOVA
+         * with the low bit set. */
+        uint64_t req = m.arg[0] & ~1ull;
+        struct aisp_msg ack = m;
+        ack.arg[0] = req | 1;
+        bad += !aisp_h2t_acked(req, &ack);
+        ack.arg[0] = (req ^ 0x4000) | 1;
+        bad += aisp_h2t_acked(req, &ack);
+    }
+    CHECK(bad == 0);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -888,6 +1064,10 @@ int main(void)
     test_dart_and_dma();
     test_acpi_windows_cover_registers();
     test_boot_handshake();
+    test_stream_exhaustive();
+    test_plan_invariants();
+    test_iova_allocator_property();
+    test_msg_roundtrip();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
