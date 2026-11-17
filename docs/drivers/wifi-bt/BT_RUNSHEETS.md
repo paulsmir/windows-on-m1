@@ -980,3 +980,24 @@ inf `1eb2c45dc90b0fd42ba39f6cc44a5825af4416899babafe2d63a94be988fa6d1`,
 cat `ad8a11d9fdbad9d91a6a24eacaec2e7d45e1a72b5e3f9cc0a1ad0b2988634082`.
 0.0.11.0 (885be0a37, sys `dfe14d0e22ba5b97d99d6ecb58122dc40d28dee744f8f9532abaa559788d805f`) is
 superseded for B7 by 0.0.12.0; tier sizes 97 / +2 / +50.
+
+---
+
+## Third review of 0.0.12.0, ACL size path → 0.0.13.0
+
+Bench: 0.0.12.0 tier-1 PASS (EXP2611 reference m1n1; EXP2612/2613 integration image); all new counters 0; Write_Scan_Enable asked 0 once and 2 once (ScanEnableReq0/2 = 1, 1/3 = 0) — the stack asks for page scan only, so device-initiated reconnection is possible at tier 3.  Buffer receipts (EXP2611): controller ACL 1021 × 8, LE ACL 251 × 15, host (0x0C33) 1020 × 65535.
+
+**(1) Controller → host.**  `bcmbt_d2h_validate` bounds the **whole** HCI ACL packet (4-byte header + payload) at `BCMBT_MAX_ACL_IN` = 1024 (`len <= BCMBT_MAX_ACL_IN`, len = header + payload).  The stack told the controller 1020 (Host_Buffer_Size), so a legal packet is at most 4 + 1020 = 1024 bytes and is always delivered; the oversize drop (1025–1032, `AclRxOversize`) can only hit a packet that violates the host buffer size.  BthMini reads with 5 + 1024 (EXP2587), so every delivered packet fits.
+
+**(2) Host → controller: a 1025-byte ACL packet is sent intact.**  Path: IOCTL_BTHX_WRITE_HCI (METHOD_NEITHER, no IOCTL size limit) → `bthx_write_parse` (ACL: header length must match, packet ≤ `BCMBT_HCI_MAX_ACL` = 1032) → `BtSend` → `bcmbt_xfer_enqueue` on the ACL H2D ring (`payload_size` 0, `mapped_payload_size` 1032 → every ACL packet goes in a 1032-byte mapped buffer, `len <= mapped_payload_size`).  No 1024 cap exists on the write side (`BCMBT_MAX_ACL_IN` is used only for reads and the capability).  Host test (0.0.13.0, `test_bcmbt.c`): 1024, 1025 (= 4 + 1021), 1026, 1032 bytes pass parse and enqueue and arrive byte for byte at the simulated device; 1033 is refused by both (beyond any packet the controller accepts: 4 + 1021 = 1025).  No pairing data loss on the write side; no code change was needed for (2).
+
+**(3) Low items (review), noted:**
+- Credit reset on every D0Exit (`bcmbt_policy_power_reset` → credit 1): after a suspend without power loss a command still in the controller would be over-granted once; HCI flow control only, the controller queues or rejects; accepted.
+- 0x0C35 refused at tiers 1/2 with a Command Complete (status 0x0C): the command normally has no event; a Command Complete is the specification's error answer (UNVERIFIED recall) and the stack never sent it (no 0x0C31 in any log); accepted.
+- Accept/Reject Sniff Request (0x0831/0x0832) were missing from the Command Status list — a peer that requests sniff (HID) would get the refusal as a Command Complete.  Fixed in 0.0.13.0 (trivial, tested).
+
+**0.0.13.0** (commit 4d2145d71, builder r18 `btbt-20261117T112715Z-r18`, RC 0, 0 errors, C6385 ×2 unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/`:
+sys `f065b4a0fdde16cce590f6c02f926f58d10d164ea871305d67dba392b5cc9d07`,
+inf `8d50ff2d307615db757897b78173e5178db2c45ced573eefc59c521e2c5bc73d`,
+cat `6579172074dfd7e38d3d1ba53c98ed3a0c9cf88e3a3598adf4619764b616a6f9`.
+Difference to 0.0.12.0 (tier-1 validated): the two opcodes' refusal event type and a host test — nothing on the tier-1 path.  B7 package: 0.0.13.0 (0.0.12.0 remains valid for B7 if the bench prefers the validated binary: only a sniff request from the peer would differ).
