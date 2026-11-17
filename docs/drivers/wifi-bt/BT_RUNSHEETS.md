@@ -431,3 +431,41 @@ transmit or answer, so starting the stack cannot transmit.
 - **B6b inquiry / LE active scan / pairing (B7)**: **transmit** (inquiry ID packets, scan
   requests, connection setup) → `RadioPolicy` 0 via `--allow-transmit`, **only after the
   user's explicit yes**.
+
+---
+
+## 0.0.5.0 supersedes 0.0.4.0 for B4b/B5 (bench review: deny-list refused)
+
+Package `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.5.0-3a02a42f8/` (unsigned),
+commit 3a02a42f8, builder `wifibt-build\btbt-20261117T003356Z-r10`, RC 0, 0 errors:
+sys `a159de48a910d23e4ac38bd43127848c34f0df8aa2c051da9c1d4ee4f241144a`,
+inf `e52888f7dfa0a8d3316d986d7da1ba5eab67d1c295f527cd3007e862403df04d`,
+cat `61aedd45cbc61c2c0a925c21d5ecf2c4e4efa532ed6544d38a1ea5f4adfc1653`.
+
+**Radio policy = DEFAULT DENY** (`bcmbt_policy.c`).  In `RadioPolicy` 1 (INF default) a
+stack command reaches the chip only if it is one of 97 local-only opcodes: controller
+reads, Reset, event masks / filter, local parameters used only by refused air procedures,
+local link-key store, local LE lists / keys / crypto, the inquiry cancels.  Conditional:
+`Write_Scan_Enable` value 0 only; LE scan enable (legacy and extended) only to disable,
+or for a passive scan when `PassiveScanAllowed` = 1 (B6a yes, default 0).  Everything
+else — every connection-addressed, inquiry, paging, connection, advertising, periodic,
+CIS/BIG, Status, Testing command and the whole vendor range 0xFC00–0xFFFF from the stack
+— is answered locally with Command Disallowed, counted, first opcode recorded.  The
+driver's own B4b vendor commands (0xFD97, 0xFE0D, 0xFC01) use the internal setup path,
+not the stack filter.
+
+Evidence: opcode numbers and names from Apple's IOBluetooth SDK header on the build host
+(`MacOSX15.5.sdk/.../IOBluetooth.framework/Headers/Bluetooth.h`), every allowed entry
+cross-checked against it by `tests/test_bt_bcmbt.py::test_allow_list_matches_sdk`; the
+air semantics of each command are the Core specification's, **not on this host**
+(DOWNLOADS WANTED) — the list stays limited to commands that are local by their
+definition.  Host test: exhaustive 0x0000–0xFFFF — every unlisted opcode refused with any
+parameters; mutation to default-allow is caught.
+
+B4b and B5 run sheets above apply unchanged with this package, with these updates:
+- B5 expected: `RadioPolicy` 1, `PassiveScanAllowed` 0, `PolicyRefused` ≥ 1 is normal (the
+  stack will try commands outside the list); `PolicyFirstRefusedOpcode` recorded.  If
+  BthPort refuses to initialise, the first refused opcode names the command it needed →
+  user/architect decision to add that one opcode, with its source.
+- B6a: `--passive-scan` sets `PassiveScanAllowed` 1 (user's yes); B6b/B7: `--allow-transmit`
+  (`RadioPolicy` 0, user's explicit yes).
