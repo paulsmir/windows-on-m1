@@ -667,6 +667,11 @@ struct aisp_ops {
     void (*stall_us)(void *ctx, uint32_t us);
     void *ctx;
     const struct aisp_soc *soc; /* register layout of the SoC behind ctx */
+    /* Monotonic microseconds.  When set, every bounded poll ends at its
+     * deadline in wall time, however long stall_us really sleeps (Windows:
+     * a 1 ms delay lasts one 15.6 ms tick, CAM-E2d 16 s instead of 1 s);
+     * NULL (host tests, firmware) counts the requested stall time instead. */
+    uint64_t (*now_us)(void *ctx);
 };
 
 /* m1n1 experiment tunables from the SoC table.  NOT applied by default: the

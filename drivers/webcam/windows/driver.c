@@ -369,7 +369,9 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         /* AispStop -> AispHwShutdown -> HwQuiesce drained the DPC and the
          * service work item, or left the core WEDGED with a live item.  A
          * queued resume restart found InD0 FALSE and only has to return. */
-        for (ULONG ms = 0; InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 && ms < 30000; ms++) {
+        /* 30 s deadline in interrupt time (a 1 ms delay lasts a whole tick). */
+        for (ULONG64 t0 = KeQueryInterruptTime(); InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 &&
+                                                  KeQueryInterruptTime() - t0 < 300000000ull;) {
             LARGE_INTEGER t;
             t.QuadPart = -10000;
             (void)KeDelayExecutionThread(KernelMode, FALSE, &t);

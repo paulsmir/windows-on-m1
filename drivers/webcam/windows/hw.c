@@ -119,6 +119,20 @@ static void OpStall(void *ctx, uint32_t us)
     KeDelayExecutionThread(KernelMode, FALSE, &t);
 }
 
+/* Every bounded wait is a deadline in interrupt time: a 1 ms
+ * KeDelayExecutionThread lasts a whole timer tick (15.6 ms by default), so
+ * counting iterations stretched the 1 s firmware wait to 16 s (CAM-E2d). */
+static uint64_t OpNowUs(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    return KeQueryInterruptTime() / 10;
+}
+
+static BOOLEAN Elapsed(ULONG64 Start100ns, ULONG Us)
+{
+    return KeQueryInterruptTime() - Start100ns >= 10ull * Us;
+}
+
 /* --------------------------------------------------------------- DART --- */
 static NTSTATUS AllocPage16k(PAISP_DEVICE Dev, SIZE_T Size, PVOID *Va, PVOID *Base, UINT64 *Pa)
 {
@@ -283,9 +297,12 @@ static UCHAR SvcPhase(PAISP_DEVICE Dev)
  * Passes are short (one ring drain); the holder never waits on the caller. */
 static BOOLEAN SvcEnterHost(PAISP_DEVICE Dev)
 {
-    for (ULONG ms = 0; ms < 2000; ms++) {
+    ULONG64 t0 = KeQueryInterruptTime();
+    for (;;) {
         if (SvcEnter(Dev, AISP_SVC_HOST))
             return TRUE;
+        if (Elapsed(t0, 2000000))
+            break;
         LARGE_INTEGER t;
         t.QuadPart = -10000; /* 1 ms */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
@@ -355,7 +372,7 @@ static int OpIoRead(void *ctx, uint64_t iova, void *data, size_t len)
 VOID AispHwInitOps(PAISP_DEVICE Dev)
 {
     struct aisp_ops o = {OpRead32, OpWrite32, OpPmgrRead32, OpPmgrWrite32, OpIoWrite, OpIoRead,
-                         OpMapNew, OpBarrier, OpStall, Dev, Dev->Soc};
+                         OpMapNew, OpBarrier, OpStall, Dev, Dev->Soc, OpNowUs};
     Dev->Ops = o;
 }
 
@@ -467,12 +484,14 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
     (void)OpIoWrite(Dev, Dev->Boot.plan.cmd_iova, Cmd->buf, Cmd->len);
     aisp_cmd_request(Cmd, Dev->Boot.plan.cmd_iova, &req);
     WriteSlotAndRing(Dev, io, &req);
-    for (ULONG us = 0; us < AISP_CMD_TIMEOUT_US; us += 1000) {
+    for (ULONG64 t0 = KeQueryInterruptTime();;) {
         KeMemoryBarrier();
         if (ReadSlot(Dev, io, io->cursor, &slot) && aisp_h2t_acked(req.arg[0], &slot)) {
             status = STATUS_SUCCESS;
             break;
         }
+        if (Elapsed(t0, AISP_CMD_TIMEOUT_US))
+            break;
         ServiceRingsPass(Dev, AISP_SVC_CMD);
         OpStall(Dev, 1000);
     }
@@ -714,12 +733,14 @@ static BOOLEAN HwQuiesce(PAISP_DEVICE Dev)
     KeFlushQueuedDpcs();
     /* Nothing can queue the work item any more; wait for a queued or running
      * one and for any pass (bounded: SubmitBuffers waits at most 1.5 s). */
-    for (ULONG ms = 0; ms < 5000; ms++) {
+    for (ULONG64 t0 = KeQueryInterruptTime();;) {
         KeAcquireSpinLock(&Dev->SvcLock, &irql);
         int rc = aisp_svc_drain(&Dev->Svc);
         KeReleaseSpinLock(&Dev->SvcLock, irql);
         if (rc == AISP_OK)
             return TRUE;
+        if (Elapsed(t0, 5000000))
+            break;
         LARGE_INTEGER t;
         t.QuadPart = -10000; /* 1 ms */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
@@ -947,11 +968,13 @@ static NTSTATUS SubmitBuffers(PAISP_DEVICE Dev)
     (void)OpIoWrite(Dev, Dev->Boot.plan.cmd_iova, raw, len);
     aisp_bufx_request(Dev->Boot.plan.cmd_iova, len, &req);
     WriteSlotAndRing(Dev, h2t, &req);
-    for (ULONG us = 0; us < AISP_BUF_TIMEOUT_US; us += 1000) {
+    for (ULONG64 t0 = KeQueryInterruptTime();;) {
         if (ReadSlot(Dev, h2t, h2t->cursor, &slot) && aisp_h2t_acked(req.arg[0], &slot)) {
             status = STATUS_SUCCESS;
             break;
         }
+        if (Elapsed(t0, AISP_BUF_TIMEOUT_US))
+            break;
         ServiceRingsPass(Dev, AISP_SVC_CMD);
         OpStall(Dev, 1000);
     }

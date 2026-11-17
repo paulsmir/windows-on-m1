@@ -663,6 +663,9 @@ struct fake {
     uint8_t bootargs_seen[AISP_BOOTARGS_SIZE];
     uint64_t whash; /* FNV-1a over every (offset, value) written: the write sequence */
     uint32_t wcount, writes_at_extra, control_at_extra, extra_calls;
+    uint64_t clock;       /* fake monotonic microseconds */
+    uint32_t oversleep;   /* a stall of us advances the clock by us * oversleep (0 = frozen clock) */
+    uint32_t polls;       /* stall calls */
 };
 
 static uint8_t *fake_at(struct fake *f, uint64_t iova, size_t len)
@@ -800,12 +803,20 @@ static void f_pmgr_write32(void *ctx, uint32_t off, uint32_t v)
 }
 
 static void f_barrier(void *ctx) { (void)ctx; }
-static void f_stall(void *ctx, uint32_t us) { ((struct fake *)ctx)->stalls += us; }
+static uint32_t f_pmgr_read_stuck(void *ctx, uint32_t off) { (void)ctx; (void)off; return 0; } /* actual never follows */
+static void f_stall(void *ctx, uint32_t us)
+{
+    struct fake *f = ctx;
+    f->stalls += us;
+    f->clock += (uint64_t)us * f->oversleep;
+    f->polls++;
+}
+static uint64_t f_now(void *ctx) { return ((struct fake *)ctx)->clock; }
 
 static struct aisp_ops ops_for(struct fake *f)
 {
     struct aisp_ops o = {f_read32, f_write32, f_pmgr_read32, f_pmgr_write32, f_iowrite, f_ioread,
-                         f_map_new, f_barrier, f_stall, f, S};
+                         f_map_new, f_barrier, f_stall, f, S, NULL};
     return o;
 }
 
@@ -1633,6 +1644,68 @@ static void test_dapf_idap(void)
     CHECK(aisp_idap_decode(aml + 0x40, TEST_MACHINE_IDAP_SIZE - 1, &d) == AISP_E_FORMAT);
 }
 
+/* Deadline-based waits (CAM-E2d: 1000 x "1 ms" took 16 s on Windows). */
+static void test_wait_deadline(void)
+{
+    struct aisp_boot st;
+    /* Each "1 ms" stall really lasts 16 ms: the stage-1 wait still ends at
+     * 1 s of wall time, after about 63 polls, not 1000 (16 s). */
+    struct fake a = {0};
+    a.revision = S->revision;
+    a.asc_status = 0x22;
+    a.fail_at = 1;
+    a.oversleep = 16;
+    struct aisp_ops oa = ops_for(&a);
+    oa.now_us = f_now;
+    CHECK(f_map_new(&a, 0x0, 0x9b4000) == 0 && f_map_new(&a, 0x9b4000, 0x41c000) == 0);
+    CHECK(aisp_boot_firmware(&oa, ref_seg, 0x1800000, 1, &st) == AISP_E_TIMEOUT);
+    CHECK(a.clock >= 1000000 && a.clock < 1000000 + 16000 + 16000);
+    CHECK(a.polls >= 62 && a.polls <= 64);
+    fake_free(&a);
+    /* Exact clock: same budget and poll count as the counted fallback. */
+    struct fake b = {0};
+    b.revision = S->revision;
+    b.asc_status = 0x22;
+    b.fail_at = 1;
+    b.oversleep = 1;
+    struct aisp_ops ob = ops_for(&b);
+    ob.now_us = f_now;
+    CHECK(f_map_new(&b, 0x0, 0x9b4000) == 0 && f_map_new(&b, 0x9b4000, 0x41c000) == 0);
+    CHECK(aisp_boot_firmware(&ob, ref_seg, 0x1800000, 1, &st) == AISP_E_TIMEOUT);
+    CHECK(b.clock == (uint64_t)AISP_POLL_STEPS * AISP_POLL_STEP_US && b.polls == AISP_POLL_STEPS);
+    fake_free(&b);
+    /* A clock that never advances still ends (requested time x 16). */
+    struct fake c = {0};
+    c.revision = S->revision;
+    c.asc_status = 0x22;
+    c.fail_at = 1;
+    c.oversleep = 0;
+    struct aisp_ops oc = ops_for(&c);
+    oc.now_us = f_now;
+    CHECK(f_map_new(&c, 0x0, 0x9b4000) == 0 && f_map_new(&c, 0x9b4000, 0x41c000) == 0);
+    CHECK(aisp_boot_firmware(&oc, ref_seg, 0x1800000, 1, &st) == AISP_E_TIMEOUT);
+    CHECK(c.stalls == 16ull * AISP_POLL_STEPS * AISP_POLL_STEP_US);
+    fake_free(&c);
+    /* A boot that succeeds is unaffected by the clock. */
+    struct fake d = {0};
+    d.revision = S->revision;
+    d.asc_status = 0x2a;
+    d.oversleep = 16;
+    struct aisp_ops od = ops_for(&d);
+    od.now_us = f_now;
+    CHECK(f_map_new(&d, 0x0, 0x9b4000) == 0 && f_map_new(&d, 0x9b4000, 0x41c000) == 0);
+    CHECK(aisp_boot_firmware(&od, ref_seg, 0x1800000, 1, &st) == AISP_OK && st.phase == AISP_PHASE_READY);
+    fake_free(&d);
+    /* Power-on poll: a state that never follows ends at 10 ms of wall time. */
+    struct fake e = {0};
+    e.oversleep = 16;
+    struct aisp_ops oe = ops_for(&e);
+    oe.now_us = f_now;
+    oe.pmgr_read32 = f_pmgr_read_stuck;
+    CHECK(aisp_power_on(&oe) == AISP_E_TIMEOUT);
+    CHECK(e.clock >= AISP_PMGR_POLL_US && e.clock < AISP_PMGR_POLL_US + 2 * 160);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1653,6 +1726,7 @@ int main(void)
     test_boot_handshake();
     test_boot_diag_snapshot();
     test_dapf_idap();
+    test_wait_deadline();
     test_stream_exhaustive();
     test_plan_invariants();
     test_iova_allocator_property();

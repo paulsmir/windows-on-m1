@@ -10,6 +10,33 @@
 
 bool aisp_pmgr_ps_active(uint32_t ps_word) { return ((ps_word >> 4) & 0xf) == AISP_PS_ON; }
 
+/* Bounded wait.  Expired when now_us says the budget has passed, or (no
+ * clock, or a clock that does not advance) when the requested stall time
+ * reaches the budget times AISP_WAIT_SLACK. */
+#define AISP_WAIT_SLACK 16u
+struct wait {
+    uint64_t start, spent;
+};
+
+static void wait_init(const struct aisp_ops *o, struct wait *w)
+{
+    w->start = o->now_us ? o->now_us(o->ctx) : 0;
+    w->spent = 0;
+}
+
+static bool wait_expired(const struct aisp_ops *o, const struct wait *w, uint32_t budget_us)
+{
+    if (o->now_us && o->now_us(o->ctx) - w->start >= budget_us)
+        return true;
+    return w->spent >= (uint64_t)budget_us * (o->now_us ? AISP_WAIT_SLACK : 1u);
+}
+
+static void wait_step(const struct aisp_ops *o, struct wait *w, uint32_t us)
+{
+    o->stall_us(o->ctx, us);
+    w->spent += us;
+}
+
 static void mask32(const struct aisp_ops *o, uint32_t off, uint32_t clear, uint32_t set)
 {
     uint32_t v = o->read32(o->ctx, off);
@@ -25,14 +52,14 @@ int aisp_power_on(const struct aisp_ops *o)
      * 10 ms poll budget). */
     for (uint32_t i = 0; i < o->soc->ps_count; i++) {
         o->pmgr_write32(o->ctx, aisp_ps_offset(o->soc, i), AISP_PS_ON);
-        uint32_t waited = 0;
+        struct wait w;
+        wait_init(o, &w);
         while (((o->pmgr_read32(o->ctx, aisp_ps_offset(o->soc, i)) >> 4) & 0xf) != AISP_PS_ON) {
-            if (waited >= AISP_PMGR_POLL_US) {
+            if (wait_expired(o, &w, AISP_PMGR_POLL_US)) {
                 aisp_power_off(o);
                 return AISP_E_TIMEOUT;
             }
-            o->stall_us(o->ctx, 10);
-            waited += 10;
+            wait_step(o, &w, 10);
         }
     }
     return AISP_OK;
@@ -84,20 +111,25 @@ static int asc_reset(const struct aisp_ops *o)
     for (uint32_t i = 0; i < AISP_RESET_BUSY_POLLS; i++)
         if (o->read32(o->ctx, o->soc->reg.busy[1]) == 0)
             break;
-    for (uint32_t i = 0; i < AISP_POLL_STEPS; i++) {
+    struct wait w;
+    wait_init(o, &w);
+    while (!wait_expired(o, &w, AISP_POLL_STEPS * AISP_POLL_STEP_US)) {
         if (o->read32(o->ctx, o->soc->reg.status) & AISP_ASC_STATUS_WFI_MASK)
             return AISP_OK;
-        o->stall_us(o->ctx, AISP_POLL_STEP_US);
+        wait_step(o, &w, AISP_POLL_STEP_US);
     }
     return AISP_E_STATE;
 }
 
+/* Asahi ISP_FIRMWARE_MAX_TRIES x ISP_FIRMWARE_MDELAY = 1 s, as a deadline. */
 static int poll_eq(const struct aisp_ops *o, uint32_t off, uint32_t want)
 {
-    for (uint32_t i = 0; i < AISP_POLL_STEPS; i++) {
+    struct wait w;
+    wait_init(o, &w);
+    while (!wait_expired(o, &w, AISP_POLL_STEPS * AISP_POLL_STEP_US)) {
         if (o->read32(o->ctx, off) == want)
             return AISP_OK;
-        o->stall_us(o->ctx, AISP_POLL_STEP_US);
+        wait_step(o, &w, AISP_POLL_STEP_US);
     }
     return o->read32(o->ctx, off) == want ? AISP_OK : AISP_E_TIMEOUT;
 }

@@ -11,8 +11,9 @@
 #define AISP_STR2(x) #x
 #define AISP_STR(x) AISP_STR2(x)
 /* Minor = driver line: 1 = up to the CAM-E2d diagnostics, 2 = + driver-owned DAPF,
- * 3 = + DART error baseline (read, then clear at DartInit). */
-#define AISP_MINOR 3
+ * 3 = + DART error baseline (read, then clear at DartInit),
+ * 4 = + deadline-based waits. */
+#define AISP_MINOR 4
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_DIAG)
 
 VS_VERSION_INFO VERSIONINFO

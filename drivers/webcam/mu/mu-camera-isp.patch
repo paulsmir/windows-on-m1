@@ -555,7 +555,7 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h
 --- MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	1970-01-01 01:00:00
 +++ MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	2026-11-17 15:46:34
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,765 @@
 +/*
 + * Apple ISP camera host protocol, portable C11 and portable across Apple SoCs.
 + *
@@ -1225,6 +1225,11 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 +    void (*stall_us)(void *ctx, uint32_t us);
 +    void *ctx;
 +    const struct aisp_soc *soc; /* register layout of the SoC behind ctx */
++    /* Monotonic microseconds.  When set, every bounded poll ends at its
++     * deadline in wall time, however long stall_us really sleeps (Windows:
++     * a 1 ms delay lasts one 15.6 ms tick, CAM-E2d 16 s instead of 1 s);
++     * NULL (host tests, firmware) counts the requested stall time instead. */
++    uint64_t (*now_us)(void *ctx);
 +};
 +
 +/* m1n1 experiment tunables from the SoC table.  NOT applied by default: the
