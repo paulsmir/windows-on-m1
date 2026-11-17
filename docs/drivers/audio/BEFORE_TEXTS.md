@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (built 2026-11-17 rev 2, NOT yet run)
+# Audio — preregistered run sheets (built 2026-11-17 rev 4, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually
 scheduled: next free EXP id, `date -u`, real m1n1/Mu/package hashes from the
@@ -14,7 +14,7 @@ Order and boots (one operator-free launcher boot each, recovery = bench pair):
 | 2 | AUDIO-M0 | m1n1 bench 6a9c2435 -> M0 bb538bf3 | 1 |
 | 3 | AUDIO-A1 | m1n1 M0 -> A1 0f58acd4 | 1 |
 | 4 | AUDIO-H0 | Mu MUCPC001 -> MUAUD002 5a4fffc1 (m1n1 A1) | 1 |
-| 5 | AUDIO-H1 | install AppleAudio 0.1.1.0 (90f38450) in the H0 boot, no playback | 0 (live install) |
+| 5 | AUDIO-H1 | install AppleAudio 0.1.2.0 (231acc11) in the H0 boot, no playback; plug/unplug jack | 0 (live install) |
 | 6 | AUDIO-H2 | play a 10 s 1 kHz -20 dBFS tone (tools/audio/audio_tone.ps1) | 0 (same boot) |
 
 Artifacts (worktree `.local/handoff/night-20261117/`, rev 2; the rev-1 builds af98fc78 /
@@ -25,11 +25,13 @@ MUAUD001 / 1caadb20 in the base checkout's `.local/handoff/night-20261117/` are 
   - A1 `m1n1-audio-a1-50c0afe7.macho` 0f58acd4f06a01fd21f6122dcf829c684ade5ec4b225016acdb222e4384b8485 (A1 also turns DART stream 2 off at entry)
 - Mu `drv-audio-mu-muaud002/`: MUAUD002 `J313_EFI-muaud002.fd`
   5a4fffc114fd152384eee402f1ff2ebacb63bf9392b02b93b573e10c6d469a67 (= MUCPC001 + Device AUDI only)
-- Package `drv-audio-pkg-90f38450/` (AppleAudio 0.1.1.0, driver-owned DART stream 2, signed 35F48BAE,
-  Inf2Cat 10_NI_ARM64 0 errors/0 warnings):
-  AppleAudio.sys 2113d18104e5d4d70564192d4cdb9edcf96dc766415f364c7cfa49808f176576,
-  AppleAudio.inf 09223a73ed531d05279d0dacb15031ed661abc4142bb27ccbe5c0cbec0f6a9f0,
-  appleaudio.cat 9769a1cda36f7b3a614b70e1d4e42a18f31ae906b76b571c370449732d61b1c3
+- Package `drv-audio-pkg-231acc11/` (AppleAudio 0.1.2.0: driver-owned DART stream 2 + tip-sense jack
+  detection, signed 35F48BAE, Inf2Cat 10_NI_ARM64 0 errors/0 warnings; git archive tar
+  cf94b469218fb0eff3b247b0cfef3b8e2b9d55ca6286f0c70cd681b68ede74ff):
+  AppleAudio.sys 5ed49f42eec96df8daeff58e760d8cd95f049e5e10945a54ace93afc266ac395,
+  AppleAudio.inf 777438154fe20e913669a64133f597d4d11788f294dbccc4c52127da51e13261,
+  appleaudio.cat 690b449b6c9782e2768a25f21dadd2b449689baeb3f032b1a83809e2003e3336
+  (0.1.1.0 / 90f38450 superseded)
 
 Recovery for every sheet: bench pair m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34
 (BENCH-M1N1.json); with a package installed first
@@ -73,13 +75,17 @@ driver's first I2C/DART access would hit unmapped/unpowered MMIO).
 - Expected: `ACPI\APPL0006\0` present, Code 28; `pnputil /enum-devices` otherwise identical.
 - Failure: resource conflict / boot change -> MUCPC001.
 
-## AUDIO-H1 — AppleAudio 0.1.1.0 installed, no playback
+## AUDIO-H1 — AppleAudio 0.1.2.0 installed, no playback, jack detection
 - WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
   buffer outside identity RAM; (3) start only reads the codec DEVID and writes the init/mute plan; no
   DMA happens before a stream runs.
-- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 90f38450), live in the H0 boot.
+- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 231acc11), live in the H0 boot.
 - Expected: `ACPI\APPL0006\0` started (no problem code), endpoint "Headphones" listed (Get-PnpDevice
-  -Class AudioEndpoint); m1n1 log silent (no DART/SError lines).
+  -Class AudioEndpoint); m1n1 log silent (no DART/SError lines). Jack: nothing plugged -> endpoint
+  "unplugged"; operator plugs wired headphones -> "active" within ~1 s (500 ms poll); unplug ->
+  "unplugged" (Get-PnpDevice -Class AudioEndpoint status before/after).
+- Failure (jack): state never changes -> TSRS_PLUG_STATUS / ts-inv wrong; record, and run H2 only
+  with headphones plugged and the endpoint "active".
 - Failure: Code 10 -> setupapi.dev.log + problem status (codec DEVID mismatch / I2C timeout / AMID);
   bugcheck -> dump first, then recovery.
 
