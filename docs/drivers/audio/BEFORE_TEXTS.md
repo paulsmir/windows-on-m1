@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18, 2026-11-17; A0 rev 4 PASS EXP2624, M0 PASS EXP2625 on integration v1; rebased on the Wi-Fi profile's v2 base; M0 re-run and A1 onward NOT yet run)
+# Audio — preregistered run sheets (rev 18c, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 onward NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -17,6 +17,18 @@ audio/int-gsiv963 db876da9. The audio builds are 0ee428cc, from the m1n1 line's 
 (acd87ec0 changes only a test).
 
 Rev 17's base was INT-0a (dcf1b9b8 v1 flags-off + fd94b781); M0 PASSed on it (EXP2625).
+**Bench results on the v2 base (architect, 2026-11-17):**
+- **EXP2655 (A0 rev 5, 812894dad):** A0_MISMATCHES 0.
+- **EXP2656 (M0 v2 f911bd8e):** the bench rebuilt 0ee428cc itself (u-bench = f22f2186, u-audsdz =
+  f911bd8e, both bit for bit). Results:
+  - the expected line, word 0x00076a02 -> 0x00076a02;
+  - PnP 82, Wi-Fi gate OK;
+  - 0 PACED / 0 STORM;
+  - IRQSTAT v960 24463 at boot, then ~2.3k per window, v857 0.85-1.7k, v695 207; no v963/v964,
+    as expected for M0;
+  - clean restart.
+
+Next: A1 -> H0 -> H1 -> H2 with Pavel, audio last in the evening order.
 **Recovery for every sheet:** the Wi-Fi profile pair (f22f2186 + fd94b781). With AppleAudio
 installed, first `pnputil /disable-device "ACPI\APPL0006\0"`, then
 `pnputil /delete-driver <oemNN.inf> /uninstall`.
@@ -54,8 +66,8 @@ m1n1 change (a pace = true row for 626/630), not tonight.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
-| 1 | AUDIO-M0 v2 (re-run, unattended, afternoon) | m1n1 f22f2186 -> M0 `u-audsdz` f911bd8e (+ APPLE_AUDIO_SDZ_GUARD) | 1 | no |
-| 2 | AUDIO-A0 rev 5 | none (read-only proxy script, at the proxy stop before A1; the architect reads it before A1) | 0 (at `Running proxy`) | yes (present) |
+| 1 | AUDIO-M0 v2 (**PASS, EXP2656**) | m1n1 f22f2186 -> M0 `u-audsdz` f911bd8e (+ APPLE_AUDIO_SDZ_GUARD) | 1 | no |
+| 2 | AUDIO-A0 rev 5 (**PASS, EXP2655**: A0_MISMATCHES 0, receipt 1db48f31…) | none (read-only proxy script) | 0 (at `Running proxy`) | no |
 | 3 | AUDIO-A1 | m1n1 M0 f911bd8e -> A1 `u-audplat` bb91412e (+ APPLE_AUDIO_PLATFORM; routes 626->963, 630->964; SoC watchdog around the plan; reset hook SDZ only) | 1 | yes: present for a hang (self-recovering; card) |
 | 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | yes (present) |
 | 5 | AUDIO-H1 | install AppleAudio 0.1.11.0 (41038e54), live, no stream | 0 | yes: plug, then unplug headphones |
