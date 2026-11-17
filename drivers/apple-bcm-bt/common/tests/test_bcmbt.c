@@ -326,6 +326,40 @@ static void test_hci_tx_and_rx(void)
     raw = dev_take(BCMBT_XFER_ACL_H2D, got, &len);
     CHECK(len == 1032 && !memcmp(got, acl, 1032));
     CHECK(bcmbt_xfer_enqueue(&R, bcmbt_xfer_by_id(&R, BCMBT_XFER_ACL_H2D), acl, 1036, &k) == BCMBT_E_TOOBIG);
+    /* 0.0.13.0 (B7 size question): the controller takes 1021-byte ACL payloads (EXP2611
+     * Read_Buffer_Size), so BthPort may write 4 + 1021 = 1025-byte packets.  The whole H2D
+     * path - BthX WRITE_HCI parse (cap 1032) and the mapped ACL ring buffer (1032) -
+     * carries 1020 / 1021 / 1024 / 1025 / 1026-byte packets byte for byte; only > 1032
+     * (payload > 1028, beyond any HCI ACL the controller accepts) is refused. */
+    {
+        static const uint32_t sizes[] = { 4u + 1020u, 4u + 1021u, 1024u, 1025u, 1026u, 1032u, 1033u };
+        static uint8_t ctxbuf[BTHX_CTX_HDR + 1040];
+        unsigned s;
+        for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+            uint32_t n = sizes[s], plen;
+            uint8_t type = 0;
+            const uint8_t *pkt = NULL;
+            uint8_t pk[1040];
+            for (i = 0; i < n; i++)
+                pk[i] = (uint8_t)(i * 7u + s);
+            pk[0] = 0x01; pk[1] = 0x20;                       /* handle 1, start of packet */
+            bcmbt_put16(pk + 2, (uint16_t)(n - 4u));          /* ACL length = payload */
+            bcmbt_put32(ctxbuf, n);
+            ctxbuf[4] = BTHX_TYPE_ACL;
+            memcpy(ctxbuf + BTHX_CTX_HDR, pk, n);
+            if (n > BCMBT_HCI_MAX_ACL) {
+                CHECK(bthx_write_parse(ctxbuf, BTHX_CTX_HDR + n, &type, &pkt, &plen) == BCMBT_E_TOOBIG);
+                CHECK(bcmbt_xfer_enqueue(&R, bcmbt_xfer_by_id(&R, BCMBT_XFER_ACL_H2D), pk, n, &k) == BCMBT_E_TOOBIG);
+                continue;
+            }
+            CHECK(bthx_write_parse(ctxbuf, BTHX_CTX_HDR + n, &type, &pkt, &plen) == BCMBT_OK);
+            CHECK(type == BTHX_TYPE_ACL && plen == n && !memcmp(pkt, pk, n));
+            CHECK(bcmbt_xfer_enqueue(&R, bcmbt_xfer_by_id(&R, BCMBT_XFER_ACL_H2D), pkt, plen, &k) == BCMBT_OK);
+            raw = dev_take(BCMBT_XFER_ACL_H2D, got, &len);
+            CHECK(len == n && !memcmp(got, pk, n));           /* intact, not truncated */
+            (void)raw;
+        }
+    }
 
     /* event in: in completion footer; done returns the slot (head 15 -> 16) */
     {

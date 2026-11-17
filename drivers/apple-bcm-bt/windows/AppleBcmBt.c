@@ -39,7 +39,7 @@
 #include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.12.0"
+#define BT_VERSION_STR L"0.0.13.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
