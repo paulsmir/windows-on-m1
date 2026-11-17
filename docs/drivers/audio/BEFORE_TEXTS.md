@@ -1,25 +1,36 @@
-# Audio — preregistered run sheets (rev 17, 2026-11-17; A0 rev 4 PASS EXP2624, M0 PASS EXP2625; A1 onward NOT yet run)
+# Audio — preregistered run sheets (rev 18, 2026-11-17; A0 rev 4 PASS EXP2624, M0 PASS EXP2625 on integration v1; rebased on the Wi-Fi profile's v2 base; M0 re-run and A1 onward NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
 against the sheet before it. No sheet can energize the speakers: SDZ (AP GPIO 181) is driven low by
 m1n1 from M0 on, and the driver has no speaker code.
 
-**Base (validated on the bench today):** INT-0a, EXP2612 PASS: m1n1 integration flags-off
-`m1n1-int-628318e7-off.macho` **dcf1b9b8** + Mu MUCPCWIFI001 **fd94b781**. INT-0b (EXP2613, + SMC0
-node) PASSed but ended with a shutdown hang on a Wi-Fi BAR read abort (correction to EXP2613), so
-the audio sheets start from INT-0a, not INT-0b.
-**Recovery for every sheet:** the INT-0a pair (dcf1b9b8 + fd94b781). With AppleAudio installed,
-first `pnputil /disable-device "ACPI\APPL0006\0"`, then `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 35e654ff**: the
+**Base (rev 18): the Wi-Fi profile's bench pair**, EXP2648 and EXP2651:
+- m1n1 **f22f2186** = integration/all-flags-v2 dd12d3d0, untagged, bench flags +
+  APCIE_BAR_FAULT_FIXUP + IRQ_STAT + IRQ_PACE (`m1n1-integration/pace2`);
+- Mu MUCPCWIFI001 **fd94b781**;
+- guest with AppleBcmWlan 0.1.53.0 installed.
+
+v2 fixed the Wi-Fi restart wedge (BAR fault) and the interrupt storm. The audio commits are carried
+onto v2 unchanged: integration/all-flags-v2 acd87ec0. Every audio file there is byte-identical to
+audio/int-gsiv963 db876da9. The audio builds are 0ee428cc, from the m1n1 line's `tonight` build
+(acd87ec0 changes only a test).
+
+Rev 17's base was INT-0a (dcf1b9b8 v1 flags-off + fd94b781); M0 PASSed on it (EXP2625).
+**Recovery for every sheet:** the Wi-Fi profile pair (f22f2186 + fd94b781). With AppleAudio
+installed, first `pnputil /disable-device "ACPI\APPL0006\0"`, then
+`pnputil /delete-driver <oemNN.inf> /uninstall`.
+**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 bb91412e**: the
 driver's first I2C or DART access would hit unmapped or unpowered MMIO.
+**Operator card for the evening:** `OPERATOR-CARD.md`. **H1/H2 self-check against the built
+driver:** `H1H2-SELFCHECK.md`.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
-| 1 | AUDIO-A0 rev 5 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
-| 2 | AUDIO-M0 (PASS, EXP2625) | m1n1 dcf1b9b8 -> M0 `audiosdz` 8db52c08 (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
-| 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` 35e654ff (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964; SoC watchdog around the plan; reset hook SDZ only) | 1 | no (self-recovering) |
-| 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | no |
+| 1 | AUDIO-M0 v2 (re-run, unattended, afternoon) | m1n1 f22f2186 -> M0 `u-audsdz` f911bd8e (+ APPLE_AUDIO_SDZ_GUARD) | 1 | no |
+| 2 | AUDIO-A0 rev 5 | none (read-only proxy script, at the proxy stop before A1; the architect reads it before A1) | 0 (at `Running proxy`) | yes (present) |
+| 3 | AUDIO-A1 | m1n1 M0 f911bd8e -> A1 `u-audplat` bb91412e (+ APPLE_AUDIO_PLATFORM; routes 626->963, 630->964; SoC watchdog around the plan; reset hook SDZ only) | 1 | yes: present for a hang (self-recovering; card) |
+| 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | yes (present) |
 | 5 | AUDIO-H1 | install AppleAudio 0.1.11.0 (41038e54), live, no stream | 0 | yes: plug, then unplug headphones |
 | 6 | AUDIO-H2 | play one 10 s tone | 0 | yes: listening (hearing precondition) |
 | 7 | AUDIO-H3 | one Modern Standby enter/exit with the tone stream closed | 0 | yes: wake the machine |
@@ -31,13 +42,20 @@ Artifacts (this worktree, `.local/handoff/night-20261117/`; every hash is from t
 
 | Role | File | SHA-256 | Provenance |
 |---|---|---|---|
-| m1n1 M0 | `drv-audio-m1n1-power-fe840915/m1n1-audio-fe840915-audiosdz.macho` | 8db52c0896d391438dc58893991f21ee9f0b98f3ee9c841b7b7dcf37179faa46 | branch audio/int-gsiv963 fe840915 = integration 628318e7 + GSIV move (f3c052b3, 28b6ab09) + ADT pin proof (aec2c700) + independent-review fixes (bbf7506b test, fe840915): the plan drives SDZ 181 only if the live ADT's `/arm-io/i2c1/audio-tas5770L-spkr-l` `function-reset` names GPIO 181 on the controller with /arm-io/gpio's phandle (else no action, failure 5); the write clears PERIPH [6:5] with MODE/DATA and the log prints the pin word before and after; integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1 |
-| m1n1 A1 | `drv-audio-m1n1-sdzhook-db876da9/m1n1-audio-db876da9-audioplat.macho` | 35e654ff0504069d7983711a456ddd52cb74ce098c2dbe77b2e9e2c8332174ad | audio/int-gsiv963 db876da9 = 6c19e6be (SoC watchdog armed 10 s before the executed plan, disabled after it; no /arm-io/wdt -> SDZ only, failure 9) + 54f179ce (RED contract test) + db876da9: the PSCI reset/off hook writes only the SDZ pin word (no audio DART access; it runs under RST-1's 3 s arm). Plus all of fe840915's A1 facts. The db876da9 audiosdz (62baf618) equals M0 8db52c08 except the two version-tag copies (14 bytes); 8db52c08 stays the M0 that ran |
+| **m1n1 M0 v2 (tonight)** | `drv-audio-m1n1-v2-0ee428cc/m1n1-int-0ee428cc-untagged-u-audsdz.macho` | f911bd8e25b3a76f956b71fdd5df955bd0202e5c99931b0b504a06b4805ad6a4 | integration/all-flags-v2 0ee428cc, untagged as f22f2186: f22f2186's exact flags + APPLE_AUDIO_SDZ_GUARD=1. The same procedure reproduces f22f2186 (u-bench) and 55bc0f71 (u-off) bit for bit. Object diff vs u-bench: + hv_apple_audio.o, hv.o and hv_psci.o differ (the hooks) |
+| **m1n1 A1 v2 (tonight)** | `drv-audio-m1n1-v2-0ee428cc/m1n1-int-0ee428cc-untagged-u-audplat.macho` | bb91412eb0601ed4b65f27d7c534d5283252255f4ec55a131231f3ea12d1eee1 | the same + APPLE_AUDIO_PLATFORM=1. Object diff vs u-bench: also hv_irq_routes.o and hv_apcie_ecam.o, both from the route-table capacity +2 (HV_IRQ_ROUTE_OWNER_AUDIO, printed in the ecam INTx log line). Audio routes are not paced: the only hv_irq_route_set_pace caller is the PCIe INTx registration. Checks: `verify-audio-on-v2.sh` VERIFY_AUDIO_V2 PASS. Reset hook 0x34 bytes = one read-modify-write of pin 181's word (+0x2d4, &~0x6f, &#124;0x2), no call, in both builds; watchdog armed/disarmed strings in A1 only; every f22f2186 symbol present, only audio symbols added. Host: the three audio tests PASS on acd87ec0; full suite 118/122 (the other four: three host-clang -Werror compile errors in files dd12d3d0..acd87ec0 does not touch, and the IRQ_PACE contract test, which PASSes in the git tree but fails in an export because it uses git grep) |
+| m1n1 M0 (v1, ran EXP2625) | `drv-audio-m1n1-power-fe840915/m1n1-audio-fe840915-audiosdz.macho` | 8db52c0896d391438dc58893991f21ee9f0b98f3ee9c841b7b7dcf37179faa46 | branch audio/int-gsiv963 fe840915 = integration 628318e7 + GSIV move (f3c052b3, 28b6ab09) + ADT pin proof (aec2c700) + independent-review fixes (bbf7506b test, fe840915): the plan drives SDZ 181 only if the live ADT's `/arm-io/i2c1/audio-tas5770L-spkr-l` `function-reset` names GPIO 181 on the controller with /arm-io/gpio's phandle (else no action, failure 5); the write clears PERIPH [6:5] with MODE/DATA and the log prints the pin word before and after; integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1 |
+| m1n1 A1 (v1, not run; source of the v2 audio files) | `drv-audio-m1n1-sdzhook-db876da9/m1n1-audio-db876da9-audioplat.macho` | 35e654ff0504069d7983711a456ddd52cb74ce098c2dbe77b2e9e2c8332174ad | audio/int-gsiv963 db876da9 = 6c19e6be (SoC watchdog armed 10 s before the executed plan, disabled after it; no /arm-io/wdt -> SDZ only, failure 9) + 54f179ce (RED contract test) + db876da9: the PSCI reset/off hook writes only the SDZ pin word (no audio DART access; it runs under RST-1's 3 s arm). Plus all of fe840915's A1 facts. The db876da9 audiosdz (62baf618) equals M0 8db52c08 except the two version-tag copies (14 bytes); 8db52c08 stays the M0 that ran |
 | m1n1 flags-off proof | `.../m1n1-audio-fe840915-off-untagged.macho` | 55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 | = integration flags-off untagged, bit for bit (dcf1b9b8 is the same source, tagged) |
 | Mu H0 | `drv-audio-mu-muaud004/J313_EFI-muaud004.fd` | d9be25cbbaa811ad6af00f3794a7053980de58c3e1d08aaef8914782e17f4e3f | APFS clone of MUCPCWIFI-verify (the tree that rebuilds fd94b781) + the audio include/define; integration docker command with KBD + WIFI_PCIE flags. DSDT vs MUCPCWIFI001: + Device (AUDI) only (3 disassembly header lines); Wi-Fi PCI1 and AGX SSDTs byte-identical; DSDT aml eef14438 |
 | AppleAudio | `drv-audio-pkg-41038e54/` | sys 87952cf45afc6fb0482b5892dc8aea08c7e41667341eeeac0ca8adc875352410, inf d9ef3d82caa7143f9cb544bf66b0b8d72d0759b5913afe636f49dad6beea489d, cat 7a545d026b9fb1b4cdcc98c40cd30ff4e81d6b5f12c84ba529da824c4b08d5c9; tar 259e253af8517884af9b1abd4e26944ba03091c36cd199ed060276968da7201a | 0.1.11.0, commit 41038e54: device model + GSIV 963/964 machine table + H3 receipts; /W4 /WX 0 warnings; Inf2Cat 10_NI_ARM64 0/0; signed 35F48BAE |
 
 **NOT to be staged:**
+- Integration v1 audio builds on the current bench (the Wi-Fi profile is v2): A1 35e654ff and M0
+  62baf618 (db876da9), and M0 8db52c08 (fe840915; it stays the M0 that PASSed EXP2625 on INT-0a).
+- The tagged v2 builds (t-audsdz 547d1ba0, t-audplat ae23d7d9) pass the same checks. They are not
+  the staging pair: the bench m1n1 f22f2186 is untagged, so only the untagged pair differs from it
+  by the audio flags alone.
 - m1n1 6c19e6be A1 5af53daf: superseded by db876da9 (its reset hook still turned the audio DART
   stream off).
 - m1n1 fe840915 A1 c46cdc0f: superseded by 6c19e6be (no reset path for a stall in the plan).
@@ -119,24 +137,28 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) both amps share SDZ = AP GPIO 181 (DT); (2) the protection design needs a guard below
   Windows (DESIGN.md 4.2); (3) M0 is inert otherwise: one plan action. Host test; the macho equals
   the integration audiosdz build except for the version tag.
-- Precondition: A0 rev 5 passed and the architect has read its receipt.
-- Variable: m1n1 dcf1b9b8 -> 8db52c08 (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
+- Precondition (v2 re-run): A0 rev 4 PASS EXP2624 (the constants M0 writes) and M0 PASS EXP2625 on
+  v1. A0 rev 5 changes only the tool's I2C reg decode; it runs before A1.
+- Variable: m1n1 f22f2186 -> f911bd8e (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; AppleBcmWlan
+  0.1.53.0 stays installed; no audio package. (v1: dcf1b9b8 -> 8db52c08, EXP2625 PASS, word
+  0x00076a02 -> 0x00076a02.)
 - Expected:
   - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x<before>->0x<after>`
     with after = (before & ~0x6f) | 0x2: output mode, data 0, PERIPH [6:5] = 0 (GPIO function),
     the other bits as before. The word is the register read back, not the pad; a different
     after-word (e.g. LOCK bit 21 set and the write ignored) is a failure;
-  - Windows, SSH, input, GPU, Wi-Fi gate as in EXP2612;
+  - Windows, SSH, input, GPU, and the Wi-Fi profile gate as in EXP2648 (FIXUP/IRQ_STAT/pace
+    lines in normal operation as there; PACED/STORM = gate fail);
   - post-exp-gate PASS.
 - Refusal (safe, no pin written): `HV: audio platform disabled (flags=1 failure=5 sdz_fn=<valid>:<phandle>/<pin> ...)`
   means the live ADT's left-amp function-reset is missing or names another controller or pin. Record it; no M0 retry until A0
   explains it.
-- Failure: the line is missing or different, the boot changes, or perf drops > 2 % -> recovery INT-0a.
+- Failure: the line is missing or different, the boot changes, or perf drops > 2 % -> recovery (Wi-Fi profile pair).
 
 ## AUDIO-A1 — m1n1 audio platform init
 - WHY: (1) A0 confirmed the nodes; (2) the audio blocks need their power domains before any access;
   (3) the MCA muxes are set only on the Linux kboot path today.
-- Variable: m1n1 M0 8db52c08 -> A1 35e654ff (+ APPLE_AUDIO_PLATFORM=1, which also compiles the watchdog guard; the version tag differs). Mu fd94b781; no package. Precondition: A0 rev 5 at the proxy stop before the A1 launch.
+- Variable: m1n1 M0 f911bd8e -> A1 bb91412e (+ APPLE_AUDIO_PLATFORM=1, which also compiles the watchdog guard; both untagged). Mu fd94b781; no audio package. Precondition: M0 v2 PASS; A0 rev 5 at the proxy stop before the A1 launch, read by the architect. Pavel present (`OPERATOR-CARD.md`).
 - Expected, in this order in full.log:
   - `HV: audio platform watchdog armed 10s (ticks=240000000) ctl=0x<c> count=<a>-><b>` (ctl and
     count are evidence only: CTL is expected to read 0x4 and the count to grow by about 240 per
@@ -163,7 +185,8 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   | 14 | route 626->963 | 2 |
   | 15 | route 630->964 | 4 |
 
-  Boot otherwise as in M0; the AGX scanout (889) is unaffected.
+  Boot otherwise as in M0; the AGX scanout (889) is unaffected. Audio routes 626/630 are not paced
+  (IRQ_PACE is a per-route opt-in, PCIe INTx only); an IRQ_STAT line naming them is evidence only.
 - Failure (every case: record the line, no H0):
   - `HV: audio platform refused (failure=N ...) -> SDZ only`, then `flags=3 actions=1 ... refused=N`:
     an A1 fact differs from the live ADT (2 nub-gpio block, 3 MMIO range, 6 codec reset pin,
@@ -189,9 +212,10 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
     reset itself, with no operator and with the host reader stopped). Expected proxy answer
     about 20 s after the armed line. Then: FAIL, record the last printed line (it names the
     action that stalled only indirectly: the plan prints nothing per action), AT_PROXY recovery to
-    M0 8db52c08 / INT-0a; no A1 retry until the stalled block is identified;
+    M0 f911bd8e or the Wi-Fi profile pair; no A1 retry until the stalled block is identified;
   - no proxy within 60 s after the USB loss: the SoC reset itself did not complete (as in EXP2420
-    before RST-1) -> only the operator can recover; stop and wait for Pavel.
+    before RST-1) -> Pavel: power button held until off (~10 s), then one short press (card);
+    the bench recovers at the proxy.
 - Reset/off (the boot's ordered restart, a guest bugcheck reset, SYSTEM_OFF): the audio hook
   writes only the SDZ pin word, under RST-1's 3 s SoC watchdog arm (hv_exc.c hv_handle_smc arms it
   for 0x84000008/09 before dispatching; the only guest entry to the hook). No audio DART access.
@@ -201,14 +225,15 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) MUAUD004 differs from MUCPCWIFI001 only by Device AUDI (iasl diff), so Wi-Fi, AGX and
   SMC nodes are unchanged; (2) the AUDI interrupts are the registry GSIVs 963/964 (contract test
   against the registry); (3) no driver binds APPL0006 yet.
-- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 35e654ff; no package.
+- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 bb91412e; no audio package.
 - Expected:
   - `ACPI\APPL0006\0` present with Code 28;
   - its resources list IRQs 963 and 964, level;
   - AGX0 resources still list 889;
   - PnP snapshot = A1's + exactly this one devnode (diff method of EXP2613);
-  - Wi-Fi gate as in EXP2612.
-- Failure: a resource conflict, any other PnP change or a boot change -> recovery INT-0a.
+  - Wi-Fi profile gate as in EXP2648.
+- Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
+  pair).
 
 ## AUDIO-H1 — AppleAudio 0.1.11.0 installed, no stream, jack detection
 - WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
@@ -224,6 +249,9 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   first answer to "PostInterruptsEnabled is called on D0 entry"), ModelState byte 6 (dart_on) 0
   (no packets yet).
 - Operator (Pavel at the machine): plug wired headphones when asked, then unplug (two sentences).
+  The headphones stay on the desk: from H1 on, a Windows sound on the "Headphones" endpoint
+  can reach -20 dBFS at the DAC, 20 dB above the H2 tone (`H1H2-SELFCHECK.md` section 2).
+  Bench option before H1: set the interactive user's sound scheme to "No Sounds".
 - Failure (jack): state never changes -> TSRS_PLUG_STATUS / ts-inv wrong; record, and run H2 only
   with headphones plugged and the endpoint "active".
 - Failure: Code 10 -> setupapi.dev.log + problem status (codec DEVID mismatch / I2C timeout / AMID);
@@ -233,7 +261,8 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 **HEARING-SAFETY PRECONDITION (check before the run, abort if any fails):**
 - installed package = 0.1.11.0, sys 87952cf4 (mixer ceiling -20 dB, ramp from mute; AUDIT_0.1.x.md §2);
 - Windows endpoint volume set to 50 % beforehand;
-- the operator holds the headphones a few cm OFF the ear for the first second;
+- the operator holds the headphones a few cm OFF the ear for the first second, and has not worn them
+  before the bench announces the tone (Windows sounds, `H1H2-SELFCHECK.md` section 2);
 - the speakers cannot sound (A1 log showed the SDZ word with bits [6:0] = 0x02, no speaker code in the driver).
 
 The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before the Windows volume.
@@ -289,7 +318,7 @@ The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before
   4. **Headset bias across Dx:** not settled here (no headset, no capture prepared). It is settled
      only by repeating this cycle during M2 with capture prepared (follow-up sheet M2b).
 - Failure:
-  - no resume / bugcheck -> dump first, then recovery INT-0a;
+  - no resume / bugcheck -> dump first, then recovery (Wi-Fi profile pair);
   - RestoreFail* > 0 -> record ModelState (prep_failed, which direction);
   - tone silent after resume with AdmacErrTx > 0 -> the DART/DMA restore failed, record ModelState
     bytes 6, 9+13, 9+15.
