@@ -1288,3 +1288,89 @@ n=3 tells how the toggle path reconnects: `LesCreateLast` filter policy, `LesWlA
    - 1409/140A/140C stay status-only.
    - Sizes are recall, UNVERIFIED.
    - Shape test: 392 537 refusals, 364 of them with return parameters.
+
+---
+
+## 0.0.17.0 persistent start — first run at tier 1, then the tier-3 cold-start mouse run
+
+**0.0.17.0** (commit 48c620549, builder r22 `btbt-20261117T205248Z-r22`, RC 0, 0 errors, C6385 ×2).  It contains 0.0.16.0.
+
+| Package | Path | sys | inf | cat |
+|---|---|---|---|---|
+| unsigned | `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.17.0-48c620549/` | `99876eda58642794c47fcd5605ff63d51c3eb87ec80e1aba20471423b78c9bef` | `8c72252255c8d64b7a5c9b7994438b74c42b32de1a02ff0e5679d5267343c47e` | `a31a2ef530bbaa43132f78913196a29ded1ab60ed79b3cbcf006f19ff71c1f7c` |
+| signed (35F48BAE) | `.local/experiments/BTBCM-B110-48c620549-signed/` | `dade13943656dc24ac5d661e137fb4a03dada7e4e67a531e2c7ca81f45d3ea18` | as above | `983bceefd2fcab346e3f5029577fb80687a43d1665392329a919ab6a3bf8fb70` |
+
+Design: `BT_PERSISTENT_START.md` §12.
+
+**Mode 0 is unchanged.**  Without `persist`, every start needs the one-shot Arm as before; experiment staging (`stage`) writes `StartMode` 0.  An install of 0.0.17.0 with the usual one-shot staging is a plain regression run of 0.0.16.0.
+
+### P1 — persistent start at tier 1 (one variable: StartMode 1 for this version)
+
+**WHY THIS HYPOTHESIS:**
+1. The one-shot arm is the only reason Bluetooth needs the bench after a boot (EXP2676 bench note).
+2. Every chip step up to `BtStatus` 20 is proven at tier 1 (EXP2593–EXP2616) and on 0.0.15.0/0.0.16.0.
+3. The one untested input is file availability at boot-time PnP start (§12 point 4).
+
+**Preconditions:**
+- 0.0.17.0 installed and a tier-1 regression PASS on it (one-shot).
+- `bt_param_stage.py stage --stage 6` (tier 1, no `--radio-tier`), with address and calibration staged.
+- Recovery artifact: 0.0.16.0 signed.
+
+**Steps:**
+1. Run `bt_param_stage.py persist --version 0.0.17.0`.
+   - Expected: `BT_PERSIST mode=1 version=0.0.17.0 … radio=1 addr=6`.
+   - `BT_PERSIST_REFUSED` = staging incomplete; stop.
+2. Do an ordinary guest restart, with no arm and no fn1 restart.
+3. Read after boot plus 2 min:
+   - device key: `BtStatus`, `StartDecision`, `StartWriteOk`, `ReceiptGen`, `StartDecisionGen`, `LogGen`, `ArmConsumed`, `StartLastEvent`;
+   - Parameters: `StartPending`, `LiveUnclean`, `FailedStarts`, `UncleanExits`, `QuarantinedSinceGen`, `StartsVersion`, `Arm`.
+4. Restart twice more (orderly).  Each boot is one row of the table below.
+5. Clean-up for the series end: `persist --off` (StartMode 0, nothing removed).
+
+**Expected per orderly boot** (the §4 table):
+
+| Receipt | Boot 1 | Boots 2 and 3 |
+|---|---|---|
+| `BtStatus` | 20 | 20 |
+| `StartDecision` | `0x2201` (start, persistent, version reset on the first start of this version; `0x2200` flags) | `0x2001` |
+| `StartWriteOk` | 1 | 1 |
+| `ArmConsumed` | 2 | 2 |
+| `StartLastEvent` | 2 (RUNNING) | 2 |
+| `StartPending` | 0 | 0 |
+| `LiveUnclean` | 1 while running | 1 |
+| `FailedStarts` | 0 | 0 |
+| `UncleanExits` | 0 | 0 (the previous orderly shutdown cleared it) |
+| `QuarantinedSinceGen` | 0 | 0 |
+| `StartDecisionGen` | = `ReceiptGen` | = `ReceiptGen` |
+
+- `Arm` untouched in all boots.
+- A boot showing `StartDecision` with `0x0800` (unclean) after an orderly restart means D0Exit did not run at shutdown (§11 not-verified item).  That is a finding, not a pass.
+
+**Failure criteria:**
+- `BtFailStep` 9 (files not readable at boot): `FailedStarts` 1.  Stop.  Next, staging to a `\SystemRoot` path.
+- `BtFailStep` 25 (`BTS_PERSIST`, the hive is not writable).
+- Any `BtStatus` other than 20.
+- A bugcheck or hang.
+
+**Recovery:**
+- `persist --off` from SSH.
+- If the guest does not come up: the boot after a hang counts it.  A second hang → quarantine (`BtStatus` 23) by design, so at most two bad boots.
+- Then `persist --off` and package rollback to 0.0.16.0.
+
+**Optional P1b**, a separate run, one variable — the loop breaker:
+1. Run `persist --skip-next-start`.  Expected `StartDecision` `0x2002`, `BtStatus` 24, no radio, counters unchanged.
+2. On the next boot BT starts again.
+
+The hang and quarantine path is not exercised on hardware unless the architect orders a crumb-timed forced reset.
+
+### P2 — the paired mouse after a reboot (tier 3), only with Pavel's yes (R2)
+
+Same as the click-timed cold-start run of the 0.0.16.0 section, but the radio comes up by itself at boot:
+- `stage --stage 6 --radio-tier pairing`, then `persist --version 0.0.17.0`;
+- an ordinary guest restart;
+- **no** fn1 restart and **no** arm.
+
+Read at boot plus 60 s.  Then Pavel clicks; read at plus 100 s.  Then, if needed, toggle the radio; read at plus 180 s.
+
+- **The requirement** (mouse works after a reboot with nobody arming) is met when `LesConnOk` ≥ 1 and the mouse moves the pointer without any action other than the click.
+- The `Les*` receipts split (a)/(e)/(b)/(c) as in the 0.0.16.0 section.  With the radio present from boot, (c) "late radio" is removed as a variable.

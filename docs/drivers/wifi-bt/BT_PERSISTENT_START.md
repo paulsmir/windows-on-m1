@@ -1,8 +1,11 @@
 # AppleBcmBt persistent start: design proposal (for review, no code yet)
 
-Status: PROPOSAL, 2026-11-17, after EXP2676.  Requirement from the architect: **a paired
-mouse must work after a reboot with nobody arming anything.**  Nothing below is implemented.
-After review it becomes a separate package; 0.0.16.0 does not contain it.
+Status: APPROVED by the architect (2026-11-17 ~21:10Z) with requirements R1–R3 and four
+smaller points; **implemented in 0.0.17.0** (commit 48c620549), §12 maps each requirement to
+code and tests.  Hardware: not run.  Requirement: **a paired mouse must work after a reboot
+with nobody arming anything.**  R2 (persistence at tier 3 = the radio may transmit at any
+boot without a per-session yes) is Pavel's decision, pending; tier and persistence stay
+independent, and the first persistent run is at tier 1.
 
 ## 1. Sources inspected
 
@@ -203,3 +206,113 @@ function and to M2–M5 chips, whose rows are in the chip table.
 - The firmware file is readable at boot-time PnP start (§7).
 - Windows reconnects a paired LE mouse when the radio exists from boot (to observe; the
   0.0.16.0 receipts will show it).
+
+## 12. Review R1–R3 and points 1–4, as implemented in 0.0.17.0
+
+**R1 — bound to a proven version.**
+- `PersistentForVersion` (REG_SZ) is written by `bt_param_stage.py persist --version V`
+  after a hardware PASS of V.
+- Mode 1 is honoured only when it equals the running `BT_VERSION_STR`.  Otherwise the
+  start is decided exactly as mode 0 (Arm needed) and `StartDecision` carries `0x1000`
+  (UNPROVEN).
+- An in-place driver update therefore never starts by itself until the bench re-stages
+  persistence for the new version.
+- `StartsVersion` (the counters' version) is separate and only resets the counters.
+
+**R2 — tier is independent.**
+- The decision never reads or writes `RadioPolicy`.
+- `persist` refuses unless a stage-6 setup with address and calibration is already
+  staged.  It never stages the tier.
+
+**R3 — pure function in common/.**
+- `common/bcmbt_start.c` holds `bcmbt_start_decide(in, out)` and
+  `bcmbt_start_event(state, ev)`, with no OS types.
+- `tests/test_start.c` checks three parts:
+  - **A:** exhaustive over 15 360 inputs (mode 0/1/2 × proven × gates × arm × skip × reset
+    × vmatch × pend × uncl × fs 0..N+1 × ue 0..M+1), with these invariants:
+    - no start and no write when the gates fail;
+    - mode 0 (or unproven) gives today's output for every input: start iff Arm = 1, Arm
+      consumed exactly then, nothing else written;
+    - no start in quarantine; every start writes `StartPending` = 1 with counters below
+      the limits;
+    - each one-shot is consumed exactly when acted upon (Skip/Reset only in persistent
+      mode with the gates passing, Arm only on a one-shot start);
+    - a skip is never counted;
+    - from quarantine, only ResetFailures or a version change lead to a start.
+  - **B:** the lifecycle walked from every state through every event sequence up to
+    length 6 (1 562 480 sequences).  Stopping anywhere = "D0Exit never ran".
+  - **C:** 191 401 boot sequences of up to 8 boots with 5 outcomes each, with these
+    invariants:
+    - never more than N = 2 consecutive starts that left `StartPending` or failed cleanly;
+    - never more than M = 3 unclean boots;
+    - quarantine is absorbing without a reset;
+    - one healthy start with an orderly exit clears everything.
+- Counting happens before the reset: a reset or a new version always leaves counters at 0.
+- `StartPending` is written and flushed on **every** persistent start, even when it is
+  already 1.  The write and read-back prove the hive is writable before the chip is
+  touched.
+
+**Point 1 — where the flushes happen.**
+- **Decision.**
+  - It runs in `BtStage3` at the former arm point, after `BTS_FILES` and before the
+    firmware load and the first BAR write of the start.
+  - Every output (one-shots to 0, `StartsVersion`, the four state values,
+    `QuarantinedSinceGen`) is written, then one `ZwFlushKey`, then each value is read
+    back.
+  - Any failure → **no start**: `BtFailStep` 25 (`BTS_PERSIST`), `StartWriteOk` 0.
+  - Mode 0 is the same path with only `Arm` (= the old `BtConsumeArm`).
+- **`LiveUnclean`.**
+  - Set in `BtSelfIoInit` before `BtCreateChild`, flushed and read back.
+  - Failure → `BTS_PERSIST`, **no child** (the stack never sees a radio whose run cannot
+    be accounted).
+- **READY and clean failure.**
+  - Applied in `BtD0Entry` after the last staged chip step.
+  - A failed write leaves `StartPending` = 1, so the next boot counts this start as
+    failed — conservative.
+  - `StartLastEvent` records it: event | 0x100 on a write failure.
+
+**Point 2 — a bench fn1 restart is orderly.**
+- A device restart is a PnP stop/remove.
+- WDF calls `EvtDeviceD0Exit` (target D3Final) before `EvtDeviceReleaseHardware`, and
+  the D0Exit event clears `LiveUnclean` there, before the FLR.
+- PnP serialises the restart against `EvtDeviceD0Entry`, so a restart cannot cut a start
+  in half.  `StartPending` is always resolved (READY or clean failure) before D0Exit can
+  run.
+- There is no need to tell a restart from a shutdown: both are orderly.  Only a boot on
+  which D0Exit never ran (power loss, hang, bugcheck, forced reset) counts as unclean.
+
+**Point 3 — the quarantine receipt survives.**
+- `QuarantinedSinceGen` (Parameters) is written once, with the `ReceiptGen` of the start
+  that entered quarantine.
+- Later quarantined boots never overwrite it.  It is set to 0 only when a start happens
+  again.
+- Every quarantined boot also gives `BtStatus` 23 and `BtFailStep` 23 (not `BTS_ARM`).
+- `StartDecision` gives code 3 + flags, and `StartDecisionGen`.
+- The counters stay readable in Parameters.
+
+**Point 4 — inputs read by a start, and when they exist at boot.**
+
+| Input | Kind | Read in | Available at boot |
+|---|---|---|---|
+| `Stage`, `PollMs`, `FlrMode`, `BootPoll`, `RadioPolicy`, `PassiveScanAllowed` | Parameters DWORD | `BtAdd` | SYSTEM hive (loaded by the boot loader): always |
+| `DmaWindowBase/Length` | Parameters DWORD | `BtDmaSetup` (PrepareHardware) | always |
+| `PostedBarWindowBase/Length` | Parameters DWORD | `BtStage2` (gate) | always |
+| `StartMode`, `PersistentForVersion`, `StartsVersion`, `Arm`, `SkipNextStart`, `ResetFailures`, `StartPending`, `LiveUnclean`, `FailedStarts`, `UncleanExits`, `QuarantinedSinceGen` | Parameters | `BtStage3` decision | always |
+| `FirmwarePath` + `FirmwareSha256`, `Board` | Parameters | `BtStage3` (after the decision) | always |
+| firmware `.bin`, today `\??\C:\ProgramData\AppleBcm\firmware\bluetooth\…` | file | `BtStage3` (D0Entry) | **UNVERIFIED at boot**: needs the `\??\C:` link and the system volume when PnP starts the device |
+| `PtbPath` + `PtbSha256` | Parameters | `BtStage5` | always |
+| `.ptb` file, same directory | file | `BtStage5` | as the firmware file |
+| `CalBlob`, `CalBfBlob`, `BdAddr` | Parameters REG_BINARY | `BtStage5` | always (bench-staged until Mu/ACPI provides them) |
+
+- If a file is not readable at boot, the start fails cleanly at `BTS_FILES` after the
+  decision.  `FailedStarts` + 1; twice → quarantine.
+- The tier-1 persistent run is exactly the check of this.  If it shows `BtFailStep` 9,
+  the fix is a `\SystemRoot\…` path (a staging change), not a driver change.
+- **Staging.**
+  - `persist` is the only verb that sets mode 1.  It removes nothing and refuses
+    (`BT_PERSIST_REFUSED`, exit 3) unless the guest holds Stage 6, a 6-byte `BdAddr` and
+    both calibration blobs.
+  - `persist --off` returns to one-shot without removing anything.
+  - `stage` (experiments) always writes `StartMode` 0.
+  - `clear` writes `StartMode` 0 and deletes `PersistentForVersion` as well as the
+    secrets.  A cleared guest can never start persistently with no address.
