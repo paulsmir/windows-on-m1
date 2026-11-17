@@ -748,6 +748,32 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedIncrement(&Ctx->EvOther);", ev)
         self.assertEqual(BUS.count("InterlockedIncrement(&Ctx->EvOther);"), 1)   # any time, one place
 
+    def test_stop_markers_0150(self):
+        # 0.1.50.0 (EXP2634: Prev* absent after an ordered system restart - the registry is no
+        # evidence that late).  Config-space markers on the HV log: first and last action of
+        # both power-down callbacks, release, D0 entry, tick heartbeat, tick after stop.
+        pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
+        first = pre.index("BcmBusMarker(bus, BCM_MK_PREDISABLE_IN);")
+        self.assertLess(first, pre.index("WlanStopClientReaders(w);"))
+        self.assertLess(pre.index("BcmBusStopReaders(Device, bus);"), pre.index("BcmBusMarker(bus, BCM_MK_PREDISABLE_OUT);"))
+        self.assertIn("0x40u | (TargetState & 0xfu)", pre)
+        d0x = body(MP, "NTSTATUS WlanEvtD0Exit(")
+        self.assertLess(d0x.index("BcmBusMarker(bus, BCM_MK_D0EXIT_IN);"), d0x.index("BcmBusQuiesceChip(Device, bus);"))
+        self.assertLess(d0x.index("bus->DxDone = TRUE;"), d0x.index("BcmBusMarker(bus, BCM_MK_D0EXIT_OUT);"))
+        tick = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertLess(tick.index("BcmBusMarker(BcmBusGetContext(device), BCM_MK_TICK_STOPPED);"), tick.index("BcmBusLiveTick(device, bus)"))
+        self.assertIn("(InterlockedIncrement(&w->LiveTicks) & 7) == 1", tick)
+        self.assertIn("BcmMarker(ctx, BCM_MK_RELEASE_IN);", body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device"))
+        self.assertIn("BcmMarker(Ctx, BCM_MK_TICK_STOPPED);", body(BUS, "BOOLEAN BcmBusLiveTick("))
+        # marker values stay outside the stage breadcrumb scheme (low 6 bits 0 or a single bit)
+        hdr = (W / "windows/bcmbus/BcmBus.h").read_text()
+        import re
+        vals = [int(v, 16) for v in re.findall(r"#define BCM_MK_[A-Z0-9_]+\s+0x([0-9a-f]+)u", hdr)]
+        self.assertEqual(len(vals), 8)
+        for v in vals:
+            low = v & 0x3f
+            self.assertFalse(low == 0 or (low & (low - 1)) == 0, hex(v))
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

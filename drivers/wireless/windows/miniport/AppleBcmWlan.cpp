@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 45u
+#define WLAN_VERSION 50u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -186,6 +186,7 @@ typedef struct WLAN_CONTEXT {
     WDFWORKITEM Work;
     WDFTIMER Live;                    /* 0.1.25.0: 1 s receipts (one-shot, re-armed) */
     volatile LONG LiveStop;
+    volatile LONG LiveTicks;   /* 0.1.50.0: heartbeat marker every 8th tick */
     KSPIN_LOCK Lock;
     LIST_ENTRY Pending;              /* WLAN_WORK */
     LIST_ENTRY BssQueue;             /* WLAN_BSS, filled by the DPC hook */
@@ -2781,8 +2782,12 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PWLAN_CONTEXT w = WlanGetContext(device);
-    if (InterlockedCompareExchange(&w->LiveStop, 0, 0))
+    if (InterlockedCompareExchange(&w->LiveStop, 0, 0)) {
+        BcmBusMarker(BcmBusGetContext(device), BCM_MK_TICK_STOPPED);   /* 0.1.50.0 */
         return;
+    }
+    if ((InterlockedIncrement(&w->LiveTicks) & 7) == 1)
+        BcmBusMarker(BcmBusGetContext(device), BCM_MK_TICK);           /* 0.1.50.0: first, then every 8th */
     {
         PBCM_BUS bus = BcmBusGetContext(device);
         /* 0.1.29.0 variant B (StallRecover 1): a new stall episode on the associated link
@@ -2835,7 +2840,9 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
         }
     }
     WlanWriteCounters(Device);
+    BcmBusMarker(BcmBusGetContext(Device), BCM_MK_D0ENTRY);             /* 0.1.50.0 */
     if (WlanGetContext(Device)->Live) {
+        InterlockedExchange(&WlanGetContext(Device)->LiveTicks, 0);
         InterlockedExchange(&WlanGetContext(Device)->LiveStop, 0);
         (VOID)WdfTimerStart(WlanGetContext(Device)->Live, WDF_REL_TIMEOUT_IN_MS(1000));
     }
@@ -2861,15 +2868,19 @@ NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWE
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
     PBCM_BUS bus = BcmBusGetContext(Device);
+    BcmBusMarker(bus, BCM_MK_PREDISABLE_IN);  /* 0.1.50.0: first action */
+    BcmBusMarker(bus, (UCHAR)(0x40u | (TargetState & 0xfu)));   /* 0.1.50.0: the target state (0x44 D3, 0x45 D3Final) */
     WlanStopClientReaders(w);
     BcmBusStopReaders(Device, bus);
     BcmWriteReceipt(Device, L"WlanD0ExitTarget", (ULONG)TargetState);
+    BcmBusMarker(bus, BCM_MK_PREDISABLE_OUT); /* 0.1.50.0: last action */
     return STATUS_SUCCESS;
 }
 
 NTSTATUS WlanEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PBCM_BUS bus = BcmBusGetContext(Device);
+    BcmBusMarker(bus, BCM_MK_D0EXIT_IN);      /* 0.1.50.0: first action */
     /* The whole-chip watchdog reset also resets the Bluetooth function (fn1), so it runs
      * only when this function is being removed or disabled (D3Final, as ReleaseHardware did
      * before), never at a system restart/shutdown or a low-power Dx, where 0.1.43.0 did no
@@ -2878,6 +2889,7 @@ NTSTATUS WlanEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target
         BcmBusQuiesceChip(Device, bus);      /* still D0, interrupts off */
     bus->DxDone = TRUE;
     WlanWriteCounters(Device);
+    BcmBusMarker(bus, BCM_MK_D0EXIT_OUT);     /* 0.1.50.0: last action */
     return STATUS_SUCCESS;
 }
 

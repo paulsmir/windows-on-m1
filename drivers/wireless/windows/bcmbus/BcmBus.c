@@ -127,6 +127,12 @@ static VOID BcmMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
         (VOID)Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, CFG_INTLINE, 1);
 }
 
+/* 0.1.50.0: the stop-path markers (config space: works in any D-state, without the registry) */
+VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
+{
+    BcmMarker(Ctx, Value);
+}
+
 static NTSTATUS BcmConfigWrite16(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _In_ USHORT Value)
 {
     ULONG done = Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, Offset,
@@ -2389,8 +2395,11 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG posted, status;
     BOOLEAN episode = FALSE;
-    if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
+    if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0)) {
+        if (InterlockedCompareExchange(&Ctx->HwStopped, 0, 0))
+            BcmMarker(Ctx, BCM_MK_TICK_STOPPED);   /* 0.1.50.0: a tick after the stop began */
         return FALSE;                         /* 0.1.45.0: never after the stop sequence */
+    }
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
@@ -4157,6 +4166,7 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
 {
     PBCM_BUS ctx = BcmBusGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    BcmMarker(ctx, BCM_MK_RELEASE_IN);       /* 0.1.50.0 */
     /* 0.1.45.0: after a D0Exit the function is no longer in D0 (D3hot/D3cold): no BAR0/TCM
      * access here.  Without a D0Exit since PrepareHardware (a failed start, the probe) the
      * device is still in D0 and the stop sequence runs here, in the same order. */

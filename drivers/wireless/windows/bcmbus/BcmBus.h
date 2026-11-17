@@ -455,6 +455,19 @@ NTSTATUS BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
 VOID BcmBusStopReaders(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx);
+/* 0.1.50.0: stop-path markers on the hypervisor log, independent of the registry.  The byte
+ * is written to the function's Interrupt Line config register (BcmMarker, as the stage
+ * breadcrumbs); m1n1 prints "HV: APCIE guest marker fn0 0x.." (at most 4096 per boot).
+ * Values chosen outside the stage scheme (stage low bits are 0 or a single bit): */
+#define BCM_MK_PREDISABLE_IN   0x33u   /* D0ExitPreInterruptsDisabled, first action */
+#define BCM_MK_PREDISABLE_OUT  0x35u   /* ... last action */
+#define BCM_MK_D0EXIT_IN       0x36u   /* D0Exit, first action */
+#define BCM_MK_D0EXIT_OUT      0x37u   /* ... last action */
+#define BCM_MK_RELEASE_IN      0x39u   /* ReleaseHardware, first action */
+#define BCM_MK_TICK            0x3au   /* live tick heartbeat: first tick, then every 8th */
+#define BCM_MK_TICK_STOPPED    0x3bu   /* a tick that found the stop already requested */
+#define BCM_MK_D0ENTRY         0x3cu   /* D0EntryPostInterruptsEnabled (timer started) */
+VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value);
 
 /* services for the client drivers */
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
