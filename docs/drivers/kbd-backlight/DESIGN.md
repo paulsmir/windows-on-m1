@@ -1,5 +1,7 @@
 # J313 keyboard backlight under Windows — design
 
+Policy (inputs, formula, keys, lid, energy saver, ambient light, verifier readiness): `POLICY.md`.
+
 Status (2026-11-15): working on hardware and present in every standard boot
 (EXP2452 lamp lit and set from Windows; EXP2454 every-boot PASS on Mu MUKBD003
 2ef00a13, driver-power variant). Dynamic Lighting slider: gradual since F1 (4e01e43d,
