@@ -9,6 +9,18 @@ static uint32_t sat_inc(uint32_t v)
     return v != 0xffffffffu ? v + 1u : v;
 }
 
+/* field by field: the struct has padding, memcmp would compare it */
+static int st_eq(const bcmbt_start_state *a, const bcmbt_start_state *b)
+{
+    return a->live == b->live && a->bad == b->bad && a->seq == b->seq && a->shut == b->shut &&
+           a->exit == b->exit;
+}
+
+static uint32_t next_seq(uint32_t v)
+{
+    return v + 1u != 0 ? v + 1u : 1u;   /* 0 = never used */
+}
+
 void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
 {
     int persistent, quarantined;
@@ -21,7 +33,7 @@ void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
         out->decision |= BCMBT_SD_GATES;
         return;
     }
-    if (!persistent) {                          /* one-shot: the pre-0.0.17.0 rule */
+    if (!persistent) {                          /* one-shot: the 0.0.16.0 rule */
         if (in->arm) {
             out->start = 1;
             out->arm_w = 1;
@@ -32,28 +44,28 @@ void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
         return;
     }
     out->decision |= BCMBT_SD_F_PERSISTENT;
-    /* count what the previous start left behind, then forgive on request / new version */
-    if (in->st.pend) {
-        out->st.fs = sat_inc(out->st.fs);
-        out->st.pend = 0;
-        out->decision |= BCMBT_SD_F_PEND;
+    if (in->st.seq != 0 && !in->same_boot) {   /* PrevExit: how the last live period ended, as persisted */
+        uint32_t prev = (in->st.shut == in->st.seq ? 1u : 0u) | (in->st.exit == in->st.seq ? 2u : 0u) |
+                        (in->st.live ? 4u : 0u);
+        out->decision |= prev << BCMBT_SD_PREV_SHIFT;
     }
-    if (in->st.uncl) {
-        out->st.ue = sat_inc(out->st.ue);
-        out->st.uncl = 0;
+    /* count the boot that left StartLive set, then forgive on request / new version */
+    if (in->st.live && !in->same_boot) {
+        out->st.bad = sat_inc(out->st.bad);
+        out->st.live = 0;
         out->decision |= BCMBT_SD_F_UNCLEAN;
     }
     if (in->reset) {
-        out->st.fs = out->st.ue = 0;
+        out->st.bad = 0;
         out->reset_w = 1;
         out->decision |= BCMBT_SD_F_RESET;
     }
     if (!in->vmatch) {
-        out->st.fs = out->st.ue = 0;
+        out->st.bad = 0;
         out->version_w = 1;
         out->decision |= BCMBT_SD_F_VERSION;
     }
-    quarantined = out->st.fs >= BCMBT_START_MAX_FAILED || out->st.ue >= BCMBT_START_MAX_UNCLEAN;
+    quarantined = out->st.bad >= BCMBT_START_MAX_BAD;
     if (quarantined)
         out->decision |= BCMBT_SD_F_QUARANTINED;
     if (in->skip) {
@@ -62,43 +74,61 @@ void bcmbt_start_decide(const bcmbt_start_in *in, bcmbt_start_out *out)
     } else if (quarantined) {
         out->decision |= BCMBT_SD_QUARANTINE;
     } else {
+        /* B1: the live period begins with the decision, flushed before the first chip
+         * write; only an orderly exit ends it */
         out->start = 1;
-        out->st.pend = 1;   /* written and flushed before the first chip write */
+        out->st.live = 1;
+        out->st.seq = next_seq(in->st.seq);
         out->decision |= BCMBT_SD_START;
     }
-    /* a persistent start always writes (and flushes) StartPending, even when unchanged:
-     * the write and read-back prove the hive is writable before the first chip write */
-    out->state_w = out->start || out->st.pend != in->st.pend || out->st.uncl != in->st.uncl ||
-                   out->st.fs != in->st.fs || out->st.ue != in->st.ue;
+    out->state_w = out->start || !st_eq(&out->st, &in->st);
 }
 
-int bcmbt_start_event(bcmbt_start_state *st, bcmbt_start_ev ev)
+void bcmbt_start_began(bcmbt_start_boot *b)
+{
+    memset(b, 0, sizeof(*b));
+    b->started = 1;
+}
+
+/* the orderly end of a live period */
+static void orderly(bcmbt_start_state *st, bcmbt_start_boot *b)
+{
+    st->live = 0;
+    st->exit = st->seq;
+    if (b->ready && !b->failed) {
+        st->bad = 0;
+    } else if (!b->counted) {   /* a start that failed cleanly is a bad boot, counted once */
+        st->bad = sat_inc(st->bad);
+        b->counted = 1;
+    }
+}
+
+int bcmbt_start_point(bcmbt_start_state *st, bcmbt_start_boot *b, bcmbt_start_pt pt, int clear_at_shutdown)
 {
     bcmbt_start_state o;
-    if (!st)
+    if (!st || !b || !b->started)
         return 0;
     o = *st;
-    switch (ev) {
-    case BCMBT_EV_READY:
-        st->pend = 0;
-        st->fs = 0;
+    switch (pt) {
+    case BCMBT_PT_READY:
+        b->ready = 1;
         break;
-    case BCMBT_EV_CLEAN_FAIL:
-        if (st->pend) {
-            st->pend = 0;
-            st->fs = sat_inc(st->fs);
+    case BCMBT_PT_CLEAN_FAIL:
+        b->failed = 1;
+        break;
+    case BCMBT_PT_EXIT:
+        if (st->live)
+            orderly(st, b);
+        break;
+    case BCMBT_PT_SHUTDOWN:   /* B4 measurement, and the clear itself when configured */
+        if (st->live) {
+            st->shut = st->seq;
+            if (clear_at_shutdown)
+                orderly(st, b);
         }
-        break;
-    case BCMBT_EV_RUNNING:
-    case BCMBT_EV_RESUME:
-        st->uncl = 1;
-        break;
-    case BCMBT_EV_D0EXIT:
-        st->uncl = 0;
-        st->ue = 0;
         break;
     default:
         return 0;
     }
-    return o.pend != st->pend || o.uncl != st->uncl || o.fs != st->fs || o.ue != st->ue;
+    return !st_eq(&o, st);
 }

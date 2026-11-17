@@ -42,7 +42,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.17.0"
+#define BT_VERSION_STR L"0.0.18.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -113,8 +113,12 @@ typedef struct BT_DEV {
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     bcmbt_lescan LeScan;       /* LE scan / reconnection counts (under Lock, 0.0.16.0) */
     ULONG ReceiptGen;          /* per-start generation: stamps every receipt group (0.0.16.0) */
-    BOOLEAN Persistent;        /* this chip start was decided in persistent mode (0.0.17.0) */
-    bcmbt_start_state StartSt; /* its persisted state, mirrored (PASSIVE paths only) */
+    BOOLEAN Persistent;        /* the last chip start was decided in persistent mode (0.0.17.0) */
+    bcmbt_start_state StartSt; /* persisted start state, mirrored (PASSIVE paths only) */
+    bcmbt_start_boot StartBoot;/* this instance's persistent start (0.0.18.0, cross-review B1-B3) */
+    ULONG ClearAtShutdown;     /* Parameters\ClearAtShutdown 1: the shutdown notification stops the
+                                * chip and ends the live period (B4 fallback, one flag) */
+    BOOLEAN ShutdownRegistered;
     ULONGLONG StackT0;         /* child (stack) creation time */
     ULONG StackFirstCmdMs, StackLastCmdMs, ScanOnFirstMs;   /* ms after StackT0; ~0 = never (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
@@ -151,6 +155,7 @@ static EVT_WDF_TIMER BtTick;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtBthxIoctl;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtChildIoctl;
 static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE BtReadCanceled;
+static EVT_WDFDEVICE_WDM_IRP_PREPROCESS BtWdmShutdown;
 
 /* ---------------------------------------------------------------- receipts / params */
 static VOID BtReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
@@ -261,27 +266,31 @@ static VOID BtKeyCheck(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value, _Ino
         *Ok = FALSE;
 }
 
+/* persisted start state (0.0.18.0 names; 0.0.17.0's StartPending/LiveUnclean/FailedStarts/
+ * UncleanExits are no longer read) */
 static BOOLEAN BtStatePut(_In_ WDFKEY Key, _In_ const bcmbt_start_state *St)
 {
     BOOLEAN ok = TRUE;
-    BtKeyPut(Key, L"StartPending", St->pend, &ok);
-    BtKeyPut(Key, L"LiveUnclean", St->uncl, &ok);
-    BtKeyPut(Key, L"FailedStarts", St->fs, &ok);
-    BtKeyPut(Key, L"UncleanExits", St->ue, &ok);
+    BtKeyPut(Key, L"StartLive", St->live, &ok);
+    BtKeyPut(Key, L"BadBoots", St->bad, &ok);
+    BtKeyPut(Key, L"LiveSeq", St->seq, &ok);
+    BtKeyPut(Key, L"ShutdownSeq", St->shut, &ok);
+    BtKeyPut(Key, L"ExitClearSeq", St->exit, &ok);
     return ok;
 }
 
 static VOID BtStateCheck(_In_ WDFKEY Key, _In_ const bcmbt_start_state *St, _Inout_ PBOOLEAN Ok)
 {
-    BtKeyCheck(Key, L"StartPending", St->pend, Ok);
-    BtKeyCheck(Key, L"LiveUnclean", St->uncl, Ok);
-    BtKeyCheck(Key, L"FailedStarts", St->fs, Ok);
-    BtKeyCheck(Key, L"UncleanExits", St->ue, Ok);
+    BtKeyCheck(Key, L"StartLive", St->live, Ok);
+    BtKeyCheck(Key, L"BadBoots", St->bad, Ok);
+    BtKeyCheck(Key, L"LiveSeq", St->seq, Ok);
+    BtKeyCheck(Key, L"ShutdownSeq", St->shut, Ok);
+    BtKeyCheck(Key, L"ExitClearSeq", St->exit, Ok);
 }
 
 /* Decide one chip start.  Returns the decision; *Start = TRUE only when the start was
  * decided AND every write it needs is durable.  Receipts: StartDecision (+Gen),
- * StartWriteOk, StartFailedStarts, StartUncleanExits. */
+ * StartWriteOk, StartBadBoots, StartPrevExit, StartLiveSeq. */
 static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN Start)
 {
     WDFKEY key = NULL;
@@ -304,10 +313,13 @@ static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN 
     in.skip = (uint8_t)(BtKeyU(key, L"SkipNextStart") == 1);
     in.reset = (uint8_t)(BtKeyU(key, L"ResetFailures") == 1);
     in.vmatch = (uint8_t)(BtKeyStrIsVersion(key, L"StartsVersion") != FALSE);
-    in.st.pend = (uint8_t)(BtKeyU(key, L"StartPending") == 1);
-    in.st.uncl = (uint8_t)(BtKeyU(key, L"LiveUnclean") == 1);
-    in.st.fs = BtKeyU(key, L"FailedStarts");
-    in.st.ue = BtKeyU(key, L"UncleanExits");
+    /* a resume that re-boots the chip decides again; StartLive is then this boot's own */
+    in.same_boot = Ctx->StartBoot.started;
+    in.st.live = (uint8_t)(BtKeyU(key, L"StartLive") == 1);
+    in.st.bad = BtKeyU(key, L"BadBoots");
+    in.st.seq = BtKeyU(key, L"LiveSeq");
+    in.st.shut = BtKeyU(key, L"ShutdownSeq");
+    in.st.exit = BtKeyU(key, L"ExitClearSeq");
     bcmbt_start_decide(&in, &o);
     if (o.arm_w)
         BtKeyPut(key, L"Arm", 0, &ok);
@@ -350,27 +362,35 @@ static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN 
     BtReceipt(Ctx->Device, L"StartDecision", o.decision);
     BtReceipt(Ctx->Device, L"StartDecisionGen", Ctx->ReceiptGen);
     BtReceipt(Ctx->Device, L"StartWriteOk", ok ? 1u : 0u);
-    BtReceipt(Ctx->Device, L"StartFailedStarts", o.st.fs);
-    BtReceipt(Ctx->Device, L"StartUncleanExits", o.st.ue);
+    BtReceipt(Ctx->Device, L"StartBadBoots", o.st.bad);
+    BtReceipt(Ctx->Device, L"StartLiveSeq", o.st.seq);
+    BtReceipt(Ctx->Device, L"StartPrevExit", o.decision >> BCMBT_SD_PREV_SHIFT);   /* B4 measurement */
     if (o.start && ok) {
         *Start = TRUE;
         Ctx->Persistent = (o.decision & BCMBT_SD_F_PERSISTENT) != 0;
         Ctx->StartSt = o.st;
+        if (Ctx->Persistent) {
+            bcmbt_start_began(&Ctx->StartBoot);
+            /* B4: IRP_MJ_SHUTDOWN reaches BtWdmShutdown before the registry is closed;
+             * registered only for persistent starts (one-shot mode never sees it) */
+            if (!Ctx->ShutdownRegistered &&
+                NT_SUCCESS(IoRegisterShutdownNotification(WdfDeviceWdmGetDeviceObject(Ctx->Device))))
+                Ctx->ShutdownRegistered = TRUE;
+            BtReceipt(Ctx->Device, L"ShutdownRegistered", Ctx->ShutdownRegistered ? 1u : 0u);
+        }
     }
     return o.decision;
 }
 
-/* A lifecycle event of a persistent start (no-op for a one-shot start).  Returns FALSE
- * when the changed state could not be made durable. */
-static BOOLEAN BtStartEvent(_In_ PBT_DEV Ctx, _In_ bcmbt_start_ev Ev)
+/* A point of the boot (bcmbt_start_point; no-op without a persistent start).  Returns
+ * FALSE when the changed state could not be made durable.  Receipt StartLastPoint:
+ * point | 0x100 on a failed write | ReceiptGen << 16. */
+static BOOLEAN BtStartPoint(_In_ PBT_DEV Ctx, _In_ bcmbt_start_pt Pt)
 {
     WDFKEY key = NULL;
-    bcmbt_start_state st;
+    bcmbt_start_state st = Ctx->StartSt;
     BOOLEAN ok = TRUE;
-    if (!Ctx->Persistent)
-        return TRUE;
-    st = Ctx->StartSt;
-    if (!bcmbt_start_event(&st, Ev))
+    if (!bcmbt_start_point(&st, &Ctx->StartBoot, Pt, Ctx->ClearAtShutdown == 1))
         return TRUE;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Ctx->Device), KEY_READ | KEY_WRITE,
                                                        WDF_NO_OBJECT_ATTRIBUTES, &key)))
@@ -382,7 +402,7 @@ static BOOLEAN BtStartEvent(_In_ PBT_DEV Ctx, _In_ bcmbt_start_ev Ev)
         WdfRegistryClose(key);
     }
     Ctx->StartSt = st;
-    BtReceipt(Ctx->Device, L"StartLastEvent", (ULONG)Ev | (ok ? 0u : 0x100u));
+    BtReceipt(Ctx->Device, L"StartLastPoint", (ULONG)Pt | (ok ? 0u : 0x100u) | (Ctx->ReceiptGen << 16));
     return ok;
 }
 
@@ -1851,6 +1871,10 @@ static NTSTATUS BtRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Xlat)
 {
     PBT_DEV ctx = BtGet(Device);
     UNREFERENCED_PARAMETER(Xlat);
+    if (ctx->ShutdownRegistered) {
+        IoUnregisterShutdownNotification(WdfDeviceWdmGetDeviceObject(Device));
+        ctx->ShutdownRegistered = FALSE;
+    }
     BtTeardown(ctx);
     if (ctx->FwCb) { WdfObjectDelete(ctx->FwCb); ctx->FwCb = NULL; }
     if (ctx->Cb) { WdfObjectDelete(ctx->Cb); ctx->Cb = NULL; }
@@ -1885,8 +1909,6 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
                 ctx->TimerOn = TRUE;
                 WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
             }
-            if (ctx->Stage >= 6)
-                (VOID)BtStartEvent(ctx, BCMBT_EV_RESUME);   /* live again: unclean until D0Exit */
             return STATUS_SUCCESS;
         }
         /* power was lost: firmware back in ROM, ring indices stale -> full re-boot */
@@ -1906,10 +1928,10 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
         st = BtStage4(ctx);
     if (NT_SUCCESS(st) && ctx->Stage >= 5)
         st = BtStage5(ctx);
-    /* 0.0.17.0 proof point: the chip bring-up of the staged stages finished (BTS_READY at
-     * stage >= 5); a failure that returned is a clean failed start.  No-op unless this
-     * start was persistent (BtStartDecide ran in BtStage3 and set Persistent). */
-    (VOID)BtStartEvent(ctx, NT_SUCCESS(st) ? BCMBT_EV_READY : BCMBT_EV_CLEAN_FAIL);
+    /* the chip bring-up of the staged stages finished (BTS_READY at stage >= 5), or a step
+     * failed and returned: volatile only (StartLive was flushed with the decision, B1).
+     * No-op without a persistent start. */
+    (VOID)BtStartPoint(ctx, NT_SUCCESS(st) ? BCMBT_PT_READY : BCMBT_PT_CLEAN_FAIL);
     if (NT_SUCCESS(st) && ctx->Stage >= 6) {
         ctx->TimerOn = TRUE;
         WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
@@ -2137,6 +2159,24 @@ static VOID BtLogWork(_In_ WDFWORKITEM Item)
     BtWriteCmdLog(ctx, FALSE);
 }
 
+/* IRP_MJ_SHUTDOWN (B4).  Runs before the registry is shut down.  Records that the
+ * notification was seen for this live period (ShutdownSeq); with ClearAtShutdown = 1 it
+ * first stops the chip (host off, bus master off, FLR - the same as D0Exit to D3Final, so
+ * the chip does nothing after this point) and then ends the live period here, because the
+ * later D0Exit write may not reach the disk.  Completed here: nothing below needs it. */
+_Use_decl_annotations_
+static NTSTATUS BtWdmShutdown(WDFDEVICE Device, PIRP Irp)
+{
+    PBT_DEV ctx = BtGet(Device);
+    if (ctx->ClearAtShutdown == 1 && ctx->StartBoot.started && ctx->StartSt.live)
+        BtDeviceStop(ctx);
+    (VOID)BtStartPoint(ctx, BCMBT_PT_SHUTDOWN);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
     PBT_DEV ctx = BtGet(Device);
@@ -2144,9 +2184,16 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
         WdfTimerStop(ctx->Timer, TRUE);
         ctx->TimerOn = FALSE;
     }
-    /* 0.0.17.0: an orderly exit of any kind (radio off, sleep, fn1 restart or removal,
-     * shutdown) clears LiveUnclean; only a boot on which this never ran counts as unclean */
-    (VOID)BtStartEvent(ctx, BCMBT_EV_D0EXIT);
+    /* 0.0.18.0 (cross-review B3): only a D0Exit that ends the boot's live period is the
+     * orderly exit - device removal/stop/restart (D3Final) or system shutdown/restart.
+     * Sleep, hibernate and radio off change nothing: the boot is not over (a crash later
+     * in it is counted at the next boot). */
+    {
+        POWER_ACTION a = WdfDeviceGetSystemPowerAction(Device);
+        if (Target == WdfPowerDeviceD3Final || a == PowerActionShutdown || a == PowerActionShutdownReset ||
+            a == PowerActionShutdownOff)
+            (VOID)BtStartPoint(ctx, BCMBT_PT_EXIT);
+    }
     if (Target == WdfPowerDeviceD3Final) {
         BtDeviceStop(ctx);       /* still in D0: BME off and FLR before pci.sys powers down */
     } else {
@@ -2169,11 +2216,6 @@ static NTSTATUS BtSelfIoInit(_In_ WDFDEVICE Device)
     if (ctx->Stage < 6 || ctx->Failed || !ctx->RingsOpen)
         return STATUS_SUCCESS;
     BtReached(ctx, BTS_CHILD);
-    /* 0.0.17.0: LiveUnclean flushed before the child exists; if that fails, no child */
-    if (!BtStartEvent(ctx, BCMBT_EV_RUNNING)) {
-        BtFail(ctx, BTS_PERSIST, STATUS_DEVICE_NOT_READY);
-        return STATUS_SUCCESS;
-    }
     ctx->StackT0 = KeQueryInterruptTime();   /* the stack's command timing starts here */
     st = BtCreateChild(ctx);
     BtReceipt(Device, L"ChildStatus", (ULONG)st);
@@ -2202,6 +2244,11 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     pnp.EvtDeviceD0Exit = BtD0Exit;
     pnp.EvtDeviceSelfManagedIoInit = BtSelfIoInit;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &pnp);
+    /* 0.0.18.0 (B4): IRP_MJ_SHUTDOWN, delivered only after IoRegisterShutdownNotification,
+     * which happens only for a persistent start */
+    st = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, BtWdmShutdown, IRP_MJ_SHUTDOWN, NULL, 0);
+    if (!NT_SUCCESS(st))
+        return st;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, BT_DEV);
     st = WdfDeviceCreate(&Init, &attr, &dev);
     if (!NT_SUCCESS(st))
@@ -2227,6 +2274,8 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
             ps = 0;
         bcmbt_policy_init(&ctx->Policy, bcmbt_policy_mode_from_reg(rp), (int)ps);
     }
+    if (!BtParamUlong(dev, L"ClearAtShutdown", &ctx->ClearAtShutdown) || ctx->ClearAtShutdown != 1)
+        ctx->ClearAtShutdown = 0;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = dev;

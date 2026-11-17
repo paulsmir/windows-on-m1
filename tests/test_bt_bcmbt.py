@@ -303,29 +303,44 @@ class Stager(unittest.TestCase):
         self.assertIn("'PersistentForVersion'", st.CLEAR_SCRIPT)
 
     def test_start_decision_order(self):
-        """0.0.17.0 review point 1: the start decision (with its flushed writes) precedes every
-        BAR write and the firmware load in stage 3; LiveUnclean is written before the child and
-        a failed write prevents it; the orderly-exit event precedes the device stop."""
+        """Persistent start glue (0.0.17.0 review point 1, cross-review B1-B4): the decision
+        (StartLive with it, flushed and read back) precedes every BAR write and the firmware
+        load in stage 3; nothing is written at the child any more; only a D0Exit that ends the
+        boot (D3Final or a system shutdown action) is the orderly exit; the shutdown
+        notification is registered only for persistent starts, unregistered at release, and
+        with ClearAtShutdown stops the chip before ending the live period."""
         src = (BT / "windows/AppleBcmBt.c").read_text()
         self.assertNotIn("BtConsumeArm", src)
-        i = src.index("static NTSTATUS BtStage3(")
-        body = src[i:src.index("\n}\n", i)]
-        d = body.index("BtStartDecide(")
+        self.assertNotIn("BtStartEvent", src)
+        def body(sig):
+            i = src.index(sig)
+            return src[i:src.index("\n}\n", i)]
+        b3 = body("static NTSTATUS BtStage3(")
+        d = b3.index("BtStartDecide(")
         for w in ("BtWr(", "BtApply(", "BtApplyTraced(", "BtKick(", "BtLoadVerified("):
-            if w in body:
-                self.assertLess(d, body.index(w), w)
-        dec = src[src.index("static ULONG BtStartDecide("):]
-        dec = dec[:dec.index("\n}\n")]
+            if w in b3:
+                self.assertLess(d, b3.index(w), w)
+        dec = body("static ULONG BtStartDecide(")
+        self.assertLess(dec.index("BtStatePut(key, &o.st)"), dec.index("ZwFlushKey"))
         self.assertLess(dec.index("ZwFlushKey"), dec.index("BtStateCheck(key"))
         self.assertIn("if (o.start && ok)", dec)
-        si = src.index("static NTSTATUS BtSelfIoInit(")
-        sb = src[si:src.index("\n}\n", si)]
-        self.assertLess(sb.index("BCMBT_EV_RUNNING"), sb.index("BtCreateChild("))
-        self.assertLess(sb.index("BTS_PERSIST"), sb.index("BtCreateChild("))
-        xi = src.index("static NTSTATUS BtD0Exit(")
-        xb = src[xi:src.index("\n}\n", xi)]
-        self.assertLess(xb.index("BCMBT_EV_D0EXIT"), xb.index("BtDeviceStop("))
-        self.assertLess(xb.index("BCMBT_EV_D0EXIT"), xb.index("BtHostStop("))
+        self.assertIn("in.same_boot = Ctx->StartBoot.started", dec)
+        self.assertLess(dec.index("if (Ctx->Persistent)"), dec.index("IoRegisterShutdownNotification"))
+        put = body("static BOOLEAN BtStatePut(")
+        for n in ("StartLive", "BadBoots", "LiveSeq", "ShutdownSeq", "ExitClearSeq"):
+            self.assertIn(f'L"{n}"', put)
+        self.assertNotIn("BtStartPoint", body("static NTSTATUS BtSelfIoInit("))
+        x = body("static NTSTATUS BtD0Exit(")
+        self.assertIn("Target == WdfPowerDeviceD3Final || a == PowerActionShutdown", x)
+        self.assertLess(x.index("BCMBT_PT_EXIT"), x.index("BtDeviceStop("))
+        self.assertLess(x.index("BCMBT_PT_EXIT"), x.index("BtHostStop("))
+        sh = body("static NTSTATUS BtWdmShutdown(")
+        self.assertLess(sh.index("BtDeviceStop(ctx)"), sh.index("BCMBT_PT_SHUTDOWN"))
+        self.assertIn("ctx->ClearAtShutdown == 1", sh)
+        self.assertIn("IoUnregisterShutdownNotification", body("static NTSTATUS BtRelease("))
+        e = body("static NTSTATUS BtD0Entry(")
+        self.assertNotIn("BCMBT_PT_EXIT", e)
+        self.assertIn("BCMBT_PT_READY : BCMBT_PT_CLEAN_FAIL", e)
 
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
