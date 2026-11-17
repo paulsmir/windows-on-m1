@@ -47,6 +47,28 @@ class RenderDisplayTargetsTests(unittest.TestCase):
         project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
         self.assertIn(r'<ClCompile Include="src\display_targets.c" />', project)
 
+    def test_external_vidpn_paths_are_compile_gated(self):
+        # TBX-S2a 3/3: every external VidPN path is behind
+        # APPLE_AGX_EXTERNAL_DISPLAY_VIDPN (not defined by the project), and
+        # without it the instance count is forced to 1 (patch 2).
+        vidpn = (DRIVER / "src/display_targets_vidpn_windows.c").read_text()
+        body = vidpn.split("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)", 1)
+        self.assertEqual(len(body), 2)
+        self.assertTrue(body[1].rstrip().endswith("#endif /* APPLE_AGX_EXTERNAL_DISPLAY_VIDPN */"))
+        self.assertIn("NOT COMPILED WITH THE WDK", vidpn)
+        display = (DRIVER / "src/display.c").read_text()
+        for call in ("AdmissionDisplayExternalIsSupported(", "AdmissionDisplayExternalCofunc(",
+                     "AdmissionDisplayExternalCommit(", "AdmissionDisplayExternalMonitorModes(",
+                     "AdmissionDisplayExternalVisibility(", "AdmissionDisplayAcquirePanelPath("):
+            for chunk in display.split(call)[1:]:
+                before = display[:display.index(call + chunk[:40])]
+                self.assertGreater(before.rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                                   before.rfind("#endif"), call)
+        targets = (DRIVER / "src/display_targets_windows.c").read_text()
+        self.assertIn("#if !defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)\n", targets)
+        project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
+        self.assertNotIn("APPLE_AGX_EXTERNAL_DISPLAY_VIDPN", project)
+
 
 if __name__ == "__main__":
     unittest.main()

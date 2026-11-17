@@ -237,12 +237,74 @@ static void TestClone(void) {
   CHECK(AdmissionDisplayTargetsPresentMask(&t, 0u) == 3u);
 }
 
+static void TestSignal(void) {
+  ADMISSION_DISPLAY_SIGNAL sig;
+  ADMISSION_DISPLAY_MODE edid = {3440u, 1440u, 59973u, 319750u, 3600u, 1481u, 1u};
+  ADMISSION_DISPLAY_MODE pipe = {3440u, 1440u, 59973u, 0u, 0u, 0u, 0u};
+  ADMISSION_DISPLAY_MODE bad = {0u, 1440u, 60000u, 0u, 0u, 0u, 0u};
+
+  /* EDID-known totals and clock are used as they are */
+  CHECK(AdmissionDisplaySignalFromMode(&edid, &sig));
+  CHECK(sig.TotalWidth == 3600u && sig.TotalHeight == 1481u && sig.PixelRate == 319750000ull);
+  CHECK(sig.HSyncNumerator == 319750000u && sig.HSyncDenominator == 3600u);
+  CHECK(sig.VSyncNumerator == 59973u && sig.VSyncDenominator == 1000u);
+  /* pipe-only mode: CVT-RB minimum blanking, rate from Hz */
+  CHECK(AdmissionDisplaySignalFromMode(&pipe, &sig));
+  CHECK(sig.TotalWidth == 3600u && sig.TotalHeight == 1481u);
+  CHECK(sig.PixelRate == (3600ull * 1481ull * 59973ull + 500ull) / 1000ull);
+  CHECK(!AdmissionDisplaySignalFromMode(&bad, &sig));
+}
+
+static void TestTopology(void) {
+  ADMISSION_DISPLAY_TARGETS t;
+  ADMISSION_DISPLAY_PATH extend[2] = {{0u, 0u}, {1u, 1u}};
+  ADMISSION_DISPLAY_PATH clone[2] = {{0u, 0u}, {0u, 1u}};
+  ADMISSION_DISPLAY_PATH swapped[2] = {{1u, 0u}, {0u, 1u}};
+  ADMISSION_DISPLAY_PATH twice[2] = {{0u, 0u}, {0u, 0u}};
+  ADMISSION_DISPLAY_PATH onlyext[1] = {{1u, 1u}};
+
+  AdmissionDisplayTargetsInit(&t, 1u, 2u, 0u, &Panel);
+  /* disconnected target 1: only the panel path */
+  CHECK(AdmissionDisplayTopologyOk(&t, extend, 1u));
+  CHECK(!AdmissionDisplayTopologyOk(&t, extend, 2u));
+  CHECK(AdmissionDisplayTargetsConnector(&t, 1u, 1u, 1u, Pipe, PIPE_COUNT));
+  CHECK(AdmissionDisplayTopologyOk(&t, extend, 2u));
+  CHECK(AdmissionDisplayTopologyOk(&t, onlyext, 1u)); /* "second screen only" */
+  CHECK(!AdmissionDisplayTopologyOk(&t, clone, 2u));  /* clone off */
+  CHECK(!AdmissionDisplayTopologyOk(&t, swapped, 2u));
+  CHECK(!AdmissionDisplayTopologyOk(&t, twice, 2u));
+  t.Clone = 1u;
+  CHECK(AdmissionDisplayTopologyOk(&t, clone, 2u));
+  /* default (switch off): only 0 -> 0 */
+  AdmissionDisplayTargetsInit(&t, 0u, 2u, 1u, &Panel);
+  CHECK(AdmissionDisplayTopologyOk(&t, extend, 1u) && !AdmissionDisplayTopologyOk(&t, extend, 2u));
+}
+
+static void TestExternalPath(void) {
+  ADMISSION_DISPLAY_TARGETS t;
+
+  AdmissionDisplayTargetsInit(&t, 1u, 2u, 0u, &Panel);
+  CHECK(!AdmissionDisplayExternalPathOk(&t, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)); /* not connected */
+  CHECK(AdmissionDisplayTargetsConnector(&t, 1u, 1u, 1u, Pipe, PIPE_COUNT));
+  CHECK(AdmissionDisplayExternalPathOk(&t, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+  CHECK(AdmissionDisplayExternalPathOk(&t, 1u, 0u, 0u, 0u, 1u, 3440u, 1440u, 59973u));
+  CHECK(!AdmissionDisplayExternalPathOk(&t, 1u, 0u, 0u, 0u, 1u, 3440u, 1440u, 60000u));
+  CHECK(AdmissionDisplayExternalPathOk(&t, 1u, 1u, 3440u, 1440u, 1u, 3440u, 1440u, 59973u));
+  CHECK(!AdmissionDisplayExternalPathOk(&t, 1u, 1u, 2560u, 1440u, 1u, 3440u, 1440u, 59973u));
+  CHECK(AdmissionDisplayExternalPathOk(&t, 1u, 1u, 2560u, 1440u, 0u, 0u, 0u, 0u));
+  CHECK(!AdmissionDisplayExternalPathOk(&t, 1u, 1u, 2560u, 1600u, 0u, 0u, 0u, 0u));
+  CHECK(!AdmissionDisplayExternalPathOk(&t, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)); /* panel: not here */
+}
+
 int main(void) {
   TestDefaultIsToday();
   TestEdid();
   TestMerge();
   TestTwoTargets();
   TestClone();
+  TestSignal();
+  TestTopology();
+  TestExternalPath();
   if (Failures) {
     fprintf(stderr, "display_targets_test: %u failures\n", Failures);
     return 1;

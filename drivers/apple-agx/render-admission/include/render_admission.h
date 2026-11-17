@@ -2722,6 +2722,29 @@ NTSTATUS AdmissionDisplayTargetsChildStatus(_In_ ADMISSION_CONTEXT *Context,
 NTSTATUS AdmissionDisplayTargetsDescriptor(_In_ ADMISSION_CONTEXT *Context, _In_ ULONG ChildUid,
                                            _Inout_ PDXGK_DEVICE_DESCRIPTOR Descriptor);
 VOID AdmissionDisplayTargetsHotplug(_In_ ADMISSION_CONTEXT *Context);
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+/* TBX-S2a 3/3 (display_targets_vidpn_windows.c); not WDK-compiled yet. */
+BOOLEAN AdmissionDisplayMultiTarget(_In_ ADMISSION_CONTEXT *Context);
+NTSTATUS AdmissionDisplayAcquirePanelPath(
+    _In_ CONST DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY Topology,
+    _Out_ CONST D3DKMDT_VIDPN_PRESENT_PATH **Path);
+NTSTATUS AdmissionDisplayExternalIsSupported(
+    _In_ ADMISSION_CONTEXT *Context, _In_ CONST DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ D3DKMDT_HVIDPN VidPn, _In_ CONST DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY Topology, _Out_ BOOLEAN *Supported);
+NTSTATUS AdmissionDisplayExternalCofunc(
+    _In_ ADMISSION_CONTEXT *Context, _In_ CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *Args,
+    _In_ CONST DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ CONST DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY Topology);
+NTSTATUS AdmissionDisplayExternalCommit(_In_ ADMISSION_CONTEXT *Context,
+                                        _In_ CONST DXGKARG_COMMITVIDPN *CommitVidPn);
+NTSTATUS AdmissionDisplayExternalMonitorModes(
+    _In_ ADMISSION_CONTEXT *Context, _In_ CONST DXGKARG_RECOMMENDMONITORMODES *Args);
+NTSTATUS AdmissionDisplayExternalVisibility(_In_ ADMISSION_CONTEXT *Context,
+                                            _In_ ULONG Source, _In_ BOOLEAN Visible);
+#endif
 
 VOID AdmissionScanoutBrokerInfo(_In_ ADMISSION_CONTEXT *Context,
                                 _Out_ ULONG *AbiVersion,

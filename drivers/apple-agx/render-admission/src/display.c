@@ -393,6 +393,19 @@ static NTSTATUS AdmissionIsSupportedVidPnImpl(
                                           &topologyInterface);
   if (!NT_SUCCESS(status))
     return status;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: external paths and the topology first; the panel path
+   * below keeps the rc106/rc110 rules. */
+  if (AdmissionDisplayMultiTarget(context)) {
+    BOOLEAN externalSupported = FALSE;
+    status = AdmissionDisplayExternalIsSupported(
+        context, vidPnInterface, IsSupportedVidPn->hDesiredVidPn,
+        topologyInterface, topology, &externalSupported);
+    if (!NT_SUCCESS(status) || !externalSupported)
+      return status;
+    status = AdmissionDisplayAcquirePanelPath(topologyInterface, topology, &path);
+  } else
+#endif
   status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
   if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
     IsSupportedVidPn->IsVidPnSupported = TRUE;
@@ -404,6 +417,11 @@ static NTSTATUS AdmissionIsSupportedVidPnImpl(
     status = STATUS_SUCCESS;
     goto Exit;
   }
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  if (AdmissionDisplayMultiTarget(context))
+    status = STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET; /* others judged above */
+  else
+#endif
   status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
                                                       &nextPath);
   if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
@@ -519,6 +537,17 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
       &topologyInterface);
   if (!NT_SUCCESS(status))
     goto Exit;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: external paths first; then the panel path as before. */
+  if (AdmissionDisplayMultiTarget(context)) {
+    status = AdmissionDisplayExternalCofunc(context, EnumCofuncModality,
+                                            vidPnInterface, topologyInterface,
+                                            topology);
+    if (!NT_SUCCESS(status))
+      goto Exit;
+    status = AdmissionDisplayAcquirePanelPath(topologyInterface, topology, &path);
+  } else
+#endif
   status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
   if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
     status = STATUS_SUCCESS;
@@ -700,6 +729,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEnumVidPnCofuncModality(
     }
   }
 
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  if (AdmissionDisplayMultiTarget(context))
+    status = STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET; /* others done above */
+  else
+#endif
   status = topologyInterface->pfnAcquireNextPathInfo(topology, path,
                                                       &nextPath);
   if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET)
@@ -788,6 +822,17 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
     CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *SetVidPnSourceVisibility) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: an external source's visibility is table state; the
+   * instance power command is 3b (per-instance broker client). */
+  if (context != NULL && context->Started && SetVidPnSourceVisibility != NULL &&
+      SetVidPnSourceVisibility->VidPnSourceId != 0 &&
+      SetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL &&
+      AdmissionDisplayMultiTarget(context))
+    return AdmissionDisplayExternalVisibility(
+        context, SetVidPnSourceVisibility->VidPnSourceId,
+        SetVidPnSourceVisibility->Visible ? TRUE : FALSE);
+#endif
   if (context == NULL || !context->Started ||
       SetVidPnSourceVisibility == NULL ||
       (SetVidPnSourceVisibility->VidPnSourceId != 0 &&
@@ -835,6 +880,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(
             (CommitVidPn->Flags.PathPoweredOff << 1)),
         CommitVidPn->Flags.PathPoweredOff || CommitVidPn->hFunctionalVidPn == 0
             ? 1u : 0u, 0ULL, (ULONGLONG)(ULONG_PTR)CommitVidPn->hPrimaryAllocation);
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: an external source commits its own target. */
+  if (context != NULL && context->Started && CommitVidPn != NULL &&
+      CommitVidPn->AffectedVidPnSourceId != 0 &&
+      AdmissionDisplayMultiTarget(context))
+    return AdmissionDisplayExternalCommit(context, CommitVidPn);
+#endif
   if (context == NULL || !context->Started || CommitVidPn == NULL ||
       CommitVidPn->AffectedVidPnSourceId != 0)
     goto Exit;
@@ -1012,6 +1064,24 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiUpdateActiveVidPnPresentPath(
       UpdateActiveVidPnPresentPath == NULL)
     return STATUS_INVALID_PARAMETER;
   path = &UpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: external paths take identity transforms only. */
+  if (path->VidPnTargetId != 0 && AdmissionDisplayMultiTarget(context)) {
+    if (!AdmissionDisplayTargetsPathOk(&context->DisplayTargets,
+                                       path->VidPnSourceId, path->VidPnTargetId))
+      return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    if (path->GammaRamp.Type != D3DDDI_GAMMARAMP_DEFAULT)
+      return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
+    if ((path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY &&
+         path->ContentTransformation.Scaling != D3DKMDT_VPPS_NOTSPECIFIED &&
+         path->ContentTransformation.Scaling != D3DKMDT_VPPS_UNINITIALIZED) ||
+        (path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
+         path->ContentTransformation.Rotation != D3DKMDT_VPPR_NOTSPECIFIED &&
+         path->ContentTransformation.Rotation != D3DKMDT_VPPR_UNINITIALIZED))
+      return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+  }
+#endif
   if (path->VidPnSourceId != 0)
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
   if (path->VidPnTargetId != 0)
@@ -1040,6 +1110,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRecommendMonitorModes(
   ULONG index = 0u, width = 0u, height = 0u, stride = 0u, added = 0u;
   NTSTATUS status = STATUS_SUCCESS;
 
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3/3: an external target lists its own modes. */
+  if (context != NULL && context->Started && RecommendMonitorModes != NULL &&
+      RecommendMonitorModes->VideoPresentTargetId != 0 &&
+      AdmissionDisplayMultiTarget(context) &&
+      AdmissionDisplayTargetsTargetOk(&context->DisplayTargets,
+          RecommendMonitorModes->VideoPresentTargetId) &&
+      RecommendMonitorModes->pMonitorSourceModeSetInterface != NULL)
+    return AdmissionDisplayExternalMonitorModes(context, RecommendMonitorModes);
+#endif
   if (context == NULL || !context->Started || RecommendMonitorModes == NULL ||
       RecommendMonitorModes->VideoPresentTargetId != 0 ||
       RecommendMonitorModes->pMonitorSourceModeSetInterface == NULL ||
