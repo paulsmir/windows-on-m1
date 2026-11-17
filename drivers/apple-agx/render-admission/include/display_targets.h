@@ -130,4 +130,40 @@ unsigned int AdmissionDisplayModesMerge(const ADMISSION_DISPLAY_MODE *Edid, unsi
                                         unsigned long long LinkKbps, unsigned int WireBpp,
                                         ADMISSION_DISPLAY_MODE *Out, unsigned int Max);
 
+
+/* TBX-S2a 3/3: the D3DKMDT_VIDEO_SIGNAL_INFO numbers of a target mode.
+ * VSync = RefreshMilliHz / 1000 exactly; totals and pixel rate from the
+ * mode when known (EDID), else active + CVT reduced-blanking minimums
+ * (H + 160, V + 41) and PixelRate = HTotal * VTotal * Hz.  HSync =
+ * PixelRate / HTotal. */
+typedef struct _ADMISSION_DISPLAY_SIGNAL {
+  unsigned int ActiveWidth, ActiveHeight;
+  unsigned int TotalWidth, TotalHeight;
+  unsigned long long PixelRate;
+  unsigned int HSyncNumerator, HSyncDenominator;
+  unsigned int VSyncNumerator, VSyncDenominator;
+} ADMISSION_DISPLAY_SIGNAL;
+unsigned int AdmissionDisplaySignalFromMode(const ADMISSION_DISPLAY_MODE *Mode,
+                                            ADMISSION_DISPLAY_SIGNAL *Signal);
+
+/* A VidPN topology given as (source, target) pairs: every path admitted
+ * (PathOk), each target at most once, an external source (k >= 1) only on
+ * its own target, and the panel target only from source 0. */
+typedef struct _ADMISSION_DISPLAY_PATH {
+  unsigned int Source;
+  unsigned int Target;
+} ADMISSION_DISPLAY_PATH;
+unsigned int AdmissionDisplayTopologyOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                        const ADMISSION_DISPLAY_PATH *Paths, unsigned int Count);
+
+/* An external path's pinned modes: the target mode must be in the target's
+ * list (exact size and refresh); a pinned source must have the target's
+ * size (no scaling on external targets in this version). */
+unsigned int AdmissionDisplayExternalPathOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                            unsigned int Target, unsigned int HaveSource,
+                                            unsigned int SourceWidth, unsigned int SourceHeight,
+                                            unsigned int HaveTarget, unsigned int TargetWidth,
+                                            unsigned int TargetHeight,
+                                            unsigned int TargetRefreshMilliHz);
+
 #endif

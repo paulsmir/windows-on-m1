@@ -178,6 +178,7 @@
     <ClCompile Include="src\scanout_windows.c" />
     <ClCompile Include="src\post_display_windows.c" />
     <ClCompile Include="src\display_targets_windows.c" />
+    <ClCompile Include="src\display_targets_vidpn_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" />
     <ClCompile Include="src\receipts.c" />
     <ClCompile Include="..\shared\src\apple_agx_wddm_feature_contract.c" />
