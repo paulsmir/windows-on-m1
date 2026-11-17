@@ -325,6 +325,19 @@ struct aisp_sm_request {
     char name[9];    /* malloc: arg2 as big-endian ASCII, '?' for non-printable */
 };
 int aisp_sm_decode(const struct aisp_msg *req, struct aisp_sm_request *out);
+/* SHAREDMALLOC has exactly one server at a time: whoever reads a request
+ * slot must also reply and advance it, or two servers allocate, map, reply
+ * and advance for one request.  The OS glue enters before reading the ring
+ * and leaves after the last advance; a refused enter means "someone else is
+ * serving it", never "wait".  Not a lock: the glue's own lock (Windows: the
+ * command mutex) makes enter/leave atomic, this records and checks it. */
+enum { AISP_SM_OWNER_NONE = 0, AISP_SM_OWNER_COMMAND = 1, AISP_SM_OWNER_WORK = 2 };
+struct aisp_sm_owner {
+    uint32_t holder;
+};
+void aisp_sm_owner_init(struct aisp_sm_owner *o);
+int aisp_sm_owner_enter(struct aisp_sm_owner *o, uint32_t who);
+int aisp_sm_owner_leave(struct aisp_sm_owner *o, uint32_t who);
 void aisp_sm_malloc_reply(uint64_t iova, uint32_t index, struct aisp_msg *rsp);
 void aisp_sm_free_reply(uint64_t iova, struct aisp_msg *rsp);
 

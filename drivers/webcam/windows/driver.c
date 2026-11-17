@@ -151,6 +151,7 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);
     PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
+    PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     ZwClose(key);
 }
 
@@ -167,8 +168,14 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     KeInitializeSpinLock(&dev->StreamLock);
     KeInitializeDpc(&dev->Dpc, AispDpc, dev);
     KeInitializeMutex(&dev->StateLock, 0);
+    aisp_sm_owner_init(&dev->SmOwner);
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
-    if (dev->ServiceWork == NULL) {
+    dev->ResumeWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
+    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL) {
+        if (dev->ServiceWork != NULL)
+            IoFreeWorkItem(dev->ServiceWork);
+        if (dev->ResumeWork != NULL)
+            IoFreeWorkItem(dev->ResumeWork);
         ExFreePoolWithTag(dev, AISP_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -214,8 +221,13 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
         return status;
     AispHwInitOps(dev);
     /* Boot, prove the firmware answers and the sensor has a table entry, then
-     * suspend and power down (Asahi apple_isp_detect_camera at probe). */
+     * suspend and power down (Asahi apple_isp_detect_camera at probe).  Every
+     * boot/shutdown runs under StateLock (R4); the KS calls below run outside
+     * it (R5: never StateLock -> KS internal mutex). */
+    AispStateLock(dev);
+    dev->InD0 = TRUE; /* PnP start leaves the device in D0 */
     status = AispHwDetect(dev);
+    AispStateUnlock(dev);
     AispWriteReceipt(dev, NT_SUCCESS(status) ? L"detect-ok" : L"detect", status);
 #if AISP_STAGE >= 2
     /* One filter factory per device lifetime: a STOP/START rebalance only
@@ -248,11 +260,13 @@ static void AispStop(PKSDEVICE Device, PIRP Irp)
     PAISP_DEVICE dev = Device->Context;
     UNREFERENCED_PARAMETER(Irp);
 #if AISP_STAGE >= 1
-    AispStateLock(dev);
 #if AISP_STAGE >= 2
+    /* R5: KS call before StateLock (never StateLock -> KS internal mutex). */
     if (dev->Factory != NULL)
         (void)KsFilterFactorySetDeviceClassesState(dev->Factory, FALSE);
 #endif
+    AispStateLock(dev);
+    dev->InD0 = FALSE; /* a queued resume restart re-checks this and does nothing */
     AispHwStopStream(dev);
     AispHwShutdown(dev); /* quiesces ISR/DPC/work item before DMA is freed */
     if (dev->IspInterrupt != NULL) {
@@ -277,9 +291,18 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         PAISP_DEVICE dev = Device->Context;
         /* AispStop -> AispHwShutdown -> HwQuiesce already flushed the DPC
          * and drained the service work item (DESIGN.md U8). */
+        /* A queued resume restart found InD0 FALSE (AispStop) and only has to
+         * return; wait for it before its work item and the context go away. */
+        for (ULONG ms = 0; InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 && ms < 30000; ms++) {
+            LARGE_INTEGER t;
+            t.QuadPart = -10000;
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+        }
         AispFreeFilter(dev);
         if (dev->ServiceWork != NULL)
             IoFreeWorkItem(dev->ServiceWork);
+        if (dev->ResumeWork != NULL)
+            IoFreeWorkItem(dev->ResumeWork);
         for (ULONG i = 0; i < 2; i++)
             if (dev->Staging[i] != NULL)
                 ExFreePoolWithTag(dev->Staging[i], AISP_POOL_TAG);
@@ -287,6 +310,30 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         Device->Context = NULL;
     }
 }
+
+#if AISP_STAGE >= 2
+static IO_WORKITEM_ROUTINE AispResumeWork;
+static VOID AispResumeWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    PAISP_DEVICE dev = Context;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN started = FALSE;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (dev == NULL)
+        return;
+    AispStateLock(dev);
+    if (dev->InD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE) {
+        status = AispHwStartStream(dev);
+        if (!NT_SUCCESS(status))
+            dev->ClientAcquired = FALSE;
+        started = TRUE;
+    }
+    AispStateUnlock(dev);
+    if (started)
+        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-resumed" : L"stream-resume", status);
+    InterlockedExchange(&dev->ResumeOutstanding, 0); /* last access to dev */
+}
+#endif
 
 static void AispSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVICE_POWER_STATE From)
 {
@@ -296,22 +343,20 @@ static void AispSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVI
     AispStateLock(dev);
     /* Leaving D0 always stops the sensor channel and the ASC; the next stream
      * boots the firmware again (DESIGN.md "Power"). */
+    dev->InD0 = To == PowerDeviceD0;
     if (To != PowerDeviceD0) {
         AispHwStopStream(dev);
         AispHwShutdown(dev);
     }
 #if AISP_STAGE >= 2
     /* Back in D0 with a client still holding the pin (KS does not replay
-     * STOP->ACQUIRE after resume): restart the stream.  The privacy gate is
-     * unchanged: CH_START still requires ClientAcquired (finding 5). */
-    if (To == PowerDeviceD0 && From != PowerDeviceD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE) {
-        NTSTATUS status = AispHwStartStream(dev);
-        if (!NT_SUCCESS(status))
-            dev->ClientAcquired = FALSE;
-        AispStateUnlock(dev);
-        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-resumed" : L"stream-resume", status);
-        return;
-    }
+     * STOP->ACQUIRE after resume): restart the stream from a work item, never
+     * inside the D0 IRP (R2: firmware boot + setfile read would stall system
+     * resume).  The work item re-checks everything under StateLock; the
+     * privacy gate is unchanged (CH_START still requires ClientAcquired). */
+    if (To == PowerDeviceD0 && From != PowerDeviceD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE &&
+        InterlockedCompareExchange(&dev->ResumeOutstanding, 1, 0) == 0)
+        IoQueueWorkItem(dev->ResumeWork, AispResumeWork, DelayedWorkQueue, dev);
 #else
     UNREFERENCED_PARAMETER(From);
 #endif

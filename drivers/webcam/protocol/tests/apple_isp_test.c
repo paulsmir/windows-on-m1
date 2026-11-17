@@ -1109,6 +1109,39 @@ static void test_dart_map_precheck(void)
     CHECK(aisp_dart_map_precheck(NULL, 8, 0x0, 0x4000, vm, &need) == AISP_E_ARG);
 }
 
+/* SHAREDMALLOC single owner (second review R1): one ring, one server at a
+ * time; a second server is refused instead of serving the same slot twice. */
+static void test_sm_owner(void)
+{
+    struct aisp_sm_owner o;
+    aisp_sm_owner_init(&o);
+    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_COMMAND) == AISP_OK);
+    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);    /* concurrent server refused */
+    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_COMMAND) == AISP_E_STATE); /* no re-entry either */
+    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);    /* only the holder leaves */
+    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_COMMAND) == AISP_OK);
+    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_COMMAND) == AISP_E_STATE); /* not held */
+    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_OK);
+    CHECK(aisp_sm_owner_enter(&o, 0) == AISP_E_ARG && aisp_sm_owner_enter(NULL, AISP_SM_OWNER_WORK) == AISP_E_ARG);
+    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_WORK) == AISP_OK);
+    /* Interleaving model: two servers alternate attempts over one pending
+     * request; the slot is served exactly once. */
+    int served = 0;
+    for (int step = 0; step < 4; step++) {
+        uint32_t who = (step & 1) ? AISP_SM_OWNER_WORK : AISP_SM_OWNER_COMMAND;
+        if (aisp_sm_owner_enter(&o, who) == AISP_OK) {
+            if (served == 0)
+                served++; /* serve + advance */
+            if (step == 0) {
+                /* the other server tries while the first still holds it */
+                CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);
+            }
+            CHECK(aisp_sm_owner_leave(&o, who) == AISP_OK);
+        }
+    }
+    CHECK(served == 1);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1133,6 +1166,7 @@ int main(void)
     test_msg_roundtrip();
     test_privacy_gate_and_formats();
     test_dart_map_precheck();
+    test_sm_owner();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

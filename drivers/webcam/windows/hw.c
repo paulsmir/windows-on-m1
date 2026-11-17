@@ -308,11 +308,16 @@ static VOID ServiceTerminal(PAISP_DEVICE Dev)
 
 /* SHAREDMALLOC needs contiguous allocations: at most APC_LEVEL (called with
  * the command fast mutex held or from the PASSIVE work item). */
-static VOID ServiceSharedMalloc(PAISP_DEVICE Dev)
+/* Single server (second review R1): every caller holds CommandLock, and the
+ * core owner gate records who serves; a refused enter means another server
+ * already owns the ring, so this one returns without reading it. */
+static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Who)
 {
     struct aisp_ring *r = &Dev->Boot.chans.ring[AISP_CHAN_SHAREDMALLOC];
     struct aisp_msg req, rsp;
     NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    if (aisp_sm_owner_enter(&Dev->SmOwner, Who) != AISP_OK)
+        return;
     while (ReadSlot(Dev, r, r->cursor, &req) && aisp_t2h_pending(&req)) {
         struct aisp_sm_request sm;
         if (aisp_sm_decode(&req, &sm) != AISP_OK)
@@ -330,6 +335,7 @@ static VOID ServiceSharedMalloc(PAISP_DEVICE Dev)
         WriteSlotAndRing(Dev, r, &rsp);
         aisp_ring_advance(r);
     }
+    (void)aisp_sm_owner_leave(&Dev->SmOwner, Who);
 }
 
 /* Send one command and wait for its acknowledgement (3 s, Asahi
@@ -360,7 +366,7 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev);
+        ServiceSharedMalloc(Dev, AISP_SM_OWNER_COMMAND); /* CommandLock held */
         ServiceTerminal(Dev);
         OpStall(Dev, 1000);
     }
@@ -417,6 +423,8 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     uint32_t n;
 
     /* Parent domains (ps_rmx, ps_isp_sys) are raised by Mu _PS0 before D0. */
+    if (Dev->Wedged)
+        return STATUS_DEVICE_HARDWARE_ERROR; /* R3: DMA leaked after a quiesce timeout */
     InterlockedExchange(&Dev->Halting, 0);
     if (aisp_power_on(&Dev->Ops) != AISP_OK)
         return STATUS_DEVICE_POWER_FAILURE;
@@ -461,7 +469,7 @@ static BOOLEAN SyncNop(PVOID Context)
 /* PASSIVE.  After this returns no ISR work, DPC or service work item touches
  * the rings, the doorbell or any DMA region until the next boot clears
  * Halting (cross-review finding 1). */
-static VOID HwQuiesce(PAISP_DEVICE Dev)
+static BOOLEAN HwQuiesce(PAISP_DEVICE Dev)
 {
     InterlockedExchange(&Dev->Halting, 1);
     if (Dev->Boot.phase != AISP_PHASE_OFF)
@@ -477,13 +485,23 @@ static VOID HwQuiesce(PAISP_DEVICE Dev)
         t.QuadPart = -10000; /* 1 ms */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
     }
+    return InterlockedCompareExchange(&Dev->ServiceOutstanding, 0, 0) == 0;
 }
 
 VOID AispHwShutdown(PAISP_DEVICE Dev)
 {
-    if (Dev->Boot.phase == AISP_PHASE_OFF && Dev->RegionCount == 0)
+    if (Dev->Wedged || (Dev->Boot.phase == AISP_PHASE_OFF && Dev->RegionCount == 0))
         return;
-    HwQuiesce(Dev);
+    if (!HwQuiesce(Dev)) {
+        /* R3: a service work item is still live.  Never free its DMA, power
+         * the ISP off or rewrite the DART under it: halt the coprocessor (no
+         * firmware, no sensor stream), leak everything, record it and refuse
+         * every later boot (fail closed). */
+        Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
+        Dev->Wedged = TRUE;
+        Dev->QuiesceTimeouts++;
+        return;
+    }
     if (Dev->Boot.phase == AISP_PHASE_READY) {
         /* Asahi isp_stop_command_processor: GPIO0 kick, SUSPEND, wait GPIO0
          * magic.  A failure here still continues to the hard halt. */
@@ -685,7 +703,7 @@ static NTSTATUS SubmitBuffers(PAISP_DEVICE Dev)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev);
+        ServiceSharedMalloc(Dev, AISP_SM_OWNER_COMMAND); /* CommandLock held */
         OpStall(Dev, 1000);
     }
     if (NT_SUCCESS(status))
@@ -715,7 +733,15 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
         return;
     InterlockedExchange(&Dev->ServiceQueued, 0);
     if (!Dev->Halting && Dev->Boot.phase == AISP_PHASE_READY) {
-        ServiceSharedMalloc(Dev);
+        /* R1: serve only as the CommandLock holder.  A busy lock means a
+         * command or buffer submission is polling and serves the ring in its
+         * own wait loop, so skip instead of waiting.  Nothing waits for this
+         * item while holding CommandLock (HwQuiesce drains it without the
+         * lock), so this cannot deadlock. */
+        if (ExTryToAcquireFastMutex(&Dev->CommandLock)) {
+            ServiceSharedMalloc(Dev, AISP_SM_OWNER_WORK);
+            ExReleaseFastMutex(&Dev->CommandLock);
+        }
         if (aisp_stream_may_deliver(Dev->Stream))
             (void)SubmitBuffers(Dev);
     }
