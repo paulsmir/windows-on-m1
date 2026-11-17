@@ -445,31 +445,39 @@ int main(void)
         for (i = 0; i < BCM_RSNAP_RINGS; i++) { e[i][0] = 0xffffffffu; e[i][1] = 0; }
         e[0][0] = 10u << 16 | 10u;                   /* ctrl submit idle */
         e[2][0] = 20u << 16 | 20u;                   /* flowring 0 idle */
-        bcm_rsnap_store(&rs, BCM_RS_EXIT, 1, 1, e);  /* before START: ignored */
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 1, 1, e);  /* before START: ignored */
         assert(!rs.p[BCM_RS_EXIT].valid);
-        bcm_rsnap_store(&rs, BCM_RS_START, 0, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_START, 0, 0, e);
         assert(!bcm_rsnap_exit_due(&rs, 36));        /* home channel result */
         assert(!bcm_rsnap_exit_due(&rs, 0));
         assert(bcm_rsnap_exit_due(&rs, 1));
         e[2][0] = 22u << 16 | 22u;
         e[7][0] = 30u << 16 | 30u;                   /* D2H TX complete at EXIT */
-        bcm_rsnap_store(&rs, BCM_RS_EXIT, 50, 1, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 50, 1, e);
         assert(!bcm_rsnap_exit_due(&rs, 6));         /* EXIT taken once */
         e[2][0] = 99u << 16 | 99u;
-        bcm_rsnap_store(&rs, BCM_RS_EXIT, 60, 6, e); /* first sight only */
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 60, 6, e); /* first sight only */
         assert(rs.p[BCM_RS_EXIT].ms == 50 && rs.p[BCM_RS_EXIT].e[2][0] == (22u << 16 | 22u));
         assert(bcm_rsnap_frozen(&rs) == 0);          /* no AFTER yet */
         e[0][0] = 11u << 16 | 12u;                   /* ctrl submit moving, still pending */
         e[2][0] = 22u << 16 | 25u;                   /* flowring 0: r stuck since EXIT, 3 pending */
         e[7][0] = 30u << 16 | 31u;                   /* D2H TX complete: never in the frozen mask */
-        bcm_rsnap_store(&rs, BCM_RS_AFTER, 1500, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, e);
         assert(bcm_rsnap_frozen(&rs) == (1u << 2));
         e[2][0] = 22u << 16 | 22u;                   /* nothing pending: not frozen */
         memset(&rs.p[BCM_RS_AFTER], 0, sizeof(rs.p[BCM_RS_AFTER]));
-        bcm_rsnap_store(&rs, BCM_RS_AFTER, 1500, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, e);
         assert(bcm_rsnap_frozen(&rs) == 0);
         bcm_rsnap_begin(&rs, 1);                     /* the next scan: fresh, counter kept */
         assert(rs.scan == 2 && !rs.p[BCM_RS_START].valid);
+        /* 0.1.43.0 review finding 1: scan 2 began before scan 1's poller stored its AFTER */
+        bcm_rsnap_store(&rs, 2, BCM_RS_START, 0, 1, e);
+        bcm_rsnap_store(&rs, 1, BCM_RS_AFTER, 1700, 0, e);       /* late AFTER of scan 1 */
+        assert(!rs.p[BCM_RS_AFTER].valid && rs.stale == 1);
+        bcm_rsnap_store(&rs, 2, BCM_RS_AFTER, 900, 0, e);        /* scan 2's own AFTER */
+        assert(rs.p[BCM_RS_AFTER].valid && rs.p[BCM_RS_AFTER].ms == 900);
+        bcm_rsnap_begin(&rs, 1);
+        assert(rs.scan == 3 && rs.stale == 1);                   /* the stale count survives */
     }
 
     /* 0.1.41.0: host_cap extra bits follow the macOS gates; v7 TX status tail */

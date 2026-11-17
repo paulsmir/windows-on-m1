@@ -1047,7 +1047,7 @@ static VOID BcmPhaseAddSlot0(_In_ PBCM_BUS Ctx, _In_ ULONG Kind, _In_ ULONG Arg)
 
 /* 0.1.41.0: per-ring snapshot (bcm_rsnap) at START / EXIT / FINAL / AFTER.  Index reads
  * outside PhaseLock (receipts only, racy by design); the first sight of each point is kept. */
-static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Point, _In_ ULONG Chan)
+static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Scan, _In_ ULONG Point, _In_ ULONG Chan)
 {
     uint32_t e[BCM_RSNAP_RINGS][2];
     ULONG i;
@@ -1077,14 +1077,21 @@ static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Point, _In_ ULONG Chan)
                        rg->max_item ? BcmIdxRd16(Ctx, rg->w_idx_addr) : 0, e[BCM_RSNAP_H2D + i]);
     }
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
-    bcm_rsnap_store(&Ctx->RSnap, Point, BcmPhaseMs(Ctx), Chan, (const uint32_t (*)[2])e);
+    bcm_rsnap_store(&Ctx->RSnap, Scan, Point, BcmPhaseMs(Ctx), Chan, (const uint32_t (*)[2])e);
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
 }
 
 static VOID BcmRingSnapOn(_In_ PBCM_BUS Ctx, _In_ ULONG Point, _In_ ULONG Chan)
 {
-    if (InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
-        BcmRingSnap(Ctx, Point, Chan);
+    KIRQL irql;
+    LONG on;
+    ULONG scan;
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);     /* 0.1.43.0: the scan the sample belongs to */
+    on = InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0);
+    scan = Ctx->RSnap.scan;
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    if (on)
+        BcmRingSnap(Ctx, scan, Point, Chan);
 }
 
 /* DPC and live tick: the first slot-0 r change after SCAN_COMPLETE, or none in 1 s */
@@ -1093,16 +1100,22 @@ static VOID BcmPhasePoll(_In_ PBCM_BUS Ctx)
     KIRQL irql;
     ULONG r, w;
     int done;
+    ULONG scan = 0;
     if (!InterlockedCompareExchange(&Ctx->PhaseOn, 0, 0))
         return;
     BcmPhaseSlot0(Ctx, &r, &w);
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
     done = bcm_phase_poll(&Ctx->Phase, BcmPhaseMs(Ctx), r, w) > 0;
-    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
     if (done) {
-        BcmRingSnap(Ctx, BCM_RS_AFTER, 0);           /* 0.1.41.0: with the MOVE/NOMOVE sample */
+        /* 0.1.43.0 (review 0142 finding 1): the record closes with its verdict, under the
+         * lock, so a next scan's BcmPhaseBegin cannot be switched off by this poller; the
+         * AFTER sample is tagged with this scan and dropped if the next scan began meanwhile */
+        scan = Ctx->RSnap.scan;
         InterlockedExchange(&Ctx->PhaseOn, 0);
     }
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    if (done)
+        BcmRingSnap(Ctx, scan, BCM_RS_AFTER, 0);     /* 0.1.41.0: with the MOVE/NOMOVE sample */
 }
 
 VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx, _In_ ULONG HomeChan)
@@ -1115,7 +1128,7 @@ VOID BcmBusPhaseArm(_In_ PBCM_BUS Ctx, _In_ ULONG HomeChan)
 static VOID BcmPhaseBegin(_In_ PBCM_BUS Ctx)
 {
     KIRQL irql;
-    ULONG r, w;
+    ULONG r, w, scan;
     if (!InterlockedExchange(&Ctx->PhaseWant, 0))
         return;
     BcmPhaseSlot0(Ctx, &r, &w);
@@ -1124,9 +1137,10 @@ static VOID BcmPhaseBegin(_In_ PBCM_BUS Ctx)
     bcm_phase_begin(&Ctx->Phase);
     (VOID)bcm_phase_add(&Ctx->Phase, BCM_PH_IOCTL, 0, 0, r, w);
     bcm_rsnap_begin(&Ctx->RSnap, Ctx->PhaseHome);   /* 0.1.41.0 */
+    scan = Ctx->RSnap.scan;
     InterlockedExchange(&Ctx->PhaseOn, 1);
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
-    BcmRingSnap(Ctx, BCM_RS_START, Ctx->PhaseHome);
+    BcmRingSnap(Ctx, scan, BCM_RS_START, Ctx->PhaseHome);
 }
 
 VOID BcmBusPhaseComplete(_In_ PBCM_BUS Ctx)
@@ -2171,6 +2185,8 @@ VOID BcmBusScanVarsReceipt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
                            (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24);
         rec[2 * i] = o[0];
         rec[2 * i + 1] = o[1];
+        if (i == 0)
+            Ctx->ScanHomeAwayOrig = o[1] == 0 ? o[0] : 0xffffffffu;   /* 0.1.43.0: restore value */
         BcmWriteReceipt(Device, BcmScanVarRcpt[i], o[0]);
     }
     BcmWriteReceiptBinary(Device, L"FwScanVars", rec, (ULONG)sizeof(rec));
@@ -2184,7 +2200,13 @@ VOID BcmBusScanHomeAway(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     NTSTATUS st;
     if (!Ctx->ScanHomeAwayMs)
         return;
+    if (Ctx->ScanHomeAwayOrig == 0xffffffffu) {
+        /* 0.1.43.0: no radio-up value to restore to, so no SET (the firmware stays as booted) */
+        BcmWriteReceipt(Device, L"ScanHomeAwayNoOrig", 1);
+        return;
+    }
     st = BcmSetVarU32(Ctx, "scan_home_away_time", Ctx->ScanHomeAwayMs, &fw);
+    Ctx->ScanHomeAwayDirty = 1;
     BcmWriteReceipt(Device, L"ScanHomeAwaySetSt", (ULONG)st);
     BcmWriteReceipt(Device, L"ScanHomeAwaySetFw", (ULONG)fw);
     BcmWriteReceipt(Device, L"ScanHomeAwaySets", (ULONG)InterlockedIncrement(&Ctx->ScanHomeAwaySets));
@@ -2192,6 +2214,21 @@ VOID BcmBusScanHomeAway(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     st = BcmBusVarU32(Ctx, "scan_home_away_time", FALSE, &v, &fw);
     BcmWriteReceipt(Device, L"ScanHomeAwayReadBack", (st == STATUS_SUCCESS && fw == 0) ? v : 0xffffffffu);
     BcmWriteReceipt(Device, L"ScanHomeAwayReadBackFw", (ULONG)fw);
+}
+
+/* 0.1.43.0 (review 0142 finding 2): after the associated scan completes, put the radio-up
+ * value back so a later key-0 run and the firmware's own scans see the firmware default */
+VOID BcmBusScanHomeAwayRestore(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    LONG fw = 0;
+    NTSTATUS st;
+    if (!Ctx->ScanHomeAwayDirty)
+        return;
+    Ctx->ScanHomeAwayDirty = 0;
+    st = BcmSetVarU32(Ctx, "scan_home_away_time", Ctx->ScanHomeAwayOrig, &fw);
+    BcmWriteReceipt(Device, L"ScanHomeAwayRestoreSt", (ULONG)st);
+    BcmWriteReceipt(Device, L"ScanHomeAwayRestoreFw", (ULONG)fw);
+    BcmWriteReceipt(Device, L"ScanHomeAwayRestoreVal", Ctx->ScanHomeAwayOrig);
 }
 
 /* 0.1.42.0 key ScanEndDoorbell: a discriminator, not macOS behaviour (macOS never re-kicks a
@@ -2399,6 +2436,7 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
                 BcmWriteReceiptBinary(Device, L"RingSnap", rs, (ULONG)sizeof(rs));
                 BcmWriteReceipt(Device, L"RingSnapScan", rs[0]);
                 BcmWriteReceipt(Device, L"RingFrozenMask", rs[2]);
+                BcmWriteReceipt(Device, L"RingSnapStale", Ctx->RSnap.stale);   /* 0.1.43.0 */
             }
         }
         BcmWriteReceipt(Device, L"LiveShTrapAddr", trap);
@@ -3555,6 +3593,8 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
          * before each associated escan; ScanEndDoorbell 1 = re-kick flowrings after a scan */
         Ctx->ScanHomeAwayMs = bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs", 0xffffffffu));
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
+        Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
+        Ctx->ScanHomeAwayDirty = 0;
         BcmWriteReceipt(Device, L"ScanHomeAwayMs", Ctx->ScanHomeAwayMs);
         BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);
     }

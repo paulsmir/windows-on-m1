@@ -308,7 +308,7 @@ typedef struct bcm_rsnap_point {
     uint32_t e[BCM_RSNAP_RINGS][2];
 } bcm_rsnap_point;
 typedef struct bcm_rsnap {
-    uint32_t scan, home;
+    uint32_t scan, home, stale;
     bcm_rsnap_point p[BCM_RSNAP_POINTS];
 } bcm_rsnap;
 void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan);
@@ -316,7 +316,10 @@ void bcm_rsnap_pack(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32
                     uint32_t out[2]);
 /* 1 when a result on chan is the scan's first one off the home channel (EXIT not yet taken) */
 int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan);
-void bcm_rsnap_store(bcm_rsnap *s, uint32_t point, uint32_t ms, uint32_t chan,
+/* 0.1.43.0 (review 0142 finding 1): scan = the record's scan number the caller saw when it
+ * decided to store; a store for another scan (a late AFTER of the previous scan landing after
+ * the next scan began) is dropped and counted in s->stale */
+void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, uint32_t chan,
                      const uint32_t e[BCM_RSNAP_RINGS][2]);
 uint32_t bcm_rsnap_frozen(const bcm_rsnap *s);
 

@@ -301,6 +301,9 @@ typedef struct BCM_BUS {
     /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST; Parameters, read at device start; 0 = off) */
     ULONG ScanHomeAwayMs, ScanEndDoorbell;
     volatile LONG ScanHomeAwaySets, ScanEndBells;
+    /* 0.1.43.0 (review 0142 finding 2): the radio-up value (0xffffffff = unknown) and whether
+     * a SET is outstanding; the SET is skipped when the original is unknown */
+    ULONG ScanHomeAwayOrig, ScanHomeAwayDirty;
     ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
@@ -530,6 +533,7 @@ NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _In
  * after SCAN_COMPLETE (any IRQL <= DISPATCH) */
 VOID BcmBusScanVarsReceipt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusScanHomeAway(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
+VOID BcmBusScanHomeAwayRestore(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.43.0 */
 VOID BcmBusScanEndDoorbell(_In_ PBCM_BUS Ctx);
 #define BCM_C_GET_SCAN_PASSIVE_TIME 257u   /* brcmf fwil.h */
 #define BCM_C_SET_SCAN_PASSIVE_TIME 258u

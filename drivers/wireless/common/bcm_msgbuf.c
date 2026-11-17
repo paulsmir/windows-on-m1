@@ -501,9 +501,10 @@ uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits)
 
 void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan)
 {
-    uint32_t scan = s->scan + 1u;
+    uint32_t scan = s->scan + 1u, stale = s->stale;
     memset(s, 0, sizeof(*s));
     s->scan = scan;
+    s->stale = stale;
     s->home = home_chan;
 }
 
@@ -529,12 +530,16 @@ int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan)
     return chan != 0u && chan != s->home;
 }
 
-void bcm_rsnap_store(bcm_rsnap *s, uint32_t point, uint32_t ms, uint32_t chan,
+void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, uint32_t chan,
                      const uint32_t e[BCM_RSNAP_RINGS][2])
 {
     bcm_rsnap_point *p;
     if (point >= BCM_RSNAP_POINTS)
         return;
+    if (scan != s->scan) {
+        s->stale++;                             /* another scan's sample: never mixed in */
+        return;
+    }
     if (point != BCM_RS_START && !s->p[BCM_RS_START].valid)
         return;
     p = &s->p[point];

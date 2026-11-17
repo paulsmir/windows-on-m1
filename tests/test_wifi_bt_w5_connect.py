@@ -586,11 +586,11 @@ class W5Connect(unittest.TestCase):
         self.assertIn("Ctx->FlowRing[i]", snap)
         self.assertIn("BCM_RING_CTRL_COMPLETE + i", snap)
         self.assertIn("bcm_rsnap_exit_due(", snap)
-        self.assertIn("BcmRingSnap(Ctx, BCM_RS_START, Ctx->PhaseHome);", BUS)
+        self.assertIn("BcmRingSnap(Ctx, scan, BCM_RS_START, Ctx->PhaseHome);", BUS)
         self.assertIn("BcmRingSnapOn(Ctx, BCM_RS_EXIT, b.channel);", BUS)
         self.assertIn("BcmRingSnapOn(Ctx, BCM_RS_FINAL,", BUS)
         poll = body(BUS, "static VOID BcmPhasePoll(")
-        self.assertLess(poll.index("BcmRingSnap(Ctx, BCM_RS_AFTER, 0);"), poll.index("InterlockedExchange(&Ctx->PhaseOn, 0);"))
+        self.assertGreater(poll.index("BcmRingSnap(Ctx, scan, BCM_RS_AFTER, 0);"), poll.index("InterlockedExchange(&Ctx->PhaseOn, 0);"))   # 0.1.43.0: closed first
         for r in ("H2dWrapsCtrlSubmit", "H2dWrapsRxPost", "H2dWrapsFlow0", "H2dWrapsFlow3",
                   "D2hMismatchCtrl", "D2hMismatchTx", "D2hMismatchRx", "RingSnap", "RingSnapScan",
                   "RingFrozenMask"):
@@ -638,6 +638,28 @@ class W5Connect(unittest.TestCase):
         self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("BcmBusScanEndDoorbell(bus);"))
         self.assertIn("if (assoc0)\n                BcmBusScanEndDoorbell(bus);", scan)
         self.assertEqual(MP.count("BcmBusScanVarsReceipt(Device, bus);"), 1)
+
+    def test_review_0142_fixes_0143(self):
+        # finding 1: the record closes (PhaseOn 0) under PhaseLock with the poll verdict, and the
+        # AFTER sample carries the scan number it belongs to
+        poll = body(BUS, "static VOID BcmPhasePoll(")
+        lk = poll.index("KeAcquireSpinLock(&Ctx->PhaseLock, &irql);")
+        clr = poll.index("InterlockedExchange(&Ctx->PhaseOn, 0);")
+        rel = poll.index("KeReleaseSpinLock(&Ctx->PhaseLock, irql);")
+        self.assertTrue(lk < clr < rel)
+        self.assertGreater(poll.index("BcmRingSnap(Ctx, scan, BCM_RS_AFTER, 0);"), rel)
+        self.assertIn("bcm_rsnap_store(&Ctx->RSnap, Scan, Point,", BUS)
+        self.assertIn('L"RingSnapStale"', BUS)
+        # finding 2: restore the radio-up value after a SET; no SET without a value to restore
+        ha = body(BUS, "VOID BcmBusScanHomeAway(")
+        self.assertLess(ha.index("if (Ctx->ScanHomeAwayOrig == 0xffffffffu) {"), ha.index("BcmSetVarU32("))
+        self.assertIn("Ctx->ScanHomeAwayDirty = 1;", ha)
+        rs = body(BUS, "VOID BcmBusScanHomeAwayRestore(")
+        self.assertIn('BcmSetVarU32(Ctx, "scan_home_away_time", Ctx->ScanHomeAwayOrig, &fw);', rs)
+        self.assertLess(rs.index("if (!Ctx->ScanHomeAwayDirty)"), rs.index("BcmSetVarU32("))
+        scan = body(MP, "case WLAN_WORK_SCAN: {")
+        self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("BcmBusScanHomeAwayRestore(device, bus);"))
+        self.assertLess(scan.index("BcmBusScanHomeAwayRestore(device, bus);"), scan.index("WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE"))
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
