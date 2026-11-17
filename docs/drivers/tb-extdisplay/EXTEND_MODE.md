@@ -59,6 +59,30 @@ default build and the default registry behave as 04fe217c2.
    with the flag. Child, topology, commit, present and vsync of target 1
    are one invariant for dxgkrnl (§3.3).
 
+### Self-review of 3a/3b against the pinned WDK 26100 headers (2026-11-17)
+
+Every structure and callback the new code fills or calls, checked against
+`.local/reference/wdk26100/{d3dkmddi.h,dispmprt.h}` and
+`winsdk26100/shared/{d3dkmdt.h,ntstatus.h}`:
+
+| Item | Header | Use | Verdict |
+|---|---|---|---|
+| `DXGKARG_ENUMVIDPNCOFUNCMODALITY` (hConstrainingVidPn, EnumPivotType, EnumPivot.VidPnSourceId/TargetId) | d3dkmddi.h ~6080 | pivot test per external path | ok |
+| `DXGKARG_COMMITVIDPN` (hFunctionalVidPn, AffectedVidPnSourceId, Flags.PathPoweredOff) | d3dkmddi.h ~6915 | ExternalCommit | ok |
+| `DXGKARG_RECOMMENDMONITORMODES` (VideoPresentTargetId, hMonitorSourceModeSet, pMonitorSourceModeSetInterface) and `DXGK_MONITORSOURCEMODESET_INTERFACE` pfnCreateNewModeInfo/AddMode/ReleaseModeInfo | ~8446, ~7738 | ExternalMonitorModes; the mode is zeroed as display.c does | ok |
+| `DXGKARG_SETVIDPNSOURCEADDRESS` (VidPnSourceId, PrimarySegment, PrimaryAddress, hAllocation) | ~6381 | ExternalPresent | ok |
+| `DXGKARG_SETVIDPNSOURCEVISIBILITY` (VidPnSourceId, Visible) | ~6853 | ExternalVisibility | ok |
+| `DXGKDDI_VIDPN_CREATENEW{SOURCE,TARGET}MODESET` / `ASSIGN*` / `ACQUIRE*`, `DXGKDDI_VIDPNTOPOLOGY_ACQUIRE{FIRST,NEXT,}PATHINFO`, `UPDATEPATHSUPPORTINFO`, `GETNUMPATHSFROMSOURCE` (SIZE_T out), `ENUMPATHTARGETSFROMSOURCE` (path index) | ~7084-7590 | argument order and types | ok |
+| `D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT.Identity`, `..._ROTATION_SUPPORT.Identity/Offset0` | d3dkmdt.h 1012-1033 | identity only | ok |
+| `D3DKMDT_VIDEO_SIGNAL_INFO` (ActiveSize, TotalSize, VSyncFreq/HSyncFreq as UINT rationals, PixelRate ULONGLONG) | d3dkmdt.h | FillSignal; HSync numerator is checked ≤ 32 bits in `AdmissionDisplaySignalFromMode` | ok |
+| target-mode objects | — | only our fields are written; the manager's Id and V1 sentinels are kept (the display.c rule) | ok |
+| `DXGKARGCB_NOTIFY_INTERRUPT_DATA.CrtcVsync` (VidPnTargetId, PhysicalAddress) | ~1030 | zeroed, then type, target and address | ok |
+| `DXGKCB_INDICATE_CHILD_STATUS` ≤ DISPATCH | dispmprt.h 1717 | from the DPC, outside the table spin lock | ok |
+| `STATUS_GRAPHICS_MODE_NOT_PINNED` = 0x401E0307 (**success class**) | ntstatus.h 17664 | was used as a failure in ExternalCommit, which led to a NULL dereference | **fixed** in c4c3727c6 |
+| `STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET` = 0x401E034C (success class) | ntstatus.h 18258 | path loops compare the value explicitly | ok |
+| ISR / present race on the client's PresentPending | — | the panel synchronizes with DxgkCbSynchronizeExecution; 3b did not | **fixed** in c4c3727c6 |
+| New context fields | — | moved to the end of `ADMISSION_CONTEXT` so that no existing offset moves | 376f4c706 |
+
 ## 1. WINDOWS CONTRACT
 
 **Classification (AGENTS.md):** FULL GRAPHICS. AppleAgx is a full WDDM 3.x
