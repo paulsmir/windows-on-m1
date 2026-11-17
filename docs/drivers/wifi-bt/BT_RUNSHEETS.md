@@ -797,3 +797,39 @@ octet 6 = 0xEF, octet 7 = 0xFF.
 5. **Transport capabilities.**  BthX QUERY_CAPABILITIES carries no key-storage field (ACL size,
    SCO support/channels only), so the transport cannot advertise or deny controller key
    storage — excluded.
+
+---
+
+## 0.0.9.0 tier-1 PASS (EXP2602) → 0.0.10.0: cross-review fixes
+
+EXP2602 (architect): 0.0.9.0 tier-1 regression PASS; StackBdAddrSame 1, StackBdAddrDiff 0 — the
+stack reads back the address set at setup (BthMini 18 cause 4 excluded for that start).
+
+Cross-review `.local/handoff/night-20261117/review-applebcmbt-0090.md` (7 findings), each checked
+against the code:
+
+| # | Finding | Verdict | 0.0.10.0 |
+|---|---|---|---|
+| 1 | synthesized refusal always grants Num_HCI_Command_Packets = 1 | confirmed in code (`synth`) | refusal echoes the controller's remaining credit: last ncmd from any Command Complete/Status (NOP included) minus commands admitted since (`bcmbt_policy_credit`); never more than the controller gave; host test |
+| 2 | policy checks the METHOD_NEITHER buffer, BtSend re-reads it | confirmed | WRITE_HCI copies the command once (≤ 258 B) into `cmdCopy`; policy and BtSend use only the copy; source test |
+| 3 | SCO through AcceptConnectionRequest / Set_Event_Filter auto-accept | confirmed (no link-type or flag check) | Set_Event_Filter type 0x02 only with Auto_Accept_Flag 0x01 and exact length, every tier below 0; Accept_Connection_Request only for a remembered ACL Connection Request (event 0x04, 4-entry table, address in memory only, consumed on accept; unknown/SCO/eSCO refused); Reject unchanged; exhaustive test unchanged + new cases |
+| 4 | ~110 registry writes every 2 s | confirmed | work-item writer hashes the log/caps/counters and skips unchanged state; heartbeat every 30 runs (~60 s); D0Exit always writes; receipts LogWrites/LogSkips |
+| 5 | refusal counted though not delivered (FIFO full) | confirmed | cmdlog and first-refused only when queued; new `PolicyRefusalDropped`; `PolicyRefused` stays the count of refusal decisions |
+| 6 | Write/Delete Stored Link Key in tier 1 | accepted (persistent key material) | moved to tier 3; EXP2596/EXP2599 logs show the stack never sent 0C11/0C12 at tier 1; Read Stored Link Key stays tier 1 |
+| 7 | Send Keypress Notification "0x0460" missing | accepted with a correction: the SDK places it in the HostController group (0x03, 0x0060) → **0x0C60**, refused with Command Complete (not Command Status as the review states) | 0x0C60 in tier 3 |
+
+Rejected: nothing.  Corrected: finding 7's opcode and refusal-event type.  Not changed: deferring a
+refusal until the next credit (finding 1 alternative) — echoing the remaining credit gives the
+same flow control without holding the stack's write.
+
+Auto-accept flag values (0x01 = do not auto-accept) and the Connection Request layout
+(BD_ADDR 6, Class of Device 3, Link_Type 1: 0 SCO, 1 ACL, 2 eSCO) are from the Core
+specification as recalled (not on this host); the tests fix the behaviour, the B7 log checks it.
+
+**0.0.10.0** (commit f7f5132f8, builder r15 `btbt-20261117T103427Z-r15`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.10.0-f7f5132f8/`:
+sys `8f3fc9e19e967d6e4146b232d779beea982aa9a98d3f70cb7c6065cb82dbc935`,
+inf `7a1fd8332955c9f1d3505d2c0b7db6658924294c49b737fc0decb67611407635`,
+cat `79daa47f4a4a93e92ab2b24036d99b076f2fdc0df0daf71248d4f503201dbf43`.
+Tier sizes: tier 1 97, discovery +2, pairing +49.  B7 package: 0.0.10.0 at tier 3, preceded by a
+tier-1 regression of 0.0.10.0 (B4b/B5).
