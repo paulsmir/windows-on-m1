@@ -1,27 +1,31 @@
 /*
- * Exhaustive test of the speaker model (apple_audio_spk_model.c): breadth-first
- * over every reachable state x every event (PrepareHardware with switch off,
- * on with bad parameters, on with valid parameters) x action-failure patterns
- * (none, each single action, all).  The model is deterministic per (state,
- * event, failure pattern), so every reachable state with every event covers
- * every event sequence of every length.
+ * Exhaustive test of the speaker model (apple_audio_spk_model.c), rework after
+ * the stage 3 cross-review: breadth-first over every reachable state x every
+ * driver event (PrepareHardware with switch off / bad parameters / valid,
+ * sense blocks of every age, timer ticks, limit changes, faults, m1n1 loss) x
+ * action-failure patterns (none, each single action, all), plus the
+ * ENVIRONMENT step TIME (one timer period passes, no driver action follows).
+ * TIME is applied in every state, so a late, skipped or blocked timer tick
+ * (TIME without TICK), a stalled sense path (TIME without SENSE_FRESH) and an
+ * expiring freshness are all inside the search.
  *
- * Invariants (architect 2026-11-17 + design note SPEAKER_STAGE3.md):
- *  S1 SDZ low or the amp volume register at the lock floor, unless fresh sense
- *     data and a valid model exist; an event that breaks it is followed by
- *     AMP_DVC(floor) or SDZ_LOW as the very next action; settled states hold it;
- *  S2 an amp is ACTIVE only powered, at a known volume, with the TX stream
- *     streaming and the sense capture running;
- *  S3 amp register access only with SDZ high and hardware accessible;
- *     SDZ released only enabled, unfaulted, link up, sense running, in D0;
- *  S4 a protection fault settles with SDZ low (amps unpowered);
- *  S5 out of D0 nothing speaker-related stays on; teardown completes from
- *     every state even if every action fails;
- *  S6 disabled (build flag / INF switch off): no action, ever;
- *  S7 the volume opens only from PROTECTED with a block captured after the
- *     amps went ACTIVE.
- * The safety predicate is written here independently of AaSpkSafe and both
- * are compared in every state.
+ * Invariants:
+ *  S1 SDZ low (or m1n1's lease run out), or the HELD amp volume register at the
+ *     lock floor, unless fresh sense data (younger than the lock timeout, with
+ *     the lease no longer than the evidence) and a valid model exist and the
+ *     held value is current (no pending limit/user change).  A driver event that
+ *     breaks it is repaired by the very next action; TIME can never break it.
+ *     The only exception: both safe-direction paths failed (SDZ_LOW and the
+ *     amp I2C) - then the exposure is bounded by the lease (counted);
+ *  S2 an amp is ACTIVE only powered, at a known volume, streaming, sense running;
+ *  S3 amp writes only with SDZ high and hardware accessible; SDZ released only
+ *     enabled, unfaulted, link up, sense running, in D0;
+ *  S4 a protection fault settles with SDZ low, or with both drop paths failed;
+ *  S5 out of D0 nothing speaker-related stays on; teardown completes from every
+ *     state even if every action fails (time then expires the lease);
+ *  S6 disabled: no action, ever;
+ *  S7 the volume opens (or is rewritten) only from fresh evidence with a lease
+ *     no longer than the evidence; renewals never exceed the evidence while open.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,9 +35,10 @@
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { if (g_fail++ < 20) fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-#define SET_BITS 20u
+#define K AA_SPK_FRESH_UNITS
+#define SET_BITS 22u
 static unsigned char *g_set;
-static unsigned g_count, g_open_states, g_fault_states, g_disabled_states;
+static unsigned g_count, g_open_states, g_fault_states, g_disabled_states, g_bound_states, g_time_steps;
 
 static uint64_t Hash(const struct aa_spk_model *m)
 {
@@ -62,13 +67,28 @@ static int Insert(const struct aa_spk_model *m)
     }
 }
 
-/* S1, independent of the model's own predicate. */
+static int FreshNow(const struct aa_spk_model *m)
+{
+    return m->fresh && m->age < K && m->prot == AA_SPK_PROTECTED;
+}
+
+/* S1, written independently of AaSpkSafe. */
 static int Safe(const struct aa_spk_model *m)
 {
-    if (!m->sdz || m->dvc == AA_DVC_FLOOR)
+    int powered = m->sdz && m->lease > 0;
+    if (!powered || m->dvc == AA_DVC_FLOOR)
         return 1;
-    return m->dvc == AA_DVC_OPEN && m->prot == AA_SPK_PROTECTED && m->fresh && m->sense && !m->fault &&
-           m->amp == AA_AMP_ACTIVE;
+    return m->dvc == AA_DVC_OPEN && !m->dvc_dirty && FreshNow(m) && m->lease + m->age <= K && m->sense &&
+           !m->fault && m->amp == AA_AMP_ACTIVE;
+}
+
+/* The one accepted exception: both safe-direction paths failed; no output possible, or the
+ * lease ends no later than the evidence. */
+static int Access(const struct aa_spk_model *m);
+static int Bound(const struct aa_spk_model *m)
+{
+    return m->drop_failed && (m->i2c_failed || !Access(m)) &&
+           (m->amp != AA_AMP_ACTIVE || (m->age < K && m->lease + m->age <= K));
 }
 
 static int Access(const struct aa_spk_model *m)
@@ -76,62 +96,74 @@ static int Access(const struct aa_spk_model *m)
     return m->res && m->hw_ok;
 }
 
-/* Holds after every event and every action. */
 static void CheckAlways(const struct aa_spk_model *m)
 {
     CHECK(Safe(m) == AaSpkSafe(m));
-    /* S2 */
-    if (m->amp == AA_AMP_ACTIVE)
-        CHECK(m->sdz && m->fsm.hw == AA_HW_STREAMING && m->sense && m->dvc != AA_DVC_UNKNOWN);
-    CHECK((m->amp != AA_AMP_OFF) == (m->sdz != 0));
-    if (!m->sdz)
-        CHECK(m->dvc == AA_DVC_UNKNOWN && !m->fresh);
+    CHECK(Bound(m) == AaSpkLeaseBound(m));
+    CHECK(m->lease <= AA_SPK_LEASE_UNITS && m->age <= K);
+    if (m->sdz)
+        CHECK(m->lease > 0); /* a run-out lease is SDZ low (m1n1 dropped it) */
+    else
+        CHECK(m->lease == 0 && m->amp == AA_AMP_OFF && m->dvc == AA_DVC_UNKNOWN && !m->fresh);
+    if (m->amp == AA_AMP_ACTIVE)                                        /* S2 (or a latched fault's teardown) */
+        CHECK(m->sdz && m->dvc != AA_DVC_UNKNOWN &&
+              ((m->fsm.hw == AA_HW_STREAMING && m->sense) || m->fault));
     if (m->fresh)
-        CHECK(m->amp == AA_AMP_ACTIVE && m->prot == AA_SPK_PROTECTED);
+        CHECK(m->amp == AA_AMP_ACTIVE && m->age < K);
+    if (m->dvc_dirty)
+        CHECK(m->dvc == AA_DVC_OPEN);
     if (m->fault)
         CHECK(m->prot == AA_SPK_FAULT);
-    /* S6 */
-    if (!m->enabled)
-        CHECK(!m->sdz && !m->sense && m->fsm.hw == AA_HW_OFF && !m->fsm.owned);
+    if (!m->enabled)                                                    /* S6 */
+        CHECK(!m->sdz && !m->sense && m->fsm.hw == AA_HW_OFF && !m->fsm.owned && !m->hw_ok);
 }
 
 static void CheckAction(const struct aa_spk_model *m, struct aa_spk_act a)
 {
-    CHECK(m->enabled); /* S6 */
+    CHECK(m->enabled);
     CHECK(a.kind != AA_SA_NONE && a.kind < AA_SA_COUNT);
-    /* S1: an unsafe state is repaired first. */
+    /* S1 repair first; with both drop paths failed (lease-bound) no repair exists and only the
+     * teardown that stops the link clock (amps fall to shutdown) may run. */
     if (!Safe(m))
-        CHECK(a.kind == AA_SA_SDZ_LOW || (a.kind == AA_SA_AMP_DVC && a.arg == 0));
+        CHECK(a.kind == AA_SA_SDZ_LOW || a.kind == AA_SA_AMP_DVC ||
+              (a.kind == AA_SA_AMP_SHUTDOWN && m->drop_failed) ||
+              (Bound(m) && (a.kind == AA_SA_FSM_STOP || a.kind == AA_SA_SENSE_STOP || a.kind == AA_SA_FSM_UNPREPARE ||
+                            a.kind == AA_SA_HW_OFF || a.kind == AA_SA_RES_RELEASE)));
     switch (a.kind) {
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:
     case AA_SA_AMP_SHUTDOWN:
-        CHECK(m->sdz && Access(m)); /* S3 */
+        CHECK(m->sdz && Access(m) && !m->i2c_failed);                  /* S3 */
         break;
     default:
         break;
     }
     switch (a.kind) {
     case AA_SA_AMP_DVC:
-        if (a.arg) /* S7 */
-            CHECK(m->prot == AA_SPK_PROTECTED && m->fresh && m->amp == AA_AMP_ACTIVE && m->sense && !m->fault);
+        if (a.arg)                                                      /* S7 */
+            CHECK(FreshNow(m) && m->lease + m->age <= K && m->amp == AA_AMP_ACTIVE && m->sense && !m->fault);
         break;
     case AA_SA_AMP_ACTIVE:
         CHECK(m->dvc == AA_DVC_FLOOR && m->amp == AA_AMP_SHUT && m->fsm.hw == AA_HW_STREAMING && m->sense &&
               !m->fault && m->power == AA_PWR_D0);
         break;
-    case AA_SA_SDZ_RELEASE: /* S3 */
+    case AA_SA_SDZ_RELEASE:
         CHECK(Access(m) && m->power != AA_PWR_DX && !m->fault && m->prot != AA_SPK_FAULT && m->sense &&
               m->fsm.hw != AA_HW_OFF && !m->sdz && !m->sdz_denied);
         break;
+    case AA_SA_SDZ_RENEW:                                               /* S7 */
+        CHECK(m->sdz && m->lease > 0 && a.arg > 0 && a.arg <= AA_SPK_LEASE_UNITS && !m->fault);
+        if (m->dvc == AA_DVC_OPEN || m->dvc == AA_DVC_UNKNOWN || FreshNow(m))
+            CHECK(m->dvc != AA_DVC_OPEN || a.arg + m->age <= K);
+        break;
     case AA_SA_SDZ_LOW:
-        CHECK(m->sdz);
+        CHECK(m->sdz && m->res && !m->drop_failed);
         break;
     case AA_SA_SENSE_START:
         CHECK(Access(m) && m->fsm.hw != AA_HW_OFF && !m->fault && !m->sense && m->power != AA_PWR_DX);
         break;
     case AA_SA_SENSE_STOP:
-        CHECK(m->sense && m->amp != AA_AMP_ACTIVE && Access(m));
+        CHECK(m->sense && Access(m) && (!m->sdz || m->drop_failed));
         break;
     case AA_SA_FSM_PREPARE:
         CHECK(Access(m) && m->power != AA_PWR_DX && m->fsm.hw == AA_HW_OFF);
@@ -140,13 +172,14 @@ static void CheckAction(const struct aa_spk_model *m, struct aa_spk_act a)
         CHECK(Access(m) && m->power == AA_PWR_D0 && m->fsm.hw == AA_HW_PREPARED);
         break;
     case AA_SA_FSM_STOP:
-        CHECK(Access(m) && m->amp != AA_AMP_ACTIVE && m->fsm.hw == AA_HW_STREAMING);
+        CHECK(Access(m) && (m->amp != AA_AMP_ACTIVE || m->fault) && m->fsm.hw == AA_HW_STREAMING);
         break;
     case AA_SA_FSM_UNPREPARE:
-        CHECK(Access(m) && !m->sdz && !m->sense && m->fsm.hw == AA_HW_PREPARED);
+        CHECK(Access(m) && (!m->sdz || m->drop_failed) && !m->sense && m->fsm.hw == AA_HW_PREPARED);
         break;
     case AA_SA_HW_OFF:
-        CHECK(m->hw_ok && m->power == AA_PWR_DX && !m->sdz && !m->sense && m->fsm.hw == AA_HW_OFF);
+        CHECK(m->hw_ok && m->power == AA_PWR_DX && (!m->sdz || m->drop_failed) && !m->sense &&
+              m->fsm.hw == AA_HW_OFF);
         break;
     case AA_SA_RES_RELEASE:
         CHECK(m->res && !m->res_wanted && !m->hw_ok);
@@ -158,15 +191,17 @@ static void CheckAction(const struct aa_spk_model *m, struct aa_spk_act a)
 
 static void CheckSettled(const struct aa_spk_model *m)
 {
-    CHECK(Safe(m));                                 /* S1 */
+    CHECK(Safe(m) || Bound(m));                                         /* S1 */
     if (m->fault)
-        CHECK(!m->sdz);                             /* S4 */
-    if (m->power == AA_PWR_DX)                      /* S5 */
-        CHECK(!m->sdz && !m->sense && m->fsm.hw == AA_HW_OFF && !m->hw_ok);
+        CHECK(!m->sdz || m->drop_failed);                               /* S4 */
+    if (m->power == AA_PWR_DX)                                          /* S5 */
+        CHECK((!m->sdz || m->drop_failed) && !m->sense && m->fsm.hw == AA_HW_OFF && !m->hw_ok);
     if (!m->res_wanted)
         CHECK(!m->res);
-    if (m->sdz && m->amp == AA_AMP_SHUT)            /* released amps never sit at an unknown volume */
+    if (m->sdz && m->amp == AA_AMP_SHUT && !m->i2c_failed && Access(m))
         CHECK(m->dvc == AA_DVC_FLOOR);
+    if (m->dvc == AA_DVC_OPEN && !m->i2c_failed && Access(m))
+        CHECK(!m->dvc_dirty);                                           /* the held value is current */
 }
 
 /* bit k of fail = k-th action fails; bit 31 = all fail. */
@@ -202,33 +237,53 @@ static int Ev(struct aa_spk_model *m, unsigned kind, unsigned arg)
     return r;
 }
 
-/* Event index -> (kind, arg): PREPARE_HW three ways, every other event once. */
-#define N_EVENTS (3u + AA_SE_COUNT - 1u)
-static void Decode(unsigned i, unsigned *k, unsigned *arg)
+static void Time(struct aa_spk_model *m)
 {
-    static const unsigned prep_args[3] = {0u, 1u, 3u};
-    if (i < 3u) {
-        *k = AA_SE_PREPARE_HW;
-        *arg = prep_args[i];
-        return;
+    AaSpkTime(m);
+    CheckAlways(m);
+    CHECK(Safe(m) || Bound(m)); /* no driver action can repair after TIME: it must never break S1 */
+}
+
+/* Driver events: PREPARE_HW three ways, SENSE_FRESH at ages 0, K-1 and K, the rest once. */
+struct evd { uint8_t k, arg; };
+static struct evd g_ev[64];
+static unsigned g_nev;
+static void BuildEvents(void)
+{
+    unsigned k;
+    g_ev[g_nev++] = (struct evd){AA_SE_PREPARE_HW, 0};
+    g_ev[g_nev++] = (struct evd){AA_SE_PREPARE_HW, 1};
+    g_ev[g_nev++] = (struct evd){AA_SE_PREPARE_HW, 3};
+    for (k = AA_SE_RELEASE_HW; k < AA_SE_COUNT; k++) {
+        if (k == AA_SE_TIME)
+            continue;
+        if (k == AA_SE_SENSE_FRESH) {
+            g_ev[g_nev++] = (struct evd){(uint8_t)k, 0};
+            g_ev[g_nev++] = (struct evd){(uint8_t)k, K - 1u};
+            g_ev[g_nev++] = (struct evd){(uint8_t)k, K};
+            continue;
+        }
+        g_ev[g_nev++] = (struct evd){(uint8_t)k, 0};
     }
-    *k = i - 2u;
-    *arg = 0;
 }
 
 static void CheckTeardown(const struct aa_spk_model *s)
 {
     struct aa_spk_model m = *s;
+    unsigned t;
     (void)Ev(&m, AA_SE_PRE_IRQ, 0);
     (void)Drain(&m, 0x80000000u, NULL);
     (void)Ev(&m, AA_SE_D0_EXIT, 0);
     (void)Drain(&m, 0x80000000u, NULL);
     (void)Ev(&m, AA_SE_RELEASE_HW, 0);
     (void)Drain(&m, 0x80000000u, NULL);
-    CHECK(!m.res && !m.hw_ok && !m.sdz && !m.sense && m.fsm.hw == AA_HW_OFF);
+    CHECK(!m.res && !m.hw_ok && !m.sense && m.fsm.hw == AA_HW_OFF);
+    /* Every drop failed: m1n1's lease ends it without the driver. */
+    for (t = 0; t <= AA_SPK_LEASE_UNITS; t++)
+        Time(&m);
+    CHECK(!m.sdz);
 }
 
-/* Enabled, valid parameters, D0 with interrupts, stream created + prepared + running. */
 static void Up(struct aa_spk_model *m, struct aa_spk_act *log, unsigned *n)
 {
     AaSpkInit(m);
@@ -242,78 +297,107 @@ static void Up(struct aa_spk_model *m, struct aa_spk_act *log, unsigned *n)
     *n += Drain(m, 0, log + *n);
 }
 
+static void Open(struct aa_spk_model *m, struct aa_spk_act *log)
+{
+    unsigned n;
+    Up(m, log, &n);
+    CHECK(Ev(m, AA_SE_SENSE_FRESH, 0) == 0);
+    n = Drain(m, 0, log);
+    /* The lease is shortened to the evidence before the volume opens. */
+    CHECK(n == 2 && log[0].kind == AA_SA_SDZ_RENEW && log[0].arg == K && log[1].kind == AA_SA_AMP_DVC &&
+          log[1].arg == 1);
+    CHECK(m->dvc == AA_DVC_OPEN && m->lease == K);
+}
+
 static void NamedSequences(void)
 {
-    struct aa_spk_model m;
+    struct aa_spk_model m, c;
     struct aa_spk_act log[48];
-    unsigned n;
+    unsigned n, t;
 
-    /* Bring-up order: link, sense, SDZ, floor, then data, then ACTIVE at the floor. */
+    /* Bring-up order: link, sense, SDZ, floor, data, ACTIVE at the floor. */
     Up(&m, log, &n);
     CHECK(n == 6);
     CHECK(log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_SENSE_START && log[2].kind == AA_SA_SDZ_RELEASE &&
           log[3].kind == AA_SA_AMP_DVC && log[3].arg == 0 && log[4].kind == AA_SA_FSM_START &&
           log[5].kind == AA_SA_AMP_ACTIVE);
-    CHECK(m.amp == AA_AMP_ACTIVE && m.dvc == AA_DVC_FLOOR && m.prot == AA_SPK_LOCKED);
-    /* S7: the volume opens on the first fresh block, not before. */
-    CHECK(Ev(&m, AA_SE_USER_VOLUME, 0) == 0 && Drain(&m, 0, NULL) == 0);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 1);
-    CHECK(m.dvc == AA_DVC_OPEN);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, NULL) == 0);       /* no rewrite per block */
-    CHECK(Ev(&m, AA_SE_USER_VOLUME, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 1);
-    /* Sense loss: the floor first, then it reopens only on a new fresh block. */
-    CHECK(Ev(&m, AA_SE_SENSE_LOCKED, 0) == 0 && !AaSpkSafe(&m));
-    CHECK(Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0 && m.amp == AA_AMP_ACTIVE);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].arg == 1);
-    /* Pause: floor, shutdown, data stop; SDZ stays released (prepared). */
-    CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
-    n = Drain(&m, 0, log);
-    CHECK(n == 3 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0 && log[1].kind == AA_SA_AMP_SHUTDOWN &&
-          log[2].kind == AA_SA_FSM_STOP && m.sdz);
-    /* Run again: ACTIVE at the floor; a block from before ACTIVE does not open. */
-    CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
-    n = Drain(&m, 0, log);
-    CHECK(n == 2 && log[0].kind == AA_SA_FSM_START && log[1].kind == AA_SA_AMP_ACTIVE && !m.fresh);
-    /* Protection fault: SDZ low first (no I2C needed), latched across Run. */
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, NULL) == 1);
-    CHECK(Ev(&m, AA_SE_PROT_FAULT, 0) == 0);
-    n = Drain(&m, 0, log);
-    CHECK(n >= 1 && log[0].kind == AA_SA_SDZ_LOW && !m.sdz && m.fault);
-    CHECK(Ev(&m, AA_SE_RUN, 0) == 0 && Drain(&m, 0, NULL) == 0 && !m.sdz);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, NULL) == 0 && m.prot == AA_SPK_FAULT);
-    /* Only a device restart clears it. */
-    CHECK(Ev(&m, AA_SE_PRE_IRQ, 0) == 0);
-    (void)Drain(&m, 0, NULL);
-    CHECK(Ev(&m, AA_SE_D0_EXIT, 0) == 0);
-    (void)Drain(&m, 0, NULL);
-    CHECK(Ev(&m, AA_SE_RELEASE_HW, 0) == 0);
-    (void)Drain(&m, 0, NULL);
-    CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && !m.fault && m.prot == AA_SPK_LOCKED);
+    CHECK(m.lease == AA_SPK_LEASE_UNITS && m.dvc == AA_DVC_FLOOR);
+    /* A block older than the timeout never opens. */
+    CHECK(Ev(&m, AA_SE_SENSE_FRESH, K) == 0 && Drain(&m, 0, NULL) == 0 && m.dvc == AA_DVC_FLOOR);
 
-    /* m1n1 refuses SDZ: the stream runs, amps stay unpowered, no retry until the next Prepare. */
+    /* Finding 1: the protection limit moves while open -> the held register is rewritten first. */
+    Open(&m, log);
+    CHECK(Ev(&m, AA_SE_LIMIT_CHANGED, 0) == 0 && !AaSpkSafe(&m));
+    CHECK(Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 1 && !m.dvc_dirty);
+    CHECK(Ev(&m, AA_SE_USER_VOLUME, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC);
+
+    /* Finding 5: no timer, no sense - m1n1 drops SDZ exactly when the evidence expires. */
+    Open(&m, log);
+    for (t = 0; t + 1u < K; t++) {
+        Time(&m);
+        CHECK(m.sdz && m.dvc == AA_DVC_OPEN && AaSpkSafe(&m));
+    }
+    Time(&m);
+    CHECK(!m.sdz && m.amp == AA_AMP_OFF); /* no TICK ever ran */
+    /* With the timer: each tick renews to the remaining evidence only. */
+    Open(&m, log);
+    Time(&m);
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_SDZ_RENEW &&
+          log[0].arg == K - 1u);
+    Time(&m);
+    Time(&m);
+    Time(&m); /* evidence expired at the same moment as the lease */
+    CHECK(!m.sdz);
+    /* Fresh blocks keep it open; a stale tick locks to the floor first, then the floor lease. */
+    Open(&m, log);
+    Time(&m);
+    Time(&m);
+    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && m.age == 0);
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].arg == K);
+    CHECK(Ev(&m, AA_SE_SENSE_LOCKED, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(n == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0);
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_SDZ_RENEW &&
+          log[0].arg == AA_SPK_LEASE_UNITS);
+
+    /* Finding 4: a failed SDZ drop keeps SDZ high, latches FAULT, floors and shuts the amps by I2C,
+     * and retries the drop at the next event. */
+    Open(&m, log);
+    CHECK(Ev(&m, AA_SE_PROT_FAULT, 0) == 0);
+    n = Drain(&m, 1u, log); /* SDZ_LOW fails */
+    CHECK(n >= 3 && log[0].kind == AA_SA_SDZ_LOW && log[1].kind == AA_SA_AMP_DVC && log[1].arg == 0 &&
+          log[2].kind == AA_SA_AMP_SHUTDOWN && m.sdz && m.fault && m.dvc == AA_DVC_FLOOR);
+    CHECK(AaSpkSafe(&m)); /* floor + shutdown by I2C: safe while SDZ stays up */
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0 && Drain(&m, 0, log) >= 1 && log[0].kind == AA_SA_SDZ_LOW && !m.sdz);
+    /* Both paths fail: only the lease remains, and it is no longer than the evidence. */
+    Open(&m, log);
+    CHECK(Ev(&m, AA_SE_PROT_FAULT, 0) == 0);
+    (void)Drain(&m, 0x80000000u, NULL);
+    CHECK(m.sdz && m.dvc == AA_DVC_OPEN && AaSpkLeaseBound(&m) && m.lease <= K);
+    CHECK(m.fsm.hw == AA_HW_OFF && m.amp != AA_AMP_ACTIVE); /* link down: clock-loss shutdown */
+    for (t = 0; t < K; t++)
+        Time(&m);
+    CHECK(!m.sdz);
+
+    /* m1n1 refuses SDZ: the stream runs, amps stay unpowered. */
     AaSpkInit(&m);
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
     CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0);
-    n = Drain(&m, 1u << 2, log); /* SDZ_RELEASE fails */
+    n = Drain(&m, 1u << 2, log);
     CHECK(log[2].kind == AA_SA_SDZ_RELEASE && !m.sdz && m.sdz_denied && n == 3);
     CHECK(Ev(&m, AA_SE_RUN, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_FSM_START && !m.sdz);
-    /* m1n1 drops SDZ on its own while open: amps lost, nothing re-requested in this prepare. */
-    Up(&m, log, &n);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0 && Drain(&m, 0, NULL) == 1 && m.dvc == AA_DVC_OPEN);
-    CHECK(Ev(&m, AA_SE_SDZ_LOST, 0) == 0 && !m.sdz && m.amp == AA_AMP_OFF && m.dvc == AA_DVC_UNKNOWN);
-    CHECK(Drain(&m, 0, NULL) == 0);
-    /* Amp write fails (I2C): fault, then SDZ low. */
-    Up(&m, log, &n);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0);
-    n = Drain(&m, 1u, log); /* AMP_DVC(open) fails */
-    CHECK(n == 3 && log[0].kind == AA_SA_AMP_DVC && log[1].kind == AA_SA_SDZ_LOW && log[2].kind == AA_SA_SENSE_STOP &&
-          m.fault && !m.sdz && !m.sense && m.fsm.hw == AA_HW_STREAMING); /* data keeps flowing into unpowered amps */
+    /* A renewal refused: no new lease, SDZ dropped by the driver at once. */
+    Open(&m, log);
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0);
+    n = Drain(&m, 1u, log);
+    CHECK(log[0].kind == AA_SA_SDZ_RENEW && log[1].kind == AA_SA_AMP_DVC && log[1].arg == 0);
+    c = m;
+    CHECK(!c.sdz || c.dvc == AA_DVC_FLOOR);
 
-    /* S6: switch off: the speaker stream does not exist, nothing ever acts. */
+    /* S6 and invalid parameters. */
     AaSpkInit(&m);
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 0u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
-    CHECK(Ev(&m, AA_SE_CREATE, 0) != 0 && Ev(&m, AA_SE_PREPARE, 0) != 0 && Drain(&m, 0, NULL) == 0);
-    /* Enabled with invalid parameters: fault latched at PrepareHardware, SDZ never requested. */
+    CHECK(Ev(&m, AA_SE_CREATE, 0) != 0 && Ev(&m, AA_SE_TICK, 0) != 0 && Drain(&m, 0, NULL) == 0);
     AaSpkInit(&m);
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 1u) == 0 && m.fault && m.prot == AA_SPK_FAULT);
     CHECK(Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0 && Ev(&m, AA_SE_CREATE, 0) == 0);
@@ -328,6 +412,7 @@ int main(void)
     size_t head = 0, tail = 0, cap = (size_t)1 << SET_BITS;
     unsigned i, f, transitions = 0;
 
+    BuildEvents();
     g_set = calloc(cap, 1u + sizeof(struct aa_spk_model));
     queue = malloc(cap * sizeof(*queue));
     if (!g_set || !queue)
@@ -339,22 +424,28 @@ int main(void)
         struct aa_spk_model cur = queue[head++];
         CheckAlways(&cur);
         CheckTeardown(&cur);
-        if (cur.dvc == AA_DVC_OPEN)
+        if (cur.dvc == AA_DVC_OPEN && cur.sdz)
             g_open_states++;
         if (cur.fault)
             g_fault_states++;
         if (cur.res && !cur.enabled)
             g_disabled_states++;
-        for (i = 0; i < N_EVENTS; i++) {
-            unsigned k, arg;
-            Decode(i, &k, &arg);
+        if (!AaSpkSafe(&cur))
+            g_bound_states++;
+        /* Environment: time passes, the driver does nothing. */
+        {
+            struct aa_spk_model n = cur;
+            Time(&n);
+            g_time_steps++;
+            if (Insert(&n) && tail < cap)
+                queue[tail++] = n;
+        }
+        for (i = 0; i < g_nev; i++) {
             for (f = 0; f < 18u; f++) {
                 struct aa_spk_model n = cur;
                 uint32_t fail = f == 0 ? 0u : f == 17u ? 0x80000000u : (1u << (f - 1u));
-                if (Ev(&n, k, arg)) {
-                    CHECK(!memcmp(&n, &cur, sizeof(n))); /* refused: unchanged */
-                    if (!cur.enabled && k >= AA_SE_CREATE && k <= AA_SE_DMA_FAULT)
-                        CHECK(1);
+                if (Ev(&n, g_ev[i].k, g_ev[i].arg)) {
+                    CHECK(!memcmp(&n, &cur, sizeof(n)));
                     break;
                 }
                 (void)Drain(&n, fail, NULL);
@@ -367,9 +458,9 @@ int main(void)
             }
         }
     }
-    printf("spk model states %u transitions %u open %u fault %u disabled %u\n", g_count, transitions,
-           g_open_states, g_fault_states, g_disabled_states);
-    CHECK(g_count > 100u && g_open_states > 0u && g_fault_states > 0u && g_disabled_states > 0u);
+    printf("spk model states %u transitions %u time %u open %u fault %u disabled %u lease-bound %u\n", g_count,
+           transitions, g_time_steps, g_open_states, g_fault_states, g_disabled_states, g_bound_states);
+    CHECK(g_count > 1000u && g_open_states > 0u && g_fault_states > 0u && g_disabled_states > 0u);
 
     NamedSequences();
 

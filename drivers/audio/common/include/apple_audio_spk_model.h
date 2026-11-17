@@ -12,17 +12,27 @@
  * here by the SENSE_* / PROT_FAULT events) with the speaker stream FSM
  * (apple_audio_stream_fsm.h) and the amplifier/SDZ hardware state.
  *
- * Safety invariant (architect, 2026-11-17), checked after every event and
- * every action:
- *   SDZ low, or the amp digital volume register at the lock floor, unless fresh
- *   sense data and a valid model exist:
- *     sdz && dvc != FLOOR  =>  dvc == OPEN && prot == PROTECTED && fresh
- *                              && sense && !fault && amp == ACTIVE
- *   When an event falsifies it (sense goes stale, the model faults, the
- *   stream stops, power leaves D0) the very next action is AMP_DVC to the
- *   floor or SDZ_LOW.  A register state after an SDZ release is unknown
- *   (worst case: the part's 0 dB default); it is written to the floor before
- *   anything else and the amps stay in software shutdown until then.
+ * Safety invariant (architect, 2026-11-17; rework after the cross-review),
+ * checked after every event, every action and every passage of time:
+ *   SDZ low, or the HELD amp digital-volume register at the lock floor, unless
+ *   fresh sense data and a valid model exist - and "fresh" is bounded in time
+ *   by m1n1, not by the driver's timer:
+ *     sdz && lease > 0 && dvc != FLOOR  =>  dvc == OPEN && !dvc_dirty
+ *         && prot == PROTECTED && fresh && age < AA_SPK_FRESH_UNITS
+ *         && lease <= AA_SPK_FRESH_UNITS - age && sense && !fault && amp == ACTIVE
+ *   - TIME (one timer period passes; m1n1's lease and the evidence age move,
+ *     the driver does nothing) is an environment event: a late, skipped or
+ *     blocked driver timer is TIME without TICK.  The lease the driver asks for
+ *     before opening never outlives the evidence, so SDZ drops in m1n1 no later
+ *     than the evidence expires, whether or not the driver runs.
+ *   - dvc_dirty: the held register no longer equals SpAmpDvcReg (protection
+ *     limit or user level changed while open); the next action rewrites it.
+ *   - A driver event that breaks the invariant is repaired by the very next
+ *     action (AMP_DVC or SDZ_LOW).  A failed SDZ_LOW keeps SDZ high, latches
+ *     FAULT and falls back to the I2C floor and shutdown; both drop paths
+ *     failing leaves only m1n1's lease as the bound (counted by the test).
+ *   A register after an SDZ release is unknown (worst case the part's 0 dB
+ *   default); it is written to the floor before anything else.
  *
  * Present but unreachable unless enabled: `enabled` = the build flag
  * (AA_SPEAKER_PROTECTION) and the INF switch, read once at PrepareHardware.
@@ -58,13 +68,18 @@ enum aa_spk_event {
     AA_SE_CLEANUP,
     AA_SE_DMA_FAULT,        /* speaker TX ADMAC channel error (passive follow-up of the DPC) */
     /* Protection (speaker_protection.c state after a sense block or a tick) */
-    AA_SE_SENSE_FRESH,      /* a V/I block captured after the amps went ACTIVE; protection PROTECTED */
+    AA_SE_SENSE_FRESH,      /* a V/I block captured after the amps went ACTIVE; protection PROTECTED;
+                             * arg = the block's age at delivery in timer periods */
     AA_SE_SENSE_LOCKED,     /* protection LOCKED: no sense, sense timeout, stale model */
     AA_SE_PROT_FAULT,       /* protection FAULT: over-temperature, negative power, bad block/rate,
                              * latched amp fault, I2C failure on the amp path */
     /* m1n1 */
     AA_SE_SDZ_LOST,         /* m1n1 dropped SDZ on its own (lease expired, revoked) */
     AA_SE_USER_VOLUME,      /* user level changed */
+    AA_SE_LIMIT_CHANGED,    /* SpAmpDvcReg(user) differs from the held register (protection limit moved) */
+    AA_SE_TICK,             /* the driver's protection timer ran (renewal opportunity) */
+    AA_SE_TIME,             /* ENVIRONMENT: one timer period passed (evidence ages, lease runs down);
+                             * the driver runs nothing for it - AaSpkTime(), not AaSpkEvent() */
     AA_SE_COUNT
 };
 
@@ -77,7 +92,8 @@ enum aa_spk_action {
     AA_SA_SENSE_START,      /* V/I sense capture DMA (RX slots of the speaker link) */
     AA_SA_SENSE_STOP,
     AA_SA_SDZ_RELEASE,      /* request m1n1 to raise SDZ; may be refused */
-    AA_SA_SDZ_LOW,          /* request m1n1 to drop SDZ (never refused; amps lose all state) */
+    AA_SA_SDZ_LOW,          /* request m1n1 to drop SDZ; a failed request keeps SDZ high (FAULT) */
+    AA_SA_SDZ_RENEW,        /* renew the m1n1 lease for arg timer periods (never beyond the evidence) */
     AA_SA_AMP_DVC,          /* every amp's digital volume = SpAmpDvcReg(...); open = arg */
     AA_SA_AMP_ACTIVE,       /* every amp to ACTIVE (only at the floor) */
     AA_SA_AMP_SHUTDOWN,     /* every amp to software shutdown */
@@ -90,6 +106,9 @@ enum aa_spk_prot { AA_SPK_LOCKED = 0, AA_SPK_PROTECTED = 1, AA_SPK_FAULT = 2 };
 enum aa_spk_amp { AA_AMP_OFF = 0, AA_AMP_SHUT = 1, AA_AMP_ACTIVE = 2 };   /* OFF = unpowered (SDZ low) */
 enum aa_spk_dvc { AA_DVC_UNKNOWN = 0, AA_DVC_FLOOR = 1, AA_DVC_OPEN = 2 };
 
+#define AA_SPK_FRESH_UNITS 4u /* lock_timeout 200 ms / 50 ms timer period */
+#define AA_SPK_LEASE_UNITS 5u /* lease at the floor: 250 ms (cap, architect R6) */
+
 struct aa_spk_model {
     uint8_t enabled;      /* build flag + INF switch (PrepareHardware) */
     uint8_t res;          /* resources held */
@@ -100,12 +119,17 @@ struct aa_spk_model {
     uint8_t fault;        /* latched until the next PrepareHardware */
     uint8_t sense;        /* V/I capture running */
     uint8_t sense_failed; /* SENSE_START failed: no retry until the next stream Prepare */
-    uint8_t sdz;          /* m1n1 granted the release: amps powered */
+    uint8_t sdz;          /* m1n1 granted the release: amps powered (while lease > 0) */
+    uint8_t lease;        /* m1n1 lease left, in timer periods; m1n1 drops SDZ when it reaches 0 */
     uint8_t sdz_denied;   /* m1n1 refused or revoked: no new request until the next stream Prepare */
+    uint8_t drop_failed;  /* an SDZ_LOW request failed: I2C path, retry at the next event */
+    uint8_t i2c_failed;   /* an amp write failed: no amp write until the next event */
     uint8_t amp;          /* enum aa_spk_amp */
-    uint8_t dvc;          /* enum aa_spk_dvc */
-    uint8_t fresh;        /* a fresh sense block since the amps went ACTIVE and since the last lock */
-    uint8_t vol_dirty;    /* user level changed while open */
+    uint8_t dvc;          /* enum aa_spk_dvc: what the amp register HOLDS */
+    uint8_t dvc_dirty;    /* held register != SpAmpDvcReg now (limit or user level changed while open) */
+    uint8_t fresh;        /* a sense block captured after the amps went ACTIVE, still within the window */
+    uint8_t age;          /* timer periods since the newest fresh block was captured */
+    uint8_t renew_due;    /* the timer asked for a lease renewal */
     struct aa_stream_fsm fsm;
 };
 
@@ -116,7 +140,8 @@ struct aa_spk_ev {
 
 struct aa_spk_act {
     uint8_t kind;         /* enum aa_spk_action */
-    uint8_t arg;          /* AMP_DVC: 1 = open (user level under the protection limit), 0 = lock floor */
+    uint8_t arg;          /* AMP_DVC: 1 = open (user level under the protection limit), 0 = lock floor;
+                           * SDZ_RENEW: lease in timer periods */
 };
 
 void AaSpkInit(struct aa_spk_model *m);
@@ -126,8 +151,12 @@ int AaSpkEvent(struct aa_spk_model *m, const struct aa_spk_ev *ev);
 struct aa_spk_act AaSpkNext(const struct aa_spk_model *m);
 /* Result of the action AaSpkNext returned. */
 void AaSpkDone(struct aa_spk_model *m, struct aa_spk_act a, int ok);
+/* Environment: one timer period passes (no actions follow). */
+void AaSpkTime(struct aa_spk_model *m);
 /* The safety invariant above (1 = holds). */
 int AaSpkSafe(const struct aa_spk_model *m);
+/* Both drop paths failed: only m1n1's lease bounds the exposure. */
+int AaSpkLeaseBound(const struct aa_spk_model *m);
 
 #ifdef __cplusplus
 }

@@ -65,16 +65,17 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertGreater(states, 1000)
 
     def test_speaker_model_exhaustive(self):
-        # Speaker stage 3: BFS over every reachable state of the speaker model x every event
-        # x failure patterns, invariants S1-S7 (apple_audio_spk_model_test.c): SDZ low or the
+        # Speaker stage 3 (rework after the cross-review): BFS over every reachable state x every
+        # driver event x failure patterns, plus TIME (late/skipped/blocked ticks, stalled sense), S1-S7 (apple_audio_spk_model_test.c): SDZ low or the
         # amp volume at the lock floor unless fresh sense data and a valid model exist.
         with tempfile.TemporaryDirectory() as d:
             exe = _build(d, "apple_audio_spk_model_test.c", "spk")
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_model_test: ok", out.stdout)
-            m = re.search(r"spk model states (\d+) transitions (\d+) open (\d+) fault (\d+) disabled (\d+)", out.stdout)
-            self.assertGreater(int(m.group(1)), 100)
-            for g in (3, 4, 5):
+            m = re.search(r"spk model states (\d+) transitions (\d+) time (\d+) open (\d+) fault (\d+) "
+                          r"disabled (\d+) lease-bound (\d+)", out.stdout)
+            self.assertGreater(int(m.group(1)), 1000)
+            for g in (3, 4, 5, 6, 7):  # time steps, open, fault, disabled and lease-bound states all reached
                 self.assertGreater(int(m.group(g)), 0)
 
     def test_speaker_closed_loop(self):
