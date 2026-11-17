@@ -682,3 +682,118 @@ the transport; the HCI-level handling is in `/usr/sbin/bluetoothd`.  Disassembli
 `bluetoothd` around these strings could give the macOS masks (behaviour only, no copying) —
 not done tonight; the Core spec + Linux hci_event.c/hci_sync.c (DOWNLOADS WANTED) are the
 cleaner source.  No quirk is implemented without one of them.
+
+---
+
+## Pre-B7 review of the pairing tier → 0.0.9.0
+
+Inputs: EXP2598 (B6b, 0.0.7.0 open policy: stack start 50 commands incl. its own LE
+advertising 2006/2008/200A/2005/200A; inquiry preceded by **0C59**; LE active scan
+200B/200C), EXP2596/EXP2599 (tier 1: refused set 2006 ×1, 2008 ×2, 200A ×3, 0C1A ×1, stack
+healthy), SDK names.  No pairing has run yet, so "what pairing sends" below is derived from
+the SDK command names and their documented purpose, not from a log — the B7 log is the
+check.
+
+**Finding 1 (fixed in 0.0.9.0).**  Every Inquiry in EXP2598 was preceded by 0x0C59
+`WriteInquiryResponseTransmitPower` — refused in tiers 2/3 of 0.0.8.0, so discovery would
+have started with a refusal.  Added to the discovery tier (it only sets the inquiry-procedure
+transmit power).
+**Finding 2 (fixed, hypothesis).**  `ReadEncryptionKeySize` 0x1408 (Status group) is the
+host's check of a connection's key size after encryption is switched on (key-size downgrade
+defence); a refusal could make the stack drop the link it just paired.  Added to the pairing
+tier; the B7 log keeps or removes it.
+
+### Why each pairing-tier entry is needed (46)
+
+| Opcode | SDK name | Needed for |
+|---|---|---|
+| 0405 / 0408 | CreateConnection / CreateConnectionCancel | BR/EDR: Windows (initiator) opens the ACL link to the peer; cancel on user abort |
+| 0406 | Disconnect | end the link after pairing / on failure / on Remove device |
+| 0409 / 040A | AcceptConnectionRequest / RejectConnectionRequest | the peer reconnects to Windows (typical after pairing for HID/audio); reject for unknown peers |
+| 040B / 040C | LinkKeyRequestReply / NegativeReply | controller asks the host for a stored key at authentication; negative reply on first pairing starts SSP |
+| 040D / 040E | PINCodeRequestReply / NegativeReply | legacy (pre-2.1) peers; negative reply refuses legacy pairing cleanly |
+| 040F | ChangeConnectionPacketType | Windows sets the allowed packet types of a new ACL link |
+| 0411 | AuthenticationRequested | starts authentication (SSP) on the link |
+| 0413 | SetConnectionEncryption | encrypts the link after authentication |
+| 0419 / 041A | RemoteNameRequest / Cancel | device name in the Add-device list and after connection |
+| 041B / 041C / 041D | ReadRemoteSupportedFeatures / ExtendedFeatures / VersionInformation | SSP and Secure Connections support of the peer are read from its features before pairing |
+| 041F | ReadClockOffset | faster reconnection paging; issued after connection |
+| 042B / 0434 | IOCapabilityRequestReply / NegativeReply | SSP step 1: exchange of IO capabilities (numeric comparison needs DisplayYesNo) |
+| 042C / 042D | UserConfirmationRequestReply / NegativeReply | SSP numeric comparison: the user's Yes/No (Pavel's click) |
+| 042E / 042F | UserPasskeyRequestReply / NegativeReply | SSP passkey entry (keyboards) |
+| 0430 / 0433 / 0445 | RemoteOOBDataRequestReply / NegativeReply / RemoteOOBExtendedDataRequestReply | OOB association: negative reply is what Windows sends when no OOB data exist; the extended reply is the Secure Connections form |
+| 0809 | RoleDiscovery | Windows reads master/slave role of the new link |
+| 080C / 080D | Read/WriteLinkPolicySettings | per-link policy (role switch, sniff permission) set after connection |
+| 1408 | ReadEncryptionKeySize | Finding 2 |
+| 200D / 200E / 2043 | LECreateConnection / Cancel / LEExtendedCreateConnection | LE central connection (legacy or extended form, Windows picks by LE features) |
+| 2013 | LEConnectionUpdate | connection-interval change after pairing (service discovery uses a fast interval) |
+| 2016 | LEReadRemoteUsedFeatures | LE features of the peer (encryption, data length) |
+| 2019 | LEStartEncryption | LE pairing phase 3 and every reconnection |
+| 201A / 201B | LELongTermKeyRequestReply / NegativeReply | peripheral-role key request (Windows as peripheral, e.g. a phone connecting); negative reply when no key |
+| 2020 / 2021 | LERemoteConnectionParameterRequestReply / NegativeReply | the peer asks for new connection parameters (common with HID/LE devices) |
+| 2022 | LESetDataLength | data-length extension for the new link |
+| 2025 / 2026 | LEReadLocalP256PublicKey / LEGenerateDHKey | LE Secure Connections: ECDH key pair and DHKey if the host uses the controller for them |
+| 2030 / 2032 | LEReadPhy / LESetPhy | 2M PHY upgrade after connection (coded PHY see quirk table) |
+
+### What a pairing will send that tier 3 still refuses (expected; each is named by the log)
+
+Classic device, SSP numeric comparison: Write_Scan_Enable **3** (inquiry + page scan) while
+the Settings "Add device" page is open — Windows makes itself discoverable (EXP2596/EXP2599
+already refused one 0C1A non-zero value at tier 1; the stack continued); sniff/sniff-subrating
+0803/0804/0811 and link-supervision/flush timeouts 0C37/0C28 for HID links (power/robustness,
+not needed for pairing); SCO/eSCO 0428/043D for audio devices (out of scope); Read RSSI 1405
+(Settings signal display).  LE device, LE Secure Connections: no further command expected
+beyond the table — SMP runs over ACL (L2CAP), its crypto uses LE Encrypt/LE Rand (tier 1) or
+P-256/DHKey (tier 3); resolving-list and address-resolution commands are tier 1.
+**Advertising:** central-role pairing needs none.  Tier 3 refuses 2006/2008/2009/200A and
+the extended/periodic advertising set (host test "never" list, every tier but 0); EXP2596/2599
+show the stack tolerates the refusal (it retries 200A three times, then carries on).
+
+### B7 uses tier 3 — never tier 0
+
+EXP2598 showed that under RadioPolicy 0 the Windows stack starts **LE advertising by itself**
+(2006/2008/200A status 0) with no user action.  B7's run sheet above is therefore fixed to
+`--radio-tier pairing` (RadioPolicy 3); `--allow-transmit` (0) is not a fallback for B7.  A
+pairing failure caused by a tier-3 refusal is reported with the refused opcode and stops the
+run; widening the tier is a separate, reviewed change.  Package for B7: **0.0.9.0**, preceded
+by a tier-1 regression of 0.0.9.0 (B4b/B5 only) that also records the new BD-address
+receipts.
+
+**0.0.9.0** (commit a83da6953, builder r14 `btbt-20261117T100444Z-r14`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.9.0-a83da6953/`:
+sys `d1655c5166db6eea2d95e446b16b1d566211c1a5deef8d5d3e7751ddef3c5575`,
+inf `258b7117e3ff8cbb4128feb5a38140e1a6c98fdcb39abf56f4b8751ef657235b`,
+cat `5c5188a0602fc4ce1c44c73efad1ab6e8dae46f4a0eb1d3f8a7b422a61366c24`.
+
+### BthMini 18 — non-HCI causes visible locally
+
+Facts: one event per stack start (EXP2594/2596/2599, also under open policy EXP2598); no
+command failed (StackFailTotal 0 at tier 1); 0C0D/0C11/0C12 never sent; CapsLocalCommands
+octet 6 = 0xEF, octet 7 = 0xFF.
+
+1. **Message meaning (non-primary sources).**  Under BTHUSB the same ID is the warning that
+   Windows cannot store link keys *on the adapter*, so keyboards may not work before the OS
+   starts (pre-boot HID).  If BthMini uses it the same way, it is informational for a
+   built-in radio with no firmware-side HID proxy and does not affect pairing (keys are
+   kept by the host in the registry).  B7 confirms: a pairing that survives a stack restart
+   proves host-side key storage works.
+2. **Supported-commands bits.**  Octet 6 has exactly one clear bit (bit 4).  Which command it
+   is needs the Core-spec table (not local; recall, unverified: octet 6 bits 5–7 are the three
+   stored-link-key commands and bit 4 a deprecated unit-key command — if so, the stored-key
+   commands are reported supported and bit 4 is irrelevant).  `bt_caps_decode.py
+   --command-map` settles it once the table is available.
+3. **Host key store.**  BthPort keeps paired-device keys under
+   `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Keys\<local address>`.  A local
+   address that changed between starts would orphan keys under the old subkey.  Check on the
+   guest (SYSTEM context; counts only): number of subkeys under `Keys` before/after B7 and
+   after a stack restart — expected 1 radio subkey, stable.
+4. **Address volatility.**  0xFC01 sets a volatile address; the driver re-sets the same
+   platform (ADT) address at every setup before the child PDO exists (BdAddrDecision 1 and
+   set status 0 in EXP2593/2596/2599).  New 0.0.9.0 receipts `StackBdAddrReads`,
+   `StackBdAddrSame`, `StackBdAddrDiff` compare every Read_BD_ADDR reply the stack receives with
+   the address left at setup (counts only; the address lives in driver memory only).  Expected
+   Reads ≥ 1, Same = Reads, Diff = 0 at every start ⇒ the stack sees the same address across
+   starts, which excludes cause 3.
+5. **Transport capabilities.**  BthX QUERY_CAPABILITIES carries no key-storage field (ACL size,
+   SCO support/channels only), so the transport cannot advertise or deny controller key
+   storage — excluded.
