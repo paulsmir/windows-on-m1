@@ -7,6 +7,7 @@ from pathlib import Path
 import copy
 import json
 import re
+import subprocess
 import sys
 import types
 import unittest
@@ -158,11 +159,12 @@ def fake_adt(c, mapper_admac_reg=None):
     hp, amps = c["headphone"], c["speakers"]["amps"]
     i2c_kids = {"i2c1": [], "i2c3": []}
     for i, amp in enumerate(amps):
-        props = {"reg": int(amp["addr"], 16)}
+        # live shape: 8-byte reg <addr, 0x9c4>, decoded by adt.py as one Int64ul
+        props = {"reg": (0x9c4 << 32) | int(amp["addr"], 16)}
         if i == 0:
             props["function-reset"] = fn(106, c["speakers"]["sdz_ap_gpio"], 0x10001)
         i2c_kids[amp["i2c_bus"]].append(FakeNode(f"amp-{i}", props))
-    i2c_kids["i2c3"].append(FakeNode("codec", {"reg": int(hp["codec_i2c_addr"], 16),
+    i2c_kids["i2c3"].append(FakeNode("codec", {"reg": (0x9c4 << 32) | int(hp["codec_i2c_addr"], 16),
                                                "function-reset": fn(108, hp["codec_reset_nub_gpio"], 1)}))
     devices = [types.SimpleNamespace(id=i + 1, name=f"ps_{i}", flags=types.SimpleNamespace(no_ps=False),
                                      psreg=0, psidx=i) for i in range(len(a0.POWER_PATHS))]
@@ -189,6 +191,24 @@ def fake_adt(c, mapper_admac_reg=None):
     arm_io = FakeNode("arm-io", {"clock-frequencies": [0, 0, 0, c["soc"]["nco_ref_hz"]]}, kids)
     root = FakeNode("device-tree", {"target-type": "J313"}, [arm_io])
     return FakeLazyADT(root)
+
+
+def _main_checkout():
+    out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True)
+    return Path(out.stdout.strip()).parent if out.returncode == 0 else ROOT
+
+
+def _python_with_construct():
+    """The bench proxy environment (proxyclient's adt.py needs construct)."""
+    for py in (sys.executable, str(_main_checkout() / "proxyenv" / "bin" / "python3")):
+        if Path(py).exists() and subprocess.run([py, "-c", "import construct"], capture_output=True).returncode == 0:
+            return py
+    return None
+
+
+RECORDED_ADT = ".local/experiments/EXP2417-wbt000c/private/adt-WBT000c-E.bin"  # private, never tracked
+PROXYCLIENT = ".local/m1n1-wt-audio-platform/proxyclient"
 
 
 class AudioA0InventoryTests(unittest.TestCase):
@@ -384,6 +404,29 @@ class AudioA0InventoryTests(unittest.TestCase):
         self.assertEqual(len(reads), len(a0.POWER_PATHS))  # one PS read per gate, nothing else
         bad = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c, mapper_admac_reg=1)), proxy)
         self.assertTrue(any("dart sid" in p for p in a0.compare(bad, self.c)))
+
+    def test_dry_run_through_the_real_adt_py(self):
+        # EXP2620: rev 2 died in collect() on the real proxyclient objects although 12 tests were
+        # green.  Run the tool's own entry point over the recorded J313 ADT blob through the real
+        # m1n1 adt.py and proxyutils.LazyADT (--offline-adt: no machine access).
+        blob = _main_checkout() / RECORDED_ADT
+        proxyclient = ROOT / PROXYCLIENT
+        py = _python_with_construct()
+        if not blob.exists() or not proxyclient.exists() or py is None:
+            self.skipTest("recorded ADT, proxyclient or a Python with construct not present")
+        out = Path("/private/tmp") / f"a0-dry-{abs(hash(str(ROOT)))}.json"
+        r = subprocess.run([py, str(ROOT / "tools" / "audio_a0_inventory.py"), "--proxyclient", str(proxyclient),
+                            "--machine", "j313", "--out", str(out), "--offline-adt", str(blob)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("A0_MISMATCHES 0\n", r.stdout, r.stdout)
+        self.assertIn("A0_DONE", r.stdout)
+        receipt = json.loads(out.read_text())
+        out.unlink()
+        self.assertTrue(receipt["offline"])
+        self.assertEqual(receipt["target_type"], "J313")
+        addrs = {c["addr"] for bus in receipt["i2c_children"].values() for c in bus}
+        self.assertTrue({0x31, 0x34, 0x48} <= addrs, addrs)
 
     def test_dart_sharing_is_reported(self):
         inv = copy.deepcopy(self.ok)

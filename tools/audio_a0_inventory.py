@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checkpoint AUDIO-A0 rev 3: read-only audio inventory through the m1n1 proxy.
+"""Checkpoint AUDIO-A0 rev 4: read-only audio inventory through the m1n1 proxy.
 
 A0 must prove from the LIVE machine every constant the m1n1 M0/A1 plan then writes without
 looking (bench review 2026-11-17). Each constant has one comparison row in ``compare``, and a
@@ -28,17 +28,24 @@ Read-only:
   - it NEVER imports m1n1.setup, whose import resets the PMU panic counter twice
     (an SPMI NVMEM write).
 
-Run (machine at "Running proxy"):
-    M1N1DEVICE=... python3 tools/audio_a0_inventory.py --proxyclient <m1n1>/proxyclient \\
-        --machine j313 --out <dir>/a0.json
-Host-tested: ``compare``, and ``collect`` on an adt.py-shaped tree behind a LazyADT with a
-read-only proxy (tests/test_audio_a0_inventory.py).
+Run (machine at "Running proxy"; from the worktree root; the bench proxy environment, which has
+construct; the --out directory is created):
+    M1N1DEVICE=/dev/cu.usbmodem<SERIAL>41 /Volumes/pwdev/public_windows/proxyenv/bin/python3 \\
+        tools/audio_a0_inventory.py --proxyclient .local/m1n1-wt-audio-platform/proxyclient \\
+        --machine j313 --out .local/experiments/EXP<n>-audio-a0/a0.json
+Dry run (no machine; same adt.py / LazyADT path over a recorded ADT blob):
+    ... the same command with --offline-adt <adt blob> and another --out
+Host-tested (tests/test_audio_a0_inventory.py): ``compare``; ``collect`` on an adt.py-shaped tree
+behind a LazyADT with a read-only proxy; and the tool's own entry point with --offline-adt over the
+recorded J313 ADT (EXP2417) through the real proxyclient adt.py (runs when the private blob and
+the proxy environment are present).
 """
 import argparse
 import hashlib
 import json
 import sys
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,12 +119,14 @@ def _function(v):
 
 
 def _i2c_addr(node):
+    """I2C child address.  The live J313 ADT gives i2c children an 8-byte reg <addr, 0x9c4>,
+    which adt.py decodes as one Int64ul (0x9c400000031); the address is the first u32."""
     for name in ("reg", "i2c-address"):
         v = node._properties.get(name)
         if isinstance(v, int):
-            return v
+            return v & 0xffffffff
         if isinstance(v, (list, tuple)) and v and isinstance(v[0], int):
-            return v[0]
+            return v[0] & 0xffffffff
         if isinstance(v, (bytes, bytearray)) and len(v) >= 4:
             return int.from_bytes(v[:4], "little")
     return None
@@ -128,7 +137,7 @@ def collect(u, p):
     dt = u.adt
     pmgr = dt["/arm-io/pmgr"]
     dev_by_id = {dt.pmgr_dev_get_id(d): d for d in pmgr.devices}
-    inv = {"tool": "audio_a0_inventory rev 3",
+    inv = {"tool": "audio_a0_inventory rev 4",
            # dt is proxyutils.LazyADT: item/attribute access only (no iteration); the root's
            # properties via _properties (dt["/"] would look up a child named "").
            "target_type": dt._properties.get("target-type"),
@@ -155,7 +164,8 @@ def collect(u, p):
                 ps = pmgr.ps_regs[dev.psreg]
                 addr = pmgr.get_reg(ps.reg)[0] + ps.offset + dev.psidx * 8
                 g["ps_addr"] = _hex(addr)
-                g["ps_value"] = _hex(p.read32(addr))  # PMGR read: always safe
+                # PMGR read: always safe; offline (recorded ADT, p is None) records no value
+                g["ps_value"] = _hex(p.read32(addr)) if p is not None else None
             gates.append(g)
         entry["clock_gates"] = gates
         inv["nodes"][path] = entry
@@ -396,31 +406,45 @@ def compare(inv, contract):
     return problems
 
 
+def run(u, p, machine, out):
+    """Collect, compare, write the receipt, print the A0 lines.  p is None offline."""
+    inv = collect(u, p)
+    inv["utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    inv["offline"] = p is None
+    contract = json.loads((ROOT / "config" / f"{machine}-audio.json").read_text())
+    inv["verdict"] = compare(inv, contract)
+    data = json.dumps(inv, indent=1, sort_keys=True).encode()
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_bytes(data)
+    print("A0_MISMATCHES", len(inv["verdict"]))
+    for line in inv["verdict"]:
+        print("A0_MISMATCH", line)
+    print(f"A0_RECEIPT {out} sha256 {hashlib.sha256(data).hexdigest()}")
+    print("A0_DONE")
+    return inv
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--proxyclient", required=True, help="m1n1 proxyclient directory")
     ap.add_argument("--machine", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--offline-adt", help="dry run: a recorded ADT blob instead of the proxy "
+                    "(same adt.py / LazyADT path, no machine access, no PS values)")
     args = ap.parse_args()
     sys.path.insert(0, str(Path(args.proxyclient).resolve()))
     # NOT m1n1.setup (its import writes the PMU panic counter); the census pattern instead.
+    from m1n1.proxyutils import LazyADT, ProxyUtils, bootstrap_port  # noqa: E402
+    if args.offline_adt:
+        blob = Path(args.offline_adt).read_bytes()
+        run(types.SimpleNamespace(adt=LazyADT(types.SimpleNamespace(get_adt=lambda: blob))), None,
+            args.machine, args.out)
+        return
     from m1n1.proxy import UartInterface, M1N1Proxy  # noqa: E402
-    from m1n1.proxyutils import ProxyUtils, bootstrap_port  # noqa: E402
     iface = UartInterface()
     p = M1N1Proxy(iface, debug=False)
     bootstrap_port(iface, p)
-    u = ProxyUtils(p)
-    inv = collect(u, p)
-    inv["utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    contract = json.loads((ROOT / "config" / f"{args.machine}-audio.json").read_text())
-    inv["verdict"] = compare(inv, contract)
-    data = json.dumps(inv, indent=1, sort_keys=True).encode()
-    Path(args.out).write_bytes(data)
-    print("A0_MISMATCHES", len(inv["verdict"]))
-    for line in inv["verdict"]:
-        print("A0_MISMATCH", line)
-    print(f"A0_RECEIPT {args.out} sha256 {hashlib.sha256(data).hexdigest()}")
-    print("A0_DONE")
+    run(ProxyUtils(p), p, args.machine, args.out)
 
 
 if __name__ == "__main__":
