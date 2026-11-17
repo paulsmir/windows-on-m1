@@ -58,7 +58,11 @@ order cannot invert.
      - The acquirer re-decides after its `StopIdle` returns, at most 8 passes.
      - A hardware fault still only blocks a new acquire, as before.
    - The cleanup path uses the same decision under the lock; before, it read the flag without the lock.
-   - Regression test: `test_power_ref`. It covers the race order, StopIdle failure, fault and cleanup, plus
+   - Regression test: `test_power_ref`.
+   - Hardening after cross-review: `SelfManagedIoCleanup` sets `Removing` under the lock, and every later
+     decision wants no light. An IOCTL that is still inside `StopIdle` at removal (the queue is not
+     power-managed) therefore releases its own reference on the re-decide. Covered by the `test_power_ref`
+     removal case and by the source test `test_removing_forces_no_light_wanted`. It covers the race order, StopIdle failure, fault and cleanup, plus
      every two-caller interleaving with the worst order. The framework count never goes negative and
      converges to the wanted state.
 2. **NOT REAL: MMIO under the spin lock while the domain is gated.**
@@ -110,7 +114,7 @@ Facts from the source:
 | F3 | `PAGED_CODE()` in 5 non-paged functions (Code Analysis C28172) | NOT REAL at run time (assertion only) | **fixed 09949850**: replaced with a PASSIVE comment; rule test `test_paged_code_only_in_paged_functions` covers both drivers |
 | — | C6386 at the snapshot copy (`diagnostics.c`) | false positive: the size is chosen by `output_length` | **fixed 09949850**: explicit bound; test `test_snapshot_copy_is_bounded_by_the_output_length` |
 | F4–F7, F9, F12–F15 | paged link start/stop, `WdfTimerStop(TRUE)` placement, FeatureLock, VHF IRQLs, async backlight send, registry, passive interrupt lock, `KeDelayExecutionThread` under a wait lock, BCrypt at PASSIVE | NOT REAL (contract cited for each one) | — |
-| F8 | `VhfDelete(Wait = TRUE)` while TransportLock + FrontendLock are held, in D0ExitPreInterruptsDisabled | UNSURE: may stall a system Sx power IRP if the VHF child cannot be removed during the transition | decided by the standby step in OPERATOR-SITTING part D (sleep with the keyboard published); safer shape if it stalls: delete VHF only on remove/ReleaseHardware, or `Wait = FALSE` in D0Exit |
+| F8 | `VhfDelete(Wait = TRUE)` while TransportLock + FrontendLock are held, in D0ExitPreInterruptsDisabled | NOT a defect under the VhfDelete contract (any time, PASSIVE; AppleInput registers no EvtVhfCleanup and its VHF callbacks take neither lock, so there is no lock cycle; cross-review 2026-11-17). Sx with the keyboard published is not exercisable today | keep `Wait = TRUE`. `Wait = FALSE` is reserved per the VhfDelete documentation and must not be used. Falsifier: OPERATOR-SITTING part D once S0 low-power idle exists |
 | F10 | the backlight request is created with `ParentObject = target`; a concurrent backlight removal deletes the target and its child request while the worker formats/sends it | **REAL** (narrow lifetime race) | **fixed 09949850**: the request is parented to the device, and the reference keeps the target handle valid; test `test_backlight_request_is_not_a_child_of_the_io_target` |
-| F11 | link teardown (PnP unregister, work-item flush, BacklightLock) runs in the WDFDEVICE `EvtCleanupCallback` | UNSURE: depends on KMDF disposing children after the parent's cleanup callback | KMDF verifier with a device remove (part E) decides it; safer shape: move it to `EvtDeviceSelfManagedIoCleanup` |
+| F11 | link teardown (PnP unregister, work-item flush, BacklightLock, target close) ran in the WDFDEVICE `EvtCleanupCallback`, after the framework had cleaned up those child objects | **REAL** (cross-review 2026-11-17: KMDF cleans children up before the parent's cleanup callback) | **fixed**: registration in `EvtDeviceSelfManagedIoInit`, teardown in `EvtDeviceSelfManagedIoCleanup`, no device cleanup callback; a `BacklightLinkStopped` flag (under BacklightLock) stops a racing notification or open work item from publishing a new target; test `test_backlight_link_lives_between_self_managed_io_init_and_cleanup`. First introduced in ae9de816; the bench's working AppleInput (oem2, 857dde53) never contained it; it ran once, in the EXP2494 capture package (install, then removal) |
 | F16 | unlocked diagnostics snapshot copies; `TransportQueue` reset in Stop without the interrupt lock | informational (a torn diagnostic snapshot only) | — |
