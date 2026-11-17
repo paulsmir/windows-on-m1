@@ -340,3 +340,94 @@ lineage, `src/hv_apcie_ecam.c`, `src/hv_vm.c`):
    register on the root port's emulated space) so a driver can detect a lost access.
 Layer: m1n1 owns the posted path; the driver side already fails closed and leaves flushed
 breadcrumbs.
+
+---
+
+## Results so far (bench, reported by the architect)
+
+| Step | EXP | Package | Result |
+|---|---|---|---|
+| B1 | EXP2577 | 0.0.2.0 | PASS — fn1 started, 0x5f6914e4, BAR0 32 KiB, BAR2 4 MiB, FLR capable |
+| B2 | EXP2578 | 0.0.2.0 | PASS — FLR 0, windows programmed, OTP b1 / u |
+| B3 | EXP2579 | 0.0.2.0 | FAIL — guest froze (one forwarded fn1 BAR access never returned, vCPU held at EL2 under `bhl`); **did not reproduce, cause UNEXPLAINED** — candidate differences: breadcrumb flush timing, wait-verdict fix, boot age, DART state, fn0 firmware set.  No fix is claimed. |
+| B3-D | EXP2583 | 0.0.3.0 | PASS — all 7 writes returned, BootMs 457, Bootstage1 2, Rti1Ms 15, Rti2Ms 16, PeripheralInfoBytesWritten 16 (device DMA write) |
+| B4 | EXP2584 | 0.0.3.0 | PASS — RingsOpened 10, 1 HCI command, status 0, HCI version 0x09 rev 0x5c4f (receipt 0x004f5c09), LMP 9 sub 0x821b, Manufacturer 15 |
+
+Measured fn1 BARs: BAR0 0xC0CE8000 (32 KiB), BAR2 0xC0800000 (4 MiB) — inside the posted
+window 0xC0000000 + 16 MiB.  The EXP2579 freeze stays a known open risk on every
+chip-writing stage: each keeps the flushed breadcrumbs and the one-shot arm.
+
+## Package for B4b / B5: AppleBcmBt 0.0.4.0 (commit 8ccef66dd, r9)
+
+`.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.4.0-8ccef66dd/` (unsigned), builder
+`wifibt-build\btbt-20261117T002659Z-r9`, RC 0, 0 errors:
+sys `71e0e03d49dbcff9d91358584a9e7f17618685cc459419fe725a3d05e4b4ac7f`,
+inf `2fdf631b9ed96bcf4c0668a7f0d4fb2619b5b63f3dff2aaac2384d9adaedda0c`,
+cat `857ebfaecc81e1d6a563f5978b126d8b15e34718a148892f4f197c527bc22363`.
+Only change against the validated 0.0.3.0 for stages ≤ 4: none on the chip path; new
+for Stage 6: the radio policy on host commands (`RadioPolicy` INF default 1 =
+receive-only).
+
+**Per-machine data (Stage 5 only).**  On the Mac, from an ADT dump of THIS machine:
+`bt_param_stage.py extract --adt <dump>` (stores address + both Taurus blobs in 0600
+files under `~/.config/agx-bench`, prints lengths only).  Staging sends them on ssh stdin.
+No address in any tracked file or receipt: receipts carry `BdAddrDecision` (0 kept the
+controller's own, 1 set the platform's, < 0 refused) and `BdAddrMatchesPlatform` (0/1)
+only.  After every run `bt_param_stage.py check <evidence>` must exit 0 (both byte orders,
+text forms, calibration slices).
+
+## B4b — vendor setup (Stage 5)
+
+WHY THIS HYPOTHESIS: (1) EXP2584 proved the transport (rings, one HCI round trip);
+(2) the setup sequence and chunking equal Asahi's (host tests: 21 calibration + 3 PTB
+commands); (3) the blobs are this machine's own ADT data and the USI PTB it ran under macOS.
+
+- **Staging:** `BT_POSTED_BAR_WINDOW=0xC0000000:0x1000000 bt_param_stage.py stage --stage 5 --arm`
+  (with secrets; `RadioPolicy` written 1).
+- **Single variable:** Stage 4 → 5 (adds calibration, PTB, Read_BD_ADDR, optional address set).
+  No command in it transmits; the Windows stack is not started.
+- **Expected:** B4 receipts again, then `CalBlobLength` 4688, `CalBfBlobLength` 4688,
+  `SetupCalBf` 1, `PtbVerdict` 3, `SetupPlanStatus` 0, `SetupSteps` 25, `SetupStep` 24,
+  `SetupLastHciStatus` 0, `BdAddrDecision` 0 or 1 (+ `BdAddrSetHciStatus` 0 when 1),
+  `BtStatus` 18, `BadEntries` 0, `HciCommandsSent` 26 or 27.  Wi-Fi fn0 untouched.
+- **Failure:** `BtFailStep` 15 (`SetupStep` / `SetupLastOpcode` / `SetupLastHciStatus` name the
+  rejected command), 16 (address refused: controller default and no valid platform address),
+  any freeze (breadcrumbs, arm already consumed).
+- **Recovery:** rollback (remove devnode + package, `bt_param_stage.py clear`).
+
+## B5 — Windows Bluetooth stack, radio off (Stage 6)
+
+WHY THIS HYPOTHESIS: (1) B4b leaves a configured controller; (2) the child PDO
+(`AppleBcmBt\BthxTransport`, compatible `MS_BTHX_BTHMINI`) is the Microsoft-documented
+binding for non-USB radios; (3) the receive-only policy refuses every command that would
+transmit or answer, so starting the stack cannot transmit.
+
+- **Staging:** `BT_POSTED_BAR_WINDOW=0xC0000000:0x1000000 bt_param_stage.py stage --stage 6 --arm`
+  (`RadioPolicy` 1).  Note: the arm is one-shot, so every later restart/reboot of fn1 fails
+  closed (no radio) until re-armed — intended for the bench.
+- **Single variable:** Stage 5 → 6 (child device + BthX + 2 ms poll).
+- **Expected:** a child device under fn1 bound by the in-box `bth.inf` (BthMini) with Code 0,
+  class Bluetooth; Windows shows a Bluetooth radio; receipts `ChildStatus` 0, `BtStatus` 20,
+  then at disable/D0Exit: `PollTicks` > 0, `CmdTx` / `EventsRx` > 0, `BadEntries` 0,
+  `ReadTooSmall` 0, `ReadEventMaxLength` ≥ 260, `ReadAclMaxLength` (the BthX sizing check),
+  `RadioPolicy` 1, `PolicyRefused` ≥ 1 if BthPort tries page/inquiry scan (expected
+  `PolicyFirstRefusedOpcode` 0x0c1a), `NotReadyWrites` 0.  Nothing transmitted.
+- **Failure:** child Code 28 (no bth.inf match for `MS_BTHX_BTHMINI`) or Code 10; BthPort
+  initialisation failure because a refused command was mandatory for it (then
+  `PolicyFirstRefusedOpcode` names it → user decision whether to allow that one command);
+  `ReadTooSmall` > 0 (MaxAclTransferInSize mismatch); `BadEntries` > 0; a freeze.
+- **Recovery:** disable the radio device, rollback.
+- **Known gap:** the three Linux 4378 quirks (MWS transport, LE Coded, LE extended
+  advertising report PHY) are not applied (source not local, DOWNLOADS WANTED); they matter
+  for scanning (B6), not for B5 initialisation.
+
+## B6 — receive tests (gated)
+
+- **B6a LE passive scan** (`RadioPolicy` 1 allows it: passive scanning sends nothing).
+  Windows `BluetoothLEAdvertisementWatcher` with `ScanningMode = Passive` (or the BthPort
+  default only if it is passive).  Expected: `EventsRx` grows, advertisement count > 0.
+  Still **gated on the user's yes** as the first scan.  Count only; no device names or
+  addresses recorded.
+- **B6b inquiry / LE active scan / pairing (B7)**: **transmit** (inquiry ID packets, scan
+  requests, connection setup) → `RadioPolicy` 0 via `--allow-transmit`, **only after the
+  user's explicit yes**.
