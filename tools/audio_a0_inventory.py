@@ -1,47 +1,105 @@
 #!/usr/bin/env python3
-"""Checkpoint AUDIO-A0: read-only audio inventory through the m1n1 proxy.
+"""Checkpoint AUDIO-A0 rev 2: read-only audio inventory through the m1n1 proxy.
 
-Reads only the ADT and the PMGR PS registers (PMGR is always powered); it never
-touches audio MMIO, so it cannot fault an unpowered block.  Output: one JSON
-file with every audio node's reg/interrupts/compatible/clock gates and the
-PS register value of each gate, plus a verdict against
-config/<machine>-audio.json (``compare``).
+A0 must prove from the LIVE machine every constant the m1n1 M0/A1 plan then writes without
+looking (bench review 2026-11-17). Each constant has one comparison row in ``compare``, and a
+missing property is a mismatch, never a pass:
 
-Run (machine at "Running proxy", m1n1 proxyclient on PYTHONPATH):
-    M1N1DEVICE=... python3 tools/audio_a0_inventory.py --machine j313 --out <dir>/a0.json
+  - target-type (the plan's ADT gate);
+  - the six MMIO ranges A1 maps;
+  - the mca-switch reg[2] clock-mux block clk_set_mca_muxes() writes;
+  - AIC 626/630 (A1 routes);
+  - the clock gates of the four nodes whose power domains A1 enables
+    (each gate resolved to a PMGR device);
+  - the NCO reference clock;
+  - the speaker SDZ pin M0/A1 drive low: proven from the amplifier nodes' GPIO function
+    properties (J313 ADT: function-reset = <&gpio 181> on the left amp; the union over the amp
+    nodes must be exactly the contract pin, on the controller at /arm-io/gpio, inside its range);
+  - the codec reset pin A1 drives high: the codec node's nub-GPIO function pin;
+  - audio-DART sharing.
+
+Read-only:
+  - it reads the ADT and the PMGR PS registers only (PMGR is always powered; no audio MMIO);
+  - it connects as tools/smc_census.py rev 3 does (UartInterface + M1N1Proxy + bootstrap_port +
+    ProxyUtils);
+  - it NEVER imports m1n1.setup, whose import resets the PMU panic counter twice
+    (an SPMI NVMEM write).
+
+Run (machine at "Running proxy"):
+    M1N1DEVICE=... python3 tools/audio_a0_inventory.py --proxyclient <m1n1>/proxyclient \\
+        --machine j313 --out <dir>/a0.json
 Host-tested part: ``compare`` (tests/test_audio_a0_inventory.py).
 """
 import argparse
+import hashlib
 import json
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# ADT nodes of interest -> contract MMIO role (None = recorded only).
-NODES = {
-    "/arm-io/mca-switch": "mca",
-    "/arm-io/admac-sio": "admac",
-    "/arm-io/nco": "nco",
-    "/arm-io/dart-sio": None,
-    "/arm-io/i2c1": None,
-    "/arm-io/i2c3": "codec_i2c",
-    "/arm-io/gpio": None,
-    "/arm-io/nub-gpio": None,
-}
+# The nodes whose clock gates hv_apple_audio.c powers (hv_apple_audio_power_paths, same order;
+# a host test keeps the two lists equal).
+POWER_PATHS = ("/arm-io/mca-switch", "/arm-io/admac-sio", "/arm-io/dart-sio", "/arm-io/i2c3")
+GPIO_CONTROLLERS = ("/arm-io/gpio", "/arm-io/nub-gpio")
+I2C_BUSES = ("i2c1", "i2c3")
+NODES = ("/arm-io/mca-switch", "/arm-io/admac-sio", "/arm-io/nco", "/arm-io/dart-sio",
+         "/arm-io/i2c1", "/arm-io/i2c3")
 AOP_PREFIXES = ("/arm-io/aop", "/arm-io/dart-aop", "/arm-io/admac-aop")
+MCA_MUX_REG_INDEX = 2  # clk_set_mca_muxes(): adt_get_reg(mca-switch, "reg", 2)
 
 
 def _hex(v):
     return f"0x{v:x}"
 
 
+# ----------------------------------------------------------------------------- live part --
+
+def _regs(node):
+    regs, i = [], 0
+    while True:
+        try:
+            base, size = node.get_reg(i)
+        except Exception:
+            break
+        regs.append([_hex(base), _hex(size)])
+        i += 1
+    return regs
+
+
+def _function(v):
+    """ADT function-* property (m1n1 adt.Function: phandle, fourcc name, args) -> dict."""
+    if v is None or isinstance(v, str):
+        return {"raw": repr(v)}
+    try:
+        return {"phandle": int(v.phandle), "name": str(v.name), "args": [int(a) for a in v.args]}
+    except Exception:
+        return {"raw": repr(v)[:200]}
+
+
+def _i2c_addr(node):
+    for name in ("reg", "i2c-address"):
+        v = node._properties.get(name)
+        if isinstance(v, int):
+            return v
+        if isinstance(v, (list, tuple)) and v and isinstance(v[0], int):
+            return v[0]
+        if isinstance(v, (bytes, bytearray)) and len(v) >= 4:
+            return int.from_bytes(v[:4], "little")
+    return None
+
+
 def collect(u, p):
-    """Live part: returns the inventory dict.  Needs a proxy session."""
+    """Live part: returns the inventory dict.  Needs a proxy session.  Reads only."""
     dt = u.adt
     pmgr = dt["/arm-io/pmgr"]
     dev_by_id = {dt.pmgr_dev_get_id(d): d for d in pmgr.devices}
-    inv = {"nodes": {}, "clock_frequencies": list(getattr(dt["/arm-io"], "clock_frequencies", []) or [])}
-    paths = list(NODES)
+    inv = {"tool": "audio_a0_inventory rev 2",
+           "target_type": getattr(dt["/"], "target_type", None) or dt["/"]._properties.get("target-type"),
+           "nodes": {}, "gpio_controllers": {}, "i2c_children": {},
+           "clock_frequencies": list(getattr(dt["/arm-io"], "clock_frequencies", []) or [])}
+    paths = list(dict.fromkeys(NODES + POWER_PATHS))
     for node in dt["/arm-io"]:
         if node._path.startswith(AOP_PREFIXES) and node._path not in paths:
             paths.append(node._path)
@@ -51,19 +109,9 @@ def collect(u, p):
         except KeyError:
             inv["nodes"][path] = {"present": False}
             continue
-        entry = {"present": True, "compatible": list(getattr(node, "compatible", []) or [])}
-        regs = []
-        i = 0
-        while True:
-            try:
-                base, size = node.get_reg(i)
-            except Exception:
-                break
-            regs.append([_hex(base), _hex(size)])
-            i += 1
-        entry["reg"] = regs
-        entry["interrupts"] = list(getattr(node, "interrupts", []) or [])
-        entry["clock_ids"] = list(getattr(node, "clock_ids", []) or [])
+        entry = {"present": True, "compatible": list(getattr(node, "compatible", []) or []),
+                 "reg": _regs(node), "interrupts": list(getattr(node, "interrupts", []) or []),
+                 "clock_ids": list(getattr(node, "clock_ids", []) or [])}
         gates = []
         for gid in list(getattr(node, "clock_gates", []) or []):
             dev = dev_by_id.get(gid)
@@ -76,8 +124,32 @@ def collect(u, p):
             gates.append(g)
         entry["clock_gates"] = gates
         inv["nodes"][path] = entry
-    # DART exclusivity evidence: every /arm-io node property that refers to the
-    # audio DART (by phandle) or mentions a DART, recorded raw for review.
+    for path in GPIO_CONTROLLERS:
+        try:
+            node = dt[path]
+        except KeyError:
+            inv["gpio_controllers"][path] = {"present": False}
+            continue
+        inv["gpio_controllers"][path] = {"present": True, "reg": _regs(node),
+                                         "phandle": node._properties.get("AAPL,phandle")}
+    for bus in I2C_BUSES:
+        children = []
+        try:
+            busnode = dt[f"/arm-io/{bus}"]
+        except KeyError:
+            inv["i2c_children"][bus] = children
+            continue
+        for child in busnode:
+            children.append({
+                "path": child._path, "addr": _i2c_addr(child),
+                "compatible": list(getattr(child, "compatible", []) or []),
+                "functions": {k: _function(v) for k, v in child._properties.items() if k.startswith("function-")},
+                "interrupts": list(getattr(child, "interrupts", []) or []),
+                "interrupt_parent": child._properties.get("interrupt-parent"),
+                "properties": sorted(child._properties.keys()),
+            })
+        inv["i2c_children"][bus] = children
+    # DART exclusivity evidence (recorded raw for review).
     dart_node = dt["/arm-io/dart-sio"]
     dart_ph = dart_node._properties.get("AAPL,phandle")
     inv["dart_phandle"] = dart_ph
@@ -92,6 +164,8 @@ def collect(u, p):
     return inv
 
 
+# ------------------------------------------------------------------------ pure verdict --
+
 def dart_users(inv):
     """Pure: nodes whose properties name the audio DART phandle."""
     ph = inv.get("dart_phandle")
@@ -104,42 +178,147 @@ def dart_users(inv):
     return sorted(set(users))
 
 
+def _gpio_pins(child, phandle):
+    """AP/nub GPIO pins a node's function-* properties name on the controller `phandle`."""
+    pins = {}
+    for name, f in (child.get("functions") or {}).items():
+        if f.get("name") == "GPIO" and f.get("phandle") == phandle and f.get("args"):
+            pins.setdefault(f["args"][0], []).append(name)
+    return pins
+
+
+def _find_child(inv, bus, addr):
+    for c in inv.get("i2c_children", {}).get(bus, []) or []:
+        if c.get("addr") == addr:
+            return c
+    return None
+
+
 def compare(inv, contract):
-    """Pure: list of mismatches between a live inventory and a machine contract."""
+    """Pure: list of mismatches between a live inventory and a machine contract.
+    Every comparison that cannot be made (missing node, property or list) is a mismatch."""
     problems = []
     nodes = inv.get("nodes", {})
     mm = contract["mmio"]
 
-    def reg(path, idx):
+    def node(path):
         n = nodes.get(path, {})
         if not n.get("present"):
             problems.append(f"{path}: missing")
             return None
+        return n
+
+    def reg(path, idx, what):
+        n = node(path)
+        if n is None:
+            return None
         regs = n.get("reg", [])
         if idx >= len(regs):
-            problems.append(f"{path}: reg[{idx}] missing")
+            problems.append(f"{what}: {path} reg[{idx}] missing")
             return None
         return int(regs[idx][0], 16), int(regs[idx][1], 16)
 
-    for role in ("mca_cluster", "mca_switch", "admac", "nco", "codec_i2c"):
-        want = mm[role]
-        got = reg(want["adt_path"], want["reg_index"])
+    # Target-type: the m1n1 plan's ADT gate.
+    want_tt = contract.get("m1n1_target_type", contract["machine_id"].upper())
+    if inv.get("target_type") != want_tt:
+        problems.append(f"target-type: live {inv.get('target_type')!r} != {want_tt!r}")
+
+    # Every MMIO range A1 maps (all contract roles).
+    for role, want in mm.items():
+        got = reg(want["adt_path"], want["reg_index"], role)
         if got is not None and got != (int(want["base"], 16), int(want["size"], 16)):
             problems.append(f"{role}: live {hex(got[0])}+{hex(got[1])} != contract {want['base']}+{want['size']}")
+
+    # The MCA clock-mux block clk_set_mca_muxes() writes (mca-switch reg[2]).
+    mux = reg(mm["mca_switch"]["adt_path"], MCA_MUX_REG_INDEX, "mca mux block")
+    if mux is not None and (mux[1] == 0 or mux[1] % 4):
+        problems.append(f"mca mux block: reg[{MCA_MUX_REG_INDEX}] size {hex(mux[1])} not a word array")
+
+    # A1 routes: the AIC number must be in the node's live interrupt list (missing list = mismatch).
     for role, irq in contract["interrupts"].items():
         path = mm[role]["adt_path"]
-        live = nodes.get(path, {}).get("interrupts", [])
-        if live and irq["aic"] not in live:
+        live = (nodes.get(path) or {}).get("interrupts") or []
+        if irq["aic"] not in live:
             problems.append(f"{role}: AIC {irq['aic']} not in live interrupts {live}")
-    nco = nodes.get(mm["nco"]["adt_path"], {})
-    freqs = inv.get("clock_frequencies", [])
-    ids = nco.get("clock_ids", [])
-    if ids and freqs:
+
+    # Power domains A1 enables: each node present with resolvable clock gates.
+    for path in POWER_PATHS:
+        n = node(path)
+        if n is None:
+            continue
+        gates = n.get("clock_gates") or []
+        if not gates:
+            problems.append(f"power: {path} has no clock gates")
+        for g in gates:
+            if not g.get("name"):
+                problems.append(f"power: {path} gate {g.get('id')} not a PMGR device")
+
+    # NCO reference clock.
+    nco = nodes.get(mm["nco"]["adt_path"]) or {}
+    freqs, ids = inv.get("clock_frequencies") or [], nco.get("clock_ids") or []
+    if not ids or not freqs:
+        problems.append("nco ref: clock_ids or /arm-io clock-frequencies missing")
+    else:
         idx = ids[0] - 256
-        if 0 <= idx < len(freqs) and freqs[idx] != contract["soc"]["nco_ref_hz"]:
+        if not 0 <= idx < len(freqs):
+            problems.append(f"nco ref: clock id {ids[0]} outside clock-frequencies")
+        elif freqs[idx] != contract["soc"]["nco_ref_hz"]:
             problems.append(f"nco ref: live {freqs[idx]} != contract {contract['soc']['nco_ref_hz']}")
-    allowed = {contract["mmio"]["admac"]["adt_path"], contract["dma"]["dart"], "/arm-io/sio"}
-    others = [u for u in dart_users(inv) if u not in allowed]
+
+    # GPIO controllers the plan writes into.
+    ctl = {}
+    for path in GPIO_CONTROLLERS:
+        g = inv.get("gpio_controllers", {}).get(path) or {}
+        if not g.get("present") or g.get("phandle") is None or not g.get("reg"):
+            problems.append(f"{path}: missing (controller, phandle or reg)")
+            continue
+        ctl[path] = (g["phandle"], int(g["reg"][0][1], 16))
+
+    # Speaker SDZ (M0 and A1 drive it low): proven from the amplifier nodes.  The live J313 ADT
+    # (EXP2417 dump) declares the shared line once: function-reset = <&gpio 181> on the left amp
+    # only.  Rule: the union of AP-GPIO function pins over all amp nodes is exactly {sdz}, and at
+    # least one amp declares it; a second pin, another controller or no declaration fails.
+    sdz = contract["speakers"]["sdz_ap_gpio"]
+    if "/arm-io/gpio" in ctl:
+        ap_ph, ap_size = ctl["/arm-io/gpio"]
+        union, names = set(), {}
+        for amp in contract["speakers"]["amps"]:
+            child = _find_child(inv, amp["i2c_bus"], int(amp["addr"], 16))
+            if child is None:
+                problems.append(f"amp {amp['name']}: no node at {amp['i2c_bus']}@{amp['addr']}")
+                continue
+            pins = _gpio_pins(child, ap_ph)
+            names[amp["name"]] = pins
+            union |= set(pins)
+            for f in (child.get("functions") or {}).values():  # a GPIO function on another controller
+                if f.get("name") == "GPIO" and f.get("phandle") != ap_ph:
+                    problems.append(f"SDZ: amp {amp['name']} names a GPIO on controller {f.get('phandle')}, "
+                                    f"not /arm-io/gpio ({ap_ph})")
+        if union != {sdz}:
+            problems.append(f"SDZ: AP-GPIO pin(s) declared by the amp nodes {sorted(union)} != contract {sdz} "
+                            f"(per amp: {names})")
+        if sdz >= ap_size // 4:
+            problems.append(f"SDZ: pin {sdz} outside /arm-io/gpio ({hex(ap_size)} bytes)")
+
+    # Codec reset (A1 drives it high): the codec node's nub-GPIO pin.
+    hp = contract["headphone"]
+    want_rst = hp["codec_reset_nub_gpio"]
+    if "/arm-io/nub-gpio" in ctl:
+        nub_ph, nub_size = ctl["/arm-io/nub-gpio"]
+        bus = mm["codec_i2c"]["adt_path"].rsplit("/", 1)[-1]
+        codec = _find_child(inv, bus, int(hp["codec_i2c_addr"], 16))
+        if codec is None:
+            problems.append(f"codec reset: no codec node at {bus}@{hp['codec_i2c_addr']}")
+        else:
+            pins = _gpio_pins(codec, nub_ph)
+            if set(pins) != {want_rst}:
+                problems.append(f"codec reset: nub-GPIO pin(s) {sorted(pins)} != contract {want_rst} ({pins})")
+        if want_rst >= nub_size // 4:
+            problems.append(f"codec reset: pin {want_rst} outside /arm-io/nub-gpio ({hex(nub_size)} bytes)")
+
+    # Audio DART used only by ADMAC (and its parent SIO).
+    allowed = {mm["admac"]["adt_path"], contract["dma"]["dart"], "/arm-io/sio"}
+    others = [x for x in dart_users(inv) if x not in allowed]
     if others:
         problems.append(f"audio DART shared with: {others}")
     return problems
@@ -147,17 +326,28 @@ def compare(inv, contract):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--proxyclient", required=True, help="m1n1 proxyclient directory")
     ap.add_argument("--machine", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    from m1n1.setup import u, p  # noqa: F401  (live proxy session)
+    sys.path.insert(0, str(Path(args.proxyclient).resolve()))
+    # NOT m1n1.setup (its import writes the PMU panic counter); the census pattern instead.
+    from m1n1.proxy import UartInterface, M1N1Proxy  # noqa: E402
+    from m1n1.proxyutils import ProxyUtils, bootstrap_port  # noqa: E402
+    iface = UartInterface()
+    p = M1N1Proxy(iface, debug=False)
+    bootstrap_port(iface, p)
+    u = ProxyUtils(p)
     inv = collect(u, p)
+    inv["utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     contract = json.loads((ROOT / "config" / f"{args.machine}-audio.json").read_text())
     inv["verdict"] = compare(inv, contract)
-    Path(args.out).write_text(json.dumps(inv, indent=2))
+    data = json.dumps(inv, indent=1, sort_keys=True).encode()
+    Path(args.out).write_bytes(data)
     print("A0_MISMATCHES", len(inv["verdict"]))
     for line in inv["verdict"]:
         print("A0_MISMATCH", line)
+    print(f"A0_RECEIPT {args.out} sha256 {hashlib.sha256(data).hexdigest()}")
     print("A0_DONE")
 
 

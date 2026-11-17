@@ -191,6 +191,11 @@ def render_m1n1(c):
              f"#ifndef {guard}", f"#define {guard}", ""]
     lines += [f"#define HV_APPLE_AUDIO_{k} 0x{val:x}ULL" for k, val in v.items()]
     lines.append(f'#define HV_APPLE_AUDIO_TARGET_TYPE "{c["machine_id"].upper()}" /* ADT target-type gate */')
+    # The pins above are re-proven at run time from these ADT GPIO functions (refuse otherwise).
+    lines.append(f'#define HV_APPLE_AUDIO_SDZ_ADT_NODE "{c["speakers"]["sdz_adt_node"]}"')
+    lines.append(f'#define HV_APPLE_AUDIO_SDZ_ADT_FUNCTION "{c["speakers"]["sdz_adt_function"]}"')
+    lines.append(f'#define HV_APPLE_AUDIO_CODEC_ADT_NODE "{c["headphone"]["codec_adt_node"]}"')
+    lines.append(f'#define HV_APPLE_AUDIO_CODEC_RESET_ADT_FUNCTION "{c["headphone"]["codec_reset_adt_function"]}"')
     lines += ["", f"#endif /* {guard} */", ""]
     return "\n".join(lines)
 

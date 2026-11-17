@@ -101,7 +101,10 @@
     "hp_max_db_source": "Bring-up hearing-safety ceiling for the codec mixer (no ACX volume element yet; Windows applies its endpoint volume in software below this). Raise only with a volume element and a user decision.",
     "hsbias_ramp_ms": 250,
     "hsdet_timeout_ms": 500,
-    "hsbias_timing_source": "NOT FROM SOURCE: conservative bound. hs-bias-ramp-rate is SLOW (binding default, no DT override); its settling time is a named constant in the absent dt-bindings header (U-J2a). 250 ms is chosen above the longest plausible ramp (the slowest rate) so detection never starts on a rising bias; 500 ms bounds the polled HSDET auto-detect. Replace both with the header values when available."
+    "hsbias_timing_source": "NOT FROM SOURCE: conservative bound. hs-bias-ramp-rate is SLOW (binding default, no DT override); its settling time is a named constant in the absent dt-bindings header (U-J2a). 250 ms is chosen above the longest plausible ramp (the slowest rate) so detection never starts on a rising bias; 500 ms bounds the polled HSDET auto-detect. Replace both with the header values when available.",
+    "codec_adt_node": "/arm-io/i2c3/audio-codec-output",
+    "codec_reset_adt_function": "function-reset",
+    "codec_reset_adt_source": "Live J313 ADT (EXP2417 dump): codec function-reset = <&nub-gpio(AAPL,phandle 108) GPIO 11 1>."
   },
   "speakers": {
     "enabled": false,
@@ -174,7 +177,10 @@
           "vs_chan": 3
         }
       ]
-    }
+    },
+    "sdz_adt_node": "/arm-io/i2c1/audio-tas5770L-spkr-l",
+    "sdz_adt_function": "function-reset",
+    "sdz_adt_source": "Live J313 ADT (EXP2417 dump): left amp function-reset = <&gpio(AAPL,phandle 106) GPIO 181 0x10001>; the right amp node declares no GPIO (shared line declared once). m1n1 M0/A1 read this property at run time and refuse unless it names this pin on /arm-io/gpio."
   },
   "dma": {
     "dart": "/arm-io/dart-sio",

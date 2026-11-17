@@ -1,0 +1,93 @@
+{
+ "source": "extracted read-only from the live J313 ADT dump .local/experiments/EXP2417-wbt000c/private/adt-WBT000c-E.bin (2026-11-14) by a raw ADT parser; only audio GPIO facts kept",
+ "target_type": "J313",
+ "gpio_controllers": {
+  "/arm-io/gpio": {
+   "present": true,
+   "phandle": 106,
+   "reg": [
+    [
+     "0x3c100000",
+     "0x100000"
+    ]
+   ],
+   "reg_note": "raw /arm-io-relative"
+  },
+  "/arm-io/nub-gpio": {
+   "present": true,
+   "phandle": 108,
+   "reg": [
+    [
+     "0x3d1f0000",
+     "0x4000"
+    ]
+   ],
+   "reg_note": "raw /arm-io-relative"
+  }
+ },
+ "i2c_children": {
+  "i2c1": [
+   {
+    "path": "/arm-io/i2c1/audio-tas5770L-spkr-l",
+    "addr": 49,
+    "functions": {
+     "function-reset": {
+      "phandle": 106,
+      "name": "GPIO",
+      "args": [
+       181,
+       65537
+      ]
+     }
+    },
+    "interrupts": [
+     182,
+     1
+    ],
+    "interrupt_parent": 106
+   }
+  ],
+  "i2c3": [
+   {
+    "path": "/arm-io/i2c3/audio-codec-output",
+    "addr": 72,
+    "functions": {
+     "function-codecinput_master": {
+      "phandle": 247,
+      "name": "AUD1",
+      "args": [
+       1634742883
+      ]
+     },
+     "function-reset": {
+      "phandle": 108,
+      "name": "GPIO",
+      "args": [
+       11,
+       1
+      ]
+     },
+     "function-codecinput_active": {
+      "phandle": 236,
+      "name": "i2sR",
+      "args": [
+       1885957683
+      ]
+     }
+    },
+    "interrupts": [
+     183,
+     1
+    ],
+    "interrupt_parent": 106
+   },
+   {
+    "path": "/arm-io/i2c3/audio-tas5770L-spkr-r",
+    "addr": 52,
+    "functions": {},
+    "interrupts": [],
+    "interrupt_parent": null
+   }
+  ]
+ }
+}

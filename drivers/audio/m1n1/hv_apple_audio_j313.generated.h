@@ -24,5 +24,9 @@
 #define HV_APPLE_AUDIO_DMA_DART_STREAM 0x2ULL
 #define HV_APPLE_AUDIO_DMA_WINDOW_BYTES 0x100000ULL
 #define HV_APPLE_AUDIO_TARGET_TYPE "J313" /* ADT target-type gate */
+#define HV_APPLE_AUDIO_SDZ_ADT_NODE "/arm-io/i2c1/audio-tas5770L-spkr-l"
+#define HV_APPLE_AUDIO_SDZ_ADT_FUNCTION "function-reset"
+#define HV_APPLE_AUDIO_CODEC_ADT_NODE "/arm-io/i2c3/audio-codec-output"
+#define HV_APPLE_AUDIO_CODEC_RESET_ADT_FUNCTION "function-reset"
 
 #endif /* HV_APPLE_AUDIO_J313_GENERATED_H */
