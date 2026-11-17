@@ -337,6 +337,11 @@ static NTSTATUS CofuncExternalPath(ADMISSION_CONTEXT *Context,
       status = TopologyInterface->pfnUpdatePathSupportInfo(Topology, &updated);
   }
 
+  /* AcquirePinnedModeInfo returns the success-class MODE_NOT_PINNED when
+   * nothing is pinned; report plain success to the caller. */
+  if (NT_SUCCESS(status))
+    status = STATUS_SUCCESS;
+
 Exit:
   if (pinnedSource != NULL)
     sourceSetInterface->pfnReleaseModeInfo(sourceSet, pinnedSource);
@@ -430,9 +435,11 @@ NTSTATUS AdmissionDisplayExternalCommit(ADMISSION_CONTEXT *Context,
                                                      &targetSet, &targetSetInterface);
   if (NT_SUCCESS(status))
     status = targetSetInterface->pfnAcquirePinnedModeInfo(targetSet, &pinned);
+  /* STATUS_GRAPHICS_MODE_NOT_PINNED (0x401E0307) is a success-class
+   * status: an unpinned target mode must be tested on the pointer. */
   if (NT_SUCCESS(status) && pinned == NULL)
-    status = STATUS_GRAPHICS_MODE_NOT_PINNED;
-  if (NT_SUCCESS(status)) {
+    status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+  if (NT_SUCCESS(status) && pinned != NULL) {
     RtlZeroMemory(&mode, sizeof(mode));
     mode.Width = (ULONG)pinned->VideoSignalInfo.ActiveSize.cx;
     mode.Height = (ULONG)pinned->VideoSignalInfo.ActiveSize.cy;
@@ -643,6 +650,32 @@ static NTSTATUS InstanceStart(ADMISSION_CONTEXT *Context, ULONG Instance) {
   return STATUS_SUCCESS;
 }
 
+/* The queue runs synchronized with the ISR (as the panel's,
+ * DxgkCbSynchronizeExecution): the ISR consumes the same client's
+ * PresentPending and the pending address. */
+typedef struct _ADMISSION_INSTANCE_QUEUE {
+  struct _ADMISSION_DISPLAY_INSTANCE *Instance;
+  APPLE_AGX_U64 Offset;
+  ULONGLONG Address;
+  APPLE_AGX_SCANOUT_RESULT Result;
+} ADMISSION_INSTANCE_QUEUE;
+
+static KSYNCHRONIZE_ROUTINE InstanceQueueSynchronized;
+
+static BOOLEAN InstanceQueueSynchronized(PVOID SynchronizeContext) {
+  ADMISSION_INSTANCE_QUEUE *q = (ADMISSION_INSTANCE_QUEUE *)SynchronizeContext;
+  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+
+  if (q->Instance->Client.PresentPending) {
+    q->Result = AppleAgxScanoutBusy; /* one flip outstanding per instance */
+    return TRUE;
+  }
+  q->Result = AppleAgxScanoutQueuePresent(&q->Instance->Client, q->Offset, &sequence);
+  if (q->Result == AppleAgxScanoutOk)
+    q->Instance->PendingAddress = q->Address;
+  return TRUE;
+}
+
 /* SetVidPnSourceAddress of source k >= 1: one PRESENT on instance k with
  * the committed target mode's geometry (identity: source = target size). */
 NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
@@ -653,7 +686,6 @@ NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
   ADMISSION_SCANOUT_MEMORY_VIEW window;
   ADMISSION_DISPLAY_MODE mode;
   APPLE_AGX_U64 offset = 0ULL;
-  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
   ULONGLONG bytes;
   ULONG format;
   BOOLEAN committed;
@@ -696,8 +728,6 @@ NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
           (bytes + (APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL)) & ~(APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL),
           0ULL, &offset) != AppleAgxLocalSegmentAddressOk)
     return STATUS_INVALID_ADDRESS;
-  if (i->Client.PresentPending)
-    return STATUS_DEVICE_BUSY; /* one flip outstanding per instance */
   i->Client.PresentFormat = format;
   i->Client.PresentWidth = mode.Width;
   i->Client.PresentHeight = mode.Height;
@@ -705,9 +735,22 @@ NTSTATUS AdmissionDisplayExternalPresent(ADMISSION_CONTEXT *Context,
   i->Client.PresentSurfaceBytes = bytes;
   i->Client.PresentDestOrigin = 0u;
   i->Client.PresentDestSize = mode.Width | (mode.Height << 16);
-  if (AppleAgxScanoutQueuePresent(&i->Client, offset, &sequence) != AppleAgxScanoutOk)
-    return STATUS_DEVICE_HARDWARE_ERROR;
-  i->PendingAddress = (ULONGLONG)Args->PrimaryAddress.QuadPart;
+  {
+    ADMISSION_INSTANCE_QUEUE q;
+    BOOLEAN done = FALSE;
+    q.Instance = i;
+    q.Offset = offset;
+    q.Address = (ULONGLONG)Args->PrimaryAddress.QuadPart;
+    q.Result = AppleAgxScanoutTransportFailed;
+    status = Context->Interface.DxgkCbSynchronizeExecution(
+        Context->Interface.DeviceHandle, InstanceQueueSynchronized, &q, 0u, &done);
+    if (!NT_SUCCESS(status) || !done)
+      return STATUS_DEVICE_BUSY;
+    if (q.Result == AppleAgxScanoutBusy)
+      return STATUS_DEVICE_BUSY;
+    if (q.Result != AppleAgxScanoutOk)
+      return STATUS_DEVICE_HARDWARE_ERROR;
+  }
   return STATUS_SUCCESS;
 }
 
