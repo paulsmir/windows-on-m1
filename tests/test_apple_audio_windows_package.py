@@ -508,5 +508,32 @@ class AppleAudioInfInterfaceTests(unittest.TestCase):
         self.assertIn("[AppleAudio_Install.NT.Interfaces]", inf)
 
 
+class AppleAudioD0ReceiptTests(unittest.TestCase):
+    """H1s EXP2686: D0Entry failed (Code 10, KMDF's 0xC000009E) and the receipts could not name the step.
+    0.1.12.3 writes D0Step/D0Status before/after every D0Entry step, the controller read-back after AaI2cInit
+    and a per-transfer I2C trace; diagnostic only (no branch reads the values)."""
+
+    def test_d0_steps_present(self):
+        dev = (WIN / "src" / "device.c").read_text()
+        hp = (WIN / "src" / "headphone.c").read_text()
+        d0 = dev[dev.index("NTSTATUS AaEvtD0Entry("):dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled(")]
+        for step in ("400", "401", "402", "499"):
+            self.assertIn("AaD0Receipt(ctx, " + step, d0)
+        probe = hp[hp.index("NTSTATUS AaHeadphoneProbe("):hp.index("static NTSTATUS MixerRamp(")]
+        for step in ("410", "411", "412", "413", "420", "421", "422", "423"):
+            self.assertIn("AaD0Receipt(Ctx, " + step, probe)
+        i2c = (WIN / "src" / "i2c.c").read_text()
+        self.assertIn("AA_I2C_REG_REV_DIAG 0x28u", i2c)
+        self.assertEqual(i2c.count("I2cWaitDone(Ctx, t)"), 2)
+        inf = (WIN / "AppleAudio.inf").read_text()
+        self.assertIn("HKR,Parameters,D0Step,0x00010001,0", inf)
+
+    def test_diagnostics_do_not_steer(self):
+        # The receipt values are written, never read back into a decision.
+        for src in (WIN / "src").glob("*.c"):
+            text = src.read_text()
+            self.assertNotRegex(text, r"if\s*\([^)]*(I2cRegs|I2cTrace|DevId)\b", src.name)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,20 +37,32 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
 
     const struct aa_hp_codec_ops *c = Ctx->Codec;
 
+    /* D0 receipts (H1s EXP2686): each step records the I2C transfers so far; no decision reads them. */
     status = AaCodecRead(Ctx, c->devid_regs[0], &ab);
-    if (NT_SUCCESS(status))
+    AaD0Receipt(Ctx, 410, status);
+    if (NT_SUCCESS(status)) {
         status = AaCodecRead(Ctx, c->devid_regs[1], &cd);
-    if (NT_SUCCESS(status))
+        AaD0Receipt(Ctx, 411, status);
+    }
+    if (NT_SUCCESS(status)) {
         status = AaCodecRead(Ctx, c->devid_regs[2], &e);
+        Ctx->DevId = ((ULONG)ab << 16) | ((ULONG)cd << 8) | e;
+        AaD0Receipt(Ctx, 412, status);
+    }
     if (!NT_SUCCESS(status))
         return status;
-    if (c->device_id(ab, cd, e) != c->chip_id)
+    if (c->device_id(ab, cd, e) != c->chip_id) {
+        AaD0Receipt(Ctx, 413, STATUS_DEVICE_CONFIGURATION_ERROR);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     Ctx->CodecPresent = TRUE;
     /* Known state: global power on, blocks off, ASP format, headphone muted. */
     status = RunBuilt(Ctx, c->plan_init(&plan), &plan);
-    if (NT_SUCCESS(status))
+    AaD0Receipt(Ctx, 420, status);
+    if (NT_SUCCESS(status)) {
         status = AaHeadphoneMixerMute(Ctx); /* do not rely on the reset default (warm reboot) */
+        AaD0Receipt(Ctx, 421, status);
+    }
     if (!NT_SUCCESS(status))
         return status;
     /* Tip-sense plug detection (machine table ts_inv), then the initial state
@@ -59,8 +71,11 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (AaModelHsDetectAllowed(&Ctx->Model))
         Ctx->HeadsetMic = FALSE;
     status = RunBuilt(Ctx, c->plan_jack_init(Ctx->Machine->hp_codec.ts_inv, &plan), &plan);
-    if (NT_SUCCESS(status))
+    AaD0Receipt(Ctx, 422, status);
+    if (NT_SUCCESS(status)) {
         (VOID)JackUpdateLocked(Ctx); /* PROBE runs under LinkLock: lock-held variant */
+        AaD0Receipt(Ctx, 423, STATUS_SUCCESS);
+    }
     return status;
 }
 

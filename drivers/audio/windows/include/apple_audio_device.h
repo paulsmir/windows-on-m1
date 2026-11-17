@@ -89,6 +89,17 @@ typedef struct _AA_STREAM_STATE {
     ACXSTREAM Stream;
 } AA_STREAM_STATE;
 
+/* One polled I2C transfer as seen by the controller (D0 diagnostics). */
+#define AA_I2C_TRACE_N 12u
+typedef struct _AA_I2C_TRACE {
+    ULONG Op;          /* bit 0 read, bits 7:1 address, bits 15:8 register (read) or first byte (write), bits 23:16 length */
+    ULONG SmstaBefore; /* SMSTA after the clear write, before the TX words (stuck XIP/JAM survive the clear) */
+    ULONG SmstaAfter;  /* SMSTA at the end of the wait (before it is written back) */
+    ULONG WaitUs;      /* elapsed wait, interrupt-time based */
+    LONG Status;       /* NTSTATUS of the transfer */
+    ULONG Rx;          /* first MRXFIFO word read (reads), else 0 */
+} AA_I2C_TRACE;
+
 typedef struct _AA_DEVICE_CONTEXT {
     WDFDEVICE Device;
     const struct aa_machine *Machine;      /* NULL until PrepareHardware */
@@ -119,6 +130,12 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONG LinkUsers;          /* bit per enum aa_rt_dir (logical; kept across Dx) */
     struct aa_dev_model Model; /* the only stream/power/DMA state (LinkLock) */
     ULONG ModelEventCount[AA_ME_COUNT]; /* receipt ModelEvents (accepted events, LinkLock) */
+    /* D0 diagnostics (H1s EXP2686: Code 10 / 0xC000009E from D0Entry, cause not named).  Written by
+     * AaD0Receipt only; no decision reads them. */
+    ULONG I2cRegs[5];                     /* after AaI2cInit: CTL, SMSTA, IMASK, REV (0x28), XFSTA (0x0c) */
+    AA_I2C_TRACE I2cTrace[AA_I2C_TRACE_N]; /* the first AA_I2C_TRACE_N transfers since AaI2cTraceReset */
+    ULONG I2cTraceCount;
+    ULONG DevId;                          /* DEVID bytes AB<<16 | CD<<8 | E as read (0 until read) */
     volatile LONG CleanupDeferred;      /* receipt CleanupDeferred: cleanups that ran above PASSIVE */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
     BOOLEAN JackPollEnabled;
@@ -180,6 +197,12 @@ NTSTATUS AaCodecWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ USHORT Reg, _In_ UCHAR V
 
 /* i2c.c */
 NTSTATUS AaI2cInit(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaI2cTraceReset(_In_ PAA_DEVICE_CONTEXT Ctx);
+/* D0 receipt under Services\AppleAudio\Parameters: D0Step, D0Status, I2cRegs, I2cTrace, DevId.  Steps:
+ * 400 D0Entry entered, 401 AaI2cInit done (+ register read-back), 402 model D0_ENTRY submitted, 410/411/412
+ * DEVID AB/CD/E read, 413 DEVID compared, 420 init plan, 421 mixer mute, 422 jack init, 423 jack read,
+ * 499 D0Entry returned success.  Diagnostic only. */
+VOID AaD0Receipt(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Step, _In_ NTSTATUS Status);
 NTSTATUS AaI2cWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_reads_(Len) const UCHAR *Data,
                     _In_ ULONG Len);
 NTSTATUS AaI2cReadReg(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_ UCHAR Reg,
