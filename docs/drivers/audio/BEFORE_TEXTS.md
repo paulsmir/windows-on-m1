@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -277,6 +277,59 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - Wi-Fi profile gate as in EXP2648.
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
+
+## AUDIO-H1s-2 — start with the I2C controller enabled, unattended (rev 18h)
+- Same boot as H1s/H1d (m1n1 e0b245a2 + Mu MUAUD004). Package **0.1.12.4** `drv-audio-pkg-9d879e5b` (audio/h1-pkg
+  9d879e5b = 0.1.12.3 + CTL_EN for I2C REV >= 6 only): sys cf98caf844484ac69ada0b2fa1b48244a04fb087d8a408499c09e6078833c074,
+  inf d670e863a0803c7b6be3da869c480d73e6b21009fcedff7044a05bc43e4ba708, cat 8a7168bd321a50a526c35add6b3c5817337b253cca63087239409b7c3b5d9e06
+  (FileVersion 0.1.12.4, signer 35F48BAE); addpath-gate.ps1 b0126eb3..., d0-receipt-decode.ps1 211bb8a5... in the same directory.
+- Why: EXP2691 I2C3 REV 6, CTL read back 0x10f after our 0x70f, first transfer no XEN after 104 ms. Linux
+  i2c-pasemi-core.c pasemi_reset sets CTL_EN (BIT(11)) when REG_REV >= 6; 0.1.12.3 never did. Bits 10/9 (CTL_MRR/
+  CTL_MTR, m1n1 i2c.c CLEAR_RX/CLEAR_TX) are self-clearing FIFO resets, so 0x10f = UJM + divider 15 held: the block
+  was powered, clocked and writable; only EN was missing.
+- Steps: (0) gate (one run per boot) -> GATE_PASS; (1) if `ACPI\APPL0006\0` is disabled: `Enable-PnpDevice -InstanceId
+  'ACPI\APPL0006\0' -Confirm:$false` (pnputil /enable-device is not supported on the guest); (2) `pnputil /add-driver
+  AppleAudio.inf /install`; (3) wait 30 s; `d0-receipt-decode.ps1`, device evidence, MMDevices, IRQSTAT, HV log, Wi-Fi
+  trap flags (EXP2689: the audio start triggers a PCI re-probe that traps the Wi-Fi firmware until the HV fix; record,
+  not an audio verdict); (4) remove as H1s section 4.
+- **Expected:**
+  - ADDSTEP 301 / 0; **D0STEP 499 / D0STATUS 0**; **DEVID 0x0042A83x** (AB 0x42, CD 0xA8, E 0x3x: Cs42l83DeviceId =
+    AB<<12 | CD<<4 | E>>4 = CS42L83_CHIP_ID 0x42A83, x = revision); I2cRegsInit CTL reads 0x0000090f (EN + UJM + 15,
+    the strobes self-clear; HYP from the 0x10f read-back), REV 6.
+  - I2cTrace: transfer 0 WRITE 0x48 b0 0x00 len 2 (page 0x10), then READ 0x48 reg 0x01/0x02/0x03 len 1, each with
+    smsta_after bit 27 (XEN) set and none of bits 21-25 / 6, wait well under 1 ms (3-4 bytes at 100 kHz ~0.3-0.4 ms),
+    rx bit 8 clear (0x42, 0xa8, 0x3x). Then the init/mute/jack transfers (12 recorded).
+  - Device started; ModelEvents PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 1, no stream event; dart_on 0.
+  - Endpoints "Headphones" and "Headset Microphone" present, MMDevices DeviceState **0x8 UNPLUGGED** both.
+  - IRQSTAT v963 0, v964 0 (v964 is not connected: polled I2C); no PACED/STORM, no DART/SError/HV line; no sound.
+- **Failure split:**
+  - 410 / 0xC00000B5 no XEN again: EN not effective (record CTL/REV) - stop the series, m1n1 read-only print next;
+  - 410-412 / 0xC0000186 with MTN: NACK at 0x48 (codec reset/supply); with MTA/MTO/JAM: pins not in the I2C
+    function (AP GPIO 72/73) - platform layer, not the driver;
+  - 413 / 0xC0000182: DEVID read but not CS42L83 (record DEVID);
+  - 420 / 421 / 422 / 423 with a status: that plan's write failed (init, mute, jack init, jack read) - record the
+    transfer that failed;
+  - D0STEP 499 but no endpoint: W17 refuted; any endpoint ACTIVE with nothing plugged: inverted tip sense ->
+    disable + remove at once.
+  - Stop at once (bugcheck, hang, HV line, v963/v964 > 0): as H1s.
+- **First codec writes on hardware (no-DMA / no-analog argument for what now executes):**
+  - Writes, all to address 0x48 only (machine table; each transfer's address is in I2cTrace): page selects; PWR_CTL1
+    read-modify-write mask 0xfd -> 0xfc (global power on, every block powered down: ADC, mic, ASP in/out, HP, DAC);
+    ASP_CLK_CFG and ASP_FRM_CFG format fields (no SCLK/LRCK runs: MCA is never configured without a stream); HP_CTL
+    mute A+B; MIXER_CHA/CHB_VOL = 0x3f (mute); jack init (MISC_DET_CTL detect mode 0, MIC_DET_CTL1, HS_CLAMP_DISABLE,
+    TSENSE_CTL TS_INV, TIPSENSE_CTL with ts_inv 1). Then the 500 ms jack poll: one read of TSRS_PLUG_STATUS. On a
+    (real or misread) plug: headset detection = HSBIAS 2.7 V on the mic ring, HSDET auto, poll <= 500 ms, bias off
+    when no mic.
+  - DMA: none - DART, ADMAC and MCA are touched only by stream actions (section H1s 2); unchanged by 0.1.12.4.
+  - Worst case of a wrong codec write: a read-modify-write lands a bit in the wrong codec register, e.g. powers the
+    HP driver or DAC up. With no ASP clock and no data the DAC has nothing to play; the HP output could at most step
+    its DC level (a click) on an empty jack: not audible with nothing plugged. HSBIAS on an empty mic ring: harmless.
+    The codec keeps a wrong state until the next init (every D0Entry rewrites these registers) or a reset.
+  - Speakers: their amplifiers are TAS5770 at 0x34 (I2C3) and 0x31 (I2C1), held in hardware shutdown by SDZ (AP GPIO
+    181 low, m1n1, M0 EXP2656); the driver never addresses them (one constant codec address) and the speaker link
+    (MCA ports 0/1) is never configured. A misaddressed write would reach a part held in shutdown.
+  - Statement: nothing can be audible in this run. The one realistic wrong outcome is a codec register state that the
+    next H1 run (with the operator) must re-read: the sheet for H1 starts with the D0 receipts.
 
 ## AUDIO-H1d — D0Entry diagnosis, unattended (rev 18g)
 - Same boot and steps as H1s (e0b245a2 + MUAUD004; gate first, **one gate run per boot**), package **0.1.12.3**
