@@ -555,7 +555,7 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h
 --- MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	1970-01-01 01:00:00
 +++ MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	2026-11-17 15:46:34
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,765 @@
 +/*
 + * Apple ISP camera host protocol, portable C11 and portable across Apple SoCs.
 + *
@@ -892,6 +892,11 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 +};
 +#define AISP_DAPF_WRITES_PER_ENTRY   4u
 +int aisp_dapf_plan(const struct aisp_dapf *d, struct aisp_dapf_write *w, uint32_t cap, uint32_t *n);
++/* Cross-check against the ICFG contract of the same boot (cross-review F4):
++ * entry 0 must be exactly firmware segment 0 (text), and no entry may reach
++ * into memory the guest owns (identity RAM or the low window's backing).
++ * AISP_E_STATE: entry 0 differs; AISP_E_RANGE: an entry overlaps guest RAM. */
++int aisp_dapf_check_machine(const struct aisp_dapf *d, const struct aisp_machine *m);
 +/* Read-back check of one slot after the plan ran: r0 (+0x00, low byte),
 + * r4, start, end must equal the entry. */
 +bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,

@@ -334,6 +334,11 @@ struct aisp_dapf_write {
 };
 #define AISP_DAPF_WRITES_PER_ENTRY   4u
 int aisp_dapf_plan(const struct aisp_dapf *d, struct aisp_dapf_write *w, uint32_t cap, uint32_t *n);
+/* Cross-check against the ICFG contract of the same boot (cross-review F4):
+ * entry 0 must be exactly firmware segment 0 (text), and no entry may reach
+ * into memory the guest owns (identity RAM or the low window's backing).
+ * AISP_E_STATE: entry 0 differs; AISP_E_RANGE: an entry overlaps guest RAM. */
+int aisp_dapf_check_machine(const struct aisp_dapf *d, const struct aisp_machine *m);
 /* Read-back check of one slot after the plan ran: r0 (+0x00, low byte),
  * r4, start, end must equal the entry. */
 bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,

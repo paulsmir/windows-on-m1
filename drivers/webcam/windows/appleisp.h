@@ -153,9 +153,12 @@ typedef struct _AISP_DEVICE {
     /* ISP DART address filter (DAPF.md option A): this boot's entries (IDAP),
      * programmed after every power-up, before the DART and the ASC. */
     struct aisp_dapf Dapf;
-    ULONG DapfError;          /* receipt: decode rc / status, then 0x100 + slot of a read-back mismatch */
+    ULONG DapfError;          /* receipt: decode rc / status; 0x200 - rc for the ICFG cross-check;
+                               * 0x100 + first slot whose read-back differs */
     ULONG DapfProgrammed;     /* receipt: boots that programmed and verified the filter */
-    ULONG DapfReadback[2][6]; /* receipt: slots 0-1 after programming: r0, r4, start lo/hi, end lo/hi */
+    ULONG DapfReadback[AISP_IDAP_CAPACITY][6]; /* receipt: every slot after programming: r0, r4,
+                                                * start lo/hi, end lo/hi (cross-review F1) */
+    ULONG ParentPowerRefusals; /* receipt: power-ups refused because ps_isp_sys was off (F3) */
 #if AISP_DIAG
     struct aisp_diag Diag;    /* core snapshot at the failing boot step */
     ULONG64 DiagBootStart;    /* KeQueryInterruptTime at the boot start (100 ns) */
@@ -189,6 +192,8 @@ NTSTATUS AispHwMapWindows(PAISP_DEVICE Dev);
 VOID AispHwUnmapWindows(PAISP_DEVICE Dev);
 VOID AispHwInitOps(PAISP_DEVICE Dev);
 NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
+/* PASSIVE.  STATUS_SUCCESS when Mu's PSTA reports ps_isp_sys active. */
+NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);
