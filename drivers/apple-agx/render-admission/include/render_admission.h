@@ -84,6 +84,7 @@ static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
 #include "mpo_contract.h"
 #include "mpo_layers.h"
 #include "mpo_hold.h"
+#include "display_targets.h"
 
 #define ADMISSION_POOL_TAG 'mRGA'
 #define ADMISSION_DMA_BUFFER_SIZE 0x50000u
@@ -984,6 +985,11 @@ typedef struct _ADMISSION_CONTEXT {
   /* rc106: D3DKMDT_VPPS_* transform of the committed source to the panel. */
   ULONG CommittedScaling;
   ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
+  /* TBX-S2a: display targets (Wom1ExternalDisplays) and the m1n1 broker
+   * instance pages; one target and no pages by default. */
+  ADMISSION_DISPLAY_TARGETS DisplayTargets;
+  volatile UCHAR *DisplayInstancePages;
+  KSPIN_LOCK DisplayTargetsLock;
   volatile LONG SourceAddressStage;
   volatile LONG SourceAddressStatus;
   volatile LONG SourceAddressReceiptState;
@@ -2669,6 +2675,19 @@ NTSTATUS AdmissionScanoutStop(_Inout_ ADMISSION_CONTEXT *Context);
 /* D3D-FS1: TRUE for A8R8G8B8, and for A8B8G8R8 when the hypervisor scans
  * out RGBA8888 (APPLE_AGX_SCANOUT_CAP_RGBA8888). */
 /* rc110 receipt: the qualified broker's ABI version and capabilities. */
+/* TBX-S2a (display_targets_windows.c). */
+VOID AdmissionDisplayTargetsStart(_In_ ADMISSION_CONTEXT *Context, _Out_ ULONG *Sources,
+                                  _Out_ ULONG *Children);
+VOID AdmissionDisplayTargetsStop(_In_ ADMISSION_CONTEXT *Context);
+NTSTATUS AdmissionDisplayTargetsChildRelations(_In_ ADMISSION_CONTEXT *Context,
+                                               _Out_writes_bytes_(Size) PDXGK_CHILD_DESCRIPTOR Children,
+                                               _In_ ULONG Size);
+NTSTATUS AdmissionDisplayTargetsChildStatus(_In_ ADMISSION_CONTEXT *Context,
+                                            _Inout_ PDXGK_CHILD_STATUS ChildStatus);
+NTSTATUS AdmissionDisplayTargetsDescriptor(_In_ ADMISSION_CONTEXT *Context, _In_ ULONG ChildUid,
+                                           _Inout_ PDXGK_DEVICE_DESCRIPTOR Descriptor);
+VOID AdmissionDisplayTargetsHotplug(_In_ ADMISSION_CONTEXT *Context);
+
 VOID AdmissionScanoutBrokerInfo(_In_ ADMISSION_CONTEXT *Context,
                                 _Out_ ULONG *AbiVersion,
                                 _Out_ ULONG *Capabilities);

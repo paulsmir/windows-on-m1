@@ -211,8 +211,11 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         ):
             self.assertIn(token, header)
 
-        self.assertIn("*NumberOfVideoPresentSources = 1", lifecycle)
-        self.assertIn("*NumberOfChildren = 1", lifecycle)
+        # TBX-S2a: counts from the display-target table; 1 and 1 unless
+        # Wom1ExternalDisplays and broker instances (display_targets_test).
+        self.assertIn(
+            "AdmissionDisplayTargetsStart(context, NumberOfVideoPresentSources, NumberOfChildren)",
+            lifecycle)
         self.assertIn("DxgkCbGetDeviceInformation", lifecycle)
         self.assertIn("DxgkCbAcquirePostDisplayOwnership", lifecycle)
         self.assertIn("AppleAgxPostDisplayRoute(", lifecycle)
@@ -315,13 +318,23 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
             self.assertIn(callback, display)
 
         self.assertNotIn("AdmissionDdiQueryChildRelations", lifecycle)
-        self.assertIn("ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR)", display)
-        self.assertIn("ChildDeviceType = TypeVideoOutput", display)
-        self.assertIn("HpdAwarenessInterruptible", display)
-        self.assertIn("D3DKMDT_VOT_INTERNAL", display)
-        self.assertIn("StatusConnection", display)
-        self.assertIn("HotPlug.Connected = TRUE", display)
-        self.assertIn("STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED", display)
+        # TBX-S2a: the child DDIs consult the display-target table; child 0
+        # keeps the fixed-panel descriptor, and the table's default (switch
+        # off, one broker instance) is one child (display_targets_test).
+        targets = self.read("src/display_targets_windows.c")
+        table = self.read("src/display_targets.c")
+        self.assertIn("ChildRelationsSize < (context->DisplayTargets.Count + 1u) *", display)
+        self.assertIn("AdmissionDisplayTargetsChildRelations(", display)
+        self.assertIn("AdmissionDisplayTargetsChildStatus(", display)
+        self.assertIn("AdmissionDisplayTargetsDescriptor(", display)
+        self.assertIn("ChildDeviceType = TypeVideoOutput", targets)
+        self.assertIn("HpdAwarenessInterruptible", targets)
+        self.assertIn("D3DKMDT_VOT_INTERNAL", targets)
+        self.assertIn("StatusConnection", targets)
+        self.assertIn("HotPlug.Connected =", targets)
+        self.assertIn("STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED", targets)
+        self.assertIn("Targets->Count = 1u;", table)
+        self.assertIn("Targets->Target[0].Connected = 1u;", table)
         # Native signal geometry/frequencies are exercised by the production
         # helper test in test_apple_agx_render_timing.py.
         self.assertIn("D3DKMDT_MP_PREFERRED", display)
