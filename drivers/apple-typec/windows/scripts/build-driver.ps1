@@ -1,5 +1,6 @@
 param([string]$VisualStudioRoot,
-      [string]$WdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10")
+      [string]$WdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
+      [switch]$CodeAnalysis)
 # Same procedure as drivers/storage/appleans/windows/build-offline.ps1: pinned installed
 # WDK 10.0.26100.0, an existing VS ARM64 kernel-mode toolset, no Directory.Build.props.
 $ErrorActionPreference = 'Stop'
@@ -20,8 +21,13 @@ if ([string]::IsNullOrWhiteSpace($VisualStudioRoot)) {
 }
 $msbuild = Join-Path $VisualStudioRoot 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 Write-Host "MSBuild: $msbuild"
+$analysis = @()
+if ($CodeAnalysis) {
+    # WDK code analysis (/analyze with the driver rule set); /WX keeps its warnings fatal.
+    $analysis = @('/p:RunCodeAnalysis=true', '/p:CodeAnalysisTreatWarningsAsErrors=true')
+}
 $wdkProperty = '/p:WDKContentRoot=' + $WdkRoot.Replace('\','/').TrimEnd('/') + '/'
 & $msbuild (Join-Path $root 'AppleTypeCPort.vcxproj') /m:1 /t:Rebuild `
     /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off $wdkProperty /p:WDKBuildFolder=10.0.26100.0 `
-    /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false
+    /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false @analysis
 exit $LASTEXITCODE
