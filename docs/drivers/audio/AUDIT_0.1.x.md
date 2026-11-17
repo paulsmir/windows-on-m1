@@ -119,3 +119,57 @@ the stream's handle", FreeRtPackets "might happen after the driver processes the
 callback". The docs do not say whether ACX pauses/releases streams before D0Exit; 0.1.7.0 is correct
 either way (state kept and restored, or already released and untouched). First hardware check of
 this contract: a sleep/resume sheet (H3) after H2.
+
+## Addendum 2: re-review of 0.1.7.0 -> stream/power state machine, 0.1.8.0 (8d19547e)
+The re-review found 5 new plausible defects (N1-N5), all in the power/ownership code that the
+0.1.7.0 fixes had added as flags. All five verified. Instead of more flags, 0.1.8.0 replaces the
+per-stream flags (Prepared, ResumeRunning, LinkSuspended) with one state machine per direction,
+`common/apple_audio_stream_fsm.[ch]`, tested exhaustively on the host; the driver glue only executes
+the actions it returns, under LinkLock.
+
+State per direction: `acx` STOP/PAUSE/RUN, `power` DX/D0_NOIRQ/D0, `faulted`, `owned`; hardware `hw`
+OFF/PREPARED/STREAMING.
+
+**desired(hw)** = OFF if acx == STOP or power == DX; STREAMING if acx == RUN and power == D0 and not
+faulted; PREPARED otherwise. Actions move one edge at a time: PREPARE (OFF→PREPARED), START
+(PREPARED→STREAMING: SERDES arm, DMA, SERDES run, render ramp from mute), STOP (render mixer mute
+first, SERDES/DMA stop), UNPREPARE (direction power down + link release).
+
+| Event | Logical effect | Refused when |
+|---|---|---|
+| ACX CreateStream | owned = 1 | already owned (STATUS_DEVICE_BUSY) |
+| ACX PrepareHardware | acx = PAUSE, faulted = 0; packet counter reset | not owned, or acx != STOP; capture: no headset mic |
+| ACX Run | acx = RUN, faulted = 0 (idempotent). A failed Run is followed by Pause (ACX stays in PAUSE) | acx == STOP |
+| ACX Pause | RUN → PAUSE | — |
+| ACX ReleaseHardware | acx = STOP, faulted = 0 (slot stays owned) | — |
+| ACXSTREAM cleanup | acx = STOP, owned = 0; buffers freed if this stream still holds the token | — |
+| D0Entry | power = D0_NOIRQ (re-prepare what ACX still holds; no start) | — |
+| D0EntryPostInterruptsEnabled | power = D0 (streams in RUN start now) | — |
+| D0ExitPreInterruptsDisabled | D0 → D0_NOIRQ (running streams stop, muted, while the IRQ still works) | — |
+| D0Exit (and ReleaseHardware) | power = DX, faulted = 0 (hardware off; acx kept for the ACX restore) | — |
+| ADMAC error | faulted = 1 if streaming (STOP action: muted; stays stopped until a Run or a power cycle) | — |
+| Jack change | not an FSM event: headset detection may run only while capture is acx STOP and hw OFF | — |
+
+Action failures: PREPARE failed → acx = STOP (refused); START failed → faulted; STOP/UNPREPARE always
+advance (teardown never sticks).
+
+Host test `TestStreamFsm`: breadth-first over every reachable settled state (exactly 16) × every
+event × every action-failure pattern. Checked on every step: an action only from its legal hw edge;
+START only with acx RUN, power D0 and no fault; settled hw == desired; nothing prepared or streaming
+in DX or with acx STOP; Release and D0Exit reach OFF from every state even if every action fails;
+refused events change nothing. Plus the named sequences for N1, N2, N4, N5 and the failed-Run rule.
+
+| # | Re-review finding | Fix in 0.1.8.0 | Test |
+|---|---|---|---|
+| N1 | Resume restarted streams inside D0Entry, before the ADMAC interrupt is connected | START exists only with power == D0, set by EvtDeviceD0EntryPostInterruptsEnabled; streams stop in D0ExitPreInterruptsDisabled | FSM invariant + source rule |
+| N2 | Run not idempotent | Run of a streaming stream produces no action | FSM sequence |
+| N3 | Ownership depended on FreeRtPackets running before cleanup | owner tokens in the stream context; whichever runs first frees once; cleanup above PASSIVE_LEVEL is deferred to a work item | source rule |
+| N4 | Fault work item raced Run on the mixer; not flushed | the fault is an FSM event taken under LinkLock before every other event; work item flushed in D0Exit and ReleaseHardware | source rule |
+| N5 | Headset detection ran with capture prepared but paused | `AaFsmHsDetectAllowed` (capture acx STOP and hw OFF); the last detection is kept otherwise | FSM + source rule |
+
+Also fixed on the way: after a ReleaseHardware/PrepareHardware cycle with a stream still open, the
+packets are mapped again (`AaDartResume`), since the tables were freed.
+
+Residual, to check on hardware (sleep/resume sheet): whether the codec keeps headset bias across Dx
+when capture stays prepared (detection is not re-run then); whether ACX deletes streams at
+PASSIVE_LEVEL (the deferred path covers the other case).
