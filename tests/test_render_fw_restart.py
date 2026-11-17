@@ -12,6 +12,10 @@ WHAT REAL BUG OR INVARIANT WILL EACH TEST CATCH?
   (TDR-RESTART-U4-U8-SOURCES.md A.5). A warm boot that sent ACTIVATE could
   never publish its roots; one that ignored the STATE would hide a real
   refusal on the first boot; a PREPARE would make every process record STALE.
+  The read-only QUERY_ARENA the warm publish sends instead is refused with
+  OWNERSHIP while any context-0 leaf of the old graph is still mapped in the
+  command arena (bench m1n1 54c329a4, hv_agx_retained_root.c:442-470): the
+  publish depends on the stop's retire and must fail at that first command.
 - stop primitives: the ISR may lose the runtime only after the ASC stop is
   proven (the stop conversation's replies come through its ring), and a
   restart must not clear RUN on a firmware that did not acknowledge.
@@ -128,7 +132,10 @@ typedef struct {
  * ACTIVATE re-initialises GPUVA v5; every response carries flags, epoch,
  * root and the system page. */
 #define HV_STATE 1u
+#define HV_OWNERSHIP 4u
 static struct {
+  /* leaves: context-0 leaves mapped in the command arena (the graph's). */
+  unsigned leaves;
   int prepared, active, prefix_changed;
   unsigned long long epoch, next_epoch, report_epoch;
   unsigned count[16], v5_inits;
@@ -169,7 +176,12 @@ static void AdmissionRetainedWrite32(void *c, unsigned int offset, unsigned int 
     if (hv.prepared && !hv.active && q.Epoch == hv.epoch) { hv.active = 1; ++hv.v5_inits; status = 0u; }
     break;
   case AGX_RR_QUERY_ARENA:
-    if (q.Epoch == hv.epoch && q.Va == AGX_RR_ARENA_COMMAND) {
+    /* hv_agx_retained_query_arena (bench m1n1 54c329a4,
+     * hv_agx_retained_root.c:442-470): an arena with any mapped leaf is
+     * never advertised; the answer is OWNERSHIP. */
+    if (q.Epoch == hv.epoch && q.Va == AGX_RR_ARENA_COMMAND && hv.leaves != 0u) {
+      status = HV_OWNERSHIP;
+    } else if (q.Epoch == hv.epoch && q.Va == AGX_RR_ARENA_COMMAND) {
       r->ArenaVersion = AGX_RR_ARENA_VERSION; r->ArenaClass = AGX_RR_ARENA_COMMAND;
       r->ArenaVa = AGX_RR_COMMAND_ARENA_VA; r->ArenaBytes = AGX_RR_COMMAND_ARENA_BYTES;
       status = 0u;
@@ -197,11 +209,22 @@ static unsigned char AdmissionRetainedPublishGraph(ADMISSION_PLATFORM_RUNTIME *r
     unsigned long long SystemVa, unsigned long long SystemBytes) {
   (void)runtime;
   assert(SystemBytes == 0x4000ULL);
+  /* The real body queries the command arena first (AdmissionRetainedQueryArena). */
+  assert(hv.leaves == 0u);
   graph_system_va = SystemVa;
   ++graph_publishes;
-  return graph_publish_fails ? 0 : 1;
+  if (graph_publish_fails) return 0;
+  hv.leaves += 3u; /* AppleAgxContext0BrokerMap of the graph */
+  return 1;
 }
-static int AppleAgxContext0BrokerRetire(void *lease) { (void)lease; return AppleAgxContext0Ok; }
+/* UNMAP + VERIFY_ABSENT of every leaf; retire_skipped models a stop path
+ * that did not reach it. */
+static int retire_skipped;
+static int AppleAgxContext0BrokerRetire(void *lease) {
+  (void)lease;
+  if (!retire_skipped) hv.leaves = 0u;
+  return AppleAgxContext0Ok;
+}
 static void AdmissionRecordContext0Inventory(ADMISSION_CONTEXT *a, int stage, int result, void *lease) {
   (void)a; (void)stage; (void)result; (void)lease;
 }
@@ -246,6 +269,30 @@ int main(void) {
   rt.Handoff.Locked = 0; rt.Rtkit.Running = 0;
   rt.FwRestartActive = 1;
   rt.Initdata.InitdataVirtualAddress = 0xffffffa000208000ULL;
+
+  /* The warm publish depends on the stop having retired the old graph's
+   * context-0 leaves: with one left in the command arena the broker answers
+   * QUERY_ARENA with OWNERSHIP. That must end the publish at its first
+   * command, before any part of the new graph is published, and it must
+   * not be mistaken for a missing ACTIVATE. */
+  assert(hv.leaves == 3u);
+  retire_skipped = 1;
+  assert(AdmissionFirmwareUnpublishUat(&rt));
+  assert(AdmissionFirmwareRevalidateUat(&rt, 1000ULL, &again, &initdata));
+  rt.Handoff.Locked = 1; rt.Rtkit.Running = 1;
+  assert(!AdmissionFirmwarePublishUat(&rt, &again));
+  assert(graph_publishes == 1u && !rt.FwRestartWarmPublished && hv.leaves == 3u);
+  assert(hv.count[AGX_RR_QUERY_ARENA] == 1u && hv.count[AGX_RR_ACTIVATE] == 1u &&
+         hv.count[AGX_RR_PREPARE] == 1u && hv.v5_inits == 1u);
+  assert(rt.FwRestartRetainedMask == 1u << AGX_RR_QUERY_ARENA);
+  assert(rt.FwRestartRetainedFlags == 0u && rt.FwRestartEpochSeen == 0ULL);
+  /* The roots are unpublished only with the CPU stopped. */
+  retire_skipped = 0;
+  assert(!AdmissionFirmwareUnpublishUat(&rt) && hv.leaves == 3u);
+  rt.Handoff.Locked = 0; rt.Rtkit.Running = 0;
+  assert(AdmissionFirmwareUnpublishUat(&rt) && hv.leaves == 0u);
+  hv.count[AGX_RR_QUERY_ARENA] = 0u; rt.FwRestartRetainedMask = 0u;
+
   before = commands();
   assert(AdmissionFirmwareRevalidateUat(&rt, 1000ULL, &again, &initdata));
   assert(commands() == before); /* no PREPARE, no command at all */
@@ -264,6 +311,7 @@ int main(void) {
   /* Fail closed: a firmware that rewrote its TTBR1 prefix, a broker under
    * another epoch, a failed graph publish, a publish without the handoff lock. */
   rt.FwRestartWarmPublished = FALSE;
+  hv.leaves = 0u; /* each case below starts from a retired graph */
   hv.prefix_changed = 1;
   assert(!AdmissionFirmwarePublishUat(&rt, &again) && graph_publishes == 2u);
   hv.prefix_changed = 0; hv.report_epoch = rt.RetainedEpoch + 1ULL;
@@ -894,7 +942,8 @@ class WarmPublish(unittest.TestCase):
             "AdmissionRetainedExchange", "AdmissionRetainedCommand",
             "AdmissionRetainedActivate", "AdmissionRetainedRepublishWarm",
             "AdmissionFirmwareCreateUat", "AdmissionFirmwareDestroyUat",
-            "AdmissionFirmwareRevalidateUat", "AdmissionFirmwarePublishUat")),
+            "AdmissionFirmwareRevalidateUat", "AdmissionFirmwarePublishUat",
+            "AdmissionFirmwareUnpublishUat")),
             includes=(SHARED / "include",))
 
     def test_the_graph_publish_is_one_function_for_both_paths(self):
