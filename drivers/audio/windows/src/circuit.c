@@ -25,6 +25,9 @@ static const GUID g_KsSpecifierWfx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX
 static const GUID g_KsCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
 static const GUID g_KsNodeHeadphones = {STATIC_KSNODETYPE_HEADPHONES};
 static const GUID g_KsNodeMicrophone = {STATIC_KSNODETYPE_MICROPHONE};
+/* Circuit component ids (AcxCircuitInitSetComponentId, as the ACX AudioCodec sample sets them). */
+static const GUID g_AaRenderComponent = {0xc69eb5a4, 0x7d16, 0x417c, {0xb4, 0xff, 0xc0, 0x31, 0x71, 0x0f, 0x70, 0x3a}};
+static const GUID g_AaCaptureComponent = {0x091a7cd0, 0x1724, 0x4bfc, {0x83, 0xfc, 0x01, 0x16, 0x87, 0x72, 0xdd, 0xe0}};
 
 static EVT_ACX_CIRCUIT_CREATE_STREAM AaEvtCreateStream;
 static EVT_ACX_STREAM_PREPARE_HARDWARE AaEvtStreamPrepareHardware;
@@ -148,6 +151,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
         AaAddReceipt(101, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    AcxCircuitInitSetComponentId(init, &g_AaRenderComponent);
     AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender);
     AA_ADD_STEP(102, AcxCircuitInitAssignName(init, &name));
     AA_ADD_STEP(103, AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream));
@@ -188,9 +192,12 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
     AA_ADD_STEP(107, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->Jack));
     AaGetJackContext(Ctx->Jack)->Dev = Ctx;
+    AA_ADD_STEP(108, AcxPinAddJacks(pins[1], &Ctx->Jack, 1));
+    /* The pins belong to the circuit only once added (ACX AudioCodec sample: AcxCircuitAddPins). */
+    AA_ADD_STEP(109, AcxCircuitAddPins(circuit, pins, ARRAYSIZE(pins)));
 
     Ctx->RenderCircuit = circuit;
-    AA_ADD_STEP(120, AcxDeviceAddCircuit(Device, circuit));
+    /* Added to the device in PrepareHardware, removed in ReleaseHardware (ACX AudioCodec sample). */
     return STATUS_SUCCESS;
 }
 
@@ -213,6 +220,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
         AaAddReceipt(201, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    AcxCircuitInitSetComponentId(init, &g_AaCaptureComponent);
     AcxCircuitInitSetCircuitType(init, AcxCircuitTypeCapture);
     AA_ADD_STEP(202, AcxCircuitInitAssignName(init, &name));
     AA_ADD_STEP(203, AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream));
@@ -253,9 +261,12 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
     AA_ADD_STEP(207, AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->MicJack));
     AaGetJackContext(Ctx->MicJack)->Dev = Ctx;
+    AA_ADD_STEP(208, AcxPinAddJacks(pins[1], &Ctx->MicJack, 1));
+    /* The pins belong to the circuit only once added (ACX AudioCodec sample: AcxCircuitAddPins). */
+    AA_ADD_STEP(209, AcxCircuitAddPins(circuit, pins, ARRAYSIZE(pins)));
 
     Ctx->CaptureCircuit = circuit;
-    AA_ADD_STEP(220, AcxDeviceAddCircuit(Device, circuit));
+    /* Added to the device in PrepareHardware, removed in ReleaseHardware (ACX AudioCodec sample). */
     return STATUS_SUCCESS;
 }
 

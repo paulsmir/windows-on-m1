@@ -93,7 +93,24 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
 #ifdef AA_SPEAKER_PROTECTION
     AaSpeakerPrepare(ctx); /* INF switch; disabled = no speaker action, ever */
 #endif
-    return AaModelSubmit(ctx, AA_ME_PREPARE_HW, AA_RT_RENDER, 0);
+    {
+        NTSTATUS status = AaModelSubmit(ctx, AA_ME_PREPARE_HW, AA_RT_RENDER, 0);
+        if (!NT_SUCCESS(status))
+            return status;
+        /* Circuits join the device here, as in the ACX AudioCodec sample (Codec_EvtDevicePrepareHardware);
+         * a failure is undone by ReleaseHardware. */
+        if (!ctx->CircuitsAdded) {
+            AA_ADD_STEP(300, AcxDeviceAddCircuit(Device, ctx->RenderCircuit));
+            status = AcxDeviceAddCircuit(Device, ctx->CaptureCircuit);
+            AaAddReceipt(301, status);
+            if (!NT_SUCCESS(status)) {
+                (VOID)AcxDeviceRemoveCircuit(Device, ctx->RenderCircuit);
+                return status;
+            }
+            ctx->CircuitsAdded = TRUE;
+        }
+        return STATUS_SUCCESS;
+    }
 }
 
 /* Model action RES_UNMAP (and ReleaseHardware's fallback): MMIO unmapped. */
@@ -134,6 +151,11 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
         (VOID)AaModelSubmit(ctx, AA_ME_RELEASE_HW, AA_RT_RENDER, 0);
     }
     AaUnmapResources(ctx); /* no-op after RES_UNMAP; covers a failed PrepareHardware */
+    if (ctx->CircuitsAdded) {
+        (VOID)AcxDeviceRemoveCircuit(Device, ctx->CaptureCircuit);
+        (VOID)AcxDeviceRemoveCircuit(Device, ctx->RenderCircuit);
+        ctx->CircuitsAdded = FALSE;
+    }
     return STATUS_SUCCESS;
 }
 

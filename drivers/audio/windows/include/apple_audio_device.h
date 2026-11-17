@@ -96,6 +96,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     AA_MMIO Mem[AA_MEM_COUNT];
     WDFINTERRUPT Interrupt[AA_IRQ_COUNT];
     BOOLEAN ResourcesValid;
+    BOOLEAN CircuitsAdded;   /* AcxDeviceAddCircuit done in PrepareHardware */
 
     /* Codec state. */
     WDFWAITLOCK I2cLock;
@@ -151,7 +152,7 @@ EVT_WDF_DRIVER_DEVICE_ADD AaEvtDeviceAdd;
  * HKLM\SYSTEM\CurrentControlSet\Services\AppleAudio\Parameters  AddStep = the step being
  * attempted (999 = EvtDeviceAdd returned success), AddStatus = 0 while in progress, else the
  * NTSTATUS of the failed step.  The INF writes both 0 at install.  Diagnostic only: no decision
- * reads them.  Step numbers: driver.c 10-21, render circuit 100-120, capture circuit 200-220.
+ * reads them.  Step numbers: driver.c 10-21, render circuit 100-113, capture circuit 200-213, PrepareHardware AcxDeviceAddCircuit 300/301.
  */
 VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status);
 #define AA_ADD_STEP(n, call)                                                                     \
