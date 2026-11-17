@@ -116,6 +116,58 @@ default build and the default registry behave as 04fe217c2.
 4. **Host and text tests.** The display test set and 52 wider KMD tests
    fail exactly as on 04fe217c2.
 
+### dxgkrnl callback order for a second target, checked against every DDI (2026-11-17)
+
+**Sources.**
+- Pinned WDK 26100: `d3dkmddi.h` routine descriptions and `dispmprt.h`.
+- Microsoft's documented monitor hot-plug and VidPN sequence, from memory. The pages were not re-fetched tonight (no downloads), so the order of steps 3-5 is "documented, not re-read". Order facts taken straight from the header are marked (H).
+- The driver registers the classic DDIs only (`driver.c`): no `DxgkDdiQueryConnectionChange`, `DxgkDdiDisplayDetectControl` or `DxgkDdiSetTimingsFromVidPn`. So dxgkrnl uses child status and CommitVidPn.
+
+| # | dxgkrnl step | Our DDI for target/source k ≥ 1 | What happens to target 0 in the same call | Verdict |
+|---|---|---|---|---|
+| 0 | StartDevice → `QueryChildRelations` (count + 1 entries) → `QueryChildStatus(StatusConnection)` per child | Count from the table; child k VOT_DISPLAYPORT_EXTERNAL, HpdAwarenessInterruptible; status from the connector block. Hot-plug interrupts are armed here. | child 0 descriptor and `Connected = TRUE` unchanged | ok |
+| 1 | Plug: the driver calls `DxgkCbIndicateChildStatus` (≤ DISPATCH (H)) | from the DPC after the HOTPLUG bit, outside the table lock | not indicated | ok |
+| 2 | `QueryDeviceDescriptor(k)` in 128-byte steps until NO_MORE_DESCRIPTOR_DATA | EDID window; NO_DESCRIPTOR when m1n1 has none | child 0: CHILD_DESCRIPTOR_NOT_SUPPORTED, unchanged | ok |
+| 3 | `RecommendMonitorModes(k)` (PASSIVE (H)); `UpdateMonitorLinkInfo(k)` | table modes with EDID timing; preferred marked. Link info is answered as for the panel (**was refused; fixed**). | target 0 path unchanged | fixed |
+| 4 | `IsSupportedVidPn` on candidate topologies; **before** `EnumVidPnCofuncModality` (H: "support has been confirmed via IsSupportedVidPn") | external paths plus topology admission (identity; clone only with Clone) | the panel path is found by target id, then the unchanged rc106/rc110 rules; a topology without a panel path is supported | ok |
+| 5 | `EnumVidPnCofuncModality` per pivot (source, target, scaling, rotation (H)) | target set from the table, pruned by a pinned source; source set of target sizes; identity only. A scaling or rotation pivot on the path is not updated (**added**). | panel path code unchanged; reached through the panel-path lookup | fixed |
+| 6 | `CommitVidPn` once per affected source (PASSIVE (H)), `MonitorConnectivityChecks` (H) | source k: table commit, instance start (qualify, register pool, enable interrupts), deferred flip of the old mode dropped. With checks IGNORE and no monitor it succeeds without hardware (**added**). | **was broken:** the source-0 commit took the topology's first path and refused when that was an external one. It now finds the panel's path. | fixed |
+| 7 | `CreateAllocation(SHAREDPRIMARYSURFACE, VidPnSourceId k)` | accepted at a target-mode size (review finding 1) | source 0 unchanged | ok |
+| 8 | `SetVidPnSourceVisibility(k or ID_ALL)` | table state. ID_ALL now covers external sources (**added**). | panel code unchanged, also for ID_ALL | fixed; instance power is still open |
+| 9 | `CheckMultiPlaneOverlaySupport3`, all sources' planes merged into one call | an external plane is supported only as that source's committed full-screen primary (**was: every merged call refused**) | the panel's planes are judged by the unchanged rules as a call of their own | fixed |
+| 10 | flips: `SetVidPnSourceAddressWithMultiPlaneOverlay3` while MPO3 is reported, else `SetVidPnSourceAddress` | one PRESENT on instance k; deferred while one is pending; completes at once when unplugged | source 0 unchanged | ok |
+| 11 | vsync: `ControlInterrupt(CRTC_VSYNC)` is adapter-wide; `DxgkCbNotifyInterrupt` with `VidPnTargetId` (H) | CrtcVsync or MPO2 vsync of target k at each latch only | panel vsync timer unchanged | **open** (finding 6: no vsync without flips) |
+| 12 | `UpdateActiveVidPnPresentPath`, `GetScanLine`, pointer DDIs | identity paths admitted; scan line and pointer answer as the panel does (NOT_SUPPORTED → software cursor) (**were INVALID_PARAMETER**) | unchanged | fixed |
+| 13 | Unplug: IndicateChildStatus(disconnected) → dxgkrnl recommits without the path | the table drops the commit; later flips complete without a present; `CommitVidPn` for source k "not in topology" clears state | panel recommitted through step 6 | ok; the instance keeps its last frame until stop (instance power open) |
+| 14 | StopDevice | instances detached from the ISR and their interrupts disabled (synchronized), RELEASE, reset; pages unmapped after the interrupt stop | unchanged order for the panel | fixed |
+| — | `CommitVidPn(AffectedVidPnSourceId = D3DDDI_ID_ALL)` | not handled (INVALID_PARAMETER), as today for the panel | same as today | **open, low**: the driver has never seen it on hardware; needed if dxgkrnl uses it for a multi-source commit |
+
+### Second look at the review fixes and final gate (2026-11-17, after aaa58de41)
+
+| Finding | Second look | Result |
+|---|---|---|
+| 1 primary and MPO3 entry | the merged Check3 call still refused every configuration with an external plane | fixed in 4db4d99db: external planes judged on their own (`AdmissionDisplayExternalPlaneOk`, host-tested), panel planes by the unchanged rules |
+| 2 hot-plug arming | arming zeroed instance state at PASSIVE while the ISR uses it | fixed in 4db4d99db: arm, stop and reset run inside `DxgkCbSynchronizeExecution` |
+| 3 failed present | a failed legacy flip with nothing newer queued was never reported | fixed in c6c876be8: the same flip is queued again up to 3 times, then completed |
+| 4 stop ordering | the instance reset raced the ISR | fixed in 4db4d99db: detach → release → reset |
+| 5 flip DDI | a deferred flip could be queued with a new mode's geometry | fixed in 4db4d99db: dropped (an MPO one completes) at the next commit |
+| 6 vsync without flips | still stands | open |
+| 7 target pruning | stands as fixed | — |
+| 8 NULL path | stands as fixed | — |
+| 9 NO_SWAP | a cancelled legacy flip was still reported as a CrtcVsync; NO_SWAP read only before the latch was consumed | fixed in c6c876be8: re-read and acknowledged; only an MPO flip reports its PresentId then |
+| new | the source-0 CommitVidPn took the first path, which may be an external one | fixed in 4db4d99db |
+| new | UpdateMonitorLinkInfo, GetScanLine, pointer, Visibility(ID_ALL) refused or ignored external targets | fixed in 4db4d99db |
+| new | scaling/rotation pivot and MonitorConnectivityChecks IGNORE rules (d3dkmddi.h) | fixed in dfcd0a418 |
+
+**Final WDK gate, c6c876be8** (same builder directory and procedure): `/W4 /WX` on all 137 units, no warning or error other than the UMD packaging copies.
+
+| Build | Define in tlogs | `.sys` bytes |
+|---|---|---|
+| flag on | 137 | 722,216 |
+| flag off | 0 | 708,792 (unchanged since 376f4c706) |
+
+**Flag-off equivalence for c6c876be8.** Every change since aaa58de41 is inside `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN` blocks; the gating text test pins each hook. The flag-off `.sys` size is unchanged, and the display test set fails exactly as on 04fe217c2.
+
 ### Cross-review verdicts and fixes (review by tdr-stage-2b, 2026-11-17; fixes in aaa58de41)
 
 | # | Review finding | Verdict | What changed |
