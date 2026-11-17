@@ -420,11 +420,13 @@ uint32_t bcm_mb_host_cap(uint32_t flags);
 
 /* 0.1.55.0: firmware health.  A trap shows as a non-zero shared-area trap address (offset 4)
  * or a D2H FWHALT mailbox item (EXP2686/EXP2689: the address appeared, FWHALT never came).
- * An all-ones read is the device-gone path (bcm_dev_gone), never a trap.  The tick reports
- * the sources once, at the first sight. */
+ * An all-ones read is the device-gone path (bcm_dev_gone), never a trap.  0.1.56.0: the
+ * address counts only when two consecutive ticks read the same value (one transient read
+ * never restarts the function); FWHALT is a discrete firmware message and counts at once.
+ * The tick reports the sources once per start. */
 enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u };
 typedef struct bcm_fwhealth {
-    uint32_t dead, source, trap_addr, at_ms;
+    uint32_t dead, source, trap_addr, at_ms, cand;
 } bcm_fwhealth;
 uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms);
 /* the trap record (len bytes at the trap address) lies inside the TCM window and is aligned */

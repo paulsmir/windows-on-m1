@@ -1734,6 +1734,8 @@ static NTSTATUS BcmFlowRequest(_In_ PBCM_BUS Ctx, _In_ BOOLEAN Create, _In_ USHO
     LARGE_INTEGER timeout;
     KIRQL irql;
     *FwStatus = 0;
+    if (!BcmBusHwOk(Ctx) || InterlockedCompareExchange(&Ctx->FwDead, 0, 0))
+        return STATUS_DEVICE_NOT_READY;          /* 0.1.56.0: no flowring request to a trapped firmware */
     KeClearEvent(&Ctx->FlowDone);
     KeAcquireSpinLock(&Ctx->CtrlLock, &irql);
     cs->r = BcmIdxRd16(Ctx, cs->r_idx_addr);
@@ -2617,6 +2619,7 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         }
         if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, BcmTraceMs(Ctx)))
             BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
+        BcmWriteReceipt(Device, L"FwDeadBells", (ULONG)InterlockedCompareExchange(&Ctx->FwDeadBells, 0, 0));
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
@@ -2941,6 +2944,10 @@ VOID BcmWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_byte
 
 static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring)
 {
+    if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0)) {
+        InterlockedIncrement(&Ctx->FwDeadBells);   /* 0.1.56.0: no doorbell to a trapped firmware */
+        return;
+    }
     BcmIdxWr16(Ctx, Ring->w_idx_addr, (USHORT)Ring->w);
     BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
 }
@@ -4197,6 +4204,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     RtlZeroMemory(&ctx->FwHealth, sizeof(ctx->FwHealth));   /* 0.1.55.0 */
     InterlockedExchange(&ctx->FwDead, 0);
     InterlockedExchange(&ctx->FwDeadActed, 0);
+    InterlockedExchange(&ctx->FwDeadBells, 0);
     ctx->FwTrapRecValid = 0;
     ctx->TrapSeen = 0;
 

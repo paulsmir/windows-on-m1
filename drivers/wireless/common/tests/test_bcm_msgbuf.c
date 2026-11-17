@@ -145,16 +145,25 @@ static void test_fwhealth(void)
     memset(&h, 0, sizeof(h));
     assert(bcm_fwhealth_tick(&h, 0, 0, 100) == 0);
     assert(bcm_fwhealth_tick(&h, 0xffffffffu, 0, 200) == 0);   /* all-ones = gone path, not a trap */
+    assert(bcm_fwhealth_tick(&h, 0xffffffffu, 0, 300) == 0);
     assert(!h.dead);
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 39506) == BCM_FWH_TRAP_ADDR);
-    assert(h.dead && h.trap_addr == 0x517eb8u && h.at_ms == 39506 && h.source == BCM_FWH_TRAP_ADDR);
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 40506) == 0);   /* reported exactly once */
-    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 1, 41506) == 0);
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 39506) == 0);   /* first sight: candidate only */
+    assert(!h.dead);
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 40506) == BCM_FWH_TRAP_ADDR);
+    assert(h.dead && h.trap_addr == 0x517eb8u && h.at_ms == 40506 && h.source == BCM_FWH_TRAP_ADDR);
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 0, 41506) == 0);   /* reported exactly once */
+    assert(bcm_fwhealth_tick(&h, 0x517eb8u, 1, 42506) == 0);
+    memset(&h, 0, sizeof(h));                                   /* a transient read never counts */
+    assert(bcm_fwhealth_tick(&h, 0x1234u, 0, 1) == 0);
+    assert(bcm_fwhealth_tick(&h, 0, 0, 2) == 0);
+    assert(bcm_fwhealth_tick(&h, 0x1234u, 0, 3) == 0);
+    assert(bcm_fwhealth_tick(&h, 0x5678u, 0, 4) == 0);          /* changed value restarts the debounce */
+    assert(!h.dead);
     memset(&h, 0, sizeof(h));
-    assert(bcm_fwhealth_tick(&h, 0, 1, 500) == BCM_FWH_FWHALT);  /* FWHALT alone */
+    assert(bcm_fwhealth_tick(&h, 0, 1, 500) == BCM_FWH_FWHALT);  /* FWHALT alone, at once */
+    assert(h.trap_addr == 0);
     memset(&h, 0, sizeof(h));
-    assert(bcm_fwhealth_tick(&h, 0x400u, 2, 600) == (BCM_FWH_TRAP_ADDR | BCM_FWH_FWHALT));
-
+    assert(bcm_fwhealth_tick(&h, 0x400u, 2, 600) == BCM_FWH_FWHALT && h.trap_addr == 0x400u);
     /* recovery: report-only key never touches the budget */
     memset(&b, 0, sizeof(b));
     assert(bcm_fwrecover_plan(1, 3, 1800 * s, &b, 100 * s) == BCM_FWR_REPORT_ONLY);
@@ -179,9 +188,105 @@ static void test_fwhealth(void)
     assert(!bcm_fw_trap_record_ok(0x517eb9u, 0x800000u, 0x60u));   /* unaligned */
 }
 
+/* 0.1.56.0: exhaustive check of the trap detector against its specification over every
+ * input sequence of length 1..5 drawn from {0, all-ones, A, B} x {fwhalt 0, 1}: it reports
+ * at most once, exactly at the first tick k where fwhalt != 0 or the trap address equals
+ * the previous tick's and is neither 0 nor all-ones; the source bits and address match. */
+static void test_fwhealth_exhaustive(void)
+{
+    static const uint32_t tv[4] = {0u, 0xffffffffu, 0x517eb8u, 0x400u};
+    uint32_t len, code, total = 0;
+    for (len = 1; len <= 5; len++) {
+        uint32_t ncodes = 1, i;
+        for (i = 0; i < len; i++)
+            ncodes *= 8u;
+        for (code = 0; code < ncodes; code++) {
+            bcm_fwhealth h;
+            uint32_t t[5], f[5], c = code, k, expect_k = 99, expect_src = 0, reports = 0;
+            for (i = 0; i < len; i++) {
+                t[i] = tv[c % 4u];
+                f[i] = (c / 4u) % 2u;
+                c /= 8u;
+            }
+            for (k = 0; k < len && expect_k == 99; k++) {
+                uint32_t valid = t[k] != 0 && t[k] != 0xffffffffu, src = 0;
+                if (valid && k > 0 && t[k - 1] == t[k])
+                    src |= BCM_FWH_TRAP_ADDR;
+                if (f[k])
+                    src |= BCM_FWH_FWHALT;
+                if (src) {
+                    expect_k = k;
+                    expect_src = src;
+                }
+            }
+            memset(&h, 0, sizeof(h));
+            for (k = 0; k < len; k++) {
+                uint32_t r = bcm_fwhealth_tick(&h, t[k], f[k], 1000u * k);
+                if (r) {
+                    reports++;
+                    assert(k == expect_k);
+                    assert(r == expect_src && h.source == expect_src);
+                    assert(h.at_ms == 1000u * k);
+                    assert(h.trap_addr == ((t[k] != 0 && t[k] != 0xffffffffu) ? t[k] : 0u));
+                }
+                assert(h.dead == (k >= expect_k ? 1u : 0u));
+            }
+            assert(reports == (expect_k != 99 ? 1u : 0u));
+            total++;
+        }
+    }
+    assert(total == 8u + 64u + 512u + 4096u + 32768u);
+}
+
+/* 0.1.56.0: exhaustive check of the recovery plan over report_only {0,1} x max {0..4} x
+ * restarts {0..5} x first_t {0, 100 s, 2000 s} x now {50 s, 100 s, 1000 s, 1901 s, 3000 s}
+ * against its specification */
+static void test_fwrecover_exhaustive(void)
+{
+    const uint64_t s = 10000000ull, W = 1800ull * s;
+    static const uint64_t ft[3] = {0ull, 100ull, 2000ull}, nw[5] = {50ull, 100ull, 1000ull, 1901ull, 3000ull};
+    uint32_t ro, mx, rs, i, j, total = 0;
+    for (ro = 0; ro < 2; ro++)
+        for (mx = 0; mx <= 4; mx++)
+            for (rs = 0; rs <= 5; rs++)
+                for (i = 0; i < 3; i++)
+                    for (j = 0; j < 5; j++) {
+                        bcm_fwr_budget b, e;
+                        uint64_t now = nw[j] * s;
+                        uint32_t a, ea;
+                        b.restarts = rs;
+                        b.first_t = ft[i] * s;
+                        e = b;
+                        if (ro) {
+                            ea = BCM_FWR_REPORT_ONLY;
+                        } else {
+                            if (e.restarts && (now < e.first_t || now - e.first_t > W))
+                                e.restarts = 0;
+                            if (e.restarts >= mx) {
+                                ea = BCM_FWR_GIVE_UP;
+                            } else {
+                                if (e.restarts == 0)
+                                    e.first_t = now;
+                                e.restarts++;
+                                ea = BCM_FWR_RESTART;
+                            }
+                        }
+                        a = bcm_fwrecover_plan(ro, mx, W, &b, now);
+                        assert(a == ea && b.restarts == e.restarts && b.first_t == e.first_t);
+                        if (a == BCM_FWR_RESTART)
+                            assert(b.restarts >= 1 && b.restarts <= mx);
+                        if (ro)
+                            assert(b.restarts == rs);           /* report-only never spends budget */
+                        total++;
+                    }
+    assert(total == 2u * 5u * 6u * 3u * 5u);
+}
+
 int main(void)
 {
     test_fwhealth();
+    test_fwhealth_exhaustive();
+    test_fwrecover_exhaustive();
     test_w4_codecs();
     test_w4_flowring_geometry();
     bcm_mb_layout l;

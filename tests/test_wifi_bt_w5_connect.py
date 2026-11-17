@@ -990,5 +990,21 @@ class W5Connect(unittest.TestCase):
         for r in ("WlanFwTraps", "WlanScanRefusedFwDead"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_fw_trap_no_chip_writes_0156(self):
+        # 0.1.56.0 (review of 0.1.55.0): a trapped firmware gets no doorbell (every ring bell and
+        # the H2D mailbox go through BcmRingBell) and no flowring request (WlanDropPeer /
+        # StallRecover delete flows); the detector debounces the trap address (host-tested).
+        bell = body(BUS, "static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring)\n{")
+        self.assertLess(bell.index("if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0)) {"), bell.index("BcmIdxWr16("))
+        self.assertLess(bell.index("return;"), bell.index("BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);"))
+        self.assertIn("BcmRingBell(Ctx, cs);", body(BUS, "static BOOLEAN BcmPostMbData("))
+        fr = body(BUS, "static NTSTATUS BcmFlowRequest(")
+        self.assertLess(fr.index("if (!BcmBusHwOk(Ctx) || InterlockedCompareExchange(&Ctx->FwDead, 0, 0))"), fr.index("KeClearEvent(&Ctx->FlowDone);"))
+        self.assertIn('L"FwDeadBells"', BUS)
+        self.assertIn("InterlockedExchange(&ctx->FwDeadBells, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
+        # the gone check stays ahead of the trap detector in the tick (gone wins)
+        tick = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        self.assertLess(tick.index("if (BcmCheckGone(Ctx, 1))"), tick.index("bcm_fwhealth_tick("))
+
 if __name__ == "__main__":
     unittest.main()

@@ -738,18 +738,19 @@ uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint)
 
 uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t now_ms)
 {
-    uint32_t src = 0;
+    uint32_t src = 0, valid = trap_addr != 0 && trap_addr != 0xffffffffu;
     if (h->dead)
         return 0;
-    if (trap_addr != 0 && trap_addr != 0xffffffffu)
+    if (valid && h->cand == trap_addr)
         src |= BCM_FWH_TRAP_ADDR;
+    h->cand = valid ? trap_addr : 0;
     if (fwhalt != 0)
         src |= BCM_FWH_FWHALT;
     if (!src)
         return 0;
     h->dead = 1;
     h->source = src;
-    h->trap_addr = (src & BCM_FWH_TRAP_ADDR) ? trap_addr : 0;
+    h->trap_addr = valid ? trap_addr : 0;
     h->at_ms = now_ms;
     return src;
 }

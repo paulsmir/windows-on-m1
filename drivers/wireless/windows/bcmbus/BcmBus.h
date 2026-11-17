@@ -283,7 +283,7 @@ typedef struct BCM_BUS {
     /* 0.1.55.0: firmware trap (shared trap address or FWHALT), once per start: every ioctl,
      * post and scan to the firmware stops; the miniport reports and restarts the function */
     bcm_fwhealth FwHealth;
-    volatile LONG FwDead, FwDeadActed;
+    volatile LONG FwDead, FwDeadActed, FwDeadBells;   /* FwDeadBells: 0.1.56.0, doorbells suppressed */
     ULONG FwTrapRec[24], FwTrapRecValid;
     /* 0.1.51.0: first unclaimed entry with the device reachable: what else could hold the
      * line (MAILBOXINT/MASK of both layouts and PCIE2 INTSTATUS/INTMASK at 0x20/0x24) */
