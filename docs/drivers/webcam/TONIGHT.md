@@ -72,8 +72,8 @@ Use MUCAMWIFI001-cam tonight. Compared with today's Wi-Fi Mu `fd94b781` it
 adds only the camera. The alternative b9ad298e is based on MUCPC001: it adds
 the camera **and removes the Wi-Fi devnode** (no PCIe Wi-Fi in that boot),
 so it changes two things at once and would need the Wi-Fi line's consent.
-The architect's pin named b9ad298e before MUCAMWIFI001 existed; the choice is
-in the "camera ready" message.
+**Decided by the architect (2026-11-17): MUCAMWIFI001-cam 428bab9c. b9ad298e
+is not used.**
 
 **Recovery pair:** m1n1 `f22f2186` + Mu `fd94b781` (today's Wi-Fi profile).
 Fallback: bench standard m1n1 `6a9c2435` + Mu `d9fe3a34`. Remove the camera
@@ -189,7 +189,14 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
   - Any PACED/STORM line, or any regression: recovery pair.
 - **LED.** Off.
 
-### CAM-E4 — first frame (stage 2) — only if E2 and E3 pass
+### CAM-E4 — first frame (stage 2) — **NOT ORDERED tonight**
+
+Not run tonight: it needs the stage-2 fix for the TERMINAL ring ownership
+(fourth review of b42e7f71: the ring was served both in the command wait
+loop and in the DPC once the interrupt is connected) and that fix's review.
+The fix exists as a candidate (`f7eac4d5`, unsigned, not reviewed). The
+signed `64fbc53a` stage-2 package must not be installed. The sheet below
+stays for a later evening.
 
 - **Same boot as E3.** Replace the package with stage 2, then restart the
   device.
@@ -210,7 +217,7 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters"
   - No frames: buffer exchange; record and roll back.
   - Bugcheck: dump, then recovery.
 
-**Boots.** E0: 0. E1: 1. E2: 0. E3: 1. E4: 0. Plus 1 back to the recovery
+**Boots.** E0: 0. E1: 1. E2: 0. E3: 1 (E4 not ordered). Plus 1 back to the recovery
 pair. About 3 boots, roughly 25–35 min of bench time in total.
 
 ## 3. What to expect tonight (honest)
@@ -225,10 +232,10 @@ Each estimate below is conditional on the step before it passing.
 | ISP firmware boots | E2 | **uncertain** (~35–45 %) | First run of the power sequence and the handshake under Windows. The 13.5 heap top is from m1n1 source, not measured. The DAPF need is unknown. `pre-loaded = 1` is a good sign (iBoot loaded the firmware). |
 | Sensor detected (0x248) | E2 | **likely once the firmware answers** (~75 %) | Two plain commands. |
 | Routes harmless | E3 | **likely** (~80 %) | The flag only adds two routes. Its first review is still pending. |
-| First frame | E4 | **unlikely on the very first try** (~20–25 % overall) | Buffer exchange, interrupt service and the KS path have never run. The model and glue are review-checked, not hardware-checked. |
+| (First frame) | E4 | **not tonight** | E4 is not ordered: it waits for the stage-2 TERMINAL-ring fix and its review. |
 
-A good evening: E0–E2 give a detected sensor with the LED off. A great one:
-one frame.
+A good evening: E0–E3 give a detected sensor with the LED off, and harmless
+routes.
 
 ## 4. Operator card (for Pavel)
 
@@ -240,8 +247,9 @@ light next to the camera when we ask**. Please don't cover the camera.
 | E0 (afternoon) | nothing | nothing | — |
 | E1 (one restart) | nothing | the machine restarts into Windows as usual | Windows doesn't come back within ~5 min, or Wi-Fi/keyboard/trackpad stop working |
 | E2 | **watch the green light during the ~10 s we name** | **mostly OFF. One short blink is possible and fine; tell us if it blinked, how often and roughly how long** | **the light stays on**, or keeps blinking again and again |
-| E3 (one restart) | nothing | normal restart | as in E1 |
-| E4 | **watch the light while we capture (~15 s)**. Point the camera at something you don't mind being saved: one picture is stored for checking. | **light ON while capturing, OFF right after** | the light is off while we say we are capturing, stays on after we say "done", or the screen freezes |
+| E3 (one restart) | **watch the green light during the restart and the ~10 s we name** | **OFF**. One short blink during detect is possible and fine; tell us how often and how long | the light **stays on**, or keeps blinking; Windows does not come back; Wi-Fi/keyboard/trackpad stop working |
+
+Tonight ends after E3. No picture is taken tonight.
 
 If anything looks wrong, say "stop". We roll back with one restart into the
 usual setup.
