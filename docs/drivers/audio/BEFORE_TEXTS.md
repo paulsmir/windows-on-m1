@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 13, 2026-11-17, NOT yet run)
+# Audio — preregistered run sheets (rev 14, 2026-11-17, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -16,7 +16,7 @@ driver's first I2C or DART access would hit unmapped or unpowered MMIO.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
-| 1 | AUDIO-A0 rev 3 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
+| 1 | AUDIO-A0 rev 4 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
 | 2 | AUDIO-M0 | m1n1 dcf1b9b8 -> M0 `audiosdz` 8db52c08 (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
 | 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` c46cdc0f (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964) | 1 | no |
 | 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | no |
@@ -57,20 +57,32 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 
 ---
 
-## AUDIO-A0 rev 3 — read-only proof of every constant M0/A1 write
+## AUDIO-A0 rev 4 — read-only proof of every constant M0/A1 write
 - WHY THIS HYPOTHESIS:
   - (1) M0/A1 write without looking: the SDZ pin, the codec reset pin, six MMIO ranges, the mux
     block, two AIC routes and four nodes' power gates;
   - (2) rev 1 only recorded the GPIO controllers, passed nodes without an interrupts list, and
     imported m1n1.setup (a PMU NVMEM write); rev 2 compared the DART only against the dart-sio
     phandle (the live ADMAC names the mapper, 145) and its collect() would have raised
-    KeyError on `dt["/"]` and compared `/device-tree/...` paths;
+    KeyError on `dt["/"]` and compared `/device-tree/...` paths; **EXP2620 ran rev 2 and it died
+    there** (tool error, no verdict); rev 3 also misread the live 8-byte I2C `reg` (adt.py
+    decodes `<addr, 0x9c4>` as one Int64ul), found by the rev 4 dry run through the real adt.py;
   - (3) the offline J313 ADT dump (EXP2417) already shows `function-reset` = GPIO 181 on the left
     amp (none on the right) and nub GPIO 11 on the codec. A0 confirms this on the machine that
     will run M0.
 - Hypothesis: the live ADT matches every compared constant; `A0_MISMATCHES 0`.
-- Variable: none. Command at `Running proxy` (no m1n1.setup; census-style connection):
-  `M1N1DEVICE=<dev> python3 tools/audio_a0_inventory.py --proxyclient <m1n1>/proxyclient --machine j313 --out .local/experiments/EXP<n>-audio-a0/a0.json`
+- Variable: none. Exact command, machine at `Running proxy`, from the worktree root
+  (`.claude/worktrees/driver-audio-63dee2`), with the bench proxy environment (it has `construct`;
+  system python3 does not). The proxyclient is the integration 628318e7 tree, the same source as the
+  bench m1n1 dcf1b9b8; the --out directory is created; no m1n1.setup, census-style connection:
+
+  ```
+  M1N1DEVICE=/dev/cu.usbmodem<SERIAL>41 /Volumes/pwdev/public_windows/proxyenv/bin/python3 tools/audio_a0_inventory.py --proxyclient .local/m1n1-wt-audio-platform/proxyclient --machine j313 --out .local/experiments/EXP<n>-audio-a0/a0.json
+  ```
+- Dry run before handing it back (done, 2026-11-17): the same command with
+  `--offline-adt <recorded ADT blob>` goes through the real proxyclient adt.py and
+  proxyutils.LazyADT with no machine access: EXP2417 `adt-WBT000c-E.bin` -> `A0_MISMATCHES 0`,
+  `A0_DONE`; EXP2426 `adt-WBT000d-L.bin` -> `A0_MISMATCHES 0`, `A0_DONE`.
 - Compared, each a mismatch when missing:
   - target-type J313;
   - the six MMIO ranges;
@@ -89,7 +101,8 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   The receipt records every amp/codec function property, interrupt and gate PS value.
 - Expected: `A0_MISMATCHES 0`, `A0_RECEIPT <path> sha256 <h>`, `A0_DONE`.
 - Failure: any mismatch -> no M0. Fix the contract, regenerate, rebuild m1n1/Mu, and re-run A0.
-- Host tests: tests/test_audio_a0_inventory.py (14). A fixture with every property missing or
+- Host tests: tests/test_audio_a0_inventory.py (15), including the --offline-adt run of the
+  tool's entry point over the recorded EXP2417 blob through the real adt.py (07b5456de fails it). A fixture with every property missing or
   wrong fails; the rules pass on the values extracted from the live J313 ADT; collect() runs on an
   adt.py-shaped tree behind a LazyADT with a proxy that can only read (rev 2's collect() fails
   there with KeyError ''); no audio tool imports m1n1.setup.
@@ -98,7 +111,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) both amps share SDZ = AP GPIO 181 (DT); (2) the protection design needs a guard below
   Windows (DESIGN.md 4.2); (3) M0 is inert otherwise: one plan action. Host test; the macho equals
   the integration audiosdz build except for the version tag.
-- Precondition: A0 rev 3 passed and the architect has read its receipt.
+- Precondition: A0 rev 4 passed and the architect has read its receipt.
 - Variable: m1n1 dcf1b9b8 -> 8db52c08 (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
 - Expected:
   - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x<before>->0x<after>`

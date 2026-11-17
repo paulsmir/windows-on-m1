@@ -2,14 +2,14 @@
 
 Everything in the audio line that is not backed by a primary source or by a measurement. Nothing in
 the audio line has run on hardware. "Sheet" means the first sheet that settles the item
-(BEFORE_TEXTS.md rev 13).
+(BEFORE_TEXTS.md rev 14).
 
 ## Machine and m1n1 (A0, M0, A1)
 | # | Assumption | Basis today | Settled by |
 |---|---|---|---|
-| A1 | Every audio MMIO base and size, AIC 626/630, the NCO reference (900 MHz), CS42L83 at I2C3 0x48 and `cirrus,ts-inv` on this machine equal the Asahi DT | Asahi t8103/j313 DT (source); MMIO, AIC 626/630 also checked against the EXP2426 ADT capture by the independent review | A0 rev 3 (MMIO and AIC are also re-checked by m1n1 at run time) |
-| A1b | SDZ = AP GPIO 181 and codec reset = nub GPIO 11 | **backed** by this machine's ADT (EXP2417 dump: left amp and codec `function-reset`); m1n1 re-reads both at run time and refuses otherwise | A0 rev 3 re-confirms on the M0 machine |
-| A1c | DART stream 2 belongs to ADMAC alone | **backed** by the EXP2417 dump (admac-sio `iommu-parent` 145 = dart-sio/mapper-admac reg [2]; sio -> mapper 0, aes -> mapper 1); m1n1 re-reads the mapper at run time (failure 7) | A0 rev 3 (also checks nobody else names that mapper) |
+| A1 | Every audio MMIO base and size, AIC 626/630, the NCO reference (900 MHz), CS42L83 at I2C3 0x48 and `cirrus,ts-inv` on this machine equal the Asahi DT | Asahi t8103/j313 DT (source); MMIO, AIC 626/630 also checked against the EXP2426 ADT capture by the independent review | A0 rev 4 (MMIO and AIC are also re-checked by m1n1 at run time) |
+| A1b | SDZ = AP GPIO 181 and codec reset = nub GPIO 11 | **backed** by this machine's ADT (EXP2417 dump: left amp and codec `function-reset`); m1n1 re-reads both at run time and refuses otherwise | A0 rev 4 re-confirms on the M0 machine |
+| A1c | DART stream 2 belongs to ADMAC alone | **backed** by the EXP2417 dump (admac-sio `iommu-parent` 145 = dart-sio/mapper-admac reg [2]; sio -> mapper 0, aes -> mapper 1); m1n1 re-reads the mapper at run time (failure 7) | A0 rev 4 (also checks nobody else names that mapper) |
 | A1d | The m1n1 SDZ hold keeps the speakers off while Windows runs | **NOT a guarantee**: on the bench the guest keeps raw access to the AP GPIO page (USB-D1/D11), so a guest driver could drive pin 181. Nothing installed in M0..M3 writes it (AppleInput writes only pin 195; AppleAudio has no speaker code). m1n1 re-asserts SDZ low at reset/off only | not settled by any sheet; closing it needs stage-2 trapping of the pin-181 word (speaker sheet, not scheduled) |
 | A1e | An audio power domain that fails to come up only costs its dependent actions | m1n1 skips every action whose block's domain failed (host-tested dependency table); not observed | A1 (failed_mask/skipped_mask) |
 | A2 | The A1 power list (four domains) is complete and sufficient for MCA, ADMAC, SIO DART and I2C3 | inferred from DT `power-domains` | A0 (PS read) + A1 failed_mask |
