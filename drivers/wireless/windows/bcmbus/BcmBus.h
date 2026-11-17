@@ -304,6 +304,12 @@ typedef struct BCM_BUS {
     /* 0.1.43.0 (review 0142 finding 2): the radio-up value (0xffffffff = unknown) and whether
      * a SET is outstanding; the SET is skipped when the original is unknown */
     ULONG ScanHomeAwayOrig, ScanHomeAwayDirty;
+    /* 0.1.44.0 (WIFI-T2-ESCAN-PARAMS; Parameters, read at device start; 0 = as before):
+     * EscanTimesMac 1 = macOS escan times; ScanLowPrio 1 = scan flag LOW_PRIO on an
+     * associated escan (macOS only for requests marked low priority).  ScanAssoc is set by
+     * the miniport before each escan. */
+    ULONG EscanTimesMac, ScanLowPrio;
+    BOOLEAN ScanAssoc;
     ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];

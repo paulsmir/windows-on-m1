@@ -2164,6 +2164,19 @@ NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set
     return BcmGetVarBuf(Ctx, Name, Buf, Len, Fw, RespLen);
 }
 
+/* 0.1.44.0 (WIFI-T2-ESCAN-PARAMS): the two escan keys applied to a built request.
+ * EscanTimesMac: active 20 ms while associated / 40 otherwise, passive 110, home 45 (macOS
+ * IO80211ScanRequest::getScanRequestForDriver).  ScanLowPrio: LOW_PRIO on an associated escan. */
+static VOID BcmEscanKeys(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(Len) UCHAR *Req, _In_ SIZE_T Len, _In_ ULONG Ver)
+{
+    if (Ctx->EscanTimesMac == 1)
+        (VOID)bcm_escan_patch(Req, Len, Ver,
+                              Ctx->ScanAssoc ? BCM_ESCAN_MAC_ACTIVE_ASSOC : BCM_ESCAN_MAC_ACTIVE,
+                              BCM_ESCAN_MAC_PASSIVE, BCM_ESCAN_MAC_HOME, 0);
+    if (Ctx->ScanLowPrio == 1 && Ctx->ScanAssoc)
+        (VOID)bcm_escan_patch(Req, Len, Ver, 0, 0, 0, BCM_SCANFLAG_LOW_PRIO);
+}
+
 /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): the firmware's scan timing / power iovars, GET only.
  * FwScanVars = 8 x {value, status} (bcm_scanvar_record, names bcm_scanvar_names); a refused
  * or unsupported name is recorded, never fatal. */
@@ -2190,6 +2203,17 @@ VOID BcmBusScanVarsReceipt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, BcmScanVarRcpt[i], o[0]);
     }
     BcmWriteReceiptBinary(Device, L"FwScanVars", rec, (ULONG)sizeof(rec));
+    {
+        /* 0.1.44.0: wlc_ver, GET only - macOS picks the escan params version from its
+         * "firmware interface version" (>= 0x15 v4, >= 0x11 v3, >= 0xe v2, else v1) */
+        UCHAR wv[24];
+        ULONG rl = 0;
+        LONG fw = 0;
+        NTSTATUS st = BcmGetVarBuf(Ctx, "wlc_ver", wv, sizeof(wv), &fw, &rl);
+        BcmWriteReceipt(Device, L"FwWlcVerFw", st == STATUS_SUCCESS ? (ULONG)fw : (ULONG)st);
+        if (st == STATUS_SUCCESS && fw == 0)
+            BcmWriteReceiptBinary(Device, L"FwWlcVer", wv, (ULONG)sizeof(wv));
+    }
 }
 
 /* 0.1.42.0 key ScanHomeAwayMs (PASSIVE, scan worker, associated only): SET then read back */
@@ -3411,6 +3435,7 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         ULONG want = Ctx->EscanVerWant;
         Ctx->EscanVerUsed = want ? want : ver;
         pl = bcm_escan_build_list(prm, sizeof(prm), Ctx->EscanVerUsed, syncId, active ? 1 : 0, csl, ncs);
+        BcmEscanKeys(Ctx, prm, pl, Ctx->EscanVerUsed);     /* 0.1.44.0 */
         Ctx->ScanListLast = ncs;
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
         t0 = KeQueryPerformanceCounter(NULL);
@@ -3420,12 +3445,21 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         if (want && want != ver && (st != STATUS_SUCCESS || fw != 0)) {
             Ctx->EscanVerUsed = ver;
             pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs);
+            BcmEscanKeys(Ctx, prm, pl, ver);               /* 0.1.44.0 */
             n = bcm_iovar_build(io, cap, "escan", prm, pl);
             st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
         }
         BcmWriteReceipt(Device, L"EscanVerWant", want);
         BcmWriteReceipt(Device, L"EscanVerUsed", Ctx->EscanVerUsed);
         BcmWriteReceipt(Device, L"EscanVerFw", Ctx->EscanVerFw);
+        {
+            /* 0.1.44.0: the request as sent, fixed part only (header + params up to the
+             * channel list: no SSID is ever placed there, the BSSID is broadcast) */
+            SIZE_T fl = bcm_escan_fixed_len(Ctx->EscanVerUsed);
+            if (fl && fl <= pl)
+                BcmWriteReceiptBinary(Device, L"EscanReqRaw", prm, (ULONG)fl);
+            BcmWriteReceipt(Device, L"EscanReqAssoc", Ctx->ScanAssoc ? 1u : 0u);
+        }
     }
     BcmStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
     if (st == STATUS_SUCCESS && fw == 0) {
@@ -3593,6 +3627,10 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
          * before each associated escan; ScanEndDoorbell 1 = re-kick flowrings after a scan */
         Ctx->ScanHomeAwayMs = bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs", 0xffffffffu));
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
+        Ctx->EscanTimesMac = BcmParamDword(WdfDeviceGetDriver(Device), L"EscanTimesMac", 1);   /* 0.1.44.0 */
+        Ctx->ScanLowPrio = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanLowPrio", 1);
+        BcmWriteReceipt(Device, L"EscanTimesMac", Ctx->EscanTimesMac);
+        BcmWriteReceipt(Device, L"ScanLowPrio", Ctx->ScanLowPrio);
         Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
         Ctx->ScanHomeAwayDirty = 0;
         BcmWriteReceipt(Device, L"ScanHomeAwayMs", Ctx->ScanHomeAwayMs);

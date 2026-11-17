@@ -32,6 +32,9 @@ struct bss_info { uint32_t version, length; uint8_t bssid[6]; uint16_t beacon, c
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8); }
 
+static uint32_t t44_le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t t44_le32(const uint8_t *p) { return t44_le16(p) | t44_le16(p + 2) << 16; }
+
 int main(void)
 {
     uint8_t b[256];
@@ -466,6 +469,30 @@ int main(void)
         assert(bcm_scan_home_away_key(1000) == 1000);
         assert(bcm_scan_home_away_key(1001) == 0);
         assert(bcm_scan_home_away_key(0xffffffffu) == 0);
+    }
+
+    /* 0.1.44.0: macOS escan times and LOW_PRIO patched into a built request */
+    {
+        uint8_t q[8 + 76 + 64];
+        uint16_t cs[2] = {0x1001, 0xd024};
+        size_t n1 = bcm_escan_build_list(q, sizeof(q), 1, 7, 1, cs, 2);
+        assert(n1 && bcm_escan_fixed_len(1) == 8u + 64u && bcm_escan_fixed_len(3) == 8u + 72u);
+        assert(bcm_escan_fixed_len(0) == 0 && bcm_escan_fixed_len(5) == 0);
+        /* v1: nprobes 44, active 48, passive 52, home 56 (params offsets), scan_type u8 at 43 */
+        assert(t44_le32(q + 8 + 48) == 0xffffffffu && t44_le32(q + 8 + 56) == 0xffffffffu);
+        assert(bcm_escan_patch(q, n1, 1, 20, 110, 45, 0) == 0);
+        assert(t44_le32(q + 8 + 44) == 0xffffffffu);                 /* nprobes untouched */
+        assert(t44_le32(q + 8 + 48) == 20 && t44_le32(q + 8 + 52) == 110 && t44_le32(q + 8 + 56) == 45);
+        assert(q[8 + 43] == BCM_SCANTYPE_ACTIVE);
+        assert(t44_le16(q + 8 + 64) == 0x1001);                      /* channel list untouched */
+        assert(bcm_escan_patch(q, n1, 1, 0, 0, 0, BCM_SCANFLAG_LOW_PRIO) == 0);
+        assert(q[8 + 43] == 0x02 && t44_le32(q + 8 + 48) == 20);     /* 0 leaves a time */
+        n1 = bcm_escan_build_list(q, sizeof(q), 3, 7, 0, cs, 2);
+        assert(bcm_escan_patch(q, n1, 3, 40, 110, 45, BCM_SCANFLAG_LOW_PRIO) == 0);
+        assert(t44_le32(q + 8 + 48) == (BCM_SCANTYPE_PASSIVE | 0x02u));
+        assert(t44_le32(q + 8 + 56) == 40 && t44_le32(q + 8 + 60) == 110 && t44_le32(q + 8 + 64) == 45);
+        assert(bcm_escan_patch(q, 8 + 71, 3, 1, 1, 1, 0) == -1);
+        assert(bcm_escan_patch(q, n1, 0, 1, 1, 1, 0) == -1);
     }
 
     printf("test_bcm_escan: all tests passed\n");

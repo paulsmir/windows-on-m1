@@ -74,6 +74,23 @@ size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *e
 extern const uint32_t bcm_event_mask_mac[BCM_EVENT_MASK_MAC_N];
 size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events, size_t n);
 
+/* 0.1.44.0 (WIFI-T2-ESCAN-PARAMS): what macOS puts into the escan request for an ordinary
+ * scan (IO80211ScanRequest::getScanRequestForDriver + AppleBCMWLANScanAdapter::fillScanParams):
+ * active_time 20 ms while associated / 40 otherwise, passive_time 110, home_time 45 (we send
+ * -1 = firmware defaults, i.e. 40 active while associated); and scan flag LOW_PRIO 0x02 for a
+ * request marked low priority.  bcm_escan_patch rewrites those fields of a request built by
+ * bcm_escan_build_*: a time of 0 leaves the field; type_or is ORed into scan_type.
+ * Returns 0, or -1 on a bad version / short buffer. */
+#define BCM_ESCAN_MAC_ACTIVE_ASSOC  20u
+#define BCM_ESCAN_MAC_ACTIVE        40u
+#define BCM_ESCAN_MAC_PASSIVE       110u
+#define BCM_ESCAN_MAC_HOME          45u
+#define BCM_SCANFLAG_LOW_PRIO       0x02u
+int bcm_escan_patch(uint8_t *req, size_t len, uint32_t scan_ver, uint32_t active_ms,
+                    uint32_t passive_ms, uint32_t home_ms, uint32_t type_or);
+/* offset of the fixed part's end (header 8 + params up to the channel list) for the receipt */
+size_t bcm_escan_fixed_len(uint32_t scan_ver);
+
 /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): firmware scan timing / power iovars read (GET only) at
  * radio up.  Record per name: {value, status}; status 0 = value valid; a firmware error is
  * its negative status as u32 (e.g. -23 unsupported = 0xffffffe9) with value 0xffffffff;

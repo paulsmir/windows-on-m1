@@ -661,6 +661,26 @@ class W5Connect(unittest.TestCase):
         self.assertLess(scan.index("BcmBusPhaseComplete(bus);"), scan.index("BcmBusScanHomeAwayRestore(device, bus);"))
         self.assertLess(scan.index("BcmBusScanHomeAwayRestore(device, bus);"), scan.index("WlanIndicateHeader(device, WDI_INDICATION_SCAN_COMPLETE"))
 
+    def test_escan_keys_0144_default_off(self):
+        # 0.1.44.0 (WIFI-T2-ESCAN-PARAMS): the escan request changes only through BcmEscanKeys,
+        # each key only when 1; LOW_PRIO only on an associated escan; both build sites patched;
+        # the raw fixed part of the request and wlc_ver are receipts (GET only).
+        k = body(BUS, "static VOID BcmEscanKeys(")
+        self.assertIn("if (Ctx->EscanTimesMac == 1)", k)
+        self.assertIn("Ctx->ScanAssoc ? BCM_ESCAN_MAC_ACTIVE_ASSOC : BCM_ESCAN_MAC_ACTIVE", k)
+        self.assertIn("if (Ctx->ScanLowPrio == 1 && Ctx->ScanAssoc)", k)
+        self.assertEqual(BUS.count("bcm_escan_patch("), 2)
+        self.assertEqual(BUS.count("BcmEscanKeys(Ctx, prm, pl,"), 2)
+        for key in ("EscanTimesMac", "ScanLowPrio"):
+            self.assertIn(f'BcmParamDword(WdfDeviceGetDriver(Device), L"{key}", 1);', BUS)
+        for r in ("EscanReqRaw", "EscanReqAssoc", "FwWlcVer", "FwWlcVerFw"):
+            self.assertIn(f'L"{r}"', BUS)
+        rv = body(BUS, "VOID BcmBusScanVarsReceipt(")
+        self.assertIn('BcmGetVarBuf(Ctx, "wlc_ver"', rv)
+        self.assertNotIn("BcmSetVar", rv)
+        scan = body(MP, "case WLAN_WORK_SCAN: {")
+        self.assertLess(scan.index("bus->ScanAssoc = assoc0;"), scan.index("BcmBusEscanRunEx("))
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

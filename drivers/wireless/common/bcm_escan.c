@@ -433,3 +433,36 @@ uint32_t bcm_scan_home_away_key(uint32_t raw)
     return raw <= BCM_SCAN_HOME_AWAY_MAX ? raw : 0u;
 }
 
+size_t bcm_escan_fixed_len(uint32_t scan_ver)
+{
+    if (scan_ver < 1u || scan_ver > 4u)
+        return 0;
+    return 8u + lay[scan_ver].end;
+}
+
+int bcm_escan_patch(uint8_t *req, size_t len, uint32_t scan_ver, uint32_t active_ms,
+                    uint32_t passive_ms, uint32_t home_ms, uint32_t type_or)
+{
+    const layout *l;
+    uint8_t *p;
+    if (!req || scan_ver < 1u || scan_ver > 4u)
+        return -1;
+    l = &lay[scan_ver];
+    if (len < 8u + l->end)
+        return -1;
+    p = req + 8;
+    if (active_ms)
+        put32(p + l->nprobes + 4u, active_ms);
+    if (passive_ms)
+        put32(p + l->nprobes + 8u, passive_ms);
+    if (home_ms)
+        put32(p + l->nprobes + 12u, home_ms);
+    if (type_or) {
+        if (l->scan_type_size == 1u)
+            p[l->scan_type] = (uint8_t)(p[l->scan_type] | (type_or & 0xffu));
+        else
+            put32(p + l->scan_type, le32(p + l->scan_type) | type_or);
+    }
+    return 0;
+}
+
