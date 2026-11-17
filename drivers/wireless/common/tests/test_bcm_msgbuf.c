@@ -554,6 +554,31 @@ int main(void)
         assert(!sp.mask && !sp.reset && sp.bme_off);
     }
 
+    /* 0.1.49.0: storm detector - unclaimed run, claimed rate, normal traffic untouched */
+    {
+        bcm_storm st;
+        uint32_t i, r = 0;
+        uint64_t t = 1000;
+        bcm_storm_reset(&st);
+        for (i = 0; i < BCM_STORM_RUN - 1u; i++)
+            assert(bcm_storm_isr(&st, t += 10000, 0) == 0);    /* 63 unclaimed, 1 ms apart */
+        assert(bcm_storm_isr(&st, t += 10000, 1) == 0);        /* a claim breaks the run */
+        for (i = 0; i < BCM_STORM_RUN - 1u; i++)
+            assert(bcm_storm_isr(&st, t += 10000, 0) == 0);
+        assert(bcm_storm_isr(&st, t += 10000, 0) == 1);        /* 64 in a row: unclaimed storm */
+        bcm_storm_reset(&st);
+        for (i = 0; i < 20000u; i++)                            /* 20 000/s claimed: normal */
+            assert(bcm_storm_isr(&st, t += 500, 1) == 0);
+        bcm_storm_reset(&st);
+        for (i = 0; i < BCM_STORM_RATE + 1u && !r; i++)        /* 62 000/s claimed (EXP2633 rate) */
+            r = bcm_storm_isr(&st, t += 161, 1);
+        assert(r == 2 && i == BCM_STORM_RATE + 1u);
+        bcm_storm_reset(&st);                                   /* a mixed storm trips by run first */
+        for (i = 0, r = 0; i < 100u && !r; i++)
+            r = bcm_storm_isr(&st, t += 161, 0);
+        assert(r == 1 && i == BCM_STORM_RUN);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

@@ -653,3 +653,25 @@ void bcm_stop_plan_make(bcm_stop_plan *p, int dev_gone, uint32_t probe, int d3fi
     p->bme_off = d3final || !p->alive;
 }
 
+void bcm_storm_reset(bcm_storm *s)
+{
+    s->win_t0 = 0;
+    s->win_n = 0;
+    s->run = 0;
+}
+
+uint32_t bcm_storm_isr(bcm_storm *s, uint64_t now, int claimed)
+{
+    if (s->win_n == 0 || now - s->win_t0 >= BCM_STORM_WINDOW) {
+        s->win_t0 = now;
+        s->win_n = 0;
+    }
+    s->win_n++;
+    s->run = claimed ? 0u : s->run + 1u;
+    if (s->run >= BCM_STORM_RUN)
+        return 1;
+    if (s->win_n > BCM_STORM_RATE)
+        return 2;
+    return 0;
+}
+

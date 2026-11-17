@@ -817,6 +817,24 @@ class W5Connect(unittest.TestCase):
         self.assertIn('L"GuardFires"', BUS)
         self.assertIn('L"StopPlan"', BUS)
 
+    def test_storm_guard_every_state_0149(self):
+        # 0.1.49.0 (EXP2633: 62 000 interrupts/s took the guest down; the guard counted only
+        # unclaimed entries, once per device object).  The detector runs on every ISR entry
+        # before the return, outside the RingsUp/HwStopped gate, for claimed and unclaimed.
+        isr = body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT")
+        gate = isr.index("if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {")
+        det = isr.index("bcm_storm_isr(&ctx->Storm, KeQueryInterruptTime(), claimed ? 1 : 0);")
+        self.assertLess(gate, det)
+        self.assertEqual(isr.count("return"), 1)                   # one exit, after the detector
+        self.assertLess(det, isr.index("return claimed;"))
+        self.assertNotIn("return TRUE;", isr)
+        g = body(BUS, "BcmGuardDpc(_In_ PKDPC Dpc")
+        self.assertLess(g.index("BcmPcie2Wr(ctx, ctx->MbMaskReg, 0);"), g.index("PCI_CMD_INTX_DISABLE"))
+        self.assertIn("if (BcmBusHwOk(ctx) && ctx->MbMaskReg)", g)
+        for r in ("GuardFires", "GuardLastReason", "GuardLastAtMs"):
+            self.assertIn(f'L"{r}"', BUS)
+        self.assertIn("bcm_storm_reset(&ctx->Storm);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
+
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
         # made KeysAddFail count every key op where D6 did not apply.  The counter is chosen

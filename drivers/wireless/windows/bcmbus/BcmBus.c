@@ -885,6 +885,7 @@ BOOLEAN
 BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PBCM_BUS ctx = BcmBusGetContext(WdfInterruptGetDevice(Interrupt));
+    BOOLEAN claimed = FALSE;
     UNREFERENCED_PARAMETER(MessageID);
     if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
         ULONG st = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg));
@@ -899,16 +900,23 @@ BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
                 ctx->MbIntLog[n - 1] = st;
             InterlockedIncrement(&ctx->Claims);
             (VOID)WdfInterruptQueueDpcForIsr(Interrupt);
-            return TRUE;
+            claimed = TRUE;
         }
     }
-    if (InterlockedIncrement(&ctx->IsrCount) >= PROBE_STORM_LIMIT &&
-        InterlockedExchange(&ctx->GuardQueued, 1) == 0) {
-        /* A level storm re-enters this CPU at every EOI: run the guard elsewhere. */
-        (VOID)KeInsertQueueDpc(&ctx->GuardDpc[KeGetCurrentProcessorNumberEx(NULL) == 0 ? 1 : 0],
-                               NULL, NULL);
+    if (!claimed)
+        InterlockedIncrement(&ctx->IsrCount);
+    {
+        /* 0.1.49.0: the storm guard sees every entry in every state (start window, running,
+         * gated, gone): an unclaimed run or a claimed rate the ack does not stop */
+        uint32_t why = bcm_storm_isr(&ctx->Storm, KeQueryInterruptTime(), claimed ? 1 : 0);
+        if (why && InterlockedExchange(&ctx->GuardQueued, 1) == 0) {
+            /* A level storm re-enters this CPU at every EOI: run the guard elsewhere. */
+            (VOID)KeInsertQueueDpc(&ctx->GuardDpc[KeGetCurrentProcessorNumberEx(NULL) == 0 ? 1 : 0],
+                                   (PVOID)(ULONG_PTR)why, NULL);
+            bcm_storm_reset(&ctx->Storm);   /* the next firing needs a new run / window */
+        }
     }
-    return FALSE;
+    return claimed;
 }
 
 static USHORT BcmTcmRd16(_In_ PBCM_BUS Ctx, _In_ ULONG Off)
@@ -3924,18 +3932,22 @@ BcmGuardDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt
     PBCM_BUS ctx = (PBCM_BUS)Context;
     ULONG cmdsts = 0;
     UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
     if (!ctx || !ctx->BusValid)
         return;
+    /* 0.1.49.0: the mailbox mask too when the chip is reachable (a claimed storm), then INTx
+     * Disable at the Command register (works in every state, also with memory space off) */
+    if (BcmBusHwOk(ctx) && ctx->MbMaskReg)
+        BcmPcie2Wr(ctx, ctx->MbMaskReg, 0);
     if (NT_SUCCESS(BcmConfigRead32(ctx, 0x04, &cmdsts)))
         (VOID)BcmConfigWrite16(ctx, 0x04, (USHORT)((cmdsts & 0xffffu) | PCI_CMD_INTX_DISABLE));
     InterlockedExchange(&ctx->StormGuard, 1);
     InterlockedIncrement(&ctx->GuardFires);
+    InterlockedExchange(&ctx->GuardLastReason, (LONG)(ULONG_PTR)Arg1);
+    InterlockedExchange(&ctx->GuardLastAtMs, (LONG)BcmTraceMs(ctx));
     /* 0.1.48.0: re-arm (it was one-shot per device object, with a cumulative IsrCount, so a
      * storm after any earlier firing - or after pci.sys re-enabled INTx at a restart - went
      * unguarded); the next PROBE_STORM_LIMIT unclaimed entries fire it again */
-    InterlockedExchange(&ctx->IsrCount, 0);
     InterlockedExchange(&ctx->GuardQueued, 0);
 }
 
@@ -4062,6 +4074,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     InterlockedExchange(&ctx->DevGone, 0);     /* 0.1.46.0 */
     InterlockedExchange(&ctx->IsrAllOnes, 0);
     InterlockedExchange(&ctx->IsrCount, 0);    /* 0.1.48.0: the storm guard is re-armed per start */
+    bcm_storm_reset(&ctx->Storm);              /* 0.1.49.0 (no ISR connected yet at Prepare) */
     InterlockedExchange(&ctx->GuardQueued, 0);
     InterlockedExchange(&ctx->StormGuard, 0);
     RtlZeroMemory(&ctx->StopPlan, sizeof(ctx->StopPlan));
@@ -4252,6 +4265,8 @@ VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"DeviceGoneAtMs", Ctx->DevGoneAtMs);
     BcmWriteReceipt(Device, L"IsrAllOnes", (ULONG)InterlockedCompareExchange(&Ctx->IsrAllOnes, 0, 0));
     BcmWriteReceipt(Device, L"GuardFires", (ULONG)InterlockedCompareExchange(&Ctx->GuardFires, 0, 0));   /* 0.1.48.0 */
+    BcmWriteReceipt(Device, L"GuardLastReason", (ULONG)InterlockedCompareExchange(&Ctx->GuardLastReason, 0, 0));   /* 0.1.49.0 */
+    BcmWriteReceipt(Device, L"GuardLastAtMs", (ULONG)InterlockedCompareExchange(&Ctx->GuardLastAtMs, 0, 0));
 }
 
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)

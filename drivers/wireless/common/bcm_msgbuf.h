@@ -371,6 +371,21 @@ int bcm_dev_gone(uint32_t flags_first, uint32_t flags_second);
 typedef struct bcm_stop_plan { int alive, recovered, mask, reset, bme_off; } bcm_stop_plan;
 void bcm_stop_plan_make(bcm_stop_plan *p, int dev_gone, uint32_t probe, int d3final, int fw_started);
 
+/* 0.1.49.0: interrupt-storm detector, called on every ISR entry (claimed or not), in every
+ * driver state.  Reason 1: BCM_STORM_RUN unclaimed entries in a row (a level line nobody of
+ * ours de-asserts); reason 2: more than BCM_STORM_RATE entries within BCM_STORM_WINDOW
+ * (100 ns units; a claimed storm the ack does not clear).  Returns the reason, 0 = none.
+ * The caller serialises calls (WDF interrupt lock). */
+#define BCM_STORM_RUN     64u
+#define BCM_STORM_RATE    5000u          /* per window = 50 000 interrupts/s */
+#define BCM_STORM_WINDOW  1000000ull     /* 100 ms */
+typedef struct bcm_storm {
+    uint64_t win_t0;
+    uint32_t win_n, run;
+} bcm_storm;
+void bcm_storm_reset(bcm_storm *s);
+uint32_t bcm_storm_isr(bcm_storm *s, uint64_t now, int claimed);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 
