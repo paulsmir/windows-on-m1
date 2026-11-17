@@ -24,6 +24,33 @@ installed, first `pnputil /disable-device "ACPI\APPL0006\0"`, then
 driver's first I2C or DART access would hit unmapped or unpowered MMIO.
 **Operator card for the evening:** `OPERATOR-CARD.md`. **H1/H2 self-check against the built
 driver:** `H1H2-SELFCHECK.md`.
+Evening order on the bench: Wi-Fi connect -> Bluetooth mouse -> camera -> audio last.
+
+**Bench gate in every audio boot (M0 v2, A1, H0, and every step in the H0 boot):**
+- No `HV: IRQ PACED` line and no `HV: IRQ STORM` line. Either one fails the step, with recovery
+  as the step says.
+- Every `HV: IRQSTAT dt_ms=... other=... v<id>=<n> ...` line goes into the report. The line comes
+  every 10 s, lists the 8 busiest vINTIDs, and counts per window.
+
+Expected audio rows, from the driver as built (41038e54):
+
+| vINTID (AIC) | Source | Expected count per 10 s window |
+|---|---|---|
+| v964 (630, I2C3) | codec I2C controller | **0 in every step.** AppleAudio creates no interrupt object for it: it polls I2C and writes the controller's interrupt mask to 0 at every D0 entry (i2c.c:27). The vINTID stays disabled in the guest. At most one stray count from boot state; any rate = defect. |
+| v963 (626, ADMAC) | audio DMA, both directions on one line | **0 with no stream** (M0, A1, H0, H1, H3 standby, M1). DESC_DONE is enabled only for a running channel. |
+| v963 | while a stream runs | one interrupt per completed ACX packet per running direction: rate = 48000 / frames per packet. The packet size is ACX's (`AaEvtAllocateRtPackets`, 2 packets), not fixed by the driver. Hypothesis: the shared-mode engine period of 10 ms gives ~100/s per direction, so **H2 ~1000 per full 10 s window** (a 10 s tone spans two windows: the two counts sum to ~1000), **M2 the same, M3 ~2000** (render + capture). The measured value is the H2 answer to the period. |
+
+Storm recognition: a v963 rate above ~10x the expected value (> 2000/s), or any v964 count that
+grows, is a storm-class defect even below the 20000/s STORM line. The likely cause is a level
+cause the ISR does not acknowledge: AdAck clears only DESC_DONE|ERR on our two channels.
+Record IRQSTAT, AdmacErrTx/Rx and ModelState, then follow the step's failure path.
+
+Pacing: the audio routes stay **not paced** (pace = false). The legitimate worst case is 96 kHz
+with 1 ms packets in both directions, ~2000/s. That is 5x below the pace trigger
+(1000 per 100 ms), so pacing would never act on correct audio. It would only cap a storm and turn
+it into deferred unmasks, which audio cannot use: samples would be lost silently. Opt in later,
+as defence in depth, only after H2 has measured the real rate. That is a separate one-variable
+m1n1 change (a pace = true row for 626/630), not tonight.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
@@ -149,6 +176,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
     after-word (e.g. LOCK bit 21 set and the write ignored) is a failure;
   - Windows, SSH, input, GPU, and the Wi-Fi profile gate as in EXP2648 (FIXUP/IRQ_STAT/pace
     lines in normal operation as there; PACED/STORM = gate fail);
+  - IRQSTAT rows as in EXP2648 (M0 adds no route); v963/v964 do not exist in M0;
   - post-exp-gate PASS.
 - Refusal (safe, no pin written): `HV: audio platform disabled (flags=1 failure=5 sdz_fn=<valid>:<phandle>/<pin> ...)`
   means the live ADT's left-amp function-reset is missing or names another controller or pin. Record it; no M0 retry until A0
@@ -185,8 +213,9 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   | 14 | route 626->963 | 2 |
   | 15 | route 630->964 | 4 |
 
-  Boot otherwise as in M0; the AGX scanout (889) is unaffected. Audio routes 626/630 are not paced
-  (IRQ_PACE is a per-route opt-in, PCIe INTx only); an IRQ_STAT line naming them is evidence only.
+  Boot otherwise as in M0; the AGX scanout (889) is unaffected. Audio routes 626/630 are level
+  with pace = false (IRQ_PACE is a per-route opt-in, PCIe INTx only). Bench gate: no PACED or
+  STORM line; v963 and v964 absent from IRQSTAT or 0 (no guest driver yet).
 - Failure (every case: record the line, no H0):
   - `HV: audio platform refused (failure=N ...) -> SDZ only`, then `flags=3 actions=1 ... refused=N`:
     an A1 fact differs from the live ADT (2 nub-gpio block, 3 MMIO range, 6 codec reset pin,
@@ -231,6 +260,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - its resources list IRQs 963 and 964, level;
   - AGX0 resources still list 889;
   - PnP snapshot = A1's + exactly this one devnode (diff method of EXP2613);
+  - bench gate: no PACED or STORM line; v963 and v964 0 (Code 28, nothing connects them);
   - Wi-Fi profile gate as in EXP2648.
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
@@ -245,6 +275,8 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   "unplugged"; operator plugs wired headphones -> "active" within ~1 s (500 ms poll); unplug ->
   "unplugged" (Get-PnpDevice -Class AudioEndpoint status before/after). A second endpoint
   "Headset Microphone" exists and stays "unplugged" with plain 3-pole headphones.
+  IRQSTAT across the install and the jack plug/unplug: v963 0, v964 0 (no stream, I2C polled); no
+  PACED or STORM line.
   Receipt `Device Parameters`: ModelEvents counts PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 1 (the
   first answer to "PostInterruptsEnabled is called on D0 entry"), ModelState byte 6 (dart_on) 0
   (no packets yet).
@@ -275,6 +307,10 @@ The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before
   machine ceiling -20 dB; tone -20 dBFS -> -40 dBFS at the DAC before the Windows volume.
 - Expected: `AUDIO_H2_PLAYED ~10`, tone audible (moderate, not loud) in the headphones, no click at
   start/stop; device still Started; speakers silent (SDZ low, no speaker path).
+  IRQSTAT: v963 about 1000 in total over the windows covering the tone (100/s at a 10 ms packet;
+  record the exact count and the window lengths, which give the real packet period); 0 before
+  and after the tone; v964 0; no PACED or STORM line. v963 > 2000/s, or counting after the tone
+  ended -> storm-class failure, recovery.
 - Failure classes: silence + PLAYED -> read `AdmacErrTx` under Device Parameters (non-zero = ADMAC
   channel error: DART/ring fault, stream stopped muted) and `RestoreFailTx` (a failed restore), then
   dump MCA/NCO/ADMAC registers (debug follow-up); DART fault or
@@ -297,6 +333,8 @@ The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before
 - Variable: one standby enter/exit, same boot, no stream open (H2's stream closed).
   `rundll32.exe powrprof.dll,SetSuspendState 0,1,0` from the interactive session, or the
   power button. After ~60 s Pavel wakes the machine with a key press.
+- IRQSTAT through standby and resume: v963 0 with no stream, then H2's rate during the rerun tone;
+  v964 0; no PACED or STORM.
 - Read before and after (Device Parameters of `ACPI\APPL0006\0`):
   - `ModelEvents`: ULONG[16] by event index — 2 D0_ENTRY, 3 POST_IRQ, 4 PRE_IRQ, 5 D0_EXIT,
     13 CLEANUP;
@@ -353,6 +391,7 @@ The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before
   speaks into the headset mic for the last 5 s (counts aloud).
 - Expected: `AUDIO_M_DONE`, samples = 960000 (10 s x 48 kHz x 2), SECOND_HALF rms_dbfs at least
   10 dB above FIRST_HALF and below -1 dBFS peak; device still Started; m1n1 log silent.
+  IRQSTAT: v963 at H2's measured rate for 10 s (capture alone); v964 0; no PACED or STORM.
 - Failure classes: RECORD_FAILED (MCI open/record) -> stream creation status (ACX trace);
   all-zero samples (rms -200) -> RX SERDES/ADMAC RX not moving data -> dump MCA RX status + ADMAC
   ch3 registers; both halves equal noise -> ADC/ASP TX slot mapping; DART fault in m1n1 log ->
@@ -365,6 +404,8 @@ The expected level is tone -20 dBFS + mixer -20 dB = -40 dBFS at the DAC, before
   rules); (3) both ADMAC channels share one IRQ line, the ISR acknowledges both.
 - Variable: `tools/audio/audio_record.ps1 -PlayTone` (the H2 tone WAV plays on "Headphones" while
   recording from "Headset Microphone"), headset on the desk (not on the ears), Windows volume 50 %.
+- IRQSTAT: v963 at twice H2's rate while both run (one shared line, two channels); v964 0; no
+  PACED or STORM.
 - Expected: tone audible for ~10 s, `AUDIO_M_DONE`, both halves non-silent (rms > -70 dBFS:
   acoustic/electrical crosstalk of the tone), device Started; after the run both endpoints idle
   and a second H2 tone still plays (link torn down and rebuilt cleanly).
