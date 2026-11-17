@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checkpoint AUDIO-A0 rev 2: read-only audio inventory through the m1n1 proxy.
+"""Checkpoint AUDIO-A0 rev 3: read-only audio inventory through the m1n1 proxy.
 
 A0 must prove from the LIVE machine every constant the m1n1 M0/A1 plan then writes without
 looking (bench review 2026-11-17). Each constant has one comparison row in ``compare``, and a
@@ -16,6 +16,9 @@ missing property is a mismatch, never a pass:
     properties (J313 ADT: function-reset = <&gpio 181> on the left amp; the union over the amp
     nodes must be exactly the contract pin, on the controller at /arm-io/gpio, inside its range);
   - the codec reset pin A1 drives high: the codec node's nub-GPIO function pin;
+  - the DART stream A1 turns off: admac-sio's iommu-parent names exactly one mapper child of
+    /arm-io/dart-sio whose reg is the contract stream (J313: mapper-admac, reg [2]), and no other
+    node's iommu-parent names that mapper;
   - audio-DART sharing.
 
 Read-only:
@@ -28,7 +31,8 @@ Read-only:
 Run (machine at "Running proxy"):
     M1N1DEVICE=... python3 tools/audio_a0_inventory.py --proxyclient <m1n1>/proxyclient \\
         --machine j313 --out <dir>/a0.json
-Host-tested part: ``compare`` (tests/test_audio_a0_inventory.py).
+Host-tested: ``compare``, and ``collect`` on an adt.py-shaped tree behind a LazyADT with a
+read-only proxy (tests/test_audio_a0_inventory.py).
 """
 import argparse
 import hashlib
