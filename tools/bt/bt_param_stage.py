@@ -20,7 +20,13 @@ Subcommands:
   stage --stage N     write the Parameters in the guest over the pinned ssh (stdin only).
   check PATH...       redaction gate: exit 1 when a file holds the address (either byte
                       order, any text form) or a calibration slice; names files only.
-  clear               remove the secret values from the guest; reset PassiveScanAllowed 0, RadioPolicy 1.
+  clear               remove the secret values from the guest; reset PassiveScanAllowed 0, RadioPolicy 1,
+                      StartMode 0 (one-shot) and drop PersistentForVersion.
+  persist --version V persistent start (0.0.17.0, BT_PERSISTENT_START.md): StartMode 1 bound to the
+                      hardware-validated package version V; never removes BdAddr/CalBlob/CalBfBlob and
+                      refuses unless the guest already holds a stage-6 setup with them.  --off: back to
+                      one-shot (StartMode 0) without clearing anything.  --skip-next-start /
+                      --reset-failures: the bench one-shots.
 
 Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
 0 ok, 1 check found a secret, 2 usage/validation/transport error.
@@ -29,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -157,6 +164,8 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
     lines.append(f"New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value {rp} -Force | Out-Null")
     # B6a: passive LE scan only with the user's yes
     lines.append(f"New-ItemProperty -Path $k -Name PassiveScanAllowed -PropertyType DWord -Value {1 if passive_scan else 0} -Force | Out-Null")
+    # experiments run one-shot (0.0.17.0): persistence is only ever set by the persist verb
+    lines.append("New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 0 -Force | Out-Null")
     # one-shot: the driver sets Arm to 0 and flushes it before its first chip write
     lines.append(f"New-ItemProperty -Path $k -Name Arm -PropertyType DWord -Value {1 if arm else 0} -Force | Out-Null")
     if posted is not None:
@@ -180,11 +189,46 @@ CLEAR_SCRIPT = "\n".join([
     "foreach ($n in 'BdAddr','CalBlob','CalBfBlob') { Remove-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue }",
     # back to the radio-off defaults: no passive scan, receive-only (bench reset it by hand after B6a)
     "if (Test-Path $k) { New-ItemProperty -Path $k -Name PassiveScanAllowed -PropertyType DWord -Value 0 -Force | Out-Null;"
-    " New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value 1 -Force | Out-Null }",
+    " New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value 1 -Force | Out-Null;"
+    # without the address and calibration a persistent start must never run (0.0.17.0)
+    " New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 0 -Force | Out-Null;"
+    " Remove-ItemProperty -Path $k -Name 'PersistentForVersion' -ErrorAction SilentlyContinue }",
     "$p=Get-ItemProperty -Path $k -ErrorAction SilentlyContinue",
     "'BT_CLEARED addr=' + [bool]$p.BdAddr + ' passive=' + $p.PassiveScanAllowed + ' radio=' + $p.RadioPolicy",
     "",
 ])
+
+
+VERSION_RE = re.compile(r"\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5}")
+
+
+def persist_script(version: str | None, skip_next: bool = False, reset_failures: bool = False) -> str:
+    """Persistent-start staging (0.0.17.0).  version None = back to one-shot.  Nothing is
+    removed; the guest prints booleans and lengths only."""
+    lines = ["$ErrorActionPreference='Stop'", f"$k='{PARAM_KEY}'",
+             "$p=Get-ItemProperty -Path $k -ErrorAction SilentlyContinue"]
+    if version is None:
+        if skip_next or reset_failures:
+            raise StageError("--skip-next-start/--reset-failures need a persistent version")
+        lines.append("New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 0 -Force | Out-Null")
+    else:
+        if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+            raise StageError("version must be four dot-separated numbers (the validated package)")
+        # a persistent profile needs the full stage-6 setup already staged (never staged here)
+        lines += ["if (-not $p -or $p.Stage -ne 6 -or $p.BdAddr.Length -ne 6 -or -not $p.CalBlob -or -not $p.CalBfBlob) {",
+                  "  'BT_PERSIST_REFUSED stage=' + $p.Stage + ' addr=' + $p.BdAddr.Length + ' cal=' + $p.CalBlob.Length; exit 3 }",
+                  f"New-ItemProperty -Path $k -Name PersistentForVersion -PropertyType String -Value '{version}' -Force | Out-Null",
+                  "New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 1 -Force | Out-Null"]
+        if skip_next:
+            lines.append("New-ItemProperty -Path $k -Name SkipNextStart -PropertyType DWord -Value 1 -Force | Out-Null")
+        if reset_failures:
+            lines.append("New-ItemProperty -Path $k -Name ResetFailures -PropertyType DWord -Value 1 -Force | Out-Null")
+    lines += ["$p=Get-ItemProperty -Path $k",
+              "'BT_PERSIST mode=' + $p.StartMode + ' version=' + $p.PersistentForVersion + ' skip=' + $p.SkipNextStart"
+              " + ' reset=' + $p.ResetFailures + ' failed=' + $p.FailedStarts + ' unclean=' + $p.UncleanExits"
+              " + ' pending=' + $p.StartPending + ' live=' + $p.LiveUnclean + ' quarantined=' + $p.QuarantinedSinceGen"
+              " + ' radio=' + $p.RadioPolicy + ' addr=' + $p.BdAddr.Length", ""]
+    return "\n".join(lines)
 
 
 def secrets_found(paths: list[str], d: dict[str, bytes]) -> list[str]:
@@ -214,6 +258,12 @@ def main(argv=None) -> int:
     c = sub.add_parser("check")
     c.add_argument("paths", nargs="+")
     sub.add_parser("clear")
+    pz = sub.add_parser("persist")
+    g = pz.add_mutually_exclusive_group(required=True)
+    g.add_argument("--version", help="the hardware-validated package version (PersistentForVersion)")
+    g.add_argument("--off", action="store_true", help="back to one-shot; nothing is removed")
+    pz.add_argument("--skip-next-start", action="store_true")
+    pz.add_argument("--reset-failures", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "extract":
@@ -229,6 +279,9 @@ def main(argv=None) -> int:
                 raise StageError("board must be alphanumeric")
             print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(), a.arm,
                                          a.allow_transmit, a.passive_scan, a.radio_tier), 60).strip())
+            return 0
+        if a.cmd == "persist":
+            print(wms.guest(persist_script(None if a.off else a.version, a.skip_next_start, a.reset_failures), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":

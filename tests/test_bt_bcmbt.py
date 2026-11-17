@@ -273,6 +273,60 @@ class Stager(unittest.TestCase):
             with self.assertRaises(st.StageError):
                 st.posted_window(bad)
 
+    def test_persistent_staging(self):
+        """0.0.17.0 review R1/point 4: persistence is a separate verb bound to a proven version;
+        it never removes BdAddr/CalBlob/CalBfBlob; experiment staging and clear return to
+        one-shot mode."""
+        d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
+        p = st.persist_script("0.0.17.0")
+        self.assertIn("Name StartMode -PropertyType DWord -Value 1", p)
+        self.assertIn("Name PersistentForVersion -PropertyType String -Value '0.0.17.0'", p)
+        self.assertNotIn("Remove-ItemProperty", p)
+        for n in ("BdAddr", "CalBlob", "CalBfBlob"):
+            self.assertNotIn(f"-Name {n} ", p)
+        # refuses unless the guest already holds a stage-6 setup with address and calibration
+        self.assertIn("BT_PERSIST_REFUSED", p)
+        self.assertIn("exit 3", p)
+        echo = [l for l in p.splitlines() if l.startswith("'")]
+        self.assertTrue(all("0x" not in l for l in echo))
+        self.assertIn("SkipNextStart -PropertyType DWord -Value 1", st.persist_script("0.0.17.0", skip_next=True))
+        self.assertIn("ResetFailures -PropertyType DWord -Value 1", st.persist_script("0.0.17.0", reset_failures=True))
+        off = st.persist_script(None)
+        self.assertIn("Name StartMode -PropertyType DWord -Value 0", off)
+        self.assertNotIn("PersistentForVersion -PropertyType", off)
+        for bad in ("0.0.17", "0.0.17.0; rm", "", "1.2.3.4.5"):
+            with self.assertRaises(st.StageError):
+                st.persist_script(bad)
+        # experiment staging and clear are one-shot
+        self.assertIn("Name StartMode -PropertyType DWord -Value 0", st.stage_script(d, 6, (0x100000, 0x3FF00000)))
+        self.assertIn("StartMode -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
+        self.assertIn("'PersistentForVersion'", st.CLEAR_SCRIPT)
+
+    def test_start_decision_order(self):
+        """0.0.17.0 review point 1: the start decision (with its flushed writes) precedes every
+        BAR write and the firmware load in stage 3; LiveUnclean is written before the child and
+        a failed write prevents it; the orderly-exit event precedes the device stop."""
+        src = (BT / "windows/AppleBcmBt.c").read_text()
+        self.assertNotIn("BtConsumeArm", src)
+        i = src.index("static NTSTATUS BtStage3(")
+        body = src[i:src.index("\n}\n", i)]
+        d = body.index("BtStartDecide(")
+        for w in ("BtWr(", "BtApply(", "BtApplyTraced(", "BtKick(", "BtLoadVerified("):
+            if w in body:
+                self.assertLess(d, body.index(w), w)
+        dec = src[src.index("static ULONG BtStartDecide("):]
+        dec = dec[:dec.index("\n}\n")]
+        self.assertLess(dec.index("ZwFlushKey"), dec.index("BtStateCheck(key"))
+        self.assertIn("if (o.start && ok)", dec)
+        si = src.index("static NTSTATUS BtSelfIoInit(")
+        sb = src[si:src.index("\n}\n", si)]
+        self.assertLess(sb.index("BCMBT_EV_RUNNING"), sb.index("BtCreateChild("))
+        self.assertLess(sb.index("BTS_PERSIST"), sb.index("BtCreateChild("))
+        xi = src.index("static NTSTATUS BtD0Exit(")
+        xb = src[xi:src.index("\n}\n", xi)]
+        self.assertLess(xb.index("BCMBT_EV_D0EXIT"), xb.index("BtDeviceStop("))
+        self.assertLess(xb.index("BCMBT_EV_D0EXIT"), xb.index("BtHostStop("))
+
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
         with tempfile.TemporaryDirectory() as t:

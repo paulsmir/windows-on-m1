@@ -38,10 +38,11 @@
 #include "bcmbt_cmdlog.h"
 #include "bcmbt_caps.h"
 #include "bcmbt_lescan.h"
+#include "bcmbt_start.h"
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.16.0"
+#define BT_VERSION_STR L"0.0.17.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -64,6 +65,7 @@ enum {
     BTS_RTI1 = 12, BTS_RTI2 = 13, BTS_RINGS = 14, BTS_SETUP = 15, BTS_BDADDR = 16,
     BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20, BTS_RESUME = 21,
     BTS_ARM = 22,
+    BTS_QUARANTINE = 23, BTS_SKIPPED = 24, BTS_PERSIST = 25,   /* persistent start (0.0.17.0) */
 };
 
 #define FIFO_N 64u
@@ -111,6 +113,8 @@ typedef struct BT_DEV {
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     bcmbt_lescan LeScan;       /* LE scan / reconnection counts (under Lock, 0.0.16.0) */
     ULONG ReceiptGen;          /* per-start generation: stamps every receipt group (0.0.16.0) */
+    BOOLEAN Persistent;        /* this chip start was decided in persistent mode (0.0.17.0) */
+    bcmbt_start_state StartSt; /* its persisted state, mirrored (PASSIVE paths only) */
     ULONGLONG StackT0;         /* child (stack) creation time */
     ULONG StackFirstCmdMs, StackLastCmdMs, ScanOnFirstMs;   /* ms after StackT0; ~0 = never (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
@@ -207,25 +211,178 @@ static VOID BtCrumb(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
     WdfRegistryClose(key);
 }
 
-/* One-shot arm for stages that write to the chip: Parameters\Arm must be 1; it is set
- * to 0 and flushed BEFORE the first BAR write, and read back.  A reboot after a hang
- * therefore cannot run the same stage again.  Returns TRUE when armed and consumed. */
-static BOOLEAN BtConsumeArm(_In_ WDFDEVICE Device)
+/* ---------------------------------------------------------------- start decision */
+/* 0.0.17.0 (BT_PERSISTENT_START.md, review R1-R3).  The decision is the pure
+ * bcmbt_start_decide; this layer reads its inputs from the service Parameters key and
+ * writes its outputs back, flushed and read back, BEFORE the first BAR write.  Any failed
+ * write or read-back means no start.  Mode 0 is the former one-shot Arm exactly. */
+static ULONG BtKeyU(_In_ WDFKEY Key, _In_ PCWSTR Name)
+{
+    UNICODE_STRING n;
+    ULONG v = 0;
+    RtlInitUnicodeString(&n, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)))
+        v = 0;
+    return v;
+}
+
+static BOOLEAN BtKeyStrIsVersion(_In_ WDFKEY Key, _In_ PCWSTR Name)
+{
+    UNICODE_STRING n, v, want;
+    WCHAR buf[32];
+    USHORT len = 0;
+    RtlInitUnicodeString(&n, Name);
+    RtlInitUnicodeString(&want, BT_VERSION_STR);
+    v.Buffer = buf;
+    v.Length = 0;
+    v.MaximumLength = sizeof(buf);
+    if (!NT_SUCCESS(WdfRegistryQueryUnicodeString(Key, &n, &len, &v)))
+        return FALSE;
+    while (v.Length >= sizeof(WCHAR) && buf[v.Length / sizeof(WCHAR) - 1] == 0)
+        v.Length -= sizeof(WCHAR);   /* a stored terminating NUL is not part of the version */
+    return RtlEqualUnicodeString(&v, &want, FALSE);
+}
+
+/* Write, then (after one flush) read back; *Ok cleared on any failure. */
+static VOID BtKeyPut(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value, _Inout_ PBOOLEAN Ok)
+{
+    UNICODE_STRING n;
+    RtlInitUnicodeString(&n, Name);
+    if (!NT_SUCCESS(WdfRegistryAssignULong(Key, &n, Value)))
+        *Ok = FALSE;
+}
+
+static VOID BtKeyCheck(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value, _Inout_ PBOOLEAN Ok)
+{
+    UNICODE_STRING n;
+    ULONG v = ~Value;
+    RtlInitUnicodeString(&n, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)) || v != Value)
+        *Ok = FALSE;
+}
+
+static BOOLEAN BtStatePut(_In_ WDFKEY Key, _In_ const bcmbt_start_state *St)
+{
+    BOOLEAN ok = TRUE;
+    BtKeyPut(Key, L"StartPending", St->pend, &ok);
+    BtKeyPut(Key, L"LiveUnclean", St->uncl, &ok);
+    BtKeyPut(Key, L"FailedStarts", St->fs, &ok);
+    BtKeyPut(Key, L"UncleanExits", St->ue, &ok);
+    return ok;
+}
+
+static VOID BtStateCheck(_In_ WDFKEY Key, _In_ const bcmbt_start_state *St, _Inout_ PBOOLEAN Ok)
+{
+    BtKeyCheck(Key, L"StartPending", St->pend, Ok);
+    BtKeyCheck(Key, L"LiveUnclean", St->uncl, Ok);
+    BtKeyCheck(Key, L"FailedStarts", St->fs, Ok);
+    BtKeyCheck(Key, L"UncleanExits", St->ue, Ok);
+}
+
+/* Decide one chip start.  Returns the decision; *Start = TRUE only when the start was
+ * decided AND every write it needs is durable.  Receipts: StartDecision (+Gen),
+ * StartWriteOk, StartFailedStarts, StartUncleanExits. */
+static ULONG BtStartDecide(_In_ PBT_DEV Ctx, _In_ BOOLEAN Gates, _Out_ PBOOLEAN Start)
 {
     WDFKEY key = NULL;
-    UNICODE_STRING name;
-    ULONG v = 0;
-    BOOLEAN ok = FALSE;
-    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ | KEY_WRITE,
-                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return FALSE;
-    RtlInitUnicodeString(&name, L"Arm");
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v == 1 &&
-        NT_SUCCESS(WdfRegistryAssignULong(key, &name, 0)) &&
-        NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))) &&
-        NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v == 0)
-        ok = TRUE;
+    bcmbt_start_in in;
+    bcmbt_start_out o;
+    BOOLEAN ok = TRUE;
+    *Start = FALSE;
+    Ctx->Persistent = FALSE;
+    RtlZeroMemory(&in, sizeof(in));
+    RtlZeroMemory(&o, sizeof(o));
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Ctx->Device), KEY_READ | KEY_WRITE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        BtReceipt(Ctx->Device, L"StartWriteOk", 0);
+        return 0;
+    }
+    in.mode = (uint8_t)(BtKeyU(key, L"StartMode") == 1);
+    in.proven = (uint8_t)(BtKeyStrIsVersion(key, L"PersistentForVersion") != FALSE);
+    in.gates = (uint8_t)(Gates != FALSE);
+    in.arm = (uint8_t)(BtKeyU(key, L"Arm") == 1);
+    in.skip = (uint8_t)(BtKeyU(key, L"SkipNextStart") == 1);
+    in.reset = (uint8_t)(BtKeyU(key, L"ResetFailures") == 1);
+    in.vmatch = (uint8_t)(BtKeyStrIsVersion(key, L"StartsVersion") != FALSE);
+    in.st.pend = (uint8_t)(BtKeyU(key, L"StartPending") == 1);
+    in.st.uncl = (uint8_t)(BtKeyU(key, L"LiveUnclean") == 1);
+    in.st.fs = BtKeyU(key, L"FailedStarts");
+    in.st.ue = BtKeyU(key, L"UncleanExits");
+    bcmbt_start_decide(&in, &o);
+    if (o.arm_w)
+        BtKeyPut(key, L"Arm", 0, &ok);
+    if (o.skip_w)
+        BtKeyPut(key, L"SkipNextStart", 0, &ok);
+    if (o.reset_w)
+        BtKeyPut(key, L"ResetFailures", 0, &ok);
+    if (o.version_w) {
+        UNICODE_STRING n, v;
+        RtlInitUnicodeString(&n, L"StartsVersion");
+        RtlInitUnicodeString(&v, BT_VERSION_STR);
+        if (!NT_SUCCESS(WdfRegistryAssignUnicodeString(key, &n, &v)))
+            ok = FALSE;
+    }
+    if (o.state_w && !BtStatePut(key, &o.st))
+        ok = FALSE;
+    {   /* review point 3: the start that entered quarantine stays named until a start
+         * happens again (never overwritten by a later quarantined boot) */
+        ULONG qg = BtKeyU(key, L"QuarantinedSinceGen");
+        if ((o.decision & 0xffu) == BCMBT_SD_QUARANTINE && qg == 0)
+            BtKeyPut(key, L"QuarantinedSinceGen", Ctx->ReceiptGen ? Ctx->ReceiptGen : 1u, &ok);
+        else if (o.start && qg != 0)
+            BtKeyPut(key, L"QuarantinedSinceGen", 0, &ok);
+    }
+    if (o.arm_w || o.skip_w || o.reset_w || o.version_w || o.state_w) {
+        if (!NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))))
+            ok = FALSE;
+        if (o.arm_w)
+            BtKeyCheck(key, L"Arm", 0, &ok);
+        if (o.skip_w)
+            BtKeyCheck(key, L"SkipNextStart", 0, &ok);
+        if (o.reset_w)
+            BtKeyCheck(key, L"ResetFailures", 0, &ok);
+        if (o.version_w && !BtKeyStrIsVersion(key, L"StartsVersion"))
+            ok = FALSE;
+        if (o.state_w)
+            BtStateCheck(key, &o.st, &ok);
+    }
     WdfRegistryClose(key);
+    BtReceipt(Ctx->Device, L"StartDecision", o.decision);
+    BtReceipt(Ctx->Device, L"StartDecisionGen", Ctx->ReceiptGen);
+    BtReceipt(Ctx->Device, L"StartWriteOk", ok ? 1u : 0u);
+    BtReceipt(Ctx->Device, L"StartFailedStarts", o.st.fs);
+    BtReceipt(Ctx->Device, L"StartUncleanExits", o.st.ue);
+    if (o.start && ok) {
+        *Start = TRUE;
+        Ctx->Persistent = (o.decision & BCMBT_SD_F_PERSISTENT) != 0;
+        Ctx->StartSt = o.st;
+    }
+    return o.decision;
+}
+
+/* A lifecycle event of a persistent start (no-op for a one-shot start).  Returns FALSE
+ * when the changed state could not be made durable. */
+static BOOLEAN BtStartEvent(_In_ PBT_DEV Ctx, _In_ bcmbt_start_ev Ev)
+{
+    WDFKEY key = NULL;
+    bcmbt_start_state st;
+    BOOLEAN ok = TRUE;
+    if (!Ctx->Persistent)
+        return TRUE;
+    st = Ctx->StartSt;
+    if (!bcmbt_start_event(&st, Ev))
+        return TRUE;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Ctx->Device), KEY_READ | KEY_WRITE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        ok = FALSE;
+    if (ok) {
+        if (!BtStatePut(key, &st) || !NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))))
+            ok = FALSE;
+        BtStateCheck(key, &st, &ok);
+        WdfRegistryClose(key);
+    }
+    Ctx->StartSt = st;
+    BtReceipt(Ctx->Device, L"StartLastEvent", (ULONG)Ev | (ok ? 0u : 0x100u));
     return ok;
 }
 
@@ -780,18 +937,37 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
 
     RtlZeroMemory(w, sizeof(w));
     BtReached(Ctx, BTS_FILES);
-    if (!Ctx->BarWritesAllowed) {
-        /* EXP2579: a non-posted BAR write can stall the CPU beyond any timeout */
-        BtFail(Ctx, BTS_MAP, STATUS_DEVICE_CONFIGURATION_ERROR);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    {   /* 0.0.17.0: one decision before the first BAR write (bcmbt_start.h) */
+        BOOLEAN start = FALSE;
+        ULONG d = BtStartDecide(Ctx, Ctx->BarWritesAllowed, &start);
+        switch (d & 0xffu) {
+        case BCMBT_SD_GATES:
+            /* EXP2579: a non-posted BAR write can stall the CPU beyond any timeout */
+            BtFail(Ctx, BTS_MAP, STATUS_DEVICE_CONFIGURATION_ERROR);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        case BCMBT_SD_SKIPPED:
+            BtReached(Ctx, BTS_SKIPPED);
+            BtFail(Ctx, BTS_SKIPPED, STATUS_DEVICE_NOT_READY);
+            return STATUS_DEVICE_NOT_READY;
+        case BCMBT_SD_QUARANTINE:
+            BtReached(Ctx, BTS_QUARANTINE);
+            BtFail(Ctx, BTS_QUARANTINE, STATUS_DEVICE_NOT_READY);
+            return STATUS_DEVICE_NOT_READY;
+        case BCMBT_SD_START:
+            if (!start) {   /* decided, but a write or read-back failed: no start */
+                BtCrumb(Ctx->Device, L"ArmConsumed", 0);
+                BtFail(Ctx, BTS_PERSIST, STATUS_DEVICE_NOT_READY);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            break;
+        default:
+            /* not armed (or the decision could not be read): no chip write */
+            BtCrumb(Ctx->Device, L"ArmConsumed", 0);
+            BtFail(Ctx, BTS_ARM, STATUS_DEVICE_NOT_READY);
+            return STATUS_DEVICE_NOT_READY;
+        }
+        BtCrumb(Ctx->Device, L"ArmConsumed", Ctx->Persistent ? 2u : 1u);   /* 2 = persistent start */
     }
-    if (!BtConsumeArm(Ctx->Device)) {
-        /* not armed (or the arm could not be consumed durably): no chip write */
-        BtCrumb(Ctx->Device, L"ArmConsumed", 0);
-        BtFail(Ctx, BTS_ARM, STATUS_DEVICE_NOT_READY);
-        return STATUS_DEVICE_NOT_READY;
-    }
-    BtCrumb(Ctx->Device, L"ArmConsumed", 1);
     st = BtLoadVerified(Ctx, L"FirmwarePath", L"FirmwareSha256", ".bin", 4u << 20, L"FirmwareVerdict", &fw, &fwLen);
     if (!NT_SUCCESS(st)) {
         BtFail(Ctx, BTS_FILES, st);
@@ -1709,6 +1885,8 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
                 ctx->TimerOn = TRUE;
                 WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
             }
+            if (ctx->Stage >= 6)
+                (VOID)BtStartEvent(ctx, BCMBT_EV_RESUME);   /* live again: unclean until D0Exit */
             return STATUS_SUCCESS;
         }
         /* power was lost: firmware back in ROM, ring indices stale -> full re-boot */
@@ -1728,6 +1906,10 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
         st = BtStage4(ctx);
     if (NT_SUCCESS(st) && ctx->Stage >= 5)
         st = BtStage5(ctx);
+    /* 0.0.17.0 proof point: the chip bring-up of the staged stages finished (BTS_READY at
+     * stage >= 5); a failure that returned is a clean failed start.  No-op unless this
+     * start was persistent (BtStartDecide ran in BtStage3 and set Persistent). */
+    (VOID)BtStartEvent(ctx, NT_SUCCESS(st) ? BCMBT_EV_READY : BCMBT_EV_CLEAN_FAIL);
     if (NT_SUCCESS(st) && ctx->Stage >= 6) {
         ctx->TimerOn = TRUE;
         WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(ctx->PollMs));
@@ -1962,6 +2144,9 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
         WdfTimerStop(ctx->Timer, TRUE);
         ctx->TimerOn = FALSE;
     }
+    /* 0.0.17.0: an orderly exit of any kind (radio off, sleep, fn1 restart or removal,
+     * shutdown) clears LiveUnclean; only a boot on which this never ran counts as unclean */
+    (VOID)BtStartEvent(ctx, BCMBT_EV_D0EXIT);
     if (Target == WdfPowerDeviceD3Final) {
         BtDeviceStop(ctx);       /* still in D0: BME off and FLR before pci.sys powers down */
     } else {
@@ -1984,6 +2169,11 @@ static NTSTATUS BtSelfIoInit(_In_ WDFDEVICE Device)
     if (ctx->Stage < 6 || ctx->Failed || !ctx->RingsOpen)
         return STATUS_SUCCESS;
     BtReached(ctx, BTS_CHILD);
+    /* 0.0.17.0: LiveUnclean flushed before the child exists; if that fails, no child */
+    if (!BtStartEvent(ctx, BCMBT_EV_RUNNING)) {
+        BtFail(ctx, BTS_PERSIST, STATUS_DEVICE_NOT_READY);
+        return STATUS_SUCCESS;
+    }
     ctx->StackT0 = KeQueryInterruptTime();   /* the stack's command timing starts here */
     st = BtCreateChild(ctx);
     BtReceipt(Device, L"ChildStatus", (ULONG)st);
