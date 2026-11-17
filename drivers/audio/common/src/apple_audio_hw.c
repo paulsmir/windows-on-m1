@@ -466,3 +466,81 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4])
     words[3] = AA_ADMAC_DESC_NOTIFY;
     return 0;
 }
+
+/* ------------------------------------------------------------- MCA RX -- */
+
+int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    uint32_t c, p, conf, conf_mask, adapter, pad;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaTxAllowed(link))
+        return -1;
+    c = link->fe_cluster;
+    p = link->be_port;
+    r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
+    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+    conf_mask = AA_MCA_CONF_WIDTH_MASK | AA_MCA_CONF_NCHANS_MASK | AA_MCA_CONF_SYNC_SEL_MASK |
+                AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 | AA_MCA_CONF_UNK3 | AA_MCA_CONF_NO_DATA_FEEDBACK;
+    conf = (uint32_t)(link->slots - 1u) | AaWidthBits(link->slot_width) |
+           ((c + 1u) << AA_MCA_CONF_SYNC_SEL_SHIFT) | AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 |
+           AA_MCA_CONF_NO_DATA_FEEDBACK;
+    r |= CL_M(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, conf_mask, conf);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x0u, 0xffffffffu);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x4u, ~AaCropMask(link->slot_mask, link->channels));
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, 1u << p);
+    pad = 32u - link->sample_width;
+    adapter = ((uint32_t)link->channels << AA_MCA_DMA_ADAPTER_NCHANS_SHIFT) |
+              (2u << AA_MCA_DMA_ADAPTER_TX_NCHANS_SHIFT) | (2u << AA_MCA_DMA_ADAPTER_RX_NCHANS_SHIFT) |
+              (pad << AA_MCA_DMA_ADAPTER_TX_LSB_PAD_SHIFT) | (pad << AA_MCA_DMA_ADAPTER_RX_MSB_PAD_SHIFT);
+    r |= SW_W(c, c * AA_MCA_SWITCH_STRIDE + 0x4000u, adapter);
+    return r ? -1 : 0;
+}
+
+int AaMcaPlanRxArm(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    uint32_t c, conf, st;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaTxAllowed(link))
+        return -1;
+    c = link->fe_cluster;
+    conf = AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF;
+    st = AA_MCA_RX_OFF + AA_MCA_SERDES_STATUS;
+    r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, 0);
+    r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, 7u << AA_MCA_CONF_SYNC_SEL_SHIFT);
+    r |= CL_M(c, st, AA_MCA_SERDES_EN | AA_MCA_SERDES_RST, AA_MCA_SERDES_RST);
+    r |= DELAY(50);
+    r |= CL_X(c, st, AA_MCA_SERDES_RST);
+    r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, 0);
+    r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, (c + 1u) << AA_MCA_CONF_SYNC_SEL_SHIFT);
+    r |= DELAY(100);
+    return r ? -1 : 0;
+}
+
+int AaMcaPlanRxRun(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaTxAllowed(link))
+        return -1;
+    return CL_M(link->fe_cluster, AA_MCA_RX_OFF + AA_MCA_SERDES_STATUS, AA_MCA_SERDES_EN | AA_MCA_SERDES_RST,
+                AA_MCA_SERDES_EN);
+}
+
+int AaMcaPlanRxStop(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaTxAllowed(link))
+        return -1;
+    return CL_M(link->fe_cluster, AA_MCA_RX_OFF + AA_MCA_SERDES_STATUS, AA_MCA_SERDES_EN, 0);
+}

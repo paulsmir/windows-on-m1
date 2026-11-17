@@ -203,6 +203,14 @@ int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan);
 /* BE shutdown: port clocks/data off, then FE clocks off. */
 int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan);
 
+/* Capture on the same link (Asahi mca.c, RX on SERDES B): RX conf with
+ * NO_DATA_FEEDBACK, slot masks, RX port select = this BE port, DMA adapter B,
+ * port clocks (idempotent with TX).  Speaker ports are refused like TX. */
+int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan);
+int AaMcaPlanRxArm(const struct aa_link_config *link, struct aa_plan *plan);
+int AaMcaPlanRxRun(const struct aa_link_config *link, struct aa_plan *plan);
+int AaMcaPlanRxStop(const struct aa_link_config *link, struct aa_plan *plan);
+
 /* ------------------------------------------------------------------------
  * Apple GPIO pin registers (one 32-bit word per pin at base + 4*pin).
  * Bit 0 output data; mode [3:1] (1 = output).  Same encoding as

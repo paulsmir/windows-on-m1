@@ -51,6 +51,15 @@ paths) and with the DART model accepted for audio; needs `aop.rs` to design the
 RTKit/EPIC client and the AOP firmware-version table (versioned module).
 
 ## 5. Headset microphone (jack) — can come first
+
+Status 2026-11-17: deterministic plans exist and are host-tested —
+`AaMcaPlanRxConfigure/Arm/Run/Stop` (RXB, NO_DATA_FEEDBACK, RX port = BE port,
+DMA adapter B; RX port value 4 for port 2 matches m1n1 `audio_capture.py`) and
+`Cs42l83PlanCaptureConfigure/PowerUp/PowerDown` (ASP TX 0x4f, ADC + ASP DAO
+power, TX enable, SDOUT1/2). Missing before a capture sheet: headset bias +
+type detection (U-J2: `cs42l42_init_hs_type_detect`, HSBIAS/HSDET registers and
+the threshold values from the binding header), the ACX capture circuit, the
+ADMAC RX channel path in the driver.
 CS42L83 ADC -> MCA port 2 -> FE cluster 0 RXB -> ADMAC channel 3 (machine table
 `headphone.admac_rx_channel`). Needs: codec capture plan (ASP TX, ADC power,
 headset type detection = U-J2), MCA RX plan (RXB conf incl. NO_DATA_FEEDBACK,

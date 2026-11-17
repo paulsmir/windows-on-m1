@@ -771,6 +771,39 @@ static void TestJackAndFormats(void)
     }
 }
 
+static void TestHeadsetCapturePlans(void)
+{
+    struct aa_link_config l = HeadphoneLink(48000);
+    struct aa_plan plan;
+    const struct aa_op *op;
+    uint32_t i;
+
+    /* MCA RX on FE 0 / port 2: conf 2 slots 32-bit sync 1 + UNK1|UNK2|NO_DATA_FEEDBACK. */
+    CHECK(AaMcaPlanRxConfigure(&l, &plan) == 0);
+    CHECK((op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, 0)) &&
+          op->value == 0x1b101u && op->mask == 0x7f1ffu);
+    CHECK((op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, 0)) && op->value == 0x4u);
+    CHECK((op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 0, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 4u, 0)) &&
+          op->value == 0xfffffffcu);
+    CHECK((op = Find(&plan, AA_BLOCK_MCA_SWITCH, 0, 0x4000u, 0)) && op->value == 0x204040u);
+    CHECK(AaMcaPlanRxArm(&l, &plan) == 0 && plan.ops[2].offset == 0x400u && plan.ops[4].kind == AA_OP_EXPECT_CLEAR);
+    CHECK(AaMcaPlanRxRun(&l, &plan) == 0 && plan.ops[0].offset == 0x400u && plan.ops[0].value == 1u);
+    CHECK(AaMcaPlanRxStop(&l, &plan) == 0 && plan.ops[0].mask == 1u && plan.ops[0].value == 0u);
+    l.be_port = 1;
+    CHECK(AaMcaPlanRxConfigure(&l, &plan) != 0); /* speaker port refused */
+
+    /* Codec capture: ASP TX ch2 high phase, 32-bit -> 0x4f; clock part shared; no ASP RX ops. */
+    CHECK(Cs42l83PlanCaptureConfigure(3072000u, 48000u, 4u, &plan) == 0);
+    CHECK(plan.ops[0].offset == CS42L83_ASP_TX_CH_AP_RES && plan.ops[0].value == 0x4fu && plan.ops[0].mask == 0xcfu);
+    CHECK(Find(&plan, AA_BLOCK_CODEC, 0, CS42L83_PLL_DIV_INT, 0) != NULL);
+    for (i = 0; i < plan.count; i++)
+        CHECK(plan.ops[i].offset != CS42L83_ASP_RX_DAI0_EN && plan.ops[i].offset != CS42L83_SP_RX_CH_SEL);
+    CHECK(Cs42l83PlanCapturePowerUp(&plan) == 0 && plan.count == 5);
+    CHECK(plan.ops[1].offset == CS42L83_PWR_CTL1 && plan.ops[1].mask == 0x84u && plan.ops[1].value == 0);
+    CHECK(plan.ops[4].offset == CS42L83_ASP_TX_CH_EN && plan.ops[4].value == 3u);
+    CHECK(Cs42l83PlanCapturePowerDown(&plan) == 0 && plan.ops[2].value == 0x84u);
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -785,6 +818,7 @@ int main(void)
     TestProtectionSyntheticProperties();
     TestSpeakerPath();
     TestJackAndFormats();
+    TestHeadsetCapturePlans();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

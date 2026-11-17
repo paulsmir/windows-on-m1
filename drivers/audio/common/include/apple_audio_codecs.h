@@ -76,6 +76,10 @@ enum cs42l83_jack {
 #define CS42L83_PLL_CTL3 0x1508u
 #define CS42L83_PLL_CAL_RATIO 0x150au
 #define CS42L83_PLL_CTL4 0x151bu
+#define CS42L83_ASP_TX_SZ_EN 0x2901u
+#define CS42L83_ASP_TX_CH_EN 0x2902u
+#define CS42L83_ASP_TX_CH_AP_RES 0x2903u
+#define CS42L83_PWR_CAPTURE (CS42L83_PWR_ASP_DAO_PDN | CS42L83_PWR_ADC_PDN)
 #define CS42L83_HP_CTL 0x2001u
 #define CS42L83_HP_CTL_MUTE_AB 0x0cu
 #define CS42L83_MIXER_CHA_VOL 0x2301u
@@ -142,6 +146,18 @@ int Cs42l83PlanPlaybackMute(struct aa_plan *plan);
 int Cs42l83PlanJackDetectInit(int ts_inv, struct aa_plan *plan);
 /* TSRS_PLUG_STATUS -> state ((reg & 0x0c) >> 2: 3 plugged, 0 unplugged, else transition). */
 enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status);
+
+/*
+ * Headset-mic capture (cs42l42 hw_params capture + DAPM): ASP TX channel 1 on
+ * the low LRCLK phase, channel 2 high, resolution from sample_bytes, plus the
+ * same PLL/LRCLK/ASRC configuration as playback; power-up = SCLK enable, ASP
+ * DAO + ADC on (20 ms), ASP TX enable, SDOUT1/2 enable.  The PLL start lives
+ * in the unmute plan and is shared with playback.  NOT included (U-J2): the
+ * headset bias and type detection the mic needs to produce signal.
+ */
+int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan);
+int Cs42l83PlanCapturePowerUp(struct aa_plan *plan);
+int Cs42l83PlanCapturePowerDown(struct aa_plan *plan);
 
 /* Device id from DEVID_AB, DEVID_CD, DEVID_E (upper nibble). */
 uint32_t Cs42l83DeviceId(uint8_t ab, uint8_t cd, uint8_t e);

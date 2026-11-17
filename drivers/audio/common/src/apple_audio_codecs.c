@@ -315,3 +315,59 @@ enum cs42l83_jack Cs42l83JackDecode(uint8_t tsrs_plug_status)
     default: return CS42L83_JACK_TRANSITION;
     }
 }
+
+int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan)
+{
+    uint32_t i, w;
+    struct aa_plan clk;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (sample_bytes < 2 || sample_bytes > 4)
+        return -1;
+    /* Reuse the playback clock part (PLL, LRCLK, ASRC); drop its ASP RX ops. */
+    if (Cs42l83PlanPlaybackConfigure(sclk_hz, sample_rate, 2, sample_bytes, &clk))
+        return -1;
+    w = sample_bytes - 1u;
+    if (C_M(CS42L83_ASP_TX_CH_AP_RES, 0xcfu, 0x40u | (w << 2) | w))
+        return -1;
+    for (i = 0; i < clk.count; i++) {
+        uint32_t off = clk.ops[i].offset;
+        if (off == CS42L83_ASP_RX_DAI0_CH1_AP_RES || off == CS42L83_ASP_RX_DAI0_CH2_AP_RES ||
+            off == CS42L83_SP_RX_CH_SEL || off == CS42L83_ASP_RX_DAI0_EN)
+            continue;
+        if (plan->count >= AA_PLAN_MAX_OPS)
+            return -1;
+        plan->ops[plan->count++] = clk.ops[i];
+    }
+    return 0;
+}
+
+int Cs42l83PlanCapturePowerUp(struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_ASP_CLK_CFG, CS42L83_ASP_SCLK_EN, CS42L83_ASP_SCLK_EN);
+    r |= C_M(CS42L83_PWR_CTL1, CS42L83_PWR_CAPTURE, 0);
+    r |= C_DELAY(CS42L83_HP_ADC_EN_TIME_US);
+    r |= C_M(CS42L83_ASP_TX_SZ_EN, 0x01u, 0x01u);
+    r |= C_M(CS42L83_ASP_TX_CH_EN, 0x03u, 0x03u);
+    return r ? -1 : 0;
+}
+
+int Cs42l83PlanCapturePowerDown(struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    r |= C_M(CS42L83_ASP_TX_CH_EN, 0x03u, 0);
+    r |= C_M(CS42L83_ASP_TX_SZ_EN, 0x01u, 0);
+    r |= C_M(CS42L83_PWR_CTL1, CS42L83_PWR_CAPTURE, CS42L83_PWR_CAPTURE);
+    return r ? -1 : 0;
+}
