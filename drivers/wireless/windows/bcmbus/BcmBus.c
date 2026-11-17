@@ -4151,10 +4151,14 @@ VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         bp.wr32 = BcmBpWr32;
         bp.rd16 = BcmBpRd16;
         bp.delay_us = BcmBpDelay;
-        Ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_watchdog_reset(&bp, Ctx->Cores);
+        /* 0.1.52.0 (EXP2639: at an ordered restart the CR4-passive reads after the watchdog
+         * reset hit a function the reset had taken down, 32+ faulted BAR0 reads at RESET_CTL
+         * 0x800 / IOCTL 0x408).  Halt the ARM and the D11 core first, then arm the watchdog as
+         * the very last access (no delay, no read after it). */
         Ctx->WindowCached = ~0u;
         (VOID)bcm_bp_cr4_set_passive(&bp, Ctx->Cores);
+        Ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_watchdog_fire(&bp, Ctx->Cores);
         Ctx->FwStarted = FALSE;
         did = 1;
     }

@@ -9,7 +9,8 @@
 #define MAXW 2048
 static uint32_t waddr[MAXW], wval[MAXW];
 static unsigned nw;
-static uint32_t log_addr[64], log_val[64];
+static uint32_t log_addr[64], log_val[64], log_rd[64];
+static unsigned nreads;
 static unsigned nlog;
 static uint32_t delays;
 static uint32_t bank_sel;
@@ -29,6 +30,7 @@ static void set(uint32_t a, uint32_t v)
 }
 static uint32_t rd32(void *ctx, uint32_t a)
 {
+    nreads++;
     (void)ctx;
     if (cr4_base && a == cr4_base + BCM_CR4_REG_BANKINFO)
         return bank_info[bank_sel & 7u];
@@ -44,6 +46,7 @@ static void wr32(void *ctx, uint32_t a, uint32_t v)
         bank_sel = v;
     if (nlog < 64) {
         log_addr[nlog] = a;
+        log_rd[nlog] = nreads;
         log_val[nlog++] = v;
     }
     set(a, v);
@@ -213,6 +216,20 @@ int main(void)
     assert(log_addr[1] == cc->base + BCM_CC_REG_WATCHDOG && log_val[1] == 0x10000004u);
     assert(log_addr[2] == cc->base + BCM_CC_REG_INTSTATUS && log_val[2] == 0x10000001u);
     assert(delays == 10000);
+
+    /* 0.1.52.0: watchdog fire - same arming writes, nothing after the last one */
+    set(cc->base + BCM_CC_REG_WATCHDOG, 0);
+    nlog = 0;
+    delays = 0;
+    assert(bcm_bp_watchdog_fire(&BP, &cores) == BCM_BP_OK);
+    assert(nlog == 2);
+    assert(log_addr[0] == cc->base + BCM_CC_REG_WATCHDOG && log_val[0] == 0x10000000u);
+    assert(log_addr[1] == cc->base + BCM_CC_REG_WATCHDOG && log_val[1] == 0x10000004u);
+    {
+        unsigned before = nreads;
+        assert(log_rd[1] == before);           /* no read after the last write */
+    }
+    assert(delays == 0);
 
     /* passive: CR4 halted in reset, D11 disabled; active: halt released */
     {

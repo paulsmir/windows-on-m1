@@ -715,7 +715,8 @@ class W5Connect(unittest.TestCase):
         self.assertIn("if (!ctx->DxDone) {", rel)
         self.assertNotIn("bcm_bp_watchdog_reset", rel)          # only via BcmBusQuiesceChip
         self.assertNotIn("BcmPcie2Wr(", rel)
-        self.assertEqual(BUS.count("bcm_bp_watchdog_reset(&bp, Ctx->Cores);") + BUS.count("bcm_bp_watchdog_reset(&bp, ctx->Cores);"), 1)
+        # 0.1.52.0: the stop path arms the watchdog with bcm_bp_watchdog_fire (no read after it)
+        self.assertEqual(BUS.count("bcm_bp_watchdog_fire(&bp, Ctx->Cores);") + BUS.count("bcm_bp_watchdog_reset(&bp, ctx->Cores);"), 1)
         # every asynchronous reader is gated
         self.assertIn("if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))", body(BUS, "BOOLEAN BcmBusLiveTick("))
         self.assertIn("if (!BcmBusHwOk(ctx) || !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))", body(BUS, "BcmEvtDpc(_In_ WDFINTERRUPT"))
@@ -773,6 +774,19 @@ class W5Connect(unittest.TestCase):
         for v in vals:
             low = v & 0x3f
             self.assertFalse(low == 0 or (low & (low - 1)) == 0, hex(v))
+
+    def test_quiesce_no_access_after_watchdog_0152(self):
+        # 0.1.52.0 (EXP2639: faulted BAR0 reads from BcmBpRd32 at RESET_CTL/IOCTL after the
+        # stop's watchdog reset at an ordered restart): CR4 passive first, then the watchdog
+        # armed as the last access; the stop path never uses the read-after-reset variant.
+        q = body(BUS, "VOID BcmBusQuiesceChip(")
+        self.assertLess(q.index("bcm_bp_cr4_set_passive(&bp, Ctx->Cores);"), q.index("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"))
+        self.assertNotIn("bcm_bp_watchdog_reset", q)
+        tail = q[q.index("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"):]
+        for x in ("bcm_bp_", "BcmPcie2", "BcmTcm", "READ_REGISTER", "WRITE_REGISTER", "BcmBpRd", "BcmBpWr"):
+            self.assertNotIn(x, tail[len("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"):], x)
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
+        self.assertNotIn("bcm_bp_watchdog_reset", rel)
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

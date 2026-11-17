@@ -129,6 +129,11 @@ int bcm_bp_otp_read(const bcm_bp *bp, const bcm_chip_desc *chip, const bcm_bp_co
  * and restores PCIe LinkCtl/ASPM around it and re-validates the chip ID afterwards.
  */
 int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores);
+/* 0.1.52.0 (EXP2639: reads after the reset at a stop faulted): arm the whole-chip watchdog
+ * and return.  Every read happens before the arming writes; after the last write there is
+ * no access, no delay and no INTSTATUS ack - for the stop path, where the function stops
+ * answering once the reset (it also resets PCIe function 0) takes effect. */
+int bcm_bp_watchdog_fire(const bcm_bp *bp, const bcm_bp_cores *cores);
 
 /* AI agent sequences (brcmf_chip_ai_coredisable / brcmf_chip_ai_resetcore). */
 void bcm_bp_core_disable(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
