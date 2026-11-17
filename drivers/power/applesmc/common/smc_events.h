@@ -28,6 +28,20 @@ struct smc_event {
 };
 void smc_event_decode(smc_u32 id, struct smc_event *ev);
 
+/*
+ * What the driver does for one decoded event (PWR4_EVENTS_LID_BUTTON_AC.md section 4).
+ * Supply and critical events never carry the new state: they only trigger an immediate
+ * battery/AC re-read (ON_LINE / CRITICAL come from CHIS / BCF0, never from the event id).
+ * HELD_LONG is the SMC's own forced power-off: Windows cannot stop it, so nothing is
+ * started (no shutdown race); HELD_SHORT and unknown ids are counted only.
+ */
+#define SMC_ACT_NONE 0x0u
+#define SMC_ACT_BATTERY_REFRESH 0x1u /* re-read battery + AC now; StatusNotify on change */
+#define SMC_ACT_LID 0x2u             /* complete a pending lid IRP (tracker word) */
+#define SMC_ACT_POWER_BUTTON 0x4u    /* complete a pending power-button IRP on press */
+#define SMC_ACT_COUNT_ONLY 0x8u      /* telemetry counter only */
+smc_u32 smc_event_actions(const struct smc_event *ev);
+
 /* Mapping to the Windows system-button interface (poclass.h values mirrored). */
 #define SMC_SYS_BUTTON_POWER 0x00000001u
 #define SMC_SYS_BUTTON_LID 0x00000004u

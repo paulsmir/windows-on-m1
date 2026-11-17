@@ -165,6 +165,8 @@ m1n1.
 - `Rate`: magnitude from B0AP (mW) — or `|B0AC| × B0AV / 1000` when B0AP is absent — and the
   sign from the derived state: discharging → negative, charging → positive, else 0. This keeps
   the Windows sign right whatever sign convention the SMC uses (to be observed in PWR-R2).
+  In relative mode a (dis)charging rate is `BATTERY_UNKNOWN_RATE` (mW against % is a unit
+  mismatch); full / not charging → 0. Full translation table: PWR3_BATTERY_CONTRACT.md.
 - `PowerState`: ON_LINE ⇔ CHIS ≠ 0 (fallback CHCE); CHARGING / DISCHARGING per the Asahi
   status order (CH0R inhibit → discharging; no charger → discharging; full → neither;
   CHNC flags → not charging; else charging); CRITICAL ⇔ BCF0 ≠ 0 (Asahi's only signal; a load

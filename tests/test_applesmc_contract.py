@@ -75,6 +75,25 @@ class Portability(unittest.TestCase):
                     self.assertIsNone(self.MACHINE.search(line), f"{p.relative_to(ROOT)}:{n}: {line}")
 
 
+    def test_every_power_note_has_portability(self):
+        notes = sorted((ROOT / "docs/drivers/power").glob("PWR*.md"))
+        self.assertGreaterEqual(len(notes), 6)
+        for note in notes:
+            self.assertIn("## PORTABILITY", note.read_text(encoding="utf-8"), note.name)
+
+    def test_wdk_mirrors_are_pinned(self):
+        """Every poclass value mirrored in the WDK-free core is C_ASSERTed in the driver."""
+        core = (DRV / "common/smc_battery.h").read_text() + (DRV / "common/smc_events.h").read_text()
+        glue = (DRV / "windows/src/battery.c").read_text()
+        mirrors = re.findall(r"#define (SMC_(?:BATT|SYS_BUTTON)_[A-Z_]+) 0x", core)
+        self.assertGreaterEqual(len(mirrors), 17)
+        for name in mirrors:
+            wdk = name[len("SMC_"):]
+            if wdk.startswith("BATT_"):
+                wdk = "BATTERY_" + wdk[len("BATT_"):]
+            self.assertRegex(glue, r"C_ASSERT\(%s == %s\);" % (name, wdk), name)
+
+
 class ReadOnlyPolicy(unittest.TestCase):
     def test_no_write_builders_outside_policy(self):
         """Only smc_proto.c may encode WRITE_KEY/RW_KEY, and only behind the policy."""

@@ -5,6 +5,7 @@
  * refuses every level (no charge control from Windows in v1).
  */
 #include "applesmc_device.h"
+#include "smc_events.h"
 
 static BCLASS_QUERY_TAG_CALLBACK QueryTag;
 static BCLASS_QUERY_INFORMATION_CALLBACK QueryInformation;
@@ -12,6 +13,25 @@ static BCLASS_QUERY_STATUS_CALLBACK QueryStatus;
 static BCLASS_SET_STATUS_NOTIFY_CALLBACK SetStatusNotify;
 static BCLASS_DISABLE_STATUS_NOTIFY_CALLBACK DisableStatusNotify;
 static BCLASS_SET_INFORMATION_CALLBACK SetInformation;
+
+/* The core mirrors the batclass/poclass values so it builds without the WDK; pin them. */
+C_ASSERT(SMC_BATT_POWER_ON_LINE == BATTERY_POWER_ON_LINE);
+C_ASSERT(SMC_BATT_DISCHARGING == BATTERY_DISCHARGING);
+C_ASSERT(SMC_BATT_CHARGING == BATTERY_CHARGING);
+C_ASSERT(SMC_BATT_CRITICAL == BATTERY_CRITICAL);
+C_ASSERT(SMC_BATT_CAPACITY_RELATIVE == BATTERY_CAPACITY_RELATIVE);
+C_ASSERT(SMC_BATT_SYSTEM_BATTERY == BATTERY_SYSTEM_BATTERY);
+C_ASSERT(SMC_BATT_UNKNOWN_CAPACITY == BATTERY_UNKNOWN_CAPACITY);
+C_ASSERT(SMC_BATT_UNKNOWN_VOLTAGE == BATTERY_UNKNOWN_VOLTAGE);
+C_ASSERT(SMC_BATT_UNKNOWN_RATE == BATTERY_UNKNOWN_RATE);
+C_ASSERT(SMC_BATT_UNKNOWN_TIME == BATTERY_UNKNOWN_TIME);
+C_ASSERT(SMC_SYS_BUTTON_POWER == SYS_BUTTON_POWER);
+C_ASSERT(SMC_SYS_BUTTON_LID == SYS_BUTTON_LID);
+C_ASSERT(SMC_SYS_BUTTON_WAKE == SYS_BUTTON_WAKE);
+C_ASSERT(SMC_SYS_BUTTON_LID_OPEN == SYS_BUTTON_LID_OPEN);
+C_ASSERT(SMC_SYS_BUTTON_LID_CLOSED == SYS_BUTTON_LID_CLOSED);
+C_ASSERT(SMC_SYS_BUTTON_LID_INITIAL == SYS_BUTTON_LID_INITIAL);
+C_ASSERT(SMC_SYS_BUTTON_LID_CHANGED == SYS_BUTTON_LID_CHANGED);
 
 static const WCHAR DeviceNameFallback[] = L"Apple Internal Battery";
 static const WCHAR ManufacturerName[] = L"Apple";
@@ -137,7 +157,7 @@ static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
     }
     case BatteryGranularityInformation: {
         BATTERY_REPORTING_SCALE scale;
-        scale.Granularity = (ctx->View.capabilities & BATTERY_CAPACITY_RELATIVE) ? 1u : 10u;
+        scale.Granularity = ctx->View.granularity;
         scale.Capacity = ctx->View.designed_capacity;
         status = CopyOut(Buffer, BufferLength, &scale, sizeof(scale), ReturnedLength);
         break;
@@ -152,13 +172,7 @@ static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
         break;
     case BatteryEstimatedTime: {
         /* AtRate != 0 asks for the time at that (negative = discharge) rate. */
-        ULONG t = ctx->View.estimated_time_s;
-        if (AtRate != 0) {
-            t = BATTERY_UNKNOWN_TIME;
-            if (AtRate < 0 && !(ctx->View.capabilities & BATTERY_CAPACITY_RELATIVE) &&
-                ctx->View.capacity != BATTERY_UNKNOWN_CAPACITY)
-                t = (ULONG)((ULONGLONG)ctx->View.capacity * 3600u / (ULONGLONG)(-(LONGLONG)AtRate));
-        }
+        ULONG t = smc_battery_time_at(&ctx->View, AtRate);
         status = CopyOut(Buffer, BufferLength, &t, sizeof(ULONG), ReturnedLength);
         break;
     }

@@ -9,6 +9,7 @@
 #include "sim_smc.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -351,6 +352,241 @@ static void test_battery(void)
     }
 }
 
+/* PWR3_BATTERY_CONTRACT.md: one case per Windows status bit / charge-state branch. */
+#define DROP(r, k) ((r)->present &= ~(1u << (k)))
+struct xlat_case {
+    const char *name;
+    int on_ac;           /* base_battery fixture */
+    enum smc_bkey k1;    /* first override (SMC_BK_COUNT = none) */
+    smc_s64 v1;          /* value; INT64_MIN = drop the key */
+    enum smc_bkey k2;
+    smc_s64 v2;
+    enum smc_charge_state state;
+    smc_u32 power_state; /* exact BATTERY_STATUS.PowerState */
+    int rate_sign;       /* -1, 0, +1, 2 = BATTERY_UNKNOWN_RATE */
+};
+#define NONE SMC_BK_COUNT, 0
+#define GONE INT64_MIN
+static const struct xlat_case xlat_cases[] = {
+    { "battery", 0, NONE, NONE, SMC_CHG_DISCHARGING, SMC_BATT_DISCHARGING, -1 },
+    { "ac charging", 1, NONE, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "ac full (BSFC)", 1, SMC_BK_BSFC, 1, NONE, SMC_CHG_FULL, SMC_BATT_POWER_ON_LINE, 0 },
+    { "ac full (CHNC bit0)", 1, SMC_BK_CHNC, 1, NONE, SMC_CHG_FULL, SMC_BATT_POWER_ON_LINE, 0 },
+    { "ac inhibited (CHNC)", 1, SMC_BK_CHNC, 1ll << 24, NONE, SMC_CHG_NOT_CHARGING,
+      SMC_BATT_POWER_ON_LINE, 0 },
+    { "ac BMS busy", 1, SMC_BK_CHNC, 1ll << 23, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "ac input inhibited (CH0R)", 1, SMC_BK_CH0R, 1, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_DISCHARGING, -1 },
+    { "ac CH0R BMS busy only", 1, SMC_BK_CH0R, 1 << 8, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "ac CH0R high bits ignored", 1, SMC_BK_CH0R, 1 << 16, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "ac charging disabled (CHCE=0)", 1, SMC_BK_CHCE, 0, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_DISCHARGING, -1 },
+    { "ac charger not connected (CHCC=0)", 1, SMC_BK_CHCC, 0, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_DISCHARGING, -1 },
+    { "ac weak input (AC-i<100)", 1, SMC_BK_ACI, 99, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_DISCHARGING, -1 },
+    { "ac input AC-i=100", 1, SMC_BK_ACI, 100, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "online from CHCE when CHIS absent", 1, SMC_BK_CHIS, GONE, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING, 1 },
+    { "no CHIS/CHCE: unknown", 1, SMC_BK_CHIS, GONE, SMC_BK_CHCE, GONE, SMC_CHG_UNKNOWN, 0, 2 },
+    { "no B0AV: unknown", 0, SMC_BK_B0AV, GONE, NONE, SMC_CHG_UNKNOWN, 0, 2 },
+    { "critical while discharging", 0, SMC_BK_BCF0, 1, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_DISCHARGING | SMC_BATT_CRITICAL, -1 },
+    { "critical while charging", 1, SMC_BK_BCF0, 1, NONE, SMC_CHG_CHARGING,
+      SMC_BATT_POWER_ON_LINE | SMC_BATT_CHARGING | SMC_BATT_CRITICAL, 1 },
+    { "rate from B0AC*B0AV", 0, SMC_BK_B0AP, GONE, NONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_DISCHARGING, -1 },
+    { "no rate source", 0, SMC_BK_B0AP, GONE, SMC_BK_B0AC, GONE, SMC_CHG_DISCHARGING,
+      SMC_BATT_DISCHARGING, 2 },
+    { "relative mode discharging: rate unknown", 0, SMC_BK_BNCB, GONE, NONE,
+      SMC_CHG_DISCHARGING, SMC_BATT_DISCHARGING, 2 },
+    { "relative mode full: rate 0", 1, SMC_BK_BNCB, GONE, SMC_BK_BSFC, 1, SMC_CHG_FULL,
+      SMC_BATT_POWER_ON_LINE, 0 },
+};
+
+static void apply(struct smc_battery_raw *r, enum smc_bkey k, smc_s64 v)
+{
+    if (k == SMC_BK_COUNT)
+        return;
+    if (v == GONE)
+        DROP(r, k);
+    else
+        put(r, k, v);
+}
+
+static void test_translation(void)
+{
+    struct smc_battery_raw r;
+    struct smc_battery_view v;
+    unsigned i;
+
+    /* status bits and charge-state branches */
+    for (i = 0; i < sizeof(xlat_cases) / sizeof(xlat_cases[0]); i++) {
+        const struct xlat_case *c = &xlat_cases[i];
+        int sign;
+        base_battery(&r, c->on_ac);
+        apply(&r, c->k1, c->v1);
+        apply(&r, c->k2, c->v2);
+        smc_battery_derive(&r, &v);
+        if (v.rate == (smc_s32)SMC_BATT_UNKNOWN_RATE)
+            sign = 2;
+        else
+            sign = v.rate < 0 ? -1 : v.rate > 0;
+        if (v.state != c->state || v.power_state != c->power_state || sign != c->rate_sign) {
+            fprintf(stderr, "xlat '%s': state %d/%d power_state %#x/%#x rate %d (sign %d/%d)\n",
+                    c->name, v.state, c->state, v.power_state, c->power_state, v.rate, sign,
+                    c->rate_sign);
+            failures++;
+        }
+        /* invariants for every case */
+        CHECK(v.capabilities & SMC_BATT_SYSTEM_BATTERY);
+        CHECK(!((v.power_state & SMC_BATT_CHARGING) && (v.power_state & SMC_BATT_DISCHARGING)));
+        CHECK(v.power_state <= 0xfu);
+    }
+
+    /* rate: B0AC*B0AV/1000 fallback is exact and signed by state */
+    base_battery(&r, 0);
+    DROP(&r, SMC_BK_B0AP);
+    smc_battery_derive(&r, &v);
+    CHECK(v.rate == -(800 * 12450 / 1000));
+    /* rate magnitude clamps below BATTERY_UNKNOWN_RATE (never collides with it) */
+    base_battery(&r, 0);
+    put(&r, SMC_BK_B0AP, -2147483647ll - 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.rate == -2147483647 && v.rate != (smc_s32)SMC_BATT_UNKNOWN_RATE);
+
+    /* energy: mWh = mAh * 3800 * cells / 1000, per cell count */
+    for (i = 1; i <= 4; i++) {
+        base_battery(&r, 0);
+        put(&r, SMC_BK_BNCB, i);
+        put(&r, SMC_BK_B0DC, 1000);
+        put(&r, SMC_BK_B0FC, 999);
+        put(&r, SMC_BK_B0RM, 1);
+        smc_battery_derive(&r, &v);
+        CHECK(v.designed_capacity == 3800u * i);
+        CHECK(v.full_charged_capacity == 999u * 3800u * i / 1000u);
+        CHECK(v.capacity == 3800u * i / 1000u);
+        CHECK(v.granularity == (3800u * i + 999u) / 1000u);
+        CHECK(v.default_alert1 == v.full_charged_capacity * 7u / 100u);
+        CHECK(v.default_alert2 == v.full_charged_capacity * 4u / 100u);
+    }
+    /* J313: 3 cells -> 11.4 mWh per mAh -> granularity 12 mWh */
+    base_battery(&r, 0);
+    smc_battery_derive(&r, &v);
+    CHECK(v.granularity == 12u);
+    /* 16-bit capacity keys: upper bits ignored */
+    put(&r, SMC_BK_B0DC, 0x10000 + 1000);
+    smc_battery_derive(&r, &v);
+    CHECK(v.designed_capacity == 11400u);
+
+    /* relative mode: capacities in %, granularity 1, alerts 7/4 */
+    base_battery(&r, 0);
+    DROP(&r, SMC_BK_BNCB);
+    smc_battery_derive(&r, &v);
+    CHECK(v.capabilities == (SMC_BATT_SYSTEM_BATTERY | SMC_BATT_CAPACITY_RELATIVE));
+    CHECK(v.designed_capacity == 100u && v.full_charged_capacity == 100u && v.capacity == 50u);
+    CHECK(v.granularity == 1u && v.default_alert1 == 7u && v.default_alert2 == 4u);
+    /* BUIC out of range -> percent unknown, relative capacity unknown */
+    put(&r, SMC_BK_BUIC, 101);
+    smc_battery_derive(&r, &v);
+    CHECK(v.percent == 0xffu && v.capacity == SMC_BATT_UNKNOWN_CAPACITY);
+
+    /* voltage: mV passthrough (16 bit), unknown when absent */
+    base_battery(&r, 0);
+    smc_battery_derive(&r, &v);
+    CHECK(v.voltage == 12450u);
+    DROP(&r, SMC_BK_B0AV);
+    smc_battery_derive(&r, &v);
+    CHECK(v.voltage == SMC_BATT_UNKNOWN_VOLTAGE);
+
+    /* temperature: 0.1 K passthrough; absent -> 0 (= not reported) */
+    base_battery(&r, 0);
+    put(&r, SMC_BK_B0AT, 2981); /* 25.0 C */
+    smc_battery_derive(&r, &v);
+    CHECK(v.temperature_dK == 2981u);
+    DROP(&r, SMC_BK_B0AT);
+    smc_battery_derive(&r, &v);
+    CHECK(v.temperature_dK == 0u);
+
+    /* time: B0TE minutes -> s while discharging; 0 / 0xffff / charging -> unknown */
+    base_battery(&r, 0);
+    put(&r, SMC_BK_B0TE, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.estimated_time_s == 60u);
+    put(&r, SMC_BK_B0TE, 0);
+    smc_battery_derive(&r, &v);
+    CHECK(v.estimated_time_s == SMC_BATT_UNKNOWN_TIME);
+    put(&r, SMC_BK_B0TE, 0xffff);
+    smc_battery_derive(&r, &v);
+    CHECK(v.estimated_time_s == SMC_BATT_UNKNOWN_TIME);
+    base_battery(&r, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.estimated_time_s == SMC_BATT_UNKNOWN_TIME);
+
+    /* time at a hypothetical rate (BatteryEstimatedTime with AtRate) */
+    base_battery(&r, 0);
+    smc_battery_derive(&r, &v);
+    CHECK(smc_battery_time_at(&v, 0) == 300u * 60u);
+    CHECK(smc_battery_time_at(&v, -23940) == 3600u);  /* 23940 mWh at 23.94 W */
+    CHECK(smc_battery_time_at(&v, -1) == 23940u * 3600u);
+    CHECK(smc_battery_time_at(&v, 5000) == SMC_BATT_UNKNOWN_TIME);
+    CHECK(smc_battery_time_at(&v, (smc_s32)SMC_BATT_UNKNOWN_RATE) == SMC_BATT_UNKNOWN_TIME);
+    v.capacity = 0xfffffffeu;
+    CHECK(smc_battery_time_at(&v, -1) == SMC_BATT_UNKNOWN_TIME - 1u);
+    v.capacity = SMC_BATT_UNKNOWN_CAPACITY;
+    CHECK(smc_battery_time_at(&v, -1000) == SMC_BATT_UNKNOWN_TIME);
+    base_battery(&r, 0);
+    DROP(&r, SMC_BK_BNCB);
+    smc_battery_derive(&r, &v);
+    CHECK(smc_battery_time_at(&v, -1000) == SMC_BATT_UNKNOWN_TIME); /* relative */
+
+    /* cycle count 16 bit, health from BBAD */
+    base_battery(&r, 0);
+    put(&r, SMC_BK_B0CT, 0x10005);
+    put(&r, SMC_BK_BBAD, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.cycle_count == 5u && !v.healthy);
+
+    /* charge limit (read only): CHLS end 10..99 wins over CHWA; CHWA -> 80 */
+    base_battery(&r, 1);
+    put(&r, SMC_BK_CHLS, 9);
+    smc_battery_derive(&r, &v);
+    CHECK(v.charge_limit_pct == 0);
+    put(&r, SMC_BK_CHLS, 10);
+    smc_battery_derive(&r, &v);
+    CHECK(v.charge_limit_pct == 10);
+    put(&r, SMC_BK_CHLS, 100);
+    put(&r, SMC_BK_CHWA, 1);
+    smc_battery_derive(&r, &v);
+    CHECK(v.charge_limit_pct == 0); /* CHLS present but "no limit" wins */
+    DROP(&r, SMC_BK_CHLS);
+    smc_battery_derive(&r, &v);
+    CHECK(v.charge_limit_pct == 80);
+
+    /* notify triggers: capabilities and charge state */
+    {
+        struct smc_battery_view a, b;
+        base_battery(&r, 0);
+        smc_battery_derive(&r, &a);
+        b = a;
+        b.capabilities |= SMC_BATT_CAPACITY_RELATIVE;
+        CHECK(smc_battery_status_changed(&a, &b));
+        b = a;
+        b.state = SMC_CHG_FULL;
+        CHECK(smc_battery_status_changed(&a, &b));
+        b = a;
+        b.voltage += 100; /* voltage alone is not a notify reason */
+        CHECK(!smc_battery_status_changed(&a, &b));
+    }
+}
+#undef NONE
+#undef GONE
+
 static void test_events(void)
 {
     struct smc_event e;
@@ -406,6 +642,38 @@ static void setup(struct sim_smc *s, struct smc_client *c)
     sim_init(s, SRAM_BASE);
     sim_platform(s, &p);
     smc_client_init(c, &p, SRAM_BASE, SRAM_SIZE);
+}
+
+static void test_event_actions(void)
+{
+    static const struct { smc_u32 id; smc_u32 act; } cases[] = {
+        { 0x72010101u, SMC_ACT_POWER_BUTTON },   /* power key down */
+        { 0x72010100u, SMC_ACT_NONE },           /* power key up */
+        { 0x72010601u, SMC_ACT_POWER_BUTTON },   /* Touch ID key down */
+        { 0x7201fe01u, SMC_ACT_COUNT_ONLY },     /* held short */
+        { 0x72010001u, SMC_ACT_COUNT_ONLY },     /* held long: SMC forces off itself */
+        { 0x72030100u, SMC_ACT_LID },            /* lid closed */
+        { 0x72030000u, SMC_ACT_LID },            /* lid open */
+        { 0x71010100u, SMC_ACT_BATTERY_REFRESH },/* charger status */
+        { 0x710101ffu, SMC_ACT_BATTERY_REFRESH },
+        { 0x71060005u, SMC_ACT_BATTERY_REFRESH },/* port charge state */
+        { 0x71130001u, SMC_ACT_BATTERY_REFRESH },/* connector insert/remove */
+        { 0x71020000u, SMC_ACT_BATTERY_REFRESH },/* critical: re-read BCF0 */
+        { 0x71020001u, SMC_ACT_COUNT_ONLY },     /* not the critical id */
+        { 0x71010200u, SMC_ACT_COUNT_ONLY },     /* outside the charger mask */
+        { 0x72020101u, SMC_ACT_COUNT_ONLY },     /* other 0x72 type */
+        { 0x00000000u, SMC_ACT_COUNT_ONLY },
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct smc_event ev;
+        smc_event_decode(cases[i].id, &ev);
+        if (smc_event_actions(&ev) != cases[i].act) {
+            fprintf(stderr, "event %#x: actions %#x want %#x\n", cases[i].id,
+                    smc_event_actions(&ev), cases[i].act);
+            failures++;
+        }
+    }
 }
 
 static void test_rtkit_wake(void)
@@ -679,7 +947,9 @@ int main(void)
     test_float();
     test_decode();
     test_battery();
+    test_translation();
     test_events();
+    test_event_actions();
     test_rtkit_wake();
     test_rtkit_variants();
     test_client_battery(1);

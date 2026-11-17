@@ -63,3 +63,21 @@ smc_u32 smc_power_button_event(smc_u8 pressed, int system_sleeping)
         return 0;
     return system_sleeping ? SMC_SYS_BUTTON_WAKE : SMC_SYS_BUTTON_POWER;
 }
+
+smc_u32 smc_event_actions(const struct smc_event *ev)
+{
+    switch (ev->kind) {
+    case SMC_EV_SUPPLY_CHANGED:
+    case SMC_EV_BATTERY_CRITICAL:
+        return SMC_ACT_BATTERY_REFRESH;
+    case SMC_EV_LID:
+        return SMC_ACT_LID;
+    case SMC_EV_POWER_BUTTON:
+        return ev->pressed ? SMC_ACT_POWER_BUTTON : SMC_ACT_NONE;
+    case SMC_EV_POWER_HELD_SHORT:
+    case SMC_EV_POWER_HELD_LONG:
+    case SMC_EV_UNKNOWN:
+    default:
+        return SMC_ACT_COUNT_ONLY;
+    }
+}

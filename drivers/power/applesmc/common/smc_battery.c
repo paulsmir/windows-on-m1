@@ -189,6 +189,7 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         o->full_charged_capacity = 100u;
         o->capacity = o->percent <= 100u ? o->percent : SMC_BATT_UNKNOWN_CAPACITY;
     }
+    o->granularity = absolute ? (mv_nom + 999u) / 1000u : 1u;
     o->default_alert1 = o->full_charged_capacity * 7u / 100u;
     o->default_alert2 = o->full_charged_capacity * 4u / 100u;
 
@@ -218,14 +219,17 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         pw = -pw;
     if (pw > 0x7fffffffLL)
         pw = 0x7fffffffLL;
-    if (!have_pw || o->state == SMC_CHG_UNKNOWN)
+    if (o->state == SMC_CHG_FULL || o->state == SMC_CHG_NOT_CHARGING)
+        o->rate = 0; /* no flow: unit-free, valid in either capacity mode */
+    else if (!have_pw || o->state == SMC_CHG_UNKNOWN ||
+             (o->capabilities & SMC_BATT_CAPACITY_RELATIVE))
+        /* Relative mode: Capacity is in %, a mW rate is in another unit and would make
+         * Windows' capacity/rate time estimate meaningless -> unknown, never wrong. */
         o->rate = (smc_s32)SMC_BATT_UNKNOWN_RATE;
     else if (o->state == SMC_CHG_DISCHARGING)
         o->rate = -(smc_s32)pw;
-    else if (o->state == SMC_CHG_CHARGING)
-        o->rate = (smc_s32)pw;
     else
-        o->rate = 0;
+        o->rate = (smc_s32)pw; /* charging */
 
     o->temperature_dK = HAS(SMC_BK_B0AT) ? (smc_u32)V(SMC_BK_B0AT) & 0xffffu : 0u;
     o->estimated_time_s = SMC_BATT_UNKNOWN_TIME;
@@ -234,6 +238,19 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         if (m != 0xffffu && m != 0)
             o->estimated_time_s = m * 60u;
     }
+}
+
+smc_u32 smc_battery_time_at(const struct smc_battery_view *v, smc_s32 at_rate)
+{
+    smc_u64 t;
+    if (at_rate == 0)
+        return v->estimated_time_s;
+    if (at_rate > 0 || at_rate == (smc_s32)SMC_BATT_UNKNOWN_RATE ||
+        (v->capabilities & SMC_BATT_CAPACITY_RELATIVE) ||
+        v->capacity == SMC_BATT_UNKNOWN_CAPACITY)
+        return SMC_BATT_UNKNOWN_TIME;
+    t = (smc_u64)v->capacity * 3600u / (smc_u64)(-(smc_s64)at_rate);
+    return t >= SMC_BATT_UNKNOWN_TIME ? SMC_BATT_UNKNOWN_TIME - 1u : (smc_u32)t;
 }
 
 int smc_battery_status_changed(const struct smc_battery_view *a, const struct smc_battery_view *b)

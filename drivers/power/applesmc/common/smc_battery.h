@@ -81,12 +81,21 @@ struct smc_battery_view {
     smc_u8 healthy;             /* !BBAD */
     smc_u8 charge_limit_pct;    /* 0 = none/unknown, else end threshold (read only) */
     enum smc_charge_state state;
+    /* BatteryGranularityInformation: smallest capacity step the SMC can report (mWh per
+     * 1 mAh of B0RM, rounded up), or 1 (= 1 %) in relative mode. */
+    smc_u32 granularity;
 };
 
 /* Pure function of the raw snapshot. Never invents a value: anything that cannot be derived
  * from present keys is reported UNKNOWN (or relative when only BUIC is known). */
 enum smc_charge_state smc_battery_charge_state(const struct smc_battery_raw *raw, int *on_ac);
 void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_view *out);
+
+/* BatteryEstimatedTime. at_rate == 0: the SMC's own estimate (B0TE). at_rate < 0 (mW, a
+ * hypothetical discharge rate): remaining capacity / |at_rate|, absolute mode only.
+ * Anything else (charging rate, BATTERY_UNKNOWN_RATE, relative mode, unknown capacity)
+ * -> SMC_BATT_UNKNOWN_TIME. Never overflows; a result >= UNKNOWN_TIME is clamped below it. */
+smc_u32 smc_battery_time_at(const struct smc_battery_view *v, smc_s32 at_rate);
 
 /* Has anything Windows must be told about changed? (BatteryClassStatusNotify trigger) */
 int smc_battery_status_changed(const struct smc_battery_view *a, const struct smc_battery_view *b);
