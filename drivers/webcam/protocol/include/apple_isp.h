@@ -325,19 +325,50 @@ struct aisp_sm_request {
     char name[9];    /* malloc: arg2 as big-endian ASCII, '?' for non-printable */
 };
 int aisp_sm_decode(const struct aisp_msg *req, struct aisp_sm_request *out);
-/* SHAREDMALLOC has exactly one server at a time: whoever reads a request
- * slot must also reply and advance it, or two servers allocate, map, reply
- * and advance for one request.  The OS glue enters before reading the ring
- * and leaves after the last advance; a refused enter means "someone else is
- * serving it", never "wait".  Not a lock: the glue's own lock (Windows: the
- * command mutex) makes enter/leave atomic, this records and checks it. */
-enum { AISP_SM_OWNER_NONE = 0, AISP_SM_OWNER_COMMAND = 1, AISP_SM_OWNER_WORK = 2 };
-struct aisp_sm_owner {
-    uint32_t holder;
+/* ------------------------------------- service ownership + teardown ----- */
+/* One model for everything that touches the SHAREDMALLOC ring and the DMA
+ * map (IOVA allocator, region table, DART) and for teardown.  The OS glue
+ * keeps one struct aisp_svc under one spinlock and calls exactly these
+ * functions; host-tested breadth-first over every reachable state x event
+ * (apple_isp_test.c test_svc_model) with the invariants:
+ *   - a firmware request posted while running is always served, or a pass
+ *     that will serve it is pending (no lost wakeup);
+ *   - at most one pass touches the ring/map at a time;
+ *   - nothing is freed or unmapped while the service work item or the DPC
+ *     can still run; a drain timeout leaks instead (WEDGED, fail closed);
+ *   - the privacy gate (aisp_cmd_allowed) is unchanged.
+ * Roles: CMD = a command/buffer wait loop pass (serves), WORK = the service
+ * work item's pass (serves), HOST = a host mapping (AllocSurface, boot maps;
+ * never serves, waits for the token).  A pass that cannot get the token
+ * leaves "pending" set; whoever exits a pass re-queues the work item when
+ * "pending" is set.  The ISR only acknowledges while not RUN (glue Halting);
+ * the glue removes and flushes the DPC before aisp_svc_drain. */
+enum aisp_svc_phase {
+    AISP_SVC_OFF = 0,    /* no firmware, no DMA, windows may be unmapped */
+    AISP_SVC_RUN,        /* firmware up; DPC/work item/passes allowed */
+    AISP_SVC_QUIESCING,  /* stopping: no new service passes, draining */
+    AISP_SVC_DRAINED,    /* drained: only the stopping thread's commands (SUSPEND) */
+    AISP_SVC_WEDGED,     /* drain timed out: DMA and mappings leaked, no boot */
+    AISP_SVC_GONE,       /* removed */
 };
-void aisp_sm_owner_init(struct aisp_sm_owner *o);
-int aisp_sm_owner_enter(struct aisp_sm_owner *o, uint32_t who);
-int aisp_sm_owner_leave(struct aisp_sm_owner *o, uint32_t who);
+enum aisp_svc_role { AISP_SVC_NONE = 0, AISP_SVC_CMD = 1, AISP_SVC_WORK = 2, AISP_SVC_HOST = 3 };
+#define AISP_SVC_QUEUE 1u /* action: queue the service work item */
+struct aisp_svc {
+    uint8_t phase, owner, pending, queued, wrun, leaked;
+};
+void aisp_svc_init(struct aisp_svc *s);
+int aisp_svc_boot(struct aisp_svc *s);                     /* OFF -> RUN */
+uint32_t aisp_svc_dpc(struct aisp_svc *s);                 /* a firmware interrupt was serviced */
+int aisp_svc_work_start(struct aisp_svc *s);               /* AISP_OK: serve; else only end */
+void aisp_svc_work_end(struct aisp_svc *s);
+int aisp_svc_enter(struct aisp_svc *s, uint32_t role);     /* AISP_E_STATE: token busy / not allowed */
+uint32_t aisp_svc_exit(struct aisp_svc *s, uint32_t role); /* may return AISP_SVC_QUEUE */
+int aisp_svc_stop(struct aisp_svc *s);                     /* RUN -> QUIESCING; OFF: nothing to do */
+int aisp_svc_drain(struct aisp_svc *s);                    /* AISP_OK when nothing can run any more */
+void aisp_svc_timeout(struct aisp_svc *s);                 /* QUIESCING and busy -> WEDGED (leak) */
+int aisp_svc_release(struct aisp_svc *s);                  /* DRAINED -> OFF: free DMA, power off */
+bool aisp_svc_may_unmap(const struct aisp_svc *s);
+int aisp_svc_remove(struct aisp_svc *s);                   /* AISP_OK: free context; else leak it */
 void aisp_sm_malloc_reply(uint64_t iova, uint32_t index, struct aisp_msg *rsp);
 void aisp_sm_free_reply(uint64_t iova, struct aisp_msg *rsp);
 

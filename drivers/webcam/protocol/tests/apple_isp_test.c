@@ -1109,37 +1109,275 @@ static void test_dart_map_precheck(void)
     CHECK(aisp_dart_map_precheck(NULL, 8, 0x0, 0x4000, vm, &need) == AISP_E_ARG);
 }
 
-/* SHAREDMALLOC single owner (second review R1): one ring, one server at a
- * time; a second server is refused instead of serving the same slot twice. */
-static void test_sm_owner(void)
+/* Service ownership + teardown model (third review N1/N2): breadth-first
+ * over every reachable state x event.  The environment adds the firmware
+ * request, the interrupt line, the DPC, the client and the stream; the
+ * driver's choices are exactly the aisp_svc_* calls.  "legacy" replays the
+ * fccc1c07 rules (a work item that cannot take the token drops the request,
+ * a pass exit never re-queues, remove frees regardless) and must fail. */
+struct world {
+    struct aisp_svc s;
+    uint8_t req, irq, dpc, wdone, freed, unmapped, ctx_freed, client, stream;
+};
+enum {
+    W_FWREQ, W_IRQ, W_DPC, W_WSTART, W_WENTER, W_WEXIT, W_WEND, W_CENTER, W_CEXIT, W_HENTER, W_HEXIT,
+    W_STOP, W_FLUSH, W_DRAIN, W_TIMEOUT, W_RELEASE, W_UNMAP, W_REMOVE, W_BOOT, W_ACQ, W_CSTOP, W_CONF,
+    W_CHSTART, W_COUNT
+};
+
+static uint32_t wkey(const struct world *w)
 {
-    struct aisp_sm_owner o;
-    aisp_sm_owner_init(&o);
-    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_COMMAND) == AISP_OK);
-    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);    /* concurrent server refused */
-    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_COMMAND) == AISP_E_STATE); /* no re-entry either */
-    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);    /* only the holder leaves */
-    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_COMMAND) == AISP_OK);
-    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_COMMAND) == AISP_E_STATE); /* not held */
-    CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_OK);
-    CHECK(aisp_sm_owner_enter(&o, 0) == AISP_E_ARG && aisp_sm_owner_enter(NULL, AISP_SM_OWNER_WORK) == AISP_E_ARG);
-    CHECK(aisp_sm_owner_leave(&o, AISP_SM_OWNER_WORK) == AISP_OK);
-    /* Interleaving model: two servers alternate attempts over one pending
-     * request; the slot is served exactly once. */
-    int served = 0;
-    for (int step = 0; step < 4; step++) {
-        uint32_t who = (step & 1) ? AISP_SM_OWNER_WORK : AISP_SM_OWNER_COMMAND;
-        if (aisp_sm_owner_enter(&o, who) == AISP_OK) {
-            if (served == 0)
-                served++; /* serve + advance */
-            if (step == 0) {
-                /* the other server tries while the first still holds it */
-                CHECK(aisp_sm_owner_enter(&o, AISP_SM_OWNER_WORK) == AISP_E_STATE);
+    uint32_t k = w->s.phase;
+    k = k * 4u + w->s.owner;
+    k = k * 3u + w->stream;
+    uint8_t bits[] = {w->s.pending, w->s.queued, w->s.wrun, w->s.leaked, w->req, w->irq, w->dpc,
+                      w->wdone, w->freed, w->unmapped, w->ctx_freed, w->client};
+    for (size_t i = 0; i < sizeof(bits); i++)
+        k = k * 2u + bits[i];
+    return k;
+}
+#define WKEY_MAX (6u * 4u * 3u * 4096u)
+
+/* Applies one event; returns 0 if it is not enabled in this state. */
+static int wstep(struct world *w, int ev, int legacy)
+{
+    struct aisp_svc *s = &w->s;
+    uint32_t act;
+    switch (ev) {
+    case W_FWREQ: /* firmware alive (RUN or still running while QUIESCING) posts a request */
+        if (w->req || !(s->phase == AISP_SVC_RUN || s->phase == AISP_SVC_QUIESCING))
+            return 0;
+        w->req = 1, w->irq = 1;
+        return 1;
+    case W_IRQ: /* ISR: acknowledges; queues the DPC only while RUN (glue Halting) */
+        if (!w->irq)
+            return 0;
+        w->irq = 0;
+        if (s->phase == AISP_SVC_RUN)
+            w->dpc = 1;
+        return 1;
+    case W_DPC:
+        if (!w->dpc)
+            return 0;
+        w->dpc = 0;
+        (void)aisp_svc_dpc(s);
+        return 1;
+    case W_WSTART:
+        if (!s->queued)
+            return 0;
+        (void)aisp_svc_work_start(s);
+        w->wdone = 0;
+        return 1;
+    case W_WENTER:
+        if (!s->wrun || w->wdone || s->owner == AISP_SVC_WORK)
+            return 0;
+        if (aisp_svc_enter(s, AISP_SVC_WORK) == AISP_OK)
+            w->req = 0; /* served */
+        else {
+            w->wdone = 1; /* skipped */
+            if (legacy)
+                s->pending = 0; /* fccc1c07: ServiceQueued already reset, nothing re-queues */
+        }
+        return 1;
+    case W_WEXIT:
+        if (s->owner != AISP_SVC_WORK)
+            return 0;
+        act = aisp_svc_exit(s, AISP_SVC_WORK);
+        if (legacy && (act & AISP_SVC_QUEUE))
+            s->queued = 0;
+        w->wdone = 1;
+        return 1;
+    case W_WEND: /* the glue always attempts its pass when work_start said RUN */
+        if (!s->wrun || s->owner == AISP_SVC_WORK || (!w->wdone && s->phase == AISP_SVC_RUN))
+            return 0;
+        aisp_svc_work_end(s);
+        return 1;
+    case W_CENTER:
+        if (s->owner != AISP_SVC_NONE || aisp_svc_enter(s, AISP_SVC_CMD) != AISP_OK)
+            return 0;
+        w->req = 0;
+        return 1;
+    case W_CEXIT:
+        if (s->owner != AISP_SVC_CMD)
+            return 0;
+        act = aisp_svc_exit(s, AISP_SVC_CMD);
+        if (legacy && (act & AISP_SVC_QUEUE))
+            s->queued = 0;
+        return 1;
+    case W_HENTER:
+        return s->owner == AISP_SVC_NONE && aisp_svc_enter(s, AISP_SVC_HOST) == AISP_OK;
+    case W_HEXIT:
+        if (s->owner != AISP_SVC_HOST)
+            return 0;
+        act = aisp_svc_exit(s, AISP_SVC_HOST);
+        if (legacy && (act & AISP_SVC_QUEUE))
+            s->queued = 0;
+        return 1;
+    case W_STOP: /* also the privacy stop: the channel stops with the stream */
+        if (s->phase != AISP_SVC_RUN)
+            return 0;
+        (void)aisp_svc_stop(s);
+        w->stream = AISP_STREAM_IDLE;
+        return 1;
+    case W_FLUSH: /* glue: IRQ masked, ISR synced, DPC removed + flushed */
+        if (s->phase != AISP_SVC_QUIESCING || (!w->dpc && !w->irq))
+            return 0;
+        w->irq = 0;
+        if (w->dpc) {
+            w->dpc = 0;
+            (void)aisp_svc_dpc(s);
+        }
+        return 1;
+    case W_DRAIN:
+        if (s->phase != AISP_SVC_QUIESCING || w->dpc || w->irq)
+            return 0;
+        return aisp_svc_drain(s) == AISP_OK;
+    case W_TIMEOUT:
+        if (s->phase != AISP_SVC_QUIESCING || w->dpc || w->irq)
+            return 0;
+        if (!(s->queued || s->wrun || s->owner != AISP_SVC_NONE))
+            return 0;
+        aisp_svc_timeout(s);
+        return 1;
+    case W_RELEASE:
+        if (s->phase != AISP_SVC_DRAINED || s->owner != AISP_SVC_NONE)
+            return 0;
+        if (aisp_svc_release(s) != AISP_OK)
+            return 0;
+        w->freed = 1, w->req = 0; /* firmware halted, DMA freed */
+        return 1;
+    case W_UNMAP:
+        if (w->unmapped || !(s->phase == AISP_SVC_OFF || s->phase == AISP_SVC_WEDGED))
+            return 0;
+        if (legacy || aisp_svc_may_unmap(s)) {
+            w->unmapped = 1;
+            return 1;
+        }
+        return 0;
+    case W_REMOVE:
+        if (w->ctx_freed || !(s->phase == AISP_SVC_OFF || s->phase == AISP_SVC_WEDGED))
+            return 0;
+        if (aisp_svc_remove(s) == AISP_OK || legacy)
+            w->ctx_freed = 1;
+        return 1;
+    case W_BOOT:
+        if (aisp_svc_boot(s) != AISP_OK)
+            return 0;
+        w->freed = 0, w->unmapped = 0;
+        return 1;
+    case W_ACQ:
+        if (w->client)
+            return 0;
+        w->client = 1;
+        return 1;
+    case W_CSTOP:
+        if (!w->client)
+            return 0;
+        w->client = 0, w->stream = AISP_STREAM_IDLE;
+        return 1;
+    case W_CONF:
+        if (s->phase != AISP_SVC_RUN || w->stream != AISP_STREAM_IDLE || !w->client)
+            return 0;
+        w->stream = AISP_STREAM_CONFIGURED;
+        return 1;
+    case W_CHSTART:
+        if (s->phase != AISP_SVC_RUN || !aisp_cmd_allowed((enum aisp_stream_state)w->stream, w->client != 0,
+                                                          CISP_CMD_CH_START))
+            return 0;
+        w->stream = AISP_STREAM_STREAMING;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Returns a bit mask of violated invariants (0 = all hold). */
+static int wcheck(const struct world *w)
+{
+    const struct aisp_svc *s = &w->s;
+    int v = 0;
+    /* I1 no lost wakeup: a request while running is covered by an interrupt,
+     * a DPC, a queued item, a work item that has not passed yet, or a pass in
+     * progress that will re-queue on exit. */
+    if (s->phase == AISP_SVC_RUN && w->req &&
+        !(w->irq || w->dpc || s->queued || (s->wrun && !w->wdone) || (s->owner != AISP_SVC_NONE && s->pending)))
+        v |= 1;
+    /* I2 single pass: encoded by one owner; a serving pass never coexists with another. */
+    if (s->owner > AISP_SVC_HOST)
+        v |= 2;
+    /* I3 nothing freed/unmapped while the work item or the DPC can run. */
+    if ((w->freed || w->unmapped || w->ctx_freed) && (s->queued || s->wrun || w->dpc || s->owner != AISP_SVC_NONE))
+        v |= 4;
+    /* I4 privacy gate unchanged: streaming only with a client and firmware up. */
+    if (w->stream == AISP_STREAM_STREAMING && (!w->client || s->phase != AISP_SVC_RUN))
+        v |= 8;
+    return v;
+}
+
+static int svc_bfs(int legacy, uint32_t *states, int *violations)
+{
+    static uint8_t seen[WKEY_MAX];
+    static struct world queue[WKEY_MAX];
+    uint32_t head = 0, tail = 0, n = 0;
+    int bad = 0;
+    memset(seen, 0, sizeof(seen));
+    struct world w0;
+    memset(&w0, 0, sizeof(w0));
+    aisp_svc_init(&w0.s);
+    seen[wkey(&w0)] = 1;
+    queue[tail++] = w0;
+    while (head < tail) {
+        struct world cur = queue[head++];
+        n++;
+        bad |= wcheck(&cur);
+        for (int ev = 0; ev < W_COUNT; ev++) {
+            struct world nx = cur;
+            if (!wstep(&nx, ev, legacy))
+                continue;
+            uint32_t k = wkey(&nx);
+            if (k >= WKEY_MAX)
+                return -1;
+            if (!seen[k]) {
+                seen[k] = 1;
+                queue[tail++] = nx;
             }
-            CHECK(aisp_sm_owner_leave(&o, who) == AISP_OK);
         }
     }
-    CHECK(served == 1);
+    *states = n;
+    *violations = bad;
+    return 0;
+}
+
+static void test_svc_model(void)
+{
+    uint32_t n = 0;
+    int v = 0;
+    CHECK(svc_bfs(0, &n, &v) == 0);
+    printf("svc model: %u reachable states, violations 0x%x\n", n, v);
+    CHECK(v == 0 && n > 1000);
+    /* The fccc1c07 rules reach a lost wakeup (I1) and a free under a live
+     * work item (I3): the model detects both reviewed defects. */
+    CHECK(svc_bfs(1, &n, &v) == 0);
+    CHECK((v & 1) && (v & 4));
+
+    /* Direct contract checks. */
+    struct aisp_svc s;
+    aisp_svc_init(&s);
+    CHECK(aisp_svc_enter(&s, AISP_SVC_CMD) == AISP_E_STATE); /* OFF: no passes */
+    CHECK(aisp_svc_boot(&s) == AISP_OK && aisp_svc_boot(&s) == AISP_E_STATE);
+    CHECK(aisp_svc_dpc(&s) == AISP_SVC_QUEUE && aisp_svc_dpc(&s) == 0); /* single-flight */
+    CHECK(aisp_svc_enter(&s, AISP_SVC_CMD) == AISP_OK);
+    CHECK(aisp_svc_work_start(&s) == AISP_OK);
+    CHECK(aisp_svc_enter(&s, AISP_SVC_WORK) == AISP_E_STATE); /* token busy: skip, pending kept */
+    CHECK(aisp_svc_dpc(&s) == AISP_SVC_QUEUE);                /* request during the CMD pass */
+    aisp_svc_work_end(&s);
+    CHECK(aisp_svc_exit(&s, AISP_SVC_CMD) == 0);             /* already queued */
+    CHECK(aisp_svc_exit(&s, AISP_SVC_CMD) == 0);             /* not the holder: no effect */
+    CHECK(aisp_svc_enter(&s, 9) == AISP_E_ARG);
+    CHECK(aisp_svc_stop(&s) == AISP_OK && aisp_svc_drain(&s) == AISP_E_STATE); /* still queued */
+    aisp_svc_timeout(&s);
+    CHECK(s.phase == AISP_SVC_WEDGED && !aisp_svc_may_unmap(&s) && aisp_svc_boot(&s) == AISP_E_STATE);
+    CHECK(aisp_svc_remove(&s) == AISP_E_STATE); /* leak the context under the live item */
 }
 
 int main(void)
@@ -1166,7 +1404,7 @@ int main(void)
     test_msg_roundtrip();
     test_privacy_gate_and_formats();
     test_dart_map_precheck();
-    test_sm_owner();
+    test_svc_model();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

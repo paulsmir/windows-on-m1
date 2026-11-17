@@ -168,7 +168,9 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     KeInitializeSpinLock(&dev->StreamLock);
     KeInitializeDpc(&dev->Dpc, AispDpc, dev);
     KeInitializeMutex(&dev->StateLock, 0);
-    aisp_sm_owner_init(&dev->SmOwner);
+    aisp_svc_init(&dev->Svc);
+    KeInitializeSpinLock(&dev->SvcLock);
+    dev->Halting = 1; /* nothing booted */
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->ResumeWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     if (dev->ServiceWork == NULL || dev->ResumeWork == NULL) {
@@ -277,7 +279,16 @@ static void AispStop(PKSDEVICE Device, PIRP Irp)
         IoDisconnectInterruptEx(&d);
         dev->IspInterrupt = NULL;
     }
-    AispHwUnmapWindows(dev);
+    {
+        /* Core: unmap only in OFF.  WEDGED keeps the windows mapped for the
+         * still-live work item (third review N2). */
+        KIRQL irql;
+        KeAcquireSpinLock(&dev->SvcLock, &irql);
+        BOOLEAN unmap = aisp_svc_may_unmap(&dev->Svc);
+        KeReleaseSpinLock(&dev->SvcLock, irql);
+        if (unmap)
+            AispHwUnmapWindows(dev);
+    }
     AispStateUnlock(dev);
 #else
     UNREFERENCED_PARAMETER(dev);
@@ -289,14 +300,24 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
     AispStop(Device, Irp);
     if (Device->Context != NULL) {
         PAISP_DEVICE dev = Device->Context;
-        /* AispStop -> AispHwShutdown -> HwQuiesce already flushed the DPC
-         * and drained the service work item (DESIGN.md U8). */
-        /* A queued resume restart found InD0 FALSE (AispStop) and only has to
-         * return; wait for it before its work item and the context go away. */
+        /* AispStop -> AispHwShutdown -> HwQuiesce drained the DPC and the
+         * service work item, or left the core WEDGED with a live item.  A
+         * queued resume restart found InD0 FALSE and only has to return. */
         for (ULONG ms = 0; InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 && ms < 30000; ms++) {
             LARGE_INTEGER t;
             t.QuadPart = -10000;
             (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+        }
+        KIRQL irql;
+        KeAcquireSpinLock(&dev->SvcLock, &irql);
+        int rc = aisp_svc_remove(&dev->Svc);
+        KeReleaseSpinLock(&dev->SvcLock, irql);
+        if (rc != AISP_OK || InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0) {
+            /* A work item can still run: leak the context and both work items
+             * with it (third review N2; DMA and mappings are leaked already). */
+            AispWriteReceipt(dev, L"remove-leaked", STATUS_DEVICE_BUSY);
+            Device->Context = NULL;
+            return;
         }
         AispFreeFilter(dev);
         if (dev->ServiceWork != NULL)

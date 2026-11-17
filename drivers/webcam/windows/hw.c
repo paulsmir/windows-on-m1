@@ -217,9 +217,57 @@ static NTSTATUS DartMap(PAISP_DEVICE Dev, UINT64 Iova, UINT64 Pa, UINT64 Size)
     return STATUS_SUCCESS;
 }
 
-static int OpMapNew(void *ctx, uint64_t iova, uint64_t size)
+/* ------------------------------------------- service model (core aisp_svc) */
+static VOID SvcQueue(PAISP_DEVICE Dev, uint32_t Act)
 {
-    PAISP_DEVICE Dev = ctx;
+    if (Act & AISP_SVC_QUEUE)
+        IoQueueWorkItem(Dev->ServiceWork, AispServiceWork, DelayedWorkQueue, Dev);
+}
+
+static BOOLEAN SvcEnter(PAISP_DEVICE Dev, uint32_t Role)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    int rc = aisp_svc_enter(&Dev->Svc, Role);
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    return rc == AISP_OK;
+}
+
+static VOID SvcExit(PAISP_DEVICE Dev, uint32_t Role)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    uint32_t act = aisp_svc_exit(&Dev->Svc, Role);
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    SvcQueue(Dev, act); /* a request skipped or posted during this pass */
+}
+
+static UCHAR SvcPhase(PAISP_DEVICE Dev)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    UCHAR phase = Dev->Svc.phase;
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    return phase;
+}
+
+/* HOST role (boot maps, AllocSurface): waits for the token, never serves.
+ * Passes are short (one ring drain); the holder never waits on the caller. */
+static BOOLEAN SvcEnterHost(PAISP_DEVICE Dev)
+{
+    for (ULONG ms = 0; ms < 2000; ms++) {
+        if (SvcEnter(Dev, AISP_SVC_HOST))
+            return TRUE;
+        LARGE_INTEGER t;
+        t.QuadPart = -10000; /* 1 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+    return FALSE;
+}
+
+/* Token held by the caller (a serving pass or a HOST pass). */
+static int MapNewLocked(PAISP_DEVICE Dev, uint64_t iova, uint64_t size)
+{
     if (Dev->RegionCount >= AISP_MAX_REGIONS)
         return -1;
     AISP_DMA_REGION *r = &Dev->Region[Dev->RegionCount];
@@ -232,8 +280,20 @@ static int OpMapNew(void *ctx, uint64_t iova, uint64_t size)
     }
     r->Iova = iova;
     r->Size = size;
+    KeMemoryBarrier(); /* append-only: the DPC's IovaVa sees a complete entry */
     Dev->RegionCount++;
     return 0;
+}
+
+/* ops->map_new (core boot): a HOST pass. */
+static int OpMapNew(void *ctx, uint64_t iova, uint64_t size)
+{
+    PAISP_DEVICE Dev = ctx;
+    if (!SvcEnterHost(Dev))
+        return -1;
+    int rc = MapNewLocked(Dev, iova, size);
+    SvcExit(Dev, AISP_SVC_HOST);
+    return rc;
 }
 
 static PUCHAR IovaVa(PAISP_DEVICE Dev, UINT64 Iova, SIZE_T Len)
@@ -308,15 +368,15 @@ static VOID ServiceTerminal(PAISP_DEVICE Dev)
 
 /* SHAREDMALLOC needs contiguous allocations: at most APC_LEVEL (called with
  * the command fast mutex held or from the PASSIVE work item). */
-/* Single server (second review R1): every caller holds CommandLock, and the
- * core owner gate records who serves; a refused enter means another server
- * already owns the ring, so this one returns without reading it. */
-static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Who)
+/* One serving pass (core aisp_svc: CMD or WORK role).  A refused enter means
+ * another pass holds the ring/map token: skip; the core keeps "pending" and
+ * the holder's exit re-queues the work item, so no request is lost. */
+static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Role)
 {
     struct aisp_ring *r = &Dev->Boot.chans.ring[AISP_CHAN_SHAREDMALLOC];
     struct aisp_msg req, rsp;
     NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
-    if (aisp_sm_owner_enter(&Dev->SmOwner, Who) != AISP_OK)
+    if (!SvcEnter(Dev, Role))
         return;
     while (ReadSlot(Dev, r, r->cursor, &req) && aisp_t2h_pending(&req)) {
         struct aisp_sm_request sm;
@@ -324,7 +384,7 @@ static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Who)
             break;
         if (!sm.is_free) {
             UINT64 iova, size = (sm.size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
-            if (aisp_iova_alloc(&Dev->Dyn, size, 0, &iova) != AISP_OK || OpMapNew(Dev, iova, size))
+            if (aisp_iova_alloc(&Dev->Dyn, size, 0, &iova) != AISP_OK || MapNewLocked(Dev, iova, size))
                 break; /* no reply: the waiting command times out and fails closed */
             aisp_sm_malloc_reply(iova, 0, &rsp);
         } else {
@@ -335,7 +395,7 @@ static VOID ServiceSharedMalloc(PAISP_DEVICE Dev, uint32_t Who)
         WriteSlotAndRing(Dev, r, &rsp);
         aisp_ring_advance(r);
     }
-    (void)aisp_sm_owner_leave(&Dev->SmOwner, Who);
+    SvcExit(Dev, Role);
 }
 
 /* Send one command and wait for its acknowledgement (3 s, Asahi
@@ -366,7 +426,7 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev, AISP_SM_OWNER_COMMAND); /* CommandLock held */
+        ServiceSharedMalloc(Dev, AISP_SVC_CMD);
         ServiceTerminal(Dev);
         OpStall(Dev, 1000);
     }
@@ -400,7 +460,11 @@ static VOID ReleaseDma(PAISP_DEVICE Dev)
 static NTSTATUS AllocSurface(PAISP_DEVICE Dev, UINT64 Size, UINT64 *Iova, PUCHAR *Va)
 {
     Size = (Size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
-    if (aisp_iova_alloc(&Dev->Dyn, Size, 0, Iova) != AISP_OK || OpMapNew(Dev, *Iova, Size))
+    if (!SvcEnterHost(Dev))
+        return STATUS_DEVICE_BUSY;
+    BOOLEAN ok = aisp_iova_alloc(&Dev->Dyn, Size, 0, Iova) == AISP_OK && MapNewLocked(Dev, *Iova, Size) == 0;
+    SvcExit(Dev, AISP_SVC_HOST);
+    if (!ok)
         return STATUS_INSUFFICIENT_RESOURCES;
     *Va = IovaVa(Dev, *Iova, (SIZE_T)Size);
     return STATUS_SUCCESS;
@@ -423,11 +487,24 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     uint32_t n;
 
     /* Parent domains (ps_rmx, ps_isp_sys) are raised by Mu _PS0 before D0. */
-    if (Dev->Wedged)
-        return STATUS_DEVICE_HARDWARE_ERROR; /* R3: DMA leaked after a quiesce timeout */
-    InterlockedExchange(&Dev->Halting, 0);
+    {
+        UCHAR phase = SvcPhase(Dev);
+        if (phase == AISP_SVC_WEDGED)
+            return STATUS_DEVICE_HARDWARE_ERROR; /* DMA leaked after a drain timeout: never boot again */
+        if (phase != AISP_SVC_OFF)
+            return STATUS_INVALID_DEVICE_STATE;
+    }
     if (aisp_power_on(&Dev->Ops) != AISP_OK)
         return STATUS_DEVICE_POWER_FAILURE;
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Dev->SvcLock, &irql);
+        int rc = aisp_svc_boot(&Dev->Svc); /* OFF -> RUN; every failure below goes through shutdown */
+        KeReleaseSpinLock(&Dev->SvcLock, irql);
+        if (rc != AISP_OK)
+            return STATUS_INVALID_DEVICE_STATE;
+        InterlockedExchange(&Dev->Halting, 0);
+    }
     status = DartInit(Dev);
     if (!NT_SUCCESS(status))
         goto fail;
@@ -447,7 +524,12 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
         goto fail;
     }
     Dev->FirmwareBoots++;
+    if (!SvcEnterHost(Dev)) {
+        status = STATUS_DEVICE_BUSY;
+        goto fail;
+    }
     aisp_iova_init(&Dev->Dyn, Dev->Boot.plan.dyn_base, AISP_MAX_L2 * 0x2000000ull);
+    SvcExit(Dev, AISP_SVC_HOST);
     if (aisp_plan_session_start(&Dev->Soc->fw, plan, AISP_PLAN_MAX, &n) != AISP_OK) {
         status = STATUS_INVALID_PARAMETER;
         goto fail;
@@ -466,11 +548,16 @@ static BOOLEAN SyncNop(PVOID Context)
     return TRUE;
 }
 
-/* PASSIVE.  After this returns no ISR work, DPC or service work item touches
- * the rings, the doorbell or any DMA region until the next boot clears
- * Halting (cross-review finding 1). */
+/* PASSIVE.  Core: RUN -> QUIESCING (no new DPC work, no queue, no WORK
+ * pass), then the ISR is synced and the DPC flushed, then aisp_svc_drain
+ * until nothing can run (DRAINED) or the bound expires (WEDGED: the caller
+ * leaks everything).  Third review N1/N2: one model, test_svc_model. */
 static BOOLEAN HwQuiesce(PAISP_DEVICE Dev)
 {
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    (void)aisp_svc_stop(&Dev->Svc);
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
     InterlockedExchange(&Dev->Halting, 1);
     if (Dev->Boot.phase != AISP_PHASE_OFF)
         OpWrite32(Dev, Dev->Soc->reg.mbox_irq_enable, 0);
@@ -478,27 +565,34 @@ static BOOLEAN HwQuiesce(PAISP_DEVICE Dev)
         (void)KeSynchronizeExecution(Dev->IspInterrupt, SyncNop, NULL); /* a running ISR has finished */
     (void)KeRemoveQueueDpc(&Dev->Dpc);
     KeFlushQueuedDpcs();
-    /* The DPC can no longer queue the work item; wait for one already queued
-     * (bounded: SubmitBuffers waits at most AISP_BUF_TIMEOUT_US). */
-    for (ULONG ms = 0; InterlockedCompareExchange(&Dev->ServiceOutstanding, 0, 0) != 0 && ms < 5000; ms++) {
+    /* Nothing can queue the work item any more; wait for a queued or running
+     * one and for any pass (bounded: SubmitBuffers waits at most 1.5 s). */
+    for (ULONG ms = 0; ms < 5000; ms++) {
+        KeAcquireSpinLock(&Dev->SvcLock, &irql);
+        int rc = aisp_svc_drain(&Dev->Svc);
+        KeReleaseSpinLock(&Dev->SvcLock, irql);
+        if (rc == AISP_OK)
+            return TRUE;
         LARGE_INTEGER t;
         t.QuadPart = -10000; /* 1 ms */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
     }
-    return InterlockedCompareExchange(&Dev->ServiceOutstanding, 0, 0) == 0;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    aisp_svc_timeout(&Dev->Svc); /* -> WEDGED: no free, no unmap, no context free, no boot */
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    return FALSE;
 }
 
 VOID AispHwShutdown(PAISP_DEVICE Dev)
 {
-    if (Dev->Wedged || (Dev->Boot.phase == AISP_PHASE_OFF && Dev->RegionCount == 0))
-        return;
+    if (SvcPhase(Dev) != AISP_SVC_RUN)
+        return; /* OFF: nothing booted; WEDGED/GONE: everything stays leaked */
     if (!HwQuiesce(Dev)) {
-        /* R3: a service work item is still live.  Never free its DMA, power
-         * the ISP off or rewrite the DART under it: halt the coprocessor (no
-         * firmware, no sensor stream), leak everything, record it and refuse
-         * every later boot (fail closed). */
+        /* A service work item is still live.  Never free its DMA, power the
+         * ISP off or rewrite the DART under it: halt the coprocessor (no
+         * firmware, no sensor stream) and leak.  AispStop/AispRemove follow
+         * the same WEDGED phase (no unmap, context leaked if still live). */
         Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
-        Dev->Wedged = TRUE;
         Dev->QuiesceTimeouts++;
         return;
     }
@@ -521,7 +615,14 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
     if (Dev->L1Va != NULL)
         DartInvalidate(Dev);
     aisp_shutdown(&Dev->Ops, &Dev->Boot);
-    ReleaseDma(Dev);
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Dev->SvcLock, &irql);
+        int rc = aisp_svc_release(&Dev->Svc); /* DRAINED -> OFF */
+        KeReleaseSpinLock(&Dev->SvcLock, irql);
+        if (rc == AISP_OK)
+            ReleaseDma(Dev);
+    }
 }
 
 /* Stage 1 checkpoint (Asahi apple_isp_detect_camera). */
@@ -650,10 +751,10 @@ VOID AispHwServiceRings(PAISP_DEVICE Dev)
     }
     if (Dev->Pin != NULL && Dev->ReadyFrame >= 0)
         KsPinAttemptProcessing(Dev->Pin, TRUE);
-    if (!Dev->Halting && InterlockedCompareExchange(&Dev->ServiceQueued, 1, 0) == 0) {
-        InterlockedIncrement(&Dev->ServiceOutstanding); /* drained by HwQuiesce */
-        IoQueueWorkItem(Dev->ServiceWork, AispServiceWork, DelayedWorkQueue, Dev);
-    }
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    uint32_t act = aisp_svc_dpc(&Dev->Svc); /* pending + single-flight queue, RUN only */
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    SvcQueue(Dev, act);
 }
 
 /* ------------------------------------------------------------ stream ---- */
@@ -703,7 +804,7 @@ static NTSTATUS SubmitBuffers(PAISP_DEVICE Dev)
             status = STATUS_SUCCESS;
             break;
         }
-        ServiceSharedMalloc(Dev, AISP_SM_OWNER_COMMAND); /* CommandLock held */
+        ServiceSharedMalloc(Dev, AISP_SVC_CMD);
         OpStall(Dev, 1000);
     }
     if (NT_SUCCESS(status))
@@ -731,21 +832,20 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     UNREFERENCED_PARAMETER(DeviceObject);
     if (Dev == NULL)
         return;
-    InterlockedExchange(&Dev->ServiceQueued, 0);
-    if (!Dev->Halting && Dev->Boot.phase == AISP_PHASE_READY) {
-        /* R1: serve only as the CommandLock holder.  A busy lock means a
-         * command or buffer submission is polling and serves the ring in its
-         * own wait loop, so skip instead of waiting.  Nothing waits for this
-         * item while holding CommandLock (HwQuiesce drains it without the
-         * lock), so this cannot deadlock. */
-        if (ExTryToAcquireFastMutex(&Dev->CommandLock)) {
-            ServiceSharedMalloc(Dev, AISP_SM_OWNER_WORK);
-            ExReleaseFastMutex(&Dev->CommandLock);
-        }
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    int rc = aisp_svc_work_start(&Dev->Svc);
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
+    if (rc == AISP_OK) {
+        /* WORK pass: skipped when another pass holds the token (pending stays,
+         * that pass's exit re-queues); never waits, so it cannot deadlock. */
+        ServiceSharedMalloc(Dev, AISP_SVC_WORK);
         if (aisp_stream_may_deliver(Dev->Stream))
             (void)SubmitBuffers(Dev);
     }
-    InterlockedDecrement(&Dev->ServiceOutstanding); /* last access to Dev's DMA state */
+    KeAcquireSpinLock(&Dev->SvcLock, &irql);
+    aisp_svc_work_end(&Dev->Svc); /* last access to Dev: drain/remove may proceed after this */
+    KeReleaseSpinLock(&Dev->SvcLock, irql);
 }
 
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)

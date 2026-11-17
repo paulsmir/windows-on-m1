@@ -377,29 +377,3 @@ int aisp_mmio_resolve(const struct aisp_mmio_window *w, uint32_t n, uint64_t isp
     }
     return -1;
 }
-
-void aisp_sm_owner_init(struct aisp_sm_owner *o)
-{
-    if (o)
-        o->holder = AISP_SM_OWNER_NONE;
-}
-
-int aisp_sm_owner_enter(struct aisp_sm_owner *o, uint32_t who)
-{
-    if (!o || (who != AISP_SM_OWNER_COMMAND && who != AISP_SM_OWNER_WORK))
-        return AISP_E_ARG;
-    if (o->holder != AISP_SM_OWNER_NONE)
-        return AISP_E_STATE;
-    o->holder = who;
-    return AISP_OK;
-}
-
-int aisp_sm_owner_leave(struct aisp_sm_owner *o, uint32_t who)
-{
-    if (!o)
-        return AISP_E_ARG;
-    if (o->holder == AISP_SM_OWNER_NONE || o->holder != who)
-        return AISP_E_STATE;
-    o->holder = AISP_SM_OWNER_NONE;
-    return AISP_OK;
-}

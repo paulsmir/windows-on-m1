@@ -47,6 +47,7 @@
     <ClCompile Include="hw.c" />
     <ClCompile Include="pin.c" />
     <ClCompile Include="..\protocol\src\aisp_ipc.c" />
+    <ClCompile Include="..\protocol\src\aisp_svc.c" />
     <ClCompile Include="..\protocol\src\aisp_cmd.c" />
     <ClCompile Include="..\protocol\src\aisp_boot.c" />
     <ClCompile Include="..\protocol\src\aisp_fwabi.c" />

@@ -107,15 +107,13 @@ typedef struct _AISP_DEVICE {
     PUCHAR DataVa;
     UINT32 SetfileSize;       /* 0: no calibration loaded */
     PIO_WORKITEM ServiceWork; /* PASSIVE: SHAREDMALLOC + buffer resubmission */
-    LONG ServiceQueued;
-    LONG ServiceOutstanding;  /* queued or running work items (drained before DMA is freed) */
-    volatile LONG Halting;    /* set before shutdown: ISR acks only, DPC/work item do nothing */
+    struct aisp_svc Svc;      /* core service/teardown model: ring+map token, work item, phase */
+    KSPIN_LOCK SvcLock;       /* guards Svc; every aisp_svc_* call is made under it */
+    volatile LONG Halting;    /* mirror of "not RUN" for the ISR (no lock at DIRQL): acks only */
     KMUTEX StateLock;         /* serializes start/stop/power/PnP paths (PASSIVE) */
-    struct aisp_sm_owner SmOwner; /* SHAREDMALLOC single server (core), changed under CommandLock */
     PIO_WORKITEM ResumeWork;  /* D0 restart off the power IRP (second review R2) */
     LONG ResumeOutstanding;
     BOOLEAN InD0;             /* StateLock: last SetPower target was D0 */
-    BOOLEAN Wedged;           /* quiesce timed out: DMA leaked, no further boot (R3) */
     ULONG QuiesceTimeouts;    /* receipt */
     PUCHAR Staging[2];        /* frame copies taken before the buffer is returned */
     ULONG StagingBytes;
