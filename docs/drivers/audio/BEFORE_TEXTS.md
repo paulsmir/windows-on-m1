@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -277,6 +277,80 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - Wi-Fi profile gate as in EXP2648.
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
+
+## AUDIO-H1s — start only, unattended (rev 18f)
+- Boot m1n1 A1 **e0b245a2** + Mu MUAUD004 (H0 profile). Package **0.1.12.2** `drv-audio-pkg-0427dbd8` (audio/h1-pkg
+  0427dbd8 = 0.1.12.1 f3ef251d + the INF Interfaces section only): sys a55e3e7def4a66071cc9b627ef4d2af07954492a28ecda101f128ef4a3db5f21,
+  inf 4f80294171c4c6e6956f3f9e8b14c2553977716c17befe82043b2db98de3e8df, cat 58cc70dbe0e8b170fb7ce155467ca36344b81e6b1e8c89829c029d8d64bab252
+  (signer 35F48BAE, FileVersion 0.1.12.2, infverif /w VALID). Gate script addpath-gate.ps1 8ac64d8a... (c6efa070e).
+- Order: (0) `addpath-gate.ps1` on 0.1.12.2 with the real devnode disabled -> GATE_PASS, else stop;
+  (1) `pnputil /add-driver AppleAudio.inf /install`, `pnputil /enable-device "ACPI\APPL0006\0"`; (2) wait 30 s, read;
+  (3) `pnputil /disable-device "ACPI\APPL0006\0"`, `pnputil /delete-driver <oemNN> /uninstall /force`; (4) back to the armed pair.
+- **Why 0.1.12.2 (W17):** AcxCircuitInitAssignName (MS Learn): "The CircuitName string must match the INF string that
+  identifies the audio interface"; the only ACX sample INF (AudioCodec.inf) has an Interfaces section. Without it
+  (0.1.12.1) the device could start with no endpoint. 0.1.12.2 adds AUDIO/RENDER/REALTIME "Headphones" and
+  AUDIO/CAPTURE/REALTIME "HeadsetMicrophone" (reference string = circuit name, test-pinned). Nothing else changed.
+
+### 1. Hardware accesses from PrepareHardware to "started" (in order)
+| # | Access | Block | Derived from | Ran on hardware before |
+|---|---|---|---|---|
+| 1 | ACPI evaluate AMID (IOCTL_ACPI_EVAL_METHOD on our devnode) | none (ACPI) | Mu ASL (MUAUD004) | no (H0 saw the devnode only) |
+| 2 | `_CRS` ranges compared with the machine table, MmMapIoSpaceEx of each range (mapping, no access) | - | generated contract (A0 rev 5) | ranges proven by A0 EXP2667, H0 |
+| 3 | AcxDeviceAddCircuit x2 (steps 300/301) | software | ACX sample | no |
+| 4 | D0Entry AaI2cInit: I2C3 IMASK=0, CTL=divider(i2c ref, 100 kHz), SMSTA=0xffffffff | I2C3 0x23501c000 | Linux i2c-pasemi via DESIGN.md 2 | **no** (A1 only powered i2c3, EXP2672) |
+| 5 | PROBE: 3 codec reads of the DEVID registers; mismatch -> D0Entry fails | CS42L83 on I2C3 | CS42L42/83 datasheet, cs42l42.c (DESIGN.md 2) | **no** |
+| 6 | plan_init: modify PWR_CTL1 (global power on, every block powered down), ASP_CLK_CFG, ASP_FRM_CFG, HP_CTL mute A+B | codec | same | **no** |
+| 7 | mixer mute: MIXER_CHA_VOL = MIXER_CHB_VOL = 0x3f (-63 dB / mute) | codec | same | **no** |
+| 8 | jack init: MISC_DET_CTL, MIC_DET_CTL1, HS_CLAMP_DISABLE, TSENSE_CTL, TIPSENSE_CTL (ts_inv = 1, config/j313-audio.json) | codec | same | **no** |
+| 9 | read TSRS_PLUG_STATUS; plugged -> headset type detection (HSBIAS 2.7 V on the mic ring, HSDET auto, poll <= 500 ms, bias off) | codec | same | **no** |
+| 10 | KMDF connects the ADMAC interrupt (AIC 626 -> v963); I2C (630/v964) is not connected (polled) | GIC only | m1n1 A1 route | route yes (EXP2672), connect no |
+| 11 | jack poll timer every 500 ms: one TSRS_PLUG_STATUS read (step 9 on a change) | codec | same | **no** |
+No PMGR, clock, MCA, ADMAC or DART access on this path (PMGR/muxes/DART stream off/codec reset release are m1n1 A1, EXP2672 PASS).
+
+### 2. No DMA and no analog output without a stream (source)
+- DART_ENABLE only when a direction has allocated RT packets (apple_audio_dev_model.c bring-up block: `need_dart` from
+  `pk_alloc`, set only by AA_ME_ALLOC = ACX EvtAcxStreamAllocateRtPackets of a created stream); MAP needs dart_on;
+  FSM_START needs `pk_mapped && dart_on` and the FSM's START, which only ACX Run produces.
+- MCA and ADMAC are written only by LinkAcquire/CaptureHwUp (FSM_PREPARE), HwStart (FSM_START), HwStop/LinkRelease/
+  LinkDown (stop/unprepare) in headphone.c; all are model actions of a created stream. The ISR reads/acks ADMAC
+  INTSTATUS of the two channels only (admac.c AdAck); no channel is enabled before HwStart.
+- Analog: init powers every codec block down and mutes HP A+B; the mixer is at 0x3f and leaves mute only in render Run
+  (headphone.c MixerRamp, DESIGN.md 2.3a), capped at hp_max_db -20 dB.
+- Windows with nobody at the machine: an endpoint whose jack reports unplugged has DEVICE_STATE_UNPLUGGED and is not
+  opened by the audio engine. **If tip sense is inverted** (reads plugged with nothing plugged): "Headphones" becomes
+  active and may become the default device; a system sound can then open a render stream: DART on + map, MCA
+  cluster TX config + clocks, codec playback config, ADMAC TX start, mixer ramp to <= -20 dB. The signal goes to the
+  empty 3.5 mm jack only. The speaker amplifiers are on the separate speaker link (MCA ports 0/1, never configured:
+  no speaker circuit) and held in hardware shutdown by m1n1's SDZ (pin 181 low, M0 EXP2656). Headset detection would
+  put 2.7 V HSBIAS on the empty mic ring.
+- **Worst case:** a short system sound rendered into the empty headphone jack, DMA running (v963 > 0, DART active).
+  Nothing audible. That outcome is a FAIL of this sheet (inverted sense), not a hazard.
+
+### 3. Expected
+- `Services\AppleAudio\Parameters` **AddStep 301, AddStatus 0**; `ACPI\APPL0006\0` started (no problem code).
+- Started implies the CS42L83 DEVID matched (PROBE fails D0Entry otherwise).
+- Device Parameters: ModelEvents PREPARE_HW 1, D0_ENTRY 1, POST_IRQ 1, all stream events 0; ModelState byte 6 (dart_on) 0;
+  CleanupDeferred 0; no HsDetStatus value (nothing plugged).
+- Endpoints (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render|Capture\*`, FriendlyName +
+  DeviceState): "Headphones" and "Headset Microphone" present, **DeviceState 0x8 (UNPLUGGED)** both.
+- IRQSTAT v963 0, v964 0; no PACED/STORM; no DART, SError or other HV line; Wi-Fi/BT receipts unchanged.
+
+### Failure split
+- AddStep < 999: creation step N failed (receipt names it) -> record, remove, no retry.
+- AddStep 999, not 300: PrepareHardware before the circuits - AMID (STATUS_NOT_SUPPORTED / ACPI error), `_CRS`
+  mismatch (0xC0000182 STATUS_DEVICE_CONFIGURATION_ERROR), map failure (0xC000009A).
+- AddStep 300/301 with a status: AcxDeviceAddCircuit.
+- AddStep 301/0 and Code 10: D0Entry - I2C timeout (0xC00000B5) / protocol error, DEVID mismatch (0xC0000182).
+- Started, no endpoint: W17 refuted (record the interface keys).
+- Any endpoint DeviceState 0x1 (ACTIVE) with nothing plugged: inverted tip sense -> disable + remove at once.
+- **Stop at once:** bugcheck (m1n1 BUGCHECK print) or hang (pinned SSH lost) -> AT_PROXY recovery to the armed pair;
+  any HV DART/SError/PACED/STORM line or v963/v964 > 0 -> disable-device, delete-driver, then the armed pair.
+
+### 4. Before leaving the audio boot
+- `pnputil /disable-device "ACPI\APPL0006\0"`; `pnputil /delete-driver <oemNN> /uninstall /force`;
+  `pnputil /enum-drivers` shows no appleaudio.inf. The gate's software devnode is removed by the script.
+- **Rule (restated): never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2.** Without
+  A1's power domains the first I2C access in D0Entry reaches unpowered MMIO.
 
 ## AUDIO-H1 — AppleAudio 0.1.12.1 installed, no stream, jack detection
 - History: 0.1.11.0 EXP2674 Code 31 0xC000000D in EvtDeviceAdd; 0.1.11.1 EXP2677 / 0.1.12.0 EXP2678
