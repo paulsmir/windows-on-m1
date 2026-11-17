@@ -104,10 +104,23 @@ void bcm_mb_set_max_flow(bcm_mb_layout *l, uint32_t max_flow)
 
 int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, bcm_mb_ring *out)
 {
+    return bcm_mb_flowring_init_n(l, flowid, buf_off, BCM_FLOWRING_MAX_ITEM, out);
+}
+
+uint32_t bcm_flow_max_items_key(uint32_t raw)
+{
+    return raw == 256u ? 256u : BCM_FLOWRING_MAX_ITEM;
+}
+
+int bcm_mb_flowring_init_n(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, uint32_t max_items,
+                           bcm_mb_ring *out)
+{
     uint32_t slot = BCM_FLOWRING_IDSTART + flowid;
     if (!l->idx_sz || flowid >= l->max_flow || (l->max_sub && slot >= l->max_sub))
         return -1;
-    out->max_item = BCM_FLOWRING_MAX_ITEM;
+    if (max_items == 0 || max_items > BCM_FLOWRING_MAX_ITEM)
+        return -1;                              /* the host buffer is sized for 512 */
+    out->max_item = max_items;
     out->item_size = BCM_FLOWRING_ITEMSIZE;
     out->w = out->r = 0;
     bcm_mb_ring_reset_phase(out);               /* 0.1.40.0: a (re)created flowring starts at 1 */
@@ -249,6 +262,14 @@ void bcm_mb_encode_flow_create(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
                                uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
                                uint8_t tid, uint64_t ring_addr)
 {
+    bcm_mb_encode_flow_create_n(slot, item_size, ifidx, flowid, da, sa, tid, ring_addr,
+                                (uint16_t)BCM_FLOWRING_MAX_ITEM);
+}
+
+void bcm_mb_encode_flow_create_n(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
+                                 uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
+                                 uint8_t tid, uint64_t ring_addr, uint16_t max_items)
+{
     unsigned i;
     clear(slot, item_size);
     slot[0] = BCM_MSG_FLOW_RING_CREATE;
@@ -259,7 +280,7 @@ void bcm_mb_encode_flow_create(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
     }
     slot[20] = tid;
     put16(slot + 22, (uint16_t)(flowid + BCM_FLOWRING_IDSTART));
-    put16(slot + 28, BCM_FLOWRING_MAX_ITEM);
+    put16(slot + 28, max_items);
     put16(slot + 30, BCM_FLOWRING_ITEMSIZE);
     put_addr(slot + 32, ring_addr);
 }
@@ -553,6 +574,14 @@ void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, u
     memcpy(p->e, e, sizeof(p->e));
 }
 
+void bcm_rsnap_pack_gen(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
+                        uint32_t gen, uint32_t out[2])
+{
+    bcm_rsnap_pack(ring, open, host_idx, dev_idx, out);
+    if (out[0] != 0xffffffffu)
+        out[1] = (out[1] & ~(0x3fffu << 16)) | (gen & 0x3fffu) << 16;
+}
+
 uint32_t bcm_rsnap_frozen(const bcm_rsnap *s)
 {
     const bcm_rsnap_point *a = &s->p[BCM_RS_AFTER];
@@ -562,8 +591,12 @@ uint32_t bcm_rsnap_frozen(const bcm_rsnap *s)
         return 0;
     for (i = 0; i < BCM_RSNAP_H2D; i++) {
         uint32_t ea = a->e[i][0], ex = x->e[i][0];
+        if (i == 1u)
+            continue;                           /* 0.1.54.0: RX post is posted ahead by design */
         if (ea == 0xffffffffu || ex == 0xffffffffu)
             continue;
+        if (i >= 2u && ((a->e[i][1] ^ x->e[i][1]) & (0x3fffu << 16)))
+            continue;                           /* 0.1.54.0: a different ring (re-created) */
         if ((ea >> 16) != (ea & 0xffffu) && (ea >> 16) == (ex >> 16))
             mask |= 1u << i;
     }
@@ -618,14 +651,35 @@ uint32_t bcm_rsnap_keys(uint32_t home_away_ms, uint32_t times_mac, uint32_t low_
 uint32_t bcm_rsnap_verdict(const bcm_rsnap *s)
 {
     const uint32_t ring = 2u;
-    uint32_t a_start, a_exit, a_after, r_exit, r_after, w_start, w_after;
-    if (!s->p[BCM_RS_START].valid || !s->p[BCM_RS_EXIT].valid || !s->p[BCM_RS_AFTER].valid)
+    const bcm_rsnap_point *ps = &s->p[BCM_RS_START], *px = &s->p[BCM_RS_EXIT];
+    const bcm_rsnap_point *pf = &s->p[BCM_RS_FINAL], *pa = &s->p[BCM_RS_AFTER];
+    uint32_t a_start, a_exit, a_after, r_exit, r_after, w_start, w_after, g_exit;
+    int fin_same, aft_same;
+    if (!ps->valid || !px->valid)
         return BCM_RSV_NA;
-    a_start = s->p[BCM_RS_START].e[ring][0];
-    a_exit = s->p[BCM_RS_EXIT].e[ring][0];
-    a_after = s->p[BCM_RS_AFTER].e[ring][0];
-    if (a_exit == 0xffffffffu || a_after == 0xffffffffu)
+    a_exit = px->e[ring][0];
+    if (a_exit == 0xffffffffu)
         return BCM_RSV_NA;
+    g_exit = (px->e[ring][1] >> 16) & 0x3fffu;
+    /* 0.1.54.0: the same ring at FINAL / AFTER (open, same generation, a real index) */
+    fin_same = pf->valid && pf->e[ring][0] != 0xffffffffu && (pf->e[ring][0] >> 16) != 0xffffu &&
+               ((pf->e[ring][1] >> 16) & 0x3fffu) == g_exit;
+    aft_same = pa->valid && pa->e[ring][0] != 0xffffffffu && (pa->e[ring][0] >> 16) != 0xffffu &&
+               ((pa->e[ring][1] >> 16) & 0x3fffu) == g_exit;
+    if (pf->valid && !fin_same)
+        return BCM_RSV_RECREATED;              /* closed / re-created between EXIT and FINAL */
+    if (!aft_same) {
+        if (fin_same) {
+            uint32_t a_fin = pf->e[ring][0];
+            if ((a_fin >> 16) == (a_exit >> 16) && (a_fin >> 16) != (a_fin & 0xffffu))
+                return BCM_RSV_FROZEN_TO_FINAL;
+            if ((a_fin >> 16) != (a_exit >> 16))
+                return BCM_RSV_CLEAN;          /* fetched after EXIT, then re-created */
+        }
+        return pa->valid ? BCM_RSV_RECREATED : BCM_RSV_NA;
+    }
+    a_start = ps->e[ring][0];
+    a_after = pa->e[ring][0];
     r_exit = a_exit >> 16;
     r_after = a_after >> 16;
     w_after = a_after & 0xffffu;

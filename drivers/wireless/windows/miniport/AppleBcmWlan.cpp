@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 53u
+#define WLAN_VERSION 54u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -250,6 +250,11 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ScanAssocRuns;
     /* 0.1.29.0 run-time variants (device key, read at each scan / connect / stall) */
     ULONG VarScanAssocMode, VarStallRecover, VarJoinPm;
+    /* 0.1.54.0 WORKAROUND RecreateAtScanEnd (not a fix): no mid-scan re-create (a ring created
+     * during the scan is gated too, EXP2658-2663); one re-create at the scan end instead */
+    ULONG VarRecreateAtScanEnd;
+    volatile LONG ScanEndRecreates, StallRecoverSuppressedInScan, ScanEndRecreateMs;
+    volatile LONG ScanEndRecreateAt;
     /* 0.1.32.0 variant TxHoldScan: no TX post from the escan to SCAN_COMPLETE while associated;
      * frames wait in the NetAdapter packet ring (in order, bounded by it, none dropped here) */
     ULONG VarTxHoldScan;
@@ -841,6 +846,11 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceiptBinary(Device, L"WlanScanRec", (PVOID)w->ScanRec, (ULONG)sizeof(w->ScanRec));
     BcmWriteReceipt(Device, L"WlanScanAssocRuns", (ULONG)w->ScanAssocRuns);
     BcmWriteReceipt(Device, L"WlanVarScanAssocMode", w->VarScanAssocMode);
+    BcmWriteReceipt(Device, L"WlanVarRecreateAtScanEnd", w->VarRecreateAtScanEnd);   /* 0.1.54.0 workaround */
+    BcmWriteReceipt(Device, L"ScanEndRecreates", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreates, 0, 0));
+    BcmWriteReceipt(Device, L"ScanEndRecreateMs", (ULONG)InterlockedCompareExchange(&w->ScanEndRecreateMs, 0, 0));
+    BcmWriteReceipt(Device, L"StallRecoverSuppressedInScan",
+                    (ULONG)InterlockedCompareExchange(&w->StallRecoverSuppressedInScan, 0, 0));
     BcmWriteReceipt(Device, L"WlanVarStallRecover", w->VarStallRecover);
     BcmWriteReceipt(Device, L"WlanVarJoinPm", w->VarJoinPm);
     BcmWriteReceipt(Device, L"WlanVarTxHoldScan", w->VarTxHoldScan);
@@ -1774,6 +1784,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             ULONG mode = assoc0 ? WlanReadVar(device, L"ScanAssocMode", 4) : 0;
             BOOLEAN probe = work->Arg && mode != 3 ? TRUE : FALSE;
             w->VarScanAssocMode = mode;
+            w->VarRecreateAtScanEnd = 0;               /* 0.1.54.0: re-read below only for an escan */
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
                 WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE);
             if (mode == 1) {
@@ -1810,6 +1821,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     bus->EscanTimesMac = WlanReadVar(device, L"EscanTimesMac", 1);
                     bus->ScanLowPrio = WlanReadVar(device, L"ScanLowPrio", 1);
                     bus->ScanAssocModeUsed = mode;
+                    /* 0.1.54.0 workaround key, per scan (device key, default 0) */
+                    w->VarRecreateAtScanEnd = assoc0 ? WlanReadVar(device, L"RecreateAtScanEnd", 1) : 0;
                     if (assoc0)
                         BcmBusScanHomeAway(device, bus);   /* 0.1.42.0: key ScanHomeAwayMs (0 = no set) */
                     if (assoc0)
@@ -1832,6 +1845,15 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */
+            if (assoc0 && w->VarRecreateAtScanEnd == 1 &&
+                InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
+                BcmBusScanRingFrozenToFinal(bus)) {
+                /* 0.1.54.0 WORKAROUND (not a fix): re-create the station flowring once, here,
+                 * after the scan end - a ring created then is fetched (EXP2658-2663) */
+                InterlockedExchange(&w->ScanEndRecreateAt, (LONG)BcmBusNowMs(bus));
+                InterlockedIncrement(&w->ScanEndRecreates);
+                WlanStallRecover(device);
+            }
             BcmBusScanHomeAwayRestore(device, bus);    /* 0.1.43.0: only after a ScanHomeAwayMs SET */
             if (assoc0)
                 BcmBusScanEndDoorbell(bus);            /* 0.1.42.0: key ScanEndDoorbell (discriminator) */
@@ -2795,9 +2817,22 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
          * goes to the worker (flow delete waits: PASSIVE, serialised with the tasks) */
         if (BcmBusLiveTick(device, bus)) {
             w->VarStallRecover = WlanReadVar(device, L"StallRecover", 1);
-            if (w->VarStallRecover == 1 &&
-                InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+            if (w->VarRecreateAtScanEnd == 1 && InterlockedCompareExchange(&bus->ScanActive, 0, 0)) {
+                /* 0.1.54.0 workaround: no mid-scan re-create; the scan end does it once */
+                InterlockedIncrement(&w->StallRecoverSuppressedInScan);
+            } else if (w->VarStallRecover == 1 &&
+                       InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
                 WlanQueueWork(device, WLAN_WORK_RECOVER, 0, NULL);
+            }
+        }
+        {
+            /* 0.1.54.0: time from the scan-end re-create to the first TX_STATUS after it */
+            LONG at = InterlockedCompareExchange(&w->ScanEndRecreateAt, 0, 0);
+            LONG last = InterlockedCompareExchange(&bus->LastTxStatusMs, 0, 0);
+            if (at && last >= 0 && (ULONG)last >= (ULONG)at) {
+                InterlockedExchange(&w->ScanEndRecreateMs, (LONG)((ULONG)last - (ULONG)at));
+                InterlockedExchange(&w->ScanEndRecreateAt, 0);
+            }
         }
         if (InterlockedCompareExchange(&w->RecoverProbeTicks, 0, 0) > 0 &&
             InterlockedDecrement(&w->RecoverProbeTicks) == 0) {

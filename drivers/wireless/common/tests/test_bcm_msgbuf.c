@@ -590,6 +590,94 @@ int main(void)
         assert(bcm_isr_plan(1, 0x00000300u) == BCM_ISR_CLAIM);      /* FN0 bits: the DPC acks them */
     }
 
+    /* 0.1.54.0: verdicts from the EXP2658-2663 records; ring generation; RX post never frozen */
+    {
+        static bcm_rsnap v;
+        uint32_t e[BCM_RSNAP_RINGS][2], i;
+        bcm_mb_ring fr;
+        uint32_t out[2];
+#define GEN(g) ((uint32_t)(g) << 16 | 0x40000000u)
+        memset(&fr, 0, sizeof(fr));
+        fr.max_item = 512;
+        fr.w = 7;
+        bcm_rsnap_pack_gen(&fr, 1, 7, 3, 5, out);
+        assert(out[0] == (3u << 16 | 7u) && ((out[1] >> 16) & 0x3fffu) == 5 && (out[1] & 0x40000000u));
+        bcm_rsnap_pack_gen(&fr, 0, 7, 3, 5, out);
+        assert(out[0] == 0xffffffffu && out[1] == 0);
+        for (i = 0; i < BCM_RSNAP_RINGS; i++) { e[i][0] = 0xffffffffu; e[i][1] = 0; }
+
+        /* scan 1: START d356/h356, EXIT d356/h358 (gen 1), StallRecover mid-scan, FINAL d0/h25
+         * (gen 2), AFTER d0/h111 (gen 2, NOMOVE) - formerly read 1, must read RECREATED */
+        memset(&v, 0, sizeof(v));
+        bcm_rsnap_begin(&v, 100, 0);
+        e[2][0] = 356u << 16 | 356u; e[2][1] = GEN(1);
+        bcm_rsnap_store(&v, v.scan, BCM_RS_START, 0, 100, 1000, e);
+        e[2][0] = 356u << 16 | 358u;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_EXIT, 30, 1, 1002, e);
+        e[2][0] = 0u << 16 | 25u; e[2][1] = GEN(2);
+        bcm_rsnap_store(&v, v.scan, BCM_RS_FINAL, 2800, 0, 1052, e);
+        e[2][0] = 0u << 16 | 111u;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_AFTER, 3800, 0, 1138, e);
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_RECREATED);
+        assert(!(bcm_rsnap_frozen(&v) & (1u << 2)));     /* different rings: never "frozen" */
+
+        /* K2: START d200/h200, EXIT d203/h205, FINAL d203/h346 (141 pending, same gen), AFTER
+         * on the ring the recovery deleted (reads 65535) - formerly 0, must be FROZEN_TO_FINAL */
+        memset(&v, 0, sizeof(v));
+        bcm_rsnap_begin(&v, 100, 0);
+        e[2][0] = 200u << 16 | 200u; e[2][1] = GEN(3);
+        bcm_rsnap_store(&v, v.scan, BCM_RS_START, 0, 100, 2000, e);
+        e[2][0] = 203u << 16 | 205u;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_EXIT, 40, 1, 2005, e);
+        e[2][0] = 203u << 16 | 346u;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_FINAL, 2370, 0, 2146, e);
+        e[2][0] = 0xffffu << 16 | 0xffffu;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_AFTER, 3300, 0, 2200, e);
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_FROZEN_TO_FINAL);
+        v.p[BCM_RS_AFTER].e[2][0] = 0xffffffffu;           /* slot closed at AFTER: same verdict */
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_FROZEN_TO_FINAL);
+        v.p[BCM_RS_AFTER].valid = 0;                        /* no AFTER at all: same */
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_FROZEN_TO_FINAL);
+
+        /* scans 1-3 style without a mid-scan recovery: same ring, r fixed -> FROZEN */
+        memset(&v, 0, sizeof(v));
+        bcm_rsnap_begin(&v, 100, 0);
+        e[2][0] = 356u << 16 | 356u; e[2][1] = GEN(4);
+        e[1][0] = 1920u << 16 | 137u;                       /* RX post: buffers posted ahead */
+        bcm_rsnap_store(&v, v.scan, BCM_RS_START, 0, 100, 3000, e);
+        bcm_rsnap_store(&v, v.scan, BCM_RS_EXIT, 30, 1, 3002, e);
+        e[2][0] = 356u << 16 | 406u;
+        bcm_rsnap_store(&v, v.scan, BCM_RS_FINAL, 2800, 0, 3052, e);
+        bcm_rsnap_store(&v, v.scan, BCM_RS_AFTER, 3800, 0, 3060, e);
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_FROZEN);
+        assert(bcm_rsnap_frozen(&v) == (1u << 2));        /* ring 1 never flagged */
+
+        /* K4 (home only): ring moves -> CLEAN */
+        v.p[BCM_RS_AFTER].e[2][0] = 406u << 16 | 406u;
+        v.p[BCM_RS_FINAL].e[2][0] = 380u << 16 | 406u;
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_CLEAN);
+#undef GEN
+    }
+
+    /* 0.1.54.0: FlowCreateMaxItems - 256 (macOS) or the default 512; never above the buffer */
+    {
+        uint8_t c[40];
+        bcm_mb_layout l2;
+        bcm_mb_ring f2;
+        uint8_t eth[12] = {0};
+        assert(bcm_flow_max_items_key(0) == 512 && bcm_flow_max_items_key(256) == 256);
+        assert(bcm_flow_max_items_key(128) == 512 && bcm_flow_max_items_key(1024) == 512);
+        bcm_mb_encode_flow_create_n(c, 40, 0, 3, eth, eth + 6, 0, 0x1000ull, 256);
+        assert(c[28] == 0x00 && c[29] == 0x01);
+        bcm_mb_encode_flow_create(c, 40, 0, 3, eth, eth + 6, 0, 0x1000ull);
+        assert(c[28] == 0x00 && c[29] == 0x02);
+        memset(&l2, 0, sizeof(l2));
+        l2.idx_sz = 4; l2.max_flow = 8;
+        assert(bcm_mb_flowring_init_n(&l2, 0, 0, 256, &f2) == 0 && f2.max_item == 256);
+        assert(bcm_mb_flowring_init_n(&l2, 0, 0, 1024, &f2) == -1);
+        assert(bcm_mb_flowring_init(&l2, 0, 0, &f2) == 0 && f2.max_item == 512);
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

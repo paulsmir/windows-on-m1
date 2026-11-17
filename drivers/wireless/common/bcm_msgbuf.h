@@ -136,6 +136,11 @@ int bcm_mb_set_dma_indices(bcm_mb_layout *l, uint32_t max_sub, uint32_t max_comp
 /* W4: a TX flowring's geometry (512 x 48 at buf_off of the data buffer) and its index
  * slots; -1 when flowid is outside max_flow or its slot outside the H2D block. */
 int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, bcm_mb_ring *out);
+/* 0.1.54.0: the same with an explicit ring size (key FlowCreateMaxItems: 512 default,
+ * 256 = the macOS createFlow default); bcm_flow_max_items_key maps the raw key value */
+int bcm_mb_flowring_init_n(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_off, uint32_t max_items,
+                           bcm_mb_ring *out);
+uint32_t bcm_flow_max_items_key(uint32_t raw);
 void bcm_mb_set_max_flow(bcm_mb_layout *l, uint32_t max_flow);
 uint32_t bcm_mb_ring_space(const bcm_mb_ring *ring);
 /* Byte offset (in the host buffer) of the next write slot; advance with commit. */
@@ -208,6 +213,10 @@ void bcm_mb_encode_rxbuf_post(uint8_t *slot, uint32_t item_size, uint32_t pktid,
 void bcm_mb_encode_flow_create(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
                                uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
                                uint8_t tid, uint64_t ring_addr);
+/* 0.1.54.0: with an explicit max_items (FLOW_RING_CREATE offset 28) */
+void bcm_mb_encode_flow_create_n(uint8_t *slot, uint32_t item_size, uint8_t ifidx,
+                                 uint16_t flowid, const uint8_t da[6], const uint8_t sa[6],
+                                 uint8_t tid, uint64_t ring_addr, uint16_t max_items);
 /* FLOW_RING_DELETE (40 B, control ring): flow_ring_id = flowid + 2, reason 0. */
 void bcm_mb_encode_flow_delete(uint8_t *slot, uint32_t item_size, uint8_t ifidx, uint16_t flowid);
 
@@ -323,7 +332,19 @@ uint32_t bcm_rsnap_keys(uint32_t home_away_ms, uint32_t times_mac, uint32_t low_
  * not advance START->AFTER, or nothing was pending after EXIT (not attributable: the bench
  * must run TX through the scan); FROZEN: items pending at AFTER and device r unchanged
  * since EXIT; CLEAN: device r advanced after EXIT. */
-enum { BCM_RSV_NA = 0u, BCM_RSV_CLEAN = 1u, BCM_RSV_FROZEN = 2u, BCM_RSV_IDLE = 3u };
+enum { BCM_RSV_NA = 0u, BCM_RSV_CLEAN = 1u, BCM_RSV_FROZEN = 2u, BCM_RSV_IDLE = 3u,
+       BCM_RSV_RECREATED = 4u, BCM_RSV_FROZEN_TO_FINAL = 5u };
+/* 0.1.54.0: for the TX flowring slots (rings 2..5) bits 16..29 of word b carry the ring's
+ * creation generation instead of the phase-mismatch count (the host checks phase on D2H
+ * rings only).  Verdicts added (EXP2658-2663):
+ *   RECREATED (4): ring 2 was closed or re-created between EXIT and FINAL, or between EXIT
+ *     and AFTER without having been fetched by FINAL;
+ *   FROZEN_TO_FINAL (5): ring 2's device r unchanged EXIT -> FINAL with items pending at
+ *     FINAL, and AFTER missing or taken on a closed / re-created ring.
+ * The frozen mask covers control submit and the flowrings, never RX post (ring 1 keeps
+ * buffers posted ahead: pending there is its normal state). */
+void bcm_rsnap_pack_gen(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
+                        uint32_t gen, uint32_t out[2]);
 uint32_t bcm_rsnap_verdict(const bcm_rsnap *s);
 void bcm_rsnap_pack(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
                     uint32_t out[2]);

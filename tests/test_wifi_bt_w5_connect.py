@@ -920,5 +920,34 @@ class W5Connect(unittest.TestCase):
         self.assertNotIn("BCM_C_SET_SSID", le)
 
 
+    def test_scan_end_recreate_and_ring_gen_0154(self):
+        # 0.1.54.0 (connect #1, EXP2658-2663): a ring created mid-scan is gated too, one created
+        # after the scan end is fetched.  WORKAROUND key RecreateAtScanEnd (device key, per scan,
+        # default 0): no mid-scan re-create, one re-create after BcmBusPhaseComplete when the
+        # record shows the station ring frozen EXIT->FINAL.  Inert at 0.
+        sw = MP[MP.index("BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1"):]
+        sw = sw[:sw.index("WlanScanRecord(w, bus, assoc0")]
+        self.assertIn("w->VarRecreateAtScanEnd == 1", sw)
+        self.assertIn("BcmBusScanRingFrozenToFinal(bus)", sw)
+        self.assertLess(sw.index("BcmBusScanRingFrozenToFinal(bus)"), sw.index("WlanStallRecover(device);"))
+        self.assertIn("WORKAROUND", sw)
+        self.assertIn('w->VarRecreateAtScanEnd = assoc0 ? WlanReadVar(device, L"RecreateAtScanEnd", 1) : 0;', MP)
+        self.assertIn("w->VarRecreateAtScanEnd = 0;", MP)          # a mode-1 scan never acts on an old record
+        tick = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertLess(tick.index("InterlockedIncrement(&w->StallRecoverSuppressedInScan);"), tick.index("WlanQueueWork(device, WLAN_WORK_RECOVER, 0, NULL);"))
+        self.assertIn("InterlockedExchange(&w->ScanEndRecreateMs,", tick)
+        for r in ("ScanEndRecreates", "ScanEndRecreateMs", "StallRecoverSuppressedInScan", "WlanVarRecreateAtScanEnd"):
+            self.assertIn(f'L"{r}"', MP)
+        fz = body(BUS, "BOOLEAN BcmBusScanRingFrozenToFinal(")
+        self.assertIn("KeAcquireSpinLock(&Ctx->PhaseLock, &irql);", fz)
+        self.assertIn("r->tx[BCM_RS_FINAL] != r->tx[BCM_RS_START]", fz)
+        # receipt fix (i): the ring generation in every flowring RingSnap word
+        self.assertIn("bcm_rsnap_pack_gen(rg, open, rg->w,", BUS)
+        self.assertIn("Ctx->FlowGen[flow]++;", body(BUS, "BcmFlowCreate("))
+        # FlowCreateMaxItems: one value for the ring and its create message
+        self.assertIn('L"FlowCreateMaxItems"', BUS)
+        self.assertIn("bcm_mb_flowring_init_n(", body(BUS, "BcmFlowCreate("))
+        self.assertIn("(uint16_t)Ctx->FlowRing[Flow].max_item", BUS)
+
 if __name__ == "__main__":
     unittest.main()

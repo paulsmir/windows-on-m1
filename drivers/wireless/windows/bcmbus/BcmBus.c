@@ -133,6 +133,32 @@ VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
     BcmMarker(Ctx, Value);
 }
 
+static ULONG BcmTraceMs(_In_ PBCM_BUS Ctx);
+
+ULONG BcmBusNowMs(_In_ PBCM_BUS Ctx)
+{
+    return BcmTraceMs(Ctx);
+}
+
+BOOLEAN BcmBusScanRingFrozenToFinal(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    BOOLEAN frozen = FALSE;
+    KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
+    {
+        const bcm_rsnap *r = &Ctx->RSnap;
+        const bcm_rsnap_point *px = &r->p[BCM_RS_EXIT], *pf = &r->p[BCM_RS_FINAL];
+        if (px->valid && pf->valid && px->e[2][0] != 0xffffffffu && pf->e[2][0] != 0xffffffffu &&
+            ((px->e[2][1] ^ pf->e[2][1]) & (0x3fffu << 16)) == 0 &&
+            (px->e[2][0] >> 16) == (pf->e[2][0] >> 16) &&
+            (pf->e[2][0] >> 16) != (pf->e[2][0] & 0xffffu) &&
+            r->tx[BCM_RS_FINAL] != r->tx[BCM_RS_START])
+            frozen = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->PhaseLock, irql);
+    return frozen;
+}
+
 static NTSTATUS BcmConfigWrite16(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _In_ USHORT Value)
 {
     ULONG done = Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, Offset,
@@ -1128,7 +1154,8 @@ static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Scan, _In_ ULONG Point, _I
     for (i = 0; i < 4u; i++) {
         int open = i < Ctx->Flows.n && bcm_flow_is_open(&Ctx->Flows, (uint16_t)i);
         rg = &Ctx->FlowRing[i];
-        bcm_rsnap_pack(rg, open, rg->w, open ? BcmIdxRd16(Ctx, rg->r_idx_addr) : 0, e[2 + i]);
+        /* 0.1.54.0: the ring's creation generation in word b (RECREATED verdict) */
+        bcm_rsnap_pack_gen(rg, open, rg->w, open ? BcmIdxRd16(Ctx, rg->r_idx_addr) : 0, Ctx->FlowGen[i], e[2 + i]);
     }
     for (i = 0; i < 3u; i++) {
         rg = &Ctx->Mb.ring[BCM_RING_CTRL_COMPLETE + i];
@@ -1698,8 +1725,9 @@ static NTSTATUS BcmFlowRequest(_In_ PBCM_BUS Ctx, _In_ BOOLEAN Create, _In_ USHO
         return STATUS_DEVICE_BUSY;
     }
     if (Create)
-        bcm_mb_encode_flow_create(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, IfIdx, Flow, Da,
-                                  Ctx->Mac, Tid, Ctx->DataLa + BCM_DATA_FLOW_OFF + (ULONGLONG)Flow * BCM_DATA_FLOW_LEN);
+        bcm_mb_encode_flow_create_n(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, IfIdx, Flow, Da,
+                                    Ctx->Mac, Tid, Ctx->DataLa + BCM_DATA_FLOW_OFF + (ULONGLONG)Flow * BCM_DATA_FLOW_LEN,
+                                    (uint16_t)Ctx->FlowRing[Flow].max_item);   /* 0.1.54.0: as the ring */
     else
         bcm_mb_encode_flow_delete(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, IfIdx, Flow);
     bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
@@ -1727,13 +1755,16 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
     flow = bcm_flow_create(&Ctx->Flows, Prio, IfIdx, Da);
     if (flow != BCM_FLOW_INVALID) {
         bcm_mb_ring *fr = &Ctx->FlowRing[flow];
-        if (bcm_mb_flowring_init(&Ctx->Mb, flow, BCM_DATA_FLOW_OFF + (ULONG)flow * BCM_DATA_FLOW_LEN, fr) != 0) {
+        if (bcm_mb_flowring_init_n(&Ctx->Mb, flow, BCM_DATA_FLOW_OFF + (ULONG)flow * BCM_DATA_FLOW_LEN,
+                                   Ctx->FlowMaxItems ? Ctx->FlowMaxItems : BCM_FLOWRING_MAX_ITEM, fr) != 0) {
             Ctx->Flows.f[flow].state = BCM_FLOW_FREE;
             flow = BCM_FLOW_INVALID;
         } else {
             /* 0.1.40.0: init reset the phase to 1 (macOS: a recreated flow is a new ring object,
              * SubmissionRing::initWithOwnerAndOptions sets phase 1) */
             fr->hdr_mode = Ctx->HdrMode;
+            if (flow < 4u)
+                Ctx->FlowGen[flow]++;            /* 0.1.54.0: a new ring object in this slot */
             RtlZeroMemory(Ctx->DataVa + fr->buf_off, BCM_DATA_FLOW_LEN);
             BcmIdxWr16(Ctx, fr->w_idx_addr, 0);   /* brcmf_commonring_config: w = r = 0 */
         }
@@ -3741,6 +3772,8 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         Ctx->EscanTimesMac = 0;
         Ctx->ScanLowPrio = 0;
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
+        Ctx->FlowMaxItems = bcm_flow_max_items_key(BcmParamDword(WdfDeviceGetDriver(Device), L"FlowCreateMaxItems", 0xffffffffu));
+        BcmWriteReceipt(Device, L"FlowCreateMaxItems", Ctx->FlowMaxItems);   /* 0.1.54.0 */
         Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
         Ctx->ScanHomeAwayDirty = 0;
         BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);

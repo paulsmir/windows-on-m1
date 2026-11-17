@@ -276,6 +276,10 @@ typedef struct BCM_BUS {
     bcm_storm Storm;                 /* 0.1.49.0: every ISR entry, every state (under the ISR lock) */
     volatile LONG GuardLastReason, GuardLastAtMs;
     volatile LONG IsrEarly, IsrEarlyLast;   /* 0.1.51.0: start-window claims (ack + mask in the ISR) */
+    /* 0.1.54.0: creation generation per TX flowring slot (RingSnap word b bits 16..29) and the
+     * create ring size (Parameters FlowCreateMaxItems: 512 default, 256 = macOS) */
+    ULONG FlowGen[4];
+    ULONG FlowMaxItems;
     /* 0.1.51.0: first unclaimed entry with the device reachable: what else could hold the
      * line (MAILBOXINT/MASK of both layouts and PCIE2 INTSTATUS/INTMASK at 0x20/0x24) */
     volatile LONG UnclaimedSnapTaken;
@@ -484,6 +488,11 @@ BOOLEAN BcmBusHwOk(_In_ PBCM_BUS Ctx);
 #define BCM_MK_TICK_STOPPED    0x3bu   /* a tick that found the stop already requested */
 #define BCM_MK_D0ENTRY         0x3cu   /* D0EntryPostInterruptsEnabled (timer started) */
 VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value);
+/* 0.1.54.0 (workaround RecreateAtScanEnd): TRUE when the last associated scan's record shows
+ * the station flowring (slot 0) with TX posted during the scan and its device r unchanged from
+ * EXIT to FINAL with items pending at FINAL (same ring generation).  Any IRQL <= DISPATCH. */
+BOOLEAN BcmBusScanRingFrozenToFinal(_In_ PBCM_BUS Ctx);
+ULONG BcmBusNowMs(_In_ PBCM_BUS Ctx);
 VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.46.0 */
 VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device);                      /* 0.1.47.0 */
 
