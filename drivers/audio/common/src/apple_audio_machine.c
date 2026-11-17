@@ -80,6 +80,11 @@ static int Cs42l83Jack(uint8_t status)
     return j == CS42L83_JACK_PLUGGED ? 1 : (j == CS42L83_JACK_UNPLUGGED ? 0 : -1);
 }
 
+static int Cs42l83HsMic(uint8_t status)
+{
+    return Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(status));
+}
+
 static const struct aa_hp_codec_ops g_cs42l83_ops = {
     CS42L83_CHIP_ID,
     1u,
@@ -96,6 +101,15 @@ static const struct aa_hp_codec_ops g_cs42l83_ops = {
     Cs42l83MixerVolumeReg,
     Cs42l83PlanJackDetectInit,
     Cs42l83Jack,
+    CS42L83_HS_DET_STATUS,
+    Cs42l83PlanHsTypeDetectStart,
+    Cs42l83PlanHsTypeDetectFinish,
+    Cs42l83PlanHsBiasOff,
+    Cs42l83HsMic,
+    Cs42l83PlanHpMute,
+    Cs42l83PlanCaptureFormat,
+    Cs42l83PlanCapturePowerUp,
+    Cs42l83PlanCapturePowerDown,
 };
 
 static const struct aa_amp_ops g_tas2770_ops = {

@@ -1,114 +1,138 @@
 /*
- * AppleAudio: the headphone ADMAC TX channel (machine table) as a two-period cyclic ring
- * over the ACX RT packets.  Register semantics: apple_audio_hw.h.
+ * AppleAudio: one ADMAC channel per direction of the headphone link (machine
+ * table: TX channel for render, RX channel for capture), each a two-period
+ * cyclic ring over that stream's ACX RT packets.  Register semantics:
+ * apple_audio_hw.h.  Even channels are TX, odd channels RX; each direction has
+ * its own SRAM (TX_SRAM_SIZE / RX_SRAM_SIZE) and this driver uses block 0 of
+ * each (it is the only admac-sio user).
  */
 #include "apple_audio_device.h"
 
-#define AA_ADMAC_CH ((ULONG)Ctx->Machine->headphone.admac_tx_channel)
-#define AA_ADMAC_IRQ_INDEX ((ULONG)Ctx->Machine->soc->admac_irq_index)
+#define AA_ADMAC_IRQ_INDEX(Ctx) ((ULONG)(Ctx)->Machine->soc->admac_irq_index)
 
 static volatile ULONG *AdReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
     return (volatile ULONG *)(Ctx->Mem[AA_MMIO_ADMAC].Virtual + Offset);
 }
 
-static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, ULONG Packet)
+static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULONG Packet)
 {
     uint32_t words[4];
     ULONG i;
 
-    if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(AA_ADMAC_CH))) & AA_ADMAC_RING_FULL)
+    if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(S->AdmacChannel))) & AA_ADMAC_RING_FULL)
         return STATUS_DEVICE_BUSY;
-    if (!Ctx->Packets[Packet].Mapped ||
-        AaAdmacDescriptor(Ctx->Packets[Packet].Iova, (uint32_t)Ctx->Packets[Packet].Bytes, words))
+    /* Length = the ACX packet size, not the 16 KiB-rounded allocation. */
+    if (!S->Packets[Packet].Mapped || S->PacketBytes > S->Packets[Packet].Bytes ||
+        AaAdmacDescriptor(S->Packets[Packet].Iova, S->PacketBytes, words))
         return STATUS_INVALID_DEVICE_STATE;
     for (i = 0; i < 4; i++)
-        WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_WRITE(AA_ADMAC_CH)), words[i]);
+        WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_WRITE(S->AdmacChannel)), words[i]);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx)
+NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
 {
     struct aa_plan plan;
-    ULONG sram = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_TX_SRAM_SIZE));
+    ULONG ch = S->AdmacChannel;
+    BOOLEAN rx = (ch & 1u) != 0;
+    ULONG sram;
     NTSTATUS status;
 
-    /* Block 0 of the TX SRAM: this driver is the only ADMAC (admac-sio) user. */
-    if (AaAdmacPlanChannelSetup(AA_ADMAC_CH, 4, 2, 0, sram, &plan))
+    if (rx != (S->Dir == AA_RT_CAPTURE))
+        return STATUS_DEVICE_CONFIGURATION_ERROR; /* machine table channel parity */
+    sram = READ_REGISTER_ULONG(AdReg(Ctx, rx ? AA_ADMAC_REG_RX_SRAM_SIZE : AA_ADMAC_REG_TX_SRAM_SIZE));
+    if (AaAdmacPlanChannelSetup(ch, 4, 2, 0, sram, &plan))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    Ctx->CompletedPackets = 0;
-    status = AdPushDescriptor(Ctx, 0);
+    S->CompletedPackets = 0;
+    status = AdPushDescriptor(Ctx, S, 0);
     if (!NT_SUCCESS(status))
         return status;
-    if (AaAdmacPlanStart(AA_ADMAC_CH, AA_ADMAC_IRQ_INDEX, &plan))
+    if (AaAdmacPlanStart(ch, AA_ADMAC_IRQ_INDEX(Ctx), &plan))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
         return status;
-    return AdPushDescriptor(Ctx, 1);
+    return AdPushDescriptor(Ctx, S, 1);
 }
 
-VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx)
+VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
 {
     struct aa_plan plan;
+    ULONG ch = S->AdmacChannel;
 
-    if (!Ctx->Mem[AA_MMIO_ADMAC].Virtual)
+    if (!Ctx->Mem[AA_MMIO_ADMAC].Virtual || !Ctx->Machine)
         return;
-    if (!AaAdmacPlanStop(AA_ADMAC_CH, &plan))
+    if (!AaAdmacPlanStop(ch, &plan))
         (VOID)AaRunPlan(Ctx, &plan);
-    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_INTMASK(AA_ADMAC_CH, AA_ADMAC_IRQ_INDEX)), 0);
-    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_CTL(AA_ADMAC_CH)), AA_ADMAC_CHAN_CTL_RST_RINGS);
-    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_CTL(AA_ADMAC_CH)), 0);
+    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_INTMASK(ch, AA_ADMAC_IRQ_INDEX(Ctx))), 0);
+    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_CTL(ch)), AA_ADMAC_CHAN_CTL_RST_RINGS);
+    WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_CHAN_CTL(ch)), 0);
+}
+
+static BOOLEAN AdAck(PAA_DEVICE_CONTEXT Ctx, ULONG Ch)
+{
+    ULONG reg = AA_ADMAC_REG_CHAN_INTSTATUS(Ch, AA_ADMAC_IRQ_INDEX(Ctx));
+    ULONG cause = READ_REGISTER_ULONG(AdReg(Ctx, reg)) & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR);
+
+    if (!cause)
+        return FALSE;
+    WRITE_REGISTER_ULONG(AdReg(Ctx, reg), cause);
+    return TRUE;
 }
 
 BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfInterruptGetDevice(Interrupt));
-    PAA_DEVICE_CONTEXT Ctx = ctx;
-    ULONG cause;
+    BOOLEAN mine = FALSE;
+    ULONG d;
 
     UNREFERENCED_PARAMETER(MessageID);
     if (!ctx->Mem[AA_MMIO_ADMAC].Virtual || !ctx->Machine)
         return FALSE;
-    cause = READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_CHAN_INTSTATUS(AA_ADMAC_CH, AA_ADMAC_IRQ_INDEX)));
-    if (!(cause & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR)))
-        return FALSE;
-    WRITE_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_CHAN_INTSTATUS(AA_ADMAC_CH, AA_ADMAC_IRQ_INDEX)),
-                         cause & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR));
-    WdfInterruptQueueDpcForIsr(Interrupt);
-    return TRUE;
+    for (d = 0; d < AA_RT_DIRS; d++)
+        mine |= AdAck(ctx, ctx->Strm[d].AdmacChannel);
+    if (mine)
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    return mine;
+}
+
+/* Drain one report (4 words) per completed period; re-queue that packet. */
+static VOID AdDrain(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
+{
+    ULONG ch = S->AdmacChannel;
+    LARGE_INTEGER qpc;
+
+    if (!S->Running)
+        return;
+    while (!(READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch))) & AA_ADMAC_RING_EMPTY)) {
+        ULONG i, packet = AaRtPacketIndex(S->CompletedPackets);
+        for (i = 0; i < 4; i++)
+            (VOID)READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_READ(ch)));
+        S->CompletedPackets++;
+        qpc = KeQueryPerformanceCounter(NULL);
+        S->LastCompletionQpc = (ULONGLONG)qpc.QuadPart;
+        (VOID)AdPushDescriptor(Ctx, S, packet);
+        if (S->Stream)
+            AcxRtStreamNotifyPacketComplete(S->Stream, S->CompletedPackets - 1, (ULONGLONG)qpc.QuadPart);
+    }
+    if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(ch))) & AA_ADMAC_RING_ERR)
+        WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(ch)), AA_ADMAC_RING_ERR);
+    if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch))) & AA_ADMAC_RING_ERR)
+        WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch)), AA_ADMAC_RING_ERR);
 }
 
 VOID AaAdmacDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Associated)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfInterruptGetDevice(Interrupt));
-    PAA_DEVICE_CONTEXT Ctx = ctx;
-    LARGE_INTEGER qpc;
+    ULONG d;
 
     UNREFERENCED_PARAMETER(Associated);
     WdfSpinLockAcquire(ctx->StreamLock);
-    if (!ctx->StreamRunning) {
-        WdfSpinLockRelease(ctx->StreamLock);
-        return;
-    }
-    /* Drain one report (4 words) per completed period; re-queue that packet. */
-    while (!(READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_REPORT_RING(AA_ADMAC_CH))) & AA_ADMAC_RING_EMPTY)) {
-        ULONG i, packet = ctx->CompletedPackets % AA_RT_PACKETS;
-        for (i = 0; i < 4; i++)
-            (VOID)READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_REPORT_READ(AA_ADMAC_CH)));
-        ctx->CompletedPackets++;
-        qpc = KeQueryPerformanceCounter(NULL);
-        ctx->LastCompletionQpc = (ULONGLONG)qpc.QuadPart;
-        (VOID)AdPushDescriptor(ctx, packet);
-        if (ctx->Stream)
-            AcxRtStreamNotifyPacketComplete(ctx->Stream, ctx->CompletedPackets - 1, (ULONGLONG)qpc.QuadPart);
-    }
-    if (READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_DESC_RING(AA_ADMAC_CH))) & AA_ADMAC_RING_ERR)
-        WRITE_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_DESC_RING(AA_ADMAC_CH)), AA_ADMAC_RING_ERR);
-    if (READ_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_REPORT_RING(AA_ADMAC_CH))) & AA_ADMAC_RING_ERR)
-        WRITE_REGISTER_ULONG(AdReg(ctx, AA_ADMAC_REG_REPORT_RING(AA_ADMAC_CH)), AA_ADMAC_RING_ERR);
+    for (d = 0; d < AA_RT_DIRS; d++)
+        AdDrain(ctx, &ctx->Strm[d]);
     WdfSpinLockRelease(ctx->StreamLock);
 }

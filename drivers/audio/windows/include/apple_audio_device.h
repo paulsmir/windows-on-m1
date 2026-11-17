@@ -1,6 +1,6 @@
 /*
- * AppleAudio - KMDF + ACX audio driver for Apple-silicon Macs, stage 1:
- * headphone render.  The machine (routing, parts, MMIO) is selected at
+ * AppleAudio - KMDF + ACX audio driver for Apple-silicon Macs: headphone
+ * render and headset-microphone capture over the one headphone link.  The machine (routing, parts, MMIO) is selected at
  * PrepareHardware from the ACPI AMID string and the generated machine table.
  *
  * Ownership (DESIGN.md section 3): the headphone MCA frontend/backend, its
@@ -39,9 +39,8 @@ typedef struct _AA_MMIO {
     volatile UCHAR *Virtual;
 } AA_MMIO;
 
-/* One RT packet buffer pair handed to ACX (ping-pong). */
-#define AA_RT_PACKETS 2u
-#define AA_PERIOD_FRAMES 480u /* 10 ms at 48 kHz */
+/* One RT packet buffer pair per direction handed to ACX (ping-pong). */
+#define AA_RT_PACKETS AA_RT_RING_PACKETS
 #define AA_FRAME_BYTES 8u     /* 2 x 32-bit container */
 
 typedef struct _AA_RT_BUFFER {
@@ -64,6 +63,19 @@ typedef struct _AA_DART_TABLES {
     BOOLEAN StreamEnabled;
 } AA_DART_TABLES;
 
+/* One direction of the headphone link (render = ADMAC TX, capture = ADMAC RX). */
+typedef struct _AA_STREAM_STATE {
+    enum aa_rt_dir Dir;
+    ULONG AdmacChannel;       /* machine table */
+    BOOLEAN Prepared;
+    BOOLEAN Running;
+    ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
+    AA_RT_BUFFER Packets[AA_RT_PACKETS];
+    ULONGLONG CompletedPackets;
+    ULONGLONG LastCompletionQpc;
+    ACXSTREAM Stream;
+} AA_STREAM_STATE;
+
 typedef struct _AA_DEVICE_CONTEXT {
     WDFDEVICE Device;
     const struct aa_machine *Machine;      /* NULL until PrepareHardware */
@@ -80,21 +92,24 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFTIMER JackTimer;
     ACXJACK Jack;
     ACXCIRCUIT RenderCircuit;
+    ACXCIRCUIT CaptureCircuit;
+    ACXJACK MicJack;
+    BOOLEAN HeadsetMic;       /* last detection found CTIA/OMTP (mic present) */
+    UCHAR HsDetStatus;        /* raw HS_DET_STATUS of the last detection */
     ACXVOLUME Volume;
     ACXMUTE Mute;
     LONG VolumeDbX100;        /* user volume (centi-dB, <= 0) */
     BOOLEAN Muted;
 
-    /* Stream state (one render stream at a time). */
+    /* Link (FE/BE/NCO + codec clocks) shared by both directions. */
+    WDFWAITLOCK LinkLock;     /* link users, headset detection */
+    ULONG LinkUsers;          /* bit per enum aa_rt_dir */
+    ULONG SampleRate;         /* link rate while LinkUsers != 0 */
+
+    /* Stream state, one stream per direction. */
     WDFSPINLOCK StreamLock;
-    BOOLEAN StreamPrepared;
-    BOOLEAN StreamRunning;
-    ULONG SampleRate;
-    AA_RT_BUFFER Packets[AA_RT_PACKETS];
+    AA_STREAM_STATE Strm[AA_RT_DIRS];
     AA_DART_TABLES Dart;
-    ULONG CompletedPackets;
-    ULONGLONG LastCompletionQpc;
-    ACXSTREAM Stream;
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_DEVICE_CONTEXT, AaGetDeviceContext)
@@ -122,27 +137,29 @@ NTSTATUS AaI2cReadReg(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_ UCHAR R
                       _Out_writes_(Len) PUCHAR Data, _In_ ULONG Len);
 
 /* admac.c */
-NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx);
-VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S);
+VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S);
 EVT_WDF_INTERRUPT_ISR AaAdmacIsr;
 EVT_WDF_INTERRUPT_DPC AaAdmacDpc;
 
 /* dart.c */
 NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_RT_BUFFER *Buffer);
 VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer);
-NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ ULONG Index);
+NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ enum aa_rt_dir Dir,
+                  _In_ ULONG Index);
 VOID AaDmaUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer);
 VOID AaDartShutdown(_In_ PAA_DEVICE_CONTEXT Ctx);
 
 /* headphone.c */
 NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx);
-NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG SampleRate);
-NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx);
-VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx);
-VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG SampleRate);
+NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
+VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
+VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
 VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_TIMER AaJackPollTimer;
 
 /* circuit.c */
 NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);

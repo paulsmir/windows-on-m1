@@ -467,6 +467,63 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4])
     return 0;
 }
 
+/* ------------------------------------------------------------ RT ring -- */
+
+uint32_t AaRtSlotBytes(uint32_t window_bytes)
+{
+    uint32_t slot = window_bytes / (AA_RT_DIRS * AA_RT_RING_PACKETS);
+    return (slot & 0x3fffu) ? 0 : slot;
+}
+
+int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes)
+{
+    uint32_t slot = AaRtSlotBytes(window_bytes);
+
+    if (!packet_bytes || !frame_bytes || !slot || (packet_bytes & 3u) || packet_bytes % frame_bytes)
+        return 0;
+    return packet_bytes <= slot;
+}
+
+int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, uint64_t *offset)
+{
+    uint32_t slot = AaRtSlotBytes(window_bytes);
+
+    if (!offset || !slot || (uint32_t)dir >= AA_RT_DIRS || packet >= AA_RT_RING_PACKETS)
+        return -1;
+    *offset = (uint64_t)((uint32_t)dir * AA_RT_RING_PACKETS + packet) * slot;
+    return 0;
+}
+
+uint32_t AaRtPacketIndex(uint64_t completion)
+{
+    return (uint32_t)(completion % AA_RT_RING_PACKETS);
+}
+
+uint64_t AaRtPositionFrames(uint64_t completed, uint32_t packet_bytes, uint32_t frame_bytes)
+{
+    return frame_bytes ? completed * (packet_bytes / frame_bytes) : 0;
+}
+
+int AaRtLastCapturePacket(uint64_t completed, uint32_t *last)
+{
+    if (!last || !completed)
+        return -1;
+    *last = (uint32_t)(completed - 1u);
+    return 0;
+}
+
+uint64_t AaRtPacketStartQpc(uint64_t completion_qpc, uint32_t packet_bytes, uint32_t frame_bytes,
+                            uint32_t sample_rate, uint64_t qpc_hz)
+{
+    uint64_t frames, ticks;
+
+    if (!frame_bytes || !sample_rate)
+        return completion_qpc;
+    frames = packet_bytes / frame_bytes;
+    ticks = (frames * qpc_hz + sample_rate / 2u) / sample_rate; /* rounded packet duration */
+    return ticks > completion_qpc ? 0 : completion_qpc - ticks;
+}
+
 /* ------------------------------------------------------------- MCA RX -- */
 
 int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan)

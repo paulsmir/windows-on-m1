@@ -61,6 +61,9 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StreamLock);
     if (!NT_SUCCESS(status))
         return status;
+    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->LinkLock);
+    if (!NT_SUCCESS(status))
+        return status;
 
     ACX_DEVICE_CONFIG_INIT(&devConfig);
     status = AcxDeviceInitialize(device, &devConfig);
@@ -90,5 +93,8 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
             return status;
     }
 
-    return AaCreateRenderCircuit(device, ctx);
+    status = AaCreateRenderCircuit(device, ctx);
+    if (!NT_SUCCESS(status))
+        return status;
+    return AaCreateCaptureCircuit(device, ctx);
 }

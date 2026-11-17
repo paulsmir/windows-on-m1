@@ -54,6 +54,11 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
         ctx->Codec = AaHpCodecOps(ctx->Machine->hp_codec.kind);
         if (!ctx->Codec || ctx->Machine->speakers_enabled)
             return STATUS_NOT_SUPPORTED; /* no speaker path exists in this driver build */
+        /* ADMAC channel per direction of the headphone link (machine table). */
+        ctx->Strm[AA_RT_RENDER].Dir = AA_RT_RENDER;
+        ctx->Strm[AA_RT_RENDER].AdmacChannel = ctx->Machine->headphone.admac_tx_channel;
+        ctx->Strm[AA_RT_CAPTURE].Dir = AA_RT_CAPTURE;
+        ctx->Strm[AA_RT_CAPTURE].AdmacChannel = ctx->Machine->headphone.admac_rx_channel;
     }
 
     for (i = 0; i < count; i++) {

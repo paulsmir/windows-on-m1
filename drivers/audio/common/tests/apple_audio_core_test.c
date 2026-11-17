@@ -840,6 +840,86 @@ static void TestHeadsetTypeDetect(void)
     CHECK(!Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(0x02u)) && !Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(0x03u)));
 }
 
+static void TestRtRing(void)
+{
+    const uint32_t win = 0x100000u, fb = 8u;
+    uint64_t off = 0;
+    uint32_t last = 0xdeadu, d, p, q;
+
+    /* 1 MiB window -> 4 slots of 256 KiB (16 KiB multiple); render 0..1, capture 2..3. */
+    CHECK(AaRtSlotBytes(win) == 0x40000u);
+    CHECK(AaRtSlotBytes(0x10000u) == 0x4000u && AaRtSlotBytes(0x8000u) == 0);
+    for (d = 0; d < AA_RT_DIRS; d++)
+        for (p = 0; p < AA_RT_RING_PACKETS; p++) {
+            CHECK(AaRtIovaOffset((enum aa_rt_dir)d, p, win, &off) == 0);
+            CHECK(off == (uint64_t)(d * 2u + p) * 0x40000u);
+            /* Slots never overlap: next slot starts at or after this one ends. */
+            for (q = d * 2u + p + 1u; q < 4u; q++)
+                CHECK(off + 0x40000u <= (uint64_t)q * 0x40000u);
+        }
+    CHECK(AaRtIovaOffset(AA_RT_CAPTURE, 2u, win, &off) != 0);
+    CHECK(AaRtIovaOffset((enum aa_rt_dir)2, 0u, win, &off) != 0);
+
+    /* Packet size: 10 ms at 48 kHz stereo 32-bit = 3840 B (not a 16 KiB multiple). */
+    CHECK(AaRtPacketValid(3840u, fb, win));
+    CHECK(AaRtPacketValid(3528u, fb, win));          /* 10 ms at 44.1 kHz */
+    CHECK(!AaRtPacketValid(0, fb, win));
+    CHECK(!AaRtPacketValid(3844u, fb, win));         /* not whole frames */
+    CHECK(!AaRtPacketValid(0x40008u, fb, win));      /* larger than one slot */
+    CHECK(AaRtPacketValid(0x40000u, fb, win));
+
+    /* Positions and ring indices. */
+    CHECK(AaRtPacketIndex(0) == 0 && AaRtPacketIndex(1) == 1 && AaRtPacketIndex(7) == 1);
+    CHECK(AaRtPositionFrames(0, 3840u, fb) == 0);
+    CHECK(AaRtPositionFrames(100, 3840u, fb) == 48000u); /* 100 x 10 ms = 1 s */
+    CHECK(AaRtPositionFrames(3, 3528u, fb) == 3u * 441u);
+    CHECK(AaRtPositionFrames(5, 3840u, 0) == 0);
+
+    /* Capture: nothing captured -> no packet; else the last completed number. */
+    CHECK(AaRtLastCapturePacket(0, &last) != 0 && last == 0xdeadu);
+    CHECK(AaRtLastCapturePacket(1, &last) == 0 && last == 0);
+    CHECK(AaRtLastCapturePacket(42, &last) == 0 && last == 41u);
+
+    /* Packet start = completion - duration (10 MHz QPC: 480 frames @48 k = 100000 ticks). */
+    CHECK(AaRtPacketStartQpc(1000000u, 3840u, fb, 48000u, 10000000u) == 900000u);
+    CHECK(AaRtPacketStartQpc(1000000u, 3528u, fb, 44100u, 10000000u) == 900000u);
+    CHECK(AaRtPacketStartQpc(50u, 3840u, fb, 48000u, 10000000u) == 0);   /* no underflow */
+    CHECK(AaRtPacketStartQpc(777u, 3840u, fb, 0, 10000000u) == 777u);
+}
+
+static void TestLinkSharingPlans(void)
+{
+    struct aa_plan plan;
+    const struct aa_hp_codec_ops *c = AaHpCodecOps(AA_CODEC_CS42L83);
+    uint32_t i;
+
+    /* Capture format touches only ASP TX (no PLL/clock registers). */
+    CHECK(c && c->plan_capture_format(4u, &plan) == 0 && plan.count == 1);
+    CHECK(plan.ops[0].offset == CS42L83_ASP_TX_CH_AP_RES && plan.ops[0].value == 0x4fu);
+    CHECK(c->plan_capture_format(1u, &plan) != 0);
+    /* HP mute toggles only the HP mute bits. */
+    CHECK(c->plan_hp_mute(1, &plan) == 0 && plan.count == 1 && plan.ops[0].offset == CS42L83_HP_CTL &&
+          plan.ops[0].mask == CS42L83_HP_CTL_MUTE_AB && plan.ops[0].value == CS42L83_HP_CTL_MUTE_AB);
+    CHECK(c->plan_hp_mute(0, &plan) == 0 && plan.ops[0].value == 0);
+    /* Capture power plans never touch the playback power bits. */
+    CHECK(c->plan_capture_power_up(&plan) == 0);
+    for (i = 0; i < plan.count; i++)
+        if (plan.ops[i].offset == CS42L83_PWR_CTL1)
+            CHECK((plan.ops[i].mask & CS42L83_PWR_PLAYBACK) == 0);
+    CHECK(c->plan_capture_power_down(&plan) == 0);
+    for (i = 0; i < plan.count; i++)
+        if (plan.ops[i].offset == CS42L83_PWR_CTL1)
+            CHECK((plan.ops[i].mask & CS42L83_PWR_PLAYBACK) == 0);
+    /* Headset ops wired; mic only for CTIA/OMTP. */
+    CHECK(c->hs_det_status_reg == CS42L83_HS_DET_STATUS);
+    CHECK(c->hs_has_mic(0) && c->hs_has_mic(1) && !c->hs_has_mic(2) && !c->hs_has_mic(3));
+    CHECK(c->plan_hs_detect_start(250000u, 500000u, &plan) == 0);
+    CHECK(c->plan_hs_detect_finish(&plan) == 0 && c->plan_hs_bias_off(&plan) == 0);
+    /* Machine timing is set (no code default) and bounded. */
+    CHECK(g_aa_machines[0]->hp_codec.hsbias_ramp_ms > 0 && g_aa_machines[0]->hp_codec.hsbias_ramp_ms <= 1000u);
+    CHECK(g_aa_machines[0]->hp_codec.hsdet_timeout_ms > 0);
+}
+
 int main(void)
 {
     TestMachineTable();
@@ -856,6 +936,8 @@ int main(void)
     TestJackAndFormats();
     TestHeadsetCapturePlans();
     TestHeadsetTypeDetect();
+    TestRtRing();
+    TestLinkSharingPlans();
     if (g_failures) {
         fprintf(stderr, "apple_audio_core_test: %d failure(s)\n", g_failures);
         return 1;

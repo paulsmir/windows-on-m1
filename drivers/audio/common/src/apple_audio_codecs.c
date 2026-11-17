@@ -367,9 +367,30 @@ int Cs42l83HsTypeHasMic(enum cs42l83_hs_type t)
     return t == CS42L83_HS_CTIA || t == CS42L83_HS_OMTP;
 }
 
+int Cs42l83PlanCaptureFormat(uint32_t sample_bytes, struct aa_plan *plan)
+{
+    uint32_t w;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (sample_bytes < 2 || sample_bytes > 4)
+        return -1;
+    w = sample_bytes - 1u;
+    return C_M(CS42L83_ASP_TX_CH_AP_RES, 0xcfu, 0x40u | (w << 2) | w) ? -1 : 0;
+}
+
+int Cs42l83PlanHpMute(int mute, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    return C_M(CS42L83_HP_CTL, CS42L83_HP_CTL_MUTE_AB, mute ? CS42L83_HP_CTL_MUTE_AB : 0) ? -1 : 0;
+}
+
 int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan)
 {
-    uint32_t i, w;
+    uint32_t i;
     struct aa_plan clk;
 
     if (!plan)
@@ -380,8 +401,7 @@ int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t
     /* Reuse the playback clock part (PLL, LRCLK, ASRC); drop its ASP RX ops. */
     if (Cs42l83PlanPlaybackConfigure(sclk_hz, sample_rate, 2, sample_bytes, &clk))
         return -1;
-    w = sample_bytes - 1u;
-    if (C_M(CS42L83_ASP_TX_CH_AP_RES, 0xcfu, 0x40u | (w << 2) | w))
+    if (Cs42l83PlanCaptureFormat(sample_bytes, plan))
         return -1;
     for (i = 0; i < clk.count; i++) {
         uint32_t off = clk.ops[i].offset;

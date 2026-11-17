@@ -184,6 +184,10 @@ enum cs42l83_hs_type Cs42l83HsTypeDecode(uint8_t hs_det_status);
 /* 1 when the type carries a microphone usable by the capture path. */
 int Cs42l83HsTypeHasMic(enum cs42l83_hs_type t);
 
+/* ASP TX format only (no clock registers): safe while the link PLL runs. */
+int Cs42l83PlanCaptureFormat(uint32_t sample_bytes, struct aa_plan *plan);
+/* Headphone output mute bits only (HP_CTL MUTE_A/B); clocks and power untouched. */
+int Cs42l83PlanHpMute(int mute, struct aa_plan *plan);
 int Cs42l83PlanCaptureConfigure(uint32_t sclk_hz, uint32_t sample_rate, uint32_t sample_bytes, struct aa_plan *plan);
 int Cs42l83PlanCapturePowerUp(struct aa_plan *plan);
 int Cs42l83PlanCapturePowerDown(struct aa_plan *plan);

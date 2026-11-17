@@ -61,12 +61,41 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("/os:10_NI_ARM64", pkg)
         self.assertIn("35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B", pkg)
 
-    def test_only_one_circuit_is_created(self):
+    def test_only_headphone_link_circuits_exist(self):
+        # Exactly the headphone render circuit and the headset-mic capture circuit;
+        # no speaker circuit can exist in this build.
         text = "\n".join(s.read_text() for s in SOURCES)
-        self.assertEqual(len(re.findall(r"\bAcxCircuitCreate\s*\(", text)), 1)
-        self.assertEqual(len(re.findall(r"\bAcxDeviceAddCircuit\s*\(", text)), 1)
-        self.assertIn("AcxCircuitTypeRender", text)
-        self.assertNotIn("AcxCircuitTypeCapture", text)
+        self.assertEqual(len(re.findall(r"\bAcxCircuitCreate\s*\(", text)), 2)
+        self.assertEqual(len(re.findall(r"\bAcxDeviceAddCircuit\s*\(", text)), 2)
+        self.assertEqual(text.count("AcxCircuitSetCircuitType") + text.count("AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender)"), 1)
+        self.assertEqual(text.count("AcxCircuitInitSetCircuitType(init, AcxCircuitTypeCapture)"), 1)
+        self.assertNotRegex(text, r"(?i)speaker_link|AaSpeaker|L\"Speakers")
+
+    def test_capture_fails_closed_and_shares_the_link(self):
+        hp = (WIN / "src" / "headphone.c").read_text()
+        # No headset microphone detected -> capture refused.
+        self.assertIn("Dir == AA_RT_CAPTURE && !(Ctx->JackInserted && Ctx->HeadsetMic)", hp)
+        self.assertIn("STATUS_DEVICE_NOT_CONNECTED", hp)
+        # Link rate shared: a second user at another rate is refused.
+        self.assertIn("Rate != Ctx->SampleRate", hp)
+        # Capture alone never unmutes the headphone output.
+        self.assertIn("Dir != AA_RT_RENDER)\n        status = RunBuilt(Ctx, c->plan_hp_mute(1, &plan), &plan);", hp)
+        # Detection failure -> bias off, no mic.
+        self.assertIn("c->plan_hs_bias_off(&plan)", hp)
+        circ = (WIN / "src" / "circuit.c").read_text()
+        self.assertIn("*IsConnected = dev->JackInserted && dev->HeadsetMic;", circ)
+
+    def test_dma_length_is_the_acx_packet_size(self):
+        # Regression: descriptors and positions used the 16 KiB-rounded allocation.
+        ad = (WIN / "src" / "admac.c").read_text()
+        self.assertIn("AaAdmacDescriptor(S->Packets[Packet].Iova, S->PacketBytes, words)", ad)
+        self.assertNotIn(".Bytes, words)", ad)
+        circ = (WIN / "src" / "circuit.c").read_text()
+        self.assertIn("AaRtPacketValid(PacketSize, AA_FRAME_BYTES", circ)
+        self.assertIn("AaRtPositionFrames(done, StrmOf(Stream)->PacketBytes, AA_FRAME_BYTES)", circ)
+        self.assertNotIn("Packets[0].Bytes / AA_FRAME_BYTES", circ)
+        dart = (WIN / "src" / "dart.c").read_text()
+        self.assertIn("AaRtIovaOffset(Dir, Index,", dart)
 
     def test_dart_ownership_fails_closed(self):
         dart = (WIN / "src" / "dart.c").read_text()

@@ -1,5 +1,6 @@
 /*
- * AppleAudio: ACX render circuit "Headphones" (stage 1).
+ * AppleAudio: ACX circuits on the headphone link: render "Headphones" and
+ * capture "Headset Microphone" (the 4-pole headset mic through the codec ADC).
  *
  * Identifiers confirmed against learn.microsoft.com ACX reference
  * (acxcircuit/acxpin/acxstreams/acxdevice): AcxCircuitInitAllocate,
@@ -9,8 +10,11 @@
  * AcxRtStreamNotifyPacketComplete.  All names and struct fields checked
  * against the WDK 10.0.26100 ACX 1.1 headers (km/acx/km/1.1) on 2026-11-17.
  *
- * Exactly one circuit exists: there is no speaker circuit in stage 1, so
- * no Windows component can open a stream towards MCA ports 0/1.
+ * AcxCircuitTypeCapture, EVT_ACX_STREAM_GET_CAPTURE_PACKET checked against
+ * the same headers.  There is no speaker circuit, so no Windows component can
+ * open a stream towards MCA ports 0/1.  Capture pins follow the ACX sample
+ * layout: host pin = AcxPinTypeSource/CommunicationSink, bridge pin =
+ * AcxPinTypeSink (KSNODETYPE_MICROPHONE).
  */
 #include "apple_audio_device.h"
 
@@ -20,6 +24,7 @@ static const GUID g_KsSubtypePcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
 static const GUID g_KsSpecifierWfx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
 static const GUID g_KsCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
 static const GUID g_KsNodeHeadphones = {STATIC_KSNODETYPE_HEADPHONES};
+static const GUID g_KsNodeMicrophone = {STATIC_KSNODETYPE_MICROPHONE};
 
 static EVT_ACX_CIRCUIT_CREATE_STREAM AaEvtCreateStream;
 static EVT_ACX_STREAM_PREPARE_HARDWARE AaEvtStreamPrepareHardware;
@@ -32,11 +37,21 @@ static EVT_ACX_STREAM_FREE_RTPACKETS AaEvtFreeRtPackets;
 static EVT_ACX_STREAM_SET_RENDER_PACKET AaEvtSetRenderPacket;
 static EVT_ACX_STREAM_GET_CURRENT_PACKET AaEvtGetCurrentPacket;
 static EVT_ACX_STREAM_GET_PRESENTATION_POSITION AaEvtGetPresentationPosition;
+static EVT_ACX_STREAM_GET_CAPTURE_PACKET AaEvtGetCapturePacket;
 
 typedef struct _AA_STREAM_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
+    enum aa_rt_dir Dir;
+    ULONG Rate;
 } AA_STREAM_CONTEXT, *PAA_STREAM_CONTEXT;
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_STREAM_CONTEXT, AaGetStreamContext)
+
+static AA_STREAM_STATE *StrmOf(ACXSTREAM Stream)
+{
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    return &sc->Dev->Strm[sc->Dir];
+}
 
 typedef struct _AA_JACK_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
@@ -51,8 +66,19 @@ static NTSTATUS AaEvtJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
     return STATUS_SUCCESS;
 }
 
+static EVT_ACX_JACK_RETRIEVE_PRESENCE_STATE AaEvtMicJackPresence;
+
+/* The headset-mic endpoint is present only with a detected CTIA/OMTP headset. */
+static NTSTATUS AaEvtMicJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
+{
+    PAA_DEVICE_CONTEXT dev = AaGetJackContext(Jack)->Dev;
+    *IsConnected = dev->JackInserted && dev->HeadsetMic;
+    return STATUS_SUCCESS;
+}
+
 typedef struct _AA_CIRCUIT_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
+    enum aa_rt_dir Dir;
 } AA_CIRCUIT_CONTEXT, *PAA_CIRCUIT_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_CIRCUIT_CONTEXT, AaGetCircuitContext)
 
@@ -131,6 +157,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     if (!NT_SUCCESS(status))
         return status;
     AaGetCircuitContext(circuit)->Dev = Ctx;
+    AaGetCircuitContext(circuit)->Dir = AA_RT_RENDER;
 
     /* Host (sink) pin: the streaming pin. */
     ACX_PIN_CONFIG_INIT(&pinCfg);
@@ -174,11 +201,86 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     return AcxDeviceAddCircuit(Device, circuit);
 }
 
+NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    PACXCIRCUIT_INIT init;
+    ACXCIRCUIT circuit;
+    WDF_OBJECT_ATTRIBUTES attr;
+    ACX_PIN_CONFIG pinCfg;
+    ACXPIN pins[2];
+    ACX_JACK_CONFIG jackCfg;
+    ACX_JACK_CALLBACKS jackCb;
+    WDF_OBJECT_ATTRIBUTES jackAttr;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(name, L"HeadsetMicrophone");
+
+    init = AcxCircuitInitAllocate(Device);
+    if (!init)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    AcxCircuitInitSetCircuitType(init, AcxCircuitTypeCapture);
+    status = AcxCircuitInitAssignName(init, &name);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
+    status = AcxCircuitCreate(Device, &attr, &init, &circuit);
+    if (!NT_SUCCESS(status))
+        return status;
+    AaGetCircuitContext(circuit)->Dev = Ctx;
+    AaGetCircuitContext(circuit)->Dir = AA_RT_CAPTURE;
+
+    /* Host pin: the capture streaming pin. */
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type = AcxPinTypeSource;
+    pinCfg.Communication = AcxPinCommunicationSink;
+    pinCfg.Category = &g_KsCategoryAudio;
+    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[0]);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AaAddFormats(Device, pins[0]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Bridge pin: the microphone ring of the same 3.5 mm jack. */
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type = AcxPinTypeSink;
+    pinCfg.Communication = AcxPinCommunicationNone;
+    pinCfg.Category = &g_KsNodeMicrophone;
+    status = AcxPinCreate(circuit, WDF_NO_OBJECT_ATTRIBUTES, &pinCfg, &pins[1]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    ACX_JACK_CALLBACKS_INIT(&jackCb);
+    jackCb.EvtAcxJackRetrievePresenceState = AaEvtMicJackPresence;
+    ACX_JACK_CONFIG_INIT(&jackCfg);
+    jackCfg.Flags = AcxJackConfigJackDetection; /* tip sense + headset type detection */
+    jackCfg.Callbacks = &jackCb;
+    jackCfg.Description.ChannelMapping = KSAUDIO_SPEAKER_MONO;
+    jackCfg.Description.Color = 0;
+    jackCfg.Description.ConnectionType = AcxConnType3Point5mm;
+    jackCfg.Description.GeoLocation = AcxGeoLocLeft;
+    jackCfg.Description.GenLocation = AcxGenLocPrimaryBox;
+    jackCfg.Description.PortConnection = AcxPortConnJack;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&jackAttr, AA_JACK_CONTEXT);
+    status = AcxJackCreate(pins[1], &jackAttr, &jackCfg, &Ctx->MicJack);
+    if (!NT_SUCCESS(status))
+        return status;
+    AaGetJackContext(Ctx->MicJack)->Dev = Ctx;
+
+    Ctx->CaptureCircuit = circuit;
+    return AcxDeviceAddCircuit(Device, circuit);
+}
+
 static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN Pin,
                                   PACXSTREAM_INIT StreamInit, ACXDATAFORMAT Format,
                                   const GUID *SignalProcessingMode, ACXOBJECTBAG VarArguments)
 {
     PAA_DEVICE_CONTEXT dev = AaGetCircuitContext(Circuit)->Dev;
+    enum aa_rt_dir dir = AaGetCircuitContext(Circuit)->Dir;
+    ULONG rate = AcxDataFormatGetSampleRate(Format);
     ACX_STREAM_CALLBACKS sc;
     ACX_RT_STREAM_CALLBACKS rc;
     WDF_OBJECT_ATTRIBUTES attr;
@@ -189,8 +291,8 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     UNREFERENCED_PARAMETER(SignalProcessingMode);
     UNREFERENCED_PARAMETER(VarArguments);
 
-    if (dev->Stream)
-        return STATUS_DEVICE_BUSY; /* one render stream; the audio engine mixes */
+    if (dev->Strm[dir].Stream)
+        return STATUS_DEVICE_BUSY; /* one stream per direction; the audio engine mixes */
 
     ACX_STREAM_CALLBACKS_INIT(&sc);
     sc.EvtAcxStreamPrepareHardware = AaEvtStreamPrepareHardware;
@@ -205,7 +307,10 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     rc.EvtAcxStreamGetHwLatency = AaEvtGetHwLatency;
     rc.EvtAcxStreamAllocateRtPackets = AaEvtAllocateRtPackets;
     rc.EvtAcxStreamFreeRtPackets = AaEvtFreeRtPackets;
-    rc.EvtAcxStreamSetRenderPacket = AaEvtSetRenderPacket;
+    if (dir == AA_RT_RENDER)
+        rc.EvtAcxStreamSetRenderPacket = AaEvtSetRenderPacket;
+    else
+        rc.EvtAcxStreamGetCapturePacket = AaEvtGetCapturePacket;
     rc.EvtAcxStreamGetCurrentPacket = AaEvtGetCurrentPacket;
     rc.EvtAcxStreamGetPresentationPosition = AaEvtGetPresentationPosition;
     status = AcxStreamInitAssignAcxRtStreamCallbacks(StreamInit, &rc);
@@ -217,8 +322,9 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     if (!NT_SUCCESS(status))
         return status;
     AaGetStreamContext(stream)->Dev = dev;
-    dev->SampleRate = AcxDataFormatGetSampleRate(Format);
-    dev->Stream = stream;
+    AaGetStreamContext(stream)->Dir = dir;
+    AaGetStreamContext(stream)->Rate = rate;
+    dev->Strm[dir].Stream = stream;
     return STATUS_SUCCESS;
 }
 
@@ -226,17 +332,19 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
                                        PACX_RTPACKET *Packets)
 {
     PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
+    AA_STREAM_STATE *st = StrmOf(Stream);
     PACX_RTPACKET packets;
     ULONG i;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (PacketCount != AA_RT_PACKETS || PacketSize == 0 || PacketSize > dev->Machine->dma_window_bytes / 2)
+    if (PacketCount != AA_RT_PACKETS || !AaRtPacketValid(PacketSize, AA_FRAME_BYTES, dev->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
+    st->PacketBytes = PacketSize;
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * PacketCount, AA_POOL_TAG);
     if (!packets)
         return STATUS_INSUFFICIENT_RESOURCES;
     for (i = 0; i < PacketCount && NT_SUCCESS(status); i++) {
-        AA_RT_BUFFER *b = &dev->Packets[i];
+        AA_RT_BUFFER *b = &st->Packets[i];
         /* System memory (ACX rebalance rule), non-cached because _CCA = 0, in
          * the identity-RAM range, 16 KiB aligned for the DART (dart.c). */
         status = AaDmaAllocate(dev, PacketSize, b);
@@ -248,7 +356,7 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
             break;
         }
         MmBuildMdlForNonPagedPool(b->Mdl);
-        status = AaDmaMap(dev, b, i);
+        status = AaDmaMap(dev, b, st->Dir, i);
         ACX_RTPACKET_INIT(&packets[i]);
         WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)b->Bytes);
         packets[i].RtPacketOffset = 0;
@@ -265,11 +373,12 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
 static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG PacketCount)
 {
     PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
+    AA_STREAM_STATE *st = StrmOf(Stream);
     ULONG i;
 
     UNREFERENCED_PARAMETER(PacketCount);
     for (i = 0; i < AA_RT_PACKETS; i++) {
-        AA_RT_BUFFER *b = &dev->Packets[i];
+        AA_RT_BUFFER *b = &st->Packets[i];
         AaDmaUnmap(dev, b);
         if (b->Mdl) {
             IoFreeMdl(b->Mdl);
@@ -277,32 +386,35 @@ static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG Pa
         }
         AaDmaFree(b);
     }
+    st->PacketBytes = 0;
     if (Packets)
         ExFreePoolWithTag(Packets, AA_POOL_TAG);
 }
 
 static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 {
-    PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    return AaHeadphoneStreamPrepare(dev, dev->SampleRate);
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    return AaHeadphoneStreamPrepare(sc->Dev, sc->Dir, sc->Rate);
 }
 
 static NTSTATUS AaEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
-    PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    AaHeadphoneStreamRelease(dev);
-    dev->Stream = NULL;
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    AaHeadphoneStreamRelease(sc->Dev, sc->Dir);
+    sc->Dev->Strm[sc->Dir].Stream = NULL;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AaEvtStreamRun(ACXSTREAM Stream)
 {
-    return AaHeadphoneStreamRun(AaGetStreamContext(Stream)->Dev);
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    return AaHeadphoneStreamRun(sc->Dev, sc->Dir);
 }
 
 static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
 {
-    AaHeadphoneStreamPause(AaGetStreamContext(Stream)->Dev);
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    AaHeadphoneStreamPause(sc->Dev, sc->Dir);
     return STATUS_SUCCESS;
 }
 
@@ -325,20 +437,54 @@ static NTSTATUS AaEvtSetRenderPacket(ACXSTREAM Stream, ULONG Packet, ULONG Flags
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AaEvtGetCurrentPacket(ACXSTREAM Stream, PULONG CurrentPacket)
+/* Snapshot of the DPC-updated counters (StreamLock). */
+static VOID Snap(ACXSTREAM Stream, ULONGLONG *Completed, ULONGLONG *Qpc)
 {
     PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    *CurrentPacket = dev->CompletedPackets;
+    AA_STREAM_STATE *st = StrmOf(Stream);
+
+    WdfSpinLockAcquire(dev->StreamLock);
+    *Completed = st->CompletedPackets;
+    *Qpc = st->LastCompletionQpc;
+    WdfSpinLockRelease(dev->StreamLock);
+}
+
+static NTSTATUS AaEvtGetCurrentPacket(ACXSTREAM Stream, PULONG CurrentPacket)
+{
+    ULONGLONG done, qpc;
+
+    Snap(Stream, &done, &qpc);
+    *CurrentPacket = (ULONG)done; /* the packet the DMA is working on */
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AaEvtGetPresentationPosition(ACXSTREAM Stream, PULONGLONG PositionInBlocks,
                                              PULONGLONG QpcPosition)
 {
-    PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
-    ULONG frames = dev->Packets[0].Bytes ? (ULONG)(dev->Packets[0].Bytes / AA_FRAME_BYTES) : 0;
+    ULONGLONG done, qpc;
 
-    *PositionInBlocks = (ULONGLONG)dev->CompletedPackets * frames;
-    *QpcPosition = dev->LastCompletionQpc;
+    Snap(Stream, &done, &qpc);
+    /* Frames of the ACX packet size, not of the 16 KiB-rounded buffer. */
+    *PositionInBlocks = AaRtPositionFrames(done, StrmOf(Stream)->PacketBytes, AA_FRAME_BYTES);
+    *QpcPosition = qpc;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AaEvtGetCapturePacket(ACXSTREAM Stream, PULONG LastCapturePacket, PULONGLONG QPCPacketStart,
+                                      PBOOLEAN MoreData)
+{
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    ULONGLONG done, qpc;
+    LARGE_INTEGER freq;
+    uint32_t last;
+
+    Snap(Stream, &done, &qpc);
+    *MoreData = FALSE;
+    if (AaRtLastCapturePacket(done, &last))
+        return STATUS_DEVICE_NOT_READY; /* nothing captured yet */
+    (VOID)KeQueryPerformanceCounter(&freq);
+    *LastCapturePacket = last;
+    *QPCPacketStart = AaRtPacketStartQpc(qpc, StrmOf(Stream)->PacketBytes, AA_FRAME_BYTES, sc->Rate,
+                                         (uint64_t)freq.QuadPart);
     return STATUS_SUCCESS;
 }

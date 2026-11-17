@@ -12,7 +12,6 @@
  */
 #include "apple_audio_device.h"
 
-#define AA_DART_IOVA_SLOT 0x80000u /* per-packet IOVA stride inside the window */
 
 static volatile ULONG *DartReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
@@ -83,7 +82,7 @@ NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_
 {
     RtlZeroMemory(Buffer, sizeof(*Buffer));
     Buffer->Bytes = (Bytes + AA_DART_PAGE - 1) & ~((SIZE_T)AA_DART_PAGE - 1);
-    if (!Buffer->Bytes || Buffer->Bytes > AA_DART_IOVA_SLOT)
+    if (!Buffer->Bytes || Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
     return AllocAligned(Ctx, Buffer->Bytes, &Buffer->Raw, &Buffer->Va, &Buffer->Pa);
 }
@@ -95,19 +94,22 @@ VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer)
     Buffer->Raw = Buffer->Va = NULL;
 }
 
-NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ ULONG Index)
+NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ enum aa_rt_dir Dir,
+                  _In_ ULONG Index)
 {
     struct aa_plan plan;
     ULONGLONG iova, off;
+    uint64_t slot_off;
     NTSTATUS status;
 
-    if (!Buffer->Va || Index >= AA_RT_PACKETS ||
-        (ULONGLONG)(Index + 1u) * AA_DART_IOVA_SLOT > Ctx->Machine->dma_window_bytes)
+    /* Render packets in slots 0..1, capture in 2..3: the two directions never share an IOVA. */
+    if (!Buffer->Va || AaRtIovaOffset(Dir, Index, Ctx->Machine->dma_window_bytes, &slot_off) ||
+        Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
     status = DartEnable(Ctx);
     if (!NT_SUCCESS(status))
         return status;
-    iova = Ctx->Machine->dma.iova_base + (ULONGLONG)Index * AA_DART_IOVA_SLOT;
+    iova = Ctx->Machine->dma.iova_base + slot_off;
     for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE) {
         ULONGLONG pte = AaDartPte((uint64_t)Buffer->Pa.QuadPart + off);
         if (!pte || AaDartL1Index(iova + off) != AaDartL1Index(Ctx->Machine->dma.iova_base))

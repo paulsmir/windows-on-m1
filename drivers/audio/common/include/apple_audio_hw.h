@@ -266,6 +266,34 @@ int AaAdmacPlanStop(uint32_t ch, struct aa_plan *plan);
 int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 
 /* ------------------------------------------------------------------------
+ * RT packet ring shared by render and capture (ACX RT packet model):
+ * AA_RT_RING_PACKETS packets per stream, each in its own IOVA slot of the
+ * machine's DMA window (render slots 0..1, capture 2..3).  The ADMAC
+ * descriptor length is the ACX packet size, never the 16 KiB-rounded
+ * allocation; positions count completed packets.
+ * ------------------------------------------------------------------------ */
+#define AA_RT_RING_PACKETS 2u
+#define AA_RT_DIRS 2u
+enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1 };
+
+/* Validates an ACX packet size: non-zero, whole frames, 4-byte multiple,
+ * fits one IOVA slot of a window split into AA_RT_DIRS*AA_RT_RING_PACKETS. */
+int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes);
+/* IOVA slot size for a window (window / (dirs * packets)), 16 KiB multiple or 0. */
+uint32_t AaRtSlotBytes(uint32_t window_bytes);
+/* IOVA offset (from the window base) for a direction's packet. */
+int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, uint64_t *offset);
+/* Ring index of the packet the n-th completion belongs to. */
+uint32_t AaRtPacketIndex(uint64_t completion);
+/* Frames moved after `completed` packets. */
+uint64_t AaRtPositionFrames(uint64_t completed, uint32_t packet_bytes, uint32_t frame_bytes);
+/* Capture: last fully captured packet number; -1 when none yet. */
+int AaRtLastCapturePacket(uint64_t completed, uint32_t *last);
+/* QPC at the first sample of a packet that completed at completion_qpc. */
+uint64_t AaRtPacketStartQpc(uint64_t completion_qpc, uint32_t packet_bytes, uint32_t frame_bytes,
+                            uint32_t sample_rate, uint64_t qpc_hz);
+
+/* ------------------------------------------------------------------------
  * Apple (PA Semi derived) I2C controller (instances and bases come from the
  * machine table).  Facts: m1n1 src/i2c.c (MIT) and the Asahi
  * i2c-pasemi driver: MTXFIFO(+0) words {bit10 READ, bit9 STOP, bit8 START,

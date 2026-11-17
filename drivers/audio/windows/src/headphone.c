@@ -1,10 +1,14 @@
 /*
- * AppleAudio: headphone link = machine-table MCA FE -> port -> codec backend.
- * Ordering follows the Asahi DPCM sequence (DESIGN.md 2.3):
- *   prepare: MCA/NCO/codec configure, FE clocks on, codec PLL + unmute
- *   run:     SERDES arm (reset + resync), ADMAC start, SERDES enable
- *   pause:   SERDES disable, ADMAC stop
- *   release: codec mute (SCLK still running), FE clocks off, port off
+ * AppleAudio: the headphone link = machine-table MCA FE -> port -> codec
+ * backend, shared by headphone render (ADMAC TX) and headset-microphone
+ * capture (ADMAC RX).  Ordering follows the Asahi DPCM sequence (DESIGN.md 2.3):
+ *   link up (first user):  MCA/NCO/codec configure, FE clocks on, codec PLL
+ *                          (+ HP unmute only while render is a user)
+ *   prepare capture:       MCA RX port/SERDES, codec ASP TX format, ADC power
+ *   run:                   SERDES arm (reset + resync), ADMAC start, SERDES enable
+ *   pause:                 SERDES disable, ADMAC stop
+ *   link down (last user): codec mute (SCLK still running), FE clocks off, port off
+ * Both directions run at one link rate; a second user at another rate is refused.
  */
 #include "apple_audio_device.h"
 
@@ -16,6 +20,11 @@ static struct aa_link_config HpLink(PAA_DEVICE_CONTEXT Ctx, ULONG Rate)
     if (AaMachineHeadphoneLink(Ctx->Machine, Rate, &l))
         RtlZeroMemory(&l, sizeof(l)); /* invalid link: every plan builder refuses it */
     return l;
+}
+
+static NTSTATUS RunBuilt(PAA_DEVICE_CONTEXT Ctx, int Built, const struct aa_plan *Plan)
+{
+    return Built ? STATUS_NOT_SUPPORTED : AaRunPlan(Ctx, Plan);
 }
 
 static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify);
@@ -39,15 +48,14 @@ NTSTATUS AaHeadphoneProbe(_In_ PAA_DEVICE_CONTEXT Ctx)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     Ctx->CodecPresent = TRUE;
     /* Known state: global power on, blocks off, ASP format, headphone muted. */
-    if (c->plan_init(&plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
+    status = RunBuilt(Ctx, c->plan_init(&plan), &plan);
     if (!NT_SUCCESS(status))
         return status;
-    /* Tip-sense plug detection (machine table ts_inv), then the initial state. */
-    if (c->plan_jack_init(Ctx->Machine->hp_codec.ts_inv, &plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
+    /* Tip-sense plug detection (machine table ts_inv), then the initial state
+     * (a plugged jack runs headset type detection here). */
+    Ctx->JackInserted = FALSE;
+    Ctx->HeadsetMic = FALSE;
+    status = RunBuilt(Ctx, c->plan_jack_init(Ctx->Machine->hp_codec.ts_inv, &plan), &plan);
     if (NT_SUCCESS(status))
         AaJackRead(Ctx, FALSE);
     return status;
@@ -64,111 +72,219 @@ NTSTATUS AaHeadphoneApplyVolume(_In_ PAA_DEVICE_CONTEXT Ctx)
     return status;
 }
 
-NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG SampleRate)
-{
-    struct aa_link_config link = HpLink(Ctx, SampleRate);
-    struct aa_plan plan;
-    NTSTATUS status;
-    ULONG sclk = (ULONG)link.bclk_ratio * SampleRate;
+/* ---------------------------------------------------------------- link -- */
 
-    if (!Ctx->CodecPresent || Ctx->StreamPrepared)
-        return STATUS_INVALID_DEVICE_STATE;
-    if (AaMcaPlanTxConfigure(&link, &plan))
-        return STATUS_NOT_SUPPORTED;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (Ctx->Codec->plan_configure(sclk, SampleRate, 2, 4, &plan))
-        return STATUS_NOT_SUPPORTED;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AaHeadphoneApplyVolume(Ctx);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (AaMcaPlanClocksOn(&link, &plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (Ctx->Codec->plan_unmute(sclk, SampleRate, &plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status)) {
-        AaHeadphoneQuiesce(Ctx);
-        return status;
-    }
-    Ctx->SampleRate = SampleRate;
-    Ctx->StreamPrepared = TRUE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx)
-{
-    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
-    struct aa_plan plan;
-    NTSTATUS status;
-
-    if (!Ctx->StreamPrepared)
-        return STATUS_INVALID_DEVICE_STATE;
-    if (AaMcaPlanTxArm(&link, &plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status))
-        return status;
-    WdfSpinLockAcquire(Ctx->StreamLock);
-    Ctx->StreamRunning = TRUE;
-    WdfSpinLockRelease(Ctx->StreamLock);
-    status = AaAdmacStart(Ctx);
-    if (!NT_SUCCESS(status)) {
-        AaHeadphoneStreamPause(Ctx);
-        return status;
-    }
-    if (AaMcaPlanTxRun(&link, &plan))
-        return STATUS_INTERNAL_ERROR;
-    return AaRunPlan(Ctx, &plan);
-}
-
-VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx)
+static VOID LinkDown(PAA_DEVICE_CONTEXT Ctx)
 {
     struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
     struct aa_plan plan;
 
-    if (!AaMcaPlanTxStop(&link, &plan))
-        (VOID)AaRunPlan(Ctx, &plan);
-    AaAdmacStop(Ctx);
-    WdfSpinLockAcquire(Ctx->StreamLock);
-    Ctx->StreamRunning = FALSE;
-    WdfSpinLockRelease(Ctx->StreamLock);
-}
-
-VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx)
-{
-    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
-    struct aa_plan plan;
-
-    if (!Ctx->StreamPrepared)
-        return;
     if (!Ctx->Codec->plan_mute(&plan))
         (VOID)AaRunPlan(Ctx, &plan); /* SCLK must still run during the clock switch */
     if (!AaMcaPlanTxShutdown(&link, &plan))
         (VOID)AaRunPlan(Ctx, &plan);
-    Ctx->StreamPrepared = FALSE;
+}
+
+/* LinkLock held. */
+static NTSTATUS LinkAcquire(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir, ULONG Rate)
+{
+    const struct aa_hp_codec_ops *c = Ctx->Codec;
+    ULONG bit = 1u << Dir;
+    struct aa_link_config link;
+    struct aa_plan plan;
+    NTSTATUS status;
+    ULONG sclk;
+
+    if (Ctx->LinkUsers & bit)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Ctx->LinkUsers) {
+        if (Rate != Ctx->SampleRate)
+            return STATUS_DEVICE_BUSY; /* one link rate for both directions */
+        if (Dir == AA_RT_RENDER) {
+            status = AaHeadphoneApplyVolume(Ctx);
+            if (NT_SUCCESS(status))
+                status = RunBuilt(Ctx, c->plan_hp_mute(0, &plan), &plan);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+        Ctx->LinkUsers |= bit;
+        return STATUS_SUCCESS;
+    }
+
+    link = HpLink(Ctx, Rate);
+    sclk = (ULONG)link.bclk_ratio * Rate;
+    Ctx->SampleRate = Rate;
+    status = RunBuilt(Ctx, AaMcaPlanTxConfigure(&link, &plan), &plan);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, c->plan_configure(sclk, Rate, 2, 4, &plan), &plan);
+    if (NT_SUCCESS(status))
+        status = AaHeadphoneApplyVolume(Ctx);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, AaMcaPlanClocksOn(&link, &plan), &plan);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, c->plan_unmute(sclk, Rate, &plan), &plan);
+    /* Capture alone: clocks and PLL run, the headphone output stays muted. */
+    if (NT_SUCCESS(status) && Dir != AA_RT_RENDER)
+        status = RunBuilt(Ctx, c->plan_hp_mute(1, &plan), &plan);
+    if (!NT_SUCCESS(status)) {
+        LinkDown(Ctx);
+        return status;
+    }
+    Ctx->LinkUsers = bit;
+    return STATUS_SUCCESS;
+}
+
+/* LinkLock held. */
+static VOID LinkRelease(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
+{
+    struct aa_plan plan;
+
+    if (!(Ctx->LinkUsers & (1u << Dir)))
+        return;
+    Ctx->LinkUsers &= ~(1u << Dir);
+    if (!Ctx->LinkUsers)
+        LinkDown(Ctx);
+    else if (Dir == AA_RT_RENDER && !Ctx->Codec->plan_hp_mute(1, &plan))
+        (VOID)AaRunPlan(Ctx, &plan); /* capture keeps the link; headphones go quiet */
+}
+
+/* ------------------------------------------------------------- streams -- */
+
+NTSTATUS AaHeadphoneStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG SampleRate)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[Dir];
+    const struct aa_hp_codec_ops *c = Ctx->Codec;
+    struct aa_link_config link;
+    struct aa_plan plan;
+    NTSTATUS status;
+
+    if (!Ctx->CodecPresent || s->Prepared)
+        return STATUS_INVALID_DEVICE_STATE;
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    if (Dir == AA_RT_CAPTURE && !(Ctx->JackInserted && Ctx->HeadsetMic)) {
+        WdfWaitLockRelease(Ctx->LinkLock);
+        return STATUS_DEVICE_NOT_CONNECTED; /* no headset microphone detected */
+    }
+    status = LinkAcquire(Ctx, Dir, SampleRate);
+    if (NT_SUCCESS(status) && Dir == AA_RT_CAPTURE) {
+        link = HpLink(Ctx, SampleRate);
+        status = RunBuilt(Ctx, AaMcaPlanRxConfigure(&link, &plan), &plan);
+        if (NT_SUCCESS(status))
+            status = RunBuilt(Ctx, c->plan_capture_format(4, &plan), &plan);
+        if (NT_SUCCESS(status))
+            status = RunBuilt(Ctx, c->plan_capture_power_up(&plan), &plan);
+        if (!NT_SUCCESS(status)) {
+            if (!c->plan_capture_power_down(&plan))
+                (VOID)AaRunPlan(Ctx, &plan);
+            LinkRelease(Ctx, Dir);
+        }
+    }
+    if (NT_SUCCESS(status))
+        s->Prepared = TRUE;
+    WdfWaitLockRelease(Ctx->LinkLock);
+    return status;
+}
+
+NTSTATUS AaHeadphoneStreamRun(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[Dir];
+    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
+    BOOLEAN rx = Dir == AA_RT_CAPTURE;
+    struct aa_plan plan;
+    NTSTATUS status;
+
+    if (!s->Prepared)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = RunBuilt(Ctx, rx ? AaMcaPlanRxArm(&link, &plan) : AaMcaPlanTxArm(&link, &plan), &plan);
+    if (!NT_SUCCESS(status))
+        return status;
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    s->Running = TRUE;
+    WdfSpinLockRelease(Ctx->StreamLock);
+    status = AaAdmacStart(Ctx, s);
+    if (NT_SUCCESS(status))
+        status = RunBuilt(Ctx, rx ? AaMcaPlanRxRun(&link, &plan) : AaMcaPlanTxRun(&link, &plan), &plan);
+    if (!NT_SUCCESS(status))
+        AaHeadphoneStreamPause(Ctx, Dir);
+    return status;
+}
+
+VOID AaHeadphoneStreamPause(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[Dir];
+    struct aa_link_config link = HpLink(Ctx, Ctx->SampleRate);
+    struct aa_plan plan;
+    int built = Dir == AA_RT_CAPTURE ? AaMcaPlanRxStop(&link, &plan) : AaMcaPlanTxStop(&link, &plan);
+
+    if (!built)
+        (VOID)AaRunPlan(Ctx, &plan);
+    AaAdmacStop(Ctx, s);
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    s->Running = FALSE;
+    WdfSpinLockRelease(Ctx->StreamLock);
+}
+
+VOID AaHeadphoneStreamRelease(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[Dir];
+    struct aa_plan plan;
+
+    if (!s->Prepared)
+        return;
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    if (Dir == AA_RT_CAPTURE && !Ctx->Codec->plan_capture_power_down(&plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    LinkRelease(Ctx, Dir);
+    s->Prepared = FALSE;
+    WdfWaitLockRelease(Ctx->LinkLock);
 }
 
 VOID AaHeadphoneQuiesce(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
+    ULONG d;
+
     if (!Ctx->ResourcesValid)
         return;
-    if (Ctx->StreamRunning)
-        AaHeadphoneStreamPause(Ctx);
-    if (Ctx->StreamPrepared)
-        AaHeadphoneStreamRelease(Ctx);
+    /* Capture first: the render stream may be the last link user. */
+    for (d = AA_RT_DIRS; d-- > 0;) {
+        if (Ctx->Strm[d].Running)
+            AaHeadphoneStreamPause(Ctx, (enum aa_rt_dir)d);
+        if (Ctx->Strm[d].Prepared)
+            AaHeadphoneStreamRelease(Ctx, (enum aa_rt_dir)d);
+    }
+}
+
+/* ------------------------------------------------------- jack / headset -- */
+
+/* Headset type detection on plug (LinkLock held).  Fail closed: any error or
+ * a timeout means no microphone; headphone playback is unaffected. */
+static VOID HsDetect(PAA_DEVICE_CONTEXT Ctx)
+{
+    const struct aa_hp_codec_ops *c = Ctx->Codec;
+    const struct aa_codec_desc *d = &Ctx->Machine->hp_codec;
+    struct aa_plan plan;
+    UCHAR st = 0;
+    NTSTATUS status;
+
+    Ctx->HeadsetMic = FALSE;
+    status = RunBuilt(Ctx, c->plan_hs_detect_start(d->hsbias_ramp_ms * 1000u, d->hsdet_timeout_ms * 1000u, &plan),
+                      &plan);
+    if (NT_SUCCESS(status))
+        status = AaCodecRead(Ctx, c->hs_det_status_reg, &st);
+    if (!c->plan_hs_detect_finish(&plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    Ctx->HsDetStatus = st;
+    if (NT_SUCCESS(status) && c->hs_has_mic(st)) {
+        Ctx->HeadsetMic = TRUE;
+    } else if (!c->plan_hs_bias_off(&plan)) {
+        (VOID)AaRunPlan(Ctx, &plan);
+    }
 }
 
 static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
 {
     UCHAR status = 0;
+    BOOLEAN mic;
     int state;
 
     if (!Ctx->Codec || !NT_SUCCESS(AaCodecRead(Ctx, Ctx->Codec->jack_status_reg, &status)))
@@ -176,11 +292,24 @@ static VOID AaJackRead(PAA_DEVICE_CONTEXT Ctx, BOOLEAN Notify)
     state = Ctx->Codec->jack_state(status);
     if (state < 0)
         return; /* transition: keep the last stable state */
-    if ((state != 0) != (Ctx->JackInserted != FALSE)) {
-        Ctx->JackInserted = state ? TRUE : FALSE;
-        if (Notify && Ctx->Jack)
-            AcxJackChangeStateNotification(Ctx->Jack);
+    if ((state != 0) == (Ctx->JackInserted != FALSE))
+        return;
+    WdfWaitLockAcquire(Ctx->LinkLock, NULL);
+    mic = Ctx->HeadsetMic;
+    Ctx->JackInserted = state ? TRUE : FALSE;
+    if (Ctx->JackInserted && !Ctx->Strm[AA_RT_CAPTURE].Prepared) {
+        HsDetect(Ctx);
+    } else if (!Ctx->JackInserted) {
+        struct aa_plan plan;
+        Ctx->HeadsetMic = FALSE;
+        if (!Ctx->Codec->plan_hs_bias_off(&plan))
+            (VOID)AaRunPlan(Ctx, &plan);
     }
+    WdfWaitLockRelease(Ctx->LinkLock);
+    if (Notify && Ctx->Jack)
+        AcxJackChangeStateNotification(Ctx->Jack);
+    if (Notify && Ctx->MicJack && mic != Ctx->HeadsetMic)
+        AcxJackChangeStateNotification(Ctx->MicJack);
 }
 
 VOID AaJackPollTimer(_In_ WDFTIMER Timer)

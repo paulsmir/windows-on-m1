@@ -94,6 +94,8 @@ struct aa_codec_desc {
     uint32_t i2c_bus_hz;
     uint32_t jack_poll_ms;
     uint8_t ts_inv;          /* DT cirrus,ts-inv */
+    uint32_t hsbias_ramp_ms;   /* headset bias settling before auto-detect (see config source note) */
+    uint32_t hsdet_timeout_ms; /* bound on the polled auto-detect */
 };
 
 struct aa_amp_desc {
@@ -154,6 +156,16 @@ struct aa_hp_codec_ops {
     uint32_t (*mixer_reg)(int32_t gain_db);
     int (*plan_jack_init)(int ts_inv, struct aa_plan *plan);
     int (*jack_state)(uint8_t status); /* 1 plugged, 0 unplugged, -1 transition */
+    /* Headset microphone (capture over the same link; clocks owned by the link). */
+    uint16_t hs_det_status_reg;
+    int (*plan_hs_detect_start)(uint32_t ramp_us, uint32_t timeout_us, struct aa_plan *plan);
+    int (*plan_hs_detect_finish)(struct aa_plan *plan);
+    int (*plan_hs_bias_off)(struct aa_plan *plan);
+    int (*hs_has_mic)(uint8_t hs_det_status);  /* 1: headset with a microphone */
+    int (*plan_hp_mute)(int mute, struct aa_plan *plan); /* output mute only, clocks untouched */
+    int (*plan_capture_format)(uint32_t sample_bytes, struct aa_plan *plan);
+    int (*plan_capture_power_up)(struct aa_plan *plan);
+    int (*plan_capture_power_down)(struct aa_plan *plan);
 };
 
 struct aa_amp_ops {
