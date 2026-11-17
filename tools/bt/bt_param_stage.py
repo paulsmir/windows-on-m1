@@ -26,7 +26,8 @@ Subcommands:
                       hardware-validated package version V; never removes BdAddr/CalBlob/CalBfBlob and
                       refuses unless the guest already holds a stage-6 setup with them.  --off: back to
                       one-shot (StartMode 0) without clearing anything.  --skip-next-start /
-                      --reset-failures: the bench one-shots.
+                      --reset-failures: the bench one-shots.  --clear-at-shutdown 0|1: the B4
+                      fallback (end the live period in the shutdown notification).
 
 Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
 0 ok, 1 check found a secret, 2 usage/validation/transport error.
@@ -202,7 +203,8 @@ CLEAR_SCRIPT = "\n".join([
 VERSION_RE = re.compile(r"\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5}")
 
 
-def persist_script(version: str | None, skip_next: bool = False, reset_failures: bool = False) -> str:
+def persist_script(version: str | None, skip_next: bool = False, reset_failures: bool = False,
+                   clear_at_shutdown: int | None = None) -> str:
     """Persistent-start staging (0.0.17.0).  version None = back to one-shot.  Nothing is
     removed; the guest prints booleans and lengths only."""
     lines = ["$ErrorActionPreference='Stop'", f"$k='{PARAM_KEY}'",
@@ -211,8 +213,8 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
     # an unproven version after an in-place update); written after the refusal check below
     disarm = "New-ItemProperty -Path $k -Name Arm -PropertyType DWord -Value 0 -Force | Out-Null"
     if version is None:
-        if skip_next or reset_failures:
-            raise StageError("--skip-next-start/--reset-failures need a persistent version")
+        if skip_next or reset_failures or clear_at_shutdown is not None:
+            raise StageError("--skip-next-start/--reset-failures/--clear-at-shutdown need a persistent version")
         lines.append("New-ItemProperty -Path $k -Name StartMode -PropertyType DWord -Value 0 -Force | Out-Null")
         lines.append(disarm)
     else:
@@ -228,6 +230,10 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
             lines.append("New-ItemProperty -Path $k -Name SkipNextStart -PropertyType DWord -Value 1 -Force | Out-Null")
         if reset_failures:
             lines.append("New-ItemProperty -Path $k -Name ResetFailures -PropertyType DWord -Value 1 -Force | Out-Null")
+        if clear_at_shutdown is not None:   # cross-review B4 fallback (read at device add)
+            if clear_at_shutdown not in (0, 1):
+                raise StageError("--clear-at-shutdown is 0 or 1")
+            lines.append(f"New-ItemProperty -Path $k -Name ClearAtShutdown -PropertyType DWord -Value {clear_at_shutdown} -Force | Out-Null")
     lines += ["$p=Get-ItemProperty -Path $k",
               "'BT_PERSIST mode=' + $p.StartMode + ' version=' + $p.PersistentForVersion + ' skip=' + $p.SkipNextStart"
               " + ' reset=' + $p.ResetFailures + ' arm=' + $p.Arm + ' bad=' + $p.BadBoots + ' live=' + $p.StartLive"
@@ -270,6 +276,8 @@ def main(argv=None) -> int:
     g.add_argument("--off", action="store_true", help="back to one-shot; nothing is removed")
     pz.add_argument("--skip-next-start", action="store_true")
     pz.add_argument("--reset-failures", action="store_true")
+    pz.add_argument("--clear-at-shutdown", type=int, choices=(0, 1),
+                    help="1: the shutdown notification stops the chip and ends the live period (B4 fallback)")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "extract":
@@ -287,7 +295,8 @@ def main(argv=None) -> int:
                                          a.allow_transmit, a.passive_scan, a.radio_tier), 60).strip())
             return 0
         if a.cmd == "persist":
-            print(wms.guest(persist_script(None if a.off else a.version, a.skip_next_start, a.reset_failures), 60).strip())
+            print(wms.guest(persist_script(None if a.off else a.version, a.skip_next_start, a.reset_failures,
+                                           a.clear_at_shutdown), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":

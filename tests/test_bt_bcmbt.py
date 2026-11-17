@@ -293,6 +293,14 @@ class Stager(unittest.TestCase):
         self.assertIn("ResetFailures -PropertyType DWord -Value 1", st.persist_script("0.0.17.0", reset_failures=True))
         off = st.persist_script(None)
         self.assertIn("Name StartMode -PropertyType DWord -Value 0", off)
+        # cross-review B4 fallback: one flag, only with a persistent version
+        self.assertIn("ClearAtShutdown -PropertyType DWord -Value 1", st.persist_script("0.0.18.0", clear_at_shutdown=1))
+        self.assertIn("ClearAtShutdown -PropertyType DWord -Value 0", st.persist_script("0.0.18.0", clear_at_shutdown=0))
+        self.assertNotIn("ClearAtShutdown -PropertyType", st.persist_script("0.0.18.0"))
+        with self.assertRaises(st.StageError):
+            st.persist_script(None, clear_at_shutdown=1)
+        with self.assertRaises(st.StageError):
+            st.persist_script("0.0.18.0", clear_at_shutdown=2)
         # cross-review B5: both forms disarm a stale one-shot Arm
         for q in (p, off):
             self.assertIn("Name Arm -PropertyType DWord -Value 0", q)
