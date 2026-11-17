@@ -29,13 +29,13 @@
 
 /* Radio tiers (registry RadioPolicy, same numbers; any other value = RECEIVE_ONLY):
  *   1 RECEIVE_ONLY  allow-list below (default)
- *   2 DISCOVERY     + Inquiry, LE active scan; still no advertising, no non-zero
+ *   2 DISCOVERY     + Inquiry (+ Write Inquiry Response Transmit Power), LE active scan; still no advertising, no non-zero
  *                     Write_Scan_Enable, no connection, no vendor command
  *   3 PAIRING       + DISCOVERY + BR/EDR create/accept/reject connection, disconnect,
  *                     authentication, encryption, link-key/PIN/SSP replies, remote name
  *                     and remote feature reads, link policy of a connection; LE create
  *                     connection, connection update, start encryption, LTK replies,
- *                     P-256/DHKey (SMP), data length, PHY; Write_Scan_Enable 0 or 2
+ *                     P-256/DHKey (SMP), data length, PHY, Read Encryption Key Size; Write_Scan_Enable 0 or 2
  *                     (page scan: connectable, not discoverable); still no advertising,
  *                     no inquiry scan, no SCO/eSCO, no vendor command
  *   0 OPEN          everything (vendor range and advertising included)

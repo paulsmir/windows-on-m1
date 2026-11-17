@@ -25,10 +25,18 @@ typedef struct bcmbt_caps {
     uint8_t ext_valid;      /* bit n = page n captured */
     uint8_t ext_max_page;   /* Max_Page_Number of the last 0x1004 reply */
     uint32_t updates;       /* replies captured (a re-read overwrites) */
+    /* Read_BD_ADDR (0x1009) replies the stack received, compared with the address the
+     * driver left in the controller at setup (BthMini 18 lead, 0.0.9.0).  Counts only:
+     * the address itself is never stored here or written as a receipt. */
+    uint32_t bdaddr_reads, bdaddr_same, bdaddr_diff;
 } bcmbt_caps;
 
 void bcmbt_caps_init(bcmbt_caps *c);
 /* One controller event (raw, no H4 byte).  Returns 1 when it updated *c, else 0. */
 int bcmbt_caps_event(bcmbt_caps *c, const uint8_t *ev, size_t len);
+/* Read_BD_ADDR Command Complete (status 0, 6 octets) against *expect (wire order, the
+ * address set or kept at setup; NULL = unknown -> counted as a read only).  Returns 1 when
+ * the event was a Read_BD_ADDR reply. */
+int bcmbt_caps_bdaddr_event(bcmbt_caps *c, const uint8_t *expect, const uint8_t *ev, size_t len);
 
 #endif

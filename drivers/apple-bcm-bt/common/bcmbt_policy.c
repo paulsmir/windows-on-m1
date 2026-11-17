@@ -128,6 +128,9 @@ static const bcmbt_allow allow[] = {
 /* DISCOVERY tier (RadioPolicy 2): inquiry; LE active scan is handled by the scan rules. */
 static const bcmbt_allow allow_discovery[] = {
     { OP(0x01, 0x0001), BCMBT_ALLOW, "Inquiry" },
+    /* EXP2598 (open policy): the stack issued 0x0C59 immediately before every Inquiry;
+     * it sets the transmit power of the inquiry procedure only (0.0.9.0) */
+    { OP(0x03, 0x0059), BCMBT_ALLOW, "WriteInquiryResponseTransmitPower" },
 };
 
 /* PAIRING tier (RadioPolicy 3), on top of DISCOVERY.  BR/EDR connection setup and
@@ -165,6 +168,11 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x02, 0x0009), BCMBT_ALLOW, "RoleDiscovery" },
     { OP(0x02, 0x000C), BCMBT_ALLOW, "ReadLinkPolicySettings" },
     { OP(0x02, 0x000D), BCMBT_ALLOW, "WriteLinkPolicySettings" },
+    /* Status group, read of a connection's key size (0.0.9.0, review before B7): a host
+     * checks it after encryption is enabled (key-size downgrade defence); refusing it
+     * could make the stack drop a just-paired link.  Hypothesis from the command's name
+     * and purpose; B7 log confirms or removes it. */
+    { OP(0x05, 0x0008), BCMBT_ALLOW, "ReadEncryptionKeySize" },
     { OP(0x08, 0x000D), BCMBT_ALLOW, "LECreateConnection" },
     { OP(0x08, 0x000E), BCMBT_ALLOW, "LECreateConnectionCancel" },
     { OP(0x08, 0x0013), BCMBT_ALLOW, "LEConnectionUpdate" },

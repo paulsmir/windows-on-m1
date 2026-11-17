@@ -88,6 +88,9 @@ class Package(unittest.TestCase):
         with self.assertRaises(st.StageError):
             st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, False, False, "open")
         self.assertIn("bcmbt_policy_mode_from_reg(rp)", src)
+        # 0.0.9.0: BD address read-back is receipted as counts only, never the value
+        self.assertIn('L"StackBdAddrSame", caps.bdaddr_same', src)
+        self.assertNotRegex(src, r'BtReceiptBin\([^;]*(SetupBdAddr|bdaddr)')
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)

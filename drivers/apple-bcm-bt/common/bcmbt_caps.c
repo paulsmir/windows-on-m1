@@ -12,6 +12,23 @@ void bcmbt_caps_init(bcmbt_caps *c)
     memset(c, 0, sizeof(*c));
 }
 
+int bcmbt_caps_bdaddr_event(bcmbt_caps *c, const uint8_t *expect, const uint8_t *ev, size_t len)
+{
+    bcmbt_cmd_status s;
+    if (!c || !ev || bcmbt_hci_parse_cmd_event(ev, len, &s) != 1 || !s.is_complete ||
+        len < 6 || s.opcode != 0x1009 || s.status != 0 || s.ret_len < 6)
+        return 0;
+    if (c->bdaddr_reads != 0xffffffffu)
+        c->bdaddr_reads++;
+    if (expect) {
+        if (memcmp(expect, s.ret, 6) == 0)
+            c->bdaddr_same++;
+        else
+            c->bdaddr_diff++;
+    }
+    return 1;
+}
+
 int bcmbt_caps_event(bcmbt_caps *c, const uint8_t *ev, size_t len)
 {
     bcmbt_cmd_status s;

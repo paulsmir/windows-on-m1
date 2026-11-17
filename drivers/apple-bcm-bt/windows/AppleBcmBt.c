@@ -39,7 +39,7 @@
 #include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.8.0"
+#define BT_VERSION_STR L"0.0.9.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -101,6 +101,8 @@ typedef struct BT_DEV {
     ULONG FirstRefusedOpcode;
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
+    UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
+    BOOLEAN HaveSetupBdAddr;
     WDFWORKITEM LogWork;       /* PASSIVE writer of the log receipts */
     BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
                                 * rings may be touched (written under Lock) */
@@ -1082,6 +1084,10 @@ static NTSTATUS BtStage5(_In_ PBT_DEV Ctx)
     NTSTATUS st;
     int n, rc, fatal = 1, cmdLen = 0;
     USHORT op = 0;
+    WdfSpinLockAcquire(Ctx->Lock);  /* the runtime event path reads it under Lock */
+    Ctx->HaveSetupBdAddr = FALSE;   /* re-established below on every setup (resume included) */
+    RtlSecureZeroMemory(Ctx->SetupBdAddr, sizeof(Ctx->SetupBdAddr));
+    WdfSpinLockRelease(Ctx->Lock);
 
     RtlZeroMemory(&w, sizeof(w));
     RtlZeroMemory(&plan, sizeof(plan));
@@ -1135,6 +1141,17 @@ static NTSTATUS BtStage5(_In_ PBT_DEV Ctx)
             BtReceipt(Ctx->Device, L"BdAddrSetHciStatus", NT_SUCCESS(st) ? w.Status : 0xffu);
             if (NT_SUCCESS(st) && w.Status)
                 st = STATUS_DEVICE_PROTOCOL_ERROR;
+            if (NT_SUCCESS(st)) {   /* the stack should read back exactly this address */
+                WdfSpinLockAcquire(Ctx->Lock);
+                bcmbt_bdaddr_from_adt(bdaddr, Ctx->SetupBdAddr);
+                Ctx->HaveSetupBdAddr = TRUE;
+                WdfSpinLockRelease(Ctx->Lock);
+            }
+        } else if (rc == 0 && w.RetLen == 6) {
+            WdfSpinLockAcquire(Ctx->Lock);
+            RtlCopyMemory(Ctx->SetupBdAddr, w.Ret, 6);   /* controller address kept */
+            Ctx->HaveSetupBdAddr = TRUE;
+            WdfSpinLockRelease(Ctx->Lock);
         } else if (rc < 0) {
             st = STATUS_INVALID_DEVICE_STATE;
         }
@@ -1195,6 +1212,7 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
         bcmbt_policy_event(&Ctx->Policy, Data, Len);
         /* BthMini 18 lead: what the controller reported to the stack (0.0.8.0) */
         (VOID)bcmbt_caps_event(&Ctx->Caps, Data, Len);
+        (VOID)bcmbt_caps_bdaddr_event(&Ctx->Caps, Ctx->HaveSetupBdAddr ? Ctx->SetupBdAddr : NULL, Data, Len);
     }
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
@@ -1632,6 +1650,11 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
     caps = Ctx->Caps;
     WdfSpinLockRelease(Ctx->Lock);
     BtReceipt(Ctx->Device, L"CapsUpdates", caps.updates);
+    /* BthMini 18 lead: does the stack read back the address set at setup (same fixed
+     * platform address every start)?  Counts only. */
+    BtReceipt(Ctx->Device, L"StackBdAddrReads", caps.bdaddr_reads);
+    BtReceipt(Ctx->Device, L"StackBdAddrSame", caps.bdaddr_same);
+    BtReceipt(Ctx->Device, L"StackBdAddrDiff", caps.bdaddr_diff);
     if (caps.have_commands)
         BtReceiptBin(Ctx->Device, L"CapsLocalCommands", caps.commands, sizeof(caps.commands));
     if (caps.have_features)

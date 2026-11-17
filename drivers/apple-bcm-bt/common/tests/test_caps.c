@@ -61,6 +61,25 @@ int main(void)
     /* a later re-read overwrites */
     cmds[5] = 0;
     CHECK(cc(&c, 0x1002, 0, cmds, 64) == 1 && c.commands[5] == 0 && c.updates == 6);
+    /* Read_BD_ADDR replies vs the address left at setup: counts only */
+    {
+        static const uint8_t a[6] = { 1, 2, 3, 4, 5, 6 }, b[6] = { 1, 2, 3, 4, 5, 7 };
+        bcmbt_caps_init(&c);
+        CHECK(cc(&c, 0x1009, 0, a, 6) == 0);                 /* bcmbt_caps_event ignores it */
+        {
+            uint8_t e[12] = { 0x0e, 10, 1, 0x09, 0x10, 0, 1, 2, 3, 4, 5, 6 };
+            CHECK(bcmbt_caps_bdaddr_event(&c, a, e, 12) == 1 && c.bdaddr_same == 1);
+            CHECK(bcmbt_caps_bdaddr_event(&c, b, e, 12) == 1 && c.bdaddr_diff == 1);
+            CHECK(bcmbt_caps_bdaddr_event(&c, NULL, e, 12) == 1 && c.bdaddr_reads == 3);
+            e[5] = 0x12;                                     /* failed read: not counted */
+            CHECK(bcmbt_caps_bdaddr_event(&c, a, e, 12) == 0);
+            e[5] = 0; e[1] = 9;                              /* short reply */
+            CHECK(bcmbt_caps_bdaddr_event(&c, a, e, 11) == 0);
+            e[1] = 10; e[3] = 0x01;                          /* other opcode */
+            CHECK(bcmbt_caps_bdaddr_event(&c, a, e, 12) == 0);
+        }
+        CHECK(c.bdaddr_reads == 3 && c.bdaddr_same == 1 && c.bdaddr_diff == 1 && c.updates == 0);
+    }
     printf("bcmbt_caps: all tests passed\n");
     return 0;
 }
