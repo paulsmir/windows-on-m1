@@ -70,6 +70,86 @@ static void check_refusal(uint16_t op, const uint8_t *r, size_t rl)
     }
 }
 
+/* ---- 0.0.11.0: pending-connection state table against a reference model ---- */
+enum { SY_REQ_A_ACL, SY_REQ_A_SCO, SY_REQ_A_ESCO, SY_REQ_B_ACL, SY_REQ_B_SCO, SY_ACC_A, SY_ACC_B,
+       SY_REJ_A, SY_REJ_B, SY_CC_A, SY_CC_B, SY_SCC_A, SY_SCC_B, SY_RESET, SY_D0EXIT, SY_N };
+static const uint8_t ADDR[2][6] = { { 1, 2, 3, 4, 5, 6 }, { 6, 5, 4, 3, 2, 1 } };
+
+static void ev_req(bcmbt_policy *p, int a, uint8_t type)
+{
+    uint8_t e[12] = { 0x04, 10 };
+    memcpy(e + 2, ADDR[a], 6);
+    e[11] = type;
+    bcmbt_policy_event(p, e, 12);
+}
+
+static void ev_cc(bcmbt_policy *p, int a, int sync)
+{
+    uint8_t e[19];
+    memset(e, 0, sizeof(e));
+    e[0] = sync ? 0x2c : 0x03;
+    e[1] = sync ? 17 : 11;
+    memcpy(e + 5, ADDR[a], 6);
+    bcmbt_policy_event(p, e, (size_t)e[1] + 2u);
+}
+
+static int cmd_addr(bcmbt_policy *p, uint16_t op, int a)
+{
+    uint8_t pr[7], r[16];
+    size_t rl;
+    memcpy(pr, ADDR[a], 6);
+    pr[6] = op == 0x040a ? 0x0f : 0x00;   /* Reject: reason; Accept: role */
+    return run(p, op, pr, 7, r, &rl);
+}
+
+/* model: pending[a] = -1 none, else the newest request's Link_Type; Accept passes iff ACL */
+static int step(bcmbt_policy *p, int pend[2], int sym)
+{
+    uint8_t r[16];
+    size_t rl;
+    switch (sym) {
+    case SY_REQ_A_ACL: ev_req(p, 0, 1); pend[0] = 1; return -1;
+    case SY_REQ_A_SCO: ev_req(p, 0, 0); pend[0] = 0; return -1;
+    case SY_REQ_A_ESCO: ev_req(p, 0, 2); pend[0] = 2; return -1;
+    case SY_REQ_B_ACL: ev_req(p, 1, 1); pend[1] = 1; return -1;
+    case SY_REQ_B_SCO: ev_req(p, 1, 0); pend[1] = 0; return -1;
+    case SY_ACC_A: CHECK(cmd_addr(p, 0x0409, 0) == (pend[0] == 1)); return 0;
+    case SY_ACC_B: CHECK(cmd_addr(p, 0x0409, 1) == (pend[1] == 1)); return 0;
+    case SY_REJ_A: CHECK(cmd_addr(p, 0x040a, 0) == 1); pend[0] = -1; return -1;
+    case SY_REJ_B: CHECK(cmd_addr(p, 0x040a, 1) == 1); pend[1] = -1; return -1;
+    case SY_CC_A: ev_cc(p, 0, 0); pend[0] = -1; return -1;
+    case SY_CC_B: ev_cc(p, 1, 0); pend[1] = -1; return -1;
+    case SY_SCC_A: ev_cc(p, 0, 1); pend[0] = -1; return -1;
+    case SY_SCC_B: ev_cc(p, 1, 1); pend[1] = -1; return -1;
+    case SY_RESET: CHECK(run(p, 0x0c03, NULL, 0, r, &rl) == 1); pend[0] = pend[1] = -1; return -1;
+    default: bcmbt_policy_power_reset(p); pend[0] = pend[1] = -1; return -1;
+    }
+}
+
+static void conn_exhaustive(void)
+{
+    /* every sequence of 5 symbols over two addresses (15^5), each followed by an Accept
+     * check for both addresses against the model */
+    unsigned long seq, nseq = 1, steps = 0;
+    int k;
+    for (k = 0; k < 5; k++)
+        nseq *= SY_N;
+    for (seq = 0; seq < nseq; seq++) {
+        bcmbt_policy p;
+        int pend[2] = { -1, -1 };
+        unsigned long v = seq;
+        bcmbt_policy_init(&p, BCMBT_POLICY_PAIRING, 0);
+        for (k = 0; k < 5; k++) {
+            (void)step(&p, pend, (int)(v % SY_N));
+            v /= SY_N;
+            steps++;
+        }
+        (void)step(&p, pend, SY_ACC_A);
+        (void)step(&p, pend, SY_ACC_B);
+    }
+    printf("bcmbt_policy: pending-connection table = model over %lu sequences (%lu steps)\n", nseq, steps);
+}
+
 int main(void)
 {
     bcmbt_policy p;
@@ -386,7 +466,7 @@ int main(void)
             CHECK(run(&p, 0x0409, addr_a, 6, r, &rl) == 0);          /* malformed */
             CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
             if (m == BCMBT_POLICY_PAIRING)
-                CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);      /* consumed */
+                CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 1);      /* 0.0.11.0: kept until the outcome */
             req[11] = 0x00;                                          /* SCO request */
             bcmbt_policy_event(&p, req, 12);
             CHECK(run(&p, 0x0409, addr_a, 7, r, &rl) == 0);
@@ -408,6 +488,78 @@ int main(void)
         }
         bcmbt_policy_init(&p, BCMBT_POLICY_OPEN, 0);
         CHECK(run(&p, 0x0c05, f_all_auto, 3, r, &rl) == 1 && run(&p, 0x0409, addr_b, 7, r, &rl) == 1);
+    }
+
+    /* 7 (0.0.11.0, re-review): RED sequences, model, overflow, credit undo */
+    {
+        bcmbt_policy q;
+        int pend[2] = { -1, -1 };
+        /* X: ACL request -> stack rejects -> SCO request -> Accept must be refused */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        step(&q, pend, SY_REQ_A_ACL); step(&q, pend, SY_REJ_A); step(&q, pend, SY_REQ_A_SCO);
+        CHECK(cmd_addr(&q, 0x0409, 0) == 0);
+        /* X: ACL request -> accept timeout (Connection Complete) -> SCO request -> refused */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        ev_req(&q, 0, 1); ev_cc(&q, 0, 0); ev_req(&q, 0, 0);
+        CHECK(cmd_addr(&q, 0x0409, 0) == 0);
+        /* X: SCO request (stale) -> ACL request -> the legitimate ACL Accept passes */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        ev_req(&q, 0, 0); ev_req(&q, 0, 1);
+        CHECK(cmd_addr(&q, 0x0409, 0) == 1);
+        /* overflow: 5 distinct peers, the oldest is evicted (refused), the others pass */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        {
+            uint8_t e[12] = { 0x04, 10, 0, 2, 3, 4, 5, 6, 0, 0, 0, 1 }, pr[7] = { 0, 2, 3, 4, 5, 6, 0 };
+            int k;
+            for (k = 0; k < 5; k++) {
+                e[2] = (uint8_t)(0x20 + k);
+                bcmbt_policy_event(&q, e, 12);
+            }
+            for (k = 0; k < 5; k++) {
+                pr[0] = (uint8_t)(0x20 + k);
+                CHECK(run(&q, 0x0409, pr, 7, r, &rl) == (k == 0 ? 0 : 1));
+            }
+            /* re-request from an existing address does not evict anyone */
+            e[2] = 0x22;
+            bcmbt_policy_event(&q, e, 12);
+            for (k = 1; k < 5; k++) {
+                pr[0] = (uint8_t)(0x20 + k);
+                CHECK(run(&q, 0x0409, pr, 7, r, &rl) == 1);
+            }
+        }
+        /* malformed completes are ignored (entry stays) */
+        bcmbt_policy_init(&q, BCMBT_POLICY_PAIRING, 0);
+        ev_req(&q, 0, 1);
+        {
+            uint8_t e[12] = { 0x03, 10 };
+            memcpy(e + 4, ADDR[0], 6);
+            bcmbt_policy_event(&q, e, 12);
+        }
+        CHECK(cmd_addr(&q, 0x0409, 0) == 1);
+        conn_exhaustive();
+
+        /* credit: an admitted command whose send failed gives its credit back */
+        bcmbt_policy_init(&q, BCMBT_POLICY_RECEIVE_ONLY, 0);
+        {
+            uint32_t ep;
+            CHECK(run(&q, 0x1001, NULL, 0, r, &rl) == 1);
+            ep = bcmbt_policy_credit_epoch(&q);
+            CHECK(bcmbt_policy_credit(&q) == 0);
+            bcmbt_policy_send_failed(&q, ep);
+            CHECK(bcmbt_policy_credit(&q) == 1);
+            CHECK(run(&q, 0xFC01, params, 6, r, &rl) == 0 && r[2] == 1);   /* no stall */
+            /* a credit event between admit and failure: no undo (the event excluded it) */
+            CHECK(run(&q, 0x1001, NULL, 0, r, &rl) == 1);
+            ep = bcmbt_policy_credit_epoch(&q);
+            cc(&q, 0x1002, 0);                         /* ncmd 1, sent_since 0 */
+            CHECK(run(&q, 0x1003, NULL, 0, r, &rl) == 1);   /* admitted after the event */
+            bcmbt_policy_send_failed(&q, ep);
+            CHECK(bcmbt_policy_credit(&q) == 0);       /* 0x1003 still counted */
+            /* power reset: credit 1, table empty */
+            ev_req(&q, 0, 1);
+            bcmbt_policy_power_reset(&q);
+            CHECK(bcmbt_policy_credit(&q) == 1 && !bcmbt_conn_accept_ok(&q.conn, ADDR[0]));
+        }
     }
 
     /* 4: OPEN passes everything */

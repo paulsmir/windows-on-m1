@@ -10,7 +10,7 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
     -o "$build/test_bcmbt"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    "$here/../bcmbt_policy.c" "$here/../bcmbt_hci.c" "$here/test_policy.c" -o "$build/test_policy"
+    "$here/../bcmbt_policy.c" "$here/../bcmbt_conn.c" "$here/../bcmbt_hci.c" "$here/test_policy.c" -o "$build/test_policy"
 "$build/test_policy"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \

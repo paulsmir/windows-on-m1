@@ -26,6 +26,7 @@
 #define BCMBT_POLICY_H
 
 #include "bcmbt_wire.h"
+#include "bcmbt_conn.h"
 
 /* Radio tiers (registry RadioPolicy, same numbers; any other value = RECEIVE_ONLY):
  *   1 RECEIVE_ONLY  allow-list below (default)
@@ -54,8 +55,6 @@ typedef enum {
 /* Registry value -> mode; unknown values fall back to RECEIVE_ONLY. */
 bcmbt_policy_mode bcmbt_policy_mode_from_reg(uint32_t v);
 
-#define BCMBT_POLICY_CONN_REQ 4u
-
 typedef struct bcmbt_policy {
     bcmbt_policy_mode mode;
     uint8_t passive_scan_allowed; /* user's B6a yes: passive LE scan may be enabled */
@@ -69,12 +68,19 @@ typedef struct bcmbt_policy {
     /* HCI command flow control (0.0.10.0): last Num_HCI_Command_Packets from the
      * controller and the commands admitted to it since; a refusal echoes the difference */
     uint8_t ncmd_last, sent_since;
-    /* pending Connection Requests (0.0.10.0): address and Link_Type, memory only */
-    uint8_t conn_next;
-    uint8_t conn_valid[BCMBT_POLICY_CONN_REQ], conn_type[BCMBT_POLICY_CONN_REQ];
-    uint8_t conn_addr[BCMBT_POLICY_CONN_REQ][6];
+    uint32_t ev_gen;              /* Command Complete/Status events seen (credit epochs) */
+    bcmbt_conn conn;              /* pending incoming connection requests (bcmbt_conn.h) */
 } bcmbt_policy;
 uint8_t bcmbt_policy_credit(const bcmbt_policy *p);
+/* Credit epoch of an admitted command: take it under the same lock as bcmbt_policy_check,
+ * and pass it to bcmbt_policy_send_failed when the admitted command never reached the
+ * controller (ring full, device stopped): the command is un-counted unless a controller
+ * credit event has arrived since, which already excluded it (0.0.11.0, re-review 1a). */
+uint32_t bcmbt_policy_credit_epoch(const bcmbt_policy *p);
+void bcmbt_policy_send_failed(bcmbt_policy *p, uint32_t epoch);
+/* Power loss / D0Exit: no request is pending any more and the controller is re-set up:
+ * pending-connection table cleared, credit back to the post-setup 1. */
+void bcmbt_policy_power_reset(bcmbt_policy *p);
 
 /* Rule of an allow-list entry. */
 enum {

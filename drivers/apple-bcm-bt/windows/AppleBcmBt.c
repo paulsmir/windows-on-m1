@@ -39,7 +39,7 @@
 #include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.10.0"
+#define BT_VERSION_STR L"0.0.11.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -99,7 +99,8 @@ typedef struct BT_DEV {
     BOOLEAN BarWritesAllowed;  /* posted-write gate passed (bcmbt_bar_posted_ok) */
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
-    volatile LONG RefusalDropped;  /* refusal decided but EvFifo full: WRITE_HCI failed, not logged */
+    volatile LONG RefusalDropped;
+    volatile LONG CmdSendFailed;   /* admitted command, BtSend failed: credit given back (0.0.11.0) */  /* refusal decided but EvFifo full: WRITE_HCI failed, not logged */
     ULONG LogHash, LogRuns, LogWrites, LogSkips;   /* receipt writer: change detection (work item) */
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
@@ -1334,6 +1335,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
     case IOCTL_BTHX_WRITE_HCI: {
         UCHAR cmdCopy[3 + 255];   /* largest HCI command: header + 255 parameter bytes */
         UCHAR type = 0;
+        uint32_t epoch = 0;       /* credit epoch of an admitted command (0.0.11.0) */
         const uint8_t *pkt = NULL;
         uint32_t len = 0;
         if (!in || !out || OutLen < sizeof(ULONG) ||
@@ -1369,6 +1371,7 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
                     InterlockedIncrement(&ctx->RefusalDropped);
                 }
             } else if (pc == 1) {
+                epoch = bcmbt_policy_credit_epoch(&ctx->Policy);
                 bcmbt_cmdlog_sent(&ctx->CmdLog, bcmbt_get16(pkt));
             }
             WdfSpinLockRelease(ctx->Lock);
@@ -1392,6 +1395,14 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
             info = sizeof(ULONG);
         } else {
             InterlockedIncrement(&ctx->TxFull);
+            if (type == BTHX_TYPE_COMMAND) {
+                /* 0.0.11.0 (re-review 1a): the controller never got it, so it holds no
+                 * credit; without this the next refusal would report 0 and stall the stack */
+                WdfSpinLockAcquire(ctx->Lock);
+                bcmbt_policy_send_failed(&ctx->Policy, epoch);
+                WdfSpinLockRelease(ctx->Lock);
+                InterlockedIncrement(&ctx->CmdSendFailed);
+            }
         }
         break;
     }
@@ -1756,6 +1767,11 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
         if (ctx->Booted)
             BtWr(ctx, 0, BCMBT_BAR0_SLEEP_CONTROL, BCMBT_SLEEP_QUIESCE);
     }
+    /* 0.0.11.0: no request is pending across a power transition; credit back to post-setup */
+    WdfSpinLockAcquire(ctx->Lock);
+    bcmbt_policy_power_reset(&ctx->Policy);
+    WdfSpinLockRelease(ctx->Lock);
+    BtReceipt(Device, L"CmdSendFailed", (ULONG)ctx->CmdSendFailed);
     BtReceipt(Device, L"PollTicks", (ULONG)ctx->Ticks);
     BtReceipt(Device, L"NotReadyWrites", (ULONG)ctx->NotReady);
     BtReceipt(Device, L"RxBackpressure", (ULONG)ctx->Backpressure);

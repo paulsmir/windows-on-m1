@@ -101,6 +101,11 @@ class Package(unittest.TestCase):
         # the periodic receipt writer skips unchanged state; D0Exit forces
         self.assertIn("BtWriteCmdLog(BtGet(WdfWorkItemGetParentObject(Item)), FALSE)", src)
         self.assertIn("BtWriteCmdLog(ctx, TRUE)", src)
+        # 0.0.11.0 (re-review 1a): a failed send of an admitted command gives the credit back
+        self.assertRegex(w, r"TxFull\);\s*if \(type == BTHX_TYPE_COMMAND\) \{[^}]*bcmbt_policy_send_failed\(&ctx->Policy, epoch\)")
+        self.assertIn("bcmbt_policy_power_reset(&ctx->Policy)", src)
+        proj = (BT / "windows/AppleBcmBt.vcxproj").read_text()
+        self.assertIn("bcmbt_conn.c", proj)
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)

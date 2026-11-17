@@ -322,21 +322,15 @@ void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len)
     bcmbt_cmd_status s;
     if (!p || !ev)
         return;
-    /* Connection Request (0x04): BD_ADDR(6) CoD(3) Link_Type(1); remembered so that an
-     * Accept_Connection_Request is admitted for an ACL request only (finding 3) */
-    if (len == 12 && ev[0] == 0x04 && ev[1] == 10) {
-        uint32_t i = p->conn_next % BCMBT_POLICY_CONN_REQ;
-        memcpy(p->conn_addr[i], ev + 2, 6);
-        p->conn_type[i] = ev[11];
-        p->conn_valid[i] = 1;
-        p->conn_next = (uint8_t)(i + 1u);
+    /* Connection Request / (Synchronous) Connection Complete: pending-connection table */
+    if (bcmbt_conn_event(&p->conn, ev, len))
         return;
-    }
     if (bcmbt_hci_parse_cmd_event(ev, len, &s) != 1)
         return;
     /* every Command Complete/Status (opcode 0 included) carries the controller's credit */
     p->ncmd_last = s.ncmd;
     p->sent_since = 0;
+    p->ev_gen++;
     /* only a Command Complete carrying a status byte confirms; a Command Status can only
      * report a failure (it ends that pending command, the recorded type stays) */
     if (s.is_complete ? len < 6 : s.status == 0)
@@ -376,22 +370,6 @@ static int refuse(bcmbt_policy *p, uint16_t op, uint8_t *resp, size_t cap, size_
 {
     p->refused++;
     return synth(op, bcmbt_policy_credit(p), resp, cap, len) == 0 ? 0 : BCMBT_E_INVAL;
-}
-
-/* Accept_Connection_Request: admitted only for a remembered ACL Connection Request from
- * the same address; the entry is consumed.  Unknown address or SCO/eSCO -> refused. */
-static int accept_is_acl(bcmbt_policy *p, const uint8_t *pr, uint8_t plen)
-{
-    uint32_t i;
-    if (plen != 7)
-        return 0;
-    for (i = 0; i < BCMBT_POLICY_CONN_REQ; i++) {
-        if (p->conn_valid[i] && memcmp(p->conn_addr[i], pr, 6) == 0) {
-            p->conn_valid[i] = 0;
-            return p->conn_type[i] == 0x01;   /* Link_Type ACL */
-        }
-    }
-    return 0;
 }
 
 /* Set_Event_Filter: Filter_Type 0x02 (connection setup) only with Auto_Accept_Flag 0x01 (do
@@ -460,7 +438,7 @@ static int check_inner(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     case BCMBT_ALLOW_EVENT_FILTER:
         return event_filter_ok(pr, plen) ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_ACCEPT_ACL:
-        return accept_is_acl(p, pr, plen) ? 1 : refuse(p, op, resp, cap, resp_len);
+        return (plen == 7 && bcmbt_conn_accept_ok(&p->conn, pr)) ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_SCAN_OFF:
         /* 0 = no scan; PAIRING also 2 = page scan only (connectable, not discoverable) */
         return (plen == 1 && (pr[0] == 0 || (p->mode == BCMBT_POLICY_PAIRING && pr[0] == 2)))
@@ -485,7 +463,35 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
                        uint8_t *resp, size_t cap, size_t *resp_len)
 {
     int r = check_inner(p, cmd, len, resp, cap, resp_len);
-    if (r == 1 && p->sent_since != 0xffu)
+    if (r != 1)
+        return r;
+    if (p->sent_since != 0xffu)
         p->sent_since++;   /* one more command holding a controller credit */
+    /* admitted commands that end a pending connection request or all of them */
+    if (bcmbt_get16(cmd) == OP(0x01, 0x000A) && len == 10)
+        bcmbt_conn_clear(&p->conn, cmd + 3);
+    else if (bcmbt_get16(cmd) == OP(0x03, 0x0003))
+        bcmbt_conn_clear_all(&p->conn);
     return r;
+}
+
+uint32_t bcmbt_policy_credit_epoch(const bcmbt_policy *p)
+{
+    return p->ev_gen;
+}
+
+void bcmbt_policy_send_failed(bcmbt_policy *p, uint32_t epoch)
+{
+    /* same epoch: sent_since still counts this command, take exactly it back; a newer
+     * credit event already reset the count without it */
+    if (epoch == p->ev_gen && p->sent_since != 0 && p->sent_since != 0xffu)
+        p->sent_since--;
+}
+
+void bcmbt_policy_power_reset(bcmbt_policy *p)
+{
+    bcmbt_conn_clear_all(&p->conn);
+    p->ncmd_last = 1;
+    p->sent_since = 0;
+    p->ev_gen++;
 }
