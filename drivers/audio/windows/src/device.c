@@ -158,17 +158,24 @@ NTSTATUS AaEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previou
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
+    AaI2cTraceReset(ctx);
+    ctx->DevId = 0;
+    AaD0Receipt(ctx, 400, ctx->ResourcesValid ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY);
     if (!ctx->ResourcesValid)
         return STATUS_DEVICE_NOT_READY;
     status = AaI2cInit(ctx);
+    AaD0Receipt(ctx, 401, status);
     if (!NT_SUCCESS(status))
         return status;
     ctx->CodecPage = 0xff;
     /* Model D0_ENTRY: probe (identity, init, mixer mute, jack), DART back over the
      * kept tables, re-map, re-prepare what ACX holds.  Never a START here: the
      * DMA interrupt is connected only after this callback returns. */
+    AaD0Receipt(ctx, 402, STATUS_SUCCESS);
     status = AaModelSubmit(ctx, AA_ME_D0_ENTRY, AA_RT_RENDER, 0);
     AaJackPollStart(ctx);
+    if (NT_SUCCESS(status))
+        AaD0Receipt(ctx, 499, STATUS_SUCCESS); /* a failure keeps the failing step's receipt */
     return status;
 }
 

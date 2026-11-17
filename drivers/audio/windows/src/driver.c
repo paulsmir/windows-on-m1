@@ -113,3 +113,26 @@ VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status)
     (VOID)WdfRegistryAssignULong(key, &vStatus, (ULONG)Status);
     WdfRegistryClose(key);
 }
+
+VOID AaD0Receipt(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Step, _In_ NTSTATUS Status)
+{
+    DECLARE_CONST_UNICODE_STRING(vStep, L"D0Step");
+    DECLARE_CONST_UNICODE_STRING(vStatus, L"D0Status");
+    DECLARE_CONST_UNICODE_STRING(vRegsInit, L"I2cRegsInit");
+    DECLARE_CONST_UNICODE_STRING(vRegs, L"I2cRegs");
+    DECLARE_CONST_UNICODE_STRING(vTrace, L"I2cTrace");
+    DECLARE_CONST_UNICODE_STRING(vCount, L"I2cTraceCount");
+    DECLARE_CONST_UNICODE_STRING(vDevId, L"DevId");
+    WDFKEY key;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignULong(key, &vStep, Step);
+    (VOID)WdfRegistryAssignULong(key, &vStatus, (ULONG)Status);
+    (VOID)WdfRegistryAssignValue(key, Step == 401u ? &vRegsInit : &vRegs, REG_BINARY, sizeof(Ctx->I2cRegs),
+                                 Ctx->I2cRegs);
+    (VOID)WdfRegistryAssignValue(key, &vTrace, REG_BINARY, sizeof(Ctx->I2cTrace), Ctx->I2cTrace);
+    (VOID)WdfRegistryAssignULong(key, &vCount, Ctx->I2cTraceCount);
+    (VOID)WdfRegistryAssignULong(key, &vDevId, Ctx->DevId);
+    WdfRegistryClose(key);
+}

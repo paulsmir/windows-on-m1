@@ -11,7 +11,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.1.12.2
+DriverVer=11/17/2026,0.1.12.3
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -49,6 +49,8 @@ AddReg=AppleAudio_Service_AddReg
 ; Add-path receipts (apple_audio_device.h AaAddReceipt): 0/0 = DriverEntry not yet reached.
 HKR,Parameters,AddStep,0x00010001,0
 HKR,Parameters,AddStatus,0x00010001,0
+HKR,Parameters,D0Step,0x00010001,0
+HKR,Parameters,D0Status,0x00010001,0
 
 [AppleAudio_Install.NT.Interfaces]
 ; ACX: the reference string of each interface is the circuit name (AcxCircuitInitAssignName: "The CircuitName
