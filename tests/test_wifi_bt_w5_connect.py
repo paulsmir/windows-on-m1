@@ -968,7 +968,7 @@ class W5Connect(unittest.TestCase):
         self.assertLess(prep.index("InterlockedExchange(&ctx->FwDead, 0);"), prep.index("BcmClearReceipts(Device);"))
         self.assertLess(prep.index("BcmClearReceipts(Device);"), prep.index("BcmFwTrapPrevReceipts(Device);"))
         rec = body(BUS, "ULONG BcmBusFwTrapRecover(")
-        self.assertIn("bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now)", rec)
+        self.assertIn("bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now, sub ? 1u : 0u)", rec)
         self.assertIn("KeQueryInterruptTime()", rec)
         self.assertLess(rec.index("ZwFlushKey"), rec.index("WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);"))
         self.assertIn("WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);", rec)
@@ -1032,6 +1032,23 @@ class W5Connect(unittest.TestCase):
         rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
         self.assertLess(rel.index("bcm_release_needs_bme_off(&ctx->StopPlan"), rel.index("WdfObjectDelete(ctx->DataCb);"))
         self.assertLess(rel.index("bcm_release_needs_bme_off(&ctx->StopPlan"), rel.index("WdfObjectDelete(ctx->CommonBuffer);"))
+
+    def test_fw_trap_review_w1_w2_0158(self):
+        # 0.1.58.0 (review-wifi-fwtrap-0157 W1): no persisted budget -> never restart: a key that
+        # cannot be opened plans GIVE_UP, a failed budget write (or flush) turns RESTART into
+        # GIVE_UP; the reason is a receipt.  W2: an all-ones word in the trap record runs the gone
+        # check and a gone device keeps no record.
+        rec = body(BUS, "ULONG BcmBusFwTrapRecover(")
+        self.assertIn("budgetFail = 1;", rec)
+        self.assertIn("budgetFail = 2;", rec)
+        self.assertLess(rec.index("wrote = NT_SUCCESS(ZwFlushKey("), rec.index("action = bcm_fwrecover_commit(action, wrote ? 1u : 0u);"))
+        self.assertLess(rec.index("action = bcm_fwrecover_commit(action, wrote ? 1u : 0u);"),
+                        rec.index("WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);"))
+        self.assertIn('L"FwTrapBudgetFail"', rec)
+        self.assertIn("return NT_SUCCESS(WdfRegistryAssignULong(Key, &n, Value));", BUS)
+        dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertLess(dead.index("if (ones && BcmCheckGone(Ctx, 4)) {"), dead.index("Ctx->FwTrapRecValid = 1;"))
+        self.assertIn('L"FwTrapRecordGone"', dead)
 
 if __name__ == "__main__":
     unittest.main()

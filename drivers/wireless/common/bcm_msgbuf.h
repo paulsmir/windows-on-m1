@@ -461,6 +461,11 @@ typedef struct bcm_fwr_budget {
     uint32_t restarts;
     uint64_t first_t;
 } bcm_fwr_budget;
-uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now);
+/* 0.1.58.0 (review W1): store_ok 0 = the budget could not be read (key not opened): never
+ * RESTART, fail closed to GIVE_UP.  commit: a RESTART whose budget write failed becomes
+ * GIVE_UP, so no restart ever happens without its count persisted. */
+uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now,
+                            uint32_t store_ok);
+uint32_t bcm_fwrecover_commit(uint32_t action, uint32_t write_ok);
 
 #endif

@@ -767,10 +767,13 @@ int bcm_fw_trap_record_ok(uint32_t trap_addr, uint32_t tcm_len, uint32_t len)
     return trap_addr < tcm_len && len <= tcm_len - trap_addr;
 }
 
-uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now)
+uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window, bcm_fwr_budget *b, uint64_t now,
+                            uint32_t store_ok)
 {
     if (report_only)
         return BCM_FWR_REPORT_ONLY;
+    if (!store_ok)
+        return BCM_FWR_GIVE_UP;                  /* W1: no persisted budget, never restart */
     if (b->restarts && (now < b->first_t || now - b->first_t > window))
         b->restarts = 0;                         /* an earlier boot or an old incident */
     if (b->restarts >= max)
@@ -804,4 +807,9 @@ uint32_t bcm_hosttrap_word_flags(uint32_t word)
 int bcm_release_needs_bme_off(const bcm_stop_plan *p, int fw_started)
 {
     return fw_started && !p->reset && !p->bme_off;
+}
+
+uint32_t bcm_fwrecover_commit(uint32_t action, uint32_t write_ok)
+{
+    return action == BCM_FWR_RESTART && !write_ok ? BCM_FWR_GIVE_UP : action;
 }

@@ -4375,10 +4375,20 @@ static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"FwTrapHostWord", Ctx->FwHealth.hostword);   /* 0.1.57.0 */
     if (bcm_fw_trap_record_ok(addr, Ctx->TcmLength > 0xffffffffu ? 0xffffffffu : (uint32_t)Ctx->TcmLength,
                               (uint32_t)sizeof(Ctx->FwTrapRec))) {
-        for (k = 0; k < RTL_NUMBER_OF(Ctx->FwTrapRec); k++)
+        BOOLEAN ones = FALSE;
+        for (k = 0; k < RTL_NUMBER_OF(Ctx->FwTrapRec); k++) {
             Ctx->FwTrapRec[k] = BcmTcmRd32(Ctx, addr + 4u * k);
-        Ctx->FwTrapRecValid = 1;
-        BcmWriteReceiptBinary(Device, L"FwTrapRecord", Ctx->FwTrapRec, (ULONG)sizeof(Ctx->FwTrapRec));
+            if (Ctx->FwTrapRec[k] == 0xffffffffu)
+                ones = TRUE;
+        }
+        /* 0.1.58.0 (review W2): an all-ones word may be a device that went away during the
+         * read: the gone check (two shared-flag reads) decides; a gone device keeps no record */
+        if (ones && BcmCheckGone(Ctx, 4)) {
+            BcmWriteReceipt(Device, L"FwTrapRecordGone", 1);
+        } else {
+            Ctx->FwTrapRecValid = 1;
+            BcmWriteReceiptBinary(Device, L"FwTrapRecord", Ctx->FwTrapRec, (ULONG)sizeof(Ctx->FwTrapRec));
+        }
     }
 }
 
@@ -4417,11 +4427,11 @@ static ULONG BcmKeyULong(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Absent)
     return NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)) ? v : Absent;
 }
 
-static VOID BcmKeySetULong(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value)
+static BOOLEAN BcmKeySetULong(_In_ WDFKEY Key, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     UNICODE_STRING n;
     RtlInitUnicodeString(&n, Name);
-    (VOID)WdfRegistryAssignULong(Key, &n, Value);
+    return NT_SUCCESS(WdfRegistryAssignULong(Key, &n, Value));   /* 0.1.58.0 (W1): checked */
 }
 
 /* the console tail receipt (local text, never leaves the guest) is copied into the volatile
@@ -4452,6 +4462,8 @@ ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     WDFKEY sub = NULL;
     bcm_fwr_budget b;
     ULONG action, reportOnly, max;
+    ULONG budgetFail = 0;                         /* 0.1.58.0 (W1): 1 key not opened, 2 write failed */
+    BOOLEAN wrote = FALSE;
     ULONGLONG now = KeQueryInterruptTime();       /* since boot: a new boot never matches */
     reportOnly = BcmParamDword(WdfDeviceGetDriver(Device), L"FwTrapReportOnly", 1);
     max = BcmParamDwordOr(WdfDeviceGetDriver(Device), L"FwTrapRestartMax", 10, 3);   /* 3 per 30 min */
@@ -4459,17 +4471,26 @@ ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     if (NT_SUCCESS(BcmFwTrapKey(Device, TRUE, &sub))) {
         b.restarts = BcmKeyULong(sub, L"Restarts", 0);
         b.first_t = ((ULONGLONG)BcmKeyULong(sub, L"FirstTHi", 0) << 32) | BcmKeyULong(sub, L"FirstTLo", 0);
+    } else {
+        sub = NULL;
+        budgetFail = 1;
     }
-    action = bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now);
+    action = bcm_fwrecover_plan(reportOnly, max, BCM_FWTRAP_WINDOW, &b, now, sub ? 1u : 0u);
     if (sub) {
-        BcmKeySetULong(sub, L"Restarts", b.restarts);
-        BcmKeySetULong(sub, L"FirstTLo", (ULONG)(b.first_t & 0xffffffffu));
-        BcmKeySetULong(sub, L"FirstTHi", (ULONG)(b.first_t >> 32));
-        BcmKeySetULong(sub, L"Traps", BcmKeyULong(sub, L"Traps", 0) + 1u);
-        BcmKeySetULong(sub, L"LastAddr", Ctx->FwHealth.trap_addr);
-        BcmKeySetULong(sub, L"LastSource", Ctx->FwHealth.source);
-        BcmKeySetULong(sub, L"LastAtMs", Ctx->FwHealth.at_ms);
-        BcmKeySetULong(sub, L"LastAction", action);
+        wrote = BcmKeySetULong(sub, L"Restarts", b.restarts);
+        wrote = BcmKeySetULong(sub, L"FirstTLo", (ULONG)(b.first_t & 0xffffffffu)) && wrote;
+        wrote = BcmKeySetULong(sub, L"FirstTHi", (ULONG)(b.first_t >> 32)) && wrote;
+        if (wrote && action == BCM_FWR_RESTART)
+            wrote = NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(sub)));   /* persisted before the restart */
+        if (!wrote)
+            budgetFail = 2;
+        action = bcm_fwrecover_commit(action, wrote ? 1u : 0u);
+        (VOID)BcmKeySetULong(sub, L"Traps", BcmKeyULong(sub, L"Traps", 0) + 1u);
+        (VOID)BcmKeySetULong(sub, L"LastAddr", Ctx->FwHealth.trap_addr);
+        (VOID)BcmKeySetULong(sub, L"LastSource", Ctx->FwHealth.source);
+        (VOID)BcmKeySetULong(sub, L"LastAtMs", Ctx->FwHealth.at_ms);
+        (VOID)BcmKeySetULong(sub, L"LastAction", action);
+        (VOID)BcmKeySetULong(sub, L"LastBudgetFail", budgetFail);
         if (Ctx->FwTrapRecValid) {
             UNICODE_STRING n;
             RtlInitUnicodeString(&n, L"LastRecord");
@@ -4480,6 +4501,7 @@ ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         WdfRegistryClose(sub);
     }
     BcmWriteReceipt(Device, L"FwTrapAction", action);
+    BcmWriteReceipt(Device, L"FwTrapBudgetFail", budgetFail);   /* 0.1.58.0 (W1) */
     BcmWriteReceipt(Device, L"FwTrapRestarts", b.restarts);
     BcmWriteReceipt(Device, L"FwTrapReportOnly", reportOnly);
     if (action == BCM_FWR_RESTART)

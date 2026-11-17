@@ -281,21 +281,21 @@ static void test_fwhealth(void)
     assert(bcm_fwhealth_tick5(&h, 0x400u, 2, 600) == BCM_FWH_FWHALT && h.trap_addr == 0x400u);
     /* recovery: report-only key never touches the budget */
     memset(&b, 0, sizeof(b));
-    assert(bcm_fwrecover_plan(1, 3, 1800 * s, &b, 100 * s) == BCM_FWR_REPORT_ONLY);
+    assert(bcm_fwrecover_plan(1, 3, 1800 * s, &b, 100 * s, 1) == BCM_FWR_REPORT_ONLY);
     assert(b.restarts == 0);
     /* three restarts inside the window, then give up */
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 100 * s) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 100 * s);
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 160 * s) == BCM_FWR_RESTART && b.restarts == 2);
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 220 * s) == BCM_FWR_RESTART && b.restarts == 3);
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 280 * s) == BCM_FWR_GIVE_UP && b.restarts == 3);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 100 * s, 1) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 100 * s);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 160 * s, 1) == BCM_FWR_RESTART && b.restarts == 2);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 220 * s, 1) == BCM_FWR_RESTART && b.restarts == 3);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 280 * s, 1) == BCM_FWR_GIVE_UP && b.restarts == 3);
     /* a trap after the window is a new incident */
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 2000 * s) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 2000 * s);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 2000 * s, 1) == BCM_FWR_RESTART && b.restarts == 1 && b.first_t == 2000 * s);
     /* a clock behind the record (new boot whose volatile key survived) restarts the count */
     b.restarts = 3; b.first_t = 5000 * s;
-    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 10 * s) == BCM_FWR_RESTART && b.restarts == 1);
+    assert(bcm_fwrecover_plan(0, 3, 1800 * s, &b, 10 * s, 1) == BCM_FWR_RESTART && b.restarts == 1);
     /* max 0 = never restart */
     memset(&b, 0, sizeof(b));
-    assert(bcm_fwrecover_plan(0, 0, 1800 * s, &b, 10 * s) == BCM_FWR_GIVE_UP);
+    assert(bcm_fwrecover_plan(0, 0, 1800 * s, &b, 10 * s, 1) == BCM_FWR_GIVE_UP);
     /* trap record window inside TCM only */
     assert(bcm_fw_trap_record_ok(0x517eb8u, 0x800000u, 0x60u));
     assert(!bcm_fw_trap_record_ok(0x7fffd0u, 0x800000u, 0x60u));
@@ -360,7 +360,9 @@ static void test_fwrecover_exhaustive(void)
 {
     const uint64_t s = 10000000ull, W = 1800ull * s;
     static const uint64_t ft[3] = {0ull, 100ull, 2000ull}, nw[5] = {50ull, 100ull, 1000ull, 1901ull, 3000ull};
-    uint32_t ro, mx, rs, i, j, total = 0;
+    uint32_t ro, mx, rs, i, j, so, wo, total = 0;
+    for (so = 0; so < 2; so++)
+    for (wo = 0; wo < 2; wo++)
     for (ro = 0; ro < 2; ro++)
         for (mx = 0; mx <= 4; mx++)
             for (rs = 0; rs <= 5; rs++)
@@ -374,6 +376,8 @@ static void test_fwrecover_exhaustive(void)
                         e = b;
                         if (ro) {
                             ea = BCM_FWR_REPORT_ONLY;
+                        } else if (!so) {
+                            ea = BCM_FWR_GIVE_UP;          /* 0.1.58.0 (W1): no budget store, never restart */
                         } else {
                             if (e.restarts && (now < e.first_t || now - e.first_t > W))
                                 e.restarts = 0;
@@ -386,15 +390,19 @@ static void test_fwrecover_exhaustive(void)
                                 ea = BCM_FWR_RESTART;
                             }
                         }
-                        a = bcm_fwrecover_plan(ro, mx, W, &b, now);
+                        a = bcm_fwrecover_plan(ro, mx, W, &b, now, so);
                         assert(a == ea && b.restarts == e.restarts && b.first_t == e.first_t);
+                        /* 0.1.58.0 (W1): a budget that could not be written never restarts */
+                        assert(bcm_fwrecover_commit(a, wo) == (a == BCM_FWR_RESTART && !wo ? BCM_FWR_GIVE_UP : a));
+                        if (!so || (a == BCM_FWR_RESTART && !wo))
+                            assert(bcm_fwrecover_commit(a, wo) != BCM_FWR_RESTART);
                         if (a == BCM_FWR_RESTART)
                             assert(b.restarts >= 1 && b.restarts <= mx);
                         if (ro)
                             assert(b.restarts == rs);           /* report-only never spends budget */
                         total++;
                     }
-    assert(total == 2u * 5u * 6u * 3u * 5u);
+    assert(total == 2u * 2u * 2u * 5u * 6u * 3u * 5u);
 }
 
 int main(void)
