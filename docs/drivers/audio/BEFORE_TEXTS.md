@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 14, 2026-11-17, NOT yet run)
+# Audio — preregistered run sheets (rev 15, 2026-11-17, NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -16,7 +16,7 @@ driver's first I2C or DART access would hit unmapped or unpowered MMIO.
 
 | # | Sheet | The one variable (vs the previous sheet) | Boots | Pavel at the machine |
 |---|---|---|---|---|
-| 1 | AUDIO-A0 rev 4 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
+| 1 | AUDIO-A0 rev 5 | none (read-only proxy script; must PASS and be read by the architect before M0) | 0 (at `Running proxy`) | no |
 | 2 | AUDIO-M0 | m1n1 dcf1b9b8 -> M0 `audiosdz` 8db52c08 (flag APPLE_AUDIO_SDZ_GUARD) | 1 | no |
 | 3 | AUDIO-A1 | m1n1 M0 -> A1 `audioplat` c46cdc0f (+ flag APPLE_AUDIO_PLATFORM; routes 626->963, 630->964) | 1 | no |
 | 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | no |
@@ -57,7 +57,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 
 ---
 
-## AUDIO-A0 rev 4 — read-only proof of every constant M0/A1 write
+## AUDIO-A0 rev 5 — read-only proof of every constant M0/A1 write
 - WHY THIS HYPOTHESIS:
   - (1) M0/A1 write without looking: the SDZ pin, the codec reset pin, six MMIO ranges, the mux
     block, two AIC routes and four nodes' power gates;
@@ -66,7 +66,10 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
     phandle (the live ADMAC names the mapper, 145) and its collect() would have raised
     KeyError on `dt["/"]` and compared `/device-tree/...` paths; **EXP2620 ran rev 2 and it died
     there** (tool error, no verdict); rev 3 also misread the live 8-byte I2C `reg` (adt.py
-    decodes `<addr, 0x9c4>` as one Int64ul), found by the rev 4 dry run through the real adt.py;
+    decodes `<addr, 0x9c4>` as one Int64ul), found by the rev 4 dry run through the real adt.py
+    and confirmed on the bench by **EXP2622 (rev 3: A0_MISMATCHES 4, all four from the I2C
+    address)**; rev 5 decodes the reg by its cell layout (16 bytes = 4 cells; bus #size-cells 3
+    -> one address cell; cells [addr, 0x9c4, 0, 0]) and records raw reg and cells per child;
   - (3) the offline J313 ADT dump (EXP2417) already shows `function-reset` = GPIO 181 on the left
     amp (none on the right) and nub GPIO 11 on the codec. A0 confirms this on the machine that
     will run M0.
@@ -101,8 +104,10 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   The receipt records every amp/codec function property, interrupt and gate PS value.
 - Expected: `A0_MISMATCHES 0`, `A0_RECEIPT <path> sha256 <h>`, `A0_DONE`.
 - Failure: any mismatch -> no M0. Fix the contract, regenerate, rebuild m1n1/Mu, and re-run A0.
-- Host tests: tests/test_audio_a0_inventory.py (15), including the --offline-adt run of the
-  tool's entry point over the recorded EXP2417 blob through the real adt.py (07b5456de fails it). A fixture with every property missing or
+- Host tests: tests/test_audio_a0_inventory.py (17): the EXP2622 receipt reproduces its four
+  mismatches; the live-shaped tree (reg exactly as adt.py hands it over) fails on rev 3
+  (07b5456de) and passes on rev 5; the --offline-adt run of the tool's entry point over the
+  recorded EXP2417 blob through the real adt.py checks the decoded cells. A fixture with every property missing or
   wrong fails; the rules pass on the values extracted from the live J313 ADT; collect() runs on an
   adt.py-shaped tree behind a LazyADT with a proxy that can only read (rev 2's collect() fails
   there with KeyError ''); no audio tool imports m1n1.setup.
@@ -111,7 +116,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) both amps share SDZ = AP GPIO 181 (DT); (2) the protection design needs a guard below
   Windows (DESIGN.md 4.2); (3) M0 is inert otherwise: one plan action. Host test; the macho equals
   the integration audiosdz build except for the version tag.
-- Precondition: A0 rev 4 passed and the architect has read its receipt.
+- Precondition: A0 rev 5 passed and the architect has read its receipt.
 - Variable: m1n1 dcf1b9b8 -> 8db52c08 (APPLE_AUDIO_SDZ_GUARD=1). Mu fd94b781; no package.
 - Expected:
   - full.log `HV: audio platform flags=1 actions=1 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x<before>->0x<after>`
