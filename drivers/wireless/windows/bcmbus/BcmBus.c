@@ -424,6 +424,7 @@ static VOID BcmTcmZero(_In_ PBCM_BUS Ctx, _In_ ULONG From, _In_ ULONG To)
         if (a >= From)
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + a), 0);
 }
+static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx);   /* 0.1.45.0, defined with BcmEscanKeys */
 static ULONG BcmTcmRd32(_In_ PBCM_BUS Ctx, _In_ ULONG Off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + Off));
@@ -1170,7 +1171,6 @@ static VOID BcmRingStatus(_In_ PBCM_BUS Ctx, _In_ const bcm_mb_completion *D)
 /* 0.1.27.0: every parsed firmware event by type (BCM_EV_HIST - 1 = that type or above) */
 static int bcm_event_is_link_set(uint32_t t);
 static ULONG BcmTraceMs(_In_ PBCM_BUS Ctx);
-static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx);   /* 0.1.45.0, defined with BcmEscanKeys */
 
 static VOID BcmEvHist(_In_ PBCM_BUS Ctx, _In_ ULONG Type)
 {
