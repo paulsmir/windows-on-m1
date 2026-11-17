@@ -1500,3 +1500,26 @@ As before, with 0.0.18.0 and `persist --version 0.0.18.0` (plus `--clear-at-shut
 - **Guest scripts:** they may toggle the radio and start tests unattended.
 - **Unchanged:** the order of work, P1 before P2.
 - **Still attended:** the mouse click in P2.  Only the person can wake the mouse.
+
+---
+
+## 0.0.19.0 — re-review GO + N1 fixed (supersedes the 0.0.18.0 package; 0.0.18.0 was never staged)
+
+**Package** (driver commit ef342e038, stager 666a9ad2f, builder r24 `btbt-20261117T213357Z-r24`, RC 0, 0 errors, C6385 ×2):
+
+| | Path | sys | inf | cat |
+|---|---|---|---|---|
+| unsigned | `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.19.0-ef342e038/` | `caff0a69936ebbe2c9550dd1060ba2588b8d6007c8c2db01290b92f72c64c9a8` | `f172aa46710317b8fb353b462acdefb06fea6d750d473f3a8c872a1d298af720` | `f12039f824061ecd906aaac12d8ad2e24542be81123d3ce662e88df61d87dee5` |
+| signed (35F48BAE) | `.local/experiments/BTBCM-B130-ef342e038-signed/` | `11a2dc9f62c896d2a35e305a9b3133551e7fe4242ac408b3fce2dbfeb3f237fe` | as above | `b19cdb2977de41acc4056b45838e866f44fc59c5a138eb90bb849f445fcf8c75` |
+
+The only behaviour change against 0.0.18.0 is N1: D0Exit stops the chip before it writes the orderly exit.  One-shot mode is unchanged.
+
+**P1 / P2:**
+- The steps, expected values and failure criteria of the 0.0.18.0 section apply unchanged, with `persist --version 0.0.19.0`.
+- Step 1 (one orderly restart, B4 measurement) is attended.
+- **The unattended series may follow after step 1 says orderly (PrevExit 3).**  N1 is fixed in this package.
+- P2 (tier 3, mouse): after P1 PASS on 0.0.19.0, per the owner's R2 decision.
+
+**Notes from the re-review:**
+- A `SkipNextStart` set while the system sleeps applies at the resume (a re-decision), not at the next boot.
+- A Fast Startup "Shut down" counts one bad boot at the next cold boot.  Use `shutdown /r` on the bench.

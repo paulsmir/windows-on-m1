@@ -382,3 +382,15 @@ function and to M2–M5 chips, whose rows are in the chip table.
   2. P1, tier-1 persistent;
   3. P2, tier 3 with the mouse.
 - **Gate:** tier and persistence stay independent in code.  The P2 gate is now "P1 PASS on the same package and the re-review passed", no longer "Pavel's yes".
+
+## 15. Re-review of 0.0.18.0 (drv-usb) and N1 → 0.0.19.0
+
+- **Verdict:** `review-bt-persistent-start-0.0.18.0.md` (shared notes).  B1, B2, B3, B5 and B6 FIXED; B4 answered.  GO for the attended P1 step 1.
+- **N1 (CONFIRMED, fixed in ef342e038 = 0.0.19.0).**  `BtD0Exit` wrote the orderly exit before the chip stop.
+  - **Risk:** a stop that stalls (EXP2579 class) would have left the boot marked orderly and hung every following shutdown, uncounted.  m1n1's RST-1 watchdog is only armed on the PSCI reset path.
+  - **Fix:** D0Exit stops the chip first (BME off + FLR, or the quiesce write) and writes the exit afterwards.  This is the same order as `BtWdmShutdown`.
+  - **Walk:** D0Exit is now modelled as two driver steps (chip stop, then exit write), with outcome o14 = a hang in the chip stop.  The walk is GREEN, and RED on the 0.0.18.0 order (`o14 o14 o14`), checked in `start_walk_red_v017.sh`.
+- **Reviewer's notes, no change:**
+  - A `same_boot` resume re-decision also consumes a pending SkipNextStart/ResetFailures.  A skip set while the system sleeps therefore applies at the resume.
+  - Fast Startup's "Shut down" is a hibernate and never ends the live period, so the next cold boot counts one bad boot.  This cannot quarantine on its own (K = 2).  The bench uses `shutdown /r`, which is not affected.
+  - The 0.0.17.0 value names are no longer read.
