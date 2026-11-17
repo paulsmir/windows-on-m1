@@ -523,7 +523,7 @@ class AppleAudioD0ReceiptTests(unittest.TestCase):
         for step in ("410", "411", "412", "413", "420", "421", "422", "423"):
             self.assertIn("AaD0Receipt(Ctx, " + step, probe)
         i2c = (WIN / "src" / "i2c.c").read_text()
-        self.assertIn("AA_I2C_REG_REV_DIAG 0x28u", i2c)
+        self.assertIn("READ_REGISTER_ULONG(I2cReg(Ctx, AA_I2C_REG_REV))", i2c)
         self.assertEqual(i2c.count("I2cWaitDone(Ctx, t)"), 2)
         inf = (WIN / "AppleAudio.inf").read_text()
         self.assertIn("HKR,Parameters,D0Step,0x00010001,0", inf)
