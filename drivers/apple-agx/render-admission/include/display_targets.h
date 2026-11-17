@@ -1,0 +1,133 @@
+#ifndef APPLE_AGX_DISPLAY_TARGETS_H
+#define APPLE_AGX_DISPLAY_TARGETS_H
+
+/* TBX-S2a: display targets as data (docs/drivers/tb-extdisplay/
+ * KMD_SECOND_TARGET.md on the TBX line).  Pure: neutral integers only, no
+ * Windows header, so it compiles in the kernel (MSVC /W4 /WX) and in the
+ * host test tests/display_targets_test.c.
+ *
+ * Classification (AGENTS.md "Keep display-only and full WDDM contracts
+ * separate"): FULL GRAPHICS.  The AppleAgx KMD is a full WDDM 3.x driver;
+ * per-target presentation is the flip path (DxgkDdiSetVidPnSourceAddress /
+ * ...WithMultiPlaneOverlay3 on the source a target is committed to) and
+ * vsync is DXGK_INTERRUPT_CRTC_VSYNC with VidPnTargetId (d3dkmddi.h
+ * DXGKARGCB_NOTIFY_INTERRUPT_DATA.CrtcVsync.VidPnTargetId).  The
+ * DISPLAY_ONLY path (DxgkDdiPresentDisplayOnly, KMDOD) does not apply.
+ * Child status / descriptor / hot-plug (DXGK_CHILD_DESCRIPTOR,
+ * DXGK_CHILD_STATUS, DXGK_DEVICE_DESCRIPTOR, DXGKCB_INDICATE_CHILD_STATUS
+ * at <= DISPATCH_LEVEL, dispmprt.h) are common to both models.
+ *
+ * Default = today: with the switch (Wom1ExternalDisplays) off, or one broker
+ * instance, there is one source, one child (internal panel, ChildUid 0) and
+ * only the path 0 -> 0. */
+
+#define ADMISSION_DISPLAY_TARGETS_MAX 4u
+#define ADMISSION_DISPLAY_MODES_MAX 32u
+#define ADMISSION_DISPLAY_EDID_BLOCK 128u
+
+typedef enum _ADMISSION_DISPLAY_OUTPUT {
+  AdmissionDisplayOutputInternal = 0,           /* D3DKMDT_VOT_INTERNAL */
+  AdmissionDisplayOutputDisplayPortExternal = 1 /* D3DKMDT_VOT_DISPLAYPORT_EXTERNAL */
+} ADMISSION_DISPLAY_OUTPUT;
+
+typedef struct _ADMISSION_DISPLAY_MODE {
+  unsigned int Width;
+  unsigned int Height;
+  unsigned int RefreshMilliHz;
+  unsigned int PixelClockKHz; /* 0 = unknown */
+  unsigned int HTotal;        /* 0 = unknown */
+  unsigned int VTotal;        /* 0 = unknown */
+  unsigned int Preferred;     /* 0 or 1 */
+} ADMISSION_DISPLAY_MODE;
+
+typedef struct _ADMISSION_DISPLAY_TARGET {
+  unsigned int Connected;
+  unsigned int ModeListSeq;
+  unsigned int ModeCount;
+  ADMISSION_DISPLAY_MODE Modes[ADMISSION_DISPLAY_MODES_MAX];
+  unsigned int Committed;
+  unsigned int Source;
+  ADMISSION_DISPLAY_MODE Mode;
+  unsigned int Visible;
+} ADMISSION_DISPLAY_TARGET;
+
+typedef struct _ADMISSION_DISPLAY_TARGETS {
+  unsigned int SwitchOn;  /* Wom1ExternalDisplays == 1 */
+  unsigned int Instances; /* broker display instances (1 = panel only) */
+  unsigned int Clone;     /* admit source 0 -> every target */
+  unsigned int Count;     /* sources == children == targets */
+  ADMISSION_DISPLAY_TARGET Target[ADMISSION_DISPLAY_TARGETS_MAX];
+} ADMISSION_DISPLAY_TARGETS;
+
+typedef struct _ADMISSION_DISPLAY_CHILD {
+  unsigned int ChildUid;
+  unsigned int AcpiUid;
+  ADMISSION_DISPLAY_OUTPUT Output;
+  unsigned int Instance; /* broker instance that scans this target */
+} ADMISSION_DISPLAY_CHILD;
+
+/* StartDevice: Count = 1 unless SwitchOn and Instances > 1 (capped). */
+void AdmissionDisplayTargetsInit(ADMISSION_DISPLAY_TARGETS *Targets, unsigned int SwitchOn,
+                                 unsigned int Instances, unsigned int Clone,
+                                 const ADMISSION_DISPLAY_MODE *PanelMode);
+/* QueryChildRelations entry Uid; 0 past Count.  Child 0 keeps today's
+ * descriptor (internal, HpdAwarenessInterruptible, AcpiUid 0). */
+unsigned int AdmissionDisplayTargetsChild(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                          unsigned int Uid, ADMISSION_DISPLAY_CHILD *Child);
+unsigned int AdmissionDisplayTargetsSourceOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                             unsigned int Source);
+unsigned int AdmissionDisplayTargetsTargetOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                             unsigned int Target);
+/* QueryChildStatus(StatusConnection). */
+unsigned int AdmissionDisplayTargetsConnected(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                              unsigned int Target);
+/* VidPN path admission: identity; 0 -> k with Clone; connected targets only. */
+unsigned int AdmissionDisplayTargetsPathOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                           unsigned int Source, unsigned int Target);
+/* Connector update of external target (>= 1): nonzero when the KMD must
+ * call DxgkCbIndicateChildStatus.  A disconnect or a new list drops the
+ * target's committed state. */
+unsigned int AdmissionDisplayTargetsConnector(ADMISSION_DISPLAY_TARGETS *Targets,
+                                              unsigned int Target, unsigned int Connected,
+                                              unsigned int ModeListSeq,
+                                              const ADMISSION_DISPLAY_MODE *Modes,
+                                              unsigned int Count);
+unsigned int AdmissionDisplayTargetsModeOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                           unsigned int Target, unsigned int Width,
+                                           unsigned int Height, unsigned int RefreshMilliHz);
+/* RecommendMonitorModes: a Preferred mode first, else the largest area,
+ * then the refresh nearest 60 Hz, then the earlier entry. */
+unsigned int AdmissionDisplayTargetsPreferred(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                              unsigned int Target,
+                                              ADMISSION_DISPLAY_MODE *Mode);
+unsigned int AdmissionDisplayTargetsCommit(ADMISSION_DISPLAY_TARGETS *Targets,
+                                           unsigned int Source, unsigned int Target,
+                                           const ADMISSION_DISPLAY_MODE *Mode);
+/* Targets a flip on Source goes to (bit mask). */
+unsigned int AdmissionDisplayTargetsPresentMask(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                                unsigned int Source);
+/* Vsync of broker instance -> VidPnTargetId (identity; 0 when unknown). */
+unsigned int AdmissionDisplayTargetsVsyncTarget(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                                unsigned int Instance);
+/* StopDeviceAndReleasePostDisplayOwnership: always the internal panel. */
+unsigned int AdmissionDisplayTargetsPostTarget(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                               unsigned int TargetId);
+
+/* EDID (VESA E-EDID 1.4 base block + CTA-861 extension blocks): detailed
+ * timing descriptors as modes; the first DTD of the base block is
+ * Preferred.  0 when the base block is not a valid EDID (header, checksum);
+ * extension blocks with a bad checksum are skipped.  Count <= Max. */
+unsigned int AdmissionDisplayEdidModes(const unsigned char *Edid, unsigned int Length,
+                                       ADMISSION_DISPLAY_MODE *Modes, unsigned int Max,
+                                       unsigned int *Count);
+
+/* The modes the target can use: EDID modes the pipe also offers (Width,
+ * Height equal, refresh within 0.5 %) and the link carries
+ * (W x H x Hz x WireBpp x 1.12 <= LinkKbps); with no EDID, the pipe's list
+ * filtered by the link.  Out keeps the EDID's Preferred flag. */
+unsigned int AdmissionDisplayModesMerge(const ADMISSION_DISPLAY_MODE *Edid, unsigned int EdidCount,
+                                        const ADMISSION_DISPLAY_MODE *Pipe, unsigned int PipeCount,
+                                        unsigned long long LinkKbps, unsigned int WireBpp,
+                                        ADMISSION_DISPLAY_MODE *Out, unsigned int Max);
+
+#endif
