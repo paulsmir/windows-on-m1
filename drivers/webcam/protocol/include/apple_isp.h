@@ -340,7 +340,10 @@ int aisp_dapf_plan(const struct aisp_dapf *d, struct aisp_dapf_write *w, uint32_
  * AISP_E_STATE: entry 0 differs; AISP_E_RANGE: an entry overlaps guest RAM. */
 int aisp_dapf_check_machine(const struct aisp_dapf *d, const struct aisp_machine *m);
 /* Read-back check of one slot after the plan ran: r0 (+0x00, low byte),
- * r4, start, end must equal the entry. */
+ * r4 and start must equal the entry; end must equal it apart from the low
+ * AISP_DAPF_END_IGNORED bits, which the hardware does not store (EXP2687).
+ * What is written is unchanged: the end exactly as the ADT gives it. */
+#define AISP_DAPF_END_IGNORED 0x3u
 bool aisp_dapf_slot_ok(const struct aisp_dapf_entry *e, uint32_t r0_word, uint32_t r4_word, uint64_t start,
                        uint64_t end);
 

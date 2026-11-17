@@ -1618,6 +1618,30 @@ static void test_dapf_idap(void)
         CHECK(w[i].offset >= d.base && w[i].offset < d.base + 0x4000); /* inside the one dapf page */
     CHECK(aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c000ull, 0x80152ffffull));
     CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0, 0, 0, 0)); /* E2d's read-back */
+    /* EXP2687 read-back: the END register keeps bits 63:2 only (0x...ffff
+     * reads 0x...fffc); START and r0/r4 read back exactly. */
+    CHECK(aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c000ull, 0x80152fffcull));
+    CHECK(aisp_dapf_slot_ok(&d.entry[1], 0x33, 1, 0xf00000000ull, 0xffffffffcull));
+    for (uint32_t i = 0; i < 16; i++)
+        CHECK(aisp_dapf_slot_ok(&d.entry[i], d.entry[i].r0, d.entry[i].r4, d.entry[i].start,
+                                d.entry[i].end & ~3ull));
+    /* Only the two low END bits are ignored: a 4-byte step, any START change,
+     * or r0/r4 still fails. */
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c000ull, 0x80152fff8ull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c000ull, 0x801530000ull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c001ull, 0x80152fffcull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x11, 1, 0x800b0c004ull, 0x80152fffcull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x31, 1, 0x800b0c000ull, 0x80152fffcull));
+    CHECK(!aisp_dapf_slot_ok(&d.entry[0], 0x11, 0, 0x800b0c000ull, 0x80152fffcull));
+    {
+        /* An entry whose END is not 3 mod 4 compares the same way. */
+        struct aisp_dapf_entry e = {0x200014000ull, 0x2000163fbull, 1, 0x31};
+        CHECK(aisp_dapf_slot_ok(&e, 0x31, 1, 0x200014000ull, 0x2000163f8ull));
+        CHECK(aisp_dapf_slot_ok(&e, 0x31, 1, 0x200014000ull, 0x2000163fbull));
+        CHECK(!aisp_dapf_slot_ok(&e, 0x31, 1, 0x200014000ull, 0x2000163f4ull));
+        struct aisp_dapf_entry one = {0x23bc3c000ull, 0x23bc3c003ull, 1, 0x31}; /* a single word */
+        CHECK(aisp_dapf_slot_ok(&one, 0x31, 1, 0x23bc3c000ull, 0x23bc3c000ull));
+    }
 
     /* Decode rejects tampering after count and a bad nibble. */
     uint8_t bad[TEST_MACHINE_IDAP_SIZE];
