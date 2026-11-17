@@ -487,6 +487,21 @@ static ULONG BcmFirmwareSet(_In_ WDFDRIVER Driver)
     return v;
 }
 
+/* 0.1.40.0: a small Parameters DWORD (0 when absent or above Max), read at device start */
+static ULONG BcmParamDword(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG v = 0;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return 0;
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) || v > Max)
+        v = 0;
+    WdfRegistryClose(key);
+    return v;
+}
+
 static NTSTATUS BcmParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WDFSTRING *Out)
 {
     WDFKEY key = NULL;
@@ -1242,7 +1257,7 @@ static ULONG BcmRxFillLocked(_In_ PBCM_BUS Ctx)
         Ctx->RxFreeTop--;
         bcm_mb_encode_rxbuf_post(Ctx->CbVa + bcm_mb_ring_write_slot(rp), rp->item_size, id, la,
                                  (uint16_t)(BCM_RX_BUF_LEN - BCM_RX_HEADROOM));
-        bcm_mb_ring_commit(rp, 1);
+        bcm_mb_ring_commit_item(rp, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         done++;
     }
     if (done) {
@@ -1396,6 +1411,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
         return;
     for (n = bcm_mb_ring_avail(r); n; n--) {
         bcm_mb_completion d;
+        (VOID)bcm_mb_ring_check_phase(r, Ctx->CbVa + bcm_mb_ring_read_slot(r));   /* 0.1.40.0 */
         bcm_mb_decode(Ctx->CbVa + bcm_mb_ring_read_slot(r), &d);
         if (d.msgtype == BCM_MSG_RX_CMPLT) {
             void *bufp = NULL;
@@ -1475,7 +1491,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                     Ctx->TxStatusHook(Ctx->DataHookCtx, pkt, flow, d.tx_status);
             }
         }
-        bcm_mb_ring_consume(r, 1);
+        bcm_mb_ring_consume_checked(r, 1);           /* 0.1.40.0: the expected phase flips at the wrap */
     }
     BcmIdxWr16(Ctx, r->r_idx_addr, (USHORT)r->r);
     if (completed) {
@@ -1528,7 +1544,7 @@ static NTSTATUS BcmFlowRequest(_In_ PBCM_BUS Ctx, _In_ BOOLEAN Create, _In_ USHO
                                   Ctx->Mac, Tid, Ctx->DataLa + BCM_DATA_FLOW_OFF + (ULONGLONG)Flow * BCM_DATA_FLOW_LEN);
     else
         bcm_mb_encode_flow_delete(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, IfIdx, Flow);
-    bcm_mb_ring_commit(cs, 1);
+    bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
     KeMemoryBarrier();
     BcmRingBell(Ctx, cs);
     KeReleaseSpinLock(&Ctx->CtrlLock, irql);
@@ -1557,6 +1573,9 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
             Ctx->Flows.f[flow].state = BCM_FLOW_FREE;
             flow = BCM_FLOW_INVALID;
         } else {
+            /* 0.1.40.0: init reset the phase to 1 (macOS: a recreated flow is a new ring object,
+             * SubmissionRing::initWithOwnerAndOptions sets phase 1) */
+            fr->hdr_mode = Ctx->HdrMode;
             RtlZeroMemory(Ctx->DataVa + fr->buf_off, BCM_DATA_FLOW_LEN);
             BcmIdxWr16(Ctx, fr->w_idx_addr, 0);   /* brcmf_commonring_config: w = r = 0 */
         }
@@ -1668,7 +1687,7 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     Ctx->TxEapol[Slot] = eapol ? (UCHAR)(0x80u | ekls) : 0;
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
-    bcm_mb_ring_commit(fr, 1);
+    bcm_mb_ring_commit_item(fr, Ctx->DataVa);   /* 0.1.40.0: header flags per ring */
     KeMemoryBarrier();
     BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
     BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
@@ -2169,6 +2188,24 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"RingStatusCount", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusN, 0, 0));
         BcmWriteReceipt(Device, L"RingStatusLast", (ULONG)InterlockedCompareExchange(&Ctx->RingStatusLast, 0, 0));
     }
+    {
+        /* 0.1.40.0: D2H phase mismatches (PHASE mode only), H2D wraps, and a firmware trap
+         * (shared-area trap address, FWHALT) with the console tail at its first sight */
+        ULONG mis = 0, wraps = 0, k2, trap = Ctx->SharedAddr ? BcmTcmRd32(Ctx, Ctx->SharedAddr + 4) : 0;
+        for (k2 = 0; k2 < BCM_RING_COUNT; k2++) {
+            if (k2 >= BCM_RING_H2D_COUNT)
+                mis += Ctx->Mb.ring[k2].phase_mismatch;
+            else
+                wraps += Ctx->Mb.ring[k2].wraps;
+        }
+        BcmWriteReceipt(Device, L"D2hPhaseMismatch", mis);
+        BcmWriteReceipt(Device, L"H2dRingWraps", wraps);
+        BcmWriteReceipt(Device, L"LiveShTrapAddr", trap);
+        if ((trap || Ctx->MbData.fwhalt) && !Ctx->TrapSeen) {
+            Ctx->TrapSeen = 1;
+            BcmConsoleTail(Device, Ctx, L"FwConsoleTrap");
+        }
+    }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
     BcmWriteReceipt(Device, L"LiveTxStatus", status);
@@ -2365,7 +2402,7 @@ static BOOLEAN BcmPostMbData(_In_ PBCM_BUS Ctx, _In_ ULONG Data)
     cs->r = BcmIdxRd16(Ctx, cs->r_idx_addr);
     if (cs->r < cs->max_item && bcm_mb_ring_space(cs)) {
         bcm_mb_encode_h2d_mb_data(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, Data);
-        bcm_mb_ring_commit(cs, 1);
+        bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         KeMemoryBarrier();
         BcmRingBell(Ctx, cs);
         ok = TRUE;
@@ -2393,6 +2430,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         cc->w = cc->r; /* bus noise: ignore */
     for (n = bcm_mb_ring_avail(cc); n; n--) {
         bcm_mb_completion d;
+        (VOID)bcm_mb_ring_check_phase(cc, ctx->CbVa + bcm_mb_ring_read_slot(cc));   /* 0.1.40.0 */
         bcm_mb_decode(ctx->CbVa + bcm_mb_ring_read_slot(cc), &d);
         InterlockedIncrement(&ctx->D2hItems);
         InterlockedIncrement(&ctx->CtrlTypeHist[d.msgtype < 31u ? d.msgtype : 31u]);   /* 0.1.27.0 */
@@ -2430,7 +2468,7 @@ BcmEvtDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
                 BcmRingStatus(ctx, &d);                          /* 0.1.30.0 */
             InterlockedIncrement(&ctx->OtherItems);
         }
-        bcm_mb_ring_consume(cc, 1);
+        bcm_mb_ring_consume_checked(cc, 1);          /* 0.1.40.0 */
     }
     BcmIdxWr16(ctx, cc->r_idx_addr, (USHORT)cc->r);
     if (InterlockedCompareExchange(&ctx->DataUp, 0, 0)) {
@@ -2554,7 +2592,7 @@ ULONG BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMa
                                ev ? 0x100u + k : 1u + k,
                                Ctx->CbLa + (ev ? Ctx->Mb.event_buf_off[k] : Ctx->Mb.ioctl_buf_off[k]),
                                (uint16_t)BCM_MB_CTRL_BUF_LEN);
-        bcm_mb_ring_commit(cs, 1);
+        bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         posted++;
         if (ev)
             evPosted |= 1u << k;
@@ -2611,7 +2649,7 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
     }
     bcm_mb_encode_ioctl(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, Cmd, trans,
                         (uint16_t)inLen, (uint16_t)Len, Ctx->CbLa + Ctx->Mb.ioctl_req_off);
-    bcm_mb_ring_commit(cs, 1);
+    bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
     KeMemoryBarrier();
     BcmRingBell(Ctx, cs);
     KeReleaseSpinLock(&Ctx->CtrlLock, irql);
@@ -3129,13 +3167,27 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         BcmWriteReceipt(Device, L"ScanLastActive", active ? 1u : 0u);
         /* 0.1.28.0 (EXP2563): an explicit chanspec list as brcmfmac always sends; the
          * "all channels" form (n = 0) only before the country is applied */
-        pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs);
+        /* 0.1.40.0: EscanParamsVer (macOS picks v3 by firmware interface version): the
+         * escan header version and the params body follow it; refused -> scan_ver form */
+        ULONG want = Ctx->EscanVerWant;
+        Ctx->EscanVerUsed = want ? want : ver;
+        pl = bcm_escan_build_list(prm, sizeof(prm), Ctx->EscanVerUsed, syncId, active ? 1 : 0, csl, ncs);
         Ctx->ScanListLast = ncs;
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
+        t0 = KeQueryPerformanceCounter(NULL);
+        BcmPhaseBegin(Ctx);                   /* 0.1.30.0 M1: only when the miniport armed it */
+        st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+        Ctx->EscanVerFw = st == STATUS_SUCCESS ? (ULONG)fw : (ULONG)st;
+        if (want && want != ver && (st != STATUS_SUCCESS || fw != 0)) {
+            Ctx->EscanVerUsed = ver;
+            pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs);
+            n = bcm_iovar_build(io, cap, "escan", prm, pl);
+            st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+        }
+        BcmWriteReceipt(Device, L"EscanVerWant", want);
+        BcmWriteReceipt(Device, L"EscanVerUsed", Ctx->EscanVerUsed);
+        BcmWriteReceipt(Device, L"EscanVerFw", Ctx->EscanVerFw);
     }
-    t0 = KeQueryPerformanceCounter(NULL);
-    BcmPhaseBegin(Ctx);                       /* 0.1.30.0 M1: only when the miniport armed it */
-    st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
     BcmStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
     if (st == STATUS_SUCCESS && fw == 0) {
         zeroWait.QuadPart = 0;
@@ -3274,9 +3326,25 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"MsgbufStatus", 2); /* unsupported version */
         return;
     }
+    {
+        /* 0.1.40.0 dialect (WIFI-T2-NEWER-DIALECT (a)): PhaseBits 1 = the macOS pair
+         * VALID_PHASE | TRAP_ON_BADPHASE with a phase in every H2D item; 2 = VALID_PHASE only
+         * (diagnostic, not the macOS contract); HdrFlagBit0 1 = header flags bit 0 only */
+        ULONG i2;
+        Ctx->PhaseBits = BcmParamDword(WdfDeviceGetDriver(Device), L"PhaseBits", 2);
+        Ctx->HdrBit0 = BcmParamDword(WdfDeviceGetDriver(Device), L"HdrFlagBit0", 1);
+        Ctx->HdrMode = Ctx->PhaseBits ? BCM_HDR_PHASE : Ctx->HdrBit0 ? BCM_HDR_BIT0 : BCM_HDR_NONE;
+        for (i2 = 0; i2 < BCM_RING_COUNT; i2++)
+            Ctx->Mb.ring[i2].hdr_mode = Ctx->HdrMode;
+        BcmWriteReceipt(Device, L"PhaseBits", Ctx->PhaseBits);
+        BcmWriteReceipt(Device, L"HdrFlagBit0", Ctx->HdrBit0);
+        BcmWriteReceipt(Device, L"HdrMode", Ctx->HdrMode);
+    }
     if (ver >= 6) {
+        ULONG hc = bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits);
         BcmWriteReceipt(Device, L"ShFlags2", BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2));
-        BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, bcm_mb_host_cap(Ctx->ShFlags));
+        BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);
+        BcmWriteReceipt(Device, L"HostCapWritten", hc);
         BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP2, 0);
     }
 
@@ -3412,7 +3480,7 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         ULONG off = ev ? Ctx->Mb.event_buf_off[i - BCM_MB_POSTED_IOCTL] : Ctx->Mb.ioctl_buf_off[i];
         bcm_mb_encode_buf_post(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, ev,
                                ev ? 0x100u + i : 1u + i, Ctx->CbLa + off, (uint16_t)BCM_MB_CTRL_BUF_LEN);
-        bcm_mb_ring_commit(cs, 1);
+        bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
     }
     KeMemoryBarrier();
     BcmRingBell(Ctx, cs);
@@ -3431,7 +3499,7 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         KeAcquireSpinLock(&Ctx->CtrlLock, &irql);
         bcm_mb_encode_ioctl(Ctx->CbVa + bcm_mb_ring_write_slot(cs), cs->item_size, BCM_C_GET_VAR, 1, 256, 256,
                             Ctx->CbLa + Ctx->Mb.ioctl_req_off);
-        bcm_mb_ring_commit(cs, 1);
+        bcm_mb_ring_commit_item(cs, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         KeMemoryBarrier();
         BcmRingBell(Ctx, cs);
         KeReleaseSpinLock(&Ctx->CtrlLock, irql);

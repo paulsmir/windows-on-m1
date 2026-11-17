@@ -23,6 +23,8 @@ int bcm_mb_make_layout(uint32_t version, bcm_mb_layout *out)
         r->w = r->r = 0;
         r->w_idx_addr = r->r_idx_addr = 0;
         r->buf_off = off;
+        bcm_mb_ring_reset_phase(r);             /* 0.1.40.0: every common ring starts at phase 1 */
+        r->hdr_mode = BCM_HDR_NONE;
         off = PAGE4K(off + r->max_item * r->item_size);
     }
     out->scratch_off = off;
@@ -108,6 +110,7 @@ int bcm_mb_flowring_init(const bcm_mb_layout *l, uint32_t flowid, uint32_t buf_o
     out->max_item = BCM_FLOWRING_MAX_ITEM;
     out->item_size = BCM_FLOWRING_ITEMSIZE;
     out->w = out->r = 0;
+    bcm_mb_ring_reset_phase(out);               /* 0.1.40.0: a (re)created flowring starts at 1 */
     out->w_idx_addr = l->h2d_w_base + l->idx_sz * slot;
     out->r_idx_addr = l->h2d_r_base + l->idx_sz * slot;
     out->buf_off = buf_off;
@@ -439,4 +442,59 @@ int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w)
         return 2;
     }
     return 0;
+}
+
+void bcm_mb_ring_reset_phase(bcm_mb_ring *ring)
+{
+    ring->phase = 1u;
+    ring->wraps = 0u;
+    ring->phase_mismatch = 0u;
+}
+
+void bcm_mb_ring_commit_item(bcm_mb_ring *ring, uint8_t *base)
+{
+    uint8_t *item = base + ring->buf_off + ring->w * ring->item_size;
+    if (ring->hdr_mode == BCM_HDR_BIT0)
+        item[2] = (uint8_t)(item[2] | 0x01u);
+    else if (ring->hdr_mode == BCM_HDR_PHASE)
+        item[2] = (uint8_t)((item[2] & 0x7eu) | 0x01u | (ring->phase ? 0x80u : 0u));
+    ring->w++;
+    if (ring->w >= ring->max_item) {
+        ring->w = 0;
+        ring->phase ^= 1u;
+        ring->wraps++;
+    }
+}
+
+int bcm_mb_ring_check_phase(bcm_mb_ring *ring, const uint8_t *item)
+{
+    uint32_t got;
+    if (ring->hdr_mode != BCM_HDR_PHASE)
+        return 0;
+    got = (item[2] & 0x80u) ? 1u : 0u;
+    if (got == ring->phase)
+        return 0;
+    ring->phase_mismatch++;
+    return 1;
+}
+
+void bcm_mb_ring_consume_checked(bcm_mb_ring *ring, uint32_t n)
+{
+    while (n--) {
+        ring->r++;
+        if (ring->r >= ring->max_item) {
+            ring->r = 0;
+            ring->phase ^= 1u;
+            ring->wraps++;
+        }
+    }
+}
+
+uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits)
+{
+    if (phase_bits == 1u)
+        return cap | 0x300u;
+    if (phase_bits == 2u)
+        return cap | 0x100u;
+    return cap;
 }

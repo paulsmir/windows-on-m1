@@ -358,6 +358,68 @@ int main(void)
         assert(d.status == -2 && d.flow_ring_id == 3);
     }
 
+    /* 0.1.40.0 dialect: H2D item header flags per ring (byte 2): mode 0 untouched, mode 1 bit 0
+     * only, mode 2 bit 0 | phase << 7; the phase starts at 1 and flips exactly at each wrap of
+     * w; a D2H ring checks the phase of each item read and flips at each wrap of r */
+    {
+        uint8_t buf[4 * 16];
+        bcm_mb_ring r;
+        uint32_t i;
+        memset(&r, 0, sizeof r);
+        r.max_item = 4; r.item_size = 16; r.buf_off = 0;
+        bcm_mb_ring_reset_phase(&r);
+        assert(r.phase == 1);
+        /* mode 0: byte 2 untouched */
+        memset(buf, 0xee, sizeof buf);
+        bcm_mb_ring_commit_item(&r, buf);
+        assert(buf[2] == 0xee && r.w == 1 && r.phase == 1);
+        /* mode 2 over three full passes: 0x81 x4, 0x01 x4, 0x81 x4 */
+        memset(&r, 0, sizeof r);
+        r.max_item = 4; r.item_size = 16;
+        bcm_mb_ring_reset_phase(&r);
+        r.hdr_mode = BCM_HDR_PHASE;
+        for (i = 0; i < 12; i++) {
+            uint32_t slot = r.w;
+            uint8_t want = (uint8_t)((i / 4u) % 2u == 0u ? 0x81u : 0x01u);
+            buf[slot * 16u + 2u] = 0;
+            bcm_mb_ring_commit_item(&r, buf);
+            assert(buf[slot * 16u + 2u] == want);
+        }
+        assert(r.w == 0 && r.phase == 0 && r.wraps == 3);   /* three wraps: 1 -> 0 -> 1 -> 0 */
+        /* mode 1: bit 0 only, phase still tracked but not stamped */
+        memset(&r, 0, sizeof r);
+        r.max_item = 4; r.item_size = 16;
+        bcm_mb_ring_reset_phase(&r);
+        r.hdr_mode = BCM_HDR_BIT0;
+        for (i = 0; i < 6; i++) {
+            uint32_t slot = r.w;
+            buf[slot * 16u + 2u] = 0x40;
+            bcm_mb_ring_commit_item(&r, buf);
+            assert(buf[slot * 16u + 2u] == 0x41);
+        }
+        /* a recreated ring (flowring re-init) starts at phase 1 again */
+        bcm_mb_ring_reset_phase(&r);
+        assert(r.phase == 1 && r.wraps == 0);
+        /* D2H: expected phase 1 on the first pass, 0 after the read index wraps */
+        memset(&r, 0, sizeof r);
+        r.max_item = 2; r.item_size = 16;
+        bcm_mb_ring_reset_phase(&r);
+        r.hdr_mode = BCM_HDR_PHASE;
+        buf[2] = 0x80; buf[18] = 0x80;
+        assert(bcm_mb_ring_check_phase(&r, buf) == 0); bcm_mb_ring_consume_checked(&r, 1);
+        assert(bcm_mb_ring_check_phase(&r, buf + 16) == 0); bcm_mb_ring_consume_checked(&r, 1);
+        assert(r.r == 0 && r.phase == 0);
+        assert(bcm_mb_ring_check_phase(&r, buf) == 1 && r.phase_mismatch == 1);   /* still 0x80: stale */
+        buf[2] = 0x00;
+        assert(bcm_mb_ring_check_phase(&r, buf) == 0);
+        r.hdr_mode = BCM_HDR_NONE;
+        assert(bcm_mb_ring_check_phase(&r, buf + 16) == 0);   /* mode 0: never checked */
+        /* host_cap: PhaseBits 1 = VALID_PHASE | TRAP_ON_BADPHASE, 2 = VALID_PHASE only */
+        assert(bcm_mb_host_cap_dialect(0x1407u, 0) == 0x1407u);
+        assert(bcm_mb_host_cap_dialect(0x1407u, 1) == (0x1407u | 0x300u));
+        assert(bcm_mb_host_cap_dialect(0x1407u, 2) == (0x1407u | 0x100u));
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }

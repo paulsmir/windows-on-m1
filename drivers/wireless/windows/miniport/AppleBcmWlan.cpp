@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 39u
+#define WLAN_VERSION 40u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -1788,6 +1788,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                      * only with the country applied; DFS / CLM-passive channels stay passive
                      * in the firmware (brcmfmac: one scan_type per request) */
                     LONG a0 = InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0);
+                    /* 0.1.40.0: EscanParamsVer read at each scan (0 = the scan_ver form) */
+                    bus->EscanVerWant = WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u;
                     if (assoc0)
                         BcmBusPhaseArm(bus);           /* 0.1.30.0 M1: record this escan */
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,

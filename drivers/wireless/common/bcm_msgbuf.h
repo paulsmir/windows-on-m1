@@ -87,7 +87,12 @@ typedef struct bcm_mb_ring {
     uint32_t w, r;              /* host copies of the indices */
     uint32_t w_idx_addr, r_idx_addr; /* TCM addresses of the device-visible indices */
     uint32_t buf_off;           /* offset of the ring memory inside the host DMA buffer */
+    /* 0.1.40.0 dialect (macOS driver, WIFI-T2-NEWER-DIALECT (a)): the ring's phase starts at
+     * 1 and flips at each wrap (H2D: of w, D2H: of r); hdr_mode says what an H2D item's
+     * header flags byte (offset 2) carries, or whether a D2H item's phase is checked */
+    uint32_t phase, wraps, hdr_mode, phase_mismatch;
 } bcm_mb_ring;
+enum { BCM_HDR_NONE = 0, BCM_HDR_BIT0 = 1, BCM_HDR_PHASE = 2 };
 
 /* Host DMA buffer layout: rings, scratch, ring-update, ioctl request, posted buffers. */
 #define BCM_MB_CTRL_BUF_LEN      8192u  /* BRCMF_MSGBUF_MAX_CTL_PKT_SIZE */
@@ -269,6 +274,20 @@ int bcm_phase_add(bcm_phase *p, uint32_t kind, uint32_t arg, uint32_t ms, uint32
 void bcm_phase_complete(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
 /* 1 MOVE stored, 2 NOMOVE stored, 0 still waiting, -1 not waiting */
 int bcm_phase_poll(bcm_phase *p, uint32_t ms, uint32_t r, uint32_t w);
+
+/* 0.1.40.0 dialect.  reset_phase: phase 1, counters 0 (ring create, flowring re-create).
+ * commit_item: stamp the item at w (base + buf_off + w * item_size) per hdr_mode - BIT0
+ * ORs 0x01, PHASE writes 0x01 | phase << 7 over bits 0 and 7 - then commit one item,
+ * flipping the phase when w wraps.  check_phase (D2H, PHASE mode only): 1 and counted when
+ * the item's bit 7 differs from the expected phase.  consume_checked: consume one item,
+ * flipping the expected phase when r wraps.  host_cap_dialect: PhaseBits 1 adds
+ * VALID_PHASE | TRAP_ON_BADPHASE (0x300, the macOS pair), 2 adds VALID_PHASE (0x100) only
+ * (a diagnostic, not the macOS contract). */
+void bcm_mb_ring_reset_phase(bcm_mb_ring *ring);
+void bcm_mb_ring_commit_item(bcm_mb_ring *ring, uint8_t *base);
+int bcm_mb_ring_check_phase(bcm_mb_ring *ring, const uint8_t *item);
+void bcm_mb_ring_consume_checked(bcm_mb_ring *ring, uint32_t n);
+uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits);
 
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);

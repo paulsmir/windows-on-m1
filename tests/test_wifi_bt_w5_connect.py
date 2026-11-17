@@ -549,6 +549,26 @@ class W5Connect(unittest.TestCase):
         for n in ('L"FirmwareFile"', 'L"NvramFile"', 'L"ClmFile"', 'L"TxcapFile"'):
             self.assertIn(n, BUS)
 
+    def test_dialect_keys(self):
+        # 0.1.40.0: every H2D post goes through bcm_mb_ring_commit_item (phase per ring), D2H
+        # phase checked, keys read at device start before host_cap, EscanParamsVer at scan
+        import re
+        self.assertIsNone(re.search(r"bcm_mb_ring_commit\((\w+), 1\)", BUS))   # no unstamped H2D post
+        self.assertEqual(BUS.count("bcm_mb_ring_commit_item("), 8)
+        self.assertIsNone(re.search(r"bcm_mb_ring_consume\(", BUS))             # D2H flips its phase
+        self.assertIn('BcmParamDword(WdfDeviceGetDriver(Device), L"PhaseBits", 2)', BUS)
+        self.assertIn('BcmParamDword(WdfDeviceGetDriver(Device), L"HdrFlagBit0", 1)', BUS)
+        self.assertLess(BUS.index('L"PhaseBits", 2)'), BUS.index("BcmTcmWr32(Ctx, sh + BCM_SH_HOST_CAP, hc);"))
+        self.assertIn("bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits)", BUS)
+        self.assertIn("fr->hdr_mode = Ctx->HdrMode;", BUS)
+        lt = body(BUS, "BOOLEAN BcmBusLiveTick(")
+        for r in ("D2hPhaseMismatch", "H2dRingWraps", "LiveShTrapAddr", "FwConsoleTrap"):
+            self.assertIn(f'L"{r}"', lt)
+        run = body(BUS, "ULONG BcmBusEscanRunEx(")
+        self.assertIn("Ctx->EscanVerUsed = ver;", run)                       # refused -> scan_ver form
+        self.assertIn('WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u', MP)
+        self.assertIn('L"FirmwareSet"', BUS)                                  # carried from 0.1.39.0
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(")
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):

@@ -291,6 +291,9 @@ typedef struct BCM_BUS {
     volatile LONG RingStatusLast;      /* status << 16 | ring id of the last one */
     UCHAR FlowTidMode;                 /* 0.1.31.0: 1 = bus:fl_prio_map 1 applied (create tid per macOS) */
     ULONG WnmBefore;                   /* 0.1.33.0: firmware wnm read at ScanPrepare (0xffffffff none) */
+    /* 0.1.40.0 dialect keys (Parameters, read at device start) and trap watch */
+    ULONG PhaseBits, HdrBit0, HdrMode, TrapSeen;
+    ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];
     ULONG StallSnapAtMs;
