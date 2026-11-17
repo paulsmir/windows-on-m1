@@ -351,7 +351,7 @@ breadcrumbs.
 | B2 | EXP2578 | 0.0.2.0 | PASS — FLR 0, windows programmed, OTP b1 / u |
 | B3 | EXP2579 | 0.0.2.0 | FAIL — guest froze (one forwarded fn1 BAR access never returned, vCPU held at EL2 under `bhl`); **did not reproduce, cause UNEXPLAINED** — candidate differences: breadcrumb flush timing, wait-verdict fix, boot age, DART state, fn0 firmware set.  No fix is claimed. |
 | B3-D | EXP2583 | 0.0.3.0 | PASS — all 7 writes returned, BootMs 457, Bootstage1 2, Rti1Ms 15, Rti2Ms 16, PeripheralInfoBytesWritten 16 (device DMA write) |
-| B4 | EXP2584 | 0.0.3.0 | PASS — RingsOpened 10, 1 HCI command, status 0, HCI version 0x09 rev 0x5c4f (receipt 0x004f5c09), LMP 9 sub 0x821b, Manufacturer 15 |
+| B4 | EXP2584 | 0.0.3.0 | PASS — RingsOpened 10, 1 HCI command, status 0, HCI version 0x09 (5.0) rev 0x4f5c (receipt 0x004f5c09), LMP 9 sub 0x821b, Manufacturer 15 |
 
 Measured fn1 BARs: BAR0 0xC0CE8000 (32 KiB), BAR2 0xC0800000 (4 MiB) — inside the posted
 window 0xC0000000 + 16 MiB.  The EXP2579 freeze stays a known open risk on every
