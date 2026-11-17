@@ -86,9 +86,11 @@ class AppleAudioCoreTests(unittest.TestCase):
             exe = _build(d, "apple_audio_spk_loop_test.c", "loop")
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_loop_test: ok", out.stdout)
-            # five seeds; every run opens, rewrites on limit moves (finding 1), faults and gets revoked
+            # seven runs (six on the proposed page + the legacy page); every run opens, rewrites on limit
+            # moves (finding 1), faults and gets revoked; the legacy CTRL=1 renew must show violations (N1)
             self.assertEqual(len(re.findall(r"opens [1-9]\d* limit-rewrites [1-9]\d* faults [1-9]\d* revokes [1-9]",
-                                            out.stdout)), 5)
+                                            out.stdout)), 7)
+            self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* invariant violations")
 
     def test_c_suites_under_ubsan(self):
         # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C
