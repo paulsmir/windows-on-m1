@@ -320,3 +320,77 @@ unsigned int AdmissionDisplayModesMerge(const ADMISSION_DISPLAY_MODE *Edid, unsi
   }
   return n;
 }
+
+/* ---- TBX-S2a 3/3: signal timing, topology, external path ---- */
+
+unsigned int AdmissionDisplaySignalFromMode(const ADMISSION_DISPLAY_MODE *Mode,
+                                            ADMISSION_DISPLAY_SIGNAL *Signal) {
+  unsigned long long rate;
+  unsigned int ht, vt;
+
+  if (!Mode->Width || !Mode->Height || !Mode->RefreshMilliHz)
+    return 0u;
+  ht = Mode->HTotal >= Mode->Width ? Mode->HTotal : Mode->Width + 160u;
+  vt = Mode->VTotal >= Mode->Height ? Mode->VTotal : Mode->Height + 41u;
+  if (Mode->PixelClockKHz)
+    rate = (unsigned long long)Mode->PixelClockKHz * 1000u;
+  else
+    rate = ((unsigned long long)ht * vt * Mode->RefreshMilliHz + 500u) / 1000u;
+  if (rate > 0xffffffffull)
+    return 0u; /* HSyncFreq.Numerator is 32-bit */
+  Signal->ActiveWidth = Mode->Width;
+  Signal->ActiveHeight = Mode->Height;
+  Signal->TotalWidth = ht;
+  Signal->TotalHeight = vt;
+  Signal->PixelRate = rate;
+  Signal->HSyncNumerator = (unsigned int)rate;
+  Signal->HSyncDenominator = ht;
+  Signal->VSyncNumerator = Mode->RefreshMilliHz;
+  Signal->VSyncDenominator = 1000u;
+  return 1u;
+}
+
+unsigned int AdmissionDisplayTopologyOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                        const ADMISSION_DISPLAY_PATH *Paths, unsigned int Count) {
+  unsigned int i, j;
+
+  for (i = 0u; i < Count; ++i) {
+    const ADMISSION_DISPLAY_PATH *p = &Paths[i];
+    if (!AdmissionDisplayTargetsPathOk(Targets, p->Source, p->Target))
+      return 0u;
+    if (p->Target == 0u && p->Source != 0u)
+      return 0u;
+    if (p->Source != 0u && p->Source != p->Target)
+      return 0u;
+    for (j = 0u; j < i; ++j)
+      if (Paths[j].Target == p->Target)
+        return 0u;
+  }
+  return 1u;
+}
+
+unsigned int AdmissionDisplayExternalPathOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                            unsigned int Target, unsigned int HaveSource,
+                                            unsigned int SourceWidth, unsigned int SourceHeight,
+                                            unsigned int HaveTarget, unsigned int TargetWidth,
+                                            unsigned int TargetHeight,
+                                            unsigned int TargetRefreshMilliHz) {
+  const ADMISSION_DISPLAY_TARGET *t;
+  unsigned int i;
+
+  if (Target == 0u || !AdmissionDisplayTargetsConnected(Targets, Target))
+    return 0u;
+  t = &Targets->Target[Target];
+  if (HaveTarget) {
+    if (!AdmissionDisplayTargetsModeOk(Targets, Target, TargetWidth, TargetHeight,
+                                       TargetRefreshMilliHz))
+      return 0u;
+    return !HaveSource || (SourceWidth == TargetWidth && SourceHeight == TargetHeight);
+  }
+  if (!HaveSource)
+    return 1u;
+  for (i = 0u; i < t->ModeCount; ++i)
+    if (t->Modes[i].Width == SourceWidth && t->Modes[i].Height == SourceHeight)
+      return 1u;
+  return 0u;
+}
