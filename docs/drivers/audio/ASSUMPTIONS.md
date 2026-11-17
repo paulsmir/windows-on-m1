@@ -48,6 +48,22 @@ the audio line has run on hardware. "Sheet" means the first sheet that settles t
 | W10 | No documented ACX per-stream error notification exists (a failed restore is only a receipt) | absence in the pages read | — |
 | W11 | The driver runs clean under KMDF Verifier / Driver Verifier | never run | a verifier boot (not scheduled) |
 
+### ACX object creation (review after EXP2674/2677/2678; none of this ran on Windows before H1)
+Executed and settled by EXP2677/2678 (0.1.11.1/0.1.12.0 receipts): DriverEntry + AcxDriverInitialize (step 1),
+AcxDeviceInitInitialize, WdfDeviceCreate, the locks and work items, AcxDeviceInitialize, WdfInterruptCreate in
+EvtDeviceAdd, the passive one-shot timer (10-20), AcxCircuitInitAllocate / AssignName / stream callback /
+AcxCircuitCreate of the render circuit (101-104).  **Refuted**: AcxPinCreate with WDF_NO_OBJECT_ATTRIBUTES
+(105, 0xC000000D); fixed in 0.1.12.1 (attributes, ParentObject = circuit), not yet executed.
+| # | Assumption (never executed on Windows) | Basis | Settled by |
+|---|---|---|---|
+| W12 | AcxPinCreate accepts our ACX_PIN_CONFIG (host Sink/CommSink/KSCATEGORY_AUDIO, bridge Source/None/KSNODETYPE_HEADPHONES; capture Source/CommSink and Sink/None/KSNODETYPE_MICROPHONE) with **no PinCallbacks** (the sample sets EvtAcxPinSetDataFormat) | headers + sample layout | add-path gate 105/106, 205/206 |
+| W13 | AcxJackCreate with AcxJackConfigJackDetection + presence callback, context, ParentObject = bridge pin; AcxPinAddJacks (the sample uses no detection flag and no callback) | headers | gate 107/108, 207/208 |
+| W14 | AcxDataFormatCreate accepts our WAVEFORMATEXTENSIBLE (2 ch, 32-bit container, 24 valid, 48/44.1 kHz) with ParentObject = pin (sample: circuit) and the raw list takes it | headers; sample's AudioFormats.h values not compared | gate 110-113, 210-213 |
+| W15 | AcxCircuitAddPins with the two pins; AcxCircuitInitSetComponentId with our own GUIDs | sample pattern | gate 109, 209 |
+| W16 | AcxDeviceAddCircuit from PrepareHardware after the model's PREPARE_HW and AcxDeviceRemoveCircuit in ReleaseHardware, in our FSM order | sample pattern, our ordering untested | H1 300/301 (needs the ACPI devnode: the gate's software devnode fails PrepareHardware first) |
+| W17 | Endpoints appear without an INF [*.NT.Interfaces] section (the sample INF adds KSCATEGORY_AUDIO/RENDER/CAPTURE/REALTIME interfaces with reference strings = circuit names and EP\0 properties) and with ks.inf/wdmaudio.inf Needs (the sample has none) | not checked | H1 (endpoint visible) |
+| W18 | AcxRtStreamCreate and every stream callback (create, prepare, run, packets, position) | headers | H1/H2 first stream |
+
 ## Glue and process
 | # | Assumption | Basis | Settled by |
 |---|---|---|---|

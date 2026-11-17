@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -278,11 +278,23 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
 
-## AUDIO-H1 — AppleAudio 0.1.11.0 installed, no stream, jack detection
+## AUDIO-H1 — AppleAudio 0.1.12.1 installed, no stream, jack detection
+- History: 0.1.11.0 EXP2674 Code 31 0xC000000D in EvtDeviceAdd; 0.1.11.1 EXP2677 / 0.1.12.0 EXP2678
+  AddStep 105 (AcxPinCreate with no attributes) 0xC000000D. 0.1.12.1 creates the pins with attributes.
+- **Pre-bench gate (mandatory, software only):** `drivers/audio/windows/scripts/addpath-gate.ps1
+  -PackageDir <0.1.12.1 dir> -Devgen <arm64 devgen.exe>` in any guest boot with the real
+  `ACPI\APPL0006\0` disabled -> `GATE_PASS` (AddStep 999). Not PASS -> no H1.
 - WHY: (1) H0 passed; (2) the driver fails closed on any `_CRS`/AMID deviation, a locked DART or a
   buffer outside identity RAM; (3) start only reads the codec DEVID and writes the init/mute plan; no
   DMA happens before a stream runs.
-- Variable: `pnputil /add-driver AppleAudio.inf /install` (package 41038e54, sys 87952cf4), live in the H0 boot.
+- Variable: `pnputil /add-driver AppleAudio.inf /install` (package `drv-audio-pkg-f3ef251d`: branch
+  audio/h1-pkg f3ef251d = 0.1.11.0 41038e54 + receipts + ACX-sample circuits + pin attributes; sys
+  a1b9c53417466d647e9b337e19787fba5429bde606198e1ae635db0eb5537899, inf 219c85f7..., cat 0997f87a...),
+  then **`pnputil /enable-device "ACPI\APPL0006\0"`** (a device disabled by an earlier rollback stays
+  disabled across reboots, EXP2677).
+- Expected receipt first: `Services\AppleAudio\Parameters` **AddStep 301, AddStatus 0** (EvtDeviceAdd writes
+  999, then PrepareHardware writes 300 and 301). A failure names its step (10-21 driver, 101-113 render,
+  201-213 capture, 300/301 AcxDeviceAddCircuit) and its NTSTATUS.
 - Expected: `ACPI\APPL0006\0` started (no problem code), endpoint "Headphones" listed (Get-PnpDevice
   -Class AudioEndpoint); m1n1 log silent (no DART/SError lines). Jack: nothing plugged -> endpoint
   "unplugged"; operator plugs wired headphones -> "active" within ~1 s (500 ms poll); unplug ->
