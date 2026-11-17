@@ -3483,7 +3483,8 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"EventMaskMac", Ctx->EventMaskMac);
     }
     if (ver >= 6) {
-        ULONG f2 = BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2), refused = 0;
+        ULONG f2 = BcmTcmRd32(Ctx, sh + BCM_SH_FLAGS2);
+        uint32_t refused = 0;
         ULONG hc = bcm_mb_host_cap_extra(bcm_mb_host_cap_dialect(bcm_mb_host_cap(Ctx->ShFlags), Ctx->PhaseBits),
                                          Ctx->ShFlags, f2, Ctx->PktTxStatus, Ctx->DsInbandDw, &refused);
         BcmWriteReceipt(Device, L"ShFlags2", f2);
