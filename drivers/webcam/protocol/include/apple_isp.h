@@ -618,4 +618,26 @@ int aisp_stream_next(enum aisp_stream_state s, enum aisp_stream_event ev,
                      enum aisp_stream_state *next);
 bool aisp_stream_may_deliver(enum aisp_stream_state s);
 
+/* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,
+ * §2.5).  CH_START is the only command that makes the sensor stream (and,
+ * per hypothesis U7, lights the indicator).  It is allowed only in
+ * CONFIGURED and only while a capture client holds the pin (KS ACQUIRE or
+ * above).  Every other command neither starts the sensor nor is restricted. */
+bool aisp_cmd_allowed(enum aisp_stream_state s, bool client_acquired, uint32_t opcode);
+
+/* What the host does with a frame buffer the firmware returns: its pixels are
+ * read only in STREAMING and only when the firmware marked it rendered;
+ * anything else goes back to the free list unread. */
+enum aisp_frame_action {
+    AISP_FRAME_RECYCLE_UNREAD = 0,
+    AISP_FRAME_DELIVER,
+};
+enum aisp_frame_action aisp_frame_disposition(enum aisp_stream_state s, bool rendered);
+
+/* Formats a capture pin offers.  fixed = true: exactly one, the sensor
+ * preset with the largest output (first bring-up format); false: every
+ * preset in table order.  Returns the number written to out (0 on error). */
+uint32_t aisp_formats_select(const struct aisp_sensor *s, bool fixed, const struct aisp_preset **out,
+                             uint32_t cap);
+
 #endif

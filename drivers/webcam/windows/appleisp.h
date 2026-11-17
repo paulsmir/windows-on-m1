@@ -28,6 +28,12 @@
 #define AISP_STAGE 0
 #endif
 
+/* First bring-up exposes one format: the sensor preset with the largest
+ * output (aisp_formats_select).  0 offers every sensor preset. */
+#ifndef AISP_FIXED_FORMAT
+#define AISP_FIXED_FORMAT 1
+#endif
+
 #define AISP_POOL_TAG 'pIsA'
 #define AISP_FPS 30u
 #define AISP_RING_FRAMES 4u /* NV12 buffers owned by the driver (Asahi allows up to 16) */
@@ -82,6 +88,7 @@ typedef struct _AISP_DEVICE {
     /* Formats (stage 2), built from the sensor table. */
     KS_DATARANGE_VIDEO *Ranges;
     PKSDATARANGE RangePtr[AISP_MAX_PRESETS];
+    const struct aisp_preset *RangePreset[AISP_MAX_PRESETS]; /* preset behind each range */
     ULONG RangeCount;
     KSPIN_DESCRIPTOR_EX PinDesc;
     KSFILTER_DESCRIPTOR FilterDesc;
@@ -91,6 +98,7 @@ typedef struct _AISP_DEVICE {
     /* Stream (stage 2). */
     KSPIN_LOCK StreamLock;
     enum aisp_stream_state Stream;
+    BOOLEAN ClientAcquired;   /* a KS client holds the pin at ACQUIRE or above (privacy gate) */
     PKSPIN Pin;
     const struct aisp_preset *Preset; /* chosen by SetDataFormat */
     ULONG FrameBytes, LumaBytes;
@@ -110,7 +118,7 @@ typedef struct _AISP_DEVICE {
     /* Receipt (Device Parameters, written at PASSIVE_LEVEL): what the last
      * start/stream reached, for the hardware run sheets. */
     LONG IspIrqs;
-    ULONG LastCmdOpcode;      /* last command that timed out, 0 none */
+    ULONG LastCmdOpcode;      /* last command that timed out or was refused, 0 none */
     NTSTATUS LastCmdStatus;
     struct aisp_config_info Config;
 } AISP_DEVICE, *PAISP_DEVICE;

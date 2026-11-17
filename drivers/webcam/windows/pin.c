@@ -1,5 +1,6 @@
-/* AppleIsp AVStream filter: one video capture pin with an NV12 range per
- * preset of the detected sensor (sensor table), 30 fps.  Structures follow
+/* AppleIsp AVStream filter: one video capture pin with NV12 ranges chosen by
+ * the core from the detected sensor's presets (one fixed format while
+ * AISP_FIXED_FORMAT, else every preset), 30 fps.  Structures follow
  * the pinned SDK 10.0.26100 ks.h / ksmedia.h.  The filter factory is created
  * in StartDevice after sensor detection (stage 2 only). */
 #include "appleisp.h"
@@ -88,6 +89,7 @@ static NTSTATUS PinClose(PKSPIN Pin, PIRP Irp)
     PAISP_DEVICE dev = PinDevice(Pin);
     UNREFERENCED_PARAMETER(Irp);
     AispHwStopStream(dev);
+    dev->ClientAcquired = FALSE;
     dev->Pin = NULL;
     return STATUS_SUCCESS;
 }
@@ -98,11 +100,15 @@ static NTSTATUS PinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
     /* The sensor channel runs only from ACQUIRE to STOP; leaving it powers
      * the ISP down (firmware, sensor clock, ISP power domains). */
     if (From == KSSTATE_STOP && To == KSSTATE_ACQUIRE) {
+        dev->ClientAcquired = TRUE; /* the only place that admits CH_START */
         NTSTATUS status = AispHwStartStream(dev);
+        if (!NT_SUCCESS(status))
+            dev->ClientAcquired = FALSE;
         AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-started" : L"stream-start", status);
         return status;
     }
     if (To == KSSTATE_STOP) {
+        dev->ClientAcquired = FALSE;
         AispHwStopStream(dev);
         AispWriteReceipt(dev, L"stream-stopped", STATUS_SUCCESS);
     }
@@ -123,7 +129,7 @@ static NTSTATUS PinSetDataFormat(PKSPIN Pin, PKSDATAFORMAT OldFormat, PKSMULTIPL
     const KS_DATAFORMAT_VIDEOINFOHEADER *f = (const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat;
     const KS_BITMAPINFOHEADER *b = &f->VideoInfoHeader.bmiHeader;
     for (ULONG i = 0; i < dev->RangeCount; i++) {
-        const struct aisp_preset *p = aisp_sensor_preset(dev->SensorTable, i);
+        const struct aisp_preset *p = dev->RangePreset[i];
         if (DataRange != dev->RangePtr[i] || p == NULL)
             continue;
         if (b->biWidth != (LONG)p->out_w || (b->biHeight != (LONG)p->out_h && b->biHeight != -(LONG)p->out_h) ||
@@ -178,17 +184,18 @@ NTSTATUS AispCreateFilter(PAISP_DEVICE Dev)
 {
     const struct aisp_sensor *s = Dev->SensorTable;
     ULONG maxBytes = 0;
-    if (s == NULL || s->preset_count == 0 || s->preset_count > AISP_MAX_PRESETS)
+    ULONG count = aisp_formats_select(s, AISP_FIXED_FORMAT != 0, Dev->RangePreset, AISP_MAX_PRESETS);
+    if (count == 0)
         return STATUS_NOT_SUPPORTED;
-    Dev->Ranges = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KS_DATARANGE_VIDEO) * s->preset_count, AISP_POOL_TAG);
+    Dev->Ranges = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KS_DATARANGE_VIDEO) * count, AISP_POOL_TAG);
     if (Dev->Ranges == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    for (ULONG i = 0; i < s->preset_count; i++) {
-        FillRange(&Dev->Ranges[i], &s->presets[i]);
+    for (ULONG i = 0; i < count; i++) {
+        FillRange(&Dev->Ranges[i], Dev->RangePreset[i]);
         Dev->RangePtr[i] = (PKSDATARANGE)&Dev->Ranges[i];
-        maxBytes = max(maxBytes, PresetFrameBytes(&s->presets[i]));
+        maxBytes = max(maxBytes, PresetFrameBytes(Dev->RangePreset[i]));
     }
-    Dev->RangeCount = s->preset_count;
+    Dev->RangeCount = count;
 
     RtlZeroMemory(&Dev->Framing, sizeof(Dev->Framing));
     Dev->Framing.CountItems = 1;

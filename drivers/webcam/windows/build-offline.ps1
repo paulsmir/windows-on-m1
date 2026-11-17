@@ -20,7 +20,7 @@ if ([string]::IsNullOrWhiteSpace($VisualStudioRoot)) { throw 'An existing Visual
 $msbuild = Join-Path $VisualStudioRoot 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 $wdkProperty = '/p:WDKContentRoot=' + $WdkRoot.Replace('\','/').TrimEnd('/') + '/'
 & $msbuild (Join-Path $PSScriptRoot 'AppleIsp.vcxproj') /m:1 /t:Rebuild `
-    /p:Configuration=Release /p:Platform=ARM64 /p:RunCodeAnalysis=true /p:SignMode=Off `
+    /p:Configuration=Release /p:Platform=ARM64 /p:WindowsTargetPlatformVersion=10.0.26100.0 /p:RunCodeAnalysis=true /p:SignMode=Off `
     "/p:AppleIspStage=$Stage" $wdkProperty /p:WDKBuildFolder=10.0.26100.0 `
     /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false
 if ($LASTEXITCODE -ne 0) { throw "ARM64 WDK build failed: $LASTEXITCODE" }

@@ -331,6 +331,13 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
 
     if (Dev->Boot.phase != AISP_PHASE_READY)
         return STATUS_DEVICE_NOT_READY;
+    /* Privacy gate (core): CH_START only in CONFIGURED with a client on the
+     * pin.  A refusal is recorded like a timeout and never reaches the ISP. */
+    if (!aisp_cmd_allowed(Dev->Stream, Dev->ClientAcquired != FALSE, Cmd->opcode)) {
+        Dev->LastCmdOpcode = Cmd->opcode;
+        Dev->LastCmdStatus = STATUS_ACCESS_DENIED;
+        return STATUS_ACCESS_DENIED;
+    }
     ExAcquireFastMutex(&Dev->CommandLock);
     (void)OpIoWrite(Dev, Dev->Boot.plan.cmd_iova, Cmd->buf, Cmd->len);
     aisp_cmd_request(Cmd, Dev->Boot.plan.cmd_iova, &req);
@@ -560,9 +567,9 @@ VOID AispHwServiceRings(PAISP_DEVICE Dev)
             for (ULONG f = 0; f < AISP_RING_FRAMES; f++) {
                 if ((UINT32)Dev->Frame[f].Iova != (UINT32)ret[k].iova[0])
                     continue;
-                /* Privacy: pixels are read only while STREAMING and only
-                 * for buffers the firmware marks rendered. */
-                if (rendered && aisp_stream_may_deliver(Dev->Stream)) {
+                /* Privacy (core): pixels are read only while STREAMING and
+                 * only for buffers the firmware marks rendered. */
+                if (aisp_frame_disposition(Dev->Stream, rendered) == AISP_FRAME_DELIVER) {
                     LONG w = Dev->StagingWrite;
                     RtlCopyMemory(Dev->Staging[w], Dev->Frame[f].Va, Dev->FrameBytes);
                     Dev->ReadyFrame = w;

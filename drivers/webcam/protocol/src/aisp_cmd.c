@@ -360,3 +360,35 @@ int aisp_stream_next(enum aisp_stream_state s, enum aisp_stream_event ev,
 }
 
 bool aisp_stream_may_deliver(enum aisp_stream_state s) { return s == AISP_STREAM_STREAMING; }
+
+bool aisp_cmd_allowed(enum aisp_stream_state s, bool client_acquired, uint32_t opcode)
+{
+    if (opcode == CISP_CMD_CH_START)
+        return s == AISP_STREAM_CONFIGURED && client_acquired;
+    return true;
+}
+
+enum aisp_frame_action aisp_frame_disposition(enum aisp_stream_state s, bool rendered)
+{
+    return rendered && aisp_stream_may_deliver(s) ? AISP_FRAME_DELIVER : AISP_FRAME_RECYCLE_UNREAD;
+}
+
+uint32_t aisp_formats_select(const struct aisp_sensor *s, bool fixed, const struct aisp_preset **out,
+                             uint32_t cap)
+{
+    if (!s || !out || cap == 0 || s->preset_count == 0 || !s->presets)
+        return 0;
+    if (!fixed) {
+        if (s->preset_count > cap)
+            return 0;
+        for (uint32_t i = 0; i < s->preset_count; i++)
+            out[i] = &s->presets[i];
+        return s->preset_count;
+    }
+    const struct aisp_preset *best = &s->presets[0];
+    for (uint32_t i = 1; i < s->preset_count; i++)
+        if ((uint64_t)s->presets[i].out_w * s->presets[i].out_h > (uint64_t)best->out_w * best->out_h)
+            best = &s->presets[i];
+    out[0] = best;
+    return 1;
+}

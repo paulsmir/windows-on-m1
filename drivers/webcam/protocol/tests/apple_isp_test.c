@@ -1046,6 +1046,38 @@ static void test_msg_roundtrip(void)
     CHECK(bad == 0);
 }
 
+/* Privacy gate and formats (core, shared by every OS port). */
+static void test_privacy_gate_and_formats(void)
+{
+    int bad = 0;
+    for (int st = 0; st < 5; st++)
+        for (int acq = 0; acq < 2; acq++)
+            for (uint32_t op = 0; op < 0x1000; op++) {
+                bool ok = aisp_cmd_allowed((enum aisp_stream_state)st, acq != 0, op);
+                bool want = op != CISP_CMD_CH_START || (st == AISP_STREAM_CONFIGURED && acq);
+                bad += ok != want;
+            }
+    CHECK(bad == 0);
+    /* The detection and session-start plans never contain CH_START. */
+    struct aisp_cmd plan[AISP_PLAN_MAX];
+    uint32_t n = 0;
+    CHECK(aisp_plan_session_start(&S->fw, plan, AISP_PLAN_MAX, &n) == AISP_OK && n > 0);
+    for (uint32_t i = 0; i < n; i++)
+        CHECK(plan[i].opcode != CISP_CMD_CH_START);
+    struct aisp_cmd c;
+    CHECK(aisp_cmd_config_get(&c) == AISP_OK && c.opcode != CISP_CMD_CH_START);
+    for (int st = 0; st < 5; st++) {
+        CHECK(aisp_frame_disposition((enum aisp_stream_state)st, false) == AISP_FRAME_RECYCLE_UNREAD);
+        CHECK(aisp_frame_disposition((enum aisp_stream_state)st, true) ==
+              (st == AISP_STREAM_STREAMING ? AISP_FRAME_DELIVER : AISP_FRAME_RECYCLE_UNREAD));
+    }
+    const struct aisp_preset *f[16];
+    CHECK(aisp_formats_select(SENSOR, true, f, 16) == 1 && f[0]->out_w == 1280 && f[0]->out_h == 720);
+    CHECK(aisp_formats_select(SENSOR, false, f, 16) == SENSOR->preset_count && SENSOR->preset_count == 6);
+    CHECK(aisp_formats_select(SENSOR, false, f, 2) == 0); /* does not truncate */
+    CHECK(aisp_formats_select(NULL, true, f, 16) == 0 && aisp_formats_select(SENSOR, true, f, 0) == 0);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1068,6 +1100,7 @@ int main(void)
     test_plan_invariants();
     test_iova_allocator_property();
     test_msg_roundtrip();
+    test_privacy_gate_and_formats();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
