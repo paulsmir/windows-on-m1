@@ -128,7 +128,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) MUAUD004 differs from MUCPCWIFI001 only by Device AUDI (iasl diff), so Wi-Fi, AGX and
   SMC nodes are unchanged; (2) the AUDI interrupts are the registry GSIVs 963/964 (contract test
   against the registry); (3) no driver binds APPL0006 yet.
-- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 7acbf57f; no package.
+- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 9b705c0a; no package.
 - Expected:
   - `ACPI\APPL0006\0` present with Code 28;
   - its resources list IRQs 963 and 964, level;
