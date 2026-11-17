@@ -261,3 +261,41 @@ None of them changes a register write on the expected path.
   - slots 2–15 = the ADT entries with r0 `0x31` and r4 1.
 - Slot 0 follows the run's own ADT (firmware placement), so F4 already ties it to that boot's ICFG text.
 - Everything else as in section 4.
+
+## 6. EXP2687 and run package 0.7.1.1
+
+**EXP2687 (0.5.1.1)**
+- The filter was written: all 16 slots hold the plan's r0, r4 and START.
+- The read-back check rejected slot 0 (`AispDapfError` 0x100, `AispDapfProgrammed` 0), so no firmware boot was attempted.
+- The END register keeps only bits 63:2:
+  - `0x80152ffff` reads as `0x80152fffc`, and `0xfffffffff` as `0xffffffffc`;
+  - a single-word slot reads start = end.
+- START, r0 and r4 read back exactly.
+
+**Read-back rule**
+- r0 (low byte), r4 and START are compared exactly.
+- END is compared as `(read & ~3) == (plan & ~3)` for every entry, including entries whose end is not 3 mod 4.
+- A 4-byte difference still fails.
+- What is written is unchanged: the end exactly as the ADT gives it, as m1n1 does.
+
+**Run package**
+
+| | |
+|---|---|
+| Driver | **0.7.1.1** (stage 1, `AISP_DIAG=1`) |
+| Commit | `9d1db4a53b836f060297a7ec1e11c7e1ecbbb9c1` on `claude/driver-webcam-dapf-run` = e8f41170 + the predicate (main line: b5d8bd87, no version bump) |
+| Location | `.local/experiments/webcam-pkg-dapfrun7-9d1db4a5/stage1-diag/` |
+| `AppleIsp.sys` | `37a1281daa9b937c5695c4533b177243fb5ab4a6c86a14bb56646c6e7715d5b5` |
+| `AppleIsp.inf` | `12774df3a4294ad72b877e50c42f4345d509e87050f0d9cd6bf59ad89783c7e7` |
+| `appleisp.cat` | `ef1f07c1b0525368aee51794b241a5730e4e97c3a68657d8ed295559db325805` |
+| Build | Signer 35F48BAE (sys and cat); DriverVer = FileVersion = 0.7.1.1; infverif VALID |
+| Mu / m1n1 | MUCAMWIFI002-cam `abadb7e3` unchanged (the header copy in the patch differs only by a comment and an unused macro) / `f22f2186` |
+
+**Variable against EXP2687:** one, the read-back predicate.
+
+**Expected receipts**
+- `AispDapfError` 0, `AispDapfProgrammed` 1.
+- `AispDapfReadback` matches EXP2687: END values `…fffc`.
+- The boot then reaches the stage-1 handshake: BootPhase > 0, or a `AispDiag*` snapshot with `DiagTaken` 1 if GPIO7 still times out.
+
+**LED rule:** unchanged.
