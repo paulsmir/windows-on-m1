@@ -313,3 +313,30 @@ no log.  B3-D only names the access; it changes nothing else (`BootPoll` 0 = EXP
 - **Failure / abort:** any Wi-Fi fn0 change; `ArmConsumed` missing (arm not durable → stop).
 - **Recovery:** forced guest restart (one), then rollback.  The next step is chosen by the
   named access: 0x100 → B3-I (`BootPoll` 1, new arm); a write 1..7 → m1n1 question, no run.
+
+---
+
+## Ask for the m1n1 owner (not for tonight's bench): bounded, reported forwarded accesses
+
+Measured (EXP2579 launch log): `APCIE BAR window trap-forwarded guest 0xc0000000 -> phys
+0x6c0000000 size 0x1000000 (EL2 posted mapping, map_hook=0)`; env `WOM1_WIFI_PCIE=1 _INTX=1
+_DMA=1 _BAR_TRAP=1 HV_SERROR_INJECT=1`.  fn1 was covered; one forwarded fn1 access never
+returned and held its vCPU at EL2 under `bhl`.
+
+Requested in `hv_apcie_bar_hook` / `hv_pa_rw` for the PCIe BAR window (m1n1 257d408e
+lineage, `src/hv_apcie_ecam.c`, `src/hv_vm.c`):
+1. **In-flight marker:** before the access record {cpu, guest IPA, phys, width, R/W,
+   CNTPCT} in a per-CPU slot; clear it after.  A proxy command (or the reset-time stats
+   line) prints any slot still set — names the stuck access without guest PCs.
+2. **Completion counters:** `started` and `finished` per direction (today only `reads` /
+   `writes` incremented before the access).
+3. **Bounded wait / release:** an access that cannot complete within a bound (the PCIe
+   completion timeout of the port, or a fixed 50 ms) is abandoned: reads return
+   all-ones, writes are dropped, the vCPU resumes, and one log line is printed
+   (`HV: APCIE BAR access timeout cpu N ipa 0x… R/W width`).  If the hardware cannot
+   abandon a load, at least release `bhl` before the device access so the other vCPUs
+   and the proxy keep running and the watchdog can report.
+4. **Guest-visible signal (optional):** a counter readable by the guest (e.g. a config
+   register on the root port's emulated space) so a driver can detect a lost access.
+Layer: m1n1 owns the posted path; the driver side already fails closed and leaves flushed
+breadcrumbs.
