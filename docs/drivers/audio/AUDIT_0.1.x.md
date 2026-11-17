@@ -99,3 +99,23 @@ the same on plug.
 refusals), `TestStreamDerivations` (frame constants across link/ADMAC/codec,
 FIFO, resume packet index, descriptor length), Windows source rules F1-F4.
 Audio suites: 27 tests OK.
+
+## Addendum: cross-review audio-0160 (drv-webcam line) -> 0.1.7.0 (a685721d)
+All six findings verified against eaad56163 and fixed; 0.1.6.0 is not to be staged.
+
+| # | Finding | Verified | Fix | Regression |
+|---|---|---|---|---|
+| 1 | D0Exit freed the DART tables while ACX RT packets stayed Mapped: no audio after sleep | yes (traced) | `AaDartSuspend` (translation off, tables + PTEs kept) at D0Exit, `AaDartResume` at D0Entry; tables freed only in ReleaseHardware; `AaDmaUnmap` clears Mapped even without tables | `test_review_0160_dx_keeps_streams_and_mappings` |
+| 2 | Jack timer re-armed inside its callback; `WdfTimerStop(TRUE)` could leave a queued re-arm that ran after ReleaseHardware unmapped I2C | yes | `JackPollEnabled` under `JackLock` checked before re-arm; `AaJackPollStop` = flag off, then stop-and-wait (D0Exit and ReleaseHardware); I2C refuses when unmapped | `test_review_0160_jack_timer_cannot_rearm_after_stop` |
+| 3 | `Strm[dir]` released at stream ReleaseHardware, not at deletion: re-prepared stream lost notifications; a second stream could share/free the first one's buffers | yes | slot owned from CreateStream until the ACXSTREAM `EvtCleanupCallback`; CreateStream/Allocate refuse while owned or allocated; FreeRtPackets of a non-owner never touches the slot | `test_review_0160_stream_slot_owned_until_cleanup` |
+| 4 | D0Exit cleared Prepared/LinkUsers behind ACX | yes | `AaHeadphoneSuspend`: hardware off, logical state kept, running streams marked ResumeRunning; `AaHeadphoneResume` after the probe rebuilds the link for the kept users and restarts them (ramp from mute); an ACX Pause/Release during Dx cancels the restore and touches no hardware | same as #1 |
+| 5 | Ramp overflowed the 48-op plan above -15 dB | yes (arithmetic) | step widened to ceil(span/16) when needed; compile-time invariant (16 steps x 4 dB >= 63) | host test over every target -63..0 |
+| 6 | ADMAC STATUS_ERR acked and ignored | yes | ISR records it; DPC stops SERDES + channel, marks Faulted, counts; work item mutes the mixer and writes AdmacErrTx/AdmacErrRx | `test_review_0160_admac_error_stops_muted_and_counts` |
+
+ACX contract used (MS Learn, quoted by the fetch): acx-device-enumeration "ACX Moves the streams (if
+any) to their previous state before the device was powered down" after D0Entry; acx-streaming "The
+stream buffer is a system resource and you should release it only when the user mode client closes
+the stream's handle", FreeRtPackets "might happen after the driver processes the WDF release hardware
+callback". The docs do not say whether ACX pauses/releases streams before D0Exit; 0.1.7.0 is correct
+either way (state kept and restored, or already released and untouched). First hardware check of
+this contract: a sleep/resume sheet (H3) after H2.
