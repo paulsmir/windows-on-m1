@@ -230,12 +230,13 @@ nothing prevents it either.
 | Flag | `APPLE_AUDIO_SDZ_RELEASE` (default off, separate from PLATFORM) | Makefile flag pattern of the audio flags |
 | Mu | AUDI `_CRS` gains the guard page; the driver's `_CRS` contract gains `AA_MMIO_SDZ_GUARD` | generated ASL (`J313AppleAudio.asl.inc`) |
 | Host tests first | page semantics (late RENEW → REVOKED), lease expiry, SERDES-off drop, no GPIO path to pin 181 | the existing m1n1 host-test harness |
+| Launch-contract budget (EXP2668) | every `hv_map_hook` (guard page, AP GPIO filter) is one stage-2 operation in the 64-slot launch-contract record; the bench base already uses 61 at checkpoint 2, so P2 needs the integration line's budget (or a contract schema change) first; the replay test in `hv_apple_audio_test.c` covers it | `hv_stage2_state.c`, `hv_launch_j313.c` |
 
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |
 |---|---|---|---|
-| P1 | Left amp on **I2C1** (0x2_3501_4000, power domain ps_i2c1): needs the AUDI `_CRS` range and an A1 plan entry (power + map). The right amp shares I2C3 with the codec (address 0x34). | Mu + m1n1 A1 | S1 onward |
+| P1 | Left amp on **I2C1** (0x2_3501_4000, power domain ps_i2c1): needs the AUDI `_CRS` range and an A1 plan power entry (no map: the launcher passes /arm-io through, EXP2668). The right amp shares I2C3 with the codec (address 0x34). | Mu + m1n1 A1 | S1 onward |
 | P2 | Audio guard page (section 4) and the m1n1 flag `APPLE_AUDIO_SDZ_RELEASE` | m1n1 + Mu | S1 onward |
 | P3 | Speaker ACX render circuit ("Speakers": MCA cluster 1 TX on ports 0+1, its ADMAC TX channel) and the V/I sense capture (cluster 2 RX, 4 x 16-bit channels at 48 kHz, ADMAC RX channel, blocks carrying a capture sequence number) | AppleAudio | S2 onward |
 | P3 detail | Sense FE from Asahi `mca.c` + `macaudio.c`: cluster 2, capture only, clock consumer (`SND_SOC_DAIFMT_CBP_CFP`, GATED, IB_IF). FE prepare: `SYNCGEN_MCLK_SEL = port + 7`, then SYNCGEN enable. RX SERDES: 16 slots x 16 bit, rx mask 0xffff cropped to 4 channels; channels 0..3 = L I, L V, R I, R V (j313.conf `channels = 4`, is/vs 0/1, 2/3). Sense data flows only while the speaker FE clocks run. **Still open (U13):** which BE port(s) carry the amps' sense output (ports 0+1), and the DMA adapter packing for 16-bit samples. A full read of the consumer BE prepare in `mca.c` comes first; S2 measures. Also: lifting the stage-1 forbidden-speaker-port guard in the TX plans (`AaTxAllowed`) must be the model's decision and gets its own review. | AppleAudio | S2 onward |

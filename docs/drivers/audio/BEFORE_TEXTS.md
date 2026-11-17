@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18c, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 onward NOT yet run)
+# Audio — preregistered run sheets (rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -32,8 +32,8 @@ Next: A1 -> H0 -> H1 -> H2 with Pavel, audio last in the evening order.
 **Recovery for every sheet:** the Wi-Fi profile pair (f22f2186 + fd94b781). With AppleAudio
 installed, first `pnputil /disable-device "ACPI\APPL0006\0"`, then
 `pnputil /delete-driver <oemNN.inf> /uninstall`.
-**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 bb91412e**: the
-driver's first I2C or DART access would hit unmapped or unpowered MMIO.
+**Never boot MUAUD004 with AppleAudio installed on an m1n1 other than A1 e0b245a2**: the
+driver's first I2C or DART access would hit unpowered MMIO.
 **Operator card for the evening:** `OPERATOR-CARD.md`. **H1/H2 self-check against the built
 driver:** `H1H2-SELFCHECK.md`.
 Evening order on the bench: Wi-Fi connect -> Bluetooth mouse -> camera -> audio last.
@@ -68,7 +68,7 @@ m1n1 change (a pace = true row for 626/630), not tonight.
 |---|---|---|---|---|
 | 1 | AUDIO-M0 v2 (**PASS, EXP2656**) | m1n1 f22f2186 -> M0 `u-audsdz` f911bd8e (+ APPLE_AUDIO_SDZ_GUARD) | 1 | no |
 | 2 | AUDIO-A0 rev 5 (**PASS, EXP2655**: A0_MISMATCHES 0, receipt 1db48f31…) | none (read-only proxy script) | 0 (at `Running proxy`) | no |
-| 3 | AUDIO-A1 | m1n1 M0 f911bd8e -> A1 `u-audplat` bb91412e (+ APPLE_AUDIO_PLATFORM; routes 626->963, 630->964; SoC watchdog around the plan; reset hook SDZ only) | 1 | yes: present for a hang (self-recovering; card) |
+| 3 | AUDIO-A1 | m1n1 M0 f911bd8e -> A1 `u-audplat` e0b245a2 (+ APPLE_AUDIO_PLATFORM; no audio stage-2 map; routes 626->963, 630->964; SoC watchdog around the plan; reset hook SDZ only) | 1 | yes: present for a hang (self-recovering; card) |
 | 4 | AUDIO-H0 | Mu fd94b781 -> MUAUD004 d9be25cb (+ Device AUDI) | 1 | yes (present) |
 | 5 | AUDIO-H1 | install AppleAudio 0.1.11.0 (41038e54), live, no stream | 0 | yes: plug, then unplug headphones |
 | 6 | AUDIO-H2 | play one 10 s tone | 0 | yes: listening (hearing precondition) |
@@ -82,7 +82,8 @@ Artifacts (this worktree, `.local/handoff/night-20261117/`; every hash is from t
 | Role | File | SHA-256 | Provenance |
 |---|---|---|---|
 | **m1n1 M0 v2 (tonight)** | `drv-audio-m1n1-v2-0ee428cc/m1n1-int-0ee428cc-untagged-u-audsdz.macho` | f911bd8e25b3a76f956b71fdd5df955bd0202e5c99931b0b504a06b4805ad6a4 | integration/all-flags-v2 0ee428cc, untagged as f22f2186: f22f2186's exact flags + APPLE_AUDIO_SDZ_GUARD=1. The same procedure reproduces f22f2186 (u-bench) and 55bc0f71 (u-off) bit for bit. Object diff vs u-bench: + hv_apple_audio.o, hv.o and hv_psci.o differ (the hooks) |
-| **m1n1 A1 v2 (tonight)** | `drv-audio-m1n1-v2-0ee428cc/m1n1-int-0ee428cc-untagged-u-audplat.macho` | bb91412eb0601ed4b65f27d7c534d5283252255f4ec55a131231f3ea12d1eee1 | the same + APPLE_AUDIO_PLATFORM=1. Object diff vs u-bench: also hv_irq_routes.o and hv_apcie_ecam.o, both from the route-table capacity +2 (HV_IRQ_ROUTE_OWNER_AUDIO, printed in the ecam INTx log line). Audio routes are not paced: the only hv_irq_route_set_pace caller is the PCIe INTx registration. Checks: `verify-audio-on-v2.sh` VERIFY_AUDIO_V2 PASS. Reset hook 0x34 bytes = one read-modify-write of pin 181's word (+0x2d4, &~0x6f, &#124;0x2), no call, in both builds; watchdog armed/disarmed strings in A1 only; every f22f2186 symbol present, only audio symbols added. Host: the three audio tests PASS on acd87ec0; full suite 118/122 (the other four: three host-clang -Werror compile errors in files dd12d3d0..acd87ec0 does not touch, and the IRQ_PACE contract test, which PASSes in the git tree but fails in an export because it uses git grep) |
+| **m1n1 A1 v2 (tonight, after EXP2668)** | `drv-audio-m1n1-v2nomap-17603938/m1n1-int-17603938-untagged-u-audplat.macho` | e0b245a2e110bec46f9bde539b31f2a97f98f62b2a0d416a358d6330627ffb28 | branch audio/a1-v2-nomap 17603938 = integration/all-flags-v2 acd87ec0 + 398b8001 (launch-contract stage-2 budget test, RED on bb91412e's source) + 17603938 (the plan installs no stage-2 map; plan 16 -> 10 actions). Same build run reproduces f22f2186 and M0 f911bd8e bit for bit; object diff vs bb91412e: only hv_apple_audio.o (no hv_map_hw reference). verify-audio-on-v2.sh VERIFY_AUDIO_V2 PASS. BUILD-INFO.txt beside it |
+| m1n1 A1 v2 bb91412e (FAILED EXP2668: its six audio stage-2 maps overflowed the 64-slot launch-contract record at checkpoint 2) | `drv-audio-m1n1-v2-0ee428cc/m1n1-int-0ee428cc-untagged-u-audplat.macho` | bb91412eb0601ed4b65f27d7c534d5283252255f4ec55a131231f3ea12d1eee1 | the same + APPLE_AUDIO_PLATFORM=1. Object diff vs u-bench: also hv_irq_routes.o and hv_apcie_ecam.o, both from the route-table capacity +2 (HV_IRQ_ROUTE_OWNER_AUDIO, printed in the ecam INTx log line). Audio routes are not paced: the only hv_irq_route_set_pace caller is the PCIe INTx registration. Checks: `verify-audio-on-v2.sh` VERIFY_AUDIO_V2 PASS. Reset hook 0x34 bytes = one read-modify-write of pin 181's word (+0x2d4, &~0x6f, &#124;0x2), no call, in both builds; watchdog armed/disarmed strings in A1 only; every f22f2186 symbol present, only audio symbols added. Host: the three audio tests PASS on acd87ec0; full suite 118/122 (the other four: three host-clang -Werror compile errors in files dd12d3d0..acd87ec0 does not touch, and the IRQ_PACE contract test, which PASSes in the git tree but fails in an export because it uses git grep) |
 | m1n1 M0 (v1, ran EXP2625) | `drv-audio-m1n1-power-fe840915/m1n1-audio-fe840915-audiosdz.macho` | 8db52c0896d391438dc58893991f21ee9f0b98f3ee9c841b7b7dcf37179faa46 | branch audio/int-gsiv963 fe840915 = integration 628318e7 + GSIV move (f3c052b3, 28b6ab09) + ADT pin proof (aec2c700) + independent-review fixes (bbf7506b test, fe840915): the plan drives SDZ 181 only if the live ADT's `/arm-io/i2c1/audio-tas5770L-spkr-l` `function-reset` names GPIO 181 on the controller with /arm-io/gpio's phandle (else no action, failure 5); the write clears PERIPH [6:5] with MODE/DATA and the log prints the pin word before and after; integration build procedure + bench flags (AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK = 1) + APPLE_AUDIO_SDZ_GUARD=1 |
 | m1n1 A1 (v1, not run; source of the v2 audio files) | `drv-audio-m1n1-sdzhook-db876da9/m1n1-audio-db876da9-audioplat.macho` | 35e654ff0504069d7983711a456ddd52cb74ce098c2dbe77b2e9e2c8332174ad | audio/int-gsiv963 db876da9 = 6c19e6be (SoC watchdog armed 10 s before the executed plan, disabled after it; no /arm-io/wdt -> SDZ only, failure 9) + 54f179ce (RED contract test) + db876da9: the PSCI reset/off hook writes only the SDZ pin word (no audio DART access; it runs under RST-1's 3 s arm). Plus all of fe840915's A1 facts. The db876da9 audiosdz (62baf618) equals M0 8db52c08 except the two version-tag copies (14 bytes); 8db52c08 stays the M0 that ran |
 | m1n1 flags-off proof | `.../m1n1-audio-fe840915-off-untagged.macho` | 55bc0f7123cb20ab5ac4838d362224259ad5a88f2fe5f8d1caabc69102506e82 | = integration flags-off untagged, bit for bit (dcf1b9b8 is the same source, tagged) |
@@ -198,7 +199,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 ## AUDIO-A1 — m1n1 audio platform init
 - WHY: (1) A0 confirmed the nodes; (2) the audio blocks need their power domains before any access;
   (3) the MCA muxes are set only on the Linux kboot path today.
-- Variable: m1n1 M0 f911bd8e -> A1 bb91412e (+ APPLE_AUDIO_PLATFORM=1, which also compiles the watchdog guard; both untagged). Mu fd94b781; no audio package. Precondition: M0 v2 PASS; A0 rev 5 at the proxy stop before the A1 launch, read by the architect. Pavel present (`OPERATOR-CARD.md`).
+- Variable: m1n1 M0 f911bd8e -> A1 e0b245a2 (+ APPLE_AUDIO_PLATFORM=1, which also compiles the watchdog guard; both untagged). Mu fd94b781; no audio package. Precondition: M0 v2 PASS; A0 rev 5 at the proxy stop before the A1 launch, read by the architect. Pavel present (`OPERATOR-CARD.md`).
 - Expected, in this order in full.log:
   - `HV: audio platform watchdog armed 10s (ticks=240000000) ctl=0x<c> count=<a>-><b>` (ctl and
     count are evidence only: CTL is expected to read 0x4 and the count to grow by about 240 per
@@ -206,7 +207,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - `CLK: MCA clock registers @ 0x23b0400d4 (0x18)`, `CLK: Initialized 6 MCA clock muxes`;
   - `WDT registers @ 0x...`, `WDT disabled` (wdt_disable), then
     `HV: audio platform watchdog disarmed ctl=0x<c>` (expected 0x0);
-  - `HV: audio platform flags=3 actions=16 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x00076a02->0x00076a02`
+  - `HV: audio platform flags=3 actions=10 failed_mask=0x0 skipped_mask=0x0 refused=0 SDZ(pin 181) word 0x00076a02->0x00076a02`
     (EXP2625's word; otherwise judge by the M0 word rule). Plan index = failed_mask / skipped_mask bit, with the power action it
   depends on:
 
@@ -217,13 +218,13 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   | 5 | MCA muxes (mca-switch reg[2]) | 1 |
   | 6 | audio DART stream 2 off | 3 |
   | 7 | codec reset release (nub GPIO, always on) | - |
-  | 8, 9 | map MCA cluster, MCA switch | 1 |
-  | 10 | map ADMAC | 2 |
-  | 11 | map NCO | - (not a plan domain) |
-  | 12 | map I2C3 | 4 |
-  | 13 | map audio DART | 3 |
-  | 14 | route 626->963 | 2 |
-  | 15 | route 630->964 | 4 |
+  | 8 | route 626->963 | 2 |
+  | 9 | route 630->964 | 4 |
+
+  - `LAUNCH_CONTRACT checkpoint=2 sequence=3 captured` and `checkpoint=3 sequence=4 captured`;
+    contract.bin checkpoint 2: 61 mappings (as M0 EXP2656) and 15 IRQ routes (M0's 13 + 626->963,
+    630->964). The audio blocks reach the guest through the launcher's /arm-io passthrough
+    (`PT[200000000:235200000]` and `PT[235204000:23b7001c0] -> HW:HW`), not through an audio map.
 
   Boot otherwise as in M0; the AGX scanout (889) is unaffected. Audio routes 626/630 are level
   with pace = false (IRQ_PACE is a per-route opt-in, PCIe INTx only). Bench gate: no PACED or
@@ -266,7 +267,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - WHY: (1) MUAUD004 differs from MUCPCWIFI001 only by Device AUDI (iasl diff), so Wi-Fi, AGX and
   SMC nodes are unchanged; (2) the AUDI interrupts are the registry GSIVs 963/964 (contract test
   against the registry); (3) no driver binds APPL0006 yet.
-- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 bb91412e; no audio package.
+- Variable: Mu fd94b781 -> d9be25cb. m1n1 A1 e0b245a2; no audio package.
 - Expected:
   - `ACPI\APPL0006\0` present with Code 28;
   - its resources list IRQs 963 and 964, level;
