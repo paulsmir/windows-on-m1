@@ -196,6 +196,8 @@ void SpPlayback(struct sp_ctx *ctx, int active, uint64_t now_ticks)
 {
     if (!ctx)
         return;
+    if (!active && ctx->playback_active)
+        ctx->play_end_ticks = now_ticks;
     ctx->playback_active = active ? 1 : 0;
     if (active && ctx->last_block_ticks)
         ctx->last_block_ticks = now_ticks; /* timeout starts with playback, as in Asahi */
@@ -280,11 +282,15 @@ int32_t SpProcessBlock(struct sp_ctx *ctx, const int16_t *frames, uint32_t nfram
     }
     ComputeAlphas(ctx, sample_rate);
 
-    if (ctx->last_block_ticks && now_ticks > ctx->last_block_ticks) {
-        uint64_t dt = now_ticks - ctx->last_block_ticks;
+    /* Gap cooling only for the idle part of a gap.  Deviation from speakersafetyd
+     * (conservative): there the sense stream exists only while playing, so a gap is idle time;
+     * here the sense capture runs whenever the link is up, and the part of a gap with playback
+     * in it is lost data (no cooling credit; its heating is bounded by the lock timeout). */
+    if (ctx->last_block_ticks && !ctx->playback_active) {
+        uint64_t from = ctx->play_end_ticks > ctx->last_block_ticks ? ctx->play_end_ticks : ctx->last_block_ticks;
         uint64_t pt = (uint64_t)nframes * SP_TICKS_PER_SEC / sample_rate;
-        if (dt > 4u * pt)
-            Cool(ctx, dt - pt);
+        if (now_ticks > from && now_ticks - from > 4u * pt)
+            Cool(ctx, now_ticks - from - pt);
     }
 
     for (i = 0; i < p->speaker_count; i++) {

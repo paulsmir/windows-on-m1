@@ -352,8 +352,17 @@ hardware-level guard in m1n1.** Rationale:
 - Deliberate deviations from speakersafetyd, all in the conservative
   direction: idle-gap cooling uses 100 ms backward-Euler steps (decays slower
   than the exact two-pole solution) capped at 800 s; no cooling credit across
-  sleep; any sense gap during playback restarts the model at T_lim; heating
-  steps round up by 1 n°C.
+  sleep; heating steps round up by 1 n°C. Sense gaps (stage 3, 2026-11-17,
+  correcting the earlier wording "any sense gap during playback restarts the
+  model", which the code did only beyond the lock timeout):
+  - a gap longer than lock_timeout during playback -> LOCKED, model restarts
+    at T_lim;
+  - a shorter gap with playback in it earns no cooling credit (speakersafetyd
+    cools any gap of 4+ periods: there the sense stream exists only while
+    playing; here sense runs whenever the link is up, so a playing gap is lost
+    data, and its unmodelled heating is bounded by lock_timeout);
+  - only the part of a gap after playback stopped is cooled
+    (`play_end_ticks`; test TestSenseGapWhilePlaying).
 
 **State machine** (`SpInit/SpPlayback/SpSense/SpProcessBlock/SpTick/SpAmpFault`):
 

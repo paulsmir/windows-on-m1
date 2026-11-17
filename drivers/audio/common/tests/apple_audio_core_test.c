@@ -516,6 +516,46 @@ static uint32_t Rand(void)
     return g_lcg >> 8;
 }
 
+/*
+ * Stage 3 (deviation from speakersafetyd, conservative): a gap in the sense data while the
+ * amps were playing is lost data, not idle time - no cooling is credited for it.  Without
+ * playback the same gap cools (sense keeps running in this design, so idle gaps exist).
+ */
+static void TestSenseGapWhilePlaying(void)
+{
+    struct sp_ctx play, idle, ctl, mid;
+    uint64_t now = MS(1000), pt = MS(10), t0; /* the glue's 480-frame (10 ms) blocks */
+    int32_t gain = 0;
+
+    FillSense(6000, 6000); /* heat the coil */
+    CHECK(SpInit(&play, M()->protection, 1) == SP_STATE_LOCKED);
+    SpSense(&play, 1, now);
+    SpPlayback(&play, 1, now);
+    t0 = RunSeconds(&play, now, 3.0, &gain);
+    idle = play;
+    SpPlayback(&idle, 0, t0);         /* idle: playback stopped before the gap */
+    mid = idle;
+    ctl = play;                       /* control: the same block with no gap */
+    FillSense(0, 0);
+    (void)SpProcessBlock(&ctl, g_frames, 480u, 48000u, t0 + pt);
+    (void)SpProcessBlock(&play, g_frames, 480u, 48000u, t0 + MS(200) + pt); /* 200 ms < lock timeout */
+    (void)SpProcessBlock(&idle, g_frames, 480u, 48000u, t0 + MS(200) + pt);
+    CHECK(play.s[0].t_coil_ndeg == ctl.s[0].t_coil_ndeg && play.s[0].t_magnet_ndeg == ctl.s[0].t_magnet_ndeg);
+    CHECK(idle.s[0].t_coil_ndeg < ctl.s[0].t_coil_ndeg);  /* an idle gap still cools */
+    /* Playback inside an otherwise idle gap: credit only for the part after it stopped
+     * (gap cooling runs in 100 ms steps: 400 ms idle vs 350 ms after the stop). */
+    ctl = mid;
+    SpPlayback(&mid, 1, t0 + MS(10));
+    SpPlayback(&mid, 0, t0 + MS(50));
+    (void)SpProcessBlock(&mid, g_frames, 480u, 48000u, t0 + MS(400) + pt);
+    (void)SpProcessBlock(&ctl, g_frames, 480u, 48000u, t0 + MS(400) + pt);  /* idle the whole gap */
+    CHECK(mid.s[0].t_coil_ndeg > ctl.s[0].t_coil_ndeg);
+    idle = play; /* reuse: the no-gap block of the playing context */
+    CHECK(mid.s[0].t_coil_ndeg < idle.s[0].t_coil_ndeg);
+    /* Still playing at the block: no credit at all, however long the gap below the timeout. */
+    CHECK(play.playback_active && play.state != SP_STATE_FAULT);
+}
+
 static void TestProtectionSyntheticProperties(void)
 {
     /* One speaker, fast time constants, low limits: not a real speaker. */
@@ -1163,6 +1203,7 @@ int main(void)
     TestI2c();
     TestTasCaps();
     TestProtection();
+    TestSenseGapWhilePlaying();
     TestProtectionSyntheticProperties();
     TestSpeakerPath();
     TestJackAndFormats();

@@ -104,6 +104,7 @@ struct sp_ctx {
     int sense_running;
     int model_initialised;
     int model_stale;           /* sense gap while playing: restart worst case */
+    uint64_t play_end_ticks;   /* when playback last stopped: gap cooling counts only after it */
     uint64_t last_block_ticks;
     int32_t group_gain_cdb;
 };
