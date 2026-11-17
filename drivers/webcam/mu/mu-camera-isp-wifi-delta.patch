@@ -1,0 +1,110 @@
+--- MUCPCWIFI-verify/mu/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.dsc	2026-11-15 22:30:42
++++ MUCAMWIFI001/mu/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.dsc	2026-11-17 15:38:57
+@@ -48,6 +48,8 @@
+   J313_KBD_BACKLIGHT                        = TRUE
+   # Wireless PCI segment 1 (MCFG entry 1 + PCI1/RP00 SSDT, G3b _PRT INTA/INTB); default off.
+   J313_WIFI_PCIE                            = FALSE
++  # Built-in camera candidate (APPL0004 SSDT + ICFG fill from the ADT). Never a default.
++  J313_CAMERA_ISP                           = FALSE
+   J313_AGX_RESERVE_V2_PROFILE                = FALSE
+ 
+ [BuildOptions.common]
+@@ -86,13 +88,20 @@
+   
+ 
+ [Components.common]
++!if $(J313_CAMERA_ISP) == TRUE
++  AppleSiliconPkg/Drivers/AispCameraAcpiDxe/AispCameraAcpiDxe.inf
++!endif
+ 
+ !if $(J313_ANS_NATIVE_PROFILE) == TRUE
+ !if $(J313_ANS_DIRECT) == TRUE
+ !if $(J313_AGX_ABI_ADMISSION_PROFILE) == TRUE
+ !if $(J313_KBD_BACKLIGHT) == TRUE
+ !if $(J313_WIFI_PCIE) == TRUE
++!if $(J313_CAMERA_ISP) == TRUE
++  MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifiCam.inf
++!else
+   MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifi.inf
++!endif
+ !else
+   MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbd.inf
+ !endif
+--- MUCPCWIFI-verify/mu/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.fdf	2026-11-15 22:30:42
++++ MUCAMWIFI001/mu/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.fdf	2026-11-17 15:38:57
+@@ -279,13 +279,20 @@
+   #
+   INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+   INF AppleSiliconPkg/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
++!if $(J313_CAMERA_ISP) == TRUE
++  INF AppleSiliconPkg/Drivers/AispCameraAcpiDxe/AispCameraAcpiDxe.inf
++!endif
+   INF MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+ !if $(J313_ANS_NATIVE_PROFILE) == TRUE
+ !if $(J313_ANS_DIRECT) == TRUE
+ !if $(J313_AGX_ABI_ADMISSION_PROFILE) == TRUE
+ !if $(J313_KBD_BACKLIGHT) == TRUE
+ !if $(J313_WIFI_PCIE) == TRUE
++!if $(J313_CAMERA_ISP) == TRUE
++  INF RuleOverride=ACPITABLE MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifiCam.inf
++!else
+   INF RuleOverride=ACPITABLE MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifi.inf
++!endif
+ !else
+   INF RuleOverride=ACPITABLE MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbd.inf
+ !endif
+--- MUCPCWIFI-verify/mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifiCam.inf	1970-01-01 01:00:00
++++ MUCAMWIFI001/mu/Platform/MacBookAirMid2020Pkg/AcpiTables/DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifiCam.inf	2026-11-17 15:39:14
+@@ -0,0 +1,52 @@
++## @file
++#  GPU daily profile (AGX ABI admission SSDT) + ANS-DIRECT APPL0003 (physical controller+mailbox).
++#
++#  AcpiPlatformDxe reads only the firmware file selected by
++#  PcdDeviceAcpiTableStorageFile.  This profile therefore keeps the same file
++#  GUID and baseline tables as DeviceAcpiTables.inf, and adds the AGX SSDT as
++#  one more RAW section in that live storage file.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = DeviceAcpiTablesAgxAbiAdmissionAnsDirectKbdWifiCam
++  FILE_GUID                      = 3ff4732c-9411-4e10-a10c-8b39df282e83
++  MODULE_TYPE                    = USER_DEFINED
++  VERSION_STRING                 = 1.0
++
++[Sources]
++  DBG2.aslc
++  MCFGWifi.aslc
++  DSDTAnsDirectKbd.asl
++  J313AppleAgxAbiAdmissionSsdt.asl
++  J313WifiPci1Ssdt.asl
++  J313AppleIspSsdt.asl
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  ArmPlatformPkg/ArmPlatformPkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  AppleSiliconPkg/AppleSiliconPkg.dec
++
++[FixedPcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId          ## CONSUMES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision    ## CONSUMES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId              ## CONSUMES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId         ## CONSUMES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision        ## CONSUMES
++  gArmTokenSpaceGuid.PcdPciBusMin
++  gArmTokenSpaceGuid.PcdPciBusMax
++  gArmTokenSpaceGuid.PcdPciMmio32Base
++  gArmTokenSpaceGuid.PcdPciMmio32Size
++  gEfiMdePkgTokenSpaceGuid.PcdPciMmio32Translation
++  gEfiMdePkgTokenSpaceGuid.PcdPciMmio64Translation
++  gArmTokenSpaceGuid.PcdPciMmio64Base
++  gArmTokenSpaceGuid.PcdPciMmio64Size
++  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress
++  gAppleSiliconPkgTokenSpaceGuid.PcdPciExpressBarSize
++  gAppleSiliconPkgTokenSpaceGuid.PcdPciExpressBarLimit
++  gAppleSiliconPkgTokenSpaceGuid.PcdAppleUartBase
