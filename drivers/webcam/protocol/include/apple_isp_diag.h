@@ -37,7 +37,9 @@ struct aisp_diag_addrs {
     uint64_t dapf_pa;              /* ADT dart-isp reg[5]: DAPF slots of 0x40 bytes */
     uint64_t pmgr_pa;              /* PMGR page holding the parent power states */
     uint32_t ps_isp_sys, ps_rmx;   /* offsets in that page */
-    /* DART error registers of the SoC's DART format (read only, never cleared) */
+    /* DART error registers of the SoC's DART format.  The diagnostics only
+     * read them; DartInit reads them into AispDartErrorAtInit and clears
+     * ERROR (write-1-to-clear) before the stream is enabled. */
     uint32_t dart_error, dart_addr_lo, dart_addr_hi;
 };
 const struct aisp_diag_addrs *aisp_diag_addrs_lookup(uint32_t soc_id);

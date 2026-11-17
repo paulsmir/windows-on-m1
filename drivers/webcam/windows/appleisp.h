@@ -156,6 +156,8 @@ typedef struct _AISP_DEVICE {
     ULONG DapfError;          /* receipt: decode rc / status, then 0x100 + slot of a read-back mismatch */
     ULONG DapfProgrammed;     /* receipt: boots that programmed and verified the filter */
     ULONG DapfReadback[2][6]; /* receipt: slots 0-1 after programming: r0, r4, start lo/hi, end lo/hi */
+#define AISP_DART_ERR_SLOTS 3u
+    ULONG DartErrorAtInit[AISP_DART_ERR_SLOTS][3]; /* receipt: ERROR, ADDR_LO, ADDR_HI before the clear */
 #if AISP_DIAG
     struct aisp_diag Diag;    /* core snapshot at the failing boot step */
     ULONG64 DiagBootStart;    /* KeQueryInterruptTime at the boot start (100 ns) */

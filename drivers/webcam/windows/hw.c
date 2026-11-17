@@ -177,12 +177,24 @@ static NTSTATUS DartInit(PAISP_DEVICE Dev)
     }
     /* All instances share one table (Asahi: several iommus, one domain).
      * m1n1 dart_init steps: refuse a locked DART, enable the stream, TTBR0 =
-     * L1, other TTBRs invalid, TCR = translate.  The DAPF is programmed by
-     * m1n1 before guest entry (DESIGN.md U6), never by this driver. */
+     * L1, other TTBRs invalid, TCR = translate.  The DAPF was programmed just
+     * before by DapfProgram (DAPF.md option A). */
+    const struct aisp_diag_addrs *ea = aisp_diag_addrs_lookup(Dev->Soc->soc_id);
+    RtlZeroMemory(Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
     for (ULONG i = 0; i < Dev->Soc->dart_count; i++) {
         volatile UCHAR *d = Dev->WindowVa[WIN_DART(i)];
         if (READ_REGISTER_ULONG(DREG(d, f->lock_reg)) & f->lock_bit)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
+        /* Clean error baseline (E2-DAPF.md section 1): record what the
+         * error registers hold from before this boot, then clear ERROR
+         * (write-1-to-clear, as m1n1 proxyclient hw/dart8020.py at init), so a
+         * FLAG seen at a later failure was latched during this boot. */
+        if (ea != NULL && i < AISP_DART_ERR_SLOTS) {
+            Dev->DartErrorAtInit[i][0] = READ_REGISTER_ULONG(DREG(d, ea->dart_error));
+            Dev->DartErrorAtInit[i][1] = READ_REGISTER_ULONG(DREG(d, ea->dart_addr_lo));
+            Dev->DartErrorAtInit[i][2] = READ_REGISTER_ULONG(DREG(d, ea->dart_addr_hi));
+            WRITE_REGISTER_ULONG(DREG(d, ea->dart_error), 0xffffffffu);
+        }
         if (f->gen == AISP_DART_GEN2)
             WRITE_REGISTER_ULONG(DREG(d, f->streams_reg + 4 * (sid >> 5)), 1u << (sid & 31));
         else

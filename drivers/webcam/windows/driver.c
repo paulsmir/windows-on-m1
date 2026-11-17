@@ -194,6 +194,8 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispDapfError", Dev->DapfError);
     PutDword(key, L"AispDapfProgrammed", Dev->DapfProgrammed);
     PutBinary(key, L"AispDapfReadback", Dev->DapfReadback, sizeof(Dev->DapfReadback));
+    /* DART error registers as found at the last DartInit, before the clear. */
+    PutBinary(key, L"AispDartErrorAtInit", Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
 #if AISP_DIAG
     /* Boot-failure snapshot (appleisp.h AISP_DIAG); all zero when no step failed. */
     PutDword(key, L"AispDiagTaken", Dev->Diag.taken);
