@@ -582,6 +582,7 @@ void bcm_scb_init(bcm_scb *m, uint32_t enabled)
 {
     m->enabled = enabled ? 1u : 0u;
     m->inassoc = m->secure = m->ptk = m->gtk = m->sends = m->pending = m->authorized = m->fallback = 0;
+    m->repairs = m->repairing = 0;
 }
 
 uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
@@ -614,12 +615,19 @@ uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
     case BCM_SCBE_AUTH_OK:
         if (m->pending) {
             m->pending = 0;
+            m->repairing = 0;
             m->authorized = 1;
         }
         return 0;
     case BCM_SCBE_AUTH_FAIL:
         if (!m->pending)
             return 0;
+        if (m->repairing) {
+            m->pending = 0;
+            m->repairing = 0;
+            m->fallback = 1;
+            return BCM_SCBA_FALLBACK;
+        }
         if (m->sends < 2u) {
             m->sends++;
             return BCM_SCBA_SEND_AUTH;
@@ -627,6 +635,20 @@ uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
         m->pending = 0;
         m->fallback = 1;
         return BCM_SCBA_FALLBACK;
+    case BCM_SCBE_AUTHO_LOST:
+        if (!m->authorized || m->pending)
+            return 0;
+        if (!m->repairs) {
+            m->repairs = 1;
+            m->repairing = 1;
+            m->pending = 1;
+            return BCM_SCBA_SEND_AUTH;
+        }
+        if (!m->fallback) {
+            m->fallback = 1;
+            return BCM_SCBA_FALLBACK;
+        }
+        return 0;
     case BCM_SCBE_DISASSOC: {
         uint32_t a = m->authorized ? BCM_SCBA_SEND_DEAUTH : 0u;
         bcm_scb_init(m, 1);
@@ -635,4 +657,24 @@ uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
     default:
         return 0;
     }
+}
+
+uint32_t bcm_conn_class(uint32_t psk, uint32_t open, uint32_t uc_ccmp, uint32_t uc_none, uint32_t mc_ccmp,
+                        uint32_t mc_none)
+{
+    if (psk && uc_ccmp && mc_ccmp)
+        return BCM_CONN_PSK;
+    if (open && uc_none && mc_none && !psk && !uc_ccmp && !mc_ccmp)
+        return BCM_CONN_OPEN;
+    return BCM_CONN_REFUSED;
+}
+
+uint32_t bcm_scb_assoc_event(uint32_t conn_class)
+{
+    return conn_class == BCM_CONN_OPEN ? BCM_SCBE_ASSOC_OPEN : BCM_SCBE_ASSOC_SECURE;
+}
+
+uint32_t bcm_roam_engine_allowed(uint32_t scb_enabled, uint32_t want)
+{
+    return want && !scb_enabled ? 1u : 0u;
 }

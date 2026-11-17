@@ -269,13 +269,29 @@ int bcm_sta_info_flags(const uint8_t *b, uint32_t n, uint32_t *flags, uint32_t *
  * result outside a pending send changes nothing; the deauthorize goes out at the
  * disassociation only after an accepted authorize.  The caller reports AUTH_OK only when the
  * ioctl succeeded and the peer's sta_info does not deny AUTHO. */
+/* 0.1.64.0: AUTHO_LOST = the peer's sta_info shows AUTHO clear after an accepted authorize
+ * (checked after every key install and every associated scan): one re-authorize; a failed
+ * repair or a second loss asks for the fallback once; nothing more for the association. */
 enum { BCM_SCBE_ASSOC_OPEN = 1u, BCM_SCBE_ASSOC_SECURE = 2u, BCM_SCBE_KEY_PTK = 3u, BCM_SCBE_KEY_GTK = 4u,
-       BCM_SCBE_AUTH_OK = 5u, BCM_SCBE_AUTH_FAIL = 6u, BCM_SCBE_DISASSOC = 7u };
+       BCM_SCBE_AUTH_OK = 5u, BCM_SCBE_AUTH_FAIL = 6u, BCM_SCBE_DISASSOC = 7u, BCM_SCBE_AUTHO_LOST = 8u };
 enum { BCM_SCBA_SEND_AUTH = 1u, BCM_SCBA_SEND_DEAUTH = 2u, BCM_SCBA_FALLBACK = 4u };
 typedef struct bcm_scb {
-    uint32_t enabled, inassoc, secure, ptk, gtk, sends, pending, authorized, fallback;
+    uint32_t enabled, inassoc, secure, ptk, gtk, sends, pending, authorized, fallback, repairs, repairing;
 } bcm_scb;
 void bcm_scb_init(bcm_scb *m, uint32_t enabled);
 uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev);
+
+/* 0.1.64.0: the connection classes the miniport accepts.  ADD A NEW AKM OR CIPHER ONLY HERE
+ * (with its row in test_conn_class): anything not listed is BCM_CONN_REFUSED at the connect
+ * and is never authorized early.  OPEN needs no RSN element of any kind (no PSK, no CCMP);
+ * every RSN class is authorized only after its keys (bcm_scb_assoc_event). */
+enum { BCM_CONN_REFUSED = 0u, BCM_CONN_OPEN = 1u, BCM_CONN_PSK = 2u };
+uint32_t bcm_conn_class(uint32_t psk, uint32_t open, uint32_t uc_ccmp, uint32_t uc_none, uint32_t mc_ccmp,
+                        uint32_t mc_none);
+/* the association event for a class: ASSOC_OPEN only for BCM_CONN_OPEN, otherwise SECURE */
+uint32_t bcm_scb_assoc_event(uint32_t conn_class);
+/* 0.1.64.0 (review S1): a firmware roam would change the peer without the machine (new peer
+ * unauthorized, stale BSSID): the roam engine runs only while authorization is off */
+uint32_t bcm_roam_engine_allowed(uint32_t scb_enabled, uint32_t want);
 
 #endif

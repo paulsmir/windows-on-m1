@@ -62,34 +62,39 @@ static void test_scb_authorize(void)
     assert(bcm_sta_info_flags(b, 16, &f, &ver, &len) == 1 && f == 0x18u && !(f & BCM_STA_AUTHO));
 }
 
-/* 0.1.63.0: production port authorization (EXP2700 X0: AUTHO never set with the host
- * supplicant; EXP2701 C5: 121 sets AUTHO and the associated scan stays CLEAN).  Exhaustive
- * over every event sequence of length 1..6, enabled 0/1, against the contract:
+/* 0.1.63.0 / 0.1.64.0: production port authorization (EXP2700 X0: AUTHO never set with the
+ * host supplicant; EXP2701 C5: 121 sets AUTHO and the associated scan stays CLEAN).
+ * Exhaustive over every event sequence of length 1..6 (8 events), enabled 0/1, against the
+ * contract (reference bookkeeping below):
  *  - nothing happens with the machine disabled;
- *  - SEND_AUTH only in an association: at ASSOC_OPEN, or for a secured one once both keys
- *    are in; at most twice per association (one retry), never after AUTH_OK;
- *  - SEND_DEAUTH only at DISASSOC and only after an AUTH_OK of the same association;
- *  - FALLBACK exactly when the second send of the association fails;
- *  - a key after AUTH_OK (rekey) or any result outside a pending send changes nothing. */
+ *  - SEND_AUTH in an association: at ASSOC_OPEN, or for a secured one once both keys are in;
+ *    one retry of the first authorize, never after it was accepted (a rekey does nothing);
+ *  - 0.1.64.0 repair: AUTHO_LOST after an accepted authorize re-sends once; a failed repair
+ *    or a second loss asks for the FALLBACK once; nothing more for the association;
+ *  - SEND_DEAUTH only at DISASSOC and only after an accepted authorize of that association. */
 static void test_scb_machine(void)
 {
-    static const uint32_t evs[7] = {BCM_SCBE_ASSOC_OPEN, BCM_SCBE_ASSOC_SECURE, BCM_SCBE_KEY_PTK, BCM_SCBE_KEY_GTK,
-                                    BCM_SCBE_AUTH_OK, BCM_SCBE_AUTH_FAIL, BCM_SCBE_DISASSOC};
-    uint32_t len, code, en, total = 0;
+    static const uint32_t evs[8] = {BCM_SCBE_ASSOC_OPEN, BCM_SCBE_ASSOC_SECURE, BCM_SCBE_KEY_PTK, BCM_SCBE_KEY_GTK,
+                                    BCM_SCBE_AUTH_OK, BCM_SCBE_AUTH_FAIL, BCM_SCBE_DISASSOC, BCM_SCBE_AUTHO_LOST};
+    uint32_t len, code, en, total = 0, expect = 0, pw = 1;
+    for (len = 1; len <= 6; len++) {
+        pw *= 8u;
+        expect += 2u * pw;
+    }
     for (en = 0; en < 2; en++)
         for (len = 1; len <= 6; len++) {
             uint32_t n = 1, i;
             for (i = 0; i < len; i++)
-                n *= 7u;
+                n *= 8u;
             for (code = 0; code < n; code++) {
                 bcm_scb m;
                 uint32_t c = code, k;
-                /* reference bookkeeping of the contract */
-                int inassoc = 0, secure = 0, p = 0, g = 0, sends = 0, pending = 0, authed = 0, fails = 0;
+                int inassoc = 0, secure = 0, p = 0, g = 0, sends = 0, pending = 0, authed = 0, fb = 0;
+                int repairs = 0, repairing = 0;
                 bcm_scb_init(&m, en);
                 for (k = 0; k < len; k++) {
-                    uint32_t ev = evs[c % 7u], a;
-                    c /= 7u;
+                    uint32_t ev = evs[c % 8u], a, want = 0;
+                    c /= 8u;
                     a = bcm_scb_event(&m, ev);
                     if (!en) {
                         assert(a == 0);
@@ -98,52 +103,78 @@ static void test_scb_machine(void)
                     switch (ev) {
                     case BCM_SCBE_ASSOC_OPEN:
                     case BCM_SCBE_ASSOC_SECURE:
-                        inassoc = 1; secure = ev == BCM_SCBE_ASSOC_SECURE; p = g = sends = authed = fails = 0;
-                        pending = !secure;
-                        assert(a == (secure ? 0u : BCM_SCBA_SEND_AUTH));
-                        sends = secure ? 0 : 1;
+                        inassoc = 1; secure = ev == BCM_SCBE_ASSOC_SECURE;
+                        p = g = authed = fb = repairs = repairing = 0;
+                        sends = pending = secure ? 0 : 1;
+                        want = secure ? 0u : BCM_SCBA_SEND_AUTH;
                         break;
                     case BCM_SCBE_KEY_PTK:
-                    case BCM_SCBE_KEY_GTK: {
-                        int due;
+                    case BCM_SCBE_KEY_GTK:
                         if (ev == BCM_SCBE_KEY_PTK) p = 1; else g = 1;
-                        due = inassoc && secure && p && g && sends == 0 && !authed && fails == 0;
-                        assert(a == (due ? BCM_SCBA_SEND_AUTH : 0u));
-                        if (due) { sends = 1; pending = 1; }
+                        if (inassoc && secure && p && g && sends == 0) {
+                            sends = 1; pending = 1; want = BCM_SCBA_SEND_AUTH;
+                        }
                         break;
-                    }
                     case BCM_SCBE_AUTH_OK:
-                        if (pending) { assert(a == 0); pending = 0; authed = 1; }
-                        else assert(a == 0);
+                        if (pending) { pending = 0; authed = 1; repairing = 0; }
                         break;
                     case BCM_SCBE_AUTH_FAIL:
-                        if (pending) {
-                            fails++;
-                            if (sends < 2) { assert(a == BCM_SCBA_SEND_AUTH); sends++; }
-                            else { assert(a == BCM_SCBA_FALLBACK); pending = 0; }
-                        } else {
-                            assert(a == 0);
+                        if (pending && repairing) { pending = 0; repairing = 0; fb = 1; want = BCM_SCBA_FALLBACK; }
+                        else if (pending && sends < 2) { sends++; want = BCM_SCBA_SEND_AUTH; }
+                        else if (pending) { pending = 0; fb = 1; want = BCM_SCBA_FALLBACK; }
+                        break;
+                    case BCM_SCBE_AUTHO_LOST:
+                        if (authed && !pending) {
+                            if (!repairs) { repairs = 1; repairing = 1; pending = 1; want = BCM_SCBA_SEND_AUTH; }
+                            else if (!fb) { fb = 1; want = BCM_SCBA_FALLBACK; }
                         }
                         break;
                     case BCM_SCBE_DISASSOC:
-                        assert(a == (authed ? BCM_SCBA_SEND_DEAUTH : 0u));
-                        inassoc = 0; p = g = sends = pending = authed = fails = 0;
+                        want = authed ? BCM_SCBA_SEND_DEAUTH : 0u;
+                        inassoc = secure = p = g = sends = pending = authed = fb = repairs = repairing = 0;
                         break;
                     default:
                         assert(0);
                     }
+                    assert(a == want);
                     assert(m.authorized == (uint32_t)authed);
+                    assert(m.fallback == (uint32_t)fb);
+                    assert(m.repairs == (uint32_t)repairs);
                 }
                 total++;
             }
         }
-    assert(total == 2u * (7u + 49u + 343u + 2401u + 16807u + 117649u));
+    assert(total == expect);
+}
+
+/* 0.1.64.0: which connections the miniport accepts and how they are authorized.  Rule: a new
+ * AKM or cipher is added only here, with its own row; anything not listed is refused at the
+ * connect and is never authorized early (an RSN connection treated as open would get ioctl
+ * 121 before its EAP / 4-way). */
+static void test_conn_class(void)
+{
+    uint32_t v;
+    for (v = 0; v < 64u; v++) {
+        int psk = v & 1, open = (v >> 1) & 1, uc = (v >> 2) & 1, ucn = (v >> 3) & 1, mc = (v >> 4) & 1, mcn = (v >> 5) & 1;
+        uint32_t want = (psk && uc && mc) ? BCM_CONN_PSK
+                      : (open && ucn && mcn && !psk && !uc && !mc) ? BCM_CONN_OPEN : BCM_CONN_REFUSED;
+        assert(bcm_conn_class((uint32_t)psk, (uint32_t)open, (uint32_t)uc, (uint32_t)ucn, (uint32_t)mc, (uint32_t)mcn) == want);
+    }
+    assert(bcm_scb_assoc_event(BCM_CONN_PSK) == BCM_SCBE_ASSOC_SECURE);
+    assert(bcm_scb_assoc_event(BCM_CONN_OPEN) == BCM_SCBE_ASSOC_OPEN);
+    assert(bcm_scb_assoc_event(BCM_CONN_REFUSED) == BCM_SCBE_ASSOC_SECURE);   /* never early */
+    assert(bcm_scb_assoc_event(77u) == BCM_SCBE_ASSOC_SECURE);
+    /* S1 (0.1.63.0 review): a firmware roam would bypass the machine - the roam engine is
+     * refused while authorization is on */
+    assert(bcm_roam_engine_allowed(1, 1) == 0 && bcm_roam_engine_allowed(1, 0) == 0);
+    assert(bcm_roam_engine_allowed(0, 1) == 1 && bcm_roam_engine_allowed(0, 0) == 0);
 }
 
 int main(void)
 {
     test_scb_authorize();
     test_scb_machine();
+    test_conn_class();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];

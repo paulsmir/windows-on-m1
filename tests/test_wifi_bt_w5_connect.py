@@ -1088,7 +1088,7 @@ class W5Connect(unittest.TestCase):
         conn = MP[MP.index("InterlockedExchange(&w->ConnState, WLAN_CONN_ASSOCIATED);\n            WlanSetLink(w->Adapter, TRUE, w);"):]
         conn = conn[:conn.index("break;")]
         self.assertIn('w->VarScbAuthorize = WlanReadVarOr(Device, L"ScbAuthorize", 1, 1);', conn)
-        self.assertIn("bcm_scb_event(&w->Scb, c->Psk ? BCM_SCBE_ASSOC_SECURE : BCM_SCBE_ASSOC_OPEN)", conn)
+        self.assertIn("bcm_scb_event(&w->Scb, bcm_scb_assoc_event(c->ConnClass))", conn)
         keys = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
         self.assertLess(keys.index("BcmBusSetKey(bus, kb, &fw)"), keys.index("BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK"))
         self.assertLess(keys.index("BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK"), keys.index("WlanCompleteM3(Work->Request, st);"))
@@ -1114,6 +1114,28 @@ class W5Connect(unittest.TestCase):
         # flowring create max_items; the key accepts 768 and every flowring slot has room for it
         self.assertIn("#define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_CAP_ITEM * BCM_FLOWRING_ITEMSIZE)", BUS)
         self.assertIn("Ctx->FlowMaxItems ? Ctx->FlowMaxItems : BCM_FLOWRING_MAX_ITEM", BUS)   # default 512
+
+    def test_scb_review_0164(self):
+        # 0.1.64.0 (cross-review of 0.1.63.0): S1 - the firmware roam engine is refused while
+        # authorization is on (RoamEngine and the roam part of AllAsBrcmfmac); watch item - AUTHO
+        # re-checked after every key install and every associated scan, repaired once
+        # (bcm_scb_event AUTHO_LOST); the connection class decides open vs secured, and the
+        # place to add a new AKM is marked with the refuse-at-connect rule.
+        keys = body(MP, "static VOID WlanBrcmfmacKeys(_In_ WDFDEVICE Device, _In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus)\n{")
+        self.assertLess(keys.index('bcm_roam_engine_allowed(WlanReadVarOr(Device, L"ScbAuthorize", 1, 1), v)'),
+                        keys.index('WlanKvKey(bus, w->RoamRefused ? 0u : v, &w->WrRoam, roam, 2, "roam_off", w->KRoam);'))
+        sta = body(MP, "static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)\n{")
+        self.assertIn("if (Point >= 1 && w->Scb.authorized) {", sta)
+        self.assertIn("if (ok && !(f & BCM_STA_AUTHO)) {", sta)
+        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", sta)
+        dk = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
+        self.assertIn("if (w->ScbKeyP && w->ScbKeyG)\n            WlanStaInfoRead(Device, 1);", dk)
+        self.assertIn("ADD A NEW AKM / CIPHER ONLY IN bcm_conn_class", MP)
+        self.assertIn("an unknown AKM is refused here at the connect, never authorized", MP)
+        self.assertIn("c->ConnClass = bcm_conn_class(psk, open, uc, ucNone, mc, mcNone);", MP)
+        self.assertIn("ADD A NEW AKM OR CIPHER ONLY HERE", (W / "common/bcm_join.h").read_text())
+        for r in ("ScbRepairs", "ScbAuthoLost", "ScbChecks", "WlanRoamRefused"):
+            self.assertIn(f'L"{r}"', MP)
 
 if __name__ == "__main__":
     unittest.main()

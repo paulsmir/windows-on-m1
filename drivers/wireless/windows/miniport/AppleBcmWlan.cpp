@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 63u
+#define WLAN_VERSION 64u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -134,6 +134,7 @@ typedef struct WLAN_CONNECT {
     UCHAR Ssid[32];
     ULONG SsidLen;
     BOOLEAN Psk;                     /* RSNA_PSK + CCMP/CCMP; FALSE = open, no cipher */
+    ULONG ConnClass;                 /* 0.1.64.0: bcm_conn_class (BCM_CONN_*) */
     BOOLEAN Supported;               /* the algorithms are ones the capabilities claim */
     ULONG NBss;
     ULONG HostCount;                 /* 0.1.20.0: entries in Windows' list (first WLAN_CONNECT_BSS_MAX kept) */
@@ -266,6 +267,8 @@ typedef struct WLAN_CONTEXT {
      * fw]; flags 0xffffffff = no answer) */
     ULONG VarScbAuthorize, ScbKeyP, ScbKeyG, ScbSent;
     bcm_scb Scb;                          /* 0.1.63.0: production machine (bcm_scb_event) */
+    ULONG RoamRefused;                    /* 0.1.64.0: RoamEngine / AllAsBrcmfmac roam refused (ScbAuthorize on) */
+    volatile LONG ScbAuthoLost, ScbChecks;   /* 0.1.64.0: AUTHO clear after an accepted authorize; re-checks */
     ULONG ScbFallback;                    /* 0.1.63.0: authorize failed twice -> scan-end re-create */
     volatile LONG ScbAuthN, ScbAuthStatus, ScbAuthFw, ScbDeauthN, ScbDeauthStatus, ScbDeauthFw;
     ULONG StaInfo[3][4];
@@ -875,6 +878,10 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"ScbAuthorized", w->Scb.authorized);      /* 0.1.63.0 */
     BcmWriteReceipt(Device, L"ScbAuthTries", w->Scb.sends);
     BcmWriteReceipt(Device, L"ScbFallback", w->ScbFallback);
+    BcmWriteReceipt(Device, L"ScbRepairs", w->Scb.repairs);                /* 0.1.64.0 */
+    BcmWriteReceipt(Device, L"ScbAuthoLost", (ULONG)InterlockedCompareExchange(&w->ScbAuthoLost, 0, 0));
+    BcmWriteReceipt(Device, L"ScbChecks", (ULONG)InterlockedCompareExchange(&w->ScbChecks, 0, 0));
+    BcmWriteReceipt(Device, L"WlanRoamRefused", w->RoamRefused);
     BcmWriteReceipt(Device, L"StaInfoAssoc", w->StaInfo[0][0]);
     BcmWriteReceipt(Device, L"StaInfoKeys", w->StaInfo[1][0]);
     BcmWriteReceipt(Device, L"StaInfoScan", w->StaInfo[2][0]);
@@ -1237,6 +1244,7 @@ static ULONG WlanReadVarOr(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG M
     return v;
 }
 
+static VOID WlanScbRun(_In_ WDFDEVICE Device, _In_ ULONG Actions);
 /* 0.1.60.0, PASSIVE (worker): the AP's sta_info flags (brcmfmac BRCMF_STA_*: AUTHO 0x20,
  * AUTHE 0x8, ASSOC 0x10, WME 0x2) at Point 0 association, 1 keys, 2 after a scan; no key */
 static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
@@ -1255,6 +1263,16 @@ static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
     w->StaInfo[Point][3] = (ULONG)fw;
     if (Point == 2)
         InterlockedIncrement(&w->StaInfoScanN);
+    if (Point >= 1 && w->Scb.authorized) {
+        /* 0.1.64.0 (review watch item): after a key install and after each associated scan, an
+         * accepted authorize whose AUTHO the firmware dropped is repaired once, then the
+         * fallback (bcm_scb_event AUTHO_LOST); an unreadable sta_info is not a loss */
+        InterlockedIncrement(&w->ScbChecks);
+        if (ok && !(f & BCM_STA_AUTHO)) {
+            InterlockedIncrement(&w->ScbAuthoLost);
+            WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST));
+        }
+    }
 }
 
 /* 0.1.63.0, PASSIVE (worker): carry out the port-authorization machine's actions.  An
@@ -1451,7 +1469,12 @@ static VOID WlanBrcmfmacKeys(_In_ WDFDEVICE Device, _In_ PWLAN_CONTEXT w, _In_ P
     int a;
     w->VarAllAsBrcmfmac = all;
     /* D1: brcmf_dongle_roam with roamoff 0 (bcn_timeout ROAM_ON 2, roam_off 0) */
-    WlanKvKey(bus, all ? 1u : WlanReadVar(Device, L"RoamEngine", 1), &w->WrRoam, roam, 2, "roam_off", w->KRoam);
+    /* 0.1.64.0 (review S1): a firmware roam changes the peer without the authorization machine
+     * (new peer unauthorized, stale BSSID) - the roam engine is refused while ScbAuthorize is on,
+     * for RoamEngine and for the roam part of AllAsBrcmfmac; WlanRoamRefused records it */
+    v = all ? 1u : WlanReadVar(Device, L"RoamEngine", 1);
+    w->RoamRefused = v && !bcm_roam_engine_allowed(WlanReadVarOr(Device, L"ScbAuthorize", 1, 1), v) ? 1u : 0u;
+    WlanKvKey(bus, w->RoamRefused ? 0u : v, &w->WrRoam, roam, 2, "roam_off", w->KRoam);
     /* D2: wnm back to the firmware value read at ScanPrepare (0 = ours) */
     v = all ? 1u : WlanReadVar(Device, L"WnmDefault", 1);
     if (v == 1 && bus->WnmBefore == 0xffffffffu) {
@@ -1701,7 +1724,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             RtlFillMemory(w->StaInfo, sizeof(w->StaInfo), 0xff);
             WlanStaInfoRead(Device, 0);
             bcm_scb_init(&w->Scb, w->VarScbAuthorize);
-            WlanScbRun(Device, bcm_scb_event(&w->Scb, c->Psk ? BCM_SCBE_ASSOC_SECURE : BCM_SCBE_ASSOC_OPEN));
+            WlanScbRun(Device, bcm_scb_event(&w->Scb, bcm_scb_assoc_event(c->ConnClass)));
             InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
             done = NDIS_STATUS_SUCCESS;
             break;
@@ -1780,7 +1803,6 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
         /* 0.1.60.0: WDI gives no "port authorized"; the keys of the association are the
          * signal.  Both in -> the peer's flags, and with ScbAuthorize 1 the authorize once */
-        BOOLEAN before = w->ScbKeyP && w->ScbKeyG;
         for (i = 0; i < k->N; i++) {
             if (!k->K[i].Delete) {
                 if (k->K[i].HasPeer)
@@ -1791,7 +1813,9 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                 WlanScbRun(Device, bcm_scb_event(&w->Scb, k->K[i].HasPeer ? BCM_SCBE_KEY_PTK : BCM_SCBE_KEY_GTK));
             }
         }
-        if (!before && w->ScbKeyP && w->ScbKeyG)
+        /* 0.1.64.0: every key install once both are in (a rekey included) re-reads the flags;
+         * StaInfoKeys is the last such read */
+        if (w->ScbKeyP && w->ScbKeyG)
             WlanStaInfoRead(Device, 1);
     }
     if (k) {
@@ -2325,8 +2349,13 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 mcNone = mcNone || cp->MulticastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_NONE;
             }
             InterlockedExchange(&w->ConnBtm, cp->ConnectionSettings.BSSTransitionSupported ? 1 : 0);
-            c->Psk = (psk && uc && mc) ? TRUE : FALSE;
-            c->Supported = (c->Psk || (open && ucNone && mcNone)) ? TRUE : FALSE;
+            /* 0.1.64.0: ADD A NEW AKM / CIPHER ONLY IN bcm_conn_class (common/bcm_join.c, with its
+             * test row).  Rule: an unknown AKM is refused here at the connect, never authorized
+             * early - an RSN connection classified as open would get SET_SCB_AUTHORIZE at the
+             * association, before its EAP / 4-way (WlanScbRun, bcm_scb_assoc_event). */
+            c->ConnClass = bcm_conn_class(psk, open, uc, ucNone, mc, mcNone);
+            c->Psk = c->ConnClass == BCM_CONN_PSK ? TRUE : FALSE;
+            c->Supported = c->ConnClass != BCM_CONN_REFUSED ? TRUE : FALSE;
             if (cp->SSIDList.ElementCount >= 1 && cp->SSIDList.pElements[0].ElementCount <= 32) {
                 c->SsidLen = cp->SSIDList.pElements[0].ElementCount;
                 RtlCopyMemory(c->Ssid, cp->SSIDList.pElements[0].pElements, c->SsidLen);
