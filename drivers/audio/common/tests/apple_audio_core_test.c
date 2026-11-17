@@ -761,7 +761,8 @@ static void TestSpeakerPath(void)
     CHECK(Tas2770LatchedFault(0x01, 0) && Tas2770LatchedFault(0, 0x02) && !Tas2770LatchedFault(0x80, 0x01));
 
     /* Executor: the machine table's amp links produce the same init plans. */
-    CHECK(SsPrepare(&ss, m, 1, 1) == 0 && ss.model.enabled && !ss.model.fault && ss.amp_count == 2);
+    memset(&ss, 0, sizeof(ss));
+    CHECK(SsPrepare(&ss, m, 1, 1, now) == 0 && ss.model.enabled && !ss.model.fault && ss.amp_count == 2);
     CHECK(ss.cfg[0].rx_slot == 0 && ss.cfg[0].vsense_slot == 2 && ss.cfg[0].isense_slot == 0);
     CHECK(ss.cfg[1].rx_slot == 1 && ss.cfg[1].vsense_slot == 6 && ss.cfg[1].isense_slot == 4);
     CHECK(SsAmpInitPlan(&ss, 1, &plan) == 0 && (op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG3)) && op->value == 0x11u);
@@ -774,42 +775,68 @@ static void TestSpeakerPath(void)
           plan.ops[0].value == TAS2770_PWR_CTRL_ACTIVE);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_SHUTDOWN, 0), &plan) == 0 && plan.ops[1].value == TAS2770_PWR_CTRL_SHUTDOWN);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_SDZ_LOW, 0), &plan) != 0); /* not an amp action */
-    /* Sense mirror: PROTECTED counts as fresh only for a block after the last AMP_ACTIVE. */
+    CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 3), ss.time_base) == 150u &&
+          SsLeaseMs(&ss, Act(AA_SA_SDZ_RELEASE, 0), ss.time_base) == 250u);
+    CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 3), ss.time_base + MS(20)) == 130u); /* to the period boundary */
+    /* Sense mirror: PROTECTED counts as fresh only for a block after the last AMP_ACTIVE, with its age. */
     SsActionDone(&ss, Act(AA_SA_FSM_PREPARE, 0), 1, now, 0);
     SsActionDone(&ss, Act(AA_SA_SENSE_START, 0), 1, now, 0);
     FillSense(0, 0);
     now += pt;
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1) == SS_NO_EVENT); /* PROTECTED, amps not active */
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1, now - pt).kind == SS_NO_EVENT); /* amps not active */
     CHECK(ss.prot.state == SP_STATE_PROTECTED);
     ss.model.sdz = 1; /* glue-level preconditions for ACTIVE are the model's business (spk model test) */
+    ss.model.lease = 1;
     SsActionDone(&ss, Act(AA_SA_AMP_ACTIVE, 0), 1, now, 1);
     now += pt;
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1) == SS_NO_EVENT); /* captured before ACTIVE */
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1, now - pt).kind == SS_NO_EVENT); /* before ACTIVE */
     now += pt;
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 2) == SS_NO_EVENT); /* may hold pre-ACTIVE samples */
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 2, now - pt).kind == SS_NO_EVENT); /* may straddle it */
     now += pt;
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 3) == AA_SE_SENSE_FRESH);
-    CHECK(SsSetUserVolume(&ss, -2000) == AA_SE_USER_VOLUME);
+    {
+        struct aa_spk_ev e = SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 3, now - MS(120));
+        CHECK(e.kind == AA_SE_SENSE_FRESH && e.arg == 2u); /* captured 120 ms ago = 2 timer periods */
+    }
+    CHECK(SsSetUserVolume(&ss, -2000).kind == AA_SE_USER_VOLUME);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 40u); /* -20 dB */
+    /* Finding 1: the held value is tracked; a limit or level move while open is reported. */
+    ss.model.dvc = AA_DVC_OPEN;
+    SsActionDone(&ss, Act(AA_SA_AMP_DVC, 1), 1, now, 3);
+    CHECK(ss.held_dvc == 40u && SsLimitEvent(&ss).kind == SS_NO_EVENT);
+    ss.prot.group_gain_cdb = -600; /* the coil heated: the limit is now -6 dB, more than the user's -20? no */
+    CHECK(SsLimitEvent(&ss).kind == SS_NO_EVENT);  /* max(user -20 dB, limit -6 dB) = -20 dB: unchanged */
+    ss.prot.group_gain_cdb = -2500;
+    CHECK(SsLimitEvent(&ss).kind == AA_SE_LIMIT_CHANGED); /* limit -25 dB now attenuates more */
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 50u);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) == 0 && plan.ops[0].value == 0xc8u);
-    CHECK(SsTick(&ss, now + MS(300)) == AA_SE_SENSE_LOCKED); /* watchdog */
+    CHECK(SsTick(&ss, now + MS(300)).kind == AA_SE_SENSE_LOCKED); /* watchdog */
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 0xc8u);
-    /* Latched amp fault: protection FAULT, no volume plan at all. */
-    CHECK(SsAmpLatched(&ss, 1, 0x01, 0) == AA_SE_PROT_FAULT && ss.prot.state == SP_STATE_FAULT);
-    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) != 0);
-    CHECK(SsAmpLatched(&ss, 1, 0x80, 0) == SS_NO_EVENT);
+    /* Latched amp fault: FAULT; an open request is refused, the floor is always writable
+     * (finding 4: the I2C fallback when an SDZ drop failed). */
+    CHECK(SsAmpLatched(&ss, 1, 0x01, 0).kind == AA_SE_PROT_FAULT && ss.prot.state == SP_STATE_FAULT);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) != 0);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) == 0 && plan.ops[0].value == 0xc8u);
+    CHECK(SsAmpLatched(&ss, 1, 0x80, 0).kind == SS_NO_EVENT);
+    /* Elapse: whole timer periods become the model's TIME. */
+    {
+        uint64_t t0 = ss.time_base;
+        CHECK(SsElapse(&ss, t0 + MS(149)) == 2u && SsElapse(&ss, t0 + MS(150)) == 1u && SsElapse(&ss, t0) == 0u);
+    }
 
     /* Switch off: model disabled, no fault. */
-    CHECK(SsPrepare(&ss, m, 0, 1) == 0 && !ss.model.enabled && !ss.model.fault);
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 9) == SS_NO_EVENT);
+    memset(&ss, 0, sizeof(ss));
+    CHECK(SsPrepare(&ss, m, 0, 1, now) == 0 && !ss.model.enabled && !ss.model.fault);
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 9, now).kind == SS_NO_EVENT);
     /* Missing protection -> fault latched at PrepareHardware when enabled. */
     {
         struct aa_machine bad = *m;
         bad.protection = NULL;
-        CHECK(SsPrepare(&ss, &bad, 1, 1) == 0 && ss.model.fault && ss.prot.state == SP_STATE_FAULT);
+        memset(&ss, 0, sizeof(ss));
+        CHECK(SsPrepare(&ss, &bad, 1, 1, now) == 0 && ss.model.fault && ss.prot.state == SP_STATE_FAULT);
         bad = *m;
         bad.amps.count = 1; /* protection lists two speakers */
-        CHECK(SsPrepare(&ss, &bad, 1, 1) == 0 && ss.model.fault);
+        memset(&ss, 0, sizeof(ss));
+        CHECK(SsPrepare(&ss, &bad, 1, 1, now) == 0 && ss.model.fault);
     }
 }
 

@@ -380,7 +380,11 @@ uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, const struct aa_amp_ops *amp, int
 {
     uint32_t user, limit;
 
-    if (!ctx || !amp || !amp->dvc_reg_for_cdb || ctx->state == SP_STATE_FAULT)
+    if (!ctx || !amp || !amp->dvc_reg_for_cdb)
+        return 0xffffffffu;
+    if (user_gain_cdb <= SP_LOCK_GAIN_CDB)
+        return amp->dvc_lock_floor; /* the floor is always allowed */
+    if (ctx->state == SP_STATE_FAULT)
         return 0xffffffffu;
     if (ctx->state != SP_STATE_PROTECTED)
         return amp->dvc_lock_floor;

@@ -1,6 +1,14 @@
 /* Speaker supervisor = executor of the speaker model (see speaker_supervisor.h). */
 #include "speaker_supervisor.h"
 
+static struct aa_spk_ev Ev(uint8_t kind, uint8_t arg)
+{
+    struct aa_spk_ev e;
+    e.kind = kind;
+    e.arg = arg;
+    return e;
+}
+
 static int Append(struct aa_plan *dst, const struct aa_plan *src)
 {
     uint32_t i;
@@ -13,18 +21,22 @@ static int Append(struct aa_plan *dst, const struct aa_plan *src)
     return 0;
 }
 
-int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int cold_boot)
+int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int cold_boot, uint64_t now)
 {
+    struct aa_spk_model keep;
     struct aa_spk_ev ev;
     uint32_t a;
     int ok = 0;
 
     if (!ss)
         return -1;
+    keep = ss->model; /* a drop that failed before: the model keeps what it knows about SDZ */
     for (a = 0; a < sizeof(*ss); a++)
         ((unsigned char *)ss)[a] = 0;
     ss->user_gain_cdb = -2000;
-    AaSpkInit(&ss->model);
+    ss->held_dvc = 0xffffffffu;
+    ss->time_base = now;
+    ss->model = keep;
     if (m && m->protection && m->speakers.present && m->amps.count > 0 && m->amps.count <= SS_MAX_AMPS &&
         (ss->amp = AaAmpOps(m->amps.kind)) != NULL &&
         m->protection->amp_gain_cap_step <= m->amps.amp_gain_cap_step &&
@@ -43,9 +55,12 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
         }
     } else {
         (void)SpInit(&ss->prot, NULL, cold_boot); /* FAULT: no entry point uses parameters */
+        ss->amp = m ? AaAmpOps(m->amps.kind) : NULL; /* the floor fallback still needs the backend */
+        ss->amp_count = (m && ss->amp && m->amps.count <= SS_MAX_AMPS) ? m->amps.count : 0;
     }
-    ev.kind = AA_SE_PREPARE_HW;
-    ev.arg = (uint8_t)((enabled ? 1u : 0u) | (ok ? 2u : 0u));
+    if (!ss->model.sdz)
+        AaSpkInit(&ss->model);
+    ev = Ev(AA_SE_PREPARE_HW, (uint8_t)((enabled ? 1u : 0u) | (ok ? 2u : 0u)));
     return AaSpkEvent(&ss->model, &ev);
 }
 
@@ -64,6 +79,7 @@ int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan)
         reg = SpAmpDvcReg(&ss->prot, ss->amp, a.arg ? ss->user_gain_cdb : SS_LOCK_CDB);
         if (reg == 0xffffffffu)
             return -1;
+        ss->planned_dvc = reg;
     }
     for (i = 0; i < ss->amp_count; i++) {
         int r;
@@ -93,6 +109,22 @@ int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan)
     return Tas2770PlanInit(&ss->cfg[amp], (uint8_t)amp, plan);
 }
 
+uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
+{
+    uint64_t units, into = 0, ms;
+
+    if (a.kind == AA_SA_SDZ_RENEW)
+        units = a.arg;
+    else if (a.kind == AA_SA_SDZ_RELEASE)
+        units = AA_SPK_LEASE_UNITS;
+    else
+        return 0;
+    if (ss && now > ss->time_base)
+        into = (now - ss->time_base) % SS_TICK_TICKS; /* time already spent in this period */
+    ms = units * SS_TICK_MS - (into + 9999u) / 10000u; /* round the spent part up: shorter lease */
+    return (uint32_t)ms;
+}
+
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq)
 {
     if (!ss)
@@ -113,66 +145,119 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
         }
         break;
     case AA_SA_AMP_SHUTDOWN:
+        if (ok) {
+            SpPlayback(&ss->prot, 0, now);
+            ss->active_seq_valid = 0;
+        }
+        break;
     case AA_SA_SDZ_LOW:
-        SpPlayback(&ss->prot, 0, now);
-        ss->active_seq_valid = 0;
+        if (ok) {
+            SpPlayback(&ss->prot, 0, now);
+            ss->active_seq_valid = 0;
+            ss->held_dvc = 0xffffffffu;
+        }
+        break;
+    case AA_SA_SDZ_RELEASE:
+        if (ok)
+            ss->held_dvc = 0xffffffffu; /* the part's default after power-up */
         break;
     case AA_SA_AMP_DVC:
-        if (!ok)
+        if (ok)
+            ss->held_dvc = ss->planned_dvc;
+        else
             SpAmpFault(&ss->prot); /* an amp that cannot be written is not controlled */
+        break;
+    case AA_SA_FSM_UNPREPARE:
+        if (ss->model.amp == AA_AMP_ACTIVE) {
+            SpPlayback(&ss->prot, 0, now); /* the stuck path: clock loss shuts the amps down */
+            ss->active_seq_valid = 0;
+        }
         break;
     default:
         break;
     }
     AaSpkDone(&ss->model, a, ok);
+    if (!ss->model.sdz)
+        ss->held_dvc = 0xffffffffu;
 }
 
-static uint8_t Mirror(const struct ss_ctx *ss, int block, uint32_t seq)
+uint32_t SsElapse(struct ss_ctx *ss, uint64_t now)
+{
+    uint32_t n = 0;
+
+    if (!ss || now <= ss->time_base)
+        return 0;
+    while (now - ss->time_base >= SS_TICK_TICKS) {
+        ss->time_base += SS_TICK_TICKS;
+        AaSpkTime(&ss->model);
+        n++;
+    }
+    if (!ss->model.sdz)
+        ss->held_dvc = 0xffffffffu;
+    return n;
+}
+
+static struct aa_spk_ev Mirror(const struct ss_ctx *ss, int block, uint32_t seq, uint8_t age)
 {
     switch (ss->prot.state) {
     case SP_STATE_FAULT:
-        return AA_SE_PROT_FAULT;
+        return Ev(AA_SE_PROT_FAULT, 0);
     case SP_STATE_PROTECTED:
         /* Only a block captured entirely after the amps went ACTIVE proves the loop: the
          * block completing next after ACTIVE may hold samples from before it, so the first
          * one that counts is active_seq + 2 (sequence numbers wrap: signed difference). */
         if (block && ss->active_seq_valid && (int32_t)(seq - ss->active_seq) > 1)
-            return AA_SE_SENSE_FRESH;
-        return SS_NO_EVENT;
+            return Ev(AA_SE_SENSE_FRESH, age);
+        return Ev(SS_NO_EVENT, 0);
     default:
-        return AA_SE_SENSE_LOCKED;
+        return Ev(AA_SE_SENSE_LOCKED, 0);
     }
 }
 
-uint8_t SsSenseBlock(struct ss_ctx *ss, const int16_t *frames, uint32_t nframes, uint32_t rate, uint64_t now,
-                     uint32_t seq)
+struct aa_spk_ev SsSenseBlock(struct ss_ctx *ss, const int16_t *frames, uint32_t nframes, uint32_t rate,
+                              uint64_t now, uint32_t seq, uint64_t capture_start)
 {
+    uint64_t age = 0;
+
     if (!ss || !ss->model.enabled)
-        return SS_NO_EVENT;
+        return Ev(SS_NO_EVENT, 0);
     (void)SpProcessBlock(&ss->prot, frames, nframes, rate, now);
-    return Mirror(ss, 1, seq);
+    if (now > capture_start)
+        age = (now - capture_start) / SS_TICK_TICKS;
+    if (age > 255u)
+        age = 255u;
+    return Mirror(ss, 1, seq, (uint8_t)age);
 }
 
-uint8_t SsTick(struct ss_ctx *ss, uint64_t now)
+struct aa_spk_ev SsTick(struct ss_ctx *ss, uint64_t now)
 {
     if (!ss || !ss->model.enabled)
-        return SS_NO_EVENT;
+        return Ev(SS_NO_EVENT, 0);
     SpTick(&ss->prot, now);
-    return Mirror(ss, 0, 0);
+    return Mirror(ss, 0, 0, 0);
 }
 
-uint8_t SsSetUserVolume(struct ss_ctx *ss, int32_t gain_cdb)
+struct aa_spk_ev SsLimitEvent(const struct ss_ctx *ss)
+{
+    if (!ss || !ss->amp || ss->model.dvc != AA_DVC_OPEN || ss->prot.state != SP_STATE_PROTECTED)
+        return Ev(SS_NO_EVENT, 0);
+    if (SpAmpDvcReg(&ss->prot, ss->amp, ss->user_gain_cdb) != ss->held_dvc)
+        return Ev(AA_SE_LIMIT_CHANGED, 0);
+    return Ev(SS_NO_EVENT, 0);
+}
+
+struct aa_spk_ev SsSetUserVolume(struct ss_ctx *ss, int32_t gain_cdb)
 {
     if (!ss)
-        return SS_NO_EVENT;
+        return Ev(SS_NO_EVENT, 0);
     ss->user_gain_cdb = gain_cdb > 0 ? 0 : gain_cdb;
-    return AA_SE_USER_VOLUME;
+    return Ev(AA_SE_USER_VOLUME, 0);
 }
 
-uint8_t SsAmpLatched(struct ss_ctx *ss, uint32_t amp, uint8_t lat0, uint8_t lat1)
+struct aa_spk_ev SsAmpLatched(struct ss_ctx *ss, uint32_t amp, uint8_t lat0, uint8_t lat1)
 {
     if (!ss || amp >= ss->amp_count || !Tas2770LatchedFault(lat0, lat1))
-        return SS_NO_EVENT;
+        return Ev(SS_NO_EVENT, 0);
     SpAmpFault(&ss->prot);
-    return AA_SE_PROT_FAULT;
+    return Ev(AA_SE_PROT_FAULT, 0);
 }

@@ -79,14 +79,16 @@ class AppleAudioCoreTests(unittest.TestCase):
                 self.assertGreater(int(m.group(g)), 0)
 
     def test_speaker_closed_loop(self):
-        # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ register
-        # simulator over 600k pseudo-random steps with injected I2C/m1n1/sense faults; the
-        # invariant is checked on the simulated registers (apple_audio_spk_loop_test.c H1-H5).
+        # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ/m1n1-lease
+        # simulator, 1M pseudo-random steps with late/blocked timer ticks, sense stalls and I2C/m1n1/
+        # drop failures; H1-H6 checked on the simulated registers (apple_audio_spk_loop_test.c).
         with tempfile.TemporaryDirectory() as d:
             exe = _build(d, "apple_audio_spk_loop_test.c", "loop")
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_loop_test: ok", out.stdout)
-            self.assertEqual(len(re.findall(r"opens [1-9]\d* faults [1-9]\d* revokes [1-9]", out.stdout)), 3)
+            # five seeds; every run opens, rewrites on limit moves (finding 1), faults and gets revoked
+            self.assertEqual(len(re.findall(r"opens [1-9]\d* limit-rewrites [1-9]\d* faults [1-9]\d* revokes [1-9]",
+                                            out.stdout)), 5)
 
     def test_c_suites_under_ubsan(self):
         # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C

@@ -23,6 +23,7 @@ extern "C" {
 
 #define SP_MAX_SPEAKERS 2u
 #define SP_NDEG_PER_DEG 1000000000ll
+#define SP_LOCK_GAIN_CDB (-10000) /* user level that SpAmpDvcReg maps to the lock floor in every state */
 
 /* Per-model parameters.  Temperatures in milli-degC, scales in milli-units,
  * time constants in milliseconds, impedance in milli-ohms. */
@@ -140,8 +141,10 @@ void SpAmpFault(struct sp_ctx *ctx);
 /*
  * The only value the driver may program into TAS2770 PLAY_CFG2 (digital
  * volume) through the amplifier backend: max(user attenuation, protection
- * limit), the backend's lock floor when LOCKED.  Returns 0xffffffff in FAULT: the caller must
- * keep the amplifiers in shutdown (PWR_CTRL=SHUTDOWN, SDZ low).
+ * limit), the backend's lock floor when LOCKED or when asked for SP_LOCK_GAIN_CDB
+ * (in every state, FAULT included: the I2C fallback when an SDZ drop failed).
+ * Returns 0xffffffff for any other request in FAULT: the caller must keep the
+ * amplifiers in shutdown (PWR_CTRL=SHUTDOWN, SDZ low).
  */
 struct aa_amp_ops;
 uint32_t SpAmpDvcReg(const struct sp_ctx *ctx, const struct aa_amp_ops *amp, int32_t user_gain_cdb);
