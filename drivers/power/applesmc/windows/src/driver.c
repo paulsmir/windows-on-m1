@@ -129,7 +129,10 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
              * when a parent is given; the device is the parent anyway. Created in Prepare, so
              * KMDF deletes it after ReleaseHardware (WDF FxInterrupt::OnPostReleaseHardware)
              * and the next Prepare re-creates it with the new descriptors. */
-            smc_ring_init(&ctx->Ring);
+            /* The ring is NOT reset here (re-review N2): messages captured before a
+             * rebalance may include RTKit requests that must be acked; the next session's
+             * sweep (smc_client) or the service pump handles them. It is zero-initialised
+             * (empty) with the device context in AddDevice. */
             ctx->IrqLocked = FALSE;
             st = WdfInterruptCreate(Device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
             if (!NT_SUCCESS(st)) {
@@ -212,10 +215,10 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    /* The interrupt is not connected yet: the receive path runs lock-free here. The ring is
-     * reset so nothing from before this D0 survives (review-applesmc-0105 #4). */
+    /* The interrupt is not connected yet: the receive path runs lock-free here. The ring keeps
+     * what the ISR captured before the last disable (re-review N2): RTKit requests in it must
+     * still be acked; stale SMC replies are dropped by the client's pre-command sweep. */
     ctx->IrqLocked = FALSE;
-    smc_ring_init(&ctx->Ring);
     ctx->InD0 = TRUE;
     if (ctx->Client.rtk.phase == RTK_READY && ctx->Probed) {
         /* Back from Dx with the session untouched (D0Exit sends nothing): no messages. */

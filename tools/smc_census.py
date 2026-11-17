@@ -99,6 +99,16 @@ def pmu_cells(read):
     return out
 
 
+RTKIT_EP_SYSLOG, RTKIT_EP_IOREPORT = 2, 4
+SYSLOG_LOG = 5
+
+
+def rtkit_ack_required(ep, msg):
+    """SYSLOG_LOG on ep 2, IOREPORT type 0x8 / 0xc on ep 4 (type = bits 59:52)."""
+    typ = (msg >> 52) & 0xff
+    return (ep == RTKIT_EP_SYSLOG and typ == SYSLOG_LOG) or (ep == RTKIT_EP_IOREPORT and typ in (0x8, 0xc))
+
+
 class Mailbox:
     """The only path to the SMC. read32/read64/write64 take absolute addresses."""
 
@@ -106,6 +116,7 @@ class Mailbox:
         self.base, self._r32, self._r64, self._w64, self.now = base, read32, read64, write64, now
         self.sent = []      # (ep, msg) in order
         self.received = []  # (ep, msg) in order
+        self.acked = []     # (ep, msg) RTKit system acks (echoes), also in sent
 
     def r32(self, off):
         return self._r32(self.base + off)
@@ -115,6 +126,9 @@ class Mailbox:
         # Explicit raises (not assert): the gate must hold under python -O as well.
         if ep != SMC_ENDPOINT or msg & 0xff != SMC_READ_KEY or not 1 <= (msg >> 16) & 0xff <= 4:
             raise PermissionError(f"PWR-R1 sends only READ_KEY <= 4 bytes on ep 0x20: {ep:#x} {msg:#x}")
+        self._write(ep, msg)
+
+    def _write(self, ep, msg):
         deadline = self.now() + PROBE_TIMEOUT_S
         while self.r32(A2I_CONTROL) & MBOX_FULL:
             if self.now() > deadline:
@@ -123,12 +137,25 @@ class Mailbox:
         self._w64(self.base + A2I_SEND1, ep)
         self.sent.append((ep, msg))
 
+    def _ack(self, ep, msg):
+        """R1 rev 3: popping an RTKit system request without its ack can hang the co-processor
+        (Asahi rtkit.c apple_rtkit_ioreport_rx: "must be ACKed or the co-processor will hang";
+        apple_rtkit_syslog_rx_log ends with apple_rtkit_send_message(rtk, EP_SYSLOG, msg); m1n1
+        rtkit.c asc_try_send of the received message). The ack is the received message echoed
+        unchanged on its own endpoint: no management message, no SMC key operation."""
+        if (ep, msg) != self.received[-1] or not rtkit_ack_required(ep, msg):
+            raise PermissionError(f"PWR-R1 acks only a just-received SYSLOG_LOG / IOREPORT 8,0xc: {ep:#x} {msg:#x}")
+        self._write(ep, msg)
+        self.acked.append((ep, msg))
+
     def recv(self):
         if self.r32(I2A_CONTROL) & MBOX_EMPTY:
             return None
         m0 = self._r64(self.base + I2A_RECV0)
         m1 = self._r64(self.base + I2A_RECV1) & 0xffffffff
         self.received.append((m1, m0))
+        if rtkit_ack_required(m1, m0):
+            self._ack(m1, m0)
         return m1, m0
 
 
@@ -227,11 +254,11 @@ def run(args):
 class FakeSmc:
     """Host model of the mailbox registers; records every register write."""
 
-    def __init__(self, base=0x23e400000, live=True, keys=None, stale=0):
+    def __init__(self, base=0x23e400000, live=True, keys=None, stale=0, system=()):
         self.base, self.live, self.t = base, live, 0.0
         self.keys = keys if keys is not None else {"#KEY": b"\x00\x00\x05\x00", "B0AV": b"\xa2\x30",
                                                     "BUIC": b"\x32", "NTAP": b"\x00", "BCF0": b"\x00"}
-        self.i2a = [(SMC_ENDPOINT, 0x18 | (0x72030100 << 32))] * stale
+        self.i2a = [(SMC_ENDPOINT, 0x18 | (0x72030100 << 32))] * stale + list(system)
         self.writes, self.send0 = [], None
 
     def now(self):
@@ -262,6 +289,8 @@ class FakeSmc:
         if off == A2I_SEND0:
             self.send0 = v
             return
+        if v != SMC_ENDPOINT:
+            return  # an RTKit system ack: consumed, no reply
         if not self.live:
             return
         m = self.send0
@@ -286,10 +315,23 @@ def selftest():
     assert b0av["value_hex"] == "a230"
     bcf0 = [k for k in out["keys"] if k["key"] == "BCF0"]
     assert bcf0[0].get("value_hex") == "00" and bcf0[1]["result"] == 0x84
-    assert len(mb.sent) == 2 + len(VALUE_KEYS)
+    assert len(mb.sent) == 2 + len(VALUE_KEYS) and not mb.acked
     for ep, m in mb.sent:  # the invariant: SMC endpoint, READ_KEY, size 1..4, never mgmt
         assert ep == SMC_ENDPOINT and m & 0xff == SMC_READ_KEY and 1 <= (m >> 16) & 0xff <= 4
     assert all(off in (A2I_SEND0, A2I_SEND1) for off, _ in f.writes)
+    # R1 rev 3: waiting RTKit system requests are acked by an exact echo, nothing else
+    syslog, ioreport, other = (2, (5 << 52) | 7), (4, (0x8 << 52) | 0x1234), (2, (8 << 52) | 1)
+    f = FakeSmc(stale=1, system=[syslog, ioreport, other])
+    mb = Mailbox(f.base, f.read32, f.read64, f.write64, now=f.now)
+    out = census(mb, log=lambda *_: None)
+    assert out["endpoint_live"] and out["end_check_ok"]
+    assert mb.acked == [syslog, ioreport], mb.acked          # SYSLOG_INIT (type 8 on ep 2) needs none
+    assert [s for s in mb.sent if s[0] != SMC_ENDPOINT] == [syslog, ioreport]
+    try:
+        mb._ack(*syslog)                                       # not the message just received
+        raise RuntimeError("ack gate let a non-echo through")
+    except PermissionError:
+        pass
     # endpoint not live: exactly one message, then nothing
     f = FakeSmc(live=False)
     mb = Mailbox(f.base, f.read32, f.read64, f.write64, now=f.now)

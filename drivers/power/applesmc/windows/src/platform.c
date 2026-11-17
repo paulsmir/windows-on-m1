@@ -57,7 +57,10 @@ static int IrqRecv(void *c, smc_u64 *m0, smc_u64 *m1)
     PAPPLESMC_DEVICE ctx = (PAPPLESMC_DEVICE)c;
     int got;
     /* MS Learn WdfInterruptAcquireLock: not before EvtInterruptEnable, not after
-     * EvtInterruptDisable. IrqLocked is TRUE only inside that window (caller holds Lock). */
+     * EvtInterruptDisable. IrqLocked is TRUE only inside that window (caller holds Lock).
+     * INVARIANT (contract test test_every_receive_path_is_d0_gated): every SMC receive outside
+     * D0Entry and ReleaseHardware is gated on InD0, which in interrupt mode is TRUE only while
+     * IrqLocked is TRUE, so the lock-free branch never races the ISR. */
     if (!ctx->IrqLocked || !ctx->Interrupt) {
         (void)smc_ring_drain_mbox(&ctx->Ring, ctx, MboxRead32, MboxRead64, SMC_RING_SIZE);
         return smc_ring_pop(&ctx->Ring, m0, m1);

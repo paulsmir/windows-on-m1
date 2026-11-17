@@ -1098,6 +1098,47 @@ static void test_stale_reply_discarded(void)
     CHECK(c.stats.discarded == 1 && mgmt_messages(&s) == 0 && no_writes(&s));
 }
 
+/* re-review N1: messages waiting before a session's first command include RTKit system
+ * requests that must be echoed (Asahi rtkit.c syslog/ioreport: "must be ACKed or the
+ * co-processor will hang"); only stale SMC-endpoint replies may be dropped. */
+static int echoes(const struct sim_smc *s, smc_u8 ep, smc_u64 msg)
+{
+    smc_u32 i, n = 0;
+    for (i = 0; i < s->nlog; i++)
+        if (s->log[i].ep == ep && s->log[i].msg == msg)
+            n++;
+    return (int)n;
+}
+
+static void test_pending_system_requests_acked(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    const smc_u64 log_req = ((smc_u64)5 << 52) | 0x07u;   /* SYSLOG_LOG, index 7 */
+    const smc_u64 ior_req = ((smc_u64)0x8 << 52) | 0x1234u; /* IOREPORT type 0x8 */
+    const smc_u64 notif = ((smc_u64)0x72030100u << 32) | SMC_MSG_NOTIFICATION;
+    smc_u32 id;
+    int irq;
+    for (irq = 0; irq < 2; irq++) {
+        if (irq)
+            setup_irq(&s, &c);
+        else
+            setup(&s, &c);
+        sim_battery_keys(&s, 1, 0, 0);
+        sim_push(&s, RTK_EP_SYSLOG, log_req);
+        sim_push(&s, 0x20, (smc_u64)0 | ((smc_u64)15 << 12) | ((smc_u64)4 << 16)); /* stale reply */
+        sim_push(&s, RTK_EP_IOREPORT, ior_req);
+        sim_push(&s, 0x20, notif);
+        CHECK(smc_client_attach_live(&c, 500000) == SMC_OK && c.key_count == 0x500u);
+        CHECK(echoes(&s, RTK_EP_SYSLOG, log_req) == 1);   /* acked: pure echo on ep 2 */
+        CHECK(echoes(&s, RTK_EP_IOREPORT, ior_req) == 1); /* acked: pure echo on ep 4 */
+        CHECK(c.stats.discarded == 1);                    /* only the stale SMC reply */
+        CHECK(smc_client_pop_event(&c, &id) && id == 0x72030100u); /* notification kept */
+        /* nothing else: no management message, no SMC write, the probe read only */
+        CHECK(no_writes(&s) && mgmt_messages(&s) == 2);
+    }
+}
+
 int main(void)
 {
     test_keys();
@@ -1122,6 +1163,7 @@ int main(void)
     test_client_irq_mode();
     test_buttons();
     test_stale_reply_discarded();
+    test_pending_system_requests_acked();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

@@ -101,26 +101,47 @@ void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply);
 
 /*
- * Before a session's first command: drop whatever is already waiting (FIFO and, in interrupt
- * mode, the ISR ring). A reply left by an earlier session would otherwise match a reused id
- * (ids restart after smc_client_init). Receive-side only: nothing is sent.
+ * Before a session's first command (re-review N1): handle whatever is already waiting.
+ *  - A non-notification message on the SMC endpoint is a stale reply of an earlier session; it
+ *    would match a reused id (ids restart after smc_client_init), so it is dropped and counted.
+ *  - An SMC notification is kept as an event.
+ *  - Every other endpoint goes through rtk_receive + flush_out exactly as in pump_one. In live
+ *    and idle phases that can only emit the RTKit system acks, which are the received message
+ *    echoed unchanged on its own endpoint: SYSLOG_LOG on ep 2, IOREPORT 0x8/0xc on ep 4. That
+ *    is Asahi rtkit.c apple_rtkit_syslog_rx_log / apple_rtkit_ioreport_rx ("must be ACKed or
+ *    the co-processor will hang") and m1n1 rtkit.c asc_try_send of the received message.
+ *    The ack is not an SMC key operation (the SMC is endpoint 0x20).
  */
-#define SMC_DISCARD_MAX 64u
-static void discard_pending(struct smc_client *c)
+#define SMC_SWEEP_MAX 64u
+static void sweep_pending(struct smc_client *c, smc_u64 deadline)
 {
     smc_u32 n;
-    smc_u64 m0, m1;
-    for (n = 0; n < SMC_DISCARD_MAX; n++) {
+    for (n = 0; n < SMC_SWEEP_MAX; n++) {
+        struct rtk_out o;
+        smc_u64 m0, m1;
         if (c->p.recv) {
             if (!c->p.recv(c->p.ctx, &m0, &m1))
                 break;
+            m1 &= 0xffffffffull;
         } else {
             if (c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL) & SMC_MBOX_EMPTY)
                 break;
-            (void)c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
-            (void)c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1);
+            m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
+            m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
         }
-        c->stats.discarded++;
+        if (m1 >= 0x100u)
+            c->stats.mbox_ep_high++;
+        if ((smc_u8)m1 == SMC_ENDPOINT) {
+            if (smc_reply_is_notification(m0))
+                push_event(c, (smc_u32)(m0 >> 32));
+            else
+                c->stats.discarded++;
+            continue;
+        }
+        o.count = 0;
+        (void)rtk_receive(&c->rtk, (smc_u8)m1, m0, &o);
+        if (!flush_out(c, &o, deadline))
+            c->stats.send_dropped++;
     }
 }
 
@@ -133,7 +154,7 @@ enum smc_status smc_client_attach_live(struct smc_client *c, smc_u32 timeout_us)
     smc_u32 saved = c->cmd_timeout_us;
     if (c->rtk.phase != RTK_IDLE)
         return SMC_E_RESULT;
-    discard_pending(c);
+    sweep_pending(c, now(c) + timeout_us);
     c->rtk.phase = RTK_READY; /* let endpoint-0x20 replies through rtk_receive */
     c->rtk.shmem = 0;
     c->ids.outstanding = (smc_u16)(c->ids.outstanding | (1u << SMC_LIVE_PROBE_ID));
@@ -158,7 +179,7 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 timeout_us)
     smc_u64 deadline = now(c) + timeout_us;
     o.count = 0;
     if (c->rtk.phase == RTK_IDLE)
-        discard_pending(c);
+        sweep_pending(c, deadline);
     rtk_start_wake(&c->rtk, &o);
     if (!flush_out(c, &o, deadline)) {
         rtk_timeout(&c->rtk);

@@ -154,6 +154,17 @@ class ReadOnlyPolicy(unittest.TestCase):
                 self.assertTrue(out["end_check_ok"])
             else:
                 self.assertEqual(len(mb.sent), 1)
+        # R1 rev 3: waiting RTKit system requests are acked, and the ack is an exact echo of a
+        # received SYSLOG_LOG (ep 2) / IOREPORT 0x8, 0xc (ep 4). Never ep 0, never a write.
+        sysreq = [(2, (5 << 52) | 3), (4, (0xC << 52) | 9), (4, (0x3 << 52) | 1), (0, (7 << 52) | 0x20)]
+        f = smc_census.FakeSmc(live=True, stale=0, system=sysreq)
+        mb = smc_census.Mailbox(f.base, f.read32, f.read64, f.write64, now=f.now)
+        smc_census.census(mb, log=lambda *_: None)
+        extra = [s for s in mb.sent if s[0] != 0x20]
+        self.assertEqual(extra, [(2, (5 << 52) | 3), (4, (0xC << 52) | 9)])
+        self.assertEqual(mb.acked, extra)
+        self.assertTrue(all(s in mb.received for s in extra))
+        self.assertFalse(any(ep == 0 for ep, _ in mb.sent))
         mb = smc_census.Mailbox(0, lambda a: 0, lambda a: 0, lambda a, v: None)
         for ep, m in ((0, (6 << 52) | 0x220), (0, (0xB << 52) | 0x10), (0x20, 0x11 | (1 << 16)),
                       (0x20, 0x20 | (1 << 16) | (1 << 24)), (0x20, 0x17), (0x20, 0x13)):
@@ -246,6 +257,54 @@ class DriverMessagePolicy(unittest.TestCase):
         rsk = bat[bat.index("static ULONG ReadStringKey"):]
         rsk = rsk[:rsk.index("smc_client_key_info")]
         self.assertIn("if (!Ctx->InD0)", rsk)
+
+
+    def test_every_receive_path_is_d0_gated(self):
+        """re-review 0.1.0.6: the lock-free receive branch is safe only because every SMC receive
+        outside D0Entry (line not connected yet) and ReleaseHardware (line disconnected) runs
+        under an InD0 check. Walk the call graph of the Windows glue: every function that
+        reaches a client receive API must be D0Entry/ReleaseHardware, check InD0 itself, or be
+        reachable only from such functions."""
+        src = "".join((DRV / "windows/src" / f).read_text()
+                      for f in ("driver.c", "events.c", "battery.c", "platform.c"))
+        code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        funcs = {}
+        for m in re.finditer(r"^(?:static\s+)?[A-Z_a-z][\w \*]*?\b(\w+)\(([^;{]*?)\)\s*\n\{", code, re.M):
+            name, start = m.group(1), m.end()
+            depth, i = 1, start
+            while depth:
+                depth += {"{": 1, "}": -1}.get(code[i], 0)
+                i += 1
+            funcs[name] = code[start:i]
+        receive = ("smc_client_service", "smc_client_read", "smc_client_key_info", "smc_client_poll_battery",
+                   "smc_client_attach_live", "smc_client_start", "smc_client_probe_battery",
+                   "smc_client_quiesce", "smc_client_key_count")
+        roots_ok = {"AppleSmcEvtD0Entry", "AppleSmcEvtReleaseHardware"}
+        def calls(body, names):
+            return any(re.search(r"\b%s\(" % n, body) for n in names)
+        def gated(n):
+            return "InD0" in funcs[n] or n in roots_ok
+        # U: functions with a receive path that no InD0 check (or safe root) covers
+        ungated = {n for n, b in funcs.items() if calls(b, receive) and not gated(n)}
+        changed = True
+        while changed:
+            changed = False
+            for n, b in funcs.items():
+                if n not in ungated and not gated(n) and calls(b, ungated):
+                    ungated.add(n)
+                    changed = True
+        # every such function must be a helper called only from gated code (no entry point)
+        for n in sorted(ungated):
+            callers = [c for c, b in funcs.items() if c != n and re.search(r"\b%s\(" % n, b)]
+            self.assertTrue(callers, "%s (entry point) reaches an SMC receive without an InD0 gate" % n)
+        self.assertGreater(len(funcs), 30)   # the parser found the glue
+        # and the sweep never drops a non-SMC-endpoint message
+        cl = (DRV / "common/smc_client.c").read_text()
+        sw = cl[cl.index("static void sweep_pending"):cl.index("enum smc_status smc_client_attach_live")]
+        self.assertIn("if ((smc_u8)m1 == SMC_ENDPOINT)", sw)
+        self.assertIn("rtk_receive(&c->rtk, (smc_u8)m1, m0, &o)", sw)
+        self.assertIn("flush_out(c, &o, deadline)", sw)
+        self.assertNotIn("smc_ring_init", (DRV / "windows/src/driver.c").read_text())
 
 
 class HostCore(unittest.TestCase):
