@@ -394,3 +394,24 @@ unsigned int AdmissionDisplayExternalPathOk(const ADMISSION_DISPLAY_TARGETS *Tar
       return 1u;
   return 0u;
 }
+
+unsigned int AdmissionDisplayTargetModeFitsSource(const ADMISSION_DISPLAY_MODE *Mode,
+                                                  unsigned int HaveSource, unsigned int SourceWidth,
+                                                  unsigned int SourceHeight) {
+  return !HaveSource || (Mode->Width == SourceWidth && Mode->Height == SourceHeight);
+}
+
+unsigned int AdmissionDisplayExternalPrimaryOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                               unsigned int Source, unsigned int Width,
+                                               unsigned int Height) {
+  const ADMISSION_DISPLAY_TARGET *t;
+  unsigned int i;
+
+  if (Source == 0u || !AdmissionDisplayTargetsConnected(Targets, Source))
+    return 0u;
+  t = &Targets->Target[Source];
+  for (i = 0u; i < t->ModeCount; ++i)
+    if (t->Modes[i].Width == Width && t->Modes[i].Height == Height)
+      return 1u;
+  return 0u;
+}

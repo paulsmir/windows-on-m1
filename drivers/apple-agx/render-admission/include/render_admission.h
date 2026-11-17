@@ -1380,6 +1380,14 @@ typedef struct _ADMISSION_CONTEXT {
     APPLE_AGX_SCANOUT_CLIENT Client;
     ULONGLONG PendingAddress; /* PrimaryAddress of the queued flip */
     ULONGLONG ActiveAddress;  /* of the last latched flip (vsync) */
+    BOOLEAN PendingMpo;       /* queued from the MPO3 DDI */
+    ULONGLONG PendingPresentId;
+    BOOLEAN DeferredValid;    /* newest flip while one is pending */
+    BOOLEAN DeferredMpo;
+    ULONGLONG DeferredOffset;
+    ULONGLONG DeferredAddress;
+    ULONGLONG DeferredPresentId;
+    ULONG FailedFlips;
   } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
   volatile LONG DisplayHotplugPending;
 #endif
@@ -2730,7 +2738,17 @@ NTSTATUS AdmissionDisplayExternalPresent(_In_ ADMISSION_CONTEXT *Context,
                                          _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args);
 BOOLEAN AdmissionDisplayInstancesInterrupt(_In_ ADMISSION_CONTEXT *Context);
 VOID AdmissionDisplayInstancesDpc(_In_ ADMISSION_CONTEXT *Context);
+/* review fixes: MPO3 entry of source k, hot-plug arming at start,
+ * quiesce at stop */
+NTSTATUS AdmissionDisplayExternalSet3(
+    _In_ ADMISSION_CONTEXT *Context,
+    _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
+VOID AdmissionDisplayInstancesArm(_In_ ADMISSION_CONTEXT *Context);
+VOID AdmissionDisplayInstancesQuiesce(_In_ ADMISSION_CONTEXT *Context);
 #endif
+/* TBX-S2a review finding 4: quiesce (interrupts connected) then unmap
+ * (after the interrupt is disconnected). */
+VOID AdmissionDisplayTargetsQuiesce(_In_ ADMISSION_CONTEXT *Context);
 
 VOID AdmissionScanoutBrokerInfo(_In_ ADMISSION_CONTEXT *Context,
                                 _Out_ ULONG *AbiVersion,

@@ -166,4 +166,16 @@ unsigned int AdmissionDisplayExternalPathOk(const ADMISSION_DISPLAY_TARGETS *Tar
                                             unsigned int TargetHeight,
                                             unsigned int TargetRefreshMilliHz);
 
+/* Review finding 7: a target mode is cofunctional with a pinned source
+ * only at the source's size (external paths are identity-scaled). */
+unsigned int AdmissionDisplayTargetModeFitsSource(const ADMISSION_DISPLAY_MODE *Mode,
+                                                  unsigned int HaveSource, unsigned int SourceWidth,
+                                                  unsigned int SourceHeight);
+
+/* Review finding 1: a shared primary for source k >= 1 must have the size
+ * of one of target k's modes (identity). */
+unsigned int AdmissionDisplayExternalPrimaryOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                               unsigned int Source, unsigned int Width,
+                                               unsigned int Height);
+
 #endif

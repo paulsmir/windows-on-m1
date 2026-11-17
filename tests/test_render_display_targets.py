@@ -64,11 +64,27 @@ class RenderDisplayTargetsTests(unittest.TestCase):
                 before = display[:display.index(call + chunk[:40])]
                 self.assertGreater(before.rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
                                    before.rfind("#endif"), call)
-        display_calls = ("AdmissionDisplayExternalPresent(",)
+        display_calls = ("AdmissionDisplayExternalPresent(", "AdmissionDisplayExternalSet3(")
         for call in display_calls:
             i = display.index(call)
             self.assertGreater(display[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
                                display[:i].rfind("#endif"), call)
+        allocation = (DRIVER / "src/allocation_windows.c").read_text()
+        i = allocation.index("AdmissionDisplayExternalPrimaryOk(")
+        self.assertGreater(allocation[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                           allocation[:i].rfind("#endif"))
+        targets_src = (DRIVER / "src/display_targets_windows.c").read_text()
+        for call in ("AdmissionDisplayInstancesArm(", "AdmissionDisplayInstancesQuiesce("):
+            i = targets_src.index(call)
+            self.assertGreater(targets_src[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
+                               targets_src[:i].rfind("#endif"), call)
+        # review finding 4: pages unmapped only after the interrupt is disconnected
+        lifecycle = (DRIVER / "src/lifecycle.c").read_text()
+        lifecycle = lifecycle[lifecycle.index("static NTSTATUS AdmissionStopDeviceBody"):]
+        self.assertLess(lifecycle.index("status = AdmissionInterruptStop(context);"),
+                        lifecycle.index("AdmissionDisplayTargetsStop(context);"))
+        self.assertLess(lifecycle.index("AdmissionDisplayTargetsQuiesce(context);"),
+                        lifecycle.index("status = AdmissionScanoutStop(context);"))
         interrupt = (DRIVER / "src/interrupt.c").read_text()
         for call in ("AdmissionDisplayInstancesInterrupt(", "AdmissionDisplayInstancesDpc("):
             i = interrupt.index(call)

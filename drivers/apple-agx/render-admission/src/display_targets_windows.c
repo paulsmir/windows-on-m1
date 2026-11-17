@@ -164,10 +164,25 @@ VOID AdmissionDisplayTargetsStart(ADMISSION_CONTEXT *Context, ULONG *Sources, UL
                               0u /* clone: patch 3 */, &panel);
   for (k = 1u; k < Context->DisplayTargets.Count; ++k)
     (void)RefreshInstance(Context, k);
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* review finding 2: hot-plug interrupts on from the start */
+  if (Context->DisplayInstancePages != NULL && Context->DisplayTargets.Count > 1u)
+    AdmissionDisplayInstancesArm(Context);
+#endif
   *Sources = Context->DisplayTargets.Count;
   *Children = Context->DisplayTargets.Count;
 }
 
+VOID AdmissionDisplayTargetsQuiesce(ADMISSION_CONTEXT *Context) {
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  AdmissionDisplayInstancesQuiesce(Context);
+#else
+  UNREFERENCED_PARAMETER(Context);
+#endif
+}
+
+/* Called after the interrupt is disconnected (review finding 4): no ISR
+ * can be reading a page while it is unmapped. */
 VOID AdmissionDisplayTargetsStop(ADMISSION_CONTEXT *Context) {
   if (Context->DisplayInstancePages != NULL)
     MmUnmapIoSpace((PVOID)Context->DisplayInstancePages,

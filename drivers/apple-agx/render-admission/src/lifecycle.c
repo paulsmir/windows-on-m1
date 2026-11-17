@@ -1064,11 +1064,13 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
                         STATUS_SUCCESS);
   if (context->ObjectAdapter.DeviceCount != 0u)
     return STATUS_DEVICE_BUSY;
-  AdmissionDisplayTargetsStop(context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   status = AdmissionGpuvaG3Stop(context);
   if (!NT_SUCCESS(status)) return status;
 #endif
+  /* TBX-S2a review finding 4: external instances release the pool while
+   * the interrupt is still connected; the pages go after it is not. */
+  AdmissionDisplayTargetsQuiesce(context);
   status = AdmissionScanoutStop(context);
   if (!NT_SUCCESS(status))
     return status;
@@ -1094,6 +1096,7 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
   status = AdmissionInterruptStop(context);
   if (!NT_SUCCESS(status))
     return status;
+  AdmissionDisplayTargetsStop(context);
   if (!AdmissionObjectsStopAdapter(&context->ObjectAdapter))
     return STATUS_DEVICE_BUSY;
   context->Started = FALSE;
