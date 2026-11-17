@@ -270,3 +270,21 @@ bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size)
     return size != 0 && (iova & (AISP_PAGE - 1)) == 0 && (size & (AISP_PAGE - 1)) == 0 &&
            iova + size >= iova && iova + size <= vm_size;
 }
+
+int aisp_dart_map_precheck(const uint64_t *const *l2, uint32_t max_l1, uint64_t iova, uint64_t size,
+                           uint64_t vm_size, uint32_t *need_l2)
+{
+    uint32_t mask = 0;
+    if (!l2 || !need_l2 || max_l1 == 0 || max_l1 > 32u || !aisp_dart_iova_ok(iova, size, vm_size))
+        return AISP_E_ARG;
+    for (uint64_t o = 0; o < size; o += AISP_PAGE) {
+        uint32_t i1 = aisp_dart_l1_index(iova + o);
+        if (i1 >= max_l1)
+            return AISP_E_RANGE;
+        if (l2[i1] && (l2[i1][aisp_dart_l2_index(iova + o)] & AISP_DART_PTE_VALID))
+            return AISP_E_STATE;
+        mask |= 1u << i1;
+    }
+    *need_l2 = mask;
+    return AISP_OK;
+}

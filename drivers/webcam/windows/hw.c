@@ -181,25 +181,37 @@ static NTSTATUS DartInit(PAISP_DEVICE Dev)
     return STATUS_SUCCESS;
 }
 
+/* Check-then-commit (core aisp_dart_map_precheck): every page is validated
+ * and every L2 table allocated before the first PTE is written, so a refused
+ * mapping never leaves PTEs behind for pages the caller then frees. */
 static NTSTATUS DartMap(PAISP_DEVICE Dev, UINT64 Iova, UINT64 Pa, UINT64 Size)
 {
-    if (!aisp_dart_iova_ok(Iova, Size, Dev->Soc->dart_vm_size))
+    const uint64_t *l2[AISP_MAX_L2];
+    uint32_t need = 0;
+    for (ULONG i = 0; i < AISP_MAX_L2; i++)
+        l2[i] = (const uint64_t *)Dev->L2Va[i];
+    switch (aisp_dart_map_precheck(l2, AISP_MAX_L2, Iova, Size, Dev->Soc->dart_vm_size, &need)) {
+    case AISP_OK:
+        break;
+    case AISP_E_STATE:
+        return STATUS_CONFLICTING_ADDRESSES;
+    case AISP_E_RANGE:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    default:
         return STATUS_INVALID_PARAMETER;
+    }
+    for (ULONG i = 0; i < AISP_MAX_L2; i++) {
+        if (!((need >> i) & 1u) || Dev->L2Va[i] != NULL)
+            continue;
+        PVOID base;
+        NTSTATUS status = AllocPage16k(Dev, AISP_PAGE, &Dev->L2Va[i], &base, &Dev->L2Pa[i]);
+        if (!NT_SUCCESS(status))
+            return status; /* no PTE written yet; empty tables stay for the device lifetime */
+        ((volatile UINT64 *)Dev->L1Va)[i] = aisp_dart_l1_entry(aisp_dart_format(Dev->Soc->dart_gen), Dev->L2Pa[i]);
+    }
     for (UINT64 o = 0; o < Size; o += AISP_PAGE) {
-        UINT32 l1 = aisp_dart_l1_index(Iova + o), l2 = aisp_dart_l2_index(Iova + o);
-        if (l1 >= AISP_MAX_L2)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        if (Dev->L2Va[l1] == NULL) {
-            PVOID base;
-            NTSTATUS status = AllocPage16k(Dev, AISP_PAGE, &Dev->L2Va[l1], &base, &Dev->L2Pa[l1]);
-            if (!NT_SUCCESS(status))
-                return status;
-            ((volatile UINT64 *)Dev->L1Va)[l1] = aisp_dart_l1_entry(aisp_dart_format(Dev->Soc->dart_gen), Dev->L2Pa[l1]);
-        }
-        volatile UINT64 *pte = &((volatile UINT64 *)Dev->L2Va[l1])[l2];
-        if (*pte & AISP_DART_PTE_VALID)
-            return STATUS_CONFLICTING_ADDRESSES;
-        *pte = aisp_dart_pte(aisp_dart_format(Dev->Soc->dart_gen), Pa + o);
+        UINT32 l1 = aisp_dart_l1_index(Iova + o), l2i = aisp_dart_l2_index(Iova + o);
+        ((volatile UINT64 *)Dev->L2Va[l1])[l2i] = aisp_dart_pte(aisp_dart_format(Dev->Soc->dart_gen), Pa + o);
     }
     DartInvalidate(Dev);
     return STATUS_SUCCESS;
@@ -405,6 +417,7 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     uint32_t n;
 
     /* Parent domains (ps_rmx, ps_isp_sys) are raised by Mu _PS0 before D0. */
+    InterlockedExchange(&Dev->Halting, 0);
     if (aisp_power_on(&Dev->Ops) != AISP_OK)
         return STATUS_DEVICE_POWER_FAILURE;
     status = DartInit(Dev);
@@ -439,10 +452,38 @@ fail:
     return status;
 }
 
+static BOOLEAN SyncNop(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
+/* PASSIVE.  After this returns no ISR work, DPC or service work item touches
+ * the rings, the doorbell or any DMA region until the next boot clears
+ * Halting (cross-review finding 1). */
+static VOID HwQuiesce(PAISP_DEVICE Dev)
+{
+    InterlockedExchange(&Dev->Halting, 1);
+    if (Dev->Boot.phase != AISP_PHASE_OFF)
+        OpWrite32(Dev, Dev->Soc->reg.mbox_irq_enable, 0);
+    if (Dev->IspInterrupt != NULL)
+        (void)KeSynchronizeExecution(Dev->IspInterrupt, SyncNop, NULL); /* a running ISR has finished */
+    (void)KeRemoveQueueDpc(&Dev->Dpc);
+    KeFlushQueuedDpcs();
+    /* The DPC can no longer queue the work item; wait for one already queued
+     * (bounded: SubmitBuffers waits at most AISP_BUF_TIMEOUT_US). */
+    for (ULONG ms = 0; InterlockedCompareExchange(&Dev->ServiceOutstanding, 0, 0) != 0 && ms < 5000; ms++) {
+        LARGE_INTEGER t;
+        t.QuadPart = -10000; /* 1 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+}
+
 VOID AispHwShutdown(PAISP_DEVICE Dev)
 {
     if (Dev->Boot.phase == AISP_PHASE_OFF && Dev->RegionCount == 0)
         return;
+    HwQuiesce(Dev);
     if (Dev->Boot.phase == AISP_PHASE_READY) {
         /* Asahi isp_stop_command_processor: GPIO0 kick, SUSPEND, wait GPIO0
          * magic.  A failure here still continues to the hard halt. */
@@ -527,7 +568,8 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
         return FALSE;
     OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
     InterlockedIncrement(&Dev->IspIrqs);
-    KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
+    if (!Dev->Halting) /* while halting: acknowledge only (level line), no DPC */
+        KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
     return TRUE;
 }
 
@@ -536,7 +578,10 @@ VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(A1);
     UNREFERENCED_PARAMETER(A2);
-    AispHwServiceRings(Context);
+    PAISP_DEVICE Dev = Context;
+    if (Dev == NULL || Dev->Halting)
+        return;
+    AispHwServiceRings(Dev);
 }
 
 /* BUF_T2H at DISPATCH_LEVEL: copy rendered frames, release returned
@@ -587,8 +632,10 @@ VOID AispHwServiceRings(PAISP_DEVICE Dev)
     }
     if (Dev->Pin != NULL && Dev->ReadyFrame >= 0)
         KsPinAttemptProcessing(Dev->Pin, TRUE);
-    if (InterlockedCompareExchange(&Dev->ServiceQueued, 1, 0) == 0)
+    if (!Dev->Halting && InterlockedCompareExchange(&Dev->ServiceQueued, 1, 0) == 0) {
+        InterlockedIncrement(&Dev->ServiceOutstanding); /* drained by HwQuiesce */
         IoQueueWorkItem(Dev->ServiceWork, AispServiceWork, DelayedWorkQueue, Dev);
+    }
 }
 
 /* ------------------------------------------------------------ stream ---- */
@@ -667,11 +714,12 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     if (Dev == NULL)
         return;
     InterlockedExchange(&Dev->ServiceQueued, 0);
-    if (Dev->Boot.phase != AISP_PHASE_READY)
-        return;
-    ServiceSharedMalloc(Dev);
-    if (aisp_stream_may_deliver(Dev->Stream))
-        (void)SubmitBuffers(Dev);
+    if (!Dev->Halting && Dev->Boot.phase == AISP_PHASE_READY) {
+        ServiceSharedMalloc(Dev);
+        if (aisp_stream_may_deliver(Dev->Stream))
+            (void)SubmitBuffers(Dev);
+    }
+    InterlockedDecrement(&Dev->ServiceOutstanding); /* last access to Dev's DMA state */
 }
 
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)

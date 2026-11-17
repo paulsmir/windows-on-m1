@@ -72,6 +72,12 @@ static NTSTATUS ParseResources(PAISP_DEVICE Dev, PCM_RESOURCE_LIST Translated)
     if (Translated == NULL || Translated->Count != 1)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     PCM_PARTIAL_RESOURCE_LIST list = &Translated->List[0].PartialResourceList;
+    /* A STOP/START rebalance parses again: start from empty (finding 4). */
+    Dev->WindowCount = 0;
+    Dev->InterruptCount = 0;
+    RtlZeroMemory(Dev->WindowPa, sizeof(Dev->WindowPa));
+    RtlZeroMemory(Dev->WindowSize, sizeof(Dev->WindowSize));
+    RtlZeroMemory(Dev->Interrupt, sizeof(Dev->Interrupt));
     for (ULONG i = 0; i < list->Count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &list->PartialDescriptors[i];
         if (d->Type == CmResourceTypeMemory) {
@@ -160,6 +166,7 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     ExInitializeFastMutex(&dev->CommandLock);
     KeInitializeSpinLock(&dev->StreamLock);
     KeInitializeDpc(&dev->Dpc, AispDpc, dev);
+    KeInitializeMutex(&dev->StateLock, 0);
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     if (dev->ServiceWork == NULL) {
         ExFreePoolWithTag(dev, AISP_POOL_TAG);
@@ -211,8 +218,11 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     status = AispHwDetect(dev);
     AispWriteReceipt(dev, NT_SUCCESS(status) ? L"detect-ok" : L"detect", status);
 #if AISP_STAGE >= 2
+    /* One filter factory per device lifetime: a STOP/START rebalance only
+     * re-enables its interfaces (finding 4). */
     if (NT_SUCCESS(status))
-        status = AispCreateFilter(dev); /* formats from the sensor presets */
+        status = dev->Factory == NULL ? AispCreateFilter(dev) /* formats from the sensor presets */
+                                      : KsFilterFactorySetDeviceClassesState(dev->Factory, TRUE);
     if (NT_SUCCESS(status)) {
         /* Line-based connect hands both lines (ISP, DART) to AispIsr; a DART
          * fault is not handled yet (DESIGN.md U10). */
@@ -238,8 +248,13 @@ static void AispStop(PKSDEVICE Device, PIRP Irp)
     PAISP_DEVICE dev = Device->Context;
     UNREFERENCED_PARAMETER(Irp);
 #if AISP_STAGE >= 1
+    AispStateLock(dev);
+#if AISP_STAGE >= 2
+    if (dev->Factory != NULL)
+        (void)KsFilterFactorySetDeviceClassesState(dev->Factory, FALSE);
+#endif
     AispHwStopStream(dev);
-    AispHwShutdown(dev);
+    AispHwShutdown(dev); /* quiesces ISR/DPC/work item before DMA is freed */
     if (dev->IspInterrupt != NULL) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d;
         RtlZeroMemory(&d, sizeof(d));
@@ -249,6 +264,7 @@ static void AispStop(PKSDEVICE Device, PIRP Irp)
         dev->IspInterrupt = NULL;
     }
     AispHwUnmapWindows(dev);
+    AispStateUnlock(dev);
 #else
     UNREFERENCED_PARAMETER(dev);
 #endif
@@ -259,8 +275,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
     AispStop(Device, Irp);
     if (Device->Context != NULL) {
         PAISP_DEVICE dev = Device->Context;
-        /* TODO before stage 2 (DESIGN.md U8): drain a queued service work
-         * item and the DPC before freeing the context. */
+        /* AispStop -> AispHwShutdown -> HwQuiesce already flushed the DPC
+         * and drained the service work item (DESIGN.md U8). */
         AispFreeFilter(dev);
         if (dev->ServiceWork != NULL)
             IoFreeWorkItem(dev->ServiceWork);
@@ -275,18 +291,35 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
 static void AispSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVICE_POWER_STATE From)
 {
     UNREFERENCED_PARAMETER(Irp);
-    UNREFERENCED_PARAMETER(From);
 #if AISP_STAGE >= 1
+    PAISP_DEVICE dev = Device->Context;
+    AispStateLock(dev);
     /* Leaving D0 always stops the sensor channel and the ASC; the next stream
      * boots the firmware again (DESIGN.md "Power"). */
     if (To != PowerDeviceD0) {
-        PAISP_DEVICE dev = Device->Context;
         AispHwStopStream(dev);
         AispHwShutdown(dev);
     }
+#if AISP_STAGE >= 2
+    /* Back in D0 with a client still holding the pin (KS does not replay
+     * STOP->ACQUIRE after resume): restart the stream.  The privacy gate is
+     * unchanged: CH_START still requires ClientAcquired (finding 5). */
+    if (To == PowerDeviceD0 && From != PowerDeviceD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE) {
+        NTSTATUS status = AispHwStartStream(dev);
+        if (!NT_SUCCESS(status))
+            dev->ClientAcquired = FALSE;
+        AispStateUnlock(dev);
+        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-resumed" : L"stream-resume", status);
+        return;
+    }
+#else
+    UNREFERENCED_PARAMETER(From);
+#endif
+    AispStateUnlock(dev);
 #else
     UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(To);
+    UNREFERENCED_PARAMETER(From);
 #endif
 }
 

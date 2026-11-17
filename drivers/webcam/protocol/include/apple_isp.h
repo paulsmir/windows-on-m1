@@ -515,6 +515,14 @@ void aisp_dart_inval(const struct aisp_dart_format *f, uint32_t sid, uint32_t *s
 uint32_t aisp_dart_l1_index(uint64_t iova);
 uint32_t aisp_dart_l2_index(uint64_t iova);
 bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size);
+/* Check-then-commit for one DART mapping: validate every page before any PTE
+ * is written, so a refused mapping leaves the tables untouched.  l2[i] is
+ * the CPU view of L2 table i, or NULL when not allocated yet (no valid PTE
+ * there).  AISP_E_RANGE: a page needs an L2 table >= max_l1 (max 32);
+ * AISP_E_STATE: a page already holds a valid PTE.  On success *need_l2 has
+ * bit i set for every L2 table the mapping touches (allocate those first). */
+int aisp_dart_map_precheck(const uint64_t *const *l2, uint32_t max_l1, uint64_t iova, uint64_t size,
+                           uint64_t vm_size, uint32_t *need_l2);
 
 /* ---------------------------------------------------- DMA admission ---- */
 /* The DMA view comes from the machine contract (struct aisp_dma_view).  The

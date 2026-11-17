@@ -88,9 +88,11 @@ static NTSTATUS PinClose(PKSPIN Pin, PIRP Irp)
 {
     PAISP_DEVICE dev = PinDevice(Pin);
     UNREFERENCED_PARAMETER(Irp);
-    AispHwStopStream(dev);
+    AispStateLock(dev);
     dev->ClientAcquired = FALSE;
+    AispHwStopStream(dev); /* quiesces the DPC before Pin goes away */
     dev->Pin = NULL;
+    AispStateUnlock(dev);
     return STATUS_SUCCESS;
 }
 
@@ -100,16 +102,20 @@ static NTSTATUS PinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
     /* The sensor channel runs only from ACQUIRE to STOP; leaving it powers
      * the ISP down (firmware, sensor clock, ISP power domains). */
     if (From == KSSTATE_STOP && To == KSSTATE_ACQUIRE) {
+        AispStateLock(dev);
         dev->ClientAcquired = TRUE; /* the only place that admits CH_START */
         NTSTATUS status = AispHwStartStream(dev);
         if (!NT_SUCCESS(status))
             dev->ClientAcquired = FALSE;
+        AispStateUnlock(dev);
         AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stream-started" : L"stream-start", status);
         return status;
     }
     if (To == KSSTATE_STOP) {
+        AispStateLock(dev);
         dev->ClientAcquired = FALSE;
         AispHwStopStream(dev);
+        AispStateUnlock(dev);
         AispWriteReceipt(dev, L"stream-stopped", STATUS_SUCCESS);
     }
     return STATUS_SUCCESS;
@@ -147,7 +153,10 @@ static NTSTATUS PinProcess(PKSPIN Pin)
     PKSSTREAM_POINTER sp = KsPinGetLeadingEdgeStreamPointer(Pin, KSSTREAM_POINTER_STATE_LOCKED);
     if (sp == NULL)
         return STATUS_SUCCESS;
-    if (!AispCopyReadyFrame(dev, sp->StreamHeader->Data, sp->OffsetOut.Remaining)) {
+    /* OffsetOut.Data is the system-space mapping of the locked frame; the
+     * header's Data may be a user-mode address of an arbitrary process
+     * (cross-review finding 2). */
+    if (sp->OffsetOut.Data == NULL || !AispCopyReadyFrame(dev, sp->OffsetOut.Data, sp->OffsetOut.Remaining)) {
         KsStreamPointerUnlock(sp, FALSE);
         return STATUS_PENDING; /* woken by KsPinAttemptProcessing from the DPC */
     }

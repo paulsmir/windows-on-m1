@@ -1078,6 +1078,37 @@ static void test_privacy_gate_and_formats(void)
     CHECK(aisp_formats_select(NULL, true, f, 16) == 0 && aisp_formats_select(SENSOR, true, f, 0) == 0);
 }
 
+/* DART check-then-commit (cross-review finding 3): a refused mapping is
+ * decided before any PTE is written. */
+static void test_dart_map_precheck(void)
+{
+    static uint64_t t0[2048], t1[2048];
+    const uint64_t *l2[8] = {t0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    uint32_t need = 0;
+    const uint64_t vm = 0xa0000000ull;
+    memset(t0, 0, sizeof(t0));
+    memset(t1, 0, sizeof(t1));
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x3a28000, 0x18000, vm, &need) == AISP_OK && need == 0x2);
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x1ffc000, 0x8000, vm, &need) == AISP_OK && need == 0x3); /* spans L1 0|1 */
+    /* Conflict on the LAST page: refused, and nothing was written. */
+    t0[aisp_dart_l2_index(0x1ffc000)] = AISP_DART_PTE_VALID | 0x1000;
+    need = 0xdead;
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x1ff4000, 0xc000, vm, &need) == AISP_E_STATE && need == 0xdead);
+    uint64_t before[2048];
+    memcpy(before, t0, sizeof(t0));
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x1ff4000, 0xc000, vm, &need) == AISP_E_STATE && !memcmp(before, t0, sizeof(t0)));
+    /* Crossing the last allowed L2 table: refused as a whole. */
+    CHECK(aisp_dart_map_precheck(l2, 8, 0xfffc000, 0x8000, vm, &need) == AISP_E_RANGE);
+    CHECK(aisp_dart_map_precheck(l2, 8, 0xfffc000, 0x4000, vm, &need) == AISP_OK && need == 0x80);
+    /* Invalid PTEs (bit 0 clear) do not conflict; allocated empty tables pass. */
+    l2[1] = t1;
+    t1[5] = 0x2000;
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x2000000, 0x20000, vm, &need) == AISP_OK && need == 0x2);
+    CHECK(aisp_dart_map_precheck(l2, 8, 0x2001000, 0x4000, vm, &need) == AISP_E_ARG); /* unaligned */
+    CHECK(aisp_dart_map_precheck(l2, 33, 0x0, 0x4000, vm, &need) == AISP_E_ARG);
+    CHECK(aisp_dart_map_precheck(NULL, 8, 0x0, 0x4000, vm, &need) == AISP_E_ARG);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1101,6 +1132,7 @@ int main(void)
     test_iova_allocator_property();
     test_msg_roundtrip();
     test_privacy_gate_and_formats();
+    test_dart_map_precheck();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

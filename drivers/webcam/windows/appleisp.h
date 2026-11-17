@@ -108,6 +108,9 @@ typedef struct _AISP_DEVICE {
     UINT32 SetfileSize;       /* 0: no calibration loaded */
     PIO_WORKITEM ServiceWork; /* PASSIVE: SHAREDMALLOC + buffer resubmission */
     LONG ServiceQueued;
+    LONG ServiceOutstanding;  /* queued or running work items (drained before DMA is freed) */
+    volatile LONG Halting;    /* set before shutdown: ISR acks only, DPC/work item do nothing */
+    KMUTEX StateLock;         /* serializes start/stop/power/PnP paths (PASSIVE) */
     PUCHAR Staging[2];        /* frame copies taken before the buffer is returned */
     ULONG StagingBytes;
     LONG StagingWrite;
@@ -122,6 +125,17 @@ typedef struct _AISP_DEVICE {
     NTSTATUS LastCmdStatus;
     struct aisp_config_info Config;
 } AISP_DEVICE, *PAISP_DEVICE;
+
+/* StateLock: start/stop/power/PnP paths run one at a time (PASSIVE; a KMUTEX
+ * keeps the IRQL at PASSIVE for ZwReadFile and KeFlushQueuedDpcs). */
+static __inline VOID AispStateLock(PAISP_DEVICE Dev)
+{
+    (void)KeWaitForSingleObject(&Dev->StateLock, Executive, KernelMode, FALSE, NULL);
+}
+static __inline VOID AispStateUnlock(PAISP_DEVICE Dev)
+{
+    (void)KeReleaseMutex(&Dev->StateLock, FALSE);
+}
 
 /* driver.c */
 extern const KSDEVICE_DESCRIPTOR AispDeviceDescriptor;
