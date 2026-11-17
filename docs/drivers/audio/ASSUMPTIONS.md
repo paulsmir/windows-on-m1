@@ -7,7 +7,8 @@ the audio line has run on hardware. "Sheet" means the first sheet that settles t
 ## Machine and m1n1 (A0, M0, A1)
 | # | Assumption | Basis today | Settled by |
 |---|---|---|---|
-| A1 | Every audio MMIO base and size, AIC 626/630, the NCO reference (900 MHz), SDZ = AP GPIO 181, the codec reset nub GPIO 11, CS42L83 at I2C3 0x48 and `cirrus,ts-inv` on this machine equal the Asahi DT | Asahi t8103/j313 DT (source), not this machine's ADT | A0 |
+| A1 | Every audio MMIO base and size, AIC 626/630, the NCO reference (900 MHz), CS42L83 at I2C3 0x48 and `cirrus,ts-inv` on this machine equal the Asahi DT | Asahi t8103/j313 DT (source), not this machine's ADT | A0 rev 2 |
+| A1b | SDZ = AP GPIO 181 and codec reset = nub GPIO 11 | **backed** by this machine's ADT (EXP2417 dump: left amp and codec `function-reset`); m1n1 re-reads both at run time and refuses otherwise | A0 rev 2 re-confirms on the M0 machine |
 | A2 | The A1 power list (four domains) is complete and sufficient for MCA, ADMAC, SIO DART and I2C3 | inferred from DT `power-domains` | A0 (PS read) + A1 failed_mask |
 | A3 | `clk_set_mca_muxes()` on the HV path sets the same muxes as kboot does for Linux | m1n1 source, but on another call path | A1 + H2 audible |
 | A4 | The SIO DART stream 2 is not locked at guest entry and is used only by ADMAC (DT users: sio stream 0, admac stream 2) | DT + m1n1 dart.c; lock state never observed | A0 (dart refs) + A1 bit 6 |
