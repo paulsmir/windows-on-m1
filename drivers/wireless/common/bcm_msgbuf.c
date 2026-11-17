@@ -748,7 +748,7 @@ uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt,
     h->cand = valid ? trap_addr : 0;
     if (fwhalt != 0)
         src |= BCM_FWH_FWHALT;
-    if (use && (hostword & 0x80000000u))
+    if (use && (hostword & BCM_HOSTTRAP_FWHALT))
         src |= BCM_FWH_HOSTWORD;
     if (!src)
         return 0;
@@ -800,8 +800,8 @@ uint32_t bcm_hosttrap_plan(uint32_t key, uint32_t flags2, uint32_t *used)
 
 uint32_t bcm_hosttrap_word_flags(uint32_t word)
 {
-    return ((word >> 31) & 1u) | (((word >> 21) & 1u) << 1) | (((word >> 22) & 1u) << 2) |
-           (((word >> 23) & 1u) << 3);
+    return ((word >> 28) & 1u) | (((word >> 29) & 1u) << 1) | (((word >> 30) & 1u) << 2) |
+           ((word & 0x00e00000u) ? 8u : 0u) | (((word >> 31) & 1u) << 4);
 }
 
 int bcm_release_needs_bme_off(const bcm_stop_plan *p, int fw_started)

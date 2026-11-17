@@ -149,7 +149,7 @@ static void test_hosttrap(void)
     uint32_t key, f2, used, cap;
     bcm_fwhealth h;
     static const uint32_t tv[4] = {0u, 0xffffffffu, 0x517eb8u, 0x400u};
-    static const uint32_t wv[3] = {0u, 0x80000000u, 0x00200000u};
+    static const uint32_t wv[3] = {0u, 0x30000009u, 0x80200000u};
     uint32_t use, len, code, total = 0;
     /* the buffer sits after the ring-update area in its page: no other offset moves */
     assert(bcm_mb_make_layout(7, &l) == 0);
@@ -171,14 +171,22 @@ static void test_hosttrap(void)
         }
     assert(BCM_HOSTCAP_EXT_TRAP == 0x20000u && BCM_MB_TRAPBUF_LEN == 0x208u);
     /* word decode */
+    /* 0.1.61.0 (EXP2697: the firmware wrote 0x30000009 at the trap): the word is the D2H
+     * mailbox-data value - bit 28 FWHALT (the dext's handleMBData -> handleFWTrap), bit 29
+     * extended trap data (REC D2H_DEV_EXT_TRAP_DATA), bit 30 (the dext's parseTrapMiniDump
+     * skips the record), bits 21-23 the dext's fatal-error / coex indications, bit 31 its
+     * trap-before-FLR acknowledgement; the record follows (u16 length at +6, TLVs from +8) */
     assert(bcm_hosttrap_word_flags(0) == 0);
-    assert(bcm_hosttrap_word_flags(0x80000000u) == 1u);
-    assert(bcm_hosttrap_word_flags(0x00200000u) == 2u);
-    assert(bcm_hosttrap_word_flags(0x00400000u) == 4u);
+    assert(bcm_hosttrap_word_flags(0x30000009u) == 3u);           /* EXP2697 */
+    assert(bcm_hosttrap_word_flags(0x10000000u) == 1u);
+    assert(bcm_hosttrap_word_flags(0x20000000u) == 2u);
+    assert(bcm_hosttrap_word_flags(0x40000000u) == 4u);
+    assert(bcm_hosttrap_word_flags(0x00200000u) == 8u);
     assert(bcm_hosttrap_word_flags(0x00800000u) == 8u);
-    assert(bcm_hosttrap_word_flags(0xffffffffu) == 15u);
+    assert(bcm_hosttrap_word_flags(0x80000000u) == 16u);
+    assert(bcm_hosttrap_word_flags(0xffffffffu) == 31u);
     /* detector with the third source, exhaustive over 1..4 ticks of trap x fwhalt x word, for
-     * use 0 and 1: the word's bit 31 counts at once, only when use is 1 */
+     * use 0 and 1: the word's bit 28 (FWHALT) counts at once, only when use is 1 */
     for (use = 0; use < 2; use++)
         for (len = 1; len <= 4; len++) {
             uint32_t ncodes = 1, i;
@@ -198,7 +206,7 @@ static void test_hosttrap(void)
                         src |= BCM_FWH_TRAP_ADDR;
                     if (f[k])
                         src |= BCM_FWH_FWHALT;
-                    if (use && (w[k] & 0x80000000u))
+                    if (use && (w[k] & 0x10000000u))   /* 0.1.61.0: FWHALT bit */
                         src |= BCM_FWH_HOSTWORD;
                     if (src) {
                         ek = k;

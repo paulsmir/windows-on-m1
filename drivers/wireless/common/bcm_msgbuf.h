@@ -431,7 +431,7 @@ typedef struct bcm_fwhealth {
     uint32_t dead, source, trap_addr, at_ms, cand, hostword;
 } bcm_fwhealth;
 /* 0.1.57.0: hostword = the first word of the host trap buffer (use = HostTrapBuf in effect);
- * its bit 31 (dext: the trap path) is a third source and counts at once (written by the
+ * 0.1.61.0: its bit 28 (FWHALT, as the D2H mailbox bit) is a third source and counts at once (written by the
  * firmware into memory we zeroed, not a bus read) */
 uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t hostword,
                            uint32_t use, uint32_t now_ms);
@@ -442,8 +442,12 @@ uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt,
 #define BCM_HOSTCAP_EXT_TRAP    0x00020000u
 #define BCM_SH_HOST_TRAP_ADDR   0x58u        /* sh_addr_t, low then high */
 uint32_t bcm_hosttrap_plan(uint32_t key, uint32_t flags2, uint32_t *used);
-/* first-word decode: 1 bit 31 (trap), 2 bit 21 (fatal error indication), 4 bit 22 (coex CPU
- * trap), 8 bit 23 (dext: before handleFWTrap) */
+/* 0.1.61.0: the first word is the D2H mailbox-data value (EXP2697 0x30000009 at the trap):
+ * 1 bit 28 FWHALT (dext handleMBData -> handleFWTrap), 2 bit 29 extended trap data (REC),
+ * 4 bit 30 (dext parseTrapMiniDump skips the record), 8 any of bits 21-23 (dext fatal-error /
+ * coex indications), 16 bit 31 (dext trap-before-FLR acknowledgement).  The trap record
+ * follows: u16 length at +6, TLVs {type, len, data} from +8. */
+#define BCM_HOSTTRAP_FWHALT 0x10000000u
 uint32_t bcm_hosttrap_word_flags(uint32_t word);
 /* 0.1.57.0: at ReleaseHardware, before any host DMA memory is freed: TRUE when the firmware
  * may still run and master (started, no chip reset, bus master still on) */

@@ -1088,5 +1088,12 @@ class W5Connect(unittest.TestCase):
                   "StaInfoKeys", "StaInfoScan", "StaInfoScanN", "StaInfoRaw"):
             self.assertIn(f'L"{r}"', MP)
 
+    def test_host_trap_word_is_mailbox_data_0161(self):
+        # 0.1.61.0 (EXP2697: 0x30000009 at the trap, decoded flags read 0): the word is the D2H
+        # mailbox-data value; the third detector source is its FWHALT bit 28, as the dext's
+        # handleMBData -> handleFWTrap; bit 31 is the dext's trap-before-FLR acknowledgement only.
+        self.assertIn("#define BCM_HOSTTRAP_FWHALT 0x10000000u", (W / "common/bcm_msgbuf.h").read_text())
+        self.assertIn("if (use && (hostword & BCM_HOSTTRAP_FWHALT))", (W / "common/bcm_msgbuf.c").read_text())
+
 if __name__ == "__main__":
     unittest.main()
