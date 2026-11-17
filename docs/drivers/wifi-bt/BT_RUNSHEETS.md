@@ -558,3 +558,127 @@ expected unchanged (adverts > 0, PolicyRefused as EXP2595).  Failure criterion: 
 PolicyRefused containing 0x200C/0x2042 → the stack enables without a confirmed passive
 parameter command; report and stop, no policy relaxation without the Core spec source.
 RISK and rollback as B5/B6a.  No transmit; B6b/B7 remain gated on the user's yes.
+
+---
+
+## 0.0.7.0 regression PASS (EXP2596) → 0.0.8.0: radio tiers, capability receipts
+
+EXP2596 (architect): B4b, B5, B6a PASS on 0.0.7.0 (835 adverts, 15 sources); StackFailTotal 0;
+no stored-link-key command issued, yet one BthMini 18 per stack start.  B6b (transmit, user
+yes) is preregistered as EXP2597 on **0.0.7.0 RadioPolicy 0**; 0.0.8.0 does not change it.
+
+**0.0.8.0** (commit 75b2c1b2a, builder r13 `btbt-20261117T092927Z-r13`, RC 0, 0 errors, C6385 ×2
+unchanged), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.8.0-75b2c1b2a/`:
+sys `26a97e1316df86c3d58d49ae84cb6f13b9680010b71f827f7f3a8a148bcfc98b`,
+inf `ce3fdc21dfe925b17e54ddf5efd1cbbe2fb812fc3c46e6595b0a903e773c2c1f`,
+cat `16c3b9a11ef3c63d6d765bfa748ef988563f39b8b9a1f5c94a200dc8b687714a`.
+
+### Radio tiers (`Parameters\RadioPolicy`; stager `--radio-tier discovery|pairing`)
+
+| Value | Tier | Passes (cumulative) | Still refused |
+|---|---|---|---|
+| 1 (default, any unknown value) | receive-only | allow-list (99 local commands), passive LE scan only with B6a yes and a confirmed passive type | everything else |
+| 2 | discovery | + Inquiry 0x0401; LE scan enable for any scan type (active scan), confirmed or not | advertising (legacy/extended/periodic), Write_Scan_Enable ≠ 0, every connection command, SCO/eSCO, test modes, Status/Testing groups, vendor 0xFC00–0xFFFF |
+| 3 | pairing | + 45 entries: BR/EDR Create/Cancel/Accept/Reject Connection, Disconnect, packet type, Authentication Requested, Set Connection Encryption, Link Key / PIN / IO Capability / User Confirmation / Passkey / OOB replies and negative replies, Remote Name Request (+cancel), remote features/version/clock offset, Role Discovery, Read/Write Link Policy; LE Create Connection (+cancel, extended), Connection Update, Remote Used Features, Start Encryption, LTK replies, remote connection parameter replies, Set Data Length, Read Local P-256 Public Key, Generate DHKey, Read/Set PHY; Write_Scan_Enable 0 or **2 (page scan: connectable, not discoverable)** | advertising, inquiry scan (Write_Scan_Enable 1/3), SCO/eSCO, sniff/hold/park, Switch Role, test modes, Status/Testing groups, vendor range |
+| 0 | open | everything, vendor range and advertising included | — |
+
+Names: every tier entry is `kBluetoothHCICommand<name>` of the IOBluetooth SDK header (checked
+by `test_allow_list_matches_sdk`).  Host test: exhaustive 0x0000–0xFFFF per tier — a tier passes
+exactly the union of its own and the lower tiers' unconditional entries; vendor range,
+advertising, SCO, sniff/park, test, Status/Testing refused in tiers 2 and 3; Write_Scan_Enable
+and LE scan-enable rules per tier; registry mapping (unknown → 1).  Decision recorded here:
+page scan (value 2) is in the pairing tier because Accept Connection Request answers an
+incoming page, which needs it; inquiry scan (discoverable) stays out of every tier but 0.
+
+### Capability receipts (BthMini 18 lead)
+
+The controller's Command Complete (status 0) replies the stack received are kept verbatim
+and written with the command log (every ~2 s and at D0Exit): `CapsLocalCommands` (0x1002, 64
+octets), `CapsLocalFeatures` (0x1003, 8), `CapsExtFeatures0..3` (0x1004 pages, 8 each) with
+`CapsExtValid` (bit mask) and `CapsExtMaxPage`, `CapsLeFeatures` (0x2003, 8), `CapsUpdates`.
+REG_BINARY, chip capabilities only.  Decode on the Mac:
+
+    reg query <device key> > caps.txt   (on the guest; copy back)
+    python3 tools/bt/bt_caps_decode.py caps.txt
+
+Feature bits are named from the SDK header's `BluetoothFeatureBits` (page 0 bytes 0–7, page 1
+byte 0, page 2 byte 0) and `BluetoothLEFeatureBits`.  **Gap:** the SDK header has no octet/bit
+names for the supported-commands bitmap (`uint8_t data[64]` only), so the decoder prints set
+positions and states "NOT DECODED" for link-key commands.  With `--command-map CSV` (octet,
+bit, name from the Core specification, Vol 4 Part E, Read Local Supported Commands — DOWNLOADS
+WANTED) it lists every unsupported command whose name contains "LinkKey".  No bit position is
+guessed.  Expected use: B5 on 0.0.8.0 at tier 1 records the bitmap; with the map, the BthMini
+18 hypothesis "the controller reports Read/Write/Delete Stored Link Key unsupported" is
+confirmed or excluded from the receipt alone.
+
+### Re-run for 0.0.8.0 (tier 1, regression + capability receipts)
+
+Single variable 0.0.7.0 → 0.0.8.0, RadioPolicy 1, stage and parameters as EXP2596 (B4b, B5,
+B6a).  Expect: as EXP2596; new receipts `CapsUpdates` ≥ 3, `CapsLocalCommands`,
+`CapsLocalFeatures`, `CapsLeFeatures` present.  Failure: any difference from EXP2596 in
+PolicyRefused or adverts > 0.  RISK/rollback as B5/B6a.
+
+---
+
+## B7 — pairing (RadioPolicy 3) — GATED on Pavel's explicit yes for pairing
+
+Preconditions: 0.0.8.0 tier-1 regression PASS (above); B6b result (EXP2597) known; Pavel
+names the peer device he owns and agrees to pair it.  Single variable versus the 0.0.8.0
+tier-1 run: RadioPolicy 1 → 3 (`bt_param_stage.py stage --stage 6 --radio-tier pairing`).
+Not tier 0: the vendor range and advertising stay refused, so the run also proves that
+pairing needs nothing outside tier 3 (any refusal is named by the log).
+
+Steps (operator or Codex drives the guest screen; **the pairing confirmation is Pavel's
+click**, on the guest and on the peer):
+1. Stage tier 3, boot, verify receipts `RadioPolicy 3`, `BtStatus` as B5, BthMini 17 absent.
+2. Peer in pairing mode (Pavel).
+3. Guest: Settings → Bluetooth & devices → Add device → Bluetooth; wait for the peer in the
+   list (count of listed devices may be recorded; no names in any tracked file or log).
+4. Select the peer; when the numeric-comparison / passkey dialog appears, **Pavel** compares
+   and clicks Connect/Pair on both sides.  Operator never confirms.
+5. Wait for "Connected"/"Paired" (≤ 60 s).  Optionally exercise the device (e.g. audio is
+   out of scope: SCO is refused; HID/LE peripherals only).
+6. Collect receipts, then roll back (below).
+
+Receipts (counts and status only): PolicyRefusedTotal/Distinct/table (expected: no refusal of
+a tier-3 opcode; any refused opcode named), StackFailTotal + StackFail00..15, StackCmdCount,
+CmdTx/EventsRx/AclRx/AclTx counters, BthMini event IDs with counts, number of paired
+Bluetooth devices before/after (`Get-PnpDevice` count of `BTHENUM\*`/`BTHLE\*`/`BTHLEDevice\*`
+instances — count only, no instance id printed), Caps* receipts.  Screenshots, if taken,
+stay out of tracked files (they show device names).
+
+Failure criteria: bugcheck or guest hang; BthMini 17 (adapter failed); pairing dialog never
+appears within 60 s; pairing fails with a refused opcode (name it, stop — no tier change in
+the same run); StackFail with a security-related status; Wi-Fi link lost.
+
+Rollback (in this order): (a) guest: Settings → Bluetooth & devices → the peer → Remove
+device (removes the bond and its stored keys); verify the paired-device count is back to the
+pre-run value; (b) peer: forget the guest (Pavel); (c) `bt_param_stage.py clear` (RadioPolicy 1,
+PassiveScanAllowed 0, secrets removed); (d) package rollback as B5 if the run failed.  If the
+Settings removal fails: `pnputil /remove-device` on the counted BTHENUM/BTHLE instances
+(ids handled in the shell only, not logged), then reboot and recount.
+
+No transmit outside tier 3; no advertising; no tier 0.
+
+---
+
+## 4378 quirks — what is missing, what local evidence exists (no implementation)
+
+Linux sets three HCI quirks for BCM4378 in `hci_bcm4377.c` (`broken_mws_transport_config`,
+`broken_le_coded`, `broken_le_ext_adv_report_phy` → `HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG`,
+`HCI_QUIRK_BROKEN_LE_CODED`, `HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY`); 4377 has
+`broken_ext_scan` instead.  The driver comment states only the symptom.  What each quirk
+*does* lives in Linux `net/bluetooth/hci_sync.c` / `hci_event.c` (not on this host; GPL,
+behaviour reference only).
+
+| Quirk | Linux comment (local) | Missing for an implementation | Local evidence (behaviour only) | Our exposure now |
+|---|---|---|---|---|
+| MWS transport config | chip "erroneously claims to support MWS Transport Configuration" | which command the core then skips and how it detects support (hci_sync.c); its opcode and the supported-commands bit (Core spec) | `bluetoothd` strings: `OI_DHCI_CMD_ID_MWS_SET_TRANSPORT_LAYER_OPCODE`, `..._MWS_SET_CHANNEL_PARAMETERS_OPCODE`, `..._MWS_SIGNALING_OPCODE`, "Received MWS …" — macOS *sets* MWS coexistence state; no string for reading the transport configuration | No MWS command is in any tier 1–3 list, so the stack cannot reach the chip with it (answered 0x0C locally); tier 0 passes it.  The command log names it if Windows sends one. |
+| LE Coded PHY | (no comment; flag `broken_le_coded`) | which commands/parameters the core stops using (coded PHY in scan/connect/PHY commands) | `bluetoothd`: "LELR is not enabled, disable coded PHY", "Enable coded PHY from first approach", coded-PHY scan parameter keys — macOS gates coded PHY behind its own LE-long-range switch | LE Set Extended Scan Parameters passes in every tier with any PHY mask; tier 3 passes Set PHY / Extended Create Connection with coded PHY.  Candidate filter: refuse a coded-PHY bit — needs the parameter layout and bit from the Core spec. |
+| Ext adv report PHY | "stuffs flags inside reserved bits of Primary/Secondary_PHY inside LE Extended Advertising Report events which have to be ignored" | the event layout offsets and the exact mask Linux applies (hci_event.c); Core spec event definition | `bluetoothd`: "Could not get the primary PHY of the LE extended advertising report event", "Overriding primaryPHY:%d instance:%d", report format with primaryPHY/secondaryPHY — macOS validates and overrides the primary PHY | Windows receives the raw event; possible effect: wrong PHY values in reports (EXP2595/2596 scanning worked).  Fix site: event path before the FIFO, mask the reserved bits — needs the layout + mask. |
+
+The kernel side (`BootKernelCollection.kc`: `ACIPCChip4378`, "4378B1/B3 detected") carries only
+the transport; the HCI-level handling is in `/usr/sbin/bluetoothd`.  Disassembling
+`bluetoothd` around these strings could give the macOS masks (behaviour only, no copying) —
+not done tonight; the Core spec + Linux hci_event.c/hci_sync.c (DOWNLOADS WANTED) are the
+cleaner source.  No quirk is implemented without one of them.
