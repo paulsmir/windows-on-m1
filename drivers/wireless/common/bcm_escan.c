@@ -466,3 +466,22 @@ int bcm_escan_patch(uint8_t *req, size_t len, uint32_t scan_ver, uint32_t active
     return 0;
 }
 
+void bcm_evlog_push(bcm_evlog *l, uint32_t type, uint32_t ms)
+{
+    l->e[l->next][0] = type;
+    l->e[l->next][1] = ms;
+    l->next = (l->next + 1u) % BCM_EVLOG_N;
+    l->total++;
+}
+
+uint32_t bcm_evlog_snapshot(const bcm_evlog *l, uint32_t out[BCM_EVLOG_N][2])
+{
+    uint32_t n = l->total < BCM_EVLOG_N ? l->total : BCM_EVLOG_N, i;
+    uint32_t first = l->total < BCM_EVLOG_N ? 0u : l->next;
+    for (i = 0; i < n; i++) {
+        out[i][0] = l->e[(first + i) % BCM_EVLOG_N][0];
+        out[i][1] = l->e[(first + i) % BCM_EVLOG_N][1];
+    }
+    return n;
+}
+

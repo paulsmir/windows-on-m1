@@ -316,6 +316,10 @@ typedef struct BCM_BUS {
      * the miniport before each escan. */
     ULONG EscanTimesMac, ScanLowPrio;
     BOOLEAN ScanAssoc;
+    /* 0.1.45.0: ScanHomeAwayMs, EscanTimesMac and ScanLowPrio are set by the miniport before
+     * every scan from the device key (as ScanAssocMode); ScanAssocModeUsed for the keys word */
+    ULONG ScanAssocModeUsed;
+    bcm_evlog EvLog;                  /* 0.1.45.0: last firmware event codes + ms, any time */
     ULONG EscanVerWant, EscanVerUsed, EscanVerFw;   /* 0.1.40.0: EscanParamsVer (0 = scan_ver) */
     bcm_stall Stall;
     ULONG StallSnap[BCM_STALL_SNAP_WORDS];

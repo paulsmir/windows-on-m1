@@ -439,44 +439,44 @@ int main(void)
         bcm_rsnap_pack(&rg, 0, rg.w, 4, e[0]);
         assert(e[0][0] == 0xffffffffu && e[0][1] == 0);
 
-        bcm_rsnap_begin(&rs, 36);
+        bcm_rsnap_begin(&rs, 36, 0);
         assert(rs.scan == 1 && rs.home == 36);
         assert(!bcm_rsnap_exit_due(&rs, 1));         /* no START yet */
         for (i = 0; i < BCM_RSNAP_RINGS; i++) { e[i][0] = 0xffffffffu; e[i][1] = 0; }
         e[0][0] = 10u << 16 | 10u;                   /* ctrl submit idle */
         e[2][0] = 20u << 16 | 20u;                   /* flowring 0 idle */
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 1, 1, e);  /* before START: ignored */
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 1, 1, 0, e);  /* before START: ignored */
         assert(!rs.p[BCM_RS_EXIT].valid);
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_START, 0, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_START, 0, 0, 0, e);
         assert(!bcm_rsnap_exit_due(&rs, 36));        /* home channel result */
         assert(!bcm_rsnap_exit_due(&rs, 0));
         assert(bcm_rsnap_exit_due(&rs, 1));
         e[2][0] = 22u << 16 | 22u;
         e[7][0] = 30u << 16 | 30u;                   /* D2H TX complete at EXIT */
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 50, 1, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 50, 1, 0, e);
         assert(!bcm_rsnap_exit_due(&rs, 6));         /* EXIT taken once */
         e[2][0] = 99u << 16 | 99u;
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 60, 6, e); /* first sight only */
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_EXIT, 60, 6, 0, e); /* first sight only */
         assert(rs.p[BCM_RS_EXIT].ms == 50 && rs.p[BCM_RS_EXIT].e[2][0] == (22u << 16 | 22u));
         assert(bcm_rsnap_frozen(&rs) == 0);          /* no AFTER yet */
         e[0][0] = 11u << 16 | 12u;                   /* ctrl submit moving, still pending */
         e[2][0] = 22u << 16 | 25u;                   /* flowring 0: r stuck since EXIT, 3 pending */
         e[7][0] = 30u << 16 | 31u;                   /* D2H TX complete: never in the frozen mask */
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, 0, e);
         assert(bcm_rsnap_frozen(&rs) == (1u << 2));
         e[2][0] = 22u << 16 | 22u;                   /* nothing pending: not frozen */
         memset(&rs.p[BCM_RS_AFTER], 0, sizeof(rs.p[BCM_RS_AFTER]));
-        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, e);
+        bcm_rsnap_store(&rs, rs.scan, BCM_RS_AFTER, 1500, 0, 0, e);
         assert(bcm_rsnap_frozen(&rs) == 0);
-        bcm_rsnap_begin(&rs, 1);                     /* the next scan: fresh, counter kept */
+        bcm_rsnap_begin(&rs, 1, 0);                     /* the next scan: fresh, counter kept */
         assert(rs.scan == 2 && !rs.p[BCM_RS_START].valid);
         /* 0.1.43.0 review finding 1: scan 2 began before scan 1's poller stored its AFTER */
-        bcm_rsnap_store(&rs, 2, BCM_RS_START, 0, 1, e);
-        bcm_rsnap_store(&rs, 1, BCM_RS_AFTER, 1700, 0, e);       /* late AFTER of scan 1 */
+        bcm_rsnap_store(&rs, 2, BCM_RS_START, 0, 1, 0, e);
+        bcm_rsnap_store(&rs, 1, BCM_RS_AFTER, 1700, 0, 0, e);       /* late AFTER of scan 1 */
         assert(!rs.p[BCM_RS_AFTER].valid && rs.stale == 1);
-        bcm_rsnap_store(&rs, 2, BCM_RS_AFTER, 900, 0, e);        /* scan 2's own AFTER */
+        bcm_rsnap_store(&rs, 2, BCM_RS_AFTER, 900, 0, 0, e);        /* scan 2's own AFTER */
         assert(rs.p[BCM_RS_AFTER].valid && rs.p[BCM_RS_AFTER].ms == 900);
-        bcm_rsnap_begin(&rs, 1);
+        bcm_rsnap_begin(&rs, 1, 0);
         assert(rs.scan == 3 && rs.stale == 1);                   /* the stale count survives */
     }
 
@@ -498,6 +498,34 @@ int main(void)
         it[16] = 0x78; it[19] = 0x12;
         assert(bcm_mb_txstatus_tail(it, 24, &lo) == 1 && lo == 0x12000078u);
         assert(bcm_mb_txstatus_tail(it, 16, &lo) == 0 && lo == 0);   /* pre-v7 item: no tail */
+    }
+
+    /* 0.1.45.0: keys word, TX counters per point, verdict on ring 2 */
+    {
+        static bcm_rsnap v;
+        uint32_t e[BCM_RSNAP_RINGS][2], i;
+        assert(bcm_rsnap_keys(110, 1, 0, 2, 1) == (110u | 1u << 12 | 2u << 16 | 1u << 24));
+        assert(bcm_rsnap_keys(1000, 0, 1, 0, 1) == (1000u | 1u << 13 | 1u << 24));
+        for (i = 0; i < BCM_RSNAP_RINGS; i++) { e[i][0] = 0xffffffffu; e[i][1] = 0; }
+        memset(&v, 0, sizeof(v));
+        bcm_rsnap_begin(&v, 36, 0x1234);
+        assert(v.keys == 0x1234 && bcm_rsnap_verdict(&v) == BCM_RSV_NA);
+        e[2][0] = 10u << 16 | 12u;                                   /* START r 10 w 12 */
+        bcm_rsnap_store(&v, v.scan, BCM_RS_START, 0, 36, 100, e);
+        e[2][0] = 12u << 16 | 14u;                                   /* EXIT r 12 w 14 */
+        bcm_rsnap_store(&v, v.scan, BCM_RS_EXIT, 30, 1, 102, e);
+        e[2][0] = 12u << 16 | 20u;                                   /* AFTER r 12 w 20: frozen */
+        bcm_rsnap_store(&v, v.scan, BCM_RS_AFTER, 900, 0, 108, e);
+        assert(v.tx[BCM_RS_START] == 100 && v.tx[BCM_RS_AFTER] == 108);
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_FROZEN);
+        v.p[BCM_RS_AFTER].e[2][0] = 19u << 16 | 20u;                /* r moved after EXIT */
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_CLEAN);
+        v.p[BCM_RS_AFTER].e[2][0] = 12u << 16 | 12u;                /* idle frozen ring: w = START */
+        v.p[BCM_RS_START].e[2][0] = 12u << 16 | 12u;
+        v.tx[BCM_RS_AFTER] = v.tx[BCM_RS_START];
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_IDLE);               /* never "clean" */
+        v.p[BCM_RS_EXIT].e[2][0] = 0xffffffffu;                      /* ring closed at EXIT */
+        assert(bcm_rsnap_verdict(&v) == BCM_RSV_NA);
     }
 
     printf("test_bcm_msgbuf: all tests passed\n");

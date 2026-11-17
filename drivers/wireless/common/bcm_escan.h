@@ -74,6 +74,16 @@ size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *e
 extern const uint32_t bcm_event_mask_mac[BCM_EVENT_MASK_MAC_N];
 size_t bcm_event_mask_build_mac(uint8_t *out, size_t cap, const uint32_t *events, size_t n);
 
+/* 0.1.45.0: the last BCM_EVLOG_N firmware event codes with a timestamp (ms), any time (scan
+ * or not); codes and times only, never a payload.  snapshot: oldest first, returns count. */
+#define BCM_EVLOG_N 32u
+typedef struct bcm_evlog {
+    uint32_t total, next;
+    uint32_t e[BCM_EVLOG_N][2];
+} bcm_evlog;
+void bcm_evlog_push(bcm_evlog *l, uint32_t type, uint32_t ms);
+uint32_t bcm_evlog_snapshot(const bcm_evlog *l, uint32_t out[BCM_EVLOG_N][2]);
+
 /* 0.1.44.0 (WIFI-T2-ESCAN-PARAMS): what macOS puts into the escan request for an ordinary
  * scan (IO80211ScanRequest::getScanRequestForDriver + AppleBCMWLANScanAdapter::fillScanParams):
  * active_time 20 ms while associated / 40 otherwise, passive_time 110, home_time 45 (we send

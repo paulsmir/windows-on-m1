@@ -1802,6 +1802,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     /* 0.1.40.0: EscanParamsVer read at each scan (0 = the scan_ver form) */
                     bus->EscanVerWant = WlanReadVar(device, L"EscanParamsVer", 4) == 3 ? 3u : 0u;
                     bus->ScanAssoc = assoc0;           /* 0.1.44.0: for EscanTimesMac / ScanLowPrio */
+                    /* 0.1.45.0: the scan keys per scan from the device key (as ScanAssocMode),
+                     * so one connect can carry several scans with one key changed between them */
+                    bus->ScanHomeAwayMs = WlanReadVar(device, L"ScanHomeAwayMs", BCM_SCAN_HOME_AWAY_MAX);
+                    bus->EscanTimesMac = WlanReadVar(device, L"EscanTimesMac", 1);
+                    bus->ScanLowPrio = WlanReadVar(device, L"ScanLowPrio", 1);
+                    bus->ScanAssocModeUsed = mode;
                     if (assoc0)
                         BcmBusScanHomeAway(device, bus);   /* 0.1.42.0: key ScanHomeAwayMs (0 = no set) */
                     if (assoc0)

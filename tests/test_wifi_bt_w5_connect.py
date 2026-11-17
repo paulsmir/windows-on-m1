@@ -632,7 +632,8 @@ class W5Connect(unittest.TestCase):
         db = body(BUS, "VOID BcmBusScanEndDoorbell(")
         self.assertLess(db.index("if (Ctx->ScanEndDoorbell != 1)"), db.index("KeAcquireSpinLock(&Ctx->FlowLock"))
         self.assertEqual(db.count("BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);"), 1)
-        self.assertIn('bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs"', BUS)
+        # 0.1.45.0: per scan from the device key, bounded 0..1000 (larger -> 0, as the common key rule)
+        self.assertIn('bus->ScanHomeAwayMs = WlanReadVar(device, L"ScanHomeAwayMs", BCM_SCAN_HOME_AWAY_MAX);', MP)
         self.assertIn('BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);', BUS)
         scan = body(MP, "case WLAN_WORK_SCAN: {")
         self.assertIn("if (assoc0)\n                        BcmBusScanHomeAway(device, bus);", scan)
@@ -673,8 +674,10 @@ class W5Connect(unittest.TestCase):
         self.assertIn("if (Ctx->ScanLowPrio == 1 && Ctx->ScanAssoc)", k)
         self.assertEqual(BUS.count("bcm_escan_patch("), 2)
         self.assertEqual(BUS.count("BcmEscanKeys(Ctx, prm, pl,"), 2)
+        # 0.1.45.0: read per scan from the device key (was Parameters at device start)
         for key in ("EscanTimesMac", "ScanLowPrio"):
-            self.assertIn(f'BcmParamDword(WdfDeviceGetDriver(Device), L"{key}", 1);', BUS)
+            self.assertIn(f'bus->{key} = WlanReadVar(device, L"{key}", 1);', MP)
+            self.assertNotIn(f'L"{key}", 1);', BUS)
         for r in ("EscanReqRaw", "EscanReqAssoc", "FwWlcVer", "FwWlcVerFw"):
             self.assertIn(f'L"{r}"', BUS)
         rv = body(BUS, "VOID BcmBusScanVarsReceipt(")
@@ -726,6 +729,24 @@ class W5Connect(unittest.TestCase):
         self.assertEqual(BUS.count("InterlockedExchange(&ctx->HwStopped, 0);") + BUS.count("InterlockedExchange(&Ctx->HwStopped, 0);"), 1)
         self.assertLess(body(BUS, "VOID BcmBusD0EntryPostInterruptsEnabled(").index("if (ctx->DxDone) {"),
                         body(BUS, "VOID BcmBusD0EntryPostInterruptsEnabled(").index("BcmMsgbufUp(Device, ctx);"))
+
+    def test_per_scan_keys_and_records_0145(self):
+        # 0.1.45.0 (connect-session plan): the three scan keys are read before every scan, before
+        # the SET / escan build; every scan record carries the keys it used; RingSnap carries the
+        # TX counter per point and a verdict; the event log records codes + ms at any time.
+        scan = body(MP, "case WLAN_WORK_SCAN: {")
+        for k in ("ScanHomeAwayMs", "EscanTimesMac", "ScanLowPrio"):
+            self.assertLess(scan.index(f'bus->{k} = WlanReadVar(device, L"{k}"'), scan.index("BcmBusScanHomeAway(device, bus);"))
+        self.assertLess(scan.index("bus->ScanAssocModeUsed = mode;"), scan.index("BcmBusEscanRunEx("))
+        self.assertIn("bcm_rsnap_begin(&Ctx->RSnap, Ctx->PhaseHome, BcmScanKeysWord(Ctx));", BUS)
+        self.assertIn('L"EscanReqKeys", BcmScanKeysWord(Ctx)', BUS)
+        self.assertIn("(uint32_t)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0), (const uint32_t (*)[2])e);", BUS)
+        for r in ("RingSnapKeys", "RingSnapVerdict", "RingSnapTxDuring", "EvLast", "EvLastTotal"):
+            self.assertIn(f'L"{r}"', BUS)
+        ev = body(BUS, "static VOID BcmEvHist(")
+        self.assertIn("bcm_evlog_push(&Ctx->EvLog, Type, BcmTraceMs(Ctx));", ev)
+        self.assertIn("InterlockedIncrement(&Ctx->EvOther);", ev)
+        self.assertEqual(BUS.count("InterlockedIncrement(&Ctx->EvOther);"), 1)   # any time, one place
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

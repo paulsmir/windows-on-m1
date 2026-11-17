@@ -495,6 +495,22 @@ int main(void)
         assert(bcm_escan_patch(q, n1, 0, 1, 1, 1, 0) == -1);
     }
 
+    /* 0.1.45.0: event log, oldest first, wraps after BCM_EVLOG_N */
+    {
+        static bcm_evlog l;
+        uint32_t o[BCM_EVLOG_N][2], i;
+        memset(&l, 0, sizeof(l));
+        assert(bcm_evlog_snapshot(&l, o) == 0);
+        bcm_evlog_push(&l, 69, 5);
+        bcm_evlog_push(&l, 180, 7);
+        assert(bcm_evlog_snapshot(&l, o) == 2 && o[0][0] == 69 && o[1][0] == 180 && o[1][1] == 7);
+        for (i = 0; i < BCM_EVLOG_N + 3u; i++)
+            bcm_evlog_push(&l, 1000u + i, i);
+        assert(bcm_evlog_snapshot(&l, o) == BCM_EVLOG_N);
+        assert(o[0][0] == 1003u && o[BCM_EVLOG_N - 1u][0] == 1000u + BCM_EVLOG_N + 2u);
+        assert(l.total == BCM_EVLOG_N + 5u);
+    }
+
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }

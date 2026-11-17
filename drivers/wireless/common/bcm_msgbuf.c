@@ -499,12 +499,13 @@ uint32_t bcm_mb_host_cap_dialect(uint32_t cap, uint32_t phase_bits)
     return cap;
 }
 
-void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan)
+void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan, uint32_t keys)
 {
     uint32_t scan = s->scan + 1u, stale = s->stale;
     memset(s, 0, sizeof(*s));
     s->scan = scan;
     s->stale = stale;
+    s->keys = keys;
     s->home = home_chan;
 }
 
@@ -531,7 +532,7 @@ int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan)
 }
 
 void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, uint32_t chan,
-                     const uint32_t e[BCM_RSNAP_RINGS][2])
+                     uint32_t txposted, const uint32_t e[BCM_RSNAP_RINGS][2])
 {
     bcm_rsnap_point *p;
     if (point >= BCM_RSNAP_POINTS)
@@ -548,6 +549,7 @@ void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, u
     p->valid = 1;
     p->ms = ms;
     p->chan = chan;
+    s->tx[point] = txposted;
     memcpy(p->e, e, sizeof(p->e));
 }
 
@@ -604,5 +606,36 @@ int bcm_mb_txstatus_tail(const uint8_t *item, uint32_t item_size, uint32_t *lo)
     if (lo)
         *lo = (uint32_t)item[16] | (uint32_t)item[17] << 8 | (uint32_t)item[18] << 16 | (uint32_t)item[19] << 24;
     return nz;
+}
+
+uint32_t bcm_rsnap_keys(uint32_t home_away_ms, uint32_t times_mac, uint32_t low_prio,
+                        uint32_t assoc_mode, uint32_t escan_ver)
+{
+    return (home_away_ms & 0x7ffu) | (times_mac ? 1u << 12 : 0u) | (low_prio ? 1u << 13 : 0u) |
+           (assoc_mode & 0xfu) << 16 | (escan_ver & 0xfu) << 24;
+}
+
+uint32_t bcm_rsnap_verdict(const bcm_rsnap *s)
+{
+    const uint32_t ring = 2u;
+    uint32_t a_start, a_exit, a_after, r_exit, r_after, w_start, w_after;
+    if (!s->p[BCM_RS_START].valid || !s->p[BCM_RS_EXIT].valid || !s->p[BCM_RS_AFTER].valid)
+        return BCM_RSV_NA;
+    a_start = s->p[BCM_RS_START].e[ring][0];
+    a_exit = s->p[BCM_RS_EXIT].e[ring][0];
+    a_after = s->p[BCM_RS_AFTER].e[ring][0];
+    if (a_exit == 0xffffffffu || a_after == 0xffffffffu)
+        return BCM_RSV_NA;
+    r_exit = a_exit >> 16;
+    r_after = a_after >> 16;
+    w_after = a_after & 0xffffu;
+    w_start = a_start == 0xffffffffu ? 0xffffffffu : (a_start & 0xffffu);
+    if (w_start == w_after && s->tx[BCM_RS_AFTER] == s->tx[BCM_RS_START])
+        return BCM_RSV_IDLE;                  /* no TX through the scan */
+    if (r_after != r_exit)
+        return BCM_RSV_CLEAN;
+    if (w_after != r_after)
+        return BCM_RSV_FROZEN;
+    return BCM_RSV_IDLE;                      /* posts all fetched before EXIT: no evidence */
 }
 

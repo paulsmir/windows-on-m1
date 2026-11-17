@@ -1077,7 +1077,8 @@ static VOID BcmRingSnap(_In_ PBCM_BUS Ctx, _In_ ULONG Scan, _In_ ULONG Point, _I
                        rg->max_item ? BcmIdxRd16(Ctx, rg->w_idx_addr) : 0, e[BCM_RSNAP_H2D + i]);
     }
     KeAcquireSpinLock(&Ctx->PhaseLock, &irql);
-    bcm_rsnap_store(&Ctx->RSnap, Scan, Point, BcmPhaseMs(Ctx), Chan, (const uint32_t (*)[2])e);
+    bcm_rsnap_store(&Ctx->RSnap, Scan, Point, BcmPhaseMs(Ctx), Chan,
+                    (uint32_t)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0), (const uint32_t (*)[2])e);
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
 }
 
@@ -1136,7 +1137,7 @@ static VOID BcmPhaseBegin(_In_ PBCM_BUS Ctx)
     Ctx->PhaseT0 = KeQueryInterruptTime();
     bcm_phase_begin(&Ctx->Phase);
     (VOID)bcm_phase_add(&Ctx->Phase, BCM_PH_IOCTL, 0, 0, r, w);
-    bcm_rsnap_begin(&Ctx->RSnap, Ctx->PhaseHome);   /* 0.1.41.0 */
+    bcm_rsnap_begin(&Ctx->RSnap, Ctx->PhaseHome, BcmScanKeysWord(Ctx));   /* 0.1.41.0; 0.1.45.0 keys */
     scan = Ctx->RSnap.scan;
     InterlockedExchange(&Ctx->PhaseOn, 1);
     KeReleaseSpinLock(&Ctx->PhaseLock, irql);
@@ -1167,9 +1168,19 @@ static VOID BcmRingStatus(_In_ PBCM_BUS Ctx, _In_ const bcm_mb_completion *D)
  * ESCAN_RESULT is only counted (bcm_scan_sm idle path, as brcmfmac's "scan not ready");
  * while armed, an event carrying an earlier scan's sync_id is dropped (W2 rev 4). */
 /* 0.1.27.0: every parsed firmware event by type (BCM_EV_HIST - 1 = that type or above) */
+static int bcm_event_is_link_set(uint32_t t);
+static ULONG BcmTraceMs(_In_ PBCM_BUS Ctx);
+
 static VOID BcmEvHist(_In_ PBCM_BUS Ctx, _In_ ULONG Type)
 {
     InterlockedIncrement(&Ctx->EvTypeHist[Type < BCM_EV_HIST - 1u ? Type : BCM_EV_HIST - 1u]);
+    /* 0.1.45.0: every event code with its time (the DPC is the only caller, so the log
+     * needs no lock); EventsOther now counts at any time, not only during a scan */
+    bcm_evlog_push(&Ctx->EvLog, Type, BcmTraceMs(Ctx));
+    if (Ctx->EventMaskMac == 1 && !bcm_event_is_link_set(Type)) {
+        InterlockedIncrement(&Ctx->EvOther);                 /* 0.1.41.0: an event only macOS asks for */
+        InterlockedExchange(&Ctx->EvOtherLast, (LONG)Type);
+    }
 }
 
 /* the link event set (BcmBusLinkEvents); 0.1.41.0: events outside it are counted when
@@ -1218,10 +1229,6 @@ static VOID BcmScanEvent(_In_ PBCM_BUS Ctx, _In_reads_bytes_(Len) const UCHAR *B
     }
     if (!Ctx->ScanEtherType)
         Ctx->ScanEtherType = ev.ethertype;
-    if (Ctx->EventMaskMac == 1 && !bcm_event_is_link_set(ev.event_type)) {
-        InterlockedIncrement(&Ctx->EvOther);                 /* 0.1.41.0: an event only macOS asks for */
-        InterlockedExchange(&Ctx->EvOtherLast, (LONG)ev.event_type);
-    }
     if (Ctx->EventHook)
         Ctx->EventHook(Ctx->EventHookCtx, &ev);
     if (ev.event_type != BCM_E_ESCAN_RESULT)
@@ -2164,6 +2171,13 @@ NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set
     return BcmGetVarBuf(Ctx, Name, Buf, Len, Fw, RespLen);
 }
 
+/* 0.1.45.0: the scan keys this escan uses, recorded with RingSnap and EscanReqRaw */
+static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx)
+{
+    return bcm_rsnap_keys(Ctx->ScanHomeAwayMs, Ctx->EscanTimesMac, Ctx->ScanLowPrio,
+                          Ctx->ScanAssocModeUsed, Ctx->EscanVerUsed);
+}
+
 /* 0.1.44.0 (WIFI-T2-ESCAN-PARAMS): the two escan keys applied to a built request.
  * EscanTimesMac: active 20 ms while associated / 40 otherwise, passive 110, home 45 (macOS
  * IO80211ScanRequest::getScanRequestForDriver).  ScanLowPrio: LOW_PRIO on an associated escan. */
@@ -2442,8 +2456,9 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"EventsOtherLast", (ULONG)InterlockedCompareExchange(&Ctx->EvOtherLast, 0, 0));
         BcmWriteReceipt(Device, L"ScanEndBells", (ULONG)InterlockedCompareExchange(&Ctx->ScanEndBells, 0, 0));
         {
-            /* RingSnap {scan, home, frozen, 4 x {valid, ms, chan, 9 x {a, b}}} (bcm_rsnap) */
-            ULONG rs[3 + BCM_RSNAP_POINTS * (3 + BCM_RSNAP_RINGS * 2)];
+            /* RingSnap {scan, home, frozen, 4 x {valid, ms, chan, 9 x {a, b}}} (bcm_rsnap);
+             * 0.1.45.0 trailer {keys, tx[START], tx[EXIT], tx[FINAL], tx[AFTER], verdict} */
+            ULONG rs[3 + BCM_RSNAP_POINTS * (3 + BCM_RSNAP_RINGS * 2) + 2 + BCM_RSNAP_POINTS];
             KIRQL ri;
             ULONG pt, rn, o = 3;
             KeAcquireSpinLock(&Ctx->PhaseLock, &ri);
@@ -2459,13 +2474,29 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
                     rs[o++] = Ctx->RSnap.p[pt].e[rn][1];
                 }
             }
+            rs[o++] = Ctx->RSnap.keys;
+            for (pt = 0; pt < BCM_RSNAP_POINTS; pt++)
+                rs[o++] = Ctx->RSnap.tx[pt];
+            rs[o++] = bcm_rsnap_verdict(&Ctx->RSnap);
             KeReleaseSpinLock(&Ctx->PhaseLock, ri);
             if (rs[0]) {
                 BcmWriteReceiptBinary(Device, L"RingSnap", rs, (ULONG)sizeof(rs));
                 BcmWriteReceipt(Device, L"RingSnapScan", rs[0]);
                 BcmWriteReceipt(Device, L"RingFrozenMask", rs[2]);
                 BcmWriteReceipt(Device, L"RingSnapStale", Ctx->RSnap.stale);   /* 0.1.43.0 */
+                BcmWriteReceipt(Device, L"RingSnapKeys", Ctx->RSnap.keys);     /* 0.1.45.0 */
+                BcmWriteReceipt(Device, L"RingSnapVerdict", rs[o - 1]);
+                BcmWriteReceipt(Device, L"RingSnapTxDuring", Ctx->RSnap.p[BCM_RS_AFTER].valid
+                                    ? Ctx->RSnap.tx[BCM_RS_AFTER] - Ctx->RSnap.tx[BCM_RS_START] : 0xffffffffu);
             }
+        }
+        {
+            /* 0.1.45.0: EvLast = up to 32 x {event code, ms} oldest first; EvLastTotal */
+            uint32_t el[BCM_EVLOG_N][2];
+            ULONG en = bcm_evlog_snapshot(&Ctx->EvLog, el);
+            BcmWriteReceipt(Device, L"EvLastTotal", Ctx->EvLog.total);
+            if (en)
+                BcmWriteReceiptBinary(Device, L"EvLast", el, en * 2u * (ULONG)sizeof(ULONG));
         }
         BcmWriteReceipt(Device, L"LiveShTrapAddr", trap);
         if ((trap || Ctx->MbData.fwhalt) && !Ctx->TrapSeen) {
@@ -3465,6 +3496,7 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
             if (fl && fl <= pl)
                 BcmWriteReceiptBinary(Device, L"EscanReqRaw", prm, (ULONG)fl);
             BcmWriteReceipt(Device, L"EscanReqAssoc", Ctx->ScanAssoc ? 1u : 0u);
+            BcmWriteReceipt(Device, L"EscanReqKeys", BcmScanKeysWord(Ctx));   /* 0.1.45.0 */
         }
     }
     BcmStepReceipt(Device, L"EscanWait", L"EscanFw", st, fw);
@@ -3631,15 +3663,14 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"EventMaskMac", Ctx->EventMaskMac);
         /* 0.1.42.0 (WIFI-T2-OFFCHANNEL-HOST): ScanHomeAwayMs 1..1000 = SET scan_home_away_time
          * before each associated escan; ScanEndDoorbell 1 = re-kick flowrings after a scan */
-        Ctx->ScanHomeAwayMs = bcm_scan_home_away_key(BcmParamDword(WdfDeviceGetDriver(Device), L"ScanHomeAwayMs", 0xffffffffu));
+        /* 0.1.45.0: ScanHomeAwayMs, EscanTimesMac, ScanLowPrio moved to a per-scan read of
+         * the device key (miniport, WLAN_WORK_SCAN); 0 until the first scan sets them */
+        Ctx->ScanHomeAwayMs = 0;
+        Ctx->EscanTimesMac = 0;
+        Ctx->ScanLowPrio = 0;
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
-        Ctx->EscanTimesMac = BcmParamDword(WdfDeviceGetDriver(Device), L"EscanTimesMac", 1);   /* 0.1.44.0 */
-        Ctx->ScanLowPrio = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanLowPrio", 1);
-        BcmWriteReceipt(Device, L"EscanTimesMac", Ctx->EscanTimesMac);
-        BcmWriteReceipt(Device, L"ScanLowPrio", Ctx->ScanLowPrio);
         Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
         Ctx->ScanHomeAwayDirty = 0;
-        BcmWriteReceipt(Device, L"ScanHomeAwayMs", Ctx->ScanHomeAwayMs);
         BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);
     }
     if (ver >= 6) {

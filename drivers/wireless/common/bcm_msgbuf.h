@@ -309,9 +309,22 @@ typedef struct bcm_rsnap_point {
 } bcm_rsnap_point;
 typedef struct bcm_rsnap {
     uint32_t scan, home, stale;
+    uint32_t keys;                 /* 0.1.45.0: the scan keys this scan used (bcm_rsnap_keys) */
+    uint32_t tx[BCM_RSNAP_POINTS]; /* 0.1.45.0: host TX posts counter at each point */
     bcm_rsnap_point p[BCM_RSNAP_POINTS];
 } bcm_rsnap;
-void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan);
+void bcm_rsnap_begin(bcm_rsnap *s, uint32_t home_chan, uint32_t keys);
+/* 0.1.45.0: the scan keys word: ScanHomeAwayMs (bits 0..10), EscanTimesMac (bit 12),
+ * ScanLowPrio (bit 13), ScanAssocMode (bits 16..19), escan params version used (24..27) */
+uint32_t bcm_rsnap_keys(uint32_t home_away_ms, uint32_t times_mac, uint32_t low_prio,
+                        uint32_t assoc_mode, uint32_t escan_ver);
+/* 0.1.45.0: verdict on the station flowring (ring 2 = flowring slot 0) for one scan.
+ * NA: START, EXIT or AFTER missing, or ring 2 not open at EXIT/AFTER; IDLE: host w did
+ * not advance START->AFTER, or nothing was pending after EXIT (not attributable: the bench
+ * must run TX through the scan); FROZEN: items pending at AFTER and device r unchanged
+ * since EXIT; CLEAN: device r advanced after EXIT. */
+enum { BCM_RSV_NA = 0u, BCM_RSV_CLEAN = 1u, BCM_RSV_FROZEN = 2u, BCM_RSV_IDLE = 3u };
+uint32_t bcm_rsnap_verdict(const bcm_rsnap *s);
 void bcm_rsnap_pack(const bcm_mb_ring *ring, int open, uint32_t host_idx, uint32_t dev_idx,
                     uint32_t out[2]);
 /* 1 when a result on chan is the scan's first one off the home channel (EXIT not yet taken) */
@@ -320,7 +333,7 @@ int bcm_rsnap_exit_due(const bcm_rsnap *s, uint32_t chan);
  * decided to store; a store for another scan (a late AFTER of the previous scan landing after
  * the next scan began) is dropped and counted in s->stale */
 void bcm_rsnap_store(bcm_rsnap *s, uint32_t scan, uint32_t point, uint32_t ms, uint32_t chan,
-                     const uint32_t e[BCM_RSNAP_RINGS][2]);
+                     uint32_t txposted, const uint32_t e[BCM_RSNAP_RINGS][2]);
 uint32_t bcm_rsnap_frozen(const bcm_rsnap *s);
 
 /* 0.1.41.0 dialect, macOS createFirmwarePCIeIPC (WIFI-T2-NEWER-DIALECT (b), (c)).
