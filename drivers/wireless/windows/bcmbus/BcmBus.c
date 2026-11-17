@@ -127,6 +127,12 @@ static VOID BcmMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
         (VOID)Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, CFG_INTLINE, 1);
 }
 
+/* 0.1.50.0: the stop-path markers (config space: works in any D-state, without the registry) */
+VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
+{
+    BcmMarker(Ctx, Value);
+}
+
 static NTSTATUS BcmConfigWrite16(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _In_ USHORT Value)
 {
     ULONG done = Ctx->Bus.SetBusData(Ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &Value, Offset,
@@ -2441,8 +2447,11 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG posted, status;
     BOOLEAN episode = FALSE;
-    if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))
+    if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0)) {
+        if (InterlockedCompareExchange(&Ctx->HwStopped, 0, 0))
+            BcmMarker(Ctx, BCM_MK_TICK_STOPPED);   /* 0.1.50.0: a tick after the stop began */
         return FALSE;                         /* 0.1.45.0: never after the stop sequence */
+    }
     if (BcmCheckGone(Ctx, 1))                 /* 0.1.46.0: memory space off / chip gone */
         return FALSE;
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
@@ -4337,10 +4346,14 @@ VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         bp.wr32 = BcmBpWr32;
         bp.rd16 = BcmBpRd16;
         bp.delay_us = BcmBpDelay;
-        Ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_watchdog_reset(&bp, Ctx->Cores);
+        /* 0.1.52.0 (EXP2639: at an ordered restart the CR4-passive reads after the watchdog
+         * reset hit a function the reset had taken down, 32+ faulted BAR0 reads at RESET_CTL
+         * 0x800 / IOCTL 0x408).  Halt the ARM and the D11 core first, then arm the watchdog as
+         * the very last chip access (no delay, no read after it). */
         Ctx->WindowCached = ~0u;
         (VOID)bcm_bp_cr4_set_passive(&bp, Ctx->Cores);
+        Ctx->WindowCached = ~0u;
+        (VOID)bcm_bp_watchdog_fire(&bp, Ctx->Cores);
         Ctx->FwStarted = FALSE;
         did = 1;
     }
@@ -4354,6 +4367,7 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
 {
     PBCM_BUS ctx = BcmBusGetContext(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    BcmMarker(ctx, BCM_MK_RELEASE_IN);       /* 0.1.50.0 */
     /* 0.1.45.0: after a D0Exit the function is no longer in D0 (D3hot/D3cold): no BAR0/TCM
      * access here.  Without a D0Exit since PrepareHardware (a failed start, the probe) the
      * device is still in D0 and the stop sequence runs here, in the same order. */

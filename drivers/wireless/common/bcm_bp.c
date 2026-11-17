@@ -274,6 +274,29 @@ int bcm_bp_watchdog_reset(const bcm_bp *bp, const bcm_bp_cores *cores)
     return BCM_BP_OK;
 }
 
+int bcm_bp_watchdog_fire(const bcm_bp *bp, const bcm_bp_cores *cores)
+{
+    const bcm_bp_core *cc = bcm_bp_find(cores, BCM_COREID_CHIPCOMMON);
+    const bcm_bp_core *pcie = bcm_bp_find(cores, BCM_COREID_PCIE2);
+    if (!cc || !bcm_bp_core_accessible(bp, cc))
+        return BCM_BP_ERR_NO_CORE;
+    if (cc->rev >= 65) {
+        uint32_t mask = BCM_CC_WD_SSRESET_PCIE_F0_EN, val;
+        if (!pcie)
+            return BCM_BP_ERR_NO_CORE;
+        if (pcie->rev < 66)
+            mask |= BCM_CC_WD_SSRESET_PCIE_ALL_FN_EN;
+        val = bp->rd32(bp->ctx, cc->base + BCM_CC_REG_WATCHDOG);
+        val = (val & ~BCM_CC_WD_ENABLE_MASK) | mask;
+        bp->wr32(bp->ctx, cc->base + BCM_CC_REG_WATCHDOG, val);
+        val = (val & ~BCM_CC_WD_COUNTER_MASK) | 4u;
+        bp->wr32(bp->ctx, cc->base + BCM_CC_REG_WATCHDOG, val);   /* the last access */
+    } else {
+        bp->wr32(bp->ctx, cc->base + BCM_CC_REG_WATCHDOG, 4u);     /* the last access */
+    }
+    return BCM_BP_OK;
+}
+
 void bcm_bp_core_disable(const bcm_bp *bp, const bcm_bp_core *c, uint32_t prereset,
                          uint32_t reset)
 {

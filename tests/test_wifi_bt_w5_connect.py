@@ -715,7 +715,8 @@ class W5Connect(unittest.TestCase):
         self.assertIn("if (!ctx->DxDone) {", rel)
         self.assertNotIn("bcm_bp_watchdog_reset", rel)          # only via BcmBusQuiesceChip
         self.assertNotIn("BcmPcie2Wr(", rel)
-        self.assertEqual(BUS.count("bcm_bp_watchdog_reset(&bp, Ctx->Cores);") + BUS.count("bcm_bp_watchdog_reset(&bp, ctx->Cores);"), 1)
+        # 0.1.52.0: the stop path arms the watchdog with bcm_bp_watchdog_fire (no read after it)
+        self.assertEqual(BUS.count("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"), 1)
         # every asynchronous reader is gated
         self.assertIn("if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))", body(BUS, "BOOLEAN BcmBusLiveTick("))
         self.assertIn("if (!BcmBusHwOk(ctx) || !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))", body(BUS, "BcmEvtDpc(_In_ WDFINTERRUPT"))
@@ -770,7 +771,7 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedIncrement(&ctx->IsrAllOnes);", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
         q = body(BUS, "VOID BcmBusQuiesceChip(")
         # 0.1.48.0: the skip follows the stop plan (re-probed), not the earlier gone flag
-        self.assertLess(q.index("if (!Ctx->StopPlan.alive) {"), q.index("bcm_bp_watchdog_reset"))
+        self.assertLess(q.index("if (!Ctx->StopPlan.alive) {"), q.index("bcm_bp_watchdog_fire"))
         self.assertIn("InterlockedExchange(&ctx->DevGone, 0);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
         self.assertIn("BcmBusGoneReceipts(Device, BcmBusGetContext(Device));", MP)
 
@@ -801,7 +802,7 @@ class W5Connect(unittest.TestCase):
         self.assertIn("if (Ctx->StopPlan.recovered)\n            InterlockedExchange(&Ctx->DevGone, 0);", sr)
         q = body(BUS, "VOID BcmBusQuiesceChip(")
         self.assertIn("if (Ctx->StopPlan.reset && Ctx->FwStarted", q)
-        self.assertLess(q.index("bcm_bp_watchdog_reset"), q.index("if (Ctx->StopPlan.bme_off)\n        BcmBusMasterOff(Ctx);"))
+        self.assertLess(q.index("bcm_bp_watchdog_fire"), q.index("if (Ctx->StopPlan.bme_off)\n        BcmBusMasterOff(Ctx);"))
         self.assertIn("BcmBusMasterOff(Ctx);", body(BUS, "static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)\n{"))
         pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
         self.assertLess(pre.index("bus->StopD3Final = TargetState == WdfPowerDeviceD3Final ? 1u : 0u;"), pre.index("BcmBusStopReaders(Device, bus);"))
@@ -857,6 +858,45 @@ class W5Connect(unittest.TestCase):
         self.assertIn("InterlockedCompareExchange(&ctx->UnclaimedSnapTaken, 1, 0) == 0", isr)   # once per start
         for r in ("StartMbIntBefore", "StartMbIntAfter", "IsrEarly", "IsrEarlyLast", "IsrUnclaimedSnap"):
             self.assertIn(f'L"{r}"', BUS)
+
+    def test_stop_markers_0150(self):
+        # 0.1.50.0 (EXP2634: Prev* absent after an ordered system restart - the registry is no
+        # evidence that late).  Config-space markers on the HV log: first and last action of
+        # both power-down callbacks, release, D0 entry, tick heartbeat, tick after stop.
+        pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
+        first = pre.index("BcmBusMarker(bus, BCM_MK_PREDISABLE_IN);")
+        self.assertLess(first, pre.index("WlanStopClientReaders(w);"))
+        self.assertLess(pre.index("BcmBusStopReaders(Device, bus);"), pre.index("BcmBusMarker(bus, BCM_MK_PREDISABLE_OUT);"))
+        self.assertIn("0x40u | (TargetState & 0xfu)", pre)
+        d0x = body(MP, "NTSTATUS WlanEvtD0Exit(")
+        self.assertLess(d0x.index("BcmBusMarker(bus, BCM_MK_D0EXIT_IN);"), d0x.index("BcmBusQuiesceChip(Device, bus);"))
+        self.assertLess(d0x.index("bus->DxDone = TRUE;"), d0x.index("BcmBusMarker(bus, BCM_MK_D0EXIT_OUT);"))
+        tick = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertLess(tick.index("BcmBusMarker(BcmBusGetContext(device), BCM_MK_TICK_STOPPED);"), tick.index("BcmBusLiveTick(device, bus)"))
+        self.assertIn("(InterlockedIncrement(&w->LiveTicks) & 7) == 1", tick)
+        self.assertIn("BcmMarker(ctx, BCM_MK_RELEASE_IN);", body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device"))
+        self.assertIn("BcmMarker(Ctx, BCM_MK_TICK_STOPPED);", body(BUS, "BOOLEAN BcmBusLiveTick("))
+        # marker values stay outside the stage breadcrumb scheme (low 6 bits 0 or a single bit)
+        hdr = (W / "windows/bcmbus/BcmBus.h").read_text()
+        import re
+        vals = [int(v, 16) for v in re.findall(r"#define BCM_MK_[A-Z0-9_]+\s+0x([0-9a-f]+)u", hdr)]
+        self.assertEqual(len(vals), 8)
+        for v in vals:
+            low = v & 0x3f
+            self.assertFalse(low == 0 or (low & (low - 1)) == 0, hex(v))
+
+    def test_quiesce_no_access_after_watchdog_0152(self):
+        # 0.1.52.0 (EXP2639: faulted BAR0 reads from BcmBpRd32 at RESET_CTL/IOCTL after the
+        # stop's watchdog reset at an ordered restart): CR4 passive first, then the watchdog
+        # armed as the last access; the stop path never uses the read-after-reset variant.
+        q = body(BUS, "VOID BcmBusQuiesceChip(")
+        self.assertLess(q.index("bcm_bp_cr4_set_passive(&bp, Ctx->Cores);"), q.index("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"))
+        self.assertNotIn("bcm_bp_watchdog_reset", q)
+        tail = q[q.index("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"):]
+        for x in ("bcm_bp_", "BcmPcie2", "BcmTcm", "READ_REGISTER", "WRITE_REGISTER", "BcmBpRd", "BcmBpWr"):
+            self.assertNotIn(x, tail[len("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"):], x)
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device")
+        self.assertNotIn("bcm_bp_watchdog_reset", rel)
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else
