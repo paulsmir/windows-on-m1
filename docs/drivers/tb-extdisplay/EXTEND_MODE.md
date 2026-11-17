@@ -17,11 +17,47 @@ branch.
 | Patch | Commit | What | Verified |
 |---|---|---|---|
 | 1/3 | 02d9d213f | `display_targets.{h,c}`: pure table, EDID DTD decoding, EDID ∩ pipe ∩ link merge | host test `display_targets_test` (ASan/UBSan, `-Wconversion`) |
-| 2/3 | 538eb5dc6 | `display_targets_windows.c`: StartDevice counts, the three child DDIs, instance-page reader, hot-plug → `DxgkCbIndicateChildStatus` | the display test set fails exactly as on 04fe217c2. **Not compiled with the WDK.** |
-| 3/3 | not written | VidPN DDIs, per-target present and vsync (see §3.3) | none |
+| 2/3 | 538eb5dc6 | `display_targets_windows.c`: StartDevice counts, the three child DDIs, instance-page reader, hot-plug → `DxgkCbIndicateChildStatus` | display test set fails as on 04fe217c2; **not WDK-compiled** |
+| 3a | de8573905 | `display_targets_vidpn_windows.c`: IsSupported, Cofunc, Commit, RecommendMonitorModes, UpdateActivePath, Visibility for external paths. Pure parts: signal timing, topology, external path pins. | host tests plus a gating text test; **not WDK-compiled** |
+| 3b | 7c3adb874 | Per-instance broker clients (the shared `apple_agx_scanout.c` over instance pages), external present, per-instance vsync, the hot-plug bit → DPC | display and wider KMD test sets fail as on 04fe217c2; **not WDK-compiled** |
 
-Patch 2 is inert until patch 3: without `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN`
-the instance count is forced to 1.
+**Gating.** All of 3a and 3b is behind `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN`,
+which the project does not define. Without it, 2/3 forces the instance
+count to 1. With it, the registry switch `Wom1ExternalDisplays` (default
+off) and an instance-page ACPI resource are both still required. So the
+default build and the default registry behave as 04fe217c2.
+
+### Note for the AppleAgx KMD owner
+
+1. **Base.** Branch `tbx/kmd-second-target` is pkg/next 04fe217c2 plus
+   five commits. They touch:
+   - `display.c` and `lifecycle.c` (hooks), `interrupt.c` (hooks under the
+     flag), `render_admission.h` (context fields and prototypes),
+     `AppleAgxRenderAdmission.vcxproj` (three new files);
+   - three new sources and one host test;
+   - two text assertions in `tests/test_apple_agx_render_admission.py`,
+     which now pin the table calls instead of the literal single-display
+     code.
+2. **Before any hardware use:**
+   - a WDK build of the default project, then a build with
+     `/D APPLE_AGX_EXTERNAL_DISPLAY_VIDPN`. Check /W4 /WX, C4242 and the
+     C4201 nameless union.
+   - Review the IRQL of every call. The ISR part runs at DIRQL: only MMIO,
+     `DxgkCbNotifyInterrupt` and `DxgkCbQueueDpc`. The spin lock is never
+     taken in the ISR.
+   - The m1n1 instance pages (S1p-a/b) and the Mu `QWordMemory` at
+     0x300030000 must exist.
+3. **Not covered yet:**
+   - The UMD still pins primaries to source 0 (`umd_primary_backbuffer.h:66`,
+     `umd_win32_screen.c:1010`). Full screen on the external display needs
+     that change.
+   - Clone stays off (`Clone` = 0).
+   - Instance power: visibility of an external source is only table state.
+   - GetScanLine and the pointer DDIs still answer only for the panel
+     (software cursor on the external display).
+4. **ATOMIC CONTRACT for the first extend run:** the five commits together
+   with the flag. Child, topology, commit, present and vsync of target 1
+   are one invariant for dxgkrnl (§3.3).
 
 ## 1. WINDOWS CONTRACT
 
@@ -132,7 +168,7 @@ Behaviour only; the files are GPL-2.0-only OR MIT. Read from
    4. Only then does the USB executor run the reason-2 or reason-3 plan
       (display teardown first: drv-usb contract).
 
-### 3.3 Patch 3/3 (not written): VidPN, present, vsync
+### 3.3 Patch 3/3: VidPN, present, vsync (written as 3a/3b; design below)
 
 **VidPN DDIs** (display.c on 04fe217c2): each `!= 0` check consults the
 table instead.
