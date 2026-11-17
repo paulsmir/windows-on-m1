@@ -469,3 +469,38 @@ B4b and B5 run sheets above apply unchanged with this package, with these update
   user/architect decision to add that one opcode, with its source.
 - B6a: `--passive-scan` sets `PassiveScanAllowed` 1 (user's yes); B6b/B7: `--allow-transmit`
   (`RadioPolicy` 0, user's explicit yes).
+
+---
+
+## B4b PASS (EXP2586), B5 STOP (EXP2587) on 0.0.5.0 → 0.0.6.0 for the B5 retry
+
+- EXP2586 B4b PASS: SetupSteps 25, SetupLastHciStatus 0, PtbVerdict 3, calibration 4688,
+  BtStatus 18, BdAddrDecision 1 (0xFC01 status 0; the controller reported the chip
+  default, BdAddrMatchesPlatform 0 before the set).
+- EXP2587 B5 STOP: child bound by the in-box stack ("Bluetooth Radio"), then BthMini events
+  18 ×2 and 17 ("adapter failed … will not be used"), FAILED_POST_START.  PolicyRefused 2,
+  first refused 0x100C (Read Local Simple Pairing Options); CmdTx 39 (27 setup + 12 stack),
+  EventsRx 12, BadEntries 0, ReadTooSmall 0, ReadEventMaxLength 262, ReadAclMaxLength 1029
+  (= 5 + 1024: MaxAclTransferInSize honoured).  Nothing transmitted.
+
+Event IDs: no Microsoft documentation found for BthMini 17/18.  The same IDs under BTHUSB
+(non-primary: community threads, EventTracker) read 17 = "local adapter failed in an
+undetermined manner … will not be used" (details cite a command timeout / unresponsive
+adapter) and 18 = "cannot store link keys on the local adapter".  Unverified for BthMini.
+
+**0.0.6.0** (commit 84c126ca2, r11), `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2/`:
+sys `1764ff90ff68a144536f8f04916cbb5281274c9cc832018631088f2a33c3cee6`,
+inf `949537a62901121c9bdd8281c9ecbbd0eb48bdce4243188fbcc2e428b47a0d90`,
+cat `cafd49cf4d580ec2e868579bbcf4d8fe862ecda21e4f2f951aa4a0ef90a0bda7`.
+- Allow-list +0x100C (architect classification, EXP2587; absent from the SDK header —
+  documented exception, test-enforced) and +0x1007 Read Country Code (Informational,
+  local, SDK-named).  Status group audited: all connection-addressed, AMP-obsolete, or the
+  MWS query Linux marks broken on 4378 → nothing added.  Linux hci_sync is not local, so it
+  is not cited as evidence; the full log below replaces guessing.
+- Stack command log receipts (opcodes/status only): `PolicyRefused00..15` = op | count<<16,
+  `PolicyRefusedLast`, `PolicyRefusedTotal`, `PolicyRefusedDistinct`; `StackCmd00..31` =
+  op | HCI status<<16 | refused<<24 | bit 31 valid (status 0xFF = no reply yet),
+  `StackCmdCount`.  Written at D0Exit and every ~2 s while the stack runs.
+- B5 retry: same staging as B5 (`--stage 6 --arm`, RadioPolicy 1, PassiveScanAllowed 0);
+  expected: radio stays up, or the log names every refused opcode and any command the chip
+  answered with an error (e.g. a link-key store command → event 18).
