@@ -173,3 +173,73 @@ packets are mapped again (`AaDartResume`), since the tables were freed.
 Residual, to check on hardware (sleep/resume sheet): whether the codec keeps headset bias across Dx
 when capture stays prepared (detection is not re-run then); whether ACX deletes streams at
 PASSIVE_LEVEL (the deferred path covers the other case).
+
+## Addendum 3: device model and ordering table (0.1.9.0)
+The three review rounds each failed on an ordering assumption (FreeRtPackets vs cleanup, restart vs
+interrupt connect, Run during restore). 0.1.9.0 moves every decision that touches hardware, DMA
+memory or ownership into one pure model, `common/apple_audio_dev_model.[ch]`. It wraps the
+per-direction stream FSM and adds DART tables/translation, packet alloc/map/unmap/free, the codec
+probe, the DPC fault edge, stream cleanup, MMIO lifetime and failed restores.
+
+The glue holds LinkLock around every event and executes exactly the returned actions.
+
+`apple_audio_model_test.c` runs a breadth-first search over every reachable state (20,542 states,
+7.17 M transitions):
+- every event is tried: 41 of them (device, both directions × two ACX stream objects, DPC fault,
+  fault work);
+- each event runs with all actions succeeding, with each single action failing, and with all
+  failing;
+- the model is deterministic per (state, event, failure pattern), so this covers every event
+  sequence of every length.
+
+Invariants checked at every action and every settled state:
+- **I1** output muted unless render is RUN with valid DMA (or, transiently after a DPC fault, no data
+  at all);
+- **I2** no DMA without mapped packets, translation on, resources, D0 and the IRQ;
+- **I3** no MMIO action unless resources are mapped and hardware is accessible (D0Entry .. end of
+  D0Exit);
+- **I4** one owner per direction, packet token only with the owner;
+- **I5** nothing held without its token: packets freed when no stream holds them; DART and MMIO gone
+  after ReleaseHardware.
+
+Also checked:
+- action-order rules: no unmap/free under running DMA, no DART off under DMA, START only from
+  PREPARED with mapped DMA;
+- teardown liveness from every state, even with every action failing.
+
+Mutation check:
+- caught: STOP without the mixer mute (I1), DART left on at D0Exit, HW_OFF skipped, a DPC that does
+  not stop the data, cleanup keeping the packet token;
+- equivalent mutants (Next() orders them anyway): START without the mapped-DART gate, free without
+  stop-first, RES_UNMAP before HW_OFF.
+
+A bug the test found in the model itself: an ACX Run right after a DPC fault cleared the fault
+before its STOP (mute) ran. Rule now: while a DPC fault is pending, any event first takes the fault
+and returns "drain, then resubmit".
+
+### Ordering table: what Microsoft documents, and what the model does otherwise
+Sources: MS Learn pages for EvtDeviceD0Entry, EvtDeviceD0EntryPostInterruptsEnabled,
+EvtDeviceD0ExitPreInterruptsDisabled, EvtDeviceD0Exit, EvtDeviceReleaseHardware,
+WdfWorkItemFlush, acx-streaming and acx-device-enumeration. The power-up/down sequence pages give
+their full order only as figures, so no order is quoted from them.
+
+| Ordering question | Documented? | Model (safe for both orders where undocumented) |
+|---|---|---|
+| D0Entry before interrupts are enabled | yes: "before the device's interrupts have been enabled" | D0_ENTRY: probe, DART back, re-prepare; never START |
+| PostInterruptsEnabled after EvtInterruptEnable | yes: "after the driver's EvtInterruptEnable callback function returns" | POST_IRQ is the only edge to power D0, so the only START edge |
+| PostInterruptsEnabled on every D0 entry | not stated on its page | if missing, streams stay PREPARED: silent, never unsafe |
+| PreInterruptsDisabled before EvtInterruptDisable | yes: "before the framework calls the driver's EvtInterruptDisable" | PRE_IRQ: running streams STOP (muted) while the IRQ still works |
+| D0Exit before power leaves D0 | yes: "before the device's power is reduced from D0" | D0_EXIT teardown with hardware accessible; HW_OFF ends access |
+| D0Exit always before ReleaseHardware (surprise removal) | conflicting text on the D0Exit page; UNDOCUMENTED | RELEASE_HW forces power DX and runs the same teardown itself |
+| D0Entry failed | yes: then the framework "does not call ... EvtDeviceD0Exit"; whether ReleaseHardware follows is not stated | RELEASE_HW also works from hw_ok = 1 |
+| ReleaseHardware after a failed PrepareHardware | yes: "always calls ... even if EvtDevicePrepareHardware returned a failure code" | RELEASE_HW legal in every state |
+| ACX restores streams after D0Entry | yes: "ACX Moves the streams (if any) to their previous state" | logical ACX state kept across Dx |
+| Which callbacks the restore uses; does ACX pause/release before D0Exit | UNDOCUMENTED | Run/Pause/Prepare/Release accepted in every power state; hardware follows desired() only; Run idempotent |
+| FreeRtPackets vs stream ReleaseHardware | "normally ... after the last call to EvtAcxStreamReleaseHardware. This ordering isn't guaranteed" | FREE legal in any state: STOP, then unmap, then free |
+| FreeRtPackets after device ReleaseHardware | yes: "might happen after the driver processes the WDF release hardware callback" | memory-only free without resources (tables gone means unmapped) |
+| FreeRtPackets vs stream cleanup | UNDOCUMENTED | packet token: whichever runs first frees, the other finds nothing |
+| Cleanup IRQL | UNDOCUMENTED (deferred deletion via work item is mentioned) | above PASSIVE: CleanupWork; the slot stays BUSY until it has run; flushed in D0Exit and ReleaseHardware (X1) |
+| ACX stream callbacks concurrent with PnP/power callbacks | UNDOCUMENTED | every event under LinkLock; DART map/unmap only as model actions (X2) |
+| Work item flush | yes: PASSIVE_LEVEL; "does wait for an already running EvtWorkItem callback function to complete" | flushed before the D0Exit/ReleaseHardware events, with no LinkLock held (no deadlock) |
+| DPC vs passive events | the DPC runs at DISPATCH and cannot take LinkLock | the DPC stops the data and flags it; DPC_FAULT is applied before the next event; the BFS covers it at every point |
+| Failed restore (PREPARE in D0_ENTRY, START in POST_IRQ) | — | prep_failed / faulted with acx kept; RestoreFail receipt; the next ACX Run retries. I found no documented ACX per-stream error notification: the client sees no position progress until it Runs again or reopens |

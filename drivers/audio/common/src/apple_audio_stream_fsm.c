@@ -8,6 +8,8 @@ void AaFsmInit(struct aa_stream_fsm *f)
     f->hw = AA_HW_OFF;
     f->faulted = 0;
     f->owned = 0;
+    f->dma_ok = 1;
+    f->prep_failed = 0;
 }
 
 int AaFsmEvent(struct aa_stream_fsm *f, enum aa_stream_event ev)
@@ -23,12 +25,14 @@ int AaFsmEvent(struct aa_stream_fsm *f, enum aa_stream_event ev)
             return -1;
         f->acx = AA_ACX_PAUSE;
         f->faulted = 0;
+        f->prep_failed = 0;
         return 0;
     case AA_EV_RUN:
         if (f->acx == AA_ACX_STOP)
             return -1;
         f->acx = AA_ACX_RUN; /* idempotent when already running */
         f->faulted = 0;      /* a Run is the restart request after a fault */
+        f->prep_failed = 0;  /* ... and after a failed restore */
         return 0;
     case AA_EV_PAUSE:
         if (f->acx == AA_ACX_RUN)
@@ -37,10 +41,12 @@ int AaFsmEvent(struct aa_stream_fsm *f, enum aa_stream_event ev)
     case AA_EV_RELEASE:
         f->acx = AA_ACX_STOP;
         f->faulted = 0;
+        f->prep_failed = 0;
         return 0;
     case AA_EV_CLEANUP:
         f->acx = AA_ACX_STOP; /* deletion without Release (defensive) */
         f->faulted = 0;
+        f->prep_failed = 0;
         f->owned = 0;
         return 0;
     case AA_EV_D0_ENTRY:
@@ -68,9 +74,9 @@ int AaFsmEvent(struct aa_stream_fsm *f, enum aa_stream_event ev)
 
 uint8_t AaFsmDesired(const struct aa_stream_fsm *f)
 {
-    if (f->acx == AA_ACX_STOP || f->power == AA_PWR_DX)
+    if (f->acx == AA_ACX_STOP || f->power == AA_PWR_DX || f->prep_failed)
         return AA_HW_OFF;
-    if (f->acx == AA_ACX_RUN && f->power == AA_PWR_D0 && !f->faulted)
+    if (f->acx == AA_ACX_RUN && f->power == AA_PWR_D0 && !f->faulted && f->dma_ok)
         return AA_HW_STREAMING;
     return AA_HW_PREPARED;
 }
@@ -112,6 +118,15 @@ void AaFsmActionDone(struct aa_stream_fsm *f, uint32_t action, int ok)
     default:
         break;
     }
+}
+
+void AaFsmActionDoneRestore(struct aa_stream_fsm *f, uint32_t action, int ok)
+{
+    if (action == AA_ACT_PREPARE && !ok) {
+        f->prep_failed = 1; /* ACX still believes PAUSE/RUN: keep acx, stay OFF */
+        return;
+    }
+    AaFsmActionDone(f, action, ok);
 }
 
 int AaFsmHsDetectAllowed(const struct aa_stream_fsm *capture)

@@ -17,8 +17,8 @@
  * Hardware state (what was actually done):
  *   hw      OFF / PREPARED / STREAMING
  *
- * desired(hw) = OFF       if acx == STOP or power == DX
- *             = STREAMING if acx == RUN and power == D0 and !faulted
+ * desired(hw) = OFF       if acx == STOP or power == DX or prep_failed
+ *             = STREAMING if acx == RUN and power == D0 and !faulted and dma_ok
  *             = PREPARED  otherwise
  * Actions move hw one edge at a time toward desired:
  *   OFF -> PREPARED      PREPARE   (link acquire + direction hardware)
@@ -69,6 +69,8 @@ struct aa_stream_fsm {
     uint8_t hw;
     uint8_t faulted;
     uint8_t owned;
+    uint8_t dma_ok;      /* input from the device model: packets allocated + mappable (1 standalone) */
+    uint8_t prep_failed; /* a power restore could not re-prepare: OFF until Run/Prepare/Release */
 };
 
 void AaFsmInit(struct aa_stream_fsm *f);
@@ -82,6 +84,9 @@ uint32_t AaFsmNextAction(const struct aa_stream_fsm *f);
  * START failed  -> faulted (stays PREPARED until the next Run);
  * STOP / UNPREPARE are best effort and always advance (teardown never sticks). */
 void AaFsmActionDone(struct aa_stream_fsm *f, uint32_t action, int ok);
+/* Same, for actions driven by a power event (restore): a failed PREPARE sets
+ * prep_failed instead of forcing acx to STOP behind ACX's back. */
+void AaFsmActionDoneRestore(struct aa_stream_fsm *f, uint32_t action, int ok);
 /* Headset detection may rewrite bias/DAC controls only while capture is not prepared. */
 int AaFsmHsDetectAllowed(const struct aa_stream_fsm *capture);
 

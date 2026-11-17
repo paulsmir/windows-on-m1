@@ -54,6 +54,16 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_core_test: ok", out.stdout)
 
+    def test_device_model_exhaustive(self):
+        # BFS over every reachable state of the device model x every event x failure
+        # patterns, invariants I1-I5 (apple_audio_model_test.c).
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_model_test.c", "model")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_model_test: ok", out.stdout)
+            states = int(re.search(r"model states (\d+)", out.stdout).group(1))
+            self.assertGreater(states, 1000)
+
     def test_min_gain_constant_matches_equation(self):
         # -11.787 dB, rounded toward more attenuation to -11.79 dB (-1179 cdB).
         self.assertAlmostEqual(min_gain_db(), -11.7865, places=3)
