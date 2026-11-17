@@ -37,10 +37,11 @@
 #include "bcmbt_policy.h"
 #include "bcmbt_cmdlog.h"
 #include "bcmbt_caps.h"
+#include "bcmbt_lescan.h"
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.15.0"
+#define BT_VERSION_STR L"0.0.16.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -108,6 +109,10 @@ typedef struct BT_DEV {
     ULONG LogHash, LogRuns, LogWrites, LogSkips, LogAclTx, LogAclRx;   /* receipt writer: change detection (work item) */
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
+    bcmbt_lescan LeScan;       /* LE scan / reconnection counts (under Lock, 0.0.16.0) */
+    ULONG ReceiptGen;          /* per-start generation: stamps every receipt group (0.0.16.0) */
+    ULONGLONG StackT0;         /* child (stack) creation time */
+    ULONG StackFirstCmdMs, StackLastCmdMs, ScanOnFirstMs;   /* ms after StackT0; ~0 = never (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
     BOOLEAN HaveSetupBdAddr;
     WDFWORKITEM LogWork;       /* PASSIVE writer of the log receipts */
@@ -154,6 +159,22 @@ static VOID BtReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+}
+
+/* Device-key DWORD read (receipt generation). */
+static BOOLEAN BtReceiptRead(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _Out_ PULONG Value)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS st;
+    *Value = 0;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&name, Name);
+    st = WdfRegistryQueryULong(key, &name, Value);
+    WdfRegistryClose(key);
+    return NT_SUCCESS(st);
 }
 
 /* REG_BINARY receipt (capability bitmaps; no address, key or name). */
@@ -214,6 +235,7 @@ static VOID BtFail(_In_ PBT_DEV Ctx, _In_ ULONG Step, _In_ LONG Code)
         Ctx->Failed = Step;
         BtReceipt(Ctx->Device, L"BtFailStep", Step);
         BtReceipt(Ctx->Device, L"BtFailCode", (ULONG)Code);
+        BtReceipt(Ctx->Device, L"FailGen", Ctx->ReceiptGen);   /* 0.0.16.0 stamp */
     }
 }
 
@@ -1105,6 +1127,12 @@ static NTSTATUS BtStage5(_In_ PBT_DEV Ctx)
     steps = 0;
 
     BtReached(Ctx, BTS_SETUP);
+    /* 0.0.16.0: the setup group's conditional receipts start as "not reached" in every
+     * setup; SetupGen marks the group as this start's */
+    BtReceipt(Ctx->Device, L"SetupGen", Ctx->ReceiptGen);
+    BtReceipt(Ctx->Device, L"BdAddrMatchesPlatform", 0xffffffffu);
+    BtReceipt(Ctx->Device, L"BdAddrSetHciStatus", 0xffffffffu);
+    BtReceipt(Ctx->Device, L"SetupToleratedFailures", 0);
     st = BtLoadVerified(Ctx, L"PtbPath", L"PtbSha256", ".ptb", 64u * 1024u, L"PtbVerdict", &ptb, &ptbLen);
     (VOID)BtParamBlob(Ctx->Device, L"CalBlob", 64u * 1024u, &cal, &calLen);
     (VOID)BtParamBlob(Ctx->Device, L"CalBfBlob", 64u * 1024u, &calBf, &calBfLen);
@@ -1224,6 +1252,7 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
         /* BthMini 18 lead: what the controller reported to the stack (0.0.8.0) */
         (VOID)bcmbt_caps_event(&Ctx->Caps, Data, Len);
         (VOID)bcmbt_caps_bdaddr_event(&Ctx->Caps, Ctx->HaveSetupBdAddr ? Ctx->SetupBdAddr : NULL, Data, Len);
+        bcmbt_lescan_event(&Ctx->LeScan, Data, Len);   /* LE reports / connections, counts (0.0.16.0) */
     }
     if (Type == BTHX_TYPE_ACL)
         bcmbt_cmdlog_acl(&Ctx->CmdLog, 0, Data, Len);   /* by L2CAP channel, header only */
@@ -1371,6 +1400,15 @@ static VOID BtBthxIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_
             RtlCopyMemory(cmdCopy, pkt, len);
             pkt = cmdCopy;
             WdfSpinLockAcquire(ctx->Lock);
+            {   /* 0.0.16.0: what the stack asked for, whatever the verdict; timing after StackT0 */
+                ULONG ms = BtMsSince(ctx->StackT0), on = ctx->LeScan.scan_on;
+                bcmbt_lescan_command(&ctx->LeScan, pkt, len);
+                if (ctx->StackFirstCmdMs == MAXULONG)
+                    ctx->StackFirstCmdMs = ms;
+                ctx->StackLastCmdMs = ms;
+                if (on == 0 && ctx->LeScan.scan_on != 0)
+                    ctx->ScanOnFirstMs = ms;
+            }
             pc = bcmbt_policy_check(&ctx->Policy, pkt, len, resp, sizeof(resp), &rl);
             if (pc == 0) {
                 queued = BtFifoPut(ctx->EvFifo, resp, (ULONG)rl);
@@ -1544,6 +1582,15 @@ static NTSTATUS BtPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDF
     NTSTATUS st;
 
     ctx->Failed = 0;
+    {   /* 0.0.16.0: per-start generation, written before any other receipt of this start.
+         * Every receipt group ends with its own stamp (LogGen, CountersGen, SetupGen,
+         * FailGen, ResumeGen); a group whose stamp differs from ReceiptGen is left over from
+         * an earlier start (kept on purpose: a hung start's evidence survives the reboot). */
+        ULONG g = 0;
+        (VOID)BtReceiptRead(Device, L"ReceiptGen", &g);
+        ctx->ReceiptGen = g + 1u != 0 ? g + 1u : 1u;
+        BtReceipt(Device, L"ReceiptGen", ctx->ReceiptGen);
+    }
     BtReceipt(Device, L"BtFailStep", 0);
     BtReceipt(Device, L"BtStage", ctx->Stage);
     BtReached(ctx, BTS_START);
@@ -1666,6 +1713,7 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
         }
         /* power was lost: firmware back in ROM, ring indices stale -> full re-boot */
         BtReceipt(Device, L"ResumeLostFirmware", (bs << 8) | rti);
+        BtReceipt(Device, L"ResumeGen", ctx->ReceiptGen);
         BtDeviceStop(ctx);       /* BME off, FLR */
         st = BtStage2(ctx);      /* FLR resets the vendor config windows: program them again */
         if (NT_SUCCESS(st))
@@ -1708,7 +1756,7 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     bcmbt_caps caps;
     WCHAR name[24];
     unsigned i;
-    ULONG h, refused, dropped, scanEn[4];
+    ULONG h, refused, dropped, scanEn[4], les[BCMBT_LES_WORDS], tim[3];
     ULONG dg[sizeof(Ctx->Policy.diag) / sizeof(ULONG)];
     static const PCWSTR dgName[sizeof(Ctx->Policy.diag) / sizeof(ULONG)] = {
         L"ConnReqSco", L"ConnReqAcl", L"ConnReqEsco", L"ConnReqOther", L"ConnCompleteOk",
@@ -1721,6 +1769,11 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     for (i = 0; i < 4; i++)
         scanEn[i] = Ctx->Policy.scan_en_req[i];
     RtlCopyMemory(dg, &Ctx->Policy.diag, sizeof(dg));
+    for (i = 0; i < BCMBT_LES_WORDS; i++)
+        les[i] = bcmbt_lescan_word(&Ctx->LeScan, i);
+    tim[0] = Ctx->StackFirstCmdMs;
+    tim[1] = Ctx->StackLastCmdMs;
+    tim[2] = Ctx->ScanOnFirstMs;
     WdfSpinLockRelease(Ctx->Lock);
     dropped = (ULONG)InterlockedCompareExchange(&Ctx->RefusalDropped, 0, 0);
     h = BtHashBytes(2166136261u, &snap, sizeof(snap));
@@ -1729,6 +1782,8 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     h = BtHashBytes(h, &dropped, sizeof(dropped));
     h = BtHashBytes(h, scanEn, sizeof(scanEn));
     h = BtHashBytes(h, dg, sizeof(dg));
+    h = BtHashBytes(h, les, sizeof(les));
+    h = BtHashBytes(h, tim, sizeof(tim));
     {
         LONG rd[2] = { Ctx->AclReadsDone, Ctx->EvReadsDone };
         h = BtHashBytes(h, rd, sizeof(rd));
@@ -1827,8 +1882,9 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
             continue;
         BtReceipt(Ctx->Device, name, bcmbt_cmdlog_disc_word(&snap, i));
     }
+    /* 0.0.16.0: all 16 written, zeros included (no value of an earlier start survives) */
     for (i = 0; i < 16; i++) {
-        if (!snap.le_meta[i] || !NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"LeMeta%02u", i)))
+        if (!NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"LeMeta%02u", i)))
             continue;
         BtReceipt(Ctx->Device, name, snap.le_meta[i]);
     }
@@ -1840,6 +1896,20 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     }
     BtReceipt(Ctx->Device, L"AclReadsDone", (ULONG)Ctx->AclReadsDone);
     BtReceipt(Ctx->Device, L"EvReadsDone", (ULONG)Ctx->EvReadsDone);
+    /* 0.0.16.0: LE scan / reconnection counts (bcmbt_lescan.h), stack command timing, and
+     * which conditional capability receipts are this start's (bit 0 CapsLocalCommands,
+     * 1 CapsLocalFeatures, 2 CapsLeFeatures, 3 CtlAcl*, 4 CtlLeAcl*, 5 HostAcl*) */
+    for (i = 0; i < BCMBT_LES_WORDS; i++) {
+        if (NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"Les%hs", bcmbt_lescan_name(i))))
+            BtReceipt(Ctx->Device, name, les[i]);
+    }
+    BtReceipt(Ctx->Device, L"StackFirstCmdMs", tim[0]);
+    BtReceipt(Ctx->Device, L"StackLastCmdMs", tim[1]);
+    BtReceipt(Ctx->Device, L"ScanOnFirstMs", tim[2]);
+    BtReceipt(Ctx->Device, L"CapsValid", (ULONG)(caps.have_commands | caps.have_features << 1 | caps.have_le << 2 |
+                                                 caps.have_ctl_buf << 3 | caps.have_le_buf << 4 |
+                                                 caps.have_host_buf << 5));
+    BtReceipt(Ctx->Device, L"LogGen", Ctx->ReceiptGen);   /* written last */
 }
 
 /* PASSIVE: the counters otherwise written only at D0Exit, plus the command log (forced).
@@ -1866,6 +1936,7 @@ static VOID BtWriteCounters(_In_ PBT_DEV ctx)
     BtReceipt(Device, L"AclRx", (ULONG)ctx->AclRx);
     BtReceipt(Device, L"BadEntries", (ULONG)ctx->Bad);
     BtReceipt(Device, L"TxRingFull", (ULONG)ctx->TxFull);
+    BtReceipt(Device, L"CountersGen", ctx->ReceiptGen);   /* 0.0.16.0: written last */
 }
 
 /* ~2 s work item: change-detected log receipts; a new value of Parameters\ReceiptNow
@@ -1913,6 +1984,7 @@ static NTSTATUS BtSelfIoInit(_In_ WDFDEVICE Device)
     if (ctx->Stage < 6 || ctx->Failed || !ctx->RingsOpen)
         return STATUS_SUCCESS;
     BtReached(ctx, BTS_CHILD);
+    ctx->StackT0 = KeQueryInterruptTime();   /* the stack's command timing starts here */
     st = BtCreateChild(ctx);
     BtReceipt(Device, L"ChildStatus", (ULONG)st);
     if (NT_SUCCESS(st))
@@ -1996,6 +2068,10 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     }
     bcmbt_cmdlog_init(&ctx->CmdLog);
     bcmbt_caps_init(&ctx->Caps);
+    /* salt of the in-memory address hashes: per instance, never written */
+    bcmbt_lescan_init(&ctx->LeScan, (uint32_t)KeQueryInterruptTime() ^ (uint32_t)(ULONG_PTR)ctx);
+    ctx->StackFirstCmdMs = ctx->StackLastCmdMs = ctx->ScanOnFirstMs = MAXULONG;
+    ctx->StackT0 = KeQueryInterruptTime();
     WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BtTick, ctx->PollMs);
     tc.UseHighResolutionTimer = WdfTrue;
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);

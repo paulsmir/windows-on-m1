@@ -18,8 +18,12 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     "$here/../bcmbt_caps.c" "$here/../bcmbt_hci.c" "$here/test_caps.c" -o "$build/test_caps"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    "$here/../bcmbt_lescan.c" "$here/test_lescan.c" -o "$build/test_lescan"
 "$build/test_caps"
 "$build/test_cmdlog"
+"$build/test_lescan"
 "$build/test_bcmbt" &
 pid=$!
 ( sleep 30; kill -9 "$pid" 2>/dev/null ) &

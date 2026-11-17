@@ -62,6 +62,36 @@ class Package(unittest.TestCase):
         self.assertIn(f'BT_VERSION_STR L"{ver}"', src)
         self.assertNotIn("VERSIONINFO", src)
 
+    def test_receipt_generations(self):
+        """0.0.16.0 receipt hygiene: ReceiptGen is the first receipt of a start; every group
+        ends with its stamp; LeMeta is written for every subevent (no non-zero-only values);
+        every common source is in the project; every formatted receipt name fits its 24-WCHAR buffer."""
+        src = (BT / "windows/AppleBcmBt.c").read_text()
+        proj = (BT / "windows/AppleBcmBt.vcxproj").read_text()
+
+        def body(fn):
+            i = src.index(f"static VOID {fn}(") if f"static VOID {fn}(" in src else src.index(f"static NTSTATUS {fn}(")
+            j = src.index("\n}\n", i)
+            return src[i:j]
+        prep = body("BtPrepare")
+        self.assertLess(prep.index('L"ReceiptGen"'), prep.index("BtReceipt(Device, L\"BtFailStep\""))
+        for fn, stamp in (("BtWriteCmdLog", "LogGen"), ("BtWriteCounters", "CountersGen")):
+            b = body(fn)
+            self.assertTrue(b.rstrip().endswith(f'BtReceipt({"Ctx->Device" if fn == "BtWriteCmdLog" else "Device"}, L"{stamp}", '
+                                                f'{"Ctx" if fn == "BtWriteCmdLog" else "ctx"}->ReceiptGen);   /* '
+                                                + ("written last */" if fn == "BtWriteCmdLog" else "0.0.16.0: written last */")),
+                            fn)
+        self.assertIn('L"FailGen"', body("BtFail"))
+        self.assertIn('L"SetupGen"', body("BtStage5"))
+        self.assertNotIn("!snap.le_meta[i]", src)
+        for c in sorted((BT / "common").glob("*.c")):
+            self.assertIn(f"..\\common\\{c.name}", proj)
+        for name in re.findall(r'RtlStringCchPrintfW\(name, 24, L"([A-Za-z0-9%]+)"', src):   # formatted names only
+            self.assertLess(len(name.replace("%02u", "00").replace("%u", "0").replace("%hs", "")), 24, name)
+        les = (BT / "common/bcmbt_lescan.c").read_text()
+        for n in re.findall(r'"([A-Za-z0-9]+)"', les[les.index("names[BCMBT_LES_WORDS]"):]):
+            self.assertLess(len("Les" + n), 24, n)
+
     def test_inf_ids_match_chip_table(self):
         inf = (BT / "windows/AppleBcmBt.inf").read_text()
         table = (BT / "common/bcmbt_hci.c").read_text()

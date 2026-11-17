@@ -324,6 +324,8 @@ static const ret_layout ret_tab[] = {
     { OP(0x01, 0x0034), 6, BCMBT_ECHO_BDADDR },
     { OP(0x01, 0x0040), 6, BCMBT_ECHO_BDADDR },   /* Truncated Page Cancel */
     { OP(0x01, 0x0045), 6, BCMBT_ECHO_BDADDR },
+    { OP(0x01, 0x0041), 3, BCMBT_ECHO_NONE },     /* Set Connectionless Peripheral Broadcast: LT_ADDR, interval(2) (0.0.16.0) */
+    { OP(0x01, 0x0042), 7, BCMBT_ECHO_BDADDR },   /* ... Broadcast Receive: BD_ADDR, LT_ADDR */
     /* Link Policy */
     { OP(0x02, 0x0009), 3, BCMBT_ECHO_HANDLE },   /* Role Discovery: handle, role */
     { OP(0x02, 0x000C), 4, BCMBT_ECHO_HANDLE },   /* Read Link Policy: handle, settings(2) */
@@ -341,6 +343,28 @@ static const ret_layout ret_tab[] = {
     { OP(0x03, 0x0036), 4, BCMBT_ECHO_HANDLE },   /* Read Link Supervision Timeout */
     { OP(0x03, 0x0037), 2, BCMBT_ECHO_HANDLE },
     { OP(0x03, 0x0060), 6, BCMBT_ECHO_BDADDR },   /* Send Keypress Notification */
+    /* 0.0.16.0: refusal-layout gap walk (run sheet after 0.0.15.0) */
+    { OP(0x03, 0x0021), 1, BCMBT_ECHO_NONE },     /* Read Encryption Mode */
+    { OP(0x03, 0x0029), 1, BCMBT_ECHO_NONE },     /* Read Number Of Broadcast Retransmissions */
+    { OP(0x03, 0x002B), 1, BCMBT_ECHO_NONE },     /* Read Hold Mode Activity */
+    { OP(0x03, 0x002E), 1, BCMBT_ECHO_NONE },     /* Read SCO Flow Control Enable */
+    { OP(0x03, 0x003B), 1, BCMBT_ECHO_NONE },     /* Read Page Scan Period Mode */
+    { OP(0x03, 0x003D), 1, BCMBT_ECHO_NONE },     /* Read Page Scan Mode */
+    { OP(0x03, 0x0048), 1, BCMBT_ECHO_NONE },     /* Read AFH Channel Assessment Mode */
+    { OP(0x03, 0x0061), 2, BCMBT_ECHO_NONE },     /* Read Logical Link Accept Timeout */
+    { OP(0x03, 0x0064), 5, BCMBT_ECHO_NONE },     /* Read Location Data */
+    { OP(0x03, 0x0066), 1, BCMBT_ECHO_NONE },     /* Read Flow Control Mode */
+    { OP(0x03, 0x0068), 5, BCMBT_ECHO_HANDLE },   /* Read Enhanced Transmit Power Level: handle, 3 levels */
+    { OP(0x03, 0x0069), 4, BCMBT_ECHO_NONE },     /* Read Best Effort Flush Timeout */
+    { OP(0x03, 0x0074), 1, BCMBT_ECHO_NONE },     /* Set Reserved LT_ADDR: LT_ADDR */
+    { OP(0x03, 0x0075), 1, BCMBT_ECHO_NONE },     /* Delete Reserved LT_ADDR */
+    { OP(0x03, 0x0076), 1, BCMBT_ECHO_NONE },     /* Set Connectionless Peripheral Broadcast Data */
+    { OP(0x03, 0x0077), 7, BCMBT_ECHO_NONE },     /* Read Synchronization Train Parameters */
+    { OP(0x03, 0x0078), 2, BCMBT_ECHO_NONE },     /* Write Synchronization Train Parameters: interval */
+    { OP(0x03, 0x007B), 4, BCMBT_ECHO_HANDLE },   /* Read Authenticated Payload Timeout */
+    { OP(0x03, 0x007C), 2, BCMBT_ECHO_HANDLE },   /* Write Authenticated Payload Timeout */
+    { OP(0x03, 0x007E), 2, BCMBT_ECHO_NONE },     /* Read Extended Page Timeout */
+    { OP(0x03, 0x0080), 2, BCMBT_ECHO_NONE },     /* Read Extended Inquiry Length */
     /* Status parameters */
     { OP(0x05, 0x0001), 4, BCMBT_ECHO_HANDLE },   /* Read Failed Contact Counter */
     { OP(0x05, 0x0002), 2, BCMBT_ECHO_HANDLE },
@@ -349,15 +373,23 @@ static const ret_layout ret_tab[] = {
     { OP(0x05, 0x0006), 13, BCMBT_ECHO_HANDLE },  /* Read AFH Channel Map: handle, mode, map(10) */
     { OP(0x05, 0x0007), 8, BCMBT_ECHO_HANDLE },   /* Read Clock: handle, clock(4), accuracy(2) */
     { OP(0x05, 0x0008), 3, BCMBT_ECHO_HANDLE },   /* Read Encryption Key Size */
+    { OP(0x05, 0x000B), 1, BCMBT_ECHO_NONE },     /* Write Remote AMP ASSOC: physical link handle (0.0.16.0) */
+    /* Testing */
+    { OP(0x06, 0x0001), 1, BCMBT_ECHO_NONE },     /* Read Loopback Mode (0.0.16.0) */
     /* Low Energy */
     { OP(0x08, 0x0015), 7, BCMBT_ECHO_HANDLE },   /* LE Read Channel Map: handle, map(5) */
     { OP(0x08, 0x001A), 2, BCMBT_ECHO_HANDLE },   /* LE LTK Request Reply */
     { OP(0x08, 0x001B), 2, BCMBT_ECHO_HANDLE },
     { OP(0x08, 0x0020), 2, BCMBT_ECHO_HANDLE },   /* LE Remote Conn Param Request Reply */
     { OP(0x08, 0x0021), 2, BCMBT_ECHO_HANDLE },
+    { OP(0x08, 0x001F), 2, BCMBT_ECHO_NONE },     /* LE Test End: packet count (0.0.16.0) */
     { OP(0x08, 0x0022), 2, BCMBT_ECHO_HANDLE },   /* LE Set Data Length */
+    { OP(0x08, 0x002B), 6, BCMBT_ECHO_NONE },     /* LE Read Peer Resolvable Address: RPA (zeros, 0.0.16.0) */
+    { OP(0x08, 0x002C), 6, BCMBT_ECHO_NONE },     /* LE Read Local Resolvable Address */
     { OP(0x08, 0x0030), 4, BCMBT_ECHO_HANDLE },   /* LE Read PHY: handle, tx, rx */
     { OP(0x08, 0x0036), 1, BCMBT_ECHO_NONE },     /* LE Set Ext Adv Parameters: selected tx power */
+    { OP(0x08, 0x003A), 2, BCMBT_ECHO_NONE },     /* LE Read Maximum Advertising Data Length (0.0.16.0) */
+    { OP(0x08, 0x003B), 1, BCMBT_ECHO_NONE },     /* LE Read Number of Supported Advertising Sets */
     { OP(0x08, 0x004B), 2, BCMBT_ECHO_NONE },     /* LE Read Transmit Power: min, max */
 };
 

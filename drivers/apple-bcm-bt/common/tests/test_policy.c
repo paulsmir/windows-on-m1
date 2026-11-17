@@ -689,6 +689,49 @@ int main(void)
             CHECK(r[i] == 0);
         /* status-only where the opcode returns only Status */
         CHECK(run(&q, 0x200a, pat, 1, r, &rl) == 0 && rl == 6 && r[1] == 4);
+        {   /* 0.0.16.0: the refusal-layout gap walk (run sheet after 0.0.15.0), Core spec as
+             * recalled, UNVERIFIED; 1409/140A/140C stay status-only (variable length) */
+            static const struct { uint16_t op; uint8_t extra, echo; } gap[] = {
+                { 0x0441, 3, BCMBT_ECHO_NONE }, { 0x0442, 7, BCMBT_ECHO_BDADDR },
+                { 0x0C21, 1, BCMBT_ECHO_NONE }, { 0x0C29, 1, BCMBT_ECHO_NONE },
+                { 0x0C2B, 1, BCMBT_ECHO_NONE }, { 0x0C2E, 1, BCMBT_ECHO_NONE },
+                { 0x0C3B, 1, BCMBT_ECHO_NONE }, { 0x0C3D, 1, BCMBT_ECHO_NONE },
+                { 0x0C48, 1, BCMBT_ECHO_NONE }, { 0x0C61, 2, BCMBT_ECHO_NONE },
+                { 0x0C64, 5, BCMBT_ECHO_NONE }, { 0x0C66, 1, BCMBT_ECHO_NONE },
+                { 0x0C68, 5, BCMBT_ECHO_HANDLE }, { 0x0C69, 4, BCMBT_ECHO_NONE },
+                { 0x0C74, 1, BCMBT_ECHO_NONE }, { 0x0C75, 1, BCMBT_ECHO_NONE },
+                { 0x0C76, 1, BCMBT_ECHO_NONE }, { 0x0C77, 7, BCMBT_ECHO_NONE },
+                { 0x0C78, 2, BCMBT_ECHO_NONE }, { 0x0C7B, 4, BCMBT_ECHO_HANDLE },
+                { 0x0C7C, 2, BCMBT_ECHO_HANDLE }, { 0x0C7E, 2, BCMBT_ECHO_NONE },
+                { 0x0C80, 2, BCMBT_ECHO_NONE }, { 0x140B, 1, BCMBT_ECHO_NONE },
+                { 0x1801, 1, BCMBT_ECHO_NONE }, { 0x201F, 2, BCMBT_ECHO_NONE },
+                { 0x202B, 6, BCMBT_ECHO_NONE }, { 0x202C, 6, BCMBT_ECHO_NONE },
+                { 0x203A, 2, BCMBT_ECHO_NONE }, { 0x203B, 1, BCMBT_ECHO_NONE },
+                { 0x1409, 0, BCMBT_ECHO_NONE }, { 0x140A, 0, BCMBT_ECHO_NONE },
+                { 0x140C, 0, BCMBT_ECHO_NONE },
+            };
+            uint8_t extra, echo;
+            for (i = 0; i < sizeof(gap) / sizeof(gap[0]); i++) {
+                CHECK(bcmbt_policy_refusal_layout(gap[i].op, &extra, &echo) == 0);
+                CHECK(extra == gap[i].extra && echo == gap[i].echo);
+            }
+            /* 202B is refused with the address type + identity address as parameters: the
+             * returned RPA is zeros, never the command's identity address */
+            {
+                static const uint8_t id7[7] = { 1, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6 };
+                CHECK(run(&q, 0x202b, id7, 7, r, &rl) == 0 && rl == 12);
+                for (i = 6; i < 12; i++)
+                    CHECK(r[i] == 0);
+            }
+            /* malformed 203A at tier 1 (length byte disagrees with the packet): full length */
+            {
+                static const uint8_t bad[4] = { 0x3a, 0x20, 0x05, 0x00 };
+                bcmbt_policy_init(&q, BCMBT_POLICY_RECEIVE_ONLY, 0);
+                CHECK(bcmbt_policy_check(&q, bad, sizeof(bad), r, sizeof(r), &rl) == 0);
+                CHECK(rl == 8 && r[1] == 6 && r[5] == 0x0c && r[6] == 0 && r[7] == 0);
+            }
+            bcmbt_policy_init(&q, BCMBT_POLICY_DISCOVERY, 0);
+        }
         /* every refused opcode of every tier, with a parameter pattern */
         for (t = 0; t < 3; t++) {
             for (op = 0; op <= 0xFFFF; op++) {
