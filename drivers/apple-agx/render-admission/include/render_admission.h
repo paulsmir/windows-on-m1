@@ -85,6 +85,7 @@ static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
 #include "mpo_layers.h"
 #include "mpo_hold.h"
 #include "display_targets.h"
+#include "apple_agx_scanout.h"
 
 #define ADMISSION_POOL_TAG 'mRGA'
 #define ADMISSION_DMA_BUFFER_SIZE 0x50000u
@@ -990,6 +991,19 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_DISPLAY_TARGETS DisplayTargets;
   volatile UCHAR *DisplayInstancePages;
   KSPIN_LOCK DisplayTargetsLock;
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a 3b: one broker client per external instance page (the shared
+   * apple_agx_scanout.c client over the page's present block). */
+  struct _ADMISSION_DISPLAY_INSTANCE {
+    struct _ADMISSION_CONTEXT *Adapter;
+    ULONG Instance;
+    BOOLEAN Ready;
+    APPLE_AGX_SCANOUT_CLIENT Client;
+    ULONGLONG PendingAddress; /* PrimaryAddress of the queued flip */
+    ULONGLONG ActiveAddress;  /* of the last latched flip (vsync) */
+  } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
+  volatile LONG DisplayHotplugPending;
+#endif
   volatile LONG SourceAddressStage;
   volatile LONG SourceAddressStatus;
   volatile LONG SourceAddressReceiptState;
@@ -2744,6 +2758,12 @@ NTSTATUS AdmissionDisplayExternalMonitorModes(
     _In_ ADMISSION_CONTEXT *Context, _In_ CONST DXGKARG_RECOMMENDMONITORMODES *Args);
 NTSTATUS AdmissionDisplayExternalVisibility(_In_ ADMISSION_CONTEXT *Context,
                                             _In_ ULONG Source, _In_ BOOLEAN Visible);
+/* 3b: flip of source k >= 1 (SetVidPnSourceAddress), ISR part of the
+ * shared scanout vINTID for the instance pages, DPC part (hot-plug). */
+NTSTATUS AdmissionDisplayExternalPresent(_In_ ADMISSION_CONTEXT *Context,
+                                         _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args);
+BOOLEAN AdmissionDisplayInstancesInterrupt(_In_ ADMISSION_CONTEXT *Context);
+VOID AdmissionDisplayInstancesDpc(_In_ ADMISSION_CONTEXT *Context);
 #endif
 
 VOID AdmissionScanoutBrokerInfo(_In_ ADMISSION_CONTEXT *Context,

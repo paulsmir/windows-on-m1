@@ -196,6 +196,11 @@ _Use_decl_annotations_ BOOLEAN AdmissionDdiInterruptRoutine(
       handled = TRUE;
       InterlockedIncrement(&context->IrqScanoutHandled);
     }
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+    /* TBX-S2a 3b: the external instances share the scanout vINTID. */
+    if (AdmissionDisplayInstancesInterrupt(context))
+      handled = TRUE;
+#endif
     return handled;
   }
   status = AdmissionAcknowledgeInterrupt(context);
@@ -223,6 +228,9 @@ VOID AdmissionDdiDpcRoutine(
       context->Interface.DxgkCbNotifyDpc(
           context->Interface.DeviceHandle);
     AdmissionScanoutDpc(context);
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+    AdmissionDisplayInstancesDpc(context);
+#endif
     AdmissionSchedulerDpc(context);
     AdmissionRenderCorrelationDpcWindows(
         context, renderFence, KeQueryInterruptTime());
