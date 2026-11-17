@@ -386,6 +386,14 @@ typedef struct bcm_storm {
 void bcm_storm_reset(bcm_storm *s);
 uint32_t bcm_storm_isr(bcm_storm *s, uint64_t now, int claimed);
 
+/* 0.1.51.0 (EXP2636: vINTID 695 = the Wi-Fi function's INTx stormed after a start that
+ * followed a gone): what the ISR does with a MAILBOXINT value it read.  0 = not ours (0 or
+ * all-ones); 1 = rings up: claim, mask, the DPC acks every bit read; 2 = rings not up
+ * (start window): claim, mask everything and ack every bit read in the ISR itself, so no
+ * source - known or not - can hold a level line before the rings exist. */
+enum { BCM_ISR_NONE = 0u, BCM_ISR_CLAIM = 1u, BCM_ISR_EARLY = 2u };
+uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint);
+
 /* Host-capability word for the shared-area flags (brcmf_pcie_init_share_ram_info). */
 uint32_t bcm_mb_host_cap(uint32_t flags);
 

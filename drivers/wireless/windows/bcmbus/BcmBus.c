@@ -443,6 +443,7 @@ static VOID BcmTcmZero(_In_ PBCM_BUS Ctx, _In_ ULONG From, _In_ ULONG To)
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Ctx->Tcm + a), 0);
 }
 static ULONG BcmScanKeysWord(_In_ PBCM_BUS Ctx);   /* 0.1.45.0, defined with BcmEscanKeys */
+static VOID BcmSelectMbRegs(_In_ PBCM_BUS Ctx);    /* 0.1.51.0 */
 static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where);   /* 0.1.46.0 */
 static ULONG BcmTcmRd32(_In_ PBCM_BUS Ctx, _In_ ULONG Off)
 {
@@ -887,11 +888,22 @@ BcmEvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     PBCM_BUS ctx = BcmBusGetContext(WdfInterruptGetDevice(Interrupt));
     BOOLEAN claimed = FALSE;
     UNREFERENCED_PARAMETER(MessageID);
-    if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {
+    /* 0.1.51.0: the mailbox is read in the start window too (registers known before the
+     * interrupt is connected); a set bit is always claimed and cleared (bcm_isr_plan) */
+    if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && ctx->Bar0 && ctx->MbIntReg) {
+        BOOLEAN up = InterlockedCompareExchange(&ctx->RingsUp, 0, 0) != 0;
         ULONG st = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg));
+        uint32_t plan = bcm_isr_plan(up ? 1 : 0, st);
         if (st == 0xffffffffu)
             InterlockedIncrement(&ctx->IsrAllOnes);   /* 0.1.46.0: the live tick confirms "gone" */
-        if (st != 0 && st != 0xffffffffu) {
+        if (plan == BCM_ISR_EARLY) {
+            /* rings not up: mask everything and ack every bit read, here (no DPC yet) */
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbMaskReg), 0);
+            WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbIntReg), st);
+            InterlockedIncrement(&ctx->IsrEarly);
+            InterlockedExchange(&ctx->IsrEarlyLast, (LONG)st);
+            claimed = TRUE;
+        } else if (plan == BCM_ISR_CLAIM) {
             LONG n;
             WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ctx->Bar0 + BCM_PCIE_BAR0_PCIE2 + ctx->MbMaskReg), 0);
             (VOID)InterlockedCompareExchange(&ctx->FirstMbInt, (LONG)st, 0);
@@ -3826,15 +3838,7 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 
     /* doorbells and mailbox interrupt bits (PCIe2 rev 64 moved them; DAR selects the
      * H2D mailbox pair) */
-    if (Ctx->Pcie2Rev >= 64) {
-        Ctx->MbIntReg = BCM_PCIE2_64_MAILBOXINT;
-        Ctx->MbMaskReg = BCM_PCIE2_64_MAILBOXMASK;
-        Ctx->MbIntBits = BCM_MB_64_INT_D2H_DB;
-    } else {
-        Ctx->MbIntReg = BCM_PCIE2_MAILBOXINT;
-        Ctx->MbMaskReg = BCM_PCIE2_MAILBOXMASK;
-        Ctx->MbIntBits = BCM_MB_INT_D2H_DB | BCM_MB_INT_FN0;
-    }
+    BcmSelectMbRegs(Ctx);                     /* 0.1.51.0: shared with the start path */
     Ctx->H2dMb0 = (Ctx->ShFlags & BCM_SH_DAR) ? BCM_PCIE2_64_H2D_MAILBOX_0 : BCM_PCIE2_H2D_MAILBOX_0;
     Ctx->H2dMb1 = (Ctx->ShFlags & BCM_SH_DAR) ? BCM_PCIE2_64_H2D_MAILBOX_1 : BCM_PCIE2_H2D_MAILBOX_1;
     KeInitializeEvent(&Ctx->IoctlDone, NotificationEvent, FALSE);
@@ -4057,6 +4061,37 @@ VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device)
     }
 }
 
+/* 0.1.51.0: the PCIe2 mailbox interrupt registers for this core revision */
+static VOID BcmSelectMbRegs(_In_ PBCM_BUS Ctx)
+{
+    if (Ctx->Pcie2Rev >= 64) {
+        Ctx->MbIntReg = BCM_PCIE2_64_MAILBOXINT;
+        Ctx->MbMaskReg = BCM_PCIE2_64_MAILBOXMASK;
+        Ctx->MbIntBits = BCM_MB_64_INT_D2H_DB;
+    } else {
+        Ctx->MbIntReg = BCM_PCIE2_MAILBOXINT;
+        Ctx->MbMaskReg = BCM_PCIE2_MAILBOXMASK;
+        Ctx->MbIntBits = BCM_MB_INT_D2H_DB | BCM_MB_INT_FN0;
+    }
+}
+
+/* 0.1.51.0, PASSIVE, PrepareHardware, before the interrupt object exists: whatever the
+ * previous stop did (EXP2636: a start after a gone), the mailbox interrupt sources are masked
+ * and every pending bit acknowledged, so the line is low when the interrupt is connected. */
+static VOID BcmQuietMailbox(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG st;
+    if (!Ctx->Bar0 || !Ctx->Pcie2Rev)
+        return;                               /* no core revision known: nothing safe to write */
+    BcmSelectMbRegs(Ctx);
+    BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);
+    st = BcmPcie2Rd(Ctx, Ctx->MbIntReg);
+    if (st && st != 0xffffffffu)
+        BcmPcie2Wr(Ctx, Ctx->MbIntReg, st);
+    BcmWriteReceipt(Device, L"StartMbIntBefore", st);
+    BcmWriteReceipt(Device, L"StartMbIntAfter", BcmPcie2Rd(Ctx, Ctx->MbIntReg));
+}
+
 NTSTATUS
 BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
                         _In_ WDFCMRESLIST ResourcesTranslated)
@@ -4075,6 +4110,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     InterlockedExchange(&ctx->IsrAllOnes, 0);
     InterlockedExchange(&ctx->IsrCount, 0);    /* 0.1.48.0: the storm guard is re-armed per start */
     bcm_storm_reset(&ctx->Storm);              /* 0.1.49.0 (no ISR connected yet at Prepare) */
+    InterlockedExchange(&ctx->IsrEarly, 0);    /* 0.1.51.0 */
     InterlockedExchange(&ctx->GuardQueued, 0);
     InterlockedExchange(&ctx->StormGuard, 0);
     RtlZeroMemory(&ctx->StopPlan, sizeof(ctx->StopPlan));
@@ -4173,6 +4209,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     BcmWriteReceipt(Device, L"ProbeStatus", verdict);
     if (verdict == BcmOk)
         BcmChipInventory(Device, ctx, desc);
+    BcmQuietMailbox(Device, ctx);              /* 0.1.51.0: line low before the interrupt exists */
     BcmConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);
     return STATUS_SUCCESS;
 }
@@ -4267,6 +4304,8 @@ VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"GuardFires", (ULONG)InterlockedCompareExchange(&Ctx->GuardFires, 0, 0));   /* 0.1.48.0 */
     BcmWriteReceipt(Device, L"GuardLastReason", (ULONG)InterlockedCompareExchange(&Ctx->GuardLastReason, 0, 0));   /* 0.1.49.0 */
     BcmWriteReceipt(Device, L"GuardLastAtMs", (ULONG)InterlockedCompareExchange(&Ctx->GuardLastAtMs, 0, 0));
+    BcmWriteReceipt(Device, L"IsrEarly", (ULONG)InterlockedCompareExchange(&Ctx->IsrEarly, 0, 0));          /* 0.1.51.0 */
+    BcmWriteReceipt(Device, L"IsrEarlyLast", (ULONG)InterlockedCompareExchange(&Ctx->IsrEarlyLast, 0, 0));
 }
 
 VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)

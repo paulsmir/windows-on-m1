@@ -675,3 +675,10 @@ uint32_t bcm_storm_isr(bcm_storm *s, uint64_t now, int claimed)
     return 0;
 }
 
+uint32_t bcm_isr_plan(int rings_up, uint32_t mailboxint)
+{
+    if (mailboxint == 0u || mailboxint == 0xffffffffu)
+        return BCM_ISR_NONE;
+    return rings_up ? BCM_ISR_CLAIM : BCM_ISR_EARLY;
+}
+

@@ -719,7 +719,7 @@ class W5Connect(unittest.TestCase):
         # every asynchronous reader is gated
         self.assertIn("if (!BcmBusHwOk(Ctx) || !InterlockedCompareExchange(&Ctx->RingsUp, 0, 0))", body(BUS, "BOOLEAN BcmBusLiveTick("))
         self.assertIn("if (!BcmBusHwOk(ctx) || !InterlockedCompareExchange(&ctx->RingsUp, 0, 0))", body(BUS, "BcmEvtDpc(_In_ WDFINTERRUPT"))
-        self.assertIn("!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
+        self.assertIn("!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && ctx->Bar0 && ctx->MbIntReg", body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT"))
         self.assertIn("if (!BcmBusHwOk(Ctx))\n        return STATUS_DEVICE_NOT_READY;", body(BUS, "NTSTATUS BcmIoctl("))
         self.assertIn("if (!BcmBusHwOk(Ctx) || !bcm_flow_is_open(&Ctx->Flows, FlowId))", body(BUS, "NTSTATUS BcmTxPost("))
         self.assertIn("if (!want || !BcmBusHwOk(Ctx))", body(BUS, "static ULONG BcmRxFillLocked("))
@@ -822,7 +822,7 @@ class W5Connect(unittest.TestCase):
         # unclaimed entries, once per device object).  The detector runs on every ISR entry
         # before the return, outside the RingsUp/HwStopped gate, for claimed and unclaimed.
         isr = body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT")
-        gate = isr.index("if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && InterlockedCompareExchange(&ctx->RingsUp, 0, 0)) {")
+        gate = isr.index("if (!InterlockedCompareExchange(&ctx->HwStopped, 0, 0) && ctx->Bar0 && ctx->MbIntReg) {")
         det = isr.index("bcm_storm_isr(&ctx->Storm, KeQueryInterruptTime(), claimed ? 1 : 0);")
         self.assertLess(gate, det)
         self.assertEqual(isr.count("return"), 1)                   # one exit, after the detector
@@ -834,6 +834,28 @@ class W5Connect(unittest.TestCase):
         for r in ("GuardFires", "GuardLastReason", "GuardLastAtMs"):
             self.assertIn(f'L"{r}"', BUS)
         self.assertIn("bcm_storm_reset(&ctx->Storm);", body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device"))
+
+    def test_start_after_gone_0151(self):
+        # 0.1.51.0 (EXP2636: the Wi-Fi function's own INTx, vINTID 695, stormed on the start after
+        # a gone).  The start masks and acks the mailbox before the interrupt object exists; the
+        # ISR claims and clears any set bit also before the rings are up.
+        prep = body(BUS, "BcmBusPrepareHardware(_In_ WDFDEVICE Device")
+        tail = prep[prep.index("BcmChipInventory(Device, ctx, desc);"):]
+        self.assertLess(tail.index("BcmQuietMailbox(Device, ctx);"), tail.index("BcmConnectInterrupt(Device, ctx, ResourcesRaw, ResourcesTranslated);"))
+        q = body(BUS, "static VOID BcmQuietMailbox(")
+        order = ["BcmSelectMbRegs(Ctx);", "BcmPcie2Wr(Ctx, Ctx->MbMaskReg, 0);", "st = BcmPcie2Rd(Ctx, Ctx->MbIntReg);",
+                 "BcmPcie2Wr(Ctx, Ctx->MbIntReg, st);"]
+        pos = [q.index(x) for x in order]
+        self.assertEqual(pos, sorted(pos))
+        self.assertIn("if (!Ctx->Bar0 || !Ctx->Pcie2Rev)", q)
+        isr = body(BUS, "BcmEvtIsr(_In_ WDFINTERRUPT")
+        self.assertIn("uint32_t plan = bcm_isr_plan(up ? 1 : 0, st);", isr)
+        early = isr[isr.index("if (plan == BCM_ISR_EARLY) {"):isr.index("} else if (plan == BCM_ISR_CLAIM) {")]
+        self.assertLess(early.index("ctx->MbMaskReg), 0);"), early.index("ctx->MbIntReg), st);"))
+        self.assertIn("claimed = TRUE;", early)
+        self.assertIn("BcmSelectMbRegs(Ctx);", body(BUS, "static VOID BcmMsgbufUp("))
+        for r in ("StartMbIntBefore", "StartMbIntAfter", "IsrEarly", "IsrEarlyLast"):
+            self.assertIn(f'L"{r}"', BUS)
 
     def test_key_counters_no_dangling_else(self):
         # review (0.1.33.0, d2bc02348): the D6 block between the KeysAdd branch and its else

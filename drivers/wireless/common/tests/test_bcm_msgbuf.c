@@ -579,6 +579,17 @@ int main(void)
         assert(r == 1 && i == BCM_STORM_RUN);
     }
 
+    /* 0.1.51.0: ISR plan - a set MAILBOXINT bit is always claimed and cleared */
+    {
+        assert(bcm_isr_plan(1, 0) == BCM_ISR_NONE);
+        assert(bcm_isr_plan(0, 0) == BCM_ISR_NONE);
+        assert(bcm_isr_plan(1, 0xffffffffu) == BCM_ISR_NONE);       /* gone: not a source */
+        assert(bcm_isr_plan(1, 0x00010000u) == BCM_ISR_CLAIM);
+        assert(bcm_isr_plan(0, 0x00010000u) == BCM_ISR_EARLY);      /* start window: ack + mask here */
+        assert(bcm_isr_plan(0, 0x80000000u) == BCM_ISR_EARLY);      /* an unknown bit too */
+        assert(bcm_isr_plan(1, 0x00000300u) == BCM_ISR_CLAIM);      /* FN0 bits: the DPC acks them */
+    }
+
     printf("test_bcm_msgbuf: all tests passed\n");
     return 0;
 }
