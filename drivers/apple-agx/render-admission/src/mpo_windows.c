@@ -587,6 +587,41 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCheckMultiPlaneOverlaySupport3(
     if (all <= 8)
       AdmissionRecordMpoGate(context);
   }
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+  /* TBX-S2a callback-order check: dxgkrnl merges every source's planes
+   * into one call.  External planes are judged on their own (full-screen
+   * committed primary only); the panel's planes go through the rules below
+   * unchanged, as a call of their own. */
+  if (AdmissionDisplayMultiTarget(context) && Args->ppPlanes != NULL &&
+      Args->PlaneCount != 0u && Args->PlaneCount <= 16u) {
+    DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *panelPlanes[ADMISSION_MPO_MAX_PLANES + 1u];
+    UINT panelCount = 0u, failing = 0u;
+    BOOLEAN externalOk = TRUE;
+    if (AdmissionDisplayExternalCheckPlanes(context, Args, panelPlanes,
+                                            ADMISSION_MPO_MAX_PLANES + 1u, &panelCount,
+                                            &externalOk, &failing)) {
+      DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 panelArgs = *Args;
+      Args->Supported = FALSE;
+      Args->ReturnInfo.Value = 0u;
+      if (!externalOk) {
+        Args->ReturnInfo.FailingPlane = failing & 0xfu;
+        return STATUS_SUCCESS;
+      }
+      if (panelCount == 0u) {
+        Args->Supported = TRUE;
+        return STATUS_SUCCESS;
+      }
+      if (panelCount > ADMISSION_MPO_MAX_PLANES)
+        return STATUS_SUCCESS; /* more panel planes than the panel shows */
+      panelArgs.PlaneCount = panelCount;
+      panelArgs.ppPlanes = panelPlanes;
+      (void)AdmissionDdiCheckMultiPlaneOverlaySupport3(hAdapter, &panelArgs);
+      Args->Supported = panelArgs.Supported;
+      /* the failing index of the filtered call is not the caller's: none */
+      return STATUS_SUCCESS;
+    }
+  }
+#endif
   effective = AdmissionScanoutMpoEffective(context);
   if (Args->PlaneCount == 0u ||
       Args->PlaneCount > (effective ? ADMISSION_MPO_MAX_PLANES : 1u)) {

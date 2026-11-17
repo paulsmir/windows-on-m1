@@ -178,4 +178,14 @@ unsigned int AdmissionDisplayExternalPrimaryOk(const ADMISSION_DISPLAY_TARGETS *
                                                unsigned int Source, unsigned int Width,
                                                unsigned int Height);
 
+/* Callback-order check 2026-11-17: an overlay plane on an external source
+ * is supported only as that source's full-screen primary: layer 0, source
+ * and destination rectangles of the committed mode at the origin (no
+ * scaling, no clip), identity rotation. */
+unsigned int AdmissionDisplayExternalPlaneOk(const ADMISSION_DISPLAY_TARGETS *Targets,
+                                             unsigned int Source, unsigned int LayerIndex,
+                                             unsigned int SrcWidth, unsigned int SrcHeight,
+                                             int DstLeft, int DstTop, unsigned int DstWidth,
+                                             unsigned int DstHeight, unsigned int RotationIdentity);
+
 #endif
