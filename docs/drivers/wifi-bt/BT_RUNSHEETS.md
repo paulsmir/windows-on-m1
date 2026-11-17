@@ -275,3 +275,41 @@ reads + 2 dword reads.
 
 **Status: B3 BLOCKED** until (1) is answered and, if needed, (2) exists.  The retry then
 runs 0.0.3.0 with `BT_POSTED_BAR_WINDOW` set to the window m1n1 reports, `BootPoll` 1.
+
+---
+
+## B3-D — preregistered (0.0.3.0, commit 0be2aba8a, package r8)
+
+Package `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.3.0-0be2aba8a/` (unsigned):
+sys `d63c3cbc8251a9d240d6e9c85ef933969e2a650969abd740c88d0f0f6ae03559`,
+inf `05dc0b9916da035a04b496bb9026f3372255c52333ef059c4f6dcb9301b1bbe4`,
+cat `e2cbc292a403246d696be3cb07a1fd545c09a23bc45b0d7b7b28e532cf0ed96e`.
+Builder `APPLE AGX\active\wifibt-build\btbt-20261117T000752Z-r8`.
+
+m1n1 fact (source of 609a98bc = 257d408e): fn1 BARs are inside the 16 MiB BAR_TRAP window;
+a trapped access runs `hv_exc_entry` → `spin_lock(&bhl)` → `hv_apcie_bar_hook` →
+`hv_pa_rw` (plain load/store + `dsb sy`, no timeout, SError skipped by `GUARD_SKIP`, read
+exceptions only `dprintf`).  A device access that never completes holds that vCPU in EL2
+**with `bhl` held**; every other vCPU then spins on `bhl` at its next exit → the EXP2579
+picture.  The 16 MiB window is therefore declared posted for B3-D.
+
+WHY THIS HYPOTHESIS: (1) EXP2579 stopped between the PCI Command receipt and `BootMs`, so one
+of 7 writes or the first BAR2 read stalled; (2) Linux does no BAR2 access between the
+doorbell and the MSI; (3) the source shows a stalled trapped access freezes the guest with
+no log.  B3-D only names the access; it changes nothing else (`BootPoll` 0 = EXP2579 path).
+
+- **Staging:** `BT_POSTED_BAR_WINDOW=0xC0000000:0x1000000 bt_param_stage.py stage --stage 3
+  --no-secrets --board shikoku --arm`; B1–B2 values unchanged.  `BootPoll` absent (0).
+- **Single variable vs EXP2579:** flushed breadcrumbs + wait-verdict fix + gate; same access
+  sequence.
+- **Breadcrumbs** (Device Parameters, flushed before each access): `ArmConsumed` 1,
+  `BtStatus` 11, `StatusBeforeDoorbell`, `FwLoadAccess` = `n | bar<<8 | offset<<12` for
+  write n = 1..7, 0xff after the 7th, 0x100 before the first BAR2 read, 0x101 after the boot
+  wait, 0x200 / 0x300 before RTI 1 / RTI 2.
+- **Expected:** either B3 passes (`FwLoadAccess` reaches 0x300, `Bootstage1` 2, `Rti2Ms`)
+  or the guest freezes again and, after the forced restart, the last `FwLoadAccess` names
+  the access; `Arm` reads 0, so the reboot does not re-run B3 (Stage 3 without arm fails
+  closed at `BtFailStep` 22 with no chip write).
+- **Failure / abort:** any Wi-Fi fn0 change; `ArmConsumed` missing (arm not durable → stop).
+- **Recovery:** forced guest restart (one), then rollback.  The next step is chosen by the
+  named access: 0x100 → B3-I (`BootPoll` 1, new arm); a write 1..7 → m1n1 question, no run.
