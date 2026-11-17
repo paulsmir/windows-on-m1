@@ -125,10 +125,95 @@ static const bcmbt_allow allow[] = {
     { OP(0x08, 0x004E), BCMBT_ALLOW, "LESetPrivacyMode" },
 };
 
+/* DISCOVERY tier (RadioPolicy 2): inquiry; LE active scan is handled by the scan rules. */
+static const bcmbt_allow allow_discovery[] = {
+    { OP(0x01, 0x0001), BCMBT_ALLOW, "Inquiry" },
+};
+
+/* PAIRING tier (RadioPolicy 3), on top of DISCOVERY.  BR/EDR connection setup and
+ * security, remote reads of a connected peer, link policy of a connection; LE central
+ * connection, encryption and the SMP crypto helpers.  Not here: advertising, inquiry scan,
+ * SCO/eSCO, sniff/hold/park, periodic advertising, test modes, vendor commands. */
+static const bcmbt_allow allow_pairing[] = {
+    { OP(0x01, 0x0005), BCMBT_ALLOW, "CreateConnection" },
+    { OP(0x01, 0x0006), BCMBT_ALLOW, "Disconnect" },
+    { OP(0x01, 0x0008), BCMBT_ALLOW, "CreateConnectionCancel" },
+    { OP(0x01, 0x0009), BCMBT_ALLOW, "AcceptConnectionRequest" },
+    { OP(0x01, 0x000A), BCMBT_ALLOW, "RejectConnectionRequest" },
+    { OP(0x01, 0x000B), BCMBT_ALLOW, "LinkKeyRequestReply" },
+    { OP(0x01, 0x000C), BCMBT_ALLOW, "LinkKeyRequestNegativeReply" },
+    { OP(0x01, 0x000D), BCMBT_ALLOW, "PINCodeRequestReply" },
+    { OP(0x01, 0x000E), BCMBT_ALLOW, "PINCodeRequestNegativeReply" },
+    { OP(0x01, 0x000F), BCMBT_ALLOW, "ChangeConnectionPacketType" },
+    { OP(0x01, 0x0011), BCMBT_ALLOW, "AuthenticationRequested" },
+    { OP(0x01, 0x0013), BCMBT_ALLOW, "SetConnectionEncryption" },
+    { OP(0x01, 0x0019), BCMBT_ALLOW, "RemoteNameRequest" },
+    { OP(0x01, 0x001A), BCMBT_ALLOW, "RemoteNameRequestCancel" },
+    { OP(0x01, 0x001B), BCMBT_ALLOW, "ReadRemoteSupportedFeatures" },
+    { OP(0x01, 0x001C), BCMBT_ALLOW, "ReadRemoteExtendedFeatures" },
+    { OP(0x01, 0x001D), BCMBT_ALLOW, "ReadRemoteVersionInformation" },
+    { OP(0x01, 0x001F), BCMBT_ALLOW, "ReadClockOffset" },
+    { OP(0x01, 0x002B), BCMBT_ALLOW, "IOCapabilityRequestReply" },
+    { OP(0x01, 0x002C), BCMBT_ALLOW, "UserConfirmationRequestReply" },
+    { OP(0x01, 0x002D), BCMBT_ALLOW, "UserConfirmationRequestNegativeReply" },
+    { OP(0x01, 0x002E), BCMBT_ALLOW, "UserPasskeyRequestReply" },
+    { OP(0x01, 0x002F), BCMBT_ALLOW, "UserPasskeyRequestNegativeReply" },
+    { OP(0x01, 0x0030), BCMBT_ALLOW, "RemoteOOBDataRequestReply" },
+    { OP(0x01, 0x0033), BCMBT_ALLOW, "RemoteOOBDataRequestNegativeReply" },
+    { OP(0x01, 0x0034), BCMBT_ALLOW, "IOCapabilityRequestNegativeReply" },
+    { OP(0x01, 0x0045), BCMBT_ALLOW, "RemoteOOBExtendedDataRequestReply" },
+    { OP(0x02, 0x0009), BCMBT_ALLOW, "RoleDiscovery" },
+    { OP(0x02, 0x000C), BCMBT_ALLOW, "ReadLinkPolicySettings" },
+    { OP(0x02, 0x000D), BCMBT_ALLOW, "WriteLinkPolicySettings" },
+    { OP(0x08, 0x000D), BCMBT_ALLOW, "LECreateConnection" },
+    { OP(0x08, 0x000E), BCMBT_ALLOW, "LECreateConnectionCancel" },
+    { OP(0x08, 0x0013), BCMBT_ALLOW, "LEConnectionUpdate" },
+    { OP(0x08, 0x0016), BCMBT_ALLOW, "LEReadRemoteUsedFeatures" },
+    { OP(0x08, 0x0019), BCMBT_ALLOW, "LEStartEncryption" },
+    { OP(0x08, 0x001A), BCMBT_ALLOW, "LELongTermKeyRequestReply" },
+    { OP(0x08, 0x001B), BCMBT_ALLOW, "LELongTermKeyRequestNegativeReply" },
+    { OP(0x08, 0x0020), BCMBT_ALLOW, "LERemoteConnectionParameterRequestReply" },
+    { OP(0x08, 0x0021), BCMBT_ALLOW, "LERemoteConnectionParameterRequestNegativeReply" },
+    { OP(0x08, 0x0022), BCMBT_ALLOW, "LESetDataLength" },
+    { OP(0x08, 0x0025), BCMBT_ALLOW, "LEReadLocalP256PublicKey" },
+    { OP(0x08, 0x0026), BCMBT_ALLOW, "LEGenerateDHKey" },
+    { OP(0x08, 0x0030), BCMBT_ALLOW, "LEReadPhy" },
+    { OP(0x08, 0x0032), BCMBT_ALLOW, "LESetPhy" },
+    { OP(0x08, 0x0043), BCMBT_ALLOW, "LEExtendedCreateConnection" },
+};
+
+#define NELEM(a) (sizeof(a) / sizeof((a)[0]))
+
+const bcmbt_allow *bcmbt_policy_tier_list(bcmbt_policy_mode tier, size_t *count)
+{
+    const bcmbt_allow *l = NULL;
+    size_t n = 0;
+    if (tier == BCMBT_POLICY_DISCOVERY) {
+        l = allow_discovery;
+        n = NELEM(allow_discovery);
+    } else if (tier == BCMBT_POLICY_PAIRING) {
+        l = allow_pairing;
+        n = NELEM(allow_pairing);
+    }
+    if (count)
+        *count = n;
+    return l;
+}
+
+bcmbt_policy_mode bcmbt_policy_mode_from_reg(uint32_t v)
+{
+    switch (v) {
+    case 0: return BCMBT_POLICY_OPEN;
+    case 2: return BCMBT_POLICY_DISCOVERY;
+    case 3: return BCMBT_POLICY_PAIRING;
+    default: return BCMBT_POLICY_RECEIVE_ONLY;
+    }
+}
+
 const bcmbt_allow *bcmbt_policy_allow_list(size_t *count)
 {
     if (count)
-        *count = sizeof(allow) / sizeof(allow[0]);
+        *count = NELEM(allow);
     return allow;
 }
 
@@ -224,13 +309,29 @@ void bcmbt_policy_event(bcmbt_policy *p, const uint8_t *ev, size_t len)
         confirm(&p->ext_known, &p->ext_active, &p->ext_pend_n, &p->ext_pend_active, s.status);
 }
 
-static const bcmbt_allow *lookup(uint16_t op)
+static const bcmbt_allow *find_in(const bcmbt_allow *l, size_t n, uint16_t op)
 {
     size_t i;
-    for (i = 0; i < sizeof(allow) / sizeof(allow[0]); i++)
-        if (allow[i].opcode == op)
-            return &allow[i];
+    for (i = 0; i < n; i++)
+        if (l[i].opcode == op)
+            return &l[i];
     return NULL;
+}
+
+/* Tiers are cumulative: PAIRING includes DISCOVERY includes RECEIVE_ONLY. */
+static const bcmbt_allow *lookup(bcmbt_policy_mode mode, uint16_t op)
+{
+    const bcmbt_allow *a = find_in(allow, NELEM(allow), op);
+    if (!a && (mode == BCMBT_POLICY_DISCOVERY || mode == BCMBT_POLICY_PAIRING))
+        a = find_in(allow_discovery, NELEM(allow_discovery), op);
+    if (!a && mode == BCMBT_POLICY_PAIRING)
+        a = find_in(allow_pairing, NELEM(allow_pairing), op);
+    return a;
+}
+
+static int scan_tier(const bcmbt_policy *p)
+{
+    return p->mode == BCMBT_POLICY_DISCOVERY || p->mode == BCMBT_POLICY_PAIRING;
 }
 
 static int refuse(bcmbt_policy *p, uint16_t op, uint8_t *resp, size_t cap, size_t *len)
@@ -262,7 +363,7 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     if (op == OP(0x08, 0x0041)) {
         r = ext_scan_active(pr, plen);
         if (r < 0) {
-            if (p->mode == BCMBT_POLICY_RECEIVE_ONLY)
+            if (p->mode != BCMBT_POLICY_OPEN)
                 return refuse(p, op, resp, cap, resp_len);
         } else {
             pend(&p->ext_pend_n, &p->ext_pend_active, r);
@@ -277,7 +378,7 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     if (p->mode == BCMBT_POLICY_OPEN)
         return 1;
 
-    a = lookup(op);
+    a = lookup(p->mode, op);
     if (!a)
         return refuse(p, op, resp, cap, resp_len);   /* default deny, vendor range included */
     switch (a->rule) {
@@ -287,13 +388,18 @@ int bcmbt_policy_check(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     case BCMBT_ALLOW_LE_SCAN_PRM:
         return plen == 7 ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_SCAN_OFF:
-        return (plen == 1 && pr[0] == 0) ? 1 : refuse(p, op, resp, cap, resp_len);
+        /* 0 = no scan; PAIRING also 2 = page scan only (connectable, not discoverable) */
+        return (plen == 1 && (pr[0] == 0 || (p->mode == BCMBT_POLICY_PAIRING && pr[0] == 2)))
+                   ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_LE_SCAN_EN:
-        if (plen == 2 && (pr[0] == 0 || (p->passive_scan_allowed && p->legacy_known && !p->legacy_active)))
+        /* DISCOVERY/PAIRING allow an active scan, so any scan type may be enabled */
+        if (plen == 2 && (pr[0] == 0 || scan_tier(p) ||
+                          (p->passive_scan_allowed && p->legacy_known && !p->legacy_active)))
             return 1;
         return refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_LE_XSCAN_EN:
-        if (plen == 6 && (pr[0] == 0 || (p->passive_scan_allowed && p->ext_known && !p->ext_active)))
+        if (plen == 6 && (pr[0] == 0 || scan_tier(p) ||
+                          (p->passive_scan_allowed && p->ext_known && !p->ext_active)))
             return 1;
         return refuse(p, op, resp, cap, resp_len);
     default:

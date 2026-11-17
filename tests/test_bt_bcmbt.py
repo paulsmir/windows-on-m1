@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BT = ROOT / "drivers/apple-bcm-bt"
 sys.path.insert(0, str(ROOT / "tools/bt"))
 import bt_param_stage as st  # noqa: E402
+import bt_caps_decode as cd  # noqa: E402
 
 
 def adt_node(props: dict[str, bytes], children: list[bytes]) -> bytes:
@@ -78,6 +79,15 @@ class Package(unittest.TestCase):
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", bare)
         opened = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 0", opened)
+        # tiers (0.0.8.0): discovery 2, pairing 3; exclusive with --allow-transmit
+        for tier, v in (("discovery", 2), ("pairing", 3)):
+            t = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, False, False, tier)
+            self.assertIn(f"Name RadioPolicy -PropertyType DWord -Value {v}", t)
+        with self.assertRaises(st.StageError):
+            st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True, False, "pairing")
+        with self.assertRaises(st.StageError):
+            st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, False, False, "open")
+        self.assertIn("bcmbt_policy_mode_from_reg(rp)", src)
         # clear returns the guest to the radio-off defaults (0.0.7.0; bench did it by hand after B6a)
         self.assertIn("Name PassiveScanAllowed -PropertyType DWord -Value 0", st.CLEAR_SCRIPT)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 1", st.CLEAR_SCRIPT)
@@ -119,6 +129,36 @@ class Package(unittest.TestCase):
                 self.assertEqual(names.get(op), name, hex(op))
         self.assertEqual({op for op in not_in_sdk},
                          {(int(g, 16) << 10) | int(c, 16) for g, c, n in entries if n.startswith("-")})
+
+    def test_caps_decoder(self):
+        """bt_caps_decode: SDK names for feature bits by the header's own byte comments, no
+        command names without a map, link-key commands listed from a supplied map."""
+        if not cd.SDK_HEADER.exists():
+            self.skipTest("IOBluetooth SDK header not present")
+        hdr = cd.SDK_HEADER.read_text(errors="replace")
+        feat, le = cd.sdk_feature_bits(hdr)
+        self.assertEqual(feat[(0, 0, 2)], ["kBluetoothFeatureEncryption"])
+        self.assertEqual(feat[(0, 6, 3)], ["kBluetoothFeatureSecureSimplePairing"])
+        self.assertEqual(feat[(1, 0, 0)], ["kBluetoothExtendedFeatureSimpleSecurePairingHostMode"])
+        self.assertEqual(feat[(2, 0, 0)], ["kBluetoothExtendedFeatureSecureConnectionsControllerSupport"])
+        self.assertEqual(le[0], ["kBluetoothLEFeatureLEEncryption"])
+        reg = ("HKEY_LOCAL_MACHINE\\X\n    CapsLocalFeatures    REG_BINARY    0400000000000880\n"
+               "    CapsLocalCommands    REG_BINARY    " + "00" * 6 + "40" + "00" * 57 + "\n"
+               "    CapsUpdates    REG_DWORD    0x4\n")
+        vals = cd.parse_reg(reg)
+        self.assertEqual(set(vals), {"CapsLocalFeatures", "CapsLocalCommands"})
+        out = "\n".join(cd.decode(vals, hdr, None))
+        self.assertIn("yes p0 byte0 bit2 kBluetoothFeatureEncryption", out)
+        self.assertIn("yes p0 byte6 bit3 kBluetoothFeatureSecureSimplePairing", out)
+        self.assertIn("NOT DECODED", out)
+        self.assertIn("set: 6.6", out)
+        # a map (here synthetic, not spec positions) names the unsupported link-key commands
+        cmap = {(6, 6): "Fake Stored Link Key A", (6, 7): "Fake Link Key B", (0, 0): "Fake Other"}
+        out = "\n".join(cd.decode(vals, hdr, cmap))
+        self.assertIn("Unsupported link-key commands: Fake Link Key B", out)
+        self.assertNotIn("Fake Stored Link Key A,", out)
+        with self.assertRaises(cd.DecodeError):
+            cd.decode({}, hdr, None)
 
     def test_no_vendor_data_in_tree(self):
         for p in BT.rglob("*"):

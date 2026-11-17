@@ -15,6 +15,10 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     "$here/../bcmbt_cmdlog.c" "$here/../bcmbt_hci.c" "$here/test_cmdlog.c" -o "$build/test_cmdlog"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    "$here/../bcmbt_caps.c" "$here/../bcmbt_hci.c" "$here/test_caps.c" -o "$build/test_caps"
+"$build/test_caps"
 "$build/test_cmdlog"
 "$build/test_bcmbt" &
 pid=$!

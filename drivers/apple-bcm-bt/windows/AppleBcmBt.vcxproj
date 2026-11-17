@@ -33,8 +33,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer 0.0.7.0; no VERSIONINFO resource, so it cannot mismatch (Code 31 rule) -->
-    <Inf><TimeStamp>0.0.7.0</TimeStamp></Inf>
+    <!-- INF DriverVer 0.0.8.0; no VERSIONINFO resource, so it cannot mismatch (Code 31 rule) -->
+    <Inf><TimeStamp>0.0.8.0</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -45,12 +45,14 @@
     <ClCompile Include="..\common\bcmbt_boot.c" />
     <ClCompile Include="..\common\bcmbt_policy.c" />
     <ClCompile Include="..\common\bcmbt_cmdlog.c" />
+    <ClCompile Include="..\common\bcmbt_caps.c" />
     <ClInclude Include="..\common\bcmbt_wire.h" />
     <ClInclude Include="..\common\bcmbt_ring.h" />
     <ClInclude Include="..\common\bcmbt_hci.h" />
     <ClInclude Include="..\common\bcmbt_boot.h" />
     <ClInclude Include="..\common\bcmbt_policy.h" />
     <ClInclude Include="..\common\bcmbt_cmdlog.h" />
+    <ClInclude Include="..\common\bcmbt_caps.h" />
     <Inf Include="AppleBcmBt.inf" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

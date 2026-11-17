@@ -9,7 +9,11 @@
  *  3a. (0.0.7.0) the scan type is the one the controller confirmed with Command Complete
  *     status 0; a failed/refused parameter command keeps the previous type; with no
  *     confirmed type (start, after Reset) an enable is refused;
- *  4. OPEN mode passes everything (after the user's transmit yes). */
+ *  4. OPEN mode passes everything (after the user's transmit yes);
+ *  5. (0.0.8.0) tiers DISCOVERY and PAIRING: exhaustive over 0x0000..0xFFFF, each tier
+ *     passes exactly the union of its own and the lower tiers' entries; vendor range,
+ *     advertising, inquiry scan, SCO/eSCO and test commands stay refused in every tier
+ *     but OPEN; registry mapping. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +36,16 @@ static void cc(bcmbt_policy *p, uint16_t op, uint8_t status)
 {
     uint8_t e[6] = { 0x0e, 4, 1, (uint8_t)op, (uint8_t)(op >> 8), status };
     bcmbt_policy_event(p, e, sizeof(e));
+}
+
+static const bcmbt_allow *find_tier(bcmbt_policy_mode t, uint16_t op)
+{
+    size_t n, i;
+    const bcmbt_allow *a = bcmbt_policy_tier_list(t, &n);
+    for (i = 0; i < n; i++)
+        if (a[i].opcode == op)
+            return &a[i];
+    return NULL;
 }
 
 static const bcmbt_allow *find(uint16_t op)
@@ -213,11 +227,113 @@ int main(void)
         CHECK(memcmp(v1, v2, sizeof(v1)) == 0);
     }
 
+    /* 5: tiers */
+    CHECK(bcmbt_policy_mode_from_reg(0) == BCMBT_POLICY_OPEN);
+    CHECK(bcmbt_policy_mode_from_reg(1) == BCMBT_POLICY_RECEIVE_ONLY);
+    CHECK(bcmbt_policy_mode_from_reg(2) == BCMBT_POLICY_DISCOVERY);
+    CHECK(bcmbt_policy_mode_from_reg(3) == BCMBT_POLICY_PAIRING);
+    CHECK(bcmbt_policy_mode_from_reg(4) == BCMBT_POLICY_RECEIVE_ONLY);
+    CHECK(bcmbt_policy_mode_from_reg(0xffffffffu) == BCMBT_POLICY_RECEIVE_ONLY);
+    {
+        size_t nd, np, j;
+        const bcmbt_allow *ld = bcmbt_policy_tier_list(BCMBT_POLICY_DISCOVERY, &nd);
+        const bcmbt_allow *lp = bcmbt_policy_tier_list(BCMBT_POLICY_PAIRING, &np);
+        CHECK(ld && nd > 0 && lp && np > 0);
+        CHECK(bcmbt_policy_tier_list(BCMBT_POLICY_RECEIVE_ONLY, &j) == NULL && j == 0);
+        CHECK(bcmbt_policy_tier_list(BCMBT_POLICY_OPEN, &j) == NULL && j == 0);
+        /* tier entries: unconditional, unique, not in a lower tier, never vendor */
+        for (i = 0; i < nd + np; i++) {
+            const bcmbt_allow *e = i < nd ? &ld[i] : &lp[i - nd];
+            CHECK(e->rule == BCMBT_ALLOW && e->opcode < 0xFC00 && e->sdk_name && e->sdk_name[0]);
+            CHECK(!find(e->opcode));
+            if (i >= nd)
+                CHECK(!find_tier(BCMBT_POLICY_DISCOVERY, e->opcode));
+            for (j = i + 1; j < (i < nd ? nd : nd + np); j++)
+                CHECK(e->opcode != (j < nd ? ld[j] : lp[j - nd]).opcode);
+        }
+    }
+    {
+        static const bcmbt_policy_mode tiers[2] = { BCMBT_POLICY_DISCOVERY, BCMBT_POLICY_PAIRING };
+        /* never in a non-OPEN tier: advertising (legacy, extended, periodic), inquiry scan
+         * via Write_Scan_Enable is a parameter rule (below), SCO/eSCO, sniff/hold/park,
+         * test modes, Status/Testing groups, vendor */
+        static const uint16_t never[] = { 0x2006, 0x2008, 0x2009, 0x200A, 0x2035, 0x2036, 0x2037,
+                                          0x2038, 0x2039, 0x203E, 0x203F, 0x2040, 0x201D, 0x201E,
+                                          0x201F, 0x2033, 0x2034, 0x0407, 0x0428, 0x0429, 0x043D,
+                                          0x043E, 0x0441, 0x0443, 0x0403, 0x043F, 0x0801, 0x0803,
+                                          0x0805, 0x1405, 0x1801, 0xFC01, 0xFD97, 0xFE0D, 0xFFFF };
+        int t;
+        for (t = 0; t < 2; t++) {
+            bcmbt_policy_mode m = tiers[t];
+            for (op = 0; op <= 0xFFFF; op++) {
+                const bcmbt_allow *a = find((uint16_t)op);
+                const bcmbt_allow *d = find_tier(BCMBT_POLICY_DISCOVERY, (uint16_t)op);
+                const bcmbt_allow *q = find_tier(BCMBT_POLICY_PAIRING, (uint16_t)op);
+                int expect = (a && a->rule == BCMBT_ALLOW) || d || (m == BCMBT_POLICY_PAIRING && q);
+                int in_tier = a || d || (m == BCMBT_POLICY_PAIRING && q);
+                int rc;
+                bcmbt_policy_init(&p, m, 0);
+                rc = run(&p, (uint16_t)op, params, 5, r, &rl);
+                if (expect) {
+                    CHECK(rc == 1 && rl == 0);
+                } else if (!in_tier) {
+                    CHECK(rc == 0);
+                    check_refusal((uint16_t)op, r, rl);
+                    CHECK(p.refused == 1);
+                }
+                if (op >= 0xFC00)
+                    CHECK(rc == 0);
+            }
+            for (i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+                bcmbt_policy_init(&p, m, 1);
+                CHECK(run(&p, never[i], params, 5, r, &rl) == 0);
+            }
+            /* DISCOVERY: Inquiry passes; connections refused */
+            bcmbt_policy_init(&p, m, 0);
+            CHECK(run(&p, 0x0401, params, 5, r, &rl) == 1);
+            CHECK(run(&p, 0x0405, params, 13, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(run(&p, 0x200d, params, 25, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(run(&p, 0x0419, params, 10, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            CHECK(run(&p, 0x040b, params, 22, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            /* Write_Scan_Enable: 0 always, 2 (page scan) only PAIRING, 1/3 never */
+            CHECK(run(&p, 0x0c1a, zero, 1, r, &rl) == 1);
+            {
+                static const uint8_t two[1] = { 2 };
+                CHECK(run(&p, 0x0c1a, two, 1, r, &rl) == (m == BCMBT_POLICY_PAIRING ? 1 : 0));
+            }
+            CHECK(run(&p, 0x0c1a, one, 1, r, &rl) == 0);
+            CHECK(run(&p, 0x0c1a, three, 1, r, &rl) == 0);
+            /* LE active scan allowed without the B6a flag, confirmed or not */
+            CHECK(run(&p, 0x200c, en, 2, r, &rl) == 1);
+            CHECK(run(&p, 0x200b, active, 7, r, &rl) == 1);
+            cc(&p, 0x200b, 0);
+            CHECK(run(&p, 0x200c, en, 2, r, &rl) == 1);
+            CHECK(run(&p, 0x2041, ext_a, 13, r, &rl) == 1);
+            CHECK(run(&p, 0x2042, xen, 6, r, &rl) == 1);
+            CHECK(run(&p, 0x2041, ext_p, 7, r, &rl) == 0);    /* malformed still refused */
+            CHECK(run(&p, 0x200b, active, 6, r, &rl) == 0);
+        }
+        /* the same commands in RECEIVE_ONLY stay refused */
+        bcmbt_policy_init(&p, BCMBT_POLICY_RECEIVE_ONLY, 1);
+        CHECK(run(&p, 0x0401, params, 5, r, &rl) == 0);
+        CHECK(run(&p, 0x0405, params, 13, r, &rl) == 0);
+        {
+            static const uint8_t two[1] = { 2 };
+            CHECK(run(&p, 0x0c1a, two, 1, r, &rl) == 0);
+        }
+    }
+
     /* 4: OPEN passes everything */
     bcmbt_policy_init(&p, BCMBT_POLICY_OPEN, 0);
     CHECK(run(&p, 0x0401, params, 5, r, &rl) == 1);
     CHECK(run(&p, 0xFC01, params, 6, r, &rl) == 1);
 
-    printf("bcmbt_policy: all tests passed (%zu allowed opcodes, default deny over 65536)\n", n);
+    {
+        size_t nd, np;
+        (void)bcmbt_policy_tier_list(BCMBT_POLICY_DISCOVERY, &nd);
+        (void)bcmbt_policy_tier_list(BCMBT_POLICY_PAIRING, &np);
+        printf("bcmbt_policy: all tests passed (%zu allowed opcodes, +%zu discovery, +%zu pairing; "
+               "default deny over 65536 per tier)\n", n, nd, np);
+    }
     return 0;
 }

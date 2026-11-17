@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: MIT */
+/* Host test of bcmbt_caps.c: the exact return parameters of a successful Command Complete
+ * are kept; failures, short replies, out-of-range pages, Command Status and other opcodes
+ * change nothing. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../bcmbt_caps.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+
+static int cc(bcmbt_caps *c, uint16_t op, uint8_t status, const uint8_t *ret, uint8_t rlen)
+{
+    uint8_t e[80];
+    e[0] = 0x0e; e[1] = (uint8_t)(4u + rlen); e[2] = 1; e[3] = (uint8_t)op; e[4] = (uint8_t)(op >> 8);
+    e[5] = status;
+    if (rlen)
+        memcpy(e + 6, ret, rlen);
+    return bcmbt_caps_event(c, e, 6u + rlen);
+}
+
+int main(void)
+{
+    bcmbt_caps c, z;
+    uint8_t cmds[64], f[8], x[10];
+    unsigned i;
+    for (i = 0; i < 64; i++)
+        cmds[i] = (uint8_t)(i * 7u + 1u);
+    for (i = 0; i < 8; i++)
+        f[i] = (uint8_t)(0xa0u + i);
+    bcmbt_caps_init(&c);
+    bcmbt_caps_init(&z);
+    /* failures and short replies change nothing */
+    CHECK(cc(&c, 0x1002, 0x01, cmds, 64) == 0);
+    CHECK(cc(&c, 0x1002, 0, cmds, 63) == 0);
+    CHECK(cc(&c, 0x1003, 0, f, 7) == 0);
+    CHECK(cc(&c, 0x1001, 0, f, 8) == 0);
+    {
+        uint8_t cs[6] = { 0x0f, 4, 0, 1, 0x02, 0x10 };
+        CHECK(bcmbt_caps_event(&c, cs, 6) == 0);
+        cs[1] = 5;                                   /* lying length */
+        CHECK(bcmbt_caps_event(&c, cs, 6) == 0);
+    }
+    CHECK(memcmp(&c, &z, sizeof(c)) == 0);
+    /* successful replies are kept verbatim */
+    CHECK(cc(&c, 0x1002, 0, cmds, 64) == 1);
+    CHECK(c.have_commands && memcmp(c.commands, cmds, 64) == 0);
+    CHECK(cc(&c, 0x1003, 0, f, 8) == 1 && c.have_features && memcmp(c.features, f, 8) == 0);
+    CHECK(cc(&c, 0x2003, 0, f, 8) == 1 && c.have_le && memcmp(c.le_features, f, 8) == 0);
+    x[0] = 1; x[1] = 2;
+    memcpy(x + 2, f, 8);
+    CHECK(cc(&c, 0x1004, 0, x, 10) == 1);
+    CHECK(c.ext_valid == 0x02 && c.ext_max_page == 2 && memcmp(c.ext[1], f, 8) == 0);
+    x[0] = 2; x[2] = 0x55;
+    CHECK(cc(&c, 0x1004, 0, x, 10) == 1 && c.ext_valid == 0x06 && c.ext[2][0] == 0x55);
+    x[0] = 4;                                        /* beyond the kept pages */
+    CHECK(cc(&c, 0x1004, 0, x, 10) == 0 && c.ext_valid == 0x06);
+    CHECK(cc(&c, 0x1004, 0, x, 9) == 0);
+    CHECK(c.updates == 5);
+    /* a later re-read overwrites */
+    cmds[5] = 0;
+    CHECK(cc(&c, 0x1002, 0, cmds, 64) == 1 && c.commands[5] == 0 && c.updates == 6);
+    printf("bcmbt_caps: all tests passed\n");
+    return 0;
+}

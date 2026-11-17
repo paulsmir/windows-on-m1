@@ -2,7 +2,7 @@
 /*
  * Radio policy for HCI commands written by the host stack (BthX WRITE_HCI) — DEFAULT DENY.
  *
- * In RECEIVE_ONLY mode a stack command reaches the chip only if its opcode is on the
+ * In RECEIVE_ONLY mode (DISCOVERY and PAIRING widen it, see the tiers below) a stack command reaches the chip only if its opcode is on the
  * allow-list (bcmbt_policy.c) and, for the few conditional entries, its parameters pass:
  *   - Write_Scan_Enable only with value 0 (no inquiry/page scan),
  *   - LE scan enable (legacy/extended) only to disable, or to enable a PASSIVE scan when
@@ -27,7 +27,28 @@
 
 #include "bcmbt_wire.h"
 
-typedef enum { BCMBT_POLICY_OPEN = 0, BCMBT_POLICY_RECEIVE_ONLY = 1 } bcmbt_policy_mode;
+/* Radio tiers (registry RadioPolicy, same numbers; any other value = RECEIVE_ONLY):
+ *   1 RECEIVE_ONLY  allow-list below (default)
+ *   2 DISCOVERY     + Inquiry, LE active scan; still no advertising, no non-zero
+ *                     Write_Scan_Enable, no connection, no vendor command
+ *   3 PAIRING       + DISCOVERY + BR/EDR create/accept/reject connection, disconnect,
+ *                     authentication, encryption, link-key/PIN/SSP replies, remote name
+ *                     and remote feature reads, link policy of a connection; LE create
+ *                     connection, connection update, start encryption, LTK replies,
+ *                     P-256/DHKey (SMP), data length, PHY; Write_Scan_Enable 0 or 2
+ *                     (page scan: connectable, not discoverable); still no advertising,
+ *                     no inquiry scan, no SCO/eSCO, no vendor command
+ *   0 OPEN          everything (vendor range and advertising included)
+ * (0.0.8.0, architect order after EXP2596.) */
+typedef enum {
+    BCMBT_POLICY_OPEN = 0,
+    BCMBT_POLICY_RECEIVE_ONLY = 1,
+    BCMBT_POLICY_DISCOVERY = 2,
+    BCMBT_POLICY_PAIRING = 3,
+} bcmbt_policy_mode;
+
+/* Registry value -> mode; unknown values fall back to RECEIVE_ONLY. */
+bcmbt_policy_mode bcmbt_policy_mode_from_reg(uint32_t v);
 
 typedef struct bcmbt_policy {
     bcmbt_policy_mode mode;
@@ -59,6 +80,8 @@ typedef struct bcmbt_allow {
 } bcmbt_allow;
 
 const bcmbt_allow *bcmbt_policy_allow_list(size_t *count);
+/* Entries a tier adds on top of the lower tiers (DISCOVERY, PAIRING); NULL/0 otherwise. */
+const bcmbt_allow *bcmbt_policy_tier_list(bcmbt_policy_mode tier, size_t *count);
 
 void bcmbt_policy_init(bcmbt_policy *p, bcmbt_policy_mode mode, int passive_scan_allowed);
 

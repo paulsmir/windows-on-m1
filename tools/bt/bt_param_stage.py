@@ -119,9 +119,13 @@ def _bytes(name: str, data: bytes) -> list[str]:
             f"New-ItemProperty -Path $k -Name {name} -PropertyType Binary -Value $v -Force | Out-Null"]
 
 
+RADIO_TIERS = {"discovery": 2, "pairing": 3}
+
+
 def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
                  posted: tuple[int, int] | None = None, arm: bool = False,
-                 allow_transmit: bool = False, passive_scan: bool = False) -> str:
+                 allow_transmit: bool = False, passive_scan: bool = False,
+                 radio_tier: str | None = None) -> str:
     """PowerShell for the guest; it travels on ssh stdin only.  The guest prints lengths
     and booleans, never values."""
     if not 1 <= stage <= 6:
@@ -143,8 +147,14 @@ def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
     lines += _bytes("PtbSha256", bytes.fromhex(PTB_SHA))
     if arm and stage < 3:
         raise StageError("--arm applies to stages that write to the chip (3..6)")
-    # radio off by default: only an explicit --allow-transmit (after the user's yes) opens it
-    lines.append(f"New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value {0 if allow_transmit else 1} -Force | Out-Null")
+    # radio off by default: only an explicit --allow-transmit or --radio-tier (after the
+    # user's yes) widens it.  RadioPolicy 1 receive-only, 2 discovery, 3 pairing, 0 open.
+    if radio_tier is not None and radio_tier not in RADIO_TIERS:
+        raise StageError("radio tier must be one of " + ", ".join(sorted(RADIO_TIERS)))
+    if radio_tier is not None and allow_transmit:
+        raise StageError("--radio-tier and --allow-transmit are exclusive")
+    rp = 0 if allow_transmit else RADIO_TIERS[radio_tier] if radio_tier else 1
+    lines.append(f"New-ItemProperty -Path $k -Name RadioPolicy -PropertyType DWord -Value {rp} -Force | Out-Null")
     # B6a: passive LE scan only with the user's yes
     lines.append(f"New-ItemProperty -Path $k -Name PassiveScanAllowed -PropertyType DWord -Value {1 if passive_scan else 0} -Force | Out-Null")
     # one-shot: the driver sets Arm to 0 and flushes it before its first chip write
@@ -197,6 +207,8 @@ def main(argv=None) -> int:
     s.add_argument("--arm", action="store_true", help="one-shot arm for one chip-writing run (stage >= 3)")
     s.add_argument("--passive-scan", action="store_true",
                    help="PassiveScanAllowed 1: LE passive scan (B6a, only after the user's yes)")
+    s.add_argument("--radio-tier", choices=sorted(RADIO_TIERS),
+                   help="RadioPolicy 2 discovery / 3 pairing (only after the user's yes; B6b/B7)")
     s.add_argument("--allow-transmit", action="store_true",
                    help="RadioPolicy 0: let the Windows stack transmit (only after the user's yes)")
     c = sub.add_parser("check")
@@ -216,7 +228,7 @@ def main(argv=None) -> int:
             if not board.isalnum():
                 raise StageError("board must be alphanumeric")
             print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(), a.arm,
-                                         a.allow_transmit, a.passive_scan), 60).strip())
+                                         a.allow_transmit, a.passive_scan, a.radio_tier), 60).strip())
             return 0
         d = load()
         if a.cmd == "check":
@@ -226,7 +238,7 @@ def main(argv=None) -> int:
             return 1 if hits else 0
         if a.cmd == "stage":
             print(wms.guest(stage_script(d, a.stage, wms.dma_window(), posted_window(), a.arm, a.allow_transmit,
-                                         a.passive_scan), 60).strip())
+                                         a.passive_scan, a.radio_tier), 60).strip())
             return 0
         print(wms.guest(CLEAR_SCRIPT, 60).strip())
         return 0

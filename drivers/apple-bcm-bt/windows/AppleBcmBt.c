@@ -36,9 +36,10 @@
 #include "bcmbt_boot.h"
 #include "bcmbt_policy.h"
 #include "bcmbt_cmdlog.h"
+#include "bcmbt_caps.h"
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.7.0"
+#define BT_VERSION_STR L"0.0.8.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -99,6 +100,7 @@ typedef struct BT_DEV {
     bcmbt_policy Policy;       /* radio policy for host commands (under Lock) */
     ULONG FirstRefusedOpcode;
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
+    bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     WDFWORKITEM LogWork;       /* PASSIVE writer of the log receipts */
     BOOLEAN Live;              /* in D0 with firmware running: the only state in which the
                                 * rings may be touched (written under Lock) */
@@ -142,6 +144,20 @@ static VOID BtReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
         return;
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
+    WdfRegistryClose(key);
+}
+
+/* REG_BINARY receipt (capability bitmaps; no address, key or name). */
+static VOID BtReceiptBin(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const VOID *Data,
+                         _In_ ULONG Len)
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, Len, (PVOID)Data);
     WdfRegistryClose(key);
 }
 
@@ -1177,6 +1193,8 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
         bcmbt_cmdlog_event(&Ctx->CmdLog, Data, Len);
         /* LE scan type is recorded only from the controller's Command Complete (0.0.7.0) */
         bcmbt_policy_event(&Ctx->Policy, Data, Len);
+        /* BthMini 18 lead: what the controller reported to the stack (0.0.8.0) */
+        (VOID)bcmbt_caps_event(&Ctx->Caps, Data, Len);
     }
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
@@ -1606,11 +1624,28 @@ static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pre
 static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx)
 {
     bcmbt_cmdlog snap;
+    bcmbt_caps caps;
     WCHAR name[24];
     unsigned i;
     WdfSpinLockAcquire(Ctx->Lock);
     snap = Ctx->CmdLog;
+    caps = Ctx->Caps;
     WdfSpinLockRelease(Ctx->Lock);
+    BtReceipt(Ctx->Device, L"CapsUpdates", caps.updates);
+    if (caps.have_commands)
+        BtReceiptBin(Ctx->Device, L"CapsLocalCommands", caps.commands, sizeof(caps.commands));
+    if (caps.have_features)
+        BtReceiptBin(Ctx->Device, L"CapsLocalFeatures", caps.features, sizeof(caps.features));
+    if (caps.have_le)
+        BtReceiptBin(Ctx->Device, L"CapsLeFeatures", caps.le_features, sizeof(caps.le_features));
+    BtReceipt(Ctx->Device, L"CapsExtValid", caps.ext_valid);
+    BtReceipt(Ctx->Device, L"CapsExtMaxPage", caps.ext_max_page);
+    for (i = 0; i < BCMBT_CAPS_EXT_PAGES; i++) {
+        if (!(caps.ext_valid & (1u << i)) ||
+            !NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"CapsExtFeatures%u", i)))
+            continue;
+        BtReceiptBin(Ctx->Device, name, caps.ext[i], sizeof(caps.ext[i]));
+    }
     BtReceipt(Ctx->Device, L"PolicyRefusedTotal", snap.refused_total);
     BtReceipt(Ctx->Device, L"PolicyRefusedDistinct", snap.refused_distinct);
     BtReceipt(Ctx->Device, L"PolicyRefusedLast", snap.refused_last);
@@ -1721,14 +1756,15 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
         ctx->FlrMode = 1;
     if (!BtParamUlong(dev, L"BootPoll", &ctx->BootPoll) || ctx->BootPoll > 1)
         ctx->BootPoll = 0;
-    {   /* radio off by default: only an explicit RadioPolicy 0 lets the stack transmit */
+    {   /* radio off by default: RadioPolicy 1 receive-only, 2 discovery, 3 pairing, 0 open;
+         * a missing or unknown value is receive-only (bcmbt_policy_mode_from_reg) */
         ULONG rp = 1, ps = 0;
-        if (!BtParamUlong(dev, L"RadioPolicy", &rp) || rp != 0)
+        if (!BtParamUlong(dev, L"RadioPolicy", &rp))
             rp = 1;
         /* B6a: passive LE scan only with the user's yes staged */
         if (!BtParamUlong(dev, L"PassiveScanAllowed", &ps) || ps != 1)
             ps = 0;
-        bcmbt_policy_init(&ctx->Policy, rp == 0 ? BCMBT_POLICY_OPEN : BCMBT_POLICY_RECEIVE_ONLY, (int)ps);
+        bcmbt_policy_init(&ctx->Policy, bcmbt_policy_mode_from_reg(rp), (int)ps);
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -1760,6 +1796,7 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
             return st;
     }
     bcmbt_cmdlog_init(&ctx->CmdLog);
+    bcmbt_caps_init(&ctx->Caps);
     WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BtTick, ctx->PollMs);
     tc.UseHighResolutionTimer = WdfTrue;
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);

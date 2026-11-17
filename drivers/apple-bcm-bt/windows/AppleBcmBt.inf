@@ -12,7 +12,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.0.7.0
+DriverVer=11/17/2026,0.0.8.0
 CatalogFile=AppleBcmBt.cat
 PnpLockdown=1
 
@@ -56,7 +56,8 @@ HKR,Parameters,Stage,0x00010003,1
 HKR,Parameters,PollMs,0x00010003,2
 HKR,Parameters,FlrMode,0x00010003,1
 ; radio off by default: 1 = default-deny allow-list (only local commands reach the chip,
-; see bcmbt_policy.c); 0 only after the user's yes to transmit
+; see bcmbt_policy.c); 2 = discovery, 3 = pairing tiers; 0 = open; 2/3/0 only after the
+; user's yes to transmit; any other value = 1
 HKR,Parameters,RadioPolicy,0x00010003,1
 ; LE passive scan stays refused until the user's B6a yes is staged (1)
 HKR,Parameters,PassiveScanAllowed,0x00010003,0
