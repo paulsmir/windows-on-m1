@@ -27,24 +27,28 @@ the standard in `.local/experiments/BENCH-M1N1.json`.
 | capture probe | `webcam-pkg-37ad361a/aisp-capture.exe` | `8961f542c11a62242bd8d90ba510d298744b8d87ce9371c9a63b1f3ee55b1abb` |
 
 **Packages for hardware.** The packages for these runs are built and signed
-from `b143e08e` (or a later commit recorded here), and only after the Mu/m1n1
-approvals exist. Neither the `webcam-pkg-37ad361a` set nor any `2a72392f`
-build may be staged:
+from `fccc1c07` (or a later commit recorded here), and only after the Mu/m1n1
+approvals exist. No `webcam-pkg-37ad361a`, `2a72392f` or `b143e08e` build may
+be staged:
 
 - `37ad361a` predates the core privacy gate;
-- `2a72392f` predates the cross-review fixes (quiesce before the DMA is
-  freed, the `OffsetOut` copy, the DART check-then-commit, restart-safe
-  PnP).
+- `2a72392f` predates the first cross-review fixes (quiesce before the DMA
+  is freed, the `OffsetOut` copy, the DART check-then-commit, restart-safe
+  PnP);
+- `b143e08e` predates the second-review fixes (single SHAREDMALLOC server,
+  resume restart off the D0 IRP, leak on a quiesce timeout, lock order).
 
-The unsigned compile check of `b143e08e` (WDK 26100, `/W4 /WX`, code
+The unsigned compile check of `fccc1c07` (WDK 26100, `/W4 /WX`, code
 analysis, pinned `WindowsTargetPlatformVersion`, 0 warnings) gave these
 `.sys` hashes:
 
 | Stage | SHA-256 |
 |---|---|
-| 0 | `80340d9551dc656931fd0f9fa91e63c086a5dc86d9ac65c404edcc1ed8608ec7` |
-| 1 | `c6492171a6d45ae5a33b9ecf58f2ce0da14554d2aa45cbf7639f81a154975017` |
-| 2 | `0c558e9b5d2abe0d43faa0ebd85afee3490f307c48779748d464344656d25566` |
+| 0 | `100266a2b27f165bba1ab22619291687f62495da3c4a609eaa7e163988df11f6` |
+| 1 | `1eb2c715d1237f01d28e0bbe351f6c6740dd2afa851c95f9110b41574024f2a7` |
+| 2 | `1d2db9b9a5340de5becfc3cbacc7f1c37dcf06eb87301eef5d4cdcc3839d15d6` |
+
+The CAM-E2/E4 receipts gain `AispQuiesceTimeouts` (expected 0).
 
 The signed hashes replace these in the preregistration. Stage 2 offers
 exactly one format (1280×720 NV12, `AISP_FIXED_FORMAT=1`).
