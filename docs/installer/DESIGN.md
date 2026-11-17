@@ -470,18 +470,21 @@ default-off driver under `drivers/optional/<name>/`; no installer script install
 | driver_appleagx | AppleAgx 30.0.2481.0 (pkg/next 04fe217c2) | e20e622f… | EXP2480, EXP2481 | on | working-profile.ps1 |
 | driver_applekbdbacklight | AppleKbdBacklight LVL-9c930a8f | 2b1e3706… | EXP2452/2454/2493/2494/2495 | on | working-profile.ps1 |
 | driver_applebcmwlan | AppleBcmWlan 0.1.44.0 (W544, diagnostic line) | 8f41604d… | not validated: TX stall after an associated off-channel scan open | off | none |
-| driver_applebcmbt | AppleBcmBt 0.0.12.0 (f18d875a8), unsigned | 1570296e… | tier 1 only, EXP2611; pairing not run | off | none |
+| driver_applebcmbt | AppleBcmBt 0.0.12.0 (f18d875a8), unsigned | 1570296e… | tier 1 only, EXP2611–2613; pairing not run | off | none |
+| driver_applebcmbt_0013 | AppleBcmBt 0.0.13.0 (4d2145d71), unsigned; pairing candidate | f065b4a0… | none yet | off | none |
 | driver_appleaudio | AppleAudio 0.1.10.0 (18619654) | 3de1c9d2… | never on hardware | off | none |
-| driver_applesmc_0104 / _0107 | AppleSmc 0.1.0.4 / 0.1.0.7 | 130049bc… / a24381cf… | none; SMC endpoint not live (EXP2607) | off | none |
-| driver_appleisp | AppleIsp b143e08e | — (status missing: no signed build yet) | never on hardware | off | none |
+| driver_applesmc_0104 / _0108 | AppleSmc 0.1.0.4 / 0.1.0.8 (4e3cbc95) | 130049bc… / b53985ff… | none; SMC endpoint not live (EXP2607) | off | none |
+| driver_appleisp | AppleIsp fccc1c07 | — (status missing: no signed build yet) | never on hardware | off | none |
+| firmware_m1n1_integration_off | m1n1 integration/all-flags 628318e7, flags off (macho) | dcf1b9b8… | EXP2612: regression only, inert | off | never |
+| firmware_mu_muint001 | Mu MUINT001 | 40a8d7fd… | EXP2613: regression only, inert | off | never |
 | driver_applekbdbacklight_next | BL-dee0c2e0 | b51ebf5d… | no hardware run | off | none |
 | driver_appleinput_next | AI-068bbbfa | 4075dc0f… | no hardware run | off | none |
 
 **not_to_be_staged** (refreshed 2026-11-17 from `GPU_CURRENT_STATE` UPDATE 11:13:53Z on
 29caa8a25 and the BENCH-QUEUE notes). It is machine-readable in `artifacts.json`, and
 `load_manifest` refuses any group that matches it. A group can match in three ways:
-- by version: AppleAudio ≤ 0.1.9.0, AppleSmc 0.1.0.5–0.1.0.6, AppleBcmBt ≤ 0.0.11.0;
-- by tag: webcam builds 37ad361a, ebf05048, dde13551 and 2a72392f, AppleInput
+- by version: AppleAudio ≤ 0.1.9.0, AppleSmc 0.1.0.5–0.1.0.7, AppleBcmBt ≤ 0.0.11.0;
+- by tag: webcam builds b143e08e, 2a72392f, 37ad361a, ebf05048 and dde13551, AppleInput
   B3-09949850, PREF-d34245a9, Mu MUAUD001/MUAUD002;
 - by m1n1 macho SHA-256 prefix (6447a295, 563b9817), or by the 57 exact file hashes of those
   superseded artifacts found on this host.

@@ -146,7 +146,7 @@ class ManifestTests(unittest.TestCase):
     def test_not_to_be_staged_list_covers_the_architect_list(self):
         deny = inst.load_manifest()["not_to_be_staged"]
         rules = json.dumps(deny["rules"])
-        for needle in ('"AppleAudio", "max_version": "0.1.9.0"', '"0.1.0.5", "0.1.0.6"',
+        for needle in ('"AppleAudio", "max_version": "0.1.9.0"', '"0.1.0.5", "0.1.0.6", "0.1.0.7"', "b143e08e",
                        '"AppleBcmBt", "max_version": "0.0.11.0"', "37ad361a", "B3-09949850",
                        "PREF-d34245a9", "6447a295", "563b9817", "MUAUD001", "MUAUD002"):
             self.assertIn(needle, rules)
@@ -156,8 +156,9 @@ class ManifestTests(unittest.TestCase):
         def version(group, ver):
             return lambda d: d["groups"][group].__setitem__("version", ver)
         self._refused(version("driver_appleaudio", "0.1.9.0"))
-        self._refused(version("driver_applesmc_0107", "0.1.0.5"))
-        self._refused(version("driver_applesmc_0107", "0.1.0.6"))
+        self._refused(version("driver_applesmc_0108", "0.1.0.5"))
+        self._refused(version("driver_applesmc_0108", "0.1.0.6"))
+        self._refused(version("driver_applesmc_0108", "0.1.0.7"))
         self._refused(version("driver_applebcmbt", "0.0.11.0"))
         self._refused(version("driver_applebcmbt", "0.0.6.0"))
 
@@ -173,6 +174,10 @@ class ManifestTests(unittest.TestCase):
                      "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.sys"}])
         self._refused(isp_build)
 
+        def isp_b143(d):
+            d["groups"]["driver_appleisp"]["provenance"] = "AppleIsp build b143e08e"
+        self._refused(isp_b143)
+
         def denied_file(d):
             entry = d["not_to_be_staged"]["files"][0]
             d["groups"]["driver_appleaudio"]["files"][1]["sha256"] = entry["sha256"]
@@ -185,14 +190,24 @@ class ManifestTests(unittest.TestCase):
     def test_current_optional_set(self):
         g = inst.load_manifest()["groups"]
         expect = {"driver_applebcmwlan": "0.1.44.0", "driver_applebcmbt": "0.0.12.0", "driver_appleaudio": "0.1.10.0",
-                  "driver_applesmc_0104": "0.1.0.4", "driver_applesmc_0107": "0.1.0.7",
-                  "driver_appleisp": "b143e08e", "driver_applekbdbacklight_next": "11.32.13.372",
+                  "driver_applebcmbt_0013": "0.0.13.0",
+                  "driver_applesmc_0104": "0.1.0.4", "driver_applesmc_0108": "0.1.0.8",
+                  "driver_appleisp": "fccc1c07", "driver_applekbdbacklight_next": "11.32.13.372",
                   "driver_appleinput_next": "11.32.20.182"}
         for name, version in expect.items():
             self.assertEqual(g[name]["version"], version, name)
             self.assertEqual((g[name]["validation"]["state"], g[name]["validation"]["default"]),
                              ("not_validated", "off"), name)
         self.assertEqual(g["driver_appleisp"]["status"], "missing")
+        self.assertNotIn("driver_applesmc_0107", g)
+        self.assertEqual(g["driver_applebcmbt"]["validation"]["experiments"], ["EXP2611", "EXP2612", "EXP2613"])
+        self.assertIn("pairing candidate", g["driver_applebcmbt_0013"]["validation"]["note"])
+        for name, exp in (("firmware_m1n1_integration_off", "EXP2612"), ("firmware_mu_muint001", "EXP2613")):
+            self.assertEqual(g[name]["validation"]["state"], "validated", name)
+            self.assertEqual(g[name]["validation"]["default"], "off", name)
+            self.assertEqual(g[name]["validation"]["experiments"], [exp])
+            self.assertIn("regression only, inert", g[name]["validation"]["note"])
+            self.assertNotIn(name, inst.BUNDLE_GROUPS)
 
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:

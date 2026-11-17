@@ -115,6 +115,57 @@
       "component": "m1n1+Mu bench pair",
       "version": "6a9c2435+d9fe3a34"
     },
+    "firmware_m1n1_integration_off": {
+      "component": "m1n1 integration/all-flags",
+      "version": "628318e7 flags-off",
+      "status": "available",
+      "purpose": "Firmware candidate (assisted macho): integration build with every feature flag off. Never installed by the installer.",
+      "provenance": "m1n1 integration/all-flags 628318e7, flags-off build, as run in EXP2612 (.local/experiments/EXP2612-int0a)",
+      "hardware_validation": "EXP2612 INT-0a: regression only, inert",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2612"
+        ],
+        "default": "off",
+        "note": "regression only, inert; not a working-profile image"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2612-int0a/m1n1-int-628318e7-off.macho",
+          "sha256": "dcf1b9b8dfff03ba9b9d1677b25ece334dd50ea0b42e10e1488df64f5c9fd88c"
+        }
+      ]
+    },
+    "firmware_mu_muint001": {
+      "component": "Mu MUINT001",
+      "version": "40a8d7fd",
+      "status": "available",
+      "purpose": "Firmware candidate: Mu MUINT001 (Wi-Fi Mu + inert SMC0). Never installed by the installer.",
+      "provenance": "Mu MUINT001 J313_EFI-muint001.fd (.local/experiments/MUINT001), mu-build-info.json 4a794e3a",
+      "hardware_validation": "EXP2613 INT-0b: regression only, inert",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2613"
+        ],
+        "default": "off",
+        "note": "regression only, inert"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUINT001/J313_EFI-muint001.fd",
+          "sha256": "40a8d7fdbf4d9d5503a8d1e90c2722e9cc90fb0360c8596885433b549c22838d"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUINT001/mu-build-info.json",
+          "sha256": "4a794e3acf9123c0929da545ec0ab053210b372aec661aa53901de5c50ff80f3"
+        }
+      ]
+    },
     "driver_appleans": {
       "status": "available",
       "purpose": "Native SSD StorPort miniport, ACPI\\APPL0003, boot-start (SCSI Miniport). Installed online at first boot by install-appleans.ps1 from pkg/next (records, devnode, BusType 0x11, dual-boot StartOverride guard); firstboot.ps1 then sets Parameters\\Device BounceEnable=1 as on the bench.",
@@ -355,14 +406,16 @@
       "status": "available",
       "purpose": "Bluetooth BCM4378 fn1. Optional: carried only with bundle --include; no installer script installs it.",
       "provenance": "AppleBcmBt 0.0.12.0, commit f18d875a81db, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8 (UNSIGNED as built; the bench signs with 35F48BAE)",
-      "hardware_validation": "tier-1 PASS EXP2611 only; pairing (B7) not run; needs the Wi-Fi Mu",
+      "hardware_validation": "tier-1 PASS EXP2611-2613 only; pairing (B7) not run; needs the Wi-Fi Mu",
       "validation": {
         "state": "not_validated",
         "experiments": [
-          "EXP2611"
+          "EXP2611",
+          "EXP2612",
+          "EXP2613"
         ],
         "default": "off",
-        "note": "tier-1 only; unsigned"
+        "note": "tier-1 receipts only; unsigned; 0.0.13.0 is the pairing candidate"
       },
       "files": [
         {
@@ -445,47 +498,14 @@
         }
       ]
     },
-    "driver_applesmc_0107": {
-      "component": "AppleSmc",
-      "version": "0.1.0.7",
-      "status": "available",
-      "purpose": "Power/battery via SMC. Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "AppleSmc 0.1.0.7, drv-power-pkg-PWR-SMC-0.1.0.7 in the power line's worktree (driver-power-934be9)",
-      "hardware_validation": "none: SMC endpoint not live at Running proxy (EXP2607); RTKit wake is an open user decision; needs Mu MUSMC001/MUINT001",
-      "validation": {
-        "state": "not_validated",
-        "experiments": [
-          "EXP2607"
-        ],
-        "default": "off",
-        "note": "no hardware run of the driver"
-      },
-      "files": [
-        {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.7/AppleSmc.inf",
-          "sha256": "0afa500ea2c88721492b7456d5d205a4dab65f5effa96df8d46024efee2f8700"
-        },
-        {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.7/AppleSmc.sys",
-          "sha256": "a24381cfdabfd833d351acbc37c03425dbafe401865dcce4cb505b93f7074b8b"
-        },
-        {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.7/AppleSmc.cat",
-          "sha256": "f49489cf6a4a18c391dc488de44e2233a8f55d816e48de30b059c6f5e95eb527"
-        }
-      ]
-    },
     "driver_appleisp": {
       "component": "AppleIsp",
-      "version": "b143e08e",
+      "version": "fccc1c07",
       "status": "missing",
       "purpose": "Webcam (AVStream ISP). Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "source b143e08e88fb (cross-review fixes); signed packages not built yet",
+      "provenance": "candidate source fccc1c07 (after the second cross-review); signed packages not built yet",
       "hardware_validation": "none (never run on hardware); needs Mu MUISP001-cam b9ad298e",
-      "blocker": "no signed package built from b143e08e yet; earlier builds (37ad361a, ebf05048, dde13551, 2a72392f) must not be staged",
+      "blocker": "no signed package built from fccc1c07 yet; earlier builds (b143e08e, 2a72392f, 37ad361a, ebf05048, dde13551) must not be staged",
       "validation": {
         "state": "not_validated",
         "experiments": [],
@@ -552,6 +572,70 @@
           "sha256": "3033377b23a9e7a37cf386d815520987e21fdb3efa585666c440b2fb58f188b7"
         }
       ]
+    },
+    "driver_applebcmbt_0013": {
+      "component": "AppleBcmBt",
+      "version": "0.0.13.0",
+      "status": "available",
+      "purpose": "Bluetooth BCM4378 fn1, pairing candidate (B7). Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleBcmBt 0.0.13.0, commit 4d2145d71556, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71 (UNSIGNED as built; the bench signs with 35F48BAE)",
+      "hardware_validation": "none yet (pairing candidate); needs the Wi-Fi Mu",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off",
+        "note": "pairing candidate"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/AppleBcmBt.inf",
+          "sha256": "8d50ff2d307615db757897b78173e5178db2c45ced573eefc59c521e2c5bc73d"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/AppleBcmBt.sys",
+          "sha256": "f065b4a0fdde16cce590f6c02f926f58d10d164ea871305d67dba392b5cc9d07"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/applebcmbt.cat",
+          "sha256": "6579172074dfd7e38d3d1ba53c98ed3a0c9cf88e3a3598adf4619764b616a6f9"
+        }
+      ]
+    },
+    "driver_applesmc_0108": {
+      "component": "AppleSmc",
+      "version": "0.1.0.8",
+      "status": "available",
+      "purpose": "Power/battery via SMC. Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleSmc 0.1.0.8 (commit 4e3cbc95), drv-power-pkg-PWR-SMC-0.1.0.8 in the power line's worktree (driver-power-934be9)",
+      "hardware_validation": "none: SMC endpoint not live at Running proxy (EXP2607); RTKit wake is an open user decision; needs Mu MUSMC001/MUINT001",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [
+          "EXP2607"
+        ],
+        "default": "off",
+        "note": "no hardware run of the driver"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.8/AppleSmc.inf",
+          "sha256": "f476c17aa820d3384e1bb12f77cca4b2481e4448773dcc7471341a53f69def6a"
+        },
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.8/AppleSmc.sys",
+          "sha256": "b53985ff951f7429a7a60cb090070c86f86cc842172c4ab6c76af4ef5cbcc0bb"
+        },
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.8/AppleSmc.cat",
+          "sha256": "b93f1bfaa61de0c1a93578defd1f385130b407e03a4825fc4ee59a4a6fe9945f"
+        }
+      ]
     }
   },
   "bench_standard": {
@@ -564,7 +648,7 @@
     "excluded": "Wi-Fi/Bluetooth (in development)"
   },
   "not_to_be_staged": {
-    "source": "architect 2026-11-17 (GPU_CURRENT_STATE UPDATE 2026-11-17T11:13:53Z on 29caa8a25; BENCH-QUEUE notes 10:45Z/11:10Z): superseded after cross-review",
+    "source": "architect 2026-11-17 (GPU_CURRENT_STATE UPDATE 2026-11-17T11:13:53Z on 29caa8a25; BENCH-QUEUE notes 10:45Z/11:10Z): superseded after cross-review; update 2026-11-17 ~11:30Z: webcam b143e08e superseded by fccc1c07, AppleSmc 0.1.0.7 by 0.1.0.8",
     "rules": [
       {
         "component": "AppleAudio",
@@ -575,9 +659,10 @@
         "component": "AppleSmc",
         "versions": [
           "0.1.0.5",
-          "0.1.0.6"
+          "0.1.0.6",
+          "0.1.0.7"
         ],
-        "reason": "cross-review defects"
+        "reason": "cross-review defects (0.1.0.7 superseded by 0.1.0.8)"
       },
       {
         "component": "AppleBcmBt",
@@ -587,12 +672,13 @@
       {
         "component": "AppleIsp",
         "tags": [
+          "b143e08e",
+          "2a72392f",
           "37ad361a",
           "ebf05048",
-          "dde13551",
-          "2a72392f"
+          "dde13551"
         ],
-        "reason": "webcam builds before b143e08e"
+        "reason": "webcam builds before fccc1c07"
       },
       {
         "tag": "B3-09949850",
