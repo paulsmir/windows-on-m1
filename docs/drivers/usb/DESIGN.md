@@ -616,6 +616,78 @@ plan → mailbox; mailbox trap via `hv_map_hook` on a 16 KiB page; virtual SPI i
 the mailbox line; executor driving `hv_mmio_seq` recordings per step), and the choice of
 mailbox IPA and GSIV in the m1n1 launch contract.
 
+## 9e. Hot-plug end to end, offline (2026-11-17)
+
+Chain for stage P4/P5 (EL2-managed, `DRIVER_PRESENT = 0`), each arrow a tested interface:
+
+1. Port controller event: AP GPIO 106 (level low) or the non-blocking poll → `hv_i2c_async`
+   reads `INT_EVENT1`, clears it, reads STATUS / DATA_STATUS / POWER_STATUS (one transfer per
+   tick) → snapshot.
+2. `hv_usb_port_on_reading` publishes the raw words (`PC_STATUS` 0x20, `PC_DATA` 0x24,
+   `PC_POWER` 0x28, latched `INT_EVENTS` 0x38) and feeds the policy; a host change first sets
+   `PORT_STATE = NONE` (release request), a new partner waits for the 500 ms debounce.
+3. Mailbox page (provisional IPA `0x300020000`, port K at `+K*0x100`) raises its level line
+   (GSIV 961) while `EVENT_SEQ != ACK_SEQ`.
+4. AppleTypeCPort ISR claims (`atc_isr_claim`), writes `ACK_SEQ`, DPC maps `PORT_STATE` to
+   `UrsReportHardwareEvent(PortTypeDfp | Detach)` and decodes the partner
+   (`atc_decode_partner`: attach, orientation, data role, DP pin, HPD) for logging/UCM.
+5. UrsCx creates or removes `URS\APPL0007&HOST` (inbox usbxhci) and calls
+   `EvtUrsSetRole(Host | None)` → `GUEST_ROLE` 1 / 0; 1 → 0 releases the host to EL2, which
+   then runs XHCI_UNMAP, XHCI_HALT, DWC3 exit, reset, PHY off.
+
+`drivers/apple-typec/tests/hotplug_e2e_test.c` runs this chain with the real m1n1 glue
+(`usb/port-dev`) and the real driver decisions plus a UrsCx model: boot adoption of a pin-D
+dock (reason 4), unplug, USB2 hub hot plug, flipped replug with a latched plug event,
+DP-only sink and host partner (no host child), a hung guest (forced teardown only after
+`HV_TYPEC_GUEST_RELEASE_TIMEOUT_MS`, halt before PHY off), DP entry under a running host.
+Invariant after every step: the guest host child exists only while the xHCI window is mapped
+(relaxed only after a forced teardown).
+
+Finding (fixed, m1n1 `8e77541b`): `hv_typec_xhci_guest_visible()` is a policy state — true as
+soon as a bring-up is planned (before DWC3 is up), false as soon as a teardown starts (while
+the guest still runs xHCI on the mapped window).  The stage-2 integration must use
+`hv_usb_port_xhci_mapped()`, which follows executed XHCI_MAP / XHCI_UNMAP steps.
+
+Gaps that remain by design of P4 (recorded, not hidden):
+* DP alt mode in EL2-managed mode: no alt-mode policy yet; a dock entering DP after attach
+  keeps the USB2 host (no USB cycle) and the guest only *sees* DP entry + HPD.  Runtime DP
+  needs P6 (alt-mode policy → `PHY_PLAN` → executor; the atcphy recording from TBX `b2fe32eb`
+  plus the `hv_mmio_seq` adapter).  Cold-plug DP is preserved by the reason-4 adoption.
+* Pin change C/E ↔ D or USB3 ↔ USB3+DP needs a PHY mode change, which the executor refuses
+  while xHCI is mapped: every such change costs one guest release/attach of the hub.
+* Forced teardown leaves a stale host child until the guest acknowledges: usbxhci sees a
+  RAZ/WI window (no escape; device-removal latency only).
+
+UcmCx vs own driver (Microsoft Learn, read 2026-11-17: "Developing Windows drivers for USB
+Type-C connectors", "Bring up a USB Type-C connector", "USB dual-role driver stack
+architecture"; WDK 26100 headers): the documented models are UCSI (`UcmUcsiCx` + ACPI
+client), `UcmTcpciCx` (Windows runs the PD state machine on a TCPCI port controller), a
+`UcmCx` client (the hardware/firmware runs PD), and URS (`UrsCx`) for the role switch.
+Here the HPM firmware runs PD and alt-mode, and m1n1 owns it, so neither UCSI nor
+`UcmTcpciCx` applies.  `UcmCx` offers attach/detach with partner type, data/power
+direction, PD and charging state — no alternate-mode or orientation API — and is used by the
+OS for policy and the slow-charger notification.  The xHCI lifetime is URS's job.
+Decision (unchanged from 4.1, now source-backed): **P4/P5 = UrsCx client only**;
+`UcmCx` is a later, optional addition for Settings/charging (P7), as a separate connector
+object in the same package once it is known whether one device may be both clients
+(UNKNOWN 10).  The docs say UCM notifies URS on desktop "optionally"; this driver reports
+URS hardware events itself (`UrsSetHardwareEventSupport(TRUE)`), so the two paths do not
+depend on each other.
+
+Registry check of IPA `0x300020000` / GSIV 961 (provisional, `.local/handoff/IPA-GSIV-REGISTRY.md`):
+* m1n1 bench line `54c329a4` (= bench image `6a9c2435` source): the only synthetic IPA windows
+  are `0x300000000` (+0x1000, AGX power broker), `0x300010000` (+16 KiB, ANS broker),
+  `0x300040000` and `0x300044000` (+16 KiB each, CPPC); `0x300020000..0x300023fff` is unused.
+* vGIC (`hv_vgic.c:1767`): `GICD_TYPER.ITLinesNumber = 31` → SPIs 32–1019; 961 is a valid SPI.
+  Physical AIC interrupts without a route are forwarded with vINTID = AIC number
+  (`hv_irq_route_resolve_incoming`): no J313 ADT node lists an interrupt in 940–970
+  (ADT WBT000d), so 961 cannot collide with a forwarded hardware line on J313.
+  `hv_irq_route_register` accepts 961 for a synthetic route.
+* Mu (`mu/Platform`, `mu/Silicon`): no `0x300020000` and no 961/`0x3C1`; the only `0x3000xxxxx`
+  addresses in those sources are the AGX broker page `0x300000000..0x300000fff`.
+* Verdict: the reservation holds on the bench sources; re-check on the image actually staged
+  for P4 (portability note: on other SoCs the forwarded AIC range must be re-checked, see 10).
+
 ## 10. PORTABILITY (operator requirement 2026-11-13: M2, M3, M4, M5)
 
 Rule applied to everything new and to existing code when touched: no machine or SoC
@@ -647,6 +719,14 @@ Code status against the rule (2026-11-13):
   step P3): m1n1 `hv_vgic.c` `J313_XHCI1_BASE`, `J313_DART_USB1_*`, AIC 857 route; Mu
   `DSDT.asl` static `XHC1` (replaced by generated `URS1` per port in P4); m1n1 `usb.c`
   `usb_phy_bringup` magic ATC writes (replaced by the per-generation PHY backend).
+
+Mailbox location and interrupt: never constants in the driver or the policy — the guest
+learns them from `_CRS` (generated by `gen_usb_acpi.py` from launch-contract parameters),
+m1n1 from its launch contract.  A synthetic GSIV must not equal any AIC number the vGIC
+forwards with identity on that SoC (check the machine's ADT interrupt list, as done for
+J313 in 9e).  Port-controller decoding (`hv_tipd_dp_pin`, `atc_decode_partner`) follows the
+tipd register model shared by CD321x and SN201202x; a new controller family gets its own
+decoder behind the same snapshot fields.
 
 New-SoC checklist: capture its ADT → `usb_contract.py extract` → add
 `tests/fixtures/<machine>-usb-contract.json` and its expectations → add a port-controller

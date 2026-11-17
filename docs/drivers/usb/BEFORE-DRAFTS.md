@@ -200,3 +200,89 @@ WHY THIS HYPOTHESIS:
   hook) and no Windows access; a guest read of `0x502f00100` returns 0.
 - Failure: Mu or Windows USB breaks (identifies a page the guest legitimately
   needs: shrink the list and record it), any EL2 exception.
+
+---
+
+## Run order after U1b (2026-11-17, one variable each)
+
+Every stage below is built on the image the previous stage accepted (not on
+`usb/typec-dma-policy`, the old base named in the U2/U3 sheets above: those sheets are
+rebased onto the U1b image when staged; their hypotheses and checkpoints are unchanged).
+Each image is proven equal to its parent except for its flag/objects by the same
+flag-off bit-identity check used for U1b.
+
+| # | Stage | Single variable vs the previous accepted image | Stageable now? |
+|---|---|---|---|
+| 1 | U1b | non-blocking observer (`USB_TYPEC_OBSERVE=1`) | yes (image `c98b334c`) |
+| 2 | U2 | strict DART window, log mode | needs a rebase of the DMA-policy hook onto the U1b tree + build |
+| 3 | U3 | RAZ/WI deny hooks + DART lock + AP GPIO filter | after U2; deny list from `usb_contract.py deny --port 1` |
+| 4 | USB-P3 | EL2 executor brings port 2 up at boot instead of `usb_phy_bringup` | no: needs the `hv_usb_port` integration (mailbox trap page, vSPI, executor over `hv_mmio_seq`) and the atcphy recording adapter |
+| 5 | USB-U4 | Mu FD `URS1` + `AppleTypeCPort.sys` (inseparable pair) | no: needs 4, the INF host-child line, signing, the Mu FD build |
+| 6 | USB-U5 | none (operator replug test) | after 5; needs the operator and the dock |
+| 7 | USB-U5b | `DRIVER_PRESENT = 1` (guest takes the policy) | no: the driver's guest-managed mode (PHY requests, plan answers) is not written; after 6 |
+| 8 | P6 (TBX + USB) | runtime DP alt mode | after 7 and TBX's alt-mode policy |
+
+## USB-P3 — EL2 Type-C executor brings the guest port up at boot
+
+WHY THIS HYPOTHESIS:
+1. The one-shot `usb_phy_bringup` (m1n1 `usb.c`) brings port 2 up once and never again
+   (USB-D2): no later attach can work without an EL2 owner of the bring-up.
+2. `hv_usb_port` + `hv_usb_dwc3_seq` + `hv_mmio_seq` reproduce the same order (PHY on,
+   USB2 host mode, DWC3 reset deassert, core init, xHCI map) and the end-to-end host test
+   (`drivers/apple-typec/tests/hotplug_e2e_test.c`) shows the guest window is mapped only
+   after the last hardware step.
+3. The bench's static `XHC1` (Mu) only needs the window and AIC 857 to be live at
+   `ExitBootServices`; whether EL2 or `usb_phy_bringup` made it live is invisible to it.
+
+- Hypothesis: replacing the one-shot bring-up by the executor's boot plan (reason 4 for an
+  attached hub, `hv_usb_port_adopt_boot`) leaves Mu and Windows USB identical.
+- Single variable: the executor at boot (flag `USB_TYPEC_EXECUTOR=1`); no mailbox page,
+  no vSPI, no guest-visible change; static `XHC1` kept; observer as in U1b.
+- Expected: boot log shows one boot plan `phy-on .. xhci-map` with step times, every step
+  under the runtime budget (9b); `hv_usb_port_xhci_mapped` = 1 before the Mu `XHC1`
+  start; input + SSH + CS/GM gates as the U1b control.
+- Failure: any step timeout or FAULT state; Mu or Windows USB missing; gate miss.
+- Recovery: the U1b image (or the bench pair); Mu unchanged.
+
+## USB-U4 — URS1 + AppleTypeCPort (EL2-managed)
+
+WHY THIS HYPOTHESIS:
+1. The UrsCx model in `hotplug_e2e_test.c` creates the host child exactly once at boot
+   adoption and maps the EL2 `PORT_STATE` to `PortTypeDfp`/`Detach` without races.
+2. `AppleTypeCPort.sys` builds clean (builder 2026-11-17, `.sys` sha256 `955a2cd0…`).
+3. Microsoft's model puts the xHCI lifetime in URS (Learn pages read 2026-11-17, DESIGN 9e).
+
+- Hypothesis: a URS parent with a driver-reported DFP gives the same usbxhci stack as the
+  static `XHC1`, with input and SSH unchanged.
+- Single variable: the inseparable pair Mu FD (`XHC1` → generated `URS1`, mailbox `_CRS`
+  IPA `0x300020000` + K·0x100, GSIV 961) + the signed `AppleTypeCPort` package; m1n1 =
+  accepted P3 image + mailbox page + vSPI (built as one image with P3's flag on).
+- Expected: `ACPI\APPL0007\1` started by AppleTypeCPort, `URS\APPL0007&HOST` started by
+  usbxhci, `GUEST_ROLE` = 1 in the EL2 log, hub input + SSH alive, gates as P3.
+- Failure: Code 10/28/31 on either devnode; `GUEST_ROLE` never 1; input or SSH lost.
+- Recovery: the known-good Mu FD + P3 m1n1; PnP removal of the package (`pnputil /delete-driver
+  <oem> /uninstall`) from the recovery guest.
+
+## USB-U5 — hot-plug cycles (no new code)
+
+WHY THIS HYPOTHESIS:
+1. The end-to-end test passes unplug → release → teardown → debounce → bring-up →
+   re-attach, latched plug events and flipped replugs.
+2. U4 shows the URS pair at boot.
+
+- Hypothesis: 20 cycles hub ↔ USB stick on port 2 enumerate every time without reboot.
+- Single variable: none (operator replug); observation through the m1n1 log on the proxy port.
+- Expected: per cycle one release (`GUEST_ROLE` 1→0) before XHCI_UNMAP, zero forced
+  teardowns, the stick and then the hub enumerate, SSH back within 60 s.
+- Failure: a forced teardown (guest did not release within 2000 ms), a FAULT, a cycle
+  without enumeration.
+- Recovery: reboot through the proxy into the U4 pair or the known-good pair.
+
+## USB-U5b — guest-managed policy
+
+- WHY THIS HYPOTHESIS: U5 passes with EL2 policy; the guest-request path is host-tested
+  (`hv_usb_port_test`, refusal codes 0–8).
+- Single variable: AppleTypeCPort writes `DRIVER_PRESENT = 1` (registry switch, default 0).
+- Expected: U5 repeated with identical results; EL2 log shows guest requests, zero refusals.
+- Failure: any refusal, any difference from U5.
+- Recovery: switch to 0 (EL2 policy) without reinstalling.
