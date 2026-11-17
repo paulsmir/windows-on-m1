@@ -27,6 +27,7 @@
     <ClCompile Include="src\headphone.c" />
     <ClCompile Include="src\circuit.c" />
     <ClCompile Include="..\common\src\apple_audio_hw.c" />
+    <ClCompile Include="..\common\src\apple_audio_i2c.c" />
     <ClCompile Include="..\common\src\apple_audio_codecs.c" />
     <ClCompile Include="..\common\src\apple_audio_machine.c" />
     <ClCompile Include="..\common\src\apple_audio_stream_fsm.c" />
@@ -41,6 +42,7 @@
     <ClInclude Include="include\apple_audio_device.h" />
     <ClInclude Include="..\common\include\apple_audio_machine.h" />
     <ClInclude Include="..\common\include\apple_audio_hw.h" />
+    <ClInclude Include="..\common\include\apple_audio_i2c.h" />
     <ClInclude Include="..\common\include\apple_audio_codecs.h" />
   </ItemGroup>
   <ItemGroup>
