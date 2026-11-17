@@ -129,16 +129,17 @@ Facts from the source (device.c, acpi.c, vhf_lamparray.c):
 | MMIO mapped/unmapped in pairs | `MmMapIoSpaceEx` in PrepareHardware, `MmUnmapIoSpace` in ReleaseHardware | ok |
 | Callbacks unregistered before context goes away | registered in `EvtDeviceSelfManagedIoInit`; `WdfTimerStop(IdleTimer, TRUE)` and `PoUnregisterPowerSettingCallback` in `EvtDeviceSelfManagedIoCleanup` | ok |
 | Registry writes at PASSIVE | persistence in a `WdfWorkItem`; final-exit receipt in D0Exit (PASSIVE) with `ZwFlushKey` | ok |
-| VHF callbacks at ≤ DISPATCH | `vhf_lamparray.c` uses only the spin lock and `WdfDeviceStopIdle(FALSE)` (non-blocking form) | ok by WDK contract; SDV not run (DESIGN.md unknown 7) |
+| VHF callbacks at ≤ DISPATCH | `vhf_lamparray.c` uses only the spin lock and `WdfDeviceStopIdle(FALSE)` (non-blocking form) | ok by WDK contract (IRQL-AUDIT.md finding 5) |
 | Code Analysis | `RunCodeAnalysis=true`, /W4 /WX; builder 0 warnings on every package | ok |
-| SDV / CodeQL | not run on the builder | gap: run Static Driver Verifier or the CodeQL driver queries (whichever the pinned WDK 26100 supports; not checked) on the builder before the verifier boot; offline |
+| SDV / CodeQL | SDV is not in WDK 26100 ("no longer included … not compatible with VS2022"); CodeQL is not installed on the builder | replaced by the manual audit `IRQL-AUDIT.md` (2026-11-17): fixes d34245a9 (power-reference race), 09949850 (AppleInput F2/F10/Code Analysis); open: AppleInput F8/F11, decided by parts D/E |
 | KMDF verifier keys | `Services\AppleKbdBacklight\Parameters\Wdf`: VerifierOn=1, VerboseOn=1, VerifyDownLevel=1, **DbgBreakOnError=0** (no debugger attached) | in run sheet part E |
 | Crash evidence | a 0xC4/0x10D needs the m1n1 bugcheck print for the guest kernel (`m1n1-bugcheck-rva-pinned`); without it only "bugchecked" | precondition |
 | Flags | `/standard` (0x209BB) first pass; `/faults` low-resources simulation as a separate later pass | sheet part E |
 
 Readiness:
 - Ready for a verifier boot once the user says yes.
-- One offline gap is worth closing first: an SDV run on the builder.
+- The offline gap is closed by the manual audit (IRQL-AUDIT.md). For the verifier boot, use the race-fixed
+  packages: backlight PREF-d34245a9-signed and AppleInput B3-release-09949850.
 
 ## PORTABILITY
 
