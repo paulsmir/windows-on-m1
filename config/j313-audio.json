@@ -119,6 +119,7 @@
     "bclk_ratio": 256,
     "slot_width": 32,
     "amp_gain_cap_step": 10,
+    "amp_slots_source": "rx_slot: macaudio.c gives the i-th codec of the speaker link the i-th set bit of the link TDM mask (DT order left, right) -> TAS2770 TDM_CFG3 left 0x00, right 0x11 (DESIGN.md 2.4); imon/vmon: DT ti,imon-slot-no / ti,vmon-slot-no",
     "sdz_ap_gpio": 181,
     "irq_ap_gpio": 182,
     "amps": [
@@ -127,14 +128,16 @@
         "i2c_bus": "i2c1",
         "addr": "0x31",
         "imon_slot": 0,
-        "vmon_slot": 2
+        "vmon_slot": 2,
+        "rx_slot": 0
       },
       {
         "name": "Right",
         "i2c_bus": "i2c3",
         "addr": "0x34",
         "imon_slot": 4,
-        "vmon_slot": 6
+        "vmon_slot": 6,
+        "rx_slot": 1
       }
     ],
     "protection": {

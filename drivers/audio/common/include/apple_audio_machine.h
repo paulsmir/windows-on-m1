@@ -103,10 +103,20 @@ struct aa_codec_desc {
  * clamped to the machine ceiling; never above 0 dB. */
 int32_t AaHpTargetDb(int32_t user_cdb, int32_t ceiling_db);
 
+#define AA_MAX_AMPS 2u
+
+/* Per-amplifier TDM wiring of the speaker link (machine table: speakers.amps[]). */
+struct aa_amp_link {
+    uint8_t rx_slot;      /* playback slot (TAS2770 TDM_CFG3) */
+    uint8_t vsense_slot;  /* V sense TX slot (8-bit units) */
+    uint8_t isense_slot;  /* I sense TX slot */
+};
+
 struct aa_amp_desc {
     enum aa_amp_kind kind;
     uint8_t count;
     uint8_t amp_gain_cap_step;
+    struct aa_amp_link link[AA_MAX_AMPS];
 };
 
 struct aa_machine {

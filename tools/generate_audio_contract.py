@@ -78,6 +78,12 @@ def load_contract(path):
         raise ValueError(f"{path}: headphone ceiling hp_max_db must be -63..0 dB with a source note")
     if not hp.get("hsbias_timing_source"):
         raise ValueError(f"{path}: headset timing needs a source note (value origin or NOT FROM SOURCE reason)")
+    if not 1 <= len(spk["amps"]) <= 2 or not spk.get("amp_slots_source"):
+        raise ValueError(f"{path}: 1-2 amplifiers with a slot source note")
+    for a in spk["amps"]:
+        if not (0 <= a["rx_slot"] <= 15 and 0 <= a["vmon_slot"] <= 63 and 0 <= a["imon_slot"] <= 63) \
+                or a["vmon_slot"] == a["imon_slot"]:
+            raise ValueError(f"{path}: amp {a['name']} slots out of range")
     prot = spk["protection"]
     if len(prot["speakers"]) != len(spk["amps"]):
         raise ValueError(f"{path}: one protection entry per amplifier")
@@ -161,7 +167,8 @@ def render_c(contracts):
                 f"    {{1u, {spk['fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, 0u, 0u, "
                 f"{spk['bclk_ratio'] // spk['slot_width']}u, {spk['slot_width']}u, "
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",
-                f"    {{{AMPS[spk['amp']]}, {len(spk['amps'])}u, {spk['amp_gain_cap_step']}u}},",
+                f"    {{{AMPS[spk['amp']]}, {len(spk['amps'])}u, {spk['amp_gain_cap_step']}u, {{"
+                + ", ".join(f"{{{a['rx_slot']}u, {a['vmon_slot']}u, {a['imon_slot']}u}}" for a in spk["amps"]) + "}},",
                 f"    &g_prot_{mid},",
                 "    0u, /* speakers_enabled: never set by the generator */",
                 f"    0x{_int(c['dma']['window_bytes']):x}u,",

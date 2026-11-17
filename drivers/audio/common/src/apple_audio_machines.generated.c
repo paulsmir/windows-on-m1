@@ -24,7 +24,7 @@ static const struct aa_machine g_machine_j313 = {
     {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},
     {AA_CODEC_CS42L83, 0x48u, 100000u, 500u, 1u, 250u, 500u, -20},
     {1u, 1u, 0x3u, 0u, 0u, 8u, 32u, 256u, 24576000u},
-    {AA_AMP_TAS2770, 2u, 10u},
+    {AA_AMP_TAS2770, 2u, 10u, {{0u, 2u, 0u}, {1u, 6u, 4u}}},
     &g_prot_j313,
     0u, /* speakers_enabled: never set by the generator */
     0x100000u,

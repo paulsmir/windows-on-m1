@@ -616,23 +616,12 @@ static const struct aa_op *FindAmp(const struct aa_plan *p, uint8_t amp, uint32_
     return NULL;
 }
 
-/* Every amp write in a plan respects the supervisor invariants. */
-static void CheckPlanInvariants(const struct ss_ctx *ss, const struct aa_plan *p)
+static struct aa_spk_act Act(uint8_t kind, uint8_t arg)
 {
-    uint32_t i;
-    for (i = 0; i < p->count; i++) {
-        const struct aa_op *op = &p->ops[i];
-        if (op->block != AA_BLOCK_AMP)
-            continue;
-        if (op->offset == TAS2770_REG_PLAY_CFG2) {
-            uint32_t allowed = SpAmpDvcReg(&ss->prot, ss->amp, ss->user_gain_cdb);
-            CHECK(op->value == allowed || op->value == ss->amp->dvc_lock_floor);
-        }
-        if (op->offset == TAS2770_REG_PWR_CTRL && (op->value & TAS2770_PWR_CTRL_MASK) == TAS2770_PWR_CTRL_ACTIVE)
-            CHECK(ss->state == SS_RUNNING && ss->prot.state != SP_STATE_FAULT);
-        if (op->offset == TAS2770_REG_PLAY_CFG0)
-            CHECK(op->value <= 10u);
-    }
+    struct aa_spk_act a;
+    a.kind = kind;
+    a.arg = arg;
+    return a;
 }
 
 static void TestSpeakerPath(void)
@@ -643,8 +632,7 @@ static void TestSpeakerPath(void)
     struct ss_ctx ss;
     const struct aa_op *op;
     uint64_t now = MS(5000), pt = (uint64_t)BLOCK * 10000000ull / 48000u;
-    uint32_t i, first_dvc = 99, first_mode = 99;
-    int b;
+    uint32_t i;
 
     /* Amp bring-up: J313 left/right per the DT (imon 0/4, vmon 2/6), capped gain. */
     CHECK(Tas2770PlanInit(&left, 0, &plan) == 0);
@@ -656,14 +644,11 @@ static void TestSpeakerPath(void)
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG2)) && op->value == 0x1eu);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG0)) && op->value == 0x06u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG4)) && op->mask == 0x30u && op->value == 0x20u);
-    for (i = 0; i < plan.count; i++) {
-        if (plan.ops[i].offset == TAS2770_REG_PLAY_CFG2 && first_dvc == 99) first_dvc = i;
-        if (plan.ops[i].offset == TAS2770_REG_PWR_CTRL) {
+    for (i = 0; i < plan.count; i++)
+        if (plan.ops[i].offset == TAS2770_REG_PWR_CTRL)
             CHECK(plan.ops[i].value == TAS2770_PWR_CTRL_SHUTDOWN); /* init never leaves shutdown */
-            if (first_mode == 99) first_mode = i;
-        }
-    }
-    CHECK(FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG2)->value == 0xc8u);
+    /* Stage 3: SpAmpDvcReg is the only writer of the digital volume; init does not touch it. */
+    CHECK(FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG2) == NULL);
     CHECK(Tas2770PlanInit(&right, 1, &plan) == 0);
     CHECK((op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG3)) && op->value == 0x11u);
     CHECK((op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG5)) && op->value == 0x46u);
@@ -672,57 +657,56 @@ static void TestSpeakerPath(void)
     CHECK(Tas2770PlanInit(&right, 1, &plan) != 0);
     CHECK(Tas2770LatchedFault(0x01, 0) && Tas2770LatchedFault(0, 0x02) && !Tas2770LatchedFault(0x80, 0x01));
 
-    /* Supervisor: locked at start, opens only on sense, watchdog re-locks. */
-    CHECK(SsInit(&ss, m, 1) == SS_OFF && ss.amp_count == 2);
-    CHECK(SsSetUserVolume(&ss, -2000, &plan) == 0 && plan.count == 0);
-    CHECK(SsStart(&ss, now, &plan) == 0);
-    CheckPlanInvariants(&ss, &plan);
-    CHECK(plan.ops[0].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[0].value == 0xc8u);
-    CHECK(plan.ops[1].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[1].unit == 1);
-    CHECK(plan.ops[2].offset == TAS2770_REG_PWR_CTRL && plan.ops[2].value == TAS2770_PWR_CTRL_ACTIVE);
+    /* Executor: the machine table's amp links produce the same init plans. */
+    CHECK(SsPrepare(&ss, m, 1, 1) == 0 && ss.model.enabled && !ss.model.fault && ss.amp_count == 2);
+    CHECK(ss.cfg[0].rx_slot == 0 && ss.cfg[0].vsense_slot == 2 && ss.cfg[0].isense_slot == 0);
+    CHECK(ss.cfg[1].rx_slot == 1 && ss.cfg[1].vsense_slot == 6 && ss.cfg[1].isense_slot == 4);
+    CHECK(SsAmpInitPlan(&ss, 1, &plan) == 0 && (op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG3)) && op->value == 0x11u);
+    CHECK(SsAmpInitPlan(&ss, 2, &plan) != 0);
+    /* AMP_DVC: both amps, value from SpAmpDvcReg; the floor even when asked to open while LOCKED. */
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) == 0 && plan.count == 2);
+    CHECK(plan.ops[0].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[0].value == 0xc8u && plan.ops[1].unit == 1);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 0xc8u);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_ACTIVE, 0), &plan) == 0 && plan.count == 2 &&
+          plan.ops[0].value == TAS2770_PWR_CTRL_ACTIVE);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_SHUTDOWN, 0), &plan) == 0 && plan.ops[1].value == TAS2770_PWR_CTRL_SHUTDOWN);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_SDZ_LOW, 0), &plan) != 0); /* not an amp action */
+    /* Sense mirror: PROTECTED counts as fresh only for a block after the last AMP_ACTIVE. */
+    SsActionDone(&ss, Act(AA_SA_FSM_PREPARE, 0), 1, now, 0);
+    SsActionDone(&ss, Act(AA_SA_SENSE_START, 0), 1, now, 0);
     FillSense(0, 0);
-    for (b = 0; b < 3; b++) {
-        now += pt;
-        CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0);
-        CheckPlanInvariants(&ss, &plan);
-        if (b == 0)
-            CHECK(plan.count == 2 && plan.ops[0].value == 40u); /* -20 dB once protected */
-        else
-            CHECK(plan.count == 0); /* unchanged -> no traffic */
-    }
-    CHECK(SsTick(&ss, now + MS(300), &plan) == 0);
-    CheckPlanInvariants(&ss, &plan);
-    CHECK(plan.count == 2 && plan.ops[0].value == 0xc8u); /* watchdog lock */
+    now += pt;
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1) == SS_NO_EVENT); /* PROTECTED, amps not active */
+    CHECK(ss.prot.state == SP_STATE_PROTECTED);
+    ss.model.sdz = 1; /* glue-level preconditions for ACTIVE are the model's business (spk model test) */
+    SsActionDone(&ss, Act(AA_SA_AMP_ACTIVE, 0), 1, now, 1);
+    now += pt;
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 1) == SS_NO_EVENT); /* captured before ACTIVE */
+    now += pt;
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 2) == SS_NO_EVENT); /* may hold pre-ACTIVE samples */
+    now += pt;
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 3) == AA_SE_SENSE_FRESH);
+    CHECK(SsSetUserVolume(&ss, -2000) == AA_SE_USER_VOLUME);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 40u); /* -20 dB */
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) == 0 && plan.ops[0].value == 0xc8u);
+    CHECK(SsTick(&ss, now + MS(300)) == AA_SE_SENSE_LOCKED); /* watchdog */
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 0xc8u);
+    /* Latched amp fault: protection FAULT, no volume plan at all. */
+    CHECK(SsAmpLatched(&ss, 1, 0x01, 0) == AA_SE_PROT_FAULT && ss.prot.state == SP_STATE_FAULT);
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) != 0);
+    CHECK(SsAmpLatched(&ss, 1, 0x80, 0) == SS_NO_EVENT);
 
-    /* Overload -> latched fault: both amps shut down, SDZ low requested, no restart. */
-    FillSense(8192, 8192);
-    for (b = 0; b < 2000 && ss.state != SS_FAULT; b++) {
-        now += pt;
-        CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0);
-        CheckPlanInvariants(&ss, &plan);
-    }
-    CHECK(ss.state == SS_FAULT && ss.sdz_low_requested);
-    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PWR_CTRL)) && op->value == TAS2770_PWR_CTRL_SHUTDOWN);
-    CHECK((op = FindAmp(&plan, 1, TAS2770_REG_PWR_CTRL)) && op->value == TAS2770_PWR_CTRL_SHUTDOWN);
-    CHECK(SsStart(&ss, now, &plan) != 0 && plan.count == 0);
-    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, &plan) == 0 && plan.count == 0);
-
-    /* Amp latched OTE -> same shutdown path. */
-    CHECK(SsInit(&ss, m, 1) == SS_OFF && SsStart(&ss, now, &plan) == 0);
-    CHECK(SsAmpLatched(&ss, 1, 0x01, 0, &plan) == 0 && ss.state == SS_FAULT && plan.count == 2);
-    CheckPlanInvariants(&ss, &plan);
-
-    /* Stop: floor + shutdown, state OFF; no fault. */
-    CHECK(SsInit(&ss, m, 0) == SS_OFF && SsStart(&ss, now, &plan) == 0);
-    CHECK(SsStop(&ss, now, &plan) == 0 && ss.state == SS_OFF && plan.count == 4);
-    CHECK(plan.ops[0].value == 0xc8u && plan.ops[1].value == TAS2770_PWR_CTRL_SHUTDOWN);
-
-    /* Missing protection -> fail closed. */
+    /* Switch off: model disabled, no fault. */
+    CHECK(SsPrepare(&ss, m, 0, 1) == 0 && !ss.model.enabled && !ss.model.fault);
+    CHECK(SsSenseBlock(&ss, g_frames, BLOCK, 48000u, now, 9) == SS_NO_EVENT);
+    /* Missing protection -> fault latched at PrepareHardware when enabled. */
     {
         struct aa_machine bad = *m;
         bad.protection = NULL;
-        CHECK(SsInit(&ss, &bad, 1) == SS_FAULT && ss.sdz_low_requested);
-        CHECK(SsStart(&ss, now, &plan) != 0);
+        CHECK(SsPrepare(&ss, &bad, 1, 1) == 0 && ss.model.fault && ss.prot.state == SP_STATE_FAULT);
+        bad = *m;
+        bad.amps.count = 1; /* protection lists two speakers */
+        CHECK(SsPrepare(&ss, &bad, 1, 1) == 0 && ss.model.fault);
     }
 }
 

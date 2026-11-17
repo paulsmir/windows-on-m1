@@ -292,7 +292,9 @@ int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_p
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PAGE, 0xffu, 0);
     /* Shutdown, sense powered (sense power changes need a trip through shutdown). */
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PWR_CTRL, 0x0fu, TAS2770_PWR_CTRL_SHUTDOWN);
-    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
+    /* No digital-volume write here: after the software reset the register is at the part's
+     * default; the speaker model writes the floor next (AMP_DVC, value from SpAmpDvcReg, the
+     * only writer) and keeps the amp in shutdown until then. */
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PLAY_CFG0, 0x1fu,
                  Tas2770AmpGainReg(cfg->gain_step, cfg->gain_cap));
     /* I2S + IB_IF: RX on falling edge, start slot 1; FPOL rising; 32-bit words/slots;

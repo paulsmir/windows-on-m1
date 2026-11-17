@@ -252,8 +252,10 @@ struct tas2770_link_cfg {
 /*
  * Amp bring-up after SDZ high: page/book 0, software reset, shutdown with
  * V/I sense powered, TDM format for the Apple link (I2S, IB_IF, 32-bit slots,
- * ASI1 = Left, idle-zero SDOUT), sense slots, capped amp gain, digital volume
- * at the lock floor.  Never leaves shutdown.
+ * ASI1 = Left, idle-zero SDOUT), sense slots, capped amp gain.  Never leaves
+ * shutdown and never writes the digital volume: the reset leaves it at the
+ * part's default and the speaker model's AMP_DVC (SpAmpDvcReg) writes the floor
+ * before anything can make the amp ACTIVE.
  */
 int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_plan *plan);
 /* PWR_CTRL mode bits only (ACTIVE / MUTE / SHUTDOWN), sense stays powered. */
