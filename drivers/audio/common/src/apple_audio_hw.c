@@ -544,6 +544,90 @@ uint64_t AaRtPositionFrames(uint64_t completed, uint32_t packet_bytes, uint32_t 
     return frame_bytes ? completed * (packet_bytes / frame_bytes) : 0;
 }
 
+void AaRtPosReset(struct aa_rt_pos_state *s)
+{
+    if (s) {
+        s->last_bytes = 0;
+        s->rejects = 0;
+        s->back = 0;
+        s->disabled = 0;
+        s->hold = 0;
+    }
+}
+
+void AaRtPosRestart(struct aa_rt_pos_state *s)
+{
+    if (s)
+        s->hold = 1;
+}
+
+int AaAdmacRingOccupied(uint32_t ring)
+{
+    uint32_t wr = ring & AA_ADMAC_RING_WRITE_SLOT;
+    uint32_t rd = (ring & AA_ADMAC_RING_READ_SLOT) >> 4;
+
+    if (wr != rd)
+        return (int)((wr + 4u - rd) % 4u);
+    if ((ring & (AA_ADMAC_RING_FULL | AA_ADMAC_RING_EMPTY)) == AA_ADMAC_RING_FULL)
+        return 4;
+    if ((ring & (AA_ADMAC_RING_FULL | AA_ADMAC_RING_EMPTY)) == AA_ADMAC_RING_EMPTY)
+        return 0;
+    return -1; /* equal slots with neither (or both) flags: not a ring state */
+}
+
+static uint64_t PosReject(struct aa_rt_pos_state *s, uint64_t fallback, uint32_t why, uint32_t *path)
+{
+    s->rejects++;
+    if (why == AA_RT_POS_REJ_BACK)
+        s->back++;
+    if (s->rejects >= AA_RT_POS_REJECT_LIMIT)
+        s->disabled = 1;
+    if (fallback > s->last_bytes)
+        s->last_bytes = fallback;
+    *path = why;
+    return s->last_bytes;
+}
+
+uint64_t AaRtPositionBytes(struct aa_rt_pos_state *s, uint64_t completed, uint32_t chunk_bytes, uint32_t in_flight,
+                           const struct aa_rt_pos_regs *regs, uint32_t *path)
+{
+    uint64_t base = completed * chunk_bytes, pos;
+    uint32_t dummy;
+    int occ;
+
+    if (!path)
+        path = &dummy;
+    if (!s) {
+        *path = AA_RT_POS_CHUNK;
+        return base;
+    }
+    if (!regs || s->disabled || !chunk_bytes) {
+        if (base > s->last_bytes)
+            s->last_bytes = base;
+        *path = AA_RT_POS_CHUNK;
+        return s->last_bytes;
+    }
+    occ = AaAdmacRingOccupied(regs->res2 > regs->res1 ? regs->ring1 : regs->ring2);
+    if (occ < 0 || regs->res2 > chunk_bytes)
+        return PosReject(s, base, AA_RT_POS_REJ_RANGE, path);
+    if (regs->res2 > regs->res1)
+        occ++;
+    pos = (completed + (uint64_t)occ + 1u) * chunk_bytes - regs->res2;
+    if (pos > (completed + in_flight) * chunk_bytes)
+        return PosReject(s, base, AA_RT_POS_REJ_RANGE, path);
+    if (pos < s->last_bytes) {
+        if (s->hold) {
+            *path = AA_RT_POS_HOLD;
+            return s->last_bytes;
+        }
+        return PosReject(s, base, AA_RT_POS_REJ_BACK, path);
+    }
+    s->hold = 0;
+    s->last_bytes = pos;
+    *path = AA_RT_POS_RESIDUE;
+    return pos;
+}
+
 int AaRtLastCapturePacket(uint64_t completed, uint32_t *last)
 {
     if (!last || !completed)

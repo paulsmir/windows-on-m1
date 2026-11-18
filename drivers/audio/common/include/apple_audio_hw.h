@@ -313,6 +313,49 @@ int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, u
 uint32_t AaRtPacketIndex(uint64_t completion);
 /* Frames moved after `completed` packets. */
 uint64_t AaRtPositionFrames(uint64_t completed, uint32_t packet_bytes, uint32_t frame_bytes);
+/*
+ * Position inside the cyclic ring from the ADMAC channel residue (Linux drivers/dma/apple-admac.c
+ * admac_cyclic_read_residue, the source of the Asahi PCM pointer).  The caller reads, in this order and under the
+ * lock that serialises the drain: REPORT_RING (ring1), RESIDUE (res1), REPORT_RING (ring2), RESIDUE (res2).
+ * RESIDUE = bytes left in the descriptor being transferred; REPORT_RING occupancy = completions not yet drained.
+ * Race rule (Linux): res2 > res1 means a descriptor load happened between the reads, so the pending count is
+ * occupancy(ring1) + 1; otherwise occupancy(ring2).  Position = (completed + pending + 1) * chunk - res2.
+ * Accepted only when res2 <= chunk, the ring value decodes, and the result lies within
+ * [completed * chunk, (completed + in_flight) * chunk]: the DMA cannot be past the descriptors pushed so far
+ * (`in_flight` = descriptors queued beyond the drained ones; this driver keeps 2, Linux up to 4).
+ * The returned linear byte position is never below the previous one (monotonic clamp); a value that would go
+ * backwards or fails a check is a reject: the chunk-step position completed * chunk is used instead (still clamped),
+ * and after AA_RT_POS_REJECT_LIMIT rejects the residue path is disabled until the next reset (Prepare).
+ */
+#define AA_RT_POS_REJECT_LIMIT 8u
+#define AA_ADMAC_RING_WRITE_SLOT 0x3u   /* bits 1:0 */
+#define AA_ADMAC_RING_READ_SLOT 0x30u   /* bits 5:4 */
+enum aa_rt_pos_path {
+    AA_RT_POS_RESIDUE = 0,  /* residue accepted */
+    AA_RT_POS_CHUNK = 1,    /* no registers (stopped) or the residue path is disabled: chunk-step */
+    AA_RT_POS_REJ_RANGE = 2,/* reject: residue > chunk, ring undecodable, or outside the pushed descriptors */
+    AA_RT_POS_REJ_BACK = 3, /* reject: below the previous position */
+    AA_RT_POS_HOLD = 4,     /* after a DMA restart (Pause -> Run replays from the chunk boundary): held at the
+                             * previous position until the residue passes it; not a reject */
+};
+struct aa_rt_pos_state {
+    uint64_t last_bytes;    /* last reported linear byte position */
+    uint32_t rejects;       /* REJ_RANGE + REJ_BACK */
+    uint32_t back;          /* REJ_BACK only */
+    uint32_t disabled;      /* 1 after AA_RT_POS_REJECT_LIMIT rejects */
+    uint32_t hold;          /* 1 from AaRtPosRestart until a residue position reaches last_bytes */
+};
+struct aa_rt_pos_regs {
+    uint32_t ring1, res1, ring2, res2;
+};
+void AaRtPosReset(struct aa_rt_pos_state *s);
+/* The DMA was restarted at a chunk boundary (Run after Pause): positions below last_bytes are held, not rejects. */
+void AaRtPosRestart(struct aa_rt_pos_state *s);
+/* Report-ring occupancy (Linux admac_ring_noccupied_slots); -1 when neither slot difference nor FULL/EMPTY decode. */
+int AaAdmacRingOccupied(uint32_t ring);
+/* Linear byte position; `regs` NULL = no register read (stream stopped).  *path = enum aa_rt_pos_path. */
+uint64_t AaRtPositionBytes(struct aa_rt_pos_state *s, uint64_t completed, uint32_t chunk_bytes, uint32_t in_flight,
+                           const struct aa_rt_pos_regs *regs, uint32_t *path);
 /* Capture: last fully captured packet number; -1 when none yet. */
 int AaRtLastCapturePacket(uint64_t completed, uint32_t *last);
 /* QPC at the first sample of a packet that completed at completion_qpc. */
