@@ -520,6 +520,35 @@ typedef struct _ADMISSION_POOL_LOW_SPAN {
 void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
                                 int Refusal, unsigned long long NowMs);
 
+/* R1 diagnostic drill, default off: REG_DWORD Wom1PoolRefuseDrill (device
+ * key, read at pool start) makes the next reservations meet a floor refusal
+ * regardless of memory, so the refusal paths and the emergency reserve can be
+ * exercised on demand:
+ *   bits 0-15   N: ordinary (unmarked) reservations to refuse;
+ *   bits 16-23  M: must-complete reservations to refuse at the floor, so the
+ *               reserve path runs (the reserve covers them when it can);
+ *   bit 31      for those M: the reserve counts as empty (the exhausted path);
+ *   bits 24-30  not defined; a value with any of them set is ignored (off).
+ * Each affected reservation (one creation; its retries do not count) uses up
+ * one count of its own kind; when both are zero the switch has no effect. A
+ * drilled refusal runs the code of a real LOW_MEMORY floor refusal and is
+ * counted with them (plus Refusals here), but does not wait the pressure
+ * budget: it would wait for an event that is not set. */
+#define ADMISSION_POOL_DRILL_FLOOR 1u
+#define ADMISSION_POOL_DRILL_RESERVE_EMPTY 2u
+typedef struct _ADMISSION_POOL_DRILL {
+  unsigned int Ordinary, MustComplete, ReserveEmpty, Reserved;
+  /* Reservations the drill made fail (receipt DrillRefusals). */
+  unsigned long long Refusals;
+} ADMISSION_POOL_DRILL;
+void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value);
+/* The drill for one new reservation: 0, or ADMISSION_POOL_DRILL_FLOOR,
+ * with ADMISSION_POOL_DRILL_RESERVE_EMPTY for a must-complete one when bit
+ * 31 was set. Uses up one count. Under the pool lock. */
+unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete);
+/* What is left, in the registry encoding (0: nothing). */
+unsigned int AdmissionPoolDrillPending(const ADMISSION_POOL_DRILL *Drill);
+
 /* Registry value -> budget: 0 stays 0, larger values are clamped. */
 unsigned long long AdmissionPoolPressureBudget(unsigned long long RequestedMs);
 /* The next wait (ms) of a creation that the floor refused after it was

@@ -687,9 +687,61 @@ static void test_low_memory_span(void)
     AdmissionPoolLowSpanSample(0, 1u, 1, 1);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 drill (Wom1PoolRefuseDrill, diagnostic, default off): bits 0-15 count
+ * ordinary reservations to refuse at the floor, bits 16-23 must-complete
+ * ones, bit 31 makes the reserve look empty for the latter; bits 24-30 are
+ * not defined and switch the whole value off. Each affected reservation
+ * uses up one count of its own kind only; once both are zero the switch has
+ * no effect, whatever bit 31 says. */
+static void test_refuse_drill_decode_and_counting(void)
+{
+    ADMISSION_POOL_DRILL drill;
+    memset(&drill, 0xff, sizeof(drill));
+    AdmissionPoolDrillDecode(&drill, 0u);
+    assert(!drill.Ordinary && !drill.MustComplete && !drill.ReserveEmpty && !drill.Refusals);
+    assert(AdmissionPoolDrillPending(&drill) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    AdmissionPoolDrillDecode(&drill, 0x00030002u);
+    assert(drill.Ordinary == 2u && drill.MustComplete == 3u && !drill.ReserveEmpty);
+    assert(AdmissionPoolDrillPending(&drill) == 0x00030002u);
+    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillPending(&drill) == 0x00020002u);
+    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0) == 0u); /* ordinary used up */
+    assert(AdmissionPoolDrillPending(&drill) == 0x00020000u);
+    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1) == 0u && AdmissionPoolDrillTake(&drill, 0) == 0u);
+    assert(AdmissionPoolDrillPending(&drill) == 0u);
+    /* bit 31: only for the must-complete count, gone with it */
+    AdmissionPoolDrillDecode(&drill, 0x80010001u);
+    assert(drill.Ordinary == 1u && drill.MustComplete == 1u && drill.ReserveEmpty == 1u);
+    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillPending(&drill) == 0x80010000u);
+    assert(AdmissionPoolDrillTake(&drill, 1) ==
+           (ADMISSION_POOL_DRILL_FLOOR | ADMISSION_POOL_DRILL_RESERVE_EMPTY));
+    assert(AdmissionPoolDrillPending(&drill) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 1) == 0u);
+    AdmissionPoolDrillDecode(&drill, 0x80000005u); /* bit 31 without a must count */
+    assert(AdmissionPoolDrillPending(&drill) == 5u && !drill.ReserveEmpty);
+    /* limits and undefined bits */
+    AdmissionPoolDrillDecode(&drill, 0x80ffffffu);
+    assert(drill.Ordinary == 0xffffu && drill.MustComplete == 0xffu && drill.ReserveEmpty == 1u);
+    for (unsigned bit = 24u; bit < 31u; ++bit) {
+        AdmissionPoolDrillDecode(&drill, 0x00010001u | (1u << bit));
+        assert(AdmissionPoolDrillPending(&drill) == 0u);
+        assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    }
+    AdmissionPoolDrillDecode(0, 1u);
+    assert(AdmissionPoolDrillTake(0, 0) == 0u && AdmissionPoolDrillPending(0) == 0u);
+}
+
 int main(void)
 {
     test_low_memory_span();
+    test_refuse_drill_decode_and_counting();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

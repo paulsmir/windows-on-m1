@@ -577,8 +577,60 @@ static void test_unmarked_work_never_uses_the_emergency_reserve(void)
     }
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 drill at the slab layer: ADMISSION_POOL_RESERVE_DRILL_FLOOR makes the
+ * floor refuse regardless of memory and of free held slots, through the same
+ * rollback and counters as a real floor refusal and without sampling the
+ * floor; a marked reservation then runs the reserve path (whole slabs for
+ * its size, as if no held slab had room); DRILL_EMPTY forces the exhausted
+ * path. Without the flag nothing changes. */
+static void test_drill_forces_the_floor_path(void)
+{
+    reset_emergency();
+    fill_emergency();
+    assert(AdmissionPoolSlabReserve(&slabs, 4)); /* 28 free held slots */
+    growth_checks = 0;
+    /* ordinary */
+    assert(!AdmissionPoolSlabReserveEx(&slabs, 2, ADMISSION_POOL_RESERVE_DRILL_FLOOR));
+    assert(slabs.Reserved == 4 && growth_checks == 0 && draw_checks == 0);
+    assert(slabs.Stats.ReserveFailures == 1 && slabs.Stats.FloorRefusals == 1);
+    assert(slabs.EmergencySlabs == 32 && news == 33 && frees == 0);
+    assert(AdmissionPoolSlabReserveEx(&slabs, 2, 0u)); /* the same request, undrilled */
+    assert(slabs.Reserved == 6);
+    /* must-complete: 40 slots -> two reserve slabs, no Windows page */
+    assert(AdmissionPoolSlabReserveEx(&slabs, 40, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+                                                  ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == 30 && news == 33);
+    assert(slabs.Stats.MustCompleteDraws == 1 && slabs.Stats.MustCompleteDrawSlabs == 2);
+    assert(slabs.Stats.ReserveFailures == 1 && growth_checks == 0 && draw_checks == 1);
+    /* must-complete with the reserve treated as empty: the exhausted path */
+    assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+        ADMISSION_POOL_RESERVE_DRILL_EMPTY | ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == 30);
+    assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.Stats.MustCompleteDraws == 1);
+    assert(slabs.Stats.ReserveFailures == 2 && slabs.Stats.FloorRefusals == 2);
+    /* DRILL_EMPTY alone (no drill floor) is not a flag anybody passes: no effect */
+    assert(AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_EMPTY |
+                                                 ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.EmergencySlabs == 30);
+    /* more than the reserve holds: exhausted, not a partial draw */
+    assert(!AdmissionPoolSlabReserveEx(&slabs, 31 * SLOTS, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+                                                           ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.EmergencySlabs == 30 && slabs.Stats.MustCompleteExhausted == 2);
+    /* an overflowing request is refused before the drill is reached */
+    assert(!AdmissionPoolSlabReserveEx(&slabs, ~0ULL, ADMISSION_POOL_RESERVE_DRILL_FLOOR));
+    assert(slabs.Stats.ReserveFailures == 4 && slabs.Stats.FloorRefusals == 3);
+    /* no reserve configured: a drilled marked reservation is simply refused */
+    reset(0);
+    slabs.ReserveCap = 1000;
+    assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+                                                  ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Stats.FloorRefusals == 1 && slabs.Stats.MustCompleteExhausted == 0 && news == 0);
+}
+
 int main(void)
 {
+    test_drill_forces_the_floor_path();
     test_emergency_reserve_is_taken_only_when_memory_is_not_low();
     test_pressure_reclaim_leaves_the_emergency_reserve();
     test_must_complete_draws_on_the_emergency_reserve();

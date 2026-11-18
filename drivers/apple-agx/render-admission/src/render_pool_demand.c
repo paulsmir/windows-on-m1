@@ -390,6 +390,36 @@ void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
   }
 }
 
+void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value) {
+  if (Drill == 0) return;
+  Drill->Ordinary = Drill->MustComplete = Drill->ReserveEmpty = Drill->Reserved = 0u;
+  Drill->Refusals = 0u;
+  if ((Value & 0x7f000000u) != 0u) return;
+  Drill->Ordinary = Value & 0xffffu;
+  Drill->MustComplete = (Value >> 16) & 0xffu;
+  Drill->ReserveEmpty = Drill->MustComplete != 0u && (Value & 0x80000000u) != 0u ? 1u : 0u;
+}
+
+unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete) {
+  unsigned int result = ADMISSION_POOL_DRILL_FLOOR;
+  if (Drill == 0) return 0u;
+  if (!MustComplete) {
+    if (Drill->Ordinary == 0u) return 0u;
+    --Drill->Ordinary;
+    return result;
+  }
+  if (Drill->MustComplete == 0u) return 0u;
+  if (Drill->ReserveEmpty) result |= ADMISSION_POOL_DRILL_RESERVE_EMPTY;
+  if (--Drill->MustComplete == 0u) Drill->ReserveEmpty = 0u;
+  return result;
+}
+
+unsigned int AdmissionPoolDrillPending(const ADMISSION_POOL_DRILL *Drill) {
+  if (Drill == 0) return 0u;
+  return Drill->Ordinary | (Drill->MustComplete << 16) |
+         (Drill->ReserveEmpty ? 0x80000000u : 0u);
+}
+
 void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
                                 int Refusal, unsigned long long NowMs) {
   if (Span == 0) return;

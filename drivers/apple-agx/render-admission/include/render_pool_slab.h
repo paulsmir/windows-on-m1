@@ -37,6 +37,15 @@
  * EmergencySlabs slabs more than its promises need. */
 #define ADMISSION_POOL_EMERGENCY_SLABS 32u
 #define ADMISSION_POOL_RESERVE_MUST_COMPLETE 1u
+/* R1 diagnostic drill (pool_windows.c, Wom1PoolRefuseDrill; default off).
+ * DRILL_FLOOR: the floor refuses this reservation regardless of memory and
+ * of free held slots, through the same refusal code as a real floor refusal;
+ * MayGrow is not asked. A must-complete reservation then runs the reserve
+ * path and draws whole slabs for its size, as if no held slab had room.
+ * DRILL_EMPTY (with DRILL_FLOOR and MUST_COMPLETE): the reserve counts as
+ * empty for this reservation, forcing the exhausted path. */
+#define ADMISSION_POOL_RESERVE_DRILL_FLOOR 2u
+#define ADMISSION_POOL_RESERVE_DRILL_EMPTY 4u
 
 struct _ADMISSION_POOL_PRIVATE;
 

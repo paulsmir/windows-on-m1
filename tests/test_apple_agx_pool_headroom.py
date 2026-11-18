@@ -70,6 +70,29 @@ class PoolHeadroomTest(unittest.TestCase):
         published = function(source, 'AdmissionMemoryPoolMustCompleteReserve')
         self.assertIn('->Slabs.EmergencyTarget != 0ULL', published)
 
+    def test_refuse_drill_is_off_unless_the_device_key_says_so(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        R1 drill: Wom1PoolRefuseDrill defaults to 0 (absent, unreadable or not
+        a REG_DWORD), is decoded once before the pool is published, and a
+        drilled refusal never enters the pressure wait.
+        """
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        reader = function(source, 'AdmissionPoolRefuseDrillValue')
+        self.assertIn('L"Wom1PoolRefuseDrill"', reader)
+        self.assertIn('ULONG value = 0u;', reader)
+        self.assertIn('return 0u;', reader)
+        self.assertIn('value = 0u;\n  ZwClose(key);', reader)
+        start = function(source, 'AdmissionPoolDemandStart')
+        line = 'AdmissionPoolDrillDecode(&pool->Drill, AdmissionPoolRefuseDrillValue(Context));'
+        self.assertIn(line, start)
+        self.assertLess(start.index(line), start.index('Context->PoolDemand = pool;'))
+        self.assertEqual(source.count('AdmissionPoolDrillDecode('), 1)
+        reserve = function(source, 'AdmissionMemoryPoolReserveEx')
+        self.assertIn('if (reserved || drilled || !AdmissionPoolPressureWaits(reason)) return reserved;',
+                      reserve)
+        self.assertLess(reserve.index('drilled ||'), reserve.index('AdmissionPoolPressureNextWait('))
+
     def test_pressure_wait_kill_switch_reaches_the_pool(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 

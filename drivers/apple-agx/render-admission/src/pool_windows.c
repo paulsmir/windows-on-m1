@@ -295,6 +295,8 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * LowMemoryCondition span measurement (read-only). */
   ULONGLONG MustCompleteReservations;
   ADMISSION_POOL_LOW_SPAN LowSpan;
+  /* R1 diagnostic drill (Wom1PoolRefuseDrill; all zero: off). */
+  ADMISSION_POOL_DRILL Drill;
 } ADMISSION_POOL_RUNTIME;
 
 /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
@@ -827,7 +829,8 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails +
       pool->Slabs.Stats.MustCompleteDraws +
       pool->Slabs.Stats.MustCompleteExhausted + pool->LowSpan.SetCount +
-      pool->LowSpan.LastClearMs; /* a change detector: a span just closed */
+      pool->LowSpan.LastClearMs /* a change detector: a span just closed */ +
+      pool->Drill.Refusals;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
@@ -930,6 +933,8 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.LowLastSetMs = pool->LowSpan.LastSetMs;
     receipt.LowLastClearMs = pool->LowSpan.LastClearMs;
     receipt.LowOpenSinceMs = pool->LowSpan.OpenSinceMs;
+    receipt.DrillRefusals = pool->Drill.Refusals;
+    receipt.DrillPending = AdmissionPoolDrillPending(&pool->Drill);
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -991,16 +996,20 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolForget(
 
 /* One reservation attempt (the whole pre-rc104 AdmissionMemoryPoolReserve).
  * *Reason: the refusal reason, ADMISSION_POOL_REFUSAL_NONE when reserved.
- * R1: Flags are AdmissionPoolSlabReserveEx's (ADMISSION_POOL_RESERVE_*). */
+ * R1: Flags are ADMISSION_POOL_RESERVE_MUST_COMPLETE and
+ * ADMISSION_POOL_ATTEMPT_FIRST. *Drilled: TRUE when Wom1PoolRefuseDrill
+ * forced this attempt's floor refusal (the caller then does not wait). */
 static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
                                         ULONGLONG Bytes, ULONG Flags,
-                                        ULONG *Reason) {
+                                        ULONG *Reason, BOOLEAN *Drilled) {
   ADMISSION_POOL_RUNTIME *pool;
   BOOLEAN reserved;
   ADMISSION_POOL_RESERVE_FAILURE attempt = {0};
-  ULONGLONG slabFailures, us;
+  ULONGLONG slabFailures, floorRefusals, us;
+  ULONG drill = 0u, slabFlags = Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE;
   LARGE_INTEGER start;
   *Reason = ADMISSION_POOL_REFUSAL_NONE;
+  *Drilled = FALSE;
   if (Bytes == 0ULL || AdmissionMemoryPoolLock(Context) == NULL) return TRUE;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   start = KeQueryPerformanceCounter(NULL);
@@ -1014,18 +1023,45 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   attempt.PrivateGranules = pool->Slabs.PrivateCount;
   pool->ReserveAttempt = attempt;
   slabFailures = pool->Slabs.Stats.NewSlabFailures;
+  floorRefusals = pool->Slabs.Stats.FloorRefusals;
   if ((Flags & (ADMISSION_POOL_ATTEMPT_FIRST | ADMISSION_POOL_RESERVE_MUST_COMPLETE)) ==
       (ADMISSION_POOL_ATTEMPT_FIRST | ADMISSION_POOL_RESERVE_MUST_COMPLETE))
     ++pool->MustCompleteReservations;
+  /* R1 drill (default off): one count per creation, never per retry. The
+   * slab layer then takes its floor-refusal branch without asking MayGrow,
+   * so the decision record is filled here: the reason of a real low-memory
+   * refusal, with the events as they really are at this moment (a drilled
+   * refusal is recognisable by LowMemory = 0 beside reason low_memory, and
+   * by DrillRefusals). */
+  if ((Flags & ADMISSION_POOL_ATTEMPT_FIRST) != 0u)
+    drill = AdmissionPoolDrillTake(&pool->Drill,
+        (Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE) != 0u);
+  if (drill != 0u) {
+    slabFlags |= ADMISSION_POOL_RESERVE_DRILL_FLOOR;
+    if ((drill & ADMISSION_POOL_DRILL_RESERVE_EMPTY) != 0u)
+      slabFlags |= ADMISSION_POOL_RESERVE_DRILL_EMPTY;
+    pool->ReserveAttempt.HighMemory = AdmissionPoolEventState(pool->HighMemory);
+    pool->ReserveAttempt.LowMemory = AdmissionPoolEventState(pool->LowMemory);
+    pool->ReserveAttempt.Reason = ADMISSION_POOL_REFUSAL_LOW_MEMORY;
+  }
   reserved = AdmissionPoolSlabReserveEx(&pool->Slabs,
       (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
-          ADMISSION_POOL_DEMAND_GRANULE,
-      Flags & ~ADMISSION_POOL_ATTEMPT_FIRST) ? TRUE : FALSE;
+          ADMISSION_POOL_DEMAND_GRANULE, slabFlags) ? TRUE : FALSE;
   if (!reserved) {
     /* The last policy sample belongs to the slab that failed, including
      * partial growth. Preserve it across rollback and later reclaim calls. */
     if (pool->Slabs.Stats.NewSlabFailures != slabFailures)
       pool->ReserveAttempt.Reason = ADMISSION_POOL_REFUSAL_BACKING;
+    if (drill != 0u) {
+      /* The overflow check comes before the drill: only a refusal the slab
+       * layer counted as a floor refusal was the drill's. */
+      if (pool->Slabs.Stats.FloorRefusals == floorRefusals) {
+        pool->ReserveAttempt.Reason = ADMISSION_POOL_REFUSAL_ARITHMETIC;
+      } else {
+        ++pool->Drill.Refusals;
+        *Drilled = TRUE;
+      }
+    }
     pool->LastReserveFailure = pool->ReserveAttempt;
     if (pool->LastReserveFailure.Reason == ADMISSION_POOL_REFUSAL_HEADROOM)
       ++pool->HeadroomRefusals;
@@ -1118,10 +1154,12 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserveEx(
   const ULONG flags = MustComplete ? ADMISSION_POOL_RESERVE_MUST_COMPLETE : 0u;
   ULONGLONG charged = 0ULL, wall = 0ULL, step;
   PKEVENT high = NULL, low = NULL;
-  BOOLEAN lowSet;
+  BOOLEAN lowSet, drilled = FALSE;
   BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes,
-      flags | ADMISSION_POOL_ATTEMPT_FIRST, &reason);
-  if (reserved || !AdmissionPoolPressureWaits(reason)) return reserved;
+      flags | ADMISSION_POOL_ATTEMPT_FIRST, &reason, &drilled);
+  /* R1 drill: a forced refusal fails at once - no pressure wait (the event
+   * it would wait for is not set) and no fast-fail window. */
+  if (reserved || drilled || !AdmissionPoolPressureWaits(reason)) return reserved;
   for (;;) {
     if (AdmissionMemoryPoolLock(Context) == NULL) break;
     pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
@@ -1152,7 +1190,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserveEx(
         (reason == ADMISSION_POOL_REFUSAL_HEADROOM &&
          !AdmissionPoolPressureEventSet(high)))
       continue;
-    reserved = AdmissionPoolReserveOnce(Context, Bytes, flags, &reason);
+    reserved = AdmissionPoolReserveOnce(Context, Bytes, flags, &reason, &drilled);
     if (reserved || !AdmissionPoolPressureWaits(reason)) break;
   }
   if (AdmissionMemoryPoolLock(Context) != NULL) {
@@ -1865,6 +1903,22 @@ static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
   return value != 0u;
 }
 
+/* R1 diagnostic drill: REG_DWORD Wom1PoolRefuseDrill (device key), read once
+ * at pool start; absent, another type or unreadable: 0 (off). Encoding and
+ * rules: ADMISSION_POOL_DRILL in render_pool_demand.h. */
+static ULONG AdmissionPoolRefuseDrillValue(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG value = 0u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return 0u;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolRefuseDrill", &value))
+    value = 0u;
+  ZwClose(key);
+  return value;
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2216,6 +2270,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->Slabs.MayDraw = AdmissionPoolMayDraw;
   pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)
       ? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;
+  AdmissionPoolDrillDecode(&pool->Drill, AdmissionPoolRefuseDrillValue(Context));
   pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;

@@ -135,16 +135,25 @@ int AdmissionPoolSlabHasSurplus(const ADMISSION_POOL_SLABS *Slabs,
 
 /* R1: the floor refused a must-complete reservation whose promise is
  * already counted. Cover what is still missing from the emergency reserve,
- * all or nothing. */
-static int EmergencyDraw(ADMISSION_POOL_SLABS *Slabs) {
+ * all or nothing. Drill (DRILL_FLOOR): Count slots are covered in whole
+ * slabs whatever the held slabs could still take; DRILL_EMPTY: the reserve
+ * counts as empty. */
+static int EmergencyDraw(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
+                         unsigned int Flags) {
   unsigned long long held = Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
   unsigned long long promised = Promised(Slabs);
   unsigned long long need;
   if (Slabs->EmergencyTarget == 0u) return 0;
   if (Slabs->MayDraw != 0 && !Slabs->MayDraw(Slabs->Context)) return 0;
-  need = promised > held ?
-      (promised - held + ADMISSION_POOL_SLAB_SLOTS - 1u) / ADMISSION_POOL_SLAB_SLOTS : 0u;
-  if (need > Slabs->EmergencySlabs) {
+  if ((Flags & ADMISSION_POOL_RESERVE_DRILL_FLOOR) != 0u)
+    need = Count / ADMISSION_POOL_SLAB_SLOTS +
+        (Count % ADMISSION_POOL_SLAB_SLOTS != 0u ? 1u : 0u);
+  else
+    need = promised > held ?
+        (promised - held + ADMISSION_POOL_SLAB_SLOTS - 1u) / ADMISSION_POOL_SLAB_SLOTS : 0u;
+  if (need > Slabs->EmergencySlabs ||
+      (Flags & (ADMISSION_POOL_RESERVE_DRILL_FLOOR | ADMISSION_POOL_RESERVE_DRILL_EMPTY)) ==
+          (ADMISSION_POOL_RESERVE_DRILL_FLOOR | ADMISSION_POOL_RESERVE_DRILL_EMPTY)) {
     ++Slabs->Stats.MustCompleteExhausted;
     return 0;
   }
@@ -183,6 +192,8 @@ int AdmissionPoolSlabReserveEx(ADMISSION_POOL_SLABS *Slabs, unsigned long long C
                                unsigned int Flags) {
   ADMISSION_POOL_SLAB *old_head;
   unsigned long long new_slabs;
+  /* R1 drill: one forced pass through the floor branch below. */
+  const int drill = (Flags & ADMISSION_POOL_RESERVE_DRILL_FLOOR) != 0u;
   if (Slabs == 0) return 0;
   /* A wrapped total would discard existing promises and let Trim return
    * backing still needed by admitted allocations. Refuse before mutation. */
@@ -202,11 +213,11 @@ int AdmissionPoolSlabReserveEx(ADMISSION_POOL_SLABS *Slabs, unsigned long long C
   old_head = Slabs->List;
   new_slabs = Slabs->Stats.NewSlabs;
   Slabs->Reserved += Count;
-  while (Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < Promised(Slabs)) {
-    int floor = Slabs->MayGrow != 0 && !Slabs->MayGrow(Slabs->Context);
+  while (drill || Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < Promised(Slabs)) {
+    int floor = drill || (Slabs->MayGrow != 0 && !Slabs->MayGrow(Slabs->Context));
     /* R1: only a marked reservation, only after the floor refused. */
     if (floor && (Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE) != 0u &&
-        EmergencyDraw(Slabs))
+        EmergencyDraw(Slabs, Count, Flags))
       break;
     if (floor || AddSlab(Slabs) == 0) {
       Slabs->Reserved -= Count;

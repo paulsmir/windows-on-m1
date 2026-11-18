@@ -48,6 +48,7 @@ typedef struct {
     ULONGLONG NeutralHeadroomGranules; /* rc115 */
     ULONGLONG MustCompleteReservations; /* R1 receipt v17 */
     ADMISSION_POOL_LOW_SPAN LowSpan;    /* R1 measurement */
+    ADMISSION_POOL_DRILL Drill;         /* R1 Wom1PoolRefuseDrill */
 } ADMISSION_POOL_RUNTIME;
 struct _ADMISSION_CONTEXT { ADMISSION_POOL_RUNTIME *PoolDemand; int PoolLeaks; };
 static ADMISSION_POOL_RUNTIME pool;
@@ -950,6 +951,66 @@ static void test_low_memory_span_is_measured_where_the_pool_samples(void) {
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 drill through the real wrappers, in plenty of memory: a drilled
+ * creation is refused through the low-memory refusal path (same receipt
+ * counters, plus Drill.Refusals) without sleeping and without opening the
+ * fast-fail window; a drilled marked creation is covered by the reserve, or
+ * refused when bit 31 says the reserve is empty; one count per creation;
+ * afterwards, and with the switch absent, nothing is different. */
+static void test_refuse_drill(void) {
+    reset_emergency();
+    pool.Pressure.BudgetMs = 2000;
+    for (unsigned i = 0; i < 9; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33);
+    AdmissionPoolDrillDecode(&pool.Drill, 0x00020001u); /* 1 ordinary, 2 marked */
+    /* ordinary: refused although the held slab has 23 free slots */
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+    assert(!sleeps && !pool.Pressure.Waits && !pool.Pressure.FastFails);
+    assert(!pool.Pressure.FastFailUntilMs && pool.Drill.Refusals == 1);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 1);
+    assert(pool.Slabs.Stats.ReserveFailures == 1 && pool.Slabs.Stats.FloorRefusals == 1);
+    assert(pool.LastReserveFailure.Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY);
+    assert(pool.LastReserveFailure.RequestBytes == G);
+    /* the events are recorded as they are: a drilled refusal is recognisable */
+    assert(pool.LastReserveFailure.LowMemory == 0 && pool.LastReserveFailure.HighMemory == 1);
+    assert(!pool.LowSpan.SetCount && !pool.LowSpan.Open); /* no real low-memory sample */
+    assert(pool.Slabs.Reserved == 9 && allocations == 33);
+    assert(AdmissionMemoryPoolReserve(&context, G)); /* the ordinary count is used up */
+    assert(AdmissionPoolDrillPending(&pool.Drill) == 0x00020000u);
+    /* marked: the reserve path runs (40 granules -> two slabs), then, memory
+     * not being low, the reserve is refilled in the same call */
+    assert(AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
+    assert(pool.Slabs.Stats.MustCompleteDraws == 1 && pool.Slabs.Stats.MustCompleteDrawSlabs == 2);
+    assert(pool.Slabs.Reserved == 50 && pool.Slabs.EmergencySlabs == 32 && allocations == 34);
+    assert(pool.Slabs.Stats.EmergencyRefills == 34);
+    assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE));
+    assert(pool.Slabs.Stats.MustCompleteDraws == 2 && pool.Slabs.Stats.MustCompleteDrawSlabs == 3);
+    assert(AdmissionPoolDrillPending(&pool.Drill) == 0u);
+    assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE)); /* marked count used up */
+    assert(pool.Slabs.Stats.MustCompleteDraws == 2 && !sleeps);
+    assert(pool.Drill.Refusals == 1 && pool.Slabs.Stats.ReserveFailures == 1);
+    /* bit 31: the reserve counts as empty -> the exhausted path, no wait */
+    AdmissionPoolDrillDecode(&pool.Drill, 0x80010000u);
+    assert(!AdmissionMemoryPoolReserveEx(&context, G, TRUE));
+    assert(pool.Slabs.Stats.MustCompleteExhausted == 1 && pool.Drill.Refusals == 1);
+    assert(pool.Slabs.EmergencySlabs == 32 && !sleeps && !pool.Pressure.FastFailUntilMs);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
+    assert(pool.Slabs.Reserved == 52 && pool.MustCompleteReservations == 4);
+    assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE));
+    assert(AdmissionPoolDrillPending(&pool.Drill) == 0u);
+    /* A drilled refusal does not wait even while memory really is low; the
+     * next, undrilled creation waits as before. */
+    AdmissionPoolDrillDecode(&pool.Drill, 1u);
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+    assert(!sleeps && pool.Drill.Refusals == 1 && !pool.LowSpan.SetCount);
+    assert(pool.LastReserveFailure.LowMemory == 1);
+    assert(!AdmissionMemoryPoolReserve(&context, 64 * G));
+    assert(sleeps == 40 && pool.Pressure.Waits == 1 && pool.LowSpan.SetCount == 1);
+    assert(pool.Drill.Refusals == 1);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
  * R1 rule 9 and the bound of rule 4 at the rc109/rc115 headroom floor: with
  * the reserve held, ordinary growth is refused at exactly the slab where it
  * was refused without it; marked creations past that floor can use up the
@@ -1008,6 +1069,7 @@ int main(void) {
     test_pressure_kill_switch();
     test_must_complete_emergency_reserve();
     test_low_memory_span_is_measured_where_the_pool_samples();
+    test_refuse_drill();
     test_emergency_reserve_at_the_headroom_floor();
     AdmissionPoolSlabDrain(&pool.Slabs);
     return 0;
