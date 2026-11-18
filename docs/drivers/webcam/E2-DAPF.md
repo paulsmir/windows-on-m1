@@ -329,3 +329,17 @@ None of them changes a register write on the expected path.
 - Not touched: the sensor clock, the coprocessor, `ispsens0..3`, any PMU, I2C or GPIO.
 - What was powered: `ps_isp_sys` and the ISP-local domains, for the duration of the DAPF writes and the read-back.
 - This run would light the LED only if the indicator follows ISP power rather than the sensor (U7 alternative).
+
+## 8. Operator card: Windows block with 0.7.1.1 (2026-11-18, attended)
+
+The bench runs §6: driver 0.7.1.1 (`9d1db4a5`, sys `37a1281d…`), Mu MUCAMWIFI002-cam `abadb7e3`, m1n1 as in §6.
+
+**Павел:**
+- Стенд объявляет время T включения устройства камеры за 2 минуты.
+- С T−10 с до T+60 с смотреть на верхнюю рамку ноутбука, на место рядом с объективом камеры, где загорается зелёная точка. Стадия 1 с ожиданием занимает не больше ~20 с, потом выключение.
+- Сказать одно из двух:
+  - «не горел»;
+  - «горел с ЧЧ:ММ:СС до ЧЧ:ММ:СС» — время по часам Mac стенда, которые объявляет стенд.
+- Ожидается «не горел»: на стадии 1 `CH_START` не отправляется. «Горел» — находка по приватности: линия камеры останавливается.
+
+**Phone observer.** In parallel the bench runs the observer series (`--width 3968`, every 4 s, from T−20 s to T+80 s). It is not counted: the control has not passed yet. Pavel's report is the record of this run.

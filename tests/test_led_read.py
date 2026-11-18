@@ -128,6 +128,15 @@ class LedReaderContract(unittest.TestCase):
         with self.assertRaises(self.reader.ReaderError):
             self.reader.classify("LEDCTL-BAD", self.stamp(100), self.stamp(110), [])
 
+    def test_unsettled_control_frames_are_excluded_not_counted(self):
+        lit = [self.frame(True, self.stamp(i), settled=i >= 2) for i in range(22)]
+        dark = [self.frame(False, self.stamp(30 + i)) for i in range(20)]
+        r = self.reader.calibrate("LEDCTL-U", lit, dark)
+        self.assertTrue(r["passed"], r)
+        self.assertEqual((r["lit_frames"], r["lit_unsettled"]), (20, 2))
+        lit = [self.frame(True, self.stamp(60 + i), settled=i >= 3) for i in range(22)]
+        self.assertFalse(self.reader.calibrate("LEDCTL-U2", lit, dark)["passed"])  # 19 valid
+
     def test_control_needs_twenty_frames_each(self):
         lit = [self.frame(True, self.stamp(i)) for i in range(19)]
         dark = [self.frame(False, self.stamp(30 + i)) for i in range(20)]

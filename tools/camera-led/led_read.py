@@ -197,8 +197,15 @@ def score(f, x, y):
 # ------------------------------------------------------------- calibration --
 def calibrate(control_id, lit_paths, dark_paths):
     regs = regions()
-    lit = [Frame(p, regs) for p in lit_paths]
-    dark = [Frame(p, regs) for p in dark_paths]
+    lit_all = [Frame(p, regs) for p in lit_paths]
+    dark_all = [Frame(p, regs) for p in dark_paths]
+    # A capture that did not settle (or lacks its sidecar) is not a detection
+    # result: it is excluded and counted, and the per-state minimum applies
+    # to the remaining frames.  Every counted frame must still register and
+    # classify correctly.
+    lit = [f for f in lit_all if f.settled and f.ev is not None]
+    dark = [f for f in dark_all if f.settled and f.ev is not None]
+    excluded = {"lit_unsettled": len(lit_all) - len(lit), "dark_unsettled": len(dark_all) - len(dark)}
     reasons = []
     if len(lit) < MIN_CONTROL_FRAMES or len(dark) < MIN_CONTROL_FRAMES:
         reasons.append(f"needs {MIN_CONTROL_FRAMES} frames per state")
@@ -229,8 +236,6 @@ def calibrate(control_id, lit_paths, dark_paths):
 
     ctl = {"position": [x, y], "patch_half": half, "reference": reference}
     for f in lit + dark:
-        if not f.settled or f.ev is None:
-            reasons.append(f"{f.utc} capture")
         if register(f, ctl)[0] < REGISTRATION_NCC:
             reasons.append(f"{f.utc} registration")
     lit_s = [score(f, x, y) for f in lit]
@@ -245,6 +250,7 @@ def calibrate(control_id, lit_paths, dark_paths):
     ctl.update({
         "passed": not reasons,
         "reasons": reasons,
+        **excluded,
         "lit_frames": len(lit),
         "dark_frames": len(dark),
         "lit_min": round(lit_min, 3),
@@ -269,7 +275,7 @@ def write_control(control_id, ctl):
 
 def public(ctl):
     """What may leave the bench-cam home: counts, scores, timestamps."""
-    keys = ("control", "passed", "reasons", "lit_frames", "dark_frames", "lit_min", "dark_max", "threshold",
+    keys = ("control", "passed", "reasons", "lit_frames", "dark_frames", "lit_unsettled", "dark_unsettled", "lit_min", "dark_max", "threshold",
             "dark_limit", "ev_range", "ambient_range", "utc_first", "utc_last")
     return {k: ctl[k] for k in keys if k in ctl}
 

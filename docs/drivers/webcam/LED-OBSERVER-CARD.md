@@ -113,3 +113,56 @@ N = ceil((window_s + 20) / 5); one frame is about 4–5 s in the 2026-11-15 soak
 10. an indeterminate score counts as invalid.
 
 **Owner.** The reader and test belong next to bench-cam. I can write both in this worktree on request (offline, about 1 h). They must pass before the control session, so that the control is evaluated by the same code that later judges unattended runs.
+
+## 5. Session card under macOS (2026-11-18, about 16:15-17:15 local)
+
+Reader `tools/camera-led/led_read.py` at the commit named in the hand-over.
+
+**Change since abbaf291.**
+- A control frame whose capture did not settle, or that lacks its sidecar, is excluded and counted (`lit_unsettled` / `dark_unsettled`).
+- The minimum of 20 applies to the remaining frames, and every counted frame must still register and classify correctly.
+- Reason: on the bench phone 11 of 77 full-resolution stills were unsettled.
+- For unattended runs an unsettled frame stays **invalid**.
+
+**The bench has, before Pavel starts:**
+1. `status.sh` OK, plus one fresh calibration frame `--width 3968`.
+2. Regions set and checked on that frame:
+   - `lid-led` around the lens: about `0.33 0.21 0.43 0.28` on the 2026-11-15 framing; re-check it.
+   - `led-ambient` on the wall, not on a screen: about `0.05 0.01 0.24 0.09`.
+3. One fixed option set for every frame of the session: `--width 3968 --focus <focus_diopters of the calibration frame> --region lid-led`.
+4. The EXPERIMENTS BEFORE entry (control id `LEDCTL-1`).
+5. At the end of the Windows block, in Windows: 10 frames labelled `LEDCTL-1 win-dark-1`.
+
+**How the bench knows a phase began.** Only from Pavel's message: "открыл, ЧЧ:ММ:СС" or "закрыл, ЧЧ:ММ:СС". The bench starts the phase capture 5 s after that message (12 frames, about 1 min), labels it, and announces the end. Frames taken before a confirmation are not used.
+
+**Павел (≈ 22 мин):**
+
+| # | Шаг | Время |
+|---|---|---|
+| 1 | Загрузить J313 в macOS, войти. Свет в комнате — как для будущих прогонов, во время сессии не менять. Угол крышки и яркость экрана не трогать. | ≈ 5 мин |
+| 2 | Ничего не открывать. Стенд снимает `mac-dark-1`. | ≈ 1 мин |
+| 3 | Открыть Photo Booth. Если macOS спросит доступ к камере — **разрешить**; это единственное разрешение. Убедиться, что зелёная точка горит, написать «открыл, ЧЧ:ММ:СС». Не заслонять крышку от телефона. Стенд снимает `mac-lit-1`. | ≈ 1,5 мин |
+| 4 | Закрыть Photo Booth (⌘Q), убедиться, что точка погасла, написать «закрыл, ЧЧ:ММ:СС». Стенд снимает `mac-dark-2`. | ≈ 1,5 мин |
+| 5 | Повторить шаги 3–4 ещё два раза (циклы 2 и 3; всего 3 горящие и 4 тёмные фазы). | ≈ 6 мин |
+| 6 | Отозвать разрешение: Системные настройки → Конфиденциальность и безопасность → Камера → Photo Booth выключить. Если macOS доступ не спрашивала, отзывать нечего — так и сказать. | ≈ 1 мин |
+| 7 | Вернуть J313 в Windows обычным путём стенда. Стенд снимает `win-dark-2` (10 кадров). | ≈ 5 мин |
+| 8 | Только если ночью будут прогоны при другом свете: до шага 6 поменять свет и повторить шаги 2–4 (свой контроль `LEDCTL-2`). | + 5 мин |
+
+**The bench then runs:**
+```
+led_read.py calibrate --control LEDCTL-1 --lit <mac-lit frames> --dark <mac-dark + win-dark frames>
+```
+- Passed means at least 20 lit and at least 20 dark counted frames, all classified correctly, with the separation and registration of part 2.
+- The ledger gets only the printed counts, scores, ranges and UTC.
+
+**If it passes, what changes and what stays attended.**
+- Camera runs whose LED rule is "must stay dark" can run without Pavel (stage 1 and the detection runs), under the light of a passed control. Each run needs:
+  - the series covering −10 s … +10 s around the driver window;
+  - `led_read.py classify` with its verdict recorded.
+- "Observer invalid" means the run is not counted and is repeated.
+- Any "observed lit" without `CH_START` is a privacy finding and stops the line.
+- Still attended:
+  - the first stage-2 run (first `CH_START`, LED on iff frames). The control's lit state came from macOS, so Pavel confirms once that the observer and his eyes agree under Windows;
+  - any new control: phone or laptop moved, new light, or 30 days passed;
+  - any run after a privacy finding;
+  - every step that needs a physical action.
