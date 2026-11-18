@@ -146,6 +146,10 @@ Architect decision 2026-11-18:
 ## B2: S0 rev 2: platform prerequisites with R3 deny, no amp access, no sound
 
 - **WHY THIS HYPOTHESIS:** B1 passed: the facts are proven and no non-195 access was counted. The new EL2 surface (P1 power entry, P2 guard page, R3 deny) must be proven read-only before anything can raise SDZ.
+- **D-SDZ-1 (architect, binding for B3 and later):** SDZ may be high only while the guard's tick runs; every EL2 path
+  that stops or suspends the tick (all hv_exc_proxy reasons, EL2 fatal / panic / reboot, hv_exit_guest, chainload,
+  PSCI) drives SDZ low first and revokes the grant with a counted reason; no automatic re-grant. B2's image carries the
+  quiesce entry (audio line) and its call sites (m1n1 line) even though B2 cannot grant.
 - **Variable (one image change against B1):**
   - m1n1 = the v2 audio image + `APPLE_AUDIO_AMP_BUS=1` (P1: power i2c1, fact check) + the P2 guard page built in **without** `APPLE_AUDIO_SDZ_RELEASE` (the page answers, cannot grant) + R3 in **deny** mode (pin 181 not writable from the guest; only 195 passes);
   - Mu with the I2C1 range and the guard page in AUDI `_CRS` (`<MUAUD005>`);
@@ -158,6 +162,16 @@ Architect decision 2026-11-18:
   - the SDZ pin word is unchanged (output, data 0);
   - a guest write to pin 181's config word through the AP block is refused and counted (test tool), and the pin still reads data 0 from EL2's view;
   - headphones H1/H2 pass (tone with ForceJackPlugged), the keyboard works, Wi-Fi up; the counters show no access outside pin 195 apart from the deliberate 181 test write.
-- **Failure:** any I2C1 action failed or refused, a page fault on the guard page, SDZ data 1 at any read, or keyboard / headphones / Wi-Fi regressions -> recovery; no B3.
+  - **Tick cadence (D-SDZ-1, measured answer to ">= 25 Hz in every runtime profile"):** the guard's largest observed
+    tick gap since start <= 40 ms and its count of gaps > 40 ms = 0 across the whole run, which includes a GPU load
+    (a 3D benchmark or the D3D12 test scene, 2 min) and a disk copy (>= 2 GiB file copy on the guest). Read from the
+    guard page / HV line at start, after each load and at the end.
+  - Gated MCA read: the guard's count of all-ones SERDES reads (no grant in B2, so the read path runs only if the
+    m1n1 line exercises it; record the count, confirm "all-ones = off" as an observation).
+  - Prerequisite run **B2-pre** (one variable: the driver): the rebuilt driver (next version = 0.1.12.11 + optional-role
+    acceptance, nothing else) on the CURRENT six-range MUAUD004: device starts, tone plays, receipts as R1 step 3.
+    B2 then changes only the firmware tables (SpeakerPrereq) with that same driver.
+- **Failure:** any I2C1 action failed or refused, a page fault on the guard page, SDZ data 1 at any read, a tick gap
+  > 40 ms, or keyboard / headphones / Wi-Fi regressions -> recovery; no B3.
 - **Recovery:** the B1 image (count-only); then the v2 audio image.
 - **Evidence:** the A1 line, the guard STATUS before and after, the filter counters, and the same guest receipts as B1.
