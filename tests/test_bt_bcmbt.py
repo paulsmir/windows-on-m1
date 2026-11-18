@@ -362,6 +362,61 @@ class Stager(unittest.TestCase):
         self.assertNotIn("BCMBT_PT_EXIT", e)
         self.assertIn("BCMBT_PT_READY : BCMBT_PT_CLEAN_FAIL", e)
 
+    def test_guest_echo_contract(self):
+        """EXP2710 (bench ledger 14604171b): `persist` printed nothing and exited 0.  Every
+        verb that runs a script on the guest must find its own echo line, else exit non-zero;
+        a refusal is exit 3; a remote failure is non-zero even with an echo."""
+        er = st.echo_result
+        self.assertEqual(er("", 0, "persist"), 2)                       # the EXP2710 case
+        self.assertEqual(er("\n  \n", 0, "persist"), 2)
+        self.assertEqual(er("BT_PERSIST mode=1 version=0.0.19.0 arm=0\n", 0, "persist"), 0)
+        self.assertEqual(er("BT_PERSIST_REFUSED stage=4 addr=0 cal=0\n", 3, "persist"), 3)
+        self.assertEqual(er("BT_PERSIST_REFUSED stage=4 addr=0 cal=0\n", 0, "persist"), 3)
+        self.assertEqual(er("BT_PERSIST mode=1\n", 1, "persist"), 2)    # remote failure after the echo
+        self.assertEqual(er("FILES fw=True ptb=True\nBT_STAGED stage=6 arm=0\n", 0, "stage"), 0)
+        self.assertEqual(er("FILES fw=True ptb=True\n", 0, "stage"), 2)  # files line alone is not the echo
+        self.assertEqual(er("BT_CLEARED addr=False passive=0 radio=1\n", 0, "clear"), 0)
+        self.assertEqual(er("BT_STAGED stage=6\n", 0, "clear"), 2)      # another verb's echo does not count
+        with self.assertRaises(KeyError):
+            er("x", 0, "unknown-verb")
+        # the CLI end to end with a guest that answers nothing: non-zero and a loud error
+        import io, contextlib
+        old = st.guest_run
+        try:
+            st.guest_run = lambda script, timeout: ("", 0)
+            for argv in (["persist", "--version", "0.0.19.0"], ["persist", "--off"]):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = st.main(argv)
+                self.assertEqual(rc, 2, argv)
+                self.assertIn("BT_STAGE_ERROR", buf.getvalue())
+            st.guest_run = lambda script, timeout: ("BT_PERSIST mode=1 version=0.0.19.0\n", 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(st.main(["persist", "--version", "0.0.19.0"]), 0)
+        finally:
+            st.guest_run = old
+        # every remote call in the CLI goes through the checked runner, none through wms.guest
+        src = (ROOT / "tools/bt/bt_param_stage.py").read_text()
+        self.assertNotIn("wms.guest(", src)
+
+    def test_guest_transport(self):
+        """Transport: a fixed bootstrap passed as -EncodedCommand (no `$`, quotes or spaces
+        for the remote login shell to interpret) reads the whole script from stdin into a
+        temporary .ps1, runs it with -File (one parse; multi-line blocks intact; its exit
+        code returned) and deletes it."""
+        import base64
+        argv = st.guest_argv("user@guest", Path("/nonexistent-key"), Path(__file__))
+        remote = argv[-1]
+        self.assertTrue(remote.startswith("powershell -NoProfile -NonInteractive -EncodedCommand "))
+        b64 = remote.split()[-1]
+        self.assertRegex(b64, r"^[A-Za-z0-9+/=]+$")
+        self.assertLess(len(remote), 8000)                              # cmd.exe line limit
+        boot = base64.b64decode(b64).decode("utf-16-le")
+        for need in ("[Console]::In.ReadToEnd()", "-File", "Remove-Item", "exit $c", "finally"):
+            self.assertIn(need, boot)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertNotIn("-Command -", " ".join(argv))
+
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
         with tempfile.TemporaryDirectory() as t:

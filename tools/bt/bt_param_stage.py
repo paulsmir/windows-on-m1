@@ -30,13 +30,16 @@ Subcommands:
                       fallback (end the live period in the shutdown notification).
 
 Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
-0 ok, 1 check found a secret, 2 usage/validation/transport error.
+0 ok (the guest printed the verb's echo line), 1 check found a secret, 2 usage/validation/
+transport error or no echo from the guest (nothing confirmed), 3 persist refused.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -243,6 +246,74 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- guest transport
+# EXP2710 (bench ledger 14604171b): the scripts went to `powershell -Command -` on stdin;
+# that host reads stdin statement by statement and a multi-line if-block swallowed the rest
+# of the script, so `persist` printed nothing, changed nothing and exited 0.
+# Transport now: a fixed bootstrap, passed as -EncodedCommand (base64: nothing for the
+# remote login shell - cmd.exe or PowerShell - to expand or split), reads the whole script
+# from stdin into a temporary .ps1, runs it with -File (one parse of the whole file, the
+# form the bench validated in EXP2710; `exit N` returns N), and deletes the file in a
+# finally block.  -EncodedCommand for the script itself was rejected: the stage-6 script
+# with both calibration blobs is ~30 kB, beyond cmd.exe's 8191-character line.
+_BOOTSTRAP = (
+    "$f = Join-Path $env:TEMP ('bt-stage-' + [guid]::NewGuid().ToString('N') + '.ps1'); $c = 1; "
+    "try { [IO.File]::WriteAllText($f, [Console]::In.ReadToEnd(), (New-Object Text.UTF8Encoding($true))); "
+    "& powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $f; $c = $LASTEXITCODE } "
+    "finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }; exit $c"
+)
+# the line each verb's script prints last (lengths and booleans only); without it nothing
+# is confirmed and the verb fails
+ECHO = {"stage": "BT_STAGED ", "clear": "BT_CLEARED ", "persist": "BT_PERSIST "}
+
+
+def guest_argv(target: str, key: Path, known_hosts: Path) -> list[str]:
+    argv = [os.environ.get("WLAN_MAC_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if key.exists():
+        argv += ["-i", str(key)]
+    argv += ["-o", f"UserKnownHostsFile={known_hosts}", "-o", "StrictHostKeyChecking=yes"]
+    enc = base64.b64encode(_BOOTSTRAP.encode("utf-16-le")).decode("ascii")
+    return argv + [target, "powershell -NoProfile -NonInteractive -EncodedCommand " + enc]
+
+
+def guest_run(script: str, timeout: int) -> tuple[str, int]:
+    """Run a script on the pinned guest; (stdout, remote exit code)."""
+    target = os.environ.get("AGX_GUEST_SSH")
+    if not target:
+        raise StageError("AGX_GUEST_SSH not set (source ~/.config/agx-bench.env)")
+    if wms.KNOWN_HOSTS is None or not wms.KNOWN_HOSTS.exists():
+        raise StageError("no pinned known_hosts (AGX_GUEST_KNOWN_HOSTS / agx-lab.env)")
+    try:
+        res = subprocess.run(guest_argv(target, wms.SSH_KEY, wms.KNOWN_HOSTS), input=script.encode(),
+                             capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise StageError("ssh failed: %s" % type(e).__name__)
+    return res.stdout.decode("utf-8", "replace"), res.returncode
+
+
+def echo_result(out: str, rc: int, verb: str) -> int:
+    """0 = the verb's echo line is there and the remote exit was 0; 3 = persist refused;
+    2 = anything else (no echo, another verb's echo, a remote failure)."""
+    prefix = ECHO[verb]
+    lines = [l.strip() for l in out.splitlines()]
+    if any(l.startswith("BT_PERSIST_REFUSED") for l in lines):
+        return 3
+    if rc != 0 or not any(l.startswith(prefix) for l in lines):
+        return 2
+    return 0
+
+
+def run_checked(script: str, verb: str, timeout: int = 60) -> int:
+    out, rc = guest_run(script, timeout)
+    if out.strip():
+        print(out.strip())
+    r = echo_result(out, rc, verb)
+    if r == 2:
+        print(f"BT_STAGE_ERROR {verb}: no confirmed '{ECHO[verb].strip()}' echo from the guest "
+              f"(remote exit {rc}); nothing is confirmed staged")
+    return r
+
+
 def secrets_found(paths: list[str], d: dict[str, bytes]) -> list[str]:
     """Files holding the address in display or HCI (reversed) order, or a cal slice."""
     hits = set(wms.scan(paths, d["bdaddr"], d["cal"], bssid_text=False))
@@ -291,13 +362,11 @@ def main(argv=None) -> int:
             board = a.board.encode()
             if not board.isalnum():
                 raise StageError("board must be alphanumeric")
-            print(wms.guest(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(), a.arm,
-                                         a.allow_transmit, a.passive_scan, a.radio_tier), 60).strip())
-            return 0
+            return run_checked(stage_script({"board": board.lower()}, a.stage, wms.dma_window(), posted_window(),
+                                            a.arm, a.allow_transmit, a.passive_scan, a.radio_tier), "stage")
         if a.cmd == "persist":
-            print(wms.guest(persist_script(None if a.off else a.version, a.skip_next_start, a.reset_failures,
-                                           a.clear_at_shutdown), 60).strip())
-            return 0
+            return run_checked(persist_script(None if a.off else a.version, a.skip_next_start, a.reset_failures,
+                                              a.clear_at_shutdown), "persist")
         d = load()
         if a.cmd == "check":
             hits = secrets_found(a.paths, d)
@@ -305,11 +374,9 @@ def main(argv=None) -> int:
                 print("BT_SECRET_IN", h)
             return 1 if hits else 0
         if a.cmd == "stage":
-            print(wms.guest(stage_script(d, a.stage, wms.dma_window(), posted_window(), a.arm, a.allow_transmit,
-                                         a.passive_scan, a.radio_tier), 60).strip())
-            return 0
-        print(wms.guest(CLEAR_SCRIPT, 60).strip())
-        return 0
+            return run_checked(stage_script(d, a.stage, wms.dma_window(), posted_window(), a.arm, a.allow_transmit,
+                                            a.passive_scan, a.radio_tier), "stage")
+        return run_checked(CLEAR_SCRIPT, "clear")
     except (StageError, ValueError, OSError) as ex:
         print("BT_STAGE_ERROR", ex)
         return 2
