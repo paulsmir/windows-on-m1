@@ -82,6 +82,24 @@ directory with its recorded hash.
   the two.
 - Thermal effect of one saturated P core on the GPU state: read from Wom1GpuPerf (P6 share, temperature).
 
+## GPU power state and thermal side (checked in every arm)
+
+- The spinner is a test device, not a product behaviour: it exists only to put the platform into the state under
+  test through the mechanism m1n1 already has.
+- GPU power state, every arm (the EXP2246 lesson): Wom1GpuPerf is snapshotted before and after each arm
+  (`tools/agx_gpu_perf_decode.py --since`); an arm counts only with the GPU in state 6 for at least 85 % of the
+  window (GM arms; EXP2347 FULL arm: 94.3 %) and at least 90 % for the gather-probe timed block. The arm table
+  in ACTUAL carries P6 share, share below target, temperature range and maximum power next to each number.
+- Thermal: one P core at full speed adds package power for about 40 minutes of arm time. The GPU controller can
+  answer heat by leaving state 6 or by running "below target"; both are in Wom1GpuPerf (time per state, below
+  target share, temperature; recorded GM range without a spinner 45..84 C, EXP2347, and 84..88 C on a warm day,
+  EXP2345). A P arm whose P6 share is lower than its neighbouring 0 arms by more than 3 points, or whose
+  below-target share exceeds 1 %, is thermally confounded and not a valid FAST arm.
+- The E-core spinner arm carries the same occupancy and a comparable heat source without the DRAM change; if the
+  E arm moves the numbers, heat or occupancy is the cause and the verdict is not CONFIRMED.
+- Arms alternate (0, P, P, 0) so a monotonic warm-up drift shows as a difference between the two 0 arms; a
+  difference between the two 0 arms above 1 % makes the block INVALID.
+
 ## Expected result, with the reason
 
 - Block A, P arms: gather ratios against the macOS table move toward 1.0 by at least half of their excess

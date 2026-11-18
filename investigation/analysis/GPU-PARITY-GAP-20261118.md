@@ -113,3 +113,44 @@ Limits of this table:
 | macOS capture | 2026-11-05 | one capture, macOS 15.7.8; P-cluster frequency and DRAM configuration during it were not recorded |
 | CPU cluster state during our GM runs | EXP2459 / 2460 | P cluster mean 612..1057 MHz, DRAM fast in 0..8 of 300 samples |
 | CS macOS reference | never | none |
+
+## 6. Combined profile: what can make GPU performance differ on the Wi-Fi-profile pair (from source)
+
+Pairs: GPU pair = m1n1 gpu/bench-int 54c329a4 (image 6a9c2435) + Mu MUCPC001 d9fe3a34 (every baseline number
+above). Wi-Fi-profile pair = m1n1 integration/all-flags-v2 a62d2ae4 built with the bench flags plus
+WIFI_PCIE_LINK, APCIE_BAR_FAULT_FIXUP, IRQ_STAT, IRQ_PACE, APCIE_ECAM_FN_SET (image fab4356f) + Mu MUCPCWIFI001
+fd94b781. Source read: `git diff 54c329a4 a62d2ae4` in the m1n1 integration worktree; Mu from the MUINT001
+build record. No GPU number has ever been taken on the Wi-Fi-profile pair.
+
+Identical (verified by an empty diff):
+- a62d2ae4 contains every commit of 54c329a4 (0 commits missing).
+- GPU broker, scanout / IOMFB, DCP, `hv_cppc.c` (performance-state handling, DRAM configuration rule),
+  `mcc.c` (system cache enable, DRAM configuration), `hv_vm.c` (stage-2 table code), `main.c`, the watchdog and
+  the virtual UART: no source difference.
+- Mu: MUCPCWIFI001 = MUCPC001 + `J313_WIFI_PCIE` (an MCFG entry and one SSDT with PCI1/RP00/RES1); the AGX
+  admission SSDT is byte-identical (MUINT001 build record); the _CPC tables are those of MUCPC001.
+
+Different, and active in the Wi-Fi-profile image:
+
+| difference | where | on which path | expected GPU effect |
+|---|---|---|---|
+| IRQ_STAT: one counter increment per forwarded hardware interrupt | `hv_exc.c` (hv_exc_irq), `hv_irq_stat_hv.c` | every interrupt of every device, AGX lines included | nanoseconds per interrupt; none measurable |
+| IRQ_STAT report: one extra `HV: IRQSTAT` line (plus STORM lines) with the 10-s exit census, printed on CPU 0 | `hv_irq_stat_hv.c` | periodic, every 10 s | one more console line per 10 s; a frame-time hitch with a 10-s period would be its signature (the census itself already prints on the GPU pair) |
+| IRQ_PACE: a check at every level-interrupt EOI and at injection; a tick call in `hv_tick` | `hv_vgic.c`, `hv_exc.c`, `hv.c` | every level EOI (AGX mailbox line is level when listed); pacing itself only on the PCIe INTx route (the only opt-in) | a lookup per EOI; none measurable unless a PACED line appears |
+| PCIe wireless port kept up, ECAM filter for segment 1, identity DART window, guest SError policy | `hv.c` (no pcie_shutdown), `hv_apcie_ecam.c`, `hv_apcie_dma.c`, `hv_serror_policy.c` | PCI configuration accesses trap to EL2; SError path; BAR accesses are passed through (BAR_FAULT_FIXUP acts only on an abort) | none on GPU paths; one more stage-2 hole over MMIO (not over RAM) and one more interrupt route (budgets 61/64 and 15/16 per the launch contract note) |
+| Port, PHY and Wi-Fi/Bluetooth chip powered | `pcie.c`, `pcie_wlan.c` | always | more package power; thermal headroom for the GPU slightly lower (not measured) |
+| Windows side: PCI root, AppleBcmWlan, Bluetooth stack loaded; INTx 695 | guest | DPC/ISR load on the cores the game uses, only with traffic | idle: none expected; with traffic: the object of G-COMBO-2 |
+| MDCR pre-entry value | `hv_guest_cpu_state.c` | standalone launch only; the assisted launcher writes the same value | none on the bench (assisted) |
+
+Not verified from source by me:
+- The build record of image fab4356f was not found on the Mac under `.local/experiments`; the flag list above is
+  the architect's. The bench owner states the image hash and make line in BEFORE.
+- The launcher environment of the Wi-Fi profile (guest RAM profile, WOM1_CPPC, Wi-Fi proxy opt-ins such as the
+  DMA window and INTx). A different guest RAM profile or CPPC setting would be a second variable; BEFORE must
+  list both environments side by side.
+- That the Wi-Fi image still prints the GPU-pair validity lines (CPPC capacity scale 418..1439, one guest-surface
+  register line, system cache enabled).
+
+Conclusion from source: nothing in the diff touches stage-2 RAM mappings, the performance-state path, the system
+cache or GPU brokering; the expected GPU difference between the pairs is zero within the gate tolerance, with
+two places to look if it is not: the 10-s print and package temperature.
