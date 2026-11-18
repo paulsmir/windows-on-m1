@@ -1280,6 +1280,9 @@ class W5Connect(unittest.TestCase):
         for r in ("TxNzAssoc", "TxHistAssoc", "TxBursts", "TxBurstFirst", "TxBurstLast"):
             self.assertIn(f'L"{r}"', bt)
         self.assertIn('L"AssocChanClass"', MP)
+        # 0.1.69.1: the steady non-zero count split by "a scan was running"
+        self.assertIn("InterlockedIncrement(&Ctx->TxNzInScan);", BUS)
+        self.assertIn('L"TxNzInScanAssoc"', BUS)
         self.assertIn("bcm_chanspec_pack(band, width, dfs)", MP)
         drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
         self.assertIn("BcmBusAssocClear(bus);", drop)

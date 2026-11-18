@@ -318,7 +318,8 @@ typedef struct BCM_BUS {
     volatile LONG TxStatusHist[16], TxStatusLastNz;
     /* 0.1.69.0 (EXP2707): TX statuses per association and per-second bursts */
     ULONG TxHistPrev[16], TxHistAssocBase[16];
-    LONG TxNzPrevTick, TxNzAssocBase;
+    LONG TxNzPrevTick, TxNzAssocBase, TxNzInScanAssocBase;
+    volatile LONG TxNzInScan;            /* 0.1.69.1: non-zero TX statuses while a scan runs */
     ULONG AssocAtMs;
     volatile LONG AssocMarked;
     bcm_txburst TxBurst;

@@ -1683,6 +1683,10 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                 InterlockedExchange(&Ctx->LastTxStatusMs, (LONG)BcmTraceMs(Ctx));
                 if (d.tx_status) {
                     InterlockedIncrement(&Ctx->TxStatusNonZero);
+                    /* 0.1.69.1 (EXP2707 steady 1-4/min): split by "a scan was running", to
+                     * test whether our own off-channel excursions produce the steady count */
+                    if (InterlockedCompareExchange(&Ctx->ScanActive, 0, 0))
+                        InterlockedIncrement(&Ctx->TxNzInScan);
                     /* 0.1.27.0: the value brcmfmac ignores, as a histogram (15 = >= 15) */
                     InterlockedIncrement(&Ctx->TxStatusHist[d.tx_status < 15u ? d.tx_status : 15u]);
                     InterlockedExchange(&Ctx->TxStatusLastNz, (LONG)d.tx_status);
@@ -2568,6 +2572,7 @@ VOID BcmBusAssocMark(_In_ PBCM_BUS Ctx)
     BcmTxHistNow(Ctx, Ctx->TxHistAssocBase);
     RtlCopyMemory(Ctx->TxHistPrev, Ctx->TxHistAssocBase, sizeof(Ctx->TxHistPrev));
     Ctx->TxNzAssocBase = Ctx->TxNzPrevTick = InterlockedCompareExchange(&Ctx->TxStatusNonZero, 0, 0);
+    Ctx->TxNzInScanAssocBase = InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0);
     Ctx->AssocAtMs = BcmTraceMs(Ctx);
     bcm_txburst_reset(&Ctx->TxBurst);
     InterlockedExchange(&Ctx->AssocMarked, 1);
@@ -2597,6 +2602,8 @@ static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     for (k = 0; k < 16u; k++)
         d[k] = now[k] - Ctx->TxHistAssocBase[k];
     BcmWriteReceipt(Device, L"TxNzAssoc", (ULONG)(nz - Ctx->TxNzAssocBase));
+    BcmWriteReceipt(Device, L"TxNzInScanAssoc",                       /* 0.1.69.1 */
+                    (ULONG)(InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0) - Ctx->TxNzInScanAssocBase));
     BcmWriteReceiptBinary(Device, L"TxHistAssoc", d, (ULONG)sizeof(d));
     BcmWriteReceipt(Device, L"TxBursts", Ctx->TxBurst.bursts);
     if (Ctx->TxBurst.bursts) {
@@ -2870,6 +2877,7 @@ VOID BcmDataWriteReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"M4Holds", (ULONG)Ctx->M4Holds);
     BcmWriteReceipt(Device, L"M4HoldTimeouts", (ULONG)Ctx->M4HoldTimeouts);
     BcmWriteReceipt(Device, L"TxStatusNonZero", (ULONG)Ctx->TxStatusNonZero);
+    BcmWriteReceipt(Device, L"TxNzInScan", (ULONG)InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0));   /* 0.1.69.1 */
     {
         /* 8 bytes per event {kind, class, aux, ms}: classes and codes only */
         bcm_ktrace_ent e[BCM_KTRACE_MAX];
