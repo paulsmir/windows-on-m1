@@ -1,0 +1,47 @@
+{
+  "note": "Every built AppleAudio package: one version = one source. tests/test_audio_package_registry.py fails when the work tree's DriverVer equals a recorded version with a different source hash (tools/audio/driver_source_hash.py). Install by sys_sha256, never by version.",
+  "packages": {
+    "0.1.12.5": {
+      "commit": "51490df745e798c03fdd38d98645cf7c05802a4a",
+      "source_hash": "80d9eefee160042f81dd8a22cee4a73d35089f7674670f07dd2705c4f3bc6a10",
+      "sys_sha256": "18e5a75b8b23d0e8e88ce33df6e33bb567cf53cfa9bc0a892edc16fef3b5eee8",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-51490df7"
+    },
+    "0.1.12.6": {
+      "commit": "2d57884eb19b50ee025bf969a53e81faa6e65b77",
+      "source_hash": "b200bb6ccdf2f6a3e362e1d626645e2db679327cce505bf12a8379515fbb3a3e",
+      "sys_sha256": "c953d3a5bd6609a23bf66b634ad35985843dc5d5807f60af21c9c6afc3226ea1",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-2d57884e"
+    },
+    "0.1.12.7": {
+      "commit": "26e83fcc438ddd6cdfa77fc2ca922119cf23873b",
+      "source_hash": "6dd9d9591227d4cbe8f48263eb33b4fb30ac693b7482b7afcb91a09ae86846ab",
+      "sys_sha256": "06f95093d977ffc003bf5a830e3472366f559cd8581a0afcc84e8d204334ca49",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-26e83fcc"
+    },
+    "0.1.12.8": {
+      "commit": "30af9a1ffb39dc1c0b5474c727705a472fc472bb",
+      "source_hash": "1c61f9a6aafc7867caff6ca3a67d087e2f1fbae0cd217d1e7eef134d5132a38d",
+      "sys_sha256": "5330e0ab87c3c728ff89efaff4a5c66c86906b76b3016ad9dffca611ebaf1361",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-30af9a1f"
+    },
+    "0.1.12.10": {
+      "commit": "b399395f05a4d2d94672c74976fd915b8d5209a4",
+      "source_hash": "ec449d647eb883851b9f60d24371a6cb763c3f9c7c82f7cfd0c2a2f6b20edf85",
+      "sys_sha256": "c12e22a216c8b0c51d57f28e2d26af304061b6f5ef911493703c982010404680",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-b399395f"
+    },
+    "0.1.12.11": {
+      "commit": "9aaeb91669c89b279e44bf4d42ccb56625259c35",
+      "source_hash": "4ede3a2d33356229391f935464203045feb1abd50083ee168428c6d27f41cdd4",
+      "sys_sha256": "79366f2f2a2873731270c6914d3c90637f197debc85ba85bf2b17e1d6425015a",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-9aaeb916"
+    },
+    "0.1.12.12": {
+      "commit": "a5bcd24f3022097e105b5077e44a1c6f6c4bced1",
+      "source_hash": "68956027086016ace7a0a3fa3cb6ab81fcf3798d99120db1a2b6c85d57dc3ff1",
+      "sys_sha256": "524bcb3cc055f10f78c4e5bafe6ce237ae6f0fed55d03231377349f359a215ba",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-a5bcd24f"
+    }
+  }
+}
