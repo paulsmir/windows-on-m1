@@ -134,6 +134,7 @@ def dma_window() -> tuple[int, int]:
 def save(mac: bytes) -> Path:
     if not valid_mac(mac):
         raise SystemExit("WLAN_MAC_ERROR invalid address in the ADT (len/unicast/zero)")
+    check_allowlist_excludes(mac)
     path = mac_file()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -151,6 +152,7 @@ def load() -> bytes:
         raise SystemExit("WLAN_MAC_ERROR no host file; run 'read' at Running proxy first")
     if not valid_mac(mac):
         raise SystemExit("WLAN_MAC_ERROR host file is not a valid 6-byte unicast address")
+    check_allowlist_excludes(mac)
     return mac
 
 
@@ -179,6 +181,24 @@ _HEX = rb"[0-9A-Fa-f]{2}"
 BSSID_RE = re.compile(rb"(?<![0-9A-Fa-f:-])" + _HEX + rb"([:-])" + _HEX + rb"(?:\1" + _HEX + rb"){4}(?![0-9A-Fa-f:-])")
 _BENIGN = {b"000000000000", b"ffffffffffff"}
 
+# Exact address-shaped values known not to be any real device, so the BSSID-text heuristic
+# passes them.  Exact flattened values only (no wildcard, no prefix): any other address-shaped
+# text still fails, and the real-address check in scan() runs first and is not affected.
+# Each value is multicast or locally administered, so it can never be a factory address.
+KNOWN_NOT_REAL = {
+    b"a55ac33c9669": "Mu MUCPCWIFI002 SSDT template placeholder (XDSD local-mac-address bytes "
+                     "A5 5A C3 3C 96 69, multicast); the patcher refuses multicast, so it is never published",
+    b"02005e100001": "fixed fake test address (locally administered) planted by tests/test_mu_wlan_mac.py "
+                     "and quoted in docs/drivers/wifi-bt/MU_D17_MAC.md",
+    b"020001000100": "fixed fake test address (locally administered) quoted in docs/drivers/wifi-bt/MU_D17_MAC.md",
+}
+
+
+def check_allowlist_excludes(mac: bytes) -> None:
+    """The allowlist must never cover the real address: save() and load() refuse it."""
+    if mac.hex().encode() in KNOWN_NOT_REAL:
+        raise SystemExit("WLAN_MAC_ERROR the address is in KNOWN_NOT_REAL (a placeholder or fake value)")
+
 
 def bssid_like(data: bytes) -> bool:
     texts = [data]
@@ -189,7 +209,7 @@ def bssid_like(data: bytes) -> bool:
     for t in texts:
         for m in BSSID_RE.finditer(t):
             flat = re.sub(rb"[:-]", b"", m.group(0)).lower()
-            if flat not in _BENIGN:
+            if flat not in _BENIGN and flat not in KNOWN_NOT_REAL:
                 return True
     return False
 
