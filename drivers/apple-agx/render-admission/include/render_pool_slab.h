@@ -15,8 +15,13 @@
  * ExecuteCommandLists replay ("must-complete": Mesa has no unwind for it, a
  * refusal costs the application its device) may, when the Windows memory
  * floor refuses it a slab, be covered from this many slabs the pool took
- * earlier. 32 slabs x 2 MiB = 64 MiB (the largest such refusal on record is
- * 15 MiB, EXP2719).
+ * earlier. 16 slabs x 2 MiB = 32 MiB. Size (C1, after EXP2733): the
+ * largest replay-time (must-complete) request refused on record is 15 MiB
+ * (EXP2719); three drilled draws took 6 MiB in total (EXP2733); and the
+ * reserve's cost is locked memory for the whole session (below), so it is
+ * not larger than that evidence needs. A request larger than what the
+ * reserve holds is never partly drawn: it counts MustCompleteExhausted and
+ * takes the ordinary refusal, so it stays visible in the receipt.
  * - The reserve is TAKEN and REFILLED only on a sample on which the floor
  *   itself would allow an ordinary slab (LowMemoryCondition clear at that
  *   sample; MayRefill), and is NEVER refilled while LowMemoryCondition is
@@ -29,13 +34,13 @@
  *   only after the floor refused, and only when the reserve covers the whole
  *   shortfall; otherwise the path is exactly the ordinary refusal. A process
  *   that marks every creation can exhaust the reserve and nothing else.
- * - Cost, stated plainly: once taken, these 64 MiB stay locked for as long
+ * - Cost, stated plainly: once taken, these 32 MiB stay locked for as long
  *   as the adapter runs - in practice the whole session, DWM always holds a
  *   device - whether or not any replay ever needs them. It is not free when
  *   idle.
  * The reserve is a count of slabs, not particular slabs: the pool holds
  * EmergencySlabs slabs more than its promises need. */
-#define ADMISSION_POOL_EMERGENCY_SLABS 32u
+#define ADMISSION_POOL_EMERGENCY_SLABS 16u
 #define ADMISSION_POOL_RESERVE_MUST_COMPLETE 1u
 /* R1 diagnostic drill (pool_windows.c, Wom1PoolRefuseDrill; default off).
  * DRILL_FLOOR: the floor refuses this reservation regardless of memory and

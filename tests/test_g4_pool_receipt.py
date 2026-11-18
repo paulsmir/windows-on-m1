@@ -107,7 +107,7 @@ int main(void) {
     r.PoolPercent = 75; r.PolicyPercent = 75; r.PolicyMaxPercent = 80;
     r.PolicyCpuOnlyMiB = 16384; r.PolicyFlags = 1u | 2u | 8u;
     r.HeadroomRefusals = 6;
-    r.ReserveSlabsHeld = 29; r.ReserveSlabsTarget = 32;
+    r.ReserveSlabsHeld = 13; r.ReserveSlabsTarget = 16;
     r.MustCompleteReservations = 4100; r.MustCompleteDraws = 2;
     r.MustCompleteDrawBytes = 3 * 2097152ULL; r.MustCompleteExhausted = 1;
     r.ReserveRefills = 35;
@@ -132,7 +132,7 @@ int main(void) {
         self.assertIsNone(got['pool_ladder'])
         reserve = {k: v for k, v in got['emergency_reserve'].items() if k != 'meaning'}
         self.assertEqual(reserve, dict(
-            reserve_slabs_held=29, reserve_slabs_target=32, reserve_bytes_held=29 * 2097152,
+            reserve_slabs_held=13, reserve_slabs_target=16, reserve_bytes_held=13 * 2097152,
             must_complete_reservations=4100, must_complete_draws=2,
             must_complete_draw_bytes=3 * 2097152, must_complete_exhausted=1,
             reserve_refills=35))

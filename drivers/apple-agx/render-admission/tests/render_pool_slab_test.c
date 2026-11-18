@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define SLOTS ADMISSION_POOL_SLAB_SLOTS
+#define ES ADMISSION_POOL_EMERGENCY_SLABS /* R1 reserve, in slabs */
 static unsigned news, frees, fail_new_at, low_memory, growth_checks, fail_growth_at;
 #define LIVE_SLABS 256u
 static ADMISSION_POOL_SLAB *live_slabs[LIVE_SLABS];
@@ -348,7 +349,7 @@ static void test_reserve_overflow_preserves_backing(void)
     assert(slabs.Reserved == 0 && frees == 1);
 }
 
-/* R1 fixture: a pool with the 64 MiB emergency reserve configured. */
+/* R1 fixture: a pool with the emergency reserve configured (ES slabs). */
 static void reset_emergency(void)
 {
     reset(0);
@@ -374,7 +375,7 @@ static void fill_emergency(void)
 static void test_emergency_reserve_is_taken_only_when_memory_is_not_low(void)
 {
     reset_emergency();
-    assert(ADMISSION_POOL_EMERGENCY_SLABS == 32u); /* 32 x 2 MiB = 64 MiB */
+    assert(ES == 16u); /* 16 x 2 MiB = 32 MiB */
     may_refill = 0;
     assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 0);
     assert(news == 0 && slabs.EmergencySlabs == 0 && refill_checks == 1);
@@ -382,9 +383,9 @@ static void test_emergency_reserve_is_taken_only_when_memory_is_not_low(void)
     assert(AdmissionPoolSlabEmergencyRefill(&slabs, 8) == 8);
     assert(news == 8 && slabs.EmergencySlabs == 8 && slabs.Stats.Slabs == 8);
     assert(AdmissionPoolSlabEmergencyRefill(&slabs, 0) == 0 && news == 8);
-    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 24);
-    assert(news == 32 && slabs.EmergencySlabs == 32 && slabs.Stats.EmergencyRefills == 32);
-    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 0 && news == 32);
+    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == ES - 8);
+    assert(news == ES && slabs.EmergencySlabs == ES && slabs.Stats.EmergencyRefills == ES);
+    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 0 && news == ES);
     /* Windows has no page: the reserve stays where it is. */
     reset_emergency();
     may_refill = 1;
@@ -413,12 +414,12 @@ static void test_pressure_reclaim_leaves_the_emergency_reserve(void)
     fill_emergency();
     assert(!AdmissionPoolSlabHasSurplus(&slabs, 0));
     AdmissionPoolSlabUnreserve(&slabs, 0);
-    assert(frees == 0 && slabs.Stats.Slabs == 32 && slabs.EmergencySlabs == 32);
+    assert(frees == 0 && slabs.Stats.Slabs == ES && slabs.EmergencySlabs == ES);
     /* An ordinary allocation comes and goes: its slabs return, the reserve stays. */
     assert(AdmissionPoolSlabReserve(&slabs, 3 * SLOTS));
-    assert(news == 35 && slabs.Stats.Slabs == 35);
+    assert(news == ES + 3 && slabs.Stats.Slabs == ES + 3);
     AdmissionPoolSlabUnreserve(&slabs, 3 * SLOTS);
-    assert(frees == 3 && slabs.Stats.Slabs == 32 && slabs.EmergencySlabs == 32);
+    assert(frees == 3 && slabs.Stats.Slabs == ES && slabs.EmergencySlabs == ES);
     AdmissionPoolSlabUnreserve(&slabs, 0);
     assert(frees == 3);
     /* The ordinary spare cache is counted beside the reserve, not out of it:
@@ -428,12 +429,12 @@ static void test_pressure_reclaim_leaves_the_emergency_reserve(void)
     assert(AdmissionPoolSlabPrefillWants(&slabs) == 2);
     assert(AdmissionPoolSlabReserve(&slabs, 3 * SLOTS));
     AdmissionPoolSlabUnreserve(&slabs, 3 * SLOTS);
-    assert(slabs.Stats.Slabs == 34 && frees == 4);
+    assert(slabs.Stats.Slabs == ES + 2 && frees == 4);
     assert(AdmissionPoolSlabPrefillWants(&slabs) == 0);
     assert(AdmissionPoolSlabHasSurplus(&slabs, 1) && !AdmissionPoolSlabHasSurplus(&slabs, 2));
     slabs.SpareLimit = 0;
     AdmissionPoolSlabUnreserve(&slabs, 0);
-    assert(slabs.Stats.Slabs == 32 && frees == 6 && slabs.EmergencySlabs == 32);
+    assert(slabs.Stats.Slabs == ES && frees == 6 && slabs.EmergencySlabs == ES);
     /* Slots that outlive their promise do not eat the reserve either. */
     {
         ADMISSION_POOL_SLAB *s[SLOTS];
@@ -441,10 +442,10 @@ static void test_pressure_reclaim_leaves_the_emergency_reserve(void)
         assert(AdmissionPoolSlabReserve(&slabs, SLOTS));
         assert(AdmissionPoolSlabTake(&slabs, SLOTS, s, slot));
         AdmissionPoolSlabUnreserve(&slabs, SLOTS);
-        assert(slabs.Stats.Slabs == 33 && slabs.LiveSlots == SLOTS);
+        assert(slabs.Stats.Slabs == ES + 1 && slabs.LiveSlots == SLOTS);
         for (unsigned i = 0; i < SLOTS; ++i)
             AdmissionPoolSlabGive(&slabs, s[i], slot[i]);
-        assert(slabs.Stats.Slabs == 32 && slabs.LiveSlots == 0);
+        assert(slabs.Stats.Slabs == ES && slabs.LiveSlots == 0);
     }
     AdmissionPoolSlabDrain(&slabs);
     assert(slabs.EmergencySlabs == 0 && slabs.Stats.Slabs == 0);
@@ -461,54 +462,54 @@ static void test_must_complete_draws_on_the_emergency_reserve(void)
     reset_emergency();
     fill_emergency();
     assert(AdmissionPoolSlabReserve(&slabs, 20)); /* 12 slots of this slab stay free */
-    assert(news == 33);
+    assert(news == ES + 1);
     low_memory = 1;
     /* Ordinary: refused as today, the reserve untouched and not even asked. */
     assert(!AdmissionPoolSlabReserve(&slabs, 40));
     assert(!AdmissionPoolSlabReserveEx(&slabs, 40, 0u));
-    assert(slabs.EmergencySlabs == 32 && draw_checks == 0);
+    assert(slabs.EmergencySlabs == ES && draw_checks == 0);
     assert(slabs.Stats.ReserveFailures == 2 && slabs.Stats.FloorRefusals == 2);
     assert(slabs.Stats.MustCompleteDraws == 0 && slabs.Stats.MustCompleteExhausted == 0);
     /* Partial: 12 held slots + one reserve slab cover 40. */
     assert(AdmissionPoolSlabReserveEx(&slabs, 40, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Reserved == 60 && slabs.EmergencySlabs == 31 && news == 33);
+    assert(slabs.Reserved == 60 && slabs.EmergencySlabs == ES - 1 && news == ES + 1);
     assert(slabs.Stats.MustCompleteDraws == 1 && slabs.Stats.MustCompleteDrawSlabs == 1);
     assert(slabs.Stats.ReserveFailures == 2 && slabs.Stats.FloorRefusals == 2);
-    assert(slabs.Stats.Slabs == 33); /* the drawn slab is an ordinary held slab now */
+    assert(slabs.Stats.Slabs == ES + 1); /* the drawn slab is an ordinary held slab now */
     /* Covered by held slots (4 left): no floor, no draw. */
     assert(AdmissionPoolSlabReserveEx(&slabs, 4, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 31 && slabs.Stats.MustCompleteDraws == 1);
-    /* Too large (32 slabs wanted, 31 held): today's path, nothing drawn. */
-    assert(!AdmissionPoolSlabReserveEx(&slabs, 32 * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Reserved == 64 && slabs.EmergencySlabs == 31 && news == 33 && frees == 0);
+    assert(slabs.EmergencySlabs == ES - 1 && slabs.Stats.MustCompleteDraws == 1);
+    /* Too large (ES slabs wanted, ES - 1 held): today's path, nothing drawn. */
+    assert(!AdmissionPoolSlabReserveEx(&slabs, ES * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Reserved == 64 && slabs.EmergencySlabs == ES - 1 && news == ES + 1 && frees == 0);
     assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.Stats.MustCompleteDraws == 1);
     assert(slabs.Stats.ReserveFailures == 3 && slabs.Stats.FloorRefusals == 3);
-    /* Exact: all 31 remaining slabs. */
-    assert(AdmissionPoolSlabReserveEx(&slabs, 31 * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 0 && news == 33 && slabs.Stats.Slabs == 33);
-    assert(slabs.Stats.MustCompleteDraws == 2 && slabs.Stats.MustCompleteDrawSlabs == 32);
+    /* Exact: all ES - 1 remaining slabs. */
+    assert(AdmissionPoolSlabReserveEx(&slabs, (ES - 1) * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.EmergencySlabs == 0 && news == ES + 1 && slabs.Stats.Slabs == ES + 1);
+    assert(slabs.Stats.MustCompleteDraws == 2 && slabs.Stats.MustCompleteDrawSlabs == ES);
     /* Exhausted: fail closed, exactly an ordinary floor refusal. */
     assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Stats.MustCompleteExhausted == 2 && slabs.Reserved == 64 + 31 * SLOTS);
+    assert(slabs.Stats.MustCompleteExhausted == 2 && slabs.Reserved == 64 + (ES - 1) * SLOTS);
     assert(slabs.Stats.ReserveFailures == 4 && slabs.Stats.FloorRefusals == 4);
     /* NEVER refilled while memory is low; refilled on the first allowed sample. */
     may_refill = 0;
     assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 0);
-    assert(slabs.EmergencySlabs == 0 && news == 33);
+    assert(slabs.EmergencySlabs == 0 && news == ES + 1);
     low_memory = 0;
     may_refill = 1;
-    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == 32);
-    assert(slabs.EmergencySlabs == 32 && news == 65 && slabs.Stats.Slabs == 65);
+    assert(AdmissionPoolSlabEmergencyRefill(&slabs, ~0ULL) == ES);
+    assert(slabs.EmergencySlabs == ES && news == 2 * ES + 1 && slabs.Stats.Slabs == 2 * ES + 1);
     /* The drawn slabs belong to the allocation: ending it returns them. */
-    AdmissionPoolSlabUnreserve(&slabs, 64 + 31 * SLOTS);
-    assert(slabs.Reserved == 0 && slabs.Stats.Slabs == 32 && slabs.EmergencySlabs == 32);
+    AdmissionPoolSlabUnreserve(&slabs, 64 + (ES - 1) * SLOTS);
+    assert(slabs.Reserved == 0 && slabs.Stats.Slabs == ES && slabs.EmergencySlabs == ES);
 
     /* Growth that the floor cuts short is completed from the reserve. */
     reset_emergency();
     fill_emergency();
     fail_growth_at = growth_checks + 2; /* first slab allowed, second refused */
     assert(AdmissionPoolSlabReserveEx(&slabs, 3 * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(news == 33 && slabs.EmergencySlabs == 30 && slabs.Stats.Slabs == 33);
+    assert(news == ES + 1 && slabs.EmergencySlabs == ES - 2 && slabs.Stats.Slabs == ES + 1);
     assert(slabs.Stats.MustCompleteDrawSlabs == 2 && frees == 0);
 
     /* A refusal the reserve does not cover (missing signal: MayDraw 0) and a
@@ -518,13 +519,13 @@ static void test_must_complete_draws_on_the_emergency_reserve(void)
     low_memory = 1;
     may_draw = 0;
     assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 32 && draw_checks == 1);
+    assert(slabs.EmergencySlabs == ES && draw_checks == 1);
     assert(slabs.Stats.MustCompleteExhausted == 0 && slabs.Stats.FloorRefusals == 1);
     low_memory = 0;
     may_draw = 1;
     fail_new_at = news + 1;
     assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 32 && slabs.Stats.NewSlabFailures == 1);
+    assert(slabs.EmergencySlabs == ES && slabs.Stats.NewSlabFailures == 1);
     assert(slabs.Stats.MustCompleteDraws == 0 && slabs.Stats.MustCompleteExhausted == 0);
 
     /* No reserve configured (old behaviour): the mark changes nothing. */
@@ -553,18 +554,18 @@ static void test_unmarked_work_never_uses_the_emergency_reserve(void)
         assert(AdmissionPoolSlabReserve(&slabs, SLOTS));
         assert(AdmissionPoolSlabTake(&slabs, SLOTS, s, slot));
         AdmissionPoolSlabUnreserve(&slabs, SLOTS);
-        assert(slabs.Stats.Slabs == 1u + (with ? 32u : 0u));
+        assert(slabs.Stats.Slabs == 1u + (with ? ES : 0u));
         low_memory = 1;
         assert(!AdmissionPoolSlabTakePrivate(&slabs, &lease));
         /* a promise the held slab count covers needs no page, as before */
         assert(AdmissionPoolSlabReserve(&slabs, SLOTS));
         assert(!AdmissionPoolSlabReserve(&slabs, 1));
         AdmissionPoolSlabUnreserve(&slabs, SLOTS);
-        assert(slabs.EmergencySlabs == (with ? 32u : 0u));
-        assert(news == 1u + (with ? 32u : 0u));
+        assert(slabs.EmergencySlabs == (with ? ES : 0u));
+        assert(news == 1u + (with ? ES : 0u));
         low_memory = 0;
         assert(AdmissionPoolSlabTakePrivate(&slabs, &lease));
-        assert(slabs.Stats.Slabs == 2u + (with ? 32u : 0u));
+        assert(slabs.Stats.Slabs == 2u + (with ? ES : 0u));
         /* the lease's slab has 31 free slots: the next lease needs no growth */
         low_memory = 1;
         assert(AdmissionPoolSlabTakePrivate(&slabs, &second));
@@ -572,8 +573,8 @@ static void test_unmarked_work_never_uses_the_emergency_reserve(void)
         assert(AdmissionPoolSlabGivePrivate(&slabs, &lease));
         for (unsigned i = 0; i < SLOTS; ++i)
             AdmissionPoolSlabGive(&slabs, s[i], slot[i]);
-        assert(slabs.Stats.Slabs == (with ? 32u : 0u));
-        assert(slabs.EmergencySlabs == (with ? 32u : 0u));
+        assert(slabs.Stats.Slabs == (with ? ES : 0u));
+        assert(slabs.EmergencySlabs == (with ? ES : 0u));
     }
 }
 
@@ -594,29 +595,29 @@ static void test_drill_forces_the_floor_path(void)
     assert(!AdmissionPoolSlabReserveEx(&slabs, 2, ADMISSION_POOL_RESERVE_DRILL_FLOOR));
     assert(slabs.Reserved == 4 && growth_checks == 0 && draw_checks == 0);
     assert(slabs.Stats.ReserveFailures == 1 && slabs.Stats.FloorRefusals == 1);
-    assert(slabs.EmergencySlabs == 32 && news == 33 && frees == 0);
+    assert(slabs.EmergencySlabs == ES && news == ES + 1 && frees == 0);
     assert(AdmissionPoolSlabReserveEx(&slabs, 2, 0u)); /* the same request, undrilled */
     assert(slabs.Reserved == 6);
     /* must-complete: 40 slots -> two reserve slabs, no Windows page */
     assert(AdmissionPoolSlabReserveEx(&slabs, 40, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
                                                   ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == 30 && news == 33);
+    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == ES - 2 && news == ES + 1);
     assert(slabs.Stats.MustCompleteDraws == 1 && slabs.Stats.MustCompleteDrawSlabs == 2);
     assert(slabs.Stats.ReserveFailures == 1 && growth_checks == 0 && draw_checks == 1);
     /* must-complete with the reserve treated as empty: the exhausted path */
     assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
         ADMISSION_POOL_RESERVE_DRILL_EMPTY | ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == 30);
+    assert(slabs.Reserved == 46 && slabs.EmergencySlabs == ES - 2);
     assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.Stats.MustCompleteDraws == 1);
     assert(slabs.Stats.ReserveFailures == 2 && slabs.Stats.FloorRefusals == 2);
     /* DRILL_EMPTY alone (no drill floor) is not a flag anybody passes: no effect */
     assert(AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_EMPTY |
                                                  ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.EmergencySlabs == 30);
+    assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.EmergencySlabs == ES - 2);
     /* more than the reserve holds: exhausted, not a partial draw */
-    assert(!AdmissionPoolSlabReserveEx(&slabs, 31 * SLOTS, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+    assert(!AdmissionPoolSlabReserveEx(&slabs, (ES - 1) * SLOTS, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
                                                            ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 30 && slabs.Stats.MustCompleteExhausted == 2);
+    assert(slabs.EmergencySlabs == ES - 2 && slabs.Stats.MustCompleteExhausted == 2);
     /* an overflowing request is refused before the drill is reached */
     assert(!AdmissionPoolSlabReserveEx(&slabs, ~0ULL, ADMISSION_POOL_RESERVE_DRILL_FLOOR));
     assert(slabs.Stats.ReserveFailures == 4 && slabs.Stats.FloorRefusals == 3);
@@ -634,7 +635,7 @@ static void test_drill_forces_the_floor_path(void)
  *     held slots >= live slots + reserve slots.
  * A Take beyond the promise (a move overlap: the destination is taken before
  * the source is given back) found those free slots and handed them out; the
- * count still said 32 slabs, a must-complete draw then "succeeded" by count,
+ * count still said all its slabs, a must-complete draw then "succeeded" by count,
  * and the Take of the drawn reservation had to get a new slab from Windows
  * (or fail) - the one thing the reserve exists to avoid. Take now leaves the
  * reserve's slots alone: beyond them it grows as it did before R1 (when no
@@ -646,54 +647,54 @@ static int reserve_is_whole(void)
 }
 static void test_take_leaves_the_emergency_reserve_slots(void)
 {
-    static ADMISSION_POOL_SLAB *slab[34 * SLOTS];
-    static unsigned slot[34 * SLOTS];
+    static ADMISSION_POOL_SLAB *slab[(ES + 2) * SLOTS];
+    static unsigned slot[(ES + 2) * SLOTS];
     ADMISSION_POOL_SLAB **src = slab, **dst = slab + SLOTS, **drawn = slab + 2 * SLOTS;
     unsigned *src_slot = slot, *dst_slot = slot + SLOTS, *drawn_slot = slot + 2 * SLOTS;
 
     /* No overlap: must-complete draw, then its Take with NewSlab unavailable. */
     reset_emergency();
     fill_emergency();
-    assert(AdmissionPoolSlabReserve(&slabs, 20) && news == 33);
+    assert(AdmissionPoolSlabReserve(&slabs, 20) && news == ES + 1);
     assert(AdmissionPoolSlabTake(&slabs, 20, src, src_slot) && reserve_is_whole());
     low_memory = 1;
     assert(AdmissionPoolSlabReserveEx(&slabs, 40, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 31 && news == 33);
+    assert(slabs.EmergencySlabs == ES - 1 && news == ES + 1);
     fail_new_at = news + 1; /* Windows has nothing to give */
     assert(AdmissionPoolSlabTake(&slabs, 40, drawn, drawn_slot));
-    assert(news == 33 && slabs.Stats.NewSlabFailures == 0);
-    assert(slabs.LiveSlots == 60 && slabs.EmergencySlabs == 31 && reserve_is_whole());
+    assert(news == ES + 1 && slabs.Stats.NewSlabFailures == 0);
+    assert(slabs.LiveSlots == 60 && slabs.EmergencySlabs == ES - 1 && reserve_is_whole());
 
     /* Move overlap: 32 promised and live, then the destination's 32. */
     reset_emergency();
     fill_emergency();
-    assert(AdmissionPoolSlabReserve(&slabs, SLOTS) && news == 33);
+    assert(AdmissionPoolSlabReserve(&slabs, SLOTS) && news == ES + 1);
     assert(AdmissionPoolSlabTake(&slabs, SLOTS, src, src_slot));
-    assert(slabs.LiveSlots == SLOTS && slabs.Empty == 32 && reserve_is_whole());
+    assert(slabs.LiveSlots == SLOTS && slabs.Empty == ES && reserve_is_whole());
     /* NewSlab unavailable: the overlap Take fails as it did before R1 (no
      * free slot then), all or nothing, and the reserve keeps its slots. */
     fail_new_at = news + 1;
     assert(!AdmissionPoolSlabTake(&slabs, SLOTS, dst, dst_slot));
-    assert(slabs.Stats.NewSlabFailures == 1 && news == 34);
-    assert(slabs.LiveSlots == SLOTS && slabs.Empty == 32 && slabs.EmergencySlabs == 32);
-    assert(slabs.Stats.Slabs == 33 && reserve_is_whole());
+    assert(slabs.Stats.NewSlabFailures == 1 && news == ES + 2);
+    assert(slabs.LiveSlots == SLOTS && slabs.Empty == ES && slabs.EmergencySlabs == ES);
+    assert(slabs.Stats.Slabs == ES + 1 && reserve_is_whole());
     /* NewSlab available: it grows by one slab instead of using the reserve. */
     fail_new_at = 0;
     assert(AdmissionPoolSlabTake(&slabs, SLOTS, dst, dst_slot));
-    assert(news == 35 && slabs.Stats.Slabs == 34 && slabs.LiveSlots == 2 * SLOTS);
-    assert(slabs.EmergencySlabs == 32 && slabs.Empty == 32 && reserve_is_whole());
+    assert(news == ES + 3 && slabs.Stats.Slabs == ES + 2 && slabs.LiveSlots == 2 * SLOTS);
+    assert(slabs.EmergencySlabs == ES && slabs.Empty == ES && reserve_is_whole());
     /* A draw of the whole reserve during the overlap: every drawn slot
      * exists, so its Take needs no slab from Windows. */
     low_memory = 1;
-    assert(AdmissionPoolSlabReserveEx(&slabs, 32 * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
-    assert(slabs.EmergencySlabs == 0 && slabs.Stats.MustCompleteDrawSlabs == 32 && news == 35);
+    assert(AdmissionPoolSlabReserveEx(&slabs, ES * SLOTS, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.EmergencySlabs == 0 && slabs.Stats.MustCompleteDrawSlabs == ES && news == ES + 3);
     fail_new_at = news + 1;
-    assert(AdmissionPoolSlabTake(&slabs, 32 * SLOTS, drawn, drawn_slot));
-    assert(news == 35 && slabs.Stats.NewSlabFailures == 1 && slabs.Empty == 0);
-    assert(slabs.LiveSlots == 34 * SLOTS && reserve_is_whole());
+    assert(AdmissionPoolSlabTake(&slabs, ES * SLOTS, drawn, drawn_slot));
+    assert(news == ES + 3 && slabs.Stats.NewSlabFailures == 1 && slabs.Empty == 0);
+    assert(slabs.LiveSlots == (ES + 2) * SLOTS && reserve_is_whole());
     /* The overlap ends: the source's slots come back, its slab is surplus. */
     for (unsigned i = 0; i < SLOTS; ++i) AdmissionPoolSlabGive(&slabs, src[i], src_slot[i]);
-    assert(slabs.LiveSlots == 33 * SLOTS && slabs.Stats.Slabs == 33 && frees == 1);
+    assert(slabs.LiveSlots == (ES + 1) * SLOTS && slabs.Stats.Slabs == ES + 1 && frees == 1);
 
     /* No reserve configured: Take is exactly the pre-R1 one. */
     reset(0);
@@ -704,8 +705,40 @@ static void test_take_leaves_the_emergency_reserve_slots(void)
     assert(slabs.LiveSlots == 0 && slabs.Stats.Slabs == 0);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C1 (reserve 32 MiB): a must-complete request larger than the whole reserve
+ * must stay VISIBLE: refused through today's floor-refusal path (promise
+ * rolled back, ReserveFailures and FloorRefusals counted), counted in
+ * MustCompleteExhausted, nothing drawn, the reserve left whole. 40 MiB is
+ * above the 32 MiB reserve (and was below the former 64 MiB one, which drew
+ * it). With memory available the same request is an ordinary reservation. */
+static void test_request_larger_than_the_reserve_is_exhausted(void)
+{
+    const unsigned long long forty_mib = (40ULL << 20) / (64ULL << 10); /* granules */
+    assert(forty_mib == 20u * SLOTS && 20u > ES);
+    reset_emergency();
+    fill_emergency();
+    low_memory = 1;
+    assert(!AdmissionPoolSlabReserveEx(&slabs, forty_mib, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Stats.MustCompleteExhausted == 1 && slabs.Stats.MustCompleteDraws == 0);
+    assert(slabs.Stats.ReserveFailures == 1 && slabs.Stats.FloorRefusals == 1);
+    assert(slabs.Reserved == 0 && slabs.EmergencySlabs == ES && news == ES && frees == 0);
+    /* drilled (DRILL_FLOOR): the same exhausted path */
+    low_memory = 0;
+    assert(!AdmissionPoolSlabReserveEx(&slabs, forty_mib, ADMISSION_POOL_RESERVE_DRILL_FLOOR |
+                                                          ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(slabs.Stats.MustCompleteExhausted == 2 && slabs.Stats.FloorRefusals == 2);
+    assert(slabs.EmergencySlabs == ES && news == ES);
+    /* plenty of memory: an ordinary reservation, the reserve untouched */
+    assert(AdmissionPoolSlabReserveEx(&slabs, forty_mib, ADMISSION_POOL_RESERVE_MUST_COMPLETE));
+    assert(news == ES + 20 && slabs.EmergencySlabs == ES && slabs.Stats.MustCompleteExhausted == 2);
+    AdmissionPoolSlabUnreserve(&slabs, forty_mib);
+    assert(slabs.Stats.Slabs == ES && slabs.EmergencySlabs == ES);
+}
+
 int main(void)
 {
+    test_request_larger_than_the_reserve_is_exhausted();
     test_take_leaves_the_emergency_reserve_slots();
     test_drill_forces_the_floor_path();
     test_emergency_reserve_is_taken_only_when_memory_is_not_low();

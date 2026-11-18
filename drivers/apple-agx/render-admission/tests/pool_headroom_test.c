@@ -25,6 +25,10 @@ typedef int BOOLEAN;
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 #define G ADMISSION_POOL_DEMAND_GRANULE
 #define N 128
+/* R1 reserve in slabs; R0: the G-sized reservations that fill it (4 slabs
+ * each, ADMISSION_POOL_EMERGENCY_REFILL_STEP) plus one. */
+#define ES ADMISSION_POOL_EMERGENCY_SLABS
+#define R0 (ES / 4u + 1u)
 
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 typedef unsigned int ULONG;
@@ -823,24 +827,24 @@ static void test_must_complete_emergency_reserve(void) {
     assert(ADMISSION_POOL_EMERGENCY_REFILL_STEP == 4);
     /* First fill: 4 slabs per reservation, none at start. */
     assert(pool.Slabs.EmergencySlabs == 0);
-    for (unsigned i = 1; i <= 8; ++i) {
+    for (unsigned i = 1; i <= ES / 4u; ++i) {
         assert(AdmissionMemoryPoolReserve(&context, G));
         assert(pool.Slabs.EmergencySlabs == 4 * i);
     }
     assert(AdmissionMemoryPoolReserve(&context, G));
-    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33);
-    assert(pool.Slabs.Reserved == 9 && pool.Slabs.Stats.EmergencyRefills == 32);
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1);
+    assert(pool.Slabs.Reserved == R0 && pool.Slabs.Stats.EmergencyRefills == ES);
     /* Low memory. Ordinary: refused, the reserve untouched. */
     high = 0; low = 1;
     assert(!AdmissionMemoryPoolReserve(&context, 40 * G));
     assert(!AdmissionMemoryPoolReserveEx(&context, 40 * G, FALSE));
-    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33 && !sleeps);
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1 && !sleeps);
     assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
-    /* Must-complete: 23 held slots + one reserve slab; no wait, no page. */
+    /* Must-complete: 32 - R0 held slots + one reserve slab; no wait, no page. */
     pool.Pressure.BudgetMs = 2000;
     assert(AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
-    assert(pool.Slabs.EmergencySlabs == 31 && allocations == 33 && !sleeps);
-    assert(pool.Slabs.Reserved == 49 && pool.ReservedAllocations == 10);
+    assert(pool.Slabs.EmergencySlabs == ES - 1 && allocations == ES + 1 && !sleeps);
+    assert(pool.Slabs.Reserved == R0 + 40 && pool.ReservedAllocations == R0 + 1);
     assert(pool.Slabs.Stats.MustCompleteDraws == 1 && pool.Slabs.Stats.MustCompleteDrawSlabs == 1);
     assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
     assert(pool.Slabs.Stats.ReserveFailures == 2 && !pool.Pressure.Waits);
@@ -849,26 +853,26 @@ static void test_must_complete_emergency_reserve(void) {
     AdmissionMemoryPoolReclaim(&context);
     worker_tick();
     worker_tick();
-    assert(releases == 0 && allocations == 33 && pool.Slabs.EmergencySlabs == 31);
-    assert(pool.Slabs.Stats.Slabs == 33);
+    assert(releases == 0 && allocations == ES + 1 && pool.Slabs.EmergencySlabs == ES - 1);
+    assert(pool.Slabs.Stats.Slabs == ES + 1);
     /* A request the reserve cannot cover takes today's path: the same wait,
      * the same refusal, the same counters as an ordinary creation. */
     before = sleeps;
-    assert(!AdmissionMemoryPoolReserveEx(&context, 33 * 32 * G, TRUE));
+    assert(!AdmissionMemoryPoolReserveEx(&context, (ES + 1) * 32 * G, TRUE));
     assert(sleeps - before == 40 && pool.Pressure.Waits == 1 && pool.Pressure.TimedOut == 1);
-    assert(pool.Slabs.EmergencySlabs == 31 && pool.Slabs.Reserved == 49);
+    assert(pool.Slabs.EmergencySlabs == ES - 1 && pool.Slabs.Reserved == R0 + 40);
     assert(pool.Slabs.Stats.MustCompleteExhausted == 1);
     assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 3);
-    assert(pool.LastReserveFailure.RequestBytes == 33 * 32 * G);
-    assert(!AdmissionMemoryPoolReserveEx(&context, 33 * 32 * G, TRUE)); /* fast-fail window */
+    assert(pool.LastReserveFailure.RequestBytes == (ES + 1) * 32 * G);
+    assert(!AdmissionMemoryPoolReserveEx(&context, (ES + 1) * 32 * G, TRUE)); /* fast-fail window */
     assert(sleeps - before == 40 && pool.Pressure.FastFails == 1);
     /* ... while one it can cover still succeeds inside that window. */
-    assert(AdmissionMemoryPoolReserveEx(&context, 31 * 32 * G, TRUE));
-    assert(pool.Slabs.EmergencySlabs == 0 && allocations == 33);
+    assert(AdmissionMemoryPoolReserveEx(&context, (ES - 1) * 32 * G, TRUE));
+    assert(pool.Slabs.EmergencySlabs == 0 && allocations == ES + 1);
     /* LowMemory clears: the refill resumes (reservation and worker). */
     low = 0;
     worker_tick();
-    assert(pool.Slabs.EmergencySlabs == 4 && allocations == 37);
+    assert(pool.Slabs.EmergencySlabs == 4 && allocations == ES + 5);
     assert(AdmissionMemoryPoolReserve(&context, G));
     assert(pool.Slabs.EmergencySlabs == 8);
     /* A missing signal is no floor the reserve covers, and refills nothing. */
@@ -960,10 +964,10 @@ static void test_low_memory_span_is_measured_where_the_pool_samples(void) {
 static void test_refuse_drill(void) {
     reset_emergency();
     pool.Pressure.BudgetMs = 2000;
-    for (unsigned i = 0; i < 9; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
-    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33);
+    for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1);
     AdmissionPoolDrillDecode(&pool.Drill, 0x00020001u); /* 1 ordinary, 2 marked */
-    /* ordinary: refused although the held slab has 23 free slots */
+    /* ordinary: refused although the held slab has 32 - R0 free slots */
     assert(!AdmissionMemoryPoolReserve(&context, G));
     assert(!sleeps && !pool.Pressure.Waits && !pool.Pressure.FastFails);
     assert(!pool.Pressure.FastFailUntilMs && pool.Drill.Refusals == 1);
@@ -974,15 +978,15 @@ static void test_refuse_drill(void) {
     /* the events are recorded as they are: a drilled refusal is recognisable */
     assert(pool.LastReserveFailure.LowMemory == 0 && pool.LastReserveFailure.HighMemory == 1);
     assert(!pool.LowSpan.SetCount && !pool.LowSpan.Open); /* no real low-memory sample */
-    assert(pool.Slabs.Reserved == 9 && allocations == 33);
+    assert(pool.Slabs.Reserved == R0 && allocations == ES + 1);
     assert(AdmissionMemoryPoolReserve(&context, G)); /* the ordinary count is used up */
     assert(AdmissionPoolDrillPending(&pool.Drill) == 0x00020000u);
     /* marked: the reserve path runs (40 granules -> two slabs), then, memory
      * not being low, the reserve is refilled in the same call */
     assert(AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
     assert(pool.Slabs.Stats.MustCompleteDraws == 1 && pool.Slabs.Stats.MustCompleteDrawSlabs == 2);
-    assert(pool.Slabs.Reserved == 50 && pool.Slabs.EmergencySlabs == 32 && allocations == 34);
-    assert(pool.Slabs.Stats.EmergencyRefills == 34);
+    assert(pool.Slabs.Reserved == R0 + 41 && pool.Slabs.EmergencySlabs == ES && allocations == ES + 2);
+    assert(pool.Slabs.Stats.EmergencyRefills == ES + 2);
     assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE));
     assert(pool.Slabs.Stats.MustCompleteDraws == 2 && pool.Slabs.Stats.MustCompleteDrawSlabs == 3);
     assert(AdmissionPoolDrillPending(&pool.Drill) == 0u);
@@ -993,9 +997,9 @@ static void test_refuse_drill(void) {
     AdmissionPoolDrillDecode(&pool.Drill, 0x80010000u);
     assert(!AdmissionMemoryPoolReserveEx(&context, G, TRUE));
     assert(pool.Slabs.Stats.MustCompleteExhausted == 1 && pool.Drill.Refusals == 1);
-    assert(pool.Slabs.EmergencySlabs == 32 && !sleeps && !pool.Pressure.FastFailUntilMs);
+    assert(pool.Slabs.EmergencySlabs == ES && !sleeps && !pool.Pressure.FastFailUntilMs);
     assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
-    assert(pool.Slabs.Reserved == 52 && pool.MustCompleteReservations == 4);
+    assert(pool.Slabs.Reserved == R0 + 43 && pool.MustCompleteReservations == 4);
     assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE));
     assert(AdmissionPoolDrillPending(&pool.Drill) == 0u);
     /* A drilled refusal does not wait even while memory really is low; the
@@ -1023,11 +1027,11 @@ static void test_emergency_reserve_at_the_headroom_floor(void) {
         if (!with) pool.Slabs.EmergencyTarget = 0;
         pool.BaseGranules = 64; /* default share: two slabs */
         pool.NeutralHeadroomGranules = 32;
-        for (unsigned i = 0; with && i < 8; ++i) {
+        for (unsigned i = 0; with && i < ES / 4u; ++i) {
             assert(AdmissionMemoryPoolReserve(&context, 0x1000));
             AdmissionMemoryPoolUnreserve(&context, 0x1000);
         }
-        assert(pool.Slabs.EmergencySlabs == (with ? 32u : 0u));
+        assert(pool.Slabs.EmergencySlabs == (with ? ES : 0u));
         high = 0; /* neutral: one slab of headroom past the share */
         for (unsigned i = 1; i <= 6 && !refused_at[with]; ++i)
             if (!AdmissionMemoryPoolReserve(&context, 32 * G)) refused_at[with] = i;
@@ -1039,7 +1043,7 @@ static void test_emergency_reserve_at_the_headroom_floor(void) {
     {
         unsigned taken = allocations, covered = 0;
         while (AdmissionMemoryPoolReserveEx(&context, 32 * G, TRUE)) ++covered;
-        assert(covered == 32 && pool.Slabs.EmergencySlabs == 0);
+        assert(covered == ES && pool.Slabs.EmergencySlabs == 0);
         assert(allocations == taken); /* not one page past the floor */
         worker_tick();
         assert(pool.Slabs.EmergencySlabs == 0 && allocations == taken);
@@ -1050,7 +1054,26 @@ static void test_emergency_reserve_at_the_headroom_floor(void) {
     }
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C1 through the real wrappers: with the 32 MiB reserve full, a marked
+ * 40 MiB creation under LowMemoryCondition is NOT covered: it counts
+ * MustCompleteExhausted and takes today's refusal (reason low_memory,
+ * RefusalCounts, LastReserveFailure with its size), no page and no draw. */
+static void test_must_complete_larger_than_the_reserve(void) {
+    reset_emergency();
+    for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1);
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserveEx(&context, 40ULL << 20, TRUE));
+    assert(pool.Slabs.Stats.MustCompleteExhausted == 1 && !pool.Slabs.Stats.MustCompleteDraws);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 1);
+    assert(pool.LastReserveFailure.Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY);
+    assert(pool.LastReserveFailure.RequestBytes == 40ULL << 20);
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1 && pool.Slabs.Reserved == R0);
+}
+
 int main(void) {
+    test_must_complete_larger_than_the_reserve();
     test_extension_needs_high_memory();
     test_tvb_lease_zero_skip();
     test_high_memory_slab_cache();

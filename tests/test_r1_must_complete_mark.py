@@ -264,7 +264,7 @@ class MustCompleteMark(unittest.TestCase):
 
         D2 (cross-review of R1): a build or configuration that never publishes
         AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE must never hold the
-        64 MiB reserve, and the other way round. One condition decides both:
+        32 MiB reserve, and the other way round. One condition decides both:
         the pool's EmergencyTarget, which exists only in the build that has
         the pool (APPLE_AGX_GPUVA_G3_QUALIFICATION) and is 0 under
         Wom1PoolMustCompleteReserve=0. The publication carries no build
