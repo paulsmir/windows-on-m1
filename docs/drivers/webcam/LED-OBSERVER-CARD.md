@@ -91,7 +91,7 @@ tools/bench-cam/snap.sh --width 3968 --region lid-led --every 4 --count <N> --la
 ```
 N = ceil((window_s + 20) / 5); one frame is about 4–5 s in the 2026-11-15 soak. The run's UTC driver timestamps (receipt / ETW) are what the reader aligns against.
 
-**Reader (to be written): `tools/bench-cam/led_read.py`.** Python 3 + Pillow (present on the Mac); read-only on frames.
+**Reader: `tools/camera-led/led_read.py`** (beside bench-cam, which is kept untracked). Python 3 + Pillow (present on the Mac); read-only on frames.
 - `calibrate --control LEDCTL-<n> --lit <frames> --dark <frames>`:
   - finds the LED position (the peak of green excess in lit frames), the lens reference patch, σ, T, and the exposure and ambient ranges;
   - applies the pass criterion of part 2;
@@ -100,7 +100,7 @@ N = ceil((window_s + 20) / 5); one frame is about 4–5 s in the 2026-11-15 soak
   - prints per-frame verdicts and the run verdict of part 3 as JSON: counts, first/last UTC, S max, T and reasons;
   - this JSON's numbers are what go into the ledger.
 
-**Test (to be written): `tests/test_led_read.py`.** Synthetic frames are generated inside the test: a dark bezel, a lens dot, a green LED dot and noise. No real image is tracked. Cases:
+**Test: `tests/test_led_read.py`** (18 tests). Synthetic frames are generated inside the test: a dark bezel, a lens dot, a green LED dot and noise. No real image is tracked. Cases:
 1. calibration pass;
 2. a calibration with overlapping lit and dark scores is rejected;
 3. a lit frame and a dark frame are classified correctly;

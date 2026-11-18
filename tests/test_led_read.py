@@ -1,4 +1,4 @@
-"""Camera indicator observer reader (tools/bench-cam/led_read.py): the
+"""Camera indicator observer reader (tools/camera-led/led_read.py): the
 contract of docs/drivers/webcam/LED-OBSERVER-CARD.md parts 2-4.
 
 Every frame here is synthetic and generated inside the test (a dark bezel
@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover
     Image = None
 
 ROOT = Path(__file__).resolve().parents[1]
-READER = ROOT / "tools/bench-cam/led_read.py"
+READER = ROOT / "tools/camera-led/led_read.py"
 
 W, H = 240, 180
 REGIONS = {"lid-led": [0.25, 0.20, 0.75, 0.80], "led-ambient": [0.0, 0.0, 0.2, 0.2]}
