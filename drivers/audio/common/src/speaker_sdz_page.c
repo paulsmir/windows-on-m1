@@ -144,8 +144,14 @@ static int Reason(struct sdzp *p, uint32_t st, uint8_t *reason)
 static struct sdzp_res Refused(struct sdzp *p, uint8_t cmd, uint8_t state, uint8_t reason)
 {
     uint8_t cls = (uint8_t)(reason == SDZP_L_UNEXPECTED ? SDZP_HARD : SdzpClassify(reason));
+    uint32_t rs = Rd(p, SDZP_REG_REASONS); /* the answer as given, for the receipt (before the DROP) */
 
+    p->last_reasons = rs;
     p->granted = 0;
+    if (Lost(p, rs)) {
+        (void)DropVerified(p);
+        return Finish(p, cmd, Res(SDZP_HARD, SDZP_L_LOST, state, 1));
+    }
     (void)DropVerified(p);
     if (p->hard) /* the DROP's read was lost */
         return Finish(p, cmd, Res(SDZP_HARD, SDZP_L_LOST, state, 1));
@@ -259,6 +265,7 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
     }
     lease_ms = Bound(p, lease_ms);
     Inc(&p->releases);
+    p->last_reasons = 0;
     p->retry_pending = 0;
     p->granted = 0;
     /* RELEASE only from LOW: a page left DENIED/REVOKED/GRANTED (an earlier life of the driver,
@@ -424,7 +431,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out)
         out->asked = 1;
         r = SdzpRelease(p, SDZP_LEASE_MS_MIN);
         out->release_status = p->last_status;
-        out->release_reasons = Rd(p, SDZP_REG_REASONS);
+        out->release_reasons = r.cls == SDZP_OK ? Rd(p, SDZP_REG_REASONS) : p->last_reasons;
         if (r.cls == SDZP_OK) {
             out->granted = 1;
             (void)SdzpDrop(p); /* a level that grants: SDZ high for at most the 1 ms lease */

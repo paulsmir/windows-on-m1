@@ -150,6 +150,7 @@ struct sdzp {
     uint8_t last_cls, last_reason, last_cmd;
     uint32_t generation;
     uint32_t last_status;     /* last STATUS read (not all-ones) */
+    uint32_t last_reasons;    /* REASONS read right after the last refused command, before its DROP */
     uint64_t low_at;          /* clock after the last DROP that read back LOW (0 none) */
     uint64_t retry_at;
     uint64_t backoff;
