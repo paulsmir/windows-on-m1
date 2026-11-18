@@ -7322,8 +7322,12 @@ static unsigned ReplayTimingBucket(UINT kind) {
 /* R1 (EXP2719): a class buffer the owner creates while this object lives is
  * "must-complete" - the replay creates it lazily and Mesa cannot unwind a
  * refusal (the context faults, the application loses its device). The KMD
- * may cover such a creation from its emergency reserve. Only ReplayAndSubmit
- * holds one: the Create DDIs stay unmarked. */
+ * may cover such a creation from its emergency reserve. Only
+ * ExecuteCommandLists holds one, under the owner lock, around
+ * AgxD3d12OwnerStageUploads and ReplayAndSubmit (D3: the upload staging
+ * records GPU copies into the context's compute batch, whose batch, encoder
+ * and pool buffers are created lazily in the same way); the Create DDIs stay
+ * unmarked. */
 struct ReplayCreationScope {
     AGX_D3D12_OWNER *owner;
     explicit ReplayCreationScope(AGX_D3D12_OWNER *o) : owner(o) { AgxD3d12OwnerReplayScope(owner, TRUE); }
@@ -7335,11 +7339,6 @@ struct ReplayCreationScope {
 static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
 #ifndef APPLE_AGX_D3D12_NATIVE_OWNER
     (void)queue;
-#else
-    /* R1: set here, cleared by the destructor on every return path - after
-     * the replay, the submission and the pfnSetErrorCb call below. */
-    ReplayCreationScope replay_creations(queue && queue->device
-                                             ? static_cast<AGX_D3D12_OWNER *>(queue->device->owner) : nullptr);
 #endif
     UINT commands = 0;
     HRESULT hr = S_OK;
@@ -7647,8 +7646,16 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
         AgxD3d12OwnerLock(owner);
     }
     AgxD3d12OwnerMeasureHeapStaging(owner, TRUE);
-    AgxD3d12OwnerStageUploads(owner);
-    const HRESULT replay_status = ReplayAndSubmit(queue, count, lists);
+    HRESULT replay_status = S_OK;
+    {
+        /* R1/D3: the must-complete scope. Set here, under the owner lock;
+         * cleared by the destructor at the end of this block - after the
+         * upload staging, the replay, the submission and the pfnSetErrorCb
+         * call inside ReplayAndSubmit - and before the lock is released. */
+        ReplayCreationScope replay_creations(owner);
+        AgxD3d12OwnerStageUploads(owner);
+        replay_status = ReplayAndSubmit(queue, count, lists);
+    }
     AgxD3d12OwnerMeasureHeapStaging(owner, FALSE);
     AgxD3d12OwnerUnlock(owner);
     if (wait_profile) AdmissionUmdWaitExecuteEnd(replay_status);

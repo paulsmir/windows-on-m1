@@ -168,24 +168,52 @@ class MustCompleteMark(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
     def test_replay_is_the_only_scope_and_every_creation_reads_it(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Source-contract (wiring) test, not behavioural: it reads the text of
+        the D3D12 DDI, the owner and the screen. The scope's behaviour (which
+        thread is marked, nesting, the feature bit) runs on the host in
+        test_mark_only_inside_the_replay_on_the_replay_thread.
+        D3 (cross-review of R1): AgxD3d12OwnerStageUploads records GPU copies
+        into the context's compute batch before the replay; the batch, its
+        encoder and its pools are class buffers created lazily there, and a
+        refusal faults the context exactly like one inside the replay. One
+        scope in ExecuteCommandLists therefore covers StageUploads and
+        ReplayAndSubmit, inside the owner lock, and ends before the unlock.
+        """
         ddi = DDI.read_text()
         replay = block(ddi, 'static HRESULT ReplayAndSubmit(')
-        scope = 'ReplayCreationScope replay_creations('
-        self.assertIn(scope, replay)
-        # entered before anything is replayed, left by the destructor: no
-        # explicit exit that an early return could skip
-        self.assertLess(replay.index(scope), replay.index('UINT commands = 0;'))
-        self.assertLess(replay.index(scope), replay.index('pfnSetErrorCb(device->runtime, hr);'))
-        self.assertEqual(ddi.count(scope), 1)
+        execute = block(ddi, 'static VOID APIENTRY ExecuteCommandLists(')
+        scope = 'ReplayCreationScope replay_creations(owner);'
+        self.assertEqual(ddi.count('ReplayCreationScope replay_creations('), 1)
+        self.assertEqual(replay.count('ReplayCreationScope'), 0)
+        self.assertIn(scope, execute)
+        # entered under the owner lock, before the upload staging and the
+        # replay; left by the destructor at the end of its block (no explicit
+        # exit a return could skip), after the submission and the
+        # pfnSetErrorCb call inside ReplayAndSubmit, and before the unlock
+        order = ['AgxD3d12OwnerLock(owner);', '    {\n', scope,
+                 'AgxD3d12OwnerStageUploads(owner);',
+                 'replay_status = ReplayAndSubmit(queue, count, lists);',
+                 '    }\n    AgxD3d12OwnerMeasureHeapStaging(owner, FALSE);',
+                 'AgxD3d12OwnerUnlock(owner);']
+        at = [execute.index(text, execute.index('AgxD3d12OwnerLock(owner);')) for text in order]
+        self.assertEqual(at, sorted(at))
+        between = execute[at[2]:at[5]]
+        self.assertNotIn('return', between)
+        self.assertEqual(between.count('{'), between.count('}'))
+        self.assertIn('pfnSetErrorCb(device->runtime, hr);', replay)
         self.assertEqual(ddi.count('AgxD3d12OwnerReplayScope('), 2)
         raii = ddi[ddi.index('struct ReplayCreationScope {'):]
         raii = raii[:raii.index('\n};\n')]
         self.assertIn('AgxD3d12OwnerReplayScope(owner, TRUE); }', raii)
         self.assertIn('~ReplayCreationScope() { AgxD3d12OwnerReplayScope(owner, FALSE); }', raii)
-        # the lock ExecuteCommandLists holds makes the scope one thread wide
-        execute = block(ddi, 'static VOID APIENTRY ExecuteCommandLists(')
-        self.assertLess(execute.index('AgxD3d12OwnerLock(owner);'),
-                        execute.index('ReplayAndSubmit(queue, count, lists);'))
+        # the comment at the mark's mechanism names where it is set now
+        mechanism = SCREEN.read_text()
+        mechanism = mechanism[mechanism.index('/* R1 (EXP2719): the must-complete mark, by mechanism.'):]
+        mechanism = mechanism[:mechanism.index('VOID AdmissionUmdScreenReplayScope(')]
+        self.assertIn('ExecuteCommandLists', mechanism)
+        self.assertIn('AgxD3d12OwnerStageUploads', mechanism)
         owner = OWNER.read_text()
         self.assertEqual(owner.count('AdmissionUmdScreenReplayScope('), 1)
         self.assertIn('if (owner) AdmissionUmdScreenReplayScope(&owner->Runtime, enter);',

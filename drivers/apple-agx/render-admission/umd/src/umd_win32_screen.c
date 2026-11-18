@@ -569,14 +569,18 @@ static ADMISSION_UMD_SCREEN_FENCE *AdmissionUmdScreenFenceFreeSlot(
   return NULL;
 }
 
-/* R1 (EXP2719): the must-complete mark, by mechanism. It is SET when the
- * D3D12 owner enters ReplayAndSubmit (agx_d3d12_ddi.cpp, the
- * ReplayCreationScope object at the top of the function) and CLEARED when
- * that object is destroyed, on every return path, after the submission and
- * the pfnSetErrorCb call. ExecuteCommandLists holds the owner's lock around
- * ReplayAndSubmit, so one thread at a time is in a replay of a device. The
- * Create DDIs never enter the scope: their refusals are a legal
- * E_OUTOFMEMORY to the application. */
+/* R1 (EXP2719): the must-complete mark, by mechanism. It is SET in the
+ * D3D12 DDI's ExecuteCommandLists (agx_d3d12_ddi.cpp, the
+ * ReplayCreationScope object), after the owner's lock is taken and before
+ * AgxD3d12OwnerStageUploads, and CLEARED when that object is destroyed at
+ * the end of its block: after the upload staging, the replay, the
+ * submission and the pfnSetErrorCb call inside ReplayAndSubmit, and before
+ * the lock is released. D3: the upload staging is inside because its GPU
+ * copies create the context's compute batch (batch pools, encoder) lazily,
+ * and such a refusal faults the context as one inside the replay does.
+ * ExecuteCommandLists holds the owner's lock around the whole scope, so one
+ * thread at a time is in it for a device. The Create DDIs never enter the
+ * scope: their refusals are a legal E_OUTOFMEMORY to the application. */
 VOID AdmissionUmdScreenReplayScope(ADMISSION_UMD_DEVICE *Device, BOOL Enter) {
   if (Device == NULL) return;
   if (Enter) {
