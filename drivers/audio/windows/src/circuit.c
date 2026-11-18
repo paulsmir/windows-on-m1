@@ -70,7 +70,8 @@ static EVT_ACX_JACK_RETRIEVE_PRESENCE_STATE AaEvtJackPresence;
 
 static NTSTATUS AaEvtJackPresence(ACXJACK Jack, PBOOLEAN IsConnected)
 {
-    *IsConnected = AaGetJackContext(Jack)->Dev->JackInserted;
+    PAA_DEVICE_CONTEXT dev = AaGetJackContext(Jack)->Dev;
+    *IsConnected = dev->ForceJackPlugged || dev->JackInserted; /* ForceJackPlugged: diagnostic, default off */
     return STATUS_SUCCESS;
 }
 

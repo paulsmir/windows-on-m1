@@ -114,6 +114,7 @@ typedef struct _AA_JACK_RECEIPT {
     ULONG TransitionReads;  /* reads that decoded as "transition" (state kept) */
     ULONG PollErrors;       /* failed I2C reads in the poll (state kept) */
     ULONGLONG LastChangeTime; /* interrupt time (100 ns) of the last change */
+    ULONG Forced;           /* ForceJackPlugged read as 1 at PrepareHardware (diagnostic) */
 } AA_JACK_RECEIPT;
 
 typedef struct _AA_STREAM_STATE {
@@ -188,6 +189,10 @@ typedef struct _AA_DEVICE_CONTEXT {
     AA_I2C_TRACE I2cTrace[AA_I2C_TRACE_N]; /* the first AA_I2C_TRACE_N transfers since AaI2cTraceReset */
     ULONG I2cTraceCount;
     AA_JACK_RECEIPT JackRcpt;
+    /* DIAGNOSTIC (unattended regression, default 0, INF writes 0 at every install): 1 = the Headphones jack
+     * reports connected regardless of tip sense, so the bench can start render streams with nothing plugged (the
+     * output goes to an empty jack).  The mic jack, plug detection and headset detection are unchanged. */
+    BOOLEAN ForceJackPlugged;
     ULONG DevId;                          /* DEVID bytes AB<<16 | CD<<8 | E as read (0 until read) */
     volatile LONG CleanupDeferred;      /* receipt CleanupDeferred: cleanups that ran above PASSIVE */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */

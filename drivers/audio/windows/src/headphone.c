@@ -237,13 +237,20 @@ static const USHORT AaCodecSnapRegs[AA_CODEC_SNAP_N] = {
     CS42L83_MCLK_SRC_SEL, CS42L83_PLL_LOCK_STATUS, CS42L83_OSC_SWITCH, CS42L83_FS_RATE_EN,
 };
 
-static VOID CodecSnap(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_RECEIPT *R)
+/* Capture path at Run (EXP2745: the Rx receipt had no snapshot).  Order fixed for the decoder. */
+static const USHORT AaCodecSnapRegsRx[AA_CODEC_SNAP_N] = {
+    CS42L83_PWR_CTL1, CS42L83_ASP_TX_SZ_EN, CS42L83_ASP_TX_CH_EN, CS42L83_ASP_TX_CH_AP_RES,
+    CS42L83_ADC_CTL, CS42L83_ADC_VOLUME, CS42L83_ADC_WNF_HPF_CTL, CS42L83_MISC_DET_CTL,
+    CS42L83_HS_BIAS_CTL, CS42L83_HSBIAS_SC_AUTOCTL, CS42L83_PLL_LOCK_STATUS, CS42L83_ASP_CLK_CFG,
+};
+
+static VOID CodecSnap(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_RECEIPT *R, const USHORT *Regs)
 {
     ULONG i;
 
     for (i = 0; i < AA_CODEC_SNAP_N; i++) {
         UCHAR v = 0xee; /* 0xee = read failed */
-        if (!NT_SUCCESS(AaCodecRead(Ctx, AaCodecSnapRegs[i], &v)))
+        if (!NT_SUCCESS(AaCodecRead(Ctx, Regs[i], &v)))
             v = 0xee;
         R->CodecRegs[i] = v;
     }
@@ -277,8 +284,12 @@ static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     /* Render: leave mute only now that DMA data reaches the codec (ramp from mute). */
     if (NT_SUCCESS(status) && !rx) {
         status = MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx), 3u, 2000u);
-        CodecSnap(Ctx, &s->Rcpt); /* read-only: the output path as it stands after the ramp */
+        CodecSnap(Ctx, &s->Rcpt, AaCodecSnapRegs); /* read-only: the output path as it stands after the ramp */
         AaStreamNote(Ctx, Dir, AA_SS_RAMP, status);
+    }
+    if (NT_SUCCESS(status) && rx) {
+        CodecSnap(Ctx, &s->Rcpt, AaCodecSnapRegsRx); /* read-only: the capture path at Run */
+        AaStreamReceiptWrite(Ctx, Dir);
     }
     if (!NT_SUCCESS(status))
         HwStop(Ctx, Dir); /* the model records START failed -> faulted, stays PREPARED */

@@ -574,5 +574,24 @@ class AppleAudioStreamStartTests(unittest.TestCase):
         self.assertIn("JackRcpt.TransitionReads", hp)
         self.assertIn("JackRcpt.PollErrors", hp)
 
+class AppleAudioRegressionSwitchTests(unittest.TestCase):
+    """0.1.12.9: ForceJackPlugged (diagnostic, default 0) for unattended stream regression; Rx codec snapshot."""
+
+    def test_force_jack_default_off_and_render_only(self):
+        inf = (WIN / "AppleAudio.inf").read_text()
+        self.assertIn("HKR,,ForceJackPlugged,0x00010001,0", inf)
+        circ = (WIN / "src" / "circuit.c").read_text()
+        self.assertIn("*IsConnected = dev->ForceJackPlugged || dev->JackInserted;", circ)
+        mic = circ[circ.index("static NTSTATUS AaEvtMicJackPresence("):]
+        mic = mic[:mic.index("\n}\n")]
+        self.assertNotIn("ForceJackPlugged", mic)  # the mic jack is never forced
+        self.assertNotIn("DiagRtCached", inf)
+
+    def test_rx_codec_snapshot(self):
+        hp = (WIN / "src" / "headphone.c").read_text()
+        self.assertIn("CodecSnap(Ctx, &s->Rcpt, AaCodecSnapRegsRx);", hp)
+        for reg in ("CS42L83_ADC_CTL", "CS42L83_ADC_VOLUME", "CS42L83_HS_BIAS_CTL"):
+            self.assertIn(reg, hp)
+
 if __name__ == "__main__":
     unittest.main()
