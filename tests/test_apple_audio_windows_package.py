@@ -134,7 +134,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # (= page lost: fail closed); the protocol (speaker_sdz_page.c) is the only caller.
         glue = SPEAKER_GLUE.read_text()
         code = re.sub(r"/\*.*?\*/", "", glue, flags=re.S)
-        self.assertEqual(code.count("Mem[AA_MMIO_SDZ_GUARD]"), 2)
+        # two accessors, plus the attach that checks the mapping exists
+        self.assertEqual(code.count("Mem[AA_MMIO_SDZ_GUARD]"), 3)
+        self.assertEqual(code.count("Mem[AA_MMIO_SDZ_GUARD].Virtual ?"), 1)
         self.assertNotRegex(code, r"REGISTER_U(LONG64|SHORT|CHAR)|REGISTER_BUFFER|RtlCopyMemory|memcpy")
         rd = code[code.index("static uint32_t PageRead"):]
         rd = rd[:rd.index("\n}\n")]

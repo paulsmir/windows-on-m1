@@ -34,7 +34,8 @@
 
 /* Memory roles from tools/generate_audio_contract.py (aa_mmio_role), Mem[] indexed by role:
  * AA_MEM_COUNT required ranges, plus any of the machine's optional ones (P1 amp bus, P2 SDZ guard
- * page: AmpBus / SpeakerPrereq ACPI variants), which this driver maps but never accesses.  Each
+ * page: AmpBus / SpeakerPrereq ACPI variants), which the default build maps but never accesses
+ * (the speaker build's speaker.c accesses the guard page only).  Each
  * _CRS range is identified by its exact base and size. */
 #define AA_MEM_COUNT AA_MMIO_COUNT
 #define AA_MEM_MAX AA_MMIO_MAX
@@ -285,6 +286,9 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFTIMER SpkTimer;        /* protection timer (SS_TICK_MS), passive, one-shot re-armed */
     ULONG SpkSenseSeq;        /* sense block sequence (DMA completions) */
     NTSTATUS SpkLastStatus;   /* receipt: last failed speaker action */
+    struct sdzp_io SpkPageIo; /* the guard page's accessors (speaker.c), set at PrepareHardware */
+    struct sdzp_probe SpkProbe; /* L7: the PrepareHardware probe's answer (SdzGuardRcpt) */
+    ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
@@ -387,5 +391,6 @@ VOID AaUnmapResources(_In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaSpeakerCreate(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
+VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_TIMER AaSpeakerTimer;
 #endif

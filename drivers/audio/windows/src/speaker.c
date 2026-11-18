@@ -19,17 +19,21 @@
  *     TIME (SsElapse), and after it any limit move (SsLimitEvent);
  *   - amp actions: plans from the supervisor (SpAmpDvcReg is the only volume
  *     writer) run on the amps' I2C buses;
- *   - SDZ: release / renew / drop requests to m1n1's audio guard page; a failed
- *     drop is reported as failed (finding 4);
+ *   - SDZ: release / renew / drop requests to m1n1's audio guard page (P2, page layout 3) through
+ *     the page protocol (speaker_sdz_page.c): 32-bit accesses, LEASE_MS before CTRL, every
+ *     outcome classified (retry later / revoked / fault / hard for the device's lifetime); a
+ *     failed drop is reported as failed (finding 4).  The page is the optional guard-page
+ *     _CRS range; without it every RELEASE is refused.  L7 minimal mode: while the INF
+ *     switch is off, PrepareHardware reads ID/VERSION, asks one RELEASE (1 ms lease; the GUARD
+ *     level answers DENIED NOT_BUILT) and DROPs; SdzGuardRcpt records the counts (no amp access);
  *   - sense: the V/I capture of the speaker link.  P3 will deliver blocks from
  *     the ADMAC DPC through a work item to SsSenseBlock under SpkLock (a DPC
  *     cannot take a wait lock; finding 7) - that latency is part of the block's
  *     age, which the model bounds.
  * Platform prerequisites that do not exist yet (SPEAKER_STAGE3.md section 5):
- * P1 the left amp's I2C1, P2 the audio guard page, P3 the speaker circuit with
- * its TX and sense DMA.  Until they exist the matching executors fail closed
- * (STATUS_NOT_SUPPORTED): an SDZ request is refused, so the amps are never
- * powered.
+ * P1 the left amp's I2C1 and P3 the speaker circuit with its TX and sense DMA.  Until they exist
+ * the matching executors fail closed (STATUS_NOT_SUPPORTED): a granted SDZ is dropped again when
+ * the amp bring-up cannot run, so the amps are never left powered.
  */
 #include "apple_audio_device.h"
 
@@ -40,18 +44,41 @@ static ULONGLONG Now100ns(VOID)
     return (ULONGLONG)KeQueryInterruptTime();
 }
 
-/* P2: m1n1 audio guard page (not in _CRS yet): every request is refused.
- * CTRL: 0 = drop, 1 = RELEASE (a new grant: the amps come up at reset defaults), 2 = RENEW (valid
+/* P2: m1n1's audio guard page (speaker_sdz_page.h).  The only two accesses to it: aligned 32-bit,
+ * inside the page and the mapped length; unmapped or out of bounds reads all ones, which the
+ * protocol treats as "page lost" (fail closed). */
+#define AA_SDZ_CTRL_DROP SDZP_CTRL_DROP
+#define AA_SDZ_CTRL_RELEASE SDZP_CTRL_RELEASE
+#define AA_SDZ_CTRL_RENEW SDZP_CTRL_RENEW
+static uint32_t PageRead(void *C, uint32_t Offset)
+{
+    const AA_MMIO *m = &((PAA_DEVICE_CONTEXT)C)->Mem[AA_MMIO_SDZ_GUARD];
+
+    if (!m->Virtual || (Offset & 3u) || Offset >= SDZP_PAGE_BYTES || (SIZE_T)Offset + 4u > m->Length)
+        return SDZP_DROPPED;
+    return READ_REGISTER_ULONG((volatile ULONG *)(m->Virtual + Offset));
+}
+
+static void PageWrite(void *C, uint32_t Offset, uint32_t Value)
+{
+    const AA_MMIO *m = &((PAA_DEVICE_CONTEXT)C)->Mem[AA_MMIO_SDZ_GUARD];
+
+    if (!m->Virtual || (Offset & 3u) || Offset >= SDZP_PAGE_BYTES || (SIZE_T)Offset + 4u > m->Length)
+        return;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(m->Virtual + Offset), Value);
+}
+
+static uint64_t PageNow(void *C)
+{
+    UNREFERENCED_PARAMETER(C);
+    return (uint64_t)KeQueryInterruptTime();
+}
+
+/* CTRL: 0 = drop, 1 = RELEASE (a new grant: the amps come up at reset defaults), 2 = RENEW (valid
  * only while GRANTED and before the deadline, else REVOKED with SDZ left low - re-review N1). */
-#define AA_SDZ_CTRL_DROP 0u
-#define AA_SDZ_CTRL_RELEASE 1u
-#define AA_SDZ_CTRL_RENEW 2u
 static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
 {
-    UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Ctrl);
-    UNREFERENCED_PARAMETER(LeaseMs);
-    return STATUS_NOT_SUPPORTED;
+    return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
 /* P1: amp I2C (left amp on I2C1, not in _CRS yet): every plan is refused. */
@@ -150,6 +177,8 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
     ev.arg = 0;
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     SubmitLocked(Ctx, ev);
+    if (Kind == AA_SE_RELEASE_HW)
+        SdzpDetach(&Ctx->Spk.page); /* SDZ_LOW ran above; the mapping goes next */
     WdfWaitLockRelease(Ctx->SpkLock);
 }
 
@@ -171,10 +200,45 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     /* Cold-boot proof (volatile marker) is not implemented yet: always the warm, worst-case
      * start (coil at its limit), the conservative choice. */
     (VOID)SsPrepare(&Ctx->Spk, Ctx->Machine, on == 1u, 0, Now100ns());
+    /* The guard page, when the optional range is mapped; without it every RELEASE is refused. */
+    Ctx->SpkPageIo.read32 = PageRead;
+    Ctx->SpkPageIo.write32 = PageWrite;
+    Ctx->SpkPageIo.now = PageNow;
+    Ctx->SpkPageIo.ctx = Ctx;
+    (VOID)SdzpAttach(&Ctx->Spk.page, Ctx->Mem[AA_MMIO_SDZ_GUARD].Virtual ? &Ctx->SpkPageIo : NULL);
+    /* L7 minimal mode: with the speaker model off nothing else talks to the page, so ask once and
+     * count the answer (no amp access exists in that state). */
+    SdzpProbe(&Ctx->Spk.page, on != 1u, &Ctx->SpkProbe);
     SubmitLocked(Ctx, none);
     WdfWaitLockRelease(Ctx->SpkLock);
+    AaSpeakerGuardReceipt(Ctx);
     if (Ctx->Spk.model.enabled)
         WdfTimerStart(Ctx->SpkTimer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
+}
+
+/* SdzGuardRcpt (service Parameters key): the page protocol's counts and the page's layout-3
+ * counters (d0-receipt-decode.ps1).  PrepareHardware and every live jack-poll publication.
+ * Counts only: no decision reads it. */
+VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SdzGuardRcpt");
+    struct sdzp_rcpt *r;
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    r = (struct sdzp_rcpt *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), AA_POOL_TAG);
+    if (!r)
+        return;
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    SdzpReceipt(&Ctx->Spk.page, &Ctx->SpkProbe, r);
+    r->publishes = ++Ctx->SpkRcptPublishes;
+    WdfWaitLockRelease(Ctx->SpkLock);
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(*r), r);
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(r, AA_POOL_TAG);
 }
 
 /* Protection timer: one-shot, re-armed here (the jack timer's pattern), passive level. */
@@ -185,6 +249,7 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
 
     WdfWaitLockAcquire(ctx->SpkLock, NULL);
     SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()));
+    SubmitLocked(ctx, SsSdzRetryEvent(&ctx->Spk)); /* a transient page answer has backed off */
     SubmitLocked(ctx, tick);
     if (ctx->Spk.model.enabled && ctx->Spk.model.res_wanted)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));

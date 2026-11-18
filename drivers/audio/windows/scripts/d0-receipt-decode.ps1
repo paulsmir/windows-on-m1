@@ -113,3 +113,85 @@ if ($j) {
         ' changes=' + $w[3] + ' transitionReads=' + $w[4] + ' pollErrors=' + $w[5] + ' lastChange100ns=' + [BitConverter]::ToUInt64($j, 24)
     if ($j.Length -ge 36) { '  forcedPlugged=' + [BitConverter]::ToUInt32($j, 32) }
 } else { 'JackRcpt none' }
+# SdzGuardRcpt (speaker build, SPEAKER_STAGE3 4.7b guest side): the SDZ page protocol's counts, the L7 probe and the
+# guard page's layout-3 counters, all uint32 in struct sdzp_rcpt order (speaker_sdz_page.h; host test keeps them equal).
+$SdzSizes = @{SDZP_R_SLOTS = 43; SDZP_QUIESCE_REASONS = 13; SDZP_CPUS = 16}
+$SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last',
+    'releases', 'grants', 'renews', 'renewed', 'drops', 'drops_failed',
+    'retries', 'revokes', 'faults', 'hards', 'local_refusals', 'lost_reads', 'lease_clamped',
+    'by_reason[SDZP_R_SLOTS]',
+    'probe_flags',
+    'probe_id', 'probe_version', 'probe_refusals_before', 'probe_refusals_after',
+    'probe_release_status', 'probe_release_reasons', 'probe_drop_status', 'probe_result',
+    'id', 'layout', 'status', 'generation', 'revokes_page', 'refusals', 'last_quiesce',
+    'tick_gap_max_us', 'tick_gaps_long', 'reasons', 'tick_gap_max_covered_us', 'tick_gaps_long_covered',
+    'tick_gap_max_read_us', 'tick_skips',
+    'quiesce_revokes[SDZP_QUIESCE_REASONS]',
+    'quiesce_idle[SDZP_QUIESCE_REASONS]',
+    'access_timeouts', 'gpio_violations', 'link_faults', 'live', 'inhibits_cleared',
+    'poll_gap_max_us[SDZP_CPUS]')
+$SdzReason = @{0 = 'NONE'; 1 = 'NOT_BUILT'; 2 = 'PLATFORM'; 3 = 'NOT_ARMED'; 4 = 'RESET'; 5 = 'LEASE'; 6 = 'CADENCE';
+    7 = 'INHIBITED'; 8 = 'EXPIRED'; 9 = 'LATE_RENEW'; 10 = 'LINK_OFF'; 11 = 'PROTOCOL'; 12 = 'QUIESCE'; 13 = 'TICK_STALE';
+    14 = 'CPUS'; 16 = 'FILTER'; 17 = 'AMP_BUS'; 18 = 'LOW_TIME'; 32 = 'L_DEFERRED'; 33 = 'L_LATCHED'; 34 = 'L_NO_PAGE';
+    35 = 'L_LOST'; 36 = 'L_IDENTITY'; 37 = 'L_LEASE'; 38 = 'L_STALE'; 39 = 'L_GENERATION'; 40 = 'L_BELIEF';
+    41 = 'L_NOT_APPLIED'; 42 = 'L_UNEXPECTED'}
+$SdzClass = @('OK', 'RETRY', 'REVOKE', 'FAULT', 'HARD')
+$SdzState = @('LOW', 'GRANTED', 'DENIED', 'REVOKED')
+$SdzQuiesce = @('OTHER', 'PROXY', 'EL2_FATAL', 'PANIC', 'REBOOT', 'EXIT_GUEST', 'CHAINLOAD', 'PSCI', 'QUARANTINE',
+    'WDT_BARK', 'EXPIRY', 'LOCK_STUCK', 'CONSOLE_FLUSH')
+function SdzName($code) { if ($SdzReason.ContainsKey([int]$code)) { return $SdzReason[[int]$code] } return 'code' + $code }
+function SdzStatus($s) {
+    if ($s -eq 0xffffffffL) { return 'DROPPED' }
+    $st = [int]($s -band 0xf)
+    $name = if ($st -lt 4) { $SdzState[$st] } else { 'state' + $st }
+    return $name + '(' + (SdzName (($s -shr 4) -band 0xf)) + ') lastRevoke=' + (SdzName (($s -shr 8) -band 0xf)) +
+        ' result=' + (($s -shr 12) -band 0xf) + ' revokes=' + (($s -shr 16) -band 0xff) + ' gen8=' + (($s -shr 24) -band 0xff)
+}
+$g = $p.SdzGuardRcpt
+if ($g) {
+    $r = [ordered]@{}
+    $o = 0
+    foreach ($f in $SdzFields) {
+        if ($f -match '^(\w+)\[(\w+)\]$') {
+            $n = $SdzSizes[$Matches[2]]
+            $r[$Matches[1]] = 0..($n - 1) | ForEach-Object { [int64][BitConverter]::ToUInt32($g, $o + 4 * $_) }
+            $o += 4 * $n
+        } else {
+            $r[$f] = [int64][BitConverter]::ToUInt32($g, $o)
+            $o += 4
+        }
+    }
+    if ($g.Length -ne $o) { 'SdzGuardRcpt size ' + $g.Length + ' != ' + $o + ' (receipt version ' + $r.version + ')' }
+    $fl = $r.flags
+    'SdzGuardRcpt v' + $r.version + ' publishes=' + $r.publishes + ' page=' + [bool]($fl -band 1) + ' attached=' + [bool]($fl -band 2) +
+        ' hard=' + [bool]($fl -band 4) + '(' + (SdzName $r.hard_reason) + ') granted=' + [bool]($fl -band 8) + ' retryPending=' + [bool]($fl -band 16)
+    '  last cmd=' + (($r.last -shr 16) -band 0xff) + ' class=' + $SdzClass[[int]($r.last -band 0xff)] + ' reason=' + (SdzName (($r.last -shr 8) -band 0xff))
+    '  releases=' + $r.releases + ' grants=' + $r.grants + ' renews=' + $r.renews + ' renewed=' + $r.renewed + ' drops=' + $r.drops +
+        ' dropsFailed=' + $r.drops_failed + ' retries=' + $r.retries + ' revokes=' + $r.revokes + ' faults=' + $r.faults + ' hards=' + $r.hards +
+        ' localRefusals=' + $r.local_refusals + ' lostReads=' + $r.lost_reads + ' leaseClamped=' + $r.lease_clamped
+    $by = for ($i = 0; $i -lt $r.by_reason.Count; $i++) { if ($r.by_reason[$i]) { (SdzName $i) + '=' + $r.by_reason[$i] } }
+    '  byReason ' + ($by -join ' ')
+    if ($r.probe_flags -band 1) {
+        '  L7 probe asked=' + [bool]($r.probe_flags -band 2) + ' granted=' + [bool]($r.probe_flags -band 4) + ' id=' + (Hex $r.probe_id) +
+            ' version=' + $r.probe_version + ' refusals ' + $r.probe_refusals_before + '->' + $r.probe_refusals_after +
+            ' class=' + $SdzClass[[int]($r.probe_result -band 0xff)] + ' reason=' + (SdzName (($r.probe_result -shr 8) -band 0xff))
+        '    release ' + (SdzStatus $r.probe_release_status) + ' reasons=' + (Hex $r.probe_release_reasons) + '; after drop ' + (SdzStatus $r.probe_drop_status)
+    }
+    if ($fl -band 2) {
+        '  page id=' + (Hex $r.id) + ' layout=' + $r.layout + ' ' + (SdzStatus $r.status) + ' reasons=' + (Hex $r.reasons) +
+            ' generation=' + $r.generation + ' revokes=' + $r.revokes_page + ' refusals=' + $r.refusals
+        '  lastQuiesce reason=' + $SdzQuiesce[[int]([Math]::Min(($r.last_quiesce -band 0xff), 12))] + ' detail=0x' + (($r.last_quiesce -shr 8) -band 0xff).ToString('x2') +
+            ' applied=' + (($r.last_quiesce -shr 16) -band 0xffff)
+        '  tick gaps: uncovered max=' + $r.tick_gap_max_us + 'us long=' + $r.tick_gaps_long + ' covered max=' + $r.tick_gap_max_covered_us +
+            'us long=' + $r.tick_gaps_long_covered + ' sinceRead max=' + $r.tick_gap_max_read_us + 'us lockSkips=' + $r.tick_skips
+        $q = for ($i = 0; $i -lt 13; $i++) { if ($r.quiesce_revokes[$i] -or $r.quiesce_idle[$i]) { $SdzQuiesce[$i] + '=' + $r.quiesce_revokes[$i] + '/' + $r.quiesce_idle[$i] } }
+        '  quiesce revokes/idle ' + ($q -join ' ')
+        '  accessTimeouts=' + $r.access_timeouts + ' gpioViolations=' + $r.gpio_violations + ' linkFaults=' + $r.link_faults +
+            ' inhibitsCleared=' + $r.inhibits_cleared + ' live inhibited=' + [bool]($r.live -band 1) + ' alive=' + [bool]($r.live -band 2) +
+            ' filterDeny=' + [bool]($r.live -band 4) + ' ampBusOk=' + [bool]($r.live -band 8) + ' lowOk=' + [bool]($r.live -band 16) +
+            ' cpus=' + (($r.live -shr 8) -band 0xff)
+        $pg = for ($i = 0; $i -lt 16; $i++) { if ($r.poll_gap_max_us[$i]) { 'cpu' + $i + '=' + $r.poll_gap_max_us[$i] + 'us' } }
+        $mx = ($r.poll_gap_max_us | Measure-Object -Maximum).Maximum
+        '  poll gap max (L5 pass line <= 40000us on any CPU) max=' + $mx + 'us ' + ($pg -join ' ')
+    }
+} else { 'SdzGuardRcpt none' }
