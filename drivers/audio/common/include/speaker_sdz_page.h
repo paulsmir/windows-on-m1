@@ -34,7 +34,7 @@
  */
 #pragma once
 
-#include <stdint.h>
+#include "apple_audio_hw.h" /* integer types for kernel and host builds */
 
 #ifdef __cplusplus
 extern "C" {

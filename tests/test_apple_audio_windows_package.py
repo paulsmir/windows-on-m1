@@ -21,6 +21,18 @@ def without_speaker_blocks(text):
     return FLAG_BLOCK.sub("", text)
 
 
+class AppleAudioKernelHeaderTests(unittest.TestCase):
+    def test_common_headers_take_integer_types_from_apple_audio_hw(self):
+        # A common header that includes <stdint.h> breaks the kernel build (MSVC C4005/C4142 under /WX): the
+        # kernel types come from apple_audio_hw.h's AA_KERNEL_MODE block (apple_audio_i2c.h 2026-11-17,
+        # speaker_sdz_page.h 2026-11-19 in the AA_SPEAKER_PROTECTION build).
+        inc = ROOT / "drivers" / "audio" / "common" / "include"
+        for h in sorted(inc.glob("*.h")):
+            if h.name == "apple_audio_hw.h":
+                continue
+            self.assertNotRegex(h.read_text(), r"(?m)^\s*#\s*include\s*<std(int|def|bool)\.h>", h.name)
+
+
 class AppleAudioWindowsPackageTests(unittest.TestCase):
     def test_inf_binds_only_the_audio_hid(self):
         inf = (WIN / "AppleAudio.inf").read_text()
