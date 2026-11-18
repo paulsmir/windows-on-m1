@@ -50,6 +50,24 @@ recovery pair (f22f2186 + fd94b781) as the bench uses it today; package left or 
 
 Bench time: boot + install + suite 15 min, part 1 22 min, part 2 25 min, recovery 10 = about 75 minutes.
 
+## Amendments applied at the bench (2026-11-18, architect) and after EXP2719
+
+- The declared variable is the launch contract of the standing profile as a whole, including `--host-request`
+  and `WOM1_HV_SERROR_INJECT=1`, not only the two image hashes.
+- Radio state of part 1 is "Wi-Fi associated and idle, Bluetooth persistent tier 3 scanning LE" (not
+  "not associated").
+- Precondition: the device-key switch diff against the accepted run (EXP2481) is empty before the driver starts
+  (EXP2717 failed closed at start stage 1 because the four switches were absent - a staging defect).
+- The package stays experiment-local until G-COMBO-1 reads EQUAL AND a recovery drill has passed; the
+  bench-profile record line is written only then.
+- Order inside the gate matters (EXP2719): GravityMark after the Counter-Strike gate lost the device twice on a
+  Windows low-memory refusal of the driver's pool (note `gpu-exp2719-device-removed.md` in the shared folder).
+  The part-1 order is therefore: settled-boot memory census -> GM d -> HD PERF r2/r3 -> CS gate -> HD PERF once
+  after CS, with the seven-point census and `Wom1M2PoolDemand` after every GM run; the gate value is taken from
+  the runs BEFORE CS, and the run after CS is reported separately. A GM run that ends with ReserveFailures
+  above 0 is INVALID for the gate and is a memory finding, not a performance number.
+- EXP2719 so far: start OK (stage 12), CS EQUAL (+1.04 %), GravityMark not measured.
+
 ## G-COMBO-1: the perf gate on the Wi-Fi-profile pair, radios present and idle
 
 Hypothesis: with Wi-Fi and Bluetooth devices started but idle (not associated, no scan requested, no Bluetooth
