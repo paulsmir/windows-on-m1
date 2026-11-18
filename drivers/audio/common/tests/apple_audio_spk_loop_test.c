@@ -94,47 +94,56 @@ static void M1n1(struct sim *s)
     }
 }
 
-static int Apply(struct sim *s, const struct aa_plan *p, int i2c_fail)
+/* The simulated amp I2C: an amp answers only while SDZ is high; with an injected failure the
+ * transfers stop acknowledging after a random number of ops (a whole or partial plan). */
+static long g_bus_left;
+static int BusRead(void *ctx, uint32_t a, uint32_t reg, uint32_t *value)
 {
-    uint32_t i, stop = i2c_fail ? Rnd(p->count + 1u) : p->count;
-    for (i = 0; i < p->count; i++) {
-        const struct aa_op *op = &p->ops[i];
-        uint32_t a = op->unit;
-        if (op->block != AA_BLOCK_AMP || op->kind == AA_OP_DELAY_US)
-            continue;
-        if (!s->sdz || i >= stop || a > 1u)
-            return -1;
-        if (op->offset == TAS2770_REG_PLAY_CFG2) {
-            uint32_t allowed = SpAmpDvcReg(&s->ss.prot, s->ss.amp, s->ss.user_gain_cdb);
-            CHECK(op->value == allowed || op->value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB)); /* H3 */
-            s->dvc[a] = op->value;
-            s->written[a] = 1;
-        } else if (op->offset == TAS2770_REG_SW_RST && (op->value & 1u)) {
-            s->dvc[a] = AMP_DEFAULT_DVC;
-            s->mode[a] = TAS2770_PWR_CTRL_SHUTDOWN;
-            s->written[a] = 0;
-        } else if (op->offset == TAS2770_REG_PWR_CTRL) {
-            uint32_t v = (s->mode[a] & ~op->mask) | (op->value & op->mask);
-            s->mode[a] = v & TAS2770_PWR_CTRL_MASK;
-            CHECK(s->mode[a] != TAS2770_PWR_CTRL_ACTIVE || s->written[a]); /* H2 */
-        }
+    struct sim *s = ctx;
+    if (!s->sdz || g_bus_left <= 0 || a > 1u)
+        return -1;
+    *value = reg == TAS2770_REG_PWR_CTRL ? s->mode[a] : 0u;
+    return 0;
+}
+
+static int BusWrite(void *ctx, uint32_t a, uint32_t reg, uint32_t value)
+{
+    struct sim *s = ctx;
+    if (!s->sdz || g_bus_left <= 0 || a > 1u)
+        return -1;
+    g_bus_left--;
+    if (reg == TAS2770_REG_PLAY_CFG2) {
+        uint32_t allowed = SpAmpDvcReg(&s->ss.prot, s->ss.amp, s->ss.user_gain_cdb);
+        CHECK(value == allowed || value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB)); /* H3 */
+        s->dvc[a] = value;
+        s->written[a] = 1;
+    } else if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
+        s->dvc[a] = AMP_DEFAULT_DVC;
+        s->mode[a] = TAS2770_PWR_CTRL_SHUTDOWN;
+        s->written[a] = 0;
+    } else if (reg == TAS2770_REG_PWR_CTRL) {
+        s->mode[a] = value & TAS2770_PWR_CTRL_MASK;
+        CHECK(s->mode[a] != TAS2770_PWR_CTRL_ACTIVE || s->written[a]); /* H2 */
     }
     return 0;
 }
 
-/* SPEAKER_STAGE3 4.8: every amp plan goes through the gate; the model's plans are all on the write
- * list and already within the protection limit, so the gate never refuses or clamps one here. */
+/* SPEAKER_STAGE3 4.8: every amp plan goes through the gate and the executor (SsAmpExecute); the
+ * model's plans are all on the write list and already within the protection limit, so the gate
+ * never refuses or clamps one here; "written" follows the completed transfers. */
 static unsigned long g_gated;
-static int Gate(struct sim *s, struct aa_plan *plan)
+static int Apply(struct sim *s, const struct aa_plan *p, int i2c_fail)
 {
-    struct aa_plan g;
-    int r = SsAmpGate(&s->ss, plan, &g);
+    struct ss_amp_bus bus = {BusRead, BusWrite, NULL, NULL};
+    uint32_t clamped = s->ss.gate.clamped;
+    int r;
 
-    CHECK(r == 0);
-    CHECK(r != 0 || (g.count == plan->count && !memcmp(g.ops, plan->ops, sizeof(g.ops[0]) * g.count)));
+    bus.ctx = s;
+    g_bus_left = i2c_fail ? (long)Rnd(p->count + 1u) : 1000L;
+    r = SsAmpExecute(&s->ss, &bus, p);
+    CHECK(r != SS_AMP_REFUSED && s->ss.gate.clamped == clamped);
     g_gated++;
-    *plan = g;
-    return r;
+    return r == SS_AMP_OK ? 0 : -1;
 }
 
 static int Exec(struct sim *s, struct aa_spk_act a)
@@ -150,7 +159,7 @@ static int Exec(struct sim *s, struct aa_spk_act a)
         s->sdz = 1;
         s->lease_end = s->now + MS(SsLeaseMs(&s->ss, a, s->now));
         for (i = 0; i < s->ss.amp_count; i++) {
-            if (SsAmpInitPlan(&s->ss, i, &plan) || Gate(s, &plan) || Apply(s, &plan, fail)) {
+            if (SsAmpInitPlan(&s->ss, i, &plan) || Apply(s, &plan, fail)) {
                 PowerDown(s); /* executor: a failed bring-up drops SDZ before reporting */
                 return 0;
             }
@@ -188,7 +197,7 @@ static int Exec(struct sim *s, struct aa_spk_act a)
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:
     case AA_SA_AMP_SHUTDOWN:
-        if (SsAmpPlan(&s->ss, a, &plan) || Gate(s, &plan))
+        if (SsAmpPlan(&s->ss, a, &plan))
             return 0;
         return Apply(s, &plan, fail) == 0;
     case AA_SA_FSM_UNPREPARE:

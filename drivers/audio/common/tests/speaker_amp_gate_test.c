@@ -48,6 +48,22 @@ static unsigned AllPlans(struct ss_ctx *ss, struct aa_plan *plans, unsigned max)
     return n;
 }
 
+/* An amp bus that acknowledges everything (registers kept for read-modify-write). */
+static uint32_t g_regs[2][256];
+static int AckRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
+{
+    (void)ctx;
+    *value = g_regs[amp & 1u][reg & 0xffu];
+    return 0;
+}
+static int AckWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
+{
+    (void)ctx;
+    g_regs[amp & 1u][reg & 0xffu] = value;
+    return 0;
+}
+static const struct ss_amp_bus g_ack = {AckRead, AckWrite, NULL, NULL};
+
 static void Prepared(struct ss_ctx *ss)
 {
     memset(ss, 0, sizeof(*ss));
@@ -96,6 +112,7 @@ static void TestPlansPass(void)
     /* in plan order per amp: init, ACTIVE (refused: no volume yet), MUTE, SHUTDOWN, DVC floor */
     for (p = 0; p < n; p++) {
         int r = SsAmpGate(&ss, &plans[p], &out);
+        CHECK(SsAmpExecute(&ss, &g_ack, &plans[p]) == (r ? SS_AMP_REFUSED : SS_AMP_OK));
         if (p % 5u == 1u) {
             CHECK(r == -1 && out.count == 0);
         } else {
@@ -103,8 +120,8 @@ static void TestPlansPass(void)
                   !memcmp(out.ops, plans[p].ops, sizeof(out.ops[0]) * out.count));
         }
     }
-    CHECK(ss.gate.refused[AG_R_ACTIVE] == 2u && ss.gate.clamped == 0);
-    /* volume written: ACTIVE passes for both */
+    CHECK(ss.gate.refused[AG_R_ACTIVE] == 4u && ss.gate.clamped == 0);
+    /* the volume transfer completed on the bus: ACTIVE passes for both */
     CHECK(SsAmpGate(&ss, &plans[1], &out) == 0 && SsAmpGate(&ss, &plans[6], &out) == 0);
 }
 
@@ -222,16 +239,21 @@ static void TestActiveNeedsVolume(void)
     o = dvc;
     CHECK(AgOp(&g, &lim, &o) == 0);
     o = act;
+    CHECK(AgOp(&g, &lim, &o) == -1); /* passing the gate is not a completed transfer */
+    AgDone(&g, &dvc, 1);
+    o = act;
     CHECK(AgOp(&g, &lim, &o) == 0);
     o = act;
     o.unit = 1; /* the other amp's volume was not written */
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = rst;
     CHECK(AgOp(&g, &lim, &o) == 0);
+    AgDone(&g, &rst, 1);
     o = act;
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = dvc;
     CHECK(AgOp(&g, &lim, &o) == 0);
+    AgDone(&g, &dvc, 1);
     AgPowerLost(&g);
     o = act;
     CHECK(AgOp(&g, &lim, &o) == -1);
@@ -259,7 +281,21 @@ static void TestPlanAllOrNothing(void)
     in.count = 2;
     in.ops[0].value = 0x05u; /* raised to the floor */
     CHECK(AgPlan(&g, &lim, &in, &out) == 0 && out.count == 2 && out.ops[0].value == TAS2770_DVC_LOCK_FLOOR &&
-          g.clamped == 1 && g.dvc_written[0]);
+          g.clamped == 1);
+    /* passing the gate is not "written": only a completed transfer is (architect 2026-11-19) */
+    CHECK(!g.dvc_written[0]);
+    AgDone(&g, &out.ops[0], 0); /* NAK / no acknowledge */
+    CHECK(!g.dvc_written[0] && g.io_failed == 1);
+    AgDone(&g, &out.ops[0], 1);
+    CHECK(g.dvc_written[0]);
+    AgDone(&g, &out.ops[0], 0); /* a later failed volume write: the register is unknown again */
+    CHECK(!g.dvc_written[0]);
+    AgDone(&g, &out.ops[0], 1);
+    {
+        struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
+        AgDone(&g, &rst, 0); /* even an unacknowledged reset may have reset the part */
+        CHECK(!g.dvc_written[0]);
+    }
     in.count = AA_PLAN_MAX_OPS + 1u;
     CHECK(AgPlan(&g, &lim, &in, &out) == -1 && out.count == 0);
     CHECK(AgPlan(&g, &lim, NULL, &out) == -1);

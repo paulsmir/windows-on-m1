@@ -172,6 +172,36 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # the receipt at PrepareHardware and at every live publication of the jack poll.
         self.assertIn("SdzpProbe(&Ctx->Spk.page, on != 1u, &Ctx->SpkProbe)", prep)
         self.assertIn("AaSpeakerGuardReceipt(Ctx);", prep)
+        # Architect 2026-11-19: the L7 probe never asks RELEASE on a RELEASE-level image.  Until the
+        # v4 facts register it is compiled only with the explicit /p:AaSdzL7Probe=true (GUARD-level
+        # L7 package); the default flag build has no probe.
+        probe_block = re.compile(r"#ifdef AA_SDZ_L7_PROBE\n.*?#endif[^\n]*\n", re.S)
+        self.assertEqual(len(probe_block.findall(glue)), 1)
+        self.assertIn("SdzpProbe(", probe_block.search(glue).group(0))
+        self.assertNotIn("SdzpProbe(", probe_block.sub("", glue))
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("<AaSdzL7Probe Condition=\"'$(AaSdzL7Probe)' == ''\">false</AaSdzL7Probe>", proj)
+        self.assertIn("<AaSdzL7Defines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSdzL7Probe)' == 'true'\">"
+                      "AA_SDZ_L7_PROBE=1;</AaSdzL7Defines>", proj)
+        self.assertEqual(proj.count("AA_SDZ_L7_PROBE=1"), 1)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)%(PreprocessorDefinitions)", proj)
+        for f in SOURCES + list((WIN / "include").glob("*.h")) + [WIN / "AppleAudio.inf"]:
+            if f != SPEAKER_GLUE:
+                self.assertNotIn("AA_SDZ_L7_PROBE", f.read_text(), f.name)
+        # Clock ratio (architect 2026-11-19): two samples >= 100 ms apart at PrepareHardware of the
+        # interrupt time and the generic timer's virtual count (CNTVCT, the counter m1n1 measures with)
+        # plus CNTFRQ, count only, into the receipt.
+        self.assertIn("_ReadStatusReg(ARM64_CNTVCT)", code)
+        self.assertIn("_ReadStatusReg(AA_ARM64_CNTFRQ)", code)
+        clk = code[code.index("static VOID ClockSample"):]
+        clk = clk[:clk.index("\n}\n")]
+        self.assertEqual(clk.count("KeQueryInterruptTime()"), 2)
+        self.assertEqual(clk.count("_ReadStatusReg(ARM64_CNTVCT)"), 2)
+        self.assertIn("due.QuadPart = -10ll * 1000ll * AA_CLOCK_SAMPLE_MS;", clk)
+        self.assertIn("#define AA_CLOCK_SAMPLE_MS 100", code)
+        self.assertLess(prep.index("ClockSample(Ctx)"), prep.index("AaSpeakerGuardReceipt(Ctx);"))
+        rcpt_fn = code[code.index("VOID AaSpeakerGuardReceipt"):]
+        self.assertIn("SsReceipt(&Ctx->Spk, &Ctx->SpkProbe, &Ctx->SpkClock, r);", rcpt_fn[:rcpt_fn.index("\n}\n")])
         rcpt = code[code.index("VOID AaSpeakerGuardReceipt"):]
         rcpt = rcpt[:rcpt.index("\n}\n")]
         self.assertIn('L"SdzGuardRcpt"', rcpt)
@@ -206,9 +236,15 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         sizes = dict(re.findall(r"(SDZP_\w+) = (\d+)", re.search(r"\$SdzSizes = @\{([^}]*)\}", ps).group(1)))
         defines = dict(re.findall(r"#define (SDZP_QUIESCE_REASONS|SDZP_CPUS) (\d+)u", hdr))
         defines["SDZP_R_SLOTS"] = re.search(r"SDZP_R_SLOTS = (\d+)", hdr).group(1)
-        self.assertEqual(sizes, defines)
         self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 1u", hdr)
+        self.assertIn("#define SDZP_RCPT_VERSION 2u", hdr)
+        defines["SDZP_GATE_KINDS"] = re.search(r"#define SDZP_GATE_KINDS (\d+)u", hdr).group(1)
+        self.assertEqual(sizes, defines)
+        # the decoder reads any key (synthetic receipts on the builder), the service key by default
+        self.assertRegex(ps, r"(?s)^(#[^\n]*\n)*param\(\[string\]\$Key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleAudio\\Parameters'\)")
+        self.assertIn("$p = Get-ItemProperty $Key", ps)
+        for word in ("gate refused", "clock ratio"):
+            self.assertIn(word, ps)
 
     def test_amp_writes_only_through_the_gate(self):
         # SPEAKER_STAGE3 4.8 condition 1 (named review item): every TAS2770 register write of the
@@ -244,10 +280,24 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
                     self.assertIn("Ctx->Machine->hp_codec.i2c_addr", call, src.name)
         run = glue[glue.index("static NTSTATUS AmpRun"):]
         run = run[:run.index("\n}\n")]
-        gate = run.index("SsAmpGate(&Ctx->Spk, Plan, &gated)")
-        self.assertIn("return STATUS_ACCESS_DENIED;", run[gate:])
-        self.assertNotRegex(run[gate + len("SsAmpGate(&Ctx->Spk, Plan, &gated)"):], r"\bPlan\b")
-        self.assertEqual(glue.count("SsAmpGate("), 1)
+        # the one executor: gate, then the transfers; "volume written" only on completed transfers
+        self.assertIn("SsAmpExecute(&Ctx->Spk, NULL, Plan)", run)  # P1: no amp bus yet
+        self.assertIn("SS_AMP_REFUSED ? STATUS_ACCESS_DENIED", run)
+        self.assertEqual(glue.count("SsAmpExecute("), 1)
+        self.assertNotIn("SsAmpGate(", glue)
+        sup = csrc["speaker_supervisor.c"]
+        exe = sup[sup.index("int SsAmpExecute("):]
+        exe = exe[:exe.index("\n}\n")]
+        self.assertIn("SsAmpGate(ss, plan, &gated)", exe)
+        self.assertLess(exe.index("SsAmpGate("), exe.index("bus->write("))
+        self.assertNotRegex(exe[exe.index("SsAmpGate("):], r"plan->ops")  # only the gated copy is written
+        self.assertIn("AgDone(&ss->gate,", exe)
+        for name, text in csrc.items():
+            calls = len(re.findall(r"\bSsAmpGate\(", text))
+            if name == "speaker_supervisor.c":
+                self.assertEqual(calls, 2, name)  # definition + the call in SsAmpExecute
+            else:
+                self.assertEqual(calls, 0, name)
         # every amp plan the glue builds is handed to AmpRun
         for m in re.finditer(r"(SsAmpInitPlan|SsAmpPlan)\(&Ctx->Spk, \w+, &plan\)", glue):
             line = glue[m.start():glue.index("\n", m.start())]

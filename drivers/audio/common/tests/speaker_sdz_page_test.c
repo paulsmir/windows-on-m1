@@ -549,6 +549,58 @@ static void TestProbe(void)
 }
 
 /* ------------------------------------------------------------------ supervisor wiring */
+/* Fake amp I2C: the two amps answer only while the fake page has SDZ GRANTED (an unpowered amp
+ * does not acknowledge); a write can be made to fail (NAK or no acknowledge within the timeout). */
+struct bus {
+    uint32_t reg[2][256];
+    int nak_amp, nak_reg;   /* this amp/register NAKs (-1: any) while nak_count > 0 */
+    unsigned nak_count;
+    unsigned writes, naks;
+};
+static struct bus g_bus;
+
+static int BusPowered(void)
+{
+    const struct fake *f = g_io.ctx;
+    return f && f->state == SDZP_GRANTED;
+}
+
+static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
+{
+    struct bus *b = ctx;
+    if (!BusPowered() || amp > 1u || reg > 255u)
+        return -1;
+    *value = b->reg[amp][reg];
+    return 0;
+}
+
+static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
+{
+    struct bus *b = ctx;
+    if (!BusPowered() || amp > 1u || reg > 255u)
+        return -1;
+    if (b->nak_count && (b->nak_amp < 0 || (uint32_t)b->nak_amp == amp) && (b->nak_reg < 0 || (uint32_t)b->nak_reg == reg)) {
+        b->nak_count--;
+        b->naks++;
+        return -1;
+    }
+    b->writes++;
+    b->reg[amp][reg] = value;
+    if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
+        memset(b->reg[amp], 0, sizeof(b->reg[amp])); /* defaults: 0 dB, software shutdown */
+        b->reg[amp][TAS2770_REG_PWR_CTRL] = TAS2770_PWR_CTRL_SHUTDOWN;
+    }
+    return 0;
+}
+
+static void BusDelay(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    (void)us;
+}
+
+static const struct ss_amp_bus g_amp_bus = {BusRead, BusWrite, BusDelay, &g_bus};
+
 static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_writes)
 {
     struct aa_plan plan;
@@ -559,7 +611,9 @@ static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_
     case AA_SA_SDZ_RELEASE:
         ok = SsSdzRequest(ss, SDZP_CTRL_RELEASE, SsLeaseMs(ss, a, now)) == 0;
         for (i = 0; ok && i < ss->amp_count; i++)
-            ok = SsAmpInitPlan(ss, i, &plan) == 0;
+            ok = SsAmpInitPlan(ss, i, &plan) == 0 && SsAmpExecute(ss, &g_amp_bus, &plan) == SS_AMP_OK;
+        if (!ok && ss->page.granted)
+            (void)SsSdzRequest(ss, SDZP_CTRL_DROP, 0u); /* the glue: a failed bring-up drops SDZ */
         break;
     case AA_SA_SDZ_RENEW:
         ok = SsSdzRequest(ss, SDZP_CTRL_RENEW, SsLeaseMs(ss, a, now)) == 0;
@@ -570,7 +624,7 @@ static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:
     case AA_SA_AMP_SHUTDOWN:
-        ok = SsAmpPlan(ss, a, &plan) == 0;
+        ok = SsAmpPlan(ss, a, &plan) == 0 && SsAmpExecute(ss, &g_amp_bus, &plan) == SS_AMP_OK;
         if (amp_writes)
             (*amp_writes)++;
         break;
@@ -605,6 +659,8 @@ static void Submit(struct ss_ctx *ss, uint8_t kind, uint64_t now)
 static void Up(struct ss_ctx *ss, struct fake *f, uint32_t deny)
 {
     memset(ss, 0, sizeof(*ss));
+    memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.nak_amp = g_bus.nak_reg = -1;
     FInit(f);
     f->deny = deny;
     CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, f->now) == 0);
@@ -706,6 +762,156 @@ static void TestSupervisor(void)
     CHECK(ss.page.releases == mark && ss.page.hard);
 }
 
+/*
+ * Architect 2026-11-19: "volume written" means the I2C transfer completed.  A failed or
+ * unacknowledged write that lowers the level or mutes (PLAY_CFG2 toward the floor, PWR_CTRL to
+ * SHUTDOWN) ends in DROP (SDZ low through the page) and the model's fault path; the gate never
+ * counts an unacknowledged volume write as written.
+ */
+static void Open(struct ss_ctx *ss, struct fake *f)
+{
+    struct aa_spk_ev fresh = {AA_SE_SENSE_FRESH, 0};
+    Up(ss, f, 0);
+    CHECK(ss->model.amp == AA_AMP_ACTIVE && ss->model.dvc == AA_DVC_FLOOR);
+    ss->prot.state = SP_STATE_PROTECTED; /* the protection mirror, as a fresh block would leave it */
+    ss->active_seq_valid = 1;
+    CHECK(AaSpkEvent(&ss->model, &fresh) == 0);
+    (void)Drain(ss, f->now, NULL, NULL);
+    CHECK(ss->model.dvc == AA_DVC_OPEN && ss->gate.dvc_written[0] && ss->gate.dvc_written[1]);
+}
+
+static void TestVolumeWrittenOnTransfer(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct aa_spk_act log[64];
+    struct aa_spk_ev ev;
+    unsigned n;
+
+    /* bring-up: amp 1 NAKs its floor write -> no "written" for it, fault, DROP; ACTIVE never sent */
+    memset(&ss, 0, sizeof(ss));
+    FInit(&f);
+    CHECK(SsPrepare(&ss, g_aa_machines[0], 1, 0, f.now) == 0);
+    CHECK(SdzpAttach(&ss.page, &g_io) == 0);
+    memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.nak_amp = 1;
+    g_bus.nak_reg = TAS2770_REG_PLAY_CFG2;
+    g_bus.nak_count = 1;
+    Submit(&ss, AA_SE_D0_ENTRY, f.now);
+    Submit(&ss, AA_SE_POST_IRQ, f.now);
+    Submit(&ss, AA_SE_CREATE, f.now);
+    ev.kind = AA_SE_PREPARE;
+    ev.arg = 0;
+    CHECK(AaSpkEvent(&ss.model, &ev) == 0);
+    n = Drain(&ss, f.now, log, NULL);
+    CHECK(g_bus.naks == 1 && !ss.gate.dvc_written[1] && ss.gate.io_failed >= 1);
+    {
+        unsigned i, dvc = 0, low = 0, active = 0;
+        for (i = 0; i < n; i++) {
+            if (log[i].kind == AA_SA_AMP_DVC && !dvc)
+                dvc = i + 1;
+            if (log[i].kind == AA_SA_SDZ_LOW && !low)
+                low = i + 1;
+            active |= log[i].kind == AA_SA_AMP_ACTIVE;
+        }
+        CHECK(dvc && low > dvc && !active);
+    }
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+    Submit(&ss, AA_SE_RUN, f.now);
+    CHECK(ss.model.amp != AA_AMP_ACTIVE && g_bus.reg[1][TAS2770_REG_PWR_CTRL] != TAS2770_PWR_CTRL_ACTIVE);
+
+    /* open, then the user lowers the level: the lowering write is not acknowledged -> DROP */
+    Open(&ss, &f);
+    g_bus.nak_amp = 0;
+    g_bus.nak_reg = TAS2770_REG_PLAY_CFG2;
+    g_bus.nak_count = 100;
+    {
+        struct aa_spk_ev vol = SsSetUserVolume(&ss, -4000);
+        CHECK(AaSpkEvent(&ss.model, &vol) == 0);
+    }
+    n = Drain(&ss, f.now, log, NULL);
+    CHECK(n >= 2 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 1 && log[1].kind == AA_SA_SDZ_LOW);
+    CHECK(!ss.gate.dvc_written[0] && ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+    CHECK(ss.held_dvc == 0xffffffffu); /* the model never believes the lower value is held */
+
+    /* SHUTDOWN not acknowledged (amp 1): DROP */
+    Open(&ss, &f);
+    g_bus.nak_amp = 1;
+    g_bus.nak_reg = TAS2770_REG_PWR_CTRL;
+    g_bus.nak_count = 100;
+    Submit(&ss, AA_SE_PAUSE, f.now);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+
+    /* a refused plan never reaches the bus; no bus at all = transfer failed (no amp bus before P1) */
+    {
+        struct aa_plan plan;
+        unsigned w;
+        Open(&ss, &f);
+        w = g_bus.writes;
+        plan.count = 1;
+        plan.ops[0].kind = AA_OP_WRITE;
+        plan.ops[0].block = AA_BLOCK_AMP;
+        plan.ops[0].unit = 0;
+        plan.ops[0].reserved = 0;
+        plan.ops[0].offset = 0x44u;
+        plan.ops[0].mask = 0xffu;
+        plan.ops[0].value = 0;
+        CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_REFUSED && g_bus.writes == w);
+        CHECK(Tas2770PlanDvc(0, TAS2770_DVC_LOCK_FLOOR, &plan) == 0);
+        CHECK(SsAmpExecute(&ss, NULL, &plan) == SS_AMP_IO && !ss.gate.dvc_written[0]);
+        CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_OK && ss.gate.dvc_written[0] &&
+              g_bus.reg[0][TAS2770_REG_PLAY_CFG2] == TAS2770_DVC_LOCK_FLOOR);
+        /* MODIFY is a read-modify-write: only the masked bits change */
+        g_bus.reg[0][TAS2770_REG_PWR_CTRL] = 0x0cu | TAS2770_PWR_CTRL_ACTIVE;
+        CHECK(Tas2770PlanMode(0, TAS2770_PWR_CTRL_SHUTDOWN, &plan) == 0);
+        CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_OK &&
+              g_bus.reg[0][TAS2770_REG_PWR_CTRL] == (0x0cu | TAS2770_PWR_CTRL_SHUTDOWN));
+    }
+}
+
+/* SdzGuardRcpt v2: gate counters by kind and the clock sample. */
+static void TestReceiptV2(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct sdzp_rcpt rc;
+    struct sdzp_clock clk;
+    struct aa_plan plan;
+    uint32_t k;
+
+    Up(&ss, &f, 0);
+    plan.count = 1;
+    plan.ops[0].kind = AA_OP_WRITE;
+    plan.ops[0].block = AA_BLOCK_AMP;
+    plan.ops[0].unit = 0;
+    plan.ops[0].reserved = 0;
+    plan.ops[0].offset = 0x44u;
+    plan.ops[0].mask = 0xffu;
+    plan.ops[0].value = 0;
+    CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_REFUSED);
+    memset(&clk, 0, sizeof(clk));
+    clk.sampled = 1;
+    clk.it0 = 1000u;
+    clk.it1 = 1000u + 1000000u;            /* 100 ms of interrupt time */
+    clk.cnt0 = 5u;
+    clk.cnt1 = 5u + 2400000u + 0x100000000ull; /* > 32 bits */
+    clk.cntfrq = 24000000u;
+    SsReceipt(&ss, NULL, &clk, &rc);
+    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 2u);
+    CHECK(SDZP_GATE_KINDS == AG_R_COUNT);
+    for (k = 0; k < AG_R_COUNT; k++)
+        CHECK(rc.gate_refused[k] == ss.gate.refused[k]);
+    CHECK(rc.gate_refused[AG_R_NOT_LISTED] == 1u && rc.gate_refused_plans == ss.gate.refused_plans &&
+          rc.gate_plans == ss.gate.plans && rc.gate_ops == ss.gate.ops && rc.gate_clamped == ss.gate.clamped &&
+          rc.gate_io_failed == ss.gate.io_failed && rc.gate_last_refused == ss.gate.last_refused);
+    CHECK(rc.clk_flags == 1u && rc.clk_it_delta_lo == 1000000u && rc.clk_it_delta_hi == 0 &&
+          rc.clk_cnt_delta_lo == 2400000u && rc.clk_cnt_delta_hi == 1u && rc.clk_cntfrq == 24000000u);
+    /* the page part is the same as SdzpReceipt's */
+    CHECK(rc.id == SDZP_ID_VALUE && rc.releases == ss.page.releases);
+    SsReceipt(&ss, NULL, NULL, &rc);
+    CHECK(rc.clk_flags == 0 && rc.clk_cntfrq == 0);
+}
+
 /* finding 11: SsLeaseMs never asks for 0 ms, at any point of the period */
 static void TestMinimumLease(void)
 {
@@ -751,6 +957,8 @@ int main(void)
     TestIdentity();
     TestProbe();
     TestSupervisor();
+    TestVolumeWrittenOnTransfer();
+    TestReceiptV2();
     TestMinimumLease();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
