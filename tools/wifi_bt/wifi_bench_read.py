@@ -210,17 +210,26 @@ def read_l1(before, after, drops=None, boots=None, quality=None, r1_residual_exp
                       f"{len(ts)}/{len(boots)} connected; max {max(ts):.0f} s" if ts else f"0/{len(boots)}"))
     if quality is not None and quality:
         sig_bad, rate_bad = [], []
+        sig_rows = rate_rows = 0
         for r in quality:
             ll = int(float(r.get("linkq_last") or 0))
             q, txm = ll & 0xff, ll >> 8
+            # EXP2728: signal and rate are judged separately - the bench may have no
+            # permission-free signal source (netsh needs Location), only Get-NetAdapter rates
             try:
-                sig, tx = float(r["signal_pct"]), float(r["tx_mbps"])
-            except (KeyError, ValueError):
-                continue
-            if ll and abs(sig - q) > 10:
-                sig_bad.append(f"{r.get('utc')}: signal {sig:.0f} vs q {q}")
-            if ll and txm and abs(tx - txm) > 1:
-                rate_bad.append(f"{r.get('utc')}: tx {tx:g} vs {txm}")
+                sig = float(r.get("signal_pct") or "")
+                sig_rows += 1
+                if ll and abs(sig - q) > 10:
+                    sig_bad.append(f"{r.get('utc')}: signal {sig:.0f} vs q {q}")
+            except ValueError:
+                pass
+            try:
+                tx = float(r.get("tx_mbps") or "")
+                rate_rows += 1
+                if ll and txm and abs(tx - txm) > 1:
+                    rate_bad.append(f"{r.get('utc')}: tx {tx:g} vs {txm}")
+            except ValueError:
+                pass
         first, last = quality[0], quality[-1]
         ind0, ind1 = int(float(first.get("linkq_indications") or 0)), int(float(last.get("linkq_indications") or 0))
         smp0, smp1 = int(float(first.get("linkq_samples") or 0)), int(float(last.get("linkq_samples") or 0))
@@ -232,10 +241,16 @@ def read_l1(before, after, drops=None, boots=None, quality=None, r1_residual_exp
                 items.append(("L1-d indications", FAIL, "no LINK_STATE_CHANGE while samples rise - R1 is fixed since "
                               "0.1.67.1, so this is a defect (use --r1-residual-expected only for 0.1.66.0)"))
         else:
-            items.append(("L1-d signal vs quality (+-10)", PASS if not sig_bad else FAIL,
-                          f"{len(quality)} samples; " + ("; ".join(sig_bad[:3]) if sig_bad else "all within 10")))
-            items.append(("L1-d tx rate vs indicated", PASS if not rate_bad else FAIL,
-                          f"{len(quality)} samples; " + ("; ".join(rate_bad[:3]) if rate_bad else "all within 1 Mbit/s")))
+            if sig_rows:
+                items.append(("L1-d signal vs quality (+-10)", PASS if not sig_bad else FAIL,
+                              f"{sig_rows} samples; " + ("; ".join(sig_bad[:3]) if sig_bad else "all within 10")))
+            else:
+                items.append(("L1-d signal vs quality (+-10)", NA, "no signal column (no permission-free source)"))
+            if rate_rows:
+                items.append(("L1-d tx rate vs indicated", PASS if not rate_bad else FAIL,
+                              f"{rate_rows} samples; " + ("; ".join(rate_bad[:3]) if rate_bad else "all within 1 Mbit/s")))
+            else:
+                items.append(("L1-d tx rate vs indicated", NA, "no rate column"))
     return items
 
 

@@ -128,6 +128,18 @@ class Reader(unittest.TestCase):
         v = self.verdicts(wbr.read_l1(b, a, quality=q))
         self.assertEqual(v["L1-d indications"], "FAIL")             # >= 0.1.67.1: R1 fixed
 
+    def test_l1d_rate_only_without_signal_source(self):
+        # EXP2728: no permission-free signal percent (netsh needs Location); the rates come from
+        # Get-NetAdapter.  An empty signal column must not turn into a silent PASS.
+        b, a = self.l1_snapshots()
+        q = [{"utc": str(t), "signal_pct": "", "rx_mbps": "400", "tx_mbps": "480",
+              "linkq_last": str(70 | 480 << 8), "linkq_samples": str(10 + t), "linkq_indications": "3"} for t in range(5)]
+        v = self.verdicts(wbr.read_l1(b, a, quality=q))
+        self.assertEqual(v["L1-d signal vs quality (+-10)"], "n/a")
+        self.assertEqual(v["L1-d tx rate vs indicated"], "PASS")
+        q[2]["tx_mbps"] = "866.7"                                # Windows still shows the association rate
+        self.assertEqual(self.verdicts(wbr.read_l1(b, a, quality=q))["L1-d tx rate vs indicated"], "FAIL")
+
     def test_cli(self):
         files, srv = self.t1_files()
         s = self.d / "srv.jsonl"
