@@ -76,6 +76,14 @@ void bcmbt_cmdlog_event(bcmbt_cmdlog *l, const uint8_t *ev, size_t len)
             }
         } else if (ev[0] == 0x3e) {                    /* LE Meta: subevent */
             l->le_meta[ev[2] < 15u ? ev[2] : 15u]++;
+        } else if (ev[0] == 0x10 && len == 3) {        /* Hardware Error: Hardware_Code */
+            if (l->hw_error != 0xffffffffu)
+                l->hw_error++;
+            l->hw_error_last = ev[2];
+        } else if (ev[0] == 0x1a && len == 3) {        /* Data Buffer Overflow: Link_Type */
+            if (l->buf_overflow != 0xffffffffu)
+                l->buf_overflow++;
+            l->buf_overflow_last = ev[2];
         }
     }
     if (bcmbt_hci_parse_cmd_event(ev, len, &s) != 1 || s.opcode == 0)

@@ -49,12 +49,21 @@
  * Complete, the opcode's full return-parameter length (0.0.15.0).
  * PAIRING also admits the pure link reads LE Read Channel Map, Read RSSI, Get Link Quality,
  * Read Transmit Power Level (0.0.15.0, EXP2664).
+ *   4 HOST (0.0.20.0, architect decision 2026-11-18 under the owner's delegation) = PAIRING +
+ *                     Write_Scan_Enable any value 0-3 (inquiry scan: discoverable), Write
+ *                     Current IAC LAP, LE legacy advertising (parameters, data, scan response
+ *                     data, enable), LE extended advertising (set random address, parameters,
+ *                     data, scan response data, enable), LE Read Peer/Local Resolvable Address.
+ *                     Still refused: vendor range, test commands, periodic advertising and
+ *                     sync, CTE, isochronous, connectionless peripheral broadcast / sync
+ *                     train, SCO/eSCO.
  * (0.0.8.0, architect order after EXP2596.) */
 typedef enum {
     BCMBT_POLICY_OPEN = 0,
     BCMBT_POLICY_RECEIVE_ONLY = 1,
     BCMBT_POLICY_DISCOVERY = 2,
     BCMBT_POLICY_PAIRING = 3,
+    BCMBT_POLICY_HOST = 4,        /* 0.0.20.0: full host, see below */
 } bcmbt_policy_mode;
 
 /* Registry value -> mode; unknown values fall back to RECEIVE_ONLY. */

@@ -159,8 +159,45 @@ static void conn_exhaustive(void)
     printf("bcmbt_policy: pending-connection table = model over %lu sequences (%lu steps)\n", nseq, steps);
 }
 
+/* Digest of every decision of one tier from the initial state: each opcode 0x0000..0xFFFF
+ * with parameter lengths 0, 1 (values 0..3), 2, 6, 7, 8, 25 and a fixed pattern; FNV-1a
+ * over (verdict, response length, response bytes) and the policy's refusal counter.  Pins
+ * tiers 1-3 bit for bit across the tier-4 change (0.0.20.0). */
+static uint32_t tier_digest(bcmbt_policy_mode t)
+{
+    static const uint8_t lens[] = { 0, 1, 1, 1, 1, 2, 6, 7, 8, 25 };
+    uint32_t h = 2166136261u;
+    unsigned op, li, k;
+    for (op = 0; op <= 0xFFFF; op++) {
+        for (li = 0; li < sizeof(lens); li++) {
+            bcmbt_policy q;
+            uint8_t pr[32], r[BCMBT_POLICY_RESP_MAX];
+            size_t rl = 0;
+            int res;
+            for (k = 0; k < sizeof(pr); k++)
+                pr[k] = (uint8_t)(k * 37u + op);
+            if (lens[li] == 1)
+                pr[0] = (uint8_t)(li - 1u);   /* 0, 1, 2, 3 */
+            bcmbt_policy_init(&q, t, 1);
+            memset(r, 0, sizeof(r));
+            res = run(&q, (uint16_t)op, pr, lens[li], r, &rl);
+            h = (h ^ (uint32_t)(res + 3)) * 16777619u;
+            h = (h ^ (uint32_t)rl) * 16777619u;
+            for (k = 0; k < rl; k++)
+                h = (h ^ r[k]) * 16777619u;
+            h = (h ^ q.refused) * 16777619u;
+        }
+    }
+    return h;
+}
+
 int main(void)
 {
+    if (getenv("POLICY_DIGEST")) {
+        printf("digest t1=0x%08x t2=0x%08x t3=0x%08x\n", tier_digest(BCMBT_POLICY_RECEIVE_ONLY),
+               tier_digest(BCMBT_POLICY_DISCOVERY), tier_digest(BCMBT_POLICY_PAIRING));
+        return 0;
+    }
     bcmbt_policy p;
     uint8_t r[BCMBT_POLICY_RESP_MAX], params[255];
     size_t rl, n, i;
@@ -321,7 +358,8 @@ int main(void)
     CHECK(bcmbt_policy_mode_from_reg(1) == BCMBT_POLICY_RECEIVE_ONLY);
     CHECK(bcmbt_policy_mode_from_reg(2) == BCMBT_POLICY_DISCOVERY);
     CHECK(bcmbt_policy_mode_from_reg(3) == BCMBT_POLICY_PAIRING);
-    CHECK(bcmbt_policy_mode_from_reg(4) == BCMBT_POLICY_RECEIVE_ONLY);
+    CHECK(bcmbt_policy_mode_from_reg(4) == BCMBT_POLICY_HOST);
+    CHECK(bcmbt_policy_mode_from_reg(5) == BCMBT_POLICY_RECEIVE_ONLY);
     CHECK(bcmbt_policy_mode_from_reg(0xffffffffu) == BCMBT_POLICY_RECEIVE_ONLY);
     {
         size_t nd, np, j;
@@ -412,6 +450,73 @@ int main(void)
             static const uint8_t two[1] = { 2 };
             CHECK(run(&p, 0x0c1a, two, 1, r, &rl) == 0);
         }
+    }
+
+    /* 5b (0.0.20.0): tiers 1-3 bit for bit as before the HOST tier (digests computed on
+     * b007e8c6e, the last commit before it), and HOST = PAIRING + allow_host + any
+     * Write_Scan_Enable value 0-3, nothing else */
+    {
+        size_t nh, k, j;
+        const bcmbt_allow *lh = bcmbt_policy_tier_list(BCMBT_POLICY_HOST, &nh);
+        static const uint16_t still[] = {   /* refused at HOST too */
+            0x1802, 0x1803, 0x1804, 0x201D, 0x201E, 0x201F, 0x2033, 0x2034, 0x204F, 0x2050,
+            0x203E, 0x203F, 0x2040, 0x2044, 0x2045, 0x2046, 0x2047, 0x2048, 0x2049,
+            0x2051, 0x2052, 0x2053, 0x2054, 0x2055, 0x2056, 0x2057, 0x2058, 0x2059,
+            0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x2065, 0x2066, 0x2067, 0x2068, 0x2069, 0x206A,
+            0x0428, 0x0429, 0x043D, 0x043E, 0x0441, 0x0442, 0x0443, 0x0444,
+            0x0C74, 0x0C75, 0x0C76, 0x0C77, 0x0C78, 0xFC00, 0xFC01, 0xFD97, 0xFFFF };
+        static const uint16_t admitted[] = { 0x0C3A, 0x2006, 0x2008, 0x2009, 0x200A, 0x202B, 0x202C,
+                                             0x2035, 0x2036, 0x2037, 0x2038, 0x2039 };
+        CHECK(tier_digest(BCMBT_POLICY_RECEIVE_ONLY) == 0x1816c1c2u);
+        CHECK(tier_digest(BCMBT_POLICY_DISCOVERY) == 0xc18e676cu);
+        CHECK(tier_digest(BCMBT_POLICY_PAIRING) == 0x93827e70u);
+        CHECK(lh && nh == sizeof(admitted) / sizeof(admitted[0]));
+        for (k = 0; k < nh; k++) {
+            CHECK(lh[k].rule == BCMBT_ALLOW && lh[k].opcode < 0xFC00 && lh[k].sdk_name && lh[k].sdk_name[0]);
+            CHECK(lh[k].opcode == admitted[k]);
+            CHECK(!find(lh[k].opcode) && !find_tier(BCMBT_POLICY_DISCOVERY, lh[k].opcode) &&
+                  !find_tier(BCMBT_POLICY_PAIRING, lh[k].opcode));
+            for (j = k + 1; j < nh; j++)
+                CHECK(lh[k].opcode != lh[j].opcode);
+        }
+        /* exhaustive: HOST decides exactly as PAIRING except for allow_host and 0x0C1A */
+        for (op = 0; op <= 0xFFFF; op++) {
+            bcmbt_policy a3, a4;
+            uint8_t r3[BCMBT_POLICY_RESP_MAX], r4[BCMBT_POLICY_RESP_MAX];
+            size_t l3 = 0, l4 = 0;
+            int c3, c4;
+            if (op == 0x0C1A)
+                continue;
+            bcmbt_policy_init(&a3, BCMBT_POLICY_PAIRING, 0);
+            bcmbt_policy_init(&a4, BCMBT_POLICY_HOST, 0);
+            memset(r3, 0, sizeof(r3));
+            memset(r4, 0, sizeof(r4));
+            c3 = run(&a3, (uint16_t)op, params, 5, r3, &l3);
+            c4 = run(&a4, (uint16_t)op, params, 5, r4, &l4);
+            if (find_tier(BCMBT_POLICY_HOST, (uint16_t)op)) {
+                CHECK(c3 == 0 && c4 == 1 && l4 == 0);
+            } else {
+                CHECK(c3 == c4 && l3 == l4 && memcmp(r3, r4, l3) == 0);
+                if (c4 == 0)
+                    check_refusal((uint16_t)op, r4, l4);
+            }
+        }
+        for (k = 0; k < sizeof(still) / sizeof(still[0]); k++) {
+            bcmbt_policy_init(&p, BCMBT_POLICY_HOST, 1);
+            CHECK(run(&p, still[k], params, 5, r, &rl) == 0);
+        }
+        for (k = 0; k < 6; k++) {   /* Write_Scan_Enable at HOST: 0-3 pass, 4/5 and bad length refused */
+            uint8_t v[1];
+            v[0] = (uint8_t)k;
+            bcmbt_policy_init(&p, BCMBT_POLICY_HOST, 0);
+            CHECK(run(&p, 0x0c1a, v, 1, r, &rl) == (k <= 3 ? 1 : 0));
+            CHECK(p.scan_en_req[k < 4 ? k : 0] == (k < 4 ? 1u : 0u));
+        }
+        bcmbt_policy_init(&p, BCMBT_POLICY_HOST, 0);
+        CHECK(run(&p, 0x0c1a, params, 2, r, &rl) == 0);
+        /* tier 3 still refuses 1/3 and the advertising set (the tier-3 behaviour of EXP2716) */
+        bcmbt_policy_init(&p, BCMBT_POLICY_PAIRING, 0);
+        CHECK(run(&p, 0x0c1a, three, 1, r, &rl) == 0 && run(&p, 0x200a, one, 1, r, &rl) == 0);
     }
 
     /* 6 (0.0.10.0, cross-review): credits, event filter auto-accept, SCO accept, stored keys,
@@ -768,8 +873,10 @@ int main(void)
         size_t nd, np;
         (void)bcmbt_policy_tier_list(BCMBT_POLICY_DISCOVERY, &nd);
         (void)bcmbt_policy_tier_list(BCMBT_POLICY_PAIRING, &np);
-        printf("bcmbt_policy: all tests passed (%zu allowed opcodes, +%zu discovery, +%zu pairing; "
-               "default deny over 65536 per tier)\n", n, nd, np);
+        size_t nh;
+        (void)bcmbt_policy_tier_list(BCMBT_POLICY_HOST, &nh);
+        printf("bcmbt_policy: all tests passed (%zu allowed opcodes, +%zu discovery, +%zu pairing, +%zu host; "
+               "default deny over 65536 per tier; tiers 1-3 pinned by digest)\n", n, nd, np, nh);
     }
     return 0;
 }

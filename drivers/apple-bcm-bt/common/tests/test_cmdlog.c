@@ -148,6 +148,24 @@ int main(void)
             CHECK(t.acl_rx[4] == 1 && t.acl_rx[5] == 2 && t.acl_tx[2] == 1 && t.acl_tx[0] == 0);
         }
     }
+    {   /* 0.0.20.0: HCI Hardware Error (0x10, code) and Data Buffer Overflow (0x1A, link
+         * type): counted with the last value; malformed lengths ignored; nothing else moves */
+        bcmbt_cmdlog h;
+        static const uint8_t hw[3] = { 0x10, 1, 0x05 }, hw2[3] = { 0x10, 1, 0x42 },
+                             ovf[3] = { 0x1a, 1, 0x01 }, hw_bad[4] = { 0x10, 2, 0, 0 },
+                             ovf_short[2] = { 0x1a, 0 };
+        bcmbt_cmdlog_init(&h);
+        CHECK(h.hw_error == 0 && h.buf_overflow == 0);
+        bcmbt_cmdlog_event(&h, hw, sizeof(hw));
+        bcmbt_cmdlog_event(&h, hw2, sizeof(hw2));
+        bcmbt_cmdlog_event(&h, ovf, sizeof(ovf));
+        bcmbt_cmdlog_event(&h, hw_bad, sizeof(hw_bad));
+        bcmbt_cmdlog_event(&h, ovf_short, sizeof(ovf_short));
+        bcmbt_cmdlog_event(&h, hw, 2);
+        CHECK(h.hw_error == 2 && h.hw_error_last == 0x42);
+        CHECK(h.buf_overflow == 1 && h.buf_overflow_last == 0x01);
+        CHECK(h.seq_n == 0 && h.fail_total == 0 && h.disc_total == 0);
+    }
     printf("bcmbt_cmdlog: all tests passed\n");
     return 0;
 }

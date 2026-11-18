@@ -44,6 +44,11 @@ typedef struct bcmbt_cmdlog {
     /* ACL packets by L2CAP channel of a start fragment: 0 = CID 0004 (ATT), 1 = 0005 (LE
      * signalling), 2 = 0006 (SMP), 3 = other CID, 4 = continuation fragment, 5 = too short */
     uint32_t acl_rx[6], acl_tx[6];
+    /* 0.0.20.0: controller-side failures that the stack answers with a reset */
+    uint32_t hw_error;          /* HCI Hardware Error events (0x10) */
+    uint8_t hw_error_last;      /* its Hardware_Code */
+    uint8_t buf_overflow_last;  /* Data Buffer Overflow (0x1A) Link_Type: 0 SCO, 1 ACL */
+    uint32_t buf_overflow;      /* Data Buffer Overflow events */
 } bcmbt_cmdlog;
 
 void bcmbt_cmdlog_init(bcmbt_cmdlog *l);

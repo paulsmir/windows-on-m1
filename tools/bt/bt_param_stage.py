@@ -131,7 +131,7 @@ def _bytes(name: str, data: bytes) -> list[str]:
             f"New-ItemProperty -Path $k -Name {name} -PropertyType Binary -Value $v -Force | Out-Null"]
 
 
-RADIO_TIERS = {"discovery": 2, "pairing": 3}
+RADIO_TIERS = {"discovery": 2, "pairing": 3, "host": 4}   # host: 0.0.20.0, discoverable + LE advertising
 
 
 def stage_script(d: dict[str, bytes], stage: int, window: tuple[int, int],
@@ -346,7 +346,8 @@ def main(argv=None) -> int:
     s.add_argument("--passive-scan", action="store_true",
                    help="PassiveScanAllowed 1: LE passive scan (B6a, only after the user's yes)")
     s.add_argument("--radio-tier", choices=sorted(RADIO_TIERS),
-                   help="RadioPolicy 2 discovery / 3 pairing (only after the user's yes; B6b/B7)")
+                   help="RadioPolicy 2 discovery / 3 pairing / 4 host (discoverable, LE advertising; "
+                        "AppleBcmBt 0.0.20.0+; only after the owner's yes)")
     s.add_argument("--allow-transmit", action="store_true",
                    help="RadioPolicy 0: let the Windows stack transmit (only after the user's yes)")
     c = sub.add_parser("check")

@@ -42,7 +42,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.19.0"
+#define BT_VERSION_STR L"0.0.20.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -1031,6 +1031,19 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     BtCrumb(Ctx->Device, L"BtStatus", BTS_BOOT);
     BtCrumb(Ctx->Device, L"BootPollMode", Ctx->BootPoll);
     BtCrumb(Ctx->Device, L"StatusBeforeDoorbell", BtCfgRead(Ctx, PCI_CFG_STATUS, 2));
+    {   /* 0.0.20.0: time of this start's chip boot (bus master on, then the firmware-load
+         * writes), so the order of the Bluetooth and Wi-Fi starts is readable without
+         * Windows logs.  System time (UTC, 100 ns since 1601) and interrupt time (100 ns
+         * since boot), stamped with this start's ReceiptGen. */
+        LARGE_INTEGER sys;
+        ULONGLONG it = KeQueryInterruptTime();
+        KeQuerySystemTimePrecise(&sys);
+        BtReceipt(Ctx->Device, L"ChipStartSysTimeLo", (ULONG)sys.LowPart);
+        BtReceipt(Ctx->Device, L"ChipStartSysTimeHi", (ULONG)sys.HighPart);
+        BtReceipt(Ctx->Device, L"ChipStartIntTimeLo", (ULONG)(it & 0xffffffffu));
+        BtReceipt(Ctx->Device, L"ChipStartIntTimeHi", (ULONG)(it >> 32));
+        BtReceipt(Ctx->Device, L"ChipStartGen", Ctx->ReceiptGen);
+    }
     BtCommand(Ctx, TRUE);   /* bus master only once memory is in place */
     BtApplyTraced(Ctx, w, n);
     if (Ctx->BootPoll == 1) {
@@ -2115,6 +2128,11 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     }
     BtReceipt(Ctx->Device, L"AclReadsDone", (ULONG)Ctx->AclReadsDone);
     BtReceipt(Ctx->Device, L"EvReadsDone", (ULONG)Ctx->EvReadsDone);
+    /* 0.0.20.0: controller failure events (counts and the last code only) */
+    BtReceipt(Ctx->Device, L"EvHwError", snap.hw_error);
+    BtReceipt(Ctx->Device, L"EvHwErrorLastCode", snap.hw_error_last);
+    BtReceipt(Ctx->Device, L"EvBufOverflow", snap.buf_overflow);
+    BtReceipt(Ctx->Device, L"EvBufOverflowLastType", snap.buf_overflow_last);
     /* 0.0.16.0: LE scan / reconnection counts (bcmbt_lescan.h), stack command timing, and
      * which conditional capability receipts are this start's (bit 0 CapsLocalCommands,
      * 1 CapsLocalFeatures, 2 CapsLeFeatures, 3 CtlAcl*, 4 CtlLeAcl*, 5 HostAcl*) */
@@ -2291,8 +2309,12 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
             ps = 0;
         bcmbt_policy_init(&ctx->Policy, bcmbt_policy_mode_from_reg(rp), (int)ps);
     }
-    if (!BtParamUlong(dev, L"ClearAtShutdown", &ctx->ClearAtShutdown) || ctx->ClearAtShutdown != 1)
-        ctx->ClearAtShutdown = 0;
+    /* 0.0.20.0: default 1 - on this platform the D0Exit registry write at system shutdown is
+     * lost (EXP2712) and the shutdown-notification write is kept (EXP2714).  An explicit 0
+     * selects the D0Exit clear; any other value is the default.  Persistent mode only. */
+    if (!BtParamUlong(dev, L"ClearAtShutdown", &ctx->ClearAtShutdown) || ctx->ClearAtShutdown != 0)
+        ctx->ClearAtShutdown = 1;
+    BtReceipt(dev, L"ClearAtShutdownUsed", ctx->ClearAtShutdown);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = dev;

@@ -223,6 +223,25 @@ static const bcmbt_allow allow_pairing[] = {
     { OP(0x08, 0x0043), BCMBT_ALLOW, "LEExtendedCreateConnection" },
 };
 
+/* HOST tier (RadioPolicy 4, 0.0.20.0), on top of PAIRING: the host becomes discoverable
+ * (Write_Scan_Enable 1/3 by the SCAN_OFF rule, IAC LAP) and may advertise in LE.  Still not
+ * here: vendor, test, periodic advertising/sync, CTE, isochronous, CSB/sync train, SCO/eSCO
+ * (proposal bt-refused-counter-full-host-tier.md section 3). */
+static const bcmbt_allow allow_host[] = {
+    { OP(0x03, 0x003A), BCMBT_ALLOW, "WriteCurrentIACLAP" },
+    { OP(0x08, 0x0006), BCMBT_ALLOW, "LESetAdvertisingParameters" },
+    { OP(0x08, 0x0008), BCMBT_ALLOW, "LESetAdvertisingData" },
+    { OP(0x08, 0x0009), BCMBT_ALLOW, "LESetScanResponseData" },
+    { OP(0x08, 0x000A), BCMBT_ALLOW, "LESetAdvertiseEnable" },
+    { OP(0x08, 0x002B), BCMBT_ALLOW, "LEReadPeerResolvableAddress" },
+    { OP(0x08, 0x002C), BCMBT_ALLOW, "LEReadLocalResolvableAddress" },
+    { OP(0x08, 0x0035), BCMBT_ALLOW, "LESetAdvertisingSetRandomAddress" },
+    { OP(0x08, 0x0036), BCMBT_ALLOW, "LESetExtendedAdvertisingParameters" },
+    { OP(0x08, 0x0037), BCMBT_ALLOW, "LESetExtendedAdvertisingData" },
+    { OP(0x08, 0x0038), BCMBT_ALLOW, "LESetExtendedScanResponseData" },
+    { OP(0x08, 0x0039), BCMBT_ALLOW, "LESetExtendedAdvertisingEnableCommand" },
+};
+
 #define NELEM(a) (sizeof(a) / sizeof((a)[0]))
 
 const bcmbt_allow *bcmbt_policy_tier_list(bcmbt_policy_mode tier, size_t *count)
@@ -235,6 +254,9 @@ const bcmbt_allow *bcmbt_policy_tier_list(bcmbt_policy_mode tier, size_t *count)
     } else if (tier == BCMBT_POLICY_PAIRING) {
         l = allow_pairing;
         n = NELEM(allow_pairing);
+    } else if (tier == BCMBT_POLICY_HOST) {
+        l = allow_host;
+        n = NELEM(allow_host);
     }
     if (count)
         *count = n;
@@ -247,6 +269,7 @@ bcmbt_policy_mode bcmbt_policy_mode_from_reg(uint32_t v)
     case 0: return BCMBT_POLICY_OPEN;
     case 2: return BCMBT_POLICY_DISCOVERY;
     case 3: return BCMBT_POLICY_PAIRING;
+    case 4: return BCMBT_POLICY_HOST;
     default: return BCMBT_POLICY_RECEIVE_ONLY;
     }
 }
@@ -527,20 +550,27 @@ static const bcmbt_allow *find_in(const bcmbt_allow *l, size_t n, uint16_t op)
     return NULL;
 }
 
-/* Tiers are cumulative: PAIRING includes DISCOVERY includes RECEIVE_ONLY. */
+/* Tiers are cumulative: HOST includes PAIRING includes DISCOVERY includes RECEIVE_ONLY. */
+static int at_least_pairing(bcmbt_policy_mode m)
+{
+    return m == BCMBT_POLICY_PAIRING || m == BCMBT_POLICY_HOST;
+}
+
 static const bcmbt_allow *lookup(bcmbt_policy_mode mode, uint16_t op)
 {
     const bcmbt_allow *a = find_in(allow, NELEM(allow), op);
-    if (!a && (mode == BCMBT_POLICY_DISCOVERY || mode == BCMBT_POLICY_PAIRING))
+    if (!a && (mode == BCMBT_POLICY_DISCOVERY || at_least_pairing(mode)))
         a = find_in(allow_discovery, NELEM(allow_discovery), op);
-    if (!a && mode == BCMBT_POLICY_PAIRING)
+    if (!a && at_least_pairing(mode))
         a = find_in(allow_pairing, NELEM(allow_pairing), op);
+    if (!a && mode == BCMBT_POLICY_HOST)
+        a = find_in(allow_host, NELEM(allow_host), op);
     return a;
 }
 
 static int scan_tier(const bcmbt_policy *p)
 {
-    return p->mode == BCMBT_POLICY_DISCOVERY || p->mode == BCMBT_POLICY_PAIRING;
+    return p->mode == BCMBT_POLICY_DISCOVERY || at_least_pairing(p->mode);
 }
 
 static int refuse(bcmbt_policy *p, uint16_t op, uint8_t *resp, size_t cap, size_t *len)
@@ -621,8 +651,10 @@ static int check_inner(bcmbt_policy *p, const uint8_t *cmd, size_t len,
     case BCMBT_ALLOW_ACCEPT_ACL:
         return (plen == 7 && bcmbt_conn_accept_ok(&p->conn, pr)) ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_SCAN_OFF:
-        /* 0 = no scan; PAIRING also 2 = page scan only (connectable, not discoverable) */
-        return (plen == 1 && (pr[0] == 0 || (p->mode == BCMBT_POLICY_PAIRING && pr[0] == 2)))
+        /* 0 = no scan; PAIRING also 2 = page scan only (connectable, not discoverable);
+         * HOST any of 0-3 (1/3 = inquiry scan: discoverable) */
+        return (plen == 1 && (pr[0] == 0 || (p->mode == BCMBT_POLICY_PAIRING && pr[0] == 2) ||
+                              (p->mode == BCMBT_POLICY_HOST && pr[0] <= 3)))
                    ? 1 : refuse(p, op, resp, cap, resp_len);
     case BCMBT_ALLOW_LE_SCAN_EN:
         /* DISCOVERY/PAIRING allow an active scan, so any scan type may be enabled */

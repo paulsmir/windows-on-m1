@@ -110,7 +110,7 @@ class Package(unittest.TestCase):
         opened = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, True)
         self.assertIn("Name RadioPolicy -PropertyType DWord -Value 0", opened)
         # tiers (0.0.8.0): discovery 2, pairing 3; exclusive with --allow-transmit
-        for tier, v in (("discovery", 2), ("pairing", 3)):
+        for tier, v in (("discovery", 2), ("pairing", 3), ("host", 4)):
             t = st.stage_script({"board": b"shikoku"}, 6, (0x100000, 0x3FF00000), None, False, False, False, tier)
             self.assertIn(f"Name RadioPolicy -PropertyType DWord -Value {v}", t)
         with self.assertRaises(st.StageError):
@@ -424,6 +424,31 @@ class Stager(unittest.TestCase):
             self.assertIn(need, boot)
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertNotIn("-Command -", " ".join(argv))
+
+    def test_package_0020_items(self):
+        """0.0.20.0, four independent items: tier 4 HOST (C tests pin tiers 1-3 by digest);
+        driver default ClearAtShutdown 1 (EXP2712/EXP2714) with an explicit 0 honoured;
+        Hardware Error / Data Buffer Overflow receipts in the log group; the chip-start time
+        receipt after the start decision and before bus master and the firmware-load writes."""
+        src = (BT / "windows/AppleBcmBt.c").read_text()
+        def body(sig):
+            i = src.index(sig)
+            return src[i:src.index("\n}\n", i)]
+        add = body("static NTSTATUS BtAdd(")
+        self.assertIn('BtParamUlong(dev, L"ClearAtShutdown", &ctx->ClearAtShutdown) || ctx->ClearAtShutdown != 0', add)
+        self.assertIn("ctx->ClearAtShutdown = 1;", add)
+        self.assertIn("EXP2712", add)
+        log = body("static VOID BtWriteCmdLog(")
+        for n in ("EvHwError", "EvHwErrorLastCode", "EvBufOverflow", "EvBufOverflowLastType"):
+            self.assertIn(f'L"{n}"', log)
+        self.assertLess(log.index('L"EvHwError"'), log.index('L"LogGen"'))
+        b3 = body("static NTSTATUS BtStage3(")
+        t = b3.index('L"ChipStartSysTimeLo"')
+        self.assertLess(b3.index("BtStartDecide("), t)
+        self.assertLess(t, b3.index("BtCommand(Ctx, TRUE)"))
+        self.assertLess(t, b3.index("BtApplyTraced(Ctx, w, n)"))
+        for n in ("ChipStartSysTimeHi", "ChipStartIntTimeLo", "ChipStartIntTimeHi", "ChipStartGen"):
+            self.assertIn(f'L"{n}"', b3)
 
     def test_redaction_gate(self):
         d = {"bdaddr": ADDR, "cal": CAL, "cal_bf": CALBF, "board": b"shikoku"}
