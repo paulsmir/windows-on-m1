@@ -370,6 +370,30 @@ nothing prevents it either.
     (`test_amp_writes_only_through_the_gate`): amp ops only from `Tas2770Plan*`, built only by the supervisor, no amp
     op, plan or address in the driver outside `AmpRun`, `AmpRun` goes through `SsAmpExecute`.
 
+### 4.9 D11: the unconditionally safe level S (architect 2026-11-19) and its power arithmetic
+- **Rule.** S is a compile-time constant of the build, at most -30 dB below full scale at the J313 gain cap. Invariant: SDZ low, OR the volume is at or below S, OR the protection evidence is fresh.
+  - At or below S the model opens the volume without sense data ("ceiling-only").
+  - Above S nothing changes: fresh evidence is required as now.
+  - The gate's compile-time stage ceiling (D8) equals S in every build until the sense loop is validated on hardware.
+  - The first-sound package is: gate ceiling = S = -30 dB, the model in ceiling-only mode, user volume clamped under S.
+- **Arithmetic** (TAS2770 / TAS5770L; gain in dBV = output level in Vrms for a full-scale digital sine; J313 cap = amp_gain_step 10 = 11 + 0.5 x 10 = **16 dBV**, macaudio j313 cfg; the speaker nominal impedance is z_nominal **4.9 ohm**, speakersafetyd j313.conf):
+
+  | Signal at the digital input | Output at 0 dB volume | Output at S = -30 dB | Power into 4.9 ohm at S |
+  |---|---|---|---|
+  | full-scale sine | 6.31 Vrms | 0.1995 Vrms | **8.1 mW** |
+  | full-scale square (worst case for RMS: crest factor 1) | 8.93 Vrms | 0.282 Vrms | **16.2 mW** |
+  | full-scale DC (the amp's DC blocking ignored) | 8.93 V | 0.282 V | **16.2 mW** |
+
+- **Against the speaker's rating.**
+  - The reference tree gives no electrical power rating. It gives the thermal model: tr_coil 29 °C/W + tr_magnet 36 °C/W = 65 °C/W from coil to ambient; t_limit 120 °C, t_headroom 15 °C, t_ambient 50 °C (j313.conf).
+  - The steady-state power the protection itself allows is therefore (120 - 15 - 50) / 65 ≈ **0.85 W**.
+  - S's worst case (16.2 mW) gives a steady-state coil rise of 65 x 0.0162 ≈ **1.05 °C**: 52x below the allowed power, for any signal and any duration. The coil time constants (2.4 s / 80 s) only make transients smaller than steady state.
+- **What the claim rests on (to be reviewed):**
+  - the gain register really cannot exceed the cap: the gate clamps PLAY_CFG0 to step 10, and the D8 rule requires the gain write before ACTIVE (reset default 0x10 = 19 dBV is above the cap);
+  - the volume code for -30 dB at that gain is the gate's compile-time ceiling;
+  - the TLV in dBV is TI's datasheet meaning (full-scale sine → Vrms);
+  - S excludes any software gain above 0 dBFS (the gate sees register codes, not samples, so this holds by construction).
+
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |
