@@ -103,3 +103,61 @@ the machine for S2 and later.
   - the volume reopens only after sense resumes and a block captured after the resume arrives.
 - **Failure:** later than 250 ms, or any non-floor write while sense is stopped -> stop the series.
   The m1n1 lease is the last line of defence; record whether it fired.
+
+---
+
+# Bench order to S3 (rev 2, 2026-11-18; accepted plan, sheets for cross-review)
+
+Architect decision 2026-11-18:
+- the speaker hooks (the P2 guard page and the R3 AP GPIO filter) get declared owner budgets in **launch contract v2** (128 stage-2 mappings, 32 routes, per-owner budgets); they are not fitted into v1's last free slots;
+- every boot below runs on the v2 base after its own E0 / E(a) / E(b) bench validation;
+- order: B1 (A0 rev 6 + R3 count-only), B2 = S0, B3 = S1, B4 = S2, B5 = S3;
+- Pavel is needed only for B4 and B5, and his explicit go comes before the first speaker sound (B5);
+- each sheet is cross-reviewed before it is scheduled; artifact hashes are filled in at preregistration.
+
+**State: B1 and B2 below are drafts.**
+- Not schedulable until P1 (amp bus), P2 (guard page) and R3 (filter, count-only and deny) are built and pass their host tests, and the v2 base is validated.
+- `<...>` marks a value fixed at preregistration.
+
+## B1: A0 rev 6 (read-only) + R3 count-only boot, no amp access, no sound
+
+- **WHY THIS HYPOTHESIS:**
+  1. `AP_GPIO_INVENTORY.md` (source + ADT): the only guest user of the AP GPIO block is AppleInput pin 195. EL2 owns 181 (SDZ), 106 (USB-PD IRQ) and 152 (Wi-Fi PERST#). If a guest component we have not found touches another pin, deny mode would silently break it. Count-only mode shows that first, at zero risk.
+  2. P1 needs the live `/arm-io/i2c1` facts (reg, clock-gates, children: the left amp at 0x31 and nothing else the guest drives) and the I2C function of the SDA/SCL pins 199/201. Only 72/73 (I2C3) are proven, by EXP2705/2726.
+- **Variable:**
+  - m1n1 = the v2 audio image + R3 filter linked in **count-only** mode: every guest access to the AP GPIO block passes through to the hardware unchanged and is counted per pin and per reason;
+  - no `APPLE_AUDIO_AMP_BUS`, no `APPLE_AUDIO_SDZ_RELEASE`;
+  - Mu MUAUD004 (unchanged); AppleAudio 0.1.12.10 (or the package of the day, unchanged).
+- **Steps:**
+  1. At `Running proxy`, before the guest: A0 rev 6 script `<command>`. It reads only: `/arm-io/i2c1` reg/clock-gates/interrupts/children with addresses, and the AP GPIO pin words of 199, 201, 181, 195, 106 and 152.
+  2. Launch the v2 audio image with the filter in count-only mode.
+  3. Normal guest use for 10 minutes, unattended: keyboard and trackpad typing through the bench's synthetic input, Wi-Fi traffic, one headphone tone with ForceJackPlugged (empty jack), then sleep/wake is NOT exercised.
+  4. Read the filter counters (the HV line or the proxy command `<...>`) at the start, after each use and at the end.
+- **Expected (pass):**
+  - A0: i2c1 base 0x2_3501_4000 with the contract size; exactly one child that the guest is meant to drive, at 0x31; pins 199/201 in the peripheral (I2C) function; pin 181 output, data 0 (SDZ held).
+  - Counters: guest accesses only to pin 195 (reads plus the reset-pulse writes at AppleInput start) and nothing else; no access to the IRQ registers (+0x800...). Keyboard, Wi-Fi and the tone work as before.
+- **Failure:**
+  - any other child on i2c1, or pins 199/201 not in the I2C function: stop P1 for review;
+  - any counted access outside pin 195: name the component (time correlation with the use step) and stop R3's deny until the allowlist is reviewed;
+  - any boot regression against the v2 base without the filter: the filter link is the cause; recovery.
+- **Recovery:** the v2 audio image without the filter (validated in E0..E(b)); if Windows is unreachable, the normal recovery procedure on the operator card.
+- **Evidence:** the A0 rev 6 log, the filter counter lines, `d0-receipt-decode.ps1`, AppleInput receipts, the Wi-Fi link state.
+
+## B2: S0 rev 2: platform prerequisites with R3 deny, no amp access, no sound
+
+- **WHY THIS HYPOTHESIS:** B1 passed: the facts are proven and no non-195 access was counted. The new EL2 surface (P1 power entry, P2 guard page, R3 deny) must be proven read-only before anything can raise SDZ.
+- **Variable (one image change against B1):**
+  - m1n1 = the v2 audio image + `APPLE_AUDIO_AMP_BUS=1` (P1: power i2c1, fact check) + the P2 guard page built in **without** `APPLE_AUDIO_SDZ_RELEASE` (the page answers, cannot grant) + R3 in **deny** mode (pin 181 not writable from the guest; only 195 passes);
+  - Mu with the I2C1 range and the guard page in AUDI `_CRS` (`<MUAUD005>`);
+  - AppleAudio unchanged (it maps the new ranges and never touches them).
+  - Bundling note: P1, P2 and R3 change together here by design, because none can raise SDZ in this image. A new failure is attributed from the A1 line, the guard STATUS and the filter counters, not by isolation.
+- **Expected (pass):**
+  - the A1 line lists `power i2c1` with failed_mask 0 and refusal 0;
+  - the guard page reads ID 'SDZG' and STATUS = LOW;
+  - a CTRL = REQUEST write from a guest test tool returns DENIED (reason: flag not built);
+  - the SDZ pin word is unchanged (output, data 0);
+  - a guest write to pin 181's config word through the AP block is refused and counted (test tool), and the pin still reads data 0 from EL2's view;
+  - headphones H1/H2 pass (tone with ForceJackPlugged), the keyboard works, Wi-Fi up; the counters show no access outside pin 195 apart from the deliberate 181 test write.
+- **Failure:** any I2C1 action failed or refused, a page fault on the guard page, SDZ data 1 at any read, or keyboard / headphones / Wi-Fi regressions -> recovery; no B3.
+- **Recovery:** the B1 image (count-only); then the v2 audio image.
+- **Evidence:** the A1 line, the guard STATUS before and after, the filter counters, and the same guest receipts as B1.
