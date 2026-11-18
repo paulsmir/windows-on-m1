@@ -195,7 +195,12 @@ struct AGX_D3D12_OWNER {
  * inside the outermost call during which the context faulted, with no
  * successful creation after it. What it cannot exclude: within one such call
  * (one replay) Mesa tolerates a refused creation without faulting and then
- * faults for another reason before creating anything else. */
+ * faults for another reason before creating anything else.
+ * D5: no asynchronous fault setter exists - the flag is written only by
+ * pipe-context code in the calling thread (AgxWin32AsahiMarkBatchFault and
+ * the projected Mesa bodies), every owner entry that reaches the context
+ * holds this lock, and nothing here starts a thread; so the context cannot
+ * become faulted between two owner calls. */
 static void owner_lock_enter(AGX_D3D12_OWNER *owner) {
   EnterCriticalSection(&owner->Lock);
   if (owner->LockDepth++ == 0u && owner->Context && !AgxWin32AsahiContextFaulted(owner->Context))

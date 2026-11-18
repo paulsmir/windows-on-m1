@@ -89,6 +89,55 @@ int main() {
                         submit.index('? S_OK : owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);'))
         # every other writer of the latch is the screen layer
         self.assertEqual(s.count('CreateRefusalLatched = '),2)
+    def test_no_asynchronous_fault_setter_source_contract(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Source-contract (wiring) test, not behavioural: it scans source text.
+        D5 (cross-review of R3): the latch rule at owner_lock_enter is only
+        right if nothing marks the owner's Asahi context faulted between two
+        owner calls. That holds while (a) every owner entry point that
+        touches the context or the screen runtime takes the owner lock (only
+        creation and destruction do not), (b) the fault flag is written only
+        by pipe-context code that runs in the caller's thread, and (c) the
+        D3D12 DDI, the winsys, the UMD screen and the Mesa projections start
+        no thread. A new unlocked entry point or a worker thread must fail
+        here and re-open the residual comment at owner_lock_enter.
+        """
+        import re
+        agx = ROOT / 'drivers/apple-agx'
+        s = SOURCE.read_text()
+        unlocked = []
+        for m in re.finditer(r'^extern "C" [^\n;]*?\([^;{]*\)\s*\{', s, re.M | re.S):
+            end, depth = m.end(), 1
+            while depth:
+                depth += (s[end] == '{') - (s[end] == '}')
+                end += 1
+            body = s[m.end():end]
+            if ('Context' in body or 'Runtime.' in body) and 'OwnerLock lock(' not in body \
+                    and 'owner_lock_enter(' not in body:
+                unlocked.append(re.search(r'(\w+)\s*\(', m.group(0)[len('extern "C" '):]).group(1))
+        self.assertEqual(unlocked, ['AgxD3d12OwnerDestroy', 'AgxD3d12OwnerCreate'])
+        threads = re.compile(r'CreateThread\(|_beginthread|QueueUserWorkItem|CreateThreadpool|'
+                             r'TrySubmitThreadpool|std::thread [a-z_]+[({;]|std::jthread|'
+                             r'thrd_create|util_queue_init|u_thread_create')
+        started = [str(path.relative_to(agx))
+                   for folder in ('d3d12', 'mesa/winsys', 'mesa/scripts', 'render-admission/umd/src')
+                   for path in sorted((agx / folder).rglob('*'))
+                   if path.suffix in ('.c', '.cpp', '.h', '.py', '.cl') and '/tests/' not in str(path)
+                   and threads.search(path.read_text(errors='replace'))]
+        self.assertEqual(started, [])
+        # the one funnel of the winsys, and its two direct writers
+        writers = {}
+        for path in sorted((agx / 'mesa/winsys').glob('*')):
+            if path.suffix in ('.c', '.cpp', '.h') and not path.name.endswith('_test.c'):
+                count = len(re.findall(r'any_faults\s*=\s*true', path.read_text(errors='replace')))
+                if count:
+                    writers[path.name] = count
+        self.assertEqual(writers, {'agx_win32_asahi_scene.c': 2, 'agx_win32_gpuva_batch.c': 1})
+        comment = s[s.index('/* R3 (EXP2719): every acquisition of the owner lock.'):
+                    s.index('static void owner_lock_enter(')]
+        self.assertIn('D5: no asynchronous fault setter exists', comment)
+
     def test_fault_consumers_do_not_invent_hang(self):
         s=SOURCE.read_text()
         self.assertNotIn('if (AgxWin32AsahiContextFaulted(pipe)) return DXGI_ERROR_DEVICE_HUNG;',s)
