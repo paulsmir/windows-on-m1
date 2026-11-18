@@ -51,6 +51,19 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
         NTSTATUS status = AaQueryMachine(Device, &ctx->Machine);
         if (!NT_SUCCESS(status))
             return status;
+        {   /* ForceJackPlugged (device hardware key): diagnostic for unattended streams, any failure = 0 (off) */
+            DECLARE_CONST_UNICODE_STRING(vForce, L"ForceJackPlugged");
+            WDFKEY key;
+            ULONG on = 0;
+            if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
+                                                    &key))) {
+                if (!NT_SUCCESS(WdfRegistryQueryULong(key, &vForce, &on)))
+                    on = 0;
+                WdfRegistryClose(key);
+            }
+            ctx->ForceJackPlugged = on == 1u ? TRUE : FALSE;
+            ctx->JackRcpt.Forced = ctx->ForceJackPlugged ? 1u : 0u;
+        }
         ctx->Codec = AaHpCodecOps(ctx->Machine->hp_codec.kind);
         if (!ctx->Codec || ctx->Machine->speakers_enabled)
             return STATUS_NOT_SUPPORTED; /* no speaker path exists in this driver build */

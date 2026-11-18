@@ -91,6 +91,12 @@ enum cs42l83_jack {
 #define CS42L83_ASP_TX_CH_EN 0x2902u
 #define CS42L83_ASP_TX_CH_AP_RES 0x2903u
 #define CS42L83_PWR_CAPTURE (CS42L83_PWR_ASP_DAO_PDN | CS42L83_PWR_ADC_PDN)
+/* Capture path, read back for receipts only (Linux include/sound/cs42l42.h: ADC_CTL PAGE_1D+0x01, ADC_VOLUME
+ * PAGE_1D+0x03, ADC_WNF_HPF_CTL PAGE_1D+0x04; reset defaults 0x00 / 0x00 / 0x71, which neither Linux nor this driver
+ * changes). */
+#define CS42L83_ADC_CTL 0x1d01u
+#define CS42L83_ADC_VOLUME 0x1d03u
+#define CS42L83_ADC_WNF_HPF_CTL 0x1d04u
 #define CS42L83_HP_CTL 0x2001u
 #define CS42L83_HP_CTL_MUTE_AB 0x0cu
 #define CS42L83_MIXER_CHA_VOL 0x2301u

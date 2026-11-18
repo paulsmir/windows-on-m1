@@ -43,7 +43,8 @@ if ($t -and $cnt -ge 1) {
 }
 # 0.1.12.6 stream and jack receipts (EXP2739).  AA_STREAM_RECEIPT: Calls[14], Last[14], AcxPackets, PacketSize,
 # ChunkBytes, Rate, Channels, BitsPerSample, ValidBits, BlockAlign, SubFormat GUID, CompletedAtPause (u64),
-# AdmacErrors, CodecRegs[12] (PWR_CTL1 HP_CTL MIXA MIXB ASP_CLK ASP_FRM RX_EN RX_CH1 MCLK_SRC PLL_LOCK OSC FS_RATE).
+# AdmacErrors, CodecRegs[12]: Tx = PWR_CTL1 HP_CTL MIXA MIXB ASP_CLK ASP_FRM RX_EN RX_CH1 MCLK_SRC PLL_LOCK OSC FS_RATE;
+# Rx (0.1.12.9) = PWR_CTL1 TX_SZ_EN TX_CH_EN TX_CH_AP_RES ADC_CTL ADC_VOLUME ADC_WNF_HPF MISC_DET HS_BIAS HSBIAS_SC PLL_LOCK ASP_CLK.
 $steps = 'CREATE','RTCREATE','ALLOC','FREE','PREPARE','RUN','PAUSE','RELEASE','CLEANUP','HWLAT','MCA_ARM','ADMAC_START','MCA_RUN','RAMP'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx') {
     $b = $p.$n
@@ -72,4 +73,5 @@ if ($j) {
     $w = 0..5 | ForEach-Object { [BitConverter]::ToUInt32($j, 4 * $_) }
     'JackRcpt lastRaw=0x' + $w[0].ToString('x2') + ' atPlug=0x' + $w[1].ToString('x2') + ' atUnplug=0x' + $w[2].ToString('x2') +
         ' changes=' + $w[3] + ' transitionReads=' + $w[4] + ' pollErrors=' + $w[5] + ' lastChange100ns=' + [BitConverter]::ToUInt64($j, 24)
+    if ($j.Length -ge 36) { '  forcedPlugged=' + [BitConverter]::ToUInt32($j, 32) }
 } else { 'JackRcpt none' }

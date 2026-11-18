@@ -11,7 +11,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.1.12.7
+DriverVer=11/17/2026,0.1.12.9
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -31,6 +31,14 @@ CopyFiles=AppleAudio_CopyFiles
 
 [AppleAudio_CopyFiles]
 AppleAudio.sys
+
+[AppleAudio_Install.NT.HW]
+AddReg=AppleAudio_HwAddReg
+
+[AppleAudio_HwAddReg]
+; DIAGNOSTIC (unattended regression), not for users: 1 = the Headphones jack reports connected regardless of tip
+; sense. Written 0 at every install (no NOCLOBBER), so a reinstall always turns it off.
+HKR,,ForceJackPlugged,0x00010001,0
 
 [AppleAudio_Install.NT.Services]
 Include=ks.inf,wdmaudio.inf
