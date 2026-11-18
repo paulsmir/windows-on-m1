@@ -18,7 +18,8 @@
  *   - before every event the elapsed timer periods are applied as the model's
  *     TIME (SsElapse), and after it any limit move (SsLimitEvent);
  *   - amp actions: plans from the supervisor (SpAmpDvcReg is the only volume
- *     writer) run on the amps' I2C buses;
+ *     writer) pass the amp-write gate (SsAmpGate: write list, protection clamps) and run
+ *     on the amps' I2C buses;
  *   - SDZ: release / renew / drop requests to m1n1's audio guard page (P2, page layout 3) through
  *     the page protocol (speaker_sdz_page.c): 32-bit accesses, LEASE_MS before CTRL, every
  *     outcome classified (retry later / revoked / fault / hard for the device's lifetime); a
@@ -81,12 +82,16 @@ static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
     return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-/* P1: amp I2C (left amp on I2C1, not in _CRS yet): every plan is refused. */
+/* The only amp executor.  Every plan passes the amp-write gate first (SPEAKER_STAGE3.md 4.8: write
+ * list, protection clamps; a refused op refuses the whole plan); only the gated copy may be written.
+ * P1: amp I2C (left amp on I2C1, not in _CRS yet): no amp bus yet, so even a gated plan is refused. */
 static NTSTATUS AmpRun(PAA_DEVICE_CONTEXT Ctx, const struct aa_plan *Plan)
 {
-    UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Plan);
-    return STATUS_NOT_SUPPORTED;
+    struct aa_plan gated;
+
+    if (SsAmpGate(&Ctx->Spk, Plan, &gated))
+        return STATUS_ACCESS_DENIED;
+    return STATUS_NOT_SUPPORTED; /* P1: here the gated copy, and only it, goes to the amp bus */
 }
 
 /* P3: speaker link, TX DMA and V/I sense capture (no speaker circuit yet). */

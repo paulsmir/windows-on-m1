@@ -315,6 +315,43 @@ nothing prevents it either.
   1. **One gate function.** Every amplifier register write in AppleAudio goes through one function that clamps the gain/volume fields to the protection model's limit and refuses any register not on an explicit write list (address, register, allowed value or field range), with unit tests on the clamp and on refusal.
   2. **Named review item.** That function and its write list are a named item in the review before the first run in which the driver writes an amplifier (B3 at the earliest, with no data flowing).
 - Today no build writes an amp: `AmpRun` returns STATUS_NOT_SUPPORTED, and every `AaI2cWrite` caller uses the codec address 0x48 (review audio-p1-01211 A2).
+- **As built (offline, flag build only; named review item "amp-write gate"):**
+  - **The one function:** `SsAmpGate` (speaker_supervisor.c) over `AgPlan` (common/src/speaker_amp_gate.c). `AmpRun`, the
+    driver's only amp executor, gates every plan first and may write only the gated copy; it still returns
+    STATUS_NOT_SUPPORTED after the gate (no amp bus before P1). A refused op refuses the whole plan (nothing written)
+    and is counted by kind (not listed / value / unit / not an amp write / ACTIVE before a volume write).
+  - **Write list** (TAS2770 register map, both amps; derived from `Tas2770PlanInit` / `PlanMode` / `PlanDvc`; the host
+    test proves each op of those plans matches exactly one row and every row is used):
+
+    | Reg | Name | Op, mask | Allowed |
+    |---|---|---|---|
+    | 0x00 | PAGE | WRITE 0xff | 0x00 |
+    | 0x7f | BOOK | WRITE 0xff | 0x00 |
+    | 0x01 | SW_RST | WRITE 0xff | 0x01 (clears "volume written") |
+    | 0x02 | PWR_CTRL | MODIFY 0x0f | 0x02 only (bring-up: shutdown, V/I sense powered) |
+    | 0x02 | PWR_CTRL | MODIFY 0x03 | ACTIVE 0 / MUTE 1 / SHUTDOWN 2; ACTIVE only after a PLAY_CFG2 write since the last reset or SDZ low |
+    | 0x03 | PLAY_CFG0 | MODIFY 0x1f | amp gain, **clamped down** to the protection model's `amp_gain_step` (capped by the machine and the part) |
+    | 0x05 | PLAY_CFG2 | WRITE 0xff | digital volume, **raised** to the protection limit `SpAmpDvcReg(prot, amp, 0 dB)` (lock floor 0xc8 when LOCKED or FAULT, the group limit when PROTECTED); above 0xc9 refused |
+    | 0x0a | TDM_CFG0 | MODIFY 0x2f | 0x06 (48 kHz) or 0x26 (44.1 kHz) |
+    | 0x0b | TDM_CFG1 | MODIFY 0x3f | 0x03 |
+    | 0x0c | TDM_CFG2 | MODIFY 0x3f | 0x1e |
+    | 0x0d | TDM_CFG3 | WRITE 0xff | (s << 4) \| s, s <= 15 |
+    | 0x0e | TDM_CFG4 | MODIFY 0x30 | 0x20 |
+    | 0x0f | TDM_CFG5 | MODIFY 0x7f | 0x40 \| V-sense slot |
+    | 0x10 | TDM_CFG6 | MODIFY 0x7f | 0x40 \| I-sense slot |
+
+    Also allowed: a delay op up to 10 ms. Everything else is refused: any other register, op kind or mask, a value
+    with bits outside the mask, an amp index beyond the machine's, reads, any non-amp block.
+  - **Clamp semantics:** the floor is the maximum attenuation the model ever requires; the gate never makes a write
+    louder, only more attenuating (volume) or lower (gain). In the closed-loop test (six runs on the RENEW page, 1.2M steps, every amp plan gated)
+    the gate never refuses or clamps a model plan: the clamp is a backstop, not a second decision maker.
+  - **Not policed:** the order of plans beyond "ACTIVE after a volume write" (the model owns sequencing), and the bus
+    the gated plan reaches (P1 adds the amp I2C executor behind the gate). The "volume written" mark is set when the
+    plan passes the gate, not when the I2C write completes; a failed volume write faults the model, which drops SDZ.
+  - **Tests:** `speaker_amp_gate_test.c` (list = plans, refusals, clamps, ACTIVE rule, all-or-nothing, supervisor
+    limits per protection state), the closed loop through the gate, and a source scan
+    (`test_amp_writes_only_through_the_gate`): amp ops only from `Tas2770Plan*`, built only by the supervisor, no amp
+    op, plan or address in the driver outside `AmpRun`, `AmpRun` gates first.
 
 ## 5. Platform prerequisites (none exist today)
 

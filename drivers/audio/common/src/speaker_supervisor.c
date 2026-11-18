@@ -61,6 +61,7 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
         ss->amp = m ? AaAmpOps(m->amps.kind) : NULL; /* the floor fallback still needs the backend */
         ss->amp_count = (m && ss->amp && m->amps.count <= SS_MAX_AMPS) ? m->amps.count : 0;
     }
+    AgInit(&ss->gate, ss->amp_count); /* every amp at unknown registers: ACTIVE needs a volume write */
     if (!ss->model.sdz)
         AaSpkInit(&ss->model);
     ev = Ev(AA_SE_PREPARE_HW, (uint8_t)((enabled ? 1u : 0u) | (ok ? 2u : 0u)));
@@ -110,6 +111,37 @@ int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan)
     if (!ss || !plan || amp >= ss->amp_count)
         return -1;
     return Tas2770PlanInit(&ss->cfg[amp], (uint8_t)amp, plan);
+}
+
+struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
+{
+    struct ag_limits l;
+    uint32_t floor;
+
+    l.dvc_min = TAS2770_DVC_LOCK_FLOOR;
+    l.gain_max = 0;
+    if (!ss || !ss->amp)
+        return l;
+    floor = ss->amp->dvc_lock_floor;
+    l.dvc_min = SpAmpDvcReg(&ss->prot, ss->amp, 0); /* max(0 dB, protection limit) */
+    if (l.dvc_min == 0xffffffffu)
+        l.dvc_min = floor; /* FAULT: the floor only */
+    if (ss->prot.p && ss->amp->amp_gain_reg)
+        l.gain_max = ss->amp->amp_gain_reg(ss->prot.p->amp_gain_step, ss->amp_count ? ss->cfg[0].gain_cap : 0u);
+    return l;
+}
+
+int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out)
+{
+    struct ag_limits l;
+
+    if (!ss) {
+        if (out)
+            out->count = 0;
+        return -1;
+    }
+    l = SsAmpLimits(ss);
+    return AgPlan(&ss->gate, &l, in, out);
 }
 
 uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
@@ -201,8 +233,10 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
             ss->active_seq_valid = 0;
         }
     }
-    if (!ss->model.sdz)
+    if (!ss->model.sdz) {
         ss->held_dvc = 0xffffffffu;
+        AgPowerLost(&ss->gate); /* SDZ low: the amps lose their registers */
+    }
 }
 
 int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms)

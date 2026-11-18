@@ -26,6 +26,7 @@
 #include "apple_audio_spk_model.h"
 #include "speaker_protection.h"
 #include "speaker_sdz_page.h"
+#include "speaker_amp_gate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,6 +56,7 @@ struct ss_ctx {
     struct sdzp_res sdz_release;   /* outcome of the last RELEASE request (SsSdzRequest) */
     struct sdzp_res sdz_renew;     /* outcome of the last RENEW request */
     uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
+    struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
 };
 
 /*
@@ -71,6 +73,17 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
 int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan);
 /* Bring-up of amp `amp` after m1n1 granted SDZ (reset + link config; no volume write). */
 int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan);
+/*
+ * The amp-write gate (SPEAKER_STAGE3.md 4.8): the one function every amplifier register write of
+ * the driver passes before it may reach an amp.  `out` = the plan with every op on the write list
+ * and the volume/gain fields clamped to the protection limit (SsAmpLimits); -1 (out empty) when
+ * any op is refused - nothing of that plan may be written.
+ */
+int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out);
+/* The protection model's limit now: the least digital-volume attenuation allowed
+ * (SpAmpDvcReg at 0 dB; the lock floor when LOCKED or FAULT) and the amp gain the protection model
+ * was computed for (capped by the machine and the part; 0 without parameters). */
+struct ag_limits SsAmpLimits(const struct ss_ctx *ss);
 /*
  * After the glue executed the model's action: protection bookkeeping, then AaSpkDone, then the
  * page outcome of a failed SDZ_RELEASE / SDZ_RENEW (the class table of speaker_sdz_page.h):
