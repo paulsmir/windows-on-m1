@@ -162,7 +162,12 @@ static void conn_exhaustive(void)
 /* Digest of every decision of one tier from the initial state: each opcode 0x0000..0xFFFF
  * with parameter lengths 0, 1 (values 0..3), 2, 6, 7, 8, 25 and a fixed pattern; FNV-1a
  * over (verdict, response length, response bytes) and the policy's refusal counter.  Pins
- * tiers 1-3 bit for bit across the tier-4 change (0.0.20.0). */
+ * tiers 1-3 bit for bit across the tier-4 change (0.0.20.0).
+ * LIMIT (review of 0.0.20.0): the fingerprint pins only the probed shapes - these ten
+ * parameter lengths/values, the fixed pattern, and the initial policy state.  A change that
+ * affects other lengths, other parameter bytes or a state reached only after earlier
+ * commands (pending accept, confirmed scan type, credits) is not covered here; the
+ * exhaustive and stateful tests elsewhere in this file cover those rules. */
 static uint32_t tier_digest(bcmbt_policy_mode t)
 {
     static const uint8_t lens[] = { 0, 1, 1, 1, 1, 2, 6, 7, 8, 25 };

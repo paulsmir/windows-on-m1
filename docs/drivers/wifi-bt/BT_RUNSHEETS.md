@@ -1776,3 +1776,16 @@ Full text: `bt-refused-counter-full-host-tier.md` in the shared notes folder.
 **Recovery:** `stage --radio-tier pairing` (RadioPolicy 3), one restart.  Persistence is unaffected.
 
 **On PASS:** tier 4 becomes the standing tier.
+
+**0.0.20.0 review (review-bt-0020.md, shared folder): GO for T4.**
+
+**Next-package list addition (c2, low, pre-existing):**
+- **Problem:** a shutdown notification arriving while a start is in flight is not serialized with the start's points.
+- **Worst case:** the disk says `StartLive` = 1 and the next boot counts one bad boot.  With K = 2 this cannot quarantine on its own.
+- **Reviewer's fix:** a fast mutex around `BtStartPoint` and the shutdown stop.
+- **Order of work:**
+  1. Extend the boot walk first with that interleaving (shutdown notification between the decision and READY, and between READY and the first D0Exit step).
+  2. Then the code.
+- Not urgent.
+
+**Recorded in the test header:** the tier-1-to-3 fingerprint pins only the probed shapes.
