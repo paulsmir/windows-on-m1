@@ -255,6 +255,7 @@ typedef struct WLAN_CONTEXT {
     USHORT ConnPort;                 /* the port of the successful connect */
     volatile LONG LinkQPending, LinkQTicks;
     volatile LONG LinkQSamples, LinkQIndications, LinkQStaFw, LinkQRssiSrc, LinkQRssi, LinkQLast;
+    volatile LONG LinkQStaLen, LinkQStaVerLen, LinkQRateSrc;   /* EXP2728: reply length, ver|len, rate source 1 sta_info / 2 GET_RATE */
     /* W6 R1: O2 guard (0.1.38.0; key O2Guard 1 = act, default 0 = receipts only) */
     bcm_o2 O2;
     ULONG VarO2Guard;
@@ -947,6 +948,9 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanFwRoamAttempts", (ULONG)w->FwRoamAttempts);
     BcmWriteReceipt(Device, L"WlanLinkQSamples", (ULONG)w->LinkQSamples);
     BcmWriteReceipt(Device, L"WlanLinkQIndications", (ULONG)w->LinkQIndications);
+    BcmWriteReceipt(Device, L"WlanLinkQStaLen", (ULONG)InterlockedCompareExchange(&w->LinkQStaLen, 0, 0));
+    BcmWriteReceipt(Device, L"WlanLinkQStaVerLen", (ULONG)InterlockedCompareExchange(&w->LinkQStaVerLen, 0, 0));
+    BcmWriteReceipt(Device, L"WlanLinkQRateSrc", (ULONG)InterlockedCompareExchange(&w->LinkQRateSrc, 0, 0));
     BcmWriteReceipt(Device, L"WlanLinkQStaFw", (ULONG)w->LinkQStaFw);
     BcmWriteReceipt(Device, L"WlanLinkQRssiSrc", (ULONG)w->LinkQRssiSrc);
     BcmWriteReceipt(Device, L"WlanLinkQRssi", (ULONG)w->LinkQRssi);
@@ -1434,11 +1438,14 @@ static VOID WlanIndicateLinkState(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In
 /* Night (1), PASSIVE worker: one link sample of the joined BSS, as brcmf_cfg80211_get_station:
  * sta_info for the peer (counters, rates, per-chain RSSI), GET_RSSI when sta_info has none;
  * LINK_STATE_CHANGE when bcm_linkq_update says it is due */
+/* EXP2728 L1-d: this firmware's sta_info is 280 bytes (ver 4, len 0x118); the 2-s sample asked
+ * with 256 and got no rate and no RSSI from it.  brcmfmac asks with sizeof(its structure). */
+#define WLAN_STA_INFO_BUF 512u
 static VOID WlanLinkSample(_In_ WDFDEVICE Device)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
     PBCM_BUS bus = BcmBusGetContext(Device);
-    UCHAR out[256];
+    UCHAR out[WLAN_STA_INFO_BUF];
     bcm_sta_info si;
     LONG fw = 0;
     ULONG rl = 0;
@@ -1452,6 +1459,9 @@ static VOID WlanLinkSample(_In_ WDFDEVICE Device)
     InterlockedIncrement(&w->LinkQSamples);
     st = BcmBusGetVarIn(bus, "sta_info", w->Bssid, 6, out, sizeof(out), &fw, &rl);
     InterlockedExchange(&w->LinkQStaFw, (LONG)(st != STATUS_SUCCESS ? (LONG)st : fw));
+    InterlockedExchange(&w->LinkQStaLen, (LONG)rl);                       /* reply length */
+    InterlockedExchange(&w->LinkQStaVerLen, (LONG)((ULONG)out[0] | (ULONG)out[1] << 8 |
+                                                   (ULONG)out[2] << 16 | (ULONG)out[3] << 24));   /* ver | len << 16 */
     if (st == STATUS_SUCCESS && fw == 0 && bcm_sta_info_parse(out, rl < sizeof(out) ? rl : sizeof(out), &si) == 0) {
         uint32_t fl = 0, fv = 0, flen = 0;
         w->StaLast = si;
@@ -1479,6 +1489,18 @@ static VOID WlanLinkSample(_In_ WDFDEVICE Device)
     if (!haveRssi)
         return;                                        /* nothing measured: no indication */
     InterlockedExchange(&w->LinkQRssi, rssi);
+    if (!si.tx_kbps) {
+        /* EXP2728: no rate from sta_info - the current TX rate as brcmfmac's fallback
+         * (BRCMF_C_GET_RATE, 500 kbit/s units); RX then follows R1 (unknown = the other) */
+        ULONG rate = 0;
+        LONG rfw = 0;
+        if (BcmBusIntIoctl(bus, BCM_C_GET_RATE, FALSE, &rate, &rfw) == STATUS_SUCCESS && rfw == 0 && rate) {
+            si.tx_kbps = rate * 500u;
+            InterlockedExchange(&w->LinkQRateSrc, 2);
+        }
+    } else {
+        InterlockedExchange(&w->LinkQRateSrc, 1);
+    }
     q = bcm_rssi_to_quality(rssi);
     if (bcm_linkq_update(&w->LinkQ, q, si.tx_kbps, si.rx_kbps)) {
         InterlockedExchange(&w->LinkQLast, (LONG)(q | (w->LinkQ.tx / 1000u) << 8));

@@ -4292,20 +4292,26 @@ static VOID BcmConnectInterrupt(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx,
  * subkeys are kept.  PASSIVE_LEVEL. */
 /* 0.1.47.0: the previous stop record (written at D0Exit / ReleaseHardware of the previous
  * device start or boot) is kept across the clear as Prev<name>; 0xffffffff = absent */
-static const PCWSTR BcmStopRecord[4] = {L"WlanD0ExitTarget", L"StopReaders", L"QuiesceChip", L"ReleaseAfterDx"};
-static const PCWSTR BcmStopRecordPrev[4] = {L"PrevWlanD0ExitTarget", L"PrevStopReaders", L"PrevQuiesceChip",
-                                            L"PrevReleaseAfterDx"};
+/* EXP2728: + the 0.1.68.0 stop-reset receipts, which the clear deleted after every restart */
+#define BCM_STOP_RECORD_N 7u
+static const PCWSTR BcmStopRecord[BCM_STOP_RECORD_N] = {L"WlanD0ExitTarget", L"StopReaders", L"QuiesceChip",
+                                                        L"ReleaseAfterDx", L"StopResetPath", L"StopResetUsed",
+                                                        L"FlrStatus"};
+static const PCWSTR BcmStopRecordPrev[BCM_STOP_RECORD_N] = {L"PrevWlanD0ExitTarget", L"PrevStopReaders",
+                                                            L"PrevQuiesceChip", L"PrevReleaseAfterDx",
+                                                            L"PrevStopResetPath", L"PrevStopResetUsed",
+                                                            L"PrevFlrStatus"};
 
 static VOID BcmClearReceipts(_In_ WDFDEVICE Device)
 {
     WDFKEY key = NULL;
     HANDLE h;
-    ULONG cleared = 0, index = 0, guard, k, prev[4];
+    ULONG cleared = 0, index = 0, guard, k, prev[BCM_STOP_RECORD_N];
     UCHAR buf[sizeof(KEY_VALUE_BASIC_INFORMATION) + 256 * sizeof(WCHAR)];
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    for (k = 0; k < 4u; k++) {
+    for (k = 0; k < BCM_STOP_RECORD_N; k++) {
         UNICODE_STRING pn;
         RtlInitUnicodeString(&pn, BcmStopRecord[k]);
         if (!NT_SUCCESS(WdfRegistryQueryULong(key, &pn, &prev[k])))
@@ -4332,7 +4338,7 @@ static VOID BcmClearReceipts(_In_ WDFDEVICE Device)
     (VOID)ZwFlushKey(h);
     WdfRegistryClose(key);
     BcmWriteReceipt(Device, L"ReceiptsCleared", cleared);
-    for (k = 0; k < 4u; k++)
+    for (k = 0; k < BCM_STOP_RECORD_N; k++)
         BcmWriteReceipt(Device, BcmStopRecordPrev[k], prev[k]);   /* 0.1.47.0 */
 }
 

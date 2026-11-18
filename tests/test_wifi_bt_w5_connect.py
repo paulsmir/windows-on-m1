@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 W = ROOT / "drivers/wireless"
+BUS_H = (W / "windows/bcmbus/BcmBus.h").read_text()
 BUS = (W / "windows/bcmbus/BcmBus.c").read_text()
 MP = (W / "windows/miniport/AppleBcmWlan.cpp").read_text()
 MSGBUF_C = (W / "common/bcm_msgbuf.c").read_text()
@@ -1293,6 +1294,23 @@ class W5Connect(unittest.TestCase):
         drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
         self.assertIn("BcmBusAssocClear(bus);", drop)
         self.assertNotRegex(MP[MP.index('L"AssocChanClass"') - 400:MP.index('L"AssocChanClass"') + 80], r"ChanspecLast")
+
+    def test_linkq_buffer_rate_fallback_and_stop_record(self):
+        # EXP2728 L1-d: the 2-s sample asked sta_info with 256 bytes while this firmware's
+        # structure is 280 (ver 4, len 0x118); the read now uses 512, records the reply length
+        # and ver/len, and takes the tx rate from GET_RATE (ioctl 12, 500 kbit/s units, the
+        # brcmfmac fallback) when sta_info gives none.  The stop record carried across the
+        # receipt clear now includes the 0.1.68.0 stop-reset receipts.
+        sample = body(MP, "static VOID WlanLinkSample(_In_ WDFDEVICE Device)\n{")
+        self.assertIn("UCHAR out[WLAN_STA_INFO_BUF];", sample)
+        self.assertIn("#define WLAN_STA_INFO_BUF 512u", MP)
+        self.assertNotIn("UCHAR out[256];", sample)
+        self.assertIn('L"WlanLinkQStaLen"', MP)
+        self.assertIn("BcmBusIntIoctl(bus, BCM_C_GET_RATE, FALSE, &rate, &rfw)", sample)
+        self.assertIn("#define BCM_C_GET_RATE              12u", BUS_H)
+        for n in ("StopResetPath", "StopResetUsed", "FlrStatus"):
+            self.assertIn(f'L"{n}"', BUS[BUS.index("static const PCWSTR BcmStopRecord["):BUS.index("static VOID BcmClearReceipts(")])
+            self.assertIn(f'L"Prev{n}"', BUS)
 
 if __name__ == "__main__":
     unittest.main()

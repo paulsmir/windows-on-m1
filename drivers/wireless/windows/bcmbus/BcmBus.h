@@ -628,6 +628,7 @@ NTSTATUS BcmBusGetVarIn(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_reads_byte
 NTSTATUS BcmBusIoctlGet(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len,
                         _Out_ LONG *Fw, _Out_ ULONG *RespLen);
 #define BCM_C_GET_RSSI_IOCTL        127u   /* BRCMF_C_GET_RSSI, scb_val {le32 val, ea[6]} */
+#define BCM_C_GET_RATE              12u    /* BRCMF_C_GET_RATE, current TX rate in 500 kbit/s units */
 /* 0.1.33.0: buffer iovar GET (Set FALSE; *RespLen out) or SET; PASSIVE */
 NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
                       _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen);  /* 0.1.31.0: any flowring slot not free */
