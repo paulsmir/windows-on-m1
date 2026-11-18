@@ -2440,7 +2440,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStop(ADMISSION_CONTEXT *Context) 
 _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolMustCompleteReserve(
     ADMISSION_CONTEXT *Context) {
   BOOLEAN configured;
-  if (AdmissionMemoryPoolLock(Context) == NULL) return FALSE;
+  /* Context is _In_opt_. AdmissionMemoryPoolLock already returns NULL for a
+   * NULL Context, but the analyzer cannot relate its result to the pointer
+   * (C6011 / C6387 in the AGX-R1R3-3b51c10a9 build): test it here. */
+  if (Context == NULL || AdmissionMemoryPoolLock(Context) == NULL) return FALSE;
   configured = ((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)
       ->Slabs.EmergencyTarget != 0ULL ? TRUE : FALSE;
   AdmissionMemoryPoolUnlock(Context);
