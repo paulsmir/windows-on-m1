@@ -1095,6 +1095,10 @@ static void TestSpeakerPath(void)
     CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 3), ss.time_base) == 150u &&
           SsLeaseMs(&ss, Act(AA_SA_SDZ_RELEASE, 0), ss.time_base) == 250u);
     CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 3), ss.time_base + MS(20)) == 130u); /* to the period boundary */
+    /* Review audio-p2-guard 11: one unit, more than 49 ms into the period -> never 0 (m1n1 refuses 0 and a refused
+     * LEASE_MS now zeroes the register: RENEW would expire at once while the model believes 50 ms). */
+    CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 1), ss.time_base + MS(49) + 5000u) == 1u);
+    CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 1), ss.time_base + MS(49)) == 1u);
     /* Sense mirror: PROTECTED counts as fresh only for a block after the last AMP_ACTIVE, with its age. */
     SsActionDone(&ss, Act(AA_SA_FSM_PREPARE, 0), 1, now, 0);
     SsActionDone(&ss, Act(AA_SA_SENSE_START, 0), 1, now, 0);

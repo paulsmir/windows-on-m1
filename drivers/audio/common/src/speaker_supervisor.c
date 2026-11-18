@@ -119,10 +119,14 @@ uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
         units = AA_SPK_LEASE_UNITS;
     else
         return 0;
+    if (!units)
+        return 0; /* not a lease: m1n1 refuses 0 and zeroes LEASE_MS, so a RENEW with it expires at once */
     if (ss && now > ss->time_base)
         into = (now - ss->time_base) % SS_TICK_TICKS; /* time already spent in this period */
     ms = units * SS_TICK_MS - (into + 9999u) / 10000u; /* round the spent part up: shorter lease */
-    return (uint32_t)ms;
+    /* One unit and more than 49 ms into the period rounds to 0 (review audio-p2-guard 11): send the smallest lease
+     * m1n1 accepts.  It outlives the model's period boundary by less than 1 ms, far inside the 50 ms tick. */
+    return ms ? (uint32_t)ms : 1u;
 }
 
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq)
