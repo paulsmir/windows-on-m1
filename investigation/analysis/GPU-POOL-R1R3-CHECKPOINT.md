@@ -33,6 +33,39 @@ the copy path, the rest of the prepared Asahi tree was not inspected for threads
 Checkpoint arms: every drill value is consumed at the driver start that reads it, so each arm sets it anew
 (one-shot); after any arm the value reads 0.
 
+## After the first hardware checkpoint (EXP2731 / EXP2733, package 30.0.2726.0 - NOT accepted)
+
+What held on hardware: suite 119/0; the mark arrives (MustCompleteReservations 1786 in A0); A1 (drill
+0x00030000): 3 draws, 6 MiB, reserve refilled to 32, no refusal; A3: the ordinary refusal left the reserve
+untouched; no real low-memory sample in any arm.
+Findings and their reading (analysis sent to the architect 2026-11-18):
+- F1: the first D3D12 application after an APPL0002 restart lost its device at about 4.5 s, 3 of 3. Cause by
+  receipts and source: the A5-F1 restart sizing alternates segment 3 between 4096 and 896 MiB at every device
+  restart (min(base, share - previous - 8 MiB)); GravityMark needs about 3 GiB. PRE-EXISTING in 04fe217c2, not
+  R1 (hardware confirmation on 2481 ordered by the bench). Its own design item; nothing for it in this line.
+  The checkpoint hit it because the drill was read at device start.
+- F2: arm A2 ended in an access violation inside AppleAgxRenderAdmissionUmdArm64.dll (0xc0000005, offset
+  0x4f604) after a refused class-2, flags 0x6, 64 KiB creation 1.6 s into the process; no first-fault. An
+  unchecked pointer after a refused creation (EXP1925-1928 class). Site not yet named (needs the builder's PDB).
+  R3 is therefore UNVERIFIED on hardware.
+- F3: the package's own cost at the plateau is about 94 MiB (64 MiB reserve + about 30 MiB more promised);
+  the rest of the 459 MB difference seen was guest state (Settings app open, more process commit).
+- F4: CS r2 52.675 inside the 2481 range, r3 51.057 with Task Manager and DWM paging activity - unproven
+  either way; the OpenGL ICD does not compile the D3D12 owner, so the owner-lock change cannot affect it.
+
+Next-build changes on top of 15491976e (head c7a80743f; local, not built with MSVC, not on hardware):
+
+| commit | change |
+|---|---|
+| 60ebcfb48 | reserve 32 MiB (16 slabs): largest refused replay-time request on record 15 MiB (EXP2719), three drilled draws 6 MiB (EXP2733); a larger request draws nothing and counts MustCompleteExhausted (tested) |
+| 0681b7299 | the drill can be armed at run time by the pool's worker (same one-shot consume); DrillArms in bits 40-63 of the DrillPending field (offset 856), receipt size and version unchanged |
+| 3320c94c6 | `Wom1PoolRefuseDrillPid` (0 = any process; compared with the creating process id) and `Wom1PoolRefuseDrillSkip` (matching reservations let through before the first refusal; one shared count), consumed together with the drill value |
+| c7a80743f | the run-time poll is OPT-IN: `Wom1PoolRefuseDrillPoll=1` read once at pool start (not consumed). Default: the timer and worker behave as at 15491976e, no registry access after start, the drill arms only at pool start. With 1: a wake every 500 ms polls the drill value while none is pending (maximum arm delay 500 ms + work-queue latency). Bit 33 of DrillPending = poll enabled |
+
+Still to come before a build: the F2 fix with its test (after the symbol). The checkpoint then runs with
+`Wom1PoolRefuseDrillPoll=1` set before the boot, drills armed without device restarts (so on a 4096 MiB
+instance), targeted by Pid and Skip at GravityMark's replay-time creations.
+
 ## What the code does, where it differs from the approved brief, and why
 
 - R3 cannot use `LastScreenError` (every later screen operation rewrites it). A latch
