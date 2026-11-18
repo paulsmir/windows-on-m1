@@ -30,6 +30,44 @@ whether page-table data is cached at 64 MB - the usage half of the table. It CAN
 slower than they should be (that needs the off/on ratio or a macOS-side number), and it cannot rank
 candidates 1 and 2 against "neither" by timing.
 
+## Boot 2 redefined (answer A: the off-switch is derivable) - for cross-review, not yet run
+
+Source of the sequence (behaviour read from the macOS 15.7.8 kernel for this machine; nothing copied):
+`AppleT8103MemCacheController::mccEnableCacheMode(bool)`.
+- Enable: way count N (16 from `config-data`, or a clamp) written to PLANE_CACHE_ENABLE (+0x1c00) through a
+  broadcast (non-plane block +0xC and +0x14 set to 1 around one write at plane 0), then for planes 0..3: wait
+  until the data-way count (PLANE_CACHE_STATUS +0x1c04 bits 14:10) reads N, then the tag-way count (bits 9:5).
+  m1n1's `mcc_enable_cache` does the same with one write per plane and the same two fields.
+- Disable: the same with N = 0 and a wait for 0 / 0 on all four planes. Nothing precedes it: no flush command,
+  no stream or policy shutdown, no lock.
+- macOS removes ways with the system live: at quiesce and panic, through the way-clamp sysctl
+  (`setWayClampCount` re-runs the enable with a smaller N), and its own flush routine (`_mccFlush`, "Flushing
+  Mem Cache") IS "write 0 ways, wait for 0, write the configured count back". Sleep and wake do not touch it.
+  INFERENCE from that routine: the controller writes dirty lines back when ways are removed, so a plain disable
+  loses no data.
+
+Twin image: m1n1 branch gpu/cache-off-twin 6e7a5bab = bench-int 54c329a4 + one commit; make flag
+`MCC_SLC_FORCE_DISABLED=1` calls `mcc_disable_cache()` after `mcc_init()` in place of the enable: per plane,
+write 0 to PLANE_CACHE_ENABLE and poll PLANE_CACHE_STATUS (data and tag way fields) for 0 with m1n1's existing
+timeout; T8103 only; on a timeout it prints the failure and ENABLES the cache again, so the boot continues in
+the known state and is simply invalid for the experiment. It prints enable/status of every plane and
+"MCC: System level cache DISABLED (CACHE-1 diagnostic build)". Flag off = 6a9c2435 bit for bit (built);
+flag on = 6fd1af252e4f3928055d500bf821455da752dec519b54bbef0b36614543d7289 (my build; the bench's own
+reproduction is the hash that counts). Recipe: `.local/experiments/m1n1-cache1/build-twin.sh`.
+
+Why it is safe after the resident stage ran with the cache on: the write and the wait are the vendor's own
+live sequence; the next ordered restart returns to the resident stage, which enables the cache again, so the
+state cannot persist beyond the boot; a failed disable falls back to enabled.
+What is NOT proven and is the review's to weigh: (1) one write per plane instead of Apple's broadcast write -
+m1n1's enable has always been per plane on this machine, the disable has never been issued per plane;
+(2) the write-back of dirty lines is an inference from Apple's flush routine, not a documented property;
+(3) the non-plane broadcast registers are not touched at all.
+First hardware step of boot 2, before the guest starts: chainload the twin and stop at the proxy; `mccplanes`
+must read enable 0 and 0 ways on all four planes; then the guest boots and the suite (119/0) is the data-
+integrity check before any probe row; `mccplanes` again after the probe. Any plane not at 0 = INVALID, stop.
+Boot 2 then runs exactly the rows of boot 1, and the off/on columns of the table are read between the two
+boots at equal boot age.
+
 ## Hypothesis
 
 The excess of our GPU memory loads over macOS on identical code has two owners that this experiment separates:
