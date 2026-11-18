@@ -7,6 +7,7 @@
 // Build on the guest (C# 5, .NET Framework csc, no download):
 //   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:mouse_gap.exe mouse_gap.cs
 // Run in the interactive user session: mouse_gap.exe <seconds 10..600> [gap_ms 20..1000, default 40]
+// Classifier check (anywhere, no input needed): mouse_gap.exe --selftest -> SELFTEST_OK <n>
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -31,6 +32,53 @@ static class MouseGap
 
     const int WM_INPUT = 0x00FF;
     const uint RID_HEADER = 0x10000005, RIDI_DEVICENAME = 0x20000007, RIDEV_INPUTSINK = 0x100, RIM_TYPEMOUSE = 0;
+
+    // A raw-input mouse is Bluetooth when its device path names a Bluetooth enumerator or a
+    // Bluetooth HID service.  The HID collection path of a Bluetooth mouse does not carry the
+    // enumerator name: HID over GATT (LE) is HID#{00001812-...} (the HID service UUID), classic
+    // HID is HID#{00001124-...} (the HID profile UUID); BTHENUM / BTHLE / BTHLEDEVICE cover
+    // paths that do (EXP2738: the LE mouse was counted as "other").  No hex digit is 'H' or
+    // 'T', so "BTH" never matches inside a VID/PID or GUID.
+    static readonly string[] BluetoothMarks = {
+        "BTH",
+        "{00001812-0000-1000-8000-00805F9B34FB}",
+        "{00001124-0000-1000-8000-00805F9B34FB}",
+    };
+
+    static bool IsBluetoothPath(string path)
+    {
+        if (path == null)
+            return false;
+        string u = path.ToUpperInvariant();
+        foreach (string m in BluetoothMarks)
+            if (u.Contains(m))
+                return true;
+        return false;
+    }
+
+    // --selftest: synthetic paths (zero addresses, made-up VID/PID), expected class
+    static readonly string[,] SelfTestCases = {
+        { @"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&02aaaa_PID&bbbb_REV&0001_000000000000&Col01#9&1&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "1" },
+        { @"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002aaaa_PID&bbbb&Col01#9&1&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "1" },
+        { @"\\?\BTHENUM#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002aaaa_PID&bbbb#9&1&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "1" },
+        { @"\\?\BTHLEDEVICE#{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&02aaaa#9&1&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "1" },
+        { @"\\?\HID#VID_AAAA&PID_BBBB&MI_00#9&1&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "0" },
+        { @"\\?\HID#ACPI0000&Col02#9&1&0001#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "0" },
+        { @"\\?\HID#{00001813-0000-1000-8000-00805f9b34fb}_Dev_VID&02aaaa#9&1&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "0" },
+        { @"\\?\HID#{00001812-0000-1000-8000-00805f9b34fc}_Dev_VID&02aaaa#9&1&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}", "0" },
+    };
+
+    static int SelfTest()
+    {
+        int bad = 0;
+        for (int i = 0; i < SelfTestCases.GetLength(0); i++)
+            if (IsBluetoothPath(SelfTestCases[i, 0]) != (SelfTestCases[i, 1] == "1")) {
+                Console.WriteLine("SELFTEST_FAIL case " + i);
+                bad++;
+            }
+        Console.WriteLine(bad == 0 ? "SELFTEST_OK " + SelfTestCases.GetLength(0) : "SELFTEST_FAILED " + bad);
+        return bad == 0 ? 0 : 1;
+    }
 
     class Stream
     {
@@ -72,7 +120,7 @@ static class MouseGap
             GetRawInputDeviceInfo(dev, RIDI_DEVICENAME, null, ref n);
             StringBuilder sb = new StringBuilder((int)n + 1);
             bt = GetRawInputDeviceInfo(dev, RIDI_DEVICENAME, sb, ref n) != 0xffffffffu &&
-                 sb.ToString().ToUpperInvariant().Contains("BTH");          // BTHENUM / BTHLE / BTHLEDEVICE
+                 IsBluetoothPath(sb.ToString());
             isBt[dev] = bt;                                                  // the name itself is not kept
             return bt;
         }
@@ -130,6 +178,8 @@ static class MouseGap
     {
         int secs;
         double gap = 40;
+        if (args.Length == 1 && args[0] == "--selftest")
+            return SelfTest();
         if (args.Length < 1 || !int.TryParse(args[0], out secs) || secs < 10 || secs > 600 ||
             (args.Length > 1 && (!double.TryParse(args[1], NumberStyles.Float, CultureInfo.InvariantCulture, out gap) || gap < 20 || gap > 1000))) {
             Console.Error.WriteLine("usage: mouse_gap <seconds 10..600> [gap_ms 20..1000]");
