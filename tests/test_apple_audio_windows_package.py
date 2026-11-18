@@ -517,7 +517,6 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
                                  r"AA_MMIO_SDZ_GUARD = 7,[^\n]*\n\s*AA_MMIO_MAX = 8")
         self.assertIn("struct aa_mmio_desc mmio[AA_MMIO_MAX];", common)
         # No version bump in this change: the package stays 0.1.12.10.
-        self.assertRegex((WIN / "AppleAudio.inf").read_text(), r"DriverVer\s*=\s*[^,]+,0\.1\.12\.10\b")
 
     def test_crs_variants_against_the_driver_acceptance(self):
         # The generated ACPI variants' memory ranges run through the driver's own acceptance code

@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18n: AUDIO-H2-P 0.1.12.10 residue position tonight; AUDIO-R1 moves to 0.1.12.10 with stutter + cold-plug steps; rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18o: R1 stale rule = staleFull, live receipts, 0.1.12.11; 0.1.12.10 = headphone reference EXP2748; rev 18n: AUDIO-H2-P 0.1.12.10 residue position tonight; AUDIO-R1 moves to 0.1.12.10 with stutter + cold-plug steps; rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -316,8 +316,13 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - **Hearing:** the jack stays EMPTY for R1 (the forced state sends real audio to whatever is plugged). If a headset is
   left plugged, it lies on the desk and nobody wears it. Speakers: SDZ held, no speaker path.
 - Receipts before/after every step: `d0-receipt-decode.ps1` (StreamRcptTx/Rx, PosRcptTx/Rx, JackRcpt), ModelEvents,
-  IRQSTAT v963/v964. Every stream step also passes: PosRcpt rejRange 0, rejBack 0, disabled 0 (StaleChunks is
-  judged only in steps 3, 5, 8: the zero/tone content of steps 1, 2 and 6 is periodic with the lap).
+  IRQSTAT v963/v964. Every stream step also passes: PosRcpt rejRange 0, rejBack 0, disabled 0. **Stale rule (rev 18o,
+  after EXP2748):** `staleFull` (0.1.12.11 PosRcpt v2: all 16 probes equal to the previous lap, non-zero, not one
+  constant) = 0 in steps 3, 5, 8; the v1 `stale chunks/probes` count is informational only - under the residue
+  position it measures the engine's rewrite boundary inside a chunk (EXP2748: 3578 of 37985 chunks, ~2 probes each,
+  nothing heard, tool 0 events). Live receipts: 0.1.12.11 publishes StreamRcpt/PosRcpt every second while a stream
+  runs (`livePublishes`), so long steps (5) are read during the run. Package for R1: 0.1.12.11 `drv-audio-pkg-9aaeb916`
+  (sys 79366f2f2a2873731270c6914d3c90637f197debc85ba85bf2b17e1d6425015a); reference for headphones: 0.1.12.10 (EXP2748).
 - Steps and acceptance (each its own pass/fail):
   | # | Step | Pass |
   |---|---|---|
