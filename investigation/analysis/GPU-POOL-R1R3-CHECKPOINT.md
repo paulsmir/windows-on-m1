@@ -91,6 +91,12 @@ driver starts, cleared after each arm's boot or by a device restart):
   WOW64 UMD and OpenGL ICD) starts and presents - proof that every UMD flavour was built from this source.
   Package checklist (hard line, architect 2026-11-18): arm64, x64, WOW64 x86 (X86B recipe) and the OpenGL ICD
   are built from this source and hash-checked, otherwise no launch.
+  Lever-1 sizing rider (architect 2026-11-18): one extra traced GravityMark HD PERF run in A0
+  (`Wom1JobDiagnostics=1`), with ONE KMD receipt snapshot 55 s after its start, the EXP2339 form:
+  `bash "$S/kmd-receipts.sh" "$E" mid-a0` (in probe2339.sh: the 11th 5-s tick of the arm's wait loop). Read
+  afterwards with `grep ^Wom1JobTiming971Hot kmd-receipts-mid-a0.txt | awk '{print $2}' | xxd -r -p > hot.bin;
+  python3 tools/agx_gpu_frame_breakdown.py --kmd-timing hot.bin` (64 slots = 8 GravityMark frames of
+  worker pickup / build / kick / firmware progress / completion / notify). The traced run is not a gate arm.
 - A1 reserve path: `Wom1PoolRefuseDrill = 0x00030000` (3 must-complete refusals). Expect MustCompleteDraws 3,
   DrillRefusals 0 for those (they were covered), ReserveSlabsHeld below 32 right after and back to 32 later
   (ReserveRefills > 0), run completes, no first-fault, no device loss.
