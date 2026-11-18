@@ -142,15 +142,22 @@ static int EmergencyDraw(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
                          unsigned int Flags) {
   unsigned long long held = Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
   unsigned long long promised = Promised(Slabs);
+  unsigned long long kept = Slabs->LiveSlots + EmergencySlots(Slabs);
   unsigned long long need;
   if (Slabs->EmergencyTarget == 0u) return 0;
   if (Slabs->MayDraw != 0 && !Slabs->MayDraw(Slabs->Context)) return 0;
   if ((Flags & ADMISSION_POOL_RESERVE_DRILL_FLOOR) != 0u)
     need = Count / ADMISSION_POOL_SLAB_SLOTS +
         (Count % ADMISSION_POOL_SLAB_SLOTS != 0u ? 1u : 0u);
-  else
+  else {
+    /* D4: during a move overlap the live slots exceed the ordinary promise;
+     * the reservation's Count slots must exist beside every live slot and
+     * what stays in the reserve, or its Take would need a slab from Windows.
+     * Without an overlap this is never more than the promise. */
+    if (Count <= ~0ULL - kept && kept + Count > promised) promised = kept + Count;
     need = promised > held ?
         (promised - held + ADMISSION_POOL_SLAB_SLOTS - 1u) / ADMISSION_POOL_SLAB_SLOTS : 0u;
+  }
   if (need > Slabs->EmergencySlabs ||
       (Flags & (ADMISSION_POOL_RESERVE_DRILL_FLOOR | ADMISSION_POOL_RESERVE_DRILL_EMPTY)) ==
           (ADMISSION_POOL_RESERVE_DRILL_FLOOR | ADMISSION_POOL_RESERVE_DRILL_EMPTY)) {
@@ -243,16 +250,34 @@ void AdmissionPoolSlabUnreserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long 
   Trim(Slabs);
 }
 
+/* R1 D4: free slots Take may hand out. The emergency reserve is a count of
+ * slabs, so its slots are whichever free slots remain once the live slots
+ * and the reserve's count are subtracted from what is held; without a
+ * reserve every free slot is available (the pre-R1 Take, unchanged). */
+static unsigned long long TakeRoom(const ADMISSION_POOL_SLABS *Slabs) {
+  unsigned long long held, kept;
+  if (Slabs->EmergencySlabs == 0u) return ~0ULL;
+  held = Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
+  kept = Slabs->LiveSlots + EmergencySlots(Slabs);
+  return held > kept ? held - kept : 0u;
+}
+
 int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
                           ADMISSION_POOL_SLAB **Slab, unsigned int *Slot) {
   unsigned long long taken = 0u;
   if (Slabs == 0 || Slab == 0 || Slot == 0 || Count == 0u) return 0;
   while (taken < Count) {
     ADMISSION_POOL_SLAB *best = 0, *s;
+    /* R1 D4: a Take beyond the promise (a move overlap) never uses the
+     * emergency reserve's slots; when only those are free it grows, as it
+     * did before R1 when no slot was free. A reserved Take never gets here
+     * with no room: Reserve and the draw made held cover it (Promised). */
+    unsigned long long room = TakeRoom(Slabs);
     /* The most used slab with a free slot; an empty one only when no partly
      * used slab has room (an empty slab has Live 0). */
-    for (s = Slabs->List; s != 0; s = s->Next)
-      if (s->FreeMask != 0u && (best == 0 || s->Live > best->Live)) best = s;
+    if (room != 0u)
+      for (s = Slabs->List; s != 0; s = s->Next)
+        if (s->FreeMask != 0u && (best == 0 || s->Live > best->Live)) best = s;
     if (best == 0) {
       best = AddSlab(Slabs);
       if (best == 0) {
@@ -262,10 +287,15 @@ int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
         }
         return 0;
       }
+      room = TakeRoom(Slabs);
+      /* Still short of the reserve (it cannot be: one slab was added for
+       * one missing slot): take nothing from it, grow again. */
+      if (room == 0u) continue;
     }
     if (best->Live == 0u) --Slabs->Empty;
-    while (taken < Count && best->FreeMask != 0u) {
+    while (taken < Count && best->FreeMask != 0u && room != 0u) {
       unsigned int i = LowestSlot(best->FreeMask);
+      --room;
       best->FreeMask &= ~(1u << i);
       /* Handed out: its content is no longer the zero NewSlab supplied. */
       best->CleanMask &= ~(1u << i);

@@ -115,7 +115,10 @@ typedef struct _ADMISSION_POOL_SLABS {
   unsigned long long EmergencyTarget, EmergencySlabs;
   /* Slots handed out over all slabs (the sum of Live). Slots can outlive
    * their promise (a move's overlap), so the reserve is kept on top of the
-   * larger of the ordinary promise and this. */
+   * larger of the ordinary promise and this. D4: the reserve is a count,
+   * so Take keeps held >= LiveSlots + EmergencySlabs * 32 (beyond that it
+   * grows, as before R1), and a draw also counts the overlap, so the slots
+   * of a drawn reservation exist when the draw succeeds. */
   unsigned long long LiveSlots;
 } ADMISSION_POOL_SLABS;
 
