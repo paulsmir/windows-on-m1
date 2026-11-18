@@ -62,7 +62,19 @@ Next-build changes on top of 15491976e (head c7a80743f; local, not built with MS
 | 3320c94c6 | `Wom1PoolRefuseDrillPid` (0 = any process; compared with the creating process id) and `Wom1PoolRefuseDrillSkip` (matching reservations let through before the first refusal; one shared count), consumed together with the drill value |
 | c7a80743f | the run-time poll is OPT-IN: `Wom1PoolRefuseDrillPoll=1` read once at pool start (not consumed). Default: the timer and worker behave as at 15491976e, no registry access after start, the drill arms only at pool start. With 1: a wake every 500 ms polls the drill value while none is pending (maximum arm delay 500 ms + work-queue latency). Bit 33 of DrillPending = poll enabled |
 
-Still to come before a build: the F2 fix with its test (after the symbol). The checkpoint then runs with
+F2 named and fixed, R3 reworked, line information added (head 061aaee01 = 3b51c10a9 + 8 commits; review range
+3b51c10a9..061aaee01):
+
+| commit | change |
+|---|---|
+| a06174bb8 | F2: the crash was Mesa's draw function reading a NULL fragment shader (`agx_assign_uvs` arguments), after the refused creation of a shader EXECUTABLE buffer (class 2, LOW_VA or EXEC, 64 KiB) made shader creation return NULL quietly and an unchecked binder (inference: u_blitter) drew with it. The PDB's "agx_compile.obj" label was a nearest-symbol artefact. Guards: missing vertex / fragment shader in the draw wrapper (fault sites 43 / 44), compute dispatch without a shader (45), refused passthrough geometry shader (46). Shader creation itself stays fault-free (an application shader's NULL is E_OUTOFMEMORY). Same path exists in 30.0.2481.0 under real low memory. Behavioural test: RED = SEGV in the draw body under ASan |
+| 705438141 | R3b: the cause is recorded when the context is first seen faulted (`owner_note_fault` at the outermost owner-lock leave, at an outermost entry that finds the context faulted, and in `owner_failure`); the refusal indication is sticky within the outermost owner entry; `owner_failure` returns DRIVER_INTERNAL_ERROR for a faulted context with that cause whatever the fallback (DEVICE_HUNG or E_FAIL), GpuvaFailure mappings and DrawTerminal unchanged. ACCEPTED RESIDUAL (wider than before): a clean refusal that was tolerated or retried successfully, followed by an unrelated context fault in the same outermost owner entry, is labelled DRIVER_INTERNAL_ERROR |
+| 061aaee01 | `/Z7` instead of the stripped `/Zi` in build-asahi-runtime-closure.py, so the Mesa objects carry line information in the PDB. Gate at the builder: the .text sections of every built DLL must be byte-identical with and without it, otherwise it is reverted |
+
+Checkpoint for this build (approved): `Wom1PoolRefuseDrillPoll=1` set before the boot; arms armed at run time on
+the 4096 MiB instance with `Wom1PoolRefuseDrillPid` = GravityMark and a `Wom1PoolRefuseDrillSkip` count so the
+refusal lands on a mid-run replay creation; A2 additionally once at process start (the F2 shape), where the
+expected result is now a context fault with 0x887a0020 instead of the crash. The checkpoint then runs with
 `Wom1PoolRefuseDrillPoll=1` set before the boot, drills armed without device restarts (so on a 4096 MiB
 instance), targeted by Pid and Skip at GravityMark's replay-time creations.
 
