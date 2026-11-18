@@ -87,7 +87,10 @@ Arms (GravityMark HD PERF 100k -temporal 0, start gate 4000 MB, quiet guest; reg
 driver starts, cleared after each arm's boot or by a device restart):
 - A0 control: `Wom1PoolRefuseDrill` absent. Expect v17 receipt with ReserveSlabsHeld = 32 after the first
   reservations, MustCompleteReservations > 0 (proves the mark arrives), MustCompleteDraws 0, DrillRefusals 0,
-  run completes, ReserveFailures delta 0. Suite 119/0, perf gate as usual.
+  run completes, ReserveFailures delta 0. Suite 119/0, perf gate as usual. Counter-Strike (the x86 path:
+  WOW64 UMD and OpenGL ICD) starts and presents - proof that every UMD flavour was built from this source.
+  Package checklist (hard line, architect 2026-11-18): arm64, x64, WOW64 x86 (X86B recipe) and the OpenGL ICD
+  are built from this source and hash-checked, otherwise no launch.
 - A1 reserve path: `Wom1PoolRefuseDrill = 0x00030000` (3 must-complete refusals). Expect MustCompleteDraws 3,
   DrillRefusals 0 for those (they were covered), ReserveSlabsHeld below 32 right after and back to 32 later
   (ReserveRefills > 0), run completes, no first-fault, no device loss.
