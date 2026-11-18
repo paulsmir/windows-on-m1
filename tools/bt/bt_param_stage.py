@@ -26,8 +26,9 @@ Subcommands:
                       hardware-validated package version V; never removes BdAddr/CalBlob/CalBfBlob and
                       refuses unless the guest already holds a stage-6 setup with them.  --off: back to
                       one-shot (StartMode 0) without clearing anything.  --skip-next-start /
-                      --reset-failures: the bench one-shots.  --clear-at-shutdown 0|1: the B4
-                      fallback (end the live period in the shutdown notification).
+                      --reset-failures: the bench one-shots.  --clear-at-shutdown 0|1 (default 1:
+                      the D0Exit write at system shutdown is lost, EXP2712; the shutdown-notification
+                      write is kept, EXP2714).
 
 Output never contains the address, a hash of it, or calibration bytes.  Exit codes:
 0 ok (the guest printed the verb's echo line), 1 check found a secret, 2 usage/validation/
@@ -233,16 +234,26 @@ def persist_script(version: str | None, skip_next: bool = False, reset_failures:
             lines.append("New-ItemProperty -Path $k -Name SkipNextStart -PropertyType DWord -Value 1 -Force | Out-Null")
         if reset_failures:
             lines.append("New-ItemProperty -Path $k -Name ResetFailures -PropertyType DWord -Value 1 -Force | Out-Null")
-        if clear_at_shutdown is not None:   # cross-review B4 fallback (read at device add)
-            if clear_at_shutdown not in (0, 1):
-                raise StageError("--clear-at-shutdown is 0 or 1")
-            lines.append(f"New-ItemProperty -Path $k -Name ClearAtShutdown -PropertyType DWord -Value {clear_at_shutdown} -Force | Out-Null")
+        # ClearAtShutdown (read at device add): default 1 on this platform - P1 measured the
+        # D0Exit registry write at system shutdown as lost (EXP2712) and the shutdown-
+        # notification write as kept (EXP2714); an explicit 0 is still possible
+        source = "explicit"
+        if clear_at_shutdown is None:
+            clear_at_shutdown, source = 1, "default"
+        if clear_at_shutdown not in (0, 1):
+            raise StageError("--clear-at-shutdown is 0 or 1")
+        lines.append(f"New-ItemProperty -Path $k -Name ClearAtShutdown -PropertyType DWord -Value {clear_at_shutdown} -Force | Out-Null")
+        cas_note = (f"clearatshutdown_source={source}" +
+                    (" (platform default: D0Exit write at system shutdown lost EXP2712,"
+                     " shutdown-notification write kept EXP2714)" if source == "default" else ""))
+    if version is None:
+        cas_note = "clearatshutdown_source=unchanged"
     lines += ["$p=Get-ItemProperty -Path $k",
               "'BT_PERSIST mode=' + $p.StartMode + ' version=' + $p.PersistentForVersion + ' skip=' + $p.SkipNextStart"
               " + ' reset=' + $p.ResetFailures + ' arm=' + $p.Arm + ' bad=' + $p.BadBoots + ' live=' + $p.StartLive"
               " + ' seq=' + $p.LiveSeq + ' shut=' + $p.ShutdownSeq + ' exit=' + $p.ExitClearSeq"
               " + ' clearatshutdown=' + $p.ClearAtShutdown + ' quarantined=' + $p.QuarantinedSinceGen"
-              " + ' radio=' + $p.RadioPolicy + ' addr=' + $p.BdAddr.Length", ""]
+              " + ' radio=' + $p.RadioPolicy + ' addr=' + $p.BdAddr.Length + ' " + cas_note + "'", ""]
     return "\n".join(lines)
 
 
@@ -348,7 +359,8 @@ def main(argv=None) -> int:
     pz.add_argument("--skip-next-start", action="store_true")
     pz.add_argument("--reset-failures", action="store_true")
     pz.add_argument("--clear-at-shutdown", type=int, choices=(0, 1),
-                    help="1: the shutdown notification stops the chip and ends the live period (B4 fallback)")
+                    help="default 1 (D0Exit write at system shutdown lost EXP2712, shutdown-notification "
+                         "write kept EXP2714): the notification stops the chip and ends the live period; 0 = D0Exit")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "extract":

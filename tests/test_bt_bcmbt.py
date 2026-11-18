@@ -296,7 +296,15 @@ class Stager(unittest.TestCase):
         # cross-review B4 fallback: one flag, only with a persistent version
         self.assertIn("ClearAtShutdown -PropertyType DWord -Value 1", st.persist_script("0.0.18.0", clear_at_shutdown=1))
         self.assertIn("ClearAtShutdown -PropertyType DWord -Value 0", st.persist_script("0.0.18.0", clear_at_shutdown=0))
-        self.assertNotIn("ClearAtShutdown -PropertyType", st.persist_script("0.0.18.0"))
+        # P1 (EXP2710-2714): the D0Exit write at system shutdown is lost (EXP2712), the
+        # shutdown-notification write is kept (EXP2714) -> ClearAtShutdown 1 is the default,
+        # explicit 0 still possible; the echo says which and why
+        dflt = st.persist_script("0.0.19.0")
+        self.assertIn("ClearAtShutdown -PropertyType DWord -Value 1", dflt)
+        self.assertIn("clearatshutdown_source=default", dflt)
+        self.assertIn("EXP2712", dflt)
+        self.assertIn("clearatshutdown_source=explicit", st.persist_script("0.0.19.0", clear_at_shutdown=0))
+        self.assertNotIn("ClearAtShutdown -PropertyType", st.persist_script(None))
         with self.assertRaises(st.StageError):
             st.persist_script(None, clear_at_shutdown=1)
         with self.assertRaises(st.StageError):
