@@ -110,7 +110,7 @@ enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_F
        WLAN_WORK_FWTRAP = 11,     /* 0.1.55.0 */
        WLAN_WORK_LINKQ = 12,      /* 0.1.65.0 (0.1.34.0 link quality, renumbered) */
        WLAN_WORK_DROPLINK = 13,   /* 0.1.65.0: bench one-shot DropLinkNow */
-       WLAN_WORK_O2 = 14 };       /* 0.1.67.0 (0.1.38.0 O2 guard, renumbered) */
+       WLAN_WORK_O2 = 14 };       /* 0.1.67.x (0.1.38.0 O2 guard, renumbered; default off) */
 /* 0.1.59.0: WLAN_WORK_SCAN Arg bit: a bench self-scan (device key ScanSelfNow), no WDI side */
 #define WLAN_SCAN_SELF 0x80000000u
 
@@ -255,7 +255,7 @@ typedef struct WLAN_CONTEXT {
     USHORT ConnPort;                 /* the port of the successful connect */
     volatile LONG LinkQPending, LinkQTicks;
     volatile LONG LinkQSamples, LinkQIndications, LinkQStaFw, LinkQRssiSrc, LinkQRssi, LinkQLast;
-    /* W6 R1: O2 guard (0.1.38.0; 0.1.67.0: key O2Guard, default 1 = on, 0 = receipts only) */
+    /* W6 R1: O2 guard (0.1.38.0; key O2Guard 1 = act, default 0 = receipts only) */
     bcm_o2 O2;
     ULONG VarO2Guard;
     volatile LONG O2Queued, O2Acted, O2NotAssoc;
@@ -2302,10 +2302,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
              * must not do (Learn, DISASSOCIATION) and which would leave the new peer unauthorized
              * (0.1.63.0 review S1).  Disassociate the firmware, clear the peer, report
              * ROAMING_BETTER_AP_FOUND; Windows' reconnect policy decides and the authorization
-             * machine authorizes the new association.  Bounded by bcm_o2_allow.  0.1.67.0: on by
-             * default (device key O2Guard 0 = receipts only), and the TASK_DISCONNECT order so
-             * the firmware's link-down is consumed (as DropLinkNow, review W2). */
-            w->VarO2Guard = WlanReadVarOr(device, L"O2Guard", 1, 1);
+             * machine authorizes the new association.  Bounded by bcm_o2_allow.  0.1.67.1
+             * (architect): OFF by default - it makes Windows roam on the driver's own judgement
+             * and no measurement shows a case it would have saved; device key O2Guard 1 = act,
+             * 0 / absent = receipts only.  When it acts: the TASK_DISCONNECT order so the
+             * firmware's link-down is consumed (as DropLinkNow, review W2). */
+            w->VarO2Guard = WlanReadVar(device, L"O2Guard", 1);
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) != WLAN_CONN_ASSOCIATED) {
                 InterlockedIncrement(&w->O2NotAssoc);
             } else if (w->VarO2Guard == 1 &&

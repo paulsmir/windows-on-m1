@@ -949,7 +949,8 @@ class W5Connect(unittest.TestCase):
         work = body(MP, "VOID WlanEvtWork(")
         o2 = work[work.index("case WLAN_WORK_O2:"):]
         o2 = o2[:o2.index("break;\n        case") if "break;\n        case" in o2 else len(o2)]
-        self.assertIn('WlanReadVarOr(device, L"O2Guard", 1, 1)', o2)          # 0.1.67.0: on by default
+        self.assertIn('w->VarO2Guard = WlanReadVar(device, L"O2Guard", 1);', o2)   # 0.1.67.1: off by default
+        self.assertNotIn("WlanReadVarOr(device, L\"O2Guard\"", MP)
         order = ["KeClearEvent(&w->LinkEvent);", "InterlockedExchange(&w->ConnState, WLAN_CONN_DISCONNECTING);",
                  "(VOID)WlanWaitLink(w, WLAN_DISCONNECT_TIMEOUT_MS);", "WlanDropPeer(device);",
                  "WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND);"]
@@ -1229,8 +1230,8 @@ class W5Connect(unittest.TestCase):
         self.assertIn('L"ScbAuthoClear"', MP)
 
     def test_o2_default_and_r1_0167(self):
-        # 0.1.67.0 (WIFI-DONE-PLAN merge step 2): the O2 guard from 0.1.38.0, on by default, as the
-        # safety net for S1 (a firmware BSS move would leave the new peer unauthorized); R1: an
+        # 0.1.67.1 (WIFI-DONE-PLAN merge step 2): the O2 guard from 0.1.38.0, merged but OFF by
+        # default (architect: no evidence for it yet; bring it back with data); R1: an
         # unknown link speed in one direction takes the other one's (common, host-tested)
         self.assertIn("WLAN_WORK_O2 = 14 };", MP)
         self.assertNotIn("GuardAssocScan", MP)          # 0.1.36.0 stays out (WIFI-DONE-PLAN 2)
