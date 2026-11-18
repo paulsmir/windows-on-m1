@@ -12,6 +12,7 @@
 from pathlib import Path
 import importlib.util
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -28,6 +29,17 @@ def _build(directory, main, name):
     subprocess.run(CFLAGS + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out)],
                    check=True, cwd=ROOT)
     return out
+
+
+def _guard_root():
+    """The m1n1 tree holding the SDZ guard (layout 3) and its host-test fixture, if present."""
+    names = [Path(os.environ["AA_M1N1_GUARD_ROOT"])] if os.environ.get("AA_M1N1_GUARD_ROOT") else []
+    names += [ROOT / ".local" / "m1n1-wt-audio-p2", ROOT / "m1n1_windows"]
+    for root in names:
+        if (root / "src" / "hv_apple_audio_guard.c").exists() and \
+                (root / "tests" / "hv_apple_audio_guard_fixture.h").exists():
+            return root
+    return None
 
 
 # J313 parameters as documented (DESIGN.md table 4.2).
@@ -92,6 +104,36 @@ class AppleAudioCoreTests(unittest.TestCase):
                                             out.stdout)), 7)
             self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* invariant violations")
 
+    def test_sdz_page_protocol(self):
+        # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
+        # reason classes, retry pacing, revokes, generation, lost reads, L7 probe, receipt, and the
+        # supervisor's reaction to each class, against a fake layout-3 page.
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "speaker_sdz_page_test.c", "sdzp")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("speaker_sdz_page_test: ok", out.stdout)
+
+    def test_sdz_page_protocol_against_m1n1_guard(self):
+        # The same protocol against m1n1's own guard state machine and runtime layer (the lock, the
+        # 1 ms access wait, the all-ones dropped read), at both build levels.
+        root = _guard_root()
+        if root is None:
+            self.skipTest("m1n1 SDZ guard worktree not present (set AA_M1N1_GUARD_ROOT)")
+        with tempfile.TemporaryDirectory() as d:
+            for level, defs, want in (("release", ["-DHV_APPLE_AUDIO_SDZ_RAISE"], "level RELEASE"),
+                                      ("guard", [], "level GUARD")):
+                exe = Path(d) / ("sdzg_" + level)
+                subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(COMMON / "include"),
+                                "-DHV_APPLE_AUDIO_GUARD_HOST_TEST", *defs,
+                                "-I", str(root / "src"), "-I", str(root / "tests"),
+                                str(COMMON / "tests" / "speaker_sdz_guard_test.c"), *SOURCES,
+                                str(root / "src" / "hv_apple_audio_guard.c"), "-o", str(exe)],
+                               check=True, cwd=ROOT)
+                out = subprocess.run([str(exe)], text=True, capture_output=True)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn(want, out.stdout)
+                self.assertIn("speaker_sdz_guard_test: ok", out.stdout)
+
     def test_c_suites_under_ubsan(self):
         # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C
         # suite also runs with UndefinedBehaviorSanitizer, aborting on the first report.
@@ -100,7 +142,8 @@ class AppleAudioCoreTests(unittest.TestCase):
             for main, marker in (("apple_audio_core_test.c", "apple_audio_core_test: ok"),
                                  ("apple_audio_spk_model_test.c", "apple_audio_spk_model_test: ok"),
                                  ("apple_audio_spk_loop_test.c", "apple_audio_spk_loop_test: ok"),
-                                 ("apple_audio_model_test.c", "apple_audio_model_test: ok")):
+                                 ("apple_audio_model_test.c", "apple_audio_model_test: ok"),
+                                 ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
                 subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
                                check=True, cwd=ROOT)
