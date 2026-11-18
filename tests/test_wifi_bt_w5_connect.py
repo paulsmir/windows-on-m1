@@ -1312,5 +1312,26 @@ class W5Connect(unittest.TestCase):
             self.assertIn(f'L"{n}"', BUS[BUS.index("static const PCWSTR BcmStopRecord["):BUS.index("static VOID BcmClearReceipts(")])
             self.assertIn(f'L"Prev{n}"', BUS)
 
+    def test_platform_mac_from_acpi_d17(self):
+        # D17 (package after 0.1.70.0): the MAC from ACPI _DSD (Mu MUCPCWIFI002), the Parameters
+        # value only as the bench override, else the download refuses; the bytes appear in no
+        # receipt, log or print; an old Mu without Device (WLAN) fails the evaluation cleanly
+        fn = body(BUS, "static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac, _Out_ NTSTATUS *St)\n{")
+        self.assertIn("IOCTL_ACPI_EVAL_METHOD", fn)
+        self.assertIn("ACPI_EVAL_INPUT_BUFFER_SIGNATURE", fn)
+        self.assertIn("WDF_REQUEST_SEND_OPTION_TIMEOUT", fn)
+        self.assertIn(": BCM_ACPI_MAC_EVAL_FAILED;", fn)              # any IOCTL failure = absent
+        self.assertIn("RtlSecureZeroMemory(out, BCM_ACPI_OUT_LEN);", fn)
+        dl = BUS[BUS.rindex("static DOWNLOAD_STATUS BcmDownload("):]            # the definition
+        dl = dl[:dl.index("WdfStringGetUnicodeString(fwPath, &us);")]
+        self.assertLess(dl.index("BcmAcpiDsdMac(Device, Ctx->Mac, &as)"), dl.index("BcmParamMac(WdfDeviceGetDriver(Device), pm)"))
+        self.assertIn("src = bcm_mac_source(arc, pv ? 1 : 0);", dl)
+        self.assertIn("st = DlNoMac;", dl)
+        self.assertIn("RtlSecureZeroMemory(pm, sizeof(pm));", dl)
+        for r in ("MacPresent", "MacSource", "MacAcpiResult", "MacAcpiStatus"):
+            self.assertIn(f'L"{r}"', dl)
+        self.assertNotRegex(BUS, r"BcmWriteReceipt(Binary)?\(Device, L\"[A-Za-z]*\", *(Ctx->Mac|pm|mac)\b")
+        self.assertNotRegex(BUS, r"DbgPrint[A-Za-z]*\([^;]*Ctx->Mac")
+
 if __name__ == "__main__":
     unittest.main()

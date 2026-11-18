@@ -10,7 +10,7 @@ SRC = "".join((Path(__file__).resolve().parents[1] / "drivers/wireless/windows/b
 class BcmMac(unittest.TestCase):
     def test_refuses_without_mac(self):
         self.assertRegex(SRC, r"DlNoMac = 12,")
-        body = SRC[SRC.index("Ctx->MacValid = BcmParamMac"):]
+        body = SRC[SRC.index("Ctx->MacValid = src != 0u ? TRUE : FALSE;"):]   # D17: ACPI, override, none
         self.assertLess(body.index("st = DlNoMac;"), body.index("BcmTcmWrite("))
 
     def test_image_uses_platform_mac(self):
