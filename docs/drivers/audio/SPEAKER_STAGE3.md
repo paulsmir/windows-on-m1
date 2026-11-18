@@ -279,6 +279,18 @@ nothing prevents it either.
 - Also open: the cost of the SERDES read and what a gated MCA cluster returns (all-ones is treated as off) - measured
   at B3; the guard tick runs on the interruptible CPU's tick (>= 25 Hz in every runtime profile to be confirmed).
 
+### 4.7a Pending for the GUARD/RELEASE change (not implemented; goes in with the guard review findings)
+- **D-SDZ-2 (architect, 2026-11-18): lease expiry must not depend on the big HV lock.**
+  - Found by the m1n1 line: a CPU stuck in a forwarded PCIe BAR access holds the lock unbounded (EXP2579), and hv_tick needs that lock.
+  - The tick runs only on the pinned CPU, and PSCI CPU_OFF of that CPU stops it (the m1n1 line adds a quiesce there).
+- **Guard side (audio line):** a lock-free poll.
+  - No grant: one atomic load.
+  - With a grant: compare the clock with the published deadline; if past, the quiesce pin-low path with reason EXPIRY.
+  - The deadline is published so that the poll reads it consistently with the grant state without the guard lock.
+- **m1n1 side:** the call at the top of hv_exc_entry, before the lock, on every CPU.
+- **B2/L5 acceptance figure becomes the largest gap between consecutive polls on any CPU.** The tick-gap figures stay as diagnostics.
+- **Fuzz invariant gains:** past the deadline and a poll has run ⇒ SDZ low.
+
 ### 4.8 Who may write the amplifiers: trust base and the amp-write gate (architect, 2026-11-18)
 - **Trust base (accepted):** the guest driver is trusted, as in Linux.
   - EL2 adds no trap on the I2C controllers.
