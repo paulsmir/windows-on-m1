@@ -71,6 +71,18 @@ F2 named and fixed, R3 reworked, line information added (head 061aaee01 = 3b51c1
 | 705438141 | R3b: the cause is recorded when the context is first seen faulted (`owner_note_fault` at the outermost owner-lock leave, at an outermost entry that finds the context faulted, and in `owner_failure`); the refusal indication is sticky within the outermost owner entry; `owner_failure` returns DRIVER_INTERNAL_ERROR for a faulted context with that cause whatever the fallback (DEVICE_HUNG or E_FAIL), GpuvaFailure mappings and DrawTerminal unchanged. ACCEPTED RESIDUAL (wider than before): a clean refusal that was tolerated or retried successfully, followed by an unrelated context fault in the same outermost owner entry, is labelled DRIVER_INTERNAL_ERROR |
 | 061aaee01 | `/Z7` instead of the stripped `/Zi` in build-asahi-runtime-closure.py, so the Mesa objects carry line information in the PDB. Gate at the builder: the .text sections of every built DLL must be byte-identical with and without it, otherwise it is reverted |
 
+Build-gate list for this package (cross-review addendum 2, G2, and earlier rules):
+- every UMD flavour built from this source and hash-checked (arm64 D3D12 and D3D11, x64, WOW64 x86 through the
+  X86B recipe, the OpenGL ICD) - a stale flavour would refuse the device;
+- `/Z7` gate: for EVERY image that links the Mesa objects (the five above), built with and without the flag,
+  `.text`, `.rdata`, `.data`, the import table and the export table must be byte-identical; only the debug
+  directory and the checksum may differ. If any differs, the flag is reverted for this build;
+- `/DEBUG` must already have been on the link line before this change (a newly implied `/DEBUG` flips the
+  `/OPT:REF` / `/OPT:ICF` defaults): the bench confirms it from the EXP2726 link log;
+- MSVC /W4 /WX clean, STACK_FRAMES PASS (the pool receipt is unchanged in size: v17, 864 bytes; ReserveFailures
+  at 288; reserve target reads 16 slabs; DrillPending bit 33 = poll enabled, bits 40-63 = arm count);
+- the G3 qualification define present in the KMD build log.
+
 Checkpoint for this build (approved): `Wom1PoolRefuseDrillPoll=1` set before the boot; arms armed at run time on
 the 4096 MiB instance with `Wom1PoolRefuseDrillPid` = GravityMark and a `Wom1PoolRefuseDrillSkip` count so the
 refusal lands on a mid-run replay creation; A2 additionally once at process start (the F2 shape), where the
