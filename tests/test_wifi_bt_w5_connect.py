@@ -536,7 +536,7 @@ class W5Connect(unittest.TestCase):
         self.assertIn('WlanSetU32(bus, "wsec", ws | 0x4u', keys[g:])
         hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
         self.assertIn("bcm_fw_move_class(Ev->event_type, Ev->status)", hook)
-        self.assertIn("bcm_bss_differs(Ev->addr, w->Bssid) ? &w->FwMoveOther : &w->FwMoveSame", hook)
+        self.assertIn("other ? &w->FwMoveOther : &w->FwMoveSame", hook)
         for r in ("WlanVarAllAsBrcmfmac", "WlanRoamEngine", "WlanWnmDefault", "WlanArpNd", "WlanFakeFrag",
                   "WlanJoinPref", "WlanWsecAfterGtk", "WlanFwMoves", "WlanFwMoveSame", "WlanFwMoveOther",
                   "WlanFwRoamAttempts"):
@@ -939,6 +939,28 @@ class W5Connect(unittest.TestCase):
                   "WlanLinkQRssi", "WlanLinkQLast"):
             self.assertIn(f'L"{r}"', MP)
 
+
+    def test_o2_guard(self):
+        # W6 R1: a firmware move to another BSS is decided on the worker; key O2Guard 1 =
+        # C_DISASSOC, peer cleared, DISASSOCIATION ROAMING_BETTER_AP_FOUND, loop-bounded
+        hook = body(MP, "static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)\n{")
+        self.assertIn("WlanQueueWork(device, WLAN_WORK_O2, 0, NULL);", hook)
+        self.assertNotIn("BcmBusDisconnect", hook)                 # no ioctl at DISPATCH
+        work = body(MP, "VOID WlanEvtWork(")
+        o2 = work[work.index("case WLAN_WORK_O2:"):]
+        o2 = o2[:o2.index("break;\n        case") if "break;\n        case" in o2 else len(o2)]
+        self.assertIn('WlanReadVarOr(device, L"O2Guard", 1, 1)', o2)          # 0.1.67.0: on by default
+        order = ["KeClearEvent(&w->LinkEvent);", "InterlockedExchange(&w->ConnState, WLAN_CONN_DISCONNECTING);",
+                 "(VOID)WlanWaitLink(w, WLAN_DISCONNECT_TIMEOUT_MS);", "WlanDropPeer(device);",
+                 "WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND);"]
+        idx = [o2.index(x) for x in order]
+        self.assertEqual(idx, sorted(idx))                                      # TASK_DISCONNECT order
+        self.assertIn("bcm_o2_allow(&w->O2,", o2)
+        self.assertLess(o2.index("BcmBusDisconnect(bus, w->Bssid, 3u, &fw)"), o2.index("WlanDropPeer(device);"))
+        self.assertLess(o2.index("WlanDropPeer(device);"), o2.index("WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND"))
+        for r in ("WlanVarO2Guard", "WlanO2Queued", "WlanO2Acted", "WlanO2Suppressed", "WlanO2NotAssoc"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
@@ -1168,7 +1190,7 @@ class W5Connect(unittest.TestCase):
         # line; the 2-s sample carries the AUTHO watch; DropLinkNow = an AP-side loss Windows must
         # recover from by itself; the connect list reported as counts only.
         self.assertIn("WLAN_WORK_LINKQ = 12,", MP)
-        self.assertIn("WLAN_WORK_DROPLINK = 13 };", MP)
+        self.assertIn("WLAN_WORK_DROPLINK = 13,", MP)                        # 0.1.67.0: O2 = 14 follows
         sample = body(MP, "static VOID WlanLinkSample(_In_ WDFDEVICE Device)\n{")
         self.assertIn("WlanScbCheck(Device, TRUE, fl);", sample)
         chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
@@ -1205,6 +1227,17 @@ class W5Connect(unittest.TestCase):
         self.assertIn("if (!(tx_kbps ? tx_kbps : l->tx) || !(rx_kbps ? rx_kbps : l->rx))",
                       (W / "common/bcm_join.c").read_text())
         self.assertIn('L"ScbAuthoClear"', MP)
+
+    def test_o2_default_and_r1_0167(self):
+        # 0.1.67.0 (WIFI-DONE-PLAN merge step 2): the O2 guard from 0.1.38.0, on by default, as the
+        # safety net for S1 (a firmware BSS move would leave the new peer unauthorized); R1: an
+        # unknown link speed in one direction takes the other one's (common, host-tested)
+        self.assertIn("WLAN_WORK_O2 = 14 };", MP)
+        self.assertNotIn("GuardAssocScan", MP)          # 0.1.36.0 stays out (WIFI-DONE-PLAN 2)
+        self.assertNotIn("ResetDiag", MP)               # 0.1.35.0 comes as its own step
+        j = (W / "common/bcm_join.c").read_text()
+        self.assertIn("rx_kbps = tx_kbps ? tx_kbps : l->tx;", j)
+        self.assertIn("tx_kbps = rx_kbps ? rx_kbps : l->rx;", j)
 
 if __name__ == "__main__":
     unittest.main()

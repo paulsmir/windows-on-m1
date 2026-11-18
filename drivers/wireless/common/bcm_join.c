@@ -747,7 +747,13 @@ int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbp
 {
     int due;
     uint32_t dq = q > l->q ? q - l->q : l->q - q;
-    /* 0.1.66.0 (review W1): never indicate a speed of 0 - nothing until both are known */
+    /* 0.1.66.0 (review W1): never indicate a speed of 0.  0.1.67.0 (review R1): an unknown
+     * direction takes the other one's speed (sta_info may keep rx_rate 0 on an idle link);
+     * both unknown (now and before) = no indication */
+    if (!rx_kbps && !l->rx)
+        rx_kbps = tx_kbps ? tx_kbps : l->tx;
+    if (!tx_kbps && !l->tx)
+        tx_kbps = rx_kbps ? rx_kbps : l->rx;
     if (!(tx_kbps ? tx_kbps : l->tx) || !(rx_kbps ? rx_kbps : l->rx))
         return 0;
     due = !l->primed || dq > 5u || speed_moved(l->tx, tx_kbps) || speed_moved(l->rx, rx_kbps);
@@ -790,4 +796,20 @@ uint32_t bcm_scb_autho(bcm_scb *m, uint32_t readable, uint32_t set)
         return 0;
     m->clear_run = 0;
     return bcm_scb_event(m, BCM_SCBE_AUTHO_LOST);
+}
+
+int bcm_o2_allow(bcm_o2 *o, uint32_t now_ms)
+{
+    uint32_t i, recent = 0;
+    for (i = 0; i < BCM_O2_MAX; i++)
+        if (o->at[i] && now_ms - o->at[i] < BCM_O2_WINDOW_MS)
+            recent++;
+    if (recent >= BCM_O2_MAX) {
+        o->suppressed++;
+        return 0;
+    }
+    o->at[o->next] = now_ms ? now_ms : 1u;
+    o->next = (o->next + 1u) % BCM_O2_MAX;
+    o->allowed++;
+    return 1;
 }

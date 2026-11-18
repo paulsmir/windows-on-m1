@@ -261,15 +261,20 @@ static void test_scb_autho_debounce(void)
     }
 }
 
-/* 0.1.66.0 (review W1): no LINK_STATE indication while a link speed is unknown (0) */
+/* 0.1.66.0 (review W1): no LINK_STATE indication with a speed of 0.  0.1.67.0 (review R1):
+ * sta_info can keep rx_rate 0 on an idle link, which would block every indication - an unknown
+ * direction takes the other one's speed (the PHY rate of the link); both unknown = nothing */
 static void test_linkq_no_zero_speed(void)
 {
     bcm_linkq lq;
     bcm_linkq_reset(&lq);
     assert(bcm_linkq_update(&lq, 70, 0, 0) == 0 && !lq.primed && lq.indicated == 0);
-    assert(bcm_linkq_update(&lq, 70, 40000, 0) == 0 && !lq.primed);      /* rx still unknown */
-    assert(bcm_linkq_update(&lq, 70, 40000, 20000) == 1 && lq.primed && lq.tx == 40000u && lq.rx == 20000u);
-    assert(bcm_linkq_update(&lq, 90, 0, 0) == 1 && lq.tx == 40000u);     /* quality moved: last known speeds */
+    assert(bcm_linkq_update(&lq, 70, 40000, 0) == 1 && lq.tx == 40000u && lq.rx == 40000u);   /* rx <- tx */
+    assert(bcm_linkq_update(&lq, 70, 40000, 20000) == 1 && lq.rx == 20000u);   /* real rx: -50 % */
+    assert(bcm_linkq_update(&lq, 90, 0, 0) == 1 && lq.tx == 40000u && lq.rx == 20000u);   /* last known */
+    bcm_linkq_reset(&lq);
+    assert(bcm_linkq_update(&lq, 60, 0, 30000) == 1 && lq.tx == 30000u && lq.rx == 30000u);   /* tx <- rx */
+    assert(lq.tx != 0 && lq.rx != 0);
 }
 
 int main(void)
@@ -750,6 +755,18 @@ int main(void)
         assert(bcm_linkq_update(&lq, 76, 30000, 20000) == 1);   /* tx -25 % */
         assert(bcm_linkq_update(&lq, 76, 0, 0) == 0);           /* unknown speed: no change */
         assert(lq.tx == 30000 && lq.indicated == 3);
+    }
+
+    /* W6 R1: the O2 loop bound, at most BCM_O2_MAX actions per BCM_O2_WINDOW_MS */
+    {
+        bcm_o2 o;
+        memset(&o, 0, sizeof o);
+        assert(bcm_o2_allow(&o, 1000) == 1);
+        assert(bcm_o2_allow(&o, 2000) == 1);
+        assert(bcm_o2_allow(&o, 3000) == 1);
+        assert(bcm_o2_allow(&o, 4000) == 0 && o.suppressed == 1);   /* 4th inside 5 min */
+        assert(bcm_o2_allow(&o, 1000 + BCM_O2_WINDOW_MS) == 1);       /* the first one aged out */
+        assert(o.allowed == 4);
     }
 
     printf("test_bcm_join: ok\n");
