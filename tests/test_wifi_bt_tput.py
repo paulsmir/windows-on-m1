@@ -7,6 +7,7 @@ import json
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -125,6 +126,68 @@ class TputServer(unittest.TestCase):
         self.assertGreater(int(down.stdout.strip() or 0), 1 << 20)
         self.assertGreater(recs["down"]["bytes"], 1 << 20)
         del up
+
+
+
+class TputFaults(unittest.TestCase):
+    """tools/wifi_bt/tput_faults.py (client testing only): the silence window stops all data,
+    the reset window resets the stream; both exit by themselves."""
+
+    def _run(self, fault, port):
+        return subprocess.Popen([sys.executable, str(ROOT / "tools/wifi_bt/tput_faults.py"), "--bind", "127.0.0.1",
+                                 "--port", str(port), "--run-seconds", "8", "--fault", fault, "--drop-at", "1.5",
+                                 "--gap", "2"], stdout=subprocess.PIPE, text=True)
+
+    def _free_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def _connect(self, port):
+        for _ in range(50):
+            try:
+                return socket.create_connection(("127.0.0.1", port), timeout=1)
+            except OSError:
+                time.sleep(0.1)
+        raise AssertionError("fault server did not listen")
+
+    def test_silence_pauses_then_resumes(self):
+        port = self._free_port()
+        p = self._run("silence", port)
+        s = self._connect(port)
+        s.sendall(b"TPUT1 down 6\n")
+        s.settimeout(0.5)
+        t0, per = time.monotonic(), {}
+        while time.monotonic() - t0 < 5.5:
+            try:
+                d = s.recv(1 << 16)
+            except socket.timeout:
+                continue
+            if not d:
+                break
+            k = int(time.monotonic() - t0)
+            per[k] = per.get(k, 0) + len(d)
+        s.close()
+        p.wait(15)
+        self.assertGreater(per.get(0, 0), 0)
+        self.assertEqual(per.get(2, 0), 0)                   # inside the gap (1.5 .. 3.5 s)
+        self.assertGreater(per.get(4, 0), 0)                 # resumed
+
+    def test_reset_resets(self):
+        port = self._free_port()
+        p = self._run("reset", port)
+        s = self._connect(port)
+        s.sendall(b"TPUT1 echo 6\n")
+        s.settimeout(1)
+        with self.assertRaises(OSError):
+            for _ in range(60):
+                s.sendall(b"x\n")
+                if not s.recv(16):
+                    raise OSError("closed")
+                time.sleep(0.1)
+        s.close()
+        p.wait(15)
+        self.assertIn('"reset": true', p.stdout.read())
 
 
 if __name__ == "__main__":
