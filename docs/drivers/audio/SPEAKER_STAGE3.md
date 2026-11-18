@@ -279,6 +279,17 @@ nothing prevents it either.
 - Also open: the cost of the SERDES read and what a gated MCA cluster returns (all-ones is treated as off) - measured
   at B3; the guard tick runs on the interruptible CPU's tick (>= 25 Hz in every runtime profile to be confirmed).
 
+### 4.8 Who may write the amplifiers: trust base and the amp-write gate (architect, 2026-11-18)
+- **Trust base (accepted):** the guest driver is trusted, as in Linux.
+  - EL2 adds no trap on the I2C controllers.
+  - The right amp (0x34 on I2C3, the codec's bus) is reachable by the guest today; P1 adds the left amp (0x31 on I2C1).
+  - Both share SDZ (AP GPIO 181), which raw GPIO writes can raise until the R3 filter denies them (chain link L3).
+  - The EL2 lease (P2) is a dead-man on top; it does not police amp register writes.
+- **Conditions before B4 (S2):**
+  1. **One gate function.** Every amplifier register write in AppleAudio goes through one function that clamps the gain/volume fields to the protection model's limit and refuses any register not on an explicit write list (address, register, allowed value or field range), with unit tests on the clamp and on refusal.
+  2. **Named review item.** That function and its write list are a named item in the review before the first run in which the driver writes an amplifier (B3 at the earliest, with no data flowing).
+- Today no build writes an amp: `AmpRun` returns STATUS_NOT_SUPPORTED, and every `AaI2cWrite` caller uses the codec address 0x48 (review audio-p1-01211 A2).
+
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |

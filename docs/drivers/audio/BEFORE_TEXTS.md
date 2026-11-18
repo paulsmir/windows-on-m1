@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18p: R1 stutter acceptance = tool verdict pass AND staleFull 0 (architect 2026-11-18); rev 18o: R1 stale rule = staleFull, live receipts, 0.1.12.11; 0.1.12.10 = headphone reference EXP2748; rev 18n: AUDIO-H2-P 0.1.12.10 residue position tonight; AUDIO-R1 moves to 0.1.12.10 with stutter + cold-plug steps; rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18q: R1 acceptance = tool verdict, staleFull diagnostic, live-receipt confounder, install by sys hash; rev 18p: R1 stutter acceptance = tool verdict pass AND staleFull 0 (architect 2026-11-18); rev 18o: R1 stale rule = staleFull, live receipts, 0.1.12.11; 0.1.12.10 = headphone reference EXP2748; rev 18n: AUDIO-H2-P 0.1.12.10 residue position tonight; AUDIO-R1 moves to 0.1.12.10 with stutter + cold-plug steps; rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -318,10 +318,18 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Receipts before/after every step: `d0-receipt-decode.ps1` (StreamRcptTx/Rx, PosRcptTx/Rx, JackRcpt), ModelEvents,
   IRQSTAT v963/v964. Every stream step also passes: PosRcpt rejRange 0, rejBack 0, disabled 0. **Stale rule (rev 18o,
   after EXP2748):** `staleFull` (0.1.12.11 PosRcpt v2: all 16 probes equal to the previous lap, non-zero, not one
-  constant) = 0 in steps 3, 5, 8, and in step 8 together with the tool verdict "pass" as one rule; the v1 `stale chunks/probes` count is informational only - under the residue
+  constant) is DIAGNOSTIC in steps 3, 5 and 8 (never fails a step alone; see step 8); it is blind on silence (an
+  exactly-zero probe never counts) and on the 1 kHz `audio_tone.ps1` tone whenever the tone's start phase in the
+  endpoint stream is a multiple of 8 frames: zeros fall every 24 frames, chunk starts (1280 frames) and the probe step
+  (80 frames) are both = 8 mod 24, so then 5-6 of the 16 probes land on exact zeros in every chunk; at any other phase
+  no probe hits an exact zero (the engine's placement phase is unverified); the v1 `stale chunks/probes` count is informational only - under the residue
   position it measures the engine's rewrite boundary inside a chunk (EXP2748: 3578 of 37985 chunks, ~2 probes each,
   nothing heard, tool 0 events). Live receipts: 0.1.12.11 publishes StreamRcpt/PosRcpt every second while a stream
-  runs (`livePublishes`), so long steps (5) are read during the run. Package for R1: 0.1.12.11 `drv-audio-pkg-9aaeb916`
+  runs (`livePublishes`), so long steps (5) are read during the run. **Declared confounder (review F5):** these are
+  SYSTEM-hive writes every second during playback that 0.1.12.10 does not make; if the tool fails on 0.1.12.11, the next
+  run is the same step on 0.1.12.10 (reference + fallback), not a driver change. In a later version (not 0.1.12.12) the
+  live publication goes behind a registry switch, default off, with its own sheet line. Install by sys SHA-256 only
+  (`drivers/audio/windows/PACKAGES.json`). Package for R1: 0.1.12.11 `drv-audio-pkg-9aaeb916`
   (sys 79366f2f2a2873731270c6914d3c90637f197debc85ba85bf2b17e1d6425015a); reference for headphones: 0.1.12.10 (EXP2748).
 - Steps and acceptance (each its own pass/fail):
   | # | Step | Pass |
@@ -334,7 +342,7 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   | 5 | shared engine 30 min (tone loop or silence) | v963 = 37.5/s x 1800 s within 1 %; admacErrors 0; no HV line; device OK |
   | 6 | exclusive timer at 44.1 kHz / 32 / 24 (odd frame count: whole buffer twice) | ALLOC 1, chunk = packet size; every step 0; v963 = 44100 / frames-per-chunk per s |
   | 7 | step 1 and 3 under load (a CPU + disk stress tool for 60 s) | as 1 and 3; admacErrors 0 |
-  | 8 | stutter: `wasapi-glitch-v2.exe --mode chrome --seconds 60 --device Headphones`, then `--mode deep` (v2 a8f3de58; first guest run also reports loopback_devpos_jitter / backsteps) | **one rule, both halves:** tool `verdict` = "pass" in both modes (0 events, 0 starvations, trusted_fraction >= 0.98) AND PosRcptTx `staleFull` = 0 (a whole 26.67 ms chunk the engine never wrote; a shorter starvation is the tool's job); also zeroAdvance <= 1 % of running queries, maxStepFrames <= 960, chunkWhileRunning 0 |
+  | 8 | stutter: `wasapi-glitch-v2.exe --mode chrome --seconds 60 --device Headphones`, then `--mode deep` (v2 a8f3de58; first guest run also reports loopback_devpos_jitter / backsteps) | **acceptance = the tool verdict (rev 18q, architect 2026-11-18, replaces the "both" rule):** tool "pass" (both modes) with PosRcptTx `staleFull` 0 = PASS; tool "pass" with `staleFull` > 0 = INCONCLUSIVE until explained (staleFull also fires on an engine stall of 27-53 ms that played correctly - review F4); tool "fail" = FAIL whatever the counter says. Diagnostics: zeroAdvance <= 1 % of running queries, maxStepFrames <= 960, chunkWhileRunning 0 |
 - **R1-J cold plug (attended, needs Pavel once, outside R1 proper):** headset in the jack BEFORE the device starts
   (plug, then `pnputil /restart-device "ACPI\APPL0006\0"` with ForceJackPlugged 0): pass = Headphones and Microphone
   DeviceState 0x1 within 2 s of D0STEP 499, JackRcpt changes 1, atPlug 0x0c (a value held at 0x04/0x08 = start path

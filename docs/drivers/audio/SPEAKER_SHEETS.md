@@ -143,7 +143,42 @@ Architect decision 2026-11-18:
 - **Recovery:** the v2 audio image without the filter (validated in E0..E(b)); if Windows is unreachable, the normal recovery procedure on the operator card.
 - **Evidence:** the A0 rev 6 log, the filter counter lines, `d0-receipt-decode.ps1`, AppleInput receipts, the Wi-Fi link state.
 
-## B2: S0 rev 2: platform prerequisites with R3 deny, no amp access, no sound
+## B2 split into a one-variable chain (rev 3, 2026-11-18; review audio-p1-01211 F3: NO-GO for B2 as one run)
+
+**Superseded:** B2 "S0 rev 2" bundled the amp bus, the guard page, R3 deny, new tables and a new driver in one run, and it
+expected a guard page that the P2 build does not create without `APPLE_AUDIO_SDZ_RELEASE`.
+
+**Guard build levels (architect decision; applied to hv_apple_audio_guard.{c,h} together with the guard review's
+findings, one incremental review):**
+- **GUARD** = page, tick, quiesce (D-SDZ-1), counters, tick-gap record; every RELEASE refused; the code that writes the
+  pin high is compiled out, so "refused" is true by construction and visible in the binary;
+- **RELEASE** = GUARD + the raise path. B3 (S1) is exactly the step GUARD -> RELEASE.
+
+**Chain.** Each link = the previous accepted link + one variable. Each has its own pass line and its rollback to the
+previous link's image/package.
+
+| Link | One variable | Pass (besides: boot, keyboard, Wi-Fi, headphone tone with ForceJackPlugged, receipts as R1 step 3) | Rollback |
+|---|---|---|---|
+| L1 = B1 | m1n1 v2 audio image + R3 filter **count-only**; live A0 rev 6 at `Running proxy` (read-only, before launch) | A0: `A0_MISMATCHES 0`; counters: guest accesses only to pin 195 during 10 min of use | v2 audio image |
+| L2 | + `APPLE_AUDIO_AMP_BUS=1` (P1) | A1 summary `actions=11 failed_mask=0x0`; line `HV: audio amp bus planned (failure=0 ...)`; headphones as before | L1 image |
+| L3 | R3 count-only -> **deny** | the deliberate guest write to pin 181's word is refused and counted, pin data reads 0 from EL2; no other refusal; keyboard (pin 195) works | L2 image |
+| L4 = B2-pre | AppleAudio 0.1.12.12 (`drv-audio-pkg-a5bcd24f`, sys 524bcb3c...) on the current MUAUD004 | device starts (D0STEP 499), tone plays, R1 step 3 receipts; nothing else differs from 0.1.12.11 | 0.1.12.11 / 0.1.12.10 by sys hash |
+| L5 | m1n1 guard at **GUARD** level (tables unchanged: the guest has no `_CRS` for the page and never touches it) | report trigger: TICK_GAP_MAX_US <= 40 000 and TICK_GAPS_LONG 0 across the run with a GPU load (2 min) and a >= 2 GiB disk copy; QUIESCE_IDLE counts match the proxy/exit events of the run; REVOKES 0; SDZ data 0 | L3 image |
+| L6 | Mu SpeakerPrereq tables (`J313AppleAudioSpeakerPrereq.asl.inc`, 6 + amp + guard) with 0.1.12.12 | device starts with 8 ranges (the driver maps and never touches 6 and 7); everything as L4 | MUAUD004 |
+| L7 | first driver that talks to the page (new version: reads ID, asks RELEASE) | ID 'SDZG'; RELEASE -> DENIED by construction (GUARD level); REFUSALS / per-reason counters move as the driver's requests; SDZ data 0 | 0.1.12.12 |
+| B3 = S1 | GUARD -> **RELEASE** | as S1 (prepare without run, amps at the floor, no sound) | L7 image |
+
+- **Order rule:** the filter in deny mode (L3) comes before any link in which the guest can command an amplifier. No
+  driver writes an amplifier before B3, and B3 also needs the amp-write gate of SPEAKER_STAGE3 section 4.8.
+- **Movable links:** L4 depends on nothing in m1n1 and may run in the R1 session. L5 must come before L7, and L6
+  before L7. No ATOMIC CONTRACT is claimed: L6 does not need L5, because the driver maps the guard range and never
+  touches it.
+- **P1/P2 interplay (review F8):** an `amp_bus_refused` leaves the A1 plan clean. Decision for B3: a refused amp bus
+  must deny the grant. This goes into the GUARD/RELEASE change.
+- **Evidence for every link:** the HV lines, the report trigger (from L5), the filter counters, d0-receipt-decode,
+  and AppleInput / Wi-Fi state.
+
+## (superseded) B2: S0 rev 2: platform prerequisites with R3 deny, no amp access, no sound
 
 - **WHY THIS HYPOTHESIS:** B1 passed: the facts are proven and no non-195 access was counted. The new EL2 surface (P1 power entry, P2 guard page, R3 deny) must be proven read-only before anything can raise SDZ.
 - **D-SDZ-1 (architect, binding for B3 and later):** SDZ may be high only while the guard's tick runs; every EL2 path
