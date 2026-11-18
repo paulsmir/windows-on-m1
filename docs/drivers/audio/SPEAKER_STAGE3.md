@@ -353,14 +353,16 @@ nothing prevents it either.
     never believes a level the amp did not acknowledge.
   - **Not policed:** the order of plans beyond "ACTIVE after a volume write" (the model owns sequencing).
   - **HARD latch (page protocol, architect-accepted classes).** NOT_BUILT, PLATFORM, NOT_ARMED, CPUS, FILTER, AMP_BUS,
-    and also RESET, LEASE, CADENCE and PROTOCOL, plus unknown codes, a lost page (all-ones read) and a wrong ID/layout,
-    latch HARD for the device's lifetime: no RELEASE reaches the page again (counted in SdzGuardRcpt). It survives
+    and also LATCHED (layout 4's name for RESET: a terminal quiesce, cleared only by an m1n1 re-init), LEASE, CADENCE
+    and PROTOCOL, plus unknown codes, a lost page (all-ones read), a RESULT with a foreign sequence (protocol v4: the
+    command was lost or another writer acted) and a wrong ID/layout, latch HARD for the device's lifetime: no RELEASE reaches the page again (counted in SdzGuardRcpt). It survives
     PrepareHardware/ReleaseHardware; only a device restart (disable/enable in Device Manager, or a reboot) clears it.
     What the user sees: the speakers stay silent and absent from playback (today no speaker endpoint exists yet, P3);
     the headphones and the headset microphone are unaffected.
-  - **L7 probe and the clock sample.** The PrepareHardware probe (ID/VERSION, one 1 ms RELEASE, DROP) is compiled only
-    with `/p:AaSdzL7Probe=true` for a GUARD-level L7 package, never with an image that can grant; the default flag
-    build has none (until the protocol v4 facts register). Every flag build samples the interrupt time and CNTVCT twice,
+  - **L7 probe and the clock sample.** The PrepareHardware probe (ID/VERSION/FACTS, one 1 ms RELEASE, DROP) is compiled
+    only with `/p:AaSdzL7Probe=true` for a GUARD-level L7 package, never with an image that can grant; the default flag
+    build has none (outer guard, until FACTS is proven on hardware). Inside it, the probe asks only when FACTS bit 0
+    says level GUARD and records why it did not ask otherwise (inner guard, protocol v4). Every flag build samples the interrupt time and CNTVCT twice,
     100 ms apart, plus CNTFRQ at PrepareHardware; the receipt carries the deltas and the decoder prints the ratio.
   - **Tests:** `speaker_amp_gate_test.c` (list = plans, refusals, clamps, ACTIVE rule, all-or-nothing, supervisor
     limits per protection state), `speaker_sdz_page_test.c` (a fake amp bus that NAKs or does not acknowledge: the

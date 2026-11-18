@@ -21,15 +21,15 @@
  *     writer) run through the one amp executor (SsAmpExecute: the amp-write gate with its
  *     write list and protection clamps, then the transfers; "volume written" = a completed
  *     transfer) on the amps' I2C buses;
- *   - SDZ: release / renew / drop requests to m1n1's audio guard page (P2, page layout 3) through
- *     the page protocol (speaker_sdz_page.c): 32-bit accesses, LEASE_MS before CTRL, every
- *     outcome classified (retry later / revoked / fault / hard for the device's lifetime); a
- *     failed drop is reported as failed (finding 4).  The page is the optional guard-page
- *     _CRS range; without it every RELEASE is refused.  L7 minimal mode (compiled only
- *     with /p:AaSdzL7Probe=true, for a GUARD-level image: until the v4 facts register the driver
- *     cannot tell a level that grants): while the INF switch is off, PrepareHardware reads
- *     ID/VERSION, asks one RELEASE (1 ms lease; GUARD answers DENIED NOT_BUILT) and DROPs;
- *     SdzGuardRcpt records the counts, the gate's counters and the clock ratio sample;
+ *   - SDZ: release / renew / drop requests to m1n1's audio guard page (P2, layout 4 / protocol
+ *     v4) through the page protocol (speaker_sdz_page.c): one 32-bit CTRL write per command with
+ *     a sequence echoed in RESULT, every outcome classified (retry later / revoked / fault / hard
+ *     for the device's lifetime); a failed drop is reported as failed (finding 4).  The page is
+ *     the optional guard-page _CRS range; without it every RELEASE is refused.  L7 minimal mode
+ *     (compiled only with /p:AaSdzL7Probe=true, the outer guard until FACTS is proven on
+ *     hardware): while the INF switch is off, PrepareHardware reads ID/VERSION/FACTS and, only if
+ *     FACTS says level GUARD (the inner guard), asks one RELEASE (1 ms lease; GUARD answers DENIED
+ *     NOT_BUILT) and DROPs; SdzGuardRcpt records the counts, the gate's counters and the clock;
  *   - sense: the V/I capture of the speaker link.  P3 will deliver blocks from
  *     the ADMAC DPC through a work item to SsSenseBlock under SpkLock (a DPC
  *     cannot take a wait lock; finding 7) - that latency is part of the block's
@@ -263,8 +263,8 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
         WdfTimerStart(Ctx->SpkTimer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
 }
 
-/* SdzGuardRcpt (service Parameters key): the page protocol's counts and the page's layout-3
- * counters (d0-receipt-decode.ps1).  PrepareHardware and every live jack-poll publication.
+/* SdzGuardRcpt (service Parameters key): the page protocol's counts and the page's layout-4
+ * counters (reads only, no side effect) (d0-receipt-decode.ps1).  PrepareHardware and every live jack-poll publication.
  * Counts only: no decision reads it. */
 VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
