@@ -582,7 +582,7 @@ void bcm_scb_init(bcm_scb *m, uint32_t enabled)
 {
     m->enabled = enabled ? 1u : 0u;
     m->inassoc = m->secure = m->ptk = m->gtk = m->sends = m->pending = m->authorized = m->fallback = 0;
-    m->repairs = m->repairing = 0;
+    m->repairs = m->repairing = m->clear_run = 0;
 }
 
 uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
@@ -636,19 +636,16 @@ uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
         m->fallback = 1;
         return BCM_SCBA_FALLBACK;
     case BCM_SCBE_AUTHO_LOST:
-        if (!m->authorized || m->pending)
+        if (!m->authorized || m->pending || m->fallback)
             return 0;
-        if (!m->repairs) {
-            m->repairs = 1;
+        if (m->repairs < BCM_SCB_MAX_REPAIRS) {
+            m->repairs++;
             m->repairing = 1;
             m->pending = 1;
             return BCM_SCBA_SEND_AUTH;
         }
-        if (!m->fallback) {
-            m->fallback = 1;
-            return BCM_SCBA_FALLBACK;
-        }
-        return 0;
+        m->fallback = 1;
+        return BCM_SCBA_FALLBACK;
     case BCM_SCBE_DISASSOC: {
         uint32_t a = m->authorized ? BCM_SCBA_SEND_DEAUTH : 0u;
         bcm_scb_init(m, 1);
@@ -750,6 +747,9 @@ int bcm_linkq_update(bcm_linkq *l, uint32_t q, uint32_t tx_kbps, uint32_t rx_kbp
 {
     int due;
     uint32_t dq = q > l->q ? q - l->q : l->q - q;
+    /* 0.1.66.0 (review W1): never indicate a speed of 0 - nothing until both are known */
+    if (!(tx_kbps ? tx_kbps : l->tx) || !(rx_kbps ? rx_kbps : l->rx))
+        return 0;
     due = !l->primed || dq > 5u || speed_moved(l->tx, tx_kbps) || speed_moved(l->rx, rx_kbps);
     if (!due)
         return 0;
@@ -776,4 +776,18 @@ uint32_t bcm_bss_distinct(const uint8_t *macs, uint32_t n)
             d++;
     }
     return d;
+}
+
+uint32_t bcm_scb_autho(bcm_scb *m, uint32_t readable, uint32_t set)
+{
+    if (!m->enabled || !m->authorized || !readable)
+        return 0;
+    if (set) {
+        m->clear_run = 0;
+        return 0;
+    }
+    if (++m->clear_run < BCM_SCB_AUTHO_DEBOUNCE)
+        return 0;
+    m->clear_run = 0;
+    return bcm_scb_event(m, BCM_SCBE_AUTHO_LOST);
 }

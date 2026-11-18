@@ -1005,7 +1005,7 @@ class W5Connect(unittest.TestCase):
         timer = body(MP, "VOID WlanEvtLiveTimer(")
         self.assertIn("if (BcmBusFwDeadTake(bus))\n            WlanQueueWork(device, WLAN_WORK_FWTRAP, 0, NULL);", timer)
         fn = body(MP, "static VOID WlanFwTrapped(_In_ WDFDEVICE Device)\n{")
-        self.assertLess(fn.index("WlanIndicateDisassociation(Device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"),
+        self.assertLess(fn.index("WlanIndicateDisassociation(Device, w->ConnPort, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"),
                         fn.index("BcmBusFwTrapRecover(Device, bus)"))
         self.assertIn("case WLAN_WORK_FWTRAP:", MP)
         sw = MP[MP.index("if (BcmBusFwDead(bus)) {"):]
@@ -1153,8 +1153,7 @@ class W5Connect(unittest.TestCase):
         sta = body(MP, "static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)\n{")
         self.assertIn("if (Point >= 1)\n        WlanScbCheck(Device, ok, f);", sta)   # 0.1.65.0: helper
         chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
-        self.assertIn("if (Ok && !(Flags & BCM_STA_AUTHO)) {", chk)
-        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", chk)
+        self.assertIn("bcm_scb_autho(&w->Scb,", chk)                          # 0.1.66.0: debounced
         dk = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
         self.assertIn("if (w->ScbKeyP && w->ScbKeyG)\n            WlanStaInfoRead(Device, 1);", dk)
         self.assertIn("ADD A NEW AKM / CIPHER ONLY IN bcm_conn_class", MP)
@@ -1174,17 +1173,38 @@ class W5Connect(unittest.TestCase):
         self.assertIn("WlanScbCheck(Device, TRUE, fl);", sample)
         chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
         self.assertIn("if (!w->Scb.authorized)", chk)
-        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", chk)
+        self.assertIn("WlanScbRun(Device, a);", chk)                          # 0.1.66.0: debounced
         sta = body(MP, "static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)\n{")
         self.assertIn("WlanScbCheck(Device, ok, f);", sta)
         drop = MP[MP.index("case WLAN_WORK_DROPLINK:"):MP.index("case WLAN_WORK_LINKDOWN:")]
-        self.assertLess(drop.index("BcmBusDisconnect(bus, w->Bssid, 3u, &dfw);"), drop.index("WlanDropPeer(device);"))
+        self.assertLess(drop.index("BcmBusDisconnect(bus, w->Bssid, 3u, &dfw)"), drop.index("WlanDropPeer(device);"))
         self.assertLess(drop.index("WlanDropPeer(device);"),
-                        drop.index("WlanIndicateDisassociation(device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"))
+                        drop.index("WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"))
         self.assertIn('BcmWriteReceipt(device, L"DropLinkNow", 0);', MP)
         self.assertIn("w->ConnBssDistinct = bcm_bss_distinct(macs, c->NBss);", MP)
         for r in ("DropLinkRuns", "ConnBssOffered", "ConnBssDistinct", "ConnBss2G", "ConnBss5G"):
             self.assertIn(f'L"{r}"', MP)
+
+    def test_review_fixes_0166(self):
+        # 0.1.66.0 (cross-review of 0.1.65.0): W2 DropLinkNow takes the TASK_DISCONNECT order so
+        # the firmware's link-down event is consumed (DISCONNECTING + wait); W3 the AUTHO watch
+        # goes through the debounce (bcm_scb_autho, host-tested); W1 no zero speed (common);
+        # every DISASSOCIATION on the connect port, as LINK_STATE_CHANGE (Learn: Port object).
+        drop = MP[MP.index("case WLAN_WORK_DROPLINK:"):MP.index("case WLAN_WORK_LINKDOWN:")]
+        disc = MP[MP.index("case WLAN_WORK_DISCONNECT:"):MP.index("case WLAN_WORK_CHANSPEC:")]
+        order = ["KeClearEvent(&w->LinkEvent);", "InterlockedExchange(&w->ConnState, WLAN_CONN_DISCONNECTING);",
+                 "InterlockedExchange(&w->Associated, 0);", "(VOID)WlanWaitLink(w, WLAN_DISCONNECT_TIMEOUT_MS);",
+                 "WlanDropPeer(device);"]
+        for part in (drop, disc):
+            idx = [part.index(x) for x in order]
+            self.assertEqual(idx, sorted(idx))
+        chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
+        self.assertIn("a = bcm_scb_autho(&w->Scb, Ok ? 1u : 0u, (Flags & BCM_STA_AUTHO) ? 1u : 0u);", chk)
+        self.assertNotIn("BCM_SCBE_AUTHO_LOST", chk)
+        self.assertNotRegex(MP, r"WlanIndicateDisassociation\((device|Device), 0,")
+        self.assertIn("if (!(tx_kbps ? tx_kbps : l->tx) || !(rx_kbps ? rx_kbps : l->rx))",
+                      (W / "common/bcm_join.c").read_text())
+        self.assertIn('L"ScbAuthoClear"', MP)
 
 if __name__ == "__main__":
     unittest.main()

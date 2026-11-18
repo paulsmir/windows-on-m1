@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 65u
+#define WLAN_VERSION 66u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -278,6 +278,7 @@ typedef struct WLAN_CONTEXT {
     ULONG RoamRefused;                    /* 0.1.64.0: RoamEngine / AllAsBrcmfmac roam refused (ScbAuthorize on) */
     volatile LONG ScbAuthoLost, ScbChecks;   /* 0.1.64.0: AUTHO clear after an accepted authorize; re-checks */
     volatile LONG DropLinkRuns;           /* 0.1.65.0: DropLinkNow carried out */
+    volatile LONG ScbAuthoClear;          /* 0.1.66.0: clear AUTHO readings (before the debounce) */
     ULONG ConnBssOffered, ConnBssDistinct, ConnBss2G, ConnBss5G;   /* 0.1.65.0: counts only (D9) */
     ULONG ScbFallback;                    /* 0.1.63.0: authorize failed twice -> scan-end re-create */
     volatile LONG ScbAuthN, ScbAuthStatus, ScbAuthFw, ScbDeauthN, ScbDeauthStatus, ScbDeauthFw;
@@ -891,6 +892,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"ScbRepairs", w->Scb.repairs);                /* 0.1.64.0 */
     BcmWriteReceipt(Device, L"ScbAuthoLost", (ULONG)InterlockedCompareExchange(&w->ScbAuthoLost, 0, 0));
     BcmWriteReceipt(Device, L"ScbChecks", (ULONG)InterlockedCompareExchange(&w->ScbChecks, 0, 0));
+    BcmWriteReceipt(Device, L"ScbAuthoClear", (ULONG)InterlockedCompareExchange(&w->ScbAuthoClear, 0, 0));   /* 0.1.66.0 */
     BcmWriteReceipt(Device, L"WlanRoamRefused", w->RoamRefused);
     BcmWriteReceipt(Device, L"DropLinkRuns", (ULONG)InterlockedCompareExchange(&w->DropLinkRuns, 0, 0));   /* 0.1.65.0 */
     BcmWriteReceipt(Device, L"ConnBssOffered", w->ConnBssOffered);
@@ -1273,12 +1275,18 @@ static VOID WlanScbRun(_In_ WDFDEVICE Device, _In_ ULONG Actions);
 static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
+    ULONG a;
     if (!w->Scb.authorized)
         return;
     InterlockedIncrement(&w->ScbChecks);
-    if (Ok && !(Flags & BCM_STA_AUTHO)) {
+    if (Ok && !(Flags & BCM_STA_AUTHO))
+        InterlockedIncrement(&w->ScbAuthoClear);       /* 0.1.66.0: every clear reading */
+    /* 0.1.66.0 (review W3): BCM_SCB_AUTHO_DEBOUNCE clear readings in a row make a loss; up to
+     * BCM_SCB_MAX_REPAIRS repairs per association, then the fallback */
+    a = bcm_scb_autho(&w->Scb, Ok ? 1u : 0u, (Flags & BCM_STA_AUTHO) ? 1u : 0u);
+    if (a) {
         InterlockedIncrement(&w->ScbAuthoLost);
-        WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST));
+        WlanScbRun(Device, a);
     }
 }
 
@@ -1462,6 +1470,9 @@ static VOID WlanLinkSample(_In_ WDFDEVICE Device)
     }
 }
 
+/* 0.1.66.0 (review): PortId = the connect port (w->ConnPort), as LINK_STATE_CHANGE - both
+ * indications are documented on the Port object (Learn: NDIS_STATUS_WDI_INDICATION_DISASSOCIATION,
+ * "a port disconnected from the network"; NDIS_STATUS_WDI_INDICATION_LINK_STATE_CHANGE) */
 static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In_ WDI_ASSOC_STATUS Reason)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
@@ -1503,7 +1514,7 @@ static VOID WlanFwTrapped(_In_ WDFDEVICE Device)
     InterlockedIncrement(&w->FwTraps);
     if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
         WlanDropPeer(Device);
-        WlanIndicateDisassociation(Device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
+        WlanIndicateDisassociation(Device, w->ConnPort, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
     }
     w->FwTrapActionLast = BcmBusFwTrapRecover(Device, bus);
 }
@@ -2257,11 +2268,18 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
              * same order as LINKDOWN (peer cleared, DISASSOCIATION UNABLE_TO_MAINTAIN); the
              * firmware's own link-down event afterwards finds the state idle and does nothing */
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+                /* 0.1.66.0 (review W2): the same order as TASK_DISCONNECT, so the firmware's own
+                 * link-down event is consumed here (DISCONNECTING) and cannot reach the next
+                 * CONNECTING attempt */
                 LONG dfw = 0;
-                (VOID)BcmBusDisconnect(bus, w->Bssid, 3u, &dfw);
+                KeClearEvent(&w->LinkEvent);
+                InterlockedExchange(&w->ConnState, WLAN_CONN_DISCONNECTING);
+                InterlockedExchange(&w->Associated, 0);
+                if (BcmBusDisconnect(bus, w->Bssid, 3u, &dfw) == STATUS_SUCCESS && dfw == 0)
+                    (VOID)WlanWaitLink(w, WLAN_DISCONNECT_TIMEOUT_MS);
                 InterlockedIncrement(&w->DropLinkRuns);
                 WlanDropPeer(device);
-                WlanIndicateDisassociation(device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
+                WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
             }
             break;
         case WLAN_WORK_LINKDOWN:
@@ -2269,7 +2287,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             WlanReadChanspec(device, 2);                   /* 0.1.18.0: the channel at the drop */
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
                 WlanDropPeer(device);
-                WlanIndicateDisassociation(device, 0,
+                WlanIndicateDisassociation(device, w->ConnPort,
                     work->Arg == BCM_E_DEAUTH || work->Arg == BCM_E_DEAUTH_IND ? WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED
                     : work->Arg == BCM_E_DISASSOC_IND ? WDI_ASSOC_STATUS_PEER_DISASSOCIATED
                     : WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);

@@ -69,20 +69,21 @@ static void test_scb_authorize(void)
  *  - nothing happens with the machine disabled;
  *  - SEND_AUTH in an association: at ASSOC_OPEN, or for a secured one once both keys are in;
  *    one retry of the first authorize, never after it was accepted (a rekey does nothing);
- *  - 0.1.64.0 repair: AUTHO_LOST after an accepted authorize re-sends once; a failed repair
- *    or a second loss asks for the FALLBACK once; nothing more for the association;
+ *  - 0.1.64.0 / 0.1.66.0 repair: AUTHO_LOST after an accepted authorize re-sends, at most
+ *    BCM_SCB_MAX_REPAIRS times per association; a failed repair or a loss beyond the bound asks
+ *    for the FALLBACK once; after the fallback nothing more for the association;
  *  - SEND_DEAUTH only at DISASSOC and only after an accepted authorize of that association. */
 static void test_scb_machine(void)
 {
     static const uint32_t evs[8] = {BCM_SCBE_ASSOC_OPEN, BCM_SCBE_ASSOC_SECURE, BCM_SCBE_KEY_PTK, BCM_SCBE_KEY_GTK,
                                     BCM_SCBE_AUTH_OK, BCM_SCBE_AUTH_FAIL, BCM_SCBE_DISASSOC, BCM_SCBE_AUTHO_LOST};
     uint32_t len, code, en, total = 0, expect = 0, pw = 1;
-    for (len = 1; len <= 6; len++) {
+    for (len = 1; len <= 7; len++) {
         pw *= 8u;
         expect += 2u * pw;
     }
     for (en = 0; en < 2; en++)
-        for (len = 1; len <= 6; len++) {
+        for (len = 1; len <= 7; len++) {
             uint32_t n = 1, i;
             for (i = 0; i < len; i++)
                 n *= 8u;
@@ -124,9 +125,9 @@ static void test_scb_machine(void)
                         else if (pending) { pending = 0; fb = 1; want = BCM_SCBA_FALLBACK; }
                         break;
                     case BCM_SCBE_AUTHO_LOST:
-                        if (authed && !pending) {
-                            if (!repairs) { repairs = 1; repairing = 1; pending = 1; want = BCM_SCBA_SEND_AUTH; }
-                            else if (!fb) { fb = 1; want = BCM_SCBA_FALLBACK; }
+                        if (authed && !pending && !fb) {
+                            if (repairs < (int)BCM_SCB_MAX_REPAIRS) { repairs++; repairing = 1; pending = 1; want = BCM_SCBA_SEND_AUTH; }
+                            else { fb = 1; want = BCM_SCBA_FALLBACK; }
                         }
                         break;
                     case BCM_SCBE_DISASSOC:
@@ -185,12 +186,100 @@ static void test_bss_distinct(void)
     assert(bcm_bss_distinct(NULL, 3) == 0);
 }
 
+/* 0.1.66.0 (review W3): a transient AUTHO clear must not use up the association's repairs.
+ * The AUTHO observations (post-key, post-scan, 2-s sample) go through bcm_scb_autho: a set
+ * reading resets the run, an unreadable one changes nothing, BCM_SCB_AUTHO_DEBOUNCE clear
+ * readings in a row raise AUTHO_LOST once.  Repairs: up to BCM_SCB_MAX_REPAIRS per
+ * association, then the fallback. */
+static void test_scb_autho_debounce(void)
+{
+    bcm_scb m;
+    uint32_t r, code, len, a;
+    assert(BCM_SCB_AUTHO_DEBOUNCE == 2u && BCM_SCB_MAX_REPAIRS == 3u);
+    /* not authorized: observations do nothing */
+    bcm_scb_init(&m, 1);
+    assert(bcm_scb_autho(&m, 1, 0) == 0 && bcm_scb_autho(&m, 1, 0) == 0 && m.clear_run == 0);
+    /* authorized open association */
+    assert(bcm_scb_event(&m, BCM_SCBE_ASSOC_OPEN) == BCM_SCBA_SEND_AUTH);
+    assert(bcm_scb_event(&m, BCM_SCBE_AUTH_OK) == 0 && m.authorized);
+    /* one clear reading between set readings: nothing (transient) */
+    assert(bcm_scb_autho(&m, 1, 0) == 0);
+    assert(bcm_scb_autho(&m, 1, 1) == 0 && m.clear_run == 0);
+    assert(bcm_scb_autho(&m, 1, 0) == 0);
+    assert(bcm_scb_autho(&m, 0, 0) == 0 && m.clear_run == 1);     /* unreadable: no change */
+    assert(m.repairs == 0);
+    assert(bcm_scb_autho(&m, 1, 1) == 0 && m.clear_run == 0);
+    /* repairs: three, each after two clear readings in a row, each accepted */
+    for (r = 1; r <= 3; r++) {
+        assert(bcm_scb_autho(&m, 1, 0) == 0);
+        assert(bcm_scb_autho(&m, 1, 0) == BCM_SCBA_SEND_AUTH);
+        assert(m.repairs == r && m.pending);
+        assert(bcm_scb_event(&m, BCM_SCBE_AUTH_OK) == 0 && !m.pending);
+        assert(bcm_scb_autho(&m, 1, 1) == 0);
+    }
+    /* a fourth confirmed loss: the fallback, once; then nothing */
+    assert(bcm_scb_autho(&m, 1, 0) == 0);
+    assert(bcm_scb_autho(&m, 1, 0) == BCM_SCBA_FALLBACK && m.fallback);
+    assert(bcm_scb_autho(&m, 1, 0) == 0 && bcm_scb_autho(&m, 1, 0) == 0);
+    /* a failed repair asks for the fallback at once */
+    bcm_scb_init(&m, 1);
+    (void)bcm_scb_event(&m, BCM_SCBE_ASSOC_OPEN);
+    (void)bcm_scb_event(&m, BCM_SCBE_AUTH_OK);
+    (void)bcm_scb_autho(&m, 1, 0);
+    assert(bcm_scb_autho(&m, 1, 0) == BCM_SCBA_SEND_AUTH);
+    assert(bcm_scb_event(&m, BCM_SCBE_AUTH_FAIL) == BCM_SCBA_FALLBACK && m.fallback && m.repairs == 1);
+    /* disabled machine: nothing */
+    bcm_scb_init(&m, 0);
+    assert(bcm_scb_autho(&m, 1, 0) == 0 && bcm_scb_autho(&m, 1, 0) == 0);
+    /* exhaustive over observation strings up to length 10 on an authorized association
+     * (observations: 0 set, 1 clear, 2 unreadable): AUTHO_LOST fires exactly when the readable
+     * readings end in two clears in a row since the last set or the last fire */
+    for (len = 1; len <= 10; len++) {
+        uint32_t n = 1, i;
+        for (i = 0; i < len; i++)
+            n *= 3u;
+        for (code = 0; code < n; code++) {
+            uint32_t c = code, run = 0;
+            bcm_scb_init(&m, 1);
+            (void)bcm_scb_event(&m, BCM_SCBE_ASSOC_OPEN);
+            (void)bcm_scb_event(&m, BCM_SCBE_AUTH_OK);
+            for (i = 0; i < len; i++) {
+                uint32_t o = c % 3u, want = 0, fb0 = m.fallback;
+                c /= 3u;
+                if (o == 0) run = 0;
+                else if (o == 1 && ++run >= 2u) { run = 0; want = 1; }
+                a = bcm_scb_autho(&m, o != 2u, o == 0u);
+                if (want && !fb0)
+                    assert(a == BCM_SCBA_SEND_AUTH || a == BCM_SCBA_FALLBACK);
+                else
+                    assert(a == 0);
+                if (a == BCM_SCBA_SEND_AUTH)
+                    (void)bcm_scb_event(&m, BCM_SCBE_AUTH_OK);
+                assert(m.clear_run == run);
+            }
+        }
+    }
+}
+
+/* 0.1.66.0 (review W1): no LINK_STATE indication while a link speed is unknown (0) */
+static void test_linkq_no_zero_speed(void)
+{
+    bcm_linkq lq;
+    bcm_linkq_reset(&lq);
+    assert(bcm_linkq_update(&lq, 70, 0, 0) == 0 && !lq.primed && lq.indicated == 0);
+    assert(bcm_linkq_update(&lq, 70, 40000, 0) == 0 && !lq.primed);      /* rx still unknown */
+    assert(bcm_linkq_update(&lq, 70, 40000, 20000) == 1 && lq.primed && lq.tx == 40000u && lq.rx == 20000u);
+    assert(bcm_linkq_update(&lq, 90, 0, 0) == 1 && lq.tx == 40000u);     /* quality moved: last known speeds */
+}
+
 int main(void)
 {
     test_scb_authorize();
     test_scb_machine();
     test_conn_class();
     test_bss_distinct();
+    test_scb_autho_debounce();
+    test_linkq_no_zero_speed();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];

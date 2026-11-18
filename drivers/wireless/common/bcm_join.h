@@ -277,9 +277,18 @@ enum { BCM_SCBE_ASSOC_OPEN = 1u, BCM_SCBE_ASSOC_SECURE = 2u, BCM_SCBE_KEY_PTK = 
 enum { BCM_SCBA_SEND_AUTH = 1u, BCM_SCBA_SEND_DEAUTH = 2u, BCM_SCBA_FALLBACK = 4u };
 typedef struct bcm_scb {
     uint32_t enabled, inassoc, secure, ptk, gtk, sends, pending, authorized, fallback, repairs, repairing;
+    uint32_t clear_run;                  /* 0.1.66.0: clear AUTHO readings in a row */
 } bcm_scb;
+/* 0.1.66.0 (review W3): repairs per association, and the clear readings in a row that make a
+ * loss (a single transient clear never uses a repair) */
+#define BCM_SCB_MAX_REPAIRS     3u
+#define BCM_SCB_AUTHO_DEBOUNCE  2u
 void bcm_scb_init(bcm_scb *m, uint32_t enabled);
 uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev);
+/* 0.1.66.0: one AUTHO observation (readable = sta_info answered, set = AUTHO bit) after an
+ * accepted authorize: a set reading clears the run, an unreadable one changes nothing,
+ * BCM_SCB_AUTHO_DEBOUNCE clear readings in a row raise AUTHO_LOST (its actions returned) */
+uint32_t bcm_scb_autho(bcm_scb *m, uint32_t readable, uint32_t set);
 
 /* 0.1.64.0: the connection classes the miniport accepts.  ADD A NEW AKM OR CIPHER ONLY HERE
  * (with its row in test_conn_class): anything not listed is BCM_CONN_REFUSED at the connect
