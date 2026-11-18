@@ -122,6 +122,21 @@ static int Apply(struct sim *s, const struct aa_plan *p, int i2c_fail)
     return 0;
 }
 
+/* SPEAKER_STAGE3 4.8: every amp plan goes through the gate; the model's plans are all on the write
+ * list and already within the protection limit, so the gate never refuses or clamps one here. */
+static unsigned long g_gated;
+static int Gate(struct sim *s, struct aa_plan *plan)
+{
+    struct aa_plan g;
+    int r = SsAmpGate(&s->ss, plan, &g);
+
+    CHECK(r == 0);
+    CHECK(r != 0 || (g.count == plan->count && !memcmp(g.ops, plan->ops, sizeof(g.ops[0]) * g.count)));
+    g_gated++;
+    *plan = g;
+    return r;
+}
+
 static int Exec(struct sim *s, struct aa_spk_act a)
 {
     struct aa_plan plan;
@@ -135,7 +150,7 @@ static int Exec(struct sim *s, struct aa_spk_act a)
         s->sdz = 1;
         s->lease_end = s->now + MS(SsLeaseMs(&s->ss, a, s->now));
         for (i = 0; i < s->ss.amp_count; i++) {
-            if (SsAmpInitPlan(&s->ss, i, &plan) || Apply(s, &plan, fail)) {
+            if (SsAmpInitPlan(&s->ss, i, &plan) || Gate(s, &plan) || Apply(s, &plan, fail)) {
                 PowerDown(s); /* executor: a failed bring-up drops SDZ before reporting */
                 return 0;
             }
@@ -173,7 +188,7 @@ static int Exec(struct sim *s, struct aa_spk_act a)
     case AA_SA_AMP_DVC:
     case AA_SA_AMP_ACTIVE:
     case AA_SA_AMP_SHUTDOWN:
-        if (SsAmpPlan(&s->ss, a, &plan))
+        if (SsAmpPlan(&s->ss, a, &plan) || Gate(s, &plan))
             return 0;
         return Apply(s, &plan, fail) == 0;
     case AA_SA_FSM_UNPREPARE:
@@ -455,6 +470,7 @@ int main(void)
     Run(0xa4093822299f31d0ull, 200000ul, 0u, 0u, 50u, 40u, &opens, &limits, 0);
     Run(0x5be0cd19137e2179ull, 200000ul, 0u, 0u, 0u, 40u, &opens, &limits, 0); /* the legacy seed, proposed page */
     CHECK(opens > 1000ul && limits > 100ul); /* H5: the volume opens and graded limiting reaches the amps */
+    CHECK(g_gated > 10000ul);                /* 4.8: the amp plans went through the gate */
 
     if (g_fail) {
         fprintf(stderr, "apple_audio_spk_loop_test: %d failure(s)\n", g_fail);

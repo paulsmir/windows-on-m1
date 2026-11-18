@@ -134,6 +134,14 @@ class AppleAudioCoreTests(unittest.TestCase):
                 self.assertIn(want, out.stdout)
                 self.assertIn("speaker_sdz_guard_test: ok", out.stdout)
 
+    def test_amp_write_gate(self):
+        # SPEAKER_STAGE3 4.8: the write list equals the TAS2770 plans' ops, everything else refused
+        # (whole plan), volume/gain clamped to the protection limit, ACTIVE only after a volume write.
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "speaker_amp_gate_test.c", "gate")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("speaker_amp_gate_test: ok", out.stdout)
+
     def test_c_suites_under_ubsan(self):
         # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C
         # suite also runs with UndefinedBehaviorSanitizer, aborting on the first report.
@@ -143,7 +151,8 @@ class AppleAudioCoreTests(unittest.TestCase):
                                  ("apple_audio_spk_model_test.c", "apple_audio_spk_model_test: ok"),
                                  ("apple_audio_spk_loop_test.c", "apple_audio_spk_loop_test: ok"),
                                  ("apple_audio_model_test.c", "apple_audio_model_test: ok"),
-                                 ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok")):
+                                 ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok"),
+                                 ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
                 subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
                                check=True, cwd=ROOT)

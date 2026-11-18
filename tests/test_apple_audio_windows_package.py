@@ -198,6 +198,51 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("$p.SdzGuardRcpt", ps)
         self.assertIn("#define SDZP_RCPT_VERSION 1u", hdr)
 
+    def test_amp_writes_only_through_the_gate(self):
+        # SPEAKER_STAGE3 4.8 condition 1 (named review item): every TAS2770 register write of the
+        # driver passes the one gate, SsAmpGate (speaker_amp_gate.c's write list and clamps).
+        common = ROOT / "drivers" / "audio" / "common"
+        csrc = {f.name: re.sub(r"/\*.*?\*/", "", f.read_text(), flags=re.S) for f in (common / "src").glob("*.c")}
+        # amp ops are built only by the TAS2770 plans (AmpPush in apple_audio_codecs.c) ...
+        for name, text in csrc.items():
+            if name not in ("apple_audio_codecs.c", "speaker_amp_gate.c"):
+                self.assertNotIn("AA_BLOCK_AMP", text, name)
+            if name != "apple_audio_codecs.c":
+                self.assertNotIn("AmpPush(", text, name)
+        codecs = csrc["apple_audio_codecs.c"]
+        for fn in re.findall(r"\n(?:static )?\w[\w ]*\b(\w+)\([^;{]*\)\n\{", codecs):
+            body = codecs[codecs.index(fn + "("):]
+            body = body[:body.index("\n}\n")]
+            if "AmpPush(" in body:
+                self.assertTrue(fn.startswith("Tas2770Plan") or fn == "AmpPush", fn)
+        # ... and only the supervisor builds them
+        for name, text in csrc.items():
+            if name != "apple_audio_codecs.c":
+                calls = set(re.findall(r"\b(Tas2770Plan\w+)\(", text))
+                self.assertTrue(not calls or name == "speaker_supervisor.c", (name, calls))
+        # The driver: no amp op, no TAS2770 plan, no amp address outside the gated executor; the
+        # generic plan executor has no amp block; every I2C write goes to the codec address.
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        for src in SOURCES:
+            text = re.sub(r"/\*.*?\*/", "", src.read_text(), flags=re.S)
+            self.assertNotIn("AA_BLOCK_AMP", text, src.name)
+            self.assertNotRegex(text, r"Tas2770Plan|AgPlan\(|AgOp\(", src.name)
+            for call in re.findall(r"AaI2cWrite\(([^;]*)\);", text):
+                if not call.startswith("_In_"):
+                    self.assertIn("Ctx->Machine->hp_codec.i2c_addr", call, src.name)
+        run = glue[glue.index("static NTSTATUS AmpRun"):]
+        run = run[:run.index("\n}\n")]
+        gate = run.index("SsAmpGate(&Ctx->Spk, Plan, &gated)")
+        self.assertIn("return STATUS_ACCESS_DENIED;", run[gate:])
+        self.assertNotRegex(run[gate + len("SsAmpGate(&Ctx->Spk, Plan, &gated)"):], r"\bPlan\b")
+        self.assertEqual(glue.count("SsAmpGate("), 1)
+        # every amp plan the glue builds is handed to AmpRun
+        for m in re.finditer(r"(SsAmpInitPlan|SsAmpPlan)\(&Ctx->Spk, \w+, &plan\)", glue):
+            line = glue[m.start():glue.index("\n", m.start())]
+            self.assertIn("AmpRun(Ctx, &plan)", line)
+        self.assertEqual(glue.count("AmpRun(Ctx, &plan)"), 2)
+        self.assertIn("..\\common\\src\\speaker_amp_gate.c", (WIN / "AppleAudio.vcxproj").read_text())
+
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
         import json
