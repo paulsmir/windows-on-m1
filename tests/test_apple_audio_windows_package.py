@@ -454,6 +454,9 @@ class AppleAudioStreamStartTests(unittest.TestCase):
         self.assertIn("AaRtChunkBytes(PacketCount, PacketSize", alloc)
         ad = (WIN / "src" / "admac.c").read_text()
         self.assertIn("S->AcxPackets == AA_RT_PACKETS)\n            AcxRtStreamNotifyPacketComplete", ad)
+        # EXP2742: a single packet's MDL describes exactly the page-rounded packet (AudioCodec sample)
+        self.assertIn("mdl = (st->AcxPackets == 1u) ? (ULONG)ROUND_TO_PAGES(st->PacketBytes) : (ULONG)b->Bytes;", circ)
+        self.assertIn("WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, mdl);", circ)
 
     def test_stream_receipt_at_every_callback(self):
         circ = (WIN / "src" / "circuit.c").read_text()

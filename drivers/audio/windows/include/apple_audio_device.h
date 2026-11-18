@@ -95,6 +95,11 @@ typedef struct _AA_STREAM_RECEIPT {
     ULONGLONG CompletedAtPause;
     ULONG AdmacErrors;
     UCHAR CodecRegs[AA_CODEC_SNAP_N];               /* render output path read back at Run (order: AaCodecSnapRegs) */
+    /* 0.1.12.7 (EXP2742: 1-packet ALLOC succeeded, then 0x800705AA before PREPARE): what ALLOC handed to ACX. */
+    ULONG MdlBytes[2];      /* RtPacketBuffer byte count per packet (0 = none) */
+    ULONG RtOffset[2];      /* RtPacketOffset per packet */
+    LONG AllocStatus;       /* first failing status inside PK_ALLOC (contiguous memory, MDL), 0 = all succeeded */
+    ULONG BufferFlags;      /* bit 0: non-cached contiguous memory, bit 1: MDL trimmed to the page-rounded packet */
 } AA_STREAM_RECEIPT;
 
 /* Jack receipt (EXP2739: an unplug that was likely not seen): JackRcpt under the service Parameters key. */

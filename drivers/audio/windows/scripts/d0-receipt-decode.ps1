@@ -61,6 +61,11 @@ foreach ($n in 'StreamRcptTx', 'StreamRcptRx') {
         ' bits=' + $f[2] + ' valid=' + $f[3] + ' align=' + $f[4] + ' sub=' + $g
     '  completedAtPause=' + [BitConverter]::ToUInt64($b, 160) + ' admacErrors=' + [BitConverter]::ToUInt32($b, 168) +
         ' codec=' + (($b[172..183] | ForEach-Object { $_.ToString('x2') }) -join ' ')
+    if ($b.Length -ge 208) {
+        '  alloc mdlBytes=' + [BitConverter]::ToUInt32($b, 184) + '/' + [BitConverter]::ToUInt32($b, 188) +
+            ' rtOffset=' + [BitConverter]::ToUInt32($b, 192) + '/' + [BitConverter]::ToUInt32($b, 196) +
+            ' allocStatus=0x' + [BitConverter]::ToUInt32($b, 200).ToString('x8') + ' flags=0x' + [BitConverter]::ToUInt32($b, 204).ToString('x')
+    }
 }
 $j = $p.JackRcpt
 if ($j) {
