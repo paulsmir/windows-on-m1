@@ -80,11 +80,11 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
             ULONGLONG length = RtlCmDecodeMemIoResource(d, NULL);
-            if (mem >= AA_MEM_COUNT)
+            if (mem >= AA_MEM_MAX)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
-            /* Fail closed on any deviation from the generated contract. */
-            if ((ULONGLONG)d->u.Memory.Start.QuadPart != ctx->Machine->mmio[mem].base ||
-                length != ctx->Machine->mmio[mem].size)
+            /* Fail closed on any deviation from the generated contract (a seventh range only as the
+             * machine's optional amp-bus role, exact base and size). */
+            if (!AaMachineMemAccept(ctx->Machine, mem, (ULONGLONG)d->u.Memory.Start.QuadPart, length))
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             ctx->Mem[mem].Physical = d->u.Memory.Start;
             ctx->Mem[mem].Length = (SIZE_T)length;
@@ -93,10 +93,11 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             irq++;
         }
     }
-    if (mem != AA_MEM_COUNT || irq != AA_IRQ_COUNT)
+    if (!AaMachineMemCountOk(ctx->Machine, mem) || irq != AA_IRQ_COUNT)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    for (i = 0; i < AA_MEM_COUNT; i++) {
+    /* Every accepted range is mapped; the optional amp bus is never accessed by this build. */
+    for (i = 0; i < mem; i++) {
         ctx->Mem[i].Virtual = (volatile UCHAR *)MmMapIoSpaceEx(ctx->Mem[i].Physical, ctx->Mem[i].Length,
                                                               PAGE_READWRITE | PAGE_NOCACHE);
         if (!ctx->Mem[i].Virtual)
@@ -129,7 +130,7 @@ VOID AaUnmapResources(_In_ PAA_DEVICE_CONTEXT Ctx)
     ULONG i;
 
     Ctx->ResourcesValid = FALSE;
-    for (i = 0; i < AA_MEM_COUNT; i++) {
+    for (i = 0; i < AA_MEM_MAX; i++) {
         if (Ctx->Mem[i].Virtual) {
             MmUnmapIoSpace((PVOID)Ctx->Mem[i].Virtual, Ctx->Mem[i].Length);
             Ctx->Mem[i].Virtual = NULL;

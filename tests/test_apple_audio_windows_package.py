@@ -372,11 +372,49 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
 
     def test_resources_are_validated_against_the_generated_contract(self):
         device = (WIN / "src" / "device.c").read_text()
-        self.assertIn("ctx->Machine->mmio[mem].base", device)
+        # Every memory descriptor is compared with the generated machine table (common
+        # AaMachineMemAccept, host-tested in apple_audio_core_test.c TestOptionalMmio).
+        self.assertIn("AaMachineMemAccept(ctx->Machine, mem,", device)
+        machine = (ROOT / "drivers" / "audio" / "common" / "src" / "apple_audio_machine.c").read_text()
+        self.assertIn("m->mmio[index].base", machine)
         self.assertIn("AaMachineFind(", device)
         self.assertIn("STATUS_DEVICE_CONFIGURATION_ERROR", device)
         hw = (WIN / "src" / "hw_exec.c").read_text()
         self.assertIn("offset + 4 > Ctx->Mem[mem].Length", hw)
+
+    def test_optional_amp_bus_range_is_mapped_never_touched(self):
+        # P1 (SPEAKER_STAGE3.md 5a): the AmpBus ACPI variant adds memory 6, the left amp's I2C bus.
+        # The driver accepts exactly six (default table) or six plus the machine's optional role,
+        # maps it, and never accesses it: no source names the role outside the speaker build.
+        # 0.1.12.10 (installed) refuses a seventh range ("mem >= AA_MEM_COUNT"), so the variant
+        # must never be paired with it.
+        device = (WIN / "src" / "device.c").read_text()
+        prep = device[device.index("NTSTATUS AaEvtPrepareHardware("):device.index("VOID AaUnmapResources(")]
+        unmap = device[device.index("VOID AaUnmapResources("):device.index("NTSTATUS AaEvtReleaseHardware(")]
+        self.assertIn("if (mem >= AA_MEM_MAX)", prep)
+        self.assertIn("!AaMachineMemAccept(ctx->Machine, mem,", prep)
+        self.assertIn("!AaMachineMemCountOk(ctx->Machine, mem)", prep)
+        self.assertNotIn("mem != AA_MEM_COUNT", prep)
+        self.assertIn("for (i = 0; i < mem; i++)", prep)    # map exactly what was accepted
+        self.assertIn("for (i = 0; i < AA_MEM_MAX; i++)", unmap)  # unmap every slot that was mapped
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        self.assertIn("#define AA_MEM_COUNT AA_MMIO_COUNT", hdr)  # required ranges unchanged
+        self.assertIn("#define AA_MEM_MAX AA_MMIO_MAX", hdr)
+        self.assertIn("AA_MMIO Mem[AA_MEM_MAX];", hdr)
+        for f in SOURCES + list((WIN / "include").glob("*.h")):
+            view = without_speaker_blocks(f.read_text())
+            self.assertNotIn("AA_MMIO_AMP_I2C", view, f.name)
+            self.assertNotRegex(view, r"(?<!AA_MMIO )Mem\[\s*(6|AA_MEM_COUNT|AA_MEM_MAX)\s*\]", f.name)  # no access
+        # Register access goes through the role switch of hw_exec.c, which has no amp-bus role.
+        hw = (WIN / "src" / "hw_exec.c").read_text()
+        roles = set(re.findall(r"mem = (AA_MMIO_\w+);", hw))
+        self.assertTrue(roles and "AA_MMIO_AMP_I2C" not in roles, roles)
+        # Common contract: six required, then the optional role (generated table order).
+        common = (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_machine.h").read_text()
+        self.assertRegex(common, r"AA_MMIO_COUNT = 6,\s*/\*[^*]*\*/\s*AA_MMIO_AMP_I2C = 6,")
+        self.assertIn("struct aa_mmio_desc mmio[AA_MMIO_MAX];", common)
+        # No version bump in this change: the package stays 0.1.12.10.
+        self.assertRegex((WIN / "AppleAudio.inf").read_text(), r"DriverVer\s*=\s*[^,]+,0\.1\.12\.10\b")
 
     def test_power_down_paths_quiesce(self):
         device = (WIN / "src" / "device.c").read_text()
