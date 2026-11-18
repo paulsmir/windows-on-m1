@@ -180,6 +180,11 @@ class J313AudioContractTests(unittest.TestCase):
         i2c3 = reg_of("i2c3")
         self.assertEqual(regs(i2c3)[0], (int(mm["codec_i2c"]["base"], 16), int(mm["codec_i2c"]["size"], 16)))
         self.assertIn("AIC_IRQ 630", i2c3)
+        i2c1 = reg_of("i2c1")  # P1 amp bus: optional role, same base/size as the DT
+        self.assertEqual(regs(i2c1)[0], (int(mm["amp_i2c"]["base"], 16), int(mm["amp_i2c"]["size"], 16)))
+        self.assertIn("AIC_IRQ 628", i2c1)
+        self.assertIn("APPLE_PINMUX(201, 1)", soc)
+        self.assertIn("APPLE_PINMUX(199, 1)", soc)
         # Board wiring: jack codec on i2c3 @0x48, amps on i2c1 @0x31 / i2c3 @0x34,
         # SDZ AP GPIO 181, amp IRQ 182, codec IRQ 183, codec reset nub GPIO 11,
         # headphone on MCA port 2, speakers on ports 0 and 1.
@@ -193,26 +198,99 @@ class J313AudioContractTests(unittest.TestCase):
         self.assertIn("cirrus,ts-inv = <%d>" % self.c["headphone"]["codec_ts_inv"], board)
         self.assertIn("clock-frequency = <900000000>", (dt / "t8103-jxxx.dtsi").read_text())
 
+    def test_amp_bus_is_an_optional_role(self):
+        # P1 (SPEAKER_STAGE3.md 5a): the left amp's I2C1 bus is an optional seventh role.  The six
+        # required ranges (MMIO_ORDER) stay what the m1n1 A1 check compares and what the default
+        # ACPI table exposes, so the installed driver (exactly six) and MUAUD004 stay valid.
+        self.assertEqual(gen.MMIO_ORDER, ["mca_cluster", "mca_switch", "admac", "nco", "codec_i2c", "dart"])
+        self.assertEqual(gen.OPTIONAL_MMIO_ORDER, ["amp_i2c"])
+        amp = self.c["mmio"]["amp_i2c"]
+        self.assertEqual((amp["adt_path"], amp["reg_index"], amp["base"], amp["size"], amp["optional"]),
+                         ("/arm-io/i2c1", 0, "0x235014000", "0x4000", "amp_bus"))
+        self.assertEqual(gen.amp_bus_amp(self.c)["addr"], "0x31")
+        self.assertEqual(gen.amp_bus_amp(self.c)["name"], "Left")
+
+        _, rendered = gen.outputs()
+        default = rendered[gen.ACPI_DIR / "J313AppleAudio.asl.inc"]
+        variant = rendered[gen.ACPI_DIR / "J313AppleAudioAmpBus.asl.inc"]
+
+        def ranges(asl):
+            return re.findall(r"0x([0-9A-F]{16}), 0x([0-9A-F]{16}), 0x0,\s+0x([0-9A-F]{16})", asl)
+
+        req = [(int(self.c["mmio"][n]["base"], 16), int(self.c["mmio"][n]["size"], 16)) for n in gen.MMIO_ORDER]
+        self.assertEqual([(int(b, 16), int(s, 16)) for b, _, s in ranges(default)], req)
+        self.assertEqual([(int(b, 16), int(s, 16)) for b, _, s in ranges(variant)], req + [(0x235014000, 0x4000)])
+        self.assertNotIn("235014000", default)
+        # Same device otherwise: HID, AMID, interrupts (no amp-bus IRQ), properties.
+        strip = lambda asl: re.sub(r"(?s)Name \(_CRS.*?\}\)\n|//[^\n]*\n", "", asl)
+        self.assertEqual(strip(default), strip(variant))
+        self.assertEqual(re.findall(r"Interrupt \(", variant), re.findall(r"Interrupt \(", default))
+        # The C table carries the optional entry after the six; the m1n1 header names it.
+        table = gen.C_TABLE.read_text()
+        self.assertIn("{0x235004000ull, 0x4000ull}, {0x235014000ull, 0x4000ull}}", table)
+        hdr = (ROOT / "drivers" / "audio" / "m1n1" / "hv_apple_audio_j313.generated.h").read_text()
+        for line in ("#define HV_APPLE_AUDIO_AMP_I2C_BASE 0x235014000ULL",
+                     "#define HV_APPLE_AUDIO_AMP_I2C_SIZE 0x4000ULL",
+                     "#define HV_APPLE_AUDIO_AMP_I2C_ADDR 0x31ULL",
+                     '#define HV_APPLE_AUDIO_AMP_I2C_ADT_PATH "/arm-io/i2c1"'):
+            self.assertIn(line, hdr)
+        self.assertNotIn("AMP_I2C_AIC", hdr)  # no route: AppleAudio polls the bus
+
+    def test_amp_bus_contract_is_validated(self):
+        def broken(mutate):
+            data = json.loads(self.path.read_text())
+            mutate(data)
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    gen.load_contract(p)
+
+        broken(lambda d: d["mmio"]["amp_i2c"].pop("optional"))                 # not marked optional
+        broken(lambda d: d["mmio"]["dart"].__setitem__("optional", "amp_bus"))  # required role marked
+        broken(lambda d: d["mmio"]["amp_i2c"].__setitem__("optional", "other"))
+        broken(lambda d: d["mmio"]["amp_i2c"].__setitem__("size", "0x1000"))   # not 16 KiB
+        broken(lambda d: d["mmio"].__setitem__("extra", dict(d["mmio"]["dart"])))
+        broken(lambda d: d["speakers"]["amps"][0].__setitem__("i2c_bus", "i2c3"))  # no amp on the bus
+        broken(lambda d: d["speakers"]["amps"][1].__setitem__("i2c_bus", "i2c1"))  # two amps on it
+        broken(lambda d: d["speakers"].__setitem__("sdz_adt_node", "/arm-io/i2c3/audio-tas5770L-spkr-r"))
+        # Without the optional role: the six-range outputs only, the C entry zero, no variant.
+        data = json.loads(self.path.read_text())
+        data["mmio"].pop("amp_i2c")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "j313-audio.json"
+            p.write_text(json.dumps(data))
+            c = gen.load_contract(p)
+        self.assertEqual(gen.render_asl(c), gen.render_asl(self.c))
+        self.assertIn("{0x235004000ull, 0x4000ull}, {0x0ull, 0x0ull}}", gen.render_c([c]))
+        self.assertNotIn("AMP_I2C", gen.render_m1n1(c))
+        with self.assertRaises(ValueError):
+            gen.render_asl(c, amp_bus=True)
+
     def test_asl_compiles(self):
         iasl = shutil.which("iasl")
         if not iasl:
             self.skipTest("iasl not installed")
-        body = (gen.ACPI_DIR / "J313AppleAudio.asl.inc").read_text()
-        dsdt = ('DefinitionBlock ("", "DSDT", 2, "TEST", "AUDIO", 1)\n{\n'
-                '    Scope (\\_SB)\n    {\n' + body + '    }\n}\n')
-        with tempfile.TemporaryDirectory() as d:
-            src = Path(d) / "dsdt.asl"
-            src.write_text(dsdt)
-            out = subprocess.run([iasl, "-p", str(Path(d) / "dsdt"), str(src)],
-                                 capture_output=True, text=True)
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            aml = (Path(d) / "dsdt.aml").read_bytes()
-        self.assertEqual(aml.count(b"APPL0006"), 1)
-        self.assertEqual(aml.count(b"j313"), 1)  # AMID machine selector
-        for name in gen.MMIO_ORDER:
-            self.assertIn(int(self.c["mmio"][name]["base"], 16).to_bytes(8, "little"), aml)
-        for name in gen.IRQ_ORDER:
-            self.assertIn(self.c["interrupts"][name]["guest_vintid"].to_bytes(4, "little"), aml)
+        for variant, roles in (("J313AppleAudio.asl.inc", gen.MMIO_ORDER),
+                               ("J313AppleAudioAmpBus.asl.inc", gen.MMIO_ORDER + gen.OPTIONAL_MMIO_ORDER)):
+            body = (gen.ACPI_DIR / variant).read_text()
+            dsdt = ('DefinitionBlock ("", "DSDT", 2, "TEST", "AUDIO", 1)\n{\n'
+                    '    Scope (\\_SB)\n    {\n' + body + '    }\n}\n')
+            with tempfile.TemporaryDirectory() as d:
+                src = Path(d) / "dsdt.asl"
+                src.write_text(dsdt)
+                out = subprocess.run([iasl, "-p", str(Path(d) / "dsdt"), str(src)],
+                                     capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                aml = (Path(d) / "dsdt.aml").read_bytes()
+            self.assertEqual(aml.count(b"APPL0006"), 1)
+            self.assertEqual(aml.count(b"j313"), 1)  # AMID machine selector
+            for name in roles:
+                self.assertIn(int(self.c["mmio"][name]["base"], 16).to_bytes(8, "little"), aml)
+            if variant == "J313AppleAudio.asl.inc":
+                self.assertNotIn((0x235014000).to_bytes(8, "little"), aml)
+            for name in gen.IRQ_ORDER:
+                self.assertIn(self.c["interrupts"][name]["guest_vintid"].to_bytes(4, "little"), aml)
 
 
 if __name__ == "__main__":
