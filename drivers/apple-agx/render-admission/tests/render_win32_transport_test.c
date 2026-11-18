@@ -1,6 +1,7 @@
 #include "render_win32_transport.h"
 
 #include <assert.h>
+#include <stddef.h>
 #include <string.h>
 
 typedef struct _TEST_COMMAND {
@@ -399,10 +400,83 @@ static void test_class_allocation_contract(void) {
       &create, sizeof(create), &description, &classId, &flags) ==
       AdmissionWin32TransportClass);
   create = make_class_allocation();
-  create.Reserved[0] = 1u;
+  create.Reserved[0] = 2u;
   assert(AdmissionWin32AllocationCreateValidate(
       &create, sizeof(create), &description, &classId, &flags) ==
       AdmissionWin32TransportClass);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 private-data revision: Reserved[0] carries the creation intent. An old
+ * UMD (word 0) is parsed exactly as before and carries no mark; the one
+ * known bit is accepted and reported; every other bit, and any use of
+ * Reserved[1], is still refused. A UMD sets the bit only when the KMD
+ * published AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE, so what an old
+ * KMD (which requires both words 0) receives is byte-for-byte the old
+ * request. Nothing in the layout depends on the pointer size. */
+static void test_allocation_intent_revision(void) {
+  ADMISSION_WIN32_ALLOCATION_CREATE create = make_class_allocation();
+  ADMISSION_WIN32_ALLOCATION_CREATE old = make_class_allocation();
+  ADMISSION_NATIVE_STAGING_ALLOCATION native;
+  ADMISSION_ALLOCATION_DESCRIPTION description;
+  APPLE_AGX_U32 classId = 0u, flags = 0u;
+  _Static_assert(sizeof(ADMISSION_WIN32_ALLOCATION_CREATE) ==
+                 24u + sizeof(ADMISSION_ALLOCATION_DESCRIPTION), "wire size");
+  _Static_assert(offsetof(ADMISSION_WIN32_ALLOCATION_CREATE, Reserved) == 16u,
+                 "intent word offset");
+  _Static_assert(ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE == 1u, "wire bit");
+  _Static_assert(ADMISSION_WIN32_ALLOCATION_INTENT_KNOWN == 1u, "known bits");
+  _Static_assert(AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE == 0x80u, "feature bit");
+  _Static_assert((AGX_WIN32_DEVICE_FEATURES_KNOWN & 0x80u) != 0u, "feature known");
+  /* old UMD + new KMD: today's request, no mark */
+  assert(AdmissionWin32AllocationCreateValidate(
+      &old, sizeof(old), &description, &classId, &flags) ==
+      AdmissionWin32TransportSuccess);
+  assert(AdmissionWin32AllocationCreateIntent(&old, sizeof(old)) == 0u);
+  /* new UMD + new KMD */
+  create.Reserved[0] = ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE;
+  assert(AdmissionWin32AllocationCreateValidate(
+      &create, sizeof(create), &description, &classId, &flags) ==
+      AdmissionWin32TransportSuccess);
+  assert(classId == AgxWin32BufferClassShader && description.Size == 0x8000ULL);
+  assert(AdmissionWin32AllocationCreateIntent(&create, sizeof(create)) ==
+         ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE);
+  /* unknown intent bits and the second word stay refused */
+  for (APPLE_AGX_U32 bad = 2u; bad != 0u; bad <<= 1) {
+    create.Reserved[0] = bad | 1u;
+    assert(AdmissionWin32AllocationCreateValidate(
+        &create, sizeof(create), &description, &classId, &flags) ==
+        AdmissionWin32TransportClass);
+  }
+  create = make_class_allocation();
+  create.Reserved[1] = 1u;
+  assert(AdmissionWin32AllocationCreateValidate(
+      &create, sizeof(create), &description, &classId, &flags) ==
+      AdmissionWin32TransportClass);
+  /* the mark exists only in the class form with the right magic */
+  create = make_class_allocation();
+  create.Reserved[0] = 1u;
+  assert(AdmissionWin32AllocationCreateIntent(&create, sizeof(create) - 1u) == 0u);
+  assert(AdmissionWin32AllocationCreateIntent(&create.Allocation,
+                                              sizeof(create.Allocation)) == 0u);
+  assert(AdmissionWin32AllocationCreateIntent((void *)0, sizeof(create)) == 0u);
+  create.Magic ^= 1u;
+  assert(AdmissionWin32AllocationCreateIntent(&create, sizeof(create)) == 0u);
+  /* the native staging form takes no pool reservation: no intent */
+  memset(&native, 0, sizeof(native));
+  native.Create = make_class_allocation();
+  native.Create.Reserved[0] = 1u;
+  assert(AdmissionWin32AllocationCreateIntent(&native, sizeof(native)) == 0u);
+  /* new UMD + old KMD: without the feature bit the UMD sends word 0 */
+  for (int replay = 0; replay < 2; ++replay) {
+    assert(AdmissionWin32AllocationIntent(0u, replay) == 0u);
+    assert(AdmissionWin32AllocationIntent(
+        AGX_WIN32_DEVICE_FEATURES_KNOWN &
+            ~AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE, replay) == 0u);
+    assert(AdmissionWin32AllocationIntent(
+        AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE, replay) ==
+        (replay ? ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE : 0u));
+  }
 }
 
 /* M2-f7 (EXP1265-C): a General-class BO is bounded by the segment it lives
@@ -772,6 +846,7 @@ int main(void) {
   test_overlapping_writable_ranges_are_rejected();
   test_context_generation_contract();
   test_class_allocation_contract();
+  test_allocation_intent_revision();
   test_general_bound_follows_the_segment();
   test_draw_role_class_and_relocation_ownership();
   test_v3_general_table_sources_are_narrowly_accepted();

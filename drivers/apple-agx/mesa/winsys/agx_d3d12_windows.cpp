@@ -216,6 +216,10 @@ struct OwnerLock {
 } // namespace
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) owner_lock_enter(owner); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) { if (owner) owner_lock_leave(owner); }
+extern "C" void AgxD3d12OwnerReplayScope(AGX_D3D12_OWNER *owner, BOOL enter) {
+  OwnerLock lock(owner);
+  if (owner) AdmissionUmdScreenReplayScope(&owner->Runtime, enter);
+}
 
 /* RC22: identify the actual CPU storage, not an environment setting. Only
  * an active mapped T13 allocation proves this pointer is cached process RAM.

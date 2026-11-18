@@ -185,6 +185,8 @@ int main(void) {
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 #define FALSE 0
+/* R1: a creation inside the replay; the real parser must accept the mark */
+#define AdmissionUmdScreenCreateIntent(device) ((void)(device), ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE)
 static unsigned heap_staging;
 static int make(unsigned Flags,unsigned ClassId,unsigned BorrowedStaging,unsigned Bytes) {
  struct {unsigned HeapStaging, DirectCpuPool;} d={heap_staging,0},*device=&d;

@@ -45,6 +45,10 @@ HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *Args, AGX_D3D12_OWNER **
 /* EXP1822: the owner's recursive lock (ExecuteCommandLists holds it across a replay). */
 void AgxD3d12OwnerLock(AGX_D3D12_OWNER *Owner);
 void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *Owner);
+/* R1 (EXP2719): the calling thread enters (TRUE) or leaves (FALSE) an
+ * ExecuteCommandLists replay; class buffers it creates in between carry the
+ * must-complete intent (AdmissionUmdScreenReplayScope). Hold AgxD3d12OwnerLock. */
+void AgxD3d12OwnerReplayScope(AGX_D3D12_OWNER *Owner, BOOL Enter);
 void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER *Owner, BOOL Begin);
 /* RC65: under the owner lock at Execute start, before the replay: GPU
  * copies of persistent heaps' dirty runs through the native upload ring. */

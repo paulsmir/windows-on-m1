@@ -7318,9 +7318,28 @@ static unsigned ReplayTimingBucket(UINT kind) {
     }
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* R1 (EXP2719): a class buffer the owner creates while this object lives is
+ * "must-complete" - the replay creates it lazily and Mesa cannot unwind a
+ * refusal (the context faults, the application loses its device). The KMD
+ * may cover such a creation from its emergency reserve. Only ReplayAndSubmit
+ * holds one: the Create DDIs stay unmarked. */
+struct ReplayCreationScope {
+    AGX_D3D12_OWNER *owner;
+    explicit ReplayCreationScope(AGX_D3D12_OWNER *o) : owner(o) { AgxD3d12OwnerReplayScope(owner, TRUE); }
+    ~ReplayCreationScope() { AgxD3d12OwnerReplayScope(owner, FALSE); }
+    ReplayCreationScope(const ReplayCreationScope &) = delete;
+    ReplayCreationScope &operator=(const ReplayCreationScope &) = delete;
+};
+#endif
 static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
 #ifndef APPLE_AGX_D3D12_NATIVE_OWNER
     (void)queue;
+#else
+    /* R1: set here, cleared by the destructor on every return path - after
+     * the replay, the submission and the pfnSetErrorCb call below. */
+    ReplayCreationScope replay_creations(queue && queue->device
+                                             ? static_cast<AGX_D3D12_OWNER *>(queue->device->owner) : nullptr);
 #endif
     UINT commands = 0;
     HRESULT hr = S_OK;

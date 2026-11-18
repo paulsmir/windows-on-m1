@@ -598,7 +598,15 @@ static NTSTATUS AdmissionCreateAllocationImpl(
      * the paging process) never fails for memory. Microsoft
      * (DxgkDdiCreateAllocation): STATUS_NO_MEMORY when memory the call needs
      * cannot be allocated; the runtime reports E_OUTOFMEMORY. */
-    if (!AdmissionMemoryPoolReserve(context, aligned)) {
+    /* R1 (EXP2719): a creation the D3D12 UMD issued inside an
+     * ExecuteCommandLists replay carries the must-complete intent; the pool
+     * may cover it from its emergency reserve when the memory floor refuses
+     * it. The intent is read from the validated private data and changes
+     * nothing else about the allocation. */
+    if (!AdmissionMemoryPoolReserveEx(context, aligned,
+            (BOOLEAN)((AdmissionWin32AllocationCreateIntent(
+                 info->pPrivateDriverData, info->PrivateDriverDataSize) &
+             ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE) != 0u))) {
       (void)AdmissionAllocationDestroy(&allocation->Object);
       ExFreePoolWithTag(allocation, ADMISSION_POOL_TAG);
       return STATUS_NO_MEMORY;

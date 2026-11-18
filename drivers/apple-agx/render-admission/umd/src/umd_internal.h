@@ -265,6 +265,13 @@ typedef struct _ADMISSION_UMD_DEVICE {
    * the D3D12 owner's owner_failure; written by the creating thread, which
    * holds that owner's lock. */
   BOOL CreateRefusalLatched;
+  /* R1 (EXP2719): the thread that is inside this device's D3D12
+   * ExecuteCommandLists replay (0: none) and its nesting depth
+   * (AdmissionUmdScreenReplayScope; the depth belongs to that thread, which
+   * holds the D3D12 owner's lock for the whole replay). A class buffer that
+   * thread creates meanwhile is "must-complete". */
+  volatile LONG ReplayThread;
+  UINT ReplayDepth;
   /* EXP1043 diagnostic: slot of the last map_va, for paging-wait attribution. */
   APPLE_AGX_U64 PagingWaitToken;
 #ifdef APPLE_AGX_GPUVA_WINSYS
@@ -439,6 +446,9 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
+/* R1: enters (TRUE) or leaves (FALSE) the D3D12 ExecuteCommandLists replay
+ * of Device on the calling thread; calls nest. */
+VOID AdmissionUmdScreenReplayScope(ADMISSION_UMD_DEVICE *Device, BOOL Enter);
 HRESULT AdmissionUmdScreenNewCanonical(ADMISSION_UMD_DEVICE *Device,
     APPLE_AGX_U32 ClassId, APPLE_AGX_U32 Flags, APPLE_AGX_U64 Bytes,
     D3DKMT_HANDLE *Allocation);

@@ -569,6 +569,38 @@ static ADMISSION_UMD_SCREEN_FENCE *AdmissionUmdScreenFenceFreeSlot(
   return NULL;
 }
 
+/* R1 (EXP2719): the must-complete mark, by mechanism. It is SET when the
+ * D3D12 owner enters ReplayAndSubmit (agx_d3d12_ddi.cpp, the
+ * ReplayCreationScope object at the top of the function) and CLEARED when
+ * that object is destroyed, on every return path, after the submission and
+ * the pfnSetErrorCb call. ExecuteCommandLists holds the owner's lock around
+ * ReplayAndSubmit, so one thread at a time is in a replay of a device. The
+ * Create DDIs never enter the scope: their refusals are a legal
+ * E_OUTOFMEMORY to the application. */
+VOID AdmissionUmdScreenReplayScope(ADMISSION_UMD_DEVICE *Device, BOOL Enter) {
+  if (Device == NULL) return;
+  if (Enter) {
+    if (Device->ReplayDepth++ == 0u)
+      (void)InterlockedExchange(&Device->ReplayThread,
+                                (LONG)GetCurrentThreadId());
+  } else if (Device->ReplayDepth != 0u && --Device->ReplayDepth == 0u) {
+    (void)InterlockedExchange(&Device->ReplayThread, 0);
+  }
+}
+
+/* R1: the intent word of a class-buffer creation issued now by this thread
+ * (render_win32_transport.h). Nonzero only for the replay thread itself - a
+ * creation another thread issues while a replay runs is not marked - and
+ * only when the KMD published the feature; otherwise the word is 0 and the
+ * request is exactly the pre-R1 one. */
+static APPLE_AGX_U32 AdmissionUmdScreenCreateIntent(
+    ADMISSION_UMD_DEVICE *Device) {
+  const LONG replay = InterlockedCompareExchange(&Device->ReplayThread, 0, 0);
+  return AdmissionWin32AllocationIntent(
+      Device->Adapter != NULL ? Device->Adapter->DeviceInfo.Features : 0u,
+      replay != 0 && replay == (LONG)GetCurrentThreadId());
+}
+
 static const AGX_WIN32_BUFFER_CLASS_INFO *AdmissionUmdScreenClass(
     const ADMISSION_UMD_DEVICE *Device, APPLE_AGX_U32 ClassId) {
   APPLE_AGX_U32 index;
@@ -1002,7 +1034,8 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   description.Bytes = sizeof(description);
   description.ClassId = ClassId;
   description.Flags = Flags;
-
+  /* R1: must-complete while this thread replays ExecuteCommandLists. */
+  description.Reserved[0] = AdmissionUmdScreenCreateIntent(device);
 
   ZeroMemory(&allocationInfo, sizeof(allocationInfo));
   allocationInfo.pPrivateDriverData = &description;
@@ -1053,6 +1086,8 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
           &nativeSlice, &nativeAddress, &nativeToken)) {
       nativeDescription.Create = description;
       nativeDescription.Create.Version = ADMISSION_WIN32_ALLOCATION_VERSION_NATIVE;
+      /* R1: native staging takes no pool reservation and carries no intent. */
+      nativeDescription.Create.Reserved[0] = 0u;
       nativeDescription.Create.Bytes = sizeof(nativeDescription);
       nativeDescription.Create.Allocation = stagingDescription;
       nativeDescription.Create.Allocation.Width = nativeSlice.Bytes;
@@ -1269,6 +1304,8 @@ HRESULT AdmissionUmdScreenNewCanonical(ADMISSION_UMD_DEVICE *Device,
   description.Allocation.CpuVisible = 0u;
   description.Bytes = sizeof(description);
   description.ClassId = ClassId;
+  /* R1: as AdmissionUmdScreenCreateClassBufferImpl. */
+  description.Reserved[0] = AdmissionUmdScreenCreateIntent(Device);
   description.Flags = Flags;
   ZeroMemory(&allocationInfo, sizeof(allocationInfo));
   allocationInfo.pPrivateDriverData = &description;

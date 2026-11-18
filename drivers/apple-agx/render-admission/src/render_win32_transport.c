@@ -28,6 +28,17 @@ ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
       ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES);
 }
 
+APPLE_AGX_U32 AdmissionWin32AllocationCreateIntent(
+    const void *PrivateData, APPLE_AGX_U32 PrivateDataBytes) {
+  const ADMISSION_WIN32_ALLOCATION_CREATE *create =
+      (const ADMISSION_WIN32_ALLOCATION_CREATE *)PrivateData;
+  if (PrivateData == ADMISSION_WIN32_NULL ||
+      PrivateDataBytes != sizeof(*create) ||
+      create->Magic != ADMISSION_WIN32_ALLOCATION_MAGIC)
+    return 0u;
+  return create->Reserved[0] & ADMISSION_WIN32_ALLOCATION_INTENT_KNOWN;
+}
+
 ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidateEx(
     const void *PrivateData, APPLE_AGX_U32 PrivateDataBytes,
     ADMISSION_ALLOCATION_DESCRIPTION *Description,
@@ -47,6 +58,8 @@ ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidateEx(
         (const ADMISSION_NATIVE_STAGING_ALLOCATION *)PrivateData;
     if (create->Version != ADMISSION_WIN32_ALLOCATION_VERSION_NATIVE ||
         create->Bytes != sizeof(*native) || !native->Token ||
+        /* R1: a native staging BO takes no pool reservation; no intent. */
+        create->Reserved[0] != 0u ||
         (create->Flags & AppleAgxWin32BufferShareable) ||
         (native->Offset & 65535ULL) ||
         native->Offset >= ADMISSION_NATIVE_STAGING_MAX_BYTES ||
@@ -68,7 +81,9 @@ ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidateEx(
         create->Magic != ADMISSION_WIN32_ALLOCATION_MAGIC ||
         (create->Version != ADMISSION_WIN32_ALLOCATION_VERSION &&
          create->Version != ADMISSION_WIN32_ALLOCATION_VERSION_LOCAL) ||
-        create->Bytes != sizeof(*create) || create->Reserved[0] != 0u ||
+        create->Bytes != sizeof(*create) ||
+        /* R1: the intent word; unknown bits and the second word stay 0. */
+        (create->Reserved[0] & ~ADMISSION_WIN32_ALLOCATION_INTENT_KNOWN) != 0u ||
         create->Reserved[1] != 0u ||
         create->ClassId < AgxWin32BufferClassGeneral ||
         create->ClassId > AgxWin32BufferClassEncoder ||

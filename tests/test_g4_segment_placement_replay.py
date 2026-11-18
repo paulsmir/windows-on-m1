@@ -99,8 +99,17 @@ static int AdmissionMemoryPoolView(const ADMISSION_CONTEXT *context,
 /* M2-f5: pool_windows.c reserves a segment-3 allocation's pages. */
 static int replay_reserve_fail;
 static ULONGLONG replay_reserved;
-static int AdmissionMemoryPoolReserve(ADMISSION_CONTEXT *context, ULONGLONG bytes) {
+/* R1: the must-complete intent of the private data reaches the pool. */
+static unsigned replay_intent, replay_must_complete;
+static unsigned AdmissionWin32AllocationCreateIntent(const void *data, unsigned bytes) {
+  assert(data != NULL && bytes != 0);
+  return replay_intent;
+}
+#define ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE 1u
+static int AdmissionMemoryPoolReserveEx(ADMISSION_CONTEXT *context, ULONGLONG bytes,
+                                        int must_complete) {
   (void)context;
+  replay_must_complete = (unsigned)must_complete;
   if (replay_reserve_fail) return 0;
   replay_reserved += bytes;
   return 1;
@@ -305,6 +314,23 @@ int main(void) {
   assert(replay_reserved == 0x10000u &&
          ((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->PoolReserved == 0x10000u);
   ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+  /* R1: an unmarked creation reserves unmarked; the intent bit (and only bit
+   * 0 of the word) marks the reservation; nothing else of the answer moves. */
+  assert(replay_must_complete == 0);
+  for (unsigned intent = 1; intent <= 2; ++intent) {
+    DXGK_ALLOCATIONINFO plain = info;
+    replay_intent = intent; replay_reserved = 0;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &native;
+    info.PrivateDriverDataSize = sizeof(native);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(replay_must_complete == (intent & 1u) && replay_reserved == 0x10000u);
+    assert(info.PreferredSegment.SegmentId0 == plain.PreferredSegment.SegmentId0 &&
+           info.SupportedReadSegmentSet == plain.SupportedReadSegmentSet &&
+           info.SupportedWriteSegmentSet == plain.SupportedWriteSegmentSet);
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+  }
+  replay_intent = 0; replay_reserved = 0x10000u;
   /* ... and a refused reservation is STATUS_NO_MEMORY from CreateAllocation,
    * never a later paging failure. */
   replay_reserve_fail = 1;

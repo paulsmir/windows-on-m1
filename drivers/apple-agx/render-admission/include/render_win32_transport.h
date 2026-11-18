@@ -24,15 +24,46 @@
 #define ADMISSION_WIN32_ALLOCATION_STAGING_CPUVISIBLE 2u
 #define ADMISSION_WIN32_ALLOCATION_FORMAT_A8 28u
 
+/* R1 (EXP2719) revision of the class-buffer private data. Version above is
+ * not a layout revision: it names the storage kind (1 CPU-visible, 2
+ * GPU-local, 3 native staging) and the KMD matches it exactly, so it cannot
+ * be bumped for a new field. The revision is the first reserved word
+ * instead: Reserved[0] carries ADMISSION_WIN32_ALLOCATION_INTENT_* bits, and
+ * the KMD announces that it accepts them with
+ * AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE.
+ *   old UMD, new KMD: the word is 0 -> parsed as before, no mark.
+ *   new UMD, old KMD: the feature is absent -> the UMD sends 0
+ *     (AdmissionWin32AllocationIntent), the request is byte-for-byte the old
+ *     one. (An old KMD refuses any nonzero word.)
+ * Reserved[1] stays 0, and the native staging form (Version 3, which takes
+ * no pool reservation) keeps both words 0. (The qualification-only R105 request keeps its own
+ * meaning of both words, selected by ADMISSION_R105_MAGIC in Reserved[0].)
+ * MUST_COMPLETE: the D3D12 UMD issued this creation inside an
+ * ExecuteCommandLists replay; the pool may cover it from its emergency
+ * reserve when the memory floor refuses it (render_pool_slab.h). */
+#define ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE 0x1u
+#define ADMISSION_WIN32_ALLOCATION_INTENT_KNOWN \
+  ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE
+
+/* Fixed-width fields only: identical for ARM64, x64 and WOW64 x86 UMDs. */
 typedef struct _ADMISSION_WIN32_ALLOCATION_CREATE {
   APPLE_AGX_U32 Magic;
   APPLE_AGX_U16 Version;
   APPLE_AGX_U16 Bytes;
   APPLE_AGX_U32 ClassId;
   APPLE_AGX_U32 Flags;
-  APPLE_AGX_U32 Reserved[2];
+  APPLE_AGX_U32 Reserved[2]; /* [0]: ADMISSION_WIN32_ALLOCATION_INTENT_* */
   ADMISSION_ALLOCATION_DESCRIPTION Allocation;
 } ADMISSION_WIN32_ALLOCATION_CREATE;
+
+/* UMD side: the intent word of a creation. InReplay: issued by the thread
+ * that is inside the D3D12 owner's ExecuteCommandLists replay. */
+static __inline APPLE_AGX_U32 AdmissionWin32AllocationIntent(
+    APPLE_AGX_U32 DeviceFeatures, int InReplay) {
+  return InReplay &&
+         (DeviceFeatures & AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE) != 0u
+      ? ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE : 0u;
+}
 
 /* Fixed-width buffered wire ABI, identical for ARM64/x64/WOW64. */
 typedef struct _ADMISSION_NATIVE_STAGING_REQUEST {
@@ -101,6 +132,12 @@ ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
 /* M2-f7: as above, but a General-class BO may be as large as
  * MaximumGeneralBytes (the segment it is placed in) when that exceeds the
  * legacy bound. Shader and encoder BOs keep the legacy bound. */
+/* R1: the known ADMISSION_WIN32_ALLOCATION_INTENT_* bits of class-buffer
+ * private data that AdmissionWin32AllocationCreateValidate[Ex] accepted; 0
+ * for the bare description form, the native staging form (which must carry
+ * none), a wrong size or a wrong magic. */
+APPLE_AGX_U32 AdmissionWin32AllocationCreateIntent(
+    const void *PrivateData, APPLE_AGX_U32 PrivateDataBytes);
 ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidateEx(
     const void *PrivateData, APPLE_AGX_U32 PrivateDataBytes,
     ADMISSION_ALLOCATION_DESCRIPTION *Description,

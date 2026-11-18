@@ -74,12 +74,17 @@ static ADMISSION_UMD_SCREEN_BUFFER *AdmissionUmdScreenFreeSlot(ADMISSION_UMD_DEV
 static void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,size_t){}
 static unsigned allocs,frees,private_allocs,refusals;
 static bool fail_allocate,fail_private,fail_release;
+// R1: the intent word the screen computes (executed in test_r1_must_complete_mark)
+static APPLE_AGX_U32 create_intent,seen_intent;
+static APPLE_AGX_U32 AdmissionUmdScreenCreateIntent(ADMISSION_UMD_DEVICE*){return create_intent;}
 static ADMISSION_ALLOCATION_DESCRIPTION parsed;
 static HRESULT allocate(void*,D3DDDICB_ALLOCATE *r) {
  ++allocs;assert(r->NumAllocations==1);
  UINT cls,flags;
  assert(AdmissionWin32AllocationCreateValidateEx(r->pAllocationInfo->pPrivateDriverData,
      r->pAllocationInfo->PrivateDriverDataSize,&parsed,&cls,&flags,256ull<<20)==AdmissionWin32TransportSuccess);
+ seen_intent=AdmissionWin32AllocationCreateIntent(r->pAllocationInfo->pPrivateDriverData,
+     r->pAllocationInfo->PrivateDriverDataSize);
  r->pAllocationInfo->hAllocation=42;return fail_allocate?E_OUTOFMEMORY:S_OK;
 }
 static HRESULT deallocate(void*,D3DDDICB_DEALLOCATE *r){++frees;assert(r->NumAllocations==1 && *r->HandleList==42);return fail_release?E_FAIL:S_OK;}
@@ -120,6 +125,16 @@ int main() {
   // R3: only a clean out-of-memory refusal (handle given back) is latched
   assert(bool(d.CreateRefusalLatched)==!retained);
  }
+ // R1: the must-complete intent travels in the private data of exactly the
+ // creation issued inside the replay, and the real parser accepts it.
+ d={};d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.KernelCallbacks=&cb;
+ fail_allocate=false;fail_private=false;fail_release=false;
+ for(unsigned kind=0;kind<2;++kind) for(APPLE_AGX_U32 intent=0;intent<2;++intent) {
+  d.ScreenBuffers[0]={};create_intent=intent;seen_intent=99;
+  assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,kind?32ull<<20:65536,65536,kind?0x2cu:0xfu,&token,0));
+  assert(seen_intent==intent);
+ }
+ create_intent=0;
  // R3: the next successful creation replaces the latch
  d={};d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.KernelCallbacks=&cb;
  fail_allocate=true;fail_release=false;

@@ -80,9 +80,13 @@ int main() {
   * KMD decoder above must admit every request without an ordinary fallback. */
  d.ScreenBuffers[0]={};
  assert(AdmissionUmdRingInit(&arena,sizeof(native_memory)));
+ /* R1: a native staging request issued inside the replay carries no intent
+  * (the real decoder refuses one there): it takes no pool reservation. */
+ create_intent=1;
  for(unsigned bytes : {16384u, 32768u, 81920u}) {
-  d.ScreenBuffers[0]={};memset(native_memory,0xcc,sizeof(native_memory));
+  d.ScreenBuffers[0]={};memset(native_memory,0xcc,sizeof(native_memory));seen_intent=99;
   assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,bytes,65536,15,&token,0));
+  assert(seen_intent==0);
   unsigned extent=bytes==81920u ? 131072u : 65536u;
   assert(s.NativeStagingAddress && !s.PrivateStaging && s.Bytes==bytes);
   assert(parsed.Size==extent && arena.Used==extent);
@@ -90,6 +94,7 @@ int main() {
   assert(native_memory[extent]==0xcc);
   assert(AdmissionUmdRingReleaseOwned(&arena,s.NativeStagingTicket,0,0));
  }
+ create_intent=0;
  /* RC66: native space is free, yet a Shader-class BO (CPU writes its
   * binary once) keeps write-watched private staging: no reservation. */
  d.ScreenBuffers[0]={};private_allocs=0;fallback_count=reserve_calls=class_receipts=0;

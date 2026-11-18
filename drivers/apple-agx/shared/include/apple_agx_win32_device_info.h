@@ -85,11 +85,21 @@ typedef enum _AGX_WIN32_BUFFER_FLAGS {
  * The D3D11 UMD then reports the kernel's factors in the DXGI group caps:
  * MaxStretchFactor 2.0, MaxShrinkFactor 0.5 (agx_dxgi_mpo.h). */
 #define AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH 0x40u
+/* R1 (EXP2719): the KMD's segment-3 pool runs with the emergency reserve
+ * (render_pool_slab.h) and its allocation parser accepts
+ * ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE in the class-buffer private
+ * data (render_win32_transport.h). Only then does a UMD send that bit: a KMD
+ * without this feature requires the word to be 0 and would refuse the
+ * creation. Published while the demand pool runs and REG_DWORD
+ * Wom1PoolMustCompleteReserve is not 0. As for every bit here, a UMD that
+ * does not know it refuses the device info (AgxWin32DeviceInfoValid). */
+#define AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE 0x80u
 #define AGX_WIN32_DEVICE_FEATURES_KNOWN \
   (AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS | AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE | \
    AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT | \
    AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE | AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD | \
-   AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES | AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH)
+   AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES | AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH | \
+   AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE)
 
 typedef struct _AGX_WIN32_BUFFER_CLASS_INFO {
   APPLE_AGX_U32 ClassId;
