@@ -540,7 +540,10 @@ class AudioA0InventoryTests(unittest.TestCase):
         # Entries are string literals or generated-header macros (P1: HV_APPLE_AUDIO_AMP_I2C_ADT_PATH).
         hdr = (src.parent / "hv_apple_audio_j313.generated.h").read_text()
         macros = dict(re.findall(r'#define (HV_APPLE_AUDIO_\w+) "([^"]+)"', hdr))
-        entries = re.findall(r'"([^"]+)"|\b(HV_APPLE_AUDIO_\w+)\b', block.split("{", 1)[1])
+        # (#ifdef lines dropped: the amp-bus entry exists only in the APPLE_AUDIO_AMP_BUS build, and
+        # A0 proves every path any audio build may power)
+        body = "\n".join(l for l in block.split("{", 1)[1].splitlines() if not l.lstrip().startswith("#"))
+        entries = re.findall(r'"([^"]+)"|\b(HV_APPLE_AUDIO_\w+)\b', body)
         self.assertEqual([s or macros[m] for s, m in entries], list(a0.POWER_PATHS))
 
     def test_synthetic_guard_page_has_no_adt_row(self):
