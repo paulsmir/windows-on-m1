@@ -88,7 +88,7 @@ Order in the boot (after suite and warm-up, quiet-guest gate before each block):
 |---|---|---|
 | A. gather probe (OPTWING1 rows of the EXP2393 probe, pool segment, GM binding form) | 0, P, P, 0, E | G1u / G1du / G1cu at 1, 4, 16, 64 MB; C1; T1; S1 (arithmetic control); GPU P6 share from Wom1GpuPerf around each arm |
 | B. GM HD windowed 100k `-temporal 0` PERF | w, 0, P, P, 0, E | fps_frames (`agx_gm_perf.py summary --skip 10 --window 60`), compare = paired blocks |
-| C. GM traced PERF (`Wom1JobDiagnostics=1`, same boot) | 0, P | firmware compute work C0/C2/C4/C6 and R5 3D per frame (nb.py) |
+| C. GM traced PERF (`Wom1JobDiagnostics=1`, same boot) | 0, P | firmware compute work C0/C2/C4/C6 and R5 3D per frame (nb.py) ; in the 0 arm one KMD receipt snapshot mid-run (about 40 s in, the `mid` form of EXP2339) for the hot job ring (lever 3 sizing, see GPU-PARITY-LEVERS section 2.3) |
 | D. GM FULL | 0, P | Score, `-times` |
 | E. perf gate | standard | post-exp-gate (GM, CS warm r2/r3) - also the first FULL-profile reading of the bench standard |
 

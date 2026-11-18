@@ -89,8 +89,8 @@ Preregistration: GPU-PARITY-DRAMFAST1-PREREG.md.
 - Interrupt completion does not shorten detect (EXP2273: firmware/hypervisor notification latency).
   Requeue is in (+1.05 %, EXP2316). Render pairs (K1) are a condition of the 0x116 hang and stay off.
 - Lever: the KMD keeps at most two jobs in the firmware; macOS and Asahi queue the frame's jobs ahead. Effort XL.
-  No design note exists. Not preparable as "one switch"; needs per-job kick stamps first (class D) to size the
-  parts.
+  No design note exists. Not preparable as "one switch". Sizing first, from the existing hot job ring
+  (`Wom1JobTiming971Hot`) with one mid-run snapshot during GravityMark; no new receipt is needed (section 4).
 
 ### 2.4 Cross-frame lead (N4c)
 
@@ -137,7 +137,7 @@ foreground and _CPC scale for CS placement.
 | Current FULL score and FHD score on the bench standard | one FULL-profile boot of pkg/next 04fe217c2 with HD and FHD FULL pairs (rides in the DRAMFAST-1 boot for HD) |
 | Scene-aligned per-job partition on two planes over the whole run | one traced FULL arm (`Wom1JobDiagnostics=1`, `-times`) on the two-plane line |
 | Per-client SLC dataset (DSID) assignment and SGX+0xd06030 gating state against macOS | one m1n1 read receipt of SGX+0xd06030 on our side; the macOS side needs a live read under macOS (deferred by the operator) |
-| Size of launch, kick and firmware start inside the 0.45 + R5/R7 gaps | per-job kick stamps in the job receipt (class D package change), one traced arm |
+| Size of launch, kick and firmware start inside the 0.45 + R5/R7 gaps | NO package change needed (correction 2026-11-18): the stamps exist in the 64-slot `Wom1JobTiming971Hot` ring (worker pickup, build, kick, firmware progress, completion, notify; `tools/agx_gpu_frame_breakdown.py --kmd-timing`). Missing is only a snapshot taken mid-run during GravityMark on the two-plane line: the recorded ones are post-run or of other scenes (EXP2366 post-f0a: 60 slots, DWM-only tail; kick to firmware progress median 255 us, completion to next kick 202 us - not GM values). One mid-run snapshot in a traced arm = 8 GM frames; added to block C of DRAMFAST-1 |
 | Cost of N4c tracking and its allowed-pair rate | one shadow boot of v4 (no K1) |
 | What a macOS reference for Counter-Strike is | a decision, not a measurement: the HL1 engine is a 32-bit Windows OpenGL title here; a native macOS build cannot run on macOS 15 (my reading, not verified on the machine). Options: accept "no reference, track against our own unparked figure 56.7", or pick a different cross-platform OpenGL/Direct3D title for the second parity benchmark |
 | Idle-power cost of unparked P cores / of DRAM fast held under GPU load | SMC power receipts (PSTR) over a 10-minute settled idle and a GM run, both policies; needs the AppleSmc receipts of the power line |
