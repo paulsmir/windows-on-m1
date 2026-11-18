@@ -58,7 +58,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
 struct ADMISSION_UMD_DEVICE {
  UINT Magic;CB *KernelCallbacks;struct {void *handle;} RuntimeDevice;
  int ScreenBufferLock;BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool;
- BOOL CreateRefusalLatched; /* R3 */
+ BOOL CreateRefusalSticky; /* R3b */
  APPLE_AGX_U64 NextScreenToken,NextScreenSerial;
  HRESULT LastScreenError;ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4];
 };
@@ -122,8 +122,9 @@ int main() {
   assert(!token && allocs==1 && frees==1 && refusals==1 && !private_allocs);
   assert(bool(d.ScreenBuffers[0].KernelAllocation)==bool(retained));
   assert(bool(d.DrawTerminal)==bool(retained));
-  // R3: only a clean out-of-memory refusal (handle given back) is latched
-  assert(bool(d.CreateRefusalLatched)==!retained);
+  // R3: only a clean out-of-memory refusal (handle given back) sets it
+  assert(bool(d.CreateRefusalSticky)==!retained);
+  d.CreateRefusalSticky=FALSE;
  }
  // R1: the must-complete intent travels in the private data of exactly the
  // creation issued inside the replay, and the real parser accepts it.
@@ -135,12 +136,18 @@ int main() {
   assert(seen_intent==intent);
  }
  create_intent=0;
- // R3: the next successful creation replaces the latch
+ // R3b (EXP2733 A2): the indication is sticky - successful creations after
+ // the refusal leave it set (only the D3D12 owner clears it)
  d={};d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.KernelCallbacks=&cb;
  fail_allocate=true;fail_release=false;
- assert(!AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && d.CreateRefusalLatched);
+ assert(!AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && d.CreateRefusalSticky);
  fail_allocate=false;fail_private=false;
- assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && !d.CreateRefusalLatched);
+ assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && d.CreateRefusalSticky);
+ d.ScreenBuffers[1]={};
+ assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && d.CreateRefusalSticky);
+ // a success with no refusal before it sets nothing
+ d.CreateRefusalSticky=FALSE;
+ assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && !d.CreateRefusalSticky);
 }
 '''
 

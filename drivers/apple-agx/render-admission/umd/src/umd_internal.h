@@ -259,12 +259,13 @@ typedef struct _ADMISSION_UMD_DEVICE {
   BOOL DrawTerminal;
   UINT CpuAccessSnapshots; /* bit 0 failure, bit 1 device teardown */
   UINT MemoryRefusalSnapshots; /* first four allocation refusals, under ScreenBufferLock */
-  /* R3 (EXP2719): the last class-buffer creation was refused with
-   * E_OUTOFMEMORY and left no handle behind (AdmissionUmdScreenNoteCreate).
-   * Unlike LastScreenError, no other screen operation rewrites it. Read by
-   * the D3D12 owner's owner_failure; written by the creating thread, which
-   * holds that owner's lock. */
-  BOOL CreateRefusalLatched;
+  /* R3 (EXP2719) / R3b (EXP2733): a class-buffer creation was refused with
+   * E_OUTOFMEMORY and left no handle behind. Sticky: set by that refusal,
+   * never cleared by a later creation outcome; only the D3D12 owner clears
+   * it (its outermost lock entry on a context that is not faulted, and a
+   * non-faulted hang in submit_owner). Read by the owner's owner_note_fault;
+   * written by the creating thread, which holds that owner's lock. */
+  BOOL CreateRefusalSticky;
   /* R1 (EXP2719): the thread that is inside this device's D3D12
    * ExecuteCommandLists replay (0: none) and its nesting depth
    * (AdmissionUmdScreenReplayScope; the depth belongs to that thread, which

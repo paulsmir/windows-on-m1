@@ -184,18 +184,46 @@ struct AGX_D3D12_OWNER {
   CRITICAL_SECTION Lock;
   /* R3: recursion depth of Lock, counted by its holder (owner_lock_enter). */
   UINT LockDepth;
+  /* R3b (EXP2733): why the context faulted, written once by owner_note_fault
+   * when an owner boundary first sees the context faulted, never changed
+   * afterwards (a faulted context is never revived; the owner is created
+   * zeroed and owns exactly one context). */
+  UINT FaultCause;
 };
+/* R3b: values of AGX_D3D12_OWNER::FaultCause */
+#define AGX_D3D12_FAULT_CAUSE_UNSEEN 0u           /* not seen faulted yet */
+#define AGX_D3D12_FAULT_CAUSE_OTHER 1u
+#define AGX_D3D12_FAULT_CAUSE_CREATION_REFUSAL 2u
+/* R3b (EXP2733 A2): the cause of the fault is recorded once, by the first
+ * owner boundary that sees the context faulted: the outermost lock entry and
+ * leave, and owner_failure. Mesa's first-fault hook (owner_first_fault) is not
+ * used: it is process-global, receives the pipe_context and not the owner,
+ * and the direct any_faults writers (agx_win32_asahi_scene.c, the projected
+ * Mesa bodies) bypass it. Because the fault flag is set only in the thread
+ * that holds this owner's lock (D5 below), the outermost leave of the entry
+ * in which the context faulted is reached before any other entry can create
+ * (and so refuse) anything; the cause therefore names that entry. */
+static void owner_note_fault(AGX_D3D12_OWNER *owner) {
+  if (owner->FaultCause != AGX_D3D12_FAULT_CAUSE_UNSEEN || !owner->Context ||
+      !AgxWin32AsahiContextFaulted(owner->Context))
+    return;
+  owner->FaultCause = owner->Runtime.CreateRefusalSticky
+                          ? AGX_D3D12_FAULT_CAUSE_CREATION_REFUSAL
+                          : AGX_D3D12_FAULT_CAUSE_OTHER;
+}
 /* R3 (EXP2719): every acquisition of the owner lock. The outermost one (a DDI
  * entry, or ExecuteCommandLists for a whole replay) that finds the context
- * not faulted drops Runtime.CreateRefusalLatched: whatever creation was
+ * not faulted drops Runtime.CreateRefusalSticky: whatever creation was
  * refused before, the caller got its error and the context survived, so that
- * refusal cannot be the cause of a fault that happens later. Together with
- * the screen layer (the latch always holds the LAST creation outcome) the
- * latch that owner_failure reads therefore names a refusal that happened
- * inside the outermost call during which the context faulted, with no
- * successful creation after it. What it cannot exclude: within one such call
- * (one replay) Mesa tolerates a refused creation without faulting and then
- * faults for another reason before creating anything else.
+ * refusal cannot be the cause of a fault that happens later. R3b: inside one
+ * outermost entry the indication is sticky (the screen layer sets it on a
+ * clean out-of-memory refusal and no later creation outcome clears it), so
+ * a refusal followed by successful creations and then the fault (EXP2733 A2:
+ * a refused shader executable, the blitter's shader and a stream upload
+ * created, the draw guard faults) still names the refusal. Accepted
+ * residual: a clean refusal that Mesa tolerated or that was retried
+ * successfully, followed by an unrelated context fault in the same outermost
+ * owner entry, is labelled DRIVER_INTERNAL_ERROR.
  * D5: no asynchronous fault setter exists - the flag is written only by
  * pipe-context code in the calling thread (AgxWin32AsahiMarkBatchFault and
  * the projected Mesa bodies), every owner entry that reaches the context
@@ -203,11 +231,13 @@ struct AGX_D3D12_OWNER {
  * become faulted between two owner calls. */
 static void owner_lock_enter(AGX_D3D12_OWNER *owner) {
   EnterCriticalSection(&owner->Lock);
-  if (owner->LockDepth++ == 0u && owner->Context && !AgxWin32AsahiContextFaulted(owner->Context))
-    owner->Runtime.CreateRefusalLatched = FALSE;
+  if (owner->LockDepth++ == 0u && owner->Context) {
+    if (AgxWin32AsahiContextFaulted(owner->Context)) owner_note_fault(owner);
+    else owner->Runtime.CreateRefusalSticky = FALSE;
+  }
 }
 static void owner_lock_leave(AGX_D3D12_OWNER *owner) {
-  --owner->LockDepth;
+  if (--owner->LockDepth == 0u) owner_note_fault(owner); /* R3b */
   LeaveCriticalSection(&owner->Lock);
 }
 namespace {
@@ -346,19 +376,23 @@ static BOOL collect_presentations(AGX_D3D12_OWNER *owner) {
 
 /* The GPUVA transport returns bool to Mesa, but retains the callback cause.
  * Accepted work with uncertain completion is never a recoverable OOM.
- * R3 (EXP2719): a context fault (fallback DEVICE_HUNG) whose cause is a clean
- * out-of-memory creation refusal - a buffer the replay creates lazily was
- * refused and nothing was retained (Runtime.CreateRefusalLatched, staleness
- * rules at owner_lock_enter; DrawTerminal clear) - is the driver's failure:
- * DXGI_ERROR_DRIVER_INTERNAL_ERROR, never DEVICE_HUNG ("badly formed
- * commands sent by the application"). The device is lost either way; only
- * the reason becomes truthful. The GPUVA mappings above it are unchanged. */
+ * R3 (EXP2719) / R3b (EXP2733): a faulted context whose recorded cause
+ * (FaultCause, owner_note_fault) is a clean out-of-memory creation refusal -
+ * a buffer created lazily in the entry that faulted was refused and nothing
+ * was retained (DrawTerminal clear) - is the driver's failure:
+ * DXGI_ERROR_DRIVER_INTERNAL_ERROR for every fallback (DEVICE_HUNG from the
+ * fault checks, E_FAIL from the present flush), never DEVICE_HUNG ("badly
+ * formed commands sent by the application"). The device is lost either way;
+ * only the reason becomes truthful. A context that is not faulted, or whose
+ * fault had another cause, keeps the fallback. The GPUVA mappings above it
+ * are unchanged. */
 static HRESULT owner_failure(AGX_D3D12_OWNER *owner, HRESULT fallback) {
   const HRESULT cause = owner->Runtime.GpuvaFailure;
   if (cause == E_OUTOFMEMORY && owner->Runtime.DrawTerminal)
     return DXGI_ERROR_DEVICE_HUNG;
   if (FAILED(cause)) return cause;
-  if (fallback == DXGI_ERROR_DEVICE_HUNG && owner->Runtime.CreateRefusalLatched &&
+  owner_note_fault(owner);
+  if (owner->FaultCause == AGX_D3D12_FAULT_CAUSE_CREATION_REFUSAL &&
       !owner->Runtime.DrawTerminal)
     return DXGI_ERROR_DRIVER_INTERNAL_ERROR;
   return fallback;
@@ -6450,7 +6484,7 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   /* R3: a submission that did not retire on a context that is not faulted
    * is a hang, whatever creation was refused earlier in this call. */
   const bool context_fault = faulted || AgxWin32AsahiContextFaulted(owner->Context);
-  if (!context_fault) owner->Runtime.CreateRefusalLatched = FALSE;
+  if (!context_fault) owner->Runtime.CreateRefusalSticky = FALSE;
   const HRESULT hr = retired && !context_fault
                          ? S_OK : owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
 #ifdef APPLE_AGX_GPUVA_WINSYS
