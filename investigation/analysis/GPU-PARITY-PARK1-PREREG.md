@@ -58,10 +58,18 @@ before each GravityMark start, INVALID on a ReserveFailures increase) and the qu
 could leave behind. One condition: the "before" runs of this block are taken AFTER the probe rows too, in the
 same state, not borrowed from an earlier boot.
 
-Order: census -> BEFORE: CS gate (warm, r2, r3), GM HD PERF x2, GM FULL x1 -> set100 + read back -> one
-minute idle sample -> AFTER: CS gate (warm, r2, r3), GM HD PERF x2, GM FULL x1 -> spinner arm P7 (GM HD PERF
-with `agx_pcore_spin.ps1 -Affinity 0x80`) -> settled-idle sample (5 minutes, nothing running) -> decision
-step below. Per run: P-fast share (fp2-sample fingerprint), Parking Status of processors 4-7, m1n1 CPPC lines
+Design A-B-A (architect 2026-11-18): GravityMark's level drifts by about 2 % over a long boot (8372/8381 early
+against 8199/8162 later in the EXP2719 boot), which is the size of the effects measured here, and a plain
+before/after puts "after" later in the boot. So the setting is restored and the parked state measured again.
+
+Order: census -> A1 (parked): CS gate (warm, r2, r3), GM HD PERF x2, GM FULL x1 -> set100 + read back -> one
+minute idle sample -> B (unparked): CS gate (warm, r2, r3), GM HD PERF x2, GM FULL x1, spinner arm P7 (GM HD
+PERF with `agx_pcore_spin.ps1 -Affinity 0x80`), settled-idle sample (5 minutes, nothing running) -> restore
+with the byte-compare gate -> one minute idle sample -> A2 (parked again): CS gate (warm, r2, r3), GM HD PERF
+x2 (FULL only if time allows) -> decision step below. Every result line carries the boot age at the start of
+the run; every FULL has the Wom1GpuPerf pre/post snapshot, the pool receipt and the census.
+The effect is B against the MEAN of A1 and A2, per measurement. If A1 and A2 differ from each other by more
+than the claimed effect, the block is INCONCLUSIVE for that measurement. Per run: P-fast share (fp2-sample fingerprint), Parking Status of processors 4-7, m1n1 CPPC lines
 (P state, dram_fast), Available MBytes at start, ReserveFailures delta.
 
 ## Expected, with the reason
@@ -78,8 +86,9 @@ step below. Per run: P-fast share (fp2-sample fingerprint), Parking Status of pr
 
 ## Verdict rules
 
-- CONFIRMED for CS: both warm repeats after >= +6 % over both before.
-- GravityMark NO REGRESSION: PERF mean after >= before - 2 %, FULL >= 8173 (stop line of the band).
+- CONFIRMED for CS: both warm repeats of B >= +6 % over the mean of A1 and A2, and A1 against A2 within 3 %.
+- GravityMark NO REGRESSION: PERF mean of B >= mean(A1, A2) - 2 %; FULL of B >= FULL of A1 - 2 % at comparable
+  boot age (a FULL comparison is valid only inside this A-B-A or between runs of comparable boot age).
 - Contention hypothesis CONFIRMED: the P7 spinner run within 3 % of the after-control; REJECTED: it still costs
   more than 5 % (then processor 7 or a P core as such matters to something else - the per-thread snapshot of the
   bench's P4/P7 arms is the next read).
@@ -93,7 +102,7 @@ A failed restore is reported with both texts; the saved file is kept.
 
 ## Decision step - keep or restore (its own line in ACTUAL)
 
-Kept only if CS is CONFIRMED and GravityMark shows NO REGRESSION. If kept, the setting becomes part of the
+Kept (set again after A2, read back) only if CS is CONFIRMED and GravityMark shows NO REGRESSION. If kept, the setting becomes part of the
 standing guest configuration and:
 - it is recorded in the bench profile record (STANDING.json / BENCH-M1N1.json: `guest_power:
   {CPMINCORES1: 100, set_by: <this id>, saved_previous: <indices>}`) and re-asserted + read back by the stage

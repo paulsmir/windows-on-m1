@@ -92,7 +92,9 @@ Per boot:
    the expected shape) and the m1n1 broker's page-table receipt if the image has one; otherwise the location of
    the table pages is taken from source (m1n1 heap) and recorded as such.
 5. One GravityMark HD PERF run per boot (start gate 4000 MB, INVALID on a ReserveFailures increase) as context,
-   not as the measurement. Record Available MBytes at every step; the memory gate does not apply to the probe.
+   not as the measurement. Boot-age rule: it is taken at the same point of both boots - directly after the
+   suite and before the probe rows, at a boot age of about 12..20 minutes - and the boot age is printed in its
+   result line; the two context runs are compared only if their boot ages differ by less than 10 minutes. Record Available MBytes at every step; the memory gate does not apply to the probe.
 
 ## Expected numbers per candidate (ours, ns per load or ms per dispatch as the probe prints; ratios off/on)
 
