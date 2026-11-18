@@ -548,6 +548,14 @@ void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
 typedef struct _ADMISSION_POOL_DRILL {
   /* ClearFailed: a non-zero value was read but could not be consumed. */
   unsigned int Ordinary, MustComplete, ReserveEmpty, ClearFailed;
+  /* C3 filter, armed and consumed with the value: Pid (REG_DWORD
+   * Wom1PoolRefuseDrillPid; 0: any process) - only reservations made in the
+   * context of that process id count (pool_windows.c passes
+   * PsGetCurrentProcessId() of the DxgkDdiCreateAllocation call); Skip
+   * (REG_DWORD Wom1PoolRefuseDrillSkip) - ONE count shared by both kinds:
+   * matching reservations of a kind that still has a count left pass, each
+   * using up one Skip, before the first refusal. Not in the receipt. */
+  unsigned int Pid, Skip;
   /* Reservations the drill made fail (receipt DrillRefusals). C2: values
    * consumed (a successful clear; an undefined encoding counts and arms
    * nothing). Both accumulate over the pool's life: an arm never resets
@@ -561,9 +569,13 @@ void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value);
  * not called. Non-zero (undefined encodings included): Clear(Context) must
  * first store 0 durably and return nonzero; only then is Value decoded and
  * Arms counted. A Clear that fails, or none: nothing is armed, ClearFailed
- * is set. Refusals and Arms are kept (C2). */
+ * is set. Refusals and Arms are kept (C2). C3: Pid and Skip are the filter
+ * values read with Value; Clear must store 0 in all three; they are armed
+ * only with a non-zero Value whose clear succeeded (a filter alone is inert
+ * and is left in the key). */
 typedef int (*ADMISSION_POOL_DRILL_CLEAR)(void *Context);
 void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
+                               unsigned int Pid, unsigned int Skip,
                                ADMISSION_POOL_DRILL_CLEAR Clear, void *Context);
 /* C2, the periodic worker: Fresh is a drill AdmissionPoolDrillArmOnce built
  * outside the pool lock from the value it just consumed. Under the pool
@@ -580,10 +592,14 @@ int AdmissionPoolDrillAdopt(ADMISSION_POOL_DRILL *Drill, const ADMISSION_POOL_DR
 #define ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT 40u
 #define ADMISSION_POOL_DRILL_PENDING_ARMS_MASK 0xffffffULL
 unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill);
-/* The drill for one new reservation: 0, or ADMISSION_POOL_DRILL_FLOOR,
- * with ADMISSION_POOL_DRILL_RESERVE_EMPTY for a must-complete one when bit
- * 31 was set. Uses up one count. Under the pool lock. */
-unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete);
+/* The drill for one new reservation made in the context of ProcessId: 0, or
+ * ADMISSION_POOL_DRILL_FLOOR, with ADMISSION_POOL_DRILL_RESERVE_EMPTY for a
+ * must-complete one when bit 31 was set. Uses up one count. C3: no count of
+ * its kind left, or Pid set and not ProcessId: 0 and nothing is used up;
+ * else, while Skip is non-zero: 0 and one Skip is used up. Under the pool
+ * lock. */
+unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete,
+                                    unsigned int ProcessId);
 /* What is left, in the registry encoding (0: nothing). */
 unsigned int AdmissionPoolDrillPending(const ADMISSION_POOL_DRILL *Drill);
 

@@ -130,18 +130,24 @@ BOOLEAN AdmissionMemoryPoolReserveEx(ADMISSION_CONTEXT *, ULONGLONG, BOOLEAN);
  * registry I/O, pinned by the source-contract tests): one value, a clear that
  * can fail, and the rule that it is never touched under the pool lock. */
 static unsigned reg_drill, reg_fail_clear, reg_reads, before_poll_allocations;
+static unsigned reg_pid, reg_skip; /* C3: Wom1PoolRefuseDrillPid / ...Skip */
 static int reg_clear(void *opaque) {
     (void)opaque;
     assert(!locked);
     if (reg_fail_clear) return 0;
-    reg_drill = 0;
+    reg_drill = reg_pid = reg_skip = 0;
     return 1;
 }
 static void AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *ctx, ADMISSION_POOL_DRILL *drill) {
     assert(!locked && ctx == &context);
     ++reg_reads;
-    AdmissionPoolDrillArmOnce(drill, reg_drill, reg_clear, 0);
+    AdmissionPoolDrillArmOnce(drill, reg_drill, reg_pid, reg_skip, reg_clear, 0);
 }
+/* C3: the process in whose context DxgkDdiCreateAllocation runs. */
+static unsigned current_pid = 100u;
+typedef void *HANDLE;
+static HANDLE PsGetCurrentProcessId(void) { return (HANDLE)(unsigned long)current_pid; }
+static unsigned HandleToULong(HANDLE h) { return (unsigned)(unsigned long)h; }
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
@@ -208,7 +214,8 @@ static void reset(void) {
     /* No extension (the pre-rc109 segment) unless a test opts in. */
     pool.BaseGranules = N;
     strict_floor = 0;
-    reg_drill = reg_fail_clear = reg_reads = 0;
+    reg_drill = reg_fail_clear = reg_reads = reg_pid = reg_skip = 0;
+    current_pid = 100u;
 }
 
 /* Execute one periodic wake; there is no fake paging completion. */
@@ -1166,7 +1173,96 @@ static void test_refuse_drill_armed_at_run_time(void) {
     assert(pool.Slabs.EmergencySlabs == ES && allocations == before_poll_allocations + 1);
 }
 
+/* C3: one fixed creation sequence through the real wrappers (ordinary and
+ * marked, plenty of memory, a draw under LowMemoryCondition, a reclaim wake,
+ * a wait budget); everything the receipt reports about it. */
+struct reservation_outcome {
+    unsigned results, allocations, releases, sleeps;
+    ULONGLONG refusals[ADMISSION_POOL_REFUSAL_COUNT], reserved, emergency, waits, refills;
+    ULONGLONG stats_slabs, stats_failures, stats_floor, draws, exhausted, drill_refusals;
+    ADMISSION_POOL_RESERVE_FAILURE last;
+};
+static void run_reservation_sequence(struct reservation_outcome *out) {
+    unsigned bit = 0;
+    memset(out, 0, sizeof(*out));
+    pool.Pressure.BudgetMs = 200;
+    out->results |= (unsigned)AdmissionMemoryPoolReserve(&context, G) << bit++;
+    out->results |= (unsigned)AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE) << bit++;
+    out->results |= (unsigned)AdmissionMemoryPoolReserve(&context, 64 * G) << bit++;
+    worker_tick();
+    high = 0; low = 1;
+    out->results |= (unsigned)AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE) << bit++;
+    out->results |= (unsigned)AdmissionMemoryPoolReserve(&context, 64 * G) << bit++;
+    out->results |= (unsigned)AdmissionMemoryPoolReserveEx(&context, 40ULL << 20, TRUE) << bit++;
+    high = 1; low = 0;
+    worker_tick();
+    out->results |= (unsigned)AdmissionMemoryPoolReserve(&context, 3 * G) << bit++;
+    out->results |= (unsigned)AdmissionMemoryPoolReserveEx(&context, G, TRUE) << bit++;
+    out->allocations = allocations; out->releases = releases; out->sleeps = sleeps;
+    memcpy(out->refusals, pool.RefusalCounts, sizeof(out->refusals));
+    out->reserved = pool.Slabs.Reserved; out->emergency = pool.Slabs.EmergencySlabs;
+    out->waits = pool.Pressure.Waits; out->refills = pool.Slabs.Stats.EmergencyRefills;
+    out->stats_slabs = pool.Slabs.Stats.Slabs;
+    out->stats_failures = pool.Slabs.Stats.ReserveFailures;
+    out->stats_floor = pool.Slabs.Stats.FloorRefusals;
+    out->draws = pool.Slabs.Stats.MustCompleteDraws;
+    out->exhausted = pool.Slabs.Stats.MustCompleteExhausted;
+    out->drill_refusals = pool.Drill.Refusals;
+    out->last = pool.LastReserveFailure;
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * Default (no drill value, the shipped state) and C3 filters: with no drill
+ * armed, with a drill armed for another process, and with a skip larger
+ * than the matching reservations, the reservation path is IDENTICAL to the
+ * path with no drill at all: the same results, pages, waits, counters and
+ * last-refusal record. Then, through the real wrappers and the worker: a
+ * drill for this process with skip 2 lets exactly two of its creations pass
+ * (creations of other processes neither refuse nor consume the skip),
+ * refuses the third, and the worker consumed all three values. */
+static void test_refuse_drill_filter_and_default_identity(void) {
+    struct reservation_outcome base, other;
+    reset_emergency();
+    poll_tick(); /* nothing stored */
+    run_reservation_sequence(&base);
+    /* the sequence meets a draw, an exhausted request and plain refusals */
+    assert(base.draws != 0u && base.exhausted != 0u && base.stats_failures > base.exhausted);
+    assert(!base.drill_refusals && !pool.Drill.Arms);
+    /* armed for pid 4242; the sequence runs as pid 100 */
+    reset_emergency();
+    reg_drill = 0x00ff00ffu; reg_pid = 4242u;
+    poll_tick();
+    assert(pool.Drill.Arms == 1u && pool.Drill.Pid == 4242u && !reg_drill && !reg_pid);
+    run_reservation_sequence(&other);
+    assert(AdmissionPoolDrillPending(&pool.Drill) == 0x00ff00ffu);
+    assert(memcmp(&base, &other, sizeof(base)) == 0);
+    /* matching process, but a skip larger than its reservations */
+    reset_emergency();
+    reg_drill = 0x00ff00ffu; reg_skip = 1000u;
+    poll_tick();
+    run_reservation_sequence(&other);
+    assert(pool.Drill.Skip == 1000u - 8u);
+    assert(memcmp(&base, &other, sizeof(base)) == 0);
+    /* the filter at work: pid 4242, skip 2, one ordinary refusal */
+    reset_emergency();
+    for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
+    reg_drill = 1u; reg_pid = 4242u; reg_skip = 2u;
+    poll_tick();
+    assert(!reg_drill && !reg_pid && !reg_skip && pool.Drill.Arms == 1u);
+    current_pid = 4242u;
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    current_pid = 7u;
+    assert(AdmissionMemoryPoolReserve(&context, G) && AdmissionMemoryPoolReserve(&context, G));
+    current_pid = 4242u;
+    assert(AdmissionMemoryPoolReserve(&context, G) && pool.Drill.Skip == 0u);
+    assert(!pool.Drill.Refusals && AdmissionPoolDrillPending(&pool.Drill) == 1u);
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Drill.Refusals == 1u && !AdmissionPoolDrillPending(&pool.Drill));
+    assert(AdmissionMemoryPoolReserve(&context, G));
+}
+
 int main(void) {
+    test_refuse_drill_filter_and_default_identity();
     test_refuse_drill_armed_at_run_time();
     test_must_complete_larger_than_the_reserve();
     test_extension_needs_high_memory();

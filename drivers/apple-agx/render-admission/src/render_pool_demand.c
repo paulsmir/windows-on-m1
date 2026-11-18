@@ -393,7 +393,8 @@ void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
 void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value) {
   if (Drill == 0) return;
   Drill->Ordinary = Drill->MustComplete = Drill->ReserveEmpty = Drill->ClearFailed = 0u;
-  Drill->Refusals = 0u;
+  Drill->Pid = Drill->Skip = 0u;
+  Drill->Refusals = Drill->Arms = 0u;
   if ((Value & 0x7f000000u) != 0u) return;
   Drill->Ordinary = Value & 0xffffu;
   Drill->MustComplete = (Value >> 16) & 0xffu;
@@ -401,6 +402,7 @@ void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value) {
 }
 
 void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
+                               unsigned int Pid, unsigned int Skip,
                                ADMISSION_POOL_DRILL_CLEAR Clear, void *Context) {
   unsigned long long refusals, arms;
   if (Drill == 0) return;
@@ -417,6 +419,8 @@ void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
     return;
   }
   AdmissionPoolDrillDecode(Drill, Value);
+  Drill->Pid = Pid;
+  Drill->Skip = Skip;
   Drill->Refusals = refusals;
   Drill->Arms = arms + 1u;
 }
@@ -431,6 +435,8 @@ int AdmissionPoolDrillAdopt(ADMISSION_POOL_DRILL *Drill, const ADMISSION_POOL_DR
   Drill->Ordinary = Fresh->Ordinary;
   Drill->MustComplete = Fresh->MustComplete;
   Drill->ReserveEmpty = Fresh->ReserveEmpty;
+  Drill->Pid = Fresh->Pid;
+  Drill->Skip = Fresh->Skip;
   Drill->ClearFailed = 0u;
   Drill->Arms += Fresh->Arms;
   return 1;
@@ -444,15 +450,22 @@ unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *
           << ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT);
 }
 
-unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete) {
+unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete,
+                                    unsigned int ProcessId) {
   unsigned int result = ADMISSION_POOL_DRILL_FLOOR;
   if (Drill == 0) return 0u;
+  /* C3: only a reservation the drill could refuse is matched, skipped or
+   * counted. */
+  if ((MustComplete ? Drill->MustComplete : Drill->Ordinary) == 0u) return 0u;
+  if (Drill->Pid != 0u && Drill->Pid != ProcessId) return 0u;
+  if (Drill->Skip != 0u) {
+    --Drill->Skip;
+    return 0u;
+  }
   if (!MustComplete) {
-    if (Drill->Ordinary == 0u) return 0u;
     --Drill->Ordinary;
     return result;
   }
-  if (Drill->MustComplete == 0u) return 0u;
   if (Drill->ReserveEmpty) result |= ADMISSION_POOL_DRILL_RESERVE_EMPTY;
   if (--Drill->MustComplete == 0u) Drill->ReserveEmpty = 0u;
   return result;

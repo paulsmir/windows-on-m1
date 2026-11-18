@@ -701,29 +701,29 @@ static void test_refuse_drill_decode_and_counting(void)
     AdmissionPoolDrillDecode(&drill, 0u);
     assert(!drill.Ordinary && !drill.MustComplete && !drill.ReserveEmpty && !drill.Refusals);
     assert(AdmissionPoolDrillPending(&drill) == 0u);
-    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == 0u && AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
     AdmissionPoolDrillDecode(&drill, 0x00030002u);
     assert(drill.Ordinary == 2u && drill.MustComplete == 3u && !drill.ReserveEmpty);
     assert(AdmissionPoolDrillPending(&drill) == 0x00030002u);
-    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == ADMISSION_POOL_DRILL_FLOOR);
     assert(AdmissionPoolDrillPending(&drill) == 0x00020002u);
-    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
-    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
-    assert(AdmissionPoolDrillTake(&drill, 0) == 0u); /* ordinary used up */
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == 0u); /* ordinary used up */
     assert(AdmissionPoolDrillPending(&drill) == 0x00020000u);
-    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
-    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
-    assert(AdmissionPoolDrillTake(&drill, 1) == 0u && AdmissionPoolDrillTake(&drill, 0) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == 0u && AdmissionPoolDrillTake(&drill, 0, 0u) == 0u);
     assert(AdmissionPoolDrillPending(&drill) == 0u);
     /* bit 31: only for the must-complete count, gone with it */
     AdmissionPoolDrillDecode(&drill, 0x80010001u);
     assert(drill.Ordinary == 1u && drill.MustComplete == 1u && drill.ReserveEmpty == 1u);
-    assert(AdmissionPoolDrillTake(&drill, 0) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == ADMISSION_POOL_DRILL_FLOOR);
     assert(AdmissionPoolDrillPending(&drill) == 0x80010000u);
-    assert(AdmissionPoolDrillTake(&drill, 1) ==
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) ==
            (ADMISSION_POOL_DRILL_FLOOR | ADMISSION_POOL_DRILL_RESERVE_EMPTY));
     assert(AdmissionPoolDrillPending(&drill) == 0u);
-    assert(AdmissionPoolDrillTake(&drill, 1) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
     AdmissionPoolDrillDecode(&drill, 0x80000005u); /* bit 31 without a must count */
     assert(AdmissionPoolDrillPending(&drill) == 5u && !drill.ReserveEmpty);
     /* limits and undefined bits */
@@ -732,10 +732,10 @@ static void test_refuse_drill_decode_and_counting(void)
     for (unsigned bit = 24u; bit < 31u; ++bit) {
         AdmissionPoolDrillDecode(&drill, 0x00010001u | (1u << bit));
         assert(AdmissionPoolDrillPending(&drill) == 0u);
-        assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+        assert(AdmissionPoolDrillTake(&drill, 0, 0u) == 0u && AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
     }
     AdmissionPoolDrillDecode(0, 1u);
-    assert(AdmissionPoolDrillTake(0, 0) == 0u && AdmissionPoolDrillPending(0) == 0u);
+    assert(AdmissionPoolDrillTake(0, 0, 0u) == 0u && AdmissionPoolDrillPending(0) == 0u);
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
@@ -746,7 +746,7 @@ static void test_refuse_drill_decode_and_counting(void)
  * start then reads 0 and arms nothing, and a failed write-back arms nothing
  * and is reported (receipt DrillPending bit 32). The store below stands for
  * the registry value; the Windows glue is pinned by a source-contract test. */
-struct drill_store { unsigned int Value; int FailClear; unsigned int Clears; };
+struct drill_store { unsigned int Value; int FailClear; unsigned int Clears; unsigned int Pid, Skip; };
 static const ADMISSION_POOL_DRILL *drill_seen_at_clear;
 static int drill_store_clear(void *context)
 {
@@ -755,46 +755,46 @@ static int drill_store_clear(void *context)
     assert(AdmissionPoolDrillPending(drill_seen_at_clear) == 0u);
     ++store->Clears;
     if (store->FailClear) return 0;
-    store->Value = 0u;
+    store->Value = store->Pid = store->Skip = 0u;
     return 1;
 }
 static void test_refuse_drill_is_one_shot(void)
 {
-    struct drill_store store = { 0x00020003u, 0, 0u };
+    struct drill_store store = { 0x00020003u, 0, 0u, 0u, 0u };
     ADMISSION_POOL_DRILL drill;
     memset(&drill, 0, sizeof(drill));
     drill_seen_at_clear = &drill;
     /* first pool start: consumed, then armed */
-    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(store.Clears == 1u && store.Value == 0u);
     assert(AdmissionPoolDrillPending(&drill) == 0x00020003u);
     assert(AdmissionPoolDrillReceiptPending(&drill) == (0x00020003ULL | (1ULL << 40))); /* C2: 1 arm */
     /* second pool start (next boot, driver restart): reads 0, arms nothing */
     memset(&drill, 0, sizeof(drill));
-    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(store.Clears == 1u && AdmissionPoolDrillPending(&drill) == 0u);
     assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
-    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == 0u && AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
     /* a write-back that fails arms nothing and says so */
     store.Value = 0x80010001u; store.FailClear = 1;
-    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(store.Clears == 2u && store.Value == 0x80010001u);
     assert(AdmissionPoolDrillPending(&drill) == 0u && !drill.Refusals);
-    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == 0u && AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
     assert(AdmissionPoolDrillReceiptPending(&drill) ==
            ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED);
     /* no way to clear: the same */
-    AdmissionPoolDrillArmOnce(&drill, 5u, 0, 0);
+    AdmissionPoolDrillArmOnce(&drill, 5u, 0u, 0u, 0, 0);
     assert(AdmissionPoolDrillPending(&drill) == 0u);
     assert(AdmissionPoolDrillReceiptPending(&drill) ==
            ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED);
     /* an undefined value is consumed too (it must not outlive the boot) and
      * stays off; a later good start clears the failure mark */
     store.Value = 0x01000001u; store.FailClear = 0;
-    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(store.Clears == 3u && store.Value == 0u);
     assert(AdmissionPoolDrillReceiptPending(&drill) == (1ULL << 40)); /* consumed: one arm */
-    AdmissionPoolDrillArmOnce(0, 1u, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(0, 1u, 0u, 0u, drill_store_clear, &store);
     assert(store.Clears == 3u && AdmissionPoolDrillReceiptPending(0) == 0ULL);
 }
 
@@ -809,12 +809,12 @@ static void test_refuse_drill_is_one_shot(void)
  * a value read while a drill is pending is never adopted. */
 static void test_refuse_drill_rearms_at_run_time(void)
 {
-    struct drill_store store = { 0x00000002u, 0, 0u };
+    struct drill_store store = { 0x00000002u, 0, 0u, 0u, 0u };
     ADMISSION_POOL_DRILL drill, fresh;
     memset(&drill, 0, sizeof(drill));
     memset(&fresh, 0, sizeof(fresh));
     drill_seen_at_clear = &fresh;
-    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(fresh.Arms == 1u && store.Value == 0u && store.Clears == 1u);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
     assert(drill.Arms == 1u && AdmissionPoolDrillPending(&drill) == 2u);
@@ -823,33 +823,33 @@ static void test_refuse_drill_rearms_at_run_time(void)
      * not even read while a drill is pending) */
     store.Value = 0x00010000u;
     memset(&fresh, 0, sizeof(fresh));
-    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 0);
     assert(AdmissionPoolDrillPending(&drill) == 2u && drill.Arms == 1u);
     /* used up; the refusals the pool counted survive the next arm */
-    assert(AdmissionPoolDrillTake(&drill, 0) && AdmissionPoolDrillTake(&drill, 0));
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) && AdmissionPoolDrillTake(&drill, 0, 0u));
     drill.Refusals = 2u;
     store.Value = 0x00010000u;
     memset(&fresh, 0, sizeof(fresh));
-    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
     assert(drill.Arms == 2u && drill.Refusals == 2u && AdmissionPoolDrillPending(&drill) == 0x10000u);
     /* ArmOnce on a used-up drill keeps both cumulative counts as well */
-    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 1, 0u) == ADMISSION_POOL_DRILL_FLOOR);
     store.Value = 3u;
     drill_seen_at_clear = &drill;
-    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(drill.Arms == 3u && drill.Refusals == 2u && AdmissionPoolDrillPending(&drill) == 3u);
-    while (AdmissionPoolDrillTake(&drill, 0)) {}
+    while (AdmissionPoolDrillTake(&drill, 0, 0u)) {}
     /* nothing stored: nothing changes */
     memset(&fresh, 0, sizeof(fresh));
     drill_seen_at_clear = &fresh;
-    AdmissionPoolDrillArmOnce(&fresh, 0u, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, 0u, 0u, 0u, drill_store_clear, &store);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 0 && drill.Arms == 3u);
     /* a failed clear arms nothing and says so; the counts stay */
     store.Value = 5u; store.FailClear = 1;
     memset(&fresh, 0, sizeof(fresh));
-    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
     assert(AdmissionPoolDrillPending(&drill) == 0u && drill.ClearFailed && drill.Arms == 3u);
     assert(AdmissionPoolDrillReceiptPending(&drill) ==
@@ -857,7 +857,7 @@ static void test_refuse_drill_rearms_at_run_time(void)
     /* the next good wake consumes it and clears the mark */
     store.FailClear = 0;
     memset(&fresh, 0, sizeof(fresh));
-    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1 && store.Value == 0u);
     assert(!drill.ClearFailed && drill.Arms == 4u && AdmissionPoolDrillPending(&drill) == 5u);
     /* the receipt carries Arms modulo 2^24 */
@@ -866,12 +866,76 @@ static void test_refuse_drill_rearms_at_run_time(void)
     assert(AdmissionPoolDrillAdopt(0, &fresh) == 0 && AdmissionPoolDrillAdopt(&drill, 0) == 0);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C3 (filter and skip): an arm hit the first creations of whoever created
+ * first (DWM) instead of the process and creation under test. Two more
+ * REG_DWORD values are read and consumed with Wom1PoolRefuseDrill:
+ * Wom1PoolRefuseDrillPid (0: any process) and Wom1PoolRefuseDrillSkip (one
+ * shared count of matching reservations to let pass first). A reservation of
+ * another process never refuses and consumes nothing; a reservation of a
+ * kind whose count is zero consumes no skip; skip K lets exactly K matching
+ * reservations pass; the three values are cleared together before anything
+ * is armed, and a failed clear arms none of them. */
+static void test_refuse_drill_filter_and_skip(void)
+{
+    struct drill_store store = { 0x00010002u, 0, 0u, 4242u, 2u };
+    ADMISSION_POOL_DRILL drill, fresh;
+    memset(&drill, 0, sizeof(drill));
+    drill_seen_at_clear = &drill;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, store.Pid, store.Skip, drill_store_clear, &store);
+    assert(store.Clears == 1u && !store.Value && !store.Pid && !store.Skip);
+    assert(drill.Pid == 4242u && drill.Skip == 2u && drill.Arms == 1u);
+    assert(AdmissionPoolDrillPending(&drill) == 0x00010002u);
+    /* another process: never refused, nothing consumed */
+    for (unsigned i = 0; i < 5; ++i) {
+        assert(AdmissionPoolDrillTake(&drill, 0, 77u) == 0u);
+        assert(AdmissionPoolDrillTake(&drill, 1, 0u) == 0u);
+    }
+    assert(drill.Skip == 2u && AdmissionPoolDrillPending(&drill) == 0x00010002u);
+    /* skip 2 (shared): the first two matching reservations pass */
+    assert(AdmissionPoolDrillTake(&drill, 0, 4242u) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 1, 4242u) == 0u);
+    assert(drill.Skip == 0u && AdmissionPoolDrillPending(&drill) == 0x00010002u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 4242u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0, 77u) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 1, 4242u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillTake(&drill, 0, 4242u) == ADMISSION_POOL_DRILL_FLOOR);
+    assert(AdmissionPoolDrillPending(&drill) == 0u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 4242u) == 0u);
+    /* a kind whose count is zero consumes no skip */
+    store.Value = 0x00000001u; store.Pid = 0u; store.Skip = 1u;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, store.Pid, store.Skip, drill_store_clear, &store);
+    assert(drill.Pid == 0u && drill.Skip == 1u && drill.Arms == 2u);
+    assert(AdmissionPoolDrillTake(&drill, 1, 9u) == 0u && drill.Skip == 1u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 9u) == 0u && drill.Skip == 0u); /* pid 0: any */
+    assert(AdmissionPoolDrillTake(&drill, 0, 10u) == ADMISSION_POOL_DRILL_FLOOR);
+    /* a failed clear arms none of the three */
+    store.Value = 1u; store.Pid = 5u; store.Skip = 3u; store.FailClear = 1;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, store.Pid, store.Skip, drill_store_clear, &store);
+    assert(store.Value == 1u && store.Pid == 5u && store.Skip == 3u && drill.ClearFailed);
+    assert(!drill.Pid && !drill.Skip && !AdmissionPoolDrillPending(&drill) && drill.Arms == 2u);
+    assert(AdmissionPoolDrillTake(&drill, 0, 5u) == 0u);
+    /* no drill value: a filter alone is inert and is not consumed */
+    store.Value = 0u; store.FailClear = 0;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, store.Pid, store.Skip, drill_store_clear, &store);
+    assert(store.Pid == 5u && store.Skip == 3u && !drill.Pid && !drill.Skip && !drill.ClearFailed);
+    /* the worker adopts the filter with the counts */
+    store.Value = 2u;
+    memset(&fresh, 0, sizeof(fresh));
+    drill_seen_at_clear = &fresh;
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, store.Pid, store.Skip, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
+    assert(drill.Pid == 5u && drill.Skip == 3u && AdmissionPoolDrillPending(&drill) == 2u);
+    assert(!store.Value && !store.Pid && !store.Skip);
+}
+
 int main(void)
 {
     test_low_memory_span();
     test_refuse_drill_decode_and_counting();
     test_refuse_drill_is_one_shot();
     test_refuse_drill_rearms_at_run_time();
+    test_refuse_drill_filter_and_skip();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

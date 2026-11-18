@@ -1041,9 +1041,13 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
    * refusal, with the events as they really are at this moment (a drilled
    * refusal is recognisable by LowMemory = 0 beside reason low_memory, and
    * by DrillRefusals). */
+  /* C3: the drill's process filter compares the process in whose context
+   * this creation runs (DxgkDdiCreateAllocation, the only caller; the same
+   * id the allocation life ring records). */
   if ((Flags & ADMISSION_POOL_ATTEMPT_FIRST) != 0u)
     drill = AdmissionPoolDrillTake(&pool->Drill,
-        (Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE) != 0u);
+        (Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE) != 0u,
+        (unsigned int)HandleToULong(PsGetCurrentProcessId()));
   if (drill != 0u) {
     slabFlags |= ADMISSION_POOL_RESERVE_DRILL_FLOOR;
     if ((drill & ADMISSION_POOL_DRILL_RESERVE_EMPTY) != 0u)
@@ -1946,9 +1950,13 @@ static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
   return value != 0u;
 }
 
-/* R1 diagnostic drill: REG_DWORD Wom1PoolRefuseDrill (device key), read once
- * at pool start; absent, another type or unreadable: 0 (off). Encoding and
- * rules: ADMISSION_POOL_DRILL in render_pool_demand.h.
+/* R1 diagnostic drill: REG_DWORD Wom1PoolRefuseDrill (device key), read at
+ * pool start and (C2) by the periodic worker (AdmissionPoolRefuseDrillPoll);
+ * absent, another type or unreadable: 0 (off). Encoding and rules:
+ * ADMISSION_POOL_DRILL in render_pool_demand.h. C3: REG_DWORD
+ * Wom1PoolRefuseDrillPid (0 or absent: any process) and
+ * Wom1PoolRefuseDrillSkip (0 or absent: none) are read with it and consumed
+ * with it; without a non-zero Wom1PoolRefuseDrill they do nothing and stay.
  * D1: ONE-SHOT. A non-zero value is consumed (REG_DWORD 0 written to the same
  * value, key flushed) before AdmissionPoolDrillArmOnce arms it, and this runs
  * in AdmissionPoolDemandStart before the pool is published, so before any
@@ -1957,29 +1965,46 @@ static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
  * opened for writing, a failed write or a failed flush arms nothing (receipt
  * DrillPending bit 32 when a value was read). */
 #define ADMISSION_POOL_REFUSE_DRILL_VALUE L"Wom1PoolRefuseDrill"
+#define ADMISSION_POOL_REFUSE_DRILL_PID_VALUE L"Wom1PoolRefuseDrillPid"
+#define ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE L"Wom1PoolRefuseDrillSkip"
+/* C3: REG_DWORD 0 to the drill value FIRST, then to its two filter values,
+ * then the flush; any failure arms nothing. Drill value first: a failure
+ * after it leaves a filter in the key (inert without the drill value, and
+ * consumed by the next arm), never a drill value without its filter. */
 static int AdmissionPoolRefuseDrillClear(void *Key) {
+  static const PCWSTR names[3] = {
+      ADMISSION_POOL_REFUSE_DRILL_VALUE, ADMISSION_POOL_REFUSE_DRILL_PID_VALUE,
+      ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE};
   UNICODE_STRING name;
   ULONG zero = 0u;
-  RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_VALUE);
-  return NT_SUCCESS(ZwSetValueKey((HANDLE)Key, &name, 0u, REG_DWORD,
-                                  &zero, (ULONG)sizeof(zero))) &&
-         NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
+  ULONG i;
+  for (i = 0u; i < 3u; ++i) {
+    RtlInitUnicodeString(&name, names[i]);
+    if (!NT_SUCCESS(ZwSetValueKey((HANDLE)Key, &name, 0u, REG_DWORD,
+                                  &zero, (ULONG)sizeof(zero))))
+      return 0;
+  }
+  return NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
 }
 
 static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
                                           ADMISSION_POOL_DRILL *Drill) {
   HANDLE key = NULL;
-  ULONG value = 0u;
+  ULONG value = 0u, pid = 0u, skip = 0u;
   if (Context->PhysicalDeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE, &key))) {
-    AdmissionPoolDrillArmOnce(Drill, 0u, NULL, NULL);
+    AdmissionPoolDrillArmOnce(Drill, 0u, 0u, 0u, NULL, NULL);
     return;
   }
   if (!AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_VALUE, &value))
     value = 0u;
-  AdmissionPoolDrillArmOnce(Drill, value, AdmissionPoolRefuseDrillClear,
-                            (void *)key);
+  if (!AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_PID_VALUE, &pid))
+    pid = 0u;
+  if (!AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE, &skip))
+    skip = 0u;
+  AdmissionPoolDrillArmOnce(Drill, value, pid, skip,
+                            AdmissionPoolRefuseDrillClear, (void *)key);
   ZwClose(key);
 }
 

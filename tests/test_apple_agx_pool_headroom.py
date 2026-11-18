@@ -85,7 +85,7 @@ class PoolHeadroomTest(unittest.TestCase):
         reader = function(source, 'AdmissionPoolRefuseDrillStart')
         self.assertIn('#define ADMISSION_POOL_REFUSE_DRILL_VALUE L"Wom1PoolRefuseDrill"\n', source)
         self.assertIn('ADMISSION_POOL_REFUSE_DRILL_VALUE, &value)', reader)
-        self.assertIn('ULONG value = 0u;', reader)
+        self.assertIn('ULONG value = 0u, pid = 0u, skip = 0u;', reader)
         self.assertIn('value = 0u;\n', reader)
         self.assertIn('ZwClose(key);', reader)
         start = function(source, 'AdmissionPoolDemandStart')
@@ -114,23 +114,44 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         source = (RENDER / 'src/pool_windows.c').read_text()
         clear = function(source, 'AdmissionPoolRefuseDrillClear')
-        self.assertIn('RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_VALUE);', clear)
-        self.assertRegex(clear, r'return NT_SUCCESS\(ZwSetValueKey\(\(HANDLE\)Key, &name, 0u, '
-                                r'REG_DWORD,\s*&zero, \(ULONG\)sizeof\(zero\)\)\) &&\s*'
-                                r'NT_SUCCESS\(ZwFlushKey\(\(HANDLE\)Key\)\) \? 1 : 0;')
+        # C3: the drill value first, then its filter values, then the flush;
+        # any failure returns 0 (nothing armed)
+        self.assertIn('ADMISSION_POOL_REFUSE_DRILL_VALUE, ADMISSION_POOL_REFUSE_DRILL_PID_VALUE,\n'
+                      '      ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE', clear)
+        self.assertIn('RtlInitUnicodeString(&name, names[i]);', clear)
+        self.assertRegex(clear, r'if \(!NT_SUCCESS\(ZwSetValueKey\(\(HANDLE\)Key, &name, 0u, '
+                                r'REG_DWORD,\s*&zero, \(ULONG\)sizeof\(zero\)\)\)\)\s*'
+                                r'return 0;')
+        self.assertIn('return NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;', clear)
+        self.assertLess(clear.index('ZwSetValueKey('), clear.index('ZwFlushKey('))
         self.assertIn('ULONG zero = 0u;', clear)
         reader = function(source, 'AdmissionPoolRefuseDrillStart')
         self.assertIn('KEY_QUERY_VALUE | KEY_SET_VALUE', reader)
         self.assertIn('AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_VALUE, &value)',
                       reader)
-        self.assertIn('AdmissionPoolDrillArmOnce(Drill, value, AdmissionPoolRefuseDrillClear,',
+        self.assertIn('AdmissionPoolDrillArmOnce(Drill, value, pid, skip,\n'
+                      '                            AdmissionPoolRefuseDrillClear, (void *)key);',
                       reader)
+        # C3: the filter values are read with the drill value, before the arm
+        for name in ('ADMISSION_POOL_REFUSE_DRILL_PID_VALUE, &pid)',
+                     'ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE, &skip)'):
+            self.assertIn(name, reader)
+            self.assertLess(reader.index(name), reader.index('AdmissionPoolDrillArmOnce(Drill, value,'))
+        self.assertIn('pid = 0u;', reader)
+        self.assertIn('skip = 0u;', reader)
+        self.assertIn('#define ADMISSION_POOL_REFUSE_DRILL_PID_VALUE L"Wom1PoolRefuseDrillPid"\n', source)
+        self.assertIn('#define ADMISSION_POOL_REFUSE_DRILL_SKIP_VALUE L"Wom1PoolRefuseDrillSkip"\n', source)
+        # C3: the process is the one in whose context the creation runs
+        once = function(source, 'AdmissionPoolReserveOnce')
+        self.assertRegex(once, r'AdmissionPoolDrillTake\(&pool->Drill,\s*'
+                               r'\(Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE\) != 0u,\s*'
+                               r'\(unsigned int\)HandleToULong\(PsGetCurrentProcessId\(\)\)\);')
         arm = reader.index('AdmissionPoolDrillArmOnce(Drill, value,')
         self.assertLess(reader.index('AdmissionPoolReadDword('), arm)
         self.assertLess(arm, reader.index('ZwClose(key);'))
         # a key that cannot be opened for writing: nothing is armed
         self.assertRegex(reader, r'KEY_QUERY_VALUE \| KEY_SET_VALUE, &key\)\)\) \{\s*'
-                                 r'AdmissionPoolDrillArmOnce\(Drill, 0u, NULL, NULL\);\s*return;')
+                                 r'AdmissionPoolDrillArmOnce\(Drill, 0u, 0u, 0u, NULL, NULL\);\s*return;')
         self.assertEqual(source.count('L"Wom1PoolRefuseDrill"'), 1)
         self.assertIn('receipt.DrillPending = AdmissionPoolDrillReceiptPending(&pool->Drill);',
                       source)
