@@ -62,8 +62,8 @@ Next-build changes on top of 15491976e (head c7a80743f; local, not built with MS
 | 3320c94c6 | `Wom1PoolRefuseDrillPid` (0 = any process; compared with the creating process id) and `Wom1PoolRefuseDrillSkip` (matching reservations let through before the first refusal; one shared count), consumed together with the drill value |
 | c7a80743f | the run-time poll is OPT-IN: `Wom1PoolRefuseDrillPoll=1` read once at pool start (not consumed). Default: the timer and worker behave as at 15491976e, no registry access after start, the drill arms only at pool start. With 1: a wake every 500 ms polls the drill value while none is pending (maximum arm delay 500 ms + work-queue latency). Bit 33 of DrillPending = poll enabled |
 
-F2 named and fixed, R3 reworked, line information added (head 061aaee01 = 3b51c10a9 + 8 commits; review range
-3b51c10a9..061aaee01):
+F2 named and fixed, R3 reworked, line information added (reviewed range 3b51c10a9..061aaee01; build head
+3d5079620 = that + the G1 commit):
 
 | commit | change |
 |---|---|
@@ -82,6 +82,13 @@ Build-gate list for this package (cross-review addendum 2, G2, and earlier rules
 - MSVC /W4 /WX clean, STACK_FRAMES PASS (the pool receipt is unchanged in size: v17, 864 bytes; ReserveFailures
   at 288; reserve target reads 16 slabs; DrillPending bit 33 = poll enabled, bits 40-63 = arm count);
 - the G3 qualification define present in the KMD build log.
+
+G1 (cross-review addendum 2), commit 3d5079620 = the head to build: `Wom1PoolRefuseDrillPoll` is ONE-SHOT like
+the drill value - a stored 1 is written back as 0 and flushed before the poll is enabled; a failed clear enables
+nothing and shows as bit 34 of DrillPending; a second pool start without re-arming has the poll off. Values
+other than 0 and 1 do nothing and are left in the key. For the bench: the switch is set before the boot and is
+consumed by the first pool start of that boot; after a device restart the poll is off again (the checkpoint
+uses no device restart).
 
 Checkpoint for this build (approved): `Wom1PoolRefuseDrillPoll=1` set before the boot; arms armed at run time on
 the 4096 MiB instance with `Wom1PoolRefuseDrillPid` = GravityMark and a `Wom1PoolRefuseDrillSkip` count so the
