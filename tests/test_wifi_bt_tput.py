@@ -129,6 +129,30 @@ class TputServer(unittest.TestCase):
 
 
 
+class BindInterface(unittest.TestCase):
+    """EXP2728: the server resolves its listen address from an interface name, the client
+    (C#, built on the builder) binds to the Wi-Fi interface; neither prints an address."""
+
+    def test_address_of_interface_parses_ifconfig(self):
+        fake = "en0: flags=8863<UP>\n\tinet6 fe80::1%en0 prefixlen 64\n\tinet 192.168.7.20 netmask 0xffffff00\n"
+        self.assertEqual(tput.address_of_interface("en0", runner=lambda a: fake), "192.168.7.20")
+        with self.assertRaises(ValueError):
+            tput.address_of_interface("en0", runner=lambda a: "en0: flags=0\n\tinet6 fe80::1\n")
+        with self.assertRaises(ValueError):
+            tput.address_of_interface("en0; rm -rf /", runner=lambda a: fake)   # name checked first
+
+    @unittest.skipUnless(Path("/sbin/ifconfig").exists(), "no ifconfig")
+    def test_real_loopback_interface(self):
+        self.assertEqual(tput.address_of_interface("lo0"), "127.0.0.1")
+
+    def test_cli_bind_if_prints_no_address(self):
+        r = subprocess.run([sys.executable, str(ROOT / "tools/wifi_bt/tput_server.py"), "--bind-if", "lo0",
+                            "--port", "0", "--run-seconds", "1"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("127.0.0.1", r.stdout)
+        self.assertIn('"event": "listening"', r.stdout)
+
+
 class TputFaults(unittest.TestCase):
     """tools/wifi_bt/tput_faults.py (client testing only): the silence window stops all data,
     the reset window resets the stream; both exit by themselves."""

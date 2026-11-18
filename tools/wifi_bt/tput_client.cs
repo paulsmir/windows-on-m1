@@ -2,7 +2,8 @@
 // Counterpart: tools/wifi_bt/tput_server.py (protocol in its docstring).
 // Build on the guest (C# 5, .NET Framework csc, no download):
 //   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:tput_client.exe tput_client.cs
-// Run:  tput_client.exe <server-ip> <port> <up|down|echo> <seconds> [--echo]
+// Run:  tput_client.exe <server-ip> <port> <up|down|echo> <seconds> [--echo] [--wifi]
+//   --wifi: source address = the Wi-Fi interface's own IPv4 (resolved at run time, not printed)
 //   up/down: one bulk stream; --echo adds a 10 Hz echo stream on a second connection (RTT
 //   under load); echo alone = idle RTT.  Prints counts and rates only (JSON lines), never an
 //   address; exits by itself <seconds> + 6 s after the start.  A link drop or stall during a
@@ -12,6 +13,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -28,9 +30,31 @@ static class TputClient
 
     static string F(double v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
 
+    // EXP2728: the guest reaches the Mac over its wired link by default; --wifi binds the source
+    // address to the Wi-Fi interface's own IPv4 address (resolved at run time, never printed),
+    // so the strong-host send model takes the Wi-Fi interface without any route change
+    static IPAddress Local;
+
+    static IPAddress WifiAddress()
+    {
+        IPAddress found = null;
+        int n = 0;
+        foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces()) {
+            if (ni.NetworkInterfaceType != NetworkInterfaceType.Wireless80211 || ni.OperationalStatus != OperationalStatus.Up)
+                continue;
+            foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses) {
+                if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address)) {
+                    if (found == null) found = ua.Address;
+                    n++;
+                }
+            }
+        }
+        return n == 1 ? found : null;              // none or ambiguous: refuse, never guess
+    }
+
     static TcpClient Open(IPAddress ip, int port, string mode, int secs)
     {
-        TcpClient c = new TcpClient(ip.AddressFamily);
+        TcpClient c = Local != null ? new TcpClient(new IPEndPoint(Local, 0)) : new TcpClient(ip.AddressFamily);
         try {
             c.NoDelay = true;
             c.SendBufferSize = 1 << 20;
@@ -235,11 +259,24 @@ static class TputClient
         if (args.Length < 4 || !IPAddress.TryParse(args[0], out ip) || !int.TryParse(args[1], out port) ||
             !int.TryParse(args[3], out secs) || (args[2] != "up" && args[2] != "down" && args[2] != "echo") ||
             secs < 2 || secs > 120) {
-            Console.Error.WriteLine("usage: tput_client <server-ip> <port> <up|down|echo> <2..120 s> [--echo]");
+            Console.Error.WriteLine("usage: tput_client <server-ip> <port> <up|down|echo> <2..120 s> [--echo] [--wifi]");
             return 2;
         }
         string mode = args[2];
-        bool withEcho = args.Length > 4 && args[4] == "--echo" && mode != "echo";
+        bool withEcho = false, wifi = false;
+        for (int a = 4; a < args.Length; a++) {
+            if (args[a] == "--echo" && mode != "echo") withEcho = true;
+            else if (args[a] == "--wifi") wifi = true;
+            else if (args[a] != "--echo") { Console.Error.WriteLine("unknown option"); return 2; }
+        }
+        if (wifi) {
+            Local = WifiAddress();
+            if (Local == null) {
+                Emit("{\"side\":\"client\",\"error\":\"no single operational Wi-Fi IPv4 address\"}");
+                return 1;
+            }
+        }
+        Emit("{\"side\":\"client\",\"event\":\"start\",\"source\":\"" + (wifi ? "wifi" : "default") + "\"}");
         List<Thread> th = new List<Thread>();
         if (mode == "echo" || withEcho) {
             Thread e = new Thread(delegate() { try { Echo(ip, port, secs); } catch (Exception x) { Emit("{\"side\":\"client\",\"mode\":\"echo\",\"error\":\"" + ErrName(x) + "\"}"); } });

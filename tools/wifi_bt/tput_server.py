@@ -23,6 +23,7 @@ client received by at most the socket buffers (a few MiB), i.e. under 1 % of a 3
 import argparse
 import ipaddress
 import json
+import re
 import selectors
 import socket
 import sys
@@ -30,6 +31,7 @@ import threading
 import time
 
 BLOCK = 256 * 1024
+re_ifname = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,15}$")
 MAX_SECONDS = 120
 HEADER_MAX = 64
 
@@ -52,6 +54,21 @@ def parse_header(line):
     except ValueError:
         return None
     return parts[1], max(1, min(MAX_SECONDS, secs))
+
+
+def address_of_interface(ifname, runner=None):
+    """The first IPv4 address of a local interface, read from `ifconfig <ifname>` (macOS and
+    BSD print 'inet a.b.c.d ...'); never printed or stored.  ValueError when there is none."""
+    import subprocess
+    if not re_ifname.match(ifname or ""):
+        raise ValueError("bad interface name")
+    out = (runner or (lambda a: subprocess.run(a, capture_output=True, text=True, timeout=5).stdout))(
+        ["/sbin/ifconfig", ifname])
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet":
+            return check_bind_address(parts[1])
+    raise ValueError("no IPv4 address on that interface")
 
 
 def check_bind_address(addr):
@@ -166,14 +183,17 @@ def run(bind, port, run_seconds, max_conn, out=sys.stdout, ready=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--bind", required=True, help="bench-facing IP address of this Mac (no wildcard)")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--bind", help="bench-facing IP address of this Mac (no wildcard)")
+    g.add_argument("--bind-if", help="bench-facing interface (e.g. en0): its own IPv4 address, resolved now, never printed")
     ap.add_argument("--port", type=int, default=5299)
     ap.add_argument("--run-seconds", type=int, required=True, help="the server exits after this (<= 1800: one sheet batch)")
     ap.add_argument("--max-conn", type=int, default=2)
     a = ap.parse_args(argv)
     if not 1 <= a.run_seconds <= 1800 or not 1 <= a.max_conn <= 32:
         ap.error("run-seconds 1..1800, max-conn 1..32")
-    run(a.bind, a.port, a.run_seconds, a.max_conn)
+    addr = a.bind if a.bind else address_of_interface(a.bind_if)
+    run(addr, a.port, a.run_seconds, a.max_conn)
 
 
 if __name__ == "__main__":
