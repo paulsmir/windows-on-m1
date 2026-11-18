@@ -446,6 +446,7 @@ unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *
   if (Drill == 0) return 0ULL;
   return (unsigned long long)AdmissionPoolDrillPending(Drill) |
          (Drill->ClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED : 0ULL) |
+         (Drill->PollEnabled != 0u ? ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED : 0ULL) |
          ((Drill->Arms & ADMISSION_POOL_DRILL_PENDING_ARMS_MASK)
           << ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT);
 }

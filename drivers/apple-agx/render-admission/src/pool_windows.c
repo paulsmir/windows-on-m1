@@ -298,8 +298,9 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   /* R1 diagnostic drill (Wom1PoolRefuseDrill; all zero: off). */
   ADMISSION_POOL_DRILL Drill;
   /* C2: set (under Lock) by an unlock that saw a reclaim condition; the
-   * periodic wake runs the reclaim body only when it is set, because since
-   * C2 the timer also runs for the drill poll alone. */
+   * periodic wake runs the reclaim body only when it is set, because with
+   * the opt-in drill poll (C4, Drill.PollEnabled) the timer also runs for the
+   * poll alone. */
   BOOLEAN ReclaimWake;
 } ADMISSION_POOL_RUNTIME;
 
@@ -803,6 +804,22 @@ static VOID AdmissionPoolReclaimLocked(ADMISSION_POOL_RUNTIME *Pool) {
   }
 }
 
+/* Under the pool lock: whether this unlock arms the periodic timer. The
+ * reclaim condition (idle candidates or surplus slabs) is the pre-C2 one and
+ * also asks the wake for the reclaim body (ReclaimWake). C4: only with
+ * Wom1PoolRefuseDrillPoll=1 (Drill.PollEnabled, read once at pool start)
+ * does every unlock arm it, for the drill poll; switch absent or 0 (the
+ * default): exactly the pre-C2 timer - no periodic wake without a reclaim
+ * condition and no registry access after pool start. */
+static BOOLEAN AdmissionPoolWakeWanted(ADMISSION_POOL_RUNTIME *Pool) {
+  if (Pool->Demand.Candidates != 0u ||
+      AdmissionPoolSlabHasSurplus(&Pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
+    Pool->ReclaimWake = TRUE;
+    return TRUE;
+  }
+  return Pool->Drill.PollEnabled != 0u ? TRUE : FALSE;
+}
+
 _Use_decl_annotations_ ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(
     ADMISSION_CONTEXT *Context) {
   ADMISSION_POOL_RUNTIME *pool;
@@ -946,14 +963,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedReserved = pool->Slabs.Reserved;
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
-  /* Idle granules and cached empty slabs wait for the periodic reclaim.
-   * C2: the timer runs whenever the pool runs (the drill poll, see
-   * AdmissionPoolRefuseDrillPoll); only these conditions ask the next wake
-   * for the reclaim body, exactly as they armed the timer before C2. */
-  if (pool->Demand.Candidates != 0u ||
-      AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS))
-    pool->ReclaimWake = TRUE;
-  if (InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
+  /* Idle granules and cached empty slabs wait for the periodic reclaim
+   * (AdmissionPoolWakeWanted; with the opt-in drill poll every unlock). */
+  if (AdmissionPoolWakeWanted(pool) &&
+      InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
     LARGE_INTEGER due;
     due.QuadPart = -ADMISSION_POOL_RECLAIM_PERIOD_MS * 10000LL;
@@ -1388,10 +1401,13 @@ static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
                                           ADMISSION_POOL_DRILL *Drill);
 
 /* C2 (run-time arm; EXP2733: every drill arm needed an adapter restart, and
- * the restarted device got a much smaller segment): the periodic wake reads
+ * the restarted device got a much smaller segment), OPT-IN since C4: only
+ * when REG_DWORD Wom1PoolRefuseDrillPoll=1 was set at pool start
+ * (AdmissionPoolRefuseDrillPollEnabled; absent or 0: the drill is armed at
+ * pool start only and no wake reads the registry) the periodic wake reads
  * Wom1PoolRefuseDrill while no drill is pending and arms it without a
- * restart. The timer runs for as long as the pool runs (every pool unlock
- * re-arms it), so the MAXIMUM DELAY between writing the value and the arm is
+ * restart. The timer then runs for as long as the pool runs (every pool
+ * unlock re-arms it, AdmissionPoolWakeWanted), so the MAXIMUM DELAY between writing the value and the arm is
  * one ADMISSION_POOL_RECLAIM_PERIOD_MS (500 ms) plus the DelayedWorkQueue
  * latency; a value written while a drill is pending waits until its counts
  * are used up, then the same bound applies. The read is the start path itself
@@ -1450,7 +1466,8 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                                ADMISSION_POOL_EMERGENCY_REFILL_STEP);
         pool->StageExact = TRUE;
       }
-      poll = AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;
+      poll = pool->Drill.PollEnabled != 0u &&
+             AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;
       AdmissionMemoryPoolUnlock(pool->Context);
     }
     /* C2: registry I/O at PASSIVE_LEVEL, outside the pool lock. */
@@ -1951,7 +1968,8 @@ static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
 }
 
 /* R1 diagnostic drill: REG_DWORD Wom1PoolRefuseDrill (device key), read at
- * pool start and (C2) by the periodic worker (AdmissionPoolRefuseDrillPoll);
+ * pool start and, only with Wom1PoolRefuseDrillPoll=1 (C2/C4), by the
+ * periodic worker (AdmissionPoolRefuseDrillPoll);
  * absent, another type or unreadable: 0 (off). Encoding and rules:
  * ADMISSION_POOL_DRILL in render_pool_demand.h. C3: REG_DWORD
  * Wom1PoolRefuseDrillPid (0 or absent: any process) and
@@ -1985,6 +2003,23 @@ static int AdmissionPoolRefuseDrillClear(void *Key) {
       return 0;
   }
   return NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
+}
+
+/* C4: REG_DWORD Wom1PoolRefuseDrillPoll (device key), read once at pool
+ * start like the other Wom1Pool* start switches and NOT consumed: 1 enables
+ * the run-time drill poll (AdmissionPoolRefuseDrillPoll); absent, another
+ * type or any other value: off. */
+static unsigned int AdmissionPoolRefuseDrillPollEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG value = 0u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return 0u;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolRefuseDrillPoll", &value))
+    value = 0u;
+  ZwClose(key);
+  return value == 1u ? 1u : 0u;
 }
 
 static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
@@ -2360,6 +2395,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)
       ? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;
   AdmissionPoolRefuseDrillStart(Context, &pool->Drill);
+  pool->Drill.PollEnabled = AdmissionPoolRefuseDrillPollEnabled(Context);
   pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;

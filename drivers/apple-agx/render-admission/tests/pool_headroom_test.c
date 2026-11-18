@@ -1118,6 +1118,7 @@ static void test_must_complete_larger_than_the_reserve(void) {
  * reserve refill (that wake did not exist before C2). */
 static void test_refuse_drill_armed_at_run_time(void) {
     reset_emergency();
+    pool.Drill.PollEnabled = 1u; /* C4: Wom1PoolRefuseDrillPoll=1 */
     for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
     assert(pool.Slabs.EmergencySlabs == ES);
     /* default: the wake reads nothing and arms nothing */
@@ -1230,6 +1231,7 @@ static void test_refuse_drill_filter_and_default_identity(void) {
     assert(!base.drill_refusals && !pool.Drill.Arms);
     /* armed for pid 4242; the sequence runs as pid 100 */
     reset_emergency();
+    pool.Drill.PollEnabled = 1u;
     reg_drill = 0x00ff00ffu; reg_pid = 4242u;
     poll_tick();
     assert(pool.Drill.Arms == 1u && pool.Drill.Pid == 4242u && !reg_drill && !reg_pid);
@@ -1238,6 +1240,7 @@ static void test_refuse_drill_filter_and_default_identity(void) {
     assert(memcmp(&base, &other, sizeof(base)) == 0);
     /* matching process, but a skip larger than its reservations */
     reset_emergency();
+    pool.Drill.PollEnabled = 1u;
     reg_drill = 0x00ff00ffu; reg_skip = 1000u;
     poll_tick();
     run_reservation_sequence(&other);
@@ -1245,6 +1248,7 @@ static void test_refuse_drill_filter_and_default_identity(void) {
     assert(memcmp(&base, &other, sizeof(base)) == 0);
     /* the filter at work: pid 4242, skip 2, one ordinary refusal */
     reset_emergency();
+    pool.Drill.PollEnabled = 1u;
     for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
     reg_drill = 1u; reg_pid = 4242u; reg_skip = 2u;
     poll_tick();
@@ -1261,7 +1265,46 @@ static void test_refuse_drill_filter_and_default_identity(void) {
     assert(AdmissionMemoryPoolReserve(&context, G));
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C4 (C2 made opt-in): a production pool must not run a 2 Hz work item with
+ * registry I/O for a diagnostic. With Wom1PoolRefuseDrillPoll absent/0 the
+ * wake decision of every unlock is exactly the one before C2 (candidates or
+ * surplus slabs; nothing else arms the timer), and no wake ever touches the
+ * registry, whatever is stored there; with the switch on every unlock asks
+ * for a wake (the 500 ms bound) while only reclaim conditions ask for the
+ * reclaim body (ReclaimWake), in both modes. */
+static void test_refuse_drill_poll_is_opt_in(void) {
+    ADMISSION_POOL_PLACEMENT placement = {0};
+    reset();
+    assert(!pool.Drill.PollEnabled);
+    /* off, no reclaim condition: no timer, no reclaim wake */
+    assert(!AdmissionPoolWakeWanted(&pool) && !pool.ReclaimWake);
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(!AdmissionPoolWakeWanted(&pool) && !pool.ReclaimWake);
+    /* off, a reclaim condition (a candidate): the pre-C2 arm, and the body */
+    assert(AdmissionPoolDemandPlace(&pool.Demand, &placement, 0, G) == AdmissionPoolPlaced);
+    AdmissionPoolDemandUnplace(&pool.Demand, &placement);
+    assert(pool.Demand.Candidates != 0u);
+    assert(AdmissionPoolWakeWanted(&pool) && pool.ReclaimWake);
+    /* off: wakes (reclaim or not) never read the device key */
+    reg_drill = 1u;
+    worker_tick();
+    poll_tick();
+    assert(reg_reads == 0 && reg_drill == 1u && !AdmissionPoolDrillPending(&pool.Drill));
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    /* on: every unlock asks for a wake, the reclaim body still only for a
+     * reclaim condition; the stored value is armed by the next wake */
+    reset();
+    pool.Drill.PollEnabled = 1u;
+    assert(AdmissionPoolWakeWanted(&pool) && !pool.ReclaimWake);
+    reg_drill = 1u;
+    poll_tick();
+    assert(reg_reads == 1 && reg_drill == 0u && AdmissionPoolDrillPending(&pool.Drill) == 1u);
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+}
+
 int main(void) {
+    test_refuse_drill_poll_is_opt_in();
     test_refuse_drill_filter_and_default_identity();
     test_refuse_drill_armed_at_run_time();
     test_must_complete_larger_than_the_reserve();

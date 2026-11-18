@@ -216,9 +216,11 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
    * RefusalCounts[low_memory], like real ones), and what is left of the
    * drill in its registry encoding (0: off or used up); bit 32
    * (ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED): a value was found but could
-   * not be cleared, so it was not armed; C2 (same size and version): bits
-   * 40-63 count the values consumed (arms) modulo 2^24, at pool start or by
-   * the periodic worker, so an arm without a restart is visible. */
+   * not be cleared, so it was not armed; C4 (same size and version): bit 33
+   * = Wom1PoolRefuseDrillPoll=1 at pool start (run-time poll enabled); C2:
+   * bits 40-63 count the values consumed (arms) modulo 2^24, at pool start
+   * or (poll enabled) by the periodic worker, so an arm without a restart is
+   * visible. */
   unsigned long long DrillRefusals, DrillPending;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
@@ -525,8 +527,9 @@ void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
                                 int Refusal, unsigned long long NowMs);
 
 /* R1 diagnostic drill, default off: REG_DWORD Wom1PoolRefuseDrill (device
- * key, read at pool start and, since C2, by the periodic worker while no
- * drill is pending: AdmissionPoolDrillAdopt) makes the next reservations meet a floor refusal
+ * key, read at pool start; C2/C4: also by the periodic worker while no drill
+ * is pending, ONLY when REG_DWORD Wom1PoolRefuseDrillPoll=1 was set at pool
+ * start - PollEnabled, AdmissionPoolDrillAdopt) makes the next reservations meet a floor refusal
  * regardless of memory, so the refusal paths and the emergency reserve can be
  * exercised on demand. ONE-SHOT (D1): a non-zero value is written back as 0
  * and the key flushed before the drill is armed, so it arms one pool start
@@ -556,6 +559,11 @@ typedef struct _ADMISSION_POOL_DRILL {
    * matching reservations of a kind that still has a count left pass, each
    * using up one Skip, before the first refusal. Not in the receipt. */
   unsigned int Pid, Skip;
+  /* C4: Wom1PoolRefuseDrillPoll=1 at pool start (pool_windows.c): the
+   * periodic worker may arm the drill at run time. Set once by the pool
+   * start; no decode, arm or adoption changes it. Receipt DrillPending
+   * bit 33. */
+  unsigned int PollEnabled, Reserved;
   /* Reservations the drill made fail (receipt DrillRefusals). C2: values
    * consumed (a successful clear; an undefined encoding counts and arms
    * nothing). Both accumulate over the pool's life: an arm never resets
@@ -586,9 +594,11 @@ void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
  * worker does not read while a drill is pending). */
 int AdmissionPoolDrillAdopt(ADMISSION_POOL_DRILL *Drill, const ADMISSION_POOL_DRILL *Fresh);
 /* Receipt DrillPending: AdmissionPoolDrillPending in bits 0-31, bit 32 when
- * the last value read could not be consumed (then bits 0-31 are 0), bits
- * 33-39 zero, and (C2) Arms modulo 2^24 in bits 40-63. */
+ * the last value read could not be consumed (then bits 0-31 are 0), bit 33
+ * (C4) when the run-time poll is enabled (PollEnabled), bits 34-39 zero, and
+ * (C2) Arms modulo 2^24 in bits 40-63. */
 #define ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED 0x100000000ULL
+#define ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED 0x200000000ULL
 #define ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT 40u
 #define ADMISSION_POOL_DRILL_PENDING_ARMS_MASK 0xffffffULL
 unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill);

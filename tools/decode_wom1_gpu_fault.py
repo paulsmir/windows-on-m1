@@ -708,9 +708,12 @@ def decode_pool(data):
             pending_reserve_empty=bool(pending & 0x80000000),
             clear_failed=bool(pending & (1 << 32)),
             drill_arms=pending >> 40,
+            run_time_poll=bool(pending & (1 << 33)),
             meaning=('Wom1PoolRefuseDrill (diagnostic, default off, one-shot: the KMD writes 0 '
-                     'back before arming; read at pool start and, while nothing is pending, '
-                     'by the periodic worker within 500 ms): floor refusals the drill forced '
+                     'back before arming; read at pool start and, only when run_time_poll '
+                     '(Wom1PoolRefuseDrillPoll=1 at pool start, DrillPending bit 33), also by '
+                     'the periodic worker within 500 ms while nothing is pending): floor '
+                     'refusals the drill forced '
                      '(cumulative); they are also counted in reserve_failures, '
                      'floor_refusals and refusal_counts.low_memory; pending = what is left '
                      'of the drill; clear_failed = the last value found could not be '

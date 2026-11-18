@@ -929,6 +929,41 @@ static void test_refuse_drill_filter_and_skip(void)
     assert(!store.Value && !store.Pid && !store.Skip);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C4: the run-time poll is opt-in (REG_DWORD Wom1PoolRefuseDrillPoll=1, read
+ * once at pool start, never consumed). Its state is part of the drill, is
+ * kept by every decode, arm and adoption, and is reported in receipt
+ * DrillPending bit 33 (ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED); off by
+ * default, so a default receipt is unchanged. */
+static void test_refuse_drill_poll_switch_in_receipt(void)
+{
+    struct drill_store store = { 1u, 0, 0u, 0u, 0u };
+    ADMISSION_POOL_DRILL drill, fresh;
+    memset(&drill, 0, sizeof(drill));
+    memset(&fresh, 0, sizeof(fresh));
+    assert(ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED == (1ULL << 33));
+    assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
+    drill.PollEnabled = 1u;
+    assert(AdmissionPoolDrillReceiptPending(&drill) == ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED);
+    drill_seen_at_clear = &drill;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, 0u, 0u, drill_store_clear, &store);
+    assert(drill.PollEnabled == 1u && AdmissionPoolDrillPending(&drill) == 1u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) ==
+           (1ULL | ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED | (1ULL << 40)));
+    assert(AdmissionPoolDrillTake(&drill, 0, 0u) == ADMISSION_POOL_DRILL_FLOOR);
+    AdmissionPoolDrillDecode(&drill, 0u);
+    assert(drill.PollEnabled == 1u);
+    store.Value = 2u;
+    drill_seen_at_clear = &fresh;
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1 && drill.PollEnabled == 1u);
+    store.Value = 3u; store.FailClear = 1;
+    while (AdmissionPoolDrillTake(&drill, 0, 0u)) {}
+    memset(&fresh, 0, sizeof(fresh));
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, 0u, 0u, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1 && drill.PollEnabled == 1u);
+}
+
 int main(void)
 {
     test_low_memory_span();
@@ -936,6 +971,7 @@ int main(void)
     test_refuse_drill_is_one_shot();
     test_refuse_drill_rearms_at_run_time();
     test_refuse_drill_filter_and_skip();
+    test_refuse_drill_poll_switch_in_receipt();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

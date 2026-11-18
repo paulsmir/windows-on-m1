@@ -173,17 +173,45 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         source = (RENDER / 'src/pool_windows.c').read_text()
         unlock = function(source, 'AdmissionMemoryPoolUnlock')
-        self.assertRegex(unlock, r'if \(pool->Demand\.Candidates != 0u \|\|\s*'
-                                 r'AdmissionPoolSlabHasSurplus\(&pool->Slabs, '
-                                 r'ADMISSION_POOL_SPARE_SLABS\)\)\s*pool->ReclaimWake = TRUE;')
-        self.assertRegex(unlock, r'if \(InterlockedCompareExchange\(&pool->Stopping, 0, 0\) == 0 &&\s*'
-                                 r'InterlockedCompareExchange\(&pool->TimerArmed, 1, 0\) == 0\) \{')
+        wake = function(source, 'AdmissionPoolWakeWanted')
+        # C4: the pre-C2 reclaim condition, verbatim from 15491976e, decides
+        # the reclaim wake; only the opt-in switch adds a wake without it.
+        self.assertRegex(wake, r'if \(Pool->Demand\.Candidates != 0u \|\|\s*'
+                               r'AdmissionPoolSlabHasSurplus\(&Pool->Slabs, '
+                               r'ADMISSION_POOL_SPARE_SLABS\)\) \{\s*'
+                               r'Pool->ReclaimWake = TRUE;\s*return TRUE;\s*\}\s*'
+                               r'return Pool->Drill\.PollEnabled != 0u \? TRUE : FALSE;')
+        self.assertRegex(unlock, r'if \(AdmissionPoolWakeWanted\(pool\) &&\s*'
+                                 r'InterlockedCompareExchange\(&pool->Stopping, 0, 0\) == 0 &&\s*'
+                                 r'InterlockedCompareExchange\(&pool->TimerArmed, 1, 0\) == 0\) \{\s*'
+                                 r'LARGE_INTEGER due;\s*'
+                                 r'due\.QuadPart = -ADMISSION_POOL_RECLAIM_PERIOD_MS \* 10000LL;\s*'
+                                 r'\(void\)KeSetTimer\(&pool->Timer, due, &pool->Dpc\);')
+        self.assertEqual(unlock.count('KeSetTimer('), 1)
         self.assertLess(unlock.index('KeSetTimer('), unlock.index('ExReleaseFastMutex(&pool->Lock);'))
         self.assertIn('pool->Drill.Arms', unlock[:unlock.index('BOOLEAN exact')])
         work = function(source, 'AdmissionPoolReclaimWork')
         self.assertIn('if (pool->ReclaimWake) {', work)
         self.assertIn('pool->ReclaimWake = FALSE;', work)
-        self.assertIn('poll = AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;', work)
+        self.assertIn('poll = pool->Drill.PollEnabled != 0u &&\n'
+                      '             AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;', work)
+        self.assertEqual(source.count('AdmissionPoolRefuseDrillPoll(pool)'), 1)
+        # C4: the switch is read once at pool start, before publication, from
+        # the device key with query access only (never consumed)
+        reader = function(source, 'AdmissionPoolRefuseDrillPollEnabled')
+        self.assertIn('L"Wom1PoolRefuseDrillPoll"', reader)
+        self.assertIn('KEY_QUERY_VALUE, &key', reader)
+        self.assertNotIn('KEY_SET_VALUE', reader)
+        self.assertNotIn('ZwSetValueKey', reader)
+        self.assertIn('return value == 1u ? 1u : 0u;', reader)
+        self.assertIn('ZwClose(key);', reader)
+        self.assertEqual(source.count('L"Wom1PoolRefuseDrillPoll"'), 1)
+        start = function(source, 'AdmissionPoolDemandStart')
+        line = 'pool->Drill.PollEnabled = AdmissionPoolRefuseDrillPollEnabled(Context);'
+        self.assertIn(line, start)
+        self.assertLess(start.index(line), start.index('Context->PoolDemand = pool;'))
+        self.assertLess(start.index('AdmissionPoolRefuseDrillStart(Context, &pool->Drill);'),
+                        start.index(line))
         call = work.index('if (poll) AdmissionPoolRefuseDrillPoll(pool);')
         self.assertLess(work.index('AdmissionMemoryPoolUnlock(pool->Context);'), call)
         self.assertLess(call, work.index('InterlockedDecrement(&pool->WorkPending);'))
@@ -237,7 +265,8 @@ class PoolHeadroomTest(unittest.TestCase):
             names.append('AdmissionPoolPressureWaits')
         names += ['AdmissionMemoryPoolExecuted', 'AdmissionMemoryPoolReserve',
                   'AdmissionMemoryPoolReserveEx', 'AdmissionMemoryPoolUnreserve',
-                  'AdmissionMemoryPoolReclaim', 'AdmissionPoolRefuseDrillPoll',
+                  'AdmissionMemoryPoolReclaim', 'AdmissionPoolWakeWanted',
+                  'AdmissionPoolRefuseDrillPoll',
                   'AdmissionPoolReclaimWork',
                   'AdmissionPoolZeroLeaseTimed', 'AdmissionMemoryPoolTvbTake',
                   'AdmissionMemoryPoolTvbGive']
