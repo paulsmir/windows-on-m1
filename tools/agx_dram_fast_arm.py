@@ -27,6 +27,10 @@ Verdict:
   SLOW_SAMPLED  as SLOW but some P tr > 0, and the guest frequency samples
                 (--fingerprint) show a P core at or above --fast-mhz in at most
                 --max-fast-share of the sampled seconds
+  FAST_HELD / SLOW_HELD  (--held fast|slow, m1n1 built with DRAM_POLICY_OP): every
+                window line has the matching dram_fast AND is followed by its
+                "HV: CPPC dram policy=N dram_fast=B" line with the matching policy
+                (1 fast, 2 slow).  P transitions are irrelevant: the hold decides.
   MIXED         anything else: not evidence for either configuration
   INSUFFICIENT  fewer than --min-lines window lines (repeat the arm)
 
@@ -42,6 +46,7 @@ import sys
 
 LINE = re.compile(
     r"HV: CPPC dt_ms=(\d+) .*?\| P [^|]*?\btr=(\d+) ps=(\d+) \| dram_fast=([01])\s*$")
+POLICY = re.compile(r"HV: CPPC dram policy=(\d) dram_fast=([01])\s*$")
 FP = re.compile(
     r"^FP (\S+) \\processor information\(\d+,(\d+)\)\\processor frequency (\d+)", re.I)
 
@@ -54,6 +59,32 @@ def parse(text):
         if m:
             rows.append(tuple(int(m.group(i)) for i in (1, 2, 3, 4)))
     return rows
+
+
+def parse_held(text):
+    """-> [(dt_ms, p_tr, p_ps, dram_fast, policy or None)]: each CPPC line with the policy
+    line m1n1 printed right after it (None when no policy line follows)."""
+    rows = []
+    for raw in text.splitlines():
+        raw = raw.rstrip("\r")
+        m = LINE.search(raw)
+        if m:
+            rows.append([int(m.group(i)) for i in (1, 2, 3, 4)] + [None])
+            continue
+        m = POLICY.search(raw)
+        if m and rows and rows[-1][4] is None and int(m.group(2)) == rows[-1][3]:
+            rows[-1][4] = int(m.group(1))
+    return [tuple(r) for r in rows]
+
+
+def classify_held(rows, held, skip_first=False, min_lines=2):
+    want_fast, want_policy = (1, 1) if held == "fast" else (0, 2)
+    rows = rows[1:] if skip_first else rows
+    if len(rows) < min_lines:
+        return "INSUFFICIENT"
+    if all(f == want_fast and pol == want_policy for _, _, _, f, pol in rows):
+        return "FAST_HELD" if held == "fast" else "SLOW_HELD"
+    return "MIXED"
 
 
 def fast_sample_share(text, fast_mhz=2184, p_first_core=4):
@@ -109,12 +140,21 @@ def main(argv=None):
     ap.add_argument("--p-first-core", type=int, default=4)
     ap.add_argument("--max-fast-share", type=float, default=0.10)
     ap.add_argument("--min-fast-share", type=float, default=0.90)
+    ap.add_argument("--held", choices=("fast", "slow"))
     a = ap.parse_args(argv)
     share = None
     if a.fingerprint:
         with open(a.fingerprint, "rb") as f:
             share = fast_sample_share(f.read().decode("ascii", "ignore"), a.fast_mhz,
                                       a.p_first_core)
+    if a.held:
+        with open(a.path, "rb") as f:
+            rows = parse_held(f.read().decode("ascii", "ignore"))
+        used = rows[1:] if a.skip_first else rows
+        print("DRAM_ARM %s lines=%d window_ms=%d held=%s verdict=%s" % (
+            a.tag, len(used), sum(x[0] for x in used), a.held,
+            classify_held(rows, a.held, a.skip_first, a.min_lines)))
+        return 0
     with open(a.path, "rb") as f:
         r = classify(parse(f.read().decode("ascii", "ignore")), a.min_ps, a.skip_first,
                      a.min_lines, share, a.max_fast_share, a.min_fast_share)

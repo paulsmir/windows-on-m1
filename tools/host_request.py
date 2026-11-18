@@ -16,6 +16,11 @@ Request lines (``#`` starts a comment):
                Enable (Command bit 1) of one function through the physical ECAM, so
                the guest driver's next forwarded BAR access completes with an error.
                Prints the Command value before and after.  Nothing else is written.
+    dram follow|fast|slow
+               DRAMFAST-2 0xc31 (m1n1 built with DRAM_POLICY_OP=1): DRAM configuration
+               policy of the HV CPPC device - follow the P cluster (default rule), hold
+               the fast configuration, hold the boot (slow) one.  Prints the previous
+               policy; -1 = refused (image without the op, CPPC not mapped, bad value).
 """
 
 import pathlib
@@ -24,6 +29,8 @@ import struct
 P_DISPLAY_INJECT_REFUSE_SWAPS = 0x110B
 P_DISPLAY_INJECT_DROP_LATCHES = 0x110C
 P_DISPLAY_SCANOUT_RECOVERY_STATUS = 0x110D
+P_HV_CPPC_DRAM_POLICY = 0xC31
+DRAM_POLICIES = {"follow": 0, "fast": 1, "slow": 2}
 STATUS_SIZE = 40
 STATUS_FIELDS = ("latch_deadline_expiries", "latch_poll_errors", "late_latches_ignored",
                  "injected_refusals", "dropped_latches", "pending_refuse_swaps",
@@ -53,6 +60,9 @@ def parse(text):
             if ecam & 0xfffff or not (1 <= bus <= 255 and 0 <= dev <= 31 and 0 <= fn <= 7):
                 raise ValueError(f"line {number}: bad ECAM/BDF in {raw!r}")
             requests.append(("mse", (ecam, bus, dev, fn, words[5].lower() == "on")))
+            continue
+        if verb == "dram" and len(words) == 2 and words[1].lower() in DRAM_POLICIES:
+            requests.append(("dram", DRAM_POLICIES[words[1].lower()]))
             continue
         if verb in ("refuse", "drop") and len(words) == 2 and words[1].isdigit():
             count = int(words[1])
@@ -90,6 +100,12 @@ def execute(proxy, requests):
             proxy.write16(reg, after)
             lines.append(f"HOST_REQUEST mse {bus:02x}:{dev:02x}.{fn} {'on' if on else 'off'} "
                          f"command 0x{before:04x} -> 0x{proxy.read16(reg):04x}")
+            continue
+        if verb == "dram":
+            previous = proxy.request(P_HV_CPPC_DRAM_POLICY, count, signed=True)
+            name = next(k for k, v in DRAM_POLICIES.items() if v == count)
+            lines.append(f"HOST_REQUEST dram {name} previous_policy={previous}"
+                         + (" REFUSED" if previous < 0 else ""))
             continue
         op = P_DISPLAY_INJECT_REFUSE_SWAPS if verb == "refuse" else P_DISPLAY_INJECT_DROP_LATCHES
         previous = proxy.request(op, count, signed=True)

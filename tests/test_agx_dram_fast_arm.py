@@ -68,6 +68,18 @@ class DramFastArm(unittest.TestCase):
         self.assertEqual(verdict(FAST_TR22, FAST_TR0, skip_first=True), "INSUFFICIENT")
         self.assertEqual(m.classify(m.parse("HV: other\n"))["verdict"], "INSUFFICIENT")
 
+    def test_held_arm_needs_the_policy_line_after_every_window_line(self):
+        pol_fast = "TTY> HV: CPPC dram policy=1 dram_fast=1"
+        pol_slow = "TTY> HV: CPPC dram policy=2 dram_fast=0"
+        held = lambda text, which: m.classify_held(m.parse_held(text), which)
+        # transitions do not matter while the hold is proven for each window
+        self.assertEqual(held("\n".join([FAST_TR22, pol_fast, FAST_TR22, pol_fast]), "fast"), "FAST_HELD")
+        self.assertEqual(held("\n".join([SLOW_TR3, pol_slow, SLOW_TR3, pol_slow]), "slow"), "SLOW_HELD")
+        # a window without its policy line, or with the other policy, is not proven
+        self.assertEqual(held("\n".join([FAST_TR22, pol_fast, FAST_TR22]), "fast"), "MIXED")
+        self.assertEqual(held("\n".join([SLOW_TR3, pol_fast.replace("dram_fast=1", "dram_fast=0"), SLOW_TR3, pol_slow]), "slow"), "MIXED")
+        self.assertEqual(held("\n".join([FAST_TR22, pol_fast]), "fast"), "INSUFFICIENT")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,33 @@ class HostRequestTests(unittest.TestCase):
             host_request.parse(f"drop {host_request.MAX_COUNT + 1}")
 
 
+class DramPolicyVerb(unittest.TestCase):
+    class Proxy:
+        def __init__(self, answer):
+            self.answer, self.calls = answer, []
+
+        def request(self, op, *args, **kwargs):
+            self.calls.append((op, args, kwargs))
+            return self.answer
+
+    def test_parse_accepts_only_the_three_policies(self):
+        self.assertEqual(host_request.parse("dram fast\ndram slow\ndram follow"),
+                         [("dram", 1), ("dram", 2), ("dram", 0)])
+        for bad in ("dram", "dram 1", "dram faster", "dram fast now"):
+            with self.assertRaises(ValueError):
+                host_request.parse(bad)
+
+    def test_execute_sends_op_0xc31_and_reports_the_previous_policy(self):
+        proxy = self.Proxy(0)
+        lines = host_request.execute(proxy, host_request.parse("dram fast"))
+        self.assertEqual(proxy.calls, [(0xC31, (1,), {"signed": True})])
+        self.assertEqual(lines, ["HOST_REQUEST dram fast previous_policy=0"])
+
+    def test_a_refusal_is_visible(self):
+        lines = host_request.execute(self.Proxy(-1), host_request.parse("dram slow"))
+        self.assertEqual(lines, ["HOST_REQUEST dram slow previous_policy=-1 REFUSED"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
