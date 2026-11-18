@@ -230,6 +230,25 @@ static VOID HwStop(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 }
 
 /* FSM START (the model issues it only with the IRQ enabled and the packets mapped). */
+/* Render output path registers read back at Run (receipt only; order fixed for the decoder). */
+static const USHORT AaCodecSnapRegs[AA_CODEC_SNAP_N] = {
+    CS42L83_PWR_CTL1, CS42L83_HP_CTL, CS42L83_MIXER_CHA_VOL, CS42L83_MIXER_CHB_VOL,
+    CS42L83_ASP_CLK_CFG, CS42L83_ASP_FRM_CFG, CS42L83_ASP_RX_DAI0_EN, CS42L83_ASP_RX_DAI0_CH1_AP_RES,
+    CS42L83_MCLK_SRC_SEL, CS42L83_PLL_LOCK_STATUS, CS42L83_OSC_SWITCH, CS42L83_FS_RATE_EN,
+};
+
+static VOID CodecSnap(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_RECEIPT *R)
+{
+    ULONG i;
+
+    for (i = 0; i < AA_CODEC_SNAP_N; i++) {
+        UCHAR v = 0xee; /* 0xee = read failed */
+        if (!NT_SUCCESS(AaCodecRead(Ctx, AaCodecSnapRegs[i], &v)))
+            v = 0xee;
+        R->CodecRegs[i] = v;
+    }
+}
+
 static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
 {
     AA_STREAM_STATE *s = &Ctx->Strm[Dir];
@@ -239,6 +258,7 @@ static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     NTSTATUS status;
 
     status = RunBuilt(Ctx, rx ? AaMcaPlanRxArm(&link, &plan) : AaMcaPlanTxArm(&link, &plan), &plan);
+    AaStreamNote(Ctx, Dir, AA_SS_MCA_ARM, status);
     if (!NT_SUCCESS(status))
         return status;
     /* Channel setup + both descriptor pushes under StreamLock: the DPC can
@@ -249,11 +269,17 @@ static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     status = AaAdmacStart(Ctx, s);
     s->Running = NT_SUCCESS(status);
     WdfSpinLockRelease(Ctx->StreamLock);
-    if (NT_SUCCESS(status))
+    AaStreamNote(Ctx, Dir, AA_SS_ADMAC_START, status); /* after the spin lock: the note may write the registry */
+    if (NT_SUCCESS(status)) {
         status = RunBuilt(Ctx, rx ? AaMcaPlanRxRun(&link, &plan) : AaMcaPlanTxRun(&link, &plan), &plan);
+        AaStreamNote(Ctx, Dir, AA_SS_MCA_RUN, status);
+    }
     /* Render: leave mute only now that DMA data reaches the codec (ramp from mute). */
-    if (NT_SUCCESS(status) && !rx)
+    if (NT_SUCCESS(status) && !rx) {
         status = MixerRamp(Ctx, CS42L83_MIXER_MUTE_DB, HpTargetDb(Ctx), 3u, 2000u);
+        CodecSnap(Ctx, &s->Rcpt); /* read-only: the output path as it stands after the ramp */
+        AaStreamNote(Ctx, Dir, AA_SS_RAMP, status);
+    }
     if (!NT_SUCCESS(status))
         HwStop(Ctx, Dir); /* the model records START failed -> faulted, stays PREPARED */
     return status;
@@ -294,7 +320,8 @@ static NTSTATUS Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_model_act A)
         return STATUS_SUCCESS;
     case AA_MA_MAP:
         for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++)
-            status = AaDmaMap(Ctx, &s->Packets[i], dir, i);
+            if (s->Packets[i].Raw) /* a timer-driven stream has one buffer (EXP2739) */
+                status = AaDmaMap(Ctx, &s->Packets[i], dir, i);
         if (!NT_SUCCESS(status))
             for (i = 0; i < AA_RT_PACKETS; i++)
                 AaDmaUnmap(Ctx, &s->Packets[i], TRUE); /* no half-mapped direction (model: unmapped) */
@@ -521,13 +548,30 @@ static ULONG JackUpdateLocked(PAA_DEVICE_CONTEXT Ctx)
     BOOLEAN mic;
     int state;
 
-    if (!Ctx->Codec || !NT_SUCCESS(AaCodecRead(Ctx, Ctx->Codec->jack_status_reg, &status)))
+    if (!Ctx->Codec)
         return 0;
+    if (!NT_SUCCESS(AaCodecRead(Ctx, Ctx->Codec->jack_status_reg, &status))) {
+        /* Receipt (EXP2739: an unplug that was likely missed): poll errors keep the state. */
+        if (++Ctx->JackRcpt.PollErrors <= 16u || (Ctx->JackRcpt.PollErrors & 63u) == 0)
+            AaJackReceiptWrite(Ctx);
+        return 0;
+    }
+    Ctx->JackRcpt.LastRaw = status;
     state = Ctx->Codec->jack_state(status);
-    if (state < 0)
+    if (state < 0) {
+        if (++Ctx->JackRcpt.TransitionReads <= 16u || (Ctx->JackRcpt.TransitionReads & 63u) == 0)
+            AaJackReceiptWrite(Ctx);
         return 0; /* transition: keep the last stable state */
+    }
     if ((state != 0) == (Ctx->JackInserted != FALSE))
         return 0;
+    if (state)
+        Ctx->JackRcpt.RawAtPlug = status;
+    else
+        Ctx->JackRcpt.RawAtUnplug = status;
+    Ctx->JackRcpt.Changes++;
+    Ctx->JackRcpt.LastChangeTime = KeQueryInterruptTime();
+    AaJackReceiptWrite(Ctx);
     mic = Ctx->HeadsetMic;
     Ctx->JackInserted = state ? TRUE : FALSE;
     if (Ctx->JackInserted && AaModelHsDetectAllowed(&Ctx->Model)) {

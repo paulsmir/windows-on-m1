@@ -289,11 +289,14 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
     def test_dma_length_is_the_acx_packet_size(self):
         # Regression: descriptors and positions used the 16 KiB-rounded allocation.
         ad = (WIN / "src" / "admac.c").read_text()
-        self.assertIn("AaAdmacDescriptor(S->Packets[Packet].Iova, S->PacketBytes, words)", ad)
+        # EXP2739: the length is the DMA chunk of the ACX packet layout (AaRtChunkBytes / AaRtDescriptor):
+        # the packet for event-driven streams, half of the single packet for timer-driven ones.
+        self.assertIn("AaAdmacDescriptor(S->Packets[buf].Iova + off, S->ChunkBytes, words)", ad)
+        self.assertIn("(SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes", ad)
         self.assertNotIn(".Bytes, words)", ad)
         circ = (WIN / "src" / "circuit.c").read_text()
-        self.assertIn("AaRtPacketValid(PacketSize, AA_FRAME_BYTES", circ)
-        self.assertIn("AaRtPositionFrames(done, StrmOf(Stream)->PacketBytes, AA_FRAME_BYTES)", circ)
+        self.assertIn("AaRtChunkBytes(PacketCount, PacketSize, AA_FRAME_BYTES", circ)
+        self.assertIn("AaRtPositionFrames(done, StrmOf(Stream)->ChunkBytes, AA_FRAME_BYTES)", circ)
         self.assertNotIn("Packets[0].Bytes / AA_FRAME_BYTES", circ)
         dart = (WIN / "src" / "dart.c").read_text()
         self.assertIn("AaRtIovaOffset(Dir, Index,", dart)
@@ -439,6 +442,34 @@ class AppleAudioD0ReceiptTests(unittest.TestCase):
             text = src.read_text()
             self.assertNotRegex(text, r"if\s*\([^)]*(I2cRegs|I2cTrace|DevId)\b", src.name)
 
+
+class AppleAudioStreamStartTests(unittest.TestCase):
+    """EXP2739: 55 render stream creates, none reached packet allocation (PacketCount 1 refused, HYP)."""
+
+    def test_packet_count_one_or_two(self):
+        circ = (WIN / "src" / "circuit.c").read_text()
+        alloc = circ[circ.index("static NTSTATUS AaEvtAllocateRtPackets("):]
+        alloc = alloc[:alloc.index("\n}\n")]
+        self.assertNotIn("PacketCount != AA_RT_PACKETS", alloc)
+        self.assertIn("AaRtChunkBytes(PacketCount, PacketSize", alloc)
+        ad = (WIN / "src" / "admac.c").read_text()
+        self.assertIn("S->AcxPackets == AA_RT_PACKETS)\n            AcxRtStreamNotifyPacketComplete", ad)
+
+    def test_stream_receipt_at_every_callback(self):
+        circ = (WIN / "src" / "circuit.c").read_text()
+        for step in ("AA_SS_CREATE", "AA_SS_RTCREATE", "AA_SS_ALLOC", "AA_SS_FREE", "AA_SS_PREPARE", "AA_SS_RUN",
+                     "AA_SS_PAUSE", "AA_SS_RELEASE", "AA_SS_CLEANUP", "AA_SS_HWLAT"):
+            self.assertIn("AaStreamNote(", circ)
+            self.assertIn(step, circ, step)
+        hp = (WIN / "src" / "headphone.c").read_text()
+        for step in ("AA_SS_MCA_ARM", "AA_SS_ADMAC_START", "AA_SS_MCA_RUN", "AA_SS_RAMP"):
+            self.assertIn(step, hp, step)
+        # never under the stream spin lock (the note may write the registry)
+        start = hp[hp.index("static NTSTATUS HwStart("):]
+        start = start[:start.index("\n}\n")]
+        self.assertLess(start.index("WdfSpinLockRelease(Ctx->StreamLock);"), start.index("AA_SS_ADMAC_START"))
+        self.assertIn("JackRcpt.TransitionReads", hp)
+        self.assertIn("JackRcpt.PollErrors", hp)
 
 if __name__ == "__main__":
     unittest.main()

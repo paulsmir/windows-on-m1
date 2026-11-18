@@ -41,3 +41,30 @@ if ($t -and $cnt -ge 1) {
     elseif ($sa -band 0x00000040) { 'FIRST_XFER controller timeout (TOM)' }
     else { 'FIRST_XFER completed cleanly' }
 }
+# 0.1.12.6 stream and jack receipts (EXP2739).  AA_STREAM_RECEIPT: Calls[14], Last[14], AcxPackets, PacketSize,
+# ChunkBytes, Rate, Channels, BitsPerSample, ValidBits, BlockAlign, SubFormat GUID, CompletedAtPause (u64),
+# AdmacErrors, CodecRegs[12] (PWR_CTL1 HP_CTL MIXA MIXB ASP_CLK ASP_FRM RX_EN RX_CH1 MCLK_SRC PLL_LOCK OSC FS_RATE).
+$steps = 'CREATE','RTCREATE','ALLOC','FREE','PREPARE','RUN','PAUSE','RELEASE','CLEANUP','HWLAT','MCA_ARM','ADMAC_START','MCA_RUN','RAMP'
+foreach ($n in 'StreamRcptTx', 'StreamRcptRx') {
+    $b = $p.$n
+    if (-not $b) { $n + ' none'; continue }
+    $line = $n
+    for ($i = 0; $i -lt 14; $i++) {
+        $c = [BitConverter]::ToUInt32($b, 4 * $i); $l = [BitConverter]::ToUInt32($b, 56 + 4 * $i)
+        if ($c) { $line += ' ' + $steps[$i] + '=' + $c + '/0x' + $l.ToString('x8') }
+    }
+    $line
+    $u = 112..120 | Where-Object { ($_ - 112) % 4 -eq 0 } | ForEach-Object { [BitConverter]::ToUInt32($b, $_) }
+    $f = 124..140 | Where-Object { ($_ - 124) % 4 -eq 0 } | ForEach-Object { [BitConverter]::ToUInt32($b, $_) }
+    $g = New-Object Guid (,[byte[]]$b[144..159])
+    '  packets count=' + $u[0] + ' size=' + $u[1] + ' chunk=' + $u[2] + '  format rate=' + $f[0] + ' ch=' + $f[1] +
+        ' bits=' + $f[2] + ' valid=' + $f[3] + ' align=' + $f[4] + ' sub=' + $g
+    '  completedAtPause=' + [BitConverter]::ToUInt64($b, 160) + ' admacErrors=' + [BitConverter]::ToUInt32($b, 168) +
+        ' codec=' + (($b[172..183] | ForEach-Object { $_.ToString('x2') }) -join ' ')
+}
+$j = $p.JackRcpt
+if ($j) {
+    $w = 0..5 | ForEach-Object { [BitConverter]::ToUInt32($j, 4 * $_) }
+    'JackRcpt lastRaw=0x' + $w[0].ToString('x2') + ' atPlug=0x' + $w[1].ToString('x2') + ' atUnplug=0x' + $w[2].ToString('x2') +
+        ' changes=' + $w[3] + ' transitionReads=' + $w[4] + ' pollErrors=' + $w[5] + ' lastChange100ns=' + [BitConverter]::ToUInt64($j, 24)
+} else { 'JackRcpt none' }

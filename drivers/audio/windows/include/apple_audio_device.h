@@ -65,12 +65,58 @@ typedef struct _AA_DART_TABLES {
 } AA_DART_TABLES;
 
 /* One direction of the headphone link (render = ADMAC TX, capture = ADMAC RX). */
+/* Stream receipt (EXP2739: 55 creates, no allocation, nothing told us why).  One per direction, written to
+ * Services\AppleAudio\Parameters as StreamRcptTx / StreamRcptRx at every passive-level callback.  Diagnostic
+ * only: no decision reads it. */
+enum aa_stream_step {
+    AA_SS_CREATE = 0,      /* EvtAcxCircuitCreateStream (status = what we returned) */
+    AA_SS_RTCREATE,        /* AcxRtStreamCreate */
+    AA_SS_ALLOC,           /* EvtAcxStreamAllocateRtPackets (refusals included) */
+    AA_SS_FREE,
+    AA_SS_PREPARE,
+    AA_SS_RUN,
+    AA_SS_PAUSE,
+    AA_SS_RELEASE,
+    AA_SS_CLEANUP,
+    AA_SS_HWLAT,
+    AA_SS_MCA_ARM,         /* HwStart steps */
+    AA_SS_ADMAC_START,
+    AA_SS_MCA_RUN,
+    AA_SS_RAMP,
+    AA_SS_COUNT
+};
+#define AA_CODEC_SNAP_N 12u
+typedef struct _AA_STREAM_RECEIPT {
+    ULONG Calls[AA_SS_COUNT];
+    LONG Last[AA_SS_COUNT];
+    ULONG AcxPackets, PacketSize, ChunkBytes;      /* last AllocateRtPackets request and the DMA chunk */
+    ULONG Rate, Channels, BitsPerSample, ValidBits, BlockAlign;
+    GUID SubFormat;
+    ULONGLONG CompletedAtPause;
+    ULONG AdmacErrors;
+    UCHAR CodecRegs[AA_CODEC_SNAP_N];               /* render output path read back at Run (order: AaCodecSnapRegs) */
+} AA_STREAM_RECEIPT;
+
+/* Jack receipt (EXP2739: an unplug that was likely not seen): JackRcpt under the service Parameters key. */
+typedef struct _AA_JACK_RECEIPT {
+    ULONG LastRaw;          /* TSRS_PLUG_STATUS of the last successful poll read */
+    ULONG RawAtPlug;        /* raw value that produced the last plugged state */
+    ULONG RawAtUnplug;      /* raw value that produced the last unplugged state */
+    ULONG Changes;
+    ULONG TransitionReads;  /* reads that decoded as "transition" (state kept) */
+    ULONG PollErrors;       /* failed I2C reads in the poll (state kept) */
+    ULONGLONG LastChangeTime; /* interrupt time (100 ns) of the last change */
+} AA_JACK_RECEIPT;
+
 typedef struct _AA_STREAM_STATE {
     enum aa_rt_dir Dir;
     ULONG AdmacChannel;       /* machine table */
     BOOLEAN Prepared;
     BOOLEAN Running;
-    ULONG PacketBytes;        /* ACX packet size = ADMAC descriptor length */
+    ULONG PacketBytes;        /* ACX packet size */
+    ULONG AcxPackets;         /* 1 (timer-driven) or 2 (event-driven), from AllocateRtPackets */
+    ULONG ChunkBytes;         /* ADMAC descriptor length (AaRtChunkBytes) */
+    AA_STREAM_RECEIPT Rcpt;
     AA_RT_BUFFER Packets[AA_RT_PACKETS];
     PVOID RtArray;            /* the ACX_RTPACKET array handed to ACX for these buffers */
     BOOLEAN CleanupPending;   /* owner deleted above PASSIVE_LEVEL: AaCleanupWork submits CLEANUP */
@@ -133,6 +179,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONG I2cRegs[5];                     /* after AaI2cInit: CTL, SMSTA, IMASK, REV (0x28), XFSTA (0x0c) */
     AA_I2C_TRACE I2cTrace[AA_I2C_TRACE_N]; /* the first AA_I2C_TRACE_N transfers since AaI2cTraceReset */
     ULONG I2cTraceCount;
+    AA_JACK_RECEIPT JackRcpt;
     ULONG DevId;                          /* DEVID bytes AB<<16 | CD<<8 | E as read (0 until read) */
     volatile LONG CleanupDeferred;      /* receipt CleanupDeferred: cleanups that ran above PASSIVE */
     WDFWAITLOCK JackLock;     /* JackPollEnabled vs timer re-arm */
@@ -191,6 +238,10 @@ VOID AaI2cTraceReset(_In_ PAA_DEVICE_CONTEXT Ctx);
  * DEVID AB/CD/E read, 413 DEVID compared, 420 init plan, 421 mixer mute, 422 jack init, 423 jack read,
  * 499 D0Entry returned success.  Diagnostic only. */
 VOID AaD0Receipt(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Step, _In_ NTSTATUS Status);
+/* Stream receipt: count + last status of `Step` for direction `Dir`; written when at PASSIVE_LEVEL. */
+VOID AaStreamNote(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG Step, _In_ NTSTATUS Status);
+VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir);
+VOID AaJackReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaI2cWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_reads_(Len) const UCHAR *Data,
                     _In_ ULONG Len);
 NTSTATUS AaI2cReadReg(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_ UCHAR Reg,

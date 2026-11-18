@@ -18,13 +18,18 @@ static volatile ULONG *AdReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULONG Packet)
 {
     uint32_t words[4];
+    uint32_t buf = 0, off = 0;
     ULONG i;
 
     if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(S->AdmacChannel))) & AA_ADMAC_RING_FULL)
         return STATUS_DEVICE_BUSY;
-    /* Length = the ACX packet size, not the 16 KiB-rounded allocation. */
-    if (!S->Packets[Packet].Mapped || S->PacketBytes > S->Packets[Packet].Bytes ||
-        AaAdmacDescriptor(S->Packets[Packet].Iova, S->PacketBytes, words))
+
+    /* Ring descriptor `Packet` -> driver buffer + offset, length = the DMA chunk (AaRtChunkBytes): the ACX packet
+     * for event-driven streams, half of the single packet (or all of it) for timer-driven ones (EXP2739). */
+    AaRtDescriptor(S->AcxPackets, Packet, S->PacketBytes, S->ChunkBytes, &buf, &off);
+    if (buf >= AA_RT_PACKETS || !S->ChunkBytes || !S->Packets[buf].Mapped ||
+        (SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes ||
+        AaAdmacDescriptor(S->Packets[buf].Iova + off, S->ChunkBytes, words))
         return STATUS_INVALID_DEVICE_STATE;
     for (i = 0; i < 4; i++)
         WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_WRITE(S->AdmacChannel)), words[i]);
@@ -144,7 +149,9 @@ static VOID AdDrain(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
         qpc = KeQueryPerformanceCounter(NULL);
         S->LastCompletionQpc = (ULONGLONG)qpc.QuadPart;
         (VOID)AdPushDescriptor(Ctx, S, packet);
-        if (S->Stream)
+        /* Packet events only for event-driven streams (two ACX packets = the two ring descriptors); a
+         * timer-driven stream (one packet, EXP2739) is driven by GetPresentationPosition, no events. */
+        if (S->Stream && S->AcxPackets == AA_RT_PACKETS)
             AcxRtStreamNotifyPacketComplete(S->Stream, S->CompletedPackets - 1, (ULONGLONG)qpc.QuadPart);
     }
     if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(ch))) & AA_ADMAC_RING_ERR)

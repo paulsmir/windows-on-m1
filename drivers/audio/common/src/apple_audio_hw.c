@@ -493,6 +493,37 @@ int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window
     return packet_bytes <= slot;
 }
 
+uint32_t AaRtChunkBytes(uint32_t count, uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes,
+                        uint32_t *buffers)
+{
+    uint32_t half;
+
+    if (buffers)
+        *buffers = 0;
+    if ((count != 1u && count != AA_RT_RING_PACKETS) || !AaRtPacketValid(packet_bytes, frame_bytes, window_bytes))
+        return 0;
+    if (buffers)
+        *buffers = count;
+    if (count == AA_RT_RING_PACKETS)
+        return packet_bytes;
+    half = packet_bytes / 2u;
+    if ((packet_bytes % (2u * frame_bytes)) == 0 && (half & 3u) == 0)
+        return half;
+    return packet_bytes;
+}
+
+void AaRtDescriptor(uint32_t count, uint32_t ring, uint32_t packet_bytes, uint32_t chunk_bytes, uint32_t *buffer,
+                    uint32_t *offset)
+{
+    if (count == AA_RT_RING_PACKETS) {
+        *buffer = ring;
+        *offset = 0;
+    } else {
+        *buffer = 0;
+        *offset = chunk_bytes < packet_bytes ? ring * chunk_bytes : 0; /* halves, or the whole buffer twice */
+    }
+}
+
 int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, uint64_t *offset)
 {
     uint32_t slot = AaRtSlotBytes(window_bytes);
