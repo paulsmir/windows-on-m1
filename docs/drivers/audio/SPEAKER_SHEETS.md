@@ -168,6 +168,22 @@ previous link's image/package.
 | L7 | first driver that talks to the page (new version: reads ID, asks RELEASE; **GUARD-level image only** - the probe is compiled out of every package unless built with the explicit L7 property, until protocol v4's facts register lets it refuse a RELEASE-level image itself) | ID 'SDZG'; RELEASE -> DENIED by construction (GUARD level); the page's per-reason deny counters (protocol v4) move as the driver's requests, cross-checked against the driver's SdzGuardRcpt; SDZ data 0; clock ratio (KeQueryInterruptTime vs the HV counter) recorded | 0.1.12.12 |
 | B3 = S1 | GUARD -> **RELEASE** | as S1 (prepare without run, amps at the floor, no sound). **Preconditions (review audio-p2-guard, NO-GO until all hold):** call sites merged and reviewed against review section 4; D1-D6 implemented and incrementally reviewed; the guest page protocol and a guest test tool written and reviewed; the amp-write gate (SPEAKER_STAGE3 4.8) | L7 image |
 
+- **L5 conditions (round-2 reviews of the guard and the call sites: GUARD level GO-with-conditions).**
+  - Boot exactly the reviewed merged hash. The prepare line shows the layout version, level GUARD, `sdz_word` = AP GPIO base + 0x2d4, and the amp getter present.
+  - The BEFORE entry names the 1 Hz no-grant SERDES read as part of the experiment. It is the first EL2 read of that register with the MCA cluster possibly gated:
+    - a late SError ends in a reboot;
+    - a read that never completes stalls the big lock;
+    - SDZ is low in both cases.
+  - Receipts are read by the A5 rule until the gap ring exists: a covered gap counts only if a quiesce lies inside it near its start.
+  - Liveness is not read as tick evidence until D2 (executed tick only) is in the booted hash.
+  - A-B against the audio-deny image (same tree without the guard): Counter-Strike fps, the GravityMark PERF window, and the lock-wait counters. No loss beyond run-to-run noise.
+- **B3 prerequisites, in addition to those in the chain table:**
+  - the launch log proves that the GPIO block is the deny hook after the final pass-through, by a deliberate guest pin-181 write counted as refused;
+  - assisted launch only;
+  - L5 passed on the same tree;
+  - guest page protocol v4 and the amp-write gate reviewed;
+  - the RELEASE-level grant defects of round 2 fixed (D2 executed tick only, D1 terminal latch) and re-reviewed.
+
 - **Hardware unknowns: count-only reads at the earliest safe link (architect 2026-11-18).** None of them changes behaviour.
 
 | Unknown | Read | Earliest link | Recorded as |
