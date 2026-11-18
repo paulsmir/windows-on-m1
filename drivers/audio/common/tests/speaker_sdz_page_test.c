@@ -522,6 +522,8 @@ static void TestProbe(void)
     CHECK(pr.cls == SDZP_HARD && pr.reason == SDZP_R_NOT_BUILT && (pr.release_status & 0xfu) == SDZP_DENIED &&
           ((pr.release_status >> 4) & 0xfu) == SDZP_R_NOT_BUILT && (pr.drop_status & 0xfu) == SDZP_LOW);
     CHECK(f.state == SDZP_LOW && p.hard && p.by_reason[SDZP_R_NOT_BUILT] == 1);
+    /* REASONS as answered to the RELEASE, not as read after the DROP (builder decoder run 2026-11-19) */
+    CHECK((pr.release_reasons & 0xffu) == SDZP_R_NOT_BUILT && ((pr.release_reasons >> 16) & 0xffu) == 1u);
     /* the lease asked for is the minimum */
     CHECK(f.lease == SDZP_LEASE_MS_MIN);
     SdzpReceipt(&p, &pr, &rc);

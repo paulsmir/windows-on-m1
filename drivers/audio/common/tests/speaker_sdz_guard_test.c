@@ -342,6 +342,8 @@ static void TestProbe(void)
     CHECK(!pr.granted && pr.cls == SDZP_HARD && pr.reason == SDZP_R_NOT_BUILT && g_f.highs == 0 && p.hard);
     CHECK(HV_SDZG_STATUS_STATE(pr.release_status) == HV_SDZG_DENIED &&
           HV_SDZG_STATUS_REASON(pr.release_status) == HV_SDZG_REASON_NOT_BUILT);
+    CHECK((pr.release_reasons & 0xffu) == HV_SDZG_REASON_NOT_BUILT &&
+          ((pr.release_reasons >> 16) & 0xffu) == HV_SDZG_RESULT_DENIED);
     /* A DENIED RELEASE is not a page "refusal" (REFUSALS counts refused accesses only): the
      * per-reason counts are the driver's own. */
     CHECK(pr.refusals_after == pr.refusals_before && p.by_reason[SDZP_R_NOT_BUILT] == 1);
