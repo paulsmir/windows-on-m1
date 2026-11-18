@@ -8,6 +8,7 @@
 void bcmbt_cmdlog_init(bcmbt_cmdlog *l)
 {
     memset(l, 0, sizeof(*l));
+    l->fail_other_seq = 0xffffffffu;
 }
 
 static void seq_add(bcmbt_cmdlog *l, uint16_t op, uint8_t status, uint8_t refused)
@@ -58,6 +59,7 @@ void bcmbt_cmdlog_event(bcmbt_cmdlog *l, const uint8_t *ev, size_t len)
     bcmbt_cmd_status s;
     uint32_t i, n = l->seq_n < BCMBT_LOG_SEQ ? l->seq_n : BCMBT_LOG_SEQ;
     uint8_t idx = 0xffu;
+    uint32_t abs_seq = 0xffffffffu;   /* absolute sequence number of the answered command */
     if (ev && len >= 3 && (size_t)ev[1] + 2u == len) {
         if (ev[0] == 0x05 && len == 6) {               /* Disconnection Complete: reason */
             uint32_t k, m = l->disc_distinct < BCMBT_LOG_DISC ? l->disc_distinct : BCMBT_LOG_DISC;
@@ -102,6 +104,8 @@ void bcmbt_cmdlog_event(bcmbt_cmdlog *l, const uint8_t *ev, size_t len)
             uint32_t j = (first + k) % BCMBT_LOG_TAIL;
             if (l->tail_op[j] == s.opcode && l->tail_status[j] == BCMBT_LOG_PENDING && !l->tail_refused[j]) {
                 l->tail_status[j] = s.status;
+                if (l->tail_n != 0xffffffffu)   /* saturated count: position unknown */
+                    abs_seq = l->tail_n - m + k;
                 break;
             }
         }
@@ -114,6 +118,13 @@ void bcmbt_cmdlog_event(bcmbt_cmdlog *l, const uint8_t *ev, size_t len)
         }
         if (l->fail_total != 0xffffffffu)
             l->fail_total++;
+        if (!(s.opcode == 0x200a && s.status == 0x0c)) {   /* not the advertising-cycle pattern */
+            if (l->fail_other != 0xffffffffu)
+                l->fail_other++;
+            l->fail_other_op = s.opcode;
+            l->fail_other_status = s.status;
+            l->fail_other_seq = abs_seq;
+        }
     }
 }
 

@@ -166,6 +166,52 @@ int main(void)
         CHECK(h.buf_overflow == 1 && h.buf_overflow_last == 0x01);
         CHECK(h.seq_n == 0 && h.fail_total == 0 && h.disc_total == 0);
     }
+    {   /* next package (EXP2750 soak): failures other than the tier-4 advertising-cycle
+         * pattern (0x200A answered 0x0C) are counted separately with the opcode, status and
+         * absolute sequence number of the last one, for any run length */
+        bcmbt_cmdlog f;
+        unsigned k;
+        bcmbt_cmdlog_init(&f);
+        CHECK(f.fail_other == 0 && f.fail_other_seq == 0xffffffffu);
+        for (k = 0; k < 100; k++) {             /* a long run: 100 failing enables */
+            uint8_t cc[6] = { 0x0e, 4, 1, 0x0a, 0x20, 0x0c };
+            bcmbt_cmdlog_sent(&f, 0x200a);
+            bcmbt_cmdlog_event(&f, cc, sizeof(cc));
+        }
+        CHECK(f.fail_total == 100 && f.fail_other == 0);
+        {   /* 0x200A with another status, and 0x2005 with 0x0C: both "other" */
+            uint8_t a[6] = { 0x0e, 4, 1, 0x0a, 0x20, 0x12 }, b[6] = { 0x0e, 4, 1, 0x05, 0x20, 0x0c };
+            bcmbt_cmdlog_sent(&f, 0x200a);     /* sequence number 100 */
+            bcmbt_cmdlog_event(&f, a, sizeof(a));
+            CHECK(f.fail_other == 1 && f.fail_other_op == 0x200a && f.fail_other_status == 0x12 &&
+                  f.fail_other_seq == 100);
+            bcmbt_cmdlog_sent(&f, 0x2001);     /* 101, answered later */
+            bcmbt_cmdlog_sent(&f, 0x2005);     /* 102 */
+            bcmbt_cmdlog_event(&f, b, sizeof(b));
+            CHECK(f.fail_other == 2 && f.fail_other_op == 0x2005 && f.fail_other_status == 0x0c &&
+                  f.fail_other_seq == 102);
+        }
+        {   /* a Command Status failure is classified the same way */
+            uint8_t cs[6] = { 0x0f, 4, 0x01, 1, 0x0d, 0x20 };   /* 200D status 0x01 */
+            bcmbt_cmdlog_sent(&f, 0x200d);     /* 103 */
+            bcmbt_cmdlog_event(&f, cs, sizeof(cs));
+            CHECK(f.fail_other == 3 && f.fail_other_op == 0x200d && f.fail_other_status == 0x01 &&
+                  f.fail_other_seq == 103);
+        }
+        {   /* a failure whose command has left the 16-entry tail: counted, sequence unknown */
+            uint8_t late[6] = { 0x0e, 4, 1, 0x03, 0x0c, 0x1f };
+            bcmbt_cmdlog_sent(&f, 0x0c03);     /* 104 */
+            for (k = 0; k < 20; k++)
+                bcmbt_cmdlog_sent(&f, 0x1001);
+            bcmbt_cmdlog_event(&f, late, sizeof(late));
+            CHECK(f.fail_other == 4 && f.fail_other_op == 0x0c03 && f.fail_other_seq == 0xffffffffu);
+        }
+        CHECK(f.fail_total == 104);
+        CHECK(bcmbt_cmdlog_fail_word(&f, 15) != 0 && bcmbt_cmdlog_fail_word(&f, 16) == 0);
+        /* fail_index saturates: entries 0..15 are the first 16 failures; their indices are
+         * sequence positions < 64 or 0xFF ("beyond the 64-entry log") - never a wrap */
+        CHECK(f.fail_index[15] == 15);
+    }
     printf("bcmbt_cmdlog: all tests passed\n");
     return 0;
 }

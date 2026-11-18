@@ -439,7 +439,8 @@ class Stager(unittest.TestCase):
         self.assertIn("ctx->ClearAtShutdown = 1;", add)
         self.assertIn("EXP2712", add)
         log = body("static VOID BtWriteCmdLog(")
-        for n in ("EvHwError", "EvHwErrorLastCode", "EvBufOverflow", "EvBufOverflowLastType"):
+        for n in ("EvHwError", "EvHwErrorLastCode", "EvBufOverflow", "EvBufOverflowLastType",
+                  "StackFailOther", "StackFailOtherLastOp", "StackFailOtherLastStat", "StackFailOtherLastSeq"):
             self.assertIn(f'L"{n}"', log)
         self.assertLess(log.index('L"EvHwError"'), log.index('L"LogGen"'))
         b3 = body("static NTSTATUS BtStage3(")

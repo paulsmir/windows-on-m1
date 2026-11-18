@@ -49,6 +49,14 @@ typedef struct bcmbt_cmdlog {
     uint8_t hw_error_last;      /* its Hardware_Code */
     uint8_t buf_overflow_last;  /* Data Buffer Overflow (0x1A) Link_Type: 0 SCO, 1 ACL */
     uint32_t buf_overflow;      /* Data Buffer Overflow events */
+    /* next package (EXP2750 soak): failures that are NOT the tier-4 advertising-cycle
+     * pattern (opcode 0x200A answered 0x0C), for any run length; the last one's opcode,
+     * status and absolute sequence number (0xFFFFFFFF = its command had already left the
+     * tail ring, or none yet).  fail_total and the first-16 entries are unchanged. */
+    uint32_t fail_other;
+    uint16_t fail_other_op;
+    uint8_t fail_other_status;
+    uint32_t fail_other_seq;
 } bcmbt_cmdlog;
 
 void bcmbt_cmdlog_init(bcmbt_cmdlog *l);

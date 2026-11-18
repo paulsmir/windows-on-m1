@@ -42,7 +42,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.20.0"
+#define BT_VERSION_STR L"0.0.21.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -2133,6 +2133,12 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     BtReceipt(Ctx->Device, L"EvHwErrorLastCode", snap.hw_error_last);
     BtReceipt(Ctx->Device, L"EvBufOverflow", snap.buf_overflow);
     BtReceipt(Ctx->Device, L"EvBufOverflowLastType", snap.buf_overflow_last);
+    /* 0.0.21.0 (EXP2750 soak): failures that are not the tier-4 advertising-cycle pattern
+     * (0x200A answered 0x0C); the tier-4 gate is StackFailOther == 0 for any run length */
+    BtReceipt(Ctx->Device, L"StackFailOther", snap.fail_other);
+    BtReceipt(Ctx->Device, L"StackFailOtherLastOp", snap.fail_other_op);
+    BtReceipt(Ctx->Device, L"StackFailOtherLastStat", snap.fail_other_status);
+    BtReceipt(Ctx->Device, L"StackFailOtherLastSeq", snap.fail_other_seq);
     /* 0.0.16.0: LE scan / reconnection counts (bcmbt_lescan.h), stack command timing, and
      * which conditional capability receipts are this start's (bit 0 CapsLocalCommands,
      * 1 CapsLocalFeatures, 2 CapsLeFeatures, 3 CtlAcl*, 4 CtlLeAcl*, 5 HostAcl*) */

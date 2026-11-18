@@ -1837,3 +1837,28 @@ That is, every `StackFail` entry is `0x??0C200A` and is followed in `StackCmd` /
 - **Likely mechanism** (recall, UNVERIFIED): the stack's advertising parameters name a random own address, and an advertising enable with an uninitialised random address is rejected (Core spec: Invalid Parameters; this firmware answers 0x0C).  The stack sets the address only after the failure and retries.  A plain controller would see the same sequence after the stack's own reset.
 
 **Verdict: Windows' own order, not caused by us.**  No fix on our side.  An optional receipt of the 0x2006 Own_Address_Type (counts only) would confirm the mechanism; low priority.
+
+---
+
+## Next package 0.0.21.0 (source only, not built): StackFailOther — the tier-4 gate for any run length
+
+**Why:** the T4 gate rule allows `StackFailTotal` to grow only by the advertising-cycle pattern.  But `StackFail00..15` keep opcode and status for the first 16 failures only, and at one failure per advertising cycle the total passes 16 within the first hour of a soak (EXP2750: 6 at 13 min).  After that only sampling of the command tail could check the pattern.
+
+**Receipts only, no behaviour change** (`bcmbt_cmdlog`, unit test in `test_cmdlog.c`):
+
+| Receipt | Meaning |
+|---|---|
+| `StackFailOther` | controller failures that are **not** opcode 0x200A with status 0x0C, any run length (saturating) |
+| `StackFailOtherLastOp`, `StackFailOtherLastStat` | the last such failure |
+| `StackFailOtherLastSeq` | its absolute command sequence number; 0xFFFFFFFF = the command had left the 16-entry tail ring before its answer, or none yet |
+
+`StackFailTotal` and `StackFail00..15` are unchanged.
+
+**New tier-4 gate line (from 0.0.21.0):** **`StackFailOther` = 0** for the whole run.  This replaces the pattern check on `StackFail*`.  On 0.0.20.0 the pattern rule of the T4 section still applies.
+
+**Answers (code reading):**
+- **`fail_index` saturates; it does not wrap.**  It is recorded only for the first 16 failures.  Each is the command's position in the 64-entry start log, or 0xFF when the command was beyond it.  In a long run every later failure is counted in `StackFailTotal` only, and its position is not kept (0.0.21.0 adds `StackFailOtherLastSeq` for the non-pattern ones).
+- **The tail ring cannot show the 0x2005 / 0x200A pair after a failure once more than one ring length (16 commands) has passed.**
+  - It holds the last 16 stack commands, oldest first, overwritten in a ring.
+  - A tail read within 16 commands of the failure shows the pair; after that the pair is gone.
+  - With the advertising cycle at about 6 commands (2006, 2008, 200C, 200A, 2005, 200A), one tail read covers roughly the last two to three cycles.
