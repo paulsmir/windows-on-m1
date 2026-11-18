@@ -931,7 +931,7 @@ static void test_refuse_drill_filter_and_skip(void)
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
  * C4: the run-time poll is opt-in (REG_DWORD Wom1PoolRefuseDrillPoll=1, read
- * once at pool start, never consumed). Its state is part of the drill, is
+ * once at pool start; one-shot since G1). Its state is part of the drill, is
  * kept by every decode, arm and adoption, and is reported in receipt
  * DrillPending bit 33 (ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED); off by
  * default, so a default receipt is unchanged. */
@@ -964,6 +964,74 @@ static void test_refuse_drill_poll_switch_in_receipt(void)
     assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1 && drill.PollEnabled == 1u);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * G1 (cross-review of C4): Wom1PoolRefuseDrillPoll was not consumed, so a
+ * stale 1 kept the 500 ms timer and a registry read on every idle wake for
+ * ever. It is one-shot like the drill value: a 1 is written back as 0 and
+ * flushed BEFORE the poll is enabled; a second pool start then reads 0,
+ * writes nothing and leaves the poll off; a failed clear enables nothing,
+ * leaves the stored value and sets PollClearFailed (receipt DrillPending bit
+ * 34); absent or 0 writes nothing; any other value is off and untouched. */
+struct poll_store { unsigned int Value; int FailClear; unsigned int Clears; };
+static const ADMISSION_POOL_DRILL *poll_seen_at_clear;
+static int poll_store_clear(void *context)
+{
+    struct poll_store *store = context;
+    /* consume, then enable */
+    assert(!poll_seen_at_clear->PollEnabled);
+    ++store->Clears;
+    if (store->FailClear) return 0;
+    store->Value = 0u;
+    return 1;
+}
+static void test_refuse_drill_poll_switch_is_one_shot(void)
+{
+    struct poll_store store = { 1u, 0, 0u };
+    ADMISSION_POOL_DRILL drill;
+    memset(&drill, 0, sizeof(drill));
+    poll_seen_at_clear = &drill;
+    assert(ADMISSION_POOL_DRILL_PENDING_POLL_CLEAR_FAILED == (1ULL << 34));
+    /* (1) 1: cleared to 0, then enabled */
+    AdmissionPoolDrillPollArmOnce(&drill, store.Value, poll_store_clear, &store);
+    assert(store.Clears == 1u && store.Value == 0u);
+    assert(drill.PollEnabled == 1u && !drill.PollClearFailed);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED);
+    /* (2) the next pool start without a new 1: off, no clear */
+    memset(&drill, 0, sizeof(drill));
+    AdmissionPoolDrillPollArmOnce(&drill, store.Value, poll_store_clear, &store);
+    assert(store.Clears == 1u && !drill.PollEnabled && !drill.PollClearFailed);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
+    /* (3) a failed clear: off, the value left, bit 34 */
+    store.Value = 1u; store.FailClear = 1;
+    AdmissionPoolDrillPollArmOnce(&drill, store.Value, poll_store_clear, &store);
+    assert(store.Clears == 2u && store.Value == 1u);
+    assert(!drill.PollEnabled && drill.PollClearFailed == 1u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) ==
+           ADMISSION_POOL_DRILL_PENDING_POLL_CLEAR_FAILED);
+    /* no way to write (the key could not be opened for writing): the same */
+    memset(&drill, 0, sizeof(drill));
+    AdmissionPoolDrillPollArmOnce(&drill, 1u, 0, 0);
+    assert(!drill.PollEnabled && drill.PollClearFailed == 1u);
+    /* (4) absent or 0, and any other value: nothing written, off */
+    store.FailClear = 0;
+    for (unsigned v = 0u; v < 4u; ++v) {
+        if (v == 1u) continue;
+        memset(&drill, 0, sizeof(drill));
+        store.Value = v;
+        AdmissionPoolDrillPollArmOnce(&drill, store.Value, poll_store_clear, &store);
+        assert(store.Clears == 2u && store.Value == v);
+        assert(!drill.PollEnabled && !drill.PollClearFailed);
+    }
+    /* the poll state survives the drill's own arm and decode */
+    store.Value = 1u;
+    memset(&drill, 0, sizeof(drill));
+    AdmissionPoolDrillPollArmOnce(&drill, store.Value, poll_store_clear, &store);
+    AdmissionPoolDrillDecode(&drill, 0u);
+    assert(drill.PollEnabled == 1u);
+    AdmissionPoolDrillPollArmOnce(0, 1u, poll_store_clear, &store);
+    assert(store.Clears == 3u);
+}
+
 int main(void)
 {
     test_low_memory_span();
@@ -972,6 +1040,7 @@ int main(void)
     test_refuse_drill_rearms_at_run_time();
     test_refuse_drill_filter_and_skip();
     test_refuse_drill_poll_switch_in_receipt();
+    test_refuse_drill_poll_switch_is_one_shot();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

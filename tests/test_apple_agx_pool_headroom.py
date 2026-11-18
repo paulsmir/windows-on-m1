@@ -196,18 +196,34 @@ class PoolHeadroomTest(unittest.TestCase):
         self.assertIn('poll = pool->Drill.PollEnabled != 0u &&\n'
                       '             AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;', work)
         self.assertEqual(source.count('AdmissionPoolRefuseDrillPoll(pool)'), 1)
-        # C4: the switch is read once at pool start, before publication, from
-        # the device key with query access only (never consumed)
-        reader = function(source, 'AdmissionPoolRefuseDrillPollEnabled')
-        self.assertIn('L"Wom1PoolRefuseDrillPoll"', reader)
-        self.assertIn('KEY_QUERY_VALUE, &key', reader)
-        self.assertNotIn('KEY_SET_VALUE', reader)
-        self.assertNotIn('ZwSetValueKey', reader)
-        self.assertIn('return value == 1u ? 1u : 0u;', reader)
-        self.assertIn('ZwClose(key);', reader)
+        # C4 + G1: the switch is read once at pool start, before publication,
+        # and is ONE-SHOT: a 1 is written back as REG_DWORD 0 and the key
+        # flushed (AdmissionPoolDrillPollArmOnce: consume, then enable; the
+        # order itself runs on the host in render_pool_demand_test.c); a key
+        # that cannot be opened for writing enables nothing (no clear given).
+        self.assertIn('#define ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE L"Wom1PoolRefuseDrillPoll"\n',
+                      source)
         self.assertEqual(source.count('L"Wom1PoolRefuseDrillPoll"'), 1)
+        clear = function(source, 'AdmissionPoolRefuseDrillPollClear')
+        self.assertIn('RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE);', clear)
+        self.assertRegex(clear, r'return NT_SUCCESS\(ZwSetValueKey\(\(HANDLE\)Key, &name, 0u, '
+                                r'REG_DWORD,\s*&zero, \(ULONG\)sizeof\(zero\)\)\) &&\s*'
+                                r'NT_SUCCESS\(ZwFlushKey\(\(HANDLE\)Key\)\) \? 1 : 0;')
+        reader = function(source, 'AdmissionPoolRefuseDrillPollStart')
+        self.assertIn('KEY_QUERY_VALUE | KEY_SET_VALUE, &key', reader)
+        self.assertIn('AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE, &value)',
+                      reader)
+        self.assertIn('AdmissionPoolDrillPollArmOnce(Drill, value,\n'
+                      '      writable ? AdmissionPoolRefuseDrillPollClear : NULL, (void *)key);',
+                      reader)
+        self.assertLess(reader.index('AdmissionPoolReadDword('),
+                        reader.index('AdmissionPoolDrillPollArmOnce(Drill, value,'))
+        self.assertLess(reader.index('AdmissionPoolDrillPollArmOnce(Drill, value,'),
+                        reader.rindex('ZwClose(key);'))
+        self.assertNotIn('PollEnabled =', reader)
+        self.assertNotIn('AdmissionPoolRefuseDrillPollEnabled', source)
         start = function(source, 'AdmissionPoolDemandStart')
-        line = 'pool->Drill.PollEnabled = AdmissionPoolRefuseDrillPollEnabled(Context);'
+        line = 'AdmissionPoolRefuseDrillPollStart(Context, &pool->Drill);'
         self.assertIn(line, start)
         self.assertLess(start.index(line), start.index('Context->PoolDemand = pool;'))
         self.assertLess(start.index('AdmissionPoolRefuseDrillStart(Context, &pool->Drill);'),

@@ -144,7 +144,8 @@ int main(void) {
         self.assertEqual(drill, dict(drill_refusals=3, pending_raw=0x80020001 | (5 << 40),
                                      pending_ordinary=1, pending_must_complete=2,
                                      pending_reserve_empty=True, clear_failed=False,
-                                     drill_arms=5, run_time_poll=False))
+                                     drill_arms=5, run_time_poll=False,
+                                     poll_clear_failed=False))
         # D1: bit 32 of DrillPending = a drill value was found but could not
         # be cleared, so it was not armed (same size, same version).
         failed = bytearray(raw)
@@ -154,7 +155,8 @@ int main(void) {
         self.assertEqual(drill, dict(drill_refusals=3, pending_raw=1 << 32,
                                      pending_ordinary=0, pending_must_complete=0,
                                      pending_reserve_empty=False, clear_failed=True,
-                                     drill_arms=0, run_time_poll=False))
+                                     drill_arms=0, run_time_poll=False,
+                                     poll_clear_failed=False))
         # C2: bits 40-63 count the values consumed (arms) modulo 2^24; same
         # size and version, so an arm without a restart is visible.
         armed = bytearray(raw)
@@ -168,6 +170,12 @@ int main(void) {
         self.assertTrue(drill['run_time_poll'])
         self.assertEqual((drill['pending_ordinary'], drill['clear_failed'], drill['drill_arms']),
                          (4, False, 0))
+        self.assertFalse(drill['poll_clear_failed'])
+        # G1: bit 34 = Wom1PoolRefuseDrillPoll read as 1 but not cleared (poll off)
+        struct.pack_into('<Q', armed, 856, 1 << 34)
+        drill = decoder.decode_pool(armed)['refuse_drill']
+        self.assertEqual((drill['poll_clear_failed'], drill['run_time_poll'], drill['clear_failed'],
+                          drill['pending_raw'] & 0xffffffff), (True, False, False, 0))
         self.assertEqual(got['event_sample'], 'admission_decision')
         v15 = bytearray(raw[:752])
         struct.pack_into('<II', v15, 0, 15, 752)

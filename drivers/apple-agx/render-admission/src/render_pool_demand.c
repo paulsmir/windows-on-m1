@@ -442,11 +442,25 @@ int AdmissionPoolDrillAdopt(ADMISSION_POOL_DRILL *Drill, const ADMISSION_POOL_DR
   return 1;
 }
 
+void AdmissionPoolDrillPollArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
+                                   ADMISSION_POOL_DRILL_CLEAR Clear, void *Context) {
+  if (Drill == 0) return;
+  Drill->PollEnabled = Drill->PollClearFailed = 0u;
+  if (Value != 1u) return;
+  /* Consume, then enable: the stored 1 is gone before the poll exists. */
+  if (Clear == 0 || Clear(Context) == 0) {
+    Drill->PollClearFailed = 1u;
+    return;
+  }
+  Drill->PollEnabled = 1u;
+}
+
 unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill) {
   if (Drill == 0) return 0ULL;
   return (unsigned long long)AdmissionPoolDrillPending(Drill) |
          (Drill->ClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED : 0ULL) |
          (Drill->PollEnabled != 0u ? ADMISSION_POOL_DRILL_PENDING_POLL_ENABLED : 0ULL) |
+         (Drill->PollClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_POLL_CLEAR_FAILED : 0ULL) |
          ((Drill->Arms & ADMISSION_POOL_DRILL_PENDING_ARMS_MASK)
           << ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT);
 }

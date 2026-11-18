@@ -807,7 +807,7 @@ static VOID AdmissionPoolReclaimLocked(ADMISSION_POOL_RUNTIME *Pool) {
 /* Under the pool lock: whether this unlock arms the periodic timer. The
  * reclaim condition (idle candidates or surplus slabs) is the pre-C2 one and
  * also asks the wake for the reclaim body (ReclaimWake). C4: only with
- * Wom1PoolRefuseDrillPoll=1 (Drill.PollEnabled, read once at pool start)
+ * Wom1PoolRefuseDrillPoll=1 (Drill.PollEnabled, consumed at pool start)
  * does every unlock arm it, for the drill poll; switch absent or 0 (the
  * default): exactly the pre-C2 timer - no periodic wake without a reclaim
  * condition and no registry access after pool start. */
@@ -1402,9 +1402,9 @@ static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
 
 /* C2 (run-time arm; EXP2733: every drill arm needed an adapter restart, and
  * the restarted device got a much smaller segment), OPT-IN since C4: only
- * when REG_DWORD Wom1PoolRefuseDrillPoll=1 was set at pool start
- * (AdmissionPoolRefuseDrillPollEnabled; absent or 0: the drill is armed at
- * pool start only and no wake reads the registry) the periodic wake reads
+ * when REG_DWORD Wom1PoolRefuseDrillPoll=1 was found and consumed (one-shot,
+ * G1) at this pool start (AdmissionPoolRefuseDrillPollStart; otherwise the
+ * drill is armed at pool start only and no wake reads the registry) the periodic wake reads
  * Wom1PoolRefuseDrill while no drill is pending and arms it without a
  * restart. The timer then runs for as long as the pool runs (every pool
  * unlock re-arms it, AdmissionPoolWakeWanted), so the MAXIMUM DELAY between writing the value and the arm is
@@ -2005,21 +2005,47 @@ static int AdmissionPoolRefuseDrillClear(void *Key) {
   return NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
 }
 
-/* C4: REG_DWORD Wom1PoolRefuseDrillPoll (device key), read once at pool
- * start like the other Wom1Pool* start switches and NOT consumed: 1 enables
- * the run-time drill poll (AdmissionPoolRefuseDrillPoll); absent, another
- * type or any other value: off. */
-static unsigned int AdmissionPoolRefuseDrillPollEnabled(ADMISSION_CONTEXT *Context) {
+/* C4 + G1: REG_DWORD Wom1PoolRefuseDrillPoll (device key), read once at
+ * pool start. ONE-SHOT like Wom1PoolRefuseDrill (a stale 1 kept the 500 ms
+ * timer and a registry read on every idle wake for ever): a 1 is written
+ * back as REG_DWORD 0 and the key flushed BEFORE the run-time drill poll
+ * (AdmissionPoolRefuseDrillPoll) is enabled, so it enables one pool start
+ * only. A key that cannot be opened for writing, a failed write or a failed
+ * flush enables nothing (receipt DrillPending bit 34). Absent, another type,
+ * 0 or any other value: off, nothing written. */
+#define ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE L"Wom1PoolRefuseDrillPoll"
+static int AdmissionPoolRefuseDrillPollClear(void *Key) {
+  UNICODE_STRING name;
+  ULONG zero = 0u;
+  RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE);
+  return NT_SUCCESS(ZwSetValueKey((HANDLE)Key, &name, 0u, REG_DWORD,
+                                  &zero, (ULONG)sizeof(zero))) &&
+         NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
+}
+
+static VOID AdmissionPoolRefuseDrillPollStart(ADMISSION_CONTEXT *Context,
+                                              ADMISSION_POOL_DRILL *Drill) {
   HANDLE key = NULL;
   ULONG value = 0u;
-  if (Context->PhysicalDeviceObject == NULL ||
+  BOOLEAN writable;
+  if (Context->PhysicalDeviceObject == NULL) {
+    AdmissionPoolDrillPollArmOnce(Drill, 0u, NULL, NULL);
+    return;
+  }
+  writable = NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+      PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE, &key)) ? TRUE : FALSE;
+  /* Not writable: still read it, so a 1 that cannot be consumed is seen. */
+  if (!writable &&
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
-          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
-    return 0u;
-  if (!AdmissionPoolReadDword(key, L"Wom1PoolRefuseDrillPoll", &value))
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key))) {
+    AdmissionPoolDrillPollArmOnce(Drill, 0u, NULL, NULL);
+    return;
+  }
+  if (!AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_POLL_VALUE, &value))
     value = 0u;
+  AdmissionPoolDrillPollArmOnce(Drill, value,
+      writable ? AdmissionPoolRefuseDrillPollClear : NULL, (void *)key);
   ZwClose(key);
-  return value == 1u ? 1u : 0u;
 }
 
 static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
@@ -2395,7 +2421,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)
       ? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;
   AdmissionPoolRefuseDrillStart(Context, &pool->Drill);
-  pool->Drill.PollEnabled = AdmissionPoolRefuseDrillPollEnabled(Context);
+  AdmissionPoolRefuseDrillPollStart(Context, &pool->Drill);
   pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;
