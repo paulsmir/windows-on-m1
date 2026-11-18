@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -306,7 +306,14 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   H1s-2. Any failure -> attended session stays on 0.1.12.4 (EXP2705) instead.
 
 ## AUDIO-H1+H2 — attended: plug window, then the first tone (rev 18j)
-Package: the one that passed H1s-3 (0.1.12.5 `drv-audio-pkg-51490df7`), else 0.1.12.4 `drv-audio-pkg-9d879e5b` (EXP2705).
+Package: **0.1.12.5** `drv-audio-pkg-51490df7`, sys 18e5a75b8b23d0e8e88ce33df6e33bb567cf53cfa9bc0a892edc16fef3b5eee8,
+inf c0b2aeb868e844e5024bff6c1e344e469c4ae2960854a37c6e4e685be6117d17, cat 5653b01c2783e581194085ee699f16fadc1bf7ccf97cecb2643b4d5a9f07f8fa:
+the package that passed H1s-3 (EXP2726: D0STEP 499, DEVID 0x0042a83a, 12 transfers clean, smsta_clear 0x00010106 without
+reset, QPC waits 261-270 us writes / 356-358 us reads, endpoints present and unplugged). Boot m1n1 audplat-fnset
+3ed910f0 + Mu MUAUD004. **Audio device: Pavel has only a 4-pole headset** - it is used for the plug window and for the
+tone (the CTIA/OMTP type read in the plug window is an observation). Operator card: `OPERATOR-CARD.md`, section
+"Session H1 + H2 (0.1.12.5)". Pavel's time: ~10 min of presence after the bench has the guest up (plug window ~1 min,
+pause >= 2 min, tone window ~2 min, plus announcements); the boot itself needs nobody.
 Boot as H1s-2/H1s-3; gate; install; the start checks of H1s-3 must pass before any operator action.
 
 **HEARING-SAFETY PRECONDITION (from the code of both packages; abort if any check fails):**
