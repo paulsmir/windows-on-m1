@@ -1616,3 +1616,39 @@ P2 (persistent start, radio from boot) settles (c) on its own.
    - `KeQueryInterruptTime` → `ChipStartIntTimeLo` / `Hi`;
    - stamped with `ChipStartGen` = `ReceiptGen`.
    - Reason: the order of the Bluetooth and Wi-Fi function starts becomes readable without Windows logs.  The Wi-Fi line needs the same pair for the comparison (to be proposed to it; not this line's file).
+
+---
+
+## P2-u PASS (EXP2715–2716): is any tier-3 refusal on the LE reconnect path? (one pass)
+
+**Bench result:**
+- Persistent tier 3 is on in the standing profile.
+- Second boot: `0x32001`, PrevExit 3, `BadBoots` 0.
+- The mouse was untouched: `LesConnOk` 0, `AclRxCh0` 0, `DiscTotal` 0.
+- `PolicyRefusedTotal` 4.
+- The EXP2716 evidence directory holds no `PolicyRefused*` / `StackCmd*` dump; the opcodes were requested from the bench.
+
+**Policy table, offline** (`bcmbt_policy_check` per tier, plausible parameter lengths):
+
+| Group | Opcodes | Tier 3 |
+|---|---|---|
+| Reconnect path, capability reads | 2002, 2003, 200F white-list size, 201C, 202A resolving-list size | allowed (from tier 1) |
+| Reconnect path, white list | 2010, 2011, 2012 | allowed (from tier 1) |
+| Reconnect path, resolving list and privacy | 2027, 2028, 2029, 202D, 202E, 202F, 204E | allowed (from tier 1) |
+| Reconnect path, scan | 200B, 200C, 2042 | allowed (from tier 1) |
+| Reconnect path, random address | 2005 | allowed (from tier 1) |
+| Reconnect path, connect | 200D, 200E, 2043 | allowed |
+| Reconnect path, after connect | 2016, 2019 | allowed |
+| Refused | advertising set 2006, 2008, 2009, 200A | refused |
+| Refused | 202B / 202C (read peer / local RPA) | refused |
+| Refused | 0C1A with an inquiry-scan bit (value 1 or 3) | refused |
+
+- The advertising set and 0C1A belong to the peripheral role and BR/EDR discoverability, not to a central reconnecting an LE peripheral.
+- 202B / 202C are never seen in any log.
+
+**Evidence that the refused set is not the cause:**
+- EXP2670 had the same refused set at tier 3 (2006, 2008, 200A, 0C1A), and there the reconnect after a radio toggle worked.
+- EXP2676 refused only advertising-side commands (4).
+- EXP2676 did not refuse 2011 / 2027 / 202D / 200D: the stack never sent them (the command log records refused commands too).
+
+**Verdict:** no tier-3 refusal is on, or upstream of, the LE reconnect path.  **A fourth candidate is excluded offline**, provided the four EXP2716 refusals are that same set.  The bench is to confirm with `PolicyRefused00..03` (opcode | count << 16) and the positions of those opcodes in `StackCmd00..63`.  Until then this is not added to the next-package list.
