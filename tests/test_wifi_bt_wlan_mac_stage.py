@@ -190,6 +190,45 @@ class Stage(unittest.TestCase):
         leaks = sorted(re.findall(r"WLAN_MAC_LEAK \S+/(\S+)", out))
         self.assertEqual(leaks, ["bssid.txt", "bssid16.txt", "ssid.txt"])
 
+    def test_gate_allowlist_exact_non_real_values(self):
+        # architect 2026-11-18: the D17 files carry Mu's multicast placeholder and two fixed fake
+        # addresses; the BSSID-text heuristic must pass exactly those and nothing else, and the
+        # real-address check stays first and untouched
+        allow = w.KNOWN_NOT_REAL
+        self.assertEqual(set(allow), {b"a55ac33c9669", b"02005e100001", b"020001000100"})
+        for flat, reason in allow.items():
+            self.assertEqual(len(flat), 12)
+            self.assertTrue(reason)
+            self.assertTrue(int(flat[:2], 16) & 0x03)          # multicast or locally administered: never a factory address
+        with tempfile.TemporaryDirectory() as d:
+            ok = Path(d, "ok.md")
+            ok.write_text("fake 02:00:5e:10:00:01, 02-00-5E-10-00-01, 02:00:01:00:01:00, A5:5A:C3:3C:96:69\n")
+            ok16 = Path(d, "ok16.md")
+            ok16.write_bytes("02:00:5e:10:00:01 a5-5a-c3-3c-96-69".encode("utf-16-le"))
+            self.assertEqual(w.scan([str(ok16)], MAC), [])
+            bad16 = Path(d, "bad16.md")
+            bad16.write_bytes("02:00:5e:10:00:01 a5-5a-c3-3c-96-68".encode("utf-16-le"))
+            self.assertEqual(w.scan([str(bad16)], MAC), [str(bad16)])
+            other = Path(d, "other.md")
+            other.write_text("unknown 02:00:5e:10:00:02\n")              # one byte off: not allowlisted
+            mixed = Path(d, "mixed.md")
+            mixed.write_text("fake 02:00:5e:10:00:01 and 10:20:30:40:50:60\n")
+            self.assertEqual(w.scan([str(ok)], MAC), [])
+            self.assertEqual(w.scan([str(other)], MAC), [str(other)])
+            self.assertEqual(w.scan([str(mixed)], MAC), [str(mixed)])
+            real = Path(d, "real.md")
+            real.write_text("x " + ":".join("%02x" % c for c in MAC) + " 02:00:5e:10:00:01\n")
+            self.assertEqual(w.scan([str(real)], MAC), [str(real)])             # the real address always fails
+            fake = bytes.fromhex("02005e100001")
+            self.assertEqual(w.scan([str(ok)], fake), [str(ok)])  # scan is unchanged: the address given fails first
+        fake = bytes.fromhex("02005e100001")
+        with self.assertRaises(SystemExit):
+            w.save(fake)                                           # an allowlisted value is never staged as the real one
+        w.mac_file().parent.mkdir(parents=True, exist_ok=True)
+        w.mac_file().write_bytes(fake)
+        with self.assertRaises(SystemExit):
+            w.load()
+
     def test_param_service_switch(self):
         import importlib, subprocess
         env = dict(os.environ, WLAN_PARAM_SERVICE="AppleBcmWlan", PYTHONPATH=str(ROOT / "tools/wifi_bt"))
