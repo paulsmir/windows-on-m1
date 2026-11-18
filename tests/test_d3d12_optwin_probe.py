@@ -234,5 +234,139 @@ int main(void) {
             self.assertEqual([(int(a), int(b)) for a, b in pairs], regs.OCCUPANCY)
 
 
+    # OPTWINSWEEP (gather region-size sweep): the row list, the hold / row-selector parameters and the ROW
+    # line are what the bench and the macOS session join on; a drift on one side or in the list breaks the join.
+    SWEEP_ROWS = [(f'{k}_{n}', k, b) for k in ('G1u', 'G1du') for n, b in (
+        ('256K', 256 << 10), ('512K', 512 << 10), ('1M', 1 << 20), ('2M', 2 << 20), ('4M', 4 << 20),
+        ('8M', 8 << 20), ('16M', 16 << 20), ('64M', 64 << 20))] + [('G1cu_64M', 'G1cu', 64 << 20), ('S1_256', 'S1', 0)]
+    ROW_KEYS = ['name', 'shape', 'kernel', 'region_kib', 'begin_utc', 'begin_qpc', 'end_utc', 'end_qpc', 'qpc_hz',
+                'reps', 'got', 'median_ms', 'min_ms', 'p90_ms', 'p6_pct']
+
+    def test_sweep_row_list_sizes_shapes_and_data(self):
+        out = run_c(r"""
+#include <assert.h>
+#include "agx_d3d12_probe_cs_optwin.h"
+static const optwin_variant *classic(const optwin_variant *v) { /* the first OPTWIN row of the same kernel and group */
+ unsigned i;
+ for (i = 0; i < OPTWIN_VARIANTS; ++i)
+  if (optwin_variants[i].kernel == v->kernel && optwin_variants[i].ntx == v->ntx && optwin_variants[i].nty == v->nty &&
+      !optwin_variants[i].alt && !optwin_variants[i].indirect) return &optwin_variants[i];
+ return NULL;
+}
+int main(void) {
+ unsigned i, m;
+ float *all = (float *)malloc(OPTWIN_DATA_BYTES), *one = (float *)malloc(64u << 20);
+ assert(all && one && optwin_fill_data(all));
+ for (i = 0; i < OPTWIN_SWEEP_VARIANTS; ++i) {
+  const optwin_variant *v = &optwin_sweep_variants[i], *g = classic(v);
+  const int gather = optwin_g1_base(v->kernel) != v->kernel;
+  const unsigned bytes = gather ? optwin_region_elems(v->region) * 16u : 0u;
+  optwin_case c[OPTWIN_MAX_CASES], ref[OPTWIN_MAX_CASES];
+  const unsigned n = optwin_sweep_cases(v, c), rn = optwin_cases(g, ref);
+  assert(g && !strcmp(v->probe, "SWEEP") && n == 2u && rn == 6u);
+  if (!gather) assert(!strcmp(g->variant, "S1_256"));
+  printf("%s %s %u", v->variant, optwin_kernels[v->kernel].name, bytes);
+  for (m = 0; m < n; ++m) {
+   const unsigned r = !strcmp(c[m].shape, "N32") ? 0u : 5u;
+   const optwin_params p = optwin_case_params(v, &c[m]), q = optwin_case_params(g, &ref[r]);
+   /* same shape, R and constants as the OPTWING1 / OPTWINS1 row; only the mask (region size) differs */
+   assert(!strcmp(c[m].shape, ref[r].shape) && !memcmp(&c[m].ntx, &ref[r].ntx, 7u * sizeof(unsigned)));
+   assert(p.R == q.R && p.n == q.n && p.w == q.w && p.view == q.view && p.a == q.a && p.b == q.b && p.c == q.c);
+   if (gather) assert(p.mask + 1u == optwin_region_elems(v->region));
+   printf(" %s", c[m].shape);
+  }
+  printf("\n");
+  if (!gather) continue;
+  assert(optwin_region_offset(v->region) == 0u && bytes % 16384u == 0u && bytes % 16u == 0u && bytes <= (64u << 20));
+  assert(optwin_fill_region(one, v->region));
+  {
+   const unsigned elems = optwin_region_elems(v->region);
+   unsigned r, idx = 0, steps = 0;
+   for (r = 0; r < OPTWIN_REGIONS; ++r) /* the OPTWING1 sizes carry the OPTWING1 bytes */
+    if (optwin_region_elems(r) == elems) assert(!memcmp(one, all + optwin_region_offset(r) / 4u, bytes));
+   do { idx = (unsigned)one[4u * idx + 3u]; ++steps; assert(idx < elems); } while (idx != 0u && steps <= elems);
+   assert(steps == elems); /* one cycle: the dependent chain is not cache-resident */
+  }
+ }
+ free(all); free(one);
+ return 0;
+}""")
+        rows = [line.split() for line in out.splitlines()]
+        self.assertEqual([(r[0], r[1], int(r[2])) for r in rows], self.SWEEP_ROWS)
+        self.assertTrue(all(r[3:] == ['N32', 'GM'] for r in rows))
+
+    def test_sweep_parameters_selector_and_row_line(self):
+        out = run_c(r"""
+#include <assert.h>
+#include "agx_d3d12_probe_cs_optwin.h"
+int main(void) {
+ char a0[] = "probe", a1[] = "only", a2[] = "OPTWINSWEEP", a3[] = "hold=25", a4[] = "rows=G1u_4M,G1du_64M:N32";
+ char b3[] = "hold=2x", b4[] = "hold=3601";
+ char *argv[] = {a0, a1, a2, a3, a4}, *bad1[] = {a0, b3}, *bad2[] = {a0, b4}, *none[] = {a0, a1, a2};
+ unsigned hold = 99u; const char *rows = "x";
+ double per[5] = {3.0, 1.0, 5.0, 2.0, 4.0};
+ char utc[32];
+ optwin_case c[OPTWIN_MAX_CASES];
+ assert(optwin_sweep_args(3, none, &hold, &rows) && hold == 0u && rows == NULL);
+ assert(optwin_sweep_args(5, argv, &hold, &rows) && hold == 25u && !strcmp(rows, "G1u_4M,G1du_64M:N32"));
+ assert(!optwin_sweep_args(2, bad1, &hold, &rows) && !optwin_sweep_args(2, bad2, &hold, &rows));
+ assert(optwin_sweep_row_selected(NULL, "G1u_1M", "GM") && optwin_sweep_row_selected("", "G1u_1M", "GM"));
+ assert(optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1u_4M", "GM"));
+ assert(optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1u_4M", "N32"));
+ assert(optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1du_64M", "N32"));
+ assert(!optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1du_64M", "GM"));
+ assert(!optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1u_4", "GM"));
+ assert(!optwin_sweep_row_selected("G1u_4M,G1du_64M:N32", "G1u_64M", "GM"));
+ optwin_utc_format(0ull, utc); puts(utc);
+ optwin_utc_format(1795046400123ull, utc); puts(utc);
+ optwin_utc_format(951782399999ull, utc); puts(utc);
+ (void)optwin_sweep_cases(&optwin_sweep_variants[4], c);
+ optwin_print_sweep_row(&optwin_sweep_variants[4], &c[1], 1795046400123ull, 1000ull, 1795046425456ull, 254000000ull,
+                        10000000ull, 7u, per, 5u, 99.5);
+ optwin_print_sweep_row(&optwin_sweep_variants[4], &c[0], 1795046400123ull, 1000ull, 1795046400200ull, 2000ull,
+                        10000000ull, 5u, per, 0u, -1.0);
+ return 0;
+}""")
+        lines = out.splitlines()
+        self.assertEqual(lines[:3], ['1970-01-01T00:00:00.000Z', '2026-11-19T00:00:00.123Z', '2000-02-28T23:59:59.999Z'])
+        for line in lines[3:]:
+            tag, *fields = line.split(' ')
+            self.assertEqual(tag, 'AGX_D3D12_OPTWINSWEEP_ROW')
+            self.assertEqual([f.split('=')[0] for f in fields], self.ROW_KEYS)
+        row = dict(f.split('=') for f in lines[3].split(' ')[1:])
+        self.assertEqual(row, {'name': 'G1u_4M', 'shape': 'GM', 'kernel': 'G1u', 'region_kib': '4096',
+                               'begin_utc': '2026-11-19T00:00:00.123Z', 'begin_qpc': '1000',
+                               'end_utc': '2026-11-19T00:00:25.456Z', 'end_qpc': '254000000', 'qpc_hz': '10000000',
+                               'reps': '7', 'got': '5', 'median_ms': '3.0000', 'min_ms': '1.0000', 'p90_ms': '5.0000',
+                               'p6_pct': '99.50'})
+        empty = dict(f.split('=') for f in lines[4].split(' ')[1:])
+        self.assertEqual((empty['shape'], empty['got'], empty['median_ms'], empty['min_ms'], empty['p90_ms']),
+                         ('N32', '0', '-1.0000', '-1.0000', '-1.0000'))
+
+    def test_sweep_step_on_both_sides_and_classic_rows_unchanged(self):
+        probe, metal = PROBE.read_text(), METAL.read_text()
+        self.assertIn('{"OPTWINSWEEP", optwin_sweep}', probe)
+        for side in (probe, metal):
+            self.assertIn('optwin_sweep_args(', side)
+            self.assertIn('optwin_sweep_row_selected(', side)
+            self.assertIn('optwin_print_sweep_row(', side)
+            self.assertIn('optwin_fill_region(', side)
+        self.assertIn('"SWEEP"', metal)
+        out = run_c(r"""
+#include "agx_d3d12_probe_cs_optwin.h"
+int main(void) {
+ unsigned i;
+ for (i = 0; i < OPTWIN_VARIANTS; ++i) printf("%s/%s/%u ", optwin_variants[i].probe, optwin_variants[i].variant, optwin_variants[i].region);
+ return 0;
+}""")
+        # the OPTWIN / OPTWING1 rows of EXP2393 (exp/optwin 520237720), unchanged
+        self.assertEqual(out.split(), (
+            'S1/S1_64/0 S1/S1_128/0 S1/S1_256/0 S1/S1_1024/0 S1/S1o/0 S1/S1i/0 S1/S1n/0 '
+            'G1/G1_1M/0 G1/G1_4M/1 G1/G1_16M/2 G1/G1_64M/3 G1/G1d_1M/0 G1/G1d_4M/1 G1/G1d_16M/2 G1/G1d_64M/3 '
+            'G1/G1c_1M/0 G1/G1c_64M/3 G1/G1u_1M/0 G1/G1u_4M/1 G1/G1u_16M/2 G1/G1u_64M/3 G1/G1du_1M/0 G1/G1du_4M/1 '
+            'G1/G1du_16M/2 G1/G1du_64M/3 G1/G1cu_1M/0 G1/G1cu_64M/3 T1/T1/0 T1/T1l/0 B1/B1_128/0 B1/B1_256/0 '
+            'B1/B1b_128/0 B1/B1b_256/0 C1/C1/0').split())
+
+
 if __name__ == '__main__':
     unittest.main()

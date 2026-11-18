@@ -10328,8 +10328,10 @@ static void optwin_shader_report(OptwinCtx *x) {
                                                      : "no-trace-file(join-umd.log-measure-d3d12-shader-stats-values0-1)");
     }
 }
-static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, const char *probe) {
-    OptwinCtx ctx, *x=&ctx;
+/* Setup shared by OPTWIN and OPTWINSWEEP: context, shader-dump env, root and command signatures, the timed and
+ * filler lists, the step's resources. */
+static HRESULT optwin_open(OptwinCtx *x, ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base,
+                           unsigned need, unsigned variants) {
     D3D12_ROOT_PARAMETER params[7];
     D3D12_DESCRIPTOR_RANGE range={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,1,0,0};
     D3D12_STATIC_SAMPLER_DESC samplers[2]={
@@ -10343,10 +10345,6 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
     D3D12_INDIRECT_ARGUMENT_DESC arg={D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
     D3D12_COMMAND_SIGNATURE_DESC sd={12,1,&arg,0};
     ID3DBlob *blob=NULL, *errors=NULL;
-    ID3D12PipelineState *filler=NULL;
-    unsigned char perf[2][OPTWIN_PERF_BYTES];
-    unsigned need=0, variants=0;
-    const optwin_params fp=optwin_filler_params();
     HRESULT hr;
     memset(x,0,sizeof(*x)); memset(params,0,sizeof(params));
     x->device=device; x->queue=queue; x->fence=fence; x->signal=base; x->pid=(UINT)GetCurrentProcessId();
@@ -10364,8 +10362,6 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
     }
     x->rec=(Q3_GPU_COMPLETION_QUERY *)calloc(1,sizeof(*x->rec));
     QueryPerformanceFrequency(&x->qpf);
-    for (unsigned i=0;i<OPTWIN_VARIANTS;++i)
-        if (optwin_selected(&optwin_variants[i],probe)) { need|=optwin_kernels[optwin_variants[i].kernel].res; ++variants; }
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; params[0].Constants.Num32BitValues=8;
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -10385,7 +10381,62 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
                                                              &IID_ID3D12GraphicsCommandList,(void **)&x->list[i]);
         if (SUCCEEDED(hr)) hr=ID3D12GraphicsCommandList_Close(x->list[i]);
     }
+    if (errors) ID3D10Blob_Release(errors);
+    if (blob) ID3D10Blob_Release(blob);
     if (SUCCEEDED(hr)) hr=optwin_resources(x,need);
+    return hr;
+}
+/* W56 fillers: the CLKTWIN W56 list, same output as the timed list */
+static HRESULT optwin_fillers(OptwinCtx *x, ID3D12PipelineState *filler) {
+    const optwin_params fp=optwin_filler_params();
+    HRESULT hr=S_OK;
+    for (UINT i=1;i<3 && SUCCEEDED(hr);++i) {
+        hr=ID3D12CommandAllocator_Reset(x->alloc[i]);
+        if (SUCCEEDED(hr)) hr=ID3D12GraphicsCommandList_Reset(x->list[i],x->alloc[i],filler);
+        if (SUCCEEDED(hr)) {
+            ID3D12GraphicsCommandList_SetComputeRootSignature(x->list[i],x->root);
+            ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(x->list[i],0,8,&fp,0);
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(x->list[i],1,ID3D12Resource_GetGPUVirtualAddress(x->out));
+            ID3D12GraphicsCommandList_Dispatch(x->list[i],OPTWIN_FILL_GROUPS,1,1);
+            hr=ID3D12GraphicsCommandList_Close(x->list[i]);
+        }
+    }
+    return hr;
+}
+/* 2 s warm-up, two fillers in flight */
+static HRESULT optwin_warmup(OptwinCtx *x) {
+    LARGE_INTEGER t0, t;
+    UINT lists_run=0;
+    HRESULT hr;
+    QueryPerformanceCounter(&t0);
+    do { hr=optwin_filler(x); ++lists_run; QueryPerformanceCounter(&t); }
+    while (SUCCEEDED(hr) && (t.QuadPart-t0.QuadPart)<2*x->qpf.QuadPart);
+    printf("OPTWIN warm-up lists %u hr=0x%08lx\n",lists_run,(unsigned long)hr);
+    return hr;
+}
+static void optwin_close(OptwinCtx *x) {
+    for (UINT i=0;i<3;++i) { if (x->list[i]) ID3D12GraphicsCommandList_Release(x->list[i]); if (x->alloc[i]) ID3D12CommandAllocator_Release(x->alloc[i]); }
+    for (unsigned i=0;i<x->pso_count;++i) ID3D12PipelineState_Release(x->pso[i]);
+    if (x->dispatch_sig) ID3D12CommandSignature_Release(x->dispatch_sig);
+    if (x->root) ID3D12RootSignature_Release(x->root);
+    if (x->heap) ID3D12DescriptorHeap_Release(x->heap);
+    {
+        ID3D12Resource *resources[9]={x->out,x->readback,x->data,x->rows,x->shadow,x->color,x->args,x->upload,x->datau};
+        for (unsigned i=0;i<9;++i) if (resources[i]) ID3D12Resource_Release(resources[i]);
+    }
+    if (x->event) CloseHandle(x->event);
+    free(x->rec);
+    free(x->cpu_data);
+}
+static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, const char *probe) {
+    OptwinCtx ctx, *x=&ctx;
+    ID3D12PipelineState *filler=NULL;
+    unsigned char perf[2][OPTWIN_PERF_BYTES];
+    unsigned need=0, variants=0;
+    HRESULT hr;
+    for (unsigned i=0;i<OPTWIN_VARIANTS;++i)
+        if (optwin_selected(&optwin_variants[i],probe)) { need|=optwin_kernels[optwin_variants[i].kernel].res; ++variants; }
+    hr=optwin_open(x,device,queue,fence,base,need,variants);
     /* every pipeline before the first timed list */
     if (SUCCEEDED(hr)) filler=optwin_pso(x,OPTWIN_K_S1,1024,1,0);
     for (unsigned i=0;i<OPTWIN_VARIANTS && SUCCEEDED(hr) && filler;++i) {
@@ -10400,30 +10451,13 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
         if (v->indirect && !optwin_pso(x,OPTWIN_K_ARGS,OPTWIN_ARGS_THREADS,1,0)) hr=E_FAIL;
     }
     if (SUCCEEDED(hr) && !filler) hr=E_FAIL;
-    for (UINT i=1;i<3 && SUCCEEDED(hr);++i) { /* W56 fillers: the CLKTWIN W56 list, same output as the timed list */
-        hr=ID3D12CommandAllocator_Reset(x->alloc[i]);
-        if (SUCCEEDED(hr)) hr=ID3D12GraphicsCommandList_Reset(x->list[i],x->alloc[i],filler);
-        if (SUCCEEDED(hr)) {
-            ID3D12GraphicsCommandList_SetComputeRootSignature(x->list[i],x->root);
-            ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(x->list[i],0,8,&fp,0);
-            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(x->list[i],1,ID3D12Resource_GetGPUVirtualAddress(x->out));
-            ID3D12GraphicsCommandList_Dispatch(x->list[i],OPTWIN_FILL_GROUPS,1,1);
-            hr=ID3D12GraphicsCommandList_Close(x->list[i]);
-        }
-    }
+    if (SUCCEEDED(hr)) hr=optwin_fillers(x,filler);
     printf("OPTWIN setup probe %s variants %u psos %u resources 0x%x hr=0x%08lx\n",probe ? probe : "ALL",variants,x->pso_count,
            need,(unsigned long)hr);
     for (unsigned i=0;i<OPTWIN_VARIANTS && SUCCEEDED(hr);++i)
         if (optwin_selected(&optwin_variants[i],probe)) optwin_oracle(x,&optwin_variants[i],&hr);
     if (SUCCEEDED(hr)) optwin_shader_report(x);
-    if (SUCCEEDED(hr)) { /* 2 s warm-up, two fillers in flight */
-        LARGE_INTEGER t0, t;
-        UINT lists_run=0;
-        QueryPerformanceCounter(&t0);
-        do { hr=optwin_filler(x); ++lists_run; QueryPerformanceCounter(&t); }
-        while (SUCCEEDED(hr) && (t.QuadPart-t0.QuadPart)<2*x->qpf.QuadPart);
-        printf("OPTWIN warm-up lists %u hr=0x%08lx\n",lists_run,(unsigned long)hr);
-    }
+    if (SUCCEEDED(hr)) hr=optwin_warmup(x);
     x->perf_live=optwin_perf_read(perf[0]);
     if (!x->perf_live) printf("OPTWIN_P6_UNAVAILABLE Wom1GpuPerf unreadable before the first block\n");
     for (unsigned i=0;i<OPTWIN_VARIANTS && SUCCEEDED(hr);++i) {
@@ -10471,20 +10505,7 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
     {
         const int pass=SUCCEEDED(hr) && !x->missing && !x->oracle_bad;
         printf("AGX_D3D12_OPTWIN%s: %s hr=0x%08lx\n",probe ? probe : "",pass ? "PASS" : "FAIL",(unsigned long)hr);
-        for (UINT i=0;i<3;++i) { if (x->list[i]) ID3D12GraphicsCommandList_Release(x->list[i]); if (x->alloc[i]) ID3D12CommandAllocator_Release(x->alloc[i]); }
-        for (unsigned i=0;i<x->pso_count;++i) ID3D12PipelineState_Release(x->pso[i]);
-        if (x->dispatch_sig) ID3D12CommandSignature_Release(x->dispatch_sig);
-        if (x->root) ID3D12RootSignature_Release(x->root);
-        if (x->heap) ID3D12DescriptorHeap_Release(x->heap);
-        if (errors) ID3D10Blob_Release(errors);
-        if (blob) ID3D10Blob_Release(blob);
-        {
-            ID3D12Resource *resources[9]={x->out,x->readback,x->data,x->rows,x->shadow,x->color,x->args,x->upload,x->datau};
-            for (unsigned i=0;i<9;++i) if (resources[i]) ID3D12Resource_Release(resources[i]);
-        }
-        if (x->event) CloseHandle(x->event);
-        free(x->rec);
-        free(x->cpu_data);
+        optwin_close(x);
         return pass ? 0 : 1;
     }
 }
@@ -10494,6 +10515,148 @@ static int optwin_g1(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UIN
 static int optwin_t1(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return optwin_run(d, q, f, b, "T1"); }
 static int optwin_b1(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return optwin_run(d, q, f, b, "B1"); }
 static int optwin_c1(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return optwin_run(d, q, f, b, "C1"); }
+
+/* OPTWINSWEEP (agx_d3d12_probe_cs_optwin.h optwin_sweep_variants): OPTWING1's G1u / G1du rows at 0.25 .. 64 MB,
+ * G1cu at 64 MB and S1_256, rows (variant, shape) N32 and GM, run one after another; tokens hold=<s> and
+ * rows=<list> after the step name (main keeps argv for them). Per variant: its own region buffer (filled, uploaded,
+ * released after the variant), the OPTWING1 oracle, a 2 s re-warm (the fill lets the GPU idle); per row: timed
+ * na/nb pairs as OPTWIN (filler behind every timed list) until the hold, the Wom1GpuPerf P6 delta, then the OPTWIN
+ * lines and AGX_D3D12_OPTWINSWEEP_ROW with UTC (GetSystemTimePreciseAsFileTime) and QPC stamps. */
+static int g_optwin_argc;
+static char **g_optwin_argv;
+static void optwin_stamp(unsigned long long *unix_ms, LARGE_INTEGER *qpc) {
+    FILETIME ft;
+    ULARGE_INTEGER u;
+    QueryPerformanceCounter(qpc);
+    GetSystemTimePreciseAsFileTime(&ft);
+    u.LowPart=ft.dwLowDateTime; u.HighPart=ft.dwHighDateTime;
+    *unix_ms=(u.QuadPart-116444736000000000ull)/10000ull;
+}
+static void optwin_sweep_release(OptwinCtx *x) {
+    if (x->datau) { ID3D12Resource_Release(x->datau); x->datau=NULL; }
+    free(x->cpu_data); x->cpu_data=NULL;
+}
+static HRESULT optwin_sweep_region(OptwinCtx *x, unsigned region) {
+    const UINT64 bytes=(UINT64)optwin_region_elems(region)*16u;
+    HRESULT hr;
+    optwin_sweep_release(x);
+    if (x->upload) { ID3D12Resource_Release(x->upload); x->upload=NULL; }
+    x->cpu_data=(float *)malloc((size_t)bytes);
+    hr=x->cpu_data && optwin_fill_region(x->cpu_data,region) ? S_OK : E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) {
+        x->upload=c21_buffer(x->device,D3D12_HEAP_TYPE_UPLOAD,bytes,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_GENERIC_READ);
+        x->datau=c21_buffer(x->device,D3D12_HEAP_TYPE_DEFAULT,bytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST);
+        hr=x->upload && x->datau ? S_OK : E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(hr)) hr=optwin_upload_buffer(x,x->datau,x->cpu_data,bytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (x->upload) { ID3D12Resource_Release(x->upload); x->upload=NULL; } /* the region copy is its only use */
+    printf("OPTWINSWEEP region kib %llu seed %u hr=0x%08lx\n",(unsigned long long)(bytes>>10),optwin_region_seed(region),
+           (unsigned long)hr);
+    return hr;
+}
+static int optwin_sweep(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    OptwinCtx ctx, *x=&ctx;
+    ID3D12PipelineState *filler=NULL;
+    unsigned char perf[2][OPTWIN_PERF_BYTES];
+    unsigned need=0, variants=0, rows_run=0, hold=0, per_cap=0;
+    const char *rows=NULL;
+    double *per=NULL;
+    HRESULT hr;
+    const int args_ok=optwin_sweep_args(g_optwin_argc,g_optwin_argv,&hold,&rows);
+    for (unsigned i=0;i<OPTWIN_SWEEP_VARIANTS;++i)
+        if (optwin_sweep_variant_selected(&optwin_sweep_variants[i],rows)) {
+            need|=optwin_kernels[optwin_sweep_variants[i].kernel].res; ++variants; }
+    printf("OPTWINSWEEP params hold_s %u rows %s args %s variants %u\n",hold,rows && *rows ? rows : "ALL",
+           args_ok ? "ok" : "BAD(hold=0..3600)",variants);
+    /* the gather regions are per variant (optwin_sweep_region), not the 85 MB OPTWIN buffer */
+    hr=optwin_open(x,device,queue,fence,base,need&~(OPTWIN_RES_SRC|OPTWIN_RES_SRCU),args_ok ? variants : 0u);
+    if (SUCCEEDED(hr)) filler=optwin_pso(x,OPTWIN_K_S1,1024,1,0);
+    for (unsigned i=0;i<OPTWIN_SWEEP_VARIANTS && SUCCEEDED(hr) && filler;++i) {
+        const optwin_variant *v=&optwin_sweep_variants[i];
+        optwin_case cases[OPTWIN_MAX_CASES];
+        const unsigned n=optwin_sweep_cases(v,cases);
+        if (!optwin_sweep_variant_selected(v,rows)) continue;
+        for (unsigned k=0;k<n && SUCCEEDED(hr);++k)
+            if (!optwin_pso(x,v->kernel,cases[k].ntx,cases[k].nty,0)) hr=E_FAIL;
+    }
+    if (SUCCEEDED(hr) && !filler) hr=E_FAIL;
+    if (SUCCEEDED(hr)) hr=optwin_fillers(x,filler);
+    printf("OPTWINSWEEP setup variants %u psos %u resources 0x%x hr=0x%08lx\n",variants,x->pso_count,need,(unsigned long)hr);
+    if (SUCCEEDED(hr)) hr=optwin_warmup(x);
+    x->perf_live=SUCCEEDED(hr) && optwin_perf_read(perf[0]);
+    if (SUCCEEDED(hr) && !x->perf_live) printf("OPTWIN_P6_UNAVAILABLE Wom1GpuPerf unreadable before the first block\n");
+    for (unsigned i=0;i<OPTWIN_SWEEP_VARIANTS && SUCCEEDED(hr);++i) {
+        const optwin_variant *v=&optwin_sweep_variants[i];
+        optwin_case cases[OPTWIN_MAX_CASES];
+        const unsigned n=optwin_sweep_cases(v,cases);
+        const unsigned min_reps=optwin_sweep_gather(v) ? OPTWIN_GATHER_REPS : OPTWIN_REPS;
+        if (!optwin_sweep_variant_selected(v,rows)) continue;
+        if (optwin_sweep_gather(v)) hr=optwin_sweep_region(x,v->region);
+        if (SUCCEEDED(hr)) optwin_oracle(x,v,&hr);
+        if (SUCCEEDED(hr)) hr=optwin_warmup(x);
+        for (unsigned m=0;m<n && SUCCEEDED(hr);++m) {
+            const optwin_case *c=&cases[m];
+            double best[2]={1e30,1e30}, wall[2]={1e30,1e30}, p6=-1.0, sampled=0.0, busy=0.0;
+            unsigned gaps=0, reps=0, got_n=0;
+            int ok=0, valid=0;
+            unsigned long long begin_ms, end_ms;
+            LARGE_INTEGER begin, end, now;
+            if (!optwin_sweep_row_selected(rows,v->variant,c->shape)) continue;
+            optwin_stamp(&begin_ms,&begin);
+            do {
+                double span[2]={0.0,0.0};
+                int both=1;
+                for (unsigned k=0;k<2u && SUCCEEDED(hr);++k) {
+                    const unsigned dispatches=k ? c->nb : c->na;
+                    double ms, jobsum, wms;
+                    unsigned jobs;
+                    int got;
+                    hr=optwin_timed(x,v,c,dispatches,&got,&ms,&jobsum,&wms,&jobs);
+                    if (!got) {
+                        ++x->missing; both=0;
+                        printf("OPTWIN_MISSING variant=%s shape=%s rep=%u dispatches=%u reason=%u value=0x%x wall_ms=%.3f\n",
+                               v->variant,c->shape,reps,dispatches,optwin_why,optwin_why_value,wms);
+                    } else { busy+=ms; span[k]=ms; }
+                    if (got && ms<best[k]) best[k]=ms;
+                    if (wms<wall[k]) wall[k]=wms;
+                    optwin_print_rep(reps,v,c,dispatches,got,ms,jobsum,wms,jobs);
+                }
+                if (SUCCEEDED(hr) && both) {
+                    if (got_n==per_cap) {
+                        double *grown=(double *)realloc(per,(size_t)(per_cap ? 2u*per_cap : 1024u)*sizeof(*per));
+                        if (!grown) { hr=E_OUTOFMEMORY; break; }
+                        per=grown; per_cap=per_cap ? 2u*per_cap : 1024u;
+                    }
+                    per[got_n++]=(span[1]-span[0])/(double)(c->nb-c->na);
+                }
+                ++reps;
+                QueryPerformanceCounter(&now);
+            } while (SUCCEEDED(hr) && (reps<min_reps || now.QuadPart-begin.QuadPart<(LONGLONG)hold*x->qpf.QuadPart));
+            optwin_stamp(&end_ms,&end);
+            if (SUCCEEDED(hr)) hr=optwin_perf_after(x,(UINT64)end.QuadPart,perf[1],&ok);
+            if (!ok || !optwin_perf_delta(perf[0],perf[1],&p6,&sampled,&gaps,&valid)) { p6=-1.0; valid=-1; }
+            if (ok) memcpy(perf[0],perf[1],OPTWIN_PERF_BYTES); /* the next row's before */
+            optwin_print_p6(v,p6,sampled,gaps,valid,busy,(double)(end.QuadPart-begin.QuadPart)*1000.0/(double)x->qpf.QuadPart);
+            optwin_print_case(v,c,best,wall,p6);
+            optwin_print_sweep_row(v,c,begin_ms,(unsigned long long)begin.QuadPart,end_ms,(unsigned long long)end.QuadPart,
+                                   (unsigned long long)x->qpf.QuadPart,reps,per,got_n,p6);
+            ++rows_run;
+        }
+        optwin_sweep_release(x);
+    }
+    if (x->filler_signal[0]) (void)optwin_wait(x,x->filler_signal[0]);
+    if (x->filler_signal[1]) (void)optwin_wait(x,x->filler_signal[1]);
+    if (SUCCEEDED(hr)) optwin_shader_report(x);
+    printf("OPTWIN_RECORDS missing %u oracle_bad %u filler_in_window %u late_submit %u\n",x->missing,x->oracle_bad,
+           x->filler_in_window,optwin_late_submit);
+    {
+        const int pass=SUCCEEDED(hr) && args_ok && rows_run && !x->missing && !x->oracle_bad;
+        printf("AGX_D3D12_OPTWINSWEEP: %s hr=0x%08lx rows=%u\n",pass ? "PASS" : "FAIL",(unsigned long)hr,rows_run);
+        free(per);
+        optwin_close(x);
+        return pass ? 0 : 1;
+    }
+}
 
 /* MPOKMT (S2-1c, architect 2026-11-11, amended): ask dxgkrnl directly, from user mode, what DWM never asks, for the
  * adapter behind the primary GDI display: D3DKMTQueryAdapterInfo KMTQAITYPE_MULTIPLANEOVERLAY_SUPPORT (20) first,
@@ -10723,7 +10886,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"MEMBWATOM", mem_bw_atom},
     {"CLKTWIN", clk_twin},
     {"OPTWIN", optwin_all}, {"OPTWINS1", optwin_s1}, {"OPTWING1", optwin_g1}, {"OPTWINT1", optwin_t1},
-    {"OPTWINB1", optwin_b1}, {"OPTWINC1", optwin_c1},
+    {"OPTWINB1", optwin_b1}, {"OPTWINC1", optwin_c1}, {"OPTWINSWEEP", optwin_sweep},
     {"MPOKMT", mpo_kmt},
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
@@ -10751,6 +10914,7 @@ int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(crash_dump);
     AddVectoredExceptionHandler(1, first_access_violation);
     if (argc > 1 && !strcmp(argv[1], "--c76-child")) return c76_child_main(argc, argv);
+    g_optwin_argc = argc; g_optwin_argv = argv; /* OPTWINSWEEP hold= / rows= tokens */
     IDXGIFactory1 *factory = NULL;
     IDXGIAdapter1 *adapter = NULL;
     ID3D12Device *device = NULL;

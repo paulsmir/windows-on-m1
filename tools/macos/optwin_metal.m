@@ -9,17 +9,21 @@
 // Fast math is off (the D3D12 side compiles with D3DCOMPILE_ENABLE_STRICTNESS).
 // Build: clang -fobjc-arc -framework Metal -framework Foundation optwin_metal.m -o optwin_metal
 // Usage: optwin_metal [--archive PATH.metallib] [--archive-each DIR] [--compile-only] [S1] [G1] [T1] [B1] [C1]
-//   (no probe = all, in order). --archive writes one MTLBinaryArchive of every pipeline for the code-equality gate
+//   (no probe = all, in order).
+//        optwin_metal SWEEP [hold=<s>] [rows=<name[:SHAPE],...>]  -- the OPTWINSWEEP rows (D3D12 step OPTWINSWEEP):
+//   same row names, sizes, shapes, hold and AGX_D3D12_OPTWINSWEEP_ROW line (qpc = mach_absolute_time ticks). --archive writes one MTLBinaryArchive of every pipeline for the code-equality gate
 //   (.local/metal-oracle/dis.py); --archive-each writes DIR/optwin_<kernel>_<NTX>x<NTY>_alt<ALT>.metallib, one
 //   pipeline per file, for tools/macos/optwin_metal_regs.py (highest register -> threads per core per kernel).
 // Validity: run sudo powermetrics --samplers gpu_power -i 250 alongside (>= 99 % at 1278 MHz); OPTWIN_P6 prints
 // p6_pct=-1 here. Expected GPU time: about 30-50 s for all five probes; the program ends by itself.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* OPTWIN-SHARED-BEGIN */
 #define OPTWIN_OUT_BYTES (4u << 20)          /* >= 921600 threads x 4 bytes + the S1n alternate words */
@@ -272,8 +276,16 @@ static unsigned optwin_cases(const optwin_variant *v, optwin_case *out) {
     return n;
 }
 static unsigned optwin_threads(const optwin_case *c) { return c->gx * c->gy * c->ntx * c->nty; }
-static unsigned optwin_region_elems(unsigned r) { return 65536u << (2u * r); }
-static unsigned optwin_region_offset(unsigned r) { return (((1u << (2u * r)) - 1u) / 3u) << 20; }
+/* region < OPTWIN_SWEEP_REGION: an OPTWIN G1 region of 1, 4, 16 or 64 MB inside the shared OPTWIN_DATA_BYTES buffer;
+ * region >= OPTWIN_SWEEP_REGION: an OPTWINSWEEP region of 256 KiB << (region - OPTWIN_SWEEP_REGION), alone in its
+ * own buffer (offset 0). */
+#define OPTWIN_SWEEP_REGION 16u
+static unsigned optwin_region_elems(unsigned r) {
+    return r >= OPTWIN_SWEEP_REGION ? 16384u << (r - OPTWIN_SWEEP_REGION) : 65536u << (2u * r);
+}
+static unsigned optwin_region_offset(unsigned r) {
+    return r >= OPTWIN_SWEEP_REGION ? 0u : (((1u << (2u * r)) - 1u) / 3u) << 20;
+}
 static optwin_params optwin_case_params(const optwin_variant *v, const optwin_case *c) {
     optwin_params p;
     p.R = c->R;
@@ -297,31 +309,40 @@ static unsigned optwin_hash(unsigned x) {
 }
 static float optwin_unit16(unsigned h) { return (float)(h & 0xffffu) * (1.0f / 65536.0f); }
 /* G1 data: per region a float4 array; x, y, z in [0, 1), w = the next index of one Sattolo cycle over the region
- * (a single cycle, exact in float since every region has < 2^24 elements). Returns 0 on allocation failure. */
+ * (a single cycle, exact in float since every region has < 2^24 elements). Returns 0 on allocation failure.
+ * The seed of an OPTWIN region is its index; an OPTWINSWEEP region of 1, 4, 16 or 64 MB takes the seed of the
+ * OPTWIN region of that size (same bytes as OPTWING1), the other sweep sizes take seeds 4 + size index. */
+static unsigned optwin_region_seed(unsigned r) {
+    const unsigned s = r - OPTWIN_SWEEP_REGION;
+    if (r < OPTWIN_SWEEP_REGION) return r;
+    return s >= 2u && !(s & 1u) ? (s - 2u) / 2u : 4u + s;
+}
+static int optwin_fill_region(float *base, unsigned r) {
+    const unsigned n = optwin_region_elems(r), seed = optwin_region_seed(r);
+    unsigned *perm = (unsigned *)malloc((size_t)n * sizeof(unsigned));
+    unsigned long long state = 0x9e3779b97f4a7c15ull ^ (unsigned long long)seed;
+    unsigned i;
+    if (!perm) return 0;
+    for (i = 0u; i < n; ++i) perm[i] = i;
+    for (i = n - 1u; i > 0u; --i) {
+        unsigned j, tmp;
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        j = (unsigned)((state >> 33) % (unsigned long long)i);
+        tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+    }
+    for (i = 0u; i < n; ++i) {
+        base[4u * i + 0u] = optwin_unit16(optwin_hash(4u * i + 0u + (seed << 28)));
+        base[4u * i + 1u] = optwin_unit16(optwin_hash(4u * i + 1u + (seed << 28)));
+        base[4u * i + 2u] = optwin_unit16(optwin_hash(4u * i + 2u + (seed << 28)));
+        base[4u * i + 3u] = (float)perm[i];
+    }
+    free(perm);
+    return 1;
+}
 static int optwin_fill_data(float *out) {
     unsigned r;
-    for (r = 0u; r < OPTWIN_REGIONS; ++r) {
-        const unsigned n = optwin_region_elems(r);
-        float *base = out + optwin_region_offset(r) / 4u;
-        unsigned *perm = (unsigned *)malloc((size_t)n * sizeof(unsigned));
-        unsigned long long state = 0x9e3779b97f4a7c15ull ^ (unsigned long long)r;
-        unsigned i;
-        if (!perm) return 0;
-        for (i = 0u; i < n; ++i) perm[i] = i;
-        for (i = n - 1u; i > 0u; --i) {
-            unsigned j, tmp;
-            state = state * 6364136223846793005ull + 1442695040888963407ull;
-            j = (unsigned)((state >> 33) % (unsigned long long)i);
-            tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
-        }
-        for (i = 0u; i < n; ++i) {
-            base[4u * i + 0u] = optwin_unit16(optwin_hash(4u * i + 0u + (r << 28)));
-            base[4u * i + 1u] = optwin_unit16(optwin_hash(4u * i + 1u + (r << 28)));
-            base[4u * i + 2u] = optwin_unit16(optwin_hash(4u * i + 2u + (r << 28)));
-            base[4u * i + 3u] = (float)perm[i];
-        }
-        free(perm);
-    }
+    for (r = 0u; r < OPTWIN_REGIONS; ++r)
+        if (!optwin_fill_region(out + optwin_region_offset(r) / 4u, r)) return 0;
     return 1;
 }
 static float optwin_depth(unsigned x, unsigned y, unsigned layer) {
@@ -493,7 +514,7 @@ static void optwin_print_case(const optwin_variant *v, const optwin_case *c, con
            "indirect=%u alt=%u na=%u nb=%u ta_ms=%.4f tb_ms=%.4f per_dispatch_ms=%.4f per_group_ns=%.3f op=%s "
            "simd_op_ns=%.4f gbps=%.3f wall_a_ms=%.3f wall_b_ms=%.3f p6_pct=%.2f\n",
            v->probe, v->variant, c->shape, k->name, c->ntx, c->nty, c->gx, c->gy, optwin_threads(c), c->R,
-           optwin_g1_base(v->kernel) == OPTWIN_K_G1 || optwin_g1_base(v->kernel) == OPTWIN_K_G1D || optwin_g1_base(v->kernel) == OPTWIN_K_G1C ? 1u << (2u * v->region) : 0u,
+           optwin_g1_base(v->kernel) == OPTWIN_K_G1 || optwin_g1_base(v->kernel) == OPTWIN_K_G1D || optwin_g1_base(v->kernel) == OPTWIN_K_G1C ? optwin_region_elems(v->region) >> 16 : 0u,
            v->indirect, v->alt, c->na, c->nb, best[0], best[1], per, per > 0.0 ? per * 1e6 / groups : -1.0, k->op,
            per > 0.0 && ops > 0.0 ? per * 1e6 / (ops / 32.0) : -1.0,
            per > 0.0 && k->bytes_per_op ? ops * (double)k->bytes_per_op / (per * 1e6) : 0.0, wall[0], wall[1], p6_pct);
@@ -513,6 +534,124 @@ static void optwin_print_shader(const char *kernel, unsigned ntx, unsigned nty, 
                                 int threads_per_core, int gprs16, int instrs, int spills, int fills, const char *source) {
     printf("OPTWIN_SHADER kernel=%s nt=%ux%u alt=%u hash=%016llx threads_per_core=%d gprs16=%d instrs=%d spills=%d "
            "fills=%d source=%s\n", kernel, ntx, nty, alt, hash, threads_per_core, gprs16, instrs, spills, fills, source);
+}
+/* OPTWINSWEEP (architect 2026-11-18): the OPTWING1 gather rows G1u (independent Load4) and G1du (dependent chain) at
+ * 0.25 .. 64 MB, the coalesced new-16K-page-per-load row G1cu at 64 MB, and S1_256 as the arithmetic control; same
+ * kernels, binding form, R, constants and oracles as OPTWING1 / OPTWINS1, only the region size varies. Shapes: N32
+ * (one 32-thread group) and GM (full width). A row is one (variant, shape); each row's region is allocated and
+ * filled alone (largest 64 MB). Parameters (command-line tokens after the step name, both sides):
+ *   hold=<s>           repeat each row's timed na/nb pair until s seconds of wall time (0 = the OPTWING1 rep count,
+ *                      which is also the minimum; at most 3600)
+ *   rows=<a,b:SHAPE>   run only the listed rows: an entry is a variant name (both shapes) or name:shape
+ * Per row: the OPTWIN_REP / OPTWIN_P6 / OPTWIN_CASE lines (OPTWIN format) and one AGX_D3D12_OPTWINSWEEP_ROW line with
+ * the row's UTC begin/end (ms) and the QPC (Metal: mach_absolute_time) values, so host-side receipts can be assigned to
+ * the row; median/min/p90 are over the reps' per-dispatch ms = (span_nb - span_na) / (nb - na). */
+static const optwin_variant optwin_sweep_variants[] = {
+    /* probe variant kernel ntx nty region indirect alt  r_lat r_w56 r_w224 r_gm gm_gx gm_gy  a b c */
+    {"SWEEP", "G1u_256K", OPTWIN_K_G1U, 256u, 1u, 16u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_512K", OPTWIN_K_G1U, 256u, 1u, 17u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_1M", OPTWIN_K_G1U, 256u, 1u, 18u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_2M", OPTWIN_K_G1U, 256u, 1u, 19u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_4M", OPTWIN_K_G1U, 256u, 1u, 20u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_8M", OPTWIN_K_G1U, 256u, 1u, 21u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_16M", OPTWIN_K_G1U, 256u, 1u, 22u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1u_64M", OPTWIN_K_G1U, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_256K", OPTWIN_K_G1DU, 256u, 1u, 16u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_512K", OPTWIN_K_G1DU, 256u, 1u, 17u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_1M", OPTWIN_K_G1DU, 256u, 1u, 18u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_2M", OPTWIN_K_G1DU, 256u, 1u, 19u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_4M", OPTWIN_K_G1DU, 256u, 1u, 20u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_8M", OPTWIN_K_G1DU, 256u, 1u, 21u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_16M", OPTWIN_K_G1DU, 256u, 1u, 22u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1du_64M", OPTWIN_K_G1DU, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_64M", OPTWIN_K_G1CU, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "S1_256", OPTWIN_K_S1, 256u, 1u, 0u, 0u, 0u, 4096u, 4096u, 4096u, 1024u, 3600u, 1u, OPTWIN_A, OPTWIN_B, 0.0f},
+};
+#define OPTWIN_SWEEP_VARIANTS (sizeof(optwin_sweep_variants) / sizeof(optwin_sweep_variants[0]))
+#define OPTWIN_SWEEP_HOLD_MAX 3600u
+static int optwin_sweep_gather(const optwin_variant *v) { return optwin_g1_base(v->kernel) != v->kernel; }
+/* The row shapes: N32 and GM of optwin_cases, in that order. */
+static unsigned optwin_sweep_cases(const optwin_variant *v, optwin_case *out) {
+    optwin_case all[OPTWIN_MAX_CASES];
+    const unsigned n = optwin_cases(v, all);
+    unsigned i, k = 0u;
+    for (i = 0u; i < n; ++i)
+        if (!strcmp(all[i].shape, "N32") || !strcmp(all[i].shape, "GM")) out[k++] = all[i];
+    return k;
+}
+/* hold=<s> and rows=<list> among the command-line tokens; other tokens are ignored. Returns 0 on a bad hold. */
+static int optwin_sweep_args(int argc, char **argv, unsigned *hold, const char **rows) {
+    int i;
+    *hold = 0u; *rows = NULL;
+    for (i = 1; i < argc; ++i) {
+        if (!strncmp(argv[i], "hold=", 5)) {
+            const char *s = argv[i] + 5;
+            unsigned long v = 0ul;
+            if (!*s || strspn(s, "0123456789") != strlen(s) || strlen(s) > 5u) return 0;
+            v = strtoul(s, NULL, 10);
+            if (v > OPTWIN_SWEEP_HOLD_MAX) return 0;
+            *hold = (unsigned)v;
+        } else if (!strncmp(argv[i], "rows=", 5)) *rows = argv[i] + 5;
+    }
+    return 1;
+}
+/* rows: comma-separated entries, each a variant name (both shapes) or name:shape; NULL or empty = every row. */
+static int optwin_sweep_row_selected(const char *rows, const char *name, const char *shape) {
+    const size_t nl = strlen(name), sl = strlen(shape);
+    const char *p = rows;
+    if (!rows || !*rows) return 1;
+    while (*p) {
+        const char *e = strchr(p, ',');
+        const size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == nl && !strncmp(p, name, nl)) return 1;
+        if (len == nl + 1u + sl && !strncmp(p, name, nl) && p[nl] == ':' && !strncmp(p + nl + 1u, shape, sl)) return 1;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+static int optwin_sweep_variant_selected(const optwin_variant *v, const char *rows) {
+    optwin_case c[OPTWIN_MAX_CASES];
+    const unsigned n = optwin_sweep_cases(v, c);
+    unsigned i;
+    for (i = 0u; i < n; ++i)
+        if (optwin_sweep_row_selected(rows, v->variant, c[i].shape)) return 1;
+    return 0;
+}
+/* Unix milliseconds -> "YYYY-MM-DDThh:mm:ss.mmmZ" (proleptic Gregorian, days-to-civil; no CRT time calls). */
+static void optwin_utc_format(unsigned long long unix_ms, char out[32]) {
+    const unsigned long long secs = unix_ms / 1000ull, days = secs / 86400ull;
+    const unsigned sod = (unsigned)(secs % 86400ull), ms = (unsigned)(unix_ms % 1000ull);
+    const unsigned long long z = days + 719468ull, era = z / 146097ull, doe = z - era * 146097ull;
+    const unsigned long long yoe = (doe - doe / 1460ull + doe / 36524ull - doe / 146096ull) / 365ull;
+    const unsigned long long doy = doe - (365ull * yoe + yoe / 4ull - yoe / 100ull), mp = (5ull * doy + 2ull) / 153ull;
+    const unsigned d = (unsigned)(doy - (153ull * mp + 2ull) / 5ull + 1ull), m = (unsigned)(mp < 10ull ? mp + 3ull : mp - 9ull);
+    const unsigned y = (unsigned)(yoe + era * 400ull + (m <= 2u ? 1ull : 0ull));
+    snprintf(out, 32, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", y, m, d, sod / 3600u, sod / 60u % 60u, sod % 60u, ms);
+}
+static int optwin_cmp_double(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+/* per[0..got): the reps' per-dispatch ms (sorted in place). median = middle (mean of the two middles), p90 = the
+ * nearest-rank 90th percentile; -1 when no rep has both lists timed. */
+static void optwin_print_sweep_row(const optwin_variant *v, const optwin_case *c, unsigned long long begin_ms,
+                                   unsigned long long begin_qpc, unsigned long long end_ms, unsigned long long end_qpc,
+                                   unsigned long long qpc_hz, unsigned reps, double *per, unsigned got, double p6_pct) {
+    char b[32], e[32];
+    double mn = -1.0, med = -1.0, p90 = -1.0;
+    if (got) {
+        qsort(per, got, sizeof(per[0]), optwin_cmp_double);
+        mn = per[0];
+        med = got & 1u ? per[got / 2u] : 0.5 * (per[got / 2u - 1u] + per[got / 2u]);
+        p90 = per[(9u * got + 9u) / 10u - 1u];
+    }
+    optwin_utc_format(begin_ms, b); optwin_utc_format(end_ms, e);
+    printf("AGX_D3D12_OPTWINSWEEP_ROW name=%s shape=%s kernel=%s region_kib=%u begin_utc=%s begin_qpc=%llu end_utc=%s "
+           "end_qpc=%llu qpc_hz=%llu reps=%u got=%u median_ms=%.4f min_ms=%.4f p90_ms=%.4f p6_pct=%.2f\n",
+           v->variant, c->shape, optwin_kernels[v->kernel].name,
+           optwin_sweep_gather(v) ? optwin_region_elems(v->region) / 64u : 0u, b, begin_qpc, e, end_qpc, qpc_hz, reps,
+           got, med, mn, p90, p6_pct);
 }
 /* OPTWIN-SHARED-END */
 
@@ -674,10 +813,111 @@ static int optwin_selected(const optwin_variant *v, int argc, char **argv) {
   int any = 0;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--archive") || !strcmp(argv[i], "--archive-each")) { ++i; continue; }
-    if (argv[i][0] == '-') continue;
+    if (argv[i][0] == '-' || strchr(argv[i], '=')) continue;
     any = 1;
     if (!strcmp(argv[i], v->probe)) return 1; }
   return !any;
+}
+
+// OPTWINSWEEP twin: per variant its own region buffer (private, filled through the staging buffer), the oracle, a
+// 2 s re-warm; per row (variant, shape) timed na/nb command buffers with a filler behind each until the hold.
+static void optwin_stamp(unsigned long long *unix_ms, unsigned long long *ticks) {
+  struct timespec ts;
+  *ticks = mach_absolute_time();
+  clock_gettime(CLOCK_REALTIME, &ts);
+  *unix_ms = (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+}
+static id<MTLCommandBuffer> optwin_warmup(optwin_ctx *x, id<MTLCommandBuffer> prev) {
+  NSDate *t0 = [NSDate date]; unsigned lists = 0;  // 2 s, two fillers in flight
+  while ([[NSDate date] timeIntervalSinceDate:t0] < 2.0) {
+    id<MTLCommandBuffer> cb = optwin_filler(x); [cb commit];
+    if (prev) [prev waitUntilCompleted];
+    prev = cb; ++lists; }
+  printf("OPTWIN warm-up lists %u\n", lists);
+  return prev;
+}
+static int optwin_sweep_main(optwin_ctx *x, int argc, char **argv, NSDate *start) {
+  unsigned hold = 0, variants = 0, rows_run = 0, per_cap = 0;
+  const char *rows = NULL;
+  double *per = NULL;
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  const unsigned long long hz = 1000000000ull * tb.denom / tb.numer;
+  const int args_ok = optwin_sweep_args(argc, argv, &hold, &rows);
+  for (unsigned i = 0; i < OPTWIN_SWEEP_VARIANTS; ++i) variants += optwin_sweep_variant_selected(&optwin_sweep_variants[i], rows) ? 1u : 0u;
+  printf("OPTWINSWEEP params hold_s %u rows %s args %s variants %u\n", hold, rows && *rows ? rows : "ALL",
+         args_ok ? "ok" : "BAD(hold=0..3600)", variants);
+  if (!args_ok || !variants) return 1;
+  BOOL ok = optwin_pso(x, OPTWIN_K_S1, 1024, 1, 0) != nil;
+  for (unsigned i = 0; i < OPTWIN_SWEEP_VARIANTS && ok; ++i) {
+    const optwin_variant *v = &optwin_sweep_variants[i];
+    optwin_case cases[OPTWIN_MAX_CASES];
+    const unsigned n = optwin_sweep_cases(v, cases);
+    if (!optwin_sweep_variant_selected(v, rows)) continue;
+    for (unsigned k = 0; k < n && ok; ++k) ok = optwin_pso(x, v->kernel, cases[k].ntx, cases[k].nty, 0) != nil; }
+  printf("OPTWINSWEEP setup device %s variants %u psos %lu %s\n", x->dev.name.UTF8String, variants,
+         (unsigned long)x->pso.count, ok ? "ok" : "FAIL");
+  if (!ok) return 1;
+  x->out = [x->dev newBufferWithLength:OPTWIN_OUT_BYTES options:MTLResourceStorageModeShared];
+  x->staging = [x->dev newBufferWithLength:64u << 20 options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> last = optwin_warmup(x, nil);
+  for (unsigned i = 0; i < OPTWIN_SWEEP_VARIANTS; ++i) {
+    const optwin_variant *v = &optwin_sweep_variants[i];
+    optwin_case cases[OPTWIN_MAX_CASES];
+    const unsigned n = optwin_sweep_cases(v, cases);
+    const unsigned min_reps = optwin_sweep_gather(v) ? OPTWIN_GATHER_REPS : OPTWIN_REPS;
+    if (!optwin_sweep_variant_selected(v, rows)) continue;
+    if (optwin_sweep_gather(v)) {
+      const NSUInteger bytes = (NSUInteger)optwin_region_elems(v->region) * 16u;
+      [last waitUntilCompleted];
+      x->data = nil; free(x->cpu_data);
+      x->cpu_data = (float *)malloc(bytes);
+      if (!x->cpu_data || !optwin_fill_region(x->cpu_data, v->region)) { printf("OPTWIN data allocation failed\n"); return 1; }
+      x->data = optwin_private_buffer(x, x->cpu_data, bytes);
+      printf("OPTWINSWEEP region kib %lu seed %u\n", (unsigned long)(bytes >> 10), optwin_region_seed(v->region)); }
+    optwin_oracle(x, v);
+    last = optwin_warmup(x, last);
+    for (unsigned m = 0; m < n; ++m) {
+      const optwin_case *c = &cases[m];
+      double best[2] = {1e30, 1e30}, wall[2] = {1e30, 1e30}, busy = 0.0;
+      unsigned reps = 0, got_n = 0;
+      unsigned long long begin_ms, begin_t, end_ms, end_t;
+      if (!optwin_sweep_row_selected(rows, v->variant, c->shape)) continue;
+      optwin_stamp(&begin_ms, &begin_t);
+      do {
+        double span[2] = {0.0, 0.0};
+        int both = 1;
+        for (unsigned k = 0; k < 2u; ++k) {
+          const unsigned dispatches = k ? c->nb : c->na;
+          id<MTLCommandBuffer> cb = optwin_encode(x, v, c, dispatches, x->out), fill = optwin_filler(x);
+          NSDate *t0 = [NSDate date];
+          [cb commit]; [fill commit]; [cb waitUntilCompleted];
+          const double wms = [[NSDate date] timeIntervalSinceDate:t0] * 1e3, ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+          const int got = cb.status == MTLCommandBufferStatusCompleted && ms > 0.0;
+          if (got && ms < best[k]) best[k] = ms;
+          if (got) { busy += ms; span[k] = ms; } else both = 0;
+          if (wms < wall[k]) wall[k] = wms;
+          last = fill;
+          optwin_print_rep(reps, v, c, dispatches, got, ms, -1.0, wms, 1u); }
+        if (both) {
+          if (got_n == per_cap) {
+            per_cap = per_cap ? 2u * per_cap : 1024u;
+            per = (double *)realloc(per, (size_t)per_cap * sizeof(*per));
+            if (!per) { printf("OPTWINSWEEP out of memory\n"); return 1; } }
+          per[got_n++] = (span[1] - span[0]) / (double)(c->nb - c->na); }
+        ++reps;
+      } while (reps < min_reps || (double)(mach_absolute_time() - begin_t) < (double)hold * (double)hz);
+      optwin_stamp(&end_ms, &end_t);
+      optwin_print_p6(v, -1.0, 0.0, 0u, -1, busy, (double)(end_t - begin_t) * 1e3 / (double)hz);
+      optwin_print_case(v, c, best, wall, -1.0);
+      optwin_print_sweep_row(v, c, begin_ms, begin_t, end_ms, end_t, hz, reps, per, got_n, -1.0);
+      ++rows_run; } }
+  [last waitUntilCompleted];
+  printf("OPTWIN_RECORDS missing 0 oracle_bad %u\n", x->oracle_bad);
+  printf("AGX_D3D12_OPTWINSWEEP: %s rows=%u\n", rows_run && !x->oracle_bad ? "PASS" : "FAIL", rows_run);
+  printf("OPTWIN_DONE seconds %.1f\n", [[NSDate date] timeIntervalSinceDate:start]);
+  free(per); free(x->cpu_data);
+  return rows_run && !x->oracle_bad ? 0 : 1;
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
@@ -694,6 +934,8 @@ int main(int argc, char **argv) { @autoreleasepool {
   x->opt = [MTLCompileOptions new];
   if (@available(macOS 15.0, *)) x->opt.mathMode = MTLMathModeSafe; else x->opt.fastMathEnabled = NO;
   x->pso = [NSMutableDictionary new]; x->descs = [NSMutableArray new]; x->labels = [NSMutableArray new];
+  for (int i = 1; i < argc; ++i)
+    if (!strcmp(argv[i], "SWEEP")) return optwin_sweep_main(x, argc, argv, start);
   for (unsigned i = 0; i < OPTWIN_VARIANTS; ++i)
     if (optwin_selected(&optwin_variants[i], argc, argv)) { need |= optwin_kernels[optwin_variants[i].kernel].res; ++variants; }
   // every pipeline before the first timed buffer
