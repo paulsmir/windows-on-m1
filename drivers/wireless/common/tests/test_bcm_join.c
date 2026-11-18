@@ -277,12 +277,39 @@ static void test_linkq_no_zero_speed(void)
     assert(lq.tx != 0 && lq.rx != 0);
 }
 
+/* review of 0.1.70.0 (test gap): the reply shape this firmware really gives (EXP2728 / the
+ * 0.1.60.0 flag read: ver 4, len 0x118 = 280, flags 0x11c03b) - the fields brcmfmac reads
+ * under SCBSTATS sit at 52..95 and the per-chain RSSI at 144; a reply cut at 256 still holds
+ * them, a reply under 52 bytes holds none (the parse refuses, the caller falls back) */
+static void test_sta_info_v4_280(void)
+{
+    uint8_t b[280];
+    bcm_sta_info si;
+    uint32_t f = 0, v = 0, l = 0;
+    memset(b, 0, sizeof b);
+    b[0] = 4; b[1] = 0;                                   /* ver 4 */
+    b[2] = 0x18; b[3] = 0x01;                             /* len 0x118 = 280 */
+    b[8] = 0x3b; b[9] = 0xc0; b[10] = 0x11; b[11] = 0x00; /* flags 0x11c03b (VHT, SCBSTATS, AUTHO) */
+    b[52] = 0x10; b[53] = 0x27;                           /* tx_pkts 10000 */
+    b[68] = 0x8c; b[69] = 0x39; b[70] = 0x0d; b[71] = 0x00; /* tx_rate 866700 kbit/s */
+    b[72] = 0x40; b[73] = 0x0d; b[74] = 0x03; b[75] = 0x00; /* rx_rate 200000 kbit/s */
+    b[144] = (uint8_t)(int8_t)-57; b[145] = (uint8_t)(int8_t)-59; /* two chains */
+    assert(bcm_sta_info_flags(b, sizeof b, &f, &v, &l) == 1 && f == 0x11c03bu && v == 4u && l == 280u);
+    assert(bcm_sta_info_parse(b, sizeof b, &si) == 0);
+    assert(si.ver == 4u && si.assoc && si.stats && si.tx_pkts == 10000u);
+    assert(si.tx_kbps == 866700u && si.rx_kbps == 200000u);
+    assert(si.has_rssi && si.rssi == -58);
+    assert(bcm_sta_info_parse(b, 256, &si) == 0 && si.tx_kbps == 866700u && si.has_rssi);   /* cut at 256 */
+    assert(bcm_sta_info_parse(b, 51, &si) != 0 && si.tx_kbps == 0u && !si.has_rssi);        /* too short */
+}
+
 int main(void)
 {
     test_scb_authorize();
     test_scb_machine();
     test_conn_class();
     test_bss_distinct();
+    test_sta_info_v4_280();
     test_scb_autho_debounce();
     test_linkq_no_zero_speed();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};

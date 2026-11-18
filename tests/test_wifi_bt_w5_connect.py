@@ -1307,6 +1307,9 @@ class W5Connect(unittest.TestCase):
         self.assertNotIn("UCHAR out[256];", sample)
         self.assertIn('L"WlanLinkQStaLen"', MP)
         self.assertIn("BcmBusIntIoctl(bus, BCM_C_GET_RATE, FALSE, &rate, &rfw)", sample)
+        # review R-a (0.1.70.0): no rate from either source -> the source receipt reads 0, not stale
+        rate = sample[sample.index("if (!si.tx_kbps) {"):sample.index("q = bcm_rssi_to_quality(rssi);")]
+        self.assertIn("InterlockedExchange(&w->LinkQRateSrc, 0);", rate)
         self.assertIn("#define BCM_C_GET_RATE              12u", BUS_H)
         for n in ("StopResetPath", "StopResetUsed", "FlrStatus"):
             self.assertIn(f'L"{n}"', BUS[BUS.index("static const PCWSTR BcmStopRecord["):BUS.index("static VOID BcmClearReceipts(")])

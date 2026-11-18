@@ -1497,6 +1497,8 @@ static VOID WlanLinkSample(_In_ WDFDEVICE Device)
         if (BcmBusIntIoctl(bus, BCM_C_GET_RATE, FALSE, &rate, &rfw) == STATUS_SUCCESS && rfw == 0 && rate) {
             si.tx_kbps = rate * 500u;
             InterlockedExchange(&w->LinkQRateSrc, 2);
+        } else {
+            InterlockedExchange(&w->LinkQRateSrc, 0);   /* review R-a: neither source - not a stale value */
         }
     } else {
         InterlockedExchange(&w->LinkQRateSrc, 1);
