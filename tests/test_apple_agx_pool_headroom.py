@@ -46,10 +46,13 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         self.run_policy(cpp=True)
 
-    def test_emergency_reserve_is_configured_at_start_and_can_be_switched_off(self):
+    def test_emergency_reserve_start_wiring_source_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        R1: the pool start installs the reserve's samplers and target before
+        Source-contract (wiring) test, not behavioural: it reads the text of
+        pool_windows.c (the registry access is Windows-only). The reserve's
+        behaviour runs in pool_headroom_test.c and render_pool_slab_test.c.
+        R1 wiring: the pool start installs the reserve's samplers and target before
         the pool is published, takes no slab itself, and REG_DWORD
         Wom1PoolMustCompleteReserve=0 leaves the target 0 (the pre-R1 pool).
         """
@@ -70,7 +73,7 @@ class PoolHeadroomTest(unittest.TestCase):
         published = function(source, 'AdmissionMemoryPoolMustCompleteReserve')
         self.assertIn('->Slabs.EmergencyTarget != 0ULL', published)
 
-    def test_refuse_drill_is_off_unless_the_device_key_says_so(self):
+    def test_refuse_drill_default_off_wiring_source_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
         Source-contract (wiring) test, not behavioural: it reads the text of
@@ -96,7 +99,7 @@ class PoolHeadroomTest(unittest.TestCase):
                       reserve)
         self.assertLess(reserve.index('drilled ||'), reserve.index('AdmissionPoolPressureNextWait('))
 
-    def test_refuse_drill_value_is_consumed_before_it_is_armed(self):
+    def test_refuse_drill_consume_then_arm_wiring_source_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
         Source-contract (wiring) test, not behavioural: the registry access is

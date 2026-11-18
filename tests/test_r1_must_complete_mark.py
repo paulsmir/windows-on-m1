@@ -9,7 +9,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - the screen puts the mark into the private data of the creation, the KMD
   reads it from the validated private data and hands it to the pool, and the
   KMD publishes the feature only while the pool runs with the reserve.
-Host execution of the extracted functions plus source-order contracts; not a
+Host execution of the extracted functions, plus source-contract (wiring)
+tests that only read source text and are named and documented as such; not a
 Windows build.
 """
 from pathlib import Path
@@ -167,7 +168,7 @@ class MustCompleteMark(unittest.TestCase):
             ran = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
-    def test_replay_is_the_only_scope_and_every_creation_reads_it(self):
+    def test_scope_placement_and_creation_sites_wiring_source_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
         Source-contract (wiring) test, not behavioural: it reads the text of
@@ -233,7 +234,16 @@ class MustCompleteMark(unittest.TestCase):
         heap = heap[:heap.index('pfnAllocateCb')]
         self.assertNotIn('Reserved', heap)
 
-    def test_kmd_reads_the_mark_and_publishes_the_feature(self):
+    def test_kmd_mark_and_feature_publication_wiring_source_contract(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Source-contract (wiring) test, not behavioural: it asserts on the
+        text of allocation_windows.c, lifecycle.c, the device-info header and
+        the screen validator, so it catches a deleted or moved line. The
+        behaviour is executed elsewhere: the parser and the pool call in
+        test_g4_segment_placement_replay, the publication for both builds in
+        test_no_publisher_no_reserve_one_build_condition.
+        """
         allocation = (AGX / 'render-admission/src/allocation_windows.c').read_text()
         self.assertEqual(allocation.count('AdmissionMemoryPoolReserve('), 0)
         self.assertIn(RESERVE_CALL, allocation)

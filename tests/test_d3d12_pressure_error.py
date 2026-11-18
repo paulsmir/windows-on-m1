@@ -58,10 +58,16 @@ int main() {
             self.assertEqual(r.returncode,0,r.stderr)
             r=subprocess.run([str(p/'t')],capture_output=True,text=True)
             self.assertEqual(r.returncode,0,r.stderr)
-    def test_creation_refusal_latch_is_not_stale(self):
+    def test_creation_refusal_latch_wiring_source_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        R3: the latch names the LAST creation outcome only (clean E_OUTOFMEMORY
+        Source-contract (wiring) test, not behavioural: it asserts on the
+        text of the screen and the owner, so it catches a deleted or moved
+        line, not a wrong behaviour. The latch's behaviour is executed in
+        test_umd_memory_refusal, test_umd_cpu_pool_allocation,
+        test_d3d12_cross_context_wait and
+        test_owner_keeps_failure_cause_and_uncertainty.
+        R3 wiring: the latch names the LAST creation outcome only (clean E_OUTOFMEMORY
         with no handle retained), a later successful creation clears it, the
         outermost owner entry clears it while the context is not faulted (a
         refusal the application already handled must not relabel a later
