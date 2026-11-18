@@ -557,6 +557,12 @@ class AppleAudioStreamStartTests(unittest.TestCase):
         # EXP2742: a single packet's MDL describes exactly the page-rounded packet (AudioCodec sample)
         self.assertIn("mdl = (st->AcxPackets == 1u) ? (ULONG)ROUND_TO_PAGES(st->PacketBytes) : (ULONG)b->Bytes;", circ)
         self.assertIn("WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, mdl);", circ)
+        # DiagRtCached: diagnostic only, default 0 at every install, only for 1-packet buffers
+        self.assertIn("cached = (st->AcxPackets == 1u) && DiagRtCached(Ctx);", circ)
+        inf = (WIN / "AppleAudio.inf").read_text()
+        self.assertIn("HKR,,DiagRtCached,0x00010001,0", inf)
+        dart = (WIN / "src" / "dart.c").read_text()
+        self.assertIn("AllocAligned(Ctx, 2u * AA_DART_PAGE, FALSE,", dart)  # DART tables never cached
 
     def test_stream_receipt_at_every_callback(self):
         circ = (WIN / "src" / "circuit.c").read_text()

@@ -394,11 +394,29 @@ VOID AaPacketsFree(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
 
 /* Model action PK_ALLOC: buffers for st->PacketBytes (system memory, non-cached
  * because _CCA = 0, identity-RAM range, 16 KiB aligned for the DART) + the array. */
+/* DiagRtCached (device hardware key), read at every allocation; any read failure = 0 (off). */
+static BOOLEAN DiagRtCached(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vDiag, L"DiagRtCached");
+    WDFKEY key;
+    ULONG on = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
+                                             &key)))
+        return FALSE;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &vDiag, &on)))
+        on = 0;
+    WdfRegistryClose(key);
+    return on == 1u ? TRUE : FALSE;
+}
+
 NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
 {
     AA_STREAM_STATE *st = &Ctx->Strm[Dir];
     PACX_RTPACKET packets;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN cached;
     ULONG i;
 
     /* One driver buffer per ACX packet (AaRtChunkBytes): 2 for event-driven, 1 for timer-driven (EXP2739). */
@@ -411,11 +429,16 @@ NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
     st->Rcpt.MdlBytes[0] = st->Rcpt.MdlBytes[1] = 0;
     st->Rcpt.RtOffset[0] = st->Rcpt.RtOffset[1] = 0;
     st->Rcpt.AllocStatus = 0;
-    st->Rcpt.BufferFlags = 1u; /* AllocAligned: PAGE_NOCACHE contiguous memory */
+    /* DIAGNOSTIC ONLY, default off (INF writes DiagRtCached = 0 at every install): EXP2742 hypothesis 2 - a
+     * 1-packet buffer allocated cached, the AudioCodec sample's way.  NOT a shipping configuration until the
+     * coherency question is answered (AUDI _CCA is 0; nothing here flushes caches for the ADMAC): without
+     * coherency the DMA can read stale memory, i.e. wrong audio (noise), not a hazard to the hardware. */
+    cached = (st->AcxPackets == 1u) && DiagRtCached(Ctx);
+    st->Rcpt.BufferFlags = cached ? 4u : 1u; /* bit 0 non-cached (AllocAligned PAGE_NOCACHE), bit 2 switch on */
     for (i = 0; i < st->AcxPackets && NT_SUCCESS(status); i++) {
         AA_RT_BUFFER *b = &st->Packets[i];
         ULONG mdl;
-        status = AaDmaAllocate(Ctx, st->PacketBytes, b);
+        status = AaDmaAllocate(Ctx, st->PacketBytes, cached, b);
         if (!NT_SUCCESS(status))
             break;
         /* A single (timer-driven) packet is the client's whole cyclic buffer: describe exactly the page-rounded

@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -277,6 +277,30 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   - Wi-Fi profile gate as in EXP2648.
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
+
+## AUDIO-H2-S — stream start with the headset held plugged, 0.1.12.8 (rev 18l, 2026-11-18)
+- Boot 3ed910f0 + MUAUD004, headset plugged on the desk (nobody wears it), Windows volume 50 %. Package **0.1.12.8**
+  `drv-audio-pkg-30af9a1f` (audio/h2-stream 30af9a1ff = 0.1.12.7 26e83fcc4 + DiagRtCached): sys
+  5330e0ab87c3c728ff89efaff4a5c66c86906b76b3016ad9dffca611ebaf1361, inf 3e58cc48ab316fa296f7bb203abe23fbc0d63a57fa6f61769728748d9257f2f7,
+  cat 48373820d88a735f7cc0335f38c193b93dbba7bea0dbcb32cccdea66b6b0335c; decoder 34f4ccb5....
+- Background: EXP2742 (0.1.12.6) - 2-packet exclusive event stream runs the whole hardware path (v963 223 / 2 s);
+  every 1-packet stream (WASAPI exclusive timer-driven and the shared engine) stops after a successful ALLOC with
+  0x800705AA before PREPARE. Hypothesis 1: the MDL length differed from the request (fixed by default in 0.1.12.7+).
+  Hypothesis 2: non-cached memory (tested by the switch).
+- **DiagRtCached** (device hardware key, REG_DWORD, written 0 at every install, read at each allocation): 1 = the
+  1-packet buffer is allocated cached. **Diagnostic only, NOT a shipping configuration** (AUDI _CCA 0, no cache
+  maintenance for the ADMAC): output may be wrong (noise / stale data); no hearing check with it set.
+- **Run 1 (switch 0)**: A (exclusive event, 10 ms) - as EXP2742, mdlBytes 16384/16384, flags 0x1. B (exclusive timer) -
+  ALLOC PacketCount 1 size 4096 chunk 2048, mdlBytes 4096/0, flags 0x3; hypothesis 1 true: Initialize 0, PREPARE/RUN/
+  MCA_ARM/ADMAC_START/MCA_RUN/RAMP 0, v963 ~187/s. Tone (shared) - ALLOC 1 / 20480 / 10240, mdlBytes 20480/0, flags
+  0x3; PREPARE/RUN 0, v963 ~37.5/s, AUDIO_H2_PLAYED ~10 s; Pavel listens only once RUN and v963 are seen (off the ear
+  first, 50 %; codec at RUN: path up, unmuted, mixer -20 dB, PLL locked - EXP2742).
+- **Run 2 (only if B and the tone still stop before PREPARE)**: `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0006\0\Device Parameters"
+  /v DiagRtCached /t REG_DWORD /d 1 /f`; B and tone again: flags 0x6; hypothesis 2 true: Initialize 0, PREPARE/RUN 0,
+  v963 at the rates above (audio content not judged). Then DiagRtCached 0.
+- Neither: receipts + the audio service event log of that minute; no further change tonight.
+- Next attended step (any outcome that runs): unplug as its own timed step with reads at +2/+5/+10 s (JackRcpt),
+  then the listening check.
 
 ## AUDIO-H1s-3 — 0.1.12.5 start only, unattended (rev 18j)
 - Boot, steps and removal exactly as H1s-2 (audplat-fnset 3ed910f0 + MUAUD004; gate first, one gate run per boot;

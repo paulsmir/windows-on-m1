@@ -18,7 +18,8 @@ static volatile ULONG *DartReg(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
     return (volatile ULONG *)(Ctx->Mem[AA_MMIO_DART].Virtual + Offset);
 }
 
-static NTSTATUS AllocAligned(PAA_DEVICE_CONTEXT Ctx, SIZE_T Bytes, PVOID *Raw, PVOID *Va, PHYSICAL_ADDRESS *Pa)
+static NTSTATUS AllocAligned(PAA_DEVICE_CONTEXT Ctx, SIZE_T Bytes, BOOLEAN Cached, PVOID *Raw, PVOID *Va,
+                             PHYSICAL_ADDRESS *Pa)
 {
     const struct aa_dma_desc *dma = &Ctx->Machine->dma;
     PHYSICAL_ADDRESS low, high, boundary;
@@ -30,7 +31,7 @@ static NTSTATUS AllocAligned(PAA_DEVICE_CONTEXT Ctx, SIZE_T Bytes, PVOID *Raw, P
     boundary.QuadPart = 0;
     /* Over-allocate one DART page so the PA can be aligned to 16 KiB. */
     *Raw = MmAllocateContiguousNodeMemory(Bytes + AA_DART_PAGE, low, high, boundary,
-                                          PAGE_READWRITE | PAGE_NOCACHE, MM_ANY_NODE_OK);
+                                          Cached ? PAGE_READWRITE : (PAGE_READWRITE | PAGE_NOCACHE), MM_ANY_NODE_OK);
     if (!*Raw)
         return STATUS_INSUFFICIENT_RESOURCES;
     Pa->QuadPart = MmGetPhysicalAddress(*Raw).QuadPart;
@@ -61,7 +62,7 @@ NTSTATUS AaDartEnable(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (AaDartLocked(READ_REGISTER_ULONG(DartReg(Ctx, AA_DART_REG_CONFIG))))
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* tables owned by firmware */
     if (!t->Raw) {
-        status = AllocAligned(Ctx, 2u * AA_DART_PAGE, &t->Raw, &va, &t->L1Pa);
+        status = AllocAligned(Ctx, 2u * AA_DART_PAGE, FALSE, &t->Raw, &va, &t->L1Pa);
         if (!NT_SUCCESS(status))
             return status;
         t->L1 = (volatile ULONGLONG *)va;
@@ -78,13 +79,13 @@ NTSTATUS AaDartEnable(_In_ PAA_DEVICE_CONTEXT Ctx)
     return status;
 }
 
-NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_RT_BUFFER *Buffer)
+NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _In_ BOOLEAN Cached, _Out_ AA_RT_BUFFER *Buffer)
 {
     RtlZeroMemory(Buffer, sizeof(*Buffer));
     Buffer->Bytes = (Bytes + AA_DART_PAGE - 1) & ~((SIZE_T)AA_DART_PAGE - 1);
     if (!Buffer->Bytes || Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
-    return AllocAligned(Ctx, Buffer->Bytes, &Buffer->Raw, &Buffer->Va, &Buffer->Pa);
+    return AllocAligned(Ctx, Buffer->Bytes, Cached, &Buffer->Raw, &Buffer->Va, &Buffer->Pa);
 }
 
 VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer)

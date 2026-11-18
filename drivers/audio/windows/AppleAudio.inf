@@ -11,7 +11,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/17/2026,0.1.12.7
+DriverVer=11/17/2026,0.1.12.8
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -39,6 +39,9 @@ AddReg=AppleAudio_HwAddReg
 ; Speaker stage 3 switch (SPEAKER_STAGE3.md): read only by builds with AA_SPEAKER_PROTECTION;
 ; written 0 at every install (no NOCLOBBER), so a reinstall always turns it off.
 HKR,,SpeakerProtection,0x00010001,0
+; DIAGNOSTIC (EXP2742 hypothesis 2), NOT a shipping configuration: 1 = cached 1-packet RT buffer.
+; Written 0 at every install (no NOCLOBBER), so a reinstall always turns it off.
+HKR,,DiagRtCached,0x00010001,0
 
 [AppleAudio_Install.NT.Services]
 Include=ks.inf,wdmaudio.inf
