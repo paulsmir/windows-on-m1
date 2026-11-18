@@ -291,6 +291,20 @@ nothing prevents it either.
 - **B2/L5 acceptance figure becomes the largest gap between consecutive polls on any CPU.** The tick-gap figures stay as diagnostics.
 - **Fuzz invariant gains:** past the deadline and a poll has run ⇒ SDZ low.
 
+### 4.7b Guard review round (review-audio-p2-guard, 2026-11-18): verdicts and decisions
+- **Verdicts on 5cd8afa0.** B2 NO-GO as built (no refuse-only level; the receipt cannot carry the pass line). B3 NO-GO (blockers: findings 1-6, 8, 9). The lock-free layer is sound on ARMv8.
+- **Decisions (architect), implemented on audio/p2-sdz-guard in the next round:**
+  - **D1.** Quiesce is a level: it sets "inhibited", and only an executed guard tick clears it. While inhibited, RELEASE is denied and RENEW revokes. No reason is terminal; PSCI keeps its latch until re-init.
+  - **D2.** A guard tick or poll within 40 ms is a condition for RELEASE and RENEW.
+  - **D3 (= D-SDZ-2, section 9 of the review).** One published 64-bit word: 0 = no live grant, else the deadline. It is written only by the lock holder (renew by CAS); a lock-free poll at hv_exc_entry on every CPU claims expiry by CAS and drops SDZ with reason EXPIRY.
+  - **D4.** At least two guest CPUs online (an m1n1 counter; quiesce at the CPU_OFF that leaves fewer).
+  - **D5.** R3 deny active is a grant fact. While not granted, the tick re-asserts the pin low at 100 Hz and counts violations.
+  - **D6.** A refused amp bus denies the grant.
+  - **D7 (recorded, not for B3-B5).** Before unattended playback at open volume, a last backstop for "no CPU reaches a poll": for example the SoC watchdog armed while a grant is live. Open questions come first: the pin state at and after a SoC reset, and the watchdog's other users.
+- **Ownership.** The audio line owns hv_apple_audio_guard.{c,h}, their tests and the flag lines. The m1n1 line owns the call sites (tick first in hv_tick, quiesce on every tick-stopping path, poll at hv_exc_entry), the online-CPU count and the filter-deny getter.
+- **Link rule (finding 13).** "TX SERDES enable" is a guest-owned enable bit, not proof of a running clock. Dropping on link-off catches a stopped stream, not a lying guest.
+- **Guest side (section 8).** The driver's page protocol and a guest test tool do not exist yet. They are a B3 precondition with their own review. The supervisor no longer produces a 0 ms lease (9a067e14d, finding 11).
+
 ### 4.8 Who may write the amplifiers: trust base and the amp-write gate (architect, 2026-11-18)
 - **Trust base (accepted):** the guest driver is trusted, as in Linux.
   - EL2 adds no trap on the I2C controllers.
