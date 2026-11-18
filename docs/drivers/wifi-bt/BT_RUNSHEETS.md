@@ -1516,8 +1516,14 @@ The only behaviour change against 0.0.18.0 is N1: D0Exit stops the chip before i
 
 **P1 / P2:**
 - The steps, expected values and failure criteria of the 0.0.18.0 section apply unchanged, with `persist --version 0.0.19.0`.
-- Step 1 (one orderly restart, B4 measurement) is attended.
-- **The unattended series may follow after step 1 says orderly (PrevExit 3).**  N1 is fixed in this package.
+- **Step 1 runs unattended on 0.0.19.0** (correction, architect decision 2026-11-18): boot A + the B4 restart.  The earlier "attended" came from the 0.0.18.0 re-review verdict, which tied presence to N1 (an uncounted hang at every shutdown).  0.0.19.0 fixes N1, and no owner rule ties tier 1 to presence.
+- **Stop rules (architect, for the bench):**
+  - a bounded wait after each `shutdown /r`;
+  - a hang at shutdown → host-side recovery, relaunch, read the receipts (expected PrevExit 4, `BadBoots` 1), `persist --off`, stop;
+  - PrevExit 5 at boot B → the ClearAtShutdown branch, once;
+  - PrevExit 4 after an orderly restart, or any failure criterion of the 0.0.18.0 table → `persist --off`, stop;
+  - series end → `persist --off`.
+- **The rest of the unattended series follows after step 1 says orderly (PrevExit 3).**
 - P2 (tier 3, mouse): after P1 PASS on 0.0.19.0, per the owner's R2 decision.
 
 **Notes from the re-review:**
