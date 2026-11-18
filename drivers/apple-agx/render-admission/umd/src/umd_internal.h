@@ -259,6 +259,12 @@ typedef struct _ADMISSION_UMD_DEVICE {
   BOOL DrawTerminal;
   UINT CpuAccessSnapshots; /* bit 0 failure, bit 1 device teardown */
   UINT MemoryRefusalSnapshots; /* first four allocation refusals, under ScreenBufferLock */
+  /* R3 (EXP2719): the last class-buffer creation was refused with
+   * E_OUTOFMEMORY and left no handle behind (AdmissionUmdScreenNoteCreate).
+   * Unlike LastScreenError, no other screen operation rewrites it. Read by
+   * the D3D12 owner's owner_failure; written by the creating thread, which
+   * holds that owner's lock. */
+  BOOL CreateRefusalLatched;
   /* EXP1043 diagnostic: slot of the last map_va, for paging-wait attribution. */
   APPLE_AGX_U64 PagingWaitToken;
 #ifdef APPLE_AGX_GPUVA_WINSYS

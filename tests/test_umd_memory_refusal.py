@@ -52,6 +52,7 @@ struct ADMISSION_UMD_DEVICE {
  int ScreenBufferLock; APPLE_AGX_U64 OwnerCookie; UINT MemoryRefusalSnapshots;
  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[8]; CALLBACKS *KernelCallbacks;
  struct { void *handle; } RuntimeDevice; BOOL DrawTerminal; HRESULT LastScreenError; BOOL ScreenClosing;
+ BOOL CreateRefusalLatched; /* R3 */
 };
 static void AcquireSRWLockExclusive(int *p) {assert(!*p);*p=1;}
 static void ReleaseSRWLockExclusive(int *p) {assert(*p==1);*p=0;}
@@ -126,6 +127,7 @@ int main() {
  auto before=d;
  assert(!failure(&d,E_OUTOFMEMORY,0,nullptr,1));
  assert(rows.size()==6 && queries==2 && last_error==99 && !cleanup && d.LastScreenError==E_OUTOFMEMORY);
+ assert(d.CreateRefusalLatched); // R3: clean out-of-memory refusal, nothing retained
  assert(ownership_rows.size()==3);
  const auto &state=ownership_rows[0];
  assert(!strcmp(state.name,"measure-memory-state") && state.v[6]==0);
@@ -170,6 +172,7 @@ int main() {
  d.ScreenBuffers[7]={1,1,0,0,0,nullptr,nullptr,0};
  assert(!failure(&d,E_OUTOFMEMORY,77,nullptr,2,88,88));
  assert(rows[6].v[10]==2 && rows[6].v[11]==(1|4) && cleanup==1);
+ assert(d.CreateRefusalLatched); // R3: private staging OOM, canonical handle given back
  assert(!rows[10].v[6] && rows[10].v[7]==123 && rows[11].v[6]==1);
  for(unsigned j=8;j<16;++j) assert(!rows[10].v[j]);
  assert(last_error==99);query_mode=2;
@@ -177,6 +180,7 @@ int main() {
  fail_cleanup=true;d.ScreenBuffers[7]={1,1,0,0,0,nullptr,nullptr,0};
  assert(!failure(&d,E_FAIL,79,(BYTE*)9,1));
  assert(rows[12].v[11]==3 && cleanup==3 && d.DrawTerminal);
+ assert(!d.CreateRefusalLatched); // R3: not out-of-memory, and a handle was retained
  assert(d.ScreenBuffers[7].KernelAllocation==79 && !d.ScreenBuffers[7].Transition);
  assert(rows[16].v[6]==1 && !rows[17].v[6] && rows[17].v[7]==456);
  for(unsigned j=8;j<16;++j) assert(!rows[17].v[j]);

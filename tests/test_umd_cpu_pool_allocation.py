@@ -58,6 +58,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
 struct ADMISSION_UMD_DEVICE {
  UINT Magic;CB *KernelCallbacks;struct {void *handle;} RuntimeDevice;
  int ScreenBufferLock;BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool;
+ BOOL CreateRefusalLatched; /* R3 */
  APPLE_AGX_U64 NextScreenToken,NextScreenSerial;
  HRESULT LastScreenError;ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4];
 };
@@ -116,7 +117,15 @@ int main() {
   assert(!token && allocs==1 && frees==1 && refusals==1 && !private_allocs);
   assert(bool(d.ScreenBuffers[0].KernelAllocation)==bool(retained));
   assert(bool(d.DrawTerminal)==bool(retained));
+  // R3: only a clean out-of-memory refusal (handle given back) is latched
+  assert(bool(d.CreateRefusalLatched)==!retained);
  }
+ // R3: the next successful creation replaces the latch
+ d={};d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.KernelCallbacks=&cb;
+ fail_allocate=true;fail_release=false;
+ assert(!AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && d.CreateRefusalLatched);
+ fail_allocate=false;fail_private=false;
+ assert(AdmissionUmdScreenCreateClassBufferImpl(&d,1,65536,65536,0xf,&token,0) && !d.CreateRefusalLatched);
 }
 '''
 

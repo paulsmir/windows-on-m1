@@ -19,7 +19,8 @@ using HRESULT=int;
 #define FAILED(h) ((h)<0)
 #define E_OUTOFMEMORY -2
 #define DXGI_ERROR_DEVICE_HUNG -3
-struct AGX_D3D12_OWNER { struct {HRESULT GpuvaFailure;bool DrawTerminal;} Runtime; };
+#define DXGI_ERROR_DRIVER_INTERNAL_ERROR -5
+struct AGX_D3D12_OWNER { struct {HRESULT GpuvaFailure;bool DrawTerminal;int CreateRefusalLatched;} Runtime; };
 ''' + fn + r'''
 int main() {
  AGX_D3D12_OWNER o={};
@@ -30,6 +31,25 @@ int main() {
  assert(owner_failure(&o,E_OUTOFMEMORY)==-4);
  o.Runtime.GpuvaFailure=E_OUTOFMEMORY;o.Runtime.DrawTerminal=true;
  assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==DXGI_ERROR_DEVICE_HUNG);
+ // R3 (EXP2719): a faulted context whose cause is a clean out-of-memory
+ // creation refusal is a driver failure, never the application's hang.
+ o={};o.Runtime.CreateRefusalLatched=1;
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+ // only the context-fault fallback is relabelled (present flush keeps E_FAIL)
+ assert(owner_failure(&o,-6)==-6);
+ // something was retained: completion is uncertain, the old code stands
+ o.Runtime.DrawTerminal=true;
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==DXGI_ERROR_DEVICE_HUNG);
+ // the GPUVA causes keep their mapping exactly, latch or not
+ o.Runtime.GpuvaFailure=E_OUTOFMEMORY;
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==DXGI_ERROR_DEVICE_HUNG);
+ o.Runtime.DrawTerminal=false;
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==E_OUTOFMEMORY);
+ o.Runtime.GpuvaFailure=-4;
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==-4);
+ // no latch, no cause: the fallback, as before
+ o={};
+ assert(owner_failure(&o,DXGI_ERROR_DEVICE_HUNG)==DXGI_ERROR_DEVICE_HUNG);
 }
 '''
         with tempfile.TemporaryDirectory() as td:
@@ -38,6 +58,37 @@ int main() {
             self.assertEqual(r.returncode,0,r.stderr)
             r=subprocess.run([str(p/'t')],capture_output=True,text=True)
             self.assertEqual(r.returncode,0,r.stderr)
+    def test_creation_refusal_latch_is_not_stale(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        R3: the latch names the LAST creation outcome only (clean E_OUTOFMEMORY
+        with no handle retained), a later successful creation clears it, the
+        outermost owner entry clears it while the context is not faulted (a
+        refusal the application already handled must not relabel a later
+        unrelated fault), and a submission that merely failed to retire is
+        still a hang.
+        """
+        screen=(ROOT/'drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c').read_text()
+        # executed by test_umd_memory_refusal / test_umd_cpu_pool_allocation
+        self.assertIn("""    device->CreateRefusalLatched =
+        failure == E_OUTOFMEMORY && !owned[0] && !owned[1];
+    device->LastScreenError = failure;""",screen)
+        self.assertIn("""  device->CreateRefusalLatched = FALSE; /* R3: the last creation succeeded */
+  device->LastScreenError = S_OK;
+  *Token = token;""",screen)
+        self.assertEqual(screen.count('CreateRefusalLatched'),2)
+        s=SOURCE.read_text()
+        enter=function(s,'owner_lock_enter')
+        self.assertIn('owner->LockDepth++ == 0u',enter)
+        self.assertIn('!AgxWin32AsahiContextFaulted(owner->Context)',enter)
+        self.assertIn('owner->Runtime.CreateRefusalLatched = FALSE;',enter)
+        self.assertNotIn('EnterCriticalSection(&owner->Lock)',s.replace(enter,''))
+        submit=function(s,'submit_owner')
+        self.assertIn('if (!context_fault) owner->Runtime.CreateRefusalLatched = FALSE;',submit)
+        self.assertLess(submit.index('if (!context_fault) owner->Runtime.CreateRefusalLatched = FALSE;'),
+                        submit.index('? S_OK : owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);'))
+        # every other writer of the latch is the screen layer
+        self.assertEqual(s.count('CreateRefusalLatched = '),2)
     def test_fault_consumers_do_not_invent_hang(self):
         s=SOURCE.read_text()
         self.assertNotIn('if (AgxWin32AsahiContextFaulted(pipe)) return DXGI_ERROR_DEVICE_HUNG;',s)

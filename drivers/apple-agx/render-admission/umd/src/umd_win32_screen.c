@@ -1183,6 +1183,14 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
 #endif
     }
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+    /* R3 (EXP2719): the outcome of the last class-buffer creation, for the
+     * D3D12 owner's error code. Latched only for a clean out-of-memory
+     * refusal: the callback (or the private staging) reported E_OUTOFMEMORY
+     * and every handle was given back (a retained handle sets DrawTerminal
+     * above and the completion is uncertain). Every later creation outcome
+     * replaces it, so a refusal followed by a successful retry leaves none. */
+    device->CreateRefusalLatched =
+        failure == E_OUTOFMEMORY && !owned[0] && !owned[1];
     device->LastScreenError = failure;
     return 0;
   }
@@ -1220,6 +1228,7 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
         (UINT)canonical, 0u};
     AdmissionUmdDiagnostic("ddi-slot-create", S_OK, values, ARRAYSIZE(values));
   }
+  device->CreateRefusalLatched = FALSE; /* R3: the last creation succeeded */
   device->LastScreenError = S_OK;
   *Token = token;
 #ifdef APPLE_AGX_NATIVE_STAGING

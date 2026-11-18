@@ -157,9 +157,10 @@ struct AGX_D3D12_OWNER {
  unsigned long long ReportedFence,CompletionCursor;
  LONGLONG DispatchTicks[4];unsigned TimedDispatches;
  void *Kernel,*RuntimeDevice;
- struct {unsigned RenderSyncObject; long long RenderCompletedFence;} Runtime;
+ struct {unsigned RenderSyncObject; long long RenderCompletedFence; int CreateRefusalLatched;} Runtime;
 };
 struct OwnerLock { explicit OwnerLock(AGX_D3D12_OWNER*){} };
+constexpr int FALSE=0;
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *, HRESULT) {} // receipt sink
 static std::vector<int> calls;
 static HRESULT wait_result=S_OK;
@@ -204,10 +205,14 @@ int main(){
  assert(submit_owner(&owner,(HANDLE)2)==S_OK && (calls==std::vector<int>{1,2,3}));
  calls.clear();wait_result=S_OK;owner.QueueWaitCompleted=true;
  assert(submit_owner(&owner,nullptr)==S_OK && (calls==std::vector<int>{1,3}));
- calls.clear();faulted=1;
+ calls.clear();faulted=1;owner.Runtime.CreateRefusalLatched=1;
  assert(submit_owner(&owner,(HANDLE)2)==DXGI_ERROR_DEVICE_HUNG && (calls==std::vector<int>{1,3}));
+ // R3: a context fault keeps the creation-refusal latch for owner_failure ...
+ assert(owner.Runtime.CreateRefusalLatched==1);
  calls.clear();faulted=0;owner.Runtime.RenderCompletedFence=0;wait_result=E_FAIL;retired=0;
  assert(submit_owner(&owner,(HANDLE)2)==DXGI_ERROR_DEVICE_HUNG && (calls==std::vector<int>{1,2,3}));
+ // ... a submission that only failed to retire is a hang: the latch is dropped
+ assert(owner.Runtime.CreateRefusalLatched==0);
  assert(submit_owner(nullptr,(HANDLE)2)==E_INVALIDARG);
 }
 '''
