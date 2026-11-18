@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 68u
+#define WLAN_VERSION 69u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -1378,6 +1378,7 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     /* 0.1.63.0: as brcmfmac when the port is cleared (wpa_supplicant at DISCONNECTED):
      * deauthorize after an accepted authorize of this association */
     WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_DISASSOC));
+    BcmBusAssocClear(bus);                         /* 0.1.69.0 */
     w->ScbSent = w->ScbKeyP = w->ScbKeyG = 0;
     if (BcmBusCountryApplied(bus)) {
         /* 0.1.21.0: every caller runs after the disassociation, so the firmware has already
@@ -1865,6 +1866,15 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             RtlFillMemory(w->StaInfo, sizeof(w->StaInfo), 0xff);
             WlanStaInfoRead(Device, 0);
             bcm_scb_init(&w->Scb, w->VarScbAuthorize);
+            {
+                /* 0.1.69.0 (EXP2707): the link class of this association, no channel number,
+                 * and the TX-status base for per-association counts and bursts */
+                uint32_t band = 0, width = 0, dfs = 0;
+                (VOID)bcm_chanspec_class((uint32_t)(InterlockedCompareExchange(&w->JoinChanspec, 0, 0) & 0xffff),
+                                         &band, &width, &dfs);
+                BcmWriteReceipt(Device, L"AssocChanClass", bcm_chanspec_pack(band, width, dfs));
+                BcmBusAssocMark(bus);
+            }
             WlanScbRun(Device, bcm_scb_event(&w->Scb, bcm_scb_assoc_event(c->ConnClass)));
             InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
             /* night (1): the first link sample right after the association */

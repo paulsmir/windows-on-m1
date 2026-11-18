@@ -505,8 +505,57 @@ static void test_recover_machine(void)
     }
 }
 
+/* 0.1.69.0 (EXP2707 soak observations): what the AP link was, and when TX statuses failed.
+ * Chanspec class (no channel number): band, width, DFS.  TX-status bursts: a live-tick
+ * second with >= BCM_TXBURST_MIN non-zero statuses is a burst; the record keeps when (ms
+ * since the association), how many, the per-code counts of that second (DHD wlfc codes:
+ * 1 D11 suppress, 2 peer in PS, 3 tossed by the firmware, 4 no ACK after retries) and
+ * whether a scan was running. */
+static void test_txburst_and_chanclass(void)
+{
+    uint32_t band, width, dfs, k;
+    uint32_t prev[16], now[16];
+    bcm_txburst b;
+    /* chanspec class: d11ac encoding */
+    assert(bcm_chanspec_class(0x1006u, &band, &width, &dfs) == 1 && band == 2 && width == 20 && dfs == 0);  /* 2G ch 6 */
+    assert(bcm_chanspec_class(0xe02au, &band, &width, &dfs) == 1 && band == 5 && width == 80 && dfs == 0);  /* 5G 36-48 */
+    assert(bcm_chanspec_class(0xe03au, &band, &width, &dfs) == 1 && band == 5 && width == 80 && dfs == 1);  /* 5G 52-64 */
+    assert(bcm_chanspec_class(0xd024u, &band, &width, &dfs) == 1 && band == 5 && width == 20 && dfs == 0);  /* 36 */
+    assert(bcm_chanspec_class(0xd034u, &band, &width, &dfs) == 1 && band == 5 && width == 20 && dfs == 1);  /* 52 */
+    assert(bcm_chanspec_class(0xd090u, &band, &width, &dfs) == 1 && dfs == 1);                             /* 144 */
+    assert(bcm_chanspec_class(0xd095u, &band, &width, &dfs) == 1 && dfs == 0);                             /* 149 */
+    assert(bcm_chanspec_class(0xd826u, &band, &width, &dfs) == 1 && width == 40 && dfs == 0);               /* 36/40 */
+    assert(bcm_chanspec_class(0xe832u, &band, &width, &dfs) == 1 && width == 160 && dfs == 1);              /* 36-64 */
+    assert(bcm_chanspec_class(0x5005u, &band, &width, &dfs) == 1 && band == 6 && dfs == 0);
+    assert(bcm_chanspec_class(0xffffffffu, &band, &width, &dfs) == 0 && band == 0);
+    assert(bcm_chanspec_class(0x3806u, &band, &width, &dfs) == 0);                                          /* bad width */
+    assert(bcm_chanspec_pack(5, 80, 1) == (5u | 80u << 8 | 1u << 24));
+    /* bursts */
+    assert(BCM_TXBURST_MIN == 10u);
+    memset(&b, 0, sizeof b);
+    memset(prev, 0, sizeof prev);
+    memset(now, 0, sizeof now);
+    now[4] = 3;
+    assert(bcm_txburst_tick(&b, 3, now, prev, 5000, 0) == 0 && b.bursts == 0);       /* steady: not a burst */
+    memcpy(prev, now, sizeof prev);
+    now[4] += 40; now[1] += 12;
+    assert(bcm_txburst_tick(&b, 52, now, prev, 600000, 1) == 1);
+    assert(b.bursts == 1 && b.first[0] == 600000u && b.first[1] == 52u && b.first[2] == 1u);
+    assert(b.first[3 + 4] == 40u && b.first[3 + 1] == 12u && b.first[3 + 2] == 0u);
+    assert(memcmp(b.first, b.last, sizeof b.first) == 0);
+    memcpy(prev, now, sizeof prev);
+    now[3] += 15;
+    assert(bcm_txburst_tick(&b, 15, now, prev, 900000, 0) == 1 && b.bursts == 2);
+    assert(b.first[0] == 600000u && b.last[0] == 900000u && b.last[3 + 3] == 15u && b.last[2] == 0u);
+    for (k = 0; k < BCM_TXBURST_WORDS; k++)
+        (void)b.last[k];
+    bcm_txburst_reset(&b);
+    assert(b.bursts == 0 && b.first[1] == 0u);
+}
+
 int main(void)
 {
+    test_txburst_and_chanclass();
     test_recover_machine();
     test_fwhealth();
     test_fwhealth_exhaustive();

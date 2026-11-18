@@ -316,6 +316,12 @@ typedef struct BCM_BUS {
     /* 0.1.27.0: TX status values, control-ring message types, data-ring other types,
      * firmware event types (counts only) */
     volatile LONG TxStatusHist[16], TxStatusLastNz;
+    /* 0.1.69.0 (EXP2707): TX statuses per association and per-second bursts */
+    ULONG TxHistPrev[16], TxHistAssocBase[16];
+    LONG TxNzPrevTick, TxNzAssocBase;
+    ULONG AssocAtMs;
+    volatile LONG AssocMarked;
+    bcm_txburst TxBurst;
     volatile LONG CtrlTypeHist[32];
     volatile LONG DataOtherTypes, DataOtherTypeLast;
     volatile LONG EvTypeHist[BCM_EV_HIST];
@@ -636,6 +642,10 @@ BOOLEAN BcmBusStaInfo(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _Out_ 
 /* 0.1.68.0, PASSIVE: bench fault injection - the next N ioctls are treated as timed out
  * (device key FaultInjectIoctlTimeout, read by the miniport's live timer) */
 VOID BcmBusInjectIoctlTimeouts(_In_ PBCM_BUS Ctx, _In_ ULONG N);
+/* 0.1.69.0, PASSIVE: the association's TX-status base (Mark at association success, Clear at
+ * the disassociation); the live tick records bursts relative to it */
+VOID BcmBusAssocMark(_In_ PBCM_BUS Ctx);
+VOID BcmBusAssocClear(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);
 /* 0.1.42.0: GET-only receipts of the firmware scan iovars (radio up, PASSIVE); the
  * ScanHomeAwayMs SET before an associated escan (PASSIVE); the ScanEndDoorbell discriminator

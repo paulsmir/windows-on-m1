@@ -438,6 +438,23 @@ typedef struct bcm_fwhealth {
 /* 0.1.57.0: hostword = the first word of the host trap buffer (use = HostTrapBuf in effect);
  * 0.1.61.0: its bit 28 (FWHALT, as the D2H mailbox bit) is a third source and counts at once (written by the
  * firmware into memory we zeroed, not a bus read) */
+/* 0.1.69.0 (EXP2707): the association's link class from its d11ac chanspec, no channel
+ * number: band 2/5/6, width 20/40/80/160 MHz, dfs 1 when a 20 MHz subchannel lies in 52-144
+ * (5 GHz).  1 = decoded, 0 = not a valid chanspec (outputs 0).  pack = band | width << 8 |
+ * dfs << 24 for one receipt. */
+uint32_t bcm_chanspec_class(uint32_t cs, uint32_t *band, uint32_t *width, uint32_t *dfs);
+uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs);
+/* 0.1.69.0: TX-status bursts.  Per live-tick second: nz = non-zero statuses in that second,
+ * hist_now / hist_prev = the cumulative TxStatusHist now and one tick ago.  A second with
+ * >= BCM_TXBURST_MIN is a burst; first / last record {ms since the association, nz, scan
+ * running, per-code counts of that second [16]} (codes: DHD wlfc 1 D11 suppress, 2 peer in
+ * PS, 3 tossed by the firmware, 4 no ACK after retries; 15 = 15 or more). */
+#define BCM_TXBURST_MIN   10u
+#define BCM_TXBURST_WORDS 19u
+typedef struct bcm_txburst { uint32_t bursts, first[BCM_TXBURST_WORDS], last[BCM_TXBURST_WORDS]; } bcm_txburst;
+void bcm_txburst_reset(bcm_txburst *b);
+uint32_t bcm_txburst_tick(bcm_txburst *b, uint32_t nz, const uint32_t hist_now[16], const uint32_t hist_prev[16],
+                          uint32_t ms_since_assoc, uint32_t scan_active);
 /* 0.1.68.0 (WIFI-RESET-CONTRACT): a fault found outside the tick (ioctl time-outs): the
  * first fault of a start wins; 1 when it made the firmware dead now */
 uint32_t bcm_fwhealth_fault(bcm_fwhealth *h, uint32_t source, uint32_t at_ms);

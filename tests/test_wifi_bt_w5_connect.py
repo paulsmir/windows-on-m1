@@ -1269,5 +1269,21 @@ class W5Connect(unittest.TestCase):
         self.assertIn("ctx->ResetIf.InterfaceDereference(ctx->ResetIf.Context);", BUS)
         self.assertIn('WlanReadVar(device, L"FaultInjectIoctlTimeout", 10)', MP)
 
+    def test_txstatus_bursts_and_link_class_0169(self):
+        # 0.1.69.0 (EXP2707 soak observations): the association's link class (band, width, DFS,
+        # no channel number) and TX statuses per association with the first / last burst
+        # second (when, how many, the codes, scan running), so the next soak names the codes
+        tick = body(BUS, "BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertIn("BcmTxBurstTick(Device, Ctx);", tick)
+        bt = body(BUS, "static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertIn("bcm_txburst_tick(&Ctx->TxBurst,", bt)
+        for r in ("TxNzAssoc", "TxHistAssoc", "TxBursts", "TxBurstFirst", "TxBurstLast"):
+            self.assertIn(f'L"{r}"', bt)
+        self.assertIn('L"AssocChanClass"', MP)
+        self.assertIn("bcm_chanspec_pack(band, width, dfs)", MP)
+        drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
+        self.assertIn("BcmBusAssocClear(bus);", drop)
+        self.assertNotRegex(MP[MP.index('L"AssocChanClass"') - 400:MP.index('L"AssocChanClass"') + 80], r"ChanspecLast")
+
 if __name__ == "__main__":
     unittest.main()

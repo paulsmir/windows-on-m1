@@ -2556,6 +2556,55 @@ static VOID BcmStallSnapshot(_In_ PBCM_BUS Ctx)
     Ctx->StallSnapAtMs = o[1];
 }
 
+static VOID BcmTxHistNow(_In_ PBCM_BUS Ctx, _Out_writes_(16) ULONG *H)
+{
+    ULONG k;
+    for (k = 0; k < 16u; k++)
+        H[k] = (ULONG)InterlockedCompareExchange(&Ctx->TxStatusHist[k], 0, 0);
+}
+
+VOID BcmBusAssocMark(_In_ PBCM_BUS Ctx)
+{
+    BcmTxHistNow(Ctx, Ctx->TxHistAssocBase);
+    RtlCopyMemory(Ctx->TxHistPrev, Ctx->TxHistAssocBase, sizeof(Ctx->TxHistPrev));
+    Ctx->TxNzAssocBase = Ctx->TxNzPrevTick = InterlockedCompareExchange(&Ctx->TxStatusNonZero, 0, 0);
+    Ctx->AssocAtMs = BcmTraceMs(Ctx);
+    bcm_txburst_reset(&Ctx->TxBurst);
+    InterlockedExchange(&Ctx->AssocMarked, 1);
+}
+
+VOID BcmBusAssocClear(_In_ PBCM_BUS Ctx)
+{
+    InterlockedExchange(&Ctx->AssocMarked, 0);
+}
+
+/* 0.1.69.0 (EXP2707: one burst of 50-60 non-zero TX statuses 7-15 min after a VHT
+ * association, a steady 1-4 per minute on the others): per association, the non-zero count
+ * and the per-code histogram since it, and the first / last second with >= 10 (when, how
+ * many, codes, scan running) */
+static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    ULONG now[16], d[16], k;
+    LONG nz = InterlockedCompareExchange(&Ctx->TxStatusNonZero, 0, 0);
+    if (!InterlockedCompareExchange(&Ctx->AssocMarked, 0, 0))
+        return;
+    BcmTxHistNow(Ctx, now);
+    (VOID)bcm_txburst_tick(&Ctx->TxBurst, (uint32_t)(nz - Ctx->TxNzPrevTick), (const uint32_t *)now,
+                           (const uint32_t *)Ctx->TxHistPrev, BcmTraceMs(Ctx) - Ctx->AssocAtMs,
+                           InterlockedCompareExchange(&Ctx->ScanActive, 0, 0) ? 1u : 0u);
+    RtlCopyMemory(Ctx->TxHistPrev, now, sizeof(now));
+    Ctx->TxNzPrevTick = nz;
+    for (k = 0; k < 16u; k++)
+        d[k] = now[k] - Ctx->TxHistAssocBase[k];
+    BcmWriteReceipt(Device, L"TxNzAssoc", (ULONG)(nz - Ctx->TxNzAssocBase));
+    BcmWriteReceiptBinary(Device, L"TxHistAssoc", d, (ULONG)sizeof(d));
+    BcmWriteReceipt(Device, L"TxBursts", Ctx->TxBurst.bursts);
+    if (Ctx->TxBurst.bursts) {
+        BcmWriteReceiptBinary(Device, L"TxBurstFirst", Ctx->TxBurst.first, (ULONG)sizeof(Ctx->TxBurst.first));
+        BcmWriteReceiptBinary(Device, L"TxBurstLast", Ctx->TxBurst.last, (ULONG)sizeof(Ctx->TxBurst.last));
+    }
+}
+
 BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG posted, status;
@@ -2569,6 +2618,7 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         return FALSE;
     posted = (ULONG)InterlockedCompareExchange(&Ctx->TxPosted, 0, 0);
     status = (ULONG)InterlockedCompareExchange(&Ctx->TxStatus, 0, 0);
+    BcmTxBurstTick(Device, Ctx);                  /* 0.1.69.0 */
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && bcm_stall_tick(&Ctx->Stall, posted, status)) {
         episode = TRUE;
         BcmStallSnapshot(Ctx);

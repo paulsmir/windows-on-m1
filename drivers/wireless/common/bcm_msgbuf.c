@@ -874,3 +874,62 @@ uint32_t bcm_rcv_event(bcm_rcv *m, uint32_t ev, uint32_t key, uint32_t iface_flr
         return 0;
     }
 }
+
+uint32_t bcm_chanspec_class(uint32_t cs, uint32_t *band, uint32_t *width, uint32_t *dfs)
+{
+    uint32_t bw, ch, n, lo, i;
+    *band = *width = *dfs = 0;
+    if (cs > 0xffffu)
+        return 0;
+    switch (cs & 0x3800u) {
+    case 0x1000u: bw = 20; break;
+    case 0x1800u: bw = 40; break;
+    case 0x2000u: bw = 80; break;
+    case 0x2800u: bw = 160; break;
+    default: return 0;
+    }
+    switch (cs & 0xc000u) {
+    case 0x0000u: *band = 2; break;
+    case 0xc000u: *band = 5; break;
+    case 0x4000u: *band = 6; break;
+    default: return 0;
+    }
+    *width = bw;
+    ch = cs & 0xffu;
+    n = bw / 20u;
+    if (*band == 5 && ch >= 2u * (n - 1u)) {
+        lo = ch - 2u * (n - 1u);
+        for (i = 0; i < n; i++)
+            if (lo + 4u * i >= 52u && lo + 4u * i <= 144u)
+                *dfs = 1;
+    }
+    return 1;
+}
+
+uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs)
+{
+    return (band & 0xffu) | (width & 0xffffu) << 8 | (dfs & 0xffu) << 24;
+}
+
+void bcm_txburst_reset(bcm_txburst *b)
+{
+    memset(b, 0, sizeof(*b));
+}
+
+uint32_t bcm_txburst_tick(bcm_txburst *b, uint32_t nz, const uint32_t hist_now[16], const uint32_t hist_prev[16],
+                          uint32_t ms_since_assoc, uint32_t scan_active)
+{
+    uint32_t rec[BCM_TXBURST_WORDS], k;
+    if (nz < BCM_TXBURST_MIN)
+        return 0;
+    rec[0] = ms_since_assoc;
+    rec[1] = nz;
+    rec[2] = scan_active ? 1u : 0u;
+    for (k = 0; k < 16u; k++)
+        rec[3 + k] = hist_now[k] - hist_prev[k];
+    if (b->bursts == 0)
+        memcpy(b->first, rec, sizeof rec);
+    memcpy(b->last, rec, sizeof rec);
+    b->bursts++;
+    return 1;
+}
