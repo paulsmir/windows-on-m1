@@ -46,6 +46,8 @@ typedef struct {
     BOOLEAN StageExact; /* rc104: the worker asks for an exact receipt */
     ULONGLONG BaseGranules, HeadroomRefusals; /* rc109 headroom floor */
     ULONGLONG NeutralHeadroomGranules; /* rc115 */
+    ULONGLONG MustCompleteReservations; /* R1 receipt v17 */
+    ADMISSION_POOL_LOW_SPAN LowSpan;    /* R1 measurement */
 } ADMISSION_POOL_RUNTIME;
 struct _ADMISSION_CONTEXT { ADMISSION_POOL_RUNTIME *PoolDemand; int PoolLeaks; };
 static ADMISSION_POOL_RUNTIME pool;
@@ -893,6 +895,61 @@ static void test_must_complete_emergency_reserve(void) {
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 measurement through the real wrappers: the span of LowMemoryCondition
+ * is taken from the samples the pool already takes (the refusal, the wait
+ * loop, the next growth or refill sample) and changes no outcome: the same
+ * creation sequence refuses, sleeps and recovers identically with it. */
+static void test_low_memory_span_is_measured_where_the_pool_samples(void) {
+    reset();
+    strict_floor = 1;
+    pool.Pressure.BudgetMs = 2000;
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(!pool.LowSpan.SetCount && !pool.LowSpan.Open);
+    high = 0; low = 1; now = 10000;
+    clear_low_at = now + 300; /* clears during the wait, seen by its loop */
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(sleeps == 6 && pool.Pressure.Recovered == 1);
+    assert(pool.LowSpan.SetCount == 1 && !pool.LowSpan.Open);
+    assert(pool.LowSpan.LongestSetMs == 300 && pool.LowSpan.LastClearMs == 10300);
+    assert(pool.LowSpan.LastSetMs == 10250 && !pool.LowSpan.OpenSinceMs);
+    /* Budget spent with the event still set: the span stays open ... */
+    low = 1; now = 20000; clear_low_at = 0;
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(sleeps == 46 && pool.Pressure.TimedOut == 1);
+    assert(pool.LowSpan.SetCount == 2 && pool.LowSpan.Open == 1);
+    assert(pool.LowSpan.OpenSinceMs == 20000 && pool.LowSpan.LastSetMs == 22000);
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G)); /* fast fail: one more refusal */
+    assert(pool.LowSpan.SetCount == 3 && pool.LowSpan.OpenSinceMs == 20000);
+    /* ... until the next sample that sees it clear: a later creation's growth. */
+    low = 0; now = 29000;
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(!pool.LowSpan.Open && pool.LowSpan.LongestSetMs == 9000);
+    assert(pool.LowSpan.LastClearMs == 29000 && pool.LowSpan.SetCount == 3);
+    /* A headroom or backing refusal is no low-memory sample. */
+    reset();
+    fail_new = 1;
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+    assert(!pool.LowSpan.SetCount && !pool.LowSpan.Open);
+    /* The refill's sample closes a span too (no creation needs growth). */
+    reset_emergency();
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    high = 0; low = 1; now = 5000;
+    assert(!AdmissionMemoryPoolReserve(&context, 64 * G));
+    assert(pool.LowSpan.Open == 1 && pool.LowSpan.OpenSinceMs == 5000);
+    low = 0; now = 5600;
+    worker_tick(); /* +500 ms, then the refill samples */
+    assert(!pool.LowSpan.Open && pool.LowSpan.LongestSetMs == 1100);
+    /* Marked creations are counted once each, retries not. */
+    reset_emergency();
+    pool.Pressure.BudgetMs = 200;
+    assert(AdmissionMemoryPoolReserveEx(&context, G, TRUE));
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserveEx(&context, 64 * 32 * G, TRUE));
+    assert(sleeps == 4 && pool.MustCompleteReservations == 2);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
  * R1 rule 9 and the bound of rule 4 at the rc109/rc115 headroom floor: with
  * the reserve held, ordinary growth is refused at exactly the slab where it
  * was refused without it; marked creations past that floor can use up the
@@ -950,6 +1007,7 @@ int main(void) {
     test_pressure_wait_budget_and_fast_fail();
     test_pressure_kill_switch();
     test_must_complete_emergency_reserve();
+    test_low_memory_span_is_measured_where_the_pool_samples();
     test_emergency_reserve_at_the_headroom_floor();
     AdmissionPoolSlabDrain(&pool.Slabs);
     return 0;

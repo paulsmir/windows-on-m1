@@ -648,8 +648,48 @@ static void test_restart_record_state_machine(void)
     assert(r.BaseBytes == 4 * GiB && r.Instances == 1);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 measurement (read-only): how long LowMemoryCondition stays set around
+ * floor refusals. A span opens at the first refusal that sampled the event
+ * set and closes at the first later sample that saw it clear; a set sample
+ * that is no refusal opens nothing; a missing signal is no sample; the
+ * longest span survives shorter ones and a clock that does not advance. */
+static void test_low_memory_span(void)
+{
+    ADMISSION_POOL_LOW_SPAN span;
+    memset(&span, 0, sizeof(span));
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 100);       /* clear, nothing open */
+    AdmissionPoolLowSpanSample(&span, 1u, 0, 150);       /* set, but no refusal */
+    AdmissionPoolLowSpanSample(&span, 2u, 1, 160);       /* no signal */
+    assert(!span.Open && !span.SetCount && !span.LastSetMs && !span.LastClearMs);
+    AdmissionPoolLowSpanSample(&span, 1u, 1, 1000);      /* first refusal */
+    assert(span.Open == 1u && span.SetCount == 1 && span.OpenSinceMs == 1000);
+    assert(span.LastSetMs == 1000 && span.LongestSetMs == 0);
+    AdmissionPoolLowSpanSample(&span, 1u, 0, 1050);      /* wait loop: still set */
+    AdmissionPoolLowSpanSample(&span, 1u, 1, 3050);      /* another refusal, same span */
+    assert(span.SetCount == 2 && span.OpenSinceMs == 1000 && span.LastSetMs == 3050);
+    AdmissionPoolLowSpanSample(&span, 2u, 0, 3060);      /* no signal: still open */
+    assert(span.Open == 1u);
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 4200);      /* first clear sample */
+    assert(!span.Open && !span.OpenSinceMs && span.LongestSetMs == 3200);
+    assert(span.LastClearMs == 4200 && span.LastSetMs == 3050 && span.SetCount == 2);
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 5000);      /* further clear samples */
+    assert(span.LastClearMs == 4200 && span.LongestSetMs == 3200);
+    AdmissionPoolLowSpanSample(&span, 1u, 1, 6000);      /* a shorter second dip */
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 6050);
+    assert(span.SetCount == 3 && span.LongestSetMs == 3200 && span.LastClearMs == 6050);
+    AdmissionPoolLowSpanSample(&span, 1u, 1, 7000);      /* a longer third one */
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 17000);
+    assert(span.LongestSetMs == 10000 && span.LastSetMs == 7000);
+    AdmissionPoolLowSpanSample(&span, 1u, 1, 20000);     /* clock went back: no wrap */
+    AdmissionPoolLowSpanSample(&span, 0u, 0, 19000);
+    assert(!span.Open && span.LongestSetMs == 10000 && span.LastClearMs == 19000);
+    AdmissionPoolLowSpanSample(0, 1u, 1, 1);
+}
+
 int main(void)
 {
+    test_low_memory_span();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

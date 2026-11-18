@@ -390,6 +390,27 @@ void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
   }
 }
 
+void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
+                                int Refusal, unsigned long long NowMs) {
+  if (Span == 0) return;
+  if (Low == 1u) {
+    if (Refusal) {
+      ++Span->SetCount;
+      if (!Span->Open) {
+        Span->Open = 1u;
+        Span->OpenSinceMs = NowMs;
+      }
+    }
+    if (Span->Open) Span->LastSetMs = NowMs;
+  } else if (Low == 0u && Span->Open) {
+    unsigned long long ms = NowMs > Span->OpenSinceMs ? NowMs - Span->OpenSinceMs : 0u;
+    if (ms > Span->LongestSetMs) Span->LongestSetMs = ms;
+    Span->Open = 0u;
+    Span->OpenSinceMs = 0u;
+    Span->LastClearMs = NowMs;
+  }
+}
+
 unsigned long long AdmissionPoolDemandRestartBytes(
     unsigned long long SegmentBytes, unsigned long long ShareBytes,
     unsigned long long PreviousBytes) {

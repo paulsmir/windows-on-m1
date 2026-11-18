@@ -291,6 +291,10 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG BaseGranules, HeadroomRefusals;
   /* rc115: growth past BaseGranules allowed in neutral memory. */
   ULONGLONG NeutralHeadroomGranules;
+  /* R1 (receipt v17): creations that arrived marked must-complete, and the
+   * LowMemoryCondition span measurement (read-only). */
+  ULONGLONG MustCompleteReservations;
+  ADMISSION_POOL_LOW_SPAN LowSpan;
 } ADMISSION_POOL_RUNTIME;
 
 /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
@@ -337,6 +341,9 @@ static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER Start) {
  * reservation or wake. The step bounds the page allocation one creation
  * pays for under the pool lock. */
 #define ADMISSION_POOL_EMERGENCY_REFILL_STEP 4ULL
+/* AdmissionPoolReserveOnce only (never passed to the slabs): the first
+ * attempt of a creation, as opposed to its retries after a pressure wait. */
+#define ADMISSION_POOL_ATTEMPT_FIRST 0x80000000u
 C_ASSERT(ADMISSION_POOL_MAX_RUN <= 1024ULL);
 
 /* rc93: MmAllocatePagesForMdlEx flags of slab attempt `Attempt` (0: one
@@ -732,6 +739,9 @@ static int AdmissionPoolMayGrow(void *Opaque) {
       pool->Slabs.Reserved : pool->Slabs.ReserveCap) + pool->Slabs.PrivateCount;
   decision->Reason = AdmissionPoolFloorReason(pool, decision->HighMemory,
                                               decision->LowMemory);
+  /* R1 measurement: the sample just taken, nothing more. */
+  AdmissionPoolLowSpanSample(&pool->LowSpan, decision->LowMemory,
+      decision->Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY, decision->TimeMs);
   return decision->Reason == ADMISSION_POOL_REFUSAL_NONE;
 }
 
@@ -748,6 +758,7 @@ static int AdmissionPoolMayRefill(void *Opaque) {
   if (InterlockedCompareExchange(&pool->Stopping, 0, 0) != 0) return 0;
   high = AdmissionPoolEventState(pool->HighMemory);
   low = AdmissionPoolEventState(pool->LowMemory);
+  AdmissionPoolLowSpanSample(&pool->LowSpan, low, 0, AdmissionPoolNowMs());
   return AdmissionPoolFloorReason(pool, high, low) == ADMISSION_POOL_REFUSAL_NONE;
 }
 
@@ -812,7 +823,11 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   ULONGLONG reserved = pool->Slabs.Reserved > pool->StagedReserved ?
       pool->Slabs.Reserved - pool->StagedReserved :
       pool->StagedReserved - pool->Slabs.Reserved;
-  ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
+  /* R1: emergency-reserve use and a new low-memory refusal stage too. */
+  ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails +
+      pool->Slabs.Stats.MustCompleteDraws +
+      pool->Slabs.Stats.MustCompleteExhausted + pool->LowSpan.SetCount +
+      pool->LowSpan.LastClearMs; /* a change detector: a span just closed */
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
@@ -902,6 +917,19 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.PolicyCpuOnlyMiB = pool->Policy.CpuOnlyMiB;
     receipt.PolicyFlags = pool->PolicyFlags;
     receipt.HeadroomRefusals = pool->HeadroomRefusals;
+    receipt.ReserveSlabsHeld = pool->Slabs.EmergencySlabs;
+    receipt.ReserveSlabsTarget = pool->Slabs.EmergencyTarget;
+    receipt.MustCompleteReservations = pool->MustCompleteReservations;
+    receipt.MustCompleteDraws = pool->Slabs.Stats.MustCompleteDraws;
+    receipt.MustCompleteDrawBytes =
+        pool->Slabs.Stats.MustCompleteDrawSlabs * ADMISSION_POOL_SLAB_BYTES;
+    receipt.MustCompleteExhausted = pool->Slabs.Stats.MustCompleteExhausted;
+    receipt.ReserveRefills = pool->Slabs.Stats.EmergencyRefills;
+    receipt.LowSetCount = pool->LowSpan.SetCount;
+    receipt.LowLongestSetMs = pool->LowSpan.LongestSetMs;
+    receipt.LowLastSetMs = pool->LowSpan.LastSetMs;
+    receipt.LowLastClearMs = pool->LowSpan.LastClearMs;
+    receipt.LowOpenSinceMs = pool->LowSpan.OpenSinceMs;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -986,9 +1014,13 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   attempt.PrivateGranules = pool->Slabs.PrivateCount;
   pool->ReserveAttempt = attempt;
   slabFailures = pool->Slabs.Stats.NewSlabFailures;
+  if ((Flags & (ADMISSION_POOL_ATTEMPT_FIRST | ADMISSION_POOL_RESERVE_MUST_COMPLETE)) ==
+      (ADMISSION_POOL_ATTEMPT_FIRST | ADMISSION_POOL_RESERVE_MUST_COMPLETE))
+    ++pool->MustCompleteReservations;
   reserved = AdmissionPoolSlabReserveEx(&pool->Slabs,
       (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
-          ADMISSION_POOL_DEMAND_GRANULE, Flags) ? TRUE : FALSE;
+          ADMISSION_POOL_DEMAND_GRANULE,
+      Flags & ~ADMISSION_POOL_ATTEMPT_FIRST) ? TRUE : FALSE;
   if (!reserved) {
     /* The last policy sample belongs to the slab that failed, including
      * partial growth. Preserve it across rollback and later reclaim calls. */
@@ -1086,7 +1118,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserveEx(
   const ULONG flags = MustComplete ? ADMISSION_POOL_RESERVE_MUST_COMPLETE : 0u;
   ULONGLONG charged = 0ULL, wall = 0ULL, step;
   PKEVENT high = NULL, low = NULL;
-  BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes, flags, &reason);
+  BOOLEAN lowSet;
+  BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes,
+      flags | ADMISSION_POOL_ATTEMPT_FIRST, &reason);
   if (reserved || !AdmissionPoolPressureWaits(reason)) return reserved;
   for (;;) {
     if (AdmissionMemoryPoolLock(Context) == NULL) break;
@@ -1106,7 +1140,15 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserveEx(
     wall += AdmissionPoolPressureSleep(high, step);
     charged += step;
     /* Retry once the event that refused it has changed. */
-    if (AdmissionPoolPressureEventSet(low) ||
+    lowSet = AdmissionPoolPressureEventSet(low);
+    /* R1 measurement: record this loop's own sample of LowMemoryCondition. */
+    if (AdmissionMemoryPoolLock(Context) != NULL) {
+      pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+      AdmissionPoolLowSpanSample(&pool->LowSpan, lowSet ? 1u : 0u, 0,
+                                 AdmissionPoolNowMs());
+      AdmissionMemoryPoolUnlock(Context);
+    }
+    if (lowSet ||
         (reason == ADMISSION_POOL_REFUSAL_HEADROOM &&
          !AdmissionPoolPressureEventSet(high)))
       continue;

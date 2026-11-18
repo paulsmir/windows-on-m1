@@ -111,7 +111,9 @@ typedef struct _ADMISSION_POOL_RESERVE_FAILURE {
   unsigned long long PrivateGranules;
 } ADMISSION_POOL_RESERVE_FAILURE;
 
-#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 15u /* v15: graphics policy */
+/* v16 is taken: the rejected POOL-LADDER receipt (808 bytes, archived
+ * EXP2336 evidence; tools/decode_wom1_gpu_fault.py still decodes it). */
+#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 17u /* v17: R1 emergency reserve */
 #define ADMISSION_POOL_DEMAND_RECEIPT_STEP 256u /* 16 MiB */
 typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int Version, Bytes, GranuleBytes, LastWindowResult;
@@ -187,6 +189,33 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int PoolPercent, PolicyPercent, PolicyMaxPercent, PolicyCpuOnlyMiB;
   unsigned int PolicyFlags, PolicyReserved;
   unsigned long long HeadroomRefusals;
+  /* v17 (R1, EXP2719), appended at byte 752; nothing before it moved.
+   * The emergency reserve (render_pool_slab.h): slabs it holds now and its
+   * target (0: Wom1PoolMustCompleteReserve=0, no reserve). HeldGranules and
+   * Slabs above include the reserve's slabs.
+   * MustCompleteReservations: creations that arrived with the must-complete
+   * intent. MustCompleteDraws / MustCompleteDrawBytes: those a floor refusal
+   * would have failed and the reserve covered, and the bytes (whole slabs)
+   * it gave them. MustCompleteExhausted: attempts of marked creations the
+   * reserve could not cover (they then took the ordinary refusal path).
+   * ReserveRefills: slabs taken into the reserve (first fill included). */
+  unsigned long long ReserveSlabsHeld, ReserveSlabsTarget;
+  unsigned long long MustCompleteReservations, MustCompleteDraws;
+  unsigned long long MustCompleteDrawBytes, MustCompleteExhausted;
+  unsigned long long ReserveRefills;
+  /* v17 measurement, no behaviour (ADMISSION_POOL_LOW_SPAN): refusals that
+   * sampled LowMemoryCondition set; the longest span it was seen set, from
+   * the first such refusal to the first later sample that saw it clear; the
+   * last sample that saw it set inside a span; the last sample that closed
+   * a span; and the start of a span still open (0: none). Pool clock (ms of
+   * interrupt time, as LastReserveFailure.TimeMs). */
+  unsigned long long LowSetCount, LowLongestSetMs, LowLastSetMs;
+  unsigned long long LowLastClearMs, LowOpenSinceMs;
+  /* v17 diagnostic drill (Wom1PoolRefuseDrill): floor refusals the drill
+   * forced (they are also in ReserveFailures, FloorRefusals and
+   * RefusalCounts[low_memory], like real ones), and what is left of the
+   * drill in its registry encoding (0: off or used up). */
+  unsigned long long DrillRefusals, DrillPending;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
 /* POOL-PROBE diagnostic receipt Wom1PoolAllocProbe (pool_windows.c,
@@ -472,6 +501,25 @@ typedef struct _ADMISSION_POOL_PRESSURE {
    * of the FastFail window. */
   unsigned long long Waits, WaitMs, WaitMsMax, Recovered, TimedOut, FastFails;
 } ADMISSION_POOL_PRESSURE;
+/* R1 measurement (EXP2719: the dip cleared by itself within minutes; whether
+ * within seconds was not measured): how long LowMemoryCondition stays set
+ * around floor refusals. Read-only: the pool samples the event exactly where
+ * it sampled it before (AdmissionPoolMayGrow, the refill sample, the pressure
+ * wait loop); no thread, no wait and no decision depends on this record.
+ * A span opens at the first refusal sample that saw the event set and closes
+ * at the first later sample that saw it clear. Between two samples the event
+ * may have cleared and set again unseen: a span is "set at every sample
+ * taken", not a continuous observation. */
+typedef struct _ADMISSION_POOL_LOW_SPAN {
+  unsigned long long SetCount, LongestSetMs, LastSetMs, LastClearMs;
+  unsigned long long OpenSinceMs;
+  unsigned int Open, Reserved;
+} ADMISSION_POOL_LOW_SPAN;
+/* Low: the sample (0 clear, 1 set, 2 no signal). Refusal: nonzero when this
+ * sample refused a reservation for low memory. Under the pool lock. */
+void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
+                                int Refusal, unsigned long long NowMs);
+
 /* Registry value -> budget: 0 stays 0, larger values are clamped. */
 unsigned long long AdmissionPoolPressureBudget(unsigned long long RequestedMs);
 /* The next wait (ms) of a creation that the floor refused after it was

@@ -48,7 +48,25 @@ int main(void) {
                    "v14 prefix changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, HeadroomRefusals) == 744,
                    "v15 layout changed");
-    _Static_assert(sizeof(r) == 752, "v15 wire ABI changed");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, ReserveFailures) == 288,
+                   "v7 ReserveFailures moved");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, ReserveSlabsHeld) == 752,
+                   "v17 must start where v15 ended");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, ReserveSlabsTarget) == 760, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, MustCompleteReservations) == 768, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, MustCompleteDraws) == 776, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, MustCompleteDrawBytes) == 784, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, MustCompleteExhausted) == 792, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, ReserveRefills) == 800, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, LowSetCount) == 808, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, LowLongestSetMs) == 816, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, LowLastSetMs) == 824, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, LowLastClearMs) == 832, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, LowOpenSinceMs) == 840, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, DrillRefusals) == 848, "v17");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, DrillPending) == 856, "v17");
+    _Static_assert(sizeof(r) == 864, "v17 wire ABI changed");
+    _Static_assert(ADMISSION_POOL_DEMAND_RECEIPT_VERSION == 17u, "v16 is the archived POOL-LADDER layout");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;
@@ -89,6 +107,13 @@ int main(void) {
     r.PoolPercent = 75; r.PolicyPercent = 75; r.PolicyMaxPercent = 80;
     r.PolicyCpuOnlyMiB = 16384; r.PolicyFlags = 1u | 2u | 8u;
     r.HeadroomRefusals = 6;
+    r.ReserveSlabsHeld = 29; r.ReserveSlabsTarget = 32;
+    r.MustCompleteReservations = 4100; r.MustCompleteDraws = 2;
+    r.MustCompleteDrawBytes = 3 * 2097152ULL; r.MustCompleteExhausted = 1;
+    r.ReserveRefills = 35;
+    r.LowSetCount = 6; r.LowLongestSetMs = 4053; r.LowLastSetMs = 912345;
+    r.LowLastClearMs = 913000; r.LowOpenSinceMs = 0;
+    r.DrillRefusals = 3; r.DrillPending = 0x80020001ULL;
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -100,16 +125,47 @@ int main(void) {
                             str(src), '-o', str(exe)], check=True)
             raw = subprocess.check_output([str(exe)])
         got = decoder.decode_pool(raw)
-        self.assertEqual(got['version'], 15)
+        self.assertEqual(got['version'], 17)
+        self.assertEqual(len(raw), 864)
+        # v17 (R1) is v15 plus its own fields at 752; it is not the rejected
+        # v16 layout, whose bytes at 752 mean something else.
         self.assertIsNone(got['pool_ladder'])
+        reserve = {k: v for k, v in got['emergency_reserve'].items() if k != 'meaning'}
+        self.assertEqual(reserve, dict(
+            reserve_slabs_held=29, reserve_slabs_target=32, reserve_bytes_held=29 * 2097152,
+            must_complete_reservations=4100, must_complete_draws=2,
+            must_complete_draw_bytes=3 * 2097152, must_complete_exhausted=1,
+            reserve_refills=35))
+        low = {k: v for k, v in got['low_memory_span'].items() if k != 'meaning'}
+        self.assertEqual(low, dict(low_set_count=6, low_longest_set_ms=4053,
+                                   low_last_set_ms=912345, low_last_clear_ms=913000,
+                                   low_open_since_ms=0, open=False))
+        drill = {k: v for k, v in got['refuse_drill'].items() if k != 'meaning'}
+        self.assertEqual(drill, dict(drill_refusals=3, pending_raw=0x80020001,
+                                     pending_ordinary=1, pending_must_complete=2,
+                                     pending_reserve_empty=True))
+        self.assertEqual(got['event_sample'], 'admission_decision')
+        v15 = bytearray(raw[:752])
+        struct.pack_into('<II', v15, 0, 15, 752)
+        old = decoder.decode_pool(v15)
+        self.assertEqual(old['graphics_policy']['headroom_refusals'], 6)
+        for key in ('emergency_reserve', 'low_memory_span', 'refuse_drill', 'pool_ladder'):
+            self.assertIsNone(old[key], key)
+        # a v17 header on a v16-sized or v15-sized body is refused
+        for size in (752, 808):
+            bad = bytearray(raw[:size]) if size <= len(raw) else bytearray(size)
+            struct.pack_into('<II', bad, 0, 17, size)
+            with self.assertRaises(ValueError):
+                decoder.decode_pool(bad)
         # The rejected POOL-LADDER receipt (v16, archived EXP2336 evidence) must
         # stay decodable after its removal from the KMD: literal v16 layout from
         # 098a9c60b, Rung256Calls..Rung256Skipped at 752, PoolLadder at 800, 808 bytes.
-        v16 = bytearray(raw) + bytearray(56)
+        v16 = bytearray(raw[:752]) + bytearray(56)
         struct.pack_into('<II', v16, 0, 16, 808)
         struct.pack_into('<7Q', v16, 752, 12, 8, 30000, 5000, 6000, 64, 1)
         ladder = {k: v for k, v in decoder.decode_pool(v16)['pool_ladder'].items()
                   if k != 'meaning'}
+        self.assertIsNone(decoder.decode_pool(v16)['emergency_reserve'])
         # nonfast: (chunked_us 90000 + rung256_fail_us 6000) / 30 chunked slabs.
         self.assertEqual(ladder, dict(
             rung256_calls=12, rung256_ok=8, rung256_us=30000, rung256_us_max=5000,

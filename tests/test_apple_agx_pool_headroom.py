@@ -113,7 +113,7 @@ class PoolHeadroomTest(unittest.TestCase):
             tmp = Path(tmp)
             defines = re.findall(r'^#define ADMISSION_POOL_(?:SPARE_SLABS|CACHE_SLABS|'
                                  r'RELEASE_DELAY_MS|PREFILL_MIN_BYTES|'
-                                 r'EMERGENCY_REFILL_STEP) .*$', source, re.M)
+                                 r'EMERGENCY_REFILL_STEP|ATTEMPT_FIRST) .*$', source, re.M)
             (tmp / 'pool_policy.inc').write_text('\n'.join(defines) + '\n\n' +
                 '\n\n'.join(function(source, n) for n in names))
             exe = tmp / 'headroom'

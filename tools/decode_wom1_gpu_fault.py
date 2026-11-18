@@ -539,11 +539,14 @@ def decode_pool(data):
     v13 (rc93) appends the large-page cache misses and the per-shape slab time;
     v14 (rc104) appends the floor wait and the live promised allocations;
     v15 (rc109) appends the graphics policy segment 3 was sized from;
-    v16 (POOL-LADDER) appends the opt-in 256 KiB slab rung."""
+    v16 (POOL-LADDER, rejected and removed from the KMD; archived receipts
+    only) appends the opt-in 256 KiB slab rung;
+    v17 (R1, EXP2719) is v15 plus the emergency reserve, the LowMemoryCondition
+    span measurement and the refusal drill, appended at 752 (not after v16)."""
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 864}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -567,7 +570,8 @@ def decode_pool(data):
                                 10: 'admission_decision', 11: 'admission_decision',
                                 12: 'admission_decision', 13: 'admission_decision',
                                 14: 'admission_decision', 15: 'admission_decision',
-                                16: 'admission_decision'}[version])
+                                16: 'admission_decision',
+                                17: 'admission_decision'}[version])
     if version >= 8:
         result['floor_refusals'], = struct.unpack_from('<Q', data, 304)
         fields = ('request_bytes', 'reserved_bytes', 'held_bytes', 'committed_bytes',
@@ -655,7 +659,7 @@ def decode_pool(data):
                      'size (Wom1PoolPercent=0); growth past it needs HighMemoryCondition '
                      '(headroom_refusals)'))
     result['pool_ladder'] = None
-    if version >= 16:
+    if version == 16:
         names = ('rung256_calls', 'rung256_ok', 'rung256_us', 'rung256_us_max',
                  'rung256_fail_us', 'rung256_skipped', 'enabled')
         ladder = dict(zip(names, struct.unpack_from('<7Q', data, 752)))
@@ -673,6 +677,38 @@ def decode_pool(data):
                              'back-off; nonfast_ms_per_slab = (chunked_us + rung256_fail_us) / '
                              'slab_chunked (failed 64 KiB attempts end the slab and are not in it)')
         result['pool_ladder'] = ladder
+    result['emergency_reserve'] = result['low_memory_span'] = result['refuse_drill'] = None
+    if version >= 17:
+        names = ('reserve_slabs_held', 'reserve_slabs_target', 'must_complete_reservations',
+                 'must_complete_draws', 'must_complete_draw_bytes', 'must_complete_exhausted',
+                 'reserve_refills')
+        reserve = dict(zip(names, struct.unpack_from('<7Q', data, 752)))
+        reserve['reserve_bytes_held'] = reserve['reserve_slabs_held'] * 32 * granule
+        reserve['meaning'] = ('R1: slabs (2 MiB) the pool holds beyond its promises for creations '
+                              'issued inside an ExecuteCommandLists replay (target 0 = '
+                              'Wom1PoolMustCompleteReserve=0); held_bytes/slabs above include them; '
+                              'draws = marked creations a floor refusal would have failed, covered '
+                              'from the reserve; exhausted = marked attempts it could not cover '
+                              '(ordinary refusal path); refills = slabs taken into it, never while '
+                              'LowMemoryCondition is set')
+        result['emergency_reserve'] = reserve
+        names = ('low_set_count', 'low_longest_set_ms', 'low_last_set_ms', 'low_last_clear_ms',
+                 'low_open_since_ms')
+        low = dict(zip(names, struct.unpack_from('<5Q', data, 808)))
+        low['open'] = low['low_open_since_ms'] != 0
+        low['meaning'] = ('R1 measurement: refusals that sampled LowMemoryCondition set; longest span '
+                          'from the first such refusal to the first later sample that saw it clear '
+                          '(samples only where the pool samples anyway); pool clock ms; open = a '
+                          'span had not closed when the receipt was staged')
+        result['low_memory_span'] = low
+        refusals, pending = struct.unpack_from('<2Q', data, 848)
+        result['refuse_drill'] = dict(
+            drill_refusals=refusals, pending_raw=pending, pending_ordinary=pending & 0xffff,
+            pending_must_complete=(pending >> 16) & 0xff,
+            pending_reserve_empty=bool(pending & 0x80000000),
+            meaning=('Wom1PoolRefuseDrill (diagnostic, default off): floor refusals the drill '
+                     'forced; they are also counted in reserve_failures, floor_refusals and '
+                     'refusal_counts.low_memory; pending = what is left of the drill'))
     return result
 
 
