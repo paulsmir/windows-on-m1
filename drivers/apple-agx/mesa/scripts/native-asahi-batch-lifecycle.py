@@ -36,6 +36,49 @@ def body(text,name,new):
     return text[:a]+'{\n'+new+'\n}'+text[b:]
 
 
+def project_missing_shader_guards(s):
+    """EXP2733 A2: refused shader creations never reach a dereference.
+
+    agx_create_shader_state/agx_create_compute_state return NULL without a
+    fault when the executable buffer is refused (the D3D12 owner reports an
+    application PSO's NULL as E_OUTOFMEMORY). Their internal consumers are
+    checked here; the draw wrapper checks the bound vertex/fragment stages.
+    """
+    # The dispatch reads uncompiled->variants unconditionally.
+    a,b=function(s,'agx_launch_grid');part=s[a:b]
+    part=replace(part,'''   struct agx_context *ctx = agx_context(pipe);
+''','''   struct agx_context *ctx = agx_context(pipe);
+   if (unlikely(!ctx->stage[MESA_SHADER_COMPUTE].shader)) {
+      AgxWin32AsahiMarkContextFault(ctx, 45u);
+      return;
+   }
+''')
+    s=s[:a]+part+s[b:]
+    # A refused passthrough GS (D3D10 VS-only stream output, adjacency) is
+    # neither dereferenced nor cached; the draw that needed it faults.
+    a,b=function(s,'agx_get_passthrough_gs');part=s[a:b]
+    part=replace(part,'''   struct agx_uncompiled_shader *cso = pipe_shader_from_nir(&ctx->base, gs);
+   cso->is_xfb_passthrough''','''   struct agx_uncompiled_shader *cso = pipe_shader_from_nir(&ctx->base, gs);
+   if (!cso)
+      return NULL;
+   cso->is_xfb_passthrough''')
+    s=s[:a]+part+s[b:]
+    a,b=function(s,'agx_apply_passthrough_gs');part=s[a:b]
+    part=replace(part,'''   /* Draw with passthrough */
+   ctx->base.bind_gs_state(
+      &ctx->base,
+      agx_get_passthrough_gs(ctx, prev_cso, info->mode, xfb_passthrough));''','''   struct agx_uncompiled_shader *gs =
+      agx_get_passthrough_gs(ctx, prev_cso, info->mode, xfb_passthrough);
+   if (!gs) {
+      AgxWin32AsahiMarkContextFault(ctx, 46u);
+      return;
+   }
+
+   /* Draw with passthrough */
+   ctx->base.bind_gs_state(&ctx->base, gs);''')
+    return s[:a]+part+s[b:]
+
+
 def project_sources(out,project,overlays):
     def save(path,text):
         p=out/path;p.write_text(text)
@@ -342,6 +385,19 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
    if (!indirect && num_draws == 1 && draws &&
        (!draws[0].count || !info->instance_count))
       return;
+   /* EXP2733 A2: a shader creation refused by the kernel (its executable
+    * buffer) returns NULL, and u_blitter binds that NULL unchecked. The body
+    * dereferences both stages (agx_needs_passthrough_gs, agx_update_vs/fs,
+    * agx_assign_uvs; DrawAuto enters it directly below): fail the context
+    * before any condition, batch or body work, one site per stage. */
+   if (unlikely(!ctx->stage[MESA_SHADER_VERTEX].shader)) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return;
+   }
+   if (unlikely(!ctx->stage[MESA_SHADER_FRAGMENT].shader)) {
+      AgxWin32AsahiMarkContextFault(ctx, 44u);
+      return;
+   }
    /* EXP1287: Asahi's CPU render condition flushes and retires the
     * predicate's writer -- the very batch this draw would enter. As
     * upstream, it is evaluated first, here before the batch is taken (the
@@ -462,6 +518,7 @@ extern int AgxWin32AsahiDrawPhasesOn;
    AgxWin32AsahiCaptureComputeRefs(batch, info);
 #endif''')
     s=s[:a]+part+s[b:]
+    s=project_missing_shader_guards(s)
     # EXP1925: a failed decompression leaves the old, non-writeable layout.
     # Do not assert or bind it as though the transition had succeeded.
     s=replace(s,'''         agx_legalize_compression(ctx, rsrc, image->format);

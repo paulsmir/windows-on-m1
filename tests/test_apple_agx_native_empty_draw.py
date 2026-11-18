@@ -35,6 +35,10 @@ PROGRAM = r'''
 #include <stdbool.h>
 #include <stddef.h>
 #define unlikely(x) (x)
+/* EXP2733: the wrapper refuses a draw with an unbound vertex/fragment stage. */
+enum { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_STAGES };
+struct agx_stage { void *shader; };
+static int bound_shader;
 struct pipe_screen { int unused; };
 struct pipe_context { struct pipe_screen *screen; };
 struct agx_device { int unused; };
@@ -46,9 +50,11 @@ struct pipe_draw_info { unsigned instance_count; };
 struct pipe_draw_indirect_info { bool count_from_stream_output; };
 struct pipe_draw_start_count_bias { unsigned start, count; int index_bias; };
 struct agx_batch { int entered; };
-struct agx_context { struct pipe_context base; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch; bool prepare_fails, no_color, refusal_poisons; };
+struct agx_context { struct pipe_context base; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch;
+                     struct agx_stage stage[MESA_SHADER_STAGES]; bool prepare_fails, no_color, refusal_poisons; };
 static struct agx_batch the_batch;
 static unsigned gets, bodies, leaves;
+static void AgxWin32AsahiMarkContextFault(struct agx_context *ctx, unsigned site) { (void)site; ctx->any_faults = true; }
 static struct agx_context *agx_context(struct pipe_context *p) { return (struct agx_context *)p; }
 static struct agx_batch *agx_get_batch(struct agx_context *ctx) { (void)ctx; ++gets; return &the_batch; }
 static void AgxWin32AsahiBatchTraceDraw(struct agx_context *c, struct agx_batch *b, unsigned p) { (void)c; (void)b; (void)p; }
@@ -93,6 +99,7 @@ static void agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info 
 int main(void) {
   struct pipe_screen screen = {0};
   struct agx_context ctx = {0}; current = &ctx; ctx.base.screen = &screen;
+  ctx.stage[MESA_SHADER_VERTEX].shader = ctx.stage[MESA_SHADER_FRAGMENT].shader = &bound_shader;
   struct pipe_draw_info info = {.instance_count = 1};
   struct pipe_draw_start_count_bias zero = {0, 0, 0}, six = {0, 6, 0};
   agx_draw_vbo(&ctx.base, &info, 0, NULL, &zero, 1);
