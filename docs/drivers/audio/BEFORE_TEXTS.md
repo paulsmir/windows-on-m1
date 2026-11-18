@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18n: AUDIO-H2-P 0.1.12.10 residue position tonight; AUDIO-R1 moves to 0.1.12.10 with stutter + cold-plug steps; rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -278,14 +278,46 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
 
-## AUDIO-R1 — unattended stream regression with a forced jack (rev 18m; package 0.1.12.9 once built)
+## AUDIO-H2-P — browser stutter fix, residue position, 0.1.12.10 (rev 18n, 2026-11-18, attended, headset only)
+- Analysis: `STUTTER_ANALYSIS_0.1.12.7.md` (4fc6cea12). Package **0.1.12.10** `drv-audio-pkg-b399395f`
+  (audio/h2-stream b399395f0; claude/driver-audio-63dee2 807e643c1): sys
+  c12e22a216c8b0c51d57f28e2d26af304061b6f5ef911493703c982010404680, inf
+  8f5b054be3c1c22c249a8c8c237ab23da6b849d6b10d449b0183ac241a7a5fda, cat
+  f346b68bb1f35c4212e22d4dd786a81d41c422de5d67d5a0163a53e86dafcd05; decoder 8a5ded5d...; signer 35F48BAE, FileVersion 0.1.12.10.
+- **One behaviour change:** EvtAcxStreamGetPresentationPosition (render and capture) reports the ADMAC residue
+  position (Linux admac_cyclic_read_residue: ring/residue/ring/residue race rule, undrained reports), QPC at the
+  read, instead of whole DMA chunks (26.67 ms) with a DPC-time QPC. ATOMIC CONTRACT: none. Rides along with no
+  default effect: completion QPC from the ISR (also used by the event-driven packet notification), PosRcptTx/Rx,
+  the Rx codec snapshot, ForceJackPlugged (default 0).
+- **Assumption that differs from Linux:** 2 descriptors in flight (Linux up to 4). The range check is
+  [completed x chunk, (completed + 2) x chunk]; a failing assumption shows as PosRcpt `rejRange` > 0 / `disabled` 1
+  with the residue/ring samples, and the stream then plays exactly as 0.1.12.7 (chunk-step fallback).
+- WHY THIS HYPOTHESIS: (1) EXP2743-2745 + tonight's browser run: steady v963 37.5/s, admacErrors 0, CPU 10 %, yet
+  intermittent stutter heard; (2) MS ACX timer-driven text: the position must update more than once per pass, more
+  granular = fewer glitches - ours moves in 1280-frame steps, 5 of 8 engine wakes see no progress; (3) the SoundPlayer
+  tone (deep MME buffer) played clean, a low-latency browser client did not.
+- Run (bench, Pavel listens): install 0.1.12.10 (same steps as 0.1.12.7, headset plugged); optional baseline first if
+  `wasapi-glitch.exe` exists: on 0.1.12.7 `wasapi-glitch.exe --mode chrome --seconds 60` (nobody wears the headset), then
+  the same on 0.1.12.10. Then the same YouTube video, 2 x 2 min, Pavel's verdict per minute.
+- Expected (pass): PosRcptTx paths mostly `res`, rejRange/rejBack 0, disabled 0; zeroAdvance ~0 while playing,
+  maxStepFrames about one engine period (~480, not 1280); samples show the residue counting down within a chunk;
+  perSec 37-38; staleChunks 0; Pavel: no stutter in either window; the tool (if run): discontinuities 0.
+- Fail and what it means: `disabled` 1 or rejRange > 0 -> residue semantics/ring assumption wrong (samples say how),
+  sound as 0.1.12.7; paths `res` with zeroAdvance ~0 but stutter still heard -> the position was not the cause:
+  next suspects (b) stale fetch (staleChunks) and (d) the browser pipeline (tool on a second client).
+- Stop at once: bugcheck, hang, any HV DART/SError/PACED/STORM line, v963 > 2000/s. Recovery: 0.1.12.7
+  `drv-audio-pkg-26e83fcc` (proven EXP2743).
+
+## AUDIO-R1 — unattended stream regression with a forced jack (rev 18n; package 0.1.12.10 `drv-audio-pkg-b399395f`)
 - Scope: everything here needs nobody at the machine. What is proven once and what is not: `STATUS_0.1.12.7.md`.
-- Boot 3ed910f0 + MUAUD004; gate (one run per boot); install 0.1.12.9; then
+- Boot 3ed910f0 + MUAUD004; gate (one run per boot); install 0.1.12.10; then
   `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0006\0\Device Parameters" /v ForceJackPlugged /t REG_DWORD /d 1 /f` and restart the
   device (`pnputil /restart-device "ACPI\APPL0006\0"`, or Disable-/Enable-PnpDevice) - the switch is read at PrepareHardware.
 - **Hearing:** the jack stays EMPTY for R1 (the forced state sends real audio to whatever is plugged). If a headset is
   left plugged, it lies on the desk and nobody wears it. Speakers: SDZ held, no speaker path.
-- Receipts before/after every step: `d0-receipt-decode.ps1` (StreamRcptTx/Rx, JackRcpt), ModelEvents, IRQSTAT v963/v964.
+- Receipts before/after every step: `d0-receipt-decode.ps1` (StreamRcptTx/Rx, PosRcptTx/Rx, JackRcpt), ModelEvents,
+  IRQSTAT v963/v964. Every stream step also passes: PosRcpt rejRange 0, rejBack 0, disabled 0 (StaleChunks is
+  judged only in steps 3, 5, 8: the zero/tone content of steps 1, 2 and 6 is periodic with the lap).
 - Steps and acceptance (each its own pass/fail):
   | # | Step | Pass |
   |---|---|---|
@@ -297,6 +329,12 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
   | 5 | shared engine 30 min (tone loop or silence) | v963 = 37.5/s x 1800 s within 1 %; admacErrors 0; no HV line; device OK |
   | 6 | exclusive timer at 44.1 kHz / 32 / 24 (odd frame count: whole buffer twice) | ALLOC 1, chunk = packet size; every step 0; v963 = 44100 / frames-per-chunk per s |
   | 7 | step 1 and 3 under load (a CPU + disk stress tool for 60 s) | as 1 and 3; admacErrors 0 |
+  | 8 | stutter: `wasapi-glitch.exe --mode chrome --seconds 60`, then `--mode deep --seconds 60` | tool: discontinuities 0, starvations 0 (both modes); PosRcptTx zeroAdvance <= 1 % of queries while running, maxStepFrames <= 960, staleChunks 0 |
+- **R1-J cold plug (attended, needs Pavel once, outside R1 proper):** headset in the jack BEFORE the device starts
+  (plug, then `pnputil /restart-device "ACPI\APPL0006\0"` with ForceJackPlugged 0): pass = Headphones and Microphone
+  DeviceState 0x1 within 2 s of D0STEP 499, JackRcpt changes 1, atPlug 0x0c (a value held at 0x04/0x08 = start path
+  reads before the tip sense settles: fix = settle wait / re-read, not a decode change). Never tested so far (every
+  earlier run plugged after the start; EXP2747 started with an empty jack, raw 0x08 = TS_UNPLUG only = transition).
 - Capture is NOT covered by the forced jack (the mic jack is never forced): capture regression needs the headset
   plugged (it may stay plugged on the desk); then R1-C = WASAPI shared capture 10 s: ALLOC 1 / 20480, every step 0,
   Rx codec snapshot (ADC_CTL 0x00, ADC_VOLUME 0x00 expected = Linux defaults, HS_BIAS on), admacErrors 0.
