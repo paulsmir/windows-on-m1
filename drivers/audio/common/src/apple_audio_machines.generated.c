@@ -19,7 +19,7 @@ static const struct sp_model_params g_prot_j313 = {
 
 static const struct aa_machine g_machine_j313 = {
     "j313", "APPL0006", 1u, &g_soc_t8103,
-    {{0x238400000ull, 0x18000ull}, {0x238300000ull, 0x30000ull}, {0x238200000ull, 0x34000ull}, {0x23b044000ull, 0x14000ull}, {0x23501c000ull, 0x4000ull}, {0x235004000ull, 0x4000ull}},
+    {{0x238400000ull, 0x18000ull}, {0x238300000ull, 0x30000ull}, {0x238200000ull, 0x34000ull}, {0x23b044000ull, 0x14000ull}, {0x23501c000ull, 0x4000ull}, {0x235004000ull, 0x4000ull}, {0x235014000ull, 0x4000ull}},
     {963u, 964u},
     {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},
     {AA_CODEC_CS42L83, 0x48u, 100000u, 500u, 1u, 250u, 500u, -20},

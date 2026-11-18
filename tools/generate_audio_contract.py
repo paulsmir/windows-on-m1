@@ -8,6 +8,8 @@ docs/drivers/audio/DESIGN.md "Build and install"):
 * drivers/audio/common/src/apple_audio_machines.generated.c - every machine's
   `struct aa_machine` (SoC data, MMIO, routing, parts, protection parameters);
 * drivers/audio/acpi/<MACHINE>AppleAudio.asl.inc - the ACPI device per machine;
+* drivers/audio/acpi/<MACHINE>AppleAudioAmpBus.asl.inc - the same device plus the optional
+  amplifier I2C range (P1), only for machines whose contract has mmio.amp_i2c;
 * drivers/audio/m1n1/hv_apple_audio_<machine>.generated.h - m1n1 constants.
 
 Porting to a new Mac = add config/<machine>-audio.json and rerun this tool.
@@ -27,6 +29,12 @@ ACPI_DIR = ROOT / "drivers" / "audio" / "acpi"
 M1N1_DIR = ROOT / "drivers" / "audio" / "m1n1"
 DSD_UUID = "daffd814-6eba-4d8c-8a91-bc9bbf4aa301"  # ACPI device properties UUID
 MMIO_ORDER = ["mca_cluster", "mca_switch", "admac", "nco", "codec_i2c", "dart"]
+# Optional roles after the six required ones (aa_mmio_role AA_MMIO_AMP_I2C = 6).  They are kept
+# out of MMIO_ORDER on purpose: the six required ranges are what the m1n1 A1 platform check
+# compares (HV_AUDIO_MMIO_COUNT) and what the installed driver demands in _CRS, so an optional
+# role can neither refuse the headphone platform nor change the default ACPI table.  amp_i2c
+# appears only in the AmpBus ACPI variant and in the m1n1 APPLE_AUDIO_AMP_BUS check.
+OPTIONAL_MMIO_ORDER = ["amp_i2c"]
 IRQ_ORDER = ["admac", "codec_i2c"]
 CODECS = {"cs42l83": "AA_CODEC_CS42L83"}
 AMPS = {"tas2770": "AA_AMP_TAS2770"}
@@ -54,12 +62,17 @@ def load_contract(path):
         raise ValueError(f"{path}: audio _HID must be APPL0006 (side-session HID registry)")
     if c["speakers"]["enabled"]:
         raise ValueError(f"{path}: speakers must stay disabled until the protection review (DESIGN.md 4)")
-    if set(c["mmio"]) != set(MMIO_ORDER) or set(c["interrupts"]) != set(IRQ_ORDER):
+    if not set(MMIO_ORDER) <= set(c["mmio"]) <= set(MMIO_ORDER + OPTIONAL_MMIO_ORDER) \
+            or set(c["interrupts"]) != set(IRQ_ORDER):
         raise ValueError(f"{path}: unexpected audio resource set")
-    for name in MMIO_ORDER:
+    for name in mmio_roles(c):
         base, size = _int(c["mmio"][name]["base"]), _int(c["mmio"][name]["size"])
         if base % 0x4000 or size % 0x4000 or size == 0:
             raise ValueError(f"{path}: {name}: MMIO must be 16 KiB aligned")
+        if (name in OPTIONAL_MMIO_ORDER) != ("optional" in c["mmio"][name]):
+            raise ValueError(f"{path}: {name}: only the optional roles carry 'optional'")
+    if "amp_i2c" in c["mmio"]:
+        amp_bus_amp(c, path)
     vints = [c["interrupts"][n]["guest_vintid"] for n in IRQ_ORDER]
     if len(set(vints)) != len(vints) or any(v < 32 or v > 1019 for v in vints):
         raise ValueError(f"{path}: guest vINTIDs must be unique SPIs")
@@ -82,6 +95,27 @@ def load_contract(path):
     if len(prot["speakers"]) != len(spk["amps"]):
         raise ValueError(f"{path}: one protection entry per amplifier")
     return c
+
+
+def mmio_roles(c):
+    """The contract's MMIO roles in _CRS order: the six required, then the optional ones present."""
+    return MMIO_ORDER + [n for n in OPTIONAL_MMIO_ORDER if n in c["mmio"]]
+
+
+def amp_bus_amp(c, path="contract"):
+    """The one amplifier on the amp_i2c bus (P1).  m1n1 proves it on the live ADT through the SDZ
+    node (HV_APPLE_AUDIO_SDZ_ADT_NODE, a child of that bus), so the node must sit on the bus and
+    the bus must carry exactly one contract amplifier."""
+    m = c["mmio"]["amp_i2c"]
+    if m["optional"] != "amp_bus":
+        raise ValueError(f"{path}: amp_i2c belongs to the amp_bus option")
+    bus = m["adt_path"].rsplit("/", 1)[-1]
+    amps = [a for a in c["speakers"]["amps"] if a["i2c_bus"] == bus]
+    if len(amps) != 1 or not 0 < _int(amps[0]["addr"]) < 0x80:
+        raise ValueError(f"{path}: amp_i2c bus {bus} must carry exactly one amplifier (7-bit address)")
+    if c["speakers"]["sdz_adt_node"].rsplit("/", 1)[0] != m["adt_path"]:
+        raise ValueError(f"{path}: the SDZ amp node must be a child of the amp_i2c bus")
+    return amps[0]
 
 
 def amp_gain_dbv(c):
@@ -147,7 +181,8 @@ def render_c(contracts):
                 f"{prot['lock_timeout_ms']}u,",
                 "    {", *rows, "    },", "};", ""]
         mmio = ", ".join(f"{{0x{_int(c['mmio'][n]['base']):x}ull, 0x{_int(c['mmio'][n]['size']):x}ull}}"
-                         for n in MMIO_ORDER)
+                         if n in c["mmio"] else "{0x0ull, 0x0ull}"
+                         for n in MMIO_ORDER + OPTIONAL_MMIO_ORDER)
         vints = ", ".join(f"{c['interrupts'][n]['guest_vintid']}u" for n in IRQ_ORDER)
         out += [f"static const struct aa_machine g_machine_{mid} = {{",
                 f'    "{mid}", "{c["acpi_hid"]}", {c["contract_version"]}u, &g_soc_{c["soc"]["name"]},',
@@ -187,10 +222,17 @@ def render_m1n1(c):
     v["CODEC_RESET_NUB_GPIO"] = c["headphone"]["codec_reset_nub_gpio"]
     v["DMA_DART_STREAM"] = c["dma"]["dart_stream"]
     v["DMA_WINDOW_BYTES"] = _int(c["dma"]["window_bytes"])
+    if "amp_i2c" in c["mmio"]:
+        # P1 (APPLE_AUDIO_AMP_BUS): the left amp bus, proven from the live ADT at run time.
+        v["AMP_I2C_BASE"] = _int(c["mmio"]["amp_i2c"]["base"])
+        v["AMP_I2C_SIZE"] = _int(c["mmio"]["amp_i2c"]["size"])
+        v["AMP_I2C_ADDR"] = _int(amp_bus_amp(c)["addr"])
     lines = [f"/* Generated by tools/generate_audio_contract.py from config/{c['machine_id']}-audio.json; do not edit. */",
              f"#ifndef {guard}", f"#define {guard}", ""]
     lines += [f"#define HV_APPLE_AUDIO_{k} 0x{val:x}ULL" for k, val in v.items()]
     lines.append(f'#define HV_APPLE_AUDIO_TARGET_TYPE "{c["machine_id"].upper()}" /* ADT target-type gate */')
+    if "amp_i2c" in c["mmio"]:
+        lines.append(f'#define HV_APPLE_AUDIO_AMP_I2C_ADT_PATH "{c["mmio"]["amp_i2c"]["adt_path"]}"')
     lines += ["", f"#endif /* {guard} */", ""]
     return "\n".join(lines)
 
@@ -202,8 +244,18 @@ def _qword(base, size):
                 0x{size:016X}, ,, , AddressRangeMemory, TypeStatic)"""
 
 
-def render_asl(c):
-    mem = "\n".join(_qword(_int(c["mmio"][n]["base"]), _int(c["mmio"][n]["size"])) for n in MMIO_ORDER)
+def render_asl(c, amp_bus=False):
+    """The AUDI device.  amp_bus=False: the six required ranges (the installed driver demands
+    exactly six).  amp_bus=True: plus memory 6, the amplifier I2C bus (only a driver that accepts
+    the optional seventh range may be paired with this variant)."""
+    roles = mmio_roles(c) if amp_bus else MMIO_ORDER
+    if amp_bus and "amp_i2c" not in roles:
+        raise ValueError("amp_bus variant needs mmio.amp_i2c")
+    mem = "\n".join(_qword(_int(c["mmio"][n]["base"]), _int(c["mmio"][n]["size"])) for n in roles)
+    order = ("// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART, 6 amplifier I2C\n"
+             "// (AmpBus variant, P1: mapped by AppleAudio, never accessed without the speaker\n"
+             "// build); interrupt 0 ADMAC, 1 codec I2C (the amplifier bus is polled, no IRQ).")\
+        if amp_bus else "// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART; interrupt 0 ADMAC,\n// 1 codec I2C."
     irqs = "\n".join(
         f"""        Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
         {{
@@ -213,8 +265,7 @@ def render_asl(c):
     prop_lines = ",\n".join(f'            Package () {{ "{k}", {v} }}' for k, v in props)
     return f"""// Generated by tools/generate_audio_contract.py from config/{c['machine_id']}-audio.json; do not edit.
 // Resource order is part of the contract: memory 0 MCA clusters, 1 MCA
-// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART; interrupt 0 ADMAC,
-// 1 codec I2C.
+{order}
 // AMID selects the driver's machine table entry (unknown id = device fails).
 // _CCA Zero: the ADMAC/DART path is not cache coherent (no dma-coherent in the DT).
 Device (AUDI)
@@ -248,6 +299,8 @@ def outputs():
     rendered = {C_TABLE: render_c(contracts)}
     for c in contracts:
         rendered[ACPI_DIR / f"{c['machine_id'].upper()}AppleAudio.asl.inc"] = render_asl(c)
+        if "amp_i2c" in c["mmio"]:
+            rendered[ACPI_DIR / f"{c['machine_id'].upper()}AppleAudioAmpBus.asl.inc"] = render_asl(c, amp_bus=True)
         rendered[M1N1_DIR / f"hv_apple_audio_{c['machine_id']}.generated.h"] = render_m1n1(c)
     return contracts, rendered
 

@@ -18,7 +18,9 @@
 extern "C" {
 #endif
 
-/* MMIO roles in the order of the ACPI _CRS memory resources. */
+/* MMIO roles in the order of the ACPI _CRS memory resources: the six required ranges, then the
+ * optional ones (present in _CRS only with the matching ACPI variant, and in the machine table
+ * only when the contract has the role; absent = {0, 0}). */
 enum aa_mmio_role {
     AA_MMIO_MCA_CLUSTER = 0,
     AA_MMIO_MCA_SWITCH = 1,
@@ -26,7 +28,9 @@ enum aa_mmio_role {
     AA_MMIO_NCO = 3,
     AA_MMIO_CODEC_I2C = 4,
     AA_MMIO_DART = 5,
-    AA_MMIO_COUNT = 6
+    AA_MMIO_COUNT = 6,   /* required ranges */
+    AA_MMIO_AMP_I2C = 6, /* optional: speaker amp I2C bus (P1, AmpBus ACPI variant) */
+    AA_MMIO_MAX = 7
 };
 
 /* Interrupt roles in the order of the ACPI _CRS interrupt resources. */
@@ -114,7 +118,7 @@ struct aa_machine {
     const char *acpi_hid;
     uint32_t contract_version;
     const struct aa_soc_desc *soc;
-    struct aa_mmio_desc mmio[AA_MMIO_COUNT];
+    struct aa_mmio_desc mmio[AA_MMIO_MAX];
     uint32_t guest_vintid[AA_IRQ_ROLE_COUNT];
     struct aa_link_desc headphone;
     struct aa_codec_desc hp_codec;
@@ -132,6 +136,14 @@ extern const uint32_t g_aa_machine_count;
 
 /* Lookup by ACPI AMID string; NULL (fail closed) for unknown machines. */
 const struct aa_machine *AaMachineFind(const char *machine_id, size_t len);
+
+/* _CRS memory descriptor number `index` (in _CRS order) against the machine table: 1 = accepted.
+ * Roles below AA_MMIO_COUNT are required; an optional role only where the machine has it, always
+ * with the exact base and size. */
+int AaMachineMemAccept(const struct aa_machine *m, uint32_t index, uint64_t base, uint64_t length);
+/* Number of memory descriptors: exactly the required ones, or those plus every optional role the
+ * machine has. */
+int AaMachineMemCountOk(const struct aa_machine *m, uint32_t count);
 
 /*
  * Headphone link for a rate.  Fills the speaker ports of the same machine

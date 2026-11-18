@@ -87,6 +87,51 @@ static void TestMachineTable(void)
     CHECK(AaHpCodecOps(AA_CODEC_NONE) == NULL && AaAmpOps(AA_AMP_NONE) == NULL);
 }
 
+/* P1: the _CRS memory contract.  The six required ranges in order; a seventh only where the machine
+ * table has the optional amp-bus role (AmpBus ACPI variant), with its exact base and size. */
+static void TestOptionalMmio(void)
+{
+    const struct aa_machine *m = M();
+    const struct aa_mmio_desc *amp = &m->mmio[AA_MMIO_AMP_I2C];
+    struct aa_machine no_amp;
+    uint32_t i, j;
+
+    CHECK(AA_MMIO_AMP_I2C == AA_MMIO_COUNT && AA_MMIO_MAX == AA_MMIO_COUNT + 1);
+    for (j = 0; j < AA_MMIO_COUNT; j++) {
+        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base, m->mmio[j].size) == 1);
+        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base + 0x4000u, m->mmio[j].size) == 0);
+        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base, m->mmio[j].size * 2u) == 0);
+        CHECK(AaMachineMemAccept(m, j, amp->base, amp->size) == 0); /* order is part of the contract */
+    }
+    /* j313 carries the amp bus (config/j313-audio.json mmio.amp_i2c, 16 KiB, distinct from the six). */
+    CHECK(amp->base && amp->size == 0x4000u && !(amp->base & 0x3fffu));
+    for (j = 0; j < AA_MMIO_COUNT; j++)
+        CHECK(amp->base + amp->size <= m->mmio[j].base || m->mmio[j].base + m->mmio[j].size <= amp->base);
+    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base, amp->size) == 1);
+    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base + 0x4000u, amp->size) == 0);
+    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base, 0x8000u) == 0);
+    CHECK(AaMachineMemAccept(m, AA_MMIO_MAX, amp->base, amp->size) == 0);
+    CHECK(AaMachineMemAccept(NULL, 0, m->mmio[0].base, m->mmio[0].size) == 0);
+    CHECK(AaMachineMemCountOk(m, AA_MMIO_COUNT) == 1); /* default ACPI table (MUAUD004) */
+    CHECK(AaMachineMemCountOk(m, AA_MMIO_MAX) == 1);   /* AmpBus variant */
+    CHECK(AaMachineMemCountOk(m, AA_MMIO_COUNT - 1u) == 0 && AaMachineMemCountOk(m, AA_MMIO_MAX + 1u) == 0);
+    CHECK(AaMachineMemCountOk(NULL, AA_MMIO_COUNT) == 0);
+
+    /* A machine without the optional role: exactly six, a seventh range refused. */
+    no_amp = *m;
+    no_amp.mmio[AA_MMIO_AMP_I2C].base = 0;
+    no_amp.mmio[AA_MMIO_AMP_I2C].size = 0;
+    CHECK(AaMachineMemAccept(&no_amp, AA_MMIO_AMP_I2C, amp->base, amp->size) == 0);
+    CHECK(AaMachineMemAccept(&no_amp, AA_MMIO_AMP_I2C, 0, 0) == 0);
+    CHECK(AaMachineMemCountOk(&no_amp, AA_MMIO_COUNT) == 1 && AaMachineMemCountOk(&no_amp, AA_MMIO_MAX) == 0);
+
+    /* Every machine's optional entries are absent or 16 KiB aligned. */
+    for (i = 0; i < g_aa_machine_count; i++) {
+        const struct aa_mmio_desc *o = &g_aa_machines[i]->mmio[AA_MMIO_AMP_I2C];
+        CHECK((o->base == 0 && o->size == 0) || (o->base && o->size && !(o->base & 0x3fffu) && !(o->size & 0x3fffu)));
+    }
+}
+
 static void TestNco(void)
 {
     static const uint32_t rates[] = {2822400u, 3072000u, 5644800u, 6144000u, 12288000u, 24576000u};
@@ -1433,6 +1478,7 @@ static void TestStreamFsm(void)
 int main(void)
 {
     TestMachineTable();
+    TestOptionalMmio();
     TestNco();
     TestMcaPlans();
     TestCs42l83();

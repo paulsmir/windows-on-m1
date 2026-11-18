@@ -31,6 +31,20 @@ const struct aa_machine *AaMachineFind(const char *machine_id, size_t len)
     return NULL;
 }
 
+int AaMachineMemAccept(const struct aa_machine *m, uint32_t index, uint64_t base, uint64_t length)
+{
+    if (!m || index >= AA_MMIO_MAX || m->mmio[index].size == 0)
+        return 0; /* beyond the roles, or an optional role this machine does not have */
+    return m->mmio[index].base == base && m->mmio[index].size == length;
+}
+
+int AaMachineMemCountOk(const struct aa_machine *m, uint32_t count)
+{
+    if (!m)
+        return 0;
+    return count == AA_MMIO_COUNT || (count == AA_MMIO_MAX && m->mmio[AA_MMIO_AMP_I2C].size != 0);
+}
+
 int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,
                            struct aa_link_config *out)
 {
