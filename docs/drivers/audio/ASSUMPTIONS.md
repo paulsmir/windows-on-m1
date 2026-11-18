@@ -36,7 +36,7 @@ the audio line has run on hardware. "Sheet" means the first sheet that settles t
 ## Windows / ACX / KMDF (H1-H3)
 | # | Assumption | Basis | Settled by |
 |---|---|---|---|
-| W1 | ACX asks for exactly 2 RT packets of at most 256 KiB (anything else is refused) | ACX docs give the callback, not the count | H1/H2 (stream opens) |
+| W1 | ~~ACX asks for exactly 2 RT packets of at most 256 KiB (anything else is refused)~~ **Contradicted by the documentation (2026-11-18): PacketCount is 1 (timer-driven) or 2 (event-driven)**; the 0.1.12.5 driver refuses 1. EXP2739: 55 stream creates, 0 ALLOC, 0 FREE, 55 CLEANUP - consistent with PacketCount 1 refused (not proven: AcxRtStreamCreate failure leaves the same counts) | MS Learn EVT_ACX_STREAM_ALLOCATE_RTPACKETS; H2_EXP2739_ANALYSIS.md | next package: StreamSteps receipt (PacketCount, status) |
 | W2 | ACX restores streams after D0Entry through callbacks the model accepts in any power state | MS Learn: streams are "moved to their previous state"; which callbacks is undocumented | H3 |
 | W3 | Whether ACX pauses or releases streams before D0Exit | undocumented; the model is safe for both | H3 (ModelEvents) |
 | W4 | EvtDeviceD0EntryPostInterruptsEnabled runs on every D0 entry | not stated on its page | H1 (first entry), H3 (resume) |
