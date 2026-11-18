@@ -92,11 +92,16 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # digital-volume source is SsAmpPlan (SpAmpDvcReg).
         self.assertNotRegex(glue, r"TAS2770_REG|Tas2770Plan|PLAY_CFG2|dvc_lock_floor")
         self.assertIn("SsAmpPlan(&Ctx->Spk, A, &plan)", glue)
-        # Platform prerequisites not present yet: every hardware executor fails closed.
-        for fn in ("static NTSTATUS SdzRequest", "static NTSTATUS AmpRun", "static NTSTATUS LinkAction"):
+        # Platform prerequisites not present yet (P1 amp bus, P3 speaker link): those executors fail
+        # closed.  P2 exists: SDZ requests go to the guard page through the protocol only.
+        for fn in ("static NTSTATUS AmpRun", "static NTSTATUS LinkAction"):
             body = glue[glue.index(fn):]
             body = body[:body.index("\n}\n")]
             self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
+        sdz = glue[glue.index("static NTSTATUS SdzRequest"):]
+        sdz = sdz[:sdz.index("\n}\n")]
+        self.assertIn("SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs)", sdz)
+        self.assertNotRegex(sdz, r"REGISTER|Mem\[")
         # A failed SDZ bring-up drops SDZ before reporting.
         rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_RENEW:")]
         self.assertIn("(VOID)SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u);", rel_exec)
@@ -122,6 +127,74 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertLess(sub.index("SsElapse("), sub.index("AaSpkEvent("))
         self.assertIn("SsLimitEvent(&Ctx->Spk)", sub)
         self.assertEqual(code.count("SsLeaseMs(&Ctx->Spk, A, Now)"), 2)
+
+    def test_sdz_guard_page_glue(self):
+        # P2 guest side (SPEAKER_STAGE3 4.7b): the guard page is touched only by speaker.c's two
+        # accessors, aligned 32-bit, inside the page and the mapped length, all ones when unmapped
+        # (= page lost: fail closed); the protocol (speaker_sdz_page.c) is the only caller.
+        glue = SPEAKER_GLUE.read_text()
+        code = re.sub(r"/\*.*?\*/", "", glue, flags=re.S)
+        self.assertEqual(code.count("Mem[AA_MMIO_SDZ_GUARD]"), 2)
+        self.assertNotRegex(code, r"REGISTER_U(LONG64|SHORT|CHAR)|REGISTER_BUFFER|RtlCopyMemory|memcpy")
+        rd = code[code.index("static uint32_t PageRead"):]
+        rd = rd[:rd.index("\n}\n")]
+        self.assertIn("READ_REGISTER_ULONG((volatile ULONG *)(m->Virtual + Offset))", rd)
+        self.assertIn("return SDZP_DROPPED;", rd)
+        wr = code[code.index("static void PageWrite"):]
+        wr = wr[:wr.index("\n}\n")]
+        self.assertIn("WRITE_REGISTER_ULONG((volatile ULONG *)(m->Virtual + Offset), Value)", wr)
+        for body in (rd, wr):
+            self.assertIn("!m->Virtual || (Offset & 3u) || Offset >= SDZP_PAGE_BYTES || (SIZE_T)Offset + 4u > m->Length", body)
+        self.assertEqual(code.count("READ_REGISTER_ULONG(") + code.count("WRITE_REGISTER_ULONG("), 2)
+        # Attach right after SsPrepare (no page range = no page: every RELEASE refused, receipt says so);
+        # detach with the resources.
+        prep = code[code.index("VOID AaSpeakerPrepare"):code.index("VOID AaSpeakerTimer")]
+        self.assertLess(prep.index("SsPrepare("), prep.index("SdzpAttach(&Ctx->Spk.page"))
+        self.assertIn("Ctx->Mem[AA_MMIO_SDZ_GUARD].Virtual ? &Ctx->SpkPageIo : NULL", prep)
+        ev = code[code.index("VOID AaSpeakerEvent"):code.index("VOID AaSpeakerPrepare")]
+        self.assertLess(ev.index("SubmitLocked(Ctx, ev);"), ev.index("SdzpDetach(&Ctx->Spk.page)"))
+        self.assertIn("Kind == AA_SE_RELEASE_HW", ev)
+        # L7 minimal mode: ask only while the speaker model is off (no amp access exists then);
+        # the receipt at PrepareHardware and at every live publication of the jack poll.
+        self.assertIn("SdzpProbe(&Ctx->Spk.page, on != 1u, &Ctx->SpkProbe)", prep)
+        self.assertIn("AaSpeakerGuardReceipt(Ctx);", prep)
+        rcpt = code[code.index("VOID AaSpeakerGuardReceipt"):]
+        rcpt = rcpt[:rcpt.index("\n}\n")]
+        self.assertIn('L"SdzGuardRcpt"', rcpt)
+        self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", rcpt)
+        self.assertLess(rcpt.index("WdfWaitLockAcquire(Ctx->SpkLock"), rcpt.index("SdzpReceipt("))
+        self.assertLess(rcpt.index("SdzpReceipt("), rcpt.index("WdfWaitLockRelease(Ctx->SpkLock"))
+        hp = (WIN / "src" / "headphone.c").read_text()
+        live = hp[hp.index("if (++ctx->LiveTick % 2u == 0) {"):hp.index("WdfWaitLockAcquire(ctx->JackLock")]
+        self.assertIn("#ifdef AA_SPEAKER_PROTECTION\n        AaSpeakerGuardReceipt(ctx);\n#endif", live)
+        # retries come from the protection timer, after the protection tick mirror, before TICK
+        timer = code[code.index("VOID AaSpeakerTimer"):code.index("NTSTATUS AaSpeakerCreate")]
+        self.assertLess(timer.index("SsTick("), timer.index("SsSdzRetryEvent(&ctx->Spk)"))
+        self.assertLess(timer.index("SsSdzRetryEvent(&ctx->Spk)"), timer.index("SubmitLocked(ctx, tick)"))
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        for field in ("struct sdzp_io SpkPageIo;", "struct sdzp_probe SpkProbe;", "ULONG SpkRcptPublishes;",
+                      "VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx);"):
+            self.assertIn(field, hdr)
+            self.assertNotIn(field, without_speaker_blocks(hdr))
+
+    def test_sdz_guard_receipt_decoder_matches_struct(self):
+        # d0-receipt-decode.ps1 prints SdzGuardRcpt field by field in struct sdzp_rcpt order.
+        hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_sdz_page.h").read_text()
+        body = hdr[hdr.index("struct sdzp_rcpt {") + len("struct sdzp_rcpt {"):]
+        body = re.sub(r"/\*.*?\*/", "", body[:body.index("};")], flags=re.S)
+        fields = []
+        for decl in re.findall(r"uint32_t ([^;]+);", body):
+            for name in decl.split(","):
+                fields.append(name.strip())
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        listed = re.search(r"\$SdzFields = @\(([^)]*)\)", ps, re.S).group(1)
+        self.assertEqual(re.findall(r"'([^']+)'", listed), fields)
+        sizes = dict(re.findall(r"(SDZP_\w+) = (\d+)", re.search(r"\$SdzSizes = @\{([^}]*)\}", ps).group(1)))
+        defines = dict(re.findall(r"#define (SDZP_QUIESCE_REASONS|SDZP_CPUS) (\d+)u", hdr))
+        defines["SDZP_R_SLOTS"] = re.search(r"SDZP_R_SLOTS = (\d+)", hdr).group(1)
+        self.assertEqual(sizes, defines)
+        self.assertIn("$p.SdzGuardRcpt", ps)
+        self.assertIn("#define SDZP_RCPT_VERSION 1u", hdr)
 
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
