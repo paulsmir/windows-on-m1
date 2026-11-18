@@ -2003,7 +2003,10 @@ BOOLEAN AdmissionMemoryPoolReserveEx(_In_opt_ ADMISSION_CONTEXT *Context,
                                      ULONGLONG Bytes, BOOLEAN MustComplete);
 /* R1: TRUE while the demand pool runs with the emergency reserve configured
  * (Wom1PoolMustCompleteReserve not 0); the KMD then publishes
- * AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE. */
+ * AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE. D2: this is the ONE
+ * condition for both the reserve and its publication (EmergencyTarget != 0,
+ * written only by the pool start); a build without the pool has the FALSE
+ * definition below. */
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN AdmissionMemoryPoolMustCompleteReserve(_In_opt_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -2048,6 +2051,17 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AdmissionPagingReceiptsStart(_In_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionPagingReceiptsStop(_In_ ADMISSION_CONTEXT *Context);
+#endif
+#if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* R1 D2: no publisher, no reserve. The demand pool, and with it the
+ * emergency reserve, is compiled only into the GPUVA G3 build
+ * (pool_windows.c); every other build holds no reserve and so publishes no
+ * AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE. */
+static __inline BOOLEAN AdmissionMemoryPoolMustCompleteReserve(
+    ADMISSION_CONTEXT *Context) {
+  UNREFERENCED_PARAMETER(Context);
+  return FALSE;
+}
 #endif
 _IRQL_requires_(PASSIVE_LEVEL)
 void AdmissionFlushSourceAddressReceipt(_In_ ADMISSION_CONTEXT *Context);

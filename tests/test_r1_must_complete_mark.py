@@ -99,6 +99,51 @@ PUBLISH = """    if (AdmissionMemoryPoolMustCompleteReserve(context))
       info->Features |= AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE;"""
 
 
+D2_HARNESS = r"""
+#include <assert.h>
+#include <stddef.h>
+#include "apple_agx_win32_device_info.h"
+typedef unsigned char BOOLEAN;
+#define TRUE 1
+#define FALSE 0
+#define _Use_decl_annotations_
+#define _In_opt_
+#define UNREFERENCED_PARAMETER(P) (void)(P)
+typedef struct { struct { unsigned long long EmergencyTarget; } Slabs; } ADMISSION_POOL_RUNTIME;
+typedef struct { void *PoolDemand; } ADMISSION_CONTEXT;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+static int locks;
+static void *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *c) {
+  if (c == NULL || c->PoolDemand == NULL) return NULL;
+  ++locks; return c->PoolDemand;
+}
+static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *c) { (void)c; --locks; }
+@@POOL@@
+#endif
+@@STUB@@
+static unsigned publish(ADMISSION_CONTEXT *context) {
+  struct { unsigned Features; } value = { 0u }, *info = &value;
+@@PUBLISH@@
+  return info->Features;
+}
+int main(void) {
+  ADMISSION_POOL_RUNTIME pool = { { 32ULL } };   /* reserve configured */
+  ADMISSION_CONTEXT context = { &pool }, none = { NULL };
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* the build with the pool: reserve <=> feature */
+  assert(publish(&context) == AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE);
+  pool.Slabs.EmergencyTarget = 0ULL;             /* Wom1PoolMustCompleteReserve=0 */
+  assert(publish(&context) == 0u);
+  assert(publish(&none) == 0u && locks == 0);    /* pool not started */
+#else
+  /* the build without the pool: no reserve can exist, nothing is published */
+  assert(publish(&context) == 0u && publish(&none) == 0u);
+#endif
+  return 0;
+}
+"""
+
+
 def block(text, start):
     begin = text.index(start)
     return text[begin:text.index('\n}\n', begin) + 3]
@@ -175,6 +220,68 @@ class MustCompleteMark(unittest.TestCase):
         # know (existing rule): mixing it with this KMD needs the switch at 0
         screen = (AGX / 'mesa/winsys/agx_win32_screen.c').read_text()
         self.assertIn('(Info->Features & ~AGX_WIN32_DEVICE_FEATURES_KNOWN) != 0u', screen)
+
+    def test_no_publisher_no_reserve_one_build_condition(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        D2 (cross-review of R1): a build or configuration that never publishes
+        AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE must never hold the
+        64 MiB reserve, and the other way round. One condition decides both:
+        the pool's EmergencyTarget, which exists only in the build that has
+        the pool (APPLE_AGX_GPUVA_G3_QUALIFICATION) and is 0 under
+        Wom1PoolMustCompleteReserve=0. The publication carries no build
+        condition of its own; without the pool the same call is FALSE.
+        Behavioural part: the extracted pool function, the extracted non-pool
+        definition and the extracted publication lines run on the host for
+        both builds; pool_windows.c is preprocessed for both builds.
+        Source-contract (wiring) part: where those lines sit in lifecycle.c
+        and that nothing else assigns the target. Not a Windows build.
+        """
+        import re
+        render = AGX / 'render-admission'
+        pool = (render / 'src/pool_windows.c').read_text()
+        header = (render / 'include/render_admission.h').read_text()
+        lifecycle = (render / 'src/lifecycle.c').read_text()
+        # wiring: the publication is not under a preprocessor condition
+        before = lifecycle[:lifecycle.index(PUBLISH)]
+        depth = len(re.findall(r'^#if', before, re.M)) - len(re.findall(r'^#endif', before, re.M))
+        self.assertEqual(depth, 0)
+        # wiring: one writer of the target in the driver, the pool start
+        writers = [str(path.relative_to(AGX)) for path in sorted(AGX.rglob('*.[ch]'))
+                   if '/tests/' not in str(path)
+                   and re.search(r'EmergencyTarget\s*=[^=]', path.read_text(errors='replace'))]
+        self.assertEqual(writers, ['render-admission/src/pool_windows.c'])
+        marker = '#if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n/* R1 D2:'
+        self.assertEqual(header.count(marker), 1)
+        stub = header[header.index(marker):]
+        stub = stub[:stub.index('#endif\n') + 7]
+        published = block(pool, '_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolMustCompleteReserve(')
+        harness = D2_HARNESS.replace('@@POOL@@', published).replace('@@STUB@@', stub) \
+                            .replace('@@PUBLISH@@', PUBLISH)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'd2.c').write_text(harness)
+            (tmp / 'render_admission.h').write_text('')
+            (tmp / 'apple_agx_g3_tvb.h').write_text('')
+            for define in ([], ['-DAPPLE_AGX_GPUVA_G3_QUALIFICATION=1']):
+                exe = tmp / 'd2'
+                built = subprocess.run(
+                    ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', *define,
+                     '-I', str(AGX / 'shared/include'), str(tmp / 'd2.c'), '-o', str(exe)],
+                    capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                ran = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                # the pool translation unit itself, for this build
+                unit = subprocess.run(
+                    ['clang', '-E', '-P', *define, '-I', str(tmp),
+                     str(render / 'src/pool_windows.c')], capture_output=True, text=True)
+                self.assertEqual(unit.returncode, 0, unit.stderr)
+                if define:
+                    self.assertIn('EmergencyTarget', unit.stdout)
+                    self.assertIn('AdmissionPoolSlabEmergencyRefill', unit.stdout)
+                else:
+                    self.assertEqual(unit.stdout.strip(), '')
 
     def test_private_data_layout_is_the_same_for_every_umd_flavour(self):
         """ARM64, x64 and WOW64 x86 UMDs and the ARM64 KMD share the struct."""
