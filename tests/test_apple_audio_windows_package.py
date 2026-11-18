@@ -296,10 +296,54 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertNotIn(".Bytes, words)", ad)
         circ = (WIN / "src" / "circuit.c").read_text()
         self.assertIn("AaRtChunkBytes(PacketCount, PacketSize, AA_FRAME_BYTES", circ)
-        self.assertIn("AaRtPositionFrames(done, StrmOf(Stream)->ChunkBytes, AA_FRAME_BYTES)", circ)
+        # 0.1.12.10: the position is the residue position over the chunk (AaRtPositionBytes), in frames.
+        self.assertIn("AaRtPositionBytes(&S->PosState, S->CompletedPackets, S->ChunkBytes, AA_RT_RING_PACKETS", ad)
+        self.assertIn("frames = bytes / AA_FRAME_BYTES;", ad)
         self.assertNotIn("Packets[0].Bytes / AA_FRAME_BYTES", circ)
         dart = (WIN / "src" / "dart.c").read_text()
         self.assertIn("AaRtIovaOffset(Dir, Index,", dart)
+
+    def test_residue_position_and_receipts(self):
+        # 0.1.12.10 (browser stutter, 26.67 ms chunk steps): the presentation position comes from the ADMAC residue,
+        # read ring/residue/ring/residue under StreamLock with the QPC at the read; the completion QPC is the ISR's.
+        ad = (WIN / "src" / "admac.c").read_text()
+        circ = (WIN / "src" / "circuit.c").read_text()
+        hp = (WIN / "src" / "headphone.c").read_text()
+        drv = (WIN / "src" / "driver.c").read_text()
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        pos = ad[ad.index("VOID AaAdmacPosition("):]
+        pos = pos[:pos.index("\n}\n")]
+        reads = [pos.index(x) for x in (
+            "r.ring1 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch)))",
+            "r.res1 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_RESIDUE(ch)))",
+            "r.ring2 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch)))",
+            "r.res2 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_RESIDUE(ch)))",
+            "now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart")]
+        self.assertEqual(reads, sorted(reads))
+        get = circ[circ.index("static NTSTATUS AaEvtGetPresentationPosition("):]
+        get = get[:get.index("\n}\n")]
+        self.assertIn("WdfSpinLockAcquire(dev->StreamLock);", get)
+        self.assertIn("AaAdmacPosition(dev, StrmOf(Stream), PositionInBlocks, QpcPosition);", get)
+        self.assertNotIn("AaRtPositionFrames", get)
+        # ISR stamps the completion; the DPC uses it for LastCompletionQpc and the packet notification.
+        ack = ad[ad.index("static BOOLEAN AdAck("):]
+        ack = ack[:ack.index("\n}\n")]
+        self.assertIn("InterlockedExchange64(&S->IsrQpc, KeQueryPerformanceCounter(NULL).QuadPart)", ack)
+        self.assertIn("S->LastCompletionQpc = stamp;", ad)
+        self.assertIn("AcxRtStreamNotifyPacketComplete(S->Stream, S->CompletedPackets - 1, stamp)", ad)
+        # Reset with the packet numbering (Prepare), restart hold at every Run before the DMA starts.
+        self.assertIn("AaPosReset(&Ctx->Strm[Dir]);", hp)
+        self.assertLess(hp.index("AaPosOnRun(Ctx, s);"), hp.index("status = AaAdmacStart(Ctx, s);"))
+        # Receipts: PosRcptTx/Rx copied under the lock, written with StreamRcpt; stale probes read only.
+        self.assertIn('L"PosRcptTx"', drv)
+        self.assertIn('L"PosRcptRx"', drv)
+        self.assertIn("RtlCopyMemory(pos, &Ctx->Strm[Dir].Pos, sizeof(*pos));", drv)
+        stale = ad[ad.index("static VOID AdStaleProbe("):]
+        stale = stale[:stale.index("\n}\n")]
+        self.assertNotRegex(stale, r"w\[[01]\]\s*=[^=]")
+        for f in ("ZeroAdvance", "MaxStepFrames", "MaxGapUs", "PathCount[5]", "MaxIsrToDpcUs", "StaleChunks",
+                  "PerSec[AA_POS_SECONDS_N]", "Ring[AA_POS_RING_N]"):
+            self.assertIn(f, hdr)
 
     def test_dart_ownership_fails_closed(self):
         dart = (WIN / "src" / "dart.c").read_text()

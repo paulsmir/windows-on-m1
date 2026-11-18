@@ -1046,6 +1046,110 @@ static void TestRtRing(void)
     CHECK(AaRtPacketStartQpc(777u, 3840u, fb, 0, 10000000u) == 777u);
 }
 
+/* Residue-based RT position (EXP2743 browser stutter: 26.67 ms chunk steps). */
+static void TestRtResiduePosition(void)
+{
+    const uint32_t ck = 10240u; /* 1280 frames, the shared-engine chunk */
+    struct aa_rt_pos_state st;
+    struct aa_rt_pos_regs r;
+    uint32_t path = 99u, i;
+    uint64_t p;
+
+    /* Ring occupancy (Linux admac_ring_noccupied_slots): slots, wrap, FULL/EMPTY, undecodable. */
+    CHECK(AaAdmacRingOccupied(AA_ADMAC_RING_EMPTY) == 0);
+    CHECK(AaAdmacRingOccupied(AA_ADMAC_RING_FULL | 0x22u) == 4);
+    CHECK(AaAdmacRingOccupied(0x02u) == 2);                 /* wr 2, rd 0 */
+    CHECK(AaAdmacRingOccupied(0x30u) == 1);                 /* wr 0, rd 3: slot wrap */
+    CHECK(AaAdmacRingOccupied(0x11u) == -1);                /* equal slots, no flag */
+    CHECK(AaAdmacRingOccupied(0x300u) == -1);               /* equal slots, both flags */
+
+    /* Within the current descriptor: nothing pending, residue counts down. */
+    AaRtPosReset(&st);
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY;
+    r.res1 = r.res2 = ck; /* just loaded */
+    CHECK(AaRtPositionBytes(&st, 10, ck, 2, &r, &path) == 10ull * ck && path == AA_RT_POS_RESIDUE);
+    r.res1 = r.res2 = 5120u;
+    CHECK(AaRtPositionBytes(&st, 10, ck, 2, &r, &path) == 10ull * ck + 5120u && path == AA_RT_POS_RESIDUE);
+    r.res1 = 8u; r.res2 = 8u;
+    CHECK(AaRtPositionBytes(&st, 10, ck, 2, &r, &path) == 11ull * ck - 8u);
+
+    /* A completion not yet drained by the DPC (one report pending): the next descriptor is current. */
+    r.ring1 = r.ring2 = 0x01u; /* wr 1, rd 0 */
+    r.res1 = r.res2 = 4000u;
+    CHECK(AaRtPositionBytes(&st, 10, ck, 2, &r, &path) == 12ull * ck - 4000u && path == AA_RT_POS_RESIDUE);
+    /* The DPC drains it: same position from completed 11 and an empty ring. */
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY;
+    r.res1 = r.res2 = 3000u;
+    CHECK(AaRtPositionBytes(&st, 11, ck, 2, &r, &path) == 12ull * ck - 3000u && path == AA_RT_POS_RESIDUE);
+
+    /* Race rule: residue went up between the reads -> a descriptor loaded in between; ring1 + 1 pending. */
+    AaRtPosReset(&st);
+    r.ring1 = AA_ADMAC_RING_EMPTY; r.res1 = 16u;   /* end of descriptor 20 */
+    r.ring2 = 0x01u; r.res2 = ck - 64u;            /* descriptor 21 started, its report pending */
+    CHECK(AaRtPositionBytes(&st, 20, ck, 2, &r, &path) == 21ull * ck + 64u && path == AA_RT_POS_RESIDUE);
+    /* ring2 still shows the report as not yet posted: the +1 from the residue rise keeps the position right. */
+    AaRtPosReset(&st);
+    r.ring1 = AA_ADMAC_RING_EMPTY; r.res1 = 16u; r.ring2 = AA_ADMAC_RING_EMPTY; r.res2 = ck - 32u;
+    CHECK(AaRtPositionBytes(&st, 20, ck, 2, &r, &path) == 21ull * ck + 32u && path == AA_RT_POS_RESIDUE);
+
+    /* Range: residue above the chunk; position beyond the pushed descriptors; undecodable ring. */
+    AaRtPosReset(&st);
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY; r.res1 = r.res2 = ck + 4u;
+    CHECK(AaRtPositionBytes(&st, 5, ck, 2, &r, &path) == 5ull * ck && path == AA_RT_POS_REJ_RANGE);
+    r.ring1 = r.ring2 = 0x02u; r.res1 = r.res2 = 100u; /* 2 pending + current = 3 > in_flight 2 */
+    CHECK(AaRtPositionBytes(&st, 5, ck, 2, &r, &path) == 5ull * ck && path == AA_RT_POS_REJ_RANGE);
+    r.ring1 = r.ring2 = 0x11u; r.res1 = r.res2 = 100u;
+    CHECK(AaRtPositionBytes(&st, 5, ck, 2, &r, &path) == 5ull * ck && path == AA_RT_POS_REJ_RANGE);
+    CHECK(st.rejects == 3 && st.back == 0 && !st.disabled);
+
+    /* A residue read that goes backwards (wrong semantics, e.g. counting up): rejected, clamped to the last. */
+    AaRtPosReset(&st);
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY; r.res1 = r.res2 = 1000u;
+    p = AaRtPositionBytes(&st, 7, ck, 2, &r, &path);
+    CHECK(p == 8ull * ck - 1000u && path == AA_RT_POS_RESIDUE);
+    r.res1 = r.res2 = 2000u;
+    CHECK(AaRtPositionBytes(&st, 7, ck, 2, &r, &path) == p && path == AA_RT_POS_REJ_BACK && st.back == 1);
+
+    /* Fallback: AA_RT_POS_REJECT_LIMIT rejects disable the residue path; chunk steps after, never below the last. */
+    for (i = st.rejects; i < AA_RT_POS_REJECT_LIMIT; i++)
+        (void)AaRtPositionBytes(&st, 7, ck, 2, &r, &path);
+    CHECK(st.disabled && st.rejects == AA_RT_POS_REJECT_LIMIT);
+    r.res1 = r.res2 = 10u; /* a good value is no longer used */
+    CHECK(AaRtPositionBytes(&st, 7, ck, 2, &r, &path) == p && path == AA_RT_POS_CHUNK);
+    CHECK(AaRtPositionBytes(&st, 9, ck, 2, &r, &path) == 9ull * ck && path == AA_RT_POS_CHUNK);
+    AaRtPosReset(&st);
+    CHECK(!st.disabled && st.last_bytes == 0 && st.rejects == 0);
+
+    /* No registers (stopped): chunk step, still clamped to the last residue position. */
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY; r.res1 = r.res2 = 100u;
+    p = AaRtPositionBytes(&st, 3, ck, 2, &r, &path);
+    CHECK(AaRtPositionBytes(&st, 3, ck, 2, NULL, &path) == p && path == AA_RT_POS_CHUNK);
+    CHECK(AaRtPositionBytes(&st, 5, ck, 2, NULL, &path) == 5ull * ck);
+
+    /* Pause -> Run restarts the DMA at the chunk boundary: held (not rejected) until the residue passes. */
+    AaRtPosReset(&st);
+    r.res1 = r.res2 = 4000u;
+    p = AaRtPositionBytes(&st, 3, ck, 2, &r, &path);          /* 4 ck - 4000 */
+    AaRtPosRestart(&st);
+    r.res1 = r.res2 = ck;                                     /* descriptor 3 reloaded from its start */
+    CHECK(AaRtPositionBytes(&st, 3, ck, 2, &r, &path) == p && path == AA_RT_POS_HOLD && st.rejects == 0);
+    r.res1 = r.res2 = 3000u;
+    CHECK(AaRtPositionBytes(&st, 3, ck, 2, &r, &path) == 4ull * ck - 3000u && path == AA_RT_POS_RESIDUE);
+    r.res1 = r.res2 = 3500u;                                  /* hold ended: backwards is a reject again */
+    CHECK(AaRtPositionBytes(&st, 3, ck, 2, &r, &path) == 4ull * ck - 3000u && path == AA_RT_POS_REJ_BACK);
+
+    /* Large linear counts: no overflow, monotonic across many chunks of a cyclic 2-chunk buffer. */
+    AaRtPosReset(&st);
+    r.ring1 = r.ring2 = AA_ADMAC_RING_EMPTY;
+    for (i = 0; i < 64u; i++) {
+        uint64_t c = (1ull << 40) + i;
+        r.res1 = r.res2 = ck - (i * 97u) % ck;
+        p = AaRtPositionBytes(&st, c, ck, 2, &r, &path);
+        CHECK(path == AA_RT_POS_RESIDUE && p == (c + 1u) * ck - r.res2);
+    }
+    CHECK(AaRtPositionBytes(NULL, 4, ck, 2, &r, &path) == 4ull * ck && path == AA_RT_POS_CHUNK);
+}
+
 static void TestLinkSharingPlans(void)
 {
     struct aa_plan plan;
@@ -1345,6 +1449,7 @@ int main(void)
     TestHeadsetCapturePlans();
     TestHeadsetTypeDetect();
     TestRtRing();
+    TestRtResiduePosition();
     TestLinkSharingPlans();
     TestHearingSafety();
     TestStreamDerivations();

@@ -637,12 +637,13 @@ static NTSTATUS AaEvtGetCurrentPacket(ACXSTREAM Stream, PULONG CurrentPacket)
 static NTSTATUS AaEvtGetPresentationPosition(ACXSTREAM Stream, PULONGLONG PositionInBlocks,
                                              PULONGLONG QpcPosition)
 {
-    ULONGLONG done, qpc;
+    PAA_DEVICE_CONTEXT dev = AaGetStreamContext(Stream)->Dev;
 
-    Snap(Stream, &done, &qpc);
-    /* Frames of the ACX packet size, not of the 16 KiB-rounded buffer. */
-    *PositionInBlocks = AaRtPositionFrames(done, StrmOf(Stream)->ChunkBytes, AA_FRAME_BYTES); /* DMA chunks completed */
-    *QpcPosition = qpc;
+    /* 0.1.12.10: the DMA's own progress (channel residue, Linux method), not whole chunks (EXP2743 browser
+     * stutter: 26.67 ms steps against the engine's 10 ms period).  Fallback to the chunk step is counted. */
+    WdfSpinLockAcquire(dev->StreamLock);
+    AaAdmacPosition(dev, StrmOf(Stream), PositionInBlocks, QpcPosition);
+    WdfSpinLockRelease(dev->StreamLock);
     return STATUS_SUCCESS;
 }
 

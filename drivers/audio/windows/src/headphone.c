@@ -273,6 +273,7 @@ static NTSTATUS HwStart(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir)
     WdfSpinLockAcquire(Ctx->StreamLock);
     InterlockedExchange(&s->ErrPending, 0);
     s->Faulted = FALSE;
+    AaPosOnRun(Ctx, s); /* before the DMA starts: RunQpc, hold until the residue passes the last position */
     status = AaAdmacStart(Ctx, s);
     s->Running = NT_SUCCESS(status);
     WdfSpinLockRelease(Ctx->StreamLock);
@@ -474,8 +475,11 @@ NTSTATUS AaModelSubmit(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_model_event Kin
     }
     if (Kind == AA_ME_PREPARE && Ctx->Model.d[Dir].fsm.acx == AA_ACX_STOP) {
         /* Packet numbering restarts only here (Stop -> Pause), never on Pause -> Run. */
+        WdfSpinLockAcquire(Ctx->StreamLock);
         Ctx->Strm[Dir].CompletedPackets = 0;
         Ctx->Strm[Dir].LastCompletionQpc = 0;
+        AaPosReset(&Ctx->Strm[Dir]); /* position state + PosRcpt restart with the packet numbering */
+        WdfSpinLockRelease(Ctx->StreamLock);
     }
     status = ModelEventLocked(Ctx, Kind, Dir, Id);
     if (status != STATUS_INVALID_DEVICE_STATE && status != STATUS_DEVICE_BUSY && (ULONG)Kind < AA_ME_COUNT)

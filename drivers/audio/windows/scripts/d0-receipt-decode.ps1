@@ -68,6 +68,38 @@ foreach ($n in 'StreamRcptTx', 'StreamRcptRx') {
             ' allocStatus=0x' + [BitConverter]::ToUInt32($b, 200).ToString('x8') + ' flags=0x' + [BitConverter]::ToUInt32($b, 204).ToString('x')
     }
 }
+# 0.1.12.10 position / DMA timing receipt (AA_POS_RECEIPT, 1252 bytes): 25 ULONGs (Version Queries ZeroAdvance
+# MaxStepFrames MaxGapUs PathCount[5] Rejects Back Disabled Completions MinIntervalUs MaxIntervalUs MaxIsrToDpcUs
+# MultiPerDpc CurSec StaleChunks StaleProbes ZeroEqualProbes StaleLastBitmap StaleLastCompletion RingNext),
+# PerSec USHORT[64] at 100, Ring[64] x 16 bytes at 228 (TUs Frames Residue Completed:u16 Ring:u8 Path:u8).
+$paths = 'res','chunk','rejRange','rejBack','hold'
+foreach ($n in 'PosRcptTx', 'PosRcptRx') {
+    $b = $p.$n
+    if (-not $b -or $b.Length -lt 1252) { $n + ' none'; continue }
+    $h = 0..24 | ForEach-Object { [BitConverter]::ToUInt32($b, 4 * $_) }
+    $n + ' v' + $h[0] + ' queries=' + $h[1] + ' zeroAdvance=' + $h[2] + ' maxStepFrames=' + $h[3] + ' maxGapUs=' + $h[4] +
+        ' paths res/chunk/rejRange/rejBack/hold=' + ($h[5..9] -join '/') + ' rejects=' + $h[10] + ' back=' + $h[11] +
+        ' disabled=' + $h[12]
+    '  completions=' + $h[13] + ' intervalUs min/max=' + $h[14] + '/' + $h[15] + ' maxIsrToDpcUs=' + $h[16] +
+        ' multiPerDpc=' + $h[17] + ' stale chunks=' + $h[19] + ' probes=' + $h[20] + ' zeroEqual=' + $h[21] +
+        ' lastBitmap=0x' + $h[22].ToString('x4') + ' lastAt=' + $h[23]
+    $cur = $h[18]; $first = [Math]::Max(0, [int64]$cur - 63)
+    $ps = for ($s = $first; $s -le $cur; $s++) { [BitConverter]::ToUInt16($b, 100 + 2 * ($s % 64)) }
+    '  perSec from s' + $first + ': ' + ($ps -join ' ')
+    $cnt = [Math]::Min(64, $h[24]); $start = $h[24] - $cnt; $prevT = $null; $prevF = $null; $rows = @()
+    for ($k = $start; $k -lt $h[24]; $k++) {
+        $o = 228 + 16 * ($k % 64)
+        $t = [BitConverter]::ToUInt32($b, $o); $f = [BitConverter]::ToUInt32($b, $o + 4)
+        $r = [BitConverter]::ToUInt32($b, $o + 8); $c = [BitConverter]::ToUInt16($b, $o + 12)
+        $rg = $b[$o + 14]; $pa = $b[$o + 15]
+        $dt = if ($null -ne $prevT) { $t - $prevT } else { 0 }; $df = if ($null -ne $prevF) { $f - $prevF } else { 0 }
+        $rows += ('    t=' + $t + 'us dt=' + $dt + ' frames=' + $f + ' d=' + $df + ' res=' + $r + ' done=' + $c +
+                  ' ring=0x' + $rg.ToString('x2') + ' ' + $(if ($pa -lt 5) { $paths[$pa] } else { $pa }))
+        $prevT = $t; $prevF = $f
+    }
+    '  last ' + $cnt + ' queries:'
+    $rows
+}
 $j = $p.JackRcpt
 if ($j) {
     $w = 0..5 | ForEach-Object { [BitConverter]::ToUInt32($j, 4 * $_) }

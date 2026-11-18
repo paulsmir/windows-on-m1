@@ -114,6 +114,49 @@ typedef struct _AA_JACK_RECEIPT {
     ULONG Forced;           /* ForceJackPlugged read as 1 at PrepareHardware (diagnostic) */
 } AA_JACK_RECEIPT;
 
+/*
+ * Position / DMA timing receipt (0.1.12.10, browser stutter after EXP2743-2745): PosRcptTx / PosRcptRx under the
+ * service Parameters key, written with StreamRcpt.  No decision reads it.
+ */
+#define AA_POS_RING_N 64u
+#define AA_POS_SECONDS_N 64u
+#define AA_STALE_PROBES 16u
+typedef struct _AA_POS_SAMPLE {
+    ULONG TUs;          /* query time, microseconds since the first Run after Prepare */
+    ULONG Frames;       /* reported PositionInBlocks (low 32 bits) */
+    ULONG Residue;      /* RESIDUE second read (bytes left in the current descriptor); 0 without a register read */
+    USHORT Completed;   /* CompletedPackets (drained DMA chunks), low 16 bits */
+    UCHAR Ring;         /* REPORT_RING second read: bits 1:0 write slot, 2 EMPTY, 3 FULL, 5:4 read slot, 6 ERR */
+    UCHAR Path;         /* enum aa_rt_pos_path */
+} AA_POS_SAMPLE;
+typedef struct _AA_POS_RECEIPT {
+    ULONG Version;          /* 1 */
+    ULONG Queries;          /* GetPresentationPosition calls */
+    ULONG ZeroAdvance;      /* queries while running that returned the same frames as the previous one */
+    ULONG MaxStepFrames;    /* largest advance between two queries while running */
+    ULONG MaxGapUs;         /* largest time between two queries while running */
+    ULONG PathCount[5];     /* per enum aa_rt_pos_path */
+    ULONG Rejects;          /* aa_rt_pos_state.rejects (range + back) */
+    ULONG Back;             /* aa_rt_pos_state.back */
+    ULONG Disabled;         /* 1: residue path disabled for this stream (AA_RT_POS_REJECT_LIMIT) */
+    ULONG Completions;      /* DMA chunk completions since Prepare */
+    ULONG MinIntervalUs;    /* between completions, ISR QPC (0xffffffff = none yet) */
+    ULONG MaxIntervalUs;
+    ULONG MaxIsrToDpcUs;    /* ISR QPC -> DPC drain */
+    ULONG MultiPerDpc;      /* completions drained after the first in one DPC (late DPC) */
+    ULONG CurSec;           /* seconds since the first Run of the last completion; PerSec[CurSec % 64] */
+    ULONG StaleChunks;      /* render: fetched chunks in which a probe equals the previous lap, non-zero */
+    ULONG StaleProbes;      /* probes counted in StaleChunks */
+    ULONG ZeroEqualProbes;  /* probes equal to the previous lap and zero (silence: ambiguous) */
+    ULONG StaleLastBitmap;  /* probe bitmap of the last stale chunk (bit j = probe j at chunk offset j/16) */
+    ULONG StaleLastCompletion; /* Completions value of the last stale chunk */
+    ULONG RingNext;         /* samples written into Ring (next index = RingNext % 64) */
+    USHORT PerSec[AA_POS_SECONDS_N]; /* completions per second, ring by second */
+    AA_POS_SAMPLE Ring[AA_POS_RING_N];
+} AA_POS_RECEIPT;
+C_ASSERT(sizeof(AA_POS_SAMPLE) == 16);
+C_ASSERT(sizeof(AA_POS_RECEIPT) == 1252); /* d0-receipt-decode.ps1 offsets */
+
 typedef struct _AA_STREAM_STATE {
     enum aa_rt_dir Dir;
     ULONG AdmacChannel;       /* machine table */
@@ -134,8 +177,19 @@ typedef struct _AA_STREAM_STATE {
     BOOLEAN Faulted;          /* DPC saw an ADMAC error and stopped the data; consumed by TakeFault */
     volatile LONG ErrPending; /* ISR -> DPC: CHAN_INTSTATUS error bits */
     ULONG AdmacErrors;        /* receipt: AdmacErrTx / AdmacErrRx */
-    ULONGLONG LastCompletionQpc;
+    ULONGLONG LastCompletionQpc;  /* ISR QPC of the last drained completion (0.1.12.10; was the DPC time) */
     ACXSTREAM Stream;
+    /* 0.1.12.10: residue position (StreamLock) and its receipt. */
+    volatile LONG64 IsrQpc;       /* QPC at the last DESC_DONE seen by the ISR */
+    struct aa_rt_pos_state PosState;
+    ULONGLONG RunQpc;             /* first Run after Prepare (0 = not yet) */
+    ULONGLONG LastPosQpc;         /* QPC at which the last reported position was valid */
+    ULONGLONG LastQueryQpc;
+    ULONGLONG LastFrames;
+    ULONGLONG PrevIsrQpc;         /* ISR QPC of the previous completion (interval) */
+    ULONG StaleSaved[AA_RT_RING_PACKETS][AA_STALE_PROBES][2]; /* render probes at the previous lap */
+    BOOLEAN StaleValid[AA_RT_RING_PACKETS];
+    AA_POS_RECEIPT Pos;
 } AA_STREAM_STATE;
 
 /* One polled I2C transfer as seen by the controller (D0 diagnostics). */
@@ -197,6 +251,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFWORKITEM FaultWork;    /* passive follow-up of an ADMAC error (mute + receipt) */
     WDFWORKITEM CleanupWork;  /* passive stream teardown when cleanup ran above PASSIVE_LEVEL */
     ULONG SampleRate;         /* link rate while LinkUsers != 0 */
+    ULONGLONG QpcHz;          /* KeQueryPerformanceCounter frequency (DeviceAdd) */
 
     /* Stream state, one stream per direction. */
     WDFSPINLOCK StreamLock;
@@ -260,6 +315,11 @@ NTSTATUS AaI2cReadReg(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Addr, _In_ UCHAR R
 /* admac.c */
 NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S);
 VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S);
+/* 0.1.12.10 residue position (StreamLock held). */
+VOID AaPosReset(_Inout_ AA_STREAM_STATE *S);
+VOID AaPosOnRun(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S);
+VOID AaAdmacPosition(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S, _Out_ PULONGLONG Frames,
+                     _Out_ PULONGLONG Qpc);
 EVT_WDF_INTERRUPT_ISR AaAdmacIsr;
 EVT_WDF_INTERRUPT_DPC AaAdmacDpc;
 

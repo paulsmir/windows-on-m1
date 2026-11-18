@@ -88,9 +88,192 @@ static BOOLEAN AdAck(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
     if (!cause)
         return FALSE;
     WRITE_REGISTER_ULONG(AdReg(Ctx, reg), cause);
+    if (cause & AA_ADMAC_STATUS_DESC_DONE) /* completion time as close to the hardware as possible (0.1.12.10) */
+        InterlockedExchange64(&S->IsrQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     if (cause & AA_ADMAC_STATUS_ERR)
         InterlockedOr(&S->ErrPending, (LONG)AA_ADMAC_STATUS_ERR); /* handled in the DPC */
     return TRUE;
+}
+
+static ULONG AdUs(PAA_DEVICE_CONTEXT Ctx, ULONGLONG Ticks)
+{
+    ULONGLONG us;
+
+    if (!Ctx->QpcHz)
+        return 0;
+    us = Ticks * 1000000ull / Ctx->QpcHz;
+    return us > 0xffffffffull ? 0xffffffffu : (ULONG)us;
+}
+
+VOID AaPosReset(_Inout_ AA_STREAM_STATE *S)
+{
+    AaRtPosReset(&S->PosState);
+    RtlZeroMemory(&S->Pos, sizeof(S->Pos));
+    S->Pos.Version = 1;
+    S->Pos.MinIntervalUs = 0xffffffffu;
+    S->RunQpc = 0;
+    S->LastPosQpc = 0;
+    S->LastQueryQpc = 0;
+    S->LastFrames = 0;
+    S->PrevIsrQpc = 0;
+    InterlockedExchange64(&S->IsrQpc, 0);
+    RtlZeroMemory(S->StaleValid, sizeof(S->StaleValid));
+}
+
+VOID AaPosOnRun(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    if (!S->RunQpc)
+        S->RunQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    AaRtPosRestart(&S->PosState); /* the DMA restarts at the chunk boundary CompletedPackets */
+}
+
+static UCHAR AdRingByte(ULONG Ring)
+{
+    return (UCHAR)((Ring & 0x33u) | ((Ring >> 6) & 0x0cu) | ((Ring >> 4) & 0x40u));
+}
+
+/*
+ * EvtAcxStreamGetPresentationPosition (StreamLock held, DISPATCH_LEVEL).  Residue position as Linux
+ * admac_cyclic_read_residue (AaRtPositionBytes: race rule, range, monotonic clamp, counted fallback to the
+ * chunk-step position of 0.1.12.7).  QPC: the read time for a residue position, the ISR time of the completion
+ * for a chunk-step position, the previous one for a held position.
+ */
+VOID AaAdmacPosition(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S, _Out_ PULONGLONG Frames,
+                     _Out_ PULONGLONG Qpc)
+{
+    struct aa_rt_pos_regs r = {0};
+    BOOLEAN hw = S->Running && Ctx->Mem[AA_MMIO_ADMAC].Virtual && S->ChunkBytes;
+    AA_POS_RECEIPT *p = &S->Pos;
+    AA_POS_SAMPLE *e;
+    ULONGLONG now, bytes, frames, base = S->CompletedPackets * S->ChunkBytes;
+    uint32_t path = AA_RT_POS_CHUNK;
+
+    if (hw) {
+        ULONG ch = S->AdmacChannel;
+        r.ring1 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch)));
+        r.res1 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_RESIDUE(ch)));
+        r.ring2 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch)));
+        r.res2 = READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_RESIDUE(ch)));
+    }
+    now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    bytes = AaRtPositionBytes(&S->PosState, S->CompletedPackets, S->ChunkBytes, AA_RT_RING_PACKETS, hw ? &r : NULL,
+                              &path);
+    frames = bytes / AA_FRAME_BYTES;
+    if (path == AA_RT_POS_RESIDUE)
+        S->LastPosQpc = now;
+    else if (bytes == base && S->LastCompletionQpc)
+        S->LastPosQpc = S->LastCompletionQpc;
+    if (!S->LastPosQpc)
+        S->LastPosQpc = now;
+    *Frames = frames;
+    *Qpc = S->LastPosQpc;
+
+    p->Queries++;
+    if (path < RTL_NUMBER_OF(p->PathCount))
+        p->PathCount[path]++;
+    p->Rejects = S->PosState.rejects;
+    p->Back = S->PosState.back;
+    p->Disabled = S->PosState.disabled;
+    if (hw && S->LastQueryQpc) {
+        ULONG gap = AdUs(Ctx, now - S->LastQueryQpc);
+        if (frames == S->LastFrames)
+            p->ZeroAdvance++;
+        else if (frames > S->LastFrames && frames - S->LastFrames > p->MaxStepFrames)
+            p->MaxStepFrames = (ULONG)min(frames - S->LastFrames, 0xffffffffull);
+        if (gap > p->MaxGapUs)
+            p->MaxGapUs = gap;
+    }
+    S->LastQueryQpc = hw ? now : 0;
+    S->LastFrames = frames;
+    e = &p->Ring[p->RingNext % AA_POS_RING_N];
+    p->RingNext++;
+    e->TUs = (S->RunQpc && now >= S->RunQpc) ? AdUs(Ctx, now - S->RunQpc) : 0;
+    e->Frames = (ULONG)frames;
+    e->Residue = r.res2;
+    e->Completed = (USHORT)S->CompletedPackets;
+    e->Ring = AdRingByte(r.ring2);
+    e->Path = (UCHAR)path;
+}
+
+/*
+ * Render: has the chunk just fetched the same data as one lap earlier (the engine did not write it in time)?
+ * 16 probe frames compared with the copy kept at the previous completion of the same ring slot.  Reads only.
+ * Not meaningful for content periodic with the lap (e.g. a 1 kHz tone in a 960-frame exclusive ring).
+ */
+static VOID AdStaleProbe(AA_STREAM_STATE *S, ULONG Slot)
+{
+    uint32_t buf = 0, off = 0;
+    ULONG j, step, bitmap = 0, stale = 0, zero = 0;
+    PUCHAR va;
+
+    if (S->Dir != AA_RT_RENDER || Slot >= AA_RT_RING_PACKETS || !S->ChunkBytes)
+        return;
+    AaRtDescriptor(S->AcxPackets, Slot, S->PacketBytes, S->ChunkBytes, &buf, &off);
+    if (buf >= AA_RT_PACKETS || !S->Packets[buf].Va || (SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes)
+        return;
+    step = (S->ChunkBytes / AA_STALE_PROBES) & ~(AA_FRAME_BYTES - 1u);
+    if (step < AA_FRAME_BYTES)
+        return;
+    va = (PUCHAR)S->Packets[buf].Va + off;
+    for (j = 0; j < AA_STALE_PROBES; j++) {
+        volatile ULONG *w = (volatile ULONG *)(va + (SIZE_T)j * step);
+        ULONG a = w[0], b = w[1];
+        if (S->StaleValid[Slot] && a == S->StaleSaved[Slot][j][0] && b == S->StaleSaved[Slot][j][1]) {
+            if (a | b) {
+                stale++;
+                bitmap |= 1u << j;
+            } else {
+                zero++;
+            }
+        }
+        S->StaleSaved[Slot][j][0] = a;
+        S->StaleSaved[Slot][j][1] = b;
+    }
+    S->StaleValid[Slot] = TRUE;
+    S->Pos.ZeroEqualProbes += zero;
+    if (stale) {
+        S->Pos.StaleChunks++;
+        S->Pos.StaleProbes += stale;
+        S->Pos.StaleLastBitmap = bitmap;
+        S->Pos.StaleLastCompletion = S->Pos.Completions;
+    }
+}
+
+/* One drained completion: timing receipt (ISR QPC), per-second counts. */
+static ULONGLONG AdCompletionTiming(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULONG InDpc, ULONGLONG DpcQpc)
+{
+    AA_POS_RECEIPT *p = &S->Pos;
+    ULONGLONG isr = (ULONGLONG)InterlockedCompareExchange64(&S->IsrQpc, 0, 0);
+    ULONGLONG stamp = (isr && isr <= DpcQpc) ? isr : DpcQpc;
+
+    p->Completions++;
+    if (InDpc) {
+        p->MultiPerDpc++;
+    } else {
+        ULONG lat = AdUs(Ctx, DpcQpc - stamp);
+        if (lat > p->MaxIsrToDpcUs)
+            p->MaxIsrToDpcUs = lat;
+    }
+    if (S->PrevIsrQpc && stamp > S->PrevIsrQpc) {
+        ULONG iv = AdUs(Ctx, stamp - S->PrevIsrQpc);
+        if (iv < p->MinIntervalUs)
+            p->MinIntervalUs = iv;
+        if (iv > p->MaxIntervalUs)
+            p->MaxIntervalUs = iv;
+    }
+    S->PrevIsrQpc = stamp;
+    if (S->RunQpc && stamp >= S->RunQpc && Ctx->QpcHz) {
+        ULONGLONG sec = (stamp - S->RunQpc) / Ctx->QpcHz, k;
+        if (sec > p->CurSec) {
+            for (k = (ULONGLONG)p->CurSec + 1u; k <= sec && k <= (ULONGLONG)p->CurSec + AA_POS_SECONDS_N; k++)
+                p->PerSec[k % AA_POS_SECONDS_N] = 0;
+            p->CurSec = (ULONG)min(sec, 0xffffffffull);
+        }
+        if (sec == p->CurSec && p->PerSec[sec % AA_POS_SECONDS_N] < 0xffffu)
+            p->PerSec[sec % AA_POS_SECONDS_N]++;
+    }
+    return stamp;
 }
 
 BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -137,22 +320,26 @@ static BOOLEAN AdFault(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
 static VOID AdDrain(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
 {
     ULONG ch = S->AdmacChannel;
-    LARGE_INTEGER qpc;
+    ULONG n = 0;
+    ULONGLONG dpc;
 
     if (!S->Running)
         return;
+    dpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     while (!(READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_RING(ch))) & AA_ADMAC_RING_EMPTY)) {
         ULONG i, packet = AaRtPacketIndex(S->CompletedPackets);
+        ULONGLONG stamp;
         for (i = 0; i < 4; i++)
             (VOID)READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_READ(ch)));
+        AdStaleProbe(S, packet); /* render: before the slot is re-queued */
         S->CompletedPackets++;
-        qpc = KeQueryPerformanceCounter(NULL);
-        S->LastCompletionQpc = (ULONGLONG)qpc.QuadPart;
+        stamp = AdCompletionTiming(Ctx, S, n++, dpc);
+        S->LastCompletionQpc = stamp; /* ISR time (0.1.12.10; was the DPC time) */
         (VOID)AdPushDescriptor(Ctx, S, packet);
         /* Packet events only for event-driven streams (two ACX packets = the two ring descriptors); a
          * timer-driven stream (one packet, EXP2739) is driven by GetPresentationPosition, no events. */
         if (S->Stream && S->AcxPackets == AA_RT_PACKETS)
-            AcxRtStreamNotifyPacketComplete(S->Stream, S->CompletedPackets - 1, (ULONGLONG)qpc.QuadPart);
+            AcxRtStreamNotifyPacketComplete(S->Stream, S->CompletedPackets - 1, stamp);
     }
     if (READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(ch))) & AA_ADMAC_RING_ERR)
         WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_RING(ch)), AA_ADMAC_RING_ERR);

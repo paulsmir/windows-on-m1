@@ -54,6 +54,14 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     ctx->CodecPage = 0xff;
     AaModelInit(&ctx->Model);
     ctx->VolumeDbX100 = -2000; /* level request; the machine ceiling caps it (hp_max_db) */
+    {
+        LARGE_INTEGER hz;
+        ULONG d;
+        (VOID)KeQueryPerformanceCounter(&hz);
+        ctx->QpcHz = (ULONGLONG)hz.QuadPart;
+        for (d = 0; d < AA_RT_DIRS; d++)
+            AaPosReset(&ctx->Strm[d]);
+    }
 
     AA_ADD_STEP(12, WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->I2cLock));
     AA_ADD_STEP(13, WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StreamLock));
@@ -141,6 +149,9 @@ VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
 {
     DECLARE_CONST_UNICODE_STRING(vTx, L"StreamRcptTx");
     DECLARE_CONST_UNICODE_STRING(vRx, L"StreamRcptRx");
+    DECLARE_CONST_UNICODE_STRING(vPosTx, L"PosRcptTx");
+    DECLARE_CONST_UNICODE_STRING(vPosRx, L"PosRcptRx");
+    AA_POS_RECEIPT *pos;
     WDFKEY key;
 
     if ((ULONG)Dir >= AA_RT_DIRS || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -149,6 +160,14 @@ VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
         return;
     (VOID)WdfRegistryAssignValue(key, Dir == AA_RT_RENDER ? &vTx : &vRx, REG_BINARY, sizeof(AA_STREAM_RECEIPT),
                                  &Ctx->Strm[Dir].Rcpt);
+    pos = (AA_POS_RECEIPT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pos), AA_POOL_TAG);
+    if (pos) {
+        WdfSpinLockAcquire(Ctx->StreamLock); /* the DPC and the position callback update it */
+        RtlCopyMemory(pos, &Ctx->Strm[Dir].Pos, sizeof(*pos));
+        WdfSpinLockRelease(Ctx->StreamLock);
+        (VOID)WdfRegistryAssignValue(key, Dir == AA_RT_RENDER ? &vPosTx : &vPosRx, REG_BINARY, sizeof(*pos), pos);
+        ExFreePoolWithTag(pos, AA_POOL_TAG);
+    }
     WdfRegistryClose(key);
 }
 
