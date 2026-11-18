@@ -2698,9 +2698,17 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, hw, Ctx->HostTrapUsed == 1 ? 1u : 0u,
                                   BcmTraceMs(Ctx)))
                 BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
-            else if (InterlockedExchange(&Ctx->IoctlFaultPending, 0) &&
-                     bcm_fwhealth_fault(&Ctx->FwHealth, Ctx->IoctlFaultSource, BcmTraceMs(Ctx)))
-                BcmFwDeadEnter(Device, Ctx);      /* 0.1.68.0: ioctl time-outs, same planner */
+            else if (InterlockedExchange(&Ctx->IoctlFaultPending, 0)) {
+                /* 0.1.68.0: ioctl time-outs, same planner.  0.1.68.1 (architect, review F2):
+                 * report-only by default - counted (IoctlFaultDue) and recorded; the fault is
+                 * raised only with Parameters IoctlTimeoutFault 1, until R1 has measured the
+                 * restart path it leads into */
+                InterlockedIncrement(&Ctx->IoctlFaultDue);
+                InterlockedExchange(&Ctx->IoctlFaultDueSource, (LONG)Ctx->IoctlFaultSource);
+                if (BcmParamDword(WdfDeviceGetDriver(Device), L"IoctlTimeoutFault", 1) == 1 &&
+                    bcm_fwhealth_fault(&Ctx->FwHealth, Ctx->IoctlFaultSource, BcmTraceMs(Ctx)))
+                    BcmFwDeadEnter(Device, Ctx);
+            }
         }
         BcmWriteReceipt(Device, L"FwDeadBells", (ULONG)InterlockedCompareExchange(&Ctx->FwDeadBells, 0, 0));
     }
@@ -2708,6 +2716,8 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"IoctlTimeouts", (ULONG)InterlockedCompareExchange(&Ctx->IoctlTimeouts, 0, 0));   /* 0.1.68.0 */
     BcmWriteReceipt(Device, L"IoctlTimeoutRun", Ctx->IoctlTimeoutRun);
     BcmWriteReceipt(Device, L"InjectedTimeouts", (ULONG)InterlockedCompareExchange(&Ctx->InjectedTimeouts, 0, 0));
+    BcmWriteReceipt(Device, L"IoctlFaultDue", (ULONG)InterlockedCompareExchange(&Ctx->IoctlFaultDue, 0, 0));   /* 0.1.68.1 */
+    BcmWriteReceipt(Device, L"IoctlFaultDueSource", (ULONG)InterlockedCompareExchange(&Ctx->IoctlFaultDueSource, 0, 0));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
     BcmWriteReceipt(Device, L"LiveTxStatus", status);
     BcmWriteReceipt(Device, L"LiveRxCmplt", (ULONG)InterlockedCompareExchange(&Ctx->RxCmplt, 0, 0));

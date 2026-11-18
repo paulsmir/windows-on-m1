@@ -1260,6 +1260,12 @@ class W5Connect(unittest.TestCase):
         dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
         self.assertIn("BCM_RCV_E_FAULT_IOCTL", dead)
         self.assertIn("bcm_fwhealth_fault(&Ctx->FwHealth, Ctx->IoctlFaultSource, BcmTraceMs(Ctx))", BUS)
+        # 0.1.68.1 (review F2): report-only by default - the fault needs IoctlTimeoutFault 1
+        gate = BUS[BUS.index("InterlockedIncrement(&Ctx->IoctlFaultDue);"):]
+        gate = gate[:gate.index("BcmFwDeadEnter(Device, Ctx);") + 30]
+        self.assertLess(gate.index('BcmParamDword(WdfDeviceGetDriver(Device), L"IoctlTimeoutFault", 1) == 1'),
+                        gate.index("bcm_fwhealth_fault("))
+        self.assertIn('L"IoctlFaultDue"', BUS)
         self.assertIn("ctx->ResetIf.InterfaceDereference(ctx->ResetIf.Context);", BUS)
         self.assertIn('WlanReadVar(device, L"FaultInjectIoctlTimeout", 10)', MP)
 

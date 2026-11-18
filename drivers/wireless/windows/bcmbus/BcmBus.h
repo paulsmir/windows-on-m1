@@ -244,6 +244,7 @@ typedef struct BCM_BUS {
     bcm_rcv Rcv;                          /* per-start recovery machine (bcm_rcv_event) */
     uint32_t IoctlTimeoutRun;             /* ioctls are serialized on the worker */
     volatile LONG IoctlTimeouts, IoctlFaultPending, InjectIoctl, InjectedTimeouts;
+    volatile LONG IoctlFaultDue, IoctlFaultDueSource;   /* 0.1.68.1: report-only count (key IoctlTimeoutFault 1 acts) */
     ULONG IoctlFaultSource;
     BOOLEAN BusValid;
     WDFINTERRUPT Interrupt;

@@ -3277,7 +3277,8 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
         {
             /* 0.1.68.0 (WIFI-RESET-CONTRACT R1, bench): device key FaultInjectIoctlTimeout N
              * (1..10) = the next N ioctls are treated as timed out; 3 in a row are a firmware
-             * fault through the normal planner (FwTrapReportOnly / budget / RecoverStopReset) */
+             * fault through the normal planner (FwTrapReportOnly / budget / RecoverStopReset).
+             * 0.1.68.1: acts only with Parameters IoctlTimeoutFault 1 (else IoctlFaultDue only) */
             ULONG n = WlanReadVar(device, L"FaultInjectIoctlTimeout", 10);
             if (n) {
                 BcmWriteReceipt(device, L"FaultInjectIoctlTimeout", 0);
