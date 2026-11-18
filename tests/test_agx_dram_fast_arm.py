@@ -80,6 +80,29 @@ class DramFastArm(unittest.TestCase):
         self.assertEqual(held("\n".join([SLOW_TR3, pol_fast.replace("dram_fast=1", "dram_fast=0"), SLOW_TR3, pol_slow]), "slow"), "MIXED")
         self.assertEqual(held("\n".join([FAST_TR22, pol_fast]), "fast"), "INSUFFICIENT")
 
+    def test_one_long_window_is_a_valid_arm_when_it_lies_inside_the_load(self):
+        # EXP2722 shape: a pegged P cluster gives one line of ~110 s for the whole arm.
+        long_fast = "@1210000 TTY> HV: CPPC dt_ms=110000 rd=4 E wr=0 want=0..0 tr=0 ps=5 | P wr=4 want=2988..2988 tr=0 ps=12 | dram_fast=1"
+        rows = m.parse_stamped(long_fast)
+        self.assertEqual(rows, [(1210000, 110000, 0, 12, 1)])
+        # load (spinner) from 1,095,000; arm 1,105,000..1,215,000: window 1,100,000..1,210,000 is inside the load
+        kept, cover = m.select_by_window(rows, 1095000, 1105000, 1215000)
+        self.assertEqual(len(kept), 1)
+        self.assertAlmostEqual(cover, 105000 / 110000)
+        self.assertEqual(m.classify(kept, min_lines=1)["verdict"], "FAST")
+        # the same line is not evidence when its window starts before the load did
+        kept, cover = m.select_by_window(rows, 1101000, 1105000, 1215000)
+        self.assertEqual((kept, cover), ([], 0.0))
+        # a line printed after the arm ended, and an unstamped line, never count
+        self.assertEqual(m.select_by_window(rows, 1095000, 1105000, 1209999)[0], [])
+        self.assertEqual(m.select_by_window(m.parse_stamped(FAST_TR0), 0, 0, 10**15)[0], [])
+
+    def test_window_mode_reports_low_coverage_as_insufficient(self):
+        short = "@1120000 TTY> HV: CPPC dt_ms=10000 rd=4 E wr=0 want=0..0 tr=0 ps=5 | P wr=4 want=2988..2988 tr=0 ps=12 | dram_fast=1"
+        kept, cover = m.select_by_window(m.parse_stamped(short), 1095000, 1105000, 1215000)
+        self.assertEqual(len(kept), 1)
+        self.assertLess(cover, 0.8)
+
 
 if __name__ == "__main__":
     unittest.main()

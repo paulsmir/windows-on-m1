@@ -1,5 +1,9 @@
 # DRAMFAST-1: preregistration (offline, 2026-11-18; no hardware run ordered)
 
+RESULT (EXP2722, blocks B and D only): hypothesis REJECTED for GravityMark - the P arms were slower, the
+control arms were not slow-only. Analysis and the bound on the lever: shared note `gpu-dramfast1-analysis.md`;
+ranking updated in GPU-PARITY-LEVERS-20261118.md section 5.
+
 Class D (measurement). One boot, bench standard unchanged: m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34 + package
 pkg/next 04fe217c2 (`.local/experiments/BENCH-M1N1.json`). No driver, firmware, m1n1, Mu or guest-setting
 change. Experiment id: assigned by the bench owner at launch.
@@ -86,6 +90,12 @@ Arm validity, per arm (rule corrected after the bench owner's review of 446d8088
   4-7 are the P cluster): during the 40 s P spinner the fingerprint must show the high frequency on processors
   4-7 and not on 0-3. If it does not, the spinner affinity and `--p-first-core` are changed together, and the
   pre-check is repeated before any block.
+- After EXP2722 (2026-11-18): (1) the pre-check runs with the real workload - one short GravityMark run
+  without and one with the spinner - and reports the CPPC print cadence and the P-fast share of the control
+  run; the spinner-alone check showed neither that a pegged cluster prints one line per arm nor that the
+  control arms are not slow-only. (2) Long windows: the probe stamps each CPPC line with the host receive time
+  (`@<epoch_ms> `) and the tool is called with `--load-start-ms --arm-start-ms --arm-end-ms`; a line counts
+  when its window lies inside the load, and the counted windows must cover 80 % of the arm.
 - Bench facts: one wrapper .ps1 per arm type (the task wrapper forwards no arguments); the probe binary is the
   EXP2393 one by its recorded hash.
 

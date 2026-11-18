@@ -141,3 +141,18 @@ foreground and _CPC scale for CS placement.
 | Cost of N4c tracking and its allowed-pair rate | one shadow boot of v4 (no K1) |
 | What a macOS reference for Counter-Strike is | a decision, not a measurement: the HL1 engine is a 32-bit Windows OpenGL title here; a native macOS build cannot run on macOS 15 (my reading, not verified on the machine). Options: accept "no reference, track against our own unparked figure 56.7", or pick a different cross-platform OpenGL/Direct3D title for the second parity benchmark |
 | Idle-power cost of unparked P cores / of DRAM fast held under GPU load | SMC power receipts (PSTR) over a 10-minute settled idle and a GM run, both policies; needs the AppleSmc receipts of the power line |
+
+## 5. Update after DRAMFAST-1 (EXP2722, 2026-11-18)
+
+- Lever 1 (DRAM fast) is bounded, not confirmed: a scene-matched split of the four non-spinner arms gives
+  +0.7 % +- 0.5 % for seconds with the P cluster fast; holding DRAM fast for a whole run is worth at most about
+  1.3 % in the PERF window and 0.3 % in a FULL run (best estimate 0.5 % / 0.1 %). The spinner arms were slower
+  (-3 / -11 % PERF, -25 % FULL) with the cause not separated from the occupation of processor 7. The premise
+  "P cores parked in every GPU run" was wrong for these runs (P-fast share 9..46 % PERF, 85 % FULL).
+  Step 2 (m1n1 policy op) is not launched. The gather-probe rows were not run and stay untested.
+- Ranking now: (1) firmware queue depth / hand-over gaps, <= 0.8 ms; (2) cross-frame lead, 0.27..0.35 ms;
+  (3) DRAM held fast, <= 1.3 %; (4) constant-buffer loads in flight, <= 0.13 ms; (5) R5 store elision,
+  <= 0.15 ms. Together about 8 % of a 16 % gap: the compute ratio 1.12..1.14 (1.29 ms) has no owner.
+- New observation to follow: occupying one P core costs GravityMark 3..25 %, an E core nothing - thread
+  placement under CPU contention (arms P4 / P7 / E1 ordered at the bench).
+Details: shared note `gpu-dramfast1-analysis.md`.

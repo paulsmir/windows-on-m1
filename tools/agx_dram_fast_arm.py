@@ -37,6 +37,16 @@ Verdict:
 --fingerprint: fp2-sample.ps1 output ("FP hh:mm:ss \\processor information(0,N)\\
 processor frequency MHZ"); P cores are N >= --p-first-core.
 
+Long windows (DRAMFAST-1, EXP2722): with the P cluster pegged Windows hardly touches
+the CPPC registers, so m1n1 prints rarely - one line of 107..194 s for a whole arm -
+and "at least two lines after the boundary line" can never be met. When the probe
+stamps each line with the host's receive time ("@<epoch_ms> " before the line) and
+passes --load-start-ms / --arm-start-ms / --arm-end-ms, lines are assigned by their
+window [T - dt_ms, T]: a line counts when its window lies inside the time the arm's
+condition was in force ([load start, arm end]; for a 0 arm load start = arm start),
+and the arm is INSUFFICIENT unless the counted windows cover at least --min-coverage
+of [arm start, arm end].  --skip-first and --min-lines are ignored in that mode.
+
 usage: agx_dram_fast_arm.py TAG m1n1-cppc.txt [--skip-first] [--fingerprint F]
 Exit status 0 always; the verdict is in the DRAM_ARM line.
 """
@@ -44,6 +54,7 @@ import argparse
 import re
 import sys
 
+STAMP = re.compile(r"@(\d+)\s")
 LINE = re.compile(
     r"HV: CPPC dt_ms=(\d+) .*?\| P [^|]*?\btr=(\d+) ps=(\d+) \| dram_fast=([01])\s*$")
 POLICY = re.compile(r"HV: CPPC dram policy=(\d) dram_fast=([01])\s*$")
@@ -59,6 +70,32 @@ def parse(text):
         if m:
             rows.append(tuple(int(m.group(i)) for i in (1, 2, 3, 4)))
     return rows
+
+
+def parse_stamped(text):
+    """-> [(t_ms or None, dt_ms, p_tr, p_ps, dram_fast)]; t_ms from an "@<epoch_ms> " stamp."""
+    rows = []
+    for raw in text.splitlines():
+        raw = raw.rstrip("\r")
+        m = LINE.search(raw)
+        if not m:
+            continue
+        t = STAMP.search(raw[:m.start()])
+        rows.append((int(t.group(1)) if t else None,) + tuple(int(m.group(i)) for i in (1, 2, 3, 4)))
+    return rows
+
+
+def select_by_window(rows, load_start_ms, arm_start_ms, arm_end_ms):
+    """Lines whose whole window lies in [load start, arm end], and the share of
+    [arm start, arm end] their windows cover.  Unstamped lines never count."""
+    kept, covered = [], 0
+    for t, dt, tr, ps, fast in rows:
+        if t is None or t - dt < load_start_ms or t > arm_end_ms:
+            continue
+        kept.append((dt, tr, ps, fast))
+        covered += max(0, min(t, arm_end_ms) - max(t - dt, arm_start_ms))
+    span = arm_end_ms - arm_start_ms
+    return kept, (covered / span if span > 0 else 0.0)
 
 
 def parse_held(text):
@@ -141,6 +178,10 @@ def main(argv=None):
     ap.add_argument("--max-fast-share", type=float, default=0.10)
     ap.add_argument("--min-fast-share", type=float, default=0.90)
     ap.add_argument("--held", choices=("fast", "slow"))
+    ap.add_argument("--load-start-ms", type=int)
+    ap.add_argument("--arm-start-ms", type=int)
+    ap.add_argument("--arm-end-ms", type=int)
+    ap.add_argument("--min-coverage", type=float, default=0.8)
     a = ap.parse_args(argv)
     share = None
     if a.fingerprint:
@@ -154,6 +195,18 @@ def main(argv=None):
         print("DRAM_ARM %s lines=%d window_ms=%d held=%s verdict=%s" % (
             a.tag, len(used), sum(x[0] for x in used), a.held,
             classify_held(rows, a.held, a.skip_first, a.min_lines)))
+        return 0
+    if a.arm_start_ms is not None and a.arm_end_ms is not None:
+        load = a.load_start_ms if a.load_start_ms is not None else a.arm_start_ms
+        with open(a.path, "rb") as f:
+            kept, cover = select_by_window(parse_stamped(f.read().decode("ascii", "ignore")),
+                                           load, a.arm_start_ms, a.arm_end_ms)
+        r = classify(kept, a.min_ps, False, 1, share, a.max_fast_share, a.min_fast_share)
+        if cover < a.min_coverage:
+            r["verdict"] = "INSUFFICIENT"
+        print("DRAM_ARM %s lines=%d window_ms=%d p_tr=%d p_ps=%s..%s coverage=%.2f fast_sample_share=%s verdict=%s" % (
+            a.tag, r["lines"], r["window_ms"], r["p_tr"], r["p_ps_min"], r["p_ps_max"], cover,
+            "na" if share is None else "%.3f" % share, r["verdict"]))
         return 0
     with open(a.path, "rb") as f:
         r = classify(parse(f.read().decode("ascii", "ignore")), a.min_ps, a.skip_first,
