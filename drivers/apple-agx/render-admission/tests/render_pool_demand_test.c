@@ -768,7 +768,7 @@ static void test_refuse_drill_is_one_shot(void)
     AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
     assert(store.Clears == 1u && store.Value == 0u);
     assert(AdmissionPoolDrillPending(&drill) == 0x00020003u);
-    assert(AdmissionPoolDrillReceiptPending(&drill) == 0x00020003ULL);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == (0x00020003ULL | (1ULL << 40))); /* C2: 1 arm */
     /* second pool start (next boot, driver restart): reads 0, arms nothing */
     memset(&drill, 0, sizeof(drill));
     AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
@@ -793,9 +793,77 @@ static void test_refuse_drill_is_one_shot(void)
     store.Value = 0x01000001u; store.FailClear = 0;
     AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
     assert(store.Clears == 3u && store.Value == 0u);
-    assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == (1ULL << 40)); /* consumed: one arm */
     AdmissionPoolDrillArmOnce(0, 1u, drill_store_clear, &store);
     assert(store.Clears == 3u && AdmissionPoolDrillReceiptPending(0) == 0ULL);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C2 (run-time arm): every drill arm needed an adapter restart, which gave
+ * the next device instance a much smaller segment. The pool's periodic
+ * worker now consumes the value into a fresh drill outside the pool lock
+ * (exactly the start path) and adopts it under the lock only while no drill
+ * is pending. Arms counts consumed values and, like Refusals, is never reset
+ * by a later arm, so the bench sees an arm without a restart (receipt
+ * DrillPending bits 40-63); a failed clear arms nothing and sets bit 32;
+ * a value read while a drill is pending is never adopted. */
+static void test_refuse_drill_rearms_at_run_time(void)
+{
+    struct drill_store store = { 0x00000002u, 0, 0u };
+    ADMISSION_POOL_DRILL drill, fresh;
+    memset(&drill, 0, sizeof(drill));
+    memset(&fresh, 0, sizeof(fresh));
+    drill_seen_at_clear = &fresh;
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    assert(fresh.Arms == 1u && store.Value == 0u && store.Clears == 1u);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
+    assert(drill.Arms == 1u && AdmissionPoolDrillPending(&drill) == 2u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == (2ULL | (1ULL << 40)));
+    /* pending: a value consumed meanwhile is not adopted (the worker does
+     * not even read while a drill is pending) */
+    store.Value = 0x00010000u;
+    memset(&fresh, 0, sizeof(fresh));
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 0);
+    assert(AdmissionPoolDrillPending(&drill) == 2u && drill.Arms == 1u);
+    /* used up; the refusals the pool counted survive the next arm */
+    assert(AdmissionPoolDrillTake(&drill, 0) && AdmissionPoolDrillTake(&drill, 0));
+    drill.Refusals = 2u;
+    store.Value = 0x00010000u;
+    memset(&fresh, 0, sizeof(fresh));
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
+    assert(drill.Arms == 2u && drill.Refusals == 2u && AdmissionPoolDrillPending(&drill) == 0x10000u);
+    /* ArmOnce on a used-up drill keeps both cumulative counts as well */
+    assert(AdmissionPoolDrillTake(&drill, 1) == ADMISSION_POOL_DRILL_FLOOR);
+    store.Value = 3u;
+    drill_seen_at_clear = &drill;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    assert(drill.Arms == 3u && drill.Refusals == 2u && AdmissionPoolDrillPending(&drill) == 3u);
+    while (AdmissionPoolDrillTake(&drill, 0)) {}
+    /* nothing stored: nothing changes */
+    memset(&fresh, 0, sizeof(fresh));
+    drill_seen_at_clear = &fresh;
+    AdmissionPoolDrillArmOnce(&fresh, 0u, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 0 && drill.Arms == 3u);
+    /* a failed clear arms nothing and says so; the counts stay */
+    store.Value = 5u; store.FailClear = 1;
+    memset(&fresh, 0, sizeof(fresh));
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1);
+    assert(AdmissionPoolDrillPending(&drill) == 0u && drill.ClearFailed && drill.Arms == 3u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) ==
+           (ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED | (3ULL << 40)));
+    /* the next good wake consumes it and clears the mark */
+    store.FailClear = 0;
+    memset(&fresh, 0, sizeof(fresh));
+    AdmissionPoolDrillArmOnce(&fresh, store.Value, drill_store_clear, &store);
+    assert(AdmissionPoolDrillAdopt(&drill, &fresh) == 1 && store.Value == 0u);
+    assert(!drill.ClearFailed && drill.Arms == 4u && AdmissionPoolDrillPending(&drill) == 5u);
+    /* the receipt carries Arms modulo 2^24 */
+    drill.Arms = 0x1000001u;
+    assert((AdmissionPoolDrillReceiptPending(&drill) >> 40) == 1u);
+    assert(AdmissionPoolDrillAdopt(0, &fresh) == 0 && AdmissionPoolDrillAdopt(&drill, 0) == 0);
 }
 
 int main(void)
@@ -803,6 +871,7 @@ int main(void)
     test_low_memory_span();
     test_refuse_drill_decode_and_counting();
     test_refuse_drill_is_one_shot();
+    test_refuse_drill_rearms_at_run_time();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

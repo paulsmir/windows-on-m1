@@ -53,6 +53,7 @@ typedef struct {
     ULONGLONG MustCompleteReservations; /* R1 receipt v17 */
     ADMISSION_POOL_LOW_SPAN LowSpan;    /* R1 measurement */
     ADMISSION_POOL_DRILL Drill;         /* R1 Wom1PoolRefuseDrill */
+    BOOLEAN ReclaimWake;                /* C2: a wake the reclaim asked for */
 } ADMISSION_POOL_RUNTIME;
 struct _ADMISSION_CONTEXT { ADMISSION_POOL_RUNTIME *PoolDemand; int PoolLeaks; };
 static ADMISSION_POOL_RUNTIME pool;
@@ -125,6 +126,22 @@ __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
 BOOLEAN AdmissionMemoryPoolReserveEx(ADMISSION_CONTEXT *, ULONGLONG, BOOLEAN);
+/* C2: the device key behind AdmissionPoolRefuseDrillStart (Windows-only
+ * registry I/O, pinned by the source-contract tests): one value, a clear that
+ * can fail, and the rule that it is never touched under the pool lock. */
+static unsigned reg_drill, reg_fail_clear, reg_reads, before_poll_allocations;
+static int reg_clear(void *opaque) {
+    (void)opaque;
+    assert(!locked);
+    if (reg_fail_clear) return 0;
+    reg_drill = 0;
+    return 1;
+}
+static void AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *ctx, ADMISSION_POOL_DRILL *drill) {
+    assert(!locked && ctx == &context);
+    ++reg_reads;
+    AdmissionPoolDrillArmOnce(drill, reg_drill, reg_clear, 0);
+}
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
@@ -191,6 +208,7 @@ static void reset(void) {
     /* No extension (the pre-rc109 segment) unless a test opts in. */
     pool.BaseGranules = N;
     strict_floor = 0;
+    reg_drill = reg_fail_clear = reg_reads = 0;
 }
 
 /* Execute one periodic wake; there is no fake paging completion. */
@@ -198,9 +216,21 @@ static void worker_tick(void) {
     now += 500;
     pool.WorkQueued = pool.WorkPending = 1;
     pool.StageExact = FALSE;
+    pool.ReclaimWake = TRUE; /* armed by an unlock that saw a reclaim condition */
     AdmissionPoolReclaimWork(NULL, &pool);
     assert(!locked && !pool.WorkQueued && !pool.WorkPending);
     assert(pool.StageExact == !pool.Stopping); /* rc104: idle receipts are exact */
+}
+
+/* C2: a wake no reclaim condition asked for (the timer runs for the drill
+ * poll): the reclaim body must not run, the drill is polled. */
+static void poll_tick(void) {
+    now += 500;
+    pool.WorkQueued = pool.WorkPending = 1;
+    pool.StageExact = FALSE;
+    pool.ReclaimWake = FALSE;
+    AdmissionPoolReclaimWork(NULL, &pool);
+    assert(!locked && !pool.WorkQueued && !pool.WorkPending && !pool.StageExact);
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
@@ -1072,7 +1102,72 @@ static void test_must_complete_larger_than_the_reserve(void) {
     assert(pool.Slabs.EmergencySlabs == ES && allocations == ES + 1 && pool.Slabs.Reserved == R0);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * C2 through the real worker: Wom1PoolRefuseDrill written while the pool
+ * runs is consumed and armed by the next periodic wake, without a restart,
+ * outside the pool lock; it is not read while a drill is pending (nor by a
+ * stopping pool); Arms and Refusals accumulate over arms; a failed clear arms
+ * nothing. A wake that only polls runs no reclaim, no cache drop and no
+ * reserve refill (that wake did not exist before C2). */
+static void test_refuse_drill_armed_at_run_time(void) {
+    reset_emergency();
+    for (unsigned i = 0; i < R0; ++i) assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == ES);
+    /* default: the wake reads nothing and arms nothing */
+    poll_tick();
+    assert(reg_reads == 1 && !pool.Drill.Arms && !AdmissionPoolDrillPending(&pool.Drill));
+    /* written at run time: armed by the next wake, consumed in the key */
+    reg_drill = 1u;
+    poll_tick();
+    assert(reg_reads == 2 && reg_drill == 0u && pool.Drill.Arms == 1u);
+    assert(AdmissionPoolDrillPending(&pool.Drill) == 1u);
+    assert(!AdmissionMemoryPoolReserve(&context, G) && pool.Drill.Refusals == 1u);
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    /* while a drill is pending the value is not read */
+    reg_drill = 2u;
+    worker_tick();
+    assert(reg_reads == 3 && pool.Drill.Arms == 2u && AdmissionPoolDrillPending(&pool.Drill) == 2u);
+    reg_drill = 7u;
+    poll_tick();
+    worker_tick();
+    assert(reg_reads == 3 && reg_drill == 7u && pool.Drill.Arms == 2u);
+    assert(!AdmissionMemoryPoolReserve(&context, G) && !AdmissionMemoryPoolReserve(&context, G));
+    poll_tick();
+    assert(reg_reads == 4 && reg_drill == 0u && pool.Drill.Arms == 3u);
+    assert(pool.Drill.Refusals == 3u && AdmissionPoolDrillPending(&pool.Drill) == 7u);
+    for (unsigned i = 0; i < 7; ++i) assert(!AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Drill.Refusals == 10u && !AdmissionPoolDrillPending(&pool.Drill));
+    /* a failed clear arms nothing, keeps the value and says so */
+    reg_drill = 1u; reg_fail_clear = 1;
+    poll_tick();
+    assert(reg_drill == 1u && pool.Drill.ClearFailed && pool.Drill.Arms == 3u);
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    reg_fail_clear = 0;
+    poll_tick();
+    assert(reg_drill == 0u && !pool.Drill.ClearFailed && pool.Drill.Arms == 4u);
+    assert(!AdmissionMemoryPoolReserve(&context, G));
+    /* a stopping pool reads nothing */
+    reg_drill = 1u;
+    pool.Stopping = 1;
+    pool.WorkQueued = pool.WorkPending = 1;
+    AdmissionPoolReclaimWork(NULL, &pool);
+    assert(reg_reads == 6 && reg_drill == 1u && !pool.WorkPending);
+    pool.Stopping = 0;
+    /* a poll-only wake takes no reserve refill; a reclaim wake does */
+    reg_drill = 0u;
+    high = 0; low = 1;
+    assert(AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
+    assert(pool.Slabs.EmergencySlabs == ES - 1);
+    high = 1; low = 0;
+    before_poll_allocations = allocations;
+    poll_tick();
+    assert(pool.Slabs.EmergencySlabs == ES - 1 && allocations == before_poll_allocations);
+    worker_tick();
+    assert(pool.Slabs.EmergencySlabs == ES && allocations == before_poll_allocations + 1);
+}
+
 int main(void) {
+    test_refuse_drill_armed_at_run_time();
     test_must_complete_larger_than_the_reserve();
     test_extension_needs_high_memory();
     test_tvb_lease_zero_skip();

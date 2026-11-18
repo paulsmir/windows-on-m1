@@ -297,6 +297,10 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ADMISSION_POOL_LOW_SPAN LowSpan;
   /* R1 diagnostic drill (Wom1PoolRefuseDrill; all zero: off). */
   ADMISSION_POOL_DRILL Drill;
+  /* C2: set (under Lock) by an unlock that saw a reclaim condition; the
+   * periodic wake runs the reclaim body only when it is set, because since
+   * C2 the timer also runs for the drill poll alone. */
+  BOOLEAN ReclaimWake;
 } ADMISSION_POOL_RUNTIME;
 
 /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
@@ -830,7 +834,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
       pool->Slabs.Stats.MustCompleteDraws +
       pool->Slabs.Stats.MustCompleteExhausted + pool->LowSpan.SetCount +
       pool->LowSpan.LastClearMs /* a change detector: a span just closed */ +
-      pool->Drill.Refusals;
+      pool->Drill.Refusals + pool->Drill.Arms + pool->Drill.ClearFailed;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
@@ -942,10 +946,14 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedReserved = pool->Slabs.Reserved;
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
-  /* Idle granules and cached empty slabs wait for the periodic reclaim. */
-  if ((pool->Demand.Candidates != 0u ||
-       AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
-      InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
+  /* Idle granules and cached empty slabs wait for the periodic reclaim.
+   * C2: the timer runs whenever the pool runs (the drill poll, see
+   * AdmissionPoolRefuseDrillPoll); only these conditions ask the next wake
+   * for the reclaim body, exactly as they armed the timer before C2. */
+  if (pool->Demand.Candidates != 0u ||
+      AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS))
+    pool->ReclaimWake = TRUE;
+  if (InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
     LARGE_INTEGER due;
     due.QuadPart = -ADMISSION_POOL_RECLAIM_PERIOD_MS * 10000LL;
@@ -1372,10 +1380,38 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
+static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
+                                          ADMISSION_POOL_DRILL *Drill);
+
+/* C2 (run-time arm; EXP2733: every drill arm needed an adapter restart, and
+ * the restarted device got a much smaller segment): the periodic wake reads
+ * Wom1PoolRefuseDrill while no drill is pending and arms it without a
+ * restart. The timer runs for as long as the pool runs (every pool unlock
+ * re-arms it), so the MAXIMUM DELAY between writing the value and the arm is
+ * one ADMISSION_POOL_RECLAIM_PERIOD_MS (500 ms) plus the DelayedWorkQueue
+ * latency; a value written while a drill is pending waits until its counts
+ * are used up, then the same bound applies. The read is the start path itself
+ * (AdmissionPoolRefuseDrillStart: one-shot, REG_DWORD 0 written back and the
+ * key flushed BEFORE anything is armed; a failed clear arms nothing and sets
+ * ClearFailed), run on a fresh drill at PASSIVE_LEVEL without the pool lock
+ * like every registry access of this file; the result is adopted under the
+ * lock (AdmissionPoolDrillAdopt). Only this worker polls (one work item,
+ * WorkQueued), and the start path runs before the pool is published, so no
+ * other arm can race the adoption. */
+static VOID AdmissionPoolRefuseDrillPoll(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_DRILL fresh = {0};
+  AdmissionPoolRefuseDrillStart(Pool->Context, &fresh);
+  if (fresh.Arms == 0u && fresh.ClearFailed == 0u) return;
+  if (AdmissionMemoryPoolLock(Pool->Context) == NULL) return;
+  (void)AdmissionPoolDrillAdopt(&Pool->Drill, &fresh);
+  AdmissionMemoryPoolUnlock(Pool->Context);
+}
+
 static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  BOOLEAN poll = FALSE;
   UNREFERENCED_PARAMETER(Device);
   if (pool == NULL) return;
   /* From here the DPC may queue the item again. */
@@ -1383,31 +1419,38 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
   if (InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0) {
     ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(pool->Context);
     if (demand != NULL) {
-      /* A process graph can drop the last broker hold without executing a
-       * newer paging record. Give Busy candidates one retry per timer wake
-       * (500 ms), otherwise they can keep dead allocations' backing forever.
-       * Ordinary reclaim calls still suppress same-epoch retries. Only that
-       * suppression is cleared: owner/pin/paging/record checks and the broker
-       * acknowledgement remain mandatory before any slot returns. */
-      for (ULONGLONG i = 0ULL; i < demand->Candidates; ++i)
-        demand->Granules[demand->CandidateList[i]].Busy = 0u;
-      AdmissionPoolReclaimLocked(pool);
-      /* rc86: an idle cache goes back to Windows even in high memory. */
-      if (AdmissionPoolNowMs() - pool->LastReserveMs >=
-              ADMISSION_POOL_RELEASE_DELAY_MS &&
-          AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
-        ULONGLONG spare = pool->Slabs.SpareLimit;
-        ++pool->CacheDrops;
-        pool->Slabs.SpareLimit = ADMISSION_POOL_SPARE_SLABS;
-        AdmissionPoolSlabUnreserve(&pool->Slabs, 0ULL);
-        pool->Slabs.SpareLimit = spare;
+      /* C2: the reclaim body only on a wake a reclaim condition asked for. */
+      if (pool->ReclaimWake) {
+        pool->ReclaimWake = FALSE;
+        /* A process graph can drop the last broker hold without executing a
+         * newer paging record. Give Busy candidates one retry per timer wake
+         * (500 ms), otherwise they can keep dead allocations' backing forever.
+         * Ordinary reclaim calls still suppress same-epoch retries. Only that
+         * suppression is cleared: owner/pin/paging/record checks and the broker
+         * acknowledgement remain mandatory before any slot returns. */
+        for (ULONGLONG i = 0ULL; i < demand->Candidates; ++i)
+          demand->Granules[demand->CandidateList[i]].Busy = 0u;
+        AdmissionPoolReclaimLocked(pool);
+        /* rc86: an idle cache goes back to Windows even in high memory. */
+        if (AdmissionPoolNowMs() - pool->LastReserveMs >=
+                ADMISSION_POOL_RELEASE_DELAY_MS &&
+            AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
+          ULONGLONG spare = pool->Slabs.SpareLimit;
+          ++pool->CacheDrops;
+          pool->Slabs.SpareLimit = ADMISSION_POOL_SPARE_SLABS;
+          AdmissionPoolSlabUnreserve(&pool->Slabs, 0ULL);
+          pool->Slabs.SpareLimit = spare;
+        }
+        /* R1: the periodic wake also retries the emergency reserve's refill. */
+        (void)AdmissionPoolSlabEmergencyRefill(&pool->Slabs,
+                                               ADMISSION_POOL_EMERGENCY_REFILL_STEP);
+        pool->StageExact = TRUE;
       }
-      /* R1: the periodic wake also retries the emergency reserve's refill. */
-      (void)AdmissionPoolSlabEmergencyRefill(&pool->Slabs,
-                                             ADMISSION_POOL_EMERGENCY_REFILL_STEP);
-      pool->StageExact = TRUE;
+      poll = AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;
       AdmissionMemoryPoolUnlock(pool->Context);
     }
+    /* C2: registry I/O at PASSIVE_LEVEL, outside the pool lock. */
+    if (poll) AdmissionPoolRefuseDrillPoll(pool);
   }
   InterlockedDecrement(&pool->WorkPending);
 }

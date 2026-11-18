@@ -135,6 +135,51 @@ class PoolHeadroomTest(unittest.TestCase):
         self.assertIn('receipt.DrillPending = AdmissionPoolDrillReceiptPending(&pool->Drill);',
                       source)
 
+    def test_refuse_drill_run_time_poll_wiring_source_contract(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Source-contract (wiring) test, not behavioural: the timer, the DPC and
+        the registry are Windows-only; the worker's poll itself runs on the
+        host in pool_headroom_test.c (test_refuse_drill_armed_at_run_time).
+        C2: a drill could only be armed by an adapter restart. The periodic
+        timer now runs for as long as the pool runs (every unlock arms it, so
+        the maximum delay between writing the value and the arm is one
+        ADMISSION_POOL_RECLAIM_PERIOD_MS plus the work-queue latency); the
+        reclaim body runs only on wakes a reclaim condition asked for
+        (ReclaimWake), as before; the worker reads the value through the
+        unchanged start path, outside the pool lock, only while no drill is
+        pending, and adopts it under the lock.
+        """
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        unlock = function(source, 'AdmissionMemoryPoolUnlock')
+        self.assertRegex(unlock, r'if \(pool->Demand\.Candidates != 0u \|\|\s*'
+                                 r'AdmissionPoolSlabHasSurplus\(&pool->Slabs, '
+                                 r'ADMISSION_POOL_SPARE_SLABS\)\)\s*pool->ReclaimWake = TRUE;')
+        self.assertRegex(unlock, r'if \(InterlockedCompareExchange\(&pool->Stopping, 0, 0\) == 0 &&\s*'
+                                 r'InterlockedCompareExchange\(&pool->TimerArmed, 1, 0\) == 0\) \{')
+        self.assertLess(unlock.index('KeSetTimer('), unlock.index('ExReleaseFastMutex(&pool->Lock);'))
+        self.assertIn('pool->Drill.Arms', unlock[:unlock.index('BOOLEAN exact')])
+        work = function(source, 'AdmissionPoolReclaimWork')
+        self.assertIn('if (pool->ReclaimWake) {', work)
+        self.assertIn('pool->ReclaimWake = FALSE;', work)
+        self.assertIn('poll = AdmissionPoolDrillPending(&pool->Drill) == 0u ? TRUE : FALSE;', work)
+        call = work.index('if (poll) AdmissionPoolRefuseDrillPoll(pool);')
+        self.assertLess(work.index('AdmissionMemoryPoolUnlock(pool->Context);'), call)
+        self.assertLess(call, work.index('InterlockedDecrement(&pool->WorkPending);'))
+        poll = function(source, 'AdmissionPoolRefuseDrillPoll')
+        self.assertLess(poll.index('AdmissionPoolRefuseDrillStart(Pool->Context, &fresh);'),
+                        poll.index('AdmissionMemoryPoolLock(Pool->Context)'))
+        self.assertLess(poll.index('AdmissionMemoryPoolLock(Pool->Context)'),
+                        poll.index('AdmissionPoolDrillAdopt(&Pool->Drill, &fresh)'))
+        self.assertLess(poll.index('AdmissionPoolDrillAdopt(&Pool->Drill, &fresh)'),
+                        poll.index('AdmissionMemoryPoolUnlock(Pool->Context);'))
+        comment = source[source.index('/* C2 (run-time arm'):source.index('static VOID AdmissionPoolRefuseDrillPoll(')]
+        self.assertIn('ADMISSION_POOL_RECLAIM_PERIOD_MS (500 ms)', comment)
+        self.assertIn('#define ADMISSION_POOL_RECLAIM_PERIOD_MS 500LL\n', source)
+        # the start path is unchanged and still the only reader
+        # forward declaration, definition, pool start, worker poll
+        self.assertEqual(source.count('AdmissionPoolRefuseDrillStart('), 4)
+
     def test_pressure_wait_kill_switch_reaches_the_pool(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
@@ -171,7 +216,8 @@ class PoolHeadroomTest(unittest.TestCase):
             names.append('AdmissionPoolPressureWaits')
         names += ['AdmissionMemoryPoolExecuted', 'AdmissionMemoryPoolReserve',
                   'AdmissionMemoryPoolReserveEx', 'AdmissionMemoryPoolUnreserve',
-                  'AdmissionMemoryPoolReclaim', 'AdmissionPoolReclaimWork',
+                  'AdmissionMemoryPoolReclaim', 'AdmissionPoolRefuseDrillPoll',
+                  'AdmissionPoolReclaimWork',
                   'AdmissionPoolZeroLeaseTimed', 'AdmissionMemoryPoolTvbTake',
                   'AdmissionMemoryPoolTvbGive']
         with tempfile.TemporaryDirectory(prefix='pool-headroom-') as tmp:

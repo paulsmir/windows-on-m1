@@ -402,8 +402,14 @@ void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value) {
 
 void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
                                ADMISSION_POOL_DRILL_CLEAR Clear, void *Context) {
+  unsigned long long refusals, arms;
   if (Drill == 0) return;
+  /* C2: the cumulative counts survive every arm. */
+  refusals = Drill->Refusals;
+  arms = Drill->Arms;
   AdmissionPoolDrillDecode(Drill, 0u);
+  Drill->Refusals = refusals;
+  Drill->Arms = arms;
   if (Value == 0u) return;
   /* Consume, then arm: the stored value is gone before a count exists. */
   if (Clear == 0 || Clear(Context) == 0) {
@@ -411,12 +417,31 @@ void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
     return;
   }
   AdmissionPoolDrillDecode(Drill, Value);
+  Drill->Refusals = refusals;
+  Drill->Arms = arms + 1u;
+}
+
+int AdmissionPoolDrillAdopt(ADMISSION_POOL_DRILL *Drill, const ADMISSION_POOL_DRILL *Fresh) {
+  if (Drill == 0 || Fresh == 0 || AdmissionPoolDrillPending(Drill) != 0u) return 0;
+  if (Fresh->ClearFailed != 0u) {
+    Drill->ClearFailed = 1u;
+    return 1;
+  }
+  if (Fresh->Arms == 0u) return 0;
+  Drill->Ordinary = Fresh->Ordinary;
+  Drill->MustComplete = Fresh->MustComplete;
+  Drill->ReserveEmpty = Fresh->ReserveEmpty;
+  Drill->ClearFailed = 0u;
+  Drill->Arms += Fresh->Arms;
+  return 1;
 }
 
 unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill) {
   if (Drill == 0) return 0ULL;
   return (unsigned long long)AdmissionPoolDrillPending(Drill) |
-         (Drill->ClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED : 0ULL);
+         (Drill->ClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED : 0ULL) |
+         ((Drill->Arms & ADMISSION_POOL_DRILL_PENDING_ARMS_MASK)
+          << ADMISSION_POOL_DRILL_PENDING_ARMS_SHIFT);
 }
 
 unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete) {

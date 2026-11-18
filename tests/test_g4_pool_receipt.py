@@ -113,7 +113,7 @@ int main(void) {
     r.ReserveRefills = 35;
     r.LowSetCount = 6; r.LowLongestSetMs = 4053; r.LowLastSetMs = 912345;
     r.LowLastClearMs = 913000; r.LowOpenSinceMs = 0;
-    r.DrillRefusals = 3; r.DrillPending = 0x80020001ULL;
+    r.DrillRefusals = 3; r.DrillPending = 0x80020001ULL | (5ULL << 40);
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -141,9 +141,10 @@ int main(void) {
                                    low_last_set_ms=912345, low_last_clear_ms=913000,
                                    low_open_since_ms=0, open=False))
         drill = {k: v for k, v in got['refuse_drill'].items() if k != 'meaning'}
-        self.assertEqual(drill, dict(drill_refusals=3, pending_raw=0x80020001,
+        self.assertEqual(drill, dict(drill_refusals=3, pending_raw=0x80020001 | (5 << 40),
                                      pending_ordinary=1, pending_must_complete=2,
-                                     pending_reserve_empty=True, clear_failed=False))
+                                     pending_reserve_empty=True, clear_failed=False,
+                                     drill_arms=5))
         # D1: bit 32 of DrillPending = a drill value was found but could not
         # be cleared, so it was not armed (same size, same version).
         failed = bytearray(raw)
@@ -152,7 +153,14 @@ int main(void) {
                  if k != 'meaning'}
         self.assertEqual(drill, dict(drill_refusals=3, pending_raw=1 << 32,
                                      pending_ordinary=0, pending_must_complete=0,
-                                     pending_reserve_empty=False, clear_failed=True))
+                                     pending_reserve_empty=False, clear_failed=True,
+                                     drill_arms=0))
+        # C2: bits 40-63 count the values consumed (arms) modulo 2^24; same
+        # size and version, so an arm without a restart is visible.
+        armed = bytearray(raw)
+        struct.pack_into('<Q', armed, 856, 0xffffff << 40)
+        self.assertEqual(decoder.decode_pool(armed)['refuse_drill']['drill_arms'], 0xffffff)
+        self.assertEqual(decoder.decode_pool(armed)['refuse_drill']['pending_ordinary'], 0)
         self.assertEqual(got['event_sample'], 'admission_decision')
         v15 = bytearray(raw[:752])
         struct.pack_into('<II', v15, 0, 15, 752)
