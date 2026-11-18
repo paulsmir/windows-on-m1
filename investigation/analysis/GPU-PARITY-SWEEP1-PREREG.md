@@ -41,6 +41,23 @@ The Metal twin carries the identical rows for a macOS session, if one is ever ta
 Derived quantity per row: nanoseconds per load = dispatch time / loads per dispatch (full-width), and the
 round trip per dependent load (single-group). The curve is that quantity against the working-set size.
 
+Probe as built (2026-11-18): branch gpu/optwin-sweep 6e111bd5e = exp/optwin 520237720 (the EXP2393 probe
+`eoptwin6`) + one commit. Binary `.local/experiments/OPTWIN-SWEEP/agx_d3d12_probe_eoptwinsweep1_arm64.exe`
+sha256 2438a7670d87adbd0aa3be23ef92966e29baba2f8a685ad3c6d488a096a55954 (x64 a8ad659f..., x86 90d1bde5...;
+SHA256SUMS and BUILD-INFO.txt beside it). Not run on hardware.
+- Command: `agx_d3d12_probe_eoptwinsweep1_arm64.exe only OPTWINSWEEP hold=25 rows=<name[:SHAPE],...>`; without
+  `rows` it runs every row, without `hold` it makes one OPTWING1-sized pass.
+- Rows: G1u and G1du at 256K, 512K, 1M, 2M, 4M, 8M, 16M, 64M; G1cu_64M (the new-page row); S1_256 (arithmetic
+  control); shapes N32 (single group, latency) and GM (full width). Kernels, binding and oracle are those of
+  OPTWING1; the 1 / 4 / 16 / 64 MB regions hold exactly OPTWING1's bytes.
+- Per row it prints, after the usual OPTWIN lines:
+  `AGX_D3D12_OPTWINSWEEP_ROW name= shape= kernel= region_kib= begin_utc= begin_qpc= end_utc= end_qpc= qpc_hz=
+  reps= got= median_ms= min_ms= p90_ms= p6_pct=` - the begin/end stamps assign the host's MCCDSID and `mccgroups`
+  lines to the row, and p6_pct is the row's own GPU state-6 share.
+- The Metal twin (`tools/macos/optwin_metal.m`, `optwin_metal SWEEP hold= rows=`) carries the same row names
+  and line; it compiles and a short run passes its oracles on this Mac. Under Metal the "u" kernels read a
+  device pointer, as they already do for OPTWING1.
+
 ## Expected shapes
 
 | reading | curve (ns per load against size) | usage of the reads group (0xd) per row |
