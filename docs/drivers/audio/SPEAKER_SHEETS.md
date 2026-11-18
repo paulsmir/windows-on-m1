@@ -168,6 +168,16 @@ previous link's image/package.
 | L7 | first driver that talks to the page (new version: reads ID, asks RELEASE) | ID 'SDZG'; RELEASE -> DENIED by construction (GUARD level); REFUSALS / per-reason counters move as the driver's requests; SDZ data 0 | 0.1.12.12 |
 | B3 = S1 | GUARD -> **RELEASE** | as S1 (prepare without run, amps at the floor, no sound). **Preconditions (review audio-p2-guard, NO-GO until all hold):** call sites merged and reviewed against review section 4; D1-D6 implemented and incrementally reviewed; the guest page protocol and a guest test tool written and reviewed; the amp-write gate (SPEAKER_STAGE3 4.8) | L7 image |
 
+- **Hardware unknowns: count-only reads at the earliest safe link (architect 2026-11-18).** None of them changes behaviour.
+
+| Unknown | Read | Earliest link | Recorded as |
+|---|---|---|---|
+| SDZ pin word (AP GPIO 181, base + 0x2d4) after a SoC reset | m1n1 prints the raw word in m1n1_main right after pmgr_init (m1n1 line), before any audio plan; A0 rev 6 reads it again at `Running proxy` | L1, and every later boot; also every boot that follows a crash or watchdog reset (note which) | word, data bit, mode; per boot, with the reset cause when known |
+| Speaker TX SERDES read on a gated MCA cluster, with no grant | the guard's 1 Hz no-grant measurement (GUARD level) | L5 | value class (all-ones / zero / other) and count, LINK_FAULTS |
+| SError unmask in the guarded read | the same 1 Hz guarded read | L5 | LINK_FAULTS and any SError line; the guest keeps running |
+| CNTFRQ_EL0 | the guard prepare line (audio line adds the field) or the m1n1 boot banner | L5 (L1 if m1n1 already prints it) | the value; the guard's ms/tick conversion is checked against it |
+| Does a short SDZ low pulse reset the TAS5770L? | needs SDZ high once, so not before B3: with no data, write one known non-default, harmless amp register; cause one quiesce (e.g. a proxy entry), so the inhibit and 10 ms low time apply; re-grant; read the register back | B3 (S1) sub-step, before any data | register value before/after; "reset" if back at default |
+
 - **Order rule:** the filter in deny mode (L3) comes before any link in which the guest can command an amplifier. No
   driver writes an amplifier before B3, and B3 also needs the amp-write gate of SPEAKER_STAGE3 section 4.8.
 - **Movable links:** L4 depends on nothing in m1n1 and may run in the R1 session. L5 must come before L7, and L6
