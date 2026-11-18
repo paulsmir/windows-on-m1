@@ -35,7 +35,15 @@ static class TputClient
             c.NoDelay = true;
             c.SendBufferSize = 1 << 20;
             c.ReceiveBufferSize = 1 << 20;
-            c.Connect(ip, port);
+            // review R2: a bounded connect (1 s), so a path that drops SYNs cannot hold the
+            // stream past its deadline
+            IAsyncResult ar = c.BeginConnect(ip, port, null, null);
+            if (!ar.AsyncWaitHandle.WaitOne(1000)) {
+                c.Close();
+                throw new SocketException((int)SocketError.TimedOut);
+            }
+            c.EndConnect(ar);
+            c.GetStream().WriteTimeout = 1000;
             byte[] h = Encoding.ASCII.GetBytes("TPUT1 " + mode + " " + secs.ToString(CultureInfo.InvariantCulture) + "\n");
             c.GetStream().Write(h, 0, h.Length);
             return c;
@@ -69,6 +77,8 @@ static class TputClient
         try {
             c = Open(ip, port, mode, secs);
         } catch (Exception e) { err = ErrName(e); }
+        if (c == null)
+            for (int r = 0; r < secs; r++) perSec.Add(0);    // never connected: every second is zero
         if (c != null) {
             TcpClient cc = c;
             Thread io = new Thread(delegate() {
@@ -108,7 +118,7 @@ static class TputClient
             try { cc.Close(); } catch (Exception) { }
             io.Join(2000);
         }
-        double el = Math.Max(0.001, Math.Min(sw.Elapsed.TotalSeconds, secs));
+        double el = c == null ? secs : Math.Max(0.001, Math.Min(sw.Elapsed.TotalSeconds, secs));
         long tot = Interlocked.Read(ref total);
         int stall = 0;
         StringBuilder ps = new StringBuilder();
