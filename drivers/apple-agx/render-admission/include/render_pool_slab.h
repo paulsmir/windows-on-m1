@@ -10,6 +10,34 @@
  * beyond SpareLimit empty slabs kept for the next commit. */
 #define ADMISSION_POOL_SLAB_SLOTS 32u
 
+/* R1 (EXP2719; design note "segment-3 pool under memory pressure", R1): the
+ * emergency reserve. A creation the D3D12 UMD issues inside an
+ * ExecuteCommandLists replay ("must-complete": Mesa has no unwind for it, a
+ * refusal costs the application its device) may, when the Windows memory
+ * floor refuses it a slab, be covered from this many slabs the pool took
+ * earlier. 32 slabs x 2 MiB = 64 MiB (the largest such refusal on record is
+ * 15 MiB, EXP2719).
+ * - The reserve is TAKEN and REFILLED only on a sample on which the floor
+ *   itself would allow an ordinary slab (LowMemoryCondition clear at that
+ *   sample; MayRefill), and is NEVER refilled while LowMemoryCondition is
+ *   set. That is the whole point against EXP1911 (DWM starved, c00001ad,
+ *   under a floor that let the driver take pages in low memory): under
+ *   pressure the reserve only hands out pages it already holds.
+ * - Pressure reclaim does not return it: its slots count as promised, so
+ *   Trim/MayFree/HasSurplus keep its slabs like any promised backing.
+ * - Only a reservation carrying ADMISSION_POOL_RESERVE_MUST_COMPLETE draws,
+ *   only after the floor refused, and only when the reserve covers the whole
+ *   shortfall; otherwise the path is exactly the ordinary refusal. A process
+ *   that marks every creation can exhaust the reserve and nothing else.
+ * - Cost, stated plainly: once taken, these 64 MiB stay locked for as long
+ *   as the adapter runs - in practice the whole session, DWM always holds a
+ *   device - whether or not any replay ever needs them. It is not free when
+ *   idle.
+ * The reserve is a count of slabs, not particular slabs: the pool holds
+ * EmergencySlabs slabs more than its promises need. */
+#define ADMISSION_POOL_EMERGENCY_SLABS 32u
+#define ADMISSION_POOL_RESERVE_MUST_COMPLETE 1u
+
 struct _ADMISSION_POOL_PRIVATE;
 
 typedef struct _ADMISSION_POOL_SLAB {
@@ -36,6 +64,12 @@ typedef struct _ADMISSION_POOL_SLAB_STATS {
   /* rc88: slabs a background prefill allocated outside the pool lock and
    * added as empty spares (AdmissionPoolSlabAdopt), and those refused. */
   unsigned long long AdoptedSlabs, AdoptRefusals;
+  /* R1: must-complete reservations the emergency reserve covered and the
+   * slabs it gave them; those refused because it held too few (counted per
+   * attempt, fail closed); slabs taken into the reserve (first fill and
+   * every refill). */
+  unsigned long long MustCompleteDraws, MustCompleteDrawSlabs;
+  unsigned long long MustCompleteExhausted, EmergencyRefills;
 } ADMISSION_POOL_SLAB_STATS;
 
 typedef struct _ADMISSION_POOL_SLABS {
@@ -59,6 +93,21 @@ typedef struct _ADMISSION_POOL_SLABS {
    * PrivateCap is fixed before use; zero disables acquisition. */
   unsigned long long PrivateCap, PrivateCount;
   ADMISSION_POOL_SLAB_STATS Stats;
+  /* R1 emergency reserve (ADMISSION_POOL_EMERGENCY_SLABS above).
+   * EmergencyTarget: slabs to hold, 0 = no reserve (the pre-R1 pool).
+   * EmergencySlabs: slabs held now; their slots count as promised.
+   * MayRefill: nonzero only on a sample on which the reserve may take one
+   * more slab (never while LowMemoryCondition is set); absent = never.
+   * MayDraw: asked after MayGrow refused a must-complete reservation;
+   * nonzero when that refusal is one the reserve covers (the low-memory or
+   * headroom floor, not a missing signal); absent = every floor refusal. */
+  int (*MayRefill)(void *Context);
+  int (*MayDraw)(void *Context);
+  unsigned long long EmergencyTarget, EmergencySlabs;
+  /* Slots handed out over all slabs (the sum of Live). Slots can outlive
+   * their promise (a move's overlap), so the reserve is kept on top of the
+   * larger of the ordinary promise and this. */
+  unsigned long long LiveSlots;
 } ADMISSION_POOL_SLABS;
 
 /* Exclusive raw 64-KiB slab slot, not a pool-window offset or GPU grant.
@@ -96,6 +145,18 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
  * promise and the slabs taken for it are undone and 0 is returned. M2-f7:
  * a slab is taken only while MayGrow allows it. */
 int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
+/* R1: as Reserve; with ADMISSION_POOL_RESERVE_MUST_COMPLETE in Flags a floor
+ * refusal (MayGrow 0) is covered from the emergency reserve when MayDraw
+ * allows it and the reserve holds at least the slabs still missing: those
+ * slabs stop being reserve and back this promise like any held slab (no
+ * Windows page is taken). Otherwise, and for Flags 0, exactly Reserve. */
+int AdmissionPoolSlabReserveEx(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
+                               unsigned int Flags);
+/* R1: takes up to MaxNew slabs into the emergency reserve, one MayRefill
+ * sample per slab, until EmergencyTarget; returns how many it took. Stops at
+ * the first refused sample or failed NewSlab. */
+unsigned long long AdmissionPoolSlabEmergencyRefill(ADMISSION_POOL_SLABS *Slabs,
+                                                    unsigned long long MaxNew);
 /* Ends a promise (clamped at zero) and returns empty slabs it no longer needs. */
 void AdmissionPoolSlabUnreserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
 /* rc86: nonzero when more than Keep empty slabs could go back to Windows

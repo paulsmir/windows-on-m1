@@ -19,16 +19,41 @@ static void Unlink(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab) {
   --Slabs->Stats.Slabs;
 }
 
+/* R1: slots of the emergency reserve (at most 32 x 32). */
+static unsigned long long EmergencySlots(const ADMISSION_POOL_SLABS *Slabs) {
+  return Slabs->EmergencySlabs * ADMISSION_POOL_SLAB_SLOTS;
+}
+
+/* R1: the emergency reserve's slots are promised too, so no trim - pressure
+ * reclaim included - returns its slabs. */
 static unsigned long long Promised(const ADMISSION_POOL_SLABS *Slabs) {
   return (Slabs->Reserved < Slabs->ReserveCap ?
-      Slabs->Reserved : Slabs->ReserveCap) + Slabs->PrivateCount;
+      Slabs->Reserved : Slabs->ReserveCap) + Slabs->PrivateCount +
+      EmergencySlots(Slabs);
+}
+
+/* R1: what the held slabs must cover before one may go back to Windows:
+ * the promised slots, and the emergency reserve on top of the slots still
+ * handed out. Without a reserve this is the promise wherever a slab can be
+ * freed: only an empty slab is, and the others hold every live slot. */
+static unsigned long long Needed(const ADMISSION_POOL_SLABS *Slabs) {
+  unsigned long long promised = Promised(Slabs);
+  unsigned long long live = Slabs->LiveSlots + EmergencySlots(Slabs);
+  return live > promised ? live : promised;
+}
+
+/* R1: empty slabs beyond the emergency reserve's count: the spare cache the
+ * SpareLimit rules, the prefill and the surplus test speak of. */
+static unsigned long long Spare(const ADMISSION_POOL_SLABS *Slabs) {
+  return Slabs->Empty > Slabs->EmergencySlabs ?
+      Slabs->Empty - Slabs->EmergencySlabs : 0u;
 }
 
 /* An empty slab may go back to Windows beyond SpareLimit empty slabs, and
  * only while the rest still covers the promised slots. */
 static int MayFree(const ADMISSION_POOL_SLABS *Slabs) {
-  return Slabs->Empty > Slabs->SpareLimit &&
-         (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS >= Promised(Slabs);
+  return Spare(Slabs) > Slabs->SpareLimit &&
+         (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS >= Needed(Slabs);
 }
 
 static void FreeEmpty(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab) {
@@ -73,8 +98,8 @@ static ADMISSION_POOL_SLAB *AddSlab(ADMISSION_POOL_SLABS *Slabs) {
 }
 
 unsigned long long AdmissionPoolSlabPrefillWants(const ADMISSION_POOL_SLABS *Slabs) {
-  if (Slabs == 0 || Slabs->Empty >= Slabs->SpareLimit) return 0u;
-  return Slabs->SpareLimit - Slabs->Empty;
+  if (Slabs == 0 || Spare(Slabs) >= Slabs->SpareLimit) return 0u;
+  return Slabs->SpareLimit - Spare(Slabs);
 }
 
 int AdmissionPoolSlabAdopt(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab) {
@@ -96,6 +121,7 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
   bit = 1u << Slot;
   if (Slab->FreeMask & bit) return; /* already free */
   Slab->FreeMask |= bit;
+  if (Slabs->LiveSlots != 0u) --Slabs->LiveSlots;
   if (--Slab->Live != 0u) return;
   ++Slabs->Empty;
   if (MayFree(Slabs)) FreeEmpty(Slabs, Slab);
@@ -103,11 +129,58 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
 
 int AdmissionPoolSlabHasSurplus(const ADMISSION_POOL_SLABS *Slabs,
                                 unsigned long long Keep) {
-  return Slabs != 0 && Slabs->Stats.Slabs != 0u && Slabs->Empty > Keep &&
-         (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS >= Promised(Slabs);
+  return Slabs != 0 && Slabs->Stats.Slabs != 0u && Spare(Slabs) > Keep &&
+         (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS >= Needed(Slabs);
+}
+
+/* R1: the floor refused a must-complete reservation whose promise is
+ * already counted. Cover what is still missing from the emergency reserve,
+ * all or nothing. */
+static int EmergencyDraw(ADMISSION_POOL_SLABS *Slabs) {
+  unsigned long long held = Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
+  unsigned long long promised = Promised(Slabs);
+  unsigned long long need;
+  if (Slabs->EmergencyTarget == 0u) return 0;
+  if (Slabs->MayDraw != 0 && !Slabs->MayDraw(Slabs->Context)) return 0;
+  need = promised > held ?
+      (promised - held + ADMISSION_POOL_SLAB_SLOTS - 1u) / ADMISSION_POOL_SLAB_SLOTS : 0u;
+  if (need > Slabs->EmergencySlabs) {
+    ++Slabs->Stats.MustCompleteExhausted;
+    return 0;
+  }
+  /* Each slab leaving the reserve lowers the promised slots by a whole
+   * slab, so the slabs held now cover the reservation. */
+  Slabs->EmergencySlabs -= need;
+  ++Slabs->Stats.MustCompleteDraws;
+  Slabs->Stats.MustCompleteDrawSlabs += need;
+  return 1;
+}
+
+unsigned long long AdmissionPoolSlabEmergencyRefill(ADMISSION_POOL_SLABS *Slabs,
+                                                    unsigned long long MaxNew) {
+  unsigned long long added = 0u;
+  if (Slabs == 0) return 0u;
+  while (Slabs->EmergencySlabs < Slabs->EmergencyTarget && added < MaxNew) {
+    /* One sample per slab; no sampler means never (fail closed). */
+    if (Slabs->MayRefill == 0 || !Slabs->MayRefill(Slabs->Context)) break;
+    ++Slabs->EmergencySlabs;
+    if (Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < Needed(Slabs) &&
+        AddSlab(Slabs) == 0) {
+      --Slabs->EmergencySlabs;
+      break;
+    }
+    ++added;
+  }
+  Slabs->Stats.EmergencyRefills += added;
+  return added;
 }
 
 int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count) {
+  return AdmissionPoolSlabReserveEx(Slabs, Count, 0u);
+}
+
+int AdmissionPoolSlabReserveEx(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
+                               unsigned int Flags) {
   ADMISSION_POOL_SLAB *old_head;
   unsigned long long new_slabs;
   if (Slabs == 0) return 0;
@@ -121,7 +194,7 @@ int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Cou
     unsigned long long reserved = Slabs->Reserved + Count;
     unsigned long long native = reserved < Slabs->ReserveCap ?
         reserved : Slabs->ReserveCap;
-    if (native > ~0ULL - Slabs->PrivateCount) {
+    if (native > ~0ULL - Slabs->PrivateCount - EmergencySlots(Slabs)) {
       ++Slabs->Stats.ReserveFailures;
       return 0;
     }
@@ -131,6 +204,10 @@ int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Cou
   Slabs->Reserved += Count;
   while (Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < Promised(Slabs)) {
     int floor = Slabs->MayGrow != 0 && !Slabs->MayGrow(Slabs->Context);
+    /* R1: only a marked reservation, only after the floor refused. */
+    if (floor && (Flags & ADMISSION_POOL_RESERVE_MUST_COMPLETE) != 0u &&
+        EmergencyDraw(Slabs))
+      break;
     if (floor || AddSlab(Slabs) == 0) {
       Slabs->Reserved -= Count;
       ++Slabs->Stats.ReserveFailures;
@@ -182,6 +259,7 @@ int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
       /* Handed out: its content is no longer the zero NewSlab supplied. */
       best->CleanMask &= ~(1u << i);
       ++best->Live;
+      ++Slabs->LiveSlots;
       Slab[taken] = best;
       Slot[taken] = i;
       ++taken;
@@ -203,10 +281,12 @@ int AdmissionPoolSlabTakePrivate(ADMISSION_POOL_SLABS *Slabs,
       Promised(Slabs) == ~0ULL)
     return 0;
   for (s = Slabs->List; s != 0; s = s->Next) live += s->Live;
-  need = Promised(Slabs);
+  /* R1: the emergency reserve stays on top of the larger of the ordinary
+   * promise and the live slots, so a lease is never satisfied from it. */
+  need = Promised(Slabs) - EmergencySlots(Slabs);
   if (live > need) need = live;
-  if (need == ~0ULL) return 0;
-  ++need;
+  if (need >= ~0ULL - EmergencySlots(Slabs)) return 0;
+  need += EmergencySlots(Slabs) + 1u;
   while (Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < need) {
     if ((Slabs->MayGrow != 0 && !Slabs->MayGrow(Slabs->Context)) ||
         AddSlab(Slabs) == 0) {
@@ -237,6 +317,7 @@ int AdmissionPoolSlabTakePrivate(ADMISSION_POOL_SLABS *Slabs,
   slot_slab->FreeMask &= ~(1u << slot);
   slot_slab->CleanMask &= ~(1u << slot);
   ++slot_slab->Live;
+  ++Slabs->LiveSlots;
   ++Slabs->PrivateCount;
   slot_slab->PrivateOwner[slot] = Lease;
   Lease->Slab = slot_slab;
@@ -304,4 +385,6 @@ void AdmissionPoolSlabDrain(ADMISSION_POOL_SLABS *Slabs) {
     Slabs->FreeSlab(Slabs->Context, s);
   }
   Slabs->Empty = 0u;
+  Slabs->EmergencySlabs = 0u; /* R1: its slabs went with the rest */
+  Slabs->LiveSlots = 0u;
 }

@@ -328,6 +328,15 @@ static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER Start) {
  * smallest creation that starts it. */
 #define ADMISSION_POOL_PREFILL_BATCH 64u
 #define ADMISSION_POOL_PREFILL_MIN_BYTES 0x1000000ULL /* 16 MiB */
+/* R1 (render_pool_slab.h, ADMISSION_POOL_EMERGENCY_SLABS): slabs the
+ * emergency reserve may take per reservation and per periodic reclaim wake
+ * until it is full. The reserve is first taken with the first reservations
+ * after the pool starts (not inside StartDevice) and after every draw, each
+ * time only on a sample on which the floor allows an ordinary slab
+ * (AdmissionPoolMayRefill); a refused sample is retried at the next
+ * reservation or wake. The step bounds the page allocation one creation
+ * pays for under the pool lock. */
+#define ADMISSION_POOL_EMERGENCY_REFILL_STEP 4ULL
 C_ASSERT(ADMISSION_POOL_MAX_RUN <= 1024ULL);
 
 /* rc93: MmAllocatePagesForMdlEx flags of slab attempt `Attempt` (0: one
@@ -667,26 +676,26 @@ static ULONGLONG AdmissionPoolNowMs(VOID) {
   return KeQueryInterruptTime() / 10000ULL;
 }
 
-/* RC53: neutral memory (both events clear) is not low memory. Only the
+/* One sample of a memory notification event: 0 clear, 1 set, 2 no signal. */
+static ULONG AdmissionPoolEventState(PKEVENT Event) {
+  return Event == NULL ? 2u : (KeReadStateEvent(Event) != 0 ? 1u : 0u);
+}
+
+/* The floor's verdict for one more ordinary slab on the given samples of
+ * HighMemoryCondition and LowMemoryCondition (AdmissionPoolEventState).
+ * RC53: neutral memory (both events clear) is not low memory. Only the
  * LowMemory notification vetoes new reservation slabs. Missing telemetry
- * fails closed, separately from observed pressure. Never gate admitted paging. */
-static int AdmissionPoolMayGrow(void *Opaque) {
-  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
-  ADMISSION_POOL_RESERVE_FAILURE *decision = &pool->ReserveAttempt;
-  /* Called under the pool mutex before growth (also by private leases).
-   * Reserve includes its attempt in Reserved and checks overflow first;
-   * only that wrapper publishes this scratch decision as a failure receipt. */
-  decision->HighMemory = pool->HighMemory == NULL ? 2u :
-      (KeReadStateEvent(pool->HighMemory) != 0 ? 1u : 0u);
-  decision->LowMemory = pool->LowMemory == NULL ? 2u :
-      (KeReadStateEvent(pool->LowMemory) != 0 ? 1u : 0u);
-  decision->TimeMs = AdmissionPoolNowMs();
-  decision->HeldGranules = pool->Slabs.Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
-  decision->RequiredGranules = (pool->Slabs.Reserved < pool->Slabs.ReserveCap ?
-      pool->Slabs.Reserved : pool->Slabs.ReserveCap) + pool->Slabs.PrivateCount;
-  decision->Reason = decision->LowMemory == 0u ? ADMISSION_POOL_REFUSAL_NONE :
-      (decision->LowMemory == 1u ? ADMISSION_POOL_REFUSAL_LOW_MEMORY :
-                                 ADMISSION_POOL_REFUSAL_NO_SIGNAL);
+ * fails closed, separately from observed pressure. */
+static ULONG AdmissionPoolFloorReason(const ADMISSION_POOL_RUNTIME *Pool,
+                                      ULONG High, ULONG Low) {
+  ULONGLONG held = Pool->Slabs.Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
+  ULONGLONG emergency = Pool->Slabs.EmergencySlabs * ADMISSION_POOL_SLAB_SLOTS;
+  if (Low != 0u)
+    return Low == 1u ? ADMISSION_POOL_REFUSAL_LOW_MEMORY
+                     : ADMISSION_POOL_REFUSAL_NO_SIGNAL;
+  /* R1: the emergency reserve's slabs are not growth of the segment; the
+   * headroom rule below sees the pool exactly as it was without them. */
+  held = held > emergency ? held - emergency : 0ULL;
   /* rc109: the floor scales with the pool. Up to the default share
    * (BaseGranules, the pre-rc109 segment) the RC53 floor above is the whole
    * policy. A segment that the machine policy let grow past it may take the
@@ -699,14 +708,57 @@ static int AdmissionPoolMayGrow(void *Opaque) {
    * neutral state the segment may still grow ADMISSION_POOL_NEUTRAL_HEADROOM
    * past the default share; only beyond it does growth wait for
    * HighMemoryCondition. LowMemoryCondition still refuses every slab. */
-  if (decision->Reason == ADMISSION_POOL_REFUSAL_NONE &&
-      pool->BaseGranules < pool->Slabs.ReserveCap &&
-      decision->HeldGranules + ADMISSION_POOL_SLAB_SLOTS >
-          pool->BaseGranules + (decision->HighMemory == 0u
-              ? pool->NeutralHeadroomGranules : 0ULL) &&
-      decision->HighMemory != 1u)
-    decision->Reason = ADMISSION_POOL_REFUSAL_HEADROOM;
+  if (Pool->BaseGranules < Pool->Slabs.ReserveCap &&
+      held + ADMISSION_POOL_SLAB_SLOTS >
+          Pool->BaseGranules + (High == 0u
+              ? Pool->NeutralHeadroomGranules : 0ULL) &&
+      High != 1u)
+    return ADMISSION_POOL_REFUSAL_HEADROOM;
+  return ADMISSION_POOL_REFUSAL_NONE;
+}
+
+/* Never gate admitted paging: only reservations and leases ask the floor. */
+static int AdmissionPoolMayGrow(void *Opaque) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  ADMISSION_POOL_RESERVE_FAILURE *decision = &pool->ReserveAttempt;
+  /* Called under the pool mutex before growth (also by private leases).
+   * Reserve includes its attempt in Reserved and checks overflow first;
+   * only that wrapper publishes this scratch decision as a failure receipt. */
+  decision->HighMemory = AdmissionPoolEventState(pool->HighMemory);
+  decision->LowMemory = AdmissionPoolEventState(pool->LowMemory);
+  decision->TimeMs = AdmissionPoolNowMs();
+  decision->HeldGranules = pool->Slabs.Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
+  decision->RequiredGranules = (pool->Slabs.Reserved < pool->Slabs.ReserveCap ?
+      pool->Slabs.Reserved : pool->Slabs.ReserveCap) + pool->Slabs.PrivateCount;
+  decision->Reason = AdmissionPoolFloorReason(pool, decision->HighMemory,
+                                              decision->LowMemory);
   return decision->Reason == ADMISSION_POOL_REFUSAL_NONE;
+}
+
+/* R1 (ADMISSION_POOL_SLABS.MayRefill): may the emergency reserve take one
+ * more slab now? Only on a fresh sample on which the floor would give an
+ * ordinary reservation a slab - so NEVER while LowMemoryCondition is set
+ * (EXP1911), never without the signal, and not past the headroom rule (a
+ * reserve refilled there would let marked creations grow the segment
+ * without bound, one draw and one refill at a time). Called under the pool
+ * mutex; leaves the ReserveAttempt scratch alone. */
+static int AdmissionPoolMayRefill(void *Opaque) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  ULONG high, low;
+  if (InterlockedCompareExchange(&pool->Stopping, 0, 0) != 0) return 0;
+  high = AdmissionPoolEventState(pool->HighMemory);
+  low = AdmissionPoolEventState(pool->LowMemory);
+  return AdmissionPoolFloorReason(pool, high, low) == ADMISSION_POOL_REFUSAL_NONE;
+}
+
+/* R1 (ADMISSION_POOL_SLABS.MayDraw): MayGrow has just refused a
+ * must-complete reservation. The reserve covers the two refusals that mean
+ * "Windows is short of memory right now" - the refusals that would
+ * otherwise wait (AdmissionPoolPressureWaits) - not a missing signal. */
+static int AdmissionPoolMayDraw(void *Opaque) {
+  const ADMISSION_POOL_RUNTIME *pool = (const ADMISSION_POOL_RUNTIME *)Opaque;
+  return pool->ReserveAttempt.Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY ||
+         pool->ReserveAttempt.Reason == ADMISSION_POOL_REFUSAL_HEADROOM;
 }
 
 /* Preserve M2-f7c early reclaim even in the neutral interval: release safe
@@ -910,9 +962,11 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolForget(
 }
 
 /* One reservation attempt (the whole pre-rc104 AdmissionMemoryPoolReserve).
- * *Reason: the refusal reason, ADMISSION_POOL_REFUSAL_NONE when reserved. */
+ * *Reason: the refusal reason, ADMISSION_POOL_REFUSAL_NONE when reserved.
+ * R1: Flags are AdmissionPoolSlabReserveEx's (ADMISSION_POOL_RESERVE_*). */
 static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
-                                        ULONGLONG Bytes, ULONG *Reason) {
+                                        ULONGLONG Bytes, ULONG Flags,
+                                        ULONG *Reason) {
   ADMISSION_POOL_RUNTIME *pool;
   BOOLEAN reserved;
   ADMISSION_POOL_RESERVE_FAILURE attempt = {0};
@@ -932,9 +986,9 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   attempt.PrivateGranules = pool->Slabs.PrivateCount;
   pool->ReserveAttempt = attempt;
   slabFailures = pool->Slabs.Stats.NewSlabFailures;
-  reserved = AdmissionPoolSlabReserve(&pool->Slabs,
+  reserved = AdmissionPoolSlabReserveEx(&pool->Slabs,
       (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
-          ADMISSION_POOL_DEMAND_GRANULE) ? TRUE : FALSE;
+          ADMISSION_POOL_DEMAND_GRANULE, Flags) ? TRUE : FALSE;
   if (!reserved) {
     /* The last policy sample belongs to the slab that failed, including
      * partial growth. Preserve it across rollback and later reclaim calls. */
@@ -958,6 +1012,11 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   }
   /* First let this reservation reuse held pages; then return only surplus. */
   if (AdmissionPoolShouldReclaim(pool)) AdmissionPoolReclaimLocked(pool);
+  /* R1: first fill and refill of the emergency reserve, a bounded step per
+   * reservation, only on samples AdmissionPoolMayRefill allows (never while
+   * LowMemoryCondition is set). */
+  (void)AdmissionPoolSlabEmergencyRefill(&pool->Slabs,
+                                         ADMISSION_POOL_EMERGENCY_REFILL_STEP);
   us = AdmissionPoolElapsedUs(start);
   ++pool->ReserveCalls;
   pool->ReserveUs += us;
@@ -1010,11 +1069,24 @@ static ULONGLONG AdmissionPoolPressureSleep(PKEVENT HighMemory, ULONGLONG Ms) {
  * STATUS_NO_MEMORY only when memory the call needs cannot be allocated. */
 _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
     ADMISSION_CONTEXT *Context, ULONGLONG Bytes) {
+  return AdmissionMemoryPoolReserveEx(Context, Bytes, FALSE);
+}
+
+/* R1: MustComplete marks a creation the D3D12 UMD issued inside an
+ * ExecuteCommandLists replay (ADMISSION_WIN32_ALLOCATION_INTENT_MUST_COMPLETE).
+ * Every attempt of such a creation may be covered from the emergency reserve
+ * when the floor refuses it (render_pool_slab.h); when the reserve cannot
+ * cover it, the path is the one below, unchanged: the same wait, the same
+ * fast-fail window, the same refusal. Unmarked creations never see the
+ * reserve. */
+_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserveEx(
+    ADMISSION_CONTEXT *Context, ULONGLONG Bytes, BOOLEAN MustComplete) {
   ADMISSION_POOL_RUNTIME *pool;
   ULONG reason = ADMISSION_POOL_REFUSAL_NONE;
+  const ULONG flags = MustComplete ? ADMISSION_POOL_RESERVE_MUST_COMPLETE : 0u;
   ULONGLONG charged = 0ULL, wall = 0ULL, step;
   PKEVENT high = NULL, low = NULL;
-  BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes, &reason);
+  BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes, flags, &reason);
   if (reserved || !AdmissionPoolPressureWaits(reason)) return reserved;
   for (;;) {
     if (AdmissionMemoryPoolLock(Context) == NULL) break;
@@ -1038,7 +1110,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
         (reason == ADMISSION_POOL_REFUSAL_HEADROOM &&
          !AdmissionPoolPressureEventSet(high)))
       continue;
-    reserved = AdmissionPoolReserveOnce(Context, Bytes, &reason);
+    reserved = AdmissionPoolReserveOnce(Context, Bytes, flags, &reason);
     if (reserved || !AdmissionPoolPressureWaits(reason)) break;
   }
   if (AdmissionMemoryPoolLock(Context) != NULL) {
@@ -1250,6 +1322,9 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
         AdmissionPoolSlabUnreserve(&pool->Slabs, 0ULL);
         pool->Slabs.SpareLimit = spare;
       }
+      /* R1: the periodic wake also retries the emergency reserve's refill. */
+      (void)AdmissionPoolSlabEmergencyRefill(&pool->Slabs,
+                                             ADMISSION_POOL_EMERGENCY_REFILL_STEP);
       pool->StageExact = TRUE;
       AdmissionMemoryPoolUnlock(pool->Context);
     }
@@ -1730,6 +1805,24 @@ static BOOLEAN AdmissionPoolReadDword(HANDLE Key, PCWSTR Name, ULONG *Value) {
   return TRUE;
 }
 
+/* R1 kill switch: REG_DWORD Wom1PoolMustCompleteReserve=0 (device key)
+ * turns the emergency reserve off: no slab is taken for it, the KMD does not
+ * publish AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE, the UMD therefore
+ * marks nothing, and the pool behaves exactly as before R1. Absent, another
+ * type or any other value: on (ADMISSION_POOL_EMERGENCY_SLABS). */
+static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG value = 1u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return TRUE;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolMustCompleteReserve", &value))
+    value = 1u;
+  ZwClose(key);
+  return value != 0u;
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2075,6 +2168,12 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->HighMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\HighMemoryCondition");
   pool->LowMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\LowMemoryCondition");
   pool->Slabs.MayGrow = AdmissionPoolMayGrow;
+  /* R1: the emergency reserve; nothing is taken here (see
+   * ADMISSION_POOL_EMERGENCY_REFILL_STEP). */
+  pool->Slabs.MayRefill = AdmissionPoolMayRefill;
+  pool->Slabs.MayDraw = AdmissionPoolMayDraw;
+  pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)
+      ? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;
   pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;
@@ -2218,6 +2317,16 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStop(ADMISSION_CONTEXT *Context) 
                 sizeof(Context->Memory.Topology.Pool));
   if (Context->Memory.Topology.SegmentCount == 3u)
     Context->Memory.Topology.SegmentCount = 2u;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolMustCompleteReserve(
+    ADMISSION_CONTEXT *Context) {
+  BOOLEAN configured;
+  if (AdmissionMemoryPoolLock(Context) == NULL) return FALSE;
+  configured = ((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)
+      ->Slabs.EmergencyTarget != 0ULL ? TRUE : FALSE;
+  AdmissionMemoryPoolUnlock(Context);
+  return configured;
 }
 
 _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolView(

@@ -117,6 +117,7 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
 __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
+BOOLEAN AdmissionMemoryPoolReserveEx(ADMISSION_CONTEXT *, ULONGLONG, BOOLEAN);
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
@@ -792,6 +793,145 @@ static void test_extension_needs_high_memory(void) {
     }
 }
 
+/* R1 fixture: the pool as AdmissionPoolDemandStart configures it with the
+ * emergency reserve on (Wom1PoolMustCompleteReserve absent). */
+static void reset_emergency(void) {
+    reset();
+    strict_floor = 1; /* no Windows page while LowMemory is set, ever */
+    pool.Slabs.MayRefill = AdmissionPoolMayRefill;
+    pool.Slabs.MayDraw = AdmissionPoolMayDraw;
+    pool.Slabs.EmergencyTarget = ADMISSION_POOL_EMERGENCY_SLABS;
+    pool.Slabs.ReserveCap = 8192;
+    pool.BaseGranules = 8192;
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 through the real Windows wrappers: the reserve is first taken a bounded
+ * step per reservation, only while the floor allows a slab; under
+ * LowMemoryCondition a must-complete creation is covered from it with no
+ * wait and no Windows page while an ordinary creation is refused as before;
+ * pressure reclaim and the periodic worker leave it; it is NEVER refilled
+ * while LowMemory is set (EXP1911) and is refilled once it clears; when it
+ * cannot cover a request the creation waits and fails exactly like an
+ * ordinary one. */
+static void test_must_complete_emergency_reserve(void) {
+    unsigned before;
+    reset_emergency();
+    assert(ADMISSION_POOL_EMERGENCY_REFILL_STEP == 4);
+    /* First fill: 4 slabs per reservation, none at start. */
+    assert(pool.Slabs.EmergencySlabs == 0);
+    for (unsigned i = 1; i <= 8; ++i) {
+        assert(AdmissionMemoryPoolReserve(&context, G));
+        assert(pool.Slabs.EmergencySlabs == 4 * i);
+    }
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33);
+    assert(pool.Slabs.Reserved == 9 && pool.Slabs.Stats.EmergencyRefills == 32);
+    /* Low memory. Ordinary: refused, the reserve untouched. */
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserve(&context, 40 * G));
+    assert(!AdmissionMemoryPoolReserveEx(&context, 40 * G, FALSE));
+    assert(pool.Slabs.EmergencySlabs == 32 && allocations == 33 && !sleeps);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
+    /* Must-complete: 23 held slots + one reserve slab; no wait, no page. */
+    pool.Pressure.BudgetMs = 2000;
+    assert(AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
+    assert(pool.Slabs.EmergencySlabs == 31 && allocations == 33 && !sleeps);
+    assert(pool.Slabs.Reserved == 49 && pool.ReservedAllocations == 10);
+    assert(pool.Slabs.Stats.MustCompleteDraws == 1 && pool.Slabs.Stats.MustCompleteDrawSlabs == 1);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 2);
+    assert(pool.Slabs.Stats.ReserveFailures == 2 && !pool.Pressure.Waits);
+    /* Pressure reclaim and the periodic worker under LowMemory: the reserve
+     * stays, and is not refilled. */
+    AdmissionMemoryPoolReclaim(&context);
+    worker_tick();
+    worker_tick();
+    assert(releases == 0 && allocations == 33 && pool.Slabs.EmergencySlabs == 31);
+    assert(pool.Slabs.Stats.Slabs == 33);
+    /* A request the reserve cannot cover takes today's path: the same wait,
+     * the same refusal, the same counters as an ordinary creation. */
+    before = sleeps;
+    assert(!AdmissionMemoryPoolReserveEx(&context, 33 * 32 * G, TRUE));
+    assert(sleeps - before == 40 && pool.Pressure.Waits == 1 && pool.Pressure.TimedOut == 1);
+    assert(pool.Slabs.EmergencySlabs == 31 && pool.Slabs.Reserved == 49);
+    assert(pool.Slabs.Stats.MustCompleteExhausted == 1);
+    assert(pool.RefusalCounts[ADMISSION_POOL_REFUSAL_LOW_MEMORY - 1] == 3);
+    assert(pool.LastReserveFailure.RequestBytes == 33 * 32 * G);
+    assert(!AdmissionMemoryPoolReserveEx(&context, 33 * 32 * G, TRUE)); /* fast-fail window */
+    assert(sleeps - before == 40 && pool.Pressure.FastFails == 1);
+    /* ... while one it can cover still succeeds inside that window. */
+    assert(AdmissionMemoryPoolReserveEx(&context, 31 * 32 * G, TRUE));
+    assert(pool.Slabs.EmergencySlabs == 0 && allocations == 33);
+    /* LowMemory clears: the refill resumes (reservation and worker). */
+    low = 0;
+    worker_tick();
+    assert(pool.Slabs.EmergencySlabs == 4 && allocations == 37);
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(pool.Slabs.EmergencySlabs == 8);
+    /* A missing signal is no floor the reserve covers, and refills nothing. */
+    pool.LowMemory = NULL;
+    before = allocations;
+    assert(!AdmissionMemoryPoolReserveEx(&context, 20 * 32 * G, TRUE));
+    worker_tick();
+    assert(pool.Slabs.EmergencySlabs == 8 && allocations == before);
+    assert(pool.LastReserveFailure.Reason == ADMISSION_POOL_REFUSAL_NO_SIGNAL);
+    /* A stopping pool takes nothing more. */
+    pool.LowMemory = &low;
+    pool.Stopping = 1;
+    assert(!AdmissionPoolMayRefill(&pool));
+    pool.Stopping = 0;
+    assert(AdmissionPoolMayRefill(&pool));
+
+    /* Reserve off (Wom1PoolMustCompleteReserve=0): the mark changes nothing. */
+    reset_emergency();
+    pool.Slabs.EmergencyTarget = 0;
+    assert(AdmissionMemoryPoolReserve(&context, G));
+    assert(allocations == 1 && pool.Slabs.EmergencySlabs == 0);
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserveEx(&context, 40 * G, TRUE));
+    assert(pool.Slabs.Stats.MustCompleteExhausted == 0 && allocations == 1);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * R1 rule 9 and the bound of rule 4 at the rc109/rc115 headroom floor: with
+ * the reserve held, ordinary growth is refused at exactly the slab where it
+ * was refused without it; marked creations past that floor can use up the
+ * reserve and nothing else, because a reserve is not refilled where the
+ * floor refuses an ordinary slab. */
+static void test_emergency_reserve_at_the_headroom_floor(void) {
+    unsigned refused_at[2] = {0, 0};
+    for (unsigned with = 0; with < 2; ++with) {
+        reset_emergency();
+        if (!with) pool.Slabs.EmergencyTarget = 0;
+        pool.BaseGranules = 64; /* default share: two slabs */
+        pool.NeutralHeadroomGranules = 32;
+        for (unsigned i = 0; with && i < 8; ++i) {
+            assert(AdmissionMemoryPoolReserve(&context, 0x1000));
+            AdmissionMemoryPoolUnreserve(&context, 0x1000);
+        }
+        assert(pool.Slabs.EmergencySlabs == (with ? 32u : 0u));
+        high = 0; /* neutral: one slab of headroom past the share */
+        for (unsigned i = 1; i <= 6 && !refused_at[with]; ++i)
+            if (!AdmissionMemoryPoolReserve(&context, 32 * G)) refused_at[with] = i;
+        assert(pool.LastReserveFailure.Reason == ADMISSION_POOL_REFUSAL_HEADROOM);
+        assert(pool.HeadroomRefusals == 1);
+    }
+    assert(refused_at[0] == 4 && refused_at[1] == refused_at[0]);
+    /* State: reserve full, ordinary growth refused (HEADROOM, LowMemory clear). */
+    {
+        unsigned taken = allocations, covered = 0;
+        while (AdmissionMemoryPoolReserveEx(&context, 32 * G, TRUE)) ++covered;
+        assert(covered == 32 && pool.Slabs.EmergencySlabs == 0);
+        assert(allocations == taken); /* not one page past the floor */
+        worker_tick();
+        assert(pool.Slabs.EmergencySlabs == 0 && allocations == taken);
+        assert(pool.Slabs.Stats.MustCompleteExhausted == 1);
+        high = 1; /* plenty of memory again: growth and the refill resume */
+        assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+        assert(pool.Slabs.EmergencySlabs == 4 && allocations == taken + 5);
+    }
+}
+
 int main(void) {
     test_extension_needs_high_memory();
     test_tvb_lease_zero_skip();
@@ -809,6 +949,8 @@ int main(void) {
     test_pressure_wait_recovers();
     test_pressure_wait_budget_and_fast_fail();
     test_pressure_kill_switch();
+    test_must_complete_emergency_reserve();
+    test_emergency_reserve_at_the_headroom_floor();
     AdmissionPoolSlabDrain(&pool.Slabs);
     return 0;
 }

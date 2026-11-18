@@ -1995,6 +1995,17 @@ VOID AdmissionMemoryPoolForget(_In_opt_ ADMISSION_CONTEXT *Context,
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN AdmissionMemoryPoolReserve(_In_opt_ ADMISSION_CONTEXT *Context,
                                    ULONGLONG Bytes);
+/* R1: as Reserve; MustComplete (a creation the D3D12 UMD issued inside an
+ * ExecuteCommandLists replay) lets a floor refusal be covered from the
+ * pool's emergency reserve (render_pool_slab.h). */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionMemoryPoolReserveEx(_In_opt_ ADMISSION_CONTEXT *Context,
+                                     ULONGLONG Bytes, BOOLEAN MustComplete);
+/* R1: TRUE while the demand pool runs with the emergency reserve configured
+ * (Wom1PoolMustCompleteReserve not 0); the KMD then publishes
+ * AGX_WIN32_DEVICE_FEATURE_MUST_COMPLETE_RESERVE. */
+_IRQL_requires_max_(APC_LEVEL)
+BOOLEAN AdmissionMemoryPoolMustCompleteReserve(_In_opt_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolUnreserve(_In_opt_ ADMISSION_CONTEXT *Context,
                                   ULONGLONG Bytes);

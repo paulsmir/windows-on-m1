@@ -46,6 +46,30 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         self.run_policy(cpp=True)
 
+    def test_emergency_reserve_is_configured_at_start_and_can_be_switched_off(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        R1: the pool start installs the reserve's samplers and target before
+        the pool is published, takes no slab itself, and REG_DWORD
+        Wom1PoolMustCompleteReserve=0 leaves the target 0 (the pre-R1 pool).
+        """
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        reader = function(source, 'AdmissionPoolEmergencyEnabled')
+        self.assertIn('L"Wom1PoolMustCompleteReserve"', reader)
+        self.assertIn('return value != 0u;', reader)
+        self.assertIn('ZwClose(key)', reader)
+        start = function(source, 'AdmissionPoolDemandStart')
+        for line in ('pool->Slabs.MayRefill = AdmissionPoolMayRefill;',
+                     'pool->Slabs.MayDraw = AdmissionPoolMayDraw;',
+                     'pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)',
+                     '? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;'):
+            self.assertIn(line, start)
+            self.assertLess(start.index(line), start.index('Context->PoolDemand = pool;'))
+        self.assertNotIn('AdmissionPoolSlabEmergencyRefill', start)
+        self.assertEqual(source.count('AdmissionPoolSlabEmergencyRefill('), 2)
+        published = function(source, 'AdmissionMemoryPoolMustCompleteReserve')
+        self.assertIn('->Slabs.EmergencyTarget != 0ULL', published)
+
     def test_pressure_wait_kill_switch_reaches_the_pool(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
@@ -68,7 +92,10 @@ class PoolHeadroomTest(unittest.TestCase):
 
     def run_policy(self, cpp=False):
         source = (RENDER / 'src/pool_windows.c').read_text()
-        names = ['AdmissionPoolMayGrow', 'AdmissionPoolShouldReclaim']
+        # R1: the floor verdict shared by growth and the emergency reserve.
+        names = ['AdmissionPoolEventState', 'AdmissionPoolFloorReason',
+                 'AdmissionPoolMayGrow', 'AdmissionPoolMayRefill',
+                 'AdmissionPoolMayDraw', 'AdmissionPoolShouldReclaim']
         if 'static VOID AdmissionPoolReclaimLocked(' in source:
             names.append('AdmissionPoolReclaimLocked')
         # rc104: the floor wait wraps one reservation attempt.
@@ -78,14 +105,15 @@ class PoolHeadroomTest(unittest.TestCase):
         if 'static BOOLEAN AdmissionPoolPressureWaits(' in source:
             names.append('AdmissionPoolPressureWaits')
         names += ['AdmissionMemoryPoolExecuted', 'AdmissionMemoryPoolReserve',
-                  'AdmissionMemoryPoolUnreserve',
+                  'AdmissionMemoryPoolReserveEx', 'AdmissionMemoryPoolUnreserve',
                   'AdmissionMemoryPoolReclaim', 'AdmissionPoolReclaimWork',
                   'AdmissionPoolZeroLeaseTimed', 'AdmissionMemoryPoolTvbTake',
                   'AdmissionMemoryPoolTvbGive']
         with tempfile.TemporaryDirectory(prefix='pool-headroom-') as tmp:
             tmp = Path(tmp)
             defines = re.findall(r'^#define ADMISSION_POOL_(?:SPARE_SLABS|CACHE_SLABS|'
-                                 r'RELEASE_DELAY_MS|PREFILL_MIN_BYTES) .*$', source, re.M)
+                                 r'RELEASE_DELAY_MS|PREFILL_MIN_BYTES|'
+                                 r'EMERGENCY_REFILL_STEP) .*$', source, re.M)
             (tmp / 'pool_policy.inc').write_text('\n'.join(defines) + '\n\n' +
                 '\n\n'.join(function(source, n) for n in names))
             exe = tmp / 'headroom'
