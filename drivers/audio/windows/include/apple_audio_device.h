@@ -102,8 +102,7 @@ typedef struct _AA_STREAM_RECEIPT {
     ULONG MdlBytes[2];      /* RtPacketBuffer byte count per packet (0 = none) */
     ULONG RtOffset[2];      /* RtPacketOffset per packet */
     LONG AllocStatus;       /* first failing status inside PK_ALLOC (contiguous memory, MDL), 0 = all succeeded */
-    ULONG BufferFlags;      /* bit 0: non-cached contiguous memory, bit 1: MDL trimmed to the page-rounded packet,
-                             * bit 2: DiagRtCached switch read as 1 (cached 1-packet buffer, diagnostic only) */
+    ULONG BufferFlags;      /* bit 0: non-cached contiguous memory, bit 1: MDL trimmed to the page-rounded packet */
 } AA_STREAM_RECEIPT;
 
 /* Jack receipt (EXP2739: an unplug that was likely not seen): JackRcpt under the service Parameters key. */
@@ -273,9 +272,7 @@ EVT_WDF_INTERRUPT_ISR AaAdmacIsr;
 EVT_WDF_INTERRUPT_DPC AaAdmacDpc;
 
 /* dart.c */
-/* Cached = TRUE only for the DiagRtCached diagnostic (NOT a shipping configuration: the audio node's _CCA is 0
- * and no cache maintenance is done for DMA); FALSE = non-cached contiguous memory (default). */
-NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _In_ BOOLEAN Cached, _Out_ AA_RT_BUFFER *Buffer);
+NTSTATUS AaDmaAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ SIZE_T Bytes, _Out_ AA_RT_BUFFER *Buffer);
 VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer);
 NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ enum aa_rt_dir Dir,
                   _In_ ULONG Index);
