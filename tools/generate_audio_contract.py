@@ -10,6 +10,8 @@ docs/drivers/audio/DESIGN.md "Build and install"):
 * drivers/audio/acpi/<MACHINE>AppleAudio.asl.inc - the ACPI device per machine;
 * drivers/audio/acpi/<MACHINE>AppleAudioAmpBus.asl.inc - the same device plus the optional
   amplifier I2C range (P1), only for machines whose contract has mmio.amp_i2c;
+* drivers/audio/acpi/<MACHINE>AppleAudioSpeakerPrereq.asl.inc - the same device plus both
+  optional ranges, amplifier I2C (P1) and the SDZ guard page (P2), for machines with both;
 * drivers/audio/m1n1/hv_apple_audio_<machine>.generated.h - m1n1 constants.
 
 Porting to a new Mac = add config/<machine>-audio.json and rerun this tool.
@@ -33,8 +35,14 @@ MMIO_ORDER = ["mca_cluster", "mca_switch", "admac", "nco", "codec_i2c", "dart"]
 # out of MMIO_ORDER on purpose: the six required ranges are what the m1n1 A1 platform check
 # compares (HV_AUDIO_MMIO_COUNT) and what the installed driver demands in _CRS, so an optional
 # role can neither refuse the headphone platform nor change the default ACPI table.  amp_i2c
-# appears only in the AmpBus ACPI variant and in the m1n1 APPLE_AUDIO_AMP_BUS check.
-OPTIONAL_MMIO_ORDER = ["amp_i2c"]
+# appears only in the AmpBus / SpeakerPrereq ACPI variants and in the m1n1 APPLE_AUDIO_AMP_BUS check.
+# sdz_guard (P2) is synthetic: the m1n1 EL2 guard page at an IPA outside /arm-io (HV_SDZG_IPA /
+# HV_SDZG_SIZE in m1n1 src/hv_apple_audio_guard.h), so it has no ADT node: one 4 KiB page on a
+# 16 KiB aligned base (alone in its stage-2 granule) instead of the 16 KiB block rule.
+OPTIONAL_MMIO_ORDER = ["amp_i2c", "sdz_guard"]
+SYNTHETIC_PAGE = 0x1000
+# ACPI variants: file suffix -> the optional roles they add (in _CRS order after the six).
+ASL_VARIANTS = {"": (), "AmpBus": ("amp_i2c",), "SpeakerPrereq": ("amp_i2c", "sdz_guard")}
 IRQ_ORDER = ["admac", "codec_i2c"]
 CODECS = {"cs42l83": "AA_CODEC_CS42L83"}
 AMPS = {"tas2770": "AA_AMP_TAS2770"}
@@ -65,12 +73,25 @@ def load_contract(path):
     if not set(MMIO_ORDER) <= set(c["mmio"]) <= set(MMIO_ORDER + OPTIONAL_MMIO_ORDER) \
             or set(c["interrupts"]) != set(IRQ_ORDER):
         raise ValueError(f"{path}: unexpected audio resource set")
+    spans = []
     for name in mmio_roles(c):
-        base, size = _int(c["mmio"][name]["base"]), _int(c["mmio"][name]["size"])
-        if base % 0x4000 or size % 0x4000 or size == 0:
-            raise ValueError(f"{path}: {name}: MMIO must be 16 KiB aligned")
-        if (name in OPTIONAL_MMIO_ORDER) != ("optional" in c["mmio"][name]):
+        m = c["mmio"][name]
+        base, size = _int(m["base"]), _int(m["size"])
+        if "adt_path" in m:
+            if base % 0x4000 or size % 0x4000 or size == 0:
+                raise ValueError(f"{path}: {name}: MMIO must be 16 KiB aligned")
+        elif name != "sdz_guard" or not m.get("synthetic") or base % 0x4000 or size != SYNTHETIC_PAGE:
+            raise ValueError(f"{path}: {name}: a role without an ADT node must be the synthetic guard page "
+                             "(one 4 KiB page, 16 KiB aligned base)")
+        if (name in OPTIONAL_MMIO_ORDER) != ("optional" in m):
             raise ValueError(f"{path}: {name}: only the optional roles carry 'optional'")
+        spans.append((base, base + size, name))
+    spans.sort()
+    for (b0, e0, n0), (b1, e1, n1) in zip(spans, spans[1:]):
+        if b1 < e0:  # the driver identifies each _CRS range by its exact base and size
+            raise ValueError(f"{path}: MMIO roles {n0} and {n1} overlap")
+    if "sdz_guard" in c["mmio"] and c["mmio"]["sdz_guard"]["optional"] != "sdz_guard":
+        raise ValueError(f"{path}: sdz_guard belongs to the sdz_guard option")
     if "amp_i2c" in c["mmio"]:
         amp_bus_amp(c, path)
     vints = [c["interrupts"][n]["guest_vintid"] for n in IRQ_ORDER]
@@ -244,18 +265,31 @@ def _qword(base, size):
                 0x{size:016X}, ,, , AddressRangeMemory, TypeStatic)"""
 
 
-def render_asl(c, amp_bus=False):
-    """The AUDI device.  amp_bus=False: the six required ranges (the installed driver demands
-    exactly six).  amp_bus=True: plus memory 6, the amplifier I2C bus (only a driver that accepts
-    the optional seventh range may be paired with this variant)."""
-    roles = mmio_roles(c) if amp_bus else MMIO_ORDER
-    if amp_bus and "amp_i2c" not in roles:
-        raise ValueError("amp_bus variant needs mmio.amp_i2c")
+_ASL_ORDER = {
+    (): "// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART; interrupt 0 ADMAC,\n// 1 codec I2C.",
+    ("amp_i2c",): "// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART, 6 amplifier I2C\n"
+                  "// (AmpBus variant, P1: mapped by AppleAudio, never accessed without the speaker\n"
+                  "// build); interrupt 0 ADMAC, 1 codec I2C (the amplifier bus is polled, no IRQ).",
+    ("amp_i2c", "sdz_guard"): "// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART, 6 amplifier I2C (P1),\n"
+                              "// 7 SDZ guard page (P2, m1n1 EL2 page; SpeakerPrereq variant: both mapped by\n"
+                              "// AppleAudio, never accessed without the speaker build); interrupt 0 ADMAC,\n"
+                              "// 1 codec I2C (the amplifier bus is polled, no IRQ).",
+}
+
+
+def render_asl(c, optional=()):
+    """The AUDI device: the six required ranges, then the optional roles named (an ASL_VARIANTS
+    entry).  0.1.12.10 and earlier demand exactly six memory ranges; a variant with optional roles
+    needs a driver that accepts them (AaMachineMemAccept)."""
+    optional = tuple(optional)
+    if optional not in _ASL_ORDER:
+        raise ValueError(f"no ACPI variant for optional roles {optional}")
+    missing = [n for n in optional if n not in c["mmio"]]
+    if missing:
+        raise ValueError(f"ACPI variant needs mmio {missing}")
+    roles = MMIO_ORDER + list(optional)
     mem = "\n".join(_qword(_int(c["mmio"][n]["base"]), _int(c["mmio"][n]["size"])) for n in roles)
-    order = ("// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART, 6 amplifier I2C\n"
-             "// (AmpBus variant, P1: mapped by AppleAudio, never accessed without the speaker\n"
-             "// build); interrupt 0 ADMAC, 1 codec I2C (the amplifier bus is polled, no IRQ).")\
-        if amp_bus else "// switch, 2 ADMAC, 3 NCO, 4 codec I2C, 5 audio DART; interrupt 0 ADMAC,\n// 1 codec I2C."
+    order = _ASL_ORDER[optional]
     irqs = "\n".join(
         f"""        Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
         {{
@@ -298,9 +332,9 @@ def outputs():
         raise ValueError("no config/*-audio.json")
     rendered = {C_TABLE: render_c(contracts)}
     for c in contracts:
-        rendered[ACPI_DIR / f"{c['machine_id'].upper()}AppleAudio.asl.inc"] = render_asl(c)
-        if "amp_i2c" in c["mmio"]:
-            rendered[ACPI_DIR / f"{c['machine_id'].upper()}AppleAudioAmpBus.asl.inc"] = render_asl(c, amp_bus=True)
+        for suffix, optional in ASL_VARIANTS.items():
+            if all(n in c["mmio"] for n in optional):
+                rendered[ACPI_DIR / f"{c['machine_id'].upper()}AppleAudio{suffix}.asl.inc"] = render_asl(c, optional)
         rendered[M1N1_DIR / f"hv_apple_audio_{c['machine_id']}.generated.h"] = render_m1n1(c)
     return contracts, rendered
 

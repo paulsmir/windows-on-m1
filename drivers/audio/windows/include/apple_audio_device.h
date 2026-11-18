@@ -29,9 +29,10 @@
 
 #define AA_POOL_TAG 'oduA'
 
-/* Resource order fixed by tools/generate_audio_contract.py (aa_mmio_role): AA_MEM_COUNT required
- * ranges; up to AA_MEM_MAX with the optional amp-bus range of the AmpBus ACPI variant (P1), which
- * this driver maps but never accesses. */
+/* Memory roles from tools/generate_audio_contract.py (aa_mmio_role), Mem[] indexed by role:
+ * AA_MEM_COUNT required ranges, plus any of the machine's optional ones (P1 amp bus, P2 SDZ guard
+ * page: AmpBus / SpeakerPrereq ACPI variants), which this driver maps but never accesses.  Each
+ * _CRS range is identified by its exact base and size. */
 #define AA_MEM_COUNT AA_MMIO_COUNT
 #define AA_MEM_MAX AA_MMIO_MAX
 #define AA_IRQ_ADMAC AA_IRQ_ROLE_ADMAC

@@ -14,6 +14,8 @@ from tools import audio_a0_inventory as a0  # noqa: E402
 def matching_inventory(c):
     nodes = {}
     for role, m in c["mmio"].items():
+        if "adt_path" not in m:
+            continue  # synthetic EL2 page (sdz_guard): no ADT node
         n = nodes.setdefault(m["adt_path"], {"present": True, "reg": [], "interrupts": [], "clock_ids": []})
         while len(n["reg"]) <= m["reg_index"]:
             n["reg"].append(["0x0", "0x0"])

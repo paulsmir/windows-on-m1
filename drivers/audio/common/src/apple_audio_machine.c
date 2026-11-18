@@ -31,18 +31,32 @@ const struct aa_machine *AaMachineFind(const char *machine_id, size_t len)
     return NULL;
 }
 
-int AaMachineMemAccept(const struct aa_machine *m, uint32_t index, uint64_t base, uint64_t length)
+int AaMachineMemAccept(const struct aa_machine *m, uint32_t seen_mask, uint64_t base, uint64_t length)
 {
-    if (!m || index >= AA_MMIO_MAX || m->mmio[index].size == 0)
-        return 0; /* beyond the roles, or an optional role this machine does not have */
-    return m->mmio[index].base == base && m->mmio[index].size == length;
+    uint32_t role;
+
+    if (!m || length == 0)
+        return -1;
+    for (role = 0; role < AA_MMIO_MAX; role++) {
+        /* size 0 = an optional role this machine does not have: never matches */
+        if (m->mmio[role].size != 0 && m->mmio[role].base == base && m->mmio[role].size == length)
+            return (seen_mask & (1u << role)) ? -1 : (int)role;
+    }
+    return -1;
 }
 
-int AaMachineMemCountOk(const struct aa_machine *m, uint32_t count)
+int AaMachineMemSetOk(const struct aa_machine *m, uint32_t seen_mask)
 {
-    if (!m)
+    const uint32_t required = (1u << AA_MMIO_COUNT) - 1u;
+    uint32_t role;
+
+    if (!m || (seen_mask & required) != required || (seen_mask >> AA_MMIO_MAX) != 0)
         return 0;
-    return count == AA_MMIO_COUNT || (count == AA_MMIO_MAX && m->mmio[AA_MMIO_AMP_I2C].size != 0);
+    for (role = AA_MMIO_COUNT; role < AA_MMIO_MAX; role++) {
+        if ((seen_mask & (1u << role)) && m->mmio[role].size == 0)
+            return 0;
+    }
+    return 1;
 }
 
 int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,

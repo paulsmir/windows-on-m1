@@ -87,48 +87,110 @@ static void TestMachineTable(void)
     CHECK(AaHpCodecOps(AA_CODEC_NONE) == NULL && AaAmpOps(AA_AMP_NONE) == NULL);
 }
 
-/* P1: the _CRS memory contract.  The six required ranges in order; a seventh only where the machine
- * table has the optional amp-bus role (AmpBus ACPI variant), with its exact base and size. */
+/* The driver's _CRS memory loop (device.c AaEvtPrepareHardware) over a descriptor list: 1 = the
+ * device would start (every range accepted, the set complete), with the accepted role set. */
+static int CrsParse(const struct aa_machine *m, const struct aa_mmio_desc *d, uint32_t n, uint32_t *seen_out)
+{
+    uint32_t i, seen = 0;
+
+    for (i = 0; i < n; i++) {
+        int role = AaMachineMemAccept(m, seen, d[i].base, d[i].size);
+        if (role < 0)
+            return 0;
+        seen |= 1u << role;
+    }
+    if (seen_out)
+        *seen_out = seen;
+    return AaMachineMemSetOk(m, seen);
+}
+
+/* P1/P2: the _CRS memory contract.  The six required ranges plus any subset of the machine's
+ * optional roles (amp I2C bus, SDZ guard page), each with its exact base and size, once, in any
+ * order; everything else fails closed. */
 static void TestOptionalMmio(void)
 {
     const struct aa_machine *m = M();
-    const struct aa_mmio_desc *amp = &m->mmio[AA_MMIO_AMP_I2C];
-    struct aa_machine no_amp;
-    uint32_t i, j;
+    const struct aa_mmio_desc *amp = &m->mmio[AA_MMIO_AMP_I2C], *guard = &m->mmio[AA_MMIO_SDZ_GUARD];
+    struct aa_mmio_desc d[AA_MMIO_MAX + 2];
+    struct aa_machine no_opt;
+    uint32_t i, j, seen;
 
-    CHECK(AA_MMIO_AMP_I2C == AA_MMIO_COUNT && AA_MMIO_MAX == AA_MMIO_COUNT + 1);
-    for (j = 0; j < AA_MMIO_COUNT; j++) {
-        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base, m->mmio[j].size) == 1);
-        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base + 0x4000u, m->mmio[j].size) == 0);
-        CHECK(AaMachineMemAccept(m, j, m->mmio[j].base, m->mmio[j].size * 2u) == 0);
-        CHECK(AaMachineMemAccept(m, j, amp->base, amp->size) == 0); /* order is part of the contract */
-    }
-    /* j313 carries the amp bus (config/j313-audio.json mmio.amp_i2c, 16 KiB, distinct from the six). */
+    CHECK(AA_MMIO_AMP_I2C == AA_MMIO_COUNT && AA_MMIO_SDZ_GUARD == AA_MMIO_COUNT + 1 &&
+          AA_MMIO_MAX == AA_MMIO_COUNT + 2);
+    /* j313 carries both optional roles (config/j313-audio.json): a 16 KiB I2C block and the 4 KiB
+     * guard page on a 16 KiB aligned base; no role overlaps another. */
     CHECK(amp->base && amp->size == 0x4000u && !(amp->base & 0x3fffu));
-    for (j = 0; j < AA_MMIO_COUNT; j++)
-        CHECK(amp->base + amp->size <= m->mmio[j].base || m->mmio[j].base + m->mmio[j].size <= amp->base);
-    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base, amp->size) == 1);
-    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base + 0x4000u, amp->size) == 0);
-    CHECK(AaMachineMemAccept(m, AA_MMIO_AMP_I2C, amp->base, 0x8000u) == 0);
-    CHECK(AaMachineMemAccept(m, AA_MMIO_MAX, amp->base, amp->size) == 0);
-    CHECK(AaMachineMemAccept(NULL, 0, m->mmio[0].base, m->mmio[0].size) == 0);
-    CHECK(AaMachineMemCountOk(m, AA_MMIO_COUNT) == 1); /* default ACPI table (MUAUD004) */
-    CHECK(AaMachineMemCountOk(m, AA_MMIO_MAX) == 1);   /* AmpBus variant */
-    CHECK(AaMachineMemCountOk(m, AA_MMIO_COUNT - 1u) == 0 && AaMachineMemCountOk(m, AA_MMIO_MAX + 1u) == 0);
-    CHECK(AaMachineMemCountOk(NULL, AA_MMIO_COUNT) == 0);
+    CHECK(guard->base && guard->size == 0x1000u && !(guard->base & 0x3fffu));
+    for (i = 0; i < AA_MMIO_MAX; i++)
+        for (j = i + 1; j < AA_MMIO_MAX; j++)
+            CHECK(m->mmio[i].base + m->mmio[i].size <= m->mmio[j].base ||
+                  m->mmio[j].base + m->mmio[j].size <= m->mmio[i].base);
 
-    /* A machine without the optional role: exactly six, a seventh range refused. */
-    no_amp = *m;
-    no_amp.mmio[AA_MMIO_AMP_I2C].base = 0;
-    no_amp.mmio[AA_MMIO_AMP_I2C].size = 0;
-    CHECK(AaMachineMemAccept(&no_amp, AA_MMIO_AMP_I2C, amp->base, amp->size) == 0);
-    CHECK(AaMachineMemAccept(&no_amp, AA_MMIO_AMP_I2C, 0, 0) == 0);
-    CHECK(AaMachineMemCountOk(&no_amp, AA_MMIO_COUNT) == 1 && AaMachineMemCountOk(&no_amp, AA_MMIO_MAX) == 0);
+    for (i = 0; i < AA_MMIO_COUNT; i++)
+        d[i] = m->mmio[i];
+    /* 6 (default ACPI table, MUAUD004) */
+    CHECK(CrsParse(m, d, AA_MMIO_COUNT, &seen) == 1 && seen == 0x3fu);
+    /* 6 + amp (AmpBus) */
+    d[6] = *amp;
+    CHECK(CrsParse(m, d, 7, &seen) == 1 && seen == 0x7fu);
+    /* 6 + both (SpeakerPrereq) */
+    d[7] = *guard;
+    CHECK(CrsParse(m, d, 8, &seen) == 1 && seen == 0xffu);
+    /* 6 + guard */
+    d[6] = *guard;
+    CHECK(CrsParse(m, d, 7, &seen) == 1 && seen == 0xbfu);
+    /* any order: optional first, required reversed */
+    d[0] = *guard; d[1] = *amp;
+    for (i = 0; i < AA_MMIO_COUNT; i++)
+        d[2 + i] = m->mmio[AA_MMIO_COUNT - 1u - i];
+    CHECK(CrsParse(m, d, 8, &seen) == 1 && seen == 0xffu);
+    /* a duplicate (same range twice) */
+    for (i = 0; i < AA_MMIO_COUNT; i++)
+        d[i] = m->mmio[i];
+    d[6] = *amp; d[7] = *amp;
+    CHECK(CrsParse(m, d, 8, NULL) == 0);
+    d[6] = m->mmio[AA_MMIO_ADMAC];
+    CHECK(CrsParse(m, d, 7, NULL) == 0);
+    CHECK(AaMachineMemAccept(m, 1u << AA_MMIO_SDZ_GUARD, guard->base, guard->size) == -1);
+    /* a wrong base or size, on a required or an optional range */
+    d[6] = *amp; d[6].base += 0x4000u;
+    CHECK(CrsParse(m, d, 7, NULL) == 0);
+    d[6] = *guard; d[6].size = 0x4000u;
+    CHECK(CrsParse(m, d, 7, NULL) == 0);
+    d[6] = *guard; d[6].base += 0x1000u;
+    CHECK(CrsParse(m, d, 7, NULL) == 0);
+    d[2].base += 0x4000u;
+    CHECK(CrsParse(m, d, AA_MMIO_COUNT, NULL) == 0);
+    d[2] = m->mmio[2]; d[2].size *= 2u;
+    CHECK(CrsParse(m, d, AA_MMIO_COUNT, NULL) == 0);
+    /* a required range missing (5 of 6, or 5 + an optional) */
+    d[2] = m->mmio[2];
+    CHECK(CrsParse(m, d, AA_MMIO_COUNT - 1u, NULL) == 0);
+    d[5] = *amp;
+    CHECK(CrsParse(m, d, AA_MMIO_COUNT, NULL) == 0);
+    CHECK(AaMachineMemAccept(NULL, 0, m->mmio[0].base, m->mmio[0].size) == -1);
+    CHECK(AaMachineMemAccept(m, 0, 0, 0) == -1);
+    CHECK(AaMachineMemSetOk(NULL, 0x3fu) == 0 && AaMachineMemSetOk(m, 0x1ffu) == 0);
 
-    /* Every machine's optional entries are absent or 16 KiB aligned. */
+    /* A machine without optional roles: exactly six; neither optional range is accepted. */
+    no_opt = *m;
+    no_opt.mmio[AA_MMIO_AMP_I2C].base = no_opt.mmio[AA_MMIO_AMP_I2C].size = 0;
+    no_opt.mmio[AA_MMIO_SDZ_GUARD].base = no_opt.mmio[AA_MMIO_SDZ_GUARD].size = 0;
+    for (i = 0; i < AA_MMIO_COUNT; i++)
+        d[i] = m->mmio[i];
+    CHECK(CrsParse(&no_opt, d, AA_MMIO_COUNT, NULL) == 1);
+    d[6] = *amp;
+    CHECK(CrsParse(&no_opt, d, 7, NULL) == 0);
+    d[6] = *guard;
+    CHECK(CrsParse(&no_opt, d, 7, NULL) == 0);
+    CHECK(AaMachineMemSetOk(&no_opt, 0x7fu) == 0 && AaMachineMemSetOk(&no_opt, 0xbfu) == 0);
+
+    /* Every machine's optional entries are absent, or aligned as the generator requires. */
     for (i = 0; i < g_aa_machine_count; i++) {
         const struct aa_mmio_desc *o = &g_aa_machines[i]->mmio[AA_MMIO_AMP_I2C];
+        const struct aa_mmio_desc *g = &g_aa_machines[i]->mmio[AA_MMIO_SDZ_GUARD];
         CHECK((o->base == 0 && o->size == 0) || (o->base && o->size && !(o->base & 0x3fffu) && !(o->size & 0x3fffu)));
+        CHECK((g->base == 0 && g->size == 0) || (g->base && g->size == 0x1000u && !(g->base & 0x3fffu)));
     }
 }
 
