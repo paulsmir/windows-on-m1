@@ -1,4 +1,4 @@
-# Audio — preregistered run sheets (rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
+# Audio — preregistered run sheets (rev 18m: 0.1.12.7 render/capture/jack proven EXP2743-2745; AUDIO-R1 unattended regression on 0.1.12.9; rev 18l: H2-S 0.1.12.8 two runs after EXP2742; rev 18k: H1s-3 PASS EXP2726 - attended H1+H2 on 0.1.12.5, headset only; rev 18j: H1s-2 PASS EXP2705; H1s-3 = 0.1.12.5 unattended, then attended H1+H2; rev 18i: H1s-2 on audplat-fnset 3ed910f0 accepted; rev 18h: H1s-2 = 0.1.12.4 with the I2C controller enable; rev 18g: H1d = 0.1.12.3 D0 receipts after H1s EXP2686 Code 10; rev 18f: H1s unattended start-only with 0.1.12.2; rev 18e: H1 = 0.1.12.1 behind the add-path gate; rev 18d, 2026-11-17; A0 rev 5 PASS EXP2655, M0 v2 PASS EXP2656 on the Wi-Fi profile's v2 base; A1 bb91412e FAILED EXP2668 at launch-contract checkpoint 2, A1 e0b245a2 NOT yet run)
 
 Copy a sheet into `investigation/EXPERIMENTS.md` only when it is actually scheduled: next free EXP
 id, `date -u`, the hashes below re-checked from the files. Each sheet changes exactly one variable
@@ -278,7 +278,35 @@ I2C3, AIC 630), both level. AGX keeps **887** (mailbox) and **889** (scanout) un
 - Failure: a resource conflict, any other PnP change or a boot change -> recovery (Wi-Fi profile
   pair).
 
+## AUDIO-R1 — unattended stream regression with a forced jack (rev 18m; package 0.1.12.9 once built)
+- Scope: everything here needs nobody at the machine. What is proven once and what is not: `STATUS_0.1.12.7.md`.
+- Boot 3ed910f0 + MUAUD004; gate (one run per boot); install 0.1.12.9; then
+  `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0006\0\Device Parameters" /v ForceJackPlugged /t REG_DWORD /d 1 /f` and restart the
+  device (`pnputil /restart-device "ACPI\APPL0006\0"`, or Disable-/Enable-PnpDevice) - the switch is read at PrepareHardware.
+- **Hearing:** the jack stays EMPTY for R1 (the forced state sends real audio to whatever is plugged). If a headset is
+  left plugged, it lies on the desk and nobody wears it. Speakers: SDZ held, no speaker path.
+- Receipts before/after every step: `d0-receipt-decode.ps1` (StreamRcptTx/Rx, JackRcpt), ModelEvents, IRQSTAT v963/v964.
+- Steps and acceptance (each its own pass/fail):
+  | # | Step | Pass |
+  |---|---|---|
+  | 0 | start | D0STEP 499; JackRcpt forcedPlugged 1; Headphones DeviceState 0x1 with nothing plugged; Microphone 0x8 |
+  | 1 | WASAPI exclusive event, 48 kHz / 32 / 24, 10 ms, zeros, 2 s | ALLOC 2 / 3840 / chunk 3840; every step 0; v963 ~100-112/s; admacErrors 0 |
+  | 2 | WASAPI exclusive timer, same format, zeros, 2 s | ALLOC 1 / 4096 / 2048, mdlBytes 4096, flags 0x3; every step 0; v963 ~187/s |
+  | 3 | shared engine, `audio_tone.ps1` 10 s | ALLOC 1 / 20480 / 10240; PREPARE/RUN 0; v963 ~37.5/s; AUDIO_H2_PLAYED ~10 |
+  | 4 | step 2 repeated 20 x back to back | CREATE and CLEANUP +20 each; no step status != 0; admacErrors 0 |
+  | 5 | shared engine 30 min (tone loop or silence) | v963 = 37.5/s x 1800 s within 1 %; admacErrors 0; no HV line; device OK |
+  | 6 | exclusive timer at 44.1 kHz / 32 / 24 (odd frame count: whole buffer twice) | ALLOC 1, chunk = packet size; every step 0; v963 = 44100 / frames-per-chunk per s |
+  | 7 | step 1 and 3 under load (a CPU + disk stress tool for 60 s) | as 1 and 3; admacErrors 0 |
+- Capture is NOT covered by the forced jack (the mic jack is never forced): capture regression needs the headset
+  plugged (it may stay plugged on the desk); then R1-C = WASAPI shared capture 10 s: ALLOC 1 / 20480, every step 0,
+  Rx codec snapshot (ADC_CTL 0x00, ADC_VOLUME 0x00 expected = Linux defaults, HS_BIAS on), admacErrors 0.
+- Stop at once: bugcheck, hang, any HV DART/SError/PACED/STORM line, v963 > 2000/s, or v963 counting with no stream.
+- After: ForceJackPlugged 0 (a reinstall also resets it), remove the package (H1s section 4). Rule: MUAUD004 +
+  AppleAudio only on e0b245a2 or 3ed910f0.
+- The attended session after R1 is a listening check only (plug, unplug, tone, click question).
+
 ## AUDIO-H2-S — stream start with the headset held plugged, 0.1.12.8 (rev 18l, 2026-11-18)
+- **Outcome (EXP2743):** run 1 (0.1.12.7 behaviour) passed; run 2 was not needed. DiagRtCached was removed (2c7b9b2fc).
 - Boot 3ed910f0 + MUAUD004, headset plugged on the desk (nobody wears it), Windows volume 50 %. Package **0.1.12.8**
   `drv-audio-pkg-30af9a1f` (audio/h2-stream 30af9a1ff = 0.1.12.7 26e83fcc4 + DiagRtCached): sys
   5330e0ab87c3c728ff89efaff4a5c66c86906b76b3016ad9dffca611ebaf1361, inf 3e58cc48ab316fa296f7bb203abe23fbc0d63a57fa6f61769728748d9257f2f7,
