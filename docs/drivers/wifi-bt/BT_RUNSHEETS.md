@@ -1789,3 +1789,51 @@ Full text: `bt-refused-counter-full-host-tier.md` in the shared notes folder.
 - Not urgent.
 
 **Recorded in the test header:** the tier-1-to-3 fingerprint pins only the probed shapes.
+
+---
+
+## T4 PASS (EXP2729, bench ledger 91af9fbea): tier 4 is the standing tier on 0.0.20.0
+
+**Result:**
+- Tier-1 regression on 0.0.20.0 PASS.
+- `persist` read back: mode 1, version 0.0.20.0, radio 4, ClearAtShutdown 1.
+- Ordered restart, no hang.
+- At +120 s and +300 s: radio On, 2 enumerators, `BtStatus` 20, `RadioPolicy` 4, `PolicyRefusedTotal` 0 (tier 3 had 0x59 by that time).
+- 0x2006 / 0x2008 / 0x200A admitted with status 0.
+- No 0x0C03 after the burst; `EvHwError` 0, `EvBufOverflow` 0; `ClearAtShutdownUsed` 1.
+- No Bluetooth error or warning event; hypervisor deltas 0.
+- Wi-Fi brought up under tier 4 was clean (firmware up, 38 BSS, trap/halt/stall 0, `TxStatusNonZero` 0), and Bluetooth was unchanged afterwards.
+- **Start order:** Bluetooth's chip start was 2.3 s after kernel start.  On this path Wi-Fi has no firmware until its address is staged, so Bluetooth starts first.
+
+**Standing profile:** AppleBcmBt 0.0.20.0, persistent, `RadioPolicy` 4, ClearAtShutdown 1.
+
+### Correction (a): expected StartDecision of the first persistent boot
+
+The T4 sheet said `0x32201` / PrevExit 3.  **Measured `0x22201` / PrevExit 2, and that is the correct value.**
+- The sheet's own precondition (the tier-1 one-shot regression on 0.0.20.0) made the previous live period a one-shot start.
+- A one-shot start registers no shutdown notification, so `ShutdownSeq` was not written.
+- PrevExit 2 = orderly clear persisted, no notification seen (`bcmbt_start.h`).
+
+**Rule:**
+- The first persistent boot after a one-shot boot shows **PrevExit 2**.
+- **PrevExit 3 is expected from the next ordered restart of a persistent boot** (`0x32001` on the same version; `0x32201` only if the counters' version also changes).
+
+### Amended gate rule (b): StackFailTotal at tier 4
+
+`StackFailTotal` may grow **only** by this exact per-cycle pattern of the Windows advertising cycle:
+
+`0x2006 → 0x2008 → 0x200C → 0x200A answered 0x0C → 0x2005 (status 0) → 0x200A (status 0)`
+
+That is, every `StackFail` entry is `0x??0C200A` and is followed in `StackCmd` / `StackTail` by 0x2005 and 0x200A, both status 0.  Any other failing opcode or status fails the gate.
+
+**Why it is Windows' own order and not caused by this driver** (EXP2729 command log, `evidence/t4/bt-+120.txt` and `bt-+300.txt`):
+- **No 0x2005 before the first enable.**  It appears neither in the start burst #00–#47 nor in the cycle before #51.  The first 0x2005 is #52, right after the controller answered #51 with 0x0C.  It is admitted and answered 0, and #53 0x200A then succeeds.  The second cycle (#58–#63) repeats the same order, and `LesRandAddr` 3 by +300 s matches one 0x2005 per failed enable.
+- **The failure is the controller's.**  The 0x0C entries have the refused bit clear (`0x800c200a`), and `PolicyRefusedTotal` is 0.
+- **Nothing of ours touches the random address.**
+  - The stack itself sends HCI_Reset (#00, 0x0C03), which clears any random address on any controller.
+  - The driver's own setup (calibration, PTB, the public BD address vendor command) runs before the stack starts and never sets a random address.
+  - Our scan parameters use a public own address (`LesScanPrm` 0x01000000).
+  - Controller events are delivered in ring order, and the stack waits for each completion (one credit).
+- **Likely mechanism** (recall, UNVERIFIED): the stack's advertising parameters name a random own address, and an advertising enable with an uninitialised random address is rejected (Core spec: Invalid Parameters; this firmware answers 0x0C).  The stack sets the address only after the failure and retries.  A plain controller would see the same sequence after the stack's own reset.
+
+**Verdict: Windows' own order, not caused by us.**  No fix on our side.  An optional receipt of the 0x2006 Own_Address_Type (counts only) would confirm the mechanism; low priority.
