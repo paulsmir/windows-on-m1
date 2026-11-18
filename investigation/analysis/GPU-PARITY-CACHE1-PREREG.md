@@ -4,6 +4,32 @@ Class D (measurement). Two boots on ONE pair, single variable = the m1n1 make fl
 (system cache enabled by m1n1 / left disabled as iBoot hands it over). No driver change. Ids from the bench.
 Background: shared note `gpu-compute-gap-owners.md`.
 
+## CORRECTION 2026-11-18 (found by the bench before any hardware ran): boot 2 as written would NOT be cache-off
+
+My premise "the flag `MCC_SLC_LEAVE_DISABLED` gives a cache-off boot" was wrong. Every ordered restart returns
+to the RESIDENT proxy stage (the installed m1n1, ecc084da), and that stage runs `mcc_init()` +
+`mcc_enable_cache()` in its own init before the proxy loop. The flag in the chainloaded image only skips a
+second enable; nothing turns the cache off, and "MCC: System level cache enabled" appears in the chainload log
+either way. EXP2243's on/off pair predates the resident stage enabling the cache, so it was not a
+counterexample. The bench reproduced both images bit for bit (6a9c2435, 0fe85e60).
+
+Consequences:
+- Today only CACHE-1a runs = boot 1 (cache on): gather rows held >= 25 s with the MCCDSID line per row,
+  `mmucfg` mid-probe, the GravityMark context run, then PARK-1 (A1-B-A2). The off/on ratio columns of the
+  table below are not read today; what boot 1 alone decides is in "Boot 1 alone" at the end of this section.
+- Validity line added for every boot of this experiment: the plane state is READ, not inferred from a log
+  line - host request `mccplanes` (read-only, `tools/host_request.py`): enable = 0x10 and data/tag ways = 16
+  on all four planes means cache on; enable = 0 and 0 ways (the state iBoot leaves, EXP2242) means off.
+- Whether the cache can be switched off actively at chainload is being derived from sources (the macOS
+  controller has `mccEnableCacheMode(bool)` and a way-clamp control); until that is answered boot 2 does not
+  run and nobody writes the cache controller.
+
+Boot 1 alone: it CAN show, per row, whether the reads group's and the translation group's cache usage follow
+the working set (1 MB against 4 MB against 16 MB; the new-page row), i.e. whether a 1 MB set is resident and
+whether page-table data is cached at 64 MB - the usage half of the table. It CANNOT show whether cache hits are
+slower than they should be (that needs the off/on ratio or a macOS-side number), and it cannot rank
+candidates 1 and 2 against "neither" by timing.
+
 ## Hypothesis
 
 The excess of our GPU memory loads over macOS on identical code has two owners that this experiment separates:
