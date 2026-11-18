@@ -95,6 +95,15 @@ Plausible misses:
   first 12 transfers (all at start), so poll errors are not recorded. Add an error counter.
 There is no interrupt path (codec IRQ 183 is not used). Polling cannot miss a 15 s unplug unless (b) or (c) holds.
 
+**Update 2026-11-18 (architect):** asked whether he unplugged at 18:00:15, Pavel answered "вынимал вроде" (probably,
+not certain). So (a) is unlikely and **a missed unplug is the working assumption** (likely, unproven): the endpoints
+stayed 0x1 at T1+17 s, T1+20 s and 18:02:41. That leaves (b) a status stuck in a transition code after a headset
+unplug with HSBIAS on, or (c) failing poll reads. Both are invisible in 0.1.12.5 and both are closed by the jack
+receipts of section 3 (raw status at every change, last raw value, transition-read count, poll I2C error count).
+**Next sheet:** the unplug is its own timed operator step (exact clock time, one-minute notice), with bench reads at
+T+2 s, T+5 s and T+10 s of the endpoint states and of the jack receipts (last raw TSRS_PLUG_STATUS, transition count,
+poll error count), before any tone step.
+
 ## 5. Unattended stream test without a plug: forced jack state
 
 Yes. A diagnostic switch `ForceJackPlugged` (INF `HKR,,ForceJackPlugged,0x00010001,0`, written 0 at every install;
