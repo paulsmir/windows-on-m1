@@ -156,3 +156,31 @@ foreground and _CPC scale for CS placement.
 - New observation to follow: occupying one P core costs GravityMark 3..25 %, an E core nothing - thread
   placement under CPU contention (arms P4 / P7 / E1 ordered at the bench).
 Details: shared note `gpu-dramfast1-analysis.md`.
+
+## 6. Lever "firmware queue depth / hand-over gaps" sized from recorded hot-ring snapshots (2026-11-18)
+
+Source: 14 mid-run `Wom1JobTiming971Hot` snapshots of GravityMark HD (EXP2331, 2332, 2335, 2337, 2347; ring
+layout v5, 95 frames; one-plane configuration), decoded per job position. Scripts in the session scratchpad
+(not committed). EXP2339 has no mid-run snapshot (my earlier pointer was wrong).
+
+- With the PF1 fold (today's default): R5 and R7 are kicked at depth two in 34/35 and 33/33 frames. The only
+  depth-one render is R3, in 20 of 35 frames, always with refusal 55 = a compositor job in between - which the
+  two-plane path removed (class e = 0 since EXP2363).
+- Firmware-clock gap before a depth-two job: 47..55 us at C0, C2, C4, C6 (and 51..53 us at depth-two renders
+  where a stamp exists). That is the hand-over floor: about 50 us x 8 jobs = about 0.4 ms per frame.
+  Apple's whole non-busy time is 0.19 ms in the same range.
+- Depth-one cost where it still occurs (fold off): complete -> kick 106..123 us, then kick -> firmware start
+  about 256 us on an idle GPU. Critical-path detection 8..119 us per frame.
+- Not measurable from these stamps: a fresh firmware start for renders without a prelude (R1/R3/R5 under the
+  fold, R7): needs the TA start stamp.
+
+Consequence: on the two-plane, fold-on configuration the hand-over that a deeper queue could remove is the
+floor itself, about 0.4 ms against Apple's 0.19 ms: the lever's bound is about 0.2 ms (1 %), not 0.8 ms.
+My earlier 0.8 ms counted the gaps before R5 and R7 from the EXP2366 estimate, which contain tiler time, not
+idle. The mid-run snapshot rider in the R1+R3 checkpoint stays as the confirmation on two planes, but no
+design work on queue depth is justified before it.
+
+Ranking after this: cross-frame lead 0.27..0.35 ms; hand-over floor <= 0.2 ms; DRAM <= 1.3 % PERF; constant-
+buffer loads <= 0.13 ms; R5 stores <= 0.15 ms - together about 5 % of a 16 % gap. About 2.4 of the 3.1 ms are
+GPU WORK time above Apple's (compute 1.29 ms, render rows 1.13 ms), i.e. the memory-path question that CACHE-1
+tests is where parity is decided.
