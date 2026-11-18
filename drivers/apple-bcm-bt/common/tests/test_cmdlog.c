@@ -49,6 +49,25 @@ int main(void)
     CHECK(bcmbt_cmdlog_refused_word(&l, 15) == (0xfc0eu | (1u << 16)));
     CHECK(bcmbt_cmdlog_refused_word(&l, 16) == 0);
     CHECK(l.refused_distinct >= 16);
+    {   /* EXP2716 replay (bench: PolicyRefusedNN read 0 while the log showed refusals): 48
+         * admitted start commands, then 2006, 2008, 200A, 200A, 0C1A refused -> the table
+         * receipts must carry exactly what the sequence log carries */
+        bcmbt_cmdlog e;
+        unsigned k;
+        static const uint16_t ref[5] = { 0x2006, 0x2008, 0x200a, 0x200a, 0x0c1a };
+        bcmbt_cmdlog_init(&e);
+        for (k = 0; k < 48; k++)
+            bcmbt_cmdlog_sent(&e, 0x200b);
+        for (k = 0; k < 5; k++)
+            bcmbt_cmdlog_refused(&e, ref[k]);
+        CHECK(e.seq_n == 53 && e.refused_total == 5 && e.refused_distinct == 4);
+        CHECK(bcmbt_cmdlog_refused_word(&e, 0) == 0x00012006u);
+        CHECK(bcmbt_cmdlog_refused_word(&e, 1) == 0x00012008u);
+        CHECK(bcmbt_cmdlog_refused_word(&e, 2) == 0x0002200au);
+        CHECK(bcmbt_cmdlog_refused_word(&e, 3) == 0x00010c1au);
+        CHECK(bcmbt_cmdlog_refused_word(&e, 4) == 0);
+        CHECK(bcmbt_cmdlog_seq_word(&e, 48) == (0x2006u | (0x0cu << 16) | (1u << 24) | 0x80000000u));
+    }
     /* failure log so far: the 0x1001 status 0x12 (sequence index 3) and the unsent 0x0405
      * Command Status 0x0c (no index); refusals never enter it */
     CHECK(l.fail_total == 2);

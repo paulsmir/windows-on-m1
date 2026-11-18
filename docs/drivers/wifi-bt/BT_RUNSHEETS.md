@@ -1652,3 +1652,35 @@ P2 (persistent start, radio from boot) settles (c) on its own.
 - EXP2676 did not refuse 2011 / 2027 / 202D / 200D: the stack never sent them (the command log records refused commands too).
 
 **Verdict:** no tier-3 refusal is on, or upstream of, the LE reconnect path.  **A fourth candidate is excluded offline**, provided the four EXP2716 refusals are that same set.  The bench is to confirm with `PolicyRefused00..03` (opcode | count << 16) and the positions of those opcodes in `StackCmd00..63`.  Until then this is not added to the next-package list.
+
+---
+
+## EXP2716 refused commands; PolicyRefusedNN reading; tier 4 "full host" proposal (2026-11-18)
+
+Full text: `bt-refused-counter-full-host-tier.md` in the shared notes folder.
+
+**Bench (`.local/experiments/EXP2716-p2u2/evidence/policy-refused-opcodes.txt`):**
+- Start burst #00–#47 all admitted.
+- Refused afterwards: #48 2006, #49 2008, #51 and #53 200A, #57 0C1A.
+- Nothing of the 200D / 2011 / 2027 / 202D family: Windows never issued any of them, so the reconnect was not attempted rather than blocked.
+
+**PolicyRefusedNN all 0:**
+- Replaying the sequence through `bcmbt_cmdlog` (new regression test) gives `PolicyRefused00..03` = 0x00012006 / 0x00012008 / 0x0002200A / 0x00010C1A, Distinct 4, Total 5, and log word 0x810C2006.
+- These are written in the same snapshot as the log.
+- Likely a reader name mismatch: the names have two digits (`PolicyRefused00`), and the unsuffixed `PolicyRefused` is the policy total.
+- A raw `reg query` of `PolicyRefused00` and `PolicyRefusedDistinct` decides driver vs reader.
+
+**Classic paging:** tier 3 admits Write Scan Enable 2 (page scan).  Only 1 and 3 (inquiry scan) are refused.  `ScanEnableReq0..3` show whether Windows ever asks for 2.
+
+**Tier 4 "full host" (proposal, not built; Pavel's decision):**
+- **Admits beyond tier 3:**
+  - 0C1A any value, 0C3A;
+  - LE legacy advertising 2006 / 2008 / 2009 / 200A;
+  - extended advertising 2035–2039;
+  - RPA reads 202B / 202C.
+- **Still refused:**
+  - vendor range;
+  - test commands;
+  - periodic advertising / sync, CSB / sync train, CTE, isochronous;
+  - SCO/eSCO (separate audio decision).
+- **Checkpoint:** one persistent boot at tier 4.  The advertising commands complete with status 0, no stack reset, no BthMini error, Wi-Fi counters unchanged.  The Mac's 30 s BLE scan counts Microsoft-ID advertisers before and after.
