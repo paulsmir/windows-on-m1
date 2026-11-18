@@ -428,8 +428,122 @@ static void test_redact_mac(void)
     CHECK(bcm_redact_mac(NULL, 10, mac) == 0 && bcm_redact_mac(b, 10, NULL) == 0);
 }
 
+/* D17 (package after 0.1.70.0): the platform MAC from ACPI _DSD, as IOCTL_ACPI_EVAL_METHOD
+ * returns it (acpiioct.h V1: output {u32 'BoeA', u32 Length, u32 Count, arguments}; an
+ * argument {u16 Type, u16 DataLength, data padded to >= 4}; a package's data = its nested
+ * arguments).  Mu MUCPCWIFI002 publishes Package { ToUUID(daffd814-...), Package { Package {
+ * "local-mac-address", Package { six integers } } } } only for a valid address.  The address
+ * here is a fake locally administered one. */
+static size_t arg_put(uint8_t *p, uint16_t type, const void *data, uint16_t len)
+{
+    p[0] = (uint8_t)type; p[1] = (uint8_t)(type >> 8);
+    p[2] = (uint8_t)len; p[3] = (uint8_t)(len >> 8);
+    memset(p + 4, 0, len < 4u ? 4u : len);
+    if (data && len)
+        memcpy(p + 4, data, len);
+    return 4u + (len < 4u ? 4u : len);
+}
+
+static size_t arg_int(uint8_t *p, uint32_t v)
+{
+    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    return arg_put(p, 0, b, 4);
+}
+
+/* builds a _DSD output buffer; mode: 0 six integers, 1 a 6-byte buffer, 2 five integers,
+ * 3 an integer > 0xFF, 4 wrong UUID, 5 another key, 6 an unrelated pair first, then ours */
+static size_t dsd_out(uint8_t *o, const uint8_t mac[6], int mode)
+{
+    static const uint8_t uuid[16] = {0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
+                                     0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01};
+    uint8_t val[128], kv[192], props[256], other[16];
+    size_t n, kn, pn, off = 12, i;
+    uint32_t count = 2;
+    const char *key = mode == 5 ? "local-bd-address" : "local-mac-address";
+    n = 0;
+    if (mode == 1) {
+        n = 0;
+    } else {
+        for (i = 0; i < (mode == 2 ? 5u : 6u); i++)
+            n += arg_int(val + n, (mode == 3 && i == 2) ? 0x1A5u : mac[i]);
+    }
+    kn = arg_put(kv, 1, key, (uint16_t)(strlen(key) + 1));
+    if (mode == 1)
+        kn += arg_put(kv + kn, 2, mac, 6);
+    else
+        kn += arg_put(kv + kn, 3, val, (uint16_t)n);
+    pn = arg_put(props, 3, kv, (uint16_t)kn);              /* Package { "key", value } */
+    if (mode == 6) {
+        memset(other, 0x11, sizeof other);
+        off += arg_put(o + off, 2, other, 16);
+        off += arg_put(o + off, 3, NULL, 0);
+        count = 4;
+    }
+    memcpy(other, uuid, 16);
+    if (mode == 4)
+        other[0] ^= 0xffu;
+    off += arg_put(o + off, 2, other, 16);
+    off += arg_put(o + off, 3, props, (uint16_t)pn);
+    o[0] = 'A'; o[1] = 'e'; o[2] = 'o'; o[3] = 'B';          /* 'BoeA' little-endian */
+    o[4] = (uint8_t)off; o[5] = (uint8_t)(off >> 8); o[6] = 0; o[7] = 0;
+    o[8] = (uint8_t)count; o[9] = 0; o[10] = 0; o[11] = 0;
+    return off;
+}
+
+static void test_acpi_dsd_mac(void)
+{
+    static const uint8_t fake[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    static const uint8_t placeholder[6] = {0xA5, 0x5A, 0xC3, 0x3C, 0x96, 0x69};   /* Mu's multicast slot */
+    static const uint8_t zero[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t o[1024], mac[6];
+    size_t n;
+    CHECK(bcm_mac_valid(fake) == 1 && bcm_mac_valid(placeholder) == 0 && bcm_mac_valid(zero) == 0);
+    n = dsd_out(o, fake, 0);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_OK && memcmp(mac, fake, 6) == 0);
+    n = dsd_out(o, fake, 1);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_OK && memcmp(mac, fake, 6) == 0);     /* Buffer form */
+    n = dsd_out(o, fake, 6);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_OK && memcmp(mac, fake, 6) == 0);     /* second pair */
+    n = dsd_out(o, placeholder, 0);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_INVALID && bcm_mac_valid(mac) == 0);  /* never an address */
+    n = dsd_out(o, zero, 0);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_INVALID);
+    n = dsd_out(o, fake, 2);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_INVALID);                            /* five bytes */
+    n = dsd_out(o, fake, 3);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_INVALID);                            /* 0x1A5 */
+    n = dsd_out(o, fake, 4);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_NO_UUID);
+    n = dsd_out(o, fake, 5);
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_NO_PROPERTY);
+    /* malformed: every truncation and a length that overruns its container */
+    n = dsd_out(o, fake, 0);
+    {
+        size_t cut;
+        for (cut = 0; cut < n; cut++)
+            CHECK(bcm_acpi_dsd_mac(o, cut, mac) != BCM_ACPI_MAC_OK);
+    }
+    o[0] = 'X';
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_MALFORMED);                          /* signature */
+    n = dsd_out(o, fake, 0);
+    o[12 + 2] = 0xff; o[12 + 3] = 0xff;                                                    /* UUID length 65535 */
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_MALFORMED);
+    n = dsd_out(o, fake, 0);
+    o[4] = (uint8_t)(n + 8);                                                               /* Length > buffer */
+    CHECK(bcm_acpi_dsd_mac(o, n, mac) == BCM_ACPI_MAC_MALFORMED);
+    CHECK(bcm_acpi_dsd_mac(NULL, 64, mac) == BCM_ACPI_MAC_MALFORMED);
+    /* source order: ACPI (1) -> the Parameters override (2) -> none (0, the download refuses);
+     * an evaluation that failed (old Mu without Device (WLAN): no ACPI companion) is "absent" */
+    CHECK(bcm_mac_source(BCM_ACPI_MAC_OK, 1) == 1 && bcm_mac_source(BCM_ACPI_MAC_OK, 0) == 1);
+    CHECK(bcm_mac_source(BCM_ACPI_MAC_EVAL_FAILED, 1) == 2 && bcm_mac_source(BCM_ACPI_MAC_EVAL_FAILED, 0) == 0);
+    CHECK(bcm_mac_source(BCM_ACPI_MAC_INVALID, 1) == 2 && bcm_mac_source(BCM_ACPI_MAC_NO_UUID, 0) == 0);
+    CHECK(bcm_mac_source(BCM_ACPI_MAC_MALFORMED, 1) == 2);
+    memset(mac, 0, 6);
+}
+
 int main(void)
 {
+    test_acpi_dsd_mac();
     test_chipid();
     test_chip_table();
     test_parse_nvram();

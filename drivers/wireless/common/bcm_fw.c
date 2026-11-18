@@ -709,3 +709,128 @@ size_t bcm_redact_mac(uint8_t *buf, size_t len, const uint8_t *mac)
     }
     return hits;
 }
+
+int bcm_mac_valid(const uint8_t mac[6])
+{
+    uint8_t any = 0;
+    unsigned i;
+    if (!mac)
+        return 0;
+    for (i = 0; i < 6u; i++)
+        any |= mac[i];
+    return any && !(mac[0] & 1u);
+}
+
+typedef struct bcm_acpi_arg {
+    uint16_t type, dlen;
+    const uint8_t *data;
+} bcm_acpi_arg;
+
+/* one argument at *p inside [*p, end): 0 and *p advanced, or -1 */
+static int acpi_arg_next(const uint8_t **p, const uint8_t *end, bcm_acpi_arg *a)
+{
+    size_t size;
+    if (!*p || end < *p || (size_t)(end - *p) < 4u)
+        return -1;
+    a->type = (uint16_t)((*p)[0] | (*p)[1] << 8);
+    a->dlen = (uint16_t)((*p)[2] | (*p)[3] << 8);
+    a->data = *p + 4;
+    size = 4u + (a->dlen < 4u ? 4u : a->dlen);
+    if ((size_t)(end - *p) < size)
+        return -1;
+    *p += size;
+    return 0;
+}
+
+/* the value of local-mac-address: OK / INVALID / MALFORMED */
+static int acpi_mac_value(const bcm_acpi_arg *v, uint8_t mac[6])
+{
+    if (v->type == 2u) {                                        /* Buffer */
+        if (v->dlen != 6u)
+            return BCM_ACPI_MAC_INVALID;
+        memcpy(mac, v->data, 6);
+    } else if (v->type == 3u) {                                 /* Package of integers */
+        const uint8_t *q = v->data, *qe = v->data + v->dlen;
+        unsigned k = 0;
+        bcm_acpi_arg e;
+        while (q < qe) {
+            uint32_t lo;
+            if (acpi_arg_next(&q, qe, &e) != 0)
+                return BCM_ACPI_MAC_MALFORMED;
+            if (k >= 6u || e.type != 0u || (e.dlen != 4u && e.dlen != 8u))
+                return BCM_ACPI_MAC_INVALID;
+            lo = (uint32_t)e.data[0] | (uint32_t)e.data[1] << 8 | (uint32_t)e.data[2] << 16 | (uint32_t)e.data[3] << 24;
+            if (lo > 0xffu || (e.dlen == 8u && (e.data[4] | e.data[5] | e.data[6] | e.data[7])))
+                return BCM_ACPI_MAC_INVALID;
+            mac[k++] = (uint8_t)lo;
+        }
+        if (k != 6u)
+            return BCM_ACPI_MAC_INVALID;
+    } else {
+        return BCM_ACPI_MAC_INVALID;
+    }
+    return bcm_mac_valid(mac) ? BCM_ACPI_MAC_OK : BCM_ACPI_MAC_INVALID;
+}
+
+int bcm_acpi_dsd_mac(const uint8_t *out, size_t len, uint8_t mac[6])
+{
+    static const uint8_t uuid[16] = {0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
+                                     0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01};
+    static const char key[] = "local-mac-address";
+    const uint8_t *p, *end;
+    uint32_t length, count, i;
+    int found_uuid = 0, rc = BCM_ACPI_MAC_NO_UUID;
+    if (mac)
+        memset(mac, 0, 6);
+    if (!out || !mac || len < 12u || out[0] != 'A' || out[1] != 'e' || out[2] != 'o' || out[3] != 'B')
+        return BCM_ACPI_MAC_MALFORMED;
+    length = (uint32_t)out[4] | (uint32_t)out[5] << 8 | (uint32_t)out[6] << 16 | (uint32_t)out[7] << 24;
+    count = (uint32_t)out[8] | (uint32_t)out[9] << 8 | (uint32_t)out[10] << 16 | (uint32_t)out[11] << 24;
+    if (length < 12u || length > len)
+        return BCM_ACPI_MAC_MALFORMED;
+    p = out + 12;
+    end = out + length;
+    for (i = 0; i < count; i += 2u) {
+        bcm_acpi_arg u, props, kv, k, v;
+        const uint8_t *q, *qe, *r, *re;
+        if (acpi_arg_next(&p, end, &u) != 0 || i + 1u >= count || acpi_arg_next(&p, end, &props) != 0) {
+            memset(mac, 0, 6);
+            return BCM_ACPI_MAC_MALFORMED;
+        }
+        if (u.type != 2u || u.dlen != 16u || memcmp(u.data, uuid, 16) != 0 || props.type != 3u)
+            continue;
+        found_uuid = 1;
+        q = props.data;
+        qe = props.data + props.dlen;
+        while (q < qe) {
+            if (acpi_arg_next(&q, qe, &kv) != 0) {
+                memset(mac, 0, 6);
+                return BCM_ACPI_MAC_MALFORMED;
+            }
+            if (kv.type != 3u)
+                continue;
+            r = kv.data;
+            re = kv.data + kv.dlen;
+            if (acpi_arg_next(&r, re, &k) != 0 || acpi_arg_next(&r, re, &v) != 0) {
+                memset(mac, 0, 6);
+                return BCM_ACPI_MAC_MALFORMED;
+            }
+            if (k.type != 1u || k.dlen != sizeof(key) || memcmp(k.data, key, sizeof(key)) != 0)
+                continue;
+            rc = acpi_mac_value(&v, mac);
+            if (rc != BCM_ACPI_MAC_OK)
+                memset(mac, 0, 6);
+            return rc;
+        }
+    }
+    memset(mac, 0, 6);
+    return found_uuid ? BCM_ACPI_MAC_NO_PROPERTY : rc;
+}
+
+uint32_t bcm_mac_source(int acpi_rc, int param_valid)
+{
+    if (acpi_rc == BCM_ACPI_MAC_OK)
+        return 1u;
+    return param_valid ? 2u : 0u;
+}
+

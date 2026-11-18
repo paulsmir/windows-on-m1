@@ -142,4 +142,20 @@ bcm_nvram_status bcm_nvram_build_image_mac(const char *text, size_t text_len,
  * in a receipt.  Returns the number of occurrences replaced. */
 size_t bcm_redact_mac(uint8_t *buf, size_t len, const uint8_t *mac);
 
+/* D17 (package after 0.1.70.0): the Wi-Fi MAC from the platform.
+ * bcm_mac_valid: the one rule everywhere (Mu's patcher, ACPI, the Parameters override):
+ * 6 bytes, unicast (bit 0 of byte 0 clear), not all zero.
+ * bcm_acpi_dsd_mac: parses the output of IOCTL_ACPI_EVAL_METHOD(_DSD) (acpiioct.h V1:
+ * {u32 'BoeA', u32 Length, u32 Count, arguments}, argument {u16 Type, u16 DataLength, data
+ * padded to >= 4}, a package's data = its nested arguments) for the Device Properties UUID
+ * daffd814-6eba-4d8c-8a91-bc9bbf4aa301 and "local-mac-address" (a package of six integers
+ * <= 0xFF, or a 6-byte buffer).  Every length is checked against its container; anything
+ * else is absent, never an address (mac is zeroed unless OK).
+ * bcm_mac_source: 1 ACPI, 2 the Parameters override (bench), 0 none (the download refuses). */
+enum { BCM_ACPI_MAC_OK = 0, BCM_ACPI_MAC_MALFORMED = -1, BCM_ACPI_MAC_NO_UUID = -2,
+       BCM_ACPI_MAC_NO_PROPERTY = -3, BCM_ACPI_MAC_INVALID = -4, BCM_ACPI_MAC_EVAL_FAILED = -5 };
+int bcm_mac_valid(const uint8_t mac[6]);
+int bcm_acpi_dsd_mac(const uint8_t *out, size_t len, uint8_t mac[6]);
+uint32_t bcm_mac_source(int acpi_rc, int param_valid);
+
 #endif

@@ -5,6 +5,7 @@
 #include <initguid.h>
 #include <wdmguid.h>
 #include <bcrypt.h>
+#include <acpiioct.h>                   /* D17: IOCTL_ACPI_EVAL_METHOD for the platform MAC */
 
 #include "BcmBus.h"
 
@@ -631,6 +632,47 @@ static BOOLEAN BcmParamMac(_In_ WDFDRIVER Driver, _Out_writes_bytes_(6) UCHAR *M
     return TRUE;
 }
 
+/* D17 (package after 0.1.70.0), PASSIVE (PrepareHardware): the platform MAC from the ACPI
+ * companion's _DSD (Mu MUCPCWIFI002: \_SB.PCI1.RP00.WLAN, "local-mac-address", present only for
+ * a valid address).  Sent down this device's own stack; ACPI.sys answers it when the function
+ * has an ACPI node.  On an older Mu without Device (WLAN) there is no ACPI filter and the bus
+ * driver rejects the IOCTL: that is "absent" (BCM_ACPI_MAC_EVAL_FAILED), never an error of the
+ * start.  The reply is parsed by bcm_acpi_dsd_mac (host-tested) and wiped; the address is
+ * never written to a receipt, a log or a debug print. */
+#define BCM_ACPI_OUT_LEN 1024u
+static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac, _Out_ NTSTATUS *St)
+{
+    ACPI_EVAL_INPUT_BUFFER in;
+    WDF_MEMORY_DESCRIPTOR inDesc, outDesc;
+    WDF_REQUEST_SEND_OPTIONS opt;
+    ULONG_PTR got = 0;
+    UCHAR *out;
+    int rc;
+    RtlZeroMemory(Mac, 6);
+    out = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, BCM_ACPI_OUT_LEN, BCM_TAG);
+    if (!out) {
+        *St = STATUS_INSUFFICIENT_RESOURCES;
+        return BCM_ACPI_MAC_EVAL_FAILED;
+    }
+    RtlZeroMemory(&in, sizeof(in));
+    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    in.MethodName[0] = '_';
+    in.MethodName[1] = 'D';
+    in.MethodName[2] = 'S';
+    in.MethodName[3] = 'D';
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &in, sizeof(in));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outDesc, out, BCM_ACPI_OUT_LEN);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_SEC(2));
+    *St = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device), NULL, IOCTL_ACPI_EVAL_METHOD,
+                                            &inDesc, &outDesc, &opt, &got);
+    rc = NT_SUCCESS(*St) ? bcm_acpi_dsd_mac(out, got < BCM_ACPI_OUT_LEN ? (size_t)got : BCM_ACPI_OUT_LEN, Mac)
+                         : BCM_ACPI_MAC_EVAL_FAILED;
+    RtlSecureZeroMemory(out, BCM_ACPI_OUT_LEN);
+    ExFreePoolWithTag(out, BCM_TAG);
+    return rc;
+}
+
 /* PASSIVE_LEVEL (PrepareHardware): one 32-bit WDF common buffer for the msgbuf rings and
  * buffers; its logical address is the guest IPA, translated by the G3c identity DART
  * window (Windows has no IOMMU description for the port). */
@@ -696,9 +738,26 @@ static DOWNLOAD_STATUS BcmDownload(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx,
         goto out;
     }
     BcmWriteReceipt(Device, L"FirmwareSet", BcmFirmwareSet(WdfDeviceGetDriver(Device)));   /* 0.1.39.0 */
-    /* EXP2513: without the platform MAC this firmware stops at ~83 ms; refuse instead */
-    Ctx->MacValid = BcmParamMac(WdfDeviceGetDriver(Device), Ctx->Mac);
-    BcmWriteReceipt(Device, L"MacPresent", Ctx->MacValid ? 1u : 0u);
+    /* EXP2513: without the platform MAC this firmware stops at ~83 ms; refuse instead.
+     * D17: ACPI _DSD first (MacSource 1), the Parameters value only as the bench override (2),
+     * else no address (0) and the download refuses */
+    {
+        UCHAR pm[6];
+        NTSTATUS as = STATUS_SUCCESS;
+        int arc = BcmAcpiDsdMac(Device, Ctx->Mac, &as);
+        BOOLEAN pv = BcmParamMac(WdfDeviceGetDriver(Device), pm);
+        uint32_t src = bcm_mac_source(arc, pv ? 1 : 0);
+        if (src == 2u)
+            RtlCopyMemory(Ctx->Mac, pm, 6);
+        else if (src == 0u)
+            RtlZeroMemory(Ctx->Mac, 6);
+        RtlSecureZeroMemory(pm, sizeof(pm));
+        Ctx->MacValid = src != 0u ? TRUE : FALSE;
+        BcmWriteReceipt(Device, L"MacPresent", Ctx->MacValid ? 1u : 0u);
+        BcmWriteReceipt(Device, L"MacSource", src);                     /* 1 ACPI, 2 override, 0 none */
+        BcmWriteReceipt(Device, L"MacAcpiResult", (ULONG)arc);          /* BCM_ACPI_MAC_* */
+        BcmWriteReceipt(Device, L"MacAcpiStatus", (ULONG)as);           /* the IOCTL's NTSTATUS */
+    }
     if (!Ctx->MacValid) {
         st = DlNoMac;
         goto out;
