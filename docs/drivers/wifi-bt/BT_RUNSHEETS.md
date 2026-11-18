@@ -1523,3 +1523,49 @@ The only behaviour change against 0.0.18.0 is N1: D0Exit stops the chip before i
 **Notes from the re-review:**
 - A `SkipNextStart` set while the system sleeps applies at the resume (a re-decision), not at the next boot.
 - A Fast Startup "Shut down" counts one bad boot at the next cold boot.  Use `shutdown /r` on the bench.
+
+---
+
+## 2026-11-18: evidence correction, EXP2676 re-read, M1 counters, Fast Startup
+
+Full text: `bt-reconnect-m1-faststartup.md` in the architect's shared notes folder.
+
+**Evidence correction (architect, bench ledger fc2006ad2 / 46319157c).**
+- The Windows Bluetooth radio was Off from ~21:30Z on 2026-11-17 to 07:08Z on 2026-11-18.
+- The Bluetooth columns of EXP2693, EXP2694, EXP2699–2701, EXP2706 and EXP2707 are void, including every overnight `Les*` receipt.
+- EXP2676 and EXP2681 stand.
+- **New gate on every Bluetooth step:** Windows radio On + Microsoft enumerators present + `StackCmdCount` > 0.  `BtStatus` 20 alone is not "running".
+
+**EXP2676 on valid evidence:** no existing receipt separates (a) peer asleep, (b) resolvable-address resolution and (c) radio/stack late at boot.
+- EXP2676 excludes "the stack did not run" (54 start commands, scan on).
+- The EXP2670 toggle reconnect is confounded (recently connected mouse and radio not late).
+- EXP2681's `Les*` cannot attribute an advertiser to the mouse.
+
+**The separating step is the attended click** on 0.0.16.0+ (no new package):
+
+| `Les*` delta after the click | Verdict |
+|---|---|
+| new connectable advertiser and `LesCreate` / `LesConnOk` +1 | (a) |
+| new advertiser, no `LesCreate`, `LesConnAddr2` delta | (b) |
+| new advertiser, no `LesCreate`, `LesConnAddr0/1` delta | (c) |
+| nothing new | repeat with the mouse on its Bluetooth channel |
+
+P2 (persistent start, radio from boot) settles (c) on its own.
+
+**M1 (Wi-Fi disable/enable with the mouse link moving), Bluetooth side:**
+- **Primary link counter:** `AclRxCh0` (ATT, the HID reports) with `AclReadsDone`.
+- **Link drop:** `DiscTotal` / `DiscReason` (0x08 supervision timeout), then `LesConnOk` for the reconnect.
+- **Also read:** `StackTailCount`; `CmdTx`; `BadEntries`, `RxBackpressure`, `NotReadyWrites`; `ReceiptGen` / `LogGen`.
+- `EventsRx` is context only.  `EventsRx` flat while `CmdTx` grows = the controller stopped answering.
+- **Reset signatures:**
+  - a stack reset shows as 0C03 plus the init burst in `StackTail`;
+  - a chip-level loss shows as pending (0xFF) `StackTail` entries while `PollTicks` grows.
+- **`ReceiptNow` rule:** write a new value, wait ≥ 4 s, check `ReceiptNowSeen`, then read.
+- **Next package:** count HCI Hardware Error (0x10) and Data Buffer Overflow (0x1A).
+
+**Fast Startup:** P1's `shutdown /r` restarts do not cover it.
+- A hybrid shutdown is a hibernate.  It resumes the same instance, which re-decides with `same_boot`: not counted, StartDecision `0x2001`.
+- It is counted once only if a cold boot follows instead.
+- **Check:** first `powercfg /a` / `HiberbootEnabled` (read-only).  Only if hibernate exists on this guest, add step **P1-F**: Start-menu Shut down, power on, then expect:
+  - `0x2001`, `ResumeLostFirmware` present, `BadBoots` unchanged;
+  - then after one `shutdown /r`: PrevExit 3, `BadBoots` 0.
