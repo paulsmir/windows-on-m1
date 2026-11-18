@@ -629,6 +629,21 @@ VOID AaJackPollTimer(_In_ WDFTIMER Timer)
     if (!ctx->Machine || !ctx->JackPollEnabled)
         return;
     AaJackRead(ctx);
+    /* Live receipts (0.1.12.11, after EXP2748: a running stream published nothing for 17 minutes): every 2nd poll
+     * (1 s at 500 ms), PASSIVE_LEVEL, two registry values per running direction. */
+    if (++ctx->LiveTick % 2u == 0) {
+        ULONG d;
+        for (d = 0; d < AA_RT_DIRS; d++) {
+            BOOLEAN run;
+            WdfSpinLockAcquire(ctx->StreamLock);
+            run = ctx->Strm[d].Running;
+            if (run)
+                ctx->Strm[d].Pos.LivePublishes++;
+            WdfSpinLockRelease(ctx->StreamLock);
+            if (run)
+                AaStreamReceiptWrite(ctx, (enum aa_rt_dir)d);
+        }
+    }
     WdfWaitLockAcquire(ctx->JackLock, NULL);
     if (ctx->JackPollEnabled)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->Machine->hp_codec.jack_poll_ms));

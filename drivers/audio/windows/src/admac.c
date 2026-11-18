@@ -109,7 +109,7 @@ VOID AaPosReset(_Inout_ AA_STREAM_STATE *S)
 {
     AaRtPosReset(&S->PosState);
     RtlZeroMemory(&S->Pos, sizeof(S->Pos));
-    S->Pos.Version = 1;
+    S->Pos.Version = 2;
     S->Pos.MinIntervalUs = 0xffffffffu;
     S->RunQpc = 0;
     S->LastPosQpc = 0;
@@ -175,10 +175,20 @@ VOID AaAdmacPosition(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S, _O
     p->Rejects = S->PosState.rejects;
     p->Back = S->PosState.back;
     p->Disabled = S->PosState.disabled;
+    if (path == AA_RT_POS_CHUNK) {
+        p->ChunkLastUs = (S->RunQpc && now >= S->RunQpc) ? AdUs(Ctx, now - S->RunQpc) : 0;
+        if (hw)
+            p->ChunkWhileRunning++;
+    }
     if (hw && S->LastQueryQpc) {
         ULONG gap = AdUs(Ctx, now - S->LastQueryQpc);
-        if (frames == S->LastFrames)
+        if (frames == S->LastFrames) {
+            ULONG t = S->RunQpc ? AdUs(Ctx, now - S->RunQpc) : 0;
+            if (!p->ZeroAdvance)
+                p->FirstZeroAdvanceUs = t;
+            p->LastZeroAdvanceUs = t;
             p->ZeroAdvance++;
+        }
         else if (frames > S->LastFrames && frames - S->LastFrames > p->MaxStepFrames)
             p->MaxStepFrames = (ULONG)min(frames - S->LastFrames, 0xffffffffull);
         if (gap > p->MaxGapUs)
@@ -205,6 +215,7 @@ static VOID AdStaleProbe(AA_STREAM_STATE *S, ULONG Slot)
 {
     uint32_t buf = 0, off = 0;
     ULONG j, step, bitmap = 0, stale = 0, zero = 0;
+    BOOLEAN constant = TRUE;
     PUCHAR va;
 
     if (S->Dir != AA_RT_RENDER || Slot >= AA_RT_RING_PACKETS || !S->ChunkBytes)
@@ -219,6 +230,8 @@ static VOID AdStaleProbe(AA_STREAM_STATE *S, ULONG Slot)
     for (j = 0; j < AA_STALE_PROBES; j++) {
         volatile ULONG *w = (volatile ULONG *)(va + (SIZE_T)j * step);
         ULONG a = w[0], b = w[1];
+        if (j && (a != S->StaleSaved[Slot][0][0] || b != S->StaleSaved[Slot][0][1]))
+            constant = FALSE; /* probe 0 was already replaced by this lap's value */
         if (S->StaleValid[Slot] && a == S->StaleSaved[Slot][j][0] && b == S->StaleSaved[Slot][j][1]) {
             if (a | b) {
                 stale++;
@@ -232,6 +245,11 @@ static VOID AdStaleProbe(AA_STREAM_STATE *S, ULONG Slot)
     }
     S->StaleValid[Slot] = TRUE;
     S->Pos.ZeroEqualProbes += zero;
+    /* A whole chunk equal to the previous lap with varying content: the engine did not write it (an audible repeat). */
+    if (stale == AA_STALE_PROBES && !constant) {
+        S->Pos.StaleFullChunks++;
+        S->Pos.StaleFullLastCompletion = S->Pos.Completions;
+    }
     if (stale) {
         S->Pos.StaleChunks++;
         S->Pos.StaleProbes += stale;

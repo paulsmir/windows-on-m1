@@ -442,8 +442,23 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         stale = stale[:stale.index("\n}\n")]
         self.assertNotRegex(stale, r"w\[[01]\]\s*=[^=]")
         for f in ("ZeroAdvance", "MaxStepFrames", "MaxGapUs", "PathCount[5]", "MaxIsrToDpcUs", "StaleChunks",
-                  "PerSec[AA_POS_SECONDS_N]", "Ring[AA_POS_RING_N]"):
+                  "PerSec[AA_POS_SECONDS_N]", "Ring[AA_POS_RING_N]", "StaleFullChunks", "FirstZeroAdvanceUs",
+                  "ChunkWhileRunning", "LivePublishes"):
             self.assertIn(f, hdr)
+        self.assertIn("C_ASSERT(sizeof(AA_POS_RECEIPT) == 1280);", hdr)
+
+    def test_stale_full_rule_and_live_receipts(self):
+        # EXP2748: partial probe equality is the engine's rewrite boundary under the residue position (no repeat heard);
+        # only a whole chunk equal to the previous lap with varying content counts as a missed write.
+        ad = (WIN / "src" / "admac.c").read_text()
+        self.assertIn("if (stale == AA_STALE_PROBES && !constant) {", ad)
+        # Live publication: the passive jack poll timer writes the running streams' receipts every second.
+        hp = (WIN / "src" / "headphone.c").read_text()
+        poll = hp[hp.index("VOID AaJackPollTimer("):]
+        poll = poll[:poll.index("\n}\n")]
+        self.assertIn("if (++ctx->LiveTick % 2u == 0) {", poll)
+        self.assertIn("AaStreamReceiptWrite(ctx, (enum aa_rt_dir)d);", poll)
+        self.assertLess(poll.index("WdfSpinLockRelease(ctx->StreamLock);"), poll.index("AaStreamReceiptWrite(ctx,"))
 
     def test_dart_ownership_fails_closed(self):
         dart = (WIN / "src" / "dart.c").read_text()

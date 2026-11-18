@@ -137,7 +137,7 @@ typedef struct _AA_POS_SAMPLE {
     UCHAR Path;         /* enum aa_rt_pos_path */
 } AA_POS_SAMPLE;
 typedef struct _AA_POS_RECEIPT {
-    ULONG Version;          /* 1 */
+    ULONG Version;          /* 2 (0.1.12.11) */
     ULONG Queries;          /* GetPresentationPosition calls */
     ULONG ZeroAdvance;      /* queries while running that returned the same frames as the previous one */
     ULONG MaxStepFrames;    /* largest advance between two queries while running */
@@ -160,9 +160,20 @@ typedef struct _AA_POS_RECEIPT {
     ULONG RingNext;         /* samples written into Ring (next index = RingNext % 64) */
     USHORT PerSec[AA_POS_SECONDS_N]; /* completions per second, ring by second */
     AA_POS_SAMPLE Ring[AA_POS_RING_N];
+    /* Version 2 (0.1.12.11, after EXP2748).  StaleChunks above counts any probe equal to the previous lap; under the
+     * residue position the engine rewrites the start of a chunk for the next lap before the completion probe, and the
+     * rewrite boundary moves by up to one engine period from lap to lap, so partial equality is expected (EXP2748:
+     * 3578 chunks, ~2 probes each, nothing heard).  A chunk the engine did not write at all shows as a FULL match: */
+    ULONG StaleFullChunks;      /* all 16 probes equal to the previous lap, not all zero, and not one constant value */
+    ULONG StaleFullLastCompletion;
+    ULONG FirstZeroAdvanceUs;   /* TUs of the first / last zero-advance query (0 = none) */
+    ULONG LastZeroAdvanceUs;
+    ULONG ChunkWhileRunning;    /* chunk-path queries with the registers read (residue path disabled) */
+    ULONG ChunkLastUs;          /* TUs of the last chunk-path query (0 = before the first Run) */
+    ULONG LivePublishes;        /* periodic receipt writes while running (jack poll timer, 1 s) */
 } AA_POS_RECEIPT;
 C_ASSERT(sizeof(AA_POS_SAMPLE) == 16);
-C_ASSERT(sizeof(AA_POS_RECEIPT) == 1252); /* d0-receipt-decode.ps1 offsets */
+C_ASSERT(sizeof(AA_POS_RECEIPT) == 1280); /* d0-receipt-decode.ps1 offsets */
 
 typedef struct _AA_STREAM_STATE {
     enum aa_rt_dir Dir;
@@ -225,6 +236,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     BOOLEAN CodecPresent;
     BOOLEAN JackInserted;
     WDFTIMER JackTimer;
+    ULONG LiveTick;           /* jack poll ticks; every 2nd publishes the running streams' receipts */
     ACXJACK Jack;
     ACXCIRCUIT RenderCircuit;
     ACXCIRCUIT CaptureCircuit;
