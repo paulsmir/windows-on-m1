@@ -1,19 +1,39 @@
 #!/usr/bin/env python3
 """Classify one benchmark arm by the DRAM configuration m1n1 held during it.
 
-Input: the "HV: CPPC ..." lines m1n1 printed inside the arm window (the probe's
-per-arm m1n1-cppc.txt).  Each line summarises dt_ms of hypervisor time and ends
-with the DRAM configuration current at print time:
+Input: the "HV: CPPC ..." lines m1n1 printed inside the arm (the probe's per-arm
+m1n1-cppc.txt), in print order:
 
   HV: CPPC dt_ms=77279 rd=128 E wr=40 want=600..2064 tr=10 ps=5 | P wr=88 want=600..2988 tr=22 ps=12 | dram_fast=1
 
-Verdict (time-weighted by dt_ms):
-  FAST    every line dram_fast=1 and P ps >= --min-ps
-  SLOW    every line dram_fast=0
-  MIXED   anything else (the arm is not a valid FAST or SLOW arm)
-  NO_DATA no parsable line
+What a line proves (m1n1 src/hv_cppc.c, cppc_hook report block): ps= and
+dram_fast= are the values AT PRINT TIME.  The window of dt_ms before the print is
+summarised only by tr= (cluster P-state transitions in the window); want= is the
+range of per-CPU requests, not of the cluster state.  m1n1 flips the DRAM
+configuration at every crossing of the threshold state, so a line with P tr > 0
+does not prove one configuration for its window.
 
-usage: agx_dram_fast_arm.py TAG m1n1-cppc.txt [--min-ps 8]
+A line's window is [print - dt_ms, print].  Windows of consecutive lines are
+contiguous, so every line after the first lies inside the arm; the first line's
+window may start before the arm.  Use --skip-first unless the probe started the
+extraction right after a receipt line printed with the arm's load already on.
+
+Verdict:
+  FAST          every window line: dram_fast=1, P ps >= --min-ps, P tr = 0
+  FAST_SAMPLED  as FAST but some P tr > 0, and the guest frequency samples
+                (--fingerprint) show a P core at or above --fast-mhz in at least
+                --min-fast-share of the sampled seconds (weaker: state it)
+  SLOW          every window line: dram_fast=0, P ps <  --min-ps, P tr = 0
+  SLOW_SAMPLED  as SLOW but some P tr > 0, and the guest frequency samples
+                (--fingerprint) show a P core at or above --fast-mhz in at most
+                --max-fast-share of the sampled seconds
+  MIXED         anything else: not evidence for either configuration
+  INSUFFICIENT  fewer than --min-lines window lines (repeat the arm)
+
+--fingerprint: fp2-sample.ps1 output ("FP hh:mm:ss \\processor information(0,N)\\
+processor frequency MHZ"); P cores are N >= --p-first-core.
+
+usage: agx_dram_fast_arm.py TAG m1n1-cppc.txt [--skip-first] [--fingerprint F]
 Exit status 0 always; the verdict is in the DRAM_ARM line.
 """
 import argparse
@@ -21,33 +41,60 @@ import re
 import sys
 
 LINE = re.compile(
-    r"HV: CPPC dt_ms=(\d+) .*?\| P [^|]*?\bps=(\d+) \| dram_fast=([01])\s*$")
+    r"HV: CPPC dt_ms=(\d+) .*?\| P [^|]*?\btr=(\d+) ps=(\d+) \| dram_fast=([01])\s*$")
+FP = re.compile(
+    r"^FP (\S+) \\processor information\(\d+,(\d+)\)\\processor frequency (\d+)", re.I)
 
 
 def parse(text):
+    """-> [(dt_ms, p_tr, p_ps, dram_fast)] in print order."""
     rows = []
     for raw in text.splitlines():
         m = LINE.search(raw.rstrip("\r"))
         if m:
-            rows.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            rows.append(tuple(int(m.group(i)) for i in (1, 2, 3, 4)))
     return rows
 
 
-def classify(rows, min_ps=8):
-    if not rows:
-        return {"lines": 0, "fast_frac": None, "p_ps_min": None,
-                "p_ps_max": None, "verdict": "NO_DATA"}
-    total = sum(max(dt, 1) for dt, _, _ in rows)
-    fast = sum(max(dt, 1) for dt, _, f in rows if f)
-    ps = [p for _, p, _ in rows]
-    if all(f == 1 for _, _, f in rows) and min(ps) >= min_ps:
-        verdict = "FAST"
-    elif all(f == 0 for _, _, f in rows):
-        verdict = "SLOW"
+def fast_sample_share(text, fast_mhz=2184, p_first_core=4):
+    """Share of sampled seconds in which any P core reads >= fast_mhz; None if no sample."""
+    best = {}
+    for raw in text.splitlines():
+        m = FP.match(raw.strip())
+        if m and int(m.group(2)) >= p_first_core:
+            best[m.group(1)] = max(best.get(m.group(1), 0), int(m.group(3)))
+    if not best:
+        return None
+    return sum(1 for v in best.values() if v >= fast_mhz) / len(best)
+
+
+def classify(rows, min_ps=8, skip_first=False, min_lines=2, fast_share=None,
+             max_fast_share=0.10, min_fast_share=0.90):
+    rows = rows[1:] if skip_first else rows
+    r = {"lines": len(rows), "window_ms": sum(x[0] for x in rows),
+         "p_tr": sum(x[1] for x in rows),
+         "p_ps_min": min((x[2] for x in rows), default=None),
+         "p_ps_max": max((x[2] for x in rows), default=None),
+         "fast_share": fast_share}
+    if len(rows) < min_lines:
+        r["verdict"] = "INSUFFICIENT"
+    elif all(f == 1 and ps >= min_ps for _, _, ps, f in rows):
+        if r["p_tr"] == 0:
+            r["verdict"] = "FAST"
+        elif fast_share is not None and fast_share >= min_fast_share:
+            r["verdict"] = "FAST_SAMPLED"
+        else:
+            r["verdict"] = "MIXED"
+    elif all(f == 0 and ps < min_ps for _, _, ps, f in rows):
+        if r["p_tr"] == 0:
+            r["verdict"] = "SLOW"
+        elif fast_share is not None and fast_share <= max_fast_share:
+            r["verdict"] = "SLOW_SAMPLED"
+        else:
+            r["verdict"] = "MIXED"
     else:
-        verdict = "MIXED"
-    return {"lines": len(rows), "fast_frac": fast / total,
-            "p_ps_min": min(ps), "p_ps_max": max(ps), "verdict": verdict}
+        r["verdict"] = "MIXED"
+    return r
 
 
 def main(argv=None):
@@ -55,12 +102,25 @@ def main(argv=None):
     ap.add_argument("tag")
     ap.add_argument("path")
     ap.add_argument("--min-ps", type=int, default=8)
+    ap.add_argument("--skip-first", action="store_true")
+    ap.add_argument("--min-lines", type=int, default=2)
+    ap.add_argument("--fingerprint")
+    ap.add_argument("--fast-mhz", type=int, default=2184)
+    ap.add_argument("--p-first-core", type=int, default=4)
+    ap.add_argument("--max-fast-share", type=float, default=0.10)
+    ap.add_argument("--min-fast-share", type=float, default=0.90)
     a = ap.parse_args(argv)
+    share = None
+    if a.fingerprint:
+        with open(a.fingerprint, "rb") as f:
+            share = fast_sample_share(f.read().decode("ascii", "ignore"), a.fast_mhz,
+                                      a.p_first_core)
     with open(a.path, "rb") as f:
-        r = classify(parse(f.read().decode("ascii", "ignore")), a.min_ps)
-    ff = "na" if r["fast_frac"] is None else "%.3f" % r["fast_frac"]
-    print("DRAM_ARM %s lines=%d fast_frac=%s p_ps=%s..%s verdict=%s" % (
-        a.tag, r["lines"], ff, r["p_ps_min"], r["p_ps_max"], r["verdict"]))
+        r = classify(parse(f.read().decode("ascii", "ignore")), a.min_ps, a.skip_first,
+                     a.min_lines, share, a.max_fast_share, a.min_fast_share)
+    print("DRAM_ARM %s lines=%d window_ms=%d p_tr=%d p_ps=%s..%s fast_sample_share=%s verdict=%s" % (
+        a.tag, r["lines"], r["window_ms"], r["p_tr"], r["p_ps_min"], r["p_ps_max"],
+        "na" if share is None else "%.3f" % share, r["verdict"]))
     return 0
 
 

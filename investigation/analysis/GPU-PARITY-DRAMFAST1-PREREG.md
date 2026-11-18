@@ -49,11 +49,38 @@ Arm "P" = `tools/agx_pcore_spin.ps1 -Seconds <arm length + 20> -Affinity 0x80` s
 workload. Arm "0" = nothing. Arm "E" = the same spinner with `-Affinity 0x01` (one busy core on the E cluster:
 same CPU occupancy and heat, no P-cluster frequency, DRAM stays slow) as the occupancy control.
 
-Arm validity is decided only by the receipt, per arm:
-`python3 tools/agx_dram_fast_arm.py <tag> <arm>/m1n1-cppc.txt` -> `verdict=FAST` for P arms (every CPPC line
-of the window dram_fast = 1 and P state >= 8), `verdict=SLOW` for 0 and E arms. A MIXED or NO_DATA arm is
-discarded and repeated once; it is never read as evidence. (The per-arm m1n1-cppc.txt extraction is the
-`prun` form of probe2468.sh.)
+Arm validity, per arm (rule corrected after the bench owner's review of 446d80883):
+
+- What the receipt proves (m1n1 `src/hv_cppc.c`, report block of cppc_hook): `ps=` and `dram_fast=` are values
+  at print time; the dt_ms window before the print is summarised only by `tr=` (cluster transitions), and m1n1
+  flips the DRAM configuration at every crossing of state 8. A line with P `tr` above 0 therefore proves
+  nothing about its window. The receipt prints only after its 10-s interval on a CPPC register access
+  (EXP2468: median window 11.5 s, longest 89.7 s).
+- Tool: `python3 tools/agx_dram_fast_arm.py <tag> <arm>/m1n1-cppc.txt --skip-first --fingerprint
+  <arm>/fingerprint.txt`. Lines are assigned by window, not by print time: windows of consecutive lines are
+  contiguous, so `--skip-first` drops the one line whose window can start before the arm.
+- P arm valid = `FAST` (every remaining line dram_fast = 1, P ps >= 8, P tr = 0; the expected shape with a
+  saturated pinned core). `FAST_SAMPLED` (transitions present, but the guest's per-second frequency samples show
+  a P core at or above 2184 MHz in at least 90 % of seconds) is accepted as a weaker arm and marked as such in
+  ACTUAL; a verdict CONFIRMED needs at least one strict FAST arm per block.
+- 0 and E arm valid = `SLOW`, or `SLOW_SAMPLED` (all lines dram_fast = 0 and ps < 8, transitions present, P core
+  at or above 2184 MHz in at most 10 % of sampled seconds). The strict form is not expected for the 0 arms:
+  recorded parked-P windows carry P tr 3..37 (EXP2468 controls: sample share 2.7 % and 5.3 %; EXP2459 GM arms
+  0..2.7 %). The share is printed next to each number; a fast share of x % in a 0 arm shrinks a real effect by
+  about x %, which the half-excess rule tolerates up to 10 %.
+- `MIXED` = discarded, repeated once, never read as evidence. `INSUFFICIENT` (fewer than two whole windows after
+  the boundary line) = the arm is too short for the receipt cadence: repeated once with the workload run twice
+  back to back under one spinner; it is not a verdict input. Arms are at least 100 s (the GM PERF arm) so that
+  several windows fit.
+- Check on recorded arms with the corrected rule: EXP2468 prio-pk1 (P unparked, tr = 22) -> MIXED by the
+  receipt alone, FAST_SAMPLED with the samples (share 94.7 %); prio-ctl1 -> SLOW_SAMPLED (2.7 %).
+- Pre-check at the start of the boot, before block A (the mapping "Windows processor 7 = a P core that drives
+  m1n1's P cluster" is an assumption): 40 s of the P spinner alone; require at least two receipt lines with P
+  ps >= 8, tr = 0, dram_fast = 1 after the boundary line. If not: stop, read the lines and the fingerprint,
+  re-map the affinity (0x10..0x80) or lengthen; no block starts on an unproven spinner. Then 30 s without it and
+  one line with dram_fast = 0 (the configuration returns).
+- Bench facts: one wrapper .ps1 per arm type (the task wrapper forwards no arguments); the probe binary is the
+  EXP2393 one by its recorded hash.
 
 Order in the boot (after suite and warm-up, quiet-guest gate before each block):
 
@@ -142,8 +169,8 @@ check are designed from that result.
 
 ## Offline gates of this preparation
 
-- `tests/test_agx_dram_fast_arm.py`: 6 tests on real receipt lines of EXP2468 (FAST, SLOW, MIXED, state below
-  threshold, no data).
-- Tool run on recorded arms: EXP2468 prio-pk1 -> FAST (P state 12), prio-ctl1 -> SLOW (5 lines).
+- `tests/test_agx_dram_fast_arm.py`: 11 tests on real receipt lines of EXP2468 (print-time state with transitions in
+  the window reads MIXED; strict and sampled forms; boundary line; too few windows).
+- Tool run on recorded arms: EXP2468 prio-pk1 -> MIXED without the samples and FAST_SAMPLED with them (tr = 22; share 94.7 %), prio-ctl1 -> SLOW_SAMPLED (2.7 %), prio-ctl2 -> SLOW_SAMPLED (5.3 %).
 - `tools/agx_pcore_spin.ps1` is not run on hardware yet (PowerShell 5.1 syntax only); its first use is the
   boot's own validity check.
