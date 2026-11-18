@@ -1689,3 +1689,90 @@ Full text: `bt-refused-counter-full-host-tier.md` in the shared notes folder.
 - **No driver defect.**  `PolicyRefused00..03` = 0x00022006 / 0x00032008 / 0x0005200A / 0x00010C1A, Distinct 4, Total 11.  The "all 0" came from the bench's filtered reader.
 - `ScanEnableReq` 0/1/2/3 = 1/0/1/1: page scan (2) is admitted, so a bonded classic device can page the host; discoverable (3) is refused.
 - **Correction:** Windows retries advertising repeatedly over time (200A ×5 so far), not once.
+
+---
+
+## 0.0.20.0 — tier 4 "full host" and three receipt items (four independent items)
+
+**Authority** (architect, 2026-11-18):
+- The architect listed the open decisions to Pavel on 2026-11-18.  Item 1 was "Bluetooth: the mode in which the laptop is visible to other devices", with the recommendation yes.
+- Pavel answered items 3 and 4 himself and then wrote "Остальное решай сам, как лучше всего" ("decide the rest yourself, as best you can").
+- Under that delegation the architect decided item 1: **yes**.
+- **The bench may still want Pavel's word typed in its own session before the first tier-4 boot.**  That is the bench's choice and is not waived by this sheet.
+
+**Package** (driver commit 9ccab2936, builder r25 `btbt-20261118T102519Z-r25`, RC 0, 0 errors, C6385 ×2):
+
+| | Path | sys | inf | cat |
+|---|---|---|---|---|
+| unsigned | `.local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.20.0-9ccab2936/` | `633c5717371289258a81153c4a22e680ada3fb978f4a6d6d807c8731c2a68a83` | `79a53287b380ea1e762aa5aba373c361f198f077318af7a32d53f69df16d58c5` | `02ab300b8f38295dcb9019a50400f7657a2894821692d8412d4fe9885277563c` |
+| signed (35F48BAE) | `.local/experiments/BTBCM-B140-9ccab2936-signed/` | `2777ddcef97ddce3abf1128b77980364c96383e88a8fc71201b902caa57e1099` | as above | `94669150fcb497a141425b18dd63197e128fa817c38cf4a0d5653e015377726d` |
+
+**Review range:** `git diff ef342e038..9ccab2936 -- drivers/apple-bcm-bt tools/bt tests/test_bt_bcmbt.py` (0.0.19.0 → 0.0.20.0).  The persistent-start module (`bcmbt_start.c/.h`) is byte-identical to 0.0.19.0.
+
+### BEFORE — four independent items (each with its own receipt line and test; not one atomic contract)
+
+**1. RadioPolicy 4 HOST.**
+- **Admitted beyond tier 3:**
+  - 0x0C1A Write_Scan_Enable, any value 0–3;
+  - 0x0C3A Write Current IAC LAP;
+  - LE legacy advertising 0x2006 / 0x2008 / 0x2009 / 0x200A;
+  - LE extended advertising 0x2035–0x2039;
+  - LE Read Peer / Local Resolvable Address 0x202B / 0x202C.
+- **Still refused:** vendor range; test commands (0x1802–0x1804, LE test); periodic advertising and sync; CTE; isochronous; connectionless peripheral broadcast / sync train; SCO/eSCO.
+- **Stager:** `--radio-tier host`.
+- **Receipts:** `RadioPolicy` 4, `PolicyRefused*`, `ScanEnableReq0..3`, `StackCmd` / `StackTail`.
+- **Tests:**
+  - tiers 1–3 pinned bit for bit by a digest of every decision (65 536 opcodes × 10 parameter shapes) computed on the commit before the change;
+  - HOST = PAIRING exactly, except `allow_host` and 0x0C1A (exhaustive);
+  - the still-refused list at HOST;
+  - Write_Scan_Enable 0–3 pass, 4–5 and bad lengths refused.
+- **Tier 3 is unchanged.**
+
+**2. Driver default ClearAtShutdown 1.**
+- **Rule:** absent or any value other than 0 → 1; an explicit 0 selects the D0Exit clear.
+- **Reason:** the D0Exit registry write at system shutdown is lost (EXP2712); the shutdown-notification write is kept (EXP2714).
+- **Scope:** persistent mode only (one-shot never registers the notification).
+- **Receipt:** `ClearAtShutdownUsed`.
+- **Test:** source test.
+
+**3. HCI Hardware Error (0x10) and Data Buffer Overflow (0x1A) counters.**
+- **Receipts:** `EvHwError`, `EvHwErrorLastCode`, `EvBufOverflow`, `EvBufOverflowLastType` (log group, `LogGen`).
+- **Test:** host test with synthetic events, malformed lengths ignored.
+
+**4. Chip-start time.**
+- **Receipts:** `ChipStartSysTimeLo/Hi` (UTC, 100 ns since 1601), `ChipStartIntTimeLo/Hi` (100 ns since boot), `ChipStartGen` (= that start's `ReceiptGen`).
+- **When:** written at each start's chip boot, after the start decision and before bus master on and the firmware-load writes.
+- **Test:** source test of the order.
+
+### Checkpoint T4 — one persistent boot at tier 4, no pairing
+
+**WHY THIS HYPOTHESIS:**
+1. EXP2716 shows Windows retrying the advertising commands (200A ×5) and asking for Write_Scan_Enable 3, both refused at tier 3.
+2. Tier 4 admits exactly those.
+3. Every other decision is pinned unchanged by test.
+
+**Preconditions:**
+- 0.0.20.0 installed; a tier-1 one-shot regression PASS on it (items 2–4 receipts readable).
+- `stage --stage 6 --radio-tier host`, then `persist --version 0.0.20.0` (ClearAtShutdown default 1).
+- Pavel's word, if the bench wants it typed.
+
+**Run:** one ordinary restart.  Reads at +120 s and +300 s with the read gate: Windows radio On + Microsoft enumerators present + `StackCmdCount` > 0.
+
+**Pass:**
+- `RadioPolicy` 4, `BtStatus` 20, `StartDecision` **`0x32201`** (the first persistent boot of a new version: counters-version reset `0x200`, PrevExit 3 from the last orderly 0.0.19.0 boot); a second boot would give `0x32001`.
+- The advertising commands (2006 / 2008 / 200A) and, when requested, 0C1A appear in `StackCmd` / `StackTail` **admitted with status 0** (`0x8000XXXX`).
+- `PolicyRefusedTotal` holds only opcodes from the still-refused list (expected 0).
+- `StackFailTotal` 0.
+- **No stack reset** (no 0C03 after the start burst).
+- `EvHwError` 0, `EvBufOverflow` 0.
+- **Wi-Fi gate lines before and after unchanged** (advertising adds 2.4 GHz transmissions).
+
+**Also read:** `ChipStartSysTime*` against the Wi-Fi line's start time (order of the starts), and `ClearAtShutdownUsed` 1.
+
+**External confirmation (optional, counts only):** a Mac-side BLE scan counting Microsoft-ID advertisers.  Leave it out unless the bench has the tool.
+
+**Fail:** any of the above not met, a BthMini/BTHPORT error event, or a Wi-Fi disturbance.
+
+**Recovery:** `stage --radio-tier pairing` (RadioPolicy 3), one restart.  Persistence is unaffected.
+
+**On PASS:** tier 4 becomes the standing tier.
