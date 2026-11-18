@@ -189,7 +189,33 @@ on within 0.2 ms.
 | Guest hang (no reset) | No renew, so lease expiry. A looping ADMAC ring keeps playing only until then. | ≤ the lease |
 | A1 failure after grant | m1n1 sets refused / failed bits | at once |
 
+### 4.4a Cost of the per-tick check, and how coarse the tick may be (architect question 2026-11-18)
+
+What the check does, only while the page is GRANTED (nothing at all otherwise):
+1. read the counter (`CNTPCT`, one system-register read) and compare with the 64-bit deadline: tens of ns;
+2. read the speaker cluster's TX SERDES status: one device MMIO read, typically well under 1 us (HYP: not measured
+   on J313; m1n1 can time it once with the counter);
+3. only on expiry or SERDES-off: the SDZ read-modify-write (two MMIO accesses) and the state change.
+
+Cost at the current rates (EXP logs: "HV: tick rates boot=5000Hz secondary=100Hz", `hv_tick_policy.c`):
+- on the 5 kHz boot-CPU tick: 5000 x (~1 us) ~ 5 ms per second ~ 0.5 % of one CPU while a lease is granted (worst
+  case, dominated by the MMIO read); 0 when no lease is granted;
+- on a 100 Hz cadence: 100 x ~1 us ~ 0.01 %.
+
+How coarse may it be? The bound to keep is S4 "amps locked within 250 ms of the last fresh evidence". While the
+volume is open the lease never extends past the evidence window: lease end <= capture time + K, K = 200 ms
+(AA_SPK_FRESH_UNITS 4 x 50 ms). m1n1 acts on an expiry at most one check period P later, so
+`200 ms + P <= 250 ms`, i.e. **P <= 50 ms**. The same P bounds the SERDES-off drop.
+- 5 kHz (P = 0.2 ms): margin 49.8 ms, cost ~0.5 % while granted.
+- **100 Hz (P = 10 ms): margin 40 ms, cost ~0.01 %. Recommended**: every 50th boot-CPU tick, or the 100 Hz secondary
+  tick, whichever is guaranteed to run while the guest is busy (the boot CPU's tick is the one that always runs).
+- 20 Hz (P = 50 ms): meets the bound with zero margin; not recommended.
+At the floor (lease up to 250 ms, volume at the lock floor) the speakers are not heating; the bound there is the
+lease itself plus P.
+
 ### 4.5 Raw GPIO (R3) and what closing it costs
+
+**Inventory (2026-11-18):** `AP_GPIO_INVENTORY.md` lists every pin user from the ADT, ACPI, all guest drivers and m1n1; the only guest user of the AP block is AppleInput's pin 195 config word.
 
 **Today:** on the bench the guest has raw access to the whole AP GPIO block. ASSUMPTIONS A1d covers
 this. A guest write of pin 181's word can raise SDZ right now. Nothing installed writes it, but
@@ -237,7 +263,7 @@ nothing prevents it either.
 | # | What | Owner | Blocks |
 |---|---|---|---|
 | P1 | Left amp on **I2C1** (0x2_3501_4000, power domain ps_i2c1): needs the AUDI `_CRS` range and an A1 plan power entry (no map: the launcher passes /arm-io through, EXP2668). The right amp shares I2C3 with the codec (address 0x34). | Mu + m1n1 A1 | S1 onward |
-| P2 | Audio guard page (section 4) and the m1n1 flag `APPLE_AUDIO_SDZ_RELEASE` | m1n1 + Mu | S1 onward |
+| P2 | Audio guard page (section 4) and the m1n1 flag `APPLE_AUDIO_SDZ_RELEASE`; R3 input = `AP_GPIO_INVENTORY.md` | m1n1 + Mu | S1 onward |
 | P3 | Speaker ACX render circuit ("Speakers": MCA cluster 1 TX on ports 0+1, its ADMAC TX channel) and the V/I sense capture (cluster 2 RX, 4 x 16-bit channels at 48 kHz, ADMAC RX channel, blocks carrying a capture sequence number) | AppleAudio | S2 onward |
 | P3 detail | Sense FE from Asahi `mca.c` + `macaudio.c`: cluster 2, capture only, clock consumer (`SND_SOC_DAIFMT_CBP_CFP`, GATED, IB_IF). FE prepare: `SYNCGEN_MCLK_SEL = port + 7`, then SYNCGEN enable. RX SERDES: 16 slots x 16 bit, rx mask 0xffff cropped to 4 channels; channels 0..3 = L I, L V, R I, R V (j313.conf `channels = 4`, is/vs 0/1, 2/3). Sense data flows only while the speaker FE clocks run. **Still open (U13):** which BE port(s) carry the amps' sense output (ports 0+1), and the DMA adapter packing for 16-bit samples. A full read of the consumer BE prepare in `mca.c` comes first; S2 measures. Also: lifting the stage-1 forbidden-speaker-port guard in the TX plans (`AaTxAllowed`) must be the model's decision and gets its own review. | AppleAudio | S2 onward |
 | P4 | Cold-boot marker (volatile registry key). Until it exists, every start is warm: coil at its limit, the conservative case. | AppleAudio | none (it only restricts) |
