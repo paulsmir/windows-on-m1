@@ -143,10 +143,27 @@ static int Check(struct ag_gate *g, uint8_t *written, const struct ag_limits *li
 
 int AgOp(struct ag_gate *g, const struct ag_limits *lim, struct aa_op *op)
 {
+    uint8_t written[AG_MAX_AMPS];
+    uint32_t i;
+
     if (!g || !lim || !op)
         return -1;
     Inc(&g->ops);
-    return Check(g, g->dvc_written, lim, op);
+    for (i = 0; i < AG_MAX_AMPS; i++)
+        written[i] = g->dvc_written[i];
+    return Check(g, written, lim, op); /* checks only: the state moves through AgDone */
+}
+
+void AgDone(struct ag_gate *g, const struct aa_op *op, int acked)
+{
+    if (!g || !op || op->kind == AA_OP_DELAY_US || op->unit >= AG_MAX_AMPS)
+        return;
+    if (!acked)
+        Inc(&g->io_failed);
+    if (op->offset == TAS2770_REG_SW_RST)
+        g->dvc_written[op->unit] = 0; /* attempted: the part may have reset either way */
+    else if (op->offset == TAS2770_REG_PLAY_CFG2)
+        g->dvc_written[op->unit] = acked ? 1u : 0u; /* unacknowledged: the register is unknown */
 }
 
 int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan *in, struct aa_plan *out)
@@ -175,7 +192,5 @@ int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan 
         out->ops[i] = op;
     }
     out->count = in->count;
-    for (i = 0; i < AG_MAX_AMPS; i++)
-        g->dvc_written[i] = written[i];
     return 0;
 }

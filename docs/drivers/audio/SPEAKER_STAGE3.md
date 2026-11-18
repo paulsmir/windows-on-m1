@@ -316,10 +316,11 @@ nothing prevents it either.
   2. **Named review item.** That function and its write list are a named item in the review before the first run in which the driver writes an amplifier (B3 at the earliest, with no data flowing).
 - Today no build writes an amp: `AmpRun` returns STATUS_NOT_SUPPORTED, and every `AaI2cWrite` caller uses the codec address 0x48 (review audio-p1-01211 A2).
 - **As built (offline, flag build only; named review item "amp-write gate"):**
-  - **The one function:** `SsAmpGate` (speaker_supervisor.c) over `AgPlan` (common/src/speaker_amp_gate.c). `AmpRun`, the
-    driver's only amp executor, gates every plan first and may write only the gated copy; it still returns
-    STATUS_NOT_SUPPORTED after the gate (no amp bus before P1). A refused op refuses the whole plan (nothing written)
-    and is counted by kind (not listed / value / unit / not an amp write / ACTIVE before a volume write).
+  - **The one function:** `SsAmpExecute` (speaker_supervisor.c): `SsAmpGate` over `AgPlan` (common/src/speaker_amp_gate.c),
+    then the gated copy op by op on the amp bus (MODIFY = read, then write). `AmpRun`, the driver's only amp executor,
+    calls it; with no amp bus before P1 every gated plan fails as a transfer failure (STATUS_NOT_SUPPORTED). A refused
+    op refuses the whole plan (nothing written) and is counted by kind (not listed / value / unit / not an amp write /
+    ACTIVE before a volume write); the counts by kind, clamps and failed transfers are in SdzGuardRcpt (v2).
   - **Write list** (TAS2770 register map, both amps; derived from `Tas2770PlanInit` / `PlanMode` / `PlanDvc`; the host
     test proves each op of those plans matches exactly one row and every row is used):
 
@@ -343,15 +344,29 @@ nothing prevents it either.
     Also allowed: a delay op up to 10 ms. Everything else is refused: any other register, op kind or mask, a value
     with bits outside the mask, an amp index beyond the machine's, reads, any non-amp block.
   - **Clamp semantics:** the floor is the maximum attenuation the model ever requires; the gate never makes a write
-    louder, only more attenuating (volume) or lower (gain). In the closed-loop test (six runs on the RENEW page, 1.2M steps, every amp plan gated)
+    louder, only more attenuating (volume) or lower (gain). In the closed-loop test (six runs on the RENEW page, 1.2M steps, every amp plan executed through the gate)
     the gate never refuses or clamps a model plan: the clamp is a backstop, not a second decision maker.
-  - **Not policed:** the order of plans beyond "ACTIVE after a volume write" (the model owns sequencing), and the bus
-    the gated plan reaches (P1 adds the amp I2C executor behind the gate). The "volume written" mark is set when the
-    plan passes the gate, not when the I2C write completes; a failed volume write faults the model, which drops SDZ.
+  - **"Volume written" = a completed transfer (architect 2026-11-19).** The gate only checks; the executor reports
+    each transfer (`AgDone`). A PLAY_CFG2 write that fails or is not acknowledged leaves the register unknown (ACTIVE
+    refused again); any attempted software reset does too. A failed lowering write (AMP_DVC toward the floor,
+    AMP_SHUTDOWN) is a failed model action: protection FAULT, then SDZ_LOW, which DROPs through the page. The model
+    never believes a level the amp did not acknowledge.
+  - **Not policed:** the order of plans beyond "ACTIVE after a volume write" (the model owns sequencing).
+  - **HARD latch (page protocol, architect-accepted classes).** NOT_BUILT, PLATFORM, NOT_ARMED, CPUS, FILTER, AMP_BUS,
+    and also RESET, LEASE, CADENCE and PROTOCOL, plus unknown codes, a lost page (all-ones read) and a wrong ID/layout,
+    latch HARD for the device's lifetime: no RELEASE reaches the page again (counted in SdzGuardRcpt). It survives
+    PrepareHardware/ReleaseHardware; only a device restart (disable/enable in Device Manager, or a reboot) clears it.
+    What the user sees: the speakers stay silent and absent from playback (today no speaker endpoint exists yet, P3);
+    the headphones and the headset microphone are unaffected.
+  - **L7 probe and the clock sample.** The PrepareHardware probe (ID/VERSION, one 1 ms RELEASE, DROP) is compiled only
+    with `/p:AaSdzL7Probe=true` for a GUARD-level L7 package, never with an image that can grant; the default flag
+    build has none (until the protocol v4 facts register). Every flag build samples the interrupt time and CNTVCT twice,
+    100 ms apart, plus CNTFRQ at PrepareHardware; the receipt carries the deltas and the decoder prints the ratio.
   - **Tests:** `speaker_amp_gate_test.c` (list = plans, refusals, clamps, ACTIVE rule, all-or-nothing, supervisor
-    limits per protection state), the closed loop through the gate, and a source scan
+    limits per protection state), `speaker_sdz_page_test.c` (a fake amp bus that NAKs or does not acknowledge: the
+    model faults and SDZ is DROPped), the closed loop through `SsAmpExecute`, and a source scan
     (`test_amp_writes_only_through_the_gate`): amp ops only from `Tas2770Plan*`, built only by the supervisor, no amp
-    op, plan or address in the driver outside `AmpRun`, `AmpRun` gates first.
+    op, plan or address in the driver outside `AmpRun`, `AmpRun` goes through `SsAmpExecute`.
 
 ## 5. Platform prerequisites (none exist today)
 

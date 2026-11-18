@@ -16,11 +16,15 @@
   <PropertyGroup>
     <AaSpeakerProtection Condition="'$(AaSpeakerProtection)' == ''">false</AaSpeakerProtection>
     <AaSpeakerDefines Condition="'$(AaSpeakerProtection)' == 'true'">AA_SPEAKER_PROTECTION=1;</AaSpeakerDefines>
+    <!-- L7 minimal-mode probe (asks one RELEASE at PrepareHardware): only for a GUARD-level L7 package, never with
+         an image that can grant; default false until the protocol v4 facts register exists. -->
+    <AaSdzL7Probe Condition="'$(AaSdzL7Probe)' == ''">false</AaSdzL7Probe>
+    <AaSdzL7Defines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSdzL7Probe)' == 'true'">AA_SDZ_L7_PROBE=1;</AaSdzL7Defines>
   </PropertyGroup>
   <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR><KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR><TargetVersion>Windows10</TargetVersion></PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
-    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;$(AaSpeakerDefines)%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
+    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;$(AaSpeakerDefines)$(AaSdzL7Defines)%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
     <Link><AdditionalLibraryDirectories>$(WDKContentRoot)\Lib\$(TargetPlatformVersion)\km\$(Platform)\acx\km\1.1;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>

@@ -195,7 +195,8 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
  * layout-3 counters, counts only.  Every field is a uint32_t; d0-receipt-decode.ps1 prints them
  * in this order (host-tested).
  */
-#define SDZP_RCPT_VERSION 1u
+#define SDZP_RCPT_VERSION 2u
+#define SDZP_GATE_KINDS 5u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
 struct sdzp_rcpt {
     uint32_t version;
     uint32_t flags;          /* bit0 io present, bit1 attached, bit2 hard, bit3 granted, bit4 retry pending */
@@ -217,6 +218,23 @@ struct sdzp_rcpt {
     uint32_t quiesce_idle[SDZP_QUIESCE_REASONS];
     uint32_t access_timeouts, gpio_violations, link_faults, live, inhibits_cleared;
     uint32_t poll_gap_max_us[SDZP_CPUS];
+    /* v2: the amp-write gate (SsAmpExecute) and the clock sample (SsReceipt) */
+    uint32_t gate_plans, gate_ops, gate_clamped, gate_refused_plans, gate_io_failed;
+    uint32_t gate_refused[SDZP_GATE_KINDS]; /* by enum ag_refusal */
+    uint32_t gate_last_refused;
+    uint32_t clk_flags;                     /* bit0 sampled */
+    uint32_t clk_it_delta_lo, clk_it_delta_hi;   /* interrupt time between the samples, 100 ns */
+    uint32_t clk_cnt_delta_lo, clk_cnt_delta_hi; /* CNTVCT between the same samples */
+    uint32_t clk_cntfrq;                    /* CNTFRQ_EL0 */
+};
+
+/* Two samples of the guest's interrupt time and the generic timer's virtual count, taken >= 100 ms
+ * apart at PrepareHardware (count only: the receipt carries the deltas, the decoder the ratio). */
+struct sdzp_clock {
+    uint64_t it0, it1;   /* KeQueryInterruptTime, 100 ns */
+    uint64_t cnt0, cnt1; /* CNTVCT_EL0 */
+    uint32_t cntfrq;
+    uint8_t sampled;
 };
 
 /* Fill the receipt: protocol counts, the probe (if any), and the page registers when attached. */

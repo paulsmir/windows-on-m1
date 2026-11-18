@@ -17,7 +17,10 @@
  *         was computed for (its amp_gain_step), capped by the machine and the part; a higher one
  *         is lowered (counted).
  *   - Backstop for H2: PWR_CTRL ACTIVE is refused for an amp whose digital volume was not written
- *     since its last software reset or power loss.
+ *     since its last software reset or power loss.  "Written" means the I2C transfer completed
+ *     (architect 2026-11-19): the gate only checks; the executor reports each transfer (AgDone).
+ *     An unacknowledged volume write makes the register unknown again; any attempted software
+ *     reset (acknowledged or not) does too.
  */
 #pragma once
 
@@ -65,8 +68,9 @@ struct ag_limits {
 
 struct ag_gate {
     uint32_t amp_count;
-    uint8_t dvc_written[AG_MAX_AMPS]; /* PLAY_CFG2 written since the amp's last reset / power-up */
+    uint8_t dvc_written[AG_MAX_AMPS]; /* PLAY_CFG2 transfer completed since the amp's last reset / power-up */
     uint32_t ops, plans, clamped, refused_plans;
+    uint32_t io_failed;    /* transfers that failed or were not acknowledged (AgDone) */
     uint32_t refused[AG_R_COUNT];
     uint32_t last_refused; /* [7:0] reg, [15:8] unit, [23:16] kind, [31:24] enum ag_refusal */
 };
@@ -75,11 +79,14 @@ const struct ag_rule *AgWriteList(uint32_t *count);
 void AgInit(struct ag_gate *g, uint32_t amp_count);
 /* SDZ low, or a new grant: every amp is at its power-up defaults. */
 void AgPowerLost(struct ag_gate *g);
-/* One op, in place: 0 passed, 1 clamped (value rewritten), -1 refused (counted). */
+/* One op, in place: 0 passed, 1 clamped (value rewritten), -1 refused (counted).  Checks only. */
 int AgOp(struct ag_gate *g, const struct ag_limits *lim, struct aa_op *op);
 /* A whole amp plan: `out` = the gated copy (clamps applied) and 0, or -1 with `out` empty when any
- * op is refused (nothing of the plan may be written). */
+ * op is refused (nothing of the plan may be written).  Checks only: ACTIVE after a volume write in
+ * the same plan is judged as if the earlier ops complete; the state moves only through AgDone. */
 int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan *in, struct aa_plan *out);
+/* The executor attempted gated op `op`; acked = the transfer completed (every byte acknowledged). */
+void AgDone(struct ag_gate *g, const struct aa_op *op, int acked);
 
 #ifdef __cplusplus
 }

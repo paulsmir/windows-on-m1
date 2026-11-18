@@ -1,8 +1,9 @@
 # Decode the AppleAudio 0.1.12.3+ D0 receipts (0.1.12.5: smsta_clear = SMSTA read by the clear step, waits from QPC) (Services\AppleAudio\Parameters) after a failed or good start.
 # Read-only.  Prints the steps, the controller read-back, each I2C transfer, and the candidate it points to.
+param([string]$Key = 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleAudio\Parameters')
+# -Key: another registry key holding the same values (a synthetic receipt, a copy from a bench guest).
 $ErrorActionPreference = 'Stop'
-$k = 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleAudio\Parameters'
-$p = Get-ItemProperty $k
+$p = Get-ItemProperty $Key
 function U32($v) { if ($null -eq $v) { return 0 } return ([int64]$v -band 0xffffffffL) }
 function Hex($v) { return '0x' + ([int64](U32 $v)).ToString('x8') }
 'ADDSTEP ' + (U32 $p.AddStep) + ' ADDSTATUS ' + (Hex $p.AddStatus)
@@ -115,7 +116,7 @@ if ($j) {
 } else { 'JackRcpt none' }
 # SdzGuardRcpt (speaker build, SPEAKER_STAGE3 4.7b guest side): the SDZ page protocol's counts, the L7 probe and the
 # guard page's layout-3 counters, all uint32 in struct sdzp_rcpt order (speaker_sdz_page.h; host test keeps them equal).
-$SdzSizes = @{SDZP_R_SLOTS = 43; SDZP_QUIESCE_REASONS = 13; SDZP_CPUS = 16}
+$SdzSizes = @{SDZP_R_SLOTS = 43; SDZP_QUIESCE_REASONS = 13; SDZP_CPUS = 16; SDZP_GATE_KINDS = 5}
 $SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last',
     'releases', 'grants', 'renews', 'renewed', 'drops', 'drops_failed',
     'retries', 'revokes', 'faults', 'hards', 'local_refusals', 'lost_reads', 'lease_clamped',
@@ -129,7 +130,15 @@ $SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last',
     'quiesce_revokes[SDZP_QUIESCE_REASONS]',
     'quiesce_idle[SDZP_QUIESCE_REASONS]',
     'access_timeouts', 'gpio_violations', 'link_faults', 'live', 'inhibits_cleared',
-    'poll_gap_max_us[SDZP_CPUS]')
+    'poll_gap_max_us[SDZP_CPUS]',
+    'gate_plans', 'gate_ops', 'gate_clamped', 'gate_refused_plans', 'gate_io_failed',
+    'gate_refused[SDZP_GATE_KINDS]',
+    'gate_last_refused',
+    'clk_flags',
+    'clk_it_delta_lo', 'clk_it_delta_hi',
+    'clk_cnt_delta_lo', 'clk_cnt_delta_hi',
+    'clk_cntfrq')
+$SdzGateKind = @('notListed', 'value', 'unit', 'op', 'activeBeforeVolume')
 $SdzReason = @{0 = 'NONE'; 1 = 'NOT_BUILT'; 2 = 'PLATFORM'; 3 = 'NOT_ARMED'; 4 = 'RESET'; 5 = 'LEASE'; 6 = 'CADENCE';
     7 = 'INHIBITED'; 8 = 'EXPIRED'; 9 = 'LATE_RENEW'; 10 = 'LINK_OFF'; 11 = 'PROTOCOL'; 12 = 'QUIESCE'; 13 = 'TICK_STALE';
     14 = 'CPUS'; 16 = 'FILTER'; 17 = 'AMP_BUS'; 18 = 'LOW_TIME'; 32 = 'L_DEFERRED'; 33 = 'L_LATCHED'; 34 = 'L_NO_PAGE';
@@ -152,12 +161,14 @@ if ($g) {
     $r = [ordered]@{}
     $o = 0
     foreach ($f in $SdzFields) {
+        # fields past the end of an older (shorter) receipt read as 0
         if ($f -match '^(\w+)\[(\w+)\]$') {
             $n = $SdzSizes[$Matches[2]]
-            $r[$Matches[1]] = 0..($n - 1) | ForEach-Object { [int64][BitConverter]::ToUInt32($g, $o + 4 * $_) }
+            $base = $o
+            $r[$Matches[1]] = 0..($n - 1) | ForEach-Object { if ($base + 4 * $_ + 4 -le $g.Length) { [int64][BitConverter]::ToUInt32($g, $base + 4 * $_) } else { [int64]0 } }
             $o += 4 * $n
         } else {
-            $r[$f] = [int64][BitConverter]::ToUInt32($g, $o)
+            $r[$f] = if ($o + 4 -le $g.Length) { [int64][BitConverter]::ToUInt32($g, $o) } else { [int64]0 }
             $o += 4
         }
     }
@@ -194,4 +205,19 @@ if ($g) {
         $mx = ($r.poll_gap_max_us | Measure-Object -Maximum).Maximum
         '  poll gap max (L5 pass line <= 40000us on any CPU) max=' + $mx + 'us ' + ($pg -join ' ')
     }
+    $gk = for ($i = 0; $i -lt $r.gate_refused.Count; $i++) { $SdzGateKind[$i] + '=' + $r.gate_refused[$i] }
+    $lr = $r.gate_last_refused
+    '  amp-write gate plans=' + $r.gate_plans + ' ops=' + $r.gate_ops + ' clamped=' + $r.gate_clamped + ' refusedPlans=' + $r.gate_refused_plans +
+        ' ioFailed=' + $r.gate_io_failed + '; gate refused ' + ($gk -join ' ') +
+        $(if ($lr) { '; last refused reg=0x' + ($lr -band 0xff).ToString('x2') + ' amp=' + (($lr -shr 8) -band 0xff) + ' kind=' + (($lr -shr 16) -band 0xff) +
+            ' why=' + $SdzGateKind[[int](($lr -shr 24) -band 0xff)] } else { '' })
+    if ($r.clk_flags -band 1) {
+        $it = [double]$r.clk_it_delta_lo + 4294967296.0 * $r.clk_it_delta_hi
+        $cn = [double]$r.clk_cnt_delta_lo + 4294967296.0 * $r.clk_cnt_delta_hi
+        $itS = $it * 1e-7
+        $cnS = if ($r.clk_cntfrq) { $cn / $r.clk_cntfrq } else { 0 }
+        $ratio = if ($itS -gt 0) { $cnS / $itS } else { 0 }
+        '  clock ratio CNTVCT/interrupt time = ' + $ratio.ToString('F6') + ' (interrupt ' + $it + ' x100ns = ' + $itS.ToString('F6') + ' s; CNTVCT ' + $cn +
+            ' at CNTFRQ ' + $r.clk_cntfrq + ' Hz = ' + $cnS.ToString('F6') + ' s)'
+    } else { '  clock ratio not sampled' }
 } else { 'SdzGuardRcpt none' }

@@ -144,6 +144,72 @@ int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out)
     return AgPlan(&ss->gate, &l, in, out);
 }
 
+int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan)
+{
+    struct aa_plan gated;
+    uint32_t i, old;
+
+    if (SsAmpGate(ss, plan, &gated))
+        return SS_AMP_REFUSED;
+    for (i = 0; i < gated.count; i++) {
+        const struct aa_op *op = &gated.ops[i];
+        int r;
+
+        if (op->kind == AA_OP_DELAY_US) {
+            if (bus && bus->delay_us)
+                bus->delay_us(bus->ctx, op->value);
+            continue;
+        }
+        if (!bus || !bus->write || !bus->read) {
+            AgDone(&ss->gate, op, 0); /* no amp bus (before P1): nothing reaches an amp */
+            return SS_AMP_IO;
+        }
+        if (op->kind == AA_OP_MODIFY) {
+            old = 0;
+            r = bus->read(bus->ctx, op->unit, op->offset, &old);
+            if (!r)
+                r = bus->write(bus->ctx, op->unit, op->offset, (old & ~op->mask) | (op->value & op->mask));
+        } else {
+            r = bus->write(bus->ctx, op->unit, op->offset, op->value);
+        }
+        AgDone(&ss->gate, op, r == 0);
+        if (r)
+            return SS_AMP_IO;
+    }
+    return SS_AMP_OK;
+}
+
+void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const struct sdzp_clock *clk,
+               struct sdzp_rcpt *r)
+{
+    uint32_t k;
+    uint64_t d;
+
+    if (!r)
+        return;
+    SdzpReceipt(ss ? &ss->page : 0, probe, r);
+    if (!ss)
+        return;
+    r->gate_plans = ss->gate.plans;
+    r->gate_ops = ss->gate.ops;
+    r->gate_clamped = ss->gate.clamped;
+    r->gate_refused_plans = ss->gate.refused_plans;
+    r->gate_io_failed = ss->gate.io_failed;
+    for (k = 0; k < SDZP_GATE_KINDS && k < AG_R_COUNT; k++)
+        r->gate_refused[k] = ss->gate.refused[k];
+    r->gate_last_refused = ss->gate.last_refused;
+    if (clk && clk->sampled) {
+        r->clk_flags = 1u;
+        d = clk->it1 - clk->it0;
+        r->clk_it_delta_lo = (uint32_t)d;
+        r->clk_it_delta_hi = (uint32_t)(d >> 32);
+        d = clk->cnt1 - clk->cnt0;
+        r->clk_cnt_delta_lo = (uint32_t)d;
+        r->clk_cnt_delta_hi = (uint32_t)(d >> 32);
+        r->clk_cntfrq = clk->cntfrq;
+    }
+}
+
 uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
 {
     uint64_t units, into = 0, ms;

@@ -80,6 +80,28 @@ int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan);
  * any op is refused - nothing of that plan may be written.
  */
 int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out);
+
+/* An amp I2C bus (P1).  0 = the transfer completed (every byte acknowledged); anything else = NAK,
+ * no acknowledge within the timeout, or a bus error. */
+struct ss_amp_bus {
+    int (*read)(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value);
+    int (*write)(void *ctx, uint32_t amp, uint32_t reg, uint32_t value);
+    void (*delay_us)(void *ctx, uint32_t us); /* NULL: no wait needed (host) */
+    void *ctx;
+};
+#define SS_AMP_OK 0
+#define SS_AMP_IO (-1)      /* a transfer failed (or no bus): the action failed, the model's fault path */
+#define SS_AMP_REFUSED (-2) /* the gate refused the plan: nothing was written */
+/*
+ * The only amp executor: SsAmpGate, then the gated copy op by op (MODIFY = read, then write), each
+ * transfer reported to the gate (AgDone: "volume written" = completed transfer); stops at the
+ * first failed transfer.  A failure is reported to the model as a failed action, which for a
+ * lowering write (AMP_DVC, AMP_SHUTDOWN) latches FAULT and drops SDZ through the page next.
+ */
+int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan);
+/* SdzGuardRcpt: SdzpReceipt plus the gate's counters and the clock sample (NULL: not sampled). */
+void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const struct sdzp_clock *clk,
+               struct sdzp_rcpt *r);
 /* The protection model's limit now: the least digital-volume attenuation allowed
  * (SpAmpDvcReg at 0 dB; the lock floor when LOCKED or FAULT) and the amp gain the protection model
  * was computed for (capped by the machine and the part; 0 without parameters). */

@@ -17,8 +17,22 @@ FLAG_BLOCK = re.compile(r"#ifdef AA_SPEAKER_PROTECTION\n.*?#endif[^\n]*\n", re.S
 
 
 def without_speaker_blocks(text):
-    """Default-build view of a source: the flag-guarded blocks removed."""
-    return FLAG_BLOCK.sub("", text)
+    """Default-build view of a source: the flag-guarded blocks removed (nested #if blocks inside
+    a flag block belong to it)."""
+    out, depth = [], 0
+    for line in text.splitlines(keepends=True):
+        word = line.strip()
+        if depth == 0:
+            if word == "#ifdef AA_SPEAKER_PROTECTION":
+                depth = 1
+                continue
+            out.append(line)
+            continue
+        if re.match(r"#\s*if", word):
+            depth += 1
+        elif re.match(r"#\s*endif", word):
+            depth -= 1
+    return "".join(out)
 
 
 class AppleAudioKernelHeaderTests(unittest.TestCase):
@@ -206,8 +220,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         rcpt = rcpt[:rcpt.index("\n}\n")]
         self.assertIn('L"SdzGuardRcpt"', rcpt)
         self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", rcpt)
-        self.assertLess(rcpt.index("WdfWaitLockAcquire(Ctx->SpkLock"), rcpt.index("SdzpReceipt("))
-        self.assertLess(rcpt.index("SdzpReceipt("), rcpt.index("WdfWaitLockRelease(Ctx->SpkLock"))
+        self.assertLess(rcpt.index("WdfWaitLockAcquire(Ctx->SpkLock"), rcpt.index("SsReceipt("))
+        self.assertLess(rcpt.index("SsReceipt("), rcpt.index("WdfWaitLockRelease(Ctx->SpkLock"))
         hp = (WIN / "src" / "headphone.c").read_text()
         live = hp[hp.index("if (++ctx->LiveTick % 2u == 0) {"):hp.index("WdfWaitLockAcquire(ctx->JackLock")]
         self.assertIn("#ifdef AA_SPEAKER_PROTECTION\n        AaSpeakerGuardReceipt(ctx);\n#endif", live)
@@ -282,7 +296,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         run = run[:run.index("\n}\n")]
         # the one executor: gate, then the transfers; "volume written" only on completed transfers
         self.assertIn("SsAmpExecute(&Ctx->Spk, NULL, Plan)", run)  # P1: no amp bus yet
-        self.assertIn("SS_AMP_REFUSED ? STATUS_ACCESS_DENIED", run)
+        self.assertIn("if (r == SS_AMP_REFUSED)\n        return STATUS_ACCESS_DENIED;", run)
         self.assertEqual(glue.count("SsAmpExecute("), 1)
         self.assertNotIn("SsAmpGate(", glue)
         sup = csrc["speaker_supervisor.c"]

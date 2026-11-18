@@ -288,6 +288,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     NTSTATUS SpkLastStatus;   /* receipt: last failed speaker action */
     struct sdzp_io SpkPageIo; /* the guard page's accessors (speaker.c), set at PrepareHardware */
     struct sdzp_probe SpkProbe; /* L7: the PrepareHardware probe's answer (SdzGuardRcpt) */
+    struct sdzp_clock SpkClock; /* interrupt time vs CNTVCT sample at PrepareHardware (SdzGuardRcpt) */
     ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;

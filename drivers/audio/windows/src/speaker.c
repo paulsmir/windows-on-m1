@@ -18,15 +18,18 @@
  *   - before every event the elapsed timer periods are applied as the model's
  *     TIME (SsElapse), and after it any limit move (SsLimitEvent);
  *   - amp actions: plans from the supervisor (SpAmpDvcReg is the only volume
- *     writer) pass the amp-write gate (SsAmpGate: write list, protection clamps) and run
- *     on the amps' I2C buses;
+ *     writer) run through the one amp executor (SsAmpExecute: the amp-write gate with its
+ *     write list and protection clamps, then the transfers; "volume written" = a completed
+ *     transfer) on the amps' I2C buses;
  *   - SDZ: release / renew / drop requests to m1n1's audio guard page (P2, page layout 3) through
  *     the page protocol (speaker_sdz_page.c): 32-bit accesses, LEASE_MS before CTRL, every
  *     outcome classified (retry later / revoked / fault / hard for the device's lifetime); a
  *     failed drop is reported as failed (finding 4).  The page is the optional guard-page
- *     _CRS range; without it every RELEASE is refused.  L7 minimal mode: while the INF
- *     switch is off, PrepareHardware reads ID/VERSION, asks one RELEASE (1 ms lease; the GUARD
- *     level answers DENIED NOT_BUILT) and DROPs; SdzGuardRcpt records the counts (no amp access);
+ *     _CRS range; without it every RELEASE is refused.  L7 minimal mode (compiled only
+ *     with /p:AaSdzL7Probe=true, for a GUARD-level image: until the v4 facts register the driver
+ *     cannot tell a level that grants): while the INF switch is off, PrepareHardware reads
+ *     ID/VERSION, asks one RELEASE (1 ms lease; GUARD answers DENIED NOT_BUILT) and DROPs;
+ *     SdzGuardRcpt records the counts, the gate's counters and the clock ratio sample;
  *   - sense: the V/I capture of the speaker link.  P3 will deliver blocks from
  *     the ADMAC DPC through a work item to SsSenseBlock under SpkLock (a DPC
  *     cannot take a wait lock; finding 7) - that latency is part of the block's
@@ -82,16 +85,17 @@ static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
     return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-/* The only amp executor.  Every plan passes the amp-write gate first (SPEAKER_STAGE3.md 4.8: write
- * list, protection clamps; a refused op refuses the whole plan); only the gated copy may be written.
- * P1: amp I2C (left amp on I2C1, not in _CRS yet): no amp bus yet, so even a gated plan is refused. */
+/* The only amp executor: SsAmpExecute gates every plan (SPEAKER_STAGE3.md 4.8: write list,
+ * protection clamps; a refused op refuses the whole plan), writes only the gated copy and reports
+ * every transfer to the gate ("volume written" = completed transfer).  P1: the amp I2C (left amp on
+ * I2C1) is not in _CRS yet, so there is no bus: every gated plan fails as a transfer failure. */
 static NTSTATUS AmpRun(PAA_DEVICE_CONTEXT Ctx, const struct aa_plan *Plan)
 {
-    struct aa_plan gated;
+    int r = SsAmpExecute(&Ctx->Spk, NULL, Plan);
 
-    if (SsAmpGate(&Ctx->Spk, Plan, &gated))
+    if (r == SS_AMP_REFUSED)
         return STATUS_ACCESS_DENIED;
-    return STATUS_NOT_SUPPORTED; /* P1: here the gated copy, and only it, goes to the amp bus */
+    return STATUS_NOT_SUPPORTED; /* no bus: SS_AMP_IO for every gated plan */
 }
 
 /* P3: speaker link, TX DMA and V/I sense capture (no speaker circuit yet). */
@@ -187,6 +191,41 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
     WdfWaitLockRelease(Ctx->SpkLock);
 }
 
+/*
+ * Clock ratio (architect 2026-11-19): m1n1 times leases with the generic timer, this driver with
+ * the interrupt time.  Two samples of both, AA_CLOCK_SAMPLE_MS apart, plus CNTFRQ go into the
+ * receipt as counts; the decoder prints the ratio.  The virtual count (CNTVCT_EL0) runs at the
+ * physical count's rate (CNTPCT minus a constant offset).  PASSIVE_LEVEL, no lock held.
+ */
+#ifndef ARM64_SYSREG
+#define ARM64_SYSREG(op0, op1, crn, crm, op2)                                                       \
+    ((((op0) & 1) << 14) | (((op1) & 7) << 11) | (((crn) & 15) << 7) | (((crm) & 15) << 3) | ((op2) & 7))
+#endif
+#ifndef ARM64_CNTVCT
+#define ARM64_CNTVCT ARM64_SYSREG(3, 3, 14, 0, 2)
+#endif
+#define AA_ARM64_CNTFRQ ARM64_SYSREG(3, 3, 14, 0, 0)
+#define AA_CLOCK_SAMPLE_MS 100
+
+static VOID ClockSample(PAA_DEVICE_CONTEXT Ctx)
+{
+    struct sdzp_clock c;
+    LARGE_INTEGER due;
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.it0 = (uint64_t)KeQueryInterruptTime();
+    c.cnt0 = (uint64_t)_ReadStatusReg(ARM64_CNTVCT);
+    due.QuadPart = -10ll * 1000ll * AA_CLOCK_SAMPLE_MS;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
+    c.it1 = (uint64_t)KeQueryInterruptTime();
+    c.cnt1 = (uint64_t)_ReadStatusReg(ARM64_CNTVCT);
+    c.cntfrq = (uint32_t)_ReadStatusReg(AA_ARM64_CNTFRQ);
+    c.sampled = 1;
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    Ctx->SpkClock = c;
+    WdfWaitLockRelease(Ctx->SpkLock);
+}
+
 /* PrepareHardware: the INF switch decides whether the model is enabled at all. */
 VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
@@ -211,11 +250,14 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->SpkPageIo.now = PageNow;
     Ctx->SpkPageIo.ctx = Ctx;
     (VOID)SdzpAttach(&Ctx->Spk.page, Ctx->Mem[AA_MMIO_SDZ_GUARD].Virtual ? &Ctx->SpkPageIo : NULL);
-    /* L7 minimal mode: with the speaker model off nothing else talks to the page, so ask once and
-     * count the answer (no amp access exists in that state). */
+#ifdef AA_SDZ_L7_PROBE
+    /* L7 minimal mode (GUARD-level package only): with the speaker model off nothing else talks to
+     * the page, so ask once and count the answer (no amp access exists in that state). */
     SdzpProbe(&Ctx->Spk.page, on != 1u, &Ctx->SpkProbe);
+#endif
     SubmitLocked(Ctx, none);
     WdfWaitLockRelease(Ctx->SpkLock);
+    ClockSample(Ctx);
     AaSpeakerGuardReceipt(Ctx);
     if (Ctx->Spk.model.enabled)
         WdfTimerStart(Ctx->SpkTimer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
@@ -236,7 +278,7 @@ VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (!r)
         return;
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
-    SdzpReceipt(&Ctx->Spk.page, &Ctx->SpkProbe, r);
+    SsReceipt(&Ctx->Spk, &Ctx->SpkProbe, &Ctx->SpkClock, r);
     r->publishes = ++Ctx->SpkRcptPublishes;
     WdfWaitLockRelease(Ctx->SpkLock);
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
