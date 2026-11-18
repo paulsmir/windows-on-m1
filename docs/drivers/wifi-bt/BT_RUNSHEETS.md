@@ -1575,3 +1575,44 @@ P2 (persistent start, radio from boot) settles (c) on its own.
 - **Check:** first `powercfg /a` / `HiberbootEnabled` (read-only).  Only if hibernate exists on this guest, add step **P1-F**: Start-menu Shut down, power on, then expect:
   - `0x2001`, `ResumeLostFirmware` present, `BadBoots` unchanged;
   - then after one `shutdown /r`: PrevExit 3, `BadBoots` 0.
+
+---
+
+## P1 PASS on 0.0.19.0 (EXP2710–2714, bench ledger 251b3e478); B4 confirmed; next package list
+
+**Result:** four persistent boots at tier 1, with no arm and no fn1 restart.  Bluetooth came up at every boot, there were four orderly shutdowns and no hang.  StartDecision followed `bcmbt_start.c` exactly:
+
+| Boot | StartDecision | Meaning |
+|---|---|---|
+| A | `0x2201` | first persistent start |
+| B | `0x52801` | **B4 confirmed:** `ShutdownSeq` 1 persisted, `ExitClearSeq` 0 |
+| C | `0x52901` | reset consumed |
+| D | `0x32001` | PrevExit 3, `BadBoots` 0, `ShutdownSeq` 3 = `ExitClearSeq` 3, with ClearAtShutdown 1 |
+
+- **Fast Startup:** hibernate is not enabled on the guest (`HiberbootEnabled` 0).  The case does not exist here, so no P1-F.
+- **Function start order:** not readable from Windows (the Kernel-PnP log is empty for boot-time starts).  The next package adds a receipt for it, below.
+- **Next run:** P2-u (persistent tier 3 without the mouse part, two restarts) with `persist --version 0.0.19.0 --clear-at-shutdown 1`.  On PASS, persistent tier 3 stays on in the standing profile.  The click step and M1 stay attended.
+
+**Stager default:** `persist` now writes **ClearAtShutdown 1 by default** on this platform, because the D0Exit write at system shutdown is lost (EXP2712) and the shutdown-notification write is kept (EXP2714).  An explicit `--clear-at-shutdown 0` is still possible.  The echo line ends with `clearatshutdown_source=default (…)` or `=explicit`.
+
+**Why the D0Exit write is lost** (one pass; recall of the Windows shutdown order, UNVERIFIED here, but consistent with EXP2712/2714):
+1. `NtShutdownSystem` first sends `IRP_MJ_SHUTDOWN` to drivers registered with `IoRegisterShutdownNotification`.  Then the configuration manager flushes and closes the hives (`CmShutdownSystem`).  Only after that does the power manager send the S5 Dx IRPs that run `EvtDeviceD0Exit`.
+2. A registry write from D0Exit therefore lands in a hive that is no longer flushed to disk.  The in-memory read-back still succeeds, which is why the driver saw no write failure.
+
+### Next Bluetooth package — list (not built; one reviewed step)
+
+1. **Driver default ClearAtShutdown 1.**
+   - `Parameters\ClearAtShutdown` absent → 1; an explicit 0 is honoured.
+   - Reason: the D0Exit write at system shutdown is lost (EXP2712), the shutdown-notification write is kept (EXP2714).
+   - Persistent mode only: one-shot mode never registers the notification, so it is unchanged.
+   - Test: the source test asserts the default.  The walk already covers both values.
+2. **Event counters:** HCI Hardware Error (event 0x10, with its hardware code) and Data Buffer Overflow (event 0x1A, with its link type).
+   - Counts plus the last code, in `bcmbt_cmdlog`.
+   - Receipts `EvHwError`, `EvHwErrorLastCode`, `EvBufOverflow`, `EvBufOverflowLastType`, under `LogGen`.
+   - Host test with synthetic events.
+   - Reason: the M1 reset signature, and any controller reset, become directly readable.
+3. **Start-time receipt:** at the first chip write of each start (in `BtStage3`, after the decision and before the firmware load), record:
+   - `KeQuerySystemTimePrecise` → `ChipStartSysTimeLo` / `Hi`;
+   - `KeQueryInterruptTime` → `ChipStartIntTimeLo` / `Hi`;
+   - stamped with `ChipStartGen` = `ReceiptGen`.
+   - Reason: the order of the Bluetooth and Wi-Fi function starts becomes readable without Windows logs.  The Wi-Fi line needs the same pair for the comparison (to be proposed to it; not this line's file).
