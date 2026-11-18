@@ -32,8 +32,11 @@
 
 #define AA_POOL_TAG 'oduA'
 
-/* Resource order fixed by tools/generate_audio_contract.py (aa_mmio_role). */
+/* Resource order fixed by tools/generate_audio_contract.py (aa_mmio_role): AA_MEM_COUNT required
+ * ranges; up to AA_MEM_MAX with the optional amp-bus range of the AmpBus ACPI variant (P1), which
+ * this driver maps but never accesses. */
 #define AA_MEM_COUNT AA_MMIO_COUNT
+#define AA_MEM_MAX AA_MMIO_MAX
 #define AA_IRQ_ADMAC AA_IRQ_ROLE_ADMAC
 #define AA_IRQ_COUNT AA_IRQ_ROLE_COUNT
 
@@ -210,7 +213,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     WDFDEVICE Device;
     const struct aa_machine *Machine;      /* NULL until PrepareHardware */
     const struct aa_hp_codec_ops *Codec;   /* headphone codec backend */
-    AA_MMIO Mem[AA_MEM_COUNT];
+    AA_MMIO Mem[AA_MEM_MAX];
     WDFINTERRUPT Interrupt[AA_IRQ_COUNT];
     BOOLEAN ResourcesValid;
     BOOLEAN CircuitsAdded;   /* AcxDeviceAddCircuit done in PrepareHardware */
