@@ -67,6 +67,14 @@ Before boot 1, at the proxy, read-only: the device-tree nodes `/arm-io/mcc` and 
 properties, saved as text next to the evidence (kept local, not committed). The tool must not import
 `m1n1.setup` (it writes the PMU panic counter).
 
+Base fixed by the architect (2026-11-18): GPU pair, Mu MUCPC001, normal GPU flow. No cache-off twin of
+6a9c2435 existed before; the bench builds it itself:
+- it first rebuilds gpu/bench-int 54c329a4 with the BENCH-M1N1.json flags and requires byte identity with
+  6a9c2435 (cache on = the bench image itself);
+- then the same tree + `MCC_SLC_LEAVE_DISABLED=1`, lists the differing objects and records the hash. My own
+  build gave 0fe85e60... for that image; the bench's hash is the one that counts. If the rebuild is not
+  bit-identical it stops and reports; no near twin is used.
+
 Per boot:
 1. Validity lines: boot 1 full.log has "MCC: System level cache enabled" (the EXP2243 line), boot 2 does not;
    CPPC capacity scale line present; suite 119/0.
@@ -94,7 +102,7 @@ G1cu 2.44 (1 MB) / 5.56 (64 MB); single-group round trip 228 ns (1 MB), 299 ns (
 | reading | 1 MB and 4 MB rows, off / on | 16 MB row, off / on | 64 MB and new-page rows, off / on | MCCDSID with cache on |
 |---|---|---|---|---|
 | (1) small-size excess lives in the cache (hits slow or ineffective for GPU traffic) | <= 1.10 (losing the cache costs almost nothing) or below 1 | 0.97..1.03 | not decisive | reads group (0xd) usage during the 1 MB row far below the working set, or at its quota with a high use count |
-| cache works normally for small sets (candidate 1 rejected in this form) | >= 1.3 (EXP2243's gain shows here) | <= 1.10 | <= 1.10 | reads group usage about the working set at 1 and 4 MB |
+| cache works normally for small sets (candidate 1 rejected in this form) | >= 1.3 (a working cache must show at sizes it holds) | <= 1.10 | <= 1.10 | reads group usage about the working set at 1 and 4 MB |
 | (2) page-table walks not served from the cache | not decisive | - | new-page row 0.95..1.10 (walks already go to memory) while the 1 MB row is >= 1.3 | translation group (8) usage flat and small in every row, far below quota |
 | walks are cached (candidate 2 rejected in this form) | - | - | new-page row >= 1.3 off / on | translation group usage rises with the working set |
 | (3) neither | rows scale as a healthy cache predicts (small rows >= 1.3, large rows <= 1.1, new-page row >= 1.3) and group usages follow the working sets | | | |
@@ -104,8 +112,10 @@ although the validity line changed) is recorded as UNEXPLAINED with the raw MCCD
 forced. The unit of the usage field is not known (EXP2258 suggests 512 B); the sheet uses ratios to the quota
 and between rows only.
 
-GravityMark context: cache off is expected near -8 % (EXP2243 inverse, 40.8 against 44.4 fps then). If
-GravityMark does not move, the flag did not take effect or the cache no longer matters - INVALID until explained.
+GravityMark context: cache off is expected to be clearly slower. The only earlier on/off pair (EXP2243,
+m1n1 a0790a21: 40.8 against 44.4 fps, about 8 %) predates CPPC, ANS-direct, the PF1 fold and two planes, so its
+size is NOT an expected value for today's stack - only the direction is. If GravityMark does not move at all,
+the flag did not take effect or the cache no longer matters: INVALID until explained.
 
 ## WHAT IS STILL UNKNOWN
 
