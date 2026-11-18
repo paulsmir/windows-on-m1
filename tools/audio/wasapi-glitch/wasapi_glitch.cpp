@@ -923,7 +923,9 @@ double qpcMs(LONGLONG a, LONGLONG b, LONGLONG freq) { return (double)(b - a) * 1
 
 struct RenderStats {
     uint64_t events = 0;
-    uint64_t starvations = 0;
+    uint64_t starvations = 0;          // padding 0 at a wake after the first one: the client ran dry
+    uint64_t startStarvations = 0;     // padding 0 at the FIRST wake after Start (not in the verdict, see below)
+    uint64_t prerollFrames = 0;        // frames queued before Start
     std::vector<double> starvationTimesMs;
     double maxIntervalMs = 0.0;
     double meanIntervalMs = 0.0;
@@ -966,6 +968,7 @@ void renderThread(IAudioClient* client, IAudioRenderClient* rc, HANDLE ev, bool 
         writeFrames(data, bufferFrames, fmt, phase, amp);
         rc->ReleaseBuffer(bufferFrames, 0);
         st.framesWritten += bufferFrames;
+        st.prerollFrames = bufferFrames;
     } else {
         st.getBufferFailures++;
     }
@@ -997,7 +1000,13 @@ void renderThread(IAudioClient* client, IAudioRenderClient* rc, HANDLE ev, bool 
             UINT32 pad = 0;
             hr = client->GetCurrentPadding(&pad);
             if (FAILED(hr)) { st.error = hr; break; }
-            if (pad == 0) {
+            if (pad == 0 && st.events == 1) {
+                /* The whole buffer was queued before Start, as IAudioClient::Start asks ("clients should not call
+                 * Start until the audio engine has been initially loaded with data"); padding 0 at the first wake
+                 * means the engine took the entire pre-roll into its first pass (EXP2754 / EXP2756: t = 0.0 ms on
+                 * 0.1.12.10 and 0.1.12.11, no gap in the loopback).  Counted apart, not a client starvation. */
+                st.startStarvations++;
+            } else if (pad == 0) {
                 st.starvations++;
                 if (st.starvationTimesMs.size() < 20)
                     st.starvationTimesMs.push_back(qpcMs(t0.QuadPart, now.QuadPart, freq.QuadPart));
@@ -1293,7 +1302,7 @@ int run(const Options& o) {
     const char* verdict = verdictOf(r.valid, complete, r.eventsTotal, rst.starvations, r.trustedFraction);
 
     std::string j = "{";
-    j += "\"tool\":\"wasapi-glitch\",\"version\":2";
+    j += "\"tool\":\"wasapi-glitch\",\"version\":3";
     j += ",\"verdict\":\"" + std::string(verdict) + "\"";
     j += ",\"mode\":\"" + o.mode + "\"";
     j += ",\"device\":\"" + jsonEscape(devName) + "\"";
@@ -1310,6 +1319,8 @@ int run(const Options& o) {
     j += ",\"render_mmcss\":" + std::string(rst.mmcss ? "true" : "false");
     j += ",\"render_events\":" + std::to_string(rst.events);
     j += ",\"starvations\":" + std::to_string(rst.starvations);
+    j += ",\"start_starvations\":" + std::to_string(rst.startStarvations);
+    j += ",\"preroll_frames\":" + std::to_string(rst.prerollFrames);
     j += ",\"starvation_times_ms\":[";
     for (size_t i = 0; i < rst.starvationTimesMs.size(); ++i) j += (i ? "," : "") + fmtD(rst.starvationTimesMs[i], 1);
     j += "]";
