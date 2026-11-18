@@ -1,0 +1,131 @@
+# DRAMFAST-1: preregistration (offline, 2026-11-18; no hardware run ordered)
+
+Class D (measurement). One boot, bench standard unchanged: m1n1 6a9c2435 + Mu MUCPC001 d9fe3a34 + package
+pkg/next 04fe217c2 (`.local/experiments/BENCH-M1N1.json`). No driver, firmware, m1n1, Mu or guest-setting
+change. Experiment id: assigned by the bench owner at launch.
+
+## Hypothesis
+
+With the DRAM controller in its fast configuration during the whole arm (dram_fast = 1), GPU memory loads on
+identical shader code cost what they cost under macOS, and GravityMark's compute work drops accordingly.
+
+Single variable: the DRAM configuration m1n1 holds during the arm, set through the only existing mechanism
+(m1n1 follows the P-cluster frequency): a busy thread pinned to P core 7 for the duration of the arm.
+
+## WHY THIS HYPOTHESIS
+
+1. Identical code, slower memory: gather rows ours / macOS 1.19 (1 MB), 1.43 (4 MB), 1.32 (64 MB), coalesced
+   1.41 at 64 MB (EXP2388, reproduced to two decimals in EXP2389..2393), while arithmetic kernels are at parity
+   (EXP2345 against MACOS-20261112). Leaf attribute, TLB invalidations, placement, clock, core count and code
+   form are excluded at P6; the DRAM configuration is the one memory-side state that was never tested at P6
+   (EXP2246 ran with the GPU about 65 % in P1 and is recorded as invalid for this question).
+2. The state differs in fact: every recorded GPU arm of ours ran with the P cluster parked and dram_fast = 0
+   (EXP2459 GM arms: 0..8 of 300 samples at or above 2184 MHz; EXP2390/2392/2393 probe windows: fast in 1..2 of
+   6..12 snapshots), and the fast configuration is measurably faster for memory-bound CPU work (-8 % pointer
+   chase, EXP2246).
+3. The size fits one uniform cause: compute jobs 1.13..1.14 in three unrelated kernel chains, flat over the
+   run, and R5's pixel work 1.18; no per-kernel count explains more than a part (kernel-cost report).
+
+## WINDOWS CONTRACT
+
+None is exercised or changed. Windows requests P-cluster performance through _CPC (accepted since EXP2248);
+which cores it parks is its own policy. The experiment loads one core through ordinary process affinity
+(`Process.ProcessorAffinity`), no power setting.
+
+## AGX / PLATFORM CONTRACT
+
+- m1n1 bench image: `hv_cppc.c` cluster_update() calls mcc_dramcfg_set_fast(1) when the P cluster's selected
+  state is at or above `mcx-fast-pcpu-frequency` (2184 MHz = state 8) and (0) below; `mcc.c` writes DCS
+  DRAMCFG0/DRAMCFG1 on all 8 channels (fast = ADT dramcfg-data[0], slow = the values iBoot left). Receipt:
+  `HV: CPPC ... | P ... ps=N | dram_fast=B` in full.log.
+- macOS applies the same rule from the same ADT property (static reading of the kernel, EXP2245 BEFORE).
+- Asahi's m1n1 defines the values and never applies them; Asahi is not a reference for this state.
+- The GPU firmware and the GPU power state are not touched; the GPU must be in P6 for the measured windows
+  (rule of EXP2265).
+
+## TRANSLATION
+
+Arm "P" = `tools/agx_pcore_spin.ps1 -Seconds <arm length + 20> -Affinity 0x80` started 10 s before the
+workload. Arm "0" = nothing. Arm "E" = the same spinner with `-Affinity 0x01` (one busy core on the E cluster:
+same CPU occupancy and heat, no P-cluster frequency, DRAM stays slow) as the occupancy control.
+
+Arm validity is decided only by the receipt, per arm:
+`python3 tools/agx_dram_fast_arm.py <tag> <arm>/m1n1-cppc.txt` -> `verdict=FAST` for P arms (every CPPC line
+of the window dram_fast = 1 and P state >= 8), `verdict=SLOW` for 0 and E arms. A MIXED or NO_DATA arm is
+discarded and repeated once; it is never read as evidence. (The per-arm m1n1-cppc.txt extraction is the
+`prun` form of probe2468.sh.)
+
+Order in the boot (after suite and warm-up, quiet-guest gate before each block):
+
+| block | arms | reads |
+|---|---|---|
+| A. gather probe (OPTWING1 rows of the EXP2393 probe, pool segment, GM binding form) | 0, P, P, 0, E | G1u / G1du / G1cu at 1, 4, 16, 64 MB; C1; T1; S1 (arithmetic control); GPU P6 share from Wom1GpuPerf around each arm |
+| B. GM HD windowed 100k `-temporal 0` PERF | w, 0, P, P, 0, E | fps_frames (`agx_gm_perf.py summary --skip 10 --window 60`), compare = paired blocks |
+| C. GM traced PERF (`Wom1JobDiagnostics=1`, same boot) | 0, P | firmware compute work C0/C2/C4/C6 and R5 3D per frame (nb.py) |
+| D. GM FULL | 0, P | Score, `-times` |
+| E. perf gate | standard | post-exp-gate (GM, CS warm r2/r3) - also the first FULL-profile reading of the bench standard |
+
+Bench time: boot and suite 12 min, A 15, B 11, C 4, D 6, E 12, recovery 10 = about 70 minutes.
+No package build is needed; the two tools are in this branch. The probe binary is the one of EXP2393
+(agx_d3d12_probe with the OPTWING1 step); if it is no longer on the guest it is copied from that experiment's
+directory with its recorded hash.
+
+## WHAT IS STILL UNKNOWN
+
+- Whether macOS was in the fast configuration during its GravityMark and probe captures (P-cluster frequency
+  was not sampled). If DRAMFAST-1 confirms, this is implied; if it rejects, it no longer matters.
+- Whether one saturated core is enough to keep the P cluster at state >= 8 for a whole arm (EXP2459 pinned CS:
+  5 of 7 samples; EXP2468 unparked: all). The validity rule decides; nothing is inferred from an invalid arm.
+- The P arm also raises the P-cluster frequency for GravityMark's own threads. GravityMark is insensitive to
+  placement (EXP2459/2460) and the gather probe is GPU-bound, but P frequency and DRAM configuration are not
+  separated by this boot. A positive result is therefore "P cluster at speed", and step 2 (below) separates
+  the two.
+- Thermal effect of one saturated P core on the GPU state: read from Wom1GpuPerf (P6 share, temperature).
+
+## Expected result, with the reason
+
+- Block A, P arms: gather ratios against the macOS table move toward 1.0 by at least half of their excess
+  (1 MB <= 1.10, 4 MB <= 1.22, 64 MB <= 1.16); S1 unchanged within 1 %; the E arm equals the 0 arms within 1 %.
+  Reason: the rows are throughput-bound at 4 and 64 MB (dependent = independent cost), i.e. bound by the memory
+  system and not by the GPU, and the memory system's timing is the variable.
+- Blocks B/C: compute firmware work down 4 % or more (>= 0.45 ms per frame), fps_frames up 2 % or more in both
+  P arms against both 0 arms. Reason: compute is 11.8 ms of a 19.1 ms frame and carries 1.12..1.14.
+- My prior for "confirmed" is about 40 %: the 16 MB row is at parity today and the 1 MB row lies inside the
+  system cache, which a DRAM timing change should not reach.
+
+## Verdict rules (fixed before the run)
+
+- CONFIRMED: in valid arms, at least two of the three excess rows (1, 4, 64 MB G1u) lose half their excess AND
+  compute work falls >= 2 % in block C AND the E arm does not show the effect.
+- REJECTED: valid FAST arms, every gather ratio within 2 % of the 0 arms and compute work within 2 %. The DRAM
+  configuration then joins the excluded list at P6 for good; no second form.
+- PARTIAL: gather rows move, GravityMark does not (or the reverse): recorded as such; step 2 is still needed to
+  name the owner.
+- INVALID: fewer than two FAST arms per block, or GPU P6 share below 85 % in a measured window.
+
+## Failure criteria (stop conditions during the run)
+
+Suite below 119/0, any bugcheck, TDR or reset receipt, a GM err file not empty, quiet-guest gate not reached
+in 15 minutes, spinner still running 30 s after its arm (it ends by itself; a leftover process is killed by
+exact PID and the next arm waits for SLOW).
+
+## Recovery
+
+Nothing is installed or changed beyond a standard package boot: the standard recover.sh of the experiment
+(notifying waiter, 15-minute bound). The spinner changes no setting; a reboot removes it in any case.
+
+## Step 2 (only after CONFIRMED or PARTIAL; not built yet)
+
+m1n1 build flag that holds the DRAM fast configuration independent of the P cluster (one condition in
+hv_cppc.c cluster_update plus the launch value), same boot plan without the spinner. That separates the DRAM
+configuration from the P-cluster frequency and is the measurement form of the fix. The production rule
+(class C, platform policy: DRAM configuration follows GPU activity as well as the P cluster) and its idle-power
+check are designed from that result.
+
+## Offline gates of this preparation
+
+- `tests/test_agx_dram_fast_arm.py`: 6 tests on real receipt lines of EXP2468 (FAST, SLOW, MIXED, state below
+  threshold, no data).
+- Tool run on recorded arms: EXP2468 prio-pk1 -> FAST (P state 12), prio-ctl1 -> SLOW (5 lines).
+- `tools/agx_pcore_spin.ps1` is not run on hardware yet (PowerShell 5.1 syntax only); its first use is the
+  boot's own validity check.
