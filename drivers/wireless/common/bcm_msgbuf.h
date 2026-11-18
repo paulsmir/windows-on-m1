@@ -429,13 +429,40 @@ uint32_t bcm_mb_host_cap(uint32_t flags);
  * address counts only when two consecutive ticks read the same value (one transient read
  * never restarts the function); FWHALT is a discrete firmware message and counts at once.
  * The tick reports the sources once per start. */
-enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u, BCM_FWH_HOSTWORD = 4u };
+enum { BCM_FWH_TRAP_ADDR = 1u, BCM_FWH_FWHALT = 2u, BCM_FWH_HOSTWORD = 4u,
+       BCM_FWH_IOCTL = 8u,      /* 0.1.68.0: BCM_IOCTL_FAULT_RUN ioctl time-outs in a row */
+       BCM_FWH_INJECT = 16u };  /* 0.1.68.0: with IOCTL, the time-outs were injected (bench) */
 typedef struct bcm_fwhealth {
     uint32_t dead, source, trap_addr, at_ms, cand, hostword;
 } bcm_fwhealth;
 /* 0.1.57.0: hostword = the first word of the host trap buffer (use = HostTrapBuf in effect);
  * 0.1.61.0: its bit 28 (FWHALT, as the D2H mailbox bit) is a third source and counts at once (written by the
  * firmware into memory we zeroed, not a bus read) */
+/* 0.1.68.0 (WIFI-RESET-CONTRACT): a fault found outside the tick (ioctl time-outs): the
+ * first fault of a start wins; 1 when it made the firmware dead now */
+uint32_t bcm_fwhealth_fault(bcm_fwhealth *h, uint32_t source, uint32_t at_ms);
+#define BCM_IOCTL_FAULT_RUN 3u
+/* one ioctl result: timed_out 1 extends the run, 0 resets it; 1 exactly when the run reaches
+ * BCM_IOCTL_FAULT_RUN (a fault is raised once per run) */
+uint32_t bcm_ioctl_timeout_step(uint32_t *run, uint32_t timed_out);
+/* the reset at a final stop (healthy or recovery), from device key RecoverStopReset:
+ * 0 / unknown = the chip watchdog (validated, W52), 1 = FLR of the function through the reset
+ * interface (FLR_UNAVAILABLE = nothing when the interface offers none), 2 = none */
+enum { BCM_STOPRST_NOT_NEEDED = 0u, BCM_STOPRST_WATCHDOG = 1u, BCM_STOPRST_FLR = 2u,
+       BCM_STOPRST_FLR_UNAVAILABLE = 3u, BCM_STOPRST_NONE = 4u };
+uint32_t bcm_stop_reset_choose(uint32_t key, uint32_t iface_flr, uint32_t plan_reset);
+/* per start: the first fault plans the recovery (the persisted budget, bcm_fwrecover_plan),
+ * later ones change nothing; one stop per start, reporting its path (1 = recovery) and its
+ * reset choice; a start clears */
+enum { BCM_RCV_E_FAULT_TRAP = 1u, BCM_RCV_E_FAULT_IOCTL = 2u, BCM_RCV_E_FAULT_INJECT = 3u,
+       BCM_RCV_E_STOP = 4u, BCM_RCV_E_START = 5u };
+#define BCM_RCV_A_PLAN            0x1u
+#define BCM_RCV_A_STOP            0x2u
+#define BCM_RCV_A_STOP_PATH(a)    (((a) >> 4) & 1u)
+#define BCM_RCV_A_STOP_RESET(a)   (((a) >> 8) & 0xfu)
+typedef struct bcm_rcv { uint32_t faulted, stopped, source; } bcm_rcv;
+void bcm_rcv_init(bcm_rcv *m);
+uint32_t bcm_rcv_event(bcm_rcv *m, uint32_t ev, uint32_t key, uint32_t iface_flr, uint32_t plan_reset);
 uint32_t bcm_fwhealth_tick(bcm_fwhealth *h, uint32_t trap_addr, uint32_t fwhalt, uint32_t hostword,
                            uint32_t use, uint32_t now_ms);
 

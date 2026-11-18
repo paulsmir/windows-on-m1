@@ -801,7 +801,7 @@ class W5Connect(unittest.TestCase):
         self.assertTrue(sr.index("KeFlushQueuedDpcs();") < probe < plan < mask)
         self.assertIn("if (Ctx->StopPlan.recovered)\n            InterlockedExchange(&Ctx->DevGone, 0);", sr)
         q = body(BUS, "VOID BcmBusQuiesceChip(")
-        self.assertIn("if (Ctx->StopPlan.reset && Ctx->FwStarted", q)
+        self.assertIn("BOOLEAN can = Ctx->StopPlan.reset && Ctx->FwStarted", q)   # 0.1.68.0: same condition, key-chosen reset
         self.assertLess(q.index("bcm_bp_watchdog_fire"), q.index("if (Ctx->StopPlan.bme_off)\n        BcmBusMasterOff(Ctx);"))
         self.assertIn("BcmBusMasterOff(Ctx);", body(BUS, "static BOOLEAN BcmCheckGone(_In_ PBCM_BUS Ctx, _In_ ULONG Where)\n{"))
         pre = body(MP, "NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(")
@@ -1239,6 +1239,29 @@ class W5Connect(unittest.TestCase):
         j = (W / "common/bcm_join.c").read_text()
         self.assertIn("rx_kbps = tx_kbps ? tx_kbps : l->tx;", j)
         self.assertIn("tx_kbps = rx_kbps ? rx_kbps : l->rx;", j)
+
+    def test_recovery_contract_0168(self):
+        # 0.1.68.0 (WIFI-RESET-CONTRACT, architect 2026-11-18): one owner - ioctl time-outs join
+        # the trap's FwHealth -> FwDead -> planner path; the final-stop reset is chosen by
+        # Parameters RecoverStopReset for both paths (0 / absent = the validated watchdog,
+        # 1 = FLR of function 0 through the reset interface, 2 = none), recorded before it;
+        # the reset interface is queried read-only (R0) and released; injection is bench-only.
+        self.assertIn("WdfFdoQueryForInterface(Device, &GUID_DEVICE_RESET_INTERFACE_STANDARD", BUS)
+        for r in ("ResetIfaceFound", "ResetTypesSupported", "RecoverStopReset", "StopResetPath", "StopResetUsed",
+                  "FlrStatus", "IoctlTimeouts", "InjectedTimeouts"):
+            self.assertIn(f'L"{r}"', BUS)
+        q = body(BUS, "VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertIn('BcmParamDword(WdfDeviceGetDriver(Device), L"RecoverStopReset", 2)', q)
+        self.assertLess(q.index('L"StopResetUsed"'), q.index("bcm_bp_watchdog_fire(&bp, Ctx->Cores);"))
+        self.assertLess(q.index("bcm_bp_cr4_set_passive(&bp, Ctx->Cores);"),
+                        q.index("Ctx->ResetIf.DeviceReset(Ctx->ResetIf.Context, FunctionLevelDeviceReset, 0, NULL);"))
+        self.assertLess(q.index("Ctx->ResetIf.DeviceReset("), q.index("BcmBusMasterOff(Ctx);                          /* 0.1.48.0: after the reset"))
+        self.assertIn("BCM_STOPRST_WATCHDOG", q)
+        dead = body(BUS, "static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertIn("BCM_RCV_E_FAULT_IOCTL", dead)
+        self.assertIn("bcm_fwhealth_fault(&Ctx->FwHealth, Ctx->IoctlFaultSource, BcmTraceMs(Ctx))", BUS)
+        self.assertIn("ctx->ResetIf.InterfaceDereference(ctx->ResetIf.Context);", BUS)
+        self.assertIn('WlanReadVar(device, L"FaultInjectIoctlTimeout", 10)', MP)
 
 if __name__ == "__main__":
     unittest.main()

@@ -2698,10 +2698,16 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             if (bcm_fwhealth_tick(&Ctx->FwHealth, trap, Ctx->MbData.fwhalt, hw, Ctx->HostTrapUsed == 1 ? 1u : 0u,
                                   BcmTraceMs(Ctx)))
                 BcmFwDeadEnter(Device, Ctx);      /* 0.1.55.0: after the console tail above */
+            else if (InterlockedExchange(&Ctx->IoctlFaultPending, 0) &&
+                     bcm_fwhealth_fault(&Ctx->FwHealth, Ctx->IoctlFaultSource, BcmTraceMs(Ctx)))
+                BcmFwDeadEnter(Device, Ctx);      /* 0.1.68.0: ioctl time-outs, same planner */
         }
         BcmWriteReceipt(Device, L"FwDeadBells", (ULONG)InterlockedCompareExchange(&Ctx->FwDeadBells, 0, 0));
     }
     BcmWriteReceipt(Device, L"LiveMs", BcmTraceMs(Ctx));
+    BcmWriteReceipt(Device, L"IoctlTimeouts", (ULONG)InterlockedCompareExchange(&Ctx->IoctlTimeouts, 0, 0));   /* 0.1.68.0 */
+    BcmWriteReceipt(Device, L"IoctlTimeoutRun", Ctx->IoctlTimeoutRun);
+    BcmWriteReceipt(Device, L"InjectedTimeouts", (ULONG)InterlockedCompareExchange(&Ctx->InjectedTimeouts, 0, 0));
     BcmWriteReceipt(Device, L"LiveTxPosted", posted);
     BcmWriteReceipt(Device, L"LiveTxStatus", status);
     BcmWriteReceipt(Device, L"LiveRxCmplt", (ULONG)InterlockedCompareExchange(&Ctx->RxCmplt, 0, 0));
@@ -3123,6 +3129,24 @@ static VOID BcmRepostDeferred(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask)
  * input capped at the request buffer), then the consumed response buffer and any consumed
  * event buffers are re-posted.  Returns STATUS_SUCCESS only for a completion with the
  * matching transaction id; *FwStatus is the dongle's status (0 = OK). */
+/* 0.1.68.0 (WIFI-RESET-CONTRACT): ioctl time-outs as a fault source.  BCM_IOCTL_FAULT_RUN
+ * in a row raise the fault once; the live tick enters it (BcmFwDeadEnter), so it goes through
+ * the same planner and budget as a trap.  Ioctls are serialized on the worker. */
+static VOID BcmIoctlOutcome(_In_ PBCM_BUS Ctx, _In_ BOOLEAN TimedOut, _In_ BOOLEAN Injected)
+{
+    if (TimedOut)
+        InterlockedIncrement(&Ctx->IoctlTimeouts);
+    if (bcm_ioctl_timeout_step(&Ctx->IoctlTimeoutRun, TimedOut ? 1u : 0u)) {
+        Ctx->IoctlFaultSource = BCM_FWH_IOCTL | (Injected ? BCM_FWH_INJECT : 0u);
+        InterlockedExchange(&Ctx->IoctlFaultPending, 1);
+    }
+}
+
+VOID BcmBusInjectIoctlTimeouts(_In_ PBCM_BUS Ctx, _In_ ULONG N)
+{
+    InterlockedExchange(&Ctx->InjectIoctl, (LONG)(N > 10u ? 10u : N));
+}
+
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
                            _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,
                            _Out_ LONG *FwStatus, _Out_ ULONG *RespLen)
@@ -3142,6 +3166,12 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
         return STATUS_DEVICE_NOT_READY;      /* 0.1.45.0 gate */
     if (InterlockedCompareExchange(&Ctx->FwDead, 0, 0))
         return STATUS_DEVICE_NOT_READY;      /* 0.1.55.0: a trapped firmware answers nothing */
+    if (InterlockedCompareExchange(&Ctx->InjectIoctl, 0, 0) > 0 && InterlockedDecrement(&Ctx->InjectIoctl) >= 0) {
+        /* 0.1.68.0 (bench): an injected time-out - nothing is posted, the fault path is real */
+        InterlockedIncrement(&Ctx->InjectedTimeouts);
+        BcmIoctlOutcome(Ctx, TRUE, TRUE);
+        return STATUS_IO_TIMEOUT;
+    }
     trans = (USHORT)(++Ctx->TransId & 0xffffu);
     RtlZeroMemory(req, BCM_MB_IOCTL_REQ_LEN);
     RtlCopyMemory(req, Buf, inLen);
@@ -3168,8 +3198,10 @@ NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const
         /* 0.1.46.0: a timeout on a device that answers all-ones is "gone", not a slow ioctl */
         if (BcmCheckGone(Ctx, 3))
             return STATUS_DEVICE_REMOVED;
+        BcmIoctlOutcome(Ctx, TRUE, FALSE);       /* 0.1.68.0 */
         return STATUS_IO_TIMEOUT;
     }
+    BcmIoctlOutcome(Ctx, FALSE, FALSE);          /* 0.1.68.0: an answer resets the run */
     id = Ctx->Ioctl.request_id;
     len = Ctx->Ioctl.resp_len;
     *FwStatus = Ctx->Ioctl.status;
@@ -4306,6 +4338,10 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     ctx->DxDone = FALSE;
 
     RtlZeroMemory(&ctx->FwHealth, sizeof(ctx->FwHealth));   /* 0.1.55.0 */
+    (VOID)bcm_rcv_event(&ctx->Rcv, BCM_RCV_E_START, 0, 0, 0);   /* 0.1.68.0 */
+    ctx->IoctlTimeoutRun = 0;
+    InterlockedExchange(&ctx->IoctlFaultPending, 0);
+    InterlockedExchange(&ctx->InjectIoctl, 0);
     InterlockedExchange(&ctx->FwDead, 0);
     InterlockedExchange(&ctx->FwDeadActed, 0);
     InterlockedExchange(&ctx->FwDeadBells, 0);
@@ -4347,6 +4383,22 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         return STATUS_SUCCESS;
     }
     ctx->BusValid = TRUE;
+    {
+        /* 0.1.68.0 (R0, read-only): what the PCI bus driver offers for this function */
+        NTSTATUS rs;
+        RtlZeroMemory(&ctx->ResetIf, sizeof(ctx->ResetIf));
+        ctx->ResetIfValid = FALSE;
+        ctx->ResetTypes = 0;
+        rs = WdfFdoQueryForInterface(Device, &GUID_DEVICE_RESET_INTERFACE_STANDARD, (PINTERFACE)&ctx->ResetIf,
+                                     (USHORT)sizeof(ctx->ResetIf), DEVICE_RESET_INTERFACE_VERSION, NULL);
+        if (NT_SUCCESS(rs) && ctx->ResetIf.DeviceReset) {
+            ctx->ResetIfValid = TRUE;
+            ctx->ResetTypes = ctx->ResetIf.SupportedResetTypes;
+        }
+        BcmWriteReceipt(Device, L"ResetIfaceFound", ctx->ResetIfValid ? 1u : 0u);
+        BcmWriteReceipt(Device, L"ResetIfaceStatus", (ULONG)rs);
+        BcmWriteReceipt(Device, L"ResetTypesSupported", ctx->ResetTypes);   /* bit 0 FLR, bit 1 PLDR */
+    }
 
     /* BT-1: the Bluetooth function binds for its receipt and line interrupt only. */
     if (NT_SUCCESS(BcmConfigRead32(ctx, 0, &ids)) && (ids & 0xffffu) == BCM_PCI_VENDOR_BROADCOM &&
@@ -4428,6 +4480,9 @@ static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     ULONG addr = Ctx->FwHealth.trap_addr, k;
     InterlockedExchange(&Ctx->FwDead, 1);
+    (VOID)bcm_rcv_event(&Ctx->Rcv, (Ctx->FwHealth.source & BCM_FWH_INJECT) ? BCM_RCV_E_FAULT_INJECT
+                                   : (Ctx->FwHealth.source & BCM_FWH_IOCTL) ? BCM_RCV_E_FAULT_IOCTL : BCM_RCV_E_FAULT_TRAP,
+                        0, 0, 0);                         /* 0.1.68.0: the recovery path of this start */
     InterlockedExchange(&Ctx->DataUp, 0);                 /* no TX post, no stall episodes */
     InterlockedExchange(&Ctx->ScanAbortReq, 1);           /* a running escan ends now */
     KeSetEvent(&Ctx->IoctlDone, IO_NO_INCREMENT, FALSE);  /* a waiting ioctl returns now */
@@ -4684,23 +4739,52 @@ VOID BcmBusQuiesceChip(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmWriteReceipt(Device, L"QuiesceChip", 2);   /* 0.1.46.0: gone - nothing to reset */
         return;
     }
-    if (Ctx->StopPlan.reset && Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid) {
-        bcm_bp bp;
-        bp.ctx = Ctx;
-        bp.rd32 = BcmBpRd32;
-        bp.wr32 = BcmBpWr32;
-        bp.rd16 = BcmBpRd16;
-        bp.delay_us = BcmBpDelay;
-        /* 0.1.52.0 (EXP2639: at an ordered restart the CR4-passive reads after the watchdog
-         * reset hit a function the reset had taken down, 32+ faulted BAR0 reads at RESET_CTL
-         * 0x800 / IOCTL 0x408).  Halt the ARM and the D11 core first, then arm the watchdog as
-         * the very last chip access (no delay, no read after it). */
-        Ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_cr4_set_passive(&bp, Ctx->Cores);
-        Ctx->WindowCached = ~0u;
-        (VOID)bcm_bp_watchdog_fire(&bp, Ctx->Cores);
-        Ctx->FwStarted = FALSE;
-        did = 1;
+    {
+        /* 0.1.68.0 (WIFI-RESET-CONTRACT, condition (a)): the reset at a final stop is chosen
+         * by Parameters RecoverStopReset for the healthy AND the recovery path, so the bench
+         * can compare them with Bluetooth running: 0 / absent = the chip watchdog (validated
+         * since 0.1.52.0, the default), 1 = FLR of function 0 through the reset interface,
+         * 2 = no reset.  Path and choice are recorded before the reset. */
+        ULONG key = BcmParamDword(WdfDeviceGetDriver(Device), L"RecoverStopReset", 2);
+        BOOLEAN can = Ctx->StopPlan.reset && Ctx->FwStarted && Ctx->Cores && Ctx->Bar0 && Ctx->BusValid;
+        ULONG a = bcm_rcv_event(&Ctx->Rcv, BCM_RCV_E_STOP, key,
+                                (Ctx->ResetIfValid && (Ctx->ResetTypes & (1u << FunctionLevelDeviceReset))) ? 1u : 0u,
+                                can ? 1u : 0u);
+        ULONG choice = (a & BCM_RCV_A_STOP) ? BCM_RCV_A_STOP_RESET(a) : BCM_STOPRST_NOT_NEEDED;
+        BcmWriteReceipt(Device, L"RecoverStopReset", key);
+        BcmWriteReceipt(Device, L"StopResetPath", (a & BCM_RCV_A_STOP) ? BCM_RCV_A_STOP_PATH(a) : 0xffffffffu);
+        BcmWriteReceipt(Device, L"StopResetUsed", choice);
+        if (choice != BCM_STOPRST_NOT_NEEDED) {
+            bcm_bp bp;
+            bp.ctx = Ctx;
+            bp.rd32 = BcmBpRd32;
+            bp.wr32 = BcmBpWr32;
+            bp.rd16 = BcmBpRd16;
+            bp.delay_us = BcmBpDelay;
+            /* 0.1.52.0 (EXP2639: at an ordered restart the CR4-passive reads after the watchdog
+             * reset hit a function the reset had taken down, 32+ faulted BAR0 reads at RESET_CTL
+             * 0x800 / IOCTL 0x408).  Halt the ARM and the D11 core first, then the reset is the
+             * very last chip access (no delay, no read after it). */
+            Ctx->WindowCached = ~0u;
+            (VOID)bcm_bp_cr4_set_passive(&bp, Ctx->Cores);
+            Ctx->WindowCached = ~0u;
+            if (choice == BCM_STOPRST_WATCHDOG) {
+                (VOID)bcm_bp_watchdog_fire(&bp, Ctx->Cores);
+                did = 1;
+            } else if (choice == BCM_STOPRST_FLR) {
+                /* the bus driver saves and restores the config space around the FLR; no BAR
+                 * access follows (the bus-master-off below is a config write) */
+                LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL), t1, f;
+                NTSTATUS fs = Ctx->ResetIf.DeviceReset(Ctx->ResetIf.Context, FunctionLevelDeviceReset, 0, NULL);
+                t1 = KeQueryPerformanceCounter(&f);
+                BcmWriteReceipt(Device, L"FlrStatus", (ULONG)fs);
+                BcmWriteReceipt(Device, L"FlrUs", f.QuadPart ? (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart) : 0u);
+                did = 3;
+            } else {
+                did = 4;                               /* ARM halted, no reset (key 2, or no FLR offered) */
+            }
+            Ctx->FwStarted = FALSE;
+        }
     }
     if (Ctx->StopPlan.bme_off)
         BcmBusMasterOff(Ctx);                          /* 0.1.48.0: after the reset, before memory is freed */
@@ -4734,6 +4818,10 @@ BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslat
         BcmWriteReceipt(Device, L"ReleaseBmeOff", 0);
     }
     BcmWriteReceipt(Device, L"ReleaseAfterDx", ctx->DxDone ? 1u : 0u);
+    if (ctx->ResetIfValid && ctx->ResetIf.InterfaceDereference) {      /* 0.1.68.0 */
+        ctx->ResetIf.InterfaceDereference(ctx->ResetIf.Context);
+        ctx->ResetIfValid = FALSE;
+    }
     BcmBusFlushReceipts(Device);                 /* 0.1.47.0 */
     if (ctx->IntLineValid && ctx->BusValid) {
         (VOID)ctx->Bus.SetBusData(ctx->Bus.Context, PCI_WHICHSPACE_CONFIG, &ctx->IntLineSaved, CFG_INTLINE, 1);

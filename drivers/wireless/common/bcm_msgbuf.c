@@ -813,3 +813,64 @@ uint32_t bcm_fwrecover_commit(uint32_t action, uint32_t write_ok)
 {
     return action == BCM_FWR_RESTART && !write_ok ? BCM_FWR_GIVE_UP : action;
 }
+
+uint32_t bcm_fwhealth_fault(bcm_fwhealth *h, uint32_t source, uint32_t at_ms)
+{
+    if (h->dead)
+        return 0;
+    h->dead = 1;
+    h->source = source;
+    h->at_ms = at_ms;
+    return 1;
+}
+
+uint32_t bcm_ioctl_timeout_step(uint32_t *run, uint32_t timed_out)
+{
+    if (!timed_out) {
+        *run = 0;
+        return 0;
+    }
+    if (*run < 0xffffffffu)
+        (*run)++;
+    return *run == BCM_IOCTL_FAULT_RUN ? 1u : 0u;
+}
+
+uint32_t bcm_stop_reset_choose(uint32_t key, uint32_t iface_flr, uint32_t plan_reset)
+{
+    if (!plan_reset)
+        return BCM_STOPRST_NOT_NEEDED;
+    if (key == 1u)
+        return iface_flr ? BCM_STOPRST_FLR : BCM_STOPRST_FLR_UNAVAILABLE;
+    if (key == 2u)
+        return BCM_STOPRST_NONE;
+    return BCM_STOPRST_WATCHDOG;
+}
+
+void bcm_rcv_init(bcm_rcv *m)
+{
+    m->faulted = m->stopped = m->source = 0;
+}
+
+uint32_t bcm_rcv_event(bcm_rcv *m, uint32_t ev, uint32_t key, uint32_t iface_flr, uint32_t plan_reset)
+{
+    switch (ev) {
+    case BCM_RCV_E_FAULT_TRAP:
+    case BCM_RCV_E_FAULT_IOCTL:
+    case BCM_RCV_E_FAULT_INJECT:
+        if (m->faulted || m->stopped)
+            return 0;
+        m->faulted = 1;
+        m->source = ev;
+        return BCM_RCV_A_PLAN;
+    case BCM_RCV_E_STOP:
+        if (m->stopped)
+            return 0;
+        m->stopped = 1;
+        return BCM_RCV_A_STOP | (m->faulted ? 1u : 0u) << 4 | bcm_stop_reset_choose(key, iface_flr, plan_reset) << 8;
+    case BCM_RCV_E_START:
+        bcm_rcv_init(m);
+        return 0;
+    default:
+        return 0;
+    }
+}

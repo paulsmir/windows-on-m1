@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 67u
+#define WLAN_VERSION 68u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -3273,6 +3273,16 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             BcmWriteReceipt(device, L"DropLinkNow", 0);
             if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
                 WlanQueueWork(device, WLAN_WORK_DROPLINK, 0, NULL);
+        }
+        {
+            /* 0.1.68.0 (WIFI-RESET-CONTRACT R1, bench): device key FaultInjectIoctlTimeout N
+             * (1..10) = the next N ioctls are treated as timed out; 3 in a row are a firmware
+             * fault through the normal planner (FwTrapReportOnly / budget / RecoverStopReset) */
+            ULONG n = WlanReadVar(device, L"FaultInjectIoctlTimeout", 10);
+            if (n) {
+                BcmWriteReceipt(device, L"FaultInjectIoctlTimeout", 0);
+                BcmBusInjectIoctlTimeouts(bus, n);
+            }
         }
         {
             /* 0.1.54.0: time from the scan-end re-create to the first TX_STATUS after it */

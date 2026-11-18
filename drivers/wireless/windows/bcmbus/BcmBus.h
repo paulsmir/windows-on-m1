@@ -236,6 +236,15 @@ typedef struct BCM_BUS {
     PVOID Bar0;
     SIZE_T Bar0Length;
     BUS_INTERFACE_STANDARD Bus;
+    /* 0.1.68.0 (WIFI-RESET-CONTRACT): the PCI bus driver's reset interface (FunctionLevel =
+     * FLR of this function; PlatformLevel only with ACPI _PRR/_PR3, absent today) */
+    DEVICE_RESET_INTERFACE_STANDARD ResetIf;
+    BOOLEAN ResetIfValid;
+    ULONG ResetTypes;
+    bcm_rcv Rcv;                          /* per-start recovery machine (bcm_rcv_event) */
+    uint32_t IoctlTimeoutRun;             /* ioctls are serialized on the worker */
+    volatile LONG IoctlTimeouts, IoctlFaultPending, InjectIoctl, InjectedTimeouts;
+    ULONG IoctlFaultSource;
     BOOLEAN BusValid;
     WDFINTERRUPT Interrupt;
     WDFTIMER Timer;
@@ -623,6 +632,9 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* TRUE: a n
 NTSTATUS BcmBusScbAuthorize(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _In_ BOOLEAN Authorize, _Out_ LONG *Fw);
 BOOLEAN BcmBusStaInfo(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Peer, _Out_ ULONG *Flags, _Out_ ULONG *Ver,
                       _Out_ ULONG *Len, _Out_ LONG *Fw);
+/* 0.1.68.0, PASSIVE: bench fault injection - the next N ioctls are treated as timed out
+ * (device key FaultInjectIoctlTimeout, read by the miniport's live timer) */
+VOID BcmBusInjectIoctlTimeouts(_In_ PBCM_BUS Ctx, _In_ ULONG N);
 NTSTATUS BcmBusIntIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_ BOOLEAN Set, _Inout_ ULONG *Value, _Out_ LONG *Fw);
 /* 0.1.42.0: GET-only receipts of the firmware scan iovars (radio up, PASSIVE); the
  * ScanHomeAwayMs SET before an associated escan (PASSIVE); the ScanEndDoorbell discriminator

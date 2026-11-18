@@ -413,8 +413,101 @@ static void test_fwrecover_exhaustive(void)
     assert(total == 2u * 2u * 2u * 5u * 6u * 3u * 5u);
 }
 
+/* 0.1.68.0 (WIFI-RESET-CONTRACT): recovery with one owner.
+ * (1) ioctl time-outs: BCM_IOCTL_FAULT_RUN in a row is a firmware fault (source IOCTL, through
+ *     the same FwHealth -> FwDead -> planner path as a trap); a success resets the run.
+ * (2) the reset at a final stop, chosen by RecoverStopReset for the healthy AND the recovery
+ *     path: 0 (default, and any unknown value) = chip watchdog as validated since 0.1.52.0;
+ *     1 = FLR of function 0 through the reset interface, or nothing when it offers no FLR;
+ *     2 = no reset.  No reset of any kind when the stop plan does not ask for one.
+ * (3) per start: the first fault plans the recovery once, later faults change nothing, the
+ *     stop reports its path (recovery iff a fault happened since the start), a start clears. */
+static void test_recover_machine(void)
+{
+    uint32_t run = 0, i, k, f, r;
+    bcm_fwhealth h;
+    /* (1) */
+    assert(BCM_IOCTL_FAULT_RUN == 3u && BCM_FWH_IOCTL == 8u);
+    assert(bcm_ioctl_timeout_step(&run, 1) == 0 && run == 1);
+    assert(bcm_ioctl_timeout_step(&run, 0) == 0 && run == 0);              /* success resets */
+    for (i = 1; i <= 5; i++)
+        assert(bcm_ioctl_timeout_step(&run, 1) == (i == 3u ? 1 : 0));      /* fires once, at 3 */
+    memset(&h, 0, sizeof h);
+    assert(bcm_fwhealth_fault(&h, BCM_FWH_IOCTL, 1234) == 1 && h.dead && h.source == BCM_FWH_IOCTL && h.at_ms == 1234);
+    assert(bcm_fwhealth_fault(&h, BCM_FWH_TRAP_ADDR, 99) == 0 && h.source == BCM_FWH_IOCTL);   /* first wins */
+    /* (2) every key x FLR offered x plan asks for a reset */
+    for (k = 0; k < 6; k++)
+        for (f = 0; f < 2; f++)
+            for (r = 0; r < 2; r++) {
+                uint32_t want, got = bcm_stop_reset_choose(k, f, r);
+                if (!r) want = BCM_STOPRST_NOT_NEEDED;
+                else if (k == 1u) want = f ? BCM_STOPRST_FLR : BCM_STOPRST_FLR_UNAVAILABLE;
+                else if (k == 2u) want = BCM_STOPRST_NONE;
+                else want = BCM_STOPRST_WATCHDOG;                       /* 0 and unknown values */
+                assert(got == want);
+            }
+    /* (3) exhaustive over event strings up to length 7 (fault trap / fault ioctl / fault
+     * injected / stop / start), every key and FLR offer and stop-plan value */
+    {
+        static const uint32_t evs[5] = {BCM_RCV_E_FAULT_TRAP, BCM_RCV_E_FAULT_IOCTL, BCM_RCV_E_FAULT_INJECT,
+                                        BCM_RCV_E_STOP, BCM_RCV_E_START};
+        uint32_t len, code, total = 0;
+        for (k = 0; k < 4; k++)
+            for (f = 0; f < 2; f++)
+                for (r = 0; r < 2; r++)
+                    for (len = 1; len <= 7; len++) {
+                        uint32_t n = 1;
+                        for (i = 0; i < len; i++)
+                            n *= 5u;
+                        for (code = 0; code < n; code++) {
+                            bcm_rcv m;
+                            uint32_t c = code, faulted = 0, src = 0, stopped = 0;
+                            bcm_rcv_init(&m);
+                            for (i = 0; i < len; i++) {
+                                uint32_t ev = evs[c % 5u], a;
+                                c /= 5u;
+                                a = bcm_rcv_event(&m, ev, k, f, r);
+                                switch (ev) {
+                                case BCM_RCV_E_FAULT_TRAP:
+                                case BCM_RCV_E_FAULT_IOCTL:
+                                case BCM_RCV_E_FAULT_INJECT:
+                                    if (!faulted && !stopped) {
+                                        faulted = 1;
+                                        src = ev;
+                                        assert(a == BCM_RCV_A_PLAN);
+                                    } else {
+                                        assert(a == 0);
+                                    }
+                                    break;
+                                case BCM_RCV_E_STOP:
+                                    if (!stopped) {
+                                        stopped = 1;
+                                        assert(BCM_RCV_A_STOP_RESET(a) == bcm_stop_reset_choose(k, f, r));
+                                        assert(BCM_RCV_A_STOP_PATH(a) == (faulted ? 1u : 0u));
+                                        assert(a & BCM_RCV_A_STOP);
+                                    } else {
+                                        assert(a == 0);                              /* one stop per start */
+                                    }
+                                    break;
+                                case BCM_RCV_E_START:
+                                    faulted = stopped = src = 0;
+                                    assert(a == 0);
+                                    break;
+                                default:
+                                    assert(0);
+                                }
+                                assert(m.faulted == faulted && m.stopped == stopped && m.source == src);
+                            }
+                            total++;
+                        }
+                    }
+        assert(total == 16u * (5u + 25u + 125u + 625u + 3125u + 15625u + 78125u));
+    }
+}
+
 int main(void)
 {
+    test_recover_machine();
     test_fwhealth();
     test_fwhealth_exhaustive();
     test_fwrecover_exhaustive();
