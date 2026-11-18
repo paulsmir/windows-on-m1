@@ -2271,6 +2271,34 @@ NTSTATUS BcmBusVarU32(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set
     return st;
 }
 
+NTSTATUS BcmBusGetVarIn(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_reads_bytes_(InLen) const UCHAR *In,
+                        _In_ ULONG InLen, _Out_writes_bytes_(OutLen) UCHAR *Out, _In_ ULONG OutLen, _Out_ LONG *Fw,
+                        _Out_ ULONG *RespLen)
+{
+    UCHAR data[512];
+    UCHAR io[64 + 512];
+    SIZE_T n;
+    *Fw = 0;
+    *RespLen = 0;
+    if (OutLen > sizeof(data) || InLen > OutLen)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(data, OutLen);
+    RtlCopyMemory(data, In, InLen);               /* brcmfmac: the request buffer is the reply's */
+    RtlZeroMemory(Out, OutLen);
+    n = bcm_iovar_build(io, sizeof(io), Name, data, OutLen);
+    if (!n)
+        return STATUS_BUFFER_TOO_SMALL;
+    return BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, Out, OutLen, Fw, RespLen);
+}
+
+NTSTATUS BcmBusIoctlGet(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len,
+                        _Out_ LONG *Fw, _Out_ ULONG *RespLen)
+{
+    *Fw = 0;
+    *RespLen = 0;
+    return BcmIoctl(Ctx, Cmd, Buf, Len, Buf, Len, Fw, RespLen);
+}
+
 NTSTATUS BcmBusVarBuf(_In_ PBCM_BUS Ctx, _In_ const char *Name, _In_ BOOLEAN Set,
                       _Inout_updates_bytes_(Len) UCHAR *Buf, _In_ ULONG Len, _Out_ LONG *Fw, _Out_ ULONG *RespLen)
 {

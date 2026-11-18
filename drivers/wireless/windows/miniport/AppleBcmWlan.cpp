@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 64u
+#define WLAN_VERSION 65u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -107,7 +107,9 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
 enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_FLOW = 4,
        WLAN_WORK_CONNECT = 5, WLAN_WORK_KEYS = 6, WLAN_WORK_DISCONNECT = 7, WLAN_WORK_LINKDOWN = 8,
        WLAN_WORK_CHANSPEC = 9, WLAN_WORK_RECOVER = 10,
-       WLAN_WORK_FWTRAP = 11 };   /* 0.1.55.0 */
+       WLAN_WORK_FWTRAP = 11,     /* 0.1.55.0 */
+       WLAN_WORK_LINKQ = 12,      /* 0.1.65.0 (0.1.34.0 link quality, renumbered) */
+       WLAN_WORK_DROPLINK = 13 }; /* 0.1.65.0: bench one-shot DropLinkNow */
 /* 0.1.59.0: WLAN_WORK_SCAN Arg bit: a bench self-scan (device key ScanSelfNow), no WDI side */
 #define WLAN_SCAN_SELF 0x80000000u
 
@@ -246,6 +248,12 @@ typedef struct WLAN_CONTEXT {
     UCHAR JoinPrefFirst[16];
     ULONG JoinPrefFirstLen;          /* 0xffffffff = not read yet */
     volatile LONG FwMoves, FwMoveSame, FwMoveOther, FwRoamAttempts;  /* 0.1.33.0, no address kept */
+    /* night (1): link quality after association (LINK_STATE_CHANGE) and GET_STATISTICS */
+    bcm_linkq LinkQ;
+    bcm_sta_info StaLast;            /* the last sta_info of the joined BSS (counters only) */
+    USHORT ConnPort;                 /* the port of the successful connect */
+    volatile LONG LinkQPending, LinkQTicks;
+    volatile LONG LinkQSamples, LinkQIndications, LinkQStaFw, LinkQRssiSrc, LinkQRssi, LinkQLast;
     volatile LONG JoinChannel, JoinBand, JoinChanspec, JoinPhyIes;   /* 0.1.13.0: no address */
     volatile LONG JoinPm, JoinPmFw;   /* 0.1.25.0: firmware PM after the join, read-only */
     /* 0.1.27.0: last 8 WDI scan tasks, 8 words each: task number, associated, probing
@@ -269,6 +277,8 @@ typedef struct WLAN_CONTEXT {
     bcm_scb Scb;                          /* 0.1.63.0: production machine (bcm_scb_event) */
     ULONG RoamRefused;                    /* 0.1.64.0: RoamEngine / AllAsBrcmfmac roam refused (ScbAuthorize on) */
     volatile LONG ScbAuthoLost, ScbChecks;   /* 0.1.64.0: AUTHO clear after an accepted authorize; re-checks */
+    volatile LONG DropLinkRuns;           /* 0.1.65.0: DropLinkNow carried out */
+    ULONG ConnBssOffered, ConnBssDistinct, ConnBss2G, ConnBss5G;   /* 0.1.65.0: counts only (D9) */
     ULONG ScbFallback;                    /* 0.1.63.0: authorize failed twice -> scan-end re-create */
     volatile LONG ScbAuthN, ScbAuthStatus, ScbAuthFw, ScbDeauthN, ScbDeauthStatus, ScbDeauthFw;
     ULONG StaInfo[3][4];
@@ -882,6 +892,11 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"ScbAuthoLost", (ULONG)InterlockedCompareExchange(&w->ScbAuthoLost, 0, 0));
     BcmWriteReceipt(Device, L"ScbChecks", (ULONG)InterlockedCompareExchange(&w->ScbChecks, 0, 0));
     BcmWriteReceipt(Device, L"WlanRoamRefused", w->RoamRefused);
+    BcmWriteReceipt(Device, L"DropLinkRuns", (ULONG)InterlockedCompareExchange(&w->DropLinkRuns, 0, 0));   /* 0.1.65.0 */
+    BcmWriteReceipt(Device, L"ConnBssOffered", w->ConnBssOffered);
+    BcmWriteReceipt(Device, L"ConnBssDistinct", w->ConnBssDistinct);
+    BcmWriteReceipt(Device, L"ConnBss2G", w->ConnBss2G);
+    BcmWriteReceipt(Device, L"ConnBss5G", w->ConnBss5G);
     BcmWriteReceipt(Device, L"StaInfoAssoc", w->StaInfo[0][0]);
     BcmWriteReceipt(Device, L"StaInfoKeys", w->StaInfo[1][0]);
     BcmWriteReceipt(Device, L"StaInfoScan", w->StaInfo[2][0]);
@@ -923,6 +938,12 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanFwMoveSame", (ULONG)w->FwMoveSame);
     BcmWriteReceipt(Device, L"WlanFwMoveOther", (ULONG)w->FwMoveOther);
     BcmWriteReceipt(Device, L"WlanFwRoamAttempts", (ULONG)w->FwRoamAttempts);
+    BcmWriteReceipt(Device, L"WlanLinkQSamples", (ULONG)w->LinkQSamples);
+    BcmWriteReceipt(Device, L"WlanLinkQIndications", (ULONG)w->LinkQIndications);
+    BcmWriteReceipt(Device, L"WlanLinkQStaFw", (ULONG)w->LinkQStaFw);
+    BcmWriteReceipt(Device, L"WlanLinkQRssiSrc", (ULONG)w->LinkQRssiSrc);
+    BcmWriteReceipt(Device, L"WlanLinkQRssi", (ULONG)w->LinkQRssi);
+    BcmWriteReceipt(Device, L"WlanLinkQLast", (ULONG)w->LinkQLast);
     BcmWriteReceiptBinary(Device, L"WlanStallRecoverProbe", (PVOID)w->RecoverProbe, (ULONG)sizeof(w->RecoverProbe));
     BcmWriteReceipt(Device, L"WlanJoinPhyIes", (ULONG)w->JoinPhyIes);
     BcmWriteReceipt(Device, L"WlanLinkState", (ULONG)w->LinkState);
@@ -1245,6 +1266,22 @@ static ULONG WlanReadVarOr(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG M
 }
 
 static VOID WlanScbRun(_In_ WDFDEVICE Device, _In_ ULONG Actions);
+/* 0.1.64.0 / 0.1.65.0, PASSIVE (worker): the AUTHO watch.  Called after a key install, after
+ * each associated scan and from the 2-s link sample: an accepted authorize whose AUTHO the
+ * firmware dropped is repaired once, then the fallback (bcm_scb_event AUTHO_LOST); an
+ * unreadable sta_info is not a loss */
+static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    if (!w->Scb.authorized)
+        return;
+    InterlockedIncrement(&w->ScbChecks);
+    if (Ok && !(Flags & BCM_STA_AUTHO)) {
+        InterlockedIncrement(&w->ScbAuthoLost);
+        WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST));
+    }
+}
+
 /* 0.1.60.0, PASSIVE (worker): the AP's sta_info flags (brcmfmac BRCMF_STA_*: AUTHO 0x20,
  * AUTHE 0x8, ASSOC 0x10, WME 0x2) at Point 0 association, 1 keys, 2 after a scan; no key */
 static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
@@ -1263,16 +1300,8 @@ static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)
     w->StaInfo[Point][3] = (ULONG)fw;
     if (Point == 2)
         InterlockedIncrement(&w->StaInfoScanN);
-    if (Point >= 1 && w->Scb.authorized) {
-        /* 0.1.64.0 (review watch item): after a key install and after each associated scan, an
-         * accepted authorize whose AUTHO the firmware dropped is repaired once, then the
-         * fallback (bcm_scb_event AUTHO_LOST); an unreadable sta_info is not a loss */
-        InterlockedIncrement(&w->ScbChecks);
-        if (ok && !(f & BCM_STA_AUTHO)) {
-            InterlockedIncrement(&w->ScbAuthoLost);
-            WlanScbRun(Device, bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST));
-        }
-    }
+    if (Point >= 1)
+        WlanScbCheck(Device, ok, f);
 }
 
 /* 0.1.63.0, PASSIVE (worker): carry out the port-authorization machine's actions.  An
@@ -1345,6 +1374,92 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
     BcmBusDeleteFlows(bus);
     InterlockedExchange(&w->FlowWanted, 0);
     InterlockedExchange(&w->ConnState, WLAN_CONN_IDLE);
+}
+
+/* Night (1), NDIS_STATUS_WDI_INDICATION_LINK_STATE_CHANGE (Learn): peer = the BSSID in
+ * station mode, speeds in kbit/s, quality 0..100; one link (no MLO), so no LinkInfo */
+static VOID WlanIndicateLinkState(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In_ ULONG TxKbps, _In_ ULONG RxKbps,
+                                  _In_ UINT8 Quality)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS d;
+    TLV_CONTEXT ctx = WlanTlvContext(Device);
+    UINT8 *buf = NULL;
+    ULONG len = 0;
+    RtlCopyMemory(d.LinkStateChangeParameters.PeerMACAddress.Address, w->Bssid, 6);
+    d.LinkStateChangeParameters.TxLinkSpeed = TxKbps;
+    d.LinkStateChangeParameters.RxLinkSpeed = RxKbps;
+    d.LinkStateChangeParameters.LinkQuality = Quality;
+    if (GenerateWdiIndicationLinkStateChangeFromIhv(&d, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf) ==
+            NDIS_STATUS_SUCCESS && buf && len >= sizeof(WDI_MESSAGE_HEADER)) {
+        WDFMEMORY mem = NULL;
+        PWDI_MESSAGE_HEADER m = (PWDI_MESSAGE_HEADER)buf;
+        RtlZeroMemory(m, sizeof(*m));
+        m->PortId = PortId;
+        m->Status = NDIS_STATUS_SUCCESS;
+        if (NT_SUCCESS(WdfMemoryCreatePreallocated(WDF_NO_OBJECT_ATTRIBUTES, buf, len, &mem))) {
+            WifiDeviceReceiveIndication(Device, WDI_INDICATION_LINK_STATE_CHANGE, mem);
+            WdfObjectDelete(mem);
+            InterlockedIncrement(&w->LinkQIndications);
+        }
+    }
+    if (buf)
+        FreeGenerated(buf);
+}
+
+/* Night (1), PASSIVE worker: one link sample of the joined BSS, as brcmf_cfg80211_get_station:
+ * sta_info for the peer (counters, rates, per-chain RSSI), GET_RSSI when sta_info has none;
+ * LINK_STATE_CHANGE when bcm_linkq_update says it is due */
+static VOID WlanLinkSample(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    UCHAR out[256];
+    bcm_sta_info si;
+    LONG fw = 0;
+    ULONG rl = 0;
+    INT32 rssi = 0;
+    BOOLEAN haveRssi = FALSE;
+    UINT32 q;
+    NTSTATUS st;
+    InterlockedExchange(&w->LinkQPending, 0);
+    if (InterlockedCompareExchange(&w->ConnState, 0, 0) != WLAN_CONN_ASSOCIATED)
+        return;
+    InterlockedIncrement(&w->LinkQSamples);
+    st = BcmBusGetVarIn(bus, "sta_info", w->Bssid, 6, out, sizeof(out), &fw, &rl);
+    InterlockedExchange(&w->LinkQStaFw, (LONG)(st != STATUS_SUCCESS ? (LONG)st : fw));
+    if (st == STATUS_SUCCESS && fw == 0 && bcm_sta_info_parse(out, rl < sizeof(out) ? rl : sizeof(out), &si) == 0) {
+        uint32_t fl = 0, fv = 0, flen = 0;
+        w->StaLast = si;
+        /* 0.1.65.0: the 2-s sample carries the AUTHO watch (same sta_info answer) */
+        if (bcm_sta_info_flags(out, rl < sizeof(out) ? rl : (ULONG)sizeof(out), &fl, &fv, &flen))
+            WlanScbCheck(Device, TRUE, fl);
+        if (si.has_rssi) {
+            rssi = si.rssi;
+            haveRssi = TRUE;
+            InterlockedExchange(&w->LinkQRssiSrc, 1);
+        }
+    } else {
+        RtlZeroMemory(&si, sizeof(si));
+    }
+    if (!haveRssi) {
+        UCHAR sv[12];
+        RtlZeroMemory(sv, sizeof(sv));
+        fw = 0;
+        if (BcmBusIoctlGet(bus, BCM_C_GET_RSSI_IOCTL, sv, sizeof(sv), &fw, &rl) == STATUS_SUCCESS && fw == 0 && rl >= 4) {
+            rssi = (INT32)((ULONG)sv[0] | (ULONG)sv[1] << 8 | (ULONG)sv[2] << 16 | (ULONG)sv[3] << 24);
+            haveRssi = TRUE;
+            InterlockedExchange(&w->LinkQRssiSrc, 2);
+        }
+    }
+    if (!haveRssi)
+        return;                                        /* nothing measured: no indication */
+    InterlockedExchange(&w->LinkQRssi, rssi);
+    q = bcm_rssi_to_quality(rssi);
+    if (bcm_linkq_update(&w->LinkQ, q, si.tx_kbps, si.rx_kbps)) {
+        InterlockedExchange(&w->LinkQLast, (LONG)(q | (w->LinkQ.tx / 1000u) << 8));
+        WlanIndicateLinkState(Device, w->ConnPort, w->LinkQ.tx, w->LinkQ.rx, (UINT8)(q > 100u ? 100u : q));
+    }
 }
 
 static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In_ WDI_ASSOC_STATUS Reason)
@@ -1726,6 +1841,12 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             bcm_scb_init(&w->Scb, w->VarScbAuthorize);
             WlanScbRun(Device, bcm_scb_event(&w->Scb, bcm_scb_assoc_event(c->ConnClass)));
             InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);
+            /* night (1): the first link sample right after the association */
+            w->ConnPort = Work->Hdr.PortId;
+            bcm_linkq_reset(&w->LinkQ);
+            RtlZeroMemory(&w->StaLast, sizeof(w->StaLast));
+            InterlockedExchange(&w->LinkQPending, 1);
+            WlanQueueWork(Device, WLAN_WORK_LINKQ, 0, NULL);
             done = NDIS_STATUS_SUCCESS;
             break;
         }
@@ -2128,6 +2249,21 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
         case WLAN_WORK_FWTRAP:
             WlanFwTrapped(device);                         /* 0.1.55.0 */
             break;
+        case WLAN_WORK_LINKQ:
+            WlanLinkSample(device);                  /* night (1) */
+            break;
+        case WLAN_WORK_DROPLINK:
+            /* 0.1.65.0: as a link loss the network caused - the firmware leaves the BSS, then the
+             * same order as LINKDOWN (peer cleared, DISASSOCIATION UNABLE_TO_MAINTAIN); the
+             * firmware's own link-down event afterwards finds the state idle and does nothing */
+            if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+                LONG dfw = 0;
+                (VOID)BcmBusDisconnect(bus, w->Bssid, 3u, &dfw);
+                InterlockedIncrement(&w->DropLinkRuns);
+                WlanDropPeer(device);
+                WlanIndicateDisassociation(device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);
+            }
+            break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
             WlanReadChanspec(device, 2);                   /* 0.1.18.0: the channel at the drop */
@@ -2294,16 +2430,36 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
         return;
     }
     case WDI_GET_STATISTICS: {
-        /* property: no peers (not associated), one per-port PHY statistics entry, zero */
+        /* property (Learn, Port scope): per-peer MAC and per-port PHY statistics.  Night (1):
+         * while associated, one peer (the BSSID) and the PHY entry from the last sta_info
+         * sample (worker, every 2 s; the OID never waits on the firmware); else zero */
         WDI_GET_STATISTICS_PARAMETERS stats;
         WDI_PHY_STATISTICS_CONTAINER phy;
+        WDI_MAC_STATISTICS_CONTAINER mac;
+        bcm_sta_info si = w->StaLast;                    /* counters only; a torn read is harmless */
+        BOOLEAN peer = InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED && si.stats;
         UINT8 *buf = NULL;
         ULONG len = 0;
         NDIS_STATUS gs;
         RtlZeroMemory(&phy, sizeof(phy));
+        RtlZeroMemory(&mac, sizeof(mac));
+        if (peer) {
+            RtlCopyMemory(mac.MACAddress.Address, w->Bssid, 6);
+            mac.TransmittedFrameCount = si.tx_pkts;
+            mac.ReceivedFrameCount = (UINT64)si.rx_ucast + si.rx_mcast;
+            mac.DecryptSuccessCount = si.decrypt_ok;
+            mac.DecryptFailureCount = si.decrypt_fail;
+            phy.TransmittedFrameCount = si.tx_tot ? si.tx_tot : si.tx_pkts;
+            phy.GroupTransmittedFrameCount = si.tx_mcast;
+            phy.FailedCount = si.tx_failures;
+            phy.ReceivedFrameCount = si.rx_tot ? (UINT64)si.rx_tot : (UINT64)si.rx_ucast + si.rx_mcast;
+            phy.GroupReceivedFrameCount = si.rx_mcast;
+            stats.PeerMACStatistics.SimpleAssign(&mac, 1);
+        }
         stats.PhyStatistics.SimpleAssign(&phy, 1);
         gs = GenerateWdiGetStatisticsFromIhv(&stats, 0, &ctx, &len, &buf);
         stats.PhyStatistics.SimpleAssign(NULL, 0);
+        stats.PeerMACStatistics.SimpleAssign(NULL, 0);
         InterlockedIncrement(&w->StatsGets);
         if (gs == NDIS_STATUS_SUCCESS && buf)
             WlanCompleteM3Data(Request, NDIS_STATUS_SUCCESS, buf, len);
@@ -2363,6 +2519,7 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             if (!c->SsidLen)
                 c->Supported = FALSE;
         }
+        w->ConnBssOffered = params.PreferredBSSEntryList.ElementCount;      /* 0.1.65.0 (D9) */
         for (i = 0; i < params.PreferredBSSEntryList.ElementCount && c->NBss < WLAN_CONNECT_BSS_MAX; i++) {
             const WDI_CONNECT_BSS_ENTRY_CONTAINER *e = &params.PreferredBSSEntryList.pElements[i];
             WLAN_CONNECT_BSS *b = &c->Bss[c->NBss++];
@@ -2378,6 +2535,21 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             }
         }
         c->HostCount = params.PreferredBSSEntryList.ElementCount;
+        {
+            /* 0.1.65.0 (WIFI-DONE-PLAN D9): can this environment roam?  Counts only - distinct
+             * BSSIDs and per band among the kept entries; no address is recorded */
+            UCHAR macs[WLAN_CONNECT_BSS_MAX * 6];
+            ULONG n2 = 0, n5 = 0;
+            for (i = 0; i < c->NBss; i++) {
+                RtlCopyMemory(macs + 6u * i, c->Bss[i].Bssid, 6);
+                n2 += c->Bss[i].Band == WDI_BAND_ID_2400 ? 1u : 0u;
+                n5 += c->Bss[i].Band == WDI_BAND_ID_5000 ? 1u : 0u;
+            }
+            w->ConnBssDistinct = bcm_bss_distinct(macs, c->NBss);
+            w->ConnBss2G = n2;
+            w->ConnBss5G = n5;
+            RtlSecureZeroMemory(macs, sizeof(macs));
+        }
         WlanConnectOrder(w, c);                       /* 0.1.20.0: brcmfmac join preference */
         CleanupParsedWdiTaskConnectToIhv(&params);
         WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
@@ -3036,6 +3208,13 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             BcmWriteReceipt(device, L"ScanSelfNow", 0);
             WlanQueueWork(device, WLAN_WORK_SCAN, WLAN_SCAN_SELF | 1u, NULL);
         }
+        if (WlanReadVar(device, L"DropLinkNow", 1) == 1) {
+            /* 0.1.65.0: bench trigger for an AP-side link loss (WIFI-DONE-PLAN D7): consumed here,
+             * carried out on the worker; Windows must reconnect by itself */
+            BcmWriteReceipt(device, L"DropLinkNow", 0);
+            if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+                WlanQueueWork(device, WLAN_WORK_DROPLINK, 0, NULL);
+        }
         {
             /* 0.1.54.0: time from the scan-end re-create to the first TX_STATUS after it */
             LONG at = InterlockedCompareExchange(&w->ScanEndRecreateAt, 0, 0);
@@ -3062,6 +3241,11 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             KeReleaseSpinLock(&bus->FlowLock, irql);
         }
     }
+    /* night (1): a link sample every 2 s while associated, one at a time on the worker */
+    if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
+        (InterlockedIncrement(&w->LinkQTicks) & 1) == 0 &&
+        InterlockedCompareExchange(&w->LinkQPending, 1, 0) == 0)
+        WlanQueueWork(device, WLAN_WORK_LINKQ, 0, NULL);
     WlanWriteCounters(device);
     if (!InterlockedCompareExchange(&w->LiveStop, 0, 0))
         (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000));

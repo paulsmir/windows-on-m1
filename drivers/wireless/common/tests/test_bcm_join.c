@@ -170,11 +170,27 @@ static void test_conn_class(void)
     assert(bcm_roam_engine_allowed(0, 1) == 1 && bcm_roam_engine_allowed(0, 0) == 0);
 }
 
+/* 0.1.65.0 (WIFI-DONE-PLAN D9): how many distinct BSSIDs Windows offered for the profile -
+ * counts only, no address leaves the driver */
+static void test_bss_distinct(void)
+{
+    uint8_t m[5 * 6];
+    memset(m, 0, sizeof m);
+    assert(bcm_bss_distinct(m, 0) == 0);
+    m[5] = 1; m[11] = 2; m[17] = 1; m[23] = 3; m[29] = 2;      /* 1, 2, 1, 3, 2 */
+    assert(bcm_bss_distinct(m, 5) == 3);
+    assert(bcm_bss_distinct(m, 1) == 1);
+    m[12] = 0x80;                                               /* third differs in byte 0 now */
+    assert(bcm_bss_distinct(m, 5) == 4);
+    assert(bcm_bss_distinct(NULL, 3) == 0);
+}
+
 int main(void)
 {
     test_scb_authorize();
     test_scb_machine();
     test_conn_class();
+    test_bss_distinct();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];
@@ -608,6 +624,43 @@ int main(void)
         assert(bcm_key_outcome(1, 0) == BCM_KEYOUT_DEL);       /* a delete is never an add failure */
         assert(bcm_key_outcome(0, 1) == BCM_KEYOUT_ADD);
         assert(bcm_key_outcome(0, 0) == BCM_KEYOUT_ADD_FAIL);
+    }
+
+    /* queue (1): sta_info (brcmf_sta_info_le, natural layout) and the LINK_STATE_CHANGE rule */
+    {
+        uint8_t b[160];
+        bcm_sta_info si;
+        bcm_linkq lq;
+        memset(b, 0, sizeof b);
+        b[0] = 4; b[2] = 160;                          /* ver 4, len 160 */
+        b[8] = 0x10; b[9] = 0x40;                      /* flags ASSOC | SCBSTATS */
+        b[52] = 100; b[56] = 3; b[60] = 50; b[64] = 7; /* tx_pkts, tx_failures, rx_ucast, rx_mcast */
+        b[68] = 0x40; b[69] = 0x9c;                    /* tx_rate 40000 kbps */
+        b[72] = 0x20; b[73] = 0x4e;                    /* rx_rate 20000 kbps */
+        b[76] = 45; b[80] = 2;                         /* decrypt ok / fail */
+        b[84] = 110; b[88] = 60; b[92] = 10;           /* tx_tot, rx_tot, tx_mcast */
+        b[144] = (uint8_t)(int8_t)-50; b[145] = (uint8_t)(int8_t)-60; /* rssi[0..1], [2..3] = 0 */
+        assert(bcm_sta_info_parse(b, sizeof b, &si) == 0);
+        assert(si.ver == 4 && si.assoc && si.stats);
+        assert(si.tx_pkts == 100 && si.tx_failures == 3 && si.rx_ucast == 50 && si.rx_mcast == 7);
+        assert(si.tx_kbps == 40000u && si.rx_kbps == 20000u && si.decrypt_ok == 45 && si.decrypt_fail == 2);
+        assert(si.tx_tot == 110 && si.rx_tot == 60 && si.tx_mcast == 10);
+        assert(si.has_rssi && si.rssi == -55);           /* mean of the non-zero chains */
+        b[2] = 90;                                     /* len covers v3 only (v4 counters end at 96) */
+        assert(bcm_sta_info_parse(b, sizeof b, &si) == 0 && !si.has_rssi && si.tx_tot == 0);
+        assert(si.tx_pkts == 100);                     /* v3 fields still inside len */
+        b[0] = 2;                                      /* ver < 3: no counters */
+        assert(bcm_sta_info_parse(b, sizeof b, &si) == 0 && !si.stats && si.tx_kbps == 0);
+        assert(bcm_sta_info_parse(b, 20, &si) != 0);   /* shorter than the fixed head */
+        /* indicate: first sample, quality moved by more than 5, or a speed change >= 10 % */
+        bcm_linkq_reset(&lq);
+        assert(bcm_linkq_update(&lq, 70, 40000, 20000) == 1);
+        assert(bcm_linkq_update(&lq, 74, 41000, 20500) == 0);   /* +4 q, < 10 % speed */
+        assert(bcm_linkq_update(&lq, 76, 40000, 20000) == 1);   /* 76 - 70 = 6 > 5 */
+        assert(lq.q == 76);
+        assert(bcm_linkq_update(&lq, 76, 30000, 20000) == 1);   /* tx -25 % */
+        assert(bcm_linkq_update(&lq, 76, 0, 0) == 0);           /* unknown speed: no change */
+        assert(lq.tx == 30000 && lq.indicated == 3);
     }
 
     printf("test_bcm_join: ok\n");

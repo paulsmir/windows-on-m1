@@ -913,6 +913,32 @@ class W5Connect(unittest.TestCase):
         d6 = keys.index("w->VarWsecAfterGtk == 1")
         self.assertGreater(d6, keys.index("switch (bcm_key_outcome("))   # D6 after the counters
 
+    def test_link_quality_and_statistics(self):
+        # night (1): LINK_STATE_CHANGE after association (Learn: on a speed change or a quality
+        # change > 5), samples on the worker only, GET_STATISTICS from the last sample
+        smp = body(MP, "static VOID WlanLinkSample(")
+        self.assertIn('BcmBusGetVarIn(bus, "sta_info", w->Bssid, 6, out, sizeof(out), &fw, &rl)', smp)
+        self.assertIn("BCM_C_GET_RSSI_IOCTL", smp)
+        self.assertLess(smp.index("bcm_sta_info_parse("), smp.index("BCM_C_GET_RSSI_IOCTL"))
+        self.assertIn("bcm_linkq_update(&w->LinkQ, q, si.tx_kbps, si.rx_kbps)", smp)
+        self.assertIn("if (!haveRssi)\n        return;", smp)
+        ind = body(MP, "static VOID WlanIndicateLinkState(")
+        self.assertIn("RtlCopyMemory(d.LinkStateChangeParameters.PeerMACAddress.Address, w->Bssid, 6);", ind)
+        self.assertIn("WDI_INDICATION_LINK_STATE_CHANGE", ind)
+        con = body(MP, "static VOID WlanDoConnect(")
+        ok = con.index("InterlockedExchange(&w->ConnJoinedIdx, (LONG)c->Order[i]);")
+        self.assertLess(ok, con.index("WlanQueueWork(Device, WLAN_WORK_LINKQ, 0, NULL);"))
+        tm = body(MP, "VOID WlanEvtLiveTimer(")
+        self.assertIn("InterlockedCompareExchange(&w->LinkQPending, 1, 0) == 0", tm)
+        self.assertNotIn("BcmBusGetVarIn", tm)                   # never an ioctl from the timer
+        self.assertNotIn("BcmBusIoctlGet", tm)
+        oid = MP[MP.index("case WDI_GET_STATISTICS: {"):MP.index("case WDI_TASK_CONNECT: {")]
+        self.assertIn("stats.PeerMACStatistics.SimpleAssign(&mac, 1);", oid)
+        self.assertNotIn("BcmBus", oid)                           # the OID never waits on the firmware
+        for r in ("WlanLinkQSamples", "WlanLinkQIndications", "WlanLinkQStaFw", "WlanLinkQRssiSrc",
+                  "WlanLinkQRssi", "WlanLinkQLast"):
+            self.assertIn(f'L"{r}"', MP)
+
     def test_link_events_receive_only(self):
         le = body(BUS, "NTSTATUS BcmBusLinkEvents(") + LINKSET
         for e in ("BCM_E_SET_SSID", "BCM_E_DEAUTH_IND", "BCM_E_DISASSOC_IND", "BCM_E_LINK"):
@@ -1125,9 +1151,10 @@ class W5Connect(unittest.TestCase):
         self.assertLess(keys.index('bcm_roam_engine_allowed(WlanReadVarOr(Device, L"ScbAuthorize", 1, 1), v)'),
                         keys.index('WlanKvKey(bus, w->RoamRefused ? 0u : v, &w->WrRoam, roam, 2, "roam_off", w->KRoam);'))
         sta = body(MP, "static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)\n{")
-        self.assertIn("if (Point >= 1 && w->Scb.authorized) {", sta)
-        self.assertIn("if (ok && !(f & BCM_STA_AUTHO)) {", sta)
-        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", sta)
+        self.assertIn("if (Point >= 1)\n        WlanScbCheck(Device, ok, f);", sta)   # 0.1.65.0: helper
+        chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
+        self.assertIn("if (Ok && !(Flags & BCM_STA_AUTHO)) {", chk)
+        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", chk)
         dk = body(MP, "static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)\n{")
         self.assertIn("if (w->ScbKeyP && w->ScbKeyG)\n            WlanStaInfoRead(Device, 1);", dk)
         self.assertIn("ADD A NEW AKM / CIPHER ONLY IN bcm_conn_class", MP)
@@ -1135,6 +1162,28 @@ class W5Connect(unittest.TestCase):
         self.assertIn("c->ConnClass = bcm_conn_class(psk, open, uc, ucNone, mc, mcNone);", MP)
         self.assertIn("ADD A NEW AKM OR CIPHER ONLY HERE", (W / "common/bcm_join.h").read_text())
         for r in ("ScbRepairs", "ScbAuthoLost", "ScbChecks", "WlanRoamRefused"):
+            self.assertIn(f'L"{r}"', MP)
+
+    def test_linkq_merge_0165(self):
+        # 0.1.65.0 (WIFI-DONE-PLAN, merge step 1): 0.1.34.0 link quality on the authorization
+        # line; the 2-s sample carries the AUTHO watch; DropLinkNow = an AP-side loss Windows must
+        # recover from by itself; the connect list reported as counts only.
+        self.assertIn("WLAN_WORK_LINKQ = 12,", MP)
+        self.assertIn("WLAN_WORK_DROPLINK = 13 };", MP)
+        sample = body(MP, "static VOID WlanLinkSample(_In_ WDFDEVICE Device)\n{")
+        self.assertIn("WlanScbCheck(Device, TRUE, fl);", sample)
+        chk = body(MP, "static VOID WlanScbCheck(_In_ WDFDEVICE Device, _In_ BOOLEAN Ok, _In_ ULONG Flags)\n{")
+        self.assertIn("if (!w->Scb.authorized)", chk)
+        self.assertIn("bcm_scb_event(&w->Scb, BCM_SCBE_AUTHO_LOST)", chk)
+        sta = body(MP, "static VOID WlanStaInfoRead(_In_ WDFDEVICE Device, _In_ ULONG Point)\n{")
+        self.assertIn("WlanScbCheck(Device, ok, f);", sta)
+        drop = MP[MP.index("case WLAN_WORK_DROPLINK:"):MP.index("case WLAN_WORK_LINKDOWN:")]
+        self.assertLess(drop.index("BcmBusDisconnect(bus, w->Bssid, 3u, &dfw);"), drop.index("WlanDropPeer(device);"))
+        self.assertLess(drop.index("WlanDropPeer(device);"),
+                        drop.index("WlanIndicateDisassociation(device, 0, WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN);"))
+        self.assertIn('BcmWriteReceipt(device, L"DropLinkNow", 0);', MP)
+        self.assertIn("w->ConnBssDistinct = bcm_bss_distinct(macs, c->NBss);", MP)
+        for r in ("DropLinkRuns", "ConnBssOffered", "ConnBssDistinct", "ConnBss2G", "ConnBss5G"):
             self.assertIn(f'L"{r}"', MP)
 
 if __name__ == "__main__":
