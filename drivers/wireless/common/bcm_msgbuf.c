@@ -911,6 +911,11 @@ uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs)
     return (band & 0xffu) | (width & 0xffffu) << 8 | (dfs & 0xffu) << 24;
 }
 
+uint32_t bcm_delta_u32(uint32_t now, uint32_t prev)
+{
+    return now >= prev ? now - prev : 0u;
+}
+
 void bcm_txburst_reset(bcm_txburst *b)
 {
     memset(b, 0, sizeof(*b));
@@ -926,7 +931,7 @@ uint32_t bcm_txburst_tick(bcm_txburst *b, uint32_t nz, const uint32_t hist_now[1
     rec[1] = nz;
     rec[2] = scan_active ? 1u : 0u;
     for (k = 0; k < 16u; k++)
-        rec[3 + k] = hist_now[k] - hist_prev[k];
+        rec[3 + k] = bcm_delta_u32(hist_now[k], hist_prev[k]);   /* review N1: never negative */
     if (b->bursts == 0)
         memcpy(b->first, rec, sizeof rec);
     memcpy(b->last, rec, sizeof rec);

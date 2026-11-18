@@ -1283,6 +1283,12 @@ class W5Connect(unittest.TestCase):
         # 0.1.69.1: the steady non-zero count split by "a scan was running"
         self.assertIn("InterlockedIncrement(&Ctx->TxNzInScan);", BUS)
         self.assertIn('L"TxNzInScanAssoc"', BUS)
+        # review N1: deltas clamped at 0 and no stale association mark across a start
+        bt = body(BUS, "static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)\n{")
+        self.assertIn("bcm_delta_u32((uint32_t)nz, (uint32_t)Ctx->TxNzPrevTick)", bt)
+        self.assertIn("d[k] = bcm_delta_u32(now[k], Ctx->TxHistAssocBase[k]);", bt)
+        self.assertNotRegex(bt, r"\(ULONG\)\(nz - ")
+        self.assertIn("InterlockedExchange(&ctx->AssocMarked, 0);", BUS)
         self.assertIn("bcm_chanspec_pack(band, width, dfs)", MP)
         drop = body(MP, "static VOID WlanDropPeer(_In_ WDFDEVICE Device)\n{")
         self.assertIn("BcmBusAssocClear(bus);", drop)

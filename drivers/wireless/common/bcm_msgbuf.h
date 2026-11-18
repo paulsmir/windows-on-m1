@@ -452,6 +452,8 @@ uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs);
 #define BCM_TXBURST_MIN   10u
 #define BCM_TXBURST_WORDS 19u
 typedef struct bcm_txburst { uint32_t bursts, first[BCM_TXBURST_WORDS], last[BCM_TXBURST_WORDS]; } bcm_txburst;
+/* review N1: now - prev, or 0 when the counter went backwards (a restart, a stale base) */
+uint32_t bcm_delta_u32(uint32_t now, uint32_t prev);
 void bcm_txburst_reset(bcm_txburst *b);
 uint32_t bcm_txburst_tick(bcm_txburst *b, uint32_t nz, const uint32_t hist_now[16], const uint32_t hist_prev[16],
                           uint32_t ms_since_assoc, uint32_t scan_active);

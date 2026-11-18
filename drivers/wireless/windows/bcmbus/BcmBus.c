@@ -2594,16 +2594,17 @@ static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     if (!InterlockedCompareExchange(&Ctx->AssocMarked, 0, 0))
         return;
     BcmTxHistNow(Ctx, now);
-    (VOID)bcm_txburst_tick(&Ctx->TxBurst, (uint32_t)(nz - Ctx->TxNzPrevTick), (const uint32_t *)now,
+    (VOID)bcm_txburst_tick(&Ctx->TxBurst, bcm_delta_u32((uint32_t)nz, (uint32_t)Ctx->TxNzPrevTick), (const uint32_t *)now,
                            (const uint32_t *)Ctx->TxHistPrev, BcmTraceMs(Ctx) - Ctx->AssocAtMs,
                            InterlockedCompareExchange(&Ctx->ScanActive, 0, 0) ? 1u : 0u);
     RtlCopyMemory(Ctx->TxHistPrev, now, sizeof(now));
     Ctx->TxNzPrevTick = nz;
     for (k = 0; k < 16u; k++)
-        d[k] = now[k] - Ctx->TxHistAssocBase[k];
-    BcmWriteReceipt(Device, L"TxNzAssoc", (ULONG)(nz - Ctx->TxNzAssocBase));
+        d[k] = bcm_delta_u32(now[k], Ctx->TxHistAssocBase[k]);      /* review N1: clamped */
+    BcmWriteReceipt(Device, L"TxNzAssoc", bcm_delta_u32((uint32_t)nz, (uint32_t)Ctx->TxNzAssocBase));
     BcmWriteReceipt(Device, L"TxNzInScanAssoc",                       /* 0.1.69.1 */
-                    (ULONG)(InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0) - Ctx->TxNzInScanAssocBase));
+                    bcm_delta_u32((uint32_t)InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0),
+                                  (uint32_t)Ctx->TxNzInScanAssocBase));
     BcmWriteReceiptBinary(Device, L"TxHistAssoc", d, (ULONG)sizeof(d));
     BcmWriteReceipt(Device, L"TxBursts", Ctx->TxBurst.bursts);
     if (Ctx->TxBurst.bursts) {
@@ -4407,6 +4408,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
 
     RtlZeroMemory(&ctx->FwHealth, sizeof(ctx->FwHealth));   /* 0.1.55.0 */
     (VOID)bcm_rcv_event(&ctx->Rcv, BCM_RCV_E_START, 0, 0, 0);   /* 0.1.68.0 */
+    InterlockedExchange(&ctx->AssocMarked, 0);                    /* review N1: no stale mark across a start */
     ctx->IoctlTimeoutRun = 0;
     InterlockedExchange(&ctx->IoctlFaultPending, 0);
     InterlockedExchange(&ctx->InjectIoctl, 0);

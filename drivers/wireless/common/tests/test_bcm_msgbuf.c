@@ -551,6 +551,17 @@ static void test_txburst_and_chanclass(void)
         (void)b.last[k];
     bcm_txburst_reset(&b);
     assert(b.bursts == 0 && b.first[1] == 0u);
+    /* review N1 (0.1.69.1): counters that went backwards (a restart under a stale mark) must
+     * never read as a burst of ~4e9 - every delta is clamped at 0 */
+    assert(bcm_delta_u32(5u, 7u) == 0u && bcm_delta_u32(7u, 5u) == 2u && bcm_delta_u32(0u, 0xffffffffu) == 0u);
+    memset(prev, 0, sizeof prev);
+    memset(now, 0, sizeof now);
+    prev[4] = 500;                                   /* the old start's histogram */
+    now[4] = 3;                                      /* the new start's histogram */
+    assert(bcm_txburst_tick(&b, bcm_delta_u32(3u, 507u), now, prev, 1000, 0) == 0 && b.bursts == 0);
+    now[4] = 20; now[1] = 600;
+    assert(bcm_txburst_tick(&b, 17, now, prev, 2000, 0) == 1);
+    assert(b.first[3 + 4] == 0u && b.first[3 + 1] == 600u);   /* the code that went back reads 0 */
 }
 
 int main(void)
