@@ -189,7 +189,12 @@ previous link's image/package.
   5. **Event stream, a condition of the boot:** one deliberate host session of at least 2 s. Each waiting CPU shows a lock wait of about that length, and an uncovered poll gap that did NOT grow to it. This is the only evidence that EL2 `wfe` wakes on the event stream on this core; the pause build is checked the same way.
   6. A guest tool that reads the page is not run beside the driver.
 
-  Round 4 (open interval in the report, host-side clear, specific and bounded cover) will simplify points 1-2. The sheet is updated with that commit.
+  **Round 4 (guard layout 5, m1n1 2cae8193) replaces points 1-2 and 4 with the header's rule:**
+  - the host clear (`hv_apple_audio_guard_clear_max`, from the report proxy command) opens the window;
+  - `gap_max_clr` <= 40000 us and `long` does not grow; both include the open interval;
+  - every new ring entry names a covering reason whose length the logged event explains (PROXY = a logged session; CONSOLE_FLUSH / CPU_OFF of the tick CPU = milliseconds; a terminal reason ends the run). `covered_max_by_reason` shows the longest per reason;
+  - poll gaps uncovered since the clear <= 40000 us; a CPU turned off and on reads covered once the m1n1 line calls `cpu_leaving`.
+  Points 3, 5 and 6 are unchanged.
 - **L5 BEFORE entry names:**
   - the 1 Hz no-grant SERDES read;
   - the event-stream (default) or pause build;
