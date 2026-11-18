@@ -1,0 +1,131 @@
+# CACHE-1: preregistration (offline, 2026-11-18)
+
+Class D (measurement). Two boots on ONE pair, single variable = the m1n1 make flag `MCC_SLC_LEAVE_DISABLED`
+(system cache enabled by m1n1 / left disabled as iBoot hands it over). No driver change. Ids from the bench.
+Background: shared note `gpu-compute-gap-owners.md`.
+
+## Hypothesis
+
+The excess of our GPU memory loads over macOS on identical code has two owners that this experiment separates:
+(1) at working sets that fit the 8 MiB system cache, the cache serves GPU traffic worse than under macOS;
+(2) at large working sets, page-table walks are not served from the cache.
+
+## WHY THIS HYPOTHESIS
+
+1. Shape (EXP2388..2393 against MACOS-20261113, identical code, both at 1278 MHz): gathers 1.19 (1 MB),
+   1.43 (4 MB), 0.99..1.03 (16 MB), 1.32 (64 MB); arithmetic 0.99..1.00. Two regimes with parity between them
+   exclude a clock owner (also closed by EXP2217/2345/2347).
+2. Small regime: the gap is in latency (round trip 228 against 157 ns at 1 MB) and our latency is not ordered
+   by size (single group 386 ns at 1 MB, 299 ns at 4 MB; Apple 294 -> 326): more cache hits do not make us
+   faster.
+3. Large regime: a load that touches a new 16K page each time costs 387 against 183 ns - about one extra
+   memory latency per load, the price of one uncached page-table read. The tables for 64 MB are only 32 KiB
+   (4096 entries), far below the translation group's cache quota (1 MiB, EXP2258), so they should be cache
+   hits.
+4. macOS programs a per-client cache-dataset table and attaches dataset data to every GPU command; m1n1, Asahi
+   and our driver do neither (register-prep note). Quotas alone are equal (EXP2258).
+
+## WINDOWS CONTRACT
+
+None exercised. The package, the four device switches and every guest setting are those of the accepted
+configuration (Wom1CrossProcessPairs, Wom1SubmitRequeue, Wom1MpoTwoPlanes, Wom1StartPolicy=1, set and read
+back by the bench before the driver starts).
+
+## AGX / ASAHI CONTRACT
+
+- m1n1 (bench line, `src/main.c`): `mcc_init()` then `mcc_enable_cache()` (all 16 ways on every plane; iBoot
+  leaves the cache disabled for non-macOS payloads; EXP2243: +8.5 % GravityMark). `MCC_SLC_LEAVE_DISABLED=1`
+  removes that one call. Quota registers are not written: they hold iBoot's defaults, equal to macOS's table
+  (EXP2258: reads group 0xd 8 MiB, parameter-buffer group 7 2 MiB, render-target group 1, translation group 8
+  1 MiB).
+- Receipt already in the image: `HV: MCCDSID grp:quota/usage/cnt` every 10 s (`src/mcc.c` mcc_dsid_report,
+  plane 0, groups with a non-zero value).
+- Asahi: the kernel does not program the memory-cache controller; upstream m1n1 enables the cache in
+  kboot_boot only.
+- macOS (static reading, behaviour only): `AGXHWDSIDManager` registers through the device-tree property
+  `function-mcc_dataset`; `updateDSIDConfiguration` fills a firmware-visible table (client mask, one dataset
+  byte per client, two per-client policy masks, dirty flag); `populateCommandHWDSIDData` attaches dataset data
+  to each command.
+- Page tables: 16K leaves at L3 only on both sides (kext-uat-attrs note). On our stack the table pages are
+  allocated by m1n1's broker from m1n1's heap (`hv_agx_power_mmio.c`, `hv_agx_retained_platform.c`: memalign);
+  the GPU MMU configuration block SGX+0xd08000 was last read in EXP2235 (word 3/4 = 0x003680d8; the kext's
+  constant is 0x80d8).
+
+## TRANSLATION (what runs)
+
+Pair: GPU pair - m1n1 54c329a4 + Mu MUCPC001 d9fe3a34, package 30.0.2481.0.
+- Boot 1 (cache on) = the bench image 6a9c2435... (my rebuild with the recipe below reproduces it bit for bit).
+- Boot 2 (cache off) = image 0fe85e600b4f6f8353f002af2facc6612ac07e7ed8b3d4eac789d55bad63ac02.
+  Recipe: `.local/experiments/m1n1-cache1/build.sh` = `WT=.local/m1n1-wt-benchnext M1N1_VERSION_TAG=unknown
+  bash .local/experiments/m1n1-integration/build-m1n1.sh <dir> AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1
+  AGX_BROKER_LOCK_SPLIT=1 AGX_SCANOUT_TWO_LAYERS=1 CPPC_CAPACITY_SCALE=1 MCC_SLC_LEAVE_DISABLED=1`
+  (clean worktree at 54c329a4, llvm 22.1.8). Record: `.local/experiments/m1n1-cache1/artifact/BUILD-INFO.txt`.
+  If the bench runs on the standing pair instead, both images must be rebuilt on a62d2ae4 with the standing
+  flags (cache-on must equal fab4356f); the hashes above are then not the ones to launch.
+
+Before boot 1, at the proxy, read-only: the device-tree nodes `/arm-io/mcc` and `/arm-io/sgx` with all
+properties, saved as text next to the evidence (kept local, not committed). The tool must not import
+`m1n1.setup` (it writes the PMU panic counter).
+
+Per boot:
+1. Validity lines: boot 1 full.log has "MCC: System level cache enabled" (the EXP2243 line), boot 2 does not;
+   CPPC capacity scale line present; suite 119/0.
+2. Gather probe (the EXP2393 binary by its recorded hash, pool segment): rows G1u and G1du at 1, 4, 16, 64 MB,
+   G1cu (coalesced; the new-page-per-load shape) at 1 and 64 MB, S1 arithmetic as the control, both the
+   single-group and the full-width shape. Each ROW is held for at least 25 s (the probe step repeated for that
+   row) so that at least two `HV: MCCDSID` lines fall inside it; the probe's own per-dispatch times are the
+   measurement, the MCCDSID lines are the per-row cache state. If the probe cannot be restricted to one row,
+   run it whole three times and take the MCCDSID lines per run - the per-row read of candidate 2 is then lost
+   and the sheet's row (2) is answered only by the on/off ratio.
+3. GPU power state per row: Wom1GpuPerf before/after each row or block; a row counts only with state 6 for at
+   least 90 % of its window (EXP2265). Same rule in both boots, so rows compare at the same GPU frequency.
+4. Boot 1 only, mid-probe (GPU powered), read-only: host request `mmucfg`
+   (`tools/host_request.py`, this branch: twelve words at SGX+0xd08000, nothing written; the EXP2235 line is
+   the expected shape) and the m1n1 broker's page-table receipt if the image has one; otherwise the location of
+   the table pages is taken from source (m1n1 heap) and recorded as such.
+5. One GravityMark HD PERF run per boot (start gate 4000 MB, INVALID on a ReserveFailures increase) as context,
+   not as the measurement. Record Available MBytes at every step; the memory gate does not apply to the probe.
+
+## Expected numbers per candidate (ours, ns per load or ms per dispatch as the probe prints; ratios off/on)
+
+Reference, cache on, from EXP2388..2393: G1u 5.32 / 17.40 / 29.41 / 82.92 ms per dispatch at 1 / 4 / 16 / 64 MB;
+G1cu 2.44 (1 MB) / 5.56 (64 MB); single-group round trip 228 ns (1 MB), 299 ns (64 MB).
+
+| reading | 1 MB and 4 MB rows, off / on | 16 MB row, off / on | 64 MB and new-page rows, off / on | MCCDSID with cache on |
+|---|---|---|---|---|
+| (1) small-size excess lives in the cache (hits slow or ineffective for GPU traffic) | <= 1.10 (losing the cache costs almost nothing) or below 1 | 0.97..1.03 | not decisive | reads group (0xd) usage during the 1 MB row far below the working set, or at its quota with a high use count |
+| cache works normally for small sets (candidate 1 rejected in this form) | >= 1.3 (EXP2243's gain shows here) | <= 1.10 | <= 1.10 | reads group usage about the working set at 1 and 4 MB |
+| (2) page-table walks not served from the cache | not decisive | - | new-page row 0.95..1.10 (walks already go to memory) while the 1 MB row is >= 1.3 | translation group (8) usage flat and small in every row, far below quota |
+| walks are cached (candidate 2 rejected in this form) | - | - | new-page row >= 1.3 off / on | translation group usage rises with the working set |
+| (3) neither | rows scale as a healthy cache predicts (small rows >= 1.3, large rows <= 1.1, new-page row >= 1.3) and group usages follow the working sets | | | |
+
+A result that fits no row (for example every row 0.97..1.03 off / on: the flag had no effect on GPU traffic
+although the validity line changed) is recorded as UNEXPLAINED with the raw MCCDSID lines; no verdict is
+forced. The unit of the usage field is not known (EXP2258 suggests 512 B); the sheet uses ratios to the quota
+and between rows only.
+
+GravityMark context: cache off is expected near -8 % (EXP2243 inverse, 40.8 against 44.4 fps then). If
+GravityMark does not move, the flag did not take effect or the cache no longer matters - INVALID until explained.
+
+## WHAT IS STILL UNKNOWN
+
+- Whether the EXP2393 probe can hold one row for 25 s (bench knows its command line).
+- The unit and exact meaning of the usage and count fields; whether GPU page-table reads are attributed to
+  group 8 on this firmware.
+- Whether the page-table read in (2) is one read per miss (walk cache holding the upper levels) or more.
+- What macOS's per-client dataset assignment is; this experiment says whether the cache is where to look, not
+  what to program.
+- How much of GravityMark's 1.29 ms follows from a confirmed row: still the kernel-cost estimate
+  (0.2..0.6 ms for the three priced kernels).
+
+## Verdict rules, stop rules, recovery
+
+- Rows are compared only when valid in BOTH boots (P6 >= 90 %, oracle clean, no missing records).
+- (1) CONFIRMED / REJECTED and (2) CONFIRMED / REJECTED independently by the table; (3) when both are rejected.
+- Stop: any bugcheck, TDR or reset receipt; suite below 119/0; probe oracle failures; validity line missing or
+  wrong for the boot; quiet-guest gate not reached in 15 minutes.
+- Recovery: the standard recover.sh of the experiment on the GPU pair; boot 2's image is used for that boot
+  only and is never recorded as a bench image. Package handling as today (accepted package stays or is
+  restored with hashes verified).
+
+Bench time: two boots of about 35 minutes each (suite 10, probe rows 12, GravityMark 3, snapshots, recovery).
