@@ -1,7 +1,7 @@
 # Pool R1 + R3: implementation record and hardware checkpoint (offline, 2026-11-18; no package built)
 
 Design: shared note `gpu-pool-low-memory-design.md` (sections 0, 3, 6, 7). Implementation: branch
-`gpu/pool-reserve-r1r3-impl` at af0aee76e = pkg/next 04fe217c2 + 5 commits (local only, not built with MSVC,
+`gpu/pool-reserve-r1r3-impl` at 3b51c10a9 = pkg/next 04fe217c2 + 11 commits (5 implementation + 6 review fixes) (local only, not built with MSVC,
 not run on hardware). The package is built only after G-COMBO and DRAMFAST-1 have verdicts.
 
 ## Commits
@@ -13,6 +13,25 @@ not run on hardware). The package is built only after G-COMBO and DRAMFAST-1 hav
 | 0d1c60206 | R1 (UMD + KMD): creations inside the ExecuteCommandLists replay carry the must-complete intent; device feature bit |
 | 423f0ec19 | Wom1M2PoolDemand v17: reserve counters and the LowMemoryCondition span measurement |
 | af0aee76e | Wom1PoolRefuseDrill: forced floor refusals (diagnostic, default off) |
+
+## After the cross-review (review-gpu-pool-r1r3.md): head 3b51c10a9 = af0aee76e + 6 commits
+
+| commit | finding | change |
+|---|---|---|
+| 1cbe51553 | D1 (defect) | `Wom1PoolRefuseDrill` is ONE-SHOT: a non-zero value is written back as 0 and the key flushed before the drill is armed, in pool start before the pool is published; a failed open/write/flush arms nothing (receipt DrillPending bit 32 = value read but not cleared). Behavioural host test with a fake store: a second start arms nothing |
+| 03283abbe | D2 | the review's premise does not hold in source - all of `pool_windows.c` is already inside the G3-qualification build condition, so a build without it has no pool and no reserve. Tied anyway in one place: the feature publication reads only the pool's "reserve enabled" state. Recipe facts: `scripts/g3-verified-build.ps1:19` and `build-driver.ps1:254,269` pass -GpuvaG3Qualification to the KMD project only; no UMD flavour defines or uses the macro. NOT determined: the per-experiment `build-kmd.ps1` comes from a template outside the repository - the bench confirms the flag in the build log |
+| 63fe581ea | D3: YES | `AgxD3d12OwnerStageUploads` records GPU copies into the context's compute batch; batch, encoder and pool buffers are created lazily and a refusal faults the context. The scope now sits in ExecuteCommandLists around StageUploads AND ReplayAndSubmit, under the owner lock |
+| d08aeb123 | D4: real inconsistency | during a move overlap Take could hand out the reserve's slots (held 1056 below live + reserve 1088) and a draw could be one slab short. Take now keeps held >= live + reserve and grows beyond that as before R1; the draw sizes against max(promise, live + request + reserve). An overlap Take with no slab available fails, as it did before R1 |
+| be346ea83 | D5: none | no asynchronous setter of the context-fault flag exists: every setter runs in the thread calling the pipe context, every owner entry that touches the context takes the lock, no thread is started in the UMD sources. Stated at owner_lock_enter; source-contract test |
+| 3b51c10a9 | wording | six source-string tests are named and documented as source-contract (wiring) tests |
+
+Which tests are behavioural and which are wiring: the slab, headroom, demand, receipt, drill-one-shot and
+owner_failure tests execute the code on the host; the latch clearing, the RAII scope placement, the feature
+publication and the no-asynchronous-setter checks are source-contract tests.
+Limit of D3/D5: the pinned Mesa tree is not on the Mac; five public files at the pinned commit were read for
+the copy path, the rest of the prepared Asahi tree was not inspected for threads.
+Checkpoint arms: every drill value is consumed at the driver start that reads it, so each arm sets it anew
+(one-shot); after any arm the value reads 0.
 
 ## What the code does, where it differs from the approved brief, and why
 
@@ -53,6 +72,8 @@ not run on hardware). The package is built only after G-COMBO and DRAMFAST-1 hav
 
 ## Verification done offline
 
+- Head 3b51c10a9, my run in a clone: the 19 affected modules pass except `test_broker_capacity_matches_m1n1`
+  (needs the m1n1 checkout). Earlier head af0aee76e:
 - Affected modules on the implementation head (my run, in a clone): 44 tests in 17 modules, 43 pass; the one
   failure (`test_broker_capacity_matches_m1n1`) needs the m1n1 checkout that the clone lacks.
 - Implementer's whole-suite comparison: identical NEW sets at head and at 04fe217c2 (environment failures
