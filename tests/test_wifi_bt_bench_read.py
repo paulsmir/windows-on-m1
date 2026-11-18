@@ -122,9 +122,11 @@ class Reader(unittest.TestCase):
         a["ScbFallback"] = 1
         q = [{"utc": str(t), "signal_pct": "72", "rx_mbps": "1", "tx_mbps": "1", "linkq_last": "0",
               "linkq_samples": str(10 + t), "linkq_indications": "0"} for t in range(5)]
-        v = self.verdicts(wbr.read_l1(b, a, quality=q))
-        self.assertEqual(v["L1-d indications"], "INFO")
+        v = self.verdicts(wbr.read_l1(b, a, quality=q, r1_residual_expected=True))
+        self.assertEqual(v["L1-d indications"], "INFO")             # 0.1.66.0: known residual
         self.assertEqual(v["gate ScbFallback"], "FAIL")
+        v = self.verdicts(wbr.read_l1(b, a, quality=q))
+        self.assertEqual(v["L1-d indications"], "FAIL")             # >= 0.1.67.1: R1 fixed
 
     def test_cli(self):
         files, srv = self.t1_files()

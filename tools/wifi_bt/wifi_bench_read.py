@@ -174,7 +174,7 @@ def receipt_items(before, after, stall=False):
     return items
 
 
-def read_l1(before, after, drops=None, boots=None, quality=None):
+def read_l1(before, after, drops=None, boots=None, quality=None, r1_residual_expected=False):
     items = receipt_items(before, after, stall=True)
     if drops is not None:
         n = len(drops)
@@ -225,8 +225,12 @@ def read_l1(before, after, drops=None, boots=None, quality=None):
         ind0, ind1 = int(float(first.get("linkq_indications") or 0)), int(float(last.get("linkq_indications") or 0))
         smp0, smp1 = int(float(first.get("linkq_samples") or 0)), int(float(last.get("linkq_samples") or 0))
         if ind1 == 0 and smp1 > smp0:
-            items.append(("L1-d indications", INFO, "no LINK_STATE_CHANGE while samples rise: known residual R1 on "
-                          "0.1.66.0 (fixed in 0.1.67.1); signal/rate comparison not judged"))
+            if r1_residual_expected:
+                items.append(("L1-d indications", INFO, "no LINK_STATE_CHANGE while samples rise: known residual R1 on "
+                              "0.1.66.0 (fixed in 0.1.67.1); signal/rate comparison not judged"))
+            else:
+                items.append(("L1-d indications", FAIL, "no LINK_STATE_CHANGE while samples rise - R1 is fixed since "
+                              "0.1.67.1, so this is a defect (use --r1-residual-expected only for 0.1.66.0)"))
         else:
             items.append(("L1-d signal vs quality (+-10)", PASS if not sig_bad else FAIL,
                           f"{len(quality)} samples; " + ("; ".join(sig_bad[:3]) if sig_bad else "all within 10")))
@@ -265,6 +269,7 @@ def main(argv=None):
     l.add_argument("--drops")
     l.add_argument("--boots")
     l.add_argument("--quality")
+    l.add_argument("--r1-residual-expected", action="store_true", help="only for 0.1.66.0 (R1 not yet fixed)")
     l.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -274,7 +279,7 @@ def main(argv=None):
         else:
             items = read_l1(load_receipts(a.before), load_receipts(a.after),
                             load_csv(a.drops) if a.drops else None, load_csv(a.boots) if a.boots else None,
-                            load_csv(a.quality) if a.quality else None)
+                            load_csv(a.quality) if a.quality else None, a.r1_residual_expected)
     except (OSError, ValueError, KeyError) as e:
         sys.stderr.write(f"input error: {e}\n")
         return 2
