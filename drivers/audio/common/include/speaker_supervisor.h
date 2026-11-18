@@ -25,6 +25,7 @@
 #include "apple_audio_machine.h"
 #include "apple_audio_spk_model.h"
 #include "speaker_protection.h"
+#include "speaker_sdz_page.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +49,12 @@ struct ss_ctx {
     uint32_t held_dvc;             /* value the amps hold (0xffffffff unknown) */
     uint32_t planned_dvc;          /* value of the AMP_DVC plan in flight */
     uint64_t time_base;            /* 100 ns time up to which TIME has been applied */
+    /* m1n1's SDZ guard page (speaker_sdz_page.h).  Survives SsPrepare: its counts, its hard latch
+     * and its 10 ms low time belong to the device, not to one PrepareHardware. */
+    struct sdzp page;
+    struct sdzp_res sdz_release;   /* outcome of the last RELEASE request (SsSdzRequest) */
+    struct sdzp_res sdz_renew;     /* outcome of the last RENEW request */
+    uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
 };
 
 /*
@@ -64,8 +71,24 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
 int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan);
 /* Bring-up of amp `amp` after m1n1 granted SDZ (reset + link config; no volume write). */
 int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan);
-/* After the glue executed the model's action: protection bookkeeping, then AaSpkDone. */
+/*
+ * After the glue executed the model's action: protection bookkeeping, then AaSpkDone, then the
+ * page outcome of a failed SDZ_RELEASE / SDZ_RENEW (the class table of speaker_sdz_page.h):
+ *   - RENEW read back a state in which m1n1 holds SDZ low (REVOKE, RETRY, HARD with the page
+ *     read): AA_SE_SDZ_LOST - the amps are unpowered, no amp write follows, the evidence is gone
+ *     (the model is locked); the protocol already DROPped the page;
+ *   - FAULT (generation changed under the lease): SpAmpFault + AA_SE_PROT_FAULT - latched until
+ *     the next PrepareHardware, SDZ_LOW next;
+ *   - RETRY / REVOKE: SsSdzRetryEvent delivers AA_SE_SDZ_RETRY after the backoff, then the normal
+ *     ramp runs again (RELEASE, floor first);
+ *   - HARD: nothing more this device lifetime (the page refuses locally).
+ */
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq);
+/* The model's SDZ request on the guard page (ctrl SDZP_CTRL_DROP / RELEASE / RENEW); 0 = done. */
+int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms);
+/* AA_SE_SDZ_RETRY when a RETRY/REVOKE outcome's time has come and the model waits for it, else
+ * SS_NO_EVENT.  The glue submits it from the protection timer. */
+struct aa_spk_ev SsSdzRetryEvent(struct ss_ctx *ss);
 /* SDZ_RENEW / SDZ_RELEASE: the lease to request from m1n1, in milliseconds, measured to the
  * model's period boundary so that m1n1's deadline and the model's TIME count coincide (never
  * later than the model believes). */

@@ -274,6 +274,11 @@ int AaSpkEvent(struct aa_spk_model *m, const struct aa_spk_ev *ev)
         AmpsUnpowered(m);
         m->sdz_denied = 1;
         break;
+    case AA_SE_SDZ_RETRY:
+        if (m->sdz || !m->sdz_denied)
+            return -1;
+        m->sdz_denied = 0;
+        break;
     case AA_SE_USER_VOLUME:
     case AA_SE_LIMIT_CHANGED:
         if (m->dvc == AA_DVC_OPEN)

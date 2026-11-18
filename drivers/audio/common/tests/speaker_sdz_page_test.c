@@ -239,9 +239,11 @@ static void TestCycle(void)
     PInit(&p, &f);
     r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_OK && r.state == SDZP_GRANTED && !r.low && p.granted && p.generation == 1u);
-    CHECK(f.n == 5 && f.log[0].write && f.log[0].off == SDZP_REG_LEASE_MS && f.log[0].val == 250u &&
-          !f.log[1].write && f.log[1].off == SDZP_REG_LEASE_MS && f.log[2].write && f.log[2].off == SDZP_REG_CTRL &&
-          f.log[2].val == SDZP_CTRL_RELEASE && f.log[3].off == SDZP_REG_STATUS && f.log[4].off == SDZP_REG_GENERATION);
+    /* STATUS (RELEASE only from LOW), LEASE_MS written and read back, CTRL, STATUS, GENERATION */
+    CHECK(f.n == 6 && !f.log[0].write && f.log[0].off == SDZP_REG_STATUS && f.log[1].write &&
+          f.log[1].off == SDZP_REG_LEASE_MS && f.log[1].val == 250u && !f.log[2].write &&
+          f.log[2].off == SDZP_REG_LEASE_MS && f.log[3].write && f.log[3].off == SDZP_REG_CTRL &&
+          f.log[3].val == SDZP_CTRL_RELEASE && f.log[4].off == SDZP_REG_STATUS && f.log[5].off == SDZP_REG_GENERATION);
     for (k = 0; k < 5; k++) {
         f.now += SDZP_MS(50);
         r = SdzpRenew(&p, 40u + (uint32_t)k);

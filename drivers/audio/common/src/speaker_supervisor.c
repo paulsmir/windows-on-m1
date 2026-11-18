@@ -24,6 +24,7 @@ static int Append(struct aa_plan *dst, const struct aa_plan *src)
 int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int cold_boot, uint64_t now)
 {
     struct aa_spk_model keep;
+    struct sdzp page;
     struct aa_spk_ev ev;
     uint32_t a;
     int ok = 0;
@@ -31,12 +32,14 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
     if (!ss)
         return -1;
     keep = ss->model; /* a drop that failed before: the model keeps what it knows about SDZ */
+    page = ss->page;  /* the guard page's counts, hard latch and low time are the device's */
     for (a = 0; a < sizeof(*ss); a++)
         ((unsigned char *)ss)[a] = 0;
     ss->user_gain_cdb = -2000;
     ss->held_dvc = 0xffffffffu;
     ss->time_base = now;
     ss->model = keep;
+    ss->page = page;
     if (m && m->protection && m->speakers.present && m->amps.count > 0 && m->amps.count <= SS_MAX_AMPS &&
         (ss->amp = AaAmpOps(m->amps.kind)) != NULL &&
         m->protection->amp_gain_cap_step <= m->amps.amp_gain_cap_step &&
@@ -181,8 +184,59 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
         break;
     }
     AaSpkDone(&ss->model, a, ok);
+    if (a.kind == AA_SA_SDZ_RELEASE)
+        ss->sdz_fresh &= (uint8_t)~1u; /* a refused RELEASE needs nothing more: the page is LOW, the
+                                        * retry (if any) comes from SsSdzRetryEvent */
+    if (a.kind == AA_SA_SDZ_RENEW && (ss->sdz_fresh & 2u)) {
+        struct sdzp_res r = ss->sdz_renew;
+        ss->sdz_fresh &= (uint8_t)~2u;
+        if (!ok && r.cls == SDZP_FAULT) {
+            struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
+            SpAmpFault(&ss->prot);
+            (void)AaSpkEvent(&ss->model, &f);
+        } else if (!ok && r.low && ss->model.sdz) {
+            struct aa_spk_ev lost = Ev(AA_SE_SDZ_LOST, 0);
+            (void)AaSpkEvent(&ss->model, &lost);
+            SpPlayback(&ss->prot, 0, now);
+            ss->active_seq_valid = 0;
+        }
+    }
     if (!ss->model.sdz)
         ss->held_dvc = 0xffffffffu;
+}
+
+int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms)
+{
+    struct sdzp_res r;
+
+    if (!ss)
+        return -1;
+    switch (ctrl) {
+    case SDZP_CTRL_RELEASE:
+        r = SdzpRelease(&ss->page, lease_ms);
+        ss->sdz_release = r;
+        ss->sdz_fresh |= 1u;
+        break;
+    case SDZP_CTRL_RENEW:
+        r = SdzpRenew(&ss->page, lease_ms);
+        ss->sdz_renew = r;
+        ss->sdz_fresh |= 2u;
+        break;
+    case SDZP_CTRL_DROP:
+        r = SdzpDrop(&ss->page);
+        break;
+    default:
+        return -1;
+    }
+    return r.cls == SDZP_OK ? 0 : -1;
+}
+
+struct aa_spk_ev SsSdzRetryEvent(struct ss_ctx *ss)
+{
+    if (!ss || !ss->model.enabled || ss->model.sdz || !ss->model.sdz_denied || !SdzpRetryDue(&ss->page))
+        return Ev(SS_NO_EVENT, 0);
+    SdzpRetryTaken(&ss->page);
+    return Ev(AA_SE_SDZ_RETRY, 0);
 }
 
 uint32_t SsElapse(struct ss_ctx *ss, uint64_t now)

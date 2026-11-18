@@ -375,6 +375,8 @@ int main(void)
     TestMinimumLease();
     printf("level RELEASE\n");
 #else
+    (void)RunTo; /* helpers of the RELEASE-level tests */
+    (void)rt_wr;
     printf("level GUARD\n");
 #endif
     TestProbe();

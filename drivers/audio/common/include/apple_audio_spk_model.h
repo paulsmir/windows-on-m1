@@ -41,7 +41,9 @@
  * Writers: the amp digital volume register is written only by the AMP_DVC
  * action, whose value is SpAmpDvcReg(prot ctx, amp ops, open ? user : lock).
  * SDZ is released only by the SDZ_RELEASE action (a request to m1n1, which may
- * refuse), and m1n1 may drop it at any time (SDZ_LOST).
+ * refuse), and m1n1 may drop it at any time (SDZ_LOST).  A refusal blocks new requests until the
+ * next stream Prepare/Release/Cleanup or D0Entry, or until SDZ_RETRY (the supervisor's backoff
+ * after a transient page answer, speaker_sdz_page.h).
  */
 #pragma once
 
@@ -75,6 +77,8 @@ enum aa_spk_event {
                              * latched amp fault, I2C failure on the amp path */
     /* m1n1 */
     AA_SE_SDZ_LOST,         /* m1n1 dropped SDZ on its own (lease expired, revoked) */
+    AA_SE_SDZ_RETRY,        /* a transient m1n1 refusal or revoke has backed off: SDZ may be
+                             * requested again (only while SDZ is low and a request was refused) */
     AA_SE_USER_VOLUME,      /* user level changed */
     AA_SE_LIMIT_CHANGED,    /* SpAmpDvcReg(user) differs from the held register (protection limit moved) */
     AA_SE_TICK,             /* the driver's protection timer ran (renewal opportunity) */
