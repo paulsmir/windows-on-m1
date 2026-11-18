@@ -392,12 +392,31 @@ void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
 
 void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value) {
   if (Drill == 0) return;
-  Drill->Ordinary = Drill->MustComplete = Drill->ReserveEmpty = Drill->Reserved = 0u;
+  Drill->Ordinary = Drill->MustComplete = Drill->ReserveEmpty = Drill->ClearFailed = 0u;
   Drill->Refusals = 0u;
   if ((Value & 0x7f000000u) != 0u) return;
   Drill->Ordinary = Value & 0xffffu;
   Drill->MustComplete = (Value >> 16) & 0xffu;
   Drill->ReserveEmpty = Drill->MustComplete != 0u && (Value & 0x80000000u) != 0u ? 1u : 0u;
+}
+
+void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
+                               ADMISSION_POOL_DRILL_CLEAR Clear, void *Context) {
+  if (Drill == 0) return;
+  AdmissionPoolDrillDecode(Drill, 0u);
+  if (Value == 0u) return;
+  /* Consume, then arm: the stored value is gone before a count exists. */
+  if (Clear == 0 || Clear(Context) == 0) {
+    Drill->ClearFailed = 1u;
+    return;
+  }
+  AdmissionPoolDrillDecode(Drill, Value);
+}
+
+unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill) {
+  if (Drill == 0) return 0ULL;
+  return (unsigned long long)AdmissionPoolDrillPending(Drill) |
+         (Drill->ClearFailed != 0u ? ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED : 0ULL);
 }
 
 unsigned int AdmissionPoolDrillTake(ADMISSION_POOL_DRILL *Drill, int MustComplete) {

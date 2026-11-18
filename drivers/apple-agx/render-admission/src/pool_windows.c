@@ -934,7 +934,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.LowLastClearMs = pool->LowSpan.LastClearMs;
     receipt.LowOpenSinceMs = pool->LowSpan.OpenSinceMs;
     receipt.DrillRefusals = pool->Drill.Refusals;
-    receipt.DrillPending = AdmissionPoolDrillPending(&pool->Drill);
+    receipt.DrillPending = AdmissionPoolDrillReceiptPending(&pool->Drill);
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -1905,18 +1905,39 @@ static BOOLEAN AdmissionPoolEmergencyEnabled(ADMISSION_CONTEXT *Context) {
 
 /* R1 diagnostic drill: REG_DWORD Wom1PoolRefuseDrill (device key), read once
  * at pool start; absent, another type or unreadable: 0 (off). Encoding and
- * rules: ADMISSION_POOL_DRILL in render_pool_demand.h. */
-static ULONG AdmissionPoolRefuseDrillValue(ADMISSION_CONTEXT *Context) {
+ * rules: ADMISSION_POOL_DRILL in render_pool_demand.h.
+ * D1: ONE-SHOT. A non-zero value is consumed (REG_DWORD 0 written to the same
+ * value, key flushed) before AdmissionPoolDrillArmOnce arms it, and this runs
+ * in AdmissionPoolDemandStart before the pool is published, so before any
+ * reservation. A value left in the key therefore cannot refuse the first
+ * creations (DWM's) of a later boot or driver restart. A key that cannot be
+ * opened for writing, a failed write or a failed flush arms nothing (receipt
+ * DrillPending bit 32 when a value was read). */
+#define ADMISSION_POOL_REFUSE_DRILL_VALUE L"Wom1PoolRefuseDrill"
+static int AdmissionPoolRefuseDrillClear(void *Key) {
+  UNICODE_STRING name;
+  ULONG zero = 0u;
+  RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_VALUE);
+  return NT_SUCCESS(ZwSetValueKey((HANDLE)Key, &name, 0u, REG_DWORD,
+                                  &zero, (ULONG)sizeof(zero))) &&
+         NT_SUCCESS(ZwFlushKey((HANDLE)Key)) ? 1 : 0;
+}
+
+static VOID AdmissionPoolRefuseDrillStart(ADMISSION_CONTEXT *Context,
+                                          ADMISSION_POOL_DRILL *Drill) {
   HANDLE key = NULL;
   ULONG value = 0u;
   if (Context->PhysicalDeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
-          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
-    return 0u;
-  if (!AdmissionPoolReadDword(key, L"Wom1PoolRefuseDrill", &value))
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE, &key))) {
+    AdmissionPoolDrillArmOnce(Drill, 0u, NULL, NULL);
+    return;
+  }
+  if (!AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_VALUE, &value))
     value = 0u;
+  AdmissionPoolDrillArmOnce(Drill, value, AdmissionPoolRefuseDrillClear,
+                            (void *)key);
   ZwClose(key);
-  return value;
 }
 
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
@@ -2270,7 +2291,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->Slabs.MayDraw = AdmissionPoolMayDraw;
   pool->Slabs.EmergencyTarget = AdmissionPoolEmergencyEnabled(Context)
       ? ADMISSION_POOL_EMERGENCY_SLABS : 0ULL;
-  AdmissionPoolDrillDecode(&pool->Drill, AdmissionPoolRefuseDrillValue(Context));
+  AdmissionPoolRefuseDrillStart(Context, &pool->Drill);
   pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;

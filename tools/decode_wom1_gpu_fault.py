@@ -706,9 +706,13 @@ def decode_pool(data):
             drill_refusals=refusals, pending_raw=pending, pending_ordinary=pending & 0xffff,
             pending_must_complete=(pending >> 16) & 0xff,
             pending_reserve_empty=bool(pending & 0x80000000),
-            meaning=('Wom1PoolRefuseDrill (diagnostic, default off): floor refusals the drill '
-                     'forced; they are also counted in reserve_failures, floor_refusals and '
-                     'refusal_counts.low_memory; pending = what is left of the drill'))
+            clear_failed=bool(pending & (1 << 32)),
+            meaning=('Wom1PoolRefuseDrill (diagnostic, default off, one-shot: the KMD writes 0 '
+                     'back before arming): floor refusals the drill forced; they are also '
+                     'counted in reserve_failures, floor_refusals and '
+                     'refusal_counts.low_memory; pending = what is left of the drill; '
+                     'clear_failed = a value was found at pool start but could not be '
+                     'cleared, so it was NOT armed'))
     return result
 
 

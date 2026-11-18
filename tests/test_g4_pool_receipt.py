@@ -143,7 +143,16 @@ int main(void) {
         drill = {k: v for k, v in got['refuse_drill'].items() if k != 'meaning'}
         self.assertEqual(drill, dict(drill_refusals=3, pending_raw=0x80020001,
                                      pending_ordinary=1, pending_must_complete=2,
-                                     pending_reserve_empty=True))
+                                     pending_reserve_empty=True, clear_failed=False))
+        # D1: bit 32 of DrillPending = a drill value was found but could not
+        # be cleared, so it was not armed (same size, same version).
+        failed = bytearray(raw)
+        struct.pack_into('<Q', failed, 856, 1 << 32)
+        drill = {k: v for k, v in decoder.decode_pool(failed)['refuse_drill'].items()
+                 if k != 'meaning'}
+        self.assertEqual(drill, dict(drill_refusals=3, pending_raw=1 << 32,
+                                     pending_ordinary=0, pending_must_complete=0,
+                                     pending_reserve_empty=False, clear_failed=True))
         self.assertEqual(got['event_sample'], 'admission_decision')
         v15 = bytearray(raw[:752])
         struct.pack_into('<II', v15, 0, 15, 752)

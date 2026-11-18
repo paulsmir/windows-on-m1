@@ -738,10 +738,71 @@ static void test_refuse_drill_decode_and_counting(void)
     assert(AdmissionPoolDrillTake(0, 0) == 0u && AdmissionPoolDrillPending(0) == 0u);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * D1 (cross-review of R1): Wom1PoolRefuseDrill was read at every pool start
+ * and never cleared, so a value left in the device key refused the first
+ * reservations of the next boot's first creator (DWM). The drill is one-shot:
+ * a non-zero value is written back as 0 BEFORE it is armed, a second pool
+ * start then reads 0 and arms nothing, and a failed write-back arms nothing
+ * and is reported (receipt DrillPending bit 32). The store below stands for
+ * the registry value; the Windows glue is pinned by a source-contract test. */
+struct drill_store { unsigned int Value; int FailClear; unsigned int Clears; };
+static const ADMISSION_POOL_DRILL *drill_seen_at_clear;
+static int drill_store_clear(void *context)
+{
+    struct drill_store *store = context;
+    /* consume-then-arm: nothing is armed while the value is still stored */
+    assert(AdmissionPoolDrillPending(drill_seen_at_clear) == 0u);
+    ++store->Clears;
+    if (store->FailClear) return 0;
+    store->Value = 0u;
+    return 1;
+}
+static void test_refuse_drill_is_one_shot(void)
+{
+    struct drill_store store = { 0x00020003u, 0, 0u };
+    ADMISSION_POOL_DRILL drill;
+    memset(&drill, 0, sizeof(drill));
+    drill_seen_at_clear = &drill;
+    /* first pool start: consumed, then armed */
+    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    assert(store.Clears == 1u && store.Value == 0u);
+    assert(AdmissionPoolDrillPending(&drill) == 0x00020003u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == 0x00020003ULL);
+    /* second pool start (next boot, driver restart): reads 0, arms nothing */
+    memset(&drill, 0, sizeof(drill));
+    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    assert(store.Clears == 1u && AdmissionPoolDrillPending(&drill) == 0u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
+    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    /* a write-back that fails arms nothing and says so */
+    store.Value = 0x80010001u; store.FailClear = 1;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    assert(store.Clears == 2u && store.Value == 0x80010001u);
+    assert(AdmissionPoolDrillPending(&drill) == 0u && !drill.Refusals);
+    assert(AdmissionPoolDrillTake(&drill, 0) == 0u && AdmissionPoolDrillTake(&drill, 1) == 0u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) ==
+           ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED);
+    /* no way to clear: the same */
+    AdmissionPoolDrillArmOnce(&drill, 5u, 0, 0);
+    assert(AdmissionPoolDrillPending(&drill) == 0u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) ==
+           ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED);
+    /* an undefined value is consumed too (it must not outlive the boot) and
+     * stays off; a later good start clears the failure mark */
+    store.Value = 0x01000001u; store.FailClear = 0;
+    AdmissionPoolDrillArmOnce(&drill, store.Value, drill_store_clear, &store);
+    assert(store.Clears == 3u && store.Value == 0u);
+    assert(AdmissionPoolDrillReceiptPending(&drill) == 0ULL);
+    AdmissionPoolDrillArmOnce(0, 1u, drill_store_clear, &store);
+    assert(store.Clears == 3u && AdmissionPoolDrillReceiptPending(0) == 0ULL);
+}
+
 int main(void)
 {
     test_low_memory_span();
     test_refuse_drill_decode_and_counting();
+    test_refuse_drill_is_one_shot();
     test_large_placement_backs_the_tail();
     test_place_commits_once_and_destroy_releases();
     test_invalid_placements();

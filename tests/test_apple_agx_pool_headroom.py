@@ -73,25 +73,64 @@ class PoolHeadroomTest(unittest.TestCase):
     def test_refuse_drill_is_off_unless_the_device_key_says_so(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        R1 drill: Wom1PoolRefuseDrill defaults to 0 (absent, unreadable or not
-        a REG_DWORD), is decoded once before the pool is published, and a
-        drilled refusal never enters the pressure wait.
+        Source-contract (wiring) test, not behavioural: it reads the text of
+        pool_windows.c. R1 drill: Wom1PoolRefuseDrill defaults to 0 (absent,
+        unreadable or not a REG_DWORD), is armed once before the pool is
+        published, and a drilled refusal never enters the pressure wait.
         """
         source = (RENDER / 'src/pool_windows.c').read_text()
-        reader = function(source, 'AdmissionPoolRefuseDrillValue')
-        self.assertIn('L"Wom1PoolRefuseDrill"', reader)
+        reader = function(source, 'AdmissionPoolRefuseDrillStart')
+        self.assertIn('#define ADMISSION_POOL_REFUSE_DRILL_VALUE L"Wom1PoolRefuseDrill"\n', source)
+        self.assertIn('ADMISSION_POOL_REFUSE_DRILL_VALUE, &value)', reader)
         self.assertIn('ULONG value = 0u;', reader)
-        self.assertIn('return 0u;', reader)
-        self.assertIn('value = 0u;\n  ZwClose(key);', reader)
+        self.assertIn('value = 0u;\n', reader)
+        self.assertIn('ZwClose(key);', reader)
         start = function(source, 'AdmissionPoolDemandStart')
-        line = 'AdmissionPoolDrillDecode(&pool->Drill, AdmissionPoolRefuseDrillValue(Context));'
+        line = 'AdmissionPoolRefuseDrillStart(Context, &pool->Drill);'
         self.assertIn(line, start)
         self.assertLess(start.index(line), start.index('Context->PoolDemand = pool;'))
-        self.assertEqual(source.count('AdmissionPoolDrillDecode('), 1)
+        self.assertNotIn('AdmissionPoolDrillDecode(', source)
+        self.assertEqual(source.count('AdmissionPoolDrillArmOnce(Drill, value,'), 1)
         reserve = function(source, 'AdmissionMemoryPoolReserveEx')
         self.assertIn('if (reserved || drilled || !AdmissionPoolPressureWaits(reason)) return reserved;',
                       reserve)
         self.assertLess(reserve.index('drilled ||'), reserve.index('AdmissionPoolPressureNextWait('))
+
+    def test_refuse_drill_value_is_consumed_before_it_is_armed(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Source-contract (wiring) test, not behavioural: the registry access is
+        Windows-only, so this pins the text of pool_windows.c; the
+        consume-then-arm order itself runs on the host in
+        render_pool_demand_test.c (test_refuse_drill_is_one_shot).
+        D1: a Wom1PoolRefuseDrill left in the device key re-armed at every
+        pool start and refused the next boot's first creations (DWM). The
+        value is one-shot: the only arming path is AdmissionPoolDrillArmOnce
+        with a clear callback that writes REG_DWORD 0 to the same value on the
+        same key handle and flushes the key; any failure arms nothing.
+        """
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        clear = function(source, 'AdmissionPoolRefuseDrillClear')
+        self.assertIn('RtlInitUnicodeString(&name, ADMISSION_POOL_REFUSE_DRILL_VALUE);', clear)
+        self.assertRegex(clear, r'return NT_SUCCESS\(ZwSetValueKey\(\(HANDLE\)Key, &name, 0u, '
+                                r'REG_DWORD,\s*&zero, \(ULONG\)sizeof\(zero\)\)\) &&\s*'
+                                r'NT_SUCCESS\(ZwFlushKey\(\(HANDLE\)Key\)\) \? 1 : 0;')
+        self.assertIn('ULONG zero = 0u;', clear)
+        reader = function(source, 'AdmissionPoolRefuseDrillStart')
+        self.assertIn('KEY_QUERY_VALUE | KEY_SET_VALUE', reader)
+        self.assertIn('AdmissionPoolReadDword(key, ADMISSION_POOL_REFUSE_DRILL_VALUE, &value)',
+                      reader)
+        self.assertIn('AdmissionPoolDrillArmOnce(Drill, value, AdmissionPoolRefuseDrillClear,',
+                      reader)
+        arm = reader.index('AdmissionPoolDrillArmOnce(Drill, value,')
+        self.assertLess(reader.index('AdmissionPoolReadDword('), arm)
+        self.assertLess(arm, reader.index('ZwClose(key);'))
+        # a key that cannot be opened for writing: nothing is armed
+        self.assertRegex(reader, r'KEY_QUERY_VALUE \| KEY_SET_VALUE, &key\)\)\) \{\s*'
+                                 r'AdmissionPoolDrillArmOnce\(Drill, 0u, NULL, NULL\);\s*return;')
+        self.assertEqual(source.count('L"Wom1PoolRefuseDrill"'), 1)
+        self.assertIn('receipt.DrillPending = AdmissionPoolDrillReceiptPending(&pool->Drill);',
+                      source)
 
     def test_pressure_wait_kill_switch_reaches_the_pool(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?

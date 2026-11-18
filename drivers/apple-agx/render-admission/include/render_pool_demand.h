@@ -214,7 +214,9 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   /* v17 diagnostic drill (Wom1PoolRefuseDrill): floor refusals the drill
    * forced (they are also in ReserveFailures, FloorRefusals and
    * RefusalCounts[low_memory], like real ones), and what is left of the
-   * drill in its registry encoding (0: off or used up). */
+   * drill in its registry encoding (0: off or used up); bit 32
+   * (ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED): a value was found at pool
+   * start but could not be cleared, so it was not armed. */
   unsigned long long DrillRefusals, DrillPending;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
@@ -523,7 +525,11 @@ void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
 /* R1 diagnostic drill, default off: REG_DWORD Wom1PoolRefuseDrill (device
  * key, read at pool start) makes the next reservations meet a floor refusal
  * regardless of memory, so the refusal paths and the emergency reserve can be
- * exercised on demand:
+ * exercised on demand. ONE-SHOT (D1): a non-zero value is written back as 0
+ * and the key flushed before the drill is armed, so it arms one pool start
+ * only (a value left in the key refused the next boot's first creations,
+ * DWM's); when that write-back fails nothing is armed and ClearFailed is set
+ * (receipt DrillPending bit 32). Encoding:
  *   bits 0-15   N: ordinary (unmarked) reservations to refuse;
  *   bits 16-23  M: must-complete reservations to refuse at the floor, so the
  *               reserve path runs (the reserve covers them when it can);
@@ -537,11 +543,25 @@ void AdmissionPoolLowSpanSample(ADMISSION_POOL_LOW_SPAN *Span, unsigned int Low,
 #define ADMISSION_POOL_DRILL_FLOOR 1u
 #define ADMISSION_POOL_DRILL_RESERVE_EMPTY 2u
 typedef struct _ADMISSION_POOL_DRILL {
-  unsigned int Ordinary, MustComplete, ReserveEmpty, Reserved;
+  /* ClearFailed: a non-zero value was read but could not be consumed. */
+  unsigned int Ordinary, MustComplete, ReserveEmpty, ClearFailed;
   /* Reservations the drill made fail (receipt DrillRefusals). */
   unsigned long long Refusals;
 } ADMISSION_POOL_DRILL;
+/* Pure decode of an already consumed value; AdmissionPoolDrillArmOnce is the
+ * only caller outside the tests. */
 void AdmissionPoolDrillDecode(ADMISSION_POOL_DRILL *Drill, unsigned int Value);
+/* D1, one pool start: Value is what the device key held. Zero: off, Clear is
+ * not called. Non-zero (undefined encodings included): Clear(Context) must
+ * first store 0 durably and return nonzero; only then is Value decoded. A
+ * Clear that fails, or none: nothing is armed, ClearFailed is set. */
+typedef int (*ADMISSION_POOL_DRILL_CLEAR)(void *Context);
+void AdmissionPoolDrillArmOnce(ADMISSION_POOL_DRILL *Drill, unsigned int Value,
+                               ADMISSION_POOL_DRILL_CLEAR Clear, void *Context);
+/* Receipt DrillPending: AdmissionPoolDrillPending in bits 0-31, and bit 32
+ * when the value could not be consumed (then bits 0-31 are 0). */
+#define ADMISSION_POOL_DRILL_PENDING_CLEAR_FAILED 0x100000000ULL
+unsigned long long AdmissionPoolDrillReceiptPending(const ADMISSION_POOL_DRILL *Drill);
 /* The drill for one new reservation: 0, or ADMISSION_POOL_DRILL_FLOOR,
  * with ADMISSION_POOL_DRILL_RESERVE_EMPTY for a must-complete one when bit
  * 31 was set. Uses up one count. Under the pool lock. */
