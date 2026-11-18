@@ -60,6 +60,41 @@ class CompilerSourceSelectionTests(unittest.TestCase):
             self.assertEqual(selected.read_bytes(), GUARD.replace(b"\n", b"\r\n") + b"\r\n")
             self.assertEqual(provenance["before_sha256"], hashlib.sha256(baseline.read_bytes()).hexdigest())
 
+    def test_runtime_objects_carry_embedded_codeview(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        EXP2733 A2: the native runtime objects were compiled without /Zi and
+        with no replacement, so they carried no CodeView and the PDB mapped a
+        crash in them to agx_compile.obj. The produced command line must embed
+        CodeView in each object (/Z7), never write a shared compile PDB (/Zi,
+        /Fd), and keep every optimisation flag of the pinned command."""
+        pinned = ["clang-cl.exe", "-Isrc/compiler", "/Iinclude", "/nologo", "/O2", "/Ob2",
+                  "/Oi", "/Gw", "/MD", "/Zi", "/DNDEBUG", "/Fdsrc/compiler/libagx.pdb",
+                  "/Fosrc/compiler/nir.c.obj", "/showIncludes", "/c", "../src/compiler/nir.c"]
+        entry = {"command": "pinned", "file": "../src/compiler/nir.c"}
+        original = self.closure.windows_argv
+        self.closure.windows_argv = lambda command: list(pinned)
+        temp = tempfile.TemporaryDirectory()
+        source = Path(temp.name) / "nir.c"
+        source.write_bytes(b"int x;\n")
+        try:
+            for architecture in ("arm64", "x86", "x64"):
+                with self.subTest(architecture=architecture):
+                    flags = self.closure.compiler_flags(entry, architecture)
+                    argv, _ = self.closure.compile_command(
+                        Path("clang-cl.exe"), flags, [Path("inc")], source, Path("nir.obj"))
+                    self.assertEqual(flags.count("/Z7"), 1)
+                    self.assertNotIn("/Zi", argv)
+                    self.assertFalse([a for a in map(str, argv) if a.startswith(("/Fd", "-Fd"))])
+                    for kept in ("/O2", "/Ob2", "/Oi", "/Gw", "/MD", "/DNDEBUG", "/Gy"):
+                        self.assertIn(kept, flags)
+            # a pinned command without /Zi still yields embedded CodeView
+            pinned.remove("/Zi")
+            self.assertEqual(self.closure.compiler_flags(entry, "arm64").count("/Z7"), 1)
+        finally:
+            self.closure.windows_argv = original
+            temp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

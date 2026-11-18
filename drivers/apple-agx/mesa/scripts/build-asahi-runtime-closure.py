@@ -101,9 +101,18 @@ def windows_argv(command):
 
 
 def compiler_flags(entry, architecture):
-    flags = [a for a in windows_argv(entry['command'])[1:]
+    # EXP2733 A2: the pinned /Zi (CodeView in a shared compile PDB named by
+    # /Fd) is dropped, and without a replacement the runtime objects carried
+    # no CodeView, so the linked PDB mapped a crash in them to agx_compile.obj.
+    # /Z7 embeds CodeView in each object instead; every optimisation flag is
+    # kept. Bench acceptance gate: the .text sections of the built DLLs must be
+    # byte-identical with and without /Z7 (a diff on the builder), otherwise
+    # this flag is reverted.
+    flags = ['/Z7' if a == '/Zi' else a for a in windows_argv(entry['command'])[1:]
              if not a.startswith(('-I', '/I', '/Fo', '/Fd'))
-             and a not in ('/c', '/showIncludes', '/Zi', entry['file'])]
+             and a not in ('/c', '/showIncludes', entry['file'])]
+    if '/Z7' not in flags:
+        flags.append('/Z7')
     flags += ['/DHAVE_FUNC_ATTRIBUTE_PACKED=1', '/Gy']
     target = {'arm64': 'aarch64-pc-windows-msvc', 'x86': 'i686-pc-windows-msvc'}.get(architecture)
     if target and not any(a.startswith('--target=') for a in flags):
