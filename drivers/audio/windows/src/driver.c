@@ -140,3 +140,43 @@ VOID AaD0Receipt(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Step, _In_ NTSTATUS Sta
     (VOID)WdfRegistryAssignULong(key, &vDevId, Ctx->DevId);
     WdfRegistryClose(key);
 }
+
+VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
+{
+    DECLARE_CONST_UNICODE_STRING(vTx, L"StreamRcptTx");
+    DECLARE_CONST_UNICODE_STRING(vRx, L"StreamRcptRx");
+    WDFKEY key;
+
+    if ((ULONG)Dir >= AA_RT_DIRS || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, Dir == AA_RT_RENDER ? &vTx : &vRx, REG_BINARY, sizeof(AA_STREAM_RECEIPT),
+                                 &Ctx->Strm[Dir].Rcpt);
+    WdfRegistryClose(key);
+}
+
+VOID AaStreamNote(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir, _In_ ULONG Step, _In_ NTSTATUS Status)
+{
+    AA_STREAM_RECEIPT *r;
+
+    if ((ULONG)Dir >= AA_RT_DIRS || Step >= AA_SS_COUNT)
+        return;
+    r = &Ctx->Strm[Dir].Rcpt;
+    r->Calls[Step]++;
+    r->Last[Step] = Status;
+    AaStreamReceiptWrite(Ctx, Dir); /* only at PASSIVE_LEVEL; counters still move above it */
+}
+
+VOID AaJackReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vJack, L"JackRcpt");
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &vJack, REG_BINARY, sizeof(AA_JACK_RECEIPT), &Ctx->JackRcpt);
+    WdfRegistryClose(key);
+}

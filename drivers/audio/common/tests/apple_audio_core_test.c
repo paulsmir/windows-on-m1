@@ -451,6 +451,34 @@ static void TestI2cErrorHandling(void)
     CHECK(AaI2cXferWrite(&b, 0x48, page, 2, &info) == AA_I2CR_BADARG);
 }
 
+
+/* EXP2739: the engine asks for PacketCount 1 (timer-driven) or 2 (event-driven); both must be laid out. */
+static void TestRtLayout(void)
+{
+    uint32_t n = 9, b = 9, off = 9;
+    const uint32_t win = 0x100000u; /* J313 window: 256 KiB slots */
+
+    /* count 2: unchanged, own buffers */
+    CHECK(AaRtChunkBytes(2u, 3840u, 8u, win, &n) == 3840u && n == 2u);
+    AaRtDescriptor(2u, 1u, 3840u, 3840u, &b, &off);
+    CHECK(b == 1u && off == 0u);
+    /* count 1, 10 ms at 48 kHz: one buffer, two halves of 240 frames */
+    CHECK(AaRtChunkBytes(1u, 3840u, 8u, win, &n) == 1920u && n == 1u);
+    AaRtDescriptor(1u, 0u, 3840u, 1920u, &b, &off);
+    CHECK(b == 0u && off == 0u);
+    AaRtDescriptor(1u, 1u, 3840u, 1920u, &b, &off);
+    CHECK(b == 0u && off == 1920u);
+    /* count 1, 10 ms at 44.1 kHz (441 frames, odd): whole buffer twice */
+    CHECK(AaRtChunkBytes(1u, 3528u, 8u, win, &n) == 3528u && n == 1u);
+    AaRtDescriptor(1u, 1u, 3528u, 3528u, &b, &off);
+    CHECK(b == 0u && off == 0u);
+    /* invalid counts and packets */
+    CHECK(AaRtChunkBytes(0u, 3840u, 8u, win, &n) == 0u && n == 0u);
+    CHECK(AaRtChunkBytes(3u, 3840u, 8u, win, &n) == 0u && n == 0u);
+    CHECK(AaRtChunkBytes(1u, 3841u, 8u, win, &n) == 0u);
+    CHECK(AaRtChunkBytes(1u, 0x40008u, 8u, win, &n) == 0u); /* above the 256 KiB slot */
+}
+
 static void TestI2c(void)
 {
     uint32_t w[8];
@@ -1473,6 +1501,7 @@ int main(void)
     TestDart();
     TestAdmac();
     TestI2c();
+    TestRtLayout();
     TestI2cErrorHandling();
     TestTasCaps();
     TestProtection();

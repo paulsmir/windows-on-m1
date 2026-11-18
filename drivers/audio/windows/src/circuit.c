@@ -59,6 +59,8 @@ static AA_STREAM_STATE *StrmOf(ACXSTREAM Stream)
     return &sc->Dev->Strm[sc->Dir];
 }
 
+static VOID Snap(ACXSTREAM Stream, ULONGLONG *Completed, ULONGLONG *Qpc);
+
 typedef struct _AA_JACK_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
 } AA_JACK_CONTEXT, *PAA_JACK_CONTEXT;
@@ -302,11 +304,23 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     UNREFERENCED_PARAMETER(SignalProcessingMode);
     UNREFERENCED_PARAMETER(VarArguments);
 
+    /* Receipt: the format ACX hands us (EXP2739). */
+    {
+        AA_STREAM_RECEIPT *r = &dev->Strm[dir].Rcpt;
+        r->Rate = rate;
+        r->Channels = (ULONG)AcxDataFormatGetChannelsCount(Format);
+        r->BitsPerSample = (ULONG)AcxDataFormatGetBitsPerSample(Format);
+        r->ValidBits = (ULONG)AcxDataFormatGetValidBitsPerSample(Format);
+        r->BlockAlign = (ULONG)AcxDataFormatGetBlockAlign(Format);
+        r->SubFormat = AcxDataFormatGetSubFormat(Format);
+    }
     /* One ACXSTREAM per direction until the previous one is deleted (model ownership). */
     id = dev->Strm[dir].NextId;
     status = AaModelSubmit(dev, AA_ME_CREATE, dir, id);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AaStreamNote(dev, dir, AA_SS_CREATE, status);
         return status;
+    }
 
     ACX_STREAM_CALLBACKS_INIT(&sc);
     sc.EvtAcxStreamPrepareHardware = AaEvtStreamPrepareHardware;
@@ -337,6 +351,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
      * not EvtDestroyCallback); ReleaseHardware does not end the ownership. */
     attr.EvtCleanupCallback = AaEvtStreamCleanup;
     status = AcxRtStreamCreate(Device, Circuit, &attr, &StreamInit, &stream);
+    AaStreamNote(dev, dir, AA_SS_RTCREATE, status);
     if (!NT_SUCCESS(status))
         goto undo;
     AaGetStreamContext(stream)->Dev = dev;
@@ -349,9 +364,11 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     WdfSpinLockAcquire(dev->StreamLock);
     dev->Strm[dir].Stream = stream;
     WdfSpinLockRelease(dev->StreamLock);
+    AaStreamNote(dev, dir, AA_SS_CREATE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 undo:
     (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, dir, id); /* give the slot back */
+    AaStreamNote(dev, dir, AA_SS_CREATE, status);
     return status;
 }
 
@@ -384,11 +401,14 @@ NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
     NTSTATUS status = STATUS_SUCCESS;
     ULONG i;
 
+    /* One driver buffer per ACX packet (AaRtChunkBytes): 2 for event-driven, 1 for timer-driven (EXP2739). */
+    if (st->AcxPackets != 1u && st->AcxPackets != AA_RT_PACKETS)
+        return STATUS_INVALID_PARAMETER;
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ACX_RTPACKET) * AA_RT_PACKETS, AA_POOL_TAG);
     if (!packets)
         return STATUS_INSUFFICIENT_RESOURCES;
     st->RtArray = packets;
-    for (i = 0; i < AA_RT_PACKETS && NT_SUCCESS(status); i++) {
+    for (i = 0; i < st->AcxPackets && NT_SUCCESS(status); i++) {
         AA_RT_BUFFER *b = &st->Packets[i];
         status = AaDmaAllocate(Ctx, st->PacketBytes, b);
         if (!NT_SUCCESS(status))
@@ -417,17 +437,33 @@ static NTSTATUS AaEvtAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount, ULON
     AA_STREAM_STATE *st = StrmOf(Stream);
     NTSTATUS status;
 
-    if (PacketCount != AA_RT_PACKETS || !AaRtPacketValid(PacketSize, AA_FRAME_BYTES, sc->Dev->Machine->dma_window_bytes))
+    ULONG buffers = 0, chunk;
+
+    /* MS Learn EVT_ACX_STREAM_ALLOCATE_RTPACKETS: PacketCount 1 (timer-driven) or 2 (event-driven).  0.1.12.5
+     * accepted only 2 (EXP2739: 55 stream creates, none reached allocation). */
+    st->Rcpt.AcxPackets = PacketCount;
+    st->Rcpt.PacketSize = PacketSize;
+    chunk = AaRtChunkBytes(PacketCount, PacketSize, AA_FRAME_BYTES, sc->Dev->Machine->dma_window_bytes, &buffers);
+    st->Rcpt.ChunkBytes = chunk;
+    if (!chunk) {
+        AaStreamNote(sc->Dev, sc->Dir, AA_SS_ALLOC, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
-    if (st->RtArray || st->Packets[0].Raw || st->Packets[1].Raw)
+    }
+    if (st->RtArray || st->Packets[0].Raw || st->Packets[1].Raw) {
+        AaStreamNote(sc->Dev, sc->Dir, AA_SS_ALLOC, STATUS_DEVICE_BUSY);
         return STATUS_DEVICE_BUSY; /* the model refuses too; keeps PacketBytes untouched */
+    }
     st->PacketBytes = PacketSize;
+    st->AcxPackets = PacketCount;
+    st->ChunkBytes = chunk;
     status = AaModelSubmit(sc->Dev, AA_ME_ALLOC, sc->Dir, sc->Id);
     if (!NT_SUCCESS(status)) {
         (VOID)AaModelSubmit(sc->Dev, AA_ME_FREE, sc->Dir, sc->Id); /* undo: unmap + free */
+        AaStreamNote(sc->Dev, sc->Dir, AA_SS_ALLOC, status);
         return status;
     }
     *Packets = (PACX_RTPACKET)st->RtArray;
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_ALLOC, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -440,6 +476,7 @@ static VOID AaEvtFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packets, ULONG Pa
     UNREFERENCED_PARAMETER(Packets);
     UNREFERENCED_PARAMETER(PacketCount);
     (VOID)AaModelSubmit(sc->Dev, AA_ME_FREE, sc->Dir, sc->Id);
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_FREE, STATUS_SUCCESS);
 }
 
 /*
@@ -463,6 +500,7 @@ static VOID AaEvtStreamCleanup(WDFOBJECT Object)
     if (st->Stream == (ACXSTREAM)Object)
         st->Stream = NULL;
     WdfSpinLockRelease(dev->StreamLock);
+    AaStreamNote(dev, sc->Dir, AA_SS_CLEANUP, STATUS_SUCCESS); /* written only at PASSIVE_LEVEL */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, sc->Dir, sc->Id);
     } else {
@@ -496,35 +534,48 @@ VOID AaCleanupWork(_In_ WDFWORKITEM WorkItem)
 static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    return AaModelSubmit(sc->Dev, AA_ME_PREPARE, sc->Dir, sc->Id);
+    NTSTATUS status = AaModelSubmit(sc->Dev, AA_ME_PREPARE, sc->Dir, sc->Id);
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_PREPARE, status);
+    return status;
 }
 
 static NTSTATUS AaEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
     (VOID)AaModelSubmit(sc->Dev, AA_ME_RELEASE, sc->Dir, sc->Id);
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_RELEASE, STATUS_SUCCESS);
     return STATUS_SUCCESS; /* the slot stays owned until AaEvtStreamCleanup */
 }
 
 static NTSTATUS AaEvtStreamRun(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
-    return AaModelSubmit(sc->Dev, AA_ME_RUN, sc->Dir, sc->Id); /* idempotent; starts with IRQ + mapped DMA */
+    NTSTATUS status = AaModelSubmit(sc->Dev, AA_ME_RUN, sc->Dir, sc->Id); /* idempotent; starts with IRQ + mapped DMA */
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_RUN, status);
+    return status;
 }
 
 static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+    AA_STREAM_STATE *st = StrmOf(Stream);
+    ULONGLONG done, qpc;
+
     (VOID)AaModelSubmit(sc->Dev, AA_ME_PAUSE, sc->Dir, sc->Id);
+    Snap(Stream, &done, &qpc);
+    st->Rcpt.CompletedAtPause = done;
+    st->Rcpt.AdmacErrors = st->AdmacErrors;
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_PAUSE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AaEvtGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize, ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
+    PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
     /* The FIFO limit programmed by AaAdmacPlanChannelSetup (same derivation). */
     *FifoSize = AaAdmacFifoBytes(AA_HP_CONTAINER_BYTES);
     *Delay = 0;
+    AaStreamNote(sc->Dev, sc->Dir, AA_SS_HWLAT, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -554,8 +605,11 @@ static NTSTATUS AaEvtGetCurrentPacket(ACXSTREAM Stream, PULONG CurrentPacket)
 {
     ULONGLONG done, qpc;
 
+    AA_STREAM_STATE *st = StrmOf(Stream);
+    ULONG per = (st->ChunkBytes && st->ChunkBytes < st->PacketBytes) ? st->PacketBytes / st->ChunkBytes : 1u;
+
     Snap(Stream, &done, &qpc);
-    *CurrentPacket = (ULONG)done; /* the packet the DMA is working on */
+    *CurrentPacket = (ULONG)(done / per); /* ACX packets: one packet may be two DMA chunks (timer-driven) */
     return STATUS_SUCCESS;
 }
 
@@ -566,7 +620,7 @@ static NTSTATUS AaEvtGetPresentationPosition(ACXSTREAM Stream, PULONGLONG Positi
 
     Snap(Stream, &done, &qpc);
     /* Frames of the ACX packet size, not of the 16 KiB-rounded buffer. */
-    *PositionInBlocks = AaRtPositionFrames(done, StrmOf(Stream)->PacketBytes, AA_FRAME_BYTES);
+    *PositionInBlocks = AaRtPositionFrames(done, StrmOf(Stream)->ChunkBytes, AA_FRAME_BYTES); /* DMA chunks completed */
     *QpcPosition = qpc;
     return STATUS_SUCCESS;
 }
@@ -579,9 +633,12 @@ static NTSTATUS AaEvtGetCapturePacket(ACXSTREAM Stream, PULONG LastCapturePacket
     LARGE_INTEGER freq;
     uint32_t last;
 
+    AA_STREAM_STATE *st = StrmOf(Stream);
+    ULONG per = (st->ChunkBytes && st->ChunkBytes < st->PacketBytes) ? st->PacketBytes / st->ChunkBytes : 1u;
+
     Snap(Stream, &done, &qpc);
     *MoreData = FALSE;
-    if (AaRtLastCapturePacket(done, &last))
+    if (AaRtLastCapturePacket(done / per, &last)) /* ACX packets, not DMA chunks */
         return STATUS_DEVICE_NOT_READY; /* nothing captured yet */
     (VOID)KeQueryPerformanceCounter(&freq);
     *LastCapturePacket = last;

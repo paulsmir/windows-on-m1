@@ -291,6 +291,20 @@ enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1 };
 /* Validates an ACX packet size: non-zero, whole frames, 4-byte multiple,
  * fits one IOVA slot of a window split into AA_RT_DIRS*AA_RT_RING_PACKETS. */
 int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes);
+/*
+ * ACX RT packet layout (EXP2739: the engine asked for one packet and 0.1.12.5 refused it).  MS Learn
+ * EVT_ACX_STREAM_ALLOCATE_RTPACKETS: PacketCount 1 (timer-driven) or 2 (event-driven); a single packet is one
+ * page-aligned buffer at offset 0.  The ADMAC ring always has AA_RT_RING_PACKETS descriptors:
+ *   - count 2: descriptor i = ACX packet i (own buffer, offset 0), length packet_bytes;
+ *   - count 1: both descriptors in the one buffer: halves (offset 0 and packet/2) when the half is a whole number
+ *     of frames and 4-byte aligned, else the whole buffer twice (offset 0).
+ * Returns the descriptor length (0 = invalid count or packet), and the number of driver buffers in *buffers.
+ */
+uint32_t AaRtChunkBytes(uint32_t count, uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes,
+                        uint32_t *buffers);
+/* Buffer index and byte offset of ring descriptor `ring` (0..AA_RT_RING_PACKETS-1). */
+void AaRtDescriptor(uint32_t count, uint32_t ring, uint32_t packet_bytes, uint32_t chunk_bytes, uint32_t *buffer,
+                    uint32_t *offset);
 /* IOVA slot size for a window (window / (dirs * packets)), 16 KiB multiple or 0. */
 uint32_t AaRtSlotBytes(uint32_t window_bytes);
 /* IOVA offset (from the window base) for a direction's packet. */
