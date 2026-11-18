@@ -258,6 +258,27 @@ nothing prevents it either.
 | Host tests first | page semantics (late RENEW → REVOKED), lease expiry, SERDES-off drop, no GPIO path to pin 181 | the existing m1n1 host-test harness |
 | Launch-contract budget (EXP2668) | every `hv_map_hook` (guard page, AP GPIO filter) is one stage-2 operation in the 64-slot launch-contract record; the bench base already uses 61 at checkpoint 2, so P2 needs the integration line's budget (or a contract schema change) first; the replay test in `hv_apple_audio_test.c` covers it | `hv_stage2_state.c`, `hv_launch_j313.c` |
 
+### 4.7 As built (2026-11-18, m1n1 branch audio/p2-sdz-guard d2527e4d tests RED, ee1192b8 GREEN; offline)
+- Page at IPA 0x300020000 (4 KiB; the first free 64 KiB slot of the synthetic EL2 window after the AGX broker 0x300000000
+  and ANS 0x300010000); one stage-2 hook declared for the launch-contract v2 audio owner budget
+  (`HV_APPLE_AUDIO_GUARD_STAGE2_HOOKS`), not fitted into v1. Flag `APPLE_AUDIO_SDZ_RELEASE` (default off, requires
+  PLATFORM): without it no object, hook or mapping.
+- Registers: 0x00 ID 'SDZG'; 0x04 CTRL (0 DROP, 1 RELEASE, 2 RENEW); 0x08 LEASE_MS 1..250; 0x0c STATUS (state, reason,
+  last revoke reason, last result, revoke count, generation); 0x10 VERSION 1; 0x14 GENERATION; 0x18 REVOKES;
+  0x1c REFUSALS. States LOW / GRANTED / DENIED / REVOKED; DENIED and REVOKED are left only by DROP.
+- Grant only from LOW with: the flag, the A1 plan clean, the SDZ hold armed, a tick cadence meeting P <= 50 ms, no
+  PSCI reset/off latched, a valid lease. Expiry checked every HV tick; speaker TX SERDES (MCA cluster 1 TXA) read every
+  10 ms while GRANTED. The PSCI hook latches before its SDZ write; a raise re-checks the latch after its write.
+- Deviations from 4.1-4.6: (1) version is its own register; (2) the link-off drop arms only after the TX SERDES ran in
+  the current grant (SDZ_RELEASE precedes FSM_START and the driver enables the SERDES only at TxRun; until then the lease
+  bounds the grant); (3) protocol errors (RELEASE while GRANTED, RENEW without a grant) revoke; (4) no page without the
+  flag (4.2 said DENIED: the m1n1 line chose no mapping at all).
+- **Open, safety (before B3/S1):** while the host holds the HV in the proxy, HV ticks stop, so lease expiry and the
+  SERDES check do not run while a cyclic ADMAC ring keeps playing. Proposal: drop SDZ on entry to the proxy
+  (hv_exc_proxy) when GRANTED. Owner: the m1n1 line.
+- Also open: the cost of the SERDES read and what a gated MCA cluster returns (all-ones is treated as off) - measured
+  at B3; the guard tick runs on the interruptible CPU's tick (>= 25 Hz in every runtime profile to be confirmed).
+
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |
@@ -269,6 +290,13 @@ nothing prevents it either.
 | P4 | Cold-boot marker (volatile registry key). Until it exists, every start is warm: coil at its limit, the conservative case. | AppleAudio | none (it only restricts) |
 
 ## 5a. P1 proposal: I2C1 for the left amplifier (later step, after headphones pass)
+
+**As built (2026-11-18, offline):** m1n1 audio/p1-i2c1 e6ea8915 (RED) / 95b39ba7 (GREEN): flag `APPLE_AUDIO_AMP_BUS`
+(default off, requires PLATFORM) appends ONE action, power `/arm-io/i2c1` (no map, no route; plan 10 -> 11 actions);
+fact check (i2c1 reg[0] 0x235014000 + 0x4000, exactly one child, the left amp at 0x31 from its `reg`) refuses with
+HV_AUDIO_FAIL_AMP_I2C_ADT = 10 in `plan.amp_bus_refused`, which drops only that action. Contract role `amp_i2c`
+(optional, 56b4768c1), AmpBus ACPI variant, driver tolerance (cb8b79706), A0 rev 6 (01ae44b88). The "map I2C1" action
+and "two new plan indices" below are superseded by this.
 
 - **Timing:** its own step, with its own Mu candidate and m1n1 commit. No build before H2 passes.
 - **What the A1 plan adds** (same rules as today's I2C3 entry):

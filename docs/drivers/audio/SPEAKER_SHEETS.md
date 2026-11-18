@@ -134,7 +134,7 @@ Architect decision 2026-11-18:
   3. Normal guest use for 10 minutes, unattended: keyboard and trackpad typing through the bench's synthetic input, Wi-Fi traffic, one headphone tone with ForceJackPlugged (empty jack), then sleep/wake is NOT exercised.
   4. Read the filter counters (the HV line or the proxy command `<...>`) at the start, after each use and at the end.
 - **Expected (pass):**
-  - A0: i2c1 base 0x2_3501_4000 with the contract size; exactly one child that the guest is meant to drive, at 0x31; pins 199/201 in the peripheral (I2C) function; pin 181 output, data 0 (SDZ held).
+  - A0 (`tools/audio_a0_inventory.py`, 01ae44b88; dry run on the EXP2417 ADT: A0_MISMATCHES 0): i2c1 reg[0] 0x2_3501_4000 + 0x4000, exactly one child at 0x31 (the left amp), pins 199/201 named by gpio-iic and in the I2C function (PERIPH 1); `A0_MISMATCHES 0`. The words of 181/195/106/152 are recorded, not judged (A0 runs at `Running proxy`, before the HV plan drives SDZ); after launch the A1 line logs the SDZ word (output, data 0).
   - Counters: guest accesses only to pin 195 (reads plus the reset-pulse writes at AppleInput start) and nothing else; no access to the IRQ registers (+0x800...). Keyboard, Wi-Fi and the tone work as before.
 - **Failure:**
   - any other child on i2c1, or pins 199/201 not in the I2C function: stop P1 for review;
@@ -149,7 +149,7 @@ Architect decision 2026-11-18:
 - **Variable (one image change against B1):**
   - m1n1 = the v2 audio image + `APPLE_AUDIO_AMP_BUS=1` (P1: power i2c1, fact check) + the P2 guard page built in **without** `APPLE_AUDIO_SDZ_RELEASE` (the page answers, cannot grant) + R3 in **deny** mode (pin 181 not writable from the guest; only 195 passes);
   - Mu with the I2C1 range and the guard page in AUDI `_CRS` (`<MUAUD005>`);
-  - AppleAudio unchanged (it maps the new ranges and never touches them).
+  - AppleAudio **rebuilt** with the optional-range tolerance (cb8b79706 + the sdz_guard role): the installed 0.1.12.10 refuses any seventh `_CRS` range with STATUS_DEVICE_CONFIGURATION_ERROR (Code 10, headphones lost), so it must never meet this Mu. The rebuilt driver accepts the 6 required ranges plus any subset of {amp_i2c, sdz_guard} with exact base/size, maps them and never touches them. Its headphone behaviour equals the driver of the day (diff reviewed); the Mu variant is the generated `SpeakerPrereq` ASL.
   - Bundling note: P1, P2 and R3 change together here by design, because none can raise SDZ in this image. A new failure is attributed from the A1 line, the guard STATUS and the filter counters, not by isolation.
 - **Expected (pass):**
   - the A1 line lists `power i2c1` with failed_mask 0 and refusal 0;
