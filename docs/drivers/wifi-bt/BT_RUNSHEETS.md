@@ -1684,3 +1684,8 @@ Full text: `bt-refused-counter-full-host-tier.md` in the shared notes folder.
   - periodic advertising / sync, CSB / sync train, CTE, isochronous;
   - SCO/eSCO (separate audio decision).
 - **Checkpoint:** one persistent boot at tier 4.  The advertising commands complete with status 0, no stack reset, no BthMini error, Wi-Fi counters unchanged.  The Mac's 30 s BLE scan counts Microsoft-ID advertisers before and after.
+
+**Closure (bench raw reads, EXP2716):**
+- **No driver defect.**  `PolicyRefused00..03` = 0x00022006 / 0x00032008 / 0x0005200A / 0x00010C1A, Distinct 4, Total 11.  The "all 0" came from the bench's filtered reader.
+- `ScanEnableReq` 0/1/2/3 = 1/0/1/1: page scan (2) is admitted, so a bonded classic device can page the host; discoverable (3) is refused.
+- **Correction:** Windows retries advertising repeatedly over time (200A ×5 so far), not once.
