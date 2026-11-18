@@ -68,7 +68,8 @@ foreach ($n in 'StreamRcptTx', 'StreamRcptRx') {
             ' allocStatus=0x' + [BitConverter]::ToUInt32($b, 200).ToString('x8') + ' flags=0x' + [BitConverter]::ToUInt32($b, 204).ToString('x')
     }
 }
-# 0.1.12.10 position / DMA timing receipt (AA_POS_RECEIPT, 1252 bytes): 25 ULONGs (Version Queries ZeroAdvance
+# 0.1.12.10 position / DMA timing receipt (AA_POS_RECEIPT, 1252 bytes; v2 0.1.12.11 1280 bytes adds StaleFullChunks,
+# StaleFullLastCompletion, FirstZeroAdvanceUs, LastZeroAdvanceUs, ChunkWhileRunning, ChunkLastUs, LivePublishes at 1252): 25 ULONGs (Version Queries ZeroAdvance
 # MaxStepFrames MaxGapUs PathCount[5] Rejects Back Disabled Completions MinIntervalUs MaxIntervalUs MaxIsrToDpcUs
 # MultiPerDpc CurSec StaleChunks StaleProbes ZeroEqualProbes StaleLastBitmap StaleLastCompletion RingNext),
 # PerSec USHORT[64] at 100, Ring[64] x 16 bytes at 228 (TUs Frames Residue Completed:u16 Ring:u8 Path:u8).
@@ -96,6 +97,11 @@ foreach ($n in 'PosRcptTx', 'PosRcptRx') {
         $rows += ('    t=' + $t + 'us dt=' + $dt + ' frames=' + $f + ' d=' + $df + ' res=' + $r + ' done=' + $c +
                   ' ring=0x' + $rg.ToString('x2') + ' ' + $(if ($pa -lt 5) { $paths[$pa] } else { $pa }))
         $prevT = $t; $prevF = $f
+    }
+    if ($b.Length -ge 1280) {
+        $v = 0..6 | ForEach-Object { [BitConverter]::ToUInt32($b, 1252 + 4 * $_) }
+        '  v2 staleFull=' + $v[0] + ' (lastAt=' + $v[1] + ') zeroAdvance first/last us=' + $v[2] + '/' + $v[3] +
+            ' chunkWhileRunning=' + $v[4] + ' chunkLastUs=' + $v[5] + ' livePublishes=' + $v[6]
     }
     '  last ' + $cnt + ' queries:'
     $rows
