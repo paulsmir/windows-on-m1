@@ -1,36 +1,41 @@
 /*
  * Guest side of m1n1's speaker SDZ guard page (P2, docs/drivers/audio/SPEAKER_STAGE3.md section 4,
- * page layout 3 of m1n1 hv_apple_audio_guard.h).  Pure: the page is reached through injected
- * 32-bit accessors and a clock, so the protocol is host-tested against a fake page and against
- * m1n1's own guard state machine.
+ * page layout 4 / protocol v4 of m1n1 hv_apple_audio_guard.h).  Pure: the page is reached through
+ * injected 32-bit accessors and a clock, so the protocol is host-tested against a fake page and
+ * against m1n1's own guard state machine.
  *
- * Access rules (m1n1 layout 3):
- *   - aligned 32-bit accesses only; LEASE_MS is written, then read back, before CTRL (a 64-bit
- *     store at 0x04 would be split by the hypervisor into CTRL then LEASE_MS: the command would
- *     run with the old lease, so this module never issues one);
- *   - a dropped page access reads 0xffffffff, and no register can legitimately read all ones:
- *     any all-ones read = "page lost", latched for the device's lifetime (fail closed);
- *   - RELEASE only from LOW; DENIED and REVOKED are left only by DROP; after a DROP, SDZ stays
- *     low at least HV_SDZG_MIN_LOW_MS (10 ms) before a grant, and after a quiesce a guard tick
- *     must run first (INHIBITED).  The guest cannot see ticks: it waits 10 ms after its own DROP,
- *     and treats INHIBITED / TICK_STALE / LOW_TIME as "retry later".
+ * Access rules (layout 4):
+ *   - aligned 32-bit accesses only; ONE CTRL write per command carries opcode, lease and a 16-bit
+ *     sequence (SDZP_CTRL); RESULT is read right after it and must echo that sequence.  A RESULT
+ *     with another sequence means the command was lost or another writer acted in between: the
+ *     page is no longer this driver's alone ("lost command / foreign writer", HARD, counted);
+ *   - a dropped page access reads 0xffffffff and no register can hold it: any all-ones read =
+ *     "page lost", latched for the device's lifetime (fail closed);
+ *   - RESULT carries the full reason (no saturation, no second read);
+ *   - RELEASE only from LOW; DENIED and REVOKED are left only by DROP.  m1n1 grants only after SDZ
+ *     has been low 10 ms since it was last HIGH; this driver therefore waits 10 ms after a DROP that
+ *     ended a grant (its own, or one m1n1 revoked), not after a DROP from DENIED.  After a quiesce a
+ *     guard tick must run first (INHIBITED); liveness is an executed guard tick.  The guest cannot
+ *     see either: INHIBITED / TICK_STALE / LOW_TIME are "retry later";
  *   - GENERATION is recorded at a grant; a different value at RENEW = a grant this driver did not
- *     make (a revoke and a re-grant in between): a protection fault.
+ *     make (a revoke and a re-grant in between): a protection fault;
+ *   - no read has a side effect; CLEAR_MAX (the since-clear maxima) is a command, never automatic.
  *
  * What the supervisor does with each outcome (SdzpClassify, speaker_supervisor.c SsActionDone):
  *   OK       the command took effect;
  *   RETRY    INHIBITED, TICK_STALE, LOW_TIME, or a local deferral: speaker stays muted, the
- *            page is DROPped at once, a new RELEASE after max(10 ms past that DROP, backoff);
- *   REVOKED  EXPIRED, LATE_RENEW, LINK_OFF, QUIESCE: m1n1 has SDZ low; the model loses SDZ
+ *            page is DROPped at once, a new RELEASE after the backoff (and 10 ms after a high);
+ *   REVOKE   EXPIRED, LATE_RENEW, LINK_OFF, QUIESCE: m1n1 has SDZ low; the model loses SDZ
  *            (SDZ_LOST: amps unpowered, evidence gone = locked), the page is DROPped, and the
  *            normal ramp (RELEASE, floor first, ACTIVE, fresh sense, open) runs again after
  *            the backoff;
  *   FAULT    generation changed under a live lease: protection FAULT (latched until the next
  *            PrepareHardware), the model drops SDZ;
- *   HARD     NOT_BUILT, PLATFORM, NOT_ARMED, RESET, LEASE, CADENCE, PROTOCOL, CPUS, FILTER,
- *            AMP_BUS, any unknown code, a page that is absent, has the wrong ID/layout or was
- *            lost: no further RELEASE for the device's lifetime (refused locally, counted in the
- *            receipt).  DROP is never refused locally.
+ *   HARD     NOT_BUILT, PLATFORM, NOT_ARMED, LATCHED (a terminal quiesce: only a re-init clears
+ *            it), LEASE, CADENCE, PROTOCOL, CPUS, FILTER, AMP_BUS, any unknown code or result, a
+ *            page that is absent, has the wrong ID/layout, was lost, or answered with a foreign
+ *            sequence: no further RELEASE for the device's lifetime (refused locally, counted in
+ *            the receipt).  DROP is never refused locally.
  */
 #pragma once
 
@@ -40,13 +45,13 @@
 extern "C" {
 #endif
 
-/* Page layout 3 (m1n1 hv_apple_audio_guard.h; checked against it by the host test). */
+/* Page layout 4 (m1n1 hv_apple_audio_guard.h; checked against it by the host test). */
 #define SDZP_ID_VALUE 0x475a4453u /* 'S' 'D' 'Z' 'G' */
-#define SDZP_LAYOUT 3u
+#define SDZP_LAYOUT 4u
 #define SDZP_DROPPED 0xffffffffu
 #define SDZP_REG_ID 0x00u
 #define SDZP_REG_CTRL 0x04u
-#define SDZP_REG_LEASE_MS 0x08u
+#define SDZP_REG_LEASE_MS 0x08u /* RO: lease of the last RELEASE / RENEW */
 #define SDZP_REG_STATUS 0x0cu
 #define SDZP_REG_VERSION 0x10u
 #define SDZP_REG_GENERATION 0x14u
@@ -55,39 +60,77 @@ extern "C" {
 #define SDZP_REG_LAST_QUIESCE 0x20u
 #define SDZP_REG_TICK_GAP_MAX_US 0x24u
 #define SDZP_REG_TICK_GAPS_LONG 0x28u
-#define SDZP_REG_REASONS 0x2cu
+#define SDZP_REG_RESULT 0x2cu
 #define SDZP_REG_TICK_GAP_MAX_COVERED_US 0x30u
 #define SDZP_REG_TICK_GAPS_LONG_COVERED 0x34u
-#define SDZP_REG_TICK_GAP_MAX_READ_US 0x38u /* the read clears it (since-read maximum) */
+#define SDZP_REG_TICK_GAP_MAX_READ_US 0x38u /* since the last CLEAR_MAX */
 #define SDZP_REG_TICK_SKIPS 0x3cu
 #define SDZP_REG_QUIESCE_REVOKES(r) ((r) < 8u ? 0x40u + 4u * (r) : 0x80u + 4u * ((r) - 8u))
 #define SDZP_REG_QUIESCE_IDLE(r) ((r) < 8u ? 0x60u + 4u * (r) : 0xa0u + 4u * ((r) - 8u))
 #define SDZP_REG_ACCESS_TIMEOUTS 0xc0u
 #define SDZP_REG_GPIO_VIOLATIONS 0xc4u
 #define SDZP_REG_LINK_FAULTS 0xc8u
-#define SDZP_REG_LIVE 0xccu
+#define SDZP_REG_FACTS 0xccu
 #define SDZP_REG_INHIBITS_CLEARED 0xd0u
+#define SDZP_REG_DENIALS 0xd4u
+#define SDZP_REG_REASONS 0xd8u
+#define SDZP_REG_LONG_GAPS_SEEN 0xdcu
 #define SDZP_REG_POLL_GAP_MAX_US(c) (0x100u + 4u * (c))
+#define SDZP_REG_POLL_GAP_MAX_READ_US(c) (0x140u + 4u * (c))
+#define SDZP_REG_POLL_GAP_MAX_COVERED_US(c) (0x180u + 4u * (c))
+#define SDZP_REG_DENY(r) (0x1c0u + 4u * (r))
+#define SDZP_REG_LONG_GAP(i) (0x240u + 12u * (i))
 #define SDZP_PAGE_BYTES 0x1000u
 
 #define SDZP_CTRL_DROP 0u
 #define SDZP_CTRL_RELEASE 1u
 #define SDZP_CTRL_RENEW 2u
+#define SDZP_CTRL_CLEAR_MAX 3u
+/* [3:0] opcode, [11:4] lease ms, [27:12] sequence, [31:28] zero */
+#define SDZP_CTRL(op, lease, seq) \
+    (((uint32_t)(op) & 0xfu) | (((uint32_t)(lease) & 0xffu) << 4) | (((uint32_t)(seq) & 0xffffu) << 12))
+#define SDZP_RESULT_SEQ(r) ((uint32_t)(r) & 0xffffu)
+#define SDZP_RESULT_CODE(r) (((uint32_t)(r) >> 16) & 0xffu)
+#define SDZP_RESULT_REASON(r) (((uint32_t)(r) >> 24) & 0xffu)
+
+enum sdzp_result {
+    SDZP_RES_OK = 0,
+    SDZP_RES_DENIED = 1,
+    SDZP_RES_REVOKED = 2,
+    SDZP_RES_REFUSED_STATE = 3,
+    SDZP_RES_BAD_OPCODE = 4,
+    SDZP_RES_BAD_LEASE = 5
+};
+
+/* FACTS (0xcc) */
+#define SDZP_FACT_RELEASE_LEVEL 0x1u /* 0 = level GUARD: every RELEASE is DENIED(NOT_BUILT) */
+#define SDZP_FACT_PLATFORM 0x2u
+#define SDZP_FACT_ARMED 0x4u
+#define SDZP_FACT_CADENCE 0x8u
+#define SDZP_FACT_AMP_BUS_OK 0x10u
+#define SDZP_FACT_FILTER_DENY 0x20u
+#define SDZP_FACT_LATCHED 0x40u
+#define SDZP_FACT_INHIBITED 0x80u
+#define SDZP_FACT_ALIVE 0x100u
+#define SDZP_FACT_LOW_OK 0x200u
+#define SDZP_FACT_CPUS_OK 0x400u
 
 #define SDZP_LEASE_MS_MIN 1u
 #define SDZP_LEASE_MS_MAX 250u
-#define SDZP_QUIESCE_REASONS 13u
+#define SDZP_QUIESCE_REASONS 14u
 #define SDZP_CPUS 16u
+#define SDZP_DENY_SLOTS 32u
+#define SDZP_LONG_GAP_SLOTS 8u
 
 enum sdzp_state { SDZP_LOW = 0, SDZP_GRANTED = 1, SDZP_DENIED = 2, SDZP_REVOKED = 3 };
 
-/* m1n1's reason codes (STATUS [7:4] up to 14, REASONS [7:0] full). */
+/* m1n1's reason codes (RESULT [31:24] full code). */
 enum sdzp_reason {
     SDZP_R_NONE = 0,
     SDZP_R_NOT_BUILT = 1,
     SDZP_R_PLATFORM = 2,
     SDZP_R_NOT_ARMED = 3,
-    SDZP_R_RESET = 4,
+    SDZP_R_LATCHED = 4,     /* layout 3: RESET */
     SDZP_R_LEASE = 5,
     SDZP_R_CADENCE = 6,
     SDZP_R_INHIBITED = 7,
@@ -107,15 +150,16 @@ enum sdzp_reason {
     SDZP_L_LATCHED = 33,    /* RELEASE/RENEW after a hard refusal: no page access */
     SDZP_L_NO_PAGE = 34,    /* the range is absent or unmapped */
     SDZP_L_LOST = 35,       /* an all-ones read */
-    SDZP_L_IDENTITY = 36,   /* ID or VERSION other than layout 3 */
-    SDZP_L_LEASE = 37,      /* lease 0, or LEASE_MS read back other than written: no CTRL sent */
+    SDZP_L_IDENTITY = 36,   /* ID or VERSION other than layout 4 */
+    SDZP_L_LEASE = 37,      /* lease 0 asked for: no command sent */
     SDZP_L_STALE = 38,      /* page not LOW before a RELEASE: DROPped first */
     SDZP_L_GENERATION = 39, /* GENERATION changed under a live lease */
     SDZP_L_BELIEF = 40,     /* RENEW without a grant this driver holds */
-    SDZP_L_NOT_APPLIED = 41, /* RELEASE left the page LOW: the command did not land */
+    SDZP_L_FOREIGN = 41,    /* RESULT echoed another sequence: command lost or another writer */
     SDZP_L_UNEXPECTED = 42, /* any other state/result combination */
     SDZP_R_SLOTS = 43
 };
+#define SDZP_R_RESET SDZP_R_LATCHED
 
 enum sdzp_class { SDZP_OK = 0, SDZP_RETRY = 1, SDZP_REVOKE = 2, SDZP_FAULT = 3, SDZP_HARD = 4 };
 
@@ -136,8 +180,8 @@ struct sdzp_io {
 struct sdzp_res {
     uint8_t cls;    /* enum sdzp_class */
     uint8_t reason; /* enum sdzp_reason (page code or local outcome) */
-    uint8_t state;  /* page state read back (0xff: not read / lost) */
-    uint8_t low;    /* the page read back a non-GRANTED state: m1n1 holds SDZ low */
+    uint8_t state;  /* page state after the command (0xff: not known) */
+    uint8_t low;    /* the page answered with a non-GRANTED state: m1n1 holds SDZ low */
 };
 
 struct sdzp {
@@ -148,15 +192,17 @@ struct sdzp {
     uint8_t granted;          /* this driver holds a grant (generation recorded) */
     uint8_t retry_pending;
     uint8_t last_cls, last_reason, last_cmd;
+    uint16_t seq;             /* sequence of the last CTRL write */
     uint32_t generation;
     uint32_t last_status;     /* last STATUS read (not all-ones) */
-    uint32_t last_reasons;    /* REASONS read right after the last refused command, before its DROP */
-    uint64_t low_at;          /* clock after the last DROP that read back LOW (0 none) */
+    uint32_t last_result;     /* RESULT of the last command (the answer as given, before any DROP) */
+    uint64_t low_at;          /* clock after the last DROP that ended a (possible) high, 0 none */
     uint64_t retry_at;
     uint64_t backoff;
     /* counts (receipt) */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
+    uint32_t foreign, clear_max_cmds;
     uint32_t by_reason[SDZP_R_SLOTS];
 };
 
@@ -171,55 +217,75 @@ void SdzpDetach(struct sdzp *p);
 
 struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms);
 struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms);
-/* DROP is never refused locally; OK only when the page reads back LOW. */
+/* DROP is never refused locally; OK only when RESULT echoes it with OK. */
 struct sdzp_res SdzpDrop(struct sdzp *p);
+/* CLEAR_MAX (the since-clear tick and poll maxima): an explicit command only. 0 = done. */
+int SdzpClearMax(struct sdzp *p);
 
 /* A RETRY/REVOKE outcome is waiting and its time has come (never after a hard refusal). */
 int SdzpRetryDue(const struct sdzp *p);
 void SdzpRetryTaken(struct sdzp *p);
 
 /*
- * L7 minimal mode (no amp access): ID/VERSION, then, when `ask` is set, one RELEASE with the
- * minimum lease and an unconditional DROP.  At the GUARD level the answer is DENIED(NOT_BUILT).
+ * L7 minimal mode (no amp access): ID/VERSION/FACTS, then, when `ask` is set and FACTS says level
+ * GUARD (bit 0 clear), one RELEASE with the minimum lease and an unconditional DROP.  On a level
+ * that can grant (or an unreadable FACTS) it does not ask and records why.
  */
+#define SDZP_PROBE_RAN 0x1u
+#define SDZP_PROBE_ASKED 0x2u
+#define SDZP_PROBE_GRANTED 0x4u
+#define SDZP_PROBE_NOT_ASKED_LEVEL 0x8u /* FACTS bit 0: a RELEASE level, never asked */
+#define SDZP_PROBE_NOT_ASKED_FACTS 0x10u /* FACTS unreadable (all ones) */
 struct sdzp_probe {
-    uint32_t id, version;
-    uint32_t refusals_before, refusals_after;
-    uint32_t release_status, release_reasons; /* STATUS / REASONS right after the RELEASE */
+    uint32_t flags;
+    uint32_t id, version, facts;
+    uint32_t refusals_before, refusals_after, denials_before, denials_after;
+    uint32_t release_status, release_result; /* STATUS / RESULT right after the RELEASE */
     uint32_t drop_status;
-    uint8_t asked, granted, cls, reason;
+    uint8_t cls, reason;
 };
 void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
 
 /*
- * Receipt SdzGuardRcpt (layout SDZP_RCPT_VERSION): the driver's protocol counts and the page's
- * layout-3 counters, counts only.  Every field is a uint32_t; d0-receipt-decode.ps1 prints them
- * in this order (host-tested).
+ * Receipt SdzGuardRcpt (layout SDZP_RCPT_VERSION): the driver's protocol counts, the probe, the
+ * page's layout-4 counters (reads only: no side effect), the amp-write gate and the clock sample.
+ * Every field is a uint32_t; d0-receipt-decode.ps1 prints them in this order (host-tested).
  */
-#define SDZP_RCPT_VERSION 2u
+#define SDZP_RCPT_VERSION 3u
 #define SDZP_GATE_KINDS 5u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
+#define SDZP_LONG_GAP_WORDS 24u /* SDZP_LONG_GAP_SLOTS x 3 */
 struct sdzp_rcpt {
     uint32_t version;
     uint32_t flags;          /* bit0 io present, bit1 attached, bit2 hard, bit3 granted, bit4 retry pending */
     uint32_t publishes;      /* receipts written (set by the glue) */
     uint32_t hard_reason;
     uint32_t last;           /* [7:0] class, [15:8] reason, [23:16] command */
+    uint32_t seq;            /* sequence of the last CTRL write */
+    uint32_t last_result;    /* RESULT as answered to the last command */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
+    uint32_t foreign, clear_max_cmds;
     uint32_t by_reason[SDZP_R_SLOTS];
     /* L7 probe */
-    uint32_t probe_flags;    /* bit0 ran, bit1 asked, bit2 granted (then DROPped) */
-    uint32_t probe_id, probe_version, probe_refusals_before, probe_refusals_after;
-    uint32_t probe_release_status, probe_release_reasons, probe_drop_status, probe_result; /* [7:0] cls [15:8] reason */
+    uint32_t probe_flags;    /* SDZP_PROBE_* */
+    uint32_t probe_id, probe_version, probe_facts;
+    uint32_t probe_refusals_before, probe_refusals_after, probe_denials_before, probe_denials_after;
+    uint32_t probe_release_status, probe_release_result, probe_drop_status;
+    uint32_t probe_result;   /* [7:0] cls [15:8] reason */
     /* page registers (all-ones = dropped read) */
-    uint32_t id, layout, status, generation, revokes_page, refusals, last_quiesce;
-    uint32_t tick_gap_max_us, tick_gaps_long, reasons, tick_gap_max_covered_us, tick_gaps_long_covered;
+    uint32_t id, layout, status, result, lease_ms, generation, revokes_page, refusals, last_quiesce;
+    uint32_t tick_gap_max_us, tick_gaps_long, tick_gap_max_covered_us, tick_gaps_long_covered;
     uint32_t tick_gap_max_read_us, tick_skips;
     uint32_t quiesce_revokes[SDZP_QUIESCE_REASONS];
     uint32_t quiesce_idle[SDZP_QUIESCE_REASONS];
-    uint32_t access_timeouts, gpio_violations, link_faults, live, inhibits_cleared;
+    uint32_t access_timeouts, gpio_violations, link_faults, facts, inhibits_cleared;
+    uint32_t denials, reasons, long_gaps_seen;
     uint32_t poll_gap_max_us[SDZP_CPUS];
-    /* v2: the amp-write gate (SsAmpExecute) and the clock sample (SsReceipt) */
+    uint32_t poll_gap_max_read_us[SDZP_CPUS];
+    uint32_t poll_gap_max_covered_us[SDZP_CPUS];
+    uint32_t deny[SDZP_DENY_SLOTS];
+    uint32_t long_gap[SDZP_LONG_GAP_WORDS]; /* 8 x {duration us, [15:0] reasons [30:16] quiesces, first offset us} */
+    /* the amp-write gate (SsAmpExecute) and the clock sample (SsReceipt) */
     uint32_t gate_plans, gate_ops, gate_clamped, gate_refused_plans, gate_io_failed;
     uint32_t gate_refused[SDZP_GATE_KINDS]; /* by enum ag_refusal */
     uint32_t gate_last_refused;

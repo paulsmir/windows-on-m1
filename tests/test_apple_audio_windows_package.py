@@ -248,12 +248,18 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         listed = re.search(r"\$SdzFields = @\(([^)]*)\)", ps, re.S).group(1)
         self.assertEqual(re.findall(r"'([^']+)'", listed), fields)
         sizes = dict(re.findall(r"(SDZP_\w+) = (\d+)", re.search(r"\$SdzSizes = @\{([^}]*)\}", ps).group(1)))
-        defines = dict(re.findall(r"#define (SDZP_QUIESCE_REASONS|SDZP_CPUS) (\d+)u", hdr))
+        used = set(re.findall(r"\[(SDZP_\w+)\]", body))
+        defines = {k: v for k, v in re.findall(r"#define (SDZP_\w+) (\d+)u", hdr) if k in used}
         defines["SDZP_R_SLOTS"] = re.search(r"SDZP_R_SLOTS = (\d+)", hdr).group(1)
-        self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 2u", hdr)
-        defines["SDZP_GATE_KINDS"] = re.search(r"#define SDZP_GATE_KINDS (\d+)u", hdr).group(1)
+        self.assertEqual(set(defines), used)
         self.assertEqual(sizes, defines)
+        self.assertIn("$p.SdzGuardRcpt", ps)
+        self.assertIn("#define SDZP_RCPT_VERSION 3u", hdr)
+        # layout 4 (protocol v4): RESULT, FACTS, DENIALS / DENY, the long-gap ring, the since-clear
+        # and covered poll gaps, the foreign-writer count, the probe's FACTS
+        for word in ("RESULT", "FACTS", "DENY", "long gaps", "since clear", "covered", "foreign",
+                     "not asked: RELEASE level"):
+            self.assertIn(word, ps)
         # the decoder reads any key (synthetic receipts on the builder), the service key by default
         self.assertRegex(ps, r"(?s)^(#[^\n]*\n)*param\(\[string\]\$Key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleAudio\\Parameters'\)")
         self.assertIn("$p = Get-ItemProperty $Key", ps)

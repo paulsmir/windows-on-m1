@@ -24,12 +24,14 @@ static int g_fail;
 struct acc { uint8_t write; uint32_t off, val; };
 
 struct fake {
-    uint32_t id, version;
+    uint32_t id, version, facts;
     uint32_t state, reason, last_revoke, last_result, lease, generation, revokes, refusals;
+    uint32_t result_seq, denials, deny_count[32];
     uint32_t deny;          /* RELEASE answer: 0 = grant, else DENIED(deny) */
     uint32_t renew_revoke;  /* RENEW answer: 0 = renew, else REVOKED(renew_revoke) */
-    int ignore_lease;       /* LEASE_MS writes are lost */
-    int lose_ctrl;          /* CTRL writes are lost */
+    int lose_ctrl;          /* CTRL writes are lost (RESULT keeps the previous command's) */
+    int foreign;            /* > 0: after each of our next CTRL writes, another writer's lands */
+    int pre_ctrl_denied;    /* once: the page goes DENIED(INHIBITED) right before our CTRL lands */
     int lose_reads;         /* every read returns all ones */
     int lose_after;         /* > 0: reads after this many more return all ones */
     uint64_t now, step;
@@ -43,6 +45,11 @@ static uint32_t FStatus(const struct fake *f)
 {
     return f->state | (Nib(f->reason) << 4) | (Nib(f->last_revoke) << 8) | (f->last_result << 12) |
            ((f->revokes > 255u ? 255u : f->revokes) << 16) | ((f->generation & 0xffu) << 24);
+}
+
+static uint32_t FResult(const struct fake *f)
+{
+    return (f->result_seq & 0xffffu) | (f->last_result << 16) | ((f->reason & 0x7fu) << 24);
 }
 
 static void FLog(struct fake *f, int w, uint32_t off, uint32_t v)
@@ -73,8 +80,15 @@ static uint32_t FRead(void *ctx, uint32_t off)
     case SDZP_REG_GENERATION: v = f->generation; break;
     case SDZP_REG_REVOKES: v = f->revokes; break;
     case SDZP_REG_REFUSALS: v = f->refusals; break;
+    case SDZP_REG_RESULT: v = FResult(f); break;
+    case SDZP_REG_FACTS: v = f->facts; break;
+    case SDZP_REG_DENIALS: v = f->denials; break;
     case SDZP_REG_REASONS: v = f->reason | (f->last_revoke << 8) | (f->last_result << 16); break;
-    default: v = 0; break;
+    default:
+        v = 0;
+        if (off >= SDZP_REG_DENY(0) && off < SDZP_REG_DENY(32))
+            v = f->deny_count[(off - SDZP_REG_DENY(0)) / 4u];
+        break;
     }
     return v;
 }
@@ -87,71 +101,87 @@ static void FRevoke(struct fake *f, uint32_t why)
     f->revokes++;
 }
 
-static void FWrite(void *ctx, uint32_t off, uint32_t v)
+static void FCommand(struct fake *f, uint32_t v)
 {
-    struct fake *f = ctx;
+    uint32_t op = v & 0xfu, lease = (v >> 4) & 0xffu;
+    int lease_ok = lease >= 1u && lease <= 250u;
 
-    FLog(f, 1, off, v);
-    if (off == SDZP_REG_LEASE_MS) {
-        if (f->ignore_lease)
-            return;
-        if (v < 1u || v > 250u) {
-            f->lease = 0;
-            f->refusals++;
-            f->last_result = 5;
-        } else {
-            f->lease = v;
-            f->last_result = 0;
-        }
-        return;
-    }
-    if (off != SDZP_REG_CTRL) {
+    f->result_seq = (v >> 12) & 0xffffu;
+    if ((v & 0xf0000000u) || op > SDZP_CTRL_CLEAR_MAX) {
         f->refusals++;
+        f->last_result = SDZP_RES_BAD_OPCODE;
         return;
     }
-    if (f->lose_ctrl)
-        return;
-    switch (v) {
+    switch (op) {
     case SDZP_CTRL_DROP:
         f->state = SDZP_LOW;
         f->reason = 0;
-        f->last_result = 0;
+        f->last_result = SDZP_RES_OK;
         break;
     case SDZP_CTRL_RELEASE:
+        f->lease = lease_ok ? lease : 0;
         if (f->state == SDZP_GRANTED) {
-            f->last_result = 2;
+            f->last_result = SDZP_RES_REVOKED;
             FRevoke(f, SDZP_R_PROTOCOL);
         } else if (f->state != SDZP_LOW) {
             f->refusals++;
-            f->last_result = 3;
-        } else if (f->deny || !f->lease) {
+            f->last_result = SDZP_RES_REFUSED_STATE;
+        } else if (f->deny || !lease_ok) {
             f->state = SDZP_DENIED;
             f->reason = f->deny ? f->deny : SDZP_R_LEASE;
-            f->last_result = 1;
+            f->last_result = f->reason == SDZP_R_LEASE ? SDZP_RES_BAD_LEASE : SDZP_RES_DENIED;
+            f->denials++;
+            f->deny_count[f->reason & 31u]++;
         } else {
             f->state = SDZP_GRANTED;
             f->reason = 0;
-            f->last_result = 0;
+            f->last_result = SDZP_RES_OK;
             f->generation++;
         }
         break;
     case SDZP_CTRL_RENEW:
-        f->last_result = 2;
+        f->lease = lease_ok ? lease : 0;
+        f->last_result = SDZP_RES_REVOKED;
         if (f->state == SDZP_GRANTED) {
             if (f->renew_revoke)
                 FRevoke(f, f->renew_revoke);
-            else
-                f->last_result = 0;
+            else if (!lease_ok) {
+                f->last_result = SDZP_RES_BAD_LEASE;
+                FRevoke(f, SDZP_R_LEASE);
+            } else
+                f->last_result = SDZP_RES_OK;
         } else if (f->state == SDZP_REVOKED) {
             f->refusals++;
         } else {
             FRevoke(f, SDZP_R_PROTOCOL);
         }
         break;
-    default:
-        f->refusals++;
-        f->last_result = 4;
+    default: /* CLEAR_MAX */
+        f->last_result = SDZP_RES_OK;
         break;
+    }
+}
+
+static void FWrite(void *ctx, uint32_t off, uint32_t v)
+{
+    struct fake *f = ctx;
+
+    FLog(f, 1, off, v);
+    if (off != SDZP_REG_CTRL) {
+        f->refusals++; /* every other register is read-only */
+        return;
+    }
+    if (f->lose_ctrl)
+        return;
+    if (f->pre_ctrl_denied) {
+        f->pre_ctrl_denied = 0;
+        f->state = SDZP_DENIED;
+        f->reason = SDZP_R_INHIBITED;
+    }
+    FCommand(f, v);
+    if (f->foreign > 0) {
+        f->foreign--;
+        FCommand(f, SDZP_CTRL(SDZP_CTRL_CLEAR_MAX, 0, f->result_seq + 0x777u)); /* another writer */
     }
 }
 
@@ -181,26 +211,34 @@ static void PInit(struct sdzp *p, struct fake *f)
     f->n = 0;
 }
 
-/* The protocol never issues CTRL without LEASE_MS written and read back right before it,
- * except DROP (no lease). */
+/* Protocol v4: only CTRL is ever written, as one 32-bit word with the reserved bits clear and a
+ * sequence one above the previous command's, and RESULT is the next access after it. */
 static void CheckOrder(const struct fake *f)
 {
     unsigned i;
+    int have = 0;
+    uint32_t last = 0;
     for (i = 0; i < f->n && i < LOG_N; i++) {
         const struct acc *a = &f->log[i];
         CHECK((a->off & 3u) == 0 && a->off < SDZP_PAGE_BYTES);
-        if (a->write && a->off == SDZP_REG_CTRL && a->val != SDZP_CTRL_DROP) {
-            CHECK(i >= 2 && f->log[i - 2].write && f->log[i - 2].off == SDZP_REG_LEASE_MS &&
-                  !f->log[i - 1].write && f->log[i - 1].off == SDZP_REG_LEASE_MS);
-        }
+        if (!a->write)
+            continue;
+        CHECK(a->off == SDZP_REG_CTRL && !(a->val & 0xf0000000u));
+        CHECK(i + 1 < f->n && !f->log[i + 1].write && f->log[i + 1].off == SDZP_REG_RESULT);
+        if (have)
+            CHECK(((a->val >> 12) & 0xffffu) == ((last + 1u) & 0xffffu));
+        last = (a->val >> 12) & 0xffffu;
+        have = 1;
     }
 }
 
+/* For CTRL, `val` is the opcode. */
 static int Wrote(const struct fake *f, unsigned from, uint32_t off, uint32_t val)
 {
     unsigned i;
     for (i = from; i < f->n && i < LOG_N; i++)
-        if (f->log[i].write && f->log[i].off == off && f->log[i].val == val)
+        if (f->log[i].write && f->log[i].off == off &&
+            (off == SDZP_REG_CTRL ? (f->log[i].val & 0xfu) : f->log[i].val) == val)
             return 1;
     return 0;
 }
@@ -239,11 +277,11 @@ static void TestCycle(void)
     PInit(&p, &f);
     r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_OK && r.state == SDZP_GRANTED && !r.low && p.granted && p.generation == 1u);
-    /* STATUS (RELEASE only from LOW), LEASE_MS written and read back, CTRL, STATUS, GENERATION */
-    CHECK(f.n == 6 && !f.log[0].write && f.log[0].off == SDZP_REG_STATUS && f.log[1].write &&
-          f.log[1].off == SDZP_REG_LEASE_MS && f.log[1].val == 250u && !f.log[2].write &&
-          f.log[2].off == SDZP_REG_LEASE_MS && f.log[3].write && f.log[3].off == SDZP_REG_CTRL &&
-          f.log[3].val == SDZP_CTRL_RELEASE && f.log[4].off == SDZP_REG_STATUS && f.log[5].off == SDZP_REG_GENERATION);
+    /* STATUS (RELEASE only from LOW), ONE CTRL word (opcode, lease, sequence), RESULT, GENERATION */
+    CHECK(f.n == 4 && !f.log[0].write && f.log[0].off == SDZP_REG_STATUS && f.log[1].write &&
+          f.log[1].off == SDZP_REG_CTRL && f.log[1].val == SDZP_CTRL(SDZP_CTRL_RELEASE, 250u, p.seq) &&
+          !f.log[2].write && f.log[2].off == SDZP_REG_RESULT && f.log[3].off == SDZP_REG_GENERATION);
+    CHECK(SDZP_RESULT_SEQ(p.last_result) == p.seq && SDZP_RESULT_CODE(p.last_result) == SDZP_RES_OK);
     for (k = 0; k < 5; k++) {
         f.now += SDZP_MS(50);
         r = SdzpRenew(&p, 40u + (uint32_t)k);
@@ -254,38 +292,40 @@ static void TestCycle(void)
     CHECK(p.releases == 1 && p.grants == 1 && p.renews == 5 && p.renewed == 5 && p.drops == 1 && !p.drops_failed);
     CheckOrder(&f);
     CHECK(!SdzpRetryDue(&p));
+    /* the sequence wraps at 16 bits and stays in its field */
+    p.seq = 0xffffu;
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_RETRY); /* inside our 10 ms after the DROP of a grant */
+    f.now += SDZP_MIN_LOW;
+    SdzpRetryTaken(&p);
+    p.retry_at = 0;
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.seq == 0u && f.result_seq == 0u);
 }
 
 static void TestEachRefusal(void)
 {
-    static const uint32_t codes[] = {SDZP_R_NOT_BUILT, SDZP_R_PLATFORM, SDZP_R_NOT_ARMED, SDZP_R_RESET, SDZP_R_LEASE,
+    static const uint32_t codes[] = {SDZP_R_NOT_BUILT, SDZP_R_PLATFORM, SDZP_R_NOT_ARMED, SDZP_R_LATCHED, SDZP_R_LEASE,
                                      SDZP_R_CADENCE,   SDZP_R_INHIBITED, SDZP_R_PROTOCOL, SDZP_R_TICK_STALE,
-                                     SDZP_R_CPUS,      SDZP_R_FILTER,   SDZP_R_AMP_BUS,  SDZP_R_LOW_TIME, 19u, 31u, 200u};
+                                     SDZP_R_CPUS,      SDZP_R_FILTER,   SDZP_R_AMP_BUS,  SDZP_R_LOW_TIME, 19u, 31u, 100u};
     unsigned i;
 
     for (i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
         struct sdzp p;
         struct fake f;
         struct sdzp_res r;
-        unsigned mark;
-        uint8_t want = SdzpClassify(codes[i]);
+        unsigned mark, j;
+        uint8_t want = codes[i] < SDZP_R_PAGE_CODES ? SdzpClassify(codes[i]) : SDZP_HARD;
 
         PInit(&p, &f);
         f.deny = codes[i];
         r = SdzpRelease(&p, 250u);
         CHECK(r.cls == want && r.state == SDZP_DENIED && r.low && !p.granted);
-        CHECK(r.reason == (codes[i] < SDZP_R_PAGE_CODES ? codes[i] : SDZP_L_UNEXPECTED) || codes[i] < 256u);
-        if (codes[i] < SDZP_R_PAGE_CODES)
-            CHECK(r.reason == codes[i]);
-        /* codes above 14 read as 15 in STATUS: the full code comes from REASONS */
-        if (codes[i] >= 15u) {
-            unsigned j, seen = 0;
-            for (j = 0; j < f.n; j++)
-                seen |= !f.log[j].write && f.log[j].off == SDZP_REG_REASONS;
-            CHECK(seen);
-        }
-        /* the page is DROPped at once: LOW, our 10 ms low time starts */
-        CHECK(f.state == SDZP_LOW && Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP) && p.low_at != 0);
+        CHECK(r.reason == (codes[i] < SDZP_R_PAGE_CODES ? codes[i] : SDZP_L_UNEXPECTED));
+        /* the full code comes with RESULT: no REASONS read, whatever the code */
+        for (j = 0; j < f.n; j++)
+            CHECK(f.log[j].write || f.log[j].off != SDZP_REG_REASONS);
+        CHECK(SDZP_RESULT_REASON(p.last_result) == (codes[i] & 0x7fu)); /* the answer as given */
+        /* the page is DROPped at once; no high was ended, so no 10 ms low time of our own */
+        CHECK(f.state == SDZP_LOW && Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP) && p.low_at == 0);
         CheckOrder(&f);
         CHECK(p.by_reason[r.reason] == 1);
         if (want == SDZP_HARD) {
@@ -303,7 +343,7 @@ static void TestEachRefusal(void)
             CHECK(!SdzpRetryDue(&p));
         } else {
             CHECK(want == SDZP_RETRY && !p.hard && p.retry_pending && p.retries == 1);
-            CHECK(p.retry_at >= p.low_at + SDZP_MIN_LOW && p.retry_at >= p.low_at + SDZP_BACKOFF_MIN);
+            CHECK(p.retry_at >= f.now + SDZP_BACKOFF_MIN);
             CHECK(!SdzpRetryDue(&p));
             /* before the retry time: deferred locally, no page access */
             mark = f.n;
@@ -319,6 +359,8 @@ static void TestEachRefusal(void)
             CHECK(r.cls == SDZP_OK && p.granted);
         }
     }
+    /* LATCHED (a terminal quiesce) is HARD: only a device restart clears it */
+    CHECK(SdzpClassify(SDZP_R_LATCHED) == SDZP_HARD && SDZP_R_RESET == SDZP_R_LATCHED);
 }
 
 static void TestBackoff(void)
@@ -353,7 +395,7 @@ static void TestBackoff(void)
 static void TestRevokeBetweenRenews(void)
 {
     static const uint32_t why[] = {SDZP_R_EXPIRED, SDZP_R_LATE_RENEW, SDZP_R_LINK_OFF, SDZP_R_QUIESCE,
-                                   SDZP_R_INHIBITED, SDZP_R_CPUS};
+                                   SDZP_R_INHIBITED, SDZP_R_CPUS, SDZP_R_LATCHED};
     unsigned i;
 
     for (i = 0; i < sizeof(why) / sizeof(why[0]); i++) {
@@ -368,10 +410,10 @@ static void TestRevokeBetweenRenews(void)
         FRevoke(&f, why[i]);
         r = SdzpRenew(&p, 100u);
         CHECK(r.cls == SdzpClassify(why[i]) && r.reason == why[i] && r.state == SDZP_REVOKED && r.low);
-        CHECK(!p.granted && f.state == SDZP_LOW && p.low_at != 0); /* DROPped right away */
+        CHECK(!p.granted && f.state == SDZP_LOW && p.low_at != 0); /* DROPped right away; a grant ended */
         CHECK(p.retry_pending == (r.cls != SDZP_HARD) && p.hard == (r.cls == SDZP_HARD));
         if (r.cls == SDZP_REVOKE)
-            CHECK(p.revokes == 1);
+            CHECK(p.revokes == 1 && p.retry_at >= p.low_at + SDZP_MIN_LOW);
     }
     /* also when m1n1 refuses the RENEW itself (renew judged at the command) */
     {
@@ -395,11 +437,49 @@ static void TestGeneration(void)
     PInit(&p, &f);
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.generation == 1u);
     /* someone else: DROP + RELEASE in between -> GRANTED again, generation 2 */
-    f.state = SDZP_LOW;
-    FWrite(&f, SDZP_REG_CTRL, SDZP_CTRL_RELEASE);
+    FCommand(&f, SDZP_CTRL(SDZP_CTRL_DROP, 0, 0x4000u));
+    FCommand(&f, SDZP_CTRL(SDZP_CTRL_RELEASE, 250u, 0x4001u));
     CHECK(f.state == SDZP_GRANTED && f.generation == 2u);
     r = SdzpRenew(&p, 100u);
     CHECK(r.cls == SDZP_FAULT && r.reason == SDZP_L_GENERATION && !r.low && !p.granted && p.faults == 1);
+}
+
+/* Protocol v4: a lost CTRL (RESULT unchanged) and a foreign writer (another sequence) */
+static void TestLostAndForeign(void)
+{
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+    unsigned mark;
+
+    /* lost RELEASE: RESULT still echoes the previous command -> HARD, DROP attempted */
+    PInit(&p, &f);
+    f.lose_ctrl = 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && !r.low && p.hard && p.foreign >= 1);
+    CHECK(Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP) && f.state == SDZP_LOW);
+    mark = f.n;
+    CHECK(SdzpRelease(&p, 250u).reason == SDZP_L_LATCHED && f.n == mark);
+    /* the DROP that follows a lost RENEW cannot be verified either: drop failed, model's I2C path */
+    PInit(&p, &f);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    f.lose_ctrl = 1;
+    r = SdzpRenew(&p, 100u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && !r.low && f.state == SDZP_GRANTED);
+    CHECK(SdzpDrop(&p).cls != SDZP_OK && p.drops_failed == 1);
+    f.lose_ctrl = 0;
+    CHECK(SdzpDrop(&p).cls == SDZP_OK && f.state == SDZP_LOW); /* DROP never refused locally */
+    /* foreign writer between our CTRL and our RESULT read */
+    PInit(&p, &f);
+    f.foreign = 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && p.foreign == 1);
+    CHECK(f.state == SDZP_LOW); /* our grant (if it landed) is dropped */
+    PInit(&p, &f);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    f.foreign = 1;
+    r = SdzpRenew(&p, 100u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && p.hard);
 }
 
 static void TestLostReads(void)
@@ -409,9 +489,9 @@ static void TestLostReads(void)
     struct sdzp_res r;
     unsigned mark;
 
-    /* during RELEASE: the STATUS after CTRL is lost -> hard, DROP attempted */
+    /* during RELEASE: the RESULT after CTRL is lost -> hard, DROP attempted */
     PInit(&p, &f);
-    f.lose_after = 2; /* LEASE readback ok, STATUS before ok... then lost */
+    f.lose_after = 1; /* STATUS before ok, then lost */
     r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LOST && !r.low && p.hard && p.lost_reads >= 1);
     CHECK(Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP));
@@ -423,7 +503,7 @@ static void TestLostReads(void)
     f.lose_reads = 1;
     r = SdzpRenew(&p, 100u);
     CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LOST && !r.low && p.hard);
-    /* the DROP that follows fails closed: it cannot read LOW back */
+    /* the DROP that follows fails closed: it cannot read its RESULT */
     r = SdzpDrop(&p);
     CHECK(r.cls != SDZP_OK && p.drops_failed == 1);
     /* attach on a lost page */
@@ -441,20 +521,22 @@ static void TestLease(void)
 
     PInit(&p, &f);
     r = SdzpRelease(&p, 0u);
-    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LEASE && !Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_RELEASE));
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LEASE && f.n == 0);
     PInit(&p, &f);
     r = SdzpRelease(&p, 400u);
     CHECK(r.cls == SDZP_OK && f.lease == 250u && p.lease_clamped == 1);
     r = SdzpRenew(&p, 0u);
     CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LEASE && !Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_RENEW));
-    /* a LEASE_MS write that did not land: no CTRL (the old lease would apply) */
+    /* BAD_LEASE answered by the page (a lease field the page refuses): HARD (a protocol defect) */
+    PInit(&p, &f);
+    f.deny = SDZP_R_LEASE;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_R_LEASE && SDZP_RESULT_CODE(p.last_result) == SDZP_RES_BAD_LEASE);
     PInit(&p, &f);
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
-    f.ignore_lease = 1;
-    f.n = 0;
-    r = SdzpRenew(&p, 40u);
-    CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LEASE && !Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_RENEW));
-    CHECK(f.lease == 250u);
+    f.renew_revoke = SDZP_R_LEASE;
+    r = SdzpRenew(&p, 100u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_R_LEASE && r.low && f.state == SDZP_LOW);
 }
 
 static void TestStaleAndBelief(void)
@@ -467,16 +549,23 @@ static void TestStaleAndBelief(void)
     FRevoke(&f, SDZP_R_EXPIRED); /* left REVOKED by an earlier life of the driver */
     r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_STALE && f.state == SDZP_LOW && !Wrote(&f, 0, SDZP_REG_CTRL, 1u));
-    CHECK(p.retry_pending && p.retry_at >= p.low_at + SDZP_MIN_LOW);
+    CHECK(p.retry_pending && p.retry_at >= p.low_at + SDZP_MIN_LOW && p.low_at != 0);
+    /* a stale DENIED page: DROPped, no high ended */
+    PInit(&p, &f);
+    f.state = SDZP_DENIED;
+    f.reason = SDZP_R_INHIBITED;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_STALE && f.state == SDZP_LOW && p.low_at == 0);
     /* RENEW without a grant: refused locally, no CTRL */
     PInit(&p, &f);
     r = SdzpRenew(&p, 40u);
     CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_BELIEF && f.n == 0);
-    /* RELEASE that did not land (page still LOW): retry */
+    /* REFUSED_STATE to a RELEASE that saw LOW: another writer moved the page: HARD */
     PInit(&p, &f);
-    f.lose_ctrl = 1;
+    f.pre_ctrl_denied = 1;
     r = SdzpRelease(&p, 250u);
-    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_NOT_APPLIED && r.low && !p.granted && p.retry_pending);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN &&
+          SDZP_RESULT_CODE(p.last_result) == SDZP_RES_REFUSED_STATE && f.state == SDZP_LOW);
 }
 
 static void TestIdentity(void)
@@ -489,7 +578,7 @@ static void TestIdentity(void)
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == -1 && p.hard && p.hard_reason == SDZP_L_IDENTITY);
     FInit(&f);
-    f.version = 2u;
+    f.version = 3u; /* layout 3: the v4 protocol does not speak it */
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == -1 && p.hard && p.hard_reason == SDZP_L_IDENTITY);
     memset(&p, 0, sizeof(p));
@@ -505,6 +594,26 @@ static void TestIdentity(void)
     CHECK(SdzpAttach(&p, &g_io) == 0 && p.releases == 1);
 }
 
+static void TestClearMax(void)
+{
+    struct sdzp p;
+    struct fake f;
+
+    PInit(&p, &f);
+    CHECK(SdzpClearMax(&p) == 0 && Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_CLEAR_MAX) && p.clear_max_cmds == 1);
+    CheckOrder(&f);
+    f.foreign = 1;
+    CHECK(SdzpClearMax(&p) == -1 && p.hard && p.foreign == 1);
+    /* nothing else ever sends it: the receipt reads only */
+    PInit(&p, &f);
+    {
+        struct sdzp_rcpt rc;
+        SdzpReceipt(&p, NULL, &rc);
+        CHECK(f.n > 50u && !Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_CLEAR_MAX));
+        CHECK(rc.clear_max_cmds == 0);
+    }
+}
+
 static void TestProbe(void)
 {
     struct sdzp p;
@@ -512,38 +621,56 @@ static void TestProbe(void)
     struct sdzp_probe pr;
     struct sdzp_rcpt rc;
 
-    /* GUARD level: DENIED(NOT_BUILT) */
+    /* GUARD level (FACTS bit 0 clear): DENIED(NOT_BUILT) */
     FInit(&f);
     f.deny = SDZP_R_NOT_BUILT;
+    f.facts = SDZP_FACT_PLATFORM | SDZP_FACT_ARMED | (8u << 16);
+    f.deny_count[3] = 2; /* earlier denials, other reason */
+    f.denials = 2;
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == 0);
     SdzpProbe(&p, 1, &pr);
-    CHECK(pr.asked && !pr.granted && pr.id == SDZP_ID_VALUE && pr.version == SDZP_LAYOUT);
+    CHECK(pr.flags == (SDZP_PROBE_RAN | SDZP_PROBE_ASKED) && pr.id == SDZP_ID_VALUE && pr.version == SDZP_LAYOUT &&
+          pr.facts == f.facts);
     CHECK(pr.cls == SDZP_HARD && pr.reason == SDZP_R_NOT_BUILT && (pr.release_status & 0xfu) == SDZP_DENIED &&
-          ((pr.release_status >> 4) & 0xfu) == SDZP_R_NOT_BUILT && (pr.drop_status & 0xfu) == SDZP_LOW);
+          (pr.drop_status & 0xfu) == SDZP_LOW);
+    CHECK(SDZP_RESULT_CODE(pr.release_result) == SDZP_RES_DENIED && SDZP_RESULT_REASON(pr.release_result) == SDZP_R_NOT_BUILT);
+    CHECK(pr.denials_before == 2u && pr.denials_after == 3u);
     CHECK(f.state == SDZP_LOW && p.hard && p.by_reason[SDZP_R_NOT_BUILT] == 1);
-    /* REASONS as answered to the RELEASE, not as read after the DROP (builder decoder run 2026-11-19) */
-    CHECK((pr.release_reasons & 0xffu) == SDZP_R_NOT_BUILT && ((pr.release_reasons >> 16) & 0xffu) == 1u);
     /* the lease asked for is the minimum */
     CHECK(f.lease == SDZP_LEASE_MS_MIN);
     SdzpReceipt(&p, &pr, &rc);
     CHECK(rc.version == SDZP_RCPT_VERSION && (rc.flags & 3u) == 3u && (rc.flags & 4u) && rc.hard_reason == SDZP_R_NOT_BUILT);
-    CHECK(rc.probe_flags == 3u && rc.probe_id == SDZP_ID_VALUE && rc.probe_result == (SDZP_HARD | (SDZP_R_NOT_BUILT << 8)));
+    CHECK(rc.probe_flags == (SDZP_PROBE_RAN | SDZP_PROBE_ASKED) && rc.probe_id == SDZP_ID_VALUE &&
+          rc.probe_facts == f.facts && rc.probe_result == (SDZP_HARD | (SDZP_R_NOT_BUILT << 8)) &&
+          rc.probe_release_result == pr.release_result);
     CHECK(rc.id == SDZP_ID_VALUE && rc.layout == SDZP_LAYOUT && rc.releases == 1 && rc.hards == 1 &&
-          rc.by_reason[SDZP_R_NOT_BUILT] == 1 && rc.drops == 1);
-    /* a level that grants: the probe DROPs at once and says so */
+          rc.by_reason[SDZP_R_NOT_BUILT] == 1 && rc.drops == 1 && rc.facts == f.facts && rc.denials == 3u &&
+          rc.deny[SDZP_R_NOT_BUILT] == 1u && rc.deny[3] == 2u && rc.result == FResult(&f) && rc.seq == p.seq);
+    /* a RELEASE level (FACTS bit 0): the inner check never asks; no CTRL at all */
+    FInit(&f);
+    f.facts = SDZP_FACT_RELEASE_LEVEL;
+    memset(&p, 0, sizeof(p));
+    CHECK(SdzpAttach(&p, &g_io) == 0);
+    f.n = 0;
+    SdzpProbe(&p, 1, &pr);
+    CHECK(pr.flags == (SDZP_PROBE_RAN | SDZP_PROBE_NOT_ASKED_LEVEL) && !Wrote(&f, 0, SDZP_REG_CTRL, 1u) &&
+          !Wrote(&f, 0, SDZP_REG_CTRL, 0u) && !p.hard && p.releases == 0);
+    /* FACTS unreadable: never asks */
     FInit(&f);
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == 0);
+    f.lose_reads = 1;
+    f.n = 0;
     SdzpProbe(&p, 1, &pr);
-    CHECK(pr.asked && pr.granted && pr.cls == SDZP_OK && f.state == SDZP_LOW && !p.granted);
+    CHECK((pr.flags & SDZP_PROBE_NOT_ASKED_FACTS) && !(pr.flags & SDZP_PROBE_ASKED) && !Wrote(&f, 0, SDZP_REG_CTRL, 1u));
     /* not asked: identity and counters only, no CTRL */
     FInit(&f);
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == 0);
     f.n = 0;
     SdzpProbe(&p, 0, &pr);
-    CHECK(!pr.asked && !Wrote(&f, 0, SDZP_REG_CTRL, 1u) && !Wrote(&f, 0, SDZP_REG_CTRL, 0u));
+    CHECK(pr.flags == SDZP_PROBE_RAN && !Wrote(&f, 0, SDZP_REG_CTRL, 1u) && !Wrote(&f, 0, SDZP_REG_CTRL, 0u));
     /* no page: the receipt says so and reads nothing */
     memset(&p, 0, sizeof(p));
     SdzpReceipt(&p, NULL, &rc);
@@ -872,7 +999,7 @@ static void TestVolumeWrittenOnTransfer(void)
 }
 
 /* SdzGuardRcpt v2: gate counters by kind and the clock sample. */
-static void TestReceiptV2(void)
+static void TestReceiptGateAndClock(void)
 {
     static struct ss_ctx ss;
     struct fake f;
@@ -899,7 +1026,7 @@ static void TestReceiptV2(void)
     clk.cnt1 = 5u + 2400000u + 0x100000000ull; /* > 32 bits */
     clk.cntfrq = 24000000u;
     SsReceipt(&ss, NULL, &clk, &rc);
-    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 2u);
+    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 3u);
     CHECK(SDZP_GATE_KINDS == AG_R_COUNT);
     for (k = 0; k < AG_R_COUNT; k++)
         CHECK(rc.gate_refused[k] == ss.gate.refused[k]);
@@ -953,14 +1080,16 @@ int main(void)
     TestBackoff();
     TestRevokeBetweenRenews();
     TestGeneration();
+    TestLostAndForeign();
     TestLostReads();
     TestLease();
     TestStaleAndBelief();
     TestIdentity();
+    TestClearMax();
     TestProbe();
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
-    TestReceiptV2();
+    TestReceiptGateAndClock();
     TestMinimumLease();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
