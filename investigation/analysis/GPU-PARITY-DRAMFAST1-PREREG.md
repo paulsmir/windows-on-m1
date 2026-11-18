@@ -79,6 +79,13 @@ Arm validity, per arm (rule corrected after the bench owner's review of 446d8088
   ps >= 8, tr = 0, dram_fast = 1 after the boundary line. If not: stop, read the lines and the fingerprint,
   re-map the affinity (0x10..0x80) or lengthen; no block starts on an unproven spinner. Then 30 s without it and
   one line with dram_fast = 0 (the configuration returns).
+- Conditions of the bench owner's acceptance (2026-11-18): (1) the fingerprint passed to `--fingerprint` is cut
+  to the same window as the CPPC lines that remain after `--skip-first` (from the print time of the boundary
+  line to the last line of the arm), not the whole arm with the spinner lead-in; the probe writes that cut file
+  per arm. (2) The pre-check also proves the mapping the tool assumes (`--p-first-core 4`: Windows processors
+  4-7 are the P cluster): during the 40 s P spinner the fingerprint must show the high frequency on processors
+  4-7 and not on 0-3. If it does not, the spinner affinity and `--p-first-core` are changed together, and the
+  pre-check is repeated before any block.
 - Bench facts: one wrapper .ps1 per arm type (the task wrapper forwards no arguments); the probe binary is the
   EXP2393 one by its recorded hash.
 
