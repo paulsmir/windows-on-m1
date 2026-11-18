@@ -20,6 +20,11 @@ from tools import audio_a0_inventory as a0  # noqa: E402
 AP_PH, NUB_PH, OTHER_PH = 0x41, 0x42, 0x43
 
 
+def a0_roles(c):
+    """The contract MMIO roles A0 compares: those with an ADT node (sdz_guard is synthetic)."""
+    return [(role, m) for role, m in c["mmio"].items() if "adt_path" in m]
+
+
 def gpio_fn(phandle, pin):
     return {"phandle": phandle, "name": "GPIO", "args": [pin, 0]}
 
@@ -27,7 +32,7 @@ def gpio_fn(phandle, pin):
 def matching_inventory(c):
     """A live inventory that agrees with the contract in every compared field."""
     nodes = {}
-    for role, m in c["mmio"].items():
+    for role, m in a0_roles(c):
         n = nodes.setdefault(m["adt_path"], {"present": True, "reg": [], "interrupts": [], "clock_ids": [],
                                              "clock_gates": [{"id": 1, "name": "ps_x", "ps_value": "0x0"}]})
         while len(n["reg"]) <= m["reg_index"]:
@@ -153,7 +158,7 @@ def fake_adt(c, mapper_admac_reg=None):
     """A live-shaped tree agreeing with the contract, mapper facts as in the live J313 ADT."""
     fixture = json.loads((ROOT / "tests" / "fixtures" / "j313_adt_audio_gpio.json").read_text())
     regs, irqs = {}, {}
-    for role, m in c["mmio"].items():
+    for role, m in a0_roles(c):
         r = regs.setdefault(m["adt_path"], [])
         while len(r) <= m["reg_index"]:
             r.append((0, 0))
@@ -256,7 +261,7 @@ class AudioA0InventoryTests(unittest.TestCase):
 
     def test_every_mmio_range_m1n1_maps_is_compared(self):
         # A1 maps exactly the contract MMIO roles; each one needs a live comparison row.
-        for role, m in self.c["mmio"].items():
+        for role, m in a0_roles(self.c):
             def wrong(inv, m=m):
                 inv["nodes"][m["adt_path"]]["reg"][m["reg_index"]][0] = "0x200000000"
             self.bad(wrong, role)
@@ -537,6 +542,13 @@ class AudioA0InventoryTests(unittest.TestCase):
         macros = dict(re.findall(r'#define (HV_APPLE_AUDIO_\w+) "([^"]+)"', hdr))
         entries = re.findall(r'"([^"]+)"|\b(HV_APPLE_AUDIO_\w+)\b', block.split("{", 1)[1])
         self.assertEqual([s or macros[m] for s, m in entries], list(a0.POWER_PATHS))
+
+    def test_synthetic_guard_page_has_no_adt_row(self):
+        # P2's guard page is an m1n1 EL2 page (no ADT node): A0 neither compares nor requires it.
+        self.assertNotIn("adt_path", self.c["mmio"]["sdz_guard"])
+        self.assertIn("sdz_guard", self.c["mmio"])
+        self.assertEqual(a0.compare(self.ok, self.c), [])
+        self.assertFalse(any("sdz_guard" in p for p in a0.compare({}, self.c)))
 
     def test_amp_bus_rev6(self):
         # P1 (SPEAKER_STAGE3.md 5a): the left amp must be the only device on its bus, the bus names

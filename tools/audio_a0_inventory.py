@@ -371,8 +371,11 @@ def compare(inv, contract):
     if inv.get("target_type") != want_tt:
         problems.append(f"target-type: live {inv.get('target_type')!r} != {want_tt!r}")
 
-    # Every MMIO range A1 maps (all contract roles).
+    # Every ADT-backed MMIO range of the contract (all roles with an adt_path).  The synthetic
+    # sdz_guard role (P2: an m1n1 EL2 page outside /arm-io, no ADT node) has no live row.
     for role, want in mm.items():
+        if "adt_path" not in want:
+            continue
         got = reg(want["adt_path"], want["reg_index"], role)
         if got is not None and got != (int(want["base"], 16), int(want["size"], 16)):
             problems.append(f"{role}: live {hex(got[0])}+{hex(got[1])} != contract {want['base']}+{want['size']}")

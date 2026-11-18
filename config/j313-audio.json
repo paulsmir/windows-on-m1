@@ -74,6 +74,13 @@
       },
       "pin_function": 1,
       "source": "P1 (SPEAKER_STAGE3.md 5a): left speaker amplifier bus. Asahi t8103.dtsi i2c1 reg <0x2 0x35014000 0x0 0x4000>, AIC 628 (not routed: AppleAudio polls), pins 199/201 function 1; live J313 ADT (EXP2417 dump) /arm-io/i2c1 reg[0] = the same base and size, one child (the left amp at 0x31). Optional role: outside the six required ranges, so the m1n1 A1 check and the installed driver are unchanged; only the m1n1 APPLE_AUDIO_AMP_BUS build and the AmpBus ACPI variant use it."
+    },
+    "sdz_guard": {
+      "synthetic": "m1n1 EL2 guard page (P2, APPLE_AUDIO_SDZ_RELEASE): HV_SDZG_IPA / HV_SDZG_SIZE in m1n1 src/hv_apple_audio_guard.h (branch audio/p2-sdz-guard ee1192b8)",
+      "base": "0x300020000",
+      "size": "0x1000",
+      "optional": "sdz_guard",
+      "source": "P2 (SPEAKER_STAGE3.md 4): the speaker SDZ release lease page m1n1 emulates with one hv_map_hook in the synthetic 0x3_0000_0000 window (no /arm-io block, no ADT node, so A0 has no row for it). One 4 KiB page on a 16 KiB aligned base. Only the SpeakerPrereq ACPI variant carries it; AppleAudio maps it and never accesses it without the speaker build."
     }
   },
   "interrupts": {

@@ -459,28 +459,30 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         device = (WIN / "src" / "device.c").read_text()
         # Every memory descriptor is compared with the generated machine table (common
         # AaMachineMemAccept, host-tested in apple_audio_core_test.c TestOptionalMmio).
-        self.assertIn("AaMachineMemAccept(ctx->Machine, mem,", device)
+        self.assertIn("AaMachineMemAccept(ctx->Machine, seen,", device)
         machine = (ROOT / "drivers" / "audio" / "common" / "src" / "apple_audio_machine.c").read_text()
-        self.assertIn("m->mmio[index].base", machine)
+        self.assertIn("m->mmio[role].base == base && m->mmio[role].size == length", machine)
         self.assertIn("AaMachineFind(", device)
         self.assertIn("STATUS_DEVICE_CONFIGURATION_ERROR", device)
         hw = (WIN / "src" / "hw_exec.c").read_text()
         self.assertIn("offset + 4 > Ctx->Mem[mem].Length", hw)
 
-    def test_optional_amp_bus_range_is_mapped_never_touched(self):
-        # P1 (SPEAKER_STAGE3.md 5a): the AmpBus ACPI variant adds memory 6, the left amp's I2C bus.
-        # The driver accepts exactly six (default table) or six plus the machine's optional role,
-        # maps it, and never accesses it: no source names the role outside the speaker build.
-        # 0.1.12.10 (installed) refuses a seventh range ("mem >= AA_MEM_COUNT"), so the variant
-        # must never be paired with it.
+    def test_optional_ranges_are_mapped_never_touched(self):
+        # P1/P2: the AmpBus and SpeakerPrereq ACPI variants add the left amp's I2C bus and the m1n1
+        # SDZ guard page.  The driver identifies every _CRS memory range by its exact base and size
+        # (any order, each role once), requires the six, accepts any subset of the machine's optional
+        # roles, maps every accepted range and never accesses an optional one: no source names those
+        # roles outside the speaker build.  0.1.12.10 (installed) refuses any seventh range
+        # ("mem >= AA_MEM_COUNT"), so neither variant may be paired with it.
         device = (WIN / "src" / "device.c").read_text()
         prep = device[device.index("NTSTATUS AaEvtPrepareHardware("):device.index("VOID AaUnmapResources(")]
         unmap = device[device.index("VOID AaUnmapResources("):device.index("NTSTATUS AaEvtReleaseHardware(")]
-        self.assertIn("if (mem >= AA_MEM_MAX)", prep)
-        self.assertIn("!AaMachineMemAccept(ctx->Machine, mem,", prep)
-        self.assertIn("!AaMachineMemCountOk(ctx->Machine, mem)", prep)
-        self.assertNotIn("mem != AA_MEM_COUNT", prep)
-        self.assertIn("for (i = 0; i < mem; i++)", prep)    # map exactly what was accepted
+        self.assertIn("int role = AaMachineMemAccept(ctx->Machine, seen,", prep)
+        self.assertIn("if (role < 0)\n                return STATUS_DEVICE_CONFIGURATION_ERROR;", prep)
+        self.assertIn("ctx->Mem[role].Physical = d->u.Memory.Start;", prep)
+        self.assertIn("!AaMachineMemSetOk(ctx->Machine, seen)", prep)
+        self.assertNotIn("AA_MEM_COUNT", prep)  # no count or index rule left
+        self.assertIn("for (i = 0; i < AA_MEM_MAX; i++) {\n        if (!(seen & (1u << i)))\n            continue;", prep)
         self.assertIn("for (i = 0; i < AA_MEM_MAX; i++)", unmap)  # unmap every slot that was mapped
         hdr = (WIN / "include" / "apple_audio_device.h").read_text()
         self.assertIn("#define AA_MEM_COUNT AA_MMIO_COUNT", hdr)  # required ranges unchanged
@@ -488,18 +490,82 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("AA_MMIO Mem[AA_MEM_MAX];", hdr)
         for f in SOURCES + list((WIN / "include").glob("*.h")):
             view = without_speaker_blocks(f.read_text())
-            self.assertNotIn("AA_MMIO_AMP_I2C", view, f.name)
-            self.assertNotRegex(view, r"(?<!AA_MMIO )Mem\[\s*(6|AA_MEM_COUNT|AA_MEM_MAX)\s*\]", f.name)  # no access
-        # Register access goes through the role switch of hw_exec.c, which has no amp-bus role.
+            for role in ("AA_MMIO_AMP_I2C", "AA_MMIO_SDZ_GUARD"):
+                self.assertNotIn(role, view, f.name)
+            self.assertNotRegex(view, r"(?<!AA_MMIO )Mem\[\s*(6|7|AA_MEM_COUNT|AA_MEM_MAX)\s*\]", f.name)  # no access
+        # Register access goes through the role switch of hw_exec.c, which has no optional role.
         hw = (WIN / "src" / "hw_exec.c").read_text()
         roles = set(re.findall(r"mem = (AA_MMIO_\w+);", hw))
-        self.assertTrue(roles and "AA_MMIO_AMP_I2C" not in roles, roles)
-        # Common contract: six required, then the optional role (generated table order).
+        self.assertTrue(roles and not roles & {"AA_MMIO_AMP_I2C", "AA_MMIO_SDZ_GUARD"}, roles)
         common = (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_machine.h").read_text()
-        self.assertRegex(common, r"AA_MMIO_COUNT = 6,\s*/\*[^*]*\*/\s*AA_MMIO_AMP_I2C = 6,")
+        self.assertRegex(common, r"AA_MMIO_COUNT = 6,\s*/\*[^*]*\*/\s*AA_MMIO_AMP_I2C = 6,[^\n]*\n\s*"
+                                 r"AA_MMIO_SDZ_GUARD = 7,[^\n]*\n\s*AA_MMIO_MAX = 8")
         self.assertIn("struct aa_mmio_desc mmio[AA_MMIO_MAX];", common)
         # No version bump in this change: the package stays 0.1.12.10.
         self.assertRegex((WIN / "AppleAudio.inf").read_text(), r"DriverVer\s*=\s*[^,]+,0\.1\.12\.10\b")
+
+    def test_crs_variants_against_the_driver_acceptance(self):
+        # The generated ACPI variants' memory ranges run through the driver's own acceptance code
+        # (common AaMachineMemAccept / AaMachineMemSetOk, the loop of AaEvtPrepareHardware), and the
+        # same lists through 0.1.12.10's rule (exactly six, in role order).
+        acpi = ROOT / "drivers" / "audio" / "acpi"
+
+        def ranges(name):
+            asl = (acpi / name).read_text()
+            return [(int(b, 16), int(s, 16)) for b, s in
+                    re.findall(r"0x([0-9A-F]{16}), 0x[0-9A-F]{16}, 0x0,\s+0x([0-9A-F]{16})", asl)]
+
+        default, amp, prereq = (ranges(f"J313AppleAudio{v}.asl.inc") for v in ("", "AmpBus", "SpeakerPrereq"))
+        self.assertEqual(len(default), 6)
+        self.assertEqual(amp, default + [amp[6]])
+        self.assertEqual(prereq, amp + [(0x300020000, 0x1000)])
+        guard_only = default + [prereq[7]]
+        cases = {
+            "6": (default, True), "6+amp": (amp, True), "6+guard": (guard_only, True), "6+both": (prereq, True),
+            "reordered": (list(reversed(prereq)), True),
+            "wrong base": (default[:6] + [(prereq[7][0] + 0x4000, 0x1000)], False),
+            "wrong size": (default[:6] + [(prereq[7][0], 0x4000)], False),
+            "wrong required": ([(default[0][0] + 0x4000, default[0][1])] + default[1:], False),
+            "duplicate": (amp + [amp[6]], False),
+            "duplicate required": (default + [default[2]], False),
+            "missing required": (default[1:] + [amp[6]], False),
+        }
+        harness = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "apple_audio_machine.h"
+int main(int argc, char **argv)
+{
+    const struct aa_machine *m = AaMachineFind("j313", 4);
+    unsigned seen = 0;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        int role = AaMachineMemAccept(m, seen, strtoull(argv[i], 0, 0), strtoull(argv[i + 1], 0, 0));
+        if (role < 0) { puts("REFUSED"); return 0; }
+        seen |= 1u << role;
+    }
+    puts(AaMachineMemSetOk(m, seen) ? "STARTS" : "REFUSED");
+    return 0;
+}
+"""
+        import subprocess
+        import tempfile
+        common = ROOT / "drivers" / "audio" / "common"
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "crs.c"
+            src.write_text(harness)
+            exe = Path(d) / "crs"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", str(common / "include"), str(src),
+                            *sorted(str(x) for x in (common / "src").glob("*.c")), "-o", str(exe)], check=True)
+            for name, (lst, want) in cases.items():
+                args = [str(exe)] + [f"0x{v:x}" for r in lst for v in r]
+                got = subprocess.run(args, check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(got, "STARTS" if want else "REFUSED", name)
+        # 0.1.12.10 (installed): memory descriptor i must equal role i and there must be exactly six.
+        machine = default
+        old_ok = lambda lst: len(lst) == 6 and lst == machine
+        self.assertTrue(old_ok(default))
+        for name in ("6+amp", "6+guard", "6+both"):
+            self.assertFalse(old_ok(cases[name][0]), name)  # B2 needs a rebuilt driver
 
     def test_power_down_paths_quiesce(self):
         device = (WIN / "src" / "device.c").read_text()

@@ -43,7 +43,7 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(Device);
     ULONG i, count = WdfCmResourceListGetCount(Translated);
-    ULONG mem = 0, irq = 0;
+    ULONG seen = 0, irq = 0;
 
     UNREFERENCED_PARAMETER(Raw);
 
@@ -80,24 +80,26 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
             ULONGLONG length = RtlCmDecodeMemIoResource(d, NULL);
-            if (mem >= AA_MEM_MAX)
+            /* Fail closed on any deviation from the generated contract: each range must be one
+             * role's exact base and size (an optional role only where the machine has it), once. */
+            int role = AaMachineMemAccept(ctx->Machine, seen, (ULONGLONG)d->u.Memory.Start.QuadPart, length);
+            if (role < 0)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
-            /* Fail closed on any deviation from the generated contract (a seventh range only as the
-             * machine's optional amp-bus role, exact base and size). */
-            if (!AaMachineMemAccept(ctx->Machine, mem, (ULONGLONG)d->u.Memory.Start.QuadPart, length))
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
-            ctx->Mem[mem].Physical = d->u.Memory.Start;
-            ctx->Mem[mem].Length = (SIZE_T)length;
-            mem++;
+            seen |= 1u << role;
+            ctx->Mem[role].Physical = d->u.Memory.Start;
+            ctx->Mem[role].Length = (SIZE_T)length;
         } else if (d->Type == CmResourceTypeInterrupt) {
             irq++;
         }
     }
-    if (!AaMachineMemCountOk(ctx->Machine, mem) || irq != AA_IRQ_COUNT)
+    if (!AaMachineMemSetOk(ctx->Machine, seen) || irq != AA_IRQ_COUNT)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    /* Every accepted range is mapped; the optional amp bus is never accessed by this build. */
-    for (i = 0; i < mem; i++) {
+    /* Every accepted range is mapped; the optional ones (amp bus, SDZ guard page) are never
+     * accessed by this build. */
+    for (i = 0; i < AA_MEM_MAX; i++) {
+        if (!(seen & (1u << i)))
+            continue;
         ctx->Mem[i].Virtual = (volatile UCHAR *)MmMapIoSpaceEx(ctx->Mem[i].Physical, ctx->Mem[i].Length,
                                                               PAGE_READWRITE | PAGE_NOCACHE);
         if (!ctx->Mem[i].Virtual)
