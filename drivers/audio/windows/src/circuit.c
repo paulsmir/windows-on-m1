@@ -408,24 +408,44 @@ NTSTATUS AaPacketsAllocate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
     if (!packets)
         return STATUS_INSUFFICIENT_RESOURCES;
     st->RtArray = packets;
+    st->Rcpt.MdlBytes[0] = st->Rcpt.MdlBytes[1] = 0;
+    st->Rcpt.RtOffset[0] = st->Rcpt.RtOffset[1] = 0;
+    st->Rcpt.AllocStatus = 0;
+    st->Rcpt.BufferFlags = 1u; /* AllocAligned: PAGE_NOCACHE contiguous memory */
     for (i = 0; i < st->AcxPackets && NT_SUCCESS(status); i++) {
         AA_RT_BUFFER *b = &st->Packets[i];
+        ULONG mdl;
         status = AaDmaAllocate(Ctx, st->PacketBytes, b);
         if (!NT_SUCCESS(status))
             break;
-        b->Mdl = IoAllocateMdl(b->Va, (ULONG)b->Bytes, FALSE, FALSE, NULL);
+        /* A single (timer-driven) packet is the client's whole cyclic buffer: describe exactly the page-rounded
+         * packet, as the ACX AudioCodec sample does (its MDL length = PacketSize rounded to PAGE_SIZE).  The DART
+         * still maps the 16 KiB-rounded allocation underneath.  Two-packet streams keep the whole allocation
+         * (EXP2742 run A: proven). */
+        mdl = (st->AcxPackets == 1u) ? (ULONG)ROUND_TO_PAGES(st->PacketBytes) : (ULONG)b->Bytes;
+        if (mdl > b->Bytes) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (st->AcxPackets == 1u)
+            st->Rcpt.BufferFlags |= 2u;
+        b->Mdl = IoAllocateMdl(b->Va, mdl, FALSE, FALSE, NULL);
         if (!b->Mdl) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
         MmBuildMdlForNonPagedPool(b->Mdl);
         ACX_RTPACKET_INIT(&packets[i]);
-        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, (ULONG)b->Bytes);
+        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[i].RtPacketBuffer, b->Mdl, mdl);
         packets[i].RtPacketOffset = 0;
         packets[i].RtPacketSize = st->PacketBytes;
+        st->Rcpt.MdlBytes[i] = mdl;
+        st->Rcpt.RtOffset[i] = 0;
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        st->Rcpt.AllocStatus = status;
         AaPacketsFree(Ctx, Dir); /* the model drops the token on failure */
+    }
     return status;
 }
 
