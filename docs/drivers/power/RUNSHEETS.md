@@ -112,6 +112,11 @@ WHY THIS HYPOTHESIS:
 
 ## PWR-R2 — Windows battery visible (1 boot, operator: none)
 
+> **2026-11-18:** EXP2607 showed the SMC endpoint is not live without a wake. So R2 and R2b
+> (both live-attach only) would see "no battery". Their battery criteria now run **inside the
+> PWR-W0 boot**, right after the wake, with AppleSmc 0.1.0.9 (see PWR-W0 "Follow-ups that need
+> nobody"). The sections below stay as the reference for the commands and criteria.
+
 WHY THIS HYPOTHESIS:
 1. PWR-R1 shows endpoint 0x20 answers reads without any AP-side handshake and the key sizes match
    (prerequisite; do not run R2 before R1 passes with `endpoint_live: true`).
@@ -278,6 +283,25 @@ WHY THIS HYPOTHESIS:
   MULPI001 changes no persistent state.
 - **Artifacts.** See `.local/handoff/night-20261117/drv-power.md` (MULPI001 FD + DSDT AML
   hashes, build info).
+- **Readiness (re-checked 2026-11-18, unattended slot):**
+  - Pair: m1n1 **6a9c2435** + Mu **MULPI001**
+    `6107715b2cea96c71b1ab5d71b6ae023506efef3911d9b4d4cb7e3b6dab2593c` (re-hashed). DSDT AML
+    `7bf3b075464c76369980cfdbe7471b02bcacc7e934c997e3636b3d3ec21a2397`.
+  - MULPI001 = MUCPC001 + `LPC1` + 8 `_LPI`. No SMC0, so AppleSmc stays without a device, and
+    no Wi-Fi function.
+  - The **baseline must come from the same pair with MUCPC001** (6a9c2435 + MUCPC001), not
+    from the Wi-Fi pair. The Wi-Fi pair has a different hypervisor and different PCIe exposure,
+    so event 55 and the C-state counters are not comparable across pairs. So, two unattended
+    boots: (a) GPU pair + MUCPC001, baseline commands; (b) GPU pair + MULPI001, S1 commands +
+    perf gate.
+  - **Conflict with tonight's bench state:** none in the artifacts. The bench is on the Wi-Fi
+    pair after the soak, and both S1 boots relaunch the GPU pair (ordinary launcher change).
+    The Wi-Fi checks of W0-prep apply (no `PCI\VEN_14E4` device on the GPU pair).
+  - S1 and W0 must not share a boot: each has its own single variable. S1 uses MULPI001, not
+    MUSMC001.
+  - Stop conditions as above: any bugcheck, a boot hang (no SSH within the usual launch
+    window), fewer than 8 CPUs, or perf gate > 2 % slower. Recovery: relaunch with MUCPC001.
+
 
 ## PWR-E1 — SMC mailbox interrupt + lid / power key (B3 plumbing, NTAP not written)
 
@@ -347,11 +371,12 @@ Each step's recovery is the previous step's state.
 - **What E1 does not show:** wake from low-power idle. That needs NTAP (W1) and PWR5 S0
   idle, and arming the device for wake is not implemented yet.
 
-## PWR-W0 — first SMC RTKit wake from Windows (one-shot arm, AppleSmc 0.1.0.9)
+## PWR-W0 — first SMC RTKit wake from Windows (one-shot arm, AppleSmc 0.1.0.9) — rev 2
 
-**THIS RUN NEEDS PAVEL'S EXPLICIT YES BEFORE IT IS STAGED OR STARTED.** It sends RTKit
-management messages to the SMC co-processor: a volatile session-state change, never a key
-write.
+**APPROVED BY PAVEL (2026-11-18, relayed by the architect): "Разрешаю". For the next ATTENDED
+session only, with Pavel at the machine.** The yes covers RTKit management messages, i.e. a
+volatile session-state change of the SMC co-processor. It does **not** cover any key write,
+NTAP, power-off, charge limit or clock (W1–W4 stay closed).
 
 WHY THIS HYPOTHESIS:
 1. EXP2607 (PWR-R1 rev 2): endpoint 0x20 was **not** live without a handshake (1 message sent,
@@ -359,79 +384,159 @@ WHY THIS HYPOTHESIS:
    + macsmc probe) and m1n1 (`rtkit_boot` + `smc_init`) perform.
 2. The independent wake-path review (`.local/handoff/night-20261117/review-applesmc-rtkit-wake.md`)
    found the handshake equal to both references message for message, with no key write and no
-   persistent-state message. Its four exit-path findings are fixed and RED/GREEN-tested in
-   0.1.0.9:
-   - D1: servicing and quiesce no longer depend on READY;
-   - D2: no live probe before the wake, and a late probe reply is never taken for the buffer;
+   persistent-state message. Its exit-path findings are fixed and RED/GREEN-tested in 0.1.0.9:
+   - D1: servicing and quiesce do not depend on READY;
+   - D2: no live probe before the wake;
    - D3: NO_HELLO aborts;
-   - D4: per-stage budgets 1 s / 1 s / 1 s + 500 ms, quiesce 1 s per ack.
-   D5 (the repeat mechanism of the worst case) is a one-shot arm.
+   - D4: per-stage budgets as Asahi;
+   - D5: one-shot arm.
 
-- **Profile.** Bench m1n1 6a9c2435 + Mu **MUSMC001** (`9eb5958b…7ae62ae`), as R2.
-  - Not the integration image: INT-0b (EXP2613) hung at the ordered restart on an unrelated
-    Wi-Fi BAR abort. Switch only if the architect confirms that INT-0b was repeated cleanly.
-  - Package AppleSmc 0.1.0.9 (hashes above), installed in a previous boot without the arm
-    (nothing is sent but the one live probe, as R2).
-- **Single variable.** Device key `AllowRtkitWake=1`, set over SSH and consumed by the driver.
-  Nothing else changes: same boot, same image, same package.
-- **What the driver sends after arming** (`pnputil /restart-device "ACPI\APPL0008\0"` → remove
-  + add → PrepareHardware reads the arm → D0Entry):
-  1. registry `AllowRtkitWake := 0` (the arm is consumed **before** the first message; if this
-     write fails, nothing is sent and the status is `STATUS_ACCESS_DENIED`);
-  2. the pre-session sweep: stale SMC replies dropped, SYSLOG/IOREPORT requests echoed, management
-     messages counted only;
-  3. `SET_IOP_PWR(0x220)` → HELLO → `HELLO_REPLY(min(max,12))` → EPMAP replies → STARTEP 1,2,3,4,8,0xa
-     as announced → IOP ack 0x20 → `SET_AP_PWR(0x20)` → AP ack → `STARTEP(0x20)` + SMC `INITIALIZE`
-     (0x17) → shared-buffer address inside SRAM;
-  4. battery probe: `READ_KEY #KEY`, then `GET_KEY_INFO` + `READ_KEY` per battery key (reads only);
-  5. every 100 ms: echo SYSLOG_LOG / IOREPORT 0x8, 0xc; every 5 s: battery reads.
+### Profile (re-pinned 2026-11-18)
+
+- **Runs on the GPU bench pair**, not on the Wi-Fi pair:
+  - m1n1 **6a9c2435** (`BENCH-M1N1.json` accepted, built from 54c329a4);
+  - Mu **MUSMC001** `9eb5958b289898536f8ee47dd51b59fe4c4477cc784207982207241bc7ae62ae` (unchanged,
+    re-hashed 2026-11-18);
+  - AppleSmc **0.1.0.9**: sys `82189237e5ac9821d72d294126d4a650366e48e9dabe20c246317b7e5c77449d`,
+    inf `7206bbd20cb2fc38de5c6d90933a295d3f1e598569764345bf815c66c14318fe`,
+    cat `32e848534aa68d9e0e1edf4bc954a000066e9c8eefd746f9c657c59120412b02` (re-hashed 2026-11-18).
+- **Why not the Wi-Fi pair** (fab4356f + fd94b781):
+  - The single variable must be the arm. MUSMC001 differs from the GPU-bench Mu MUCPC001 by
+    exactly SMC0. No Wi-Fi-profile Mu carries SMC0.
+  - The Wi-Fi pair's re-scan hazard does not exist on 6a9c2435: the `WIFI_PCIE_LINK` /
+    `APCIE_ECAM_FN_SET` code is not in 54c329a4 (no symbol in its Makefile or src). The GPU
+    pair neither trains the BCM4378 PCIe link nor exposes the chip's ECAM to the guest, so a
+    `pnputil` re-scan (the AppleSmc install, `/restart-device`, `/disable-device`) cannot reach
+    the Wi-Fi/Bluetooth firmware there.
+  - INT-0b (EXP2613) hung at the ordered restart on an unrelated Wi-Fi BAR abort, so the
+    integration image is not used either.
+- **What the bench must check about Wi-Fi/Bluetooth in the W0 boot** (read-only, before the
+  arm):
+  - `Get-PnpDevice -PresentOnly | ? { $_.InstanceId -like 'PCI\VEN_14E4*' }` → **empty**: no
+    BCM4378 function enumerated;
+  - `Get-NetAdapter -Physical` lists no Wi-Fi adapter;
+  - the m1n1 log has **no** `APCIE ECAM` line.
   
-  It never sends a key write, NTAP, MBSE or a PMU access.
-  - Failure once IOP and AP are ON: immediate `SET_AP_PWR(0x10)` + `SET_IOP_PWR(0x10)`
-    (quiesce, 1 s per ack).
-  - A failure before that sends nothing more; the acks continue on every tick until removal.
-- **Expected receipts.**
-  - `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters"`:
-    - `AllowRtkitWake = 0`;
-    - `RtkitWakeStatus = 0`;
-    - `RtkitWakeReceipt` (APPLESMC_TELEMETRY v3): `RtkPhase 4` (READY), `RtkFault 0`,
-      `RtkFlags` ⊇ `0x01|0x02|0x400` (HELLO, EPMAP, WOKEN), not `0x04` (NO_HELLO), not `0x800`;
-      `RtkVersion` 11 or 12, `Shmem` in `0x23FE00000–0x23FEFFFFF`.
-  - The live `SmcTelemetry` afterwards:
-    - `SyslogAcks` / `IoreportAcks` increasing or 0, `UnknownMsgs` small;
-    - battery as R2b (Win32_Battery %, rate, AC);
-    - battery strings now readable (shared buffer).
-- **End of run (exercises the quiesce):** `pnputil /disable-device "ACPI\APPL0008\0"`. That
-  triggers ReleaseHardware → quiesce. Then `SmcTelemetry`: `RtkPhase 7` (QUIESCED), `RtkFault 0`.
-  Then the normal ordered Windows restart, with the SMC handed back quiesced.
-- **Stop criteria** (any one: stop and collect, do not re-arm):
-  - `RtkitWakeStatus ≠ 0` or `RtkFault ≠ 0` in the receipt;
-  - the `pnputil` restart hangs for more than 30 s;
-  - SSH is lost;
-  - the host sees the Mac reset without a Windows-initiated PSCI reset.
-- **What a firmware-controlled reboot looks like from the bench** (the review's worst case: an
-  SMC hang or panic):
-  - SSH drops with no Windows shutdown;
-  - the m1n1 host log shows **no** `PSCI SYSTEM_RESET` / `HV BUGCHECK code=` line (Windows did not
-    ask for it);
-  - a few seconds later the proxy USB endpoints vanish and come back, and the machine sits at
-    `Running proxy` after iBoot → m1n1, as after a watchdog reset.
-  
-  With the one-shot arm already consumed, the next boot does **not** wake again: AppleSmc does
-  only the live probe. That removes the repeat mechanism. The PMU panic/error counters may have
-  advanced; read them with the census PMU cells (read-only).
-- **Recovery.**
-  - Normal launch with MUSMC001 → live attach only.
-  - If anything looks odd, boot the bench-standard MUCPC001 FD (no SMC0 device, no SMC access).
-  - If the Mac does not come back to the proxy, the operator holds the power key ≈ 10 s
-    (SMC-firmware force-off), then presses it to boot. Whether a hung SMC still honours the
-    force-off is NOT CHECKED (review §6), so **an operator must be present for W0**.
-- **Evidence.**
-  - before and after: the `Device Parameters` key dump (receipt and telemetry hex);
-  - `pnputil` outputs;
-  - the m1n1 host log around the arm (any reset line);
-  - if the Mac restarted: the PWR-R1 rev 3 census at the proxy (read-only) to learn which state
-    iBoot leaves (endpoint live or not) and the PMU counters.
+  If any of these shows the Wi-Fi chip, the wrong pair was launched: stop and relaunch the GPU
+  pair.
+- **Bench state change from tonight:** after the overnight Wi-Fi soak the bench is on the Wi-Fi
+  pair. W0 needs a prior **unattended** relaunch onto the GPU pair with MUSMC001 (the W0-prep
+  boot, below).
+
+### W0-prep (unattended, before the session; operator none)
+
+1. Launch the GPU pair with `AGX_MU_FD=J313_EFI-musmc001.fd` (`AGX_M1N1` = 6a9c2435, as
+   `BENCH-M1N1.json`).
+2. Copy the 0.1.0.9 package to `C:\stage\PWR-SMC-0.1.0.9\` and verify `Get-FileHash` against
+   the three hashes.
+3. `pnputil /add-driver C:\stage\PWR-SMC-0.1.0.9\AppleSmc.inf /install`. The device starts
+   **unarmed**: one live probe `READ_KEY #KEY`, no answer expected (EXP2607).
+4. Baseline receipt:
+   - telemetry `Version 3`, `LastStartStatus 0xC000009D` (STATUS_DEVICE_NOT_CONNECTED),
+     `RtkPhase 0`, `RtkFault 0`, `AllowRtkitWake 0`;
+   - registry: no `RtkitWakeReceipt`.
+   If the probe **is** answered (`LastStartStatus 0`, battery visible), the SMC is live without
+   a wake. W0 is then unnecessary: report and stop.
+5. Wi-Fi/BT checks above. SSH pinned. The bench stays in this boot for the session.
+
+### Operator card (times are announced by the bench at the session; each step gets a one-minute notice in chat)
+
+Pavel's part is to watch the screen, and only in the recovery case to use the power button. All
+other steps are done by the bench over SSH.
+
+| Clock | Who | Action | What Pavel sees |
+|---|---|---|---|
+| T−10 min | bench | checks: SSH alive, GPU pair + MUSMC001, 0.1.0.9 unarmed baseline, Wi-Fi/BT absent; host m1n1 log tail open | Windows desktop, no battery icon (or "no battery") |
+| T−1 min | bench → Pavel | "Через минуту — пробуждение контроллера питания" | — |
+| **T0** | bench | `reg add …\Device Parameters /v AllowRtkitWake /t REG_DWORD /d 1 /f`, then `pnputil /restart-device "ACPI\APPL0008\0"` | nothing changes on screen for ≤ 5 s |
+| T0+0:30 | bench | read `AllowRtkitWake` (must be 0), `RtkitWakeStatus`, `RtkitWakeReceipt`, `SmcTelemetry` | **PASS:** a battery icon with a percentage appears in the taskbar |
+| T0+1 … +10 | bench | R2/R2b battery checks in the same boot (below) | battery icon; the percentage matches the menu-bar value macOS last showed (±1 %) |
+| T0+12 (optional R3) | bench → Pavel, 1-min notice | "В 12:00 выдерни зарядку; в 12:30 вставь обратно" | the battery icon switches to "on battery" and back within ≤ 10 s |
+| T0+15 | bench | `pnputil /disable-device "ACPI\APPL0008\0"` (ReleaseHardware → quiesce: `SET_AP_PWR(0x10)`, `SET_IOP_PWR(0x10)`); read telemetry `RtkPhase 7` | battery icon disappears |
+| T0+17 | bench | ordered Windows restart (watchdog reset, ≈ 17 s to the proxy), then the normal relaunch of the same pair | screen goes dark, the Mac restarts, Windows comes back. **The next boot does not wake again** (arm consumed): no battery icon, as before W0 |
+
+**Stop criteria** (any one: the bench stops, does not re-arm, collects evidence, and runs the
+recovery below if needed):
+- `RtkitWakeStatus ≠ 0` or receipt `RtkFault ≠ 0`;
+- `pnputil` hangs for more than 30 s;
+- SSH is lost;
+- the Mac resets without a Windows-initiated PSCI line in the host log.
+
+### Recovery if the SMC stops answering — what Pavel does with his hands
+
+The worst case, plainly:
+- The SMC co-processor hangs or crashes during or after the wake.
+- The Mac then either restarts by itself within seconds (firmware-controlled reboot) or freezes
+  with a dark or frozen screen.
+- **No setting is changed in the SMC or anywhere persistent:** the yes covers no write, and the
+  arm is already consumed. So it cannot repeat on the next boot, and the next boot runs exactly
+  as before W0.
+
+1. **The Mac restarts by itself.** Pavel does nothing.
+   - The bench sees: SSH drops with no Windows shutdown; no `PSCI SYSTEM_RESET` / `HV BUGCHECK`
+     line in the m1n1 log; the proxy USB endpoints vanish and come back; the machine sits at
+     `Running proxy`.
+   - The bench relaunches the GPU pair with **MUCPC001** (no SMC0 device: no SMC access at all)
+     and reports.
+2. **Frozen** (no reboot, SSH gone, screen frozen or dark, and the bench reports no proxy within
+   2 minutes; the bench announces this):
+   - Pavel **presses and holds the power button (Touch ID key, top right) for 10 seconds**
+     without letting go, until the screen is off and the keyboard backlight goes dark.
+   - He releases, waits 5 seconds, then presses the power button **once, briefly** (≤ 1 s).
+   - The Mac boots: Apple logo / iBoot → our m1n1 → `Running proxy`. The bench confirms in
+     chat and relaunches with MUCPC001.
+3. **The 10 s hold does nothing** (not expected; not verified for a hung SMC):
+   - Pavel unplugs the charger and tells the bench.
+   - He does not open the machine and does not try other key combinations.
+   - The Mac will power off on its own when its protection or watchdog acts, or when the battery
+     is empty. The bench and the architect decide the next step; nothing is lost on disk
+     (Windows was idle).
+
+**How we know the SMC is healthy again:**
+1. The Mac boots to `Running proxy` after the power button (iBoot itself needs a working SMC).
+2. The read-only census at the proxy answers: `endpoint_live: false` as in EXP2607 (as found)
+   or `true`, plus the PMU cells `error_counts` / `boot_error_stage` for the record. Use rev 3
+   (gated echo; its ack gate was confirmed by the cross-review), if the architect has accepted
+   rev 3 by then; otherwise skip this step and rely on 1 and 3.
+3. The next Windows boot with MUSMC001 + 0.1.0.9 unarmed shows `SmcTelemetry` `RtkFault 0`.
+4. Charging works (charger LED / battery percentage rising in a later armed boot).
+
+### PASS receipts (all must hold)
+
+- Registry `Device Parameters`:
+  - `AllowRtkitWake = 0` (consumed);
+  - `RtkitWakeStatus = 0`;
+  - `RtkitWakeReceipt` (APPLESMC_TELEMETRY v3): `RtkPhase 4` (READY), `RtkFault 0`;
+    `RtkFlags` ⊇ `0x01|0x02|0x400` (HELLO, EPMAP, WOKEN) and contains neither `0x04` (NO_HELLO)
+    nor `0x800` (STALE_PROBE); `RtkVersion` 11 or 12; `Shmem` in `0x23FE00000–0x23FEFFFFF`;
+    `LastStartStatus 0`.
+- Live `SmcTelemetry` at T0+5 min: `RtkFault 0`, `Timeouts 0`, `KeysUsable ≥ 20`,
+  `BatteryTag ≠ 0`.
+- At T0+15: after `/disable-device`, `RtkPhase 7` (QUIESCED) and `RtkFault 0`.
+- No unexpected reset in the host log.
+
+### Follow-ups that need nobody (same boot, right after PASS)
+
+The session stays READY until T0+15. During T0+1…+10 the bench runs, unattended:
+- **R2** collection block (device status, `SmcTelemetry`, `Win32_Battery`,
+  `powercfg /batteryreport`, `powercfg /a`);
+- **R2b** criteria, since 0.1.0.9 contains 0.1.0.4's WMI and alert fixes:
+  - `Win32_Battery.EstimatedChargeRemaining` and `PowerStatus.BatteryLifePercent` = telemetry
+    `Percent` ± 1;
+  - `root\wmi BatteryStatus` populated, `DischargeRate` = |telemetry Rate| ± 5 %;
+  - `PowerLineStatus` = CHIS;
+  - `BatteryStaticData.DesignedCapacity` ≈ 49 932 mWh, `DefaultAlert1 < DefaultAlert2`;
+  - battery strings (`BatteryDeviceName` via `powercfg /batteryreport`) now readable, thanks to
+    the shared buffer.
+
+Arm rules:
+- These need no re-arm: same boot, same READY session.
+- **A later boot needs a new arm** (one-shot), i.e. a second wake. W0's yes covers W0. Repeating
+  the wake in later boots, attended or not, needs the architect's call after W0 PASS. The
+  recommendation, if W0 passes cleanly, is yes for one armed boot per scheduled battery run,
+  still one-shot and still with the receipt.
+- An automatic wake on every boot is a separate decision (see the Pavel page) and is not
+  implemented.
 
 ---
 
