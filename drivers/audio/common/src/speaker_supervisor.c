@@ -217,11 +217,11 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
     }
     AaSpkDone(&ss->model, a, ok);
     if (a.kind == AA_SA_SDZ_RELEASE)
-        ss->sdz_fresh &= (uint8_t)~1u; /* a refused RELEASE needs nothing more: the page is LOW, the
+        ss->sdz_fresh = (uint8_t)(ss->sdz_fresh & ~1u); /* a refused RELEASE needs nothing more: the page is LOW, the
                                         * retry (if any) comes from SsSdzRetryEvent */
     if (a.kind == AA_SA_SDZ_RENEW && (ss->sdz_fresh & 2u)) {
         struct sdzp_res r = ss->sdz_renew;
-        ss->sdz_fresh &= (uint8_t)~2u;
+        ss->sdz_fresh = (uint8_t)(ss->sdz_fresh & ~2u);
         if (!ok && r.cls == SDZP_FAULT) {
             struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
             SpAmpFault(&ss->prot);
@@ -249,12 +249,12 @@ int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms)
     case SDZP_CTRL_RELEASE:
         r = SdzpRelease(&ss->page, lease_ms);
         ss->sdz_release = r;
-        ss->sdz_fresh |= 1u;
+        ss->sdz_fresh = (uint8_t)(ss->sdz_fresh | 1u);
         break;
     case SDZP_CTRL_RENEW:
         r = SdzpRenew(&ss->page, lease_ms);
         ss->sdz_renew = r;
-        ss->sdz_fresh |= 2u;
+        ss->sdz_fresh = (uint8_t)(ss->sdz_fresh | 2u);
         break;
     case SDZP_CTRL_DROP:
         r = SdzpDrop(&ss->page);

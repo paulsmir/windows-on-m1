@@ -235,7 +235,7 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
     Reset(p);
     if (p->hard || !p->io || !p->attached) {
         Inc(&p->local_refusals);
-        return Finish(p, cmd, Res(SDZP_HARD, p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE, NO_STATE, 0));
+        return Finish(p, cmd, Res(SDZP_HARD, (uint8_t)(p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE), NO_STATE, 0));
     }
     if (!lease_ms) {
         Inc(&p->local_refusals);
@@ -329,7 +329,7 @@ struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
     Reset(p);
     if (p->hard || !p->io || !p->attached) {
         Inc(&p->local_refusals);
-        return Finish(p, cmd, Res(SDZP_HARD, p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE, NO_STATE, 0));
+        return Finish(p, cmd, Res(SDZP_HARD, (uint8_t)(p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE), NO_STATE, 0));
     }
     if (!p->granted) {
         /* the model believes in a lease this driver does not hold: refuse, the model drops */
