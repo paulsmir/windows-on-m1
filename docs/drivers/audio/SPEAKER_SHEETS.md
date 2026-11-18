@@ -177,12 +177,32 @@ previous link's image/package.
   - Receipts are read by the A5 rule until the gap ring exists: a covered gap counts only if a quiesce lies inside it near its start.
   - Liveness is not read as tick evidence until D2 (executed tick only) is in the booted hash.
   - A-B against the audio-deny image (same tree without the guard): Counter-Strike fps, the GravityMark PERF window, and the lock-wait counters. No loss beyond run-to-run noise.
+- **L5 reading rule (guard review round 3, section 4.6; rev 4 of the chain, replaces the A5 rule).**
+  1. Take report R0 with the guest up, run the load with no host session, then take R1, and R2 after at least 50 ms more of guest run. Judge R2 against R0; R1's own stall is closed only in R2.
+  2. Tick gaps:
+     - `long` does not grow;
+     - each new ring entry passes only when its reasons and length are explained: PROXY with a logged host session of that length, a terminal bit, or CPU_ON / CONSOLE_FLUSH with a length of milliseconds. Anything else is an uncovered stall;
+     - `covered_long` grows by exactly the number of explained events (more than 8 new entries: the window is not judged, repeat);
+     - `skips` does not grow.
+  3. Executed ticks: the no-grant SERDES reads grow by about 1 per second.
+  4. Poll gaps on guest CPUs: uncovered at most 40 ms, ignoring a CPU turned off and on in the window, and the session-hosting CPU if `smp` calls ran in the session. `nested` = 0.
+  5. **Event stream, a condition of the boot:** one deliberate host session of at least 2 s. Each waiting CPU shows a lock wait of about that length, and an uncovered poll gap that did NOT grow to it. This is the only evidence that EL2 `wfe` wakes on the event stream on this core; the pause build is checked the same way.
+  6. A guest tool that reads the page is not run beside the driver.
+
+  Round 4 (open interval in the report, host-side clear, specific and bounded cover) will simplify points 1-2. The sheet is updated with that commit.
+- **L5 BEFORE entry names:**
+  - the 1 Hz no-grant SERDES read;
+  - the event-stream (default) or pause build;
+  - the prepare line to check: `layout 4, guard`, `cpus=`, `sdz_word=` = AP GPIO base + 0x2d4, `amp_getter=1`;
+  - the A-B against audio-deny with the lock-wait receipt in both wait modes.
 - **B3 prerequisites, in addition to those in the chain table:**
   - the launch log proves that the GPIO block is the deny hook after the final pass-through, by a deliberate guest pin-181 write counted as refused;
   - assisted launch only;
   - L5 passed on the same tree;
   - guest page protocol v4 and the amp-write gate reviewed;
-  - the RELEASE-level grant defects of round 2 fixed (D2 executed tick only, D1 terminal latch) and re-reviewed.
+  - the RELEASE-level grant defects of round 2 fixed (D2 executed tick only, D1 terminal latch) and re-reviewed (round 3: GO-with-conditions);
+  - round-3 B1 (a fatal exception inside the quiesce primitive also latches) fixed, with a test of a fault that does not return; it must be fixed before any playback stage in any case;
+  - the guest side checked against the protocol notes of round-3 B6: the sequence is never 0, each command gets a fresh sequence, RESULT's reason is the current one, there is one writer, and RELEASE waits 10 ms after the last high-to-low edge.
 
 - **Hardware unknowns: count-only reads at the earliest safe link (architect 2026-11-18).** None of them changes behaviour.
 
