@@ -1,4 +1,4 @@
-"""AUDIO-A0 rev 2 verdict logic (the live part needs the proxy).
+"""AUDIO-A0 verdict logic, rev 6 (the live part needs the proxy).
 
 Every constant the m1n1 M0/A1 plan writes must have a live-ADT comparison, and a missing
 property is a mismatch, never a pass (bench review 2026-11-17).
@@ -60,9 +60,17 @@ def matching_inventory(c):
     mappers = {f"{c['dma']['dart']}/mapper-{i}": {"phandle": 140 + i, "reg": [i]} for i in range(3) if i != sid}
     mappers[f"{c['dma']['dart']}/mapper-admac"] = {"phandle": 150, "reg": [sid]}
     parents = {c["mmio"]["admac"]["adt_path"]: [150], "/arm-io/sio": [140]}
+    # Rev 6 (P1): the amp bus names its contract SDA/SCL pins on AP, and live their words are in
+    # the I2C function (PERIPH [6:5] = 1).
+    amp = c["mmio"]["amp_i2c"]
+    bus = amp["adt_path"].rsplit("/", 1)[-1]
+    buses = {bus: {"path": amp["adt_path"], "size_cells": 3,
+                   "gpio_iic": {sig: {"pin": pin, "controller": "AP"} for sig, pin in amp["pins"].items()}}}
+    words = {str(pin): a0._pin_word(0x23c100000 + 4 * pin, 0x76a21 if pin in amp["pins"].values() else 0x76a02)
+             for pin in a0.AP_GPIO_PINS}
     return {"target_type": "J313", "nodes": nodes, "gpio_controllers": gpio, "i2c_children": i2c,
             "clock_frequencies": [0, 0, 0, c["soc"]["nco_ref_hz"]],
-            "dart_mappers": mappers, "iommu_parents": parents}
+            "dart_mappers": mappers, "iommu_parents": parents, "i2c_buses": buses, "ap_gpio_pins": words}
 
 
 class FakeNode:
@@ -172,6 +180,8 @@ def fake_adt(c, mapper_admac_reg=None):
         mappers.append(FakeNode(path.rsplit("/", 1)[-1], {"AAPL,phandle": m["phandle"], "reg": reg}))
     hp, amps = c["headphone"], c["speakers"]["amps"]
     i2c_kids = {"i2c1": [], "i2c3": []}
+    fixture_pins = {c["mmio"]["amp_i2c"]["adt_path"].rsplit("/", 1)[-1]: c["mmio"]["amp_i2c"]["pins"],
+                    "i2c3": {"sda": 72, "scl": 73}}
     for i, amp in enumerate(amps):
         props, ptypes = live_i2c_reg(int(amp["addr"], 16))
         if i == 0:
@@ -196,6 +206,10 @@ def fake_adt(c, mapper_admac_reg=None):
             kids.append(leaf(path, extra, mappers))
         elif path.rsplit("/", 1)[-1] in i2c_kids:
             extra["#size-cells"] = 3  # live J313 i2c bus nodes: #size-cells 3, no #address-cells
+            pins = fixture_pins.get(path.rsplit("/", 1)[-1])
+            if pins:  # gpio-iic_* exactly as adt.py hands them over (raw bytes, live J313 layout)
+                for sig, pin in pins.items():
+                    extra[f"gpio-iic_{sig}"] = pin.to_bytes(4, "little") + bytes([2, 1, 1, 0]) + b"AP\0\0"
             kids.append(leaf(path, extra, i2c_kids[path.rsplit("/", 1)[-1]]))
         else:
             kids.append(leaf(path, extra))
@@ -410,13 +424,23 @@ class AudioA0InventoryTests(unittest.TestCase):
         # compared '/device-tree/...' paths against '/arm-io/...').  Run it on an adt.py-shaped
         # tree behind a LazyADT, with a proxy that can only read.
         reads = []
-        proxy = types.SimpleNamespace(read32=lambda addr: reads.append(addr) or 0xf)
+        # every word reads back with PERIPH [6:5] = 1 (the I2C pins' function on the machine)
+        proxy = types.SimpleNamespace(read32=lambda addr: reads.append(addr) or 0x76a21)
         inv = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c)), proxy)
         self.assertEqual(inv["target_type"], "J313")
         self.assertEqual(a0.compare(inv, self.c), [])
         self.assertTrue(all(ch["path"].startswith("/arm-io/") for bus in inv["i2c_children"].values() for ch in bus))
         self.assertIn(self.c["mmio"]["admac"]["adt_path"], inv["iommu_parents"])
-        self.assertEqual(len(reads), len(a0.POWER_PATHS))  # one PS read per gate, nothing else
+        # one PS read per gate and one read per recorded AP GPIO pin word, nothing else
+        self.assertEqual(len(reads), len(a0.POWER_PATHS) + len(a0.AP_GPIO_PINS))
+        self.assertEqual(sorted(reads[-len(a0.AP_GPIO_PINS):]),
+                         sorted(0x23c100000 + 4 * pin for pin in a0.AP_GPIO_PINS))
+        self.assertEqual(inv["ap_gpio_pins"]["199"]["periph"], 1)
+        self.assertEqual(inv["i2c_buses"]["i2c1"]["gpio_iic"]["sda"], {"raw": "c70000000201010041500000",
+                                                                         "pin": 199, "controller": "AP"})
+        offline = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c)), None)  # dry run: no read at all
+        self.assertEqual(offline["ap_gpio_pins"]["201"]["word"], None)
+        self.assertEqual(offline["ap_gpio_pins"]["201"]["addr"], hex(0x23c100000 + 4 * 201))
         bad = a0.collect(types.SimpleNamespace(adt=fake_adt(self.c, mapper_admac_reg=1)), proxy)
         self.assertTrue(any("dart sid" in p for p in a0.compare(bad, self.c)))
 
@@ -435,6 +459,7 @@ class AudioA0InventoryTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn("A0_MISMATCHES 0\n", r.stdout, r.stdout)
+        self.assertIn("audio_a0_inventory rev 6", out.read_text())
         self.assertIn("A0_DONE", r.stdout)
         receipt = json.loads(out.read_text())
         out.unlink()
@@ -442,10 +467,21 @@ class AudioA0InventoryTests(unittest.TestCase):
         self.assertEqual(receipt["target_type"], "J313")
         addrs = {c["addr"] for bus in receipt["i2c_children"].values() for c in bus}
         self.assertTrue({0x31, 0x34, 0x48} <= addrs, addrs)
-        for bus in receipt["i2c_children"].values():  # decoded by cell layout from the real bytes
-            for ch in bus:
+        for bus in ("i2c1", "i2c3"):  # decoded by cell layout from the real bytes
+            for ch in receipt["i2c_children"][bus]:
                 self.assertEqual(ch["reg"]["address_cells"], 1, ch)
                 self.assertEqual(ch["reg"]["reg_cells"], [hex(ch["addr"]), "0x9c4", "0x0", "0x0"], ch)
+        # Rev 6 (P1) on the real tree: i2c1 = the contract block, gate resolved, one child (the
+        # left amp at 0x31), SDA/SCL on AP 199/201; the USB-PD bus manager sits on i2c0.
+        i2c1 = receipt["nodes"]["/arm-io/i2c1"]
+        self.assertEqual(i2c1["reg"][0], ["0x235014000", "0x4000"])
+        self.assertTrue(i2c1["clock_gates"] and all(g["name"] for g in i2c1["clock_gates"]))
+        self.assertEqual([c["addr"] for c in receipt["i2c_children"]["i2c1"]], [0x31])
+        self.assertEqual({k: (v["controller"], v["pin"]) for k, v in receipt["i2c_buses"]["i2c1"]["gpio_iic"].items()},
+                         {"sda": ("AP", 199), "scl": ("AP", 201)})
+        self.assertTrue(any("hpm" in c["path"] for c in receipt["i2c_children"]["i2c0"]))
+        self.assertEqual(sorted(int(k) for k in receipt["ap_gpio_pins"]), [106, 152, 181, 195, 199, 201])
+        self.assertTrue(all(w["word"] is None for w in receipt["ap_gpio_pins"].values()))  # offline
 
     def test_exp2622_receipt_reproduces_the_four_mismatches(self):
         # The bench receipt of A0 rev 3: every child present at its path with the right
@@ -454,7 +490,12 @@ class AudioA0InventoryTests(unittest.TestCase):
         inv = copy.deepcopy(self.ok)
         inv["i2c_children"] = rec["i2c_children"]
         inv["gpio_controllers"] = rec["gpio_controllers"]
-        self.assertEqual(a0.compare(inv, self.c), rec["verdict"])
+        problems = a0.compare(inv, self.c)
+        self.assertEqual([p for p in problems if not p.startswith("amp bus:")], rec["verdict"])
+        # Rev 6's amp-bus row catches the same defect on its own (0x9c4 << 32 | 0x31 is no I2C address).
+        self.assertEqual([p for p in problems if p.startswith("amp bus:")],
+                         ["amp bus: i2c1 children at ['0x9c400000031'] != contract amp(s) ['0x31'] "
+                          "(the amp must be the bus's only device)"])
         self.assertEqual(len(rec["verdict"]), 4)
         for kids in rec["i2c_children"].values():
             for k in kids:
@@ -491,12 +532,73 @@ class AudioA0InventoryTests(unittest.TestCase):
         text = src.read_text()
         block = text[text.index("hv_apple_audio_power_paths[] = {"):]
         block = block[:block.index("};")]
-        self.assertEqual(re.findall(r'"([^"]+)"', block), list(a0.POWER_PATHS))
+        # Entries are string literals or generated-header macros (P1: HV_APPLE_AUDIO_AMP_I2C_ADT_PATH).
+        hdr = (src.parent / "hv_apple_audio_j313.generated.h").read_text()
+        macros = dict(re.findall(r'#define (HV_APPLE_AUDIO_\w+) "([^"]+)"', hdr))
+        entries = re.findall(r'"([^"]+)"|\b(HV_APPLE_AUDIO_\w+)\b', block.split("{", 1)[1])
+        self.assertEqual([s or macros[m] for s, m in entries], list(a0.POWER_PATHS))
+
+    def test_amp_bus_rev6(self):
+        # P1 (SPEAKER_STAGE3.md 5a): the left amp must be the only device on its bus, the bus names
+        # the contract SDA/SCL pins on AP, and live those pins are in the I2C function.
+        amp = self.c["mmio"]["amp_i2c"]
+        self.assertIn(amp["adt_path"], a0.POWER_PATHS)   # its gates are a power row
+        self.assertIn(amp["adt_path"], a0.NODES)         # reg, interrupts, gates recorded
+        self.assertEqual(amp["pins"], {"sda": 199, "scl": 201})
+        for pin in list(amp["pins"].values()) + [181, 195, 106, 152]:
+            self.assertIn(pin, a0.AP_GPIO_PINS)
+
+        def other_child(inv):
+            inv["i2c_children"]["i2c1"].append({"path": "/arm-io/i2c1/x", "addr": 0x50, "functions": {}})
+        self.bad(other_child, "amp bus: i2c1 children")
+
+        def undecodable_child(inv):
+            inv["i2c_children"]["i2c1"].append({"path": "/arm-io/i2c1/x", "addr": None, "functions": {}})
+        self.bad(undecodable_child, "amp bus: i2c1 children")
+
+        def no_children(inv):
+            inv["i2c_children"].pop("i2c1")
+        self.bad(no_children, "amp bus: i2c1 children")
+
+        def wrong_pin(inv):
+            inv["i2c_buses"]["i2c1"]["gpio_iic"]["sda"]["pin"] = 72
+        self.bad(wrong_pin, "amp bus: i2c1 gpio-iic_sda")
+
+        def other_controller(inv):
+            inv["i2c_buses"]["i2c1"]["gpio_iic"]["scl"]["controller"] = "AOP"
+        self.bad(other_controller, "amp bus: i2c1 gpio-iic_scl")
+
+        def no_bus_record(inv):
+            inv.pop("i2c_buses")
+        self.bad(no_bus_record, "amp bus: i2c1 gpio-iic_sda")
+
+        def gpio_function(inv):  # pin left in GPIO mode by iBoot: the bus would not work
+            inv["ap_gpio_pins"]["201"] = a0._pin_word(0x23c100324, 0x76a02)
+        self.bad(gpio_function, "amp bus: AP GPIO 201 (scl)")
+
+        def word_missing(inv):
+            inv["ap_gpio_pins"].pop("199")
+        self.bad(word_missing, "amp bus: AP GPIO 199 (sda) config word not recorded")
+
+        # Offline (dry run): no word was read, so only the ADT rows apply.
+        inv = copy.deepcopy(self.ok)
+        inv["offline"] = True
+        inv["ap_gpio_pins"] = {k: a0._pin_word(int(v["addr"], 16), None) for k, v in inv["ap_gpio_pins"].items()}
+        self.assertEqual(a0.compare(inv, self.c), [])
+
+        # Field decode (Linux pinctrl-apple-gpio.c: DATA 0, MODE [3:1], PERIPH [6:5]).
+        w = a0._pin_word(0x23c10031c, 0x76a21)
+        self.assertEqual((w["word"], w["data"], w["mode"], w["periph"]), ("0x76a21", 1, 0, 1))
+        self.assertEqual(a0._gpio_iic(bytes.fromhex("c90000000201010041500000")),
+                         {"raw": "c90000000201010041500000", "pin": 201, "controller": "AP"})
+        self.assertEqual(a0._gpio_iic(None)["pin"], None)
 
     def test_script_is_read_only(self):
         src = (ROOT / "tools" / "audio_a0_inventory.py").read_text()
-        # the only MMIO read is the PMGR PS register read; nothing writes
+        # the only MMIO access is one read helper (PMGR PS words, AP GPIO pin words); nothing writes
         self.assertEqual(src.count("p.read32("), 1)
+        self.assertEqual(src.count("def _read32(p, addr):"), 1)
+        self.assertEqual(src.count("_read32(p, addr)") - 1, 2)  # call sites: PS word, AP GPIO pin word
         for w in ("write32(", "set32(", "clear32(", "mask32(", "write64(", "reset_panic_counter("):
             self.assertNotIn(w, src)
 

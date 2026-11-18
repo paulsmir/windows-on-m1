@@ -68,6 +68,11 @@
       "base": "0x235014000",
       "size": "0x4000",
       "optional": "amp_bus",
+      "pins": {
+        "sda": 199,
+        "scl": 201
+      },
+      "pin_function": 1,
       "source": "P1 (SPEAKER_STAGE3.md 5a): left speaker amplifier bus. Asahi t8103.dtsi i2c1 reg <0x2 0x35014000 0x0 0x4000>, AIC 628 (not routed: AppleAudio polls), pins 199/201 function 1; live J313 ADT (EXP2417 dump) /arm-io/i2c1 reg[0] = the same base and size, one child (the left amp at 0x31). Optional role: outside the six required ranges, so the m1n1 A1 check and the installed driver are unchanged; only the m1n1 APPLE_AUDIO_AMP_BUS build and the AmpBus ACPI variant use it."
     }
   },

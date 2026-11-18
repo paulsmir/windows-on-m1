@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checkpoint AUDIO-A0 rev 5: read-only audio inventory through the m1n1 proxy.
+"""Checkpoint AUDIO-A0 rev 6: read-only audio inventory through the m1n1 proxy.
 
 A0 must prove from the LIVE machine every constant the m1n1 M0/A1 plan then writes without
 looking (bench review 2026-11-17). Each constant has one comparison row in ``compare``, and a
@@ -9,7 +9,7 @@ missing property is a mismatch, never a pass:
   - the six MMIO ranges A1 maps;
   - the mca-switch reg[2] clock-mux block clk_set_mca_muxes() writes;
   - AIC 626/630 (A1 routes);
-  - the clock gates of the four nodes whose power domains A1 enables
+  - the clock gates of the nodes whose power domains A1 (and, with APPLE_AUDIO_AMP_BUS, P1) enables
     (each gate resolved to a PMGR device);
   - the NCO reference clock;
   - the speaker SDZ pin M0/A1 drive low: proven from the amplifier nodes' GPIO function
@@ -19,13 +19,25 @@ missing property is a mismatch, never a pass:
   - the DART stream A1 turns off: admac-sio's iommu-parent names exactly one mapper child of
     /arm-io/dart-sio whose reg is the contract stream (J313: mapper-admac, reg [2]), and no other
     node's iommu-parent names that mapper;
-  - audio-DART sharing.
+  - audio-DART sharing;
+  - rev 6, P1 (the left speaker amp's I2C1 bus, contract role mmio.amp_i2c): /arm-io/i2c1 reg[0]
+    (with the MMIO rows), its clock gates (with the power rows: the m1n1 APPLE_AUDIO_AMP_BUS plan
+    powers it), the amp at its contract address as the bus's ONLY child (any other device on the
+    bus stops P1 for review), the bus's gpio-iic_sda/scl naming the contract AP pins (199/201),
+    and, live, those pins' config words in the I2C peripheral function (PERIPH [6:5] = 1).
+
+Recorded only (rev 6): every I2C bus's gpio-iic_* pins and #size-cells (i2c0 too, where the
+USB-PD controllers m1n1 drives sit), and the AP GPIO config words of AP_GPIO_PINS: the I2C1
+SDA/SCL pins and, for the R3 inventory (AP_GPIO_INVENTORY.md), pins 181, 195, 106 and 152,
+each decoded into DATA bit 0, MODE [3:1] and PERIPH [6:5] (Linux pinctrl-apple-gpio.c fields).
 
 I2C children are matched by address, decoded by the reg cell layout (bus #size-cells 3 -> one
 address cell, see _i2c_reg); the receipt records each child's path, raw reg bytes and cells.
 
 Read-only:
-  - it reads the ADT and the PMGR PS registers only (PMGR is always powered; no audio MMIO);
+  - it reads the ADT, the PMGR PS registers and (rev 6) six AP GPIO pin config words, all through
+    one read helper (_read32); PMGR and the AP GPIO block are always powered; no audio MMIO and
+    no write of any kind;
   - it connects as tools/smc_census.py rev 3 does (UartInterface + M1N1Proxy + bootstrap_port +
     ProxyUtils);
   - it NEVER imports m1n1.setup, whose import resets the PMU panic counter twice
@@ -55,9 +67,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # The nodes whose clock gates hv_apple_audio.c powers (hv_apple_audio_power_paths, same order;
 # a host test keeps the two lists equal).
-POWER_PATHS = ("/arm-io/mca-switch", "/arm-io/admac-sio", "/arm-io/dart-sio", "/arm-io/i2c3")
+POWER_PATHS = ("/arm-io/mca-switch", "/arm-io/admac-sio", "/arm-io/dart-sio", "/arm-io/i2c3", "/arm-io/i2c1")
 GPIO_CONTROLLERS = ("/arm-io/gpio", "/arm-io/nub-gpio")
-I2C_BUSES = ("i2c1", "i2c3")
+I2C_BUSES = ("i2c0", "i2c1", "i2c3")
+# Rev 6: AP GPIO pin config words read (never written).  Pin numbers from the ADT/DT
+# (AP_GPIO_INVENTORY.md); the I2C1 pins are also the contract's mmio.amp_i2c.pins.
+AP_GPIO_PINS = {199: "i2c1 sda (P1)", 201: "i2c1 scl (P1)", 181: "speaker SDZ (R3)",
+                195: "AppleInput spi_en (R3)", 106: "USB-PD port-controller IRQ (R3)",
+                152: "Wi-Fi/BT PCIe PERST# (R3)"}
 NODES = ("/arm-io/mca-switch", "/arm-io/admac-sio", "/arm-io/nco", "/arm-io/dart-sio",
          "/arm-io/i2c1", "/arm-io/i2c3")
 AOP_PREFIXES = ("/arm-io/aop", "/arm-io/dart-aop", "/arm-io/admac-aop")
@@ -139,6 +156,29 @@ def _raw_prop(node, name):
         return None
 
 
+def _read32(p, addr):
+    """The tool's only MMIO access: one 32-bit read (PMGR PS word, AP GPIO pin config word)."""
+    return p.read32(addr)
+
+
+def _pin_word(addr, word):
+    """AP GPIO pin config word decoded (Linux pinctrl-apple-gpio.c: DATA bit 0, MODE [3:1],
+    PERIPH [6:5]); word None offline."""
+    rec = {"addr": _hex(addr), "word": None, "data": None, "mode": None, "periph": None}
+    if word is not None:
+        rec.update(word=_hex(word), data=word & 1, mode=(word >> 1) & 7, periph=(word >> 5) & 3)
+    return rec
+
+
+def _gpio_iic(raw):
+    """I2C bus gpio-iic_* property (live J313: 12 bytes, u32 pin, 4 flag bytes, controller tag
+    "AP"); recorded raw and decoded."""
+    if raw is None or len(raw) < 12:
+        return {"raw": raw.hex() if raw is not None else None, "pin": None, "controller": None}
+    return {"raw": raw.hex(), "pin": int.from_bytes(raw[0:4], "little"),
+            "controller": raw[8:12].rstrip(b"\0").decode("ascii", "replace")}
+
+
 def _i2c_reg(node, bus_size_cells):
     """I2C child reg decoded by its cell layout.
 
@@ -168,11 +208,11 @@ def collect(u, p):
     dt = u.adt
     pmgr = dt["/arm-io/pmgr"]
     dev_by_id = {dt.pmgr_dev_get_id(d): d for d in pmgr.devices}
-    inv = {"tool": "audio_a0_inventory rev 5",
+    inv = {"tool": "audio_a0_inventory rev 6",
            # dt is proxyutils.LazyADT: item/attribute access only (no iteration); the root's
            # properties via _properties (dt["/"] would look up a child named "").
            "target_type": dt._properties.get("target-type"),
-           "nodes": {}, "gpio_controllers": {}, "i2c_children": {},
+           "nodes": {}, "gpio_controllers": {}, "i2c_children": {}, "i2c_buses": {}, "ap_gpio_pins": {},
            "clock_frequencies": list(getattr(dt["/arm-io"], "clock_frequencies", []) or [])}
     paths = list(dict.fromkeys(NODES + POWER_PATHS))
     for node in dt["/arm-io"]:
@@ -196,7 +236,7 @@ def collect(u, p):
                 addr = pmgr.get_reg(ps.reg)[0] + ps.offset + dev.psidx * 8
                 g["ps_addr"] = _hex(addr)
                 # PMGR read: always safe; offline (recorded ADT, p is None) records no value
-                g["ps_value"] = _hex(p.read32(addr)) if p is not None else None
+                g["ps_value"] = _hex(_read32(p, addr)) if p is not None else None
             gates.append(g)
         entry["clock_gates"] = gates
         inv["nodes"][path] = entry
@@ -208,6 +248,18 @@ def collect(u, p):
             continue
         inv["gpio_controllers"][path] = {"present": True, "reg": _regs(node),
                                          "phandle": node._properties.get("AAPL,phandle")}
+    # Rev 6: AP GPIO pin config words (read only; always-on block; offline: addresses only).
+    ap = inv["gpio_controllers"].get("/arm-io/gpio") or {}
+    if ap.get("present") and ap.get("reg"):
+        ap_base, ap_size = int(ap["reg"][0][0], 16), int(ap["reg"][0][1], 16)
+        for pin, role in AP_GPIO_PINS.items():
+            if pin * 4 + 4 > ap_size:
+                inv["ap_gpio_pins"][str(pin)] = {"role": role, "outside": True}
+                continue
+            addr = ap_base + pin * 4
+            rec = _pin_word(addr, _read32(p, addr) if p is not None else None)
+            rec["role"] = role
+            inv["ap_gpio_pins"][str(pin)] = rec
     for bus in I2C_BUSES:
         children = []
         try:
@@ -216,6 +268,10 @@ def collect(u, p):
             inv["i2c_children"][bus] = children
             continue
         bus_size_cells = busnode._properties.get("#size-cells")
+        inv["i2c_buses"][bus] = {"path": _npath(busnode), "size_cells": bus_size_cells,
+                                 "gpio_iic": {name[len("gpio-iic_"):]: _gpio_iic(_raw_prop(busnode, name))
+                                              for name in sorted(busnode._properties)
+                                              if name.startswith("gpio-iic_")}}
         for child in busnode:
             addr, reg_rec = _i2c_reg(child, bus_size_cells)
             children.append({
@@ -430,6 +486,34 @@ def compare(inv, contract):
             sharers = sorted(n for n, ph in parents.items() if n != admac and pp[0] in ph)
             if sharers:
                 problems.append(f"dart sid: stream {want_sid} ({hits[0]}) shared with {sharers}")
+
+    # Rev 6, P1: the left speaker amp's bus (optional contract role amp_i2c).  Its reg[0] is a
+    # MMIO row above and its clock gates a power row (POWER_PATHS); here the device set and pins.
+    amp_mm = mm.get("amp_i2c")
+    if amp_mm:
+        bus = amp_mm["adt_path"].rsplit("/", 1)[-1]
+        want = sorted(int(a["addr"], 16) for a in contract["speakers"]["amps"] if a["i2c_bus"] == bus)
+        kids = inv.get("i2c_children", {}).get(bus)
+        got = sorted((k.get("addr") for k in kids or []), key=lambda a: (a is None, a or 0))
+        if kids is None or got != want:
+            problems.append(f"amp bus: {bus} children at {[hex(a) if isinstance(a, int) else a for a in got]} "
+                            f"!= contract amp(s) {[hex(a) for a in want]} (the amp must be the bus's only device)")
+        bus_rec = (inv.get("i2c_buses") or {}).get(bus) or {}
+        for sig, pin in sorted((amp_mm.get("pins") or {}).items()):
+            iic = (bus_rec.get("gpio_iic") or {}).get(sig) or {}
+            if iic.get("pin") != pin or iic.get("controller") != "AP":
+                problems.append(f"amp bus: {bus} gpio-iic_{sig} names {iic.get('controller')} pin "
+                                f"{iic.get('pin')} != AP pin {pin}")
+            if inv.get("offline"):
+                continue  # dry run: no register read, the word is checked on the machine
+            word = (inv.get("ap_gpio_pins") or {}).get(str(pin)) or {}
+            if word.get("word") is None:
+                problems.append(f"amp bus: AP GPIO {pin} ({sig}) config word not recorded")
+            elif word.get("periph") != amp_mm["pin_function"]:
+                problems.append(f"amp bus: AP GPIO {pin} ({sig}) word {word['word']} PERIPH {word.get('periph')} "
+                                f"!= I2C function {amp_mm['pin_function']}")
+        if not amp_mm.get("pins"):
+            problems.append("amp bus: contract mmio.amp_i2c has no pins")
 
     # Audio DART used only by ADMAC (and its parent SIO).
     allowed = {mm["admac"]["adt_path"], contract["dma"]["dart"], "/arm-io/sio"}
