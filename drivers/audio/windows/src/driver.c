@@ -109,16 +109,40 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
         return status;
     status = AaCreateCaptureCircuit(device, ctx);  /* steps 200-220 */
 #ifdef AA_SPEAKER_PROTECTION
-    if (NT_SUCCESS(status) && !NT_SUCCESS(AaCreateSpeakerCircuit(device, ctx))) /* steps 500-522 */
-        ctx->SpeakerCircuit = NULL; /* no speaker endpoint; the headphones are unaffected */
+    if (NT_SUCCESS(status)) {
+        NTSTATUS spk = AaCreateSpeakerCircuit(device, ctx); /* steps 500-522 */
+        AaSpeakerCircuitReceipt(spk); /* AddStep is overwritten by 999 / 300 / 301: its own record */
+        if (!NT_SUCCESS(spk))
+            ctx->SpeakerCircuit = NULL; /* no speaker endpoint; the headphones are unaffected */
+    }
 #endif
     if (NT_SUCCESS(status))
         AaAddReceipt(999, STATUS_SUCCESS);
     return status;
 }
 
+static ULONG g_AaLastAddStep; /* the step of the last AaAddReceipt (DeviceAdd is serial per device) */
+
+#ifdef AA_SPEAKER_PROTECTION
+/* SpkCircuitRcpt = {last step 501..522, NTSTATUS}: the speaker circuit's DeviceAdd outcome (522/0 = created). */
+VOID AaSpeakerCircuitReceipt(_In_ NTSTATUS Status)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkCircuitRcpt");
+    ULONG v[2];
+    WDFKEY key;
+
+    v[0] = g_AaLastAddStep;
+    v[1] = (ULONG)Status;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(v), v);
+    WdfRegistryClose(key);
+}
+#endif
+
 VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status)
 {
+    g_AaLastAddStep = Step;
     DECLARE_CONST_UNICODE_STRING(vStep, L"AddStep");
     DECLARE_CONST_UNICODE_STRING(vStatus, L"AddStatus");
     WDFKEY key;

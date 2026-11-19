@@ -274,7 +274,7 @@ NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 /* ------------------------------------------------------------- user volume -- */
 
 #define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
-#define AA_SPK_VOL_MIN_CDB (-9600L)  /* the element's floor (-96 dB, as the ACX AudioCodec sample) */
+#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB) /* the same in KS units, exact (F6: not -9600 x 655) */
 #define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
 
 typedef struct _AA_SPK_ELEM_CONTEXT {
@@ -282,10 +282,17 @@ typedef struct _AA_SPK_ELEM_CONTEXT {
 } AA_SPK_ELEM_CONTEXT, *PAA_SPK_ELEM_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_SPK_ELEM_CONTEXT, AaGetSpkElemContext)
 
+/* The stage ceiling in KS units (rounded toward attenuation), at least one step above the element's floor:
+ * in the floor build the ceiling (-100 dB) lies below -96 dB, so the element offers one step that the
+ * supervisor clamps to the floor anyway (F6: Max < Min there before, which AcxVolumeCreate may refuse). */
 static LONG MaxLevel(VOID)
 {
-    LONG top = AA_SPK_STAGE_CEILING_CDB < AA_SPK_VOL_MIN_CDB ? AA_SPK_VOL_MIN_CDB : AA_SPK_STAGE_CEILING_CDB;
-    return top * (AA_KS_DB / 100L) + (top * (AA_KS_DB % 100L)) / 100L;
+    LONGLONG v = (LONGLONG)AA_SPK_STAGE_CEILING_CDB * AA_KS_DB;
+    LONG top = (LONG)(v >= 0 ? v / 100 : -((-v + 99) / 100));
+
+    if (top < AA_SPK_VOL_MIN_LEVEL + AA_SPK_VOL_STEP)
+        top = AA_SPK_VOL_MIN_LEVEL + AA_SPK_VOL_STEP;
+    return top;
 }
 
 /* KS level (1/65536 dB) -> centi-dB, rounded toward attenuation. */
@@ -345,8 +352,8 @@ static NTSTATUS AaSpkVolumeAssign(ACXVOLUME Volume, ULONG Channel, LONG Level)
         return STATUS_INVALID_PARAMETER;
     if (Level > MaxLevel())
         Level = MaxLevel();
-    if (Level < AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L))
-        Level = AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L);
+    if (Level < AA_SPK_VOL_MIN_LEVEL)
+        Level = AA_SPK_VOL_MIN_LEVEL;
     for (i = 0; i < AA_SPK_CHANNELS; i++)
         if (Channel == AA_ALL_CHANNELS || Channel == i)
             dev->SpkLevel[i] = Level;
@@ -403,7 +410,7 @@ NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT C
     ACX_VOLUME_CONFIG_INIT(&vcfg);
     vcfg.ChannelsCount = AA_SPK_CHANNELS;
     vcfg.Maximum = MaxLevel();
-    vcfg.Minimum = AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L);
+    vcfg.Minimum = AA_SPK_VOL_MIN_LEVEL;
     vcfg.SteppingDelta = AA_SPK_VOL_STEP;
     vcfg.Callbacks = &vcb;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_SPK_ELEM_CONTEXT);

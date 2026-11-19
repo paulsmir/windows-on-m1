@@ -338,6 +338,9 @@ EVT_WDF_DRIVER_DEVICE_ADD AaEvtDeviceAdd;
  * reads them.  Step numbers: driver.c 10-21, render circuit 100-113, capture circuit 200-213, PrepareHardware AcxDeviceAddCircuit 300/301.
  */
 VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status);
+#ifdef AA_SPEAKER_PROTECTION
+VOID AaSpeakerCircuitReceipt(_In_ NTSTATUS Status);
+#endif
 #define AA_ADD_STEP(n, call)                                                                     \
     do {                                                                                         \
         AaAddReceipt((n), STATUS_SUCCESS);                                                       \

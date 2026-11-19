@@ -351,3 +351,11 @@ if ($ar) {
         ' prot=' + (($m -shr 16) -band 0xf) + ' linkHw=' + (($m -shr 20) -band 0xf) + ' lease=' + (($m -shr 24) -band 0xf) +
         ' linkWanted=' + (($m -shr 28) -band 0xf) + ' heldDvc=' + (RbHex $w[25]) + ' protState=' + $w[26]
 } else { 'SpkAmpRcpt none' }
+
+# SpkCircuitRcpt (speaker build): the speaker circuit's DeviceAdd outcome {last step, NTSTATUS}; 522/0x0 = created
+# with its volume and mute elements (added to the device in PrepareHardware only with SpeakerProtection 1: AddStep 302).
+$sc = $p.SpkCircuitRcpt
+if ($sc) {
+    'SpkCircuitRcpt step=' + [BitConverter]::ToUInt32($sc, 0) + ' status=0x' + [BitConverter]::ToUInt32($sc, 4).ToString('x8') +
+        $(if ([BitConverter]::ToUInt32($sc, 0) -eq 522 -and [BitConverter]::ToUInt32($sc, 4) -eq 0) { ' (created)' } else { ' (no speaker circuit)' })
+} else { 'SpkCircuitRcpt none' }
