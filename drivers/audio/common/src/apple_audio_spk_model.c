@@ -94,7 +94,12 @@ static int WantOpen(const struct aa_spk_model *m)
 /* D11: the stage ceiling without evidence (never in an evidence-only build). */
 static int WantCeil(const struct aa_spk_model *m)
 {
-    return AA_SPK_CEILING_ONLY && WantActive(m) && m->amp == AA_AMP_ACTIVE && !Fresh(m);
+#if AA_SPK_CEILING_ONLY
+    return WantActive(m) && m->amp == AA_AMP_ACTIVE && !Fresh(m);
+#else
+    (void)m;
+    return 0;
+#endif
 }
 
 /* The held register may stay as it is: OPEN only while the evidence holds; CEIL (at or below S) while
