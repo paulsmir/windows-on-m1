@@ -1187,6 +1187,54 @@ class AppleAudioSpeakerStreamTests(unittest.TestCase):
         for mod in ("src\\speaker_stream.c", "apple_audio_spk_link.c"):
             self.assertIn(mod, gated)
 
+    def test_speaker_stream_teardown_contract(self):
+        # F4 (first-sound review): the Windows-side teardown, which has no kernel harness.  Each check kills one of
+        # the review's surviving mutants: stop without DataStop; the device model's revoke without stopping running
+        # data; the DPC without the SERDES stop; unprepare without the link shutdown; DART unmap leaving PTEs.
+        def body(text, sig, end="\n}\n"):
+            b = text[text.index(sig):]
+            return b[:b.index(end)]
+
+        def case(text, label, end="break;"):
+            b = text[text.index(label):]
+            return b[:b.index(end)]
+
+        ss = re.sub(r"/\*.*?\*/", "", self._src("speaker_stream.c"), flags=re.S)
+        ds = body(ss, "static VOID DataStop(")
+        self.assertLess(ds.index("s->Running = FALSE;"), ds.index("AaMcaPlanTxStop(L, &plan)"))
+        self.assertIn("(VOID)AaRunPlan(Ctx, &plan);", ds)
+        self.assertLess(ds.index("AaMcaPlanTxStop(L, &plan)"), ds.index("AaAdmacStop(Ctx, s);"))
+        link = body(ss, "NTSTATUS AaSpeakerLinkAction(")
+        stop = case(link, "case AA_SA_FSM_STOP:")
+        self.assertIn("DataStop(Ctx, NT_SUCCESS(status) ? &l : NULL);", stop)
+        unprep = case(link, "case AA_SA_FSM_UNPREPARE:")
+        self.assertIn("!AaMcaPlanTxShutdown(&l, &plan)", unprep)
+        self.assertIn("(VOID)AaRunPlan(Ctx, &plan);", unprep)
+        self.assertIn("Ctx->SpkLinkValid = FALSE;", unprep)
+        dma = body(ss, "NTSTATUS AaSpeakerDmaAction(")
+        revoke = case(dma, "case AA_MA_FSM_STOP:", "default:")
+        run = revoke[revoke.index("if (running) {"):]
+        for needle in ("AaMcaPlanTxStop(&l, &plan)", "(VOID)AaRunPlan(Ctx, &plan);", "AaAdmacStop(Ctx, s);",
+                       "InterlockedExchange(&Ctx->SpkDmaFault, 1);", "WdfWorkItemEnqueue(Ctx->FaultWork);"):
+            self.assertIn(needle, run)
+        self.assertIn("s->Running = FALSE;", revoke[:revoke.index("if (running) {")])
+        dpc = body(ss, "VOID AaSpeakerDpcStop(")
+        self.assertIn("AaMcaPlanTxStop(&Ctx->SpkLink, &plan)", dpc)
+        self.assertIn("(VOID)AaRunPlan(Ctx, &plan);", dpc)
+        self.assertIn("InterlockedExchange(&Ctx->SpkDmaFault, 1);", dpc)
+        ad = re.sub(r"/\*.*?\*/", "", self._src("admac.c"), flags=re.S)
+        fault = body(ad, "static BOOLEAN AdFault(")
+        spk = fault[fault.index("if (S->Dir == AA_RT_SPEAKER) {"):]
+        spk = spk[:spk.index("}")]
+        self.assertLess(spk.index("AaSpeakerDpcStop(Ctx);"), spk.index("AaAdmacStop(Ctx, S);"))
+        dart = re.sub(r"/\*.*?\*/", "", self._src("dart.c"), flags=re.S)
+        unmap = body(dart, "VOID AaDmaUnmap(")
+        loop = re.search(r"for \(off = 0; off < Buffer->Bytes; off \+= AA_DART_PAGE\)\s*"
+                         r"Ctx->Dart\.L2\[AaDartL2Index\(Buffer->Iova \+ off\)\] = 0;", unmap)
+        self.assertIsNotNone(loop)
+        self.assertLess(unmap.index("KeMemoryBarrier();"), unmap.index("AaDartPlanInvalidate("))
+        self.assertIn("Buffer->Mapped = FALSE;", unmap)
+
     def test_speaker_link_only_for_the_models_action(self):
         # The one place that builds the speaker link: SpkLink(), from AaSpkNext of the model under SpkLock.
         calls = [s.name for s in SOURCES if "AaMachineSpeakerLink(" in s.read_text()]
