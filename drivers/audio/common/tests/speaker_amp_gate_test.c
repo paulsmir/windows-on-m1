@@ -767,8 +767,30 @@ static void TestAmpBusSpeed(void)
     CHECK(AaMachineI2cHz(mc, AA_MMIO_DART) == 0u && AaMachineI2cHz(NULL, AA_MMIO_CODEC_I2C) == 0u);
 }
 
+/* Candidate (c), EXP2770: the speaker endpoint starts at its lowest step (the volume element's Minimum, -96 dB),
+ * not at S: before the first user volume request the ceiling-only volume is the lowest step (0xc0) - or the
+ * floor in the floor build - and S is reached only by a deliberate volume change. */
+static void TestInitialLevelIsTheLowestStep(void)
+{
+    static struct ss_ctx ss;
+    struct aa_spk_act a = {AA_SA_AMP_DVC, 2};
+    struct aa_plan plan;
+    uint32_t lowest = Max3(Tas2770DvcRegForCentiDb(-9600), STAGE_CEIL_DVC, 0);
+
+    Prepared(&ss);
+    CHECK(SS_INITIAL_USER_CDB == -9600 && ss.user_gain_cdb == SS_INITIAL_USER_CDB);
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == lowest && lowest >= 0xc0u);
+    CHECK(SsLimitEvent(&ss).kind == SS_NO_EVENT || ss.held_dvc == 0xffffffffu);
+    (void)SsSetUserVolume(&ss, -3000);
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(Tas2770DvcRegForCentiDb(-3000), STAGE_CEIL_DVC, 0));
+    /* a re-prepare starts low again */
+    Prepared(&ss);
+    CHECK(ss.user_gain_cdb == SS_INITIAL_USER_CDB);
+}
+
 int main(void)
 {
+    TestInitialLevelIsTheLowestStep();
     TestRealWait();
     TestModifyCanRefuse();
     TestAmpBusSpeed();

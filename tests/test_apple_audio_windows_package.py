@@ -1276,6 +1276,18 @@ class AppleAudioSpeakerStreamTests(unittest.TestCase):
         add = drv[drv.index("AaCreateSpeakerCircuit(device, ctx)"):]
         self.assertIn("AaSpeakerCircuitReceipt(", add[:400])
 
+    def test_speaker_endpoint_starts_at_the_lowest_step(self):
+        # EXP2770 candidate (c): the element starts at its Minimum (-96 dB), the supervisor's user level at the same
+        # step (SS_INITIAL_USER_CDB), so S comes only from a deliberate volume change.
+        ss = re.sub(r"/\*.*?\*/", "", self._src("speaker_stream.c"), flags=re.S)
+        prep = ss[ss.index("VOID AaSpeakerStreamPrepare"):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertIn("Ctx->SpkLevel[i] = AA_SPK_VOL_MIN_LEVEL;", prep)
+        self.assertNotIn("MaxLevel()", prep)
+        self.assertIn("#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB)", ss)
+        sup = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_supervisor.h").read_text()
+        self.assertIn("#define SS_INITIAL_USER_CDB (-9600)", sup)
+
     def test_speaker_link_only_for_the_models_action(self):
         # The one place that builds the speaker link: SpkLink(), from AaSpkNext of the model under SpkLock.
         calls = [s.name for s in SOURCES if "AaMachineSpeakerLink(" in s.read_text()]
