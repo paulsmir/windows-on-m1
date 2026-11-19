@@ -173,7 +173,7 @@ struct aa_plan {
  */
 struct aa_link_config {
     uint8_t fe_cluster;     /* 0..5 */
-    uint8_t be_port;        /* 0..5 */
+    uint8_t be_port;        /* 0..5: the first backend port (RX port select, single-port links) */
     uint8_t channels;       /* active channels, 1..4 for the DMA adapter */
     uint8_t slots;          /* TDM slots per frame */
     uint8_t slot_width;     /* 16/20/24/32 */
@@ -184,14 +184,18 @@ struct aa_link_config {
     uint64_t nco_fin_hz;    /* NCO reference (ADT /arm-io clock-frequencies) */
     uint8_t nco_channel;    /* NCO feeding fe_cluster (SoC table) */
     uint8_t nclusters;      /* MCA clusters on this SoC */
-    uint8_t forbidden_port_mask; /* speaker ports of the machine: TX plans refuse them */
-    uint8_t reserved;
+    uint8_t forbidden_port_mask; /* ports of the machine's OTHER link: every plan refuses them */
+    uint8_t be_port_mask;   /* backend ports driven by this link (bit per port; be_port is always included).
+                             * Headphones: the one jack port.  Speakers (Asahi macaudio, the DT "Speakers" link:
+                             * cpu = mca 0, mca 1): ports 0 and 1, both fed by the one FE (mca_be_startup). */
     uint32_t max_bclk_hz;   /* codec/amp bit-clock ceiling */
 };
 
 int AaMcaLinkValid(const struct aa_link_config *link);
 uint32_t AaMcaNcoRate(const struct aa_link_config *link);
-/* BE startup + FE hw_params for playback (no clocks running yet). */
+/* The ports a link drives: be_port_mask | (1 << be_port); 0 for an invalid link. */
+uint32_t AaMcaLinkPorts(const struct aa_link_config *link);
+/* BE startup (every port of the link) + FE hw_params for playback (no clocks running yet). */
 int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan);
 /* BE prepare: start the frontend clocks (call after the NCO channel is enabled). */
 int AaMcaPlanClocksOn(const struct aa_link_config *link, struct aa_plan *plan);
@@ -200,7 +204,7 @@ int AaMcaPlanClocksOn(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanTxArm(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanTxRun(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan);
-/* BE shutdown: port clocks/data off, then FE clocks off. */
+/* FE clocks off, then BE shutdown: every port's data and clocks off. */
 int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan);
 
 /* Capture on the same link (Asahi mca.c, RX on SERDES B): RX conf with
@@ -272,9 +276,13 @@ int AaAdmacPlanStop(uint32_t ch, struct aa_plan *plan);
 int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 
 /* ------------------------------------------------------------------------
- * RT packet ring shared by render and capture (ACX RT packet model):
- * AA_RT_RING_PACKETS packets per stream, each in its own IOVA slot of the
- * machine's DMA window (render slots 0..1, capture 2..3).  The ADMAC
+ * RT packet ring shared by every direction (ACX RT packet model):
+ * AA_RT_RING_PACKETS packets per stream, each in its own IOVA slot.  The slot
+ * size comes from the machine's DMA window split for the two headphone-link
+ * directions (render slots 0..1, capture 2..3: the hardware-proven layout,
+ * EXP2743-2748, unchanged); the speaker direction's slots 4..5 follow the
+ * window directly (IOVA base 0x100000: 0x200000 and 0x240000), inside the same DART L2
+ * table (one L1 entry covers 32 MiB, apple_dart.h).  The ADMAC
  * descriptor length is the ACX packet size, never the 16 KiB-rounded
  * allocation; positions count completed packets.
  * ------------------------------------------------------------------------ */
@@ -285,11 +293,24 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 #define AA_HP_CHANNELS 2u
 #define AA_HP_CONTAINER_BYTES 4u
 #define AA_HP_FRAME_BYTES (AA_HP_CHANNELS * AA_HP_CONTAINER_BYTES)
-#define AA_RT_DIRS 2u
-enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1 };
+/* Speaker render stream format (SPEAKER_STAGE3 5b: 2 channels at 48 kHz, the rate the protection
+ * alphas are computed for; 32-bit containers in 32-bit TDM slots, the TAS2770 RX word length).  The
+ * same frame as the headphone link, so every RT computation shares one frame size. */
+#define AA_SPK_CHANNELS 2u
+#define AA_SPK_CONTAINER_BYTES 4u
+#define AA_SPK_FRAME_BYTES (AA_SPK_CHANNELS * AA_SPK_CONTAINER_BYTES)
+#define AA_SPK_RATE 48000u
+#define AA_RT_DIRS 3u
+#define AA_RT_HP_DIRS 2u /* directions of the headphone link: the window split (slot size) */
+enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1, AA_RT_SPEAKER = 2 };
+/* ADMAC SRAM carve-out block of a direction's channel (Linux apple-admac.c admac_alloc_sram_carveout:
+ * TX and RX have separate SRAMs of 2 KiB blocks, one block per channel).  Headphone TX and capture RX
+ * keep block 0 of their SRAM (hardware-proven); the speaker TX channel takes TX block 1.  0xffffffff for
+ * an unknown direction. */
+uint32_t AaRtAdmacCarveoutBlock(enum aa_rt_dir dir);
 
 /* Validates an ACX packet size: non-zero, whole frames, 4-byte multiple,
- * fits one IOVA slot of a window split into AA_RT_DIRS*AA_RT_RING_PACKETS. */
+ * fits one IOVA slot (AaRtSlotBytes). */
 int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes);
 /*
  * ACX RT packet layout (EXP2739: the engine asked for one packet and 0.1.12.5 refused it).  MS Learn
@@ -305,9 +326,11 @@ uint32_t AaRtChunkBytes(uint32_t count, uint32_t packet_bytes, uint32_t frame_by
 /* Buffer index and byte offset of ring descriptor `ring` (0..AA_RT_RING_PACKETS-1). */
 void AaRtDescriptor(uint32_t count, uint32_t ring, uint32_t packet_bytes, uint32_t chunk_bytes, uint32_t *buffer,
                     uint32_t *offset);
-/* IOVA slot size for a window (window / (dirs * packets)), 16 KiB multiple or 0. */
+/* IOVA slot size for a window (window / (headphone dirs * packets)), 16 KiB multiple or 0. */
 uint32_t AaRtSlotBytes(uint32_t window_bytes);
-/* IOVA offset (from the window base) for a direction's packet. */
+/* Bytes of IOVA space from the window base that the slots of every direction cover (0 if invalid). */
+uint64_t AaRtIovaSpan(uint32_t window_bytes);
+/* IOVA offset (from the window base) for a direction's packet: slot dir * packets + packet. */
 int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, uint64_t *offset);
 /* Ring index of the packet the n-th completion belongs to. */
 uint32_t AaRtPacketIndex(uint64_t completion);

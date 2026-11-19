@@ -386,8 +386,9 @@ void AaModelDone(struct aa_dev_model *m, struct aa_model_act a, int ok)
             if (a.dir == AA_RT_RENDER)
                 m->mixer_muted = 1; /* mixer mute is the first write of STOP */
         } else {
-            /* PREPARE (LinkAcquire) and UNPREPARE (LinkDown / HP mute) both mute. */
-            if (a.dir == AA_RT_RENDER || fa == AA_ACT_PREPARE)
+            /* PREPARE (LinkAcquire) and UNPREPARE (LinkDown / HP mute) both mute.  The speaker
+             * direction is not on the headphone link: its actions never touch the mixer. */
+            if (a.dir == AA_RT_RENDER || (fa == AA_ACT_PREPARE && a.dir != AA_RT_SPEAKER))
                 m->mixer_muted = 1;
         }
         break;

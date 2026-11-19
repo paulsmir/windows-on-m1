@@ -11,6 +11,14 @@
  * packet allocation/mapping, the codec probe, the DPC fault edge, deferred
  * stream cleanup, resource (MMIO) lifetime, and a failed power restore.
  *
+ * The speaker direction (AA_RT_SPEAKER, Track B) is a full direction here: ACX ownership, packet
+ * memory, DART slots and mapping, exactly as render.  Its FSM actions are the DMA permission, not the
+ * link: FSM_START grants the speaker executor the mapped packets (the speaker model's FSM_START may
+ * start the ADMAC channel only while granted), FSM_STOP revokes the grant and stops the speaker data
+ * if it still runs (MMIO only), PREPARE / UNPREPARE do nothing in hardware.  The speaker link, the
+ * amplifiers and SDZ belong to the speaker model (apple_audio_spk_model.h), which runs under its own
+ * lock; the grant (StreamLock) is the only shared state, so neither lock waits for the other.
+ *
  * Ordering: no event assumes an order that Microsoft does not document.  Each
  * event is legal in every state; where ACX/KMDF ordering is undocumented
  * (docs/drivers/audio/AUDIT_0.1.x.md, ordering table) the model makes both

@@ -89,6 +89,7 @@ int AaMachineHeadphoneLink(const struct aa_machine *m, uint32_t sample_rate,
     out->nco_channel = m->soc->nco_for_cluster[hp->fe_cluster];
     out->nclusters = m->soc->mca_nclusters;
     out->forbidden_port_mask = m->speakers.present ? m->speakers.be_port_mask : 0;
+    out->be_port_mask = hp->be_port_mask;
     out->max_bclk_hz = hp->max_bclk_hz;
     if (out->forbidden_port_mask & hp->be_port_mask)
         return -1; /* table error: headphone shares a speaker port */
