@@ -165,6 +165,9 @@ static void CheckAction(const struct aa_spk_model *m, struct aa_spk_act a)
     case AA_SA_SDZ_RELEASE:
         CHECK(Access(m) && m->power != AA_PWR_DX && !m->fault && m->prot != AA_SPK_FAULT &&
               (m->sense || AA_SPK_CEILING_ONLY) && m->fsm.hw != AA_HW_OFF && !m->sdz && !m->sdz_denied);
+        /* S8 (first-sound review F2): SDZ only for a stream that is meant to stream - m1n1 revokes a grant
+         * whose link stops, so a paused stream holds none */
+        CHECK(AaFsmDesired(&m->fsm) == AA_HW_STREAMING);
         break;
     case AA_SA_SDZ_RENEW:                                               /* S7 */
         CHECK(m->sdz && m->lease > 0 && a.arg > 0 && a.arg <= AA_SPK_LEASE_UNITS && !m->fault);
@@ -322,6 +325,74 @@ static void Open(struct aa_spk_model *m, struct aa_spk_act *log)
     CHECK(n == 2 && log[0].kind == AA_SA_SDZ_RENEW && log[0].arg == K && log[1].kind == AA_SA_AMP_DVC &&
           log[1].arg == 1);
     CHECK(m->dvc == AA_DVC_OPEN && m->lease == K);
+}
+
+/* F2 (first-sound review): SDZ is wanted only while the stream is meant to stream.  Pause: amps floored and
+ * shut down, SDZ low, then the data stops (m1n1 never sees the link stop under a grant).  Run: a fresh grant
+ * first, the floor, the data, ACTIVE.  A prepared, never-run stream keeps SDZ low.  An amp write that fails
+ * after SDZ was lost is no fault (the amps are unpowered; ask again).  F4: DMA_FAULT while streaming takes
+ * the amps down before the data stops. */
+static int At(const struct aa_spk_act *log, unsigned n, unsigned kind)
+{
+    unsigned i;
+    for (i = 0; i < n; i++)
+        if (log[i].kind == kind)
+            return (int)i;
+    return -1;
+}
+
+static void PauseRunSequences(void)
+{
+    struct aa_spk_model m;
+    struct aa_spk_act log[48], a;
+    unsigned n, c;
+
+    Up(&m, log, &n);
+    CHECK(m.sdz && m.amp == AA_AMP_ACTIVE);
+    for (c = 0; c < 3u; c++) {
+        CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
+        n = Drain(&m, 0, log);
+        CHECK(At(log, n, AA_SA_AMP_SHUTDOWN) >= 0 && At(log, n, AA_SA_SDZ_LOW) > At(log, n, AA_SA_AMP_SHUTDOWN) &&
+              At(log, n, AA_SA_FSM_STOP) > At(log, n, AA_SA_SDZ_LOW));
+        CHECK(!m.sdz && m.fsm.hw == AA_HW_PREPARED && !m.fault);
+        CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
+        n = Drain(&m, 0, log);
+        CHECK(At(log, n, AA_SA_SDZ_RELEASE) == 0 && At(log, n, AA_SA_FSM_START) > 0 &&
+              At(log, n, AA_SA_AMP_ACTIVE) > At(log, n, AA_SA_FSM_START));
+        CHECK(m.sdz && m.amp == AA_AMP_ACTIVE && !m.fault);
+    }
+    /* prepared, never run: no SDZ */
+    AaSpkInit(&m);
+    CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
+    CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(At(log, n, AA_SA_SDZ_RELEASE) < 0 && !m.sdz && m.fsm.hw == AA_HW_PREPARED);
+    /* an amp write in flight when m1n1's revoke is learnt: no fault, ask again after the retry */
+    Up(&m, log, &n);
+    CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
+    a = AaSpkNext(&m);
+    CHECK(a.kind == AA_SA_AMP_DVC || a.kind == AA_SA_AMP_SHUTDOWN);
+    CHECK(Ev(&m, AA_SE_SDZ_LOST, 0) == 0);
+    AaSpkDone(&m, a, 0);
+    CHECK(!m.fault && !m.i2c_failed && m.prot != AA_SPK_FAULT && !m.sdz && m.sdz_denied);
+    (void)Drain(&m, 0, NULL);
+    CHECK(Ev(&m, AA_SE_RUN, 0) == 0 && Drain(&m, 0, log) >= 1 && !m.sdz); /* denied until the retry */
+    CHECK(Ev(&m, AA_SE_SDZ_RETRY, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(At(log, n, AA_SA_SDZ_RELEASE) == 0 && m.sdz && m.amp == AA_AMP_ACTIVE);
+    /* the same write failing with SDZ believed high stays a fault */
+    Up(&m, log, &n);
+    CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
+    a = AaSpkNext(&m);
+    AaSpkDone(&m, a, 0);
+    CHECK(m.fault);
+    /* F4: an ADMAC fault while streaming: amps floored / shut down, SDZ low, then the link stops */
+    Up(&m, log, &n);
+    CHECK(Ev(&m, AA_SE_DMA_FAULT, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(At(log, n, AA_SA_AMP_SHUTDOWN) >= 0 && At(log, n, AA_SA_SDZ_LOW) > At(log, n, AA_SA_AMP_SHUTDOWN) &&
+          At(log, n, AA_SA_FSM_STOP) > At(log, n, AA_SA_SDZ_LOW));
+    CHECK(!m.sdz && m.amp != AA_AMP_ACTIVE && m.fsm.hw == AA_HW_PREPARED && AaFsmDesired(&m.fsm) != AA_HW_STREAMING);
 }
 
 #if AA_SPK_CEILING_ONLY
@@ -545,6 +616,7 @@ int main(void)
     CHECK(g_count > 1000u && g_open_states > 0u && g_fault_states > 0u && g_disabled_states > 0u);
     CHECK(AA_SPK_CEILING_ONLY ? g_ceil_states > 0u : g_ceil_states == 0u);
 
+    PauseRunSequences();
 #if AA_SPK_CEILING_ONLY
     CeilingSequences();
 #else

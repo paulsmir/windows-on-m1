@@ -1509,6 +1509,64 @@ static void TestCtrlResendAndLostDrop(void)
     CHECK(SsLinkAllowed(&ss, end + SDZP_MS(SS_SDZ_DROP_BOUND_MS) + SDZP_LEASE_SLACK));
 }
 
+/* F2 (first-sound review): pause/run cycles end the grant with our own DROP before the link stops, so m1n1's
+ * LINK_OFF rule never revokes and the short-grant cap never trips; a Run inside the 10 ms low time is
+ * deferred and retried, never latched; an amp write NAKed because m1n1 revoked the grant meanwhile is
+ * "ask again" (SDZ_LOST, retry), not a fault; a NAK with the grant intact stays a fault. */
+static void Step(struct ss_ctx *ss, struct fake *f, uint64_t ms, uint8_t kind)
+{
+    f->now += SDZP_MS(ms);
+    (void)SsElapse(ss, f->now);
+    Submit(ss, kind, f->now);
+}
+
+static void TestPauseRunCycles(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct aa_spk_ev ev;
+    unsigned c;
+
+    Up(&ss, &f, 0);
+    CHECK(ss.model.sdz && ss.model.amp == AA_AMP_ACTIVE);
+    for (c = 0; c < 2u * SDZP_CYCLE_CAP; c++) {
+        Step(&ss, &f, 200, AA_SE_PAUSE);
+        CHECK(!ss.model.sdz && f.state == SDZP_LOW && !ss.model.fault && ss.model.fsm.hw == AA_HW_PREPARED);
+        Step(&ss, &f, 20, AA_SE_RUN);
+        CHECK(ss.model.sdz && f.state == SDZP_GRANTED && ss.model.amp == AA_AMP_ACTIVE && !ss.model.fault);
+    }
+    CHECK(!ss.page.hard && ss.page.short_grants == 0u && ss.page.revokes == 0u &&
+          ss.page.grants == 2u * SDZP_CYCLE_CAP + 1u);
+    /* Run inside the low time: deferred, then the retry */
+    Step(&ss, &f, 200, AA_SE_PAUSE);
+    Step(&ss, &f, 2, AA_SE_RUN);
+    CHECK(!ss.model.sdz && ss.model.sdz_denied && !ss.page.hard && ss.page.retry_pending);
+    f.now = ss.page.retry_at;
+    ev = SsSdzRetryEvent(&ss);
+    CHECK(ev.kind == AA_SE_SDZ_RETRY);
+    (void)SsElapse(&ss, f.now);
+    Submit(&ss, ev.kind, f.now);
+    CHECK(ss.model.sdz && ss.model.amp == AA_AMP_ACTIVE && !ss.page.hard);
+    /* m1n1 revoked the grant (e.g. QUIESCE) and the next amp write NAKs: ask again, no fault */
+    FRevoke(&f, SDZP_R_QUIESCE);
+    Step(&ss, &f, 10, AA_SE_PAUSE);
+    CHECK(!ss.model.fault && ss.prot.state != SP_STATE_FAULT && !ss.model.sdz && ss.model.sdz_denied &&
+          f.state == SDZP_LOW && ss.page.retry_pending && !ss.page.hard);
+    Step(&ss, &f, 0, AA_SE_RUN);
+    f.now = ss.page.retry_at;
+    ev = SsSdzRetryEvent(&ss);
+    CHECK(ev.kind == AA_SE_SDZ_RETRY);
+    (void)SsElapse(&ss, f.now);
+    Submit(&ss, ev.kind, f.now);
+    CHECK(ss.model.sdz && ss.model.amp == AA_AMP_ACTIVE && !ss.model.fault);
+    /* a NAK with the grant intact: the amp is not controlled, a fault */
+    g_bus.nak_amp = -1;
+    g_bus.nak_reg = -1;
+    g_bus.nak_count = 1;
+    Step(&ss, &f, 10, AA_SE_PAUSE);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+}
+
 /* Guard round 5: DROP is honoured even when malformed (BAD_OPCODE).  A DROP answered BAD_OPCODE with our
  * sequence and the page LOW is verified (counted apart); BAD_OPCODE with the page not LOW is a failed drop. */
 static void TestDropBadOpcode(void)
@@ -1576,6 +1634,7 @@ int main(void)
     TestLeaseAfterPreemption();
     TestCtrlResendAndLostDrop();
     TestDropBadOpcode();
+    TestPauseRunCycles();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
