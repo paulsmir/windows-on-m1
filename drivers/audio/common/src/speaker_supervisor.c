@@ -863,7 +863,11 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
     }
     r->last_result = SS_RB_OK;
     r->model = ModelWord(ss);
-    ReadBackAll(ss, bus, why, now); /* v2: after every decision, OK exit only */
+    /* v2: after every decision, OK exit only.  PRE_ACTIVE excepted (run-order change after EXP2774): its 32-register
+     * snapshot is taken before FSM_START (SsReadBackInit), so ACTIVE follows the DMA start by the 5 protective
+     * reads only. */
+    if (why != SS_RB_PRE_ACTIVE)
+        ReadBackAll(ss, bus, why, now);
     return 0;
 }
 
@@ -876,6 +880,16 @@ int SsReadBackBefore(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_
     if (a.kind == AA_SA_AMP_SHUTDOWN && ss->model.amp == AA_AMP_ACTIVE && !ss->model.fault)
         return ReadBack(ss, bus, SS_RB_STOP, now);
     return 0;
+}
+
+int SsReadBackInit(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now)
+{
+    if (!ss || a.kind != AA_SA_FSM_START || !ss->model.sdz || !ss->amp || !SsAmpBusPowered(ss))
+        return 0;
+    ss->rb.version = SS_RB_VERSION;
+    ss->rb.stage = AA_SPK_STAGE_ID;
+    ReadBackAll(ss, bus, SS_RB_PRE_ACTIVE, now); /* a failed read is counted, never a decision */
+    return 1;
 }
 
 int SsReadBackAfter(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now)

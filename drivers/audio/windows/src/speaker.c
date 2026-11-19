@@ -300,6 +300,7 @@ static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
     struct aa_spk_act a;
     ULONGLONG now;
     ULONG guard = 0, reads;
+    int snap;
 
     while ((a = AaSpkNext(&Ctx->Spk.model)).kind != AA_SA_NONE && guard++ < 64u) {
         now = Now100ns();
@@ -310,9 +311,11 @@ static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
             AmpReceiptWrite(Ctx);
             continue;
         }
+        /* run order (after EXP2774): the 32-register snapshot after the amp init, before FSM_START executes */
+        snap = SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now);
         SsActionDone(&Ctx->Spk, a, Execute(Ctx, a, now) ? 1 : 0, now, Ctx->SpkSenseSeq);
         (VOID)SsReadBackAfter(&Ctx->Spk, AmpBus(Ctx), a, now); /* the registers after ACTIVE */
-        if (Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail != reads)
+        if (snap || Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail != reads)
             AmpReceiptWrite(Ctx);
     }
 }

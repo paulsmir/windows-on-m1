@@ -164,6 +164,10 @@ int SsAmpBusPowered(const struct ss_ctx *ss);
  * protection fault (SpAmpFault + PROT_FAULT); a failed read is a fault too, or SDZ_LOST when m1n1 revoked the
  * grant meanwhile.  1 = the model changed (the caller re-plans / drains); the receipt is ss->rb. */
 int SsReadBackBefore(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);
+/* Run-order change (after EXP2774): called before an action executes; for FSM_START with SDZ held (the amp init and
+ * the floor write after the release done), the 32-register SpkAmpRcpt v2 snapshot into the PRE_ACTIVE slot, before
+ * the DMA starts.  1 when it read, 0 otherwise; never a decision. */
+int SsReadBackInit(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);
 int SsReadBackAfter(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);
 int SsReadBackTick(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint64_t now);
 /* A listed amp register read (the gate's read list): SS_AMP_OK with *value, SS_AMP_REFUSED (not
