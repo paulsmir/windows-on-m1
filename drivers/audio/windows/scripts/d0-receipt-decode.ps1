@@ -780,6 +780,17 @@ if ($sn -and $sn.Length -ge 1020 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
         '    |mean| <= 20 LSB: ' + (SnMark ([math]::Abs($x.Mean) -le 20))
     }
     $vScale = 14.0 / 32768; $iScale = 3.75 / 32768
+    if ($SenseStep -eq '1a') {
+        $nf = [math]::Max($ch[1].AcMax, $ch[3].AcMax) # the worse V channel's noise floor over every chunk (LSB rms)
+        if ($nf -gt 10) {
+            '  V noise floor ' + [math]::Round($nf, 2) + ' LSB rms - floor above 10 LSB rms: stop and report (no 1a'' / 1b): ' + (SnMark $false)
+        } else {
+            $lvl = 20 * [math]::Log10([math]::Max($nf, 0.01) * 100 * $vScale / 6.31)
+            $lvl = [math]::Min(-40.0, [math]::Ceiling($lvl * 2) / 2)
+            '  1b level (V noise floor + 40 dB, next 0.5 dB step, capped at -40 dB): ' + $lvl + ' dB (V noise floor ' +
+                [math]::Round($nf, 2) + ' LSB rms = ' + [math]::Round($nf * $vScale * 1000, 3) + ' mV)'
+        }
+    }
     if ($SenseStep -eq '1a1') {
         $bad = @(1, 3) | Where-Object { $ch[$_].Thdn -ne 0xffffffffL -and $ch[$_].Thdn -gt 500000 }
         '  1a1 (-60 dB): V-channel THD+N > 50 % = distorted, stop, do not go to 1b: ' + $(if ($bad) { 'DISTORTED - STOP' } else { 'not distorted - continue to 1b' })
