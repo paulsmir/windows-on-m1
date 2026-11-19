@@ -39,10 +39,11 @@
 #include "bcmbt_caps.h"
 #include "bcmbt_lescan.h"
 #include "bcmbt_start.h"
+#include "bcmbt_timing.h"
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.21.0"
+#define BT_VERSION_STR L"0.0.22.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -112,6 +113,7 @@ typedef struct BT_DEV {
     bcmbt_cmdlog CmdLog;       /* stack command log (under Lock) */
     bcmbt_caps Caps;           /* controller capability replies the stack saw (under Lock) */
     bcmbt_lescan LeScan;       /* LE scan / reconnection counts (under Lock, 0.0.16.0) */
+    bcmbt_timing Timing;       /* ACL inter-arrival and poll-period counts (under Lock, 0.0.22.0) */
     ULONG ReceiptGen;          /* per-start generation: stamps every receipt group (0.0.16.0) */
     BOOLEAN Persistent;        /* the last chip start was decided in persistent mode (0.0.17.0) */
     bcmbt_start_state StartSt; /* persisted start state, mirrored (PASSIVE paths only) */
@@ -1478,8 +1480,10 @@ static BOOLEAN BtDeliverRuntime(PBT_DEV Ctx, UCHAR Type, const UCHAR *Data, ULON
         (VOID)bcmbt_caps_bdaddr_event(&Ctx->Caps, Ctx->HaveSetupBdAddr ? Ctx->SetupBdAddr : NULL, Data, Len);
         bcmbt_lescan_event(&Ctx->LeScan, Data, Len);   /* LE reports / connections, counts (0.0.16.0) */
     }
-    if (Type == BTHX_TYPE_ACL)
+    if (Type == BTHX_TYPE_ACL) {
         bcmbt_cmdlog_acl(&Ctx->CmdLog, 0, Data, Len);   /* by L2CAP channel, header only */
+        bcmbt_timing_acl(&Ctx->Timing, KeQueryInterruptTime());   /* 0.0.22.0: gap localisation */
+    }
     InterlockedIncrement(Type == BTHX_TYPE_EVENT ? &Ctx->EvRx : &Ctx->AclRx);
     return TRUE;
 }
@@ -1533,6 +1537,7 @@ static VOID BtTick(_In_ WDFTIMER Timer)
     if ((InterlockedIncrement(&ctx->Ticks) % 1000) == 0 && ctx->LogWork)
         WdfWorkItemEnqueue(ctx->LogWork);   /* receipts readable while the stack runs */
     WdfSpinLockAcquire(ctx->Lock);
+    bcmbt_timing_tick(&ctx->Timing, KeQueryInterruptTime());   /* 0.0.22.0: poll periods */
     if (ctx->Live && ctx->RingsOpen) {
         (VOID)BtService(ctx, BtDeliverRuntime, NULL, NULL);
         n = BtPairFifo(ctx, ctx->EvFifo, ctx->EventQ, BTHX_TYPE_EVENT, done, BT_DONE_MAX);
@@ -1988,7 +1993,7 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     bcmbt_caps caps;
     WCHAR name[24];
     unsigned i;
-    ULONG h, refused, dropped, scanEn[4], les[BCMBT_LES_WORDS], tim[3];
+    ULONG h, refused, dropped, scanEn[4], les[BCMBT_LES_WORDS], tim[3], tmg[BCMBT_TIMING_WORDS];
     ULONG dg[sizeof(Ctx->Policy.diag) / sizeof(ULONG)];
     static const PCWSTR dgName[sizeof(Ctx->Policy.diag) / sizeof(ULONG)] = {
         L"ConnReqSco", L"ConnReqAcl", L"ConnReqEsco", L"ConnReqOther", L"ConnCompleteOk",
@@ -2003,6 +2008,8 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     RtlCopyMemory(dg, &Ctx->Policy.diag, sizeof(dg));
     for (i = 0; i < BCMBT_LES_WORDS; i++)
         les[i] = bcmbt_lescan_word(&Ctx->LeScan, i);
+    for (i = 0; i < BCMBT_TIMING_WORDS; i++)
+        tmg[i] = bcmbt_timing_word(&Ctx->Timing, i);
     tim[0] = Ctx->StackFirstCmdMs;
     tim[1] = Ctx->StackLastCmdMs;
     tim[2] = Ctx->ScanOnFirstMs;
@@ -2016,6 +2023,7 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     h = BtHashBytes(h, dg, sizeof(dg));
     h = BtHashBytes(h, les, sizeof(les));
     h = BtHashBytes(h, tim, sizeof(tim));
+    h = BtHashBytes(h, tmg, sizeof(tmg));
     {
         LONG rd[2] = { Ctx->AclReadsDone, Ctx->EvReadsDone };
         h = BtHashBytes(h, rd, sizeof(rd));
@@ -2145,6 +2153,12 @@ static VOID BtWriteCmdLog(_In_ PBT_DEV Ctx, _In_ BOOLEAN Force)
     for (i = 0; i < BCMBT_LES_WORDS; i++) {
         if (NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"Les%hs", bcmbt_lescan_name(i))))
             BtReceipt(Ctx->Device, name, les[i]);
+    }
+    /* 0.0.22.0: receive-path timing (bcmbt_timing.h): ACL gaps inside an active stream and
+     * late poll ticks, to place a pointer stutter below or above this driver */
+    for (i = 0; i < BCMBT_TIMING_WORDS; i++) {
+        if (NT_SUCCESS(RtlStringCchPrintfW(name, 24, L"%hs", bcmbt_timing_name(i))))
+            BtReceipt(Ctx->Device, name, tmg[i]);
     }
     BtReceipt(Ctx->Device, L"StackFirstCmdMs", tim[0]);
     BtReceipt(Ctx->Device, L"StackLastCmdMs", tim[1]);
@@ -2354,6 +2368,7 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     bcmbt_caps_init(&ctx->Caps);
     /* salt of the in-memory address hashes: per instance, never written */
     bcmbt_lescan_init(&ctx->LeScan, (uint32_t)KeQueryInterruptTime() ^ (uint32_t)(ULONG_PTR)ctx);
+    bcmbt_timing_init(&ctx->Timing);
     ctx->StackFirstCmdMs = ctx->StackLastCmdMs = ctx->ScanOnFirstMs = MAXULONG;
     ctx->StackT0 = KeQueryInterruptTime();
     WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BtTick, ctx->PollMs);

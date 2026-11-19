@@ -442,6 +442,10 @@ class Stager(unittest.TestCase):
         for n in ("EvHwError", "EvHwErrorLastCode", "EvBufOverflow", "EvBufOverflowLastType",
                   "StackFailOther", "StackFailOtherLastOp", "StackFailOtherLastStat", "StackFailOtherLastSeq"):
             self.assertIn(f'L"{n}"', log)
+        # 0.0.22.0: timing receipts written from the snapshot, taken in the tick and ACL path
+        self.assertIn("bcmbt_timing_name(i)", log)
+        self.assertIn("bcmbt_timing_tick(&ctx->Timing, KeQueryInterruptTime())", body("static VOID BtTick("))
+        self.assertIn("bcmbt_timing_acl(&Ctx->Timing, KeQueryInterruptTime())", src)
         self.assertLess(log.index('L"EvHwError"'), log.index('L"LogGen"'))
         b3 = body("static NTSTATUS BtStage3(")
         t = b3.index('L"ChipStartSysTimeLo"')

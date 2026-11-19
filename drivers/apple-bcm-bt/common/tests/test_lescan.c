@@ -208,6 +208,52 @@ int main(void)
         CHECK(l.rl_add == 1 && l.rl_clear == 1 && l.rl_enable_last == 1 && l.rand_addr == 1 && l.create_cancel == 1);
     }
 
+    /* 4b (next package, EXP2738 gaps): radio-activity parameters of admitted-or-asked
+     * commands and of LE connection events - numbers only */
+    {
+        bcmbt_lescan r;
+        uint8_t ev2[40];
+        bcmbt_lescan_init(&r, 3u);
+        CHECK(r.rad_scan_enable == 0xffu && r.rad_adv_enable == 0xffu && r.rad_scan_types == 0xffffu);
+        {
+            static const uint8_t se[1] = { 3 }, ps[4] = { 0x00, 0x08, 0x12, 0x00 }, is[4] = { 0x00, 0x10, 0x24, 0x00 },
+                                 it[1] = { 1 }, pt[1] = { 0 }, en[1] = { 1 },
+                                 adv[15] = { 0xa0, 0x00, 0x40, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00 };
+            n = cmd(c, 0x0c1a, se, 1); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x0c1c, ps, 4); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x0c1e, is, 4); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x0c43, it, 1); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x0c47, pt, 1); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x2006, adv, 15); bcmbt_lescan_command(&r, c, n);
+            n = cmd(c, 0x200a, en, 1); bcmbt_lescan_command(&r, c, n);
+            CHECK(r.rad_scan_enable == 3);
+            CHECK(r.rad_page_iw == (0x0800u | 0x0012u << 16) && r.rad_inq_iw == (0x1000u | 0x0024u << 16));
+            CHECK(r.rad_scan_types == (1u | 0u << 8));
+            CHECK(r.rad_adv_interval == (0x00a0u | 0x0640u << 16));
+            CHECK(r.rad_adv_type_own == (0u | 1u << 8 | 0u << 16));
+            CHECK(r.rad_adv_enable == 1);
+            n = cmd(c, 0x0c1c, ps, 3); bcmbt_lescan_command(&r, c, n);   /* malformed: kept */
+            CHECK(r.rad_page_iw == (0x0800u | 0x0012u << 16));
+        }
+        {   /* LE Connection Complete: interval 12 (15 ms), latency 4, timeout 200 */
+            size_t k = 0;
+            ev2[k++] = 0x3e; ev2[k++] = 19; ev2[k++] = 0x01; ev2[k++] = 0; ev2[k++] = 0x40; ev2[k++] = 0;
+            ev2[k++] = 0; ev2[k++] = 1; memcpy(ev2 + k, A_STATIC, 6); k += 6;
+            ev2[k++] = 12; ev2[k++] = 0; ev2[k++] = 4; ev2[k++] = 0; ev2[k++] = 200; ev2[k++] = 0; ev2[k++] = 0;
+            bcmbt_lescan_event(&r, ev2, k);
+            CHECK(r.rad_conn_iv_lat == (12u | 4u << 16) && r.rad_conn_timeout == 200u && r.rad_conn_updates == 0);
+            /* Connection Update Complete: interval 6, latency 9, timeout 300 */
+            k = 0;
+            ev2[k++] = 0x3e; ev2[k++] = 10; ev2[k++] = 0x03; ev2[k++] = 0; ev2[k++] = 0x40; ev2[k++] = 0;
+            ev2[k++] = 6; ev2[k++] = 0; ev2[k++] = 9; ev2[k++] = 0; ev2[k++] = 0x2c; ev2[k++] = 0x01;
+            bcmbt_lescan_event(&r, ev2, k);
+            CHECK(r.rad_conn_iv_lat == (6u | 9u << 16) && r.rad_conn_timeout == 300u && r.rad_conn_updates == 1);
+            ev2[3] = 0x3b;   /* failed update: nothing changes */
+            bcmbt_lescan_event(&r, ev2, k);
+            CHECK(r.rad_conn_iv_lat == (6u | 9u << 16) && r.rad_conn_updates == 1);
+        }
+    }
+
     /* 5: names unique, short, non-empty; words readable */
     for (i = 0; i < BCMBT_LES_WORDS; i++) {
         const char *a = bcmbt_lescan_name((unsigned)i);
@@ -272,6 +318,7 @@ int main(void)
         bcmbt_lescan_event(&l, NULL, 10);
         bcmbt_lescan_command(&l, NULL, 10);
     }
+    CHECK(BCMBT_LES_WORDS == 75u);
     printf("bcmbt_lescan: all tests passed (%u receipt words)\n", (unsigned)BCMBT_LES_WORDS);
     return 0;
 }

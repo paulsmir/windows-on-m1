@@ -88,6 +88,17 @@ typedef struct bcmbt_lescan {
     uint32_t rpa_timeout, privacy_mode, rand_addr;
     /* LE connection completes (0x01 / 0x0A) */
     uint32_t conn_ok, conn_fail, conn_peer_mask, conn_role_mask, conn_from_wl;
+    /* next package (EXP2738 gaps): radio activity the stack set up, numbers only.  Last
+     * value asked (the verdict is in the command log), 0xFF / 0xFFFF / 0 = none yet:
+     * Write_Scan_Enable; page and inquiry scan activity (interval | window << 16, 0.625 ms
+     * slots); scan types (inquiry | page << 8, 0 standard, 1 interlaced); legacy advertising
+     * interval (min | max << 16) and type | own address type << 8 | filter policy << 16;
+     * advertising enable (0x200A, or 0x2039's Enable); the LE connection parameters of the
+     * last successful Connection Complete / Update Complete (interval | latency << 16, 1.25 ms
+     * slots; supervision timeout, 10 ms) and the number of successful updates. */
+    uint32_t rad_scan_enable, rad_page_iw, rad_inq_iw, rad_scan_types;
+    uint32_t rad_adv_interval, rad_adv_type_own, rad_adv_enable;
+    uint32_t rad_conn_iv_lat, rad_conn_timeout, rad_conn_updates;
 } bcmbt_lescan;
 
 void bcmbt_lescan_init(bcmbt_lescan *l, uint32_t salt);
@@ -99,7 +110,7 @@ void bcmbt_lescan_command(bcmbt_lescan *l, const uint8_t *cmd, size_t len);
 unsigned bcmbt_lescan_class(uint8_t addr_type, const uint8_t *addr);
 
 /* Receipts: BCMBT_LES_WORDS counters, i-th value and name (ASCII, <= 20 chars). */
-#define BCMBT_LES_WORDS 65u
+#define BCMBT_LES_WORDS 75u
 uint32_t bcmbt_lescan_word(const bcmbt_lescan *l, unsigned i);
 const char *bcmbt_lescan_name(unsigned i);
 

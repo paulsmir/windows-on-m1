@@ -10,6 +10,9 @@ void bcmbt_lescan_init(bcmbt_lescan *l, uint32_t salt)
     l->salt = salt;
     l->scan_dup_last = 0xffu;
     l->rl_enable_last = 0xffu;
+    l->rad_scan_enable = 0xffu;
+    l->rad_scan_types = 0xffffu;
+    l->rad_adv_enable = 0xffu;
 }
 
 unsigned bcmbt_lescan_class(uint8_t addr_type, const uint8_t *addr)
@@ -225,12 +228,26 @@ void bcmbt_lescan_event(bcmbt_lescan *l, const uint8_t *ev, size_t len)
             return;
         }
         inc(&l->conn_ok);
+        {   /* parameters: after the peer address (0x01) or after the two RPAs (0x0A) */
+            size_t o = ev[2] == 0x01 ? 14u : 26u;
+            if (len >= o + 6u) {
+                l->rad_conn_iv_lat = (uint32_t)bcmbt_get16(ev + o) | (uint32_t)bcmbt_get16(ev + o + 2) << 16;
+                l->rad_conn_timeout = bcmbt_get16(ev + o + 4);
+            }
+        }
         l->conn_role_mask |= 1u << (ev[6] & 7u);
         l->conn_peer_mask |= 1u << bcmbt_lescan_class(ev[7], ev + 8);
         l->peer_hash = ahash(l, ev + 8);
         l->peer_valid = 1;
         if (wl_find(l, l->peer_hash) >= 0)
             inc(&l->conn_from_wl);
+        break;
+    case 0x03:   /* LE Connection Update Complete: status, handle, interval, latency, timeout */
+        if (len >= 12u && ev[3] == 0) {
+            l->rad_conn_iv_lat = (uint32_t)bcmbt_get16(ev + 6) | (uint32_t)bcmbt_get16(ev + 8) << 16;
+            l->rad_conn_timeout = bcmbt_get16(ev + 10);
+            inc(&l->rad_conn_updates);
+        }
         break;
     default:
         break;
@@ -325,6 +342,39 @@ void bcmbt_lescan_command(bcmbt_lescan *l, const uint8_t *cmd, size_t len)
     case 0x202e: inc(&l->rpa_timeout); break;
     case 0x204e: inc(&l->privacy_mode); break;
     case 0x2005: inc(&l->rand_addr); break;
+    case 0x0c1a:   /* Write_Scan_Enable */
+        if (pl == 1)
+            l->rad_scan_enable = pr[0];
+        break;
+    case 0x0c1c:   /* Write Page Scan Activity: interval, window */
+    case 0x0c1e:   /* Write Inquiry Scan Activity */
+        if (pl == 4) {
+            uint32_t v = (uint32_t)bcmbt_get16(pr) | (uint32_t)bcmbt_get16(pr + 2) << 16;
+            if (op == 0x0c1c)
+                l->rad_page_iw = v;
+            else
+                l->rad_inq_iw = v;
+        }
+        break;
+    case 0x0c43:   /* Write Inquiry Scan Type */
+        if (pl == 1)
+            l->rad_scan_types = (l->rad_scan_types & 0xff00u) | pr[0];
+        break;
+    case 0x0c47:   /* Write Page Scan Type */
+        if (pl == 1)
+            l->rad_scan_types = (l->rad_scan_types & 0x00ffu) | (uint32_t)pr[0] << 8;
+        break;
+    case 0x2006:   /* LE Set Advertising Parameters: min, max, type, own, peer type, peer, map, filter */
+        if (pl == 15) {
+            l->rad_adv_interval = (uint32_t)bcmbt_get16(pr) | (uint32_t)bcmbt_get16(pr + 2) << 16;
+            l->rad_adv_type_own = (uint32_t)pr[4] | (uint32_t)pr[5] << 8 | (uint32_t)pr[14] << 16;
+        }
+        break;
+    case 0x200a:   /* LE Set Advertising Enable */
+    case 0x2039:   /* LE Set Extended Advertising Enable: Enable first */
+        if (pl >= 1)
+            l->rad_adv_enable = pr[0];
+        break;
     default:
         break;
     }
@@ -353,6 +403,8 @@ static const char *const names[BCMBT_LES_WORDS] = {
     "RlAdd", "RlRemove", "RlClear", "RlEnableLast",
     "RpaTimeout", "PrivacyMode", "RandAddr",
     "ConnOk", "ConnFail", "ConnPeerMask", "ConnRoleMask", "ConnFromWl",
+    "RadScanEnable", "RadPageScanIW", "RadInqScanIW", "RadScanTypes", "RadAdvInterval",
+    "RadAdvTypeOwn", "RadAdvEnable", "RadConnIvLat", "RadConnTimeout", "RadConnUpdates",
 };
 
 const char *bcmbt_lescan_name(unsigned i)
@@ -415,6 +467,16 @@ uint32_t bcmbt_lescan_word(const bcmbt_lescan *l, unsigned i)
     case 61: return l->conn_fail;
     case 62: return l->conn_peer_mask;
     case 63: return l->conn_role_mask;
-    default: return l->conn_from_wl;   /* 64 */
+    case 64: return l->conn_from_wl;
+    case 65: return l->rad_scan_enable;
+    case 66: return l->rad_page_iw;
+    case 67: return l->rad_inq_iw;
+    case 68: return l->rad_scan_types;
+    case 69: return l->rad_adv_interval;
+    case 70: return l->rad_adv_type_own;
+    case 71: return l->rad_adv_enable;
+    case 72: return l->rad_conn_iv_lat;
+    case 73: return l->rad_conn_timeout;
+    default: return l->rad_conn_updates;   /* 74 */
     }
 }
