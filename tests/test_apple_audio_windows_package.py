@@ -1531,6 +1531,42 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                      "[math]::Ceiling(", "floor above 10 LSB rms: stop and report"):
             self.assertIn(word, ps)
 
+    def test_sense_chunks_tagged_with_the_amp_state(self):
+        # v2 (after EXP2780: the right amp's amps-off chunks carried transients): the speaker model's drain publishes
+        # the amp state (ACTIVE with SDZ held) to the DPC; a chunk is ACTIVE only when the state was ACTIVE at its
+        # completion and at the previous completion with no change in between (no straddle of a transition or of a
+        # volume write); the teardown actions clear the state before they execute.
+        nc = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        spk = nc(_src("speaker.c"))
+        dl = spk[spk.index("static VOID DrainLocked("):]
+        dl = dl[:dl.index("\n}\n")]
+        pre = dl.index("AaSenseAmpBefore(Ctx, a);")
+        self.assertLess(pre, dl.index("SsActionDone("))
+        self.assertLess(dl.index("SsActionDone("), dl.index("AaSenseAmpAfter(Ctx, a);"))
+        sense = nc(_src("speaker_sense.c"))
+        before = sense[sense.index("VOID AaSenseAmpBefore("):]
+        before = before[:before.index("\n}\n")]
+        for kind in ("AA_SA_AMP_SHUTDOWN", "AA_SA_SDZ_LOW", "AA_SA_FSM_STOP", "AA_SA_FSM_UNPREPARE", "AA_SA_SENSE_STOP",
+                     "AA_SA_AMP_DVC"):
+            self.assertIn(kind, before)
+        after = sense[sense.index("VOID AaSenseAmpAfter("):]
+        after = after[:after.index("\n}\n")]
+        self.assertIn("Ctx->Spk.model.amp == AA_AMP_ACTIVE && Ctx->Spk.model.sdz", after)
+        dpc = sense[sense.index("VOID AaSenseDpc("):]
+        dpc = dpc[:dpc.index("\n}\n")]
+        self.assertIn("tag = act && Ctx->SensePrevActive && ep == Ctx->SensePrevEpoch;", dpc)
+        self.assertLess(dpc.index("tag = act"), dpc.index("AaSnrChunk(&Ctx->SenseRcpt,"))
+        self.assertIn("AA_SENSE_CHUNK_FRAMES, tag ? 1 : 0);", dpc)
+        start = sense[sense.index("NTSTATUS AaSenseStart("):]
+        self.assertIn("Ctx->SensePrevActive = FALSE;", start[:start.index("\n}\n")])
+        prep = sense[sense.index("VOID AaSensePrepare("):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertIn("AaSnrSetVoltageChannels(&Ctx->SenseRcpt, p->spk[0].vs_chan, p->spk[1].vs_chan);", prep)
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        for f in ("volatile LONG SenseAmpActive;", "volatile LONG SenseAmpEpoch;", "BOOLEAN SensePrevActive;",
+                  "LONG SensePrevEpoch;"):
+            self.assertIn(f, hdr)
+
     def test_sense_decoder_table_pinned_to_the_c_plans(self):
         # EXP2772's four FAILs were table errors: the decoder's S-SENSE expected values come from the C plans the
         # driver executes (sense_table_dump.c), each a subset of what the plans wrote; the headphone port registers
