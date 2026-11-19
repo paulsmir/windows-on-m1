@@ -225,7 +225,7 @@ class AppleIspContract(unittest.TestCase):
             self.assertNotIn("aisp_cmd_ch_start(", (WEBCAM / "windows" / other).read_text(), other)
         isr = hw[hw.index("BOOLEAN AispIsr("):]
         isr = isr[: isr.index("\n}\n") + 3]
-        dpc = self._preprocessor_branches(isr, "KeInsertQueueDpc(")
+        dpc = self._preprocessor_branches(isr, "KeInsertQueueDpc(&Dev->Dpc,")
         self.assertEqual(len(dpc), 1, dpc)
         self.assertIn(("#if AISP_STAGE >= 2", False), dpc[0])
 
@@ -281,7 +281,8 @@ class AppleIspContract(unittest.TestCase):
         "AispQuiesceTimeouts": "count", "AispSvcFaulted": "flag", "AispDapfEntries": "count",
         "AispDapfError": "status", "AispDapfProgrammed": "count", "AispDapfVerifyPass": "flag",
         "AispDapfVerifiedSlots": "count", "AispParentPowerRefusals": "count",
-        "AispDartErrorWordsAtInit": "status",
+        "AispDartErrorWordsAtInit": "status", "AispIrqStorms": "count", "AispDartStatusAtStart": "count",
+        "AispArmed": "flag",
     }
 
     def test_receipt_values_are_classified(self):
@@ -411,7 +412,8 @@ class AppleIspContract(unittest.TestCase):
         isr = fn(hw, "BOOLEAN AispIsr(")
         self.assertIn("aisp_storm_note(", isr)
         self.assertIn("KeInsertQueueDpc(&Dev->StormDpc", isr)
-        self.assertIn("IoDisconnectInterruptEx", drv[drv.index("VOID AispStormWork("):])
+        self.assertIn("AispDisconnectIrq(dev);", fn(drv, "VOID AispStormWork("))
+        self.assertIn("IoDisconnectInterruptEx", fn(drv, "static VOID AispDisconnectIrq("))
         shut = fn(hw, "VOID AispHwShutdown(PAISP_DEVICE Dev)\n{")
         self.assertIn("aisp_dart_quiesce(", shut)
 

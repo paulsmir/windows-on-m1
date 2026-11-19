@@ -77,3 +77,43 @@ uint32_t aisp_dart_service_errors(const struct aisp_dart_format *f, uint32_t n,
     }
     return faults;
 }
+
+uint32_t aisp_dart_quiesce(const struct aisp_dart_format *f, uint32_t n,
+                           uint32_t (*rd)(void *ctx, uint32_t inst, uint32_t off),
+                           void (*wr)(void *ctx, uint32_t inst, uint32_t off, uint32_t v), void *ctx)
+{
+    uint32_t held = 0;
+    if (!f || !rd || !wr || n > AISP_DART_MAX_INSTANCES || f->error_reg == 0)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (rd(ctx, i, f->error_reg) != 0)
+            held++;
+        wr(ctx, i, f->error_reg, 0xffffffffu);
+    }
+    return held;
+}
+
+void aisp_storm_init(struct aisp_storm *g)
+{
+    if (g) {
+        g->window_us = 0;
+        g->trip_us = 0;
+        g->count = 0;
+        g->tripped = false;
+    }
+}
+
+bool aisp_storm_note(struct aisp_storm *g, uint64_t now_us, bool productive)
+{
+    if (!g || g->tripped || productive)
+        return false;
+    if (g->count == 0 || now_us - g->window_us >= AISP_STORM_WINDOW_US) {
+        g->window_us = now_us;
+        g->count = 0;
+    }
+    if (++g->count <= AISP_STORM_LIMIT)
+        return false;
+    g->tripped = true;
+    g->trip_us = now_us;
+    return true;
+}

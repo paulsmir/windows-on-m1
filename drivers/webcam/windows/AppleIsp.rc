@@ -32,8 +32,11 @@
  * 13 = privacy round 3 H1-H3/G2: sticky fault seen at DIRQL, atomic latch,
  *      a fault fails a start, fault work bound to its generation; DART
  *      invalidation result (pages kept on a timeout); receipts classified,
- * 14 = 13 + PinIntersect compares against our negated height (no negation of a caller LONG). */
-#define AISP_MINOR 14
+ * 14 = 13 + PinIntersect compares against our negated height (no negation of a caller LONG),
+ * 15 = 14 + EXP2800: DART status cleared and the ISR gate open before the
+ *      line is connected, ISR storm guard (disconnect + receipt), DART status
+ *      cleared at shutdown, one-shot arm before the start-time firmware boot. */
+#define AISP_MINOR 15
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO

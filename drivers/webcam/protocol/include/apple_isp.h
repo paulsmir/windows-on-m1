@@ -645,6 +645,28 @@ uint32_t aisp_dart_service_errors(const struct aisp_dart_format *f, uint32_t n,
                                   uint32_t (*rd)(void *ctx, uint32_t inst, uint32_t off),
                                   void (*wr)(void *ctx, uint32_t inst, uint32_t off, uint32_t v), void *ctx,
                                   struct aisp_dart_fault *first);
+/* EXP2800: clear every DART status bit (write all ones, W1C) on every
+ * instance - before the fault line is connected and at every shutdown (Asahi
+ * apple_dart_hw_reset clears ERROR before the interrupt is unmasked; m1n1
+ * dart8020.py writes all ones).  Returns how many instances held any bit. */
+uint32_t aisp_dart_quiesce(const struct aisp_dart_format *f, uint32_t n,
+                           uint32_t (*rd)(void *ctx, uint32_t inst, uint32_t off),
+                           void (*wr)(void *ctx, uint32_t inst, uint32_t off, uint32_t v), void *ctx);
+
+/* Interrupt storm guard (EXP2800): unproductive invocations (nothing to
+ * acknowledge, nothing cleared) are counted per window; more than
+ * AISP_STORM_LIMIT in one window trips the guard once, and the platform masks
+ * the line (disconnect) and fails the device.  171 411/s trips in ~12 ms. */
+#define AISP_STORM_WINDOW_US 100000u
+#define AISP_STORM_LIMIT     2000u
+struct aisp_storm {
+    uint64_t window_us, trip_us;
+    uint32_t count;
+    bool tripped;
+};
+void aisp_storm_init(struct aisp_storm *g);
+/* Returns true exactly once, on the invocation that trips the guard. */
+bool aisp_storm_note(struct aisp_storm *g, uint64_t now_us, bool productive);
 uint32_t aisp_dart_l1_index(uint64_t iova);
 uint32_t aisp_dart_l2_index(uint64_t iova);
 bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size);

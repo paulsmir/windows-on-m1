@@ -214,6 +214,9 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispSetfileState", Dev->SetfileState);
     PutDword(key, L"AispFaultTeardowns", Dev->FaultTeardowns);
     PutDword(key, L"AispDartInvalTimeouts", Dev->DartInvalTimeouts);
+    PutDword(key, L"AispIrqStorms", Dev->IrqStorms);
+    PutDword(key, L"AispDartStatusAtStart", Dev->DartStatusAtStart);
+    PutDword(key, L"AispArmed", Dev->Armed);
     PutDword(key, L"AispDmaLeakedRegions", Dev->DmaLeakedRegions);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
@@ -293,8 +296,19 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->ResumeWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->FaultWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
+    dev->StormWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
+    aisp_storm_init(&dev->Storm);
+#if AISP_STAGE >= 1
+    for (CCHAR i = 0; i < 2; i++) {
+        KeInitializeDpc(&dev->StormDpc[i], AispStormDpc, dev);
+        KeSetTargetProcessorDpc(&dev->StormDpc[i], i); /* PASSIVE here; the ISR picks the other one */
+    }
+#endif
     dev->Scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(AISP_SCRATCH), AISP_POOL_TAG);
-    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL || dev->FaultWork == NULL || dev->Scratch == NULL) {
+    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL || dev->FaultWork == NULL || dev->StormWork == NULL ||
+        dev->Scratch == NULL) {
+        if (dev->StormWork != NULL)
+            IoFreeWorkItem(dev->StormWork);
         if (dev->ServiceWork != NULL)
             IoFreeWorkItem(dev->ServiceWork);
         if (dev->ResumeWork != NULL)
@@ -332,16 +346,72 @@ static NTSTATUS AispConnectIrq(PAISP_DEVICE Dev)
 #endif
 
 #if AISP_STAGE >= 1
+/* Whoever takes the pointer disconnects: PnP stop/remove or the storm work. */
 static VOID AispDisconnectIrq(PAISP_DEVICE Dev)
 {
-    if (Dev->IspInterrupt != NULL) {
+    PKINTERRUPT i = InterlockedExchangePointer((PVOID volatile *)&Dev->IspInterrupt, NULL);
+    if (i != NULL) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d;
         RtlZeroMemory(&d, sizeof(d));
         d.Version = CONNECT_LINE_BASED;
-        d.ConnectionContext.InterruptObject = Dev->IspInterrupt;
+        d.ConnectionContext.InterruptObject = i;
         IoDisconnectInterruptEx(&d);
-        Dev->IspInterrupt = NULL;
     }
+}
+
+/* EXP2800 storm guard, DISPATCH on a processor the storm is not holding. */
+VOID AispStormDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
+{
+    PAISP_DEVICE dev = Context;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(A1);
+    UNREFERENCED_PARAMETER(A2);
+    if (dev != NULL && InterlockedCompareExchange(&dev->StormOutstanding, 1, 0) == 0)
+        IoQueueWorkItem(dev->StormWork, AispStormWork, CriticalWorkQueue, dev);
+}
+
+/* PASSIVE: disconnect the interrupt (Windows masks the line once no ISR is
+ * connected), keep the device faulted, write the receipt.  Not under
+ * StateLock: a detection holding it must not keep the storm alive. */
+VOID AispStormWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    PAISP_DEVICE dev = Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (dev == NULL)
+        return;
+    AispDisconnectIrq(dev);
+    dev->IrqStorms++;
+    InterlockedExchange(&dev->DeviceFault, 1);
+    AispWriteReceipt(dev, L"irq-storm", STATUS_DEVICE_HARDWARE_ERROR);
+    InterlockedExchange(&dev->StormOutstanding, 0); /* last access to dev */
+}
+
+/* One-shot arm (EXP2800 process fix): TRUE when Device Parameters AispArm
+ * was 1; the value is deleted, so the next start is inert again. */
+static BOOLEAN AispArmConsume(PAISP_DEVICE Dev)
+{
+#if AISP_ARM_GATE
+    HANDLE key;
+    UNICODE_STRING n;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG got = 0;
+    BOOLEAN armed = FALSE;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Dev->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&n, L"AispArm");
+    if (NT_SUCCESS(ZwQueryValueKey(key, &n, KeyValuePartialInformation, buf, sizeof(buf), &got))) {
+        const KEY_VALUE_PARTIAL_INFORMATION *v = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        armed = v->Type == REG_DWORD && v->DataLength == sizeof(ULONG) && *(const ULONG *)v->Data == 1;
+        (void)ZwDeleteValueKey(key, &n);
+    }
+    ZwClose(key);
+    Dev->Armed = armed ? 1u : 0u;
+    return armed;
+#else
+    Dev->Armed = 1;
+    UNREFERENCED_PARAMETER(Dev);
+    return TRUE;
+#endif
 }
 #endif
 
@@ -378,24 +448,42 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     if (!NT_SUCCESS(status))
         return status;
     AispHwInitOps(dev);
+    /* EXP2800: every DART status bit is cleared (a previous instance or boot
+     * may have left one holding the level line) and the ISR's DART gate is
+     * open BEFORE the line is connected, so the first invocation can always
+     * clear what asserts it (Asahi apple_dart_hw_reset order). */
+    AispStateLock(dev);
+    dev->InD0 = TRUE; /* PnP start leaves the device in D0 */
+    AispHwQuiesceDart(dev);
+    AispHwSetRegsLive(dev, TRUE);
+    AispStateUnlock(dev);
+    aisp_storm_init(&dev->Storm);
 #if AISP_CONNECT_IRQ
     /* Interrupts before detection (S1b): the boot doorbells and the detection
      * replies raise the ISP line once mbox_irq_enable = ALL; the DART line
-     * carries faults.  The ISR's DART part opens only with RegsLive. */
+     * carries faults. */
     status = AispConnectIrq(dev);
     if (!NT_SUCCESS(status)) {
         AispWriteReceipt(dev, L"interrupt", status);
+        AispStateLock(dev);
+        AispHwSetRegsLive(dev, FALSE);
+        AispStateUnlock(dev);
         AispHwUnmapWindows(dev);
         return status;
     }
 #endif
+    /* EXP2800 process fix: no firmware boot at device start unless the bench
+     * armed this start (one-shot).  Unarmed, the device starts inert: no ISP
+     * power, no firmware, no filter. */
+    if (!AispArmConsume(dev)) {
+        AispWriteReceipt(dev, L"start-unarmed", STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
     /* Boot, prove the firmware answers and the sensor has a table entry, then
      * suspend and power down (Asahi apple_isp_detect_camera at probe).  Every
      * boot/shutdown runs under StateLock (R4); the KS calls below run outside
      * it (R5: never StateLock -> KS internal mutex). */
     AispStateLock(dev);
-    dev->InD0 = TRUE; /* PnP start leaves the device in D0 */
-    AispHwSetRegsLive(dev, TRUE);
     status = AispHwDetect(dev);
     AispStateUnlock(dev);
     AispWriteReceipt(dev, NT_SUCCESS(status) ? L"detect-ok" : L"detect", status);
@@ -463,7 +551,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
          * queued resume restart found InD0 FALSE and only has to return. */
         /* 30 s deadline in interrupt time (a 1 ms delay lasts a whole tick). */
         for (ULONG64 t0 = KeQueryInterruptTime(); (InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 ||
-                                                   InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0) &&
+                                                   InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0 ||
+                                                   InterlockedCompareExchange(&dev->StormOutstanding, 0, 0) != 0) &&
                                                   KeQueryInterruptTime() - t0 < 300000000ull;) {
             LARGE_INTEGER t;
             t.QuadPart = -10000;
@@ -474,7 +563,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         int rc = aisp_svc_remove(&dev->Svc);
         KeReleaseSpinLock(&dev->SvcLock, irql);
         if (rc != AISP_OK || InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 ||
-            InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0) {
+            InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0 ||
+            InterlockedCompareExchange(&dev->StormOutstanding, 0, 0) != 0) {
             /* A work item can still run: leak the context and both work items
              * with it (third review N2; DMA and mappings are leaked already). */
             AispWriteReceipt(dev, L"remove-leaked", STATUS_DEVICE_BUSY);
@@ -488,6 +578,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
             IoFreeWorkItem(dev->ResumeWork);
         if (dev->FaultWork != NULL)
             IoFreeWorkItem(dev->FaultWork);
+        if (dev->StormWork != NULL)
+            IoFreeWorkItem(dev->StormWork);
         for (ULONG i = 0; i < 2; i++)
             if (dev->Staging[i] != NULL)
                 ExFreePoolWithTag(dev->Staging[i], AISP_POOL_TAG);

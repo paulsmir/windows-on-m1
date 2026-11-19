@@ -155,6 +155,8 @@ static NTSTATUS AllocPage16k(PAISP_DEVICE Dev, SIZE_T Size, PVOID *Va, PVOID *Ba
 }
 
 #define DREG(d, off) ((volatile ULONG *)((d) + (off)))
+static uint32_t IsrDartRead(void *Ctx, uint32_t Inst, uint32_t Off);
+static void IsrDartWrite(void *Ctx, uint32_t Inst, uint32_t Off, uint32_t V);
 
 /* Register sequences follow m1n1 src/dart.c for the SoC's DART format. */
 /* Returns FALSE if any instance still reported busy after 100 us: the
@@ -942,6 +944,9 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
             RtlZeroMemory(Dev->L2Va[i], AISP_PAGE);
     BOOLEAN unmapped = Dev->L1Va == NULL || DartInvalidate(Dev);
     ScrubFrameDma(Dev); /* round 2, R3: ASC halted and the DART mapping gone, then the frame pages */
+    /* EXP2800: leave no DART status bit for a later instance or boot. */
+    (void)aisp_dart_quiesce(aisp_dart_format(Dev->Soc->dart_gen), Dev->Soc->dart_count, IsrDartRead, IsrDartWrite,
+                            Dev);
     aisp_shutdown(&Dev->Ops, &Dev->Boot);
     {
         KIRQL irql;
@@ -1032,6 +1037,14 @@ static void IsrDartWrite(void *Ctx, uint32_t Inst, uint32_t Off, uint32_t V)
  * Mailbox part (Asahi apple_isp_isr): acknowledge, count, and in stage 2
  * queue the DPC.  Register access is gated: the DART part on RegsLive (D0,
  * windows mapped), the mailbox part on the READY phase. */
+/* PASSIVE, DART windows mapped and ps_isp_sys on: clear every DART status
+ * bit before the fault line is connected (EXP2800; Asahi apple_dart_hw_reset). */
+VOID AispHwQuiesceDart(PAISP_DEVICE Dev)
+{
+    Dev->DartStatusAtStart = aisp_dart_quiesce(aisp_dart_format(Dev->Soc->dart_gen), Dev->Soc->dart_count,
+                                               IsrDartRead, IsrDartWrite, Dev);
+}
+
 BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
 {
     PAISP_DEVICE Dev = Context;
@@ -1039,6 +1052,8 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
     UNREFERENCED_PARAMETER(Interrupt);
     if (Dev == NULL)
         return FALSE;
+    if (Dev->Storm.tripped)
+        return TRUE; /* the disconnect is on its way (StormWork); claim and leave */
     if (InterlockedCompareExchange(&Dev->RegsLive, 0, 0) != 0) {
         uint32_t n = aisp_dart_service_errors(aisp_dart_format(Dev->Soc->dart_gen), Dev->Soc->dart_count,
                                               IsrDartRead, IsrDartWrite, Dev, &Dev->DartFault);
@@ -1058,6 +1073,20 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
             InterlockedIncrement(&Dev->IspIrqs);
             claimed = TRUE;
         }
+    }
+    /* EXP2800: a status bit without FLAG can hold the level line; clear
+     * everything.  Anything still unproductive feeds the storm guard. */
+    if (!claimed && InterlockedCompareExchange(&Dev->RegsLive, 0, 0) != 0 &&
+        aisp_dart_quiesce(aisp_dart_format(Dev->Soc->dart_gen), Dev->Soc->dart_count, IsrDartRead, IsrDartWrite,
+                          Dev) != 0)
+        claimed = TRUE;
+    if (aisp_storm_note(&Dev->Storm, KeQueryInterruptTime() / 10u, claimed != FALSE)) {
+        PROCESSOR_NUMBER pn;
+        KeGetCurrentProcessorNumberEx(&pn);
+        InterlockedExchange(&Dev->DeviceFault, 1);
+        /* the DPC must run on a processor this storm is not holding */
+        KeInsertQueueDpc(&Dev->StormDpc[pn.Group == 0 && pn.Number == 0 ? 1 : 0], NULL, NULL);
+        return TRUE;
     }
 #if AISP_STAGE >= 2
     /* Mailbox work or a DART fault: the DPC serves the rings, or after a

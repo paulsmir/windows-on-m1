@@ -61,6 +61,12 @@
 #define AISP_NO_CH_START 0
 #endif
 #define AISP_S2A_HOLD_MS 2000u
+/* EXP2800 process fix: the firmware boots at device start only after the
+ * bench armed it (Device Parameters AispArm = 1, consumed by that start).  A
+ * camera package left installed across a reboot then starts inert. */
+#ifndef AISP_ARM_GATE
+#define AISP_ARM_GATE 1
+#endif
 /* Receipt AispSetfileState (privacy review P7): the stream is uncalibrated in
  * every state except LOADED. */
 #define AISP_SETFILE_ABSENT    0u
@@ -178,6 +184,16 @@ typedef struct _AISP_DEVICE {
     ULONG StreamGen;          /* core gen: incremented by every acquisition (StreamLock) */
     ULONG FaultGen;           /* generation the queued fault work belongs to (round 3 G2) */
     ULONG DartInvalTimeouts;  /* receipt: DART invalidations not confirmed */
+    /* EXP2800 storm guard: the ISR counts unproductive invocations (core
+     * aisp_storm); a trip queues a DPC on another processor, which queues
+     * StormWork, which disconnects the interrupt (Windows then masks the line). */
+    struct aisp_storm Storm;
+    KDPC StormDpc[2];         /* targeted at processors 0 and 1: queue the one not running the ISR */
+    PIO_WORKITEM StormWork;
+    LONG StormOutstanding;
+    ULONG IrqStorms;          /* receipt: guard trips (line disconnected) */
+    ULONG DartStatusAtStart;  /* receipt: DART instances that held status bits at start (cleared) */
+    ULONG Armed;              /* receipt: this start consumed the one-shot arm */
     ULONG DmaLeakedRegions;   /* receipt: regions zeroed but kept (invalidation unconfirmed) */
     ULONG FaultTeardowns;     /* receipt */
     struct aisp_session_ops SsOps; /* core sequencer callbacks (hw.c SsOps) */
@@ -264,6 +280,9 @@ BOOLEAN AispHwResumeShouldRestart(PAISP_DEVICE Dev); /* StateLock held; core ais
 BOOLEAN AispHwFaultWorkApplies(PAISP_DEVICE Dev);    /* StateLock held; core aisp_policy_fault_work */
 VOID AispHwAcquire(PAISP_DEVICE Dev);                /* StateLock held; core aisp_policy_acquire */
 IO_WORKITEM_ROUTINE AispFaultWork;
+IO_WORKITEM_ROUTINE AispStormWork;
+KDEFERRED_ROUTINE AispStormDpc;
+VOID AispHwQuiesceDart(PAISP_DEVICE Dev);
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);
 VOID AispHwStopStream(PAISP_DEVICE Dev);
