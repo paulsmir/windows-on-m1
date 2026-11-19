@@ -62,6 +62,17 @@ class WebcamPackageRegistry(unittest.TestCase):
         bad = conflicts(self.packages, tree_minor(), dsh.worktree_hash())
         self.assertEqual(bad, [], "bump AISP_MINOR (AppleIsp.rc + vcxproj TimeStamp) before packaging")
 
+    def test_start_capable_artifacts_blocked_before_privacy_review(self):
+        """Privacy review P4: a stage-2 artifact without AISP_NO_CH_START can
+        start the sensor channel; none is for the bench before the S2
+        privacy review passes."""
+        for p in self.packages:
+            leaf = p["artifact"].rstrip("/").split("/")[-1]
+            capable = leaf.startswith("stage2") and "nostart" not in leaf
+            self.assertEqual(p.get("start_capable"), capable, p["version"])
+            if capable:
+                self.assertEqual(p.get("bench"), "blocked until the S2 privacy review passes", p["version"])
+
     def test_check_catches_the_0_8_defect(self):
         """RED case kept as a regression: the 5cd17f32 tree at minor 8
         conflicts with the recorded c7046e1c / 23528973 packages."""

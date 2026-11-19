@@ -8,27 +8,29 @@ Inside S1b there is one **ATOMIC CONTRACT: "m1n1 route + driver connect".** Reas
 
 Every step boots the ISP firmware, so the **indicator must be observed**: by Pavel until the phone observer's control has passed. Expected **dark** in both steps; no `CH_START` exists in a stage-1 build. Lit = privacy finding, stop the camera line (PRIVACY.md).
 
-## Packages (one source, commit `23af62b260a02cf6ea42af66b8ae34ef76020e9e`; registry `drivers/webcam/windows/PACKAGES.json`)
+## Packages (one source, commit `91f279769fb966bb36e5feee82851554d487eb83`; registry `drivers/webcam/windows/PACKAGES.json`)
 
 | Step | Version | Location | `AppleIsp.sys` | `.inf` | `.cat` |
 |---|---|---|---|---|---|
-| S1a2 | **0.9.1.1** stage 1 + diag | `.local/experiments/webcam-pkg-v9-23af62b2/stage1-diag/` | `46a92e8b17fc1239e2e275946b06f396982c8317238fd7301f4ad54826e231a9` | `f56f9a4b…` | `b0e588ee…` |
-| S1b | **0.9.1.3** stage 1 + diag + irq | `…/stage1-diag-irq/` | `a7b6cf82f879771d1ebb988fa6f60dd1d5b08c5f431cc3b7fc761a1f96bd0600` | `8dc4b3c6…` | `0b3fbfef…` |
+| S1a2 | **0.10.1.1** stage 1 + diag | `.local/experiments/webcam-pkg-v10-91f27976/stage1-diag/` | `8c80eded0b4066f3e79cd66849268113fd15fa20c664ddd1d3b12935fbca7cc1` | `5f9d930c…` | `ff1c158b…` |
+| S1b | **0.10.1.3** stage 1 + diag + irq | `…/stage1-diag-irq/` | `f514dcc280acc516cf24ecc86aa32d302b3116b4677e8b7892d3fd24a86f663b` | `5bcd09be…` | `b25a2e27…` |
 
 - Both packages: signer 35F48BAE (sys and cat), DriverVer = FileVersion, infverif VALID, and the same source. The only difference is the build flag `AISP_IRQ`.
-- **Withdrawn, do not install:** every 0.8.x package. They were moved to `.local/experiments/webcam-withdrawn/`, because two sources had been packaged under one version.
+- **Withdrawn or superseded, do not install:** every 0.8.x and 0.9.x package, all under `.local/experiments/webcam-withdrawn/`.
+- 0.10 carries the privacy review fixes P1–P8.
 
 ## S1a2: the main-line fixes, alone
 
 - **Pair:** EXP2740's, m1n1 `f22f2186` + Mu MUCAMWIFI002-cam `abadb7e3`.
-- **One variable against EXP2740:** package 0.7.1.1 → 0.9.1.1, without the interrupt path.
+- **One variable against EXP2740:** package 0.7.1.1 → 0.10.1.1, without the interrupt path.
 
 **WHY THIS HYPOTHESIS:** EXP2740 passed stage 1 with 0.7.1.1. The main line since then carries changes that each have an offline RED→GREEN, and none of them needs interrupts:
 - F2: plans moved off the stack, C6262 bound;
 - deadline waits;
 - the DART ERROR baseline with read-then-clear;
 - the DART fault service (inert in stage 1 without a connect);
-- the SHAREDMALLOC counters.
+- the SHAREDMALLOC counters;
+- the privacy review fixes P1–P8 (session sequencer, scrub, receipts without identifiers, setfile state).
 
 Before any of them ships under the interrupt step, they must reproduce EXP2740 on its own pair.
 
@@ -39,6 +41,8 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 | AispDapfError / AispDapfProgrammed | 0 / 1 | END predicate, as EXP2740 |
 | AispDartErrorAtInit | recorded (any value, 3×3 words) | DART baseline clear: first measurement |
 | AispSmMallocs / AispSmFrees | recorded (any) | counters: first measurement |
+| AispSensorSerialRead / AispSensorSerialLength | 1 / recorded; **no** `AispSensorSerial` value exists any more | P5 (no identifiers in receipts) |
+| AispSetfileState | 0 (absent; no setfile is installed) | P7 |
 | AispIrqConnect / AispIspIrqs / AispDartFaults | 0 / 0 / 0 | no interrupt path in this build |
 | BootError / DiagTaken / QuiesceTimeouts / SvcFaulted | 0 | deadline waits did not fire early |
 | No bugcheck, device OK at T+30 s and T+70 s, clean removal | — | F2 (stack) and teardown |
@@ -51,7 +55,7 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 ## S1b: the interrupt path, alone (after S1a2 passed)
 
 - **Pair:** m1n1 = contract-v2 81c450e2 with the standing flags + `HV_CAMERA_ISP=1` = `m1n1-81c450e2-standing-cam.macho`, sha256 `4dc2bcce6806421c86fbe26465e00ea24e689101b752a895526a1a50820505a7` (`.local/experiments/m1n1-integration/contract-v2-cam/artifact/`, SHA256SUMS beside it; proxy client = archive 81c450e2 `proxyclient` + `tools`) + Mu `abadb7e3`.
-- **Variable against S1a2:** the atomic contract "route + connect", i.e. m1n1 `f22f2186` → camera-route image (standing-v2 base validated in EXP2753) and package 0.9.1.1 → 0.9.1.3 (same source, `AISP_IRQ`).
+- **Variable against S1a2:** the atomic contract "route + connect", i.e. m1n1 `f22f2186` → camera-route image (standing-v2 base validated in EXP2753) and package 0.10.1.1 → 0.10.1.3 (same source, `AISP_IRQ`).
 
 **WHY THIS HYPOTHESIS:**
 1. Every stage-2 frame arrives as a BUF_T2H doorbell, so the interrupt path is the next untested dependency.
