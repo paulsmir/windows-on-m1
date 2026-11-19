@@ -203,6 +203,65 @@ WHY THIS HYPOTHESIS:
 
 ---
 
+## USB-X1 — guest xHCI liveness / root-port observer (control-channel diagnosis, 2026-11-19)
+
+Purpose:
+- The bench's only control channel to the guest is the USB network adapter on the guest's
+  xHCI (usb-drd1). A loose cable has twice looked like a dead guest from the host (v857
+  stuck at its floor of about 65-70 per 10 s).
+- This image gives the host a signal independent of the network:
+  - the guest xHCI driver's event consumption (IMAN/ERDP writes, counted in the existing
+    hv_vgic.c xHCI page hook);
+  - every root port's PORTSC (connect, enabled, link state, speed), sampled read-only
+    every 500 ms;
+  - one console line per port change and a 10 s heartbeat.
+
+WHY THIS HYPOTHESIS:
+1. The EXP2717-era incidents: guest unreachable, but the guest was alive after the cable was
+   re-seated.
+2. The guest acknowledges every xHCI interrupt (v857 keeps arriving at its floor). So a
+   live guest moves ERDP every heartbeat window, and a hung one cannot.
+3. All of these registers sit in the 16 KiB page m1n1 already traps on T8103
+   (`hv_vgic_rearm_j313_xhci_trace`). No new trap, map or route is needed; the budget is 0/0.
+
+Single variable:
+- m1n1 `68993d14` (standing-v2) → `7c42907b` (`usb/xhci-observe-v2` `030b70fa`, standing
+  flags + `USB_XHCI_OBSERVE=1`).
+- Same Mu, launcher, proxy client and knobs.
+- The flag-off build of the same commit is `68993d14` bit for bit (`docs/drivers/usb/PACKAGES.md`).
+
+Expected:
+- `usb-xhci: observer on, <n> root ports …` once the vGIC is up.
+- One `usb-xhci: portN …` line per port at the first sample, then only on changes.
+- Every 10 s `usb-xhci: heartbeat erdp=+E iman=+I quiet=0 run=1`, with E > 0 in every window
+  once Windows runs (the v857 floor implies about 65-70 acknowledged interrupts per 10 s).
+- `tools/usb/xhci_obs_read.py full.log` → `VERDICT guest-alive`.
+- The launch-contract budget check is unchanged (checkpoint 2: 61 maps / 13 routes).
+- Perf gates within noise: the hook adds two compares per trapped access, and the tick
+  adds about 4-10 MMIO reads per 500 ms.
+
+Failure / stop:
+- Any `HV:` exception or SError line attributed to the tick's reads.
+- No heartbeat after Windows' desktop.
+- `quiet ≥ 2` while the guest answers SSH (that would make the liveness signal wrong).
+- A perf-gate drop above 2 %.
+- Recovery: relaunch the standing-v2 pair (`68993d14`), as usual.
+
+Optional second step, one variable, operator present (a separate BEFORE):
+- With the run up, Pavel unplugs the adapter's network cable for 60 s and re-plugs it.
+- Expected:
+  - SSH lost and restored;
+  - heartbeats stay `quiet=0` throughout (the guest is alive);
+  - if the adapter's driver selective-suspends on link loss, the root port shows `pls=U3`
+    while unplugged and `U0` after (recorded, not required).
+- `xhci_obs_read.py` must say `guest-alive` during the gap. That is the case the bench needs
+  to tell apart from a hang.
+
+Evidence: `full.log` (usb-xhci lines), the `xhci_obs_read.py --json` output, and the
+v857 IRQ_STAT lines for the same windows.
+
+---
+
 ## Run order after U1b (2026-11-17, one variable each)
 
 Every stage below is built on the image the previous stage accepted (not on
@@ -217,7 +276,7 @@ flag-off bit-identity check used for U1b.
 | 2 | U2 | strict DART window, log mode | needs a rebase of the DMA-policy hook onto the U1b tree + build |
 | 3 | U3 | RAZ/WI deny hooks + DART lock + AP GPIO filter | after U2; deny list from `usb_contract.py deny --port 1` |
 | 4 | USB-P3 | EL2 executor brings port 2 up at boot instead of `usb_phy_bringup` | no: needs the `hv_usb_port` integration (mailbox trap page, vSPI, executor over `hv_mmio_seq`) and the atcphy recording adapter |
-| 5 | USB-U4 | Mu FD `URS1` + `AppleTypeCPort.sys` (inseparable pair) | no: needs 4, the INF host-child line, signing, the Mu FD build |
+| 5 | USB-U4 | Mu FD `URS1` + `AppleTypeCPort.sys` (inseparable pair) | no: needs 4, signing, the Mu FD build (INF host-child sections done in 0.1.2.0, InfVerif VALID) |
 | 6 | USB-U5 | none (operator replug test) | after 5; needs the operator and the dock |
 | 7 | USB-U5b | `DRIVER_PRESENT = 1` (guest takes the policy) | no: the driver's guest-managed mode (PHY requests, plan answers) is not written; after 6 |
 | 8 | P6 (TBX + USB) | runtime DP alt mode | after 7 and TBX's alt-mode policy |

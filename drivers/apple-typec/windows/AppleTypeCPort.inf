@@ -1,8 +1,7 @@
 ; SPDX-License-Identifier: MIT
 ; AppleTypeCPort - UrsCx client for an Apple USB-C port (ACPI\APPL0007).
-; docs/drivers/usb/DESIGN.md sections 4.1 / 5.4.  NOT YET BUILT OR VERIFIED (InfVerif pending).
-;
-; OPEN: the host child URS\APPL0007&HOST line (see the note before [Strings]).
+; docs/drivers/usb/DESIGN.md sections 4.1 / 5.4.  Built on the builder (InfVerif + Inf2Cat in
+; the WDK build); never installed.
 
 [Version]
 Signature   = "$WINDOWS NT$"
@@ -10,7 +9,7 @@ Class       = USB
 ClassGuid   = {36FC9E60-C465-11CF-8056-444553540000}
 Provider    = %ProviderName%
 CatalogFile = AppleTypeCPort.cat
-DriverVer   = 11/17/2026,0.1.0.0
+DriverVer   = 11/19/2026,0.1.2.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -27,6 +26,7 @@ AppleTypeCPort.sys = 1
 
 [AppleTypeC.NTarm64.10.0...26100]
 %PortDesc% = AppleTypeCPort_Install, ACPI\APPL0007
+%HostDesc% = AppleTypeCHost_Install, URS\APPL0007&HOST
 
 [AppleTypeCPort_Install.NT]
 CopyFiles = AppleTypeCPort_CopyFiles
@@ -50,11 +50,30 @@ KmdfService = AppleTypeCPort, AppleTypeCPort_WdfSection
 [AppleTypeCPort_WdfSection]
 KmdfLibraryVersion = $KMDFVERSION$
 
-; Host child URS\APPL0007&HOST (inbox xHCI): NOT in this INF yet.  InfVerif (error 1296)
-; requires a service for it; the inbox usbxhci.inf Include/Needs section names must be read
-; from the builder's C:\Windows\INF\usbxhci.inf (open item, not guessed).
+; Host child URS\APPL0007&HOST: the inbox xHCI driver, installed through the inbox
+; usbxhci.inf sections (names read from C:\Windows\INF\usbxhci.inf 10.0.26100.9974 on the
+; builder, 2026-11-19: Generic.Install.NT, .HW, .Services, .Wdf).  Each of our sections
+; Includes usbxhci.inf and Needs the matching one, so the child gets exactly the inbox
+; device install.  Re-read the guest's ARM64 usbxhci.inf before P4 (same section names
+; expected; the models section differs only by architecture).
+[AppleTypeCHost_Install.NT]
+Include = usbxhci.inf
+Needs   = Generic.Install.NT
+
+[AppleTypeCHost_Install.NT.HW]
+Include = usbxhci.inf
+Needs   = Generic.Install.NT.HW
+
+[AppleTypeCHost_Install.NT.Services]
+Include = usbxhci.inf
+Needs   = Generic.Install.NT.Services
+
+[AppleTypeCHost_Install.NT.Wdf]
+Include = usbxhci.inf
+Needs   = Generic.Install.NT.Wdf
 
 [Strings]
 ProviderName = "public_windows"
 DiskName     = "AppleTypeCPort install disk"
 PortDesc     = "Apple USB-C port (role switch)"
+HostDesc     = "Apple USB-C port xHCI host controller"

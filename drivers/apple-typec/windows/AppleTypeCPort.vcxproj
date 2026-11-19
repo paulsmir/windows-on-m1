@@ -30,6 +30,9 @@
       <LanguageStandard_C>stdc11</LanguageStandard_C>
     </ClCompile>
     <Link><AdditionalDependencies>$(WindowsSdkDir)Lib\$(WindowsTargetPlatformVersion)\km\arm64\urs\1.0\UrsCxStub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <!-- One version number = one source (docs/drivers/usb/PACKAGES.md): stampinf writes this
+         version, not a build time.  Bump it with every package source change. -->
+    <Inf><TimeStamp>0.1.2.0</TimeStamp></Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\driver.c" />
