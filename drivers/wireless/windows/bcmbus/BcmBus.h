@@ -14,6 +14,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+#include "bcm_sae.h"
 #include "bcm_bp.h"
 #include "bcm_chip.h"
 #include "bcm_msgbuf.h"
@@ -612,8 +613,8 @@ ULONG BcmBusM4Hold(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_ ULONG Reason, _Out_ LONG *Fw);
 /* U-FW bench probe (TEST build): see BcmBus.c and bcm_sae.h */
 NTSTATUS BcmBusSaeJoin(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
-                       _In_ ULONG SsidLen, _Inout_updates_bytes_(262) UCHAR *Pmk, _In_ ULONG Auth,
-                       _Out_ ULONG *Step, _Out_writes_(9) LONG *Fw);
+                       _In_ ULONG SsidLen, _Inout_updates_bytes_(BCM_WSEC_PMK_LEN) UCHAR *Pmk, _In_ ULONG Auth,
+                       _Out_ ULONG *Step, _Out_writes_(BCM_SAE_STEPS + 1) LONG *Fw);
 NTSTATUS BcmBusSaeClear(_In_ PBCM_BUS Ctx, _Out_ LONG *ClearFw);
 VOID BcmBusSaeFormTwo(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx);
