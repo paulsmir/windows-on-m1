@@ -1122,6 +1122,34 @@ static void TestVolumeWrittenOnTransfer(void)
     }
 }
 
+/* F7: SDZ is treated as low only one m1n1 drop bound (50 ms) after the model's lease belief ran out on
+ * its own, and no link bring-up runs while FAULT is latched. */
+static void TestLinkAllowed(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    uint64_t t;
+
+    Up(&ss, &f, 0);
+    CHECK(ss.model.sdz && SsLinkAllowed(&ss, f.now));
+    /* no renewal: the model's lease (5 units) runs out at a period boundary */
+    t = ss.time_base;
+    while (ss.model.sdz) {
+        t += SS_TICK_TICKS;
+        (void)SsElapse(&ss, t);
+    }
+    CHECK(!SsLinkAllowed(&ss, t) && !SsLinkAllowed(&ss, t + SDZP_MS(SS_SDZ_DROP_BOUND_MS) - 1u));
+    CHECK(SsLinkAllowed(&ss, t + SDZP_MS(SS_SDZ_DROP_BOUND_MS)));
+    /* an SDZ_LOW the page confirmed needs no grace; a latched FAULT blocks link bring-up */
+    Up(&ss, &f, 0);
+    {
+        struct aa_spk_ev fault = {AA_SE_PROT_FAULT, 0};
+        CHECK(AaSpkEvent(&ss.model, &fault) == 0);
+    }
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(!ss.model.sdz && ss.model.fault && !SsLinkAllowed(&ss, f.now + SDZP_MS(10000)));
+}
+
 /* B3 "prepare without run" (flag build, registry switch, model off): RELEASE -> amp init to the floor
  * with whole-byte writes -> read back PAGE / PLAY_CFG2 / PWR_CTRL -> SHUTDOWN -> DROP, and the SDZ-pulse
  * sub-step: one harmless listed write (PLAY_CFG2 = mute), a DROP, a re-grant, the read-back. */
@@ -1325,6 +1353,7 @@ int main(void)
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
     TestB3Prepare();
+    TestLinkAllowed();
     TestReceiptGateAndClock();
     TestLeaseFromElapsedTime();
     TestSenseFromTheFuture();

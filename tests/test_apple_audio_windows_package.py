@@ -397,6 +397,18 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         self.assertIn("$p.SpkB3Rcpt", ps)
 
+    def test_link_bring_up_waits_for_sdz_low(self):
+        # F7: the glue asks the supervisor before any link bring-up (FSM_PREPARE / FSM_START / SENSE_START): never
+        # while FAULT is latched, never within one m1n1 drop bound after the model's lease belief ran out.
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        ex = glue[glue.index("static BOOLEAN Execute("):]
+        ex = ex[:ex.index("\n}\n")]
+        start = ex[ex.index("case AA_SA_FSM_PREPARE:"):]
+        start = start[:start.index("break;")]
+        self.assertIn("case AA_SA_FSM_START:", start)
+        self.assertIn("case AA_SA_SENSE_START:", start)
+        self.assertLess(start.index("SsLinkAllowed(&Ctx->Spk, Now)"), start.index("LinkAction(Ctx, A.kind)"))
+
     def test_speaker_stage_ceiling_build_property(self):
         # D8: one build property picks the loudest volume code the gate passes; default = the floor; S only with
         # /p:AaSpkStage=S in the speaker build; the header refuses anything louder than S and the host-only switch
