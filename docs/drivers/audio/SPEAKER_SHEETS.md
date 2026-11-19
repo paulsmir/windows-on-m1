@@ -292,6 +292,91 @@ the machine for S2 and later.
   drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; then reinstall the EXP2770 package or the
   default package.
 
+## S-SENSE: speaker V/I sense capture, stage 1 (diagnostic; SENSE_CAPTURE_STAGE0.md with its section-0 correction)
+
+- **WHY THIS HYPOTHESIS:**
+  1. EXP2770's S tone sounded harsh.
+  2. EXP2772 proved the input clean.
+  3. EXP2774 proved the link and amp registers equal to the plan and to Linux (TDM_DET 256 fs at 48 kHz, no
+     latched clock error).
+  4. The one instrument left is the amps' own measurement of their output (V and I sense). It answers whether the
+     electrical output is a clean sine or the fault is in the path.
+- **Package 0.1.12.19** (stage S, receipts; ATOMIC CONTRACT: none, separate receipts). It is the 0.1.12.18 source
+  plus three things:
+  - **(a)** SpkPcmRcpt v2, already in 0.1.12.18;
+  - **(b)** the approved run-order change: SpkAmpRcpt's 32-register snapshot is taken immediately before FSM_START,
+    no longer between the DMA start and ACTIVE;
+  - **(c)** the sense capture.
+- **What the sense capture is:**
+  - diagnostic only: the protection model never gets a sense block (ceiling-only mode as before);
+  - a sense failure is the model's ordinary `sense_failed` and never blocks the speakers;
+  - the headphone plans and the speaker plans are byte-identical to 36077e4c5 (`test_plans_identical_to_exp2770_source`).
+- **Route** (Linux mca.c consumer FE, `USE_RXB_FOR_CAPTURE`):
+  - MCA cluster 2 takes BCLK/FSYNC from port 0 (SYNCGEN_MCLK_SEL 7);
+  - its RXB SERDES records 16 x 16-bit slots from ports 0 and 1 (RX_SERDES_PORT 0x3), slots 0..3 = L I, L V, R I, R V;
+  - DMA adapter B(2) 0x238314000;
+  - ADMAC channel 11 (rx2b) in RX SRAM block 1;
+  - two 2400-frame chunk buffers at DART IOVA 0x280000 / 0x2c0000.
+- **What it does not write:** no port register, no NCO, no other cluster. Cluster 2's port registers (the jack's)
+  are read at three points and judged unchanged.
+- **Profile:** EXP2774's m1n1 and Mu MUAUDSPK001, unchanged. Every sense address is passed through today: both launch
+  profiles map /arm-io as hardware, and the addresses lie in _CRS ranges 0-2 (stage-1 report, item 1).
+- **Power proof (ps_mca2):**
+  - SENSE_START reads the SDZ guard page (ID 'SDZG', then FACTS 0xcc) before any cluster-2 access. It refuses unless
+    FACTS bit 1 (platform ok) is set.
+  - Bit 1 means m1n1's A1 plan polled every mca-switch clock gate, MCA2 included, to ACTIVE (EXP2774: A0 read MCA2
+    off, A1 failed_mask 0x0).
+  - SpkSenseRcpt records the FACTS word, plus the read-backs taken right after the gate (point BEFORE).
+  - It is m1n1's read at launch, not a fresh PMGR read at the write.
+- **Decoder:** `d0-receipt-decode.ps1` with `AA_SENSE_STEP` = `1a`, `1a1` (= 1a') or `1b` and `AA_SENSE_LEVEL_DB`
+  (1b). It prints the `S-SENSE <step> VERDICT` line. The `S-RCPT VERDICT` line is judged as in EXP2774.
+- **Order:**
+  1. **1a, silent (the lowest step, as EXP2774; no operator presence needed).**
+     - Set the Speakers endpoint to its lowest non-muted step. `SpkVolRcpt` AppliedCdb must be at or below -9000
+       before anything plays.
+     - Play EXP2770's tone (1 kHz sine, 0 dBFS, float32 stereo 48 kHz) for 10 s in shared mode.
+     - Decode with `AA_SENSE_STEP=1a` while it plays and after it stops. Keep every output.
+     - **Pass:**
+       - `S-SENSE 1a VERDICT: PASS`: FACTS PLATFORM set, start status 0, rate 48000 +-0.5 %, ADMAC errors 0, no short
+         chunk, the STARTED read-backs as the C plans wrote them, RX SRAM >= 0x1000, the jack port registers
+         unchanged, no rail hit, every channel's |mean| <= 20 LSB;
+       - the regression against EXP2774: `S-RCPT VERDICT` as in EXP2774, with SpkLinkRcpt, SpkAmpRcpt and SpkPcmRcpt
+         values identical apart from timing and counters (the PRE_ACTIVE slot is now read before FSM_START, with the
+         same register values);
+       - afterwards the headphones play the H1 tone, unchanged.
+     - **Record:** the per-channel noise RMS range and the decoder's "1b level" line.
+     - **Fail:** no frames (consumer clock or port mask wrong), a wrong rate, a rail hit or an ADMAC error. Stop and
+       report.
+     - **Floor:** a V noise floor above 10 LSB rms is a stop, not a reason to raise the level.
+  2. **1a': tone at -60 dB (above the lowest step: Pavel present, announced, the stop word).**
+     - Set the endpoint level to -60.0 dB. `SpkVolRcpt` AppliedCdb must be -6000 before playing.
+     - Play the same tone for 10 s in shared mode. Decode with `AA_SENSE_STEP=1a1`.
+     - **Pass line stated now:**
+       - a V channel (L V or R V) with THD+N above 50 % = **distorted: stop here, do not go to 1b**. At -60 dB the
+         samples are still full scale, so a wrap fault would already show;
+       - otherwise the 1a lines hold, and go on to 1b.
+  3. **1b: tone at the level 1a stated (Pavel present).**
+     - The level is the worse V channel's noise floor + 40 dB, up to the next 0.5 dB step, **capped at -40 dB**.
+     - Set the endpoint to it and confirm `SpkVolRcpt`. Play the same tone for 10 s in shared mode.
+     - Decode with `AA_SENSE_STEP=1b` and `AA_SENSE_LEVEL_DB=<level>`.
+     - **Pass lines stated now:**
+       - V fundamental within +-3 dB of 6.31 V x 10^(level/20) (outside +-6 dB: the absolute-level assumption is
+         wrong; stop);
+       - THD+N per V channel: < 3 % clean (the electrical output is a clean sine; the harshness lies outside the
+         electrical path), > 10 % distorted (the 64 raw frames name the mechanism), 3-10 % inconclusive (repeat at
+         -6 dB);
+       - I/V = 4.9 ohm +-50 %;
+       - L and R V within 1 dB.
+- **Stop (1a', 1b):**
+  - the owner's stop word or anything louder than expected;
+  - any FAULT, REVOKE-class or HARD outcome (`SdzGuardRcpt`, `SpkAmpRcpt`);
+  - a rail hit on a V channel;
+  - the 1a' distortion line;
+  - a fundamental outside +-6 dB.
+- **Rollback:** as S-RCPT: stop playback; `SpeakerProtection` = 0 and restart the device; a hung guest: m1n1's lease
+  drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; then reinstall 0.1.12.18 or the default
+  package.
+
 ## S2: sense mapping
 
 - **WHY:** S1 passed. The model opens only on fresh V/I data, so the sense channel map (L I/V,
