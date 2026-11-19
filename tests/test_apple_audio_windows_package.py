@@ -1366,8 +1366,8 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         lrows, arows = self._tables()
         layout = {int(m[0]): (int(m[1], 16), int(m[2], 16), int(m[3], 16))
                   for m in re.findall(r"^L (\d+) ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+)$", out, re.M)}
-        self.assertEqual(len(layout), 58)
-        self.assertEqual([int(r[0]) for r in lrows], list(range(58)))
+        self.assertEqual(len(layout), 61)
+        self.assertEqual([int(r[0]) for r in lrows], list(range(61)))
         for rid, name, addr, rule, when, mask, value, note in lrows:
             caddr, wr, wm = layout[int(rid)]
             self.assertEqual(int(addr, 16), caddr, name)
@@ -1395,7 +1395,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             if rule in ("EQ", "MASK"):
                 self.assertTrue(any(k[1] == reg for k in writes) or name in ("PAGE", "BOOK"), name)
         sizes = re.search(r"^S (\d+) (\d+) (\d+)$", out, re.M).groups()
-        self.assertEqual(tuple(int(x) for x in sizes), (968, 476, 128))
+        self.assertEqual(tuple(int(x) for x in sizes), (1016, 476, 128))
 
     def test_linux_differences_named(self):
         # the analysis' only register differences against Linux are printed next to the values
@@ -1434,7 +1434,45 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             self.assertIn(f"| {rid} | {name} | 0x{int(addr, 16):08x} |", sec)
         for reg, name, *_ in arows:
             self.assertIn(f"| 0x{int(reg, 16):02x} | {name} |", sec)
-        for word in ("/p:AaSpeakerProtection=true", "no `/p:AaSpkStage`", "`SpeakerProtection` = 1",
+        for word in ("/p:AaSpeakerProtection=true /p:AaSpkStage=S", "`SpeakerProtection` = 1", "lowest non-muted step",
                      "Exclusive mode", "48000 Hz, 32-bit container, 24 valid", "S-RCPT VERDICT: PASS",
-                     "**Stop", "**Rollback:**", "byte-identical to 36077e4c5"):
+                     "**Stop", "**Rollback:**", "byte-identical to 36077e4c5", "**correction:**", "CURRENT"):
             self.assertIn(word, sec)
+
+    def test_every_receipt_carries_the_instance(self):
+        # EXP2772: a SpkAmpRcpt from the previous experiment was read as current.  Every REG_BINARY receipt under the
+        # service Parameters key goes through AaRcptAssign (the 24-byte instance trailer); AaInstance is written at
+        # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
+        names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
+                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt"}
+        seen = set()
+        for src in SOURCES:
+            text = src.read_text()
+            for m in re.finditer(r"WdfRegistryAssignValue\(key, ([^,]+), REG_BINARY", text):
+                self.assertNotIn("Rcpt", m.group(1), src.name)
+            for n in names:
+                if f'L"{n}' in text:
+                    seen.add(n)
+            # the files that write these receipts use the trailer helper
+            if any(f'L"{n}' in text for n in names):
+                self.assertIn("AaRcptAssign(key,", text, src.name)
+        self.assertEqual(seen, names)
+        drv = (WIN / "src" / "driver.c").read_text()
+        add = drv[drv.index("NTSTATUS AaEvtDeviceAdd("):drv.index("VOID AaAddReceipt(")]
+        self.assertLess(add.index("RtlZeroMemory(ctx, sizeof(*ctx));"), add.index("AaRcptInstanceInit(ctx);"))
+        self.assertIn('L"AaInstance"', drv)
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        self.assertIn("#define AA_RCPT_TRAILER_MAGIC 0x4e494141u", hdr)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("$p.AaInstance", "0x4e494141", "'STALE'", "'NO-ID'", "Receipt instances:", "GateLine"):
+            self.assertIn(word, ps)
+
+    def test_amp_status_decode_uses_the_linux_names(self):
+        # tas2770.h names LAT_INT0 bit 1 OCE, bit 0 OTE; LAT_INT1 bit 3 VBAT_OV, bit 2 VBAT_UV, bit 1 brownout; the
+        # decoder names exactly those and prints any other set bit as unnamed; 0x77 raw (no field in the sources).
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        block = ps[ps.index("$AmpBits = @{"):ps.index("function AmpBitText")]
+        self.assertIn("0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'}", block)
+        self.assertIn("0x25 = @{1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'}", block)
+        self.assertIn("unnamed bit", ps)
+        self.assertIn("encoding: TI datasheet", ps)

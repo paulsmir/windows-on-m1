@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define AA_SLR_VERSION 1u
+#define AA_SLR_VERSION 2u /* v2 (after EXP2772): + the second page of slot 4, NCO 0's control word */
 #define AA_SLR_NOT_READ 0xffffffffu
 
 enum aa_slr_point { AA_SLR_NONE = 0, AA_SLR_PREPARE = 1, AA_SLR_START = 2, AA_SLR_PERIODIC = 3, AA_SLR_STOP = 4 };
@@ -51,6 +51,9 @@ enum aa_slr_id {
     AA_SLR_PTE0_LO, AA_SLR_PTE0_HI, AA_SLR_PTE1_LO, AA_SLR_PTE1_HI,
     /* the two ring descriptors last pushed on the speaker channel (written only) */
     AA_SLR_DESC0_IOVA, AA_SLR_DESC0_LEN, AA_SLR_DESC1_IOVA, AA_SLR_DESC1_LEN,
+    /* v2: the second 16 KiB page of the first speaker slot (a one-packet ring of more than 16 KiB spans it), and
+     * the headphone FE's NCO control word beside the speaker NCO's (EXP2772: NCO 1 CTRL read 0x80300000) */
+    AA_SLR_PTE0B_LO, AA_SLR_PTE0B_HI, AA_SLR_NCO0_CTRL,
     AA_SLR_N
 };
 
@@ -63,7 +66,7 @@ struct aa_slr_entry {
     uint32_t read;     /* read back at the capture point (AA_SLR_NOT_READ when not read: see read_ok) */
 };
 
-/* The published receipt (SpkLinkRcpt): 40 + 58 x 16 = 968 bytes. */
+/* The published receipt (SpkLinkRcpt): 40 + 61 x 16 = 1016 bytes (the glue appends the instance trailer). */
 struct aa_spk_link_rcpt {
     uint32_t version;  /* AA_SLR_VERSION */
     uint32_t point;    /* enum aa_slr_point of the last capture */
@@ -93,8 +96,10 @@ int AaSlrLayout(const struct aa_machine *m, uint32_t admac_ch, struct aa_spk_lin
 /* Records the writes of one executed plan into the matching entries (MCA cluster / switch / NCO / ADMAC / DART
  * blocks; other ops and unlisted registers are ignored). */
 void AaSlrEcho(struct aa_spk_link_rcpt *r, const struct aa_slr_src src[AA_SLR_N], const struct aa_plan *plan);
-/* Records a value the driver wrote outside a plan (page entries, descriptor words). */
+/* Records a value the driver wrote outside a plan (descriptor words). */
 void AaSlrEchoWord(struct aa_spk_link_rcpt *r, uint32_t id, uint32_t value);
+/* Records a page entry written for one IOVA page into the entries of that page (low and high word). */
+void AaSlrEchoPte(struct aa_spk_link_rcpt *r, const struct aa_slr_src src[AA_SLR_N], uint32_t iova, uint64_t pte);
 
 /*
  * SpkPcmRcpt (section 5.3): the words the speaker DMA fetched, analysed per completed chunk in the DPC.

@@ -50,6 +50,7 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
 
     ctx = AaGetDeviceContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
+    AaRcptInstanceInit(ctx); /* receipts: this instance's identity (AaInstance) */
     ctx->Device = device;
     ctx->CodecPage = 0xff;
     AaModelInit(&ctx->Model);
@@ -136,7 +137,7 @@ VOID AaSpeakerCircuitReceipt(_In_ NTSTATUS Status)
     v[1] = (ULONG)Status;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(v), v);
+    (VOID)AaRcptAssign(key, &vRcpt, v, (ULONG)(sizeof(v)));
     WdfRegistryClose(key);
 }
 #endif
@@ -153,6 +154,45 @@ VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status)
     (VOID)WdfRegistryAssignULong(key, &vStep, Step);
     (VOID)WdfRegistryAssignULong(key, &vStatus, (ULONG)Status);
     WdfRegistryClose(key);
+}
+
+static AA_RCPT_TRAILER g_AaRcptTrailer;
+
+VOID AaRcptInstanceInit(_In_ PVOID ContextAddress)
+{
+    DECLARE_CONST_UNICODE_STRING(vInst, L"AaInstance");
+    LARGE_INTEGER st;
+    ULONGLONG it = KeQueryInterruptTime();
+    WDFKEY key;
+
+    KeQuerySystemTime(&st);
+    g_AaRcptTrailer.Magic = AA_RCPT_TRAILER_MAGIC;
+    g_AaRcptTrailer.Version = 1;
+    g_AaRcptTrailer.Instance = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart ^ (it << 20) ^
+                               ((ULONGLONG)(ULONG_PTR)ContextAddress << 4);
+    g_AaRcptTrailer.BootTime = (ULONGLONG)st.QuadPart - it;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &vInst, REG_BINARY, sizeof(g_AaRcptTrailer), &g_AaRcptTrailer);
+    WdfRegistryClose(key);
+}
+
+/* A receipt with the instance trailer appended (PASSIVE_LEVEL; the caller holds the key open). */
+NTSTATUS AaRcptAssign(_In_ WDFKEY Key, _In_ PCUNICODE_STRING Name, _In_reads_bytes_(Len) const VOID *Data, _In_ ULONG Len)
+{
+    PUCHAR buf;
+    NTSTATUS status;
+
+    if (Len > 0x10000u)
+        return STATUS_INVALID_PARAMETER;
+    buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Len + sizeof(g_AaRcptTrailer), AA_POOL_TAG);
+    if (!buf)
+        return WdfRegistryAssignValue(Key, Name, REG_BINARY, Len, (PVOID)Data); /* no memory: the receipt alone */
+    RtlCopyMemory(buf, Data, Len);
+    RtlCopyMemory(buf + Len, &g_AaRcptTrailer, sizeof(g_AaRcptTrailer));
+    status = WdfRegistryAssignValue(Key, Name, REG_BINARY, Len + (ULONG)sizeof(g_AaRcptTrailer), buf);
+    ExFreePoolWithTag(buf, AA_POOL_TAG);
+    return status;
 }
 
 VOID AaD0Receipt(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Step, _In_ NTSTATUS Status)
@@ -195,13 +235,13 @@ VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
         return;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    (VOID)WdfRegistryAssignValue(key, name, REG_BINARY, sizeof(AA_STREAM_RECEIPT), &Ctx->Strm[Dir].Rcpt);
+    (VOID)AaRcptAssign(key, name, &Ctx->Strm[Dir].Rcpt, (ULONG)(sizeof(AA_STREAM_RECEIPT)));
     pos = (AA_POS_RECEIPT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pos), AA_POOL_TAG);
     if (pos) {
         WdfSpinLockAcquire(Ctx->StreamLock); /* the DPC and the position callback update it */
         RtlCopyMemory(pos, &Ctx->Strm[Dir].Pos, sizeof(*pos));
         WdfSpinLockRelease(Ctx->StreamLock);
-        (VOID)WdfRegistryAssignValue(key, posName, REG_BINARY, sizeof(*pos), pos);
+        (VOID)AaRcptAssign(key, posName, pos, (ULONG)(sizeof(*pos)));
         ExFreePoolWithTag(pos, AA_POOL_TAG);
     }
     WdfRegistryClose(key);
@@ -228,6 +268,6 @@ VOID AaJackReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx)
         return;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    (VOID)WdfRegistryAssignValue(key, &vJack, REG_BINARY, sizeof(AA_JACK_RECEIPT), &Ctx->JackRcpt);
+    (VOID)AaRcptAssign(key, &vJack, &Ctx->JackRcpt, (ULONG)(sizeof(AA_JACK_RECEIPT)));
     WdfRegistryClose(key);
 }

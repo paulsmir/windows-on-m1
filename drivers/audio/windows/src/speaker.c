@@ -207,7 +207,7 @@ static VOID B3ReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->SpkB3), &Ctx->SpkB3);
+        (VOID)AaRcptAssign(key, &vRcpt, &Ctx->SpkB3, (ULONG)(sizeof(Ctx->SpkB3)));
         WdfRegistryClose(key);
     }
 }
@@ -290,7 +290,7 @@ static VOID AmpReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->Spk.rb), &Ctx->Spk.rb);
+        (VOID)AaRcptAssign(key, &vRcpt, &Ctx->Spk.rb, (ULONG)(sizeof(Ctx->Spk.rb)));
         WdfRegistryClose(key);
     }
 }
@@ -450,7 +450,7 @@ VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx)
     r->publishes = ++Ctx->SpkRcptPublishes;
     WdfWaitLockRelease(Ctx->SpkLock);
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(*r), r);
+        (VOID)AaRcptAssign(key, &vRcpt, r, (ULONG)(sizeof(*r)));
         WdfRegistryClose(key);
     }
     ExFreePoolWithTag(r, AA_POOL_TAG);

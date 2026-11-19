@@ -125,11 +125,9 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
     Buffer->Iova = iova;
     Buffer->Mapped = TRUE;
 #ifdef AA_SPEAKER_PROTECTION
-    if (Dir == AA_RT_SPEAKER && Index < 2u) { /* receipts only: the slot's first page entry (SpkLinkRcpt) */
-        ULONGLONG pte = AaDartPte((uint64_t)Buffer->Pa.QuadPart);
-        AaSpeakerRcptWord(Ctx, AA_SLR_PTE0_LO + 2u * Index, (ULONG)pte);
-        AaSpeakerRcptWord(Ctx, AA_SLR_PTE0_HI + 2u * Index, (ULONG)(pte >> 32));
-    }
+    if (Dir == AA_RT_SPEAKER) /* receipts only: every page entry of the buffer (SpkLinkRcpt keeps those it lists) */
+        for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE)
+            AaSpeakerRcptPte(Ctx, (ULONG)(iova + off), AaDartPte((uint64_t)Buffer->Pa.QuadPart + off));
 #endif
     return STATUS_SUCCESS;
 }

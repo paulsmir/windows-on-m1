@@ -331,7 +331,7 @@ static VOID SpkVolReceipt(PAA_DEVICE_CONTEXT Ctx)
         return;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->SpkVolRcpt), &Ctx->SpkVolRcpt);
+    (VOID)AaRcptAssign(key, &vRcpt, &Ctx->SpkVolRcpt, (ULONG)(sizeof(Ctx->SpkVolRcpt)));
     WdfRegistryClose(key);
 }
 
@@ -491,6 +491,16 @@ VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Va
     WdfSpinLockRelease(Ctx->SpkRcptLock);
 }
 
+VOID AaSpeakerRcptPte(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ ULONGLONG Pte)
+{
+    if (!Ctx->SpkRcptLock)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    if (Ctx->SpkRcptReady)
+        AaSlrEchoPte(&Ctx->SpkLinkRcpt, Ctx->SpkLinkSrc, Iova, Pte);
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+}
+
 static VOID SpkRcptPublish(PAA_DEVICE_CONTEXT Ctx)
 {
     DECLARE_CONST_UNICODE_STRING(vLink, L"SpkLinkRcpt");
@@ -511,8 +521,8 @@ static VOID SpkRcptPublish(PAA_DEVICE_CONTEXT Ctx)
     pcm = Ctx->SpkPcm;
     WdfSpinLockRelease(Ctx->StreamLock);
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        (VOID)WdfRegistryAssignValue(key, &vLink, REG_BINARY, sizeof(*r), r);
-        (VOID)WdfRegistryAssignValue(key, &vPcm, REG_BINARY, sizeof(pcm), &pcm);
+        (VOID)AaRcptAssign(key, &vLink, r, (ULONG)(sizeof(*r)));
+        (VOID)AaRcptAssign(key, &vPcm, &pcm, (ULONG)(sizeof(pcm)));
         WdfRegistryClose(key);
     }
     ExFreePoolWithTag(r, AA_POOL_TAG);

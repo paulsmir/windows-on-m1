@@ -209,7 +209,7 @@ if ($g) {
         }
     }
     if ($r.version -ne 6 -and $r.version -ne 7) { 'SdzGuardRcpt version ' + $r.version + ' (this decoder reads v6 and v7; field offsets differ, values below are not reliable)' }
-    if ($g.Length -ne $o) { 'SdzGuardRcpt size ' + $g.Length + ' != ' + $o }
+    if ($g.Length -ne $o -and $g.Length -ne $o + 24) { 'SdzGuardRcpt size ' + $g.Length + ' != ' + $o + ' (+24 with the instance trailer)' }
     $fl = $r.flags
     'SdzGuardRcpt v' + $r.version + ' publishes=' + $r.publishes + ' page=' + [bool]($fl -band 1) + ' attached=' + [bool]($fl -band 2) +
         ' hard=' + [bool]($fl -band 4) + '(' + (SdzName $r.hard_reason) + ') granted=' + [bool]($fl -band 8) + ' retryPending=' + [bool]($fl -band 16)
@@ -366,8 +366,11 @@ if ($sc) {
 # Receipts package after EXP2770 (docs/drivers/audio/FIRST_SOUND_EXP2770_ANALYSIS.md section 5, sheet S-RCPT): every
 # value checked against the expected-values table below - EXP2770's plan, and Linux's where it applies.  PASS/FAIL
 # per entry and one verdict.  The tables are pinned to the C plans by tests/test_apple_audio_windows_package.py.
-#   SpkLinkRcpt (struct aa_spk_link_rcpt): 10 x u32 header {version, point, seq, flags, count, skipped, echoes,
-#     echo_failed, read_ok[2] (bit per entry: read at the capture)}, then 58 entries {addr, written, mask, read}.
+#   SpkLinkRcpt (struct aa_spk_link_rcpt) v2: 10 x u32 header {version, point, seq, flags, count, skipped, echoes,
+#     echo_failed, read_ok[2] (bit per entry: read at the capture)}, then 61 entries {addr, written, mask, read}.
+#   Every receipt ends with the 24-byte instance trailer {magic 'AAIN', version, instance u64, boot time u64}; the
+#   current one is AaInstance.  A receipt whose trailer differs (an earlier boot or driver instance) is STALE: its
+#   checks are not counted and the verdict fails (EXP2772: a stale amp receipt was read as current).
 #   SpkAmpRcpt v2 (struct ss_amp_rb): the v1 words above, then at byte 108: regs_count, regs[32], written[2][32],
 #     written_mask[2], diag_reads, diag_fail, slot[3] {seq, time_lo, time_hi, ok[2], val[2][32]} (PRE_ACTIVE,
 #     PERIODIC, STOP).
@@ -405,17 +408,17 @@ $SlrTable = @(
     @(23, 'HP.ENABLES', 0x38408600L, 'REC', 'ANY', 0x0L, 0x0L, 'headphone port (contrast)'),
     @(24, 'HP.CLOCK_SEL', 0x38408604L, 'REC', 'ANY', 0x0L, 0x0L, ''),
     @(25, 'HP.DATA_SEL', 0x38408608L, 'REC', 'ANY', 0x0L, 0x0L, ''),
-    @(26, 'SW.ADAPTER_A_FE', 0x38308000L, 'EQ', 'LINK', 0xffffffffL, 0x204040L, 'S32_LE: same; S24_LE: pad 8'),
+    @(26, 'SW.ADAPTER_A_FE', 0x38308000L, 'MASK', 'LINK', 0xbfffffffL, 0x204040L, 'S32_LE: same; S24_LE: pad 8. Bit 30 reads 1 in every adapter (reset 0x40400000), written 0 by Linux and us: read-only, recorded'),
     @(27, 'SW.ADAPTER_B_FE', 0x3830c000L, 'REC', 'ANY', 0x0L, 0x0L, ''),
     @(28, 'SW.ADAPTER_A_HP', 0x38300000L, 'REC', 'ANY', 0x0L, 0x0L, ''),
-    @(29, 'NCO.CTRL', 0x3b048000L, 'MASK', 'LINK', 0x80000000L, 0x80000000L, ''),
+    @(29, 'NCO.CTRL', 0x3b048000L, 'MASK', 'LINK', 0x80000000L, 0x80000000L, 'same: clk-apple-nco RMW of bit 31 only; other bits (EXP2772 bits 20-21) kept, compare NCO0.CTRL'),
     @(30, 'NCO.DIV', 0x3b048004L, 'EQ', 'LINK', 0xffffffffL, 0x45eL, '12.288 MHz'),
     @(31, 'NCO.INC1', 0x3b048008L, 'EQ', 'LINK', 0xffffffffL, 0x5ad200L, ''),
     @(32, 'NCO.INC2', 0x3b04800cL, 'EQ', 'LINK', 0xffffffffL, 0xff9f5200L, ''),
     @(33, 'NCO.ACCINIT', 0x3b048010L, 'EQ', 'LINK', 0xffffffffL, 0x80000000L, ''),
     @(34, 'AD.TX_SRAM_SIZE', 0x38200094L, 'GE', 'ANY', 0x0L, 0x1000L, 'H1: TX block 1 needs >= 0x1000'),
     @(35, 'AD.RX_SRAM_SIZE', 0x38200098L, 'REC', 'ANY', 0x0L, 0x0L, ''),
-    @(36, 'AD.CHAN_CTL', 0x38208800L, 'EQ', 'LINK', 0xffffffffL, 0x0L, ''),
+    @(36, 'AD.CHAN_CTL', 0x38208800L, 'MASK', 'LINK', 0x1L, 0x0L, 'apple-admac writes RST_RINGS then 0 and never reads it; bits 16/18 while running: status, recorded'),
     @(37, 'AD.CHAN_INTSTATUS', 0x38208814L, 'MASK', 'ANY', 0x40L, 0x0L, 'W1C: ERR clear'),
     @(38, 'AD.CHAN_INTMASK', 0x38208824L, 'MASK', 'RUN', 0x41L, 0x41L, ''),
     @(39, 'AD.BUS_WIDTH', 0x38208840L, 'MASK', 'RUN', 0xffL, 0x12L, ''),
@@ -431,12 +434,15 @@ $SlrTable = @(
     @(49, 'DART.CONFIG', 0x35004060L, 'MASK', 'ANY', 0x8000L, 0x0L, 'not locked'),
     @(50, 'PTE.SLOT4.LO', 0x200000L, 'PTE', 'RUN', 0x0L, 0x0L, ''),
     @(51, 'PTE.SLOT4.HI', 0x200000L, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
-    @(52, 'PTE.SLOT5.LO', 0x240000L, 'PTE', 'RUN', 0x0L, 0x0L, ''),
-    @(53, 'PTE.SLOT5.HI', 0x240000L, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
+    @(52, 'PTE.SLOT5.LO', 0x240000L, 'PTE', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
+    @(53, 'PTE.SLOT5.HI', 0x240000L, 'PTEHI', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
     @(54, 'DESC0.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
     @(55, 'DESC0.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, ''),
     @(56, 'DESC1.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
-    @(57, 'DESC1.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, '')
+    @(57, 'DESC1.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, ''),
+    @(58, 'PTE.SLOT4B.LO', 0x204000L, 'PTE', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4 (a one-packet ring > 16 KiB)'),
+    @(59, 'PTE.SLOT4B.HI', 0x204000L, 'PTEHI', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4'),
+    @(60, 'NCO0.CTRL', 0x3b044000L, 'REC', 'ANY', 0x0L, 0x0L, 'headphone NCO (contrast for bits 20-21)')
 )
 # END S-RCPT LINK TABLE
 # Amp rules: EQ / MASK against the left (amp 0) or right (amp 1) value, in every slot read; PWR = PWR_CTRL 0x02
@@ -462,8 +468,8 @@ $SarTable = @(
     @(0x1b, 'BO_PRV0', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x20, 'INT_MASK0', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x21, 'INT_MASK1', 'REC', 0x0L, 0x0L, 0x0L, ''),
-    @(0x22, 'LIVE_INT0', 'REC', 0x0L, 0x0L, 0x0L, ''),
-    @(0x23, 'LIVE_INT1', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x22, 'LIVE_INT0', 'REC', 0x0L, 0x0L, 0x0L, 'live flags, bits named by tas2770.h'),
+    @(0x23, 'LIVE_INT1', 'REC', 0x0L, 0x0L, 0x0L, 'live flags, bits named by tas2770.h'),
     @(0x24, 'LAT_INT0', 'LAT', 0xffL, 0x00L, 0x00L, ''),
     @(0x25, 'LAT_INT1', 'LAT', 0xffL, 0x00L, 0x00L, ''),
     @(0x27, 'VBAT_MSB', 'REC', 0x0L, 0x0L, 0x0L, ''),
@@ -474,22 +480,57 @@ $SarTable = @(
     @(0x31, 'DIN_PD', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x32, 'MISC_IRQ', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x3c, 'CLK_CFG', 'REC', 0x0L, 0x0L, 0x0L, ''),
-    @(0x77, 'TDM_CLK_DETC', 'REC', 0x0L, 0x0L, 0x0L, 'the amp detected SBCLK/FS ratio and rate (raw)'),
+    @(0x77, 'TDM_CLK_DETC', 'REC', 0x0L, 0x0L, 0x0L, 'the amp detected SBCLK/FS ratio and rate (raw; encoding: TI datasheet)'),
     @(0x7d, 'REV', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x7f, 'BOOK', 'EQ', 0xffL, 0x00L, 0x00L, '')
 )
 # END S-RCPT AMP TABLE
 $RcptFail = 0
 $RcptPass = 0
+$CurInst = $p.AaInstance
+function InstOf($b) {
+    if (-not $b -or $b.Length -lt 24) { return $null }
+    $o = $b.Length - 24
+    if ([BitConverter]::ToUInt32($b, $o) -ne 0x4e494141) { return $null }
+    return @([BitConverter]::ToUInt64($b, $o + 8), [BitConverter]::ToUInt64($b, $o + 16))
+}
+function InstState($b) {
+    $i = InstOf $b
+    if ($null -eq $i) { return 'NO-ID' }
+    $c = InstOf $CurInst
+    if ($null -eq $c) { return 'NO-CURRENT' }
+    if ($i[0] -eq $c[0] -and $i[1] -eq $c[1]) { return 'CURRENT' }
+    return 'STALE'
+}
+function InstText($b) {
+    $i = InstOf $b
+    if ($null -eq $i) { return 'instance=none' }
+    return 'instance=0x' + $i[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$i[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') +
+        ' ' + (InstState $b)
+}
+$ci = InstOf $CurInst
+'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
+'Receipt instances:'
+foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt') {
+    if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
+}
+# A receipt from another driver instance (or without an identity) is not judged: one FAIL, then SKIP.
+function GateLine($name, $st) { return '  ' + $name + ': ' + $st + ' - not this driver instance; its checks are not counted ' + (RcptMark $false) }
 function RcptMark($ok) { if ($ok) { $script:RcptPass++; return 'PASS' } $script:RcptFail++; return 'FAIL' }
 function H8($v) { return '0x' + ([int64]$v).ToString('x8') }
 $SlrPoints = @('NONE', 'PREPARE', 'START', 'PERIODIC', 'STOP')
 $lr = $p.SpkLinkRcpt
-if ($lr -and $lr.Length -ge 40 + 58 * 16) {
+if ($lr -and $lr.Length -ge 40 + 61 * 16 -and [BitConverter]::ToUInt32($lr, 0) -ge 2) {
     $h = 0..9 | ForEach-Object { [int64][BitConverter]::ToUInt32($lr, 4 * $_) }
+    $lrSt = InstState $lr
+    $lrCur = ($lrSt -eq 'CURRENT')
+    if (-not $lrCur) { GateLine 'SpkLinkRcpt' $lrSt }
+    $lrNone = ($h[2] -eq 0)
     'SpkLinkRcpt v' + $h[0] + ' point=' + $SlrPoints[[int][Math]::Min($h[1], 4)] + ' seq=' + $h[2] + ' flags=' + $h[3] +
         ' (link=' + ($h[3] -band 1) + ' grant=' + (($h[3] -shr 1) -band 1) + ' running=' + (($h[3] -shr 2) -band 1) + ')' +
         ' entries=' + $h[4] + ' skipped=' + $h[5] + ' echoes=' + $h[6] + ' echoFailed=' + $h[7]
+    if ($lrNone) { '  no capture in this instance yet (the speaker link never came up): every entry SKIP' }
     foreach ($t in $SlrTable) {
         $o = 40 + 16 * $t[0]
         $addr = [int64][BitConverter]::ToUInt32($lr, $o); $wr = [int64][BitConverter]::ToUInt32($lr, $o + 4)
@@ -497,7 +538,8 @@ if ($lr -and $lr.Length -ge 40 + 58 * 16) {
         $rule = $t[3]; $when = $t[4]; $m = $t[5]; $v = $t[6]
         $applies = ($when -eq 'ANY') -or ($when -eq 'LINK' -and ($h[3] -band 1)) -or ($when -eq 'RUN' -and ($h[3] -band 4))
         $notRead = -not (($h[8 + [int][Math]::Floor($t[0] / 32)] -shr ($t[0] % 32)) -band 1) -and ($rule -ne 'DESC') -and ($rule -ne 'DLEN')
-        if ($addr -ne $t[2]) { $res = (RcptMark $false) + '(address ' + (H8 $addr) + ' != table ' + (H8 $t[2]) + ')' }
+        if (-not $lrCur -or $lrNone) { $res = 'SKIP' }
+        elseif ($addr -ne $t[2]) { $res = (RcptMark $false) + '(address ' + (H8 $addr) + ' != table ' + (H8 $t[2]) + ')' }
         elseif ($rule -eq 'REC' -or -not $applies) { $res = 'REC' }
         elseif ($notRead -and ($rule -eq 'PTE' -or $rule -eq 'PTEHI')) { $res = 'SKIP(no grant)' }
         elseif ($notRead) { $res = (RcptMark $false) + '(not read)' }
@@ -506,8 +548,8 @@ if ($lr -and $lr.Length -ge 40 + 58 * 16) {
                 'EQ' { $ok = ($rd -eq $v) }
                 'MASK' { $ok = (($rd -band $m) -eq $v) }
                 'GE' { $ok = ($rd -ge $v) }
-                'PTE' { $ok = ((($rd -band 3) -eq 3) -and ($rd -eq $wr)) }
-                'PTEHI' { $ok = ((($rd -band 0xfff00) -eq 0xfff00) -and ($rd -eq $wr)) }
+                'PTE' { $ok = $(if ($wm -eq 0) { $rd -eq 0 } else { (($rd -band 3) -eq 3) -and ($rd -eq $wr) }) }
+                'PTEHI' { $ok = $(if ($wm -eq 0) { $rd -eq 0 } else { (($rd -band 0xfff00) -eq 0xfff00) -and ($rd -eq $wr) }) }
                 'DESC' { $ok = ($wm -ne 0) -and ($wr -ge 0x200000) -and ($wr -lt 0x280000) }
                 'DLEN' { $ok = ($wm -ne 0) -and ($wr -gt 0) -and (($wr % 8) -eq 0) -and ($wr -le 0x40000) }
                 default { $ok = $false }
@@ -528,8 +570,29 @@ if ($lr -and $lr.Length -ge 40 + 58 * 16) {
             ' expect=' + $rule + ':' + (H8 $v) + $(if ($rule -eq 'MASK') { '&' + (H8 $m) } else { '' }) + ' ' + $res + $extra +
             $(if ($t[7]) { '  [Linux: ' + $t[7] + ']' } else { '' })
     }
-} else { 'SpkLinkRcpt none' }
+} else { 'SpkLinkRcpt none (or v1: this decoder reads v2)' }
 
+# Amp status bits: only what the Linux sources name (tas2770.h); any other set bit is printed as unnamed.
+# TDM_CLK_DETC (0x77, the amp's own detection of the SBCLK/FS ratio and the sample rate) has no field definition
+# in the Linux sources: printed raw with its two 3-bit fields; the encoding needs the TI datasheet.
+$AmpBits = @{
+    0x22 = @{0 = 'OTE(live)'; 1 = 'OCE(live)'}
+    0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'}
+    0x23 = @{1 = 'BOUT(live)'; 2 = 'VBAT_UV(live)'; 3 = 'VBAT_OV(live)'}
+    0x25 = @{1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'}
+    0x77 = @{}
+}
+function AmpBitText($reg, $val) {
+    if ($reg -eq 0x77) { return '{TDM_CLK_DETC raw 0x' + $val.ToString('x2') + ' [5:3]=' + (($val -shr 3) -band 7) + ' [2:0]=' + ($val -band 7) + ', encoding: TI datasheet}' }
+    $names = @()
+    for ($i = 0; $i -lt 8; $i++) {
+        if (($val -shr $i) -band 1) {
+            if ($AmpBits[$reg].ContainsKey($i)) { $names += $AmpBits[$reg][$i] } else { $names += ('unnamed bit ' + $i) }
+        }
+    }
+    if ($names.Count -eq 0) { return '{no flag}' }
+    return '{' + ($names -join ', ') + '}'
+}
 $ar2 = $p.SpkAmpRcpt
 if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($ar2, 0) -ge 2) {
     $stage = [BitConverter]::ToUInt32($ar2, 4)
@@ -539,7 +602,10 @@ if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($
     'SpkAmpRcpt v2 registers=' + $cnt + ' extraReads=' + [BitConverter]::ToUInt32($ar2, 216) + ' extraReadFail=' +
         [BitConverter]::ToUInt32($ar2, 220) + ' stage=' + $(if ($stage -eq 1) { 'S' } elseif ($stage -eq 0) { 'floor' } else { $stage })
     $SlotNames = @('PRE_ACTIVE', 'PERIODIC', 'STOP')
-    for ($s = 0; $s -lt 3; $s++) {
+    $arSt = InstState $ar2
+    $arCur = ($arSt -eq 'CURRENT')
+    if (-not $arCur) { GateLine 'SpkAmpRcpt' $arSt }
+    for ($s = 0; $s -lt 3 -and $arCur; $s++) {
         $so = 224 + 84 * $s
         $seq = [BitConverter]::ToUInt32($ar2, $so)
         if ($seq -eq 0) { '  slot ' + $SlotNames[$s] + ': not read'; continue }
@@ -566,6 +632,7 @@ if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($
                         default { $res = 'REC' }
                     }
                 }
+                if ($read -and $AmpBits.ContainsKey([int]$t[0])) { $res += ' ' + (AmpBitText ([int]$t[0]) $val) }
                 '    amp' + $a + ' ' + ('0x' + ([int]$t[0]).ToString('x2')) + ' ' + $t[1].PadRight(13) + ' read=' +
                     $(if ($read) { '0x' + $val.ToString('x2') } else { '--  ' }) + ' written=' +
                     $(if ($wrote) { '0x' + $wv.ToString('x2') } else { '--  ' }) + ' ' + $res +
@@ -576,7 +643,9 @@ if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($
 } else { 'SpkAmpRcpt v2 none' }
 
 $pr = $p.SpkPcmRcpt
-if ($pr -and $pr.Length -ge 128) {
+$prSt = InstState $pr
+if ($pr -and $prSt -ne 'CURRENT') { 'SpkPcmRcpt ' + (InstText $pr); GateLine 'SpkPcmRcpt' $prSt }
+if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     $u = 0..31 | ForEach-Object { [int64][BitConverter]::ToUInt32($pr, 4 * $_) }
     $i32 = 0..31 | ForEach-Object { [int64][BitConverter]::ToInt32($pr, 4 * $_) }
     'SpkPcmRcpt v' + $u[0] + ' chunks=' + $u[1] + ' lastCompletion=' + $u[2] + ' firstAt=' + $u[3]
@@ -590,5 +659,5 @@ if ($pr -and $pr.Length -ge 128) {
         '    no jump (step > 2^30 between samples): ' + (RcptMark ($jp -eq 0))
     }
     '  first frames (chunk ' + $u[3] + '): ' + (($u[16..31] | ForEach-Object { H8 $_ }) -join ' ')
-} else { 'SpkPcmRcpt none' }
-'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
+} elseif (-not $pr) { 'SpkPcmRcpt none' }
+'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'

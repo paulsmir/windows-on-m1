@@ -118,6 +118,15 @@ int AaSlrLayout(const struct aa_machine *m, uint32_t admac_ch, struct aa_spk_lin
     }
     for (i = 0; i < 4u; i++)
         Set(src, r, m, AA_SLR_DESC0_IOVA + i, AA_SLR_K_DESC, 0, 0, (uint8_t)i);
+    {
+        uint64_t off = 0;
+        if (AaRtIovaOffset(AA_RT_SPEAKER, 0, m->dma_window_bytes, &off))
+            return -1;
+        iova = m->dma.iova_base + off + AA_DART_PAGE;
+        Set(src, r, m, AA_SLR_PTE0B_LO, AA_SLR_K_PTE_LO, 0, (uint32_t)iova, 0);
+        Set(src, r, m, AA_SLR_PTE0B_HI, AA_SLR_K_PTE_HI, 0, (uint32_t)iova, 0);
+    }
+    Set(src, r, m, AA_SLR_NCO0_CTRL, AA_SLR_K_MMIO, NC, m->soc->nco_for_cluster[hfe & 7u] * AA_NCO_CHANNEL_STRIDE, 0);
     for (i = 0; i < AA_SLR_N; i++)
         if (src[i].kind == AA_SLR_K_MMIO && ((uint64_t)src[i].offset + 4u > m->mmio[src[i].role].size))
             return -1; /* never outside the mapped range */
@@ -185,6 +194,20 @@ void AaSlrEchoWord(struct aa_spk_link_rcpt *r, uint32_t id, uint32_t value)
         return;
     r->e[id].written = value;
     r->e[id].mask = 0xffffffffu;
+}
+
+void AaSlrEchoPte(struct aa_spk_link_rcpt *r, const struct aa_slr_src src[AA_SLR_N], uint32_t iova, uint64_t pte)
+{
+    uint32_t k;
+
+    if (!r || !src)
+        return;
+    for (k = 0; k < AA_SLR_N; k++) {
+        if (src[k].offset != iova || (src[k].kind != AA_SLR_K_PTE_LO && src[k].kind != AA_SLR_K_PTE_HI))
+            continue;
+        r->e[k].written = src[k].kind == AA_SLR_K_PTE_LO ? (uint32_t)pte : (uint32_t)(pte >> 32);
+        r->e[k].mask = 0xffffffffu;
+    }
 }
 
 void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s)

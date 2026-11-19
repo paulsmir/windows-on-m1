@@ -348,6 +348,24 @@ EVT_WDF_DRIVER_DEVICE_ADD AaEvtDeviceAdd;
  * reads them.  Step numbers: driver.c 10-21, render circuit 100-113, capture circuit 200-213, PrepareHardware AcxDeviceAddCircuit 300/301.
  */
 VOID AaAddReceipt(_In_ ULONG Step, _In_ NTSTATUS Status);
+/*
+ * Receipt instance trailer (after EXP2772: the bench read a SpkAmpRcpt left by the previous experiment as
+ * current).  Every REG_BINARY receipt under the service Parameters key (StreamRcpt*, PosRcpt*, JackRcpt,
+ * SdzGuardRcpt, SpkB3Rcpt, SpkAmpRcpt, SpkCircuitRcpt, SpkVolRcpt, SpkLinkRcpt, SpkPcmRcpt) carries these 24 bytes
+ * appended after its own layout; AaInstance holds the current one.  Instance: a 64-bit id made at AddDevice
+ * (performance counter, interrupt time, context address); BootTime: system time minus interrupt time at AddDevice
+ * (100 ns since 1601: the boot).  d0-receipt-decode.ps1 prints both and marks a receipt STALE when they differ.
+ */
+#define AA_RCPT_TRAILER_MAGIC 0x4e494141u /* "AAIN" */
+typedef struct _AA_RCPT_TRAILER {
+    ULONG Magic;
+    ULONG Version;          /* 1 */
+    ULONGLONG Instance;
+    ULONGLONG BootTime;
+} AA_RCPT_TRAILER;
+C_ASSERT(sizeof(AA_RCPT_TRAILER) == 24);
+VOID AaRcptInstanceInit(_In_ PVOID ContextAddress);
+NTSTATUS AaRcptAssign(_In_ WDFKEY Key, _In_ PCUNICODE_STRING Name, _In_reads_bytes_(Len) const VOID *Data, _In_ ULONG Len);
 #ifdef AA_SPEAKER_PROTECTION
 VOID AaSpeakerCircuitReceipt(_In_ NTSTATUS Status);
 #endif
@@ -459,6 +477,7 @@ NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT C
  * descriptors written, the 1 s capture (jack poll, PASSIVE), the DPC's PCM analysis (StreamLock held) */
 VOID AaSpeakerRcptEcho(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan);
 VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Value);
+VOID AaSpeakerRcptPte(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ ULONGLONG Pte);
 VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet);
 #endif

@@ -128,22 +128,29 @@ static int Synth(const char *dir)
     for (i = 0; i < AA_SLR_N; i++) {
         struct aa_slr_entry *e = &g_r.e[i];
         e->read = e->mask ? e->written : 0u;
-        if (i < AA_SLR_DESC0_IOVA)
+        if (g_src[i].kind != AA_SLR_K_DESC)
             g_r.read_ok[i / 32u] |= 1u << (i % 32u);
     }
     g_r.e[AA_SLR_FE_TX_CONF].read |= 0x01000000u; /* bit 24 is outside 0x771ff: shown as residue, not a fail */
     g_r.e[AA_SLR_AD_TX_SRAM].read = 0x4000u;
     g_r.e[AA_SLR_AD_RX_SRAM].read = 0x4000u;
     g_r.e[AA_SLR_AD_INTSTATUS].read = 0x1u;
-    AaSlrEchoWord(&g_r, AA_SLR_PTE0_LO, (uint32_t)AaDartPte(0x818010000ull));
-    AaSlrEchoWord(&g_r, AA_SLR_PTE0_HI, (uint32_t)(AaDartPte(0x818010000ull) >> 32));
-    AaSlrEchoWord(&g_r, AA_SLR_PTE1_LO, (uint32_t)AaDartPte(0x818020000ull));
-    AaSlrEchoWord(&g_r, AA_SLR_PTE1_HI, (uint32_t)(AaDartPte(0x818020000ull) >> 32));
-    for (i = AA_SLR_PTE0_LO; i <= AA_SLR_PTE1_HI; i++)
-        g_r.e[i].read = g_r.e[i].written;
+    /* EXP2772's geometry: one 20480-byte packet in slot 4 (two 16 KiB pages), slot 5 unused */
+    AaSlrEchoPte(&g_r, g_src, 0x200000u, AaDartPte(0x9df5f4000ull));
+    AaSlrEchoPte(&g_r, g_src, 0x204000u, AaDartPte(0x9df5f8000ull));
+    for (i = AA_SLR_PTE0_LO; i < AA_SLR_N; i++)
+        if (g_src[i].kind == AA_SLR_K_PTE_LO || g_src[i].kind == AA_SLR_K_PTE_HI)
+            g_r.e[i].read = g_r.e[i].written; /* unwritten: 0 */
+    /* EXP2772's status bits */
+    g_r.e[AA_SLR_SW_FE_A].read |= 0x40000000u;
+    g_r.e[AA_SLR_SW_FE_B].read = 0x40400000u;
+    g_r.e[AA_SLR_SW_HP_A].read = 0x40400000u;
+    g_r.e[AA_SLR_AD_CHAN_CTL].read = 0x00050000u;
+    g_r.e[AA_SLR_NCO_CTRL].read = 0x80300000u;
+    g_r.e[AA_SLR_NCO0_CTRL].read = 0x00300000u;
     AaSlrEchoWord(&g_r, AA_SLR_DESC0_IOVA, 0x200000u);
     AaSlrEchoWord(&g_r, AA_SLR_DESC0_LEN, 10240u);
-    AaSlrEchoWord(&g_r, AA_SLR_DESC1_IOVA, 0x202800u);
+    AaSlrEchoWord(&g_r, AA_SLR_DESC1_IOVA, 0x202800u); /* the second half of the same packet */
     AaSlrEchoWord(&g_r, AA_SLR_DESC1_LEN, 10240u);
     g_r.point = AA_SLR_PERIODIC;
     g_r.seq = 12u;
@@ -192,17 +199,25 @@ static int Synth(const char *dir)
         }
         AaSprChunk(&pcm, &st, w, 1280u, c);
     }
+    /* the instance trailer the glue appends (AA_RCPT_TRAILER), and AaInstance */
+    {
+        static const uint32_t trailer[6] = {0x4e494141u, 1u, 0x89abcdefu, 0x01234567u, 0xd5a8c000u, 0x01dc5a3bu};
 #define OUT(name, ptr, size)                                     \
     do {                                                         \
         snprintf(path, sizeof(path), "%s/%s", dir, name);        \
-        if (!(f = fopen(path, "wb")) || fwrite(ptr, 1, size, f) != size) \
+        if (!(f = fopen(path, "wb")) || fwrite(ptr, 1, size, f) != size || fwrite(trailer, 1, 24, f) != 24) \
             return 1;                                            \
         fclose(f);                                               \
     } while (0)
+        snprintf(path, sizeof(path), "%s/AaInstance.bin", dir);
+        if (!(f = fopen(path, "wb")) || fwrite(trailer, 1, 24, f) != 24)
+            return 1;
+        fclose(f);
     OUT("SpkLinkRcpt.bin", &g_r, sizeof(g_r));
     OUT("SpkAmpRcpt.bin", &rb, sizeof(rb));
     OUT("SpkPcmRcpt.bin", &pcm, sizeof(pcm));
 #undef OUT
+    }
     return 0;
 }
 
