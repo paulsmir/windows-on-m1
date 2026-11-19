@@ -20,8 +20,10 @@
  * 5 = DAPF run package: 2 + cross-review F1/F3/F4 only (branch claude/driver-webcam-dapf-run),
  * 6 = main: 4 + the cross-review fixes,
  * 7 = run line: 5 + the END read-back predicate (EXP2740 PASS),
- * 8 = main: 6 + END predicate + interrupt path (AISP_IRQ in stage 1, DART fault service, S1b). */
-#define AISP_MINOR 8
+ * 8 = main: 6 + END predicate + interrupt path (AISP_IRQ in stage 1, DART fault service, S1b);
+ *     WITHDRAWN: two different sources were packaged as 0.8.1.3 / 0.8.2.5,
+ * 9 = main from 5cd17f32 on (one version = one source, PACKAGES.json). */
+#define AISP_MINOR 9
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO
