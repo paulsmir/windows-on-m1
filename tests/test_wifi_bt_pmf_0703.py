@@ -27,6 +27,16 @@ class Pmf0703(unittest.TestCase):
         self.assertLess(conn.index('"wpa_auth"'), conn.index('"mfp"'))
         self.assertLess(conn.index('"mfp"'), conn.index('"join"'))
 
+    def test_akm_plan_and_key_type_asserts(self):
+        # review condition 1: the AP's AKM mask recorded at plan time, refusal 0x15 before any firmware step
+        self.assertIn("bcm_rsn_akm_mask(rsn, 2u + (size_t)rsn[1])", MINI)
+        self.assertIn('L"WlanConnBssAkmMask"', MINI)
+        conn = MINI[MINI.index("mfp = bcm_rsn_mfp(rsn,"):]
+        self.assertLess(conn.index("ihv = 0x15;"), conn.index("BcmBusConnect(Device, bus,"))
+        # review condition 2: bcm_key_plan's numbers pinned to the WDK header at compile time
+        for name, v in (("PAIRWISE_KEY", 1), ("GROUP_KEY", 2), ("IGTK", 3), ("BIGTK", 4)):
+            self.assertIn(f"static_assert(WDI_CIPHER_KEY_TYPE_{name} == {v},", MINI)
+
     def test_assoc_result_and_keys(self):
         self.assertIn("MulticastMgmtCipherAlgorithm = PmfUsed ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE", MINI)
         self.assertIn("WDI_CIPHER_KEY_TYPE_IGTK", MINI)

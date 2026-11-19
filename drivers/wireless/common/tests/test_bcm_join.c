@@ -345,6 +345,51 @@ static void test_pmf(void)
     assert(bcm_key_plan(1, 2, 0, 1, 16, &idx, &fl) == 0 && idx == 1);   /* GTK unchanged */
 }
 
+/* 0.1.70.3 review condition 1: the AP's AKM list (RSN IE) as a mask, and the plan refusal when
+ * no suite we can do (PSK, 00-0F-AC:2) is offered */
+static size_t rsn_with_akms(uint8_t *ie, const uint8_t *akm, size_t n)
+{
+    size_t o = 0, i;
+    ie[o++] = 0x30;
+    ie[o++] = 0;
+    ie[o++] = 1; ie[o++] = 0;                                     /* version */
+    ie[o++] = 0x00; ie[o++] = 0x0f; ie[o++] = 0xac; ie[o++] = 4;  /* group CCMP */
+    ie[o++] = 1; ie[o++] = 0;
+    ie[o++] = 0x00; ie[o++] = 0x0f; ie[o++] = 0xac; ie[o++] = 4;  /* pairwise CCMP */
+    ie[o++] = (uint8_t)n; ie[o++] = 0;
+    for (i = 0; i < n; i++) {
+        ie[o++] = 0x00; ie[o++] = 0x0f; ie[o++] = 0xac; ie[o++] = akm[i];
+    }
+    ie[o++] = 0xc0; ie[o++] = 0;                                  /* MFPC | MFPR */
+    ie[1] = (uint8_t)(o - 2u);
+    return o;
+}
+
+static void test_akm(void)
+{
+    uint8_t ie[64];
+    size_t n;
+    static const uint8_t a2[1] = {2}, a26[2] = {2, 6}, a6[1] = {6}, a68[2] = {6, 8};
+    n = rsn_with_akms(ie, a2, 1);
+    assert(bcm_rsn_akm_mask(ie, n) == (1u << 2) && bcm_akm_plan(bcm_rsn_akm_mask(ie, n)) == 0);
+    n = rsn_with_akms(ie, a26, 2);
+    assert(bcm_rsn_akm_mask(ie, n) == ((1u << 2) | (1u << 6)) && bcm_akm_plan(bcm_rsn_akm_mask(ie, n)) == 0);
+    n = rsn_with_akms(ie, a6, 1);
+    assert(bcm_rsn_akm_mask(ie, n) == (1u << 6) && bcm_akm_plan(bcm_rsn_akm_mask(ie, n)) == 0x15u);
+    n = rsn_with_akms(ie, a68, 2);
+    assert(bcm_rsn_akm_mask(ie, n) == ((1u << 6) | (1u << 8)) && bcm_akm_plan(bcm_rsn_akm_mask(ie, n)) == 0x15u);
+    /* a vendor OUI suite -> bit 31; unknown / malformed -> 0 and no refusal (the firmware decides) */
+    n = rsn_with_akms(ie, a2, 1);
+    ie[16] = 0x00; ie[17] = 0x50; ie[18] = 0xf2;                  /* the one AKM now vendor OUI */
+    assert(bcm_rsn_akm_mask(ie, n) == 0x80000000u && bcm_akm_plan(0x80000000u) == 0x15u);
+    assert(bcm_rsn_akm_mask(ie, 15) == 0 && bcm_akm_plan(0) == 0);   /* truncated in the AKM list */
+    assert(bcm_rsn_akm_mask(NULL, 0) == 0);
+    {
+        uint8_t big[8] = {0x30, 6, 1, 0, 0x00, 0x0f, 0xac, 4};      /* no pairwise / AKM lists */
+        assert(bcm_rsn_akm_mask(big, sizeof(big)) == 0);
+    }
+}
+
 int main(void)
 {
     test_scb_authorize();
@@ -355,6 +400,7 @@ int main(void)
     test_linkq_no_zero_speed();
     test_algo_masks();
     test_pmf();
+    test_akm();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];
