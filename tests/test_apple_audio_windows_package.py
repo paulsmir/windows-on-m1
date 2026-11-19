@@ -1567,6 +1567,22 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                   "LONG SensePrevEpoch;"):
             self.assertIn(f, hdr)
 
+    def test_sense_decoder_v2_pass_lines(self):
+        # v2 (architect order after EXP2780): ACTIVE-chunk lines judged, all-chunk values printed beside them; THD from
+        # harmonics 2..10 judged (1a' > 30 % = distorted, stop; 1b < 1 % clean, > 5 % distorted, between = repeat
+        # once); the broadband residual recorded, not judged; v2 layout offsets from the C struct.
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("SpkSenseRcpt v2", "1288", "THD(harmonics)", "> 30 %", "< 1 % clean", "> 5 % distorted",
+                     "repeat once", "ACTIVE chunks", "all chunks (not judged)", "broadband THD+N (recorded, not judged)",
+                     "1020", "1028", "1092", "1108", "1112", "1144"):
+            self.assertIn(word, ps)
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        sec = sheet[sheet.index("## S-SENSE v2"):]
+        sec = sec[:sec.index("\n## ", 5)]
+        for word in ("0.1.12.20", "THD(harmonics) > 30 %", "THD(harmonics) < 1 %", "> 5 %", "repeat once",
+                     "1a again", "ACTIVE", "capped at -40 dB", "EXP2780"):
+            self.assertIn(word, sec)
+
     def test_sense_decoder_table_pinned_to_the_c_plans(self):
         # EXP2772's four FAILs were table errors: the decoder's S-SENSE expected values come from the C plans the
         # driver executes (sense_table_dump.c), each a subset of what the plans wrote; the headphone port registers
