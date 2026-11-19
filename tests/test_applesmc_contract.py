@@ -242,8 +242,13 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertIn("if (!ctx->BringUpTried)", st)
         self.assertLess(st.index("ctx->BringUpTried = TRUE;"), st.index("smc_client_bring_up("))
         self.assertLess(st.index("ctx->Client.quiesce_on_fail = 0;"), st.index("smc_client_bring_up("))
-        self.assertIn("AppleSmcWriteStartReceipt(ctx, bs)", st)
+        self.assertIn("receipt_status = bs;", st)
+        self.assertIn("AppleSmcWriteStartReceipt(ctx, receipt_status)", d0)
         self.assertNotIn("smc_client_start(", st)
+        # 0.1.0.12 (architect condition 1): the wake fallback is opt-in, default off
+        self.assertIn("ctx->WakeFallback = FALSE;", prep)
+        self.assertIn("ctx->WakeFallback = v == 1;", prep)
+        self.assertIn("smc_client_bring_up(&ctx->Client, ctx->WakeFallback ? 1 : 0,", st)
         rel = drv[drv.index("NTSTATUS AppleSmcEvtReleaseHardware"):]
         rel = rel[:rel.index("\n}\n")]
         self.assertRegex(rel, r"if \(ctx->StartMode == APPLESMC_MODE_LEGACY \|\| ctx->QuiesceOnRelease\)\s*ctx->QuiesceResult = smc_client_quiesce\(")
@@ -256,7 +261,7 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertLess(bu.index("smc_client_attach_live("), bu.index("smc_client_start("))
         self.assertIn("if (c->rtk.phase != RTK_IDLE)", bu)
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        for v in ("SmcStartMode", "QuiesceOnRelease", "StartReceipt", "StartCount"):
+        for v in ("SmcStartMode", "QuiesceOnRelease", "SmcWakeFallback", "StartReceipt", "StartCount"):
             self.assertNotIn(v, inf)
 
 

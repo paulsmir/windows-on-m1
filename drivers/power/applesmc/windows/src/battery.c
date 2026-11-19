@@ -459,6 +459,10 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->BringUpPath = Ctx->BringUpPath;
     T->StartDurationUs = Ctx->StartDurationUs;
     T->QuiesceResult = Ctx->QuiesceResult;
+    T->SentMgmt = c->stats.sent_mgmt;
+    T->SentSystem = c->stats.sent_system;
+    T->SentSmc = c->stats.sent_smc;
+    T->WakeFallback = Ctx->WakeFallback;
 }
 
 _Use_decl_annotations_

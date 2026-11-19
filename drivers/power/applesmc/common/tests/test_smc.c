@@ -1480,6 +1480,39 @@ static void test_standing_bring_up(void)
     CHECK(c.quiesce_on_fail == 1);
 }
 
+/* PWR-B0 architect condition 3: the bench asserts from counters that the default path sent no
+ * RTKit management message; the counters must match the wire. */
+static void test_send_counters(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    enum smc_bringup path;
+    struct smc_battery_raw raw;
+    const smc_u64 log_req = ((smc_u64)5 << 52) | 0x03u;
+    /* default path on a live SMC: SMC-endpoint reads only */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_LIVE);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK && smc_client_poll_battery(&c, &raw) == SMC_OK);
+    CHECK(c.stats.sent_mgmt == 0 && c.stats.sent_system == 0);
+    CHECK(c.stats.sent_smc == s.nlog && c.stats.sent_smc > 1);
+    /* a syslog request is acked on its own endpoint: counted as system, never management */
+    sim_push(&s, RTK_EP_SYSLOG, log_req);
+    smc_client_service(&c, 8);
+    CHECK(c.stats.sent_system == 1 && c.stats.sent_mgmt == 0);
+    /* default path on a cold SMC: the probe only, nothing else */
+    setup(&s, &c);
+    s.require_wake = 1;
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) != SMC_OK && path == SMC_BU_NO_ANSWER);
+    CHECK(c.stats.sent_mgmt == 0 && c.stats.sent_smc == 1 && s.nlog == 1);
+    /* the opt-in wake is counted as management */
+    setup(&s, &c);
+    s.require_wake = 1;
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_WOKEN);
+    CHECK(c.stats.sent_mgmt >= 1u && sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_INIT) == 1);
+    CHECK(c.stats.sent_mgmt + c.stats.sent_system + c.stats.sent_smc == s.nlog);
+}
+
 int main(void)
 {
     test_keys();
@@ -1512,6 +1545,7 @@ int main(void)
     test_w0_key_gate();
     test_capacity_units();
     test_standing_bring_up();
+    test_send_counters();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

@@ -20,6 +20,12 @@ static int mbox_send(struct smc_client *c, smc_u8 ep, smc_u64 msg, smc_u64 deadl
     }
     c->p.write64(c->p.ctx, SMC_MBOX_A2I_SEND0, msg);
     c->p.write64(c->p.ctx, SMC_MBOX_A2I_SEND1, ep);
+    if (ep == RTK_EP_MGMT)
+        c->stats.sent_mgmt++;
+    else if (ep == SMC_ENDPOINT)
+        c->stats.sent_smc++;
+    else
+        c->stats.sent_system++;
     return 1;
 }
 

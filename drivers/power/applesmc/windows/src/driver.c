@@ -170,10 +170,12 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
         DECLARE_CONST_UNICODE_STRING(name, L"AllowRtkitWake");
         DECLARE_CONST_UNICODE_STRING(mode, L"SmcStartMode");
         DECLARE_CONST_UNICODE_STRING(qor, L"QuiesceOnRelease");
+        DECLARE_CONST_UNICODE_STRING(wfb, L"SmcWakeFallback");
         ctx->AllowRtkitWake = FALSE;
         /* PWR-B0: standing mode unless the kill switch SmcStartMode=0 is present. */
         ctx->StartMode = APPLESMC_MODE_STANDING;
         ctx->QuiesceOnRelease = FALSE;
+        ctx->WakeFallback = FALSE;
         ctx->BringUpTried = FALSE;
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                                 WDF_NO_OBJECT_ATTRIBUTES, &key))) {
@@ -182,6 +184,9 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
             v = 0;
             if (NT_SUCCESS(WdfRegistryQueryULong(key, &qor, &v)))
                 ctx->QuiesceOnRelease = v == 1;
+            v = 0;
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &wfb, &v)))
+                ctx->WakeFallback = v == 1;
             v = 0;
             if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
                 ctx->AllowRtkitWake = v == 1;
@@ -235,7 +240,7 @@ static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
     DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
     RtlZeroMemory(&r, sizeof(r));
     r.Magic = APPLESMC_START_RECEIPT_MAGIC;
-    r.Version = 1;
+    r.Version = 2;
     r.StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;
     r.Mode = ctx->StartMode;
     r.Path = ctx->BringUpPath;
@@ -250,6 +255,18 @@ static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
     r.KeysUsable = ctx->Client.stats.keys_usable;
     r.BatteryUsable = ctx->Client.battery_usable;
     r.PrevQuiesce = AppleSmcQueryDeviceULong(ctx, &prev, APPLESMC_QUIESCE_NONE);
+    r.WakeFallback = ctx->WakeFallback;
+    r.SentMgmt = ctx->Client.stats.sent_mgmt;
+    r.SentSystem = ctx->Client.stats.sent_system;
+    r.SentSmc = ctx->Client.stats.sent_smc;
+    if (ctx->ViewValid) {
+        r.PowerState = ctx->View.power_state;
+        r.Capacity = ctx->View.capacity;
+        r.FullCapacity = ctx->View.full_charged_capacity;
+        r.DesignCapacity = ctx->View.designed_capacity;
+        r.ChargeState = (unsigned)ctx->View.state;
+        r.Percent = ctx->View.percent;
+    }
     AppleSmcAssignDeviceULong(ctx, &cnt, r.StartCount);
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
@@ -340,6 +357,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     struct smc_platform platform;
+    BOOLEAN receipt = FALSE;
+    enum smc_status receipt_status = SMC_E_RESULT;
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
@@ -383,9 +402,10 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
      * The battery tag survives D0 cycles (same battery); it is dropped only when a read fails.
      */
     if (ctx->StartMode == APPLESMC_MODE_STANDING) {
-        /* PWR-B0 standing mode: live attach (the standing m1n1 has booted the SMC for the Wi-Fi
-         * rail, EXP2753); only if the endpoint gives no answer, W0's wake once (cold SMC, GPU
-         * pair, EXP2734). Never the RTKit quiesce on failure (EXP2414). One attempt per
+        /* PWR-B0 standing mode: live attach only (the standing m1n1 has booted the SMC for the
+         * Wi-Fi rail, EXP2753). W0's wake when the endpoint gives no answer only with the
+         * opt-in SmcWakeFallback=1 (architect condition 1): by default no RTKit management
+         * message can be sent. Never the RTKit quiesce on failure (EXP2414). One attempt per
          * PrepareHardware: a failure leaves the device loaded and inert until the next start. */
         enum smc_status bs = SMC_E_RESULT;
         enum smc_bringup path = SMC_BU_NONE;
@@ -393,8 +413,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         if (!ctx->BringUpTried) {
             ctx->BringUpTried = TRUE;
             ctx->Client.quiesce_on_fail = 0;
-            bs = smc_client_bring_up(&ctx->Client, 1, APPLESMC_LIVE_TIMEOUT_US,
-                                     APPLESMC_START_TIMEOUT_US, &path);
+            bs = smc_client_bring_up(&ctx->Client, ctx->WakeFallback ? 1 : 0,
+                                     APPLESMC_LIVE_TIMEOUT_US, APPLESMC_START_TIMEOUT_US, &path);
         }
         ctx->BringUpPath = (ULONG)path;
         ctx->StartDurationUs = (ULONG)((KeQueryInterruptTime() - t0) / 10u);
@@ -405,8 +425,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
             ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
         else
             ctx->LastStartStatus = STATUS_SUCCESS;
-        if (path != SMC_BU_NONE)
-            AppleSmcWriteStartReceipt(ctx, bs);
+        receipt = path != SMC_BU_NONE;
+        receipt_status = bs;
     } else if (ctx->WakeArmed) {
         enum smc_status ws = SMC_E_RESULT;
         ctx->WakeArmed = FALSE;
@@ -435,6 +455,9 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         (void)AppleSmcBatteryRefreshLocked(ctx);
         AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
     }
+    /* PWR-B0: the start receipt carries the first battery view (capacity, charge state). */
+    if (receipt)
+        AppleSmcWriteStartReceipt(ctx, receipt_status);
     if (ctx->Interrupt)
         ctx->InD0 = FALSE; /* SMC I/O resumes at D0EntryPostInterruptsEnabled */
     AppleSmcWriteTelemetry(ctx);

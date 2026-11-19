@@ -41,6 +41,8 @@ struct smc_client_stats {
     smc_u32 commands, timeouts, errors, id_mismatch, mbox_full, notifications, events_dropped;
     smc_u32 keys_checked, keys_usable, keys_mismatch;
     smc_u32 keys_negative; /* signed-declared unsigned key read negative: not stored */
+    /* PWR-B0: every message written to the mailbox, by endpoint class */
+    smc_u32 sent_mgmt, sent_system, sent_smc;
     smc_u32 mbox_ep_high, send_dropped;
     smc_u32 discarded;           /* stale SMC-endpoint replies dropped before a session's first command */
     smc_u32 sweep_mgmt;          /* RTKit management messages seen before a session: count only */

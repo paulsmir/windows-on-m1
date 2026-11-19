@@ -43,6 +43,7 @@ typedef struct _APPLESMC_DEVICE {
     BOOLEAN WakeArmed;       /* one-shot: AllowRtkitWake=1 read, not yet consumed (wake review D5) */
     ULONG StartMode;         /* APPLESMC_MODE_*, read at PrepareHardware (SmcStartMode) */
     BOOLEAN QuiesceOnRelease;/* standing mode: RTKit quiesce at ReleaseHardware only if 1 */
+    BOOLEAN WakeFallback;    /* standing mode: W0 wake without a live answer, only if 1 */
     BOOLEAN BringUpTried;    /* standing mode: one bring-up per PrepareHardware, no retry */
     ULONG BringUpPath;       /* enum smc_bringup */
     ULONG StartDurationUs;
