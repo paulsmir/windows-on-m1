@@ -167,7 +167,8 @@ enum sdzp_reason {
     SDZP_L_FOREIGN = 41,    /* RESULT echoed another sequence: command lost or another writer */
     SDZP_L_UNEXPECTED = 42, /* any other state/result combination */
     SDZP_L_CYCLE = 43,      /* SDZP_CYCLE_CAP short grants in a row */
-    SDZP_R_SLOTS = 44
+    SDZP_L_LATE = 44,       /* F-B1: the command landed late: m1n1's lease could outlive the model's belief */
+    SDZP_R_SLOTS = 45
 };
 #define SDZP_R_RESET SDZP_R_LATCHED
 
@@ -176,6 +177,7 @@ enum sdzp_class { SDZP_OK = 0, SDZP_RETRY = 1, SDZP_REVOKE = 2, SDZP_FAULT = 3, 
 /* Retry pacing, in the clock's 100 ns units (KeQueryInterruptTime). */
 #define SDZP_MS(x) ((uint64_t)(x) * 10000ull)
 #define SDZP_MIN_LOW SDZP_MS(10)       /* m1n1 HV_SDZG_MIN_LOW_MS, measured from after our DROP */
+#define SDZP_LEASE_SLACK SDZP_MS(2)    /* F-B1: how far m1n1's lease may outlive the model's belief */
 #define SDZP_BACKOFF_MIN SDZP_MS(50)   /* one supervisor tick */
 #define SDZP_BACKOFF_MAX SDZP_MS(1600)
 #define SDZP_LOST_CAP 3u               /* transient all-ones answers per device lifetime, then HARD */
@@ -231,6 +233,16 @@ int SdzpAttach(struct sdzp *p, const struct sdzp_io *io);
 /* Mapping gone (ReleaseHardware): no further page access. */
 void SdzpDetach(struct sdzp *p);
 
+/*
+ * F-B1: RELEASE / RENEW against the model's own deadline `end` (clock units).  The lease asked for is
+ * floor((end - t0) / 1 ms) with t0 read right before the CTRL write (nothing left: not sent, L_LEASE);
+ * the clock t1 read after RESULT bounds when m1n1 started the lease.  When t1 + lease could pass `end`
+ * by more than SDZP_LEASE_SLACK (a preemption between t0 and the write), the grant is given back at
+ * once: DROP, REVOKE with SDZP_L_LATE (RETRY pacing as for a revoke).
+ */
+struct sdzp_res SdzpReleaseBy(struct sdzp *p, uint64_t end);
+struct sdzp_res SdzpRenewBy(struct sdzp *p, uint64_t end);
+/* The same with a fixed length (B3, the L7 probe): end = t0 + lease_ms, with the same late check. */
 struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms);
 struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms);
 /* DROP is never refused locally; OK only when RESULT echoes it with OK. */
@@ -267,7 +279,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
  * page's layout-4 counters (reads only: no side effect), the amp-write gate and the clock sample.
  * Every field is a uint32_t; d0-receipt-decode.ps1 prints them in this order (host-tested).
  */
-#define SDZP_RCPT_VERSION 4u
+#define SDZP_RCPT_VERSION 5u
 #define SDZP_GATE_KINDS 6u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
 #define SDZP_LONG_GAP_WORDS 40u /* SDZP_LONG_GAP_SLOTS x 5 */
 struct sdzp_rcpt {

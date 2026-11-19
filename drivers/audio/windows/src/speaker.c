@@ -80,9 +80,11 @@ static uint64_t PageNow(void *C)
 
 /* CTRL: 0 = drop, 1 = RELEASE (a new grant: the amps come up at reset defaults), 2 = RENEW (valid
  * only while GRANTED and before the deadline, else REVOKED with SDZ left low - re-review N1). */
-static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
+/* LeaseEnd: SsLeaseEnd (the model's own end, interrupt-time units = the page clock); the page layer
+ * computes the milliseconds right before the CTRL write and gives back a grant that landed late (F-B1). */
+static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONGLONG LeaseEnd)
 {
-    return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseEnd) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
 /*
@@ -237,7 +239,7 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
 
     switch (A.kind) {
     case AA_SA_SDZ_RELEASE:
-        status = SdzRequest(Ctx, AA_SDZ_CTRL_RELEASE, SsLeaseMs(&Ctx->Spk, A, Now));
+        status = SdzRequest(Ctx, AA_SDZ_CTRL_RELEASE, SsLeaseEnd(&Ctx->Spk, A));
         if (!NT_SUCCESS(status))
             break;
         /* Amps powered at their defaults: bring-up (reset, link config, no volume write). */
@@ -248,7 +250,7 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
         break;
     case AA_SA_SDZ_RENEW:
         /* Never re-grants: a late renewal is REVOKED and the model drops SDZ next. */
-        status = SdzRequest(Ctx, AA_SDZ_CTRL_RENEW, SsLeaseMs(&Ctx->Spk, A, Now));
+        status = SdzRequest(Ctx, AA_SDZ_CTRL_RENEW, SsLeaseEnd(&Ctx->Spk, A));
         break;
     case AA_SA_SDZ_LOW:
         status = SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u); /* a failure is reported: SDZ may still be high */

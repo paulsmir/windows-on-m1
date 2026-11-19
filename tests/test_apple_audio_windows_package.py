@@ -133,7 +133,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # the model's link actions to speaker_stream.c (AppleAudioSpeakerStreamTests).
         sdz = glue[glue.index("static NTSTATUS SdzRequest"):]
         sdz = sdz[:sdz.index("\n}\n")]
-        self.assertIn("SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs)", sdz)
+        self.assertIn("SsSdzRequest(&Ctx->Spk, Ctrl, LeaseEnd)", sdz)
         self.assertNotRegex(sdz, r"REGISTER|Mem\[")
         # A failed SDZ bring-up drops SDZ before reporting.
         rel_exec = glue[glue.index("case AA_SA_SDZ_RELEASE:"):glue.index("case AA_SA_SDZ_RENEW:")]
@@ -159,7 +159,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         sub = code[code.index("static VOID SubmitLocked"):code.index("VOID AaSpeakerEvent")]
         self.assertLess(sub.index("SsElapse("), sub.index("AaSpkEvent("))
         self.assertIn("SsLimitEvent(&Ctx->Spk)", sub)
-        self.assertEqual(code.count("SsLeaseMs(&Ctx->Spk, A, Now)"), 2)
+        # F-B1: the model's end goes to the page layer, which computes the milliseconds at the write
+        self.assertEqual(code.count("SsLeaseEnd(&Ctx->Spk, A)"), 2)
+        self.assertNotIn("SsLeaseMs(", code)
 
     def test_sdz_guard_page_glue(self):
         # P2 guest side (SPEAKER_STAGE3 4.7b): the guard page is touched only by speaker.c's two
@@ -261,7 +263,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(set(defines), used)
         self.assertEqual(sizes, defines)
         self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 4u", hdr)
+        self.assertIn("#define SDZP_RCPT_VERSION 5u", hdr)  # v5: SDZP_L_LATE (F-B1) adds a by_reason slot
         # layout 4 (protocol v4): RESULT, FACTS, DENIALS / DENY, the long-gap ring, the since-clear
         # and covered poll gaps, the foreign-writer count, the probe's FACTS
         for word in ("RESULT", "FACTS", "DENY", "long gaps", "since clear", "covered", "foreign",

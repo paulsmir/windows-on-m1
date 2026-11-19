@@ -122,10 +122,10 @@ if ($j) {
         ' changes=' + $w[3] + ' transitionReads=' + $w[4] + ' pollErrors=' + $w[5] + ' lastChange100ns=' + [BitConverter]::ToUInt64($j, 24)
     if ($j.Length -ge 36) { '  forcedPlugged=' + [BitConverter]::ToUInt32($j, 32) }
 } else { 'JackRcpt none' }
-# SdzGuardRcpt v4 (speaker build, SPEAKER_STAGE3 4.7b guest side; guard page layout 5 / protocol v4): the SDZ page
+# SdzGuardRcpt v5 (speaker build, SPEAKER_STAGE3 4.7b guest side; guard page layout 5 / protocol v4): the SDZ page
 # protocol's counts, the L7 probe, the guard page's layout-4 counters (read without side effects), the amp-write gate and
 # the clock sample; all uint32 in struct sdzp_rcpt order (speaker_sdz_page.h; host test keeps them equal).
-$SdzSizes = @{SDZP_R_SLOTS = 44; SDZP_QUIESCE_REASONS = 14; SDZP_CPUS = 16; SDZP_DENY_SLOTS = 32; SDZP_LONG_GAP_WORDS = 40; SDZP_COVER_REASONS = 14; SDZP_GATE_KINDS = 6}
+$SdzSizes = @{SDZP_R_SLOTS = 45; SDZP_QUIESCE_REASONS = 14; SDZP_CPUS = 16; SDZP_DENY_SLOTS = 32; SDZP_LONG_GAP_WORDS = 40; SDZP_COVER_REASONS = 14; SDZP_GATE_KINDS = 6}
 $SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last', 'seq', 'last_result',
     'releases', 'grants', 'renews', 'renewed', 'drops', 'drops_failed',
     'retries', 'revokes', 'faults', 'hards', 'local_refusals', 'lost_reads', 'lease_clamped',
@@ -161,7 +161,7 @@ $SdzReason = @{0 = 'NONE'; 1 = 'NOT_BUILT'; 2 = 'PLATFORM'; 3 = 'NOT_ARMED'; 4 =
     7 = 'INHIBITED'; 8 = 'EXPIRED'; 9 = 'LATE_RENEW'; 10 = 'LINK_OFF'; 11 = 'PROTOCOL'; 12 = 'QUIESCE'; 13 = 'TICK_STALE';
     14 = 'CPUS'; 16 = 'FILTER'; 17 = 'AMP_BUS'; 18 = 'LOW_TIME'; 32 = 'L_DEFERRED'; 33 = 'L_LATCHED'; 34 = 'L_NO_PAGE';
     35 = 'L_LOST'; 36 = 'L_IDENTITY'; 37 = 'L_LEASE'; 38 = 'L_STALE'; 39 = 'L_GENERATION'; 40 = 'L_BELIEF';
-    41 = 'L_FOREIGN'; 42 = 'L_UNEXPECTED'; 43 = 'L_CYCLE'}
+    41 = 'L_FOREIGN'; 42 = 'L_UNEXPECTED'; 43 = 'L_CYCLE'; 44 = 'L_LATE'}
 $SdzClass = @('OK', 'RETRY', 'REVOKE', 'FAULT', 'HARD')
 $SdzState = @('LOW', 'GRANTED', 'DENIED', 'REVOKED')
 $SdzResult = @('OK', 'DENIED', 'REVOKED', 'REFUSED_STATE', 'BAD_OPCODE', 'BAD_LEASE')
@@ -206,7 +206,7 @@ if ($g) {
             $o += 4
         }
     }
-    if ($r.version -ne 4) { 'SdzGuardRcpt version ' + $r.version + ' (this decoder reads v4; field offsets differ, values below are not reliable)' }
+    if ($r.version -ne 5) { 'SdzGuardRcpt version ' + $r.version + ' (this decoder reads v5; field offsets differ, values below are not reliable)' }
     if ($g.Length -ne $o) { 'SdzGuardRcpt size ' + $g.Length + ' != ' + $o }
     $fl = $r.flags
     'SdzGuardRcpt v' + $r.version + ' publishes=' + $r.publishes + ' page=' + [bool]($fl -band 1) + ' attached=' + [bool]($fl -band 2) +

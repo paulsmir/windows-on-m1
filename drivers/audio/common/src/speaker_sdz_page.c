@@ -295,12 +295,47 @@ static uint32_t Bound(struct sdzp *p, uint32_t ms)
     return ms;
 }
 
-struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
+/* F-B1: a lease command against the deadline `end` (fixed_ms != 0: end = t0 + fixed_ms).  1 = nothing
+ * left at t0 (not sent); 0 = answered (*late: m1n1's lease could outlive `end` by more than the slack);
+ * -1 = Cmd failed (*why). */
+static int LeaseCmd(struct sdzp *p, uint32_t op, uint64_t end, uint32_t fixed_ms, uint32_t *res, uint8_t *why,
+                    int *late)
+{
+    uint64_t t0 = Now(p), t1, ms;
+
+    *late = 0;
+    if (fixed_ms)
+        end = t0 + SDZP_MS(fixed_ms);
+    if (end <= t0)
+        return 1;
+    ms = (end - t0) / SDZP_MS(1);
+    if (!ms)
+        return 1;
+    ms = Bound(p, ms > 0xffffffffu ? 0xffffffffu : (uint32_t)ms); /* shorter: the safe direction */
+    if (Cmd(p, op, (uint32_t)ms, res, why))
+        return -1;
+    t1 = Now(p); /* m1n1 started the lease when the write landed: no later than now */
+    *late = t1 < t0 || t1 + SDZP_MS(ms) > end + SDZP_LEASE_SLACK;
+    return 0;
+}
+
+/* F-B1: a grant m1n1 gave for longer than the model believes: given back at once, retried later. */
+static struct sdzp_res Late(struct sdzp *p, uint8_t cmd)
+{
+    p->granted_at = 0; /* our decision, not m1n1's: no short-grant count */
+    if (!DropVerified(p, 1))
+        return Broken(p, cmd, p->hard ? p->hard_reason : SDZP_L_LOST, 0);
+    Schedule(p);
+    return Finish(p, cmd, Res(SDZP_REVOKE, SDZP_L_LATE, SDZP_LOW, 1));
+}
+
+static struct sdzp_res Release(struct sdzp *p, uint64_t end, uint32_t lease_ms)
 {
     const uint8_t cmd = SDZP_CTRL_RELEASE;
     uint32_t st, gen, res;
     uint64_t now;
     uint8_t why;
+    int late, c;
 
     if (!p)
         return Res(SDZP_HARD, SDZP_L_NO_PAGE, NO_STATE, 0);
@@ -309,13 +344,13 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
         Inc(&p->local_refusals);
         return Finish(p, cmd, Res(SDZP_HARD, (uint8_t)(p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE), NO_STATE, 0));
     }
-    if (!lease_ms) {
+    now = Now(p);
+    if (lease_ms ? 0 : end <= now) {
         /* D10: nothing left of the model's belief (time passed inside the drain): not sent */
         Inc(&p->local_refusals);
         Schedule(p);
         return Finish(p, cmd, Res(SDZP_RETRY, SDZP_L_LEASE, NO_STATE, 1));
     }
-    now = Now(p);
     if ((p->retry_pending && now < p->retry_at) || (p->low_at && now < p->low_at + SDZP_MIN_LOW)) {
         /* a grant ended less than 10 ms ago, or a backoff runs: no page access */
         Inc(&p->local_refusals);
@@ -330,7 +365,6 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
         Inc(&p->by_reason[SDZP_L_DEFERRED]);
         return Res(SDZP_RETRY, SDZP_L_DEFERRED, NO_STATE, 1);
     }
-    lease_ms = Bound(p, lease_ms);
     Inc(&p->releases);
     p->retry_pending = 0;
     p->granted = 0;
@@ -345,7 +379,13 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
         Schedule(p);
         return Finish(p, cmd, Res(SDZP_RETRY, SDZP_L_STALE, (uint8_t)(st & 0xfu), 1));
     }
-    if (Cmd(p, SDZP_CTRL_RELEASE, lease_ms, &res, &why))
+    c = LeaseCmd(p, SDZP_CTRL_RELEASE, end, lease_ms, &res, &why, &late);
+    if (c > 0) {
+        Inc(&p->local_refusals); /* nothing left by the time of the write: not sent */
+        Schedule(p);
+        return Finish(p, cmd, Res(SDZP_RETRY, SDZP_L_LEASE, SDZP_LOW, 1));
+    }
+    if (c < 0)
         return Broken(p, cmd, why, 1); /* whatever happened, SDZ low */
     switch (SDZP_RESULT_CODE(res)) {
     case SDZP_RES_OK:
@@ -358,6 +398,8 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
         if (!p->granted_at)
             p->granted_at = 1u;
         Inc(&p->grants);
+        if (late)
+            return Late(p, cmd);
         return Finish(p, cmd, Res(SDZP_OK, SDZP_R_NONE, SDZP_GRANTED, 0));
     case SDZP_RES_DENIED:
     case SDZP_RES_BAD_LEASE:
@@ -373,11 +415,12 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
     }
 }
 
-struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
+static struct sdzp_res Renew(struct sdzp *p, uint64_t end, uint32_t lease_ms)
 {
     const uint8_t cmd = SDZP_CTRL_RENEW;
     uint32_t gen, res;
     uint8_t why;
+    int late, c;
 
     if (!p)
         return Res(SDZP_HARD, SDZP_L_NO_PAGE, NO_STATE, 0);
@@ -391,13 +434,17 @@ struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
         Inc(&p->local_refusals);
         return Finish(p, cmd, Res(SDZP_REVOKE, SDZP_L_BELIEF, NO_STATE, 0));
     }
-    if (!lease_ms) {
+    if (lease_ms ? 0 : end <= Now(p)) {
         Inc(&p->local_refusals);
         return Finish(p, cmd, Res(SDZP_REVOKE, SDZP_L_LEASE, NO_STATE, 0));
     }
-    lease_ms = Bound(p, lease_ms);
     Inc(&p->renews);
-    if (Cmd(p, SDZP_CTRL_RENEW, lease_ms, &res, &why))
+    c = LeaseCmd(p, SDZP_CTRL_RENEW, end, lease_ms, &res, &why, &late);
+    if (c > 0) {
+        Inc(&p->local_refusals); /* nothing left by the time of the write: the lease runs out */
+        return Finish(p, cmd, Res(SDZP_REVOKE, SDZP_L_LEASE, NO_STATE, 0));
+    }
+    if (c < 0)
         return Broken(p, cmd, why, 0); /* state unknown: the model drops SDZ next (SDZ_LOW) */
     switch (SDZP_RESULT_CODE(res)) {
     case SDZP_RES_OK:
@@ -411,6 +458,8 @@ struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
             return Finish(p, cmd, Res(SDZP_FAULT, SDZP_L_GENERATION, SDZP_GRANTED, 0));
         }
         Inc(&p->renewed);
+        if (late)
+            return Late(p, cmd);
         if (p->granted_at && Now(p) - p->granted_at >= SDZP_SHORT_GRANT) {
             p->backoff = SDZP_BACKOFF_MIN; /* a grant that lasted: the cycle is healthy */
             p->short_run = 0;
@@ -423,6 +472,30 @@ struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
     default:
         return Broken(p, cmd, SDZP_L_UNEXPECTED, 0);
     }
+}
+
+struct sdzp_res SdzpReleaseBy(struct sdzp *p, uint64_t end)
+{
+    return Release(p, end, 0);
+}
+
+struct sdzp_res SdzpRenewBy(struct sdzp *p, uint64_t end)
+{
+    return Renew(p, end, 0);
+}
+
+struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
+{
+    if (!lease_ms)
+        return Release(p, 0, 0); /* end 0: nothing left (D10) */
+    return Release(p, 0, lease_ms);
+}
+
+struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
+{
+    if (!lease_ms)
+        return Renew(p, 0, 0);
+    return Renew(p, 0, lease_ms);
 }
 
 struct sdzp_res SdzpDrop(struct sdzp *p)

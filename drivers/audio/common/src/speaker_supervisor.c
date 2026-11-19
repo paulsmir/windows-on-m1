@@ -320,6 +320,21 @@ uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
     return (uint32_t)((end - now) / 10000u);
 }
 
+uint64_t SsLeaseEnd(const struct ss_ctx *ss, struct aa_spk_act a)
+{
+    uint64_t units;
+
+    if (a.kind == AA_SA_SDZ_RENEW)
+        units = a.arg;
+    else if (a.kind == AA_SA_SDZ_RELEASE)
+        units = AA_SPK_LEASE_UNITS;
+    else
+        return 0;
+    if (!ss || !units)
+        return 0;
+    return ss->time_base + units * SS_TICK_TICKS;
+}
+
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq)
 {
     if (!ss)
@@ -395,7 +410,7 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
     }
 }
 
-int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms)
+int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint64_t lease_end)
 {
     struct sdzp_res r;
 
@@ -403,12 +418,12 @@ int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms)
         return -1;
     switch (ctrl) {
     case SDZP_CTRL_RELEASE:
-        r = SdzpRelease(&ss->page, lease_ms);
+        r = SdzpReleaseBy(&ss->page, lease_end); /* F-B1: the lease from the model's end, at the write */
         ss->sdz_release = r;
         ss->sdz_fresh = (uint8_t)(ss->sdz_fresh | 1u);
         break;
     case SDZP_CTRL_RENEW:
-        r = SdzpRenew(&ss->page, lease_ms);
+        r = SdzpRenewBy(&ss->page, lease_end);
         ss->sdz_renew = r;
         ss->sdz_fresh = (uint8_t)(ss->sdz_fresh | 2u);
         break;

@@ -163,8 +163,14 @@ struct ag_limits SsAmpLimits(const struct ss_ctx *ss);
  *   - HARD: nothing more this device lifetime (the page refuses locally).
  */
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq);
-/* The model's SDZ request on the guard page (ctrl SDZP_CTRL_DROP / RELEASE / RENEW); 0 = done. */
-int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms);
+/* The model's SDZ request on the guard page (ctrl SDZP_CTRL_DROP / RELEASE / RENEW); 0 = done.
+ * lease_end: SsLeaseEnd of the action (RELEASE / RENEW; ignored for DROP).  F-B1: the page layer turns
+ * it into milliseconds with the clock read right before the CTRL write and gives a grant back that
+ * landed too late (SdzpReleaseBy / SdzpRenewBy). */
+int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint64_t lease_end);
+/* The model's own end of the lease an SDZ_RELEASE / SDZ_RENEW asks for: time_base + units periods
+ * (clock units); 0 for any other action. */
+uint64_t SsLeaseEnd(const struct ss_ctx *ss, struct aa_spk_act a);
 /* AA_SE_SDZ_RETRY when a RETRY/REVOKE outcome's time has come and the model waits for it, else
  * SS_NO_EVENT.  The glue submits it from the protection timer. */
 struct aa_spk_ev SsSdzRetryEvent(struct ss_ctx *ss);
