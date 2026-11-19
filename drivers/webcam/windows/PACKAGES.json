@@ -1,0 +1,223 @@
+{
+ "schema": 1,
+ "rule": "one version = one source: a version may be recorded only with one source_hash, except entries with status historical-duplicate or withdrawn (recorded defects); the work tree's version range 0.<AISP_MINOR>.* must not be recorded with another source hash",
+ "source_hash_tool": "tools/webcam/driver_source_hash.py",
+ "packages": [
+  {
+   "version": "0.1.0.0",
+   "commit": "37ad361a23bad1c02f48b34d067169b610321cef",
+   "source_hash": "0ed78c8dc80eb2e4f20af3f2a9bdfec21055a5a2687fd4d8edc208108e5285c0",
+   "artifact": ".local/experiments/webcam-pkg-37ad361a/stage0",
+   "sys_sha256": "9762e3115895f2eecaf1d44472f632e5e63a5f9ad893c94de34fbb68fe4dd3c4",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.1.0",
+   "commit": "37ad361a23bad1c02f48b34d067169b610321cef",
+   "source_hash": "0ed78c8dc80eb2e4f20af3f2a9bdfec21055a5a2687fd4d8edc208108e5285c0",
+   "artifact": ".local/experiments/webcam-pkg-37ad361a/stage1",
+   "sys_sha256": "f785d7c95e44416367cca628ead8f2fe45d185171b57cdfec151e26ba06a32c9",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.2.0",
+   "commit": "37ad361a23bad1c02f48b34d067169b610321cef",
+   "source_hash": "0ed78c8dc80eb2e4f20af3f2a9bdfec21055a5a2687fd4d8edc208108e5285c0",
+   "artifact": ".local/experiments/webcam-pkg-37ad361a/stage2",
+   "sys_sha256": "68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.0.0",
+   "commit": "dde135512ecfaa687339fb696178ab5d684a3820",
+   "source_hash": "154e913da7a73cbae0ba69f0d2587a83893206cf361f14ca88ee5509fe6b3d07",
+   "artifact": ".local/experiments/webcam-pkg-dde13551/stage0",
+   "sys_sha256": "99a6121211e1b40d0a40144ae34869113552ffac1b680f445951b2cd2fb53787",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.1.0",
+   "commit": "dde135512ecfaa687339fb696178ab5d684a3820",
+   "source_hash": "154e913da7a73cbae0ba69f0d2587a83893206cf361f14ca88ee5509fe6b3d07",
+   "artifact": ".local/experiments/webcam-pkg-dde13551/stage1",
+   "sys_sha256": "437b4f6819a3941800e323bad468fa1b1ebb2626644565e4dd5c775d4c2fda1f",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.2.0",
+   "commit": "dde135512ecfaa687339fb696178ab5d684a3820",
+   "source_hash": "154e913da7a73cbae0ba69f0d2587a83893206cf361f14ca88ee5509fe6b3d07",
+   "artifact": ".local/experiments/webcam-pkg-dde13551/stage2",
+   "sys_sha256": "3927bf4b317c78d6700c499a59a1c20aac617945b2b5436c68f238f6bb481d6a",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.0.0",
+   "commit": "ebf05048cc73f281237141b1f35a26f31139ab6c",
+   "source_hash": "ff126359621415e530bcd3c062089c497be9671d52daf94d65719e783288c573",
+   "artifact": ".local/experiments/webcam-pkg-ebf05048/stage0",
+   "sys_sha256": "bfeffe4c4ba867b90d8e5da73f6030ee63a4c7805d58d917c9d8639b8017dfa4",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.1.0",
+   "commit": "ebf05048cc73f281237141b1f35a26f31139ab6c",
+   "source_hash": "ff126359621415e530bcd3c062089c497be9671d52daf94d65719e783288c573",
+   "artifact": ".local/experiments/webcam-pkg-ebf05048/stage1",
+   "sys_sha256": "fb73fee5360bf043bd267830f5f9b997c2bcdca6018d06f0c94bbb1cc83b92ec",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.2.0",
+   "commit": "ebf05048cc73f281237141b1f35a26f31139ab6c",
+   "source_hash": "ff126359621415e530bcd3c062089c497be9671d52daf94d65719e783288c573",
+   "artifact": ".local/experiments/webcam-pkg-ebf05048/stage2",
+   "sys_sha256": "7b9fc0e504dce8e8acd3f95864e5e00e1a543abd8cb4e9866cd8c720a7b00f28",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.0.0",
+   "commit": "64fbc53a6276490fcd75d3f72faff954d0fb97b1",
+   "source_hash": "41371e2ad26668e3c490b0422d8e111cd7fd442b81baf7808d4116ef8eded002",
+   "artifact": ".local/experiments/webcam-pkg-64fbc53a/stage0",
+   "sys_sha256": "49794f321be41d9150f9a7d06ec80b2417ca33ed127ac8b7882bb0de00cd5f66",
+   "status": "historical-duplicate",
+   "note": "the 0.1 packages that ran on hardware (CAM-E1/E2)"
+  },
+  {
+   "version": "0.1.1.0",
+   "commit": "64fbc53a6276490fcd75d3f72faff954d0fb97b1",
+   "source_hash": "41371e2ad26668e3c490b0422d8e111cd7fd442b81baf7808d4116ef8eded002",
+   "artifact": ".local/experiments/webcam-pkg-64fbc53a/stage1",
+   "sys_sha256": "f2e05b1e60ef2fe477ebaa63064d9491c52576e06a923bfd0e922fc1c035b509",
+   "status": "historical-duplicate",
+   "note": "the 0.1 packages that ran on hardware (CAM-E1/E2)"
+  },
+  {
+   "version": "0.1.2.0",
+   "commit": "64fbc53a6276490fcd75d3f72faff954d0fb97b1",
+   "source_hash": "41371e2ad26668e3c490b0422d8e111cd7fd442b81baf7808d4116ef8eded002",
+   "artifact": ".local/experiments/webcam-pkg-64fbc53a/stage2",
+   "sys_sha256": "2a1c5e57cc79d397014d97fccc5c47f05db550f5744ed047277770c414054d6f",
+   "status": "historical-duplicate",
+   "note": ""
+  },
+  {
+   "version": "0.1.1.1",
+   "commit": "61ea7974f3bf6ecc9eeafdd60eecf125d40f1740",
+   "source_hash": "1de20b88081f5d5ab1afbf217bd78a92a07136edb3ec87934adea34cd9a2cb07",
+   "artifact": ".local/experiments/webcam-pkg-diag-61ea7974/stage1-diag",
+   "sys_sha256": "24af068ce6dff5f86857d9798d46bb5111f3df15b80d72b0bbf94019da2c6485",
+   "status": "superseded",
+   "note": "EXP2675"
+  },
+  {
+   "version": "0.2.1.1",
+   "commit": "ea91214017a9b3917172e5c037b33d9846961aa4",
+   "source_hash": "6199ee2deefa277505053ceb2dd5fff65528d18f38a824776d01959c4733eada",
+   "artifact": ".local/experiments/webcam-pkg-dapf-ea912140/stage1-diag",
+   "sys_sha256": "4b69690f4185d60d8120e03176cc79fd191514c916c10ca2cf0a74dcfd03b7ad",
+   "status": "superseded",
+   "note": ""
+  },
+  {
+   "version": "0.3.1.1",
+   "commit": "2e283e42f8448e93bc56883f8927a84323c320f2",
+   "source_hash": "fa41d280af0f392d5a242172a71fc839df45c64ce2899793c9664015392ddede",
+   "artifact": ".local/experiments/webcam-pkg-dartclr-2e283e42/stage1-diag",
+   "sys_sha256": "5991b04c8ed6aaf7f66221da96a1d6b834c635f64558a57dcf893afc07a77b47",
+   "status": "superseded",
+   "note": ""
+  },
+  {
+   "version": "0.5.1.1",
+   "commit": "e8f411706f76a1ed313165da76e15a60961283a0",
+   "source_hash": "6e05242b9dab4147b2f2f518b0d3cf40031e4a11116f0a46eb3bc4122c783120",
+   "artifact": ".local/experiments/webcam-pkg-dapfrun-e8f41170/stage1-diag",
+   "sys_sha256": "f06cb458114bc52ec574fdf9abf3a8a181c93e209cb35db19d7ea27c369a36f1",
+   "status": "superseded",
+   "note": "EXP2687"
+  },
+  {
+   "version": "0.7.1.1",
+   "commit": "9d1db4a53b836f060297a7ec1e11c7e1ecbbb9c1",
+   "source_hash": "c7561bee6b7306123c438c9583d1fa5a5bb185c0d0551e7c3577e35709c68e4e",
+   "artifact": ".local/experiments/webcam-pkg-dapfrun7-9d1db4a5/stage1-diag",
+   "sys_sha256": "37a1281daa9b937c5695c4533b177243fb5ab4a6c86a14bb56646c6e7715d5b5",
+   "status": "validated",
+   "note": "EXP2740 stage 1 PASS"
+  },
+  {
+   "version": "0.8.1.3",
+   "commit": "c7046e1c658cc5cc959d74e49dd5809ffbdeab0b",
+   "source_hash": "d0a4c213c7bfc7bee60a2d94a5bc7581980064cb02af694ca07485f5c6a69987",
+   "artifact": ".local/experiments/webcam-withdrawn/webcam-pkg-s1b-c7046e1c/stage1-diag-irq",
+   "sys_sha256": "6c5a2f6499e3eba4cfc5cd00951f5906f5f32c1c7a0704a96e68eb9ec4b16869",
+   "status": "withdrawn",
+   "note": "duplicate version; never installed"
+  },
+  {
+   "version": "0.8.2.5",
+   "commit": "235289737d095fc260cc8c7dab1bb7356098325f",
+   "source_hash": "44dba78d7c73072fdeed2f0adb7ab2b5bf61e1acd145b2e11a7a9232f0d4783f",
+   "artifact": ".local/experiments/webcam-withdrawn/webcam-pkg-s2a-23528973/stage2-diag-nostart",
+   "sys_sha256": "f1b4ad7d10f14597b38ea08a9201ebd611d667612a32256124f0f409a6dac4f7",
+   "status": "withdrawn",
+   "note": "duplicate version; never installed"
+  },
+  {
+   "version": "0.8.1.3",
+   "commit": "5cd17f32d709354519a6b541b0b2ca285ba56222",
+   "source_hash": "f2826adfaa994c6920df75838c9ddac368fcb1f38cc1155ea2be3303db72bc77",
+   "artifact": ".local/experiments/webcam-withdrawn/webcam-pkg-5cd17f32/stage1-diag-irq",
+   "sys_sha256": "51d31a9d1cf633864a2d1d3468af266c97002b68a0969463d553d3c12c207dff",
+   "status": "withdrawn",
+   "note": "duplicate version; never installed"
+  },
+  {
+   "version": "0.8.2.5",
+   "commit": "5cd17f32d709354519a6b541b0b2ca285ba56222",
+   "source_hash": "f2826adfaa994c6920df75838c9ddac368fcb1f38cc1155ea2be3303db72bc77",
+   "artifact": ".local/experiments/webcam-withdrawn/webcam-pkg-5cd17f32/stage2-diag-nostart",
+   "sys_sha256": "64af4baad559bf70a81a37c97a128d25e377e2b2a418a5e646af444a2adc8acb",
+   "status": "withdrawn",
+   "note": "duplicate version; never installed"
+  },
+  {
+   "version": "0.9.1.1",
+   "commit": "23af62b260a02cf6ea42af66b8ae34ef76020e9e",
+   "source_hash": "b66cd1f9d377149f72052189444e53abb0d86ac2ba4f58615808388ebec3c76a",
+   "artifact": ".local/experiments/webcam-pkg-v9-23af62b2/stage1-diag",
+   "sys_sha256": "46a92e8b17fc1239e2e275946b06f396982c8317238fd7301f4ad54826e231a9",
+   "status": "current",
+   "note": "S1a2 (main-line fixes, no interrupt path)"
+  },
+  {
+   "version": "0.9.1.3",
+   "commit": "23af62b260a02cf6ea42af66b8ae34ef76020e9e",
+   "source_hash": "b66cd1f9d377149f72052189444e53abb0d86ac2ba4f58615808388ebec3c76a",
+   "artifact": ".local/experiments/webcam-pkg-v9-23af62b2/stage1-diag-irq",
+   "sys_sha256": "a7b6cf82f879771d1ebb988fa6f60dd1d5b08c5f431cc3b7fc761a1f96bd0600",
+   "status": "current",
+   "note": "S1b"
+  },
+  {
+   "version": "0.9.2.5",
+   "commit": "23af62b260a02cf6ea42af66b8ae34ef76020e9e",
+   "source_hash": "b66cd1f9d377149f72052189444e53abb0d86ac2ba4f58615808388ebec3c76a",
+   "artifact": ".local/experiments/webcam-pkg-v9-23af62b2/stage2-diag-nostart",
+   "sys_sha256": "cc6c900e9048badeb5cb362665880d16e402724f3996910e5f9f0836a16ca87e",
+   "status": "current",
+   "note": "S2a"
+  }
+ ]
+}
