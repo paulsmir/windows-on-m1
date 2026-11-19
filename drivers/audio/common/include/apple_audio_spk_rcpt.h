@@ -102,28 +102,54 @@ void AaSlrEchoWord(struct aa_spk_link_rcpt *r, uint32_t id, uint32_t value);
 void AaSlrEchoPte(struct aa_spk_link_rcpt *r, const struct aa_slr_src src[AA_SLR_N], uint32_t iova, uint64_t pte);
 
 /*
- * SpkPcmRcpt (section 5.3): the words the speaker DMA fetched, analysed per completed chunk in the DPC.
- * 128 bytes.  A jump is a step between consecutive samples of one channel larger than AA_SPR_JUMP (a quarter of
- * full scale: impossible for a sine below fs/6).
+ * SpkPcmRcpt v2 (section 5.3; EXP2774 correction): the words the speaker DMA fetched, analysed in the DPC when a
+ * chunk completes.  v1 analysed the whole completed chunk on the assumption that the engine writes ahead of the
+ * DMA by less than one chunk; in EXP2774 the timer-driven engine's lead was 31.7..36.7 ms (> 26.7 ms = one 1280-frame
+ * chunk), so the start of the completed chunk was already rewritten for the next lap: false jumps and stale probes.
+ * v2 judges only a window across the boundary the DMA has just crossed: the last AA_SPR_WINDOW frames of the
+ * completed chunk and the first AA_SPR_WINDOW frames of the chunk being fetched now.  That window is the fetched
+ * (or now-fetching) data of the current lap whenever AA_SPR_WINDOW < lead < 2 x chunk - AA_SPR_WINDOW.
+ * The engine lead is measured directly: a rewrite boundary inside the completed chunk at offset o (the first jump
+ * before the window) means the engine has pre-written lead = chunk + o frames.  No boundary: lead <= chunk.
+ * Every window discontinuity is recorded with its offset from the chunk boundary (negative: in the completed chunk).
+ * A jump is a step between consecutive samples of one channel larger than AA_SPR_JUMP (a quarter of full scale:
+ * impossible for a sine below fs/6).  288 bytes.
  */
-#define AA_SPR_VERSION 1u
+#define AA_SPR_VERSION 2u
 #define AA_SPR_JUMP 0x40000000u
-#define AA_SPR_FIRST_CHUNK 4u   /* the chunk whose first frames are kept raw */
+#define AA_SPR_FIRST_CHUNK 4u   /* the boundary whose first window frames are kept raw */
+#define AA_SPR_WINDOW 256u      /* frames each side of the boundary (5.3 ms at 48 kHz) */
+#define AA_SPR_EVENTS 8u
+struct aa_spr_event {
+    uint32_t completion;
+    int32_t offset;            /* frames from the boundary: -WINDOW..-1 completed chunk, 0..WINDOW-1 next */
+    uint32_t step;
+    uint32_t channel;
+};
 struct aa_spk_pcm_rcpt {
     uint32_t version, chunks, last_completion, first_at;
-    int32_t max[2], min[2];
+    int32_t max[2], min[2];    /* window samples only */
     uint32_t or_words[2], and_words[2];
     uint32_t max_step[2], jumps[2];
-    uint32_t first[16];        /* 8 frames x 2 words of chunk AA_SPR_FIRST_CHUNK */
+    uint32_t first[16];        /* 8 frames x 2 words from the window start of boundary AA_SPR_FIRST_CHUNK */
+    /* v2 */
+    uint32_t window;           /* AA_SPR_WINDOW */
+    uint32_t windows;          /* boundaries analysed with both sides present */
+    uint32_t lead_seen;        /* completed chunks with a rewrite boundary (lead > chunk) */
+    uint32_t lead_none;        /* completed chunks without one (lead <= chunk, or no detectable step) */
+    uint32_t lead_min, lead_max, lead_last; /* frames; 0 = none seen */
+    uint32_t events;           /* window discontinuities in all (the first AA_SPR_EVENTS kept) */
+    struct aa_spr_event ev[AA_SPR_EVENTS];
 };
 struct aa_spr_state {
     int32_t prev[2];
-    uint8_t prev_valid;
+    uint8_t prev_valid;        /* unused since v2 (each window is judged on its own) */
 };
 void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s);
-/* One chunk of interleaved 2-channel 32-bit words (frames x 2), completion number `completion`. */
-void AaSprChunk(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *words, uint32_t frames,
-                uint32_t completion);
+/* The boundary the DMA has just crossed: `done` = the completed chunk, `next` = the chunk it fetches now (NULL:
+ * only the completed side), both `frames` x 2 interleaved 32-bit words; completion number `completion`. */
+void AaSprBoundary(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *done,
+                   const volatile uint32_t *next, uint32_t frames, uint32_t completion);
 
 #ifdef __cplusplus
 }

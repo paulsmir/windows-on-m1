@@ -218,6 +218,7 @@ void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s)
         for (i = 0; i < sizeof(*r); i++)
             ((uint8_t *)r)[i] = 0;
         r->version = AA_SPR_VERSION;
+        r->window = AA_SPR_WINDOW;
         for (i = 0; i < 2u; i++) {
             r->max[i] = -2147483647 - 1;
             r->min[i] = 2147483647;
@@ -230,40 +231,88 @@ void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s)
     }
 }
 
-void AaSprChunk(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *words, uint32_t frames,
-                uint32_t completion)
+static uint32_t SprStep(int32_t a, int32_t b)
 {
-    uint32_t n, c;
+    int64_t d = (int64_t)b - (int64_t)a;
+    return (uint32_t)(d < 0 ? -d : d);
+}
 
-    if (!r || !s || !words || !frames)
+static void SprSample(struct aa_spk_pcm_rcpt *r, uint32_t c, uint32_t w)
+{
+    int32_t v = (int32_t)w;
+
+    if (v > r->max[c])
+        r->max[c] = v;
+    if (v < r->min[c])
+        r->min[c] = v;
+    r->or_words[c] |= w;
+    r->and_words[c] &= w;
+}
+
+void AaSprBoundary(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *done,
+                   const volatile uint32_t *next, uint32_t frames, uint32_t completion)
+{
+    uint32_t win, n, c, start, total, k;
+    int32_t prev[2] = {0, 0};
+
+    (void)s;
+    if (!r || !done || !frames)
         return;
     r->chunks++;
     r->last_completion = completion;
-    if (r->chunks == AA_SPR_FIRST_CHUNK) {
-        r->first_at = completion;
-        for (n = 0; n < 16u && n < 2u * frames; n++)
-            r->first[n] = words[n];
+    win = frames > 2u * AA_SPR_WINDOW ? AA_SPR_WINDOW : frames / 2u;
+    start = frames - win;
+    /* Lead: the first jump in the completed chunk before the window is the next lap's rewrite boundary. */
+    for (n = 1; n < start; n++) {
+        uint32_t found = 0;
+        for (c = 0; c < 2u; c++)
+            if (SprStep((int32_t)done[2u * (n - 1u) + c], (int32_t)done[2u * n + c]) > AA_SPR_JUMP)
+                found = 1;
+        if (found)
+            break;
     }
-    for (n = 0; n < frames; n++) {
+    if (n < start) {
+        uint32_t lead = frames + n;
+        r->lead_seen++;
+        r->lead_last = lead;
+        if (!r->lead_min || lead < r->lead_min)
+            r->lead_min = lead;
+        if (lead > r->lead_max)
+            r->lead_max = lead;
+    } else {
+        r->lead_none++;
+    }
+    /* The window: the completed chunk's tail, then (when given) the next chunk's head, as one sequence. */
+    total = next ? 2u * win : win;
+    if (next)
+        r->windows++;
+    if (r->windows == AA_SPR_FIRST_CHUNK && next) {
+        r->first_at = completion;
+        for (n = 0; n < 16u && n < 2u * win; n++)
+            r->first[n] = done[2u * start + n];
+    }
+    for (k = 0; k < total; k++) {
+        const volatile uint32_t *f = k < win ? &done[2u * (start + k)] : &next[2u * (k - win)];
         for (c = 0; c < 2u; c++) {
-            uint32_t w = words[2u * n + c];
-            int32_t v = (int32_t)w;
-            if (v > r->max[c])
-                r->max[c] = v;
-            if (v < r->min[c])
-                r->min[c] = v;
-            r->or_words[c] |= w;
-            r->and_words[c] &= w;
-            if (s->prev_valid) {
-                int64_t d = (int64_t)v - (int64_t)s->prev[c];
-                uint32_t step = (uint32_t)(d < 0 ? -d : d);
+            uint32_t w = f[c];
+            SprSample(r, c, w);
+            if (k) {
+                uint32_t step = SprStep(prev[c], (int32_t)w);
                 if (step > r->max_step[c])
                     r->max_step[c] = step;
-                if (step > AA_SPR_JUMP)
+                if (step > AA_SPR_JUMP) {
                     r->jumps[c]++;
+                    if (r->events < AA_SPR_EVENTS) {
+                        struct aa_spr_event *e = &r->ev[r->events];
+                        e->completion = completion;
+                        e->offset = (int32_t)k - (int32_t)win;
+                        e->step = step;
+                        e->channel = c;
+                    }
+                    r->events++;
+                }
             }
-            s->prev[c] = v;
+            prev[c] = (int32_t)w;
         }
-        s->prev_valid = 1;
     }
 }

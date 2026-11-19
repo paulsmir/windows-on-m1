@@ -176,49 +176,99 @@ static void TestEcho(void)
     AaSlrEcho(&r, src, NULL);
 }
 
+/* A 2-chunk ring of a 1 kHz sine at 0.99 FS as a timer-driven engine leaves it when chunk k completes: the
+ * engine has written `lead` frames past the DMA position (k+1)*C.  done = slot k, next = slot k+1. */
+#define PCM_C 1280u
+static uint32_t PcmWord(int64_t t, uint32_t ch)
+{
+    double v = 0.99 * sin(2.0 * 3.14159265358979 * 1000.0 * (double)t / 48000.0);
+    int32_t s24 = (int32_t)lrint(v * 8388607.0);
+    return (uint32_t)(ch ? -s24 : s24) << 8;
+}
+static void PcmRing(uint32_t *done, uint32_t *next, uint32_t k, uint32_t lead)
+{
+    int64_t pos = (int64_t)(k + 1u) * PCM_C, j;
+    for (j = 0; j < (int64_t)PCM_C; j++) {
+        int64_t t = (int64_t)k * PCM_C + j, u = pos + j;
+        if (j < (int64_t)lead - (int64_t)PCM_C)
+            t += 2 * (int64_t)PCM_C; /* already rewritten for the next lap */
+        if (j >= (int64_t)lead)
+            u -= 2 * (int64_t)PCM_C; /* not yet written this lap */
+        done[2 * j] = PcmWord(t, 0);
+        done[2 * j + 1] = PcmWord(t, 1);
+        next[2 * j] = PcmWord(u, 0);
+        next[2 * j + 1] = PcmWord(u, 1);
+    }
+}
+
 static void TestPcm(void)
 {
     struct aa_spk_pcm_rcpt r;
     struct aa_spr_state s;
-    uint32_t w[1280 * 2], c, n;
+    static uint32_t d[PCM_C * 2], x[PCM_C * 2];
+    uint32_t k, n;
 
-    CHECK(sizeof(r) == 128u);
+    CHECK(sizeof(r) == 288u && sizeof(struct aa_spr_event) == 16u);
     AaSprReset(&r, &s);
-    CHECK(r.version == AA_SPR_VERSION && r.chunks == 0 && r.max[0] == INT32_MIN && r.and_words[0] == 0xffffffffu);
-    /* a 1 kHz sine at 0 dBFS, 48 kHz, 24 valid bits MSB-aligned in 32 (the engine clips +1.0 at 0x7fffff00) */
-    for (c = 0; c < 6; c++) {
-        for (n = 0; n < 1280; n++) {
-            double v = sin(2.0 * 3.14159265358979 * 1000.0 * (double)(c * 1280u + n) / 48000.0);
-            int32_t s24 = (int32_t)lrint(v * 8388607.0);
-            w[2 * n] = (uint32_t)s24 << 8;
-            w[2 * n + 1] = (uint32_t)(-s24) << 8;
-        }
-        AaSprChunk(&r, &s, w, 1280u, 100u + c);
+    CHECK(r.version == AA_SPR_VERSION && r.window == AA_SPR_WINDOW && r.chunks == 0 && r.max[0] == INT32_MIN &&
+          r.and_words[0] == 0xffffffffu);
+    /* EXP2774: lead 1776 frames (37 ms) > one chunk.  The completed chunk's start is the next lap: v1 counted jumps
+     * and stale probes there; v2 measures the lead from that boundary and judges only the window: clean. */
+    for (k = 0; k < 6; k++) {
+        PcmRing(d, x, k, 1776u);
+        AaSprBoundary(&r, &s, d, x, PCM_C, 100u + k);
     }
-    CHECK(r.chunks == 6u && r.last_completion == 105u && r.first_at == 103u);
-    CHECK(r.max[0] == 0x7fffff00 && r.min[0] == (int32_t)0x80000100u && r.max[1] == 0x7fffff00);
-    CHECK((r.or_words[0] & 0xffu) == 0 && (r.or_words[1] & 0xffu) == 0 && r.and_words[0] == 0);
-    CHECK(r.jumps[0] == 0 && r.jumps[1] == 0);
-    CHECK(r.max_step[0] > 0x10000000u && r.max_step[0] < 0x11000000u); /* 2 pi 1000/48000 x 2^31 */
-    CHECK(r.first[0] == 0 && r.first[2] != 0);
-    /* the same sine doubled and wrapped (one bit late): jumps */
+    CHECK(r.chunks == 6u && r.windows == 6u && r.last_completion == 105u);
+    CHECK(r.lead_seen == 6u && r.lead_none == 0 && r.lead_last == 1776u && r.lead_min == 1776u && r.lead_max == 1776u);
+    CHECK(r.jumps[0] == 0 && r.jumps[1] == 0 && r.events == 0);
+    CHECK(r.max_step[0] > 0x0f000000u && r.max_step[0] < 0x11000000u); /* 2 pi 1000/48000 x 0.99 x 2^31 */
+    CHECK((r.or_words[0] & 0xffu) == 0 && r.first_at == 103u && r.first[0] == PcmWord((int64_t)3 * PCM_C + PCM_C - AA_SPR_WINDOW, 0));
+    /* lead below one chunk (EXP2772): no rewrite boundary, the window still clean */
     AaSprReset(&r, &s);
-    for (n = 0; n < 1280; n++) {
-        double v = sin(2.0 * 3.14159265358979 * 1000.0 * (double)n / 48000.0);
-        w[2 * n] = ((uint32_t)(int32_t)lrint(v * 8388607.0) << 8) << 1;
-        w[2 * n + 1] = 0;
+    for (k = 0; k < 3; k++) {
+        PcmRing(d, x, k, 900u);
+        AaSprBoundary(&r, &s, d, x, PCM_C, k);
     }
-    AaSprChunk(&r, &s, w, 1280u, 1u);
-    CHECK(r.jumps[0] > 50u && r.jumps[1] == 0);
-    /* a discontinuity across chunks counts */
+    CHECK(r.lead_seen == 0 && r.lead_none == 3u && r.lead_last == 0 && r.events == 0 && r.jumps[0] == 0);
+    /* a real glitch inside the window, in the next chunk at +40 and in the completed tail at -10: both recorded with their offsets; the lead stays measured */
     AaSprReset(&r, &s);
-    w[0] = 0x7fffff00u;
-    w[1] = 0;
-    AaSprChunk(&r, &s, w, 1u, 1u);
-    w[0] = 0x80000100u;
-    AaSprChunk(&r, &s, w, 1u, 2u);
-    CHECK(r.jumps[0] == 1u && r.max_step[0] == 0xfffffe00u);
-    AaSprChunk(&r, &s, NULL, 0u, 3u);
+    PcmRing(d, x, 2, 1776u);
+    for (n = 40; n < PCM_C; n++) { /* a sign inversion (polarity glitch) from +40 on: |step| = |s(39) + s(40)| */
+        x[2 * n] = (uint32_t)(-(int32_t)x[2 * n]);
+        x[2 * n + 1] = (uint32_t)(-(int32_t)x[2 * n + 1]);
+    }
+    AaSprBoundary(&r, &s, d, x, PCM_C, 7u);
+    CHECK(r.lead_last == 1776u && r.events >= 1u && r.ev[0].offset == 40 && r.ev[0].completion == 7u);
+    PcmRing(d, x, 3, 1776u);
+    for (n = PCM_C - 10u; n < PCM_C; n++) { /* and from -10 in the completed tail */
+        d[2 * n] = (uint32_t)(-(int32_t)d[2 * n]);
+        d[2 * n + 1] = (uint32_t)(-(int32_t)d[2 * n + 1]);
+    }
+    AaSprBoundary(&r, &s, d, x, PCM_C, 8u);
+    {
+        uint32_t i, found = 0;
+        for (i = 0; i < r.events && i < AA_SPR_EVENTS; i++)
+            if (r.ev[i].completion == 8u && r.ev[i].offset == -10)
+                found = 1;
+        CHECK(found);
+    }
+    /* the sine doubled and wrapped (one bit late): jumps inside the window */
+    AaSprReset(&r, &s);
+    for (n = 0; n < PCM_C; n++) {
+        d[2 * n] = PcmWord(n, 0) << 1;
+        d[2 * n + 1] = 0;
+        x[2 * n] = PcmWord(PCM_C + n, 0) << 1;
+        x[2 * n + 1] = 0;
+    }
+    AaSprBoundary(&r, &s, d, x, PCM_C, 1u);
+    CHECK(r.jumps[0] > 5u && r.jumps[1] == 0);
+    /* no next chunk: the completed tail only; no input: nothing */
+    AaSprReset(&r, &s);
+    PcmRing(d, x, 0, 900u);
+    AaSprBoundary(&r, &s, d, NULL, PCM_C, 1u);
+    CHECK(r.chunks == 1u && r.windows == 0 && r.events == 0);
+    AaSprBoundary(&r, &s, NULL, NULL, 0u, 3u);
+    CHECK(r.chunks == 1u);
 }
 
 int main(void)

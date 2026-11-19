@@ -192,12 +192,15 @@ static int Synth(const char *dir)
     /* PCM: a 1 kHz sine at 0 dBFS through the engine (24 valid bits MSB-aligned) */
     AaSprReset(&pcm, &st);
     for (c = 0; c < 6; c++) {
+        static uint32_t nx[1280 * 2];
         for (n = 0; n < 1280; n++) {
             double v = sin(2.0 * 3.14159265358979 * 1000.0 * (double)(c * 1280u + n) / 48000.0);
-            int32_t s24 = (int32_t)lrint(v * 8388607.0);
+            double u = sin(2.0 * 3.14159265358979 * 1000.0 * (double)((c + 1u) * 1280u + n) / 48000.0);
+            int32_t s24 = (int32_t)lrint(v * 8388607.0), t24 = (int32_t)lrint(u * 8388607.0);
             w[2 * n] = w[2 * n + 1] = (uint32_t)s24 << 8;
+            nx[2 * n] = nx[2 * n + 1] = (uint32_t)t24 << 8;
         }
-        AaSprChunk(&pcm, &st, w, 1280u, c);
+        AaSprBoundary(&pcm, &st, w, nx, 1280u, c);
     }
     /* the instance trailer the glue appends (AA_RCPT_TRAILER), and AaInstance */
     {

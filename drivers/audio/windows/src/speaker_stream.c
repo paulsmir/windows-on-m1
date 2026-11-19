@@ -603,19 +603,25 @@ VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx)
         SpkRcptPublish(Ctx);
 }
 
-/* DPC, StreamLock held: the chunk the DMA just finished fetching (the engine writes ahead of the DMA, not
- * behind it, so the chunk is intact at its completion). */
+/* DPC, StreamLock held: the boundary the DMA has just crossed (SpkPcmRcpt v2).  The engine writes ahead of
+ * the DMA, and in timer-driven mode its lead can exceed one chunk (EXP2774: 31.7..36.7 ms), so the start of
+ * the completed chunk may already hold the next lap: only the window across the boundary is judged, and the
+ * lead is measured from the rewrite boundary (AaSprBoundary). */
 VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet)
 {
-    uint32_t buf = 0, off = 0;
+    uint32_t buf = 0, off = 0, nbuf = 0, noff = 0;
+    const volatile uint32_t *next = NULL;
 
     if (!S->ChunkBytes || Packet >= AA_RT_RING_PACKETS)
         return;
     AaRtDescriptor(S->AcxPackets, Packet, S->PacketBytes, S->ChunkBytes, &buf, &off);
     if (buf >= AA_RT_PACKETS || !S->Packets[buf].Va || (SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes)
         return;
-    AaSprChunk(&Ctx->SpkPcm, &Ctx->SpkPcmState, (const volatile uint32_t *)((PUCHAR)S->Packets[buf].Va + off),
-               S->ChunkBytes / AA_FRAME_BYTES, (uint32_t)S->CompletedPackets);
+    AaRtDescriptor(S->AcxPackets, (Packet + 1u) % AA_RT_RING_PACKETS, S->PacketBytes, S->ChunkBytes, &nbuf, &noff);
+    if (nbuf < AA_RT_PACKETS && S->Packets[nbuf].Va && (SIZE_T)noff + S->ChunkBytes <= S->Packets[nbuf].Bytes)
+        next = (const volatile uint32_t *)((PUCHAR)S->Packets[nbuf].Va + noff);
+    AaSprBoundary(&Ctx->SpkPcm, &Ctx->SpkPcmState, (const volatile uint32_t *)((PUCHAR)S->Packets[buf].Va + off), next,
+                  S->ChunkBytes / AA_FRAME_BYTES, (uint32_t)S->CompletedPackets);
 }
 
 #endif /* AA_SPEAKER_PROTECTION */

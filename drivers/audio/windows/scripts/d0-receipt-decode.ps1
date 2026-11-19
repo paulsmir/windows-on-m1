@@ -374,8 +374,11 @@ if ($sc) {
 #   SpkAmpRcpt v2 (struct ss_amp_rb): the v1 words above, then at byte 108: regs_count, regs[32], written[2][32],
 #     written_mask[2], diag_reads, diag_fail, slot[3] {seq, time_lo, time_hi, ok[2], val[2][32]} (PRE_ACTIVE,
 #     PERIODIC, STOP).
-#   SpkPcmRcpt (struct aa_spk_pcm_rcpt, 128 B): version, chunks, last_completion, first_at, max[2], min[2], or[2],
-#     and[2], max_step[2], jumps[2], first[16].
+#   SpkPcmRcpt v2 (struct aa_spk_pcm_rcpt, 288 B): version, chunks, last_completion, first_at, max[2], min[2], or[2],
+#     and[2], max_step[2], jumps[2], first[16] (all over the window across the boundary only); at 128: window,
+#     windows, lead_seen, lead_none, lead_min, lead_max, lead_last (frames), events, ev[8] {completion, offset
+#     (frames from the boundary, signed), step, channel}.  v1 (128 B, whole-chunk analysis) misreads a timer-driven
+#     engine lead above one chunk as jumps (EXP2774): a v1 receipt is printed but not judged.
 # Link rules: EQ read == value; MASK (read & mask) == value; GE read >= value; REC recorded only; PTE (read & 3) == 3
 # and read == written; PTEHI (read & 0xfff00) == 0xfff00 and read == written; DESC written IOVA inside the speaker
 # slots; DLEN written length a whole number of frames, > 0, <= 0x40000.  When: ANY, LINK (flag 1), RUN (flag 4).
@@ -658,6 +661,21 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
         '    within 24-bit full scale (max <= 0x7fffff00, min >= 0x80000100): ' + (RcptMark (($mx -le 0x7fffff00) -and ($mn -ge -0x7fffff00)))
         '    no jump (step > 2^30 between samples): ' + (RcptMark ($jp -eq 0))
     }
-    '  first frames (chunk ' + $u[3] + '): ' + (($u[16..31] | ForEach-Object { H8 $_ }) -join ' ')
+    '  first frames (boundary ' + $u[3] + '): ' + (($u[16..31] | ForEach-Object { H8 $_ }) -join ' ')
+    if ($u[0] -ge 2 -and $pr.Length -ge 288) {
+        $v = 0..39 | ForEach-Object { [int64][BitConverter]::ToUInt32($pr, 128 + 4 * $_) }
+        $chunkFrames = 1280
+        '  window=' + $v[0] + ' frames each side, boundaries=' + $v[1] + ' events=' + $v[7]
+        '  engine lead: chunks with a rewrite boundary=' + $v[2] + ' without=' + $v[3] + ' min/max/last=' + $v[4] + '/' + $v[5] + '/' + $v[6] +
+            ' frames (' + ([math]::Round($v[5] / 48.0, 1)) + ' ms max; chunk ' + $chunkFrames + ' = 26.7 ms)'
+        '    window valid (lead < 2 x chunk - window): ' + (RcptMark ($v[5] -lt (2 * $chunkFrames - $v[0])))
+        for ($e = 0; $e -lt [math]::Min(8, $v[7]); $e++) {
+            $o = 160 + 16 * $e
+            '    event ' + $e + ': completion=' + [BitConverter]::ToUInt32($pr, $o) + ' offset=' + [BitConverter]::ToInt32($pr, $o + 4) +
+                ' frames step=' + (H8 ([BitConverter]::ToUInt32($pr, $o + 8))) + ' ch' + [BitConverter]::ToUInt32($pr, $o + 12)
+        }
+    } else {
+        '  v1 receipt: whole-chunk analysis, not valid when the engine lead exceeds one chunk (EXP2774); not judged'
+    }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
