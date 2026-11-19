@@ -596,7 +596,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertNotIn("WdfTimerStart", dev)
         self.assertEqual(dev.count("AaJackPollStop(ctx)"), 2)  # D0Exit and ReleaseHardware
         i2c = (WIN / "src" / "i2c.c").read_text()
-        self.assertEqual(i2c.count("!Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual)\n        return STATUS_DEVICE_NOT_READY"), 2)
+        # (role-generic since track A F3: the codec wrappers pass AA_MMIO_CODEC_I2C)
+        self.assertEqual(i2c.count("!Ctx->Mem[Role].Virtual)\n        return STATUS_DEVICE_NOT_READY"), 2)
 
     def test_review_0160_stream_slot_owned_until_cleanup(self):
         circ = (WIN / "src" / "circuit.c").read_text()

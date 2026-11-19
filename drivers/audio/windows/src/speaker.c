@@ -85,17 +85,102 @@ static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
     return SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-/* The only amp executor: SsAmpExecute gates every plan (SPEAKER_STAGE3.md 4.8: write list,
- * protection clamps; a refused op refuses the whole plan), writes only the gated copy and reports
- * every transfer to the gate ("volume written" = completed transfer).  P1: the amp I2C (left amp on
- * I2C1) is not in _CRS yet, so there is no bus: every gated plan fails as a transfer failure. */
+/*
+ * The amp I2C adapter (F3), behind the gate: SsAmpExecute / SsAmpRead hand it only gated ops.
+ * Each amp's controller (MMIO role) and 7-bit address come from the machine table: left 0x31 on
+ * I2C1 (amp_i2c), right 0x34 on I2C3 (the codec's controller).  Every transfer holds I2cLock, the
+ * lock of the codec and headset detection, so no MTXFIFO word of another thread can interleave on
+ * I2C3.  Writes are exactly [reg, value]; reads one byte; every failure of the common sequence
+ * (timeout, NAK, arbitration loss, jam, RX empty) is a failed transfer.
+ */
+static BOOLEAN AmpRoleOk(PAA_DEVICE_CONTEXT Ctx, ULONG Role)
+{
+    if (Role == AA_MMIO_CODEC_I2C)
+        return Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual && Ctx->I2cCtl ? TRUE : FALSE;
+    if (Role == AA_MMIO_AMP_I2C)
+        return Ctx->Mem[AA_MMIO_AMP_I2C].Virtual && Ctx->AmpI2cCtl ? TRUE : FALSE;
+    return FALSE;
+}
+
+static int AmpBusWrite(void *C, uint32_t Amp, uint32_t Reg, uint32_t Value)
+{
+    PAA_DEVICE_CONTEXT Ctx = (PAA_DEVICE_CONTEXT)C;
+    const struct aa_amp_link *l;
+    UCHAR buf[2];
+    NTSTATUS status;
+
+    if (!Ctx->Machine || Amp >= Ctx->Machine->amps.count || Amp >= AA_MAX_AMPS || Reg > 0xffu || Value > 0xffu)
+        return -1;
+    l = &Ctx->Machine->amps.link[Amp];
+    if (!AmpRoleOk(Ctx, l->i2c_role))
+        return -1;
+    buf[0] = (UCHAR)Reg;
+    buf[1] = (UCHAR)Value;
+    WdfWaitLockAcquire(Ctx->I2cLock, NULL);
+    status = AaI2cWriteOn(Ctx, l->i2c_role, l->i2c_addr, buf, 2);
+    WdfWaitLockRelease(Ctx->I2cLock);
+    return NT_SUCCESS(status) ? 0 : -1;
+}
+
+static int AmpBusRead(void *C, uint32_t Amp, uint32_t Reg, uint32_t *Value)
+{
+    PAA_DEVICE_CONTEXT Ctx = (PAA_DEVICE_CONTEXT)C;
+    const struct aa_amp_link *l;
+    UCHAR v = 0;
+    NTSTATUS status;
+
+    *Value = 0;
+    if (!Ctx->Machine || Amp >= Ctx->Machine->amps.count || Amp >= AA_MAX_AMPS || Reg > 0xffu)
+        return -1;
+    l = &Ctx->Machine->amps.link[Amp];
+    if (!AmpRoleOk(Ctx, l->i2c_role))
+        return -1;
+    WdfWaitLockAcquire(Ctx->I2cLock, NULL);
+    status = AaI2cReadRegOn(Ctx, l->i2c_role, l->i2c_addr, (UCHAR)Reg, &v, 1);
+    WdfWaitLockRelease(Ctx->I2cLock);
+    *Value = v;
+    return NT_SUCCESS(status) ? 0 : -1;
+}
+
+static void AmpBusDelay(void *C, uint32_t Us)
+{
+    UNREFERENCED_PARAMETER(C);
+    if (Us >= 1000u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER due;
+        due.QuadPart = -10ll * (LONGLONG)Us; /* relative, 100 ns units */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
+    } else {
+        KeStallExecutionProcessor(Us);
+    }
+}
+
+/* The adapter, or NULL while any amp's controller is not up (then every plan fails closed). */
+static const struct ss_amp_bus *AmpBus(PAA_DEVICE_CONTEXT Ctx)
+{
+    ULONG i;
+
+    if (!Ctx->Machine || !Ctx->Machine->amps.count)
+        return NULL;
+    for (i = 0; i < Ctx->Machine->amps.count && i < AA_MAX_AMPS; i++)
+        if (!AmpRoleOk(Ctx, Ctx->Machine->amps.link[i].i2c_role))
+            return NULL;
+    Ctx->SpkAmpBus.read = AmpBusRead;
+    Ctx->SpkAmpBus.write = AmpBusWrite;
+    Ctx->SpkAmpBus.delay_us = AmpBusDelay;
+    Ctx->SpkAmpBus.ctx = Ctx;
+    return &Ctx->SpkAmpBus;
+}
+
+/* The only amp executor: SsAmpExecute gates every plan (SPEAKER_STAGE3.md 4.8: write list, stage
+ * ceiling, protection clamps; a refused op refuses the whole plan), writes only the gated copy
+ * through the adapter and reports every transfer to the gate ("volume written" = completed). */
 static NTSTATUS AmpRun(PAA_DEVICE_CONTEXT Ctx, const struct aa_plan *Plan)
 {
-    int r = SsAmpExecute(&Ctx->Spk, NULL, Plan);
+    int r = SsAmpExecute(&Ctx->Spk, AmpBus(Ctx), Plan);
 
     if (r == SS_AMP_REFUSED)
         return STATUS_ACCESS_DENIED;
-    return STATUS_NOT_SUPPORTED; /* no bus: SS_AMP_IO for every gated plan */
+    return r == SS_AMP_OK ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
 /* P3: speaker link, TX DMA and V/I sense capture (no speaker circuit yet). */
@@ -184,8 +269,16 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 
     ev.kind = Kind;
     ev.arg = 0;
+    if (Kind == AA_SE_D0_ENTRY && Ctx->Mem[AA_MMIO_AMP_I2C].Virtual) {
+        /* I2C1 (the left amp's bus): the same bring-up as the codec's I2C3, before any amp transfer */
+        WdfWaitLockAcquire(Ctx->I2cLock, NULL);
+        (VOID)AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl);
+        WdfWaitLockRelease(Ctx->I2cLock);
+    }
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     SubmitLocked(Ctx, ev);
+    if (Kind == AA_SE_D0_EXIT)
+        Ctx->AmpI2cCtl = 0; /* after the teardown's amp writes; brought up again at the next D0 entry */
     if (Kind == AA_SE_RELEASE_HW)
         SdzpDetach(&Ctx->Spk.page); /* SDZ_LOW ran above; the mapping goes next */
     WdfWaitLockRelease(Ctx->SpkLock);

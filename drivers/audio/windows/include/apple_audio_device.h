@@ -289,6 +289,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     struct sdzp_io SpkPageIo; /* the guard page's accessors (speaker.c), set at PrepareHardware */
     struct sdzp_probe SpkProbe; /* L7: the PrepareHardware probe's answer (SdzGuardRcpt) */
     struct sdzp_clock SpkClock; /* interrupt time vs CNTVCT sample at PrepareHardware (SdzGuardRcpt) */
+    ULONG AmpI2cCtl;          /* CTL of the amp_i2c controller (I2C1) once brought up, 0 = not */
+    struct ss_amp_bus SpkAmpBus; /* the amp I2C adapter (speaker.c), handed only to the gated executor */
     ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
@@ -331,6 +333,13 @@ NTSTATUS AaCodecWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ USHORT Reg, _In_ UCHAR V
 
 /* i2c.c */
 NTSTATUS AaI2cInit(_In_ PAA_DEVICE_CONTEXT Ctx);
+/* One controller of role `Role` (enum aa_mmio_role): bring-up, a write, a register read.  The
+ * codec functions below are these with AA_MMIO_CODEC_I2C.  Callers hold I2cLock. */
+NTSTATUS AaI2cInitBus(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Role, _Out_ PULONG Ctl);
+NTSTATUS AaI2cWriteOn(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Role, _In_ UCHAR Addr,
+                      _In_reads_(Len) const UCHAR *Data, _In_ ULONG Len);
+NTSTATUS AaI2cReadRegOn(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Role, _In_ UCHAR Addr, _In_ UCHAR Reg,
+                        _Out_writes_(Len) PUCHAR Data, _In_ ULONG Len);
 VOID AaI2cTraceReset(_In_ PAA_DEVICE_CONTEXT Ctx);
 /* D0 receipt under Services\AppleAudio\Parameters: D0Step, D0Status, I2cRegs, I2cTrace, DevId.  Steps:
  * 400 D0Entry entered, 401 AaI2cInit done (+ register read-back), 402 model D0_ENTRY submitted, 410/411/412
