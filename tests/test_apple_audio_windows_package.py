@@ -469,7 +469,14 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         for word in ("PASS", "FAIL", "B3 verdict"):
             self.assertIn(word, ps)
         sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
-        s1 = sheet[sheet.index("## S1:"):sheet.index("## S2:")]
+        s1 = sheet[sheet.index("## S1:"):sheet.index("## S-FS:")]
+        # first-sound review C2: the first-sound sheet (ceiling-only, no sense) is preregistered
+        fs = sheet[sheet.index("## S-FS: first sound at S without sense"):sheet.index("## S2:")]
+        for word in ("/p:AaSpeakerProtection=true /p:AaSpkStage=S", "`SpeakerProtection` = 1", "**\"Stop\"**",
+                     "lowest non-muted step", "One step to S", "PLAY_CFG2 **0x3c**", "PLAY_CFG0 **0x0a**",
+                     "SpkAmpRcpt", "stays an assumption until the sense capture exists", "**Rollback:**", "EXP2758",
+                     "AddStep` = 302"):
+            self.assertIn(word, fs)
         self.assertIn("`SpeakerProtection` = 0", s1)
         self.assertNotIn("`SpeakerProtection` = 1", s1)
         self.assertIn("`SpeakerB3Prepare` = 1", s1)
