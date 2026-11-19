@@ -297,10 +297,27 @@ if ($b3) {
         ' step=' + $B3Step[[int][Math]::Min($w[2], 9)] + ' result=' + $B3Result[[int][Math]::Min($w[3], 4)] +
         ' release=' + $SdzClass[[int][Math]::Min($w[4], 4)] + '(' + (SdzName $w[5]) + ') regrant=' + $SdzClass[[int][Math]::Min($w[6], 4)] +
         '(' + (SdzName $w[7]) + ') grants=' + $w[8] + ' drops=' + $w[9] + ' dropsFailed=' + $w[10]
-    for ($a = 0; $a -lt 2; $a++) {
-        '  amp' + $a + ' after init+floor: PAGE=' + (B3Hex $w[11 + 3 * $a]) + ' PLAY_CFG2=' + (B3Hex $w[12 + 3 * $a]) +
-            ' PWR_CTRL=' + (B3Hex $w[13 + 3 * $a]) + '; SDZ pulse: wrote ' + (B3Hex $w[17]) + ', read back ' + (B3Hex $w[18 + $a]) +
-            $(if ($w[18 + $a] -eq 0) { ' (registers reset by the pulse)' } elseif ($w[18 + $a] -eq $w[17] -and $w[17]) { ' (registers kept)' } else { '' })
+    # Expected read-back (review track A item 7; the J313 TAS2770 backend): PAGE 0, PLAY_CFG2 the lock floor (B3
+    # writes the floor in every build), PWR_CTRL shutdown with V/I sense powered; the pulse writes the mute
+    # value and reads it back kept, or 0x00 when the SDZ pulse reset the part (both are answers, not failures).
+    $B3Expect = @{PAGE = 0x00; PLAY_CFG2 = 0xc8; PWR_CTRL = 0x02; PULSE = 0xc9}
+    $fails = 0
+    function B3Judge($name, $v, $want) {
+        if ($v -eq $want) { return $name + '=' + (B3Hex $v) + ' PASS' }
+        $script:fails++
+        return $name + '=' + (B3Hex $v) + ' FAIL (want ' + (B3Hex $want) + ')'
     }
+    for ($a = 0; $a -lt 2; $a++) {
+        $pr = $w[18 + $a]
+        $pulse = if ($pr -eq $B3Expect.PULSE) { 'PASS (registers kept)' } elseif ($pr -eq 0) { 'PASS (registers reset by the pulse)' } else { $fails++; 'FAIL (want 0xc9 or 0x00)' }
+        '  amp' + $a + ' after init+floor: ' + (B3Judge 'PAGE' $w[11 + 3 * $a] $B3Expect.PAGE) + ', ' +
+            (B3Judge 'PLAY_CFG2' $w[12 + 3 * $a] $B3Expect.PLAY_CFG2) + ', ' + (B3Judge 'PWR_CTRL' $w[13 + 3 * $a] $B3Expect.PWR_CTRL) +
+            '; SDZ pulse: wrote ' + (B3Hex $w[17]) + ', read back ' + (B3Hex $pr) + ' ' + $pulse
+    }
+    if ($w[17] -ne $B3Expect.PULSE) { $fails++; '  pulse value FAIL (wrote ' + (B3Hex $w[17]) + ', want 0xc9)' }
+    if ($w[3] -ne 0 -or $w[2] -ne 9) { $fails++; '  sequence FAIL (step ' + $B3Step[[int][Math]::Min($w[2], 9)] + ', result ' + $B3Result[[int][Math]::Min($w[3], 4)] + ')' }
+    if ($w[8] -ne $w[9] -or $w[10] -ne 0) { $fails++; '  SDZ FAIL (grants ' + $w[8] + ', drops ' + $w[9] + ', drops failed ' + $w[10] + ')' }
+    if ($w[20] -ne 0 -or $w[21] -ne 0) { $fails++ }
     '  gate refusedPlans=' + $w[20] + ' ioFailed=' + $w[21]
+    'B3 verdict: ' + $(if ($fails -eq 0) { 'PASS' } else { 'FAIL (' + $fails + ')' })
 } else { 'SpkB3Rcpt none' }

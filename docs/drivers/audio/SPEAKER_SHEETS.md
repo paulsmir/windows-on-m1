@@ -39,21 +39,35 @@ the machine for S2 and later.
   floor. Prove the amps answer on both buses, and that the volume register reads the floor before
   any ACTIVE.
 - **Variable:**
-  - m1n1 with `APPLE_AUDIO_SDZ_RELEASE`;
-  - AppleAudio flag build, `SpeakerProtection` = 1;
+  - m1n1 with `APPLE_AUDIO_SDZ_RELEASE` (and P1: the grant's amp-bus condition, D6);
+  - AppleAudio flag build with `SpeakerProtection` = 0 (the speaker model off: the driver arms B3 only then,
+    `SpkB3Armed = (b3 == 1 && on != 1)`, so nothing else drives SDZ or the amps) and `SpeakerB3Prepare` = 1, both in
+    the device key (`HKLM:\SYSTEM\CurrentControlSet\Enum\<AUDI instance>\Device Parameters`), set before the boot;
   - the speaker stream is not opened.
 - **Expected:**
-  - with no stream the model issues nothing, so SDZ stays low;
-  - a debug-only "prepare without run" trigger (P3 tooling) performs:
-    - SDZ GRANTED;
-    - both amps reset and configured;
-    - PLAY_CFG2 read back = 0xc8 on both amps;
-    - PWR_CTRL = shutdown;
-  - on close, SDZ LOW;
-  - no sound;
-  - receipts: SpkLastStatus 0.
+  - B3 runs once at the first D0 entry after PrepareHardware (one shot, consumed before any amp access), with
+    SpkLock held: RELEASE (250 ms) -> per amp the init plan -> the floor -> read back -> SDZ pulse (mute written,
+    DROP, 10 ms low, re-grant, 2 ms) -> SHUTDOWN -> DROP;
+  - the amp buses are touched only after the grant (I2C1 brought up inside the adapter, F-A2);
+  - expected read-back per amp (SpkB3Rcpt, judged by `d0-receipt-decode.ps1`, PASS/FAIL per register):
+
+    | Register | Expected | Why |
+    |---|---|---|
+    | PAGE = 0x00 | 0x00 | the init plan's last page select |
+    | PLAY_CFG2 = 0xc8 | 0xc8 | the lock floor (-100 dB), written in every build (the S ceiling 0x3c is louder, so the floor wins) |
+    | PWR_CTRL = 0x02 | 0x02 | shutdown, V/I sense powered (the init plan's whole byte) |
+    | pulse: PLAY_CFG2 written | 0xc9 | the mute value, one harmless listed write |
+    | pulse: PLAY_CFG2 read after the re-grant | 0xc9 or 0x00 | 0xc9 = registers kept across a 10 ms SDZ low; 0x00 = the part reset (both are answers; record which) |
+
+  - the receipt: step DONE, result OK, grants = drops (2 with the pulse), drops failed 0, gate refused plans 0,
+    I/O failures 0; the decoder prints `B3 verdict: PASS`;
+  - SDZ LOW at the end; no sound; never ACTIVE.
+- **After the run (before any other boot):** delete the one-shot switch, or B3 runs again at the next PrepareHardware:
+  `Remove-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$((Get-PnpDevice -InstanceId 'ACPI\APPL0006*').InstanceId)\Device Parameters" -Name SpeakerB3Prepare`,
+  then confirm it is absent (`Get-ItemProperty` shows no `SpeakerB3Prepare`).
 - **Failure:**
-  - an amp NAK means the model faults and SDZ goes low (expected behaviour); record which bus;
+  - any FAIL line or `B3 verdict: FAIL` -> stop the series, keep the receipt;
+  - an amp NAK: the step and the bus are in the receipt; SDZ was dropped (expected behaviour);
   - SDZ high with an amp register not at the floor = invariant violation: stop the series.
 
 ## S2: sense mapping
