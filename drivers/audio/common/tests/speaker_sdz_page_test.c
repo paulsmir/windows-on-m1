@@ -819,9 +819,11 @@ static int BusPowered(void)
     return 1;
 }
 
+static unsigned g_bus_calls; /* every adapter call, powered or not (F-A2: none without a grant) */
 static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
 {
     struct bus *b = ctx;
+    g_bus_calls++;
     if (!BusPowered() || amp > 1u || reg > 255u)
         return -1;
     *value = b->reg[amp][reg];
@@ -831,6 +833,7 @@ static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
 static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
 {
     struct bus *b = ctx;
+    g_bus_calls++;
     if (!BusPowered() || amp > 1u || reg > 255u)
         return -1;
     if (b->nak_count && (b->nak_amp < 0 || (uint32_t)b->nak_amp == amp) && (b->nak_reg < 0 || (uint32_t)b->nak_reg == reg)) {
@@ -1234,6 +1237,39 @@ static void TestB3Prepare(void)
     CHECK(SsB3Prepare(&ss, NULL, 1, &r) == -1 && r.result == SS_B3_NOT_ALLOWED && f.state == SDZP_LOW);
 }
 
+/* F-A2 (review track A item 2): the amp buses are touched only while m1n1 holds a grant for this
+ * driver.  m1n1 grants a RELEASE only after its amp-bus plan action (I2C1 power) ran cleanly (D6), so a
+ * grant is the fact that the left amp's controller is powered; the right amp follows the same rule.
+ * Before a grant, after a DROP and on a detached page the executor and the listed read call no adapter
+ * function at all (the glue brings I2C1 up lazily inside the adapter). */
+static void TestAmpBusNeedsGrant(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct aa_plan plan;
+    uint32_t v;
+    unsigned calls;
+
+    B3Setup(&ss, &f, 0); /* attached, nothing granted */
+    CHECK(!SsAmpBusPowered(&ss) && !SsAmpBusPowered(NULL));
+    g_bus_calls = 0;
+    CHECK(SsAmpInitPlan(&ss, 0, &plan) == 0 && SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_IO);
+    CHECK(SsAmpRead(&ss, &g_amp_bus, 0, TAS2770_REG_PAGE, &v) == SS_AMP_IO && g_bus_calls == 0);
+    CHECK(SdzpRelease(&ss.page, 250u).cls == SDZP_OK && SsAmpBusPowered(&ss));
+    AgPowerLost(&ss.gate);
+    CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_OK && g_bus_calls > 0);
+    CHECK(SsAmpRead(&ss, &g_amp_bus, 0, TAS2770_REG_PAGE, &v) == SS_AMP_OK);
+    CHECK(SdzpDrop(&ss.page).cls == SDZP_OK && !SsAmpBusPowered(&ss));
+    calls = g_bus_calls;
+    CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_IO && SsAmpRead(&ss, &g_amp_bus, 1, TAS2770_REG_PAGE, &v) ==
+          SS_AMP_IO && g_bus_calls == calls);
+    /* GUARD level (DENIED NOT_BUILT): never a grant, never a bus call */
+    B3Setup(&ss, &f, SDZP_R_NOT_BUILT);
+    CHECK(SdzpRelease(&ss.page, 250u).cls == SDZP_HARD && !SsAmpBusPowered(&ss));
+    calls = g_bus_calls;
+    CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_IO && g_bus_calls == calls);
+}
+
 /* SdzGuardRcpt v2: gate counters by kind and the clock sample. */
 static void TestReceiptGateAndClock(void)
 {
@@ -1369,6 +1405,7 @@ int main(void)
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
     TestB3Prepare();
+    TestAmpBusNeedsGrant();
     TestLinkAllowed();
     TestReceiptGateAndClock();
     TestLeaseFromElapsedTime();

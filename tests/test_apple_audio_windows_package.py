@@ -387,6 +387,30 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         hdr = (WIN / "include" / "apple_audio_device.h").read_text()
         self.assertNotIn("AmpI2cCtl", without_speaker_blocks(hdr))
 
+    def test_amp_bus_touched_only_after_a_grant(self):
+        # F-A2 (review track A item 2): no amp-bus access at D0 entry.  The adapter checks the grant fact
+        # (SsAmpBusPowered: m1n1 grants only after its amp-bus power action ran cleanly, D6) under I2cLock for
+        # every role, and brings I2C1 up there, lazily, once per D0 period; the codec's I2C3 stays the
+        # codec's (AaI2cInit at D0Entry).
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+
+        def body(text, sig):
+            b = text[text.index(sig):]
+            return b[:b.index("\n}\n")]
+
+        ev = body(glue, "VOID AaSpeakerEvent(")
+        self.assertNotIn("AaI2cInitBus", ev)
+        self.assertNotIn("AmpI2cCtl", ev.split("AA_SE_D0_EXIT")[0])  # D0 entry touches no amp controller
+        ok = body(glue, "static BOOLEAN AmpRoleOk(")
+        self.assertLess(ok.index("SsAmpBusPowered(&Ctx->Spk)"), ok.index("Role == AA_MMIO_CODEC_I2C"))
+        self.assertIn("AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl)", ok)
+        self.assertEqual(glue.count("AaI2cInitBus("), 1)
+        for name in ("static int AmpBusWrite(", "static int AmpBusRead("):
+            b = body(glue, name)
+            self.assertLess(b.index("WdfWaitLockAcquire(Ctx->I2cLock, NULL);"), b.index("AmpRoleOk(Ctx, l->i2c_role)"))
+        self.assertIn("int SsAmpBusPowered(const struct ss_ctx *ss);",
+                      (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_supervisor.h").read_text())
+
     def test_b3_prepare_without_run_trigger(self):
         # B3 trigger (flag build): a device-key switch SpeakerB3Prepare, default 0 (absent: no INF line), read at
         # PrepareHardware, run once at the next D0 entry after the amp buses are up, only with the speaker model
@@ -396,7 +420,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn('L"SpeakerB3Prepare"', prep)
         self.assertIn("Ctx->SpkB3Armed = (b3 == 1u && on != 1u) ? TRUE : FALSE;", prep)
         ev = glue[glue.index("VOID AaSpeakerEvent"):glue.index("VOID AaSpeakerPrepare")]
-        self.assertLess(ev.index("AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C"), ev.index("SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3)"))
+        self.assertIn("SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3)", ev)
+        self.assertNotIn("AaI2cInitBus", ev)  # F-A2: the amp buses come up inside the adapter, after a grant
         self.assertIn("Ctx->SpkB3Armed = FALSE;", ev)
         self.assertIn('L"SpkB3Rcpt"', glue)
         inf = (WIN / "AppleAudio.inf").read_text()
