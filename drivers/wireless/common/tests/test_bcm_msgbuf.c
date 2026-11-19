@@ -578,9 +578,58 @@ static void test_txburst_and_chanclass(void)
     assert(b.first[3 + 4] == 0u && b.first[3 + 1] == 600u);   /* the code that went back reads 0 */
 }
 
+/* 0.1.70.2: TX-status episodes over a sliding 10-s window (EXP2750: 65-75 non-zero statuses
+ * spread over >= 7 s, never >= 10 in one second, so the per-second detector stayed 0) */
+static void test_txwin_and_idle(void)
+{
+    bcm_txwin w;
+    bcm_idle id;
+    uint32_t t, i, starts = 0, ms = 600000u;
+    bcm_txwin_reset(&w);
+    /* the soak shape: 66 over 8 seconds, at most 9 per second */
+    static const uint32_t burst[8] = {9, 9, 8, 9, 8, 9, 7, 7};
+    for (t = 0; t < 5; t++)
+        starts += bcm_txwin_tick(&w, 0, ms + t * 1000u, 900000u + t * 1000u);
+    for (i = 0; i < 8; i++, t++)
+        starts += bcm_txwin_tick(&w, burst[i], ms + t * 1000u, 900000u + t * 1000u);
+    assert(starts == 1 && w.episodes == 1 && w.active == 1);
+    assert(w.first[0] == ms + 5000u);            /* start = the first non-zero second */
+    assert(w.first[3] == 905000u);               /* the same moment, ms since the driver start */
+    for (i = 0; i < 12; i++, t++)                /* drains: the episode ends after 10 quiet s */
+        starts += bcm_txwin_tick(&w, 0, ms + t * 1000u, 900000u + t * 1000u);
+    assert(w.active == 0 && starts == 1);
+    assert(w.first[1] == ms + 12000u);           /* end = the last non-zero second */
+    assert(w.first[2] == 66u);                   /* the whole episode */
+    assert(memcmp(w.first, w.last, sizeof(w.first)) == 0);
+    /* a second episode, a single second of 12: counted; first stays, last moves */
+    starts += bcm_txwin_tick(&w, 12, ms + t * 1000u, 900000u + t * 1000u);
+    assert(starts == 2 && w.episodes == 2 && w.last[0] == ms + t * 1000u && w.last[2] == 12u);
+    assert(w.first[2] == 66u);
+    /* steady 1 per 10 s (the soak's background) never reaches 10 in a window */
+    bcm_txwin_reset(&w);
+    for (t = 0; t < 600; t++)
+        (void)bcm_txwin_tick(&w, (t % 10u) == 0 ? 1u : 0u, t * 1000u, t * 1000u);
+    assert(w.episodes == 0);
+    /* idle seconds over the last 60: posted counter unchanged = idle; the first tick primes */
+    bcm_idle_reset(&id);
+    assert(bcm_idle_tick(&id, 100) == 0);
+    for (t = 0; t < 20; t++)
+        (void)bcm_idle_tick(&id, 100);           /* 20 idle */
+    for (t = 0; t < 30; t++)
+        (void)bcm_idle_tick(&id, 101 + t);       /* 30 busy */
+    assert(bcm_idle_tick(&id, 130) == 21);       /* one more idle: 21 of the last 60 */
+    for (t = 0; t < 60; t++)
+        (void)bcm_idle_tick(&id, 200 + t);
+    assert(bcm_idle_tick(&id, 300) == 0 && id.total == 21);
+    for (t = 0; t < 70; t++)
+        (void)bcm_idle_tick(&id, 300);
+    assert(bcm_idle_tick(&id, 300) == 60 && id.total == 92);
+}
+
 int main(void)
 {
     test_txburst_and_chanclass();
+    test_txwin_and_idle();
     test_recover_machine();
     test_fwhealth();
     test_fwhealth_exhaustive();

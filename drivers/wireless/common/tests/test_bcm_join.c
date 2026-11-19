@@ -277,6 +277,21 @@ static void test_linkq_no_zero_speed(void)
     assert(lq.tx != 0 && lq.rx != 0);
 }
 
+/* 0.1.70.2: what Windows asked for in TASK_CONNECT (WDI_AUTH_ALGO / WDI_CIPHER_ALGO values) */
+static void test_algo_masks(void)
+{
+    static const uint32_t psk[] = {7u};                       /* RSNA_PSK */
+    static const uint32_t mixed[] = {1u, 7u, 9u, 0x80000001u}; /* OPEN, RSNA_PSK, WPA3_SAE, IHV */
+    static const uint32_t ccmp[] = {4u};
+    static const uint32_t odd[] = {0u, 2u, 4u, 0x0du, 0x100u, 0x101u};
+    assert(bcm_auth_mask(psk, 1) == 0x80u);
+    assert(bcm_auth_mask(mixed, 4) == ((1u << 1) | (1u << 7) | (1u << 9) | 0x80000000u));
+    assert(bcm_auth_mask(NULL, 0) == 0u);
+    assert(bcm_cipher_mask16(ccmp, 1) == 0x10u);
+    assert(bcm_cipher_mask16(odd, 6) == (0x1u | 0x4u | 0x10u | (1u << 13) | 0x8000u));
+    assert(bcm_cipher_mask16(NULL, 0) == 0u);
+}
+
 int main(void)
 {
     test_scb_authorize();
@@ -285,6 +300,7 @@ int main(void)
     test_bss_distinct();
     test_scb_autho_debounce();
     test_linkq_no_zero_speed();
+    test_algo_masks();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];
