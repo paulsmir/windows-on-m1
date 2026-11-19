@@ -118,10 +118,23 @@ def load_contract(path):
         if not (0 <= a["rx_slot"] <= 15 and 0 <= a["vmon_slot"] <= 63 and 0 <= a["imon_slot"] <= 63) \
                 or a["vmon_slot"] == a["imon_slot"]:
             raise ValueError(f"{path}: amp {a['name']} slots out of range")
+    # ADMAC TX channels by the SoC's channel rule (both links play from their FE cluster's TXA)
+    if hp["admac_tx_channel"] != admac_channel(hp["fe_cluster"], "txa"):
+        raise ValueError(f"{path}: headphone admac_tx_channel breaks admac_channel_rule")
+    if spk["admac_tx_channel"] != admac_channel(spk["fe_cluster"], "txa"):
+        raise ValueError(f"{path}: speakers admac_tx_channel must be 4*fe_cluster + 0 (TXA)")
     prot = spk["protection"]
     if len(prot["speakers"]) != len(spk["amps"]):
         raise ValueError(f"{path}: one protection entry per amplifier")
     return c
+
+
+ADMAC_DIRECTIONS = {"txa": 0, "rxa": 1, "txb": 2, "rxb": 3}
+
+
+def admac_channel(cluster, direction):
+    """soc.admac_channel_rule: 4*cluster + {0 txa, 1 rxa, 2 txb, 3 rxb} (t8103.dtsi dma-names)."""
+    return 4 * cluster + ADMAC_DIRECTIONS[direction]
 
 
 def mmio_roles(c):
@@ -220,7 +233,7 @@ def render_c(contracts):
                 f"{hp['max_bclk_hz']}u}},",
                 f"    {{{CODECS[hp['codec']]}, 0x{_int(hp['codec_i2c_addr']):x}u, {hp['i2c_bus_hz']}u, "
                 f"{hp['jack_poll_ms']}u, {hp['codec_ts_inv']}u, {hp['hsbias_ramp_ms']}u, {hp['hsdet_timeout_ms']}u, {hp['hp_max_db']}}},",
-                f"    {{1u, {spk['fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, 0u, 0u, "
+                f"    {{1u, {spk['fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, {spk['admac_tx_channel']}u, 0u, "
                 f"{spk['bclk_ratio'] // spk['slot_width']}u, {spk['slot_width']}u, "
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",
                 f"    {{{AMPS[spk['amp']]}, {len(spk['amps'])}u, {spk['amp_gain_cap_step']}u, {{"
