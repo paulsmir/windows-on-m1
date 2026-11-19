@@ -1,5 +1,7 @@
 # Camera S1a2 + S1b: run sheets (camera off)
 
+> **Rev 4, 2026-11-19 evening:** tonight's runs use **0.12.1.1 / 0.12.1.3** (`webcam-pkg-v12-708ea71a`, commit `708ea71a`). The pass lines below are unchanged except the DAPF line: `AispDapfVerifyPass` = 1, `AispDapfVerifiedSlots` = 16. The 0.10 hashes in the table below are superseded. Order and the S2a/S2/S3 steps: `NIGHT-2026-11-19.md`.
+
 Status: prepared offline 2026-11-19. Revision 2 replaces the bundled single step of revision 1 (architect's decision 2026-11-19).
 
 **ATOMIC CONTRACT: none between the main-line fixes and the interrupt path — they are separate steps.** The main-line fixes do not need the interrupt path, and the interrupt path does not need them. So they run first, alone, on EXP2740's pair (S1a2); then the interrupt path runs alone (S1b).

@@ -253,7 +253,7 @@
    "source_hash": "769fa0864f914f5b7b620717da51b22033183f1edb48b6d74ed01dda38fc20f0",
    "artifact": ".local/experiments/webcam-pkg-v10-91f27976/stage1-diag",
    "sys_sha256": "8c80eded0b4066f3e79cd66849268113fd15fa20c664ddd1d3b12935fbca7cc1",
-   "status": "current",
+   "status": "superseded",
    "note": "S1a2",
    "start_capable": false
   },
@@ -263,7 +263,7 @@
    "source_hash": "769fa0864f914f5b7b620717da51b22033183f1edb48b6d74ed01dda38fc20f0",
    "artifact": ".local/experiments/webcam-pkg-v10-91f27976/stage1-diag-irq",
    "sys_sha256": "f514dcc280acc516cf24ecc86aa32d302b3116b4677e8b7892d3fd24a86f663b",
-   "status": "current",
+   "status": "superseded",
    "note": "S1b",
    "start_capable": false
   },
@@ -273,7 +273,7 @@
    "source_hash": "769fa0864f914f5b7b620717da51b22033183f1edb48b6d74ed01dda38fc20f0",
    "artifact": ".local/experiments/webcam-pkg-v10-91f27976/stage2-diag-nostart",
    "sys_sha256": "831e044903aecd62bab7336367ebacf53a060975c007b08c06dd10374b53b5b2",
-   "status": "current",
+   "status": "superseded",
    "note": "S2a (cannot start the sensor channel)",
    "start_capable": false
   },
@@ -283,7 +283,7 @@
    "source_hash": "22ba54bd8a9d056175e851d46e4b6b4fe48678b4f1d9e8e86f3d5737fee0acdd",
    "artifact": ".local/experiments/webcam-pkg-v11-fa001081/stage1-diag",
    "sys_sha256": "bd6116b0cc6aa6eb7809dfd9dfb2ca021266b42d0c12aa6e49c34e792f35acb3",
-   "status": "candidate",
+   "status": "superseded",
    "note": "round-2 candidate; not for tonight (S1 runs 0.10)",
    "start_capable": false
   },
@@ -293,7 +293,7 @@
    "source_hash": "22ba54bd8a9d056175e851d46e4b6b4fe48678b4f1d9e8e86f3d5737fee0acdd",
    "artifact": ".local/experiments/webcam-pkg-v11-fa001081/stage1-diag-irq",
    "sys_sha256": "1a6c93b6444f1775f400d8e75adffd884ff3774219e7542fead27fa088dd343c",
-   "status": "candidate",
+   "status": "superseded",
    "note": "round-2 candidate; not for tonight (S1 runs 0.10)",
    "start_capable": false
   },
@@ -303,7 +303,7 @@
    "source_hash": "22ba54bd8a9d056175e851d46e4b6b4fe48678b4f1d9e8e86f3d5737fee0acdd",
    "artifact": ".local/experiments/webcam-pkg-v11-fa001081/stage2-diag-nostart",
    "sys_sha256": "e7cdc255dda1ffc406d3174ebae1eddbb3f8234f4b08001077897eb1ba10d616",
-   "status": "candidate",
+   "status": "superseded",
    "note": "round-2 candidate (cannot start the sensor channel)",
    "start_capable": false
   },
@@ -315,6 +315,47 @@
    "sys_sha256": "149174fae65acb92b8182a347ad9360fec9f78d6655222850972eb8511027e02",
    "status": "blocked",
    "note": "S2: first CH_START; start-capable (built with -NoStart 0)",
+   "start_capable": true,
+   "bench": "blocked until the third review passes and the architect says go"
+  },
+  {
+   "version": "0.12.1.1",
+   "commit": "708ea71ad513f784a41e08ae313ddd057d95d3a5",
+   "source_hash": "621bc93f77201bb8fc2960d20053095dd29e5efab78a4cd90421339e54dd7791",
+   "artifact": ".local/experiments/webcam-pkg-v12-708ea71a/stage1-diag",
+   "sys_sha256": "5aea04e64a233ed5053f262979fd61ec70c5f06e0f2537c2bc9ffd330bdc9e97",
+   "status": "current",
+   "note": "S1a2",
+   "start_capable": false
+  },
+  {
+   "version": "0.12.1.3",
+   "commit": "708ea71ad513f784a41e08ae313ddd057d95d3a5",
+   "source_hash": "621bc93f77201bb8fc2960d20053095dd29e5efab78a4cd90421339e54dd7791",
+   "artifact": ".local/experiments/webcam-pkg-v12-708ea71a/stage1-diag-irq",
+   "sys_sha256": "1eeecd32c0721a64ac13912917ad54e077021fcd9f692ecff4c091326de7891c",
+   "status": "current",
+   "note": "S1b",
+   "start_capable": false
+  },
+  {
+   "version": "0.12.2.5",
+   "commit": "708ea71ad513f784a41e08ae313ddd057d95d3a5",
+   "source_hash": "621bc93f77201bb8fc2960d20053095dd29e5efab78a4cd90421339e54dd7791",
+   "artifact": ".local/experiments/webcam-pkg-v12-708ea71a/stage2-diag-nostart",
+   "sys_sha256": "de9c49816125d17195c0bcbf2541b2c51c2b7c130831d3d134cd269c6f0b9529",
+   "status": "current",
+   "note": "S2a (cannot start the sensor channel)",
+   "start_capable": false
+  },
+  {
+   "version": "0.12.2.1",
+   "commit": "708ea71ad513f784a41e08ae313ddd057d95d3a5",
+   "source_hash": "621bc93f77201bb8fc2960d20053095dd29e5efab78a4cd90421339e54dd7791",
+   "artifact": ".local/experiments/webcam-pkg-v12-708ea71a/stage2-diag-STARTCAPABLE",
+   "sys_sha256": "e6ca9ed14e44319ece6acdb477dd70cfd91fe2206daba45b0d1d095878a8ff80",
+   "status": "blocked",
+   "note": "S2: first CH_START (built with -NoStart 0)",
    "start_capable": true,
    "bench": "blocked until the third review passes and the architect says go"
   }
