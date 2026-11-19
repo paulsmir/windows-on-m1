@@ -7,7 +7,7 @@
  * runtime state.  A volume write below the code (less attenuation) is raised to it.
  *
  *   default build:        the floor (-100 dB, code 0xc8): the speakers can never be louder;
- *   /p:AaSpkStage=S:      S = -30 dB at the J313 gain cap (code 60 = 0x3c), the first-sound stage.
+ *   /p:AaSpkStage=S:      S = -30 dB at the machine gain cap of 16 dBV (code 60 = 0x3c), the first-sound stage.
  *
  * Every build is at most S (enforced below) until the sense loop is validated on hardware (D11).
  * The ceiling holds only at the gain it was computed for, so the gate also caps the amp gain
@@ -23,7 +23,7 @@
 #pragma once
 
 #define AA_SPK_STAGE_FLOOR_CDB (-10000)  /* the lock floor: Tas2770DvcRegForCentiDb -> 0xc8 */
-#define AA_SPK_STAGE_S_CDB (-3000)       /* D11: S = -30 dB below full scale at the J313 cap */
+#define AA_SPK_STAGE_S_CDB (-3000)       /* D11: S = -30 dB below full scale at the 16 dBV cap */
 #define AA_SPK_STAGE_GAIN_CAP_STEP 10u   /* the gain S is computed at: 11 + 0.5 x 10 = 16 dBV */
 
 /* PLAY_CFG2 code for an attenuation in centi-dB (<= 0): ceil(-cdB / 50), 0 at >= 0 dB, at most
