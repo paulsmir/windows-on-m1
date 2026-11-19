@@ -25,8 +25,11 @@ Every step boots the ISP firmware, so the **indicator must be observed**: by Pav
 
 ## S1a2: the main-line fixes, alone
 
-- **Pair:** EXP2740's, m1n1 `f22f2186` + Mu MUCAMWIFI002-cam `abadb7e3`.
-- **One variable against EXP2740:** package 0.7.1.1 → 0.10.1.1, without the interrupt path.
+- **Pair (rev 3, owner's rule 2026-11-19: Wi-Fi and Bluetooth up in every launch):**
+  - m1n1 = **standing-v2** `m1n1-81c450e2-standing.macho`, sha256 `68993d140c8fe68b24470f9c920698ca955dae1acdb6e6f40bd10919c6be2920` (STANDING.json; validated in EXP2753), not EXP2740's `f22f2186`;
+  - Mu = MUCAMWIFI002-cam `abadb7e3` (= MUCPCWIFI001 `fd94b781` + the camera DXE/SSDT; Wi-Fi and AGX tables identical, mu-build-info.json).
+  - The standing launcher, its knobs and its Wi-Fi/BT gates apply unchanged.
+- **Variable against EXP2740:** package 0.7.1.1 → 0.10.1.1, without the interrupt path. EXP2740's m1n1 `f22f2186` → standing-v2 `68993d14` is the owner's standing profile (validated in EXP2753 with the Wi-Fi/BT gates) and adds no camera feature. A detection difference therefore points at the package first.
 
 **WHY THIS HYPOTHESIS:** EXP2740 passed stage 1 with 0.7.1.1. The main line since then carries changes that each have an offline RED→GREEN, and none of them needs interrupts:
 - F2: plans moved off the stack, C6262 bound;
@@ -54,12 +57,15 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 
 **Fail:** any EXP2740 receipt differs, any bugcheck, or DiagTaken 1. The first differing receipt names the fix.
 
-**Recovery:** remove the package (EXP2740 procedure).
+**Recovery:** remove the package (EXP2740 procedure); the standing pair `68993d14` + `fd94b781`.
 
 ## S1b: the interrupt path, alone (after S1a2 passed)
 
 - **Pair:** m1n1 = contract-v2 81c450e2 with the standing flags + `HV_CAMERA_ISP=1` = `m1n1-81c450e2-standing-cam.macho`, sha256 `4dc2bcce6806421c86fbe26465e00ea24e689101b752a895526a1a50820505a7` (`.local/experiments/m1n1-integration/contract-v2-cam/artifact/`, SHA256SUMS beside it; proxy client = archive 81c450e2 `proxyclient` + `tools`) + Mu `abadb7e3`.
-- **Variable against S1a2:** the atomic contract "route + connect", i.e. m1n1 `f22f2186` → camera-route image (standing-v2 base validated in EXP2753) and package 0.10.1.1 → 0.10.1.3 (same source, `AISP_IRQ`).
+- **Variable against S1a2:** the atomic contract "route + connect":
+  - m1n1 `68993d14` → `4dc2bcce`. Same tree 81c450e2 and the same flags plus `HV_CAMERA_ISP=1`. The flag-off control built in the same run is byte-identical to standing `68993d14` (`contract-v2-cam/matrix.txt`).
+  - package 0.10.1.1 → 0.10.1.3 (same source, `AISP_IRQ`).
+- **Review state of the image:** `HV_CAMERA_ISP` (`hv_camera_isp.c`, unchanged since 649487cf) was reviewed GO as "m1n1 A" (`review-camera-m1n1.md`, drv-usb, 2026-11-17). Contract v2 was reviewed GO (`review-launch-contract-v2.md`). The m1n1 line built the image and confirmed the unrouted-vINTID reading.
 
 **WHY THIS HYPOTHESIS:**
 1. Every stage-2 frame arrives as a BUF_T2H doorbell, so the interrupt path is the next untested dependency.
@@ -87,4 +93,4 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 | any S1a2 receipt differs | the interrupt path disturbs the polled command path | stop and analyse |
 | indicator lit | privacy finding | stop the camera line |
 
-**Recovery:** m1n1 `f22f2186` + Mu `abadb7e3` without the package.
+**Recovery:** the standing pair `68993d14` + `fd94b781` without the package (or S1a2's pair).
