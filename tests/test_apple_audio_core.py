@@ -24,9 +24,9 @@ SOURCES = sorted(str(p) for p in (COMMON / "src").glob("*.c"))
 CFLAGS = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(COMMON / "include")]
 
 
-def _build(directory, main, name):
+def _build(directory, main, name, defines=()):
     out = Path(directory) / name
-    subprocess.run(CFLAGS + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out)],
+    subprocess.run(CFLAGS + list(defines) + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out)],
                    check=True, cwd=ROOT)
     return out
 
@@ -94,8 +94,15 @@ class AppleAudioCoreTests(unittest.TestCase):
         # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ/m1n1-lease
         # simulator, 1M pseudo-random steps with late/blocked timer ticks, sense stalls and I2C/m1n1/
         # drop failures; H1-H6 checked on the simulated registers (apple_audio_spk_loop_test.c).
+        # The model's graded limiting is exercised without the stage ceiling (host-only switch); the
+        # default build (ceiling = the floor) and the S build check every volume write against the ceiling.
         with tempfile.TemporaryDirectory() as d:
-            exe = _build(d, "apple_audio_spk_loop_test.c", "loop")
+            for defines, ceiling in ((["-DAA_SPK_STAGE_S"], "0x3c"), ([], "0xc8")):
+                exe = _build(d, "apple_audio_spk_loop_test.c", "loop_" + ceiling, defines)
+                out = subprocess.run([str(exe)], text=True, capture_output=True)
+                self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                self.assertIn(f"apple_audio_spk_loop_test: ok (stage ceiling {ceiling})", out.stdout)
+            exe = _build(d, "apple_audio_spk_loop_test.c", "loop", ["-DAA_SPK_STAGE_TEST_UNCAPPED"])
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_loop_test: ok", out.stdout)
             # seven runs (six on the proposed page + the legacy page); every run opens, rewrites on limit
@@ -138,9 +145,11 @@ class AppleAudioCoreTests(unittest.TestCase):
         # SPEAKER_STAGE3 4.8: the write list equals the TAS2770 plans' ops, everything else refused
         # (whole plan), volume/gain clamped to the protection limit, ACTIVE only after a volume write.
         with tempfile.TemporaryDirectory() as d:
-            exe = _build(d, "speaker_amp_gate_test.c", "gate")
-            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
-            self.assertIn("speaker_amp_gate_test: ok", out.stdout)
+            for defines, ceiling in (([], "0xc8"), (["-DAA_SPK_STAGE_S"], "0x3c")):
+                exe = _build(d, "speaker_amp_gate_test.c", "gate_" + ceiling, defines)
+                out = subprocess.run([str(exe)], text=True, capture_output=True)
+                self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                self.assertIn(f"speaker_amp_gate_test: ok (ceiling {ceiling})", out.stdout)
 
     def test_c_suites_under_ubsan(self):
         # Cross-review finding 2 (int64 overflow in Step at coil - magnet > ~53.7 degC): every C

@@ -35,7 +35,14 @@
                                                           ? 0xc8u                                 \
                                                           : ((unsigned)(-(cdb)) + 49u) / 50u)))
 
-#if defined(AA_SPK_STAGE_S)
+#if defined(AA_SPK_STAGE_TEST_UNCAPPED)
+/* Host tests of the protection model only (graded limiting in the closed loop): no ceiling. */
+#if defined(AA_KERNEL_MODE)
+#error "AA_SPK_STAGE_TEST_UNCAPPED is a host-test switch"
+#endif
+#define AA_SPK_STAGE_CEILING_CDB 0
+#define AA_SPK_STAGE_ID 0xffu
+#elif defined(AA_SPK_STAGE_S)
 #define AA_SPK_STAGE_CEILING_CDB AA_SPK_STAGE_S_CDB
 #define AA_SPK_STAGE_ID 1u /* receipts: 0 floor, 1 S */
 #else
@@ -43,7 +50,7 @@
 #define AA_SPK_STAGE_ID 0u
 #endif
 
-#if AA_SPK_STAGE_CEILING_CDB > AA_SPK_STAGE_S_CDB
+#if AA_SPK_STAGE_CEILING_CDB > AA_SPK_STAGE_S_CDB && !defined(AA_SPK_STAGE_TEST_UNCAPPED)
 #error "speaker stage ceiling louder than S (D11): not allowed until the sense loop is validated"
 #endif
 

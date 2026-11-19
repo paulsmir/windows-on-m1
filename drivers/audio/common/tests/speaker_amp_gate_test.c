@@ -1,8 +1,10 @@
 /*
- * Amp-write gate (speaker_amp_gate.c, SPEAKER_STAGE3.md 4.8): the write list is exactly what the
- * TAS2770 plans use, every op off the list is refused (and the whole plan with it), the volume
- * and gain fields are clamped to the protection model's limit, ACTIVE needs the volume written
- * since reset, and the supervisor derives the limits from the protection context.
+ * Amp-write gate (speaker_amp_gate.c, SPEAKER_STAGE3.md 4.8, D8): the write list is exactly what the
+ * TAS2770 plans use, every op off the list is refused (and the whole plan with it), the volume and
+ * gain fields are clamped to the protection limit AND to the compile-time stage ceiling
+ * (speaker_stage.h), ACTIVE needs a completed gain and volume write since reset, no transfer before
+ * the power-up delay, MODIFY judged on the whole byte, listed reads only, and the executor writes
+ * only the gated plan.  Built at the default ceiling (the floor) and with AA_SPK_STAGE_S.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +28,74 @@ static struct aa_op Op(uint8_t kind, uint8_t unit, uint32_t reg, uint32_t mask, 
     return o;
 }
 
+static uint32_t Max3(uint32_t a, uint32_t b, uint32_t c)
+{
+    uint32_t m = a > b ? a : b;
+    return m > c ? m : c;
+}
+
 static int Match(const struct ag_rule *r, const struct aa_op *o)
 {
     return o->block == AA_BLOCK_AMP && r->reg == o->offset && r->kind == o->kind && r->mask == o->mask;
+}
+
+/* ------------------------------------------------------------------ a recording amp bus */
+#define LOG_N 512u
+struct bus {
+    uint32_t regs[2][256];
+    int fail_read, fail_write;  /* > 0: the n-th next read / write fails */
+    unsigned delays, delay_us_total, first_write_after_delay;
+    unsigned n;
+    struct { uint8_t w; uint8_t amp, reg; uint32_t v; } log[LOG_N];
+};
+static struct bus g_b;
+
+static int BRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
+{
+    struct bus *b = ctx;
+    if (b->fail_read > 0 && --b->fail_read == 0)
+        return -1;
+    *value = b->regs[amp & 1u][reg & 0xffu];
+    if (b->n < LOG_N) {
+        b->log[b->n].w = 0;
+        b->log[b->n].amp = (uint8_t)amp;
+        b->log[b->n].reg = (uint8_t)reg;
+        b->log[b->n].v = *value;
+    }
+    b->n++;
+    return 0;
+}
+
+static int BWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
+{
+    struct bus *b = ctx;
+    if (b->fail_write > 0 && --b->fail_write == 0)
+        return -1;
+    if (!b->n && b->delays)
+        b->first_write_after_delay = 1;
+    b->regs[amp & 1u][reg & 0xffu] = value;
+    if (b->n < LOG_N) {
+        b->log[b->n].w = 1;
+        b->log[b->n].amp = (uint8_t)amp;
+        b->log[b->n].reg = (uint8_t)reg;
+        b->log[b->n].v = value;
+    }
+    b->n++;
+    return 0;
+}
+
+static void BDelay(void *ctx, uint32_t us)
+{
+    struct bus *b = ctx;
+    b->delays++;
+    b->delay_us_total += us;
+}
+
+static const struct ss_amp_bus g_bus = {BRead, BWrite, BDelay, &g_b};
+
+static void BusReset(void)
+{
+    memset(&g_b, 0, sizeof(g_b));
 }
 
 /* Every plan the supervisor can build, for every amp of the machine. */
@@ -48,27 +115,34 @@ static unsigned AllPlans(struct ss_ctx *ss, struct aa_plan *plans, unsigned max)
     return n;
 }
 
-/* An amp bus that acknowledges everything (registers kept for read-modify-write). */
-static uint32_t g_regs[2][256];
-static int AckRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
-{
-    (void)ctx;
-    *value = g_regs[amp & 1u][reg & 0xffu];
-    return 0;
-}
-static int AckWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
-{
-    (void)ctx;
-    g_regs[amp & 1u][reg & 0xffu] = value;
-    return 0;
-}
-static const struct ss_amp_bus g_ack = {AckRead, AckWrite, NULL, NULL};
-
 static void Prepared(struct ss_ctx *ss)
 {
     memset(ss, 0, sizeof(*ss));
     CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, 1000000u) == 0);
-    CHECK(ss->amp_count == 2u && ss->gate.amp_count == 2u);
+    CHECK(ss->amp_count == 2u && ss->gate.amp_count == 2u && ss->gate.powerup_due);
+}
+
+static void Powered(struct ag_gate *g)
+{
+    struct aa_op d = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US);
+    AgDone(g, &d, 1);
+}
+
+/* ------------------------------------------------------------------ tests */
+static void TestStageCeiling(void)
+{
+    int32_t c;
+
+    /* the compile-time code is the TLV helper's answer, in both builds */
+    CHECK(AA_SPK_STAGE_CEILING_DVC == Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB));
+    for (c = 100; c >= -20000; c -= 7)
+        CHECK(AA_SPK_DVC_CODE(c) == Tas2770DvcRegForCentiDb(c));
+#ifdef AA_SPK_STAGE_S
+    CHECK(AA_SPK_STAGE_CEILING_DVC == 60u && AA_SPK_STAGE_ID == 1u); /* -30 dB */
+#else
+    CHECK(AA_SPK_STAGE_CEILING_DVC == TAS2770_DVC_LOCK_FLOOR && AA_SPK_STAGE_ID == 0u);
+#endif
+    CHECK(AA_SPK_STAGE_GAIN_CAP_STEP == 10u && g_aa_machines[0]->amps.amp_gain_cap_step == AA_SPK_STAGE_GAIN_CAP_STEP);
 }
 
 static void TestListIsThePlans(void)
@@ -96,8 +170,15 @@ static void TestListIsThePlans(void)
             CHECK(hits == 1); /* every op on the list, once */
         }
     }
-    for (r = 0; r < count; r++)
+    for (r = 0; r < count; r++) {
         CHECK(used[r] > 0); /* nothing on the list that no plan uses */
+        /* F4: MODIFY only where the reset default is not in the reference; never volume, gain, power */
+        if (list[r].kind == AA_OP_MODIFY)
+            CHECK(list[r].reg != TAS2770_REG_PWR_CTRL && list[r].reg != TAS2770_REG_PLAY_CFG0 &&
+                  list[r].reg != TAS2770_REG_PLAY_CFG2 && (list[r].keep & list[r].mask) == 0);
+        else
+            CHECK(list[r].mask == 0xffu && list[r].keep == 0);
+    }
 }
 
 static void TestPlansPass(void)
@@ -108,11 +189,12 @@ static void TestPlansPass(void)
     unsigned n, p;
 
     Prepared(&ss);
+    BusReset();
     n = AllPlans(&ss, plans, 32);
     /* in plan order per amp: init, ACTIVE (refused: no volume yet), MUTE, SHUTDOWN, DVC floor */
     for (p = 0; p < n; p++) {
         int r = SsAmpGate(&ss, &plans[p], &out);
-        CHECK(SsAmpExecute(&ss, &g_ack, &plans[p]) == (r ? SS_AMP_REFUSED : SS_AMP_OK));
+        CHECK(SsAmpExecute(&ss, &g_bus, &plans[p]) == (r ? SS_AMP_REFUSED : SS_AMP_OK));
         if (p % 5u == 1u) {
             CHECK(r == -1 && out.count == 0);
         } else {
@@ -121,7 +203,8 @@ static void TestPlansPass(void)
         }
     }
     CHECK(ss.gate.refused[AG_R_ACTIVE] == 4u && ss.gate.clamped == 0);
-    /* the volume transfer completed on the bus: ACTIVE passes for both */
+    CHECK(g_b.first_write_after_delay && g_b.delays >= 4u); /* F6: delay before the first transfer */
+    /* the gain and volume transfers completed on the bus: ACTIVE passes for both */
     CHECK(SsAmpGate(&ss, &plans[1], &out) == 0 && SsAmpGate(&ss, &plans[6], &out) == 0);
 }
 
@@ -134,32 +217,55 @@ static void TestRefusals(void)
     const struct ag_rule *list = AgWriteList(&count);
 
     AgInit(&g, 2);
-    /* every register, written with 0: only PAGE, BOOK and TDM_CFG3 (slot 0) pass, PLAY_CFG2 is
-     * raised to the floor, SW_RST needs its reset bit, everything else is not on the list */
+    /* F6: nothing before the power-up delay; a short delay does not count */
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    o = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US - 1u);
+    AgDone(&g, &o, 1);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.refused[AG_R_POWERUP] == 2u);
+    Powered(&g);
+    /* every register, written with 0 as a whole byte */
     for (reg = 0; reg < 0x100u; reg++) {
         int listed = 0, res;
         for (r = 0; r < count; r++)
             listed |= list[r].reg == reg && list[r].kind == AA_OP_WRITE && list[r].mask == 0xffu;
         o = Op(AA_OP_WRITE, 0, reg, 0xffu, 0);
         res = AgOp(&g, &lim, &o);
-        if (reg == TAS2770_REG_PAGE || reg == TAS2770_REG_BOOK || reg == TAS2770_REG_TDM_CFG3)
+        if (reg == TAS2770_REG_PAGE || reg == TAS2770_REG_BOOK || reg == TAS2770_REG_TDM_CFG3 ||
+            reg == TAS2770_REG_PLAY_CFG0)
             CHECK(res == 0 && listed);
         else if (reg == TAS2770_REG_PLAY_CFG2)
             CHECK(res == 1 && o.value == TAS2770_DVC_LOCK_FLOOR && listed);
-        else if (reg == TAS2770_REG_SW_RST)
+        else if (reg == TAS2770_REG_PWR_CTRL) /* 0 = ACTIVE: no gain/volume written */
+            CHECK(res == -1 && listed && g.last_refused >> 24 == AG_R_ACTIVE);
+        else if (reg == TAS2770_REG_SW_RST || reg == TAS2770_REG_TDM_CFG1 || reg == TAS2770_REG_TDM_CFG2)
             CHECK(res == -1 && listed && g.last_refused >> 24 == AG_R_VALUE);
         else
             CHECK(res == -1 && !listed && g.last_refused >> 24 == AG_R_NOT_LISTED);
     }
-    /* wrong kind or mask for a listed register */
-    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_SHUTDOWN);
+    /* M3b: PAGE and BOOK only 0 */
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 1u);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
+    o = Op(AA_OP_WRITE, 1, TAS2770_REG_BOOK, 0xffu, 0x8cu);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
+    /* F4: no MODIFY of power, gain or volume (whole bytes only) */
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, TAS2770_PWR_CTRL_SHUTDOWN);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_NOT_LISTED);
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x0fu, TAS2770_PWR_CTRL_SHUTDOWN);
+    CHECK(AgOp(&g, &lim, &o) == -1);
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PLAY_CFG0, 0x1fu, 1u);
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PLAY_CFG2, 0xffu, 0xc8u);
     CHECK(AgOp(&g, &lim, &o) == -1);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 1u);
-    CHECK(AgOp(&g, &lim, &o) == -1);
     /* values outside the rule */
-    o = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 0x00u);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, 0x03u); /* reserved mode */
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, 0x0eu); /* sense powered down */
+    CHECK(AgOp(&g, &lim, &o) == -1);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, 0x12u); /* bits 7:4 */
+    CHECK(AgOp(&g, &lim, &o) == -1);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 0x23u); /* bits 7:5 */
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
     o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG0, 0x2fu, 0x07u);
     CHECK(AgOp(&g, &lim, &o) == -1);
@@ -173,17 +279,9 @@ static void TestRefusals(void)
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG6, 0x7fu, 0x47u);
     CHECK(AgOp(&g, &lim, &o) == 0);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PLAY_CFG0, 0x1fu, 0x23u); /* bits outside the mask */
-    CHECK(AgOp(&g, &lim, &o) == -1);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, 0x03u); /* reserved mode */
-    CHECK(AgOp(&g, &lim, &o) == -1);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x0fu, 0x00u); /* ACTIVE through the bring-up rule */
-    CHECK(AgOp(&g, &lim, &o) == -1);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x0fu, 0x0eu); /* sense powered down */
-    CHECK(AgOp(&g, &lim, &o) == -1);
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, 0xcau); /* beyond max attenuation */
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
-    /* units, reads, other blocks, delays */
+    /* units, other blocks, delays */
     o = Op(AA_OP_WRITE, 2, TAS2770_REG_PAGE, 0xffu, 0);
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_UNIT);
     o = Op(AA_OP_EXPECT_CLEAR, 0, TAS2770_REG_LAT_INT0, 0xffu, 0);
@@ -195,110 +293,169 @@ static void TestRefusals(void)
     CHECK(AgOp(&g, &lim, &o) == 0);
     o = Op(AA_OP_DELAY_US, 0, 0, 0, AG_MAX_DELAY_US + 1u);
     CHECK(AgOp(&g, &lim, &o) == -1);
-    CHECK(g.refused[AG_R_NOT_LISTED] > 200u && g.refused[AG_R_VALUE] >= 8u && g.refused[AG_R_UNIT] == 1u &&
-          g.refused[AG_R_OP] == 3u);
+    /* listed reads only */
+    CHECK(AgRead(&g, 0, TAS2770_REG_PLAY_CFG2) == 0 && AgRead(&g, 1, TAS2770_REG_PAGE) == 0 &&
+          AgRead(&g, 0, TAS2770_REG_PWR_CTRL) == 0 && AgRead(&g, 1, TAS2770_REG_LAT_INT0) == 0);
+    CHECK(AgRead(&g, 0, 0x44u) == -1 && AgRead(&g, 2, TAS2770_REG_PAGE) == -1);
 }
 
 static void TestClamp(void)
 {
     struct ag_gate g;
-    struct ag_limits lim = {0x20u, 4u};
+    struct ag_limits lim = {0x20u, 20u};
     struct aa_op o;
+    const uint32_t ceil = AA_SPK_STAGE_CEILING_DVC;
+    uint32_t v;
 
     AgInit(&g, 2);
-    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG2, 0xffu, 0x10u);
-    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == 0x20u && g.clamped == 1);
-    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG2, 0xffu, 0x00u); /* 0 dB */
-    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == 0x20u);
-    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG2, 0xffu, 0x30u);
-    CHECK(AgOp(&g, &lim, &o) == 0 && o.value == 0x30u);
-    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_MAX_ATTEN);
-    CHECK(AgOp(&g, &lim, &o) == 0);
-    o = Op(AA_OP_MODIFY, 1, TAS2770_REG_PLAY_CFG0, 0x1fu, 0x0au);
+    Powered(&g);
+    /* D8: the volume floor is max(limit passed in, stage ceiling), whatever the limit says */
+    for (v = 0; v <= TAS2770_DVC_MAX_ATTEN; v++) {
+        uint32_t want = Max3(v, lim.dvc_min, ceil);
+        int res;
+        o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG2, 0xffu, v);
+        res = AgOp(&g, &lim, &o);
+        CHECK(o.value == want && res == (want != v ? 1 : 0));
+    }
+    lim.dvc_min = 0; /* a protection limit at 0 dB (cool, mis-mapped sense, F1): the ceiling still holds */
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, 0x00u);
+    CHECK(AgOp(&g, &lim, &o) == (ceil ? 1 : 0) && o.value == ceil);
+    /* gain: min(limit, stage cap 10) */
+    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG0, 0xffu, 0x14u);
+    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == AA_SPK_STAGE_GAIN_CAP_STEP);
+    lim.gain_max = 4u;
+    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG0, 0xffu, 0x0au);
     CHECK(AgOp(&g, &lim, &o) == 1 && o.value == 4u);
-    o = Op(AA_OP_MODIFY, 1, TAS2770_REG_PLAY_CFG0, 0x1fu, 0x03u);
+    o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG0, 0xffu, 0x03u);
     CHECK(AgOp(&g, &lim, &o) == 0 && o.value == 3u);
-    /* a limit at the floor: every volume write ends at the floor or more attenuation */
-    lim.dvc_min = TAS2770_DVC_LOCK_FLOOR;
-    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, 0x40u);
-    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == TAS2770_DVC_LOCK_FLOOR);
 }
 
-static void TestActiveNeedsVolume(void)
+static void TestActiveNeedsGainAndVolume(void)
 {
     struct ag_gate g;
-    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 4u};
-    struct aa_op act = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, TAS2770_PWR_CTRL_ACTIVE);
+    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 10u};
+    struct aa_op act = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_ACTIVE);
     struct aa_op dvc = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
+    struct aa_op gain = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 10u);
     struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
     struct aa_op o;
 
     AgInit(&g, 2);
+    Powered(&g);
     o = act;
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_ACTIVE);
     o = dvc;
     CHECK(AgOp(&g, &lim, &o) == 0);
-    o = act;
-    CHECK(AgOp(&g, &lim, &o) == -1); /* passing the gate is not a completed transfer */
     AgDone(&g, &dvc, 1);
     o = act;
-    CHECK(AgOp(&g, &lim, &o) == 0);
-    o = act;
-    o.unit = 1; /* the other amp's volume was not written */
-    CHECK(AgOp(&g, &lim, &o) == -1);
-    o = rst;
-    CHECK(AgOp(&g, &lim, &o) == 0);
-    AgDone(&g, &rst, 1);
+    CHECK(AgOp(&g, &lim, &o) == -1); /* volume without gain: the reset gain 19 dBV is above the cap */
+    AgDone(&g, &gain, 0);            /* an unacknowledged gain write does not count */
     o = act;
     CHECK(AgOp(&g, &lim, &o) == -1);
-    o = dvc;
+    AgDone(&g, &gain, 1);
+    o = act;
     CHECK(AgOp(&g, &lim, &o) == 0);
+    o = act;
+    o.unit = 1; /* the other amp's registers were not written */
+    CHECK(AgOp(&g, &lim, &o) == -1);
+    AgDone(&g, &rst, 0); /* an attempted reset (even unacknowledged) clears both */
+    o = act;
+    CHECK(AgOp(&g, &lim, &o) == -1);
     AgDone(&g, &dvc, 1);
-    AgPowerLost(&g);
+    AgDone(&g, &gain, 1);
+    AgPowerLost(&g); /* SDZ low: both cleared, the power-up delay due again */
+    CHECK(!g.dvc_written[0] && !g.gain_written[0] && g.powerup_due);
     o = act;
-    CHECK(AgOp(&g, &lim, &o) == -1);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    Powered(&g);
     /* MUTE and SHUTDOWN never need it */
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, TAS2770_PWR_CTRL_SHUTDOWN);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_SHUTDOWN);
     CHECK(AgOp(&g, &lim, &o) == 0);
-    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, TAS2770_PWR_CTRL_MUTE);
+    o = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_MUTE);
     CHECK(AgOp(&g, &lim, &o) == 0);
 }
 
 static void TestPlanAllOrNothing(void)
 {
     struct ag_gate g;
-    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 4u};
+    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 10u};
     struct aa_plan in, out;
 
     AgInit(&g, 2);
-    in.count = 3;
-    in.ops[0] = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
-    in.ops[1] = Op(AA_OP_MODIFY, 0, TAS2770_REG_PWR_CTRL, 0x03u, TAS2770_PWR_CTRL_ACTIVE);
-    in.ops[2] = Op(AA_OP_WRITE, 0, 0x44u, 0xffu, 0); /* not listed */
+    Powered(&g);
+    in.count = 4;
+    in.ops[0] = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 10u);
+    in.ops[1] = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
+    in.ops[2] = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_ACTIVE);
+    in.ops[3] = Op(AA_OP_WRITE, 0, 0x44u, 0xffu, 0); /* not listed */
     out.count = 7;
     CHECK(AgPlan(&g, &lim, &in, &out) == -1 && out.count == 0 && g.refused_plans == 1);
-    CHECK(!g.dvc_written[0]); /* nothing of a refused plan counts as written */
-    in.count = 2;
-    in.ops[0].value = 0x05u; /* raised to the floor */
-    CHECK(AgPlan(&g, &lim, &in, &out) == 0 && out.count == 2 && out.ops[0].value == TAS2770_DVC_LOCK_FLOOR &&
+    CHECK(!g.dvc_written[0] && !g.gain_written[0]); /* nothing of a refused plan counts as written */
+    in.count = 3;
+    in.ops[1].value = 0x05u; /* raised to the floor */
+    CHECK(AgPlan(&g, &lim, &in, &out) == 0 && out.count == 3 && out.ops[1].value == TAS2770_DVC_LOCK_FLOOR &&
           g.clamped == 1);
-    /* passing the gate is not "written": only a completed transfer is (architect 2026-11-19) */
-    CHECK(!g.dvc_written[0]);
-    AgDone(&g, &out.ops[0], 0); /* NAK / no acknowledge */
-    CHECK(!g.dvc_written[0] && g.io_failed == 1);
-    AgDone(&g, &out.ops[0], 1);
-    CHECK(g.dvc_written[0]);
-    AgDone(&g, &out.ops[0], 0); /* a later failed volume write: the register is unknown again */
-    CHECK(!g.dvc_written[0]);
-    AgDone(&g, &out.ops[0], 1);
-    {
-        struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
-        AgDone(&g, &rst, 0); /* even an unacknowledged reset may have reset the part */
-        CHECK(!g.dvc_written[0]);
-    }
+    /* passing the gate is not "written": only a completed transfer is */
+    CHECK(!g.dvc_written[0] && !g.gain_written[0]);
     in.count = AA_PLAN_MAX_OPS + 1u;
     CHECK(AgPlan(&g, &lim, &in, &out) == -1 && out.count == 0);
     CHECK(AgPlan(&g, &lim, NULL, &out) == -1);
+}
+
+/* M12, F4: a MODIFY is a read, then the whole byte judged, then the write; a failed read writes
+ * nothing; the executor writes the gated copy, never the plan as asked (M14). */
+static void TestExecutor(void)
+{
+    static struct ss_ctx ss;
+    struct aa_plan plan;
+    uint32_t v, full;
+    struct aa_op m = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG4, 0x30u, 0x20u);
+
+    Prepared(&ss);
+    BusReset();
+    /* no transfer before the power-up delay: the init plan carries it first */
+    CHECK(SsAmpInitPlan(&ss, 0, &plan) == 0 && SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK);
+    CHECK(g_b.first_write_after_delay && g_b.delay_us_total >= AG_POWERUP_DELAY_US && !ss.gate.powerup_due);
+    /* M12: the MODIFY read fails -> nothing written, a failed transfer */
+    BusReset();
+    plan.count = 1;
+    plan.ops[0] = m;
+    g_b.fail_read = 1;
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_IO && g_b.n == 0 && ss.gate.io_failed == 1u);
+    /* a read-back byte: the field is the rule's, the kept bits come back unchanged */
+    BusReset();
+    g_b.regs[0][TAS2770_REG_TDM_CFG4] = 0xdfu;
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK && g_b.regs[0][TAS2770_REG_TDM_CFG4] == 0xefu);
+    CHECK(AgModify(&ss.gate, &m, 0x0fu, &full) == 0 && full == 0x2fu);
+    {
+        struct aa_op bad = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG0, 0x2fu, 0x06u);
+        /* TDM_CFG0 keeps bits 7:6,4 from the read; a byte with bits in the field is the rule's */
+        CHECK(AgModify(&ss.gate, &bad, 0xffu, &full) == 0 && full == 0xd6u);
+    }
+    /* M14: the executor writes the gated copy (raised to the ceiling), never the plan as asked */
+    BusReset();
+    CHECK(Tas2770PlanDvc(1, 0x00u, &plan) == 0);
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK);
+    v = g_b.regs[1][TAS2770_REG_PLAY_CFG2];
+    CHECK(v >= AA_SPK_STAGE_CEILING_DVC && v >= TAS2770_DVC_LOCK_FLOOR); /* LOCKED: the floor */
+    /* a refused plan never reaches the bus */
+    BusReset();
+    plan.count = 1;
+    plan.ops[0] = Op(AA_OP_WRITE, 0, 0x44u, 0xffu, 0);
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_REFUSED && g_b.n == 0);
+    /* listed reads through the supervisor; others never reach the bus */
+    BusReset();
+    g_b.regs[1][TAS2770_REG_PLAY_CFG2] = 0xc8u;
+    CHECK(SsAmpRead(&ss, &g_bus, 1, TAS2770_REG_PLAY_CFG2, &v) == SS_AMP_OK && v == 0xc8u && g_b.n == 1);
+    CHECK(SsAmpRead(&ss, &g_bus, 1, 0x44u, &v) == SS_AMP_REFUSED && g_b.n == 1);
+    g_b.fail_read = 1;
+    CHECK(SsAmpRead(&ss, &g_bus, 0, TAS2770_REG_PAGE, &v) == SS_AMP_IO);
+    CHECK(SsAmpRead(&ss, NULL, 0, TAS2770_REG_PAGE, &v) == SS_AMP_IO);
+    /* SDZ low: the power-up delay is due again */
+    AgPowerLost(&ss.gate);
+    BusReset();
+    CHECK(Tas2770PlanDvc(0, TAS2770_DVC_LOCK_FLOOR, &plan) == 0);
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_REFUSED && g_b.n == 0);
 }
 
 static void TestSupervisorLimits(void)
@@ -310,23 +467,29 @@ static void TestSupervisorLimits(void)
     uint32_t cap;
 
     Prepared(&ss);
+    Powered(&ss.gate);
     cap = Tas2770AmpGainReg(ss.prot.p->amp_gain_step, g_aa_machines[0]->amps.amp_gain_cap_step);
     lim = SsAmpLimits(&ss);
     CHECK(ss.prot.state == SP_STATE_LOCKED && lim.dvc_min == TAS2770_DVC_LOCK_FLOOR && lim.gain_max == cap);
-    /* PROTECTED with a group limit of -6 dB: the least attenuation is 12 steps */
+    /* PROTECTED with a group limit of -6 dB: the protection's least attenuation is 12 steps */
     ss.prot.state = SP_STATE_PROTECTED;
     ss.prot.group_gain_cdb = -600;
     lim = SsAmpLimits(&ss);
     CHECK(lim.dvc_min == 12u);
-    /* the model's open volume at 0 dB user level is exactly the limit: passes unclamped */
+    /* the model's open volume at 0 dB user level: the plan already carries max(limit, ceiling) */
     ss.user_gain_cdb = 0;
     a.kind = AA_SA_AMP_DVC;
     a.arg = 1;
-    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == 12u);
-    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == 12u && ss.gate.clamped == 0);
-    /* a register value louder than the limit is raised to it */
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(12u, AA_SPK_STAGE_CEILING_DVC, 0));
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == plan.ops[0].value && ss.gate.clamped == 0);
+    /* the limit event compares against the same ceiling-bounded value: no endless rewrites */
+    ss.model.dvc = AA_DVC_OPEN;
+    ss.held_dvc = plan.ops[0].value;
+    CHECK(SsLimitEvent(&ss).kind == SS_NO_EVENT);
+    /* a register value louder than both is raised */
     plan.ops[0].value = 2u;
-    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == 12u && ss.gate.clamped == 1);
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == Max3(12u, AA_SPK_STAGE_CEILING_DVC, 0) &&
+          ss.gate.clamped == 1);
     /* FAULT: only the floor */
     ss.prot.state = SP_STATE_FAULT;
     lim = SsAmpLimits(&ss);
@@ -340,17 +503,19 @@ static void TestSupervisorLimits(void)
 
 int main(void)
 {
+    TestStageCeiling();
     TestListIsThePlans();
     TestPlansPass();
     TestRefusals();
     TestClamp();
-    TestActiveNeedsVolume();
+    TestActiveNeedsGainAndVolume();
     TestPlanAllOrNothing();
+    TestExecutor();
     TestSupervisorLimits();
     if (g_fail) {
         fprintf(stderr, "speaker_amp_gate_test: %d failures\n", g_fail);
         return 1;
     }
-    printf("speaker_amp_gate_test: ok\n");
+    printf("speaker_amp_gate_test: ok (ceiling 0x%02x)\n", (unsigned)AA_SPK_STAGE_CEILING_DVC);
     return 0;
 }

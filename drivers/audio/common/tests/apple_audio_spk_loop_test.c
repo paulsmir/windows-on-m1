@@ -114,7 +114,10 @@ static int BusWrite(void *ctx, uint32_t a, uint32_t reg, uint32_t value)
     g_bus_left--;
     if (reg == TAS2770_REG_PLAY_CFG2) {
         uint32_t allowed = SpAmpDvcReg(&s->ss.prot, s->ss.amp, s->ss.user_gain_cdb);
+        if (allowed != 0xffffffffu && allowed < AA_SPK_STAGE_CEILING_DVC)
+            allowed = AA_SPK_STAGE_CEILING_DVC; /* D8: the stage ceiling bounds the model's value */
         CHECK(value == allowed || value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB)); /* H3 */
+        CHECK(value >= AA_SPK_STAGE_CEILING_DVC); /* D8: never louder than the build's stage */
         s->dvc[a] = value;
         s->written[a] = 1;
     } else if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
@@ -514,13 +517,17 @@ int main(void)
     Run(0x13198a2e03707344ull, 200000ul, 10u, 20u, 30u, 20u, &opens, &limits, 0);
     Run(0xa4093822299f31d0ull, 200000ul, 0u, 0u, 50u, 40u, &opens, &limits, 0);
     Run(0x5be0cd19137e2179ull, 200000ul, 0u, 0u, 0u, 40u, &opens, &limits, 0); /* the legacy seed, proposed page */
+#ifdef AA_SPK_STAGE_TEST_UNCAPPED
     CHECK(opens > 1000ul && limits > 100ul); /* H5: the volume opens and graded limiting reaches the amps */
+#else
+    CHECK(opens > 1000ul); /* the model still opens; the amps stay at the stage ceiling (checked per write) */
+#endif
     CHECK(g_gated > 10000ul);                /* 4.8: the amp plans went through the gate */
 
     if (g_fail) {
         fprintf(stderr, "apple_audio_spk_loop_test: %d failure(s)\n", g_fail);
         return 1;
     }
-    printf("apple_audio_spk_loop_test: ok\n");
+    printf("apple_audio_spk_loop_test: ok (stage ceiling 0x%02x)\n", (unsigned)AA_SPK_STAGE_CEILING_DVC);
     return 0;
 }

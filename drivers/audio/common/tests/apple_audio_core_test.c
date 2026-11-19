@@ -1060,8 +1060,15 @@ static void TestSpeakerPath(void)
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG5)) && op->value == 0x42u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG6)) && op->value == 0x40u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG0)) && op->value == 10u);
-    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG1)) && op->value == 0x03u && op->mask == 0x3fu);
-    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG2)) && op->value == 0x1eu);
+    /* D8 / F4: full-byte WRITEs where the reset default is known (Linux tas2770 reg_defaults: PWR_CTRL 0x0e,
+     * PLAY_CFG0 0x10, TDM_CFG1 0x02, TDM_CFG2 0x0a): no read-back byte is written unjudged */
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG1)) && op->value == 0x03u && op->mask == 0xffu && op->kind == AA_OP_WRITE);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG2)) && op->value == 0x1eu && op->mask == 0xffu && op->kind == AA_OP_WRITE);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PLAY_CFG0)) && op->mask == 0xffu && op->kind == AA_OP_WRITE);
+    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_PWR_CTRL)) && op->mask == 0xffu && op->kind == AA_OP_WRITE &&
+          op->value == TAS2770_PWR_CTRL_SHUTDOWN); /* sense powered: bits 3:2 clear */
+    /* F6: 2 ms after SDZ high before the first transfer (Linux tas2770: 1-2 ms) */
+    CHECK(plan.count > 1 && plan.ops[0].kind == AA_OP_DELAY_US && plan.ops[0].value >= 2000u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG0)) && op->value == 0x06u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG4)) && op->mask == 0x30u && op->value == 0x20u);
     for (i = 0; i < plan.count; i++)
@@ -1089,7 +1096,7 @@ static void TestSpeakerPath(void)
     CHECK(plan.ops[0].offset == TAS2770_REG_PLAY_CFG2 && plan.ops[0].value == 0xc8u && plan.ops[1].unit == 1);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 0xc8u);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_ACTIVE, 0), &plan) == 0 && plan.count == 2 &&
-          plan.ops[0].value == TAS2770_PWR_CTRL_ACTIVE);
+          plan.ops[0].value == TAS2770_PWR_CTRL_ACTIVE && plan.ops[0].kind == AA_OP_WRITE && plan.ops[0].mask == 0xffu);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_SHUTDOWN, 0), &plan) == 0 && plan.ops[1].value == TAS2770_PWR_CTRL_SHUTDOWN);
     CHECK(SsAmpPlan(&ss, Act(AA_SA_SDZ_LOW, 0), &plan) != 0); /* not an amp action */
     CHECK(SsLeaseMs(&ss, Act(AA_SA_SDZ_RENEW, 3), ss.time_base) == 150u &&
