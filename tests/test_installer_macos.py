@@ -115,7 +115,7 @@ class ManifestTests(unittest.TestCase):
         groups = inst.load_manifest()["groups"]
         on = {n for n, g in groups.items() if g["validation"]["default"] == "on"}
         self.assertEqual(on, set(inst.BUNDLE_GROUPS))
-        for name in ("driver_applebcmwlan", "driver_applebcmbt", "driver_appleaudio", "driver_appleisp"):
+        for name in ("driver_applebcmwlan", "driver_applebcmbt", "driver_appleisp"):
             self.assertEqual(groups[name]["validation"], {**groups[name]["validation"], "state": "not_validated", "default": "off"})
 
     def test_unvalidated_group_cannot_be_default_on(self):
@@ -154,7 +154,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_superseded_entries_are_refused(self):
         def version(group, ver):
-            return lambda d: d["groups"][group].__setitem__("version", ver)
+            def mutate(d):
+                d["groups"][group]["version"] = ver
+                if d["groups"][group].get("registry"):
+                    d["groups"][group]["registry"]["version"] = ver
+            return mutate
         self._refused(version("driver_appleaudio", "0.1.9.0"))
         self._refused(version("driver_applesmc_0108", "0.1.0.5"))
         self._refused(version("driver_applesmc_0108", "0.1.0.6"))
@@ -189,10 +193,9 @@ class ManifestTests(unittest.TestCase):
 
     def test_current_optional_set(self):
         g = inst.load_manifest()["groups"]
-        expect = {"driver_applebcmwlan": "0.1.44.0", "driver_applebcmbt": "0.0.12.0", "driver_appleaudio": "0.1.10.0",
-                  "driver_applebcmbt_0013": "0.0.13.0",
+        expect = {"driver_applebcmwlan": "0.1.70.0", "driver_applebcmbt": "0.0.20.0",
                   "driver_applesmc_0104": "0.1.0.4", "driver_applesmc_0108": "0.1.0.8",
-                  "driver_appleisp": "fccc1c07", "driver_applekbdbacklight_next": "11.32.13.372",
+                  "driver_appleisp": "none", "driver_applekbdbacklight_next": "11.32.13.372",
                   "driver_appleinput_next": "11.32.20.182"}
         for name, version in expect.items():
             self.assertEqual(g[name]["version"], version, name)
@@ -200,8 +203,12 @@ class ManifestTests(unittest.TestCase):
                              ("not_validated", "off"), name)
         self.assertEqual(g["driver_appleisp"]["status"], "missing")
         self.assertNotIn("driver_applesmc_0107", g)
-        self.assertEqual(g["driver_applebcmbt"]["validation"]["experiments"], ["EXP2611", "EXP2612", "EXP2613"])
-        self.assertIn("pairing candidate", g["driver_applebcmbt_0013"]["validation"]["note"])
+        self.assertEqual(g["driver_applebcmwlan"]["validation"]["experiments"], ["EXP2767", "EXP2771"])
+        self.assertEqual(g["driver_applebcmbt"]["validation"]["experiments"], ["EXP2738", "EXP2750"])
+        audio = g["driver_appleaudio"]
+        self.assertEqual((audio["version"], audio["validation"]["state"], audio["validation"]["default"]),
+                         ("0.1.12.15", "validated", "off"))
+        self.assertEqual(audio["registry"]["version"], "0.1.12.15")
         m1n1 = g["firmware_m1n1_integration_off"]["validation"]
         self.assertEqual((m1n1["state"], m1n1["default"], m1n1["experiments"]), ("validated", "off", ["EXP2612"]))
         self.assertIn("regression only, inert", m1n1["note"])
@@ -210,6 +217,51 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(mu["note"], "EXP2613 inconclusive: hang at ordered restart, repeat needed")
         for name in ("firmware_m1n1_integration_off", "firmware_mu_muint001"):
             self.assertNotIn(name, inst.BUNDLE_GROUPS)
+
+    def test_registry_schemas_normalize(self):
+        audio = inst.normalize_registry({"packages": {"0.1.12.15": {"sys_sha256": "a" * 64, "handoff": "d"}}})
+        cam = inst.normalize_registry({"schema": 1, "packages": [{"version": "0.9.1.3", "sys_sha256": "b" * 64,
+                                                                   "artifact": "e"}]})
+        self.assertEqual(audio["0.1.12.15"]["version"], "0.1.12.15")
+        self.assertEqual(cam["0.9.1.3"]["artifact"], "e")
+        with self.assertRaises(inst.InstallerError):
+            inst.normalize_registry({"nothing": 1})
+
+    def test_registry_group_resolves_through_the_line_registry(self):
+        manifest = inst.load_manifest()
+        group = manifest["groups"]["driver_appleaudio"]
+        try:
+            record = inst.registry_record(group)
+        except inst.InstallerError:
+            self.skipTest("audio registry commit not in this clone")
+        self.assertEqual(record["sys_sha256"], next(f["sha256"] for f in group["files"] if f["path"].endswith(".sys")))
+        self.assertEqual(record["source_hash"], group["registry"]["source_hash"])
+        checks = inst.verify_groups(manifest, inst.default_artifact_root(), ["driver_appleaudio"])
+        self.assertTrue(all(str(c.path).find(record["directory"]) > 0 for c in checks))
+
+    def test_registry_mismatch_is_refused(self):
+        manifest = inst.load_manifest()
+        group = json.loads(json.dumps(manifest["groups"]["driver_appleaudio"]))
+        try:
+            inst.registry_record(group)
+        except inst.InstallerError:
+            self.skipTest("audio registry commit not in this clone")
+        group["files"][1]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(inst.InstallerError, "registry sys_sha256"):
+            inst.check_registry_group("driver_appleaudio", group)
+        group = json.loads(json.dumps(manifest["groups"]["driver_appleaudio"]))
+        group["registry"]["version"] = "9.9.9.9"
+        with self.assertRaisesRegex(inst.InstallerError, "no version 9.9.9.9"):
+            inst.registry_record(group)
+
+    def test_registry_block_is_validated_at_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(inst.MANIFEST_PATH.read_text())
+            data["groups"]["driver_appleaudio"]["registry"]["ref"] = "audio/fix-candidates"
+            path = Path(tmp) / "m.json"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(inst.InstallerError, "40-hex ref"):
+                inst.load_manifest(path)
 
     def test_missing_group_cannot_list_files(self):
         with tempfile.TemporaryDirectory() as tmp:

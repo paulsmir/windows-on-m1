@@ -542,3 +542,62 @@ Recovery are never modified.
 | ESP swapped to the working image | `sh j313-install.sh --execute --confirm RESTORE-ESP-<esp> restore-esp --esp <esp>` restores the backup taken by the first `stage-esp`. If the GPU misbehaves, the next boot comes up without it (one-shot arm). Remove it in Windows with `pnputil /delete-driver <oemNN.inf> /uninstall` |
 | Guided path (existing Asahi entry): `stage-esp` ran | `restore-esp` returns the stock Asahi stage 2 kept in `/var/backups/m1n1-windows/<esp>.boot.bin.original` |
 | Boot-start storage problem (0x7B) after an image change | Clear `Services\stornvme\StartOverride` and `Services\AppleAns\StartOverride`. The AnsStartOverrideGuard task does this at boot, or do it offline from WinPE on the stick. Or restore the previous ESP image |
+
+
+## 11. State on 2026-11-19: registries, launch contract v2, end-to-end dry run
+
+**Line package registries.** Two lines keep a registry of built packages with source hashes:
+- audio: `drivers/audio/windows/PACKAGES.json`, a dict keyed by version;
+- camera: `drivers/webcam/windows/PACKAGES.json`, a list of records.
+
+No other line had one on 2026-11-19, checked across all 551 local refs. A manifest group can
+name a registry instead of a hand-copied path:
+`"registry": {"ref": <40-hex line commit>, "path": ..., "version": ..., "checkout": ..., "source_hash": ...}`.
+The bundle tool then:
+1. reads the record from the git object `ref:path` (read-only; the line's working tree is
+   never used);
+2. takes the artifact directory from the record;
+3. refuses when the record's `sys_sha256` differs from the pinned `.sys`, or its
+   `source_hash` from the pinned one;
+4. still hash-checks every file.
+
+AppleAudio 0.1.12.15 is the first registry-backed group. Lines without a registry stay pinned
+by path and hash until they publish one. Tests cover both schemas, a version absent from the
+registry, a `.sys` mismatch, and a non-commit ref.
+
+**Launch contract v2.** On 2026-11-18/19 the bench moved to launch contract v2 (EXP2751,
+EXP2753 and EXP2755 PASS):
+- run_uefi.py delegates to `tools/launch_contract.py`;
+- the proxy client is 81c450e2;
+- contract records are 3480 bytes (v1) or 5784 bytes (v2).
+
+The installer's own path is standalone and never runs the launcher or the proxy client. The
+contract therefore matters only for which image may fill `boot_working_profile`: one built from
+an m1n1 that implements v2, checked against a v2 capture. The 2026-11-17 candidate ef1f9698
+predates v2, so the group stays `missing`. The GPU package's equality check on contract v2 has
+not run yet. That does not change the installer, which stages the GPU only under a
+working-profile image, but it is one more reason that image does not exist yet.
+
+**What the end-to-end dry run covers.** Every user-facing command and both bootstrap paths
+run against fake macOS commands. The checks:
+- the whole file tree is unchanged afterwards;
+- there is no network call;
+- no disk, USB, sudo, boot-policy, NVRAM, newfs, dd or asr tool is called;
+- the plan is printed.
+
+It also covers the decision logic: J313 identity, the Asahi layout, refusals, tokens, the
+WIM index, Microsoft's hash table, and the Asahi OS-entry package that the real `zipfile`
+and `json` modules read.
+
+**What it cannot cover.**
+- Real `diskutil` output on a post-Asahi J313 (H1).
+- Asahi accepting our OS entry, the partitions it creates, and its firmware choice
+  (H11–H13).
+- The 1TR step.
+- Mu booting the stick (H14), and WinPE running RunSynchronous and `deploy.cmd` (H4).
+- bcdboot and testsigning on this machine (H5).
+- SetupComplete and `firstboot.ps1` on a fresh Windows (H6).
+- Microsoft's link call from a scripted session (H10).
+- Any working-profile boot (H7).
+
+These need the run sheet on a spare J313 (`RUNSHEET-FIRST-INSTALL.md`).

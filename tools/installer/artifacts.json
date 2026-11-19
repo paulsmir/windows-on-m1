@@ -70,12 +70,12 @@
       "hardware_validation": "none for standalone",
       "blocker": "m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/CPPC capacity scale/expanded-RAM/AGX power-broker/two-layer scanout configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py) and the bench pair m1n1 6a9c2435 + Mu MUCPC001 is launched assisted only. See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.",
       "files": [],
-      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot.",
+      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot. Since 2026-11-19 the standing profile runs launch contract v2 (bench launcher/proxy client 81c450e2, contract records v1 3480 / v2 5784 bytes, tools/launch_contract.py at 2d29f39ce): an image pinned here must come from an m1n1 that implements contract v2 (publish + size-0 probe) and be checked against a v2 capture; the 2026-11-17 candidate ef1f9698 predates v2.",
       "validation": {
         "state": "not_validated",
         "experiments": [],
         "default": "off",
-        "note": "candidate dist/working of the m1n1 standalone line (boot.bin 37309f5c..., MANIFEST 595e3254...); stays 'missing' here until run SA-1 is CONFIRMED"
+        "note": "candidate dist/working of the m1n1 standalone line (boot.bin 37309f5c...) predates launch contract v2; stays 'missing' until a v2 image passes SA-1"
       },
       "component": "boot.bin working profile",
       "version": "ef1f9698 candidate"
@@ -371,97 +371,109 @@
     },
     "driver_applebcmwlan": {
       "component": "AppleBcmWlan",
-      "version": "0.1.44.0",
+      "version": "0.1.70.0",
       "status": "available",
-      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx), diagnostic line. Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "AppleBcmWlan 0.1.44.0, experiment dir BCMWLAN-W544-9627b184d-signed (signed 35F48BAE)",
-      "hardware_validation": "not a finished driver: TX stall after an associated off-channel scan is open; earlier packages ran no-connect steps EXP2588-2592/2600/2603-2606; needs the Wi-Fi m1n1 + Mu (launch-wifi pair), not part of the bench standard",
+      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx). Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleBcmWlan 0.1.70.0, commit 2216e623cf87 (wifi/merged-0153), experiment dir BCMWLAN-W570-2216e623c-signed; the Wi-Fi line keeps no PACKAGES.json registry yet",
+      "hardware_validation": "on the bench: EXP2767 installed, EXP2771 L1-a/L1-b/L1-d PASS on standing contract v2; acceptance soak pending; link-quality indication still 0; needs the Wi-Fi m1n1 + Mu",
       "validation": {
         "state": "not_validated",
-        "experiments": [],
+        "experiments": [
+          "EXP2767",
+          "EXP2771"
+        ],
         "default": "off",
-        "note": "diagnostic line; keep out of any default (architect 2026-11-17)"
+        "note": "acceptance soak pending"
       },
       "files": [
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W544-9627b184d-signed/AppleBcmWlan.inf",
-          "sha256": "d51043a7be45b1a3ece6a6a4a103beff153931a9e4667e4d9667c1ac57a6977d"
+          "path": ".local/experiments/BCMWLAN-W570-2216e623c-signed/AppleBcmWlan.inf",
+          "sha256": "317538a1c8cdd10dd97a52a3c5eed8b025a7b7b7ce4e62b1c019abf58dd0d1f5"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W544-9627b184d-signed/AppleBcmWlan.sys",
-          "sha256": "8f41604dbee4fb0b27e5ce67ee06e0e63db1e8adcc18bf0f8ee081eb2fda9f01"
+          "path": ".local/experiments/BCMWLAN-W570-2216e623c-signed/AppleBcmWlan.sys",
+          "sha256": "dc29b06042bfaf0191c65125df0b4ad69538937bc4879bb86225abd5bda6f546"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W544-9627b184d-signed/applebcmwlan.cat",
-          "sha256": "c7eb6056af2824b054d098fe5fd79954bae2bc00223d901e7f91d932a9faead6"
+          "path": ".local/experiments/BCMWLAN-W570-2216e623c-signed/applebcmwlan.cat",
+          "sha256": "40fcc9d452b51247021864173921b317cc4cd1588da1132042e30be962694b49"
         }
       ]
     },
     "driver_applebcmbt": {
       "component": "AppleBcmBt",
-      "version": "0.0.12.0",
+      "version": "0.0.20.0",
       "status": "available",
-      "purpose": "Bluetooth BCM4378 fn1. Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "AppleBcmBt 0.0.12.0, commit f18d875a81db, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8 (UNSIGNED as built; the bench signs with 35F48BAE)",
-      "hardware_validation": "tier-1 PASS EXP2611-2613 only; pairing (B7) not run; needs the Wi-Fi Mu",
+      "purpose": "Bluetooth BCM4378 fn1 (tier 4). Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleBcmBt 0.0.20.0, commit 9ccab2936891, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.20.0-9ccab2936; the Bluetooth line keeps no PACKAGES.json registry yet",
+      "hardware_validation": "on the bench at tier 4 (mouse across a Wi-Fi stop/start EXP2738; soak EXP2750 ended as a planned stop); acceptance soak pending; needs the Wi-Fi Mu",
       "validation": {
         "state": "not_validated",
         "experiments": [
-          "EXP2611",
-          "EXP2612",
-          "EXP2613"
+          "EXP2738",
+          "EXP2750"
         ],
         "default": "off",
-        "note": "tier-1 receipts only; unsigned; 0.0.13.0 is the pairing candidate"
+        "note": "acceptance soak pending"
       },
       "files": [
         {
           "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8/AppleBcmBt.inf",
-          "sha256": "1eb2c45dc90b0fd42ba39f6cc44a5825af4416899babafe2d63a94be988fa6d1"
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.20.0-9ccab2936/AppleBcmBt.inf",
+          "sha256": "79a53287b380ea1e762aa5aba373c361f198f077318af7a32d53f69df16d58c5"
         },
         {
           "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8/AppleBcmBt.sys",
-          "sha256": "1570296ef032d3861be37b69d5e10693c25e54cf6674e58769023c36fab932d2"
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.20.0-9ccab2936/AppleBcmBt.sys",
+          "sha256": "633c5717371289258a81153c4a22e680ada3fb978f4a6d6d807c8731c2a68a83"
         },
         {
           "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.12.0-f18d875a8/applebcmbt.cat",
-          "sha256": "ad8a11d9fdbad9d91a6a24eacaec2e7d45e1a72b5e3f9cc0a1ad0b2988634082"
+          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.20.0-9ccab2936/applebcmbt.cat",
+          "sha256": "02ab300b8f38295dcb9019a50400f7657a2894821692d8412d4fe9885277563c"
         }
       ]
     },
     "driver_appleaudio": {
       "component": "AppleAudio",
-      "version": "0.1.10.0",
+      "version": "0.1.12.15",
       "status": "available",
-      "purpose": "Audio (ACX). Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "AppleAudio 0.1.10.0, package 18619654 in the audio line's worktree (driver-audio-63dee2)",
-      "hardware_validation": "none (never run on hardware); needs the audio m1n1 route (GSIV 963/964) and Mu MUAUD003",
+      "purpose": "Audio (ACX): headphones in use on the bench; speakers not ready. Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleAudio 0.1.12.15 from the audio line's package registry (drivers/audio/windows/PACKAGES.json at db98e860f7b9, commit 8d360d0a19d7, source_hash 1e99b560...)",
+      "hardware_validation": "EXP2768 (0.1.12.15 with MUAUDSPK001, headphones playing, speaker SDZ release B3); headphone regressions EXP2756/2757/2760 on 0.1.12.11-0.1.12.12",
       "validation": {
-        "state": "not_validated",
-        "experiments": [],
-        "default": "off"
+        "state": "validated",
+        "experiments": [
+          "EXP2768"
+        ],
+        "default": "off",
+        "note": "headphones only; needs the audio m1n1 guard image and MUAUDSPK001/MUAUD004, which the installer's images do not carry"
+      },
+      "registry": {
+        "ref": "db98e860f7b9aeac764227f7cf499871b9c4f791",
+        "path": "drivers/audio/windows/PACKAGES.json",
+        "version": "0.1.12.15",
+        "checkout": ".claude/worktrees/driver-audio-63dee2",
+        "source_hash": "1e99b56085c1d5f62feaaede5e195d22301a68b20664cc2373acdda8d304049a"
       },
       "files": [
         {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-18619654/AppleAudio.inf",
-          "sha256": "d31db60ba45e13a00e4bd24e9aad623569d56e49646f63badaea0957a16f12ee"
+          "root": "registry",
+          "path": "AppleAudio.inf",
+          "sha256": "b10c05de134821a4a6cfa094f4974f282e17aa4b1b17e524827a6a231d27674a"
         },
         {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-18619654/AppleAudio.sys",
-          "sha256": "3de1c9d2062222faa36dbdf4163f7576fec33415dedbf0e15572ddb98c1e06a3"
+          "root": "registry",
+          "path": "AppleAudio.sys",
+          "sha256": "c1777ab4b547f8fd08100cd2d8af9bd4c87ebd32274266d1e072a046906206b7"
         },
         {
-          "root": "artifacts",
-          "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-18619654/appleaudio.cat",
-          "sha256": "8969df4c1834f372d161cfe0f019dc22a9c3e583d05fef7b4b38ffd89dc44cdb"
+          "root": "registry",
+          "path": "appleaudio.cat",
+          "sha256": "b41ae66a9f87c8991b0bb2fd7ec19247c23268faa6b0896508b671e1d83b22ed"
         }
       ]
     },
@@ -469,7 +481,7 @@
       "component": "AppleSmc",
       "version": "0.1.0.4",
       "status": "available",
-      "purpose": "Power/battery via SMC. Optional: carried only with bundle --include; no installer script installs it.",
+      "purpose": "Power/battery via SMC. Candidate only (2026-11-19). Optional: carried only with bundle --include; no installer script installs it.",
       "provenance": "AppleSmc 0.1.0.4, drv-power-pkg-PWR-SMC-0.1.0.4 in the power line's worktree (driver-power-934be9)",
       "hardware_validation": "none: SMC endpoint not live at Running proxy (EXP2607); RTKit wake is an open user decision; needs Mu MUSMC001/MUINT001",
       "validation": {
@@ -500,12 +512,12 @@
     },
     "driver_appleisp": {
       "component": "AppleIsp",
-      "version": "fccc1c07",
+      "version": "none",
       "status": "missing",
       "purpose": "Webcam (AVStream ISP). Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "candidate source fccc1c07 (after the second cross-review); signed packages not built yet",
+      "provenance": "camera line registry drivers/webcam/windows/PACKAGES.json (claude/driver-webcam-8e1efe at 5d41ab012) holds diagnostic builds only (0.9.x, S1b/S2a); no release candidate yet",
       "hardware_validation": "none (never run on hardware); needs Mu MUISP001-cam b9ad298e",
-      "blocker": "no signed package built from fccc1c07 yet; earlier builds (b143e08e, 2a72392f, 37ad361a, ebf05048, dde13551) must not be staged",
+      "blocker": "no release package in the camera registry yet; builds before fccc1c07 must not be staged",
       "validation": {
         "state": "not_validated",
         "experiments": [],
@@ -517,7 +529,7 @@
       "component": "AppleKbdBacklight",
       "version": "11.32.13.372",
       "status": "available",
-      "purpose": "Keyboard backlight successor BL-dee0c2e0 (Fn keys, user level). Optional: carried only with bundle --include; no installer script installs it.",
+      "purpose": "Keyboard backlight successor BL-dee0c2e0 (Fn keys, user level). Candidate only (2026-11-19). Optional: carried only with bundle --include; no installer script installs it.",
       "provenance": "BL-dee0c2e0-signed (box4-night), signed 35F48BAE",
       "hardware_validation": "none (no hardware run yet); the default-on backlight stays LVL-9c930a8f",
       "validation": {
@@ -547,7 +559,7 @@
       "component": "AppleInput",
       "version": "11.32.20.182",
       "status": "available",
-      "purpose": "AppleInput successor AI-068bbbfa (Fn usage, NOCLOBBER INF). Optional: carried only with bundle --include; no installer script installs it.",
+      "purpose": "AppleInput successor AI-068bbbfa (Fn usage, NOCLOBBER INF). Candidate only (2026-11-19). Optional: carried only with bundle --include; no installer script installs it.",
       "provenance": "AI-068bbbfa-release (box4-night), signed 35F48BAE",
       "hardware_validation": "none (no hardware run yet); the default-on AppleInput stays the installed bench package (sys 15fbb42e)",
       "validation": {
@@ -573,42 +585,11 @@
         }
       ]
     },
-    "driver_applebcmbt_0013": {
-      "component": "AppleBcmBt",
-      "version": "0.0.13.0",
-      "status": "available",
-      "purpose": "Bluetooth BCM4378 fn1, pairing candidate (B7). Optional: carried only with bundle --include; no installer script installs it.",
-      "provenance": "AppleBcmBt 0.0.13.0, commit 4d2145d71556, handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71 (UNSIGNED as built; the bench signs with 35F48BAE)",
-      "hardware_validation": "none yet (pairing candidate); needs the Wi-Fi Mu",
-      "validation": {
-        "state": "not_validated",
-        "experiments": [],
-        "default": "off",
-        "note": "pairing candidate"
-      },
-      "files": [
-        {
-          "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/AppleBcmBt.inf",
-          "sha256": "8d50ff2d307615db757897b78173e5178db2c45ced573eefc59c521e2c5bc73d"
-        },
-        {
-          "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/AppleBcmBt.sys",
-          "sha256": "f065b4a0fdde16cce590f6c02f926f58d10d164ea871305d67dba392b5cc9d07"
-        },
-        {
-          "root": "artifacts",
-          "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.13.0-4d2145d71/applebcmbt.cat",
-          "sha256": "6579172074dfd7e38d3d1ba53c98ed3a0c9cf88e3a3598adf4619764b616a6f9"
-        }
-      ]
-    },
     "driver_applesmc_0108": {
       "component": "AppleSmc",
       "version": "0.1.0.8",
       "status": "available",
-      "purpose": "Power/battery via SMC. Optional: carried only with bundle --include; no installer script installs it.",
+      "purpose": "Power/battery via SMC. Candidate only (2026-11-19). Optional: carried only with bundle --include; no installer script installs it.",
       "provenance": "AppleSmc 0.1.0.8 (commit 4e3cbc95), drv-power-pkg-PWR-SMC-0.1.0.8 in the power line's worktree (driver-power-934be9)",
       "hardware_validation": "none: SMC endpoint not live at Running proxy (EXP2607); RTKit wake is an open user decision; needs Mu MUSMC001/MUINT001",
       "validation": {
@@ -935,5 +916,6 @@
         "path": ".local/experiments/webcam-pkg-ebf05048/stage1/AppleIsp.sys"
       }
     ]
-  }
+  },
+  "registry_policy": "A group backed by a line registry names it in 'registry' (40-hex ref of the line branch, path, version, checkout); the bundle tool reads the record from the git object, takes the artifact directory from it and refuses when the record's sys_sha256 differs from the pinned .sys. Lines without a registry (storage, GPU, input, Wi-Fi, Bluetooth, power, backlight, USB, display on 2026-11-19) stay pinned by path and hash until they publish one."
 }

@@ -57,6 +57,10 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
             raise InstallerError(f"group {name}: needs validation.state validated|not_validated and default on|off")
         if v["default"] == "on" and (v["state"] != "validated" or group["status"] != "available"):
             raise InstallerError(f"group {name}: only a validated, available group may be default-on")
+        reg = group.get("registry")
+        if reg is not None and not (re.fullmatch(r"[0-9a-f]{40}", reg.get("ref", "")) and reg.get("path")
+                                    and reg.get("version") == group.get("version")):
+            raise InstallerError(f"group {name}: registry needs a 40-hex ref, a path and the group's version")
         if name.startswith("driver_") and not (group.get("component") and group.get("version")):
             raise InstallerError(f"group {name}: a driver group names its component and version")
         if group["status"] not in ("available", "missing"):
@@ -66,7 +70,9 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
         for item in group["files"]:
             if not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
                 raise InstallerError(f"group {name}: bad sha256 for {item['path']}")
-            if item["root"] not in ("artifacts", "repo", "git"):
+            if item["root"] == "registry" and not group.get("registry"):
+                raise InstallerError(f"group {name}: a 'registry' item needs the group's registry block")
+            if item["root"] not in ("artifacts", "repo", "git", "registry"):
                 raise InstallerError(f"group {name}: bad root for {item['path']}")
             if item["root"] == "git" and not re.fullmatch(r"[0-9a-f]{40}", item.get("ref", "")):
                 raise InstallerError(f"group {name}: a git item pins a 40-hex commit ref ({item['path']})")
@@ -158,11 +164,62 @@ def resolve(item: dict, artifact_root: Path) -> Path:
     return base / item["path"]
 
 
+# ----------------------------------------------------------------------- line package registries
+#
+# A driver line records every built package in drivers/<line>/windows/PACKAGES.json (version, commit,
+# source_hash, signed .sys SHA-256, artifact directory). Two schemas exist today:
+#   audio:  {"packages": {"<version>": {"commit", "source_hash", "sys_sha256", "handoff", ...}}}
+#   webcam: {"schema": .., "packages": [{"version", "commit", "source_hash", "sys_sha256", "artifact", "status"}]}
+# A manifest group with "registry": {"ref", "path", "version", "checkout"} is resolved through that
+# registry, read read-only from the git object <ref>:<path>: the artifact directory comes from the
+# record, and the record's sys_sha256 must equal the group's pinned .sys hash.
+
+def normalize_registry(data: dict) -> dict[str, dict]:
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        return {str(v): dict(r, version=str(v)) for v, r in packages.items()}
+    if isinstance(packages, list):
+        return {str(r["version"]): dict(r) for r in packages if "version" in r}
+    raise InstallerError("registry has no 'packages' dict or list")
+
+
+def registry_record(group: dict) -> dict:
+    reg = group["registry"]
+    try:
+        blob = subprocess.run(["git", "-C", str(REPO), "show", f"{reg['ref']}:{reg['path']}"],
+                              check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InstallerError(f"registry {reg['ref'][:12]}:{reg['path']} not readable") from exc
+    records = normalize_registry(json.loads(blob))
+    record = records.get(reg["version"])
+    if record is None:
+        raise InstallerError(f"registry {reg['path']} has no version {reg['version']}")
+    directory = record.get("handoff") or record.get("artifact")
+    if not directory or not re.fullmatch(r"[0-9a-f]{64}", record.get("sys_sha256", "")):
+        raise InstallerError(f"registry record {reg['version']} lacks an artifact directory or sys_sha256")
+    return dict(record, directory=directory)
+
+
+def check_registry_group(name: str, group: dict) -> dict:
+    record = registry_record(group)
+    sys_pins = [f["sha256"] for f in group["files"] if f["path"].lower().endswith(".sys")]
+    if sys_pins != [record["sys_sha256"]]:
+        raise InstallerError(f"group {name}: pinned .sys {sys_pins} != registry sys_sha256 {record['sys_sha256']}")
+    if group["registry"].get("source_hash") and group["registry"]["source_hash"] != record.get("source_hash"):
+        raise InstallerError(f"group {name}: source_hash differs from the registry record")
+    return record
+
+
 def verify_groups(manifest: dict, artifact_root: Path, groups: list[str]) -> list[FileCheck]:
     checks = []
     for name in groups:
-        for item in manifest["groups"][name]["files"]:
-            path = resolve(item, artifact_root)
+        group = manifest["groups"][name]
+        base = None
+        if group.get("registry"):
+            record = check_registry_group(name, group)
+            base = artifact_root / group["registry"].get("checkout", "") / record["directory"]
+        for item in group["files"]:
+            path = base / item["path"] if item["root"] == "registry" else resolve(item, artifact_root)
             actual = sha256_file(path) if path.is_file() else None
             checks.append(FileCheck(name, path, item["sha256"], actual))
     return checks
