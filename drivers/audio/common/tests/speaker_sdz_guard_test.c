@@ -41,7 +41,10 @@ _Static_assert(SDZP_REG_CTRL == HV_SDZG_REG_CTRL && SDZP_REG_LEASE_MS == HV_SDZG
                    SDZP_DENY_SLOTS == HV_SDZG_DENY_SLOTS && SDZP_LONG_GAP_SLOTS == HV_SDZG_LONG_GAP_SLOTS &&
                    SDZP_LONG_GAP_WORDS == HV_SDZG_LONG_GAP_WORDS * HV_SDZG_LONG_GAP_SLOTS &&
                    SDZP_REG_LONG_GAP(1) - SDZP_REG_LONG_GAP(0) == 4u * HV_SDZG_LONG_GAP_WORDS &&
-                   SDZP_REG_COVERED_GAP_MAX_US(13) == HV_SDZG_REG_COVERED_GAP_MAX_US(13) && SDZP_COVER_REASONS == HV_SDZG_QUIESCE_COUNT,
+                   SDZP_REG_COVERED_GAP_MAX_US(14) == HV_SDZG_REG_COVERED_GAP_MAX_US(14) && SDZP_COVER_REASONS == HV_SDZG_QUIESCE_COUNT &&
+                   SDZP_REG_QUIESCE_REVOKES(14) == HV_SDZG_REG_QUIESCE_REVOKES(14) &&
+                   SDZP_REG_QUIESCE_IDLE(14) == HV_SDZG_REG_QUIESCE_IDLE(14) &&
+                   SDZP_REG_REENTRY_LOWS == HV_SDZG_REG_REENTRY_LOWS && SDZP_QUIESCE_STAGE2 == HV_SDZG_QUIESCE_STAGE2,
                "registers");
 _Static_assert(SDZP_CTRL(2, 250, 0xbeef) == HV_SDZG_CTRL(2, 250, 0xbeef) &&
                    SDZP_CTRL(SDZP_CTRL_CLEAR_MAX, 0, 1) == HV_SDZG_CTRL(HV_SDZG_CTRL_CLEAR_MAX, 0, 1) &&
@@ -76,6 +79,7 @@ _Static_assert(EQ(SDZP_R_NOT_BUILT, HV_SDZG_REASON_NOT_BUILT) && EQ(SDZP_R_PLATF
 
 static struct hv_sdzg_rt g_rt;
 static struct fake g_f;
+static int g_malform_next_drop; /* the next DROP carries a reserved bit (round 5: honoured, BAD_OPCODE) */
 static int g_lose_next_ctrl; /* the next CTRL write is dropped (guard lock held past the 1 ms wait) */
 static int g_foreign_next;   /* another writer's CTRL lands right after our next one */
 
@@ -91,6 +95,10 @@ static void GWrite(void *ctx, uint32_t off, uint32_t value)
 {
     u64 v = value;
     (void)ctx;
+    if (off == SDZP_REG_CTRL && g_malform_next_drop && HV_SDZG_CTRL_OP(v) == HV_SDZG_CTRL_DROP) {
+        g_malform_next_drop = 0;
+        v |= 0x10000000u; /* CTRL [31:28] must be 0 */
+    }
     if (off == SDZP_REG_CTRL && g_lose_next_ctrl) {
         u64 step = g_f.auto_step;
         g_lose_next_ctrl--;
@@ -121,7 +129,7 @@ static const struct sdzp_io g_io = {GRead, GWrite, GNow, NULL};
 static void Setup(struct sdzp *p, const struct hv_sdzg_facts *facts)
 {
     rt_setup(&g_rt, &g_f, facts);
-    g_lose_next_ctrl = g_foreign_next = 0;
+    g_lose_next_ctrl = g_foreign_next = g_malform_next_drop = 0;
     CHECK(rt_rd(&g_rt, 0, HV_SDZG_REG_ID) == HV_SDZG_ID_VALUE);
     memset(p, 0, sizeof(*p));
     CHECK(SdzpAttach(p, &g_io) == 0);
@@ -501,6 +509,7 @@ static void TestProbe(void)
     /* layout 4 counts the denial on the page: the L7 pass line reads it, the driver cross-checks */
     CHECK(pr.denials_after == pr.denials_before + 1u && p.by_reason[SDZP_R_NOT_BUILT] == 1);
 #endif
+    hv_sdzg_rt_quiesce(&g_rt, 0, HV_SDZG_QUIESCE_STAGE2, 0); /* round 5: reason 14, non-terminal */
     hv_sdzg_rt_quiesce(&g_rt, 0, HV_SDZG_QUIESCE_PROXY, 0);
     rt_run(&g_rt, &g_f, MS(100));
     g_f.now += MS(45); /* a long uncovered gap */
@@ -519,6 +528,12 @@ static void TestProbe(void)
     CHECK(rc.covered_gap_max_us[HV_SDZG_QUIESCE_PROXY] == rt_rd(&g_rt, 0, HV_SDZG_REG_COVERED_GAP_MAX_US(HV_SDZG_QUIESCE_PROXY)) &&
           rc.covered_gap_max_us[HV_SDZG_QUIESCE_PROXY] > 0u);
     CHECK(rc.result == rt_rd(&g_rt, 0, HV_SDZG_REG_RESULT) && rc.denials == rt_rd(&g_rt, 0, HV_SDZG_REG_DENIALS));
+    /* round 5: reason 14 has its per-reason slots, COVERED_GAP_MAX_US[14] (STAGE2 never covers), REENTRY_LOWS */
+    CHECK(rc.quiesce_idle[HV_SDZG_QUIESCE_STAGE2] == 1u &&
+          rc.quiesce_idle[HV_SDZG_QUIESCE_STAGE2] == rt_rd(&g_rt, 0, HV_SDZG_REG_QUIESCE_IDLE(HV_SDZG_QUIESCE_STAGE2)));
+    CHECK(rc.covered_gap_max_us[HV_SDZG_QUIESCE_STAGE2] == rt_rd(&g_rt, 0, HV_SDZG_REG_COVERED_GAP_MAX_US(HV_SDZG_QUIESCE_STAGE2)) &&
+          rc.covered_gap_max_us[HV_SDZG_QUIESCE_STAGE2] == 0u);
+    CHECK(rc.reentry_lows == rt_rd(&g_rt, 0, HV_SDZG_REG_REENTRY_LOWS));
     CHECK(rc.deny[SDZP_R_NOT_BUILT] == rt_rd(&g_rt, 0, HV_SDZG_REG_DENY(SDZP_R_NOT_BUILT)));
     CHECK(rc.access_timeouts == 0 && rc.gpio_violations == 0 && rc.link_faults == 0);
     CHECK(rc.probe_flags == pr.flags && rc.probe_facts == pr.facts);
@@ -534,10 +549,35 @@ static void TestProbe(void)
     After();
 }
 
+#ifdef HV_APPLE_AUDIO_SDZ_RAISE
+/* Round 5: DROP is honoured even when malformed and answered BAD_OPCODE.  The guest never sends one, but
+ * a DROP whose RESULT reads BAD_OPCODE (our sequence) with the page LOW is a verified drop, not a failed
+ * one: SDZ is low. */
+static void TestMalformedDrop(void)
+{
+    struct sdzp p;
+    struct sdzp_res r;
+
+    Setup(&p, &rt_facts_ok);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && g_f.level == 1);
+    g_malform_next_drop = 1;
+    r = SdzpDrop(&p);
+    CHECK(r.cls == SDZP_OK && !p.hard && p.drops_failed == 0u && p.drops_bad_opcode == 1u);
+    CHECK(g_rt.g.state == HV_SDZG_LOW && g_f.level == 0);
+    CHECK(HV_SDZG_RESULT_CODE(rt_rd(&g_rt, 0, HV_SDZG_REG_RESULT)) == HV_SDZG_RESULT_BAD_OPCODE &&
+          HV_SDZG_RESULT_SEQ(rt_rd(&g_rt, 0, HV_SDZG_REG_RESULT)) == p.seq);
+    /* the next grant works (the low time counted from the honoured DROP) */
+    rt_run(&g_rt, &g_f, MS(12));
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && SdzpDrop(&p).cls == SDZP_OK && p.drops_bad_opcode == 1u);
+    After();
+}
+#endif
+
 int main(void)
 {
 #ifdef HV_APPLE_AUDIO_SDZ_RAISE
     TestCycle();
+    TestMalformedDrop();
     TestRefusals();
     TestRevokes();
     TestLatched();

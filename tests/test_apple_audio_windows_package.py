@@ -263,7 +263,10 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(set(defines), used)
         self.assertEqual(sizes, defines)
         self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 5u", hdr)  # v5: SDZP_L_LATE (F-B1) adds a by_reason slot
+        self.assertIn("#define SDZP_RCPT_VERSION 6u", hdr)  # v6: guard round 5 (reason 14, REENTRY_LOWS, BAD_OPCODE drops)
+        self.assertIn("'STAGE2'", ps)
+        for word in ("reentryLows", "dropsBadOpcode"):
+            self.assertIn(word, ps)
         # layout 4 (protocol v4): RESULT, FACTS, DENIALS / DENY, the long-gap ring, the since-clear
         # and covered poll gaps, the foreign-writer count, the probe's FACTS
         for word in ("RESULT", "FACTS", "DENY", "long gaps", "since clear", "covered", "foreign",

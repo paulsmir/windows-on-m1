@@ -30,6 +30,7 @@ struct fake {
     uint32_t deny;          /* RELEASE answer: 0 = grant, else DENIED(deny) */
     uint32_t renew_revoke;  /* RENEW answer: 0 = renew, else REVOKED(renew_revoke) */
     int lose_ctrl;          /* CTRL writes are lost (RESULT keeps the previous command's) */
+    int drop_bad;           /* round 5: 1 = a DROP answers BAD_OPCODE and goes LOW; 2 = BAD_OPCODE, state kept */
     int lose_ctrl_n;        /* > 0: the next n CTRL writes are lost (the guard's 1 ms lock timeout) */
     unsigned ctrl_writes;   /* CTRL writes that reached the fake (lost ones included) */
     int foreign;            /* > 0: after each of our next CTRL writes, another writer's lands */
@@ -121,9 +122,13 @@ static void FCommand(struct fake *f, uint32_t v)
     }
     switch (op) {
     case SDZP_CTRL_DROP:
+        if (f->drop_bad == 2) {
+            f->last_result = SDZP_RES_BAD_OPCODE;
+            break;
+        }
         f->state = SDZP_LOW;
         f->reason = 0;
-        f->last_result = SDZP_RES_OK;
+        f->last_result = f->drop_bad ? SDZP_RES_BAD_OPCODE : SDZP_RES_OK;
         break;
     case SDZP_CTRL_RELEASE:
         f->lease = lease_ok ? lease : 0;
@@ -1311,7 +1316,7 @@ static void TestReceiptGateAndClock(void)
     clk.cnt1 = 5u + 2400000u + 0x100000000ull; /* > 32 bits */
     clk.cntfrq = 24000000u;
     SsReceipt(&ss, NULL, &clk, &rc);
-    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 5u);
+    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 6u);
     CHECK(SDZP_GATE_KINDS == AG_R_COUNT);
     for (k = 0; k < AG_R_COUNT; k++)
         CHECK(rc.gate_refused[k] == ss.gate.refused[k]);
@@ -1504,6 +1509,26 @@ static void TestCtrlResendAndLostDrop(void)
     CHECK(SsLinkAllowed(&ss, end + SDZP_MS(SS_SDZ_DROP_BOUND_MS) + SDZP_LEASE_SLACK));
 }
 
+/* Guard round 5: DROP is honoured even when malformed (BAD_OPCODE).  A DROP answered BAD_OPCODE with our
+ * sequence and the page LOW is verified (counted apart); BAD_OPCODE with the page not LOW is a failed drop. */
+static void TestDropBadOpcode(void)
+{
+    struct sdzp p;
+    struct fake f;
+
+    PInit(&p, &f);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    f.drop_bad = 1;
+    CHECK(SdzpDrop(&p).cls == SDZP_OK && f.state == SDZP_LOW && p.drops_bad_opcode == 1u && p.drops_failed == 0u &&
+          p.low_at != 0);
+    PInit(&p, &f);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    f.drop_bad = 2;
+    CHECK(SdzpDrop(&p).cls != SDZP_OK && f.state == SDZP_GRANTED && p.drops_failed == 1u && p.drops_bad_opcode == 0u);
+    f.drop_bad = 0;
+    CHECK(SdzpDrop(&p).cls == SDZP_OK && f.state == SDZP_LOW);
+}
+
 /* F10: a sense block whose capture starts in the future is refused (it would read as age 0 and
  * buy the longest lease). */
 static void TestSenseFromTheFuture(void)
@@ -1550,6 +1575,7 @@ int main(void)
     TestLeaseFromElapsedTime();
     TestLeaseAfterPreemption();
     TestCtrlResendAndLostDrop();
+    TestDropBadOpcode();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
