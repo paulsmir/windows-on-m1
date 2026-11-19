@@ -97,6 +97,7 @@ static void M1n1(struct sim *s)
 /* The simulated amp I2C: an amp answers only while SDZ is high; with an injected failure the
  * transfers stop acknowledging after a random number of ops (a whole or partial plan). */
 static long g_bus_left;
+static unsigned long g_ceiling_writes; /* volume writes at the stage ceiling (S): the amps do reach it */
 static int BusRead(void *ctx, uint32_t a, uint32_t reg, uint32_t *value)
 {
     struct sim *s = ctx;
@@ -116,8 +117,17 @@ static int BusWrite(void *ctx, uint32_t a, uint32_t reg, uint32_t value)
         uint32_t allowed = SpAmpDvcReg(&s->ss.prot, s->ss.amp, s->ss.user_gain_cdb);
         if (allowed != 0xffffffffu && allowed < AA_SPK_STAGE_CEILING_DVC)
             allowed = AA_SPK_STAGE_CEILING_DVC; /* D8: the stage ceiling bounds the model's value */
-        CHECK(value == allowed || value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB)); /* H3 */
+        {
+            /* D11 ceiling-only (AMP_DVC arg 2): the more attenuating of the user level and the ceiling */
+            uint32_t ceil_only = s->ss.amp->dvc_reg_for_cdb(s->ss.user_gain_cdb);
+            if (ceil_only < AA_SPK_STAGE_CEILING_DVC)
+                ceil_only = AA_SPK_STAGE_CEILING_DVC;
+            CHECK(value == allowed || value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB) ||
+                  (AA_SPK_CEILING_ONLY && value == ceil_only && s->ss.prot.state != SP_STATE_FAULT)); /* H3 */
+        }
         CHECK(value >= AA_SPK_STAGE_CEILING_DVC); /* D8: never louder than the build's stage */
+        if (value == AA_SPK_STAGE_CEILING_DVC && value != TAS2770_DVC_LOCK_FLOOR)
+            g_ceiling_writes++;
         s->dvc[a] = value;
         s->written[a] = 1;
     } else if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
@@ -526,6 +536,9 @@ int main(void)
     CHECK(opens > 1000ul && limits > 100ul); /* H5: the volume opens and graded limiting reaches the amps */
 #else
     CHECK(opens > 1000ul); /* the model still opens; the amps stay at the stage ceiling (checked per write) */
+#if AA_SPK_CEILING_ONLY
+    CHECK(g_ceiling_writes > 1000ul); /* D11: at S the speakers do play at the ceiling */
+#endif
 #endif
     CHECK(g_gated > 10000ul);                /* 4.8: the amp plans went through the gate */
 

@@ -25,6 +25,19 @@ static uint32_t DvcReg(const struct ss_ctx *ss, int32_t gain_cdb)
     return reg;
 }
 
+/* D11 ceiling-only volume (AMP_DVC arg 2): the more attenuating of the user level and the build's
+ * ceiling, whatever the protection state short of FAULT (at or below S needs no evidence); the floor
+ * in FAULT.  In the floor build the ceiling is the floor. */
+static uint32_t CeilReg(const struct ss_ctx *ss)
+{
+    uint32_t reg;
+
+    if (!ss->amp || !ss->amp->dvc_reg_for_cdb || ss->prot.state == SP_STATE_FAULT)
+        return ss->amp ? ss->amp->dvc_lock_floor : TAS2770_DVC_LOCK_FLOOR;
+    reg = ss->amp->dvc_reg_for_cdb(ss->user_gain_cdb);
+    return reg < AA_SPK_STAGE_CEILING_DVC ? AA_SPK_STAGE_CEILING_DVC : reg;
+}
+
 static int Append(struct aa_plan *dst, const struct aa_plan *src)
 {
     uint32_t i;
@@ -95,8 +108,9 @@ int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan)
     if (!ss->amp || !ss->amp_count)
         return -1;
     if (a.kind == AA_SA_AMP_DVC) {
-        /* The only writer of the digital volume: the floor too is SpAmpDvcReg's answer. */
-        reg = DvcReg(ss, a.arg ? ss->user_gain_cdb : SS_LOCK_CDB);
+        /* The only writer of the digital volume: the floor too is SpAmpDvcReg's answer; arg 2 is the
+         * ceiling-only volume (D11, model dvc CEIL). */
+        reg = a.arg == 2u ? CeilReg(ss) : DvcReg(ss, a.arg ? ss->user_gain_cdb : SS_LOCK_CDB);
         if (reg == 0xffffffffu)
             return -1;
         ss->planned_dvc = reg;
@@ -142,6 +156,9 @@ struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
     l.dvc_min = SpAmpDvcReg(&ss->prot, ss->amp, 0); /* max(0 dB, protection limit) */
     if (l.dvc_min == 0xffffffffu)
         l.dvc_min = floor; /* FAULT: the floor only */
+    else if (AA_SPK_CEILING_ONLY && l.dvc_min > AA_SPK_STAGE_CEILING_DVC)
+        l.dvc_min = AA_SPK_STAGE_CEILING_DVC; /* D11: down to the ceiling needs no evidence (ceiling-only
+                                                * build); the gate's compile-time bound still holds */
     if (ss->prot.p && ss->amp->amp_gain_reg)
         l.gain_max = ss->amp->amp_gain_reg(ss->prot.p->amp_gain_step, ss->amp_count ? ss->cfg[0].gain_cap : 0u);
     return l;

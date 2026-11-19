@@ -437,7 +437,8 @@ static void TestExecutor(void)
     CHECK(Tas2770PlanDvc(1, 0x00u, &plan) == 0);
     CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK);
     v = g_b.regs[1][TAS2770_REG_PLAY_CFG2];
-    CHECK(v >= AA_SPK_STAGE_CEILING_DVC && v >= TAS2770_DVC_LOCK_FLOOR); /* LOCKED: the floor */
+    /* LOCKED: the floor; in the ceiling-only build (S, D11) the ceiling */
+    CHECK(v >= AA_SPK_STAGE_CEILING_DVC && v == (AA_SPK_CEILING_ONLY ? AA_SPK_STAGE_CEILING_DVC : TAS2770_DVC_LOCK_FLOOR));
     /* a refused plan never reaches the bus */
     BusReset();
     plan.count = 1;
@@ -517,7 +518,8 @@ static void TestSupervisorLimits(void)
     Powered(&ss.gate);
     cap = Tas2770AmpGainReg(ss.prot.p->amp_gain_step, g_aa_machines[0]->amps.amp_gain_cap_step);
     lim = SsAmpLimits(&ss);
-    CHECK(ss.prot.state == SP_STATE_LOCKED && lim.dvc_min == TAS2770_DVC_LOCK_FLOOR && lim.gain_max == cap);
+    CHECK(ss.prot.state == SP_STATE_LOCKED && lim.gain_max == cap &&
+          lim.dvc_min == (AA_SPK_CEILING_ONLY ? AA_SPK_STAGE_CEILING_DVC : TAS2770_DVC_LOCK_FLOOR));
     /* PROTECTED with a group limit of -6 dB: the protection's least attenuation is 12 steps */
     ss.prot.state = SP_STATE_PROTECTED;
     ss.prot.group_gain_cdb = -600;
