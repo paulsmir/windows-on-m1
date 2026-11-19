@@ -617,6 +617,9 @@ struct aisp_dart_format {
     uint32_t lock_reg, lock_bit;
     uint32_t streams_reg;      /* GEN1: set bit; GEN2: write bit in reg + 4 * (sid >> 5) */
     uint32_t inval_select_reg, inval_cmd_reg, inval_cmd, inval_busy;
+    /* Fault reporting (m1n1 dart.c / proxyclient hw/dart8020.py, dart8110.py):
+     * ERROR latches FLAG (bit 31) with a cause code, write-1-to-clear. */
+    uint32_t error_reg, error_addr_lo, error_addr_hi, error_flag;
 };
 const struct aisp_dart_format *aisp_dart_format(enum aisp_dart_gen gen);
 #define AISP_DART_PTE_VALID          0x1ull
@@ -629,6 +632,19 @@ uint32_t aisp_dart_ttbr_reg(const struct aisp_dart_format *f, uint32_t sid, uint
  * selecting the stream where the format needs it), poll `busy` in `reg`. */
 void aisp_dart_inval(const struct aisp_dart_format *f, uint32_t sid, uint32_t *select_value,
                      uint32_t *cmd_value);
+/* DART fault line (U10): one ISR pass over `n` instances.  For each ERROR
+ * with FLAG set: record it in *first if first->error is still 0 (the first
+ * fault of the boot is kept), then write the read value back (W1C), which
+ * drops the level interrupt.  A clean instance is never written.  Returns the
+ * number of instances that had a fault; 0 on bad arguments. */
+#define AISP_DART_MAX_INSTANCES 8u
+struct aisp_dart_fault {
+    uint32_t instance, error, addr_lo, addr_hi;
+};
+uint32_t aisp_dart_service_errors(const struct aisp_dart_format *f, uint32_t n,
+                                  uint32_t (*rd)(void *ctx, uint32_t inst, uint32_t off),
+                                  void (*wr)(void *ctx, uint32_t inst, uint32_t off, uint32_t v), void *ctx,
+                                  struct aisp_dart_fault *first);
 uint32_t aisp_dart_l1_index(uint64_t iova);
 uint32_t aisp_dart_l2_index(uint64_t iova);
 bool aisp_dart_iova_ok(uint64_t iova, uint64_t size, uint64_t vm_size);

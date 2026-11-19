@@ -2,6 +2,7 @@ param(
     [string]$VisualStudioRoot,
     [ValidateRange(0,2)][int]$Stage = 0,
     [ValidateRange(0,1)][int]$Diag = 0,
+    [ValidateRange(0,1)][int]$Irq = 0,
     [string]$WdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
 )
 # Builds AppleIsp.sys for one stage with the pinned WDK.  Never signs,
@@ -22,10 +23,11 @@ $msbuild = Join-Path $VisualStudioRoot 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 $wdkProperty = '/p:WDKContentRoot=' + $WdkRoot.Replace('\','/').TrimEnd('/') + '/'
 & $msbuild (Join-Path $PSScriptRoot 'AppleIsp.vcxproj') /m:1 /t:Rebuild `
     /p:Configuration=Release /p:Platform=ARM64 /p:WindowsTargetPlatformVersion=10.0.26100.0 /p:RunCodeAnalysis=true /p:SignMode=Off `
-    "/p:AppleIspStage=$Stage" "/p:AppleIspDiag=$Diag" $wdkProperty /p:WDKBuildFolder=10.0.26100.0 `
+    "/p:AppleIspStage=$Stage" "/p:AppleIspDiag=$Diag" "/p:AppleIspIrq=$Irq" $wdkProperty /p:WDKBuildFolder=10.0.26100.0 `
     /p:ImportDirectoryBuildProps=false /p:ImportDirectoryBuildTargets=false
 if ($LASTEXITCODE -ne 0) { throw "ARM64 WDK build failed: $LASTEXITCODE" }
 $name = if ($Diag -ne 0) { "stage$Stage-diag" } else { "stage$Stage" }
+if ($Irq -ne 0) { $name = "$name-irq" }
 $out = Join-Path $PSScriptRoot "out\$name\ARM64\Release"
 Get-ChildItem $out -Recurse -Include *.sys,*.inf,*.cat | Get-FileHash -Algorithm SHA256 |
     ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), $_.Path }

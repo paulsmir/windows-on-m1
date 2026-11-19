@@ -22,8 +22,12 @@
     <TargetName>AppleIsp</TargetName>
     <AppleIspStage Condition="'$(AppleIspStage)'==''">0</AppleIspStage>
     <AppleIspDiag Condition="'$(AppleIspDiag)'==''">0</AppleIspDiag>
+    <AppleIspIrq Condition="'$(AppleIspIrq)'==''">0</AppleIspIrq>
+    <!-- Fourth version field: diag + 2 * irq (AppleIsp.rc AISP_VARIANT). -->
+    <AppleIspVariant>$([MSBuild]::Add($(AppleIspDiag), $([MSBuild]::Multiply($(AppleIspIrq), 2))))</AppleIspVariant>
     <AppleIspOutName>stage$(AppleIspStage)</AppleIspOutName>
     <AppleIspOutName Condition="'$(AppleIspDiag)'!='0'">stage$(AppleIspStage)-diag</AppleIspOutName>
+    <AppleIspOutName Condition="'$(AppleIspIrq)'!='0'">$(AppleIspOutName)-irq</AppleIspOutName>
     <OutDir>$(ProjectDir)out\$(AppleIspOutName)\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)out\obj\$(AppleIspOutName)\$(Platform)\$(Configuration)\</IntDir>
     <RunCodeAnalysis>true</RunCodeAnalysis>
@@ -45,11 +49,11 @@
            (C6262 under /WX; cross-review F2). -->
       <AdditionalOptions>/analyze:stacksize4096 %(AdditionalOptions)</AdditionalOptions>
       <AdditionalIncludeDirectories>..\protocol\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);AISP_IRQ=$(AppleIspIrq);AISP_VARIANT=$(AppleIspVariant);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><AdditionalDependencies>ks.lib;ksguid.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
-    <Inf><TimeStamp>0.6.$(AppleIspStage).$(AppleIspDiag)</TimeStamp></Inf>
-    <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
+    <Inf><TimeStamp>0.8.$(AppleIspStage).$(AppleIspVariant)</TimeStamp></Inf>
+    <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);AISP_IRQ=$(AppleIspIrq);AISP_VARIANT=$(AppleIspVariant);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />

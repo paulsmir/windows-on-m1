@@ -854,20 +854,64 @@ static VOID LoadSetfile(PAISP_DEVICE Dev)
 }
 
 /* --------------------------------------------------------------- IRQ ---- */
+static uint32_t IsrDartRead(void *Ctx, uint32_t Inst, uint32_t Off)
+{
+    PAISP_DEVICE Dev = Ctx;
+    return READ_REGISTER_ULONG(DREG(Dev->WindowVa[WIN_DART(Inst)], Off));
+}
+
+static void IsrDartWrite(void *Ctx, uint32_t Inst, uint32_t Off, uint32_t V)
+{
+    PAISP_DEVICE Dev = Ctx;
+    WRITE_REGISTER_ULONG(DREG(Dev->WindowVa[WIN_DART(Inst)], Off), V);
+}
+
+/* Both lines (ISP AIC 246, ISP-DART AIC 251; level) reach this routine.
+ * DART part (U10): a latched ERROR is recorded and cleared, which drops the
+ * DART line; the device is marked faulted and no DPC is queued for it.
+ * Mailbox part (Asahi apple_isp_isr): acknowledge, count, and in stage 2
+ * queue the DPC.  Register access is gated: the DART part on RegsLive (D0,
+ * windows mapped), the mailbox part on the READY phase. */
 BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
 {
     PAISP_DEVICE Dev = Context;
+    BOOLEAN claimed = FALSE;
     UNREFERENCED_PARAMETER(Interrupt);
-    if (Dev == NULL || Dev->Boot.phase != AISP_PHASE_READY)
+    if (Dev == NULL)
         return FALSE;
-    ULONG pending = OpRead32(Dev, Dev->Soc->reg.mbox_irq_status);
-    if (pending == 0)
-        return FALSE;
-    OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
-    InterlockedIncrement(&Dev->IspIrqs);
-    if (!Dev->Halting) /* while halting: acknowledge only (level line), no DPC */
-        KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
-    return TRUE;
+    if (InterlockedCompareExchange(&Dev->RegsLive, 0, 0) != 0) {
+        uint32_t n = aisp_dart_service_errors(aisp_dart_format(Dev->Soc->dart_gen), Dev->Soc->dart_count,
+                                              IsrDartRead, IsrDartWrite, Dev, &Dev->DartFault);
+        if (n != 0) {
+            InterlockedExchangeAdd(&Dev->DartFaults, (LONG)n);
+            InterlockedExchange(&Dev->DartFaulted, 1);
+            claimed = TRUE;
+        }
+    }
+    if (Dev->Boot.phase == AISP_PHASE_READY) {
+        ULONG pending = OpRead32(Dev, Dev->Soc->reg.mbox_irq_status);
+        if (pending != 0) {
+            OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
+            InterlockedIncrement(&Dev->IspIrqs);
+            claimed = TRUE;
+#if AISP_STAGE >= 2
+            /* while halting or after a DART fault: acknowledge only, no DPC */
+            if (!Dev->Halting && !Dev->DartFaulted)
+                KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
+#endif
+        }
+    }
+    return claimed;
+}
+
+/* PASSIVE, StateLock held: open or close the ISR's DART gate.  Closing waits
+ * for a running ISR (KeSynchronizeExecution), so after it returns no DART
+ * register is touched until the gate opens again. */
+VOID AispHwSetRegsLive(PAISP_DEVICE Dev, BOOLEAN Live)
+{
+    InterlockedExchange(&Dev->RegsLive, Live ? 1 : 0);
+    if (!Live && Dev->IspInterrupt != NULL)
+        (void)KeSynchronizeExecution(Dev->IspInterrupt, SyncNop, NULL);
 }
 
 VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)

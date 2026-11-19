@@ -13,6 +13,11 @@
  *        processor, detect the sensor (CONFIG_GET, CH_INFO_GET) and require a
  *        sensor table entry, suspend and power down (no sensor channel)
  *   2  + one capture pin with an NV12 range per sensor preset
+ *
+ * AISP_IRQ = 1 (stage 1 only; stage 2 always has it): connect the ISP and
+ * ISP-DART interrupt lines before detection (S1b, STAGE2-PLAN.md section 3).
+ * The ISR serves DART faults and acknowledges/counts mailbox interrupts; in
+ * stage 1 it queues no DPC, so command replies are still taken by polling.
  */
 #ifndef APPLEISP_H
 #define APPLEISP_H
@@ -42,6 +47,10 @@
 #ifndef AISP_DIAG
 #define AISP_DIAG 0
 #endif
+#ifndef AISP_IRQ
+#define AISP_IRQ 0
+#endif
+#define AISP_CONNECT_IRQ (AISP_STAGE >= 2 || (AISP_STAGE >= 1 && AISP_IRQ))
 #if AISP_DIAG
 #define AISP_DIAG_DAPF_SLOTS 2u                /* entries 0 (fw __TEXT) and 1 (remap window) */
 #define AISP_DIAG_DAPF_WORDS 6u                /* +0x00 r0, +0x04 r4, +0x08/0x0c start, +0x10/0x14 end */
@@ -159,6 +168,15 @@ typedef struct _AISP_DEVICE {
     /* Receipt (Device Parameters, written at PASSIVE_LEVEL): what the last
      * start/stream reached, for the hardware run sheets. */
     LONG IspIrqs;
+    /* DART fault line (U10, core aisp_dart_service_errors).  RegsLive gates
+     * every register access of the ISR's DART part: TRUE only between "D0 and
+     * windows mapped" and the next power-down/unmap, which clears it and then
+     * synchronises with the ISR before the power or the mapping goes. */
+    volatile LONG RegsLive;
+    volatile LONG DartFaulted;     /* set at DIRQL; the stream path refuses to continue */
+    LONG DartFaults;               /* receipt: instances found latched by the ISR */
+    struct aisp_dart_fault DartFault; /* receipt: the first fault of the device lifetime */
+    NTSTATUS IrqConnectStatus;     /* receipt: IoConnectInterruptEx result, 0 if never tried */
     ULONG LastCmdOpcode;      /* last command that timed out or was refused, 0 none */
     NTSTATUS LastCmdStatus;
     struct aisp_config_info Config;
@@ -212,6 +230,7 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
  * at APC_LEVEL, where the completing special APC is blocked (re-check (a)). */
 NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
+VOID AispHwSetRegsLive(PAISP_DEVICE Dev, BOOLEAN Live);
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);
 VOID AispHwStopStream(PAISP_DEVICE Dev);

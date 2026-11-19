@@ -1,4 +1,4 @@
-// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.<AISP_MINOR>.<AISP_STAGE>.<AISP_DIAG>, the same
+// VERSIONINFO of AppleIsp.sys.  FileVersion = 0.<AISP_MINOR>.<AISP_STAGE>.<AISP_VARIANT>, the same
 // value the INF DriverVer gets from <Inf><TimeStamp> (AppleIsp.vcxproj).
 #include <winver.h>
 
@@ -8,19 +8,25 @@
 #ifndef AISP_DIAG
 #define AISP_DIAG 0
 #endif
+/* Variant field = AISP_DIAG + 2 * AISP_IRQ (vcxproj AppleIspVariant). */
+#ifndef AISP_VARIANT
+#define AISP_VARIANT AISP_DIAG
+#endif
 #define AISP_STR2(x) #x
 #define AISP_STR(x) AISP_STR2(x)
 /* Minor = driver line: 1 = up to the CAM-E2d diagnostics, 2 = + driver-owned DAPF,
  * 3 = + DART error baseline (read, then clear at DartInit),
  * 4 = + deadline-based waits,
  * 5 = DAPF run package: 2 + cross-review F1/F3/F4 only (branch claude/driver-webcam-dapf-run),
- * 6 = main: 4 + the cross-review fixes. */
-#define AISP_MINOR 6
-#define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_DIAG)
+ * 6 = main: 4 + the cross-review fixes,
+ * 7 = run line: 5 + the END read-back predicate (EXP2740 PASS),
+ * 8 = main: 6 + END predicate + interrupt path (AISP_IRQ in stage 1, DART fault service, S1b). */
+#define AISP_MINOR 8
+#define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0, AISP_MINOR, AISP_STAGE, AISP_DIAG
-PRODUCTVERSION 0, AISP_MINOR, AISP_STAGE, AISP_DIAG
+FILEVERSION 0, AISP_MINOR, AISP_STAGE, AISP_VARIANT
+PRODUCTVERSION 0, AISP_MINOR, AISP_STAGE, AISP_VARIANT
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32

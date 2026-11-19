@@ -201,6 +201,9 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     (void)ZwSetValueKey(key, &n, 0, REG_SZ, sn, (ULONG)((wcslen(sn) + 1) * sizeof(WCHAR)));
     PutDword(key, L"AispFirmwareBoots", Dev->FirmwareBoots);
     PutDword(key, L"AispIspIrqs", (ULONG)Dev->IspIrqs);
+    PutDword(key, L"AispIrqConnect", (ULONG)Dev->IrqConnectStatus);
+    PutDword(key, L"AispDartFaults", (ULONG)Dev->DartFaults);
+    PutBinary(key, L"AispDartFault", &Dev->DartFault, sizeof(Dev->DartFault)); /* instance, ERROR, ADDR lo/hi */
     PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);
     PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
@@ -274,6 +277,41 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     return STATUS_SUCCESS;
 }
 
+#if AISP_CONNECT_IRQ
+/* Line-based connect hands every interrupt resource of _CRS (ISP AIC 246,
+ * ISP-DART AIC 251; level) to AispIsr. */
+static NTSTATUS AispConnectIrq(PAISP_DEVICE Dev)
+{
+    IO_CONNECT_INTERRUPT_PARAMETERS p;
+    if (Dev->IspInterrupt != NULL)
+        return STATUS_SUCCESS;
+    RtlZeroMemory(&p, sizeof(p));
+    p.Version = CONNECT_LINE_BASED;
+    p.LineBased.PhysicalDeviceObject = Dev->Pdo;
+    p.LineBased.InterruptObject = &Dev->IspInterrupt;
+    p.LineBased.ServiceRoutine = AispIsr;
+    p.LineBased.ServiceContext = Dev;
+    Dev->IrqConnectStatus = IoConnectInterruptEx(&p);
+    if (!NT_SUCCESS(Dev->IrqConnectStatus))
+        Dev->IspInterrupt = NULL;
+    return Dev->IrqConnectStatus;
+}
+#endif
+
+#if AISP_STAGE >= 1
+static VOID AispDisconnectIrq(PAISP_DEVICE Dev)
+{
+    if (Dev->IspInterrupt != NULL) {
+        IO_DISCONNECT_INTERRUPT_PARAMETERS d;
+        RtlZeroMemory(&d, sizeof(d));
+        d.Version = CONNECT_LINE_BASED;
+        d.ConnectionContext.InterruptObject = Dev->IspInterrupt;
+        IoDisconnectInterruptEx(&d);
+        Dev->IspInterrupt = NULL;
+    }
+}
+#endif
+
 static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translated,
                           PCM_RESOURCE_LIST Untranslated)
 {
@@ -307,12 +345,24 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     if (!NT_SUCCESS(status))
         return status;
     AispHwInitOps(dev);
+#if AISP_CONNECT_IRQ
+    /* Interrupts before detection (S1b): the boot doorbells and the detection
+     * replies raise the ISP line once mbox_irq_enable = ALL; the DART line
+     * carries faults.  The ISR's DART part opens only with RegsLive. */
+    status = AispConnectIrq(dev);
+    if (!NT_SUCCESS(status)) {
+        AispWriteReceipt(dev, L"interrupt", status);
+        AispHwUnmapWindows(dev);
+        return status;
+    }
+#endif
     /* Boot, prove the firmware answers and the sensor has a table entry, then
      * suspend and power down (Asahi apple_isp_detect_camera at probe).  Every
      * boot/shutdown runs under StateLock (R4); the KS calls below run outside
      * it (R5: never StateLock -> KS internal mutex). */
     AispStateLock(dev);
     dev->InD0 = TRUE; /* PnP start leaves the device in D0 */
+    AispHwSetRegsLive(dev, TRUE);
     status = AispHwDetect(dev);
     AispStateUnlock(dev);
     AispWriteReceipt(dev, NT_SUCCESS(status) ? L"detect-ok" : L"detect", status);
@@ -322,22 +372,18 @@ static NTSTATUS AispStart(PKSDEVICE Device, PIRP Irp, PCM_RESOURCE_LIST Translat
     if (NT_SUCCESS(status))
         status = dev->Factory == NULL ? AispCreateFilter(dev) /* formats from the sensor presets */
                                       : KsFilterFactorySetDeviceClassesState(dev->Factory, TRUE);
-    if (NT_SUCCESS(status)) {
-        /* Line-based connect hands both lines (ISP, DART) to AispIsr; a DART
-         * fault is not handled yet (DESIGN.md U10). */
-        IO_CONNECT_INTERRUPT_PARAMETERS p;
-        RtlZeroMemory(&p, sizeof(p));
-        p.Version = CONNECT_LINE_BASED;
-        p.LineBased.PhysicalDeviceObject = dev->Pdo;
-        p.LineBased.InterruptObject = &dev->IspInterrupt;
-        p.LineBased.ServiceRoutine = AispIsr;
-        p.LineBased.ServiceContext = dev;
-        status = IoConnectInterruptEx(&p);
-        AispWriteReceipt(dev, NT_SUCCESS(status) ? L"stage2-ready" : L"interrupt", status);
-    }
+    if (NT_SUCCESS(status))
+        AispWriteReceipt(dev, L"stage2-ready", status);
 #endif
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AispStateLock(dev);
+        AispHwSetRegsLive(dev, FALSE);
+        AispStateUnlock(dev);
+#if AISP_CONNECT_IRQ
+        AispDisconnectIrq(dev);
+#endif
         AispHwUnmapWindows(dev);
+    }
     return status;
 #endif
 }
@@ -356,14 +402,8 @@ static void AispStop(PKSDEVICE Device, PIRP Irp)
     dev->InD0 = FALSE; /* a queued resume restart re-checks this and does nothing */
     AispHwStopStream(dev);
     AispHwShutdown(dev); /* quiesces ISR/DPC/work item before DMA is freed */
-    if (dev->IspInterrupt != NULL) {
-        IO_DISCONNECT_INTERRUPT_PARAMETERS d;
-        RtlZeroMemory(&d, sizeof(d));
-        d.Version = CONNECT_LINE_BASED;
-        d.ConnectionContext.InterruptObject = dev->IspInterrupt;
-        IoDisconnectInterruptEx(&d);
-        dev->IspInterrupt = NULL;
-    }
+    AispHwSetRegsLive(dev, FALSE); /* no ISR touches a DART register from here on */
+    AispDisconnectIrq(dev);
     {
         /* Core: unmap only in OFF.  WEDGED keeps the windows mapped for the
          * still-live work item (third review N2). */
@@ -456,6 +496,9 @@ static void AispSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVI
     if (To != PowerDeviceD0) {
         AispHwStopStream(dev);
         AispHwShutdown(dev);
+        AispHwSetRegsLive(dev, FALSE); /* before Mu _PS3 lowers ps_isp_sys (DART) */
+    } else if (dev->WindowVa[1] != NULL) { /* window 1 = first ISP DART (hw.c WIN_DART) */
+        AispHwSetRegsLive(dev, TRUE); /* ps_isp_sys is up again (Mu _PS0 ran below us) */
     }
 #if AISP_STAGE >= 2
     /* Back in D0 with a client still holding the pin (KS does not replay

@@ -183,7 +183,9 @@ class AppleIspContract(unittest.TestCase):
         VERSIONINFO (AppleIsp.rc) for every stage/diag combination."""
         proj = (WEBCAM / "windows/AppleIsp.vcxproj").read_text()
         rc = (WEBCAM / "windows/AppleIsp.rc").read_text()
-        ts = re.search(r"<TimeStamp>0\.(\d+)\.\$\(AppleIspStage\)\.\$\(AppleIspDiag\)</TimeStamp>", proj)
+        ts = re.search(r"<TimeStamp>0\.(\d+)\.\$\(AppleIspStage\)\.\$\(AppleIspVariant\)</TimeStamp>", proj)
+        self.assertIn("FILEVERSION 0, AISP_MINOR, AISP_STAGE, AISP_VARIANT", rc)
+        self.assertIn("AISP_VARIANT=$(AppleIspVariant)", proj)
         minor = re.search(r"#define AISP_MINOR (\d+)", rc)
         self.assertTrue(ts and minor)
         self.assertEqual(ts.group(1), minor.group(1))

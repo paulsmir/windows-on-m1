@@ -17,6 +17,7 @@ static const struct aisp_dart_format formats[] = {
         .lock_reg = 0x60, .lock_bit = 0x8000,
         .streams_reg = 0xfc,
         .inval_select_reg = 0x34, .inval_cmd_reg = 0x20, .inval_cmd = 0x100000, .inval_busy = 0x4,
+        .error_reg = 0x40, .error_addr_lo = 0x50, .error_addr_hi = 0x54, .error_flag = 0x80000000u,
     },
     { /* t6000 */
         .gen = AISP_DART_GEN1_WIDE,
@@ -28,6 +29,7 @@ static const struct aisp_dart_format formats[] = {
         .lock_reg = 0x60, .lock_bit = 0x8000,
         .streams_reg = 0xfc,
         .inval_select_reg = 0x34, .inval_cmd_reg = 0x20, .inval_cmd = 0x100000, .inval_busy = 0x4,
+        .error_reg = 0x40, .error_addr_lo = 0x50, .error_addr_hi = 0x54, .error_flag = 0x80000000u,
     },
     { /* t8110 */
         .gen = AISP_DART_GEN2,
@@ -40,6 +42,7 @@ static const struct aisp_dart_format formats[] = {
         .streams_reg = 0xc00,
         .inval_select_reg = 0, .inval_cmd_reg = 0x80, .inval_cmd = 0x100, /* OP_FLUSH_SID */
         .inval_busy = 0x80000000u,
+        .error_reg = 0x100, .error_addr_lo = 0x170, .error_addr_hi = 0x174, .error_flag = 0x80000000u,
     },
 };
 
@@ -49,4 +52,28 @@ const struct aisp_dart_format *aisp_dart_format(enum aisp_dart_gen gen)
         if (formats[i].gen == gen)
             return &formats[i];
     return NULL;
+}
+
+uint32_t aisp_dart_service_errors(const struct aisp_dart_format *f, uint32_t n,
+                                  uint32_t (*rd)(void *ctx, uint32_t inst, uint32_t off),
+                                  void (*wr)(void *ctx, uint32_t inst, uint32_t off, uint32_t v), void *ctx,
+                                  struct aisp_dart_fault *first)
+{
+    uint32_t faults = 0;
+    if (!f || !rd || !wr || n > AISP_DART_MAX_INSTANCES || f->error_reg == 0)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t err = rd(ctx, i, f->error_reg);
+        if (!(err & f->error_flag))
+            continue;
+        if (first && first->error == 0) {
+            first->instance = i;
+            first->error = err;
+            first->addr_lo = rd(ctx, i, f->error_addr_lo);
+            first->addr_hi = rd(ctx, i, f->error_addr_hi);
+        }
+        wr(ctx, i, f->error_reg, err);
+        faults++;
+    }
+    return faults;
 }

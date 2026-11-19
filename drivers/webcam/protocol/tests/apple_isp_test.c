@@ -1782,6 +1782,75 @@ static void test_wait_deadline(void)
     CHECK(e.clock >= AISP_PMGR_POLL_US && e.clock < AISP_PMGR_POLL_US + 2 * 160);
 }
 
+/* U10: DART fault line served in the ISR (DESIGN.md U10).  Fake register file
+ * per instance; ERROR is write-1-to-clear. */
+static uint32_t dart_fake[3][0x200 / 4];
+static uint32_t dart_fake_writes;
+static uint32_t dart_rd(void *ctx, uint32_t inst, uint32_t off)
+{
+    (void)ctx;
+    return dart_fake[inst][off / 4];
+}
+static void dart_wr(void *ctx, uint32_t inst, uint32_t off, uint32_t v)
+{
+    (void)ctx;
+    dart_fake_writes++;
+    if (off == aisp_dart_format(AISP_DART_GEN1)->error_reg)
+        dart_fake[inst][off / 4] &= ~v; /* W1C */
+    else
+        dart_fake[inst][off / 4] = v;
+}
+
+static void test_dart_errors(void)
+{
+    const struct aisp_dart_format *f = aisp_dart_format(AISP_DART_GEN1);
+    CHECK(f && f->error_reg == 0x40 && f->error_addr_lo == 0x50 && f->error_addr_hi == 0x54 &&
+          f->error_flag == 0x80000000u);
+    const struct aisp_dart_format *g2 = aisp_dart_format(AISP_DART_GEN2);
+    CHECK(g2 && g2->error_reg == 0x100 && g2->error_addr_lo == 0x170 && g2->error_addr_hi == 0x174 &&
+          g2->error_flag == 0x80000000u);
+    CHECK(aisp_dart_format(AISP_DART_GEN1_WIDE)->error_reg == 0x40);
+
+    struct aisp_dart_fault fault;
+    memset(dart_fake, 0, sizeof(dart_fake));
+    dart_fake_writes = 0;
+    /* Nothing latched: no write at all (a shared ISR call must not touch a
+     * clean DART), result 0. */
+    memset(&fault, 0, sizeof(fault));
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 0);
+    CHECK(dart_fake_writes == 0 && fault.error == 0);
+
+    /* A code bit without FLAG is not a fault and is left alone. */
+    dart_fake[1][0x40 / 4] = 0x800; /* NO_DAPF_MATCH without FLAG */
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 0 && dart_fake_writes == 0);
+    dart_fake[1][0x40 / 4] = 0;
+
+    /* E2d-style word on instance 2: FLAG | STREAM 0 | NO_DAPF_MATCH | WRITE.
+     * Recorded with its address, cleared by writing the read value back. */
+    dart_fake[2][0x40 / 4] = 0x80000c00u;
+    dart_fake[2][0x50 / 4] = 0x0a2c4000u;
+    dart_fake[2][0x54 / 4] = 0x1u;
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 1);
+    CHECK(fault.instance == 2 && fault.error == 0x80000c00u && fault.addr_lo == 0x0a2c4000u && fault.addr_hi == 1);
+    CHECK(dart_fake[2][0x40 / 4] == 0 && dart_fake_writes == 1); /* level line drops */
+
+    /* Two instances latched: both cleared, the first recorded fault kept. */
+    dart_fake[0][0x40 / 4] = 0x80000004u; /* NO_PTE */
+    dart_fake[1][0x40 / 4] = 0x80000001u; /* NO_TTBR */
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 2);
+    CHECK(fault.instance == 2 && fault.error == 0x80000c00u);
+    CHECK(dart_fake[0][0x40 / 4] == 0 && dart_fake[1][0x40 / 4] == 0);
+    memset(&fault, 0, sizeof(fault));
+    dart_fake[0][0x40 / 4] = 0x80000004u;
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 1 && fault.instance == 0 &&
+          fault.error == 0x80000004u);
+
+    /* Refusals: no format, no callbacks, too many instances. */
+    CHECK(aisp_dart_service_errors(NULL, 3, dart_rd, dart_wr, NULL, &fault) == 0);
+    CHECK(aisp_dart_service_errors(f, 3, NULL, dart_wr, NULL, &fault) == 0);
+    CHECK(aisp_dart_service_errors(f, AISP_DART_MAX_INSTANCES + 1, dart_rd, dart_wr, NULL, &fault) == 0);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1811,6 +1880,7 @@ int main(void)
     test_dart_map_precheck();
     test_svc_model();
     test_measured_j313_segments();
+    test_dart_errors();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
