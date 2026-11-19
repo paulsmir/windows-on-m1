@@ -33,7 +33,7 @@ enum aa_snr_reg {
     AA_SNR_R_STATUS = 0, AA_SNR_R_MCLK_CONF, AA_SNR_R_SYNCGEN_STATUS, AA_SNR_R_SYNCGEN_MCLK_SEL, AA_SNR_R_SYNCGEN_HI,
     AA_SNR_R_SYNCGEN_LO, AA_SNR_R_TX_CONF, AA_SNR_R_TX_BITSTART, AA_SNR_R_RX_STATUS, AA_SNR_R_RX_PORT, AA_SNR_R_RX_CONF,
     AA_SNR_R_RX_BITSTART, AA_SNR_R_RX_MASK0, AA_SNR_R_RX_MASK1,
-    /* the headphone port's registers (block 2 on J313: the coexistence check - never written by sense) */
+    /* the headphone port's registers (the block of the jack port: the coexistence check - never written by sense) */
     AA_SNR_R_HP_ENABLES, AA_SNR_R_HP_CLOCK_SEL, AA_SNR_R_HP_DATA_SEL,
     /* DMA adapter B of the sense cluster */
     AA_SNR_R_SW_B,
