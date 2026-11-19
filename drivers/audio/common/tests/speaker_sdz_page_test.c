@@ -817,6 +817,8 @@ struct bus {
     unsigned nak_count;
     unsigned writes, naks;
     unsigned read_naks; /* C3: the next n reads fail */
+    int read_nak_reg;   /* receipts package: reads of this register fail (-1 / 0: none) */
+    unsigned reads_total;
 };
 static struct bus g_bus;
 
@@ -852,6 +854,9 @@ static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
         b->read_naks--;
         return -1;
     }
+    if (b->read_nak_reg > 0 && (uint32_t)b->read_nak_reg == reg)
+        return -1;
+    b->reads_total++;
     *value = b->reg[amp][reg];
     return 0;
 }
@@ -1728,6 +1733,82 @@ static void TestAmpReadBack(void)
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now + SDZP_MS(5000)) == 0 && ss.rb.last_result == SS_RB_REVOKED);
 }
 
+/* Receipts package after EXP2770 (analysis 5.2): SpkAmpRcpt v2 - every listed amp register read back into its
+ * own slot (before ACTIVE, the latest periodic read, at a stop), the bytes the executed plans wrote, and a
+ * failed extra read is counted, never a fault.  The v1 fields and their decisions are unchanged. */
+static int RegIdx(const struct ss_ctx *ss, uint32_t reg)
+{
+    uint32_t i;
+    for (i = 0; i < ss->rb.regs_count; i++)
+        if (ss->rb.regs[i] == reg)
+            return (int)i;
+    return -1;
+}
+
+static void TestAmpReadBackV2(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    static const uint8_t want[] = {0x00, 0x02, 0x03, 0x04, 0x05, 0x07, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+                                   0x11, 0x1b, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27, 0x28, 0x29, 0x2a, 0x30,
+                                   0x31, 0x32, 0x3c, 0x77, 0x7d, 0x7f};
+    const struct ss_amp_rb2_slot *pre;
+    unsigned a, i;
+    int k;
+
+    CHECK(SS_RB_VERSION == 2u && sizeof(ss.rb) == 108u + 4u + 32u + 64u + 8u + 8u + SS_RB2_SLOTS * 84u);
+    UpLat(&ss, &f, 0);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && ss.rb.version == SS_RB_VERSION && ss.rb.regs_count == sizeof(want));
+    for (i = 0; i < sizeof(want); i++)
+        CHECK(RegIdx(&ss, want[i]) >= 0); /* the read list = the receipt's register list */
+    /* before ACTIVE: its own slot, the amp still in software shutdown, the TDM block as the init plan wrote it */
+    pre = &ss.rb.slot[SS_RB2_PRE_ACTIVE];
+    CHECK(pre->seq == 1u && ss.rb.diag_fail == 0u);
+    for (a = 0; a < 2u; a++) {
+        CHECK(pre->ok[a] == (1u << sizeof(want)) - 1u);
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PWR_CTRL)] == TAS2770_PWR_CTRL_SHUTDOWN);
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PLAY_CFG2)] == TAS2770_DVC_LOCK_FLOOR);
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PLAY_CFG0)] == 10u);
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_TDM_CFG1)] == 0x03u && pre->val[a][RegIdx(&ss, TAS2770_REG_TDM_CFG2)] == 0x1eu);
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_TDM_CFG3)] == (a ? 0x11u : 0x00u));
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_TDM_CFG5)] == (a ? 0x46u : 0x42u));
+        CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_TDM_CFG6)] == (a ? 0x44u : 0x40u));
+        /* written: the bytes the executed plans sent (PWR_CTRL last = ACTIVE) */
+        k = RegIdx(&ss, TAS2770_REG_TDM_CFG2);
+        CHECK((ss.rb.written_mask[a] >> k) & 1u && ss.rb.written[a][k] == 0x1eu);
+        k = RegIdx(&ss, TAS2770_REG_PWR_CTRL);
+        CHECK((ss.rb.written_mask[a] >> k) & 1u && ss.rb.written[a][k] == TAS2770_PWR_CTRL_ACTIVE);
+        k = RegIdx(&ss, TAS2770_REG_TDM_CFG0);
+        CHECK((ss.rb.written_mask[a] >> k) & 1u && (ss.rb.written[a][k] & 0x2fu) == 0x06u);
+        k = RegIdx(&ss, 0x77u);
+        CHECK(!((ss.rb.written_mask[a] >> k) & 1u));
+    }
+    /* the periodic slot fills at the next tick; the pre-ACTIVE slot is kept */
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && ss.rb.slot[SS_RB2_PERIODIC].seq == 1u);
+    CHECK(ss.rb.slot[SS_RB2_PERIODIC].val[0][RegIdx(&ss, TAS2770_REG_PWR_CTRL)] == TAS2770_PWR_CTRL_ACTIVE);
+    CHECK(pre->seq == 1u && pre->val[0][RegIdx(&ss, TAS2770_REG_PWR_CTRL)] == TAS2770_PWR_CTRL_SHUTDOWN);
+    /* an extra register that does not answer: counted, the bit stays clear, no fault, SDZ kept */
+    g_bus.read_nak_reg = 0x77;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && !ss.model.fault && ss.model.sdz);
+    CHECK(ss.rb.diag_fail >= 1u && !((ss.rb.slot[SS_RB2_PERIODIC].ok[0] >> RegIdx(&ss, 0x77u)) & 1u));
+    CHECK(ss.rb.slot[SS_RB2_PERIODIC].seq == 2u && ss.rb.last_result == SS_RB_OK);
+    g_bus.read_nak_reg = -1;
+    /* stop: its own slot, read before the shutdown */
+    f.now += SDZP_MS(10);
+    (void)SsElapse(&ss, f.now);
+    Submit(&ss, AA_SE_PAUSE, f.now);
+    CHECK(ss.rb.slot[SS_RB2_STOP].seq == 1u &&
+          ss.rb.slot[SS_RB2_STOP].val[1][RegIdx(&ss, TAS2770_REG_PWR_CTRL)] == TAS2770_PWR_CTRL_ACTIVE);
+    /* a fault exit reads nothing extra (the fault reaction is not delayed) */
+    UpLat(&ss, &f, 0);
+    g_bus.reg[1][TAS2770_REG_LAT_INT0] = 0x02u;
+    f.now += SDZP_MS(1000);
+    i = g_bus.reads_total;
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && g_bus.reads_total - i == 10u);
+}
+
 /* Guard round 5: DROP is honoured even when malformed (BAD_OPCODE).  A DROP answered BAD_OPCODE with our
  * sequence and the page LOW is verified (counted apart); BAD_OPCODE with the page not LOW is a failed drop. */
 static void TestDropBadOpcode(void)
@@ -1797,6 +1878,7 @@ int main(void)
     TestDropBadOpcode();
     TestPauseRunCycles();
     TestAmpReadBack();
+    TestAmpReadBackV2();
     TestLateLandingCorrected();
     TestGateResetOnPowerEdges();
     TestSenseFromTheFuture();
