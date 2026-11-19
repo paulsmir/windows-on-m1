@@ -515,7 +515,7 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
 # A receipt from another driver instance (or without an identity) is not judged: one FAIL, then SKIP.
@@ -696,3 +696,89 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
+# SpkSenseRcpt v1 (sense stage 1, struct aa_snr, 1008 B + trailer; diagnostic): its own verdict line, so the S-RCPT
+# verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames, chunks,
+# short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), reg[3][24] u32 (points
+# BEFORE / STARTED / STOP), ch[4] x 40 B (mean_q8 i32, ac_rms_q8, fund_rms_q8, resid_rms_q8, thdn_ppm, thdn_ppm_max,
+# ac_rms_q8_min, ac_rms_q8_max, min i16, max i16, rail_hits), raw 64 x 4 i16.  Channels: L I, L V, R I, R V.
+# Pass lines (SENSE_CAPTURE_STAGE0.md section 4, stated before the run):
+#   1a  : FACTS PLATFORM set, start OK, rate 48000 +-0.5 %, ADMAC errors 0, no short chunk, no rail hit, |mean| <= 20 LSB.
+#   1a1 : (1a' at -60 dB) the 1a lines, and STOP (distorted, do not go to 1b) when a V channel's THD+N > 50 %.
+#   1b  : the 1a lines; V fundamental within +-3 dB of the level (outside +-6 dB: the level assumption is wrong, stop);
+#         THD+N < 3 % clean, > 10 % distorted, 3-10 % inconclusive (repeat at -6 dB); I/V = 4.9 ohm +-50 %; L/R within 1 dB.
+# The step comes from the environment (the param line is pinned by the package test): AA_SENSE_STEP = 1a | 1a1 | 1b
+# (1a1 = 1a' at -60 dB), AA_SENSE_LEVEL_DB = the 1b volume in dB below full scale at the 16 dBV cap (default -40).
+$SenseStep = if ($env:AA_SENSE_STEP -in @('1a', '1a1', '1b')) { $env:AA_SENSE_STEP } else { '1a' }
+$SenseLevelDb = if ($env:AA_SENSE_LEVEL_DB) { [double]$env:AA_SENSE_LEVEL_DB } else { -40.0 }
+$script:SnPass = 0; $script:SnFail = 0
+function SnMark($ok) { if ($ok) { $script:SnPass++; return 'PASS' } $script:SnFail++; return 'FAIL' }
+$SnRegs = @('STATUS', 'MCLK_CONF', 'SYNCGEN_STATUS', 'SYNCGEN_MCLK_SEL', 'SYNCGEN_HI', 'SYNCGEN_LO', 'TX_CONF', 'TX_BITSTART',
+            'RXB_STATUS', 'RXB_PORT', 'RXB_CONF', 'RXB_BITSTART', 'RXB_MASK0', 'RXB_MASK1', 'HP_PORT_ENABLES', 'HP_PORT_CLOCK_SEL',
+            'HP_PORT_DATA_SEL', 'SW_ADAPTER_B', 'AD_CHAN_CTL', 'AD_CARVEOUT', 'AD_BUS_WIDTH', 'AD_FIFOCTL', 'AD_INTMASK', 'AD_RX_SRAM')
+$SnCh = @('L I', 'L V', 'R I', 'R V')
+$sn = $p.SpkSenseRcpt
+$snSt = InstState $sn
+$snVerdict = 'NO DATA'
+if ($sn -and $snSt -ne 'CURRENT') { 'SpkSenseRcpt ' + (InstText $sn) + ' - not judged' }
+if ($sn -and $sn.Length -ge 1008 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 1) {
+    $h = 0..11 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 4 * $_) }
+    $facts = $h[9]
+    $rate = if ($h[10] -gt 0 -and $h[3] -ge 2) { ($h[3] - 1) * $h[2] * 1e6 / $h[10] } else { 0 }
+    'SpkSenseRcpt v1 bytes=' + $h[1] + ' step=' + $SenseStep + ' chunks=' + $h[3] + ' short=' + $h[4] + ' starts=' + $h[5] +
+        ' startStatus=' + (H8 $h[6]) + ' stops=' + $h[7] + ' admacErrors=' + $h[8] + ' elapsedUs=' + $h[10] + ' maxGapUs=' + $h[11]
+    '  facts=' + (H8 $facts) + ' (bit 1 PLATFORM = m1n1 A1 polled every mca-switch gate, MCA2 included, to ACTIVE): ' +
+        (SnMark ($facts -ne 0xffffffffL -and ($facts -band 2) -ne 0))
+    '  start status 0: ' + (SnMark ($h[6] -eq 0))
+    '  rate ' + [math]::Round($rate, 1) + ' frames/s (48000 +-0.5 %): ' + (SnMark ([math]::Abs($rate - 48000) -le 240))
+    '  ADMAC errors 0 and no short chunk: ' + (SnMark ($h[8] -eq 0 -and $h[4] -eq 0))
+    for ($pt = 0; $pt -lt 3; $pt++) {
+        $w = 0..23 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 48 + 96 * $pt + 4 * $_) }
+        '  regs ' + @('BEFORE', 'STARTED', 'STOP')[$pt] + ': ' + ((0..23 | ForEach-Object { $SnRegs[$_] + '=' + $(if ($w[$_] -eq 0xffffffffL) { '--' } else { H8 $w[$_] }) }) -join ' ')
+    }
+    $ch = @()
+    for ($c = 0; $c -lt 4; $c++) {
+        $o = 336 + 40 * $c
+        $ch += [pscustomobject]@{
+            Mean = [BitConverter]::ToInt32($sn, $o) / 256.0; Ac = [BitConverter]::ToUInt32($sn, $o + 4) / 256.0
+            Fund = [BitConverter]::ToUInt32($sn, $o + 8) / 256.0; Resid = [BitConverter]::ToUInt32($sn, $o + 12) / 256.0
+            Thdn = [int64][BitConverter]::ToUInt32($sn, $o + 16); ThdnMax = [int64][BitConverter]::ToUInt32($sn, $o + 20)
+            AcMin = [BitConverter]::ToUInt32($sn, $o + 24) / 256.0; AcMax = [BitConverter]::ToUInt32($sn, $o + 28) / 256.0
+            Min = [BitConverter]::ToInt16($sn, $o + 32); Max = [BitConverter]::ToInt16($sn, $o + 34); Rails = [BitConverter]::ToUInt32($sn, $o + 36) }
+    }
+    for ($c = 0; $c -lt 4; $c++) {
+        $x = $ch[$c]
+        $thdnText = if ($x.Thdn -eq 0xffffffffL) { 'not judged (fundamental < 1 LSB rms)' } else { ([math]::Round($x.Thdn / 1e4, 3)).ToString() + ' %' }
+        '  ' + $SnCh[$c] + ': mean=' + [math]::Round($x.Mean, 2) + ' LSB acRms=' + [math]::Round($x.Ac, 2) + ' (noise range ' +
+            [math]::Round($x.AcMin, 2) + '..' + [math]::Round($x.AcMax, 2) + ') fund=' + [math]::Round($x.Fund, 2) + ' resid=' +
+            [math]::Round($x.Resid, 2) + ' LSB rms THD+N=' + $thdnText + ' max=' + [math]::Round($x.ThdnMax / 1e4, 3) +
+            ' % min/max=' + $x.Min + '/' + $x.Max + ' rails=' + $x.Rails
+        '    no rail hit: ' + (SnMark ($x.Rails -eq 0))
+        '    |mean| <= 20 LSB: ' + (SnMark ([math]::Abs($x.Mean) -le 20))
+    }
+    $vScale = 14.0 / 32768; $iScale = 3.75 / 32768
+    if ($SenseStep -eq '1a1') {
+        $bad = @(1, 3) | Where-Object { $ch[$_].Thdn -ne 0xffffffffL -and $ch[$_].Thdn -gt 500000 }
+        '  1a1 (-60 dB): V-channel THD+N > 50 % = distorted, stop, do not go to 1b: ' + $(if ($bad) { 'DISTORTED - STOP' } else { 'not distorted - continue to 1b' })
+        if ($bad) { $script:SnFail++ } else { $script:SnPass++ }
+    }
+    if ($SenseStep -eq '1b') {
+        $wantV = 6.31 * [math]::Pow(10, $SenseLevelDb / 20)
+        foreach ($v in 1, 3) {
+            $x = $ch[$v]; $vr = $x.Fund * $vScale; $db = if ($vr -gt 0) { 20 * [math]::Log10($vr / $wantV) } else { -999 }
+            '  ' + $SnCh[$v] + ' fundamental ' + [math]::Round($vr * 1000, 2) + ' mV rms vs ' + [math]::Round($wantV * 1000, 2) + ' mV (' +
+                [math]::Round($db, 2) + ' dB) within +-3 dB: ' + (SnMark ([math]::Abs($db) -le 3)) +
+                $(if ([math]::Abs($db) -gt 6) { '  OUTSIDE +-6 dB: the level assumption is wrong - stop' } else { '' })
+            $cls = if ($x.Thdn -eq 0xffffffffL) { 'not judged' } elseif ($x.Thdn -lt 30000) { 'CLEAN' } elseif ($x.Thdn -gt 100000) { 'DISTORTED' } else { 'INCONCLUSIVE (repeat at -6 dB)' }
+            '    THD+N ' + $cls + ': ' + (SnMark ($cls -eq 'CLEAN'))
+            $ir = $ch[$v - 1].Fund * $iScale
+            $z = if ($ir -gt 0) { $vr / $ir } else { 0 }
+            '    I/V impedance ' + [math]::Round($z, 2) + ' ohm (4.9 +-50 %): ' + (SnMark ($z -ge 2.45 -and $z -le 7.35))
+        }
+        $lr = if ($ch[1].Fund -gt 0 -and $ch[3].Fund -gt 0) { 20 * [math]::Log10($ch[1].Fund / $ch[3].Fund) } else { 99 }
+        '  L/R V within 1 dB (' + [math]::Round($lr, 2) + ' dB): ' + (SnMark ([math]::Abs($lr) -le 1))
+    }
+    '  raw frames (L I, L V, R I, R V) 0..7: ' + ((0..7 | ForEach-Object { $f = $_; '[' + ((0..3 | ForEach-Object { [BitConverter]::ToInt16($sn, 496 + 8 * $f + 2 * $_) }) -join ',') + ']' }) -join ' ')
+    $snVerdict = if ($script:SnFail -eq 0) { 'PASS' } else { 'FAIL' }
+} elseif ($sn -and $snSt -eq 'CURRENT') { 'SpkSenseRcpt: unknown version or size ' + $sn.Length }
+elseif (-not $sn) { 'SpkSenseRcpt none' }
+'S-SENSE ' + $SenseStep + ' VERDICT: ' + $snVerdict + ' (' + $script:SnPass + ' pass, ' + $script:SnFail + ' fail)'

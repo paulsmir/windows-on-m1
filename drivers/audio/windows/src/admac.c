@@ -316,6 +316,9 @@ BOOLEAN AaAdmacIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
         return FALSE;
     for (d = 0; d < AA_RT_DIRS; d++)
         mine |= AdAck(ctx, &ctx->Strm[d]);
+#ifdef AA_SPEAKER_PROTECTION
+    mine |= AaSenseIsrAck(ctx); /* sense stage 1: the sense RX channel on the same line */
+#endif
     if (mine)
         WdfInterruptQueueDpcForIsr(Interrupt);
     return mine;
@@ -400,6 +403,9 @@ VOID AaAdmacDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Associated)
         fault |= AdFault(ctx, &ctx->Strm[d]);
         AdDrain(ctx, &ctx->Strm[d]);
     }
+#ifdef AA_SPEAKER_PROTECTION
+    AaSenseDpc(ctx); /* sense stage 1: an error stops only the capture; no model event */
+#endif
     WdfSpinLockRelease(ctx->StreamLock);
     if (fault)
         WdfWorkItemEnqueue(ctx->FaultWork);

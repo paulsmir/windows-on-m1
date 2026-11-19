@@ -102,7 +102,7 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
     uint64_t slot_off;
     NTSTATUS status;
 
-    /* Render packets in slots 0..1, capture in 2..3: the two directions never share an IOVA. */
+    /* Render packets in slots 0..1, capture in 2..3, speaker 4..5, sense chunks 6..7: no two share an IOVA. */
     if (!Buffer->Va || AaRtIovaOffset(Dir, Index, Ctx->Machine->dma_window_bytes, &slot_off) ||
         Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
@@ -183,4 +183,7 @@ VOID AaDartFreeTables(_In_ PAA_DEVICE_CONTEXT Ctx)
             Ctx->Strm[d].Packets[i].Mapped = FALSE;
             Ctx->Strm[d].Packets[i].Iova = 0;
         }
+#ifdef AA_SPEAKER_PROTECTION
+    AaSenseDartFreed(Ctx);
+#endif
 }

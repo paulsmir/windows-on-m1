@@ -347,16 +347,33 @@ static NTSTATUS Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_model_act A)
         if (!NT_SUCCESS(status))
             for (i = 0; i < AA_RT_PACKETS; i++)
                 AaDmaUnmap(Ctx, &s->Packets[i], TRUE); /* no half-mapped direction (model: unmapped) */
+#ifdef AA_SPEAKER_PROTECTION
+        if (NT_SUCCESS(status) && dir == AA_RT_SPEAKER)
+            AaSenseMap(Ctx); /* sense stage 1: its chunk buffers with the speaker packets; a failure only disables sense */
+#endif
         return status;
     case AA_MA_UNMAP: {
         BOOLEAN mmio = AaModelActionIsMmio(&Ctx->Model, A) ? TRUE : FALSE;
+#ifdef AA_SPEAKER_PROTECTION
+        if (dir == AA_RT_SPEAKER)
+            AaSenseUnmap(Ctx, mmio); /* a running capture stops before its slots go */
+#endif
         for (i = 0; i < AA_RT_PACKETS; i++)
             AaDmaUnmap(Ctx, &s->Packets[i], mmio);
         return STATUS_SUCCESS;
     }
     case AA_MA_PK_ALLOC:
-        return AaPacketsAllocate(Ctx, dir);
+        status = AaPacketsAllocate(Ctx, dir);
+#ifdef AA_SPEAKER_PROTECTION
+        if (NT_SUCCESS(status) && dir == AA_RT_SPEAKER)
+            AaSenseAllocate(Ctx);
+#endif
+        return status;
     case AA_MA_PK_FREE:
+#ifdef AA_SPEAKER_PROTECTION
+        if (dir == AA_RT_SPEAKER)
+            AaSenseFree(Ctx);
+#endif
         AaPacketsFree(Ctx, dir);
         return STATUS_SUCCESS;
     case AA_MA_FSM_PREPARE:

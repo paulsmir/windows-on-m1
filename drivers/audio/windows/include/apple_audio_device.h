@@ -30,6 +30,7 @@
 #include "speaker_supervisor.h" /* stage 3, build flag only (SPEAKER_STAGE3.md) */
 #include "apple_audio_spk_link.h" /* track B: the speaker render stream (P3 TX part) */
 #include "apple_audio_spk_rcpt.h" /* receipts package after EXP2770: SpkLinkRcpt, SpkPcmRcpt */
+#include "apple_audio_spk_sense.h" /* sense stage 1: SpkSenseRcpt (diagnostic) */
 #endif
 
 #define AA_POOL_TAG 'oduA'
@@ -332,6 +333,21 @@ typedef struct _AA_DEVICE_CONTEXT {
     BOOLEAN SpkB3Armed;       /* SpeakerB3Prepare = 1 at PrepareHardware (model off): run once at D0 entry */
     struct ss_b3_rcpt SpkB3;  /* its receipt (SpkB3Rcpt) */
     ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
+    /* Sense stage 1 (speaker_sense.c; diagnostic, the protection model never reads it).  SenseBuf: the device model
+     * (LinkLock) with the speaker direction's packets; SenseMapped, SenseRunning, SenseLink*, the counters and
+     * SenseRcpt: StreamLock (the DPC drains and analyses); the speaker model (SpkLock) starts and stops. */
+    BOOLEAN SenseHasChannel;  /* the machine names a sense RX channel (AaMachineSenseAdmacChannel) */
+    ULONG SenseChannel;
+    AA_RT_BUFFER SenseBuf[AA_RT_RING_PACKETS];
+    BOOLEAN SenseMapped;
+    BOOLEAN SenseRunning;
+    BOOLEAN SenseLinkValid;
+    struct aa_link_config SenseLink; /* for the stop (RXB of the sense FE only) */
+    ULONGLONG SenseCompleted;
+    volatile LONG SenseErrPending;
+    ULONGLONG SenseFirstQpc;
+    ULONGLONG SenseLastQpc;
+    struct aa_snr SenseRcpt;
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
@@ -480,4 +496,18 @@ VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Va
 VOID AaSpeakerRcptPte(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ ULONGLONG Pte);
 VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet);
+/* speaker.c: the guard page's FACTS when its ID answers, else SDZP_DROPPED (sense stage 1 power proof) */
+ULONG AaSpeakerGuardFacts(_In_ PAA_DEVICE_CONTEXT Ctx);
+/* speaker_sense.c (sense stage 1, diagnostic) */
+VOID AaSensePrepare(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseAllocate(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseFree(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseMap(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseUnmap(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ BOOLEAN Invalidate);
+VOID AaSenseDartFreed(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_config *L);
+VOID AaSenseStop(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx);
+BOOLEAN AaSenseIsrAck(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx);
 #endif

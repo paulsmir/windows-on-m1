@@ -72,6 +72,14 @@ static void PageWrite(void *C, uint32_t Offset, uint32_t Value)
     WRITE_REGISTER_ULONG((volatile ULONG *)(m->Virtual + Offset), Value);
 }
 
+/* Sense stage 1 power proof (speaker_sense.c): FACTS only from a page that answers with its ID. */
+ULONG AaSpeakerGuardFacts(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    if (PageRead(Ctx, SDZP_REG_ID) != SDZP_ID_VALUE)
+        return SDZP_DROPPED;
+    return PageRead(Ctx, SDZP_REG_FACTS);
+}
+
 static uint64_t PageNow(void *C)
 {
     UNREFERENCED_PARAMETER(C);
@@ -224,7 +232,7 @@ static NTSTATUS AmpRun(PAA_DEVICE_CONTEXT Ctx, const struct aa_plan *Plan)
     return r == SS_AMP_OK ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
-/* P3: speaker link and TX DMA (track B, speaker_stream.c); V/I sense capture not yet (NOT_SUPPORTED). */
+/* P3: speaker link and TX DMA (track B, speaker_stream.c); V/I sense capture (stage 1, diagnostic: speaker_sense.c). */
 static NTSTATUS LinkAction(PAA_DEVICE_CONTEXT Ctx, UCHAR Kind)
 {
     return AaSpeakerLinkAction(Ctx, Kind);

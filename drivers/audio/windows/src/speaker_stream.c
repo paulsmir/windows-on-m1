@@ -30,7 +30,8 @@
  * headphone link: speaker FE cluster 1, ports 0/1 (port registers 0x600-0x608 of clusters 0 and 1),
  * NCO 1 and DMA adapter 1 against headphone FE cluster 0 (registers 0x000-0x5ff), port 2, NCO 0 and
  * adapter 0 - so no common MCA lock is needed for TX (SPEAKER_STAGE3 5b N3: none of its shared words
- * exists for this pair; the sense RX on cluster 2 will revisit it).
+ * exists for this pair).  The sense capture (stage 1, speaker_sense.c) writes only the sense FE's own cluster
+ * registers below the port registers and its DMA adapter B: no word shared with either link.
  *
  * User volume: an ACX volume and mute element on the circuit.  The level (the louder channel) is
  * clamped to the build's stage ceiling (speaker_stage.h, S = -30 dB in the first-sound build) and handed
@@ -75,6 +76,7 @@ VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     WdfSpinLockAcquire(Ctx->StreamLock);
     AaSprReset(&Ctx->SpkPcm, &Ctx->SpkPcmState);
     WdfSpinLockRelease(Ctx->StreamLock);
+    AaSensePrepare(Ctx); /* sense stage 1: the sense channel and SpkSenseRcpt */
 }
 
 /* SpkLock held (speaker drain): the link for the model's current action, or nothing. */
@@ -186,10 +188,14 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         status = STATUS_SUCCESS;
         break;
     case AA_SA_SENSE_START:
-        status = STATUS_NOT_SUPPORTED; /* V/I sense (cluster 2 RX) is a later stage; ceiling-only mode needs none */
+        /* Sense stage 1 (diagnostic, speaker_sense.c): the consumer link only for the model's own SENSE_START; a
+         * failure is the model's sense_failed and never blocks the speakers (ceiling-only mode needs no sense). */
+        status = AaMachineSenseLink(Ctx->Machine, AA_SPK_RATE, &Ctx->Spk.model, AaSpkNext(&Ctx->Spk.model), &l)
+                     ? STATUS_DEVICE_CONFIGURATION_ERROR : AaSenseStart(Ctx, &l);
         break;
     case AA_SA_SENSE_STOP:
-        status = STATUS_SUCCESS;
+        AaSenseStop(Ctx);
+        status = STATUS_SUCCESS; /* teardown always advances */
         break;
     default:
         status = STATUS_INVALID_PARAMETER;
@@ -601,6 +607,7 @@ VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx)
     WdfWaitLockRelease(Ctx->SpkLock);
     if (!up)
         SpkRcptPublish(Ctx);
+    AaSenseRcptPublish(Ctx); /* sense stage 1: the DPC's analysis, once a second */
 }
 
 /* DPC, StreamLock held: the boundary the DMA has just crossed (SpkPcmRcpt v2).  The engine writes ahead of
