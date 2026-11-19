@@ -212,7 +212,7 @@ void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const st
 
 uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
 {
-    uint64_t units, into = 0, ms;
+    uint64_t units, end;
 
     if (a.kind == AA_SA_SDZ_RENEW)
         units = a.arg;
@@ -220,14 +220,16 @@ uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now)
         units = AA_SPK_LEASE_UNITS;
     else
         return 0;
-    if (!units)
-        return 0; /* not a lease: m1n1 refuses 0 and zeroes LEASE_MS, so a RENEW with it expires at once */
-    if (ss && now > ss->time_base)
-        into = (now - ss->time_base) % SS_TICK_TICKS; /* time already spent in this period */
-    ms = units * SS_TICK_MS - (into + 9999u) / 10000u; /* round the spent part up: shorter lease */
-    /* One unit and more than 49 ms into the period rounds to 0 (review audio-p2-guard 11): send the smallest lease
-     * m1n1 accepts.  It outlives the model's period boundary by less than 1 ms, far inside the 50 ms tick. */
-    return ms ? (uint32_t)ms : 1u;
+    if (!ss || !units)
+        return 0; /* not a lease */
+    /* D10 / F2: the model's lease ends `units` periods after the period base it counts from
+     * (time_base, set by SsElapse at the start of this drain).  Whatever time passed since - whole
+     * periods included - is subtracted, never taken modulo; rounded down, so m1n1's deadline is
+     * never later than the model's belief.  Nothing left = 0: the command is not sent. */
+    end = ss->time_base + units * SS_TICK_TICKS;
+    if (now >= end)
+        return 0;
+    return (uint32_t)((end - now) / 10000u);
 }
 
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq)
@@ -379,6 +381,11 @@ struct aa_spk_ev SsSenseBlock(struct ss_ctx *ss, const int16_t *frames, uint32_t
 
     if (!ss || !ss->model.enabled)
         return Ev(SS_NO_EVENT, 0);
+    if (capture_start > now) {
+        /* F10: a capture that starts in the future would read as age 0 (the longest lease) */
+        ss->sense_refused++;
+        return Ev(SS_NO_EVENT, 0);
+    }
     (void)SpProcessBlock(&ss->prot, frames, nframes, rate, now);
     if (now > capture_start)
         age = (now - capture_start) / SS_TICK_TICKS;

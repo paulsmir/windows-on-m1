@@ -57,6 +57,7 @@ struct ss_ctx {
     struct sdzp_res sdz_renew;     /* outcome of the last RENEW request */
     uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
     struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
+    uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
 };
 
 /*
@@ -124,9 +125,9 @@ int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint32_t lease_ms);
 /* AA_SE_SDZ_RETRY when a RETRY/REVOKE outcome's time has come and the model waits for it, else
  * SS_NO_EVENT.  The glue submits it from the protection timer. */
 struct aa_spk_ev SsSdzRetryEvent(struct ss_ctx *ss);
-/* SDZ_RENEW / SDZ_RELEASE: the lease to request from m1n1, in milliseconds, measured to the
- * model's period boundary so that m1n1's deadline and the model's TIME count coincide (never
- * later than the model believes). */
+/* SDZ_RENEW / SDZ_RELEASE: the lease to request from m1n1, in milliseconds: the time left to the
+ * model's own expiry (time_base + units periods), rounded down, never a modulo (D10); 0 when
+ * nothing is left (the command is then not sent). */
 uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now);
 
 /* Apply the timer periods elapsed since the last call as the model's TIME (before any event). */

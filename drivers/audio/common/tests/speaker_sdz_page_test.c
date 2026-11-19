@@ -1170,7 +1170,7 @@ static void TestLeaseFromElapsedTime(void)
             a.arg = (uint8_t)units;
             ms = SsLeaseMs(&ss, a, ss.time_base + into);
             CHECK(ms == (uint32_t)(left / 10000u));                       /* floor: never past the belief */
-            CHECK(ss.time_base + into + SDZP_MS(ms) <= ss.time_base + (uint64_t)units * SDZP_MS(SS_TICK_MS));
+            CHECK(!ms || ss.time_base + into + SDZP_MS(ms) <= ss.time_base + (uint64_t)units * SDZP_MS(SS_TICK_MS));
         }
     }
     /* the review's probe: RENEW 2 units 75 ms into the drain -> 25 ms (the modulo gave 75) */

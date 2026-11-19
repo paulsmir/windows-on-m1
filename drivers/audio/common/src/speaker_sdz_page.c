@@ -310,9 +310,10 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
         return Finish(p, cmd, Res(SDZP_HARD, (uint8_t)(p->hard ? SDZP_L_LATCHED : SDZP_L_NO_PAGE), NO_STATE, 0));
     }
     if (!lease_ms) {
+        /* D10: nothing left of the model's belief (time passed inside the drain): not sent */
         Inc(&p->local_refusals);
-        Latch(p, SDZP_L_LEASE); /* the supervisor never asks for 0 ms: a defect, fail closed */
-        return Finish(p, cmd, Res(SDZP_HARD, SDZP_L_LEASE, NO_STATE, 0));
+        Schedule(p);
+        return Finish(p, cmd, Res(SDZP_RETRY, SDZP_L_LEASE, NO_STATE, 1));
     }
     now = Now(p);
     if ((p->retry_pending && now < p->retry_at) || (p->low_at && now < p->low_at + SDZP_MIN_LOW)) {

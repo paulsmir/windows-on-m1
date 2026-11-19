@@ -237,14 +237,17 @@ static void CheckHardware(const struct sim *s, int settled)
             continue;
         /* H1: output possible -> evidence no older than Asahi's 250 ms */
         CHECK(s->newest_fresh_capture && s->now - s->newest_fresh_capture <= MS(ASAHI_LOCK_MS));
-        if (settled && s->ss.prot.state == SP_STATE_PROTECTED && !s->ss.model.i2c_failed) {
+        /* (H6 and H4 apply while the model holds SDZ: once its belief ran out, m1n1's lease may
+         * still run for the landing delay of the last renewal, <= 15 ms, with the amps where the
+         * model left them - F7(ii), bounded by the evidence window) */
+        if (settled && s->ss.model.sdz && s->ss.prot.state == SP_STATE_PROTECTED && !s->ss.model.i2c_failed) {
             uint32_t limit = s->ss.amp->dvc_reg_for_cdb(s->ss.prot.group_gain_cdb);
             CHECK(s->dvc[i] >= limit); /* H6: never less attenuating than the limit now */
         }
     }
     if (settled && (s->ss.prot.state == SP_STATE_FAULT || s->ss.model.fault) && !s->ss.model.drop_failed &&
         s->ss.model.res)
-        CHECK(!s->sdz); /* H4 */
+        CHECK(!s->sdz || (!s->ss.model.sdz && s->now + MS(15) >= s->lease_end)); /* H4 */
 }
 
 /* D10 / F2: time passes inside a drain (slow I2C up to 100 ms per transfer, a preempted work item):
