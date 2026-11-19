@@ -1526,6 +1526,37 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         for word in ("SpkSenseRcpt", "1008", "THD+N", "facts", "PLATFORM", "rate", "rails", "'SpkSenseRcpt'"):
             self.assertIn(word, ps)
 
+    def test_sense_decoder_table_pinned_to_the_c_plans(self):
+        # EXP2772's four FAILs were table errors: the decoder's S-SENSE expected values come from the C plans the
+        # driver executes (sense_table_dump.c), each a subset of what the plans wrote; the headphone port registers
+        # are written by no sense plan and are judged unchanged across BEFORE / STARTED / STOP.
+        import subprocess, tempfile
+        common = ROOT / "drivers" / "audio" / "common"
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "std"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(common / "include"),
+                            str(common / "tests" / "sense_table_dump.c"), *sorted(str(x) for x in (common / "src").glob("*.c")),
+                            "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True).stdout
+        self.assertIn("sense_table_dump: done", out)
+        plan = {}
+        for m in re.finditer(r"^id (\d+) (?:mask (0x[0-9a-f]+) value (0x[0-9a-f]+)|none)$", out, re.M):
+            plan[int(m.group(1))] = None if m.group(2) is None else (int(m.group(2), 16), int(m.group(3), 16))
+        self.assertEqual(len(plan), 24)
+        for hp in (14, 15, 16):
+            self.assertIsNone(plan[hp])  # no sense plan writes the headphone port registers
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        exp = re.findall(r"@\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)", ps[ps.index("$SnExp = @("):ps.index("# end SnExp")])
+        self.assertGreaterEqual(len(exp), 18)
+        for i, mask, value in exp:
+            i, mask, value = int(i), int(mask, 16), int(value, 16)
+            self.assertIsNotNone(plan[i], i)
+            pm, pv = plan[i]
+            self.assertEqual(mask & ~pm, 0, i)       # judged bits are bits the plans wrote
+            self.assertEqual(value & mask, pv & mask, i)
+        for word in ("HP port registers unchanged (BEFORE = STARTED = STOP)", "RX SRAM >= 0x1000"):
+            self.assertIn(word, ps)
+
     def test_amp_snapshot_before_fsm_start(self):
         # Run-order change (architect, after EXP2774): the 32-register TDM/format snapshot after the amp init (and the
         # floor write that follows the release), immediately before FSM_START executes; the 5-register protective
