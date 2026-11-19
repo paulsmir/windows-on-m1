@@ -1076,7 +1076,16 @@ static void TestSpeakerPath(void)
     /* F6: 2 ms after SDZ high before the first transfer (Linux tas2770: 1-2 ms) */
     CHECK(plan.count > 1 && plan.ops[0].kind == AA_OP_DELAY_US && plan.ops[0].value >= 2000u);
     CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG0)) && op->value == 0x06u);
-    CHECK((op = FindAmp(&plan, 0, TAS2770_REG_TDM_CFG4)) && op->mask == 0x30u && op->value == 0x20u);
+    /* DT dai-tdm-idle-mode = "zero" for both speaker codecs (macaudio.c -> SND_SOC_DAI_TDM_IDLE_ZERO):
+     * Linux tas2770_set_dai_tdm_idle sets TDM_CFG4 TX_KEEPER and clears TX_FILL (idle SDOUT slots driven 0) */
+    CHECK(TAS2770_TDM_CFG4_TX_KEEPER == 0x20u && TAS2770_TDM_CFG4_TX_FILL == 0x10u);
+    for (i = 0; i < 2u; i++) {
+        CHECK(Tas2770PlanInit(i ? &right : &left, (uint8_t)i, &plan) == 0);
+        CHECK((op = FindAmp(&plan, (uint8_t)i, TAS2770_REG_TDM_CFG4)) &&
+              op->mask == (TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL) &&
+              op->value == TAS2770_TDM_CFG4_TX_KEEPER);
+    }
+    CHECK(Tas2770PlanInit(&left, 0, &plan) == 0);
     for (i = 0; i < plan.count; i++)
         if (plan.ops[i].offset == TAS2770_REG_PWR_CTRL)
             CHECK(plan.ops[i].value == TAS2770_PWR_CTRL_SHUTDOWN); /* init never leaves shutdown */

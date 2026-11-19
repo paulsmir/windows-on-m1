@@ -275,6 +275,13 @@ static void TestRefusals(void)
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_TDM_CFG3, 0xffu, 0x33u);
     CHECK(AgOp(&g, &lim, &o) == 0);
+    /* idle mode "zero" only (DT dai-tdm-idle-mode): keeper on, fill off; Hi-Z fill or keeper off refused */
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG4, 0x30u, TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL);
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_VALUE);
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG4, 0x30u, 0u);
+    CHECK(AgOp(&g, &lim, &o) == -1);
+    o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG4, 0x30u, TAS2770_TDM_CFG4_TX_KEEPER);
+    CHECK(AgOp(&g, &lim, &o) == 0);
     o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG5, 0x7fu, 0x04u); /* enable bit missing */
     CHECK(AgOp(&g, &lim, &o) == -1);
     o = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG6, 0x7fu, 0x47u);
