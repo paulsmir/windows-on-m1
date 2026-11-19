@@ -108,6 +108,46 @@ class J313AudioContractTests(unittest.TestCase):
             self.assertNotRegex(text, r"(?i)\bj\d{3}\b|\bt8\d{3}\b|\bt60\d\d\b|J313_", f.name)
             self.assertNotRegex(text, r"0x2[0-9a-fA-F]{8}", f"{f.name}: physical address literal")
 
+    def test_common_code_names_no_codec_model_outside_codec_files(self):
+        # Owner's standing requirement (review track A, portability): common code names no codec or amplifier
+        # model outside the codec-specific files (apple_audio_codecs.c/.h); amplifier facts (write list, read
+        # list, power and volume codes, plans) come from the amp backend the machine entry selects, machine facts
+        # (gain cap, amp count) from the machine table.
+        common = ROOT / "drivers" / "audio" / "common"
+        codec_files = {"apple_audio_codecs.c", "apple_audio_codecs.h"}
+        files = [f for f in list((common / "src").glob("*.c")) + list((common / "include").glob("*.h"))
+                 if not f.name.endswith(".generated.c") and f.name not in codec_files]
+        for f in files:
+            code = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read_text(), flags=re.S)
+            self.assertNotRegex(code, r"(?i)tas27\d\d|tas57\d\d|cs42l8\d|sn01277\d", f.name)
+        stage = (common / "include" / "speaker_stage.h").read_text()
+        self.assertNotRegex(stage, r"GAIN_CAP_STEP|DVC_CODE|0xc8")  # no amp register semantics in the stage header
+        for name in ("speaker_amp_gate.h", "speaker_supervisor.h"):
+            hdr = (common / "include" / name).read_text()
+            self.assertNotRegex(hdr, r"#define (AG|SS)_MAX_AMPS 2u", name)  # one capacity: AA_MAX_AMPS
+
+    def test_stage_s_power_at_each_machines_cap(self):
+        # S stays a compile-time ceiling (speaker_stage.h, centi-dB below full scale); what it means in power depends
+        # on each machine's gain cap and speaker impedance.  The generator refuses a machine whose cap and impedance
+        # put the worst-case signal at S (full-scale square) above the machine's stage_s_max_mw.
+        s_cdb = int(re.search(r"#define AA_SPK_STAGE_S_CDB \((-?\d+)\)",
+                              (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_stage.h").read_text()).group(1))
+        self.assertEqual(gen.stage_s_cdb(), s_cdb)
+        mw = gen.stage_s_worst_mw(self.c)
+        self.assertAlmostEqual(mw, 16.25, delta=0.1)  # 16 dBV cap, 4.9 ohm, -30 dB (SPEAKER_STAGE3 4.9)
+        self.assertGreaterEqual(self.c["speakers"]["stage_s_max_mw"], mw)
+        self.assertTrue(self.c["speakers"].get("stage_s_source"))
+        data = json.loads(self.path.read_text())
+        data["speakers"]["amp_gain_cap_step"] = 20  # +5 dB: S would exceed the bound
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "j313-audio.json"
+            p.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                gen.load_contract(p)
+        # the amp count is bounded by the one capacity constant in apple_audio_machine.h
+        self.assertEqual(gen.max_amps(), int(re.search(r"#define AA_MAX_AMPS (\d+)u",
+                         (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_machine.h").read_text()).group(1)))
+
     def test_speaker_admac_tx_channel_follows_the_channel_rule(self):
         # Track B request 2026-11-19: the speaker link's ADMAC TX channel is cluster 1 TXA = 4 x 1 + 0 = 4 (config
         # admac_channel_rule, t8103.dtsi dma-names; the live ADT shows macOS on channel 4 for mca1a).  Generated, and
