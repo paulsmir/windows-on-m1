@@ -8,6 +8,10 @@ Inside S1b there is one **ATOMIC CONTRACT: "m1n1 route + driver connect".** Reas
 
 Every step boots the ISP firmware, so the **indicator must be observed**: by Pavel until the phone observer's control has passed. Expected **dark** in both steps; no `CH_START` exists in a stage-1 build. Lit = privacy finding, stop the camera line (PRIVACY.md).
 
+**Indicator evidence for the 0.10.1.x packages: not observed.** EXP2740 observed dark with 0.7.1.1 only; nothing about 0.10.1.1 or 0.10.1.3 has been seen on hardware. "Dark" below is the pass criterion the operator checks, not a result.
+
+**Diagnostic receipts stay on the bench.** Both packages are diagnostic builds, so their receipts carry firmware physical addresses and register snapshots. They stay in `.local` on the bench Mac; only counts, status codes and pass/fail go into EXPERIMENTS.md or CHANGES.csv.
+
 ## Packages (one source, commit `91f279769fb966bb36e5feee82851554d487eb83`; registry `drivers/webcam/windows/PACKAGES.json`)
 
 | Step | Version | Location | `AppleIsp.sys` | `.inf` | `.cat` |
@@ -46,7 +50,7 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 | AispIrqConnect / AispIspIrqs / AispDartFaults | 0 / 0 / 0 | no interrupt path in this build |
 | BootError / DiagTaken / QuiesceTimeouts / SvcFaulted | 0 | deadline waits did not fire early |
 | No bugcheck, device OK at T+30 s and T+70 s, clean removal | — | F2 (stack) and teardown |
-| Indicator | observed dark | — |
+| Indicator (pass criterion; evidence for 0.10.1.1: not observed) | dark, observed by the operator | — |
 
 **Fail:** any EXP2740 receipt differs, any bugcheck, or DiagTaken 1. The first differing receipt names the fix.
 
@@ -71,7 +75,7 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 | AispIspIrqs | **≥ 1**; note if > 64 |
 | AispDartFaults / AispDartFault | 0 / zero |
 | HV log | the 10 s census `HV: IRQSTAT … v246=n` with n ≥ 1 in a window after the install (hypervisor-side delivery; it lists the top 8 per window, so a quiet 251 may be absent); no PACED, STORM or UNHANDLED for 246/251; `BUGCHECK code=0` at restart. The `IRQ route enabled` lines are **not** a criterion: the counter is shared and used up by the standing boot |
-| Indicator | observed dark |
+| Indicator (pass criterion; evidence for 0.10.1.3: not observed) | dark, observed by the operator |
 
 | Fail | Meaning | Next |
 |---|---|---|

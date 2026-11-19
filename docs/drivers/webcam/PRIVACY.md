@@ -129,8 +129,8 @@ So the guarantee has two halves:
 | Build | Flags | Can start the sensor channel | Receipts | Bench now |
 |---|---|---|---|---|
 | Stage 0 | — | no (no MMIO) | contract only | yes |
-| Stage 1 (+ diag, + irq) | `AppleIspStage=1` (`Diag`, `Irq`) | no (no pin) | + boot; diag: registers, physical addresses | yes, indicator observed |
-| Stage 2 **default** = S2a | `AppleIspStage=2`, NoStart=1 | **no**: `CH_START` is never constructed | + stream counters | yes, indicator observed |
+| Stage 1 (+ diag, + irq) | `AppleIspStage=1` (`Diag`, `Irq`) | no (no pin) | + boot; diag: registers, physical addresses (stay on the bench Mac, never tracked) | yes, with the indicator watched. Indicator for 0.10.1.x: **not observed** (EXP2740 = 0.7.1.1 only) |
+| Stage 2 **default** = S2a | `AppleIspStage=2`, NoStart=1 | **no**: `CH_START` is never constructed | + stream counters; diag as above | yes, with the indicator watched. Indicator for 0.10.2.x: **not observed** |
 | Stage 2 start-capable | `AppleIspStage=2 -NoStart 0` | yes, through D1 only | as above | **no**: blocked until the second review passes (PACKAGES.json `bench`) |
 
 **P8, pin creation.**
