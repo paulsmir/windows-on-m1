@@ -656,6 +656,22 @@ uint32_t bcm_scb_event(bcm_scb *m, uint32_t ev)
     }
 }
 
+uint32_t bcm_auth_mask(const uint32_t *v, uint32_t n)
+{
+    uint32_t m = 0, i;
+    for (i = 0; v && i < n; i++)
+        m |= v[i] < 31u ? 1u << v[i] : 0x80000000u;
+    return m;
+}
+
+uint32_t bcm_cipher_mask16(const uint32_t *v, uint32_t n)
+{
+    uint32_t m = 0, i;
+    for (i = 0; v && i < n; i++)
+        m |= v[i] < 15u ? 1u << v[i] : 0x8000u;
+    return m;
+}
+
 uint32_t bcm_conn_class(uint32_t psk, uint32_t open, uint32_t uc_ccmp, uint32_t uc_none, uint32_t mc_ccmp,
                         uint32_t mc_none)
 {

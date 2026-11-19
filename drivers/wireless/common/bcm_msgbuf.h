@@ -461,6 +461,31 @@ void bcm_link_info_fill(bcm_link_info *o, uint32_t chanspec, uint32_t channel, u
  * PS, 3 tossed by the firmware, 4 no ACK after retries; 15 = 15 or more). */
 #define BCM_TXBURST_MIN   10u
 #define BCM_TXBURST_WORDS 19u
+/* 0.1.70.2 (EXP2750: bursts of 65-75 non-zero statuses spread over >= 7 s, never >= 10 in one
+ * second): episodes over a sliding window of BCM_TXWIN_TICKS live ticks.  An episode starts when
+ * the window holds >= BCM_TXWIN_MIN non-zero statuses and ends when the window is empty again.
+ * Record {start ms since the association (the first non-zero second in the window), end ms
+ * since the association (the last non-zero second), total non-zero statuses, start ms since
+ * the driver start} for the first and the last episode of the association. */
+#define BCM_TXWIN_TICKS 10u
+#define BCM_TXWIN_MIN   10u
+#define BCM_TXWIN_REC   4u
+typedef struct bcm_txwin {
+    uint32_t ring[BCM_TXWIN_TICKS], ring_ms[BCM_TXWIN_TICKS], ring_drv[BCM_TXWIN_TICKS];
+    uint32_t pos, sum, active, episodes;
+    uint32_t first[BCM_TXWIN_REC], last[BCM_TXWIN_REC];
+} bcm_txwin;
+void bcm_txwin_reset(bcm_txwin *w);
+/* one live tick; nz = non-zero statuses in this second.  1 = an episode started */
+uint32_t bcm_txwin_tick(bcm_txwin *w, uint32_t nz, uint32_t ms_since_assoc, uint32_t ms_since_start);
+/* 0.1.70.2 (sheet CABLE-FREE idle window): seconds of the last 60 in which the posted-data
+ * counter did not move; the first tick only primes.  total = idle seconds since the reset. */
+typedef struct bcm_idle {
+    uint64_t bits;
+    uint32_t prev, primed, total;
+} bcm_idle;
+void bcm_idle_reset(bcm_idle *s);
+uint32_t bcm_idle_tick(bcm_idle *s, uint32_t posted_now);
 typedef struct bcm_txburst { uint32_t bursts, first[BCM_TXBURST_WORDS], last[BCM_TXBURST_WORDS]; } bcm_txburst;
 /* review N1: now - prev, or 0 when the counter went backwards (a restart, a stale base) */
 uint32_t bcm_delta_u32(uint32_t now, uint32_t prev);

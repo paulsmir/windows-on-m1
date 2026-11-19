@@ -927,6 +927,69 @@ uint32_t bcm_delta_u32(uint32_t now, uint32_t prev)
     return now >= prev ? now - prev : 0u;
 }
 
+void bcm_txwin_reset(bcm_txwin *w)
+{
+    memset(w, 0, sizeof(*w));
+}
+
+uint32_t bcm_txwin_tick(bcm_txwin *w, uint32_t nz, uint32_t ms_since_assoc, uint32_t ms_since_start)
+{
+    uint32_t i, started = 0, *rec;
+    w->sum = w->sum - w->ring[w->pos] + nz;
+    w->ring[w->pos] = nz;
+    w->ring_ms[w->pos] = ms_since_assoc;
+    w->ring_drv[w->pos] = ms_since_start;
+    w->pos = (w->pos + 1u) % BCM_TXWIN_TICKS;
+    if (!w->active && w->sum >= BCM_TXWIN_MIN) {
+        uint32_t s0 = ms_since_assoc, d0 = ms_since_start;
+        for (i = 0; i < BCM_TXWIN_TICKS; i++) {       /* the first non-zero second in the window */
+            uint32_t k = (w->pos + i) % BCM_TXWIN_TICKS;
+            if (w->ring[k]) {
+                s0 = w->ring_ms[k];
+                d0 = w->ring_drv[k];
+                break;
+            }
+        }
+        w->active = 1;
+        w->episodes++;
+        w->last[0] = s0;
+        w->last[1] = ms_since_assoc;
+        w->last[2] = w->sum;
+        w->last[3] = d0;
+        started = 1;
+    } else if (w->active) {
+        if (nz) {
+            w->last[1] = ms_since_assoc;
+            w->last[2] += nz;
+        }
+        if (w->sum == 0u)
+            w->active = 0;
+    }
+    if (w->episodes == 1u && (started || w->active || nz)) {
+        rec = w->first;
+        memcpy(rec, w->last, sizeof(w->last));
+    }
+    return started;
+}
+
+void bcm_idle_reset(bcm_idle *s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+uint32_t bcm_idle_tick(bcm_idle *s, uint32_t posted_now)
+{
+    uint64_t idle = s->primed && posted_now == s->prev ? 1u : 0u, b;
+    uint32_t n = 0;
+    s->bits = ((s->bits << 1) | idle) & ((1ull << 60) - 1u);
+    s->total += (uint32_t)idle;
+    s->prev = posted_now;
+    s->primed = 1;
+    for (b = s->bits; b; b &= b - 1u)
+        n++;
+    return n;
+}
+
 void bcm_txburst_reset(bcm_txburst *b)
 {
     memset(b, 0, sizeof(*b));

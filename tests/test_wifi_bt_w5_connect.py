@@ -73,9 +73,12 @@ class W5Connect(unittest.TestCase):
         self.assertIn("RtlSecureZeroMemory(work->Data, work->Kind == WLAN_WORK_KEYS ? sizeof(WLAN_KEYS) : sizeof(WLAN_CONNECT));", MP)
 
     def test_no_secret_or_identifier_in_receipts(self):
+        # exact exceptions, each a count and never a name: 0.1.70.2 WlanScanSsidCount is the
+        # number of SSIDs in Windows' scan request (the SSIDs themselves are not read)
+        counts = {'    BcmWriteReceipt(Device, L"WlanScanSsidCount", (ULONG)w->ScanSsidCount);'}
         for src in (MP, BUS):
             for line in src.splitlines():
-                if "BcmWriteReceipt" in line:
+                if "BcmWriteReceipt" in line and line not in counts:
                     self.assertNotRegex(line, r"->Key\b|\.Key\b|Ssid|->Bssid|Peer\b|->Mac\b|Pmk|Nonce|Eapol\w*\[|kb\b|ie\b", line)
         # RX EAPOL is counted, never copied
         rx = body(MP, "static BOOLEAN WlanRxHook(")

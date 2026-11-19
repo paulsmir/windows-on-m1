@@ -309,6 +309,12 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ConnListLen;
     volatile LONG KeyFlagsPw, KeyFlagsGrp;  /* 0.1.22.0: wsec_key flags of the last pairwise / group add (0xff none) */
     volatile LONG TeardownKeyDeletes;        /* 0.1.21.0: group-slot deletes at teardown (3 per teardown) */
+    /* 0.1.70.2: what Windows asked for in the last TASK_CONNECT (bcm_auth_mask / bcm_cipher_mask16:
+     * unicast | multicast << 16), our class (0 refused, 1 open, 2 PSK; 0xff none yet), the MFP
+     * class of the last BSS tried (0 none, 1 capable, 2 required, 0xff unknown), the SSID count
+     * of the last scan request, and the idle seconds (no data TX posted) while associated */
+    volatile LONG ConnAuthMask, ConnCipherMask, ConnClassLast, ConnBssMfp, ScanSsidCount, IdleLastMin;
+    bcm_idle Idle;
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
     volatile LONG LinkState, LinkSets;   /* 0.1.16.0: NetAdapter media state 0 unset/1 disconnected/2 connected */
@@ -971,6 +977,13 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanKeyFlagsPw", (ULONG)w->KeyFlagsPw);
     BcmWriteReceipt(Device, L"WlanKeyFlagsGrp", (ULONG)w->KeyFlagsGrp);
     BcmWriteReceipt(Device, L"WlanConnBtm", (ULONG)w->ConnBtm);
+    BcmWriteReceipt(Device, L"WlanConnAuthMask", (ULONG)w->ConnAuthMask);          /* 0.1.70.2 */
+    BcmWriteReceipt(Device, L"WlanConnCipherMask", (ULONG)w->ConnCipherMask);
+    BcmWriteReceipt(Device, L"WlanConnClass", (ULONG)w->ConnClassLast);
+    BcmWriteReceipt(Device, L"WlanConnBssMfp", (ULONG)w->ConnBssMfp);
+    BcmWriteReceipt(Device, L"WlanScanSsidCount", (ULONG)w->ScanSsidCount);
+    BcmWriteReceipt(Device, L"WlanIdleSecLastMin", (ULONG)w->IdleLastMin);
+    BcmWriteReceipt(Device, L"WlanIdleSecTotal", (ULONG)w->Idle.total);
     BcmWriteReceipt(Device, L"WlanConnHostBss", (ULONG)w->ConnHostBss);
     BcmWriteReceipt(Device, L"WlanConnN2g", (ULONG)w->ConnN2g);
     BcmWriteReceipt(Device, L"WlanConnN5g", (ULONG)w->ConnN5g);
@@ -1842,6 +1855,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         if (bcm_beacon_fixed(b->Frame, b->FrameLen, (int)w->BeaconHeader, &capInfo, &bies, &bieLen) >= 0 &&
             (rsn = bcm_ie_find(bies, bieLen, 0x30)) != NULL)
             mfp = bcm_rsn_mfp(rsn, 2u + (size_t)rsn[1]);
+        InterlockedExchange(&w->ConnBssMfp, mfp < 0 ? 0xff : (LONG)mfp);   /* 0.1.70.2: also when then refused */
         if (!c->Supported) {
             ihv = 0x10;                                        /* algorithms not claimed */
         } else if (!BcmBusCountryApplied(bus)) {
@@ -1933,6 +1947,8 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             /* night (1): the first link sample right after the association */
             w->ConnPort = Work->Hdr.PortId;
             bcm_linkq_reset(&w->LinkQ);
+            bcm_idle_reset(&w->Idle);                    /* 0.1.70.2: idle seconds of this association */
+            InterlockedExchange(&w->IdleLastMin, 0);
             RtlZeroMemory(&w->StaLast, sizeof(w->StaLast));
             InterlockedExchange(&w->LinkQPending, 1);
             WlanQueueWork(Device, WLAN_WORK_LINKQ, 0, NULL);
@@ -2530,6 +2546,7 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             return;
         }
         InterlockedIncrement(&w->ScanTasks);
+        InterlockedExchange(&w->ScanSsidCount, (LONG)params.SSIDList.ElementCount);   /* 0.1.70.2 */
         if (params.ScanModeParameters.AllowedScanType == WDI_SCAN_TYPE_ACTIVE_ONLY)
             InterlockedIncrement(&w->ScanReqActive);
         else if (params.ScanModeParameters.AllowedScanType == WDI_SCAN_TYPE_PASSIVE_ONLY)
@@ -2627,11 +2644,30 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 mcNone = mcNone || cp->MulticastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_NONE;
             }
             InterlockedExchange(&w->ConnBtm, cp->ConnectionSettings.BSSTransitionSupported ? 1 : 0);
+            {
+                /* 0.1.70.2: the request as masks, before it is classified */
+                uint32_t am = 0, um = 0, mm = 0, v;
+                for (i = 0; i < cp->AuthenticationAlgorithms.ElementCount; i++) {
+                    v = (uint32_t)cp->AuthenticationAlgorithms.pElements[i];
+                    am |= bcm_auth_mask(&v, 1);
+                }
+                for (i = 0; i < cp->UnicastCipherAlgorithms.ElementCount; i++) {
+                    v = (uint32_t)cp->UnicastCipherAlgorithms.pElements[i];
+                    um |= bcm_cipher_mask16(&v, 1);
+                }
+                for (i = 0; i < cp->MulticastCipherAlgorithms.ElementCount; i++) {
+                    v = (uint32_t)cp->MulticastCipherAlgorithms.pElements[i];
+                    mm |= bcm_cipher_mask16(&v, 1);
+                }
+                InterlockedExchange(&w->ConnAuthMask, (LONG)am);
+                InterlockedExchange(&w->ConnCipherMask, (LONG)(um | mm << 16));
+            }
             /* 0.1.64.0: ADD A NEW AKM / CIPHER ONLY IN bcm_conn_class (common/bcm_join.c, with its
              * test row).  Rule: an unknown AKM is refused here at the connect, never authorized
              * early - an RSN connection classified as open would get SET_SCB_AUTHORIZE at the
              * association, before its EAP / 4-way (WlanScbRun, bcm_scb_assoc_event). */
             c->ConnClass = bcm_conn_class(psk, open, uc, ucNone, mc, mcNone);
+            InterlockedExchange(&w->ConnClassLast, (LONG)c->ConnClass);              /* 0.1.70.2 */
             c->Psk = c->ConnClass == BCM_CONN_PSK ? TRUE : FALSE;
             c->Supported = c->ConnClass != BCM_CONN_REFUSED ? TRUE : FALSE;
             if (cp->SSIDList.ElementCount >= 1 && cp->SSIDList.pElements[0].ElementCount <= 32) {
@@ -3375,6 +3411,10 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             KeReleaseSpinLock(&bus->FlowLock, irql);
         }
     }
+    /* 0.1.70.2: idle seconds while associated (no data frame posted in that second) */
+    if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
+        InterlockedExchange(&w->IdleLastMin, (LONG)bcm_idle_tick(&w->Idle,
+                            (uint32_t)InterlockedCompareExchange(&BcmBusGetContext(device)->TxPosted, 0, 0)));
     /* night (1): a link sample every 2 s while associated, one at a time on the worker */
     if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
         (InterlockedIncrement(&w->LinkQTicks) & 1) == 0 &&
@@ -3582,6 +3622,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         }
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
+        w->ConnClassLast = w->ConnBssMfp = 0xff;  /* 0.1.70.2: none yet */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         {

@@ -323,6 +323,7 @@ typedef struct BCM_BUS {
     ULONG AssocAtMs;
     volatile LONG AssocMarked;
     bcm_txburst TxBurst;
+    bcm_txwin TxWin;                 /* 0.1.70.2: sliding-window TX-status episodes */
     volatile LONG CtrlTypeHist[32];
     volatile LONG DataOtherTypes, DataOtherTypeLast;
     volatile LONG EvTypeHist[BCM_EV_HIST];

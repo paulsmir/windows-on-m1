@@ -295,6 +295,12 @@ uint32_t bcm_scb_autho(bcm_scb *m, uint32_t readable, uint32_t set);
  * and is never authorized early.  OPEN needs no RSN element of any kind (no PSK, no CCMP);
  * every RSN class is authorized only after its keys (bcm_scb_assoc_event). */
 enum { BCM_CONN_REFUSED = 0u, BCM_CONN_OPEN = 1u, BCM_CONN_PSK = 2u };
+/* 0.1.70.2: what Windows asked for in TASK_CONNECT.  Auth: bit = the WDI_AUTH_ALGO value
+ * (0..30), bit 31 = any value >= 31 (the IHV range).  Cipher (16 bits): bit = the
+ * WDI_CIPHER_ALGO value (0..14), bit 15 = any value >= 15 (USE_GROUP 0x100, WEP 0x101, IHV).
+ * Receipt WlanConnCipherMask = unicast | multicast << 16. */
+uint32_t bcm_auth_mask(const uint32_t *v, uint32_t n);
+uint32_t bcm_cipher_mask16(const uint32_t *v, uint32_t n);
 uint32_t bcm_conn_class(uint32_t psk, uint32_t open, uint32_t uc_ccmp, uint32_t uc_none, uint32_t mc_ccmp,
                         uint32_t mc_none);
 /* the association event for a class: ASSOC_OPEN only for BCM_CONN_OPEN, otherwise SECURE */

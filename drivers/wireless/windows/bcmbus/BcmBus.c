@@ -2575,6 +2575,7 @@ VOID BcmBusAssocMark(_In_ PBCM_BUS Ctx)
     Ctx->TxNzInScanAssocBase = InterlockedCompareExchange(&Ctx->TxNzInScan, 0, 0);
     Ctx->AssocAtMs = BcmTraceMs(Ctx);
     bcm_txburst_reset(&Ctx->TxBurst);
+    bcm_txwin_reset(&Ctx->TxWin);                  /* 0.1.70.2 */
     InterlockedExchange(&Ctx->AssocMarked, 1);
 }
 
@@ -2594,9 +2595,14 @@ static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     if (!InterlockedCompareExchange(&Ctx->AssocMarked, 0, 0))
         return;
     BcmTxHistNow(Ctx, now);
-    (VOID)bcm_txburst_tick(&Ctx->TxBurst, bcm_delta_u32((uint32_t)nz, (uint32_t)Ctx->TxNzPrevTick), (const uint32_t *)now,
-                           (const uint32_t *)Ctx->TxHistPrev, BcmTraceMs(Ctx) - Ctx->AssocAtMs,
-                           InterlockedCompareExchange(&Ctx->ScanActive, 0, 0) ? 1u : 0u);
+    {
+        ULONG ms = BcmTraceMs(Ctx);
+        uint32_t dnz = bcm_delta_u32((uint32_t)nz, (uint32_t)Ctx->TxNzPrevTick);
+        (VOID)bcm_txburst_tick(&Ctx->TxBurst, dnz, (const uint32_t *)now, (const uint32_t *)Ctx->TxHistPrev,
+                               ms - Ctx->AssocAtMs, InterlockedCompareExchange(&Ctx->ScanActive, 0, 0) ? 1u : 0u);
+        /* 0.1.70.2: the same per-second count over a sliding 10-s window (EXP2750 shape) */
+        (VOID)bcm_txwin_tick(&Ctx->TxWin, dnz, ms - Ctx->AssocAtMs, ms);
+    }
     RtlCopyMemory(Ctx->TxHistPrev, now, sizeof(now));
     Ctx->TxNzPrevTick = nz;
     for (k = 0; k < 16u; k++)
@@ -2607,6 +2613,12 @@ static VOID BcmTxBurstTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
                                   (uint32_t)Ctx->TxNzInScanAssocBase));
     BcmWriteReceiptBinary(Device, L"TxHistAssoc", d, (ULONG)sizeof(d));
     BcmWriteReceipt(Device, L"TxBursts", Ctx->TxBurst.bursts);
+    BcmWriteReceipt(Device, L"TxWinEpisodes", Ctx->TxWin.episodes);                /* 0.1.70.2 */
+    BcmWriteReceipt(Device, L"TxWinActive", Ctx->TxWin.active);
+    if (Ctx->TxWin.episodes) {
+        BcmWriteReceiptBinary(Device, L"TxWinFirst", Ctx->TxWin.first, (ULONG)sizeof(Ctx->TxWin.first));
+        BcmWriteReceiptBinary(Device, L"TxWinLast", Ctx->TxWin.last, (ULONG)sizeof(Ctx->TxWin.last));
+    }
     if (Ctx->TxBurst.bursts) {
         BcmWriteReceiptBinary(Device, L"TxBurstFirst", Ctx->TxBurst.first, (ULONG)sizeof(Ctx->TxBurst.first));
         BcmWriteReceiptBinary(Device, L"TxBurstLast", Ctx->TxBurst.last, (ULONG)sizeof(Ctx->TxBurst.last));
