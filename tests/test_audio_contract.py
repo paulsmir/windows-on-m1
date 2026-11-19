@@ -136,6 +136,27 @@ class J313AudioContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gen.load_contract(p)
 
+    def test_amp_i2c_controller_and_address_pinned(self):
+        # F3 (B3 precondition): each amp's (controller, 7-bit address) comes from the machine table: left 0x31 on
+        # I2C1 (the amp_i2c MMIO role), right 0x34 on I2C3 (the codec's controller, codec_i2c).
+        self.assertEqual([(a["name"], a["i2c_bus"], gen._int(a["addr"])) for a in self.c["speakers"]["amps"]],
+                         [("Left", "i2c1", 0x31), ("Right", "i2c3", 0x34)])
+        self.assertEqual(gen.amp_i2c_role(self.c, self.c["speakers"]["amps"][0]), "amp_i2c")
+        self.assertEqual(gen.amp_i2c_role(self.c, self.c["speakers"]["amps"][1]), "codec_i2c")
+        table = gen.render_c([self.c])
+        self.assertIn("{AA_AMP_TAS2770, 2u, 10u, {{0u, 2u, 0u, AA_MMIO_AMP_I2C, 0x31u}, "
+                      "{1u, 6u, 4u, AA_MMIO_CODEC_I2C, 0x34u}}},", table)
+        for mutate in ({"i2c_bus": "i2c9"}, {"addr": "0x48"}, {"addr": "0x80"}, {"addr": "0x0"}):
+            data = json.loads(self.path.read_text())
+            data["speakers"]["amps"][1].update(mutate)  # unknown bus, the codec's address, not 7-bit
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    gen.load_contract(p)
+        hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_machine.h").read_text()
+        self.assertRegex(hdr, r"uint8_t i2c_role;\s+/\*[^*]*\*/\s*uint8_t i2c_addr;")
+
     def test_speakers_cannot_be_enabled_by_the_contract(self):
         data = json.loads(self.path.read_text())
         data["speakers"]["enabled"] = True
