@@ -318,7 +318,17 @@ static NTSTATUS Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_model_act A)
     ULONG i;
     DECLARE_CONST_UNICODE_STRING(vRestTx, L"RestoreFailTx");
     DECLARE_CONST_UNICODE_STRING(vRestRx, L"RestoreFailRx");
+    DECLARE_CONST_UNICODE_STRING(vRestSpk, L"RestoreFailSpk");
 
+    /* The speaker direction's FSM actions are the DMA grant, not the headphone link (apple_audio_dev_model.h). */
+    if (dir >= AA_RT_HP_DIRS && (A.kind == AA_MA_FSM_PREPARE || A.kind == AA_MA_FSM_START ||
+                                 A.kind == AA_MA_FSM_STOP || A.kind == AA_MA_FSM_UNPREPARE)) {
+        status = (A.kind == AA_MA_FSM_PREPARE || A.kind == AA_MA_FSM_START) ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+#ifdef AA_SPEAKER_PROTECTION
+        status = AaSpeakerDmaAction(Ctx, A.kind);
+#endif
+        return status;
+    }
     switch (A.kind) {
     case AA_MA_PROBE:
         return AaHeadphoneProbe(Ctx);
@@ -374,7 +384,7 @@ static NTSTATUS Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_model_act A)
         return STATUS_SUCCESS;
     case AA_MA_RECEIPT_RESTORE:
         s->RestoreFailures++;
-        Receipt(Ctx, dir == AA_RT_RENDER ? &vRestTx : &vRestRx, s->RestoreFailures);
+        Receipt(Ctx, dir == AA_RT_RENDER ? &vRestTx : dir == AA_RT_CAPTURE ? &vRestRx : &vRestSpk, s->RestoreFailures);
         return STATUS_SUCCESS;
     default:
         return STATUS_INTERNAL_ERROR;
@@ -507,6 +517,13 @@ VOID AaFaultWork(_In_ WDFWORKITEM WorkItem)
     (VOID)AaModelSubmit(ctx, AA_ME_FAULT_WORK, AA_RT_RENDER, 0);
     Receipt(ctx, &vTx, ctx->Strm[AA_RT_RENDER].AdmacErrors);
     Receipt(ctx, &vRx, ctx->Strm[AA_RT_CAPTURE].AdmacErrors);
+#ifdef AA_SPEAKER_PROTECTION
+    {
+        DECLARE_CONST_UNICODE_STRING(vSpk, L"AdmacErrSpk");
+        AaSpeakerFaultWork(ctx); /* the speaker model's DMA_FAULT (its own lock, after LinkLock is released) */
+        Receipt(ctx, &vSpk, ctx->Strm[AA_RT_SPEAKER].AdmacErrors);
+    }
+#endif
 }
 
 /* ------------------------------------------------------- jack / headset -- */

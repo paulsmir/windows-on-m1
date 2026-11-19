@@ -72,6 +72,11 @@ AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Headphones%,AppleAudio.I.Headphones
 AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_HeadsetMicrophone%,AppleAudio.I.HeadsetMicrophone
 AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_HeadsetMicrophone%,AppleAudio.I.HeadsetMicrophone
 AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_HeadsetMicrophone%,AppleAudio.I.HeadsetMicrophone
+; Speaker render circuit (track B): exists only in the AaSpeakerProtection build and joins the device only with
+; the SpeakerProtection switch at 1; otherwise this interface is never enabled.
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Speakers%,AppleAudio.I.Speakers
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Speakers%,AppleAudio.I.Speakers
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Speakers%,AppleAudio.I.Speakers
 
 [AppleAudio.I.Headphones]
 AddReg=AppleAudio.I.Headphones.AddReg
@@ -88,6 +93,15 @@ AddReg=AppleAudio.I.HeadsetMicrophone.AddReg
 [AppleAudio.I.HeadsetMicrophone.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%AppleAudio.HeadsetMicrophone.szPname%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[AppleAudio.I.Speakers]
+AddReg=AppleAudio.I.Speakers.AddReg
+
+[AppleAudio.I.Speakers.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleAudio.Speakers.szPname%
 HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
 HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
 
@@ -110,10 +124,12 @@ AppleAudio.DeviceDesc="Apple Silicon Audio (Headphone Jack)"
 AppleAudio.ServiceDesc="Apple Silicon MCA/ADMAC Audio"
 AppleAudio.Headphones.szPname="Headphones"
 AppleAudio.HeadsetMicrophone.szPname="Headset Microphone"
+AppleAudio.Speakers.szPname="Speakers"
 
 ; Non-localizable
 KSNAME_Headphones="Headphones"
 KSNAME_HeadsetMicrophone="HeadsetMicrophone"
+KSNAME_Speakers="Speakers"
 Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"

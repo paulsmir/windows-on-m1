@@ -89,6 +89,21 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertGreater(int(m.group(1)), 1000)
             for g in (3, 4, 5, 6, 7):  # time steps, open, fault, disabled and lease-bound states all reached
                 self.assertGreater(int(m.group(g)), 0)
+            self.assertIn("spk model mode evidence-only ceiling-states 0", out.stdout)
+
+    def test_speaker_model_ceiling_only(self):
+        # D11 (SPEAKER_STAGE3 4.9): built with the first-sound stage (AA_SPK_STAGE_S, the gate's ceiling S =
+        # -30 dB) the model may open to the ceiling without sense data; S1 = SDZ low, OR the held volume at
+        # or below S, OR fresh evidence; floor first, ACTIVE at the floor, lease, fault -> SDZ low kept.
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "spk_s"
+            subprocess.run(CFLAGS + ["-DAA_SPK_STAGE_S", str(COMMON / "tests" / "apple_audio_spk_model_test.c"),
+                                     *SOURCES, "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_model_test: ok", out.stdout)
+            m = re.search(r"spk model mode ceiling-only ceiling-states (\d+)", out.stdout)
+            self.assertIsNotNone(m, out.stdout)
+            self.assertGreater(int(m.group(1)), 0)
 
     def test_speaker_closed_loop(self):
         # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ/m1n1-lease
@@ -110,6 +125,16 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertEqual(len(re.findall(r"opens [1-9]\d* limit-rewrites [1-9]\d* faults [1-9]\d* revokes [1-9]",
                                             out.stdout)), 7)
             self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* invariant violations")
+
+    def test_speaker_stream(self):
+        # Track B (P3 TX part, D9/D11): the third RT direction's IOVA slots (headphone IOVAs unchanged),
+        # the ADMAC TX SRAM block, the speaker link and its TX plans against mca.c/macaudio.c, the
+        # forbidden-port guard lifted only by the speaker model's current link action
+        # (apple_audio_spk_stream_test.c).
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_spk_stream_test.c", "spkstream")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_stream_test: ok", out.stdout)
 
     def test_sdz_page_protocol(self):
         # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
@@ -161,7 +186,8 @@ class AppleAudioCoreTests(unittest.TestCase):
                                  ("apple_audio_spk_loop_test.c", "apple_audio_spk_loop_test: ok"),
                                  ("apple_audio_model_test.c", "apple_audio_model_test: ok"),
                                  ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok"),
-                                 ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok")):
+                                 ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok"),
+                                 ("apple_audio_spk_stream_test.c", "apple_audio_spk_stream_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
                 subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
                                check=True, cwd=ROOT)

@@ -1297,7 +1297,7 @@ static void TestRtRing(void)
     uint64_t off = 0;
     uint32_t last = 0xdeadu, d, p, q;
 
-    /* 1 MiB window -> 4 slots of 256 KiB (16 KiB multiple); render 0..1, capture 2..3. */
+    /* 1 MiB window -> 4 slots of 256 KiB (16 KiB multiple); render 0..1, capture 2..3 (speaker 4..5 after it). */
     CHECK(AaRtSlotBytes(win) == 0x40000u);
     CHECK(AaRtSlotBytes(0x10000u) == 0x4000u && AaRtSlotBytes(0x8000u) == 0);
     for (d = 0; d < AA_RT_DIRS; d++)
@@ -1309,7 +1309,7 @@ static void TestRtRing(void)
                 CHECK(off + 0x40000u <= (uint64_t)q * 0x40000u);
         }
     CHECK(AaRtIovaOffset(AA_RT_CAPTURE, 2u, win, &off) != 0);
-    CHECK(AaRtIovaOffset((enum aa_rt_dir)2, 0u, win, &off) != 0);
+    CHECK(AaRtIovaOffset((enum aa_rt_dir)AA_RT_DIRS, 0u, win, &off) != 0); /* speaker = 2: apple_audio_spk_stream_test.c */
 
     /* Packet size: 10 ms at 48 kHz stereo 32-bit = 3840 B (not a 16 KiB multiple). */
     CHECK(AaRtPacketValid(3840u, fb, win));

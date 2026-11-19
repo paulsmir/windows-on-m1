@@ -147,7 +147,7 @@ int AaMcaLinkValid(const struct aa_link_config *link)
     if (!link)
         return 0;
     if (link->nclusters == 0 || link->nclusters > 8 || link->fe_cluster >= link->nclusters ||
-        link->be_port >= link->nclusters)
+        link->be_port >= link->nclusters || (link->be_port_mask >> link->nclusters) != 0)
         return 0;
     if (link->channels < 1 || link->channels > 4 || link->slots < 1 || link->slots > 16)
         return 0;
@@ -173,9 +173,16 @@ uint32_t AaMcaNcoRate(const struct aa_link_config *link)
     return AaMcaLinkValid(link) ? (uint32_t)link->bclk_ratio * link->sample_rate : 0;
 }
 
+uint32_t AaMcaLinkPorts(const struct aa_link_config *link)
+{
+    return AaMcaLinkValid(link) ? ((uint32_t)link->be_port_mask | (1u << link->be_port)) : 0u;
+}
+
+/* The forbidden-port guard: a plan never addresses a port of the machine's other link (the headphone
+ * link carries the speaker ports as forbidden, the speaker link the headphone port). */
 static int AaTxAllowed(const struct aa_link_config *link)
 {
-    return AaMcaLinkValid(link) && !((1u << link->be_port) & link->forbidden_port_mask);
+    return AaMcaLinkValid(link) && !(AaMcaLinkPorts(link) & link->forbidden_port_mask);
 }
 
 static uint32_t AaWidthBits(uint32_t slot_width)
@@ -190,7 +197,7 @@ static uint32_t AaWidthBits(uint32_t slot_width)
 
 int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan)
 {
-    uint32_t c, p, conf, conf_mask, adapter, pad, nch;
+    uint32_t c, p, ports, conf, conf_mask, adapter, pad, nch;
     struct aa_nco_regs nco;
     int r = 0;
 
@@ -200,7 +207,7 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     if (!AaTxAllowed(link) || AaNcoCompute(link->nco_fin_hz, AaMcaNcoRate(link), &nco))
         return -1;
     c = link->fe_cluster;
-    p = link->be_port;
+    ports = AaMcaLinkPorts(link);
 
     /* FE set_fmt: I2S + IB_IF -> no BCLK_POL, bit start 1 (TX and RX). */
     r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
@@ -208,11 +215,16 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_BITSTART, 1);
     r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_BITSTART, 1);
 
-    /* BE startup: route FE TXA data and FE clocks onto the port pins. */
-    r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 1u << (c * 2u));
-    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, AA_MCA_PORT_ENABLES_TX_DATA);
-    r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
-    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+    /* BE startup of every port of the link (one BE per port, mca_be_startup): route FE TXA data and FE
+     * clocks onto the port pins. */
+    for (p = 0; p < link->nclusters; p++) {
+        if (!(ports & (1u << p)))
+            continue;
+        r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 1u << (c * 2u));
+        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, AA_MCA_PORT_ENABLES_TX_DATA);
+        r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
+        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+    }
 
     /* FE hw_params: SERDES format, slot masks, DMA adapter, frame sync, NCO rate. */
     conf_mask = AA_MCA_CONF_WIDTH_MASK | AA_MCA_CONF_NCHANS_MASK | AA_MCA_CONF_SYNC_SEL_MASK |
@@ -316,7 +328,7 @@ int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan)
 
 int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
 {
-    uint32_t c, p;
+    uint32_t c, p, ports;
     int r = 0;
 
     if (!plan)
@@ -325,16 +337,20 @@ int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
     if (!AaTxAllowed(link))
         return -1;
     c = link->fe_cluster;
-    p = link->be_port;
+    ports = AaMcaLinkPorts(link);
     /* FE clocks off first (codec has been muted before this plan runs). */
     r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
     r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, 0);
     r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, 0);
-    /* BE shutdown: data, then port clocks. */
-    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, 0);
-    r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 0);
-    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, 0);
-    r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, 0);
+    /* BE shutdown of every port: data, then port clocks. */
+    for (p = 0; p < link->nclusters; p++) {
+        if (!(ports & (1u << p)))
+            continue;
+        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, 0);
+        r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 0);
+        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, 0);
+        r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, 0);
+    }
     return r ? -1 : 0;
 }
 
@@ -480,8 +496,23 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4])
 
 uint32_t AaRtSlotBytes(uint32_t window_bytes)
 {
-    uint32_t slot = window_bytes / (AA_RT_DIRS * AA_RT_RING_PACKETS);
+    uint32_t slot = window_bytes / (AA_RT_HP_DIRS * AA_RT_RING_PACKETS);
     return (slot & 0x3fffu) ? 0 : slot;
+}
+
+uint64_t AaRtIovaSpan(uint32_t window_bytes)
+{
+    return (uint64_t)AaRtSlotBytes(window_bytes) * (AA_RT_DIRS * AA_RT_RING_PACKETS);
+}
+
+uint32_t AaRtAdmacCarveoutBlock(enum aa_rt_dir dir)
+{
+    switch (dir) {
+    case AA_RT_RENDER: return 0u;  /* TX SRAM block 0 */
+    case AA_RT_CAPTURE: return 0u; /* RX SRAM block 0 */
+    case AA_RT_SPEAKER: return 1u; /* TX SRAM block 1 */
+    default: return 0xffffffffu;
+    }
 }
 
 int AaRtPacketValid(uint32_t packet_bytes, uint32_t frame_bytes, uint32_t window_bytes)
@@ -652,7 +683,7 @@ uint64_t AaRtPacketStartQpc(uint64_t completion_qpc, uint32_t packet_bytes, uint
 
 int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan)
 {
-    uint32_t c, p, conf, conf_mask, adapter, pad;
+    uint32_t c, p, ports, conf, conf_mask, adapter, pad;
     int r = 0;
 
     if (!plan)
@@ -661,9 +692,13 @@ int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     if (!AaTxAllowed(link))
         return -1;
     c = link->fe_cluster;
-    p = link->be_port;
-    r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
-    r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+    ports = AaMcaLinkPorts(link);
+    for (p = 0; p < link->nclusters; p++) {
+        if (!(ports & (1u << p)))
+            continue;
+        r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
+        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+    }
     conf_mask = AA_MCA_CONF_WIDTH_MASK | AA_MCA_CONF_NCHANS_MASK | AA_MCA_CONF_SYNC_SEL_MASK |
                 AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 | AA_MCA_CONF_UNK3 | AA_MCA_CONF_NO_DATA_FEEDBACK;
     conf = (uint32_t)(link->slots - 1u) | AaWidthBits(link->slot_width) |
@@ -672,7 +707,7 @@ int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     r |= CL_M(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, conf_mask, conf);
     r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x0u, 0xffffffffu);
     r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x4u, ~AaCropMask(link->slot_mask, link->channels));
-    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, 1u << p);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, ports);
     pad = 32u - link->sample_width;
     adapter = ((uint32_t)link->channels << AA_MCA_DMA_ADAPTER_NCHANS_SHIFT) |
               (2u << AA_MCA_DMA_ADAPTER_TX_NCHANS_SHIFT) | (2u << AA_MCA_DMA_ADAPTER_RX_NCHANS_SHIFT) |

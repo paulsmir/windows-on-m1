@@ -238,6 +238,11 @@ static void CheckHardware(const struct sim *s, int settled)
     for (i = 0; i < s->ss.amp_count; i++) {
         if (!s->sdz || s->dvc[i] == floor || s->mode[i] != TAS2770_PWR_CTRL_ACTIVE)
             continue;
+#if AA_SPK_CEILING_ONLY
+        /* D11: at or below S the volume needs no evidence (the build's ceiling holds it there) */
+        if (s->dvc[i] >= AA_SPK_DVC_CODE(AA_SPK_STAGE_S_CDB))
+            continue;
+#endif
         /* H1: output possible -> evidence no older than Asahi's 250 ms */
         CHECK(s->newest_fresh_capture && s->now - s->newest_fresh_capture <= MS(ASAHI_LOCK_MS));
         /* (H6 and H4 apply while the model holds SDZ: once its belief ran out, m1n1's lease may

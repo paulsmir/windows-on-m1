@@ -197,12 +197,10 @@ static NTSTATUS AmpRun(PAA_DEVICE_CONTEXT Ctx, const struct aa_plan *Plan)
     return r == SS_AMP_OK ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
-/* P3: speaker link, TX DMA and V/I sense capture (no speaker circuit yet). */
+/* P3: speaker link and TX DMA (track B, speaker_stream.c); V/I sense capture not yet (NOT_SUPPORTED). */
 static NTSTATUS LinkAction(PAA_DEVICE_CONTEXT Ctx, UCHAR Kind)
 {
-    UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Kind);
-    return STATUS_NOT_SUPPORTED;
+    return AaSpeakerLinkAction(Ctx, Kind);
 }
 
 /* Executes one model action; TRUE = done. */

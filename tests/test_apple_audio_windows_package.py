@@ -54,8 +54,18 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("Class=MEDIA", inf)
         self.assertIn("NTarm64", inf)
         body = "\n".join(l for l in inf.splitlines() if not l.lstrip().startswith(";"))
-        # The one speaker token: the stage 3 switch, written 0 (no NOCLOBBER: a reinstall resets it).
-        self.assertEqual(re.findall(r"(?im)^.*speaker.*$", body), ["HKR,,SpeakerProtection,0x00010001,0"])
+        # Speaker tokens: the stage 3 switch, written 0 (no NOCLOBBER: a reinstall resets it), and the speaker
+        # circuit's interface (track B; named review item "speaker endpoint": the interface is enabled only when
+        # the AaSpeakerProtection build adds the "Speakers" circuit, which needs the switch at 1).
+        speaker_lines = re.findall(r"(?im)^.*speaker.*$", body)
+        self.assertEqual(speaker_lines[0], "HKR,,SpeakerProtection,0x00010001,0")
+        self.assertEqual(sorted(speaker_lines[1:]), sorted([
+            "AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Speakers%,AppleAudio.I.Speakers",
+            "AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Speakers%,AppleAudio.I.Speakers",
+            "AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Speakers%,AppleAudio.I.Speakers",
+            "[AppleAudio.I.Speakers]", "AddReg=AppleAudio.I.Speakers.AddReg", "[AppleAudio.I.Speakers.AddReg]",
+            "HKR,,FriendlyName,,%AppleAudio.Speakers.szPname%",
+            'AppleAudio.Speakers.szPname="Speakers"', 'KSNAME_Speakers="Speakers"']))
 
     def test_project_compiles_every_driver_source_and_no_speaker_module(self):
         proj = (WIN / "AppleAudio.vcxproj").read_text()
@@ -118,12 +128,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # digital-volume source is SsAmpPlan (SpAmpDvcReg).
         self.assertNotRegex(glue, r"TAS2770_REG|Tas2770Plan|PLAY_CFG2|dvc_lock_floor")
         self.assertIn("SsAmpPlan(&Ctx->Spk, A, &plan)", glue)
-        # Platform prerequisites not present yet (P1 amp bus, P3 speaker link): those executors fail
-        # closed.  P2 exists: SDZ requests go to the guard page through the protocol only.
-        for fn in ("static NTSTATUS LinkAction",):
-            body = glue[glue.index(fn):]
-            body = body[:body.index("\n}\n")]
-            self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
+        # P1 (track A): AmpRun runs the gated executor through the amp I2C adapter (test_amp_i2c_adapter).
+        # P2: SDZ requests go to the guard page through the protocol only.  P3 TX (track B): LinkAction hands
+        # the model's link actions to speaker_stream.c (AppleAudioSpeakerStreamTests).
         sdz = glue[glue.index("static NTSTATUS SdzRequest"):]
         sdz = sdz[:sdz.index("\n}\n")]
         self.assertIn("SsSdzRequest(&Ctx->Spk, Ctrl, LeaseMs)", sdz)
@@ -928,8 +935,14 @@ class AppleAudioAddPathReceiptTests(unittest.TestCase):
             self.assertNotIn("AcxDeviceAddCircuit", body)
         prep = dev[dev.index("NTSTATUS AaEvtPrepareHardware("):dev.index("VOID AaUnmapResources(")]
         rel = dev[dev.index("NTSTATUS AaEvtReleaseHardware("):dev.index("NTSTATUS AaEvtD0Entry(")]
-        self.assertEqual(prep.count("AcxDeviceAddCircuit("), 2)
-        self.assertEqual(rel.count("AcxDeviceRemoveCircuit("), 2)
+        self.assertEqual(without_speaker_blocks(prep).count("AcxDeviceAddCircuit("), 2)
+        self.assertEqual(without_speaker_blocks(rel).count("AcxDeviceRemoveCircuit("), 2)
+        # Track B: the speaker circuit joins only in the speaker build, with the model enabled and a channel.
+        self.assertEqual(prep.count("AcxDeviceAddCircuit("), 3)
+        self.assertEqual(rel.count("AcxDeviceRemoveCircuit("), 3)
+        spk = prep[prep.index("AcxDeviceAddCircuit(Device, ctx->SpeakerCircuit)") - 400:]
+        self.assertIn("ctx->Spk.model.enabled", spk)
+        self.assertIn("ctx->Strm[AA_RT_SPEAKER].HasChannel", spk)
 
     def test_version_resource_matches_driverver(self):
         inf = (WIN / "AppleAudio.inf").read_text()
@@ -966,7 +979,7 @@ class AppleAudioInfInterfaceTests(unittest.TestCase):
         inf = (WIN / "AppleAudio.inf").read_text()
         cir = (WIN / "src" / "circuit.c").read_text()
         names = re.findall(r'DECLARE_CONST_UNICODE_STRING\(name, L"([^"]+)"\)', cir)
-        self.assertEqual(sorted(names), ["Headphones", "HeadsetMicrophone"])
+        self.assertEqual(sorted(names), ["Headphones", "HeadsetMicrophone", "Speakers"])
         strings = dict(re.findall(r'^(\w[\w.]*)\s*=\s*"([^"]*)"', inf, re.M))
         iface = re.findall(r"^AddInterface=%(\w+)%,%(\w+)%,", inf, re.M)
         by_ref = {}
@@ -974,6 +987,7 @@ class AppleAudioInfInterfaceTests(unittest.TestCase):
             by_ref.setdefault(strings[ref], set()).add(cat)
         self.assertEqual(by_ref.get("Headphones"), {"KSCATEGORY_AUDIO", "KSCATEGORY_RENDER", "KSCATEGORY_REALTIME"})
         self.assertEqual(by_ref.get("HeadsetMicrophone"), {"KSCATEGORY_AUDIO", "KSCATEGORY_CAPTURE", "KSCATEGORY_REALTIME"})
+        self.assertEqual(by_ref.get("Speakers"), {"KSCATEGORY_AUDIO", "KSCATEGORY_RENDER", "KSCATEGORY_REALTIME"})
         self.assertIn("[AppleAudio_Install.NT.Interfaces]", inf)
 
 
@@ -1061,3 +1075,82 @@ class AppleAudioRegressionSwitchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppleAudioSpeakerStreamTests(unittest.TestCase):
+    """Track B (SPEAKER_STAGE3 5b P3 TX part, D9/D11): the speaker render stream exists only in the
+    AaSpeakerProtection build; its link is built only for the speaker model's current action; the device
+    model's speaker direction is the DMA grant; up = device model first, down = speaker model first; the user
+    level is clamped to the build's stage ceiling before it reaches the supervisor."""
+
+    def _src(self, name):
+        return (WIN / "src" / name).read_text()
+
+    def test_speaker_stream_is_flag_only(self):
+        text = self._src("speaker_stream.c")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.S).strip()
+        self.assertTrue(code.startswith('#include "apple_audio_device.h"\n\n#ifdef AA_SPEAKER_PROTECTION'))
+        self.assertTrue(code.endswith("#endif"))
+        self.assertEqual(without_speaker_blocks(text).strip(), '#include "apple_audio_device.h"')
+        gated = re.search(r"<ItemGroup Condition=\"'\$\(AaSpeakerProtection\)' == 'true'\">(.*?)</ItemGroup>",
+                          (WIN / "AppleAudio.vcxproj").read_text(), re.S).group(1)
+        for mod in ("src\\speaker_stream.c", "apple_audio_spk_link.c"):
+            self.assertIn(mod, gated)
+
+    def test_speaker_link_only_for_the_models_action(self):
+        # The one place that builds the speaker link: SpkLink(), from AaSpkNext of the model under SpkLock.
+        calls = [s.name for s in SOURCES if "AaMachineSpeakerLink(" in s.read_text()]
+        self.assertEqual(calls, ["speaker_stream.c"])
+        text = self._src("speaker_stream.c")
+        self.assertEqual(text.count("AaMachineSpeakerLink("), 1)
+        fn = text[text.index("static NTSTATUS SpkLink("):text.index("static NTSTATUS RunBuilt(")]
+        self.assertIn("AaSpkNext(&Ctx->Spk.model)", fn)
+        self.assertIn("if (a.kind != Kind)", fn)
+        # speaker.c's link executor is the hook into it, nothing else.
+        glue = SPEAKER_GLUE.read_text()
+        link = glue[glue.index("static NTSTATUS LinkAction("):glue.index("/* Executes one model action")]
+        self.assertIn("return AaSpeakerLinkAction(Ctx, Kind);", link)
+        # Clocks before any SDZ release: FSM_PREPARE runs TxConfigure then ClocksOn.
+        prep = text[text.index("case AA_SA_FSM_PREPARE:"):text.index("case AA_SA_FSM_START:")]
+        self.assertLess(prep.index("AaMcaPlanTxConfigure"), prep.index("AaMcaPlanClocksOn"))
+        # START only over granted packets (StreamLock).
+        start = text[text.index("case AA_SA_FSM_START:"):text.index("case AA_SA_FSM_STOP:")]
+        locked = start[start.index("WdfSpinLockAcquire"):start.index("WdfSpinLockRelease")]
+        self.assertIn("!Ctx->SpkDmaGranted", locked)
+        self.assertIn("AaAdmacStart(Ctx, s)", locked)
+
+    def test_device_model_speaker_direction_is_the_grant(self):
+        hp = self._src("headphone.c")
+        ex = hp[hp.index("static NTSTATUS Execute"):hp.index("/* LinkLock held: executes the model")]
+        guard = ex[ex.index("if (dir >= AA_RT_HP_DIRS"):ex.index("switch (A.kind)")]
+        self.assertIn("AaSpeakerDmaAction(Ctx, A.kind)", guard)
+        self.assertIn("STATUS_NOT_SUPPORTED", without_speaker_blocks(guard))  # default build: never a link
+        ad = self._src("admac.c")
+        self.assertIn("AaRtAdmacCarveoutBlock(S->Dir)", ad)
+        ack = ad[ad.index("static BOOLEAN AdAck("):ad.index("static ULONG AdUs(")]
+        self.assertLess(ack.index("if (!S->HasChannel)"), ack.index("READ_REGISTER_ULONG"))
+
+    def test_stream_event_order(self):
+        cir = self._src("circuit.c")
+        def body(name):
+            b = cir[cir.index("static NTSTATUS " + name + "("):]
+            return b[:b.index("\n}\n")]
+        for up in ("AaEvtStreamPrepareHardware", "AaEvtStreamRun"):
+            b = body(up)
+            self.assertLess(b.index("AaModelSubmit("), b.index("AaSpeakerStreamEvent("), up)
+        for down in ("AaEvtStreamReleaseHardware", "AaEvtStreamPause"):
+            b = body(down)
+            self.assertLess(b.index("AaSpeakerStreamEvent("), b.index("AaModelSubmit("), down)
+        dev = self._src("device.c")
+        post = dev[dev.index("NTSTATUS AaEvtD0EntryPostInterruptsEnabled"):dev.index("NTSTATUS AaEvtD0ExitPreInterruptsDisabled")]
+        self.assertLess(post.index("AA_ME_POST_IRQ"), post.index("AA_SE_POST_IRQ"))
+
+    def test_user_volume_clamped_to_the_stage_ceiling(self):
+        text = self._src("speaker_stream.c")
+        fn = text[text.index("static VOID SpkApplyVolume("):text.index("static EVT_ACX_VOLUME_ASSIGN_LEVEL")]
+        self.assertIn("req > AA_SPK_STAGE_CEILING_CDB ? AA_SPK_STAGE_CEILING_CDB : req", fn)
+        self.assertLess(fn.index("AA_SPK_STAGE_CEILING_CDB"), fn.index("SsSetUserVolume("))
+        self.assertLess(fn.index("SsSetUserVolume("), fn.index("AaSpeakerEvent(Ctx, AA_SE_USER_VOLUME)"))
+        self.assertIn("applied = SS_LOCK_CDB;", fn)  # mute = the lock level
+        self.assertEqual(text.count("SsSetUserVolume("), 1)
+        self.assertIn("vcfg.Maximum = MaxLevel();", text)

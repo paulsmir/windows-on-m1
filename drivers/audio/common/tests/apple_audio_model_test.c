@@ -1,10 +1,15 @@
 /*
  * Exhaustive test of the device model (apple_audio_dev_model.c): breadth-first
- * over every reachable state, every event (device, both directions x two ACX
+ * over every reachable state, every event (device, two directions x two ACX
  * stream objects, DPC fault, work items), each with all actions succeeding,
  * each single action failing, and all failing.  Since the model is
  * deterministic per (state, event, failure pattern), covering every reachable
  * state with every event covers every event sequence of every length.
+ * Three directions (render, capture, speaker): the search runs once per PAIR of
+ * directions, with the device events and the third direction idle.  The
+ * directions interact only through the device state (power, resources, DART),
+ * which every pair exercises; the full three-way product (~3M states x 18
+ * failure patterns) is beyond a unit test.
  *
  * Invariants (architect's list):
  *  I1 output muted whenever not RUN with valid DMA (or, transiently after a DPC
@@ -194,6 +199,9 @@ static int EvF(struct aa_dev_model *m, unsigned kind, unsigned dir, unsigned id,
 }
 #define Ev(m, k, d, i) EvF((m), (k), (d), (i), 0u)
 
+/* Directions the current search may drive (bit per direction). */
+static unsigned g_dir_mask = (1u << AA_RT_DIRS) - 1u;
+
 /* Event index -> (kind, dir, id). */
 #define N_DEV 6u
 #define N_STREAM_KINDS 8u /* CREATE..CLEANUP */
@@ -247,33 +255,40 @@ static void CheckTeardown(const struct aa_dev_model *s)
         CHECK(!m.d[d].owner && !m.d[d].pk_alloc && m.d[d].fsm.hw == AA_HW_OFF);
 }
 
-int main(void)
+static unsigned Search(unsigned dir_mask)
 {
     struct aa_dev_model *queue;
     struct aa_dev_model m;
     size_t head = 0, tail = 0, cap = (size_t)1 << SET_BITS;
-    unsigned i, f, transitions = 0;
+    unsigned i, f, d0, transitions = 0, before = g_count;
 
-    g_slot = 1u + sizeof(struct aa_dev_model);
-    g_set = calloc(cap, g_slot);
+    g_dir_mask = dir_mask;
+    memset(g_set, 0, cap * g_slot);
     queue = malloc(cap * sizeof(*queue));
-    if (!g_set || !queue)
-        return 2;
+    if (!queue)
+        return 0;
     AaModelInit(&m);
     Insert(&m);
     queue[tail++] = m;
     while (head < tail) {
         struct aa_dev_model cur = queue[head++];
         CheckTeardown(&cur);
+        for (d0 = 0; d0 < AA_RT_DIRS; d0++)
+            if (!(dir_mask & (1u << d0)))
+                CHECK(!cur.d[d0].owner && cur.d[d0].fsm.hw == AA_HW_OFF && !cur.d[d0].pk_alloc);
         for (i = 0; i < N_EVENTS; i++) {
-            unsigned k, d, id;
+            unsigned k, d, id, pend = 0;
             Decode(i, &k, &d, &id);
+            if (k >= AA_ME_CREATE && k != AA_ME_FAULT_WORK && !(dir_mask & (1u << d)))
+                continue;
+            for (d0 = 0; d0 < AA_RT_DIRS; d0++)
+                pend |= cur.d[d0].fault_pending;
             for (f = 0; f < 18u; f++) {
                 struct aa_dev_model n = cur;
                 uint32_t fail = f == 0 ? 0u : f == 17u ? 0x80000000u : (1u << (f - 1u));
                 if (EvF(&n, k, d, id, fail)) {
                     /* refused: unchanged, unless a pending fault was taken (and drained) first */
-                    if (!cur.d[0].fault_pending && !cur.d[1].fault_pending)
+                    if (!pend)
                         CHECK(!memcmp(&n, &cur, sizeof(n)));
                     break;
                 }
@@ -287,11 +302,33 @@ int main(void)
             }
         }
     }
-    printf("model states %u transitions %u\n", g_count, transitions);
-    CHECK(g_count > 1000u);
+    free(queue);
+    printf("model pair 0x%x states %u transitions %u\n", dir_mask, g_count - before, transitions);
+    return g_count - before;
+}
 
-    /* ModelState receipt layout (AUDIO-H3 decodes these bytes): all uint8_t, no padding. */
-    CHECK(sizeof(struct aa_dev_model) == 9u + AA_RT_DIRS * 18u && sizeof(struct aa_dir_model) == 18u);
+int main(void)
+{
+    struct aa_dev_model m;
+    size_t cap = (size_t)1 << SET_BITS;
+    unsigned pr, total = 0, per[3];
+    static const unsigned pairs[3] = {0x3u, 0x5u, 0x6u}; /* render+capture, render+speaker, capture+speaker */
+
+    g_slot = 1u + sizeof(struct aa_dev_model);
+    g_set = calloc(cap, g_slot);
+    if (!g_set)
+        return 2;
+    for (pr = 0; pr < 3u; pr++) {
+        per[pr] = Search(pairs[pr]);
+        total += per[pr];
+        CHECK(per[pr] > 1000u);
+    }
+    g_dir_mask = (1u << AA_RT_DIRS) - 1u;
+    printf("model states %u (three pairs)\n", total);
+
+    /* ModelState receipt layout (AUDIO-H3 decodes these bytes): all uint8_t, no padding; the speaker
+     * direction appends d[2] (bytes 45..62), the earlier offsets are unchanged. */
+    CHECK(AA_RT_DIRS == 3u && sizeof(struct aa_dev_model) == 9u + AA_RT_DIRS * 18u && sizeof(struct aa_dir_model) == 18u);
     CHECK(offsetof(struct aa_dev_model, power) == 3u && offsetof(struct aa_dev_model, dart_on) == 6u &&
           offsetof(struct aa_dev_model, mixer_muted) == 7u && offsetof(struct aa_dev_model, d) == 9u);
     CHECK(offsetof(struct aa_dir_model, fsm) == 0u && sizeof(struct aa_stream_fsm) == 7u &&
@@ -352,6 +389,40 @@ int main(void)
         CHECK(Ev(&m, AA_ME_CLEANUP, AA_RT_RENDER, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_MA_FSM_UNPREPARE);
         CHECK(Ev(&m, AA_ME_FREE, AA_RT_RENDER, 0) != 0); /* object gone */
         CHECK(Ev(&m, AA_ME_CREATE, AA_RT_RENDER, 1) == 0);
+    }
+
+    /* Speaker direction: memory, DART slots and the DMA grant like render; the mixer is never involved. */
+    {
+        struct aa_model_act log[40];
+        unsigned n;
+        AaModelInit(&m);
+        CHECK(Ev(&m, AA_ME_PREPARE_HW, 0, 0) == 0 && Drain(&m, 0, NULL) == 0);
+        CHECK(Ev(&m, AA_ME_D0_ENTRY, 0, 0) == 0 && Drain(&m, 0, NULL) == 1);
+        CHECK(Ev(&m, AA_ME_POST_IRQ, 0, 0) == 0 && Drain(&m, 0, NULL) == 0);
+        CHECK(Ev(&m, AA_ME_CREATE, AA_RT_SPEAKER, 0) == 0 && Ev(&m, AA_ME_ALLOC, AA_RT_SPEAKER, 0) == 0);
+        n = Drain(&m, 0, log);
+        CHECK(n == 3 && log[0].kind == AA_MA_PK_ALLOC && log[0].dir == AA_RT_SPEAKER &&
+              log[1].kind == AA_MA_DART_ENABLE && log[2].kind == AA_MA_MAP && log[2].dir == AA_RT_SPEAKER);
+        CHECK(Ev(&m, AA_ME_PREPARE, AA_RT_SPEAKER, 0) == 0 && Drain(&m, 0, log) == 1 &&
+              log[0].kind == AA_MA_FSM_PREPARE && log[0].dir == AA_RT_SPEAKER && m.mixer_muted);
+        CHECK(Ev(&m, AA_ME_RUN, AA_RT_SPEAKER, 0) == 0 && Drain(&m, 0, log) == 1 &&
+              log[0].kind == AA_MA_FSM_START && log[0].dir == AA_RT_SPEAKER);
+        CHECK(m.d[AA_RT_SPEAKER].dmarun && m.mixer_muted); /* granted; the headphone mixer stays muted */
+        /* Headphone render alongside: the speaker grant is independent. */
+        CHECK(Ev(&m, AA_ME_CREATE, AA_RT_RENDER, 0) == 0 && Ev(&m, AA_ME_ALLOC, AA_RT_RENDER, 0) == 0);
+        CHECK(Drain(&m, 0, log) == 2 && log[1].kind == AA_MA_MAP && log[1].dir == AA_RT_RENDER);
+        CHECK(Ev(&m, AA_ME_PREPARE, AA_RT_RENDER, 0) == 0 && Ev(&m, AA_ME_RUN, AA_RT_RENDER, 0) == 0);
+        (void)Drain(&m, 0, NULL);
+        CHECK(!m.mixer_muted && m.d[AA_RT_RENDER].dmarun && m.d[AA_RT_SPEAKER].dmarun);
+        /* FreeRtPackets on the speaker stream while granted: revoke (STOP) before unmap and free. */
+        CHECK(Ev(&m, AA_ME_FREE, AA_RT_SPEAKER, 0) == 0);
+        n = Drain(&m, 0, log);
+        CHECK(n == 3 && log[0].kind == AA_MA_FSM_STOP && log[0].dir == AA_RT_SPEAKER && log[1].kind == AA_MA_UNMAP &&
+              log[2].kind == AA_MA_PK_FREE && !m.mixer_muted && m.d[AA_RT_RENDER].dmarun);
+        /* Sleep: every direction stops before the IRQ goes. */
+        CHECK(Ev(&m, AA_ME_PRE_IRQ, 0, 0) == 0);
+        (void)Drain(&m, 0, NULL);
+        CHECK(!m.d[AA_RT_RENDER].dmarun && !m.d[AA_RT_SPEAKER].dmarun && m.mixer_muted);
     }
 
     if (g_fail) {

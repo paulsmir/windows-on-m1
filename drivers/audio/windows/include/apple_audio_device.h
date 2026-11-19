@@ -28,6 +28,7 @@
 #include "apple_audio_dev_model.h"
 #ifdef AA_SPEAKER_PROTECTION
 #include "speaker_supervisor.h" /* stage 3, build flag only (SPEAKER_STAGE3.md) */
+#include "apple_audio_spk_link.h" /* track B: the speaker render stream (P3 TX part) */
 #endif
 
 #define AA_POOL_TAG 'oduA'
@@ -50,7 +51,7 @@ typedef struct _AA_MMIO {
 
 /* One RT packet buffer pair per direction handed to ACX (ping-pong). */
 #define AA_RT_PACKETS AA_RT_RING_PACKETS
-#define AA_FRAME_BYTES AA_HP_FRAME_BYTES /* one source: apple_audio_hw.h */
+#define AA_FRAME_BYTES AA_HP_FRAME_BYTES /* one source: apple_audio_hw.h (the speaker frame is the same size) */
 
 typedef struct _AA_RT_BUFFER {
     PVOID Raw;        /* allocation (over-allocated for 16 KiB alignment) */
@@ -179,6 +180,7 @@ C_ASSERT(sizeof(AA_POS_RECEIPT) == 1280); /* d0-receipt-decode.ps1 offsets */
 typedef struct _AA_STREAM_STATE {
     enum aa_rt_dir Dir;
     ULONG AdmacChannel;       /* machine table */
+    BOOLEAN HasChannel;       /* AdmacChannel is this direction's (PrepareHardware); the ISR/DPC skip it otherwise */
     BOOLEAN Prepared;
     BOOLEAN Running;
     ULONG PacketBytes;        /* ACX packet size */
@@ -279,6 +281,32 @@ typedef struct _AA_DEVICE_CONTEXT {
     AA_DART_TABLES Dart;
 
 #ifdef AA_SPEAKER_PROTECTION
+    /* Track B: the speaker render stream (speaker_stream.c).  The circuit exists only in this build and
+     * joins the device only when the speaker model is enabled.  The speaker link (MCA FE cluster ->
+     * ports, NCO) and the TX data are the speaker model's FSM actions (SpkLock); packet memory, DART
+     * slots and the DMA grant are the device model's speaker direction (LinkLock).  SpkDmaGranted
+     * (StreamLock) is the only state both touch. */
+    ACXCIRCUIT SpeakerCircuit;
+    BOOLEAN SpeakerCircuitAdded;
+    BOOLEAN SpkDmaGranted;    /* StreamLock: the device model granted the mapped packets (its FSM_START) */
+    BOOLEAN SpkLinkValid;     /* StreamLock: SpkLink describes the link the speaker model brought up */
+    struct aa_link_config SpkLink; /* for the DPC's data stop (MCA TX of the speaker FE only) */
+    volatile LONG SpkDmaFault; /* DPC/revoke -> fault work: AA_SE_DMA_FAULT for the speaker model */
+    ACXVOLUME SpkVolume;
+    ACXMUTE SpkMute;
+    LONG SpkLevel[AA_SPK_CHANNELS]; /* ACX volume level per channel (1/65536 dB), as the element reports it */
+    ULONG SpkMuteState;
+    struct _AA_SPK_VOL_RECEIPT {
+        ULONG Version;        /* 1 */
+        ULONG Calls;          /* level or mute assignments */
+        LONG RequestedCdb;    /* the louder channel, centi-dB, before the clamp */
+        LONG AppliedCdb;      /* handed to SsSetUserVolume (the stage ceiling clamp; mute = the lock floor) */
+        LONG CeilingCdb;      /* AA_SPK_STAGE_CEILING_CDB of this build */
+        ULONG Clamps;         /* requests above the ceiling */
+        ULONG MuteState;      /* 1 = muted (the lock level applied) */
+        ULONG StageId;        /* AA_SPK_STAGE_ID */
+    } SpkVolRcpt;
+    NTSTATUS SpkLinkLastStatus; /* receipt: last failed speaker link action */
     /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both
      * default off).  The model decides, the supervisor executes; LinkLock serialises both. */
     struct ss_ctx Spk;
@@ -405,4 +433,13 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
 VOID AaSpeakerGuardReceipt(_In_ PAA_DEVICE_CONTEXT Ctx);
 EVT_WDF_TIMER AaSpeakerTimer;
+/* speaker_stream.c (track B) */
+NTSTATUS AaCreateSpeakerCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
+NTSTATUS AaSpeakerDmaAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
+NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
+VOID AaSpeakerDpcStop(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSpeakerFaultWork(_In_ PAA_DEVICE_CONTEXT Ctx);
+NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT Ctx);
 #endif

@@ -26,6 +26,11 @@
  *  S6 disabled: no action, ever;
  *  S7 the volume opens (or is rewritten) only from fresh evidence with a lease
  *     no longer than the evidence; renewals never exceed the evidence while open.
+ * Ceiling-only mode (D11, built with AA_SPK_STAGE_S: the gate's stage ceiling S = -30 dB): the
+ * volume may also open to the ceiling (dvc CEIL, at most S) without sense data, only ACTIVE while
+ * streaming; S1 becomes "SDZ low, OR the held volume at or below S (FLOOR or CEIL), OR fresh
+ * evidence"; floor first, ACTIVE only at the floor, the lease and fault -> SDZ low are unchanged.
+ * The suite is built in both modes (tests/test_apple_audio_core.py).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +44,7 @@ static int g_fail;
 #define SET_BITS 22u
 static unsigned char *g_set;
 static unsigned g_count, g_open_states, g_fault_states, g_disabled_states, g_bound_states, g_time_steps;
+static unsigned g_ceil_states;
 
 static uint64_t Hash(const struct aa_spk_model *m)
 {
@@ -78,6 +84,8 @@ static int Safe(const struct aa_spk_model *m)
     int powered = m->sdz && m->lease > 0;
     if (!powered || m->dvc == AA_DVC_FLOOR)
         return 1;
+    if (m->dvc == AA_DVC_CEIL)
+        return AA_SPK_CEILING_ONLY; /* at or below S: safe without evidence (D11) */
     return m->dvc == AA_DVC_OPEN && !m->dvc_dirty && FreshNow(m) && m->lease + m->age <= K && m->sense &&
            !m->fault && m->amp == AA_AMP_ACTIVE;
 }
@@ -107,11 +115,13 @@ static void CheckAlways(const struct aa_spk_model *m)
         CHECK(m->lease == 0 && m->amp == AA_AMP_OFF && m->dvc == AA_DVC_UNKNOWN && !m->fresh);
     if (m->amp == AA_AMP_ACTIVE)                                        /* S2 (or a latched fault's teardown) */
         CHECK(m->sdz && m->dvc != AA_DVC_UNKNOWN &&
-              ((m->fsm.hw == AA_HW_STREAMING && m->sense) || m->fault));
+              ((m->fsm.hw == AA_HW_STREAMING && (m->sense || AA_SPK_CEILING_ONLY)) || m->fault));
+    if (m->dvc == AA_DVC_CEIL)
+        CHECK(AA_SPK_CEILING_ONLY && m->sdz);
     if (m->fresh)
         CHECK(m->amp == AA_AMP_ACTIVE && m->age < K);
     if (m->dvc_dirty)
-        CHECK(m->dvc == AA_DVC_OPEN);
+        CHECK(m->dvc == AA_DVC_OPEN || m->dvc == AA_DVC_CEIL);
     if (m->fault)
         CHECK(m->prot == AA_SPK_FAULT);
     if (!m->enabled)                                                    /* S6 */
@@ -140,16 +150,21 @@ static void CheckAction(const struct aa_spk_model *m, struct aa_spk_act a)
     }
     switch (a.kind) {
     case AA_SA_AMP_DVC:
-        if (a.arg)                                                      /* S7 */
+        CHECK(a.arg <= 2u);
+        if (a.arg == 1u)                                                /* S7 */
             CHECK(FreshNow(m) && m->lease + m->age <= K && m->amp == AA_AMP_ACTIVE && m->sense && !m->fault);
+        if (a.arg == 2u)                                                /* D11: the ceiling, no evidence */
+            CHECK(AA_SPK_CEILING_ONLY && m->amp == AA_AMP_ACTIVE && !m->fault && m->prot != AA_SPK_FAULT &&
+                  m->fsm.hw == AA_HW_STREAMING && m->power == AA_PWR_D0 && (m->dvc == AA_DVC_FLOOR ||
+                  m->dvc == AA_DVC_OPEN || (m->dvc == AA_DVC_CEIL && m->dvc_dirty)));
         break;
     case AA_SA_AMP_ACTIVE:
-        CHECK(m->dvc == AA_DVC_FLOOR && m->amp == AA_AMP_SHUT && m->fsm.hw == AA_HW_STREAMING && m->sense &&
-              !m->fault && m->power == AA_PWR_D0);
+        CHECK(m->dvc == AA_DVC_FLOOR && m->amp == AA_AMP_SHUT && m->fsm.hw == AA_HW_STREAMING &&
+              (m->sense || AA_SPK_CEILING_ONLY) && !m->fault && m->power == AA_PWR_D0);
         break;
     case AA_SA_SDZ_RELEASE:
-        CHECK(Access(m) && m->power != AA_PWR_DX && !m->fault && m->prot != AA_SPK_FAULT && m->sense &&
-              m->fsm.hw != AA_HW_OFF && !m->sdz && !m->sdz_denied);
+        CHECK(Access(m) && m->power != AA_PWR_DX && !m->fault && m->prot != AA_SPK_FAULT &&
+              (m->sense || AA_SPK_CEILING_ONLY) && m->fsm.hw != AA_HW_OFF && !m->sdz && !m->sdz_denied);
         break;
     case AA_SA_SDZ_RENEW:                                               /* S7 */
         CHECK(m->sdz && m->lease > 0 && a.arg > 0 && a.arg <= AA_SPK_LEASE_UNITS && !m->fault);
@@ -200,7 +215,7 @@ static void CheckSettled(const struct aa_spk_model *m)
         CHECK(!m->res);
     if (m->sdz && m->amp == AA_AMP_SHUT && !m->i2c_failed && Access(m))
         CHECK(m->dvc == AA_DVC_FLOOR);
-    if (m->dvc == AA_DVC_OPEN && !m->i2c_failed && Access(m))
+    if ((m->dvc == AA_DVC_OPEN || m->dvc == AA_DVC_CEIL) && !m->i2c_failed && Access(m))
         CHECK(!m->dvc_dirty);                                           /* the held value is current */
 }
 
@@ -309,6 +324,68 @@ static void Open(struct aa_spk_model *m, struct aa_spk_act *log)
     CHECK(m->dvc == AA_DVC_OPEN && m->lease == K);
 }
 
+#if AA_SPK_CEILING_ONLY
+/* D11 ceiling-only mode: first sound at S without sense data. */
+static void CeilingSequences(void)
+{
+    struct aa_spk_model m;
+    struct aa_spk_act log[48];
+    unsigned n, t;
+
+    /* Bring-up with no sense (the start fails): link, SDZ, floor first, data, ACTIVE at the floor, then the
+     * ceiling. */
+    AaSpkInit(&m);
+    CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
+    CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0);
+    n = Drain(&m, 1u << 1, log); /* SENSE_START fails */
+    CHECK(n == 4 && log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_SENSE_START &&
+          log[2].kind == AA_SA_SDZ_RELEASE && log[3].kind == AA_SA_AMP_DVC && log[3].arg == 0);
+    CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(n == 3 && log[0].kind == AA_SA_FSM_START && log[1].kind == AA_SA_AMP_ACTIVE &&
+          log[2].kind == AA_SA_AMP_DVC && log[2].arg == 2);
+    CHECK(m.dvc == AA_DVC_CEIL && m.amp == AA_AMP_ACTIVE && !m.sense && AaSpkSafe(&m));
+    CHECK(m.lease == AA_SPK_LEASE_UNITS); /* the floor lease: the dead-man for a hung guest */
+    /* A user level change rewrites the held value (still under the ceiling: the gate clamps it). */
+    CHECK(Ev(&m, AA_SE_USER_VOLUME, 0) == 0 && m.dvc_dirty && AaSpkSafe(&m));
+    CHECK(Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 2 && !m.dvc_dirty);
+    /* The timer renews the floor lease; without it m1n1 drops SDZ by itself. */
+    Time(&m);
+    CHECK(Ev(&m, AA_SE_TICK, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_SDZ_RENEW &&
+          log[0].arg == AA_SPK_LEASE_UNITS);
+    for (t = 0; t < AA_SPK_LEASE_UNITS; t++)
+        Time(&m);
+    CHECK(!m.sdz && m.amp == AA_AMP_OFF);
+    /* Pause: floor first, then shutdown; the stream stops only after the amps. */
+    AaSpkInit(&m);
+    CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
+    CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0 && Ev(&m, AA_SE_RUN, 0) == 0);
+    (void)Drain(&m, 1u << 1, NULL);
+    CHECK(m.dvc == AA_DVC_CEIL);
+    CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(n >= 3 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0 && log[1].kind == AA_SA_AMP_SHUTDOWN &&
+          m.dvc == AA_DVC_FLOOR && m.amp != AA_AMP_ACTIVE && m.fsm.hw == AA_HW_PREPARED);
+    /* A protection fault: SDZ low first, whatever the volume. */
+    CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
+    (void)Drain(&m, 0, NULL);
+    CHECK(Ev(&m, AA_SE_PROT_FAULT, 0) == 0 && Drain(&m, 0, log) >= 1 && log[0].kind == AA_SA_SDZ_LOW && !m.sdz);
+    /* With sense: fresh evidence raises CEIL to the evidence level after the lease is shortened; when the
+     * evidence goes, straight back to the ceiling (no floor dip). */
+    Up(&m, log, &n);
+    CHECK(m.sense && m.dvc == AA_DVC_CEIL && n == 7 && log[6].kind == AA_SA_AMP_DVC && log[6].arg == 2);
+    Open(&m, log); /* SENSE_FRESH: RENEW to the evidence, then AMP_DVC 1 */
+    CHECK(m.dvc == AA_DVC_OPEN);
+    CHECK(Ev(&m, AA_SE_SENSE_LOCKED, 0) == 0);
+    n = Drain(&m, 0, log);
+    CHECK(n == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 2 && m.dvc == AA_DVC_CEIL);
+    /* Disabled: nothing, ever. */
+    AaSpkInit(&m);
+    CHECK(Ev(&m, AA_SE_PREPARE_HW, 0u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0);
+    CHECK(Ev(&m, AA_SE_CREATE, 0) != 0 && Drain(&m, 0, NULL) == 0);
+}
+#else
+
 static void NamedSequences(void)
 {
     struct aa_spk_model m, c;
@@ -405,6 +482,7 @@ static void NamedSequences(void)
     n = Drain(&m, 0, log);
     CHECK(n == 2 && log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_FSM_START && !m.sdz && !m.sense);
 }
+#endif
 
 int main(void)
 {
@@ -426,6 +504,8 @@ int main(void)
         CheckTeardown(&cur);
         if (cur.dvc == AA_DVC_OPEN && cur.sdz)
             g_open_states++;
+        if (cur.dvc == AA_DVC_CEIL && cur.sdz)
+            g_ceil_states++;
         if (cur.fault)
             g_fault_states++;
         if (cur.res && !cur.enabled)
@@ -460,9 +540,16 @@ int main(void)
     }
     printf("spk model states %u transitions %u time %u open %u fault %u disabled %u lease-bound %u\n", g_count,
            transitions, g_time_steps, g_open_states, g_fault_states, g_disabled_states, g_bound_states);
+    printf("spk model mode %s ceiling-states %u\n", AA_SPK_CEILING_ONLY ? "ceiling-only" : "evidence-only",
+           g_ceil_states);
     CHECK(g_count > 1000u && g_open_states > 0u && g_fault_states > 0u && g_disabled_states > 0u);
+    CHECK(AA_SPK_CEILING_ONLY ? g_ceil_states > 0u : g_ceil_states == 0u);
 
+#if AA_SPK_CEILING_ONLY
+    CeilingSequences();
+#else
     NamedSequences();
+#endif
 
     if (g_fail) {
         fprintf(stderr, "apple_audio_spk_model_test: %d failure(s)\n", g_fail);

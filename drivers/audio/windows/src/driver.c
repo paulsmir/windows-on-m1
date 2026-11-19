@@ -108,6 +108,10 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     if (!NT_SUCCESS(status))
         return status;
     status = AaCreateCaptureCircuit(device, ctx);  /* steps 200-220 */
+#ifdef AA_SPEAKER_PROTECTION
+    if (NT_SUCCESS(status) && !NT_SUCCESS(AaCreateSpeakerCircuit(device, ctx))) /* steps 500-522 */
+        ctx->SpeakerCircuit = NULL; /* no speaker endpoint; the headphones are unaffected */
+#endif
     if (NT_SUCCESS(status))
         AaAddReceipt(999, STATUS_SUCCESS);
     return status;
@@ -153,8 +157,12 @@ VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
 {
     DECLARE_CONST_UNICODE_STRING(vTx, L"StreamRcptTx");
     DECLARE_CONST_UNICODE_STRING(vRx, L"StreamRcptRx");
+    DECLARE_CONST_UNICODE_STRING(vSpk, L"StreamRcptSpk");
     DECLARE_CONST_UNICODE_STRING(vPosTx, L"PosRcptTx");
     DECLARE_CONST_UNICODE_STRING(vPosRx, L"PosRcptRx");
+    DECLARE_CONST_UNICODE_STRING(vPosSpk, L"PosRcptSpk");
+    PCUNICODE_STRING name = Dir == AA_RT_RENDER ? &vTx : Dir == AA_RT_CAPTURE ? &vRx : &vSpk;
+    PCUNICODE_STRING posName = Dir == AA_RT_RENDER ? &vPosTx : Dir == AA_RT_CAPTURE ? &vPosRx : &vPosSpk;
     AA_POS_RECEIPT *pos;
     WDFKEY key;
 
@@ -162,14 +170,13 @@ VOID AaStreamReceiptWrite(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ enum aa_rt_dir Dir)
         return;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
-    (VOID)WdfRegistryAssignValue(key, Dir == AA_RT_RENDER ? &vTx : &vRx, REG_BINARY, sizeof(AA_STREAM_RECEIPT),
-                                 &Ctx->Strm[Dir].Rcpt);
+    (VOID)WdfRegistryAssignValue(key, name, REG_BINARY, sizeof(AA_STREAM_RECEIPT), &Ctx->Strm[Dir].Rcpt);
     pos = (AA_POS_RECEIPT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pos), AA_POOL_TAG);
     if (pos) {
         WdfSpinLockAcquire(Ctx->StreamLock); /* the DPC and the position callback update it */
         RtlCopyMemory(pos, &Ctx->Strm[Dir].Pos, sizeof(*pos));
         WdfSpinLockRelease(Ctx->StreamLock);
-        (VOID)WdfRegistryAssignValue(key, Dir == AA_RT_RENDER ? &vPosTx : &vPosRx, REG_BINARY, sizeof(*pos), pos);
+        (VOID)WdfRegistryAssignValue(key, posName, REG_BINARY, sizeof(*pos), pos);
         ExFreePoolWithTag(pos, AA_POOL_TAG);
     }
     WdfRegistryClose(key);
