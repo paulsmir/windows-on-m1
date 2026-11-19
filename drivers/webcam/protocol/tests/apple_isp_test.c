@@ -1905,12 +1905,23 @@ static void ss_off(void *ctx) { ss_rec(ctx, 'o'); }
 static void ss_shut(void *ctx) { ss_rec(ctx, 'x'); }
 static void ss_stopch(void *ctx) { ss_rec(ctx, 'c'); }
 static void ss_scrub(void *ctx) { ss_rec(ctx, 'z'); }
+static int ss_fault_after = -1; /* round 3 H3: a fault seen after this step (enum), -1 never */
+static bool ss_faulted(void *ctx)
+{
+    struct ss_fake *f = ctx;
+    /* the last recorded step code */
+    static const char code[] = "PNBFCHSU";
+    if (ss_fault_after < 0 || f->n == 0)
+        return false;
+    const char *p = strchr(code, f->trace[f->n - 1]);
+    return p && (int)(p - code) >= ss_fault_after;
+}
 
 static void ss_run(int fail_at, bool hold_only, int which, struct ss_fake *f, int *rc)
 {
     memset(f, 0, sizeof(*f));
     f->fail_at = fail_at;
-    const struct aisp_session_ops o = {ss_step, ss_off, ss_shut, ss_stopch, ss_scrub, f};
+    const struct aisp_session_ops o = {ss_step, ss_off, ss_shut, ss_stopch, ss_scrub, ss_faulted, f};
     if (which == 0)
         *rc = aisp_session_power_up(&o);
     else if (which == 1)
@@ -1985,6 +1996,19 @@ static void test_session_sequencer(void)
                 CHECK(!strchr(t, 'S') && !strchr(t, 'U'));
         }
 
+    /* Round 3 H3: a fault seen during a start fails it at the next check,
+     * from the firmware boot on: teardown, never STREAMING. */
+    for (int k = AISP_SS_FW_BOOT; k <= AISP_SS_SUBMIT_FRAMES; k++) {
+        if (k == AISP_SS_HOLD)
+            continue;
+        ss_fault_after = k;
+        ss_run(-1, false, 1, &f, &rc);
+        CHECK(rc != AISP_OK);
+        size_t len = strlen(f.trace);
+        CHECK(len >= 3 && !strcmp(f.trace + len - 3, "czx"));
+    }
+    ss_fault_after = -1;
+
     /* Stop (pin stop, D3, DART fault): stop channel, scrub, shut down. */
     ss_run(-1, false, 2, &f, &rc);
     CHECK(!strcmp(f.trace, "czx"));
@@ -2011,12 +2035,14 @@ static void pm_event(struct pm *m, enum pm_ev e)
     switch (e) {
     case PM_ISR_FAULT: /* ISR: DART ERROR latched (only while the ISP is up) */
         if (m->d.in_d0 && aisp_stream_needs_teardown(m->d.stream))
-            m->d.dart_faulted = true;
+            aisp_policy_isr_fault(&m->d);
         break;
-    case PM_DPC:
-        if (m->d.dart_faulted && aisp_policy_dart_fault(&m->d))
+    case PM_DPC: {
+        uint32_t gen = 0;
+        if (m->d.dart_faulted && aisp_policy_dart_fault(&m->d, &gen))
             m->work_queued = true;
         break;
+    }
     case PM_WORK:
         if (m->work_queued) {
             m->work_queued = false;
@@ -2076,11 +2102,13 @@ static void test_device_policy(void)
     d.dart_faulted = true;                   /* teardown before the DPC saw the fault */
     CHECK(aisp_policy_teardown(&d) && d.device_fault && !d.client_acquired);
     memset(&d, 0, sizeof(d));
-    d.dart_faulted = true;                   /* fault while no channel is held */
-    CHECK(!aisp_policy_dart_fault(&d) && !d.dart_faulted && !d.device_fault);
+    d.dart_faulted = true;                   /* fault while no channel is held: latch cleared, */
+    uint32_t g = 99;                         /* the fault stays seen (sticky, round 3)        */
+    CHECK(!aisp_policy_dart_fault(&d, &g) && !d.dart_faulted && d.device_fault && g == 99);
     d.stream = AISP_STREAM_STREAMING;
     d.dart_faulted = true;
-    CHECK(aisp_policy_dart_fault(&d) && d.stream == AISP_STREAM_FAULT);
+    d.gen = 7;
+    CHECK(aisp_policy_dart_fault(&d, &g) && d.stream == AISP_STREAM_FAULT && g == 7);
 
     /* Every order of up to six events after a fault while streaming: the
      * stream is never restarted without a new acquisition, and every path that
@@ -2118,6 +2146,164 @@ static void test_device_policy(void)
     }
 }
 
+/* Round 3 (H1/H2/H3/G2): non-atomic teardowns, a second fault, a fault during
+ * a start (user or resume), a stale fault work item.  Events are applied in
+ * every order up to seven; invariants:
+ *  - an automatic (resume) start never reaches STREAMING after a fault seen
+ *    since the last user acquisition;
+ *  - a start during which a fault occurred never reaches STREAMING;
+ *  - a fault work item never tears down a stream acquired after its fault. */
+enum r3_ev { R3_ISR, R3_DPC, R3_WORK, R3_D3, R3_D0, R3_TD_END, R3_ACQUIRE, R3_START_END, R3_PIN_STOP, R3_N };
+enum r3_phase { R3_RUN, R3_TEARDOWN, R3_STARTING };
+struct r3 {
+    struct aisp_dev_state d;
+    enum r3_phase phase;
+    bool auto_start, fault_in_start, fault_since_acquire, work_queued, bad;
+    uint32_t work_gen;
+};
+static void r3_teardown_begin(struct r3 *m)
+{
+    if (m->phase == R3_STARTING) /* a start interrupted by a stop: the start fails */
+        m->phase = R3_RUN;
+    if (aisp_policy_teardown(&m->d)) {
+        m->d.stream = AISP_STREAM_STOPPING; /* CH_STOP in flight: faults may still arrive */
+        m->phase = R3_TEARDOWN;
+    }
+}
+static void r3_teardown_end(struct r3 *m)
+{
+    if (m->phase != R3_TEARDOWN)
+        return;
+    enum aisp_stream_state n;
+    CHECK(aisp_stream_teardown_done(m->d.stream, &n) == AISP_OK);
+    m->d.stream = n;
+    m->phase = R3_RUN;
+}
+static void r3_start_begin(struct r3 *m, bool automatic)
+{
+    m->phase = R3_STARTING;
+    m->auto_start = automatic;
+    m->fault_in_start = false;
+    m->d.stream = AISP_STREAM_CONFIGURED;
+}
+static void r3_event(struct r3 *m, enum r3_ev e)
+{
+    switch (e) {
+    case R3_ISR:
+        if (m->d.in_d0 && aisp_stream_needs_teardown(m->d.stream)) {
+            aisp_policy_isr_fault(&m->d);
+            m->fault_since_acquire = true;
+            if (m->phase == R3_STARTING)
+                m->fault_in_start = true;
+        }
+        break;
+    case R3_DPC: {
+        uint32_t gen;
+        if (m->d.dart_faulted && aisp_policy_dart_fault(&m->d, &gen) && !m->work_queued) {
+            m->work_queued = true;
+            m->work_gen = gen;
+        }
+        break;
+    }
+    case R3_WORK:
+        if (m->work_queued) {
+            m->work_queued = false;
+            bool applies = aisp_policy_fault_work(&m->d, m->work_gen);
+            if (applies && m->work_gen != m->d.gen)
+                m->bad = true; /* stale item touched a newer stream */
+            if (applies)
+                r3_teardown_begin(m);
+        }
+        break;
+    case R3_D3:
+        if (m->d.in_d0) {
+            m->d.in_d0 = false;
+            r3_teardown_begin(m);
+            r3_teardown_end(m); /* D3 completes its teardown before the IRP returns */
+        }
+        break;
+    case R3_D0:
+        if (!m->d.in_d0) {
+            m->d.in_d0 = true;
+            if (aisp_policy_resume_restart(&m->d))
+                r3_start_begin(m, true);
+        }
+        break;
+    case R3_TD_END:
+        r3_teardown_end(m);
+        break;
+    case R3_ACQUIRE: /* a new user action, only from a stopped pin */
+        if (m->d.in_d0 && !m->d.client_acquired && m->d.stream == AISP_STREAM_IDLE && m->phase == R3_RUN) {
+            aisp_policy_acquire(&m->d);
+            m->fault_since_acquire = false;
+            r3_start_begin(m, false);
+        }
+        break;
+    case R3_START_END:
+        if (m->phase == R3_STARTING) {
+            if (aisp_policy_start_faulted(&m->d)) {
+                r3_teardown_begin(m); /* the start fails: teardown */
+                r3_teardown_end(m);
+            } else {
+                if (m->fault_in_start || (m->auto_start && m->fault_since_acquire))
+                    m->bad = true;
+                m->d.stream = AISP_STREAM_STREAMING;
+                m->phase = R3_RUN;
+            }
+        }
+        break;
+    case R3_PIN_STOP:
+        if (m->d.client_acquired) {
+            m->d.client_acquired = false;
+            r3_teardown_begin(m);
+            r3_teardown_end(m);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void test_device_policy_round3(void)
+{
+    /* Unit: the sticky fault, the work generation, the start check. */
+    struct aisp_dev_state d;
+    memset(&d, 0, sizeof(d));
+    aisp_policy_acquire(&d);
+    uint32_t g0 = d.gen;
+    d.stream = AISP_STREAM_STREAMING;
+    aisp_policy_isr_fault(&d);
+    CHECK(d.dart_faulted && d.device_fault && aisp_policy_start_faulted(&d));
+    CHECK(!aisp_policy_fault_work(&d, g0 + 1));  /* another generation: stale */
+    CHECK(aisp_policy_fault_work(&d, g0));
+    d.stream = AISP_STREAM_IDLE;                 /* torn down elsewhere: nothing to do */
+    CHECK(!aisp_policy_fault_work(&d, g0));
+    d.dart_faulted = false;
+    d.in_d0 = true;
+    CHECK(!aisp_policy_resume_restart(&d));      /* H1: sticky although the client is still set */
+    aisp_policy_acquire(&d);
+    CHECK(d.gen == g0 + 1 && !d.device_fault && !aisp_policy_start_faulted(&d));
+
+    uint32_t runs = 0, bad = 0;
+    uint32_t total = 1;
+    for (int i = 0; i < 7; i++)
+        total *= R3_N;
+    for (uint32_t code = 0; code < total; code++) {
+        struct r3 m;
+        memset(&m, 0, sizeof(m));
+        m.d.in_d0 = true;
+        aisp_policy_acquire(&m.d);
+        m.d.stream = AISP_STREAM_STREAMING;
+        uint32_t c = code;
+        for (int i = 0; i < 7; i++, c /= R3_N)
+            r3_event(&m, (enum r3_ev)(c % R3_N));
+        bad += m.bad;
+        runs++;
+    }
+    CHECK(bad == 0);
+    CHECK(runs == total);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -2151,6 +2337,7 @@ int main(void)
     test_stream_teardown();
     test_session_sequencer();
     test_device_policy();
+    test_device_policy_round3();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

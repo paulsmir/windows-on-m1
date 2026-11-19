@@ -327,6 +327,28 @@ class AppleIspContract(unittest.TestCase):
             self.assertIn(needle, body)
         self.assertNotIn("dev->", body)  # no device state in negotiation
 
+    def test_round3_windows_layer_decisions(self):
+        """Round 3: H1 the ISR records the fault sticky (DeviceFault) at
+        DIRQL; H2 the latch is consumed atomically, never written back
+        blindly; H3 the sequencer asks whether a fault was seen during a start;
+        G2 the fault work item is bound to its stream generation."""
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        drv = (WEBCAM / "windows/driver.c").read_text()
+
+        def fn(text, head):
+            f = text[text.index(head):]
+            return f[: f.index("\n}\n")]
+
+        isr = fn(hw, "BOOLEAN AispIsr(")
+        self.assertIn("InterlockedExchange(&Dev->DeviceFault, 1)", isr)
+        store = fn(hw, "static VOID PolicyStore(")
+        self.assertNotIn("InterlockedExchange(&Dev->DartFaulted", store)
+        self.assertNotIn("InterlockedExchange(&Dev->DeviceFault, P->device_fault", store)
+        self.assertIn("InterlockedCompareExchange(&Dev->DartFaulted, 0, 1)", store)
+        self.assertIn("Dev->SsOps.faulted = SsFaulted;", hw)
+        self.assertIn("aisp_policy_fault_work", fn(drv, "VOID AispFaultWork("))
+        self.assertIn("FaultGen", fn(hw, "VOID AispDpc("))
+
     def test_stack_frame_bound_is_enforced(self):
         """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must
         use AppleIsp.ruleset (WDK driver minimum rules + C6262 as an error)
