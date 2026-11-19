@@ -278,3 +278,21 @@ if ($g) {
             ' at CNTFRQ ' + $r.clk_cntfrq + ' Hz = ' + $cnS.ToString('F6') + ' s)'
     } else { '  clock ratio not sampled' }
 } else { 'SdzGuardRcpt none' }
+# SpkB3Rcpt (speaker build): the B3 "prepare without run" step (struct ss_b3_rcpt, speaker_supervisor.h).
+$b3 = $p.SpkB3Rcpt
+if ($b3) {
+    $w = 0..(($b3.Length / 4) - 1) | ForEach-Object { [int64][BitConverter]::ToUInt32($b3, 4 * $_) }
+    $B3Step = @('NONE', 'RELEASE', 'INIT', 'FLOOR', 'READBACK', 'PULSE', 'REGRANT', 'SHUTDOWN', 'DROP', 'DONE')
+    $B3Result = @('OK', 'NOT_ALLOWED', 'REFUSED', 'IO', 'GATE')
+    function B3Hex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
+    'SpkB3Rcpt v' + $w[0] + ' stage=' + $(if ($w[1] -eq 1) { 'S' } elseif ($w[1] -eq 0) { 'floor' } else { $w[1] }) +
+        ' step=' + $B3Step[[int][Math]::Min($w[2], 9)] + ' result=' + $B3Result[[int][Math]::Min($w[3], 4)] +
+        ' release=' + $SdzClass[[int][Math]::Min($w[4], 4)] + '(' + (SdzName $w[5]) + ') regrant=' + $SdzClass[[int][Math]::Min($w[6], 4)] +
+        '(' + (SdzName $w[7]) + ') grants=' + $w[8] + ' drops=' + $w[9] + ' dropsFailed=' + $w[10]
+    for ($a = 0; $a -lt 2; $a++) {
+        '  amp' + $a + ' after init+floor: PAGE=' + (B3Hex $w[11 + 3 * $a]) + ' PLAY_CFG2=' + (B3Hex $w[12 + 3 * $a]) +
+            ' PWR_CTRL=' + (B3Hex $w[13 + 3 * $a]) + '; SDZ pulse: wrote ' + (B3Hex $w[17]) + ', read back ' + (B3Hex $w[18 + $a]) +
+            $(if ($w[18 + $a] -eq 0) { ' (registers reset by the pulse)' } elseif ($w[18 + $a] -eq $w[17] -and $w[17]) { ' (registers kept)' } else { '' })
+    }
+    '  gate refusedPlans=' + $w[20] + ' ioFailed=' + $w[21]
+} else { 'SpkB3Rcpt none' }

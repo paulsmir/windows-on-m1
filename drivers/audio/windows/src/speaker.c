@@ -171,6 +171,20 @@ static const struct ss_amp_bus *AmpBus(PAA_DEVICE_CONTEXT Ctx)
     return &Ctx->SpkAmpBus;
 }
 
+/* SpkB3Rcpt (service Parameters key): the B3 prepare-without-run receipt (d0-receipt-decode.ps1). */
+static VOID B3ReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkB3Rcpt");
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->SpkB3), &Ctx->SpkB3);
+        WdfRegistryClose(key);
+    }
+}
+
 /* The only amp executor: SsAmpExecute gates every plan (SPEAKER_STAGE3.md 4.8: write list, stage
  * ceiling, protection clamps; a refused op refuses the whole plan), writes only the gated copy
  * through the adapter and reports every transfer to the gate ("volume written" = completed). */
@@ -275,6 +289,14 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         (VOID)AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl);
         WdfWaitLockRelease(Ctx->I2cLock);
     }
+    if (Kind == AA_SE_D0_ENTRY && Ctx->SpkB3Armed) {
+        /* B3, once per PrepareHardware: the amp buses are up (I2C3 by D0Entry, I2C1 above) */
+        Ctx->SpkB3Armed = FALSE;
+        WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+        (VOID)SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3);
+        WdfWaitLockRelease(Ctx->SpkLock);
+        B3ReceiptWrite(Ctx);
+    }
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     SubmitLocked(Ctx, ev);
     if (Kind == AA_SE_D0_EXIT)
@@ -323,16 +345,22 @@ static VOID ClockSample(PAA_DEVICE_CONTEXT Ctx)
 VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     DECLARE_CONST_UNICODE_STRING(vSwitch, L"SpeakerProtection");
+    DECLARE_CONST_UNICODE_STRING(vB3, L"SpeakerB3Prepare");
     struct aa_spk_ev none = {SS_NO_EVENT, 0};
     WDFKEY key;
     ULONG on = 0;
+    ULONG b3 = 0;
 
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         if (!NT_SUCCESS(WdfRegistryQueryULong(key, &vSwitch, &on)))
             on = 0;
+        /* B3 "prepare without run" (bench step, default 0 = absent): only with the speaker model off */
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &vB3, &b3)))
+            b3 = 0;
         WdfRegistryClose(key);
     }
+    Ctx->SpkB3Armed = (b3 == 1u && on != 1u) ? TRUE : FALSE;
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     /* Cold-boot proof (volatile marker) is not implemented yet: always the warm, worst-case
      * start (coil at its limit), the conservative choice. */

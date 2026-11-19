@@ -291,6 +291,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     struct sdzp_clock SpkClock; /* interrupt time vs CNTVCT sample at PrepareHardware (SdzGuardRcpt) */
     ULONG AmpI2cCtl;          /* CTL of the amp_i2c controller (I2C1) once brought up, 0 = not */
     struct ss_amp_bus SpkAmpBus; /* the amp I2C adapter (speaker.c), handed only to the gated executor */
+    BOOLEAN SpkB3Armed;       /* SpeakerB3Prepare = 1 at PrepareHardware (model off): run once at D0 entry */
+    struct ss_b3_rcpt SpkB3;  /* its receipt (SpkB3Rcpt) */
     ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;

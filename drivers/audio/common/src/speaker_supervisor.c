@@ -463,3 +463,151 @@ struct aa_spk_ev SsAmpLatched(struct ss_ctx *ss, uint32_t amp, uint8_t lat0, uin
     SpAmpFault(&ss->prot);
     return Ev(AA_SE_PROT_FAULT, 0);
 }
+
+/* ------------------------------------------------------------------ B3 prepare without run */
+static int B3Fail(struct ss_ctx *ss, struct ss_b3_rcpt *r, uint32_t step, uint32_t result)
+{
+    r->step = step;
+    r->result = result;
+    if (ss->page.granted || step >= SS_B3_STEP_INIT) {
+        /* whatever happened: SDZ low */
+        if (SdzpDrop(&ss->page).cls == SDZP_OK)
+            r->drops++;
+        else
+            r->drops_failed++;
+        AgPowerLost(&ss->gate);
+    }
+    r->gate_refused_plans = ss->gate.refused_plans;
+    r->gate_io_failed = ss->gate.io_failed;
+    return -1;
+}
+
+static int B3Run(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan)
+{
+    int x = SsAmpExecute(ss, bus, plan);
+    return x == SS_AMP_OK ? SS_B3_OK : x == SS_AMP_REFUSED ? SS_B3_GATE : SS_B3_IO;
+}
+
+static int B3Delay(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t us)
+{
+    struct aa_plan d;
+    d.count = 1;
+    d.ops[0].kind = AA_OP_DELAY_US;
+    d.ops[0].block = 0;
+    d.ops[0].unit = 0;
+    d.ops[0].reserved = 0;
+    d.ops[0].offset = 0;
+    d.ops[0].mask = 0;
+    d.ops[0].value = us;
+    return B3Run(ss, bus, &d);
+}
+
+static int B3Grant(struct ss_ctx *ss, struct ss_b3_rcpt *r, int regrant)
+{
+    struct sdzp_res g = SdzpRelease(&ss->page, AA_SPK_LEASE_UNITS * SS_TICK_MS);
+    if (regrant) {
+        r->regrant = g.cls;
+        r->regrant_reason = g.reason;
+    } else {
+        r->release = g.cls;
+        r->release_reason = g.reason;
+    }
+    if (g.cls != SDZP_OK)
+        return -1;
+    r->grants++;
+    AgPowerLost(&ss->gate); /* fresh power: defaults, the 2 ms power-up first */
+    return 0;
+}
+
+int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, struct ss_b3_rcpt *r)
+{
+    struct aa_plan plan;
+    struct aa_spk_act a;
+    uint32_t i, k, v, res;
+    static const uint32_t regs[3] = {TAS2770_REG_PAGE, TAS2770_REG_PLAY_CFG2, TAS2770_REG_PWR_CTRL};
+
+    if (!r)
+        return -1;
+    for (i = 0; i < sizeof(*r); i++)
+        ((unsigned char *)r)[i] = 0;
+    r->version = SS_B3_RCPT_VERSION;
+    r->stage = AA_SPK_STAGE_ID;
+    for (i = 0; i < SS_MAX_AMPS; i++) {
+        for (k = 0; k < 3; k++)
+            r->readback[i][k] = 0xffffffffu;
+        r->pulse_readback[i] = 0xffffffffu;
+    }
+    if (!ss || !bus || ss->model.enabled || ss->model.sdz || !ss->amp || !ss->amp_count || !ss->page.attached) {
+        r->result = SS_B3_NOT_ALLOWED; /* the model off is what keeps everything else away from SDZ */
+        return -1;
+    }
+    r->step = SS_B3_STEP_RELEASE;
+    if (B3Grant(ss, r, 0)) {
+        r->result = SS_B3_REFUSED;
+        return -1;
+    }
+    for (i = 0; i < ss->amp_count; i++) {
+        if (SsAmpInitPlan(ss, i, &plan))
+            return B3Fail(ss, r, SS_B3_STEP_INIT, SS_B3_GATE);
+        if ((res = (uint32_t)B3Run(ss, bus, &plan)) != SS_B3_OK)
+            return B3Fail(ss, r, SS_B3_STEP_INIT, res);
+    }
+    a.kind = AA_SA_AMP_DVC;
+    a.arg = 0; /* the floor */
+    if (SsAmpPlan(ss, a, &plan) || (res = (uint32_t)B3Run(ss, bus, &plan)) != SS_B3_OK)
+        return B3Fail(ss, r, SS_B3_STEP_FLOOR, SS_B3_IO);
+    for (i = 0; i < ss->amp_count; i++)
+        for (k = 0; k < 3; k++) {
+            if (SsAmpRead(ss, bus, i, regs[k], &v) != SS_AMP_OK)
+                return B3Fail(ss, r, SS_B3_STEP_READBACK, SS_B3_IO);
+            r->readback[i][k] = v;
+        }
+    if (pulse) {
+        /* one harmless listed write: the volume to mute (more attenuation than the floor) */
+        r->pulse_written = TAS2770_DVC_MAX_ATTEN;
+        for (i = 0; i < ss->amp_count; i++)
+            if (Tas2770PlanDvc((uint8_t)i, TAS2770_DVC_MAX_ATTEN, &plan) || B3Run(ss, bus, &plan) != SS_B3_OK)
+                return B3Fail(ss, r, SS_B3_STEP_PULSE, SS_B3_IO);
+        /* the quiesce-equivalent: SDZ low through the page */
+        if (SdzpDrop(&ss->page).cls != SDZP_OK) {
+            r->drops_failed++;
+            return B3Fail(ss, r, SS_B3_STEP_PULSE, SS_B3_IO);
+        }
+        r->drops++;
+        AgPowerLost(&ss->gate);
+        /* m1n1 grants again 10 ms after the high-to-low edge; the protocol defers until then */
+        if (bus->delay_us)
+            bus->delay_us(bus->ctx, 12000u);
+        SdzpRetryTaken(&ss->page);
+        r->step = SS_B3_STEP_REGRANT;
+        if (B3Grant(ss, r, 1)) {
+            r->result = SS_B3_REFUSED;
+            return -1;
+        }
+        if (B3Delay(ss, bus, AG_POWERUP_DELAY_US) != SS_B3_OK)
+            return B3Fail(ss, r, SS_B3_STEP_REGRANT, SS_B3_IO);
+        for (i = 0; i < ss->amp_count; i++) {
+            if (SsAmpRead(ss, bus, i, TAS2770_REG_PLAY_CFG2, &v) != SS_AMP_OK)
+                return B3Fail(ss, r, SS_B3_STEP_REGRANT, SS_B3_IO);
+            r->pulse_readback[i] = v;
+        }
+    }
+    a.kind = AA_SA_AMP_SHUTDOWN;
+    a.arg = 0;
+    if (SsAmpPlan(ss, a, &plan) || (res = (uint32_t)B3Run(ss, bus, &plan)) != SS_B3_OK)
+        return B3Fail(ss, r, SS_B3_STEP_SHUTDOWN, SS_B3_IO);
+    r->step = SS_B3_STEP_DROP;
+    if (SdzpDrop(&ss->page).cls != SDZP_OK) {
+        r->drops_failed++;
+        r->result = SS_B3_IO;
+        AgPowerLost(&ss->gate);
+        return -1;
+    }
+    r->drops++;
+    AgPowerLost(&ss->gate);
+    r->step = SS_B3_STEP_DONE;
+    r->result = SS_B3_OK;
+    r->gate_refused_plans = ss->gate.refused_plans;
+    r->gate_io_failed = ss->gate.io_failed;
+    return 0;
+}

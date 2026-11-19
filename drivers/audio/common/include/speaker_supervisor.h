@@ -103,6 +103,35 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
 /* A listed amp register read (the gate's read list): SS_AMP_OK with *value, SS_AMP_REFUSED (not
  * listed, or before the power-up delay), SS_AMP_IO (no bus, failed transfer, RX empty). */
 int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value);
+/*
+ * B3 "prepare without run" (SPEAKER_SHEETS B3 = S1; flag build, registry switch, speaker model OFF so
+ * nothing else drives SDZ or the amps): RELEASE (250 ms lease) -> per amp the init plan (2 ms power-up,
+ * reset, whole-byte writes, shutdown) and the floor volume -> read back PAGE, PLAY_CFG2, PWR_CTRL ->
+ * with `pulse`: the SDZ-pulse sub-step (one harmless listed write, PLAY_CFG2 = 0xc9 mute; DROP; wait
+ * the low time; re-grant; 2 ms; read PLAY_CFG2 back: 0xc9 kept or 0x00 reset by the pulse) ->
+ * SHUTDOWN -> DROP.  Never ACTIVE.  Every amp access goes through the gate.  0 = done; -1 with the
+ * step and the cause in the receipt (SDZ dropped whenever it was granted).
+ */
+#define SS_B3_RCPT_VERSION 1u
+enum ss_b3_step {
+    SS_B3_STEP_NONE = 0, SS_B3_STEP_RELEASE = 1, SS_B3_STEP_INIT = 2, SS_B3_STEP_FLOOR = 3,
+    SS_B3_STEP_READBACK = 4, SS_B3_STEP_PULSE = 5, SS_B3_STEP_REGRANT = 6, SS_B3_STEP_SHUTDOWN = 7,
+    SS_B3_STEP_DROP = 8, SS_B3_STEP_DONE = 9
+};
+enum ss_b3_result { SS_B3_OK = 0, SS_B3_NOT_ALLOWED = 1, SS_B3_REFUSED = 2, SS_B3_IO = 3, SS_B3_GATE = 4 };
+struct ss_b3_rcpt {
+    uint32_t version;
+    uint32_t stage;                 /* AA_SPK_STAGE_ID of the build */
+    uint32_t step, result;          /* step reached (failed at), enum ss_b3_result */
+    uint32_t release, release_reason; /* page class / reason of the RELEASE */
+    uint32_t regrant, regrant_reason; /* the same for the pulse's re-grant */
+    uint32_t grants, drops, drops_failed;
+    uint32_t readback[SS_MAX_AMPS][3];  /* PAGE, PLAY_CFG2, PWR_CTRL after init + floor (0xffffffff: not read) */
+    uint32_t pulse_written;             /* PLAY_CFG2 value written before the pulse */
+    uint32_t pulse_readback[SS_MAX_AMPS]; /* PLAY_CFG2 after the re-grant */
+    uint32_t gate_refused_plans, gate_io_failed;
+};
+int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, struct ss_b3_rcpt *r);
 /* SdzGuardRcpt: SdzpReceipt plus the gate's counters and the clock sample (NULL: not sampled). */
 void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const struct sdzp_clock *clk,
                struct sdzp_rcpt *r);

@@ -374,7 +374,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         # the adapter is handed only to the gated executor and the listed read
         self.assertEqual(len(re.findall(r"\bAmpBusWrite\b", glue)), 2)  # definition + the bus table
         self.assertEqual(len(re.findall(r"\bAmpBusRead\b", glue)), 2)
-        self.assertEqual(len(re.findall(r"\bAmpBus\(Ctx\)", glue)), glue.count("SsAmpExecute(") + glue.count("SsAmpRead("))
+        self.assertEqual(len(re.findall(r"\bAmpBus\(Ctx\)", glue)),
+                         glue.count("SsAmpExecute(") + glue.count("SsAmpRead(") + glue.count("SsB3Prepare("))
         # the amp bus exists only in the speaker build
         hdr = (WIN / "include" / "apple_audio_device.h").read_text()
         self.assertNotIn("AmpI2cCtl", without_speaker_blocks(hdr))
