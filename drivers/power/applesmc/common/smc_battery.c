@@ -353,3 +353,12 @@ smc_u32 smc_boot_time_unix(smc_u64 now_100ns_1601, smc_u64 since_boot_100ns)
         return 0;
     return (smc_u32)(boot - epoch);
 }
+
+smc_u32 smc_battery_permille(const struct smc_battery_view *v)
+{
+    smc_u64 p;
+    if (!v || !v->full_charged_capacity || v->capacity == SMC_BATT_UNKNOWN_CAPACITY)
+        return 0xffffffffu;
+    p = (smc_u64)v->capacity * 1000u / v->full_charged_capacity;
+    return p > 1000u ? 1000u : (smc_u32)p;
+}

@@ -426,6 +426,11 @@ class HostCore(unittest.TestCase):
         self.assertLess(first.index("AppleSmcBeginStartReceipt(ctx);"), first.index("WdfCmResourceListGetCount"))
         begin = drv[drv.index("static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx)\n{"):]
         begin = begin[:begin.index("\n}\n")]
+        # EXP2794: identity = SharedUserData->BootId (+ StartCount); the wall clock is informative
+        self.assertIn("C_ASSERT(FIELD_OFFSET(KUSER_SHARED_DATA, BootId) == 0x2c4);", drv)
+        for needle in ("ctx->BootId = SharedUserData->BootId;", "r.BootId = ctx->BootId;",
+                       "r.SinceBootMs = ctx->SinceBootMs;", "r.Version = 4;"):
+            self.assertIn(needle, drv[drv.index("static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx)\n{"):])
         for needle in ("smc_boot_time_unix(", "ctx->StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;",
                        "AppleSmcAssignDeviceULong(ctx, &cnt, ctx->StartCount);", "r.State = APPLESMC_RECEIPT_STARTED;",
                        "r.NtStatus = STATUS_PENDING;", "ctx->ResultPending = TRUE;", 'L"StartReceipt"'):
@@ -435,6 +440,11 @@ class HostCore(unittest.TestCase):
         self.assertIn("r.State = APPLESMC_RECEIPT_RESULT;", w)
         self.assertIn("r.StartCount = ctx->StartCount;", w)
         self.assertIn("r.BootTimeUnix = ctx->BootTimeUnix;", w)
+        self.assertIn("r.BootId = ctx->BootId;", w)
+        self.assertIn("r.Version = 4;", w)
+        bat = (DRV / "windows/src/battery.c").read_text()
+        self.assertIn("T->BootId = Ctx->BootId;", bat)
+        self.assertIn("smc_battery_permille(&Ctx->View)", bat)
         self.assertNotIn("+ 1u", w)
         d0 = drv[drv.index("NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE"):]
         d0 = d0[:d0.index("\n}\n")]

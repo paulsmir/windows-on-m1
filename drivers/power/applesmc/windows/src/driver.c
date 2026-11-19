@@ -5,6 +5,8 @@
 #include "applesmc_device.h"
 
 C_ASSERT(sizeof(((APPLESMC_TELEMETRY *)0)->Raw) / sizeof(long long) == SMC_BK_COUNT);
+/* EXP2794: the bench reads the same field in user mode at 0x7FFE0000 + 0x2c4. */
+C_ASSERT(FIELD_OFFSET(KUSER_SHARED_DATA, BootId) == 0x2c4);
 C_ASSERT(sizeof(((APPLESMC_TELEMETRY *)0)->KeyInfo) / sizeof(((APPLESMC_TELEMETRY *)0)->KeyInfo[0]) ==
          SMC_BK_COUNT);
 
@@ -247,9 +249,11 @@ static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
     DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
     RtlZeroMemory(&r, sizeof(r));
     r.Magic = APPLESMC_START_RECEIPT_MAGIC;
-    r.Version = 3;
+    r.Version = 4;
     r.StartCount = ctx->StartCount;
     r.BootTimeUnix = ctx->BootTimeUnix;
+    r.BootId = ctx->BootId;
+    r.SinceBootMs = ctx->SinceBootMs;
     r.State = APPLESMC_RECEIPT_RESULT;
     r.Mode = ctx->StartMode;
     r.Path = ctx->BringUpPath;
@@ -303,15 +307,24 @@ static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx)
     DECLARE_CONST_UNICODE_STRING(cnt, L"StartCount");
     DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
     KeQuerySystemTimePrecise(&now);
-    ctx->BootTimeUnix = smc_boot_time_unix((smc_u64)now.QuadPart, (smc_u64)KeQueryInterruptTime());
+    {
+        ULONGLONG since = KeQueryInterruptTime();
+        /* Informative only: on a cold boot the clock is corrected after this driver starts. */
+        ctx->BootTimeUnix = smc_boot_time_unix((smc_u64)now.QuadPart, (smc_u64)since);
+        ctx->SinceBootMs = (ULONG)(since / 10000u);
+    }
+    /* EXP2794: the identity is the OS loader's boot sequence number, not the wall clock. */
+    ctx->BootId = SharedUserData->BootId;
     ctx->StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;
     ctx->ResultPending = TRUE;
     AppleSmcAssignDeviceULong(ctx, &cnt, ctx->StartCount);
     RtlZeroMemory(&r, sizeof(r));
     r.Magic = APPLESMC_START_RECEIPT_MAGIC;
-    r.Version = 3;
+    r.Version = 4;
     r.StartCount = ctx->StartCount;
     r.BootTimeUnix = ctx->BootTimeUnix;
+    r.BootId = ctx->BootId;
+    r.SinceBootMs = ctx->SinceBootMs;
     r.State = APPLESMC_RECEIPT_STARTED;
     r.NtStatus = STATUS_PENDING;
     r.ClientStatus = (int)SMC_E_RESULT;

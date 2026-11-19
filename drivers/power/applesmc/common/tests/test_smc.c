@@ -1572,6 +1572,23 @@ static void test_boot_identity(void)
     CHECK(smc_boot_time_unix(10000000ull, 0) == 0u);        /* before 1970 */
 }
 
+/* PWR9 / architect: the exact ratio for cross-checks (Windows' own rounding is undocumented). */
+static void test_capacity_permille(void)
+{
+    struct smc_battery_view v;
+    memset(&v, 0, sizeof(v));
+    v.capacity = 39979; v.full_charged_capacity = 40390;   /* EXP2793 */
+    CHECK(smc_battery_permille(&v) == 989u);
+    v.capacity = 40390;
+    CHECK(smc_battery_permille(&v) == 1000u);
+    v.capacity = SMC_BATT_UNKNOWN_CAPACITY;
+    CHECK(smc_battery_permille(&v) == 0xffffffffu);
+    v.capacity = 1; v.full_charged_capacity = 0;
+    CHECK(smc_battery_permille(&v) == 0xffffffffu);
+    v.capacity = 50000; v.full_charged_capacity = 40000;  /* never above 1000 */
+    CHECK(smc_battery_permille(&v) == 1000u);
+}
+
 int main(void)
 {
     test_keys();
@@ -1608,6 +1625,7 @@ int main(void)
     test_live_probe_misses();
     test_live_unique_id();
     test_boot_identity();
+    test_capacity_permille();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

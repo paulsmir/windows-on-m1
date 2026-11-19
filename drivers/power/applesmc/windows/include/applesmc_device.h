@@ -57,6 +57,8 @@ typedef struct _APPLESMC_DEVICE {
     ULONG TelemetryWrites;
     ULONG BootTimeUnix;      /* EXP2788 receipt identity */
     ULONG StartCount;        /* this start's number (persisted StartCount) */
+    ULONG BootId;            /* EXP2794: SharedUserData->BootId (no wall clock) */
+    ULONG SinceBootMs;       /* interrupt time at PrepareHardware, ms */
     BOOLEAN ResultPending;   /* PrepareHardware wrote STARTED; D0Entry writes the result */
     ULONG PollsSinceWrite;  /* battery polls since the last registry snapshot */
     BOOLEAN IdFallback;

@@ -8,13 +8,16 @@ Layouts: drivers/power/applesmc/windows/include/applesmc_ioctl.h
 
 Usage:
   smc_receipt_decode.py FILE            print the decoded fields
-  smc_receipt_decode.py FILE --b0-gate --boot-time UNIX --start-count N --device-status STATUS
+  smc_receipt_decode.py FILE --b0-gate --boot-id ID --start-count N --device-status STATUS
         check the PWR-B0 default-path gate for THIS boot and THIS device start; exit 1 on FAIL.
-        UNIX: Windows' LastBootUpTime as Unix seconds (tolerance 30 s); N: the StartCount the
+        ID: Windows' boot sequence number of the running boot, KUSER_SHARED_DATA.BootId, read in
+        the guest with  [Runtime.InteropServices.Marshal]::ReadInt32([IntPtr]0x7FFE02C4)
+        (offset 0x2c4, pinned by the driver's C_ASSERT against the WDK); N: the StartCount the
         receipt must carry (the previous start's + 1); STATUS: the pnputil device status text
         ("Started" required). Missing arguments, a receipt from another boot or start, a
-        receipt that is only STARTED, or a receipt older than v3 FAIL (EXP2788: boot 2 was judged
-        on boot 1's receipts).
+        receipt that is only STARTED, or a receipt older than v4 FAIL (EXP2788: boot 2 judged on
+        boot 1's receipts; EXP2794: the wall clock is not corrected yet when the driver starts on
+        a cold boot, so the identity no longer uses it).
   smc_receipt_decode.py --selftest
 """
 import re
@@ -42,11 +45,13 @@ T_V5 = "StartMode BringUpPath StartDurationUs QuiesceResult".split()
 T_V6 = "SentMgmt SentSystem SentSmc WakeFallback".split()
 T_V7 = "ProbeMisses LastResult CapacityPct TelemetryWrites IdFallback".split()
 T_V8 = "BootTimeUnix StartCount".split()
+T_V9 = "BootId CapacityPermille SinceBootMs".split()
 R_V1 = ("Magic Version StartCount Mode Path ClientStatus NtStatus DurationUs RtkPhase RtkFault "
         "RtkFlags Commands Timeouts KeysUsable BatteryUsable PrevQuiesce").split()
 R_V2 = ("WakeFallback SentMgmt SentSystem SentSmc PowerState Capacity FullCapacity "
         "DesignCapacity ChargeState Percent").split()
 R_V3 = "BootTimeUnix State".split()
+R_V4 = "BootId SinceBootMs".split()
 RECEIPT_STARTED, RECEIPT_RESULT = 1, 2
 BOOT_TOLERANCE_S = 30
 SIGNED = {"LastStartStatus", "Rate", "ClientStatus", "NtStatus"}
@@ -96,6 +101,9 @@ def decode_telemetry(b):
     if v >= 8:
         x, off = _u32s(b, off, T_V8)
         t.update(x)
+    if v >= 9:
+        x, off = _u32s(b, off, T_V9)
+        t.update(x)
     return t
 
 
@@ -109,6 +117,9 @@ def decode_receipt(b):
     if r["Version"] >= 3:
         x, off = _u32s(b, off, R_V3)
         r.update(x)
+    if r["Version"] >= 4:
+        x, off = _u32s(b, off, R_V4)
+        r.update(x)
     return r
 
 
@@ -120,38 +131,38 @@ def parse_reg(text):
     return vals
 
 
-def identity_fails(t, r, boot_time, start_count, device_status):
-    """EXP2788: the receipts must belong to this boot and this device start."""
+def identity_fails(t, r, boot_id, start_count, device_status):
+    """EXP2788/EXP2794: the receipts must belong to this boot (BootId) and this device start."""
     fails = []
-    if boot_time is None or start_count is None or device_status is None:
-        return ["gate needs --boot-time, --start-count and --device-status"]
+    if boot_id is None or start_count is None or device_status is None:
+        return ["gate needs --boot-id, --start-count and --device-status"]
     if device_status.strip().lower() != "started":
         fails.append(f"device status {device_status!r} is not Started")
     if r is None:
         return fails + ["StartReceipt missing"]
-    if r["Version"] < 3:
-        return fails + [f"StartReceipt v{r['Version']} has no boot identity"]
+    if r["Version"] < 4:
+        return fails + [f"StartReceipt v{r['Version']} has no BootId identity"]
     if r["State"] != RECEIPT_RESULT:
         fails.append("StartReceipt is STARTED only (no result for this start)")
-    if not r["BootTimeUnix"] or abs(r["BootTimeUnix"] - boot_time) > BOOT_TOLERANCE_S:
-        fails.append(f"StartReceipt boot {r['BootTimeUnix']} is not this boot ({boot_time})")
+    if r["BootId"] != boot_id:
+        fails.append(f"StartReceipt BootId {r['BootId']} is not this boot ({boot_id})")
     if r["StartCount"] != start_count:
         fails.append(f"StartReceipt StartCount {r['StartCount']} != expected {start_count}")
-    if t.get("Version", 0) < 8:
-        fails.append("telemetry has no boot identity (v8)")
-    elif (t["BootTimeUnix"], t["StartCount"]) != (r["BootTimeUnix"], r["StartCount"]):
+    if t.get("Version", 0) < 9:
+        fails.append("telemetry has no BootId identity (v9)")
+    elif (t["BootId"], t["StartCount"]) != (r["BootId"], r["StartCount"]):
         fails.append("telemetry identity differs from the StartReceipt")
     return fails
 
 
-def b0_gate(vals, boot_time=None, start_count=None, device_status=None):
+def b0_gate(vals, boot_id=None, start_count=None, device_status=None):
     """PWR-B0 default path: live, no RTKit management message, battery in mWh, for this boot."""
     fails = []
     if "SmcTelemetry" not in vals:
         return ["SmcTelemetry missing"], None, None
     t = decode_telemetry(vals["SmcTelemetry"])
     r = decode_receipt(vals["StartReceipt"]) if "StartReceipt" in vals else None
-    fails += identity_fails(t, r, boot_time, start_count, device_status)
+    fails += identity_fails(t, r, boot_id, start_count, device_status)
     need = [("telemetry Version >= 6", t["Version"] >= 6),
             ("Errors 0 (runtime; v7 counts probe misses apart)", t["Version"] < 7 or t["Errors"] == 0),
             ("LastStartStatus 0", t["LastStartStatus"] == 0),
@@ -160,6 +171,8 @@ def b0_gate(vals, boot_time=None, start_count=None, device_status=None):
             ("RtkFlags not WOKEN (0x400)", not t["RtkFlags"] & 0x400),
             ("RtkFault 0", t["RtkFault"] == 0),
             ("SentMgmt 0", t.get("SentMgmt") == 0),
+            ("SentSystem = SyslogAcks + IoreportAcks (only RTKit system acks besides SMC reads)",
+             t.get("SentSystem") == t["SyslogAcks"] + t["IoreportAcks"]),
             ("StartMode 1 (standing)", t.get("StartMode") == 1),
             ("BringUpPath 1 (live)", t.get("BringUpPath") == 1),
             ("WakeFallback 0", t.get("WakeFallback") == 0),
@@ -224,43 +237,51 @@ def selftest():
     v6 += struct.pack("<4I", 0, 0, 40, 0)
     rv = struct.pack("<16I", 0x30424D53, 2, 1, 1, 1, 0, 0, 1234, 4, 0, 0x23B, 40, 0, 20, 0, 0)
     rv += struct.pack("<10I", 0, 0, 0, 40, 1, 40481, 40481, 49954, 4, 100)
-    # v6 without identity can no longer pass: the gate needs this boot's receipt (EXP2788)
-    fails, _, _ = b0_gate({"SmcTelemetry": bytes(v6), "StartReceipt": rv}, 1795370000, 1, "Started")
-    assert any("no boot identity" in f for f in fails), fails
-    # v8 telemetry + v3 receipt for boot 1795370000, start 2
-    boot = 1795370000
-    v8 = bytearray(v6)
-    struct.pack_into("<I", v8, 4, 8)
-    v8 += struct.pack("<5I", 0, 0, 97, 3, 1) + struct.pack("<2I", boot, 2)
-    r3 = bytearray(rv)
-    struct.pack_into("<I", r3, 4, 3)
-    struct.pack_into("<I", r3, 8, 2)
-    r3 += struct.pack("<2I", boot + 1, RECEIPT_RESULT)
-    # telemetry from another start than the receipt fails
-    fails, _, _ = b0_gate({"SmcTelemetry": bytes(v8), "StartReceipt": bytes(r3)}, boot, 2, "Started")
-    assert "telemetry identity differs from the StartReceipt" in fails, fails
-    v8b = bytearray(v8)
-    struct.pack_into("<I", v8b, len(v8b) - 4, 2)
-    struct.pack_into("<I", v8b, len(v8b) - 8, boot + 1)
-    good = {"SmcTelemetry": bytes(v8b), "StartReceipt": bytes(r3)}
-    assert not b0_gate(good, boot, 2, "Started")[0]
+    # v6 / v8 without BootId can no longer pass (EXP2788, EXP2794)
+    fails, _, _ = b0_gate({"SmcTelemetry": bytes(v6), "StartReceipt": rv}, 41, 1, "Started")
+    assert any("no BootId identity" in f for f in fails), fails
+    # v9 telemetry + v4 receipt for BootId 41, start 2
+    boot_id = 41
+    v9 = bytearray(v6)
+    struct.pack_into("<I", v9, 4, 9)
+    v9 += struct.pack("<5I", 0, 0, 97, 3, 1) + struct.pack("<2I", 1795370000, 2)
+    v9 += struct.pack("<3I", boot_id, 989, 12000)
+    r4 = bytearray(rv)
+    struct.pack_into("<I", r4, 4, 4)
+    struct.pack_into("<I", r4, 8, 2)
+    r4 += struct.pack("<2I", 1795369848, RECEIPT_RESULT) + struct.pack("<2I", boot_id, 12000)
+    good = {"SmcTelemetry": bytes(v9), "StartReceipt": bytes(r4)}
+    # a wall-clock stamp 152 s off (EXP2794, cold boot) does not matter any more
+    assert not b0_gate(good, boot_id, 2, "Started")[0], b0_gate(good, boot_id, 2, "Started")[0]
     # stale: the previous boot's receipt
-    assert any("not this boot" in f for f in b0_gate(good, boot + 600, 2, "Started")[0])
+    assert any("is not this boot" in f for f in b0_gate(good, boot_id + 1, 2, "Started")[0])
     # non-advancing start count
-    assert any("StartCount 2 != expected 3" in f for f in b0_gate(good, boot, 3, "Started")[0])
-    # device not started (EXP2788: Disabled, problem 22) fails even with good receipts
-    assert any("not Started" in f for f in b0_gate(good, boot, 2, "Disabled")[0])
-    # missing arguments and missing receipt fail
-    assert b0_gate(good)[0] == ["gate needs --boot-time, --start-count and --device-status"] + b0_gate(good)[0][1:]
-    assert any("StartReceipt missing" in f for f in b0_gate({"SmcTelemetry": bytes(v8b)}, boot, 2, "Started")[0])
+    assert any("StartCount 2 != expected 3" in f for f in b0_gate(good, boot_id, 3, "Started")[0])
+    # device not started (EXP2788) fails even with good receipts
+    assert any("not Started" in f for f in b0_gate(good, boot_id, 2, "Disabled")[0])
+    # missing arguments and a missing receipt fail
+    assert b0_gate(good)[0][0] == "gate needs --boot-id, --start-count and --device-status"
+    assert any("StartReceipt missing" in f for f in b0_gate({"SmcTelemetry": bytes(v9)}, boot_id, 2, "Started")[0])
     # STARTED only (a start that died before its result)
-    r3s = bytearray(r3)
-    struct.pack_into("<I", r3s, len(r3s) - 4, RECEIPT_STARTED)
-    assert any("STARTED only" in f for f in b0_gate({"SmcTelemetry": bytes(v8b), "StartReceipt": bytes(r3s)}, boot, 2, "Started")[0])
-    v6m = bytearray(v8b)
-    struct.pack_into("<I", v6m, 708, 3)  # SentMgmt 3
-    fails, _, _ = b0_gate({"SmcTelemetry": bytes(v6m), "StartReceipt": bytes(r3)}, boot, 2, "Started")
-    assert "SentMgmt 0" in fails
+    r4s = bytearray(r4)
+    struct.pack_into("<I", r4s, 104 + 4, RECEIPT_STARTED)
+    assert any("STARTED only" in f for f in b0_gate({"SmcTelemetry": bytes(v9), "StartReceipt": bytes(r4s)}, boot_id, 2, "Started")[0])
+    # telemetry from another boot than the receipt
+    v9o = bytearray(v9)
+    struct.pack_into("<I", v9o, 752, boot_id + 1)
+    assert "telemetry identity differs from the StartReceipt" in b0_gate({"SmcTelemetry": bytes(v9o), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0]
+    # a v3 receipt (wall-clock identity only) fails
+    r3 = bytes(r4[:112])
+    r3 = r3[:4] + struct.pack("<I", 3) + r3[8:]
+    assert any("v3 has no BootId" in f for f in b0_gate({"SmcTelemetry": bytes(v9), "StartReceipt": r3}, boot_id, 2, "Started")[0])
+    # management message sent
+    v9m = bytearray(v9)
+    struct.pack_into("<I", v9m, 708, 3)  # SentMgmt 3
+    assert "SentMgmt 0" in b0_gate({"SmcTelemetry": bytes(v9m), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0]
+    # a system send that is not a syslog/ioreport ack
+    v9s = bytearray(v9)
+    struct.pack_into("<I", v9s, 712, 5)  # SentSystem 5, SyslogAcks 0
+    assert any(f.startswith("SentSystem = SyslogAcks") for f in b0_gate({"SmcTelemetry": bytes(v9s), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0])
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2
@@ -278,7 +299,7 @@ def main(argv):
             if name not in argv or argv.index(name) + 1 >= len(argv):
                 return None
             return conv(argv[argv.index(name) + 1])
-        fails, _, _ = b0_gate(vals, arg("--boot-time", int), arg("--start-count", int),
+        fails, _, _ = b0_gate(vals, arg("--boot-id", int), arg("--start-count", int),
                               arg("--device-status", str))
         print("B0_GATE PASS" if not fails else "B0_GATE FAIL " + "; ".join(fails))
         return 0 if not fails else 1

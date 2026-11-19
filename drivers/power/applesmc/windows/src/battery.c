@@ -491,6 +491,9 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->IdFallback = Ctx->IdFallback;
     T->BootTimeUnix = Ctx->BootTimeUnix;
     T->StartCount = Ctx->StartCount;
+    T->BootId = Ctx->BootId;
+    T->SinceBootMs = Ctx->SinceBootMs;
+    T->CapacityPermille = Ctx->ViewValid ? smc_battery_permille(&Ctx->View) : 0xffffffffu;
 }
 
 _Use_decl_annotations_
