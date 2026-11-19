@@ -138,6 +138,29 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_stream_test: ok", out.stdout)
 
+    def test_plans_identical_to_exp2770_source(self):
+        # Receipts package (EXP2770 analysis section 5): every plan the driver executes is byte-identical to the
+        # EXP2770 package source 36077e4c5 - the receipts add reads, never a write or an order change.
+        base = "36077e4c5"
+        if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], cwd=ROOT).returncode != 0:
+            self.skipTest("commit " + base + " not in this repository")
+        with tempfile.TemporaryDirectory() as d:
+            ref = Path(d) / "ref"
+            ref.mkdir()
+            tar = subprocess.run(["git", "archive", base, "drivers/audio/common"], cwd=ROOT, check=True,
+                                 capture_output=True).stdout
+            subprocess.run(["tar", "-x", "-C", str(ref)], input=tar, check=True)
+            outs = []
+            for root in (COMMON, ref / "drivers" / "audio" / "common"):
+                exe = Path(d) / ("pd_" + str(len(outs)))
+                srcs = sorted(str(x) for x in (root / "src").glob("*.c"))
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root / "include"),
+                                str(COMMON / "tests" / "plan_dump.c"), *srcs, "-o", str(exe)], check=True, cwd=ROOT)
+                outs.append(subprocess.run([str(exe)], check=True, text=True, capture_output=True).stdout)
+            self.assertIn("plan_dump: done", outs[0])
+            self.assertGreater(outs[0].count("\n"), 500)
+            self.assertEqual(outs[0], outs[1])
+
     def test_sdz_page_protocol(self):
         # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
         # reason classes, retry pacing, revokes, generation, lost reads, L7 probe, receipt, and the
