@@ -169,6 +169,16 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_sense_test: ok", out.stdout)
 
+    def test_sense_receipt_analysis(self):
+        # SpkSenseRcpt v1 (sense stage 1): per-chunk integer analysis - fundamental at the exact 1 kHz bin,
+        # residual, THD+N, rails, raw frames - against synthetic signals with known answers.
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "spksense"
+            subprocess.run(CFLAGS + [str(COMMON / "tests" / "apple_audio_spk_sense_test.c"), *SOURCES, "-lm",
+                                     "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_sense_test: ok", out.stdout)
+
     def test_speaker_receipts(self):
         # Receipts package after EXP2770 (analysis section 5): SpkLinkRcpt layout and plan echo, SpkPcmRcpt.
         with tempfile.TemporaryDirectory() as d:
@@ -232,9 +242,11 @@ class AppleAudioCoreTests(unittest.TestCase):
                                  ("apple_audio_model_test.c", "apple_audio_model_test: ok"),
                                  ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok"),
                                  ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok"),
-                                 ("apple_audio_spk_stream_test.c", "apple_audio_spk_stream_test: ok")):
+                                 ("apple_audio_spk_stream_test.c", "apple_audio_spk_stream_test: ok"),
+                                 ("apple_audio_sense_test.c", "apple_audio_sense_test: ok"),
+                                 ("apple_audio_spk_sense_test.c", "apple_audio_spk_sense_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
-                subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
+                subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-lm", "-o", str(out_exe)],
                                check=True, cwd=ROOT)
                 out = subprocess.run([str(out_exe)], check=True, text=True, capture_output=True)
                 self.assertIn(marker, out.stdout)
