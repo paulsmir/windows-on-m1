@@ -1421,6 +1421,65 @@ static void test_capacity_units(void)
 #undef PUT
 }
 
+/* PWR-B0 standing mode. On the standing profile m1n1 itself boots the SMC (pcie_wlan.c
+ * smc_init for the Wi-Fi rail; EXP2753 "rtkit(smc): booting"), so the endpoint is live at
+ * guest entry; on the GPU pair it is cold (EXP2607/EXP2727) and W0's wake is needed. EXP2414:
+ * the RTKit quiesce (SET_AP_PWR/SET_IOP_PWR 0x10) is the identified cause of the EXP2410 SoC
+ * reset, so standing mode never sends it. */
+static void test_standing_bring_up(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    enum smc_bringup path;
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    /* 1: SMC already running (standing profile): live attach, no RTKit message at all */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) == SMC_OK);
+    CHECK(path == SMC_BU_LIVE && smc_client_is_live(&c));
+    CHECK(mgmt_messages(&s) == 0 && no_writes(&s));
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(!(v.capabilities & SMC_BATT_CAPACITY_RELATIVE) && v.full_charged_capacity == 47880u);
+    CHECK(!smc_client_owns_session(&c));
+    /* 2: cold SMC (GPU pair): the probe is not answered, then W0's wake, once */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.require_wake = 1;
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) == SMC_OK);
+    CHECK(path == SMC_BU_WOKEN && c.rtk.phase == RTK_READY && (c.rtk.flags & RTK_F_WOKEN));
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_INIT) == 1 && no_writes(&s));
+    /* 3: kill switch (wake not allowed): today's behaviour, the probe only */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.require_wake = 1;
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) != SMC_OK);
+    CHECK(path == SMC_BU_NO_ANSWER && s.nlog == 1 && mgmt_messages(&s) == 0);
+    /* 4: wake fails after AP ON (bad shared buffer): no quiesce, inert, one attempt only */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    s.require_wake = 1;
+    s.shmem_override = 0x800000000ull;
+    c.quiesce_on_fail = 0;
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) != SMC_OK);
+    CHECK(path == SMC_BU_WAKE_FAILED);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_AP_PWR, RTK_PWR_QUIESCED) == 0);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_QUIESCED) == 0);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_INIT) == 1);
+    /* 5: SMC never answers anything: no answer to the probe, the wake times out, nothing else */
+    setup(&s, &c);
+    s.mute = 1;
+    c.quiesce_on_fail = 0;
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) != SMC_OK);
+    CHECK(path == SMC_BU_WAKE_FAILED && sent_mgmt(&s, RTK_MGMT_SET_IOP_PWR, RTK_PWR_INIT) == 1);
+    CHECK(sent_mgmt(&s, RTK_MGMT_SET_AP_PWR, RTK_PWR_QUIESCED) == 0);
+    /* 6: the default client keeps the reviewed W0 behaviour (quiesce a failed woken session) */
+    setup(&s, &c);
+    CHECK(c.quiesce_on_fail == 1);
+}
+
 int main(void)
 {
     test_keys();
@@ -1452,6 +1511,7 @@ int main(void)
     test_wake_budgets();
     test_w0_key_gate();
     test_capacity_units();
+    test_standing_bring_up();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

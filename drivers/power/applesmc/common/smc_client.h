@@ -80,7 +80,23 @@ struct smc_client {
     struct smc_kinfo kinfo[SMC_BK_COUNT]; /* what GET_KEY_INFO said, and the verdict */
     smc_u8 bcf0_size;
     smc_u32 key_count;
+    /* 1 (default, the reviewed W0 contract): a wake that fails while RTKit runs is quiesced.
+     * 0 (PWR-B0 standing mode): never send the RTKit quiesce (EXP2410/EXP2414). */
+    smc_u8 quiesce_on_fail;
 };
+
+/* PWR-B0: how the session came up (start receipt). */
+enum smc_bringup {
+    SMC_BU_NONE = 0,
+    SMC_BU_LIVE,        /* endpoint answered the probe: session owned by someone else (m1n1) */
+    SMC_BU_WOKEN,       /* probe unanswered, W0 wake succeeded */
+    SMC_BU_LIVE_FAULT,  /* the probe faulted the client (crash report waiting): nothing more */
+    SMC_BU_WAKE_FAILED, /* probe unanswered, wake attempted once and failed: inert */
+    SMC_BU_NO_ANSWER    /* probe unanswered, wake not allowed (kill switch) */
+};
+/* Live attach; if (and only if) the endpoint gave no answer and allow_wake, one W0 wake. */
+enum smc_status smc_client_bring_up(struct smc_client *c, int allow_wake, smc_u32 live_us,
+                                    smc_u32 wake_us, enum smc_bringup *path);
 
 void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64 sram_base,
                      smc_u64 sram_size);

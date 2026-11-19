@@ -455,6 +455,10 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
         T->KeyInfo[i].Flags = c->kinfo[i].flags;
         T->KeyInfo[i].Verdict = c->kinfo[i].verdict;
     }
+    T->StartMode = Ctx->StartMode;
+    T->BringUpPath = Ctx->BringUpPath;
+    T->StartDurationUs = Ctx->StartDurationUs;
+    T->QuiesceResult = Ctx->QuiesceResult;
 }
 
 _Use_decl_annotations_

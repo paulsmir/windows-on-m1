@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 4u
+#define APPLESMC_TELEMETRY_VERSION 5u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -41,7 +41,38 @@ typedef struct _APPLESMC_TELEMETRY {
         unsigned int Type; /* FourCC as GET_KEY_INFO returns it (big-endian packed) */
         unsigned char Size, Flags, Verdict, Reserved;
     } KeyInfo[27];
+    /* v5 (0.1.0.11, PWR-B0 standing mode) */
+    unsigned int StartMode;      /* APPLESMC_MODE_* in effect at the last start */
+    unsigned int BringUpPath;    /* enum smc_bringup of the last start (0 = none / legacy) */
+    unsigned int StartDurationUs;
+    unsigned int QuiesceResult;  /* APPLESMC_QUIESCE_* of the last ReleaseHardware */
 } APPLESMC_TELEMETRY;
+
+/* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach, and one W0
+ * wake only if the endpoint gives no answer; never the RTKit quiesce unless QuiesceOnRelease=1.
+ * 0 = kill switch: 0.1.0.10 behaviour exactly (live attach, one-shot AllowRtkitWake arm). */
+#define APPLESMC_MODE_LEGACY 0u
+#define APPLESMC_MODE_STANDING 1u
+#define APPLESMC_QUIESCE_NONE 0u        /* no ReleaseHardware yet */
+#define APPLESMC_QUIESCE_NOT_OWNED 1u   /* session not woken by this driver (live / none) */
+#define APPLESMC_QUIESCE_SKIPPED 2u     /* owned, left running by policy (EXP2410/EXP2414) */
+#define APPLESMC_QUIESCE_OK 3u
+#define APPLESMC_QUIESCE_FAILED 4u
+
+/* Device value StartReceipt (REG_BINARY), written after every start attempt. Counts and codes
+ * only. */
+#define APPLESMC_START_RECEIPT_MAGIC 0x30424D53u /* "SMB0" */
+typedef struct _APPLESMC_START_RECEIPT {
+    unsigned int Magic, Version;  /* Version 1 */
+    unsigned int StartCount;      /* starts since install (device key StartCount + 1) */
+    unsigned int Mode, Path;      /* APPLESMC_MODE_*, enum smc_bringup */
+    int ClientStatus;             /* enum smc_status of the bring-up */
+    int NtStatus;                 /* LastStartStatus */
+    unsigned int DurationUs;
+    unsigned int RtkPhase, RtkFault, RtkFlags;
+    unsigned int Commands, Timeouts, KeysUsable, BatteryUsable;
+    unsigned int PrevQuiesce;     /* APPLESMC_QUIESCE_* recorded by the previous stop */
+} APPLESMC_START_RECEIPT;
 
 #define FILE_DEVICE_APPLESMC 0x8a53u
 #define IOCTL_APPLESMC_TELEMETRY \

@@ -168,18 +168,94 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
         WDFKEY key;
         ULONG v = 0;
         DECLARE_CONST_UNICODE_STRING(name, L"AllowRtkitWake");
+        DECLARE_CONST_UNICODE_STRING(mode, L"SmcStartMode");
+        DECLARE_CONST_UNICODE_STRING(qor, L"QuiesceOnRelease");
         ctx->AllowRtkitWake = FALSE;
+        /* PWR-B0: standing mode unless the kill switch SmcStartMode=0 is present. */
+        ctx->StartMode = APPLESMC_MODE_STANDING;
+        ctx->QuiesceOnRelease = FALSE;
+        ctx->BringUpTried = FALSE;
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                                 WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &mode, &v)) && v == 0)
+                ctx->StartMode = APPLESMC_MODE_LEGACY;
+            v = 0;
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &qor, &v)))
+                ctx->QuiesceOnRelease = v == 1;
+            v = 0;
             if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
                 ctx->AllowRtkitWake = v == 1;
             /* One-shot (wake review D5): armed only by a 1 present now; consumed (written 0)
              * before the first management message; never re-armed by the driver. */
-            ctx->WakeArmed = ctx->AllowRtkitWake && !smc_client_owns_session(&ctx->Client);
+            ctx->WakeArmed = ctx->StartMode == APPLESMC_MODE_LEGACY && ctx->AllowRtkitWake &&
+                             !smc_client_owns_session(&ctx->Client);
             WdfRegistryClose(key);
         }
     }
     return STATUS_SUCCESS;
+}
+
+static ULONG AppleSmcQueryDeviceULong(PAPPLESMC_DEVICE ctx, PCUNICODE_STRING name, ULONG dflt)
+{
+    WDFKEY key;
+    ULONG v = dflt;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, name, &v)))
+            v = dflt;
+        WdfRegistryClose(key);
+    }
+    return v;
+}
+
+static void AppleSmcAssignDeviceULong(PAPPLESMC_DEVICE ctx, PCUNICODE_STRING name, ULONG v)
+{
+    WDFKEY key;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignULong(key, name, v);
+    WdfRegistryClose(key);
+}
+
+/* PWR-B0: the stop receipt (APPLESMC_QUIESCE_*), read back by the next start receipt. */
+static void AppleSmcWriteQuiesceReceipt(PAPPLESMC_DEVICE ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"QuiesceReceipt");
+    AppleSmcAssignDeviceULong(ctx, &name, ctx->QuiesceResult);
+}
+
+/* PWR-B0: one start receipt per start attempt (codes and counts only). */
+static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
+{
+    APPLESMC_START_RECEIPT r;
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(name, L"StartReceipt");
+    DECLARE_CONST_UNICODE_STRING(cnt, L"StartCount");
+    DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
+    RtlZeroMemory(&r, sizeof(r));
+    r.Magic = APPLESMC_START_RECEIPT_MAGIC;
+    r.Version = 1;
+    r.StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;
+    r.Mode = ctx->StartMode;
+    r.Path = ctx->BringUpPath;
+    r.ClientStatus = (int)cs;
+    r.NtStatus = ctx->LastStartStatus;
+    r.DurationUs = ctx->StartDurationUs;
+    r.RtkPhase = (unsigned)ctx->Client.rtk.phase;
+    r.RtkFault = (unsigned)ctx->Client.rtk.fault;
+    r.RtkFlags = ctx->Client.rtk.flags;
+    r.Commands = ctx->Client.stats.commands;
+    r.Timeouts = ctx->Client.stats.timeouts;
+    r.KeysUsable = ctx->Client.stats.keys_usable;
+    r.BatteryUsable = ctx->Client.battery_usable;
+    r.PrevQuiesce = AppleSmcQueryDeviceULong(ctx, &prev, APPLESMC_QUIESCE_NONE);
+    AppleSmcAssignDeviceULong(ctx, &cnt, r.StartCount);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(r), &r);
+    WdfRegistryClose(key);
 }
 
 _Use_decl_annotations_
@@ -193,8 +269,21 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     WdfWaitLockAcquire(ctx->Lock, NULL);
     /* Wake review D1: whenever the session was woken by this driver and is still running, also
      * after a client or handshake fault (Asahi macsmc.c:394-401: quiesce if RTKit is running). */
-    if (ctx->Mbox && smc_client_owns_session(&ctx->Client))
-        (void)smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_ACK_US);
+    /* PWR-B0 standing mode: EXP2414 identified the RTKit quiesce (SET_AP_PWR/SET_IOP_PWR 0x10)
+     * as the cause of the EXP2410 SoC reset, and m1n1 never quiesces its own SMC session
+     * (pcie_wlan.c). The session is left running unless QuiesceOnRelease=1; the kill switch
+     * (legacy) keeps the reviewed 0.1.0.10 behaviour. */
+    if (ctx->Mbox && smc_client_owns_session(&ctx->Client)) {
+        if (ctx->StartMode == APPLESMC_MODE_LEGACY || ctx->QuiesceOnRelease)
+            ctx->QuiesceResult = smc_client_quiesce(&ctx->Client, APPLESMC_QUIESCE_ACK_US) == SMC_OK
+                                     ? APPLESMC_QUIESCE_OK
+                                     : APPLESMC_QUIESCE_FAILED;
+        else
+            ctx->QuiesceResult = APPLESMC_QUIESCE_SKIPPED;
+    } else {
+        ctx->QuiesceResult = APPLESMC_QUIESCE_NOT_OWNED;
+    }
+    AppleSmcWriteQuiesceReceipt(ctx);
     AppleSmcWriteTelemetry(ctx);
     WdfWaitLockRelease(ctx->Lock);
     /* The framework deletes a Prepare-created interrupt right after this callback. */
@@ -293,7 +382,32 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
      * after the attempt, success or failure; the driver never retries by itself.
      * The battery tag survives D0 cycles (same battery); it is dropped only when a read fails.
      */
-    if (ctx->WakeArmed) {
+    if (ctx->StartMode == APPLESMC_MODE_STANDING) {
+        /* PWR-B0 standing mode: live attach (the standing m1n1 has booted the SMC for the Wi-Fi
+         * rail, EXP2753); only if the endpoint gives no answer, W0's wake once (cold SMC, GPU
+         * pair, EXP2734). Never the RTKit quiesce on failure (EXP2414). One attempt per
+         * PrepareHardware: a failure leaves the device loaded and inert until the next start. */
+        enum smc_status bs = SMC_E_RESULT;
+        enum smc_bringup path = SMC_BU_NONE;
+        ULONGLONG t0 = KeQueryInterruptTime();
+        if (!ctx->BringUpTried) {
+            ctx->BringUpTried = TRUE;
+            ctx->Client.quiesce_on_fail = 0;
+            bs = smc_client_bring_up(&ctx->Client, 1, APPLESMC_LIVE_TIMEOUT_US,
+                                     APPLESMC_START_TIMEOUT_US, &path);
+        }
+        ctx->BringUpPath = (ULONG)path;
+        ctx->StartDurationUs = (ULONG)((KeQueryInterruptTime() - t0) / 10u);
+        if (bs != SMC_OK)
+            ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_FAULT ? STATUS_DEVICE_HARDWARE_ERROR
+                                                                       : STATUS_DEVICE_NOT_CONNECTED;
+        else if (smc_client_probe_battery(&ctx->Client) != SMC_OK)
+            ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
+        else
+            ctx->LastStartStatus = STATUS_SUCCESS;
+        if (path != SMC_BU_NONE)
+            AppleSmcWriteStartReceipt(ctx, bs);
+    } else if (ctx->WakeArmed) {
         enum smc_status ws = SMC_E_RESULT;
         ctx->WakeArmed = FALSE;
         if (AppleSmcConsumeWakeArm(ctx))

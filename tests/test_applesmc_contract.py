@@ -220,8 +220,44 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertIn("smc_client_start(", armed)
         src = (DRV / "windows/src/driver.c").read_text()
         self.assertIn("AllowRtkitWake = v == 1", src)
-        self.assertIn("ctx->WakeArmed = ctx->AllowRtkitWake", src)
+        # 0.1.0.11: the one-shot arm applies to the kill-switch (legacy) mode only
+        self.assertIn("ctx->WakeArmed = ctx->StartMode == APPLESMC_MODE_LEGACY && ctx->AllowRtkitWake", src)
         self.assertNotIn("AllowRtkitWake", (DRV / "windows/AppleSmc.inf").read_text())
+
+    def test_standing_mode_contract(self):
+        """PWR-B0 (0.1.0.11): standing mode by default, kill switch SmcStartMode=0; one bring-up
+        per PrepareHardware (live attach, a wake only without an answer); no RTKit quiesce on a
+        failed wake nor at ReleaseHardware unless QuiesceOnRelease=1 (EXP2410/EXP2414); nothing
+        at D0Exit; receipts after every start and stop; the INF sets none of these values."""
+        drv = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/driver.c").read_text(), flags=re.S)
+        prep = drv[drv.index("NTSTATUS AppleSmcEvtPrepareHardware("):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertIn("ctx->StartMode = APPLESMC_MODE_STANDING;", prep)
+        self.assertRegex(prep, r"&mode, &v\)\) && v == 0\)\s*ctx->StartMode = APPLESMC_MODE_LEGACY;")
+        self.assertIn("ctx->BringUpTried = FALSE;", prep)
+        d0 = drv[drv.index("NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE"):]
+        d0 = d0[:d0.index("\n}\n")]
+        st = d0[d0.index("if (ctx->StartMode == APPLESMC_MODE_STANDING)"):d0.index("} else if (ctx->WakeArmed)")]
+        self.assertEqual(d0.count("smc_client_bring_up("), 1)
+        self.assertIn("if (!ctx->BringUpTried)", st)
+        self.assertLess(st.index("ctx->BringUpTried = TRUE;"), st.index("smc_client_bring_up("))
+        self.assertLess(st.index("ctx->Client.quiesce_on_fail = 0;"), st.index("smc_client_bring_up("))
+        self.assertIn("AppleSmcWriteStartReceipt(ctx, bs)", st)
+        self.assertNotIn("smc_client_start(", st)
+        rel = drv[drv.index("NTSTATUS AppleSmcEvtReleaseHardware"):]
+        rel = rel[:rel.index("\n}\n")]
+        self.assertRegex(rel, r"if \(ctx->StartMode == APPLESMC_MODE_LEGACY \|\| ctx->QuiesceOnRelease\)\s*ctx->QuiesceResult = smc_client_quiesce\(")
+        self.assertIn("APPLESMC_QUIESCE_SKIPPED", rel)
+        self.assertIn("AppleSmcWriteQuiesceReceipt(ctx)", rel)
+        core = (DRV / "common/smc_client.c").read_text()
+        self.assertIn("if (c->quiesce_on_fail && rtk_running(&c->rtk))", core)
+        bu = core[core.index("enum smc_status smc_client_bring_up"):]
+        bu = bu[:bu.index("\n}\n")]
+        self.assertLess(bu.index("smc_client_attach_live("), bu.index("smc_client_start("))
+        self.assertIn("if (c->rtk.phase != RTK_IDLE)", bu)
+        inf = (DRV / "windows/AppleSmc.inf").read_text()
+        for v in ("SmcStartMode", "QuiesceOnRelease", "StartReceipt", "StartCount"):
+            self.assertNotIn(v, inf)
 
 
     def test_events_and_buttons_stay_read_only_and_opt_in(self):

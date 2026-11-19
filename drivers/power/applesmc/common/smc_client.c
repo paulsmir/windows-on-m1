@@ -94,6 +94,7 @@ void smc_client_init(struct smc_client *c, const struct smc_platform *p, smc_u64
     c->ids.next = 1; /* id 0 is used by INITIALIZE (Asahi, m1n1) */
     c->policy = &smc_policy_read_only;
     c->cmd_timeout_us = SMC_DEFAULT_TIMEOUT_US;
+    c->quiesce_on_fail = 1;
 }
 
 
@@ -228,7 +229,7 @@ enum smc_status smc_client_start(struct smc_client *c, smc_u32 stage_us)
     }
     if (c->rtk.phase == RTK_READY)
         return SMC_OK;
-    if (rtk_running(&c->rtk))
+    if (c->quiesce_on_fail && rtk_running(&c->rtk))
         (void)smc_client_quiesce(c, SMC_QUIESCE_ACK_US);
     return SMC_E_RESULT;
 }
@@ -543,4 +544,27 @@ int smc_client_needs_service(const struct smc_client *c)
     default:
         return 0;
     }
+}
+
+enum smc_status smc_client_bring_up(struct smc_client *c, int allow_wake, smc_u32 live_us,
+                                    smc_u32 wake_us, enum smc_bringup *path)
+{
+    enum smc_status st = smc_client_attach_live(c, live_us);
+    if (st == SMC_OK) {
+        *path = SMC_BU_LIVE;
+        return SMC_OK;
+    }
+    /* Only "no answer" (phase back to IDLE) may lead to a wake: a fault (a crash report or a
+     * stale management message waiting) means the SMC is not cold and must not be re-woken. */
+    if (c->rtk.phase != RTK_IDLE) {
+        *path = SMC_BU_LIVE_FAULT;
+        return SMC_E_RESULT;
+    }
+    if (!allow_wake) {
+        *path = SMC_BU_NO_ANSWER;
+        return SMC_E_RESULT;
+    }
+    st = smc_client_start(c, wake_us);
+    *path = st == SMC_OK ? SMC_BU_WOKEN : SMC_BU_WAKE_FAILED;
+    return st;
 }
