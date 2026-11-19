@@ -161,6 +161,15 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertGreater(outs[0].count("\n"), 500)
             self.assertEqual(outs[0], outs[1])
 
+    def test_speaker_receipts(self):
+        # Receipts package after EXP2770 (analysis section 5): SpkLinkRcpt layout and plan echo, SpkPcmRcpt.
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "spkrcpt"
+            subprocess.run(CFLAGS + [str(COMMON / "tests" / "apple_audio_spk_rcpt_test.c"), *SOURCES, "-lm",
+                                     "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_rcpt_test: ok", out.stdout)
+
     def test_sdz_page_protocol(self):
         # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
         # reason classes, retry pacing, revokes, generation, lost reads, L7 probe, receipt, and the

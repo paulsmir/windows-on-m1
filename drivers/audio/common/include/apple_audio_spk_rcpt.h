@@ -1,0 +1,124 @@
+/*
+ * SpkLinkRcpt (receipts package after EXP2770, docs/drivers/audio/FIRST_SOUND_EXP2770_ANALYSIS.md section 5.1):
+ * the speaker link's hardware state as written and as read back - the FE cluster, its ports and the
+ * headphone port for contrast, the DMA adapters, the FE's NCO channel, the speaker ADMAC channel and the SRAM
+ * sizes, the audio DART stream, the speaker slots' page entries and the descriptors pushed.
+ *
+ * Diagnostic only: no decision reads it, and nothing here writes hardware.  The entry list is computed from the
+ * machine table (roles, clusters, ports, channel, DART stream), the "written" columns are echoed from the plans
+ * the driver executed (AaSlrEcho: the last WRITE wins, MODIFY masks accumulate), the "read" column is filled by
+ * the driver at its capture points.  Fixed order, published as REG_BINARY (d0-receipt-decode.ps1).
+ */
+#pragma once
+
+#include "apple_audio_hw.h"
+#include "apple_audio_machine.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AA_SLR_VERSION 1u
+#define AA_SLR_NOT_READ 0xffffffffu
+
+enum aa_slr_point { AA_SLR_NONE = 0, AA_SLR_PREPARE = 1, AA_SLR_START = 2, AA_SLR_PERIODIC = 3, AA_SLR_STOP = 4 };
+/* flags of the header */
+#define AA_SLR_F_LINK 0x1u    /* the speaker link was up (SpkLinkValid) */
+#define AA_SLR_F_GRANT 0x2u   /* the device model's DMA grant was held */
+#define AA_SLR_F_RUNNING 0x4u /* the speaker data ran */
+
+enum aa_slr_id {
+    /* FE cluster (speaker link) */
+    AA_SLR_FE_STATUS = 0, AA_SLR_FE_MCLK_CONF, AA_SLR_FE_SYNCGEN_STATUS, AA_SLR_FE_SYNCGEN_MCLK_SEL,
+    AA_SLR_FE_SYNCGEN_HI, AA_SLR_FE_SYNCGEN_LO, AA_SLR_FE_TX_STATUS, AA_SLR_FE_TX_CONF, AA_SLR_FE_TX_BITSTART,
+    AA_SLR_FE_TX_MASK0, AA_SLR_FE_TX_MASK1, AA_SLR_FE_TX_MASK2, AA_SLR_FE_TX_MASK3, AA_SLR_FE_RX_CONF,
+    AA_SLR_FE_RX_BITSTART, AA_SLR_FE_INTSTATE, AA_SLR_FE_INTMASK,
+    /* ports: the speaker link's first and second port, then the headphone port (contrast) */
+    AA_SLR_P0_ENABLES, AA_SLR_P0_CLOCK_SEL, AA_SLR_P0_DATA_SEL,
+    AA_SLR_P1_ENABLES, AA_SLR_P1_CLOCK_SEL, AA_SLR_P1_DATA_SEL,
+    AA_SLR_HP_ENABLES, AA_SLR_HP_CLOCK_SEL, AA_SLR_HP_DATA_SEL,
+    /* switch: DMA adapters A/B of the speaker FE, A of the headphone FE (contrast) */
+    AA_SLR_SW_FE_A, AA_SLR_SW_FE_B, AA_SLR_SW_HP_A,
+    /* the speaker FE's NCO channel */
+    AA_SLR_NCO_CTRL, AA_SLR_NCO_DIV, AA_SLR_NCO_INC1, AA_SLR_NCO_INC2, AA_SLR_NCO_ACCINIT,
+    /* ADMAC: SRAM sizes, the speaker channel, the IRQ index's global state */
+    AA_SLR_AD_TX_SRAM, AA_SLR_AD_RX_SRAM, AA_SLR_AD_CHAN_CTL, AA_SLR_AD_INTSTATUS, AA_SLR_AD_INTMASK,
+    AA_SLR_AD_BUS_WIDTH, AA_SLR_AD_CARVEOUT, AA_SLR_AD_FIFOCTL, AA_SLR_AD_RESIDUE, AA_SLR_AD_DESC_RING,
+    AA_SLR_AD_REPORT_RING, AA_SLR_AD_GLOBAL_INTSTATE,
+    /* the audio DART stream */
+    AA_SLR_DART_ENABLED, AA_SLR_DART_TCR, AA_SLR_DART_TTBR0, AA_SLR_DART_CONFIG,
+    /* page entries of the speaker slots (memory: low and high word) */
+    AA_SLR_PTE0_LO, AA_SLR_PTE0_HI, AA_SLR_PTE1_LO, AA_SLR_PTE1_HI,
+    /* the two ring descriptors last pushed on the speaker channel (written only) */
+    AA_SLR_DESC0_IOVA, AA_SLR_DESC0_LEN, AA_SLR_DESC1_IOVA, AA_SLR_DESC1_LEN,
+    AA_SLR_N
+};
+
+enum aa_slr_kind { AA_SLR_K_MMIO = 0, AA_SLR_K_PTE_LO = 1, AA_SLR_K_PTE_HI = 2, AA_SLR_K_DESC = 3, AA_SLR_K_NONE = 4 };
+
+struct aa_slr_entry {
+    uint32_t addr;     /* physical address (low 32 bits); the IOVA for a page entry; 0 for a descriptor */
+    uint32_t written;  /* value written by the executed plans (last write; MODIFY: merged) */
+    uint32_t mask;     /* bits written (0xffffffff WRITE, the MODIFY masks, 0 = not written) */
+    uint32_t read;     /* read back at the capture point (AA_SLR_NOT_READ = not read) */
+};
+
+/* The published receipt (SpkLinkRcpt): 32 + 58 x 16 = 960 bytes. */
+struct aa_spk_link_rcpt {
+    uint32_t version;  /* AA_SLR_VERSION */
+    uint32_t point;    /* enum aa_slr_point of the last capture */
+    uint32_t seq;      /* captures so far */
+    uint32_t flags;    /* AA_SLR_F_* at the last capture */
+    uint32_t count;    /* AA_SLR_N */
+    uint32_t skipped;  /* entries not readable at the last capture (unmapped, no grant) */
+    uint32_t echoes;   /* plans echoed */
+    uint32_t echo_failed; /* plans that failed (not echoed) */
+    struct aa_slr_entry e[AA_SLR_N];
+};
+
+/* Where the driver reads an entry (not published). */
+struct aa_slr_src {
+    uint8_t kind;      /* enum aa_slr_kind */
+    uint8_t role;      /* enum aa_mmio_role (MMIO) */
+    uint8_t index;     /* page entry: the packet; descriptor: 0..3 */
+    uint8_t reserved;
+    uint32_t offset;   /* MMIO: offset inside the role's range; page entry: the IOVA */
+};
+
+/* Fills the entry addresses and sources for a machine and its speaker TX channel; written/mask zero, read
+ * AA_SLR_NOT_READ.  -1 when the machine has no speakers or headphone link. */
+int AaSlrLayout(const struct aa_machine *m, uint32_t admac_ch, struct aa_spk_link_rcpt *r,
+                struct aa_slr_src src[AA_SLR_N]);
+/* Records the writes of one executed plan into the matching entries (MCA cluster / switch / NCO / ADMAC / DART
+ * blocks; other ops and unlisted registers are ignored). */
+void AaSlrEcho(struct aa_spk_link_rcpt *r, const struct aa_slr_src src[AA_SLR_N], const struct aa_plan *plan);
+/* Records a value the driver wrote outside a plan (page entries, descriptor words). */
+void AaSlrEchoWord(struct aa_spk_link_rcpt *r, uint32_t id, uint32_t value);
+
+/*
+ * SpkPcmRcpt (section 5.3): the words the speaker DMA fetched, analysed per completed chunk in the DPC.
+ * 128 bytes.  A jump is a step between consecutive samples of one channel larger than AA_SPR_JUMP (a quarter of
+ * full scale: impossible for a sine below fs/6).
+ */
+#define AA_SPR_VERSION 1u
+#define AA_SPR_JUMP 0x40000000u
+#define AA_SPR_FIRST_CHUNK 4u   /* the chunk whose first frames are kept raw */
+struct aa_spk_pcm_rcpt {
+    uint32_t version, chunks, last_completion, first_at;
+    int32_t max[2], min[2];
+    uint32_t or_words[2], and_words[2];
+    uint32_t max_step[2], jumps[2];
+    uint32_t first[16];        /* 8 frames x 2 words of chunk AA_SPR_FIRST_CHUNK */
+};
+struct aa_spr_state {
+    int32_t prev[2];
+    uint8_t prev_valid;
+};
+void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s);
+/* One chunk of interleaved 2-channel 32-bit words (frames x 2), completion number `completion`. */
+void AaSprChunk(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *words, uint32_t frames,
+                uint32_t completion);
+
+#ifdef __cplusplus
+}
+#endif
