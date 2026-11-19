@@ -254,7 +254,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(set(defines), used)
         self.assertEqual(sizes, defines)
         self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 3u", hdr)
+        self.assertIn("#define SDZP_RCPT_VERSION 4u", hdr)
         # layout 4 (protocol v4): RESULT, FACTS, DENIALS / DENY, the long-gap ring, the since-clear
         # and covered poll gaps, the foreign-writer count, the probe's FACTS
         for word in ("RESULT", "FACTS", "DENY", "long gaps", "since clear", "covered", "foreign",

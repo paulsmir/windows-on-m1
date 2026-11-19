@@ -34,6 +34,7 @@ struct fake {
     int pre_ctrl_denied;    /* once: the page goes DENIED(INHIBITED) right before our CTRL lands */
     int lose_reads;         /* every read returns all ones */
     int lose_after;         /* > 0: reads after this many more return all ones */
+    int lose_nth;           /* > 0: exactly the n-th next read returns all ones (one transient loss) */
     uint64_t now, step;
     struct acc log[LOG_N];
     unsigned n;
@@ -69,6 +70,8 @@ static uint32_t FRead(void *ctx, uint32_t off)
 
     FLog(f, 0, off, 0);
     if (f->lose_reads)
+        return SDZP_DROPPED;
+    if (f->lose_nth > 0 && --f->lose_nth == 0)
         return SDZP_DROPPED;
     if (f->lose_after > 0 && --f->lose_after == 0)
         f->lose_reads = 1;
@@ -292,13 +295,98 @@ static void TestCycle(void)
     CHECK(p.releases == 1 && p.grants == 1 && p.renews == 5 && p.renewed == 5 && p.drops == 1 && !p.drops_failed);
     CheckOrder(&f);
     CHECK(!SdzpRetryDue(&p));
-    /* the sequence wraps at 16 bits and stays in its field */
+    /* the sequence wraps at 16 bits and skips 0 (reserved by the guard, B6) */
     p.seq = 0xffffu;
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_RETRY); /* inside our 10 ms after the DROP of a grant */
     f.now += SDZP_MIN_LOW;
     SdzpRetryTaken(&p);
     p.retry_at = 0;
-    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.seq == 0u && f.result_seq == 0u);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.seq == 1u && f.result_seq == 1u);
+    CheckOrder(&f);
+}
+
+/* F8: the sequence is seeded at attach from the RESULT an earlier driver instance left, so a lost
+ * first command cannot be mistaken for answered by that stale RESULT. */
+static void TestSequenceSeed(void)
+{
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+
+    FInit(&f);
+    f.result_seq = 0x1234u;
+    memset(&p, 0, sizeof(p));
+    CHECK(SdzpAttach(&p, &g_io) == 0 && p.seq == 0x1234u);
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_OK && f.result_seq == 0x1235u);
+    /* an earlier instance's last command had sequence 1 and answered OK; our first CTRL is lost */
+    FInit(&f);
+    f.result_seq = 1u;
+    memset(&p, 0, sizeof(p));
+    CHECK(SdzpAttach(&p, &g_io) == 0);
+    f.lose_ctrl = 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN);
+    /* a RESULT left at 0xffff wraps to 1 */
+    FInit(&f);
+    f.result_seq = 0xffffu;
+    memset(&p, 0, sizeof(p));
+    CHECK(SdzpAttach(&p, &g_io) == 0);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && f.result_seq == 1u);
+    /* the seed read is lost: attach fails closed */
+    FInit(&f);
+    f.lose_after = 3; /* ID, VERSION ok, RESULT lost */
+    memset(&p, 0, sizeof(p));
+    CHECK(SdzpAttach(&p, &g_io) == -1 && p.hard && p.hard_reason == SDZP_L_LOST);
+}
+
+/* F9: short grants in a row are capped; a grant that lasted SDZP_SHORT_GRANT resets the run. */
+static void TestCycleCap(void)
+{
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+    unsigned k;
+
+    PInit(&p, &f);
+    for (k = 0; k < SDZP_CYCLE_CAP; k++) {
+        if (p.retry_pending) {
+            f.now = p.retry_at;
+            SdzpRetryTaken(&p);
+        }
+        CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+        f.now += SDZP_MS(40);
+        FRevoke(&f, SDZP_R_LINK_OFF);
+        r = SdzpRenew(&p, 100u);
+        if (k + 1u < SDZP_CYCLE_CAP)
+            CHECK(r.cls == SDZP_REVOKE && !p.hard);
+        else
+            CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_CYCLE && p.hard && p.hard_reason == SDZP_L_CYCLE);
+    }
+    CHECK(p.short_grants == SDZP_CYCLE_CAP);
+    /* the backoff never reset during the run of short grants */
+    CHECK(p.backoff == SDZP_BACKOFF_MAX);
+    /* a long grant (renewed after SDZP_SHORT_GRANT) resets the run and the backoff */
+    PInit(&p, &f);
+    for (k = 0; k + 1u < SDZP_CYCLE_CAP; k++) {
+        if (p.retry_pending) {
+            f.now = p.retry_at;
+            SdzpRetryTaken(&p);
+        }
+        CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+        FRevoke(&f, SDZP_R_LINK_OFF);
+        CHECK(SdzpRenew(&p, 100u).cls == SDZP_REVOKE);
+    }
+    f.now = p.retry_at;
+    SdzpRetryTaken(&p);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    for (k = 0; k < 25u; k++) {
+        f.now += SDZP_MS(50);
+        CHECK(SdzpRenew(&p, 100u).cls == SDZP_OK);
+    }
+    CHECK(p.short_run == 0 && p.backoff == SDZP_BACKOFF_MIN);
+    FRevoke(&f, SDZP_R_LINK_OFF);
+    CHECK(SdzpRenew(&p, 100u).cls == SDZP_REVOKE && !p.hard);
 }
 
 static void TestEachRefusal(void)
@@ -487,25 +575,41 @@ static void TestLostReads(void)
     struct sdzp p;
     struct fake f;
     struct sdzp_res r;
-    unsigned mark;
+    unsigned k;
 
-    /* during RELEASE: the RESULT after CTRL is lost -> hard, DROP attempted */
+    /* F9: during RELEASE the RESULT after CTRL is lost -> RETRY (transient), SDZ dropped */
     PInit(&p, &f);
-    f.lose_after = 1; /* STATUS before ok, then lost */
+    f.lose_nth = 2; /* STATUS before ok, the RESULT after our RELEASE lost once */
     r = SdzpRelease(&p, 250u);
-    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LOST && !r.low && p.hard && p.lost_reads >= 1);
-    CHECK(Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP));
-    mark = f.n;
-    CHECK(SdzpRelease(&p, 250u).cls == SDZP_HARD && f.n == mark);
-    /* during RENEW */
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LOST && !r.low && !p.hard && p.lost_reads == 1);
+    CHECK(Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_DROP) && p.retry_pending);
+    /* it heals: the next RELEASE after the backoff is granted */
+    f.now = p.retry_at;
+    SdzpRetryTaken(&p);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    /* during RENEW: RETRY, state unknown (not low): the model drops next, which here also fails */
     PInit(&p, &f);
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
     f.lose_reads = 1;
     r = SdzpRenew(&p, 100u);
-    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LOST && !r.low && p.hard);
-    /* the DROP that follows fails closed: it cannot read its RESULT */
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LOST && !r.low && !p.hard);
     r = SdzpDrop(&p);
     CHECK(r.cls != SDZP_OK && p.drops_failed == 1);
+    /* the cap: SDZP_LOST_CAP transient losses, then HARD for the device's lifetime */
+    PInit(&p, &f);
+    for (k = 0; k <= SDZP_LOST_CAP; k++) {
+        f.lose_reads = 0;
+        if (p.retry_pending) {
+            f.now = p.retry_at;
+            SdzpRetryTaken(&p);
+        }
+        f.lose_nth = 2;
+        r = SdzpRelease(&p, 250u);
+        if (k < SDZP_LOST_CAP)
+            CHECK(r.cls == SDZP_RETRY && !p.hard);
+        else
+            CHECK(r.cls == SDZP_HARD && p.hard && p.hard_reason == SDZP_L_LOST);
+    }
     /* attach on a lost page */
     FInit(&f);
     f.lose_reads = 1;
@@ -1026,7 +1130,7 @@ static void TestReceiptGateAndClock(void)
     clk.cnt1 = 5u + 2400000u + 0x100000000ull; /* > 32 bits */
     clk.cntfrq = 24000000u;
     SsReceipt(&ss, NULL, &clk, &rc);
-    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 3u);
+    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 4u);
     CHECK(SDZP_GATE_KINDS == AG_R_COUNT);
     for (k = 0; k < AG_R_COUNT; k++)
         CHECK(rc.gate_refused[k] == ss.gate.refused[k]);
@@ -1076,6 +1180,8 @@ int main(void)
 {
     TestClassify();
     TestCycle();
+    TestSequenceSeed();
+    TestCycleCap();
     TestEachRefusal();
     TestBackoff();
     TestRevokeBetweenRenews();

@@ -1,6 +1,6 @@
 /*
  * The guest SDZ page protocol v4 (speaker_sdz_page.c) against m1n1's own guard state machine,
- * layout 4: hv_apple_audio_guard.c compiled with HV_APPLE_AUDIO_GUARD_HOST_TEST, its runtime layer
+ * layout 5 (m1n1 2cae8193): hv_apple_audio_guard.c compiled with HV_APPLE_AUDIO_GUARD_HOST_TEST, its runtime layer
  * (hv_sdzg_rt_mmio: the lock, the 1 ms access wait, the dropped access) and its test fixture as the
  * "hardware" (fake pin, link, counter, getters).  Built by tests/test_apple_audio_core.py twice
  * when the m1n1 worktree is present: level RELEASE (-DHV_APPLE_AUDIO_SDZ_RAISE) and level GUARD
@@ -39,7 +39,9 @@ _Static_assert(SDZP_REG_CTRL == HV_SDZG_REG_CTRL && SDZP_REG_LEASE_MS == HV_SDZG
                    SDZP_REG_QUIESCE_IDLE(12) == HV_SDZG_REG_QUIESCE_IDLE(12) &&
                    SDZP_QUIESCE_REASONS == HV_SDZG_QUIESCE_COUNT && SDZP_CPUS == HV_SDZG_MAX_CPUS &&
                    SDZP_DENY_SLOTS == HV_SDZG_DENY_SLOTS && SDZP_LONG_GAP_SLOTS == HV_SDZG_LONG_GAP_SLOTS &&
-                   SDZP_LONG_GAP_WORDS == 3u * HV_SDZG_LONG_GAP_SLOTS,
+                   SDZP_LONG_GAP_WORDS == HV_SDZG_LONG_GAP_WORDS * HV_SDZG_LONG_GAP_SLOTS &&
+                   SDZP_REG_LONG_GAP(1) - SDZP_REG_LONG_GAP(0) == 4u * HV_SDZG_LONG_GAP_WORDS &&
+                   SDZP_REG_COVERED_GAP_MAX_US(15) == HV_SDZG_REG_COVERED_GAP_MAX_US(15),
                "registers");
 _Static_assert(SDZP_CTRL(2, 250, 0xbeef) == HV_SDZG_CTRL(2, 250, 0xbeef) &&
                    SDZP_CTRL(SDZP_CTRL_CLEAR_MAX, 0, 1) == HV_SDZG_CTRL(HV_SDZG_CTRL_CLEAR_MAX, 0, 1) &&
@@ -386,7 +388,8 @@ static void TestLostAndForeign(void)
     After();
 }
 
-/* A page access that cannot get the guard lock within 1 ms is dropped: all ones. */
+/* A page access that cannot get the guard lock within 1 ms is dropped: all ones.  F9: a transient
+ * RETRY (not a lifetime latch), at most SDZP_LOST_CAP times. */
 static void TestDroppedRead(void)
 {
     struct sdzp p;
@@ -394,17 +397,38 @@ static void TestDroppedRead(void)
 
     Setup(&p, &rt_facts_ok);
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
-    g_rt.owner = 6;          /* CPU 5 holds the guard lock and never returns */
+    g_rt.owner = 6;          /* CPU 5 holds the guard lock */
     g_f.auto_step = US(100); /* the access wait loop sees the clock move */
     r = SdzpRenew(&p, 100u);
-    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LOST && p.hard && g_rt.g.access_timeouts >= 1);
-    CHECK(SdzpRelease(&p, 250u).reason == SDZP_L_LATCHED);
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LOST && !p.hard && g_rt.g.access_timeouts >= 1);
     g_rt.owner = 0;
     g_f.auto_step = 0;
     /* the lease the driver asked for was never applied: m1n1 keeps the old deadline and ends it */
     rt_run(&g_rt, &g_f, MS(260));
     CHECK(g_f.level == 0);
     CHECK(SdzpDrop(&p).cls == SDZP_OK); /* DROP is never refused locally */
+    /* the lock is free again: after the retry time a new grant */
+    RunTo(p.retry_at);
+    SdzpRetryTaken(&p);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && g_f.level == 1);
+    CHECK(SdzpDrop(&p).cls == SDZP_OK);
+}
+
+/* B6 / F8: sequence 0 is never sent; a fresh instance continues after the RESULT it finds. */
+static void TestSequence(void)
+{
+    struct sdzp p, q;
+
+    Setup(&p, &rt_facts_ok);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && HV_SDZG_RESULT_SEQ(rt_rd(&g_rt, 0, HV_SDZG_REG_RESULT)) == p.seq);
+    CHECK(SdzpDrop(&p).cls == SDZP_OK);
+    memset(&q, 0, sizeof(q));
+    CHECK(SdzpAttach(&q, &g_io) == 0 && q.seq == p.seq);
+    p.seq = 0xffffu; /* wrap: the next command carries 1, the guard accepts it */
+    RunTo(p.low_at + SDZP_MIN_LOW);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.seq == 1u);
+    CHECK(g_rt.g.refused[HV_SDZG_REFUSED_OPCODE] == 0);
+    CHECK(SdzpDrop(&p).cls == SDZP_OK);
 }
 
 /* BAD_LEASE: the guard's answer to a lease field out of range (the protocol never sends one:
@@ -481,6 +505,9 @@ static void TestProbe(void)
     CHECK(rc.inhibits_cleared >= 1 && rc.facts == rt_rd(&g_rt, 0, HV_SDZG_REG_FACTS) && (rc.facts & HV_SDZG_FACT_ALIVE));
     CHECK(rc.poll_gap_max_us[2] == 9000u && rc.poll_gap_max_read_us[2] == 9000u);
     CHECK(rc.long_gaps_seen == 1u && rc.long_gap[0] >= 45000u && rc.tick_gaps_long == 1u);
+    CHECK(rc.long_gap[3] == rc.long_gap[0] && rc.long_gap[4] == HV_SDZG_NO_COVER_REASON); /* uncovered, no cover */
+    CHECK(rc.covered_gap_max_us[HV_SDZG_QUIESCE_PROXY] == rt_rd(&g_rt, 0, HV_SDZG_REG_COVERED_GAP_MAX_US(HV_SDZG_QUIESCE_PROXY)) &&
+          rc.covered_gap_max_us[HV_SDZG_QUIESCE_PROXY] > 0u);
     CHECK(rc.result == rt_rd(&g_rt, 0, HV_SDZG_REG_RESULT) && rc.denials == rt_rd(&g_rt, 0, HV_SDZG_REG_DENIALS));
     CHECK(rc.deny[SDZP_R_NOT_BUILT] == rt_rd(&g_rt, 0, HV_SDZG_REG_DENY(SDZP_R_NOT_BUILT)));
     CHECK(rc.access_timeouts == 0 && rc.gpio_violations == 0 && rc.link_faults == 0);
@@ -508,6 +535,7 @@ int main(void)
     TestGenerationChange();
     TestLostAndForeign();
     TestDroppedRead();
+    TestSequence();
     TestBadLease();
     TestMinimumLease();
     printf("level RELEASE\n");
