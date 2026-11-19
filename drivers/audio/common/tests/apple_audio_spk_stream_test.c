@@ -295,8 +295,142 @@ static void TestHeadphonePlansUnchanged(void)
     }
 }
 
+/* EXP2758 (live J313 reads at guest entry): the boot firmware leaves the speaker ports routed to cluster 1
+ * (+0x600 PORT_ENABLES 0, +0x604 CLOCK_SEL 0x200, +0x608 DATA_SEL 0x4), NCO 1 running (CTRL 0x80300000) and
+ * ADMAC channel 4 with CHAN_CTL 0x30000 and CARVEOUT 0x08000000.  The speaker plans, executed in the driver's
+ * order (FSM_PREPARE: TxConfigure, ClocksOn; FSM_START: TxArm, channel setup, start, TxRun) on a register
+ * model starting from that state: NCO 1 is disabled before its DIV write and enabled again at the end with
+ * its other bits (0x300000) kept; the ports end at the cluster-1 selects with both enable groups set; and
+ * CARVEOUT(4) holds block 1 (0x08000800) before TX_START is written (review track A item 10). */
+#define FAKE_N 128u
+struct fake_reg { uint8_t used, block, unit; uint32_t off, v; };
+static struct fake_reg g_regs[FAKE_N];
+static uint32_t *Reg(uint8_t block, uint8_t unit, uint32_t off)
+{
+    uint32_t i;
+    for (i = 0; i < FAKE_N; i++)
+        if (g_regs[i].used && g_regs[i].block == block && g_regs[i].unit == unit && g_regs[i].off == off)
+            return &g_regs[i].v;
+    for (i = 0; i < FAKE_N; i++)
+        if (!g_regs[i].used) {
+            g_regs[i].used = 1;
+            g_regs[i].block = block;
+            g_regs[i].unit = unit;
+            g_regs[i].off = off;
+            g_regs[i].v = 0;
+            return &g_regs[i].v;
+        }
+    return NULL;
+}
+
+struct exp2758_trace {
+    unsigned n, nco_off_at, nco_div_at, nco_on_at, tx_start_at;
+    uint32_t carveout_at_tx_start;
+};
+
+static void Apply(const struct aa_plan *plan, struct exp2758_trace *tr)
+{
+    uint32_t i;
+    for (i = 0; i < plan->count; i++, tr->n++) {
+        const struct aa_op *op = &plan->ops[i];
+        uint32_t *r;
+        if (op->kind == AA_OP_DELAY_US) {
+            uint32_t k;
+            for (k = 0; k < FAKE_N; k++) /* the SERDES reset bit clears itself while the plan waits */
+                if (g_regs[k].used && g_regs[k].block == AA_BLOCK_MCA_CLUSTER &&
+                    g_regs[k].off == AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS)
+                    g_regs[k].v &= ~AA_MCA_SERDES_RST;
+            continue;
+        }
+        r = Reg(op->block, op->unit, op->offset);
+        CHECK(r != NULL);
+        if (!r)
+            return;
+        if (op->block == AA_BLOCK_NCO && op->unit == 1u && op->offset == AA_NCO_REG_CTRL && op->kind == AA_OP_MODIFY &&
+            (op->mask & AA_NCO_CTRL_ENABLE)) {
+            if (op->value & AA_NCO_CTRL_ENABLE)
+                tr->nco_on_at = tr->n;
+            else if (!tr->nco_off_at)
+                tr->nco_off_at = tr->n;
+        }
+        if (op->block == AA_BLOCK_NCO && op->unit == 1u && op->offset == AA_NCO_REG_DIV && !tr->nco_div_at)
+            tr->nco_div_at = tr->n;
+        if (op->block == AA_BLOCK_ADMAC && op->offset == AA_ADMAC_REG_TX_START && (op->value & 0x4u)) {
+            tr->tx_start_at = tr->n;
+            tr->carveout_at_tx_start = *Reg(AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_CARVEOUT(4u));
+        }
+        switch (op->kind) {
+        case AA_OP_WRITE:
+            *r = op->value;
+            break;
+        case AA_OP_MODIFY:
+            *r = (*r & ~op->mask) | (op->value & op->mask);
+            break;
+        case AA_OP_EXPECT_CLEAR:
+            CHECK((*r & op->mask) == 0); /* the firmware state must not trip a fail-closed check */
+            break;
+        case AA_OP_POLL_SET:
+            *r |= op->mask; /* the hardware answers */
+            break;
+        default:
+            CHECK(0);
+        }
+    }
+}
+
+static void TestFromFirmwareState(void)
+{
+    struct aa_spk_model sm;
+    struct aa_link_config l;
+    struct aa_plan plan;
+    struct exp2758_trace tr;
+    uint32_t p;
+
+    memset(g_regs, 0, sizeof(g_regs));
+    memset(&tr, 0, sizeof(tr));
+    tr.n = 1; /* 0 = never */
+    for (p = 0; p < 2u; p++) {
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES) = 0u;
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_CLOCK_SEL) = 0x200u;
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_DATA_SEL) = 0x4u;
+    }
+    *Reg(AA_BLOCK_NCO, 1, AA_NCO_REG_CTRL) = 0x80300000u;
+    *Reg(AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_CHAN_CTL(4u)) = 0x30000u;
+    *Reg(AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_CARVEOUT(4u)) = 0x08000000u;
+
+    ModelAtPrepare(&sm);
+    CHECK(AaMachineSpeakerLink(M(), 48000u, &sm, AaSpkNext(&sm), &l) == 0);
+    CHECK(AaMcaPlanTxConfigure(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanClocksOn(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanTxArm(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaAdmacPlanChannelSetup(4u, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, AaRtAdmacCarveoutBlock(AA_RT_SPEAKER), 0x4000u,
+                                  &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaAdmacPlanStart(4u, 1u, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanTxRun(&l, &plan) == 0);
+    Apply(&plan, &tr);
+
+    CHECK(tr.nco_off_at && tr.nco_div_at && tr.nco_on_at);
+    CHECK(tr.nco_off_at < tr.nco_div_at && tr.nco_div_at < tr.nco_on_at);
+    CHECK(*Reg(AA_BLOCK_NCO, 1, AA_NCO_REG_CTRL) == 0x80300000u); /* enabled, 0x300000 kept */
+    for (p = 0; p < 2u; p++) {
+        CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_DATA_SEL) == 0x4u);
+        CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_CLOCK_SEL) == 0x200u);
+        CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES) ==
+              (AA_MCA_PORT_ENABLES_TX_DATA | AA_MCA_PORT_ENABLES_CLOCKS));
+    }
+    CHECK(tr.tx_start_at && tr.carveout_at_tx_start == 0x08000800u);
+    /* the headphone NCO and port were never touched */
+    CHECK(*Reg(AA_BLOCK_NCO, 0, AA_NCO_REG_CTRL) == 0u && *Reg(AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_DATA_SEL) == 0u);
+}
+
 int main(void)
 {
+    TestFromFirmwareState();
     TestRtSlots();
     TestCarveout();
     TestAdmacChannel();
