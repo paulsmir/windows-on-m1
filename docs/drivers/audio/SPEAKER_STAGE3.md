@@ -329,18 +329,21 @@ nothing prevents it either.
     | 0x00 | PAGE | WRITE 0xff | 0x00 |
     | 0x7f | BOOK | WRITE 0xff | 0x00 |
     | 0x01 | SW_RST | WRITE 0xff | 0x01 (clears "volume written") |
-    | 0x02 | PWR_CTRL | MODIFY 0x0f | 0x02 only (bring-up: shutdown, V/I sense powered) |
-    | 0x02 | PWR_CTRL | MODIFY 0x03 | ACTIVE 0 / MUTE 1 / SHUTDOWN 2; ACTIVE only after a PLAY_CFG2 write since the last reset or SDZ low |
-    | 0x03 | PLAY_CFG0 | MODIFY 0x1f | amp gain, **clamped down** to the protection model's `amp_gain_step` (capped by the machine and the part) |
-    | 0x05 | PLAY_CFG2 | WRITE 0xff | digital volume, **raised** to the protection limit `SpAmpDvcReg(prot, amp, 0 dB)` (lock floor 0xc8 when LOCKED or FAULT, the group limit when PROTECTED); above 0xc9 refused |
-    | 0x0a | TDM_CFG0 | MODIFY 0x2f | 0x06 (48 kHz) or 0x26 (44.1 kHz) |
-    | 0x0b | TDM_CFG1 | MODIFY 0x3f | 0x03 |
-    | 0x0c | TDM_CFG2 | MODIFY 0x3f | 0x1e |
+    | 0x02 | PWR_CTRL | WRITE 0xff (whole byte; default 0x0e) | ACTIVE 0x00 / MUTE 0x01 / SHUTDOWN 0x02 (V/I sense powered, bits 7:2 zero); ACTIVE only after a completed PLAY_CFG0 **and** PLAY_CFG2 write since the last reset or SDZ low (D8) |
+    | 0x03 | PLAY_CFG0 | WRITE 0xff (whole byte; default 0x10) | amp gain, **clamped down** to min(the protection model's `amp_gain_step`, the machine cap, `AA_SPK_STAGE_GAIN_CAP_STEP` 10 = 16 dBV); bits 7:5 zero |
+    | 0x05 | PLAY_CFG2 | WRITE 0xff | digital volume, **raised** to max(the protection limit `SpAmpDvcReg(prot, amp, 0 dB)`, the compile-time stage ceiling `AA_SPK_STAGE_CEILING_DVC`: 0xc8 floor by default, 0x3c = S with /p:AaSpkStage=S); above 0xc9 refused (D8) |
+    | 0x0a | TDM_CFG0 | MODIFY 0x2f, keeps 0xd0 | 0x06 (48 kHz) or 0x26 (44.1 kHz); the whole byte judged (AgModify) |
+    | 0x0b | TDM_CFG1 | WRITE 0xff (default 0x02) | 0x03 |
+    | 0x0c | TDM_CFG2 | WRITE 0xff (default 0x0a) | 0x1e |
     | 0x0d | TDM_CFG3 | WRITE 0xff | (s << 4) \| s, s <= 15 |
-    | 0x0e | TDM_CFG4 | MODIFY 0x30 | 0x20 |
-    | 0x0f | TDM_CFG5 | MODIFY 0x7f | 0x40 \| V-sense slot |
-    | 0x10 | TDM_CFG6 | MODIFY 0x7f | 0x40 \| I-sense slot |
+    | 0x0e | TDM_CFG4 | MODIFY 0x30, keeps 0xcf | 0x20 |
+    | 0x0f | TDM_CFG5 | MODIFY 0x7f, keeps 0x80 | 0x40 \| V-sense slot |
+    | 0x10 | TDM_CFG6 | MODIFY 0x7f, keeps 0x80 | 0x40 \| I-sense slot |
 
+    The four MODIFYs left touch TDM format registers whose reset defaults are not in the reference: the executor reads
+    the byte, keeps only the declared bits, writes the judged whole byte, and a failed read writes nothing (M12).
+    Listed reads (AgRead): PAGE, BOOK, PWR_CTRL, PLAY_CFG0, PLAY_CFG2, TDM_CFG0-6, LAT_INT0/1. No transfer runs within
+    2 ms of SDZ going high (F6: the init plan starts with the delay; the gate refuses earlier transfers).
     Also allowed: a delay op up to 10 ms. Everything else is refused: any other register, op kind or mask, a value
     with bits outside the mask, an amp index beyond the machine's, reads, any non-amp block.
   - **Clamp semantics:** the floor is the maximum attenuation the model ever requires; the gate never makes a write
