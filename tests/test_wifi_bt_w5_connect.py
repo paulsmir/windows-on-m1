@@ -72,12 +72,17 @@ class W5Connect(unittest.TestCase):
         self.assertLess(dk.index("RtlSecureZeroMemory(k, sizeof(*k));"), dk.index("ExFreePool(k);"))
         self.assertIn("WlanCompleteM3(Work->Request, st);", dk)
         # generic worker free also zeroes any leftover payload
-        self.assertIn("RtlSecureZeroMemory(work->Data, work->Kind == WLAN_WORK_KEYS ? sizeof(WLAN_KEYS) : sizeof(WLAN_CONNECT));", MP)
+        # 0.1.70.4: one helper zeroes every payload by its kind (keys, scan SSID lists, connect)
+        fw = body(MP, "static VOID WlanFreeWorkData(")
+        for t in ("sizeof(WLAN_KEYS)", "sizeof(WLAN_SCAN_SSIDS)", "sizeof(WLAN_CONNECT)", "RtlSecureZeroMemory(work->Data,"):
+            self.assertIn(t, fw)
+        self.assertIn("WlanFreeWorkData(work);", MP)
 
     def test_no_secret_or_identifier_in_receipts(self):
         # exact exceptions, each a count and never a name: 0.1.70.2 WlanScanSsidCount is the
         # number of SSIDs in Windows' scan request (the SSIDs themselves are not read)
-        counts = {'    BcmWriteReceipt(Device, L"WlanScanSsidCount", (ULONG)w->ScanSsidCount);'}
+        counts = {'    BcmWriteReceipt(Device, L"WlanScanSsidCount", (ULONG)w->ScanSsidCount);',
+                  '    BcmWriteReceipt(Device, L"WlanScanSsidUsed", (ULONG)w->ScanSsidUsed);          /* 0.1.70.4 */'}
         for src in (MP, BUS):
             for line in src.splitlines():
                 if "BcmWriteReceipt" in line and line not in counts:
@@ -400,7 +405,7 @@ class W5Connect(unittest.TestCase):
         # 0.1.28.0 (EXP2563): cfg80211 always hands brcmfmac its enabled channels, so the
         # escan carries an explicit chanspec list; ours comes from the post-country census
         run = body(BUS, "ULONG BcmBusEscanRunEx(")
-        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs)", run)
+        self.assertIn("bcm_escan_build_list_ssids(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs,", run)   # 0.1.70.4
         self.assertIn("const UINT16 *csl = Ctx->ScanCs;", run)
         self.assertIn("BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0", run)
         cen = body(BUS, "static VOID BcmChanCensus(")

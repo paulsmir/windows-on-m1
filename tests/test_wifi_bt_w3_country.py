@@ -77,7 +77,7 @@ class W3Country(unittest.TestCase):
         self.assertIn("BOOLEAN active = Active && BcmBusCountryApplied(Ctx);", run)
         # 0.1.28.0: one builder; probing (nssid 1) only when active, and the channel list
         # only with the country applied
-        self.assertIn("bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0,", run)
+        self.assertIn("bcm_escan_build_list_ssids(prm, sizeof(prm), ver, syncId, active ? 1 : 0,", run)   # 0.1.70.4
         self.assertEqual(BUS.count("bcm_escan_build_active_id("), 0)
         self.assertIn("return BcmBusEscanRunEx(Device, Ctx, Ver, TimeoutMs, FALSE, Pump, PumpCtx);",
                       body(BUS, "ULONG BcmBusEscanRun("))

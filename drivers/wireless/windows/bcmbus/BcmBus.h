@@ -332,6 +332,11 @@ typedef struct BCM_BUS {
     ULONG ScanCsN, ScanListLast;
     volatile LONG TxBells;
     UINT16 ScanOneCs;                  /* 0.1.29.0: non-zero = escan this chanspec only */
+    /* 0.1.70.4 (P2): directed SSIDs for the next escan (set by the client before the run and
+     * zeroed after it; never in a receipt); ScanSsidUsed = how many went into the request */
+    UCHAR ScanSsid[BCM_SCAN_SSID_MAX][32];
+    UCHAR ScanSsidLen[BCM_SCAN_SSID_MAX];
+    ULONG ScanSsidN, ScanSsidUsed;
     ULONG ConsoleLater;                /* 0.1.29.0: ticks until the +5 s console tail */
     /* 0.1.30.0 M1: phase record of the last associated scan (leaf lock, never nested) */
     KSPIN_LOCK PhaseLock;
