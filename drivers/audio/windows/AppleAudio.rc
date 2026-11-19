@@ -2,8 +2,8 @@
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,12,13
-PRODUCTVERSION 0,1,12,13
+FILEVERSION 0,1,12,18
+PRODUCTVERSION 0,1,12,18
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "public_windows"
             VALUE "FileDescription", "AppleAudio (J313 audio, ACX)"
-            VALUE "FileVersion", "0.1.12.13"
+            VALUE "FileVersion", "0.1.12.18"
             VALUE "InternalName", "AppleAudio.sys"
             VALUE "OriginalFilename", "AppleAudio.sys"
             VALUE "ProductName", "AppleAudio"
-            VALUE "ProductVersion", "0.1.12.13"
+            VALUE "ProductVersion", "0.1.12.18"
         END
     END
     BLOCK "VarFileInfo"
