@@ -72,11 +72,13 @@ struct aa_snr {
                             * m1n1 A1 polled every mca-switch gate (MCA2 included) to ACTIVE; 0 = not read */
     uint32_t elapsed_us;   /* first to last chunk completion: rate = (chunks - 1) x chunk_frames / elapsed */
     uint32_t max_gap_us;   /* largest interval between two completions */
+    uint32_t read_ok[AA_SNR_POINTS]; /* bit per id: reg[point][id] was read (0xffffffff alone is a value, e.g. a
+                                      * slot mask; AA_SNR_NOT_READ only marks the unread ones) */
     uint32_t reg[AA_SNR_POINTS][AA_SNR_REGS];
     struct aa_snr_chan ch[AA_SENSE_CHANNELS];
     int16_t raw[AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS];
 };
-#define AA_SNR_BYTES (12u * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
+#define AA_SNR_BYTES ((12u + AA_SNR_POINTS) * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
                       AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS * 2u)
 
 /* Zeroes the analysis and the glue fields; sets version, bytes, chunk_frames and every register NOT_READ. */

@@ -696,10 +696,10 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
-# SpkSenseRcpt v1 (sense stage 1, struct aa_snr, 1008 B + trailer; diagnostic): its own verdict line, so the S-RCPT
+# SpkSenseRcpt v1 (sense stage 1, struct aa_snr, 1020 B + trailer; diagnostic): its own verdict line, so the S-RCPT
 # verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames, chunks,
-# short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), reg[3][24] u32 (points
-# BEFORE / STARTED / STOP), ch[4] x 40 B (mean_q8 i32, ac_rms_q8, fund_rms_q8, resid_rms_q8, thdn_ppm, thdn_ppm_max,
+# short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), read_ok[3] u32 (bit per id:
+# read), reg[3][24] u32 (points BEFORE / STARTED / STOP), ch[4] x 40 B (mean_q8 i32, ac_rms_q8, fund_rms_q8, resid_rms_q8, thdn_ppm, thdn_ppm_max,
 # ac_rms_q8_min, ac_rms_q8_max, min i16, max i16, rail_hits), raw 64 x 4 i16.  Channels: L I, L V, R I, R V.
 # Pass lines (SENSE_CAPTURE_STAGE0.md section 4, stated before the run):
 #   1a  : FACTS PLATFORM set, start OK, rate 48000 +-0.5 %, ADMAC errors 0, no short chunk, no rail hit, |mean| <= 20 LSB.
@@ -720,7 +720,7 @@ $sn = $p.SpkSenseRcpt
 $snSt = InstState $sn
 $snVerdict = 'NO DATA'
 if ($sn -and $snSt -ne 'CURRENT') { 'SpkSenseRcpt ' + (InstText $sn) + ' - not judged' }
-if ($sn -and $sn.Length -ge 1008 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 1) {
+if ($sn -and $sn.Length -ge 1020 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 1) {
     $h = 0..11 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 4 * $_) }
     $facts = $h[9]
     $rate = if ($h[10] -gt 0 -and $h[3] -ge 2) { ($h[3] - 1) * $h[2] * 1e6 / $h[10] } else { 0 }
@@ -731,13 +731,37 @@ if ($sn -and $sn.Length -ge 1008 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
     '  start status 0: ' + (SnMark ($h[6] -eq 0))
     '  rate ' + [math]::Round($rate, 1) + ' frames/s (48000 +-0.5 %): ' + (SnMark ([math]::Abs($rate - 48000) -le 240))
     '  ADMAC errors 0 and no short chunk: ' + (SnMark ($h[8] -eq 0 -and $h[4] -eq 0))
+    $snW = @()
     for ($pt = 0; $pt -lt 3; $pt++) {
-        $w = 0..23 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 48 + 96 * $pt + 4 * $_) }
-        '  regs ' + @('BEFORE', 'STARTED', 'STOP')[$pt] + ': ' + ((0..23 | ForEach-Object { $SnRegs[$_] + '=' + $(if ($w[$_] -eq 0xffffffffL) { '--' } else { H8 $w[$_] }) }) -join ' ')
+        $ok = [int64][BitConverter]::ToUInt32($sn, 48 + 4 * $pt)
+        $w = 0..23 | ForEach-Object { if (($ok -shr $_) -band 1) { [int64][BitConverter]::ToUInt32($sn, 60 + 96 * $pt + 4 * $_) } else { $null } }
+        $snW += ,$w
+        '  regs ' + @('BEFORE', 'STARTED', 'STOP')[$pt] + ' readOk=' + (H8 $ok) + ': ' + ((0..23 | ForEach-Object { $SnRegs[$_] + '=' + $(if ($null -eq $w[$_]) { '--' } else { H8 $w[$_] }) }) -join ' ')
     }
+    # Expected at STARTED: @(id, mask, value), each a subset of what the sense plans wrote (pinned by
+    # test_sense_decoder_table_pinned_to_the_c_plans).  ADAPTER bit 30 is read-only (EXP2772); CHAN_CTL bits 16/18
+    # are status while running; RXB_STATUS: EN set, RST clear.
+    $SnExp = @(
+        @(1, 0xffffffffL, 0x100), @(2, 0x1, 0x1), @(3, 0xffffffffL, 0x7), @(4, 0xffffffffL, 0x7f), @(5, 0xffffffffL, 0x7f),
+        @(6, 0x400, 0x0), @(7, 0xffffffffL, 0x1), @(8, 0x3, 0x1), @(9, 0xffffffffL, 0x3), @(10, 0x7f5ff, 0x3b04f),
+        @(11, 0xffffffffL, 0x1), @(12, 0xffffffffL, 0xffffffffL), @(13, 0xffffffffL, 0xfffffff0L), @(17, 0xbfffffffL, 0x405050),
+        @(18, 0x1, 0x0), @(19, 0xffffffffL, 0x8000800), @(20, 0xff, 0x21), @(21, 0xffffffffL, 0x600030), @(22, 0x41, 0x41)
+    ) # end SnExp
+    $st = $snW[1]
+    foreach ($e in $SnExp) {
+        $v = $st[$e[0]]
+        '  STARTED ' + $SnRegs[$e[0]].PadRight(17) + ' read=' + $(if ($null -eq $v) { '--' } else { H8 $v }) + ' & ' + (H8 $e[1]) +
+            ' = ' + (H8 $e[2]) + ': ' + (SnMark ($null -ne $v -and (($v -band $e[1]) -eq $e[2])))
+    }
+    '  STARTED RX SRAM >= 0x1000 (block 1): ' + (SnMark ($null -ne $st[23] -and $st[23] -ge 0x1000))
+    $hpSame = $true
+    foreach ($i in 14, 15, 16) {
+        if ($null -eq $snW[0][$i] -or $null -eq $snW[1][$i] -or $snW[0][$i] -ne $snW[1][$i] -or ($null -ne $snW[2][$i] -and $snW[2][$i] -ne $snW[1][$i])) { $hpSame = $false }
+    }
+    '  HP port registers unchanged (BEFORE = STARTED = STOP): ' + (SnMark $hpSame)
     $ch = @()
     for ($c = 0; $c -lt 4; $c++) {
-        $o = 336 + 40 * $c
+        $o = 348 + 40 * $c
         $ch += [pscustomobject]@{
             Mean = [BitConverter]::ToInt32($sn, $o) / 256.0; Ac = [BitConverter]::ToUInt32($sn, $o + 4) / 256.0
             Fund = [BitConverter]::ToUInt32($sn, $o + 8) / 256.0; Resid = [BitConverter]::ToUInt32($sn, $o + 12) / 256.0
@@ -777,7 +801,7 @@ if ($sn -and $sn.Length -ge 1008 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
         $lr = if ($ch[1].Fund -gt 0 -and $ch[3].Fund -gt 0) { 20 * [math]::Log10($ch[1].Fund / $ch[3].Fund) } else { 99 }
         '  L/R V within 1 dB (' + [math]::Round($lr, 2) + ' dB): ' + (SnMark ([math]::Abs($lr) -le 1))
     }
-    '  raw frames (L I, L V, R I, R V) 0..7: ' + ((0..7 | ForEach-Object { $f = $_; '[' + ((0..3 | ForEach-Object { [BitConverter]::ToInt16($sn, 496 + 8 * $f + 2 * $_) }) -join ',') + ']' }) -join ' ')
+    '  raw frames (L I, L V, R I, R V) 0..7: ' + ((0..7 | ForEach-Object { $f = $_; '[' + ((0..3 | ForEach-Object { [BitConverter]::ToInt16($sn, 508 + 8 * $f + 2 * $_) }) -join ',') + ']' }) -join ' ')
     $snVerdict = if ($script:SnFail -eq 0) { 'PASS' } else { 'FAIL' }
 } elseif ($sn -and $snSt -eq 'CURRENT') { 'SpkSenseRcpt: unknown version or size ' + $sn.Length }
 elseif (-not $sn) { 'SpkSenseRcpt none' }

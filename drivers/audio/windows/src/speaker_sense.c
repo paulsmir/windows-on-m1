@@ -35,6 +35,7 @@
  */
 
 C_ASSERT(AA_SENSE_CHUNK_BYTES % 4u == 0u);
+C_ASSERT(AA_SNR_REGS <= 32u); /* read_ok bit per id */
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SenseRcpt) == AA_SNR_BYTES); /* d0-receipt-decode.ps1 SpkSenseRcpt */
 
 static volatile ULONG *SnAd(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
@@ -177,7 +178,7 @@ static ULONG SenseHpPort(PAA_DEVICE_CONTEXT Ctx, ULONG Fallback)
 /* PASSIVE, the speaker model's lock held: one read-back point (AaSnrRegAddr), only after the FACTS gate. */
 static VOID SenseReadBack(PAA_DEVICE_CONTEXT Ctx, const struct aa_link_config *L, ULONG Point)
 {
-    ULONG v[AA_SNR_REGS], i;
+    ULONG v[AA_SNR_REGS], i, ok = 0;
     ULONG hp = SenseHpPort(Ctx, L->fe_cluster);
 
     for (i = 0; i < AA_SNR_REGS; i++) {
@@ -200,10 +201,14 @@ static VOID SenseReadBack(PAA_DEVICE_CONTEXT Ctx, const struct aa_link_config *L
         if (!Ctx->Mem[role].Virtual || ((base + off) & 3u) || (SIZE_T)base + off + 4u > Ctx->Mem[role].Length)
             continue;
         v[i] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Mem[role].Virtual + base + off));
+        ok |= 1u << i;
     }
     WdfSpinLockAcquire(Ctx->StreamLock);
-    for (i = 0; i < AA_SNR_REGS && Point < AA_SNR_POINTS; i++)
-        Ctx->SenseRcpt.reg[Point][i] = v[i];
+    if (Point < AA_SNR_POINTS) {
+        for (i = 0; i < AA_SNR_REGS; i++)
+            Ctx->SenseRcpt.reg[Point][i] = v[i];
+        Ctx->SenseRcpt.read_ok[Point] = ok;
+    }
     WdfSpinLockRelease(Ctx->StreamLock);
 }
 
