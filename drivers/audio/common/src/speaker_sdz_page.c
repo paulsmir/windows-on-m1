@@ -517,6 +517,27 @@ static struct sdzp_res Renew(struct sdzp *p, uint64_t end, uint32_t lease_ms)
     }
 }
 
+struct sdzp_res SdzpCheck(struct sdzp *p)
+{
+    const uint8_t cmd = SDZP_CTRL_RENEW; /* a lease question, like a renewal */
+    uint32_t st, rs, gen;
+
+    if (!p || !p->io || !p->attached || p->hard || !p->granted)
+        return Res(SDZP_OK, SDZP_R_NONE, NO_STATE, 0); /* nothing held here: the caller's verdict stands */
+    st = Rd(p, SDZP_REG_STATUS);
+    if (Lost(p, st))
+        return Res(SDZP_OK, SDZP_R_NONE, NO_STATE, 0); /* unknown: not evidence of a revoke */
+    if ((st & 0xfu) == SDZP_GRANTED) {
+        gen = Rd(p, SDZP_REG_GENERATION);
+        if (!Lost(p, gen) && gen == p->generation)
+            return Res(SDZP_OK, SDZP_R_NONE, SDZP_GRANTED, 0);
+        return Res(SDZP_OK, SDZP_R_NONE, NO_STATE, 0);
+    }
+    rs = Rd(p, SDZP_REG_REASONS);
+    /* m1n1 holds SDZ low (REVOKED, or LOW after its own drop): as a revoked renewal - DROP, pace, retry */
+    return Refused(p, cmd, (uint8_t)(st & 0xfu), Lost(p, rs) ? (uint8_t)((st >> 4) & 0xfu) : PageReason(rs << 24));
+}
+
 struct sdzp_res SdzpReleaseBy(struct sdzp *p, uint64_t end)
 {
     return Release(p, end, 0);

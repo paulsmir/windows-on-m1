@@ -337,10 +337,33 @@ uint64_t SsLeaseEnd(const struct ss_ctx *ss, struct aa_spk_act a)
     return ss->time_base + units * SS_TICK_TICKS;
 }
 
+/* F2: an amp transfer failed.  When m1n1 revoked the grant meanwhile (QUIESCE, LINK_OFF, expiry...), the
+ * NAK came from unpowered amps: the model loses SDZ and asks again after the pacing - no fault.  1 = so. */
+static int AmpNakIsRevoke(struct ss_ctx *ss, uint64_t now)
+{
+    struct sdzp_res r;
+    struct aa_spk_ev lost = Ev(AA_SE_SDZ_LOST, 0);
+
+    if (!ss->model.sdz)
+        return 0;
+    r = SdzpCheck(&ss->page);
+    if (r.cls == SDZP_OK || !r.low)
+        return 0;
+    ss->sdz_renew = r; /* the receipt's view of the last lease question */
+    (void)AaSpkEvent(&ss->model, &lost);
+    SpPlayback(&ss->prot, 0, now);
+    ss->active_seq_valid = 0;
+    return 1;
+}
+
 void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, uint32_t sense_seq)
 {
+    int revoked = 0;
+
     if (!ss)
         return;
+    if (!ok && (a.kind == AA_SA_AMP_DVC || a.kind == AA_SA_AMP_ACTIVE || a.kind == AA_SA_AMP_SHUTDOWN))
+        revoked = AmpNakIsRevoke(ss, now);
     switch (a.kind) {
     case AA_SA_SENSE_START:
         if (ok)
@@ -376,7 +399,7 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
     case AA_SA_AMP_DVC:
         if (ok)
             ss->held_dvc = ss->planned_dvc;
-        else
+        else if (!revoked)
             SpAmpFault(&ss->prot); /* an amp that cannot be written is not controlled */
         break;
     case AA_SA_FSM_UNPREPARE:

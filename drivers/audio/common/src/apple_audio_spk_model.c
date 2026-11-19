@@ -65,13 +65,21 @@ static int WantSense(const struct aa_spk_model *m)
     return InPower(m) && Healthy(m) && WantLinkUp(m) && !m->sense_failed;
 }
 
+/* F2 (first-sound review): SDZ only while the stream is meant to stream.  m1n1 revokes a grant whose
+ * speaker link stops (LINK_OFF, checked every 10 ms), so a paused stream gives its grant back itself:
+ * amps shut down, SDZ low, then the data stops; Run asks for a fresh grant before the data starts. */
+static int WantStream(const struct aa_spk_model *m)
+{
+    return AaFsmDesired(&m->fsm) == AA_HW_STREAMING;
+}
+
 static int WantSdz(const struct aa_spk_model *m)
 {
 #if AA_SPK_CEILING_ONLY
     /* D11: at or below S no sense data is needed; a failed or absent sense start does not block. */
-    return InPower(m) && Healthy(m) && WantLinkUp(m) && !m->sdz_denied;
+    return InPower(m) && Healthy(m) && WantLinkUp(m) && WantStream(m) && !m->sdz_denied;
 #else
-    return WantSense(m) && m->sense && !m->sdz_denied;
+    return WantSense(m) && m->sense && WantStream(m) && !m->sdz_denied;
 #endif
 }
 
@@ -537,6 +545,8 @@ void AaSpkDone(struct aa_spk_model *m, struct aa_spk_act a, int ok)
         m->renew_due = 0;
         break;
     case AA_SA_AMP_DVC:
+        if (!ok && !m->sdz)
+            break; /* F2: SDZ was lost meanwhile (the supervisor learnt it first): the amps are unpowered */
         if (!ok) {
             Fault(m); /* an amp that cannot be written is not controlled: SDZ low next */
             m->i2c_failed = 1;
@@ -546,6 +556,8 @@ void AaSpkDone(struct aa_spk_model *m, struct aa_spk_act a, int ok)
         m->dvc_dirty = 0;
         break;
     case AA_SA_AMP_ACTIVE:
+        if (!ok && !m->sdz)
+            break; /* F2: a NAK from amps m1n1 unpowered: ask again, no fault */
         if (!ok) {
             Fault(m);
             m->i2c_failed = 1;
@@ -555,6 +567,8 @@ void AaSpkDone(struct aa_spk_model *m, struct aa_spk_act a, int ok)
         m->fresh = 0; /* only a block captured from now on opens the volume */
         break;
     case AA_SA_AMP_SHUTDOWN:
+        if (!ok && !m->sdz)
+            break; /* F2: unpowered amps are shut down */
         if (!ok) {
             Fault(m); /* still ACTIVE as far as anyone knows: SDZ low next */
             m->i2c_failed = 1;

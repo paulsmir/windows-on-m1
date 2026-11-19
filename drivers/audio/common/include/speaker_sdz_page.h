@@ -244,6 +244,11 @@ void SdzpDetach(struct sdzp *p);
  * once: DROP, REVOKE with SDZP_L_LATE (RETRY pacing as for a revoke).
  */
 struct sdzp_res SdzpReleaseBy(struct sdzp *p, uint64_t end);
+/* F2 (first-sound review): after an amp transfer failed, is the grant still held?  Reads STATUS (and
+ * GENERATION): OK when GRANTED with our generation, or when nothing can be concluded (no grant held here,
+ * a dropped read); otherwise m1n1 revoked it - handled as a refused renewal (DROP, pacing, the short-grant
+ * count) and returned with r.low = 1, so the caller treats the NAK as "SDZ lost, ask again". */
+struct sdzp_res SdzpCheck(struct sdzp *p);
 struct sdzp_res SdzpRenewBy(struct sdzp *p, uint64_t end);
 /* The same with a fixed length (B3, the L7 probe): end = t0 + lease_ms, with the same late check. */
 struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms);

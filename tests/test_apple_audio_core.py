@@ -121,10 +121,12 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_spk_loop_test: ok", out.stdout)
             # seven runs (six on the proposed page + the legacy page); every run opens, rewrites on limit
-            # moves (finding 1), faults and gets revoked; the legacy CTRL=1 renew must show violations (N1)
+            # moves (finding 1), faults and gets revoked; the legacy CTRL=1 renew re-grants late (N1)
             self.assertEqual(len(re.findall(r"opens [1-9]\d* limit-rewrites [1-9]\d* faults [1-9]\d* revokes [1-9]",
                                             out.stdout)), 7)
-            self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* invariant violations")
+            # since F2 (SDZ only while streaming) the legacy late re-grant never reaches ACTIVE: re-grants occur,
+            # no invariant breaks (before F2 line 139 caught ACTIVE on reset defaults)
+            self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* late re-grants, 0 invariant violations")
 
     def test_speaker_stream(self):
         # Track B (P3 TX part, D9/D11): the third RT direction's IOVA slots (headphone IOVAs unchanged),

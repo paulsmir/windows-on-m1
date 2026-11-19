@@ -409,12 +409,12 @@ static void CeilingSequences(void)
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
     CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0);
     n = Drain(&m, 1u << 1, log); /* SENSE_START fails */
-    CHECK(n == 4 && log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_SENSE_START &&
-          log[2].kind == AA_SA_SDZ_RELEASE && log[3].kind == AA_SA_AMP_DVC && log[3].arg == 0);
+    CHECK(n == 2 && log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_SENSE_START && !m.sdz); /* F2 */
     CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
     n = Drain(&m, 0, log);
-    CHECK(n == 3 && log[0].kind == AA_SA_FSM_START && log[1].kind == AA_SA_AMP_ACTIVE &&
-          log[2].kind == AA_SA_AMP_DVC && log[2].arg == 2);
+    CHECK(n == 5 && log[0].kind == AA_SA_SDZ_RELEASE && log[1].kind == AA_SA_AMP_DVC && log[1].arg == 0 &&
+          log[2].kind == AA_SA_FSM_START && log[3].kind == AA_SA_AMP_ACTIVE && log[4].kind == AA_SA_AMP_DVC &&
+          log[4].arg == 2);
     CHECK(m.dvc == AA_DVC_CEIL && m.amp == AA_AMP_ACTIVE && !m.sense && AaSpkSafe(&m));
     CHECK(m.lease == AA_SPK_LEASE_UNITS); /* the floor lease: the dead-man for a hung guest */
     /* A user level change rewrites the held value (still under the ceiling: the gate clamps it). */
@@ -435,8 +435,9 @@ static void CeilingSequences(void)
     CHECK(m.dvc == AA_DVC_CEIL);
     CHECK(Ev(&m, AA_SE_PAUSE, 0) == 0);
     n = Drain(&m, 0, log);
-    CHECK(n >= 3 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0 && log[1].kind == AA_SA_AMP_SHUTDOWN &&
-          m.dvc == AA_DVC_FLOOR && m.amp != AA_AMP_ACTIVE && m.fsm.hw == AA_HW_PREPARED);
+    CHECK(n >= 4 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 0 && log[1].kind == AA_SA_AMP_SHUTDOWN &&
+          log[2].kind == AA_SA_SDZ_LOW && log[3].kind == AA_SA_FSM_STOP && !m.sdz && m.amp != AA_AMP_ACTIVE &&
+          m.fsm.hw == AA_HW_PREPARED); /* F2: the grant goes back before the link stops */
     /* A protection fault: SDZ low first, whatever the volume. */
     CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
     (void)Drain(&m, 0, NULL);
@@ -531,9 +532,10 @@ static void NamedSequences(void)
     AaSpkInit(&m);
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
     CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0);
-    n = Drain(&m, 1u << 2, log);
-    CHECK(log[2].kind == AA_SA_SDZ_RELEASE && !m.sdz && m.sdz_denied && n == 3);
-    CHECK(Ev(&m, AA_SE_RUN, 0) == 0 && Drain(&m, 0, log) == 1 && log[0].kind == AA_SA_FSM_START && !m.sdz);
+    CHECK(Drain(&m, 0, log) == 2 && !m.sdz); /* link and sense: no SDZ before Run (F2) */
+    CHECK(Ev(&m, AA_SE_RUN, 0) == 0);
+    n = Drain(&m, 1u, log);
+    CHECK(n == 2 && log[0].kind == AA_SA_SDZ_RELEASE && log[1].kind == AA_SA_FSM_START && !m.sdz && m.sdz_denied);
     /* A renewal refused: no new lease, SDZ dropped by the driver at once. */
     Open(&m, log);
     CHECK(Ev(&m, AA_SE_TICK, 0) == 0);

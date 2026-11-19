@@ -1016,6 +1016,7 @@ static void TestSupervisor(void)
     CHECK(SsSdzRetryEvent(&ss).kind == SS_NO_EVENT);
     mark = f.n;
     Reprepare(&ss, f.now);
+    Submit(&ss, AA_SE_RUN, f.now); /* F2: the RELEASE is asked at Run */
     CHECK(f.n == mark && !ss.model.sdz && ss.sdz_release.reason == SDZP_L_LATCHED);
 
     /* REVOKE class between renews: the model loses SDZ at once (no amp write to unpowered amps),
@@ -1090,7 +1091,8 @@ static void TestVolumeWrittenOnTransfer(void)
     Submit(&ss, AA_SE_D0_ENTRY, f.now);
     Submit(&ss, AA_SE_POST_IRQ, f.now);
     Submit(&ss, AA_SE_CREATE, f.now);
-    ev.kind = AA_SE_PREPARE;
+    Submit(&ss, AA_SE_PREPARE, f.now);
+    ev.kind = AA_SE_RUN; /* F2: SDZ and the bring-up at Run */
     ev.arg = 0;
     CHECK(AaSpkEvent(&ss.model, &ev) == 0);
     n = Drain(&ss, f.now, log, NULL);
@@ -1107,7 +1109,8 @@ static void TestVolumeWrittenOnTransfer(void)
         CHECK(dvc && low > dvc && !active);
     }
     CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
-    Submit(&ss, AA_SE_RUN, f.now);
+    Tick(&ss);
+    (void)Drain(&ss, f.now, NULL, NULL);
     CHECK(ss.model.amp != AA_AMP_ACTIVE && g_bus.reg[1][TAS2770_REG_PWR_CTRL] != TAS2770_PWR_CTRL_ACTIVE);
 
     /* open, then the user lowers the level: the lowering write is not acknowledged -> DROP */
@@ -1530,7 +1533,7 @@ static void TestPauseRunCycles(void)
     Up(&ss, &f, 0);
     CHECK(ss.model.sdz && ss.model.amp == AA_AMP_ACTIVE);
     for (c = 0; c < 2u * SDZP_CYCLE_CAP; c++) {
-        Step(&ss, &f, 200, AA_SE_PAUSE);
+        Step(&ss, &f, 150, AA_SE_PAUSE); /* within the lease: no timer in this test */
         CHECK(!ss.model.sdz && f.state == SDZP_LOW && !ss.model.fault && ss.model.fsm.hw == AA_HW_PREPARED);
         Step(&ss, &f, 20, AA_SE_RUN);
         CHECK(ss.model.sdz && f.state == SDZP_GRANTED && ss.model.amp == AA_AMP_ACTIVE && !ss.model.fault);
@@ -1538,7 +1541,7 @@ static void TestPauseRunCycles(void)
     CHECK(!ss.page.hard && ss.page.short_grants == 0u && ss.page.revokes == 0u &&
           ss.page.grants == 2u * SDZP_CYCLE_CAP + 1u);
     /* Run inside the low time: deferred, then the retry */
-    Step(&ss, &f, 200, AA_SE_PAUSE);
+    Step(&ss, &f, 150, AA_SE_PAUSE);
     Step(&ss, &f, 2, AA_SE_RUN);
     CHECK(!ss.model.sdz && ss.model.sdz_denied && !ss.page.hard && ss.page.retry_pending);
     f.now = ss.page.retry_at;

@@ -454,6 +454,7 @@ static void Prepare(struct sim *s, int enabled)
     Kind(s, SS_NO_EVENT);
 }
 
+static unsigned long g_late_renews; /* accumulated over Run calls (the legacy control) */
 static void Run(uint64_t seed, unsigned long steps, uint32_t i2c, uint32_t grant, uint32_t drop, uint32_t slip,
                 unsigned long *opens, unsigned long *limits, int legacy)
 {
@@ -521,6 +522,7 @@ static void Run(uint64_t seed, unsigned long steps, uint32_t i2c, uint32_t grant
            "drops-failed %lu late-ticks %lu sense-stalls %lu lease-drops %lu late-renews %lu%s\n",
            (unsigned long long)seed, i2c, grant, drop, slip, s.opens, s.limits, s.faults, s.revokes, s.drops_failed,
            s.late_ticks, s.stalls, s.lease_drops, s.late_renews, legacy ? " (legacy CTRL=1 renew)" : "");
+    g_late_renews += s.late_renews;
 }
 
 int main(void)
@@ -529,16 +531,18 @@ int main(void)
     int before, legacy_violations;
 
     CHECK(g_aa_machines[0]->protection->lock_timeout_ms + SS_TICK_MS <= ASAHI_LOCK_MS); /* never looser than Asahi */
-    /* Re-review N1: with today's page design (CTRL=1 = request and renew) a renewal landing after
-     * m1n1's deadline re-grants SDZ with the amps at reset defaults; the invariants must catch it. */
+    /* Re-review N1: with the old page design (CTRL=1 = request and renew) a renewal landing after m1n1's
+     * deadline re-grants SDZ with the amps at reset defaults.  Until F2 the model kept SDZ through a pause and
+     * the next Run wrote ACTIVE to those defaults (line 139 caught it: ACTIVE without a written volume).  Since
+     * F2 every Run asks for a fresh grant and runs the init (SW_RST, floor) first, so the legacy re-grant no
+     * longer reaches ACTIVE: the late re-grants still happen here, and no invariant breaks. */
     before = g_fail;
-    g_quiet = 1;
+    g_late_renews = 0;
     Run(0x5be0cd19137e2179ull, 200000ul, 0u, 0u, 0u, 40u, &lo, &ll, 1);
     legacy_violations = g_fail - before;
-    g_fail = before;
-    g_quiet = 0;
-    printf("legacy CTRL=1 renew: %d invariant violations (expected > 0)\n", legacy_violations);
-    CHECK(legacy_violations > 0);
+    printf("legacy CTRL=1 renew: %lu late re-grants, %d invariant violations (expected 0 since F2)\n", g_late_renews,
+           legacy_violations);
+    CHECK(g_late_renews > 0ul && legacy_violations == 0);
     /* The proposed page: RENEW only while GRANTED, a late renewal is REVOKED. */
     Run(0x9e3779b97f4a7c15ull, 200000ul, 0u, 0u, 0u, 0u, &opens, &limits, 0);
     Run(0x452821e638d01377ull, 200000ul, 0u, 0u, 0u, 60u, &opens, &limits, 0); /* timer and sense unreliable only */
