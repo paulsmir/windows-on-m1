@@ -10143,7 +10143,72 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* U4 (OOM note D7, probe-only, one standalone process per code: `only U4A`
+ * etc.): the UMD's APPLE_AGX_D3D12_INJECT_LIST_ERROR makes Close report one
+ * code through pfnSetCommandListErrorCb (no memory pressure needed). The
+ * line records what the D3D12 runtime does with it: Close's HRESULT, the
+ * removal reason after Close, whether the list was executed (only after a
+ * successful Close), the removal reason after a signal and a 2 s wait, and
+ * whether the device still creates a buffer. PASS = every reading was
+ * taken (a measurement, not a verdict on the codes). Ends the process. */
+static int u4_inject(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, const char *name,
+                     const char *code) {
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    ID3D12Resource *after = NULL;
+    HRESULT close_hr = E_FAIL, removed_close = E_FAIL, removed_exec = E_FAIL, create_after = E_FAIL;
+    int executed = 0, reached = 0;
+    if (!SetEnvironmentVariableA("APPLE_AGX_D3D12_INJECT_LIST_ERROR", code)) {
+        printf("AGX_D3D12_%s: FAIL set-env\n", name);
+        return 1;
+    }
+    HRESULT hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     &IID_ID3D12CommandAllocator, (void **)&allocator);
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+                                            &IID_ID3D12GraphicsCommandList, (void **)&list);
+    if (FAILED(hr)) {
+        printf("AGX_D3D12_%s: FAIL list hr=0x%08lx\n", name, (unsigned long)hr);
+        return 1;
+    }
+    close_hr = ID3D12GraphicsCommandList_Close(list);
+    removed_close = ID3D12Device_GetDeviceRemovedReason(device);
+    if (SUCCEEDED(close_hr)) {
+        ID3D12CommandList *lists[1] = {(ID3D12CommandList *)list};
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+        executed = 1;
+    }
+    if (SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 1))) {
+        HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (event && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, event)))
+            reached = WaitForSingleObject(event, 2000) == WAIT_OBJECT_0;
+        if (event) CloseHandle(event);
+    }
+    removed_exec = ID3D12Device_GetDeviceRemovedReason(device);
+    after = committed_buffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    create_after = after ? S_OK : ID3D12Device_GetDeviceRemovedReason(device);
+    printf("AGX_D3D12_%s: PASS code=0x%s close=0x%08lx removed_after_close=0x%08lx executed=%d fence_reached=%d "
+           "removed_after_execute=0x%08lx create_after=0x%08lx\n",
+           name, code, (unsigned long)close_hr, (unsigned long)removed_close, executed, reached,
+           (unsigned long)removed_exec, (unsigned long)create_after);
+    fflush(stdout);
+    /* the device may be removed: no COM teardown (as the Q3 steps) */
+    TerminateProcess(GetCurrentProcess(), 0u);
+    return 0;
+}
+static int step_u4a(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) {
+    (void)b; return u4_inject(d, q, f, "U4A", "80070057"); /* E_INVALIDARG */
+}
+static int step_u4b(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) {
+    (void)b; return u4_inject(d, q, f, "U4B", "80004001"); /* E_NOTIMPL */
+}
+static int step_u4c(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) {
+    (void)b; return u4_inject(d, q, f, "U4C", "8007000e"); /* E_OUTOFMEMORY */
+}
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    {"U4A", step_u4a},
+    {"U4B", step_u4b},
+    {"U4C", step_u4c},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},

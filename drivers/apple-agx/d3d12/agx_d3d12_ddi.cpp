@@ -4243,9 +4243,32 @@ static VOID APIENTRY DestroyCommandList(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST 
     list->command = nullptr;
     list->capacity = list->commands = 0;
 }
+/* U4 (OOM note, probe-only): APPLE_AGX_D3D12_INJECT_LIST_ERROR = 80070057
+ * (E_INVALIDARG), 80004001 (E_NOTIMPL) or 8007000e (E_OUTOFMEMORY) makes
+ * every Close report that code through pfnSetCommandListErrorCb, so the
+ * probe can read what the runtime does with each (Close result, removal
+ * reason) without memory pressure. Read once per process; any other value,
+ * or the variable absent (production), injects nothing. */
+static void ListError(AgxD3d12CommandList *list, HRESULT error);
+static HRESULT InjectedListError() {
+    static const HRESULT code = [] {
+        char text[16] = {};
+        const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_INJECT_LIST_ERROR", text, sizeof(text));
+        if (n == 0u || n >= sizeof(text)) return S_OK;
+        const HRESULT value = static_cast<HRESULT>(strtoul(text, nullptr, 16));
+        return value == E_INVALIDARG || value == E_NOTIMPL || value == E_OUTOFMEMORY ? value : S_OK;
+    }();
+    return code;
+}
 static VOID APIENTRY CloseCommandList(D3D12DDI_HCOMMANDLIST handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
-    if (list) list->closed = 1;
+    if (!list) return;
+    if (const HRESULT injected = InjectedListError()) {
+        const UINT receipt[] = {static_cast<UINT>(injected)};
+        AdmissionUmdDiagnostic("measure-d3d12-inject-list-error", injected, receipt, 1);
+        ListError(list, injected);
+    }
+    list->closed = 1;
 }
 static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12DDIARG_RESETCOMMANDLIST *) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
