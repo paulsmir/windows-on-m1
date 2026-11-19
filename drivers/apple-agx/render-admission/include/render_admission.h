@@ -1395,8 +1395,21 @@ typedef struct _ADMISSION_CONTEXT {
     ULONG FailedFlips;
     ULONGLONG PendingOffset;  /* pool offset of the queued flip (retry) */
     ULONG Retries;            /* of the queued flip after IRQ_ERROR */
+    ADMISSION_DISPLAY_VSYNC Vsync; /* finding 6: grid from the last latch */
   } DisplayInstance[ADMISSION_DISPLAY_TARGETS_MAX];
   volatile LONG DisplayHotplugPending;
+  /* Review finding 6: one software vsync timer per external target, kept
+   * outside DisplayInstance (which a reset zeroes).  DisplayVsyncLock
+   * orders arming against the timer DPC, as the panel's TimerLock. */
+  KTIMER DisplayVsyncTimer[ADMISSION_DISPLAY_TARGETS_MAX];
+  KDPC DisplayVsyncDpc[ADMISSION_DISPLAY_TARGETS_MAX];
+  BOOLEAN DisplayVsyncArmed[ADMISSION_DISPLAY_TARGETS_MAX];
+  ULONGLONG DisplayVsyncDeadline[ADMISSION_DISPLAY_TARGETS_MAX];
+  BOOLEAN DisplayVsyncDeadlineValid[ADMISSION_DISPLAY_TARGETS_MAX];
+  KSPIN_LOCK DisplayVsyncLock;
+  BOOLEAN DisplayVsyncInitialized;
+  volatile LONG DisplayVsyncEnabled;  /* ControlInterrupt(CRTC_VSYNC) */
+  volatile LONG DisplayVsyncStopping; /* quiesce: no arming, no notify */
 #endif
 } ADMISSION_CONTEXT;
 
@@ -2788,6 +2801,8 @@ BOOLEAN AdmissionDisplayExternalCheckPlanes(
     _In_ UINT PanelCapacity, _Out_ UINT *PanelCount, _Out_ BOOLEAN *ExternalOk,
     _Out_ UINT *FailingPlane);
 VOID AdmissionDisplayInstancesQuiesce(_In_ ADMISSION_CONTEXT *Context);
+/* review finding 6: ControlInterrupt(CRTC_VSYNC) for the external targets */
+VOID AdmissionDisplayInstancesVsyncControl(_In_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Enable);
 #endif
 /* TBX-S2a review finding 4: quiesce (interrupts connected) then unmap
  * (after the interrupt is disconnected). */

@@ -432,3 +432,66 @@ unsigned int AdmissionDisplayExternalPlaneOk(const ADMISSION_DISPLAY_TARGETS *Ta
          SrcHeight == t->Mode.Height && DstWidth == t->Mode.Width &&
          DstHeight == t->Mode.Height;
 }
+
+/* Review finding 6.  One period lasts 1e10 / RefreshMilliHz units of 100 ns.
+ * Products are split so nothing overflows for any 64-bit time. */
+#define ADMISSION_VSYNC_SCALE 10000000000ull /* 100 ns units per second x 1000 */
+#define ADMISSION_VSYNC_MIN_MHZ 1000u
+#define ADMISSION_VSYNC_MAX_MHZ 1000000u
+#define ADMISSION_VSYNC_U64_MAX 0xffffffffffffffffull
+
+static unsigned int VsyncRateOk(const ADMISSION_DISPLAY_VSYNC *Vsync) {
+  return Vsync->RefreshMilliHz >= ADMISSION_VSYNC_MIN_MHZ &&
+         Vsync->RefreshMilliHz <= ADMISSION_VSYNC_MAX_MHZ;
+}
+
+void AdmissionDisplayVsyncStart(ADMISSION_DISPLAY_VSYNC *Vsync, unsigned int RefreshMilliHz) {
+  Vsync->Phase100ns = 0ull;
+  Vsync->LastPeriod = 0ull;
+  Vsync->RefreshMilliHz = RefreshMilliHz;
+  Vsync->Valid = 0u;
+}
+
+void AdmissionDisplayVsyncLatch(ADMISSION_DISPLAY_VSYNC *Vsync, unsigned long long Now100ns) {
+  Vsync->Phase100ns = Now100ns;
+  Vsync->LastPeriod = 0ull;
+  Vsync->Valid = VsyncRateOk(Vsync);
+}
+
+unsigned int AdmissionDisplayVsyncAdvance(ADMISSION_DISPLAY_VSYNC *Vsync,
+                                          unsigned long long Now100ns) {
+  unsigned long long elapsed, period, rate;
+
+  if (!Vsync->Valid || !VsyncRateOk(Vsync) || Now100ns < Vsync->Phase100ns)
+    return 0u;
+  rate = Vsync->RefreshMilliHz;
+  elapsed = Now100ns - Vsync->Phase100ns;
+  period = (elapsed / ADMISSION_VSYNC_SCALE) * rate +
+           ((elapsed % ADMISSION_VSYNC_SCALE) * rate) / ADMISSION_VSYNC_SCALE;
+  if (period <= Vsync->LastPeriod)
+    return 0u;
+  Vsync->LastPeriod = period;
+  return 1u;
+}
+
+unsigned int AdmissionDisplayVsyncDeadline(const ADMISSION_DISPLAY_VSYNC *Vsync,
+                                           unsigned long long *Deadline100ns) {
+  unsigned long long n, rate, delta, fraction;
+
+  if (!Vsync->Valid || !VsyncRateOk(Vsync) || Vsync->LastPeriod == ADMISSION_VSYNC_U64_MAX)
+    return 0u;
+  rate = Vsync->RefreshMilliHz;
+  n = Vsync->LastPeriod + 1ull;
+  /* ceil(n * SCALE / rate) = (n / rate) * SCALE + ceil((n % rate) * SCALE / rate) */
+  if (n / rate > ADMISSION_VSYNC_U64_MAX / ADMISSION_VSYNC_SCALE)
+    return 0u;
+  delta = (n / rate) * ADMISSION_VSYNC_SCALE;
+  fraction = ((n % rate) * ADMISSION_VSYNC_SCALE + rate - 1ull) / rate;
+  if (fraction > ADMISSION_VSYNC_U64_MAX - delta)
+    return 0u;
+  delta += fraction;
+  if (delta > ADMISSION_VSYNC_U64_MAX - Vsync->Phase100ns)
+    return 0u;
+  *Deadline100ns = Vsync->Phase100ns + delta;
+  return 1u;
+}

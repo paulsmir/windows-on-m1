@@ -327,6 +327,62 @@ static void TestReviewFixes(void) {
   CHECK(!AdmissionDisplayExternalPlaneOk(&t, 0u, 0u, 2560u, 1600u, 0, 0, 2560u, 1600u, 1u)); /* panel: not here */
 }
 
+/* Review finding 6: an external target that is not flipping still gets a
+ * vsync per refresh period of its committed mode.  The latch of a real flip
+ * restarts the period grid and is itself that period's vsync; a period
+ * without a latch gives exactly one software vsync; missed periods are
+ * coalesced, not replayed; nothing before the first latch or for a mode
+ * with no usable refresh. */
+static void TestVsync(void) {
+  ADMISSION_DISPLAY_VSYNC v;
+  unsigned long long d = 0ull, t0 = 1000000000ull;
+
+  AdmissionDisplayVsyncStart(&v, 60000u);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0));           /* no latch yet */
+  CHECK(!AdmissionDisplayVsyncDeadline(&v, &d));
+  AdmissionDisplayVsyncLatch(&v, t0);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0 + 1000ull)); /* same period as the latch */
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d));
+  CHECK(d == t0 + 166667ull);                             /* ceil(1e7 / 60) */
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, d - 1ull));
+  CHECK(AdmissionDisplayVsyncAdvance(&v, d));             /* one software vsync */
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, d + 10ull));    /* not twice */
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d));
+  CHECK(d == t0 + 333334ull);                             /* ceil(2e7 / 60) */
+  /* five periods late: one vsync, then the grid continues from period 7 */
+  CHECK(AdmissionDisplayVsyncAdvance(&v, t0 + 6ull * 166667ull + 5ull));
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0 + 6ull * 166667ull + 50ull));
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d));
+  CHECK(d == t0 + 1166667ull);                            /* ceil(7e7 / 60) */
+  /* a real latch restarts the grid */
+  AdmissionDisplayVsyncLatch(&v, t0 + 1100000ull);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0 + 1166667ull));
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d));
+  CHECK(d == t0 + 1100000ull + 166667ull);
+  /* 59.973 Hz (the bench monitor): period 166741.7 -> deadlines round up,
+   * period n from the latch, not n times a rounded period */
+  AdmissionDisplayVsyncStart(&v, 59973u);
+  AdmissionDisplayVsyncLatch(&v, 0ull);
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d) && d == 166742ull);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, 166741ull));
+  CHECK(AdmissionDisplayVsyncAdvance(&v, 166742ull));
+  CHECK(AdmissionDisplayVsyncDeadline(&v, &d) && d == 333484ull);
+  /* a time before the phase (clock read on another CPU) is not a period */
+  AdmissionDisplayVsyncLatch(&v, t0);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0 - 1ull));
+  /* a late timeline (about 58 000 years of 100 ns) still advances */
+  AdmissionDisplayVsyncLatch(&v, 0ull);
+  CHECK(AdmissionDisplayVsyncAdvance(&v, 0xfffffffffff00000ull));
+  /* no usable refresh: never a software vsync */
+  AdmissionDisplayVsyncStart(&v, 0u);
+  AdmissionDisplayVsyncLatch(&v, t0);
+  CHECK(!AdmissionDisplayVsyncAdvance(&v, t0 + 100000000ull));
+  CHECK(!AdmissionDisplayVsyncDeadline(&v, &d));
+  AdmissionDisplayVsyncStart(&v, 1000001u); /* above 1000 Hz */
+  AdmissionDisplayVsyncLatch(&v, t0);
+  CHECK(!AdmissionDisplayVsyncDeadline(&v, &d));
+}
+
 int main(void) {
   TestDefaultIsToday();
   TestEdid();
@@ -337,6 +393,7 @@ int main(void) {
   TestTopology();
   TestExternalPath();
   TestReviewFixes();
+  TestVsync();
   if (Failures) {
     fprintf(stderr, "display_targets_test: %u failures\n", Failures);
     return 1;
