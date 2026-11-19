@@ -164,6 +164,9 @@ static int Apply(struct sim *s, const struct aa_plan *p, int i2c_fail)
 
     bus.ctx = s;
     g_bus_left = i2c_fail ? (long)Rnd(p->count + 1u) : 1000L;
+    /* the simulated m1n1 stands in for the guard page: the grant is the sim's SDZ (F-A2) */
+    s->ss.page.attached = 1;
+    s->ss.page.granted = (uint8_t)(s->sdz ? 1u : 0u);
     r = SsAmpExecute(&s->ss, &bus, p);
     CHECK(r != SS_AMP_REFUSED && s->ss.gate.clamped == clamped);
     g_gated++;

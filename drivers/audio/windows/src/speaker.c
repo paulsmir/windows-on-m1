@@ -93,12 +93,22 @@ static NTSTATUS SdzRequest(PAA_DEVICE_CONTEXT Ctx, ULONG Ctrl, ULONG LeaseMs)
  * I2C3.  Writes are exactly [reg, value]; reads one byte; every failure of the common sequence
  * (timeout, NAK, arbitration loss, jam, RX empty) is a failed transfer.
  */
+/* I2cLock held.  F-A2: no amp controller is touched without m1n1's grant (SsAmpBusPowered: a grant is
+ * given only after m1n1's amp-bus power action ran cleanly), for either role; I2C1 is brought up here,
+ * lazily, at the first transfer of each D0 period (AmpI2cCtl is cleared after D0 exit). */
 static BOOLEAN AmpRoleOk(PAA_DEVICE_CONTEXT Ctx, ULONG Role)
 {
+    if (!SsAmpBusPowered(&Ctx->Spk))
+        return FALSE;
     if (Role == AA_MMIO_CODEC_I2C)
         return Ctx->Mem[AA_MMIO_CODEC_I2C].Virtual && Ctx->I2cCtl ? TRUE : FALSE;
-    if (Role == AA_MMIO_AMP_I2C)
-        return Ctx->Mem[AA_MMIO_AMP_I2C].Virtual && Ctx->AmpI2cCtl ? TRUE : FALSE;
+    if (Role == AA_MMIO_AMP_I2C) {
+        if (!Ctx->Mem[AA_MMIO_AMP_I2C].Virtual)
+            return FALSE;
+        if (!Ctx->AmpI2cCtl)
+            (VOID)AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl); /* the codec's sequence; 0 on failure */
+        return Ctx->AmpI2cCtl ? TRUE : FALSE;
+    }
     return FALSE;
 }
 
@@ -112,12 +122,13 @@ static int AmpBusWrite(void *C, uint32_t Amp, uint32_t Reg, uint32_t Value)
     if (!Ctx->Machine || Amp >= Ctx->Machine->amps.count || Amp >= AA_MAX_AMPS || Reg > 0xffu || Value > 0xffu)
         return -1;
     l = &Ctx->Machine->amps.link[Amp];
-    if (!AmpRoleOk(Ctx, l->i2c_role))
-        return -1;
     buf[0] = (UCHAR)Reg;
     buf[1] = (UCHAR)Value;
     WdfWaitLockAcquire(Ctx->I2cLock, NULL);
-    status = AaI2cWriteOn(Ctx, l->i2c_role, l->i2c_addr, buf, 2);
+    if (!AmpRoleOk(Ctx, l->i2c_role))
+        status = STATUS_DEVICE_NOT_READY;
+    else
+        status = AaI2cWriteOn(Ctx, l->i2c_role, l->i2c_addr, buf, 2);
     WdfWaitLockRelease(Ctx->I2cLock);
     return NT_SUCCESS(status) ? 0 : -1;
 }
@@ -133,10 +144,11 @@ static int AmpBusRead(void *C, uint32_t Amp, uint32_t Reg, uint32_t *Value)
     if (!Ctx->Machine || Amp >= Ctx->Machine->amps.count || Amp >= AA_MAX_AMPS || Reg > 0xffu)
         return -1;
     l = &Ctx->Machine->amps.link[Amp];
-    if (!AmpRoleOk(Ctx, l->i2c_role))
-        return -1;
     WdfWaitLockAcquire(Ctx->I2cLock, NULL);
-    status = AaI2cReadRegOn(Ctx, l->i2c_role, l->i2c_addr, (UCHAR)Reg, &v, 1);
+    if (!AmpRoleOk(Ctx, l->i2c_role))
+        status = STATUS_DEVICE_NOT_READY;
+    else
+        status = AaI2cReadRegOn(Ctx, l->i2c_role, l->i2c_addr, (UCHAR)Reg, &v, 1);
     WdfWaitLockRelease(Ctx->I2cLock);
     *Value = v;
     return NT_SUCCESS(status) ? 0 : -1;
@@ -171,9 +183,11 @@ static const struct ss_amp_bus *AmpBus(PAA_DEVICE_CONTEXT Ctx)
 
     if (!Ctx->Machine || !Ctx->Machine->amps.count)
         return NULL;
-    for (i = 0; i < Ctx->Machine->amps.count && i < AA_MAX_AMPS; i++)
-        if (!AmpRoleOk(Ctx, Ctx->Machine->amps.link[i].i2c_role))
-            return NULL;
+    for (i = 0; i < Ctx->Machine->amps.count && i < AA_MAX_AMPS; i++) {
+        ULONG role = Ctx->Machine->amps.link[i].i2c_role;
+        if ((role != AA_MMIO_CODEC_I2C && role != AA_MMIO_AMP_I2C) || !Ctx->Mem[role].Virtual)
+            return NULL; /* a bus outside this contract: every plan fails closed */
+    }
     Ctx->SpkAmpBus.read = AmpBusRead;
     Ctx->SpkAmpBus.write = AmpBusWrite;
     Ctx->SpkAmpBus.delay_us = AmpBusDelay;
@@ -293,14 +307,9 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 
     ev.kind = Kind;
     ev.arg = 0;
-    if (Kind == AA_SE_D0_ENTRY && Ctx->Mem[AA_MMIO_AMP_I2C].Virtual) {
-        /* I2C1 (the left amp's bus): the same bring-up as the codec's I2C3, before any amp transfer */
-        WdfWaitLockAcquire(Ctx->I2cLock, NULL);
-        (VOID)AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl);
-        WdfWaitLockRelease(Ctx->I2cLock);
-    }
     if (Kind == AA_SE_D0_ENTRY && Ctx->SpkB3Armed) {
-        /* B3, once per PrepareHardware: the amp buses are up (I2C3 by D0Entry, I2C1 above) */
+        /* B3, once per PrepareHardware: I2C3 is up (D0Entry); I2C1 comes up inside the adapter after
+         * B3's granted RELEASE (F-A2) */
         Ctx->SpkB3Armed = FALSE;
         WdfWaitLockAcquire(Ctx->SpkLock, NULL);
         (VOID)SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3);
@@ -310,7 +319,7 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     SubmitLocked(Ctx, ev);
     if (Kind == AA_SE_D0_EXIT)
-        Ctx->AmpI2cCtl = 0; /* after the teardown's amp writes; brought up again at the next D0 entry */
+        Ctx->AmpI2cCtl = 0; /* after the teardown's amp writes; brought up again at the next granted transfer */
     if (Kind == AA_SE_RELEASE_HW)
         SdzpDetach(&Ctx->Spk.page); /* SDZ_LOW ran above; the mapping goes next */
     WdfWaitLockRelease(Ctx->SpkLock);

@@ -202,6 +202,11 @@ static uint64_t Wait(const struct ss_amp_bus *bus, uint32_t us)
     return t >= t0 ? t - t0 : 0;
 }
 
+int SsAmpBusPowered(const struct ss_ctx *ss)
+{
+    return ss && ss->page.attached && ss->page.granted && !ss->page.hard;
+}
+
 int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan)
 {
     struct aa_plan gated;
@@ -209,6 +214,8 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
 
     if (SsAmpGate(ss, plan, &gated))
         return SS_AMP_REFUSED;
+    if (!SsAmpBusPowered(ss))
+        return SS_AMP_IO; /* F-A2: no grant, no proof the amp buses are powered: no adapter call */
     for (i = 0; i < gated.count; i++) {
         const struct aa_op *op = &gated.ops[i];
         int r;
@@ -249,6 +256,8 @@ int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uin
     if (!ss || !value)
         return SS_AMP_REFUSED;
     *value = 0;
+    if (!SsAmpBusPowered(ss))
+        return SS_AMP_IO; /* F-A2 */
     if (AgRead(&ss->gate, amp, reg))
         return SS_AMP_REFUSED;
     if (!bus || !bus->read || bus->read(bus->ctx, amp, reg, value)) {

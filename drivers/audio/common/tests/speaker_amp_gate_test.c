@@ -149,6 +149,8 @@ static void Prepared(struct ss_ctx *ss)
     memset(ss, 0, sizeof(*ss));
     CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, 1000000u) == 0);
     CHECK(ss->amp_count == 2u && ss->gate.amp_count == 2u && ss->gate.powerup_due);
+    ss->page.attached = 1; /* a granted page: the amp buses are powered (F-A2; speaker_sdz_page_test) */
+    ss->page.granted = 1;
 }
 
 static void Powered(struct ag_gate *g)

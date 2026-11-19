@@ -103,6 +103,11 @@ struct ss_amp_bus {
  * lowering write (AMP_DVC, AMP_SHUTDOWN) latches FAULT and drops SDZ through the page next.
  */
 int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan);
+/* F-A2: the amp buses may be touched: m1n1 holds a grant for this driver on an attached page.  m1n1
+ * grants a RELEASE only after its amp-bus power action ran cleanly (D6), so a grant is the fact that
+ * the amp controllers are powered.  SsAmpExecute and SsAmpRead call no adapter function without it
+ * (SS_AMP_IO); the glue brings the amp controller up inside the adapter, after this fact. */
+int SsAmpBusPowered(const struct ss_ctx *ss);
 /* A listed amp register read (the gate's read list): SS_AMP_OK with *value, SS_AMP_REFUSED (not
  * listed, or before the power-up delay), SS_AMP_IO (no bus, failed transfer, RX empty). */
 int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value);
