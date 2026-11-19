@@ -77,6 +77,13 @@
       "sys_sha256": "0288ed82400c22e1fbb4a4fc708513b8e25b68ca92af78528f1533f084599cb1",
       "handoff": ".local/experiments/AUDIO-RCPTS-0.1.12.18",
       "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
+    },
+    "0.1.12.19": {
+      "commit": "5fb6b62beaed146681459881a7a59be70ed94e93",
+      "source_hash": "81ab4dd35582b2a8f966366fe7c3d24ff9b2ffd40c9bf8b8308eba397cd62424",
+      "sys_sha256": "4ae4ab4b523954bd3610117aa5df68966904ce6b3aee53dc8d046e4ba81a2a31",
+      "handoff": ".local/experiments/AUDIO-SENSE-0.1.12.19",
+      "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
     }
   }
 }
