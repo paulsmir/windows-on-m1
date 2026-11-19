@@ -10143,6 +10143,114 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* C87A (D3D12-C87-resolve-region.md): ResolveSubresourceRegion, AVERAGE.
+ * A 4x 64x64 RGBA8 target cleared green, a single-sampled 64x64 target
+ * cleared red; the source rectangle (8,8)-(24,24) resolves to (40,24).
+ * PASS = the 16x16 region green, every other pixel red. Signals base + 1. */
+static int step_c87a(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc = {0};
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    ID3D12Resource *src = NULL, *dst = NULL;
+    ID3D12Resource *readback = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12DescriptorHeap *rtv_heap = NULL;
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    ID3D12GraphicsCommandList1 *list1 = NULL;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_src = {0}, rtv_dst = {0};
+    D3D12_TEXTURE_COPY_LOCATION tex_loc = {0}, buf_loc = {0};
+    unsigned char *bytes = NULL;
+    unsigned bad_in = 256, bad_out = 4096 - 256;
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 64;
+    desc.Height = 64;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 4;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    HRESULT hr = readback ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource,
+                                                  (void **)&src);
+    printf("C87A 4x source hr=0x%08lx\n", (unsigned long)hr);
+    desc.SampleDesc.Count = 1;
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource,
+                                                  (void **)&dst);
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateDescriptorHeap(device, &rtv_desc, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap);
+    if (SUCCEEDED(hr)) {
+        ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv_src);
+        rtv_dst.ptr = rtv_src.ptr +
+                      ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        ID3D12Device_CreateRenderTargetView(device, src, NULL, rtv_src);
+        ID3D12Device_CreateRenderTargetView(device, dst, NULL, rtv_dst);
+        hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                 &IID_ID3D12CommandAllocator, (void **)&allocator);
+    }
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+                                            &IID_ID3D12GraphicsCommandList, (void **)&list);
+    if (SUCCEEDED(hr))
+        hr = ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList1, (void **)&list1);
+    printf("C87A targets + list1 hr=0x%08lx\n", (unsigned long)hr);
+    if (SUCCEEDED(hr)) {
+        const FLOAT green[4] = {0.0f, 1.0f, 0.0f, 1.0f}, red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        D3D12_RECT rect = {8, 8, 24, 24};
+        ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv_src, green, 0, NULL);
+        ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv_dst, red, 0, NULL);
+        transition(list, src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        transition(list, dst, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        ID3D12GraphicsCommandList1_ResolveSubresourceRegion(list1, dst, 0, 40, 24, src, 0, &rect,
+                                                            DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOLVE_MODE_AVERAGE);
+        transition(list, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tex_loc.pResource = dst;
+        tex_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        buf_loc.pResource = readback;
+        buf_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buf_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        buf_loc.PlacedFootprint.Footprint.Width = 64;
+        buf_loc.PlacedFootprint.Footprint.Height = 64;
+        buf_loc.PlacedFootprint.Footprint.Depth = 1;
+        buf_loc.PlacedFootprint.Footprint.RowPitch = 256;
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &buf_loc, 0, 0, 0, &tex_loc, NULL);
+        hr = run_list(queue, fence, list, base + 1, "C87A resolve region");
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE all = {0, 16384};
+        hr = ID3D12Resource_Map(readback, 0, &all, (void **)&bytes);
+        if (SUCCEEDED(hr) && bytes) {
+            bad_in = bad_out = 0;
+            for (unsigned y = 0; y < 64; ++y)
+                for (unsigned x = 0; x < 64; ++x) {
+                    const unsigned char *p = bytes + y * 256u + x * 4u;
+                    const int inside = x >= 40 && x < 56 && y >= 24 && y < 40;
+                    const int ok = inside ? p[0] == 0 && p[1] == 255 && p[2] == 0 && p[3] == 255
+                                          : p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255;
+                    if (!ok) { if (inside) ++bad_in; else ++bad_out; }
+                }
+            printf("C87A readback bad_in=%u bad_out=%u (40,24)=%u,%u,%u,%u (0,0)=%u,%u,%u,%u\n", bad_in, bad_out,
+                   bytes[24 * 256 + 160], bytes[24 * 256 + 161], bytes[24 * 256 + 162], bytes[24 * 256 + 163],
+                   bytes[0], bytes[1], bytes[2], bytes[3]);
+            ID3D12Resource_Unmap(readback, 0, NULL);
+        }
+    }
+    const int pass = SUCCEEDED(hr) && bad_in == 0 && bad_out == 0;
+    printf("AGX_D3D12_C87A: %s hr=0x%08lx\n", pass ? "PASS" : "FAIL", (unsigned long)hr);
+    if (list1) ID3D12GraphicsCommandList1_Release(list1);
+    if (list) ID3D12GraphicsCommandList_Release(list);
+    if (allocator) ID3D12CommandAllocator_Release(allocator);
+    if (rtv_heap) ID3D12DescriptorHeap_Release(rtv_heap);
+    if (dst) ID3D12Resource_Release(dst);
+    if (src) ID3D12Resource_Release(src);
+    if (readback) ID3D12Resource_Release(readback);
+    return !pass;
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -10174,7 +10282,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C42A", step_c42a}, {"C42B", step_c42b}, {"C42C", step_c42c}, {"C42D", step_c42d}, {"C42E", step_c42e}, {"C42F", step_c42f},
     {"C42G", step_c42g}, {"C42H", step_c42h}, {"C42J", step_c42j}, {"C42K", step_c42k}, {"C42L", step_c42l},
     {"C42M", step_c42m}, {"C42N", step_c42n}, {"C47B", c47_binding_tier2},
-    {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
+    {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}, {"C87A", step_c87a}};
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); /* EXP1368: a crash lost every buffered line */
     SetUnhandledExceptionFilter(crash_dump);
@@ -10313,6 +10421,7 @@ int main(int argc, char **argv) {
                 (void)run_isolated(adapter, "C61C", step_c61c);
                 (void)run_isolated(adapter, "C61D", step_c61d);
                 (void)run_isolated(adapter, "C62A", step_c62a);
+                (void)run_isolated(adapter, "C87A", step_c87a);
                 (void)run_isolated(adapter, "C76A", c76_shared_open);
                 (void)run_isolated(adapter, "C7A", swapchain_present);
                 (void)run_isolated(adapter, "C40A", c40_swapchain_10bit);

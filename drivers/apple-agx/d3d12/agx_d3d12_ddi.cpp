@@ -23,6 +23,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
+#include "agx_d3d12_resolve_region.h" /* C87 */
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
 #include "agx_d3d12_zero_cache_library.h"
@@ -4105,6 +4106,9 @@ struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
     DXGI_FORMAT format;
+    /* C87: ResolveSubresourceRegion (region 1) carries its boxes; a C32
+     * record leaves the zeroed slot's region 0 = the whole level */
+    UINT region, src_x, src_y, dst_x, dst_y, width, height;
 };
 /* C31: list->indirect_states[state] holds the list state and the command
  * signature at the ExecuteIndirect call */
@@ -4422,6 +4426,59 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     r.dst_layer = dst_sub / d->levels;
     r.src_layer = src_sub / s->levels;
     r.format = format;
+}
+/* C87 (D3D12-C87-resolve-region.md): ResourceResolveSubresourceRegion with
+ * D3D12_RESOLVE_MODE_AVERAGE = the C32 resolve restricted to a source
+ * rectangle placed at (dst_x, dst_y); MIN/MAX/DECOMPRESS and the sampler
+ * feedback modes are refused (receipt measure-d3d12-resolve-region names the
+ * mode). An empty rectangle records nothing. */
+static VOID APIENTRY ResolveSubresourceRegion0033(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle,
+                                                  UINT dst_sub, UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle,
+                                                  UINT src_sub, D3D12DDI_RECT *src_rect, DXGI_FORMAT format,
+                                                  D3D12DDI_RESOLVE_MODE mode) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (!list) return;
+    auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
+    auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    AGX_D3D12_RESOLVE_REGION box = {};
+    UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
+                 : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
+                 : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
+                 : list->commands >= kListCommands ? 3u : 0u;
+    if (!refusal) {
+        const UINT dst_level = dst_sub % d->levels;
+        const UINT dst_width = d->width >> dst_level ? d->width >> dst_level : 1u;
+        const UINT dst_height = d->height >> dst_level ? d->height >> dst_level : 1u;
+        refusal = agx_d3d12_resolve_region(static_cast<unsigned>(mode), src_rect != nullptr,
+                                           src_rect ? src_rect->left : 0, src_rect ? src_rect->top : 0,
+                                           src_rect ? src_rect->right : 0, src_rect ? src_rect->bottom : 0,
+                                           s->width, s->height, dst_x, dst_y, dst_width, dst_height, &box);
+    }
+    const UINT receipt[] = {refusal, dst_sub, src_sub, static_cast<UINT>(format), static_cast<UINT>(mode),
+                            box.width | (box.height << 16)};
+    AdmissionUmdDiagnostic("measure-d3d12-resolve-region", refusal ? E_INVALIDARG : S_OK, receipt, 6);
+    if (refusal) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    if (!box.width) return;
+    AgxD3d12Command *slot = AppendCommand(list);
+    if (!slot) return;
+    slot->kind = kCommandResolve;
+    AgxD3d12Resolve &r = slot->resolve;
+    r.dst = d->heap;
+    r.src = s->heap;
+    r.dst_level = dst_sub % d->levels;
+    r.dst_layer = dst_sub / d->levels;
+    r.src_layer = src_sub / s->levels;
+    r.format = format;
+    r.region = 1u;
+    r.src_x = box.src_x;
+    r.src_y = box.src_y;
+    r.dst_x = box.dst_x;
+    r.dst_y = box.dst_y;
+    r.width = box.width;
+    r.height = box.height;
 }
 static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, D3D12DDI_HRESOURCE src_handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -7466,7 +7523,9 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandResolve) {
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format);
+                hr = r.region ? AgxD3d12OwnerResolveRegion(owner, &dst, r.dst_level, r.dst_layer, r.dst_x, r.dst_y, &src,
+                                                           r.src_layer, r.src_x, r.src_y, r.width, r.height, r.format)
+                              : AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
@@ -8230,6 +8289,7 @@ static_assert(std::is_same_v<decltype(&OMSetDepthBounds), PFND3D12DDI_OM_SETDEPT
 static_assert(std::is_same_v<decltype(&SetSamplePositions), PFND3D12DDI_SETSAMPLEPOSITIONS_0027>);
 static_assert(std::is_same_v<decltype(&SetProtectedResourceSession), PFND3D12DDI_SETPROTECTEDRESOURCESESSION_0030>);
 static_assert(std::is_same_v<decltype(&SetViewInstanceMask), PFND3D12DDI_SETVIEWINSTANCEMASK_0033>);
+static_assert(std::is_same_v<decltype(&ResolveSubresourceRegion0033), PFND3D12DDI_RESOURCERESOLVESUBRESOURCEREGION_0027>);
 static void FillD3D12DDI_DEVICE_FUNCS_CORE_0010(D3D12DDI_DEVICE_FUNCS_CORE_0010 &f) {
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnCheckFormatSupport, CheckFormatSupport);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnCheckMultisampleQualityLevels, CheckMultisampleQualityLevels);
@@ -8762,7 +8822,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnOMSetDepthBounds, OMSetDepthBounds);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetSamplePositions, SetSamplePositions);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, ResolveSubresourceRegion0033); /* C87 */
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetProtectedResourceSession, SetProtectedResourceSession);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetViewInstanceMask, SetViewInstanceMask);

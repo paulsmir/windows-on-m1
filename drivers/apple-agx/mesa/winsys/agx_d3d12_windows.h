@@ -367,6 +367,13 @@ int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
  * into a single-sampled level of the same size (a Gallium resolve blit) */
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
                              const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format);
+/* C87: ResolveSubresourceRegion (AVERAGE) -- the C32 resolve of the source box
+ * (SrcX, SrcY, Width, Height) of layer SrcLayer into (DstX, DstY) of the
+ * destination level; the boxes must lie inside both resources */
+HRESULT AgxD3d12OwnerResolveRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel,
+                                   unsigned DstLayer, unsigned DstX, unsigned DstY, const AGX_D3D12_BUFFER *Src,
+                                   unsigned SrcLayer, unsigned SrcX, unsigned SrcY, unsigned Width, unsigned Height,
+                                   DXGI_FORMAT Format);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */

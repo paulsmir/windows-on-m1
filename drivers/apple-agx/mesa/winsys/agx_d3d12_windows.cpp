@@ -4067,6 +4067,60 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   return S_OK;
 }
 
+/* C87: the C32 resolve blit restricted to a box (D3D12-C87-resolve-region.md);
+ * u_blitter resolves equal-sized boxes with the nearest filter */
+extern "C" HRESULT AgxD3d12OwnerResolveRegion(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
+                                              unsigned dst_layer, unsigned dst_x, unsigned dst_y,
+                                              const AGX_D3D12_BUFFER *src, unsigned src_layer, unsigned src_x,
+                                              unsigned src_y, unsigned width, unsigned height, DXGI_FORMAT format) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource || !width || !height)
+    return E_INVALIDARG;
+  struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
+  struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Resource);
+  const enum pipe_format view = FormatTranslate(format, FALSE);
+  const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
+  /* 64-bit sums: the record checked the D3D12 sizes, this checks the
+   * Gallium resources the heaps actually hold */
+  if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
+      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
+      static_cast<uint64_t>(src_x) + width > s->width0 || static_cast<uint64_t>(src_y) + height > s->height0 ||
+      static_cast<uint64_t>(dst_x) + width > level_extent(d->width0, dst_level) ||
+      static_cast<uint64_t>(dst_y) + height > level_extent(d->height0, dst_level))
+    return E_INVALIDARG;
+  /* the formats u_blitter needs (is_blit_generic_supported): agx_blit
+   * traps on an unsupported blit instead of failing */
+  struct pipe_screen *screen = owner->Context->screen;
+  if (!screen->is_format_supported(screen, view, d->target, d->nr_samples, d->nr_storage_samples, PIPE_BIND_RENDER_TARGET) ||
+      !screen->is_format_supported(screen, view, s->target, s->nr_samples, s->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW)) {
+    receipt("measure-d3d12-resolve", E_NOTIMPL, s->nr_samples, width | (height << 16), static_cast<UINT>(view));
+    return E_NOTIMPL;
+  }
+  struct pipe_blit_info blit = {};
+  blit.dst.resource = d;
+  blit.dst.level = dst_level;
+  blit.dst.format = view;
+  blit.dst.box.x = static_cast<int>(dst_x);
+  blit.dst.box.y = static_cast<int>(dst_y);
+  blit.dst.box.z = static_cast<int16_t>(dst_layer);
+  blit.dst.box.width = static_cast<int>(width);
+  blit.dst.box.height = static_cast<int>(height);
+  blit.dst.box.depth = 1;
+  blit.src.resource = s;
+  blit.src.level = 0;
+  blit.src.format = view;
+  blit.src.box = blit.dst.box;
+  blit.src.box.x = static_cast<int>(src_x);
+  blit.src.box.y = static_cast<int>(src_y);
+  blit.src.box.z = static_cast<int16_t>(src_layer);
+  blit.mask = PIPE_MASK_RGBA;
+  blit.filter = PIPE_TEX_FILTER_NEAREST;
+  owner->Context->blit(owner->Context, &blit);
+  ++owner->PendingCopies;
+  receipt("measure-d3d12-resolve", S_OK, s->nr_samples, width | (height << 16), static_cast<UINT>(view));
+  return S_OK;
+}
+
 /* C6f: the D3D10 frontend's ClearDepthStencilView (OutputMerger.cpp) */
 extern "C" HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *texture,
                                                   DXGI_FORMAT view_format, unsigned level, unsigned first_layer,
