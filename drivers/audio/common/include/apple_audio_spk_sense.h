@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-#define AA_SNR_VERSION 1u
+#define AA_SNR_VERSION 2u /* v2 (after EXP2780): amp-state tags, ACTIVE-only lines, harmonics 2..10 of the V channels */
+#define AA_SNR_HARMONICS 10u /* the fundamental and harmonics 2..10 (10 kHz, below Nyquist) */
 #define AA_SNR_RAW_FRAMES 64u
 #define AA_SNR_FUND_MIN_Q8 256u /* 1 LSB rms: below it no THD+N is judged */
 #define AA_SNR_THDN_NONE 0xffffffffu
@@ -57,6 +58,14 @@ struct aa_snr_chan {
     uint32_t rail_hits;     /* over every chunk */
 };
 
+/* v2: the same lines over the chunks tagged ACTIVE only (the amps-off chunks of EXP2780 carried transients). */
+struct aa_snr_act {
+    uint32_t ac_rms_q8_min; /* noise floor range over the ACTIVE chunks (0xffffffff / 0: none yet) */
+    uint32_t ac_rms_q8_max;
+    uint32_t rail_hits;
+    uint32_t thdn_ppm_max;  /* broadband THD+N maximum over the judged ACTIVE chunks (recorded, not judged) */
+};
+
 struct aa_snr {
     uint32_t version;      /* AA_SNR_VERSION */
     uint32_t bytes;        /* AA_SNR_BYTES */
@@ -77,15 +86,31 @@ struct aa_snr {
     uint32_t reg[AA_SNR_POINTS][AA_SNR_REGS];
     struct aa_snr_chan ch[AA_SENSE_CHANNELS];
     int16_t raw[AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS];
+    /* v2 */
+    uint32_t active_chunks; /* analysed chunks the glue tagged ACTIVE (amps ACTIVE over the whole chunk) */
+    uint32_t other_chunks;  /* analysed chunks not tagged ACTIVE */
+    struct aa_snr_act act[AA_SENSE_CHANNELS];
+    uint32_t thd_ppm[2];    /* per V channel: sqrt(sum of harmonic 2..10 energies / fundamental energy) over the ACTIVE
+                             * chunks, power-averaged; AA_SNR_THDN_NONE while the average fundamental is < 1 LSB rms */
+    uint32_t thd_rsvd[2];
+    uint8_t v_ch[2];        /* the V channels (speakersafetyd vs_chan; default 1 and 3) */
+    uint16_t v_rsvd;
+    uint64_t fund_e[AA_SENSE_CHANNELS];           /* fundamental energy summed over the ACTIVE chunks */
+    uint64_t harm_e[2][AA_SNR_HARMONICS - 1u];    /* per V channel, harmonics 2..10, summed over the ACTIVE chunks */
 };
-#define AA_SNR_BYTES ((12u + AA_SNR_POINTS) * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
-                      AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS * 2u)
+#define AA_SNR_V1_BYTES ((12u + AA_SNR_POINTS) * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
+                         AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS * 2u)
+#define AA_SNR_BYTES (AA_SNR_V1_BYTES + 8u + AA_SENSE_CHANNELS * 16u + 16u + 4u + AA_SENSE_CHANNELS * 8u + \
+                      2u * (AA_SNR_HARMONICS - 1u) * 8u)
 
 /* Zeroes the analysis and the glue fields; sets version, bytes, chunk_frames and every register NOT_READ. */
 void AaSnrReset(struct aa_snr *r);
 /* One completed chunk of interleaved 16-bit frames (AA_SENSE_CHANNELS per frame).  Anything but
- * AA_SENSE_CHUNK_FRAMES frames (or no data) counts in short_chunks and is not analysed. */
-void AaSnrChunk(struct aa_snr *r, const int16_t *frames, uint32_t nframes);
+ * AA_SENSE_CHUNK_FRAMES frames (or no data) counts in short_chunks and is not analysed.  `active`: the glue's tag -
+ * the amps were ACTIVE over the whole chunk; only such chunks feed the act[] lines, fund_e, harm_e and thd_ppm. */
+void AaSnrChunk(struct aa_snr *r, const int16_t *frames, uint32_t nframes, int active);
+/* The voltage channels (machine protection table vs_chan); out-of-range values leave them unchanged. */
+void AaSnrSetVoltageChannels(struct aa_snr *r, uint32_t left, uint32_t right);
 /* Where read-back id `id` lives for a sense cluster, the headphone port, the sense ADMAC channel and IRQ index:
  * 0 and *block (AA_BLOCK_*), *unit, *offset as in an aa_op; -1 for an unknown id. */
 int AaSnrRegAddr(uint32_t id, uint32_t sense_cluster, uint32_t hp_port, uint32_t admac_ch, uint32_t irq_index,

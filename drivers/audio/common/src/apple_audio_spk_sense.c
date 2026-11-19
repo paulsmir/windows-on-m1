@@ -14,6 +14,7 @@ static const int32_t kCos48[48] = {
 };
 
 typedef char aa_snr_size_check[(sizeof(struct aa_snr) == AA_SNR_BYTES && sizeof(struct aa_snr_chan) == 40u) ? 1 : -1];
+typedef char aa_snr_v1_prefix_check[(AA_SNR_V1_BYTES == 1020u) ? 1 : -1]; /* v1 offsets unchanged */
 typedef char aa_snr_bin_check[(AA_SENSE_CHUNK_FRAMES % 48u == 0u) ? 1 : -1]; /* whole 1 kHz periods */
 
 static uint64_t ISqrt(uint64_t v)
@@ -80,13 +81,44 @@ void AaSnrReset(struct aa_snr *r)
         r->ch[i].max = -32768;
         r->ch[i].ac_rms_q8_min = 0xffffffffu;
         r->ch[i].thdn_ppm = AA_SNR_THDN_NONE;
+        r->act[i].ac_rms_q8_min = 0xffffffffu;
     }
+    r->thd_ppm[0] = r->thd_ppm[1] = AA_SNR_THDN_NONE;
+    r->v_ch[0] = 1u;
+    r->v_ch[1] = 3u;
 }
 
-void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes)
+void AaSnrSetVoltageChannels(struct aa_snr *r, uint32_t left, uint32_t right)
+{
+    if (!r || left >= AA_SENSE_CHANNELS || right >= AA_SENSE_CHANNELS || left == right)
+        return;
+    r->v_ch[0] = (uint8_t)left;
+    r->v_ch[1] = (uint8_t)right;
+}
+
+/* Energy of harmonic h (1..10) of 1 kHz in channel ch of the chunk: 2 (I^2 + Q^2) / N, exact bin. */
+static uint64_t BinEnergy(const int16_t *f, uint32_t ch, uint32_t h)
+{
+    int64_t ci = 0, si = 0, i_amp, q_amp;
+    uint32_t n, k = 0;
+
+    for (n = 0; n < AA_SENSE_CHUNK_FRAMES; n++) {
+        int32_t x = f[n * AA_SENSE_CHANNELS + ch];
+        ci += (int64_t)x * kCos48[k];
+        si += (int64_t)x * kCos48[(k + 36u) % 48u];
+        k += h;
+        if (k >= 48u)
+            k -= 48u;
+    }
+    i_amp = RoundDiv(ci, 1ll << 30);
+    q_amp = RoundDiv(si, 1ll << 30);
+    return (2u * ((uint64_t)(i_amp * i_amp) + (uint64_t)(q_amp * q_amp))) / (uint64_t)AA_SENSE_CHUNK_FRAMES;
+}
+
+void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes, int active)
 {
     const int64_t n_frames = (int64_t)AA_SENSE_CHUNK_FRAMES;
-    uint32_t ch, n, k;
+    uint32_t ch, n, k, v, h;
 
     if (!r)
         return;
@@ -142,6 +174,32 @@ void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes)
         if (mx > c->max)
             c->max = mx;
         c->rail_hits += rails;
+        if (active) {
+            struct aa_snr_act *t = &r->act[ch];
+            if (c->ac_rms_q8 < t->ac_rms_q8_min)
+                t->ac_rms_q8_min = c->ac_rms_q8;
+            if (c->ac_rms_q8 > t->ac_rms_q8_max)
+                t->ac_rms_q8_max = c->ac_rms_q8;
+            t->rail_hits += rails;
+            if (c->thdn_ppm != AA_SNR_THDN_NONE && c->thdn_ppm > t->thdn_ppm_max)
+                t->thdn_ppm_max = c->thdn_ppm;
+            r->fund_e[ch] += e_f;
+        }
+    }
+    if (active) {
+        r->active_chunks++;
+        for (v = 0; v < 2u; v++) {
+            uint64_t sum = 0;
+            for (h = 2; h <= AA_SNR_HARMONICS; h++) {
+                r->harm_e[v][h - 2u] += BinEnergy(f, r->v_ch[v], h);
+                sum += r->harm_e[v][h - 2u];
+            }
+            /* the average fundamental of the ACTIVE chunks at least 1 LSB rms: E >= N x active x (1/1)^2 */
+            r->thd_ppm[v] = r->fund_e[r->v_ch[v]] >= (uint64_t)AA_SENSE_CHUNK_FRAMES * r->active_chunks
+                                ? RatioPpm(sum, r->fund_e[r->v_ch[v]]) : AA_SNR_THDN_NONE;
+        }
+    } else {
+        r->other_chunks++;
     }
     for (n = 0; n < AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS; n++)
         r->raw[n] = f[n];
