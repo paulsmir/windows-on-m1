@@ -50,7 +50,7 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 
 ## S1b: the interrupt path, alone (after S1a2 passed)
 
-- **Pair:** m1n1 = contract-v2 81c450e2 with the standing flags + `HV_CAMERA_ISP=1` (request: `CAMERA-S1B-M1N1-REQUEST.md` in the architect's notes; hash from the m1n1 line) + Mu `abadb7e3`.
+- **Pair:** m1n1 = contract-v2 81c450e2 with the standing flags + `HV_CAMERA_ISP=1` = `m1n1-81c450e2-standing-cam.macho`, sha256 `4dc2bcce6806421c86fbe26465e00ea24e689101b752a895526a1a50820505a7` (`.local/experiments/m1n1-integration/contract-v2-cam/artifact/`, SHA256SUMS beside it; proxy client = archive 81c450e2 `proxyclient` + `tools`) + Mu `abadb7e3`.
 - **Variable against S1a2:** the atomic contract "route + connect", i.e. m1n1 `f22f2186` → camera-route image (standing-v2 base validated in EXP2753) and package 0.9.1.1 → 0.9.1.3 (same source, `AISP_IRQ`).
 
 **WHY THIS HYPOTHESIS:**
@@ -66,13 +66,13 @@ Before any of them ships under the interrupt step, they must reproduce EXP2740 o
 | AispIrqConnect | 0 |
 | AispIspIrqs | **≥ 1**; note if > 64 |
 | AispDartFaults / AispDartFault | 0 / zero |
-| HV log | `IRQ route enabled vINTID=246 AIC=246` and 251 (if the diag throttle prints them); no PACED, STORM or UNHANDLED for 246/251; `BUGCHECK code=0` at restart |
+| HV log | the 10 s census `HV: IRQSTAT … v246=n` with n ≥ 1 in a window after the install (hypervisor-side delivery; it lists the top 8 per window, so a quiet 251 may be absent); no PACED, STORM or UNHANDLED for 246/251; `BUGCHECK code=0` at restart. The `IRQ route enabled` lines are **not** a criterion: the counter is shared and used up by the standing boot |
 | Indicator | observed dark |
 
 | Fail | Meaning | Next |
 |---|---|---|
 | AispIrqConnect ≠ 0 | `_CRS` interrupts not accepted | ACPI descriptors vs vINTIDs; HW-MEASUREMENTS A2 |
-| AispIspIrqs 0, otherwise as S1a2 | route not delivered or not unmasked | HV route lines, m1n1 line |
+| AispIspIrqs 0, otherwise as S1a2 | route not delivered or not unmasked | IRQSTAT v246 > 0 means the guest side, v246 absent means the route; m1n1 line (unmask evidence would need a small m1n1 change) |
 | STORM/PACED on 246 | the acknowledge does not lower the line | ISR ack register vs Asahi |
 | STORM/PACED on 251, or AispDartFaults > 0 | a DART fault | decode `AispDartFault` |
 | bugcheck in `AispIsr` | gate wrong | dump first |
