@@ -2258,6 +2258,9 @@ NTSTATUS BcmBusSaeJoin(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
     for (i = 0; i <= BCM_SAE_STEPS; i++)
         Fw[i] = 0;
     RtlZeroMemory(jp, sizeof(jp));
+    /* from here until the driver unloads, the firmware's console ring and trap dumps are not
+     * copied into receipts: the firmware may log the network name (BcmConsoleTail, trap paths) */
+    InterlockedExchange(&Ctx->SaeSealed, 1);
     if (!BcmBusCountryApplied(Ctx)) {
         *Step = BCM_SAE_STEP_JOINVER;            /* never a silent 0: the caller would wait */
         goto out;
@@ -2863,7 +2866,7 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
             if (Ctx->HostTrapUsed == 1 && Ctx->CbVa) {
                 KeMemoryBarrier();
                 hw = *(volatile ULONG *)(Ctx->CbVa + Ctx->Mb.trap_off);
-                if (hw && !Ctx->HostTrapDumped) {
+                if (hw && !Ctx->HostTrapDumped && !InterlockedCompareExchange(&Ctx->SaeSealed, 0, 0)) {
                     Ctx->HostTrapDumped = 1;
                     BcmWriteReceipt(Device, L"HostTrapWordFirstMs", BcmTraceMs(Ctx));
                     BcmWriteReceiptBinary(Device, L"HostTrapBufDump", Ctx->CbVa + Ctx->Mb.trap_off, BCM_MB_TRAPBUF_LEN);
@@ -3229,8 +3232,13 @@ static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring)
 /* Firmware console ring tail (TCM text ring), redacted by the text receipt writer. */
 static VOID BcmConsoleTail(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ PCWSTR Name)
 {
-    ULONG con = BcmTcmRd32(Ctx, Ctx->SharedAddr + BCM_SH_CONSOLE_ADDR), buf, size, widx, take, i;
+    ULONG con, buf, size, widx, take, i;
     UCHAR *txt;
+    if (InterlockedCompareExchange(&Ctx->SaeSealed, 0, 0)) {     /* U-FW TEST: sealed after a probe */
+        BcmWriteReceipt(Device, L"SaeTestSealSkips", (ULONG)InterlockedIncrement(&Ctx->SaeSealSkips));
+        return;
+    }
+    con = BcmTcmRd32(Ctx, Ctx->SharedAddr + BCM_SH_CONSOLE_ADDR);
     if (!con || (SIZE_T)con + 20 > Ctx->TcmLength)
         return;
     buf = BcmTcmRd32(Ctx, con + 8);
@@ -4698,6 +4706,8 @@ static VOID BcmFwDeadEnter(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
          * read: the gone check (two shared-flag reads) decides; a gone device keeps no record */
         if (ones && BcmCheckGone(Ctx, 4)) {
             BcmWriteReceipt(Device, L"FwTrapRecordGone", 1);
+        } else if (InterlockedCompareExchange(&Ctx->SaeSealed, 0, 0)) {
+            BcmWriteReceipt(Device, L"FwTrapRecordSealed", 1);   /* U-FW TEST: sealed after a probe */
         } else {
             Ctx->FwTrapRecValid = 1;
             BcmWriteReceiptBinary(Device, L"FwTrapRecord", Ctx->FwTrapRec, (ULONG)sizeof(Ctx->FwTrapRec));

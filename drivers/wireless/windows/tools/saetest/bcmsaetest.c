@@ -3,8 +3,10 @@
  * bcmsaetest: console tool for the U-FW bench probe (AppleBcmWlan TEST package only).
  *
  * Run elevated on the guest:  bcmsaetest.exe [auth 3|0] [hold seconds 0..30]
- * The operator types the temporary WPA3-only network's name and password; nothing typed is
- * echoed, printed, written to a file or the registry.  Both live only in one locked page
+ * Pavel types the temporary WPA3 network's name (shown while typed) and its password (not
+ * shown), on the machine's own local console only.  Neither comes from a file, an argument, the
+ * environment or a saved profile; neither is printed back, written to a file or the
+ * registry.  Both live only in one locked page
  * (VirtualLock), are sent once to the driver's control device (SYSTEM / Administrators only)
  * and are zeroed right after the call, on every path.  The driver's answer is codes only.
  *
@@ -27,9 +29,9 @@ typedef struct BLOCK {
     bcm_sae_res res;
 } BLOCK;
 
-/* echo off; printable ASCII only, into dst (cap bytes).  0 ok, 1 invalid character / too long,
- * 2 cancelled (Ctrl-C / Esc) */
-static int read_hidden(const wchar_t *prompt, uint8_t *dst, size_t cap, uint32_t *len)
+/* typed input, echoed only when echo is set; printable ASCII only, into dst (cap bytes).
+ * 0 ok, 1 invalid character / too long, 2 cancelled (Ctrl-C / Esc) */
+static int read_typed(const wchar_t *prompt, uint8_t *dst, size_t cap, uint32_t *len, int echo)
 {
     wint_t c;
     size_t n = 0;
@@ -45,8 +47,11 @@ static int read_hidden(const wchar_t *prompt, uint8_t *dst, size_t cap, uint32_t
             break;
         }
         if (c == 0x08) {
-            if (n)
+            if (n) {
                 dst[--n] = 0;
+                if (echo)
+                    _cputws(L"\b \b");
+            }
             continue;
         }
         if (c == 0 || c == 0xe0) {          /* function / arrow key: second code follows */
@@ -58,6 +63,8 @@ static int read_hidden(const wchar_t *prompt, uint8_t *dst, size_t cap, uint32_t
             continue;
         }
         dst[n++] = (uint8_t)c;
+        if (echo)
+            _putwch((wchar_t)c);
     }
     c = 0;
     (void)c;
@@ -114,8 +121,8 @@ int wmain(int argc, wchar_t **argv)
                 GetLastError());
         goto out;
     }
-    r1 = read_hidden(L"Network name (not shown): ", b->req.ssid, sizeof(b->req.ssid), &b->req.ssid_len);
-    r2 = r1 == 2 ? 2 : read_hidden(L"Password (not shown): ", b->req.pass, BCM_SAE_PASS_MAX, &b->req.pass_len);
+    r1 = read_typed(L"Network name: ", b->req.ssid, sizeof(b->req.ssid), &b->req.ssid_len, 1);
+    r2 = r1 == 2 ? 2 : read_typed(L"Password (not shown): ", b->req.pass, BCM_SAE_PASS_MAX, &b->req.pass_len, 0);
     if (r1 || r2) {
         wprintf(r1 == 2 || r2 == 2 ? L"cancelled\n" : L"only printable ASCII; name <= 32, password 8..63\n");
         goto out;

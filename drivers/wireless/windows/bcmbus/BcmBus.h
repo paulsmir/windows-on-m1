@@ -294,6 +294,7 @@ typedef struct BCM_BUS {
     /* 0.1.55.0: firmware trap (shared trap address or FWHALT), once per start: every ioctl,
      * post and scan to the firmware stops; the miniport reports and restarts the function */
     bcm_fwhealth FwHealth;
+    volatile LONG SaeSealed, SaeSealSkips;   /* U-FW TEST: firmware console / trap dumps sealed after a probe */
     volatile LONG FwDead, FwDeadActed, FwDeadBells;   /* FwDeadBells: 0.1.56.0, doorbells suppressed */
     ULONG FwTrapRec[24], FwTrapRecValid;
     /* 0.1.57.0: HostTrapBuf (Parameters, device start): the macOS host trap buffer at

@@ -104,6 +104,24 @@ class PasswordLifetime(unittest.TestCase):
                      "SaeProbeAuthStatus", "SaeProbeMgmtFrame", "SaeProbeEvMax"):
             self.assertIn(need, names)
 
+    def test_firmware_side_captures_sealed_once_a_probe_starts(self):
+        # review point 1: no generic capture holds request payloads (BcmBusTrace = kind, class,
+        # 16-bit aux, ms); the firmware's own console ring and trap dumps could echo the network
+        # name, so they are sealed from the first probe until the driver unloads
+        tr = body(BUS, "BcmBusTrace")
+        self.assertIn("bcm_ktrace_add(&Ctx->KTrace, Kind, Cls, Aux,", tr)
+        io = body(BUS, "BcmIoctl")
+        self.assertNotRegex(io, r"BcmBusTrace\s*\(|BcmWriteReceipt\w*\(")
+        j = body(BUS, "BcmBusSaeJoin")
+        self.assertLess(j.index("InterlockedExchange(&Ctx->SaeSealed, 1);"), j.index("BCM_C_SET_WSEC_PMK"))
+        self.assertLess(j.index("InterlockedExchange(&Ctx->SaeSealed, 1);"), j.index('"join"'))
+        con = body(BUS, "BcmConsoleTail")
+        first = con.split("{", 1)[1]
+        self.assertLess(first.index("SaeSealed"), first.index("BcmTcmRd32"))
+        self.assertRegex(BUS, r"!Ctx->HostTrapDumped && !InterlockedCompareExchange\(&Ctx->SaeSealed, 0, 0\)")
+        self.assertRegex(BUS, r"else if \(InterlockedCompareExchange\(&Ctx->SaeSealed, 0, 0\)\) \{\n\s+BcmWriteReceipt\(Device, L\"FwTrapRecordSealed\", 1\);")
+        self.assertNotIn("SaeSealed, 0)", BUS.replace("InterlockedCompareExchange(&Ctx->SaeSealed, 0, 0)", ""))
+
     def test_event_capture_keeps_no_address_in_receipts(self):
         ev = body(MINI, "WlanSaeEvent")
         self.assertIn("bcm_sae_track_event(", ev)
@@ -127,6 +145,10 @@ class Package(unittest.TestCase):
 class Tool(unittest.TestCase):
     def test_echo_off_locked_zeroed_no_files(self):
         self.assertIn("_getwch()", TOOL)
+        # architect: the network name is visible while typed, the password is not
+        self.assertIn('read_typed(L"Network name: ", b->req.ssid, sizeof(b->req.ssid), &b->req.ssid_len, 1)', TOOL)
+        self.assertIn('read_typed(L"Password (not shown): ", b->req.pass, BCM_SAE_PASS_MAX, &b->req.pass_len, 0)', TOOL)
+        self.assertIn("if (echo)\n            _putwch((wchar_t)c);", TOOL)
         self.assertNotRegex(TOOL, r"\b(fgets|gets_s|scanf|ReadConsole\w*|_getws\w*|fopen|_wfopen|WriteFile|RegSetValue\w*)\b")
         self.assertIn("VirtualLock(", TOOL)
         self.assertIn("SecureZeroMemory(", TOOL)
