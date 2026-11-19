@@ -603,149 +603,171 @@ Arm rules:
 
 ---
 
-## PWR-B0 — battery in every launch on the standing profile (AppleSmc 0.1.0.11 + Mu with SMC0) — rev 1
+## PWR-B0 — battery in every launch on the standing profile (AppleSmc 0.1.0.12 + MUCPCWIFISMC001) — rev 2
 
 **Authority:** owner decision 2026-11-19 ("сейчас займись power management … чтобы он работал
-во всех запусках"), relayed by the architect as **Q-A = yes**: the SMC is brought up at every
-boot. It does **not** cover Q-B…Q-F: no SMC key write (NTAP, charge limit), no real power-off,
-no RTC, no PSCI_OFF_HOLD change.
+во всех запусках"), relayed by the architect as **Q-A = yes**. It does **not** cover Q-B…Q-F:
+no SMC key write, no real power-off, no RTC, no PSCI_OFF_HOLD change.
+
+The architect approved the plan (live attach on the standing profile, no W0 replay, no RTKit
+quiesce by default) and allowed an **unattended** run: the default path sends no wake and no
+quiesce, so no owner is needed. Conditions 1–3 are built into 0.1.0.12 and the gate below.
 
 WHY THIS HYPOTHESIS:
-1. The standing m1n1 boots the SMC itself before guest entry. `pcie_wlan.c` calls `smc_init()`
-   to write the Wi-Fi rail key and never quiesces it. EXP2753 log: `rtkit(smc): booting with
-   version 12`, `pcie-wlan: rail on (SMC key 0x67503064 = 0x800001)`. So endpoint 0x20 is
-   live at guest entry, and AppleSmc's live attach (one `READ_KEY #KEY`, no RTKit message)
-   should answer. On the GPU pair (W0) m1n1 never touched the SMC; there the probe got no
-   answer (EXP2607, EXP2727).
-2. W0 (EXP2734) showed that this driver's key/battery path and Windows' battery class work once
-   the SMC answers: battery 100 %, online. 0.1.0.10/0.1.0.11 remove the read defect that made
-   capacity relative (PWR7). Live mode reads by size, so BNCB/B0RM/BCF0 are readable.
-3. EXP2414 identified the RTKit quiesce as the cause of the EXP2410 SoC reset. 0.1.0.11 never
-   sends it in standing mode. W0's restart sent no SMC message and was clean.
+1. The standing m1n1 boots the SMC itself before guest entry: `pcie_wlan.c` calls `smc_init()`
+   for the Wi-Fi rail and never quiesces it. EXP2753 log: `rtkit(smc): booting with version 12`,
+   `pcie-wlan: rail on (SMC key 0x67503064 = 0x800001)`. So endpoint 0x20 is live at guest
+   entry, and the live attach (one `READ_KEY #KEY`, no RTKit message) should answer. On the GPU
+   pair m1n1 never touched the SMC; there the probe got no answer (EXP2607, EXP2727).
+2. W0 (EXP2734) showed that the key/battery path and Windows' battery class work once the SMC
+   answers. 0.1.0.10+ removes the read defect that made capacity relative (PWR7).
+3. EXP2414 identified the RTKit quiesce as the cause of the EXP2410 SoC reset. 0.1.0.12 cannot
+   send it, or any RTKit management message, by default.
 
-**Profile (single variable against the standing profile: the Mu FD, plus the package that its new
-device needs):**
+**Profile** (single variable against the standing profile: the Mu FD, plus the package its new
+device needs):
 
 | Item | Value |
 |---|---|
-| m1n1 | standing **68993d14** `68993d140c8fe68b24470f9c920698ca955dae1acdb6e6f40bd10919c6be2920` (81c450e2, contract v2), proxy client `LCV2-pc-81c450e2`, launcher v2 (`launch-wifi-hr.sh`), every STANDING.json token unchanged |
-| Mu | **MUINT001** `40a8d7fdbf4d9d5503a8d1e90c2722e9cc90fb0360c8596885433b549c22838d` (`.local/experiments/MUINT001/J313_EFI-muint001.fd`) = MUCPCWIFI001 fd94b781 + Device SMC0 only (iasl diff: SMC0 alone; Wi-Fi and AGX SSDTs byte-identical). **Name/hash pending the m1n1/Mu line's confirmation.** If that line rebuilds the image under another name, its hash replaces this row before the run |
-| Package | AppleSmc **0.1.0.11**: sys `b26689f5ae4453851f9581c740b57a2da842188e9e4d7a8bb46d8d385911bf94`, inf `6f7cc41d48026453548d8cdafe2d644038c8687bea1243122769039792d4f013`, cat `06de487030f69a0b54ab6a07fbc942390b9d704c0eb88d53bb671f8d53732332` (`<power worktree>/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.11/`) |
+| m1n1 | standing 68993d14 `68993d140c8fe68b24470f9c920698ca955dae1acdb6e6f40bd10919c6be2920` (81c450e2, contract v2). Proxy client `LCV2-pc-81c450e2`, launcher v2 (`launch-wifi-hr.sh`), every STANDING.json token unchanged |
+| Mu | **MUCPCWIFISMC001** `40a8d7fdbf4d9d5503a8d1e90c2722e9cc90fb0360c8596885433b549c22838d`, `/Users/pavel/pwdev-offload/MUCPCWIFISMC001/J313_EFI-mucpcwifismc001.fd`. Built by the m1n1/Mu line; same bytes as MUINT001. = MUCPCWIFI001 fd94b781 + Device SMC0 only (fragment `J313AppleSmc.asl.inc`@a30db97d, sha256 83db776a…). Every other table is byte-identical: Wi-Fi PCI1 SSDT, MCFGWifi, AGX SSDT, DBG2, FADT, GTDT, MADT, PPTT. 0 maps / 0 routes. Gate by that line: revert → fd94b781, re-apply → 40a8d7fd |
+| Package | AppleSmc **0.1.0.12**, source commit `1cace44ac08a773d79ef4ed1f4c1d659808a7289`: sys `4e0410cbd7e42219da47e3821a12233efb422a0cd6c856382cd148d7121e535b`, inf `46662b9f99817d0580c1ddf7747d33aa2aa497875c2c40b8ec19bc6bd198549b`, cat `80beddc4b425129fd5c608a05c0393b0f0a05dd4c4772e24711a1658f9e8334c`. Folder: `/Volumes/pwdev/public_windows/.claude/worktrees/driver-power-934be9/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.12/` |
+| Receipt decoder | `tools/smc_receipt_decode.py` (power branch, with `--b0-gate`). Run it from that worktree |
 | Budget gate | `CONTRACT_BUDGET cp2 maps<=61 routes<=13` (standing; SMC0 adds no map and no route) |
-| Wi-Fi / Bluetooth | unchanged and gated as in STANDING.json (`mask 0x03 learned`, BT radio On, Wi-Fi profile 1, AGX_GUARD ACCEPT pre/post) |
+| Wi-Fi / Bluetooth | must stay up; the STANDING.json gate lines apply unchanged |
 | Recovery artifact | standing Mu fd94b781 (STANDING.json), unchanged on disk |
 
-**Expected SMC messages:** one `READ_KEY #KEY` (id 15), then battery reads of ≤ 4 bytes every
-5 s. No RTKit management message, no INITIALIZE, no write. A wake (`SET_IOP_PWR 0x220`) is
-possible only if the probe gets no answer. Step B0-1a below excludes it on the first run.
+**Package default path** (no device value set; the INF sets none):
+- live attach = one `READ_KEY #KEY` (id 15) on endpoint 0x20, then battery reads of ≤ 4 bytes
+  every 5 s;
+- no RTKit management message, no INITIALIZE, no write, no quiesce;
+- if the probe gets no answer: no wake (`SmcWakeFallback` is off), the device stays loaded and
+  inert, `StartReceipt.Path 5`.
+
+### Two owners of one mailbox — m1n1 68993d14 (source 81c450e2), checked 2026-11-19
+
+Search: `git grep` over `src/` and `proxyclient/m1n1/proxy.py` at 81c450e2 for `smc_init`,
+`smc_write`, `smc_read`, `smc_shutdown`, `smc_get`, `wlan_smc`, `asc_send`, `rtkit_send`,
+`P_SMC`, `smc.h`; also the callers of `pcie_wlan_rail_on` and `pcie_init`, the `hv_init`
+teardown and the reset/off path. Also searched: `rtkit_(recv|send|poll)` / `asc_(recv|send)`
+in `src/hv*.c`, and `smc|SMCClient` in the bench's `run_uefi.py`.
+
+| Where | When | After guest entry? |
+|---|---|---|
+| `src/pcie_wlan.c:119-126` (`smc_init`, one `smc_write_u32` of the rail key; never `smc_shutdown`) | from `pcie_init` (`src/pcie.c:477`), which runs from `kboot.c:2812` and the proxy command `P_PCIE_INIT` (`src/proxy.c:709`): both before the guest | **no** |
+| `src/dcp.c:892-896` (`smc_init` + two GPIO writes + `smc_shutdown`) | only if the ADT has `function-dp2hdmi_pwr_en` and `function-hdmi_pwr_en` (HDMI machines). J313 has neither: EXP2753 shows exactly one `rtkit(smc): booting` line | no (not on J313) |
+| `src/hv.c:196-214` `hv_init` | keeps the Wi-Fi link; `pcie_shutdown` and `display_shutdown` contain no SMC call | no |
+| PSCI SYSTEM_RESET/OFF → `reboot()` | SoC watchdog only | no SMC call |
+| periodic servicing | none: `smc.c` receives only inside its own calls (`smc_work`, `:60-69`); no `rtkit_*`/`asc_*` call in `src/hv*.c` | none |
+| proxy commands | `proxy.c` has no SMC command. The host could talk to the SMC through generic MMIO, but `run_uefi.py` contains no SMC use | none by the bench launcher |
+
+**Result:** after guest entry, m1n1 sends nothing to the SMC. The two talkers are separated in
+time: m1n1's last SMC command completes (it waits for its reply) inside `pcie_init`, before
+`hv_init` and guest entry. m1n1 uses ids from 0 upward (INITIALIZE 0, write 1); the driver's
+probe uses id 15, and its sweep drops any stale SMC reply before its first command.
+**No arbitration in m1n1 is needed for B0.** The m1n1/Mu line reports that no pending line
+touches `smc.c`, `pcie_wlan.c` or `rtkit.c`, and that it will check E1's route against this
+contract.
 
 ### Boot 1 (operator: none)
 
-1. **B0-1 launch:** the standing launcher with `AGX_MU_FD=J313_EFI-muint001.fd`.
-   - Pre-check: FD sha256 = the Mu row.
-   - Gates: the standing gate lines, the budget gate, `rtkit(smc): booting` and `pcie-wlan: rail
-     on` present in the host log.
-   - Guest: `pnputil /enum-devices /instanceid "ACPI\APPL0008\0"` shows the device with no
-     driver (Code 28).
-2. **B0-1a, live only (the wake is excluded):**
-   - Before the install, set the kill switch:
-     `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" /v SmcStartMode /t REG_DWORD /d 0 /f`.
-   - Stage: hash-check the three files, then `pnputil /add-driver C:\stage\PWR-SMC-0.1.0.11\AppleSmc.inf /install`.
-   - Read `SmcTelemetry` (v5). **PASS a:** `LastStartStatus 0`, `RtkPhase 4`,
-     `RtkFlags & 0x200` (LIVE), `RtkFlags & 0x400 == 0` (not woken), `StartMode 0`.
-   - **If a fails** (`0xC000009D`, no answer): stop B0 here. The device stays loaded and inert,
-     and **standing mode is not enabled**: on this profile it would attempt a wake of an IOP
-     that m1n1 booted, which no run has validated. Report the receipt.
-3. **B0-1b, standing mode:**
-   - `reg delete "…\Device Parameters" /v SmcStartMode /f`, then `pnputil /restart-device "ACPI\APPL0008\0"`.
-   - `StartReceipt`: `Mode 1`, `Path 1` (LIVE), `ClientStatus 0`, `NtStatus 0`, `RtkFlags & 0x400 == 0`.
-   - `QuiesceReceipt 1` (the restart found no owned session: nothing sent).
-4. **Battery block (same boot, read-only):**
-   - `Win32_Battery`: one instance, `EstimatedChargeRemaining` = `Percent`.
-   - `[System.Windows.Forms.SystemInformation]::PowerStatus`: line Online/Offline as `CHIS`.
+1. **Launch:** the standing launcher with the Mu FD pinned to 40a8d7fd.
+   - Pre-check: FD sha256 and the three package hashes.
+   - Gates: the standing gate lines (Wi-Fi `mask 0x03 learned`, Bluetooth radio On + enumerators,
+     Wi-Fi profile 1, AGX_GUARD ACCEPT pre/post), the budget gate, and `rtkit(smc): booting` and
+     `pcie-wlan: rail on` each present once in the host log.
+   - Guest: `pnputil /enum-devices /instanceid "ACPI\APPL0008\0"` shows the device with no driver
+     (Code 28).
+2. **Install:** copy the folder to `C:\stage\PWR-SMC-0.1.0.12\`, `Get-FileHash` against the three
+   hashes, then `pnputil /add-driver C:\stage\PWR-SMC-0.1.0.12\AppleSmc.inf /install`. Set no device
+   value.
+3. **Receipt gate:** `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" > b0-boot1.txt`.
+   On the host, `python3 tools/smc_receipt_decode.py b0-boot1.txt --b0-gate` must print
+   `B0_GATE PASS`. It checks:
+   - telemetry v6, `LastStartStatus 0`, `RtkPhase 4`, LIVE set, WOKEN clear, `RtkFault 0`;
+   - **`SentMgmt 0`** (condition 3: no RTKit management message was sent);
+   - `StartMode 1`, `BringUpPath 1` (live), `WakeFallback 0`;
+   - capacity in mWh (not relative);
+   - StartReceipt v2 with `Path 1`, `SentMgmt 0`, `NtStatus 0`.
+
+   Record the decoded `StartDurationUs` (live-probe latency), `KEYS` (per key: verdict/size read),
+   capacity, full, design, charge state and percent.
+4. **Battery block (read-only, same boot):**
+   - `Win32_Battery`: one instance, `EstimatedChargeRemaining` = Percent.
+   - `[System.Windows.Forms.SystemInformation]::PowerStatus`: `PowerLineStatus` as CHIS.
    - WMI `BatteryStaticData.DesignedCapacity` and `BatteryFullChargedCapacity.FullChargedCapacity`.
    - `powercfg /batteryreport`: the battery name is present.
    - **PASS:**
-     - capabilities without RELATIVE;
-     - **DesignedCapacity = B0DC × 3 × 3800 / 1000** mWh, i.e. **49954 mWh for the firmware's
-       own B0DC = 4382 mAh (EXP2734)**. B0DC is the design charge and should not change;
-     - FullChargedCapacity = B0FC × 11.4 within ± 3 % of **40481 mWh** (B0FC 3551 mAh in
-       EXP2734; it drifts with cycles);
-     - Percent 0–100 and equal to `BUIC`;
-     - charge state consistent with `CHIS` (on AC: charging, full or not charging; off AC:
-       discharging with a negative mW rate).
-   - Per-key report: `KeyInfo[]` verdicts 6/7 (live): the list of keys `LIVE_FAIL` is recorded,
-     and BNCB, B0FC, B0DC are `LIVE_OK`.
+     - DesignedCapacity = B0DC × 3 × 3800 / 1000 mWh; **49954 mWh for the firmware's own
+       B0DC = 4382 mAh** (EXP2734). B0DC is the design charge and should not change. If it
+       differs, record it; B0DC itself is shown in `Raw` by the decoder;
+     - FullChargedCapacity within ± 3 % of **40481 mWh** (B0FC 3551 mAh in EXP2734);
+     - Percent = BUIC;
+     - charge state consistent with CHIS.
 5. **HV log clean** for the whole boot: no SError line, no `IRQ PACED` / `IRQ STORM` /
-   `UNHANDLED`, `BUGCHECK code=0` at the end.
-6. **Stop test (deliberate, development route):** `pnputil /disable-device "ACPI\APPL0008\0" /force`, then
-   `pnputil /enable-device "ACPI\APPL0008\0"`.
+   `UNHANDLED`, `BUGCHECK code=0` at the end. **Wi-Fi and Bluetooth still up** at the end of the
+   boot (the same gate lines).
+6. **Stop test:** `pnputil /disable-device "ACPI\APPL0008\0" /force`, then `pnputil /enable-device "ACPI\APPL0008\0"`.
    - **What `/force` skips:** PnPUtil's own "critical system functionality" refusal (Win11
-     22H2+; that is the whole documented text). It is not evidence that the disable was
-     orderly. The proof is the driver's own receipt: `QuiesceReceipt` written by
-     ReleaseHardware (expected **1**, not owned: live session, nothing sent), and the next
-     `StartReceipt` with `PrevQuiesce 1` and `Path 1`.
-   - A disable that leaves no new `QuiesceReceipt` value is a FAIL of this step, whatever
-     pnputil printed.
+     22H2+), which is the whole documented text. Its success is not evidence of an orderly
+     disable. The proof is the driver's own receipts: `QuiesceReceipt 1` (not owned: live
+     session, nothing sent) written by ReleaseHardware, then a new `StartReceipt` with
+     `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`.
+   - No new receipt = FAIL of this step, whatever pnputil printed.
 7. **Ordered restart:** `shutdown /r /t 0`.
-   - By design no SMC message is sent at shutdown: D0Exit is message-free, as in W0. The
-     "shutdown receipt" is the telemetry D0Exit writes (`InD0 0`) plus the next boot's
-     `StartReceipt.PrevQuiesce`.
-   - Host: the reset returns to the proxy (USB gone ≈ 19 s, proxy answers ≈ 27 s, as EXP2734)
-     and `BUGCHECK code=0`.
+   - By design no SMC message is sent at shutdown (D0Exit is message-free, as in W0).
+   - Host: a clean reset to the proxy (USB gone ≈ 19 s, proxy ≈ 27 s, as in EXP2734) and
+     `BUGCHECK code=0`.
 
 ### Boot 2 (operator: none)
 
-- Same launcher, same FD, package untouched.
-- **PASS:**
-  - `StartReceipt.StartCount` = boot 1's + 1, `Mode 1`, `Path 1`, `NtStatus 0`;
-  - battery block 4 identical within the drift bounds, **without any action in the guest**;
-  - HV log clean;
-  - all standing gates (Wi-Fi, Bluetooth, AGX guard).
-- Then an ordered restart again and the same host checks.
-- **Verdict B0 = PASS only if both boots pass.** After that, by the architect's order, the
-  package and MUINT001 join the standing profile.
+- Same launcher and FD, package untouched, no guest action. Steps 1, 3, 4 and 5 again; then
+  the ordered restart.
+- **PASS:** `B0_GATE PASS`, `StartCount` = the last value of boot 1 + 1, the battery block
+  within the drift bounds, HV log clean, Wi-Fi and Bluetooth up.
+- **B0 = PASS only if both boots pass.** Then, by the architect's order, the package and
+  MUCPCWIFISMC001 join the standing profile.
 
 ### Stop rules (any one ends B0 and starts recovery)
 
-- `LastStartStatus ≠ 0` in B0-1a. Standing mode is not enabled.
-- `Path ≠ 1` in standing mode. A wake happened or was attempted: `Path 2/4`, or `RtkFlags & 0x400`.
-- Any `RtkFault ≠ 0`, `Timeouts > 0` growing over 60 s, or `Errors > 0`.
-- An SError, PACED/STORM/UNH line, `BUGCHECK code ≠ 0`, or a standing gate failing.
+- `B0_GATE FAIL`, in particular `SentMgmt ≠ 0`, `Path ≠ 1` or WOKEN set.
+- `LastStartStatus ≠ 0`. With `Path 5` (no answer) the device is inert; collect and stop.
+- `RtkFault ≠ 0`, `Timeouts` growing over 60 s, or `Errors > 0`.
+- An SError, PACED/STORM/UNH line, `BUGCHECK code ≠ 0`, or any standing gate failing (Wi-Fi,
+  Bluetooth, AGX guard, budget).
 - SSH lost (bounded 20 s timeout) without a host-side reset.
+- Do **not** set `SmcWakeFallback` or `QuiesceOnRelease` in this run.
 
 ### Recovery
 
-- **Kill switch (no reinstall):** `reg add …\Device Parameters /v SmcStartMode /t REG_DWORD /d 0 /f` +
-  `pnputil /restart-device "ACPI\APPL0008\0"`. That is 0.1.0.10 behaviour: live only, and no
-  wake without a one-shot arm.
-- **Package off:** `pnputil /delete-driver <oem>.inf /uninstall`. Then the standing Mu fd94b781
-  at the next launch: no SMC0, no device. The fd94b781 FD is unchanged on disk.
+- **Package off:** `pnputil /delete-driver <oem>.inf /uninstall`. The default path sent no
+  RTKit message, so there is nothing to undo in the SMC.
+- **Firmware:** the standing Mu fd94b781 at the next launch (no SMC0, no device). It is
+  unchanged on disk.
 - **Guest unreachable, host alive:** the usual standing recovery (AT_PROXY), back to
   68993d14 + fd94b781.
 
 ### If the machine freezes (worst case) — stated plainly
 
-- In this sheet the driver sends no RTKit message at all (B0-1a excludes the wake). The only SMC
-  traffic is reads, as m1n1 itself does.
-- A freeze would therefore come from the SMC session that m1n1 opened. If one still happens:
-  - **SoC reset:** the USB endpoints disappear and come back within ≈ 20 s at `Running proxy`.
-    The bench recovers by itself: collect the log, relaunch the standing pair.
-  - **Hard freeze:** SSH fails, **and** the HV tick (`HV: EXITS … dt_ms=10000`, printed every
-    10 s) stops in the host log for > 60 s, **and** the proxy does not answer on its USB
-    endpoint, which is still enumerated.
-    - That machine cannot be recovered from the host. **An unattended freeze stops the bench
-      until the owner presses the power button:** hold 10 s, wait 5 s, one short press. Whether
-      a hung SMC still honours the 10 s force-off is unverified (W0 note).
-    - The bench then records the state (last host-log line, time of the last tick, endpoint
-      list) and stops all queued runs.
-- **Guest hang with a live HV tick:** not a freeze of the machine. Use the normal AT_PROXY recovery.
+- The default path sends only reads, as m1n1 itself does; no RTKit message. A freeze would come
+  from the SMC session m1n1 opened, or from something unrelated.
+- **SoC reset:** the USB endpoints disappear and return within ≈ 20 s at `Running proxy`. The
+  bench recovers by itself: collect, relaunch the standing pair.
+- **Hard freeze:** SSH fails, **and** the HV tick (`HV: EXITS … dt_ms=10000`, every 10 s) stops
+  in the host log for > 60 s, **and** the proxy does not answer on its USB endpoint, which is
+  still enumerated.
+  - That machine cannot be recovered from the host. **An unattended freeze stops the bench
+    until the owner presses the power button:** hold 10 s, wait 5 s, one short press. He is at
+    the machine 23:00–01:00.
+  - The bench records the last host-log line, the time of the last tick and the endpoint list,
+    and halts the queue.
+- A guest hang with a live HV tick is not a machine freeze: use the normal AT_PROXY recovery.
 
 ### Evidence
 
 Collect:
 - host `full.log`;
-- `SmcTelemetry`, `StartReceipt`, `StartCount`, `QuiesceReceipt` (hex), boot 1 and boot 2;
+- `b0-boot1.txt` / `b0-boot2.txt` (`reg query` output) and their `smc_receipt_decode.py` output;
 - the battery block output;
 - `pnputil /enum-devices` for APPL0008;
 - the gate lines and the budget gate;

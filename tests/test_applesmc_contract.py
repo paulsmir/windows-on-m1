@@ -401,6 +401,11 @@ class HostCore(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("test_smc: OK", r.stdout)
 
+    def test_receipt_decoder_selftest(self):
+        r = subprocess.run([sys.executable, str(ROOT / "tools/smc_receipt_decode.py"), "--selftest"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_census_selftest(self):
         r = subprocess.run([sys.executable, str(ROOT / "tools/smc_census.py"), "--selftest"],
                            capture_output=True, text=True)
