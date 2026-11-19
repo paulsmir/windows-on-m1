@@ -1525,6 +1525,11 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("SpkSenseRcpt", "1020", "THD+N", "facts", "PLATFORM", "rate", "rails", "'SpkSenseRcpt'", "readOk"):
             self.assertIn(word, ps)
+        # 1a prints the 1b level (stage-0 note section 3): V noise floor + 40 dB, up to the next 0.5 dB step, capped at
+        # -40 dB; a floor above 10 LSB rms stops instead of raising the level
+        for word in ("1b level (V noise floor + 40 dB, next 0.5 dB step, capped at -40 dB)", "[math]::Min(-40.0",
+                     "[math]::Ceiling(", "floor above 10 LSB rms: stop and report"):
+            self.assertIn(word, ps)
 
     def test_sense_decoder_table_pinned_to_the_c_plans(self):
         # EXP2772's four FAILs were table errors: the decoder's S-SENSE expected values come from the C plans the
