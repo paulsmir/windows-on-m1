@@ -135,6 +135,7 @@
       0,
       1
     ],
+    "admac_tx_channel": 4,
     "sense_fe_cluster": 2,
     "bclk_ratio": 256,
     "slot_width": 32,
