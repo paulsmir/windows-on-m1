@@ -302,6 +302,41 @@ WHY THIS HYPOTHESIS:
   - Stop conditions as above: any bugcheck, a boot hang (no SSH within the usual launch
     window), fewer than 8 CPUs, or perf gate > 2 % slower. Recovery: relaunch with MUCPC001.
 
+### PWR-S1 complete run card (rev 2, 2026-11-19; unattended; operator: nothing)
+
+- **Owner:** nothing to do and nothing to approve. Scope: a Mu FD swap only (ACPI tables). No m1n1
+  change, no driver package, no SMC access (MULPI001 has no SMC0), no NVRAM/SPI/boot-policy write.
+- **m1n1:** the bench's accepted GPU-pair image at the time of the slot, the **same image for
+  both boots**: 6a9c2435 (contract v1, budget 59/12) today; c75cb1c7 (81c450e2 GPU flags,
+  contract v2, budget 59/12) once the bench has validated v2 on the GPU pair. The ACPI change
+  adds no stage-2 map and no route, so the budget gate stays 59/12.
+- **One variable:** boot (a) Mu MUCPC001 → boot (b) Mu MULPI001. Nothing else differs.
+- **Pre-check (both boots):** FD hash (MUCPC001 `d9fe3a34…` as in BENCH-M1N1.json; MULPI001
+  `6107715b2cea96c71b1ab5d71b6ae023506efef3911d9b4d4cb7e3b6dab2593c`, or its archived copy in
+  `.local/experiments/MU-ARCHIVE-20261118/`). No `ACPI\APPL0008` devnode in (b). AppleSmc may
+  stay installed: without SMC0 it has no device.
+- **Boot (a), baseline:** launch, SSH, quiet-guest gate, then the two baseline commands into
+  `C:\stage\pwr-s1-base.csv`, plus:
+  ```powershell
+  Get-CimInstance Win32_Processor | Select NumberOfLogicalProcessors
+  powercfg /a > C:\stage\pwr-s1-base-sleepstates.txt
+  ```
+  Host: there is no per-call PSCI counter in the bench m1n1 (calls are deliberately not
+  logged). If the m1n1 line has provided one (PWR8 §0 request), read it before and after the
+  30 s sample. Otherwise note "PSCI calls not measured".
+- **Boot (b), S1:** the same commands into `pwr-s1-lpi.csv` / `pwr-s1-lpi-sleepstates.txt`,
+  the same PSCI counter reads if available, then the standard post-exp perf gate.
+- **PASS:** criteria 1–3 above. If a PSCI counter is available, CPU_SUSPEND calls must not
+  rise against boot (a). A rise means Windows turned the FFH WFI state into PSCI calls. That is
+  a result: S1 then depends on m1n1 `fix/psci-affinity-init`. Record it and stop the S-line until
+  that fix is hardware-checked (PWR8 §0).
+- **Stop:** bugcheck, boot hang (no SSH in the launch window), fewer than 8 CPUs, perf gate
+  > 2 % slower.
+- **Recovery:** relaunch the same m1n1 with MUCPC001. MULPI001 leaves no persistent state. If
+  SSH does not come back, use the usual AT_PROXY recovery to the GPU pair.
+- **Evidence:** both CSVs, event 55 text (8 CPUs × 2 boots), `powercfg /a` both boots, host
+  PSCI counters (if available), perf-gate output, FD hashes.
+
 
 ## PWR-E1 — SMC mailbox interrupt + lid / power key (B3 plumbing, NTAP not written)
 
@@ -323,6 +358,24 @@ WHY THIS HYPOTHESIS:
 - RTKit system requests are acked exactly as by 0.1.0.4's pump (an echo of SYSLOG_LOG / IOREPORT 0x8/0xc on their own endpoint). E1-4 adds `READ_KEY MSLD`/1 and
 `READ_KEY bHLD`/4 per 100 ms tick (20 reads/s), only with `ButtonsEnabled=1`. Never a write,
 NTAP, a management message or INITIALIZE.
+
+**Rev 2 (2026-11-19): re-pinned to the launch-contract v2 line and 0.1.0.10.**
+- **m1n1:** `HV_SMC_IRQ_ROUTE` is integrated on `integration/contract-v2` (eef16288, budget
+  owner SMC: 0 maps, 1 route). The E1 image is built from 81c450e2 with the GPU-pair flags:
+  - flag off = `c75cb1c76c078a06c20454dc5b81cc69e358102e16c4531d04b668e040dc5b2f`,
+    bit-identical to the integration line's "gpu" build;
+  - flag on = `489337563de8260f9b399d1028a3d8aa47ad9863e1258935bca7f339ae1eb1ed`;
+  - path `.local/experiments/m1n1-power-v2-81c450e2/artifact/`.
+- **Declared budget:** 59 maps / 13 routes (GPU pair 59/12 + the SMC route). Gate:
+  `CONTRACT_BUDGET cp2 maps<=59 routes<=13`. The proxy client must be the 81c450e2 copy
+  (`proxyclient` + `tools`, contract v2).
+- **Starting state:** c75cb1c7 + MUSMC001 validated on the GPU pair (the v2 baseline; not yet
+  run). The E1-1 variable becomes c75cb1c7 → 48933756. The b251bc15 images below are the v1
+  line and are kept only as history.
+- **Driver:** 0.1.0.10 replaces 0.1.0.9 in E1-2 (telemetry v4: the per-key report).
+- **SMC wake:** every E1 boot needs a live SMC. W0/EXP2607 showed that live attach does not
+  answer without a wake, so each boot needs the one-shot arm, and **E1 waits for the owner's
+  answer to PWR8 Q-A** (wake at every boot), or for one attended yes per boot.
 
 Artifacts (all hash-recorded, none run):
 
@@ -390,6 +443,16 @@ WHY THIS HYPOTHESIS:
    - D3: NO_HELLO aborts;
    - D4: per-stage budgets as Asahi;
    - D5: one-shot arm.
+
+**Result and correction (2026-11-19).** W0 = EXP2734 PASS: wake, battery 100 %, online.
+Open points:
+- **Capacity was relative.** 17 of 27 keys were usable: 2 absent, 8 refused by the driver's key
+  gate. Fixed in 0.1.0.10 (PWR7).
+- **The T0+15 step did not quiesce.** `pnputil /disable-device` was refused ("Cannot disable
+  critical system device"), so `RtkPhase 7` on hardware is still unproven. Any later wake run
+  uses `pnputil /disable-device "ACPI\APPL0008\0" /force` or `/remove-device` +
+  `/scan-devices` (PWR7 §4).
+- **The W0 sheet's "KeysUsable ≥ 20" was an estimate, not a reference.**
 
 ### Profile (re-pinned 2026-11-18)
 
