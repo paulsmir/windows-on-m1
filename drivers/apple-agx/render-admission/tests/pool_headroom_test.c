@@ -1303,7 +1303,144 @@ static void test_refuse_drill_poll_is_opt_in(void) {
     assert(!AdmissionMemoryPoolReserve(&context, G));
 }
 
+/* OOM design note (GPU-OOM-CHAIN-DESIGN.md, B1 first deterministic step):
+ * the two properties the promise model must keep, through the real Windows
+ * wrappers. Floor consultations are counted around AdmissionPoolMayGrow. */
+static unsigned floor_samples;
+static int counting_may_grow(void *opaque) {
+    ++floor_samples;
+    return AdmissionPoolMayGrow(opaque);
+}
+
+/* The pool with a full emergency reserve and A (Ga granules at 0) and B
+ * (Gb granules at Ga) reserved and placed, memory plentiful. */
+static void oom_fixture(ADMISSION_POOL_PLACEMENT *a, unsigned ga,
+                        ADMISSION_POOL_PLACEMENT *b, unsigned gb) {
+    reset_emergency();
+    pool.Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS; /* as at pool start */
+    assert(AdmissionPoolSlabEmergencyRefill(&pool.Slabs, ES) == ES);
+    assert(AdmissionMemoryPoolReserve(&context, (ULONGLONG)ga * G));
+    assert(AdmissionMemoryPoolReserve(&context, (ULONGLONG)gb * G));
+    assert(AdmissionPoolDemandPlace(&pool.Demand, a, 0, (ULONGLONG)ga * G) ==
+           AdmissionPoolPlaced);
+    assert(AdmissionPoolDemandPlace(&pool.Demand, b, (ULONGLONG)ga * G,
+                                    (ULONGLONG)gb * G) == AdmissionPoolPlaced);
+    assert(pool.Slabs.EmergencySlabs == ES);
+    pool.Slabs.MayGrow = counting_may_grow;
+    floor_samples = 0;
+}
+
+/* Windows has no page and LowMemoryCondition is set from here on. */
+static void oom_no_windows_pages(void) {
+    high = 0; low = 1; fail_new = 1;
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * (I1) A page-in of an allocation whose slots are reserved, after its
+ * evicted granules were reclaimed, takes no slab from Windows and never
+ * samples the memory floor: with LowMemoryCondition set and NewSlab failing
+ * it is placed from the promise, at the old or at a new offset, and the
+ * emergency reserve is untouched. Regression pin (holds at 1128b9030). */
+static void test_oom_reserved_page_in_needs_no_windows_page(void) {
+    for (unsigned moved = 0; moved != 2; ++moved) {
+        ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+        unsigned before;
+        /* A 32 granules at 0, B 32 at 32; A comes back at 0 or at 64. */
+        oom_fixture(&a, 32, &b, 32);
+        before = allocations;
+        oom_no_windows_pages();
+        AdmissionPoolDemandUnplace(&pool.Demand, &a); /* evicted */
+        AdmissionMemoryPoolReclaim(&context);         /* pressure reclaim */
+        assert(pool.Demand.Stats.CommittedGranules == 32);
+        assert(AdmissionPoolDemandPlace(&pool.Demand, &a, moved ? 64 * G : 0,
+                                        32 * G) == AdmissionPoolPlaced);
+        assert(floor_samples == 0 && allocations == before);
+        assert(pool.Slabs.Stats.FloorRefusals == 0 && pool.Slabs.Stats.NewSlabFailures == 0);
+        assert(pool.Slabs.EmergencySlabs == ES && pool.Slabs.Stats.MustCompleteDraws == 0);
+        assert(pool.Demand.Stats.CommittedGranules == 64);
+        for (unsigned i = 0; i != 32; ++i) assert(backing[(moved ? 64u : 0u) + i]);
+    }
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * (I2) Once allocations are destroyed (unplaced, unreserved) and the reclaim
+ * runs, the slabs held fall to what the survivors' promise needs plus the
+ * emergency reserve: exactly that under pressure reclaim; the aged path
+ * (periodic worker, plentiful memory) keeps ADMISSION_POOL_SPARE_SLABS
+ * empty slab beside them (rc86) and nothing more. Regression pin. */
+static void test_oom_release_returns_to_promise_plus_reserve(void) {
+    for (unsigned aged = 0; aged != 2; ++aged) {
+        ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+        oom_fixture(&b, 32, &a, 96); /* B (kept) packs the first slab */
+        assert(pool.Slabs.Stats.Slabs == ES + 4u);
+        AdmissionPoolDemandUnplace(&pool.Demand, &a);
+        AdmissionMemoryPoolUnreserve(&context, 96 * G);
+        if (!aged) {
+            high = 0; /* pressure: no idle delay, no spare cache */
+            AdmissionMemoryPoolReclaim(&context);
+            assert(pool.Slabs.Stats.Slabs == 1u + ES);
+        } else {
+            now += 2 * ADMISSION_POOL_RELEASE_DELAY_MS;
+            worker_tick(); /* starts the idle clock */
+            now += pool.Demand.ReleaseDelay;
+            worker_tick();
+            assert(pool.Demand.Stats.CommittedGranules == 32);
+            assert(pool.Slabs.Stats.Slabs == 1u + ES + ADMISSION_POOL_SPARE_SLABS);
+        }
+        assert(pool.Slabs.EmergencySlabs == ES && pool.Slabs.Reserved == 32);
+        assert(floor_samples == 0);
+    }
+}
+
+#if defined(OOM_STRICT_PAGEIN)
+/* EXPECTED FAILURE at 1128b9030 (python: test_oom_strict_page_in_before_
+ * reclaim). Strict (I1): the evicted granules of A are releasable (no
+ * paging record pending) but no reclaim ran yet when VidMm pages A in at a
+ * new offset. The promise covers A once; its old granules still hold
+ * slots, Place commits without reclaiming first, Take finds no free slot
+ * (the reserve's slots are excluded, D4) and asks Windows for a slab. */
+static void test_oom_strict_page_in_before_reclaim(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    unsigned before;
+    oom_fixture(&a, 32, &b, 32);
+    before = allocations;
+    oom_no_windows_pages();
+    strict_floor = 0; /* let the Windows request happen (and fail) */
+    AdmissionPoolDemandUnplace(&pool.Demand, &a); /* evicted, not reclaimed */
+    assert(AdmissionPoolDemandPlace(&pool.Demand, &a, 64 * G, 32 * G) ==
+           AdmissionPoolPlaced);
+    assert(floor_samples == 0 && allocations == before);
+}
+#endif
+
+#if defined(OOM_STRICT_AGED)
+/* EXPECTED FAILURE at 1128b9030 (python: test_oom_strict_aged_reclaim).
+ * Strict (I2) on the aged path: promise plus reserve, no spare slab. */
+static void test_oom_strict_aged_reclaim(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    oom_fixture(&b, 32, &a, 96);
+    AdmissionPoolDemandUnplace(&pool.Demand, &a);
+    AdmissionMemoryPoolUnreserve(&context, 96 * G);
+    now += 2 * ADMISSION_POOL_RELEASE_DELAY_MS;
+    worker_tick();
+    now += pool.Demand.ReleaseDelay;
+    worker_tick();
+    assert(pool.Slabs.Stats.Slabs == 1u + ES);
+}
+#endif
+
 int main(void) {
+#if defined(OOM_STRICT_PAGEIN)
+    test_oom_strict_page_in_before_reclaim();
+    AdmissionPoolSlabDrain(&pool.Slabs);
+    return 0;
+#elif defined(OOM_STRICT_AGED)
+    test_oom_strict_aged_reclaim();
+    AdmissionPoolSlabDrain(&pool.Slabs);
+    return 0;
+#endif
+    test_oom_reserved_page_in_needs_no_windows_page();
+    test_oom_release_returns_to_promise_plus_reserve();
     test_refuse_drill_poll_is_opt_in();
     test_refuse_drill_filter_and_default_identity();
     test_refuse_drill_armed_at_run_time();

@@ -37,6 +37,29 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         self.run_policy()
 
+    @unittest.expectedFailure
+    def test_oom_strict_page_in_before_reclaim(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        EXPECTED FAILURE at 1128b9030 (OOM note B1, invariant I1, strict):
+        a page-in of a reserved allocation at a new offset, while its
+        evicted (releasable, unreclaimed) granules still hold slots, asks
+        Windows for a slab instead of reclaiming; with no Windows page it
+        fails (PlaceNoMemory). Behaviour change is an architect decision.
+        """
+        self.run_policy(extra=('-DOOM_STRICT_PAGEIN',))
+
+    @unittest.expectedFailure
+    def test_oom_strict_aged_reclaim(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        EXPECTED FAILURE at 1128b9030 (OOM note B1, invariant I2, strict):
+        after destruction the aged (periodic worker) reclaim settles at
+        promise + emergency reserve + ADMISSION_POOL_SPARE_SLABS (rc86), one
+        2 MiB slab above the strict reading. Pressure reclaim meets it.
+        """
+        self.run_policy(extra=('-DOOM_STRICT_AGED',))
+
     def test_worker_cpp_with_c_allocator_linkage(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
@@ -265,7 +288,7 @@ class PoolHeadroomTest(unittest.TestCase):
         self.assertLess(start.index('AdmissionPoolPressureBudgetMs'),
                         start.index('Context->PoolDemand = pool;'))
 
-    def run_policy(self, cpp=False):
+    def run_policy(self, cpp=False, extra=()):
         source = (RENDER / 'src/pool_windows.c').read_text()
         # R1: the floor verdict shared by growth and the emergency reserve.
         names = ['AdmissionPoolEventState', 'AdmissionPoolFloorReason',
@@ -310,7 +333,7 @@ class PoolHeadroomTest(unittest.TestCase):
                 source = cpp_source
             subprocess.run([
                 os.environ.get('CXX', 'clang++') if cpp else os.environ.get('CC', 'clang'),
-                '-std=c++17' if cpp else '-std=c11', *flags,
+                '-std=c++17' if cpp else '-std=c11', *flags, *extra,
                 *(['-Wno-missing-field-initializers'] if cpp else []),
                 str(source), *objects, '-o', str(exe),
             ], check=True)
