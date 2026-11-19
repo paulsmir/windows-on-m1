@@ -120,7 +120,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("SsAmpPlan(&Ctx->Spk, A, &plan)", glue)
         # Platform prerequisites not present yet (P1 amp bus, P3 speaker link): those executors fail
         # closed.  P2 exists: SDZ requests go to the guard page through the protocol only.
-        for fn in ("static NTSTATUS AmpRun", "static NTSTATUS LinkAction"):
+        for fn in ("static NTSTATUS LinkAction",):
             body = glue[glue.index(fn):]
             body = body[:body.index("\n}\n")]
             self.assertIn("return STATUS_NOT_SUPPORTED;", body, fn)
@@ -301,7 +301,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         run = glue[glue.index("static NTSTATUS AmpRun"):]
         run = run[:run.index("\n}\n")]
         # the one executor: gate, then the transfers; "volume written" only on completed transfers
-        self.assertIn("SsAmpExecute(&Ctx->Spk, NULL, Plan)", run)  # P1: no amp bus yet
+        self.assertIn("SsAmpExecute(&Ctx->Spk, AmpBus(Ctx), Plan)", run)  # NULL until both controllers are up
         self.assertIn("if (r == SS_AMP_REFUSED)\n        return STATUS_ACCESS_DENIED;", run)
         self.assertEqual(glue.count("SsAmpExecute("), 1)
         self.assertNotIn("SsAmpGate(", glue)
@@ -324,6 +324,60 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             self.assertIn("AmpRun(Ctx, &plan)", line)
         self.assertEqual(glue.count("AmpRun(Ctx, &plan)"), 2)
         self.assertIn("..\\common\\src\\speaker_amp_gate.c", (WIN / "AppleAudio.vcxproj").read_text())
+
+    def test_amp_i2c_adapter(self):
+        # F3 (B3 precondition): the amp I2C adapter behind the gate.  Each amp's controller and 7-bit address come
+        # only from the machine table; I2C1 is brought up with the same common sequence as I2C3; every amp
+        # transfer holds the codec's I2cLock (I2C3 is shared with the codec and headset detection); writes are
+        # exactly 2 bytes [reg, value]; reads are 1 byte, and any failure (timeout, NAK, arbitration, jam, RX
+        # empty) is a failed transfer; the adapter is reachable only as the ss_amp_bus of the gated executor.
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        i2c = re.sub(r"/\*.*?\*/", "", (WIN / "src" / "i2c.c").read_text(), flags=re.S)
+
+        def body(text, sig):
+            b = text[text.index(sig):]
+            return b[:b.index("\n}\n")]
+
+        wr = body(glue, "static int AmpBusWrite(")
+        rd = body(glue, "static int AmpBusRead(")
+        for b in (wr, rd):
+            self.assertIn("l = &Ctx->Machine->amps.link[Amp];", b)
+            self.assertIn("if (!AmpRoleOk(Ctx, l->i2c_role))", b)
+            self.assertLess(b.index("WdfWaitLockAcquire(Ctx->I2cLock, NULL);"), b.index("AaI2c"))
+            self.assertLess(b.index("AaI2c"), b.index("WdfWaitLockRelease(Ctx->I2cLock);"))
+            self.assertIn("NT_SUCCESS(status) ? 0 : -1", b)
+        self.assertIn("UCHAR buf[2];", wr)
+        self.assertIn("status = AaI2cWriteOn(Ctx, l->i2c_role, l->i2c_addr, buf, 2);", wr)
+        self.assertIn("status = AaI2cReadRegOn(Ctx, l->i2c_role, l->i2c_addr, (UCHAR)Reg, &v, 1);", rd)
+        ok = body(glue, "static BOOLEAN AmpRoleOk(")
+        self.assertIn("Role == AA_MMIO_CODEC_I2C", ok)
+        self.assertIn("Role == AA_MMIO_AMP_I2C", ok)
+        # the only callers of the role-generic transfers: the codec wrappers in i2c.c and the adapter
+        for src in SOURCES:
+            text = re.sub(r"/\*.*?\*/", "", src.read_text(), flags=re.S)
+            n = len(re.findall(r"\bAaI2c(WriteOn|ReadRegOn)\(", text))
+            if src.name == "speaker.c":
+                self.assertEqual(n, 2, src.name)
+            elif src.name == "i2c.c":
+                self.assertEqual(n, 4, src.name)  # two definitions, two codec wrappers
+            else:
+                self.assertEqual(n, 0, src.name)
+        self.assertIn("return AaI2cWriteOn(Ctx, AA_MMIO_CODEC_I2C, Addr, Data, Len);", i2c)
+        self.assertIn("return AaI2cReadRegOn(Ctx, AA_MMIO_CODEC_I2C, Addr, Reg, Data, Len);", i2c)
+        self.assertNotIn("AA_MMIO_AMP_I2C", without_speaker_blocks((WIN / "src" / "i2c.c").read_text()))
+        # one bring-up sequence for both controllers (revision, CTL_EN, divider, reset)
+        init = body(i2c, "NTSTATUS AaI2cInitBus(")
+        for needle in ("AA_I2C_REG_REV", "AaI2cCtlValue(", "AaI2cReset("):
+            self.assertIn(needle, init)
+        self.assertIn("AaI2cInitBus(Ctx, AA_MMIO_CODEC_I2C, &Ctx->I2cCtl)", body(i2c, "NTSTATUS AaI2cInit("))
+        self.assertIn("AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl)", glue)
+        # the adapter is handed only to the gated executor and the listed read
+        self.assertEqual(len(re.findall(r"\bAmpBusWrite\b", glue)), 2)  # definition + the bus table
+        self.assertEqual(len(re.findall(r"\bAmpBusRead\b", glue)), 2)
+        self.assertEqual(len(re.findall(r"\bAmpBus\(Ctx\)", glue)), glue.count("SsAmpExecute(") + glue.count("SsAmpRead("))
+        # the amp bus exists only in the speaker build
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        self.assertNotIn("AmpI2cCtl", without_speaker_blocks(hdr))
 
     def test_speaker_stage_ceiling_build_property(self):
         # D8: one build property picks the loudest volume code the gate passes; default = the floor; S only with
