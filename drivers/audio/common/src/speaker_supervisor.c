@@ -444,6 +444,8 @@ int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint64_t lease_end)
     switch (ctrl) {
     case SDZP_CTRL_RELEASE:
         r = SdzpReleaseBy(&ss->page, lease_end); /* F-B1: the lease from the model's end, at the write */
+        if (r.cls == SDZP_OK)
+            AgPowerLost(&ss->gate); /* F8: fresh power - defaults, the power-up wait due - before the init plan */
         ss->sdz_release = r;
         ss->sdz_fresh = (uint8_t)(ss->sdz_fresh | 1u);
         break;
@@ -489,8 +491,10 @@ uint32_t SsElapse(struct ss_ctx *ss, uint64_t now)
         ss->time_base += SS_TICK_TICKS;
         AaSpkTime(&ss->model);
         n++;
-        if (had && !ss->model.sdz) /* F7: m1n1 drops up to one drop bound after the deadline */
+        if (had && !ss->model.sdz) { /* F7: m1n1 drops up to one drop bound after the deadline */
             ss->sdz_grace_until = ss->time_base + (uint64_t)SS_SDZ_DROP_BOUND_MS * 10000u;
+            AgPowerLost(&ss->gate); /* F8: the amps lose their registers with the lease */
+        }
     }
     if (!ss->model.sdz)
         ss->held_dvc = 0xffffffffu;

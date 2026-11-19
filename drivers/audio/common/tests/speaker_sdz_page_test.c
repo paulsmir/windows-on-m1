@@ -1600,14 +1600,13 @@ static void TestGateResetOnPowerEdges(void)
         (void)SsElapse(&ss, f.now); /* no timer: the model counts its lease out */
     }
     CHECK(!ss.model.sdz && ss.gate.powerup_due && !ss.gate.dvc_written[0] && !ss.gate.gain_written[1]);
-    /* a granted RELEASE: fresh power, the view at defaults even before the init plan */
-    Up(&ss, &f, 0);
+    /* a granted RELEASE: fresh power, the view at defaults before the init plan runs */
+    B3Setup(&ss, &f, 0);
     ss.gate.powerup_due = 0;
     ss.gate.dvc_written[0] = 1;
     {
         struct aa_spk_act a = {AA_SA_SDZ_RELEASE, 0};
-        ss.model.sdz = 0;
-        SsActionDone(&ss, a, 1, f.now, 0);
+        CHECK(SsSdzRequest(&ss, SDZP_CTRL_RELEASE, SsLeaseEnd(&ss, a)) == 0);
     }
     CHECK(ss.gate.powerup_due && !ss.gate.dvc_written[0]);
 }
