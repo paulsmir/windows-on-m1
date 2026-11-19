@@ -265,6 +265,46 @@ class AppleIspContract(unittest.TestCase):
                     self.assertIsNone(self.ADDRESS_CLASS.search(t.split("/*")[0]), t)
         self.assertGreater(checked, 20)
 
+    # Round 3: every non-diagnostic receipt value has a declared class; a new
+    # value fails until it is classified (no addresses, no identifiers).
+    RECEIPT_CLASSES = {
+        "AispStep": "status", "AispStage": "version", "AispStatus": "status", "AispSocId": "model",
+        "AispOsFirmware": "version", "AispBootPhase": "status", "AispBootError": "status",
+        "AispRevision": "version", "AispChanCount": "count", "AispExtraSize": "size",
+        "AispLastCmdOpcode": "status", "AispLastCmdStatus": "status", "AispChannels": "count",
+        "AispSensorVersion": "model", "AispSensorSerialRead": "flag", "AispSensorSerialLength": "size",
+        "AispFirmwareBoots": "count", "AispIspIrqs": "count", "AispIrqConnect": "status",
+        "AispSmMallocs": "count", "AispSmFrees": "count", "AispS2aHeld": "count", "AispDartFaults": "count",
+        "AispDartFaultInstance": "index", "AispDartFaultError": "status", "AispFramesDelivered": "count",
+        "AispFramesDropped": "count", "AispSetfileSize": "size", "AispSetfileState": "status",
+        "AispFaultTeardowns": "count", "AispDartInvalTimeouts": "count", "AispDmaLeakedRegions": "count",
+        "AispQuiesceTimeouts": "count", "AispSvcFaulted": "flag", "AispDapfEntries": "count",
+        "AispDapfError": "status", "AispDapfProgrammed": "count", "AispDapfVerifyPass": "flag",
+        "AispDapfVerifiedSlots": "count", "AispParentPowerRefusals": "count",
+        "AispDartErrorWordsAtInit": "status",
+    }
+
+    def test_receipt_values_are_classified(self):
+        drv = (WEBCAM / "windows/driver.c").read_text()
+        body = drv[drv.index("VOID AispWriteReceipt("):]
+        body = body[: body.index("\n}\n")]
+        stack, names = [], []
+        for line in body.splitlines():
+            t = line.strip()
+            if t.startswith("#if"):
+                stack.append([t, False])
+            elif t.startswith("#else") and stack:
+                stack[-1][1] = True
+            elif t.startswith("#endif") and stack:
+                stack.pop()
+            else:
+                m = re.match(r'(?:Put\w+\(key, |RtlInitUnicodeString\(&n, )L"(\w+)"', t)
+                if m and not any(c == "#if AISP_DIAG" and not e for c, e in stack):
+                    names.append(m.group(1))
+        unclassified = [n for n in names if n not in self.RECEIPT_CLASSES]
+        self.assertEqual(unclassified, [], "classify every non-diagnostic receipt value")
+        self.assertNotIn("address", set(self.RECEIPT_CLASSES.values()))
+
     def test_round2_windows_layer_decisions(self):
         """Round 2: R1 the teardown and the resume use the core policy; R3 the
         frame pages are zeroed after DartInvalidate on the normal path; R4

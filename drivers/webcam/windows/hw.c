@@ -157,23 +157,33 @@ static NTSTATUS AllocPage16k(PAISP_DEVICE Dev, SIZE_T Size, PVOID *Va, PVOID *Ba
 #define DREG(d, off) ((volatile ULONG *)((d) + (off)))
 
 /* Register sequences follow m1n1 src/dart.c for the SoC's DART format. */
-static VOID DartInvalidate(PAISP_DEVICE Dev)
+/* Returns FALSE if any instance still reported busy after 100 us: the
+ * invalidation is then not proven complete (round-3 minor). */
+static BOOLEAN DartInvalidate(PAISP_DEVICE Dev)
 {
     const struct aisp_dart_format *f = aisp_dart_format(Dev->Soc->dart_gen);
     UINT32 select, cmd;
+    BOOLEAN done = TRUE;
     aisp_dart_inval(f, Dev->Soc->dart_sid, &select, &cmd);
     KeMemoryBarrier();
     for (ULONG i = 0; i < Dev->Soc->dart_count; i++) {
         volatile UCHAR *d = Dev->WindowVa[WIN_DART(i)];
+        BOOLEAN idle = FALSE;
         if (f->inval_select_reg != 0)
             WRITE_REGISTER_ULONG(DREG(d, f->inval_select_reg), select);
         WRITE_REGISTER_ULONG(DREG(d, f->inval_cmd_reg), cmd);
         for (ULONG n = 0; n < 100; n++) {
-            if (!(READ_REGISTER_ULONG(DREG(d, f->inval_cmd_reg)) & f->inval_busy))
+            if (!(READ_REGISTER_ULONG(DREG(d, f->inval_cmd_reg)) & f->inval_busy)) {
+                idle = TRUE;
                 break;
+            }
             KeStallExecutionProcessor(1);
         }
+        done = done && idle;
     }
+    if (!done)
+        Dev->DartInvalTimeouts++;
+    return done;
 }
 
 static NTSTATUS DartInit(PAISP_DEVICE Dev)
@@ -219,8 +229,7 @@ static NTSTATUS DartInit(PAISP_DEVICE Dev)
             WRITE_REGISTER_ULONG(DREG(d, aisp_dart_ttbr_reg(f, sid, t)), 0);
         WRITE_REGISTER_ULONG(DREG(d, aisp_dart_tcr_reg(f, sid)), f->tcr_enable);
     }
-    DartInvalidate(Dev);
-    return STATUS_SUCCESS;
+    return DartInvalidate(Dev) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT; /* boot fails closed */
 }
 
 /* Check-then-commit (core aisp_dart_map_precheck): every page is validated
@@ -255,8 +264,7 @@ static NTSTATUS DartMap(PAISP_DEVICE Dev, UINT64 Iova, UINT64 Pa, UINT64 Size)
         UINT32 l1 = aisp_dart_l1_index(Iova + o), l2i = aisp_dart_l2_index(Iova + o);
         ((volatile UINT64 *)Dev->L2Va[l1])[l2i] = aisp_dart_pte(aisp_dart_format(Dev->Soc->dart_gen), Pa + o);
     }
-    DartInvalidate(Dev);
-    return STATUS_SUCCESS;
+    return DartInvalidate(Dev) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
 }
 
 /* ------------------------------------------- service model (core aisp_svc) */
@@ -511,7 +519,7 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
 }
 
 /* --------------------------------------------------------- boot/stop --- */
-static VOID ReleaseDma(PAISP_DEVICE Dev)
+static VOID ReleaseDma(PAISP_DEVICE Dev, BOOLEAN Free)
 {
     /* Round 2, R4: every region goes back to Windows zeroed - firmware heap
      * (SHAREDMALLOC), metadata, data/setfile, frames, IPC - after the ASC halt
@@ -520,7 +528,10 @@ static VOID ReleaseDma(PAISP_DEVICE Dev)
         if (Dev->Region[i].AllocBase != NULL) {
             if (Dev->Region[i].Va != NULL)
                 RtlZeroMemory(Dev->Region[i].Va, (SIZE_T)Dev->Region[i].Size);
-            MmFreeContiguousMemory(Dev->Region[i].AllocBase);
+            if (Free)
+                MmFreeContiguousMemory(Dev->Region[i].AllocBase);
+            else
+                Dev->DmaLeakedRegions++;
         }
     RtlZeroMemory(Dev->Region, sizeof(Dev->Region));
     Dev->RegionCount = 0;
@@ -709,14 +720,33 @@ static VOID PolicyLoad(PAISP_DEVICE Dev, struct aisp_dev_state *P)
     P->device_fault = InterlockedCompareExchange(&Dev->DeviceFault, 0, 0) != 0;
     P->dart_faulted = InterlockedCompareExchange(&Dev->DartFaulted, 0, 0) != 0;
     P->in_d0 = Dev->InD0 != FALSE;
+    P->gen = Dev->StreamGen;
 }
 
-static VOID PolicyStore(PAISP_DEVICE Dev, const struct aisp_dev_state *P)
+/* Round 3 H2: the fault flags are never written back blindly.  DeviceFault
+ * is only ever set here (cleared only by AispHwAcquire); a latch the policy
+ * consumed is cleared only if it is still the one that was loaded. */
+static VOID PolicyStore(PAISP_DEVICE Dev, const struct aisp_dev_state *Loaded, const struct aisp_dev_state *P)
 {
     Dev->Stream = P->stream;
     Dev->ClientAcquired = P->client_acquired ? TRUE : FALSE;
-    InterlockedExchange(&Dev->DeviceFault, P->device_fault ? 1 : 0);
-    InterlockedExchange(&Dev->DartFaulted, P->dart_faulted ? 1 : 0);
+    if (P->device_fault)
+        InterlockedExchange(&Dev->DeviceFault, 1);
+    if (Loaded->dart_faulted && !P->dart_faulted)
+        (void)InterlockedCompareExchange(&Dev->DartFaulted, 0, 1);
+}
+
+/* Fault work item (round 3 G2): true if the item's generation is still the
+ * current stream and a channel is held. */
+BOOLEAN AispHwFaultWorkApplies(PAISP_DEVICE Dev)
+{
+    struct aisp_dev_state p;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    PolicyLoad(Dev, &p);
+    BOOLEAN applies = aisp_policy_fault_work(&p, Dev->FaultGen) ? TRUE : FALSE;
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    return applies;
 }
 
 BOOLEAN AispHwResumeShouldRestart(PAISP_DEVICE Dev)
@@ -736,8 +766,21 @@ VOID AispHwAcquire(PAISP_DEVICE Dev)
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
     PolicyLoad(Dev, &p);
     aisp_policy_acquire(&p);
-    PolicyStore(Dev, &p);
+    Dev->Stream = p.stream;
+    Dev->ClientAcquired = TRUE;
+    Dev->StreamGen = p.gen;
+    /* The one place a fault is forgotten: a new user action, ISP off. */
+    InterlockedExchange(&Dev->DeviceFault, 0);
+    InterlockedExchange(&Dev->DartFaulted, 0);
     KeReleaseSpinLock(&Dev->StreamLock, irql);
+}
+
+/* Session op `faulted` (round 3 H3): a fault seen since the start began. */
+static bool SsFaulted(void *Ctx)
+{
+    PAISP_DEVICE Dev = Ctx;
+    return InterlockedCompareExchange(&Dev->DeviceFault, 0, 0) != 0 ||
+           InterlockedCompareExchange(&Dev->DartFaulted, 0, 0) != 0;
 }
 
 static VOID SsPowerOff(void *Ctx)
@@ -794,6 +837,7 @@ static const struct aisp_session_ops *SsOps(PAISP_DEVICE Dev)
     Dev->SsOps.shutdown = SsShutdown;
     Dev->SsOps.stop_channel = SsStopChannel;
     Dev->SsOps.scrub = SsScrub;
+    Dev->SsOps.faulted = SsFaulted;
     Dev->SsOps.ctx = Dev;
     return &Dev->SsOps;
 }
@@ -896,8 +940,7 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
     for (ULONG i = 0; i < AISP_MAX_L2; i++)
         if (Dev->L2Va[i] != NULL)
             RtlZeroMemory(Dev->L2Va[i], AISP_PAGE);
-    if (Dev->L1Va != NULL)
-        DartInvalidate(Dev);
+    BOOLEAN unmapped = Dev->L1Va == NULL || DartInvalidate(Dev);
     ScrubFrameDma(Dev); /* round 2, R3: ASC halted and the DART mapping gone, then the frame pages */
     aisp_shutdown(&Dev->Ops, &Dev->Boot);
     {
@@ -905,8 +948,11 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
         KeAcquireSpinLock(&Dev->SvcLock, &irql);
         int rc = aisp_svc_release(&Dev->Svc); /* DRAINED -> OFF */
         KeReleaseSpinLock(&Dev->SvcLock, irql);
+        /* An invalidation not proven complete: the pages are zeroed but never
+         * returned to Windows (leaked), since a stale translation could still
+         * reach them (round-3 minor). */
         if (rc == AISP_OK)
-            ReleaseDma(Dev);
+            ReleaseDma(Dev, unmapped);
     }
 }
 
@@ -998,7 +1044,10 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
                                               IsrDartRead, IsrDartWrite, Dev, &Dev->DartFault);
         if (n != 0) {
             InterlockedExchangeAdd(&Dev->DartFaults, (LONG)n);
+            /* core aisp_policy_isr_fault: latch + sticky, at DIRQL, so no
+             * later step can lose the fact (round 3 H1). */
             InterlockedExchange(&Dev->DartFaulted, 1);
+            InterlockedExchange(&Dev->DeviceFault, 1);
             claimed = TRUE;
         }
     }
@@ -1042,14 +1091,20 @@ VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
          * staged frame is dropped) and queues the fault teardown; without a
          * channel the latch is cleared (core aisp_policy_dart_fault). */
         struct aisp_dev_state p;
+        uint32_t gen = 0;
         KIRQL irql;
         KeAcquireSpinLock(&Dev->StreamLock, &irql);
+        RtlZeroMemory(&p, sizeof(p));
         p.stream = Dev->Stream;
         p.dart_faulted = true;
-        BOOLEAN held = aisp_policy_dart_fault(&p) ? TRUE : FALSE;
+        p.gen = Dev->StreamGen;
+        BOOLEAN held = aisp_policy_dart_fault(&p, &gen) ? TRUE : FALSE;
         Dev->Stream = p.stream;
+        InterlockedExchange(&Dev->DeviceFault, 1); /* sticky (also set by the ISR) */
         if (!p.dart_faulted)
-            InterlockedExchange(&Dev->DartFaulted, 0);
+            (void)InterlockedCompareExchange(&Dev->DartFaulted, 0, 1);
+        if (held)
+            Dev->FaultGen = gen; /* round 3 G2: the item belongs to this generation */
         Dev->ReadyFrame = -1;
         KeReleaseSpinLock(&Dev->StreamLock, irql);
         /* P3: tear the channel down without waiting for the client. */
@@ -1373,15 +1428,16 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
  * BUFFER_RETURN, scrub and shutdown (core aisp_session_stop). */
 VOID AispHwStopStream(PAISP_DEVICE Dev)
 {
-    struct aisp_dev_state p;
+    struct aisp_dev_state p, loaded;
     KIRQL irql;
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
     PolicyLoad(Dev, &p);
+    loaded = p;
     /* Round 2, R1: a teardown that starts from FAULT (or with a DART fault
      * latched) ends the acquisition and records the device fault, whichever
      * path runs it first: fault work, D3, PnP stop, pin stop. */
     BOOLEAN active = aisp_policy_teardown(&p) ? TRUE : FALSE;
-    PolicyStore(Dev, &p);
+    PolicyStore(Dev, &loaded, &p);
     Dev->ReadyFrame = -1; /* nothing more leaves the driver */
     KeReleaseSpinLock(&Dev->StreamLock, irql);
     if (p.device_fault)

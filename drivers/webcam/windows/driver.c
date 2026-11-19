@@ -185,7 +185,6 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispBootError", (ULONG)Dev->Boot.error);
     PutDword(key, L"AispRevision", Dev->Boot.revision);
     PutDword(key, L"AispChanCount", Dev->Boot.stage1.chan_count);
-    PutDword(key, L"AispArgsOffset", Dev->Boot.stage1.args_offset);
     PutDword(key, L"AispExtraSize", Dev->Boot.stage1.extra_size);
     PutDword(key, L"AispLastCmdOpcode", Dev->LastCmdOpcode);
     PutDword(key, L"AispLastCmdStatus", (ULONG)Dev->LastCmdStatus);
@@ -214,6 +213,8 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
     PutDword(key, L"AispSetfileState", Dev->SetfileState);
     PutDword(key, L"AispFaultTeardowns", Dev->FaultTeardowns);
+    PutDword(key, L"AispDartInvalTimeouts", Dev->DartInvalTimeouts);
+    PutDword(key, L"AispDmaLeakedRegions", Dev->DmaLeakedRegions);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
     /* DAPF (DAPF.md option A): entries of this boot, the step's result and the
@@ -244,6 +245,7 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutQword(key, L"AispFwTextPhys", Dev->Machine.seg[0].phys);
     PutQword(key, L"AispFwDataPhys", Dev->Machine.seg[1].phys);
     PutQword(key, L"AispTableIova", Dev->Boot.table_iova);
+    PutDword(key, L"AispArgsOffset", Dev->Boot.stage1.args_offset); /* offset in the firmware's region */
     PutBinary(key, L"AispDartFault", &Dev->DartFault, sizeof(Dev->DartFault)); /* instance, ERROR, ADDR lo/hi */
     PutBinary(key, L"AispDapfReadback", Dev->DapfReadback,
               Dev->Dapf.count * (ULONG)sizeof(Dev->DapfReadback[0])); /* slots 0..count-1 */
@@ -510,7 +512,10 @@ VOID AispFaultWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     /* Round 2, R1: the policy decides inside the common teardown; whichever
      * of fault work, D3 or PnP stop runs first records the fault. */
     ULONG before = dev->FaultTeardowns;
-    AispHwStopStream(dev);
+    /* Round 3 G2: a stale item (its stream already torn down, or a newer
+     * acquisition since) does nothing (core aisp_policy_fault_work). */
+    if (AispHwFaultWorkApplies(dev))
+        AispHwStopStream(dev);
     torn = dev->FaultTeardowns != before;
     AispStateUnlock(dev);
     if (torn)

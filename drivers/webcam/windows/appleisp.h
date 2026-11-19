@@ -174,7 +174,11 @@ typedef struct _AISP_DEVICE {
     LONG ResumeOutstanding;
     PIO_WORKITEM FaultWork;   /* DART fault -> teardown at PASSIVE (privacy review P3) */
     LONG FaultOutstanding;
-    volatile LONG DeviceFault; /* the stream ended on a device fault: the pin reports an error */
+    volatile LONG DeviceFault; /* sticky "fault seen" (core device_fault): set by the ISR, cleared only by a new acquisition */
+    ULONG StreamGen;          /* core gen: incremented by every acquisition (StreamLock) */
+    ULONG FaultGen;           /* generation the queued fault work belongs to (round 3 G2) */
+    ULONG DartInvalTimeouts;  /* receipt: DART invalidations not confirmed */
+    ULONG DmaLeakedRegions;   /* receipt: regions zeroed but kept (invalidation unconfirmed) */
     ULONG FaultTeardowns;     /* receipt */
     struct aisp_session_ops SsOps; /* core sequencer callbacks (hw.c SsOps) */
     NTSTATUS SsStatus;        /* status of the step that failed in the last sequence */
@@ -257,6 +261,7 @@ NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
 VOID AispHwSetRegsLive(PAISP_DEVICE Dev, BOOLEAN Live);
 BOOLEAN AispHwResumeShouldRestart(PAISP_DEVICE Dev); /* StateLock held; core aisp_policy_resume_restart */
+BOOLEAN AispHwFaultWorkApplies(PAISP_DEVICE Dev);    /* StateLock held; core aisp_policy_fault_work */
 VOID AispHwAcquire(PAISP_DEVICE Dev);                /* StateLock held; core aisp_policy_acquire */
 IO_WORKITEM_ROUTINE AispFaultWork;
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);

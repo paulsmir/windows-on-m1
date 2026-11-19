@@ -795,6 +795,7 @@ struct aisp_session_ops {
     void (*shutdown)(void *ctx);     /* quiesce, SUSPEND, ASC halt, DART clear, scrub DMA, power off */
     void (*stop_channel)(void *ctx); /* CH_STOP + BUFFER_RETURN, stream back to IDLE */
     void (*scrub)(void *ctx);        /* zero every host copy of frame data */
+    bool (*faulted)(void *ctx);      /* round 3 H3: a fault was seen since this start began (may be NULL) */
     void *ctx;
 };
 int aisp_session_power_up(const struct aisp_session_ops *o);
@@ -807,10 +808,22 @@ void aisp_session_stop(const struct aisp_session_ops *o);
  * device_fault, dart_faulted (atomics), in_d0 (StateLock). */
 struct aisp_dev_state {
     enum aisp_stream_state stream;
-    bool client_acquired, device_fault, dart_faulted, in_d0;
+    bool client_acquired;
+    bool device_fault; /* sticky "fault seen" (round 3 H1): set by the ISR, cleared only by a new acquisition */
+    bool dart_faulted; /* the ISR's latch, consumed by the DPC or a teardown */
+    bool in_d0;
+    uint32_t gen;      /* stream generation: incremented by every acquisition (G2) */
 };
-/* A new acquisition (pin STOP -> ACQUIRE, a user action). */
+/* A new acquisition (pin STOP -> ACQUIRE, a user action): clears the fault,
+ * starts a new generation. */
 void aisp_policy_acquire(struct aisp_dev_state *d);
+/* ISR, DART fault found: latch it and record it sticky. */
+void aisp_policy_isr_fault(struct aisp_dev_state *d);
+/* Fault work item queued for generation `gen`: true if it must tear down
+ * (same generation and a channel is held); a stale item does nothing. */
+bool aisp_policy_fault_work(const struct aisp_dev_state *d, uint32_t gen);
+/* A start in progress must fail (round 3 H3). */
+bool aisp_policy_start_faulted(const struct aisp_dev_state *d);
 /* Start of every teardown (pin stop/close, D3, PnP stop, fault work, start
  * failure).  If the stream holds a channel and it is FAULT or a DART fault is
  * latched, the acquisition ends and the device fault is recorded.  The latch
@@ -818,9 +831,10 @@ void aisp_policy_acquire(struct aisp_dev_state *d);
 bool aisp_policy_teardown(struct aisp_dev_state *d);
 /* D0 resume: restart only in D0, with an acquisition that saw no fault, from IDLE. */
 bool aisp_policy_resume_restart(const struct aisp_dev_state *d);
-/* DPC with a DART fault latched: a held channel moves to FAULT and a fault
- * teardown must be queued (true); without a channel the latch is cleared. */
-bool aisp_policy_dart_fault(struct aisp_dev_state *d);
+/* DPC with a DART fault latched: the fault is recorded sticky; a held channel
+ * moves to FAULT and a fault teardown must be queued for *gen (true); without
+ * a channel the latch is cleared. */
+bool aisp_policy_dart_fault(struct aisp_dev_state *d, uint32_t *gen);
 int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next);
 
 /* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,

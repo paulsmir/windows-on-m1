@@ -28,8 +28,11 @@
  * 11 = privacy round 2 R1-R8: core device policy (fault consequence in every
  *      teardown, resume condition), receipts by class, scrub after the DART
  *      invalidation, every region zeroed, PinSetDataFormat under StateLock,
- * 12 = 11 + the pin's own video intersect handler (S2/S3 format negotiation). */
-#define AISP_MINOR 12
+ * 12 = 11 + the pin's own video intersect handler (S2/S3 format negotiation),
+ * 13 = privacy round 3 H1-H3/G2: sticky fault seen at DIRQL, atomic latch,
+ *      a fault fails a start, fault work bound to its generation; DART
+ *      invalidation result (pages kept on a timeout); receipts classified. */
+#define AISP_MINOR 13
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO

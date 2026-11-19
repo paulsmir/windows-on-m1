@@ -33,21 +33,35 @@ int aisp_session_power_up(const struct aisp_session_ops *o)
     return rc;
 }
 
+/* Round 3 H3: a fault seen since the start began fails it (checked after the
+ * firmware boot and after every later step). */
+static int start_step(const struct aisp_session_ops *o, enum aisp_session_step s)
+{
+    int rc = o->step(o->ctx, s);
+    if (rc == AISP_OK && o->faulted && o->faulted(o->ctx))
+        rc = AISP_E_STATE;
+    return rc;
+}
+
 int aisp_session_start(const struct aisp_session_ops *o, bool hold_only)
 {
     int rc = aisp_session_power_up(o);
     if (rc != AISP_OK)
         return rc; /* power_up left nothing powered */
-    rc = o->step(o->ctx, AISP_SS_CONFIGURE);
+    if (o->faulted && o->faulted(o->ctx)) {
+        teardown_booted(o); /* a fault during the firmware boot */
+        return AISP_E_STATE;
+    }
+    rc = start_step(o, AISP_SS_CONFIGURE);
     if (rc == AISP_OK && hold_only) {
-        rc = o->step(o->ctx, AISP_SS_HOLD);
+        rc = start_step(o, AISP_SS_HOLD);
         if (rc == AISP_OK)
             rc = AISP_E_STATE; /* S2a: a hold never becomes a stream */
     }
     if (rc == AISP_OK)
-        rc = o->step(o->ctx, AISP_SS_CH_START);
+        rc = start_step(o, AISP_SS_CH_START);
     if (rc == AISP_OK)
-        rc = o->step(o->ctx, AISP_SS_SUBMIT_FRAMES);
+        rc = start_step(o, AISP_SS_SUBMIT_FRAMES);
     if (rc != AISP_OK)
         teardown_booted(o); /* review P1: every failure after boot ends OFF */
     return rc;
@@ -65,6 +79,16 @@ void aisp_policy_acquire(struct aisp_dev_state *d)
         return;
     d->client_acquired = true;
     d->device_fault = false;
+    d->dart_faulted = false;
+    d->gen++;
+}
+
+void aisp_policy_isr_fault(struct aisp_dev_state *d)
+{
+    if (!d)
+        return;
+    d->dart_faulted = true;
+    d->device_fault = true;
 }
 
 bool aisp_policy_teardown(struct aisp_dev_state *d)
@@ -72,7 +96,7 @@ bool aisp_policy_teardown(struct aisp_dev_state *d)
     if (!d)
         return false;
     bool held = aisp_stream_needs_teardown(d->stream);
-    if (held && (d->stream == AISP_STREAM_FAULT || d->dart_faulted)) {
+    if (d->stream == AISP_STREAM_FAULT || d->dart_faulted || d->device_fault) {
         d->device_fault = true;
         d->client_acquired = false; /* no restart without a new user action */
     }
@@ -86,14 +110,27 @@ bool aisp_policy_resume_restart(const struct aisp_dev_state *d)
            d->stream == AISP_STREAM_IDLE;
 }
 
-bool aisp_policy_dart_fault(struct aisp_dev_state *d)
+bool aisp_policy_dart_fault(struct aisp_dev_state *d, uint32_t *gen)
 {
     if (!d)
         return false;
+    d->device_fault = true; /* sticky, whatever the stream state (round 3 H1) */
     if (!aisp_stream_needs_teardown(d->stream)) {
         d->dart_faulted = false; /* no channel: nothing to tear down (round 2, R8) */
         return false;
     }
     d->stream = AISP_STREAM_FAULT;
+    if (gen)
+        *gen = d->gen;
     return true;
+}
+
+bool aisp_policy_fault_work(const struct aisp_dev_state *d, uint32_t gen)
+{
+    return d && gen == d->gen && aisp_stream_needs_teardown(d->stream);
+}
+
+bool aisp_policy_start_faulted(const struct aisp_dev_state *d)
+{
+    return d && (d->device_fault || d->dart_faulted);
 }
