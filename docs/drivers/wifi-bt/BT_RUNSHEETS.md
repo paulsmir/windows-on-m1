@@ -1862,3 +1862,37 @@ That is, every `StackFail` entry is `0x??0C200A` and is followed in `StackCmd` /
   - It holds the last 16 stack commands, oldest first, overwritten in a ring.
   - A tail read within 16 commands of the failure shows the pair; after that the pair is gone.
   - With the advertising cycle at about 6 commands (2006, 2008, 200C, 200A, 2005, 200A), one tail read covers roughly the last two to three cycles.
+
+---
+
+## 2026-11-19 night: candidates 0.0.21.0 / 0.0.22.0 / 0.0.23.0, reconnect derivation, 1 Hz gap analysis
+
+Full report: `bt-night-20261119.md` in the architect's shared notes folder.
+
+| Package | Commit | Builder | Signed sys / cat | Contents |
+|---|---|---|---|---|
+| 0.0.21.0 | f741e4da6 | r26 | `0eb9e775f6e45c5a9b160da452db60332b7311e2248b5ae7406a34ae26c0a4f1` / `a8f0cc65b333c555493515d1bbc68913cf6ef08d1ce0b6ffe0c1725f4eb1d7a5` | `StackFailOther`; soak gate `StackFailOther` = 0 |
+| 0.0.22.0 | 1b680ebb0 | r27 | `9698b62a731068f13049db485805771e8a12083a743ab148a6aa384193092d55` / `749f5b574ea8fcfe34b016b39a9479f3f0ced4b79ee2509cbc115a87393a2887` | + receive-path timing (`AclGap*`, `PollLate*`), radio-activity parameters (`Rad*`); receipts only; **recommended soak candidate** |
+| 0.0.23.0 | 047a3f9cb | r28 | `b02646dbc02f59df0fcce26a8eafada76e50b7253b7697e79d5fa2ec097343e7` / `5a2e560ff0eec6874aee866577742800b5cbd718b215d96f9c86b50b13022432` | + c2: wait lock across the chip start, shutdown notification and D0Exit; no chip start after a shutdown is seen (`BtFailStep` 26).  **Behaviour change, needs cross-review** |
+
+**Mouse reconnect** (derived; no driver change):
+- The mouse's identity is a static random address, so (b) is excluded.
+- Windows reconnects host-side: passive scan from boot, no accept list, then a direct create after it hears the bonded identity.
+- The radio was up from boot at the click, so (c) is excluded.
+- Nothing on the path is refused or delayed.
+- At the click the mouse was not on its Bluetooth channel (no light).
+- The 16:00Z connection was a re-pairing (SMP 14 / 9).
+- **Test:** after a restart with the new bond, mouse on Bluetooth with the light confirmed, one click.  Expected: `LesCreate` +1 with `LesCreateLast` 0x01000100, `LesConnOk` +1, `AclRxCh2` unchanged.
+
+**1 Hz gaps (EXP2738):**
+- **Excluded by existing receipts:**
+  - LE scan: `LesReports` frozen, `ScanOn` = `ScanOff`;
+  - periodic commands, advertising cycles, connection updates: `CmdTx`, `EventsRx`, `StackFailTotal` and `LeMeta03` flat;
+  - our poll: 391.5 ticks/s during the series vs about 392 idle.
+- **Open:** classic page/inquiry scan (Write_Scan_Enable 3 at tier 4), continuous advertising, coexistence windows, mouse latency.
+- 0.0.22.0's `Rad*` and `AclGap*` separate them.
+
+**Tests:**
+- `test_timing`;
+- `test_lescan` §4b;
+- `test_start_walk` `WALK_EARLY`: RED on the 0.0.22.0 order (`o15 o15`), GREEN with the gate.
