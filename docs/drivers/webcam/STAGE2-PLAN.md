@@ -43,6 +43,14 @@ The ISP and DART MMIO are already reachable (EXP2740), so the camera adds no sta
 
 ## 3. Smallest falsifiable step that keeps the camera off: **S1b**
 
+> **Correction, 2026-11-19.** S1b now routes **both** lines (246 and 251), not 246 alone.
+> - The existing m1n1 `HV_CAMERA_ISP` code registers both or neither, so no m1n1 code change is needed. The request is in `CAMERA-S1B-M1N1-REQUEST.md`, in the architect's notes.
+> - The driver handles the DART line now: U10 is in `5cd17f32`.
+> - Route budget on contract v2: 13 + 2 = 15 of 32.
+> - Run sheet: `S1B-RUNSHEET.md`.
+>
+> The text below is the 2026-11-18 version.
+
 **Variable: "ISP interrupt path live".** The m1n1 route and the driver's connect are one observable: neither alone changes any receipt. A route without a connected ISR stays masked at the vGIC; a connect without a route never fires.
 
 **m1n1.** `f22f2186` + route AIC 246 → vINTID 246, level. **AIC 251 is not routed** in S1b, so N2/U10 is excluded from this step.
