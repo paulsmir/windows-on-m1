@@ -350,6 +350,21 @@ nothing prevents it either.
     2 ms of SDZ going high (F6: the init plan starts with the delay; the gate refuses earlier transfers).
     Also allowed: a delay op up to 10 ms. Everything else is refused: any other register, op kind or mask, a value
     with bits outside the mask, an amp index beyond the machine's, reads, any non-amp block.
+  - **Review track A (round 6) additions:**
+    - F-A1: the 2 ms waits are clock facts. The executor waits until the bus clock (`now_us`, the interrupt time)
+      shows each delay, calling the delay again when it returned early (at most `SS_WAIT_TRIES`); the gate counts a
+      wait only by its measured length (`AgWaited`), requires a 2 ms wait after a software reset too (per amp), and
+      checks every transfer right before it goes out (`AgLive`).
+    - F-A2: no amp controller is touched without m1n1's grant (`SsAmpBusPowered`: m1n1 grants only after its
+      amp-bus power action ran cleanly, D6). The D0 entry brings up no amp controller; I2C1 comes up inside the
+      adapter at the first granted transfer of each D0 period.
+    - F-B1: RELEASE / RENEW carry the model's own end (`SsLeaseEnd`); the page layer computes the milliseconds with
+      the clock read right before the CTRL write and gives back, at once, a grant that landed more than
+      `SDZP_LEASE_SLACK` (2 ms) late (REVOKE `L_LATE`). SdzGuardRcpt v5 (by_reason slot 44, `ctrl_resends`).
+    - Low items: a MODIFY reads its byte twice and a kept bit that differs refuses the write; a dropped CTRL write
+      is sent again with the same sequence (at most `SDZP_CTRL_RESENDS`) before HARD; each amp bus's speed comes from
+      the machine table; a DROP that fails after a grant holds link bring-up off until the model's end + slack +
+      m1n1's drop bound.
   - **Clamp semantics:** the floor is the maximum attenuation the model ever requires; the gate never makes a write
     louder, only more attenuating (volume) or lower (gain). In the closed-loop test (six runs on the RENEW page, 1.2M steps, every amp plan executed through the gate)
     the gate never refuses or clamps a model plan: the clamp is a backstop, not a second decision maker.
