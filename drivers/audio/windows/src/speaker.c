@@ -321,7 +321,9 @@ static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
         }
         /* run order (after EXP2774): the 32-register snapshot after the amp init, before FSM_START executes */
         snap = SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now);
+        AaSenseAmpBefore(Ctx, a); /* sense receipts v2: no chunk straddling a teardown or volume write is ACTIVE */
         SsActionDone(&Ctx->Spk, a, Execute(Ctx, a, now) ? 1 : 0, now, Ctx->SpkSenseSeq);
+        AaSenseAmpAfter(Ctx, a);
         (VOID)SsReadBackAfter(&Ctx->Spk, AmpBus(Ctx), a, now); /* the registers after ACTIVE */
         if (snap || Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail != reads)
             AmpReceiptWrite(Ctx);

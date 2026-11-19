@@ -69,7 +69,45 @@ VOID AaSensePrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->SenseRunning = FALSE;
     Ctx->SenseLinkValid = FALSE;
     AaSnrReset(&Ctx->SenseRcpt);
+    if (Ctx->Machine->protection && Ctx->Machine->protection->speaker_count >= 2u) {
+        const struct sp_model_params *p = Ctx->Machine->protection;
+        AaSnrSetVoltageChannels(&Ctx->SenseRcpt, p->spk[0].vs_chan, p->spk[1].vs_chan);
+    }
+    Ctx->SensePrevActive = FALSE;
     WdfSpinLockRelease(Ctx->StreamLock);
+    InterlockedExchange(&Ctx->SenseAmpActive, 0);
+}
+
+/* v2 (after EXP2780): the amp state for the chunk tags, from the speaker drain (SpkLock).  Each change of state, and
+ * each volume write, bumps the epoch, so the DPC tags no chunk that straddles one. */
+static VOID SenseAmpSet(PAA_DEVICE_CONTEXT Ctx, LONG Active, BOOLEAN Bump)
+{
+    if (InterlockedExchange(&Ctx->SenseAmpActive, Active) != Active || Bump)
+        InterlockedIncrement(&Ctx->SenseAmpEpoch);
+}
+
+VOID AaSenseAmpBefore(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ struct aa_spk_act A)
+{
+    switch (A.kind) {
+    case AA_SA_AMP_SHUTDOWN:
+    case AA_SA_SDZ_LOW:
+    case AA_SA_FSM_STOP:
+    case AA_SA_FSM_UNPREPARE:
+    case AA_SA_SENSE_STOP:
+        SenseAmpSet(Ctx, 0, FALSE); /* the amps leave ACTIVE (or may): before the action */
+        break;
+    case AA_SA_AMP_DVC:
+        SenseAmpSet(Ctx, Ctx->SenseAmpActive, TRUE); /* the level changes inside the chunk */
+        break;
+    default:
+        break;
+    }
+}
+
+VOID AaSenseAmpAfter(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ struct aa_spk_act A)
+{
+    UNREFERENCED_PARAMETER(A);
+    SenseAmpSet(Ctx, (Ctx->Spk.model.amp == AA_AMP_ACTIVE && Ctx->Spk.model.sdz) ? 1 : 0, FALSE);
 }
 
 /* ------------------------------------------------- device model hooks (LinkLock) -- */
@@ -300,6 +338,7 @@ NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_con
                          ? STATUS_DEVICE_CONFIGURATION_ERROR : AaRunPlan(Ctx, &plan);
             Ctx->SenseCompleted = 0;
             Ctx->SenseFirstQpc = Ctx->SenseLastQpc = 0;
+            Ctx->SensePrevActive = FALSE;
             InterlockedExchange(&Ctx->SenseErrPending, 0);
             if (NT_SUCCESS(status))
                 status = SensePush(Ctx, 0);
@@ -394,6 +433,9 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
     while (!(READ_REGISTER_ULONG(SnAd(Ctx, AA_ADMAC_REG_REPORT_RING(ch))) & AA_ADMAC_RING_EMPTY)) {
         ULONG i, buf = (ULONG)(Ctx->SenseCompleted % AA_RT_RING_PACKETS);
         const AA_RT_BUFFER *b = &Ctx->SenseBuf[buf];
+        LONG act = InterlockedCompareExchange(&Ctx->SenseAmpActive, 0, 0);
+        LONG ep = InterlockedCompareExchange(&Ctx->SenseAmpEpoch, 0, 0);
+        int tag; /* int: MSVC /W4 C4244 on a logical result into BOOLEAN */
         for (i = 0; i < 4; i++)
             (VOID)READ_REGISTER_ULONG(SnAd(Ctx, AA_ADMAC_REG_REPORT_READ(ch)));
         now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
@@ -403,8 +445,12 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
             Ctx->SenseRcpt.max_gap_us = SnUs(Ctx, now - Ctx->SenseLastQpc);
         Ctx->SenseLastQpc = now;
         Ctx->SenseRcpt.elapsed_us = SnUs(Ctx, now - Ctx->SenseFirstQpc);
+        /* ACTIVE over the whole chunk: at this completion and at the previous one, no change in between */
+        tag = act && Ctx->SensePrevActive && ep == Ctx->SensePrevEpoch;
+        Ctx->SensePrevActive = act ? TRUE : FALSE;
+        Ctx->SensePrevEpoch = ep;
         AaSnrChunk(&Ctx->SenseRcpt, (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL,
-                   AA_SENSE_CHUNK_FRAMES);
+                   AA_SENSE_CHUNK_FRAMES, tag ? 1 : 0);
         Ctx->SenseCompleted++;
         (VOID)SensePush(Ctx, buf);
     }

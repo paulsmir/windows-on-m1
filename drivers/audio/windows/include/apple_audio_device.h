@@ -348,6 +348,12 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONGLONG SenseFirstQpc;
     ULONGLONG SenseLastQpc;
     struct aa_snr SenseRcpt;
+    /* v2 (after EXP2780): the amp state for the chunk tags.  SenseAmpActive / SenseAmpEpoch: written by the speaker
+     * drain (SpkLock), read by the DPC; SensePrev*: the DPC (StreamLock). */
+    volatile LONG SenseAmpActive;
+    volatile LONG SenseAmpEpoch;
+    BOOLEAN SensePrevActive;
+    LONG SensePrevEpoch;
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
@@ -510,4 +516,6 @@ VOID AaSenseStop(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx);
 BOOLEAN AaSenseIsrAck(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSenseAmpBefore(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ struct aa_spk_act A);
+VOID AaSenseAmpAfter(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ struct aa_spk_act A);
 #endif
