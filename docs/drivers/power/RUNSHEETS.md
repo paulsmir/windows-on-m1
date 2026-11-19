@@ -340,6 +340,64 @@ WHY THIS HYPOTHESIS:
 
 ## PWR-E1 — SMC mailbox interrupt + lid / power key (B3 plumbing, NTAP not written)
 
+**Rev 3 (2026-11-19): E1 on the standing profile — preparation list only, for the architect's order.**
+
+The standing profile since EXP2793:
+- m1n1 68993d14 (81c450e2, Wi-Fi flags, contract v2, budget 61/13);
+- Mu MUCPCWIFISMC001 40a8d7fd;
+- AppleSmc 0.1.0.14, live attach.
+
+Rev 2 below targeted the GPU pair and a woken SMC, so its starting state and images are
+superseded. Nothing of E1 is built or run.
+
+What the m1n1/Mu line must build:
+
+| Item | Content | Budget / identity |
+|---|---|---|
+| m1n1 E1 image | integration 81c450e2 (or the standing source of the day) with the **standing flags** (`AGX_LOCAL_RESERVE_V2 IOMFB_FULL_OWNER AGX_BROKER_LOCK_SPLIT AGX_SCANOUT_TWO_LAYERS CPPC_CAPACITY_SCALE WIFI_PCIE_LINK APCIE_BAR_FAULT_FIXUP IRQ_STAT IRQ_PACE APCIE_ECAM_FN_SET`) **+ `HV_SMC_IRQ_ROUTE=1`**. The code is already on the line (eef16288, `hv_smc_irq.c`: reads `/arm-io/smc` `interrupts[3]`, requires 403, routes 403 → vINTID 962 level, or prints `route refused stage=…`). The flag-off build must reproduce 68993d14 bit for bit | stage-2 61 (SMC owner 0 maps), routes **13 → 14** (`HV_IRQ_ROUTE_OWNER_SMC` 1; `ALL_OWNERS` already includes it). STANDING.json gets a `standing_smcirq` budget 61/14 |
+| Mu E1 image | MUCPCWIFISMC001 (40a8d7fd) with SMC0 replaced by the irq variant only: `J313AppleSmcIrq.asl.inc` @ 0c8234eb, sha256 `e2ffeb4693dd519ef854fd7020f8a44a1ffe8319a340cbcbdcef18ba9ae020cf`. That is the polled fragment + `Interrupt (ResourceConsumer, Level, ActiveHigh, ExclusiveAndWake) { 962 }`. Name it e.g. MUCPCWIFISMCIRQ001 | iasl diff against 40a8d7fd = the one Interrupt descriptor in SMC0's `_CRS`; all other tables byte-identical. Revert → 40a8d7fd |
+| GSIV | 962 is reserved for AppleSmc (`hv_smc_irq.h`). Standing guest INTIDs in use: ANS 960, input 865, Wi-Fi INTx (from ECAM, ~500 in EXP2793), camera 246/251 (camera image only). No collision | — |
+| IRQ_PACE / IRQ_STAT | the standing flags include them. The SMC line at ≤ ~5 Hz must not be paced. The m1n1 line should confirm that the pace policy leaves 962 alone, or name its threshold | — |
+
+What the driver side needs (no new package for E1-1):
+- 0.1.0.14 already creates the interrupt from an Interrupt resource (PWR-E1 rev 2 plumbing:
+  ISR/DPC, receive ring, IrqLocked).
+- Live attach is unchanged. The interrupt only replaces polling of the mailbox for replies and
+  events.
+- Lid/power key reporting (E1-4) stays behind `ButtonsEnabled=1`.
+- NTAP (W1) stays closed.
+
+Sheet E1 on the standing profile. One variable per step; each step's recovery is the previous
+state.
+- **E1-1, m1n1 68993d14 → E1 image (flag on), Mu unchanged.**
+  - PASS:
+    - host log `HV: SMC mailbox IRQ 403 -> vINTID 962`, or `route refused …`, which is recorded
+      and stops the line;
+    - `CONTRACT_BUDGET cp2 maps<=61 routes<=14`;
+    - every standing gate (Wi-Fi, BT, AGX guard);
+    - the B0 identity gate PASS;
+    - no `dropping AIC IRQ`, no PACED/STORM for 962. The guest has no 962 resource yet, so the
+      line stays masked.
+  - Recovery: 68993d14.
+- **E1-2, Mu 40a8d7fd → the irq Mu.**
+  - PASS:
+    - APPL0008 Started with IRQ 962 in its resources;
+    - telemetry `InterruptPresent 1`, `IsrCalls > 0`, `IsrMessages` close to `SentSmc + SentSystem`
+      (each reply or log raises the line), `IsrSpurious < 1 %`, `RingDropped 0`;
+    - over 60 s idle, IsrCalls grows at most with the message rate: reads ≈ 10/s plus syslog
+      ≈ 0.1/s;
+    - no `dropping AIC IRQ`, no PACED/STORM;
+    - B0 identity gate PASS;
+    - all standing gates.
+  - Recovery: Mu 40a8d7fd.
+- **E1-3, `ButtonsEnabled=1` + restart-device.** As rev 2's E1-4: lid/power key interfaces and
+  counts. It needs the operator for the lid close/open and one key press, and the guest
+  power-plan precondition (lid/key action "do nothing", PWR8 Q-C), which needs the owner's OK.
+- **Not in E1:** NTAP=1 (W1), and waking from low-power idle.
+
+PWR-S1 stays behind E1.
+
+
 WHY THIS HYPOTHESIS:
 1. Microsoft Learn ("Modern Standby wake sources"): "All Modern Standby PCs must ensure the
    power button can always send a wake interrupt to the SoC". The SMC mailbox recv-not-empty
@@ -645,6 +703,9 @@ device needs):
 - live attach = one `READ_KEY #KEY` (id 15) on endpoint 0x20, then battery reads of ≤ 4 bytes
   every 5 s;
 - no RTKit management message, no INITIALIZE, no write, no quiesce;
+- the only other sends are the RTKit **syslog acks**: an echo, on endpoint 2, of each
+  `SYSLOG_LOG` the SMC sends to the session m1n1 opened (PWR9 §3). They are counted in
+  SentSystem, never in SentMgmt. In EXP2793 SentSystem = SyslogAcks, 14 in 100 s;
 - if the probe gets no answer: no wake (`SmcWakeFallback` is off), the device stays loaded and
   inert, `StartReceipt.Path 5`.
 
@@ -744,8 +805,9 @@ contract.
      - `QuiesceReceipt 1` (not owned: nothing sent);
      - a new `StartReceipt` with `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`.
        With 0.1.0.14 this is checked with the gate, using `--start-count` = previous + 1.
-       0.1.0.12 writes no new StartReceipt after a restart over a kept live session: on 0.1.0.12
-       read `QuiesceReceipt` and telemetry only;
+       `/restart-device` removes the device, so every package starts with a new device context
+       and writes a new receipt. EXP2790 showed it on 0.1.0.12 (my earlier note said otherwise;
+       corrected in PWR9 §0);
      - telemetry `LastStartStatus 0`;
      - the battery present again in Windows.
    - What it does **not** exercise, and nothing in B0 needs: a device left disabled across a
