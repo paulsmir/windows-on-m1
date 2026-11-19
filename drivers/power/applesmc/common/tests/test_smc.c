@@ -295,16 +295,18 @@ static void test_battery(void)
     smc_battery_derive(&r, &v);
     CHECK(!(v.power_state & SMC_BATT_CRITICAL));
 
-    /* B0RM byte order chosen by the BCF0 size; unknown layout -> relative, never guessed */
+    /* B0RM byte order chosen by the BCF0 size; unknown layout -> B0RM is never guessed,
+     * the remaining charge comes from BUIC % of full (still mWh) */
     base_battery(&r, 0);
     r.bcf0_size = 4;
     put(&r, SMC_BK_B0RM, 0x3408); /* 0x0834 = 2100 big-endian on the wire */
     smc_battery_derive(&r, &v);
     CHECK(v.capacity == 23940u);
     r.bcf0_size = 0;
+    put(&r, SMC_BK_BUIC, 40);
     smc_battery_derive(&r, &v);
-    CHECK(v.capabilities & SMC_BATT_CAPACITY_RELATIVE);
-    CHECK(v.capacity == 50u && v.full_charged_capacity == 100u);
+    CHECK(!(v.capabilities & SMC_BATT_CAPACITY_RELATIVE));
+    CHECK(v.capacity == 47880u * 40u / 100u && v.full_charged_capacity == 47880u);
 
     /* no cell count -> relative */
     base_battery(&r, 0);
@@ -405,7 +407,9 @@ static const struct xlat_case xlat_cases[] = {
       SMC_BATT_DISCHARGING, -1 },
     { "no rate source", 0, SMC_BK_B0AP, GONE, SMC_BK_B0AC, GONE, SMC_CHG_DISCHARGING,
       SMC_BATT_DISCHARGING, 2 },
-    { "relative mode discharging: rate unknown", 0, SMC_BK_BNCB, GONE, NONE,
+    { "relative mode discharging: rate in % per hour", 0, SMC_BK_BNCB, GONE, NONE,
+      SMC_CHG_DISCHARGING, SMC_BATT_DISCHARGING, -1 },
+    { "relative mode, no current: rate unknown", 0, SMC_BK_BNCB, GONE, SMC_BK_B0AC, GONE,
       SMC_CHG_DISCHARGING, SMC_BATT_DISCHARGING, 2 },
     { "relative mode full: rate 0", 1, SMC_BK_BNCB, GONE, SMC_BK_BSFC, 1, SMC_CHG_FULL,
       SMC_BATT_POWER_ON_LINE, 0 },
@@ -548,7 +552,7 @@ static void test_translation(void)
     base_battery(&r, 0);
     DROP(&r, SMC_BK_BNCB);
     smc_battery_derive(&r, &v);
-    CHECK(smc_battery_time_at(&v, -1000) == SMC_BATT_UNKNOWN_TIME); /* relative */
+    CHECK(smc_battery_time_at(&v, -1000) == 50u * 3600u / 1000u); /* relative: % / (%/h) */
 
     /* cycle count 16 bit, health from BBAD */
     base_battery(&r, 0);
@@ -860,7 +864,7 @@ static void test_review_fixes(void)
     CHECK(smc_client_probe_battery(&c) == SMC_OK);
     CHECK(!(c.battery_usable & (1u << SMC_BK_B0AP)) && (c.battery_usable & (1u << SMC_BK_B0AV)));
     CHECK(smc_type_is_integer(SMC_TYPE_UI16, 0) && smc_type_is_integer(SMC_TYPE_HEX, 0));
-    CHECK(!smc_type_is_integer(SMC_TYPE_SI16, 0) && smc_type_is_integer(SMC_TYPE_SI16, 1));
+    CHECK(smc_type_is_integer(SMC_TYPE_SI16, 0) && smc_type_is_integer(SMC_TYPE_SI16, 1));
     CHECK(!smc_type_is_integer(SMC_TYPE_FLT, 1) && !smc_type_is_integer(SMC_TYPE_CH8, 0));
     /* 9: a refused crashlog buffer request repeated is not a crash */
     {
@@ -1274,6 +1278,149 @@ static void test_wake_budgets(void)
     CHECK(smc_client_start(&c, SMC_WAKE_STAGE_US) != SMC_OK && c.rtk.fault == RTK_FAULT_TIMEOUT);
 }
 
+/* EXP2734 (W0): 27 keys checked, 17 usable, 8 refused by the key-info gate, 2 absent; BCF0
+ * unusable -> bcf0_size 0 -> B0RM unusable; BNCB unusable -> relative mode. Asahi reads these
+ * keys by size only. The gate must accept what Asahi reads, record why a key is refused, and
+ * the capacity must reach real units whenever the inputs Asahi uses are present. */
+static void set_key(struct sim_smc *s, const char *k, const char *type, smc_u8 flags)
+{
+    smc_u32 x;
+    for (x = 0; x < s->nkeys; x++)
+        if (s->keys[x].key == smc_key_from_str(k)) {
+            if (type)
+                s->keys[x].type = smc_key_from_str(type);
+            s->keys[x].flags = flags;
+        }
+}
+
+static void drop_key(struct sim_smc *s, const char *k)
+{
+    smc_u32 x;
+    for (x = 0; x < s->nkeys; x++)
+        if (s->keys[x].key == smc_key_from_str(k)) {
+            s->keys[x] = s->keys[s->nkeys - 1];
+            s->nkeys--;
+            return;
+        }
+}
+
+static void test_w0_key_gate(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    smc_u8 R = SMC_KEYFLAG_READ, F = SMC_KEYFLAG_FUNCTION;
+    smc_u32 x;
+    /* 1: a readable function key (BCF0, Asahi: "reading status once" enables notifications)
+     *    and signed-declared counters (BNCB si8, B0RM si16) are usable */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    set_key(&s, "BCF0", NULL, R | F);
+    set_key(&s, "BNCB", "si8 ", R);
+    set_key(&s, "B0RM", "si16", R);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.bcf0_size == 1);
+    CHECK(c.battery_usable & (1u << SMC_BK_BCF0));
+    CHECK(c.battery_usable & (1u << SMC_BK_BNCB));
+    CHECK(c.battery_usable & (1u << SMC_BK_B0RM));
+    CHECK(c.kinfo[SMC_BK_BCF0].verdict == SMC_KV_USABLE && c.kinfo[SMC_BK_BCF0].flags == (R | F));
+    CHECK(c.kinfo[SMC_BK_BNCB].type == smc_key_from_str("si8 "));
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(!(v.capabilities & SMC_BATT_CAPACITY_RELATIVE));
+    CHECK(v.capacity == 23940u && v.full_charged_capacity == 47880u);
+    CHECK(no_writes(&s));
+    /* 2: BCF0 present but not readable: not polled, yet its declared size still gives the
+     *    B0RM byte order (Asahi takes fw_ge_27 from GET_KEY_INFO size alone) */
+    setup(&s, &c);
+    sim_battery_keys(&s, 0, 0, 0);
+    set_key(&s, "BCF0", NULL, F);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(!(c.battery_usable & (1u << SMC_BK_BCF0)) && c.bcf0_size == 4);
+    CHECK(c.kinfo[SMC_BK_BCF0].verdict == SMC_KV_NOT_READABLE && c.kinfo[SMC_BK_BCF0].size == 4);
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    smc_battery_derive(&raw, &v);
+    CHECK(!(v.capabilities & SMC_BATT_CAPACITY_RELATIVE) && v.capacity == 23940u);
+    /* 3: every refusal reason is recorded per key */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    drop_key(&s, "ACPW");
+    set_key(&s, "B0AP", "flt ", R);
+    set_key(&s, "BUIC", NULL, 0);
+    for (x = 0; x < s.nkeys; x++)
+        if (s.keys[x].key == smc_key_from_str("B0CT"))
+            s.keys[x].size = 4;
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.kinfo[SMC_BK_ACPW].verdict == SMC_KV_ABSENT);
+    CHECK(c.kinfo[SMC_BK_B0AP].verdict == SMC_KV_TYPE);
+    CHECK(c.kinfo[SMC_BK_BUIC].verdict == SMC_KV_NOT_READABLE);
+    CHECK(c.kinfo[SMC_BK_B0CT].verdict == SMC_KV_SIZE && c.kinfo[SMC_BK_B0CT].size == 4);
+    CHECK(c.kinfo[SMC_BK_B0AV].verdict == SMC_KV_USABLE);
+    /* 4: a signed-declared counter with a negative value is not a reading */
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    set_key(&s, "B0RM", "si16", R);
+    for (x = 0; x < s.nkeys; x++)
+        if (s.keys[x].key == smc_key_from_str("B0RM")) {
+            s.keys[x].data[0] = 0x00;
+            s.keys[x].data[1] = 0x80;
+        }
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    CHECK(!SMC_BRAW_HAS(&raw, SMC_BK_B0RM) && SMC_BRAW_HAS(&raw, SMC_BK_B0FC));
+}
+
+/* Capacity in real units (MS BATTERY_INFORMATION / BATTERY_STATUS): mWh and mW whenever the
+ * nominal voltage (BNCB) and the charge counters are known; relative mode only without them,
+ * and then the rate is in capacity units per hour, not unknown. */
+static void test_capacity_units(void)
+{
+    struct smc_battery_raw raw;
+    struct smc_battery_view v;
+    memset(&raw, 0, sizeof(raw));
+    raw.bcf0_size = 1;
+#define PUT(k, val) do { raw.v[k] = (val); raw.present |= 1u << (k); } while (0)
+    /* the EXP2734 values: B0FC 3551, B0DC 4382 mAh, 3 cells, BUIC 100, full on AC */
+    PUT(SMC_BK_B0AV, 12586); PUT(SMC_BK_B0AC, 0); PUT(SMC_BK_B0AP, 0); PUT(SMC_BK_BUIC, 100);
+    PUT(SMC_BK_B0FC, 3551); PUT(SMC_BK_B0DC, 4382); PUT(SMC_BK_BNCB, 3);
+    PUT(SMC_BK_BSFC, 1); PUT(SMC_BK_CHIS, 1); PUT(SMC_BK_CHNC, 0x400001); PUT(SMC_BK_CH0R, 0);
+    /* 1: B0RM unreadable -> still absolute: remaining = BUIC % of full */
+    smc_battery_derive(&raw, &v);
+    CHECK(!(v.capabilities & SMC_BATT_CAPACITY_RELATIVE));
+    CHECK(v.designed_capacity == 49954u);      /* 4382 mAh * 11.4 V; Apple: 49.9 Wh */
+    CHECK(v.full_charged_capacity == 40481u);
+    CHECK(v.capacity == 40481u && v.rate == 0 && v.state == SMC_CHG_FULL);
+    CHECK(v.default_alert1 == 40481u * 4u / 100u && v.granularity == 12u);
+    /* discharging at 50 %: capacity from BUIC, mW rate, time from capacity / rate */
+    raw.v[SMC_BK_BUIC] = 50; raw.v[SMC_BK_CHIS] = 0; raw.v[SMC_BK_BSFC] = 0;
+    raw.v[SMC_BK_CHNC] = 0; raw.v[SMC_BK_B0AP] = -10120; raw.v[SMC_BK_B0AC] = -800;
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capacity == 20240u && v.rate == -10120 && v.state == SMC_CHG_DISCHARGING);
+    CHECK(smc_battery_time_at(&v, -10120) == 7200u);
+    /* 2: B0RM readable wins over BUIC */
+    PUT(SMC_BK_B0RM, 1700);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capacity == 19380u);
+    /* 3: no BNCB -> relative; rate in % per hour from the current and the full charge:
+     *    -800 mA / 3551 mAh = -22.5 %/h -> -22 (truncated toward zero, never overstated) */
+    raw.present &= ~(1u << SMC_BK_BNCB);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.capabilities & SMC_BATT_CAPACITY_RELATIVE);
+    CHECK(v.capacity == 50u && v.full_charged_capacity == 100u);
+    CHECK(v.rate == -22);
+    CHECK(smc_battery_time_at(&v, v.rate) == 50u * 3600u / 22u);
+    /* relative and no current / no full charge -> unknown rate, never a mW value */
+    raw.present &= ~(1u << SMC_BK_B0AC);
+    smc_battery_derive(&raw, &v);
+    CHECK(v.rate == (smc_s32)SMC_BATT_UNKNOWN_RATE);
+#undef PUT
+}
+
 int main(void)
 {
     test_keys();
@@ -1303,6 +1450,8 @@ int main(void)
     test_woken_session_never_abandoned();
     test_late_probe_reply_not_shmem();
     test_wake_budgets();
+    test_w0_key_gate();
+    test_capacity_units();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

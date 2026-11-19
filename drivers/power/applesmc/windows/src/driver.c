@@ -5,6 +5,8 @@
 #include "applesmc_device.h"
 
 C_ASSERT(sizeof(((APPLESMC_TELEMETRY *)0)->Raw) / sizeof(long long) == SMC_BK_COUNT);
+C_ASSERT(sizeof(((APPLESMC_TELEMETRY *)0)->KeyInfo) / sizeof(((APPLESMC_TELEMETRY *)0)->KeyInfo[0]) ==
+         SMC_BK_COUNT);
 
 DRIVER_INITIALIZE DriverEntry;
 

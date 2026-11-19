@@ -168,7 +168,9 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
     smc_u32 mv_nom = cells * SMC_NOMINAL_CELL_MV;
     int rm_ok = 0;
     smc_u32 rm = HAS(SMC_BK_B0RM) ? b0rm_mah(raw, &rm_ok) : 0u;
-    int absolute = mv_nom && HAS(SMC_BK_B0FC) && HAS(SMC_BK_B0DC) && HAS(SMC_BK_B0RM) && rm_ok;
+    /* Real units need the nominal voltage (BNCB) and the full/design charge. The remaining
+     * charge comes from B0RM, or (EXP2734: B0RM unreadable) from BUIC % of the full charge. */
+    int absolute = mv_nom && HAS(SMC_BK_B0FC) && HAS(SMC_BK_B0DC);
     smc_s64 pw = 0;
     int have_pw = 0;
 
@@ -182,7 +184,12 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
     if (absolute) {
         o->designed_capacity = mah_to_mwh((smc_u32)V(SMC_BK_B0DC) & 0xffffu, mv_nom);
         o->full_charged_capacity = mah_to_mwh((smc_u32)V(SMC_BK_B0FC) & 0xffffu, mv_nom);
-        o->capacity = mah_to_mwh(rm, mv_nom);
+        if (HAS(SMC_BK_B0RM) && rm_ok)
+            o->capacity = mah_to_mwh(rm, mv_nom);
+        else if (o->percent <= 100u)
+            o->capacity = (smc_u32)((smc_u64)o->full_charged_capacity * o->percent / 100u);
+        else
+            o->capacity = SMC_BATT_UNKNOWN_CAPACITY;
     } else {
         o->capabilities |= SMC_BATT_CAPACITY_RELATIVE;
         o->designed_capacity = 100u;
@@ -220,12 +227,25 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
         pw = -pw;
     if (pw > 0x7fffffffLL)
         pw = 0x7fffffffLL;
-    if (o->state == SMC_CHG_FULL || o->state == SMC_CHG_NOT_CHARGING)
-        o->rate = 0; /* no flow: unit-free, valid in either capacity mode */
-    else if (!have_pw || o->state == SMC_CHG_UNKNOWN ||
-             (o->capabilities & SMC_BATT_CAPACITY_RELATIVE))
-        /* Relative mode: Capacity is in %, a mW rate is in another unit and would make
-         * Windows' capacity/rate time estimate meaningless -> unknown, never wrong. */
+    if (o->capabilities & SMC_BATT_CAPACITY_RELATIVE) {
+        /* MS BATTERY_STATUS: a relative rate is "in arbitrary units per hour" of the same
+         * units as Capacity (%). |B0AC| mA / B0FC mAh * 100 = % per hour, truncated toward
+         * zero; without both keys the rate is unknown, never a mW value. */
+        smc_u32 fc = HAS(SMC_BK_B0FC) ? (smc_u32)V(SMC_BK_B0FC) & 0xffffu : 0u;
+        smc_s64 ma = HAS(SMC_BK_B0AC) ? V(SMC_BK_B0AC) : 0;
+        smc_s64 pct_h;
+        if (ma < 0)
+            ma = -ma;
+        pct_h = fc ? ma * 100 / (smc_s64)fc : 0;
+        if (o->state == SMC_CHG_FULL || o->state == SMC_CHG_NOT_CHARGING)
+            o->rate = 0;
+        else if (!fc || !HAS(SMC_BK_B0AC) || o->state == SMC_CHG_UNKNOWN)
+            o->rate = (smc_s32)SMC_BATT_UNKNOWN_RATE;
+        else
+            o->rate = o->state == SMC_CHG_DISCHARGING ? -(smc_s32)pct_h : (smc_s32)pct_h;
+    } else if (o->state == SMC_CHG_FULL || o->state == SMC_CHG_NOT_CHARGING)
+        o->rate = 0; /* no flow */
+    else if (!have_pw || o->state == SMC_CHG_UNKNOWN)
         o->rate = (smc_s32)SMC_BATT_UNKNOWN_RATE;
     else if (o->state == SMC_CHG_DISCHARGING)
         o->rate = -(smc_s32)pw;
@@ -246,8 +266,8 @@ smc_u32 smc_battery_time_at(const struct smc_battery_view *v, smc_s32 at_rate)
     smc_u64 t;
     if (at_rate == 0)
         return v->estimated_time_s;
+    /* Capacity and rate share units in both modes (mWh / mW, or % / % per hour). */
     if (at_rate > 0 || at_rate == (smc_s32)SMC_BATT_UNKNOWN_RATE ||
-        (v->capabilities & SMC_BATT_CAPACITY_RELATIVE) ||
         v->capacity == SMC_BATT_UNKNOWN_CAPACITY)
         return SMC_BATT_UNKNOWN_TIME;
     t = (smc_u64)v->capacity * 3600u / (smc_u64)(-(smc_s64)at_rate);

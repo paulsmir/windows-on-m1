@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 3u
+#define APPLESMC_TELEMETRY_VERSION 4u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -33,6 +33,14 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int ButtonPolls, ButtonReadErrors;
     unsigned int LidReported, PwrReported; /* IOCTL_GET_SYS_BUTTON_EVENT completed with a word */
     unsigned int SweepDiscarded, SweepMgmt; /* before a session: stale SMC replies, mgmt (count only) */
+    /* v4 (0.1.0.10, EXP2734 follow-up): per battery key, what GET_KEY_INFO answered and the
+     * verdict (enum smc_kverdict: 0 unchecked, 1 absent, 2 not readable, 3 size, 4 type,
+     * 5 usable, 6 live ok, 7 live fail), indexed like Raw[]. */
+    unsigned int KeysNegative, BatteryDeclSigned;
+    struct {
+        unsigned int Type; /* FourCC as GET_KEY_INFO returns it (big-endian packed) */
+        unsigned char Size, Flags, Verdict, Reserved;
+    } KeyInfo[27];
 } APPLESMC_TELEMETRY;
 
 #define FILE_DEVICE_APPLESMC 0x8a53u

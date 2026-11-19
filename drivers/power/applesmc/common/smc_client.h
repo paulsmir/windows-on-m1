@@ -40,9 +40,26 @@ struct smc_platform {
 struct smc_client_stats {
     smc_u32 commands, timeouts, errors, id_mismatch, mbox_full, notifications, events_dropped;
     smc_u32 keys_checked, keys_usable, keys_mismatch;
+    smc_u32 keys_negative; /* signed-declared unsigned key read negative: not stored */
     smc_u32 mbox_ep_high, send_dropped;
     smc_u32 discarded;           /* stale SMC-endpoint replies dropped before a session's first command */
     smc_u32 sweep_mgmt;          /* RTKit management messages seen before a session: count only */
+};
+
+/* Per battery key: the GET_KEY_INFO answer and why the key is (not) used (telemetry v4). */
+enum smc_kverdict {
+    SMC_KV_UNCHECKED = 0,
+    SMC_KV_ABSENT,       /* GET_KEY_INFO error: not on this firmware */
+    SMC_KV_NOT_READABLE, /* no READ flag */
+    SMC_KV_SIZE,         /* declared size differs from the table */
+    SMC_KV_TYPE,         /* not an integer type (flt, ioft, ch8* ...) */
+    SMC_KV_USABLE,
+    SMC_KV_LIVE_OK,      /* live mode (no key-info): a read of the table size succeeded */
+    SMC_KV_LIVE_FAIL     /* live mode: that read failed or the key is wider than 4 bytes */
+};
+struct smc_kinfo {
+    smc_u32 type;
+    smc_u8 size, flags, verdict, reserved;
 };
 
 struct smc_client {
@@ -59,6 +76,8 @@ struct smc_client {
     smc_u8 consecutive_timeouts;
     /* battery key probe */
     smc_u32 battery_usable;      /* bit per enum smc_bkey */
+    smc_u32 battery_decl_signed; /* bit per enum smc_bkey: declared si* (key-info mode) */
+    struct smc_kinfo kinfo[SMC_BK_COUNT]; /* what GET_KEY_INFO said, and the verdict */
     smc_u8 bcf0_size;
     smc_u32 key_count;
 };

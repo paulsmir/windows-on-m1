@@ -408,6 +408,7 @@ static enum smc_status probe_battery_live(struct smc_client *c)
     for (k = 0; k < SMC_BK_COUNT; k++) {
         const struct smc_bkey_desc *d = &smc_bkey_table[k];
         c->stats.keys_checked++;
+        c->kinfo[k].verdict = SMC_KV_LIVE_FAIL;
         if (d->size > 4)
             continue;
         if (d->size == 0) {
@@ -424,6 +425,8 @@ static enum smc_status probe_battery_live(struct smc_client *c)
             return SMC_E_RESULT;
         if (d->size == 0 && !c->bcf0_size)
             continue;
+        c->kinfo[k].verdict = SMC_KV_LIVE_OK;
+        c->kinfo[k].size = d->size ? d->size : c->bcf0_size;
         c->battery_usable |= 1u << k;
         c->stats.keys_usable++;
     }
@@ -434,7 +437,13 @@ enum smc_status smc_client_probe_battery(struct smc_client *c)
 {
     smc_u32 k;
     c->battery_usable = 0;
+    c->battery_decl_signed = 0;
     c->bcf0_size = 0;
+    for (k = 0; k < SMC_BK_COUNT; k++) {
+        c->kinfo[k].type = 0;
+        c->kinfo[k].size = c->kinfo[k].flags = c->kinfo[k].reserved = 0;
+        c->kinfo[k].verdict = SMC_KV_UNCHECKED;
+    }
     if (smc_client_is_live(c))
         return probe_battery_live(c);
     if (smc_client_key_count(c, &c->key_count) != SMC_OK)
@@ -443,23 +452,43 @@ enum smc_status smc_client_probe_battery(struct smc_client *c)
         struct smc_key_info info;
         const struct smc_bkey_desc *d = &smc_bkey_table[k];
         int size_ok;
+        struct smc_kinfo *ki = &c->kinfo[k];
         c->stats.keys_checked++;
         if (smc_client_key_info(c, d->key, &info) != SMC_OK) {
             if (c->rtk.phase != RTK_READY)
                 return SMC_E_RESULT;
-            continue; /* absent on this firmware */
-        }
-        if (!(info.flags & SMC_KEYFLAG_READ) || (info.flags & SMC_KEYFLAG_FUNCTION)) {
-            c->stats.keys_mismatch++;
+            ki->verdict = SMC_KV_ABSENT; /* absent on this firmware */
             continue;
         }
+        ki->type = info.type;
+        ki->size = info.size;
+        ki->flags = info.flags;
         size_ok = d->size ? info.size == d->size : (info.size == 1 || info.size == 4);
-        if (!size_ok || !smc_type_is_integer(info.type, d->is_signed)) {
+        /* BCF0's declared size alone selects the B0RM byte order (Asahi fw_ge_27 comes from
+         * GET_KEY_INFO; BCF0 itself need not be readable). */
+        if (k == SMC_BK_BCF0 && size_ok)
+            c->bcf0_size = info.size;
+        /* READ is required. FUNCTION is not a refusal: Asahi reads these keys as they are
+         * (BCF0's read is how it enables critical-battery notifications); writes stay refused
+         * by the write policy whatever the flags say. */
+        if (!(info.flags & SMC_KEYFLAG_READ)) {
+            ki->verdict = SMC_KV_NOT_READABLE;
             c->stats.keys_mismatch++;
             continue;
         }
-        if (k == SMC_BK_BCF0)
-            c->bcf0_size = info.size;
+        if (!size_ok) {
+            ki->verdict = SMC_KV_SIZE;
+            c->stats.keys_mismatch++;
+            continue;
+        }
+        if (!smc_type_is_integer(info.type, d->is_signed)) {
+            ki->verdict = SMC_KV_TYPE;
+            c->stats.keys_mismatch++;
+            continue;
+        }
+        if ((info.type >> 16) == ((smc_u32)'s' << 8 | 'i'))
+            c->battery_decl_signed |= 1u << k;
+        ki->verdict = SMC_KV_USABLE;
         c->battery_usable |= 1u << k;
         c->stats.keys_usable++;
     }
@@ -477,8 +506,14 @@ enum smc_status smc_client_poll_battery(struct smc_client *c, struct smc_battery
         if (!((c->battery_usable >> k) & 1u))
             continue;
         size = smc_bkey_table[k].size ? smc_bkey_table[k].size : c->bcf0_size;
-        if (smc_client_read(c, smc_bkey_table[k].key, buf, size) == SMC_OK)
-            smc_battery_store(raw, (enum smc_bkey)k, buf, size);
+        if (smc_client_read(c, smc_bkey_table[k].key, buf, size) == SMC_OK) {
+            /* A signed declaration on an unsigned quantity: a negative value is no reading. */
+            if (!smc_bkey_table[k].is_signed && ((c->battery_decl_signed >> k) & 1u) &&
+                size >= 1 && size <= 8 && (buf[size - 1] & 0x80u))
+                c->stats.keys_negative++;
+            else
+                smc_battery_store(raw, (enum smc_bkey)k, buf, size);
+        }
         if (c->rtk.phase != RTK_READY)
             return SMC_E_RESULT;
     }

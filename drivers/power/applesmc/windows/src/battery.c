@@ -447,6 +447,14 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->PwrReported = Ctx->PwrReported;
     T->SweepDiscarded = c->stats.discarded;
     T->SweepMgmt = c->stats.sweep_mgmt;
+    T->KeysNegative = c->stats.keys_negative;
+    T->BatteryDeclSigned = c->battery_decl_signed;
+    for (i = 0; i < SMC_BK_COUNT; i++) {
+        T->KeyInfo[i].Type = c->kinfo[i].type;
+        T->KeyInfo[i].Size = c->kinfo[i].size;
+        T->KeyInfo[i].Flags = c->kinfo[i].flags;
+        T->KeyInfo[i].Verdict = c->kinfo[i].verdict;
+    }
 }
 
 _Use_decl_annotations_

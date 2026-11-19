@@ -89,7 +89,10 @@ int smc_type_is_integer(smc_u32 type, smc_u8 is_signed)
         return 1;
     if (prefix == ((smc_u32)'u' << 8 | 'i'))
         return 1; /* Asahi reads B0AC/B0AP as signed whatever the declared type */
+    /* EXP2734: Asahi reads by size only, whatever the declared signedness. A signed
+     * declaration on an unsigned quantity is checked per value (smc_client_poll_battery). */
+    (void)is_signed;
     if (prefix == ((smc_u32)'s' << 8 | 'i'))
-        return is_signed;
+        return 1;
     return 0;
 }
