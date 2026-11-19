@@ -696,16 +696,23 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
-# SpkSenseRcpt v1 (sense stage 1, struct aa_snr, 1020 B + trailer; diagnostic): its own verdict line, so the S-RCPT
-# verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames, chunks,
-# short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), read_ok[3] u32 (bit per id:
-# read), reg[3][24] u32 (points BEFORE / STARTED / STOP), ch[4] x 40 B (mean_q8 i32, ac_rms_q8, fund_rms_q8, resid_rms_q8, thdn_ppm, thdn_ppm_max,
-# ac_rms_q8_min, ac_rms_q8_max, min i16, max i16, rail_hits), raw 64 x 4 i16.  Channels: L I, L V, R I, R V.
-# Pass lines (SENSE_CAPTURE_STAGE0.md section 4, stated before the run):
-#   1a  : FACTS PLATFORM set, start OK, rate 48000 +-0.5 %, ADMAC errors 0, no short chunk, no rail hit, |mean| <= 20 LSB.
-#   1a1 : (1a' at -60 dB) the 1a lines, and STOP (distorted, do not go to 1b) when a V channel's THD+N > 50 %.
-#   1b  : the 1a lines; V fundamental within +-3 dB of the level (outside +-6 dB: the level assumption is wrong, stop);
-#         THD+N < 3 % clean, > 10 % distorted, 3-10 % inconclusive (repeat at -6 dB); I/V = 4.9 ohm +-50 %; L/R within 1 dB.
+# SpkSenseRcpt v2 (sense receipts after EXP2780, struct aa_snr, 1288 B + trailer; diagnostic): its own verdict line,
+# so the S-RCPT verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames,
+# chunks, short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), read_ok[3] u32,
+# reg[3][24] u32 (points BEFORE / STARTED / STOP), ch[4] x 40 B at 348 (mean_q8 i32, ac_rms_q8, fund_rms_q8,
+# resid_rms_q8, thdn_ppm, thdn_ppm_max, ac_rms_q8_min, ac_rms_q8_max, min i16, max i16, rail_hits: all chunks), raw
+# 64 x 4 i16 at 508; v2: active_chunks at 1020, other_chunks at 1024, act[4] x 16 B at 1028 (ac_rms_q8_min/max,
+# rail_hits, thdn_ppm_max: ACTIVE chunks), thd_ppm[2] at 1092 (harmonics 2..10 of the V channels), v_ch[2] u8 at 1108,
+# fund_e[4] u64 at 1112, harm_e[2][9] u64 at 1144 (sums over the ACTIVE chunks).  Channels: L I, L V, R I, R V.
+# A chunk is ACTIVE when the amps were ACTIVE over all of it (the driver's tag); the floor, rails and distortion lines
+# are judged from ACTIVE chunks, the all-chunk values printed beside them.  Broadband THD+N is noise-limited at the
+# allowed levels (EXP2780: floor 7..10 LSB rms) and is recorded, not judged; THD(harmonics) is judged.
+# Pass lines (architect order after EXP2780, stated before the run):
+#   1a  : FACTS PLATFORM set, start OK, rate 48000 +-0.5 %, ADMAC errors 0, no short chunk, read-backs as written,
+#         >= 20 ACTIVE chunks, no rail hit in an ACTIVE chunk, |mean| <= 20 LSB; prints the 1b level.
+#   1a1 : (1a' at -60 dB) the 1a lines; THD(harmonics) > 30 % on a V channel = distorted: STOP, do not go to 1b.
+#   1b  : the 1a lines; V fundamental within +-3 dB (outside +-6 dB: stop); THD(harmonics) < 1 % clean, > 5 % distorted,
+#         between: repeat once; I/V = 4.9 ohm +-50 %; L/R within 1 dB.
 # The step comes from the environment (the param line is pinned by the package test): AA_SENSE_STEP = 1a | 1a1 | 1b
 # (1a1 = 1a' at -60 dB), AA_SENSE_LEVEL_DB = the 1b volume in dB below full scale at the 16 dBV cap (default -40).
 $SenseStep = if ($env:AA_SENSE_STEP -in @('1a', '1a1', '1b')) { $env:AA_SENSE_STEP } else { '1a' }
@@ -720,11 +727,11 @@ $sn = $p.SpkSenseRcpt
 $snSt = InstState $sn
 $snVerdict = 'NO DATA'
 if ($sn -and $snSt -ne 'CURRENT') { 'SpkSenseRcpt ' + (InstText $sn) + ' - not judged' }
-if ($sn -and $sn.Length -ge 1020 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 1) {
+if ($sn -and $sn.Length -ge 1288 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 2) {
     $h = 0..11 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 4 * $_) }
     $facts = $h[9]
     $rate = if ($h[10] -gt 0 -and $h[3] -ge 2) { ($h[3] - 1) * $h[2] * 1e6 / $h[10] } else { 0 }
-    'SpkSenseRcpt v1 bytes=' + $h[1] + ' step=' + $SenseStep + ' chunks=' + $h[3] + ' short=' + $h[4] + ' starts=' + $h[5] +
+    'SpkSenseRcpt v2 bytes=' + $h[1] + ' step=' + $SenseStep + ' chunks=' + $h[3] + ' short=' + $h[4] + ' starts=' + $h[5] +
         ' startStatus=' + (H8 $h[6]) + ' stops=' + $h[7] + ' admacErrors=' + $h[8] + ' elapsedUs=' + $h[10] + ' maxGapUs=' + $h[11]
     '  facts=' + (H8 $facts) + ' (bit 1 PLATFORM = m1n1 A1 polled every mca-switch gate, MCA2 included, to ACTIVE): ' +
         (SnMark ($facts -ne 0xffffffffL -and ($facts -band 2) -ne 0))
@@ -769,47 +776,79 @@ if ($sn -and $sn.Length -ge 1020 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
             AcMin = [BitConverter]::ToUInt32($sn, $o + 24) / 256.0; AcMax = [BitConverter]::ToUInt32($sn, $o + 28) / 256.0
             Min = [BitConverter]::ToInt16($sn, $o + 32); Max = [BitConverter]::ToInt16($sn, $o + 34); Rails = [BitConverter]::ToUInt32($sn, $o + 36) }
     }
+    $actN = [int64][BitConverter]::ToUInt32($sn, 1020); $othN = [int64][BitConverter]::ToUInt32($sn, 1024)
+    $vch = @([int]$sn[1108], [int]$sn[1109])
+    $ich = @(0..3 | Where-Object { $vch -notcontains $_ })
+    $act = @(); $fundE = @()
     for ($c = 0; $c -lt 4; $c++) {
-        $x = $ch[$c]
+        $o = 1028 + 16 * $c
+        $act += [pscustomobject]@{ AcMin = [BitConverter]::ToUInt32($sn, $o) / 256.0; AcMax = [BitConverter]::ToUInt32($sn, $o + 4) / 256.0
+                                   Rails = [BitConverter]::ToUInt32($sn, $o + 8); ThdnMax = [int64][BitConverter]::ToUInt32($sn, $o + 12) }
+        $fundE += [double][BitConverter]::ToUInt64($sn, 1112 + 8 * $c)
+    }
+    $fundRms = @(0..3 | ForEach-Object { if ($actN -gt 0) { [math]::Sqrt($fundE[$_] / ($actN * $h[2])) } else { 0.0 } })
+    '  ACTIVE chunks=' + $actN + ' other=' + $othN + ' (amps ACTIVE over the whole chunk); V channels ' + ($vch -join ',') +
+        ' I channels ' + ($ich -join ',')
+    '  >= 20 ACTIVE chunks (1 s): ' + (SnMark ($actN -ge 20))
+    for ($c = 0; $c -lt 4; $c++) {
+        $x = $ch[$c]; $a = $act[$c]
         $thdnText = if ($x.Thdn -eq 0xffffffffL) { 'not judged (fundamental < 1 LSB rms)' } else { ([math]::Round($x.Thdn / 1e4, 3)).ToString() + ' %' }
-        '  ' + $SnCh[$c] + ': mean=' + [math]::Round($x.Mean, 2) + ' LSB acRms=' + [math]::Round($x.Ac, 2) + ' (noise range ' +
-            [math]::Round($x.AcMin, 2) + '..' + [math]::Round($x.AcMax, 2) + ') fund=' + [math]::Round($x.Fund, 2) + ' resid=' +
-            [math]::Round($x.Resid, 2) + ' LSB rms THD+N=' + $thdnText + ' max=' + [math]::Round($x.ThdnMax / 1e4, 3) +
-            ' % min/max=' + $x.Min + '/' + $x.Max + ' rails=' + $x.Rails
-        '    no rail hit: ' + (SnMark ($x.Rails -eq 0))
+        '  ' + $SnCh[$c] + ' ACTIVE chunks: noise ' + $(if ($actN) { [math]::Round($a.AcMin, 2).ToString() + '..' + [math]::Round($a.AcMax, 2) } else { '--' }) +
+            ' LSB rms, rails=' + $a.Rails + ', fundamental avg ' + [math]::Round($fundRms[$c], 2) + ' LSB rms, broadband THD+N (recorded, not judged) max=' +
+            [math]::Round($a.ThdnMax / 1e4, 3) + ' %'
+        '    all chunks (not judged): noise ' + [math]::Round($x.AcMin, 2) + '..' + [math]::Round($x.AcMax, 2) + ' rails=' + $x.Rails +
+            ' min/max=' + $x.Min + '/' + $x.Max + '; last chunk: mean=' + [math]::Round($x.Mean, 2) + ' acRms=' + [math]::Round($x.Ac, 2) +
+            ' fund=' + [math]::Round($x.Fund, 2) + ' resid=' + [math]::Round($x.Resid, 2) + ' THD+N=' + $thdnText
+        '    no rail hit in an ACTIVE chunk: ' + (SnMark ($a.Rails -eq 0))
         '    |mean| <= 20 LSB: ' + (SnMark ([math]::Abs($x.Mean) -le 20))
+    }
+    $thd = @(); $harm = @()
+    for ($v = 0; $v -lt 2; $v++) {
+        $thd += [int64][BitConverter]::ToUInt32($sn, 1092 + 4 * $v)
+        $hs = @(0..8 | ForEach-Object { [double][BitConverter]::ToUInt64($sn, 1144 + 72 * $v + 8 * $_) })
+        $harm += ,$hs
+        $f = $fundE[$vch[$v]]
+        '  ' + $SnCh[$vch[$v]] + ' THD(harmonics) ' + $(if ($thd[$v] -eq 0xffffffffL) { 'not judged (fundamental < 1 LSB rms)' } else { ([math]::Round($thd[$v] / 1e4, 3)).ToString() + ' %' }) +
+            ' over ' + $actN + ' ACTIVE chunks; h2..h10 % of fundamental: ' +
+            (($hs | ForEach-Object { if ($f -gt 0) { [math]::Round(100 * [math]::Sqrt($_ / $f), 3) } else { '--' } }) -join ' ')
     }
     $vScale = 14.0 / 32768; $iScale = 3.75 / 32768
     if ($SenseStep -eq '1a') {
-        $nf = [math]::Max($ch[1].AcMax, $ch[3].AcMax) # the worse V channel's noise floor over every chunk (LSB rms)
-        if ($nf -gt 10) {
-            '  V noise floor ' + [math]::Round($nf, 2) + ' LSB rms - floor above 10 LSB rms: stop and report (no 1a'' / 1b): ' + (SnMark $false)
+        $nf = [math]::Max($act[$vch[0]].AcMax, $act[$vch[1]].AcMax) # the worse V channel's floor over the ACTIVE chunks
+        if ($actN -eq 0) {
+            '  1b level: no ACTIVE chunk - cannot be stated: ' + (SnMark $false)
+        } elseif ($nf -gt 10) {
+            '  V noise floor ' + [math]::Round($nf, 2) + ' LSB rms (ACTIVE chunks) - floor above 10 LSB rms: stop and report (no 1a'' / 1b): ' + (SnMark $false)
         } else {
             $lvl = 20 * [math]::Log10([math]::Max($nf, 0.01) * 100 * $vScale / 6.31)
             $lvl = [math]::Min(-40.0, [math]::Ceiling($lvl * 2) / 2)
             '  1b level (V noise floor + 40 dB, next 0.5 dB step, capped at -40 dB): ' + $lvl + ' dB (V noise floor ' +
-                [math]::Round($nf, 2) + ' LSB rms = ' + [math]::Round($nf * $vScale * 1000, 3) + ' mV)'
+                [math]::Round($nf, 2) + ' LSB rms over the ACTIVE chunks = ' + [math]::Round($nf * $vScale * 1000, 3) + ' mV)'
         }
     }
     if ($SenseStep -eq '1a1') {
-        $bad = @(1, 3) | Where-Object { $ch[$_].Thdn -ne 0xffffffffL -and $ch[$_].Thdn -gt 500000 }
-        '  1a1 (-60 dB): V-channel THD+N > 50 % = distorted, stop, do not go to 1b: ' + $(if ($bad) { 'DISTORTED - STOP' } else { 'not distorted - continue to 1b' })
-        if ($bad) { $script:SnFail++ } else { $script:SnPass++ }
+        # counts, not the filtered list: the left V channel is index 0, which PowerShell reads as false
+        $none = @(@(0, 1) | Where-Object { $thd[$_] -eq 0xffffffffL }).Count
+        $bad = @(@(0, 1) | Where-Object { $thd[$_] -ne 0xffffffffL -and $thd[$_] -gt 300000 }).Count
+        '  1a1 (-60 dB): THD(harmonics) > 30 % on a V channel = distorted, stop, do not go to 1b: ' +
+            $(if ($bad -gt 0) { 'DISTORTED - STOP' } elseif ($none -gt 0) { 'NO FUNDAMENTAL - stop and report' } else { 'not distorted - continue to 1b' })
+        if ($bad -gt 0 -or $none -gt 0) { $script:SnFail++ } else { $script:SnPass++ }
     }
     if ($SenseStep -eq '1b') {
         $wantV = 6.31 * [math]::Pow(10, $SenseLevelDb / 20)
-        foreach ($v in 1, 3) {
-            $x = $ch[$v]; $vr = $x.Fund * $vScale; $db = if ($vr -gt 0) { 20 * [math]::Log10($vr / $wantV) } else { -999 }
-            '  ' + $SnCh[$v] + ' fundamental ' + [math]::Round($vr * 1000, 2) + ' mV rms vs ' + [math]::Round($wantV * 1000, 2) + ' mV (' +
+        for ($v = 0; $v -lt 2; $v++) {
+            $vc = $vch[$v]; $vr = $fundRms[$vc] * $vScale; $db = if ($vr -gt 0) { 20 * [math]::Log10($vr / $wantV) } else { -999 }
+            '  ' + $SnCh[$vc] + ' fundamental (ACTIVE average) ' + [math]::Round($vr * 1000, 2) + ' mV rms vs ' + [math]::Round($wantV * 1000, 2) + ' mV (' +
                 [math]::Round($db, 2) + ' dB) within +-3 dB: ' + (SnMark ([math]::Abs($db) -le 3)) +
                 $(if ([math]::Abs($db) -gt 6) { '  OUTSIDE +-6 dB: the level assumption is wrong - stop' } else { '' })
-            $cls = if ($x.Thdn -eq 0xffffffffL) { 'not judged' } elseif ($x.Thdn -lt 30000) { 'CLEAN' } elseif ($x.Thdn -gt 100000) { 'DISTORTED' } else { 'INCONCLUSIVE (repeat at -6 dB)' }
-            '    THD+N ' + $cls + ': ' + (SnMark ($cls -eq 'CLEAN'))
-            $ir = $ch[$v - 1].Fund * $iScale
+            $t = $thd[$v]
+            $cls = if ($t -eq 0xffffffffL) { 'not judged' } elseif ($t -lt 10000) { 'CLEAN (< 1 % clean)' } elseif ($t -gt 50000) { 'DISTORTED (> 5 % distorted)' } else { 'BETWEEN 1 and 5 % - repeat once' }
+            '    THD(harmonics) ' + [math]::Round($t / 1e4, 3) + ' %: ' + $cls + ': ' + (SnMark ($t -ne 0xffffffffL -and $t -lt 10000))
+            $ir = $fundRms[$ich[$v]] * $iScale
             $z = if ($ir -gt 0) { $vr / $ir } else { 0 }
             '    I/V impedance ' + [math]::Round($z, 2) + ' ohm (4.9 +-50 %): ' + (SnMark ($z -ge 2.45 -and $z -le 7.35))
         }
-        $lr = if ($ch[1].Fund -gt 0 -and $ch[3].Fund -gt 0) { 20 * [math]::Log10($ch[1].Fund / $ch[3].Fund) } else { 99 }
+        $lr = if ($fundRms[$vch[0]] -gt 0 -and $fundRms[$vch[1]] -gt 0) { 20 * [math]::Log10($fundRms[$vch[0]] / $fundRms[$vch[1]]) } else { 99 }
         '  L/R V within 1 dB (' + [math]::Round($lr, 2) + ' dB): ' + (SnMark ([math]::Abs($lr) -le 1))
     }
     '  raw frames (L I, L V, R I, R V) 0..7: ' + ((0..7 | ForEach-Object { $f = $_; '[' + ((0..3 | ForEach-Object { [BitConverter]::ToInt16($sn, 508 + 8 * $f + 2 * $_) }) -join ',') + ']' }) -join ' ')

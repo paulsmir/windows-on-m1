@@ -377,6 +377,60 @@ the machine for S2 and later.
   drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; then reinstall 0.1.12.18 or the default
   package.
 
+## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.20; architect order after EXP2780)
+
+- **WHY THIS HYPOTHESIS:**
+  1. EXP2780 (0.1.12.19, 1a) proved that the capture works: 203 chunks, 48000.1 frames/s, ADMAC errors 0,
+     read-backs as written, playback and headphones undisturbed.
+  2. The sense floor with the amps ACTIVE is 7.0-9.8 LSB rms, so broadband THD+N reads about 6 % for a clean output
+     at -40 dB. The S-SENSE pass lines above therefore cannot return "clean".
+  3. Harmonic bins resolve about 0.2 % per harmonic at -40 dB. The amps-off chunks of the right amp carried
+     transients (R I up to 507, R V up to 212 LSB).
+- **Package 0.1.12.20** = 0.1.12.19 plus receipts only (SpkSenseRcpt v2, 1288 bytes):
+  - every sense chunk is tagged with the amp state. A chunk is ACTIVE only when the amps were ACTIVE at its
+    completion and at the previous completion, with no state change or volume write in between;
+  - the floor, rails and distortion lines are judged from ACTIVE chunks only; the all-chunk values are printed beside
+    them, not judged;
+  - per V channel, harmonics 2..10 of 1 kHz by exact bins, power-averaged over the ACTIVE chunks; THD(harmonics) is
+    judged;
+  - the broadband residual is recorded, not judged.
+  - Headphone and speaker plans are byte-identical to 36077e4c5; the sense plans are unchanged from 0.1.12.19.
+  - ATOMIC CONTRACT: none (separate receipts). Profile as EXP2780.
+- **Decoder:** `AA_SENSE_STEP` = `1a` | `1a1` | `1b`, `AA_SENSE_LEVEL_DB` for 1b. Read the `S-SENSE <step> VERDICT`
+  line; `S-RCPT VERDICT` as EXP2774/EXP2780.
+- **Order** (about 15 minutes):
+  1. **1a again (silent regression; lowest step, AppliedCdb <= -9000).** The EXP2770 tone, 10 s shared mode;
+     `AA_SENSE_STEP=1a`.
+     - Pass: `S-SENSE 1a VERDICT: PASS`, meaning FACTS, start, rate 48000 +-0.5 %, ADMAC errors 0, read-backs as
+       written, at least 20 ACTIVE chunks, no rail hit in an ACTIVE chunk, |mean| <= 20 LSB.
+     - Also `S-RCPT VERDICT` as in EXP2780, and the headphones unchanged afterwards.
+     - Record the decoder's **1b level**: the worse V channel's floor over the ACTIVE chunks + 40 dB, up to the next
+       0.5 dB step, capped at -40 dB. EXP2780's floors give -40 dB.
+     - A V floor above 10 LSB rms over the ACTIVE chunks stops the sitting.
+  2. **1a' at -60 dB** (above the lowest step: Pavel present, announced, the stop word).
+     - Set the endpoint to -60.0 dB and confirm `SpkVolRcpt` AppliedCdb -6000. Same tone, 10 s; `AA_SENSE_STEP=1a1`.
+     - **Pass line stated now:** THD(harmonics) > 30 % on a V channel = **distorted: stop, do not go to 1b**. A V
+       channel with no judged fundamental also stops (report).
+     - Otherwise the 1a lines hold, and go on to 1b.
+  3. **1b at the level 1a stated, capped at -40 dB** (Pavel present).
+     - Same tone, 10 s; `AA_SENSE_STEP=1b`, `AA_SENSE_LEVEL_DB=<level>`.
+     - **Pass lines stated now:**
+       - V fundamental (ACTIVE average) within +-3 dB of 6.31 V x 10^(level/20) (outside +-6 dB: stop);
+       - **THD(harmonics) < 1 % clean, > 5 % distorted, between: repeat once** (the same level; a second "between"
+         is reported as inconclusive);
+       - I/V = 4.9 ohm +-50 %;
+       - L and R V within 1 dB.
+     - The per-harmonic list (h2..h10 in % of the fundamental) is recorded: odd harmonics of tens of percent are the
+       wrap/shift signature.
+- **Stop:**
+  - the owner's stop word or anything louder than expected;
+  - any FAULT, REVOKE-class or HARD outcome (`SdzGuardRcpt`, `SpkAmpRcpt`);
+  - a rail hit in an ACTIVE V chunk;
+  - the 1a' line;
+  - a fundamental outside +-6 dB.
+- **Rollback:** as S-SENSE: stop playback; `SpeakerProtection` = 0 and restart the device; a hung guest: m1n1's lease
+  drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; reinstall 0.1.12.19 or the default package.
+
 ## S2: sense mapping
 
 - **WHY:** S1 passed. The model opens only on fresh V/I data, so the sense channel map (L I/V,
