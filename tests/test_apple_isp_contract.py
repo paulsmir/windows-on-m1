@@ -390,6 +390,31 @@ class AppleIspContract(unittest.TestCase):
         self.assertIn("aisp_policy_fault_work", fn(drv, "VOID AispFaultWork("))
         self.assertIn("FaultGen", fn(hw, "VOID AispDpc("))
 
+    def test_exp2800_dart_line_is_quiet_before_connect_and_guarded(self):
+        """EXP2800: the DART line is cleared (aisp_dart_quiesce) and the ISR's
+        DART gate opened BEFORE IoConnectInterruptEx; the ISR runs a storm
+        guard whose trip hands a targeted DPC -> work item that disconnects
+        the interrupt; shutdown clears the DART status after the
+        invalidation; the firmware boots at start only when armed."""
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        drv = (WEBCAM / "windows/driver.c").read_text()
+
+        def fn(text, head):
+            f = text[text.index(head):]
+            return f[: f.index("\n}\n")]
+
+        start = fn(drv, "static NTSTATUS AispStart(")
+        self.assertLess(start.index("AispHwQuiesceDart(dev)"), start.index("AispConnectIrq(dev)"))
+        self.assertLess(start.index("AispHwSetRegsLive(dev, TRUE)"), start.index("AispConnectIrq(dev)"))
+        self.assertIn("AispArmConsume(dev)", start)
+        self.assertLess(start.index("AispArmConsume(dev)"), start.index("AispHwDetect(dev)"))
+        isr = fn(hw, "BOOLEAN AispIsr(")
+        self.assertIn("aisp_storm_note(", isr)
+        self.assertIn("KeInsertQueueDpc(&Dev->StormDpc", isr)
+        self.assertIn("IoDisconnectInterruptEx", drv[drv.index("VOID AispStormWork("):])
+        shut = fn(hw, "VOID AispHwShutdown(PAISP_DEVICE Dev)\n{")
+        self.assertIn("aisp_dart_quiesce(", shut)
+
     def test_stack_frame_bound_is_enforced(self):
         """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must
         use AppleIsp.ruleset (WDK driver minimum rules + C6262 as an error)

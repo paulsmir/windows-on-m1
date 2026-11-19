@@ -2304,6 +2304,57 @@ static void test_device_policy_round3(void)
     CHECK(runs == total);
 }
 
+/* EXP2800 (camera S1b stop): AIC 251 stormed at ~171k/s once 0.12.1.3
+ * connected it.  (1) Every DART status bit is cleared before the line is
+ * connected and at every shutdown (Asahi apple_dart_hw_reset clears ERROR
+ * "before the interrupt is unmasked"; m1n1 dart8020.py writes all ones).
+ * (2) A bounded storm guard trips on unproductive interrupts so the driver
+ * can mask the line and fail the device instead of livelocking. */
+static void test_dart_quiesce_and_storm_guard(void)
+{
+    const struct aisp_dart_format *f = aisp_dart_format(AISP_DART_GEN1);
+    memset(dart_fake, 0, sizeof(dart_fake));
+    dart_fake_writes = 0;
+    /* EXP2799's words at init: status without FLAG on all three instances. */
+    dart_fake[0][0x40 / 4] = 0x09000400u;
+    dart_fake[1][0x40 / 4] = 0x0f0b0000u;
+    dart_fake[2][0x40 / 4] = 0x02000000u;
+    struct aisp_dart_fault fault;
+    memset(&fault, 0, sizeof(fault));
+    CHECK(aisp_dart_service_errors(f, 3, dart_rd, dart_wr, NULL, &fault) == 0); /* no FLAG: not a fault */
+    CHECK(aisp_dart_quiesce(f, 3, dart_rd, dart_wr, NULL) == 3);               /* but cleared before connect */
+    for (int i = 0; i < 3; i++)
+        CHECK(dart_fake[i][0x40 / 4] == 0);
+    CHECK(aisp_dart_quiesce(f, 3, dart_rd, dart_wr, NULL) == 0); /* clean: still written (all ones), counts 0 */
+    CHECK(aisp_dart_quiesce(NULL, 3, dart_rd, dart_wr, NULL) == 0);
+    CHECK(aisp_dart_quiesce(f, AISP_DART_MAX_INSTANCES + 1, dart_rd, dart_wr, NULL) == 0);
+
+    /* Storm guard: unproductive invocations within one window trip it once. */
+    struct aisp_storm g;
+    aisp_storm_init(&g);
+    uint64_t t = 1000000;
+    int trips = 0;
+    for (uint32_t i = 0; i < AISP_STORM_LIMIT; i++)
+        trips += aisp_storm_note(&g, t + i, false);
+    CHECK(trips == 0 && !g.tripped);
+    CHECK(aisp_storm_note(&g, t + AISP_STORM_LIMIT, false) && g.tripped); /* the trip */
+    CHECK(!aisp_storm_note(&g, t + AISP_STORM_LIMIT + 1, false));       /* only once */
+    /* Productive interrupts never trip; the window restarts. */
+    aisp_storm_init(&g);
+    for (uint32_t i = 0; i < 10u * AISP_STORM_LIMIT; i++)
+        CHECK(!aisp_storm_note(&g, t + i, true));
+    /* A slow trickle of unproductive ones (one per window) never trips. */
+    aisp_storm_init(&g);
+    for (uint32_t i = 0; i < 1000; i++)
+        CHECK(!aisp_storm_note(&g, t + (uint64_t)i * AISP_STORM_WINDOW_US, false));
+    /* EXP2800's rate (171 411/s) trips within the first window. */
+    aisp_storm_init(&g);
+    bool tripped = false;
+    for (uint32_t i = 0; i < 171411 && !tripped; i++)
+        tripped = aisp_storm_note(&g, t + (uint64_t)i * 1000000u / 171411u, false);
+    CHECK(tripped && g.trip_us - t < AISP_STORM_WINDOW_US);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -2338,6 +2389,7 @@ int main(void)
     test_session_sequencer();
     test_device_policy();
     test_device_policy_round3();
+    test_dart_quiesce_and_storm_guard();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
