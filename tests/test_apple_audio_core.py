@@ -104,6 +104,16 @@ class AppleAudioCoreTests(unittest.TestCase):
                                             out.stdout)), 7)
             self.assertRegex(out.stdout, r"legacy CTRL=1 renew: [1-9]\d* invariant violations")
 
+    def test_speaker_stream(self):
+        # Track B (P3 TX part, D9/D11): the third RT direction's IOVA slots (headphone IOVAs unchanged),
+        # the ADMAC TX SRAM block, the speaker link and its TX plans against mca.c/macaudio.c, the
+        # forbidden-port guard lifted only by the speaker model's current link action
+        # (apple_audio_spk_stream_test.c).
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_spk_stream_test.c", "spkstream")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_stream_test: ok", out.stdout)
+
     def test_sdz_page_protocol(self):
         # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
         # reason classes, retry pacing, revokes, generation, lost reads, L7 probe, receipt, and the
@@ -152,7 +162,8 @@ class AppleAudioCoreTests(unittest.TestCase):
                                  ("apple_audio_spk_loop_test.c", "apple_audio_spk_loop_test: ok"),
                                  ("apple_audio_model_test.c", "apple_audio_model_test: ok"),
                                  ("speaker_sdz_page_test.c", "speaker_sdz_page_test: ok"),
-                                 ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok")):
+                                 ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok"),
+                                 ("apple_audio_spk_stream_test.c", "apple_audio_spk_stream_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
                 subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-o", str(out_exe)],
                                check=True, cwd=ROOT)
