@@ -11,6 +11,7 @@
  * No code from GPL sources; register facts cited in apple_audio_hw.h and TRACK_B_HW_FACTS.md.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "apple_audio_hw.h"
@@ -428,8 +429,124 @@ static void TestFromFirmwareState(void)
     CHECK(*Reg(AA_BLOCK_NCO, 0, AA_NCO_REG_CTRL) == 0u && *Reg(AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_DATA_SEL) == 0u);
 }
 
+/* Candidate (a), EXP2770: the headphone plans stay byte-identical (cluster 0, port 2): FNV-1a over every op of
+ * every headphone MCA plan at 44.1 and 48 kHz and of the ADMAC setups of channels 0 and 3, pinned at d21165b56. */
+#ifndef HP_PLANS_HASH
+#define HP_PLANS_HASH 0xe856a9c9u /* the headphone plans at d21165b56 */
+#endif
+static uint32_t Fnv(uint32_t h, const struct aa_plan *plan)
+{
+    uint32_t i, k;
+    for (i = 0; i < plan->count; i++) {
+        const struct aa_op *o = &plan->ops[i];
+        uint32_t w[6] = {o->kind, o->block, o->unit, o->offset, o->mask, o->value};
+        for (k = 0; k < 6u; k++) {
+            h ^= w[k];
+            h *= 16777619u;
+        }
+    }
+    return h ^ plan->count;
+}
+
+static uint32_t HeadphonePlansHash(void)
+{
+    static const uint32_t rates[2] = {44100u, 48000u};
+    struct aa_link_config l;
+    struct aa_plan plan;
+    uint32_t h = 2166136261u, r;
+
+    for (r = 0; r < 2u; r++) {
+        CHECK(AaMachineHeadphoneLink(M(), rates[r], &l) == 0);
+        CHECK(AaMcaPlanTxConfigure(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanClocksOn(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanTxArm(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanTxRun(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanTxStop(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanTxShutdown(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanRxConfigure(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanRxArm(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanRxRun(&l, &plan) == 0); h = Fnv(h, &plan);
+        CHECK(AaMcaPlanRxStop(&l, &plan) == 0); h = Fnv(h, &plan);
+    }
+    CHECK(AaAdmacPlanChannelSetup(0u, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 0u, 0x4000u, &plan) == 0); h = Fnv(h, &plan);
+    CHECK(AaAdmacPlanChannelSetup(3u, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 0u, 0x4000u, &plan) == 0); h = Fnv(h, &plan);
+    return h;
+}
+
+/* Candidate (a), EXP2770 analysis 2.3: the speaker plans write every register of cluster 1, its ports and the
+ * DMA adapter in full (no MODIFY there), so firmware residue in bits a MODIFY keeps cannot survive.  Linux gets a
+ * clean block from reset_control_reset(ps_audio_p) at probe, which also resets the headphone cluster and the
+ * ADMAC; we cannot do that while the headphones run.  Seeded with residue in every kept bit. */
+static void TestNoKeptBitsInCluster1(void)
+{
+    struct aa_spk_model sm;
+    struct aa_link_config l;
+    struct aa_plan plan;
+    struct exp2758_trace tr;
+    uint32_t p, i;
+    int (*const tx[])(const struct aa_link_config *, struct aa_plan *) = {
+        AaMcaPlanTxConfigure, AaMcaPlanClocksOn, AaMcaPlanTxArm, AaMcaPlanTxRun, AaMcaPlanTxStop, AaMcaPlanTxShutdown};
+
+    ModelAtPrepare(&sm);
+    CHECK(AaMachineSpeakerLink(M(), 48000u, &sm, AaSpkNext(&sm), &l) == 0);
+    /* no MODIFY on cluster 1, ports 0/1 or the switch in any speaker TX plan (the NCO keeps Linux's RMW) */
+    for (i = 0; i < sizeof(tx) / sizeof(tx[0]); i++) {
+        CHECK(tx[i](&l, &plan) == 0);
+        for (p = 0; p < plan.count; p++)
+            if (plan.ops[p].block == AA_BLOCK_MCA_CLUSTER || plan.ops[p].block == AA_BLOCK_MCA_SWITCH)
+                CHECK(plan.ops[p].kind != AA_OP_MODIFY ||
+                      plan.ops[p].offset == AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF); /* RX unused by this link */
+    }
+    /* firmware residue in every bit the old MODIFYs kept */
+    memset(g_regs, 0, sizeof(g_regs));
+    memset(&tr, 0, sizeof(tr));
+    tr.n = 1;
+    for (p = 0; p < 2u; p++) {
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES) = 0x1u;
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_CLOCK_SEL) = 0x200u;
+        *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_DATA_SEL) = 0x4u;
+    }
+    *Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF) = 0xfff88e00u; /* bits 9, 11, 15, 19..31 */
+    *Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_STATUS) = 0x80000000u;
+    *Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_SYNCGEN_STATUS) = 0x80000000u;
+    *Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS) = 0x80000000u;
+    *Reg(AA_BLOCK_NCO, 1, AA_NCO_REG_CTRL) = 0x80300000u;
+    CHECK(AaMcaPlanTxConfigure(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanClocksOn(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanTxArm(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanTxRun(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    /* exactly Linux's values after its reset (residue gone): 8 slots, 32 bit, SYNC_SEL 2, UNK1..3 */
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF) == 0x27107u);
+    for (p = 0; p < 2u; p++)
+        CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES) ==
+              (AA_MCA_PORT_ENABLES_TX_DATA | AA_MCA_PORT_ENABLES_CLOCKS));
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_STATUS) == AA_MCA_STATUS_MCLK_EN);
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_SYNCGEN_STATUS) == AA_MCA_SYNCGEN_EN);
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS) == AA_MCA_SERDES_EN);
+    CHECK(*Reg(AA_BLOCK_NCO, 1, AA_NCO_REG_CTRL) == 0x80300000u); /* the NCO keeps its bits, as Linux */
+    /* stop and shutdown leave nothing behind either */
+    CHECK(AaMcaPlanTxStop(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(AaMcaPlanTxShutdown(&l, &plan) == 0);
+    Apply(&plan, &tr);
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS) == 0u);
+    CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_STATUS) == 0u && *Reg(AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_REG_SYNCGEN_STATUS) == 0u);
+    for (p = 0; p < 2u; p++)
+        CHECK(*Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES) == 0u &&
+              *Reg(AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_DATA_SEL) == 0u);
+    /* the headphone plans: byte-identical to d21165b56 */
+    CHECK(HeadphonePlansHash() == HP_PLANS_HASH);
+}
+
 int main(void)
 {
+    if (getenv("AA_PRINT_HP_HASH"))
+        printf("hp plans hash 0x%08x\n", (unsigned)HeadphonePlansHash());
+    TestNoKeptBitsInCluster1();
     TestFromFirmwareState();
     TestRtSlots();
     TestCarveout();
