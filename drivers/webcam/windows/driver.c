@@ -202,6 +202,9 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispFirmwareBoots", Dev->FirmwareBoots);
     PutDword(key, L"AispIspIrqs", (ULONG)Dev->IspIrqs);
     PutDword(key, L"AispIrqConnect", (ULONG)Dev->IrqConnectStatus);
+    PutDword(key, L"AispSmMallocs", (ULONG)Dev->SmMallocs);
+    PutDword(key, L"AispSmFrees", (ULONG)Dev->SmFrees);
+    PutDword(key, L"AispS2aHeld", Dev->S2aHeld);
     PutDword(key, L"AispDartFaults", (ULONG)Dev->DartFaults);
     PutBinary(key, L"AispDartFault", &Dev->DartFault, sizeof(Dev->DartFault)); /* instance, ERROR, ADDR lo/hi */
     PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);

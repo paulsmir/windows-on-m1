@@ -192,6 +192,40 @@ class AppleIspContract(unittest.TestCase):
         for src in ("aisp_dapf.c", "aisp_diag_tables.c", "aisp_boot.c", "aisp_machine.c"):
             self.assertIn(f"..\\protocol\\src\\{src}", proj)
 
+    @staticmethod
+    def _preprocessor_branches(text, needle):
+        """For every line containing `needle`, the stack of enclosing
+        #if/#else conditions as (condition, in_else) pairs."""
+        stack, out = [], []
+        for line in text.splitlines():
+            t = line.strip()
+            if t.startswith("#if"):
+                stack.append([t, False])
+            elif t.startswith("#else") and stack:
+                stack[-1][1] = True
+            elif t.startswith("#endif") and stack:
+                stack.pop()
+            elif needle in line:
+                out.append([tuple(x) for x in stack])
+        return out
+
+    def test_ch_start_only_outside_s2a_and_isr_dpc_only_in_stage2(self):
+        """Privacy/S2a contract: the one CH_START construction in the Windows
+        driver sits in the #else branch of AISP_NO_CH_START, and no other
+        driver file builds CH_START.  S1b contract: the ISR queues its DPC
+        only in stage 2 (a stage-1 AISP_IRQ build acknowledges and counts)."""
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        sites = self._preprocessor_branches(hw, "aisp_cmd_ch_start(")
+        self.assertEqual(len(sites), 1, sites)
+        self.assertIn(("#if AISP_NO_CH_START", True), sites[0])
+        for other in ("driver.c", "pin.c"):
+            self.assertNotIn("aisp_cmd_ch_start(", (WEBCAM / "windows" / other).read_text(), other)
+        isr = hw[hw.index("BOOLEAN AispIsr("):]
+        isr = isr[: isr.index("\n}\n") + 3]
+        dpc = self._preprocessor_branches(isr, "KeInsertQueueDpc(")
+        self.assertEqual(len(dpc), 1, dpc)
+        self.assertIn(("#if AISP_STAGE >= 2", False), dpc[0])
+
     def test_stack_frame_bound_is_enforced(self):
         """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must
         use AppleIsp.ruleset (WDK driver minimum rules + C6262 as an error)

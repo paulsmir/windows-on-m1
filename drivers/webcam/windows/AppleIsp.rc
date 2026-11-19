@@ -8,7 +8,7 @@
 #ifndef AISP_DIAG
 #define AISP_DIAG 0
 #endif
-/* Variant field = AISP_DIAG + 2 * AISP_IRQ (vcxproj AppleIspVariant). */
+/* Variant field = AISP_DIAG + 2 * AISP_IRQ + 4 * AISP_NO_CH_START (vcxproj AppleIspVariant). */
 #ifndef AISP_VARIANT
 #define AISP_VARIANT AISP_DIAG
 #endif

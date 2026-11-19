@@ -441,10 +441,12 @@ static VOID ServiceRingsPass(PAISP_DEVICE Dev, uint32_t Role)
                 break;
             }
             aisp_sm_malloc_reply(iova, 0, &rsp);
+            InterlockedIncrement(&Dev->SmMallocs);
         } else {
             /* Asahi: the firmware keeps using "freed" surfaces; they stay
              * mapped until shutdown.  Only the reply is sent. */
             aisp_sm_free_reply(sm.iova, &rsp);
+            InterlockedIncrement(&Dev->SmFrees);
         }
         WriteSlotAndRing(Dev, r, &rsp);
         aisp_ring_advance(r);
@@ -1131,6 +1133,19 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
     status = SubmitBuffers(Dev); /* metadata only: frames wait for STREAMING */
     if (!NT_SUCCESS(status))
         goto fail;
+#if AISP_NO_CH_START
+    /* S2a: hold CONFIGURED (interrupt -> DPC -> work item serve SHAREDMALLOC
+     * and TERMINAL), then refuse the start.  No CH_START is ever built. */
+    UNREFERENCED_PARAMETER(start);
+    for (ULONG ms = 0; ms < AISP_S2A_HOLD_MS; ms += 100) {
+        LARGE_INTEGER t;
+        t.QuadPart = -1000000; /* 100 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+    Dev->S2aHeld++;
+    status = STATUS_DEVICE_NOT_READY;
+    goto fail;
+#else
     aisp_cmd_ch_start(0, start);
     status = AispHwSendCommand(Dev, start);
     if (!NT_SUCCESS(status))
@@ -1139,6 +1154,7 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
     (void)aisp_stream_next(Dev->Stream, AISP_EV_CH_START_ACK, &Dev->Stream);
     KeReleaseSpinLock(&Dev->StreamLock, irql);
     return SubmitBuffers(Dev);
+#endif
 fail:
     AispHwStopStream(Dev);
     AispHwShutdown(Dev);

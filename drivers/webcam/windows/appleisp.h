@@ -51,6 +51,16 @@
 #define AISP_IRQ 0
 #endif
 #define AISP_CONNECT_IRQ (AISP_STAGE >= 2 || (AISP_STAGE >= 1 && AISP_IRQ))
+/* AISP_NO_CH_START = 1 (stage 2, S2a, STAGE2-PLAN.md section 4): a pin start
+ * runs the session start, the capture plan and the metadata buffers, holds
+ * the CONFIGURED channel for AISP_S2A_HOLD_MS while firmware requests are
+ * served, then fails the start and tears down (CH_STOP + BUFFER_RETURN as
+ * Asahi apple_isp_detect_camera, SUSPEND, power down).  CH_START is never
+ * built, so the sensor channel never starts and no frame can exist. */
+#ifndef AISP_NO_CH_START
+#define AISP_NO_CH_START 0
+#endif
+#define AISP_S2A_HOLD_MS 2000u
 #if AISP_DIAG
 #define AISP_DIAG_DAPF_SLOTS 2u                /* entries 0 (fw __TEXT) and 1 (remap window) */
 #define AISP_DIAG_DAPF_WORDS 6u                /* +0x00 r0, +0x04 r4, +0x08/0x0c start, +0x10/0x14 end */
@@ -168,6 +178,8 @@ typedef struct _AISP_DEVICE {
     /* Receipt (Device Parameters, written at PASSIVE_LEVEL): what the last
      * start/stream reached, for the hardware run sheets. */
     LONG IspIrqs;
+    LONG SmMallocs, SmFrees;       /* receipt: SHAREDMALLOC requests served */
+    ULONG S2aHeld;                 /* receipt: configured-and-held passes (AISP_NO_CH_START) */
     /* DART fault line (U10, core aisp_dart_service_errors).  RegsLive gates
      * every register access of the ISR's DART part: TRUE only between "D0 and
      * windows mapped" and the next power-down/unmap, which clears it and then
