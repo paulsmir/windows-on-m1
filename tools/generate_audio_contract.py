@@ -114,10 +114,19 @@ def load_contract(path):
         raise ValueError(f"{path}: headset timing needs a source note (value origin or NOT FROM SOURCE reason)")
     if not 1 <= len(spk["amps"]) <= 2 or not spk.get("amp_slots_source"):
         raise ValueError(f"{path}: 1-2 amplifiers with a slot source note")
+    seen = set()
     for a in spk["amps"]:
         if not (0 <= a["rx_slot"] <= 15 and 0 <= a["vmon_slot"] <= 63 and 0 <= a["imon_slot"] <= 63) \
                 or a["vmon_slot"] == a["imon_slot"]:
             raise ValueError(f"{path}: amp {a['name']} slots out of range")
+        role, addr = amp_i2c_role(c, a, path), _int(a["addr"])
+        if not 0x08 <= addr <= 0x77:
+            raise ValueError(f"{path}: amp {a['name']} address is not a 7-bit device address")
+        if role == "codec_i2c" and addr == _int(hp["codec_i2c_addr"]):
+            raise ValueError(f"{path}: amp {a['name']} has the codec's address on the codec's bus")
+        if role and (role, addr) in seen:
+            raise ValueError(f"{path}: two amps at one address")
+        seen.add((role, addr))
     # ADMAC TX channels by the SoC's channel rule (both links play from their FE cluster's TXA)
     if hp["admac_tx_channel"] != admac_channel(hp["fe_cluster"], "txa"):
         raise ValueError(f"{path}: headphone admac_tx_channel breaks admac_channel_rule")
@@ -130,6 +139,21 @@ def load_contract(path):
 
 
 ADMAC_DIRECTIONS = {"txa": 0, "rxa": 1, "txb": 2, "rxb": 3}
+
+
+AMP_I2C_ROLES = {"amp_i2c": "AA_MMIO_AMP_I2C", "codec_i2c": "AA_MMIO_CODEC_I2C", None: "AA_MMIO_MAX"}
+
+
+def amp_i2c_role(c, amp, path="contract"):
+    """The MMIO role of the I2C controller an amplifier sits on: the amp_i2c or codec_i2c range whose ADT
+    path ends in the amp's i2c_bus (F3: the adapter addresses each amp only through this)."""
+    for role in ("amp_i2c", "codec_i2c"):
+        m = c["mmio"].get(role)
+        if m and m.get("adt_path", "").rsplit("/", 1)[-1] == amp["i2c_bus"]:
+            return role
+    if "amp_i2c" not in c["mmio"] and amp["i2c_bus"] != c["mmio"]["codec_i2c"]["adt_path"].rsplit("/", 1)[-1]:
+        return None  # its bus is the optional amp_i2c range, absent from this contract: unreachable
+    raise ValueError(f"{path}: amp {amp['name']} bus {amp['i2c_bus']} is not an I2C controller of the contract")
 
 
 def admac_channel(cluster, direction):
@@ -237,7 +261,8 @@ def render_c(contracts):
                 f"{spk['bclk_ratio'] // spk['slot_width']}u, {spk['slot_width']}u, "
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",
                 f"    {{{AMPS[spk['amp']]}, {len(spk['amps'])}u, {spk['amp_gain_cap_step']}u, {{"
-                + ", ".join(f"{{{a['rx_slot']}u, {a['vmon_slot']}u, {a['imon_slot']}u}}" for a in spk["amps"]) + "}},",
+                + ", ".join(f"{{{a['rx_slot']}u, {a['vmon_slot']}u, {a['imon_slot']}u, "
+                            f"{AMP_I2C_ROLES[amp_i2c_role(c, a)]}, 0x{_int(a['addr']):x}u}}" for a in spk["amps"]) + "}},",
                 f"    &g_prot_{mid},",
                 "    0u, /* speakers_enabled: never set by the generator */",
                 f"    0x{_int(c['dma']['window_bytes']):x}u,",

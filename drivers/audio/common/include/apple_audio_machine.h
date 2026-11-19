@@ -116,6 +116,8 @@ struct aa_amp_link {
     uint8_t rx_slot;      /* playback slot (TAS2770 TDM_CFG3) */
     uint8_t vsense_slot;  /* V sense TX slot (8-bit units) */
     uint8_t isense_slot;  /* I sense TX slot */
+    uint8_t i2c_role;     /* aa_mmio_role of the amp's I2C controller; AA_MMIO_MAX = not in this contract */
+    uint8_t i2c_addr;     /* 7-bit device address on that controller */
 };
 
 struct aa_amp_desc {
