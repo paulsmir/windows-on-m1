@@ -1008,8 +1008,11 @@ BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
       if (!vblank)
         (void)InstanceWrite32(i, APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_IRQ_STATUS,
                               ADMISSION_INSTANCE_IRQ_NO_SWAP);
-      if (vblank)
+      if (vblank) {
         i->ActiveAddress = i->PendingAddress;
+        /* finding 6: this latch is the period's vsync; the grid restarts */
+        AdmissionDisplayVsyncLatch(&i->Vsync, KeQueryInterruptTime());
+      }
     }
     /* finding 3, second pass: a failed flip that nothing newer replaces is
      * queued again (bounded), so a legacy flip is not left unreported. */
@@ -1050,9 +1053,162 @@ BOOLEAN AdmissionDisplayInstancesInterrupt(ADMISSION_CONTEXT *Context) {
 }
 
 /* DPC: hot-plug refresh and IndicateChildStatus (display_targets_windows.c). */
+static VOID VsyncScheduleAll(ADMISSION_CONTEXT *Context);
+
 VOID AdmissionDisplayInstancesDpc(ADMISSION_CONTEXT *Context) {
   if (InterlockedExchange(&Context->DisplayHotplugPending, 0) != 0)
     AdmissionDisplayTargetsHotplug(Context);
+  /* finding 6: a latch (re)starts the grid; arm the timers that are idle */
+  VsyncScheduleAll(Context);
+}
+
+/* ---- Review finding 6: software vsync of external targets ----
+ *
+ * The panel's model (scanout_windows.c VsyncTimer): while dxgkrnl has
+ * CRTC_VSYNC enabled, a timer at the end of each refresh period of the
+ * committed mode reports CrtcVsync of target k with the address of the last
+ * latched flip, unless a real latch already reported that period (the latch
+ * restarts the grid, display_targets.c).  Before the first latch of a
+ * commit there is no grid and no software vsync, as on the panel.  The tick
+ * fires a margin after the deadline so a latch due at the boundary wins. */
+#define ADMISSION_INSTANCE_VSYNC_MARGIN_100NS 5000ULL /* the panel's tick margin */
+
+typedef struct _ADMISSION_VSYNC_TICK {
+  ADMISSION_CONTEXT *Context;
+  ULONG Target;
+  BOOLEAN Tick; /* FALSE: only read the next deadline */
+} ADMISSION_VSYNC_TICK;
+
+static KSYNCHRONIZE_ROUTINE VsyncTickSynchronized;
+
+static BOOLEAN VsyncTickSynchronized(PVOID SynchronizeContext) {
+  ADMISSION_VSYNC_TICK *t = (ADMISSION_VSYNC_TICK *)SynchronizeContext;
+  ADMISSION_CONTEXT *Context = t->Context;
+  ULONG k = t->Target;
+  struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
+  CONST ADMISSION_DISPLAY_TARGET *target = &Context->DisplayTargets.Target[k];
+  BOOLEAN live = k < Context->DisplayTargets.Count && i->Ready &&
+                 InterlockedCompareExchange(&Context->DisplayVsyncStopping, 0, 0) == 0 &&
+                 InterlockedCompareExchange(&Context->DisplayVsyncEnabled, 0, 0) != 0 &&
+                 target->Connected && target->Committed;
+
+  if (live && t->Tick && AdmissionDisplayVsyncAdvance(&i->Vsync, KeQueryInterruptTime())) {
+    InstanceNotify(Context, AdmissionDisplayTargetsVsyncTarget(&Context->DisplayTargets, k),
+                   i->ActiveAddress, FALSE, 0ULL);
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
+  }
+  Context->DisplayVsyncDeadlineValid[k] =
+      live && AdmissionDisplayVsyncDeadline(&i->Vsync, &Context->DisplayVsyncDeadline[k]);
+  return TRUE;
+}
+
+static BOOLEAN VsyncSynchronize(ADMISSION_CONTEXT *Context, ULONG Target, BOOLEAN Tick) {
+  ADMISSION_VSYNC_TICK t;
+  BOOLEAN done = FALSE;
+
+  t.Context = Context;
+  t.Target = Target;
+  t.Tick = Tick;
+  return Context->Interface.DxgkCbSynchronizeExecution != NULL &&
+         NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+             Context->Interface.DeviceHandle, VsyncTickSynchronized, &t, 0u, &done)) &&
+         done;
+}
+
+/* <= DISPATCH, DisplayVsyncLock held. */
+static VOID VsyncSchedule(ADMISSION_CONTEXT *Context, ULONG Target) {
+  ULONGLONG next, now;
+  LARGE_INTEGER due;
+
+  if (Context->DisplayVsyncArmed[Target] ||
+      InterlockedCompareExchange(&Context->DisplayVsyncStopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&Context->DisplayVsyncEnabled, 0, 0) == 0 ||
+      !VsyncSynchronize(Context, Target, FALSE) || !Context->DisplayVsyncDeadlineValid[Target])
+    return;
+  next = Context->DisplayVsyncDeadline[Target] + ADMISSION_INSTANCE_VSYNC_MARGIN_100NS;
+  now = KeQueryInterruptTime();
+  due.QuadPart = next > now && next - now <= (ULONGLONG)MAXLONGLONG ? -(LONGLONG)(next - now)
+                                                                    : -1LL;
+  (void)KeSetTimer(&Context->DisplayVsyncTimer[Target], due, &Context->DisplayVsyncDpc[Target]);
+  Context->DisplayVsyncArmed[Target] = TRUE;
+}
+
+static VOID VsyncScheduleAll(ADMISSION_CONTEXT *Context) {
+  KIRQL oldIrql;
+  ULONG k;
+
+  if (!Context->DisplayVsyncInitialized)
+    return;
+  KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
+  for (k = 1u; k < Context->DisplayTargets.Count; ++k)
+    VsyncSchedule(Context, k);
+  KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
+}
+
+static KDEFERRED_ROUTINE VsyncTimerDpc;
+
+_Use_decl_annotations_ static VOID VsyncTimerDpc(KDPC *Dpc, PVOID DeferredContext, PVOID Arg1,
+                                                 PVOID Arg2) {
+  ADMISSION_CONTEXT *Context = (ADMISSION_CONTEXT *)DeferredContext;
+  KIRQL oldIrql;
+  ULONG k;
+
+  UNREFERENCED_PARAMETER(Arg1);
+  UNREFERENCED_PARAMETER(Arg2);
+  if (Context == NULL)
+    return;
+  k = (ULONG)(Dpc - &Context->DisplayVsyncDpc[0]);
+  if (k == 0u || k >= ADMISSION_DISPLAY_TARGETS_MAX)
+    return;
+  KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
+  Context->DisplayVsyncArmed[k] = FALSE;
+  if (InterlockedCompareExchange(&Context->DisplayVsyncStopping, 0, 0) == 0 &&
+      VsyncSynchronize(Context, k, TRUE))
+    VsyncSchedule(Context, k);
+  KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
+}
+
+/* StartDevice (PASSIVE), before any instance interrupt is enabled. */
+static VOID VsyncInitialize(ADMISSION_CONTEXT *Context) {
+  ULONG k;
+
+  KeInitializeSpinLock(&Context->DisplayVsyncLock);
+  for (k = 0u; k < ADMISSION_DISPLAY_TARGETS_MAX; ++k) {
+    KeInitializeTimer(&Context->DisplayVsyncTimer[k]);
+    KeInitializeDpc(&Context->DisplayVsyncDpc[k], VsyncTimerDpc, Context);
+    Context->DisplayVsyncArmed[k] = FALSE;
+    Context->DisplayVsyncDeadlineValid[k] = FALSE;
+  }
+  InterlockedExchange(&Context->DisplayVsyncStopping, 0);
+  Context->DisplayVsyncInitialized = TRUE;
+}
+
+/* <= DISPATCH, DisplayVsyncLock held. */
+static VOID VsyncCancelAll(ADMISSION_CONTEXT *Context) {
+  ULONG k;
+
+  for (k = 1u; k < ADMISSION_DISPLAY_TARGETS_MAX; ++k) {
+    (void)KeCancelTimer(&Context->DisplayVsyncTimer[k]);
+    (void)KeRemoveQueueDpc(&Context->DisplayVsyncDpc[k]);
+    Context->DisplayVsyncArmed[k] = FALSE;
+  }
+}
+
+/* DxgkDdiControlInterrupt(CRTC_VSYNC) is adapter-wide (<= DISPATCH): the
+ * panel keeps its own timer; this turns the external targets' on or off. */
+VOID AdmissionDisplayInstancesVsyncControl(ADMISSION_CONTEXT *Context, BOOLEAN Enable) {
+  KIRQL oldIrql;
+
+  InterlockedExchange(&Context->DisplayVsyncEnabled, Enable ? 1 : 0);
+  if (!Context->DisplayVsyncInitialized)
+    return;
+  if (Enable) {
+    VsyncScheduleAll(Context);
+    return;
+  }
+  KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
+  VsyncCancelAll(Context);
+  KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
 }
 
 /* Instance state changes that the ISR could observe run inside
@@ -1075,7 +1231,14 @@ static BOOLEAN InstanceControlSynchronized(PVOID SynchronizeContext) {
   for (k = 1u; k < Context->DisplayTargets.Count; ++k) {
     struct _ADMISSION_DISPLAY_INSTANCE *i = &Context->DisplayInstance[k];
     if (c->Operation == 3u) {
-      if (k != c->Source || !i->DeferredValid)
+      if (k != c->Source)
+        continue;
+      /* finding 6: the software vsync follows the committed mode; no
+       * vsync until the first latch of this commit */
+      AdmissionDisplayVsyncStart(&i->Vsync, Context->DisplayTargets.Target[k].Committed
+                                                ? Context->DisplayTargets.Target[k].Mode.RefreshMilliHz
+                                                : 0u);
+      if (!i->DeferredValid)
         continue;
       i->DeferredValid = FALSE;
       if (i->DeferredMpo)
@@ -1125,6 +1288,7 @@ static ULONG InstanceControl(ADMISSION_CONTEXT *Context, ULONG Operation, ULONG 
 /* Finding 2: StartDevice, after the table: HOTPLUG and NO_SWAP enabled on
  * every external instance, connected or not, so a plug is reported. */
 VOID AdmissionDisplayInstancesArm(ADMISSION_CONTEXT *Context) {
+  VsyncInitialize(Context);
   (void)InstanceControl(Context, 0u, 0u);
 }
 
@@ -1138,6 +1302,16 @@ VOID AdmissionDisplayInstancesQuiesce(ADMISSION_CONTEXT *Context) {
 
   if (Context->DisplayInstancePages == NULL)
     return;
+  /* finding 6: no timer may notify for an instance that is being stopped */
+  if (Context->DisplayVsyncInitialized) {
+    KIRQL oldIrql;
+    InterlockedExchange(&Context->DisplayVsyncStopping, 1);
+    KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
+    VsyncCancelAll(Context);
+    KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
+    KeFlushQueuedDpcs();
+    Context->DisplayVsyncInitialized = FALSE;
+  }
   wasReady = InstanceControl(Context, 1u, 0u);
   for (k = 1u; k < Context->DisplayTargets.Count; ++k)
     if (wasReady & (1u << k))

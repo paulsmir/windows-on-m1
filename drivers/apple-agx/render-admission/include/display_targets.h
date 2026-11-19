@@ -188,4 +188,23 @@ unsigned int AdmissionDisplayExternalPlaneOk(const ADMISSION_DISPLAY_TARGETS *Ta
                                              int DstLeft, int DstTop, unsigned int DstWidth,
                                              unsigned int DstHeight, unsigned int RotationIdentity);
 
+/* Review finding 6: software vsync of an external target between flips.
+ * Time in 100 ns units (KeQueryInterruptTime).  The period grid starts at
+ * the latch of a real flip (that latch is the period's vsync, reported by
+ * the ISR); period n ends at Phase + ceil(n * 1e10 / RefreshMilliHz).
+ * Advance is nonzero once per new period (missed periods coalesce).  No
+ * vsync before the first latch or with a refresh outside 1..1000 Hz. */
+typedef struct _ADMISSION_DISPLAY_VSYNC {
+  unsigned long long Phase100ns;
+  unsigned long long LastPeriod;
+  unsigned int RefreshMilliHz;
+  unsigned int Valid; /* a latch set the phase */
+} ADMISSION_DISPLAY_VSYNC;
+void AdmissionDisplayVsyncStart(ADMISSION_DISPLAY_VSYNC *Vsync, unsigned int RefreshMilliHz);
+void AdmissionDisplayVsyncLatch(ADMISSION_DISPLAY_VSYNC *Vsync, unsigned long long Now100ns);
+unsigned int AdmissionDisplayVsyncAdvance(ADMISSION_DISPLAY_VSYNC *Vsync,
+                                          unsigned long long Now100ns);
+unsigned int AdmissionDisplayVsyncDeadline(const ADMISSION_DISPLAY_VSYNC *Vsync,
+                                           unsigned long long *Deadline100ns);
+
 #endif
