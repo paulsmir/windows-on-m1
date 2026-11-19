@@ -61,8 +61,8 @@ consistent with BNCB = 3, but BNCB was not read, so the driver must not assume i
 | Quantity | Source | EXP2734 values → Windows |
 |---|---|---|
 | nominal voltage | 3800 mV × BNCB (Asahi) | 11400 mV if BNCB = 3 |
-| DesignedCapacity | B0DC mAh × V_nom | 49954 mWh |
-| FullChargedCapacity | B0FC mAh × V_nom | 40481 mWh |
+| DesignedCapacity | B0DC mAh × V_nom | 49954 mWh (the firmware's own design key **B0DC = 4382 mAh**, read in EXP2734; 4382 × 3 × 3.8 V) |
+| FullChargedCapacity | B0FC mAh × V_nom | 40481 mWh (firmware key **B0FC = 3551 mAh**, EXP2734; drifts with cycles) |
 | Capacity | B0RM mAh × V_nom (B0RM byte order from BCF0's **declared size**); **new:** if B0RM is unreadable, BUIC % × FullChargedCapacity | 40481 mWh at 100 % |
 | Rate | B0AP mW, sign from the charge state; 0 when full or not charging | 0 |
 | Alerts | 4 % / 7 % of full | 1619 / 2833 mWh |
