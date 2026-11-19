@@ -70,6 +70,13 @@
       "sys_sha256": "a97d7f6be3a5b9b27c48c66f7cf1ae76deb190c75f2bd6e3210331a594e53941",
       "handoff": ".local/experiments/AUDIO-RCPT-0.1.12.17",
       "build_properties": "AaSpeakerProtection=true (stage floor, no L7 probe)"
+    },
+    "0.1.12.18": {
+      "commit": "5a149cfe252a420ef582f30a9e5469251e44397c",
+      "source_hash": "00bf905561731b22555ab7ad55c8fdd11c31d199d06f1eee7e781e9103c3d846",
+      "sys_sha256": "0288ed82400c22e1fbb4a4fc708513b8e25b68ca92af78528f1533f084599cb1",
+      "handoff": ".local/experiments/AUDIO-RCPTS-0.1.12.18",
+      "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
     }
   }
 }
