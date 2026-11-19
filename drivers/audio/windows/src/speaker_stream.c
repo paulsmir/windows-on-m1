@@ -42,6 +42,9 @@
 C_ASSERT(AA_SPK_FRAME_BYTES == AA_FRAME_BYTES);
 C_ASSERT(AA_SPK_CHANNELS == AA_HP_CHANNELS && AA_SPK_CONTAINER_BYTES == AA_HP_CONTAINER_BYTES);
 
+#define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
+#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB) /* the same in KS units, exact (F6: not -9600 x 655) */
+#define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
 static LONG MaxLevel(VOID);
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SpkVolRcpt) == 32); /* d0-receipt-decode.ps1 SpkVolRcpt */
 
@@ -61,7 +64,7 @@ VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->SpkLinkValid = FALSE;
     WdfSpinLockRelease(Ctx->StreamLock);
     for (i = 0; i < (LONG)AA_SPK_CHANNELS; i++)
-        Ctx->SpkLevel[i] = MaxLevel(); /* the element starts at its maximum (<= the stage ceiling) */
+        Ctx->SpkLevel[i] = AA_SPK_VOL_MIN_LEVEL; /* EXP2770 c: the element starts at its lowest step */
     Ctx->SpkVolRcpt.Version = 1;
     Ctx->SpkVolRcpt.CeilingCdb = AA_SPK_STAGE_CEILING_CDB;
     Ctx->SpkVolRcpt.StageId = AA_SPK_STAGE_ID;
@@ -278,9 +281,6 @@ NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 
 /* ------------------------------------------------------------- user volume -- */
 
-#define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
-#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB) /* the same in KS units, exact (F6: not -9600 x 655) */
-#define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
 
 typedef struct _AA_SPK_ELEM_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;

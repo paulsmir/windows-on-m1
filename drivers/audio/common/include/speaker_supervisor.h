@@ -32,6 +32,9 @@
 extern "C" {
 #endif
 
+/* EXP2770 candidate c: the user level until the first user volume request = the speaker volume element's
+ * Minimum (-96 dB, speaker_stream.c AA_SPK_VOL_MIN_LEVEL), so S comes only from a deliberate volume change. */
+#define SS_INITIAL_USER_CDB (-9600)
 #define SS_LOCK_CDB SP_LOCK_GAIN_CDB   /* user level that SpAmpDvcReg maps to the lock floor */
 #define SS_NO_EVENT ((uint8_t)AA_SE_COUNT)
 #define SS_TICK_MS 50u                  /* the model's time unit = the protection timer period */

@@ -808,7 +808,8 @@ static void TestProbe(void)
 /* ------------------------------------------------------------------ supervisor wiring */
 /* What the model holds after ACTIVE: the floor, or in the ceiling-only build (S, D11) the ceiling. */
 #define HELD_AFTER_ACTIVE (AA_SPK_CEILING_ONLY ? AA_DVC_CEIL : AA_DVC_FLOOR)
-#define CODE_AFTER_ACTIVE (AA_SPK_CEILING_ONLY ? Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB) : TAS2770_DVC_LOCK_FLOOR)
+/* EXP2770 c: before any user request the ceiling-only volume is the lowest element step (-96 dB) */
+#define CODE_AFTER_ACTIVE (AA_SPK_CEILING_ONLY ? Tas2770DvcRegForCentiDb(SS_INITIAL_USER_CDB) : TAS2770_DVC_LOCK_FLOOR)
 /* Fake amp I2C: the two amps answer only while the fake page has SDZ GRANTED (an unpowered amp
  * does not acknowledge); a write can be made to fail (NAK or no acknowledge within the timeout). */
 struct bus {
