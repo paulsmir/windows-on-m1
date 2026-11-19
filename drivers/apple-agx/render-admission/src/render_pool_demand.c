@@ -34,6 +34,12 @@ static void Consider(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index) {
   Pool->CandidateList[Pool->Candidates++] = Index;
 }
 
+static unsigned long long Reclaim(ADMISSION_POOL_DEMAND *Pool, int Aged,
+                                  unsigned long long Now,
+                                  unsigned long long Limit,
+                                  unsigned long long SkipFirst,
+                                  unsigned long long SkipEnd);
+
 /* Granules [First, First + Count), all uncommitted, in one call. */
 static int CommitRun(ADMISSION_POOL_DEMAND *Pool, unsigned long long First,
                      unsigned long long Count) {
@@ -94,6 +100,19 @@ ADMISSION_POOL_PLACE AdmissionPoolDemandPlace(ADMISSION_POOL_DEMAND *Pool,
     if (stale != 0) {
       Disown(Pool, stale);
       ++Pool->Stats.Kills;
+    }
+  }
+  /* OOM B1 (a): released slots before Windows memory. A page-in (or move)
+   * short of the room the held slabs give releases releasable granules
+   * elsewhere first - exactly the shortfall, never one of its own range -
+   * so it asks Windows only when nothing releasable is left. */
+  if (Pool->Ops.Room != 0 && Pool->Candidates != 0u) {
+    unsigned long long need = 0u, room;
+    for (i = first; i < end; ++i)
+      if (!Pool->Granules[i].Committed) ++need;
+    if (need != 0u) {
+      room = Pool->Ops.Room(Pool->Ops.Context);
+      if (room < need) (void)Reclaim(Pool, 0, 0u, need - room, first, end);
     }
   }
   /* One commit per run of uncommitted granules, before any is owned. */
@@ -188,14 +207,24 @@ void AdmissionPoolDemandExecuted(ADMISSION_POOL_DEMAND *Pool,
   Pool->AnyExecuted = 1;
 }
 
+/* Limit 0: no limit. [SkipFirst, SkipEnd): granules kept as candidates
+ * untouched (the range a placement is about to own). */
 static unsigned long long Reclaim(ADMISSION_POOL_DEMAND *Pool, int Aged,
-                                  unsigned long long Now) {
+                                  unsigned long long Now,
+                                  unsigned long long Limit,
+                                  unsigned long long SkipFirst,
+                                  unsigned long long SkipEnd) {
   unsigned long long read, kept = 0u, released = 0u;
   if (Pool == 0) return 0u;
   for (read = 0u; read < Pool->Candidates; ++read) {
     unsigned long long index = Pool->CandidateList[read];
     ADMISSION_POOL_GRANULE *g = &Pool->Granules[index];
     ADMISSION_POOL_RELEASE result;
+    if ((Limit != 0u && released >= Limit) ||
+        (index >= SkipFirst && index < SkipEnd)) {
+      Pool->CandidateList[kept++] = index;
+      continue;
+    }
     if (!g->Committed || g->Pinned || g->Owner != 0 || g->PagingRefs != 0u) {
       g->Candidate = 0u; /* Consider() puts it back when it qualifies. */
       g->IdleSince = 0u;
@@ -245,12 +274,12 @@ static unsigned long long Reclaim(ADMISSION_POOL_DEMAND *Pool, int Aged,
 }
 
 unsigned long long AdmissionPoolDemandReclaim(ADMISSION_POOL_DEMAND *Pool) {
-  return Reclaim(Pool, 0, 0u);
+  return Reclaim(Pool, 0, 0u, 0u, 0u, 0u);
 }
 
 unsigned long long AdmissionPoolDemandReclaimAged(ADMISSION_POOL_DEMAND *Pool,
                                                   unsigned long long Now) {
-  return Reclaim(Pool, 1, Now);
+  return Reclaim(Pool, 1, Now, 0u, 0u, 0u);
 }
 
 unsigned long long AdmissionPoolDemandSegmentBytes(unsigned long long RamBytes,

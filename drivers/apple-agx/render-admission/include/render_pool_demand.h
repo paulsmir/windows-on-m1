@@ -49,6 +49,11 @@ typedef struct _ADMISSION_POOL_DEMAND_OPS {
   int (*Commit)(void *Context, unsigned long long First,
                 unsigned long long Count);
   ADMISSION_POOL_RELEASE (*Release)(void *Context, unsigned long long Index);
+  /* OOM B1 (a), optional: how many granules Commit can back right now
+   * without asking Windows for memory. With it, a placement short of that
+   * room first releases releasable granules outside its own range (only as
+   * many as it is short) instead of growing; null keeps the old order. */
+  unsigned long long (*Room)(void *Context);
 } ADMISSION_POOL_DEMAND_OPS;
 
 typedef struct _ADMISSION_POOL_DEMAND_STATS {

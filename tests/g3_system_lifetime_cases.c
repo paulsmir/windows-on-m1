@@ -122,7 +122,7 @@ static void m2f3_demand_pool_cases(ADMISSION_CONTEXT *a, ADMISSION_G3_STATE *sta
                                    ADMISSION_G3_PROCESS *p, void *leaf) {
   static ADMISSION_POOL_GRANULE granules[16];
   static unsigned long long candidates[16];
-  const ADMISSION_POOL_DEMAND_OPS ops={0,m2f3_commit,m2f3_release};
+  const ADMISSION_POOL_DEMAND_OPS ops={0,m2f3_commit,m2f3_release,0};
   ADMISSION_POOL_DEMAND demand;
   ADMISSION_ALLOCATION_HANDLE bo={0}, bo2={0};
   ADMISSION_ALLOCATION_DESCRIPTION shape;

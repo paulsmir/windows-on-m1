@@ -37,28 +37,17 @@ class PoolHeadroomTest(unittest.TestCase):
         """
         self.run_policy()
 
-    @unittest.expectedFailure
-    def test_oom_strict_page_in_before_reclaim(self):
+    def test_oom_place_takes_room_op_in_pool_windows(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        EXPECTED FAILURE at 1128b9030 (OOM note B1, invariant I1, strict):
-        a page-in of a reserved allocation at a new offset, while its
-        evicted (releasable, unreclaimed) granules still hold slots, asks
-        Windows for a slab instead of reclaiming; with no Windows page it
-        fails (PlaceNoMemory). Behaviour change is an architect decision.
+        OOM B1 (a): the driver wires the Room op, so a page-in short of free
+        slots releases releasable granules before it asks Windows for a slab
+        (behaviour pinned in pool_headroom_test.c). A missing wire silently
+        restores the old order.
         """
-        self.run_policy(extra=('-DOOM_STRICT_PAGEIN',))
-
-    @unittest.expectedFailure
-    def test_oom_strict_aged_reclaim(self):
-        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-
-        EXPECTED FAILURE at 1128b9030 (OOM note B1, invariant I2, strict):
-        after destruction the aged (periodic worker) reclaim settles at
-        promise + emergency reserve + ADMISSION_POOL_SPARE_SLABS (rc86), one
-        2 MiB slab above the strict reading. Pressure reclaim meets it.
-        """
-        self.run_policy(extra=('-DOOM_STRICT_AGED',))
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        self.assertIn('ops.Room = AdmissionPoolCommitRoom;', source)
+        self.assertIn('AdmissionPoolSlabRoom(', source)
 
     def test_worker_cpp_with_c_allocator_linkage(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?

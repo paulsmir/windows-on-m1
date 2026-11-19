@@ -43,7 +43,7 @@ static ADMISSION_POOL_DEMAND pool;
 
 static void reset(void)
 {
-    static const ADMISSION_POOL_DEMAND_OPS ops = {0, fake_commit, fake_release};
+    static const ADMISSION_POOL_DEMAND_OPS ops = {0, fake_commit, fake_release, 0};
     memset(mapped, 0, sizeof(mapped));
     memset(busy, 0, sizeof(busy));
     memset(broken, 0, sizeof(broken));

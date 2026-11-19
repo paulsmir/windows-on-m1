@@ -662,6 +662,11 @@ Unmap:
   return 0;
 }
 
+/* OOM B1 (a): granules AdmissionPoolCommitRun backs without a new slab. */
+static unsigned long long AdmissionPoolCommitRoom(void *Opaque) {
+  return AdmissionPoolSlabRoom(&((ADMISSION_POOL_RUNTIME *)Opaque)->Slabs);
+}
+
 static ADMISSION_POOL_RELEASE AdmissionPoolReleaseGranule(
     void *Opaque, unsigned long long Index) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
@@ -2401,6 +2406,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   ops.Context = pool;
   ops.Commit = AdmissionPoolCommitRun;
   ops.Release = AdmissionPoolReleaseGranule;
+  ops.Room = AdmissionPoolCommitRoom;
   if (pool->Granules == NULL || pool->Candidates == NULL || pool->SlabOf == NULL ||
       pool->SlotOf == NULL ||
       !AdmissionPoolDemandInit(&pool->Demand, pool->Granules, pool->Candidates,

@@ -262,6 +262,21 @@ static unsigned long long TakeRoom(const ADMISSION_POOL_SLABS *Slabs) {
   return held > kept ? held - kept : 0u;
 }
 
+unsigned long long AdmissionPoolSlabRoom(const ADMISSION_POOL_SLABS *Slabs) {
+  const ADMISSION_POOL_SLAB *s;
+  unsigned long long freeSlots = 0u, room;
+  if (Slabs == 0) return 0u;
+  for (s = Slabs->List; s != 0; s = s->Next) {
+    unsigned int mask = s->FreeMask;
+    while (mask != 0u) {
+      mask &= mask - 1u;
+      ++freeSlots;
+    }
+  }
+  room = TakeRoom(Slabs);
+  return freeSlots < room ? freeSlots : room;
+}
+
 int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
                           ADMISSION_POOL_SLAB **Slab, unsigned int *Slot) {
   unsigned long long taken = 0u;

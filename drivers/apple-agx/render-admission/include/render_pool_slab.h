@@ -152,6 +152,9 @@ int AdmissionPoolSlabTakePrivateRange(ADMISSION_POOL_SLABS *Slabs,
 int AdmissionPoolSlabGivePrivate(ADMISSION_POOL_SLABS *Slabs,
                                  ADMISSION_POOL_PRIVATE *Lease);
 
+/* OOM B1 (a): the slots Take can hand out now without a new slab (free
+ * slots of held slabs, beyond the emergency reserve's). */
+unsigned long long AdmissionPoolSlabRoom(const ADMISSION_POOL_SLABS *Slabs);
 /* Hands out Count slots (all or nothing): Slab[i]/Slot[i] for i < Count. */
 int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
                           ADMISSION_POOL_SLAB **Slab, unsigned int *Slot);
