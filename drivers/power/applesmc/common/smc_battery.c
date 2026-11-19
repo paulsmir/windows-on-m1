@@ -341,3 +341,15 @@ int smc_battery_unique_id(const struct smc_battery_raw *raw, char *out, smc_u32 
     out[n] = 0;
     return (int)n;
 }
+
+smc_u32 smc_boot_time_unix(smc_u64 now_100ns_1601, smc_u64 since_boot_100ns)
+{
+    const smc_u64 epoch = 11644473600ull; /* seconds from 1601-01-01 to 1970-01-01 */
+    smc_u64 boot;
+    if (since_boot_100ns > now_100ns_1601)
+        return 0;
+    boot = (now_100ns_1601 - since_boot_100ns) / 10000000ull;
+    if (boot <= epoch || boot - epoch > 0xffffffffull)
+        return 0;
+    return (smc_u32)(boot - epoch);
+}

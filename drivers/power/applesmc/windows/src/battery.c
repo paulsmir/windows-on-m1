@@ -489,6 +489,8 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
                                     Ctx->View.full_charged_capacity);
     T->TelemetryWrites = Ctx->TelemetryWrites;
     T->IdFallback = Ctx->IdFallback;
+    T->BootTimeUnix = Ctx->BootTimeUnix;
+    T->StartCount = Ctx->StartCount;
 }
 
 _Use_decl_annotations_

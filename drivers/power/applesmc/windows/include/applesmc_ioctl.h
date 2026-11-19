@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 7u
+#define APPLESMC_TELEMETRY_VERSION 8u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -56,6 +56,9 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int CapacityPct;    /* Capacity * 100 / FullCapacity: the percentage Windows shows */
     unsigned int TelemetryWrites;/* registry snapshots written (change or every 30 s) */
     unsigned int IdFallback;     /* 1: UniqueID from smc_battery_unique_id (BMSN unreadable) */
+    /* v8 (0.1.0.14, EXP2788): identity of the boot and of the device start this snapshot is from */
+    unsigned int BootTimeUnix;   /* Windows boot instant, Unix seconds (system time - time since boot) */
+    unsigned int StartCount;     /* device starts since install, this start's number */
 } APPLESMC_TELEMETRY;
 
 /* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach ONLY by
@@ -87,7 +90,14 @@ typedef struct _APPLESMC_START_RECEIPT {
     unsigned int WakeFallback;    /* SmcWakeFallback in effect */
     unsigned int SentMgmt, SentSystem, SentSmc; /* mailbox writes during this start */
     unsigned int PowerState, Capacity, FullCapacity, DesignCapacity, ChargeState, Percent;
+    /* Version 3 (0.1.0.14, EXP2788): a receipt is bound to one boot and one device start, and is
+     * rewritten as STARTED at the very beginning of PrepareHardware, so a start that dies early
+     * never leaves the previous start's result behind. */
+    unsigned int BootTimeUnix;    /* Windows boot instant, Unix seconds */
+    unsigned int State;           /* APPLESMC_RECEIPT_STARTED or APPLESMC_RECEIPT_RESULT */
 } APPLESMC_START_RECEIPT;
+#define APPLESMC_RECEIPT_STARTED 1u /* PrepareHardware began; no result yet */
+#define APPLESMC_RECEIPT_RESULT 2u  /* D0Entry finished the bring-up (success or failure) */
 
 #define FILE_DEVICE_APPLESMC 0x8a53u
 #define IOCTL_APPLESMC_TELEMETRY \

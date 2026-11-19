@@ -103,6 +103,10 @@ smc_u32 smc_battery_time_at(const struct smc_battery_view *v, smc_s32 at_rate);
  * battery of the same design gets the same id; the serial number stays unknown. */
 int smc_battery_unique_id(const struct smc_battery_raw *raw, char *out, smc_u32 out_size);
 
+/* Receipt boot identity (EXP2788): the boot instant in Unix seconds from the system time
+ * (100 ns since 1601) and the time since boot (100 ns). 0 when inconsistent or before 1970. */
+smc_u32 smc_boot_time_unix(smc_u64 now_100ns_1601, smc_u64 since_boot_100ns);
+
 /* Has anything Windows must be told about changed? (BatteryClassStatusNotify trigger) */
 int smc_battery_status_changed(const struct smc_battery_view *a, const struct smc_battery_view *b);
 

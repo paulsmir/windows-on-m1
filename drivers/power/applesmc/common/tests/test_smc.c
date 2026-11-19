@@ -1559,6 +1559,19 @@ static void test_live_unique_id(void)
     CHECK(smc_battery_unique_id(&raw, id, 8) == 0); /* never truncated */
 }
 
+/* EXP2788: boot 2 was judged on boot 1's receipts. A receipt carries the boot instant (Unix
+ * seconds), computed from the system time and the time since boot. */
+static void test_boot_identity(void)
+{
+    /* 2026-11-19T18:45:00Z = 1795373100 s; 1601->1970 = 11644473600 s */
+    const smc_u64 unix_now = 1795373100ull, epoch = 11644473600ull;
+    smc_u64 now100 = (unix_now + epoch) * 10000000ull;
+    CHECK(smc_boot_time_unix(now100, 600ull * 10000000ull) == unix_now - 600u);
+    CHECK(smc_boot_time_unix(now100 + 5000000ull, 600ull * 10000000ull) == unix_now - 600u); /* rounds down */
+    CHECK(smc_boot_time_unix(now100, now100 + 1u) == 0u);  /* inconsistent clock: 0, never a guess */
+    CHECK(smc_boot_time_unix(10000000ull, 0) == 0u);        /* before 1970 */
+}
+
 int main(void)
 {
     test_keys();
@@ -1594,6 +1607,7 @@ int main(void)
     test_send_counters();
     test_live_probe_misses();
     test_live_unique_id();
+    test_boot_identity();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

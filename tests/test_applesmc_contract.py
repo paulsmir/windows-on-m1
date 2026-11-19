@@ -243,7 +243,7 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertLess(st.index("ctx->BringUpTried = TRUE;"), st.index("smc_client_bring_up("))
         self.assertLess(st.index("ctx->Client.quiesce_on_fail = 0;"), st.index("smc_client_bring_up("))
         self.assertIn("receipt_status = bs;", st)
-        self.assertIn("AppleSmcWriteStartReceipt(ctx, receipt_status)", d0)
+        self.assertIn("AppleSmcFinishStartReceipt(ctx, receipt_status)", d0)
         self.assertNotIn("smc_client_start(", st)
         # 0.1.0.12 (architect condition 1): the wake fallback is opt-in, default off
         self.assertIn("ctx->WakeFallback = FALSE;", prep)
@@ -412,7 +412,39 @@ class HostCore(unittest.TestCase):
         self.assertIn("T->KeyInfo[i].Result = c->kinfo[i].result;", bat)
         drv = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/driver.c").read_text(), flags=re.S)
         self.assertIn("KeQueryPerformanceCounter(&freq)", drv)
-        self.assertNotIn("KeQueryInterruptTime", drv)
+        dur = drv[drv.index("ctx->StartDurationUs ="):]
+        self.assertIn("KeQueryPerformanceCounter(NULL)", dur[:dur.index(";")])
+
+    def test_exp2788_receipt_identity(self):
+        """EXP2788: a stale receipt must never pass. PrepareHardware first rewrites StartReceipt
+        as STARTED with this boot's instant and this start's number (persisted StartCount);
+        D0Entry writes the RESULT with the same identity, once per start, in any mode."""
+        drv = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/driver.c").read_text(), flags=re.S)
+        prep = drv[drv.index("NTSTATUS AppleSmcEvtPrepareHardware("):]
+        prep = prep[:prep.index("\n}\n")]
+        first = prep[prep.index("{") + 1:]
+        self.assertLess(first.index("AppleSmcBeginStartReceipt(ctx);"), first.index("WdfCmResourceListGetCount"))
+        begin = drv[drv.index("static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx)\n{"):]
+        begin = begin[:begin.index("\n}\n")]
+        for needle in ("smc_boot_time_unix(", "ctx->StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;",
+                       "AppleSmcAssignDeviceULong(ctx, &cnt, ctx->StartCount);", "r.State = APPLESMC_RECEIPT_STARTED;",
+                       "r.NtStatus = STATUS_PENDING;", "ctx->ResultPending = TRUE;", 'L"StartReceipt"'):
+            self.assertIn(needle, begin)
+        w = drv[drv.index("static void AppleSmcWriteStartReceipt("):]
+        w = w[:w.index("\n}\n")]
+        self.assertIn("r.State = APPLESMC_RECEIPT_RESULT;", w)
+        self.assertIn("r.StartCount = ctx->StartCount;", w)
+        self.assertIn("r.BootTimeUnix = ctx->BootTimeUnix;", w)
+        self.assertNotIn("+ 1u", w)
+        d0 = drv[drv.index("NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE"):]
+        d0 = d0[:d0.index("\n}\n")]
+        # every D0Entry exit that finishes a start writes the result (restart-device keeps the
+        # live session in the device context, so the early branches finish starts too)
+        self.assertEqual(d0.count("AppleSmcFinishStartReceipt(ctx,"), 3)
+        self.assertEqual(d0.count("return STATUS_SUCCESS;"), 3)
+        fin = drv[drv.index("static void AppleSmcFinishStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)\n{"):]
+        fin = fin[:fin.index("\n}\n")]
+        self.assertRegex(fin, r"if \(!ctx->ResultPending\)\s*return;\s*ctx->ResultPending = FALSE;\s*AppleSmcWriteStartReceipt\(ctx, cs\);")
 
     def test_receipt_decoder_selftest(self):
         r = subprocess.run([sys.executable, str(ROOT / "tools/smc_receipt_decode.py"), "--selftest"],

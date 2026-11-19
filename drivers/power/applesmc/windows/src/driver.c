@@ -10,6 +10,9 @@ C_ASSERT(sizeof(((APPLESMC_TELEMETRY *)0)->KeyInfo) / sizeof(((APPLESMC_TELEMETR
 
 DRIVER_INITIALIZE DriverEntry;
 
+static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx);
+static void AppleSmcFinishStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs);
+
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
@@ -115,6 +118,11 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     ULONG i, memories = 0, interrupts = 0;
+
+    /* EXP2788: before anything else, replace the previous start's receipt with STARTED for this
+     * boot and this start. A start that dies before D0Entry's result leaves "started, no
+     * result", never the previous start's success. */
+    AppleSmcBeginStartReceipt(ctx);
 
     for (i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
@@ -236,12 +244,13 @@ static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
     APPLESMC_START_RECEIPT r;
     WDFKEY key;
     DECLARE_CONST_UNICODE_STRING(name, L"StartReceipt");
-    DECLARE_CONST_UNICODE_STRING(cnt, L"StartCount");
     DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
     RtlZeroMemory(&r, sizeof(r));
     r.Magic = APPLESMC_START_RECEIPT_MAGIC;
-    r.Version = 2;
-    r.StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;
+    r.Version = 3;
+    r.StartCount = ctx->StartCount;
+    r.BootTimeUnix = ctx->BootTimeUnix;
+    r.State = APPLESMC_RECEIPT_RESULT;
     r.Mode = ctx->StartMode;
     r.Path = ctx->BringUpPath;
     r.ClientStatus = (int)cs;
@@ -267,7 +276,46 @@ static void AppleSmcWriteStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
         r.ChargeState = (unsigned)ctx->View.state;
         r.Percent = ctx->View.percent;
     }
-    AppleSmcAssignDeviceULong(ctx, &cnt, r.StartCount);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(r), &r);
+    WdfRegistryClose(key);
+}
+
+/* EXP2788: the result receipt of this start, exactly once per PrepareHardware, from whichever
+ * D0Entry branch finishes the start (fresh bring-up, kept live session, kept owned session). */
+static void AppleSmcFinishStartReceipt(PAPPLESMC_DEVICE ctx, enum smc_status cs)
+{
+    if (!ctx->ResultPending)
+        return;
+    ctx->ResultPending = FALSE;
+    AppleSmcWriteStartReceipt(ctx, cs);
+}
+
+/* EXP2788: boot identity + start number, and a STARTED receipt in place of the previous one. */
+static void AppleSmcBeginStartReceipt(PAPPLESMC_DEVICE ctx)
+{
+    APPLESMC_START_RECEIPT r;
+    WDFKEY key;
+    LARGE_INTEGER now;
+    DECLARE_CONST_UNICODE_STRING(name, L"StartReceipt");
+    DECLARE_CONST_UNICODE_STRING(cnt, L"StartCount");
+    DECLARE_CONST_UNICODE_STRING(prev, L"QuiesceReceipt");
+    KeQuerySystemTimePrecise(&now);
+    ctx->BootTimeUnix = smc_boot_time_unix((smc_u64)now.QuadPart, (smc_u64)KeQueryInterruptTime());
+    ctx->StartCount = AppleSmcQueryDeviceULong(ctx, &cnt, 0) + 1u;
+    ctx->ResultPending = TRUE;
+    AppleSmcAssignDeviceULong(ctx, &cnt, ctx->StartCount);
+    RtlZeroMemory(&r, sizeof(r));
+    r.Magic = APPLESMC_START_RECEIPT_MAGIC;
+    r.Version = 3;
+    r.StartCount = ctx->StartCount;
+    r.BootTimeUnix = ctx->BootTimeUnix;
+    r.State = APPLESMC_RECEIPT_STARTED;
+    r.NtStatus = STATUS_PENDING;
+    r.ClientStatus = (int)SMC_E_RESULT;
+    r.PrevQuiesce = AppleSmcQueryDeviceULong(ctx, &prev, APPLESMC_QUIESCE_NONE);
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
@@ -357,7 +405,6 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     struct smc_platform platform;
-    BOOLEAN receipt = FALSE;
     enum smc_status receipt_status = SMC_E_RESULT;
     UNREFERENCED_PARAMETER(PreviousState);
 
@@ -371,6 +418,7 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         /* Back from Dx with the session untouched (D0Exit sends nothing): no messages. */
         AppleSmcPlatformSetRecv(ctx, &ctx->Client.p);
         (void)AppleSmcBatteryRefreshLocked(ctx);
+        AppleSmcFinishStartReceipt(ctx, SMC_OK); /* restart-device over a kept session */
         if (ctx->Interrupt)
             ctx->InD0 = FALSE; /* SMC I/O resumes at D0EntryPostInterruptsEnabled */
         AppleSmcWriteTelemetry(ctx);
@@ -382,6 +430,7 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
      * attach or wake in this boot. */
     if (smc_client_owns_session(&ctx->Client)) {
         AppleSmcPlatformSetRecv(ctx, &ctx->Client.p);
+        AppleSmcFinishStartReceipt(ctx, ctx->Client.rtk.phase == RTK_READY ? SMC_OK : SMC_E_RESULT);
         if (ctx->Interrupt)
             ctx->InD0 = FALSE;
         AppleSmcWriteTelemetry(ctx);
@@ -429,7 +478,6 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
             ctx->LastStartStatus = STATUS_DEVICE_PROTOCOL_ERROR;
         else
             ctx->LastStartStatus = STATUS_SUCCESS;
-        receipt = path != SMC_BU_NONE;
         receipt_status = bs;
     } else if (ctx->WakeArmed) {
         enum smc_status ws = SMC_E_RESULT;
@@ -460,8 +508,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
     }
     /* PWR-B0: the start receipt carries the first battery view (capacity, charge state). */
-    if (receipt)
-        AppleSmcWriteStartReceipt(ctx, receipt_status);
+    /* EXP2788: every start gets its result receipt (any mode, also an inert one). */
+    AppleSmcFinishStartReceipt(ctx, receipt_status);
     if (ctx->Interrupt)
         ctx->InD0 = FALSE; /* SMC I/O resumes at D0EntryPostInterruptsEnabled */
     AppleSmcWriteTelemetry(ctx);
