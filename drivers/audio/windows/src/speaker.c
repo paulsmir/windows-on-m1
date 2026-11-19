@@ -466,16 +466,17 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
     ULONG reads;
 
     WdfWaitLockAcquire(ctx->SpkLock, NULL);
-    /* C3: at most once a second while the amps are ACTIVE, PASSIVE, SpkLock (and I2cLock per transfer) */
+    SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()));
+    SubmitLocked(ctx, SsSdzRetryEvent(&ctx->Spk)); /* a transient page answer has backed off */
+    SubmitLocked(ctx, tick);
+    /* C3: after the renewal (the model's time applied), at most once a second while the amps are ACTIVE;
+     * PASSIVE, SpkLock held, I2cLock per transfer */
     now = Now100ns();
     reads = ctx->Spk.rb.reads + ctx->Spk.rb.read_fail;
     if (SsReadBackTick(&ctx->Spk, AmpBus(ctx), now))
         SubmitLocked(ctx, none); /* a fault or a lost SDZ: the model's teardown now */
     if (ctx->Spk.rb.reads + ctx->Spk.rb.read_fail != reads)
         AmpReceiptWrite(ctx);
-    SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()));
-    SubmitLocked(ctx, SsSdzRetryEvent(&ctx->Spk)); /* a transient page answer has backed off */
-    SubmitLocked(ctx, tick);
     if (ctx->Spk.model.enabled && ctx->Spk.model.res_wanted)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
     WdfWaitLockRelease(ctx->SpkLock);
