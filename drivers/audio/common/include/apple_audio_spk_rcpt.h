@@ -72,7 +72,7 @@ struct aa_spk_link_rcpt {
     uint32_t count;    /* AA_SLR_N */
     uint32_t skipped;  /* entries not readable at the last capture (unmapped, no grant) */
     uint32_t echoes;   /* plans echoed */
-    uint32_t echo_failed; /* plans that failed (not echoed) */
+    uint32_t echo_failed; /* plans executed before the layout existed (not recorded) */
     struct aa_slr_entry e[AA_SLR_N];
 };
 

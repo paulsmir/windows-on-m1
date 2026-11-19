@@ -29,6 +29,7 @@
 #ifdef AA_SPEAKER_PROTECTION
 #include "speaker_supervisor.h" /* stage 3, build flag only (SPEAKER_STAGE3.md) */
 #include "apple_audio_spk_link.h" /* track B: the speaker render stream (P3 TX part) */
+#include "apple_audio_spk_rcpt.h" /* receipts package after EXP2770: SpkLinkRcpt, SpkPcmRcpt */
 #endif
 
 #define AA_POOL_TAG 'oduA'
@@ -307,6 +308,15 @@ typedef struct _AA_DEVICE_CONTEXT {
         ULONG StageId;        /* AA_SPK_STAGE_ID */
     } SpkVolRcpt;
     NTSTATUS SpkLinkLastStatus; /* receipt: last failed speaker link action */
+    /* Receipts package after EXP2770 (FIRST_SOUND_EXP2770_ANALYSIS.md 5.1 / 5.3; diagnostic, no decision reads
+     * them).  SpkLinkRcpt + its sources: SpkRcptLock (a leaf spin lock, taken last, never held across another
+     * acquisition); SpkPcm + SpkPcmState: StreamLock (the DPC fills them). */
+    WDFSPINLOCK SpkRcptLock;
+    BOOLEAN SpkRcptReady;      /* AaSlrLayout succeeded for this machine and channel */
+    struct aa_spk_link_rcpt SpkLinkRcpt;
+    struct aa_slr_src SpkLinkSrc[AA_SLR_N];
+    struct aa_spk_pcm_rcpt SpkPcm;
+    struct aa_spr_state SpkPcmState;
     /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both
      * default off).  The model decides, the supervisor executes; LinkLock serialises both. */
     struct ss_ctx Spk;
@@ -445,4 +455,10 @@ NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind);
 VOID AaSpeakerDpcStop(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerFaultWork(_In_ PAA_DEVICE_CONTEXT Ctx);
 NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT Ctx);
+/* receipts package after EXP2770 (speaker_stream.c): plan echo (AaRunPlan, any IRQL), page entries and
+ * descriptors written, the 1 s capture (jack poll, PASSIVE), the DPC's PCM analysis (StreamLock held) */
+VOID AaSpeakerRcptEcho(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan);
+VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Value);
+VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx);
+VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet);
 #endif

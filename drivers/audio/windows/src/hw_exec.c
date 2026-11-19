@@ -113,6 +113,9 @@ NTSTATUS AaRunPlan(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan)
             return STATUS_INVALID_PARAMETER;
         }
     }
+#ifdef AA_SPEAKER_PROTECTION
+    AaSpeakerRcptEcho(Ctx, Plan); /* receipts only: what this plan wrote (SpkLinkRcpt) */
+#endif
     return STATUS_SUCCESS;
 }
 

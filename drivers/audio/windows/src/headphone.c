@@ -663,6 +663,9 @@ VOID AaJackPollTimer(_In_ WDFTIMER Timer)
 #ifdef AA_SPEAKER_PROTECTION
         AaSpeakerGuardReceipt(ctx);
 #endif
+#ifdef AA_SPEAKER_PROTECTION
+        AaSpeakerRcptTick(ctx); /* SpkLinkRcpt / SpkPcmRcpt at most once a second (reads only) */
+#endif
     }
     WdfWaitLockAcquire(ctx->JackLock, NULL);
     if (ctx->JackPollEnabled)

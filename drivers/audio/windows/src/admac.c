@@ -34,6 +34,12 @@ static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULO
         return STATUS_INVALID_DEVICE_STATE;
     for (i = 0; i < 4; i++)
         WRITE_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_DESC_WRITE(S->AdmacChannel)), words[i]);
+#ifdef AA_SPEAKER_PROTECTION
+    if (S->Dir == AA_RT_SPEAKER && Packet < 2u) { /* receipts only: the descriptor pushed (SpkLinkRcpt) */
+        AaSpeakerRcptWord(Ctx, AA_SLR_DESC0_IOVA + 2u * Packet, words[0]);
+        AaSpeakerRcptWord(Ctx, AA_SLR_DESC0_LEN + 2u * Packet, words[2]);
+    }
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -362,6 +368,10 @@ static VOID AdDrain(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
         for (i = 0; i < 4; i++)
             (VOID)READ_REGISTER_ULONG(AdReg(Ctx, AA_ADMAC_REG_REPORT_READ(ch)));
         AdStaleProbe(S, packet); /* render: before the slot is re-queued */
+#ifdef AA_SPEAKER_PROTECTION
+        if (S->Dir == AA_RT_SPEAKER)
+            AaSpeakerPcmChunk(Ctx, S, packet); /* receipts only: the words just fetched (SpkPcmRcpt) */
+#endif
         S->CompletedPackets++;
         stamp = AdCompletionTiming(Ctx, S, n++, dpc);
         S->LastCompletionQpc = stamp; /* ISR time (0.1.12.10; was the DPC time) */

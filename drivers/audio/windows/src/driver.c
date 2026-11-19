@@ -102,6 +102,7 @@ NTSTATUS AaEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
 
 #ifdef AA_SPEAKER_PROTECTION
     AA_ADD_STEP(21, AaSpeakerCreate(device, ctx));
+    AA_ADD_STEP(23, WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->SpkRcptLock)); /* receipts (SpkLinkRcpt) */
 #endif
 
     status = AaCreateRenderCircuit(device, ctx);   /* steps 100-120 */

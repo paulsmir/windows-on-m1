@@ -43,6 +43,7 @@ C_ASSERT(AA_SPK_FRAME_BYTES == AA_FRAME_BYTES);
 C_ASSERT(AA_SPK_CHANNELS == AA_HP_CHANNELS && AA_SPK_CONTAINER_BYTES == AA_HP_CONTAINER_BYTES);
 
 static LONG MaxLevel(VOID);
+static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point);
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SpkVolRcpt) == 32); /* d0-receipt-decode.ps1 SpkVolRcpt */
 
 /* PrepareHardware (after AaSpeakerPrepare): the speaker TX channel from the machine table; without one
@@ -65,6 +66,15 @@ VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->SpkVolRcpt.Version = 1;
     Ctx->SpkVolRcpt.CeilingCdb = AA_SPK_STAGE_CEILING_CDB;
     Ctx->SpkVolRcpt.StageId = AA_SPK_STAGE_ID;
+    /* receipts package after EXP2770: the SpkLinkRcpt entries for this machine and channel */
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    Ctx->SpkRcptReady = (s->HasChannel &&
+                         AaSlrLayout(Ctx->Machine, s->AdmacChannel, &Ctx->SpkLinkRcpt, Ctx->SpkLinkSrc) == 0)
+                            ? TRUE : FALSE;
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    AaSprReset(&Ctx->SpkPcm, &Ctx->SpkPcmState);
+    WdfSpinLockRelease(Ctx->StreamLock);
 }
 
 /* SpkLock held (speaker drain): the link for the model's current action, or nothing. */
@@ -120,7 +130,9 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
             WdfSpinLockAcquire(Ctx->StreamLock);
             Ctx->SpkLink = l;
             Ctx->SpkLinkValid = TRUE;
+            AaSprReset(&Ctx->SpkPcm, &Ctx->SpkPcmState); /* receipts: the PCM analysis restarts per link */
             WdfSpinLockRelease(Ctx->StreamLock);
+            SpkLinkCapture(Ctx, AA_SLR_PREPARE); /* receipts only: reads */
         } else if (built && !AaMcaPlanTxShutdown(&l, &plan)) {
             (VOID)AaRunPlan(Ctx, &plan);
         }
@@ -156,8 +168,11 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         }
         if (!NT_SUCCESS(status) && built)
             DataStop(Ctx, &l); /* the model records START failed: faulted, stays PREPARED */
+        if (NT_SUCCESS(status))
+            SpkLinkCapture(Ctx, AA_SLR_START); /* receipts only: reads */
         break;
     case AA_SA_FSM_STOP:
+        SpkLinkCapture(Ctx, AA_SLR_STOP); /* receipts only: reads, before the stop */
         status = SpkLink(Ctx, Kind, &l);
         DataStop(Ctx, NT_SUCCESS(status) ? &l : NULL);
         status = STATUS_SUCCESS; /* teardown always advances */
@@ -438,6 +453,155 @@ NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT C
     elements[1] = (ACXELEMENT)Ctx->SpkMute;
     AA_ADD_STEP(522, AcxCircuitAddElements(Circuit, elements, ARRAYSIZE(elements)));
     return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------- receipts (after EXP2770) -- */
+/*
+ * SpkLinkRcpt / SpkPcmRcpt (FIRST_SOUND_EXP2770_ANALYSIS.md 5.1 / 5.3): reads only, diagnostic only.
+ * Read safety, the same rules as every other MMIO access of this driver:
+ *   - an MMIO entry is read only through its role's mapping (Mem[role].Virtual, offset + 4 <= Length; the layout
+ *     itself refuses an entry outside the machine table's range);
+ *   - only while the speaker model has hardware access with its link up: the capture points are inside the
+ *     model's own link actions (FSM_PREPARE / FSM_START / FSM_STOP, issued only with Access), and the 1 s capture
+ *     checks res, hw_ok, D0 and the link under SpkLock; the jack poll that calls it runs only in D0 and is
+ *     stopped before D0Exit and ReleaseHardware.  The blocks (MCA, NCO, ADMAC, DART) are powered by m1n1's A1
+ *     plan for the whole guest lifetime, as for the headphone path;
+ *   - the page entries are read from the DART L2 table only under StreamLock with the device model's grant held
+ *     (the grant is revoked under StreamLock before any unmap or table free).
+ */
+VOID AaSpeakerRcptEcho(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan)
+{
+    if (!Ctx->SpkRcptLock)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    if (Ctx->SpkRcptReady)
+        AaSlrEcho(&Ctx->SpkLinkRcpt, Ctx->SpkLinkSrc, Plan);
+    else
+        Ctx->SpkLinkRcpt.echo_failed++; /* a plan before the layout existed: not recorded */
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+}
+
+VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Value)
+{
+    if (!Ctx->SpkRcptLock)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    if (Ctx->SpkRcptReady)
+        AaSlrEchoWord(&Ctx->SpkLinkRcpt, Id, Value);
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+}
+
+static VOID SpkRcptPublish(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vLink, L"SpkLinkRcpt");
+    DECLARE_CONST_UNICODE_STRING(vPcm, L"SpkPcmRcpt");
+    struct aa_spk_link_rcpt *r;
+    struct aa_spk_pcm_rcpt pcm;
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    r = (struct aa_spk_link_rcpt *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), AA_POOL_TAG);
+    if (!r)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    RtlCopyMemory(r, &Ctx->SpkLinkRcpt, sizeof(*r));
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    pcm = Ctx->SpkPcm;
+    WdfSpinLockRelease(Ctx->StreamLock);
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)WdfRegistryAssignValue(key, &vLink, REG_BINARY, sizeof(*r), r);
+        (VOID)WdfRegistryAssignValue(key, &vPcm, REG_BINARY, sizeof(pcm), &pcm);
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(r, AA_POOL_TAG);
+}
+
+/* Callers guarantee hardware access (see above).  PASSIVE_LEVEL. */
+static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
+{
+    ULONG reads[AA_SLR_N];
+    ULONG i, skipped = 0, flags = 0;
+    BOOLEAN ready;
+
+    if (!Ctx->SpkRcptLock)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    ready = Ctx->SpkRcptReady;
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+    if (!ready)
+        return;
+    for (i = 0; i < AA_SLR_N; i++) {
+        const struct aa_slr_src *src = &Ctx->SpkLinkSrc[i];
+        const AA_MMIO *mm;
+        reads[i] = AA_SLR_NOT_READ;
+        if (src->kind != AA_SLR_K_MMIO)
+            continue;
+        mm = (src->role < AA_MEM_MAX) ? &Ctx->Mem[src->role] : NULL;
+        if (!mm || !mm->Virtual || (src->offset & 3u) || (SIZE_T)src->offset + 4u > mm->Length) {
+            skipped++;
+            continue;
+        }
+        reads[i] = READ_REGISTER_ULONG((volatile ULONG *)(mm->Virtual + src->offset));
+    }
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    flags = (Ctx->SpkLinkValid ? AA_SLR_F_LINK : 0u) | (Ctx->SpkDmaGranted ? AA_SLR_F_GRANT : 0u) |
+            (Ctx->Strm[AA_RT_SPEAKER].Running ? AA_SLR_F_RUNNING : 0u);
+    for (i = 0; i < AA_SLR_N; i++) {
+        const struct aa_slr_src *src = &Ctx->SpkLinkSrc[i];
+        if (src->kind != AA_SLR_K_PTE_LO && src->kind != AA_SLR_K_PTE_HI)
+            continue;
+        if (Ctx->SpkDmaGranted && Ctx->Dart.L2) {
+            ULONGLONG pte = Ctx->Dart.L2[AaDartL2Index(src->offset)];
+            reads[i] = src->kind == AA_SLR_K_PTE_LO ? (ULONG)pte : (ULONG)(pte >> 32);
+        } else {
+            skipped++;
+        }
+    }
+    WdfSpinLockRelease(Ctx->StreamLock);
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    for (i = 0; i < AA_SLR_N; i++)
+        Ctx->SpkLinkRcpt.e[i].read = reads[i];
+    Ctx->SpkLinkRcpt.point = Point;
+    Ctx->SpkLinkRcpt.seq++;
+    Ctx->SpkLinkRcpt.flags = flags;
+    Ctx->SpkLinkRcpt.skipped = skipped;
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+    SpkRcptPublish(Ctx);
+}
+
+/* The jack poll's live publish (PASSIVE, at most once a second): a capture only while the speaker model has
+ * hardware access and its link is up; the PCM receipt is published either way. */
+VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    BOOLEAN up;
+
+    if (!Ctx->SpkRcptLock || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    up = Ctx->Spk.model.enabled && Ctx->Spk.model.res && Ctx->Spk.model.hw_ok && Ctx->Spk.model.power != AA_PWR_DX &&
+         Ctx->Spk.model.fsm.hw != AA_HW_OFF && Ctx->ResourcesValid;
+    if (up)
+        SpkLinkCapture(Ctx, AA_SLR_PERIODIC); /* under SpkLock: the link cannot go down meanwhile */
+    WdfWaitLockRelease(Ctx->SpkLock);
+    if (!up)
+        SpkRcptPublish(Ctx);
+}
+
+/* DPC, StreamLock held: the chunk the DMA just finished fetching (the engine writes ahead of the DMA, not
+ * behind it, so the chunk is intact at its completion). */
+VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet)
+{
+    uint32_t buf = 0, off = 0;
+
+    if (!S->ChunkBytes || Packet >= AA_RT_RING_PACKETS)
+        return;
+    AaRtDescriptor(S->AcxPackets, Packet, S->PacketBytes, S->ChunkBytes, &buf, &off);
+    if (buf >= AA_RT_PACKETS || !S->Packets[buf].Va || (SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes)
+        return;
+    AaSprChunk(&Ctx->SpkPcm, &Ctx->SpkPcmState, (const volatile uint32_t *)((PUCHAR)S->Packets[buf].Va + off),
+               S->ChunkBytes / AA_FRAME_BYTES, (uint32_t)S->CompletedPackets);
 }
 
 #endif /* AA_SPEAKER_PROTECTION */
