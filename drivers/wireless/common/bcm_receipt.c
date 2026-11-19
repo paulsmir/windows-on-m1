@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* D16: receipts on demand - see bcm_receipt.h. */
 #include "bcm_receipt.h"
 

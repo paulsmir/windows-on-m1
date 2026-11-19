@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* D16: receipts on demand.  The last value of every receipt written while the driver runs
  * steady (between start and stop) is kept in memory instead of the registry; a publish writes
  * them all at once.  Start, stop and fault receipts, and the names in the always-list, still
@@ -5,8 +6,7 @@
 #ifndef BCM_RECEIPT_H
 #define BCM_RECEIPT_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "bcm_types.h"
 
 #define BCM_RC_ENTRIES   1024u      /* distinct receipt names (today about 640) */
 #define BCM_RC_SLOTS     2048u      /* open-addressing index, power of two, > 1.5 x entries */
