@@ -138,6 +138,148 @@ the machine for S2 and later.
   operator card's hang procedure; then reinstall the B3 package (or the default package); last resort the m1n1
   image without `APPLE_AUDIO_SDZ_RELEASE`.
 
+## S-RCPT: silent receipts run (after EXP2770; FIRST_SOUND_EXP2770_ANALYSIS.md section 5)
+
+- **WHY:** EXP2770 played the S tone loud and harsh, and no receipt shows what the hardware was told: the MCA
+  cluster-1 and port registers, the TX SERDES words, NCO 1, ADMAC channel 4, the amps' TDM and format registers.
+  The analysis found the plan equal to Linux's except TDM_CFG2 (RX_SCFG, word length) and cannot separate "correct
+  output that sounds loud" from "hardware state different from the plan" without these values.  This run reads them
+  with the amps at the floor: no sound is expected, so they are judged before any further sound.
+- **Variable (one, against EXP2770):** the receipts-only package at the floor stage.  The plans and their order are
+  byte-identical to 36077e4c5 (`test_plans_identical_to_exp2770_source`); the package adds reads only.
+  - m1n1 and Mu: EXP2770's (m1n1 B3-release 4acb7e00, Mu MUAUDSPK001).
+  - AppleAudio from branch `audio/receipts-exp2770` with `/p:AaSpeakerProtection=true` and the stage left at the
+    floor (no `/p:AaSpkStage`): ceiling -100 dB, model evidence-only, `SpkVolRcpt` StageId 0.  This is the
+    `chk-both.ps1` SPK build.  Version as the package build sets it.
+  - Device key: `SpeakerProtection` = 1 (set after the install, restart the device), `SpeakerB3Prepare` absent.
+- **Receipts before playing:** `SpkCircuitRcpt step=522 (created)`, AddStep 302 / 0; `SpkVolRcpt` StageId 0,
+  CeilingCdb -10000; `SdzGuardRcpt` attached, FACTS level RELEASE, hard false.
+- **Order:**
+  1. Shared mode: the EXP2770 client (1 kHz sine, 0 dBFS, float32 stereo 48 kHz), 10 s, endpoint volume at 100 %
+     (applied -10000 at this stage).  The amps go ACTIVE at PLAY_CFG2 0xc8 (-100 dB).  Nothing should be heard.
+  2. Read `d0-receipt-decode.ps1` while the stream still runs (the 1 s capture), and once more after it stopped.
+  3. Exclusive mode: the same tone through the bench's exclusive-mode probe at 48000 Hz, 32-bit container, 24 valid
+     bits (WAVE_FORMAT_EXTENSIBLE PCM), 10 s.  Read again.
+  4. Keep every decoder output (`S-RCPT VERDICT` line included) with the run's evidence.
+- **Pass line:** `S-RCPT VERDICT: PASS` in both modes; every SpkLinkRcpt entry read (skipped 0 while running), the
+  amps' three slots read (PRE_ACTIVE, PERIODIC, STOP), extraReadFail 0, SpkPcmRcpt chunks > 0.  A FAIL is the
+  finding this run exists for: record it, do not repeat the run to make it pass.
+- **Expected values** (the decoder's table, pinned to the C plans by
+  `AppleAudioReceiptsExp2770Tests.test_tables_pinned_to_the_c_plans`; "When": ANY = always, LINK = with the speaker
+  link up, RUN = with the speaker data running; the decoder also compares each plan-written value).
+
+  SpkLinkRcpt (MCA cluster 1, ports, switch, NCO 1, ADMAC channel 4, DART):
+
+  | # | Entry | Address | Expected | When | Linux |
+  |---|---|---|---|---|---|
+  | 0 | FE.STATUS | 0x38404000 | & 0x1 = 0x1 | LINK | same |
+  | 1 | FE.MCLK_CONF | 0x38404004 | = 0x00000100 | LINK | same |
+  | 2 | FE.SYNCGEN_STATUS | 0x38404100 | & 0x1 = 0x1 | LINK | same |
+  | 3 | FE.SYNCGEN_MCLK_SEL | 0x38404104 | = 0x00000002 | LINK | same |
+  | 4 | FE.SYNCGEN_HI | 0x38404108 | = 0x0000007f | LINK | same |
+  | 5 | FE.SYNCGEN_LO | 0x3840410c | = 0x0000007f | LINK | same |
+  | 6 | FE.TX_STATUS | 0x38404300 | & 0x3 = 0x1 | RUN | same |
+  | 7 | FE.TX_CONF | 0x38404304 | & 0x771ff = 0x27107 | LINK | same; bits outside 0x771ff: residue |
+  | 8 | FE.TX_BITSTART | 0x38404308 | = 0x00000001 | LINK | same (I2S) |
+  | 9 | FE.TX_SLOTMASK0 | 0x3840430c | = 0xffffffff | LINK | same |
+  | 10 | FE.TX_SLOTMASK1 | 0x38404310 | = 0xfffffffc | LINK | same |
+  | 11 | FE.TX_SLOTMASK2 | 0x38404314 | = 0xffffffff | LINK | same |
+  | 12 | FE.TX_SLOTMASK3 | 0x38404318 | = 0xffffff00 | LINK | same |
+  | 13 | FE.RX_CONF | 0x38404408 | & 0x400 = 0x0 | LINK | same (IB_IF: no BCLK_POL) |
+  | 14 | FE.RX_BITSTART | 0x3840440c | = 0x00000001 | LINK | same |
+  | 15 | FE.INTSTATE | 0x38404700 | recorded | ANY | same |
+  | 16 | FE.INTMASK | 0x38404704 | recorded | ANY | same |
+  | 17 | P0.ENABLES | 0x38400600 | & 0xe = 0xe | LINK | same |
+  | 18 | P0.CLOCK_SEL | 0x38400604 | = 0x00000200 | LINK | same |
+  | 19 | P0.DATA_SEL | 0x38400608 | = 0x00000004 | LINK | same |
+  | 20 | P1.ENABLES | 0x38404600 | & 0xe = 0xe | LINK | same |
+  | 21 | P1.CLOCK_SEL | 0x38404604 | = 0x00000200 | LINK | same |
+  | 22 | P1.DATA_SEL | 0x38404608 | = 0x00000004 | LINK | same |
+  | 23 | HP.ENABLES | 0x38408600 | recorded | ANY | headphone port (contrast) |
+  | 24 | HP.CLOCK_SEL | 0x38408604 | recorded | ANY | same |
+  | 25 | HP.DATA_SEL | 0x38408608 | recorded | ANY | same |
+  | 26 | SW.ADAPTER_A_FE | 0x38308000 | = 0x00204040 | LINK | S32_LE: same; S24_LE: pad 8 |
+  | 27 | SW.ADAPTER_B_FE | 0x3830c000 | recorded | ANY | same |
+  | 28 | SW.ADAPTER_A_HP | 0x38300000 | recorded | ANY | same |
+  | 29 | NCO.CTRL | 0x3b048000 | & 0x80000000 = 0x80000000 | LINK | same |
+  | 30 | NCO.DIV | 0x3b048004 | = 0x0000045e | LINK | 12.288 MHz |
+  | 31 | NCO.INC1 | 0x3b048008 | = 0x005ad200 | LINK | same |
+  | 32 | NCO.INC2 | 0x3b04800c | = 0xff9f5200 | LINK | same |
+  | 33 | NCO.ACCINIT | 0x3b048010 | = 0x80000000 | LINK | same |
+  | 34 | AD.TX_SRAM_SIZE | 0x38200094 | >= 0x1000 | ANY | H1: TX block 1 needs >= 0x1000 |
+  | 35 | AD.RX_SRAM_SIZE | 0x38200098 | recorded | ANY | same |
+  | 36 | AD.CHAN_CTL | 0x38208800 | = 0x00000000 | LINK | same |
+  | 37 | AD.CHAN_INTSTATUS | 0x38208814 | & 0x40 = 0x0 | ANY | W1C: ERR clear |
+  | 38 | AD.CHAN_INTMASK | 0x38208824 | & 0x41 = 0x41 | RUN | same |
+  | 39 | AD.BUS_WIDTH | 0x38208840 | & 0xff = 0x12 | RUN | same |
+  | 40 | AD.CARVEOUT | 0x38208850 | = 0x08000800 | RUN | TX SRAM block 1 |
+  | 41 | AD.FIFOCTL | 0x38208854 | = 0x00c00060 | RUN | same |
+  | 42 | AD.RESIDUE | 0x38208864 | recorded | ANY | same |
+  | 43 | AD.DESC_RING | 0x38208870 | & 0x400 = 0x0 | ANY | ring ERR clear |
+  | 44 | AD.REPORT_RING | 0x38208874 | & 0x400 = 0x0 | ANY | ring ERR clear |
+  | 45 | AD.GLOBAL_INTSTATE | 0x38200054 | recorded | ANY | same |
+  | 46 | DART.ENABLED_STREAMS | 0x350040fc | & 0x4 = 0x4 | ANY | stream 2 |
+  | 47 | DART.TCR2 | 0x35004108 | = 0x00000080 | ANY | translate, no bypass |
+  | 48 | DART.TTBR2_0 | 0x35004220 | & 0x80000000 = 0x80000000 | ANY | same |
+  | 49 | DART.CONFIG | 0x35004060 | & 0x8000 = 0x0 | ANY | not locked |
+  | 50 | PTE.SLOT4.LO | 0x00200000 | valid, = written | RUN | same |
+  | 51 | PTE.SLOT4.HI | 0x00200000 | SP_END set, = written | RUN | same |
+  | 52 | PTE.SLOT5.LO | 0x00240000 | valid, = written | RUN | same |
+  | 53 | PTE.SLOT5.HI | 0x00240000 | SP_END set, = written | RUN | same |
+  | 54 | DESC0.IOVA | 0x00000000 | IOVA in 0x200000..0x27ffff | RUN | same |
+  | 55 | DESC0.LEN | 0x00000000 | whole frames, <= 0x40000 | RUN | same |
+  | 56 | DESC1.IOVA | 0x00000000 | IOVA in 0x200000..0x27ffff | RUN | same |
+  | 57 | DESC1.LEN | 0x00000000 | whole frames, <= 0x40000 | RUN | same |
+
+  SpkAmpRcpt v2 (each amp, left / right where they differ; every slot read; the written byte where a plan writes):
+
+  | Reg | Name | Expected | Linux / note |
+  |---|---|---|---|
+  | 0x00 | PAGE | = 0x00 | same |
+  | 0x02 | PWR_CTRL | 0x02 before ACTIVE, 0x00 after | sense power by DAPM switches |
+  | 0x03 | PLAY_CFG0 | = 0x0a | gain step 10 = 16 dBV, as macaudio j313 |
+  | 0x04 | PLAY_CFG1 | recorded |  |
+  | 0x05 | PLAY_CFG2 | 0xc8 (the floor) in every slot of this build | same |
+  | 0x07 | MSC_CFG0 | recorded |  |
+  | 0x0a | TDM_CFG0 | & 0x2f = 0x06 | same: 48k, ramp 44.1/48, FPOL bit0 = 0 |
+  | 0x0b | TDM_CFG1 | = 0x03 | same: RX offset 1, falling edge |
+  | 0x0c | TDM_CFG2 | = 0x1e | Linux 0x0a (S24_LE) / 0x0e (S32_LE): RX_SCFG 00, RXW 24/32 |
+  | 0x0d | TDM_CFG3 | = 0x00 / 0x11 | same: slot 0 / slot 1 |
+  | 0x0e | TDM_CFG4 | & 0x30 = 0x20 | same: idle zero (keeper 1, fill 0) |
+  | 0x0f | TDM_CFG5 | & 0x7f = 0x42 / 0x46 | same: V sense slot 2 / 6 |
+  | 0x10 | TDM_CFG6 | & 0x7f = 0x40 / 0x44 | same: I sense slot 0 / 4 |
+  | 0x11 | TDM_CFG7 | recorded |  |
+  | 0x1b | BO_PRV0 | recorded |  |
+  | 0x20 | INT_MASK0 | recorded |  |
+  | 0x21 | INT_MASK1 | recorded |  |
+  | 0x22 | LIVE_INT0 | recorded |  |
+  | 0x23 | LIVE_INT1 | recorded |  |
+  | 0x24 | LAT_INT0 | 0x00 | same |
+  | 0x25 | LAT_INT1 | 0x00 | same |
+  | 0x27 | VBAT_MSB | recorded |  |
+  | 0x28 | VBAT_LSB | recorded |  |
+  | 0x29 | TEMP_MSB | recorded |  |
+  | 0x2a | TEMP_LSB | recorded |  |
+  | 0x30 | INT_CFG | recorded |  |
+  | 0x31 | DIN_PD | recorded |  |
+  | 0x32 | MISC_IRQ | recorded |  |
+  | 0x3c | CLK_CFG | recorded |  |
+  | 0x77 | TDM_CLK_DETC | recorded | the amp detected SBCLK/FS ratio and rate (raw) |
+  | 0x7d | REV | recorded |  |
+  | 0x7f | BOOK | = 0x00 | same |
+
+  SpkPcmRcpt (each channel): low byte of every word 0 (24 valid bits MSB-aligned), max <= 0x7fffff00 and
+  min >= 0x80000100, no jump (a step above 2^30 between consecutive samples), chunks > 0.
+- **Stop (any one ends the run: stop playback, then the rollback):**
+  - anything audible from the speakers (the floor stage is -100 dB: a sound means the hardware does not hold the
+    floor);
+  - any FAULT, REVOKE-class or HARD outcome: `SdzGuardRcpt` hard, faults, revokes, a REVOKE-class by_reason;
+    `SpkAmpRcpt` faults > 0 or last result FAULT / IO;
+  - an amp read-back louder than the floor (PLAY_CFG2 below 0xc8) or PLAY_CFG0 not 0x0a.
+- **Rollback:** as S-FS: stop playback; `SpeakerProtection` = 0 and restart the device; a hung guest: m1n1's lease
+  drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; then reinstall the EXP2770 package or the
+  default package.
+
 ## S2: sense mapping
 
 - **WHY:** S1 passed. The model opens only on fresh V/I data, so the sense channel map (L I/V,

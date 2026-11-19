@@ -471,7 +471,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
         s1 = sheet[sheet.index("## S1:"):sheet.index("## S-FS:")]
         # first-sound review C2: the first-sound sheet (ceiling-only, no sense) is preregistered
-        fs = sheet[sheet.index("## S-FS: first sound at S without sense"):sheet.index("## S2:")]
+        fs = sheet[sheet.index("## S-FS: first sound at S without sense"):sheet.index("## S-RCPT:")]
         for word in ("/p:AaSpeakerProtection=true /p:AaSpkStage=S", "`SpeakerProtection` = 1", "**\"Stop\"**",
                      "lowest non-muted step", "One step to S", "PLAY_CFG2 **0x3c**", "PLAY_CFG0 **0x0a**",
                      "SpkAmpRcpt", "stays an assumption until the sense capture exists", "**Rollback:**", "EXP2758",
@@ -1423,3 +1423,18 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         for f in ("admac.c", "dart.c", "headphone.c", "hw_exec.c"):
             body = (WIN / "src" / f).read_text()
             self.assertNotRegex(without_speaker_blocks(body), r"AaSpeakerRcpt|AaSpeakerPcm|SpkRcpt", f)
+
+    def test_sheet_lists_the_decoder_table(self):
+        # S-RCPT: the sheet's expected values are the decoder's (same entries, addresses and amp registers), the
+        # build is the floor-stage speaker build, the switch is set, and stop and rollback are written down.
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        sec = sheet[sheet.index("## S-RCPT: silent receipts run"):sheet.index("## S2:")]
+        lrows, arows = self._tables()
+        for rid, name, addr, *_ in lrows:
+            self.assertIn(f"| {rid} | {name} | 0x{int(addr, 16):08x} |", sec)
+        for reg, name, *_ in arows:
+            self.assertIn(f"| 0x{int(reg, 16):02x} | {name} |", sec)
+        for word in ("/p:AaSpeakerProtection=true", "no `/p:AaSpkStage`", "`SpeakerProtection` = 1",
+                     "Exclusive mode", "48000 Hz, 32-bit container, 24 valid", "S-RCPT VERDICT: PASS",
+                     "**Stop", "**Rollback:**", "byte-identical to 36077e4c5"):
+            self.assertIn(word, sec)
