@@ -315,6 +315,18 @@ class AppleIspContract(unittest.TestCase):
         for state in ("AISP_SETFILE_ABSENT", "AISP_SETFILE_LOADED", "AISP_SETFILE_MALFORMED", "AISP_SETFILE_READ_ERR"):
             self.assertIn(state, load)
 
+    def test_pin_has_a_video_intersect_handler(self):
+        """S2/S3: the pin negotiates KS_DATAFORMAT_VIDEOINFOHEADER itself
+        (ks.h PFNKSINTERSECTHANDLEREX); without it a Media Foundation client
+        cannot select the NV12 format from a KS_DATARANGE_VIDEO."""
+        pin = (WEBCAM / "windows/pin.c").read_text()
+        self.assertIn("Dev->PinDesc.IntersectHandler = PinIntersect;", pin)
+        body = pin[pin.index("static NTSTATUS PinIntersect("):]
+        body = body[: body.index("\n}\n")]
+        for needle in ("STATUS_BUFFER_OVERFLOW", "STATUS_BUFFER_TOO_SMALL", "KS_SIZE_VIDEOHEADER", "STATUS_NO_MATCH"):
+            self.assertIn(needle, body)
+        self.assertNotIn("dev->", body)  # no device state in negotiation
+
     def test_stack_frame_bound_is_enforced(self):
         """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must
         use AppleIsp.ruleset (WDK driver minimum rules + C6262 as an error)

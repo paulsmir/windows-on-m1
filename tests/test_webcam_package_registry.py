@@ -71,7 +71,9 @@ class WebcamPackageRegistry(unittest.TestCase):
             capable = leaf.startswith("stage2") and "nostart" not in leaf
             self.assertEqual(p.get("start_capable"), capable, p["version"])
             if capable:
-                self.assertEqual(p.get("bench"), "blocked until the S2 privacy review passes", p["version"])
+                self.assertIn(p.get("bench"), ("blocked until the S2 privacy review passes",
+                                               "blocked until the third review passes and the architect says go"),
+                              p["version"])
 
     def test_check_catches_the_0_8_defect(self):
         """RED case kept as a regression: the 5cd17f32 tree at minor 8
