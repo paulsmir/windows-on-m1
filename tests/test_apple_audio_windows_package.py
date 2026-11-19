@@ -1523,20 +1523,22 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             self.assertIn(word, ps)
 
     def test_amp_snapshot_before_fsm_start(self):
-        # Run-order change (architect, after EXP2774): the 32-register TDM/format snapshot right after the amp init,
-        # before FSM_START; the 5-register protective read before ACTIVE stays where it is.
+        # Run-order change (architect, after EXP2774): the 32-register TDM/format snapshot after the amp init (and the
+        # floor write that follows the release), immediately before FSM_START executes; the 5-register protective
+        # read before ACTIVE stays where it is.
         spk = re.sub(r"/\*.*?\*/", "", self._src("speaker.c"), flags=re.S)
         dl = spk[spk.index("static VOID DrainLocked("):]
         dl = dl[:dl.index("\n}\n")]
-        self.assertLess(dl.index("SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)"), dl.index("SsActionDone("))
-        self.assertLess(dl.index("SsActionDone("), dl.index("SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now)"))
+        self.assertLess(dl.index("SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)"),
+                        dl.index("SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now)"))
+        self.assertLess(dl.index("SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now)"), dl.index("SsActionDone("))
         sup = (ROOT / "drivers" / "audio" / "common" / "src" / "speaker_supervisor.c").read_text()
         rb = sup[sup.index("static int ReadBack("):]
         rb = rb[:rb.index("\n}\n")]
         self.assertIn("if (why != SS_RB_PRE_ACTIVE)\n        ReadBackAll(ss, bus, why, now);", rb)
         init = sup[sup.index("int SsReadBackInit("):]
         init = init[:init.index("\n}\n")]
-        self.assertIn("a.kind != AA_SA_SDZ_RELEASE", init)
+        self.assertIn("a.kind != AA_SA_FSM_START", init)
         self.assertIn("ReadBackAll(ss, bus, SS_RB_PRE_ACTIVE, now);", init)
 
     def test_every_receipt_carries_the_instance(self):
