@@ -400,6 +400,11 @@ nothing prevents it either.
   - the volume code for -30 dB at that gain is the gate's compile-time ceiling;
   - the TLV in dBV is TI's datasheet meaning (full-scale sine → Vrms);
   - S excludes any software gain above 0 dBFS (the gate sees register codes, not samples, so this holds by construction).
+- **Assumptions that are not facts from the sources (review track A item 9; the claim stands, these are its open inputs):**
+  1. **The absolute output level the codes map to.** That gain step 10 = 16 dBV means 6.31 Vrms at the speaker terminals for a full-scale sine is TI's datasheet meaning of the PLAY_CFG0 TLV (dBV = Vrms of a full-scale sine) as reflected in the Linux tas2770 control ranges; the reference tree states the dB steps, not a measured voltage on this machine, and the TAS5770L's own datasheet is not in the inspected sources.
+  2. **The 4.9 ohm impedance.** z_nominal from speakersafetyd j313.conf: a nominal figure the protection model uses, not a measured impedance at the frequencies played (a lower real impedance raises the power; the generator's `stage_s_max_mw` bound is computed at this figure).
+  3. **The speaker's power rating.** No electrical rating exists in the sources; the comparison above uses the thermal model's allowed steady-state power (0.85 W), not a manufacturer rating.
+  - **Bench measurement for (1):** the S1/S2 sense capture (the V-sense channel reads the amp's output voltage once the sense loop is mapped and its scale `vs_scale` is applied), or, before sense exists, a voltage reading at the speaker terminals with a true-RMS meter while the first-sound package plays a full-scale sine at S: expected 0.1995 Vrms (8.1 mW into 4.9 ohm), and a reading above 0.282 Vrms (the square-wave worst case) stops the series. (2) needs an impedance reading of the unpowered speaker (outside these sheets); (3) stays the thermal bound.
 
 ## 5. Platform prerequisites (none exist today)
 
