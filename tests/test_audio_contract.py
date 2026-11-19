@@ -108,6 +108,34 @@ class J313AudioContractTests(unittest.TestCase):
             self.assertNotRegex(text, r"(?i)\bj\d{3}\b|\bt8\d{3}\b|\bt60\d\d\b|J313_", f.name)
             self.assertNotRegex(text, r"0x2[0-9a-fA-F]{8}", f"{f.name}: physical address literal")
 
+    def test_speaker_admac_tx_channel_follows_the_channel_rule(self):
+        # Track B request 2026-11-19: the speaker link's ADMAC TX channel is cluster 1 TXA = 4 x 1 + 0 = 4 (config
+        # admac_channel_rule, t8103.dtsi dma-names; the live ADT shows macOS on channel 4 for mca1a).  Generated, and
+        # validated against the rule for both links.
+        self.assertEqual(self.c["speakers"]["admac_tx_channel"], 4)
+        self.assertEqual(gen.admac_channel(self.c["speakers"]["fe_cluster"], "txa"), 4)
+        table = gen.render_c([self.c])
+        self.assertIn("    {1u, 1u, 0x3u, 4u, 0u, 8u, 32u, 256u, 24576000u},", table)
+        self.assertIn("    {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},", table)  # headphone unchanged
+        for field, value in (("admac_tx_channel", 0), ("admac_tx_channel", 5), (None, None)):
+            data = json.loads(self.path.read_text())
+            if field is None:
+                del data["speakers"]["admac_tx_channel"]
+            else:
+                data["speakers"][field] = value
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises((ValueError, KeyError)):
+                    gen.load_contract(p)
+        data = json.loads(self.path.read_text())
+        data["headphone"]["admac_tx_channel"] = 1
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "j313-audio.json"
+            p.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                gen.load_contract(p)
+
     def test_speakers_cannot_be_enabled_by_the_contract(self):
         data = json.loads(self.path.read_text())
         data["speakers"]["enabled"] = True
