@@ -428,6 +428,32 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertLess(call, ev.index("WdfWaitLockRelease(Ctx->SpkLock);", call))
         self.assertLess(ev.index("Ctx->SpkB3Armed = FALSE;"), call)  # one-shot, consumed before any amp access
 
+    def test_b3_receipt_judged_by_the_decoder_and_the_sheet(self):
+        # Review track A item 7: the driver records what B3 reads; the receipt decoder compares every register to
+        # its expected value (PASS/FAIL per register, then a verdict) - the values come from the TAS2770 backend
+        # (page 0, the lock floor, shutdown with sense powered, the pulse's mute kept or reset to the default).
+        # The sheet arms B3 with the model OFF (SpeakerProtection 0: the driver refuses to arm otherwise), lists the
+        # same expectations, and deletes the one-shot switch after the run.
+        codecs = (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_codecs.h").read_text()
+
+        def const(name):
+            return int(re.search(r"#define " + name + r" (0x[0-9a-fA-F]+)u", codecs).group(1), 16)
+
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        exp = re.search(r"\$B3Expect = @\{([^}]*)\}", ps).group(1)
+        want = dict((k, int(v, 16)) for k, v in re.findall(r"(\w+) = (0x[0-9a-f]+)", exp))
+        self.assertEqual(want, {"PAGE": 0x00, "PLAY_CFG2": const("TAS2770_DVC_LOCK_FLOOR"),
+                                "PWR_CTRL": const("TAS2770_PWR_CTRL_SHUTDOWN"), "PULSE": const("TAS2770_DVC_MAX_ATTEN")})
+        for word in ("PASS", "FAIL", "B3 verdict"):
+            self.assertIn(word, ps)
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        s1 = sheet[sheet.index("## S1:"):sheet.index("## S2:")]
+        self.assertIn("`SpeakerProtection` = 0", s1)
+        self.assertNotIn("`SpeakerProtection` = 1", s1)
+        self.assertIn("`SpeakerB3Prepare` = 1", s1)
+        for word in ("PAGE = 0x00", "PLAY_CFG2 = 0xc8", "PWR_CTRL = 0x02", "0xc9", "Remove-ItemProperty", "B3 verdict"):
+            self.assertIn(word, s1)
+
     def test_b3_prepare_without_run_trigger(self):
         # B3 trigger (flag build): a device-key switch SpeakerB3Prepare, default 0 (absent: no INF line), read at
         # PrepareHardware, run once at the next D0 entry after the amp buses are up, only with the speaker model
