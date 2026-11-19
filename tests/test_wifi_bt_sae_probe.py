@@ -111,6 +111,13 @@ class PasswordLifetime(unittest.TestCase):
 
 
 class Package(unittest.TestCase):
+    def test_test_identity(self):
+        self.assertRegex(INF, r"DriverVer\s*=\s*[0-9/]+,0\.1\.70\.99\b")
+        self.assertIn("TEST U-FW", INF)
+        self.assertIn('BcmWriteReceipt(Device, L"SaeTestBuild", 1)', MINI)
+        self.assertIn(r"..\..\common\bcm_sae.c", PROJ)
+        self.assertIn("BCM_E_PSK_SUP}", BUS)                    # the link event set has PSK_SUP
+
     def test_form_two_is_get_only(self):
         f = body(BUS, "BcmBusSaeFormTwo")
         self.assertNotRegex(f, r"BcmSetVar|BCM_C_SET_VAR")
