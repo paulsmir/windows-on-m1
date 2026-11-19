@@ -161,6 +161,12 @@ Safety kept: a signed-declared unsigned key that reads negative is not stored (c
 quiesce. Quiesce on hardware (`RtkPhase 7`) is therefore **still unproven**. It belongs in the
 next wake run as `/disable-device /force`, or `/remove-device` + `/scan-devices`.
 
+**Correction (EXP2788, 2026-11-19).** The recommendation above was wrong for this machine.
+`pnputil /disable-device … /force` was accepted as a *pending* disable. `/enable-device` was
+refused ("not supported on this OS product"), and the next boot came up Disabled (problem 22).
+The development route is `pnputil /restart-device "ACPI\APPL0008\0"` only. It runs
+ReleaseHardware and a fresh start. Never disable or enable APPL0008.
+
 ## 5. What a re-wake with 0.1.0.10 would show (not prepared to run: needs the owner's yes per wake)
 
 Receipts:

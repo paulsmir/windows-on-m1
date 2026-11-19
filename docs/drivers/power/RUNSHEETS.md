@@ -449,9 +449,13 @@ Open points:
 - **Capacity was relative.** 17 of 27 keys were usable: 2 absent, 8 refused by the driver's key
   gate. Fixed in 0.1.0.10 (PWR7).
 - **The T0+15 step did not quiesce.** `pnputil /disable-device` was refused ("Cannot disable
-  critical system device"), so `RtkPhase 7` on hardware is still unproven. Any later wake run
-  uses `pnputil /disable-device "ACPI\APPL0008\0" /force` or `/remove-device` +
-  `/scan-devices` (PWR7 §4).
+  critical system device"), so `RtkPhase 7` on hardware is still unproven.
+  - **Correction (EXP2788): never use `/disable-device` or `/enable-device` on APPL0008.** In
+    EXP2787, `/disable-device /force` recorded a pending disable, and the following
+    `/enable-device` was the command that was refused. The next boot came up Disabled
+    (problem 22).
+  - The only stop is `pnputil /restart-device "ACPI\APPL0008\0"`. The T0+15 row and the
+    `RtkPhase 7` receipt of the W0 card below are history and are not reused.
 - **The W0 sheet's "KeysUsable ≥ 20" was an estimate, not a reference.**
 
 ### Profile (re-pinned 2026-11-18)
@@ -681,9 +685,29 @@ contract.
 2. **Install:** copy the folder to `C:\stage\PWR-SMC-0.1.0.12\`, `Get-FileHash` against the three
    hashes, then `pnputil /add-driver C:\stage\PWR-SMC-0.1.0.12\AppleSmc.inf /install`. Set no device
    value.
-3. **Receipt gate:** `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" > b0-boot1.txt`.
-   On the host, `python3 tools/smc_receipt_decode.py b0-boot1.txt --b0-gate` must print
-   `B0_GATE PASS`. It checks:
+3. **Receipt gate (fresh-receipt rule, EXP2788):**
+   - **Before each judged boot**, i.e. before its launch or before the install, the bench deletes
+     the driver's receipt values:
+     `reg delete "…\Device Parameters" /v StartReceipt /f`, `/v SmcTelemetry /f`,
+     `/v QuiesceReceipt /f`, `/v RtkitWakeReceipt /f`. A deletion that reports "not found" is
+     fine. Keep `StartCount`: it is the start counter.
+   - Also before judging, the device status must be `Started`:
+     `pnputil /enum-devices /instanceid "ACPI\APPL0008\0"` (`Status: Started`, no problem code).
+     Any other status FAILS the boot, whatever the receipts say.
+   - After the start: `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0008\0\Device Parameters" > b0-bootN.txt`.
+   - **0.1.0.14 and later:** on the host,
+     `python3 tools/smc_receipt_decode.py b0-bootN.txt --b0-gate --boot-time <LastBootUpTime as Unix s> --start-count <expected> --device-status <Status text>`
+     must print `B0_GATE PASS`.
+     - Boot time: `(Get-CimInstance Win32_OperatingSystem).LastBootUpTime`, converted to Unix
+       seconds (tolerance 30 s).
+     - Expected start count: `StartCount` before the start + 1.
+     - The gate FAILS on a missing, STARTED-only, pre-v3, other-boot or non-advancing receipt,
+       and on a device not Started.
+   - **0.1.0.12 (tonight's reruns):** its receipts carry no identity, so the deleted-values rule
+     is what makes them fresh. A `StartReceipt` must exist again after the boot, the device must
+     be Started, and `--b0-gate` with the three arguments will report "no boot identity"; judge
+     the remaining lines by hand.
+   - The gate checks:
    - telemetry v6, `LastStartStatus 0`, `RtkPhase 4`, LIVE set, WOKEN clear, `RtkFault 0`;
    - **`SentMgmt 0`** (condition 3: no RTKit management message was sent);
    - `StartMode 1`, `BringUpPath 1` (live), `WakeFallback 0`;
@@ -707,15 +731,21 @@ contract.
 5. **HV log clean** for the whole boot: no SError line, no `IRQ PACED` / `IRQ STORM` /
    `UNHANDLED`, `BUGCHECK code=0` at the end. **Wi-Fi and Bluetooth still up** at the end of the
    boot (the same gate lines).
-6. **Stop test (corrected after EXP2787):** `/disable-device … /force` is refused on this SKU
-   ("This command is not supported on this OS product"), and plain `/disable-device` is refused
-   as a critical device. Use `pnputil /restart-device "ACPI\APPL0008\0"`.
+6. **Stop test: `pnputil /restart-device "ACPI\APPL0008\0"` only.** No `/disable-device` or
+   `/enable-device` anywhere in this sheet.
+   - EXP2787/EXP2788: `/disable-device /force` recorded a **pending disable**, and
+     `/enable-device` was the refused command ("not supported on this OS product"). Boot 2 came
+     up Disabled (problem 22), AppleSmc never started, and boot 1's receipts still read PASS.
+     0.1.0.14 and the identity gate make that impossible to miss.
    - It runs SelfManagedIoCleanup → D0Exit → ReleaseHardware, then a fresh PrepareHardware →
      D0Entry → SelfManagedIoInit. That covers everything the stop test needs: the teardown, the
      quiesce decision, the battery-class unregister and register, and a new start.
    - **PASS:**
      - `QuiesceReceipt 1` (not owned: nothing sent);
-     - a new `StartReceipt` with `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`;
+     - a new `StartReceipt` with `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`.
+       With 0.1.0.14 this is checked with the gate, using `--start-count` = previous + 1.
+       0.1.0.12 writes no new StartReceipt after a restart over a kept live session: on 0.1.0.12
+       read `QuiesceReceipt` and telemetry only;
      - telemetry `LastStartStatus 0`;
      - the battery present again in Windows.
    - What it does **not** exercise, and nothing in B0 needs: a device left disabled across a
@@ -729,20 +759,24 @@ contract.
 
 - Same launcher and FD, package untouched, no guest action. Steps 1, 3, 4 and 5 again; then
   the ordered restart.
-- **PASS:** `B0_GATE PASS`, `StartCount` = the last value of boot 1 + 1, the battery block
+- **PASS:** `B0_GATE PASS` (0.1.0.14: with this boot's identity; 0.1.0.12: fresh values after the
+  deletion and device `Started`), `StartCount` = the last value of boot 1 + 1, the battery block
   within the drift bounds, HV log clean, Wi-Fi and Bluetooth up.
 - **B0 = PASS only if both boots pass.** Then, by the architect's order, the package and
   MUCPCWIFISMC001 join the standing profile.
 
-### B0-F — AppleSmc 0.1.0.13 on the standing profile (after B0 PASS; EXP2787 functional findings)
+### B0-F — AppleSmc 0.1.0.14 on the standing profile (after B0 PASS; EXP2787 findings + EXP2788 receipt identity)
 
-- **Single variable:** package 0.1.0.12 → **0.1.0.13**, source commit
-  `5fbbeaab9206e07fef6a076813cee4255e79f67a`.
-  - Folder `/Volumes/pwdev/public_windows/.claude/worktrees/driver-power-934be9/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.13/`.
-  - Hashes: sys `14b5e007d67202a1afb1ca3149f400dfef37c605995ab28021778bd51f5470a2`, inf
-    `c6353dd1ecd2267de8cc4dbac865ce79fb4e622f837e000936b7e3d7916ca372`, cat
-    `779a7c3dba4f27e0e82568de89161854a3bc806763736a1df4e207bdf93bad72`.
-  - The start path is identical: live attach only, no wake, no quiesce.
+- **Single variable:** package 0.1.0.12 → **0.1.0.14**, source commit
+  `af754849e54eb3947ee849d624b0460c321d9bad`. 0.1.0.13 is superseded and never staged.
+  - Folder `/Volumes/pwdev/public_windows/.claude/worktrees/driver-power-934be9/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.14/`.
+  - Hashes: sys `3d70c0ff4aeb10319846f5b5b3cb541cbbe2dca46eb1bef0be97fe309037ad2d`, inf
+    `ad407d00adf029a216fdd903924fc84ebe0e61a75943075a2a5729886f73efe9`, cat
+    `d5b0ca7c16c377a47c538fbc8aacc176126feb060bd60edbf55bd15246af23a3`.
+  - The start path is unchanged against 0.1.0.12: live attach only, no wake, no quiesce.
+    Evidence: `START-PATH-DIFF.txt` in the folder (function-by-function diff).
+  - Fresh-receipt rule and the identity gate as in step 3 (`--boot-time`, `--start-count`,
+    `--device-status`).
 - **Stage:** hash-check, `pnputil /delete-driver <0.1.0.12 oem>.inf /uninstall`, then
   `pnputil /add-driver …\AppleSmc.inf /install` (the same as an R2b swap).
 - **PASS (all of the B0 gate, plus):**
@@ -761,6 +795,12 @@ contract.
      is Apple's own UI value and may read higher near full: 100 against 97 in EXP2787,
      expected.
   5. `StartDurationUs > 0` (the live-probe latency).
+  6. **Receipt identity:**
+     - after the install: `StartReceipt` v3 `State 2` (RESULT), `BootTimeUnix` = this boot,
+       `StartCount` = previous + 1;
+     - after `pnputil /restart-device`: a new RESULT receipt with `StartCount` + 1 and
+       `PrevQuiesce 1`;
+     - telemetry v8 carries the same `BootTimeUnix` / `StartCount`.
 - **Recovery:** reinstall 0.1.0.12 (folder `…-0.1.0.12/`).
 
 ### Stop rules (any one ends B0 and starts recovery)
