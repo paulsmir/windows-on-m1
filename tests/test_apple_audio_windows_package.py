@@ -1235,6 +1235,29 @@ class AppleAudioSpeakerStreamTests(unittest.TestCase):
         self.assertLess(unmap.index("KeMemoryBarrier();"), unmap.index("AaDartPlanInvalidate("))
         self.assertIn("Buffer->Mapped = FALSE;", unmap)
 
+    def test_speaker_volume_range_and_circuit_receipt(self):
+        # First-sound review F6: the element's Minimum is exactly -96 dB in KS units (not -9600 x 655 = -95.95 dB),
+        # Maximum is the stage ceiling, at least one 0.5 dB step above Minimum in every build (the floor build had
+        # Max -96 dB < Min -95.95 dB, which AcxVolumeCreate may refuse), and the range is whole steps.  The speaker
+        # circuit's last DeviceAdd step and status get their own receipt (AddStep is overwritten by 999/300/301).
+        ss = re.sub(r"/\*.*?\*/", "", self._src("speaker_stream.c"), flags=re.S)
+        self.assertIn("#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB)", ss)
+        self.assertIn("vcfg.Minimum = AA_SPK_VOL_MIN_LEVEL;", ss)
+        self.assertIn("vcfg.Maximum = MaxLevel();", ss)
+        ks, step, mn = 65536, 32768, -96 * 65536
+        for ceiling_cdb in (-10000, -3000):  # floor build, S build
+            top = (ceiling_cdb * ks) // 100 if (ceiling_cdb * ks) % 100 == 0 else -((-ceiling_cdb * ks) // 100)
+            top = max(top, mn + step)
+            self.assertGreater(top, mn)
+            self.assertEqual((top - mn) % step, 0, ceiling_cdb)
+        ml = ss[ss.index("static LONG MaxLevel(VOID)\n{"):]
+        ml = ml[:ml.index("\n}\n")]
+        self.assertIn("AA_SPK_VOL_MIN_LEVEL + AA_SPK_VOL_STEP", ml)
+        drv = re.sub(r"/\*.*?\*/", "", self._src("driver.c"), flags=re.S)
+        self.assertIn('L"SpkCircuitRcpt"', drv)
+        add = drv[drv.index("AaCreateSpeakerCircuit(device, ctx)"):]
+        self.assertIn("AaSpeakerCircuitReceipt(", add[:400])
+
     def test_speaker_link_only_for_the_models_action(self):
         # The one place that builds the speaker link: SpkLink(), from AaSpkNext of the model under SpkLock.
         calls = [s.name for s in SOURCES if "AaMachineSpeakerLink(" in s.read_text()]
