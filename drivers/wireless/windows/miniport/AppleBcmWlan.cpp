@@ -28,6 +28,7 @@
 extern "C" {
 #include "BcmBus.h"
 #include "bcm_frame.h"
+#include "bcm_sae.h"
 }
 
 /* 0.1.70.3 (review): bcm_key_plan (common/bcm_join.c) takes the WDI key type as a number; pin the
@@ -117,7 +118,9 @@ enum { WLAN_WORK_RADIO = 1, WLAN_WORK_SCAN = 2, WLAN_WORK_RESET = 3, WLAN_WORK_F
        WLAN_WORK_FWTRAP = 11,     /* 0.1.55.0 */
        WLAN_WORK_LINKQ = 12,      /* 0.1.65.0 (0.1.34.0 link quality, renumbered) */
        WLAN_WORK_DROPLINK = 13,   /* 0.1.65.0: bench one-shot DropLinkNow */
-       WLAN_WORK_O2 = 14 };       /* 0.1.67.x (0.1.38.0 O2 guard, renumbered; default off) */
+       WLAN_WORK_O2 = 14,         /* 0.1.67.x (0.1.38.0 O2 guard, renumbered; default off) */
+       WLAN_WORK_SAE = 15,        /* U-FW TEST probe: the request in WLAN_CONTEXT.SaeProbe */
+       WLAN_WORK_SAEGET = 16 };   /* Form 2 (GET only): device key SaeProbeNow */
 /* 0.1.59.0: WLAN_WORK_SCAN Arg bit: a bench self-scan (device key ScanSelfNow), no WDI side */
 #define WLAN_SCAN_SELF 0x80000000u
 
@@ -333,6 +336,15 @@ typedef struct WLAN_CONTEXT {
     volatile LONG AssocIesStep, AssocIesFw;
     ULONG TxFormat;                  /* Parameters WlanTxFormat: 0 802.11 (default), 1 auto, 2 Ethernet */
     ULONG RxFormat;                  /* Parameters WlanRxFormat: 0 802.11+SNAP (default), 1 Ethernet */
+    /* U-FW TEST probe (bcm_sae.h): the control device, the one pending request (owned by the
+     * worker once queued), the event capture (codes only; the event address is not read) */
+    WDFDEVICE SaeCdo;
+    PVOID volatile SaeProbe;
+    volatile LONG SaeActive, SaeRuns;
+    KEVENT SaeEvent;
+    KSPIN_LOCK SaeLock;
+    bcm_sae_track SaeTrack;
+    LONG64 SaeT0;
 } WLAN_CONTEXT, *PWLAN_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_CONTEXT, WlanGetContext)
 
@@ -785,6 +797,7 @@ static VOID WlanScanPump(_In_opt_ PVOID PumpCtx)
 
 static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev);
 
+static VOID WlanSaeEvent(_In_ PWLAN_CONTEXT w, _In_ const bcm_event *Ev);
 /* PASSIVE: radio on = the R6-proven sequence (scan_ver, event mask, C_UP, SET_INFRA). */
 static NTSTATUS WlanRadioUp(_In_ WDFDEVICE Device)
 {
@@ -1037,6 +1050,8 @@ static VOID WlanEventHook(_In_opt_ PVOID HookCtx, _In_ const bcm_event *Ev)
     if (!device || !Ev)
         return;
     w = WlanGetContext(device);
+    if (InterlockedCompareExchange(&w->SaeActive, 0, 0))   /* U-FW TEST probe: codes only */
+        WlanSaeEvent(w, Ev);
     st = InterlockedCompareExchange(&w->ConnState, 0, 0);
     /* 0.1.18.0: every firmware event of a connect, in order: type, status, reason and whether
      * its address is a BSS other than the joined one (no address is kept) */
@@ -2181,6 +2196,316 @@ static VOID WlanScanRecord(_In_ PWLAN_CONTEXT w, _In_ PBCM_BUS bus, _In_ BOOLEAN
         InterlockedIncrement(&w->ScanAssocRuns);
 }
 
+/* ------------------------------------------------- U-FW TEST probe (bench only) -- */
+/* WIFI-WPA3-SAE-WORKAROUND-STUDY U-FW, approved for one bench step.  A control device that
+ * admits only SYSTEM and Administrators (SDDL_DEVOBJ_SYS_ALL_ADM_ALL, FILE_DEVICE_SECURE_OPEN,
+ * exclusive) takes one bcm_sae_req; the worker runs brcmfmac's FWSUP_SAE connect with it
+ * (BcmBusSaeJoin), records codes only and disassociates.  The password exists only in the
+ * tool's locked buffer, the I/O manager's non-paged system buffer (zeroed at once after the
+ * copy), this non-paged probe block (zeroed right after the brcmf_wsec_pmk_le is built) and that
+ * structure (zeroed by BcmBusSaeJoin right after the SET_WSEC_PMK ioctl, with the shared ioctl
+ * DMA buffers).  Nothing of it, its length or the network name is ever recorded. */
+#define IOCTL_BCM_SAE_TEST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x9A0, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define WLAN_SAE_WAIT_MS 15000u          /* outcome events after the join */
+#define WLAN_SAE_REASON_LEAVING 3u       /* 802.11 DEAUTH_LEAVING */
+#define WLAN_C_GET_BSSID 23u             /* BRCMF_C_GET_BSSID */
+
+typedef struct WLAN_SAE_PROBE {
+    WDFREQUEST Request;                  /* completed by the worker (WlanSaeComplete) */
+    bcm_sae_req Req;                     /* the request; pass[] zeroed once the PMK is built */
+    UCHAR Pmk[BCM_WSEC_PMK_LEN];         /* brcmf_wsec_pmk_le, zeroed by BcmBusSaeJoin */
+    bcm_sae_res Res;                     /* codes only */
+} WLAN_SAE_PROBE, *PWLAN_SAE_PROBE;
+
+typedef struct WLAN_SAE_CDO {
+    WDFDEVICE Wlan;
+} WLAN_SAE_CDO, *PWLAN_SAE_CDO;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_SAE_CDO, WlanSaeCdoGetContext)
+
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL WlanSaeEvtIoctl;
+
+static VOID WlanSaeRelease(_In_ __drv_freesMem(Mem) PWLAN_SAE_PROBE p)
+{
+    RtlSecureZeroMemory(p, sizeof(*p));
+    ExFreePool(p);
+}
+
+static VOID WlanSaeComplete(_In_ __drv_freesMem(Mem) PWLAN_SAE_PROBE p, _In_ WDFREQUEST Request)
+{
+    PVOID out = NULL;
+    size_t info = 0;
+    if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(bcm_sae_res), &out, NULL)) && out) {
+        RtlCopyMemory(out, &p->Res, sizeof(bcm_sae_res));
+        info = sizeof(bcm_sae_res);
+    }
+    WlanSaeRelease(p);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, info);
+}
+
+/* DISPATCH (event DPC), while SaeActive: one firmware event into the tracker */
+static VOID WlanSaeEvent(_In_ PWLAN_CONTEXT w, _In_ const bcm_event *Ev)
+{
+    KIRQL irql;
+    ULONG ms;
+    int done;
+    KeAcquireSpinLock(&w->SaeLock, &irql);
+    ms = (ULONG)(((LONG64)KeQueryInterruptTime() - w->SaeT0) / 10000);
+    done = bcm_sae_track_event(&w->SaeTrack, Ev->event_type, Ev->status, ms);
+    KeReleaseSpinLock(&w->SaeLock, irql);
+    if (done)
+        KeSetEvent(&w->SaeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID WlanSaeReceipts(_In_ WDFDEVICE Device, _In_ const bcm_sae_res *r)
+{
+    BcmWriteReceipt(Device, L"SaeTestRuns", (ULONG)WlanGetContext(Device)->SaeRuns);
+    BcmWriteReceipt(Device, L"SaeTestReject", r->reject);
+    BcmWriteReceipt(Device, L"SaeTestStep", r->step);
+    BcmWriteReceipt(Device, L"SaeTestVerdict", r->verdict);
+    BcmWriteReceiptBinary(Device, L"SaeTestFw", (PVOID)r->fw, sizeof(r->fw));
+    BcmWriteReceipt(Device, L"SaeTestStepFw", r->step <= BCM_SAE_STEPS ? (ULONG)r->fw[r->step] : 0xffffffffu);
+    BcmWriteReceipt(Device, L"SaeTestAssocStatus", r->assoc_status);
+    BcmWriteReceipt(Device, L"SaeTestAssocMs", r->assoc_ms);
+    BcmWriteReceipt(Device, L"SaeTestSupStatus", r->sup_status);
+    BcmWriteReceipt(Device, L"SaeTestSupMs", r->sup_ms);
+    BcmWriteReceipt(Device, L"SaeTestDropEvent", r->drop_event);
+    BcmWriteReceipt(Device, L"SaeTestEvents", r->events);
+    BcmWriteReceipt(Device, L"SaeTestStaFlags", r->sta_flags);
+    BcmWriteReceipt(Device, L"SaeTestStaFw", (ULONG)r->sta_fw);
+    BcmWriteReceipt(Device, L"SaeTestHeldSec", r->held_s);
+    BcmWriteReceipt(Device, L"SaeTestStaFlagsEnd", r->sta_flags_end);
+    BcmWriteReceipt(Device, L"SaeTestDisassocFw", (ULONG)r->disassoc_fw);
+    BcmWriteReceipt(Device, L"SaeTestClearFw", (ULONG)r->clear_fw);
+    BcmWriteReceipt(Device, L"SaeTestTotalMs", r->total_ms);
+}
+
+/* PASSIVE, on the worker (serialised with every firmware ioctl and WDI task) */
+static VOID WlanSaeRun(_In_ WDFDEVICE Device, _Inout_ PWLAN_SAE_PROBE p)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
+    bcm_sae_res *r = &p->Res;
+    LONG64 t0 = (LONG64)KeQueryInterruptTime();
+    LARGE_INTEGER to;
+    bcm_sae_track t;
+    UCHAR bssid[6];
+    ULONG step = 0, f = 0, v = 0, l = 0, i;
+    LONG fw = 0;
+    BOOLEAN staOk = FALSE, haveBss = FALSE;
+    SIZE_T built;
+    KIRQL irql;
+    InterlockedIncrement(&w->SaeRuns);
+    RtlZeroMemory(bssid, sizeof(bssid));
+    bcm_sae_track_init(&t);
+    r->assoc_status = r->assoc_ms = r->sup_status = r->sup_ms = r->drop_event = BCM_SAE_NONE;
+    r->sta_flags = r->sta_flags_end = BCM_SAE_NONE;
+    if (InterlockedCompareExchange(&w->ConnState, 0, 0) != WLAN_CONN_IDLE) {
+        r->reject = BCM_SAE_REJ_CONNECTED;
+        goto wipe;
+    }
+    if (!w->RadioOn || !InterlockedCompareExchange(&bus->RingsUp, 0, 0)) {
+        r->reject = BCM_SAE_REJ_RADIO;
+        goto wipe;
+    }
+    if (!BcmBusCountryApplied(bus)) {
+        r->reject = BCM_SAE_REJ_COUNTRY;
+        goto wipe;
+    }
+    built = bcm_wsec_pmk_build(p->Pmk, sizeof(p->Pmk), p->Req.pass, p->Req.pass_len, BCM_WSEC_PASSPHRASE);
+    RtlSecureZeroMemory(p->Req.pass, sizeof(p->Req.pass));
+    if (!built) {
+        r->reject = BCM_SAE_REJ_PASS_LEN;
+        goto wipe;
+    }
+    KeAcquireSpinLock(&w->SaeLock, &irql);
+    bcm_sae_track_init(&w->SaeTrack);
+    w->SaeT0 = (LONG64)KeQueryInterruptTime();
+    KeReleaseSpinLock(&w->SaeLock, irql);
+    KeClearEvent(&w->SaeEvent);
+    InterlockedExchange(&w->SaeActive, 1);
+    (VOID)BcmBusSaeJoin(Device, bus, p->Req.ssid, p->Req.ssid_len, p->Pmk, p->Req.auth, &step, (LONG *)r->fw);
+    r->step = step;
+    if (!step) {
+        to.QuadPart = -10000LL * WLAN_SAE_WAIT_MS;
+        (VOID)KeWaitForSingleObject(&w->SaeEvent, Executive, KernelMode, FALSE, &to);
+        KeAcquireSpinLock(&w->SaeLock, &irql);
+        t = w->SaeTrack;
+        KeReleaseSpinLock(&w->SaeLock, irql);
+        /* the peer for sta_info / DISASSOC: BRCMF_C_GET_BSSID (memory only, never recorded) */
+        haveBss = BcmBusIoctlGet(bus, WLAN_C_GET_BSSID, bssid, sizeof(bssid), &fw, &l) == STATUS_SUCCESS && !fw;
+        if (!haveBss)
+            RtlZeroMemory(bssid, sizeof(bssid));
+        if (t.assoc_status == 0 && t.sup_status == BCM_FWSUP_COMPLETED) {
+            if (haveBss)
+                staOk = BcmBusStaInfo(bus, bssid, &f, &v, &l, &fw);
+            r->sta_flags = staOk ? f : BCM_SAE_NONE;
+            r->sta_fw = fw;
+            for (i = 0; i < p->Req.hold_s; i++) {
+                to.QuadPart = -10000LL * 1000;
+                KeDelayExecutionThread(KernelMode, FALSE, &to);
+                KeAcquireSpinLock(&w->SaeLock, &irql);
+                t = w->SaeTrack;
+                KeReleaseSpinLock(&w->SaeLock, irql);
+                if (t.drop_event != BCM_SAE_NONE)
+                    break;
+                r->held_s = i + 1;
+            }
+            if (p->Req.hold_s && BcmBusStaInfo(bus, bssid, &f, &v, &l, &fw))
+                r->sta_flags_end = f;
+        }
+    }
+    InterlockedExchange(&w->SaeActive, 0);
+    KeAcquireSpinLock(&w->SaeLock, &irql);
+    t = w->SaeTrack;
+    KeReleaseSpinLock(&w->SaeLock, irql);
+    if (!step || step == BCM_SAE_STEP_JOIN) {
+        (VOID)BcmBusDisconnect(bus, bssid, WLAN_SAE_REASON_LEAVING, &fw);
+        r->disassoc_fw = fw;
+        to.QuadPart = -10000LL * 300;
+        KeDelayExecutionThread(KernelMode, FALSE, &to);
+    }
+    if (step == 0 || step >= BCM_SAE_STEP_PMK)
+        (VOID)BcmBusSaeClear(bus, &p->Res.clear_fw);
+    r->assoc_status = t.assoc_status;
+    r->assoc_ms = t.assoc_ms;
+    r->sup_status = t.sup_status;
+    r->sup_ms = t.sup_ms;
+    r->drop_event = t.drop_event;
+    r->events = t.events;
+    r->verdict = bcm_sae_verdict(&t, step, staOk ? 1 : 0, staOk ? r->sta_flags : 0);
+wipe:
+    RtlSecureZeroMemory(p->Req.pass, sizeof(p->Req.pass));
+    RtlSecureZeroMemory(p->Pmk, sizeof(p->Pmk));
+    RtlSecureZeroMemory(p->Req.ssid, sizeof(p->Req.ssid));
+    RtlSecureZeroMemory(bssid, sizeof(bssid));
+    if (r->reject)
+        r->verdict = BCM_SAE_V_REJECTED;
+    r->total_ms = (ULONG)(((LONG64)KeQueryInterruptTime() - t0) / 10000);
+    WlanSaeReceipts(Device, r);
+}
+
+/* the control device's only request.  Any IRQL <= DISPATCH: nothing here waits; the worker
+ * completes the request (WlanSaeComplete). */
+static VOID WlanSaeEvtIoctl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t OutputBufferLength,
+                            _In_ size_t InputBufferLength, _In_ ULONG IoControlCode)
+{
+    WDFDEVICE dev = WlanSaeCdoGetContext(WdfIoQueueGetDevice(Queue))->Wlan;
+    PWLAN_CONTEXT w;
+    PWLAN_SAE_PROBE p;
+    PVOID in = NULL;
+    size_t got = 0;
+    ULONG rej;
+    if (IoControlCode != IOCTL_BCM_SAE_TEST || WdfRequestGetRequestorMode(Request) != UserMode) {
+        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, 1, &in, &got)) || !in) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);   /* no input: nothing to wipe */
+        return;
+    }
+    p = (PWLAN_SAE_PROBE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WLAN_SAE_PROBE), 'esWB');
+    if (p && got == sizeof(p->Req))
+        RtlCopyMemory(&p->Req, in, sizeof(p->Req));
+    RtlSecureZeroMemory(in, InputBufferLength);
+    if (!p) {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    p->Request = Request;
+    p->Res.magic = BCM_SAE_MAGIC_RES;
+    p->Res.version = BCM_SAE_VERSION;
+    if (InputBufferLength != sizeof(bcm_sae_req) || OutputBufferLength != sizeof(bcm_sae_res))
+        rej = BCM_SAE_REJ_SIZE;
+    else
+        rej = bcm_sae_req_check(&p->Req, sizeof(p->Req));
+    if (!rej && !dev)
+        rej = BCM_SAE_REJ_RADIO;
+    if (!rej) {
+        w = WlanGetContext(dev);
+        if (InterlockedCompareExchangePointer(&w->SaeProbe, p, NULL) != NULL) {
+            rej = BCM_SAE_REJ_BUSY;
+        } else if (!WlanQueueWorkData(dev, WLAN_WORK_SAE, 0, NULL, NULL, NULL)) {
+            if (InterlockedCompareExchangePointer(&w->SaeProbe, NULL, p) == p)
+                rej = BCM_SAE_REJ_BUSY;
+            else
+                return;                      /* a queued SAE task took it after all */
+        } else {
+            return;                          /* the worker owns p and the request now */
+        }
+    }
+    p->Res.reject = rej;
+    p->Res.verdict = BCM_SAE_V_REJECTED;
+    if (dev)
+        BcmWriteReceipt(dev, L"SaeTestReject", rej);
+    WlanSaeComplete(p, Request);
+}
+
+static VOID WlanSaeCdoCreate(_In_ WDFDEVICE Device)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\AppleBcmWlanSaeTest");
+    DECLARE_CONST_UNICODE_STRING(link, L"\\DosDevices\\AppleBcmWlanSaeTest");
+    PWDFDEVICE_INIT init;
+    WDF_OBJECT_ATTRIBUTES a, qa;
+    WDF_IO_QUEUE_CONFIG qc;
+    WDFDEVICE cdo = NULL;
+    NTSTATUS st;
+    if (w->SaeCdo)
+        return;
+    init = WdfControlDeviceInitAllocate(WdfDeviceGetDriver(Device), &sddl);
+    if (!init) {
+        BcmWriteReceipt(Device, L"SaeTestCdo", (ULONG)STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    WdfDeviceInitSetExclusive(init, TRUE);
+    WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+    WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, FALSE);
+    st = WdfDeviceInitAssignName(init, &name);
+    if (NT_SUCCESS(st)) {
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, WLAN_SAE_CDO);
+        st = WdfDeviceCreate(&init, &a, &cdo);
+    }
+    if (!NT_SUCCESS(st)) {
+        if (init)
+            WdfDeviceInitFree(init);
+        BcmWriteReceipt(Device, L"SaeTestCdo", (ULONG)st);
+        return;
+    }
+    WlanSaeCdoGetContext(cdo)->Wlan = Device;
+    st = WdfDeviceCreateSymbolicLink(cdo, &link);
+    if (NT_SUCCESS(st)) {
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qc, WdfIoQueueDispatchSequential);
+        qc.EvtIoDeviceControl = WlanSaeEvtIoctl;
+        WDF_OBJECT_ATTRIBUTES_INIT(&qa);
+        st = WdfIoQueueCreate(cdo, &qc, &qa, NULL);
+    }
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(cdo);
+        BcmWriteReceipt(Device, L"SaeTestCdo", (ULONG)st);
+        return;
+    }
+    WdfControlFinishInitializing(cdo);
+    w->SaeCdo = cdo;
+    BcmWriteReceipt(Device, L"SaeTestCdo", 0);
+}
+
+/* after the worker is flushed: a request still parked (never taken) is answered, then the
+ * control device goes */
+static VOID WlanSaeCdoDelete(_In_ PWLAN_CONTEXT w)
+{
+    PWLAN_SAE_PROBE p = (PWLAN_SAE_PROBE)InterlockedExchangePointer(&w->SaeProbe, NULL);
+    WDFDEVICE cdo = w->SaeCdo;
+    if (p) {
+        p->Res.reject = BCM_SAE_REJ_RADIO;
+        p->Res.verdict = BCM_SAE_V_REJECTED;
+        WlanSaeComplete(p, p->Request);
+    }
+    w->SaeCdo = NULL;
+    if (cdo)
+        WdfObjectDelete(cdo);
+}
+
 /* PASSIVE worker: tasks in arrival order; counters after every run. */
 VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
 {
@@ -2438,6 +2763,17 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_ROAMING_BETTER_AP_FOUND);
                 InterlockedIncrement(&w->O2Acted);
             }
+            break;
+        case WLAN_WORK_SAE: {
+            PWLAN_SAE_PROBE p = (PWLAN_SAE_PROBE)InterlockedExchangePointer(&w->SaeProbe, NULL);
+            if (p) {
+                WlanSaeRun(device, p);
+                WlanSaeComplete(p, p->Request);
+            }
+            break;
+        }
+        case WLAN_WORK_SAEGET:
+            BcmBusSaeFormTwo(device, bus);
             break;
         case WLAN_WORK_LINKDOWN:
             /* network-triggered: peer state cleared first, then DISASSOCIATION; never a roam */
@@ -3376,6 +3712,10 @@ NTSTATUS WlanEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _I
         status = WlanSetCapabilities(Device);
         w->CapsSet = NT_SUCCESS(status);
     }
+    if (NT_SUCCESS(status)) {
+        BcmWriteReceipt(Device, L"SaeTestBuild", 1);     /* U-FW TEST package marker */
+        WlanSaeCdoCreate(Device);
+    }
     return status;
 }
 
@@ -3412,6 +3752,11 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
              * here, one self-scan on the worker, serialised with Windows' own scans */
             BcmWriteReceipt(device, L"ScanSelfNow", 0);
             WlanQueueWork(device, WLAN_WORK_SCAN, WLAN_SCAN_SELF | 1u, NULL);
+        }
+        if (WlanReadVar(device, L"SaeProbeNow", 1) == 1) {
+            /* Form 2 (WIFI-SAE-PROBE): GET-only host-auth iovar probe, codes only */
+            BcmWriteReceipt(device, L"SaeProbeNow", 0);
+            WlanQueueWork(device, WLAN_WORK_SAEGET, 0, NULL);
         }
         if (WlanReadVar(device, L"DropLinkNow", 1) == 1) {
             /* 0.1.65.0: bench trigger for an AP-side link loss (WIFI-DONE-PLAN D7): consumed here,
@@ -3552,6 +3897,7 @@ NTSTATUS WlanEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Transla
     PBCM_BUS bus = BcmBusGetContext(Device);
     KIRQL irql;
     WlanStopClientReaders(w);                /* no tick or task reads the bus below */
+    WlanSaeCdoDelete(w);                     /* U-FW TEST: after the worker flush */
     bus->ScanHook = NULL;
     bus->ScanHookCtx = NULL;
     bus->EventHook = NULL;
@@ -3619,6 +3965,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         KeInitializeSpinLock(&w->Lock);
         KeInitializeSpinLock(&w->RxPendLock);
         KeInitializeEvent(&w->LinkEvent, NotificationEvent, FALSE);
+        KeInitializeEvent(&w->SaeEvent, NotificationEvent, FALSE);   /* U-FW TEST */
+        KeInitializeSpinLock(&w->SaeLock);
         g_WlanDevice = device;
         w->LocationPrivacy = -1;
         InitializeListHead(&w->Pending);

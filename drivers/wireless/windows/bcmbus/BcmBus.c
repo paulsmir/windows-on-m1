@@ -7,6 +7,7 @@
 #include <bcrypt.h>
 
 #include "BcmBus.h"
+#include "bcm_sae.h"
 
 #define PCI_CAP_ID_EXP 0x10u
 #define PCI_EXP_DEVCAP_FLR (1u << 28)
@@ -2235,6 +2236,109 @@ NTSTATUS BcmBusDisconnect(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _
     return st;
 }
 
+
+/* U-FW bench probe (TEST build, docs: WIFI-WPA3-SAE-WORKAROUND-STUDY U-FW): the firmware's own
+ * SAE supplicant, in brcmf_cfg80211_connect's FWSUP_SAE order (wpa_version -> auth -> wsec ->
+ * key_mgmt/mfp -> sup_wpa 1 -> wpaie cleared -> set_sae_password -> join).  Pmk is the caller's
+ * non-paged brcmf_wsec_pmk_le; it and the shared ioctl buffers are zeroed right after the
+ * SET_WSEC_PMK ioctl returns, whatever the outcome, and Pmk again on every exit path.
+ * Fw[step] = the firmware status of each step (an NTSTATUS when the ioctl itself failed).
+ * The join names the SSID with the broadcast BSSID and no channel: the firmware's join scan. */
+NTSTATUS BcmBusSaeJoin(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
+                       _In_ ULONG SsidLen, _Inout_updates_bytes_(BCM_WSEC_PMK_LEN) UCHAR *Pmk, _In_ ULONG Auth,
+                       _Out_ ULONG *Step, _Out_writes_(BCM_SAE_STEPS + 1) LONG *Fw)
+{
+    static const UCHAR bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    UCHAR jp[BCM_EXTJOIN1_BASE + 2];
+    SIZE_T jl = 0;
+    LONG ver, f = 0;
+    ULONG i, rl = 0;
+    NTSTATUS st;
+    *Step = 0;
+    for (i = 0; i <= BCM_SAE_STEPS; i++)
+        Fw[i] = 0;
+    RtlZeroMemory(jp, sizeof(jp));
+    if (!BcmBusCountryApplied(Ctx)) {
+        *Step = BCM_SAE_STEP_JOINVER;            /* never a silent 0: the caller would wait */
+        goto out;
+    }
+    BcmBusTraceReset(Ctx);
+    ver = BcmJoinVersion(Ctx);
+    BcmWriteReceipt(Device, L"JoinVersion", (ULONG)ver);
+    if (ver < 0) {
+        *Step = BCM_SAE_STEP_JOINVER;
+        goto out;
+    }
+    jl = bcm_extjoin_build(jp, sizeof(jp), (uint32_t)ver, Ssid, SsidLen, bcast, 0);
+    if (!jl) {
+        *Step = BCM_SAE_STEP_BUILD;
+        goto out;
+    }
+#define SAE_STEP(n, expr)                                                   \
+    st = (expr);                                                            \
+    Fw[n] = st == STATUS_SUCCESS ? f : (LONG)st;                            \
+    if (st != STATUS_SUCCESS || f) { *Step = (n); goto out; }
+    SAE_STEP(BCM_SAE_STEP_WPA_AUTH, BcmSetVarU32(Ctx, "wpa_auth", BCM_WPA3_AUTH_SAE_PSK, &f));
+    SAE_STEP(BCM_SAE_STEP_AUTH, BcmSetVarU32(Ctx, "auth", Auth, &f));
+    SAE_STEP(BCM_SAE_STEP_WSEC, BcmSetVarU32(Ctx, "wsec", 0x4u, &f));            /* AES_ENABLED */
+    SAE_STEP(BCM_SAE_STEP_MFP, BcmSetVarU32(Ctx, "mfp", 2u, &f));                /* SAE: MFPR */
+    SAE_STEP(BCM_SAE_STEP_SUP_WPA, BcmSetVarU32(Ctx, "sup_wpa", 1u, &f));        /* firmware supplicant */
+    SAE_STEP(BCM_SAE_STEP_WPAIE, BcmSetVarBuf(Ctx, "wpaie", NULL, 0, &f));       /* firmware builds the RSNE */
+    st = BcmIoctl(Ctx, BCM_C_SET_WSEC_PMK, Pmk, BCM_WSEC_PMK_LEN, NULL, 0, &f, &rl);
+    RtlSecureZeroMemory(Pmk, BCM_WSEC_PMK_LEN);      /* the password's last host copy */
+    BcmScrubIoctlBuffers(Ctx);                       /* request buffer + posted response buffers */
+    Fw[BCM_SAE_STEP_PMK] = st == STATUS_SUCCESS ? f : (LONG)st;
+    if (st != STATUS_SUCCESS || f) {
+        *Step = BCM_SAE_STEP_PMK;
+        goto out;
+    }
+    SAE_STEP(BCM_SAE_STEP_JOIN, BcmSetVarBuf(Ctx, "join", jp, (ULONG)jl, &f));
+#undef SAE_STEP
+out:
+    RtlSecureZeroMemory(Pmk, BCM_WSEC_PMK_LEN);
+    RtlSecureZeroMemory(jp, sizeof(jp));
+    BcmScrubIoctlBuffers(Ctx);                       /* the join's SSID out of the DMA buffers */
+    return *Step ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+
+/* U-FW: after the probe, brcmf_link_down's brcmf_set_pmk(ifp, NULL, 0) (the firmware forgets the
+ * password) and the host-supplicant defaults the ordinary connect path writes anyway. */
+NTSTATUS BcmBusSaeClear(_In_ PBCM_BUS Ctx, _Out_ LONG *ClearFw)
+{
+    UCHAR pmk[BCM_WSEC_PMK_LEN];
+    LONG f = 0;
+    ULONG rl = 0;
+    NTSTATUS st;
+    (VOID)bcm_wsec_pmk_build(pmk, sizeof(pmk), NULL, 0, 0);
+    st = BcmIoctl(Ctx, BCM_C_SET_WSEC_PMK, pmk, BCM_WSEC_PMK_LEN, NULL, 0, &f, &rl);
+    *ClearFw = st == STATUS_SUCCESS ? f : (LONG)st;
+    (VOID)BcmSetVarU32(Ctx, "sup_wpa", 0, &f);
+    (VOID)BcmSetVarU32(Ctx, "wpa_auth", 0, &f);
+    (VOID)BcmSetVarU32(Ctx, "mfp", 0, &f);
+    (VOID)BcmSetVarU32(Ctx, "wsec", 0, &f);
+    (VOID)BcmSetVarU32(Ctx, "auth", 0, &f);
+    BcmScrubIoctlBuffers(Ctx);
+    return st;
+}
+
+/* Form 2 of WIFI-SAE-PROBE (GET only, status codes only, no SET, no value kept): does the
+ * firmware have the host-auth iovars?  SaeProbeEvMax = 8 x the event mask length the firmware
+ * returns for a GET of event_msgs_ext (struct eventmsgs_ext {ver 1, command 0, len, maxgetsize}). */
+VOID BcmBusSaeFormTwo(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    UCHAR out[64], in[4] = {1u, 0u, 0u, 60u};
+    LONG f = 0;
+    ULONG rl = 0;
+    NTSTATUS st;
+    st = BcmGetVarBuf(Ctx, "auth_status", out, sizeof(out), &f, &rl);
+    BcmWriteReceipt(Device, L"SaeProbeAuthStatus", st == STATUS_SUCCESS ? (ULONG)f : (ULONG)st);
+    st = BcmGetVarBuf(Ctx, "mgmt_frame", out, sizeof(out), &f, &rl);
+    BcmWriteReceipt(Device, L"SaeProbeMgmtFrame", st == STATUS_SUCCESS ? (ULONG)f : (ULONG)st);
+    st = BcmBusGetVarIn(Ctx, "event_msgs_ext", in, sizeof(in), out, sizeof(out), &f, &rl);
+    BcmWriteReceipt(Device, L"SaeProbeEvFw", st == STATUS_SUCCESS ? (ULONG)f : (ULONG)st);
+    BcmWriteReceipt(Device, L"SaeProbeEvMax", st == STATUS_SUCCESS && !f && rl >= 4 ? 8u * (ULONG)out[2] : 0xffffffffu);
+    RtlSecureZeroMemory(out, sizeof(out));
+}
 NTSTATUS BcmBusGetChanspec(_In_ PBCM_BUS Ctx, _Out_ ULONG *Chanspec)
 {
     UCHAR v[4];

@@ -1239,7 +1239,8 @@ class W5Connect(unittest.TestCase):
         # 0.1.67.1 (WIFI-DONE-PLAN merge step 2): the O2 guard from 0.1.38.0, merged but OFF by
         # default (architect: no evidence for it yet; bring it back with data); R1: an
         # unknown link speed in one direction takes the other one's (common, host-tested)
-        self.assertIn("WLAN_WORK_O2 = 14 };", MP)
+        # U-FW TEST branch: WLAN_WORK_SAE / SAEGET follow O2 (15, 16)
+        self.assertRegex(MP, r"WLAN_WORK_O2 = 14,\s+/\*[^\n]*\*/\n\s+WLAN_WORK_SAE = 15,")
         self.assertNotIn("GuardAssocScan", MP)          # 0.1.36.0 stays out (WIFI-DONE-PLAN 2)
         self.assertNotIn("ResetDiag", MP)               # 0.1.35.0 comes as its own step
         j = (W / "common/bcm_join.c").read_text()
