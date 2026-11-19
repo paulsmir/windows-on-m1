@@ -321,3 +321,33 @@ if ($b3) {
     '  gate refusedPlans=' + $w[20] + ' ioFailed=' + $w[21]
     'B3 verdict: ' + $(if ($fails -eq 0) { 'PASS' } else { 'FAIL (' + $fails + ')' })
 } else { 'SpkB3Rcpt none' }
+
+# SpkAmpRcpt (speaker build): the stream-path amp read-back (struct ss_amp_rb, speaker_supervisor.h; first-sound
+# review C3).  Expected while playing at S on J313 (TAS2770 backend): PLAY_CFG2 0x3c (S) or more attenuation,
+# PLAY_CFG0 0x0a (gain step 10 = 16 dBV), PWR_CTRL 0x00 (ACTIVE); LAT_INT0/1 equal to the baseline read before
+# ACTIVE (0x00 expected).  last_result FAULT names a latched fault that took the speakers down.
+$ar = $p.SpkAmpRcpt
+if ($ar) {
+    $w = 0..(($ar.Length / 4) - 1) | ForEach-Object { [int64][BitConverter]::ToUInt32($ar, 4 * $_) }
+    $RbWhy = @('NONE', 'PRE_ACTIVE', 'ACTIVE', 'PERIODIC', 'STOP')
+    $RbRes = @('OK', 'SKIPPED(no grant)', 'IO', 'REVOKED(ask again)', 'FAULT(latched)', 'REFUSED(gate)')
+    $AmpSt = @('OFF', 'SHUT', 'ACTIVE')
+    $DvcSt = @('UNKNOWN', 'FLOOR', 'OPEN', 'CEIL')
+    function RbHex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
+    'SpkAmpRcpt v' + $w[0] + ' stage=' + $(if ($w[1] -eq 1) { 'S' } elseif ($w[1] -eq 0) { 'floor' } else { $w[1] }) +
+        ' reads=' + $w[2] + ' readFail=' + $w[3] + ' faults=' + $w[4] + ' unnamedNew=' + $w[5] +
+        ' last=' + $RbWhy[[int][Math]::Min($w[6], 4)] + '/' + $RbRes[[int][Math]::Min($w[7], 5)] +
+        ' t=' + ((($w[9] -shl 32) -bor $w[8]) / 10000) + 'ms'
+    for ($a = 0; $a -lt 2; $a++) {
+        $o = 10 + 5 * $a
+        '  amp' + $a + ': PLAY_CFG2=' + (RbHex $w[$o]) + ' PLAY_CFG0=' + (RbHex $w[$o + 1]) + ' PWR_CTRL=' + (RbHex $w[$o + 2]) +
+            ' LAT_INT0=' + (RbHex $w[$o + 3]) + ' LAT_INT1=' + (RbHex $w[$o + 4]) +
+            ' (baseline before ACTIVE ' + (RbHex $w[20 + 2 * $a]) + '/' + (RbHex $w[21 + 2 * $a]) + ')'
+    }
+    $m = $w[24]
+    '  model sdz=' + ($m -band 1) + ' fault=' + (($m -shr 1) -band 1) + ' sense=' + (($m -shr 2) -band 1) +
+        ' sdzDenied=' + (($m -shr 3) -band 1) + ' dropFailed=' + (($m -shr 4) -band 1) + ' i2cFailed=' + (($m -shr 5) -band 1) +
+        ' amp=' + $AmpSt[[int][Math]::Min((($m -shr 8) -band 0xf), 2)] + ' dvc=' + $DvcSt[[int][Math]::Min((($m -shr 12) -band 0xf), 3)] +
+        ' prot=' + (($m -shr 16) -band 0xf) + ' linkHw=' + (($m -shr 20) -band 0xf) + ' lease=' + (($m -shr 24) -band 0xf) +
+        ' linkWanted=' + (($m -shr 28) -band 0xf) + ' heldDvc=' + (RbHex $w[25]) + ' protState=' + $w[26]
+} else { 'SpkAmpRcpt none' }

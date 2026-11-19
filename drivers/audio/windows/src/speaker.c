@@ -281,15 +281,39 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
     return NT_SUCCESS(status) ? TRUE : FALSE;
 }
 
+/* SpkAmpRcpt (service Parameters key): the stream-path amp read-back (C3), d0-receipt-decode.ps1. */
+static VOID AmpReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkAmpRcpt");
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->Spk.rb), &Ctx->Spk.rb);
+        WdfRegistryClose(key);
+    }
+}
+
 static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
 {
     struct aa_spk_act a;
     ULONGLONG now;
-    ULONG guard = 0;
+    ULONG guard = 0, reads;
 
     while ((a = AaSpkNext(&Ctx->Spk.model)).kind != AA_SA_NONE && guard++ < 64u) {
         now = Now100ns();
+        reads = Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail;
+        /* C3: the latched baseline before ACTIVE, the stop read before SHUTDOWN; a read that changed the
+         * model (fault, SDZ lost) re-plans */
+        if (SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)) {
+            AmpReceiptWrite(Ctx);
+            continue;
+        }
         SsActionDone(&Ctx->Spk, a, Execute(Ctx, a, now) ? 1 : 0, now, Ctx->SpkSenseSeq);
+        (VOID)SsReadBackAfter(&Ctx->Spk, AmpBus(Ctx), a, now); /* the registers after ACTIVE */
+        if (Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail != reads)
+            AmpReceiptWrite(Ctx);
     }
 }
 
@@ -437,8 +461,18 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
 {
     PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfTimerGetParentObject(Timer));
     struct aa_spk_ev tick = {AA_SE_TICK, 0};
+    struct aa_spk_ev none = {SS_NO_EVENT, 0};
+    ULONGLONG now;
+    ULONG reads;
 
     WdfWaitLockAcquire(ctx->SpkLock, NULL);
+    /* C3: at most once a second while the amps are ACTIVE, PASSIVE, SpkLock (and I2cLock per transfer) */
+    now = Now100ns();
+    reads = ctx->Spk.rb.reads + ctx->Spk.rb.read_fail;
+    if (SsReadBackTick(&ctx->Spk, AmpBus(ctx), now))
+        SubmitLocked(ctx, none); /* a fault or a lost SDZ: the model's teardown now */
+    if (ctx->Spk.rb.reads + ctx->Spk.rb.read_fail != reads)
+        AmpReceiptWrite(ctx);
     SubmitLocked(ctx, SsTick(&ctx->Spk, Now100ns()));
     SubmitLocked(ctx, SsSdzRetryEvent(&ctx->Spk)); /* a transient page answer has backed off */
     SubmitLocked(ctx, tick);

@@ -714,6 +714,115 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
     return 0;
 }
 
+/* ------------------------------------------------------------------ C3: stream-path read-back */
+static uint32_t ModelWord(const struct ss_ctx *ss)
+{
+    const struct aa_spk_model *m = &ss->model;
+    return (m->sdz ? 1u : 0u) | (m->fault ? 2u : 0u) | (m->sense ? 4u : 0u) | (m->sdz_denied ? 8u : 0u) |
+           (m->drop_failed ? 0x10u : 0u) | (m->i2c_failed ? 0x20u : 0u) | (m->dvc_dirty ? 0x40u : 0u) |
+           (m->fresh ? 0x80u : 0u) | ((uint32_t)(m->amp & 0xfu) << 8) | ((uint32_t)(m->dvc & 0xfu) << 12) |
+           ((uint32_t)(m->prot & 0xfu) << 16) | ((uint32_t)(m->fsm.hw & 0xfu) << 20) |
+           ((uint32_t)(m->lease & 0xfu) << 24) | ((uint32_t)(AaFsmDesired(&m->fsm) & 0xfu) << 28);
+}
+
+static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t why, uint64_t now)
+{
+    static const uint32_t roles[SS_RB_REGS] = {AA_AMP_REG_DVC, AA_AMP_REG_GAIN, AA_AMP_REG_MODE, AA_AMP_REG_LAT0,
+                                               AA_AMP_REG_LAT1};
+    struct ss_amp_rb *r = &ss->rb;
+    uint32_t i, k, v, named = 0, fresh = 0;
+
+    r->version = SS_RB_VERSION;
+    r->stage = AA_SPK_STAGE_ID;
+    r->last_why = why;
+    r->time_lo = (uint32_t)now;
+    r->time_hi = (uint32_t)(now >> 32);
+    ss->rb_last = now;
+    if (!ss->amp || !ss->model.sdz || !SsAmpBusPowered(ss)) {
+        r->last_result = SS_RB_SKIPPED;
+        r->model = ModelWord(ss);
+        return 0;
+    }
+    r->reads++;
+    for (i = 0; i < ss->amp_count; i++)
+        for (k = 0; k < SS_RB_REGS; k++)
+            r->amp[i][k] = 0xffffffffu;
+    for (i = 0; i < ss->amp_count; i++) {
+        for (k = 0; k < SS_RB_REGS; k++) {
+            int x = SsAmpRead(ss, bus, i, ss->amp->reg[roles[k]], &v);
+            if (x == SS_AMP_REFUSED) {
+                r->last_result = SS_RB_REFUSED; /* not on the read list / before the power-up: nothing read */
+                r->model = ModelWord(ss);
+                return 0;
+            }
+            if (x != SS_AMP_OK) {
+                struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
+                r->read_fail++;
+                if (AmpNakIsRevoke(ss, now)) {
+                    r->last_result = SS_RB_REVOKED; /* unpowered amps: ask again, no fault */
+                } else {
+                    r->last_result = SS_RB_IO; /* an amp that cannot be read is not controlled */
+                    SpAmpFault(&ss->prot);
+                    (void)AaSpkEvent(&ss->model, &f);
+                }
+                r->model = ModelWord(ss);
+                return 1;
+            }
+            r->amp[i][k] = v;
+        }
+        if (why == SS_RB_PRE_ACTIVE) {
+            r->base_lat[i][0] = r->amp[i][SS_RB_LAT0];
+            r->base_lat[i][1] = r->amp[i][SS_RB_LAT1];
+        }
+        if (ss->amp->latched_fault((uint8_t)r->amp[i][SS_RB_LAT0], (uint8_t)r->amp[i][SS_RB_LAT1]))
+            named = 1;
+        else if (why != SS_RB_PRE_ACTIVE && ((r->amp[i][SS_RB_LAT0] & ~r->base_lat[i][0]) ||
+                                             (r->amp[i][SS_RB_LAT1] & ~r->base_lat[i][1])))
+            fresh = 1; /* a bit the reference does not name (a clock error, say), new since ACTIVE */
+    }
+    r->held_dvc = ss->held_dvc;
+    r->prot_state = ss->prot.state;
+    if (named || fresh) {
+        struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
+        r->faults++;
+        if (fresh && !named)
+            r->unnamed_new++;
+        r->last_result = SS_RB_FAULT;
+        SpAmpFault(&ss->prot);
+        (void)AaSpkEvent(&ss->model, &f);
+        r->model = ModelWord(ss);
+        return 1;
+    }
+    r->last_result = SS_RB_OK;
+    r->model = ModelWord(ss);
+    return 0;
+}
+
+int SsReadBackBefore(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now)
+{
+    if (!ss || !ss->model.sdz)
+        return 0;
+    if (a.kind == AA_SA_AMP_ACTIVE)
+        return ReadBack(ss, bus, SS_RB_PRE_ACTIVE, now);
+    if (a.kind == AA_SA_AMP_SHUTDOWN && ss->model.amp == AA_AMP_ACTIVE && !ss->model.fault)
+        return ReadBack(ss, bus, SS_RB_STOP, now);
+    return 0;
+}
+
+int SsReadBackAfter(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now)
+{
+    if (!ss || a.kind != AA_SA_AMP_ACTIVE || ss->model.amp != AA_AMP_ACTIVE)
+        return 0;
+    return ReadBack(ss, bus, SS_RB_ACTIVE, now);
+}
+
+int SsReadBackTick(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint64_t now)
+{
+    if (!ss || ss->model.amp != AA_AMP_ACTIVE || !ss->model.sdz || now < ss->rb_last + SS_RB_PERIOD)
+        return 0;
+    return ReadBack(ss, bus, SS_RB_PERIODIC, now);
+}
+
 int SsLinkAllowed(const struct ss_ctx *ss, uint64_t now)
 {
     if (!ss)

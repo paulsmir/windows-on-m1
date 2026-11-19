@@ -55,7 +55,8 @@ enum aa_amp_reg_role {
     AA_AMP_REG_DVC = 2,   /* the digital-volume register */
     AA_AMP_REG_LAT0 = 3,  /* latched faults, first and second register */
     AA_AMP_REG_LAT1 = 4,
-    AA_AMP_REG_COUNT = 5
+    AA_AMP_REG_GAIN = 5,  /* the amp gain register */
+    AA_AMP_REG_COUNT = 6
 };
 
 enum aa_amp_mode { AA_AMP_MODE_ACTIVE = 0, AA_AMP_MODE_MUTE = 1, AA_AMP_MODE_SHUTDOWN = 2, AA_AMP_MODE_COUNT = 3 };

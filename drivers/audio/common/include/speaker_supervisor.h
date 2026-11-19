@@ -38,6 +38,34 @@ extern "C" {
 #define SS_TICK_TICKS (SS_TICK_MS * 10000ull)
 #define SS_SDZ_DROP_BOUND_MS 50u        /* m1n1 HV_SDZG_DROP_BOUND_MS: SDZ low at most this late after a deadline */
 
+/*
+ * C3 / F1 (first-sound review): the amp read-back of the stream path.  SpkAmpRcpt (d0-receipt-decode.ps1):
+ * per amp the volume, gain and power registers and the two latched-interrupt registers (0xffffffff: not
+ * read), the latched baseline read before ACTIVE, and the speaker model's state at the read.
+ */
+#define SS_RB_VERSION 1u
+enum ss_rb_why { SS_RB_NONE = 0, SS_RB_PRE_ACTIVE = 1, SS_RB_ACTIVE = 2, SS_RB_PERIODIC = 3, SS_RB_STOP = 4 };
+enum ss_rb_result { SS_RB_OK = 0, SS_RB_SKIPPED = 1, SS_RB_IO = 2, SS_RB_REVOKED = 3, SS_RB_FAULT = 4, SS_RB_REFUSED = 5 };
+enum ss_rb_reg { SS_RB_DVC = 0, SS_RB_GAIN = 1, SS_RB_MODE = 2, SS_RB_LAT0 = 3, SS_RB_LAT1 = 4, SS_RB_REGS = 5 };
+#define SS_RB_PERIOD (1000ull * 10000ull) /* at most one periodic read-back a second (100 ns) */
+/* model word: [0] sdz [1] fault [2] sense [3] sdz_denied [4] drop_failed [5] i2c_failed [6] dvc_dirty [7] fresh,
+ * [11:8] amp, [15:12] dvc, [19:16] prot, [23:20] link hw, [27:24] lease, [31:28] link wanted */
+#define SS_RB_M_SDZ 1u
+#define SS_RB_M_AMP(w) (((w) >> 8) & 0xfu)
+#define SS_RB_M_DVC(w) (((w) >> 12) & 0xfu)
+struct ss_amp_rb {
+    uint32_t version;
+    uint32_t stage;                       /* AA_SPK_STAGE_ID */
+    uint32_t reads, read_fail, faults, unnamed_new;
+    uint32_t last_why, last_result;       /* enum ss_rb_why, enum ss_rb_result */
+    uint32_t time_lo, time_hi;            /* clock of the last read-back, 100 ns */
+    uint32_t amp[AA_MAX_AMPS][SS_RB_REGS]; /* enum ss_rb_reg */
+    uint32_t base_lat[AA_MAX_AMPS][2];    /* LAT_INT0/1 before ACTIVE */
+    uint32_t model;                       /* the model word above */
+    uint32_t held_dvc;                    /* the volume value the supervisor believes held */
+    uint32_t prot_state;                  /* speaker_protection state */
+};
+
 struct ss_ctx {
     struct sp_ctx prot;
     struct aa_spk_model model;
@@ -57,6 +85,8 @@ struct ss_ctx {
     struct sdzp_res sdz_renew;     /* outcome of the last RENEW request */
     uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
     struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
+    struct ss_amp_rb rb;           /* C3: the stream-path amp read-back receipt (SsReadBack*) */
+    uint64_t rb_last;              /* clock of the last read-back (100 ns; the 1 Hz bound) */
     uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
     uint64_t sdz_grace_until;      /* F7: SDZ may still be high until this time (the model's lease ran out) */
     uint64_t sdz_lease_end;        /* the model's end of the last granted RELEASE / RENEW (F7(i)) */
@@ -109,6 +139,14 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
  * the amp controllers are powered.  SsAmpExecute and SsAmpRead call no adapter function without it
  * (SS_AMP_IO); the glue brings the amp controller up inside the adapter, after this fact. */
 int SsAmpBusPowered(const struct ss_ctx *ss);
+/* C3: the read-back hooks of the glue's drain (before an action: the latched baseline before AMP_ACTIVE and
+ * the stop read before AMP_SHUTDOWN; after AMP_ACTIVE: the registers) and of the protection timer (at most
+ * SS_RB_PERIOD apart while ACTIVE).  A named latched fault, or a latched bit new since the baseline, is a
+ * protection fault (SpAmpFault + PROT_FAULT); a failed read is a fault too, or SDZ_LOST when m1n1 revoked the
+ * grant meanwhile.  1 = the model changed (the caller re-plans / drains); the receipt is ss->rb. */
+int SsReadBackBefore(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);
+int SsReadBackAfter(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);
+int SsReadBackTick(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint64_t now);
 /* A listed amp register read (the gate's read list): SS_AMP_OK with *value, SS_AMP_REFUSED (not
  * listed, or before the power-up delay), SS_AMP_IO (no bus, failed transfer, RX empty). */
 int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value);

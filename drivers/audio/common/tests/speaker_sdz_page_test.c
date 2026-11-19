@@ -867,7 +867,10 @@ static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
     b->writes++;
     b->reg[amp][reg] = value;
     if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
+        uint32_t lat0 = b->reg[amp][TAS2770_REG_LAT_INT0], lat1 = b->reg[amp][TAS2770_REG_LAT_INT1];
         memset(b->reg[amp], 0, sizeof(b->reg[amp])); /* defaults: 0 dB, software shutdown */
+        b->reg[amp][TAS2770_REG_LAT_INT0] = lat0; /* the fake keeps latched bits over a reset (unknown on the */
+        b->reg[amp][TAS2770_REG_LAT_INT1] = lat1; /* part: the baseline read before ACTIVE covers either) */
         b->reg[amp][TAS2770_REG_PWR_CTRL] = TAS2770_PWR_CTRL_SHUTDOWN;
     }
     return 0;
@@ -1615,8 +1618,9 @@ static void TestAmpReadBack(void)
         CHECK(ss.rb.amp[a][SS_RB_GAIN] == 10u && ss.rb.amp[a][SS_RB_MODE] == TAS2770_PWR_CTRL_ACTIVE);
         CHECK(ss.rb.amp[a][SS_RB_LAT0] == 0u && ss.rb.amp[a][SS_RB_LAT1] == 0u && ss.rb.base_lat[a][1] == 0u);
     }
+    /* read right after ACTIVE: the model holds the floor (the ceiling comes next, at S) */
     CHECK((ss.rb.model & SS_RB_M_SDZ) && SS_RB_M_AMP(ss.rb.model) == AA_AMP_ACTIVE &&
-          SS_RB_M_DVC(ss.rb.model) == HELD_AFTER_ACTIVE && ss.rb.held_dvc == CODE_AFTER_ACTIVE);
+          SS_RB_M_DVC(ss.rb.model) == AA_DVC_FLOOR && ss.rb.held_dvc == TAS2770_DVC_LOCK_FLOOR);
     /* periodic: not within the second, then the held volume */
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && ss.rb.reads == 2u);
     f.now += SDZP_MS(1000);
@@ -1642,6 +1646,7 @@ static void TestAmpReadBack(void)
     f.now += SDZP_MS(1000);
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && !ss.model.fault && ss.rb.unnamed_new == 0u);
     /* stop: read before the shutdown */
+    UpLat(&ss, &f, 0);
     f.now += SDZP_MS(10);
     (void)SsElapse(&ss, f.now);
     Submit(&ss, AA_SE_PAUSE, f.now);
