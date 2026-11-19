@@ -372,15 +372,10 @@ static void CeilingSequences(void)
     CHECK(Ev(&m, AA_SE_PROT_FAULT, 0) == 0 && Drain(&m, 0, log) >= 1 && log[0].kind == AA_SA_SDZ_LOW && !m.sdz);
     /* With sense: fresh evidence raises CEIL to the evidence level after the lease is shortened; when the
      * evidence goes, straight back to the ceiling (no floor dip). */
-    AaSpkInit(&m);
-    CHECK(Ev(&m, AA_SE_PREPARE_HW, 3u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0 && Ev(&m, AA_SE_POST_IRQ, 0) == 0);
-    CHECK(Ev(&m, AA_SE_CREATE, 0) == 0 && Ev(&m, AA_SE_PREPARE, 0) == 0 && Ev(&m, AA_SE_RUN, 0) == 0);
-    (void)Drain(&m, 0, NULL);
-    CHECK(m.sense && m.dvc == AA_DVC_CEIL);
-    CHECK(Ev(&m, AA_SE_SENSE_FRESH, 0) == 0);
-    n = Drain(&m, 0, log);
-    CHECK(n == 2 && log[0].kind == AA_SA_SDZ_RENEW && log[0].arg == K && log[1].kind == AA_SA_AMP_DVC &&
-          log[1].arg == 1 && m.dvc == AA_DVC_OPEN);
+    Up(&m, log, &n);
+    CHECK(m.sense && m.dvc == AA_DVC_CEIL && n == 7 && log[6].kind == AA_SA_AMP_DVC && log[6].arg == 2);
+    Open(&m, log); /* SENSE_FRESH: RENEW to the evidence, then AMP_DVC 1 */
+    CHECK(m.dvc == AA_DVC_OPEN);
     CHECK(Ev(&m, AA_SE_SENSE_LOCKED, 0) == 0);
     n = Drain(&m, 0, log);
     CHECK(n == 1 && log[0].kind == AA_SA_AMP_DVC && log[0].arg == 2 && m.dvc == AA_DVC_CEIL);
@@ -389,7 +384,7 @@ static void CeilingSequences(void)
     CHECK(Ev(&m, AA_SE_PREPARE_HW, 0u) == 0 && Ev(&m, AA_SE_D0_ENTRY, 0) == 0);
     CHECK(Ev(&m, AA_SE_CREATE, 0) != 0 && Drain(&m, 0, NULL) == 0);
 }
-#endif
+#else
 
 static void NamedSequences(void)
 {
@@ -487,6 +482,7 @@ static void NamedSequences(void)
     n = Drain(&m, 0, log);
     CHECK(n == 2 && log[0].kind == AA_SA_FSM_PREPARE && log[1].kind == AA_SA_FSM_START && !m.sdz && !m.sense);
 }
+#endif
 
 int main(void)
 {

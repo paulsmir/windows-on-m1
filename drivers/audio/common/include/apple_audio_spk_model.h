@@ -48,6 +48,25 @@
 #pragma once
 
 #include "apple_audio_stream_fsm.h"
+#include "speaker_stage.h"
+
+/*
+ * Ceiling-only mode (architect decision D11, SPEAKER_STAGE3.md 4.9), selected only by the build's stage
+ * ceiling (speaker_stage.h, the same property the amp-write gate enforces): when the ceiling lies above
+ * the lock floor and at or below S, the model may open the volume to the ceiling WITHOUT sense data
+ * (AMP_DVC arg 2, dvc CEIL).  The invariant then reads
+ *   SDZ low, OR the held volume at or below S (FLOOR or CEIL), OR fresh evidence (the rule below).
+ * Everything else is unchanged: floor first after a release, ACTIVE only at the floor, the lease (the
+ * floor lease while at the ceiling: the dead-man for a hung guest), fault -> SDZ low.  Above S nothing
+ * changes: OPEN still needs fresh evidence.  Sense is no prerequisite for SDZ in this mode (a failed or
+ * absent sense start does not block the release).  The default build (ceiling = the floor) and the
+ * host-only uncapped build are evidence-only, as before.
+ */
+#if (AA_SPK_STAGE_CEILING_CDB > AA_SPK_STAGE_FLOOR_CDB) && (AA_SPK_STAGE_CEILING_CDB <= AA_SPK_STAGE_S_CDB)
+#define AA_SPK_CEILING_ONLY 1
+#else
+#define AA_SPK_CEILING_ONLY 0
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,7 +117,9 @@ enum aa_spk_action {
     AA_SA_SDZ_RELEASE,      /* request m1n1 to raise SDZ; may be refused */
     AA_SA_SDZ_LOW,          /* request m1n1 to drop SDZ; a failed request keeps SDZ high (FAULT) */
     AA_SA_SDZ_RENEW,        /* renew the m1n1 lease for arg timer periods (never beyond the evidence) */
-    AA_SA_AMP_DVC,          /* every amp's digital volume = SpAmpDvcReg(...); open = arg */
+    AA_SA_AMP_DVC,          /* every amp's digital volume; arg 0 = the lock floor, 1 = open under the protection
+                             * limit (fresh evidence), 2 = open under the stage ceiling (ceiling-only mode, no
+                             * evidence: the executor writes max(user, ceiling) attenuation, never louder than S) */
     AA_SA_AMP_ACTIVE,       /* every amp to ACTIVE (only at the floor) */
     AA_SA_AMP_SHUTDOWN,     /* every amp to software shutdown */
     AA_SA_HW_OFF,           /* end of the D0Exit teardown: no speaker hardware access after this */
@@ -108,7 +129,7 @@ enum aa_spk_action {
 
 enum aa_spk_prot { AA_SPK_LOCKED = 0, AA_SPK_PROTECTED = 1, AA_SPK_FAULT = 2 };
 enum aa_spk_amp { AA_AMP_OFF = 0, AA_AMP_SHUT = 1, AA_AMP_ACTIVE = 2 };   /* OFF = unpowered (SDZ low) */
-enum aa_spk_dvc { AA_DVC_UNKNOWN = 0, AA_DVC_FLOOR = 1, AA_DVC_OPEN = 2 };
+enum aa_spk_dvc { AA_DVC_UNKNOWN = 0, AA_DVC_FLOOR = 1, AA_DVC_OPEN = 2, AA_DVC_CEIL = 3 /* at or below S */ };
 
 #define AA_SPK_FRESH_UNITS 4u /* lock_timeout 200 ms / 50 ms timer period */
 #define AA_SPK_LEASE_UNITS 5u /* lease at the floor: 250 ms (cap, architect R6) */
@@ -130,7 +151,7 @@ struct aa_spk_model {
     uint8_t i2c_failed;   /* an amp write failed: no amp write until the next event */
     uint8_t amp;          /* enum aa_spk_amp */
     uint8_t dvc;          /* enum aa_spk_dvc: what the amp register HOLDS */
-    uint8_t dvc_dirty;    /* held register != SpAmpDvcReg now (limit or user level changed while open) */
+    uint8_t dvc_dirty;    /* held register != its value now (limit or user level changed while OPEN or CEIL) */
     uint8_t fresh;        /* a sense block captured after the amps went ACTIVE, still within the window */
     uint8_t age;          /* timer periods since the newest fresh block was captured */
     uint8_t renew_due;    /* the timer asked for a lease renewal */
@@ -144,7 +165,8 @@ struct aa_spk_ev {
 
 struct aa_spk_act {
     uint8_t kind;         /* enum aa_spk_action */
-    uint8_t arg;          /* AMP_DVC: 1 = open (user level under the protection limit), 0 = lock floor;
+    uint8_t arg;          /* AMP_DVC: 0 = lock floor, 1 = open (user level under the protection limit),
+                           *   2 = open under the stage ceiling (ceiling-only mode);
                            * SDZ_RENEW: lease in timer periods */
 };
 

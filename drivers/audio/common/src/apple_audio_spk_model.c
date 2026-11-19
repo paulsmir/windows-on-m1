@@ -11,6 +11,8 @@
  *   active    amps ACTIVE while streaming in D0 with sense running
  *   open      volume above the floor while ACTIVE, PROTECTED, fresh (a block
  *             captured after ACTIVE, younger than AA_SPK_FRESH_UNITS)
+ *   ceil      ceiling-only mode (D11): volume at the stage ceiling while ACTIVE
+ *             and not fresh; sense is then no prerequisite for SDZ
  * The m1n1 lease (timer periods) never outlives the evidence while open: the
  * volume opens only after a renewal to (FRESH_UNITS - age), and every timer
  * tick renews to that bound again (or to the floor lease once at the floor).
@@ -65,7 +67,12 @@ static int WantSense(const struct aa_spk_model *m)
 
 static int WantSdz(const struct aa_spk_model *m)
 {
+#if AA_SPK_CEILING_ONLY
+    /* D11: at or below S no sense data is needed; a failed or absent sense start does not block. */
+    return InPower(m) && Healthy(m) && WantLinkUp(m) && !m->sdz_denied;
+#else
     return WantSense(m) && m->sense && !m->sdz_denied;
+#endif
 }
 
 static int WantActive(const struct aa_spk_model *m)
@@ -84,6 +91,23 @@ static int WantOpen(const struct aa_spk_model *m)
     return WantActive(m) && m->amp == AA_AMP_ACTIVE && Fresh(m);
 }
 
+/* D11: the stage ceiling without evidence (never in an evidence-only build). */
+static int WantCeil(const struct aa_spk_model *m)
+{
+    return AA_SPK_CEILING_ONLY && WantActive(m) && m->amp == AA_AMP_ACTIVE && !Fresh(m);
+}
+
+/* The held register may stay as it is: OPEN only while the evidence holds; CEIL (at or below S) while
+ * the amps are meant to play at all - a raise to OPEN goes through the bring-up rule, not the floor. */
+static int HeldOk(const struct aa_spk_model *m)
+{
+    if (m->dvc == AA_DVC_OPEN)
+        return WantOpen(m);
+    if (m->dvc == AA_DVC_CEIL)
+        return WantCeil(m) || WantOpen(m);
+    return 0;
+}
+
 /* The lease that never outlives the evidence (open) or the floor lease. */
 static uint8_t LeaseWanted(const struct aa_spk_model *m)
 {
@@ -96,6 +120,8 @@ int AaSpkSafe(const struct aa_spk_model *m)
 {
     if (!m->sdz || !m->lease || m->dvc == AA_DVC_FLOOR)
         return 1;
+    if (m->dvc == AA_DVC_CEIL)
+        return AA_SPK_CEILING_ONLY; /* D11: at or below S */
     return m->dvc == AA_DVC_OPEN && !m->dvc_dirty && Fresh(m) && m->lease <= AA_SPK_FRESH_UNITS - m->age &&
            m->sense && !m->fault && m->amp == AA_AMP_ACTIVE;
 }
@@ -281,7 +307,7 @@ int AaSpkEvent(struct aa_spk_model *m, const struct aa_spk_ev *ev)
         break;
     case AA_SE_USER_VOLUME:
     case AA_SE_LIMIT_CHANGED:
-        if (m->dvc == AA_DVC_OPEN)
+        if (m->dvc == AA_DVC_OPEN || m->dvc == AA_DVC_CEIL)
             m->dvc_dirty = 1;
         break;
     case AA_SE_TICK:
@@ -350,9 +376,11 @@ struct aa_spk_act AaSpkNext(const struct aa_spk_model *m)
         }
     }
     /* 2. A stale held register. */
-    if (m->sdz && m->dvc != AA_DVC_FLOOR && !WantOpen(m)) {
+    if (m->sdz && m->dvc != AA_DVC_FLOOR && !HeldOk(m)) {
         if (amp_ok) {
             a.kind = AA_SA_AMP_DVC; /* the floor: also right after a release (unknown register) */
+            if (m->dvc == AA_DVC_OPEN && WantCeil(m))
+                a.arg = 2; /* evidence gone in ceiling-only mode: straight down to the ceiling */
             return a;
         }
         if (can_drop) {
@@ -363,6 +391,11 @@ struct aa_spk_act AaSpkNext(const struct aa_spk_model *m)
     if (m->sdz && m->dvc == AA_DVC_OPEN && m->dvc_dirty && amp_ok) {
         a.kind = AA_SA_AMP_DVC; /* rewrite: the held value is SpAmpDvcReg of an older limit */
         a.arg = 1;
+        return a;
+    }
+    if (m->sdz && m->dvc == AA_DVC_CEIL && m->dvc_dirty && amp_ok) {
+        a.kind = AA_SA_AMP_DVC; /* rewrite under the ceiling (user level moved) */
+        a.arg = 2;
         return a;
     }
     /* 3. Ordered teardown. */
@@ -429,6 +462,11 @@ struct aa_spk_act AaSpkNext(const struct aa_spk_model *m)
     if (WantOpen(m) && m->dvc != AA_DVC_OPEN && amp_ok && m->lease <= LeaseWanted(m)) {
         a.kind = AA_SA_AMP_DVC;
         a.arg = 1;
+        return a;
+    }
+    if (WantCeil(m) && m->dvc == AA_DVC_FLOOR && amp_ok) {
+        a.kind = AA_SA_AMP_DVC;
+        a.arg = 2;
         return a;
     }
     return a;
@@ -499,7 +537,7 @@ void AaSpkDone(struct aa_spk_model *m, struct aa_spk_act a, int ok)
             m->i2c_failed = 1;
             break;
         }
-        m->dvc = a.arg ? AA_DVC_OPEN : AA_DVC_FLOOR;
+        m->dvc = a.arg == 1u ? AA_DVC_OPEN : (a.arg == 2u && AA_SPK_CEILING_ONLY) ? AA_DVC_CEIL : AA_DVC_FLOOR;
         m->dvc_dirty = 0;
         break;
     case AA_SA_AMP_ACTIVE:
