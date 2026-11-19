@@ -1584,6 +1584,34 @@ static void TestPauseRunCycles(void)
     CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
 }
 
+/* First-sound review F8 (F-C6, defence in depth): the gate's view resets on every power edge the supervisor
+ * learns of - a lease the model counted out (SsElapse) and a granted RELEASE - not only through the init
+ * plan's software reset. */
+static void TestGateResetOnPowerEdges(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    unsigned t;
+
+    Up(&ss, &f, 0);
+    CHECK(ss.model.sdz && !ss.gate.powerup_due && ss.gate.dvc_written[0] && ss.gate.gain_written[1]);
+    for (t = 0; t <= AA_SPK_LEASE_UNITS && ss.model.sdz; t++) {
+        f.now += SS_TICK_TICKS;
+        (void)SsElapse(&ss, f.now); /* no timer: the model counts its lease out */
+    }
+    CHECK(!ss.model.sdz && ss.gate.powerup_due && !ss.gate.dvc_written[0] && !ss.gate.gain_written[1]);
+    /* a granted RELEASE: fresh power, the view at defaults even before the init plan */
+    Up(&ss, &f, 0);
+    ss.gate.powerup_due = 0;
+    ss.gate.dvc_written[0] = 1;
+    {
+        struct aa_spk_act a = {AA_SA_SDZ_RELEASE, 0};
+        ss.model.sdz = 0;
+        SsActionDone(&ss, a, 1, f.now, 0);
+    }
+    CHECK(ss.gate.powerup_due && !ss.gate.dvc_written[0]);
+}
+
 /* First-sound review F9: a late landing (> SDZP_LEASE_SLACK) mid-stream no longer drops SDZ at once: one
  * corrective RENEW, its lease recomputed from the model's end at that write, brings m1n1's deadline back
  * within the slack; only a second late landing gives the grant back (REVOKE L_LATE). */
@@ -1771,6 +1799,7 @@ int main(void)
     TestPauseRunCycles();
     TestAmpReadBack();
     TestLateLandingCorrected();
+    TestGateResetOnPowerEdges();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
