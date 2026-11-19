@@ -233,11 +233,13 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
         if (AgLive(&ss->gate, op))
             return SS_AMP_IO; /* F-A1: the wait before it was not proven by the clock: nothing sent */
         if (op->kind == AA_OP_MODIFY) {
-            uint32_t full = 0;
+            uint32_t full = 0, again = 0;
             old = 0;
             r = bus->read(bus->ctx, op->unit, op->offset, &old);
+            if (!r)
+                r = bus->read(bus->ctx, op->unit, op->offset, &again); /* F-C1: the kept bits read twice */
             /* M12: a failed read writes nothing; F4: the whole resulting byte is judged */
-            if (!r && AgModify(&ss->gate, op, old, &full))
+            if (!r && AgModify(&ss->gate, op, old, again, &full))
                 r = -1;
             if (!r)
                 r = bus->write(bus->ctx, op->unit, op->offset, full);
@@ -429,10 +431,19 @@ int SsSdzRequest(struct ss_ctx *ss, uint32_t ctrl, uint64_t lease_end)
         break;
     case SDZP_CTRL_DROP:
         r = SdzpDrop(&ss->page);
+        if (r.cls != SDZP_OK && ss->sdz_lease_end) {
+            /* F7(i): SDZ may stay high until m1n1's own deadline (at most the model's end plus the slack,
+             * F-B1) plus its drop bound: no link bring-up before then */
+            uint64_t until = ss->sdz_lease_end + SDZP_LEASE_SLACK + (uint64_t)SS_SDZ_DROP_BOUND_MS * 10000u;
+            if (until > ss->sdz_grace_until)
+                ss->sdz_grace_until = until;
+        }
         break;
     default:
         return -1;
     }
+    if (r.cls == SDZP_OK && (ctrl == SDZP_CTRL_RELEASE || ctrl == SDZP_CTRL_RENEW))
+        ss->sdz_lease_end = lease_end; /* the latest deadline m1n1 may hold (within the slack) */
     return r.cls == SDZP_OK ? 0 : -1;
 }
 

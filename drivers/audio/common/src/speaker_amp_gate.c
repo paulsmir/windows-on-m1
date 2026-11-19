@@ -201,13 +201,13 @@ int AgOp(struct ag_gate *g, const struct ag_limits *lim, struct aa_op *op)
     return Check(g, &view, lim, op); /* checks only: the state moves through AgDone */
 }
 
-int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t *full)
+int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t again, uint32_t *full)
 {
     const struct ag_rule *r;
 
     if (!g || !op || !full || op->kind != AA_OP_MODIFY || !(r = Find(g, op)))
         return g && op ? Refuse(g, op, AG_R_NOT_LISTED) : -1;
-    if (old > 0xffu)
+    if (old > 0xffu || again > 0xffu || ((old ^ again) & (uint32_t)r->keep))
         return Refuse(g, op, AG_R_VALUE);
     /* F4: the whole byte: the (already judged) field, and only declared bits from the read */
     *full = (old & (uint32_t)r->keep) | (op->value & op->mask);

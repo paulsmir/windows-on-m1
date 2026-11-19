@@ -110,6 +110,7 @@ struct aa_amp_link {
     uint8_t isense_slot;  /* I sense TX slot */
     uint8_t i2c_role;     /* aa_mmio_role of the amp's I2C controller; AA_MMIO_MAX = not in this contract */
     uint8_t i2c_addr;     /* 7-bit device address on that controller */
+    uint32_t i2c_bus_hz;  /* that controller's bus speed (machine table; the codec's when shared) */
 };
 
 struct aa_amp_desc {
@@ -139,6 +140,10 @@ struct aa_machine {
 /* Generated table. */
 extern const struct aa_machine *const g_aa_machines[];
 extern const uint32_t g_aa_machine_count;
+
+/* The bus speed of an I2C controller role (enum aa_mmio_role): the codec's for AA_MMIO_CODEC_I2C, the
+ * speed of the amp link on that controller for an amp-only role; 0 for any other role. */
+uint32_t AaMachineI2cHz(const struct aa_machine *m, uint32_t role);
 
 /* Lookup by ACPI AMID string; NULL (fail closed) for unknown machines. */
 const struct aa_machine *AaMachineFind(const char *machine_id, size_t len);

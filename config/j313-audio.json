@@ -143,6 +143,7 @@
     "stage_s_max_mw": 17,
     "stage_s_source": "SPEAKER_STAGE3.md 4.9 (D11): S = -30 dB below full scale at the 16 dBV cap (step 10) into 4.9 ohm is 8.1 mW for a full-scale sine and 16.25 mW for a full-scale square; the bound is that figure rounded up, so a larger cap or a lower impedance refuses the contract until S is re-derived",
     "amp_slots_source": "rx_slot: macaudio.c gives the i-th codec of the speaker link the i-th set bit of the link TDM mask (DT order left, right) -> TAS2770 TDM_CFG3 left 0x00, right 0x11 (DESIGN.md 2.4); imon/vmon: DT ti,imon-slot-no / ti,vmon-slot-no",
+    "amp_i2c_hz_source": "Asahi t8103.dtsi gives i2c1 and i2c3 no clock-frequency, so i2c-pasemi-platform.c uses I2C_MAX_STANDARD_MODE_FREQ (100 kHz); the right amp shares i2c3 with the codec (headphone.i2c_bus_hz)",
     "sdz_ap_gpio": 181,
     "irq_ap_gpio": 182,
     "amps": [
@@ -150,6 +151,7 @@
         "name": "Left",
         "i2c_bus": "i2c1",
         "addr": "0x31",
+        "i2c_bus_hz": 100000,
         "imon_slot": 0,
         "vmon_slot": 2,
         "rx_slot": 0
@@ -158,6 +160,7 @@
         "name": "Right",
         "i2c_bus": "i2c3",
         "addr": "0x34",
+        "i2c_bus_hz": 100000,
         "imon_slot": 4,
         "vmon_slot": 6,
         "rx_slot": 1

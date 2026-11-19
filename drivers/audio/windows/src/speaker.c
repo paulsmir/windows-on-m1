@@ -246,7 +246,9 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
         for (i = 0; i < Ctx->Spk.amp_count && NT_SUCCESS(status); i++)
             status = SsAmpInitPlan(&Ctx->Spk, i, &plan) ? STATUS_INVALID_PARAMETER : AmpRun(Ctx, &plan);
         if (!NT_SUCCESS(status))
-            (VOID)SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u); /* a failed bring-up leaves SDZ low before reporting */
+            (VOID)SdzRequest(Ctx, AA_SDZ_CTRL_DROP, 0u); /* a failed bring-up leaves SDZ low before reporting;
+                                                          * a DROP that fails holds link bring-up off until
+                                                          * m1n1's deadline + bound (SsSdzRequest, F7(i)) */
         break;
     case AA_SA_SDZ_RENEW:
         /* Never re-grants: a late renewal is REVOKED and the model drops SDZ next. */

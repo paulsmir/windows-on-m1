@@ -90,8 +90,10 @@ int AgOp(struct ag_gate *g, const struct ag_limits *lim, struct aa_op *op);
  * write in the same plan is judged as if the earlier ops complete; the state moves only through
  * AgDone. */
 int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan *in, struct aa_plan *out);
-/* A gated MODIFY op and the byte read back: *full = the whole byte to write, judged (0), or -1. */
-int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t *full);
+/* A gated MODIFY op and the byte read back twice (old, again): *full = the whole byte to write, judged
+ * (0), or -1: a byte above 0xff, a bit outside the field and the declared keep set, or a kept bit that
+ * differs between the two reads (F-C1: an unstable or misdirected read is not written back). */
+int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t again, uint32_t *full);
 /* A read of register `reg` of amp `unit`: 0 allowed (listed), -1 refused (counted). */
 int AgRead(struct ag_gate *g, uint32_t unit, uint32_t reg);
 /* The executor attempted gated transfer `op`; acked = the transfer completed (every byte acknowledged).

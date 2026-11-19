@@ -177,6 +177,7 @@ enum sdzp_class { SDZP_OK = 0, SDZP_RETRY = 1, SDZP_REVOKE = 2, SDZP_FAULT = 3, 
 /* Retry pacing, in the clock's 100 ns units (KeQueryInterruptTime). */
 #define SDZP_MS(x) ((uint64_t)(x) * 10000ull)
 #define SDZP_MIN_LOW SDZP_MS(10)       /* m1n1 HV_SDZG_MIN_LOW_MS, measured from after our DROP */
+#define SDZP_CTRL_RESENDS 3u          /* item 5 (F-C2): a dropped CTRL write, written again with the same sequence */
 #define SDZP_LEASE_SLACK SDZP_MS(2)    /* F-B1: how far m1n1's lease may outlive the model's belief */
 #define SDZP_BACKOFF_MIN SDZP_MS(50)   /* one supervisor tick */
 #define SDZP_BACKOFF_MAX SDZP_MS(1600)
@@ -219,7 +220,7 @@ struct sdzp {
     /* counts (receipt) */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends;
     uint32_t by_reason[SDZP_R_SLOTS];
 };
 
@@ -292,7 +293,7 @@ struct sdzp_rcpt {
     uint32_t last_result;    /* RESULT as answered to the last command */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends;
     uint32_t by_reason[SDZP_R_SLOTS];
     /* L7 probe */
     uint32_t probe_flags;    /* SDZP_PROBE_* */

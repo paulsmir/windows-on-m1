@@ -475,11 +475,11 @@ static void TestExecutor(void)
     BusReset();
     g_b.regs[0][TAS2770_REG_TDM_CFG4] = 0xdfu;
     CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK && g_b.regs[0][TAS2770_REG_TDM_CFG4] == 0xefu);
-    CHECK(AgModify(&ss.gate, &m, 0x0fu, &full) == 0 && full == 0x2fu);
+    CHECK(AgModify(&ss.gate, &m, 0x0fu, 0x0fu, &full) == 0 && full == 0x2fu);
     {
         struct aa_op bad = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG0, 0x2fu, 0x06u);
         /* TDM_CFG0 keeps bits 7:6,4 from the read; a byte with bits in the field is the rule's */
-        CHECK(AgModify(&ss.gate, &bad, 0xffu, &full) == 0 && full == 0xd6u);
+        CHECK(AgModify(&ss.gate, &bad, 0xffu, 0xffu, &full) == 0 && full == 0xd6u);
     }
     /* M14: the executor writes the gated copy (raised to the ceiling), never the plan as asked */
     BusReset();

@@ -102,19 +102,53 @@ static uint16_t NextSeq(uint16_t seq)
     return (uint16_t)(seq >= 0xffffu ? 1u : seq + 1u); /* 1..0xffff: 0 is reserved (B6) */
 }
 
-/* One command: one CTRL write (opcode, lease, the next sequence), then RESULT, which must echo the
- * sequence.  0 = answered (*res = RESULT); -1 = an all-ones read (page lost) or another sequence
- * (the command was lost or another writer acted in between): HARD latched, *why says which. */
-static int Cmd(struct sdzp *p, uint32_t op, uint32_t lease, uint32_t *res, uint8_t *why)
+static uint32_t Bound(struct sdzp *p, uint32_t ms)
 {
-    uint32_t r;
+    if (ms > SDZP_LEASE_MS_MAX) {
+        Inc(&p->lease_clamped);
+        return SDZP_LEASE_MS_MAX; /* shorter: the safe direction */
+    }
+    return ms;
+}
+
+/* One command: one CTRL write (opcode, lease, the next sequence), then RESULT, which must echo the
+ * sequence.  F-C2: when RESULT still echoes our previous sequence, this write was dropped (the guard's
+ * 1 ms lock timeout): the same command with the same sequence is written again, at most
+ * SDZP_CTRL_RESENDS times.  A lease command (end != NULL) recomputes its lease field from *end with the
+ * clock read right before each write (F-B1; a fixed length sets *end at the first read): *t0 = that read,
+ * *used = the field.  0 = answered (*res = RESULT); 1 = nothing left of *end before a write (nothing
+ * landed); -1 = an all-ones read (page lost) or another sequence (another writer, or a command still
+ * lost after the resends): HARD latched, *why says which. */
+static int Send(struct sdzp *p, uint32_t op, uint32_t fixed_ms, uint64_t *end, uint64_t *t0, uint32_t *used,
+                uint32_t *res, uint8_t *why)
+{
+    uint32_t r, k, lease = 0;
+    uint16_t prev = p->seq;
 
     p->seq = NextSeq(p->seq);
-    Wr(p, SDZP_REG_CTRL, SDZP_CTRL(op, lease, p->seq));
-    r = Rd(p, SDZP_REG_RESULT);
-    if (Lost(p, r)) {
-        *why = SDZP_L_LOST;
-        return -1;
+    for (k = 0;; k++) {
+        if (end) {
+            uint64_t now = Now(p), ms;
+            if (!*end)
+                *end = now + SDZP_MS(fixed_ms);
+            ms = *end > now ? (*end - now) / SDZP_MS(1) : 0;
+            if (!ms) {
+                p->seq = prev; /* nothing of ours landed: the page still holds `prev` */
+                return 1;
+            }
+            lease = Bound(p, ms > 0xffffffffu ? 0xffffffffu : (uint32_t)ms); /* shorter: the safe direction */
+            *t0 = now;
+            *used = lease;
+        }
+        Wr(p, SDZP_REG_CTRL, SDZP_CTRL(op, lease, p->seq));
+        r = Rd(p, SDZP_REG_RESULT);
+        if (Lost(p, r)) {
+            *why = SDZP_L_LOST;
+            return -1;
+        }
+        if (SDZP_RESULT_SEQ(r) != prev || k >= SDZP_CTRL_RESENDS)
+            break;
+        Inc(&p->ctrl_resends);
     }
     if (SDZP_RESULT_SEQ(r) != p->seq) {
         Inc(&p->foreign);
@@ -128,6 +162,11 @@ static int Cmd(struct sdzp *p, uint32_t op, uint32_t lease, uint32_t *res, uint8
     return 0;
 }
 
+static int Cmd(struct sdzp *p, uint32_t op, uint32_t *res, uint8_t *why)
+{
+    return Send(p, op, 0, 0, 0, 0, res, why);
+}
+
 /* CTRL = DROP, answered OK with our sequence.  ended_high: SDZ may have been high until now (a
  * grant this driver held, or one m1n1 revoked): m1n1 then grants again only 10 ms after its
  * high-to-low edge, so the low time restarts at the clock after this DROP (never earlier than the
@@ -139,7 +178,7 @@ static int DropVerified(struct sdzp *p, int ended_high)
 
     Inc(&p->drops);
     p->granted = 0;
-    if (Cmd(p, SDZP_CTRL_DROP, 0, &r, &why) || SDZP_RESULT_CODE(r) != SDZP_RES_OK) {
+    if (Cmd(p, SDZP_CTRL_DROP, &r, &why) || SDZP_RESULT_CODE(r) != SDZP_RES_OK) {
         Inc(&p->drops_failed);
         return 0;
     }
@@ -286,14 +325,6 @@ void SdzpDetach(struct sdzp *p)
     p->granted = 0;
 }
 
-static uint32_t Bound(struct sdzp *p, uint32_t ms)
-{
-    if (ms > SDZP_LEASE_MS_MAX) {
-        Inc(&p->lease_clamped);
-        return SDZP_LEASE_MS_MAX; /* shorter: the safe direction */
-    }
-    return ms;
-}
 
 /* F-B1: a lease command against the deadline `end` (fixed_ms != 0: end = t0 + fixed_ms).  1 = nothing
  * left at t0 (not sent); 0 = answered (*late: m1n1's lease could outlive `end` by more than the slack);
@@ -301,19 +332,18 @@ static uint32_t Bound(struct sdzp *p, uint32_t ms)
 static int LeaseCmd(struct sdzp *p, uint32_t op, uint64_t end, uint32_t fixed_ms, uint32_t *res, uint8_t *why,
                     int *late)
 {
-    uint64_t t0 = Now(p), t1, ms;
+    uint64_t t0 = 0, t1;
+    uint32_t ms = 0;
+    int c;
 
     *late = 0;
     if (fixed_ms)
-        end = t0 + SDZP_MS(fixed_ms);
-    if (end <= t0)
+        end = 0; /* set from the first clock read */
+    else if (!end)
         return 1;
-    ms = (end - t0) / SDZP_MS(1);
-    if (!ms)
-        return 1;
-    ms = Bound(p, ms > 0xffffffffu ? 0xffffffffu : (uint32_t)ms); /* shorter: the safe direction */
-    if (Cmd(p, op, (uint32_t)ms, res, why))
-        return -1;
+    c = Send(p, op, fixed_ms, &end, &t0, &ms, res, why);
+    if (c)
+        return c;
     t1 = Now(p); /* m1n1 started the lease when the write landed: no later than now */
     *late = t1 < t0 || t1 + SDZP_MS(ms) > end + SDZP_LEASE_SLACK;
     return 0;
@@ -524,7 +554,7 @@ int SdzpClearMax(struct sdzp *p)
 
     if (!p || !p->io || !p->attached)
         return -1;
-    if (Cmd(p, SDZP_CTRL_CLEAR_MAX, 0, &res, &why) || SDZP_RESULT_CODE(res) != SDZP_RES_OK)
+    if (Cmd(p, SDZP_CTRL_CLEAR_MAX, &res, &why) || SDZP_RESULT_CODE(res) != SDZP_RES_OK)
         return -1;
     Inc(&p->clear_max_cmds);
     return 0;
@@ -616,6 +646,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     r->foreign = p->foreign;
     r->clear_max_cmds = p->clear_max_cmds;
     r->short_grants = p->short_grants;
+    r->ctrl_resends = p->ctrl_resends;
     for (i = 0; i < SDZP_R_SLOTS; i++)
         r->by_reason[i] = p->by_reason[i];
     if (probe && probe->flags) {

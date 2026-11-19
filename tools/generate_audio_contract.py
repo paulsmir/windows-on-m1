@@ -147,6 +147,11 @@ def load_contract(path):
             raise ValueError(f"{path}: amp {a['name']} has the codec's address on the codec's bus")
         if role and (role, addr) in seen:
             raise ValueError(f"{path}: two amps at one address")
+        # each amp bus's speed is a machine fact (review track A item 5); a shared controller has one speed
+        if not 10000 <= a.get("i2c_bus_hz", 0) <= 1000000 or not spk.get("amp_i2c_hz_source"):
+            raise ValueError(f"{path}: amp {a['name']} needs i2c_bus_hz (10 kHz..1 MHz) and amp_i2c_hz_source")
+        if role == "codec_i2c" and a["i2c_bus_hz"] != hp["i2c_bus_hz"]:
+            raise ValueError(f"{path}: amp {a['name']} shares the codec's controller: its speed is the codec's")
         seen.add((role, addr))
     # ADMAC TX channels by the SoC's channel rule (both links play from their FE cluster's TXA)
     if hp["admac_tx_channel"] != admac_channel(hp["fe_cluster"], "txa"):
@@ -289,7 +294,7 @@ def render_c(contracts):
                 f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}},",
                 f"    {{{AMPS[spk['amp']]}, {len(spk['amps'])}u, {spk['amp_gain_cap_step']}u, {{"
                 + ", ".join(f"{{{a['rx_slot']}u, {a['vmon_slot']}u, {a['imon_slot']}u, "
-                            f"{AMP_I2C_ROLES[amp_i2c_role(c, a)]}, 0x{_int(a['addr']):x}u}}" for a in spk["amps"]) + "}},",
+                            f"{AMP_I2C_ROLES[amp_i2c_role(c, a)]}, 0x{_int(a['addr']):x}u, {a['i2c_bus_hz']}u}}" for a in spk["amps"]) + "}},",
                 f"    &g_prot_{mid},",
                 "    0u, /* speakers_enabled: never set by the generator */",
                 f"    0x{_int(c['dma']['window_bytes']):x}u,",

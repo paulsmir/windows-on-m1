@@ -129,7 +129,7 @@ $SdzSizes = @{SDZP_R_SLOTS = 45; SDZP_QUIESCE_REASONS = 14; SDZP_CPUS = 16; SDZP
 $SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last', 'seq', 'last_result',
     'releases', 'grants', 'renews', 'renewed', 'drops', 'drops_failed',
     'retries', 'revokes', 'faults', 'hards', 'local_refusals', 'lost_reads', 'lease_clamped',
-    'foreign', 'clear_max_cmds', 'short_grants',
+    'foreign', 'clear_max_cmds', 'short_grants', 'ctrl_resends',
     'by_reason[SDZP_R_SLOTS]',
     'probe_flags',
     'probe_id', 'probe_version', 'probe_facts',
@@ -217,7 +217,7 @@ if ($g) {
     '  releases=' + $r.releases + ' grants=' + $r.grants + ' renews=' + $r.renews + ' renewed=' + $r.renewed + ' drops=' + $r.drops +
         ' dropsFailed=' + $r.drops_failed + ' retries=' + $r.retries + ' revokes=' + $r.revokes + ' faults=' + $r.faults + ' hards=' + $r.hards +
         ' localRefusals=' + $r.local_refusals + ' lostReads=' + $r.lost_reads + ' leaseClamped=' + $r.lease_clamped +
-        ' foreign(lost command/foreign writer)=' + $r.foreign + ' clearMaxCmds=' + $r.clear_max_cmds + ' shortGrants=' + $r.short_grants
+        ' foreign(lost command/foreign writer)=' + $r.foreign + ' clearMaxCmds=' + $r.clear_max_cmds + ' shortGrants=' + $r.short_grants + ' ctrlResends(dropped CTRL writes sent again)=' + $r.ctrl_resends
     $by = for ($i = 0; $i -lt $r.by_reason.Count; $i++) { if ($r.by_reason[$i]) { (SdzName $i) + '=' + $r.by_reason[$i] } }
     '  driver byReason ' + ($by -join ' ')
     $pf = $r.probe_flags

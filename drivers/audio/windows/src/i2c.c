@@ -129,7 +129,7 @@ NTSTATUS AaI2cInitBus(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Role, _Out_ PULONG
         return STATUS_DEVICE_NOT_READY;
     if (!Ctx->Mem[Role].Virtual)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    *Ctl = AaI2cCtlValue(Ctx->Machine->soc->i2c_ref_hz, Ctx->Machine->hp_codec.i2c_bus_hz,
+    *Ctl = AaI2cCtlValue(Ctx->Machine->soc->i2c_ref_hz, AaMachineI2cHz(Ctx->Machine, Role),
                          READ_REGISTER_ULONG(I2cRegOf(Ctx, Role, AA_I2C_REG_REV)));
     if (!*Ctl)
         return STATUS_DEVICE_CONFIGURATION_ERROR;

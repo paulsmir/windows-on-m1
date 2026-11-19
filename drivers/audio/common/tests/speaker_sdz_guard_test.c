@@ -93,7 +93,7 @@ static void GWrite(void *ctx, uint32_t off, uint32_t value)
     (void)ctx;
     if (off == SDZP_REG_CTRL && g_lose_next_ctrl) {
         u64 step = g_f.auto_step;
-        g_lose_next_ctrl = 0;
+        g_lose_next_ctrl--;
         g_rt.owner = 6; /* CPU 5 holds the guard lock */
         g_f.auto_step = US(100);
         hv_sdzg_rt_mmio(&g_rt, 0, HV_SDZG_IPA + off, true, 2, &v);
@@ -366,17 +366,24 @@ static void TestLostAndForeign(void)
     struct sdzp p;
     struct sdzp_res r;
 
-    /* lost RELEASE: nothing granted, RESULT echoes the previous command: HARD, DROP attempted */
+    /* a dropped RELEASE write (RESULT echoes the previous command) is written again with the same
+     * sequence: m1n1 grants it (item 5, F-C2), with the lease recomputed at the resend */
     Setup(&p, &rt_facts_ok);
     g_lose_next_ctrl = 1;
     r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_OK && p.ctrl_resends == 1u && g_rt.g.state == HV_SDZG_GRANTED && g_rt.g.access_timeouts == 1);
+    CHECK(SdzpDrop(&p).cls == SDZP_OK);
+    /* still dropped after the resends: nothing granted, HARD, DROP attempted */
+    Setup(&p, &rt_facts_ok);
+    g_lose_next_ctrl = (int)SDZP_CTRL_RESENDS + 1;
+    r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && p.hard && p.foreign == 1);
-    CHECK(g_f.highs == 0 && g_rt.g.state == HV_SDZG_LOW && g_rt.g.access_timeouts == 1);
+    CHECK(g_f.highs == 0 && g_rt.g.state == HV_SDZG_LOW && g_rt.g.access_timeouts == SDZP_CTRL_RESENDS + 1u);
     /* lost RENEW: the old deadline runs out on its own; the unverified DROP fails, the next one works */
     Setup(&p, &rt_facts_ok);
     CHECK(SdzpRelease(&p, 100u).cls == SDZP_OK);
     rt_run(&g_rt, &g_f, MS(50));
-    g_lose_next_ctrl = 1;
+    g_lose_next_ctrl = (int)SDZP_CTRL_RESENDS + 1;
     r = SdzpRenew(&p, 100u);
     CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && !r.low && g_f.level == 1);
     rt_run(&g_rt, &g_f, MS(60));

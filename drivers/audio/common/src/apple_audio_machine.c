@@ -104,4 +104,18 @@ int32_t AaHpTargetDb(int32_t user_cdb, int32_t ceiling_db)
     return db > ceiling_db ? ceiling_db : db;
 }
 
+uint32_t AaMachineI2cHz(const struct aa_machine *m, uint32_t role)
+{
+    uint32_t i;
+
+    if (!m)
+        return 0;
+    if (role == AA_MMIO_CODEC_I2C)
+        return m->hp_codec.i2c_bus_hz;
+    for (i = 0; i < m->amps.count && i < AA_MAX_AMPS; i++)
+        if (m->amps.link[i].i2c_role == role)
+            return m->amps.link[i].i2c_bus_hz;
+    return 0;
+}
+
 /* The part backends (AaHpCodecOps / AaAmpOps) live in apple_audio_codecs.c. */

@@ -59,6 +59,7 @@ struct ss_ctx {
     struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
     uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
     uint64_t sdz_grace_until;      /* F7: SDZ may still be high until this time (the model's lease ran out) */
+    uint64_t sdz_lease_end;        /* the model's end of the last granted RELEASE / RENEW (F7(i)) */
 };
 
 /*
