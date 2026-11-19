@@ -142,6 +142,8 @@ static int AmpBusRead(void *C, uint32_t Amp, uint32_t Reg, uint32_t *Value)
     return NT_SUCCESS(status) ? 0 : -1;
 }
 
+/* May return early (timer granularity): SsAmpExecute measures each wait with AmpBusNow and waits
+ * again until the clock shows it (F-A1); only a measured wait clears the gate's power-up. */
 static void AmpBusDelay(void *C, uint32_t Us)
 {
     UNREFERENCED_PARAMETER(C);
@@ -152,6 +154,14 @@ static void AmpBusDelay(void *C, uint32_t Us)
     } else {
         KeStallExecutionProcessor(Us);
     }
+}
+
+/* Monotonic microseconds (interrupt time). */
+static uint64_t AmpBusNow(void *C)
+{
+    ULONGLONG qpc;
+    UNREFERENCED_PARAMETER(C);
+    return (uint64_t)(KeQueryInterruptTimePrecise(&qpc) / 10ull);
 }
 
 /* The adapter, or NULL while any amp's controller is not up (then every plan fails closed). */
@@ -167,6 +177,7 @@ static const struct ss_amp_bus *AmpBus(PAA_DEVICE_CONTEXT Ctx)
     Ctx->SpkAmpBus.read = AmpBusRead;
     Ctx->SpkAmpBus.write = AmpBusWrite;
     Ctx->SpkAmpBus.delay_us = AmpBusDelay;
+    Ctx->SpkAmpBus.now_us = AmpBusNow;
     Ctx->SpkAmpBus.ctx = Ctx;
     return &Ctx->SpkAmpBus;
 }

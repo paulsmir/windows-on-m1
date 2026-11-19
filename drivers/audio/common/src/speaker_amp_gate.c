@@ -41,6 +41,7 @@ void AgPowerLost(struct ag_gate *g)
     for (i = 0; i < AA_MAX_AMPS; i++) {
         g->dvc_written[i] = 0;
         g->gain_written[i] = 0;
+        g->settle_due[i] = 0; /* the power-up wait covers a reset that came before it */
     }
     g->powerup_due = 1;
 }
@@ -56,6 +57,7 @@ static int Refuse(struct ag_gate *g, const struct aa_op *op, uint32_t why)
 struct ag_view {
     uint8_t dvc[AA_MAX_AMPS];
     uint8_t gain[AA_MAX_AMPS];
+    uint8_t settle[AA_MAX_AMPS];
     uint8_t powerup_due;
 };
 
@@ -65,6 +67,7 @@ static void View(const struct ag_gate *g, struct ag_view *v)
     for (i = 0; i < AA_MAX_AMPS; i++) {
         v->dvc[i] = g->dvc_written[i];
         v->gain[i] = g->gain_written[i];
+        v->settle[i] = g->settle_due[i];
     }
     v->powerup_due = g->powerup_due;
 }
@@ -151,8 +154,12 @@ static int Check(struct ag_gate *g, struct ag_view *view, const struct ag_limits
     if (op->kind == AA_OP_DELAY_US) {
         if (op->value > AG_MAX_DELAY_US)
             return Refuse(g, op, AG_R_OP);
-        if (op->value >= AG_POWERUP_DELAY_US)
-            view->powerup_due = 0;
+        if (op->value >= AG_POWERUP_DELAY_US) {
+            uint32_t i;
+            view->powerup_due = 0; /* structure only: execution counts the measured wait (AgWaited) */
+            for (i = 0; i < AA_MAX_AMPS; i++)
+                view->settle[i] = 0;
+        }
         return 0;
     }
     if (op->block != AA_BLOCK_AMP || (op->kind != AA_OP_WRITE && op->kind != AA_OP_MODIFY))
@@ -162,8 +169,8 @@ static int Check(struct ag_gate *g, struct ag_view *view, const struct ag_limits
     r = Find(g, op);
     if (!r)
         return Refuse(g, op, AG_R_NOT_LISTED);
-    if (view->powerup_due)
-        return Refuse(g, op, AG_R_POWERUP); /* F6: 2 ms after SDZ high before the first transfer */
+    if (view->powerup_due || view->settle[op->unit])
+        return Refuse(g, op, AG_R_POWERUP); /* F6 / F-A1: 2 ms after SDZ high and after a reset */
     v = op->value;
     res = Judge(g, r, lim, op, view, &v, &why);
     if (res < 0)
@@ -171,6 +178,7 @@ static int Check(struct ag_gate *g, struct ag_view *view, const struct ag_limits
     if (r->check == AG_RESET) {
         view->dvc[op->unit] = 0; /* registers back at the part's defaults (loud: 0 dB volume) */
         view->gain[op->unit] = 0;
+        view->settle[op->unit] = 1; /* the part needs its wait before the next transfer */
     } else if (r->check == AG_DVC) {
         view->dvc[op->unit] = 1;
     } else if (r->check == AG_GAIN) {
@@ -224,7 +232,7 @@ int AgRead(struct ag_gate *g, uint32_t unit, uint32_t reg)
     op.value = 0;
     if (unit >= g->amp_count)
         return Refuse(g, &op, AG_R_UNIT);
-    if (g->powerup_due)
+    if (g->powerup_due || g->settle_due[unit])
         return Refuse(g, &op, AG_R_POWERUP);
     for (i = 0; g->amp && i < g->amp->read_count; i++) {
         if (g->amp->reads[i] == reg) {
@@ -239,13 +247,8 @@ void AgDone(struct ag_gate *g, const struct aa_op *op, int acked)
 {
     const struct ag_rule *r;
 
-    if (!g || !op)
-        return;
-    if (op->kind == AA_OP_DELAY_US) {
-        if (acked && op->value >= AG_POWERUP_DELAY_US)
-            g->powerup_due = 0;
-        return;
-    }
+    if (!g || !op || op->kind == AA_OP_DELAY_US)
+        return; /* F-A1: a delay proves nothing here; only a measured wait does (AgWaited) */
     if (op->unit >= AA_MAX_AMPS)
         return;
     if (!acked)
@@ -256,11 +259,34 @@ void AgDone(struct ag_gate *g, const struct aa_op *op, int acked)
     if (r->check == AG_RESET) {
         g->dvc_written[op->unit] = 0; /* attempted: the part may have reset either way */
         g->gain_written[op->unit] = 0;
+        g->settle_due[op->unit] = 1;
     } else if (r->check == AG_DVC) {
         g->dvc_written[op->unit] = acked ? 1u : 0u; /* unacknowledged: the register is unknown */
     } else if (r->check == AG_GAIN) {
         g->gain_written[op->unit] = acked ? 1u : 0u;
     }
+}
+
+void AgWaited(struct ag_gate *g, const struct aa_op *op, uint64_t elapsed_us)
+{
+    uint32_t i;
+
+    if (!g || !op || op->kind != AA_OP_DELAY_US || elapsed_us < AG_POWERUP_DELAY_US)
+        return;
+    g->powerup_due = 0;
+    for (i = 0; i < AA_MAX_AMPS; i++)
+        g->settle_due[i] = 0;
+}
+
+int AgLive(struct ag_gate *g, const struct aa_op *op)
+{
+    if (!g || !op)
+        return -1;
+    if (op->unit >= g->amp_count)
+        return Refuse(g, op, AG_R_UNIT);
+    if (g->powerup_due || g->settle_due[op->unit])
+        return Refuse(g, op, AG_R_POWERUP);
+    return 0;
 }
 
 int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan *in, struct aa_plan *out)

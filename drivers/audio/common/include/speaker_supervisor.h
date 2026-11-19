@@ -88,9 +88,11 @@ int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out);
 struct ss_amp_bus {
     int (*read)(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value);
     int (*write)(void *ctx, uint32_t amp, uint32_t reg, uint32_t value);
-    void (*delay_us)(void *ctx, uint32_t us); /* NULL: no wait needed (host) */
+    void (*delay_us)(void *ctx, uint32_t us); /* may return early: the executor measures (F-A1) */
+    uint64_t (*now_us)(void *ctx);            /* monotonic microseconds; NULL: no wait can be proven */
     void *ctx;
 };
+#define SS_WAIT_TRIES 8u /* delay_us calls per delay op before the wait counts as failed */
 #define SS_AMP_OK 0
 #define SS_AMP_IO (-1)      /* a transfer failed (or no bus): the action failed, the model's fault path */
 #define SS_AMP_REFUSED (-2) /* the gate refused the plan: nothing was written */

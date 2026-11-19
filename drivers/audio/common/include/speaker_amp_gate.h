@@ -23,8 +23,11 @@
  *         lowered (counted).
  *   - ACTIVE (D8 / F5): refused for an amp unless, since its last software reset or power loss, a
  *     gain write and a volume write both completed (acknowledged transfers, reported by AgDone).
- *   - Power-up (F6): after SDZ low (and at start) no amp transfer before a delay op of at least
- *     AG_POWERUP_DELAY_US has run (Linux tas2770: 1-2 ms after SDZ high).
+ *   - Power-up (F6) and reset settle (F-A1): after SDZ low (and at start) no amp transfer, and after a
+ *     software reset no transfer to that amp, before a wait of at least AG_POWERUP_DELAY_US (Linux
+ *     tas2770: 1-2 ms after SDZ high and after the reset).  In the plan a delay op of that length must
+ *     come first (AgPlan); at execution the wait counts only as the bus clock measured it (AgWaited),
+ *     and every transfer is checked again right before it goes out (AgLive).
  */
 #pragma once
 
@@ -49,7 +52,7 @@ enum ag_refusal {
     AG_R_UNIT = 2,        /* amp index beyond the machine's amps */
     AG_R_OP = 3,          /* not an amp write/modify/delay (other block, long delay) */
     AG_R_ACTIVE = 4,      /* ACTIVE without a completed gain and volume write since reset */
-    AG_R_POWERUP = 5,     /* a transfer before the power-up delay after SDZ low */
+    AG_R_POWERUP = 5,     /* a transfer before the measured power-up (or post-reset) wait */
     AG_R_COUNT = 6
 };
 
@@ -65,7 +68,8 @@ struct ag_gate {
     uint32_t ceiling_dvc;              /* the stage ceiling as this backend's volume code */
     uint8_t dvc_written[AA_MAX_AMPS];  /* volume transfer completed since reset / power-up */
     uint8_t gain_written[AA_MAX_AMPS]; /* gain transfer completed since reset / power-up */
-    uint8_t powerup_due;               /* no transfer until a delay >= AG_POWERUP_DELAY_US ran */
+    uint8_t powerup_due;               /* no transfer until a measured wait >= AG_POWERUP_DELAY_US (AgWaited) */
+    uint8_t settle_due[AA_MAX_AMPS];   /* after a reset of that amp: no transfer to it until such a wait */
     uint32_t ops, plans, clamped, refused_plans;
     uint32_t io_failed;    /* transfers that failed or were not acknowledged (AgDone) */
     uint32_t reads;        /* listed reads passed */
@@ -90,9 +94,16 @@ int AgPlan(struct ag_gate *g, const struct ag_limits *lim, const struct aa_plan 
 int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t *full);
 /* A read of register `reg` of amp `unit`: 0 allowed (listed), -1 refused (counted). */
 int AgRead(struct ag_gate *g, uint32_t unit, uint32_t reg);
-/* The executor attempted gated op `op` (a delay too); acked = the transfer completed (every byte
- * acknowledged) or the delay ran. */
+/* The executor attempted gated transfer `op`; acked = the transfer completed (every byte acknowledged).
+ * A delay op passed here proves nothing (only AgWaited does). */
 void AgDone(struct ag_gate *g, const struct aa_op *op, int acked);
+/* F-A1: the executor ran delay op `op` and the bus clock measured `elapsed_us` from before the wait to
+ * after it.  A measured wait >= AG_POWERUP_DELAY_US clears the power-up and every reset settle; a
+ * shorter one clears nothing, whatever the op asked for. */
+void AgWaited(struct ag_gate *g, const struct aa_op *op, uint64_t elapsed_us);
+/* F-A1: at execution, right before transfer `op` (write, modify or read) goes to the bus: 0 allowed,
+ * -1 refused (AG_R_POWERUP counted) while the power-up or that amp's reset settle is not proven. */
+int AgLive(struct ag_gate *g, const struct aa_op *op);
 
 #ifdef __cplusplus
 }

@@ -847,15 +847,25 @@ static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
     return 0;
 }
 
+static uint64_t g_bus_clock_us; /* without a page fake: the bus's own clock */
 static void BusDelay(void *ctx, uint32_t us)
 {
     struct fake *f = g_io.ctx;
     (void)ctx;
     if (f)
         f->now += (uint64_t)us * 10u; /* the page clock moves with the wait (100 ns) */
+    else
+        g_bus_clock_us += us;
 }
 
-static const struct ss_amp_bus g_amp_bus = {BusRead, BusWrite, BusDelay, &g_bus};
+static uint64_t BusNow(void *ctx)
+{
+    struct fake *f = g_io.ctx;
+    (void)ctx;
+    return f ? f->now / 10u : g_bus_clock_us;
+}
+
+static const struct ss_amp_bus g_amp_bus = {BusRead, BusWrite, BusDelay, BusNow, &g_bus};
 
 static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_writes)
 {

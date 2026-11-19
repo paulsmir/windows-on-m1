@@ -180,6 +180,28 @@ int SsAmpGate(struct ss_ctx *ss, const struct aa_plan *in, struct aa_plan *out)
     return AgPlan(&ss->gate, &l, in, out);
 }
 
+/* F-A1: wait until the bus clock shows `us` elapsed (a delay may return early); the measured time,
+ * 0 without a clock.  Bounded: SS_WAIT_TRIES delay calls, then whatever was measured. */
+static uint64_t Wait(const struct ss_amp_bus *bus, uint32_t us)
+{
+    uint64_t t0, t = 0;
+    uint32_t n;
+
+    if (!bus || !bus->now_us || !bus->delay_us)
+        return 0;
+    t0 = bus->now_us(bus->ctx);
+    for (n = 0; n < SS_WAIT_TRIES; n++) {
+        t = bus->now_us(bus->ctx);
+        if (t < t0)
+            return 0; /* a clock that runs backwards proves nothing */
+        if (t - t0 >= us)
+            return t - t0;
+        bus->delay_us(bus->ctx, (uint32_t)(us - (t - t0)));
+    }
+    t = bus->now_us(bus->ctx);
+    return t >= t0 ? t - t0 : 0;
+}
+
 int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan)
 {
     struct aa_plan gated;
@@ -194,15 +216,15 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
         if (op->kind == AA_OP_DELAY_US) {
             if (!bus)
                 return SS_AMP_IO; /* no amp bus: nothing ran, the power-up delay did not either */
-            if (bus->delay_us)
-                bus->delay_us(bus->ctx, op->value);
-            AgDone(&ss->gate, op, 1);
+            AgWaited(&ss->gate, op, Wait(bus, op->value)); /* counts only as measured */
             continue;
         }
         if (!bus || !bus->write || !bus->read) {
             AgDone(&ss->gate, op, 0); /* no amp bus (before P1): nothing reaches an amp */
             return SS_AMP_IO;
         }
+        if (AgLive(&ss->gate, op))
+            return SS_AMP_IO; /* F-A1: the wait before it was not proven by the clock: nothing sent */
         if (op->kind == AA_OP_MODIFY) {
             uint32_t full = 0;
             old = 0;
@@ -599,8 +621,7 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
         r->drops++;
         AgPowerLost(&ss->gate);
         /* m1n1 grants again 10 ms after the high-to-low edge; the protocol defers until then */
-        if (bus->delay_us)
-            bus->delay_us(bus->ctx, 12000u);
+        (void)Wait(bus, 12000u);
         SdzpRetryTaken(&ss->page);
         r->step = SS_B3_STEP_REGRANT;
         if (B3Grant(ss, r, 1)) {

@@ -145,9 +145,20 @@ static int BusWrite(void *ctx, uint32_t a, uint32_t reg, uint32_t value)
  * model's plans are all on the write list and already within the protection limit, so the gate
  * never refuses or clamps one here; "written" follows the completed transfers. */
 static unsigned long g_gated;
+static uint64_t g_bus_us; /* the amp bus clock: moves only with the executor's waits */
+static void BusDelay(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    g_bus_us += us;
+}
+static uint64_t BusNow(void *ctx)
+{
+    (void)ctx;
+    return g_bus_us;
+}
 static int Apply(struct sim *s, const struct aa_plan *p, int i2c_fail)
 {
-    struct ss_amp_bus bus = {BusRead, BusWrite, NULL, NULL};
+    struct ss_amp_bus bus = {BusRead, BusWrite, BusDelay, BusNow, NULL};
     uint32_t clamped = s->ss.gate.clamped;
     int r;
 

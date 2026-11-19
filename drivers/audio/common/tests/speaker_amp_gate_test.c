@@ -56,10 +56,10 @@ struct bus {
     int fail_read, fail_write;  /* > 0: the n-th next read / write fails */
     unsigned delays, delay_us_total, first_write_after_delay;
     unsigned n;
-    /* F-A1: the bus clock (us).  delay_mode 0: a delay passes exactly its time; 1: returns early (half);
+    /* F-A1: the bus clock (us).  delay_mode 0: a delay passes exactly its time; 1: returns early;
      * 2: passes no time.  first_xfer_us: the clock at the first transfer (~0: none). */
     uint64_t clock_us;
-    unsigned delay_mode;
+    unsigned delay_mode; /* 1: a long wait returns 400 us early */
     uint64_t first_xfer_us;
     struct { uint8_t w; uint8_t amp, reg; uint32_t v; uint64_t t_us; } log[LOG_N];
 };
@@ -110,7 +110,8 @@ static void BDelay(void *ctx, uint32_t us)
     struct bus *b = ctx;
     b->delays++;
     b->delay_us_total += us;
-    b->clock_us += b->delay_mode == 0 ? us : b->delay_mode == 1 ? (us + 1u) / 2u : 0u;
+    /* mode 1: a timer wait that returns up to 400 us early (KeDelayExecutionThread granularity) */
+    b->clock_us += b->delay_mode == 0 ? us : b->delay_mode == 1 ? (us > 400u ? us - 400u : us) : 0u;
 }
 
 static uint64_t BNow(void *ctx)
