@@ -56,6 +56,13 @@
       "sys_sha256": "c1777ab4b547f8fd08100cd2d8af9bd4c87ebd32274266d1e072a046906206b7",
       "handoff": ".local/handoff/night-20261117/drv-audio-pkg-8d360d0a",
       "build_properties": "AaSpeakerProtection=true (stage floor, no L7 probe)"
+    },
+    "0.1.12.16": {
+      "commit": "5ec16218313d93622d8f7f31311ec4ba7fc77efa",
+      "source_hash": "0c15b6aa2245109b91e313f1b8962c492b5cb00af4f0984bada9e9021856da83",
+      "sys_sha256": "ddd88e19148aa4c9153af24d61896762ec80a7bbe2f9bb45dfa28d0d342f7ebc",
+      "handoff": ".local/handoff/night-20261117/drv-audio-pkg-5ec16218",
+      "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
     }
   }
 }
