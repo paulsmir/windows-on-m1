@@ -77,11 +77,20 @@ static PAISP_DEVICE PinDevice(PKSPIN Pin)
 static NTSTATUS PinCreate(PKSPIN Pin, PIRP Irp)
 {
     PAISP_DEVICE dev = PinDevice(Pin);
+    NTSTATUS status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(Irp);
+    /* Review P8: KS serializes pin creation per filter instance (the filter
+     * control mutex), but every open of the filter interface is a separate
+     * filter instance, so two pins of this one device can be created
+     * concurrently.  dev->Pin is device state: StateLock (order KS control
+     * mutex -> StateLock, as PinSetDeviceState). */
+    AispStateLock(dev);
     if (dev->Pin != NULL)
-        return STATUS_DEVICE_BUSY;
-    dev->Pin = Pin;
-    return STATUS_SUCCESS;
+        status = STATUS_DEVICE_BUSY;
+    else
+        dev->Pin = Pin;
+    AispStateUnlock(dev);
+    return status;
 }
 
 static NTSTATUS PinClose(PKSPIN Pin, PIRP Irp)
@@ -150,6 +159,10 @@ static NTSTATUS PinSetDataFormat(PKSPIN Pin, PKSDATAFORMAT OldFormat, PKSMULTIPL
 static NTSTATUS PinProcess(PKSPIN Pin)
 {
     PAISP_DEVICE dev = PinDevice(Pin);
+    /* Review P3: after a DART-fault teardown the pin reports a device error
+     * instead of waiting for frames that will not come. */
+    if (InterlockedCompareExchange(&dev->DeviceFault, 0, 0) != 0)
+        return STATUS_DEVICE_HARDWARE_ERROR;
     PKSSTREAM_POINTER sp = KsPinGetLeadingEdgeStreamPointer(Pin, KSSTREAM_POINTER_STATE_LOCKED);
     if (sp == NULL)
         return STATUS_SUCCESS;

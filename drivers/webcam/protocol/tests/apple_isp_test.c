@@ -1876,6 +1876,116 @@ static void test_stream_teardown(void)
     }
 }
 
+/* Session sequencer (privacy review P1/P2/P3/P6): the Windows layer's power-up,
+ * stream start and stop are this sequence with its steps as callbacks.
+ * Failure injection at every step: nothing stays powered, a booted firmware is
+ * always shut down, a channel that may have been configured is always stopped
+ * and scrubbed first. */
+#define SS_TRACE_MAX 32
+struct ss_fake {
+    int fail_at; /* enum aisp_session_step that fails, -1 none */
+    char trace[SS_TRACE_MAX];
+    int n;
+};
+static void ss_rec(struct ss_fake *f, char c)
+{
+    if (f->n < SS_TRACE_MAX - 1)
+        f->trace[f->n++] = c;
+    f->trace[f->n] = 0;
+}
+static int ss_step(void *ctx, enum aisp_session_step s)
+{
+    struct ss_fake *f = ctx;
+    static const char code[] = "PNBFCHSU"; /* parent, power_oN, svc Boot, Firmware boot, Configure,
+                                              Hold, ch_Start, sUbmit frames */
+    ss_rec(f, code[s]);
+    return (int)s == f->fail_at ? AISP_E_STATE : AISP_OK;
+}
+static void ss_off(void *ctx) { ss_rec(ctx, 'o'); }
+static void ss_shut(void *ctx) { ss_rec(ctx, 'x'); }
+static void ss_stopch(void *ctx) { ss_rec(ctx, 'c'); }
+static void ss_scrub(void *ctx) { ss_rec(ctx, 'z'); }
+
+static void ss_run(int fail_at, bool hold_only, int which, struct ss_fake *f, int *rc)
+{
+    memset(f, 0, sizeof(*f));
+    f->fail_at = fail_at;
+    const struct aisp_session_ops o = {ss_step, ss_off, ss_shut, ss_stopch, ss_scrub, f};
+    if (which == 0)
+        *rc = aisp_session_power_up(&o);
+    else if (which == 1)
+        *rc = aisp_session_start(&o, hold_only);
+    else {
+        aisp_session_stop(&o);
+        *rc = AISP_OK;
+    }
+}
+
+static void test_session_sequencer(void)
+{
+    struct ss_fake f;
+    int rc;
+    /* Power-up, success and each failure (P2). */
+    ss_run(-1, false, 0, &f, &rc);
+    CHECK(rc == AISP_OK && !strcmp(f.trace, "PNBF"));
+    ss_run(AISP_SS_PARENT, false, 0, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "P"));          /* nothing powered */
+    ss_run(AISP_SS_POWER_ON, false, 0, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNo"));        /* partial power-on undone */
+    ss_run(AISP_SS_SVC_BOOT, false, 0, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBo"));       /* P2: domains off */
+    ss_run(AISP_SS_FW_BOOT, false, 0, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBFx"));      /* full shutdown */
+
+    /* Stream start: success, then each failure (P1). */
+    ss_run(-1, false, 1, &f, &rc);
+    CHECK(rc == AISP_OK && !strcmp(f.trace, "PNBFCSU"));
+    ss_run(AISP_SS_CONFIGURE, false, 1, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBFCczx"));
+    ss_run(AISP_SS_CH_START, false, 1, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBFCSczx"));
+    ss_run(AISP_SS_SUBMIT_FRAMES, false, 1, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBFCSUczx")); /* P1: post-ack failure ends OFF */
+    ss_run(AISP_SS_SVC_BOOT, false, 1, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBo"));
+    /* S2a: hold, never CH_START, always torn down and refused. */
+    ss_run(-1, true, 1, &f, &rc);
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBFCHczx") && !strchr(f.trace, 'S'));
+
+    /* Exhaustive: every failing step, both modes - the trace never ends
+     * powered (last call o or x unless success), x/o exactly once, c and z
+     * exactly when the firmware booted, z before x, no S in hold mode. */
+    for (int hold = 0; hold < 2; hold++)
+        for (int k = -1; k <= AISP_SS_SUBMIT_FRAMES; k++) {
+            ss_run(k, hold != 0, 1, &f, &rc);
+            const char *t = f.trace;
+            size_t len = strlen(t);
+            bool booted = strchr(t, 'F') && k != AISP_SS_FW_BOOT;
+            int offs = 0;
+            for (const char *q = t; *q; q++)
+                offs += (*q == 'o' || *q == 'x');
+            if (rc == AISP_OK) {
+                CHECK(!hold && offs == 0 && t[len - 1] == 'U');
+                continue;
+            }
+            if (k == AISP_SS_PARENT) { /* refused before any power-on */
+                CHECK(!strcmp(t, "P"));
+                continue;
+            }
+            CHECK(offs == 1 && (t[len - 1] == 'o' || t[len - 1] == 'x'));
+            CHECK((strchr(t, 'c') != NULL) == booted && (strchr(t, 'z') != NULL) == booted);
+            if (booted)
+                CHECK(strchr(t, 'z') < strchr(t, 'x') && strchr(t, 'c') < strchr(t, 'z'));
+            if (hold)
+                CHECK(!strchr(t, 'S') && !strchr(t, 'U'));
+        }
+
+    /* Stop (pin stop, D3, DART fault): stop channel, scrub, shut down. */
+    ss_run(-1, false, 2, &f, &rc);
+    CHECK(!strcmp(f.trace, "czx"));
+    CHECK(aisp_session_power_up(NULL) == AISP_E_ARG && aisp_session_start(NULL, false) == AISP_E_ARG);
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1907,6 +2017,7 @@ int main(void)
     test_measured_j313_segments();
     test_dart_errors();
     test_stream_teardown();
+    test_session_sequencer();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

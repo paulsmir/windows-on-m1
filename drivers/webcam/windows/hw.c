@@ -638,41 +638,13 @@ static VOID DiagExtra(void *Ctx)
 }
 #endif
 
-NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
+/* Session step FW_BOOT: everything after the service model entered RUN.
+ * Any failure returns; the core sequencer then runs AispHwShutdown. */
+static NTSTATUS FwBootSession(PAISP_DEVICE Dev)
 {
     NTSTATUS status;
     struct aisp_cmd *plan = Dev->Scratch->BootPlan;
     uint32_t n;
-
-    /* Parent domains (ps_rmx, ps_isp_sys) are raised by Mu _PS0 before D0. */
-    {
-        UCHAR phase = SvcPhase(Dev);
-        if (phase == AISP_SVC_WEDGED)
-            return STATUS_DEVICE_HARDWARE_ERROR; /* DMA leaked after a drain timeout: never boot again */
-        if (phase != AISP_SVC_OFF)
-            return STATUS_INVALID_DEVICE_STATE;
-    }
-#if AISP_DIAG
-    Dev->DiagBootStart = KeQueryInterruptTime();
-#endif
-    /* Every power-up: ps_isp_sys must be on (Mu _PS0 leaves it off when the
-     * fabric is off) before the first ISP-domain access, the DAPF write
-     * (cross-review F3).  Nothing is powered yet, so nothing to undo. */
-    if (!NT_SUCCESS(AispParentPowered(Dev))) {
-        Dev->ParentPowerRefusals++;
-        return STATUS_DEVICE_POWER_FAILURE;
-    }
-    if (aisp_power_on(&Dev->Ops) != AISP_OK)
-        return STATUS_DEVICE_POWER_FAILURE;
-    {
-        KIRQL irql;
-        KeAcquireSpinLock(&Dev->SvcLock, &irql);
-        int rc = aisp_svc_boot(&Dev->Svc); /* OFF -> RUN; every failure below goes through shutdown */
-        KeReleaseSpinLock(&Dev->SvcLock, irql);
-        if (rc != AISP_OK)
-            return STATUS_INVALID_DEVICE_STATE;
-        InterlockedExchange(&Dev->Halting, 0);
-    }
     status = DapfProgram(Dev);
     if (!NT_SUCCESS(status))
         goto fail;
@@ -719,8 +691,80 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     if (NT_SUCCESS(status))
         return STATUS_SUCCESS;
 fail:
-    AispHwShutdown(Dev);
-    return status;
+    return status; /* the sequencer shuts down (aisp_session_power_up) */
+}
+
+static VOID SsPowerOff(void *Ctx)
+{
+    PAISP_DEVICE Dev = Ctx;
+    aisp_power_off(&Dev->Ops); /* nothing booted: the domains only */
+}
+
+static VOID SsShutdown(void *Ctx)
+{
+    AispHwShutdown((PAISP_DEVICE)Ctx);
+}
+
+/* CH_STOP + BUFFER_RETURN (Asahi stop_capture / detect: accepted on a channel
+ * that never started, EXP2740), stream back to IDLE. */
+static VOID SsStopChannel(void *Ctx)
+{
+    PAISP_DEVICE Dev = Ctx;
+    struct aisp_cmd stop[2];
+    uint32_t n;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    if (Dev->Stream == AISP_STREAM_STREAMING || Dev->Stream == AISP_STREAM_CONFIGURED)
+        (void)aisp_stream_next(Dev->Stream, AISP_EV_STOP, &Dev->Stream);
+    Dev->ReadyFrame = -1;
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    if (Dev->Boot.phase == AISP_PHASE_READY && aisp_plan_capture_stop(0, stop, 2, &n) == AISP_OK)
+        (void)SendPlan(Dev, stop, n);
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    (void)aisp_stream_teardown_done(Dev->Stream, &Dev->Stream);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+}
+
+/* Review P6: no host copy of a frame outlives its stream. */
+static VOID SsScrub(void *Ctx)
+{
+    PAISP_DEVICE Dev = Ctx;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    Dev->ReadyFrame = -1;
+    for (ULONG i = 0; i < 2; i++)
+        if (Dev->Staging[i] != NULL)
+            RtlZeroMemory(Dev->Staging[i], Dev->StagingBytes);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+}
+
+static int SsStep(void *Ctx, enum aisp_session_step Step);
+
+static const struct aisp_session_ops *SsOps(PAISP_DEVICE Dev)
+{
+    Dev->SsOps.step = SsStep;
+    Dev->SsOps.power_off = SsPowerOff;
+    Dev->SsOps.shutdown = SsShutdown;
+    Dev->SsOps.stop_channel = SsStopChannel;
+    Dev->SsOps.scrub = SsScrub;
+    Dev->SsOps.ctx = Dev;
+    return &Dev->SsOps;
+}
+
+static NTSTATUS SsResult(PAISP_DEVICE Dev, int Rc)
+{
+    if (Rc == AISP_OK)
+        return STATUS_SUCCESS;
+    return NT_SUCCESS(Dev->SsStatus) ? STATUS_UNSUCCESSFUL : Dev->SsStatus;
+}
+
+/* Every power-up goes through the core sequencer: a failure after power-on
+ * powers off, a failure after the service model entered RUN shuts down
+ * (review P2; test_session_sequencer). */
+NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
+{
+    Dev->SsStatus = STATUS_SUCCESS;
+    return SsResult(Dev, aisp_session_power_up(SsOps(Dev)));
 }
 
 static BOOLEAN SyncNop(PVOID Context)
@@ -766,6 +810,15 @@ static BOOLEAN HwQuiesce(PAISP_DEVICE Dev)
     return FALSE;
 }
 
+/* Review P6: the firmware-written NV12 pages keep no pixels after a stream.
+ * Only after the ASC is halted (CONTROL = 0). */
+static VOID ScrubFrameDma(PAISP_DEVICE Dev)
+{
+    for (ULONG f = 0; f < AISP_RING_FRAMES; f++)
+        if (Dev->Frame[f].Va != NULL && Dev->FrameBytes != 0)
+            RtlZeroMemory(Dev->Frame[f].Va, Dev->FrameBytes);
+}
+
 VOID AispHwShutdown(PAISP_DEVICE Dev)
 {
     if (SvcPhase(Dev) != AISP_SVC_RUN)
@@ -776,6 +829,7 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
          * firmware, no sensor stream) and leak.  AispStop/AispRemove follow
          * the same WEDGED phase (no unmap, context leaked if still live). */
         Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
+        ScrubFrameDma(Dev); /* ASC halted: no DMA writes any more */
         Dev->QuiesceTimeouts++;
         return;
     }
@@ -792,6 +846,7 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
      * reachable: it sits in ps_isp_sys, which Mu owns. */
     Dev->Ops.write32(Dev, Dev->Soc->reg.mbox_irq_enable, 0);
     Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
+    ScrubFrameDma(Dev); /* review P6: ASC halted, frame pages zeroed before they go back */
     for (ULONG i = 0; i < AISP_MAX_L2; i++)
         if (Dev->L2Va[i] != NULL)
             RtlZeroMemory(Dev->L2Va[i], AISP_PAGE);
@@ -842,6 +897,7 @@ static VOID LoadSetfile(PAISP_DEVICE Dev)
     HANDLE h;
     uint32_t size;
     Dev->SetfileSize = 0;
+    Dev->SetfileState = AISP_SETFILE_ABSENT;
     if (Dev->DataVa == NULL || Dev->SensorTable == NULL || Dev->SensorTable->setfile_name == NULL)
         return;
     if (!NT_SUCCESS(RtlStringCbPrintfW(path, sizeof(path), L"%ws%hs", AISP_SETFILE_DIR,
@@ -852,9 +908,15 @@ static VOID LoadSetfile(PAISP_DEVICE Dev)
     if (!NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
                                  FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0)))
         return;
-    if (NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &iosb, Dev->DataVa, AISP_DATA_SURFACE_SIZE, NULL, NULL)) &&
-        aisp_setfile_check(Dev->SensorTable, Dev->DataVa, iosb.Information, &size) == AISP_OK)
+    if (!NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &iosb, Dev->DataVa, AISP_DATA_SURFACE_SIZE, NULL, NULL)))
+        Dev->SetfileState = AISP_SETFILE_READ_ERR;
+    else if (aisp_setfile_check(Dev->SensorTable, Dev->DataVa, iosb.Information, &size) == AISP_OK) {
         Dev->SetfileSize = size;
+        Dev->SetfileState = AISP_SETFILE_LOADED;
+    } else {
+        Dev->SetfileState = AISP_SETFILE_MALFORMED; /* stream uncalibrated (review P7) */
+        RtlZeroMemory(Dev->DataVa, AISP_DATA_SURFACE_SIZE);
+    }
     ZwClose(h);
 }
 
@@ -933,9 +995,14 @@ VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
          * staged frame is dropped); the next pin stop tears the channel down. */
         KIRQL irql;
         KeAcquireSpinLock(&Dev->StreamLock, &irql);
-        (void)aisp_stream_next(Dev->Stream, AISP_EV_FAULT, &Dev->Stream);
+        BOOLEAN streaming = aisp_stream_needs_teardown(Dev->Stream);
+        if (streaming)
+            (void)aisp_stream_next(Dev->Stream, AISP_EV_FAULT, &Dev->Stream);
         Dev->ReadyFrame = -1;
         KeReleaseSpinLock(&Dev->StreamLock, irql);
+        /* P3: tear the channel down without waiting for the client. */
+        if (streaming && InterlockedCompareExchange(&Dev->FaultOutstanding, 1, 0) == 0)
+            IoQueueWorkItem(Dev->FaultWork, AispFaultWork, DelayedWorkQueue, Dev);
         return;
     }
     AispHwServiceRings(Dev);
@@ -1089,14 +1156,146 @@ VOID AispServiceWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     KeReleaseSpinLock(&Dev->SvcLock, irql);
 }
 
-NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
+/* Session step CONFIGURE: DMA surfaces, optional setfile, the capture plan,
+ * CONFIGURED, metadata buffers (frames wait for STREAMING). */
+static NTSTATUS StreamConfigure(PAISP_DEVICE Dev)
 {
     struct aisp_stream_cfg cfg = {0};
-    struct aisp_cmd *plan = Dev->Scratch->StreamPlan, *start = &Dev->Scratch->StreamStart;
+    struct aisp_cmd *plan = Dev->Scratch->StreamPlan;
     uint32_t n;
-    NTSTATUS status;
     KIRQL irql;
+    NTSTATUS status = AllocSurface(Dev, AISP_DATA_SURFACE_SIZE, &Dev->DataIova, &Dev->DataVa);
+    for (ULONG m = 0; NT_SUCCESS(status) && m < AISP_MAX_BUFFERS; m++)
+        status = AllocSurface(Dev, Dev->Soc->meta_size, &Dev->Meta[m].Iova, &Dev->Meta[m].Va);
+    for (ULONG f = 0; NT_SUCCESS(status) && f < AISP_RING_FRAMES; f++)
+        status = AllocSurface(Dev, Dev->FrameBytes, &Dev->Frame[f].Iova, &Dev->Frame[f].Va);
+    if (!NT_SUCCESS(status))
+        return status;
+    LoadSetfile(Dev);
 
+    cfg.chan = 0;
+    cfg.temporal_filter = Dev->Machine.temporal_filter;
+    cfg.soc = Dev->Soc;
+    cfg.preset = Dev->Preset;
+    cfg.fps_max_q8 = AISP_FPS_MAX_Q8;
+    cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
+    cfg.fw = Dev->Machine.fw;
+    cfg.setfile_iova = Dev->SetfileSize ? Dev->DataIova : 0;
+    cfg.setfile_size = Dev->SetfileSize;
+    if (aisp_plan_capture(&cfg, plan, AISP_PLAN_MAX, &n) != AISP_OK)
+        return STATUS_INVALID_PARAMETER;
+    status = SendPlan(Dev, plan, n);
+    if (!NT_SUCCESS(status))
+        return status;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    (void)aisp_stream_next(Dev->Stream, AISP_EV_CONFIGURE, &Dev->Stream);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    return SubmitBuffers(Dev); /* metadata only: frames wait for STREAMING */
+}
+
+/* Session step CH_START.  The S2a build (AISP_NO_CH_START) cannot build it. */
+static NTSTATUS StreamChStart(PAISP_DEVICE Dev)
+{
+#if AISP_NO_CH_START
+    UNREFERENCED_PARAMETER(Dev);
+    return STATUS_ACCESS_DENIED;
+#else
+    struct aisp_cmd *start = &Dev->Scratch->StreamStart;
+    KIRQL irql;
+    aisp_cmd_ch_start(0, start);
+    NTSTATUS status = AispHwSendCommand(Dev, start); /* core privacy gate inside */
+    if (!NT_SUCCESS(status))
+        return status;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    (void)aisp_stream_next(Dev->Stream, AISP_EV_CH_START_ACK, &Dev->Stream);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    return STATUS_SUCCESS;
+#endif
+}
+
+/* Session step HOLD (S2a): CONFIGURED for AISP_S2A_HOLD_MS while interrupts
+ * serve SHAREDMALLOC/TERMINAL; the sequencer then refuses and tears down. */
+static NTSTATUS StreamHold(PAISP_DEVICE Dev)
+{
+    for (ULONG ms = 0; ms < AISP_S2A_HOLD_MS; ms += 100) {
+        LARGE_INTEGER t;
+        t.QuadPart = -1000000; /* 100 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+    Dev->S2aHeld++;
+    return STATUS_SUCCESS;
+}
+
+static int SsStep(void *Ctx, enum aisp_session_step Step)
+{
+    PAISP_DEVICE Dev = Ctx;
+    NTSTATUS status = STATUS_SUCCESS;
+    switch (Step) {
+    case AISP_SS_PARENT: {
+        UCHAR phase = SvcPhase(Dev);
+        if (phase == AISP_SVC_WEDGED)
+            status = STATUS_DEVICE_HARDWARE_ERROR; /* DMA leaked after a drain timeout: never boot again */
+        else if (phase != AISP_SVC_OFF)
+            status = STATUS_INVALID_DEVICE_STATE;
+        /* Every power-up: ps_isp_sys must be on (Mu _PS0 leaves it off when
+         * the fabric is off) before the first ISP-domain access (F3). */
+        else if (!NT_SUCCESS(AispParentPowered(Dev))) {
+            Dev->ParentPowerRefusals++;
+            status = STATUS_DEVICE_POWER_FAILURE;
+        }
+#if AISP_DIAG
+        Dev->DiagBootStart = KeQueryInterruptTime();
+#endif
+        break;
+    }
+    case AISP_SS_POWER_ON:
+        if (aisp_power_on(&Dev->Ops) != AISP_OK)
+            status = STATUS_DEVICE_POWER_FAILURE;
+        break;
+    case AISP_SS_SVC_BOOT: {
+        KIRQL irql;
+        KeAcquireSpinLock(&Dev->SvcLock, &irql);
+        int rc = aisp_svc_boot(&Dev->Svc); /* OFF -> RUN */
+        KeReleaseSpinLock(&Dev->SvcLock, irql);
+        if (rc != AISP_OK)
+            status = STATUS_INVALID_DEVICE_STATE;
+        else
+            InterlockedExchange(&Dev->Halting, 0);
+        break;
+    }
+    case AISP_SS_FW_BOOT:
+        status = FwBootSession(Dev);
+        break;
+    case AISP_SS_CONFIGURE:
+        status = StreamConfigure(Dev);
+        break;
+    case AISP_SS_HOLD:
+        status = StreamHold(Dev);
+        Dev->SsStatus = STATUS_DEVICE_NOT_READY; /* a hold never becomes a stream */
+        break;
+    case AISP_SS_CH_START:
+        status = StreamChStart(Dev);
+        break;
+    case AISP_SS_SUBMIT_FRAMES:
+        status = SubmitBuffers(Dev);
+        break;
+    default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    if (!NT_SUCCESS(status)) {
+        Dev->SsStatus = status;
+        return AISP_E_STATE;
+    }
+    return AISP_OK;
+}
+
+/* PASSIVE, StateLock held.  Staging is allocated before anything is
+ * powered; then the core sequencer: power-up, CONFIGURE, CH_START (or the S2a
+ * HOLD), frames.  Every failure after the firmware booted ends with
+ * CH_STOP + BUFFER_RETURN, scrub and shutdown (review P1). */
+NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
+{
     if (Dev->Preset == NULL || Dev->SensorTable == NULL)
         return STATUS_INVALID_DEVICE_STATE; /* SetDataFormat chooses the preset */
     Dev->LumaBytes = aisp_nv12_luma_size(Dev->Preset->out_w, Dev->Preset->out_h);
@@ -1112,89 +1311,22 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
     Dev->StagingBytes = Dev->FrameBytes;
+    InterlockedExchange(&Dev->DeviceFault, 0);
+    Dev->SsStatus = STATUS_SUCCESS;
     /* Asahi boots the firmware for every stream (apple_isp_start_camera). */
-    status = AispHwPowerUpAndBoot(Dev);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AllocSurface(Dev, AISP_DATA_SURFACE_SIZE, &Dev->DataIova, &Dev->DataVa);
-    for (ULONG m = 0; NT_SUCCESS(status) && m < AISP_MAX_BUFFERS; m++)
-        status = AllocSurface(Dev, Dev->Soc->meta_size, &Dev->Meta[m].Iova, &Dev->Meta[m].Va);
-    for (ULONG f = 0; NT_SUCCESS(status) && f < AISP_RING_FRAMES; f++)
-        status = AllocSurface(Dev, Dev->FrameBytes, &Dev->Frame[f].Iova, &Dev->Frame[f].Va);
-    if (!NT_SUCCESS(status))
-        goto fail;
-    LoadSetfile(Dev);
-
-    cfg.chan = 0;
-    cfg.temporal_filter = Dev->Machine.temporal_filter;
-    cfg.soc = Dev->Soc;
-    cfg.preset = Dev->Preset;
-    cfg.fps_max_q8 = AISP_FPS_MAX_Q8;
-    cfg.fps_min_q8 = AISP_FPS_MIN_Q8;
-    cfg.fw = Dev->Machine.fw;
-    cfg.setfile_iova = Dev->SetfileSize ? Dev->DataIova : 0;
-    cfg.setfile_size = Dev->SetfileSize;
-    if (aisp_plan_capture(&cfg, plan, AISP_PLAN_MAX, &n) != AISP_OK) {
-        status = STATUS_INVALID_PARAMETER;
-        goto fail;
-    }
-    status = SendPlan(Dev, plan, n);
-    if (!NT_SUCCESS(status))
-        goto fail;
-    KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    (void)aisp_stream_next(Dev->Stream, AISP_EV_CONFIGURE, &Dev->Stream);
-    KeReleaseSpinLock(&Dev->StreamLock, irql);
-    status = SubmitBuffers(Dev); /* metadata only: frames wait for STREAMING */
-    if (!NT_SUCCESS(status))
-        goto fail;
-#if AISP_NO_CH_START
-    /* S2a: hold CONFIGURED (interrupt -> DPC -> work item serve SHAREDMALLOC
-     * and TERMINAL), then refuse the start.  No CH_START is ever built. */
-    UNREFERENCED_PARAMETER(start);
-    for (ULONG ms = 0; ms < AISP_S2A_HOLD_MS; ms += 100) {
-        LARGE_INTEGER t;
-        t.QuadPart = -1000000; /* 100 ms */
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
-    }
-    Dev->S2aHeld++;
-    status = STATUS_DEVICE_NOT_READY;
-    goto fail;
-#else
-    aisp_cmd_ch_start(0, start);
-    status = AispHwSendCommand(Dev, start);
-    if (!NT_SUCCESS(status))
-        goto fail;
-    KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    (void)aisp_stream_next(Dev->Stream, AISP_EV_CH_START_ACK, &Dev->Stream);
-    KeReleaseSpinLock(&Dev->StreamLock, irql);
-    return SubmitBuffers(Dev);
-#endif
-fail:
-    AispHwStopStream(Dev);
-    AispHwShutdown(Dev);
-    return status;
+    return SsResult(Dev, aisp_session_start(SsOps(Dev), AISP_NO_CH_START != 0));
 }
 
+/* PASSIVE, StateLock held: pin stop, D3, PnP stop, DART fault (P3).  Every
+ * state that may hold a configured or running channel gets CH_STOP +
+ * BUFFER_RETURN, scrub and shutdown (core aisp_session_stop). */
 VOID AispHwStopStream(PAISP_DEVICE Dev)
 {
-    struct aisp_cmd stop[2];
-    uint32_t n;
     KIRQL irql;
-    /* Core aisp_stream_needs_teardown: CONFIGURED, STREAMING, STOPPING and
-     * FAULT (a DART fault mid-stream) all get CH_STOP + BUFFER_RETURN and the
-     * shutdown; delivery stops first (STOP/FAULT never deliver). */
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
     BOOLEAN active = aisp_stream_needs_teardown(Dev->Stream);
-    if (Dev->Stream == AISP_STREAM_STREAMING || Dev->Stream == AISP_STREAM_CONFIGURED)
-        (void)aisp_stream_next(Dev->Stream, AISP_EV_STOP, &Dev->Stream);
-    Dev->ReadyFrame = -1;
+    Dev->ReadyFrame = -1; /* nothing more leaves the driver */
     KeReleaseSpinLock(&Dev->StreamLock, irql);
-    if (!active)
-        return;
-    if (aisp_plan_capture_stop(0, stop, 2, &n) == AISP_OK)
-        (void)SendPlan(Dev, stop, n);
-    KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    (void)aisp_stream_teardown_done(Dev->Stream, &Dev->Stream);
-    KeReleaseSpinLock(&Dev->StreamLock, irql);
-    AispHwShutdown(Dev); /* suspend + power down (Asahi apple_isp_stop_camera) */
+    if (active)
+        aisp_session_stop(SsOps(Dev));
 }

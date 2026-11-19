@@ -768,6 +768,38 @@ bool aisp_stream_may_deliver(enum aisp_stream_state s);
  * caller then sends CH_STOP + BUFFER_RETURN and shuts the firmware down.
  * aisp_stream_teardown_done walks the accepted events back to IDLE. */
 bool aisp_stream_needs_teardown(enum aisp_stream_state s);
+
+/* Session sequencer (aisp_session.c): the order of power-up, stream start and
+ * stop, with the platform's work as callbacks, so the "nothing stays powered,
+ * nothing keeps streaming" rule is host-tested (privacy review P1/P2/P3/P6).
+ *  - power_up: PARENT, POWER_ON, SVC_BOOT, FW_BOOT.  A failure in PARENT
+ *    leaves nothing powered; in POWER_ON or SVC_BOOT -> power_off; in
+ *    FW_BOOT (svc running) -> shutdown.
+ *  - start: power_up, CONFIGURE, then HOLD (S2a: always refused afterwards)
+ *    or CH_START, SUBMIT_FRAMES.  Any failure after the firmware booted ->
+ *    stop_channel, scrub, shutdown.
+ *  - stop: stop_channel, scrub, shutdown. */
+enum aisp_session_step {
+    AISP_SS_PARENT = 0,
+    AISP_SS_POWER_ON,
+    AISP_SS_SVC_BOOT,
+    AISP_SS_FW_BOOT,
+    AISP_SS_CONFIGURE,
+    AISP_SS_HOLD,
+    AISP_SS_CH_START,
+    AISP_SS_SUBMIT_FRAMES,
+};
+struct aisp_session_ops {
+    int (*step)(void *ctx, enum aisp_session_step s);
+    void (*power_off)(void *ctx);    /* ISP-local domains off; nothing booted */
+    void (*shutdown)(void *ctx);     /* quiesce, SUSPEND, ASC halt, DART clear, scrub DMA, power off */
+    void (*stop_channel)(void *ctx); /* CH_STOP + BUFFER_RETURN, stream back to IDLE */
+    void (*scrub)(void *ctx);        /* zero every host copy of frame data */
+    void *ctx;
+};
+int aisp_session_power_up(const struct aisp_session_ops *o);
+int aisp_session_start(const struct aisp_session_ops *o, bool hold_only);
+void aisp_session_stop(const struct aisp_session_ops *o);
 int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next);
 
 /* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,

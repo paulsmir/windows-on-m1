@@ -76,7 +76,7 @@ operator for anything, check Windows SSH and the proxy/vUART endpoints
   the boot-args kick; channel table inside the IPC region with
   TERMINAL/IO/DEBUG/BUF_H2T/BUF_T2H/SHAREDMALLOC/IO_T2H; GPIO3 cleared;
   command processor starts (5 commands acknowledged); CONFIG_GET reports one
-  channel; CH_INFO_GET reports sensor `0x248` and a module serial; the
+  channel; CH_INFO_GET reports sensor `0x248` (serial: read yes/no and length only); the
   SUSPEND handshake answers on GPIO0; shutdown leaves `ps_isp_set*` = 0;
   **camera LED stays off the whole time** (no CH_START is ever sent).
 - Single variable: the AppleIsp package (stage 0 → stage 1).

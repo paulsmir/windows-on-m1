@@ -137,7 +137,7 @@ E4 (on while streaming, off after).
 - Single variable: package stage 0 → stage 1 (`f785d7c9…`), replaced in the
   CAM-E1 guest. Images unchanged.
 - Expected receipt: `AispStep=detect-ok`, `AispStage=1`, `AispRevision=0xb0090`,
-  `AispChanCount=7`, `AispSensorVersion=0x248`, `AispSensorSerial`≠0,
+  `AispChanCount=7`, `AispSensorVersion=0x248`, `AispSensorSerialRead`=1 (the serial itself is never recorded),
   `AispFirmwareBoots=1`, `AispLastCmdOpcode=0` (no command timed out or
   was refused; a refused CH_START would show `0x100` with
   `STATUS_ACCESS_DENIED`, which stage 1 must never produce). The device stays Started.

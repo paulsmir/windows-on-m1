@@ -61,6 +61,12 @@
 #define AISP_NO_CH_START 0
 #endif
 #define AISP_S2A_HOLD_MS 2000u
+/* Receipt AispSetfileState (privacy review P7): the stream is uncalibrated in
+ * every state except LOADED. */
+#define AISP_SETFILE_ABSENT    0u
+#define AISP_SETFILE_LOADED    1u
+#define AISP_SETFILE_MALFORMED 2u /* present but refused by aisp_setfile_check */
+#define AISP_SETFILE_READ_ERR  3u
 #if AISP_DIAG
 #define AISP_DIAG_DAPF_SLOTS 2u                /* entries 0 (fw __TEXT) and 1 (remap window) */
 #define AISP_DIAG_DAPF_WORDS 6u                /* +0x00 r0, +0x04 r4, +0x08/0x0c start, +0x10/0x14 end */
@@ -166,6 +172,13 @@ typedef struct _AISP_DEVICE {
     KMUTEX StateLock;         /* serializes start/stop/power/PnP paths (PASSIVE) */
     PIO_WORKITEM ResumeWork;  /* D0 restart off the power IRP (second review R2) */
     LONG ResumeOutstanding;
+    PIO_WORKITEM FaultWork;   /* DART fault -> teardown at PASSIVE (privacy review P3) */
+    LONG FaultOutstanding;
+    volatile LONG DeviceFault; /* the stream ended on a device fault: the pin reports an error */
+    ULONG FaultTeardowns;     /* receipt */
+    struct aisp_session_ops SsOps; /* core sequencer callbacks (hw.c SsOps) */
+    NTSTATUS SsStatus;        /* status of the step that failed in the last sequence */
+    ULONG SetfileState;       /* receipt: AISP_SETFILE_* */
     BOOLEAN InD0;             /* StateLock: last SetPower target was D0 */
     ULONG QuiesceTimeouts;    /* receipt */
     PUCHAR Staging[2];        /* frame copies taken before the buffer is returned */
@@ -243,6 +256,7 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
 NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
 VOID AispHwSetRegsLive(PAISP_DEVICE Dev, BOOLEAN Live);
+IO_WORKITEM_ROUTINE AispFaultWork;
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);
 VOID AispHwStopStream(PAISP_DEVICE Dev);

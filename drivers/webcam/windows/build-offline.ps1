@@ -3,7 +3,7 @@ param(
     [ValidateRange(0,2)][int]$Stage = 0,
     [ValidateRange(0,1)][int]$Diag = 0,
     [ValidateRange(0,1)][int]$Irq = 0,
-    [ValidateRange(0,1)][int]$NoStart = 0,
+    [ValidateRange(0,1)][int]$NoStart = 1,  # privacy review P4: start-capable only with -NoStart 0
     [string]$WdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
 )
 # Builds AppleIsp.sys for one stage with the pinned WDK.  Never signs,
@@ -29,7 +29,7 @@ $wdkProperty = '/p:WDKContentRoot=' + $WdkRoot.Replace('\','/').TrimEnd('/') + '
 if ($LASTEXITCODE -ne 0) { throw "ARM64 WDK build failed: $LASTEXITCODE" }
 $name = if ($Diag -ne 0) { "stage$Stage-diag" } else { "stage$Stage" }
 if ($Irq -ne 0) { $name = "$name-irq" }
-if ($NoStart -ne 0) { $name = "$name-nostart" }
+if ($NoStart -ne 0 -and $Stage -eq 2) { $name = "$name-nostart" }
 $out = Join-Path $PSScriptRoot "out\$name\ARM64\Release"
 Get-ChildItem $out -Recurse -Include *.sys,*.inf,*.cat | Get-FileHash -Algorithm SHA256 |
     ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), $_.Path }

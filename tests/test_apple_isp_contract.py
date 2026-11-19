@@ -189,8 +189,11 @@ class AppleIspContract(unittest.TestCase):
         minor = re.search(r"#define AISP_MINOR (\d+)", rc)
         self.assertTrue(ts and minor)
         self.assertEqual(ts.group(1), minor.group(1))
-        for src in ("aisp_dapf.c", "aisp_diag_tables.c", "aisp_boot.c", "aisp_machine.c"):
-            self.assertIn(f"..\\protocol\\src\\{src}", proj)
+        # Every portable source except the Mu-only ICFG patcher links into the
+        # driver (a missing one fails only at the WDK link, as aisp_session.c did).
+        for src in sorted(p.name for p in (WEBCAM / "protocol/src").glob("*.c")):
+            if src != "aisp_icfg.c":
+                self.assertIn(f"..\\protocol\\src\\{src}", proj, src)
 
     @staticmethod
     def _preprocessor_branches(text, needle):
@@ -225,6 +228,46 @@ class AppleIspContract(unittest.TestCase):
         dpc = self._preprocessor_branches(isr, "KeInsertQueueDpc(")
         self.assertEqual(len(dpc), 1, dpc)
         self.assertIn(("#if AISP_STAGE >= 2", False), dpc[0])
+
+    def test_safe_build_is_the_default(self):
+        """Privacy review P4: a build that can start the sensor channel needs
+        the explicit flag; the default stage-2 build is AISP_NO_CH_START."""
+        proj = (WEBCAM / "windows/AppleIsp.vcxproj").read_text()
+        self.assertIn("<AppleIspNoStart Condition=\"'$(AppleIspNoStart)'==''\">1</AppleIspNoStart>", proj)
+        ps = (WEBCAM / "windows/build-offline.ps1").read_text()
+        self.assertRegex(ps, r"\[int\]\$NoStart = 1")
+
+    def test_receipts_carry_no_identifiers(self):
+        """Privacy review P5: no sensor serial (nor a hash of it) in the
+        receipt; physical addresses only in the diagnostic build."""
+        drv = (WEBCAM / "windows/driver.c").read_text()
+        self.assertNotIn('L"AispSensorSerial"', drv)
+        self.assertIn('L"AispSensorSerialRead"', drv)
+        self.assertIn('L"AispSensorSerialLength"', drv)
+        self.assertNotIn("module_sn[i]", drv)
+        for name in ("AispFwTextPhys", "AispFwDataPhys"):
+            sites = self._preprocessor_branches(drv, f'L"{name}"')
+            self.assertTrue(sites, name)
+            for st in sites:
+                self.assertIn(("#if AISP_DIAG", False), st, name)
+
+    def test_frame_copies_scrubbed_and_setfile_states(self):
+        """Privacy review P6/P7: staging is zeroed in the sequencer's scrub,
+        the DMA frame pages after the ASC halt on both shutdown paths; a
+        malformed setfile has its own receipt value."""
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        scrub = hw[hw.index("static VOID SsScrub("):]
+        scrub = scrub[: scrub.index("\n}\n")]
+        self.assertIn("RtlZeroMemory(Dev->Staging[i]", scrub)
+        shut = hw[hw.index("VOID AispHwShutdown(PAISP_DEVICE Dev)\n{"):]
+        shut = shut[: shut.index("\n}\n")]
+        self.assertEqual(shut.count("ScrubFrameDma(Dev);"), 2)
+        for halt in shut.split("ScrubFrameDma(Dev);")[:2]:
+            self.assertIn("reg.control, 0);", halt[-200:])
+        load = hw[hw.index("static VOID LoadSetfile("):]
+        load = load[: load.index("\n}\n")]
+        for state in ("AISP_SETFILE_ABSENT", "AISP_SETFILE_LOADED", "AISP_SETFILE_MALFORMED", "AISP_SETFILE_READ_ERR"):
+            self.assertIn(state, load)
 
     def test_stack_frame_bound_is_enforced(self):
         """Cross-review F2: ARM64 kernel stacks are 24 KiB.  The project must

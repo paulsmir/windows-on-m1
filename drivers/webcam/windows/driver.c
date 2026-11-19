@@ -172,7 +172,6 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
 {
     HANDLE key;
     UNICODE_STRING n;
-    WCHAR sn[24] = {0};
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !NT_SUCCESS(IoOpenDeviceRegistryKey(Dev->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
         return;
@@ -182,8 +181,6 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispStatus", (ULONG)Status);
     PutDword(key, L"AispSocId", Dev->Machine.soc_id);
     PutDword(key, L"AispOsFirmware", (ULONG)Dev->Machine.fw);
-    PutQword(key, L"AispFwTextPhys", Dev->Machine.seg[0].phys);
-    PutQword(key, L"AispFwDataPhys", Dev->Machine.seg[1].phys);
     PutDword(key, L"AispBootPhase", (ULONG)Dev->Boot.phase);
     PutDword(key, L"AispBootError", (ULONG)Dev->Boot.error);
     PutDword(key, L"AispRevision", Dev->Boot.revision);
@@ -195,10 +192,15 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispLastCmdStatus", (ULONG)Dev->LastCmdStatus);
     PutDword(key, L"AispChannels", Dev->Config.num_channels);
     PutDword(key, L"AispSensorVersion", Dev->Sensor.version);
-    for (ULONG i = 0; i < 20 && Dev->Sensor.module_sn[i]; i++)
-        sn[i] = (WCHAR)(UCHAR)Dev->Sensor.module_sn[i];
-    RtlInitUnicodeString(&n, L"AispSensorSerial");
-    (void)ZwSetValueKey(key, &n, 0, REG_SZ, sn, (ULONG)((wcslen(sn) + 1) * sizeof(WCHAR)));
+    /* Privacy review P5: never the serial or a hash of it (an identifier);
+     * only whether one was read and its length. */
+    {
+        ULONG len = 0;
+        while (len < sizeof(Dev->Sensor.module_sn) && Dev->Sensor.module_sn[len])
+            len++;
+        PutDword(key, L"AispSensorSerialRead", len != 0 ? 1u : 0u);
+        PutDword(key, L"AispSensorSerialLength", len);
+    }
     PutDword(key, L"AispFirmwareBoots", Dev->FirmwareBoots);
     PutDword(key, L"AispIspIrqs", (ULONG)Dev->IspIrqs);
     PutDword(key, L"AispIrqConnect", (ULONG)Dev->IrqConnectStatus);
@@ -210,6 +212,8 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);
     PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
+    PutDword(key, L"AispSetfileState", Dev->SetfileState);
+    PutDword(key, L"AispFaultTeardowns", Dev->FaultTeardowns);
     PutDword(key, L"AispQuiesceTimeouts", Dev->QuiesceTimeouts);
     PutDword(key, L"AispSvcFaulted", Dev->SvcFaulted ? 1u : 0u);
     /* DAPF (DAPF.md option A): entries of this boot, the step's result and the
@@ -223,6 +227,9 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     /* DART error registers as found at the last DartInit, before the clear. */
     PutBinary(key, L"AispDartErrorAtInit", Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
 #if AISP_DIAG
+    /* Physical addresses only in the diagnostic build (privacy review P5). */
+    PutQword(key, L"AispFwTextPhys", Dev->Machine.seg[0].phys);
+    PutQword(key, L"AispFwDataPhys", Dev->Machine.seg[1].phys);
     /* Boot-failure snapshot (appleisp.h AISP_DIAG); all zero when no step failed. */
     PutDword(key, L"AispDiagTaken", Dev->Diag.taken);
     PutDword(key, L"AispDiagPhase", Dev->Diag.fail_phase);
@@ -265,12 +272,15 @@ static NTSTATUS AispAdd(PKSDEVICE Device)
     dev->Halting = 1; /* nothing booted */
     dev->ServiceWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->ResumeWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
+    dev->FaultWork = IoAllocateWorkItem(Device->FunctionalDeviceObject);
     dev->Scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(AISP_SCRATCH), AISP_POOL_TAG);
-    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL || dev->Scratch == NULL) {
+    if (dev->ServiceWork == NULL || dev->ResumeWork == NULL || dev->FaultWork == NULL || dev->Scratch == NULL) {
         if (dev->ServiceWork != NULL)
             IoFreeWorkItem(dev->ServiceWork);
         if (dev->ResumeWork != NULL)
             IoFreeWorkItem(dev->ResumeWork);
+        if (dev->FaultWork != NULL)
+            IoFreeWorkItem(dev->FaultWork);
         if (dev->Scratch != NULL)
             ExFreePoolWithTag(dev->Scratch, AISP_POOL_TAG);
         ExFreePoolWithTag(dev, AISP_POOL_TAG);
@@ -432,7 +442,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
          * service work item, or left the core WEDGED with a live item.  A
          * queued resume restart found InD0 FALSE and only has to return. */
         /* 30 s deadline in interrupt time (a 1 ms delay lasts a whole tick). */
-        for (ULONG64 t0 = KeQueryInterruptTime(); InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 &&
+        for (ULONG64 t0 = KeQueryInterruptTime(); (InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 ||
+                                                   InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0) &&
                                                   KeQueryInterruptTime() - t0 < 300000000ull;) {
             LARGE_INTEGER t;
             t.QuadPart = -10000;
@@ -442,7 +453,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         KeAcquireSpinLock(&dev->SvcLock, &irql);
         int rc = aisp_svc_remove(&dev->Svc);
         KeReleaseSpinLock(&dev->SvcLock, irql);
-        if (rc != AISP_OK || InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0) {
+        if (rc != AISP_OK || InterlockedCompareExchange(&dev->ResumeOutstanding, 0, 0) != 0 ||
+            InterlockedCompareExchange(&dev->FaultOutstanding, 0, 0) != 0) {
             /* A work item can still run: leak the context and both work items
              * with it (third review N2; DMA and mappings are leaked already). */
             AispWriteReceipt(dev, L"remove-leaked", STATUS_DEVICE_BUSY);
@@ -454,6 +466,8 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
             IoFreeWorkItem(dev->ServiceWork);
         if (dev->ResumeWork != NULL)
             IoFreeWorkItem(dev->ResumeWork);
+        if (dev->FaultWork != NULL)
+            IoFreeWorkItem(dev->FaultWork);
         for (ULONG i = 0; i < 2; i++)
             if (dev->Staging[i] != NULL)
                 ExFreePoolWithTag(dev->Staging[i], AISP_POOL_TAG);
@@ -461,6 +475,31 @@ static void AispRemove(PKSDEVICE Device, PIRP Irp)
         ExFreePoolWithTag(Device->Context, AISP_POOL_TAG);
         Device->Context = NULL;
     }
+}
+
+/* Privacy review P3: a DART fault tears the channel down by itself, at
+ * PASSIVE under StateLock, exactly like a failed start (core
+ * aisp_session_stop); the client loses its acquisition and the pin reports a
+ * device error (DeviceFault).  Queued by the DPC once per fault. */
+VOID AispFaultWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    PAISP_DEVICE dev = Context;
+    BOOLEAN torn = FALSE;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (dev == NULL)
+        return;
+    AispStateLock(dev);
+    if (dev->Stream == AISP_STREAM_FAULT) {
+        InterlockedExchange(&dev->DeviceFault, 1);
+        dev->ClientAcquired = FALSE; /* no automatic restart (resume) after a fault */
+        AispHwStopStream(dev);
+        dev->FaultTeardowns++;
+        torn = TRUE;
+    }
+    AispStateUnlock(dev);
+    if (torn)
+        AispWriteReceipt(dev, L"dart-fault-teardown", STATUS_DEVICE_HARDWARE_ERROR);
+    InterlockedExchange(&dev->FaultOutstanding, 0); /* last access to dev */
 }
 
 #if AISP_STAGE >= 2
