@@ -156,9 +156,11 @@ struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
     l.dvc_min = SpAmpDvcReg(&ss->prot, ss->amp, 0); /* max(0 dB, protection limit) */
     if (l.dvc_min == 0xffffffffu)
         l.dvc_min = floor; /* FAULT: the floor only */
-    else if (AA_SPK_CEILING_ONLY && l.dvc_min > AA_SPK_STAGE_CEILING_DVC)
+#if AA_SPK_CEILING_ONLY
+    else if (l.dvc_min > AA_SPK_STAGE_CEILING_DVC)
         l.dvc_min = AA_SPK_STAGE_CEILING_DVC; /* D11: down to the ceiling needs no evidence (ceiling-only
                                                 * build); the gate's compile-time bound still holds */
+#endif
     if (ss->prot.p && ss->amp->amp_gain_reg)
         l.gain_max = ss->amp->amp_gain_reg(ss->prot.p->amp_gain_step, ss->amp_count ? ss->cfg[0].gain_cap : 0u);
     return l;
