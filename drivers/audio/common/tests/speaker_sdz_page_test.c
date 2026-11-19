@@ -785,6 +785,9 @@ static void TestProbe(void)
 }
 
 /* ------------------------------------------------------------------ supervisor wiring */
+/* What the model holds after ACTIVE: the floor, or in the ceiling-only build (S, D11) the ceiling. */
+#define HELD_AFTER_ACTIVE (AA_SPK_CEILING_ONLY ? AA_DVC_CEIL : AA_DVC_FLOOR)
+#define CODE_AFTER_ACTIVE (AA_SPK_CEILING_ONLY ? AA_SPK_STAGE_CEILING_DVC : TAS2770_DVC_LOCK_FLOOR)
 /* Fake amp I2C: the two amps answer only while the fake page has SDZ GRANTED (an unpowered amp
  * does not acknowledge); a write can be made to fail (NAK or no acknowledge within the timeout). */
 struct bus {
@@ -949,8 +952,11 @@ static void TestSupervisor(void)
 
     /* normal: the model's RELEASE is granted, the lease is m1n1's */
     Up(&ss, &f, 0);
-    CHECK(ss.model.sdz && f.state == SDZP_GRANTED && ss.page.granted && ss.model.dvc == AA_DVC_FLOOR &&
+    CHECK(ss.model.sdz && f.state == SDZP_GRANTED && ss.page.granted && ss.model.dvc == HELD_AFTER_ACTIVE &&
           ss.model.amp == AA_AMP_ACTIVE);
+    /* the amps hold the floor, or at S the ceiling code (D11: no evidence needed at or below S) */
+    CHECK(g_bus.reg[0][TAS2770_REG_PLAY_CFG2] == CODE_AFTER_ACTIVE &&
+          g_bus.reg[1][TAS2770_REG_PLAY_CFG2] == CODE_AFTER_ACTIVE);
     CHECK(SsSdzRetryEvent(&ss).kind == SS_NO_EVENT);
 
     /* RETRY class at RELEASE: muted, the page DROPped, the model asks again only after the retry time */
@@ -1025,7 +1031,7 @@ static void Open(struct ss_ctx *ss, struct fake *f)
 {
     struct aa_spk_ev fresh = {AA_SE_SENSE_FRESH, 0};
     Up(ss, f, 0);
-    CHECK(ss->model.amp == AA_AMP_ACTIVE && ss->model.dvc == AA_DVC_FLOOR);
+    CHECK(ss->model.amp == AA_AMP_ACTIVE && ss->model.dvc == HELD_AFTER_ACTIVE);
     ss->prot.state = SP_STATE_PROTECTED; /* the protection mirror, as a fresh block would leave it */
     ss->active_seq_valid = 1;
     CHECK(AaSpkEvent(&ss->model, &fresh) == 0);

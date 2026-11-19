@@ -140,10 +140,13 @@ class AppleAudioCoreTests(unittest.TestCase):
         # Guest side of m1n1's SDZ guard page (SPEAKER_STAGE3 4.7b guest side): access order,
         # reason classes, retry pacing, revokes, generation, lost reads, L7 probe, receipt, and the
         # supervisor's reaction to each class, against a fake layout-3 page.
+        # Built at the floor and at S (the ceiling-only model holds CEIL after ACTIVE there).
         with tempfile.TemporaryDirectory() as d:
-            exe = _build(d, "speaker_sdz_page_test.c", "sdzp")
-            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
-            self.assertIn("speaker_sdz_page_test: ok", out.stdout)
+            for defines in ([], ["-DAA_SPK_STAGE_S"]):
+                exe = _build(d, "speaker_sdz_page_test.c", "sdzp" + "".join(defines), defines)
+                out = subprocess.run([str(exe)], text=True, capture_output=True)
+                self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                self.assertIn("speaker_sdz_page_test: ok", out.stdout)
 
     def test_sdz_page_protocol_against_m1n1_guard(self):
         # The same protocol against m1n1's own guard state machine and runtime layer (the lock, the

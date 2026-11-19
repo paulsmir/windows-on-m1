@@ -458,6 +458,53 @@ static void TestExecutor(void)
     CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_REFUSED && g_b.n == 0);
 }
 
+/* Track B request (D11): AMP_DVC arg 2 ("ceiling-only", model dvc CEIL) writes the more attenuating of
+ * the user level and the build's ceiling, whatever the protection state short of FAULT; the gate lets
+ * that write through at the ceiling, never louder than AA_SPK_STAGE_CEILING_DVC; the floor build still
+ * passes only the floor. */
+static void TestCeilingWrites(void)
+{
+    static struct ss_ctx ss;
+    struct aa_spk_act a;
+    struct aa_plan plan, out;
+    const uint32_t ceil = AA_SPK_STAGE_CEILING_DVC;
+
+    Prepared(&ss);
+    Powered(&ss.gate);
+    a.kind = AA_SA_AMP_DVC;
+    a.arg = 2;
+    CHECK(ss.prot.state == SP_STATE_LOCKED);
+    ss.user_gain_cdb = -2000; /* code 40: louder than S -> the ceiling */
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.count == 2 && plan.ops[0].value == Max3(40u, ceil, 0) &&
+          plan.ops[1].value == plan.ops[0].value);
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == plan.ops[0].value && ss.gate.clamped == 0);
+    ss.user_gain_cdb = -4000; /* code 80: quieter than S -> the user level */
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(80u, ceil, 0));
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == plan.ops[0].value && ss.gate.clamped == 0);
+    ss.user_gain_cdb = 0;
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == ceil);
+    /* a forged write louder than the ceiling is raised to it, in every protection state */
+    plan.ops[0].value = 2u;
+    plan.ops[1].value = 2u;
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == ceil && out.ops[1].value == ceil);
+    ss.prot.state = SP_STATE_PROTECTED;
+    ss.prot.group_gain_cdb = -4000; /* a protection limit quieter than S: a ceiling write may still be S (D11) */
+    ss.user_gain_cdb = -2000;
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(40u, ceil, 0));
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == Max3(40u, ceil, 0));
+#ifdef AA_SPK_STAGE_S
+    CHECK(ceil == 60u && out.ops[0].value == 60u);
+#else
+    CHECK(out.ops[0].value == TAS2770_DVC_LOCK_FLOOR); /* the floor build passes only the floor */
+#endif
+    /* FAULT: the floor only */
+    ss.prot.state = SP_STATE_FAULT;
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == TAS2770_DVC_LOCK_FLOOR);
+    plan.ops[0].value = ceil;
+    plan.ops[1].value = ceil;
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == TAS2770_DVC_LOCK_FLOOR);
+}
+
 static void TestSupervisorLimits(void)
 {
     static struct ss_ctx ss;
@@ -512,6 +559,7 @@ int main(void)
     TestPlanAllOrNothing();
     TestExecutor();
     TestSupervisorLimits();
+    TestCeilingWrites();
     if (g_fail) {
         fprintf(stderr, "speaker_amp_gate_test: %d failures\n", g_fail);
         return 1;
