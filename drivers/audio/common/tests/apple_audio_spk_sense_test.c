@@ -70,7 +70,7 @@ static void TestCleanSine(void)
     Fill(1, -3.0, 208.0, 1.1, 0.0, 0, 0); /* the -40 dB V-channel peak of the stage-0 table */
     Fill(2, 0.0, 0.0, 0.0, 0.0, 1, 0);    /* noise only: +-1 LSB */
     Fill(3, 0.0, 30000.0, 2.0, 0.0, 0, 0);
-    AaSnrChunk(&r, g_buf, N);
+    AaSnrChunk(&r, g_buf, N, 1);
     CHECK(r.chunks == 1 && r.short_chunks == 0);
     c = &r.ch[0];
     CHECK(c->mean_q8 >= 5 * 256 - 8 && c->mean_q8 <= 5 * 256 + 8);
@@ -102,7 +102,7 @@ static void TestHarmonicAndWrap(void)
     Fill(1, 0.0, 1.5 * 32767.0, 0.7, 0.0, 0, 1); /* wrapped: the "wrap model" */
     Fill(2, 0.0, 1.5 * 32767.0, 0.7, 0.0, 0, 0); /* clipped at the rails */
     Fill(3, 0.0, 1000.0, 0.0, 0.0, 0, 0);
-    AaSnrChunk(&r, g_buf, N);
+    AaSnrChunk(&r, g_buf, N, 1);
     CHECK(Near(r.ch[0].thdn_ppm, 100000.0, 0.01));
     CHECK(Near(r.ch[0].fund_rms_q8, 5000.0 / sqrt(2.0) * 256.0, 0.002));
     CHECK(r.ch[1].thdn_ppm > 500000u); /* > 50 %: the 1a' stop line */
@@ -122,12 +122,12 @@ static void TestAccumulation(void)
     Fill(1, 0.0, 1000.0, 0.0, 0.05, 0, 0);
     Fill(2, 0.0, 1.2 * 32767.0, 0.0, 0.0, 0, 0);
     Fill(3, 0.0, 0.0, 0.0, 0.0, 2, 0);
-    AaSnrChunk(&r, g_buf, N);
+    AaSnrChunk(&r, g_buf, N, 1);
     hits = r.ch[2].rail_hits;
     Fill(0, 0.0, 2000.0, 0.0, 0.0, 0, 0);
     Fill(1, 0.0, 1000.0, 0.0, 0.01, 0, 0); /* last chunk better than the first: the max keeps the first */
     Fill(3, 0.0, 0.0, 0.0, 0.0, 1, 0);
-    AaSnrChunk(&r, g_buf, N);
+    AaSnrChunk(&r, g_buf, N, 1);
     CHECK(r.chunks == 2);
     CHECK(Near(r.ch[0].fund_rms_q8, 2000.0 / sqrt(2.0) * 256.0, 0.002)); /* last chunk */
     CHECK(r.ch[0].min <= -1999 && r.ch[0].max >= 1999);                 /* over all chunks */
@@ -136,10 +136,102 @@ static void TestAccumulation(void)
     CHECK(r.ch[3].ac_rms_q8_max > r.ch[3].ac_rms_q8_min && r.ch[3].ac_rms_q8 == r.ch[3].ac_rms_q8_min);
     CHECK(r.ch[3].thdn_ppm_max == 0u); /* no chunk with a fundamental: nothing judged */
     /* A chunk of another length is counted, not analysed (no exact bin). */
-    AaSnrChunk(&r, g_buf, N - 48u);
+    AaSnrChunk(&r, g_buf, N - 48u, 1);
     CHECK(r.chunks == 2 && r.short_chunks == 1);
-    AaSnrChunk(&r, NULL, N);
+    AaSnrChunk(&r, NULL, N, 1);
     CHECK(r.chunks == 2 && r.short_chunks == 2);
+}
+
+/* v2 (after EXP2780): chunks tagged with the amplifier state; floor, rails and distortion from ACTIVE chunks only. */
+static void TestActiveTagging(void)
+{
+    struct aa_snr r;
+    uint32_t c;
+
+    AaSnrReset(&r);
+    /* an amps-off chunk with a transient on R I / R V (EXP2780: up to 507 / 212 LSB) */
+    Fill(0, 0.0, 0.0, 0.0, 0.0, 1, 0);
+    Fill(1, 0.0, 0.0, 0.0, 0.0, 1, 0);
+    Fill(2, 0.0, 1.05 * 32767.0, 0.0, 0.0, 0, 0); /* clips: rail hits */
+    Fill(3, 0.0, 212.0, 0.4, 0.5, 0, 0);
+    AaSnrChunk(&r, g_buf, N, 0);
+    CHECK(r.chunks == 1u && r.active_chunks == 0u && r.other_chunks == 1u);
+    CHECK(r.ch[2].rail_hits > 0u && r.act[2].rail_hits == 0u);
+    CHECK(r.act[3].ac_rms_q8_max == 0u && r.act[3].ac_rms_q8_min == 0xffffffffu);
+    CHECK(r.thd_ppm[0] == AA_SNR_THDN_NONE && r.thd_ppm[1] == AA_SNR_THDN_NONE); /* nothing ACTIVE yet */
+    /* two ACTIVE chunks of noise only */
+    for (c = 0; c < 4u; c++)
+        Fill(c, 0.0, 0.0, 0.0, 0.0, 2, 0);
+    AaSnrChunk(&r, g_buf, N, 1);
+    AaSnrChunk(&r, g_buf, N, 1);
+    CHECK(r.chunks == 3u && r.active_chunks == 2u && r.other_chunks == 1u);
+    for (c = 0; c < 4u; c++) {
+        CHECK(r.act[c].ac_rms_q8_max < 2u * 256u && r.act[c].ac_rms_q8_min <= r.act[c].ac_rms_q8_max);
+        CHECK(r.act[c].rail_hits == 0u && r.act[c].thdn_ppm_max == 0u);
+    }
+    CHECK(r.ch[3].ac_rms_q8_max > 100u * 256u); /* the all-chunk value still shows the transient */
+    CHECK(r.ch[2].rail_hits > 0u);
+}
+
+/* v2: harmonic distortion of the V channels, harmonics 2..10 of 1 kHz by exact bins, power-averaged over the ACTIVE
+ * chunks; the broadband residual stays beside it (noise-limited, EXP2780). */
+static void FillH(uint32_t ch, double a, const double *h, int dither, int wrap)
+{
+    uint32_t n, k;
+    uint32_t lcg = 777u + ch;
+    for (n = 0; n < N; n++) {
+        double t = 2.0 * PI * 1000.0 * (double)n / 48000.0, v = a * sin(t + 0.3);
+        for (k = 2; k <= 10u; k++)
+            v += h[k] * a * sin((double)k * (t + 0.3));
+        if (dither) {
+            lcg = lcg * 1103515245u + 12345u;
+            v += (double)((int)((lcg >> 16) % (2u * (uint32_t)dither + 1u)) - dither);
+        }
+        g_buf[n * AA_SENSE_CHANNELS + ch] = Sat(v, wrap);
+    }
+}
+
+static void TestHarmonics(void)
+{
+    static const double none[11] = {0}, odd[11] = {0, 0, 0, 0.03, 0, 0.02, 0, 0, 0, 0, 0.01};
+    struct aa_snr r;
+    uint32_t i;
+    double fund;
+
+    AaSnrReset(&r);
+    CHECK(r.v_ch[0] == 1u && r.v_ch[1] == 3u); /* speakersafetyd vs_chan of the two speakers */
+    for (i = 0; i < 40u; i++) {
+        FillH(0, 150.0, none, 8, 0);      /* L I */
+        FillH(1, 5000.0, odd, 0, 0);      /* L V: 3 % h3, 2 % h5, 1 % h10 */
+        FillH(2, 120.0, none, 8, 0);      /* R I */
+        FillH(3, 208.6, none, 8, 0);      /* R V: -40 dB peak, noise +-8 LSB (EXP2780 floor ~ 4.9..8.7 LSB rms) */
+        AaSnrChunk(&r, g_buf, N, 1);
+    }
+    CHECK(r.active_chunks == 40u);
+    CHECK(Near(r.thd_ppm[0], 1e6 * sqrt(0.03 * 0.03 + 0.02 * 0.02 + 0.01 * 0.01), 0.01));
+    CHECK(r.thd_ppm[1] < 10000u); /* clean at -40 dB through the noise: < 1 % (broadband reads ~3 %) */
+    CHECK(r.ch[3].thdn_ppm > r.thd_ppm[1]);
+    /* per-harmonic energies; the fundamental's average rms from its energy sum */
+    fund = sqrt((double)r.fund_e[1] / (40.0 * N));
+    CHECK(fabs(fund - 5000.0 / sqrt(2.0)) < 5.0);
+    CHECK(fabs(sqrt((double)r.harm_e[0][3 - 2] / (double)r.fund_e[1]) - 0.03) < 0.0005);
+    CHECK(fabs(sqrt((double)r.harm_e[0][5 - 2] / (double)r.fund_e[1]) - 0.02) < 0.0005);
+    CHECK(fabs(sqrt((double)r.fund_e[3] / (40.0 * N)) - 208.6 / sqrt(2.0)) < 1.0);
+    CHECK(fabs(sqrt((double)r.fund_e[0] / (40.0 * N)) - 150.0 / sqrt(2.0)) < 1.0); /* I channels: fundamental only */
+    /* a wrapped V channel (int16 overflow): far above the 30 % stop line of 1a' */
+    AaSnrReset(&r);
+    for (i = 0; i < 4u; i++) {
+        FillH(1, 1.5 * 32767.0, none, 0, 1);
+        FillH(3, 1000.0, none, 0, 0);
+        AaSnrChunk(&r, g_buf, N, 1);
+    }
+    CHECK(r.thd_ppm[0] > 300000u && r.thd_ppm[1] < 2000u);
+    /* the voltage channels follow the machine table */
+    AaSnrReset(&r);
+    AaSnrSetVoltageChannels(&r, 0u, 2u);
+    CHECK(r.v_ch[0] == 0u && r.v_ch[1] == 2u);
+    AaSnrSetVoltageChannels(&r, 4u, 2u); /* out of range: unchanged */
+    CHECK(r.v_ch[0] == 0u && r.v_ch[1] == 2u);
 }
 
 static void TestLayout(void)
@@ -148,7 +240,13 @@ static void TestLayout(void)
 
     CHECK(sizeof(struct aa_snr_chan) == 40u);
     CHECK(sizeof(struct aa_snr) == AA_SNR_BYTES);
-    CHECK(AA_SNR_BYTES == 1020u && AA_SNR_BYTES % 4u == 0u);
+    CHECK(AA_SNR_VERSION == 2u && AA_SNR_BYTES == 1288u && AA_SNR_BYTES % 8u == 0u);
+    CHECK((size_t)((const char *)&r.active_chunks - (const char *)&r) == 1020u);
+    CHECK((size_t)((const char *)&r.act[0] - (const char *)&r) == 1028u);
+    CHECK((size_t)((const char *)&r.thd_ppm[0] - (const char *)&r) == 1092u);
+    CHECK((size_t)((const char *)&r.v_ch[0] - (const char *)&r) == 1108u);
+    CHECK((size_t)((const char *)&r.fund_e[0] - (const char *)&r) == 1112u);
+    CHECK((size_t)((const char *)&r.harm_e[0][0] - (const char *)&r) == 1144u);
     /* a read-back of 0xffffffff (the RXB slot mask 0) is a value, not "not read": read_ok says which were read */
     memset(&r, 0x5a, sizeof(r));
     AaSnrReset(&r);
@@ -163,6 +261,8 @@ int main(void)
     TestCleanSine();
     TestHarmonicAndWrap();
     TestAccumulation();
+    TestActiveTagging();
+    TestHarmonics();
     TestLayout();
     if (g_failures) {
         fprintf(stderr, "apple_audio_spk_sense_test: %d failure(s)\n", g_failures);
