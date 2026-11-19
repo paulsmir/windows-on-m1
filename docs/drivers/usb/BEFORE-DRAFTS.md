@@ -205,60 +205,83 @@ WHY THIS HYPOTHESIS:
 
 ## USB-X1 — guest xHCI liveness / root-port observer (control-channel diagnosis, 2026-11-19)
 
+Revised after the m1n1 line's review (`review-usb-xhci-observe-030b70fa.md`: GO with C1-C3).
+
 Purpose:
 - The bench's only control channel to the guest is the USB network adapter on the guest's
-  xHCI (usb-drd1). A loose cable has twice looked like a dead guest from the host (v857
-  stuck at its floor of about 65-70 per 10 s).
-- This image gives the host a signal independent of the network:
+  xHCI (usb-drd1). A loose cable has twice looked like a dead guest from the host.
+- This image adds, all read-only, with a budget of 0 maps / 0 routes:
   - the guest xHCI driver's event consumption (IMAN/ERDP writes, counted in the existing
-    hv_vgic.c xHCI page hook);
-  - every root port's PORTSC (connect, enabled, link state, speed), sampled read-only
-    every 500 ms;
-  - one console line per port change and a 10 s heartbeat.
+    `hv_vgic.c` xHCI page hook);
+  - each root port's PORTSC every 500 ms;
+  - a port line on each change and a 10 s heartbeat.
 
 WHY THIS HYPOTHESIS:
-1. The EXP2717-era incidents: guest unreachable, but the guest was alive after the cable was
-   re-seated.
-2. The guest acknowledges every xHCI interrupt (v857 keeps arriving at its floor). So a
-   live guest moves ERDP every heartbeat window, and a hung one cannot.
-3. All of these registers sit in the 16 KiB page m1n1 already traps on T8103
-   (`hv_vgic_rearm_j313_xhci_trace`). No new trap, map or route is needed; the budget is 0/0.
+1. In the cable incidents the guest was unreachable but alive after the cable was re-seated.
+2. The guest acknowledges xHCI interrupts (v857 keeps arriving at its floor). So the
+   event-consumption counter is a guest-side signal that does not need the network.
+3. All the registers are in the 16 KiB page m1n1 already traps on T8103. The m1n1 line
+   reproduced both hashes and confirmed the reads are side-effect free.
 
 Single variable:
 - m1n1 `68993d14` (standing-v2) → `7c42907b` (`usb/xhci-observe-v2` `030b70fa`, standing
   flags + `USB_XHCI_OBSERVE=1`).
-- Same Mu, launcher, proxy client and knobs.
-- The flag-off build of the same commit is `68993d14` bit for bit (`docs/drivers/usb/PACKAGES.md`).
+- **Same** Mu, launcher, proxy client, tables, packages and knobs.
+- The flag-off build of the same commit is `68993d14` bit for bit.
 
 Expected:
-- `usb-xhci: observer on, <n> root ports …` once the vGIC is up.
-- One `usb-xhci: portN …` line per port at the first sample, then only on changes.
-- Every 10 s `usb-xhci: heartbeat erdp=+E iman=+I quiet=0 run=1`, with E > 0 in every window
-  once Windows runs (the v857 floor implies about 65-70 acknowledged interrupts per 10 s).
-- `tools/usb/xhci_obs_read.py full.log` → `VERDICT guest-alive`.
-- The launch-contract budget check is unchanged (checkpoint 2: 61 maps / 13 routes).
-- Perf gates within noise: the hook adds two compares per trapped access, and the tick
-  adds about 4-10 MMIO reads per 500 ms.
+- `usb-xhci: observer on, <n> root ports …` once the vGIC is up, and one port line per
+  port at the first sample, then only on changes.
+- Every 10 s `usb-xhci: heartbeat erdp=+E iman=+I quiet=Q run=1`.
+- **Record the idle baseline (C1):** with the adapter's link up and the bench idle,
+  `tools/usb/xhci_obs_read.py full.log` prints
+  `baseline erdp/window (device connected, controller running): min/median/max`.
+  Copy that line into the ACTUAL.
+  - Expected E > 0 in most windows: the v857 floor of about 65-70 per 10 s implies that many
+    acknowledged interrupts. A window with E = 0 is not a failure; the baseline decides
+    what is normal.
+- The reader's verdict on the idle log is `guest-alive`. `guest-xhci-quiet` is recorded,
+  not failed, because it is the state C1 requires the reader never to call a hang without
+  hypervisor evidence.
 
-Failure / stop:
-- Any `HV:` exception or SError line attributed to the tick's reads.
-- No heartbeat after Windows' desktop.
-- `quiet ≥ 2` while the guest answers SSH (that would make the liveness signal wrong).
-- A perf-gate drop above 2 %.
+Pass (C2) requires all of these:
+- the lines above appear;
+- **no new** `SError`, `BUGCHECK code=` (non-zero) or `HV: IRQ STORM` line compared with the
+  standing-v2 runs;
+- the launch-contract budget line unchanged at **61 maps / 13 routes** (checkpoint 2);
+- the usual gates as for the standing profile (perf within noise: the hook adds two
+  compares per trapped access, and the tick about 4-10 MMIO reads per 500 ms).
+
+Stop:
+- any exception attributed to the tick's reads;
+- `HV: IRQ STORM` on v857;
+- a perf-gate drop above 2 %.
 - Recovery: relaunch the standing-v2 pair (`68993d14`), as usual.
 
-Optional second step, one variable, operator present (a separate BEFORE):
-- With the run up, Pavel unplugs the adapter's network cable for 60 s and re-plugs it.
-- Expected:
-  - SSH lost and restored;
-  - heartbeats stay `quiet=0` throughout (the guest is alive);
-  - if the adapter's driver selective-suspends on link loss, the root port shows `pls=U3`
-    while unplugged and `U0` after (recorded, not required).
-- `xhci_obs_read.py` must say `guest-alive` during the gap. That is the case the bench needs
-  to tell apart from a hang.
+How the reader decides (C1):
+- `guest-hung` only when 2 or more heartbeat windows had no ERDP write **and** the
+  hypervisor's own 10 s lines in that quiet span agree: an `HV: EXITS` window with no
+  guest-initiated exit (every counter but irq/fiq is 0), or two `HV: IRQSTAT` windows
+  without v857 delivery.
+- A quiet event ring with the hypervisor still seeing the guest run is `guest-xhci-quiet`,
+  which is explicitly not a hang (cable out, idle adapter).
 
-Evidence: `full.log` (usb-xhci lines), the `xhci_obs_read.py --json` output, and the
-v857 IRQ_STAT lines for the same windows.
+Later, not part of X1:
+- **Calibration, attended, its own BEFORE:** Pavel unplugs the adapter's network cable for
+  60 s. Record the ERDP rate with the link down against the X1 baseline; the reader must
+  never say `guest-hung` during the gap.
+- **C3:** before any USB-line package or the P3-U5 executor/URS takes power control of
+  usb-drd1 (pmgr PS state, or a `_PS3`), the observer's tick read must sit behind a power
+  check or a fault-guarded read (`GUARD_SKIP|GUARD_SILENT`, as the speaker guard's SERDES
+  read does). This is recorded as a precondition of USB-P3 below.
+
+Evidence:
+- `full.log` (usb-xhci, `HV: EXITS`, `HV: IRQSTAT` lines);
+- `xhci_obs_read.py --json` output;
+- the budget line of checkpoint 2.
+
+After X1 passes (m1n1 line's plan):
+- `USB_XHCI_OBSERVE=1` joins the standing flag set (pin `7c42907b`) and the speaker chain.
 
 ---
 
@@ -282,6 +305,10 @@ flag-off bit-identity check used for U1b.
 | 8 | P6 (TBX + USB) | runtime DP alt mode | after 7 and TBX's alt-mode policy |
 
 ## USB-P3 — EL2 Type-C executor brings the guest port up at boot
+
+Precondition (m1n1 review C3, 2026-11-19): if `USB_XHCI_OBSERVE` is in the image, its
+tick read of usb-drd1 must be power-checked or fault-guarded before this stage can power
+the controller down or reset it.
 
 WHY THIS HYPOTHESIS:
 1. The one-shot `usb_phy_bringup` (m1n1 `usb.c`) brings port 2 up once and never again
