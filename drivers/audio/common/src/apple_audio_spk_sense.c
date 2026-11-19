@@ -1,0 +1,198 @@
+/* SpkSenseRcpt v1 analysis; see apple_audio_spk_sense.h. */
+#include "apple_audio_spk_sense.h"
+
+/* round(2^30 x cos(2 pi n / 48)): 48 samples per 1 kHz period at 48 kHz.  sin(n) = cos(n - 12) = cos((n + 36) % 48). */
+static const int32_t kCos48[48] = {
+    1073741824, 1064555814, 1037154959, 992008094, 929887697, 851856663,
+    759250125, 653652607, 536870912, 410903207, 277904834, 140151432,
+    0, -140151432, -277904834, -410903207, -536870912, -653652607,
+    -759250125, -851856663, -929887697, -992008094, -1037154959, -1064555814,
+    -1073741824, -1064555814, -1037154959, -992008094, -929887697, -851856663,
+    -759250125, -653652607, -536870912, -410903207, -277904834, -140151432,
+    0, 140151432, 277904834, 410903207, 536870912, 653652607,
+    759250125, 851856663, 929887697, 992008094, 1037154959, 1064555814,
+};
+
+typedef char aa_snr_size_check[(sizeof(struct aa_snr) == AA_SNR_BYTES && sizeof(struct aa_snr_chan) == 40u) ? 1 : -1];
+typedef char aa_snr_bin_check[(AA_SENSE_CHUNK_FRAMES % 48u == 0u) ? 1 : -1]; /* whole 1 kHz periods */
+
+static uint64_t ISqrt(uint64_t v)
+{
+    uint64_t r = 0, bit = 1ull << 62;
+
+    while (bit > v)
+        bit >>= 2;
+    while (bit) {
+        if (v >= r + bit) {
+            v -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+static uint32_t Clamp32(uint64_t v)
+{
+    return v > 0xfffffffeull ? 0xfffffffeu : (uint32_t)v;
+}
+
+/* sqrt(num / den) x 10^6 with num, den < 2^62. */
+static uint32_t RatioPpm(uint64_t num, uint64_t den)
+{
+    uint32_t k = 0;
+    uint64_t q;
+
+    if (!den)
+        return AA_SNR_THDN_NONE;
+    while (k < 62u && (num << (k + 2u)) >> (k + 2u) == num && (num << (k + 2u)) < (1ull << 62))
+        k += 2u;
+    q = (num << k) / den;
+    return Clamp32((ISqrt(q) * 1000000ull) >> (k / 2u));
+}
+
+static int64_t RoundDiv(int64_t a, int64_t b)
+{
+    return a >= 0 ? (a + b / 2) / b : -((-a + b / 2) / b);
+}
+
+void AaSnrReset(struct aa_snr *r)
+{
+    uint32_t i, p;
+
+    if (!r)
+        return;
+    {
+        unsigned char *b = (unsigned char *)r;
+        for (i = 0; i < sizeof(*r); i++)
+            b[i] = 0;
+    }
+    r->version = AA_SNR_VERSION;
+    r->bytes = AA_SNR_BYTES;
+    r->chunk_frames = AA_SENSE_CHUNK_FRAMES;
+    for (p = 0; p < AA_SNR_POINTS; p++)
+        for (i = 0; i < AA_SNR_REGS; i++)
+            r->reg[p][i] = AA_SNR_NOT_READ;
+    for (i = 0; i < AA_SENSE_CHANNELS; i++) {
+        r->ch[i].min = 32767;
+        r->ch[i].max = -32768;
+        r->ch[i].ac_rms_q8_min = 0xffffffffu;
+        r->ch[i].thdn_ppm = AA_SNR_THDN_NONE;
+    }
+}
+
+void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes)
+{
+    const int64_t n_frames = (int64_t)AA_SENSE_CHUNK_FRAMES;
+    uint32_t ch, n, k;
+
+    if (!r)
+        return;
+    if (!f || nframes != AA_SENSE_CHUNK_FRAMES) {
+        r->short_chunks++;
+        return;
+    }
+    for (ch = 0; ch < AA_SENSE_CHANNELS; ch++) {
+        struct aa_snr_chan *c = &r->ch[ch];
+        int64_t sum = 0, ci = 0, si = 0, i_amp, q_amp;
+        uint64_t sq = 0, e_ac, e_f, e_res;
+        int16_t mn = 32767, mx = -32768;
+        uint32_t rails = 0;
+
+        for (n = 0, k = 0; n < AA_SENSE_CHUNK_FRAMES; n++) {
+            int32_t x = f[n * AA_SENSE_CHANNELS + ch];
+            sum += x;
+            sq += (uint64_t)((int64_t)x * x);
+            ci += (int64_t)x * kCos48[k];
+            si += (int64_t)x * kCos48[(k + 36u) % 48u];
+            if (x < mn)
+                mn = (int16_t)x;
+            if (x > mx)
+                mx = (int16_t)x;
+            if (x >= 32767 || x <= -32767)
+                rails++;
+            if (++k == 48u)
+                k = 0;
+        }
+        /* |sum| < 2^27, sq < 2^42, |ci|, |si| < 2^57: no overflow. */
+        e_ac = (sq * (uint64_t)n_frames - (uint64_t)(sum * sum)) / (uint64_t)n_frames; /* sum of (x - mean)^2 */
+        i_amp = RoundDiv(ci, 1ll << 30);
+        q_amp = RoundDiv(si, 1ll << 30);
+        e_f = (2u * ((uint64_t)(i_amp * i_amp) + (uint64_t)(q_amp * q_amp))) / (uint64_t)n_frames;
+        e_res = e_ac > e_f ? e_ac - e_f : 0;
+        c->mean_q8 = (int32_t)RoundDiv(sum * 256, n_frames);
+        c->ac_rms_q8 = Clamp32(ISqrt(e_ac * 65536u / (uint64_t)n_frames));
+        c->fund_rms_q8 = Clamp32(ISqrt(e_f * 65536u / (uint64_t)n_frames));
+        c->resid_rms_q8 = Clamp32(ISqrt(e_res * 65536u / (uint64_t)n_frames));
+        if (c->fund_rms_q8 >= AA_SNR_FUND_MIN_Q8) {
+            c->thdn_ppm = RatioPpm(e_res, e_f);
+            if (c->thdn_ppm > c->thdn_ppm_max)
+                c->thdn_ppm_max = c->thdn_ppm;
+        } else {
+            c->thdn_ppm = AA_SNR_THDN_NONE;
+        }
+        if (c->ac_rms_q8 < c->ac_rms_q8_min)
+            c->ac_rms_q8_min = c->ac_rms_q8;
+        if (c->ac_rms_q8 > c->ac_rms_q8_max)
+            c->ac_rms_q8_max = c->ac_rms_q8;
+        if (mn < c->min)
+            c->min = mn;
+        if (mx > c->max)
+            c->max = mx;
+        c->rail_hits += rails;
+    }
+    for (n = 0; n < AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS; n++)
+        r->raw[n] = f[n];
+    r->chunks++;
+}
+
+int AaSnrRegAddr(uint32_t id, uint32_t sense_cluster, uint32_t hp_port, uint32_t admac_ch, uint32_t irq_index,
+                 uint8_t *block, uint8_t *unit, uint32_t *offset)
+{
+    static const uint32_t cl_off[] = {
+        AA_MCA_REG_STATUS, AA_MCA_REG_MCLK_CONF, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_REG_SYNCGEN_MCLK_SEL,
+        AA_MCA_REG_SYNCGEN_HI_PERIOD, AA_MCA_REG_SYNCGEN_LO_PERIOD, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF,
+        AA_MCA_TX_OFF + AA_MCA_TX_SERDES_BITSTART, AA_MCA_RX_OFF + AA_MCA_SERDES_STATUS,
+        AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF,
+        AA_MCA_RX_OFF + AA_MCA_RX_SERDES_BITSTART, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK,
+        AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 4u,
+    };
+
+    if (!block || !unit || !offset)
+        return -1;
+    if (id <= AA_SNR_R_RX_MASK1) {
+        *block = AA_BLOCK_MCA_CLUSTER;
+        *unit = (uint8_t)sense_cluster;
+        *offset = cl_off[id];
+        return 0;
+    }
+    switch (id) {
+    case AA_SNR_R_HP_ENABLES:
+    case AA_SNR_R_HP_CLOCK_SEL:
+    case AA_SNR_R_HP_DATA_SEL:
+        *block = AA_BLOCK_MCA_CLUSTER;
+        *unit = (uint8_t)hp_port;
+        *offset = AA_MCA_REG_PORT_ENABLES + 4u * (id - AA_SNR_R_HP_ENABLES);
+        return 0;
+    case AA_SNR_R_SW_B:
+        *block = AA_BLOCK_MCA_SWITCH;
+        *unit = (uint8_t)sense_cluster;
+        *offset = sense_cluster * AA_MCA_SWITCH_STRIDE + 0x4000u;
+        return 0;
+    default:
+        break;
+    }
+    *block = AA_BLOCK_ADMAC;
+    *unit = 0;
+    switch (id) {
+    case AA_SNR_R_AD_CHAN_CTL: *offset = AA_ADMAC_REG_CHAN_CTL(admac_ch); return 0;
+    case AA_SNR_R_AD_CARVEOUT: *offset = AA_ADMAC_REG_CARVEOUT(admac_ch); return 0;
+    case AA_SNR_R_AD_BUS_WIDTH: *offset = AA_ADMAC_REG_BUS_WIDTH(admac_ch); return 0;
+    case AA_SNR_R_AD_FIFOCTL: *offset = AA_ADMAC_REG_FIFOCTL(admac_ch); return 0;
+    case AA_SNR_R_AD_INTMASK: *offset = AA_ADMAC_REG_CHAN_INTMASK(admac_ch, irq_index); return 0;
+    case AA_SNR_R_AD_RX_SRAM: *offset = AA_ADMAC_REG_RX_SRAM_SIZE; return 0;
+    default: return -1;
+    }
+}
