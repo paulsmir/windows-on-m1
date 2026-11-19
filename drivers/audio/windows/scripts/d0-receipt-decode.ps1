@@ -122,14 +122,14 @@ if ($j) {
         ' changes=' + $w[3] + ' transitionReads=' + $w[4] + ' pollErrors=' + $w[5] + ' lastChange100ns=' + [BitConverter]::ToUInt64($j, 24)
     if ($j.Length -ge 36) { '  forcedPlugged=' + [BitConverter]::ToUInt32($j, 32) }
 } else { 'JackRcpt none' }
-# SdzGuardRcpt v6 (speaker build, SPEAKER_STAGE3 4.7b guest side; guard page layout 5 / protocol v4): the SDZ page
+# SdzGuardRcpt v7 (v6 also read; speaker build, SPEAKER_STAGE3 4.7b guest side; guard page layout 5 / protocol v4): the SDZ page
 # protocol's counts, the L7 probe, the guard page's layout-4 counters (read without side effects), the amp-write gate and
 # the clock sample; all uint32 in struct sdzp_rcpt order (speaker_sdz_page.h; host test keeps them equal).
 $SdzSizes = @{SDZP_R_SLOTS = 45; SDZP_QUIESCE_REASONS = 15; SDZP_CPUS = 16; SDZP_DENY_SLOTS = 32; SDZP_LONG_GAP_WORDS = 40; SDZP_COVER_REASONS = 15; SDZP_GATE_KINDS = 6}
 $SdzFields = @('version', 'flags', 'publishes', 'hard_reason', 'last', 'seq', 'last_result',
     'releases', 'grants', 'renews', 'renewed', 'drops', 'drops_failed',
     'retries', 'revokes', 'faults', 'hards', 'local_refusals', 'lost_reads', 'lease_clamped',
-    'foreign', 'clear_max_cmds', 'short_grants', 'ctrl_resends', 'drops_bad_opcode',
+    'foreign', 'clear_max_cmds', 'short_grants', 'ctrl_resends', 'drops_bad_opcode', 'late_fixed',
     'by_reason[SDZP_R_SLOTS]',
     'probe_flags',
     'probe_id', 'probe_version', 'probe_facts',
@@ -194,7 +194,9 @@ $g = $p.SdzGuardRcpt
 if ($g) {
     $r = [ordered]@{}
     $o = 0
-    foreach ($f in $SdzFields) {
+    # v6 (the L7 / B3 packages, 4add16997) has no late_fixed; v7 adds it after drops_bad_opcode
+    $fields = if ([BitConverter]::ToUInt32($g, 0) -eq 6) { $SdzFields | Where-Object { $_ -ne 'late_fixed' } } else { $SdzFields }
+    foreach ($f in $fields) {
         # fields past the end of an older (shorter) receipt read as 0
         if ($f -match '^(\w+)\[(\w+)\]$') {
             $n = $SdzSizes[$Matches[2]]
@@ -206,7 +208,7 @@ if ($g) {
             $o += 4
         }
     }
-    if ($r.version -ne 6) { 'SdzGuardRcpt version ' + $r.version + ' (this decoder reads v6; field offsets differ, values below are not reliable)' }
+    if ($r.version -ne 6 -and $r.version -ne 7) { 'SdzGuardRcpt version ' + $r.version + ' (this decoder reads v6 and v7; field offsets differ, values below are not reliable)' }
     if ($g.Length -ne $o) { 'SdzGuardRcpt size ' + $g.Length + ' != ' + $o }
     $fl = $r.flags
     'SdzGuardRcpt v' + $r.version + ' publishes=' + $r.publishes + ' page=' + [bool]($fl -band 1) + ' attached=' + [bool]($fl -band 2) +
@@ -217,7 +219,7 @@ if ($g) {
     '  releases=' + $r.releases + ' grants=' + $r.grants + ' renews=' + $r.renews + ' renewed=' + $r.renewed + ' drops=' + $r.drops +
         ' dropsFailed=' + $r.drops_failed + ' retries=' + $r.retries + ' revokes=' + $r.revokes + ' faults=' + $r.faults + ' hards=' + $r.hards +
         ' localRefusals=' + $r.local_refusals + ' lostReads=' + $r.lost_reads + ' leaseClamped=' + $r.lease_clamped +
-        ' foreign(lost command/foreign writer)=' + $r.foreign + ' clearMaxCmds=' + $r.clear_max_cmds + ' shortGrants=' + $r.short_grants + ' ctrlResends(dropped CTRL writes sent again)=' + $r.ctrl_resends + ' dropsBadOpcode(DROP honoured as BAD_OPCODE, page LOW)=' + $r.drops_bad_opcode
+        ' foreign(lost command/foreign writer)=' + $r.foreign + ' clearMaxCmds=' + $r.clear_max_cmds + ' shortGrants=' + $r.short_grants + ' ctrlResends(dropped CTRL writes sent again)=' + $r.ctrl_resends + ' dropsBadOpcode(DROP honoured as BAD_OPCODE, page LOW)=' + $r.drops_bad_opcode + ' lateFixed(late landing corrected by a RENEW)=' + $r.late_fixed
     $by = for ($i = 0; $i -lt $r.by_reason.Count; $i++) { if ($r.by_reason[$i]) { (SdzName $i) + '=' + $r.by_reason[$i] } }
     '  driver byReason ' + ($by -join ' ')
     $pf = $r.probe_flags

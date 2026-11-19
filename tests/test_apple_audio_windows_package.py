@@ -263,7 +263,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(set(defines), used)
         self.assertEqual(sizes, defines)
         self.assertIn("$p.SdzGuardRcpt", ps)
-        self.assertIn("#define SDZP_RCPT_VERSION 6u", hdr)  # v6: guard round 5 (reason 14, REENTRY_LOWS, BAD_OPCODE drops)
+        self.assertIn("#define SDZP_RCPT_VERSION 7u", hdr)  # v6: guard round 5 (reason 14, REENTRY_LOWS, BAD_OPCODE drops)
         self.assertIn("'STAGE2'", ps)
         for word in ("reentryLows", "dropsBadOpcode"):
             self.assertIn(word, ps)

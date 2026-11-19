@@ -222,7 +222,7 @@ struct sdzp {
     /* counts (receipt) */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode, late_fixed;
     uint32_t by_reason[SDZP_R_SLOTS];
 };
 
@@ -287,7 +287,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
  * page's layout-4 counters (reads only: no side effect), the amp-write gate and the clock sample.
  * Every field is a uint32_t; d0-receipt-decode.ps1 prints them in this order (host-tested).
  */
-#define SDZP_RCPT_VERSION 6u
+#define SDZP_RCPT_VERSION 7u /* v7: late_fixed (F9); v6 = the L7 / B3 packages */
 #define SDZP_GATE_KINDS 6u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
 #define SDZP_LONG_GAP_WORDS 40u /* SDZP_LONG_GAP_SLOTS x 5 */
 struct sdzp_rcpt {
@@ -300,7 +300,7 @@ struct sdzp_rcpt {
     uint32_t last_result;    /* RESULT as answered to the last command */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode, late_fixed;
     uint32_t by_reason[SDZP_R_SLOTS];
     /* L7 probe */
     uint32_t probe_flags;    /* SDZP_PROBE_* */

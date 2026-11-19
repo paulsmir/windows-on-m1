@@ -1333,7 +1333,7 @@ static void TestReceiptGateAndClock(void)
     clk.cnt1 = 5u + 2400000u + 0x100000000ull; /* > 32 bits */
     clk.cntfrq = 24000000u;
     SsReceipt(&ss, NULL, &clk, &rc);
-    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 6u);
+    CHECK(rc.version == SDZP_RCPT_VERSION && SDZP_RCPT_VERSION == 7u);
     CHECK(SDZP_GATE_KINDS == AG_R_COUNT);
     for (k = 0; k < AG_R_COUNT; k++)
         CHECK(rc.gate_refused[k] == ss.gate.refused[k]);

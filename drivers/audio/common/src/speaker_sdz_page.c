@@ -346,7 +346,8 @@ static int LeaseCmd(struct sdzp *p, uint32_t op, uint64_t end, uint32_t fixed_ms
                     int *late)
 {
     uint64_t t0 = 0, t1;
-    uint32_t ms = 0;
+    uint32_t ms = 0, res2;
+    uint8_t why2;
     int c;
 
     *late = 0;
@@ -359,6 +360,22 @@ static int LeaseCmd(struct sdzp *p, uint32_t op, uint64_t end, uint32_t fixed_ms
         return c;
     t1 = Now(p); /* m1n1 started the lease when the write landed: no later than now */
     *late = t1 < t0 || t1 + SDZP_MS(ms) > end + SDZP_LEASE_SLACK;
+    if (*late && SDZP_RESULT_CODE(*res) == SDZP_RES_OK) {
+        /* F9: one corrective RENEW (the grant is ours), its lease recomputed from `end` at that write: m1n1's
+         * deadline becomes that landing + the shorter lease.  Late again, or nothing left: given back. */
+        uint64_t e = end;
+        c = Send(p, SDZP_CTRL_RENEW, 0, &e, &t0, &ms, &res2, &why2);
+        if (c < 0) {
+            *why = why2;
+            return -1;
+        }
+        if (c == 0 && SDZP_RESULT_CODE(res2) == SDZP_RES_OK) {
+            t1 = Now(p);
+            *late = t1 < t0 || t1 + SDZP_MS(ms) > end + SDZP_LEASE_SLACK;
+            if (!*late)
+                Inc(&p->late_fixed);
+        }
+    }
     return 0;
 }
 
@@ -682,6 +699,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     r->short_grants = p->short_grants;
     r->ctrl_resends = p->ctrl_resends;
     r->drops_bad_opcode = p->drops_bad_opcode;
+    r->late_fixed = p->late_fixed;
     for (i = 0; i < SDZP_R_SLOTS; i++)
         r->by_reason[i] = p->by_reason[i];
     if (probe && probe->flags) {
