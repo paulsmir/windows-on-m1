@@ -350,6 +350,16 @@ nothing prevents it either.
     2 ms of SDZ going high (F6: the init plan starts with the delay; the gate refuses earlier transfers).
     Also allowed: a delay op up to 10 ms. Everything else is refused: any other register, op kind or mask, a value
     with bits outside the mask, an amp index beyond the machine's, reads, any non-amp block.
+  - **First-sound review (round 7) additions:**
+    - F2: SDZ only while the stream is meant to stream: Pause = floor, shutdown, SDZ low (our DROP: no LINK_OFF
+      revoke, no short-grant count), then FSM_STOP; Run = a fresh grant and the init before FSM_START.  A NAK after
+      m1n1 revoked the grant meanwhile (SdzpCheck) is SDZ_LOST and ask again, not a fault.
+    - C3 / F1: the amps are read back in the stream path (latched baseline before ACTIVE, the registers after
+      ACTIVE, at most 1 Hz while ACTIVE, before SHUTDOWN at a stop) into SpkAmpRcpt with the model state; a latched
+      fault the reference names, or a latched bit new since the baseline, is a protection fault (SDZ low first).
+    - F9: one late landing is corrected by a RENEW with the lease recomputed at that write; only a second late
+      landing gives the grant back.  F8: the gate's view resets at every power edge.  F5: the TX run in the same
+      StreamLock section as the channel start.  F6: the volume element in whole 0.5 dB steps, Minimum -96 dB.
   - **Review track A (round 6) additions:**
     - F-A1: the 2 ms waits are clock facts. The executor waits until the bus clock (`now_us`, the interrupt time)
       shows each delay, calling the delay again when it returned early (at most `SS_WAIT_TRIES`); the gate counts a
@@ -415,6 +425,12 @@ nothing prevents it either.
   - the volume code for -30 dB at that gain is the gate's compile-time ceiling;
   - the TLV in dBV is TI's datasheet meaning (full-scale sine → Vrms);
   - S excludes any software gain above 0 dBFS (the gate sees register codes, not samples, so this holds by construction).
+- **LOCKED and FAULT at or below S (first-sound review F7; decision: the document follows the code).** In the S
+  build the model does not write the floor when the protection model locks: holding the ceiling (CEIL, <= S) in
+  LOCKED is what ceiling-only means, and evidence lost from OPEN goes straight down to CEIL.  On a FAULT the model
+  drops SDZ first and writes the floor (then shutdown) only when that drop fails.  The invariant "SDZ low, or the
+  held volume <= S, or fresh evidence" holds in every state (model BFS); the earlier wording "the model still
+  writes the floor when it locks or faults" is replaced by this.
 - **Assumptions that are not facts from the sources (review track A item 9; the claim stands, these are its open inputs):**
   1. **The absolute output level the codes map to.** That gain step 10 = 16 dBV means 6.31 Vrms at the speaker terminals for a full-scale sine is TI's datasheet meaning of the PLAY_CFG0 TLV (dBV = Vrms of a full-scale sine) as reflected in the Linux tas2770 control ranges; the reference tree states the dB steps, not a measured voltage on this machine, and the TAS5770L's own datasheet is not in the inspected sources.
   2. **The 4.9 ohm impedance.** z_nominal from speakersafetyd j313.conf: a nominal figure the protection model uses, not a measured impedance at the frequencies played (a lower real impedance raises the power; the generator's `stage_s_max_mw` bound is computed at this figure).

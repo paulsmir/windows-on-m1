@@ -61,7 +61,12 @@ the machine for S2 and later.
 
   - the receipt: step DONE, result OK, grants = drops (2 with the pulse), drops failed 0, gate refused plans 0,
     I/O failures 0; the decoder prints `B3 verdict: PASS`;
-  - SDZ LOW at the end; no sound; never ACTIVE.
+  - SDZ LOW at the end; no sound; never ACTIVE;
+  - the flag build's other receipts (see "L7 and B3: what the flag build adds" in the B2 chain): AddStep 301 /
+    AddStatus 0x0, no 302, `AdmacErrSpk` absent or 0.
+- **Valid non-hardware outcomes (first-sound review B3 condition 3):** a RELEASE answered REFUSED with reason L_LATE
+  (the 2 ms late-landing check on the fixed 250 ms grant) or any RETRY-class page answer is a safe outcome, not a
+  hardware verdict: record it and run B3 once more.
 - **After the run (before any other boot):** delete the one-shot switch, or B3 runs again at the next PrepareHardware:
   `Remove-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$((Get-PnpDevice -InstanceId 'ACPI\APPL0006*').InstanceId)\Device Parameters" -Name SpeakerB3Prepare`,
   then confirm it is absent (`Get-ItemProperty` shows no `SpeakerB3Prepare`).
@@ -69,6 +74,69 @@ the machine for S2 and later.
   - any FAIL line or `B3 verdict: FAIL` -> stop the series, keep the receipt;
   - an amp NAK: the step and the bus are in the receipt; SDZ was dropped (expected behaviour);
   - SDZ high with an amp register not at the floor = invariant violation: stop the series.
+
+## S-FS: first sound at S without sense (ceiling-only; first-sound review C2)
+
+- **WHY:** B3 passed: the amps answer on both buses, the floor and the pulse read back as expected.  D11 allows the
+  volume up to S (-30 dB below full scale) without sense data.  S3 cannot run yet (it needs S2's sense map); this
+  sheet is the first sound actually planned.  The loudest the code can do: PLAY_CFG2 >= 0x3c (-30 dB) at PLAY_CFG0 <=
+  0x0a (16 dBV), any signal, any duration: 8.1 mW sine / 16.25 mW square or DC into 4.9 ohm (SPEAKER_STAGE3 4.9).
+- **Preconditions (all, before the run):**
+  - C1: B3 = S1 passed on the same m1n1 and Mu images (`B3 verdict: PASS`, pulse answer recorded);
+  - L7 passed; the recovery artifacts of the B3 run preserved;
+  - C4 met by EXP2758: cluster-1 clock mux 1 = NCO 1 (H3) and TX_START bit 2 (channel 4) = 0 at "Running proxy"
+    (H7); the firmware-left routing and NCO state are covered by `TestFromFirmwareState` (TRACK_B_HW_FACTS H4/H6);
+  - the owner (Pavel) is at the machine with the stop word **"Stop"** agreed; the operator has the rollback below
+    open.
+- **Variable (one, against B3):** the speaker stream at the ceiling S.
+  - m1n1: the RELEASE-level image of B3 (guard 4517081d or later, `APPLE_AUDIO_AMP_BUS`, A1 amp-bus action failure
+    0); Mu: the SpeakerPrereq tables of B3.
+  - AppleAudio built from this branch's head with `/p:AaSpeakerProtection=true /p:AaSpkStage=S` (`AaSdzL7Probe`
+    absent or false; the builder's object check shows no probe symbol); version as the package build sets it.
+  - Device key (`HKLM:\SYSTEM\CurrentControlSet\Enum\<AUDI instance>\Device Parameters`): `SpeakerProtection` = 1
+    (the INF writes 0 at every install: set it after the install, then restart the device), `SpeakerB3Prepare`
+    absent.
+- **Receipts before any sound** (d0-receipt-decode.ps1):
+  - `SpkCircuitRcpt step=522 status=0x00000000 (created)`; `AddStep` = 302, `AddStatus` = 0 (the circuit added
+    with the switch on);
+  - `SpkVolRcpt` StageId 1, CeilingCdb -3000;
+  - `SdzGuardRcpt` v7: attached, FACTS level RELEASE, hard false, grants 0 (no SDZ before a stream runs: F2).
+- **Order:**
+  1. Before pressing play: set the Windows "Speakers" endpoint volume to its lowest non-muted step, then read
+     `SpkVolRcpt`: AppliedCdb at or below -9000 (the element's Minimum is -96 dB = PLAY_CFG2 0xc0).  If the receipt
+     shows no request yet, move the slider one step up and back down, and read again.  The default user level
+     before any request is S itself, so nothing plays before this check passes.
+  2. First pass at the lowest level: play a full-scale 1 kHz sine for 10 s.  The owner says "heard" or "not
+     heard" and names any pop, click or buzz (at SDZ release, at ACTIVE, at stop: M13).  Stop playback.
+  3. Read: `SpkAmpRcpt` - both amps PLAY_CFG2 0xc0 (or more attenuation), PLAY_CFG0 0x0a, PWR_CTRL 0x00 at the
+     PERIODIC read and at the STOP read, LAT_INT0/1 equal to the baseline before ACTIVE (0x00 expected), faults 0,
+     readFail 0, last result OK; `SdzGuardRcpt`: grants = drops, by_reason without REVOKE-class reasons, hard false,
+     gate clamped 0 and refused 0; `PosRcptSpk` completions moving, StaleFullChunks 0; `AdmacErrSpk` 0.
+  4. One step to S: endpoint volume 100 % (`SpkVolRcpt` AppliedCdb -3000).  Play the sine for 10 s, then music for
+     30 s.  The owner reports what is heard.
+  5. Read again: both amps PLAY_CFG2 **0x3c**, PLAY_CFG0 **0x0a**, PWR_CTRL **0x00** while playing, LAT_INT0/1 =
+     baseline; the rest as in 3.
+  6. Pause and resume five times (player pause/play, about 1 s apart): each pause gives the grant back (our DROP
+     before the link stops, F2), each resume asks for a fresh grant; expected: no FAULT, `short_grants` 0, `hard`
+     false, by_reason LINK_OFF 0, the model word in `SpkAmpRcpt` sdz=1 amp=ACTIVE after each resume.
+  7. Headphones after the run (M12): the H1 tone with ForceJackPlugged.
+- **Stop (any one ends the run: stop playback at once, then the rollback):**
+  - the owner's stop word, or anything the owner calls loud;
+  - any FAULT, REVOKE-class or HARD outcome in a receipt: `SdzGuardRcpt` hard, faults, revokes or a REVOKE-class
+    by_reason; `SpkAmpRcpt` faults > 0 or last result FAULT / IO;
+  - an unexpected read-back: PLAY_CFG2 below the expected code (louder), PLAY_CFG0 not 0x0a, PWR_CTRL not 0x00
+    while playing, a latched bit that was not in the baseline;
+  - gate clamped or refused > 0 (the model asked for more than the ceiling);
+  - `StaleFullChunks` growing while nothing plays (a hung engine loops the last packets at <= S: F10).
+- **Evidence for the level (C5, replaced):** the laptop stays closed, so there is no true-RMS reading at the
+  terminals.  The evidence is (a) the amp read-back receipt proving the volume code and the gain step actually in
+  both amps' registers while playing, (b) the first pass at the lowest level above mute before the one step to S,
+  (c) the owner present with the stop word.  The absolute output level of the codes (TI's dBV meaning,
+  SPEAKER_STAGE3 4.9 assumption 1) stays an assumption until the sense capture exists (S2).
+- **Rollback:** stop playback; `SpeakerProtection` = 0 and restart the device (the model disabled: SDZ low through
+  the teardown, the circuit not added); a hung guest: m1n1's lease drops SDZ within 250 ms + 50 ms, then the
+  operator card's hang procedure; then reinstall the B3 package (or the default package); last resort the m1n1
+  image without `APPLE_AUDIO_SDZ_RELEASE`.
 
 ## S2: sense mapping
 
@@ -182,6 +250,21 @@ previous link's image/package.
 | L7 | first driver that talks to the page (new version: reads ID, asks RELEASE; **GUARD-level image only** - the probe is compiled out of every package unless built with the explicit L7 property, until protocol v4's facts register lets it refuse a RELEASE-level image itself) | ID 'SDZG'; RELEASE -> DENIED by construction (GUARD level); the page's per-reason deny counters (protocol v4) move as the driver's requests, cross-checked against the driver's SdzGuardRcpt; SDZ data 0; clock ratio (KeQueryInterruptTime vs the HV counter) recorded | 0.1.12.12 |
 | B3 = S1 | GUARD -> **RELEASE** | as S1 (prepare without run, amps at the floor, no sound). The first guest access to I2C1 (range 6): the adapter brings the controller up inside B3's first transfer, after the granted RELEASE, never at D0 entry (F-A2); the image must carry P1 (the amp-bus power action is the grant's D6 condition). **Preconditions (review audio-p2-guard, NO-GO until all hold):** call sites merged and reviewed against review section 4; D1-D6 implemented and incrementally reviewed; the guest page protocol and a guest test tool written and reviewed; the amp-write gate (SPEAKER_STAGE3 4.8) | L7 image |
 
+- **L7 and B3: what the flag build adds besides the page (first-sound review, conditions (a) 4 and (b)).**
+  The L7 and B3 packages are built from 4add16997 with `/p:AaSpeakerProtection=true` and the default stage
+  (floor).  That build also:
+  - creates the "Speakers" ACX circuit at DeviceAdd (steps 501-522) but adds it to the device only with
+    `SpeakerProtection` = 1 (AddStep 302).  With the switch 0 (L7, B3): **AddStep = 301, AddStatus = 0x0** after
+    the start (PrepareHardware's capture circuit is the last receipt; 999 at the end of DeviceAdd overwrites the
+    5xx steps); **302 never appears**.  In that build the volume element's Maximum (-96 dB = -6291456) lies below its
+    Minimum (-95.95 dB = -6288000), so `AcxVolumeCreate` (step 520) may refuse it; either way no speaker endpoint
+    exists and AddStep does not show it (fixed after 4add16997: F6, and `SpkCircuitRcpt` records the outcome);
+  - gives the speaker direction ADMAC channel 4 (`HasChannel`), so every ADMAC interrupt also reads
+    CHAN_INTSTATUS(4) at irq index 1.  With channel 4 idle it reads 0: nothing is acknowledged, no DMA_FAULT, no
+    speaker work.  Expected: `StreamRcptSpk` and `PosRcptSpk` absent, `AdmacErrSpk` absent or 0 (written as 0 by
+    any headphone fault work item).
+  Harmless (no amp access, no speaker stream); a different 5xx/302 value or a non-zero `AdmacErrSpk` is a deviation
+  to record.
 - **L5 conditions (round-2 reviews of the guard and the call sites: GUARD level GO-with-conditions).**
   - Boot exactly the reviewed merged hash. The prepare line shows the layout version, level GUARD, `sdz_word` = AP GPIO base + 0x2d4, and the amp getter present.
   - The BEFORE entry names the 1 Hz no-grant SERDES read as part of the experiment. It is the first EL2 read of that register with the MCA cluster possibly gated:
