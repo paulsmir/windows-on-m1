@@ -1576,6 +1576,12 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                      "repeat once", "ACTIVE chunks", "all chunks (not judged)", "broadband THD+N (recorded, not judged)",
                      "1020", "1028", "1092", "1108", "1112", "1144"):
             self.assertIn(word, ps)
+        # synthetic 1a' on the builder (2026-11-19): a distorted LEFT channel (index 0) read "not distorted" because
+        # PowerShell takes a filtered list holding 0 as false - the stop line counts
+        one = ps[ps.index("if ($SenseStep -eq '1a1') {"):]
+        one = one[:one.index("\n    }\n")]
+        self.assertIn("$bad = @(@(0, 1) | Where-Object {", one)
+        self.assertIn("if ($bad -gt 0) { 'DISTORTED - STOP' }", one)
         sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
         sec = sheet[sheet.index("## S-SENSE v2"):]
         sec = sec[:sec.index("\n## ", 5)]
