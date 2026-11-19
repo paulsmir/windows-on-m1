@@ -90,7 +90,8 @@ class RenderDisplayTargetsTests(unittest.TestCase):
         self.assertGreater(mpo[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
                            mpo[:i].rfind("#endif"))
         interrupt = (DRIVER / "src/interrupt.c").read_text()
-        for call in ("AdmissionDisplayInstancesInterrupt(", "AdmissionDisplayInstancesDpc("):
+        for call in ("AdmissionDisplayInstancesInterrupt(", "AdmissionDisplayInstancesDpc(",
+                     "AdmissionDisplayInstancesVsyncControl("):
             i = interrupt.index(call)
             self.assertGreater(interrupt[:i].rfind("#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)"),
                                interrupt[:i].rfind("#endif"), call)
@@ -98,6 +99,40 @@ class RenderDisplayTargetsTests(unittest.TestCase):
         self.assertIn("#if !defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)\n", targets)
         project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
         self.assertNotIn("APPLE_AGX_EXTERNAL_DISPLAY_VIDPN", project)
+
+    def test_external_software_vsync(self):
+        # Review finding 6: a committed external target gets a vsync per
+        # period without flips.  The ISR latch restarts the grid, the commit
+        # starts it from the committed mode, the tick reports CrtcVsync only
+        # for a ready, connected, committed target while CRTC_VSYNC is on,
+        # and quiesce stops and flushes the timers before the instances are
+        # detached.  The timers live outside DisplayInstance (zeroed on reset).
+        vidpn = (DRIVER / "src/display_targets_vidpn_windows.c").read_text()
+        isr = vidpn[vidpn.index("BOOLEAN AdmissionDisplayInstancesInterrupt("):]
+        isr = isr[:isr.index("\n}\n")]
+        latch = isr.index("AdmissionDisplayVsyncLatch(&i->Vsync")
+        self.assertGreater(latch, isr.index("if (vblank) {"))
+        control = vidpn[vidpn.index("static BOOLEAN InstanceControlSynchronized("):]
+        self.assertIn("AdmissionDisplayVsyncStart(&i->Vsync, Context->DisplayTargets.Target[k].Committed",
+                      control[:control.index("\n}\n")])
+        tick = vidpn[vidpn.index("static BOOLEAN VsyncTickSynchronized("):]
+        tick = tick[:tick.index("\n}\n")]
+        for condition in ("i->Ready", "DisplayVsyncStopping", "DisplayVsyncEnabled",
+                          "target->Connected", "target->Committed"):
+            self.assertIn(condition, tick)
+        self.assertLess(tick.index("AdmissionDisplayVsyncAdvance("), tick.index("InstanceNotify("))
+        self.assertIn("DxgkCbQueueDpc", tick)
+        quiesce = vidpn[vidpn.index("VOID AdmissionDisplayInstancesQuiesce("):]
+        quiesce = quiesce[:quiesce.index("\n}\n")]
+        self.assertLess(quiesce.index("KeFlushQueuedDpcs();"),
+                        quiesce.index("InstanceControl(Context, 1u, 0u)"))
+        arm = vidpn[vidpn.index("VOID AdmissionDisplayInstancesArm("):]
+        self.assertLess(arm.index("VsyncInitialize(Context);"), arm.index("InstanceControl(Context, 0u"))
+        header = (DRIVER / "include/render_admission.h").read_text()
+        instance = header[header.index("struct _ADMISSION_DISPLAY_INSTANCE {"):]
+        instance = instance[:instance.index("} DisplayInstance[")]
+        self.assertNotIn("KTIMER", instance)
+        self.assertIn("KTIMER DisplayVsyncTimer[ADMISSION_DISPLAY_TARGETS_MAX];", header)
 
 
 if __name__ == "__main__":

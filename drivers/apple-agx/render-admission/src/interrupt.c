@@ -246,8 +246,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiControlInterrupt(
     return STATUS_INVALID_PARAMETER;
   if (InterruptType != DXGK_INTERRUPT_CRTC_VSYNC)
     return STATUS_NOT_IMPLEMENTED;
-  if (context->ScanoutRuntime != NULL)
+  if (context->ScanoutRuntime != NULL) {
+#if defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
+    /* review finding 6: CRTC_VSYNC is adapter-wide; external targets too */
+    AdmissionDisplayInstancesVsyncControl(context, EnableInterrupt);
+#endif
     return AdmissionScanoutControlInterrupt(context, EnableInterrupt);
+  }
   if (EnableInterrupt)
     return STATUS_NOT_SUPPORTED;
   AdmissionMaskInterrupt(context);
