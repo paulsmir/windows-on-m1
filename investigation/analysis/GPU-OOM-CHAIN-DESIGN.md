@@ -275,3 +275,16 @@ A5 only on span evidence. B1 is a project; its first two steps are offline and d
   Measurement: count of TRANSFER segment 3 -> 0 in the paging receipts of one run.
 - U9. Which GravityMark resource the reason-6 draw referenced (1c.4). Measurement: extend the draw refusal
   receipt with the unresolved VA and the root parameter index (receipt-only), read on the next occurrence.
+
+## 6. B1 step 1 decisions (architect, 2026-11-19)
+
+- (a) FIXED on gpu/pool-reserve-r1r3-impl (own commit, after b88e38804): a placement (VidMm page-in or move) that is
+  short of the slots the held slabs can give (`AdmissionPoolSlabRoom`: free slots beyond the emergency reserve's)
+  first releases releasable granules outside its own range - exactly the shortfall - and asks Windows for a slab
+  only when nothing releasable is left. Mechanism: optional `ADMISSION_POOL_DEMAND_OPS.Room`, wired in
+  `pool_windows.c` (`AdmissionPoolCommitRoom`); the release path is the ordinary Reclaim (owner, pin, paging
+  reference, record sequence and busy-unmap checks unchanged). Reason: a request for new memory under pressure while
+  free slots exist is one link of the device-loss chain (a failed page-in poisons the process, section 2).
+- (b) ACCEPTED as hysteresis: after aged reclaim the pool keeps at most ADMISSION_POOL_SPARE_SLABS (one) empty 2 MiB
+  slab above promise + reserve. Pressure reclaim keeps none. The strict test became the pin "at most one spare slab".
+- Decision table for D1..D7: `GPU-OOM-DECISIONS-TABLE.md`.
