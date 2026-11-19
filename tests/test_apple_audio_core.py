@@ -161,6 +161,14 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertGreater(outs[0].count("\n"), 500)
             self.assertEqual(outs[0], outs[1])
 
+    def test_sense_capture_plans(self):
+        # Sense stage 1 (SENSE_CAPTURE_STAGE0.md section 0): cluster 2 as a clock consumer on RXB, adapter B(2),
+        # RX port mask 0x3, ADMAC channel 11 in RX SRAM block 1, DART slots 0x280000/0x2c0000; block-2 rule.
+        with tempfile.TemporaryDirectory() as d:
+            exe = _build(d, "apple_audio_sense_test.c", "sense")
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_sense_test: ok", out.stdout)
+
     def test_speaker_receipts(self):
         # Receipts package after EXP2770 (analysis section 5): SpkLinkRcpt layout and plan echo, SpkPcmRcpt.
         with tempfile.TemporaryDirectory() as d:

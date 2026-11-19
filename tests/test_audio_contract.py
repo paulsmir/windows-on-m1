@@ -176,6 +176,32 @@ class J313AudioContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gen.load_contract(p)
 
+    def test_sense_link_follows_the_channel_rule(self):
+        # Sense stage 1 (SENSE_CAPTURE_STAGE0.md section 0): the sense FE is cluster 2, a clock consumer of the
+        # speaker ports, capturing on RXB (Linux mca.c USE_RXB_FOR_CAPTURE) -> ADMAC rx2b = 4 x 2 + 3 = 11;
+        # 16 slots x 16 bits = the speaker link's 256 fs BCLK.  Generated as the machine's `sense` link.
+        spk = self.c["speakers"]
+        self.assertEqual((spk["sense_fe_cluster"], spk["sense_admac_rx_channel"]), (2, 11))
+        self.assertEqual((spk["sense_slots"], spk["sense_slot_width"]), (16, 16))
+        self.assertEqual(gen.admac_channel(2, "rxb"), 11)
+        table = gen.render_c([self.c])
+        self.assertIn("    {1u, 2u, 0x3u, 0u, 11u, 16u, 16u, 256u, 24576000u}, /* sense */", table)
+        self.assertIn("    {1u, 1u, 0x3u, 4u, 0u, 8u, 32u, 256u, 24576000u},", table)  # speakers unchanged
+        self.assertIn("    {1u, 0u, 0x4u, 0u, 3u, 2u, 32u, 64u, 24576000u},", table)  # headphone unchanged
+        for field, value in (("sense_admac_rx_channel", 9), ("sense_admac_rx_channel", 3),
+                             ("sense_fe_cluster", 1), ("sense_fe_cluster", 0), ("sense_slots", 8),
+                             ("sense_slot_width", 32), ("sense_admac_rx_channel", None)):
+            data = json.loads(self.path.read_text())
+            if value is None:
+                del data["speakers"][field]
+            else:
+                data["speakers"][field] = value
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises((ValueError, KeyError), msg=f"{field}={value}"):
+                    gen.load_contract(p)
+
     def test_amp_i2c_controller_and_address_pinned(self):
         # F3 (B3 precondition): each amp's (controller, 7-bit address) comes from the machine table: left 0x31 on
         # I2C1 (the amp_i2c MMIO role), right 0x34 on I2C3 (the codec's controller, codec_i2c).
