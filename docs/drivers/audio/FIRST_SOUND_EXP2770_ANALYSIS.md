@@ -413,3 +413,71 @@ acoustic output. #3 settles those; #2 is a zero-code shortcut if the architect a
 - The TAS2770 RX_SCFG semantics and the MCA's idle-slot behaviour are recalled from the datasheet, or not
   documented in the Linux sources. They are marked [hyp].
 - The TAS5770L tables are assumed equal to the TAS2770's, as Linux does.
+
+## 9. EXP2772 receipts (silent receipts run, package 0.1.12.17, floor stage, shared pass)
+
+Source: the bench file `SPK-RCPT-EXP2772.txt` (decoder output while the speaker stream ran). Linux references:
+`sound/soc/apple/mca.c`, `drivers/dma/apple-admac.c`, `drivers/clk/clk-apple-nco.c` in
+`.local/reference/asahi-audio-src/linux`.
+
+### 9.1 What the run established [rcpt]
+
+- **The data the DMA fetched (SpkPcmRcpt).** 136 chunks. Both channels:
+  - max 0x7e160600, min 0x81e9fa00: a sine 0.1 dB below full scale;
+  - low byte 0 in every word (24 valid bits MSB-aligned, as in section 2.1);
+  - no jump.
+  - Candidate C (feed glitches) is out on the input side.
+- **The link as written and as read** (SpkLinkRcpt, 58 entries, 11 plans echoed). Every MCA word our plan writes
+  reads back as written, and each equals Linux's value for this link:
+  - FE cluster 1: MCLK_CONF, SYNCGEN, TX SERDES conf 0x00027107 (no residue in the conf), BITSTART 1, the four slot
+    masks;
+  - ports 0 and 1: ENABLES 0xe, CLOCK_SEL 0x200, DATA_SEL 0x4;
+  - NCO 1: DIV, INC1, INC2, ACCINIT;
+  - ADMAC channel 4: carve-out, bus width, FIFO, interrupt mask;
+  - DART stream 2: translate on, not locked; the page entry of the first page.
+- **H1 resolved:** TX_SRAM_SIZE = RX_SRAM_SIZE = 0x4000, i.e. 8 blocks of 2 KiB, so TX block 1 exists.
+- **No amp data.** The floor build never asked for an SDZ release (grants 0). The amps stayed unpowered and
+  SpkAmpRcpt v2 is empty.
+  - Reason: in the floor build the speaker model is evidence-only. SDZ needs a running sense capture, and sense is
+    not built. Only the stage-S build (ceiling-only mode, D11) releases SDZ without sense.
+  - The sheet's statement "the amps go ACTIVE at 0xc8 in the floor build" was wrong and is corrected.
+- **A stale receipt.** The SpkAmpRcpt v1 that the bench read in this run was left from EXP2770 (stage S, 39 reads).
+  The Parameters key survives reboots, and nothing told the reader. See 9.3.
+
+### 9.2 The four FAIL lines and the kept bits, explained
+
+| Entry | Written | Read | Explanation | Verdict |
+|---|---|---|---|---|
+| SW.ADAPTER_A_FE | 0x00204040 | 0x40204040 | Linux `mca_fe_hw_params` writes the adapter word in full with `writel_relaxed`: NCHANS [22:20], TX_NCHANS [6:5], RX_NCHANS [14:13], TX_LSB_PAD [4:0], RX_MSB_PAD [12:8], bit 30 = 0. The two adapters nobody wrote this boot (cluster 1 B, cluster 0 A) read 0x40400000: the reset value (NCHANS 4) with bit 30 set. Our full write cleared every field we own and bit 30 still reads 1, so bit 30 is read-only (or ignores writes). Linux writes the same 0 there and would read the same 1. | not a deviation; table error. v2 compares `& 0xbfffffff` and records bit 30 |
+| AD.CHAN_CTL | 0x00000000 | 0x00050000 (running) | `apple-admac.c` defines only `REG_CHAN_CTL_RST_RINGS` (bit 0). It writes RST_RINGS, then 0, then 0 again in `admac_start_current_tx`, and never reads the register. Ours is the same sequence. Bits 16 and 18 appear while the channel runs although nothing writes them: hardware channel state. The PREPARE capture (before channel setup) and the STOP capture of the next run show them outside a run. | not a deviation; table error. v2 checks bit 0 only and records the rest |
+| PTE.SLOT5.LO / .HI | not written | 0 | The engine opened a timer-driven stream: 1 ACX packet of 20480 B (StreamRcptSpk count 1), so only buffer 0 exists. `AaDmaMap` maps buffer i at IOVA slot 2 x dir + i, so slot 5 (0x240000) is used only by a second ACX packet (event-driven streams). Both ring descriptors are the two halves of the one packet: 0x200000 and 0x202800, 10240 B each. | table error. v2 expects 0 when unwritten |
+| (not checked by v1) | | | Our "slot" is a 256 KiB IOVA region; the DART L2 granule is one 16 KiB page per entry. The 20480-byte buffer is allocated as 32 KiB: two pages, 0x200000 and 0x204000, both inside slot 4. DESC1 (0x202800..0x204fff) crosses into the second page. One slot covering both is correct, but it takes two page entries, and v1 checked only the first. | v2 adds PTE.SLOT4B (0x204000), written and read |
+| NCO.CTRL | 0x80000000 (mask bit 31) | 0x80300000 | `clk-apple-nco.c` enables and disables by read-modify-write of `CTRL_ENABLE` (bit 31) only, keeping every other bit. `set_rate` writes DIV, INC1, INC2 and ACCINIT (1 << 31), and never CTRL's other bits. Our plan is the same (MODIFY mask 0x80000000, disable then enable). Bits 20-21 are therefore whatever was there before (firmware) or hardware status, the same under Linux. The rate fields read back exactly, and the measured frame rate is 48 kHz. | same as Linux. v2 reads NCO 0's CTRL beside it: the same bits on the clean headphone NCO would make them common |
+| SW.ADAPTER_B_FE, SW.ADAPTER_A_HP | not written | 0x40400000 | the reset value of an adapter nobody configured this boot (see bit 30 above) | recorded |
+| AD.DESC_RING 0x12, CHAN_INTSTATUS 0x510, FE.RX_CONF 0x00070000, FE.INTSTATE 0x1100 | | | Ring slots (write 2, read 1, no error); interrupt status without ERR (bit 6). RX conf SYNC_SEL 7 sits in a SERDES we never enable for this link (outside the BCLK_POL bit we write). Cluster interrupt state is recorded only. | recorded |
+
+**Result for section 3:** up to the pins, every register our plan writes holds the plan's value, and that value is
+Linux's for this link. The bits that differ from what was written are bits nobody writes (Linux included).
+Candidate B is narrowed to the amp side (TDM_CFG0..6 as held, the amps' clock detection), which needs a granted
+run. Candidates A and D remain open.
+
+### 9.3 Receipt changes for the next package (0.1.12.18, stage S, lowest volume step)
+
+- **Instance identity on every receipt.**
+  - At AddDevice the driver writes `AaInstance`: 24 bytes, {magic `AAIN`, version 1, a 64-bit instance id (performance
+    counter, interrupt time, context address), boot time = system time minus interrupt time}.
+  - Every REG_BINARY receipt under the service Parameters key carries the same 24 bytes appended after its own layout:
+    StreamRcpt*, PosRcpt*, JackRcpt, SdzGuardRcpt, SpkB3Rcpt, SpkAmpRcpt, SpkCircuitRcpt, SpkVolRcpt, SpkLinkRcpt,
+    SpkPcmRcpt.
+  - The decoder lists each receipt's instance as CURRENT, STALE or NO-ID. A non-current receipt is not judged: one
+    FAIL and its checks skipped.
+- **SpkLinkRcpt v2** (61 entries, 1016 B): + PTE.SLOT4B (lo/hi), + NCO0.CTRL. Page entries are echoed per 16 KiB
+  page by IOVA. A receipt never captured in this instance gives every entry SKIP and the verdict NO DATA.
+- **Amp status** (SpkAmpRcpt v2 already reads 0x22-0x25 and 0x77):
+  - the decoder names the live and latched interrupt bits that `tas2770.h` names: LAT/LIVE 0 bit 0 OTE, bit 1 OCE;
+    LAT/LIVE 1 bit 1 brownout, bit 2 VBAT_UV, bit 3 VBAT_OV;
+  - any other set bit is printed as unnamed. The Linux sources name no clock-error or TDM-error bit;
+    INT_MASK1's reset 0xb1 leaves bit 6 unmasked without naming it;
+  - TDM_CLK_DETC (0x77) is printed raw with its two 3-bit fields. Linux defines only its address, so the ratio and
+    rate encoding needs the TI datasheet [hyp until then].
+- **The plans are unchanged:** `test_plans_identical_to_exp2770_source` still passes.
