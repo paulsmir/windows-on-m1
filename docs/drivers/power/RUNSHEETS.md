@@ -707,13 +707,19 @@ contract.
 5. **HV log clean** for the whole boot: no SError line, no `IRQ PACED` / `IRQ STORM` /
    `UNHANDLED`, `BUGCHECK code=0` at the end. **Wi-Fi and Bluetooth still up** at the end of the
    boot (the same gate lines).
-6. **Stop test:** `pnputil /disable-device "ACPI\APPL0008\0" /force`, then `pnputil /enable-device "ACPI\APPL0008\0"`.
-   - **What `/force` skips:** PnPUtil's own "critical system functionality" refusal (Win11
-     22H2+), which is the whole documented text. Its success is not evidence of an orderly
-     disable. The proof is the driver's own receipts: `QuiesceReceipt 1` (not owned: live
-     session, nothing sent) written by ReleaseHardware, then a new `StartReceipt` with
-     `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`.
-   - No new receipt = FAIL of this step, whatever pnputil printed.
+6. **Stop test (corrected after EXP2787):** `/disable-device … /force` is refused on this SKU
+   ("This command is not supported on this OS product"), and plain `/disable-device` is refused
+   as a critical device. Use `pnputil /restart-device "ACPI\APPL0008\0"`.
+   - It runs SelfManagedIoCleanup → D0Exit → ReleaseHardware, then a fresh PrepareHardware →
+     D0Entry → SelfManagedIoInit. That covers everything the stop test needs: the teardown, the
+     quiesce decision, the battery-class unregister and register, and a new start.
+   - **PASS:**
+     - `QuiesceReceipt 1` (not owned: nothing sent);
+     - a new `StartReceipt` with `StartCount + 1`, `PrevQuiesce 1`, `Path 1`, `SentMgmt 0`;
+     - telemetry `LastStartStatus 0`;
+     - the battery present again in Windows.
+   - What it does **not** exercise, and nothing in B0 needs: a device left disabled across a
+     reboot, and the D3 path without ReleaseHardware (system sleep; no S0-idle is used here).
 7. **Ordered restart:** `shutdown /r /t 0`.
    - By design no SMC message is sent at shutdown (D0Exit is message-free, as in W0).
    - Host: a clean reset to the proxy (USB gone ≈ 19 s, proxy ≈ 27 s, as in EXP2734) and
@@ -727,6 +733,35 @@ contract.
   within the drift bounds, HV log clean, Wi-Fi and Bluetooth up.
 - **B0 = PASS only if both boots pass.** Then, by the architect's order, the package and
   MUCPCWIFISMC001 join the standing profile.
+
+### B0-F — AppleSmc 0.1.0.13 on the standing profile (after B0 PASS; EXP2787 functional findings)
+
+- **Single variable:** package 0.1.0.12 → **0.1.0.13**, source commit
+  `5fbbeaab9206e07fef6a076813cee4255e79f67a`.
+  - Folder `/Volumes/pwdev/public_windows/.claude/worktrees/driver-power-934be9/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.13/`.
+  - Hashes: sys `14b5e007d67202a1afb1ca3149f400dfef37c605995ab28021778bd51f5470a2`, inf
+    `c6353dd1ecd2267de8cc4dbac865ce79fb4e622f837e000936b7e3d7916ca372`, cat
+    `779a7c3dba4f27e0e82568de89161854a3bc806763736a1df4e207bdf93bad72`.
+  - The start path is identical: live attach only, no wake, no quiesce.
+- **Stage:** hash-check, `pnputil /delete-driver <0.1.0.12 oem>.inf /uninstall`, then
+  `pnputil /add-driver …\AppleSmc.inf /install` (the same as an R2b swap).
+- **PASS (all of the B0 gate, plus):**
+  1. **Refresh:** read telemetry at start + 20 s and start + 100 s.
+     - `TelemetryWrites` and `Polls` grow (≥ 3 writes in 100 s), and `Commands` grows.
+     - `Voltage` / `Capacity` / `Rate` may change between reads; a frozen snapshot is a FAIL.
+  2. **Errors 0** (runtime). `ProbeMisses` = the number of `live-fail` keys with a non-zero
+     result, plus 1 if BCF0 needed the 4-byte read. On EXP2787 firmware that is 3: AC-i 0x84,
+     CHWA 0x84, BCF0/1 0x85. The decoder shows `KEYS …/r0x84`.
+  3. **Win32_Battery: 1 instance**, `EstimatedChargeRemaining` = Windows' percentage.
+     **WMI BatteryStaticData.DesignedCapacity = 49954**, and `UniqueID` = `SMC-3S-4382MAH`
+     (`IdFallback 1`).
+  4. **One value everywhere:** telemetry `CapacityPct` = the taskbar percentage =
+     `PowerStatus.BatteryLifePercent` = `Win32_Battery.EstimatedChargeRemaining`
+     = `powercfg /batteryreport` "Current capacity / Full charge capacity". `Percent` (BUIC)
+     is Apple's own UI value and may read higher near full: 100 against 97 in EXP2787,
+     expected.
+  5. `StartDurationUs > 0` (the live-probe latency).
+- **Recovery:** reinstall 0.1.0.12 (folder `…-0.1.0.12/`).
 
 ### Stop rules (any one ends B0 and starts recovery)
 
