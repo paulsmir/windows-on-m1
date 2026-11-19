@@ -92,6 +92,11 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
     }
     /* every amp at unknown registers: ACTIVE needs a volume write; the gain cap is the machine's */
     AgInit(&ss->gate, ss->amp, ss->amp_count, m ? m->amps.amp_gain_cap_step : 0u);
+    /* SpkAmpRcpt v2: the receipt's register list is the backend's read list */
+    ss->rb.version = SS_RB_VERSION;
+    for (a = 0; ss->amp && a < ss->amp->read_count && a < SS_RB2_REGS; a++)
+        ss->rb.regs[a] = ss->amp->reads[a];
+    ss->rb.regs_count = a;
     if (!ss->model.sdz)
         AaSpkInit(&ss->model);
     ev = Ev(AA_SE_PREPARE_HW, (uint8_t)((enabled ? 1u : 0u) | (ok ? 2u : 0u)));
@@ -207,10 +212,31 @@ int SsAmpBusPowered(const struct ss_ctx *ss)
     return ss && ss->page.attached && ss->page.granted && !ss->page.hard;
 }
 
+/* SpkAmpRcpt v2: index of a register on the backend's read list (-1 when not listed). */
+static int RbIndex(const struct ss_ctx *ss, uint32_t reg)
+{
+    uint32_t i;
+
+    for (i = 0; ss->amp && i < ss->amp->read_count && i < SS_RB2_REGS; i++)
+        if (ss->amp->reads[i] == reg)
+            return (int)i;
+    return -1;
+}
+
+static void RbWritten(struct ss_ctx *ss, uint32_t amp, uint32_t reg, uint32_t value)
+{
+    int k = RbIndex(ss, reg);
+
+    if (k < 0 || amp >= AA_MAX_AMPS)
+        return;
+    ss->rb.written[amp][k] = (uint8_t)value;
+    ss->rb.written_mask[amp] |= 1u << k;
+}
+
 int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan)
 {
     struct aa_plan gated;
-    uint32_t i, old;
+    uint32_t i, old, full;
 
     if (SsAmpGate(ss, plan, &gated))
         return SS_AMP_REFUSED;
@@ -233,7 +259,8 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
         if (AgLive(&ss->gate, op))
             return SS_AMP_IO; /* F-A1: the wait before it was not proven by the clock: nothing sent */
         if (op->kind == AA_OP_MODIFY) {
-            uint32_t full = 0, again = 0;
+            uint32_t again = 0;
+            full = 0;
             old = 0;
             r = bus->read(bus->ctx, op->unit, op->offset, &old);
             if (!r)
@@ -244,8 +271,11 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
             if (!r)
                 r = bus->write(bus->ctx, op->unit, op->offset, full);
         } else {
+            full = op->value;
             r = bus->write(bus->ctx, op->unit, op->offset, op->value);
         }
+        if (!r)
+            RbWritten(ss, op->unit, op->offset, full); /* receipts (SpkAmpRcpt v2): the byte sent */
         AgDone(&ss->gate, op, r == 0);
         if (r)
             return SS_AMP_IO;
@@ -729,6 +759,40 @@ static uint32_t ModelWord(const struct ss_ctx *ss)
            ((uint32_t)(m->lease & 0xfu) << 24) | ((uint32_t)(AaFsmDesired(&m->fsm) & 0xfu) << 28);
 }
 
+/* SpkAmpRcpt v2: every listed register into the occasion's slot, after the v1 reads and decisions.  A
+ * failed read is counted and leaves its bit clear; it decides nothing. */
+static void ReadBackAll(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t why, uint64_t now)
+{
+    struct ss_amp_rb *r = &ss->rb;
+    struct ss_amp_rb2_slot *s;
+    uint32_t i, k, v;
+
+    if (why == SS_RB_PRE_ACTIVE)
+        s = &r->slot[SS_RB2_PRE_ACTIVE];
+    else if (why == SS_RB_PERIODIC)
+        s = &r->slot[SS_RB2_PERIODIC];
+    else if (why == SS_RB_STOP)
+        s = &r->slot[SS_RB2_STOP];
+    else
+        return; /* right after ACTIVE: the v1 values only (the pre-ACTIVE slot was read moments before) */
+    s->seq++;
+    s->time_lo = (uint32_t)now;
+    s->time_hi = (uint32_t)(now >> 32);
+    for (i = 0; i < ss->amp_count && i < AA_MAX_AMPS; i++) {
+        s->ok[i] = 0;
+        for (k = 0; k < r->regs_count; k++) {
+            s->val[i][k] = 0xffu;
+            r->diag_reads++;
+            if (SsAmpRead(ss, bus, i, r->regs[k], &v) != SS_AMP_OK) {
+                r->diag_fail++;
+                continue;
+            }
+            s->val[i][k] = (uint8_t)v;
+            s->ok[i] |= 1u << k;
+        }
+    }
+}
+
 static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t why, uint64_t now)
 {
     static const uint32_t roles[SS_RB_REGS] = {AA_AMP_REG_DVC, AA_AMP_REG_GAIN, AA_AMP_REG_MODE, AA_AMP_REG_LAT0,
@@ -799,6 +863,7 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
     }
     r->last_result = SS_RB_OK;
     r->model = ModelWord(ss);
+    ReadBackAll(ss, bus, why, now); /* v2: after every decision, OK exit only */
     return 0;
 }
 

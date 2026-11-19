@@ -563,11 +563,19 @@ static const struct ag_rule g_tas2770_rules[] = {
 };
 
 /* Listed reads: the B3 read-back and the latched-fault registers. */
+/* The read list (gate: reads only, refused without a grant and before the power-up delay).  The receipts package
+ * after EXP2770 (analysis 5.2) adds, read-only and page 0 (Linux tas2770.h): PLAY_CFG1 0x04, MSC_CFG0 0x07,
+ * TDM_CFG7 0x11, BO_PRV0 0x1b, INT_MASK0/1 0x20/0x21, live interrupts 0x22/0x23, VBAT 0x27/0x28, TEMP 0x29/0x2a,
+ * INT_CFG 0x30, DIN_PD 0x31, MISC_IRQ 0x32, CLK_CFG 0x3c, TDM_CLK_DETC 0x77, REV 0x7d.  Order = SpkAmpRcpt v2. */
 static const uint8_t g_tas2770_reads[] = {
-    TAS2770_REG_PAGE,      TAS2770_REG_BOOK,      TAS2770_REG_PWR_CTRL,  TAS2770_REG_PLAY_CFG0,
-    TAS2770_REG_PLAY_CFG2, TAS2770_REG_TDM_CFG0,  TAS2770_REG_TDM_CFG1,  TAS2770_REG_TDM_CFG2,
-    TAS2770_REG_TDM_CFG3,  TAS2770_REG_TDM_CFG4,  TAS2770_REG_TDM_CFG5,  TAS2770_REG_TDM_CFG6,
-    TAS2770_REG_LAT_INT0,  TAS2770_REG_LAT_INT1,
+    TAS2770_REG_PAGE,      TAS2770_REG_PWR_CTRL,  TAS2770_REG_PLAY_CFG0, 0x04u,
+    TAS2770_REG_PLAY_CFG2, 0x07u,                 TAS2770_REG_TDM_CFG0,  TAS2770_REG_TDM_CFG1,
+    TAS2770_REG_TDM_CFG2,  TAS2770_REG_TDM_CFG3,  TAS2770_REG_TDM_CFG4,  TAS2770_REG_TDM_CFG5,
+    TAS2770_REG_TDM_CFG6,  0x11u,                 0x1bu,                 0x20u,
+    0x21u,                 0x22u,                 0x23u,                 TAS2770_REG_LAT_INT0,
+    TAS2770_REG_LAT_INT1,  0x27u,                 0x28u,                 0x29u,
+    0x2au,                 0x30u,                 0x31u,                 0x32u,
+    0x3cu,                 0x77u,                 0x7du,                 TAS2770_REG_BOOK,
 };
 
 static const struct aa_amp_ops g_tas2770_ops = {

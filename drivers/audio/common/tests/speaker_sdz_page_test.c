@@ -1765,7 +1765,7 @@ static void TestAmpReadBackV2(void)
     pre = &ss.rb.slot[SS_RB2_PRE_ACTIVE];
     CHECK(pre->seq == 1u && ss.rb.diag_fail == 0u);
     for (a = 0; a < 2u; a++) {
-        CHECK(pre->ok[a] == (1u << sizeof(want)) - 1u);
+        CHECK(pre->ok[a] == (sizeof(want) >= 32u ? 0xffffffffu : (1u << (sizeof(want) & 31u)) - 1u));
         CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PWR_CTRL)] == TAS2770_PWR_CTRL_SHUTDOWN);
         CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PLAY_CFG2)] == TAS2770_DVC_LOCK_FLOOR);
         CHECK(pre->val[a][RegIdx(&ss, TAS2770_REG_PLAY_CFG0)] == 10u);
@@ -1795,7 +1795,8 @@ static void TestAmpReadBackV2(void)
     CHECK(ss.rb.diag_fail >= 1u && !((ss.rb.slot[SS_RB2_PERIODIC].ok[0] >> RegIdx(&ss, 0x77u)) & 1u));
     CHECK(ss.rb.slot[SS_RB2_PERIODIC].seq == 2u && ss.rb.last_result == SS_RB_OK);
     g_bus.read_nak_reg = -1;
-    /* stop: its own slot, read before the shutdown */
+    /* stop: its own slot, read before the shutdown (a fresh stream: the lease above ran down without ticks) */
+    UpLat(&ss, &f, 0);
     f.now += SDZP_MS(10);
     (void)SsElapse(&ss, f.now);
     Submit(&ss, AA_SE_PAUSE, f.now);

@@ -43,7 +43,19 @@ extern "C" {
  * per amp the volume, gain and power registers and the two latched-interrupt registers (0xffffffff: not
  * read), the latched baseline read before ACTIVE, and the speaker model's state at the read.
  */
-#define SS_RB_VERSION 1u
+#define SS_RB_VERSION 2u
+/* v2 (receipts package after EXP2770, analysis 5.2): every register on the backend's read list, read after the
+ * v1 reads succeeded, into a slot per occasion (the pre-ACTIVE slot is never overwritten by a later occasion),
+ * plus the bytes the executed plans wrote.  An extra read that fails is counted (diag_fail), never a fault, and
+ * nothing extra is read on a fault exit: the v1 decisions and their timing are unchanged. */
+#define SS_RB2_REGS 32u
+enum ss_rb2_slot_id { SS_RB2_PRE_ACTIVE = 0, SS_RB2_PERIODIC = 1, SS_RB2_STOP = 2, SS_RB2_SLOTS = 3 };
+struct ss_amp_rb2_slot {
+    uint32_t seq;                          /* reads into this slot so far */
+    uint32_t time_lo, time_hi;             /* 100 ns */
+    uint32_t ok[AA_MAX_AMPS];              /* bit i: regs[i] read OK */
+    uint8_t val[AA_MAX_AMPS][SS_RB2_REGS]; /* the byte read */
+};
 enum ss_rb_why { SS_RB_NONE = 0, SS_RB_PRE_ACTIVE = 1, SS_RB_ACTIVE = 2, SS_RB_PERIODIC = 3, SS_RB_STOP = 4 };
 enum ss_rb_result { SS_RB_OK = 0, SS_RB_SKIPPED = 1, SS_RB_IO = 2, SS_RB_REVOKED = 3, SS_RB_FAULT = 4, SS_RB_REFUSED = 5 };
 enum ss_rb_reg { SS_RB_DVC = 0, SS_RB_GAIN = 1, SS_RB_MODE = 2, SS_RB_LAT0 = 3, SS_RB_LAT1 = 4, SS_RB_REGS = 5 };
@@ -64,6 +76,13 @@ struct ss_amp_rb {
     uint32_t model;                       /* the model word above */
     uint32_t held_dvc;                    /* the volume value the supervisor believes held */
     uint32_t prot_state;                  /* speaker_protection state */
+    /* v2 */
+    uint32_t regs_count;                  /* the backend's read list length (<= SS_RB2_REGS) */
+    uint8_t regs[SS_RB2_REGS];            /* index -> register */
+    uint8_t written[AA_MAX_AMPS][SS_RB2_REGS]; /* the last byte the executed plans sent (MODIFY: the merged byte) */
+    uint32_t written_mask[AA_MAX_AMPS];   /* bit i: regs[i] written since SsPrepare */
+    uint32_t diag_reads, diag_fail;       /* extra reads done / failed */
+    struct ss_amp_rb2_slot slot[SS_RB2_SLOTS];
 };
 
 struct ss_ctx {
