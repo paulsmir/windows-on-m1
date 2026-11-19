@@ -36,5 +36,16 @@ class Hidden0704(unittest.TestCase):
         self.assertIn('L"WlanScanSsidUsed"', MINI)
 
 
+    def test_escan_raw_receipt_ends_before_the_ssid_entries(self):
+        # architect review of 0.1.70.4: the binary EscanReqRaw records only the fixed part of the
+        # escan request (header + params up to the channel list); the directed SSID entries
+        # follow the channel list, so no name can enter it (bytes pinned in test_bcm_escan.c)
+        self.assertEqual(BUS.count('L"EscanReqRaw"'), 1)
+        m = re.search(r"SIZE_T fl = bcm_escan_fixed_len\(Ctx->EscanVerUsed\);\n\s+if \(fl && fl <= pl\)\n"
+                      r"\s+BcmWriteReceiptBinary\(Device, L\"EscanReqRaw\", prm, \(ULONG\)fl\);", BUS)
+        self.assertIsNotNone(m)
+        esc = (ROOT / "drivers/wireless/common/bcm_escan.c").read_text()
+        self.assertIn("return 8u + lay[scan_ver].end;", esc)
+
 if __name__ == "__main__":
     unittest.main()

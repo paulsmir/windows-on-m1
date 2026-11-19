@@ -538,6 +538,29 @@ int main(void)
             assert(rd32(lp + e0 + 72) == 2 && memcmp(lp + e0 + 76, "xy", 2) == 0 && lp[e0 + 78] == 0);
             if (v >= 2)
                 assert(rd16(lp + 10) == end[v] + ro + 3u * 36u);
+            /* EscanReqRaw (BcmBus.c) records bcm_escan_fixed_len bytes: they end before the
+             * first SSID entry, and with SSIDs differ from the no-SSID request only in the
+             * channel_num count word (and the v2+ length field), so no name reaches the receipt */
+            {
+                size_t fl = bcm_escan_fixed_len(v), k;
+                size_t nn;
+                assert(fl && fl <= e0);
+                for (k = 0; k + 5u <= fl; k++)
+                    assert(memcmp(lp + k, "testa", 5) != 0);
+                for (k = 0; k + 2u <= fl; k++)
+                    assert(memcmp(lp + k, "xy", 2) != 0);
+                bn = bcm_escan_build_list(bp, sizeof(bp), v, 0x8003, 1, cs, 3);
+                for (k = 0; k < fl; k++) {
+                    int in_cn = k >= 8u + cn[v] && k < 8u + cn[v] + 4u;
+                    int in_len = v >= 2 && (k == 10u || k == 11u);
+                    if (!in_cn && !in_len)
+                        assert(lp[k] == bp[k]);
+                }
+                for (nn = 0; nn <= 3; nn++) {                     /* any channel count, incl. 0 */
+                    size_t l2 = bcm_escan_build_list_ssids(bp, sizeof(bp), v, 0x8003, 1, cs, nn, ss, sl, 2);
+                    assert(l2 >= 2u * 36u && fl <= l2 - 3u * 36u);   /* entries = the last 3 x 36 */
+                }
+            }
             /* passive: SSIDs ignored (a directed probe is an active scan) */
             bn = bcm_escan_build_list(bp, sizeof(bp), v, 0x8003, 0, cs, 3);
             ln = bcm_escan_build_list_ssids(lp, sizeof(lp), v, 0x8003, 0, cs, 3, ss, sl, 2);
