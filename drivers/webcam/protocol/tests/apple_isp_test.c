@@ -1931,7 +1931,8 @@ static void test_session_sequencer(void)
     ss_run(AISP_SS_PARENT, false, 0, &f, &rc);
     CHECK(rc != AISP_OK && !strcmp(f.trace, "P"));          /* nothing powered */
     ss_run(AISP_SS_POWER_ON, false, 0, &f, &rc);
-    CHECK(rc != AISP_OK && !strcmp(f.trace, "PNo"));        /* partial power-on undone */
+    CHECK(rc != AISP_OK && !strcmp(f.trace, "PN"));         /* the step undoes its own partial power-on
+                                                              (aisp_power_on); no second power-off (R8) */
     ss_run(AISP_SS_SVC_BOOT, false, 0, &f, &rc);
     CHECK(rc != AISP_OK && !strcmp(f.trace, "PNBo"));       /* P2: domains off */
     ss_run(AISP_SS_FW_BOOT, false, 0, &f, &rc);
@@ -1972,6 +1973,10 @@ static void test_session_sequencer(void)
                 CHECK(!strcmp(t, "P"));
                 continue;
             }
+            if (k == AISP_SS_POWER_ON) { /* the step left nothing powered */
+                CHECK(!strcmp(t, "PN"));
+                continue;
+            }
             CHECK(offs == 1 && (t[len - 1] == 'o' || t[len - 1] == 'x'));
             CHECK((strchr(t, 'c') != NULL) == booted && (strchr(t, 'z') != NULL) == booted);
             if (booted)
@@ -1984,6 +1989,126 @@ static void test_session_sequencer(void)
     ss_run(-1, false, 2, &f, &rc);
     CHECK(!strcmp(f.trace, "czx"));
     CHECK(aisp_session_power_up(NULL) == AISP_E_ARG && aisp_session_start(NULL, false) == AISP_E_ARG);
+}
+
+/* Device policy (round-2 review R1/R8): the fault consequence belongs to every
+ * teardown that starts from FAULT or with a DART fault latched; resume restarts
+ * only an acquisition that saw no fault; a fault while no channel is held is
+ * cleared.  A small model replays the Windows call points (ISR, DPC, fault
+ * work item, D3, D0 + resume, PnP stop/start, pin stop) in every order. */
+enum pm_ev { PM_ISR_FAULT, PM_DPC, PM_WORK, PM_D3, PM_D0, PM_PNP_STOP, PM_PNP_START, PM_PIN_STOP, PM_N };
+struct pm {
+    struct aisp_dev_state d;
+    bool work_queued, restarted, started_without_acquire;
+};
+static void pm_teardown(struct pm *m)
+{
+    if (aisp_policy_teardown(&m->d))
+        m->d.stream = AISP_STREAM_IDLE; /* CH_STOP + BUFFER_RETURN, scrub, shutdown */
+}
+static void pm_event(struct pm *m, enum pm_ev e)
+{
+    switch (e) {
+    case PM_ISR_FAULT: /* ISR: DART ERROR latched (only while the ISP is up) */
+        if (m->d.in_d0 && aisp_stream_needs_teardown(m->d.stream))
+            m->d.dart_faulted = true;
+        break;
+    case PM_DPC:
+        if (m->d.dart_faulted && aisp_policy_dart_fault(&m->d))
+            m->work_queued = true;
+        break;
+    case PM_WORK:
+        if (m->work_queued) {
+            m->work_queued = false;
+            pm_teardown(m);
+        }
+        break;
+    case PM_D3:
+        if (m->d.in_d0) {
+            m->d.in_d0 = false;
+            pm_teardown(m);
+        }
+        break;
+    case PM_D0:
+        if (!m->d.in_d0) {
+            m->d.in_d0 = true;
+            if (aisp_policy_resume_restart(&m->d)) {
+                m->restarted = true;
+                m->d.stream = AISP_STREAM_STREAMING;
+            }
+        }
+        break;
+    case PM_PNP_STOP:
+        pm_teardown(m);
+        break;
+    case PM_PNP_START: /* detection only, never a stream */
+        if (aisp_stream_needs_teardown(m->d.stream))
+            m->started_without_acquire = true;
+        break;
+    case PM_PIN_STOP:
+        m->d.client_acquired = false;
+        pm_teardown(m);
+        break;
+    default:
+        break;
+    }
+}
+
+static void test_device_policy(void)
+{
+    struct aisp_dev_state d;
+    memset(&d, 0, sizeof(d));
+    /* Unit decisions. */
+    aisp_policy_acquire(&d);
+    CHECK(d.client_acquired && !d.device_fault);
+    d.stream = AISP_STREAM_FAULT;
+    CHECK(aisp_policy_teardown(&d) && d.device_fault && !d.client_acquired && !d.dart_faulted);
+    d.stream = AISP_STREAM_IDLE;
+    d.in_d0 = true;
+    CHECK(!aisp_policy_resume_restart(&d)); /* no client */
+    aisp_policy_acquire(&d);                 /* a new user action clears the fault */
+    CHECK(!d.device_fault && aisp_policy_resume_restart(&d));
+    d.stream = AISP_STREAM_STREAMING;
+    d.dart_faulted = true;                   /* teardown before the DPC saw the fault */
+    CHECK(aisp_policy_teardown(&d) && d.device_fault && !d.client_acquired);
+    memset(&d, 0, sizeof(d));
+    d.dart_faulted = true;                   /* fault while no channel is held */
+    CHECK(!aisp_policy_dart_fault(&d) && !d.dart_faulted && !d.device_fault);
+    d.stream = AISP_STREAM_STREAMING;
+    d.dart_faulted = true;
+    CHECK(aisp_policy_dart_fault(&d) && d.stream == AISP_STREAM_FAULT);
+
+    /* Every order of up to six events after a fault while streaming: the
+     * stream is never restarted without a new acquisition, and every path that
+     * tears down a faulted stream records the device fault. */
+    uint32_t seqs = 0;
+    for (uint32_t code = 0; code < 7u * 7u * 7u * 7u * 7u * 7u; code++) {
+        struct pm m;
+        memset(&m, 0, sizeof(m));
+        aisp_policy_acquire(&m.d);
+        m.d.in_d0 = true;
+        m.d.stream = AISP_STREAM_STREAMING;
+        pm_event(&m, PM_ISR_FAULT);
+        uint32_t c = code;
+        for (int i = 0; i < 6; i++, c /= 7)
+            pm_event(&m, (enum pm_ev)(c % 7 + 1)); /* events after the ISR fault */
+        CHECK(!m.restarted && !m.started_without_acquire);
+        if (m.d.stream == AISP_STREAM_IDLE)
+            CHECK(m.d.device_fault && !m.d.client_acquired);
+        seqs++;
+    }
+    CHECK(seqs == 117649u);
+    /* Control: without a fault, D3 then D0 restarts an acquired stream. */
+    {
+        struct pm m;
+        memset(&m, 0, sizeof(m));
+        aisp_policy_acquire(&m.d);
+        m.d.in_d0 = true;
+        m.d.stream = AISP_STREAM_STREAMING;
+        pm_event(&m, PM_D3);
+        pm_event(&m, PM_D0);
+        CHECK(m.restarted && !m.d.device_fault);
+    }
 }
 
 int main(void)
@@ -2018,6 +2143,7 @@ int main(void)
     test_dart_errors();
     test_stream_teardown();
     test_session_sequencer();
+    test_device_policy();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }

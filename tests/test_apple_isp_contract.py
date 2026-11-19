@@ -237,19 +237,64 @@ class AppleIspContract(unittest.TestCase):
         ps = (WEBCAM / "windows/build-offline.ps1").read_text()
         self.assertRegex(ps, r"\[int\]\$NoStart = 1")
 
+    ADDRESS_CLASS = re.compile(r"phys|iova|Iova|addr|Addr|Readback|DartFault\b|DartErrorAtInit|_pa\b|Pa\b|Va\b|seg\[")
+
     def test_receipts_carry_no_identifiers(self):
-        """Privacy review P5: no sensor serial (nor a hash of it) in the
-        receipt; physical addresses only in the diagnostic build."""
+        """Privacy review P5 / round 2 R2: outside the diagnostic build the
+        receipt carries no identifier and no address - checked by the class of
+        every written value (its name and its source expression), not by a
+        list of names.  The serial is never written in any build."""
         drv = (WEBCAM / "windows/driver.c").read_text()
-        self.assertNotIn('L"AispSensorSerial"', drv)
-        self.assertIn('L"AispSensorSerialRead"', drv)
-        self.assertIn('L"AispSensorSerialLength"', drv)
-        self.assertNotIn("module_sn[i]", drv)
-        for name in ("AispFwTextPhys", "AispFwDataPhys"):
-            sites = self._preprocessor_branches(drv, f'L"{name}"')
-            self.assertTrue(sites, name)
-            for st in sites:
-                self.assertIn(("#if AISP_DIAG", False), st, name)
+        body = drv[drv.index("VOID AispWriteReceipt("):]
+        body = body[: body.index("\n}\n")]
+        self.assertNotIn('L"AispSensorSerial"', body)
+        self.assertNotIn("module_sn[i]", body)
+        stack, checked = [], 0
+        for line in body.splitlines():
+            t = line.strip()
+            if t.startswith("#if"):
+                stack.append([t, False])
+            elif t.startswith("#else") and stack:
+                stack[-1][1] = True
+            elif t.startswith("#endif") and stack:
+                stack.pop()
+            elif re.match(r"Put(Dword|Qword|Binary)\(key", t):
+                diag = any(c == "#if AISP_DIAG" and not e for c, e in stack)
+                if not diag:
+                    checked += 1
+                    self.assertIsNone(self.ADDRESS_CLASS.search(t), t)
+        self.assertGreater(checked, 20)
+
+    def test_round2_windows_layer_decisions(self):
+        """Round 2: R1 the teardown and the resume use the core policy; R3 the
+        frame pages are zeroed after DartInvalidate on the normal path; R4
+        every region is zeroed before it is freed; R6 the format is set under
+        StateLock and never by a second pin; R8 the staging scrub zeroes
+        outside the stream spinlock."""
+        hw = (WEBCAM / "windows/hw.c").read_text()
+        drv = (WEBCAM / "windows/driver.c").read_text()
+        pin = (WEBCAM / "windows/pin.c").read_text()
+
+        def fn(text, head):
+            f = text[text.index(head):]
+            return f[: f.index("\n}\n")]
+
+        self.assertIn("aisp_policy_teardown", fn(hw, "VOID AispHwStopStream("))
+        self.assertIn("aisp_policy_resume_restart", fn(drv, "static VOID AispResumeWork("))
+        self.assertIn("aisp_policy_resume_restart", fn(drv, "static void AispSetPower("))
+        self.assertIn("aisp_policy_dart_fault", fn(hw, "VOID AispDpc("))
+        shut = fn(hw, "VOID AispHwShutdown(PAISP_DEVICE Dev)\n{")
+        normal = shut[shut.index("if (Dev->Boot.phase == AISP_PHASE_READY)"):]
+        self.assertLess(normal.index("DartInvalidate(Dev);"), normal.index("ScrubFrameDma(Dev);"))
+        rel = fn(hw, "static VOID ReleaseDma(")
+        self.assertLess(rel.index("RtlZeroMemory(Dev->Region[i].Va"), rel.index("MmFreeContiguousMemory"))
+        fmt = fn(pin, "static NTSTATUS PinSetDataFormat(")
+        self.assertIn("AispStateLock(dev);", fmt)
+        self.assertIn("dev->Pin != NULL && dev->Pin != Pin", fmt)
+        scrub = fn(hw, "static VOID SsScrub(")
+        locked = scrub[scrub.index("KeAcquireSpinLock"): scrub.index("KeReleaseSpinLock")]
+        self.assertNotIn("RtlZeroMemory", locked)
+        self.assertIn("RtlZeroMemory", scrub[scrub.index("KeReleaseSpinLock"):])
 
     def test_frame_copies_scrubbed_and_setfile_states(self):
         """Privacy review P6/P7: staging is zeroed in the sequencer's scrub,
