@@ -1432,6 +1432,19 @@ static void TestLeaseAfterPreemption(void)
     CHECK(SsLeaseEnd(&ss, a) == ss.time_base + 2u * SS_TICK_TICKS);
     a.kind = AA_SA_SDZ_LOW;
     CHECK(SsLeaseEnd(&ss, a) == 0u);
+    /* through SsSdzRequest: 30 ms after the period base the page is asked for what is left, and a late
+     * landing is given back (the outcome the model reads) */
+    B3Setup(&ss, &f, 0);
+    a.kind = AA_SA_SDZ_RELEASE;
+    a.arg = 0;
+    f.now += SDZP_MS(30);
+    CHECK(SsSdzRequest(&ss, SDZP_CTRL_RELEASE, SsLeaseEnd(&ss, a)) == 0 && f.lease == 220u &&
+          f.lease_end <= SsLeaseEnd(&ss, a));
+    CHECK(SsSdzRequest(&ss, SDZP_CTRL_DROP, 0u) == 0);
+    f.now += SDZP_MS(20);
+    f.ctrl_delay = SDZP_MS(5);
+    CHECK(SsSdzRequest(&ss, SDZP_CTRL_RELEASE, SsLeaseEnd(&ss, a)) != 0 && ss.sdz_release.cls == SDZP_REVOKE &&
+          ss.sdz_release.reason == SDZP_L_LATE && f.state == SDZP_LOW && !SsAmpBusPowered(&ss));
 }
 
 /* F10: a sense block whose capture starts in the future is refused (it would read as age 0 and

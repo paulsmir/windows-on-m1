@@ -675,9 +675,58 @@ static void TestRealWait(void)
     }
 }
 
+/* F-B3 (review track A item 4): mutants that survived every suite.  (1) A software reset inside a plan
+ * or executed must clear ACTIVE eligibility: after it, ACTIVE is refused for the ACTIVE reason (not
+ * only for the settle wait) until a new gain and volume write.  (2) A listed read waits for the
+ * power-up and for that amp's reset settle. */
+static void TestResetAndReadMutants(void)
+{
+    struct ag_gate g;
+    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 10u};
+    struct aa_op act = Op(AA_OP_WRITE, 0, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_ACTIVE);
+    struct aa_op dvc = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, TAS2770_DVC_LOCK_FLOOR);
+    struct aa_op gain = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 10u);
+    struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
+    struct aa_op wait = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US);
+    struct aa_op o;
+    struct aa_plan in, out;
+
+    AgInit(&g, TAS, 2, CAP_STEP);
+    Powered(&g);
+    AgDone(&g, &dvc, 1);
+    AgDone(&g, &gain, 1);
+    o = act;
+    CHECK(AgOp(&g, &lim, &o) == 0); /* eligible before the reset */
+    /* in-plan reset: ACTIVE after it refused for the ACTIVE reason */
+    in.count = 3;
+    in.ops[0] = rst;
+    in.ops[1] = wait;
+    in.ops[2] = act;
+    CHECK(AgPlan(&g, &lim, &in, &out) == -1 && g.last_refused >> 24 == AG_R_ACTIVE);
+    in.count = 5;
+    in.ops[2] = gain;
+    in.ops[3] = dvc;
+    in.ops[4] = act;
+    CHECK(AgPlan(&g, &lim, &in, &out) == 0);
+    /* executed reset (acknowledged): the same after its wait */
+    AgDone(&g, &rst, 1);
+    AgWaited(&g, &wait, AG_POWERUP_DELAY_US);
+    o = act;
+    CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_ACTIVE);
+    /* reads: the power-up first, then that amp's settle */
+    AgInit(&g, TAS, 2, CAP_STEP);
+    CHECK(AgRead(&g, 0, TAS2770_REG_PAGE) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    Powered(&g);
+    CHECK(AgRead(&g, 0, TAS2770_REG_PAGE) == 0);
+    AgDone(&g, &rst, 1);
+    CHECK(AgRead(&g, 0, TAS2770_REG_PAGE) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    CHECK(AgRead(&g, 1, TAS2770_REG_PAGE) == 0);
+}
+
 int main(void)
 {
     TestRealWait();
+    TestResetAndReadMutants();
     TestStageCeiling();
     TestListIsThePlans();
     TestPlansPass();

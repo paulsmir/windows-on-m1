@@ -413,6 +413,18 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("int SsAmpBusPowered(const struct ss_ctx *ss);",
                       (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_supervisor.h").read_text())
 
+    def test_b3_runs_under_the_speaker_lock(self):
+        # F-B3 (review track A item 4): B3 runs with SpkLock held, so no timer tick, sense block or model event
+        # can drive SDZ or the amps in the middle of it (a mutant without the lock survived every suite).
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        ev = glue[glue.index("VOID AaSpeakerEvent"):glue.index("VOID AaSpeakerPrepare")]
+        call = ev.index("SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3)")
+        acq = ev.rfind("WdfWaitLockAcquire(Ctx->SpkLock, NULL);", 0, call)
+        self.assertGreaterEqual(acq, 0)
+        self.assertNotIn("WdfWaitLockRelease(Ctx->SpkLock);", ev[acq:call])
+        self.assertLess(call, ev.index("WdfWaitLockRelease(Ctx->SpkLock);", call))
+        self.assertLess(ev.index("Ctx->SpkB3Armed = FALSE;"), call)  # one-shot, consumed before any amp access
+
     def test_b3_prepare_without_run_trigger(self):
         # B3 trigger (flag build): a device-key switch SpeakerB3Prepare, default 0 (absent: no INF line), read at
         # PrepareHardware, run once at the next D0 entry after the amp buses are up, only with the speaker model
