@@ -82,7 +82,7 @@ class PasswordLifetime(unittest.TestCase):
         self.assertIn("BcmScrubIoctlBuffers(Ctx);", nxt[1])
         self.assertIn("out:\n    RtlSecureZeroMemory(Pmk, BCM_WSEC_PMK_LEN);", j)
         # the clear: brcmf_set_pmk(ifp, NULL, 0) after the probe
-        self.assertIn("BcmBusSaeClear(bus, &p->Res.clear_fw)", run)
+        self.assertIn("BcmBusSaeClear(bus, (LONG *)&p->Res.clear_fw)", run)
         self.assertIn("bcm_wsec_pmk_build(pmk, sizeof(pmk), NULL, 0, 0)", body(BUS, "BcmBusSaeClear"))
 
     def test_no_secret_reaches_a_receipt_trace_or_print(self):

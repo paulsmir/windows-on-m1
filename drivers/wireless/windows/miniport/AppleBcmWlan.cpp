@@ -2365,7 +2365,7 @@ static VOID WlanSaeRun(_In_ WDFDEVICE Device, _Inout_ PWLAN_SAE_PROBE p)
         KeDelayExecutionThread(KernelMode, FALSE, &to);
     }
     if (step == 0 || step >= BCM_SAE_STEP_PMK)
-        (VOID)BcmBusSaeClear(bus, &p->Res.clear_fw);
+        (VOID)BcmBusSaeClear(bus, (LONG *)&p->Res.clear_fw);
     r->assoc_status = t.assoc_status;
     r->assoc_ms = t.assoc_ms;
     r->sup_status = t.sup_status;
