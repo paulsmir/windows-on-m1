@@ -1,38 +1,5 @@
-/* Amp-write gate: the TAS2770 write list and the protection clamps (see speaker_amp_gate.h). */
+/* Amp-write gate: the backend's write list and the protection clamps (see speaker_amp_gate.h). */
 #include "speaker_amp_gate.h"
-#include "apple_audio_codecs.h"
-
-/*
- * The write list (SPEAKER_STAGE3.md 4.8 documents the same table).  Derived from
- * Tas2770PlanInit / Tas2770PlanMode / Tas2770PlanDvc; the host test proves every op of those plans
- * matches exactly one row and every row is used.
- */
-static const struct ag_rule g_list[] = {
-    {TAS2770_REG_PAGE, AA_OP_WRITE, 0xffu, AG_EXACT, 0x00u, 0, 0},          /* page 0 */
-    {TAS2770_REG_BOOK, AA_OP_WRITE, 0xffu, AG_EXACT, 0x00u, 0, 0},          /* book 0 */
-    {TAS2770_REG_SW_RST, AA_OP_WRITE, 0xffu, AG_EXACT, 0x01u, 0, 0},        /* software reset */
-    {TAS2770_REG_PWR_CTRL, AA_OP_WRITE, 0xffu, AG_MODE, 0, 0, 0},           /* ACTIVE/MUTE/SHUTDOWN, V/I sense powered */
-    {TAS2770_REG_PLAY_CFG0, AA_OP_WRITE, 0xffu, AG_GAIN, 0, 0, 0},          /* amp gain <= min(limit, stage cap) */
-    {TAS2770_REG_PLAY_CFG2, AA_OP_WRITE, 0xffu, AG_DVC, 0, 0, 0},           /* volume >= max(limit, stage ceiling) */
-    {TAS2770_REG_TDM_CFG0, AA_OP_MODIFY, 0x2fu, AG_ONE_OF, 0x06u, 0x26u, 0xd0u}, /* 48 / 44.1 kHz frame */
-    {TAS2770_REG_TDM_CFG1, AA_OP_WRITE, 0xffu, AG_EXACT, 0x03u, 0, 0},      /* RX edge, start slot (default 0x02) */
-    {TAS2770_REG_TDM_CFG2, AA_OP_WRITE, 0xffu, AG_EXACT, 0x1eu, 0, 0},      /* 32-bit words/slots, ASI1 Left (default 0x0a) */
-    {TAS2770_REG_TDM_CFG3, AA_OP_WRITE, 0xffu, AG_SLOT_PAIR, 0, 0, 0},      /* this amp's RX slot */
-    {TAS2770_REG_TDM_CFG4, AA_OP_MODIFY, TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL, AG_EXACT,
-     TAS2770_TDM_CFG4_TX_KEEPER, 0, 0xcfu}, /* idle mode "zero" (DT): keeper on, fill off */
-    {TAS2770_REG_TDM_CFG5, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* V sense slot + enable */
-    {TAS2770_REG_TDM_CFG6, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* I sense slot + enable */
-};
-
-/* Listed reads: the read-back of the B3 prepare step and the latched-fault registers. */
-static const uint8_t g_reads[] = {
-    TAS2770_REG_PAGE,      TAS2770_REG_BOOK,      TAS2770_REG_PWR_CTRL,  TAS2770_REG_PLAY_CFG0,
-    TAS2770_REG_PLAY_CFG2, TAS2770_REG_TDM_CFG0,  TAS2770_REG_TDM_CFG1,  TAS2770_REG_TDM_CFG2,
-    TAS2770_REG_TDM_CFG3,  TAS2770_REG_TDM_CFG4,  TAS2770_REG_TDM_CFG5,  TAS2770_REG_TDM_CFG6,
-    TAS2770_REG_LAT_INT0,  TAS2770_REG_LAT_INT1,
-};
-
-#define AG_LIST_N (sizeof(g_list) / sizeof(g_list[0]))
 
 static void Inc(uint32_t *c)
 {
@@ -40,21 +7,17 @@ static void Inc(uint32_t *c)
         (*c)++;
 }
 
-const struct ag_rule *AgWriteList(uint32_t *count)
+uint32_t AgCeilingDvc(const struct aa_amp_ops *amp)
 {
-    if (count)
-        *count = (uint32_t)AG_LIST_N;
-    return g_list;
+    uint32_t c;
+
+    if (!amp || !amp->dvc_reg_for_cdb)
+        return 0;
+    c = amp->dvc_reg_for_cdb(AA_SPK_STAGE_CEILING_CDB);
+    return c > amp->dvc_lock_floor ? amp->dvc_lock_floor : c; /* the ceiling is never past the floor */
 }
 
-const uint8_t *AgReadList(uint32_t *count)
-{
-    if (count)
-        *count = (uint32_t)sizeof(g_reads);
-    return g_reads;
-}
-
-void AgInit(struct ag_gate *g, uint32_t amp_count)
+void AgInit(struct ag_gate *g, const struct aa_amp_ops *amp, uint32_t amp_count, uint32_t gain_cap)
 {
     uint32_t i;
 
@@ -62,7 +25,10 @@ void AgInit(struct ag_gate *g, uint32_t amp_count)
         return;
     for (i = 0; i < sizeof(*g); i++)
         ((unsigned char *)g)[i] = 0;
-    g->amp_count = amp_count > AG_MAX_AMPS ? AG_MAX_AMPS : amp_count;
+    g->amp = amp && amp->rules && amp->dvc_reg_for_cdb ? amp : 0;
+    g->amp_count = !g->amp ? 0 : amp_count > AA_MAX_AMPS ? AA_MAX_AMPS : amp_count;
+    g->gain_cap = gain_cap;
+    g->ceiling_dvc = g->amp ? AgCeilingDvc(g->amp) : 0;
     g->powerup_due = 1; /* SDZ state unknown at start: the first transfer waits for the delay */
 }
 
@@ -72,7 +38,7 @@ void AgPowerLost(struct ag_gate *g)
 
     if (!g)
         return;
-    for (i = 0; i < AG_MAX_AMPS; i++) {
+    for (i = 0; i < AA_MAX_AMPS; i++) {
         g->dvc_written[i] = 0;
         g->gain_written[i] = 0;
     }
@@ -88,35 +54,40 @@ static int Refuse(struct ag_gate *g, const struct aa_op *op, uint32_t why)
 
 /* The state a check judges against: a copy, so a plan is judged as if its earlier ops complete. */
 struct ag_view {
-    uint8_t dvc[AG_MAX_AMPS];
-    uint8_t gain[AG_MAX_AMPS];
+    uint8_t dvc[AA_MAX_AMPS];
+    uint8_t gain[AA_MAX_AMPS];
     uint8_t powerup_due;
 };
 
 static void View(const struct ag_gate *g, struct ag_view *v)
 {
     uint32_t i;
-    for (i = 0; i < AG_MAX_AMPS; i++) {
+    for (i = 0; i < AA_MAX_AMPS; i++) {
         v->dvc[i] = g->dvc_written[i];
         v->gain[i] = g->gain_written[i];
     }
     v->powerup_due = g->powerup_due;
 }
 
-static const struct ag_rule *Find(const struct aa_op *op)
+static const struct ag_rule *Find(const struct ag_gate *g, const struct aa_op *op)
 {
     uint32_t i;
-    for (i = 0; i < AG_LIST_N; i++)
-        if (g_list[i].reg == op->offset && g_list[i].kind == op->kind && g_list[i].mask == op->mask)
-            return &g_list[i];
+    if (!g->amp)
+        return 0;
+    for (i = 0; i < g->amp->rule_count; i++) {
+        const struct ag_rule *r = &g->amp->rules[i];
+        if (r->reg == op->offset && r->kind == op->kind && r->mask == op->mask)
+            return r;
+    }
     return 0;
 }
 
 /* The rule's value check on `v` (the field for MODIFY, the whole byte for WRITE).  0 ok, -1 refused
  * (*why), 1 clamped (*v rewritten). */
-static int Judge(const struct ag_rule *r, const struct ag_limits *lim, const struct aa_op *op,
-                 const struct ag_view *view, uint32_t *v, uint32_t *why)
+static int Judge(const struct ag_gate *g, const struct ag_rule *r, const struct ag_limits *lim,
+                 const struct aa_op *op, const struct ag_view *view, uint32_t *v, uint32_t *why)
 {
+    const struct aa_amp_ops *amp = g->amp;
     uint32_t s, floor, gmax;
 
     *why = AG_R_VALUE;
@@ -124,33 +95,36 @@ static int Judge(const struct ag_rule *r, const struct ag_limits *lim, const str
         return -1;
     switch (r->check) {
     case AG_EXACT:
+    case AG_RESET:
         return *v == r->a ? 0 : -1;
     case AG_ONE_OF:
         return *v == r->a || *v == r->b ? 0 : -1;
     case AG_MODE:
-        if (*v != TAS2770_PWR_CTRL_ACTIVE && *v != TAS2770_PWR_CTRL_MUTE && *v != TAS2770_PWR_CTRL_SHUTDOWN)
+        if (*v != amp->mode[AA_AMP_MODE_ACTIVE] && *v != amp->mode[AA_AMP_MODE_MUTE] &&
+            *v != amp->mode[AA_AMP_MODE_SHUTDOWN])
             return -1;
-        if (*v == TAS2770_PWR_CTRL_ACTIVE && !(view->dvc[op->unit] && view->gain[op->unit])) {
+        if (*v == amp->mode[AA_AMP_MODE_ACTIVE] && !(view->dvc[op->unit] && view->gain[op->unit])) {
             *why = AG_R_ACTIVE; /* D8: a gain and a volume transfer since reset / SDZ low */
             return -1;
         }
         return 0;
     case AG_GAIN:
-        gmax = lim->gain_max < AA_SPK_STAGE_GAIN_CAP_STEP ? lim->gain_max : AA_SPK_STAGE_GAIN_CAP_STEP;
-        if (*v > 0x1fu)
-            return -1; /* bits 7:5 (reset default 0) */
+        /* the machine's cap: the gain the stage ceiling's power was computed at (generator check) */
+        gmax = lim->gain_max < g->gain_cap ? lim->gain_max : g->gain_cap;
+        if (*v > amp->gain_field_max)
+            return -1; /* bits outside the gain field (reset default 0) */
         if (*v > gmax) {
             *v = gmax;
             return 1;
         }
         return 0;
     case AG_DVC:
-        if (*v > TAS2770_DVC_MAX_ATTEN)
+        if (*v > amp->dvc_max_atten)
             return -1;
         /* D8: the compile-time stage ceiling, independent of the model and of any runtime state */
-        floor = lim->dvc_min > AA_SPK_STAGE_CEILING_DVC ? lim->dvc_min : AA_SPK_STAGE_CEILING_DVC;
-        if (floor > TAS2770_DVC_MAX_ATTEN)
-            floor = TAS2770_DVC_MAX_ATTEN;
+        floor = lim->dvc_min > g->ceiling_dvc ? lim->dvc_min : g->ceiling_dvc;
+        if (floor > amp->dvc_max_atten)
+            floor = amp->dvc_max_atten;
         if (*v < floor) {
             *v = floor;
             return 1;
@@ -185,21 +159,21 @@ static int Check(struct ag_gate *g, struct ag_view *view, const struct ag_limits
         return Refuse(g, op, AG_R_OP);
     if (op->unit >= g->amp_count)
         return Refuse(g, op, AG_R_UNIT);
-    r = Find(op);
+    r = Find(g, op);
     if (!r)
         return Refuse(g, op, AG_R_NOT_LISTED);
     if (view->powerup_due)
         return Refuse(g, op, AG_R_POWERUP); /* F6: 2 ms after SDZ high before the first transfer */
     v = op->value;
-    res = Judge(r, lim, op, view, &v, &why);
+    res = Judge(g, r, lim, op, view, &v, &why);
     if (res < 0)
         return Refuse(g, op, why);
-    if (op->offset == TAS2770_REG_SW_RST) {
-        view->dvc[op->unit] = 0; /* registers back at their defaults: 0 dB volume, 19 dBV gain */
+    if (r->check == AG_RESET) {
+        view->dvc[op->unit] = 0; /* registers back at the part's defaults (loud: 0 dB volume) */
         view->gain[op->unit] = 0;
-    } else if (op->offset == TAS2770_REG_PLAY_CFG2) {
+    } else if (r->check == AG_DVC) {
         view->dvc[op->unit] = 1;
-    } else if (op->offset == TAS2770_REG_PLAY_CFG0) {
+    } else if (r->check == AG_GAIN) {
         view->gain[op->unit] = 1;
     }
     op->value = v;
@@ -223,7 +197,7 @@ int AgModify(struct ag_gate *g, const struct aa_op *op, uint32_t old, uint32_t *
 {
     const struct ag_rule *r;
 
-    if (!g || !op || !full || op->kind != AA_OP_MODIFY || !(r = Find(op)))
+    if (!g || !op || !full || op->kind != AA_OP_MODIFY || !(r = Find(g, op)))
         return g && op ? Refuse(g, op, AG_R_NOT_LISTED) : -1;
     if (old > 0xffu)
         return Refuse(g, op, AG_R_VALUE);
@@ -252,8 +226,8 @@ int AgRead(struct ag_gate *g, uint32_t unit, uint32_t reg)
         return Refuse(g, &op, AG_R_UNIT);
     if (g->powerup_due)
         return Refuse(g, &op, AG_R_POWERUP);
-    for (i = 0; i < sizeof(g_reads); i++) {
-        if (g_reads[i] == reg) {
+    for (i = 0; g->amp && i < g->amp->read_count; i++) {
+        if (g->amp->reads[i] == reg) {
             Inc(&g->reads);
             return 0;
         }
@@ -263,6 +237,8 @@ int AgRead(struct ag_gate *g, uint32_t unit, uint32_t reg)
 
 void AgDone(struct ag_gate *g, const struct aa_op *op, int acked)
 {
+    const struct ag_rule *r;
+
     if (!g || !op)
         return;
     if (op->kind == AA_OP_DELAY_US) {
@@ -270,16 +246,19 @@ void AgDone(struct ag_gate *g, const struct aa_op *op, int acked)
             g->powerup_due = 0;
         return;
     }
-    if (op->unit >= AG_MAX_AMPS)
+    if (op->unit >= AA_MAX_AMPS)
         return;
     if (!acked)
         Inc(&g->io_failed);
-    if (op->offset == TAS2770_REG_SW_RST) {
+    r = Find(g, op);
+    if (!r)
+        return;
+    if (r->check == AG_RESET) {
         g->dvc_written[op->unit] = 0; /* attempted: the part may have reset either way */
         g->gain_written[op->unit] = 0;
-    } else if (op->offset == TAS2770_REG_PLAY_CFG2) {
+    } else if (r->check == AG_DVC) {
         g->dvc_written[op->unit] = acked ? 1u : 0u; /* unacknowledged: the register is unknown */
-    } else if (op->offset == TAS2770_REG_PLAY_CFG0) {
+    } else if (r->check == AG_GAIN) {
         g->gain_written[op->unit] = acked ? 1u : 0u;
     }
 }

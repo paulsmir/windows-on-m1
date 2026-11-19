@@ -12,6 +12,8 @@
 #pragma once
 
 #include "apple_audio_hw.h"
+#include "apple_audio_amp.h"
+#include "apple_audio_codecs.h" /* enum aa_codec_kind / aa_amp_kind: the part backends */
 #include "speaker_protection.h"
 
 #ifdef __cplusplus
@@ -40,16 +42,6 @@ enum aa_irq_role {
     AA_IRQ_ROLE_ADMAC = 0,
     AA_IRQ_ROLE_CODEC_I2C = 1,
     AA_IRQ_ROLE_COUNT = 2
-};
-
-enum aa_codec_kind {
-    AA_CODEC_NONE = 0,
-    AA_CODEC_CS42L83 = 1 /* M1 generation; later SoCs: add CS42L84 backend */
-};
-
-enum aa_amp_kind {
-    AA_AMP_NONE = 0,
-    AA_AMP_TAS2770 = 1 /* TAS5770L uses the TAS2770 register map */
 };
 
 enum aa_dart_type {
@@ -113,7 +105,7 @@ int32_t AaHpTargetDb(int32_t user_cdb, int32_t ceiling_db);
 
 /* Per-amplifier TDM wiring of the speaker link (machine table: speakers.amps[]). */
 struct aa_amp_link {
-    uint8_t rx_slot;      /* playback slot (TAS2770 TDM_CFG3) */
+    uint8_t rx_slot;      /* playback slot (the amp's TDM RX slot register) */
     uint8_t vsense_slot;  /* V sense TX slot (8-bit units) */
     uint8_t isense_slot;  /* I sense TX slot */
     uint8_t i2c_role;     /* aa_mmio_role of the amp's I2C controller; AA_MMIO_MAX = not in this contract */
@@ -202,12 +194,7 @@ struct aa_hp_codec_ops {
                            struct aa_plan *plan);
 };
 
-struct aa_amp_ops {
-    uint32_t dvc_lock_floor;                     /* register value that means "locked" */
-    uint32_t (*dvc_reg_for_cdb)(int32_t gain_cdb); /* rounds toward attenuation */
-    uint32_t (*amp_gain_reg)(uint32_t requested_step, uint32_t cap_step);
-};
-
+/* struct aa_amp_ops: apple_audio_amp.h.  Both tables live in apple_audio_codecs.c. */
 const struct aa_hp_codec_ops *AaHpCodecOps(enum aa_codec_kind kind);
 const struct aa_amp_ops *AaAmpOps(enum aa_amp_kind kind);
 

@@ -140,6 +140,8 @@
     "bclk_ratio": 256,
     "slot_width": 32,
     "amp_gain_cap_step": 10,
+    "stage_s_max_mw": 17,
+    "stage_s_source": "SPEAKER_STAGE3.md 4.9 (D11): S = -30 dB below full scale at the 16 dBV cap (step 10) into 4.9 ohm is 8.1 mW for a full-scale sine and 16.25 mW for a full-scale square; the bound is that figure rounded up, so a larger cap or a lower impedance refuses the contract until S is re-derived",
     "amp_slots_source": "rx_slot: macaudio.c gives the i-th codec of the speaker link the i-th set bit of the link TDM mask (DT order left, right) -> TAS2770 TDM_CFG3 left 0x00, right 0x11 (DESIGN.md 2.4); imon/vmon: DT ti,imon-slot-no / ti,vmon-slot-no",
     "sdz_ap_gpio": 181,
     "irq_ap_gpio": 182,

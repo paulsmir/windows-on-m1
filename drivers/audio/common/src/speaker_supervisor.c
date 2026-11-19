@@ -20,8 +20,8 @@ static void Inc32(uint32_t *c)
 static uint32_t DvcReg(const struct ss_ctx *ss, int32_t gain_cdb)
 {
     uint32_t reg = SpAmpDvcReg(&ss->prot, ss->amp, gain_cdb);
-    if (reg != 0xffffffffu && reg < AA_SPK_STAGE_CEILING_DVC)
-        reg = AA_SPK_STAGE_CEILING_DVC;
+    if (reg != 0xffffffffu && reg < ss->gate.ceiling_dvc)
+        reg = ss->gate.ceiling_dvc;
     return reg;
 }
 
@@ -33,9 +33,9 @@ static uint32_t CeilReg(const struct ss_ctx *ss)
     uint32_t reg;
 
     if (!ss->amp || !ss->amp->dvc_reg_for_cdb || ss->prot.state == SP_STATE_FAULT)
-        return ss->amp ? ss->amp->dvc_lock_floor : TAS2770_DVC_LOCK_FLOOR;
+        return ss->amp ? ss->amp->dvc_lock_floor : 0xffffffffu;
     reg = ss->amp->dvc_reg_for_cdb(ss->user_gain_cdb);
-    return reg < AA_SPK_STAGE_CEILING_DVC ? AA_SPK_STAGE_CEILING_DVC : reg;
+    return reg < ss->gate.ceiling_dvc ? ss->gate.ceiling_dvc : reg;
 }
 
 static int Append(struct aa_plan *dst, const struct aa_plan *src)
@@ -69,7 +69,7 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
     ss->time_base = now;
     ss->model = keep;
     ss->page = page;
-    if (m && m->protection && m->speakers.present && m->amps.count > 0 && m->amps.count <= SS_MAX_AMPS &&
+    if (m && m->protection && m->speakers.present && m->amps.count > 0 && m->amps.count <= AA_MAX_AMPS &&
         (ss->amp = AaAmpOps(m->amps.kind)) != NULL &&
         m->protection->amp_gain_cap_step <= m->amps.amp_gain_cap_step &&
         m->protection->speaker_count == m->amps.count &&
@@ -88,9 +88,10 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
     } else {
         (void)SpInit(&ss->prot, NULL, cold_boot); /* FAULT: no entry point uses parameters */
         ss->amp = m ? AaAmpOps(m->amps.kind) : NULL; /* the floor fallback still needs the backend */
-        ss->amp_count = (m && ss->amp && m->amps.count <= SS_MAX_AMPS) ? m->amps.count : 0;
+        ss->amp_count = (m && ss->amp && m->amps.count <= AA_MAX_AMPS) ? m->amps.count : 0;
     }
-    AgInit(&ss->gate, ss->amp_count); /* every amp at unknown registers: ACTIVE needs a volume write */
+    /* every amp at unknown registers: ACTIVE needs a volume write; the gain cap is the machine's */
+    AgInit(&ss->gate, ss->amp, ss->amp_count, m ? m->amps.amp_gain_cap_step : 0u);
     if (!ss->model.sdz)
         AaSpkInit(&ss->model);
     ev = Ev(AA_SE_PREPARE_HW, (uint8_t)((enabled ? 1u : 0u) | (ok ? 2u : 0u)));
@@ -119,13 +120,13 @@ int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan)
         int r;
         switch (a.kind) {
         case AA_SA_AMP_DVC:
-            r = Tas2770PlanDvc((uint8_t)i, reg, &p);
+            r = ss->amp->plan_dvc((uint8_t)i, reg, &p);
             break;
         case AA_SA_AMP_ACTIVE:
-            r = Tas2770PlanMode((uint8_t)i, TAS2770_PWR_CTRL_ACTIVE, &p);
+            r = ss->amp->plan_mode((uint8_t)i, ss->amp->mode[AA_AMP_MODE_ACTIVE], &p);
             break;
         case AA_SA_AMP_SHUTDOWN:
-            r = Tas2770PlanMode((uint8_t)i, TAS2770_PWR_CTRL_SHUTDOWN, &p);
+            r = ss->amp->plan_mode((uint8_t)i, ss->amp->mode[AA_AMP_MODE_SHUTDOWN], &p);
             break;
         default:
             return -1;
@@ -138,9 +139,9 @@ int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan)
 
 int SsAmpInitPlan(const struct ss_ctx *ss, uint32_t amp, struct aa_plan *plan)
 {
-    if (!ss || !plan || amp >= ss->amp_count)
+    if (!ss || !plan || amp >= ss->amp_count || !ss->amp)
         return -1;
-    return Tas2770PlanInit(&ss->cfg[amp], (uint8_t)amp, plan);
+    return ss->amp->plan_init(&ss->cfg[amp], (uint8_t)amp, plan);
 }
 
 struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
@@ -148,7 +149,7 @@ struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
     struct ag_limits l;
     uint32_t floor;
 
-    l.dvc_min = TAS2770_DVC_LOCK_FLOOR;
+    l.dvc_min = 0xffu; /* no backend: the gate refuses every op anyway */
     l.gain_max = 0;
     if (!ss || !ss->amp)
         return l;
@@ -157,8 +158,8 @@ struct ag_limits SsAmpLimits(const struct ss_ctx *ss)
     if (l.dvc_min == 0xffffffffu)
         l.dvc_min = floor; /* FAULT: the floor only */
 #if AA_SPK_CEILING_ONLY
-    else if (l.dvc_min > AA_SPK_STAGE_CEILING_DVC)
-        l.dvc_min = AA_SPK_STAGE_CEILING_DVC; /* D11: down to the ceiling needs no evidence (ceiling-only
+    else if (l.dvc_min > ss->gate.ceiling_dvc)
+        l.dvc_min = ss->gate.ceiling_dvc; /* D11: down to the ceiling needs no evidence (ceiling-only
                                                 * build); the gate's compile-time bound still holds */
 #endif
     if (ss->prot.p && ss->amp->amp_gain_reg)
@@ -480,7 +481,7 @@ struct aa_spk_ev SsSetUserVolume(struct ss_ctx *ss, int32_t gain_cdb)
 
 struct aa_spk_ev SsAmpLatched(struct ss_ctx *ss, uint32_t amp, uint8_t lat0, uint8_t lat1)
 {
-    if (!ss || amp >= ss->amp_count || !Tas2770LatchedFault(lat0, lat1))
+    if (!ss || amp >= ss->amp_count || !ss->amp || !ss->amp->latched_fault(lat0, lat1))
         return Ev(SS_NO_EVENT, 0);
     SpAmpFault(&ss->prot);
     return Ev(AA_SE_PROT_FAULT, 0);
@@ -546,7 +547,7 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
     struct aa_plan plan;
     struct aa_spk_act a;
     uint32_t i, k, v, res;
-    static const uint32_t regs[3] = {TAS2770_REG_PAGE, TAS2770_REG_PLAY_CFG2, TAS2770_REG_PWR_CTRL};
+    static const uint32_t roles[3] = {AA_AMP_REG_PAGE, AA_AMP_REG_DVC, AA_AMP_REG_MODE};
 
     if (!r)
         return -1;
@@ -554,7 +555,7 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
         ((unsigned char *)r)[i] = 0;
     r->version = SS_B3_RCPT_VERSION;
     r->stage = AA_SPK_STAGE_ID;
-    for (i = 0; i < SS_MAX_AMPS; i++) {
+    for (i = 0; i < AA_MAX_AMPS; i++) {
         for (k = 0; k < 3; k++)
             r->readback[i][k] = 0xffffffffu;
         r->pulse_readback[i] = 0xffffffffu;
@@ -580,15 +581,15 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
         return B3Fail(ss, r, SS_B3_STEP_FLOOR, SS_B3_IO);
     for (i = 0; i < ss->amp_count; i++)
         for (k = 0; k < 3; k++) {
-            if (SsAmpRead(ss, bus, i, regs[k], &v) != SS_AMP_OK)
+            if (SsAmpRead(ss, bus, i, ss->amp->reg[roles[k]], &v) != SS_AMP_OK)
                 return B3Fail(ss, r, SS_B3_STEP_READBACK, SS_B3_IO);
             r->readback[i][k] = v;
         }
     if (pulse) {
         /* one harmless listed write: the volume to mute (more attenuation than the floor) */
-        r->pulse_written = TAS2770_DVC_MAX_ATTEN;
+        r->pulse_written = ss->amp->dvc_max_atten;
         for (i = 0; i < ss->amp_count; i++)
-            if (Tas2770PlanDvc((uint8_t)i, TAS2770_DVC_MAX_ATTEN, &plan) || B3Run(ss, bus, &plan) != SS_B3_OK)
+            if (ss->amp->plan_dvc((uint8_t)i, ss->amp->dvc_max_atten, &plan) || B3Run(ss, bus, &plan) != SS_B3_OK)
                 return B3Fail(ss, r, SS_B3_STEP_PULSE, SS_B3_IO);
         /* the quiesce-equivalent: SDZ low through the page */
         if (SdzpDrop(&ss->page).cls != SDZP_OK) {
@@ -609,7 +610,7 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
         if (B3Delay(ss, bus, AG_POWERUP_DELAY_US) != SS_B3_OK)
             return B3Fail(ss, r, SS_B3_STEP_REGRANT, SS_B3_IO);
         for (i = 0; i < ss->amp_count; i++) {
-            if (SsAmpRead(ss, bus, i, TAS2770_REG_PLAY_CFG2, &v) != SS_AMP_OK)
+            if (SsAmpRead(ss, bus, i, ss->amp->reg[AA_AMP_REG_DVC], &v) != SS_AMP_OK)
                 return B3Fail(ss, r, SS_B3_STEP_REGRANT, SS_B3_IO);
             r->pulse_readback[i] = v;
         }

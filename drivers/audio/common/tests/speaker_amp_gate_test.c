@@ -12,6 +12,16 @@
 #include "speaker_amp_gate.h"
 #include "speaker_supervisor.h"
 
+/* The stage ceiling as the TAS2770 backend's code; the machine's gain cap (AgInit). */
+#define STAGE_CEIL_DVC Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB)
+#define CAP_STEP ((uint32_t)g_aa_machines[0]->amps.amp_gain_cap_step)
+#define TAS AaAmpOps(AA_AMP_TAS2770)
+static const struct ag_rule *AgWriteList(uint32_t *count)
+{
+    *count = TAS->rule_count;
+    return TAS->rules;
+}
+
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { if (g_fail++ < 40) fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
@@ -133,16 +143,23 @@ static void TestStageCeiling(void)
 {
     int32_t c;
 
-    /* the compile-time code is the TLV helper's answer, in both builds */
-    CHECK(AA_SPK_STAGE_CEILING_DVC == Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB));
+    struct ag_gate g;
+
+    /* the gate's code is the backend's answer for the compile-time ceiling, in both builds */
+    CHECK(AgCeilingDvc(TAS) == Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB) && AgCeilingDvc(0) == 0u);
+    AgInit(&g, TAS, 2, CAP_STEP);
+    CHECK(g.ceiling_dvc == AgCeilingDvc(TAS) && g.gain_cap == 10u && g.amp_count == 2u && g.amp == TAS);
+    AgInit(&g, TAS, 3, CAP_STEP);
+    CHECK(g.amp_count == AA_MAX_AMPS); /* the one capacity */
+    AgInit(&g, 0, 2, CAP_STEP);
+    CHECK(g.amp_count == 0u && g.amp == 0); /* no backend: every op refused */
     for (c = 100; c >= -20000; c -= 7)
-        CHECK(AA_SPK_DVC_CODE(c) == Tas2770DvcRegForCentiDb(c));
+        CHECK(Tas2770DvcRegForCentiDb(c) <= TAS2770_DVC_LOCK_FLOOR);
 #ifdef AA_SPK_STAGE_S
-    CHECK(AA_SPK_STAGE_CEILING_DVC == 60u && AA_SPK_STAGE_ID == 1u); /* -30 dB */
+    CHECK(STAGE_CEIL_DVC == 60u && AA_SPK_STAGE_ID == 1u); /* -30 dB */
 #else
-    CHECK(AA_SPK_STAGE_CEILING_DVC == TAS2770_DVC_LOCK_FLOOR && AA_SPK_STAGE_ID == 0u);
+    CHECK(STAGE_CEIL_DVC == TAS2770_DVC_LOCK_FLOOR && AA_SPK_STAGE_ID == 0u);
 #endif
-    CHECK(AA_SPK_STAGE_GAIN_CAP_STEP == 10u && g_aa_machines[0]->amps.amp_gain_cap_step == AA_SPK_STAGE_GAIN_CAP_STEP);
 }
 
 static void TestListIsThePlans(void)
@@ -216,7 +233,7 @@ static void TestRefusals(void)
     uint32_t reg, count, r;
     const struct ag_rule *list = AgWriteList(&count);
 
-    AgInit(&g, 2);
+    AgInit(&g, TAS, 2, CAP_STEP);
     /* F6: nothing before the power-up delay; a short delay does not count */
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
@@ -311,10 +328,10 @@ static void TestClamp(void)
     struct ag_gate g;
     struct ag_limits lim = {0x20u, 20u};
     struct aa_op o;
-    const uint32_t ceil = AA_SPK_STAGE_CEILING_DVC;
+    const uint32_t ceil = STAGE_CEIL_DVC;
     uint32_t v;
 
-    AgInit(&g, 2);
+    AgInit(&g, TAS, 2, CAP_STEP);
     Powered(&g);
     /* D8: the volume floor is max(limit passed in, stage ceiling), whatever the limit says */
     for (v = 0; v <= TAS2770_DVC_MAX_ATTEN; v++) {
@@ -327,9 +344,9 @@ static void TestClamp(void)
     lim.dvc_min = 0; /* a protection limit at 0 dB (cool, mis-mapped sense, F1): the ceiling still holds */
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG2, 0xffu, 0x00u);
     CHECK(AgOp(&g, &lim, &o) == (ceil ? 1 : 0) && o.value == ceil);
-    /* gain: min(limit, stage cap 10) */
+    /* gain: min(limit, the machine's cap 10) */
     o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG0, 0xffu, 0x14u);
-    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == AA_SPK_STAGE_GAIN_CAP_STEP);
+    CHECK(AgOp(&g, &lim, &o) == 1 && o.value == CAP_STEP);
     lim.gain_max = 4u;
     o = Op(AA_OP_WRITE, 1, TAS2770_REG_PLAY_CFG0, 0xffu, 0x0au);
     CHECK(AgOp(&g, &lim, &o) == 1 && o.value == 4u);
@@ -347,7 +364,7 @@ static void TestActiveNeedsGainAndVolume(void)
     struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
     struct aa_op o;
 
-    AgInit(&g, 2);
+    AgInit(&g, TAS, 2, CAP_STEP);
     Powered(&g);
     o = act;
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_ACTIVE);
@@ -388,7 +405,7 @@ static void TestPlanAllOrNothing(void)
     struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 10u};
     struct aa_plan in, out;
 
-    AgInit(&g, 2);
+    AgInit(&g, TAS, 2, CAP_STEP);
     Powered(&g);
     in.count = 4;
     in.ops[0] = Op(AA_OP_WRITE, 0, TAS2770_REG_PLAY_CFG0, 0xffu, 10u);
@@ -445,7 +462,7 @@ static void TestExecutor(void)
     CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK);
     v = g_b.regs[1][TAS2770_REG_PLAY_CFG2];
     /* LOCKED: the floor; in the ceiling-only build (S, D11) the ceiling */
-    CHECK(v >= AA_SPK_STAGE_CEILING_DVC && v == (AA_SPK_CEILING_ONLY ? AA_SPK_STAGE_CEILING_DVC : TAS2770_DVC_LOCK_FLOOR));
+    CHECK(v >= STAGE_CEIL_DVC && v == (AA_SPK_CEILING_ONLY ? STAGE_CEIL_DVC : TAS2770_DVC_LOCK_FLOOR));
     /* a refused plan never reaches the bus */
     BusReset();
     plan.count = 1;
@@ -468,14 +485,14 @@ static void TestExecutor(void)
 
 /* Track B request (D11): AMP_DVC arg 2 ("ceiling-only", model dvc CEIL) writes the more attenuating of
  * the user level and the build's ceiling, whatever the protection state short of FAULT; the gate lets
- * that write through at the ceiling, never louder than AA_SPK_STAGE_CEILING_DVC; the floor build still
+ * that write through at the ceiling, never louder than STAGE_CEIL_DVC; the floor build still
  * passes only the floor. */
 static void TestCeilingWrites(void)
 {
     static struct ss_ctx ss;
     struct aa_spk_act a;
     struct aa_plan plan, out;
-    const uint32_t ceil = AA_SPK_STAGE_CEILING_DVC;
+    const uint32_t ceil = STAGE_CEIL_DVC;
 
     Prepared(&ss);
     Powered(&ss.gate);
@@ -526,7 +543,7 @@ static void TestSupervisorLimits(void)
     cap = Tas2770AmpGainReg(ss.prot.p->amp_gain_step, g_aa_machines[0]->amps.amp_gain_cap_step);
     lim = SsAmpLimits(&ss);
     CHECK(ss.prot.state == SP_STATE_LOCKED && lim.gain_max == cap &&
-          lim.dvc_min == (AA_SPK_CEILING_ONLY ? AA_SPK_STAGE_CEILING_DVC : TAS2770_DVC_LOCK_FLOOR));
+          lim.dvc_min == (AA_SPK_CEILING_ONLY ? STAGE_CEIL_DVC : TAS2770_DVC_LOCK_FLOOR));
     /* PROTECTED with a group limit of -6 dB: the protection's least attenuation is 12 steps */
     ss.prot.state = SP_STATE_PROTECTED;
     ss.prot.group_gain_cdb = -600;
@@ -536,7 +553,7 @@ static void TestSupervisorLimits(void)
     ss.user_gain_cdb = 0;
     a.kind = AA_SA_AMP_DVC;
     a.arg = 1;
-    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(12u, AA_SPK_STAGE_CEILING_DVC, 0));
+    CHECK(SsAmpPlan(&ss, a, &plan) == 0 && plan.ops[0].value == Max3(12u, STAGE_CEIL_DVC, 0));
     CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == plan.ops[0].value && ss.gate.clamped == 0);
     /* the limit event compares against the same ceiling-bounded value: no endless rewrites */
     ss.model.dvc = AA_DVC_OPEN;
@@ -544,7 +561,7 @@ static void TestSupervisorLimits(void)
     CHECK(SsLimitEvent(&ss).kind == SS_NO_EVENT);
     /* a register value louder than both is raised */
     plan.ops[0].value = 2u;
-    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == Max3(12u, AA_SPK_STAGE_CEILING_DVC, 0) &&
+    CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == Max3(12u, STAGE_CEIL_DVC, 0) &&
           ss.gate.clamped == 1);
     /* FAULT: only the floor */
     ss.prot.state = SP_STATE_FAULT;
@@ -573,6 +590,6 @@ int main(void)
         fprintf(stderr, "speaker_amp_gate_test: %d failures\n", g_fail);
         return 1;
     }
-    printf("speaker_amp_gate_test: ok (ceiling 0x%02x)\n", (unsigned)AA_SPK_STAGE_CEILING_DVC);
+    printf("speaker_amp_gate_test: ok (ceiling 0x%02x)\n", (unsigned)STAGE_CEIL_DVC);
     return 0;
 }

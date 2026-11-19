@@ -68,6 +68,7 @@
     <ClInclude Include="..\common\include\apple_audio_hw.h" />
     <ClInclude Include="..\common\include\apple_audio_i2c.h" />
     <ClInclude Include="..\common\include\apple_audio_codecs.h" />
+    <ClInclude Include="..\common\include\apple_audio_amp.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="AppleAudio.inf" /> <!-- INF stamped/verified/catalogued by scripts/package-driver.ps1 -->

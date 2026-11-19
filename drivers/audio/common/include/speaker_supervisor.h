@@ -32,7 +32,6 @@
 extern "C" {
 #endif
 
-#define SS_MAX_AMPS 2u
 #define SS_LOCK_CDB SP_LOCK_GAIN_CDB   /* user level that SpAmpDvcReg maps to the lock floor */
 #define SS_NO_EVENT ((uint8_t)AA_SE_COUNT)
 #define SS_TICK_MS 50u                  /* the model's time unit = the protection timer period */
@@ -44,7 +43,7 @@ struct ss_ctx {
     struct aa_spk_model model;
     const struct aa_amp_ops *amp;
     uint32_t amp_count;
-    struct tas2770_link_cfg cfg[SS_MAX_AMPS];
+    struct aa_amp_cfg cfg[AA_MAX_AMPS];
     int32_t user_gain_cdb;
     uint32_t active_seq;           /* sense block sequence number at the last AMP_ACTIVE */
     uint8_t active_seq_valid;
@@ -128,9 +127,9 @@ struct ss_b3_rcpt {
     uint32_t release, release_reason; /* page class / reason of the RELEASE */
     uint32_t regrant, regrant_reason; /* the same for the pulse's re-grant */
     uint32_t grants, drops, drops_failed;
-    uint32_t readback[SS_MAX_AMPS][3];  /* PAGE, PLAY_CFG2, PWR_CTRL after init + floor (0xffffffff: not read) */
-    uint32_t pulse_written;             /* PLAY_CFG2 value written before the pulse */
-    uint32_t pulse_readback[SS_MAX_AMPS]; /* PLAY_CFG2 after the re-grant */
+    uint32_t readback[AA_MAX_AMPS][3];  /* roles PAGE, DVC, MODE after init + floor (0xffffffff: not read) */
+    uint32_t pulse_written;             /* volume value written before the pulse (dvc_max_atten) */
+    uint32_t pulse_readback[AA_MAX_AMPS]; /* the volume register after the re-grant */
     uint32_t gate_refused_plans, gate_io_failed;
 };
 int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, struct ss_b3_rcpt *r);

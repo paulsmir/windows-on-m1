@@ -3,6 +3,7 @@
  * Facts and their sources: docs/drivers/audio/DESIGN.md section 2.
  */
 #include "apple_audio_codecs.h"
+#include "apple_audio_machine.h"
 
 /*
  * CS42L42/CS42L83 datasheet table 4-5 operating points.  Rows for the
@@ -269,7 +270,7 @@ static int AmpPush(struct aa_plan *plan, uint8_t amp, uint8_t kind, uint32_t reg
     return 0;
 }
 
-int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_plan *plan)
+int Tas2770PlanInit(const struct aa_amp_cfg *cfg, uint8_t amp, struct aa_plan *plan)
 {
     uint32_t rate_bits;
     int r = 0;
@@ -491,4 +492,108 @@ int Cs42l83PlanCapturePowerDown(struct aa_plan *plan)
     r |= C_M(CS42L83_ASP_TX_SZ_EN, 0x01u, 0);
     r |= C_M(CS42L83_PWR_CTL1, CS42L83_PWR_CAPTURE, CS42L83_PWR_CAPTURE);
     return r ? -1 : 0;
+}
+
+/* ------------------------------------------------------------- backends -- */
+
+static uint32_t Cs42l83Id(uint8_t a, uint8_t b, uint8_t c)
+{
+    return Cs42l83DeviceId(a, b, c);
+}
+
+static int Cs42l83Jack(uint8_t status)
+{
+    enum cs42l83_jack j = Cs42l83JackDecode(status);
+    return j == CS42L83_JACK_PLUGGED ? 1 : (j == CS42L83_JACK_UNPLUGGED ? 0 : -1);
+}
+
+static int Cs42l83HsMic(uint8_t status)
+{
+    return Cs42l83HsTypeHasMic(Cs42l83HsTypeDecode(status));
+}
+
+static const struct aa_hp_codec_ops g_cs42l83_ops = {
+    CS42L83_CHIP_ID,
+    1u,
+    CS42L83_REG_PAGE,
+    {CS42L83_DEVID_AB, CS42L83_DEVID_CD, CS42L83_DEVID_E},
+    {CS42L83_MIXER_CHA_VOL, CS42L83_MIXER_CHB_VOL},
+    CS42L83_TSRS_PLUG_STATUS,
+    CS42L83_TS_PLUG,
+    Cs42l83Id,
+    Cs42l83PlanInit,
+    Cs42l83PlanPlaybackConfigure,
+    Cs42l83PlanPlaybackUnmuteForClock,
+    Cs42l83PlanPlaybackMute,
+    Cs42l83MixerVolumeReg,
+    Cs42l83PlanJackDetectInit,
+    Cs42l83Jack,
+    CS42L83_HS_DET_STATUS,
+    Cs42l83PlanHsTypeDetectStart,
+    Cs42l83PlanHsTypeDetectFinish,
+    Cs42l83PlanHsBiasOff,
+    Cs42l83HsMic,
+    Cs42l83PlanHpMute,
+    Cs42l83PlanCaptureFormat,
+    Cs42l83PlanCapturePowerUp,
+    Cs42l83PlanCapturePowerDown,
+    Cs42l83PlanMixerRamp,
+};
+
+/*
+ * The TAS2770 write list for the amp-write gate (SPEAKER_STAGE3.md 4.8 documents the same table).
+ * Derived from Tas2770PlanInit / Tas2770PlanMode / Tas2770PlanDvc; the host test proves every op of
+ * those plans matches exactly one row and every row is used.
+ */
+static const struct ag_rule g_tas2770_rules[] = {
+    {TAS2770_REG_PAGE, AA_OP_WRITE, 0xffu, AG_EXACT, 0x00u, 0, 0},          /* page 0 */
+    {TAS2770_REG_BOOK, AA_OP_WRITE, 0xffu, AG_EXACT, 0x00u, 0, 0},          /* book 0 */
+    {TAS2770_REG_SW_RST, AA_OP_WRITE, 0xffu, AG_RESET, 0x01u, 0, 0},        /* software reset */
+    {TAS2770_REG_PWR_CTRL, AA_OP_WRITE, 0xffu, AG_MODE, 0, 0, 0},           /* ACTIVE/MUTE/SHUTDOWN, V/I sense powered */
+    {TAS2770_REG_PLAY_CFG0, AA_OP_WRITE, 0xffu, AG_GAIN, 0, 0, 0},          /* amp gain <= min(limit, machine cap) */
+    {TAS2770_REG_PLAY_CFG2, AA_OP_WRITE, 0xffu, AG_DVC, 0, 0, 0},           /* volume >= max(limit, stage ceiling) */
+    {TAS2770_REG_TDM_CFG0, AA_OP_MODIFY, 0x2fu, AG_ONE_OF, 0x06u, 0x26u, 0xd0u}, /* 48 / 44.1 kHz frame */
+    {TAS2770_REG_TDM_CFG1, AA_OP_WRITE, 0xffu, AG_EXACT, 0x03u, 0, 0},      /* RX edge, start slot (default 0x02) */
+    {TAS2770_REG_TDM_CFG2, AA_OP_WRITE, 0xffu, AG_EXACT, 0x1eu, 0, 0},      /* 32-bit words/slots, ASI1 Left (default 0x0a) */
+    {TAS2770_REG_TDM_CFG3, AA_OP_WRITE, 0xffu, AG_SLOT_PAIR, 0, 0, 0},      /* this amp's RX slot */
+    {TAS2770_REG_TDM_CFG4, AA_OP_MODIFY, TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL, AG_EXACT,
+     TAS2770_TDM_CFG4_TX_KEEPER, 0, 0xcfu}, /* idle mode "zero" (DT): keeper on, fill off */
+    {TAS2770_REG_TDM_CFG5, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* V sense slot + enable */
+    {TAS2770_REG_TDM_CFG6, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* I sense slot + enable */
+};
+
+/* Listed reads: the B3 read-back and the latched-fault registers. */
+static const uint8_t g_tas2770_reads[] = {
+    TAS2770_REG_PAGE,      TAS2770_REG_BOOK,      TAS2770_REG_PWR_CTRL,  TAS2770_REG_PLAY_CFG0,
+    TAS2770_REG_PLAY_CFG2, TAS2770_REG_TDM_CFG0,  TAS2770_REG_TDM_CFG1,  TAS2770_REG_TDM_CFG2,
+    TAS2770_REG_TDM_CFG3,  TAS2770_REG_TDM_CFG4,  TAS2770_REG_TDM_CFG5,  TAS2770_REG_TDM_CFG6,
+    TAS2770_REG_LAT_INT0,  TAS2770_REG_LAT_INT1,
+};
+
+static const struct aa_amp_ops g_tas2770_ops = {
+    TAS2770_DVC_LOCK_FLOOR,
+    TAS2770_DVC_MAX_ATTEN,
+    TAS2770_GAIN_FIELD_MAX,
+    Tas2770DvcRegForCentiDb,
+    Tas2770AmpGainReg,
+    {TAS2770_PWR_CTRL_ACTIVE, TAS2770_PWR_CTRL_MUTE, TAS2770_PWR_CTRL_SHUTDOWN},
+    {TAS2770_REG_PAGE, TAS2770_REG_PWR_CTRL, TAS2770_REG_PLAY_CFG2, TAS2770_REG_LAT_INT0, TAS2770_REG_LAT_INT1},
+    g_tas2770_rules,
+    (uint32_t)(sizeof(g_tas2770_rules) / sizeof(g_tas2770_rules[0])),
+    g_tas2770_reads,
+    (uint32_t)sizeof(g_tas2770_reads),
+    Tas2770PlanInit,
+    Tas2770PlanMode,
+    Tas2770PlanDvc,
+    Tas2770LatchedFault,
+};
+
+const struct aa_hp_codec_ops *AaHpCodecOps(enum aa_codec_kind kind)
+{
+    return kind == AA_CODEC_CS42L83 ? &g_cs42l83_ops : NULL;
+}
+
+const struct aa_amp_ops *AaAmpOps(enum aa_amp_kind kind)
+{
+    return kind == AA_AMP_TAS2770 ? &g_tas2770_ops : NULL;
 }

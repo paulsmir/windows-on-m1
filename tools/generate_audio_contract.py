@@ -49,6 +49,27 @@ AMPS = {"tas2770": "AA_AMP_TAS2770"}
 DARTS = {"t8020": "AA_DART_GEN1"}
 # Per amp family: amp gain register -> dBV (datasheet TLV), part maximum step.
 AMP_GAIN = {"tas2770": (11.0, 0.5, 0x14)}
+# The one amp capacity: AA_MAX_AMPS in drivers/audio/common/include/apple_audio_machine.h (contract test).
+MAX_AMPS = 2
+STAGE_H = ROOT / "drivers" / "audio" / "common" / "include" / "speaker_stage.h"
+
+
+def max_amps():
+    return MAX_AMPS
+
+
+def stage_s_cdb():
+    """S, the compile-time first-sound ceiling in centi-dB below full scale (speaker_stage.h AA_SPK_STAGE_S_CDB)."""
+    return int(re.search(r"#define AA_SPK_STAGE_S_CDB \((-?\d+)\)", STAGE_H.read_text()).group(1))
+
+
+def stage_s_worst_mw(c):
+    """Power into the lowest-impedance speaker of the machine for a full-scale square at S, at the machine's
+    amp gain cap: (V_fs(cap) * 10^(S/20))^2 / Z_min * 2 (a square carries twice a sine's power), in mW.
+    The gate caps the gain at the same amp_gain_cap_step, so this bounds every build's output at S."""
+    v = 10 ** (amp_gain_dbv(c) / 20) * 10 ** (stage_s_cdb() / 2000)
+    z = min(s["z_nominal"] for s in c["speakers"]["protection"]["speakers"])
+    return v * v / z * 2 * 1000
 
 
 def _int(v):
@@ -112,8 +133,8 @@ def load_contract(path):
         raise ValueError(f"{path}: headphone ceiling hp_max_db must be -63..0 dB with a source note")
     if not hp.get("hsbias_timing_source"):
         raise ValueError(f"{path}: headset timing needs a source note (value origin or NOT FROM SOURCE reason)")
-    if not 1 <= len(spk["amps"]) <= 2 or not spk.get("amp_slots_source"):
-        raise ValueError(f"{path}: 1-2 amplifiers with a slot source note")
+    if not 1 <= len(spk["amps"]) <= MAX_AMPS or not spk.get("amp_slots_source"):
+        raise ValueError(f"{path}: 1-{MAX_AMPS} amplifiers with a slot source note")
     seen = set()
     for a in spk["amps"]:
         if not (0 <= a["rx_slot"] <= 15 and 0 <= a["vmon_slot"] <= 63 and 0 <= a["imon_slot"] <= 63) \
@@ -135,6 +156,12 @@ def load_contract(path):
     prot = spk["protection"]
     if len(prot["speakers"]) != len(spk["amps"]):
         raise ValueError(f"{path}: one protection entry per amplifier")
+    # S (compile-time, speaker_stage.h) at this machine's gain cap and impedance (review track A item 6)
+    if not spk.get("stage_s_source") or not 0 < spk["stage_s_max_mw"] <= 100:
+        raise ValueError(f"{path}: speakers.stage_s_max_mw (mW, with stage_s_source) bounds the first-sound stage")
+    if stage_s_worst_mw(c) > spk["stage_s_max_mw"]:
+        raise ValueError(f"{path}: a full-scale square at S at amp_gain_cap_step is {stage_s_worst_mw(c):.1f} mW, "
+                         f"above stage_s_max_mw {spk['stage_s_max_mw']}")
     return c
 
 

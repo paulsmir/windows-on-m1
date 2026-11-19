@@ -1047,13 +1047,13 @@ static struct aa_spk_act Act(uint8_t kind, uint8_t arg)
 /* A volume code bounded by the build's stage ceiling (D8). */
 static uint32_t Cl(uint32_t v)
 {
-    return v < AA_SPK_STAGE_CEILING_DVC ? AA_SPK_STAGE_CEILING_DVC : v;
+    return v < Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB) ? Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB) : v;
 }
 
 static void TestSpeakerPath(void)
 {
     const struct aa_machine *m = M();
-    struct tas2770_link_cfg left = {0, 2, 0, 20, 10, 48000}, right = {1, 6, 4, 20, 10, 48000};
+    struct aa_amp_cfg left = {0, 2, 0, 20, 10, 48000}, right = {1, 6, 4, 20, 10, 48000};
     struct aa_plan plan;
     struct ss_ctx ss;
     const struct aa_op *op;

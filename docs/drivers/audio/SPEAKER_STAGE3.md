@@ -322,7 +322,11 @@ nothing prevents it either.
     op refuses the whole plan (nothing written) and is counted by kind (not listed / value / unit / not an amp write /
     ACTIVE before a volume write); the counts by kind, clamps and failed transfers are in SdzGuardRcpt (v2).
   - **Write list** (TAS2770 register map, both amps; derived from `Tas2770PlanInit` / `PlanMode` / `PlanDvc`; the host
-    test proves each op of those plans matches exactly one row and every row is used):
+    test proves each op of those plans matches exactly one row and every row is used).  Portability (review track A
+    item 6): the list, the read list, the power modes and the volume range are the TAS2770 backend's table
+    (`struct aa_amp_ops` in `apple_audio_codecs.c`, contract in `apple_audio_amp.h`), selected by the machine entry's amp
+    kind; the gate and the supervisor name no part.  The amp count is bounded by `AA_MAX_AMPS`, the gain cap is the
+    machine table's `amp_gain_cap_step`, and the ceiling is the compile-time S in centi-dB converted by the backend:
 
     | Reg | Name | Op, mask | Allowed |
     |---|---|---|---|
@@ -330,8 +334,8 @@ nothing prevents it either.
     | 0x7f | BOOK | WRITE 0xff | 0x00 |
     | 0x01 | SW_RST | WRITE 0xff | 0x01 (clears "volume written") |
     | 0x02 | PWR_CTRL | WRITE 0xff (whole byte; default 0x0e) | ACTIVE 0x00 / MUTE 0x01 / SHUTDOWN 0x02 (V/I sense powered, bits 7:2 zero); ACTIVE only after a completed PLAY_CFG0 **and** PLAY_CFG2 write since the last reset or SDZ low (D8) |
-    | 0x03 | PLAY_CFG0 | WRITE 0xff (whole byte; default 0x10) | amp gain, **clamped down** to min(the protection model's `amp_gain_step`, the machine cap, `AA_SPK_STAGE_GAIN_CAP_STEP` 10 = 16 dBV); bits 7:5 zero |
-    | 0x05 | PLAY_CFG2 | WRITE 0xff | digital volume, **raised** to max(the protection limit `SpAmpDvcReg(prot, amp, 0 dB)`, the compile-time stage ceiling `AA_SPK_STAGE_CEILING_DVC`: 0xc8 floor by default, 0x3c = S with /p:AaSpkStage=S); above 0xc9 refused (D8) |
+    | 0x03 | PLAY_CFG0 | WRITE 0xff (whole byte; default 0x10) | amp gain, **clamped down** to min(the protection model's `amp_gain_step`, the machine table's `amp_gain_cap_step`, J313 10 = 16 dBV); bits 7:5 zero.  The generator refuses a machine whose cap and impedance put a full-scale square at S above its `speakers.stage_s_max_mw` (J313 16.25 mW <= 17) |
+    | 0x05 | PLAY_CFG2 | WRITE 0xff | digital volume, **raised** to max(the protection limit `SpAmpDvcReg(prot, amp, 0 dB)`, the compile-time stage ceiling `AA_SPK_STAGE_CEILING_CDB` as the backend's code (`AgCeilingDvc`): 0xc8 floor by default, 0x3c = S with /p:AaSpkStage=S); above 0xc9 refused (D8) |
     | 0x0a | TDM_CFG0 | MODIFY 0x2f, keeps 0xd0 | 0x06 (48 kHz) or 0x26 (44.1 kHz); the whole byte judged (AgModify) |
     | 0x0b | TDM_CFG1 | WRITE 0xff (default 0x02) | 0x03 |
     | 0x0c | TDM_CFG2 | WRITE 0xff (default 0x0a) | 0x1e |

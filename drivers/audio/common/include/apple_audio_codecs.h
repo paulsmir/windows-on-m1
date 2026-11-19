@@ -11,10 +11,22 @@
 #pragma once
 
 #include "apple_audio_hw.h"
+#include "apple_audio_amp.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Part kinds the machine table selects (aa_codec_desc.kind, aa_amp_desc.kind -> AaHpCodecOps / AaAmpOps). */
+enum aa_codec_kind {
+    AA_CODEC_NONE = 0,
+    AA_CODEC_CS42L83 = 1 /* M1 generation; later SoCs: add a CS42L84 backend */
+};
+
+enum aa_amp_kind {
+    AA_AMP_NONE = 0,
+    AA_AMP_TAS2770 = 1 /* TAS5770L uses the TAS2770 register map */
+};
 
 /* ---------------------------------------------------------------- CS42L83 */
 /* 16-bit register = (page << 8) | low; I2C access writes the page to 0x00
@@ -247,15 +259,9 @@ uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
 #define TAS2770_LAT0_FAULTS 0x03u   /* OCE | OTE */
 #define TAS2770_LAT1_FAULTS 0x0eu   /* VBAT OV | VBAT UV | brownout */
 
-/* One amplifier on an Apple speaker link (machine table data). */
-struct tas2770_link_cfg {
-    uint8_t rx_slot;      /* audio slot this amp plays (ASI1 "Left" = REG3[3:0]) */
-    uint8_t vsense_slot;  /* 8-bit TX slot units */
-    uint8_t isense_slot;
-    uint8_t gain_step;    /* requested amp gain step (clamped to cap) */
-    uint8_t gain_cap;     /* machine cap */
-    uint32_t sample_rate;
-};
+/* One amplifier on an Apple speaker link: struct aa_amp_cfg (apple_audio_amp.h); rx_slot = ASI1 "Left"
+ * = TDM_CFG3[3:0]. */
+#define TAS2770_GAIN_FIELD_MAX 0x1fu /* PLAY_CFG0 bits 4:0 (bits 7:5 reset default 0) */
 
 /*
  * Amp bring-up after SDZ high: page/book 0, software reset, shutdown with
@@ -265,7 +271,7 @@ struct tas2770_link_cfg {
  * part's default and the speaker model's AMP_DVC (SpAmpDvcReg) writes the floor
  * before anything can make the amp ACTIVE.
  */
-int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_plan *plan);
+int Tas2770PlanInit(const struct aa_amp_cfg *cfg, uint8_t amp, struct aa_plan *plan);
 /* PWR_CTRL mode bits only (ACTIVE / MUTE / SHUTDOWN), sense stays powered. */
 int Tas2770PlanMode(uint8_t amp, uint32_t mode, struct aa_plan *plan);
 /* Digital volume register write (the value must come from SpAmpDvcReg). */

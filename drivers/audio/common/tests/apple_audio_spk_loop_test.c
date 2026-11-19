@@ -115,18 +115,18 @@ static int BusWrite(void *ctx, uint32_t a, uint32_t reg, uint32_t value)
     g_bus_left--;
     if (reg == TAS2770_REG_PLAY_CFG2) {
         uint32_t allowed = SpAmpDvcReg(&s->ss.prot, s->ss.amp, s->ss.user_gain_cdb);
-        if (allowed != 0xffffffffu && allowed < AA_SPK_STAGE_CEILING_DVC)
-            allowed = AA_SPK_STAGE_CEILING_DVC; /* D8: the stage ceiling bounds the model's value */
+        if (allowed != 0xffffffffu && allowed < Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB))
+            allowed = Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB); /* D8: the stage ceiling bounds the model's value */
         {
             /* D11 ceiling-only (AMP_DVC arg 2): the more attenuating of the user level and the ceiling */
             uint32_t ceil_only = s->ss.amp->dvc_reg_for_cdb(s->ss.user_gain_cdb);
-            if (ceil_only < AA_SPK_STAGE_CEILING_DVC)
-                ceil_only = AA_SPK_STAGE_CEILING_DVC;
+            if (ceil_only < Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB))
+                ceil_only = Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB);
             CHECK(value == allowed || value == SpAmpDvcReg(&s->ss.prot, s->ss.amp, SS_LOCK_CDB) ||
                   (AA_SPK_CEILING_ONLY && value == ceil_only && s->ss.prot.state != SP_STATE_FAULT)); /* H3 */
         }
-        CHECK(value >= AA_SPK_STAGE_CEILING_DVC); /* D8: never louder than the build's stage */
-        if (value == AA_SPK_STAGE_CEILING_DVC && value != TAS2770_DVC_LOCK_FLOOR)
+        CHECK(value >= Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB)); /* D8: never louder than the build's stage */
+        if (value == Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB) && value != TAS2770_DVC_LOCK_FLOOR)
             g_ceiling_writes++;
         s->dvc[a] = value;
         s->written[a] = 1;
@@ -250,7 +250,7 @@ static void CheckHardware(const struct sim *s, int settled)
             continue;
 #if AA_SPK_CEILING_ONLY
         /* D11: at or below S the volume needs no evidence (the build's ceiling holds it there) */
-        if (s->dvc[i] >= AA_SPK_DVC_CODE(AA_SPK_STAGE_S_CDB))
+        if (s->dvc[i] >= Tas2770DvcRegForCentiDb(AA_SPK_STAGE_S_CDB))
             continue;
 #endif
         /* H1: output possible -> evidence no older than Asahi's 250 ms */
@@ -546,6 +546,6 @@ int main(void)
         fprintf(stderr, "apple_audio_spk_loop_test: %d failure(s)\n", g_fail);
         return 1;
     }
-    printf("apple_audio_spk_loop_test: ok (stage ceiling 0x%02x)\n", (unsigned)AA_SPK_STAGE_CEILING_DVC);
+    printf("apple_audio_spk_loop_test: ok (stage ceiling 0x%02x)\n", (unsigned)Tas2770DvcRegForCentiDb(AA_SPK_STAGE_CEILING_CDB));
     return 0;
 }
