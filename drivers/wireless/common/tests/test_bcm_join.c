@@ -292,6 +292,59 @@ static void test_algo_masks(void)
     assert(bcm_cipher_mask16(NULL, 0) == 0u);
 }
 
+/* 0.1.70.3 (P3, WIFI-PMF-DESIGN.md): PMF plan, RSN IE with MFP bits, group management cipher,
+ * IGTK key plan */
+static void test_pmf(void)
+{
+    uint32_t fw = 99, caps = 99, idx = 0, fl = 0;
+    uint8_t ie[64], base[22];
+    size_t n;
+    /* plan: ap class 2 / 1 / 0 / -1 x host MFPEnabled */
+    assert(bcm_mfp_plan(2, 1, &fw, &caps) == 0 && fw == 2u && caps == (BCM_RSN_CAP_MFPC | BCM_RSN_CAP_MFPR));
+    assert(bcm_mfp_plan(2, 0, &fw, &caps) == 0x12u && fw == 0u && caps == 0u);
+    assert(bcm_mfp_plan(1, 1, &fw, &caps) == 0 && fw == 1u && caps == BCM_RSN_CAP_MFPC);   /* PMF used, as Linux */
+    assert(bcm_mfp_plan(1, 0, &fw, &caps) == 0 && fw == 0u && caps == 0u);
+    assert(bcm_mfp_plan(0, 1, &fw, &caps) == 0 && fw == 0u && caps == 0u);
+    assert(bcm_mfp_plan(-1, 1, &fw, &caps) == 0 && fw == 0u && caps == 0u);
+    /* RSN IE: caps 0 is byte-identical to today's IE; MFP adds caps, PMKID count 0, BIP-CMAC-128 */
+    assert(bcm_rsn_ie_psk_ccmp(base, sizeof(base)) == 22);
+    n = bcm_rsn_ie_psk_ccmp_mfp(ie, sizeof(ie), 0);
+    assert(n == 22 && memcmp(ie, base, 22) == 0);
+    n = bcm_rsn_ie_psk_ccmp_mfp(ie, sizeof(ie), BCM_RSN_CAP_MFPC);
+    assert(n == 28 && ie[1] == 26 && ie[20] == 0x80 && ie[21] == 0 && ie[22] == 0 && ie[23] == 0);
+    assert(ie[24] == 0x00 && ie[25] == 0x0f && ie[26] == 0xac && ie[27] == 6);
+    assert(bcm_rsn_mfp(ie, n) == 1 && bcm_rsn_gmgmt_ok(ie, n) == 1);
+    n = bcm_rsn_ie_psk_ccmp_mfp(ie, sizeof(ie), BCM_RSN_CAP_MFPC | BCM_RSN_CAP_MFPR);
+    assert(n == 28 && ie[20] == 0xc0 && bcm_rsn_mfp(ie, n) == 2);
+    assert(bcm_rsn_ie_psk_ccmp_mfp(ie, 27, BCM_RSN_CAP_MFPC) == 0 && bcm_rsn_ie_psk_ccmp_mfp(ie, 21, 0) == 0);
+    /* group management cipher of the AP: absent (default CMAC-128) ok, CMAC-128 ok, GMAC-256 not */
+    assert(bcm_rsn_gmgmt_ok(base, 22) == 1);
+    n = bcm_rsn_ie_psk_ccmp_mfp(ie, sizeof(ie), BCM_RSN_CAP_MFPC);
+    ie[27] = 12;                                   /* BIP-GMAC-256 */
+    assert(bcm_rsn_gmgmt_ok(ie, n) == 0);
+    {
+        uint8_t pm[64];
+        /* a PMKID list of one entry before the group management cipher */
+        memcpy(pm, ie, 22);
+        pm[22] = 1; pm[23] = 0;
+        memset(pm + 24, 0xab, 16);
+        pm[40] = 0x00; pm[41] = 0x0f; pm[42] = 0xac; pm[43] = 6;
+        pm[1] = 42;
+        assert(bcm_rsn_gmgmt_ok(pm, 44) == 1);
+        pm[43] = 13;                               /* BIP-CMAC-256 */
+        assert(bcm_rsn_gmgmt_ok(pm, 44) == 0);
+        pm[1] = 41;                                /* truncated suite */
+        assert(bcm_rsn_gmgmt_ok(pm, 43) == -1);
+    }
+    /* IGTK (type 3): BIP, key id 4 / 5, 16 bytes -> index = id, PRIMARY; else refused */
+    assert(bcm_key_plan(1, 3, 0, 4, 16, &idx, &fl) == 0 && idx == 4 && fl == BCM_KEY_PRIMARY);
+    assert(bcm_key_plan(1, 3, 0, 5, 16, &idx, &fl) == 0 && idx == 5);
+    assert(bcm_key_plan(1, 3, 0, 1, 16, &idx, &fl) == -1 && bcm_key_plan(1, 3, 0, 6, 16, &idx, &fl) == -1);
+    assert(bcm_key_plan(1, 3, 0, 4, 32, &idx, &fl) == -1 && bcm_key_plan(0, 3, 0, 4, 16, &idx, &fl) == -1);
+    assert(bcm_key_plan(1, 4, 0, 6, 16, &idx, &fl) == -1);              /* BIGTK: not offered */
+    assert(bcm_key_plan(1, 2, 0, 1, 16, &idx, &fl) == 0 && idx == 1);   /* GTK unchanged */
+}
+
 int main(void)
 {
     test_scb_authorize();
@@ -301,6 +354,7 @@ int main(void)
     test_scb_autho_debounce();
     test_linkq_no_zero_speed();
     test_algo_masks();
+    test_pmf();
     static const uint8_t ssid[5] = {'t', 'e', 's', 't', '1'};
     static const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     uint8_t b[512], f[512];
