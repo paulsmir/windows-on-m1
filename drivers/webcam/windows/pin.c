@@ -213,7 +213,7 @@ static NTSTATUS PinIntersect(PVOID Context, PIRP Irp, PKSP_PIN Pin, PKSDATARANGE
         const KS_DATARANGE_VIDEO *theirs = (const KS_DATARANGE_VIDEO *)DataRange;
         LONG h = theirs->VideoInfoHeader.bmiHeader.biHeight;
         if (theirs->VideoInfoHeader.bmiHeader.biWidth != ours->VideoInfoHeader.bmiHeader.biWidth ||
-            (h != ours->VideoInfoHeader.bmiHeader.biHeight && -h != ours->VideoInfoHeader.bmiHeader.biHeight))
+            (h != ours->VideoInfoHeader.bmiHeader.biHeight && h != -ours->VideoInfoHeader.bmiHeader.biHeight))
             return STATUS_NO_MATCH;
     }
     const ULONG size = (ULONG)(sizeof(KSDATAFORMAT) + KS_SIZE_VIDEOHEADER(&ours->VideoInfoHeader));

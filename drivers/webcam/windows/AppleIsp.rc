@@ -31,8 +31,9 @@
  * 12 = 11 + the pin's own video intersect handler (S2/S3 format negotiation),
  * 13 = privacy round 3 H1-H3/G2: sticky fault seen at DIRQL, atomic latch,
  *      a fault fails a start, fault work bound to its generation; DART
- *      invalidation result (pages kept on a timeout); receipts classified. */
-#define AISP_MINOR 13
+ *      invalidation result (pages kept on a timeout); receipts classified,
+ * 14 = 13 + PinIntersect compares against our negated height (no negation of a caller LONG). */
+#define AISP_MINOR 14
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO
