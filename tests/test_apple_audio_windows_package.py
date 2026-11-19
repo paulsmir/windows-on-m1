@@ -1468,11 +1468,16 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             self.assertIn(word, ps)
 
     def test_amp_status_decode_uses_the_linux_names(self):
-        # tas2770.h names LAT_INT0 bit 1 OCE, bit 0 OTE; LAT_INT1 bit 3 VBAT_OV, bit 2 VBAT_UV, bit 1 brownout; the
-        # decoder names exactly those and prints any other set bit as unnamed; 0x77 raw (no field in the sources).
+        # The decoder names the bits tas2770.h names (LAT_INT0 bit 1 OCE, bit 0 OTE; LAT_INT1 bit 3 VBAT_OV, bit 2
+        # VBAT_UV, bit 1 brownout) and, since EXP2774, the TI datasheet SLASEM6E fields: INT_LTCH0 bit 2 TDM clock
+        # error, TDM_DET 0x77 FS_RATIO[6:3] / FS_RATE_V[2:0] (0x43 = SBCLK/FS 256, 44.1/48 kHz), CLOCK_CFG 0x3c,
+        # MISC_IRQ 0x32; any other set bit stays "unnamed".
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         block = ps[ps.index("$AmpBits = @{"):ps.index("function AmpBitText")]
-        self.assertIn("0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'}", block)
-        self.assertIn("0x25 = @{1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'}", block)
+        self.assertIn("0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'; 2 = 'TDM clock error'", block)
+        self.assertIn("0x25 = @{0 = 'PDM clock error'; 1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'", block)
+        self.assertIn("8 = 256", block)
+        self.assertIn("3 = '44.1/48 kHz'", block)
         self.assertIn("unnamed bit", ps)
-        self.assertIn("encoding: TI datasheet", ps)
+        self.assertIn("$ra = ($val -shr 3) -band 0xf; $rt = $val -band 7", ps)
+        self.assertIn("SLASEM6E", ps)

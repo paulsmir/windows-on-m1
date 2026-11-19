@@ -483,7 +483,7 @@ $SarTable = @(
     @(0x31, 'DIN_PD', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x32, 'MISC_IRQ', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x3c, 'CLK_CFG', 'REC', 0x0L, 0x0L, 0x0L, ''),
-    @(0x77, 'TDM_CLK_DETC', 'REC', 0x0L, 0x0L, 0x0L, 'the amp detected SBCLK/FS ratio and rate (raw; encoding: TI datasheet)'),
+    @(0x77, 'TDM_CLK_DETC', 'REC', 0x0L, 0x0L, 0x0L, 'TDM_DET: expect SBCLK/FS 256 and 44.1/48 kHz = 0x43 (datasheet FS_RATIO[6:3]=8, FS_RATE_V[2:0]=3)'),
     @(0x7d, 'REV', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x7f, 'BOOK', 'EQ', 0xffL, 0x00L, 0x00L, '')
 )
@@ -575,18 +575,35 @@ if ($lr -and $lr.Length -ge 40 + 61 * 16 -and [BitConverter]::ToUInt32($lr, 0) -
     }
 } else { 'SpkLinkRcpt none (or v1: this decoder reads v2)' }
 
-# Amp status bits: only what the Linux sources name (tas2770.h); any other set bit is printed as unnamed.
-# TDM_CLK_DETC (0x77, the amp's own detection of the SBCLK/FS ratio and the sample rate) has no field definition
-# in the Linux sources: printed raw with its two 3-bit fields; the encoding needs the TI datasheet.
+# Amp status bits and fields: TI TAS2770 datasheet SLASEM6E (register map 8.5.2; the Linux tas2770.h names the
+# same addresses: INT_LTCH0 0x24, INT_LTCH1 0x25, live 0x22/0x23, MISC_IRQ 0x32, CLK_CGF 0x3c, TDM_CLK_DETC 0x77,
+# which the datasheet calls TDM_DET).  Any other set bit is printed as unnamed.
 $AmpBits = @{
-    0x22 = @{0 = 'OTE(live)'; 1 = 'OCE(live)'}
-    0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'}
-    0x23 = @{1 = 'BOUT(live)'; 2 = 'VBAT_UV(live)'; 3 = 'VBAT_OV(live)'}
-    0x25 = @{1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'}
+    0x22 = @{0 = 'OTE(live)'; 1 = 'OCE(live)'; 2 = 'TDM clock error(live)'; 3 = 'limiter active(live)'; 4 = 'VBAT<inflection(live)'; 5 = 'limiter max atten(live)'; 6 = 'limiter inf hold(live)'; 7 = 'limiter mute(live)'}
+    0x24 = @{0 = 'OTE over-temperature'; 1 = 'OCE over-current'; 2 = 'TDM clock error'; 3 = 'limiter active'; 4 = 'VBAT below limiter inflection'; 5 = 'limiter max attenuation'; 6 = 'limiter infinite hold'; 7 = 'limiter mute'}
+    0x23 = @{0 = 'PDM clock error(live)'; 1 = 'BOUT(live)'; 2 = 'VBAT_UV(live)'; 3 = 'VBAT_OV(live)'; 7 = 'PDM data invalid(live)'}
+    0x25 = @{0 = 'PDM clock error'; 1 = 'BOUT brownout'; 2 = 'VBAT_UV under-voltage'; 3 = 'VBAT_OV over-voltage'; 7 = 'PDM audio data invalid'}
     0x77 = @{}
+    0x3c = @{}
+    0x32 = @{}
 }
+$AmpRatio = @{0 = 16; 1 = 24; 2 = 32; 3 = 48; 4 = 64; 5 = 96; 6 = 128; 7 = 192; 8 = 256; 9 = 384; 10 = 512; 15 = 'invalid'}
+$AmpRate = @{3 = '44.1/48 kHz'; 4 = '88.2/96 kHz'; 5 = '176.4/192 kHz'; 7 = 'error'}
 function AmpBitText($reg, $val) {
-    if ($reg -eq 0x77) { return '{TDM_CLK_DETC raw 0x' + $val.ToString('x2') + ' [5:3]=' + (($val -shr 3) -band 7) + ' [2:0]=' + ($val -band 7) + ', encoding: TI datasheet}' }
+    if ($reg -eq 0x77) {
+        $ra = ($val -shr 3) -band 0xf; $rt = $val -band 7
+        $rat = if ($AmpRatio.ContainsKey($ra)) { $AmpRatio[$ra] } else { 'reserved' }
+        $rte = if ($AmpRate.ContainsKey($rt)) { $AmpRate[$rt] } else { 'reserved' }
+        return '{TDM_DET: detected SBCLK/FS ' + $rat + ', rate ' + $rte + '}'
+    }
+    if ($reg -eq 0x3c) {
+        $ra = ($val -shr 2) -band 0xf
+        $rat = if ($AmpRatio.ContainsKey($ra)) { $AmpRatio[$ra] } else { 'reserved' }
+        return '{CLOCK_CFG: AUTO_CLK=' + ($val -band 3) + ' (datasheet: 0 auto, 1 manual), manual SBCLK/FS ' + $rat + '; reset 0x0d, never written by Linux or us}'
+    }
+    if ($reg -eq 0x32) {
+        return '{MISC_IRQ: IRQZ ' + $(if ($val -band 0x80) { 'active low' } else { 'active high' }) + ', IRQZ pin ' + $(if ($val -band 1) { 'high (no interrupt pending)' } else { 'low (interrupt pending)' }) + '}'
+    }
     $names = @()
     for ($i = 0; $i -lt 8; $i++) {
         if (($val -shr $i) -band 1) {
