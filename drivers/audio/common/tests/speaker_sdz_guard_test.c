@@ -41,7 +41,7 @@ _Static_assert(SDZP_REG_CTRL == HV_SDZG_REG_CTRL && SDZP_REG_LEASE_MS == HV_SDZG
                    SDZP_DENY_SLOTS == HV_SDZG_DENY_SLOTS && SDZP_LONG_GAP_SLOTS == HV_SDZG_LONG_GAP_SLOTS &&
                    SDZP_LONG_GAP_WORDS == HV_SDZG_LONG_GAP_WORDS * HV_SDZG_LONG_GAP_SLOTS &&
                    SDZP_REG_LONG_GAP(1) - SDZP_REG_LONG_GAP(0) == 4u * HV_SDZG_LONG_GAP_WORDS &&
-                   SDZP_REG_COVERED_GAP_MAX_US(15) == HV_SDZG_REG_COVERED_GAP_MAX_US(15),
+                   SDZP_REG_COVERED_GAP_MAX_US(13) == HV_SDZG_REG_COVERED_GAP_MAX_US(13) && SDZP_COVER_REASONS == HV_SDZG_QUIESCE_COUNT,
                "registers");
 _Static_assert(SDZP_CTRL(2, 250, 0xbeef) == HV_SDZG_CTRL(2, 250, 0xbeef) &&
                    SDZP_CTRL(SDZP_CTRL_CLEAR_MAX, 0, 1) == HV_SDZG_CTRL(HV_SDZG_CTRL_CLEAR_MAX, 0, 1) &&
@@ -137,6 +137,9 @@ static void RunTo(uint64_t t100)
 
 static void After(void)
 {
+    if (g_rt.g.refused[HV_SDZG_REFUSED_OPCODE] || g_rt.g.refused[HV_SDZG_REFUSED_RO])
+        printf("refused opcode %u ro %u offset %u width %u\n", g_rt.g.refused[HV_SDZG_REFUSED_OPCODE],
+               g_rt.g.refused[HV_SDZG_REFUSED_RO], g_rt.g.refused[HV_SDZG_REFUSED_OFFSET], g_rt.g.refused[HV_SDZG_REFUSED_WIDTH]);
     CHECK(g_rt.g.refused[HV_SDZG_REFUSED_WIDTH] == 0 && g_rt.g.refused[HV_SDZG_REFUSED_OFFSET] == 0 &&
           g_rt.g.refused[HV_SDZG_REFUSED_RO] == 0 && g_rt.g.refused[HV_SDZG_REFUSED_OPCODE] == 0);
 }
@@ -408,7 +411,7 @@ static void TestDroppedRead(void)
     CHECK(g_f.level == 0);
     CHECK(SdzpDrop(&p).cls == SDZP_OK); /* DROP is never refused locally */
     /* the lock is free again: after the retry time a new grant */
-    RunTo(p.retry_at);
+    RunTo(p.retry_at > p.low_at + SDZP_MIN_LOW ? p.retry_at : p.low_at + SDZP_MIN_LOW);
     SdzpRetryTaken(&p);
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && g_f.level == 1);
     CHECK(SdzpDrop(&p).cls == SDZP_OK);

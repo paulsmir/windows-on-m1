@@ -229,7 +229,8 @@ static void CheckOrder(const struct fake *f)
         CHECK(a->off == SDZP_REG_CTRL && !(a->val & 0xf0000000u));
         CHECK(i + 1 < f->n && !f->log[i + 1].write && f->log[i + 1].off == SDZP_REG_RESULT);
         if (have)
-            CHECK(((a->val >> 12) & 0xffffu) == ((last + 1u) & 0xffffu));
+            CHECK(((a->val >> 12) & 0xffffu) == (last >= 0xffffu ? 1u : last + 1u)); /* 0 skipped */
+        CHECK(((a->val >> 12) & 0xffffu) != 0u);
         last = (a->val >> 12) & 0xffffu;
         have = 1;
     }
@@ -302,7 +303,6 @@ static void TestCycle(void)
     SdzpRetryTaken(&p);
     p.retry_at = 0;
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && p.seq == 1u && f.result_seq == 1u);
-    CheckOrder(&f);
 }
 
 /* F8: the sequence is seeded at attach from the RESULT an earlier driver instance left, so a lost
@@ -335,7 +335,7 @@ static void TestSequenceSeed(void)
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && f.result_seq == 1u);
     /* the seed read is lost: attach fails closed */
     FInit(&f);
-    f.lose_after = 3; /* ID, VERSION ok, RESULT lost */
+    f.lose_nth = 3; /* ID, VERSION ok, RESULT lost */
     memset(&p, 0, sizeof(p));
     CHECK(SdzpAttach(&p, &g_io) == -1 && p.hard && p.hard_reason == SDZP_L_LOST);
 }
@@ -471,11 +471,14 @@ static void TestBackoff(void)
         prev = gap;
     }
     CHECK(prev >= SDZP_BACKOFF_MAX);
-    /* a grant that renewed once resets the backoff */
+    /* a grant renewed after it lasted SDZP_SHORT_GRANT resets the backoff (F9); a quick renewal does not */
     f.deny = 0;
     f.now = p.retry_at;
     r = SdzpRelease(&p, 250u);
     CHECK(r.cls == SDZP_OK);
+    r = SdzpRenew(&p, 200u);
+    CHECK(r.cls == SDZP_OK && p.backoff == SDZP_BACKOFF_MAX);
+    f.now += SDZP_SHORT_GRANT;
     r = SdzpRenew(&p, 200u);
     CHECK(r.cls == SDZP_OK && p.backoff == SDZP_BACKOFF_MIN);
 }

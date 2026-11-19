@@ -1,4 +1,4 @@
-/* Guest side of m1n1's SDZ guard page, layout 4 / protocol v4 (see speaker_sdz_page.h). */
+/* Guest side of m1n1's SDZ guard page, layout 5 / protocol v4 (see speaker_sdz_page.h). */
 #include "speaker_sdz_page.h"
 
 #define NO_STATE 0xffu
@@ -85,14 +85,21 @@ static struct sdzp_res Finish(struct sdzp *p, uint8_t cmd, struct sdzp_res r)
     return r;
 }
 
-/* An all-ones read: the page is lost for this device's lifetime. */
+/* An all-ones read: the access was dropped (guard lock busy 1 ms).  Transient (F9): latched only
+ * after SDZP_LOST_CAP of them in the device's lifetime. */
 static int Lost(struct sdzp *p, uint32_t v)
 {
     if (v != SDZP_DROPPED)
         return 0;
     Inc(&p->lost_reads);
-    Latch(p, SDZP_L_LOST);
+    if (p->lost_reads > SDZP_LOST_CAP)
+        Latch(p, SDZP_L_LOST);
     return 1;
+}
+
+static uint16_t NextSeq(uint16_t seq)
+{
+    return (uint16_t)(seq >= 0xffffu ? 1u : seq + 1u); /* 1..0xffff: 0 is reserved (B6) */
 }
 
 /* One command: one CTRL write (opcode, lease, the next sequence), then RESULT, which must echo the
@@ -102,7 +109,7 @@ static int Cmd(struct sdzp *p, uint32_t op, uint32_t lease, uint32_t *res, uint8
 {
     uint32_t r;
 
-    p->seq = (uint16_t)(p->seq + 1u);
+    p->seq = NextSeq(p->seq);
     Wr(p, SDZP_REG_CTRL, SDZP_CTRL(op, lease, p->seq));
     r = Rd(p, SDZP_REG_RESULT);
     if (Lost(p, r)) {
@@ -161,38 +168,70 @@ static uint8_t PageReason(uint32_t result)
     return (uint8_t)(code < SDZP_R_PAGE_CODES ? code : SDZP_L_UNEXPECTED);
 }
 
+/* A grant this driver held ended by m1n1's decision (revoke, refusal, fault).  F9: a short one
+ * (< SDZP_SHORT_GRANT) extends the run of short grants; SDZP_CYCLE_CAP in a row latch HARD.
+ * Returns 1 when the cap latched. */
+static int GrantEnded(struct sdzp *p)
+{
+    uint64_t now;
+
+    if (!p->granted_at)
+        return 0;
+    now = Now(p);
+    if (now - p->granted_at < SDZP_SHORT_GRANT) {
+        Inc(&p->short_grants);
+        p->short_run++;
+    } else {
+        p->short_run = 0;
+    }
+    p->granted_at = 0;
+    if (p->short_run >= SDZP_CYCLE_CAP) {
+        Latch(p, SDZP_L_CYCLE);
+        return 1;
+    }
+    return 0;
+}
+
+/* A transient condition (an all-ones read below the cap) or a latch: drop SDZ if asked, then RETRY
+ * with the backoff, or HARD when latched. */
+static struct sdzp_res Broken(struct sdzp *p, uint8_t cmd, uint8_t why, int drop)
+{
+    if (drop)
+        (void)DropVerified(p, 1);
+    p->granted = 0;
+    if (why == SDZP_L_LOST && !p->hard) {
+        Schedule(p);
+        return Finish(p, cmd, Res(SDZP_RETRY, SDZP_L_LOST, NO_STATE, 0));
+    }
+    Latch(p, why);
+    return Finish(p, cmd, Res(SDZP_HARD, p->hard_reason ? p->hard_reason : why, NO_STATE, 0));
+}
+
 /* After a refused command: keep STATUS as answered, DROP the page back to LOW, then retry later or
  * latch.  state: the page state the answer implies (DENIED or REVOKED). */
 static struct sdzp_res Refused(struct sdzp *p, uint8_t cmd, uint8_t state, uint8_t reason)
 {
     uint8_t cls = (uint8_t)(reason == SDZP_L_UNEXPECTED ? SDZP_HARD : SdzpClassify(reason));
     int ended_high = p->granted || state == SDZP_REVOKED;
+    int capped = p->granted ? GrantEnded(p) : 0;
     uint32_t st = Rd(p, SDZP_REG_STATUS); /* the answer as given, for the receipt (before the DROP) */
 
     if (Lost(p, st)) {
-        (void)DropVerified(p, 1);
-        return Finish(p, cmd, Res(SDZP_HARD, SDZP_L_LOST, state, 1));
+        struct sdzp_res r = Broken(p, cmd, SDZP_L_LOST, 1);
+        r.state = state;
+        r.low = 1;
+        return r;
     }
     p->last_status = st;
     p->granted = 0;
     (void)DropVerified(p, ended_high);
-    if (p->hard && cls != SDZP_HARD) /* the DROP's answer was lost or foreign */
+    if (p->hard && cls != SDZP_HARD) /* the DROP's answer was foreign, the cap was reached, or lost past the cap */
         return Finish(p, cmd, Res(SDZP_HARD, p->hard_reason, state, 1));
     if (cls == SDZP_HARD)
         Latch(p, reason);
-    else
+    else if (!capped)
         Schedule(p);
     return Finish(p, cmd, Res(cls, reason, state, 1));
-}
-
-/* The command was lost, foreign or answered in a way this layout does not produce: HARD, and SDZ
- * dropped (a DROP is attempted whatever the state). */
-static struct sdzp_res Broken(struct sdzp *p, uint8_t cmd, uint8_t why, int drop)
-{
-    if (drop)
-        (void)DropVerified(p, 1);
-    Latch(p, why);
-    return Finish(p, cmd, Res(SDZP_HARD, p->hard_reason ? p->hard_reason : why, NO_STATE, 0));
 }
 
 static void Reset(struct sdzp *p)
@@ -203,7 +242,7 @@ static void Reset(struct sdzp *p)
 
 int SdzpAttach(struct sdzp *p, const struct sdzp_io *io)
 {
-    uint32_t id, ver;
+    uint32_t id, ver, res;
 
     if (!p)
         return -1;
@@ -216,15 +255,24 @@ int SdzpAttach(struct sdzp *p, const struct sdzp_io *io)
         return -1;
     }
     id = Rd(p, SDZP_REG_ID);
-    if (Lost(p, id))
-        return -1;
     ver = Rd(p, SDZP_REG_VERSION);
-    if (Lost(p, ver))
+    if (id == SDZP_DROPPED || ver == SDZP_DROPPED) {
+        Inc(&p->lost_reads);
+        Latch(p, SDZP_L_LOST); /* attach is once per PrepareHardware: fail closed */
         return -1;
+    }
     if (id != SDZP_ID_VALUE || ver != SDZP_LAYOUT) {
         Latch(p, SDZP_L_IDENTITY);
         return -1;
     }
+    /* F8: continue after the sequence an earlier instance left in RESULT */
+    res = Rd(p, SDZP_REG_RESULT);
+    if (res == SDZP_DROPPED) {
+        Inc(&p->lost_reads);
+        Latch(p, SDZP_L_LOST);
+        return -1;
+    }
+    p->seq = (uint16_t)SDZP_RESULT_SEQ(res);
     p->attached = 1;
     return p->hard ? -1 : 0;
 }
@@ -305,6 +353,9 @@ struct sdzp_res SdzpRelease(struct sdzp *p, uint32_t lease_ms)
             return Broken(p, cmd, SDZP_L_LOST, 1);
         p->generation = gen;
         p->granted = 1;
+        p->granted_at = Now(p);
+        if (!p->granted_at)
+            p->granted_at = 1u;
         Inc(&p->grants);
         return Finish(p, cmd, Res(SDZP_OK, SDZP_R_NONE, SDZP_GRANTED, 0));
     case SDZP_RES_DENIED:
@@ -354,11 +405,15 @@ struct sdzp_res SdzpRenew(struct sdzp *p, uint32_t lease_ms)
             return Broken(p, cmd, SDZP_L_LOST, 0);
         if (gen != p->generation) {
             /* a revoke and a grant this driver did not make happened in between */
+            (void)GrantEnded(p);
             p->granted = 0;
             return Finish(p, cmd, Res(SDZP_FAULT, SDZP_L_GENERATION, SDZP_GRANTED, 0));
         }
         Inc(&p->renewed);
-        p->backoff = SDZP_BACKOFF_MIN; /* a grant that lasted into a renewal */
+        if (p->granted_at && Now(p) - p->granted_at >= SDZP_SHORT_GRANT) {
+            p->backoff = SDZP_BACKOFF_MIN; /* a grant that lasted: the cycle is healthy */
+            p->short_run = 0;
+        }
         return Finish(p, cmd, Res(SDZP_OK, SDZP_R_NONE, SDZP_GRANTED, 0));
     case SDZP_RES_REVOKED:
     case SDZP_RES_BAD_LEASE:
@@ -381,7 +436,8 @@ struct sdzp_res SdzpDrop(struct sdzp *p)
         Inc(&p->drops_failed);
         return Finish(p, cmd, Res(SDZP_HARD, SDZP_L_NO_PAGE, NO_STATE, 0));
     }
-    /* the model drops only what it believes high */
+    /* the model drops only what it believes high; its own end of a grant is not a short grant */
+    p->granted_at = 0;
     if (!DropVerified(p, 1))
         return Finish(p, cmd, Res(SDZP_HARD, p->hard ? p->hard_reason : SDZP_L_LOST, NO_STATE, 0));
     return Finish(p, cmd, Res(SDZP_OK, SDZP_R_NONE, SDZP_LOW, 1));
@@ -454,7 +510,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out)
 
 void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sdzp_rcpt *r)
 {
-    const struct sdzp *q = p; /* reads only: no read of layout 4 has a side effect */
+    const struct sdzp *q = p; /* reads only: no read of layout 5 changes a receipt */
     uint32_t i;
 
     if (!r)
@@ -485,6 +541,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     r->lease_clamped = p->lease_clamped;
     r->foreign = p->foreign;
     r->clear_max_cmds = p->clear_max_cmds;
+    r->short_grants = p->short_grants;
     for (i = 0; i < SDZP_R_SLOTS; i++)
         r->by_reason[i] = p->by_reason[i];
     if (probe && probe->flags) {
@@ -538,5 +595,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     for (i = 0; i < SDZP_DENY_SLOTS; i++)
         r->deny[i] = Rd(q, SDZP_REG_DENY(i));
     for (i = 0; i < SDZP_LONG_GAP_WORDS; i++)
-        r->long_gap[i] = Rd(q, SDZP_REG_LONG_GAP(i / 3u) + 4u * (i % 3u));
+        r->long_gap[i] = Rd(q, SDZP_REG_LONG_GAP(i / 5u) + 4u * (i % 5u));
+    for (i = 0; i < SDZP_COVER_REASONS; i++)
+        r->covered_gap_max_us[i] = Rd(q, SDZP_REG_COVERED_GAP_MAX_US(i));
 }

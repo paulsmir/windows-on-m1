@@ -129,7 +129,7 @@ enum sdzp_result {
 #define SDZP_CPUS 16u
 #define SDZP_DENY_SLOTS 32u
 #define SDZP_LONG_GAP_SLOTS 8u
-#define SDZP_COVER_REASONS 16u
+#define SDZP_COVER_REASONS 14u /* = the quiesce reasons (the guard serves 0x300 + 4r for r < 14) */
 
 enum sdzp_state { SDZP_LOW = 0, SDZP_GRANTED = 1, SDZP_DENIED = 2, SDZP_REVOKED = 3 };
 
