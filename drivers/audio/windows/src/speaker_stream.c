@@ -1,0 +1,431 @@
+#include "apple_audio_device.h"
+
+#ifdef AA_SPEAKER_PROTECTION
+
+/*
+ * AppleAudio track B: the speaker render stream (SPEAKER_STAGE3.md 5b P3, TX part; architect decisions
+ * D9 / D11: first sound at the build's stage ceiling S, no sense data).
+ *
+ * Compiled only with the build flag AA_SPEAKER_PROTECTION; the circuit joins the device only when the
+ * INF switch enabled the speaker model and the machine table names a speaker TX channel.
+ *
+ * Who owns what (no lock is held across the other's):
+ *   - the speaker model (SpkLock, speaker.c drain): the speaker link and the TX data, as its FSM actions
+ *     FSM_PREPARE (FE cluster configured, BE ports routed, NCO, clocks ON - BCLK/FSYNC run from here,
+ *     before any SDZ release, so the amps never leave shutdown on a stopped clock: TAS2770 clock-error
+ *     detection), FSM_START (TX SERDES arm, ADMAC channel start over the granted packets, SERDES run),
+ *     FSM_STOP (SERDES and channel stop, after the amps went to the floor and shutdown - the model's
+ *     order) and FSM_UNPREPARE (FE clocks off, ports off, only with SDZ low); "link running" for the amp
+ *     executor is the model's fsm.hw (PREPARED = clocks on, STREAMING = data), so the amp writes of
+ *     track A need no extra hook: the model never asks for ACTIVE before STREAMING and never stops the
+ *     link before the amps are shut down;
+ *   - the device model (LinkLock, headphone.c): packet memory, the DART slots (IOVA 0x200000/0x240000)
+ *     and the DMA grant (AaSpeakerDmaAction: its FSM_START grants, its FSM_STOP revokes and stops the
+ *     data if a misordered FreeRtPackets/Dx found it running);
+ *   - SpkDmaGranted / SpkLinkValid / SpkLink / Running under StreamLock are the only shared state.
+ * The link is built only by AaMachineSpeakerLink for the speaker model's current action (the forbidden
+ * speaker-port guard of the headphone link stays; named review item).  No MCA word is shared with the
+ * headphone link: speaker FE cluster 1, ports 0/1 (port registers 0x600-0x608 of clusters 0 and 1),
+ * NCO 1 and DMA adapter 1 against headphone FE cluster 0 (registers 0x000-0x5ff), port 2, NCO 0 and
+ * adapter 0 - so no common MCA lock is needed for TX (SPEAKER_STAGE3 5b N3: none of its shared words
+ * exists for this pair; the sense RX on cluster 2 will revisit it).
+ *
+ * User volume: an ACX volume and mute element on the circuit.  The level (the louder channel) is
+ * clamped to the build's stage ceiling (speaker_stage.h, S = -30 dB in the first-sound build) and handed
+ * to the supervisor (SsSetUserVolume) followed by the model's USER_VOLUME event; the protection limit
+ * and the amp-write gate's ceiling clamp it again further down.  Mute = the lock level.  SpkVolRcpt
+ * records request, applied level and clamps.
+ */
+
+C_ASSERT(AA_SPK_FRAME_BYTES == AA_FRAME_BYTES);
+C_ASSERT(AA_SPK_CHANNELS == AA_HP_CHANNELS && AA_SPK_CONTAINER_BYTES == AA_HP_CONTAINER_BYTES);
+
+static LONG MaxLevel(VOID);
+C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SpkVolRcpt) == 32); /* d0-receipt-decode.ps1 SpkVolRcpt */
+
+/* PrepareHardware (after AaSpeakerPrepare): the speaker TX channel from the machine table; without one
+ * the circuit is not added (fail closed: no speaker endpoint, headphones unaffected). */
+VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[AA_RT_SPEAKER];
+    uint32_t ch = 0;
+    LONG i;
+
+    s->Dir = AA_RT_SPEAKER;
+    s->HasChannel = AaMachineSpeakerAdmacChannel(Ctx->Machine, &ch) == 0 ? TRUE : FALSE;
+    s->AdmacChannel = s->HasChannel ? ch : 0u;
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    Ctx->SpkDmaGranted = FALSE;
+    Ctx->SpkLinkValid = FALSE;
+    WdfSpinLockRelease(Ctx->StreamLock);
+    for (i = 0; i < (LONG)AA_SPK_CHANNELS; i++)
+        Ctx->SpkLevel[i] = MaxLevel(); /* the element starts at its maximum (<= the stage ceiling) */
+    Ctx->SpkVolRcpt.Version = 1;
+    Ctx->SpkVolRcpt.CeilingCdb = AA_SPK_STAGE_CEILING_CDB;
+    Ctx->SpkVolRcpt.StageId = AA_SPK_STAGE_ID;
+}
+
+/* SpkLock held (speaker drain): the link for the model's current action, or nothing. */
+static NTSTATUS SpkLink(PAA_DEVICE_CONTEXT Ctx, UCHAR Kind, struct aa_link_config *L)
+{
+    struct aa_spk_act a = AaSpkNext(&Ctx->Spk.model);
+
+    if (a.kind != Kind)
+        return STATUS_INVALID_DEVICE_STATE;
+    return AaMachineSpeakerLink(Ctx->Machine, AA_SPK_RATE, &Ctx->Spk.model, a, L) ? STATUS_DEVICE_CONFIGURATION_ERROR
+                                                                                   : STATUS_SUCCESS;
+}
+
+static NTSTATUS RunBuilt(PAA_DEVICE_CONTEXT Ctx, int Built, const struct aa_plan *Plan)
+{
+    return Built ? STATUS_NOT_SUPPORTED : AaRunPlan(Ctx, Plan);
+}
+
+/* Data off: Running cleared first (the DPC stops draining), TX SERDES of the speaker FE, the channel. */
+static VOID DataStop(PAA_DEVICE_CONTEXT Ctx, const struct aa_link_config *L)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[AA_RT_SPEAKER];
+    struct aa_plan plan;
+
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    s->Running = FALSE;
+    WdfSpinLockRelease(Ctx->StreamLock);
+    if (L && !AaMcaPlanTxStop(L, &plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    if (s->HasChannel)
+        AaAdmacStop(Ctx, s);
+}
+
+/* The speaker model's link actions (speaker.c LinkAction, SpkLock held, PASSIVE_LEVEL). */
+NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[AA_RT_SPEAKER];
+    struct aa_link_config l;
+    struct aa_plan plan;
+    NTSTATUS status;
+    BOOLEAN built;
+
+    RtlZeroMemory(&l, sizeof(l));
+    switch (Kind) {
+    case AA_SA_FSM_PREPARE:
+        status = (!s->HasChannel || s->Rate != AA_SPK_RATE) ? STATUS_DEVICE_CONFIGURATION_ERROR : SpkLink(Ctx, Kind, &l);
+        built = NT_SUCCESS(status);
+        if (NT_SUCCESS(status))
+            status = RunBuilt(Ctx, AaMcaPlanTxConfigure(&l, &plan), &plan); /* FE fmt, BE ports 0/1, FE hw_params, NCO */
+        if (NT_SUCCESS(status))
+            status = RunBuilt(Ctx, AaMcaPlanClocksOn(&l, &plan), &plan);    /* BCLK/FSYNC on the speaker ports */
+        if (NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(Ctx->StreamLock);
+            Ctx->SpkLink = l;
+            Ctx->SpkLinkValid = TRUE;
+            WdfSpinLockRelease(Ctx->StreamLock);
+        } else if (built && !AaMcaPlanTxShutdown(&l, &plan)) {
+            (VOID)AaRunPlan(Ctx, &plan);
+        }
+        break;
+    case AA_SA_FSM_START:
+        status = SpkLink(Ctx, Kind, &l);
+        built = NT_SUCCESS(status);
+        if (NT_SUCCESS(status)) {
+            status = RunBuilt(Ctx, AaMcaPlanTxArm(&l, &plan), &plan);
+            AaStreamNote(Ctx, AA_RT_SPEAKER, AA_SS_MCA_ARM, status);
+        }
+        if (NT_SUCCESS(status)) {
+            /* Channel setup + both descriptors under StreamLock, only over packets the device model granted. */
+            WdfSpinLockAcquire(Ctx->StreamLock);
+            if (!Ctx->SpkDmaGranted || !s->HasChannel) {
+                status = STATUS_DEVICE_NOT_READY;
+            } else {
+                InterlockedExchange(&s->ErrPending, 0);
+                s->Faulted = FALSE;
+                AaPosOnRun(Ctx, s);
+                status = AaAdmacStart(Ctx, s);
+                s->Running = NT_SUCCESS(status);
+            }
+            WdfSpinLockRelease(Ctx->StreamLock);
+            AaStreamNote(Ctx, AA_RT_SPEAKER, AA_SS_ADMAC_START, status);
+        }
+        if (NT_SUCCESS(status)) {
+            status = RunBuilt(Ctx, AaMcaPlanTxRun(&l, &plan), &plan);
+            AaStreamNote(Ctx, AA_RT_SPEAKER, AA_SS_MCA_RUN, status);
+        }
+        if (!NT_SUCCESS(status) && built)
+            DataStop(Ctx, &l); /* the model records START failed: faulted, stays PREPARED */
+        break;
+    case AA_SA_FSM_STOP:
+        status = SpkLink(Ctx, Kind, &l);
+        DataStop(Ctx, NT_SUCCESS(status) ? &l : NULL);
+        status = STATUS_SUCCESS; /* teardown always advances */
+        break;
+    case AA_SA_FSM_UNPREPARE:
+        if (NT_SUCCESS(SpkLink(Ctx, Kind, &l)) && !AaMcaPlanTxShutdown(&l, &plan))
+            (VOID)AaRunPlan(Ctx, &plan); /* FE clocks off, NCO off, both ports' data and clocks off */
+        WdfSpinLockAcquire(Ctx->StreamLock);
+        Ctx->SpkLinkValid = FALSE;
+        WdfSpinLockRelease(Ctx->StreamLock);
+        status = STATUS_SUCCESS;
+        break;
+    case AA_SA_SENSE_START:
+        status = STATUS_NOT_SUPPORTED; /* V/I sense (cluster 2 RX) is a later stage; ceiling-only mode needs none */
+        break;
+    case AA_SA_SENSE_STOP:
+        status = STATUS_SUCCESS;
+        break;
+    default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    if (!NT_SUCCESS(status))
+        Ctx->SpkLinkLastStatus = status;
+    return status;
+}
+
+/*
+ * The device model's FSM actions for the speaker direction (headphone.c Execute, LinkLock held): the DMA
+ * grant over the mapped packets.  START grants, STOP revokes; a revoke that finds the data running (the
+ * speaker model has not stopped it: FreeRtPackets or Dx out of the usual order) stops it here and tells
+ * the speaker model through the fault work item (AA_SE_DMA_FAULT: floor, shutdown, stop).
+ */
+NTSTATUS AaSpeakerDmaAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
+{
+    AA_STREAM_STATE *s = &Ctx->Strm[AA_RT_SPEAKER];
+    struct aa_link_config l;
+    struct aa_plan plan;
+    BOOLEAN ok = TRUE, running, link;
+    ULONG i;
+
+    switch (Kind) {
+    case AA_MA_FSM_START:
+        for (i = 0; i < AA_RT_PACKETS; i++)
+            if (s->Packets[i].Raw && !s->Packets[i].Mapped)
+                ok = FALSE;
+        if (!s->Packets[0].Mapped || !s->HasChannel)
+            ok = FALSE;
+        WdfSpinLockAcquire(Ctx->StreamLock);
+        Ctx->SpkDmaGranted = ok;
+        WdfSpinLockRelease(Ctx->StreamLock);
+        return ok ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+    case AA_MA_FSM_STOP:
+        WdfSpinLockAcquire(Ctx->StreamLock);
+        Ctx->SpkDmaGranted = FALSE;
+        running = s->Running;
+        s->Running = FALSE;
+        link = Ctx->SpkLinkValid;
+        l = Ctx->SpkLink;
+        WdfSpinLockRelease(Ctx->StreamLock);
+        if (running) {
+            if (link && !AaMcaPlanTxStop(&l, &plan))
+                (VOID)AaRunPlan(Ctx, &plan);
+            AaAdmacStop(Ctx, s);
+            InterlockedExchange(&Ctx->SpkDmaFault, 1);
+            WdfWorkItemEnqueue(Ctx->FaultWork);
+        }
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_SUCCESS; /* PREPARE / UNPREPARE: no hardware (the link is the speaker model's) */
+    }
+}
+
+/* DPC (StreamLock held, DISPATCH_LEVEL): the speaker channel faulted; stop the speaker FE's TX SERDES
+ * (MMIO only) - the caller stops the channel - and flag the speaker model's DMA_FAULT. */
+VOID AaSpeakerDpcStop(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    struct aa_plan plan;
+
+    if (Ctx->SpkLinkValid && !AaMcaPlanTxStop(&Ctx->SpkLink, &plan))
+        (VOID)AaRunPlan(Ctx, &plan);
+    InterlockedExchange(&Ctx->SpkDmaFault, 1);
+}
+
+/* The fault work item (PASSIVE): the speaker model learns that its data stopped. */
+VOID AaSpeakerFaultWork(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    if (InterlockedExchange(&Ctx->SpkDmaFault, 0))
+        AaSpeakerEvent(Ctx, AA_SE_DMA_FAULT);
+}
+
+/* One speaker-stream event from the circuit (PASSIVE): the speaker model's verdict as an NTSTATUS. */
+NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
+{
+    struct aa_stream_fsm f;
+    BOOLEAN enabled;
+    NTSTATUS last;
+
+    AaSpeakerEvent(Ctx, Kind);
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    f = Ctx->Spk.model.fsm;
+    enabled = Ctx->Spk.model.enabled ? TRUE : FALSE;
+    last = Ctx->SpkLinkLastStatus;
+    WdfWaitLockRelease(Ctx->SpkLock);
+    if (!enabled)
+        return STATUS_DEVICE_NOT_READY;
+    switch (Kind) {
+    case AA_SE_CREATE:
+        return f.owned ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    case AA_SE_PREPARE:
+        return f.acx != AA_ACX_STOP ? STATUS_SUCCESS : (NT_SUCCESS(last) ? STATUS_DEVICE_NOT_READY : last);
+    case AA_SE_RUN:
+        return (f.acx == AA_ACX_RUN && !f.faulted) ? STATUS_SUCCESS : (NT_SUCCESS(last) ? STATUS_DEVICE_NOT_READY : last);
+    default:
+        return STATUS_SUCCESS;
+    }
+}
+
+/* ------------------------------------------------------------- user volume -- */
+
+#define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
+#define AA_SPK_VOL_MIN_CDB (-9600L)  /* the element's floor (-96 dB, as the ACX AudioCodec sample) */
+#define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
+
+typedef struct _AA_SPK_ELEM_CONTEXT {
+    PAA_DEVICE_CONTEXT Dev;
+} AA_SPK_ELEM_CONTEXT, *PAA_SPK_ELEM_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_SPK_ELEM_CONTEXT, AaGetSpkElemContext)
+
+static LONG MaxLevel(VOID)
+{
+    LONG top = AA_SPK_STAGE_CEILING_CDB < AA_SPK_VOL_MIN_CDB ? AA_SPK_VOL_MIN_CDB : AA_SPK_STAGE_CEILING_CDB;
+    return top * (AA_KS_DB / 100L) + (top * (AA_KS_DB % 100L)) / 100L;
+}
+
+/* KS level (1/65536 dB) -> centi-dB, rounded toward attenuation. */
+static LONG CdbOfLevel(LONG Level)
+{
+    LONGLONG v = (LONGLONG)Level * 100;
+    return (LONG)(v >= 0 ? v / AA_KS_DB : -((-v + AA_KS_DB - 1) / AA_KS_DB));
+}
+
+static VOID SpkVolReceipt(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkVolRcpt");
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &vRcpt, REG_BINARY, sizeof(Ctx->SpkVolRcpt), &Ctx->SpkVolRcpt);
+    WdfRegistryClose(key);
+}
+
+/* Level (the louder channel) clamped to the stage ceiling, mute = the lock level; then the model event. */
+static VOID SpkApplyVolume(PAA_DEVICE_CONTEXT Ctx)
+{
+    LONG req = CdbOfLevel(Ctx->SpkLevel[0] > Ctx->SpkLevel[1] ? Ctx->SpkLevel[0] : Ctx->SpkLevel[1]);
+    LONG applied = req > AA_SPK_STAGE_CEILING_CDB ? AA_SPK_STAGE_CEILING_CDB : req;
+
+    Ctx->SpkVolRcpt.Calls++;
+    Ctx->SpkVolRcpt.RequestedCdb = req;
+    if (req > AA_SPK_STAGE_CEILING_CDB)
+        Ctx->SpkVolRcpt.Clamps++;
+    if (Ctx->SpkMuteState)
+        applied = SS_LOCK_CDB;
+    Ctx->SpkVolRcpt.AppliedCdb = applied;
+    Ctx->SpkVolRcpt.MuteState = Ctx->SpkMuteState;
+    WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+    (VOID)SsSetUserVolume(&Ctx->Spk, applied); /* the event is submitted below, with the drain */
+    WdfWaitLockRelease(Ctx->SpkLock);
+    AaSpeakerEvent(Ctx, AA_SE_USER_VOLUME);
+    SpkVolReceipt(Ctx);
+}
+
+static EVT_ACX_VOLUME_ASSIGN_LEVEL AaSpkVolumeAssign;
+static EVT_ACX_VOLUME_RETRIEVE_LEVEL AaSpkVolumeRetrieve;
+static EVT_ACX_MUTE_ASSIGN_STATE AaSpkMuteAssign;
+static EVT_ACX_MUTE_RETRIEVE_STATE AaSpkMuteRetrieve;
+
+#define AA_ALL_CHANNELS 0xffffffffu /* ACX AudioCodec sample ALL_CHANNELS_ID */
+
+static NTSTATUS AaSpkVolumeAssign(ACXVOLUME Volume, ULONG Channel, LONG Level)
+{
+    PAA_DEVICE_CONTEXT dev = AaGetSpkElemContext(Volume)->Dev;
+    ULONG i;
+
+    if (Channel != AA_ALL_CHANNELS && Channel >= AA_SPK_CHANNELS)
+        return STATUS_INVALID_PARAMETER;
+    if (Level > MaxLevel())
+        Level = MaxLevel();
+    if (Level < AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L))
+        Level = AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L);
+    for (i = 0; i < AA_SPK_CHANNELS; i++)
+        if (Channel == AA_ALL_CHANNELS || Channel == i)
+            dev->SpkLevel[i] = Level;
+    SpkApplyVolume(dev);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AaSpkVolumeRetrieve(ACXVOLUME Volume, ULONG Channel, LONG *Level)
+{
+    PAA_DEVICE_CONTEXT dev = AaGetSpkElemContext(Volume)->Dev;
+
+    if (Channel != AA_ALL_CHANNELS && Channel >= AA_SPK_CHANNELS)
+        return STATUS_INVALID_PARAMETER;
+    *Level = dev->SpkLevel[Channel == AA_ALL_CHANNELS ? 0 : Channel];
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AaSpkMuteAssign(ACXMUTE Mute, ULONG Channel, ULONG State)
+{
+    PAA_DEVICE_CONTEXT dev = AaGetSpkElemContext(Mute)->Dev;
+
+    if (Channel != AA_ALL_CHANNELS && Channel >= AA_SPK_CHANNELS)
+        return STATUS_INVALID_PARAMETER;
+    dev->SpkMuteState = State ? 1u : 0u; /* one mute for both amps */
+    SpkApplyVolume(dev);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AaSpkMuteRetrieve(ACXMUTE Mute, ULONG Channel, ULONG *State)
+{
+    PAA_DEVICE_CONTEXT dev = AaGetSpkElemContext(Mute)->Dev;
+
+    if (Channel != AA_ALL_CHANNELS && Channel >= AA_SPK_CHANNELS)
+        return STATUS_INVALID_PARAMETER;
+    *State = dev->SpkMuteState;
+    return STATUS_SUCCESS;
+}
+
+/* Volume + mute elements of the speaker circuit (ACX AudioCodec sample RenderCircuit: elements created
+ * with the circuit as parent, then AcxCircuitAddElements).  Steps 520-524. */
+NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    ACXELEMENT elements[2];
+    ACX_VOLUME_CALLBACKS vcb;
+    ACX_VOLUME_CONFIG vcfg;
+    ACX_MUTE_CALLBACKS mcb;
+    ACX_MUTE_CONFIG mcfg;
+    WDF_OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+
+    ACX_VOLUME_CALLBACKS_INIT(&vcb);
+    vcb.EvtAcxVolumeAssignLevel = AaSpkVolumeAssign;
+    vcb.EvtAcxVolumeRetrieveLevel = AaSpkVolumeRetrieve;
+    ACX_VOLUME_CONFIG_INIT(&vcfg);
+    vcfg.ChannelsCount = AA_SPK_CHANNELS;
+    vcfg.Maximum = MaxLevel();
+    vcfg.Minimum = AA_SPK_VOL_MIN_CDB * (AA_KS_DB / 100L);
+    vcfg.SteppingDelta = AA_SPK_VOL_STEP;
+    vcfg.Callbacks = &vcb;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_SPK_ELEM_CONTEXT);
+    attr.ParentObject = Circuit;
+    AA_ADD_STEP(520, AcxVolumeCreate(Circuit, &attr, &vcfg, &Ctx->SpkVolume));
+    AaGetSpkElemContext(Ctx->SpkVolume)->Dev = Ctx;
+
+    ACX_MUTE_CALLBACKS_INIT(&mcb);
+    mcb.EvtAcxMuteAssignState = AaSpkMuteAssign;
+    mcb.EvtAcxMuteRetrieveState = AaSpkMuteRetrieve;
+    ACX_MUTE_CONFIG_INIT(&mcfg);
+    mcfg.ChannelsCount = AA_SPK_CHANNELS;
+    mcfg.Callbacks = &mcb;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_SPK_ELEM_CONTEXT);
+    attr.ParentObject = Circuit;
+    AA_ADD_STEP(521, AcxMuteCreate(Circuit, &attr, &mcfg, &Ctx->SpkMute));
+    AaGetSpkElemContext(Ctx->SpkMute)->Dev = Ctx;
+
+    elements[0] = (ACXELEMENT)Ctx->SpkVolume;
+    elements[1] = (ACXELEMENT)Ctx->SpkMute;
+    AA_ADD_STEP(522, AcxCircuitAddElements(Circuit, elements, ARRAYSIZE(elements)));
+    return STATUS_SUCCESS;
+}
+
+#endif /* AA_SPEAKER_PROTECTION */

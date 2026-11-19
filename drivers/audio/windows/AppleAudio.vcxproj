@@ -52,6 +52,8 @@
     <ClCompile Include="..\common\src\speaker_sdz_page.c" />
     <ClCompile Include="..\common\src\speaker_amp_gate.c" />
     <ClCompile Include="..\common\src\apple_audio_spk_model.c" />
+    <ClCompile Include="src\speaker_stream.c" />
+    <ClCompile Include="..\common\src\apple_audio_spk_link.c" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="AppleAudio.rc" />

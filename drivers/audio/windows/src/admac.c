@@ -1,10 +1,11 @@
 /*
- * AppleAudio: one ADMAC channel per direction of the headphone link (machine
- * table: TX channel for render, RX channel for capture), each a two-period
- * cyclic ring over that stream's ACX RT packets.  Register semantics:
- * apple_audio_hw.h.  Even channels are TX, odd channels RX; each direction has
- * its own SRAM (TX_SRAM_SIZE / RX_SRAM_SIZE) and this driver uses block 0 of
- * each (it is the only admac-sio user).
+ * AppleAudio: one ADMAC channel per RT direction (machine table: headphone TX
+ * channel for render, RX channel for capture, the speaker TX channel in the
+ * speaker build), each a two-period cyclic ring over that stream's ACX RT
+ * packets.  Register semantics: apple_audio_hw.h.  Even channels are TX, odd
+ * channels RX; each direction has its own SRAM (TX_SRAM_SIZE / RX_SRAM_SIZE)
+ * of 2 KiB blocks, one per channel (AaRtAdmacCarveoutBlock: headphone TX and
+ * capture block 0, speaker TX block 1; this driver is the only admac-sio user).
  */
 #include "apple_audio_device.h"
 
@@ -45,10 +46,11 @@ NTSTATUS AaAdmacStart(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
     ULONG sram;
     NTSTATUS status;
 
-    if (rx != (S->Dir == AA_RT_CAPTURE))
+    if (!S->HasChannel || rx != (S->Dir == AA_RT_CAPTURE))
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* machine table channel parity */
     sram = READ_REGISTER_ULONG(AdReg(Ctx, rx ? AA_ADMAC_REG_RX_SRAM_SIZE : AA_ADMAC_REG_TX_SRAM_SIZE));
-    if (AaAdmacPlanChannelSetup(ch, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 0, sram, &plan))
+    if (AaAdmacPlanChannelSetup(ch, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, AaRtAdmacCarveoutBlock(S->Dir), sram,
+                                &plan))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     status = AaRunPlan(Ctx, &plan);
     if (!NT_SUCCESS(status))
@@ -71,7 +73,7 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
     struct aa_plan plan;
     ULONG ch = S->AdmacChannel;
 
-    if (!Ctx->Mem[AA_MMIO_ADMAC].Virtual || !Ctx->Machine)
+    if (!Ctx->Mem[AA_MMIO_ADMAC].Virtual || !Ctx->Machine || !S->HasChannel)
         return;
     if (!AaAdmacPlanStop(ch, &plan))
         (VOID)AaRunPlan(Ctx, &plan);
@@ -82,9 +84,12 @@ VOID AaAdmacStop(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_STREAM_STATE *S)
 
 static BOOLEAN AdAck(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
 {
-    ULONG reg = AA_ADMAC_REG_CHAN_INTSTATUS(S->AdmacChannel, AA_ADMAC_IRQ_INDEX(Ctx));
-    ULONG cause = READ_REGISTER_ULONG(AdReg(Ctx, reg)) & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR);
+    ULONG reg, cause;
 
+    if (!S->HasChannel)
+        return FALSE; /* a direction without its own channel never reads another's status */
+    reg = AA_ADMAC_REG_CHAN_INTSTATUS(S->AdmacChannel, AA_ADMAC_IRQ_INDEX(Ctx));
+    cause = READ_REGISTER_ULONG(AdReg(Ctx, reg)) & (AA_ADMAC_STATUS_DESC_DONE | AA_ADMAC_STATUS_ERR);
     if (!cause)
         return FALSE;
     WRITE_REGISTER_ULONG(AdReg(Ctx, reg), cause);
@@ -218,8 +223,8 @@ static VOID AdStaleProbe(AA_STREAM_STATE *S, ULONG Slot)
     BOOLEAN constant = TRUE;
     PUCHAR va;
 
-    if (S->Dir != AA_RT_RENDER || Slot >= AA_RT_RING_PACKETS || !S->ChunkBytes)
-        return;
+    if (S->Dir == AA_RT_CAPTURE || Slot >= AA_RT_RING_PACKETS || !S->ChunkBytes)
+        return; /* render directions (headphone and speaker) only */
     AaRtDescriptor(S->AcxPackets, Slot, S->PacketBytes, S->ChunkBytes, &buf, &off);
     if (buf >= AA_RT_PACKETS || !S->Packets[buf].Va || (SIZE_T)off + S->ChunkBytes > S->Packets[buf].Bytes)
         return;
@@ -327,7 +332,14 @@ static BOOLEAN AdFault(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S)
     S->Running = FALSE;
     S->Faulted = TRUE;
     S->AdmacErrors++;
-    if (!AaMachineHeadphoneLink(Ctx->Machine, Ctx->SampleRate, &link) &&
+#ifdef AA_SPEAKER_PROTECTION
+    if (S->Dir == AA_RT_SPEAKER) {
+        AaSpeakerDpcStop(Ctx); /* the speaker FE's TX SERDES (MMIO only), DMA_FAULT for the speaker model */
+        AaAdmacStop(Ctx, S);
+        return TRUE;
+    }
+#endif
+    if (S->Dir < AA_RT_HP_DIRS && !AaMachineHeadphoneLink(Ctx->Machine, Ctx->SampleRate, &link) &&
         !(S->Dir == AA_RT_CAPTURE ? AaMcaPlanRxStop(&link, &plan) : AaMcaPlanTxStop(&link, &plan)))
         (VOID)AaRunPlan(Ctx, &plan); /* MCA MMIO only, no delays */
     AaAdmacStop(Ctx, S);

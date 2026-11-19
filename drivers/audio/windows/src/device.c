@@ -67,11 +67,16 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
         ctx->Codec = AaHpCodecOps(ctx->Machine->hp_codec.kind);
         if (!ctx->Codec || ctx->Machine->speakers_enabled)
             return STATUS_NOT_SUPPORTED; /* no speaker path exists in this driver build */
-        /* ADMAC channel per direction of the headphone link (machine table). */
+        /* ADMAC channel per direction of the headphone link (machine table); the speaker direction has
+         * none unless the speaker build finds its own (speaker_stream.c). */
         ctx->Strm[AA_RT_RENDER].Dir = AA_RT_RENDER;
         ctx->Strm[AA_RT_RENDER].AdmacChannel = ctx->Machine->headphone.admac_tx_channel;
+        ctx->Strm[AA_RT_RENDER].HasChannel = TRUE;
         ctx->Strm[AA_RT_CAPTURE].Dir = AA_RT_CAPTURE;
         ctx->Strm[AA_RT_CAPTURE].AdmacChannel = ctx->Machine->headphone.admac_rx_channel;
+        ctx->Strm[AA_RT_CAPTURE].HasChannel = TRUE;
+        ctx->Strm[AA_RT_SPEAKER].Dir = AA_RT_SPEAKER;
+        ctx->Strm[AA_RT_SPEAKER].HasChannel = FALSE;
     }
 
     for (i = 0; i < count; i++) {
@@ -108,6 +113,7 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
     ctx->ResourcesValid = TRUE;
 #ifdef AA_SPEAKER_PROTECTION
     AaSpeakerPrepare(ctx); /* INF switch; disabled = no speaker action, ever */
+    AaSpeakerStreamPrepare(ctx); /* track B: the speaker TX channel (machine table), the volume element's start */
 #endif
     {
         NTSTATUS status = AaModelSubmit(ctx, AA_ME_PREPARE_HW, AA_RT_RENDER, 0);
@@ -125,6 +131,16 @@ NTSTATUS AaEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_
             }
             ctx->CircuitsAdded = TRUE;
         }
+#ifdef AA_SPEAKER_PROTECTION
+        /* Track B: the speaker endpoint exists only with the model enabled (INF switch) and a speaker
+         * TX channel; a failure leaves the headphones as they are (receipt AddStep 302). */
+        if (!ctx->SpeakerCircuitAdded && ctx->SpeakerCircuit && ctx->Spk.model.enabled &&
+            ctx->Strm[AA_RT_SPEAKER].HasChannel) {
+            status = AcxDeviceAddCircuit(Device, ctx->SpeakerCircuit);
+            AaAddReceipt(302, status);
+            ctx->SpeakerCircuitAdded = NT_SUCCESS(status) ? TRUE : FALSE;
+        }
+#endif
         return STATUS_SUCCESS;
     }
 }
@@ -167,6 +183,12 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
         (VOID)AaModelSubmit(ctx, AA_ME_RELEASE_HW, AA_RT_RENDER, 0);
     }
     AaUnmapResources(ctx); /* no-op after RES_UNMAP; covers a failed PrepareHardware */
+#ifdef AA_SPEAKER_PROTECTION
+    if (ctx->SpeakerCircuitAdded) {
+        (VOID)AcxDeviceRemoveCircuit(Device, ctx->SpeakerCircuit);
+        ctx->SpeakerCircuitAdded = FALSE;
+    }
+#endif
     if (ctx->CircuitsAdded) {
         (VOID)AcxDeviceRemoveCircuit(Device, ctx->CaptureCircuit);
         (VOID)AcxDeviceRemoveCircuit(Device, ctx->RenderCircuit);

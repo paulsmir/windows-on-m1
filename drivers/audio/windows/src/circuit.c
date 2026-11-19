@@ -11,8 +11,13 @@
  * against the WDK 10.0.26100 ACX 1.1 headers (km/acx/km/1.1) on 2026-11-17.
  *
  * AcxCircuitTypeCapture, EVT_ACX_STREAM_GET_CAPTURE_PACKET checked against
- * the same headers.  There is no speaker circuit, so no Windows component can
- * open a stream towards MCA ports 0/1.  Capture pins follow the ACX sample
+ * the same headers.  The default build has no speaker circuit, so no Windows
+ * component can open a stream towards MCA ports 0/1; the speaker build (track B)
+ * adds the render circuit "Speakers" (48 kHz, no jack, volume + mute elements),
+ * joined to the device only when the speaker model is enabled.  Its stream
+ * callbacks submit each event to the device model (memory, DART, DMA grant) and
+ * to the speaker model (link, amps, SDZ) in the order that keeps the grant
+ * ahead of the data: up = device first, down = speaker first.  Capture pins follow the ACX sample
  * layout: host pin = AcxPinTypeSource/CommunicationSink, bridge pin =
  * AcxPinTypeSink (KSNODETYPE_MICROPHONE).
  */
@@ -25,6 +30,10 @@ static const GUID g_KsSpecifierWfx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX
 static const GUID g_KsCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
 static const GUID g_KsNodeHeadphones = {STATIC_KSNODETYPE_HEADPHONES};
 static const GUID g_KsNodeMicrophone = {STATIC_KSNODETYPE_MICROPHONE};
+#ifdef AA_SPEAKER_PROTECTION
+static const GUID g_KsNodeSpeaker = {STATIC_KSNODETYPE_SPEAKER};
+static const GUID g_AaSpeakerComponent = {0x5b3f1d27, 0x8a64, 0x4c1e, {0x9b, 0x0d, 0x4e, 0x72, 0x13, 0xa6, 0xc5, 0x81}};
+#endif
 /* Circuit component ids (AcxCircuitInitSetComponentId, as the ACX AudioCodec sample sets them). */
 static const GUID g_AaRenderComponent = {0xc69eb5a4, 0x7d16, 0x417c, {0xb4, 0xff, 0xc0, 0x31, 0x71, 0x0f, 0x70, 0x3a}};
 static const GUID g_AaCaptureComponent = {0x091a7cd0, 0x1724, 0x4bfc, {0x83, 0xfc, 0x01, 0x16, 0x87, 0x72, 0xdd, 0xe0}};
@@ -91,8 +100,8 @@ typedef struct _AA_CIRCUIT_CONTEXT {
 } AA_CIRCUIT_CONTEXT, *PAA_CIRCUIT_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AA_CIRCUIT_CONTEXT, AaGetCircuitContext)
 
-/* 48 kHz / 44.1 kHz, stereo, 32-bit container with 24 valid bits. */
-static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin, ULONG StepBase)
+/* 48 kHz / 44.1 kHz (the first RateCount of them), stereo, 32-bit container with 24 valid bits. */
+static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin, ULONG StepBase, ULONG RateCount)
 {
     static const ULONG rates[] = {48000, 44100};
     ACXDATAFORMATLIST list = AcxPinGetRawDataFormatList(Pin);
@@ -102,7 +111,7 @@ static NTSTATUS AaAddFormats(WDFDEVICE Device, ACXPIN Pin, ULONG StepBase)
         AaAddReceipt(StepBase, STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    for (i = 0; i < ARRAYSIZE(rates); i++) {
+    for (i = 0; i < ARRAYSIZE(rates) && i < RateCount; i++) {
         KSDATAFORMAT_WAVEFORMATEXTENSIBLE f;
         ACXDATAFORMAT fmt;
         ACX_DATAFORMAT_CONFIG cfg;
@@ -176,7 +185,7 @@ NTSTATUS AaCreateRenderCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ct
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
     AA_ADD_STEP(105, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]));
-    status = AaAddFormats(Device, pins[0], 110); /* steps 110-113 */
+    status = AaAddFormats(Device, pins[0], 110, 2u); /* steps 110-113 */
     if (!NT_SUCCESS(status))
         return status;
 
@@ -252,7 +261,7 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &g_KsCategoryAudio;
     AA_ADD_STEP(205, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]));
-    status = AaAddFormats(Device, pins[0], 210); /* steps 210-213 */
+    status = AaAddFormats(Device, pins[0], 210, 2u); /* steps 210-213 */
     if (!NT_SUCCESS(status))
         return status;
 
@@ -287,6 +296,63 @@ NTSTATUS AaCreateCaptureCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT C
     return STATUS_SUCCESS;
 }
 
+#ifdef AA_SPEAKER_PROTECTION
+/*
+ * Track B: the speaker render circuit "Speakers" (the INF interface reference string is this name).
+ * Host pin + bridge pin (KSNODETYPE_SPEAKER, no jack: built-in), 48 kHz only (the rate the protection
+ * model's alphas are computed for), volume + mute elements (speaker_stream.c).  Steps 500-522.
+ */
+NTSTATUS AaCreateSpeakerCircuit(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    PACXCIRCUIT_INIT init;
+    ACXCIRCUIT circuit;
+    WDF_OBJECT_ATTRIBUTES attr;
+    ACX_PIN_CONFIG pinCfg;
+    ACXPIN pins[2];
+    WDF_OBJECT_ATTRIBUTES pinAttr;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(name, L"Speakers");
+
+    AaAddReceipt(501, STATUS_SUCCESS);
+    init = AcxCircuitInitAllocate(Device);
+    if (!init) {
+        AaAddReceipt(501, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    AcxCircuitInitSetComponentId(init, &g_AaSpeakerComponent);
+    AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender);
+    AA_ADD_STEP(502, AcxCircuitInitAssignName(init, &name));
+    AA_ADD_STEP(503, AcxCircuitInitAssignAcxCreateStreamCallback(init, AaEvtCreateStream));
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AA_CIRCUIT_CONTEXT);
+    AA_ADD_STEP(504, AcxCircuitCreate(Device, &attr, &init, &circuit));
+    WDF_OBJECT_ATTRIBUTES_INIT(&pinAttr);
+    pinAttr.ParentObject = circuit;
+    AaGetCircuitContext(circuit)->Dev = Ctx;
+    AaGetCircuitContext(circuit)->Dir = AA_RT_SPEAKER;
+
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type = AcxPinTypeSink;
+    pinCfg.Communication = AcxPinCommunicationSink;
+    pinCfg.Category = &g_KsCategoryAudio;
+    AA_ADD_STEP(505, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]));
+    status = AaAddFormats(Device, pins[0], 510, 1u); /* steps 510-511: 48 kHz only */
+    if (!NT_SUCCESS(status))
+        return status;
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type = AcxPinTypeSource;
+    pinCfg.Communication = AcxPinCommunicationNone;
+    pinCfg.Category = &g_KsNodeSpeaker;
+    AA_ADD_STEP(506, AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[1]));
+    AA_ADD_STEP(509, AcxCircuitAddPins(circuit, pins, ARRAYSIZE(pins)));
+    status = AaSpeakerAddElements(circuit, Ctx); /* steps 520-522 */
+    if (!NT_SUCCESS(status))
+        return status;
+    Ctx->SpeakerCircuit = circuit;
+    /* Added to the device in PrepareHardware only when the speaker model is enabled. */
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN Pin,
                                   PACXSTREAM_INIT StreamInit, ACXDATAFORMAT Format,
                                   const GUID *SignalProcessingMode, ACXOBJECTBAG VarArguments)
@@ -300,6 +366,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     ACXSTREAM stream;
     NTSTATUS status;
     ULONG id;
+    BOOLEAN spk = FALSE; /* the speaker model holds this object (CLEANUP owed on undo) */
 
     UNREFERENCED_PARAMETER(Pin);
     UNREFERENCED_PARAMETER(SignalProcessingMode);
@@ -322,6 +389,14 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
         AaStreamNote(dev, dir, AA_SS_CREATE, status);
         return status;
     }
+#ifdef AA_SPEAKER_PROTECTION
+    if (dir == AA_RT_SPEAKER) {
+        status = rate == AA_SPK_RATE ? AaSpeakerStreamEvent(dev, AA_SE_CREATE) : STATUS_NOT_SUPPORTED;
+        if (!NT_SUCCESS(status))
+            goto undo;
+        spk = TRUE;
+    }
+#endif
 
     ACX_STREAM_CALLBACKS_INIT(&sc);
     sc.EvtAcxStreamPrepareHardware = AaEvtStreamPrepareHardware;
@@ -336,7 +411,7 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     rc.EvtAcxStreamGetHwLatency = AaEvtGetHwLatency;
     rc.EvtAcxStreamAllocateRtPackets = AaEvtAllocateRtPackets;
     rc.EvtAcxStreamFreeRtPackets = AaEvtFreeRtPackets;
-    if (dir == AA_RT_RENDER)
+    if (dir != AA_RT_CAPTURE)
         rc.EvtAcxStreamSetRenderPacket = AaEvtSetRenderPacket;
     else
         rc.EvtAcxStreamGetCapturePacket = AaEvtGetCapturePacket;
@@ -368,6 +443,11 @@ static NTSTATUS AaEvtCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, ACXPIN P
     AaStreamNote(dev, dir, AA_SS_CREATE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 undo:
+#ifdef AA_SPEAKER_PROTECTION
+    if (spk)
+        AaSpeakerEvent(dev, AA_SE_CLEANUP);
+#endif
+    UNREFERENCED_PARAMETER(spk);
     (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, dir, id); /* give the slot back */
     AaStreamNote(dev, dir, AA_SS_CREATE, status);
     return status;
@@ -523,6 +603,10 @@ static VOID AaEvtStreamCleanup(WDFOBJECT Object)
     WdfSpinLockRelease(dev->StreamLock);
     AaStreamNote(dev, sc->Dir, AA_SS_CLEANUP, STATUS_SUCCESS); /* written only at PASSIVE_LEVEL */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+#ifdef AA_SPEAKER_PROTECTION
+        if (sc->Dir == AA_RT_SPEAKER)
+            AaSpeakerEvent(dev, AA_SE_CLEANUP); /* down: speaker model first */
+#endif
         (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, sc->Dir, sc->Id);
     } else {
         WdfSpinLockAcquire(dev->StreamLock);
@@ -547,8 +631,13 @@ VOID AaCleanupWork(_In_ WDFWORKITEM WorkItem)
         id = dev->Strm[d].CleanupId;
         dev->Strm[d].CleanupPending = FALSE;
         WdfSpinLockRelease(dev->StreamLock);
-        if (pending)
+        if (pending) {
+#ifdef AA_SPEAKER_PROTECTION
+            if (d == AA_RT_SPEAKER)
+                AaSpeakerEvent(dev, AA_SE_CLEANUP);
+#endif
             (VOID)AaModelSubmit(dev, AA_ME_CLEANUP, (enum aa_rt_dir)d, id);
+        }
     }
 }
 
@@ -556,6 +645,13 @@ static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
     NTSTATUS status = AaModelSubmit(sc->Dev, AA_ME_PREPARE, sc->Dir, sc->Id);
+#ifdef AA_SPEAKER_PROTECTION
+    if (NT_SUCCESS(status) && sc->Dir == AA_RT_SPEAKER) {
+        status = AaSpeakerStreamEvent(sc->Dev, AA_SE_PREPARE); /* up: device first, then the speaker link */
+        if (!NT_SUCCESS(status))
+            (VOID)AaModelSubmit(sc->Dev, AA_ME_RELEASE, sc->Dir, sc->Id);
+    }
+#endif
     AaStreamNote(sc->Dev, sc->Dir, AA_SS_PREPARE, status);
     return status;
 }
@@ -563,6 +659,10 @@ static NTSTATUS AaEvtStreamPrepareHardware(ACXSTREAM Stream)
 static NTSTATUS AaEvtStreamReleaseHardware(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
+#ifdef AA_SPEAKER_PROTECTION
+    if (sc->Dir == AA_RT_SPEAKER)
+        (VOID)AaSpeakerStreamEvent(sc->Dev, AA_SE_RELEASE); /* down: amps, SDZ, link first */
+#endif
     (VOID)AaModelSubmit(sc->Dev, AA_ME_RELEASE, sc->Dir, sc->Id);
     AaStreamNote(sc->Dev, sc->Dir, AA_SS_RELEASE, STATUS_SUCCESS);
     return STATUS_SUCCESS; /* the slot stays owned until AaEvtStreamCleanup */
@@ -572,6 +672,15 @@ static NTSTATUS AaEvtStreamRun(ACXSTREAM Stream)
 {
     PAA_STREAM_CONTEXT sc = AaGetStreamContext(Stream);
     NTSTATUS status = AaModelSubmit(sc->Dev, AA_ME_RUN, sc->Dir, sc->Id); /* idempotent; starts with IRQ + mapped DMA */
+#ifdef AA_SPEAKER_PROTECTION
+    if (NT_SUCCESS(status) && sc->Dir == AA_RT_SPEAKER) {
+        status = AaSpeakerStreamEvent(sc->Dev, AA_SE_RUN); /* the grant is in place: data, ACTIVE, ceiling */
+        if (!NT_SUCCESS(status)) {
+            (VOID)AaSpeakerStreamEvent(sc->Dev, AA_SE_PAUSE); /* ACX keeps the stream paused */
+            (VOID)AaModelSubmit(sc->Dev, AA_ME_PAUSE, sc->Dir, sc->Id);
+        }
+    }
+#endif
     AaStreamNote(sc->Dev, sc->Dir, AA_SS_RUN, status);
     return status;
 }
@@ -582,6 +691,10 @@ static NTSTATUS AaEvtStreamPause(ACXSTREAM Stream)
     AA_STREAM_STATE *st = StrmOf(Stream);
     ULONGLONG done, qpc;
 
+#ifdef AA_SPEAKER_PROTECTION
+    if (sc->Dir == AA_RT_SPEAKER)
+        (VOID)AaSpeakerStreamEvent(sc->Dev, AA_SE_PAUSE); /* down: floor, shutdown, data stop first */
+#endif
     (VOID)AaModelSubmit(sc->Dev, AA_ME_PAUSE, sc->Dir, sc->Id);
     Snap(Stream, &done, &qpc);
     st->Rcpt.CompletedAtPause = done;
