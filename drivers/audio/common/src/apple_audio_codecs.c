@@ -307,7 +307,10 @@ int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_p
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG1, 0xffu, 0x03u); /* default 0x02 */
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG2, 0xffu, 0x1eu); /* default 0x0a */
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG3, 0xffu, ((uint32_t)cfg->rx_slot << 4) | cfg->rx_slot);
-    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG4, 0x30u, 0x20u);
+    /* DT dai-tdm-idle-mode = "zero" (macaudio.c -> SND_SOC_DAI_TDM_IDLE_ZERO; Linux
+     * tas2770_set_dai_tdm_idle): idle SDOUT slots driven to zero = keeper on, fill off. */
+    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG4, TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL,
+                 TAS2770_TDM_CFG4_TX_KEEPER);
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG5, 0x7fu, 0x40u | cfg->vsense_slot);
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG6, 0x7fu, 0x40u | cfg->isense_slot);
     return r ? -1 : 0;

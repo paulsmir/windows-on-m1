@@ -238,6 +238,8 @@ uint32_t Cs42l83MixerVolumeReg(int32_t gain_db);
 #define TAS2770_REG_TDM_CFG2 0x0cu
 #define TAS2770_REG_TDM_CFG3 0x0du
 #define TAS2770_REG_TDM_CFG4 0x0eu
+#define TAS2770_TDM_CFG4_TX_KEEPER 0x20u /* keep driving idle SDOUT slots (Linux TAS2770_TDM_CFG_REG4_TX_KEEPER) */
+#define TAS2770_TDM_CFG4_TX_FILL 0x10u   /* 1 = Hi-Z, 0 = zeros in idle slots (TAS2770_TDM_CFG_REG4_TX_FILL) */
 #define TAS2770_REG_TDM_CFG5 0x0fu /* VSENSE slot + enable */
 #define TAS2770_REG_TDM_CFG6 0x10u /* ISENSE slot + enable */
 #define TAS2770_REG_BOOK 0x7fu

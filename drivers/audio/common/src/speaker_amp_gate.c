@@ -18,7 +18,8 @@ static const struct ag_rule g_list[] = {
     {TAS2770_REG_TDM_CFG1, AA_OP_WRITE, 0xffu, AG_EXACT, 0x03u, 0, 0},      /* RX edge, start slot (default 0x02) */
     {TAS2770_REG_TDM_CFG2, AA_OP_WRITE, 0xffu, AG_EXACT, 0x1eu, 0, 0},      /* 32-bit words/slots, ASI1 Left (default 0x0a) */
     {TAS2770_REG_TDM_CFG3, AA_OP_WRITE, 0xffu, AG_SLOT_PAIR, 0, 0, 0},      /* this amp's RX slot */
-    {TAS2770_REG_TDM_CFG4, AA_OP_MODIFY, 0x30u, AG_EXACT, 0x20u, 0, 0xcfu}, /* idle SDOUT driven to zero */
+    {TAS2770_REG_TDM_CFG4, AA_OP_MODIFY, TAS2770_TDM_CFG4_TX_KEEPER | TAS2770_TDM_CFG4_TX_FILL, AG_EXACT,
+     TAS2770_TDM_CFG4_TX_KEEPER, 0, 0xcfu}, /* idle mode "zero" (DT): keeper on, fill off */
     {TAS2770_REG_TDM_CFG5, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* V sense slot + enable */
     {TAS2770_REG_TDM_CFG6, AA_OP_MODIFY, 0x7fu, AG_SENSE_SLOT, 0, 0, 0x80u}, /* I sense slot + enable */
 };
