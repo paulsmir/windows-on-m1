@@ -141,12 +141,15 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
                 AaPosOnRun(Ctx, s);
                 status = AaAdmacStart(Ctx, s);
                 s->Running = NT_SUCCESS(status);
+                /* F5: the TX run in the same StreamLock section (MMIO only, no delay), so the device model's
+                 * revoke cannot stop the channel between the start and the SERDES enable */
+                if (s->Running) {
+                    status = RunBuilt(Ctx, AaMcaPlanTxRun(&l, &plan), &plan);
+                    s->Running = NT_SUCCESS(status);
+                }
             }
             WdfSpinLockRelease(Ctx->StreamLock);
             AaStreamNote(Ctx, AA_RT_SPEAKER, AA_SS_ADMAC_START, status);
-        }
-        if (NT_SUCCESS(status)) {
-            status = RunBuilt(Ctx, AaMcaPlanTxRun(&l, &plan), &plan);
             AaStreamNote(Ctx, AA_RT_SPEAKER, AA_SS_MCA_RUN, status);
         }
         if (!NT_SUCCESS(status) && built)
