@@ -361,3 +361,234 @@ if ($sc) {
     'SpkCircuitRcpt step=' + [BitConverter]::ToUInt32($sc, 0) + ' status=0x' + [BitConverter]::ToUInt32($sc, 4).ToString('x8') +
         $(if ([BitConverter]::ToUInt32($sc, 0) -eq 522 -and [BitConverter]::ToUInt32($sc, 4) -eq 0) { ' (created)' } else { ' (no speaker circuit)' })
 } else { 'SpkCircuitRcpt none' }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Receipts package after EXP2770 (docs/drivers/audio/FIRST_SOUND_EXP2770_ANALYSIS.md section 5, sheet S-RCPT): every
+# value checked against the expected-values table below - EXP2770's plan, and Linux's where it applies.  PASS/FAIL
+# per entry and one verdict.  The tables are pinned to the C plans by tests/test_apple_audio_windows_package.py.
+#   SpkLinkRcpt (struct aa_spk_link_rcpt): 8 x u32 header {version, point, seq, flags, count, skipped, echoes,
+#     echo_failed}, then 58 entries {addr, written, mask, read}.
+#   SpkAmpRcpt v2 (struct ss_amp_rb): the v1 words above, then at byte 108: regs_count, regs[32], written[2][32],
+#     written_mask[2], diag_reads, diag_fail, slot[3] {seq, time_lo, time_hi, ok[2], val[2][32]} (PRE_ACTIVE,
+#     PERIODIC, STOP).
+#   SpkPcmRcpt (struct aa_spk_pcm_rcpt, 128 B): version, chunks, last_completion, first_at, max[2], min[2], or[2],
+#     and[2], max_step[2], jumps[2], first[16].
+# Link rules: EQ read == value; MASK (read & mask) == value; GE read >= value; REC recorded only; PTE (read & 3) == 3
+# and read == written; PTEHI (read & 0xfff00) == 0xfff00 and read == written; DESC written IOVA inside the speaker
+# slots; DLEN written length a whole number of frames, > 0, <= 0x40000.  When: ANY, LINK (flag 1), RUN (flag 4).
+# W1C = a write-1-to-clear register: its written value is not compared.
+# BEGIN S-RCPT LINK TABLE
+$SlrTable = @(
+    @(0, 'FE.STATUS', 0x38404000L, 'MASK', 'LINK', 0x1L, 0x1L, ''),
+    @(1, 'FE.MCLK_CONF', 0x38404004L, 'EQ', 'LINK', 0xffffffffL, 0x100L, ''),
+    @(2, 'FE.SYNCGEN_STATUS', 0x38404100L, 'MASK', 'LINK', 0x1L, 0x1L, ''),
+    @(3, 'FE.SYNCGEN_MCLK_SEL', 0x38404104L, 'EQ', 'LINK', 0xffffffffL, 0x2L, ''),
+    @(4, 'FE.SYNCGEN_HI', 0x38404108L, 'EQ', 'LINK', 0xffffffffL, 0x7fL, ''),
+    @(5, 'FE.SYNCGEN_LO', 0x3840410cL, 'EQ', 'LINK', 0xffffffffL, 0x7fL, ''),
+    @(6, 'FE.TX_STATUS', 0x38404300L, 'MASK', 'RUN', 0x3L, 0x1L, ''),
+    @(7, 'FE.TX_CONF', 0x38404304L, 'MASK', 'LINK', 0x771ffL, 0x27107L, 'same; bits outside 0x771ff: residue'),
+    @(8, 'FE.TX_BITSTART', 0x38404308L, 'EQ', 'LINK', 0xffffffffL, 0x1L, 'same (I2S)'),
+    @(9, 'FE.TX_SLOTMASK0', 0x3840430cL, 'EQ', 'LINK', 0xffffffffL, 0xffffffffL, ''),
+    @(10, 'FE.TX_SLOTMASK1', 0x38404310L, 'EQ', 'LINK', 0xffffffffL, 0xfffffffcL, ''),
+    @(11, 'FE.TX_SLOTMASK2', 0x38404314L, 'EQ', 'LINK', 0xffffffffL, 0xffffffffL, ''),
+    @(12, 'FE.TX_SLOTMASK3', 0x38404318L, 'EQ', 'LINK', 0xffffffffL, 0xffffff00L, ''),
+    @(13, 'FE.RX_CONF', 0x38404408L, 'MASK', 'LINK', 0x400L, 0x0L, 'same (IB_IF: no BCLK_POL)'),
+    @(14, 'FE.RX_BITSTART', 0x3840440cL, 'EQ', 'LINK', 0xffffffffL, 0x1L, ''),
+    @(15, 'FE.INTSTATE', 0x38404700L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(16, 'FE.INTMASK', 0x38404704L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(17, 'P0.ENABLES', 0x38400600L, 'MASK', 'LINK', 0xeL, 0xeL, ''),
+    @(18, 'P0.CLOCK_SEL', 0x38400604L, 'EQ', 'LINK', 0xffffffffL, 0x200L, ''),
+    @(19, 'P0.DATA_SEL', 0x38400608L, 'EQ', 'LINK', 0xffffffffL, 0x4L, ''),
+    @(20, 'P1.ENABLES', 0x38404600L, 'MASK', 'LINK', 0xeL, 0xeL, ''),
+    @(21, 'P1.CLOCK_SEL', 0x38404604L, 'EQ', 'LINK', 0xffffffffL, 0x200L, ''),
+    @(22, 'P1.DATA_SEL', 0x38404608L, 'EQ', 'LINK', 0xffffffffL, 0x4L, ''),
+    @(23, 'HP.ENABLES', 0x38408600L, 'REC', 'ANY', 0x0L, 0x0L, 'headphone port (contrast)'),
+    @(24, 'HP.CLOCK_SEL', 0x38408604L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(25, 'HP.DATA_SEL', 0x38408608L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(26, 'SW.ADAPTER_A_FE', 0x38308000L, 'EQ', 'LINK', 0xffffffffL, 0x204040L, 'S32_LE: same; S24_LE: pad 8'),
+    @(27, 'SW.ADAPTER_B_FE', 0x3830c000L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(28, 'SW.ADAPTER_A_HP', 0x38300000L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(29, 'NCO.CTRL', 0x3b048000L, 'MASK', 'LINK', 0x80000000L, 0x80000000L, ''),
+    @(30, 'NCO.DIV', 0x3b048004L, 'EQ', 'LINK', 0xffffffffL, 0x45eL, '12.288 MHz'),
+    @(31, 'NCO.INC1', 0x3b048008L, 'EQ', 'LINK', 0xffffffffL, 0x5ad200L, ''),
+    @(32, 'NCO.INC2', 0x3b04800cL, 'EQ', 'LINK', 0xffffffffL, 0xff9f5200L, ''),
+    @(33, 'NCO.ACCINIT', 0x3b048010L, 'EQ', 'LINK', 0xffffffffL, 0x80000000L, ''),
+    @(34, 'AD.TX_SRAM_SIZE', 0x38200094L, 'GE', 'ANY', 0x0L, 0x1000L, 'H1: TX block 1 needs >= 0x1000'),
+    @(35, 'AD.RX_SRAM_SIZE', 0x38200098L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(36, 'AD.CHAN_CTL', 0x38208800L, 'EQ', 'LINK', 0xffffffffL, 0x0L, ''),
+    @(37, 'AD.CHAN_INTSTATUS', 0x38208814L, 'MASK', 'ANY', 0x40L, 0x0L, 'W1C: ERR clear'),
+    @(38, 'AD.CHAN_INTMASK', 0x38208824L, 'MASK', 'RUN', 0x41L, 0x41L, ''),
+    @(39, 'AD.BUS_WIDTH', 0x38208840L, 'MASK', 'RUN', 0xffL, 0x12L, ''),
+    @(40, 'AD.CARVEOUT', 0x38208850L, 'EQ', 'RUN', 0xffffffffL, 0x08000800L, 'TX SRAM block 1'),
+    @(41, 'AD.FIFOCTL', 0x38208854L, 'EQ', 'RUN', 0xffffffffL, 0xc00060L, ''),
+    @(42, 'AD.RESIDUE', 0x38208864L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(43, 'AD.DESC_RING', 0x38208870L, 'MASK', 'ANY', 0x400L, 0x0L, 'ring ERR clear'),
+    @(44, 'AD.REPORT_RING', 0x38208874L, 'MASK', 'ANY', 0x400L, 0x0L, 'ring ERR clear'),
+    @(45, 'AD.GLOBAL_INTSTATE', 0x38200054L, 'REC', 'ANY', 0x0L, 0x0L, ''),
+    @(46, 'DART.ENABLED_STREAMS', 0x350040fcL, 'MASK', 'ANY', 0x4L, 0x4L, 'stream 2'),
+    @(47, 'DART.TCR2', 0x35004108L, 'EQ', 'ANY', 0xffffffffL, 0x80L, 'translate, no bypass'),
+    @(48, 'DART.TTBR2_0', 0x35004220L, 'MASK', 'ANY', 0x80000000L, 0x80000000L, ''),
+    @(49, 'DART.CONFIG', 0x35004060L, 'MASK', 'ANY', 0x8000L, 0x0L, 'not locked'),
+    @(50, 'PTE.SLOT4.LO', 0x200000L, 'PTE', 'RUN', 0x0L, 0x0L, ''),
+    @(51, 'PTE.SLOT4.HI', 0x200000L, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
+    @(52, 'PTE.SLOT5.LO', 0x240000L, 'PTE', 'RUN', 0x0L, 0x0L, ''),
+    @(53, 'PTE.SLOT5.HI', 0x240000L, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
+    @(54, 'DESC0.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
+    @(55, 'DESC0.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, ''),
+    @(56, 'DESC1.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
+    @(57, 'DESC1.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, '')
+)
+# END S-RCPT LINK TABLE
+# Amp rules: EQ / MASK against the left (amp 0) or right (amp 1) value, in every slot read; PWR = PWR_CTRL 0x02
+# (shutdown) before ACTIVE and 0x00 (ACTIVE) after; DVC = PLAY_CFG2 0xc8 (the floor) before ACTIVE, and after it
+# the stage: floor build 0xc8, S build at least 0x3c; LAT = 0 (and not above the pre-ACTIVE baseline); REC only.
+# The written byte (the executed plans) is compared too where a plan writes the register.
+# BEGIN S-RCPT AMP TABLE
+$SarTable = @(
+    @(0x00, 'PAGE', 'EQ', 0xffL, 0x00L, 0x00L, ''),
+    @(0x02, 'PWR_CTRL', 'PWR', 0xffL, 0x00L, 0x00L, 'Linux: sense power by DAPM'),
+    @(0x03, 'PLAY_CFG0', 'EQ', 0xffL, 0x0aL, 0x0aL, 'gain step 10 = 16 dBV, as macaudio j313'),
+    @(0x04, 'PLAY_CFG1', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x05, 'PLAY_CFG2', 'DVC', 0xffL, 0x00L, 0x00L, ''),
+    @(0x07, 'MSC_CFG0', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x0a, 'TDM_CFG0', 'MASK', 0x2fL, 0x06L, 0x06L, 'same: 48k, ramp 44.1/48, FPOL bit0 = 0'),
+    @(0x0b, 'TDM_CFG1', 'EQ', 0xffL, 0x03L, 0x03L, 'same: RX offset 1, falling edge'),
+    @(0x0c, 'TDM_CFG2', 'EQ', 0xffL, 0x1eL, 0x1eL, 'Linux 0x0a (S24_LE) / 0x0e (S32_LE): RX_SCFG 00, RXW 24/32'),
+    @(0x0d, 'TDM_CFG3', 'EQ', 0xffL, 0x00L, 0x11L, 'same: slot 0 / slot 1'),
+    @(0x0e, 'TDM_CFG4', 'MASK', 0x30L, 0x20L, 0x20L, 'same: idle zero (keeper 1, fill 0)'),
+    @(0x0f, 'TDM_CFG5', 'MASK', 0x7fL, 0x42L, 0x46L, 'same: V sense slot 2 / 6'),
+    @(0x10, 'TDM_CFG6', 'MASK', 0x7fL, 0x40L, 0x44L, 'same: I sense slot 0 / 4'),
+    @(0x11, 'TDM_CFG7', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x1b, 'BO_PRV0', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x20, 'INT_MASK0', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x21, 'INT_MASK1', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x22, 'LIVE_INT0', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x23, 'LIVE_INT1', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x24, 'LAT_INT0', 'LAT', 0xffL, 0x00L, 0x00L, ''),
+    @(0x25, 'LAT_INT1', 'LAT', 0xffL, 0x00L, 0x00L, ''),
+    @(0x27, 'VBAT_MSB', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x28, 'VBAT_LSB', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x29, 'TEMP_MSB', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x2a, 'TEMP_LSB', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x30, 'INT_CFG', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x31, 'DIN_PD', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x32, 'MISC_IRQ', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x3c, 'CLK_CFG', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x77, 'TDM_CLK_DETC', 'REC', 0x0L, 0x0L, 0x0L, 'the amp detected SBCLK/FS ratio and rate (raw)'),
+    @(0x7d, 'REV', 'REC', 0x0L, 0x0L, 0x0L, ''),
+    @(0x7f, 'BOOK', 'EQ', 0xffL, 0x00L, 0x00L, '')
+)
+# END S-RCPT AMP TABLE
+$RcptFail = 0
+$RcptPass = 0
+function RcptMark($ok) { if ($ok) { $script:RcptPass++; return 'PASS' } $script:RcptFail++; return 'FAIL' }
+function H8($v) { return '0x' + ([int64]$v).ToString('x8') }
+$SlrPoints = @('NONE', 'PREPARE', 'START', 'PERIODIC', 'STOP')
+$lr = $p.SpkLinkRcpt
+if ($lr -and $lr.Length -ge 32 + 58 * 16) {
+    $h = 0..7 | ForEach-Object { [int64][BitConverter]::ToUInt32($lr, 4 * $_) }
+    'SpkLinkRcpt v' + $h[0] + ' point=' + $SlrPoints[[int][Math]::Min($h[1], 4)] + ' seq=' + $h[2] + ' flags=' + $h[3] +
+        ' (link=' + ($h[3] -band 1) + ' grant=' + (($h[3] -shr 1) -band 1) + ' running=' + (($h[3] -shr 2) -band 1) + ')' +
+        ' entries=' + $h[4] + ' skipped=' + $h[5] + ' echoes=' + $h[6] + ' echoFailed=' + $h[7]
+    foreach ($t in $SlrTable) {
+        $o = 32 + 16 * $t[0]
+        $addr = [int64][BitConverter]::ToUInt32($lr, $o); $wr = [int64][BitConverter]::ToUInt32($lr, $o + 4)
+        $wm = [int64][BitConverter]::ToUInt32($lr, $o + 8); $rd = [int64][BitConverter]::ToUInt32($lr, $o + 12)
+        $rule = $t[3]; $when = $t[4]; $m = $t[5]; $v = $t[6]
+        $applies = ($when -eq 'ANY') -or ($when -eq 'LINK' -and ($h[3] -band 1)) -or ($when -eq 'RUN' -and ($h[3] -band 4))
+        $notRead = ($rd -eq 0xffffffffL) -and ($rule -ne 'DESC') -and ($rule -ne 'DLEN')
+        if ($addr -ne $t[2]) { $res = (RcptMark $false) + '(address ' + (H8 $addr) + ' != table ' + (H8 $t[2]) + ')' }
+        elseif ($rule -eq 'REC' -or -not $applies) { $res = 'REC' }
+        elseif ($notRead -and ($rule -eq 'PTE' -or $rule -eq 'PTEHI')) { $res = 'SKIP(no grant)' }
+        elseif ($notRead) { $res = (RcptMark $false) + '(not read)' }
+        else {
+            switch ($rule) {
+                'EQ' { $ok = ($rd -eq $v) }
+                'MASK' { $ok = (($rd -band $m) -eq $v) }
+                'GE' { $ok = ($rd -ge $v) }
+                'PTE' { $ok = ((($rd -band 3) -eq 3) -and ($rd -eq $wr)) }
+                'PTEHI' { $ok = ((($rd -band 0xfff00) -eq 0xfff00) -and ($rd -eq $wr)) }
+                'DESC' { $ok = ($wm -ne 0) -and ($wr -ge 0x200000) -and ($wr -lt 0x280000) }
+                'DLEN' { $ok = ($wm -ne 0) -and ($wr -gt 0) -and (($wr % 8) -eq 0) -and ($wr -le 0x40000) }
+                default { $ok = $false }
+            }
+            # the plan's written value too, where the plan wrote these bits (not for a write-1-to-clear register)
+            if ($ok -and ($rule -eq 'EQ' -or $rule -eq 'MASK') -and $wm -ne 0 -and $t[7] -notlike 'W1C*') {
+                $cm = $(if ($rule -eq 'EQ') { 0xffffffffL } else { $m }) -band $wm
+                if (($wr -band $cm) -ne ($v -band $cm)) { $ok = $false }
+            }
+            $res = RcptMark $ok
+        }
+        $extra = ''
+        if ($t[0] -eq 7 -and $rd -ne 0xffffffffL -and ($rd -band (-bnot 0x771ffL) -band 0xffffffffL)) {
+            $extra = ' residue=' + (H8 ($rd -band (-bnot 0x771ffL) -band 0xffffffffL))
+        }
+        '  ' + $t[1].PadRight(22) + ' ' + (H8 $addr) + ' written=' + (H8 $wr) + '/' + (H8 $wm) + ' read=' +
+            $(if ($rd -eq 0xffffffffL -and $rule -ne 'DESC' -and $rule -ne 'DLEN') { 'not read  ' } else { H8 $rd }) +
+            ' expect=' + $rule + ':' + (H8 $v) + $(if ($rule -eq 'MASK') { '&' + (H8 $m) } else { '' }) + ' ' + $res + $extra +
+            $(if ($t[7]) { '  [Linux: ' + $t[7] + ']' } else { '' })
+    }
+} else { 'SpkLinkRcpt none' }
+
+$ar2 = $p.SpkAmpRcpt
+if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($ar2, 0) -ge 2) {
+    $stage = [BitConverter]::ToUInt32($ar2, 4)
+    $cnt = [int][BitConverter]::ToUInt32($ar2, 108)
+    $regs = 0..($cnt - 1) | ForEach-Object { $ar2[112 + $_] }
+    $wmask = @([int64][BitConverter]::ToUInt32($ar2, 208), [int64][BitConverter]::ToUInt32($ar2, 212))
+    'SpkAmpRcpt v2 registers=' + $cnt + ' extraReads=' + [BitConverter]::ToUInt32($ar2, 216) + ' extraReadFail=' +
+        [BitConverter]::ToUInt32($ar2, 220) + ' stage=' + $(if ($stage -eq 1) { 'S' } elseif ($stage -eq 0) { 'floor' } else { $stage })
+    $SlotNames = @('PRE_ACTIVE', 'PERIODIC', 'STOP')
+    for ($s = 0; $s -lt 3; $s++) {
+        $so = 224 + 84 * $s
+        $seq = [BitConverter]::ToUInt32($ar2, $so)
+        if ($seq -eq 0) { '  slot ' + $SlotNames[$s] + ': not read'; continue }
+        '  slot ' + $SlotNames[$s] + ' reads=' + $seq
+        for ($a = 0; $a -lt 2; $a++) {
+            $okm = [int64][BitConverter]::ToUInt32($ar2, $so + 12 + 4 * $a)
+            foreach ($t in $SarTable) {
+                $k = [Array]::IndexOf([byte[]]$regs, [byte]$t[0])
+                if ($k -lt 0) { '    amp' + $a + ' ' + $t[1] + ' ' + (RcptMark $false) + '(not on the read list)'; continue }
+                $val = [int64]$ar2[$so + 20 + 32 * $a + $k]
+                $read = ($okm -shr $k) -band 1
+                $wrote = ($wmask[$a] -shr $k) -band 1
+                $wv = [int64]$ar2[144 + 32 * $a + $k]
+                $want = $(if ($a -eq 0) { $t[4] } else { $t[5] })
+                $rule = $t[2]
+                if (-not $read) { $res = $(if ($rule -eq 'REC') { 'REC(not read)' } else { (RcptMark $false) + '(not read)' }) }
+                else {
+                    switch ($rule) {
+                        'EQ' { $ok = ($val -eq $want); if ($wrote) { $ok = $ok -and ($wv -eq $want) }; $res = RcptMark $ok }
+                        'MASK' { $ok = (($val -band $t[3]) -eq $want); if ($wrote) { $ok = $ok -and (($wv -band $t[3]) -eq $want) }; $res = RcptMark $ok }
+                        'PWR' { $res = RcptMark ($val -eq $(if ($s -eq 0) { 0x02 } else { 0x00 })) }
+                        'DVC' { $res = RcptMark $(if ($s -eq 0 -or $stage -ne 1) { $val -eq 0xc8 } else { $val -ge 0x3c -and $val -le 0xc9 }) }
+                        'LAT' { $res = RcptMark ($val -eq 0) }
+                        default { $res = 'REC' }
+                    }
+                }
+                '    amp' + $a + ' ' + ('0x' + ([int]$t[0]).ToString('x2')) + ' ' + $t[1].PadRight(13) + ' read=' +
+                    $(if ($read) { '0x' + $val.ToString('x2') } else { '--  ' }) + ' written=' +
+                    $(if ($wrote) { '0x' + $wv.ToString('x2') } else { '--  ' }) + ' ' + $res +
+                    $(if ($t[6] -and $rule -ne 'REC') { '  [Linux: ' + $t[6] + ']' } elseif ($t[6]) { '  [' + $t[6] + ']' } else { '' })
+            }
+        }
+    }
+} else { 'SpkAmpRcpt v2 none' }
+
+$pr = $p.SpkPcmRcpt
+if ($pr -and $pr.Length -ge 128) {
+    $u = 0..31 | ForEach-Object { [int64][BitConverter]::ToUInt32($pr, 4 * $_) }
+    $i32 = 0..31 | ForEach-Object { [int64][BitConverter]::ToInt32($pr, 4 * $_) }
+    'SpkPcmRcpt v' + $u[0] + ' chunks=' + $u[1] + ' lastCompletion=' + $u[2] + ' firstAt=' + $u[3]
+    if ($u[1] -eq 0) { '  no chunk analysed ' + (RcptMark $false) }
+    for ($c = 0; $c -lt 2; $c++) {
+        $mx = $i32[4 + $c]; $mn = $i32[6 + $c]; $or = $u[8 + $c]; $and = $u[10 + $c]; $st = $u[12 + $c]; $jp = $u[14 + $c]
+        '  ch' + $c + ' max=' + (H8 ($mx -band 0xffffffffL)) + ' min=' + (H8 ($mn -band 0xffffffffL)) + ' or=' + (H8 $or) + ' and=' + (H8 $and) +
+            ' maxStep=' + (H8 $st) + ' jumps=' + $jp
+        '    low byte unused (24 valid bits MSB-aligned): ' + (RcptMark (($or -band 0xff) -eq 0))
+        '    within 24-bit full scale (max <= 0x7fffff00, min >= 0x80000100): ' + (RcptMark (($mx -le 0x7fffff00) -and ($mn -ge -0x7fffff00)))
+        '    no jump (step > 2^30 between samples): ' + (RcptMark ($jp -eq 0))
+    }
+    '  first frames (chunk ' + $u[3] + '): ' + (($u[16..31] | ForEach-Object { H8 $_ }) -join ' ')
+} else { 'SpkPcmRcpt none' }
+'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'

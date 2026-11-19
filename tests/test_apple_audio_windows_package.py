@@ -1333,3 +1333,93 @@ class AppleAudioSpeakerStreamTests(unittest.TestCase):
         self.assertIn("applied = SS_LOCK_CDB;", fn)  # mute = the lock level
         self.assertEqual(text.count("SsSetUserVolume("), 1)
         self.assertIn("vcfg.Maximum = MaxLevel();", text)
+
+
+class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
+    """Receipts package after EXP2770 (FIRST_SOUND_EXP2770_ANALYSIS.md section 5, sheet S-RCPT): the decoder's
+    expected-value tables are pinned to the C plans (addresses from the layout, values from the plans as executed),
+    and the capture code only reads."""
+
+    COMMON = ROOT / "drivers" / "audio" / "common"
+    LINK_ROW = re.compile(r"@\((\d+), '([^']+)', (0x[0-9a-f]+)L, '(\w+)', '(\w+)', (0x[0-9a-f]+)L, (0x[0-9a-f]+)L, '([^']*)'\)")
+    AMP_ROW = re.compile(r"@\((0x[0-9a-f]+), '([^']+)', '(\w+)', (0x[0-9a-f]+)L, (0x[0-9a-f]+)L, (0x[0-9a-f]+)L, '([^']*)'\)")
+
+    def _dump(self):
+        import subprocess
+        import tempfile
+        srcs = sorted(str(p) for p in (self.COMMON / "src").glob("*.c"))
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "rtd"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(self.COMMON / "include"),
+                            str(self.COMMON / "tests" / "rcpt_table_dump.c"), *srcs, "-lm", "-o", str(exe)],
+                           check=True, cwd=ROOT)
+            return subprocess.run([str(exe)], check=True, text=True, capture_output=True).stdout
+
+    def _tables(self):
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        link = ps[ps.index("# BEGIN S-RCPT LINK TABLE"):ps.index("# END S-RCPT LINK TABLE")]
+        amp = ps[ps.index("# BEGIN S-RCPT AMP TABLE"):ps.index("# END S-RCPT AMP TABLE")]
+        return self.LINK_ROW.findall(link), self.AMP_ROW.findall(amp)
+
+    def test_tables_pinned_to_the_c_plans(self):
+        out = self._dump()
+        lrows, arows = self._tables()
+        layout = {int(m[0]): (int(m[1], 16), int(m[2], 16), int(m[3], 16))
+                  for m in re.findall(r"^L (\d+) ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+)$", out, re.M)}
+        self.assertEqual(len(layout), 58)
+        self.assertEqual([int(r[0]) for r in lrows], list(range(58)))
+        for rid, name, addr, rule, when, mask, value, note in lrows:
+            caddr, wr, wm = layout[int(rid)]
+            self.assertEqual(int(addr, 16), caddr, name)
+            self.assertIn(rule, ("EQ", "MASK", "GE", "REC", "PTE", "PTEHI", "DESC", "DLEN"), name)
+            self.assertIn(when, ("ANY", "LINK", "RUN"), name)
+            if rule in ("EQ", "MASK") and wm and not note.startswith("W1C"):
+                rm = 0xffffffff if rule == "EQ" else int(mask, 16)
+                cm = rm & wm
+                self.assertEqual(wr & cm, int(value, 16) & cm, name + ": the table disagrees with the executed plan")
+        # every register the executed plans write on this link has a checking row (not REC)
+        for rid, (caddr, wr, wm) in layout.items():
+            if wm and rid not in (37,):  # 37: write-1-to-clear, checked on its ERR bit
+                self.assertNotEqual(lrows[rid][3], "REC", lrows[rid][1])
+        reads = [int(x, 16) for x in re.findall(r"^R ([0-9a-f]+)$", out, re.M)]
+        self.assertEqual([int(r[0], 16) for r in arows], sorted(reads))
+        self.assertEqual(sorted(reads), sorted(set(reads)))
+        writes = {}
+        for a, reg, val in re.findall(r"^A (\d) ([0-9a-f]+) ([0-9a-f]+)$", out, re.M):
+            writes[(int(a), int(reg, 16))] = int(val, 16)
+        for reg, name, rule, mask, left, right, note in arows:
+            reg = int(reg, 16)
+            for amp, want in ((0, int(left, 16)), (1, int(right, 16))):
+                if rule in ("EQ", "MASK") and (amp, reg) in writes:
+                    self.assertEqual(writes[(amp, reg)] & int(mask, 16), want, f"amp{amp} {name}")
+            if rule in ("EQ", "MASK"):
+                self.assertTrue(any(k[1] == reg for k in writes) or name in ("PAGE", "BOOK"), name)
+        sizes = re.search(r"^S (\d+) (\d+) (\d+)$", out, re.M).groups()
+        self.assertEqual(tuple(int(x) for x in sizes), (960, 476, 128))
+
+    def test_linux_differences_named(self):
+        # the analysis' only register differences against Linux are printed next to the values
+        _, arows = self._tables()
+        notes = {r[1]: r[6] for r in arows}
+        self.assertIn("RX_SCFG 00", notes["TDM_CFG2"])
+        self.assertIn("Linux 0x0a", notes["TDM_CFG2"])
+
+    def test_capture_code_only_reads(self):
+        text = (WIN / "src" / "speaker_stream.c").read_text()
+        rc = text[text.index("/* ------------------------------------------------------- receipts (after EXP2770)"):]
+        self.assertNotIn("WRITE_REGISTER", rc)
+        self.assertNotIn("AaRunPlan", rc)
+        self.assertIn("READ_REGISTER_ULONG", rc)
+        # MMIO only through a role mapping, bounds checked; page entries only under the grant
+        self.assertIn("(SIZE_T)src->offset + 4u > mm->Length", rc)
+        self.assertIn("if (Ctx->SpkDmaGranted && Ctx->Dart.L2)", rc)
+        tick = rc[rc.index("VOID AaSpeakerRcptTick("):rc.index("VOID AaSpeakerPcmChunk(")]
+        for cond in ("Ctx->Spk.model.res", "Ctx->Spk.model.hw_ok", "Ctx->Spk.model.fsm.hw != AA_HW_OFF",
+                     "AA_PWR_DX", "WdfWaitLockAcquire(Ctx->SpkLock"):
+            self.assertIn(cond, tick)
+        # the hooks elsewhere are flag-guarded and call only the receipt functions
+        hw = (WIN / "src" / "hw_exec.c").read_text()
+        self.assertIn("#ifdef AA_SPEAKER_PROTECTION\n    AaSpeakerRcptEcho(Ctx, Plan);", hw)
+        for f in ("admac.c", "dart.c", "headphone.c", "hw_exec.c"):
+            body = (WIN / "src" / f).read_text()
+            self.assertNotRegex(without_speaker_blocks(body), r"AaSpeakerRcpt|AaSpeakerPcm|SpkRcpt", f)
