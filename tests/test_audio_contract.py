@@ -184,8 +184,8 @@ class J313AudioContractTests(unittest.TestCase):
         self.assertEqual(gen.amp_i2c_role(self.c, self.c["speakers"]["amps"][0]), "amp_i2c")
         self.assertEqual(gen.amp_i2c_role(self.c, self.c["speakers"]["amps"][1]), "codec_i2c")
         table = gen.render_c([self.c])
-        self.assertIn("{AA_AMP_TAS2770, 2u, 10u, {{0u, 2u, 0u, AA_MMIO_AMP_I2C, 0x31u}, "
-                      "{1u, 6u, 4u, AA_MMIO_CODEC_I2C, 0x34u}}},", table)
+        self.assertIn("{AA_AMP_TAS2770, 2u, 10u, {{0u, 2u, 0u, AA_MMIO_AMP_I2C, 0x31u, 100000u}, "
+                      "{1u, 6u, 4u, AA_MMIO_CODEC_I2C, 0x34u, 100000u}}},", table)
         for mutate in ({"i2c_bus": "i2c9"}, {"addr": "0x48"}, {"addr": "0x80"}, {"addr": "0x0"}):
             data = json.loads(self.path.read_text())
             data["speakers"]["amps"][1].update(mutate)  # unknown bus, the codec's address, not 7-bit
@@ -196,6 +196,21 @@ class J313AudioContractTests(unittest.TestCase):
                     gen.load_contract(p)
         hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "apple_audio_machine.h").read_text()
         self.assertRegex(hdr, r"uint8_t i2c_role;\s+/\*[^*]*\*/\s*uint8_t i2c_addr;")
+
+    def test_amp_bus_speed_from_the_machine_table(self):
+        # Review track A item 5 (F-C3): each amp's bus speed is a machine fact with a source (t8103.dtsi gives i2c1
+        # no clock-frequency: i2c-pasemi-platform.c falls back to I2C_MAX_STANDARD_MODE_FREQ, 100 kHz); an amp on
+        # the codec's controller must use the codec's speed (one controller, one divider).
+        self.assertEqual([a["i2c_bus_hz"] for a in self.c["speakers"]["amps"]], [100000, 100000])
+        self.assertTrue(self.c["speakers"].get("amp_i2c_hz_source"))
+        for amp, hz in ((0, 0), (0, 1000001), (1, 400000)):
+            data = json.loads(self.path.read_text())
+            data["speakers"]["amps"][amp]["i2c_bus_hz"] = hz
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    gen.load_contract(p)
 
     def test_speakers_cannot_be_enabled_by_the_contract(self):
         data = json.loads(self.path.read_text())

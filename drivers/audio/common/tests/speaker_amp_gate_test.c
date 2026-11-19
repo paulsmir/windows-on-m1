@@ -54,6 +54,8 @@ static int Match(const struct ag_rule *r, const struct aa_op *o)
 struct bus {
     uint32_t regs[2][256];
     int fail_read, fail_write;  /* > 0: the n-th next read / write fails */
+    uint32_t flip_second_read;  /* item 5 (F-C1): XORed into every second read of a register (an unstable byte) */
+    unsigned reads;
     unsigned delays, delay_us_total, first_write_after_delay;
     unsigned n;
     /* F-A1: the bus clock (us).  delay_mode 0: a delay passes exactly its time; 1: returns early;
@@ -71,6 +73,8 @@ static int BRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
     if (b->fail_read > 0 && --b->fail_read == 0)
         return -1;
     *value = b->regs[amp & 1u][reg & 0xffu];
+    if (b->flip_second_read && (++b->reads % 2u) == 0)
+        *value ^= b->flip_second_read;
     if (!b->n)
         b->first_xfer_us = b->clock_us;
     if (b->n < LOG_N) {
@@ -723,9 +727,51 @@ static void TestResetAndReadMutants(void)
     CHECK(AgRead(&g, 1, TAS2770_REG_PAGE) == 0);
 }
 
+/* Review track A item 5 (F-C1): the whole-byte judgement of a MODIFY can refuse.  Every bit outside the
+ * field is declared kept for the four TAS2770 MODIFYs (keep | mask = 0xff), so the read decides them: the
+ * executor reads twice and a kept bit that differs between the reads refuses the write (an unstable or
+ * misdirected read is not written back); a field bit that differs does not matter (the field is ours). */
+static void TestModifyCanRefuse(void)
+{
+    static struct ss_ctx ss;
+    struct aa_plan plan;
+    struct aa_op m = Op(AA_OP_MODIFY, 0, TAS2770_REG_TDM_CFG4, 0x30u, 0x20u);
+    uint32_t full;
+
+    Prepared(&ss);
+    Powered(&ss.gate);
+    plan.count = 1;
+    plan.ops[0] = m;
+    BusReset();
+    g_b.regs[0][TAS2770_REG_TDM_CFG4] = 0x0fu;
+    g_b.flip_second_read = 0x01u; /* a kept bit differs between the two reads */
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_IO && g_b.reads == 2u);
+    CHECK(g_b.regs[0][TAS2770_REG_TDM_CFG4] == 0x0fu && ss.gate.refused[AG_R_VALUE] == 1u);
+    BusReset();
+    g_b.regs[0][TAS2770_REG_TDM_CFG4] = 0x0fu;
+    g_b.flip_second_read = 0x10u; /* a field bit differs: overwritten by the rule's value anyway */
+    CHECK(SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK && g_b.regs[0][TAS2770_REG_TDM_CFG4] == 0x2fu);
+    /* the gate's form: both reads given */
+    CHECK(AgModify(&ss.gate, &m, 0x0fu, 0x0eu, &full) == -1);
+    CHECK(AgModify(&ss.gate, &m, 0x0fu, 0x1fu, &full) == 0 && full == 0x2fu);
+    CHECK(AgModify(&ss.gate, &m, 0x100u, 0x100u, &full) == -1);
+}
+
+/* Review track A item 5 (F-C3): each amp bus's speed comes from the machine table. */
+static void TestAmpBusSpeed(void)
+{
+    const struct aa_machine *mc = g_aa_machines[0];
+    CHECK(AaMachineI2cHz(mc, AA_MMIO_CODEC_I2C) == mc->hp_codec.i2c_bus_hz);
+    CHECK(AaMachineI2cHz(mc, AA_MMIO_AMP_I2C) == mc->amps.link[0].i2c_bus_hz && mc->amps.link[0].i2c_bus_hz == 100000u);
+    CHECK(mc->amps.link[1].i2c_bus_hz == mc->hp_codec.i2c_bus_hz); /* the right amp shares the codec's bus */
+    CHECK(AaMachineI2cHz(mc, AA_MMIO_DART) == 0u && AaMachineI2cHz(NULL, AA_MMIO_CODEC_I2C) == 0u);
+}
+
 int main(void)
 {
     TestRealWait();
+    TestModifyCanRefuse();
+    TestAmpBusSpeed();
     TestResetAndReadMutants();
     TestStageCeiling();
     TestListIsThePlans();

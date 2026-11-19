@@ -378,6 +378,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         init = body(i2c, "NTSTATUS AaI2cInitBus(")
         for needle in ("AA_I2C_REG_REV", "AaI2cCtlValue(", "AaI2cReset("):
             self.assertIn(needle, init)
+        # review track A item 5 (F-C3): the role's own bus speed from the machine table
+        self.assertIn("AaMachineI2cHz(Ctx->Machine, Role)", init)
+        self.assertNotIn("hp_codec.i2c_bus_hz", init)
         self.assertIn("AaI2cInitBus(Ctx, AA_MMIO_CODEC_I2C, &Ctx->I2cCtl)", body(i2c, "NTSTATUS AaI2cInit("))
         self.assertIn("AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C, &Ctx->AmpI2cCtl)", glue)
         # the adapter is handed only to the gated executor and the listed read

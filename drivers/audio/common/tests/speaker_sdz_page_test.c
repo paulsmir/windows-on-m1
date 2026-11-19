@@ -30,6 +30,8 @@ struct fake {
     uint32_t deny;          /* RELEASE answer: 0 = grant, else DENIED(deny) */
     uint32_t renew_revoke;  /* RENEW answer: 0 = renew, else REVOKED(renew_revoke) */
     int lose_ctrl;          /* CTRL writes are lost (RESULT keeps the previous command's) */
+    int lose_ctrl_n;        /* > 0: the next n CTRL writes are lost (the guard's 1 ms lock timeout) */
+    unsigned ctrl_writes;   /* CTRL writes that reached the fake (lost ones included) */
     int foreign;            /* > 0: after each of our next CTRL writes, another writer's lands */
     int pre_ctrl_denied;    /* once: the page goes DENIED(INHIBITED) right before our CTRL lands */
     int lose_reads;         /* every read returns all ones */
@@ -179,8 +181,13 @@ static void FWrite(void *ctx, uint32_t off, uint32_t v)
         f->refusals++; /* every other register is read-only */
         return;
     }
+    f->ctrl_writes++;
     if (f->lose_ctrl)
         return;
+    if (f->lose_ctrl_n > 0) {
+        f->lose_ctrl_n--;
+        return;
+    }
     f->now += f->ctrl_delay; /* the write lands late: m1n1 starts the lease at the landing */
     if (f->pre_ctrl_denied) {
         f->pre_ctrl_denied = 0;
@@ -1447,6 +1454,56 @@ static void TestLeaseAfterPreemption(void)
           ss.sdz_release.reason == SDZP_L_LATE && f.state == SDZP_LOW && !SsAmpBusPowered(&ss));
 }
 
+/* Review track A item 5 (F-C2): a dropped CTRL write (RESULT still echoes our previous sequence) is
+ * written again with the SAME sequence, up to SDZP_CTRL_RESENDS times, before it latches HARD; another
+ * sequence in RESULT is still FOREIGN at once.  (F-C7 / F7(i)): a DROP that cannot be verified after a
+ * grant keeps link bring-up off until m1n1's own deadline plus its drop bound. */
+static void TestCtrlResendAndLostDrop(void)
+{
+    static struct ss_ctx ss;
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+    struct aa_spk_act a;
+    uint16_t seq;
+    uint64_t end;
+
+    PInit(&p, &f);
+    seq = p.seq;
+    f.lose_ctrl_n = 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_OK && f.ctrl_writes == 2u && f.result_seq == (uint16_t)(seq + 1u) && p.ctrl_resends == 1u);
+    PInit(&p, &f);
+    f.lose_ctrl_n = SDZP_CTRL_RESENDS;
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && f.ctrl_writes == SDZP_CTRL_RESENDS + 1u);
+    PInit(&p, &f);
+    f.lose_ctrl_n = SDZP_CTRL_RESENDS + 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && p.hard);
+    /* a dropped RENEW and a dropped DROP are resent alike */
+    PInit(&p, &f);
+    CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK);
+    f.lose_ctrl_n = 2;
+    CHECK(SdzpRenew(&p, 100u).cls == SDZP_OK);
+    f.lose_ctrl_n = 1;
+    CHECK(SdzpDrop(&p).cls == SDZP_OK && f.state == SDZP_LOW);
+    /* another writer's sequence: no resend, FOREIGN at once */
+    PInit(&p, &f);
+    f.foreign = 1;
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_FOREIGN && p.ctrl_resends == 0u);
+    /* F7(i): granted, then the DROP is lost for good: no link bring-up until m1n1's deadline + bound */
+    B3Setup(&ss, &f, 0);
+    a.kind = AA_SA_SDZ_RELEASE;
+    a.arg = 0;
+    end = SsLeaseEnd(&ss, a);
+    CHECK(SsSdzRequest(&ss, SDZP_CTRL_RELEASE, end) == 0 && SsLinkAllowed(&ss, f.now));
+    f.lose_ctrl = 1;
+    CHECK(SsSdzRequest(&ss, SDZP_CTRL_DROP, 0u) != 0);
+    CHECK(!SsLinkAllowed(&ss, f.now) && !SsLinkAllowed(&ss, end + SDZP_MS(SS_SDZ_DROP_BOUND_MS) - 1u));
+    CHECK(SsLinkAllowed(&ss, end + SDZP_MS(SS_SDZ_DROP_BOUND_MS) + SDZP_LEASE_SLACK));
+}
+
 /* F10: a sense block whose capture starts in the future is refused (it would read as age 0 and
  * buy the longest lease). */
 static void TestSenseFromTheFuture(void)
@@ -1492,6 +1549,7 @@ int main(void)
     TestReceiptGateAndClock();
     TestLeaseFromElapsedTime();
     TestLeaseAfterPreemption();
+    TestCtrlResendAndLostDrop();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
