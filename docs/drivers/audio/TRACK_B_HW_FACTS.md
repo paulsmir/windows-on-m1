@@ -38,3 +38,27 @@ All addresses are physical (guest-visible through the /arm-io passthrough).  Rea
 | H7 | ADMAC channel 4 unused | read32 0x2_3820_8800 (CHAN_CTL(4)), 0x2_3820_8850 (CARVEOUT(4)), 0x2_3820_0000 (TX_START) | channel idle, TX_START bit 2 (= 4 / 2) clear |
 | H8 | Speaker port pins in the MCA function | (no register named in the sources: Asahi declares no pinctrl for the MCA, so the firmware sets the pin function, as for the headphone port 2) | observe with the first speaker stream: if the TX SERDES runs, DMA completes and the amps report a clock error (TAS2770 latched interrupt, Track A read), the pins are the first suspect |
 | H9 | BCLK/FSYNC on ports 0/1 while the amps are in shutdown | amps' clock-error latch (TAS2770 INT_LTCH0) after FSM_PREPARE, before ACTIVE (Track A's amp read) | no clock error once the link is up; the model's order is link clocks (FSM_PREPARE) -> SDZ release -> amp init -> FSM_START -> ACTIVE |
+
+## C. Design as built (offline, track B branch audio/track-b-stream)
+
+- **Third RT direction** `AA_RT_SPEAKER` (apple_audio_hw.h): slot size unchanged (window / 4 = 256 KiB),
+  speaker slots 4..5 after the window (IOVA 0x200000, 0x240000, same L2 table). Headphone IOVAs unchanged.
+- **ADMAC**: speaker TX channel from the machine table (`AaMachineSpeakerAdmacChannel`: even, inside the
+  controller, not a headphone channel, else fail closed); carve-out TX block 1 (`AaRtAdmacCarveoutBlock`).
+- **Link**: `AaMachineSpeakerLink` (apple_audio_spk_link.c) builds cluster 1 -> ports 0 and 1, 8 x 32-bit
+  slots, BCLK 256 fs, slot mask 0xff cropped to slots 0/1, NCO 1, only for the speaker model's current link
+  action (`AaSpkNext`); it carries the headphone port as forbidden. The headphone link keeps refusing ports
+  0/1. Plans iterate `be_port_mask` (headphone plans byte-identical).
+- **Device model**: the speaker direction is memory + DART + the DMA grant (its FSM_START grants the mapped
+  packets, FSM_STOP revokes and stops running data); the link, amps and SDZ are the speaker model's. Model
+  BFS runs per pair of directions (61190 states).
+- **Speaker model D11 ceiling-only mode** (selected by the stage ceiling of speaker_stage.h: above the floor,
+  at most S): `AMP_DVC` arg 2 / `AA_DVC_CEIL` opens to the ceiling without sense data; invariant SDZ low OR
+  held volume at or below S OR fresh evidence; sense no prerequisite for SDZ; floor first, ACTIVE at the
+  floor, lease, fault -> SDZ low unchanged.
+- **Windows** (speaker build only): circuit "Speakers" (48 kHz, no jack, volume + mute elements, INF
+  interface "Speakers"), added only with the model enabled and a speaker channel; speaker_stream.c executes
+  the speaker model's link actions (clocks at FSM_PREPARE, before any SDZ release) and the device model's
+  grant; up = device model first, down = speaker model first; user level clamped to the stage ceiling, then
+  `SsSetUserVolume` + `USER_VOLUME`; receipts StreamRcptSpk, PosRcptSpk, SpkVolRcpt (decoder updated),
+  AdmacErrSpk, RestoreFailSpk.
