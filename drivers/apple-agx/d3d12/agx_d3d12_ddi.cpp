@@ -46,6 +46,7 @@ static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HE
 static_assert(AGX_D3D12_CPU_PAGE_NOT_AVAILABLE == static_cast<unsigned>(D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE),
               "rc87 page property");
 #include "../mesa/dxbc/dxbc_minmax_bits.h"
+#include "../mesa/dxbc/dxbc_parse.h" /* U9: declared registers, refusal path only */
 #include "agx_d3d12_volume_registry.h"
 #endif
 /* agx_win32_screen.c (compiled into this UMD) */
@@ -4147,6 +4148,12 @@ struct AgxD3d12CommandList {
     const AgxD3d12RootSignature *graphics_root;
     D3D12DDI_GPU_VIRTUAL_ADDRESS graphics_root_va[kRootArguments];
     UINT graphics_root_dwords[kRootArguments];
+    /* U9 (OOM note, receipt-only): what the last reason-6 refusal could not
+     * resolve; reset by every RecordDraw/RecordDispatch */
+    struct {
+        UINT64 va;
+        UINT param, stage, mapped;
+    } unresolved;
     UINT rtvs;
     AgxD3d12Descriptor rtv[8];
     AgxD3d12Descriptor dsv; /* C6f */
@@ -5802,6 +5809,15 @@ static UINT BindTable(AgxD3d12CommandList *list, const AgxD3d12RootSignature *ro
  * the refusal reason (0 = bound). */
 static constexpr UINT kAnyStage = ~0u;
 /* C17: namespace-aware root resolution */
+/* U9: a resolution site that could not place a root VA notes what it was
+ * (param ~0u = a declared binding no root parameter matched). */
+static UINT Unresolved(AgxD3d12CommandList *list, UINT param, UINT64 va, UINT stage, UINT mapped) {
+    list->unresolved.va = va;
+    list->unresolved.param = param;
+    list->unresolved.stage = stage;
+    list->unresolved.mapped = mapped;
+    return 6u;
+}
 static UINT MappedSlotLimit(UINT kind) {
     switch (kind) {
     case DXBC_BINDING_CBV: return kCbSlots;
@@ -5857,12 +5873,13 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
                     AgxD3d12Heap *&bound = sampler ? out->sampler_descriptors : out->descriptors;
-                    if (!heap || !heap->cpu || offset % stride || (bound && bound != heap)) return 6u;
+                    if (!heap || !heap->cpu || offset % stride || (bound && bound != heap))
+                        return Unresolved(list, i, va[i], stage, 1u);
                     bound = heap;
                     if (sampler) out->heap_sampler_mask |= 1ull << slot;
                     const UINT64 first = offset / stride + range.offset + static_cast<UINT64>(delta);
                     const UINT64 entries = DescriptorHeapBytes(heap) / stride;
-                    if (first >= entries || first > UINT_MAX) return 6u;
+                    if (first >= entries || first > UINT_MAX) return Unresolved(list, i, va[i], stage, 1u);
                     const UINT64 available = entries - first;
                     const UINT64 declared = range.count == UINT_MAX ? available : range.count - delta;
                     out->heap_first[slot] = static_cast<UINT>(first);
@@ -5871,7 +5888,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     found = true;
                 }
             }
-            if (!found) return 6u;
+            if (!found) return Unresolved(list, ~0u, 0u, stage, 1u);
             continue;
         }
         if (slot >= MappedSlotLimit(binding.kind)) return 5u;
@@ -5897,7 +5914,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     if (matched || range.offset == UINT_MAX) return 5u;
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
-                    if (!heap || !heap->cpu) return 6u;
+                    if (!heap || !heap->cpu) return Unresolved(list, i, va[i], stage, 1u);
                     const bool sampler = binding.kind == DXBC_BINDING_SAMPLER;
                     const UINT stride = DescriptorBytes(sampler ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER
                                                                 : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -5905,7 +5922,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     const UINT64 bytes = sampler ? sizeof(AgxD3d12SamplerDescriptor) : sizeof(AgxD3d12Descriptor);
                     if (at > DescriptorHeapBytes(heap) || bytes > DescriptorHeapBytes(heap) - at) {
                         /* C34: an unbounded range's tail past the heap stays unbound */
-                        if (!(binding.flags & DXBC_BINDING_OPTIONAL)) return 6u;
+                        if (!(binding.flags & DXBC_BINDING_OPTIONAL)) return Unresolved(list, i, va[i], stage, 1u);
                     matched = true;
                         continue;
                     }
@@ -5939,7 +5956,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
             } else {
                 UINT64 *offset = uav ? &out->uav_offset[slot] : srv ? &out->srv_offset[slot] : &out->cb_offset[slot];
                 AgxD3d12Heap **heap = uav ? &out->uav_heap[slot] : srv ? &out->srv_heap[slot] : &out->cb_heap[slot];
-                if (!(*heap = HeapAt(list->device, va[i], offset))) return 6u;
+                if (!(*heap = HeapAt(list->device, va[i], offset))) return Unresolved(list, i, va[i], stage, 1u);
             }
 #ifdef APPLE_AGX_GPUVA_WINSYS
             if(!constants) (cbv ? out->ref_cb_root : srv ? out->ref_srv_root : out->ref_uav_root)[slot]=(uint8_t)(i+1);
@@ -5958,7 +5975,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                 matched = true;
             }
         }
-        if (!matched && !(binding.flags & DXBC_BINDING_OPTIONAL)) return 6u;
+        if (!matched && !(binding.flags & DXBC_BINDING_OPTIONAL)) return Unresolved(list, ~0u, 0u, stage, 1u);
     }
     return 0u;
 }
@@ -5988,21 +6005,22 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
         if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_UAV) {
             if (p.shader_register >= kUavSlots) return 5u;
             if (!(out->uav_heap[p.shader_register] = HeapAt(list->device, va[i], &out->uav_offset[p.shader_register])))
-                return 6u;
+                return Unresolved(list, i, va[i], stage, 0u);
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_CBV) {
             if (p.shader_register >= kCbSlots) return 5u;
             if (!(out->cb_heap[p.shader_register] = HeapAt(list->device, va[i], &out->cb_offset[p.shader_register])))
-                return 6u;
+                return Unresolved(list, i, va[i], stage, 0u);
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if (p.shader_register >= kCbSlots || p.offset + p.dwords > kRootArguments) return 5u;
             out->cb_constants[p.shader_register] = p.offset + 1u;
             out->cb_count[p.shader_register] = p.dwords;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            if (const UINT refusal = BindTable(list, root, p, va[i], out)) return refusal;
+            if (const UINT refusal = BindTable(list, root, p, va[i], out))
+                return refusal == 6u ? Unresolved(list, i, va[i], stage, 0u) : refusal;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_SRV) {
             if (p.shader_register >= kSrvSlots) return 5u;
             if (!(out->srv_heap[p.shader_register] = HeapAt(list->device, va[i], &out->srv_offset[p.shader_register])))
-                return 6u;
+                return Unresolved(list, i, va[i], stage, 0u);
         } else {
             return 4u;
         }
@@ -6026,6 +6044,84 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
     return 0u;
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* U9 (identity path only, refusal path only - parsing is slow and allocates):
+ * does any stage of the PSO declare a register the root parameter supplies?
+ * 1 yes, 0 no, 2 unknown (a stage did not parse, or no parameter). The
+ * granularity is the declaration (dcl_*), the D1 rule's stated limit. */
+static UINT DeclaresRegister(const struct dxbc_program &program, UINT kind, UINT first, UINT count) {
+    for (unsigned n = 0; n < program.num_instructions; ++n) {
+        const struct dxbc_instruction &in = program.instructions[n];
+        UINT have;
+        switch (in.opcode) {
+        case DXBC_OP_DCL_CONSTANT_BUFFER: have = D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV; break;
+        case DXBC_OP_DCL_RESOURCE:
+        case DXBC_OP_DCL_RESOURCE_RAW:
+        case DXBC_OP_DCL_RESOURCE_STRUCTURED: have = D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV; break;
+        case DXBC_OP_DCL_UAV_TYPED:
+        case DXBC_OP_DCL_UAV_RAW:
+        case DXBC_OP_DCL_UAV_STRUCTURED: have = D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV; break;
+        case DXBC_OP_DCL_SAMPLER: have = D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER; break;
+        default: continue;
+        }
+        if (have != kind || !in.num_operands || !in.operands[0].index_dimension) continue;
+        const UINT64 reg = in.operands[0].index[0].imm;
+        if (reg >= first && (count == UINT_MAX || reg - first < count)) return 1u;
+    }
+    return 0u;
+}
+static UINT DeclaredByAnyStage(const AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root, UINT param) {
+    if (!pso || !root || param >= root->parameters) return 2u;
+    const AgxD3d12RootParameter &p = root->parameter[param];
+    const UINT dwords[] = {pso->cs_dwords, pso->vs_dwords, pso->ps_dwords, pso->gs_dwords, pso->hs_dwords, pso->ds_dwords};
+    const UINT *tokens = pso->cs;
+    UINT verdict = 0u;
+    for (UINT stage = 0; stage < 6u; tokens += dwords[stage], ++stage) {
+        if (!dwords[stage]) continue;
+        struct dxbc_program program;
+        struct dxbc_error error;
+        if (dxbc_parse_program(reinterpret_cast<const uint32_t *>(tokens), dwords[stage], &program, &error) != DXBC_OK) {
+            dxbc_program_free(&program);
+            verdict = 2u;
+            continue;
+        }
+        UINT found = 0u;
+        if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+            const AgxD3d12Range *ranges = RangesOf(root) + p.first_range;
+            for (UINT r = 0; r < p.ranges && !found; ++r)
+                found = DeclaresRegister(program, ranges[r].type, ranges[r].base_register, ranges[r].count);
+        } else {
+            const UINT kind = p.type == D3D12DDI_ROOT_PARAMETER_TYPE_UAV ? D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV
+                            : p.type == D3D12DDI_ROOT_PARAMETER_TYPE_SRV ? D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV
+                                                                       : D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV;
+            found = DeclaresRegister(program, kind, p.shader_register, 1u);
+        }
+        dxbc_program_free(&program);
+        if (found) return 1u;
+    }
+    return verdict;
+}
+/* U9: one receipt per reason-6 refusal: {0 draw | 1 dispatch, stage,
+ * root parameter (~0u none), parameter type, VA low, VA high, path (0
+ * identity / SM5.0, 1 mapped / SM5.1+DXIL, 2 indexed draw without an index
+ * buffer), declared by any stage (1 yes, 0 no, 2 unknown; mapped: always 1,
+ * the binding comes from the shader's declarations)}. */
+static void ReportUnresolved(const AgxD3d12CommandList *list, const AgxD3d12RootSignature *root, UINT where, UINT path) {
+    const UINT param = list->unresolved.param;
+    const UINT type = root && param < root->parameters ? root->parameter[param].type : ~0u;
+    const UINT declared = path == 1u ? 1u : path == 2u ? 2u : DeclaredByAnyStage(list->pso, root, param);
+    const UINT receipt[] = {where, list->unresolved.stage, param, type, static_cast<UINT>(list->unresolved.va),
+                            static_cast<UINT>(list->unresolved.va >> 32), path, declared};
+    AdmissionUmdDiagnostic("measure-d3d12-root-unresolved", E_INVALIDARG, receipt, 8);
+}
+/* D2 (OOM note, 2026-11-19): the code a refused draw or dispatch reports.
+ * 3 (list full) and 6 (a root VA in no owner heap, or an indexed draw with
+ * no index buffer) are invalid arguments, not missing features; the rest
+ * name a shape the driver does not implement. */
+static HRESULT RecordRefusalCode(UINT refusal) {
+    return refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL;
+}
+#endif
 /* Dispatch resolves the compute root signature now: root UAVs (C5), root
  * CBVs and root constants (C5b), CBV/UAV descriptor tables (C5c); root SRVs
  * and SRV/sampler ranges refuse the dispatch with a receipt naming the
@@ -6039,12 +6135,14 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
     UINT refusal = !pso || !pso->cs_dwords ? 1u : !root ? 2u : list->commands >= kListCommands ? 3u : 0u;
     /* C17: compilation produces the immutable namespace map used by ResolveRoot. */
     if (!refusal && FAILED(CompileCompute(list->device, pso, root))) refusal = 7u;
+    list->unresolved = {};
     if (!refusal) refusal = ResolveRoot(list, root, list->compute_root_va, list->compute_root_dwords, kAnyStage, &dispatch);
+    if (refusal == 6u) ReportUnresolved(list, root, 1u, list->unresolved.mapped);
     /* RC74: the 6th value names the compute shader (cs_tag) for a per-shader ranking */
     const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal ? E_NOTIMPL : S_OK, receipt, 6);
+    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal ? RecordRefusalCode(refusal) : S_OK, receipt, 6);
     if (refusal) {
-        ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
+        ListError(list, RecordRefusalCode(refusal));
         return;
     }
     dispatch.pso = pso;
@@ -6083,6 +6181,8 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
                  : indexed && !list->index_heap ? 6u
                  : list->commands + (pso->gs_dwords ? 1u : 0u) + (pso->hs_dwords ? 2u : 0u) >= kListCommands ? 3u : 0u;
     AgxD3d12Dispatch vs_bind = {}, ps_bind = {};
+    list->unresolved = {};
+    const bool no_index_buffer = refusal == 6u; /* U9 path 2 */
     if (!refusal && FAILED(CompileGraphics(list->device, pso, list->graphics_root))) refusal = 7u;
     if (!refusal) refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                                         D3D12DDI_SHADER_VISIBILITY_VERTEX, &vs_bind);
@@ -6104,12 +6204,13 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                               stage.visibility, &bind_slot->dispatch);
     }
+    if (refusal == 6u) ReportUnresolved(list, list->graphics_root, 0u, no_index_buffer ? 2u : list->unresolved.mapped);
     const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 7);
+    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? RecordRefusalCode(refusal) : S_OK, receipt, 7);
     if (refusal) {
         list->commands = first_slot;
-        ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
+        ListError(list, RecordRefusalCode(refusal));
         return;
     }
     AgxD3d12Command *slot = AppendCommand(list);

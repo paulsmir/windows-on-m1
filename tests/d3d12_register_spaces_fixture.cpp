@@ -23,7 +23,7 @@ struct AgxD3d12RootParameter {UINT type,shader_register,space,offset,dwords,visi
 struct AgxD3d12RootSignature {UINT parameters,static_samplers; AgxD3d12RootParameter parameter[3];};
 struct FakePso {struct {dxbc_binding_map Bindings;} compute;
  struct {dxbc_binding_map VsBindings,PsBindings,GsBindings,HsBindings,DsBindings;} graphics; UINT vs_dwords=1,ps_dwords=1,gs_dwords=0,hs_dwords=0,ds_dwords=0;};
-struct AgxD3d12CommandList {void *device; FakePso *pso;};
+struct AgxD3d12CommandList {void *device; FakePso *pso; struct {UINT64 va; UINT param, stage, mapped;} unresolved; /* U9 */};
 struct AgxD3d12Dispatch {
  AgxD3d12Heap *uav_heap[8]={},*cb_heap[14]={},*srv_heap[128]={};
  AgxD3d12Heap *descriptors=nullptr; UINT heap_first[64]={}, heap_count[64]={}, heap_ranges=0; /* C47 */

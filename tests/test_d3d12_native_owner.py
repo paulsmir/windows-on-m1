@@ -301,6 +301,104 @@ int main() {
             subprocess.run([compiler, '-std=c++11', str(cpp), '-o', str(exe)], check=True, capture_output=True)
             self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
+    def test_d2_unresolved_root_va_reports_invalidarg(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        OOM note D2 (architect 2026-11-19): a draw refused for reason 6 (a
+        root VA in no owner heap, EXP2465 r2 gm2465r2-umd.log:6160) reported
+        E_NOTIMPL, which is false (the DDI is implemented) and made the
+        unimplemented-entry scan count it. Draw and dispatch now share one
+        mapping: 3 and 6 -> E_INVALIDARG, every other reason -> E_NOTIMPL,
+        for both the receipt and pfnSetCommandListErrorCb.
+        """
+        ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
+        helper = body(ddi, 'static HRESULT RecordRefusalCode(')
+        for name, receipt in (('static void RecordDraw(', '"measure-d3d12-draw", refusal ? RecordRefusalCode(refusal) : S_OK'),
+                              ('static void RecordDispatch(', '"measure-d3d12-dispatch", refusal ? RecordRefusalCode(refusal) : S_OK')):
+            record = body(ddi, name)
+            self.assertIn(receipt, record)
+            self.assertIn('ListError(list, RecordRefusalCode(refusal));', record)
+            self.assertNotIn('E_NOTIMPL', record[record.index('if (refusal) {'):record.index('if (refusal) {') + 200])
+        source = r"""
+typedef long HRESULT; typedef unsigned UINT;
+#define E_INVALIDARG ((HRESULT)0x80070057L)
+#define E_NOTIMPL ((HRESULT)0x80004001L)
+""" + helper + r"""
+int main() {
+    if (RecordRefusalCode(6u) != E_INVALIDARG) return 1;
+    if (RecordRefusalCode(3u) != E_INVALIDARG) return 2;
+    for (UINT r = 1; r <= 10; ++r)
+        if (r != 3u && r != 6u && RecordRefusalCode(r) != E_NOTIMPL) return 3;
+    return 0;
+}
+"""
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        self.assertIsNotNone(compiler)
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp, exe = Path(tmp) / 'refusal.cpp', Path(tmp) / 'refusal'
+            cpp.write_text(source)
+            subprocess.run([compiler, str(cpp), '-o', str(exe)], check=True, capture_output=True)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
+    def test_u9_declared_register_scan(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        OOM note U9 (architect 2026-11-19): a reason-6 refusal on the identity
+        (SM5.0) path reports whether any stage of the PSO declares a register
+        the unresolved root parameter supplies. The scan runs the real DXBC
+        parser over the PSO's tokens on the refusal path only. A wrong kind
+        mapping or register test would report a stale VA on an undeclared
+        parameter as declared (or the reverse) and mislead the D1 decision.
+        """
+        ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
+        scan = body(ddi, 'static UINT DeclaresRegister(')
+        report = body(ddi, 'static void ReportUnresolved(')
+        self.assertIn('path == 1u ? 1u : path == 2u ? 2u : DeclaredByAnyStage(list->pso, root, param)', report)
+        for record in (body(ddi, 'static void RecordDraw('), body(ddi, 'static void RecordDispatch(')):
+            self.assertIn('list->unresolved = {};', record)
+            self.assertIn('if (refusal == 6u) ReportUnresolved(list, ', record)
+        dxbc = ROOT / 'drivers/apple-agx/mesa/dxbc'
+        source = r"""
+#include <climits>
+#include <cstdint>
+#include "dxbc_parse.h"
+typedef unsigned UINT; typedef unsigned long long UINT64;
+enum { D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV = 0, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV = 1,
+       D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV = 2, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER = 3 };
+""" + scan + r"""
+int main() {
+    /* ps_5_0: dcl_constantbuffer CB0[1]; dcl_resource_texture2d t3; dcl_uav_raw u1; ret (fxc encoding) */
+    static const uint32_t tokens[] = {0x00000050u, 14u,
+        0x04000059u, 0x00208e46u, 0u, 1u,
+        0x04001858u, 0x00107000u, 3u, 0x00005555u,
+        0x0300009du, 0x0011e000u, 1u,
+        0x0100003eu};
+    struct dxbc_program program; struct dxbc_error error;
+    if (dxbc_parse_program(tokens, 14, &program, &error) != DXBC_OK) return 10;
+    int rc = 0;
+    if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV, 0u, 1u) != 1u) rc = 1;
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV, 1u, 1u) != 0u) rc = 2;
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV, 3u, 1u) != 1u) rc = 3;
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV, 0u, 3u) != 0u) rc = 4;   /* t0..t2 */
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV, 2u, UINT_MAX) != 1u) rc = 5; /* unbounded */
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u) != 1u) rc = 6;
+    else if (DeclaresRegister(program, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0u, 16u) != 0u) rc = 7;
+    dxbc_program_free(&program);
+    return rc;
+}
+"""
+        cc, cxx = shutil.which('clang'), shutil.which('clang++')
+        self.assertIsNotNone(cc)
+        self.assertIsNotNone(cxx)
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp, obj, exe = Path(tmp) / 'u9.cpp', Path(tmp) / 'parse.o', Path(tmp) / 'u9'
+            cpp.write_text(source)
+            subprocess.run([cc, '-std=c11', '-c', str(dxbc / 'dxbc_parse.c'), '-I', str(dxbc), '-o', str(obj)],
+                           check=True, capture_output=True)
+            subprocess.run([cxx, '-std=c++17', '-I', str(dxbc), str(cpp), str(obj), '-o', str(exe)],
+                           check=True, capture_output=True)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
     def test_tier1_srv_upper_bound_is_usable(self):
         # EXP1378 follow-up: legal root SRV t127 was refused with reason5.
         # Execute the real ResolveRoot bound predicate, not a second planner.
