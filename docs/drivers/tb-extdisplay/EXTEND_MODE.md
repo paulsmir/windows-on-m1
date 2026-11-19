@@ -136,7 +136,7 @@ default build and the default registry behave as 04fe217c2.
 | 8 | `SetVidPnSourceVisibility(k or ID_ALL)` | table state. ID_ALL now covers external sources (**added**). | panel code unchanged, also for ID_ALL | fixed; instance power is still open |
 | 9 | `CheckMultiPlaneOverlaySupport3`, all sources' planes merged into one call | an external plane is supported only as that source's committed full-screen primary (**was: every merged call refused**) | the panel's planes are judged by the unchanged rules as a call of their own | fixed |
 | 10 | flips: `SetVidPnSourceAddressWithMultiPlaneOverlay3` while MPO3 is reported, else `SetVidPnSourceAddress` | one PRESENT on instance k; deferred while one is pending; completes at once when unplugged | source 0 unchanged | ok |
-| 11 | vsync: `ControlInterrupt(CRTC_VSYNC)` is adapter-wide; `DxgkCbNotifyInterrupt` with `VidPnTargetId` (H) | CrtcVsync or MPO2 vsync of target k at each latch only | panel vsync timer unchanged | **open** (finding 6: no vsync without flips) |
+| 11 | vsync: `ControlInterrupt(CRTC_VSYNC)` is adapter-wide; `DxgkCbNotifyInterrupt` with `VidPnTargetId` (H) | CrtcVsync or MPO2 vsync of target k at each latch; between flips a per-target timer reports CrtcVsync once per refresh period of the committed mode (fedbee6ce) | panel vsync timer unchanged | fixed in fedbee6ce (finding 6) |
 | 12 | `UpdateActiveVidPnPresentPath`, `GetScanLine`, pointer DDIs | identity paths admitted; scan line and pointer answer as the panel does (NOT_SUPPORTED → software cursor) (**were INVALID_PARAMETER**) | unchanged | fixed |
 | 13 | Unplug: IndicateChildStatus(disconnected) → dxgkrnl recommits without the path | the table drops the commit; later flips complete without a present; `CommitVidPn` for source k "not in topology" clears state | panel recommitted through step 6 | ok; the instance keeps its last frame until stop (instance power open) |
 | 14 | StopDevice | instances detached from the ISR and their interrupts disabled (synchronized), RELEASE, reset; pages unmapped after the interrupt stop | unchanged order for the panel | fixed |
@@ -151,7 +151,7 @@ default build and the default registry behave as 04fe217c2.
 | 3 failed present | a failed legacy flip with nothing newer queued was never reported | fixed in c6c876be8: the same flip is queued again up to 3 times, then completed |
 | 4 stop ordering | the instance reset raced the ISR | fixed in 4db4d99db: detach → release → reset |
 | 5 flip DDI | a deferred flip could be queued with a new mode's geometry | fixed in 4db4d99db: dropped (an MPO one completes) at the next commit |
-| 6 vsync without flips | still stands | open |
+| 6 vsync without flips | fixed in fedbee6ce: per-target software vsync, grid restarted by every real latch | fixed |
 | 7 target pruning | stands as fixed | — |
 | 8 NULL path | stands as fixed | — |
 | 9 NO_SWAP | a cancelled legacy flip was still reported as a CrtcVsync; NO_SWAP read only before the latch was consumed | fixed in c6c876be8: re-read and acknowledged; only an MPO flip reports its PresentId then |
@@ -168,6 +168,15 @@ default build and the default registry behave as 04fe217c2.
 
 **Flag-off equivalence for c6c876be8.** Every change since aaa58de41 is inside `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN` blocks; the gating text test pins each hook. The flag-off `.sys` size is unchanged, and the display test set fails exactly as on 04fe217c2.
 
+**WDK gate, fedbee6ce (finding 6, 2026-11-19)**, same directory and procedure: `/W4 /WX` and code analysis on all 137 units, no compiler or linker warning or error; only the UMD packaging copies fail, as before.
+
+| Build | Define in tlogs | `.sys` bytes | sha256 |
+|---|---|---|---|
+| flag on | 137 | 724,296 | 2cbced63e10659cd705f944c852da2048d0cf957effa6801b21ee26eed27d68a |
+| flag off | 0 | 708,792 (unchanged since 376f4c706) | b75f1d6a58634591c6abda8e9f31a1571f5ea53187f4806452f88ac5798e0f4b |
+
+Render test set (`test_apple_agx_render_admission` + 45 `test_render_*`) on fedbee6ce and on 04fe217c2: the same 13 files fail on both; `test_render_display_targets` (4 tests, incl. the new `test_external_software_vsync`) passes.
+
 ### Cross-review verdicts and fixes (review by tdr-stage-2b, 2026-11-17; fixes in aaa58de41)
 
 | # | Review finding | Verdict | What changed |
@@ -177,7 +186,7 @@ default build and the default registry behave as 04fe217c2.
 | 3 | One failed present freezes the target | **ACCEPTED, fixed** | IRQ_ERROR → `AppleAgxScanoutTakePresentFailure`, and the flip completes as a dropped frame. A latch of another sequence releases the client. |
 | 4 | Stop unmaps under a live ISR, instances keep running | **ACCEPTED, fixed** | `AdmissionDisplayTargetsQuiesce` (disable interrupts, RELEASE on each started instance, reset its state) runs after G3 stop while the interrupt is still connected. The unmap moved after `AdmissionInterruptStop`. A gating test pins the order. |
 | 5 | Flip DDI failures (busy, after unplug, the 2 s start inside the flip) | **ACCEPTED, fixed** | The instance starts at the commit of its source. A flip while one is pending becomes the deferred flip, queued by the ISR at the latch (a replaced MPO flip still completes). A flip on an unplugged or uncommitted target completes at once inside `DxgkCbSynchronizeExecution`. |
-| 6 | No vsync for a target without flips | **ACCEPTED, open** | Needs a per-instance vblank source: either an m1n1 periodic "vblank" bit in the instance IRQ_STATUS, or a KMD timer while `ControlInterrupt(CRTC_VSYNC)` is on, like the panel's VsyncTimer. That is a design item for S1p-b, not written yet. |
+| 6 | No vsync for a target without flips | **ACCEPTED, fixed in fedbee6ce** | The KMD-timer option, as the panel's VsyncTimer: while `ControlInterrupt(CRTC_VSYNC)` is on, one timer per external target ends each refresh period of the committed mode (exact `ceil(n x 1e10 / mHz)` deadlines from the last real latch, plus the panel's 0.5 ms margin) and reports CrtcVsync with the last latched address if no latch did. No software vsync before the first latch of a commit (the panel's rule). Timers outside `DisplayInstance`, cancelled and flushed at quiesce before the instances are detached. No m1n1 change. |
 | 7 | Cofunctional target modes not pruned by a pinned source | **ACCEPTED, fixed** | `AdmissionDisplayTargetModeFitsSource` (host-tested) filters the target set. |
 | 8 | No NULL guard after AcquireFirstPathInfo | **ACCEPTED, fixed** | Path loops stop on a NULL path. `AcquirePanelPath` reports NO_MORE_ELEMENTS on a success-class end without a path, so display.c never sees a NULL path with a success status. |
 | 9 | LATCHED or NO_SWAP reported as a vblank | **ACCEPTED, fixed** | NO_SWAP is read from the raw status. The flip completes without counting as a vblank. |

@@ -288,6 +288,94 @@ WHY THIS HYPOTHESIS:
 - **Total for the first visible result:** 3-5 boots plus recoveries, no
   physical operator action.
 
+## 4b. On the launch-contract v2 line (2026-11-19)
+
+The bench's standing profile moved to launch contract v2 (m1n1
+`integration/contract-v2` 81c450e2, image standing-v2 68993d14). The
+images of section 3 and the run sheets of section 4 are on the old pair
+(6a9c2435) and are **superseded for any hardware step** by this section.
+
+### Code (m1n1 branch `tbx/v2-flags`, `.local/m1n1-wt-tbx-v2`, from 81c450e2)
+
+| Commit | What |
+|---|---|
+| d681720b | the TBX work of `tbx/int-flags` (3874afe2) ported to 81c450e2; shared files carry one `#ifdef` per TBX hunk (afk, rtkit, dcp_iboot, dptx_port_ep, dptx_phy.h, proxy, usb) instead of two whole-file copies; the ATC PHY proxy opcodes 0x1400/0x1401 need only `TBX_ATCPHY` |
+| a8e38063 | `dptx_phy.h` keeps the host-shim `#ifdef` nesting; `proxy.h` comment inside the flag |
+| 23f56b94 | `afk.c` restores the 81c450e2 line numbers after each TBX hunk in the flag-off build (`assert` lines) |
+
+`dptx_phy.c` and `kboot_atc.c` remain whole-file splits (rewrites of 512
+and 159 changed lines). Every split file was checked with `unifdef`: with
+the flags off its text is 81c450e2's, with them on it is the TBX version.
+
+### Images (`.local/tbx/TBX-S1m-v2/`, `SHA256SUMS` and `build.sh` beside them)
+
+Built with the standing-v2 recipe (`build-m1n1.sh` of the integration line,
+`M1N1_VERSION_TAG=unknown`, GPU + Wi-Fi flags of 68993d14) plus the TBX flags.
+
+| Image | TBX flags | Role | sha256 |
+|---|---|---|---|
+| `m1n1-tbxv2-off-23f56b94.macho` | none | identity proof | 68993d140c8fe68b24470f9c920698ca955dae1acdb6e6f40bd10919c6be2920 (= standing-v2) |
+| `m1n1-tbxv2-dcpext-23f56b94.macho` | ATCPHY DCPEXT | proxy bring-up only | d27acac59ed9b80f5f7a224cef2bb45b39471f5ad44527bd23ba3b883cf02586 |
+| `m1n1-tbxv2-coldplug-23f56b94.macho` | + COLDPLUG | R1, R2 | 9393127258a52d86970c86cf84f5f4ce08a98119d779ecc4c459f3952e29b4b2 |
+| `m1n1-tbxv2-mirror-23f56b94.macho` | + MIRROR | R3 | 4d6aa454048378a8a7a58caa95cd526435fc719c835bf48db20632aa632e0bde |
+| `m1n1-tbxv2-noscale-23f56b94.macho` | + MIRROR_NOSCALE | R3 fallback | 6697bc2a53b14a0d47c62c33ad406c7c21985bb5f4b6fcbbbdd8dd2bd7c070d3 |
+
+**Identity** (`llvm-objdump -dr --no-show-raw-insn`, per object, same build path):
+
+| Comparison | Identical | Differ |
+|---|---|---|
+| 81c450e2 vs flags off | 221, and the `.macho` byte for byte (68993d14) | none |
+| off vs ATCPHY+DCPEXT | 213 | the 20 TBX objects plus afk, dcp_iboot, dptx_port_ep, kboot_atc, proxy, rtkit, usb |
+| DCPEXT vs coldplug | 231 | main, proxy, tbx_coldplug, tbx_coldplug_plan |
+| coldplug vs mirror | 234 | hv_agx_power_mmio (one `#ifdef` call), tbx_mirror, tbx_mirror_plan |
+| mirror vs noscale | 236 | tbx_mirror |
+
+The flag-off ELF differs from 81c450e2's only in `.debug_info`/`.debug_line`
+(the `#line` directives); the launched `.macho` carries no debug sections.
+
+Host tests on `tbx/v2-flags`: 130 pass; the 3 failures (`asc_tx_gate_test`,
+`hv_autonomous_manifest_test`, `hv_bootstrap_manifest_test`) fail the same
+way on 81c450e2. `hv_launch_budget_contract_test` passes.
+
+### Launch-contract budget (declared for the m1n1 line)
+
+- **TBX owner: 0 stage-2 operations, 0 IRQ routes.** No TBX hunk calls
+  `hv_map*` or `hv_irq_route_register` (the `hv_map_hook` calls in
+  `hv_agx_power_mmio.c` are base code; the budget contract test pins every
+  site and passes). The external pipe's DARTs are programmed by m1n1 itself;
+  the guest never maps dcpext, ATC1 or the crossbar.
+- So a TBX image built on the standing flags keeps the standing family's
+  budget, **61 maps / 13 routes** at checkpoint 2.
+- **Expected normalized difference against standing-v2 (R2, R3 only):** the
+  cold-plug framebuffer is taken from the top of RAM
+  (`dcp_ext_alloc_fb` -> `top_of_memory_alloc`), so `ram_size`, the
+  guest-RAM region's `size` and the guest-RAM mapping's `size` are smaller by
+  exactly `ALIGN_UP(W x H x 4, 16 KiB)` of the cold-plug mode (3440x1440:
+  0x12e8000). Any other difference except `adt.sha256` is a stop.
+- R1 is proxy-only: no `run_uefi`, no contract record.
+
+### What the sheets become
+
+Same order and hypotheses as section 4, with these changes:
+
+- **Bench pair:** standing-v2 68993d14 + its Mu, the v2 launcher of the
+  bench hand-over (contract v2, step (a) launcher), not 6a9c2435 + MUCPC001.
+- **Single variable** against the standing-v2 runs: the TBX flags (the
+  images above, built with the same recipe; flags off reproduces 68993d14).
+- **R2 and R3** additionally depend on the GPU package 30.0.2481.0 with its
+  four device switches having run on the v2 image (the GPU line's step,
+  not run yet): R3's mirror follows the KMD's pool.
+- **Port and control plane.** Port 1 now carries the wired network adapter,
+  the guest's only control channel, so every display step needs the
+  monitor (or the dock with the monitor) on port 1 instead:
+  - R1 (proxy only, no guest): only the cable change, no network needed.
+  - R2, R3 (guest): the cable change and Wi-Fi as the guest control
+    channel (driver 0.1.70.0 on the bench; acceptance soak pending), unless
+    the dock's own Ethernet is the bench network (it was the input/network
+    path in the 2026-11-16 plan; to be confirmed by the owner).
+  - So: **one owner visit** for the cable change before R1 and back after
+    R3 (or after the last run of the block). Camera looks as before.
+
 ## 5. PORTABILITY
 
 - **SoC data.**
