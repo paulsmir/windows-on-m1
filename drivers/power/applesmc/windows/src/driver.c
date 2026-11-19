@@ -409,7 +409,8 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
          * PrepareHardware: a failure leaves the device loaded and inert until the next start. */
         enum smc_status bs = SMC_E_RESULT;
         enum smc_bringup path = SMC_BU_NONE;
-        ULONGLONG t0 = KeQueryInterruptTime();
+        LARGE_INTEGER freq;
+        LARGE_INTEGER t0 = KeQueryPerformanceCounter(&freq);
         if (!ctx->BringUpTried) {
             ctx->BringUpTried = TRUE;
             ctx->Client.quiesce_on_fail = 0;
@@ -417,7 +418,10 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
                                      APPLESMC_LIVE_TIMEOUT_US, APPLESMC_START_TIMEOUT_US, &path);
         }
         ctx->BringUpPath = (ULONG)path;
-        ctx->StartDurationUs = (ULONG)((KeQueryInterruptTime() - t0) / 10u);
+        /* EXP2787: KeQueryInterruptTime's tick (~15.6 ms) gave 0; the probe is far shorter. */
+        ctx->StartDurationUs = freq.QuadPart
+            ? (ULONG)((KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart)
+            : 0;
         if (bs != SMC_OK)
             ctx->LastStartStatus = ctx->Client.rtk.phase == RTK_FAULT ? STATUS_DEVICE_HARDWARE_ERROR
                                                                        : STATUS_DEVICE_NOT_CONNECTED;

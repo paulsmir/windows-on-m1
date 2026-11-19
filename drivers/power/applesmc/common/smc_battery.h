@@ -97,6 +97,12 @@ void smc_battery_derive(const struct smc_battery_raw *raw, struct smc_battery_vi
  * -> SMC_BATT_UNKNOWN_TIME. Never overflows; a result >= UNKNOWN_TIME is clamped below it. */
 smc_u32 smc_battery_time_at(const struct smc_battery_view *v, smc_s32 at_rate);
 
+/* EXP2787: identity string when the ch8* keys (BMSN) cannot be read (live mode, no shared
+ * buffer): "SMC-<BNCB>S-<B0DC>MAH", from the battery's own design keys. Returns its length, or 0
+ * (out untouched beyond a NUL) when BNCB or B0DC is missing or the buffer is too small. A
+ * battery of the same design gets the same id; the serial number stays unknown. */
+int smc_battery_unique_id(const struct smc_battery_raw *raw, char *out, smc_u32 out_size);
+
 /* Has anything Windows must be told about changed? (BatteryClassStatusNotify trigger) */
 int smc_battery_status_changed(const struct smc_battery_view *a, const struct smc_battery_view *b);
 

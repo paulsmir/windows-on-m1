@@ -307,3 +307,37 @@ int smc_battery_parse_date(const char *s, smc_u32 len, smc_u16 *year, smc_u8 *mo
     *day = (smc_u8)v[2];
     return 1;
 }
+
+static smc_u32 put_dec(char *p, smc_u32 v)
+{
+    char t[10];
+    smc_u32 n = 0, i;
+    do {
+        t[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v && n < sizeof(t));
+    for (i = 0; i < n; i++)
+        p[i] = t[n - 1 - i];
+    return n;
+}
+
+int smc_battery_unique_id(const struct smc_battery_raw *raw, char *out, smc_u32 out_size)
+{
+    char buf[40];
+    smc_u32 n = 0, i;
+    if (out && out_size)
+        out[0] = 0;
+    if (!raw || !out || !SMC_BRAW_HAS(raw, SMC_BK_BNCB) || !SMC_BRAW_HAS(raw, SMC_BK_B0DC))
+        return 0;
+    buf[n++] = 'S'; buf[n++] = 'M'; buf[n++] = 'C'; buf[n++] = '-';
+    n += put_dec(buf + n, (smc_u32)raw->v[SMC_BK_BNCB] & 0xffu);
+    buf[n++] = 'S'; buf[n++] = '-';
+    n += put_dec(buf + n, (smc_u32)raw->v[SMC_BK_B0DC] & 0xffffu);
+    buf[n++] = 'M'; buf[n++] = 'A'; buf[n++] = 'H';
+    if (n + 1 > out_size)
+        return 0;
+    for (i = 0; i < n; i++)
+        out[i] = buf[i];
+    out[n] = 0;
+    return (int)n;
+}

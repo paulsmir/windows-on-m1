@@ -43,6 +43,9 @@ struct smc_client_stats {
     smc_u32 keys_negative; /* signed-declared unsigned key read negative: not stored */
     /* PWR-B0: every message written to the mailbox, by endpoint class */
     smc_u32 sent_mgmt, sent_system, sent_smc;
+    /* EXP2787: reads that failed during the live key probe (a census of absent keys and the
+     * BCF0 size search), kept out of `errors`, which counts runtime failures only. */
+    smc_u32 probe_misses;
     smc_u32 mbox_ep_high, send_dropped;
     smc_u32 discarded;           /* stale SMC-endpoint replies dropped before a session's first command */
     smc_u32 sweep_mgmt;          /* RTKit management messages seen before a session: count only */
@@ -61,7 +64,8 @@ enum smc_kverdict {
 };
 struct smc_kinfo {
     smc_u32 type;
-    smc_u8 size, flags, verdict, reserved;
+    smc_u8 size, flags, verdict;
+    smc_u8 result; /* live mode: SMC result byte of the failing probe read (0x84 not found ...) */
 };
 
 struct smc_client {
@@ -85,6 +89,7 @@ struct smc_client {
     /* 1 (default, the reviewed W0 contract): a wake that fails while RTKit runs is quiesced.
      * 0 (PWR-B0 standing mode): never send the RTKit quiesce (EXP2410/EXP2414). */
     smc_u8 quiesce_on_fail;
+    smc_u8 last_result; /* SMC result byte of the last failing command (0 = none yet) */
 };
 
 /* PWR-B0: how the session came up (start receipt). */

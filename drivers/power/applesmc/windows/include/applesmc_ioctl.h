@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 6u
+#define APPLESMC_TELEMETRY_VERSION 7u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -39,7 +39,7 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int KeysNegative, BatteryDeclSigned;
     struct {
         unsigned int Type; /* FourCC as GET_KEY_INFO returns it (big-endian packed) */
-        unsigned char Size, Flags, Verdict, Reserved;
+        unsigned char Size, Flags, Verdict, Result; /* Result: SMC result of a failing live probe (v7) */
     } KeyInfo[27];
     /* v5 (0.1.0.11, PWR-B0 standing mode) */
     unsigned int StartMode;      /* APPLESMC_MODE_* in effect at the last start */
@@ -50,6 +50,12 @@ typedef struct _APPLESMC_TELEMETRY {
      * The default path must leave SentMgmt at 0 (bench assertion). */
     unsigned int SentMgmt, SentSystem, SentSmc;
     unsigned int WakeFallback;   /* SmcWakeFallback in effect (0 = default: never wake) */
+    /* v7 (0.1.0.13, EXP2787 findings) */
+    unsigned int ProbeMisses;    /* live key-probe reads that failed (absent keys, BCF0 size search) */
+    unsigned int LastResult;     /* SMC result byte of the last failing command */
+    unsigned int CapacityPct;    /* Capacity * 100 / FullCapacity: the percentage Windows shows */
+    unsigned int TelemetryWrites;/* registry snapshots written (change or every 30 s) */
+    unsigned int IdFallback;     /* 1: UniqueID from smc_battery_unique_id (BMSN unreadable) */
 } APPLESMC_TELEMETRY;
 
 /* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach ONLY by

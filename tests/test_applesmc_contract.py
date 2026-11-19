@@ -401,6 +401,19 @@ class HostCore(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("test_smc: OK", r.stdout)
 
+    def test_exp2787_findings_fixed(self):
+        """EXP2787: registry snapshot also every 30 s (not only on a change); the UniqueID has a
+        fallback when BMSN is unreadable (live mode); the start latency uses the performance
+        counter; telemetry carries probe misses and per-key result codes."""
+        bat = (DRV / "windows/src/battery.c").read_text()
+        self.assertIn("if (changed || ++Ctx->PollsSinceWrite >= APPLESMC_TELEMETRY_EVERY_POLLS)", bat)
+        self.assertIn("smc_battery_unique_id(&ctx->Raw, id, sizeof(id))", bat)
+        self.assertIn("T->ProbeMisses = c->stats.probe_misses;", bat)
+        self.assertIn("T->KeyInfo[i].Result = c->kinfo[i].result;", bat)
+        drv = re.sub(r"/\*.*?\*/", "", (DRV / "windows/src/driver.c").read_text(), flags=re.S)
+        self.assertIn("KeQueryPerformanceCounter(&freq)", drv)
+        self.assertNotIn("KeQueryInterruptTime", drv)
+
     def test_receipt_decoder_selftest(self):
         r = subprocess.run([sys.executable, str(ROOT / "tools/smc_receipt_decode.py"), "--selftest"],
                            capture_output=True, text=True)

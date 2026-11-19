@@ -22,6 +22,7 @@
 #define APPLESMC_QUIESCE_ACK_US SMC_QUIESCE_ACK_US /* per ack; Asahi apple_rtkit_quiesce 1 s */
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
+#define APPLESMC_TELEMETRY_EVERY_POLLS 6u /* registry snapshot at least every 30 s (EXP2787) */
 
 typedef struct _APPLESMC_DEVICE {
     WDFDEVICE Device;
@@ -53,6 +54,9 @@ typedef struct _APPLESMC_DEVICE {
     ULONG NextTag;
     NTSTATUS LastStartStatus;
     ULONG Polls;
+    ULONG TelemetryWrites;
+    ULONG PollsSinceWrite;  /* battery polls since the last registry snapshot */
+    BOOLEAN IdFallback;
 
     WDFWAITLOCK ClassLock;
     PVOID ClassHandle;

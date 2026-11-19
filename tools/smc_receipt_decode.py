@@ -34,6 +34,7 @@ T_V3 = ("InterruptPresent IsrCalls IsrMessages IsrSpurious RingDropped EventsSee
         "ButtonReadErrors LidReported PwrReported SweepDiscarded SweepMgmt").split()
 T_V5 = "StartMode BringUpPath StartDurationUs QuiesceResult".split()
 T_V6 = "SentMgmt SentSystem SentSmc WakeFallback".split()
+T_V7 = "ProbeMisses LastResult CapacityPct TelemetryWrites IdFallback".split()
 R_V1 = ("Magic Version StartCount Mode Path ClientStatus NtStatus DurationUs RtkPhase RtkFault "
         "RtkFlags Commands Timeouts KeysUsable BatteryUsable PrevQuiesce").split()
 R_V2 = ("WakeFallback SentMgmt SentSystem SentSmc PowerState Capacity FullCapacity "
@@ -68,9 +69,9 @@ def decode_telemetry(b):
         t.update(x)
         ki = {}
         for i in range(27):
-            typ, size, flags, verdict, _ = struct.unpack_from("<IBBBB", b, off + 8 * i)
+            typ, size, flags, verdict, result = struct.unpack_from("<IBBBB", b, off + 8 * i)
             ki[KEYS[i]] = (typ.to_bytes(4, "big").decode("latin1"), size, flags,
-                           VERDICT.get(verdict, verdict))
+                           VERDICT.get(verdict, verdict), result)
         t["KeyInfo"] = ki
         off += 8 * 27
     if v >= 5:
@@ -78,6 +79,9 @@ def decode_telemetry(b):
         t.update(x)
     if v >= 6:
         x, off = _u32s(b, off, T_V6)
+        t.update(x)
+    if v >= 7:
+        x, off = _u32s(b, off, T_V7)
         t.update(x)
     return t
 
@@ -106,6 +110,7 @@ def b0_gate(vals):
     t = decode_telemetry(vals["SmcTelemetry"])
     r = decode_receipt(vals["StartReceipt"]) if "StartReceipt" in vals else None
     need = [("telemetry Version >= 6", t["Version"] >= 6),
+            ("Errors 0 (runtime; v7 counts probe misses apart)", t["Version"] < 7 or t["Errors"] == 0),
             ("LastStartStatus 0", t["LastStartStatus"] == 0),
             ("RtkPhase 4 (READY)", t["RtkPhase"] == 4),
             ("RtkFlags LIVE (0x200)", bool(t["RtkFlags"] & 0x200)),
@@ -138,7 +143,8 @@ def show(vals):
         print("TELEMETRY", " ".join(f"{k}={v:#x}" if k in ("RtkFlags", "Shmem", "LastStartStatus")
                                     and isinstance(v, int) else f"{k}={v}" for k, v in keep.items()))
         if "KeyInfo" in t:
-            print("KEYS", " ".join(f"{k}:{vi[3]}/{vi[1]}" for k, vi in t["KeyInfo"].items()))
+            print("KEYS", " ".join(f"{k}:{vi[3]}/{vi[1]}" + (f"/r{vi[4]:#x}" if vi[4] else "")
+                                   for k, vi in t["KeyInfo"].items()))
     if "StartReceipt" in vals:
         r = decode_receipt(vals["StartReceipt"])
         r["Path"] = PATH.get(r["Path"], r["Path"])

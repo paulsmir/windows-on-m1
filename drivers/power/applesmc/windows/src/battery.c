@@ -69,7 +69,9 @@ BOOLEAN AppleSmcBatteryRefreshLocked(PAPPLESMC_DEVICE Ctx)
     }
     Ctx->View = v;
     Ctx->ViewValid = TRUE;
-    if (changed)
+    /* EXP2787: the registry snapshot was written only on a change, so a quiet battery left it
+     * at the start values (Polls 1) although the poll ran. Also write it every 30 s. */
+    if (changed || ++Ctx->PollsSinceWrite >= APPLESMC_TELEMETRY_EVERY_POLLS)
         AppleSmcWriteTelemetry(Ctx);
     return changed;
 }
@@ -195,8 +197,23 @@ static NTSTATUS QueryInformation(PVOID Context, ULONG BatteryTag,
         WCHAR serial[33];
         ULONG n = ReadStringKey(ctx, "BMSN", serial, RTL_NUMBER_OF(serial));
         if (!n) {
-            status = STATUS_INVALID_DEVICE_REQUEST;
-            break;
+            /* EXP2787 (live mode, no shared buffer: BMSN unreadable): WMI BatteryStaticData and
+             * Win32_Battery stayed empty while W0 (BMSN readable) had both. The unique id comes
+             * from the battery's own design keys; the serial number is reported empty, as an
+             * ACPI battery with an empty _BIF serial string is. */
+            char id[RTL_NUMBER_OF(serial)];
+            int m = Level == BatteryUniqueID ? smc_battery_unique_id(&ctx->Raw, id, sizeof(id)) : 0;
+            int i;
+            if (Level == BatteryUniqueID && m <= 0) {
+                status = STATUS_INVALID_DEVICE_REQUEST;
+                break;
+            }
+            for (i = 0; i < m; i++)
+                serial[i] = (WCHAR)id[i];
+            serial[m > 0 ? m : 0] = 0;
+            n = m > 0 ? (ULONG)m : 0;
+            if (Level == BatteryUniqueID)
+                ctx->IdFallback = TRUE;
         }
         status = CopyOut(Buffer, BufferLength, serial, (n + 1) * sizeof(WCHAR), ReturnedLength);
         break;
@@ -454,6 +471,7 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
         T->KeyInfo[i].Size = c->kinfo[i].size;
         T->KeyInfo[i].Flags = c->kinfo[i].flags;
         T->KeyInfo[i].Verdict = c->kinfo[i].verdict;
+        T->KeyInfo[i].Result = c->kinfo[i].result;
     }
     T->StartMode = Ctx->StartMode;
     T->BringUpPath = Ctx->BringUpPath;
@@ -463,6 +481,14 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->SentSystem = c->stats.sent_system;
     T->SentSmc = c->stats.sent_smc;
     T->WakeFallback = Ctx->WakeFallback;
+    T->ProbeMisses = c->stats.probe_misses;
+    T->LastResult = c->last_result;
+    if (Ctx->ViewValid && Ctx->View.full_charged_capacity &&
+        Ctx->View.capacity != SMC_BATT_UNKNOWN_CAPACITY)
+        T->CapacityPct = (unsigned)((unsigned long long)Ctx->View.capacity * 100u /
+                                    Ctx->View.full_charged_capacity);
+    T->TelemetryWrites = Ctx->TelemetryWrites;
+    T->IdFallback = Ctx->IdFallback;
 }
 
 _Use_decl_annotations_
@@ -471,6 +497,8 @@ void AppleSmcWriteTelemetry(PAPPLESMC_DEVICE Ctx)
     APPLESMC_TELEMETRY t;
     WDFKEY key;
     DECLARE_CONST_UNICODE_STRING(name, L"SmcTelemetry");
+    Ctx->TelemetryWrites++;
+    Ctx->PollsSinceWrite = 0;
     AppleSmcFillTelemetry(Ctx, &t);
     if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))

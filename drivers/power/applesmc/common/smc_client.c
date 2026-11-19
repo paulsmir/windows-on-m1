@@ -341,6 +341,12 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
     st = smc_reply_check(reply, id, size, buf, size);
     if (st == SMC_OK && size > 4)
         c->p.shmem_read(c->p.ctx, c->rtk.shmem, buf, size);
+    if (st != SMC_OK) {
+        struct smc_reply r;
+        smc_reply_decode(reply, &r);
+        if (r.result)
+            c->last_result = r.result;
+    }
 out:
     if (st != SMC_OK)
         c->stats.errors++;
@@ -408,6 +414,22 @@ enum smc_status smc_client_quiesce(struct smc_client *c, smc_u32 ack_us)
 
 /* Live mode: no key-info. A key is usable when a read of the table size succeeds (the SMC
  * refuses a wrong size); BCF0 tries 1 then 4 bytes; keys wider than 4 bytes are not usable. */
+/* A probe read: a failure is counted as a probe miss (not a runtime error) and its SMC result
+ * is kept for the per-key report. */
+static enum smc_status probe_read(struct smc_client *c, smc_u32 k, smc_u8 *b, smc_u32 size)
+{
+    smc_u32 errors = c->stats.errors;
+    enum smc_status st;
+    c->last_result = 0;
+    st = smc_client_read(c, smc_bkey_table[k].key, b, size);
+    if (st != SMC_OK) {
+        c->stats.probe_misses += c->stats.errors - errors;
+        c->stats.errors = errors;
+        c->kinfo[k].result = c->last_result;
+    }
+    return st;
+}
+
 static enum smc_status probe_battery_live(struct smc_client *c)
 {
     smc_u32 k;
@@ -419,11 +441,11 @@ static enum smc_status probe_battery_live(struct smc_client *c)
         if (d->size > 4)
             continue;
         if (d->size == 0) {
-            if (smc_client_read(c, d->key, b, 1) == SMC_OK)
+            if (probe_read(c, k, b, 1) == SMC_OK)
                 c->bcf0_size = 1;
-            else if (c->rtk.phase == RTK_READY && smc_client_read(c, d->key, b, 4) == SMC_OK)
+            else if (c->rtk.phase == RTK_READY && probe_read(c, k, b, 4) == SMC_OK)
                 c->bcf0_size = 4;
-        } else if (smc_client_read(c, d->key, b, d->size) != SMC_OK) {
+        } else if (probe_read(c, k, b, d->size) != SMC_OK) {
             if (c->rtk.phase != RTK_READY)
                 return SMC_E_RESULT;
             continue;
@@ -448,7 +470,7 @@ enum smc_status smc_client_probe_battery(struct smc_client *c)
     c->bcf0_size = 0;
     for (k = 0; k < SMC_BK_COUNT; k++) {
         c->kinfo[k].type = 0;
-        c->kinfo[k].size = c->kinfo[k].flags = c->kinfo[k].reserved = 0;
+        c->kinfo[k].size = c->kinfo[k].flags = c->kinfo[k].result = 0;
         c->kinfo[k].verdict = SMC_KV_UNCHECKED;
     }
     if (smc_client_is_live(c))

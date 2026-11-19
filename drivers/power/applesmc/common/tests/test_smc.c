@@ -1513,6 +1513,52 @@ static void test_send_counters(void)
     CHECK(c.stats.sent_mgmt + c.stats.sent_system + c.stats.sent_smc == s.nlog);
 }
 
+/* EXP2787 (B0 boot 1, live): Errors 3 with no runtime failure. The live key probe tries BCF0
+ * with 1 byte first (older firmware: 4 bytes -> 0x85) and reads AC-i / CHWA, absent on this
+ * firmware (0x84). Probe misses are a census, not errors; each key keeps its SMC result. */
+static void test_live_probe_misses(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_battery_raw raw;
+    enum smc_bringup path;
+    smc_u8 b[4];
+    setup(&s, &c);
+    sim_battery_keys(&s, 0, 1, 1); /* older layout: BCF0 is 4 bytes */
+    drop_key(&s, "CHWA");
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_LIVE);
+    CHECK(smc_client_probe_battery(&c) == SMC_OK);
+    CHECK(c.bcf0_size == 4);
+    CHECK(c.stats.errors == 0);
+    CHECK(c.stats.probe_misses == 4); /* BCF0/1, AC-i, CHWA, and CHLS (absent in this sim) */
+    CHECK(c.kinfo[SMC_BK_CHLS].result == 0x84);
+    CHECK(c.kinfo[SMC_BK_ACI].verdict == SMC_KV_LIVE_FAIL && c.kinfo[SMC_BK_ACI].result == 0x84);
+    CHECK(c.kinfo[SMC_BK_CHWA].verdict == SMC_KV_LIVE_FAIL && c.kinfo[SMC_BK_CHWA].result == 0x84);
+    CHECK(c.kinfo[SMC_BK_BCF0].verdict == SMC_KV_LIVE_OK && c.kinfo[SMC_BK_BCF0].size == 4 &&
+          c.kinfo[SMC_BK_BCF0].result == 0x85); /* the 1-byte attempt */
+    CHECK(c.kinfo[SMC_BK_CHNC].verdict == SMC_KV_LIVE_FAIL && c.kinfo[SMC_BK_CHNC].result == 0);
+    CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK && c.stats.errors == 0);
+    /* a runtime failure after the probe is an error, with its code */
+    CHECK(smc_client_read(&c, smc_key_from_str("AC-i"), b, 2) != SMC_OK);
+    CHECK(c.stats.errors == 1 && c.last_result == 0x84 && c.stats.probe_misses == 4);
+}
+
+/* EXP2787: in live mode the ch8* identity keys (BMSN, BMDT; > 4 bytes) cannot be read, and
+ * the battery class static data (DesignedCapacity in WMI) and Win32_Battery stayed empty. A
+ * unique id must still exist; it is derived from the battery's own design keys. */
+static void test_live_unique_id(void)
+{
+    struct smc_battery_raw raw;
+    char id[40];
+    memset(&raw, 0, sizeof(raw));
+    CHECK(smc_battery_unique_id(&raw, id, sizeof(id)) == 0);
+    raw.v[SMC_BK_B0DC] = 4382; raw.present |= 1u << SMC_BK_B0DC;
+    CHECK(smc_battery_unique_id(&raw, id, sizeof(id)) == 0); /* needs the cell count too */
+    raw.v[SMC_BK_BNCB] = 3; raw.present |= 1u << SMC_BK_BNCB;
+    CHECK(smc_battery_unique_id(&raw, id, sizeof(id)) > 0 && strcmp(id, "SMC-3S-4382MAH") == 0);
+    CHECK(smc_battery_unique_id(&raw, id, 8) == 0); /* never truncated */
+}
+
 int main(void)
 {
     test_keys();
@@ -1546,6 +1592,8 @@ int main(void)
     test_capacity_units();
     test_standing_bring_up();
     test_send_counters();
+    test_live_probe_misses();
+    test_live_unique_id();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;
