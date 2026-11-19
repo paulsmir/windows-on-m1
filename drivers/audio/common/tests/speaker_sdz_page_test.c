@@ -36,6 +36,8 @@ struct fake {
     int lose_after;         /* > 0: reads after this many more return all ones */
     int lose_nth;           /* > 0: exactly the n-th next read returns all ones (one transient loss) */
     uint64_t now, step;
+    uint64_t ctrl_delay;    /* F-B1: a CTRL write lands this long after the guest read its clock (preemption) */
+    uint64_t lease_end;     /* m1n1's deadline of the current grant: landing + lease */
     struct acc log[LOG_N];
     unsigned n;
 };
@@ -140,6 +142,7 @@ static void FCommand(struct fake *f, uint32_t v)
             f->reason = 0;
             f->last_result = SDZP_RES_OK;
             f->generation++;
+            f->lease_end = f->now + SDZP_MS(lease);
         }
         break;
     case SDZP_CTRL_RENEW:
@@ -151,8 +154,10 @@ static void FCommand(struct fake *f, uint32_t v)
             else if (!lease_ok) {
                 f->last_result = SDZP_RES_BAD_LEASE;
                 FRevoke(f, SDZP_R_LEASE);
-            } else
+            } else {
                 f->last_result = SDZP_RES_OK;
+                f->lease_end = f->now + SDZP_MS(lease);
+            }
         } else if (f->state == SDZP_REVOKED) {
             f->refusals++;
         } else {
@@ -176,6 +181,7 @@ static void FWrite(void *ctx, uint32_t off, uint32_t v)
     }
     if (f->lose_ctrl)
         return;
+    f->now += f->ctrl_delay; /* the write lands late: m1n1 starts the lease at the landing */
     if (f->pre_ctrl_denied) {
         f->pre_ctrl_denied = 0;
         f->state = SDZP_DENIED;
@@ -878,14 +884,14 @@ static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_
 
     switch (a.kind) {
     case AA_SA_SDZ_RELEASE:
-        ok = SsSdzRequest(ss, SDZP_CTRL_RELEASE, SsLeaseMs(ss, a, now)) == 0;
+        ok = SsSdzRequest(ss, SDZP_CTRL_RELEASE, SsLeaseEnd(ss, a)) == 0;
         for (i = 0; ok && i < ss->amp_count; i++)
             ok = SsAmpInitPlan(ss, i, &plan) == 0 && SsAmpExecute(ss, &g_amp_bus, &plan) == SS_AMP_OK;
         if (!ok && ss->page.granted)
             (void)SsSdzRequest(ss, SDZP_CTRL_DROP, 0u); /* the glue: a failed bring-up drops SDZ */
         break;
     case AA_SA_SDZ_RENEW:
-        ok = SsSdzRequest(ss, SDZP_CTRL_RENEW, SsLeaseMs(ss, a, now)) == 0;
+        ok = SsSdzRequest(ss, SDZP_CTRL_RENEW, SsLeaseEnd(ss, a)) == 0;
         break;
     case AA_SA_SDZ_LOW:
         ok = SsSdzRequest(ss, SDZP_CTRL_DROP, 0u) == 0;
@@ -1365,6 +1371,69 @@ static void TestLeaseFromElapsedTime(void)
     }
 }
 
+/* F-B1 (review track A item 3): a preemption between the guest's clock read and the CTRL write.  The
+ * page layer computes the lease from the model's own deadline (SsLeaseEnd) with the clock read right
+ * before the write, and reads the clock again after RESULT: m1n1 started the lease no later than that.
+ * When m1n1's lease could outlive the model's belief by more than SDZP_LEASE_SLACK, the grant is given
+ * back at once (DROP, REVOKE with SDZP_L_LATE); within the slack it stands. */
+static void TestLeaseAfterPreemption(void)
+{
+    static struct ss_ctx ss;
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+    struct aa_spk_act a;
+    uint64_t end;
+
+    /* preempted before the call (the drain's clock is stale by 30 ms): the lease is what is left */
+    PInit(&p, &f);
+    end = f.now + SDZP_MS(250);
+    f.now += SDZP_MS(30);
+    r = SdzpReleaseBy(&p, end);
+    CHECK(r.cls == SDZP_OK && f.lease == 220u && f.lease_end <= end);
+    /* preempted between the clock read and the write, 1 ms: within the slack, the grant stands */
+    PInit(&p, &f);
+    end = f.now + SDZP_MS(250);
+    f.ctrl_delay = SDZP_MS(1);
+    r = SdzpReleaseBy(&p, end);
+    CHECK(r.cls == SDZP_OK && p.granted && f.lease_end <= end + SDZP_LEASE_SLACK);
+    /* 5 ms: m1n1 would hold SDZ 5 ms past the belief: dropped at once, REVOKE L_LATE, low time restarts */
+    PInit(&p, &f);
+    end = f.now + SDZP_MS(250);
+    f.ctrl_delay = SDZP_MS(5);
+    r = SdzpReleaseBy(&p, end);
+    CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LATE && r.low && f.state == SDZP_LOW && !p.granted);
+    CHECK(p.retry_pending && p.low_at && p.by_reason[SDZP_L_LATE] == 1u && !p.hard);
+    /* RENEW alike: the model loses SDZ */
+    PInit(&p, &f);
+    CHECK(SdzpReleaseBy(&p, f.now + SDZP_MS(250)).cls == SDZP_OK);
+    f.ctrl_delay = SDZP_MS(5);
+    r = SdzpRenewBy(&p, f.now + SDZP_MS(200));
+    CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LATE && f.state == SDZP_LOW && !p.granted);
+    /* nothing left when the call starts: not sent */
+    PInit(&p, &f);
+    end = f.now + SDZP_MS(250);
+    f.now += SDZP_MS(251);
+    r = SdzpReleaseBy(&p, end);
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LEASE && f.n == 0);
+    /* the fixed-length form (B3, the probe) has the same check, from its own clock read */
+    PInit(&p, &f);
+    f.ctrl_delay = SDZP_MS(5);
+    r = SdzpRelease(&p, 250u);
+    CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LATE && f.state == SDZP_LOW);
+    /* the supervisor hands the model's end, not a millisecond count taken earlier */
+    memset(&ss, 0, sizeof(ss));
+    ss.time_base = SDZP_MS(1000);
+    a.kind = AA_SA_SDZ_RELEASE;
+    a.arg = 0;
+    CHECK(SsLeaseEnd(&ss, a) == ss.time_base + AA_SPK_LEASE_UNITS * SS_TICK_TICKS);
+    a.kind = AA_SA_SDZ_RENEW;
+    a.arg = 2;
+    CHECK(SsLeaseEnd(&ss, a) == ss.time_base + 2u * SS_TICK_TICKS);
+    a.kind = AA_SA_SDZ_LOW;
+    CHECK(SsLeaseEnd(&ss, a) == 0u);
+}
+
 /* F10: a sense block whose capture starts in the future is refused (it would read as age 0 and
  * buy the longest lease). */
 static void TestSenseFromTheFuture(void)
@@ -1409,6 +1478,7 @@ int main(void)
     TestLinkAllowed();
     TestReceiptGateAndClock();
     TestLeaseFromElapsedTime();
+    TestLeaseAfterPreemption();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
