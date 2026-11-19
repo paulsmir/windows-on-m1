@@ -795,10 +795,25 @@ struct bus {
 };
 static struct bus g_bus;
 
+/* The amps lose their registers when SDZ goes low (reset_on_low): a new grant finds the defaults. */
+static int g_reset_on_low;
+static uint32_t g_bus_gen;
+
 static int BusPowered(void)
 {
     const struct fake *f = g_io.ctx;
-    return f && f->state == SDZP_GRANTED;
+    if (!f || f->state != SDZP_GRANTED)
+        return 0;
+    if (g_reset_on_low && f->generation != g_bus_gen) {
+        unsigned a;
+        g_bus_gen = f->generation;
+        for (a = 0; a < 2; a++) {
+            memset(g_bus.reg[a], 0, sizeof(g_bus.reg[a]));
+            g_bus.reg[a][TAS2770_REG_PWR_CTRL] = 0x0eu;
+            g_bus.reg[a][TAS2770_REG_PLAY_CFG0] = 0x10u;
+        }
+    }
+    return 1;
 }
 
 static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
@@ -831,8 +846,10 @@ static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
 
 static void BusDelay(void *ctx, uint32_t us)
 {
+    struct fake *f = g_io.ctx;
     (void)ctx;
-    (void)us;
+    if (f)
+        f->now += (uint64_t)us * 10u; /* the page clock moves with the wait (100 ns) */
 }
 
 static const struct ss_amp_bus g_amp_bus = {BusRead, BusWrite, BusDelay, &g_bus};
@@ -1105,6 +1122,74 @@ static void TestVolumeWrittenOnTransfer(void)
     }
 }
 
+/* B3 "prepare without run" (flag build, registry switch, model off): RELEASE -> amp init to the floor
+ * with whole-byte writes -> read back PAGE / PLAY_CFG2 / PWR_CTRL -> SHUTDOWN -> DROP, and the SDZ-pulse
+ * sub-step: one harmless listed write (PLAY_CFG2 = mute), a DROP, a re-grant, the read-back. */
+static void B3Setup(struct ss_ctx *ss, struct fake *f, uint32_t deny)
+{
+    memset(ss, 0, sizeof(*ss));
+    FInit(f);
+    f->deny = deny;
+    memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.nak_amp = g_bus.nak_reg = -1;
+    g_bus_gen = 0;
+    CHECK(SsPrepare(ss, g_aa_machines[0], 0, 0, f->now) == 0 && !ss->model.enabled);
+    CHECK(SdzpAttach(&ss->page, &g_io) == 0);
+}
+
+static void TestB3Prepare(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct ss_b3_rcpt r;
+    unsigned a, i, writes;
+
+    /* the registers survive a short SDZ pulse (or not): both answers are recorded */
+    for (g_reset_on_low = 0; g_reset_on_low < 2; g_reset_on_low++) {
+        B3Setup(&ss, &f, 0);
+        CHECK(SsB3Prepare(&ss, &g_amp_bus, 1, &r) == 0);
+        CHECK(r.version == SS_B3_RCPT_VERSION && r.result == SS_B3_OK && r.step == SS_B3_STEP_DONE);
+        CHECK(r.stage == AA_SPK_STAGE_ID && r.release == SDZP_OK && r.regrant == SDZP_OK);
+        for (a = 0; a < 2; a++) {
+            CHECK(r.readback[a][0] == 0x00u);                      /* PAGE */
+            CHECK(r.readback[a][1] == TAS2770_DVC_LOCK_FLOOR);     /* PLAY_CFG2: the floor */
+            CHECK(r.readback[a][2] == TAS2770_PWR_CTRL_SHUTDOWN);  /* PWR_CTRL: shutdown, sense powered */
+            CHECK(r.pulse_readback[a] == (g_reset_on_low ? 0x00u : TAS2770_DVC_MAX_ATTEN));
+            CHECK(g_bus.reg[a][TAS2770_REG_PWR_CTRL] == TAS2770_PWR_CTRL_SHUTDOWN ||
+                  g_bus.reg[a][TAS2770_REG_PWR_CTRL] == 0x0eu);
+            CHECK(g_bus.reg[a][TAS2770_REG_PLAY_CFG2] >= TAS2770_DVC_LOCK_FLOOR || g_reset_on_low);
+        }
+        CHECK(r.pulse_written == TAS2770_DVC_MAX_ATTEN && r.grants == 2u && r.drops == 2u);
+        CHECK(f.state == SDZP_LOW && !ss.page.granted && ss.gate.refused_plans == 0);
+        /* nothing ever ACTIVE */
+        CHECK(g_bus.reg[0][TAS2770_REG_PWR_CTRL] != TAS2770_PWR_CTRL_ACTIVE);
+    }
+    g_reset_on_low = 0;
+    /* without the pulse: one grant */
+    B3Setup(&ss, &f, 0);
+    CHECK(SsB3Prepare(&ss, &g_amp_bus, 0, &r) == 0 && r.result == SS_B3_OK && r.grants == 1u && r.drops == 1u);
+    /* GUARD level: DENIED(NOT_BUILT), no amp access at all */
+    B3Setup(&ss, &f, SDZP_R_NOT_BUILT);
+    writes = g_bus.writes;
+    CHECK(SsB3Prepare(&ss, &g_amp_bus, 1, &r) == -1 && r.result == SS_B3_REFUSED && r.step == SS_B3_STEP_RELEASE &&
+          r.release == SDZP_HARD && r.release_reason == SDZP_R_NOT_BUILT && g_bus.writes == writes && r.grants == 0);
+    /* a NAK during the init: SDZ is dropped all the same, the receipt names the step */
+    B3Setup(&ss, &f, 0);
+    g_bus.nak_amp = 1;
+    g_bus.nak_reg = TAS2770_REG_TDM_CFG2;
+    g_bus.nak_count = 1;
+    CHECK(SsB3Prepare(&ss, &g_amp_bus, 1, &r) == -1 && r.result == SS_B3_IO && r.step == SS_B3_STEP_INIT &&
+          r.drops == 1u && f.state == SDZP_LOW);
+    /* never with the speaker model enabled, never without a bus */
+    memset(&ss, 0, sizeof(ss));
+    FInit(&f);
+    CHECK(SsPrepare(&ss, g_aa_machines[0], 1, 0, f.now) == 0 && SdzpAttach(&ss.page, &g_io) == 0);
+    i = f.n;
+    CHECK(SsB3Prepare(&ss, &g_amp_bus, 1, &r) == -1 && r.result == SS_B3_NOT_ALLOWED && f.n == i);
+    B3Setup(&ss, &f, 0);
+    CHECK(SsB3Prepare(&ss, NULL, 1, &r) == -1 && r.result == SS_B3_NOT_ALLOWED && f.state == SDZP_LOW);
+}
+
 /* SdzGuardRcpt v2: gate counters by kind and the clock sample. */
 static void TestReceiptGateAndClock(void)
 {
@@ -1239,6 +1324,7 @@ int main(void)
     TestProbe();
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
+    TestB3Prepare();
     TestReceiptGateAndClock();
     TestLeaseFromElapsedTime();
     TestSenseFromTheFuture();

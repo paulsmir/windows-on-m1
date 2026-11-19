@@ -379,6 +379,23 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         hdr = (WIN / "include" / "apple_audio_device.h").read_text()
         self.assertNotIn("AmpI2cCtl", without_speaker_blocks(hdr))
 
+    def test_b3_prepare_without_run_trigger(self):
+        # B3 trigger (flag build): a device-key switch SpeakerB3Prepare, default 0 (absent: no INF line), read at
+        # PrepareHardware, run once at the next D0 entry after the amp buses are up, only with the speaker model
+        # off; SsB3Prepare does the sequence; its receipt SpkB3Rcpt is written and decoded.
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        prep = glue[glue.index("VOID AaSpeakerPrepare"):glue.index("VOID AaSpeakerGuardReceipt")]
+        self.assertIn('L"SpeakerB3Prepare"', prep)
+        self.assertIn("Ctx->SpkB3Armed = (b3 == 1u && on != 1u) ? TRUE : FALSE;", prep)
+        ev = glue[glue.index("VOID AaSpeakerEvent"):glue.index("VOID AaSpeakerPrepare")]
+        self.assertLess(ev.index("AaI2cInitBus(Ctx, AA_MMIO_AMP_I2C"), ev.index("SsB3Prepare(&Ctx->Spk, AmpBus(Ctx), 1, &Ctx->SpkB3)"))
+        self.assertIn("Ctx->SpkB3Armed = FALSE;", ev)
+        self.assertIn('L"SpkB3Rcpt"', glue)
+        inf = (WIN / "AppleAudio.inf").read_text()
+        self.assertNotIn("SpeakerB3Prepare", inf)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        self.assertIn("$p.SpkB3Rcpt", ps)
+
     def test_speaker_stage_ceiling_build_property(self):
         # D8: one build property picks the loudest volume code the gate passes; default = the floor; S only with
         # /p:AaSpkStage=S in the speaker build; the header refuses anything louder than S and the host-only switch
