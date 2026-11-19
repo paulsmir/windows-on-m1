@@ -724,6 +724,16 @@ typedef struct _ADMISSION_PAGING_CENSUS_ENTRY {
   ULONG Operation, Detail, Flags, Entries;
   ULONGLONG Allocation, Process, Offset, Bytes, SourceVa, DestinationVa;
 } ADMISSION_PAGING_CENSUS_ENTRY;
+/* OOM note U3/U8 (receipt-only, value Wom1OomResidency, written with the
+ * paging profile): VidMm TRANSFER operations that page segment-3 content out
+ * to system memory (segment 3 -> 0) and back in (0 -> 3), ops and bytes; and
+ * pool re-placements - a segment-3 allocation placed again after it was
+ * unplaced (evicted), ops and bytes. Totals since adapter start. */
+typedef struct _ADMISSION_OOM_RESIDENCY {
+  ULONG Version, Bytes;
+  volatile LONG64 OutOps, OutBytes, InOps, InBytes;
+  volatile LONG64 RePlaceOps, RePlaceBytes;
+} ADMISSION_OOM_RESIDENCY;
 typedef struct _ADMISSION_PAGING_CENSUS {
   ULONG Version, Bytes;
   volatile LONG Next;
@@ -1026,6 +1036,7 @@ typedef struct _ADMISSION_CONTEXT {
   PVOID PagingReceipts;
   ADMISSION_PAGING_PROFILE PagingProfile;
   ADMISSION_PAGING_CENSUS PagingCensus;
+  ADMISSION_OOM_RESIDENCY OomResidency;
   ADMISSION_ALLOCATION_LIFE AllocationLife;
   ADMISSION_DISPLAY_RING DisplayRing;
   LONGLONG PagingDispatchQpc, PagingNotifyQpc;
@@ -1451,6 +1462,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   ADMISSION_POOL_PLACEMENT PoolPlacement;
   /* M2-f5: segment-3 pages reserved for this allocation at creation. */
   ULONGLONG PoolReserved;
+  /* OOM U3 receipt input: nonzero once the allocation was placed in the
+   * pool; a later placement from Bytes == 0 is a re-placement. Pool lock. */
+  ULONG PoolPlacedOnce;
   /* CUR-1 receipt: 1 + the local-segment (segment 2) offset of the
    * allocation's base from the last user-process page-table update that
    * mapped it consistently there; 0 unknown.  Receipt input only. */

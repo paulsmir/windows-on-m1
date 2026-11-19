@@ -98,6 +98,19 @@ static NTSTATUS AdmissionBuildPagingBuffer(
       mdl = NULL;
     if (mdl == NULL)
       return STATUS_INVALID_PARAMETER;
+    /* OOM U8 receipt: segment-3 page-out / page-in by VidMm. */
+    if (Args->Transfer.Source.SegmentId == ADMISSION_MEMORY_POOL_SEGMENT &&
+        Args->Transfer.Destination.SegmentId == 0u) {
+      InterlockedIncrement64(&context->OomResidency.OutOps);
+      InterlockedAdd64(&context->OomResidency.OutBytes,
+                       (LONG64)Args->Transfer.TransferSize);
+    } else if (Args->Transfer.Source.SegmentId == 0u &&
+               Args->Transfer.Destination.SegmentId ==
+                   ADMISSION_MEMORY_POOL_SEGMENT) {
+      InterlockedIncrement64(&context->OomResidency.InOps);
+      InterlockedAdd64(&context->OomResidency.InBytes,
+                       (LONG64)Args->Transfer.TransferSize);
+    }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
     AdmissionGpuvaG3NoteAllocationPaging(context, Args->Transfer.hAllocation,
         2u, Args->Transfer.Destination.SegmentId);

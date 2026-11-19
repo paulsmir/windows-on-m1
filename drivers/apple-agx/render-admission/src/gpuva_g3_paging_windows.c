@@ -503,9 +503,20 @@ static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *adapter,
     AdmissionPoolDemandUnplace(demand, &handle->PoolPlacement);
   } else {
     if (handle != NULL && consistent &&
-        AdmissionAllocationAlign64K(handle->Object.Description.Size, &bytes))
+        AdmissionAllocationAlign64K(handle->Object.Description.Size, &bytes)) {
+      const BOOLEAN again = handle->PoolPlacement.Bytes == 0ULL &&
+                            handle->PoolPlacedOnce != 0u;
       placed = AdmissionPoolDemandPlace(demand, &handle->PoolPlacement, base,
                                         bytes);
+      /* OOM U3 receipt: placed again after an eviction unplaced it. */
+      if (placed == AdmissionPoolPlaced) {
+        if (again) {
+          InterlockedIncrement64(&adapter->OomResidency.RePlaceOps);
+          InterlockedAdd64(&adapter->OomResidency.RePlaceBytes, (LONG64)bytes);
+        }
+        handle->PoolPlacedOnce = 1u;
+      }
+    }
     if (placed == AdmissionPoolPlaceNoMemory) {
       status = STATUS_INSUFFICIENT_RESOURCES;
     } else if (placed == AdmissionPoolPlaceInvalid) {

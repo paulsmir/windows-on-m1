@@ -3444,6 +3444,10 @@ _Use_decl_annotations_ void AdmissionRecordPagingProfile(
   Context->PagingCensus.Bytes = sizeof(Context->PagingCensus);
   WriteBinary(key, L"Wom1PagingCensus1121", &Context->PagingCensus,
               sizeof(Context->PagingCensus));
+  Context->OomResidency.Version = 1u;
+  Context->OomResidency.Bytes = sizeof(Context->OomResidency);
+  WriteBinary(key, L"Wom1OomResidency", (const VOID *)&Context->OomResidency,
+              sizeof(Context->OomResidency));
   Context->AllocationLife.Version = 1u;
   Context->AllocationLife.Bytes = sizeof(Context->AllocationLife);
   WriteBinary(key, L"Wom1AllocLife1123", &Context->AllocationLife,
