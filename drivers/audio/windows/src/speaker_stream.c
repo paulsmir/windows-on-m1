@@ -521,7 +521,7 @@ static VOID SpkRcptPublish(PAA_DEVICE_CONTEXT Ctx)
 /* Callers guarantee hardware access (see above).  PASSIVE_LEVEL. */
 static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
 {
-    ULONG reads[AA_SLR_N];
+    ULONG reads[AA_SLR_N], ok[2] = {0, 0};
     ULONG i, skipped = 0, flags = 0;
     BOOLEAN ready;
 
@@ -544,6 +544,7 @@ static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
             continue;
         }
         reads[i] = READ_REGISTER_ULONG((volatile ULONG *)(mm->Virtual + src->offset));
+        ok[i / 32u] |= 1u << (i % 32u);
     }
     WdfSpinLockAcquire(Ctx->StreamLock);
     flags = (Ctx->SpkLinkValid ? AA_SLR_F_LINK : 0u) | (Ctx->SpkDmaGranted ? AA_SLR_F_GRANT : 0u) |
@@ -555,6 +556,7 @@ static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
         if (Ctx->SpkDmaGranted && Ctx->Dart.L2) {
             ULONGLONG pte = Ctx->Dart.L2[AaDartL2Index(src->offset)];
             reads[i] = src->kind == AA_SLR_K_PTE_LO ? (ULONG)pte : (ULONG)(pte >> 32);
+            ok[i / 32u] |= 1u << (i % 32u);
         } else {
             skipped++;
         }
@@ -567,6 +569,8 @@ static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
     Ctx->SpkLinkRcpt.seq++;
     Ctx->SpkLinkRcpt.flags = flags;
     Ctx->SpkLinkRcpt.skipped = skipped;
+    Ctx->SpkLinkRcpt.read_ok[0] = ok[0];
+    Ctx->SpkLinkRcpt.read_ok[1] = ok[1];
     WdfSpinLockRelease(Ctx->SpkRcptLock);
     SpkRcptPublish(Ctx);
 }

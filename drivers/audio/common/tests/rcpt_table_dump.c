@@ -128,8 +128,10 @@ static int Synth(const char *dir)
     for (i = 0; i < AA_SLR_N; i++) {
         struct aa_slr_entry *e = &g_r.e[i];
         e->read = e->mask ? e->written : 0u;
+        if (i < AA_SLR_DESC0_IOVA)
+            g_r.read_ok[i / 32u] |= 1u << (i % 32u);
     }
-    g_r.e[AA_SLR_FE_TX_CONF].read |= 0x80u; /* bit 7 is outside 0x771ff: shown as residue, not a fail */
+    g_r.e[AA_SLR_FE_TX_CONF].read |= 0x01000000u; /* bit 24 is outside 0x771ff: shown as residue, not a fail */
     g_r.e[AA_SLR_AD_TX_SRAM].read = 0x4000u;
     g_r.e[AA_SLR_AD_RX_SRAM].read = 0x4000u;
     g_r.e[AA_SLR_AD_INTSTATUS].read = 0x1u;

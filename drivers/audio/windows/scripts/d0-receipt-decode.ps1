@@ -366,8 +366,8 @@ if ($sc) {
 # Receipts package after EXP2770 (docs/drivers/audio/FIRST_SOUND_EXP2770_ANALYSIS.md section 5, sheet S-RCPT): every
 # value checked against the expected-values table below - EXP2770's plan, and Linux's where it applies.  PASS/FAIL
 # per entry and one verdict.  The tables are pinned to the C plans by tests/test_apple_audio_windows_package.py.
-#   SpkLinkRcpt (struct aa_spk_link_rcpt): 8 x u32 header {version, point, seq, flags, count, skipped, echoes,
-#     echo_failed}, then 58 entries {addr, written, mask, read}.
+#   SpkLinkRcpt (struct aa_spk_link_rcpt): 10 x u32 header {version, point, seq, flags, count, skipped, echoes,
+#     echo_failed, read_ok[2] (bit per entry: read at the capture)}, then 58 entries {addr, written, mask, read}.
 #   SpkAmpRcpt v2 (struct ss_amp_rb): the v1 words above, then at byte 108: regs_count, regs[32], written[2][32],
 #     written_mask[2], diag_reads, diag_fail, slot[3] {seq, time_lo, time_hi, ok[2], val[2][32]} (PRE_ACTIVE,
 #     PERIODIC, STOP).
@@ -446,7 +446,7 @@ $SlrTable = @(
 # BEGIN S-RCPT AMP TABLE
 $SarTable = @(
     @(0x00, 'PAGE', 'EQ', 0xffL, 0x00L, 0x00L, ''),
-    @(0x02, 'PWR_CTRL', 'PWR', 0xffL, 0x00L, 0x00L, 'Linux: sense power by DAPM'),
+    @(0x02, 'PWR_CTRL', 'PWR', 0xffL, 0x00L, 0x00L, 'sense power by DAPM switches'),
     @(0x03, 'PLAY_CFG0', 'EQ', 0xffL, 0x0aL, 0x0aL, 'gain step 10 = 16 dBV, as macaudio j313'),
     @(0x04, 'PLAY_CFG1', 'REC', 0x0L, 0x0L, 0x0L, ''),
     @(0x05, 'PLAY_CFG2', 'DVC', 0xffL, 0x00L, 0x00L, ''),
@@ -485,18 +485,18 @@ function RcptMark($ok) { if ($ok) { $script:RcptPass++; return 'PASS' } $script:
 function H8($v) { return '0x' + ([int64]$v).ToString('x8') }
 $SlrPoints = @('NONE', 'PREPARE', 'START', 'PERIODIC', 'STOP')
 $lr = $p.SpkLinkRcpt
-if ($lr -and $lr.Length -ge 32 + 58 * 16) {
-    $h = 0..7 | ForEach-Object { [int64][BitConverter]::ToUInt32($lr, 4 * $_) }
+if ($lr -and $lr.Length -ge 40 + 58 * 16) {
+    $h = 0..9 | ForEach-Object { [int64][BitConverter]::ToUInt32($lr, 4 * $_) }
     'SpkLinkRcpt v' + $h[0] + ' point=' + $SlrPoints[[int][Math]::Min($h[1], 4)] + ' seq=' + $h[2] + ' flags=' + $h[3] +
         ' (link=' + ($h[3] -band 1) + ' grant=' + (($h[3] -shr 1) -band 1) + ' running=' + (($h[3] -shr 2) -band 1) + ')' +
         ' entries=' + $h[4] + ' skipped=' + $h[5] + ' echoes=' + $h[6] + ' echoFailed=' + $h[7]
     foreach ($t in $SlrTable) {
-        $o = 32 + 16 * $t[0]
+        $o = 40 + 16 * $t[0]
         $addr = [int64][BitConverter]::ToUInt32($lr, $o); $wr = [int64][BitConverter]::ToUInt32($lr, $o + 4)
         $wm = [int64][BitConverter]::ToUInt32($lr, $o + 8); $rd = [int64][BitConverter]::ToUInt32($lr, $o + 12)
         $rule = $t[3]; $when = $t[4]; $m = $t[5]; $v = $t[6]
         $applies = ($when -eq 'ANY') -or ($when -eq 'LINK' -and ($h[3] -band 1)) -or ($when -eq 'RUN' -and ($h[3] -band 4))
-        $notRead = ($rd -eq 0xffffffffL) -and ($rule -ne 'DESC') -and ($rule -ne 'DLEN')
+        $notRead = -not (($h[8 + [int][Math]::Floor($t[0] / 32)] -shr ($t[0] % 32)) -band 1) -and ($rule -ne 'DESC') -and ($rule -ne 'DLEN')
         if ($addr -ne $t[2]) { $res = (RcptMark $false) + '(address ' + (H8 $addr) + ' != table ' + (H8 $t[2]) + ')' }
         elseif ($rule -eq 'REC' -or -not $applies) { $res = 'REC' }
         elseif ($notRead -and ($rule -eq 'PTE' -or $rule -eq 'PTEHI')) { $res = 'SKIP(no grant)' }
@@ -520,11 +520,11 @@ if ($lr -and $lr.Length -ge 32 + 58 * 16) {
             $res = RcptMark $ok
         }
         $extra = ''
-        if ($t[0] -eq 7 -and $rd -ne 0xffffffffL -and ($rd -band (-bnot 0x771ffL) -band 0xffffffffL)) {
+        if ($t[0] -eq 7 -and -not $notRead -and ($rd -band (-bnot 0x771ffL) -band 0xffffffffL)) {
             $extra = ' residue=' + (H8 ($rd -band (-bnot 0x771ffL) -band 0xffffffffL))
         }
         '  ' + $t[1].PadRight(22) + ' ' + (H8 $addr) + ' written=' + (H8 $wr) + '/' + (H8 $wm) + ' read=' +
-            $(if ($rd -eq 0xffffffffL -and $rule -ne 'DESC' -and $rule -ne 'DLEN') { 'not read  ' } else { H8 $rd }) +
+            $(if ($notRead) { 'not read  ' } elseif ($rule -eq 'DESC' -or $rule -eq 'DLEN') { '--        ' } else { H8 $rd }) +
             ' expect=' + $rule + ':' + (H8 $v) + $(if ($rule -eq 'MASK') { '&' + (H8 $m) } else { '' }) + ' ' + $res + $extra +
             $(if ($t[7]) { '  [Linux: ' + $t[7] + ']' } else { '' })
     }

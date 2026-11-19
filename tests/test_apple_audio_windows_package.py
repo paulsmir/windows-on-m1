@@ -1395,7 +1395,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             if rule in ("EQ", "MASK"):
                 self.assertTrue(any(k[1] == reg for k in writes) or name in ("PAGE", "BOOK"), name)
         sizes = re.search(r"^S (\d+) (\d+) (\d+)$", out, re.M).groups()
-        self.assertEqual(tuple(int(x) for x in sizes), (960, 476, 128))
+        self.assertEqual(tuple(int(x) for x in sizes), (968, 476, 128))
 
     def test_linux_differences_named(self):
         # the analysis' only register differences against Linux are printed next to the values

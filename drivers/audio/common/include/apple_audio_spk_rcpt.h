@@ -60,10 +60,10 @@ struct aa_slr_entry {
     uint32_t addr;     /* physical address (low 32 bits); the IOVA for a page entry; 0 for a descriptor */
     uint32_t written;  /* value written by the executed plans (last write; MODIFY: merged) */
     uint32_t mask;     /* bits written (0xffffffff WRITE, the MODIFY masks, 0 = not written) */
-    uint32_t read;     /* read back at the capture point (AA_SLR_NOT_READ = not read) */
+    uint32_t read;     /* read back at the capture point (AA_SLR_NOT_READ when not read: see read_ok) */
 };
 
-/* The published receipt (SpkLinkRcpt): 32 + 58 x 16 = 960 bytes. */
+/* The published receipt (SpkLinkRcpt): 40 + 58 x 16 = 968 bytes. */
 struct aa_spk_link_rcpt {
     uint32_t version;  /* AA_SLR_VERSION */
     uint32_t point;    /* enum aa_slr_point of the last capture */
@@ -73,6 +73,7 @@ struct aa_spk_link_rcpt {
     uint32_t skipped;  /* entries not readable at the last capture (unmapped, no grant) */
     uint32_t echoes;   /* plans echoed */
     uint32_t echo_failed; /* plans executed before the layout existed (not recorded) */
+    uint32_t read_ok[2];  /* bit i (entry i, word i / 32): read at the last capture (0xffffffff is a real value) */
     struct aa_slr_entry e[AA_SLR_N];
 };
 

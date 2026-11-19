@@ -54,7 +54,7 @@ static void TestLayout(void)
     struct aa_slr_src src[AA_SLR_N];
     uint32_t i;
 
-    CHECK(AA_SLR_N == 58u && sizeof(struct aa_slr_entry) == 16u && sizeof(r) == 32u + 58u * 16u);
+    CHECK(AA_SLR_N == 58u && sizeof(struct aa_slr_entry) == 16u && sizeof(r) == 40u + 58u * 16u);
     CHECK(AaSlrLayout(M(), 4u, &r, src) == 0);
     CHECK(r.version == AA_SLR_VERSION && r.count == AA_SLR_N);
     CHECK(r.e[AA_SLR_FE_STATUS].addr == 0x38404000u && r.e[AA_SLR_FE_MCLK_CONF].addr == 0x38404004u);
