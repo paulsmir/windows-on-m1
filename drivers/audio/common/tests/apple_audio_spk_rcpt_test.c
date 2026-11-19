@@ -54,7 +54,7 @@ static void TestLayout(void)
     struct aa_slr_src src[AA_SLR_N];
     uint32_t i;
 
-    CHECK(AA_SLR_N == 58u && sizeof(struct aa_slr_entry) == 16u && sizeof(r) == 40u + 58u * 16u);
+    CHECK(AA_SLR_VERSION == 2u && AA_SLR_N == 61u && sizeof(struct aa_slr_entry) == 16u && sizeof(r) == 40u + 61u * 16u);
     CHECK(AaSlrLayout(M(), 4u, &r, src) == 0);
     CHECK(r.version == AA_SLR_VERSION && r.count == AA_SLR_N);
     CHECK(r.e[AA_SLR_FE_STATUS].addr == 0x38404000u && r.e[AA_SLR_FE_MCLK_CONF].addr == 0x38404004u);
@@ -80,6 +80,11 @@ static void TestLayout(void)
     CHECK(r.e[AA_SLR_PTE0_LO].addr == 0x200000u && r.e[AA_SLR_PTE0_HI].addr == 0x200000u &&
           r.e[AA_SLR_PTE1_LO].addr == 0x240000u);
     CHECK(src[AA_SLR_PTE1_HI].kind == AA_SLR_K_PTE_HI && src[AA_SLR_PTE1_HI].index == 1u);
+    /* EXP2772: the second 16 KiB page of slot 4 (a one-packet buffer of 20480 B spans two pages) and NCO 0's
+     * control word beside NCO 1's (bits 20-21) */
+    CHECK(r.e[AA_SLR_PTE0B_LO].addr == 0x204000u && r.e[AA_SLR_PTE0B_HI].addr == 0x204000u);
+    CHECK(src[AA_SLR_PTE0B_LO].kind == AA_SLR_K_PTE_LO && src[AA_SLR_PTE0B_HI].kind == AA_SLR_K_PTE_HI);
+    CHECK(r.e[AA_SLR_NCO0_CTRL].addr == 0x3b044000u && src[AA_SLR_NCO0_CTRL].kind == AA_SLR_K_MMIO);
     CHECK(src[AA_SLR_DESC1_LEN].kind == AA_SLR_K_DESC && src[AA_SLR_DESC1_LEN].index == 3u);
     for (i = 0; i < AA_SLR_N; i++) {
         CHECK(r.e[i].written == 0 && r.e[i].mask == 0 && r.e[i].read == AA_SLR_NOT_READ);
@@ -161,6 +166,13 @@ static void TestEcho(void)
     AaSlrEchoWord(&r, AA_SLR_DESC0_LEN, 10240u);
     CHECK(r.e[AA_SLR_DESC0_IOVA].written == 0x200000u && r.e[AA_SLR_DESC0_LEN].mask == 0xffffffffu);
     AaSlrEchoWord(&r, AA_SLR_N, 1u); /* out of range: ignored */
+    /* page entries by IOVA: each 16 KiB page of the speaker slots that has an entry */
+    AaSlrEchoPte(&r, src, 0x200000u, 0x000fff0918004003ull);
+    AaSlrEchoPte(&r, src, 0x204000u, 0x000fff0918008003ull);
+    AaSlrEchoPte(&r, src, 0x208000u, 0x000fff091800c003ull); /* no entry for the third page: ignored */
+    CHECK(r.e[AA_SLR_PTE0_LO].written == 0x18004003u && r.e[AA_SLR_PTE0_HI].written == 0x000fff09u);
+    CHECK(r.e[AA_SLR_PTE0B_LO].written == 0x18008003u && r.e[AA_SLR_PTE0B_HI].mask == 0xffffffffu);
+    CHECK(r.e[AA_SLR_PTE1_LO].mask == 0u);
     AaSlrEcho(&r, src, NULL);
 }
 
