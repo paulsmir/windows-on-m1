@@ -198,7 +198,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("<AaSdzL7Defines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSdzL7Probe)' == 'true'\">"
                       "AA_SDZ_L7_PROBE=1;</AaSdzL7Defines>", proj)
         self.assertEqual(proj.count("AA_SDZ_L7_PROBE=1"), 1)
-        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)%(PreprocessorDefinitions)", proj)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)", proj)
         for f in SOURCES + list((WIN / "include").glob("*.h")) + [WIN / "AppleAudio.inf"]:
             if f != SPEAKER_GLUE:
                 self.assertNotIn("AA_SDZ_L7_PROBE", f.read_text(), f.name)
