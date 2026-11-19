@@ -40,6 +40,7 @@ struct fake {
     int lose_nth;           /* > 0: exactly the n-th next read returns all ones (one transient loss) */
     uint64_t now, step;
     uint64_t ctrl_delay;    /* F-B1: a CTRL write lands this long after the guest read its clock (preemption) */
+    int ctrl_delay_once;    /* the delay applies to the next CTRL write only */
     uint64_t lease_end;     /* m1n1's deadline of the current grant: landing + lease */
     struct acc log[LOG_N];
     unsigned n;
@@ -194,6 +195,8 @@ static void FWrite(void *ctx, uint32_t off, uint32_t v)
         return;
     }
     f->now += f->ctrl_delay; /* the write lands late: m1n1 starts the lease at the landing */
+    if (f->ctrl_delay_once)
+        f->ctrl_delay = 0;
     if (f->pre_ctrl_denied) {
         f->pre_ctrl_denied = 0;
         f->state = SDZP_DENIED;
@@ -1581,6 +1584,35 @@ static void TestPauseRunCycles(void)
     CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
 }
 
+/* First-sound review F9: a late landing (> SDZP_LEASE_SLACK) mid-stream no longer drops SDZ at once: one
+ * corrective RENEW, its lease recomputed from the model's end at that write, brings m1n1's deadline back
+ * within the slack; only a second late landing gives the grant back (REVOKE L_LATE). */
+static void TestLateLandingCorrected(void)
+{
+    struct sdzp p;
+    struct fake f;
+    struct sdzp_res r;
+    uint64_t end;
+
+    PInit(&p, &f);
+    end = f.now + SDZP_MS(250);
+    f.ctrl_delay = SDZP_MS(5);
+    f.ctrl_delay_once = 1;
+    r = SdzpReleaseBy(&p, end);
+    CHECK(r.cls == SDZP_OK && p.granted && f.state == SDZP_GRANTED && p.late_fixed == 1u);
+    CHECK(f.lease_end <= end + SDZP_LEASE_SLACK && Wrote(&f, 0, SDZP_REG_CTRL, SDZP_CTRL_RENEW));
+    end = f.now + SDZP_MS(200);
+    f.ctrl_delay = SDZP_MS(5);
+    f.ctrl_delay_once = 1;
+    r = SdzpRenewBy(&p, end);
+    CHECK(r.cls == SDZP_OK && p.granted && p.late_fixed == 2u && f.lease_end <= end + SDZP_LEASE_SLACK);
+    /* both writes late: given back */
+    f.ctrl_delay = SDZP_MS(5);
+    f.ctrl_delay_once = 0;
+    r = SdzpRenewBy(&p, f.now + SDZP_MS(200));
+    CHECK(r.cls == SDZP_REVOKE && r.reason == SDZP_L_LATE && f.state == SDZP_LOW && !p.granted);
+}
+
 /* C3 / F1 (first-sound review): the amps are read back in the stream path - the latched-interrupt
  * baseline before ACTIVE, every listed register after ACTIVE, at most once a second while ACTIVE (the
  * protection timer), and before the shutdown at a stop - and the model state goes with it into the
@@ -1738,6 +1770,7 @@ int main(void)
     TestDropBadOpcode();
     TestPauseRunCycles();
     TestAmpReadBack();
+    TestLateLandingCorrected();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
