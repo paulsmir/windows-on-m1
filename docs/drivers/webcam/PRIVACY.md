@@ -1,9 +1,10 @@
 # Camera privacy contract (AppleIsp, J313)
 
-**Revision 2, 2026-11-19, at main-line commit `91f27976` (driver 0.10).**
+**Revision 3, 2026-11-19, at main-line commit `fa001081` (driver 0.11).**
 
-- The first independent review was **FAIL**: `review-webcam-privacy-20261119.md` in the architect's notes. Its code findings P1–P8 are fixed (§12).
-- This revision **needs a second independent review**. The S2 run (the first `CH_START`) stays blocked until that review's verdict is recorded in §13.
+- First review: **FAIL** (`review-webcam-privacy-20261119.md`); P1–P8 fixed in 0.10 (§12).
+- Second review: **PASS WITH CONDITIONS** (`review-webcam-privacy-round2-20261119.md`). Stage 1 is cleared for hardware; R1–R8 are fixed in 0.11, with the tests committed first in `f1eb1fa3` (§12).
+- A **third review**, of the Windows-layer state machine, is required before any start-capable build. S2 (the first `CH_START`) stays blocked until then.
 
 **The rule.**
 - Microsoft Learn `stream/camera-privacy-controls` (read 2026-11-17, cited in DESIGN.md §3.1): "HLK requires that a visible indicator LED be ON when the ISP is capturing sensor data."
@@ -38,7 +39,7 @@ So the guarantee has two halves:
 | `CH_START` acked: STREAMING | running | streaming | **yes, only this row** | lit | **UNMEASURED** (S2) |
 | Teardown: `CH_STOP` … power off | running → off | stopping → off | no | dark after `CH_STOP` | **UNMEASURED**; time to dark: HW-MEASUREMENTS B7 |
 | DART fault while streaming | running until the fault teardown | streaming until `CH_STOP` | no (FAULT never delivers) | lit until teardown, then dark | **UNMEASURED** |
-| Quiesce timed out (core WEDGED) | ASC **halted** (`CONTROL = 0`), memory leaked | off | no | dark | **UNMEASURED** |
+| Quiesce timed out (core WEDGED) | ASC **halted** (`CONTROL = 0`), DART mapped, ISP domains on, memory leaked | off by inference (**HYP**: no firmware runs after the halt) | no | dark by inference | **UNMEASURED** |
 | Guest bugcheck while streaming (§8) | keeps running until m1n1 resets the machine | may keep streaming into DMA pages | no client | lit until the reset (if H holds) | **UNMEASURED** |
 
 ## 3. Driver invariants
@@ -48,9 +49,9 @@ So the guarantee has two halves:
 | D1 | `CH_START` is sent only in CONFIGURED **and** with a client holding the pin. Any other attempt is refused, recorded, and never written to the ISP. | core `aisp_cmd_allowed` in `AispHwSendCommand` | **ENF** `test_privacy_gate_and_formats` (every state × client × opcode) |
 | D2 | No pixel is read outside STREAMING, and none from a buffer the firmware did not mark rendered. | `aisp_frame_disposition` in the DPC; `aisp_stream_may_deliver` in `AispCopyReadyFrame` under the stream lock | **ENF** `test_stream_exhaustive`, `test_buffers_and_frames` |
 | D3 | Frame buffers are posted only in STREAMING; CONFIGURED posts metadata only. | `SubmitBuffers` | code review (first review: TRUE) |
-| D4 | Every power-up, start, stop and failure goes through the core session sequencer (`aisp_session.c`). A failure after power-on powers off. A failure after the service model entered RUN shuts down. Every failure after the firmware booted — including a frame-submit failure after the `CH_START` ack, on the start and on the resume path — sends `CH_STOP` + `BUFFER_RETURN`, scrubs and shuts down. Stop (pin stop, pin close, D3, PnP stop/remove, DART fault) does the same. | `AispHwPowerUpAndBoot`, `AispHwStartStream`, `AispHwStopStream` → `aisp_session_*` | **ENF** `test_session_sequencer` (failure at every step, both modes), `test_stream_teardown` |
-| D5 | If the teardown cannot drain (WEDGED), the coprocessor is still halted (`CONTROL = 0`) and the frame pages are zeroed. | `AispHwShutdown` | **ENF** `test_svc_model`; source check `test_frame_copies_scrubbed_and_setfile_states` |
-| D6 | A DART fault ends delivery at once (FAULT), then tears the channel down by itself at PASSIVE (`AispFaultWork` → D4). The acquisition is cleared, so there is no automatic restart, and the pin reports `STATUS_DEVICE_HARDWARE_ERROR`. **HYP:** how KS surfaces that status to the client is not yet observed. | ISR → DPC → work item | **ENF** `test_dart_errors`, `test_stream_teardown`, `test_session_sequencer` (stop) |
+| D4 | Every **power-up and stream start** goes through the core session sequencer (`aisp_session.c`), and so does every **stream stop** that holds a channel (pin stop, pin close, D3, PnP stop/remove, fault work). A failed POWER_ON step leaves nothing powered (`aisp_power_on` powers off on its own timeout). A failure after the service model entered RUN shuts down. Every failure after the firmware booted — including a frame-submit failure after the `CH_START` ack, on the start and on the resume path — sends `CH_STOP` + `BUFFER_RETURN`, scrubs and shuts down. **Outside the sequencer:** detection (`AispHwDetect`) powers up through it, runs its two queries, sends `CH_STOP` + `BUFFER_RETURN` and calls `AispHwShutdown` directly. `AispStop` and `AispSetPower` (D3) call `AispHwShutdown` directly after `AispHwStopStream`; with no channel held that is a no-op unless the firmware is up. | `AispHwPowerUpAndBoot`, `AispHwStartStream`, `AispHwStopStream`, `AispHwDetect` | **ENF** `test_session_sequencer` (failure at every step, both modes), `test_stream_teardown`; detection and the direct shutdown calls: code review |
+| D5 | If the teardown cannot drain (WEDGED), the coprocessor is halted (`CONTROL = 0`) and the frame pages are zeroed, but the **DART stays mapped and the ISP-local domains stay on**. The memory is leaked, not returned. That the coprocessor does no DMA after the halt is **HYP** (not proven quiet). | `AispHwShutdown` | **ENF** `test_svc_model` (WEDGED reachable, nothing freed); zeroing: source check only |
+| D6 | A DART fault ends delivery at once (FAULT) and tears the channel down by itself at PASSIVE (fault work → D4): **the stream stops and the sensor channel is off.** The fault consequence (acquisition cleared, device fault recorded) is decided by the core policy in *every* teardown that starts from FAULT or with the fault latched. So fault → D3 → D0 and fault → PnP stop → start never restart without a new user action. How the client learns of it is **not claimed**: the pin's Process returns an error if KS calls it again, but KS is not asked to call it (round-2 review R5). | ISR → DPC (`aisp_policy_dart_fault`) → work item; `AispHwStopStream` (`aisp_policy_teardown`) | **ENF** `test_device_policy` (every order of six events after a fault), `test_dart_errors`, `test_stream_teardown` |
 | D7 | No LED, GPIO, torch, power or debug command is built. There is no firmware-command, MMIO or DMA pass-through, and no private property set: the only user-mode interface is the KS pin. | `aisp_cmd.c` plans; `pin.c` dispatch | code review (first review: TRUE) |
 | D8 | Whether a build can start the sensor channel is a **build flag**, and the safe value is the default. Stage 0/1 builds have no pin. A stage-2 build is `AISP_NO_CH_START` (cannot construct `CH_START`) unless built with `-NoStart 0`. Start-capable artifacts are marked in PACKAGES.json as blocked until the S2 review passes. | vcxproj, `build-offline.ps1`, `hw.c` `StreamChStart` | **ENF** `test_safe_build_is_the_default`, `test_ch_start_only_outside_s2a_and_isr_dpc_only_in_stage2`, `test_start_capable_artifacts_blocked_before_privacy_review` |
 | D9 | The firmware boots only from the iBoot-loaded pages of this boot (ICFG segments), behind this boot's DAPF. | `ReadMachineContract`, `DapfProgram`, `aisp_dapf_check_machine` | **ENF** `test_dapf_idap`, `test_machine_contract` |
@@ -73,8 +74,9 @@ So the guarantee has two halves:
 
 | Place | Holds | Cleared | Evidence |
 |---|---|---|---|
-| Firmware DMA frame pages (4 × NV12, DART-mapped) | frames the firmware renders, STREAMING only (D3) | zeroed after the ASC halt at **every** shutdown, including WEDGED; freed after drain | **ENF** source check |
-| `Staging[0..1]` (non-paged pool) | at most the 2 newest delivered frames, while STREAMING | zeroed in the sequencer's scrub at every teardown; `ReadyFrame = -1` at every stop | **ENF** `test_session_sequencer` (scrub before shutdown) + source check |
+| Firmware DMA frame pages (4 × NV12, DART-mapped) | frames the firmware renders, STREAMING only (D3) | normal path: zeroed after the ASC halt **and** the DART invalidation. WEDGED: zeroed after the halt, DART still mapped (D5). | source check (`test_frame_copies_scrubbed_and_setfile_states`, `test_round2_windows_layer_decisions`); not measured |
+| Every other region given back to Windows: firmware heap (SHAREDMALLOC), metadata, data/setfile, IPC | firmware state; the setfile | zeroed before `MmFreeContiguousMemory`, after the halt and the DART invalidation (`ReleaseDma`). WEDGED: never freed (leaked) | source check `test_round2_windows_layer_decisions`; not measured |
+| `Staging[0..1]` (non-paged pool) | at most the 2 newest delivered frames, while STREAMING | zeroed in the sequencer's scrub at every teardown (outside the spinlock, stream already IDLE); `ReadyFrame = -1` at every stop | **ENF** `test_session_sequencer` (scrub before shutdown); zeroing itself: source check |
 | KS stream buffers | delivered frames | owned by the client and KS, not by this driver | — |
 | The client's process and files | whatever the client keeps | not the driver's. The S2 capture tool writes to one named guest folder (S2 sheet), deleted by the bench after the verdict and never put into tracked files | run-sheet rule |
 | Crash dump of a bugcheck while streaming | may contain Staging and DMA pages | dumps of camera runs stay on the bench Mac (`.local`), are never tracked, and are deleted after analysis | run-sheet rule |
@@ -84,14 +86,15 @@ So the guarantee has two halves:
 
 - The registry receipt (`Device Parameters`) holds counts, status codes and versions.
 - **Sensor serial:** never written, nor a hash of it. Only `AispSensorSerialRead` (0/1) and `AispSensorSerialLength` are recorded. **ENF** `test_receipts_carry_no_identifiers`.
-- Firmware physical addresses (`AispFwTextPhys`/`AispFwDataPhys`) and register snapshots: only in the diagnostic build (`AISP_DIAG`). **ENF**, same test.
+- **No address of any kind outside the diagnostic build.** Physical addresses, IOVAs, the DAPF read-back words and the DART error-address words are written only by `AISP_DIAG` builds. The production receipt has `AispDapfVerifyPass` + `AispDapfVerifiedSlots`, `AispDartFaultInstance` + `AispDartFaultError` (the cause word) and `AispDartErrorWordsAtInit`. **ENF** `test_receipts_carry_no_identifiers`, which checks every non-diagnostic value by address class, not by name.
+- **Diagnostic receipts carry addresses.** They stay on the bench Mac (`.local`); only counts, status and pass/fail go to the ledgers.
 - `AispSensorVersion` (0x248) identifies the sensor model, not the unit.
 
 ## 6. Resume
 
 - If a client still holds the pin (`ClientAcquired`) when the system returns to D0, a work item restarts the stream **without a new user action**. KS does not replay STOP→ACQUIRE after resume.
 - It re-checks everything under StateLock, uses the same `AispHwStartStream` (D4 on failure), and the D1 gate still applies.
-- After a DART-fault teardown the acquisition is cleared, so there is no restart.
+- The restart condition is the core policy `aisp_policy_resume_restart`: D0, an acquisition, no device fault, no latched fault, IDLE. A fault in any order before D0 (fault work, D3 and PnP stop teardowns) blocks it until a new pin acquisition. **ENF** `test_device_policy`.
 - **UNMEASURED:** the indicator across suspend and resume (S3, HW-MEASUREMENTS B9).
 
 ## 7. Hypervisor and host boundary
@@ -143,19 +146,33 @@ So the guarantee has two halves:
 |---|---|---|
 | P1 start failure after the ack left STREAMING | core sequencer, D4 | `test_session_sequencer` |
 | P2 svc-boot failure left the domains on | sequencer: power off | `test_session_sequencer` |
-| P3 a fault waited for the client | `AispFaultWork` teardown, device error | D6 tests |
+| P3 a fault waited for the client | fault-work teardown (the "device error" claim was withdrawn in round 2, R5) | D6 tests |
 | P4 start-capable default | NoStart=1 default; registry `bench` status | `test_safe_build_is_the_default`, registry test |
 | P5 serial and physical addresses in the receipt | serial read/length only; addresses diag-only | `test_receipts_carry_no_identifiers` |
 | P6 frame residue | scrub Staging; zero DMA pages after the halt | `test_frame_copies_scrubbed_and_setfile_states` |
 | P7 malformed setfile indistinguishable | `AispSetfileState` | same test |
 | P8 unlocked pin check | StateLock | code review |
 
-## 13. Second review
+## 12b. Second review: findings and fixes (`fa001081`, tests first in `f1eb1fa3`)
+
+| Finding | Fix | Test |
+|---|---|---|
+| R1 fault → D3/PnP stop → automatic restart | core policy: the fault consequence in every teardown; resume condition in the core | `test_device_policy` |
+| R2 addresses in the production receipt | pass/fail + counts; words diag-only | `test_receipts_carry_no_identifiers` (by class) |
+| R3 frame pages zeroed while the DART still mapped | zeroed after `DartInvalidate`; WEDGED documented HYP | `test_round2_windows_layer_decisions` |
+| R4 unzeroed regions | `ReleaseDma` zeroes every region | same |
+| R5 "client gets a device error" | claim withdrawn; the requirement is "stream stops, sensor off" | D6 |
+| R6 preset written without a lock | `PinSetDataFormat` under StateLock, refuses a second pin and a held channel. AVStream calls SetDataFormat for a new pin before its Create (recalled, not re-read), so the lock covers that order | same |
+| R7 document overstatements | §2, D4–D6, §4–§6 | this revision |
+| R8 scrub under the lock; double power-off; fault while IDLE | scrub outside the lock; POWER_ON leaves nothing; latch cleared | `test_session_sequencer`, `test_device_policy` |
+
+## 13. Third review (Windows-layer state machine)
 
 To be done by another line before S2.
 
 **Checklist:**
-- D1–D10 against `91f27976`;
+- D1–D10 against `fa001081`;
+- every write of `Stream`, `ClientAcquired`, `DeviceFault` and `DartFaulted` either goes through the core policy (`aisp_policy_*` via `PolicyLoad`/`PolicyStore`, `AispHwAcquire`) or is a documented exception (the stream-machine events in the sequencer steps);
 - no path to `AispHwStartStream` or `aisp_cmd_ch_start` other than pin ACQUIRE and the resume work item;
 - every function that can leave the ISP powered is covered by D4/D5;
 - §4–§11.
