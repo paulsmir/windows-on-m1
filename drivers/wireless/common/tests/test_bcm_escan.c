@@ -511,6 +511,47 @@ int main(void)
         assert(l.total == BCM_EVLOG_N + 5u);
     }
 
+    {
+        /* 0.1.70.4 (P2 hidden SSID): directed SSIDs after the broadcast entry, active only
+         * (brcmf_escan_prep: n_ssids in the high half of channel_num, brcmf_ssid_le entries
+         * after the rounded channel list) */
+        static const uint32_t end[5] = {0, 64, 72, 72, 76}, cn[5] = {0, 60, 68, 68, 72};
+        static const uint16_t cs[3] = {0x1001, 0x1006, 0xd024};
+        static const uint8_t ss[2][32] = {{'t', 'e', 's', 't', 'a'}, {'x', 'y'}};
+        static const uint8_t sl[2] = {5, 2};
+        uint8_t lp[1024], bp[1024];
+        uint32_t v;
+        for (v = 1; v <= 4; v++) {
+            size_t ln, bn;
+            uint32_t ro = 8u, e0 = 8u + end[v] + ro;
+            /* no SSIDs: byte-identical to bcm_escan_build_list */
+            bn = bcm_escan_build_list(bp, sizeof(bp), v, 0x8003, 1, cs, 3);
+            ln = bcm_escan_build_list_ssids(lp, sizeof(lp), v, 0x8003, 1, cs, 3, ss, sl, 0);
+            assert(ln == bn && memcmp(lp, bp, bn) == 0);
+            /* two SSIDs: broadcast + 2, count 3 */
+            memset(lp, 0xa5, sizeof(lp));
+            ln = bcm_escan_build_list_ssids(lp, sizeof(lp), v, 0x8003, 1, cs, 3, ss, sl, 2);
+            assert(ln == e0 + 3u * 36u);
+            assert(rd32(lp + 8 + cn[v]) == (3u << 16 | 3u));
+            assert(rd32(lp + e0) == 0);                                   /* broadcast first */
+            assert(rd32(lp + e0 + 36) == 5 && memcmp(lp + e0 + 40, "testa", 5) == 0 && lp[e0 + 45] == 0);
+            assert(rd32(lp + e0 + 72) == 2 && memcmp(lp + e0 + 76, "xy", 2) == 0 && lp[e0 + 78] == 0);
+            if (v >= 2)
+                assert(rd16(lp + 10) == end[v] + ro + 3u * 36u);
+            /* passive: SSIDs ignored (a directed probe is an active scan) */
+            bn = bcm_escan_build_list(bp, sizeof(bp), v, 0x8003, 0, cs, 3);
+            ln = bcm_escan_build_list_ssids(lp, sizeof(lp), v, 0x8003, 0, cs, 3, ss, sl, 2);
+            assert(ln == bn && memcmp(lp, bp, bn) == 0);
+        }
+        {
+            static const uint8_t bad[1] = {33};
+            assert(bcm_escan_build_list_ssids(lp, sizeof(lp), 2, 1, 1, cs, 3, ss, bad, 1) == 0);  /* > 32 */
+            assert(bcm_escan_build_list_ssids(lp, sizeof(lp), 2, 1, 1, cs, 3, ss, sl, 5) == 0);   /* > 4 */
+            assert(bcm_escan_build_list_ssids(lp, 8u + 72u + 8u + 2u * 36u, 2, 1, 1, cs, 3, ss, sl, 2) == 0);  /* cap */
+            assert(bcm_escan_build_list_ssids(lp, sizeof(lp), 2, 1, 1, cs, 3, NULL, NULL, 1) == 0);
+        }
+    }
+
     printf("test_bcm_escan: all tests passed\n");
     return 0;
 }
