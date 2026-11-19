@@ -1439,12 +1439,112 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                      "**Stop", "**Rollback:**", "byte-identical to 36077e4c5", "**correction:**", "CURRENT"):
             self.assertIn(word, sec)
 
+    def test_sense_capture_glue(self):
+        # Sense stage 1 (SENSE_CAPTURE_STAGE0.md section 0, architect GO conditions 2 and 4): the capture is flag-only
+        # and diagnostic (the protection model never gets a sense block), SENSE_START proves ps_mca2 on through the
+        # guard FACTS before the first cluster-2 access, the device model owns the chunk buffers with the speaker
+        # packets, UNMAP stops a running capture, the shared ISR/DPC serve channel 11, SpkSenseRcpt is decoded.
+        def body(text, sig, end="\n}\n"):
+            b = text[text.index(sig):]
+            return b[:b.index(end)]
+
+        def case(text, label, end="break;"):
+            b = text[text.index(label):]
+            return b[:b.index(end)]
+
+        nc = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        sense = self._src("speaker_sense.c")
+        code = nc(sense).strip()
+        self.assertTrue(code.startswith('#include "apple_audio_device.h"\n\n#ifdef AA_SPEAKER_PROTECTION'))
+        self.assertTrue(code.endswith("#endif"))
+        gated = re.search(r"<ItemGroup Condition=\"'\$\(AaSpeakerProtection\)' == 'true'\">(.*?)</ItemGroup>",
+                          (WIN / "AppleAudio.vcxproj").read_text(), re.S).group(1)
+        for mod in ("src\\speaker_sense.c", "apple_audio_spk_sense.c"):
+            self.assertIn(mod, gated)
+        # diagnostic only: no sense block reaches the protection model, from any Windows source
+        for src in SOURCES:
+            self.assertNotIn("SsSenseBlock(", nc(src.read_text()), src.name)
+            self.assertNotIn("AA_SE_SENSE_FRESH", nc(src.read_text()), src.name)
+        # SENSE_START: the model's own link, then the start; SENSE_STOP: the stop (no NOT_SUPPORTED any more)
+        ss = nc(self._src("speaker_stream.c"))
+        link = body(ss, "NTSTATUS AaSpeakerLinkAction(")
+        st = case(link, "case AA_SA_SENSE_START:")
+        self.assertNotIn("STATUS_NOT_SUPPORTED", st)
+        self.assertLess(st.index("AaMachineSenseLink(Ctx->Machine, AA_SPK_RATE, &Ctx->Spk.model"), st.index("AaSenseStart(Ctx, &"))
+        self.assertIn("AaSenseStop(Ctx);", case(link, "case AA_SA_SENSE_STOP:"))
+        # the power proof precedes every cluster-2 access, and refuses without platform ok
+        s = nc(sense)
+        start = body(s, "NTSTATUS AaSenseStart(")
+        gate = start.index("facts = AaSpeakerGuardFacts(Ctx);")
+        for later in ("SenseReadBack(Ctx, L, AA_SNR_PT_BEFORE)", "AaMcaPlanSenseConfigure(L, &plan)",
+                      "AaMcaPlanSenseClocksOn(L, &plan)", "AaMcaPlanRxArm(L, &plan)"):
+            self.assertLess(gate, start.index(later), later)
+        self.assertIn("if (facts == SDZP_DROPPED || !(facts & SDZP_FACT_PLATFORM)) {", start)
+        self.assertIn("Ctx->SenseRcpt.facts = facts;", start)
+        spk = nc(self._src("speaker.c"))
+        gf = body(spk, "ULONG AaSpeakerGuardFacts(")
+        self.assertLess(gf.index("PageRead(Ctx, SDZP_REG_ID) != SDZP_ID_VALUE"), gf.index("PageRead(Ctx, SDZP_REG_FACTS)"))
+        # the mapped check and the channel start in one StreamLock section
+        sec = start[start.index("WdfSpinLockAcquire(Ctx->StreamLock);\n        Ctx->SenseLink = *L;"):]
+        sec = sec[:sec.index("WdfSpinLockRelease(Ctx->StreamLock);")]
+        for word in ("if (!Ctx->SenseMapped) {", "AaAdmacPlanChannelSetup(ch, AA_SENSE_SAMPLE_BYTES, AA_SENSE_CHANNELS,",
+                     "AaRtAdmacCarveoutBlock(AA_RT_SENSE)", "AaAdmacPlanStart(ch, SnIrq(Ctx), &plan)",
+                     "AaMcaPlanRxRun(L, &plan)", "SenseStopLocked(Ctx);"):
+            self.assertIn(word, sec)
+        self.assertLess(sec.index("if (!Ctx->SenseMapped) {"), sec.index("AaAdmacPlanChannelSetup("))
+        self.assertLess(sec.index("AaAdmacPlanStart("), sec.index("AaMcaPlanRxRun("))
+        # stop: RXB off before the channel, the consumer SYNCGEN off after
+        stop = body(s, "static VOID SenseStopLocked(")
+        self.assertLess(stop.index("Ctx->SenseRunning = FALSE;"), stop.index("AaMcaPlanRxStop(&Ctx->SenseLink, &plan)"))
+        self.assertLess(stop.index("AaMcaPlanRxStop("), stop.index("AaAdmacPlanStop(ch, &plan)"))
+        sstop = body(s, "VOID AaSenseStop(")
+        self.assertLess(sstop.index("SenseStopLocked(Ctx);"), sstop.index("AaMcaPlanSenseClocksOff(&l, &plan)"))
+        # the device model owns the buffers (speaker direction); UNMAP stops a running capture before the PTEs go
+        un = body(s, "VOID AaSenseUnmap(")
+        self.assertLess(un.index("SenseStopLocked(Ctx);"), un.index("AaDmaUnmap(Ctx, &Ctx->SenseBuf[i], Invalidate);"))
+        hp = nc(self._src("headphone.c"))
+        ex = body(hp, "static NTSTATUS Execute(")
+        for word in ("AaSenseAllocate(Ctx);", "AaSenseFree(Ctx);", "AaSenseMap(Ctx);", "AaSenseUnmap(Ctx, mmio);"):
+            self.assertIn(word, ex)
+            self.assertIn("dir == AA_RT_SPEAKER", ex[max(0, ex.index(word) - 160):ex.index(word)], word)
+        self.assertIn("AaSenseDartFreed(Ctx);", body(nc(self._src("dart.c")), "VOID AaDartFreeTables("))
+        # one interrupt line: the ISR acknowledges channel 11, the DPC drains it under StreamLock
+        ad = nc(self._src("admac.c"))
+        self.assertIn("mine |= AaSenseIsrAck(ctx);", body(ad, "BOOLEAN AaAdmacIsr("))
+        dpc = body(ad, "VOID AaAdmacDpc(")
+        self.assertLess(dpc.index("WdfSpinLockAcquire(ctx->StreamLock);"), dpc.index("AaSenseDpc(ctx);"))
+        self.assertLess(dpc.index("AaSenseDpc(ctx);"), dpc.index("WdfSpinLockRelease(ctx->StreamLock);"))
+        # the receipt, its size and its decoder with the pass lines stated before the run
+        hdr = (WIN / "include" / "apple_audio_device.h").read_text()
+        self.assertIn("struct aa_snr SenseRcpt;", hdr)
+        self.assertIn('L"SpkSenseRcpt"', sense)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("SpkSenseRcpt", "1008", "THD+N", "facts", "PLATFORM", "rate", "rails", "'SpkSenseRcpt'"):
+            self.assertIn(word, ps)
+
+    def test_amp_snapshot_before_fsm_start(self):
+        # Run-order change (architect, after EXP2774): the 32-register TDM/format snapshot right after the amp init,
+        # before FSM_START; the 5-register protective read before ACTIVE stays where it is.
+        spk = re.sub(r"/\*.*?\*/", "", self._src("speaker.c"), flags=re.S)
+        dl = spk[spk.index("static VOID DrainLocked("):]
+        dl = dl[:dl.index("\n}\n")]
+        self.assertLess(dl.index("SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)"), dl.index("SsActionDone("))
+        self.assertLess(dl.index("SsActionDone("), dl.index("SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now)"))
+        sup = (ROOT / "drivers" / "audio" / "common" / "src" / "speaker_supervisor.c").read_text()
+        rb = sup[sup.index("static int ReadBack("):]
+        rb = rb[:rb.index("\n}\n")]
+        self.assertIn("if (why != SS_RB_PRE_ACTIVE)\n        ReadBackAll(ss, bus, why, now);", rb)
+        init = sup[sup.index("int SsReadBackInit("):]
+        init = init[:init.index("\n}\n")]
+        self.assertIn("a.kind != AA_SA_SDZ_RELEASE", init)
+        self.assertIn("ReadBackAll(ss, bus, SS_RB_PRE_ACTIVE, now);", init)
+
     def test_every_receipt_carries_the_instance(self):
         # EXP2772: a SpkAmpRcpt from the previous experiment was read as current.  Every REG_BINARY receipt under the
         # service Parameters key goes through AaRcptAssign (the 24-byte instance trailer); AaInstance is written at
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
-                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt"}
+                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()

@@ -937,6 +937,9 @@ static void Exec(struct ss_ctx *ss, struct aa_spk_act a, uint64_t now, int *amp_
     SsActionDone(ss, a, ok, now, 0);
 }
 
+/* Run-order change (architect, after EXP2774): the PRE_ACTIVE slot's sequence when FSM_START executes. */
+static uint32_t g_pre_seq_at_start = 0xffffffffu;
+
 static unsigned Drain(struct ss_ctx *ss, uint64_t now, struct aa_spk_act *log, int *amp_writes)
 {
     struct aa_spk_act a;
@@ -947,7 +950,10 @@ static unsigned Drain(struct ss_ctx *ss, uint64_t now, struct aa_spk_act *log, i
         if (log)
             log[n] = a;
         n++;
+        if (a.kind == AA_SA_FSM_START)
+            g_pre_seq_at_start = ss->rb.slot[SS_RB2_PRE_ACTIVE].seq;
         Exec(ss, a, now, amp_writes);
+        (void)SsReadBackInit(ss, &g_amp_bus, a, now); /* the 32-register snapshot right after the amp init */
         (void)SsReadBackAfter(ss, &g_amp_bus, a, now);
     }
     return n;
@@ -1757,7 +1763,13 @@ static void TestAmpReadBackV2(void)
     int k;
 
     CHECK(SS_RB_VERSION == 2u && sizeof(ss.rb) == 108u + 4u + 32u + 64u + 8u + 8u + SS_RB2_SLOTS * 84u);
+    g_pre_seq_at_start = 0xffffffffu;
     UpLat(&ss, &f, 0);
+    /* Run order (architect, after EXP2774): the 32-register snapshot is taken right after the amp init, before
+     * FSM_START (no ~31 ms of I2C reads between the DMA start and ACTIVE), and not again at ACTIVE; the 5-register
+     * protective read before ACTIVE stays (rb.reads: PRE_ACTIVE + ACTIVE). */
+    CHECK(g_pre_seq_at_start == 1u);
+    CHECK(ss.rb.reads == 2u && ss.rb.slot[SS_RB2_PRE_ACTIVE].seq == 1u);
     CHECK(ss.model.amp == AA_AMP_ACTIVE && ss.rb.version == SS_RB_VERSION && ss.rb.regs_count == sizeof(want));
     for (i = 0; i < sizeof(want); i++)
         CHECK(RegIdx(&ss, want[i]) >= 0); /* the read list = the receipt's register list */
