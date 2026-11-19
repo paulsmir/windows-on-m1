@@ -255,6 +255,7 @@ typedef struct WLAN_CONTEXT {
     USHORT ConnPort;                 /* the port of the successful connect */
     volatile LONG LinkQPending, LinkQTicks;
     volatile LONG LinkQSamples, LinkQIndications, LinkQStaFw, LinkQRssiSrc, LinkQRssi, LinkQLast;
+    volatile LONG LinkQGenStatus;    /* 0.1.70.1: the LINK_STATE_CHANGE generator's status (-1 = never ran) */
     volatile LONG LinkQStaLen, LinkQStaVerLen, LinkQRateSrc;   /* EXP2728: reply length, ver|len, rate source 1 sta_info / 2 GET_RATE */
     /* W6 R1: O2 guard (0.1.38.0; key O2Guard 1 = act, default 0 = receipts only) */
     bcm_o2 O2;
@@ -948,6 +949,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanFwRoamAttempts", (ULONG)w->FwRoamAttempts);
     BcmWriteReceipt(Device, L"WlanLinkQSamples", (ULONG)w->LinkQSamples);
     BcmWriteReceipt(Device, L"WlanLinkQIndications", (ULONG)w->LinkQIndications);
+    BcmWriteReceipt(Device, L"WlanLinkQGenStatus", (ULONG)w->LinkQGenStatus);
+    BcmWriteReceipt(Device, L"WlanOsWdiVersion", (ULONG)WifiDeviceGetOsWdiVersion(Device));
     BcmWriteReceipt(Device, L"WlanLinkQStaLen", (ULONG)InterlockedCompareExchange(&w->LinkQStaLen, 0, 0));
     BcmWriteReceipt(Device, L"WlanLinkQStaVerLen", (ULONG)InterlockedCompareExchange(&w->LinkQStaVerLen, 0, 0));
     BcmWriteReceipt(Device, L"WlanLinkQRateSrc", (ULONG)InterlockedCompareExchange(&w->LinkQRateSrc, 0, 0));
@@ -1405,21 +1408,49 @@ static VOID WlanDropPeer(_In_ WDFDEVICE Device)
 }
 
 /* Night (1), NDIS_STATUS_WDI_INDICATION_LINK_STATE_CHANGE (Learn): peer = the BSSID in
- * station mode, speeds in kbit/s, quality 0..100; one link (no MLO), so no LinkInfo */
+ * station mode, speeds in kbit/s, quality 0..100.
+ * 0.1.70.1 (EXP2771 / EXP2728 L1-d: WlanLinkQLast set, WlanLinkQIndications 0): the WDI
+ * model makes LinkInfo mandatory from WDI 2.0.5 (WiFiCxModel.xml, LINK_STATE_CHANGE:
+ * WDI_TLV_LINK_INFO optional="false" multiContainer, versionAdded WDI_VERSION_2_0_5), and the
+ * TLV context carries the OS's WDI version, so the indication without it was never generated.
+ * One link (no MLO): one LinkInfo, LinkID 0 (bcm_link_info_fill).  The generator status and
+ * the OS WDI version are receipts (WlanLinkQGenStatus, WlanOsWdiVersion). */
 static VOID WlanIndicateLinkState(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In_ ULONG TxKbps, _In_ ULONG RxKbps,
-                                  _In_ UINT8 Quality)
+                                  _In_ UINT8 Quality, _In_ INT32 Rssi)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
+    PBCM_BUS bus = BcmBusGetContext(Device);
     WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS d;
+    WDI_LINK_INFO_CONTAINER li;
+    bcm_link_info info;
     TLV_CONTEXT ctx = WlanTlvContext(Device);
     UINT8 *buf = NULL;
     ULONG len = 0;
+    NDIS_STATUS gs;
     RtlCopyMemory(d.LinkStateChangeParameters.PeerMACAddress.Address, w->Bssid, 6);
     d.LinkStateChangeParameters.TxLinkSpeed = TxKbps;
     d.LinkStateChangeParameters.RxLinkSpeed = RxKbps;
     d.LinkStateChangeParameters.LinkQuality = Quality;
-    if (GenerateWdiIndicationLinkStateChangeFromIhv(&d, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf) ==
-            NDIS_STATUS_SUCCESS && buf && len >= sizeof(WDI_MESSAGE_HEADER)) {
+    bcm_link_info_fill(&info, (uint32_t)(InterlockedCompareExchange(&w->JoinChanspec, 0, 0) & 0xffff),
+                       (uint32_t)InterlockedCompareExchange(&w->JoinChannel, 0, 0),
+                       (uint32_t)InterlockedCompareExchange(&w->JoinBand, 0, 0), Rssi);
+    RtlZeroMemory(&li, sizeof(li));
+    li.LinkID = info.link_id;
+    if (bus->MacValid)
+        RtlCopyMemory(li.LocalLinkMACAddress.Address, bus->Mac, 6);
+    RtlCopyMemory(li.PeerLinkMACAddress.Address, w->Bssid, 6);
+    li.ChannelNumber = info.channel;
+    li.BandId = (WDI_BAND_ID)info.band_id;
+    li.RSSI = info.rssi;
+    li.Bandwidth = info.bandwidth_mhz;
+    li.TxMCS = 0;                                       /* not reported by sta_info */
+    li.RxMCS = 0;
+    d.LinkInfo.SimpleAssign(&li, 1);
+    gs = GenerateWdiIndicationLinkStateChangeFromIhv(&d, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf);
+    d.LinkInfo.SimpleAssign(NULL, 0);                   /* the element lives on this stack */
+    RtlSecureZeroMemory(&li, sizeof(li));
+    InterlockedExchange(&w->LinkQGenStatus, (LONG)gs);
+    if (gs == NDIS_STATUS_SUCCESS && buf && len >= sizeof(WDI_MESSAGE_HEADER)) {
         WDFMEMORY mem = NULL;
         PWDI_MESSAGE_HEADER m = (PWDI_MESSAGE_HEADER)buf;
         RtlZeroMemory(m, sizeof(*m));
@@ -1504,7 +1535,7 @@ static VOID WlanLinkSample(_In_ WDFDEVICE Device)
     q = bcm_rssi_to_quality(rssi);
     if (bcm_linkq_update(&w->LinkQ, q, si.tx_kbps, si.rx_kbps)) {
         InterlockedExchange(&w->LinkQLast, (LONG)(q | (w->LinkQ.tx / 1000u) << 8));
-        WlanIndicateLinkState(Device, w->ConnPort, w->LinkQ.tx, w->LinkQ.rx, (UINT8)(q > 100u ? 100u : q));
+        WlanIndicateLinkState(Device, w->ConnPort, w->LinkQ.tx, w->LinkQ.rx, (UINT8)(q > 100u ? 100u : q), rssi);
     }
 }
 
@@ -3254,6 +3285,7 @@ NTSTATUS WlanEvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _I
     PWLAN_CONTEXT w = WlanGetContext(Device);
     NTSTATUS status;
     bus->ClientVersion = 0x10000u | WLAN_VERSION; /* receipt ProbeVersion: 0x1xxxx = miniport */
+    InterlockedExchange(&w->LinkQGenStatus, -1);   /* 0.1.70.1: no LINK_STATE_CHANGE generated yet */
     bus->StageMaskFixed = WLAN_BUS_STAGES;
     status = BcmBusPrepareHardware(Device, Raw, Translated);
     if (!NT_SUCCESS(status))

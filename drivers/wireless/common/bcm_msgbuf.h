@@ -444,6 +444,16 @@ typedef struct bcm_fwhealth {
  * dfs << 24 for one receipt. */
 uint32_t bcm_chanspec_class(uint32_t cs, uint32_t *band, uint32_t *width, uint32_t *dfs);
 uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs);
+/* 0.1.70.1 (EXP2771 L1-d): WDI_INDICATION_LINK_STATE_CHANGE carries one WDI_TLV_LINK_INFO per
+ * link, mandatory from WDI 2.0.5 (WiFiCxModel.xml: LinkInfo optional="false" multiContainer,
+ * versionAdded WDI_VERSION_2_0_5).  One non-MLO link: LinkID 0, the join channel and WDI band,
+ * RSSI in dBm, the bandwidth in MHz from the joined chanspec (20 when it does not decode).
+ * MCS is not reported by this firmware's sta_info, so TxMCS / RxMCS stay 0. */
+typedef struct bcm_link_info {
+    uint32_t link_id, channel, band_id, bandwidth_mhz;
+    int32_t rssi;
+} bcm_link_info;
+void bcm_link_info_fill(bcm_link_info *o, uint32_t chanspec, uint32_t channel, uint32_t band_id, int32_t rssi);
 /* 0.1.69.0: TX-status bursts.  Per live-tick second: nz = non-zero statuses in that second,
  * hist_now / hist_prev = the cumulative TxStatusHist now and one tick ago.  A second with
  * >= BCM_TXBURST_MIN is a burst; first / last record {ms since the association, nz, scan

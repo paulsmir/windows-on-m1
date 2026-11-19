@@ -520,6 +520,20 @@ static void test_txburst_and_chanclass(void)
     assert(bcm_chanspec_class(0x1006u, &band, &width, &dfs) == 1 && band == 2 && width == 20 && dfs == 0);  /* 2G ch 6 */
     assert(bcm_chanspec_class(0xe02au, &band, &width, &dfs) == 1 && band == 5 && width == 80 && dfs == 0);  /* 5G 36-48 */
     assert(bcm_chanspec_class(0xe03au, &band, &width, &dfs) == 1 && band == 5 && width == 80 && dfs == 1);  /* 5G 52-64 */
+    {
+        /* 0.1.70.1: the mandatory LINK_INFO of LINK_STATE_CHANGE for one link */
+        bcm_link_info li;
+        bcm_link_info_fill(&li, 0xe06au, 100u, 2u, -62);          /* 5G 80 MHz, DFS block 100-112 */
+        assert(li.link_id == 0 && li.channel == 100u && li.band_id == 2u && li.rssi == -62 && li.bandwidth_mhz == 80u);
+        bcm_link_info_fill(&li, 0x1006u, 6u, 1u, -40);            /* 2G 20 MHz */
+        assert(li.bandwidth_mhz == 20u && li.rssi == -40 && li.channel == 6u);
+        bcm_link_info_fill(&li, 0xd82eu, 46u, 2u, -70);           /* 5G 40 MHz */
+        assert(li.bandwidth_mhz == 40u);
+        bcm_link_info_fill(&li, 0u, 0u, 0u, 0);                   /* no chanspec: 20, never 0 */
+        assert(li.bandwidth_mhz == 20u && li.link_id == 0);
+        bcm_link_info_fill(&li, 0x12345u, 1u, 1u, -1);            /* out of range */
+        assert(li.bandwidth_mhz == 20u);
+    }
     assert(bcm_chanspec_class(0xd024u, &band, &width, &dfs) == 1 && band == 5 && width == 20 && dfs == 0);  /* 36 */
     assert(bcm_chanspec_class(0xd034u, &band, &width, &dfs) == 1 && band == 5 && width == 20 && dfs == 1);  /* 52 */
     assert(bcm_chanspec_class(0xd090u, &band, &width, &dfs) == 1 && dfs == 1);                             /* 144 */

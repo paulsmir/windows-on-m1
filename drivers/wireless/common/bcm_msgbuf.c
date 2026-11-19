@@ -911,6 +911,17 @@ uint32_t bcm_chanspec_pack(uint32_t band, uint32_t width, uint32_t dfs)
     return (band & 0xffu) | (width & 0xffffu) << 8 | (dfs & 0xffu) << 24;
 }
 
+void bcm_link_info_fill(bcm_link_info *o, uint32_t chanspec, uint32_t channel, uint32_t band_id, int32_t rssi)
+{
+    uint32_t band = 0, width = 0, dfs = 0;
+    memset(o, 0, sizeof(*o));
+    o->link_id = 0;                       /* one link, no MLO */
+    o->channel = channel;
+    o->band_id = band_id;
+    o->rssi = rssi;
+    o->bandwidth_mhz = bcm_chanspec_class(chanspec, &band, &width, &dfs) && width ? width : 20u;
+}
+
 uint32_t bcm_delta_u32(uint32_t now, uint32_t prev)
 {
     return now >= prev ? now - prev : 0u;
