@@ -360,7 +360,7 @@ using D3DKMT_HANDLE=unsigned;
 #define ADMISSION_UMD_ADAPTER_MAGIC 123u
 #define AppleAgxWin32BufferGpuWrite 8u
 struct ADMISSION_UMD_SCREEN_BUFFER {bool Active,Transition,CopyHeld,Direct,WrittenPrimary;
- uint64_t Token,CanonicalGpuVa,Bytes,LastUseFence,NativeReadyToken;UINT KernelAllocation,Flags,SubmissionHolds;};
+ uint64_t Token,CanonicalGpuVa,Bytes,LastUseFence,NativeReadyToken,LastUseMs;UINT KernelAllocation,Flags,SubmissionHolds;};
 struct D3DDDICB_SUBMITCOMMAND {UINT NumPrimaries,WrittenPrimaries[16];uint64_t Commands;
  UINT CommandLength,BroadcastContextCount,BroadcastContext[1],PrivateDriverDataSize,RenderCBSequence;void *pPrivateDriverData;};
 struct D3DDDICB_ESCAPE {UINT hDevice,hContext;struct {UINT Value;} Flags;void *pPrivateDriverData;UINT PrivateDriverDataSize;};
@@ -393,6 +393,9 @@ static int mark_written(ADMISSION_UMD_DEVICE *,const uint64_t*,unsigned) {return
 static int transfer_held(ADMISSION_UMD_DEVICE *,bool down) {assert(!down);++uploads;return !upload_fail;}
 static int signal_render(ADMISSION_UMD_DEVICE *,uint64_t) {++signals;return 1;}
 static int finish_submission(ADMISSION_UMD_DEVICE *,uint64_t n,UINT,uint64_t *f) {*f=n;return 1;}
+/* measure-memory-idle is off (APPLE_AGX_D3D12_MEMORY_IDLE absent): no clock, no row. */
+static uint64_t memory_idle_now(const ADMISSION_UMD_DEVICE *) {return 0;}
+static void memory_idle_receipt(ADMISSION_UMD_DEVICE *,uint64_t) {assert(!"receipt off");}
 static HRESULT cb(UINT,D3DDDICB_SUBMITCOMMAND*) {++submits;return 0;}
 static void signal_cb() {}
 static unsigned touches;

@@ -709,6 +709,16 @@ HRESULT AdmissionUmdRuntimeDeviceInitializeForQueue(
       AdmissionUmdReportResourceError);
   device->KernelContext = queueContext;
   device->BorrowedContext = TRUE;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  {
+    /* measure-memory-idle (umd_memory_idle.h): diagnostic, off by default;
+     * only the exact value 1 turns it on for this D3D12 device. */
+    char option[2] = {0};
+    if (GetEnvironmentVariableA("APPLE_AGX_D3D12_MEMORY_IDLE", option,
+                                sizeof(option)) == 1u && option[0] == '1')
+      device->MemoryIdleWindowMs = (UINT)ADMISSION_UMD_MEMORY_IDLE_WINDOW_MS;
+  }
+#endif
   return AdmissionUmdRuntimeDeviceAttach(device);
 }
 

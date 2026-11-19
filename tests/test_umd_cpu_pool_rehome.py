@@ -245,6 +245,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
  KmtResidencyHeld,HeapStaging,SystemDirect,WrittenPrimary; UINT SourceHolds,SubmissionHolds,Flags,ClassId;
  D3DKMT_HANDLE KernelAllocation,StagingAllocation; BYTE *PrivateStaging,*NativeStagingAddress;
  uint64_t CanonicalGpuVa,Bytes,LastUseFence,TrimRecency,NativeReadyToken; void *LockedBase;
+ uint64_t LastUseMs; /* measure-memory-idle stamp (off here) */
 };
 struct D3DDDI_MAKERESIDENT { struct { UINT CantTrimFurther, MustSucceed; } Flags; HANDLE hPagingQueue;
  UINT NumAllocations; const D3DKMT_HANDLE *AllocationList; const UINT *PriorityList;
@@ -294,6 +295,9 @@ static void AdmissionUmdDiagnostic(const char *name,HRESULT hr,const UINT *v,siz
  }
 }
 static void va_record(const void *,UINT,ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG,HRESULT) {}
+/* measure-memory-idle is off (APPLE_AGX_D3D12_MEMORY_IDLE absent): no clock, no row. */
+static uint64_t memory_idle_now(const ADMISSION_UMD_DEVICE *) {return 0;}
+static void memory_idle_receipt(ADMISSION_UMD_DEVICE *,uint64_t) {assert(!"receipt off");}
 static unsigned evicts; static uint64_t render_waited; static unsigned evicts_before_wait;
 static int wait_object(ADMISSION_UMD_DEVICE *,D3DKMT_HANDLE object,uint64_t fence) {
  assert(!locks);if(fence==10u) {render_waited=fence;evicts_before_wait=evicts;}return object!=0;

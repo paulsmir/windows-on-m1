@@ -2327,6 +2327,40 @@ int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *device,uint64_t token) 
   return 1;
 }
 
+/* measure-memory-idle (umd_memory_idle.h): the stamp clock, 0 when the
+ * receipt is off (no clock is read then). */
+static uint64_t memory_idle_now(const ADMISSION_UMD_DEVICE *device) {
+  if(!device->MemoryIdleWindowMs) return 0;
+  const uint64_t now=GetTickCount64();
+  return now?now:1;
+}
+
+/* At most one row per window: census of the slots under ScreenBufferLock,
+ * the row written after releasing it. Caller holds no ScreenBufferLock. */
+static void memory_idle_receipt(ADMISSION_UMD_DEVICE *device,uint64_t now) {
+  unsigned long long totals[AdmissionUmdIdleTotals]={};
+  unsigned slots=0u,row[ADMISSION_UMD_MEMORY_IDLE_WORDS];
+  const unsigned long long window=device->MemoryIdleWindowMs;
+  AcquireSRWLockExclusive(&device->ScreenBufferLock);
+  if(!AdmissionUmdMemoryIdleDue(&device->MemoryIdle,window,now)) {
+    ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+    return;
+  }
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
+    const auto *slot=&device->ScreenBuffers[i];
+    ADMISSION_UMD_MEMORY_IDLE_SLOT view={};
+    view.Live=slot->Active && slot->KernelAllocation;
+    view.Resident=slot->Resident || slot->KmtResidencyHeld;
+    view.Held=slot->SubmissionHolds!=0u || slot->CopyHeld;
+    view.Bytes=slot->Bytes;view.LastUseMs=slot->LastUseMs;
+    AdmissionUmdMemoryIdleCount(totals,&slots,&view,now,window);
+  }
+  const unsigned sequence=device->MemoryIdle.Rows;
+  ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+  AdmissionUmdMemoryIdleRow(row,totals,slots,sequence,window);
+  AdmissionUmdDiagnostic("measure-memory-idle",S_OK,row,ARRAYSIZE(row));
+}
+
 static int signal_render(ADMISSION_UMD_DEVICE *device,uint64_t next) {
   D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal={};
   D3DKMT_HANDLE object=device->RenderSyncObject;
@@ -2825,12 +2859,15 @@ static int submit(void *context, const uint64_t *written,
   /* EXP1093: the queued submission's slots stay held (SubmissionHolds) until
    * retirement but may join the next submission; remember the fence an
    * upload into them must wait for. */
+  const uint64_t idleNow=memory_idle_now(device); /* 0: receipt off */
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
     auto *slot=&device->ScreenBuffers[i];
+    if(idleNow && slot->CopyHeld) slot->LastUseMs=idleNow;
     if(slot->CopyHeld) {slot->CopyHeld=FALSE;slot->LastUseFence=*fence;}
   }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+  if(idleNow) memory_idle_receipt(device,idleNow);
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   {
     static volatile LONG receipts;

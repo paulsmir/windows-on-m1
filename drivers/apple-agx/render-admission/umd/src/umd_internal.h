@@ -19,6 +19,7 @@
 #include "umd_staging_ring.h"
 #include "umd_native_arena.h"
 #include "umd_upload_ring.h"
+#include "umd_memory_idle.h"
 #include "agx_win32_gpuva.h"
 #endif
 
@@ -139,6 +140,10 @@ typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
    * a slot made resident after its last submission is about to be used and
    * must not rank as the least recently used one (umd_residency_trim.h). */
   UINT64 TrimRecency;
+  /* measure-memory-idle (umd_memory_idle.h; opt-in): GetTickCount64 of the
+   * last submission that held this slot, stamped where LastUseFence is set
+   * (submit). 0: never, or the receipt is off. */
+  ULONGLONG LastUseMs;
   /* RC65: the upload-ring GPU copy of this slot's snapshot is recorded and
    * its submission not yet accepted. That copy writes bytes the staging
    * already holds: it neither marks the slot GpuWritten nor lets the same
@@ -223,6 +228,11 @@ typedef struct _ADMISSION_UMD_DEVICE {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* Q18: opt-in read-only proof before a paging CPU wait; pending work waits. */
   BOOL PagingWaitCompleted;
+  /* measure-memory-idle (umd_memory_idle.h): window in ms, 0 = off (the
+   * default); set once for a D3D12 device from APPLE_AGX_D3D12_MEMORY_IDLE=1.
+   * MemoryIdle is under ScreenBufferLock. */
+  UINT MemoryIdleWindowMs;
+  ADMISSION_UMD_MEMORY_IDLE_STATE MemoryIdle;
   UINT SubmissionWindow; /* Q19: same bound as Backend.Gpuva, set before replay */
   D3DKMT_HANDLE RenderSyncObject;
   volatile UINT64 *RenderFenceAddress;
