@@ -1,10 +1,12 @@
 # Camera privacy contract (AppleIsp, J313)
 
-**Revision 3, 2026-11-19, at main-line commit `fa001081` (driver 0.11).**
+**Revision 4, 2026-11-19, at main-line commit `64414671` (driver 0.13).**
 
 - First review: **FAIL** (`review-webcam-privacy-20261119.md`); P1–P8 fixed in 0.10 (§12).
 - Second review: **PASS WITH CONDITIONS** (`review-webcam-privacy-round2-20261119.md`). Stage 1 is cleared for hardware; R1–R8 are fixed in 0.11, with the tests committed first in `f1eb1fa3` (§12).
-- A **third review**, of the Windows-layer state machine, is required before any start-capable build. S2 (the first `CH_START`) stays blocked until then.
+- Third review (`review-webcam-privacy-round3-20261119.md`): **PASS WITH CONDITIONS** for ONE watched start-capable run tonight, on 0.12 = fa001081 + `PinIntersect`. Its conditions are in `NIGHT-2026-11-19.md` §4b.
+- H1–H3, G2 and the minor points are fixed in 0.13, with the tests committed first in `e433349e` (§12c).
+- No start-capable package joins the standing profile, and no run exercises resume, until round 3 is re-checked.
 
 **The rule.**
 - Microsoft Learn `stream/camera-privacy-controls` (read 2026-11-17, cited in DESIGN.md §3.1): "HLK requires that a visible indicator LED be ON when the ISP is capturing sensor data."
@@ -32,7 +34,7 @@ So the guarantee has two halves:
 
 | State | Firmware | Sensor channel | Pixels can reach a client | Indicator | Evidence |
 |---|---|---|---|---|---|
-| Not started, D3, removed, after any failure | off (ASC halted, ISP domains off) | off | no | dark | **UNMEASURED**, except the detection row |
+| Not started, D3, removed, after a failure that drained | off (ASC halted, ISP domains off) | off | no | dark | **UNMEASURED** |
 | `AispStart` detection (seconds, once per start) | running | queried, never started | no | dark | **OBS EXP2740** |
 | S1a2 / S1b runs (detection + interrupt path) | running | as detection | no | dark | **UNMEASURED** (S1a2/S1b sheets) |
 | Pin ACQUIRE, plan sent: CONFIGURED (also the S2a hold) | running | configured, not started | no: frame buffers are not posted | dark | **UNMEASURED** (S2a) |
@@ -51,11 +53,11 @@ So the guarantee has two halves:
 | D3 | Frame buffers are posted only in STREAMING; CONFIGURED posts metadata only. | `SubmitBuffers` | code review (first review: TRUE) |
 | D4 | Every **power-up and stream start** goes through the core session sequencer (`aisp_session.c`), and so does every **stream stop** that holds a channel (pin stop, pin close, D3, PnP stop/remove, fault work). A failed POWER_ON step leaves nothing powered (`aisp_power_on` powers off on its own timeout). A failure after the service model entered RUN shuts down. Every failure after the firmware booted — including a frame-submit failure after the `CH_START` ack, on the start and on the resume path — sends `CH_STOP` + `BUFFER_RETURN`, scrubs and shuts down. **Outside the sequencer:** detection (`AispHwDetect`) powers up through it, runs its two queries, sends `CH_STOP` + `BUFFER_RETURN` and calls `AispHwShutdown` directly. `AispStop` and `AispSetPower` (D3) call `AispHwShutdown` directly after `AispHwStopStream`; with no channel held that is a no-op unless the firmware is up. | `AispHwPowerUpAndBoot`, `AispHwStartStream`, `AispHwStopStream`, `AispHwDetect` | **ENF** `test_session_sequencer` (failure at every step, both modes), `test_stream_teardown`; detection and the direct shutdown calls: code review |
 | D5 | If the teardown cannot drain (WEDGED), the coprocessor is halted (`CONTROL = 0`) and the frame pages are zeroed, but the **DART stays mapped and the ISP-local domains stay on**. The memory is leaked, not returned. That the coprocessor does no DMA after the halt is **HYP** (not proven quiet). | `AispHwShutdown` | **ENF** `test_svc_model` (WEDGED reachable, nothing freed); zeroing: source check only |
-| D6 | A DART fault ends delivery at once (FAULT) and tears the channel down by itself at PASSIVE (fault work → D4): **the stream stops and the sensor channel is off.** The fault consequence (acquisition cleared, device fault recorded) is decided by the core policy in *every* teardown that starts from FAULT or with the fault latched. So fault → D3 → D0 and fault → PnP stop → start never restart without a new user action. How the client learns of it is **not claimed**: the pin's Process returns an error if KS calls it again, but KS is not asked to call it (round-2 review R5). | ISR → DPC (`aisp_policy_dart_fault`) → work item; `AispHwStopStream` (`aisp_policy_teardown`) | **ENF** `test_device_policy` (every order of six events after a fault), `test_dart_errors`, `test_stream_teardown` |
+| D6 | A DART fault ends delivery at once (FAULT) and tears the channel down by itself at PASSIVE (fault work → D4): **the stream stops and the sensor channel is off.** The ISR records the fault **sticky** at DIRQL (`device_fault`); only a new pin acquisition clears it. Resume needs it clear. A fault that arrives while a teardown is already under way, while a start (user or resume) is running, or after the DPC was gated still blocks every automatic restart. A start during which a fault is seen fails. A fault work item acts only for the stream generation it was queued for. How the client learns of it is **not claimed**: the pin's Process returns an error if KS calls it again, but KS is not asked to call it (round-2 review R5). | ISR → DPC (`aisp_policy_dart_fault`) → work item; `AispHwStopStream` (`aisp_policy_teardown`) | **ENF** `test_device_policy`; `test_device_policy_round3` (non-atomic teardowns, second fault, fault during start, stale work item; every order of seven events); `test_session_sequencer` (fault after any start step); `test_dart_errors`, `test_stream_teardown` |
 | D7 | No LED, GPIO, torch, power or debug command is built. There is no firmware-command, MMIO or DMA pass-through, and no private property set: the only user-mode interface is the KS pin. | `aisp_cmd.c` plans; `pin.c` dispatch | code review (first review: TRUE) |
 | D8 | Whether a build can start the sensor channel is a **build flag**, and the safe value is the default. Stage 0/1 builds have no pin. A stage-2 build is `AISP_NO_CH_START` (cannot construct `CH_START`) unless built with `-NoStart 0`. Start-capable artifacts are marked in PACKAGES.json as blocked until the S2 review passes. | vcxproj, `build-offline.ps1`, `hw.c` `StreamChStart` | **ENF** `test_safe_build_is_the_default`, `test_ch_start_only_outside_s2a_and_isr_dpc_only_in_stage2`, `test_start_capable_artifacts_blocked_before_privacy_review` |
 | D9 | The firmware boots only from the iBoot-loaded pages of this boot (ICFG segments), behind this boot's DAPF. | `ReadMachineContract`, `DapfProgram`, `aisp_dapf_check_machine` | **ENF** `test_dapf_idap`, `test_machine_contract` |
-| D10 | The power window equals the use window: the ISP is powered only during detection, between pin ACQUIRE and STOP, and in the resume restart of §6. A fault has no exception (D6). | `AispSetPower`, pin state, D4 | code review + D4 tests |
+| D10 | The power window follows the use window. The ISP is powered during detection, between pin ACQUIRE and STOP, and in a resume restart (§6, only without a fault since the last acquisition). It also stays powered in WEDGED (D5), which is the one exception: leaked, halted, not proven quiet. | `AispSetPower`, pin state, D4 | code review + D4 tests; WEDGED **HYP** |
 
 **What the driver refuses** (fail closed, with a receipt):
 - an unknown SoC or sensor;
@@ -94,7 +96,8 @@ So the guarantee has two halves:
 
 - If a client still holds the pin (`ClientAcquired`) when the system returns to D0, a work item restarts the stream **without a new user action**. KS does not replay STOP→ACQUIRE after resume.
 - It re-checks everything under StateLock, uses the same `AispHwStartStream` (D4 on failure), and the D1 gate still applies.
-- The restart condition is the core policy `aisp_policy_resume_restart`: D0, an acquisition, no device fault, no latched fault, IDLE. A fault in any order before D0 (fault work, D3 and PnP stop teardowns) blocks it until a new pin acquisition. **ENF** `test_device_policy`.
+- The restart condition is the core policy `aisp_policy_resume_restart`: D0, an acquisition, no sticky fault, no latched fault, IDLE. A fault seen at any time since the last pin acquisition blocks it, whatever the order of fault work, D3, PnP stop and teardown. **ENF** `test_device_policy`, `test_device_policy_round3`.
+- **Not exercised on hardware.** No run may exercise resume until round 3 is re-checked (third-review condition 4).
 - **UNMEASURED:** the indicator across suspend and resume (S3, HW-MEASUREMENTS B9).
 
 ## 7. Hypervisor and host boundary
@@ -134,7 +137,7 @@ So the guarantee has two halves:
 | Stage 0 | — | no (no MMIO) | contract only | yes |
 | Stage 1 (+ diag, + irq) | `AppleIspStage=1` (`Diag`, `Irq`) | no (no pin) | + boot; diag: registers, physical addresses (stay on the bench Mac, never tracked) | yes, with the indicator watched. Indicator for 0.10.1.x: **not observed** (EXP2740 = 0.7.1.1 only) |
 | Stage 2 **default** = S2a | `AppleIspStage=2`, NoStart=1 | **no**: `CH_START` is never constructed | + stream counters; diag as above | yes, with the indicator watched. Indicator for 0.10.2.x: **not observed** |
-| Stage 2 start-capable | `AppleIspStage=2 -NoStart 0` | yes, through D1 only | as above | **no**: blocked until the second review passes (PACKAGES.json `bench`) |
+| Stage 2 start-capable | `AppleIspStage=2 -NoStart 0` | yes, through D1 only | as above | **no** (PACKAGES.json `bench`), except the ONE watched run allowed by the third review tonight (0.12.2.1, NIGHT-2026-11-19 §4b) |
 
 **P8, pin creation.**
 - KS serializes pin creation per filter **instance** (the filter control mutex; Microsoft Learn "Filter Control Mutex in AVStream", recalled, not re-read tonight).
@@ -166,7 +169,21 @@ So the guarantee has two halves:
 | R7 document overstatements | §2, D4–D6, §4–§6 | this revision |
 | R8 scrub under the lock; double power-off; fault while IDLE | scrub outside the lock; POWER_ON leaves nothing; latch cleared | `test_session_sequencer`, `test_device_policy` |
 
-## 13. Third review (Windows-layer state machine)
+## 12c. Third review: findings and fixes (`64414671`, tests first in `e433349e`)
+
+| Finding | Fix | Test |
+|---|---|---|
+| H1 fault during a teardown → IDLE with the client still set → resume restart | sticky `device_fault` set by the ISR at DIRQL, cleared only by an acquisition | `test_device_policy_round3` |
+| H2 `PolicyStore` erased an ISR latch | `DeviceFault` only set; latch cleared by compare-exchange | `test_round3_windows_layer_decisions` |
+| H3 a fault during a start was cleared and the start proceeded | `faulted()` after the firmware boot and every start step → the start fails with teardown | `test_session_sequencer`, `test_device_policy_round3` |
+| G2 stale fault work stopped a newer stream | generation per acquisition; the item acts only on its own | `test_device_policy_round3` |
+| DartInvalidate had no result | timeout result: DART init/map fail closed, pages kept (leaked) at shutdown | review; `AispDartInvalTimeouts`, `AispDmaLeakedRegions` |
+| identifier test by name; `AispArgsOffset` | classified allowlist of every non-diagnostic value; `ArgsOffset` diag-only | `test_receipt_values_are_classified` |
+| document claims (D6, §6, §2 row 1, D10, §11) | this revision | — |
+
+Mutation check: removing the sticky set, the generation check or the start check each fails the model.
+
+## 13. Re-check of round 3
 
 To be done by another line before S2.
 
