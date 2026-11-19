@@ -325,6 +325,23 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(glue.count("AmpRun(Ctx, &plan)"), 2)
         self.assertIn("..\\common\\src\\speaker_amp_gate.c", (WIN / "AppleAudio.vcxproj").read_text())
 
+    def test_speaker_stage_ceiling_build_property(self):
+        # D8: one build property picks the loudest volume code the gate passes; default = the floor; S only with
+        # /p:AaSpkStage=S in the speaker build; the header refuses anything louder than S and the host-only switch
+        # in a kernel build.
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("<AaSpkStage Condition=\"'$(AaSpkStage)' == ''\">floor</AaSpkStage>", proj)
+        self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'S'\">"
+                      "AA_SPK_STAGE_S=1;</AaSpkStageDefines>", proj)
+        self.assertEqual(proj.count("AA_SPK_STAGE_S=1"), 1)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)%(PreprocessorDefinitions)", proj)
+        self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", proj)
+        hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_stage.h").read_text()
+        self.assertIn('#error "speaker stage ceiling louder than S', hdr)
+        self.assertIn('#error "AA_SPK_STAGE_TEST_UNCAPPED is a host-test switch"', hdr)
+        for f in SOURCES + list((WIN / "include").glob("*.h")):
+            self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", f.read_text(), f.name)
+
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
         import json
