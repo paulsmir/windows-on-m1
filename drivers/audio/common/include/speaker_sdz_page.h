@@ -268,7 +268,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
  * Every field is a uint32_t; d0-receipt-decode.ps1 prints them in this order (host-tested).
  */
 #define SDZP_RCPT_VERSION 4u
-#define SDZP_GATE_KINDS 5u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
+#define SDZP_GATE_KINDS 6u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
 #define SDZP_LONG_GAP_WORDS 40u /* SDZP_LONG_GAP_SLOTS x 5 */
 struct sdzp_rcpt {
     uint32_t version;

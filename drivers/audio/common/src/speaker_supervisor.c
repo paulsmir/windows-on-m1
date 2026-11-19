@@ -9,6 +9,22 @@ static struct aa_spk_ev Ev(uint8_t kind, uint8_t arg)
     return e;
 }
 
+static void Inc32(uint32_t *c)
+{
+    if (*c < 0xffffffffu)
+        (*c)++;
+}
+
+/* The digital-volume register for a user level: SpAmpDvcReg, never louder than the build's stage
+ * ceiling (D8).  0xffffffff when SpAmpDvcReg refuses. */
+static uint32_t DvcReg(const struct ss_ctx *ss, int32_t gain_cdb)
+{
+    uint32_t reg = SpAmpDvcReg(&ss->prot, ss->amp, gain_cdb);
+    if (reg != 0xffffffffu && reg < AA_SPK_STAGE_CEILING_DVC)
+        reg = AA_SPK_STAGE_CEILING_DVC;
+    return reg;
+}
+
 static int Append(struct aa_plan *dst, const struct aa_plan *src)
 {
     uint32_t i;
@@ -80,7 +96,7 @@ int SsAmpPlan(struct ss_ctx *ss, struct aa_spk_act a, struct aa_plan *plan)
         return -1;
     if (a.kind == AA_SA_AMP_DVC) {
         /* The only writer of the digital volume: the floor too is SpAmpDvcReg's answer. */
-        reg = SpAmpDvcReg(&ss->prot, ss->amp, a.arg ? ss->user_gain_cdb : SS_LOCK_CDB);
+        reg = DvcReg(ss, a.arg ? ss->user_gain_cdb : SS_LOCK_CDB);
         if (reg == 0xffffffffu)
             return -1;
         ss->planned_dvc = reg;
@@ -156,8 +172,11 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
         int r;
 
         if (op->kind == AA_OP_DELAY_US) {
-            if (bus && bus->delay_us)
+            if (!bus)
+                return SS_AMP_IO; /* no amp bus: nothing ran, the power-up delay did not either */
+            if (bus->delay_us)
                 bus->delay_us(bus->ctx, op->value);
+            AgDone(&ss->gate, op, 1);
             continue;
         }
         if (!bus || !bus->write || !bus->read) {
@@ -165,16 +184,34 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
             return SS_AMP_IO;
         }
         if (op->kind == AA_OP_MODIFY) {
+            uint32_t full = 0;
             old = 0;
             r = bus->read(bus->ctx, op->unit, op->offset, &old);
+            /* M12: a failed read writes nothing; F4: the whole resulting byte is judged */
+            if (!r && AgModify(&ss->gate, op, old, &full))
+                r = -1;
             if (!r)
-                r = bus->write(bus->ctx, op->unit, op->offset, (old & ~op->mask) | (op->value & op->mask));
+                r = bus->write(bus->ctx, op->unit, op->offset, full);
         } else {
             r = bus->write(bus->ctx, op->unit, op->offset, op->value);
         }
         AgDone(&ss->gate, op, r == 0);
         if (r)
             return SS_AMP_IO;
+    }
+    return SS_AMP_OK;
+}
+
+int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value)
+{
+    if (!ss || !value)
+        return SS_AMP_REFUSED;
+    *value = 0;
+    if (AgRead(&ss->gate, amp, reg))
+        return SS_AMP_REFUSED;
+    if (!bus || !bus->read || bus->read(bus->ctx, amp, reg, value)) {
+        Inc32(&ss->gate.io_failed);
+        return SS_AMP_IO;
     }
     return SS_AMP_OK;
 }
@@ -406,7 +443,7 @@ struct aa_spk_ev SsLimitEvent(const struct ss_ctx *ss)
 {
     if (!ss || !ss->amp || ss->model.dvc != AA_DVC_OPEN || ss->prot.state != SP_STATE_PROTECTED)
         return Ev(SS_NO_EVENT, 0);
-    if (SpAmpDvcReg(&ss->prot, ss->amp, ss->user_gain_cdb) != ss->held_dvc)
+    if (DvcReg(ss, ss->user_gain_cdb) != ss->held_dvc)
         return Ev(AA_SE_LIMIT_CHANGED, 0);
     return Ev(SS_NO_EVENT, 0);
 }

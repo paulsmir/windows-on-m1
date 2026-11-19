@@ -100,6 +100,9 @@ struct ss_amp_bus {
  * lowering write (AMP_DVC, AMP_SHUTDOWN) latches FAULT and drops SDZ through the page next.
  */
 int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct aa_plan *plan);
+/* A listed amp register read (the gate's read list): SS_AMP_OK with *value, SS_AMP_REFUSED (not
+ * listed, or before the power-up delay), SS_AMP_IO (no bus, failed transfer, RX empty). */
+int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value);
 /* SdzGuardRcpt: SdzpReceipt plus the gate's counters and the clock sample (NULL: not sampled). */
 void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const struct sdzp_clock *clk,
                struct sdzp_rcpt *r);

@@ -285,23 +285,27 @@ int Tas2770PlanInit(const struct tas2770_link_cfg *cfg, uint8_t amp, struct aa_p
     case 44100: rate_bits = 0x26u; break;
     default: return -1;
     }
+    /* F6: SDZ was just raised: the part needs 1-2 ms before the first transfer (Linux tas2770). */
+    r |= AmpPush(plan, amp, AA_OP_DELAY_US, 0, 0, 2000u);
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PAGE, 0xffu, 0);
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_BOOK, 0xffu, 0);
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_SW_RST, 0xffu, 0x01u);
     r |= AmpPush(plan, amp, AA_OP_DELAY_US, 0, 0, 2000u);
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PAGE, 0xffu, 0);
-    /* Shutdown, sense powered (sense power changes need a trip through shutdown). */
-    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PWR_CTRL, 0x0fu, TAS2770_PWR_CTRL_SHUTDOWN);
+    /* Whole bytes where the reset default is known (D8 / F4; Linux tas2770 reg_defaults): PWR_CTRL
+     * 0x0e -> 0x02 = shutdown with V/I sense powered (sense power changes need a trip through
+     * shutdown); PLAY_CFG0 0x10 -> the capped gain (bits 7:5 stay 0). */
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PWR_CTRL, 0xffu, TAS2770_PWR_CTRL_SHUTDOWN);
     /* No digital-volume write here: after the software reset the register is at the part's
      * default; the speaker model writes the floor next (AMP_DVC, value from SpAmpDvcReg, the
      * only writer) and keeps the amp in shutdown until then. */
-    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PLAY_CFG0, 0x1fu,
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PLAY_CFG0, 0xffu,
                  Tas2770AmpGainReg(cfg->gain_step, cfg->gain_cap));
     /* I2S + IB_IF: RX on falling edge, start slot 1; FPOL rising; 32-bit words/slots;
      * ASI1 source = Left; this amp's slot; idle SDOUT driven to zero; sense slots. */
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG0, 0x2fu, rate_bits);
-    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG1, 0x3fu, 0x03u);
-    r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG2, 0x3fu, 0x1eu);
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG1, 0xffu, 0x03u); /* default 0x02 */
+    r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG2, 0xffu, 0x1eu); /* default 0x0a */
     r |= AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_TDM_CFG3, 0xffu, ((uint32_t)cfg->rx_slot << 4) | cfg->rx_slot);
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG4, 0x30u, 0x20u);
     r |= AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_TDM_CFG5, 0x7fu, 0x40u | cfg->vsense_slot);
@@ -316,7 +320,8 @@ int Tas2770PlanMode(uint8_t amp, uint32_t mode, struct aa_plan *plan)
     plan->count = 0;
     if (mode != TAS2770_PWR_CTRL_ACTIVE && mode != TAS2770_PWR_CTRL_MUTE && mode != TAS2770_PWR_CTRL_SHUTDOWN)
         return -1;
-    return AmpPush(plan, amp, AA_OP_MODIFY, TAS2770_REG_PWR_CTRL, TAS2770_PWR_CTRL_MASK, mode);
+    /* the whole byte: mode in [1:0], V/I sense powered ([3:2] = 0), [7:4] at the default 0 (D8 / F4) */
+    return AmpPush(plan, amp, AA_OP_WRITE, TAS2770_REG_PWR_CTRL, 0xffu, mode);
 }
 
 int Tas2770PlanDvc(uint8_t amp, uint32_t reg, struct aa_plan *plan)

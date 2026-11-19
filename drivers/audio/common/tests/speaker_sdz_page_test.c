@@ -1097,11 +1097,11 @@ static void TestVolumeWrittenOnTransfer(void)
         CHECK(SsAmpExecute(&ss, NULL, &plan) == SS_AMP_IO && !ss.gate.dvc_written[0]);
         CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_OK && ss.gate.dvc_written[0] &&
               g_bus.reg[0][TAS2770_REG_PLAY_CFG2] == TAS2770_DVC_LOCK_FLOOR);
-        /* MODIFY is a read-modify-write: only the masked bits change */
-        g_bus.reg[0][TAS2770_REG_PWR_CTRL] = 0x0cu | TAS2770_PWR_CTRL_ACTIVE;
+        /* D8 / F4: the mode is a whole byte (sense powered); whatever the register held is replaced */
+        g_bus.reg[0][TAS2770_REG_PWR_CTRL] = 0xfcu | TAS2770_PWR_CTRL_ACTIVE;
         CHECK(Tas2770PlanMode(0, TAS2770_PWR_CTRL_SHUTDOWN, &plan) == 0);
         CHECK(SsAmpExecute(&ss, &g_amp_bus, &plan) == SS_AMP_OK &&
-              g_bus.reg[0][TAS2770_REG_PWR_CTRL] == (0x0cu | TAS2770_PWR_CTRL_SHUTDOWN));
+              g_bus.reg[0][TAS2770_REG_PWR_CTRL] == TAS2770_PWR_CTRL_SHUTDOWN);
     }
 }
 

@@ -1044,6 +1044,12 @@ static struct aa_spk_act Act(uint8_t kind, uint8_t arg)
     return a;
 }
 
+/* A volume code bounded by the build's stage ceiling (D8). */
+static uint32_t Cl(uint32_t v)
+{
+    return v < AA_SPK_STAGE_CEILING_DVC ? AA_SPK_STAGE_CEILING_DVC : v;
+}
+
 static void TestSpeakerPath(void)
 {
     const struct aa_machine *m = M();
@@ -1126,16 +1132,18 @@ static void TestSpeakerPath(void)
         CHECK(e.kind == AA_SE_SENSE_FRESH && e.arg == 2u); /* captured 120 ms ago = 2 timer periods */
     }
     CHECK(SsSetUserVolume(&ss, -2000).kind == AA_SE_USER_VOLUME);
-    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 40u); /* -20 dB */
+    /* D8: every value below is bounded by the build's stage ceiling (floor by default, S = 60) */
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == Cl(40u)); /* -20 dB */
     /* Finding 1: the held value is tracked; a limit or level move while open is reported. */
     ss.model.dvc = AA_DVC_OPEN;
     SsActionDone(&ss, Act(AA_SA_AMP_DVC, 1), 1, now, 3);
-    CHECK(ss.held_dvc == 40u && SsLimitEvent(&ss).kind == SS_NO_EVENT);
+    CHECK(ss.held_dvc == Cl(40u) && SsLimitEvent(&ss).kind == SS_NO_EVENT);
     ss.prot.group_gain_cdb = -600; /* the coil heated: the limit is now -6 dB, more than the user's -20? no */
     CHECK(SsLimitEvent(&ss).kind == SS_NO_EVENT);  /* max(user -20 dB, limit -6 dB) = -20 dB: unchanged */
     ss.prot.group_gain_cdb = -2500;
-    CHECK(SsLimitEvent(&ss).kind == AA_SE_LIMIT_CHANGED); /* limit -25 dB now attenuates more */
-    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 50u);
+    /* limit -25 dB now attenuates more: reported unless the ceiling already holds the amps lower */
+    CHECK(SsLimitEvent(&ss).kind == (Cl(50u) != Cl(40u) ? AA_SE_LIMIT_CHANGED : SS_NO_EVENT));
+    CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == Cl(50u));
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 0), &plan) == 0 && plan.ops[0].value == 0xc8u);
     CHECK(SsTick(&ss, now + MS(300)).kind == AA_SE_SENSE_LOCKED); /* watchdog */
     CHECK(SsAmpPlan(&ss, Act(AA_SA_AMP_DVC, 1), &plan) == 0 && plan.ops[0].value == 0xc8u);
