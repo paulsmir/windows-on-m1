@@ -1523,7 +1523,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         self.assertIn("struct aa_snr SenseRcpt;", hdr)
         self.assertIn('L"SpkSenseRcpt"', sense)
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
-        for word in ("SpkSenseRcpt", "1008", "THD+N", "facts", "PLATFORM", "rate", "rails", "'SpkSenseRcpt'"):
+        for word in ("SpkSenseRcpt", "1020", "THD+N", "facts", "PLATFORM", "rate", "rails", "'SpkSenseRcpt'", "readOk"):
             self.assertIn(word, ps)
 
     def test_sense_decoder_table_pinned_to_the_c_plans(self):
@@ -1546,7 +1546,12 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         for hp in (14, 15, 16):
             self.assertIsNone(plan[hp])  # no sense plan writes the headphone port registers
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
-        exp = re.findall(r"@\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)", ps[ps.index("$SnExp = @("):ps.index("# end SnExp")])
+        table = ps[ps.index("$SnExp = @("):ps.index("# end SnExp")]
+        # PowerShell 5.1 reads 0x80000000 and above without the L suffix as a negative Int32 (synthetic run 2026-11-19)
+        for lit in re.findall(r"0x[0-9a-f]+L?", table):
+            if int(lit.rstrip("L"), 16) >= 0x80000000:
+                self.assertTrue(lit.endswith("L"), lit)
+        exp = re.findall(r"@\((\d+), (0x[0-9a-f]+)L?, (0x[0-9a-f]+)L?\)", table)
         self.assertGreaterEqual(len(exp), 18)
         for i, mask, value in exp:
             i, mask, value = int(i), int(mask, 16), int(value, 16)

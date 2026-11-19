@@ -144,9 +144,18 @@ static void TestAccumulation(void)
 
 static void TestLayout(void)
 {
+    struct aa_snr r;
+
     CHECK(sizeof(struct aa_snr_chan) == 40u);
     CHECK(sizeof(struct aa_snr) == AA_SNR_BYTES);
-    CHECK(AA_SNR_BYTES % 4u == 0u);
+    CHECK(AA_SNR_BYTES == 1020u && AA_SNR_BYTES % 4u == 0u);
+    /* a read-back of 0xffffffff (the RXB slot mask 0) is a value, not "not read": read_ok says which were read */
+    memset(&r, 0x5a, sizeof(r));
+    AaSnrReset(&r);
+    CHECK(r.read_ok[0] == 0u && r.read_ok[1] == 0u && r.read_ok[2] == 0u);
+    CHECK((size_t)((const char *)&r.reg[0][0] - (const char *)&r) == 60u);
+    CHECK((size_t)((const char *)&r.ch[0] - (const char *)&r) == 348u);
+    CHECK((size_t)((const char *)&r.raw[0] - (const char *)&r) == 508u);
 }
 
 int main(void)
