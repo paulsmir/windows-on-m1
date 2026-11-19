@@ -365,8 +365,8 @@
    "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
    "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage1-diag",
    "sys_sha256": "c86ef079a662c505bb1df6f2c67789d059260325743a235bfbbacd9a7ac44994",
-   "status": "candidate",
-   "note": "round-3 candidate; tonight's runs use 0.12",
+   "status": "superseded",
+   "note": "round-3 candidate; tonight's runs use 0.12; superseded by 0.14 (PinIntersect nit) before any run",
    "start_capable": false
   },
   {
@@ -375,8 +375,8 @@
    "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
    "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage1-diag-irq",
    "sys_sha256": "ac46ad7a1defb25e83244c8f09c7268ad2d6801caf7d1f53e5442e0819310bbb",
-   "status": "candidate",
-   "note": "round-3 candidate; tonight's runs use 0.12",
+   "status": "superseded",
+   "note": "round-3 candidate; tonight's runs use 0.12; superseded by 0.14 (PinIntersect nit) before any run",
    "start_capable": false
   },
   {
@@ -385,8 +385,8 @@
    "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
    "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage2-diag-nostart",
    "sys_sha256": "3aa2d74047a7ce1d8d04b802b67f72131bb3427f8046327db776268c9c0cd384",
-   "status": "candidate",
-   "note": "round-3 candidate (cannot start the sensor channel); tonight's runs use 0.12",
+   "status": "superseded",
+   "note": "round-3 candidate (cannot start the sensor channel); tonight's runs use 0.12; superseded by 0.14 (PinIntersect nit) before any run",
    "start_capable": false
   },
   {
@@ -395,8 +395,49 @@
    "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
    "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage2-diag-STARTCAPABLE",
    "sys_sha256": "1e42871eec1152c6f5344e995d0c7775bb7908bdeaf33dafacd55f323849d0d0",
+   "status": "superseded",
+   "note": "round-3 start-capable; tonight's runs use 0.12; superseded by 0.14 (PinIntersect nit) before any run",
+   "start_capable": true,
+   "bench": "blocked until the third review passes and the architect says go"
+  },
+  {
+   "version": "0.14.1.1",
+   "commit": "98996128845072cf6c12c9f2614c192c3cf13ec6",
+   "source_hash": "a171503dc53cc0abf782d2a03c7ba7dfe9785c0559bd17a03e0646bf41a4568d",
+   "artifact": ".local/experiments/webcam-pkg-v14-98996128/stage1-diag",
+   "sys_sha256": "5564eb9f92d816832c01eddbc3d634fbe7eafa4e9e91507813bfa42177d061d5",
+   "status": "candidate",
+   "note": "round-3 candidate (after the re-check); tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.14.1.3",
+   "commit": "98996128845072cf6c12c9f2614c192c3cf13ec6",
+   "source_hash": "a171503dc53cc0abf782d2a03c7ba7dfe9785c0559bd17a03e0646bf41a4568d",
+   "artifact": ".local/experiments/webcam-pkg-v14-98996128/stage1-diag-irq",
+   "sys_sha256": "953ded8a125b75690da7407b5b500ba91ed1b3d7f9be06c53efcb698494b9f07",
+   "status": "candidate",
+   "note": "round-3 candidate (after the re-check); tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.14.2.5",
+   "commit": "98996128845072cf6c12c9f2614c192c3cf13ec6",
+   "source_hash": "a171503dc53cc0abf782d2a03c7ba7dfe9785c0559bd17a03e0646bf41a4568d",
+   "artifact": ".local/experiments/webcam-pkg-v14-98996128/stage2-diag-nostart",
+   "sys_sha256": "317a5f3a3d7ca48aa19cd9845f40f211ac3fb41fb8757670164f575dadaeb1e8",
+   "status": "candidate",
+   "note": "round-3 candidate (after the re-check); tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.14.2.1",
+   "commit": "98996128845072cf6c12c9f2614c192c3cf13ec6",
+   "source_hash": "a171503dc53cc0abf782d2a03c7ba7dfe9785c0559bd17a03e0646bf41a4568d",
+   "artifact": ".local/experiments/webcam-pkg-v14-98996128/stage2-diag-STARTCAPABLE",
+   "sys_sha256": "965c834b1af034bba6fd56b5869b97be5293471cf5aca846770067cdfb050e53",
    "status": "blocked",
-   "note": "round-3 start-capable; tonight's runs use 0.12",
+   "note": "round-3 candidate (after the re-check); tonight's runs use 0.12",
    "start_capable": true,
    "bench": "blocked until the third review passes and the architect says go"
   }
