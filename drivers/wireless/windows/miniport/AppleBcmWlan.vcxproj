@@ -53,6 +53,7 @@
     <ClCompile Include="..\..\common\bcm_chips.c" />
     <ClCompile Include="..\..\common\bcm_bp.c" />
     <ClCompile Include="..\..\common\bcm_fw.c" />
+    <ClCompile Include="..\..\common\bcm_receipt.c" />
     <ClCompile Include="..\..\common\bcm_msgbuf.c" />
     <ClCompile Include="..\..\common\bcm_iovar.c" />
     <ClCompile Include="..\..\common\bcm_escan.c" />

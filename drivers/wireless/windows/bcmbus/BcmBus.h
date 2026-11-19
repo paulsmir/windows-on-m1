@@ -22,6 +22,7 @@
 #include "bcm_flow.h"
 #include "bcm_pktid.h"
 #include "bcm_reg.h"
+#include "bcm_receipt.h"
 #include "bcm_join.h"
 
 /* W4 4b data path pool sizes (also used inside BCM_BUS) */
@@ -431,6 +432,14 @@ typedef struct BCM_BUS {
     LARGE_INTEGER ScanT0;
     ULONG ScanStaleStatus, ScanStaleMs;
     ULONG ScanAbortHost, ScanAbortFwLast, ScanAbortAtMsLast, ScanAbortSinceMsLast;
+    /* D16: receipts on demand (BcmWriteReceipt*): LiveReceipts from Parameters at each start
+     * (miniport default 0, probe 1); the cache and its arena live in ReceiptMem (paged), the
+     * wait lock keeps PASSIVE for the registry writes of a publish */
+    ULONG ReceiptLive;
+    volatile LONG ReceiptSteady, ReceiptWrites, ReceiptCacheFull, ReceiptGen;
+    WDFWAITLOCK ReceiptLock;
+    WDFMEMORY ReceiptMem;
+    bcm_rc *ReceiptCache;
     /* W2 rev 5 change B: event buffers re-posted from the DPC (brcmf_msgbuf_process_event
      * -> brcmf_msgbuf_rxbuf_event_post); CtrlLock serialises every control-submit ring
      * writer (DPC re-post, BcmPostBuffers, BcmIoctl; W4 flowring requests). */
@@ -529,6 +538,11 @@ ULONG BcmBusFwTrapRecover(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 ULONG BcmBusNowMs(_In_ PBCM_BUS Ctx);
 VOID BcmBusGoneReceipts(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);   /* 0.1.46.0 */
 VOID BcmBusFlushReceipts(_In_ WDFDEVICE Device);                      /* 0.1.47.0 */
+/* D16: receipts on demand.  Steady = the driver runs between start and stop: receipts not in
+ * the always-list are kept in memory unless Parameters LiveReceipts is 1.  Publish writes them
+ * all, then ReceiptGen + 1. */
+VOID BcmBusReceiptsSteady(_In_ WDFDEVICE Device, _In_ BOOLEAN Steady);
+VOID BcmBusPublishReceipts(_In_ WDFDEVICE Device);
 
 /* services for the client drivers */
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);

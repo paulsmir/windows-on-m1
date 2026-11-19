@@ -260,6 +260,8 @@ def stage_script(mac: bytes, cal: bytes = b"") -> str:
         f"New-ItemProperty -Path $k -Name TxcapFile -PropertyType String -Value '\\??\\{TXCAP_FILE}' -Force | Out-Null",
         f"New-ItemProperty -Path $k -Name DmaWindowBase -PropertyType DWord -Value {wb} -Force | Out-Null",
         f"New-ItemProperty -Path $k -Name DmaWindowLength -PropertyType DWord -Value {wl} -Force | Out-Null",
+        # D16: the bench keeps today's per-second receipts (minute records); production default 0
+        "New-ItemProperty -Path $k -Name LiveReceipts -PropertyType DWord -Value 1 -Force | Out-Null",
         f"'BLOBFILES clm=' + (Test-Path '{CLM_FILE}') + ' txcap=' + (Test-Path '{TXCAP_FILE}')",
     ]
     if cal:

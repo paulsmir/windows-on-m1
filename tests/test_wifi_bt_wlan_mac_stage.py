@@ -136,6 +136,7 @@ class Stage(unittest.TestCase):
         self.assertIn("-Name DmaWindowBase -PropertyType DWord -Value 1048576", script)
         self.assertIn("-Name DmaWindowLength -PropertyType DWord -Value 1072693248", script)
         self.assertIn("-Name ClmFile", script)
+        self.assertIn("-Name LiveReceipts -PropertyType DWord -Value 1", script)   # D16: bench keeps per-second
         self.assertNotIn("0x03,0x0a", (self.t / "argv").read_text())
         self.assertNotIn("0x", out)
         os.environ["FAKE_CAL"] = "CAL_STAGED len=12"

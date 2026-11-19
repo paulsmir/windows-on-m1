@@ -19,17 +19,42 @@
 #define PCI_STS_INTX_PENDING 0x0008u
 
 
+/* D16: TRUE when the receipt went to the in-memory cache instead of the registry.  Direct
+ * (FALSE) at start and stop (not steady), with Parameters LiveReceipts 1, for the always-list,
+ * above PASSIVE, without a cache, or when the cache is full (ReceiptCacheFull + 1). */
+static BOOLEAN BcmReceiptCached(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ USHORT Type,
+                                _In_reads_bytes_opt_(Len) const VOID *Data, _In_ ULONG Len)
+{
+    PBCM_BUS ctx = BcmBusGetContext(Device);
+    int rc;
+    if (ctx->ReceiptLive || !ctx->ReceiptCache || !ctx->ReceiptLock ||
+        !InterlockedCompareExchange(&ctx->ReceiptSteady, 0, 0) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        bcm_receipt_always((const uint16_t *)Name))
+        return FALSE;
+    WdfWaitLockAcquire(ctx->ReceiptLock, NULL);
+    rc = bcm_rc_put(ctx->ReceiptCache, (const uint16_t *)Name, Type, Data, Len);
+    WdfWaitLockRelease(ctx->ReceiptLock);
+    if (rc != BCM_RC_OK) {
+        InterlockedIncrement(&ctx->ReceiptCacheFull);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 VOID BcmWriteReceipt(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
-    NTSTATUS status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
-                                               WDF_NO_OBJECT_ATTRIBUTES, &key);
+    NTSTATUS status;
+    if (BcmReceiptCached(Device, Name, BCM_RC_T_DWORD, &Value, sizeof(Value)))
+        return;
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
     if (!NT_SUCCESS(status))
         return;
     RtlInitUnicodeString(&name, Name);
     (VOID)WdfRegistryAssignULong(key, &name, Value);
     WdfRegistryClose(key);
+    InterlockedIncrement(&BcmBusGetContext(Device)->ReceiptWrites);
 }
 
 /* Receipts never carry the platform address: a private copy of the data is redacted
@@ -54,13 +79,107 @@ VOID BcmWriteReceiptBinary(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_by
     PUCHAR copy = BcmRedactedCopy(Device, Data, Len);
     if (!copy)
         return;
-    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+    /* the cache holds only the redacted copy, like the registry */
+    if (!BcmReceiptCached(Device, Name, BCM_RC_T_BINARY, copy, Len) &&
+        NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         RtlInitUnicodeString(&name, Name);
         (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, Len, copy);
         WdfRegistryClose(key);
+        InterlockedIncrement(&BcmBusGetContext(Device)->ReceiptWrites);
     }
     ExFreePoolWithTag(copy, BCM_TAG);
+}
+
+/* D16: write every cached receipt (the last value of each), then ReceiptGen + 1 and the
+ * counters; PASSIVE.  The cache stays (a later publish rewrites the then-current values). */
+VOID BcmBusPublishReceipts(_In_ WDFDEVICE Device)
+{
+    PBCM_BUS ctx = BcmBusGetContext(Device);
+    WDFKEY key = NULL;
+    ULONG i, n, wrote = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (ctx->ReceiptCache && ctx->ReceiptLock &&
+        NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        WdfWaitLockAcquire(ctx->ReceiptLock, NULL);
+        n = bcm_rc_count(ctx->ReceiptCache);
+        for (i = 0; i < n; i++) {
+            const uint16_t *nm;
+            const uint8_t *data;
+            uint16_t type;
+            uint32_t len;
+            UNICODE_STRING name;
+            if (bcm_rc_at(ctx->ReceiptCache, i, &nm, &type, &data, &len) != BCM_RC_OK)
+                continue;                     /* detached: written directly since */
+            RtlInitUnicodeString(&name, (PCWSTR)nm);
+            if (type == BCM_RC_T_DWORD && len == sizeof(ULONG)) {
+                ULONG v;
+                RtlCopyMemory(&v, data, sizeof(v));
+                (VOID)WdfRegistryAssignULong(key, &name, v);
+            } else {
+                (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, len, (PVOID)data);
+            }
+            wrote++;
+        }
+        bcm_rc_clean(ctx->ReceiptCache);
+        WdfWaitLockRelease(ctx->ReceiptLock);
+        WdfRegistryClose(key);
+        InterlockedAdd(&ctx->ReceiptWrites, (LONG)wrote);
+    }
+    BcmWriteReceipt(Device, L"ReceiptCacheFull", (ULONG)InterlockedCompareExchange(&ctx->ReceiptCacheFull, 0, 0));
+    BcmWriteReceipt(Device, L"ReceiptWrites", (ULONG)InterlockedCompareExchange(&ctx->ReceiptWrites, 0, 0));
+    BcmWriteReceipt(Device, L"ReceiptGen", (ULONG)InterlockedIncrement(&ctx->ReceiptGen));
+}
+
+/* D16: steady starts after the client's start receipts and ends when its stop begins; the
+ * cache is published on the way out, so the registry holds today's full set at every stop */
+VOID BcmBusReceiptsSteady(_In_ WDFDEVICE Device, _In_ BOOLEAN Steady)
+{
+    PBCM_BUS ctx = BcmBusGetContext(Device);
+    if (Steady) {
+        InterlockedExchange(&ctx->ReceiptSteady, 1);
+        return;
+    }
+    if (InterlockedExchange(&ctx->ReceiptSteady, 0))
+        BcmBusPublishReceipts(Device);
+}
+
+static ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default);
+
+/* D16, at each start (PASSIVE): Parameters LiveReceipts (miniport default 0 = on demand, the
+ * probe 1 = every write), a fresh cache (the registry was cleared too), not steady yet */
+static VOID BcmReceiptsStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    InterlockedExchange(&Ctx->ReceiptSteady, 0);
+    Ctx->ReceiptLive = BcmParamDwordOr(WdfDeviceGetDriver(Device), L"LiveReceipts", 1,
+                                       (Ctx->ClientVersion & 0x10000u) ? 0u : 1u);
+    if (!Ctx->ReceiptLock) {
+        WDF_OBJECT_ATTRIBUTES a;
+        WDF_OBJECT_ATTRIBUTES_INIT(&a);
+        a.ParentObject = Device;
+        if (!NT_SUCCESS(WdfWaitLockCreate(&a, &Ctx->ReceiptLock)))
+            Ctx->ReceiptLock = NULL;
+    }
+    if (!Ctx->ReceiptMem) {
+        WDF_OBJECT_ATTRIBUTES a;
+        PVOID p = NULL;
+        WDF_OBJECT_ATTRIBUTES_INIT(&a);
+        a.ParentObject = Device;
+        if (NT_SUCCESS(WdfMemoryCreate(&a, PagedPool, BCM_TAG, sizeof(bcm_rc) + BCM_RC_ARENA, &Ctx->ReceiptMem, &p)))
+            Ctx->ReceiptCache = (bcm_rc *)p;
+        else
+            Ctx->ReceiptMem = NULL;
+    }
+    if (Ctx->ReceiptCache && Ctx->ReceiptLock) {
+        WdfWaitLockAcquire(Ctx->ReceiptLock, NULL);
+        bcm_rc_init(Ctx->ReceiptCache, (uint8_t *)(Ctx->ReceiptCache + 1), BCM_RC_ARENA);
+        WdfWaitLockRelease(Ctx->ReceiptLock);
+    }
+    InterlockedExchange(&Ctx->ReceiptCacheFull, 0);
+    BcmWriteReceipt(Device, L"LiveReceipts", Ctx->ReceiptLive);
+    BcmWriteReceipt(Device, L"ReceiptCacheReady", Ctx->ReceiptCache && Ctx->ReceiptLock ? 1u : 0u);
 }
 
 static ULONG BcmMsSince(_In_ LARGE_INTEGER T0)
@@ -4458,6 +4577,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     PROBE_STATUS verdict;
 
     /* PASSIVE_LEVEL: the client's EvtDevicePrepareHardware (paged there) calls this */
+    InterlockedExchange(&ctx->ReceiptSteady, 0); /* D16: every start receipt goes to the registry */
     InterlockedExchange(&ctx->HwStopped, 0);   /* 0.1.45.0: a fresh start, chip in D0 */
     InterlockedExchange(&ctx->DevGone, 0);     /* 0.1.46.0 */
     InterlockedExchange(&ctx->IsrAllOnes, 0);
@@ -4484,6 +4604,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     ctx->TrapSeen = 0;
 
     BcmClearReceipts(Device);
+    BcmReceiptsStart(Device, ctx);            /* D16: after the clear, before any steady write */
     BcmFwTrapPrevReceipts(Device);            /* 0.1.55.0: the record of a trap-restart */
     BcmWriteReceipt(Device, L"ProbeVersion", ctx->ClientVersion);
     BcmWriteReceipt(Device, L"ChipTableVersion", BCM_CHIP_TABLE_VERSION);

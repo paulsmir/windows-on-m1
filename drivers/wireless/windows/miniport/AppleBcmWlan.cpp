@@ -3351,6 +3351,12 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
         InterlockedCompareExchange(&w->LinkQPending, 1, 0) == 0)
         WlanQueueWork(device, WLAN_WORK_LINKQ, 0, NULL);
     WlanWriteCounters(device);
+    if (WlanReadVar(device, L"ReceiptNow", 1) == 1) {
+        /* D16: the bench's on-demand read: every cached receipt, then ReceiptGen + 1 (a read of
+         * the device key does not dirty the hive; only this publish writes) */
+        BcmBusPublishReceipts(device);
+        BcmWriteReceipt(device, L"ReceiptNow", 0);
+    }
     if (!InterlockedCompareExchange(&w->LiveStop, 0, 0))
         (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000));
 }
@@ -3375,6 +3381,7 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
         }
     }
     WlanWriteCounters(Device);
+    BcmBusReceiptsSteady(Device, TRUE);      /* D16: the start receipts are on disk; on demand from here */
     BcmBusMarker(BcmBusGetContext(Device), BCM_MK_D0ENTRY);             /* 0.1.50.0 */
     if (WlanGetContext(Device)->Live) {
         InterlockedExchange(&WlanGetContext(Device)->LiveTicks, 0);
@@ -3406,6 +3413,7 @@ NTSTATUS WlanEvtD0ExitPreInterruptsDisabled(_In_ WDFDEVICE Device, _In_ WDF_POWE
     BcmBusMarker(bus, BCM_MK_PREDISABLE_IN);  /* 0.1.50.0: first action */
     BcmBusMarker(bus, (UCHAR)(0x40u | (TargetState & 0xfu)));   /* 0.1.50.0: target state (value not logged: count only) */
     WlanStopClientReaders(w);
+    BcmBusReceiptsSteady(Device, FALSE);     /* D16: publish; the stop receipts go to the registry */
     bus->StopD3Final = TargetState == WdfPowerDeviceD3Final ? 1u : 0u;   /* 0.1.48.0: for the stop plan */
     BcmBusStopReaders(Device, bus);
     BcmWriteReceipt(Device, L"WlanD0ExitTarget", (ULONG)TargetState);
@@ -3436,6 +3444,7 @@ NTSTATUS WlanEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Transla
     PBCM_BUS bus = BcmBusGetContext(Device);
     KIRQL irql;
     WlanStopClientReaders(w);                /* no tick or task reads the bus below */
+    BcmBusReceiptsSteady(Device, FALSE);     /* D16: (already done when D0Exit ran) */
     bus->ScanHook = NULL;
     bus->ScanHookCtx = NULL;
     bus->EventHook = NULL;
