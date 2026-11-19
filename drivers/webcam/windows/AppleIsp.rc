@@ -27,8 +27,9 @@
  *      scrub, receipts without identifiers, safe build default,
  * 11 = privacy round 2 R1-R8: core device policy (fault consequence in every
  *      teardown, resume condition), receipts by class, scrub after the DART
- *      invalidation, every region zeroed, PinSetDataFormat under StateLock. */
-#define AISP_MINOR 11
+ *      invalidation, every region zeroed, PinSetDataFormat under StateLock,
+ * 12 = 11 + the pin's own video intersect handler (S2/S3 format negotiation). */
+#define AISP_MINOR 12
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO

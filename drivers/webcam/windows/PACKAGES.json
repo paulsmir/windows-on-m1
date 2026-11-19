@@ -306,6 +306,17 @@
    "status": "candidate",
    "note": "round-2 candidate (cannot start the sensor channel)",
    "start_capable": false
+  },
+  {
+   "version": "0.11.2.1",
+   "commit": "fa001081d826cb86f4ee65ff2ee72b6480498091",
+   "source_hash": "22ba54bd8a9d056175e851d46e4b6b4fe48678b4f1d9e8e86f3d5737fee0acdd",
+   "artifact": ".local/experiments/webcam-pkg-v11-fa001081/stage2-diag-STARTCAPABLE",
+   "sys_sha256": "149174fae65acb92b8182a347ad9360fec9f78d6655222850972eb8511027e02",
+   "status": "blocked",
+   "note": "S2: first CH_START; start-capable (built with -NoStart 0)",
+   "start_capable": true,
+   "bench": "blocked until the third review passes and the architect says go"
   }
  ]
 }

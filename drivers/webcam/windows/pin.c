@@ -192,6 +192,47 @@ static NTSTATUS PinProcess(PKSPIN Pin)
     return STATUS_SUCCESS;
 }
 
+/* Format negotiation (ks.h PFNKSINTERSECTHANDLEREX).  KS has already matched
+ * major type, subtype and specifier of the caller's range against one of our
+ * descriptor ranges (MatchingDataRange).  The result is the one format that
+ * range describes: KSDATAFORMAT + KS_VIDEOINFOHEADER from our own range.  A
+ * zero-sized buffer is a size query (STATUS_BUFFER_OVERFLOW).  A caller range
+ * that names another frame size does not match.  Device state is not read. */
+static NTSTATUS PinIntersect(PVOID Context, PIRP Irp, PKSP_PIN Pin, PKSDATARANGE DataRange,
+                             PKSDATARANGE MatchingDataRange, ULONG DataBufferSize, PVOID Data, PULONG DataSize)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(Pin);
+    const GUID vinfo = {STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO};
+    if (MatchingDataRange->FormatSize < sizeof(KS_DATARANGE_VIDEO) ||
+        !IsEqualGUID(&MatchingDataRange->Specifier, &vinfo))
+        return STATUS_NO_MATCH;
+    const KS_DATARANGE_VIDEO *ours = (const KS_DATARANGE_VIDEO *)MatchingDataRange;
+    if (DataRange->FormatSize >= sizeof(KS_DATARANGE_VIDEO)) {
+        const KS_DATARANGE_VIDEO *theirs = (const KS_DATARANGE_VIDEO *)DataRange;
+        LONG h = theirs->VideoInfoHeader.bmiHeader.biHeight;
+        if (theirs->VideoInfoHeader.bmiHeader.biWidth != ours->VideoInfoHeader.bmiHeader.biWidth ||
+            (h != ours->VideoInfoHeader.bmiHeader.biHeight && -h != ours->VideoInfoHeader.bmiHeader.biHeight))
+            return STATUS_NO_MATCH;
+    }
+    const ULONG size = (ULONG)(sizeof(KSDATAFORMAT) + KS_SIZE_VIDEOHEADER(&ours->VideoInfoHeader));
+    if (DataBufferSize == 0) {
+        *DataSize = size;
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (DataBufferSize < size)
+        return STATUS_BUFFER_TOO_SMALL;
+    KS_DATAFORMAT_VIDEOINFOHEADER *f = Data;
+    RtlZeroMemory(f, size);
+    RtlCopyMemory(&f->DataFormat, &ours->DataRange, sizeof(KSDATAFORMAT));
+    f->DataFormat.FormatSize = size;
+    f->DataFormat.SampleSize = ours->VideoInfoHeader.bmiHeader.biSizeImage;
+    RtlCopyMemory(&f->VideoInfoHeader, &ours->VideoInfoHeader, KS_SIZE_VIDEOHEADER(&ours->VideoInfoHeader));
+    *DataSize = size;
+    return STATUS_SUCCESS;
+}
+
 static const KSPIN_DISPATCH CaptureDispatch = {
     .Create = PinCreate,
     .Close = PinClose,
@@ -256,6 +297,7 @@ NTSTATUS AispCreateFilter(PAISP_DEVICE Dev)
     Dev->PinDesc.InstancesPossible = 1;
     Dev->PinDesc.InstancesNecessary = 1;
     Dev->PinDesc.AllocatorFraming = &Dev->Framing;
+    Dev->PinDesc.IntersectHandler = PinIntersect;
 
     RtlZeroMemory(&Dev->FilterDesc, sizeof(Dev->FilterDesc));
     Dev->FilterDesc.Version = KSFILTER_DESCRIPTOR_VERSION;
