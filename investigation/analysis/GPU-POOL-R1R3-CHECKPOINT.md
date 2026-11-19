@@ -90,6 +90,18 @@ other than 0 and 1 do nothing and are left in the key. For the bench: the switch
 consumed by the first pool start of that boot; after a device restart the poll is off again (the checkpoint
 uses no device restart).
 
+Build result (2026-11-18/19): package 30.0.2742.0 = 3d5079620 built WITHOUT /Z7
+(`.local/experiments/AGX-R1R3V2-3d5079620-signed`, SHA256SUMS 8/8). The /Z7 build failed the section-identity
+gate (`AGX-R1R3V2-3d5079620-z7-rejected`: .text 4311184 vs 4316024 bytes, every section and the import/export
+tables differ), so the flag changes code generation and stays out: commit 061aaee01 is reverted on the branch
+(1128b9030), so the branch source again equals what was built. Line information for the Mesa objects needs
+another route (a separate diagnostic build, never the shipped one).
+Kit for the checkpoint: `.local/experiments/NEXT-GPU-QUEUE/R1R3V2-CHK/` (SHA256SUMS f6b39fc60314e845).
+Constraints the kit found: the traced lever-1 rider needs Wom1JobDiagnostics, which is read only at device start
+(no restart allowed in this run) - skipped by default; the 4000 MB memory gate was never reached with package
+2726 (plateau about 3.8 GB) - see the open decision; GravityMark prints only "device removed", so A2's reason is
+read from `measure-d3d12-execute hr=` in the UMD log.
+
 Checkpoint for this build (approved): `Wom1PoolRefuseDrillPoll=1` set before the boot; arms armed at run time on
 the 4096 MiB instance with `Wom1PoolRefuseDrillPid` = GravityMark and a `Wom1PoolRefuseDrillSkip` count so the
 refusal lands on a mid-run replay creation; A2 additionally once at process start (the F2 shape), where the
