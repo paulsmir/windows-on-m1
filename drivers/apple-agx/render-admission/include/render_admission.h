@@ -957,6 +957,8 @@ typedef struct _ADMISSION_CONTEXT {
    * once-only confirmation at the first non-system CreateDevice. */
   volatile LONG PoolRestartConfirmed;
   ULONG PoolRestartState; /* 0 absent, 1 valid, 2 corrupt, 3 write failed */
+  /* F1: this start wrote the record (any size, 0 included). */
+  ULONG PoolRestartWritten;
   ULONGLONG PoolRestartShare, PoolRestartPrevious, PoolRestartBase;
   /* RC13: boot-only opt-in; GPU-only General may spill to system backing. */
   BOOLEAN SysmemSpill;

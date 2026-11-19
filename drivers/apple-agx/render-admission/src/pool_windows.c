@@ -2306,16 +2306,21 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolRestartConfirm(
   ADMISSION_POOL_RESTART_RECORD before, after;
   ULONG state;
   NTSTATUS status;
-  if (Context == NULL || Context->PoolBytes == 0ULL ||
+  unsigned long long own = 0ULL;
+  /* F1: an instance whose start wrote the record confirms its own size,
+   * 0 (no segment 3) included. */
+  if (Context == NULL ||
+      !AdmissionPoolRestartConfirmBytes(Context->PoolRestartWritten != 0u,
+                                        Context->PoolBytes, &own) ||
       KeGetCurrentIrql() != PASSIVE_LEVEL ||
       InterlockedCompareExchange(&Context->PoolRestartConfirmed, 1, 0) != 0)
     return;
   state = AdmissionPoolRestartRead(Context, &before);
   after = before;
   if (state != 1u) return; /* the start write failed or the record is gone */
-  AdmissionPoolRestartOnConfirm(&after, Context->PoolBytes);
+  AdmissionPoolRestartOnConfirm(&after, own);
   status = AdmissionPoolRestartWrite(Context, &after);
-  AdmissionPoolRestartReceipt(Context, &before, &after, Context->PoolBytes,
+  AdmissionPoolRestartReceipt(Context, &before, &after, own,
                               status, KeQueryPerformanceCounter(NULL).QuadPart);
 }
 
@@ -2353,12 +2358,21 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   Context->PoolRestartState = restartState;
   Context->PoolRestartShare = share;
   Context->PoolRestartBase = bytes;
-  Context->PoolRestartPrevious = AdmissionPoolRestartPrevious(
-      restartState == 0u ? NULL : &restartBefore, restartState == 1u, share,
-      bytes);
   Context->PoolRestartConfirmed = 0;
-  bytes = AdmissionPoolDemandRestartBytes(bytes, share,
-                                          Context->PoolRestartPrevious);
+  Context->PoolRestartWritten = 0u;
+  /* F1: the record describes THIS instance whatever it starts with, 0 bytes
+   * (no segment 3) and a later failure of this start included, so it is
+   * written before any return below and before StartDevice returns, i.e.
+   * before the QUERYSEGMENT4 answer VidMm budgets. A failed write is
+   * today's behaviour for the next start (absent record) and is recorded. */
+  restartAfter = restartBefore;
+  bytes = AdmissionPoolRestartStart(&restartAfter, restartState, share, bytes,
+                                    &Context->PoolRestartPrevious);
+  restartWrite = AdmissionPoolRestartWrite(Context, &restartAfter);
+  if (!NT_SUCCESS(restartWrite)) Context->PoolRestartState = 3u;
+  else Context->PoolRestartWritten = 1u;
+  AdmissionPoolRestartReceipt(Context, &restartBefore, &restartAfter, bytes,
+                              restartWrite, 0);
   if (bytes < baseBytes) baseBytes = bytes;
   count = bytes / ADMISSION_POOL_DEMAND_GRANULE;
   if (bytes == 0ULL) {
@@ -2445,16 +2459,6 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   Window->Status = ADMISSION_POOL_WINDOW_DEMAND;
   Window->RequestedBytes = bytes;
   Window->ObtainedBytes = 0ULL;
-  /* KMD-D1: raise UnconfirmedMax before StartDevice returns, i.e. before the
-   * QUERYSEGMENT4 answer VidMm budgets. A failed write is today's behaviour
-   * for the next start (absent record) and is recorded. */
-  restartAfter = restartBefore;
-  AdmissionPoolRestartOnStart(&restartAfter, restartState, share,
-                              Context->PoolRestartBase, bytes);
-  restartWrite = AdmissionPoolRestartWrite(Context, &restartAfter);
-  if (!NT_SUCCESS(restartWrite)) Context->PoolRestartState = 3u;
-  AdmissionPoolRestartReceipt(Context, &restartBefore, &restartAfter, bytes,
-                              restartWrite, 0);
   return TRUE;
 }
 

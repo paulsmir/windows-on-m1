@@ -444,6 +444,25 @@ void AdmissionPoolRestartOnStart(ADMISSION_POOL_RESTART_RECORD *Record,
 /* The first non-system CreateDevice of the instance that started with Own. */
 void AdmissionPoolRestartOnConfirm(ADMISSION_POOL_RESTART_RECORD *Record,
                                    unsigned long long Own);
+/* F1: one instance start. Sizes segment 3 from the record as read (State,
+ * BaseBytes = the size before the restart rule) and turns *Record into the
+ * record THIS start writes, whatever the size: an instance that starts
+ * without segment 3 (0) is recorded too, so its confirmation (Own 0) lets the
+ * next restart size against 0 instead of an older instance. Returns the
+ * chosen bytes (0 = no segment 3); *PreviousBytes receives the size sized
+ * against. */
+unsigned long long AdmissionPoolRestartStart(
+    ADMISSION_POOL_RESTART_RECORD *Record, unsigned int State,
+    unsigned long long ShareBytes, unsigned long long BaseBytes,
+    unsigned long long *PreviousBytes);
+/* F1: whether an instance confirms its record at the first non-system
+ * CreateDevice, and with which size (*Own). StartWritten: this instance's
+ * start wrote the record. An instance that wrote it confirms with PoolBytes,
+ * 0 (no segment 3) included; otherwise only a non-empty pool confirms (the
+ * fixed-pool path, unchanged). */
+int AdmissionPoolRestartConfirmBytes(int StartWritten,
+                                     unsigned long long PoolBytes,
+                                     unsigned long long *Own);
 
 /* Granules and CandidateList hold Count zeroed entries each. */
 int AdmissionPoolDemandInit(ADMISSION_POOL_DEMAND *Pool,

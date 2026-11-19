@@ -40,6 +40,32 @@ class RenderPoolDemandTest(unittest.TestCase):
         page = int(re.search(r"HV_AGX_GPUVA_V5_PAGE UINT64_C\((0x[0-9a-fA-F]+)\)", broker).group(1), 16)
         self.assertEqual(kmd, backings * page)
 
+    def test_restart_record_written_for_every_instance_size(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        F1: the KMD start must write the restart record (via
+        AdmissionPoolRestartStart) before the 0-byte return, and the
+        confirmation must go through AdmissionPoolRestartConfirmBytes, so a
+        start without segment 3 is recorded and confirmed as 0.
+        """
+        source = (RENDER / "src" / "pool_windows.c").read_text()
+        start = source.index("static BOOLEAN AdmissionPoolDemandStart(")
+        end = source.index("\n}\n", start)
+        body = source[start:end]
+        decide = body.index("AdmissionPoolRestartStart(&restartAfter")
+        write = body.index("AdmissionPoolRestartWrite(Context, &restartAfter)")
+        zero = body.index("if (bytes == 0ULL)")
+        self.assertLess(decide, write)
+        self.assertLess(write, zero)
+        self.assertEqual(body.count("AdmissionPoolRestartWrite("), 1)
+        self.assertNotIn("AdmissionPoolDemandRestartBytes(", body)
+        start = source.index("VOID AdmissionMemoryPoolRestartConfirm(")
+        end = source.index("\n}\n", start)
+        confirm = source[start:end]
+        self.assertIn("AdmissionPoolRestartConfirmBytes(", confirm)
+        self.assertNotIn("Context->PoolBytes == 0ULL", confirm)
+        self.assertIn("AdmissionPoolRestartOnConfirm(&after, own)", confirm)
+
     def test_render_project_compiles_the_pool(self):
         project = (RENDER / "AppleAgxRenderAdmission.vcxproj").read_text()
         self.assertIn(r"src\render_pool_demand.c", project)

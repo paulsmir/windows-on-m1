@@ -577,3 +577,27 @@ void AdmissionPoolRestartOnConfirm(ADMISSION_POOL_RESTART_RECORD *Record,
   Record->UnconfirmedMaxBytes = 0u;
   Record->UnconfirmedStarts = 0u;
 }
+
+unsigned long long AdmissionPoolRestartStart(
+    ADMISSION_POOL_RESTART_RECORD *Record, unsigned int State,
+    unsigned long long ShareBytes, unsigned long long BaseBytes,
+    unsigned long long *PreviousBytes) {
+  unsigned long long previous = AdmissionPoolRestartPrevious(
+      State == ADMISSION_POOL_RESTART_ABSENT ? 0 : Record,
+      State == ADMISSION_POOL_RESTART_VALID, ShareBytes, BaseBytes);
+  unsigned long long chosen =
+      AdmissionPoolDemandRestartBytes(BaseBytes, ShareBytes, previous);
+  if (PreviousBytes != 0) *PreviousBytes = previous;
+  /* A 0-byte instance is recorded too (F1): Chosen 0 raises nothing, so an
+   * unconfirmed 0 keeps the older budget as Previous until it confirms. */
+  AdmissionPoolRestartOnStart(Record, State, ShareBytes, BaseBytes, chosen);
+  return chosen;
+}
+
+int AdmissionPoolRestartConfirmBytes(int StartWritten,
+                                     unsigned long long PoolBytes,
+                                     unsigned long long *Own) {
+  if (Own == 0 || (!StartWritten && PoolBytes == 0u)) return 0;
+  *Own = PoolBytes;
+  return 1;
+}

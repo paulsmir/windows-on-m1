@@ -649,6 +649,76 @@ static void test_restart_record_state_machine(void)
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * F1 latent trap: an instance that starts WITHOUT segment 3 (0 bytes) must
+ * still describe itself in the restart record, and confirm 0, so the next
+ * restart of the boot sizes against 0 (-> the base) instead of the older
+ * instance. Before the fix the start returned before the record was written
+ * and the confirmation skipped PoolBytes 0: the next restart sized against a
+ * stale instance (896 after a 4096 one at the bench share; 0 for ever when
+ * the rule itself had produced the 0). The 4096/896 alternation is kept. */
+static unsigned long long restart_instance(ADMISSION_POOL_RESTART_RECORD *rec,
+                                           unsigned *state,
+                                           unsigned long long share,
+                                           unsigned long long base)
+{
+    unsigned long long previous = ~0ULL, chosen, own = ~0ULL;
+    chosen = AdmissionPoolRestartStart(rec, *state, share, base, &previous);
+    assert(previous != ~0ULL);
+    *state = ADMISSION_POOL_RESTART_VALID; /* the start wrote the record */
+    if (AdmissionPoolRestartConfirmBytes(1, chosen, &own)) {
+        assert(own == chosen);
+        AdmissionPoolRestartOnConfirm(rec, own);
+    }
+    return chosen;
+}
+
+static void test_restart_zero_instance_is_recorded(void)
+{
+    const unsigned long long MiB = 1ULL << 20;
+    const unsigned long long share = 0x1397bd400ULL; /* 5015.74 MiB, EXP2733 */
+    const unsigned long long base = 4096 * MiB;
+    ADMISSION_POOL_RESTART_RECORD rec;
+    unsigned state = ADMISSION_POOL_RESTART_ABSENT;
+    unsigned long long own = 7;
+    /* Normal alternation is unchanged. */
+    memset(&rec, 0, sizeof(rec));
+    assert(restart_instance(&rec, &state, share, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, share, base) == 896 * MiB);
+    assert(restart_instance(&rec, &state, share, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, share, base) == 896 * MiB);
+    /* A forced 0-byte instance after a 4096 one (base 0 for that start). */
+    memset(&rec, 0, sizeof(rec));
+    state = ADMISSION_POOL_RESTART_ABSENT;
+    assert(restart_instance(&rec, &state, share, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, share, 0) == 0);
+    assert(rec.Instances == 2);
+    assert(restart_instance(&rec, &state, share, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, share, base) == 896 * MiB);
+    /* The rule's own 0 (share too small for a second instance) is not
+     * sticky: 4096 -> 0 -> 4096 -> 0. */
+    memset(&rec, 0, sizeof(rec));
+    state = ADMISSION_POOL_RESTART_ABSENT;
+    assert(restart_instance(&rec, &state, 4300 * MiB, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, 4300 * MiB, base) == 0);
+    assert(restart_instance(&rec, &state, 4300 * MiB, base) == 4096 * MiB);
+    assert(restart_instance(&rec, &state, 4300 * MiB, base) == 0);
+    /* Unconfirmed 0-byte instance: the older budget stays the floor. */
+    memset(&rec, 0, sizeof(rec));
+    state = ADMISSION_POOL_RESTART_ABSENT;
+    assert(restart_instance(&rec, &state, share, base) == 4096 * MiB);
+    assert(AdmissionPoolRestartStart(&rec, state, share, 0, 0) == 0);
+    assert(AdmissionPoolRestartPrevious(&rec, 1, share, base) == 4096 * MiB);
+    /* Confirmation: a start that wrote the record confirms its size, 0
+     * included; the fixed-pool path (no record written) only a pool. */
+    assert(AdmissionPoolRestartConfirmBytes(1, 0, &own) == 1 && own == 0);
+    assert(AdmissionPoolRestartConfirmBytes(1, base, &own) == 1 && own == base);
+    own = 7;
+    assert(AdmissionPoolRestartConfirmBytes(0, 0, &own) == 0 && own == 7);
+    assert(AdmissionPoolRestartConfirmBytes(0, base, &own) == 1 && own == base);
+    assert(AdmissionPoolRestartConfirmBytes(1, base, 0) == 0);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
  * R1 measurement (read-only): how long LowMemoryCondition stays set around
  * floor refusals. A span opens at the first refusal that sampled the event
  * set and closes at the first later sample that saw it clear; a set sample
@@ -1058,5 +1128,6 @@ int main(void)
     test_graphics_policy();
     test_restart_segment_rule();
     test_restart_record_state_machine();
+    test_restart_zero_instance_is_recorded();
     return 0;
 }
