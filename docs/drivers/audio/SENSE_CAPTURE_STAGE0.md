@@ -6,6 +6,36 @@ Purpose:
 
 This is stage 0 only: design, no code. Stage 1 starts after the architect's review.
 
+## 0. Correction (stage 1, item 1, 2026-11-19)
+
+Rows of the first version of this note (dd1563058) were wrong.
+- Linux mca.c defines `USE_RXB_FOR_CAPTURE`, so every capture FE uses:
+  - the **RXB** SERDES (+0x400), not RXA (+0x200);
+  - DMA adapter **B** (`REG_DMA_ADAPTER_B(cl)` = 0x8000 x cl + 0x4000), not A;
+  - the dma-name `rx%db`, which is ADMAC channel 4 x cluster + 3.
+- Our headset capture already does this:
+  - `AA_MCA_RX_OFF` = RXB;
+  - `AaMcaPlanRxConfigure` writes the adapter at c x 0x8000 + 0x4000;
+  - J313 capture channel 3 = rx0b.
+
+The sense route is therefore:
+
+| Item | Corrected value |
+|---|---|
+| RX SERDES | cluster 2 **RXB +0x400..+0x414** |
+| DMA adapter | **B(2) = switch + 0x14000** (0x238314000) |
+| ADMAC channel | **11 (rx2b)** |
+| DART | one IOVA slot per sense chunk, as for every other direction: **0x280000 and 0x2c0000** (slots 6 and 7 after the speaker's 4 and 5) |
+
+Unchanged: SYNCGEN, RX_SERDES_PORT 0x3, the slot masks and RX SRAM block 1.
+
+The Linux consumer FE (mca_be_startup / mca_be_prepare return early for a non-provider FE) writes **no port register** for the sense route.
+
+Pass-through:
+- Every one of these addresses lies in the /arm-io ranges that both launch profiles map as hardware.
+- Every one lies in the MUAUDSPK001 _CRS ranges 0-2.
+- No m1n1 or Mu change is needed. Evidence with file:line is in the stage-1 report.
+
 Sources:
 - Asahi `arch/arm64/boot/dts/apple/t8103-j313.dts` and `t8103.dtsi`;
 - `sound/soc/apple/mca.c` and `macaudio.c`;
@@ -25,9 +55,9 @@ Sources:
 | Sense TDM (FE side) | `macaudio_fe_init`: `set_tdm_slot(cpu, 0, 0xffff, 16, 16)` | 16 slots x 16 bits on the speaker link's BCLK/FSYNC (256 fs) |
 | Amp sense slots | DT `ti,imon-slot-no` / `ti,vmon-slot-no` | left I 0 / V 2, right I 4 / V 6 (16-bit slots); speakersafetyd channels 0..3 = L I, L V, R I, R V |
 | Sense consumer clocks | mca.c `mca_fe_prepare` (consumer): `SYNCGEN_MCLK_SEL = port + 7` with port = the first BE port | 7 (port 0), then SYNCGEN_EN |
-| RX SERDES (cluster 2 +0x200) | `mca_configure_serdes(..., is_tx = false)` | CONF: NCHANS 15, WIDTH 16, SYNC_SEL 3, UNK1 \| UNK2 \| NO_DATA_FEEDBACK; BITSTART 1 (I2S); BCLK_POL clear (IB); SLOTMASK +0x10 = 0xffffffff, +0x14 = ~0x000f (4 channels); RX_SERDES_PORT = 0x3 (ports 0 and 1) |
-| DMA adapter | `REG_DMA_ADAPTER_A(2)` = switch + 0x10000 | NCHANS 4, pad = 32 - 16 = 16 |
-| ADMAC channel | t8103.dtsi `dma-names` rule 4 x cluster + 1 = `rx2a` | **channel 9** |
+| RX SERDES (cluster 2 +0x200; **corrected: RXB +0x400**, section 0) | `mca_configure_serdes(..., is_tx = false)` | CONF: NCHANS 15, WIDTH 16, SYNC_SEL 3, UNK1 \| UNK2 \| NO_DATA_FEEDBACK; BITSTART 1 (I2S); BCLK_POL clear (IB); SLOTMASK +0x10 = 0xffffffff, +0x14 = ~0x000f (4 channels); RX_SERDES_PORT = 0x3 (ports 0 and 1) |
+| DMA adapter | `REG_DMA_ADAPTER_A(2)` = switch + 0x10000 (**corrected: B(2) = switch + 0x14000**, section 0) | NCHANS 4, pad = 32 - 16 = 16 |
+| ADMAC channel | t8103.dtsi `dma-names` rule 4 x cluster + 1 = `rx2a` (**corrected: + 3 = `rx2b`**, section 0) | channel 9 (**corrected: 11**) |
 
 **Correction to the request's premise.** The headphone link's FE is cluster 0, in Linux and in our plan (`headphone.fe_cluster` 0, `be_port` 2). What sits in block 2 (0x238408000) is the **headphone BE port 2's port registers** at +0x600..+0x608: PORT_ENABLES, CLOCK_SEL, DATA_SEL. Port registers live in the block of the same index. That is why the receipts show 0x238408600-0x238408608.
 
