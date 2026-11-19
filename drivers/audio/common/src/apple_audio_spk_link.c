@@ -45,6 +45,7 @@ int AaMachineSpeakerLink(const struct aa_machine *m, uint32_t sample_rate, const
     out->nclusters = m->soc->mca_nclusters;
     out->forbidden_port_mask = m->headphone.present ? m->headphone.be_port_mask : 0;
     out->max_bclk_hz = sp->max_bclk_hz;
+    out->write_full = 1; /* EXP2770 candidate a: no kept bits in cluster 1, its ports, the adapter */
     return AaMcaLinkValid(out) ? 0 : -1;
 }
 

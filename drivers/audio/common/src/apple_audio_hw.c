@@ -195,6 +195,14 @@ static uint32_t AaWidthBits(uint32_t slot_width)
     }
 }
 
+/* The TX SERDES CONF word of a link: slots, width, SYNC_SEL `sync`, UNK1..3 (mca_configure_serdes), every other
+ * bit 0 (BCLK_POL off for IB_IF, LSB_FIRST and NO_DATA_FEEDBACK as Linux leaves them after its reset). */
+static uint32_t AaTxConf(const struct aa_link_config *link, uint32_t sync)
+{
+    return (uint32_t)(link->slots - 1u) | AaWidthBits(link->slot_width) | (sync << AA_MCA_CONF_SYNC_SEL_SHIFT) |
+           AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 | AA_MCA_CONF_UNK3;
+}
+
 int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan)
 {
     uint32_t c, p, ports, conf, conf_mask, adapter, pad, nch;
@@ -209,8 +217,9 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     c = link->fe_cluster;
     ports = AaMcaLinkPorts(link);
 
-    /* FE set_fmt: I2S + IB_IF -> no BCLK_POL, bit start 1 (TX and RX). */
-    r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
+    /* FE set_fmt: I2S + IB_IF -> no BCLK_POL, bit start 1 (TX and RX).  write_full: TX CONF is written whole below. */
+    if (!link->write_full)
+        r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
     r |= CL_M(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
     r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_BITSTART, 1);
     r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_BITSTART, 1);
@@ -221,9 +230,15 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
         if (!(ports & (1u << p)))
             continue;
         r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 1u << (c * 2u));
-        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, AA_MCA_PORT_ENABLES_TX_DATA);
+        if (link->write_full)
+            r |= CL_W(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA);
+        else
+            r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, AA_MCA_PORT_ENABLES_TX_DATA);
         r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, (c + 1u) << 8);
-        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
+        if (link->write_full)
+            r |= CL_W(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA | AA_MCA_PORT_ENABLES_CLOCKS);
+        else
+            r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, AA_MCA_PORT_ENABLES_CLOCKS);
     }
 
     /* FE hw_params: SERDES format, slot masks, DMA adapter, frame sync, NCO rate. */
@@ -232,7 +247,10 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     conf = (uint32_t)(link->slots - 1u) | AaWidthBits(link->slot_width) |
            ((c + 1u) << AA_MCA_CONF_SYNC_SEL_SHIFT) | AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 |
            AA_MCA_CONF_UNK3;
-    r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, conf_mask, conf);
+    if (link->write_full)
+        r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, AaTxConf(link, c + 1u));
+    else
+        r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, conf_mask, conf);
     r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_SLOTMASK + 0x0u, 0xffffffffu);
     r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_SLOTMASK + 0x4u,
               ~AaCropMask(link->slot_mask, link->channels));
@@ -276,8 +294,13 @@ int AaMcaPlanClocksOn(const struct aa_link_config *link, struct aa_plan *plan)
     c = link->fe_cluster;
     r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, AA_NCO_CTRL_ENABLE);
     r |= CL_W(c, AA_MCA_REG_SYNCGEN_MCLK_SEL, c + 1u);
-    r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, AA_MCA_SYNCGEN_EN);
-    r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, AA_MCA_STATUS_MCLK_EN);
+    if (link->write_full) {
+        r |= CL_W(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN);
+        r |= CL_W(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN);
+    } else {
+        r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, AA_MCA_SYNCGEN_EN);
+        r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, AA_MCA_STATUS_MCLK_EN);
+    }
     return r ? -1 : 0;
 }
 
@@ -294,6 +317,18 @@ int AaMcaPlanTxArm(const struct aa_link_config *link, struct aa_plan *plan)
     c = link->fe_cluster;
     conf = AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF;
     st = AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS;
+    if (link->write_full) {
+        /* mca_fe_early_trigger with whole words: SYNC_SEL 0 -> 7, SERDES reset, 0 -> cluster + 1 */
+        r |= CL_W(c, conf, AaTxConf(link, 0));
+        r |= CL_W(c, conf, AaTxConf(link, 7u));
+        r |= CL_W(c, st, AA_MCA_SERDES_RST);
+        r |= DELAY(50);
+        r |= CL_X(c, st, AA_MCA_SERDES_RST);
+        r |= CL_W(c, conf, AaTxConf(link, 0));
+        r |= CL_W(c, conf, AaTxConf(link, c + 1u));
+        r |= DELAY(100);
+        return r ? -1 : 0;
+    }
     r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, 0);
     r |= CL_M(c, conf, AA_MCA_CONF_SYNC_SEL_MASK, 7u << AA_MCA_CONF_SYNC_SEL_SHIFT);
     r |= CL_M(c, st, AA_MCA_SERDES_EN | AA_MCA_SERDES_RST, AA_MCA_SERDES_RST);
@@ -312,6 +347,8 @@ int AaMcaPlanTxRun(const struct aa_link_config *link, struct aa_plan *plan)
     plan->count = 0;
     if (!AaTxAllowed(link))
         return -1;
+    if (link->write_full)
+        return CL_W(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS, AA_MCA_SERDES_EN);
     return CL_M(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS,
                 AA_MCA_SERDES_EN | AA_MCA_SERDES_RST, AA_MCA_SERDES_EN);
 }
@@ -323,6 +360,8 @@ int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan)
     plan->count = 0;
     if (!AaTxAllowed(link))
         return -1;
+    if (link->write_full)
+        return CL_W(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS, 0);
     return CL_M(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS, AA_MCA_SERDES_EN, 0);
 }
 
@@ -339,16 +378,27 @@ int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
     c = link->fe_cluster;
     ports = AaMcaLinkPorts(link);
     /* FE clocks off first (codec has been muted before this plan runs). */
-    r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
-    r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, 0);
+    if (link->write_full) {
+        r |= CL_W(c, AA_MCA_REG_SYNCGEN_STATUS, 0);
+        r |= CL_W(c, AA_MCA_REG_STATUS, 0);
+    } else {
+        r |= CL_M(c, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
+        r |= CL_M(c, AA_MCA_REG_STATUS, AA_MCA_STATUS_MCLK_EN, 0);
+    }
     r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, 0);
     /* BE shutdown of every port: data, then port clocks. */
     for (p = 0; p < link->nclusters; p++) {
         if (!(ports & (1u << p)))
             continue;
-        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, 0);
+        if (link->write_full)
+            r |= CL_W(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS);
+        else
+            r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_TX_DATA, 0);
         r |= CL_W(p, AA_MCA_REG_PORT_DATA_SEL, 0);
-        r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, 0);
+        if (link->write_full)
+            r |= CL_W(p, AA_MCA_REG_PORT_ENABLES, 0);
+        else
+            r |= CL_M(p, AA_MCA_REG_PORT_ENABLES, AA_MCA_PORT_ENABLES_CLOCKS, 0);
         r |= CL_W(p, AA_MCA_REG_PORT_CLOCK_SEL, 0);
     }
     return r ? -1 : 0;

@@ -209,18 +209,19 @@ static void TestSpeakerTxPlans(void)
         op = Find(&plan, AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_DATA_SEL, 0);
         CHECK(op && op->kind == AA_OP_WRITE && op->value == 0x4u);
         op = Find(&plan, AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES, 0);
-        CHECK(op && op->mask == AA_MCA_PORT_ENABLES_TX_DATA && op->value == AA_MCA_PORT_ENABLES_TX_DATA);
+        CHECK(op && op->kind == AA_OP_WRITE && op->value == AA_MCA_PORT_ENABLES_TX_DATA); /* candidate a: whole */
         op = Find(&plan, AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_CLOCK_SEL, 0);
         CHECK(op && op->value == 0x200u);
         op = Find(&plan, AA_BLOCK_MCA_CLUSTER, (uint8_t)p, AA_MCA_REG_PORT_ENABLES, 1);
-        CHECK(op && op->mask == AA_MCA_PORT_ENABLES_CLOCKS && op->value == AA_MCA_PORT_ENABLES_CLOCKS);
+        CHECK(op && op->kind == AA_OP_WRITE && op->value == (AA_MCA_PORT_ENABLES_TX_DATA | AA_MCA_PORT_ENABLES_CLOCKS));
     }
     /* The headphone port is never addressed. */
     CHECK(!Find(&plan, AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_DATA_SEL, 0));
     CHECK(!Find(&plan, AA_BLOCK_MCA_CLUSTER, 2, AA_MCA_REG_PORT_ENABLES, 0));
     /* TX SERDES: 8 slots (7), 32-bit, sync cluster 1 + 1, UNK1..3. */
-    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, 1);
-    CHECK(op && op->kind == AA_OP_MODIFY && op->value == 0x27107u && op->mask == 0x771ffu);
+    CHECK(!Find(&plan, AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, 1)); /* one whole write */
+    op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, 0);
+    CHECK(op && op->kind == AA_OP_WRITE && op->value == 0x27107u && op->mask == 0xffffffffu); /* candidate a */
     /* Slot masks: FE TX mask 0xff (macaudio_fe_init), cropped to 2 channels: slots 0 and 1. */
     op = Find(&plan, AA_BLOCK_MCA_CLUSTER, 1, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_SLOTMASK + 4u, 0);
     CHECK(op && op->value == 0xfffffffcu);
@@ -258,7 +259,7 @@ static void TestSpeakerTxPlans(void)
     CHECK(plan.ops[1].unit == 1u && plan.ops[1].offset == AA_MCA_REG_SYNCGEN_MCLK_SEL && plan.ops[1].value == 2u);
 
     /* Arm / run / stop on the FE cluster only. */
-    CHECK(AaMcaPlanTxArm(&l, &plan) == 0 && plan.count == 8 && plan.ops[6].value == (2u << 16));
+    CHECK(AaMcaPlanTxArm(&l, &plan) == 0 && plan.count == 8 && plan.ops[6].value == 0x27107u);
     for (p = 0; p < plan.count; p++)
         CHECK(plan.ops[p].kind == AA_OP_DELAY_US || plan.ops[p].unit == 1u);
     CHECK(AaMcaPlanTxRun(&l, &plan) == 0 && plan.count == 1 && plan.ops[0].unit == 1u);

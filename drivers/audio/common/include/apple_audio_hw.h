@@ -189,6 +189,11 @@ struct aa_link_config {
                              * Headphones: the one jack port.  Speakers (Asahi macaudio, the DT "Speakers" link:
                              * cpu = mca 0, mca 1): ports 0 and 1, both fed by the one FE (mca_be_startup). */
     uint32_t max_bclk_hz;   /* codec/amp bit-clock ceiling */
+    uint8_t write_full;     /* EXP2770 candidate a: write every cluster / port / switch register of this link in
+                             * full (no MODIFY keeping firmware residue).  Linux starts from a clean block
+                             * (reset_control_reset(ps_audio_p) at probe), which would also reset the headphone
+                             * cluster and the ADMAC; the speaker link sets this, the headphone link (0) keeps its
+                             * hardware-proven plans byte for byte. */
 };
 
 int AaMcaLinkValid(const struct aa_link_config *link);
