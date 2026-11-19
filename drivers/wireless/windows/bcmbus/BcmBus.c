@@ -2071,7 +2071,7 @@ static LONG BcmJoinVersion(_In_ PBCM_BUS Ctx)
 
 NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
                        _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
-                       _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw)
+                       _In_ BOOLEAN Psk, _In_ ULONG Mfp, _In_ ULONG RsnCaps, _Out_ ULONG *Step, _Out_ LONG *Fw)
 {
     UCHAR ie[32], jp[BCM_EXTJOIN1_BASE + 2], fb[BCM_JOIN1_BASE + 2];
     SIZE_T iel = 0, jl, fl;
@@ -2097,7 +2097,7 @@ NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
         goto out;
     }
     if (Psk)
-        iel = bcm_rsn_ie_psk_ccmp(ie, sizeof(ie));
+        iel = bcm_rsn_ie_psk_ccmp_mfp(ie, sizeof(ie), RsnCaps);   /* 0.1.70.3: MFP bits per the plan */
     /* brcmf_cfg80211_connect order */
     st = BcmSetVarBuf(Ctx, "wpaie", iel ? ie : NULL, (ULONG)iel, Fw);
     if (st != STATUS_SUCCESS || *Fw) { *Step = 3; goto out; }
@@ -2107,8 +2107,11 @@ NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(Ssid
     if (st != STATUS_SUCCESS || *Fw) { *Step = 5; goto out; }
     st = BcmSetVarU32(Ctx, "wpa_auth", Psk ? 0x80u : 0u, Fw);               /* WPA2_AUTH_PSK */
     if (st != STATUS_SUCCESS || *Fw) { *Step = 6; goto out; }
-    st = BcmSetVarU32(Ctx, "mfp", 0, Fw);                                   /* MFPCapable 0 */
-    if (st != STATUS_SUCCESS || (*Fw && *Fw != BCM_FW_UNSUPPORTED)) { *Step = 7; goto out; }
+    /* 0.1.70.3 (P3): the PMF plan's value, as brcmf_cfg80211_connect (cfg80211.c:2010), after
+     * wpa_auth; an unsupported iovar is tolerated only when no PMF is wanted */
+    st = BcmSetVarU32(Ctx, "mfp", Mfp, Fw);
+    BcmWriteReceipt(Device, L"WlanMfpSetFw", st == STATUS_SUCCESS ? (ULONG)*Fw : (ULONG)st);
+    if (st != STATUS_SUCCESS || (*Fw && (Mfp || *Fw != BCM_FW_UNSUPPORTED))) { *Step = 7; goto out; }
     st = BcmSetVarU32(Ctx, "sup_wpa", 0, Fw);                               /* host supplicant */
     if (st != STATUS_SUCCESS || (*Fw && *Fw != BCM_FW_UNSUPPORTED)) { *Step = 8; goto out; }
     st = BcmSetVarBuf(Ctx, "join", jp, (ULONG)jl, Fw);

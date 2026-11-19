@@ -81,6 +81,21 @@ void bcm_rsc_split(const uint8_t *rsc, size_t len, uint32_t *hi, uint16_t *lo);
 
 /* RSN IE for WPA2-PSK, group CCMP, pairwise CCMP, capabilities 0 (no MFP).  22 bytes or 0. */
 size_t bcm_rsn_ie_psk_ccmp(uint8_t *out, size_t cap);
+/* 0.1.70.3 (P3 PMF): RSN capabilities bits */
+#define BCM_RSN_CAP_MFPR 0x40u
+#define BCM_RSN_CAP_MFPC 0x80u
+/* the PSK/CCMP RSN IE with RSN capabilities rsn_caps; with MFPC also PMKID count 0 and the
+ * group management cipher 00-0F-AC:6 (BIP-CMAC-128): 28 bytes; rsn_caps 0 = the 22-byte IE of
+ * bcm_rsn_ie_psk_ccmp.  0 when cap is too small. */
+size_t bcm_rsn_ie_psk_ccmp_mfp(uint8_t *out, size_t cap, uint32_t rsn_caps);
+/* the AP's group management cipher: 1 = absent (the default BIP-CMAC-128) or BIP-CMAC-128,
+ * 0 = another suite, -1 = malformed / truncated */
+int bcm_rsn_gmgmt_ok(const uint8_t *ie, size_t len);
+/* PMF plan for one BSS (WIFI-PMF-DESIGN.md): ap_class from bcm_rsn_mfp (2 required, 1 capable,
+ * 0 none, -1 malformed), host = Windows' MFPEnabled.  Returns 0 (fw_mfp = the "mfp" iovar,
+ * rsn_caps = our RSN capabilities) or the refusal 0x12 (the AP requires PMF, Windows did not
+ * enable it). */
+uint32_t bcm_mfp_plan(int ap_class, int host_enabled, uint32_t *fw_mfp, uint32_t *rsn_caps);
 /* MFP of an RSN IE (element id 0x30 included): 0 none, 1 capable (MFPC), 2 required (MFPR),
  * -1 malformed / truncated before the capabilities. */
 int bcm_rsn_mfp(const uint8_t *ie, size_t len);
@@ -136,7 +151,10 @@ size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16
  * Flags as brcmf_cfg80211_add_key (0.1.22.0): `if (!ext_key) key->flags = BRCMF_PRIMARY_KEY`.
  * Pairwise: index 0, flags 0, needs the peer (ext key).  Group: index = key_id (1..3), flags
  * PRIMARY_KEY, no peer.  Key length must be 16.  0 = plan filled, -1 = refuse. */
-int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
+/* 0.1.70.3: algo_ok = the key's cipher fits its type (CCMP for 1 pairwise / 2 group, BIP for
+ * 3 IGTK); IGTK: key id 4 or 5 -> index = id, PRIMARY (brcmf_cfg80211_add_key non-pairwise path,
+ * algo AES_CCM for AES-CMAC); 4 BIGTK is refused */
+int bcm_key_plan(int algo_ok, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
                  uint32_t *index, uint32_t *flags);
 
 /* RX gate (0.1.12.0): associated -> deliver; between link-up and the association result

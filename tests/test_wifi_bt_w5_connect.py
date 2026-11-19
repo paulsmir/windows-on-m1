@@ -34,7 +34,8 @@ class W5Connect(unittest.TestCase):
 
     def test_connect_sequence_brcmfmac_order(self):
         b = body(BUS, "NTSTATUS BcmBusConnect(")
-        order = ['"wpaie"', '"auth", 0', '"wsec"', '"wpa_auth"', '"mfp", 0', '"sup_wpa", 0', '"join"',
+        # 0.1.70.3 (P3): "mfp" takes the PMF plan's value (was 0); the order is unchanged
+        order = ['"wpaie"', '"auth", 0', '"wsec"', '"wpa_auth"', '"mfp", Mfp', '"sup_wpa", 0', '"join"',
                  "26u /* BRCMF_C_SET_SSID */"]
         pos = [b.index(t) for t in order]
         self.assertEqual(pos, sorted(pos))
@@ -56,14 +57,15 @@ class W5Connect(unittest.TestCase):
 
     def test_key_material_paths(self):
         h = MP[MP.index("case WDI_SET_ADD_CIPHER_KEYS:"):MP.index("case WDI_TASK_DISCONNECT: {")]
-        # the CCMP bytes are copied only into the WLAN_KEY entry
-        self.assertEqual(len(re.findall(r"RtlCopyMemory\([^;]*CCMPKey\.pElements", MP)), 1)
-        for m in re.finditer(r"[^\n]*CCMPKey\.pElements[^\n]*", MP):
+        # the key bytes (CCMP, or BIP for the 0.1.70.3 IGTK) are copied only into the WLAN_KEY
+        # entry, through kblob = &e->BIPKey or &e->CCMPKey
+        self.assertEqual(len(re.findall(r"RtlCopyMemory\([^;]*(CCMPKey|BIPKey|kblob)", MP)), 1)
+        for m in re.finditer(r"[^\n]*(CCMPKey|BIPKey)\.pElements[^\n]*", MP):
             line = m.group(0)
-            self.assertTrue("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);" in line or
-                            "RtlSecureZeroMemory(z->CCMPKey.pElements" in line or
-                            "z->CCMPKey.pElements)" in line, line)
-        self.assertIn("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);", h)
+            self.assertTrue("RtlSecureZeroMemory(z->" in line or "z->CCMPKey.pElements)" in line or
+                            "z->BIPKey.pElements)" in line, line)
+        self.assertIn("const WDI_PRIVATE_BYTE_BLOB *kblob = igtk ? &e->BIPKey : &e->CCMPKey;", h)
+        self.assertIn("RtlCopyMemory(d->Key, kblob->pElements, 16);", h)
         self.assertIn("RtlSecureZeroMemory(k, sizeof(*k));", h)
         dk = body(MP, "static VOID WlanDoKeys(")
         self.assertIn("RtlSecureZeroMemory(kb, sizeof(kb));", dk)
@@ -137,7 +139,7 @@ class W5Connect(unittest.TestCase):
     def test_parsed_keys_zeroed_before_cleanup(self):
         h = MP[MP.index("case WDI_SET_ADD_CIPHER_KEYS:"):MP.index("case WDI_TASK_DISCONNECT: {")]
         z = h.index("RtlSecureZeroMemory(z->CCMPKey.pElements, z->CCMPKey.ElementCount);")
-        self.assertLess(h.index("RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);"), z)
+        self.assertLess(h.index("RtlCopyMemory(d->Key, kblob->pElements, 16);"), z)
         self.assertLess(z, h.index("CleanupParsedWdiSetAddCipherKeysToIhv(&params);"))
         for blob in ("GCMPKey", "GCMP_256Key", "BIPKey", "BIP_GMAC_256Key", "WEPKey", "IHVKey"):
             self.assertIn("RtlSecureZeroMemory(z->%s.pElements" % blob, h)
@@ -288,7 +290,7 @@ class W5Connect(unittest.TestCase):
         dc = body(MP, "static VOID WlanDoConnect(")
         self.assertIn("WLAN_CONNECT_BSS *b = &c->Bss[c->Order[i]];", dc)
         self.assertNotIn("c->Bss[i]", dc)
-        self.assertIn("BcmBusConnect(Device, bus, c->Ssid, c->SsidLen, b->Bssid, cs, c->Psk, &step, &fw)", dc)
+        self.assertIn("BcmBusConnect(Device, bus, c->Ssid, c->SsidLen, b->Bssid, cs, c->Psk, fwMfp, rsnCaps, &step, &fw)", dc)
         self.assertIn("b->Rssi = e->SignalInfo.RSSI;", MP)
         # receipts: counts, bands, channels, RSSI, ranks -- never the address
         for line in co.splitlines():

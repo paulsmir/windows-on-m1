@@ -148,6 +148,71 @@ size_t bcm_rsn_ie_psk_ccmp(uint8_t *out, size_t cap)
     return sizeof(ie);
 }
 
+size_t bcm_rsn_ie_psk_ccmp_mfp(uint8_t *out, size_t cap, uint32_t rsn_caps)
+{
+    static const uint8_t gm[4] = {0x00, 0x0f, 0xac, 6};      /* BIP-CMAC-128 */
+    if (!(rsn_caps & BCM_RSN_CAP_MFPC))
+        return bcm_rsn_ie_psk_ccmp(out, cap);
+    if (!out || cap < 28u || bcm_rsn_ie_psk_ccmp(out, cap) != 22u)
+        return 0;
+    out[1] = 26;
+    out[20] = (uint8_t)(rsn_caps & (BCM_RSN_CAP_MFPC | BCM_RSN_CAP_MFPR));
+    out[21] = 0;
+    out[22] = 0;                                              /* PMKID count 0 */
+    out[23] = 0;
+    memcpy(out + 24, gm, sizeof(gm));
+    return 28u;
+}
+
+int bcm_rsn_gmgmt_ok(const uint8_t *ie, size_t len)
+{
+    size_t off, end, cnt;
+    if (!ie || len < 2u || ie[0] != 0x30u || (size_t)ie[1] + 2u > len)
+        return -1;
+    end = (size_t)ie[1] + 2u;
+    off = 2u + 2u + 4u;                       /* version, group cipher */
+    if (off + 2u > end)
+        return 1;                             /* nothing after: defaults */
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 4u * cnt;
+    if (off + 2u > end)
+        return off > end ? -1 : 1;
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 4u * cnt;
+    if (off + 2u > end)
+        return off > end ? -1 : 1;
+    off += 2u;                                /* RSN capabilities */
+    if (off + 2u > end)
+        return 1;                             /* no PMKID count: no group management suite */
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 16u * cnt;
+    if (off > end)
+        return -1;
+    if (off == end)
+        return 1;                             /* absent: the default BIP-CMAC-128 */
+    if (off + 4u > end)
+        return -1;
+    return ie[off] == 0x00u && ie[off + 1] == 0x0fu && ie[off + 2] == 0xacu && ie[off + 3] == 6u ? 1 : 0;
+}
+
+uint32_t bcm_mfp_plan(int ap_class, int host_enabled, uint32_t *fw_mfp, uint32_t *rsn_caps)
+{
+    *fw_mfp = 0;
+    *rsn_caps = 0;
+    if (ap_class == 2) {
+        if (!host_enabled)
+            return 0x12u;
+        *fw_mfp = 2u;
+        *rsn_caps = BCM_RSN_CAP_MFPC | BCM_RSN_CAP_MFPR;
+        return 0;
+    }
+    if (ap_class == 1 && host_enabled) {
+        *fw_mfp = 1u;
+        *rsn_caps = BCM_RSN_CAP_MFPC;
+    }
+    return 0;
+}
+
 int bcm_rsn_mfp(const uint8_t *ie, size_t len)
 {
     size_t off, end, cnt;
@@ -294,11 +359,18 @@ size_t bcm_assoc_resp_body(uint8_t *out, size_t cap, uint16_t capability, uint16
     return 6u + ies_len;
 }
 
-int bcm_key_plan(int ccmp, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
+int bcm_key_plan(int algo_ok, uint32_t key_type, int has_peer, uint32_t key_id, size_t key_len,
                  uint32_t *index, uint32_t *flags)
 {
-    if (!ccmp || key_len != 16u || !index || !flags)
+    if (!algo_ok || key_len != 16u || !index || !flags)
         return -1;
+    if (key_type == 3u) {                     /* 0.1.70.3: IGTK (BIP-CMAC-128) */
+        if (key_id != 4u && key_id != 5u)
+            return -1;
+        *index = key_id;
+        *flags = BCM_KEY_PRIMARY;
+        return 0;
+    }
     if (key_type == 1u) {
         if (!has_peer)
             return -1;

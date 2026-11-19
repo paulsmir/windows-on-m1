@@ -598,7 +598,7 @@ NTSTATUS BcmBusLinkEvents(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusRoamOff(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 NTSTATUS BcmBusConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(SsidLen) const UCHAR *Ssid,
                        _In_ ULONG SsidLen, _In_reads_(6) const UCHAR *Bssid, _In_ USHORT Chanspec,
-                       _In_ BOOLEAN Psk, _Out_ ULONG *Step, _Out_ LONG *Fw);
+                       _In_ BOOLEAN Psk, _In_ ULONG Mfp, _In_ ULONG RsnCaps, _Out_ ULONG *Step, _Out_ LONG *Fw);
 NTSTATUS BcmBusSetKey(_In_ PBCM_BUS Ctx, _Inout_updates_bytes_(BCM_WSEC_KEY_LEN) UCHAR *Key, _Out_ LONG *Fw);
 /* 0.1.17.0 (EXP2545).  Trace: IRQL <= DISPATCH, one event (BCM_KT_*).  TraceReset: at the
  * start of every connect (trace, handshake state, first-data flags).  M4Hold: PASSIVE,

@@ -139,6 +139,7 @@ typedef struct WLAN_CONNECT {
     BOOLEAN Psk;                     /* RSNA_PSK + CCMP/CCMP; FALSE = open, no cipher */
     ULONG ConnClass;                 /* 0.1.64.0: bcm_conn_class (BCM_CONN_*) */
     BOOLEAN Supported;               /* the algorithms are ones the capabilities claim */
+    BOOLEAN MfpHost;                 /* 0.1.70.3: Windows' ConnectionSettings.MFPEnabled */
     ULONG NBss;
     ULONG HostCount;                 /* 0.1.20.0: entries in Windows' list (first WLAN_CONNECT_BSS_MAX kept) */
     UCHAR Order[WLAN_CONNECT_BSS_MAX];   /* try order (bcm_join_order), host indexes */
@@ -314,6 +315,9 @@ typedef struct WLAN_CONTEXT {
      * class of the last BSS tried (0 none, 1 capable, 2 required, 0xff unknown), the SSID count
      * of the last scan request, and the idle seconds (no data TX posted) while associated */
     volatile LONG ConnAuthMask, ConnCipherMask, ConnClassLast, ConnBssMfp, ScanSsidCount, IdleLastMin;
+    /* 0.1.70.3 (P3 PMF): the plan's "mfp" value of the last BSS tried (0xff = refused / none yet),
+     * Windows' MFPEnabled of the last connect, IGTKs installed / refused, the last IGTK fw code */
+    volatile LONG MfpPlan, MfpHost, KeysIgtk, KeysIgtkRefused, IgtkFw;
     bcm_idle Idle;
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
@@ -435,7 +439,7 @@ static NTSTATUS WlanSetCapabilities(_In_ WDFDEVICE Device)
     sta.WEPKeyValueMaxLength = 0;
     sta.MaxNumPerSTA = 4;
     sta.SupportedQOSFlags = 0;
-    sta.MFPCapable = 0;
+    sta.MFPCapable = 1;                      /* 0.1.70.3 (P3): PMF per BSS, WIFI-PMF-DESIGN.md */
     sta.NumSupportedUnicastAlgorithms = 2;
     sta.UnicastAlgorithmsList = g_Unicast;
     sta.NumSupportedMulticastDataAlgorithms = 2;
@@ -981,6 +985,11 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanConnCipherMask", (ULONG)w->ConnCipherMask);
     BcmWriteReceipt(Device, L"WlanConnClass", (ULONG)w->ConnClassLast);
     BcmWriteReceipt(Device, L"WlanConnBssMfp", (ULONG)w->ConnBssMfp);
+    BcmWriteReceipt(Device, L"WlanMfpPlan", (ULONG)w->MfpPlan);                    /* 0.1.70.3 */
+    BcmWriteReceipt(Device, L"WlanMfpHost", (ULONG)w->MfpHost);
+    BcmWriteReceipt(Device, L"KeysIgtk", (ULONG)w->KeysIgtk);
+    BcmWriteReceipt(Device, L"KeysIgtkRefused", (ULONG)w->KeysIgtkRefused);
+    BcmWriteReceipt(Device, L"IgtkFw", (ULONG)w->IgtkFw);
     BcmWriteReceipt(Device, L"WlanScanSsidCount", (ULONG)w->ScanSsidCount);
     BcmWriteReceipt(Device, L"WlanIdleSecLastMin", (ULONG)w->IdleLastMin);
     BcmWriteReceipt(Device, L"WlanIdleSecTotal", (ULONG)w->Idle.total);
@@ -1135,7 +1144,7 @@ static LONG WlanWaitLink(_In_ PWLAN_CONTEXT w, _In_ ULONG TimeoutMs)
 }
 
 static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _In_ const WLAN_CONNECT_BSS *B,
-                                    _In_ BOOLEAN Psk, _In_ WDI_ASSOC_STATUS Status, _In_ ULONG Ihv,
+                                    _In_ BOOLEAN Psk, _In_ BOOLEAN PmfUsed, _In_ WDI_ASSOC_STATUS Status, _In_ ULONG Ihv,
                                     _In_reads_bytes_opt_(ReqLen) const UCHAR *ReqIes, _In_ ULONG ReqLen,
                                     _In_reads_bytes_opt_(RespLen) const UCHAR *RespIes, _In_ ULONG RespLen)
 {
@@ -1160,7 +1169,7 @@ static VOID WlanIndicateAssocResult(_In_ WDFDEVICE Device, _In_ USHORT PortId, _
     r.AssociationResultParameters.AuthAlgorithm = Psk ? WDI_AUTH_ALGO_RSNA_PSK : WDI_AUTH_ALGO_80211_OPEN;
     r.AssociationResultParameters.UnicastCipherAlgorithm = Psk ? WDI_CIPHER_ALGO_CCMP : WDI_CIPHER_ALGO_NONE;
     r.AssociationResultParameters.MulticastDataCipherAlgorithm = Psk ? WDI_CIPHER_ALGO_CCMP : WDI_CIPHER_ALGO_NONE;
-    r.AssociationResultParameters.MulticastMgmtCipherAlgorithm = WDI_CIPHER_ALGO_NONE;
+    r.AssociationResultParameters.MulticastMgmtCipherAlgorithm = PmfUsed ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
     r.AssociationResultParameters.FourAddressSupported = FALSE;
     /* PSK: the host still runs the 4-way handshake and authorizes the port afterwards */
     r.AssociationResultParameters.PortAuthorized = Psk ? FALSE : TRUE;
@@ -1846,6 +1855,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         size_t bieLen = 0;
         uint16_t capInfo = 0;
         int mfp = 0;
+        uint32_t fwMfp = 0, rsnCaps = 0, mfpRefuse = 0;
         USHORT cs = bcm_chanspec_20(b->Band == WDI_BAND_ID_5000 ? BCM_RB_5G : b->Band == WDI_BAND_ID_6000 ? BCM_RB_6G : BCM_RB_2G,
                                     b->Channel);
         if (InterlockedCompareExchange(&w->ConnTransaction, 0, 0) == -1) {
@@ -1856,14 +1866,23 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             (rsn = bcm_ie_find(bies, bieLen, 0x30)) != NULL)
             mfp = bcm_rsn_mfp(rsn, 2u + (size_t)rsn[1]);
         InterlockedExchange(&w->ConnBssMfp, mfp < 0 ? 0xff : (LONG)mfp);   /* 0.1.70.2: also when then refused */
+        /* 0.1.70.3 (P3, WIFI-PMF-DESIGN.md): the PMF plan of this BSS */
+        fwMfp = 0;
+        rsnCaps = 0;
+        mfpRefuse = c->Psk ? bcm_mfp_plan(mfp, c->MfpHost ? 1 : 0, &fwMfp, &rsnCaps) : 0u;
+        if (!mfpRefuse && fwMfp && rsn && bcm_rsn_gmgmt_ok(rsn, 2u + (size_t)rsn[1]) != 1)
+            mfpRefuse = 0x14u;                                 /* group management cipher not BIP-CMAC-128 */
+        InterlockedExchange(&w->MfpPlan, mfpRefuse ? 0xff : (LONG)fwMfp);
         if (!c->Supported) {
             ihv = 0x10;                                        /* algorithms not claimed */
         } else if (!BcmBusCountryApplied(bus)) {
             ihv = 0x11;                                        /* W3 gate closed */
         } else if (!w->RadioOn || !w->Prepared) {
             as = WDI_ASSOC_STATUS_RADIO_OFF;
-        } else if (c->Psk && mfp == 2) {
-            ihv = 0x12;                                        /* MFP required; MFPCapable 0 */
+        } else if (mfpRefuse == 0x12u) {
+            ihv = 0x12;                                        /* MFP required, Windows did not enable it */
+        } else if (mfpRefuse) {
+            ihv = 0x14;                                        /* 0.1.70.3: unsupported group mgmt cipher */
         } else if (!cs) {
             ihv = 0x13;
         } else {
@@ -1871,7 +1890,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             InterlockedExchange(&w->LinkClass, BCM_LINK_OTHER);
             InterlockedExchange(&w->ConnState, WLAN_CONN_CONNECTING);
             RtlCopyMemory(w->Bssid, b->Bssid, 6);
-            if (BcmBusConnect(Device, bus, c->Ssid, c->SsidLen, b->Bssid, cs, c->Psk, &step, &fw) != STATUS_SUCCESS) {
+            if (BcmBusConnect(Device, bus, c->Ssid, c->SsidLen, b->Bssid, cs, c->Psk, fwMfp, rsnCaps, &step, &fw) != STATUS_SUCCESS) {
                 ihv = 0x100 | step;
             } else {
                 cls = WlanWaitLink(w, WLAN_CONNECT_TIMEOUT_MS);
@@ -1916,7 +1935,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
                 WlanRxFlushPending(Device);                         /* held frames of this attempt */
             }
         }
-        WlanIndicateAssocResult(Device, Work->Hdr.PortId, b, c->Psk, as, ihv,
+        WlanIndicateAssocResult(Device, Work->Hdr.PortId, b, c->Psk, fwMfp ? TRUE : FALSE, as, ihv,
                                 reqLen ? req : NULL, reqLen, respLen ? resp : NULL, respLen);
         BcmBusTrace(bus, BCM_KT_ASSOC_RESULT, (ULONG)as, 0);
         if (as == WDI_ASSOC_STATUS_SUCCESS) {
@@ -2002,6 +2021,11 @@ static VOID WlanDoKeys(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             BcmBusSetKey(bus, kb, &fw) != STATUS_SUCCESS)
             st = NDIS_STATUS_FAILURE;
         RtlSecureZeroMemory(kb, sizeof(kb));
+        if (!e->Delete && e->Index >= 4u) {                /* 0.1.70.3: IGTK (key id 4 / 5) */
+            InterlockedExchange(&w->IgtkFw, st == NDIS_STATUS_SUCCESS ? (LONG)fw : (LONG)0xffffffffu);
+            if (st == NDIS_STATUS_SUCCESS)
+                InterlockedIncrement(&w->KeysIgtk);
+        }
         /* review fix (0.1.33.0 dangling else): the counter comes from bcm_key_outcome, so
          * KeysAddFail counts failed adds only */
         switch (bcm_key_outcome(e->Delete ? 1 : 0, st == NDIS_STATUS_SUCCESS ? 1 : 0)) {
@@ -2644,6 +2668,8 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 mcNone = mcNone || cp->MulticastCipherAlgorithms.pElements[i] == WDI_CIPHER_ALGO_NONE;
             }
             InterlockedExchange(&w->ConnBtm, cp->ConnectionSettings.BSSTransitionSupported ? 1 : 0);
+            c->MfpHost = cp->ConnectionSettings.MFPEnabled ? TRUE : FALSE;             /* 0.1.70.3 */
+            InterlockedExchange(&w->MfpHost, c->MfpHost ? 1 : 0);
             {
                 /* 0.1.70.2: the request as masks, before it is classified */
                 uint32_t am = 0, um = 0, mm = 0, v;
@@ -2740,19 +2766,26 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                 WDI_SET_ADD_CIPHER_KEYS_CONTAINER *e = &params.SetCipherKey.pElements[i];
                 WLAN_KEY *d;
                 int ccmp = e->CipherKeyTypeInfo.CipherAlgorithm == WDI_CIPHER_ALGO_CCMP && e->Optional.CCMPKey_IsPresent;
+                /* 0.1.70.3: the IGTK (BIP-CMAC-128) for PMF */
+                int igtk = e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_IGTK;
+                int bip = igtk && e->CipherKeyTypeInfo.CipherAlgorithm == WDI_CIPHER_ALGO_BIP && e->Optional.BIPKey_IsPresent;
+                const WDI_PRIVATE_BYTE_BLOB *kblob = igtk ? &e->BIPKey : &e->CCMPKey;
                 if (k->N >= WLAN_KEYS_MAX) {
                     k->Refused++;
                     break;
                 }
                 d = &k->K[k->N];
-                if (bcm_key_plan(ccmp, (uint32_t)e->CipherKeyTypeInfo.KeyType, e->Optional.PeerMacAddress_IsPresent ? 1 : 0,
+                if (bcm_key_plan(igtk ? bip : ccmp, (uint32_t)e->CipherKeyTypeInfo.KeyType,
+                                 e->Optional.PeerMacAddress_IsPresent ? 1 : 0,
                                  e->Optional.CipherKeyID_IsPresent ? e->CipherKeyID.CipherKeyID : 0,
-                                 ccmp ? e->CCMPKey.ElementCount : 0, &d->Index, &d->Flags) != 0) {
+                                 (igtk ? bip : ccmp) ? kblob->ElementCount : 0, &d->Index, &d->Flags) != 0) {
                     k->Refused++;
                     InterlockedIncrement(&w->KeysRefused);
+                    if (igtk || e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_BIGTK)
+                        InterlockedIncrement(&w->KeysIgtkRefused);
                     continue;
                 }
-                RtlCopyMemory(d->Key, e->CCMPKey.pElements, 16);
+                RtlCopyMemory(d->Key, kblob->pElements, 16);
                 InterlockedExchange(e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY ? &w->KeyFlagsPw : &w->KeyFlagsGrp,
                                     (LONG)d->Flags);                  /* 0.1.22.0: flags as sent */
                 if (e->Optional.PeerMacAddress_IsPresent && e->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
@@ -3623,6 +3656,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
         w->ConnClassLast = w->ConnBssMfp = 0xff;  /* 0.1.70.2: none yet */
+        w->MfpPlan = w->MfpHost = 0xff;           /* 0.1.70.3: none yet */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         {
