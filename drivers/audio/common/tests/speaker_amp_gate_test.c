@@ -56,7 +56,12 @@ struct bus {
     int fail_read, fail_write;  /* > 0: the n-th next read / write fails */
     unsigned delays, delay_us_total, first_write_after_delay;
     unsigned n;
-    struct { uint8_t w; uint8_t amp, reg; uint32_t v; } log[LOG_N];
+    /* F-A1: the bus clock (us).  delay_mode 0: a delay passes exactly its time; 1: returns early (half);
+     * 2: passes no time.  first_xfer_us: the clock at the first transfer (~0: none). */
+    uint64_t clock_us;
+    unsigned delay_mode;
+    uint64_t first_xfer_us;
+    struct { uint8_t w; uint8_t amp, reg; uint32_t v; uint64_t t_us; } log[LOG_N];
 };
 static struct bus g_b;
 
@@ -66,7 +71,10 @@ static int BRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
     if (b->fail_read > 0 && --b->fail_read == 0)
         return -1;
     *value = b->regs[amp & 1u][reg & 0xffu];
+    if (!b->n)
+        b->first_xfer_us = b->clock_us;
     if (b->n < LOG_N) {
+        b->log[b->n].t_us = b->clock_us;
         b->log[b->n].w = 0;
         b->log[b->n].amp = (uint8_t)amp;
         b->log[b->n].reg = (uint8_t)reg;
@@ -83,8 +91,11 @@ static int BWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
         return -1;
     if (!b->n && b->delays)
         b->first_write_after_delay = 1;
+    if (!b->n)
+        b->first_xfer_us = b->clock_us;
     b->regs[amp & 1u][reg & 0xffu] = value;
     if (b->n < LOG_N) {
+        b->log[b->n].t_us = b->clock_us;
         b->log[b->n].w = 1;
         b->log[b->n].amp = (uint8_t)amp;
         b->log[b->n].reg = (uint8_t)reg;
@@ -99,13 +110,20 @@ static void BDelay(void *ctx, uint32_t us)
     struct bus *b = ctx;
     b->delays++;
     b->delay_us_total += us;
+    b->clock_us += b->delay_mode == 0 ? us : b->delay_mode == 1 ? (us + 1u) / 2u : 0u;
 }
 
-static const struct ss_amp_bus g_bus = {BRead, BWrite, BDelay, &g_b};
+static uint64_t BNow(void *ctx)
+{
+    return ((struct bus *)ctx)->clock_us;
+}
+
+static const struct ss_amp_bus g_bus = {BRead, BWrite, BDelay, BNow, &g_b};
 
 static void BusReset(void)
 {
     memset(&g_b, 0, sizeof(g_b));
+    g_b.first_xfer_us = ~0ull;
 }
 
 /* Every plan the supervisor can build, for every amp of the machine. */
@@ -135,7 +153,7 @@ static void Prepared(struct ss_ctx *ss)
 static void Powered(struct ag_gate *g)
 {
     struct aa_op d = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US);
-    AgDone(g, &d, 1);
+    AgWaited(g, &d, AG_POWERUP_DELAY_US); /* a wait the clock measured */
 }
 
 /* ------------------------------------------------------------------ tests */
@@ -238,7 +256,7 @@ static void TestRefusals(void)
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
     CHECK(AgOp(&g, &lim, &o) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
     o = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US - 1u);
-    AgDone(&g, &o, 1);
+    AgWaited(&g, &o, AG_POWERUP_DELAY_US - 1u);
     o = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
     CHECK(AgOp(&g, &lim, &o) == -1 && g.refused[AG_R_POWERUP] == 2u);
     Powered(&g);
@@ -574,8 +592,89 @@ static void TestSupervisorLimits(void)
     CHECK(SsAmpGate(NULL, &plan, &out) == -1 && out.count == 0);
 }
 
+/* F-A1 (review track A item 1): the 2 ms power-up and post-reset waits are clock facts.  The executor
+ * waits until the bus clock shows the time (a delay may return early), the gate counts a wait only by
+ * its measured length (AgWaited) and checks every transfer at execution (AgLive), and a reset needs
+ * its own wait before the next transfer to that amp. */
+static void TestRealWait(void)
+{
+    static struct ss_ctx ss;
+    struct aa_plan plan, cut;
+    struct ag_gate g;
+    struct ag_limits lim = {TAS2770_DVC_LOCK_FLOOR, 10u};
+    struct aa_op d = Op(AA_OP_DELAY_US, 0, 0, 0, AG_POWERUP_DELAY_US);
+    struct aa_op w0 = Op(AA_OP_WRITE, 0, TAS2770_REG_PAGE, 0xffu, 0);
+    struct aa_op w1 = Op(AA_OP_WRITE, 1, TAS2770_REG_PAGE, 0xffu, 0);
+    struct aa_op rst = Op(AA_OP_WRITE, 0, TAS2770_REG_SW_RST, 0xffu, 1u);
+    struct ss_amp_bus noclock = g_bus;
+    unsigned i, k, r = 0;
+
+    /* a delay that returns early: the executor waits again; the first transfer and the one after the
+     * reset come only when the bus clock shows the full 2 ms */
+    Prepared(&ss);
+    BusReset();
+    g_b.delay_mode = 1;
+    CHECK(SsAmpInitPlan(&ss, 0, &plan) == 0 && SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_OK);
+    CHECK(g_b.first_xfer_us >= AG_POWERUP_DELAY_US && g_b.delays > 2u);
+    for (i = 0; i < g_b.n && i + 1u < LOG_N; i++)
+        if (g_b.log[i].w && g_b.log[i].reg == TAS2770_REG_SW_RST)
+            r = i + 1u;
+    CHECK(r && g_b.log[r].t_us - g_b.log[r - 1u].t_us >= AG_POWERUP_DELAY_US);
+    /* a delay that passes no time: nothing reaches the amp, counted as a power-up refusal, an I/O
+     * failure for the model */
+    Prepared(&ss);
+    BusReset();
+    g_b.delay_mode = 2;
+    CHECK(SsAmpInitPlan(&ss, 0, &plan) == 0 && SsAmpExecute(&ss, &g_bus, &plan) == SS_AMP_IO);
+    CHECK(g_b.n == 0 && ss.gate.powerup_due && ss.gate.refused[AG_R_POWERUP] >= 1u);
+    /* a bus without a clock proves no wait: nothing transferred */
+    noclock.now_us = NULL;
+    Prepared(&ss);
+    BusReset();
+    CHECK(SsAmpExecute(&ss, &noclock, &plan) == SS_AMP_IO && g_b.n == 0 && ss.gate.powerup_due);
+    /* the gate: a wait counts only by its measured length; AgDone of a delay proves nothing */
+    AgInit(&g, TAS, 2, CAP_STEP);
+    AgDone(&g, &d, 1);
+    CHECK(g.powerup_due && AgLive(&g, &w0) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    AgWaited(&g, &d, AG_POWERUP_DELAY_US - 1u);
+    CHECK(g.powerup_due && AgLive(&g, &w0) == -1);
+    AgWaited(&g, &d, AG_POWERUP_DELAY_US);
+    CHECK(!g.powerup_due && AgLive(&g, &w0) == 0 && AgLive(&g, &w1) == 0);
+    /* a reset (attempted) needs its own wait before the next transfer to that amp */
+    AgDone(&g, &rst, 1);
+    CHECK(AgLive(&g, &w0) == -1 && g.last_refused >> 24 == AG_R_POWERUP && AgLive(&g, &w1) == 0);
+    AgWaited(&g, &d, AG_POWERUP_DELAY_US);
+    CHECK(AgLive(&g, &w0) == 0);
+    /* plan structure: a transfer right after a reset without a delay op is refused */
+    plan.count = 2;
+    plan.ops[0] = rst;
+    plan.ops[1] = w0;
+    CHECK(AgPlan(&g, &lim, &plan, &cut) == -1 && g.last_refused >> 24 == AG_R_POWERUP);
+    plan.count = 3;
+    plan.ops[1] = d;
+    plan.ops[2] = w0;
+    CHECK(AgPlan(&g, &lim, &plan, &cut) == 0);
+    /* deleting either wait from the init plan is refused (the review's mutant) */
+    for (k = 0; k < 2u; k++) {
+        unsigned seen = 0;
+        Prepared(&ss);
+        CHECK(SsAmpInitPlan(&ss, 0, &plan) == 0);
+        cut.count = 0;
+        for (i = 0; i < plan.count; i++) {
+            if (plan.ops[i].kind == AA_OP_DELAY_US && seen++ == k)
+                continue;
+            cut.ops[cut.count++] = plan.ops[i];
+        }
+        CHECK(seen == 2u && cut.count + 1u == plan.count);
+        if (k == 1u)
+            Powered(&ss.gate); /* even with the power-up proven, the post-reset wait is still needed */
+        CHECK(SsAmpGate(&ss, &cut, &plan) == -1 && ss.gate.last_refused >> 24 == AG_R_POWERUP);
+    }
+}
+
 int main(void)
 {
+    TestRealWait();
     TestStageCeiling();
     TestListIsThePlans();
     TestPlansPass();
