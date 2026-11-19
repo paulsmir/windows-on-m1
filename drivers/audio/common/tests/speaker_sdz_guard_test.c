@@ -569,6 +569,9 @@ static void TestMalformedDrop(void)
     /* the next grant works (the low time counted from the honoured DROP) */
     rt_run(&g_rt, &g_f, MS(12));
     CHECK(SdzpRelease(&p, 250u).cls == SDZP_OK && SdzpDrop(&p).cls == SDZP_OK && p.drops_bad_opcode == 1u);
+    /* the guard counted exactly the one malformed write as an opcode refusal; nothing else was refused */
+    CHECK(g_rt.g.refused[HV_SDZG_REFUSED_OPCODE] == 1u);
+    g_rt.g.refused[HV_SDZG_REFUSED_OPCODE] = 0;
     After();
 }
 #endif

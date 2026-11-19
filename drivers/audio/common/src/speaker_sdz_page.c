@@ -178,7 +178,20 @@ static int DropVerified(struct sdzp *p, int ended_high)
 
     Inc(&p->drops);
     p->granted = 0;
-    if (Cmd(p, SDZP_CTRL_DROP, &r, &why) || SDZP_RESULT_CODE(r) != SDZP_RES_OK) {
+    if (Cmd(p, SDZP_CTRL_DROP, &r, &why)) {
+        Inc(&p->drops_failed);
+        return 0;
+    }
+    if (SDZP_RESULT_CODE(r) == SDZP_RES_BAD_OPCODE) {
+        /* guard round 5: a DROP is honoured even when malformed and answered BAD_OPCODE (our sequence was
+         * echoed above); verified only when the page now reads LOW */
+        uint32_t st = Rd(p, SDZP_REG_STATUS);
+        if (Lost(p, st) || (st & 0xfu) != SDZP_LOW) {
+            Inc(&p->drops_failed);
+            return 0;
+        }
+        Inc(&p->drops_bad_opcode);
+    } else if (SDZP_RESULT_CODE(r) != SDZP_RES_OK) {
         Inc(&p->drops_failed);
         return 0;
     }
@@ -647,6 +660,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     r->clear_max_cmds = p->clear_max_cmds;
     r->short_grants = p->short_grants;
     r->ctrl_resends = p->ctrl_resends;
+    r->drops_bad_opcode = p->drops_bad_opcode;
     for (i = 0; i < SDZP_R_SLOTS; i++)
         r->by_reason[i] = p->by_reason[i];
     if (probe && probe->flags) {
@@ -692,6 +706,7 @@ void SdzpReceipt(const struct sdzp *p, const struct sdzp_probe *probe, struct sd
     r->denials = Rd(q, SDZP_REG_DENIALS);
     r->reasons = Rd(q, SDZP_REG_REASONS);
     r->long_gaps_seen = Rd(q, SDZP_REG_LONG_GAPS_SEEN);
+    r->reentry_lows = Rd(q, SDZP_REG_REENTRY_LOWS);
     for (i = 0; i < SDZP_CPUS; i++) {
         r->poll_gap_max_us[i] = Rd(q, SDZP_REG_POLL_GAP_MAX_US(i));
         r->poll_gap_max_read_us[i] = Rd(q, SDZP_REG_POLL_GAP_MAX_READ_US(i));

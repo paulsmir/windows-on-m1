@@ -82,6 +82,7 @@ extern "C" {
 #define SDZP_REG_DENIALS 0xd4u
 #define SDZP_REG_REASONS 0xd8u
 #define SDZP_REG_LONG_GAPS_SEEN 0xdcu
+#define SDZP_REG_REENTRY_LOWS 0xe0u /* round 5: lows driven for a quiesce re-entry by another CPU */
 #define SDZP_REG_POLL_GAP_MAX_US(c) (0x100u + 4u * (c))
 #define SDZP_REG_POLL_GAP_MAX_READ_US(c) (0x140u + 4u * (c))
 #define SDZP_REG_POLL_GAP_MAX_COVERED_US(c) (0x180u + 4u * (c))
@@ -125,11 +126,12 @@ enum sdzp_result {
 
 #define SDZP_LEASE_MS_MIN 1u
 #define SDZP_LEASE_MS_MAX 250u
-#define SDZP_QUIESCE_REASONS 14u
+#define SDZP_QUIESCE_REASONS 15u /* guard round 5: STAGE2 = 14 */
+#define SDZP_QUIESCE_STAGE2 14u  /* an EL2 stage-2 edit over the AP GPIO block (non-terminal, never covers) */
 #define SDZP_CPUS 16u
 #define SDZP_DENY_SLOTS 32u
 #define SDZP_LONG_GAP_SLOTS 8u
-#define SDZP_COVER_REASONS 14u /* = the quiesce reasons (the guard serves 0x300 + 4r for r < 14) */
+#define SDZP_COVER_REASONS 15u /* = the quiesce reasons (the guard serves 0x300 + 4r for r 0..14) */
 
 enum sdzp_state { SDZP_LOW = 0, SDZP_GRANTED = 1, SDZP_DENIED = 2, SDZP_REVOKED = 3 };
 
@@ -220,7 +222,7 @@ struct sdzp {
     /* counts (receipt) */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode;
     uint32_t by_reason[SDZP_R_SLOTS];
 };
 
@@ -280,7 +282,7 @@ void SdzpProbe(struct sdzp *p, int ask, struct sdzp_probe *out);
  * page's layout-4 counters (reads only: no side effect), the amp-write gate and the clock sample.
  * Every field is a uint32_t; d0-receipt-decode.ps1 prints them in this order (host-tested).
  */
-#define SDZP_RCPT_VERSION 5u
+#define SDZP_RCPT_VERSION 6u
 #define SDZP_GATE_KINDS 6u /* = AG_R_COUNT (speaker_amp_gate.h; host-tested) */
 #define SDZP_LONG_GAP_WORDS 40u /* SDZP_LONG_GAP_SLOTS x 5 */
 struct sdzp_rcpt {
@@ -293,7 +295,7 @@ struct sdzp_rcpt {
     uint32_t last_result;    /* RESULT as answered to the last command */
     uint32_t releases, grants, renews, renewed, drops, drops_failed;
     uint32_t retries, revokes, faults, hards, local_refusals, lost_reads, lease_clamped;
-    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends;
+    uint32_t foreign, clear_max_cmds, short_grants, ctrl_resends, drops_bad_opcode;
     uint32_t by_reason[SDZP_R_SLOTS];
     /* L7 probe */
     uint32_t probe_flags;    /* SDZP_PROBE_* */
@@ -308,7 +310,7 @@ struct sdzp_rcpt {
     uint32_t quiesce_revokes[SDZP_QUIESCE_REASONS];
     uint32_t quiesce_idle[SDZP_QUIESCE_REASONS];
     uint32_t access_timeouts, gpio_violations, link_faults, facts, inhibits_cleared;
-    uint32_t denials, reasons, long_gaps_seen;
+    uint32_t denials, reasons, long_gaps_seen, reentry_lows;
     uint32_t poll_gap_max_us[SDZP_CPUS];
     uint32_t poll_gap_max_read_us[SDZP_CPUS];
     uint32_t poll_gap_max_covered_us[SDZP_CPUS];
