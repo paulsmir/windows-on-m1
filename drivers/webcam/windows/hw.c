@@ -679,6 +679,9 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev)
     status = DartInit(Dev);
     if (!NT_SUCCESS(status))
         goto fail;
+    /* DartInit cleared every latched ERROR: a fault of an earlier boot no
+     * longer applies (DartFault/DartFaults keep the receipt). */
+    InterlockedExchange(&Dev->DartFaulted, 0);
     for (ULONG i = 0; i < 2; i++) {
         UINT64 size = ((UINT64)Dev->Machine.seg[i].size + AISP_PAGE - 1) & ~(UINT64)(AISP_PAGE - 1);
         if (!aisp_dma_segment_page(Dev->Machine.seg[i].phys, size, Dev->Machine.seg)) {
@@ -896,13 +899,14 @@ BOOLEAN AispIsr(PKINTERRUPT Interrupt, PVOID Context)
             OpWrite32(Dev, Dev->Soc->reg.ack, pending); /* Asahi apple_isp_isr */
             InterlockedIncrement(&Dev->IspIrqs);
             claimed = TRUE;
-#if AISP_STAGE >= 2
-            /* while halting or after a DART fault: acknowledge only, no DPC */
-            if (!Dev->Halting && !Dev->DartFaulted)
-                KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
-#endif
         }
     }
+#if AISP_STAGE >= 2
+    /* Mailbox work or a DART fault: the DPC serves the rings, or after a
+     * fault only moves the stream to FAULT.  While halting: acknowledge only. */
+    if (claimed && !Dev->Halting)
+        KeInsertQueueDpc(&Dev->Dpc, NULL, NULL);
+#endif
     return claimed;
 }
 
@@ -924,6 +928,16 @@ VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
     PAISP_DEVICE Dev = Context;
     if (Dev == NULL || Dev->Halting)
         return;
+    if (Dev->DartFaulted) {
+        /* U10: a DART fault ends delivery at once (FAULT never delivers, the
+         * staged frame is dropped); the next pin stop tears the channel down. */
+        KIRQL irql;
+        KeAcquireSpinLock(&Dev->StreamLock, &irql);
+        (void)aisp_stream_next(Dev->Stream, AISP_EV_FAULT, &Dev->Stream);
+        Dev->ReadyFrame = -1;
+        KeReleaseSpinLock(&Dev->StreamLock, irql);
+        return;
+    }
     AispHwServiceRings(Dev);
 }
 
@@ -1166,9 +1180,12 @@ VOID AispHwStopStream(PAISP_DEVICE Dev)
     struct aisp_cmd stop[2];
     uint32_t n;
     KIRQL irql;
+    /* Core aisp_stream_needs_teardown: CONFIGURED, STREAMING, STOPPING and
+     * FAULT (a DART fault mid-stream) all get CH_STOP + BUFFER_RETURN and the
+     * shutdown; delivery stops first (STOP/FAULT never deliver). */
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    BOOLEAN active = Dev->Stream == AISP_STREAM_STREAMING || Dev->Stream == AISP_STREAM_CONFIGURED;
-    if (active)
+    BOOLEAN active = aisp_stream_needs_teardown(Dev->Stream);
+    if (Dev->Stream == AISP_STREAM_STREAMING || Dev->Stream == AISP_STREAM_CONFIGURED)
         (void)aisp_stream_next(Dev->Stream, AISP_EV_STOP, &Dev->Stream);
     Dev->ReadyFrame = -1;
     KeReleaseSpinLock(&Dev->StreamLock, irql);
@@ -1177,7 +1194,7 @@ VOID AispHwStopStream(PAISP_DEVICE Dev)
     if (aisp_plan_capture_stop(0, stop, 2, &n) == AISP_OK)
         (void)SendPlan(Dev, stop, n);
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    (void)aisp_stream_next(Dev->Stream, AISP_EV_CH_STOP_ACK, &Dev->Stream);
+    (void)aisp_stream_teardown_done(Dev->Stream, &Dev->Stream);
     KeReleaseSpinLock(&Dev->StreamLock, irql);
     AispHwShutdown(Dev); /* suspend + power down (Asahi apple_isp_stop_camera) */
 }

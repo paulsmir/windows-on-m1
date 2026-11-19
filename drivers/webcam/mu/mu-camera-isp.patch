@@ -555,7 +555,7 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h
 --- MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	1970-01-01 01:00:00
 +++ MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	2026-11-17 15:46:34
-@@ -0,0 +1,789 @@
+@@ -0,0 +1,795 @@
 +/*
 + * Apple ISP camera host protocol, portable C11 and portable across Apple SoCs.
 + *
@@ -1321,6 +1321,12 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 +int aisp_stream_next(enum aisp_stream_state s, enum aisp_stream_event ev,
 +                     enum aisp_stream_state *next);
 +bool aisp_stream_may_deliver(enum aisp_stream_state s);
++/* Teardown: true for every state in which the firmware may hold a configured
++ * or running sensor channel (CONFIGURED, STREAMING, STOPPING, FAULT); the
++ * caller then sends CH_STOP + BUFFER_RETURN and shuts the firmware down.
++ * aisp_stream_teardown_done walks the accepted events back to IDLE. */
++bool aisp_stream_needs_teardown(enum aisp_stream_state s);
++int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next);
 +
 +/* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,
 + * §2.5).  CH_START is the only command that makes the sensor stream (and,

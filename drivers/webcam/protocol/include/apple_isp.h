@@ -763,6 +763,12 @@ enum aisp_stream_event {
 int aisp_stream_next(enum aisp_stream_state s, enum aisp_stream_event ev,
                      enum aisp_stream_state *next);
 bool aisp_stream_may_deliver(enum aisp_stream_state s);
+/* Teardown: true for every state in which the firmware may hold a configured
+ * or running sensor channel (CONFIGURED, STREAMING, STOPPING, FAULT); the
+ * caller then sends CH_STOP + BUFFER_RETURN and shuts the firmware down.
+ * aisp_stream_teardown_done walks the accepted events back to IDLE. */
+bool aisp_stream_needs_teardown(enum aisp_stream_state s);
+int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next);
 
 /* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,
  * §2.5).  CH_START is the only command that makes the sensor stream (and,

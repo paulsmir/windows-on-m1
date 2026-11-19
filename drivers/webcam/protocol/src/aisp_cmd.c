@@ -316,6 +316,28 @@ int aisp_ch_info_decode(const uint8_t *buf, size_t len, struct aisp_ch_info *out
 }
 
 /* ------------------------------------------------------------ stream --- */
+bool aisp_stream_needs_teardown(enum aisp_stream_state s)
+{
+    return s == AISP_STREAM_CONFIGURED || s == AISP_STREAM_STREAMING || s == AISP_STREAM_STOPPING ||
+           s == AISP_STREAM_FAULT;
+}
+
+int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next)
+{
+    int rc = AISP_OK;
+    if (!next)
+        return AISP_E_ARG;
+    if (s == AISP_STREAM_FAULT)
+        rc = aisp_stream_next(s, AISP_EV_RESET, &s);
+    if (rc == AISP_OK && (s == AISP_STREAM_CONFIGURED || s == AISP_STREAM_STREAMING))
+        rc = aisp_stream_next(s, AISP_EV_STOP, &s);
+    if (rc == AISP_OK && s == AISP_STREAM_STOPPING)
+        rc = aisp_stream_next(s, AISP_EV_CH_STOP_ACK, &s);
+    if (rc == AISP_OK)
+        *next = s;
+    return rc;
+}
+
 int aisp_stream_next(enum aisp_stream_state s, enum aisp_stream_event ev,
                      enum aisp_stream_state *next)
 {

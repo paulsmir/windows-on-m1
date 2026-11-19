@@ -1851,6 +1851,31 @@ static void test_dart_errors(void)
     CHECK(aisp_dart_service_errors(f, AISP_DART_MAX_INSTANCES + 1, dart_rd, dart_wr, NULL, &fault) == 0);
 }
 
+/* Teardown decision (U10 follow-up): every state in which the firmware may
+ * hold a configured or running sensor channel needs CH_STOP + BUFFER_RETURN
+ * and a shutdown, FAULT included (a DART fault mid-stream must not leave the
+ * channel running); after it the state returns to IDLE through the events
+ * the machine accepts. */
+static void test_stream_teardown(void)
+{
+    CHECK(!aisp_stream_needs_teardown(AISP_STREAM_IDLE));
+    CHECK(aisp_stream_needs_teardown(AISP_STREAM_CONFIGURED));
+    CHECK(aisp_stream_needs_teardown(AISP_STREAM_STREAMING));
+    CHECK(aisp_stream_needs_teardown(AISP_STREAM_STOPPING));
+    CHECK(aisp_stream_needs_teardown(AISP_STREAM_FAULT));
+    for (int st = AISP_STREAM_IDLE; st <= AISP_STREAM_FAULT; st++) {
+        enum aisp_stream_state s = (enum aisp_stream_state)st;
+        CHECK(aisp_stream_teardown_done(s, &s) == AISP_OK && s == AISP_STREAM_IDLE);
+        CHECK(!aisp_stream_may_deliver(s));
+    }
+    /* A fault is accepted from every state and never delivers. */
+    for (int st = AISP_STREAM_IDLE; st <= AISP_STREAM_FAULT; st++) {
+        enum aisp_stream_state s;
+        CHECK(aisp_stream_next((enum aisp_stream_state)st, AISP_EV_FAULT, &s) == AISP_OK && s == AISP_STREAM_FAULT);
+        CHECK(!aisp_stream_may_deliver(s));
+    }
+}
+
 int main(void)
 {
     S = aisp_soc_lookup(TEST_MACHINE_SOC_ID);
@@ -1881,6 +1906,7 @@ int main(void)
     test_svc_model();
     test_measured_j313_segments();
     test_dart_errors();
+    test_stream_teardown();
     printf("apple_isp_test: %d checks OK\n", checks);
     return 0;
 }
