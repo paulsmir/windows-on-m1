@@ -112,7 +112,7 @@ static NTSTATUS PinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
      * the ISP down (firmware, sensor clock, ISP power domains). */
     if (From == KSSTATE_STOP && To == KSSTATE_ACQUIRE) {
         AispStateLock(dev);
-        dev->ClientAcquired = TRUE; /* the only place that admits CH_START */
+        AispHwAcquire(dev); /* core aisp_policy_acquire: the only place that admits CH_START, clears a past fault */
         NTSTATUS status = AispHwStartStream(dev);
         if (!NT_SUCCESS(status))
             dev->ClientAcquired = FALSE;
@@ -138,22 +138,34 @@ static NTSTATUS PinSetDataFormat(PKSPIN Pin, PKSDATAFORMAT OldFormat, PKSMULTIPL
     UNREFERENCED_PARAMETER(OldFormat);
     UNREFERENCED_PARAMETER(OldAttributeList);
     UNREFERENCED_PARAMETER(AttributeRange);
-    if (dev->Stream != AISP_STREAM_IDLE ||
-        Pin->ConnectionFormat->FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER))
+    NTSTATUS status = STATUS_NO_MATCH;
+    /* Round 2, R6: the preset is device state.  A second filter instance's
+     * pin (refused later in PinCreate) must not change it, and no format
+     * changes while a channel is held: check and set under StateLock. */
+    AispStateLock(dev);
+    if ((dev->Pin != NULL && dev->Pin != Pin) || dev->Stream != AISP_STREAM_IDLE) {
+        AispStateUnlock(dev);
+        return STATUS_DEVICE_BUSY;
+    }
+    if (Pin->ConnectionFormat->FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER)) {
+        AispStateUnlock(dev);
         return STATUS_NO_MATCH;
+    }
     const KS_DATAFORMAT_VIDEOINFOHEADER *f = (const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat;
     const KS_BITMAPINFOHEADER *b = &f->VideoInfoHeader.bmiHeader;
     for (ULONG i = 0; i < dev->RangeCount; i++) {
         const struct aisp_preset *p = dev->RangePreset[i];
         if (DataRange != dev->RangePtr[i] || p == NULL)
             continue;
-        if (b->biWidth != (LONG)p->out_w || (b->biHeight != (LONG)p->out_h && b->biHeight != -(LONG)p->out_h) ||
-            b->biCompression != NV12_FOURCC || b->biSizeImage < PresetFrameBytes(p))
-            return STATUS_NO_MATCH;
-        dev->Preset = p;
-        return STATUS_SUCCESS;
+        if (b->biWidth == (LONG)p->out_w && (b->biHeight == (LONG)p->out_h || b->biHeight == -(LONG)p->out_h) &&
+            b->biCompression == NV12_FOURCC && b->biSizeImage >= PresetFrameBytes(p)) {
+            dev->Preset = p;
+            status = STATUS_SUCCESS;
+        }
+        break;
     }
-    return STATUS_NO_MATCH;
+    AispStateUnlock(dev);
+    return status;
 }
 
 static NTSTATUS PinProcess(PKSPIN Pin)

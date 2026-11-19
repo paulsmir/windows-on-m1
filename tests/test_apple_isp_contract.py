@@ -237,7 +237,7 @@ class AppleIspContract(unittest.TestCase):
         ps = (WEBCAM / "windows/build-offline.ps1").read_text()
         self.assertRegex(ps, r"\[int\]\$NoStart = 1")
 
-    ADDRESS_CLASS = re.compile(r"phys|iova|Iova|addr|Addr|Readback|DartFault\b|DartErrorAtInit|_pa\b|Pa\b|Va\b|seg\[")
+    ADDRESS_CLASS = re.compile(r"phys|iova|Iova|addr|Addr|Readback|DartFault\b(?!\.(error|instance)\b)|DartErrorAtInit\b(?!\[i\]\[0\])|_pa\b|Pa\b|Va\b|seg\[")
 
     def test_receipts_carry_no_identifiers(self):
         """Privacy review P5 / round 2 R2: outside the diagnostic build the
@@ -262,7 +262,7 @@ class AppleIspContract(unittest.TestCase):
                 diag = any(c == "#if AISP_DIAG" and not e for c, e in stack)
                 if not diag:
                     checked += 1
-                    self.assertIsNone(self.ADDRESS_CLASS.search(t), t)
+                    self.assertIsNone(self.ADDRESS_CLASS.search(t.split("/*")[0]), t)
         self.assertGreater(checked, 20)
 
     def test_round2_windows_layer_decisions(self):
@@ -307,8 +307,9 @@ class AppleIspContract(unittest.TestCase):
         shut = hw[hw.index("VOID AispHwShutdown(PAISP_DEVICE Dev)\n{"):]
         shut = shut[: shut.index("\n}\n")]
         self.assertEqual(shut.count("ScrubFrameDma(Dev);"), 2)
-        for halt in shut.split("ScrubFrameDma(Dev);")[:2]:
-            self.assertIn("reg.control, 0);", halt[-200:])
+        wedged, normal = shut.split("ScrubFrameDma(Dev);")[:2]
+        self.assertIn("reg.control, 0);", wedged[-200:])  # WEDGED: after the halt
+        self.assertIn("DartInvalidate(Dev);", normal[-120:])  # normal: after the DART mapping is gone (R3)
         load = hw[hw.index("static VOID LoadSetfile("):]
         load = load[: load.index("\n}\n")]
         for state in ("AISP_SETFILE_ABSENT", "AISP_SETFILE_LOADED", "AISP_SETFILE_MALFORMED", "AISP_SETFILE_READ_ERR"):

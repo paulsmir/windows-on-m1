@@ -800,6 +800,27 @@ struct aisp_session_ops {
 int aisp_session_power_up(const struct aisp_session_ops *o);
 int aisp_session_start(const struct aisp_session_ops *o, bool hold_only);
 void aisp_session_stop(const struct aisp_session_ops *o);
+
+/* Device policy (round-2 review R1/R8): the decisions of the Windows layer's
+ * teardown, resume and DART-fault paths, host-tested by test_device_policy.
+ * Platform fields: stream (StreamLock), client_acquired (StateLock),
+ * device_fault, dart_faulted (atomics), in_d0 (StateLock). */
+struct aisp_dev_state {
+    enum aisp_stream_state stream;
+    bool client_acquired, device_fault, dart_faulted, in_d0;
+};
+/* A new acquisition (pin STOP -> ACQUIRE, a user action). */
+void aisp_policy_acquire(struct aisp_dev_state *d);
+/* Start of every teardown (pin stop/close, D3, PnP stop, fault work, start
+ * failure).  If the stream holds a channel and it is FAULT or a DART fault is
+ * latched, the acquisition ends and the device fault is recorded.  The latch
+ * is consumed.  Returns aisp_stream_needs_teardown(stream). */
+bool aisp_policy_teardown(struct aisp_dev_state *d);
+/* D0 resume: restart only in D0, with an acquisition that saw no fault, from IDLE. */
+bool aisp_policy_resume_restart(const struct aisp_dev_state *d);
+/* DPC with a DART fault latched: a held channel moves to FAULT and a fault
+ * teardown must be queued (true); without a channel the latch is cleared. */
+bool aisp_policy_dart_fault(struct aisp_dev_state *d);
 int aisp_stream_teardown_done(enum aisp_stream_state s, enum aisp_stream_state *next);
 
 /* Privacy gate, enforced by the core for every OS port (DESIGN.md §5,

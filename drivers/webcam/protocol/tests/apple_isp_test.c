@@ -1999,7 +1999,7 @@ static void test_session_sequencer(void)
 enum pm_ev { PM_ISR_FAULT, PM_DPC, PM_WORK, PM_D3, PM_D0, PM_PNP_STOP, PM_PNP_START, PM_PIN_STOP, PM_N };
 struct pm {
     struct aisp_dev_state d;
-    bool work_queued, restarted, started_without_acquire;
+    bool work_queued, restarted, started_without_acquire, pnp_stopped;
 };
 static void pm_teardown(struct pm *m)
 {
@@ -2040,10 +2040,14 @@ static void pm_event(struct pm *m, enum pm_ev e)
         break;
     case PM_PNP_STOP:
         pm_teardown(m);
+        m->pnp_stopped = true;
         break;
-    case PM_PNP_START: /* detection only, never a stream */
-        if (aisp_stream_needs_teardown(m->d.stream))
-            m->started_without_acquire = true;
+    case PM_PNP_START: /* only after a PnP stop; detection only, never a stream */
+        if (m->pnp_stopped) {
+            m->pnp_stopped = false;
+            if (aisp_stream_needs_teardown(m->d.stream) || aisp_policy_resume_restart(&m->d))
+                m->started_without_acquire = true;
+        }
         break;
     case PM_PIN_STOP:
         m->d.client_acquired = false;
@@ -2092,6 +2096,9 @@ static void test_device_policy(void)
         uint32_t c = code;
         for (int i = 0; i < 6; i++, c /= 7)
             pm_event(&m, (enum pm_ev)(c % 7 + 1)); /* events after the ISR fault */
+        if (m.restarted || m.started_without_acquire)
+            printf("policy model counterexample code %u (restart %d, start %d)\n", code, m.restarted,
+                   m.started_without_acquire);
         CHECK(!m.restarted && !m.started_without_acquire);
         if (m.d.stream == AISP_STREAM_IDLE)
             CHECK(m.d.device_fault && !m.d.client_acquired);

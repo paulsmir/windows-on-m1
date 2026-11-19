@@ -513,9 +513,15 @@ NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd)
 /* --------------------------------------------------------- boot/stop --- */
 static VOID ReleaseDma(PAISP_DEVICE Dev)
 {
+    /* Round 2, R4: every region goes back to Windows zeroed - firmware heap
+     * (SHAREDMALLOC), metadata, data/setfile, frames, IPC - after the ASC halt
+     * and the DART invalidation (AispHwShutdown runs both before this). */
     for (ULONG i = 0; i < Dev->RegionCount; i++)
-        if (Dev->Region[i].AllocBase != NULL)
+        if (Dev->Region[i].AllocBase != NULL) {
+            if (Dev->Region[i].Va != NULL)
+                RtlZeroMemory(Dev->Region[i].Va, (SIZE_T)Dev->Region[i].Size);
             MmFreeContiguousMemory(Dev->Region[i].AllocBase);
+        }
     RtlZeroMemory(Dev->Region, sizeof(Dev->Region));
     Dev->RegionCount = 0;
     RtlZeroMemory(Dev->Meta, sizeof(Dev->Meta));
@@ -694,6 +700,46 @@ fail:
     return status; /* the sequencer shuts down (aisp_session_power_up) */
 }
 
+/* Core device policy (round 2, R1): snapshot the platform fields, decide,
+ * write back.  Called with StateLock held (client_acquired, in_d0). */
+static VOID PolicyLoad(PAISP_DEVICE Dev, struct aisp_dev_state *P)
+{
+    P->stream = Dev->Stream;
+    P->client_acquired = Dev->ClientAcquired != FALSE;
+    P->device_fault = InterlockedCompareExchange(&Dev->DeviceFault, 0, 0) != 0;
+    P->dart_faulted = InterlockedCompareExchange(&Dev->DartFaulted, 0, 0) != 0;
+    P->in_d0 = Dev->InD0 != FALSE;
+}
+
+static VOID PolicyStore(PAISP_DEVICE Dev, const struct aisp_dev_state *P)
+{
+    Dev->Stream = P->stream;
+    Dev->ClientAcquired = P->client_acquired ? TRUE : FALSE;
+    InterlockedExchange(&Dev->DeviceFault, P->device_fault ? 1 : 0);
+    InterlockedExchange(&Dev->DartFaulted, P->dart_faulted ? 1 : 0);
+}
+
+BOOLEAN AispHwResumeShouldRestart(PAISP_DEVICE Dev)
+{
+    struct aisp_dev_state p;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    PolicyLoad(Dev, &p);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    return aisp_policy_resume_restart(&p) ? TRUE : FALSE;
+}
+
+VOID AispHwAcquire(PAISP_DEVICE Dev)
+{
+    struct aisp_dev_state p;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->StreamLock, &irql);
+    PolicyLoad(Dev, &p);
+    aisp_policy_acquire(&p);
+    PolicyStore(Dev, &p);
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+}
+
 static VOID SsPowerOff(void *Ctx)
 {
     PAISP_DEVICE Dev = Ctx;
@@ -731,11 +777,12 @@ static VOID SsScrub(void *Ctx)
     PAISP_DEVICE Dev = Ctx;
     KIRQL irql;
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    Dev->ReadyFrame = -1;
+    Dev->ReadyFrame = -1; /* the stream is IDLE here (stop_channel ran): no DPC copies into Staging */
+    KeReleaseSpinLock(&Dev->StreamLock, irql);
+    /* Round 2, R8: about 2.8 MB at 720p, zeroed at PASSIVE outside the lock. */
     for (ULONG i = 0; i < 2; i++)
         if (Dev->Staging[i] != NULL)
             RtlZeroMemory(Dev->Staging[i], Dev->StagingBytes);
-    KeReleaseSpinLock(&Dev->StreamLock, irql);
 }
 
 static int SsStep(void *Ctx, enum aisp_session_step Step);
@@ -846,12 +893,12 @@ VOID AispHwShutdown(PAISP_DEVICE Dev)
      * reachable: it sits in ps_isp_sys, which Mu owns. */
     Dev->Ops.write32(Dev, Dev->Soc->reg.mbox_irq_enable, 0);
     Dev->Ops.write32(Dev, Dev->Soc->reg.control, 0);
-    ScrubFrameDma(Dev); /* review P6: ASC halted, frame pages zeroed before they go back */
     for (ULONG i = 0; i < AISP_MAX_L2; i++)
         if (Dev->L2Va[i] != NULL)
             RtlZeroMemory(Dev->L2Va[i], AISP_PAGE);
     if (Dev->L1Va != NULL)
         DartInvalidate(Dev);
+    ScrubFrameDma(Dev); /* round 2, R3: ASC halted and the DART mapping gone, then the frame pages */
     aisp_shutdown(&Dev->Ops, &Dev->Boot);
     {
         KIRQL irql;
@@ -992,16 +1039,21 @@ VOID AispDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
         return;
     if (Dev->DartFaulted) {
         /* U10: a DART fault ends delivery at once (FAULT never delivers, the
-         * staged frame is dropped); the next pin stop tears the channel down. */
+         * staged frame is dropped) and queues the fault teardown; without a
+         * channel the latch is cleared (core aisp_policy_dart_fault). */
+        struct aisp_dev_state p;
         KIRQL irql;
         KeAcquireSpinLock(&Dev->StreamLock, &irql);
-        BOOLEAN streaming = aisp_stream_needs_teardown(Dev->Stream);
-        if (streaming)
-            (void)aisp_stream_next(Dev->Stream, AISP_EV_FAULT, &Dev->Stream);
+        p.stream = Dev->Stream;
+        p.dart_faulted = true;
+        BOOLEAN held = aisp_policy_dart_fault(&p) ? TRUE : FALSE;
+        Dev->Stream = p.stream;
+        if (!p.dart_faulted)
+            InterlockedExchange(&Dev->DartFaulted, 0);
         Dev->ReadyFrame = -1;
         KeReleaseSpinLock(&Dev->StreamLock, irql);
         /* P3: tear the channel down without waiting for the client. */
-        if (streaming && InterlockedCompareExchange(&Dev->FaultOutstanding, 1, 0) == 0)
+        if (held && InterlockedCompareExchange(&Dev->FaultOutstanding, 1, 0) == 0)
             IoQueueWorkItem(Dev->FaultWork, AispFaultWork, DelayedWorkQueue, Dev);
         return;
     }
@@ -1311,8 +1363,7 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
     Dev->StagingBytes = Dev->FrameBytes;
-    InterlockedExchange(&Dev->DeviceFault, 0);
-    Dev->SsStatus = STATUS_SUCCESS;
+    Dev->SsStatus = STATUS_SUCCESS; /* DeviceFault is cleared only by a new acquisition (policy) */
     /* Asahi boots the firmware for every stream (apple_isp_start_camera). */
     return SsResult(Dev, aisp_session_start(SsOps(Dev), AISP_NO_CH_START != 0));
 }
@@ -1322,11 +1373,19 @@ NTSTATUS AispHwStartStream(PAISP_DEVICE Dev)
  * BUFFER_RETURN, scrub and shutdown (core aisp_session_stop). */
 VOID AispHwStopStream(PAISP_DEVICE Dev)
 {
+    struct aisp_dev_state p;
     KIRQL irql;
     KeAcquireSpinLock(&Dev->StreamLock, &irql);
-    BOOLEAN active = aisp_stream_needs_teardown(Dev->Stream);
+    PolicyLoad(Dev, &p);
+    /* Round 2, R1: a teardown that starts from FAULT (or with a DART fault
+     * latched) ends the acquisition and records the device fault, whichever
+     * path runs it first: fault work, D3, PnP stop, pin stop. */
+    BOOLEAN active = aisp_policy_teardown(&p) ? TRUE : FALSE;
+    PolicyStore(Dev, &p);
     Dev->ReadyFrame = -1; /* nothing more leaves the driver */
     KeReleaseSpinLock(&Dev->StreamLock, irql);
+    if (p.device_fault)
+        Dev->FaultTeardowns += active ? 1u : 0u;
     if (active)
         aisp_session_stop(SsOps(Dev));
 }

@@ -256,6 +256,8 @@ NTSTATUS AispHwPowerUpAndBoot(PAISP_DEVICE Dev);
 NTSTATUS AispParentPowered(PAISP_DEVICE Dev);
 VOID AispHwShutdown(PAISP_DEVICE Dev);
 VOID AispHwSetRegsLive(PAISP_DEVICE Dev, BOOLEAN Live);
+BOOLEAN AispHwResumeShouldRestart(PAISP_DEVICE Dev); /* StateLock held; core aisp_policy_resume_restart */
+VOID AispHwAcquire(PAISP_DEVICE Dev);                /* StateLock held; core aisp_policy_acquire */
 IO_WORKITEM_ROUTINE AispFaultWork;
 NTSTATUS AispHwSendCommand(PAISP_DEVICE Dev, struct aisp_cmd *Cmd);
 NTSTATUS AispHwStartStream(PAISP_DEVICE Dev);

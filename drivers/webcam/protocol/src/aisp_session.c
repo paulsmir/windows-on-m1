@@ -17,11 +17,14 @@ int aisp_session_power_up(const struct aisp_session_ops *o)
     rc = o->step(o->ctx, AISP_SS_PARENT);
     if (rc != AISP_OK)
         return rc; /* nothing powered yet */
+    /* A failed POWER_ON step undoes its own partial power-on (aisp_power_on
+     * powers off on its timeout): no second power-off (round 2, R8). */
     rc = o->step(o->ctx, AISP_SS_POWER_ON);
-    if (rc == AISP_OK)
-        rc = o->step(o->ctx, AISP_SS_SVC_BOOT);
+    if (rc != AISP_OK)
+        return rc;
+    rc = o->step(o->ctx, AISP_SS_SVC_BOOT);
     if (rc != AISP_OK) {
-        o->power_off(o->ctx); /* review P2: partial or complete power-on undone */
+        o->power_off(o->ctx); /* review P2: complete power-on undone */
         return rc;
     }
     rc = o->step(o->ctx, AISP_SS_FW_BOOT);
@@ -54,4 +57,43 @@ void aisp_session_stop(const struct aisp_session_ops *o)
 {
     if (o && o->stop_channel && o->scrub && o->shutdown)
         teardown_booted(o);
+}
+
+void aisp_policy_acquire(struct aisp_dev_state *d)
+{
+    if (!d)
+        return;
+    d->client_acquired = true;
+    d->device_fault = false;
+}
+
+bool aisp_policy_teardown(struct aisp_dev_state *d)
+{
+    if (!d)
+        return false;
+    bool held = aisp_stream_needs_teardown(d->stream);
+    if (held && (d->stream == AISP_STREAM_FAULT || d->dart_faulted)) {
+        d->device_fault = true;
+        d->client_acquired = false; /* no restart without a new user action */
+    }
+    d->dart_faulted = false;
+    return held;
+}
+
+bool aisp_policy_resume_restart(const struct aisp_dev_state *d)
+{
+    return d && d->in_d0 && d->client_acquired && !d->device_fault && !d->dart_faulted &&
+           d->stream == AISP_STREAM_IDLE;
+}
+
+bool aisp_policy_dart_fault(struct aisp_dev_state *d)
+{
+    if (!d)
+        return false;
+    if (!aisp_stream_needs_teardown(d->stream)) {
+        d->dart_faulted = false; /* no channel: nothing to tear down (round 2, R8) */
+        return false;
+    }
+    d->stream = AISP_STREAM_FAULT;
+    return true;
 }

@@ -187,7 +187,6 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispChanCount", Dev->Boot.stage1.chan_count);
     PutDword(key, L"AispArgsOffset", Dev->Boot.stage1.args_offset);
     PutDword(key, L"AispExtraSize", Dev->Boot.stage1.extra_size);
-    PutQword(key, L"AispTableIova", Dev->Boot.table_iova);
     PutDword(key, L"AispLastCmdOpcode", Dev->LastCmdOpcode);
     PutDword(key, L"AispLastCmdStatus", (ULONG)Dev->LastCmdStatus);
     PutDword(key, L"AispChannels", Dev->Config.num_channels);
@@ -208,7 +207,8 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispSmFrees", (ULONG)Dev->SmFrees);
     PutDword(key, L"AispS2aHeld", Dev->S2aHeld);
     PutDword(key, L"AispDartFaults", (ULONG)Dev->DartFaults);
-    PutBinary(key, L"AispDartFault", &Dev->DartFault, sizeof(Dev->DartFault)); /* instance, ERROR, ADDR lo/hi */
+    PutDword(key, L"AispDartFaultInstance", Dev->DartFault.instance);
+    PutDword(key, L"AispDartFaultError", Dev->DartFault.error); /* the ERROR word: cause code, no address */
     PutDword(key, L"AispFramesDelivered", Dev->FramesDelivered);
     PutDword(key, L"AispFramesDropped", Dev->FramesDropped);
     PutDword(key, L"AispSetfileSize", Dev->SetfileSize);
@@ -221,15 +221,33 @@ VOID AispWriteReceipt(PAISP_DEVICE Dev, PCWSTR Step, NTSTATUS Status)
     PutDword(key, L"AispDapfEntries", Dev->Dapf.count);
     PutDword(key, L"AispDapfError", Dev->DapfError);
     PutDword(key, L"AispDapfProgrammed", Dev->DapfProgrammed);
-    PutBinary(key, L"AispDapfReadback", Dev->DapfReadback,
-              Dev->Dapf.count * (ULONG)sizeof(Dev->DapfReadback[0])); /* slots 0..count-1 */
+    /* Round 2, R2: pass/fail and a count; the words only in the diagnostic build. */
+    {
+        ULONG ok = Dev->DapfError == 0 && Dev->DapfProgrammed != 0;
+        ULONG slots = ok ? Dev->Dapf.count
+                         : (Dev->DapfError >= 0x100 && Dev->DapfError < 0x100 + Dev->Dapf.count ? Dev->DapfError - 0x100
+                                                                                                 : 0);
+        PutDword(key, L"AispDapfVerifyPass", ok);
+        PutDword(key, L"AispDapfVerifiedSlots", slots);
+    }
     PutDword(key, L"AispParentPowerRefusals", Dev->ParentPowerRefusals);
-    /* DART error registers as found at the last DartInit, before the clear. */
-    PutBinary(key, L"AispDartErrorAtInit", Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
+    /* DART ERROR words as found at the last DartInit, before the clear (the
+     * address words only in the diagnostic build). */
+    {
+        ULONG words[AISP_DART_ERR_SLOTS];
+        for (ULONG i = 0; i < AISP_DART_ERR_SLOTS; i++)
+            words[i] = Dev->DartErrorAtInit[i][0];
+        PutBinary(key, L"AispDartErrorWordsAtInit", words, sizeof(words));
+    }
 #if AISP_DIAG
     /* Physical addresses only in the diagnostic build (privacy review P5). */
     PutQword(key, L"AispFwTextPhys", Dev->Machine.seg[0].phys);
     PutQword(key, L"AispFwDataPhys", Dev->Machine.seg[1].phys);
+    PutQword(key, L"AispTableIova", Dev->Boot.table_iova);
+    PutBinary(key, L"AispDartFault", &Dev->DartFault, sizeof(Dev->DartFault)); /* instance, ERROR, ADDR lo/hi */
+    PutBinary(key, L"AispDapfReadback", Dev->DapfReadback,
+              Dev->Dapf.count * (ULONG)sizeof(Dev->DapfReadback[0])); /* slots 0..count-1 */
+    PutBinary(key, L"AispDartErrorAtInit", Dev->DartErrorAtInit, sizeof(Dev->DartErrorAtInit));
     /* Boot-failure snapshot (appleisp.h AISP_DIAG); all zero when no step failed. */
     PutDword(key, L"AispDiagTaken", Dev->Diag.taken);
     PutDword(key, L"AispDiagPhase", Dev->Diag.fail_phase);
@@ -489,13 +507,11 @@ VOID AispFaultWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     if (dev == NULL)
         return;
     AispStateLock(dev);
-    if (dev->Stream == AISP_STREAM_FAULT) {
-        InterlockedExchange(&dev->DeviceFault, 1);
-        dev->ClientAcquired = FALSE; /* no automatic restart (resume) after a fault */
-        AispHwStopStream(dev);
-        dev->FaultTeardowns++;
-        torn = TRUE;
-    }
+    /* Round 2, R1: the policy decides inside the common teardown; whichever
+     * of fault work, D3 or PnP stop runs first records the fault. */
+    ULONG before = dev->FaultTeardowns;
+    AispHwStopStream(dev);
+    torn = dev->FaultTeardowns != before;
     AispStateUnlock(dev);
     if (torn)
         AispWriteReceipt(dev, L"dart-fault-teardown", STATUS_DEVICE_HARDWARE_ERROR);
@@ -513,7 +529,7 @@ static VOID AispResumeWork(PDEVICE_OBJECT DeviceObject, PVOID Context)
     if (dev == NULL)
         return;
     AispStateLock(dev);
-    if (dev->InD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE) {
+    if (AispHwResumeShouldRestart(dev)) { /* core aisp_policy_resume_restart */
         status = AispHwStartStream(dev);
         if (!NT_SUCCESS(status))
             dev->ClientAcquired = FALSE;
@@ -548,7 +564,7 @@ static void AispSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVI
      * inside the D0 IRP (R2: firmware boot + setfile read would stall system
      * resume).  The work item re-checks everything under StateLock; the
      * privacy gate is unchanged (CH_START still requires ClientAcquired). */
-    if (To == PowerDeviceD0 && From != PowerDeviceD0 && dev->ClientAcquired && dev->Stream == AISP_STREAM_IDLE &&
+    if (To == PowerDeviceD0 && From != PowerDeviceD0 && AispHwResumeShouldRestart(dev) /* aisp_policy_resume_restart */ &&
         InterlockedCompareExchange(&dev->ResumeOutstanding, 1, 0) == 0)
         IoQueueWorkItem(dev->ResumeWork, AispResumeWork, DelayedWorkQueue, dev);
 #else

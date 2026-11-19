@@ -24,8 +24,11 @@
  *     WITHDRAWN: two different sources were packaged as 0.8.1.3 / 0.8.2.5,
  * 9 = main from 5cd17f32 on (one version = one source, PACKAGES.json),
  * 10 = privacy review fixes P1-P8: core session sequencer, fault teardown,
- *      scrub, receipts without identifiers, safe build default. */
-#define AISP_MINOR 10
+ *      scrub, receipts without identifiers, safe build default,
+ * 11 = privacy round 2 R1-R8: core device policy (fault consequence in every
+ *      teardown, resume condition), receipts by class, scrub after the DART
+ *      invalidation, every region zeroed, PinSetDataFormat under StateLock. */
+#define AISP_MINOR 11
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO
