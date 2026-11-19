@@ -60,6 +60,14 @@ size_t bcm_escan_build_active_id(uint8_t *out, size_t cap, uint32_t scan_ver, ui
  * length or 0 (unknown version, no room, n > 0xffff). */
 size_t bcm_escan_build_list(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id, int active,
                             const uint16_t *cs, size_t n);
+/* 0.1.70.4 (P2 hidden SSID): as bcm_escan_build_list, plus up to BCM_SCAN_SSID_MAX directed SSIDs
+ * after the broadcast entry when active (brcmf_escan_prep: n_ssids in the high half of
+ * channel_num, brcmf_ssid_le {le32 len; u8 SSID[32]} entries).  nssid 0 or passive = the
+ * bcm_escan_build_list bytes.  0 on a bad argument (len > 32, nssid > 4) or a short cap. */
+#define BCM_SCAN_SSID_MAX 4u
+size_t bcm_escan_build_list_ssids(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id, int active,
+                                  const uint16_t *cs, size_t n, const uint8_t (*ssid)[32],
+                                  const uint8_t *ssid_len, size_t nssid);
 
 /* event_msgs_ext SET payload {u8 ver, u8 cmd, u8 len, u8 maxgetsize} + mask with the
  * given event bits; or the plain event_msgs mask when ext == 0.  Returns the length. */

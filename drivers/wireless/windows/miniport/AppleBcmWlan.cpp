@@ -181,6 +181,15 @@ typedef struct WLAN_WORK {
     WIFIREQUEST Request;             /* KEYS: the set, completed by the worker */
 } WLAN_WORK, *PWLAN_WORK;
 
+/* 0.1.70.4 (P2 hidden SSID): Windows' scan SSID list for one scan work item (names: memory
+ * only, zeroed when the item is freed, never in a receipt) */
+#define WLAN_SCAN_SSID_MAX BCM_SCAN_SSID_MAX
+typedef struct WLAN_SCAN_SSIDS {
+    ULONG N;
+    UCHAR Len[WLAN_SCAN_SSID_MAX];
+    UCHAR Ssid[WLAN_SCAN_SSID_MAX][32];
+} WLAN_SCAN_SSIDS, *PWLAN_SCAN_SSIDS;
+
 typedef struct WLAN_BSS {
     LIST_ENTRY Link;
     WDI_MAC_ADDRESS Bssid;
@@ -326,6 +335,7 @@ typedef struct WLAN_CONTEXT {
      * Windows' MFPEnabled of the last connect, IGTKs installed / refused, the last IGTK fw code */
     volatile LONG MfpPlan, MfpHost, KeysIgtk, KeysIgtkRefused, IgtkFw;
     volatile LONG ConnBssAkmMask;    /* 0.1.70.3 (review): the AP's AKM suites of the BSS tried (0 unknown) */
+    volatile LONG ScanSsidUsed;      /* 0.1.70.4: directed SSIDs in the last escan (count only) */
     bcm_idle Idle;
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
@@ -622,6 +632,17 @@ static VOID WlanQueueWork(_In_ WDFDEVICE Device, _In_ ULONG Kind, _In_ ULONG Arg
         KeReleaseSpinLock(&w->Lock, irql);
     }
     WdfWorkItemEnqueue(w->Work); /* also flushes the counters (EXP2521 bench note) */
+}
+
+/* the payload of a work item, zeroed by its kind's size and freed (0.1.70.4: scan SSID lists) */
+static VOID WlanFreeWorkData(_In_ PWLAN_WORK work)
+{
+    if (!work->Data)
+        return;
+    RtlSecureZeroMemory(work->Data, work->Kind == WLAN_WORK_KEYS ? sizeof(WLAN_KEYS)
+                                    : work->Kind == WLAN_WORK_SCAN ? sizeof(WLAN_SCAN_SSIDS) : sizeof(WLAN_CONNECT));
+    ExFreePool(work->Data);
+    work->Data = NULL;
 }
 
 static BOOLEAN WlanQueueWorkData(_In_ WDFDEVICE Device, _In_ ULONG Kind, _In_ ULONG Arg,
@@ -995,6 +1016,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanConnBssMfp", (ULONG)w->ConnBssMfp);
     BcmWriteReceipt(Device, L"WlanMfpPlan", (ULONG)w->MfpPlan);                    /* 0.1.70.3 */
     BcmWriteReceipt(Device, L"WlanConnBssAkmMask", (ULONG)w->ConnBssAkmMask);
+    BcmWriteReceipt(Device, L"WlanScanSsidUsed", (ULONG)w->ScanSsidUsed);          /* 0.1.70.4 */
     BcmWriteReceipt(Device, L"WlanMfpHost", (ULONG)w->MfpHost);
     BcmWriteReceipt(Device, L"KeysIgtk", (ULONG)w->KeysIgtk);
     BcmWriteReceipt(Device, L"KeysIgtkRefused", (ULONG)w->KeysIgtkRefused);
@@ -2273,6 +2295,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     bus->EscanTimesMac = WlanReadVar(device, L"EscanTimesMac", 1);
                     bus->ScanLowPrio = WlanReadVar(device, L"ScanLowPrio", 1);
                     bus->ScanAssocModeUsed = mode;
+                    if (!self && work->Data) {                 /* 0.1.70.4 (P2): directed SSIDs */
+                        const WLAN_SCAN_SSIDS *ss = (const WLAN_SCAN_SSIDS *)work->Data;
+                        RtlCopyMemory(bus->ScanSsid, ss->Ssid, sizeof(bus->ScanSsid));
+                        RtlCopyMemory(bus->ScanSsidLen, ss->Len, sizeof(bus->ScanSsidLen));
+                        bus->ScanSsidN = ss->N;
+                    }
                     /* 0.1.54.0 workaround key, per scan (device key, default 0) */
                     w->VarRecreateAtScanEnd = assoc0 ? WlanReadVar(device, L"RecreateAtScanEnd", 1) : 0;
                     if (assoc0)
@@ -2281,6 +2309,11 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                         BcmBusPhaseArm(bus, (ULONG)w->JoinChannel); /* 0.1.30.0 M1; 0.1.41.0 home */
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
                                              probe, WlanScanPump, device);
+                    InterlockedExchange(&w->ScanSsidUsed, (LONG)bus->ScanSsidUsed);   /* 0.1.70.4 */
+                    bus->ScanSsidN = 0;
+                    bus->ScanSsidUsed = 0;
+                    RtlSecureZeroMemory(bus->ScanSsid, sizeof(bus->ScanSsid));
+                    RtlSecureZeroMemory(bus->ScanSsidLen, sizeof(bus->ScanSsidLen));
                     if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
                         InterlockedIncrement(&w->ScanDoneActive);
                     else
@@ -2453,10 +2486,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
         default:
             break;
         }
-        if (work->Data) {
-            RtlSecureZeroMemory(work->Data, work->Kind == WLAN_WORK_KEYS ? sizeof(WLAN_KEYS) : sizeof(WLAN_CONNECT));
-            ExFreePool(work->Data);
-        }
+        WlanFreeWorkData(work);
         ExFreePool(work);
     }
     WlanWriteCounters(device);
@@ -2517,6 +2547,7 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
                     KeReleaseSpinLock(&w->Lock, irql);
                     if (hit) {
                         WlanIndicateHeader(Device, WDI_INDICATION_SCAN_COMPLETE, &hit->Hdr, NDIS_STATUS_REQUEST_ABORTED);
+                        WlanFreeWorkData(hit);                       /* 0.1.70.4: its SSID list */
                         ExFreePool(hit);
                         InterlockedIncrement(&w->AbortsQueued);
                         found = TRUE;
@@ -2592,9 +2623,36 @@ VOID WlanEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST Request)
             InterlockedIncrement(&w->ScanReqAuto);
         {
             ULONG wantActive = params.ScanModeParameters.AllowedScanType != WDI_SCAN_TYPE_PASSIVE_ONLY ? 1u : 0u;
+            PWLAN_SCAN_SSIDS ss = NULL;
+            UINT32 j;
+            /* 0.1.70.4 (P2): the named SSIDs Windows wants probed (a hidden network's profile);
+             * empty entries (the broadcast SSID) and names over 32 bytes are skipped */
+            for (j = 0; j < params.SSIDList.ElementCount; j++) {
+                const WDI_SSID *e = &params.SSIDList.pElements[j];
+                if (!e->ElementCount || e->ElementCount > 32)
+                    continue;
+                if (!ss) {
+                    ss = (PWLAN_SCAN_SSIDS)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WLAN_SCAN_SSIDS), 'ssWB');
+                    if (!ss)
+                        break;
+                }
+                if (ss->N >= WLAN_SCAN_SSID_MAX)
+                    break;
+                ss->Len[ss->N] = (UCHAR)e->ElementCount;
+                RtlCopyMemory(ss->Ssid[ss->N], e->pElements, e->ElementCount);
+                ss->N++;
+            }
             CleanupParsedWdiTaskScanToIhv(&params);
             WlanCompleteM3(Request, NDIS_STATUS_SUCCESS); /* "task started" */
-            WlanQueueWork(Device, WLAN_WORK_SCAN, wantActive, &req);
+            if (ss) {
+                if (!WlanQueueWorkData(Device, WLAN_WORK_SCAN, wantActive, &req, ss, NULL)) {
+                    RtlSecureZeroMemory(ss, sizeof(*ss));
+                    ExFreePool(ss);
+                    WlanQueueWork(Device, WLAN_WORK_SCAN, wantActive, &req);
+                }
+            } else {
+                WlanQueueWork(Device, WLAN_WORK_SCAN, wantActive, &req);
+            }
         }
         return;
     }

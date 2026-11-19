@@ -3780,7 +3780,7 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
     KeMemoryBarrier();
     InterlockedExchange(&Ctx->ScanActive, 1);
     {
-        UCHAR prm[8 + 76 + 2 * BCM_CHAN_MAX + BCM_SSID_LE_LEN];
+        UCHAR prm[8 + 76 + 2 * BCM_CHAN_MAX + (1u + BCM_SCAN_SSID_MAX) * BCM_SSID_LE_LEN];   /* 0.1.70.4 */
         ULONG ncs = BcmBusCountryApplied(Ctx) ? Ctx->ScanCsN : 0;
         const UINT16 *csl = Ctx->ScanCs;
         if (ncs && Ctx->ScanOneCs) {
@@ -3800,7 +3800,9 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
          * escan header version and the params body follow it; refused -> scan_ver form */
         ULONG want = Ctx->EscanVerWant;
         Ctx->EscanVerUsed = want ? want : ver;
-        pl = bcm_escan_build_list(prm, sizeof(prm), Ctx->EscanVerUsed, syncId, active ? 1 : 0, csl, ncs);
+        Ctx->ScanSsidUsed = active && Ctx->ScanSsidN <= BCM_SCAN_SSID_MAX ? Ctx->ScanSsidN : 0;   /* 0.1.70.4 */
+        pl = bcm_escan_build_list_ssids(prm, sizeof(prm), Ctx->EscanVerUsed, syncId, active ? 1 : 0, csl, ncs,
+                                        (const uint8_t (*)[32])Ctx->ScanSsid, Ctx->ScanSsidLen, Ctx->ScanSsidUsed);
         BcmEscanKeys(Ctx, prm, pl, Ctx->EscanVerUsed);     /* 0.1.44.0 */
         Ctx->ScanListLast = ncs;
         n = bcm_iovar_build(io, cap, "escan", prm, pl);
@@ -3810,7 +3812,8 @@ ULONG BcmBusEscanRunEx(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG Ver,
         Ctx->EscanVerFw = st == STATUS_SUCCESS ? (ULONG)fw : (ULONG)st;
         if (want && want != ver && (st != STATUS_SUCCESS || fw != 0)) {
             Ctx->EscanVerUsed = ver;
-            pl = bcm_escan_build_list(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs);
+            pl = bcm_escan_build_list_ssids(prm, sizeof(prm), ver, syncId, active ? 1 : 0, csl, ncs,
+                                            (const uint8_t (*)[32])Ctx->ScanSsid, Ctx->ScanSsidLen, Ctx->ScanSsidUsed);
             BcmEscanKeys(Ctx, prm, pl, ver);               /* 0.1.44.0 */
             n = bcm_iovar_build(io, cap, "escan", prm, pl);
             st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);

@@ -127,6 +127,37 @@ size_t bcm_escan_build_list(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_
     return total;
 }
 
+size_t bcm_escan_build_list_ssids(uint8_t *out, size_t cap, uint32_t scan_ver, uint16_t sync_id, int active,
+                                  const uint16_t *cs, size_t n, const uint8_t (*ssid)[32],
+                                  const uint8_t *ssid_len, size_t nssid)
+{
+    const layout *l;
+    uint8_t *p;
+    size_t base, i;
+    if (!active || nssid == 0u)
+        return bcm_escan_build_list(out, cap, scan_ver, sync_id, active, cs, n);
+    if (nssid > BCM_SCAN_SSID_MAX || !ssid || !ssid_len || scan_ver < 1u || scan_ver > 4u)
+        return 0;
+    for (i = 0; i < nssid; i++)
+        if (ssid_len[i] > 32u)
+            return 0;
+    base = bcm_escan_build_list(out, cap, scan_ver, sync_id, 1, cs, n);
+    if (!base || base + nssid * BCM_SSID_LE_LEN > cap)
+        return 0;
+    l = &lay[scan_ver];
+    p = out + 8;
+    for (i = 0; i < nssid; i++) {
+        uint8_t *e = out + base + i * BCM_SSID_LE_LEN;
+        memset(e, 0, BCM_SSID_LE_LEN);
+        put32(e, ssid_len[i]);
+        memcpy(e + 4, ssid[i], ssid_len[i]);
+    }
+    if (scan_ver >= 2u)
+        put16(p + 2, (uint16_t)(base - 8u + nssid * BCM_SSID_LE_LEN));
+    put32(p + l->channel_num, (uint32_t)((1u + nssid) << BCM_SCAN_NSSID_SHIFT) | (uint32_t)n);
+    return base + nssid * BCM_SSID_LE_LEN;
+}
+
 size_t bcm_event_mask_build(uint8_t *out, size_t cap, int ext, const uint32_t *events, size_t n)
 {
     size_t hdr = ext ? 4u : 0u, i;
