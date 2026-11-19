@@ -358,6 +358,47 @@
    "note": "S2: first CH_START (built with -NoStart 0)",
    "start_capable": true,
    "bench": "blocked until the third review passes and the architect says go"
+  },
+  {
+   "version": "0.13.1.1",
+   "commit": "644146713351a4251b9699958e3ccb04460b2225",
+   "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
+   "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage1-diag",
+   "sys_sha256": "c86ef079a662c505bb1df6f2c67789d059260325743a235bfbbacd9a7ac44994",
+   "status": "candidate",
+   "note": "round-3 candidate; tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.13.1.3",
+   "commit": "644146713351a4251b9699958e3ccb04460b2225",
+   "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
+   "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage1-diag-irq",
+   "sys_sha256": "ac46ad7a1defb25e83244c8f09c7268ad2d6801caf7d1f53e5442e0819310bbb",
+   "status": "candidate",
+   "note": "round-3 candidate; tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.13.2.5",
+   "commit": "644146713351a4251b9699958e3ccb04460b2225",
+   "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
+   "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage2-diag-nostart",
+   "sys_sha256": "3aa2d74047a7ce1d8d04b802b67f72131bb3427f8046327db776268c9c0cd384",
+   "status": "candidate",
+   "note": "round-3 candidate (cannot start the sensor channel); tonight's runs use 0.12",
+   "start_capable": false
+  },
+  {
+   "version": "0.13.2.1",
+   "commit": "644146713351a4251b9699958e3ccb04460b2225",
+   "source_hash": "b4ac30626c68883cf26916cabc5a50dc914de720ec1db57881c0d4fae4f5e49b",
+   "artifact": ".local/experiments/webcam-pkg-v13-64414671/stage2-diag-STARTCAPABLE",
+   "sys_sha256": "1e42871eec1152c6f5344e995d0c7775bb7908bdeaf33dafacd55f323849d0d0",
+   "status": "blocked",
+   "note": "round-3 start-capable; tonight's runs use 0.12",
+   "start_capable": true,
+   "bench": "blocked until the third review passes and the architect says go"
   }
  ]
 }
